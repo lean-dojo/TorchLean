@@ -40,10 +40,12 @@ namespace TorchLean.Kernel
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
-/-- Arithmetic from the type's own `+`, `-`, `*`, `/`, negation, `FMA.fma`, `==`, `<` and `≤`,
-applied in the original evaluation order without algebraic reassociation. -/
+/-- Arithmetic from the type's own `+`, `-`, `*`, `/`, negation, `FMA.fma`, `==`, `<` and `≤`
+and its `IndexCast` conversions, applied in the original evaluation order without algebraic
+reassociation. -/
 def Arithmetic.ofOps {α : Type} [Add α] [Sub α] [Mul α] [Div α] [Neg α] [FMA α]
-    [BEq α] [LT α] [LE α] [DecidableLT α] [DecidableLE α] : Arithmetic α where
+    [BEq α] [LT α] [LE α] [DecidableLT α] [DecidableLE α] [IndexCast α] :
+    Arithmetic α where
   binary
     | .add, x, y => x + y
     | .sub, x, y => x - y
@@ -55,6 +57,8 @@ def Arithmetic.ofOps {α : Type} [Add α] [Sub α] [Mul α] [Div α] [Neg α] [F
     | .lt, x, y => x < y
     | .le, x, y => x ≤ y
   fma := FMA.fma
+  toIndex := IndexCast.toIndex
+  ofIndex := IndexCast.ofIndex
 
 /-- The precision of a native kernel format. -/
 def CUDA.Format.precision : CUDA.Format → Precision
@@ -103,9 +107,24 @@ def ScalarFormat.decode : (precision : ScalarFormat) → Nat → precision.Value
   | .native .binary64, n => Float.ofBits n.toUInt64
   | .binary format, n => ⟨BitVec.ofNat format.bitWidth n⟩
 
+/-- The index of a configured binary value: its exact value truncated toward zero and saturated to
+the `UInt64` range, `0` at a NaN and below zero and `2^64 - 1` at a positive infinity, as
+`Float32.toUInt64` converts. -/
+def ScalarFormat.modelToIndex {format : FloatFormat} (m : Model format) : UInt64 :=
+  match (Model.toDyadic? m).map (Model.roundDyadicToInt .towardZero) with
+  | some n =>
+      if n ≤ 0 then 0 else if n < 2 ^ 64 then n.toNat.toUInt64 else UInt64.ofNat (2 ^ 64 - 1)
+  | none => if m.isNaN || m.signBit then 0 else UInt64.ofNat (2 ^ 64 - 1)
+
+/-- The configured binary value of an index: the index rounded once to nearest even in the
+format (the model's `NatCast`), with the format's overflow convention. -/
+def ScalarFormat.modelOfIndex {format : FloatFormat} (i : UInt64) : Model format :=
+  ((i.toNat : Nat) : Model format)
+
 /-- The arithmetic that the device computes in a format: the operations of `Float32` and `Float`
-for the native formats, and round-to-nearest-even `Model` arithmetic with IEEE comparisons for a
-configured binary format. -/
+for the native formats, and round-to-nearest-even `Model` arithmetic with IEEE comparisons and the
+conversions `ScalarFormat.modelToIndex` and `ScalarFormat.modelOfIndex` for a configured binary
+format. -/
 def ScalarFormat.arithmetic : (precision : ScalarFormat) → Arithmetic precision.Value
   | .native .binary32 => Arithmetic.ofOps
   | .native .binary64 => Arithmetic.ofOps
@@ -122,7 +141,9 @@ def ScalarFormat.arithmetic : (precision : ScalarFormat) → Arithmetic precisio
         | .le, x, y => match Model.compare x y with
           | some .lt | some .eq => true
           | none | some .gt => false
-      fma := Model.Spec.fma }
+      fma := Model.Spec.fma
+      toIndex := ScalarFormat.modelToIndex
+      ofIndex := ScalarFormat.modelOfIndex }
 
 /-- A scalar type of custom computations: its words, the format the device computes in and the
 arithmetic of the type, which decoding its words in the format carries to the arithmetic of the
@@ -191,6 +212,35 @@ theorem ScalarFormat.decode_binary_toBits (x : ExecFloat (Configured.Family form
   show (⟨BitVec.ofNat format.bitWidth (ExecFloat.Binary.toModel x).bits.toNat⟩ : Model format) = _
   rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
 
+/-- The index of a configured binary value: the index of its `Model` value
+(`ScalarFormat.modelToIndex`), which truncates the exact value toward zero
+(`configuredToIndex_eq`). -/
+def configuredToIndex (x : ExecFloat (Configured.Family format code plan)) : UInt64 :=
+  ScalarFormat.modelToIndex (ExecFloat.Binary.toModel x)
+
+/-- The index of a finite configured binary value is its exact value truncated toward zero
+(`ExecFloat.Binary.toInt?`) and saturated to the `UInt64` range, and the index of a NaN or an
+infinity is `0` at a NaN and below zero and `2^64 - 1` at a positive infinity. -/
+theorem configuredToIndex_eq (x : ExecFloat (Configured.Family format code plan)) :
+    configuredToIndex x = match ExecFloat.Binary.toInt? x with
+      | some n =>
+          if n ≤ 0 then 0 else if n < 2 ^ 64 then n.toNat.toUInt64 else UInt64.ofNat (2 ^ 64 - 1)
+      | none =>
+          let m := ExecFloat.Binary.toModel x
+          if m.isNaN || m.signBit then 0 else UInt64.ofNat (2 ^ 64 - 1) :=
+  rfl
+
+/-- The configured binary value of an index: the value of `ScalarFormat.modelOfIndex`, the index
+rounded once to nearest even in the format with the format's overflow convention. -/
+def configuredOfIndex (i : UInt64) : ExecFloat (Configured.Family format code plan) :=
+  ExecFloat.Binary.ofModel (ScalarFormat.modelOfIndex i)
+
+/-- A configured binary format converts to and from indices by `configuredToIndex` and
+`configuredOfIndex`. -/
+instance instIndexCastConfigured : IndexCast (ExecFloat (Configured.Family format code plan)) where
+  toIndex := configuredToIndex
+  ofIndex := configuredOfIndex
+
 /-- A configured binary format computes in that format with its own operations. -/
 instance instScalarConfigured : Scalar (ExecFloat (Configured.Family format code plan)) where
   precision := .binary format
@@ -212,6 +262,8 @@ instance instScalarConfigured : Scalar (ExecFloat (Configured.Family format code
       · exact Bool.decide_eq_true
       · exact Bool.decide_eq_true
     · exact TorchLean.ConfiguredBinary.toModel_fma
+    · exact fun _ => rfl
+    · exact fun _ => ExecFloat.Binary.toModel_ofModel _
   decode_toBits_ofBits b := by
     rw [ScalarFormat.decode_binary_toBits]
     show ExecFloat.Binary.toModel (ExecFloat.Binary.ofModel (plan := plan) (code := code) ⟨b⟩) =

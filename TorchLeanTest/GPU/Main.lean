@@ -9,6 +9,7 @@ import TorchLeanTest.Harness
 import TorchLeanTest.Harness.Runtime
 import TorchLeanTest.CUDA.Suite
 import TorchLeanTest.CUDA.KernelGradient
+import TorchLeanTest.CUDA.KernelIndex
 import TorchLeanTest.CUDA.MoE
 import TorchLeanTest.CUDA.Scheduler
 import TorchLeanTest.CUDA.Selections
@@ -23,8 +24,9 @@ and `tree_tests` one at a time, for a GPU node that runs them and nothing else
 alone, so that each check has its own process and log and a failed one ends no other. The checks
 are `runtime`, which prints the GPU runtime, the linked torch and the visible devices, each part
 of `CUDA.Suite.run` under the name its time is printed under there, the derivative kernels against
-the bits of their CPU runs (`kernel-gradient`), the GPT-2-small block in float32 against the
-proved bound on its rounding (`block-rounding`), the mixtures of experts (`moe`), the scheduler
+the bits of their CPU runs (`kernel-gradient`), the conversions between scalars and indices against
+the bits of their CPU runs (`kernel-index`), the GPT-2-small block in float32 against the proved
+bound on its rounding (`block-rounding`), the mixtures of experts (`moe`), the scheduler
 (`scheduler`), the bound on a session's kept selections (`selections`) and the tree kernels
 (`tree`). The other CUDA checks of `nn_tests_suite`, among them the CUDA trainings of the
 models, the CUDA steps of the example and model families against their host runs and the
@@ -51,6 +53,7 @@ def runtime : IO Unit := do
 def checks : List (String × IO Unit) :=
   [("runtime", runtime)] ++ CUDA.Suite.parts ++
   [ ("kernel-gradient", do for comparison in ← CUDA.KernelGradient.run do comparison)
+  , ("kernel-index", CUDA.KernelIndex.run .cuda)
   , ("block-rounding", Verification.BlockRounding.run .cuda)
   , ("moe", CUDA.MoE.run .cuda)
   , ("scheduler", CUDA.Scheduler.run .cuda)

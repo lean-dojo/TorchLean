@@ -124,9 +124,10 @@ def Literal.render {format : Format} : Literal format → String
   | .binary32 bits => s!"__uint_as_float({bits.toNat}U)"
   | .binary64 bits => s!"__longlong_as_double((long long){bits.toNat}ULL)"
 
-/-- How an emitter spells scalars: the type name, literals, the four binary operations and the
-single-rounding fused multiply-add. A dialect without such an FMA gives an error for it, never a
-product followed by a sum. The native and configured binary emitters each supply one. -/
+/-- How an emitter spells scalars: the type name, literals, the four binary operations, the
+single-rounding fused multiply-add and the two conversions between scalars and indices. A dialect
+without such an FMA gives an error for it, never a product followed by a sum. The native and
+configured binary emitters each supply one. -/
 structure Dialect (α : Type) where
   /-- The scalar type name, such as `float`. -/
   scalar : String
@@ -137,6 +138,10 @@ structure Dialect (α : Type) where
   /-- The intrinsic name of the single-rounding fused multiply-add, such as `__fmaf_rn`, or an
   error for a dialect without one. -/
   fma : Except String String
+  /-- The text of the conversion of the scalar atom with the given text to an index. -/
+  toIndex : String → String
+  /-- The function name of the conversion of an index to a scalar, such as `__ull2float_rn`. -/
+  ofIndex : String
 
 /-- Remove an exact prefix and suffix, rejecting mismatched emitted syntax. -/
 def unframe (first last text : String) : Option String := do
@@ -291,6 +296,10 @@ inductive Primitive (α : Type) (ν : Ty → Type) : Ty → Type where
   | fma (x y z : Atom α ν .scalar) : Primitive α ν .scalar
   /-- Unsigned arithmetic on index atoms. -/
   | unsigned (value : Unsigned (Atom α ν .index)) : Primitive α ν .index
+  /-- The index of a scalar atom, by the arithmetic contract. -/
+  | toIndex (x : Atom α ν .scalar) : Primitive α ν .index
+  /-- The scalar of an index atom, by the arithmetic contract. -/
+  | ofIndex (x : Atom α ν .index) : Primitive α ν .scalar
   /-- A comparison of two scalar atoms. -/
   | compare (op : Compare) (x y : Atom α ν .scalar) : Primitive α ν .predicate
   /-- A comparison of two index atoms. -/
@@ -307,6 +316,8 @@ def Primitive.eval {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
   | .neg x => some (.ok (arithmetic.neg (x.eval values)))
   | .fma x y z => some (.ok (arithmetic.fma (x.eval values) (y.eval values) (z.eval values)))
   | .unsigned value => (value.eval (fun x => x.eval values)).map Except.ok
+  | .toIndex x => some (.ok (arithmetic.toIndex (x.eval values)))
+  | .ofIndex x => some (.ok (arithmetic.ofIndex (x.eval values)))
   | .compare op x y => some (.ok (arithmetic.compare op (x.eval values) (y.eval values)))
   | .indexCompare op x y => some (.ok (op.isTrueForIndices (x.eval values) (y.eval values)))
 
@@ -318,6 +329,8 @@ def Primitive.lower {α : Type} {Γ : List Ty} {ν : Ty → Type} {t : Ty}
   | .neg x => .neg (Atom.map names x)
   | .fma x y z => .fma (Atom.map names x) (Atom.map names y) (Atom.map names z)
   | .indexBinary op x y => .unsigned (Unsigned.lower op (Atom.map names x) (Atom.map names y))
+  | .toIndex x => .toIndex (Atom.map names x)
+  | .ofIndex x => .ofIndex (Atom.map names x)
   | .compare op x y => .compare op (Atom.map names x) (Atom.map names y)
   | .indexCompare op x y => .indexCompare op (Atom.map names x) (Atom.map names y)
 
@@ -656,6 +669,24 @@ def Format.intrinsic (format : Format) (op : ScalarOp) : String :=
   let name := match op with | .add => "add" | .sub => "sub" | .mul => "mul" | .div => "div"
   start ++ name ++ "_rn"
 
+/-- The CUDA text converting the scalar atom `x` of `format` to an index, as Lean's
+`lean_float32_to_uint64` and `lean_float_to_uint64` convert:
+`0 <= x ? (x < 2^64 ? trunc(x) : 2^64 - 1) : 0`. The guards give `0` at a NaN and below zero and
+saturate at `2^64` and above, so the truncating intrinsic `__float2ull_rz` or `__double2ull_rz`
+only sees values in `[0, 2^64)`, where its result is the truncation. The constants are exact
+words, as literals are. -/
+def Format.toIndex (format : Format) (x : String) : String :=
+  let (zero, limit, convert) := match format with
+    | .binary32 => ("__uint_as_float(0U)", "__uint_as_float(1602224128U)", "__float2ull_rz")
+    | .binary64 => ("__longlong_as_double((long long)0ULL)",
+        "__longlong_as_double((long long)4895412794951729152ULL)", "__double2ull_rz")
+  s!"({zero} <= {x} ? ({x} < {limit} ? {convert}({x}) : 18446744073709551615ULL) : 0ULL)"
+
+/-- The CUDA intrinsic that rounds an index to the nearest scalar of `format`, ties to even. -/
+def Format.ofIndex : Format → String
+  | .binary32 => "__ull2float_rn"
+  | .binary64 => "__ull2double_rn"
+
 /-- The round-to-nearest fused multiply-add intrinsic of each native format. -/
 def Format.fma : Format → String
   | .binary32 => "__fmaf_rn"
@@ -728,7 +759,7 @@ as `true` or `false`. -/
 /-- The dialect of a native format, which renders each literal from its checked word. -/
 abbrev Dialect.native {α : Type} (format : Format) (bits : α → UInt64) : Dialect α :=
   ⟨Format.typeName format, fun value => (Literal.ofBits format (bits value)).map Literal.render,
-    Format.intrinsic format, .ok (Format.fma format)⟩
+    Format.intrinsic format, .ok (Format.fma format), Format.toIndex format, Format.ofIndex format⟩
 
 /-- Emit a primitive expression. A load is a statement of its own (`Assignment.render`),
 checked or direct. -/
@@ -751,6 +782,12 @@ checked or direct. -/
       return s!"{name}({x}, {y}, {z})"
   | .unsigned value =>
       value.render (Atom.render dialect)
+  | .toIndex x => do
+      let x ← Atom.render dialect x
+      return dialect.toIndex x
+  | .ofIndex x => do
+      let x ← Atom.render dialect x
+      return s!"{dialect.ofIndex}({x})"
   | .compare op x y => do
       let x ← Atom.render dialect x
       let y ← Atom.render dialect y

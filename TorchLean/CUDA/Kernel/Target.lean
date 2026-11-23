@@ -92,6 +92,10 @@ inductive Primitive (α : Type) : List Ty → Ty → Type where
   | fma {Γ : List Ty} (x y z : Atom α (Var Γ) .scalar) : Primitive α Γ .scalar
   /-- A binary index operation with the semantics of `UInt64`. -/
   | indexBinary {Γ : List Ty} (op : IndexOp) (x y : Atom α (Var Γ) .index) : Primitive α Γ .index
+  /-- The index of a scalar atom. -/
+  | toIndex {Γ : List Ty} (x : Atom α (Var Γ) .scalar) : Primitive α Γ .index
+  /-- The scalar of an index atom. -/
+  | ofIndex {Γ : List Ty} (x : Atom α (Var Γ) .index) : Primitive α Γ .scalar
   /-- A comparison of two scalar atoms. -/
   | compare {Γ : List Ty} (op : Compare) (x y : Atom α (Var Γ) .scalar) : Primitive α Γ .predicate
   /-- A comparison of two index atoms. -/
@@ -123,6 +127,8 @@ def Primitive.eval {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
   | .neg x => .ok (arithmetic.neg (x.eval env.get))
   | .fma x y z => .ok (arithmetic.fma (x.eval env.get) (y.eval env.get) (z.eval env.get))
   | .indexBinary op x y => .ok (op.eval (x.eval env.get) (y.eval env.get))
+  | .toIndex x => .ok (arithmetic.toIndex (x.eval env.get))
+  | .ofIndex x => .ok (arithmetic.ofIndex (x.eval env.get))
   | .compare op x y => .ok (arithmetic.compare op (x.eval env.get) (y.eval env.get))
   | .indexCompare op x y => .ok (op.isTrueForIndices (x.eval env.get) (y.eval env.get))
 
@@ -152,6 +158,8 @@ def Primitive.rename {α : Type} {Γ Δ : List Ty} {t : Ty} (ρ : Renaming Γ Δ
   | .neg x => .neg (x.map ρ)
   | .fma x y z => .fma (x.map ρ) (y.map ρ) (z.map ρ)
   | .indexBinary op x y => .indexBinary op (x.map ρ) (y.map ρ)
+  | .toIndex x => .toIndex (x.map ρ)
+  | .ofIndex x => .ofIndex (x.map ρ)
   | .compare op x y => .compare op (x.map ρ) (y.map ρ)
   | .indexCompare op x y => .indexCompare op (x.map ρ) (y.map ρ)
 
@@ -205,6 +213,8 @@ def lower {α : Type} {Γ : List Ty} {t : Ty} : Expr α Γ t → Block α Γ t
   | .fma x y z => .bind (lower x) (.bind ((lower y).rename Var.succ)
       (.bind ((lower z).rename (fun v => .succ (.succ v)))
         (.compute (.fma (.var (.succ (.succ .zero))) (.var (.succ .zero)) (.var .zero)))))
+  | .toIndex x => .bind (lower x) (.compute (.toIndex (.var .zero)))
+  | .ofIndex x => .bind (lower x) (.compute (.ofIndex (.var .zero)))
   | .indexBinary op x y => .bind (lower x) (.bind ((lower y).rename Var.succ)
       (.compute (.indexBinary op (.var (.succ .zero)) (.var .zero))))
   | .compare op x y => .bind (lower x) (.bind ((lower y).rename Var.succ)
@@ -243,6 +253,12 @@ theorem eval_lower {α : Type} {Γ : List Ty} {t : Ty} (expr : Expr α Γ t)
   | fma x y z hx hy hz =>
       simp only [lower, Block.eval, Block.eval_rename, Primitive.eval, Atom.eval,
         Expr.eval, hx, hy, hz, Env.pull, Env.push]
+      rfl
+  | toIndex x hx =>
+      simp only [lower, Block.eval, Primitive.eval, Atom.eval, Expr.eval, hx, Env.push]
+      rfl
+  | ofIndex x hx =>
+      simp only [lower, Block.eval, Primitive.eval, Atom.eval, Expr.eval, hx, Env.push]
       rfl
   | indexBinary op x y hx hy =>
       simp only [lower, Block.eval, Block.eval_rename, Primitive.eval, Atom.eval,

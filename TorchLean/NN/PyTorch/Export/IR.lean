@@ -386,6 +386,12 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
   | ⟨_, _, .logicalOr⟩ => pure (call "torch.logical_or")
   | ⟨_, _, .logicalXor⟩ => pure (call "torch.logical_xor")
   | ⟨_, _, .select⟩ => pure (call "torch.where")
+  | ⟨_, _, .ltMask⟩ => pure (line s!"torch.lt({x 0}, {x 1}).to({dtype})")
+  | ⟨_, _, .leMask⟩ => pure (line s!"torch.le({x 0}, {x 1}).to({dtype})")
+  | ⟨_, _, .gtMask⟩ => pure (line s!"torch.gt({x 0}, {x 1}).to({dtype})")
+  | ⟨_, _, .geMask⟩ => pure (line s!"torch.ge({x 0}, {x 1}).to({dtype})")
+  -- A NaN condition differs from zero and selects the first branch, as `Tensor.ne` reads it.
+  | ⟨_, _, .selectMask⟩ => pure (line s!"torch.where({x 0} != 0, {x 1}, {x 2})")
   | ⟨_, _, .gelu .tanh⟩ =>
       pure (withLimits #[indent 4 "_y = torch.nn.functional.gelu(_xs, approximate='tanh')"])
   | ⟨_, _, .gelu .none⟩ =>

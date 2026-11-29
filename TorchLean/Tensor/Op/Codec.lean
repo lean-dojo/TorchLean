@@ -898,6 +898,31 @@ theorem decode_encode_ge (s : Shape) (e : Op.NumericElement) :
     decode (encode ⟨_, _, Op.ge (s := s) e⟩) = some ⟨_, _, Op.ge (s := s) e⟩ := by
   cases e <;> rfl
 
+/-- The round trip of `ltMask`. -/
+theorem decode_encode_ltMask (s : Shape) :
+    decode (encode ⟨_, _, Op.ltMask (s := s)⟩) = some ⟨_, _, Op.ltMask (s := s)⟩ :=
+  rfl
+
+/-- The round trip of `leMask`. -/
+theorem decode_encode_leMask (s : Shape) :
+    decode (encode ⟨_, _, Op.leMask (s := s)⟩) = some ⟨_, _, Op.leMask (s := s)⟩ :=
+  rfl
+
+/-- The round trip of `gtMask`. -/
+theorem decode_encode_gtMask (s : Shape) :
+    decode (encode ⟨_, _, Op.gtMask (s := s)⟩) = some ⟨_, _, Op.gtMask (s := s)⟩ :=
+  rfl
+
+/-- The round trip of `geMask`. -/
+theorem decode_encode_geMask (s : Shape) :
+    decode (encode ⟨_, _, Op.geMask (s := s)⟩) = some ⟨_, _, Op.geMask (s := s)⟩ :=
+  rfl
+
+/-- The round trip of `selectMask`. -/
+theorem decode_encode_selectMask (s : Shape) :
+    decode (encode ⟨_, _, Op.selectMask (s := s)⟩) = some ⟨_, _, Op.selectMask (s := s)⟩ :=
+  rfl
+
 /-- The round trip of `isNaN`. -/
 theorem decode_encode_isNaN (s : Shape) :
     decode (encode ⟨_, _, Op.isNaN (s := s)⟩) = some ⟨_, _, Op.isNaN (s := s)⟩ :=
@@ -1433,6 +1458,11 @@ theorem Op.decode_encode (op : Σ ins outs, Op ins outs) : Op.decode (Op.encode 
   case le => exact Op.Wire.decode_encode_le ..
   case gt => exact Op.Wire.decode_encode_gt ..
   case ge => exact Op.Wire.decode_encode_ge ..
+  case ltMask => exact Op.Wire.decode_encode_ltMask ..
+  case leMask => exact Op.Wire.decode_encode_leMask ..
+  case gtMask => exact Op.Wire.decode_encode_gtMask ..
+  case geMask => exact Op.Wire.decode_encode_geMask ..
+  case selectMask => exact Op.Wire.decode_encode_selectMask ..
   case isNaN => exact Op.Wire.decode_encode_isNaN ..
   case isInf => exact Op.Wire.decode_encode_isInf ..
   case isFinite => exact Op.Wire.decode_encode_isFinite ..

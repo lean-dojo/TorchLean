@@ -113,6 +113,46 @@ theorem rule?_ge_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s :
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
+/-- The rule of `Op.ltMask`: `Tensor.lt` read as the scalar, with no pullback to its detached
+inputs. -/
+theorem rule?_ltMask [Op.Capabilities α] {s : Shape} :
+    (Op.ltMask (s := s)).rule? (α := α) = some
+      { forward := fun xs =>
+          (Tensor.map (fun b => if b then (1 : α) else 0) (Tensor.lt xs.1 xs.2.1), ())
+        backward := fun _ _ => ((), (), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) } :=
+  rfl
+
+/-- The rule of `Op.leMask`: `Tensor.le` read as the scalar, with no pullback to its detached
+inputs. -/
+theorem rule?_leMask [Op.Capabilities α] {s : Shape} :
+    (Op.leMask (s := s)).rule? (α := α) = some
+      { forward := fun xs =>
+          (Tensor.map (fun b => if b then (1 : α) else 0) (Tensor.le xs.1 xs.2.1), ())
+        backward := fun _ _ => ((), (), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) } :=
+  rfl
+
+/-- The rule of `Op.gtMask`: `Tensor.gt` read as the scalar, with no pullback to its detached
+inputs. -/
+theorem rule?_gtMask [Op.Capabilities α] {s : Shape} :
+    (Op.gtMask (s := s)).rule? (α := α) = some
+      { forward := fun xs =>
+          (Tensor.map (fun b => if b then (1 : α) else 0) (Tensor.gt xs.1 xs.2.1), ())
+        backward := fun _ _ => ((), (), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) } :=
+  rfl
+
+/-- The rule of `Op.geMask`: `Tensor.ge` read as the scalar, with no pullback to its detached
+inputs. -/
+theorem rule?_geMask [Op.Capabilities α] {s : Shape} :
+    (Op.geMask (s := s)).rule? (α := α) = some
+      { forward := fun xs =>
+          (Tensor.map (fun b => if b then (1 : α) else 0) (Tensor.ge xs.1 xs.2.1), ())
+        backward := fun _ _ => ((), (), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) } :=
+  rfl
+
 /-- The rule of `Op.isNaN`. -/
 theorem rule?_isNaN [Op.Capabilities α] {s : Shape} :
     (Op.isNaN (s := s)).rule? (α := α) = some

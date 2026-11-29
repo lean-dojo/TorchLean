@@ -707,6 +707,19 @@ theorem rule?_select_integer [Op.Capabilities α] {s : Shape} {signed : Bool} {w
         backward := fun _ _ => ((), (), (), ()) } :=
   rfl
 
+/-- The rule of `Op.selectMask`: `select` on the condition `xs.1 ≠ 0`, which receives no
+pullback. -/
+theorem rule?_selectMask [Op.Capabilities α] {s : Shape} :
+    (Op.selectMask (s := s)).rule? (α := α) = some
+      { forward := fun xs =>
+          (Tensor.select (Tensor.ne xs.1 (Tensor.full _ 0)) xs.2.1 xs.2.2.1, ())
+        backward := fun xs g =>
+          let (dx, dy) := Tensor.selectBackward (Tensor.ne xs.1 (Tensor.full _ 0)) g.1
+          ((), dx, dy, ())
+        jvp? := some fun xs dxs =>
+          (Tensor.select (Tensor.ne xs.1 (Tensor.full _ 0)) dxs.2.1 dxs.2.2.1, ()) } :=
+  rfl
+
 /-- The rule of `Op.lerp`. -/
 theorem rule?_lerp [Op.Capabilities α] {s : Shape} :
     (Op.lerp (s := s)).rule? (α := α) = some

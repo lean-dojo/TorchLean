@@ -27,6 +27,7 @@ public section
 namespace TorchLean.Coverage.Indexing
 
 #roundoff_coverage
-  indexing := Op.maskedSoftmax, Op.topKMask, Op.bernoulliMask
+  indexing :=
+    Op.maskedSoftmax, Op.topKMask, Op.bernoulliMask, Op.ltMask, Op.leMask, Op.gtMask, Op.geMask
 
 end TorchLean.Coverage.Indexing

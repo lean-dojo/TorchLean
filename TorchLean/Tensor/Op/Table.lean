@@ -55,7 +55,9 @@ input, `attention` (scaled dot-product attention), `attentionFromScores` (its we
 the score product) and the fused `multiheadAttention` (over any leading axes). The reductions are
 `reduce` (a sum, product, maximum or minimum over any axes) and `mean`, and `maskedSoftmax` is the
 softmax of the entries a Boolean mask input allows. `topKMask` and `bernoulliMask` are masks of the
-scalar with no gradient, `rfft` and `irfft` are real Fourier transforms along any axis, and
+scalar with no gradient, `ltMask`, `leMask`, `gtMask` and `geMask` are the ordered comparisons of
+two recorded nodes as such a mask, `selectMask` is `select` on a mask of the scalar, `rfft` and
+`irfft` are real Fourier transforms along any axis, and
 `selectiveScan` is a diagonal scan along any axis. `randUniform` and `randn` are keyed. `custom`
 has no table rule; its checked node program supplies node-local semantics. Operators whose
 per-frontend definitions differ in
@@ -689,6 +691,24 @@ inductive Op : List Port → List Port → Type where
   /-- Whether each entry of the first input is at least the second's, with frozen inputs. -/
   | ge {s : Shape} (e : Op.NumericElement := .scalar) :
       Op [e.port .frozen s, e.port .frozen s] [.bool s]
+  /-- `1` where an entry of the first input is below the second's and `0` elsewhere, `Op.lt` read
+  as the scalar (`Op.cast .bool`). Both inputs are detached: a recorded node is a parent of the
+  result and receives no gradient, and the result needs none. -/
+  | ltMask {s : Shape} : Op [.detached s, .detached s] [.value s]
+  /-- `1` where an entry of the first input is at most the second's and `0` elsewhere, `Op.le`
+  read as the scalar, with detached inputs as `ltMask`. -/
+  | leMask {s : Shape} : Op [.detached s, .detached s] [.value s]
+  /-- `1` where an entry of the first input is above the second's and `0` elsewhere, `Op.gt` read
+  as the scalar, with detached inputs as `ltMask`. -/
+  | gtMask {s : Shape} : Op [.detached s, .detached s] [.value s]
+  /-- `1` where an entry of the first input is at least the second's and `0` elsewhere, `Op.ge`
+  read as the scalar, with detached inputs as `ltMask`. -/
+  | geMask {s : Shape} : Op [.detached s, .detached s] [.value s]
+  /-- `select` with the condition a detached scalar input read as `condition ≠ 0` (PyTorch's
+  `where` on a mask of the scalar): `x` where the condition is nonzero, a NaN included, and `y`
+  where it is a zero of either sign. The pullbacks to `x` and `y` are those of `select`, and the
+  condition is a parent that receives no gradient. -/
+  | selectMask {s : Shape} : Op [.detached s, .value s, .value s] [.value s]
   /-- Whether each entry of the frozen input is a NaN. -/
   | isNaN {s : Shape} : Op [.frozen s] [.bool s]
   /-- Whether each entry of the frozen input is an infinity. -/

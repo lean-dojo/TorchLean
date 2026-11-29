@@ -28,6 +28,6 @@ namespace TorchLean.Coverage.Elementwise
 
 #roundoff_coverage
   elementwise :=
-    Op.max, Op.min, Op.clamp, Op.fmax, Op.fmin, Op.nanToNum, Op.select
+    Op.max, Op.min, Op.clamp, Op.fmax, Op.fmin, Op.nanToNum, Op.select, Op.selectMask
 
 end TorchLean.Coverage.Elementwise

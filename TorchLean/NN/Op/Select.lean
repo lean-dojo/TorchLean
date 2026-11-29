@@ -702,4 +702,23 @@ theorem select_prod_backward_eq_adjoint {s : Shape} (cond : Tensor Bool s) (x y 
         (WithLp.toLp 2 (x, y))).adjoint δ := by
   op_deriv
 
+/-- At a fixed condition, the forward of `Op.selectMask` is differentiable in its two value inputs
+together, on their L2 product, and its pair of pullbacks is the adjoint of that derivative. -/
+@[op_cert TorchLean.Op.selectMask derivative 1 2]
+theorem selectMask_prod_backward_eq_adjoint {s : Shape} (cond x y δ : Tensor ℝ s) :
+    DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
+        (((Op.selectMask (s := s)).rule? (α := ℝ) |>.get rfl).forward
+          (cond, p.fst, p.snd, ())).1)
+      (WithLp.toLp 2 (x, y)) ∧
+    WithLp.toLp 2
+        ((((Op.selectMask (s := s)).rule? (α := ℝ) |>.get rfl).backward
+          (cond, x, y, ()) (δ, ())).2.1,
+        (((Op.selectMask (s := s)).rule? (α := ℝ) |>.get rfl).backward
+          (cond, x, y, ()) (δ, ())).2.2.1) =
+      (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
+        (((Op.selectMask (s := s)).rule? (α := ℝ) |>.get rfl).forward
+          (cond, p.fst, p.snd, ())).1)
+        (WithLp.toLp 2 (x, y))).adjoint δ := by
+  op_deriv
+
 end TorchLean

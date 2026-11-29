@@ -1607,6 +1607,34 @@ def Op.rule? [Op.Capabilities α] :
       { forward := fun xs => (Random.mask key xs.1.item, ())
         backward := fun _ _ => ((), ())
         jvp? := some fun _ _ => (Tensor.full _ 0, ()) }
+  | _, _, .ltMask => some
+      { forward := fun xs =>
+          (Tensor.map (fun b => if b then (1 : α) else 0) (Tensor.lt xs.1 xs.2.1), ())
+        backward := fun _ _ => ((), (), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) }
+  | _, _, .leMask => some
+      { forward := fun xs =>
+          (Tensor.map (fun b => if b then (1 : α) else 0) (Tensor.le xs.1 xs.2.1), ())
+        backward := fun _ _ => ((), (), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) }
+  | _, _, .gtMask => some
+      { forward := fun xs =>
+          (Tensor.map (fun b => if b then (1 : α) else 0) (Tensor.gt xs.1 xs.2.1), ())
+        backward := fun _ _ => ((), (), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) }
+  | _, _, .geMask => some
+      { forward := fun xs =>
+          (Tensor.map (fun b => if b then (1 : α) else 0) (Tensor.ge xs.1 xs.2.1), ())
+        backward := fun _ _ => ((), (), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) }
+  | _, _, .selectMask => some
+      { forward := fun xs =>
+          (Tensor.select (Tensor.ne xs.1 (Tensor.full _ 0)) xs.2.1 xs.2.2.1, ())
+        backward := fun xs g =>
+          let (dx, dy) := Tensor.selectBackward (Tensor.ne xs.1 (Tensor.full _ 0)) g.1
+          ((), dx, dy, ())
+        jvp? := some fun xs dxs =>
+          (Tensor.select (Tensor.ne xs.1 (Tensor.full _ 0)) dxs.2.1 dxs.2.2.1, ()) }
   | _, _, .rfft dim n _ => some
       { forward := fun xs => (Tensor.rfft dim n xs.1, ())
         backward := fun _ g => (Tensor.rfftBackward dim n g.1, ())

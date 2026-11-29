@@ -689,7 +689,9 @@ softmax logSoftmax maskedSoftmax
 ## Predicates, Selection, Words, And Conversion
 
 Comparisons and logic have Boolean outputs; `select` is the tensor form of `where`, and `cast`
-converts Booleans or indices to the graph's scalar element. Word operations are specified in
+converts Booleans or indices to the graph's scalar element. `ltMask`, `leMask`, `gtMask` and
+`geMask` are the ordered comparisons as masks of the scalar, which a tape records with their
+operands as parents, and `selectMask` is `select` on such a mask. Word operations are specified in
 {src "TorchLean/Tensor/Word.lean"}[`Tensor.Word`], with equation lemmas in
 {src "TorchLean/Tensor/Op/Table/Compare.lean"}[`Op.Table.Compare`] and
 {src "TorchLean/Tensor/Op/Table/Word.lean"}[`Op.Table.Word`]. Shift direction, word width,
@@ -698,6 +700,7 @@ Predicates make NaN and infinity tests visible to proofs and importers.
 
 ```operators
 eq ne lt le gt ge isNaN isInf isFinite
+ltMask leMask gtMask geMask selectMask
 logicalNot logicalAnd logicalOr logicalXor
 select cast
 bitwiseAnd bitwiseOr bitwiseXor bitwiseNot

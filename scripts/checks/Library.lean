@@ -241,6 +241,7 @@ import TorchLeanTest.Tensor.Elementary
 import TorchLeanTest.Tensor.Elementwise
 import TorchLeanTest.Tensor.Frexp
 import TorchLeanTest.Tensor.Fma
+import TorchLeanTest.Tensor.Mask
 import TorchLeanTest.Tensor.OnlineSoftmax
 import TorchLeanTest.Tensor.Operations
 import TorchLeanTest.Tensor.Order

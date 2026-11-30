@@ -81,7 +81,7 @@ def reduction {ins outs : List Port} : Op ins outs → ReductionPolicy
   -- Moves and selections of entries, random sources and masks add no terms.
   | .sort .. | .topk .. | .randUniform .. | .randn .. | .reshape .. | .permute .. | .flip ..
   | .indices .. | .slice .. | .indexAt .. | .cat .. | .topKMask .. | .bernoulliMask ..
-    => .notApplicable
+  | .ltMask | .leMask | .gtMask | .geMask | .selectMask => .notApplicable
   | .reduce (order := order) .. | .mean (order := order) .. | .contract (order := order) ..
   | .matmul (order := order) .. | .pool (order := order) .. | .cumsum (order := order) ..
   | .cumprod (order := order) .. | .cummax (order := order) .. | .cummin (order := order) ..

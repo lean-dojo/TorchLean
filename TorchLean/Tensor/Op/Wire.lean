@@ -555,6 +555,11 @@ def Op.encode : (Σ ins outs, Op ins outs) → Op.Wire
   | ⟨_, _, @Op.le s e⟩ => ⟨formatVersion, "le", [.shape s, .element e.toElement]⟩
   | ⟨_, _, @Op.gt s e⟩ => ⟨formatVersion, "gt", [.shape s, .element e.toElement]⟩
   | ⟨_, _, @Op.ge s e⟩ => ⟨formatVersion, "ge", [.shape s, .element e.toElement]⟩
+  | ⟨_, _, @Op.ltMask s⟩ => ⟨formatVersion, "ltMask", [.shape s]⟩
+  | ⟨_, _, @Op.leMask s⟩ => ⟨formatVersion, "leMask", [.shape s]⟩
+  | ⟨_, _, @Op.gtMask s⟩ => ⟨formatVersion, "gtMask", [.shape s]⟩
+  | ⟨_, _, @Op.geMask s⟩ => ⟨formatVersion, "geMask", [.shape s]⟩
+  | ⟨_, _, @Op.selectMask s⟩ => ⟨formatVersion, "selectMask", [.shape s]⟩
   | ⟨_, _, @Op.isNaN s⟩ => ⟨formatVersion, "isNaN", [.shape s]⟩
   | ⟨_, _, @Op.isInf s⟩ => ⟨formatVersion, "isInf", [.shape s]⟩
   | ⟨_, _, @Op.isFinite s⟩ => ⟨formatVersion, "isFinite", [.shape s]⟩
@@ -907,6 +912,11 @@ def Op.decode (wire : Op.Wire) : Option (Σ ins outs, Op ins outs) :=
     | "ge", [.shape s, .element e'] => do
         let e ← e'.numeric?
         pure ⟨_, _, Op.ge (s := s) e⟩
+    | "ltMask", [.shape s] => some ⟨_, _, Op.ltMask (s := s)⟩
+    | "leMask", [.shape s] => some ⟨_, _, Op.leMask (s := s)⟩
+    | "gtMask", [.shape s] => some ⟨_, _, Op.gtMask (s := s)⟩
+    | "geMask", [.shape s] => some ⟨_, _, Op.geMask (s := s)⟩
+    | "selectMask", [.shape s] => some ⟨_, _, Op.selectMask (s := s)⟩
     | "isNaN", [.shape s] => some ⟨_, _, Op.isNaN (s := s)⟩
     | "isInf", [.shape s] => some ⟨_, _, Op.isInf (s := s)⟩
     | "isFinite", [.shape s] => some ⟨_, _, Op.isFinite (s := s)⟩

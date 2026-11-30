@@ -645,7 +645,7 @@ zero convention changes the function being verified.
 
 ```operators
 add sub mul div neg abs sqrt rsqrt cbrt reciprocal
-square pow scale fmod remainder hypot copysign
+square pow powValue scale fmod remainder hypot copysign
 nextafter frexp fma lerp addcmul addcdiv nanToNum fullLike
 safeDiv safeInv safeLog smoothAbs
 max min fmax fmin clamp

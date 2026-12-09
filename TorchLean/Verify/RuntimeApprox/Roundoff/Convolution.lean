@@ -44,11 +44,10 @@ entry, so a sum over an index box is an ordinary fold of the entries. A loop tha
 into a tensor at runtime index lists is read at one coordinate, where only the additions whose
 index list names that coordinate act.
 
-The forward maps of grouped, dilated convolution with asymmetric zero padding (on a channels-first
-sample and on any layout), of average pooling and of smooth max pooling over any axes, and the
-average-pooling VJP over any axes, have mixed bounds for every IEEE format under range conditions
-on the values they compute. Max pooling is exact: it returns an input entry, or zero for a window
-with no input cell.
+The forward maps of grouped, dilated convolution with asymmetric zero padding on any layout, of
+average pooling and of smooth max pooling over any axes, and the average-pooling VJP over any axes,
+have mixed bounds for every IEEE format under range conditions on the values they compute. Max
+pooling is exact: it returns an input entry, or zero for a window with no input cell.
 -/
 
 public section
@@ -56,103 +55,76 @@ public section
 namespace TorchLean.Roundoff
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
-open Conv
 
 variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : Type}
   [ExecFloat.ModelCodec plan (Model format) code]
 
 local notation "Value" => ExecFloat (Configured.Family format code plan)
 
-/-! ## Convolution -/
-
-/-- Grouped, dilated convolution with asymmetric zero padding, at any spatial rank: the
-contraction over the group's input channels and the kernel cells keeps its accumulated mixed
-error, and adding the bias rounds once more. -/
-roundoff mixed theorem grouped_conv_error :=
-  fun [Storage Value] {d inC outC : Nat}
-    {kernel stride dilation paddingBefore paddingAfter inSpatial : Tensor Nat [d]} (groups : Nat)
-    (weights : Tensor Value (outC :: inC :: kernel.data.toList))
-    (bias : Tensor Value [outC])
-    (input : Tensor Value (inC :: inSpatial.data.toList))
-    (index : Shape.Coord (outC :: (outSpatialDilated inSpatial kernel stride
-      dilation paddingBefore paddingAfter).data.toList))
-    (_hformat : format.isIEEE = true) =>
-    ExecFloat.Binary.toReal (grouped (stride := stride) (dilation := dilation)
-      (paddingBefore := paddingBefore) (paddingAfter := paddingAfter) groups weights bias input
-      index)
-
 /-! ## Pooling -/
 
 /-- Average pooling over any axes that counts padding divides the window's sum by the count
 `poolCount true`, which is positive (`Tensor.poolCount_true_pos`). The count is not cast, so the
 quotient carries the sum's mixed error and rounds once. -/
-roundoff mixed theorem avg_pool_error :=
-  fun [Storage Value] {s : Shape} (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool)
+roundoff mixed theorem avg_pool_mixedError :=
+  fun [Storage Value] {s : Shape} (window : Shape.Window s.rank) (ceilMode : Bool)
     (x : Tensor Value s)
-    (index : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord)
+    (index : (s.pool window ceilMode).Coord)
     (_hformat : format.isIEEE = true) =>
-    ExecFloat.Binary.toReal (Tensor.pool (.avg true) x dims kernel stride padLow
-      padHigh dilation ceilMode index)
+    ExecFloat.Binary.toReal ((Tensor.pool (.avg true) x window ceilMode) index)
 
 /-- Average pooling that counts only input cells divides by the count `poolCount false`, which is
 zero for a window over padding only, so the bound also asks `u * |n| < |n|` of the count `n`, which
 fails at zero, as the division by the cast count does. -/
-roundoff mixed theorem avg_pool_exclude_pad_error :=
-  fun [Storage Value] {s : Shape} (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool)
+roundoff mixed theorem avg_pool_exclude_pad_mixedError :=
+  fun [Storage Value] {s : Shape} (window : Shape.Window s.rank) (ceilMode : Bool)
     (x : Tensor Value s)
-    (index : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord)
+    (index : (s.pool window ceilMode).Coord)
     (_hformat : format.isIEEE = true) =>
-    ExecFloat.Binary.toReal (Tensor.pool (.avg false) x dims kernel stride padLow
-      padHigh dilation ceilMode index)
+    ExecFloat.Binary.toReal ((Tensor.pool (.avg false) x window ceilMode) index)
 
 /-- Max pooling over any axes returns the input entry at the cell `poolIndices` selects, or zero
 for a window with no input cell, so it is exact. -/
 roundoff theorem max_pool_exact :=
-  fun [Storage Value] {s : Shape} (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool)
+  fun [Storage Value] {s : Shape} (window : Shape.Window s.rank) (ceilMode : Bool)
     (x : Tensor Value s)
-    (index : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord)
+    (index : (s.pool window ceilMode).Coord)
     (_hformat : format.isIEEE = true) =>
-    ExecFloat.Binary.toReal
-      (Tensor.pool .max x dims kernel stride padLow padHigh dilation ceilMode index)
+    ExecFloat.Binary.toReal ((Tensor.pool .max x window ceilMode) index)
 
 /-- Smooth max pooling over any axes has a mixed bound against its log-sum-exp in real arithmetic:
 the pivot plus the logarithm of the sum of the shifted exponentials, times `1 / beta`. -/
-roundoff mixed theorem smooth_max_pool_error :=
-  fun [Storage Value] {s : Shape} (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool) (beta : Value)
+roundoff mixed theorem smoothMaxPool_mixedError :=
+  fun [Storage Value] {s : Shape} (window : Shape.Window s.rank) (ceilMode : Bool) (beta : Value)
     (x : Tensor Value s)
-    (index : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord)
+    (index : (s.pool window ceilMode).Coord)
     (_hformat : format.isIEEE = true) =>
-    ExecFloat.Binary.toReal
-      (Tensor.smoothMaxPool beta x dims kernel stride padLow padHigh dilation ceilMode index)
+    ExecFloat.Binary.toReal (Tensor.smoothMaxPool beta x window ceilMode index)
 
 /-- The average-pooling VJP over any axes adds each output gradient, divided by the count of its
 window, into the input cells of its window. At one input coordinate only the windows that contain
 it act, and the error there is absolute. -/
-roundoff mixed theorem avg_pool_backward_error :=
-  fun [Storage Value] {s : Shape} (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode countIncludePad : Bool)
+roundoff mixed theorem avg_pool_backward_mixedError :=
+  fun [Storage Value] {s : Shape} (window : Shape.Window s.rank) (ceilMode countIncludePad : Bool)
     (x : Tensor Value s)
-    (g : Tensor Value (s.pool dims kernel stride padLow padHigh dilation ceilMode))
+    (g : Tensor Value (s.pool window ceilMode))
     (index : s.Coord) (_hformat : format.isIEEE = true) =>
-    ExecFloat.Binary.toReal (Tensor.poolBackward (.avg countIncludePad) x dims kernel stride padLow
-      padHigh dilation ceilMode g index)
+    ExecFloat.Binary.toReal (Tensor.poolBackward (.avg countIncludePad) x window ceilMode g index)
 
 /-! ## Convolution on any layout -/
 
 /-- Convolution with dimension numbers, input and kernel dilation, feature and batch groups and
 asymmetric zero padding, at any number of spatial axes: the fold over the kernel's input features
 and window keeps its accumulated mixed error. -/
-roundoff mixed theorem conv_error :=
+roundoff mixed theorem conv_mixedError :=
   fun [Storage Value] {s t : Shape} {r : Nat} (dims : Shape.ConvDims s t r)
     (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat)
+    (valid : dims.Valid stride inputDilation dilation groups batchGroups)
     (x : Tensor Value s) (w : Tensor Value t)
     (index : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord)
     (_hformat : format.isIEEE = true) =>
     ExecFloat.Binary.toReal
-      (Tensor.conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups index)
+      ((Tensor.conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups
+        valid) index)
 
 end TorchLean.Roundoff

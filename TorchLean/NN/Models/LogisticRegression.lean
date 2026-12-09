@@ -6,8 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Layers.Activation
-public import TorchLean.Tensor.Contract
+public import TorchLean.NN.Models.LinearRegression
 
 /-!
 # Logistic regression (spec model)
@@ -26,17 +25,22 @@ PyTorch analogue:
 - training is a plain gradient-descent loop (similar to `torch.optim.SGD`), written for clarity
   and auditability over speed.
 
-Training represents the intercept by appending a column of ones to the input matrix.
-
-`lossGradient` is the gradient in `w` of `torch.nn.BCEWithLogitsLoss` with `reduction="sum"` on
-the logits `X w`, derived by hand for the model of Bishop's Section 4.3.2. That loss's default
-`"mean"` divides it by `n`.
+The training objective, the negative log-likelihood of Bishop's Section 4.3.2 summed over the
+observations, is `torch.nn.BCEWithLogitsLoss` with `reduction="sum"` on the logits, whose default
+`"mean"` divides it by `n`. It is written once, in `LogisticRegression.objective`, with registered
+operators: `Loss.binaryCrossEntropyWithLogits` on the logits of `LinearRegression.predictions`. Its
+gradient comes from the tape (`autograd.Program.grad`'s typed graph, or an eager session on the CPU
+or CUDA), and its value from the pure interpreter `Ops Id α`. No backward pass is written by hand.
 
 Numerical note:
-PyTorch often uses `BCEWithLogitsLoss` for stability, because it works on the logits and never
-forms the sigmoid. `lossGradient` forms the residual `σ(z) - y` and controls its rounding:
-for `|z| < 1` it sums `1/2 - y` and `tanh(z/2)/2` separately, and for target `1` with `|z| ≥ 1`
-it computes `σ(z) - 1` as `-σ(-z)`.
+`Loss.binaryCrossEntropyWithLogits` is the operator `Op.binaryCrossEntropyWithLogits`,
+`y * softplus(-z) + (1 - y) * softplus(z)` with a term of zero weight dropped, so a correct infinite
+logit costs `0`, not `0 · ∞ = NaN`. Its derivative in a logit is `(1 - y) σ(z) - y σ(-z)`: `-σ(-z)`
+for target `1` and `σ(z)` for target `0`. Neither subtracts the label from a
+probability, so the small tail `σ(-z)` of a confidently correct logit survives where
+`σ(z) - 1` would round to zero, as it does in PyTorch's `BCEWithLogitsLoss`. A batch whose positive
+and negative rows nearly cancel sums residuals near `±1/2`, so its gradient carries an absolute
+rounding error of about `2⁻⁵³` per row, as PyTorch's does.
 
 References:
 
@@ -47,8 +51,10 @@ References:
 
 ## Implementation status
 
-No API builder implements this model, and no theorem is proved about it. It is a reference
-definition only.
+No API builder implements this model, and no theorem is proved about it.
+`TorchLeanTest/Models/LogisticRegression.lean` checks the values and the tape gradients against
+PyTorch and central differences, and `fit` against scikit-learn's maximum-likelihood fit, and
+`TorchLeanTest/CUDA/LogisticRegression.lean` runs the training on CUDA.
 -/
 
 @[expose] public section
@@ -56,80 +62,66 @@ definition only.
 
 namespace TorchLean
 
-open FloatLib.Numerics (MathFunctions)
-
 variable {α : Type} [Storage α] [Context α]
 
 open TorchLean.Tensor
 
-/-- Parameters for logistic regression: a weight vector `w` and a scalar intercept `b`.
+/-- The parameters of logistic regression, a weight vector `w` and a bias `b`: the affine pack
+`LinearRegression α p`, whose `forward` gives the logits. The name is the type of a logistic model
+so that dot notation on it reaches this namespace: `model.loss X y` is the cross-entropy
+`LogisticRegression.loss`, where on a `LinearRegression α p` it is the mean squared error. -/
+abbrev LogisticRegression (p : ℕ) (α : Type) [Storage α] := LinearRegression α p
 
-The intercept is a separate field, while `LogisticRegression.fit` learns all `p + 1` parameters
-together on inputs with a trailing column of ones and splits them at the end.
--/
-structure LogisticRegression (p : ℕ) (α : Type) [Storage α] where
-  /-- `p`-dimensional weight vector `w`. -/
-  weights : Tensor α [p]
-  /-- Scalar intercept term `b`. -/
-  intercept : α
+namespace LogisticRegression
 
-/-- Append a column of ones to an `n × p` design matrix, so that the affine model `X w + b`
-becomes one matrix-vector product with the `(p + 1)`-vector of parameters `[w, b]`.
--/
-def LogisticRegression.augmentWithOnes {α : Type} [Storage α] [One α]
-    {n p : ℕ} (X : Tensor α [n, p]) :
-  Tensor α [n, p + 1] :=
-  Tensor.dim (fun i =>
-    let row := Tensor.unstack X ⟨i.val, i.isLt⟩
-    Tensor.dim (fun j =>
-      if h : j.val < p then
-        Tensor.unstack row ⟨j.val, h⟩
-      else
-        -- Final "bias feature" (j = p).
-        Tensor.scalar 1))
+section Objective
 
-/-- Gradient `Xᵀ (σ(Xw) - y)` of the logistic negative log-likelihood, summed over the `n`
-observations, for labels `y ∈ {0,1}` and without regularization.
+open Ops
 
-Callers who want the gradient of the mean loss divide by `n`. Each coordinate is a pair of
-Kahan-compensated sums over the rows. At `w = 0` every probability is `1/2`, so a single row with
-label `1` and feature `2` gives `-1` in that coordinate.
--/
-def LogisticRegression.lossGradient {n p : ℕ} (X : Tensor α [n, p + 1])
-  (y : Tensor α [n]) (w : Tensor α [p + 1]) :
-  Tensor α [p + 1] :=
-  let logits := Tensor.contract X w _ _ [n] .matVec
-  -- For |z| < 1, σ(z) - y = (1/2 - y) + tanh(z/2)/2. Keep the two parts separate:
-  -- rounding their sum near ±1/2 can discard the small contribution left after
-  -- positive and negative examples cancel in a balanced batch.
-  let offsets := Tensor.map (fun logit =>
-    if Context.gtBool (1 : α) (MathFunctions.abs logit) then MathFunctions.tanh (logit / 2) / 2
-    else 0) logits
-  let residuals : Tensor α [n] := Tensor.dim fun i =>
-    let logit := Tensor.getScalar logits i
-    let target := Tensor.getScalar y i
-    Tensor.scalar <| if Context.gtBool (1 : α) (MathFunctions.abs logit) then (1 : α) / 2 - target
-      -- For |z| ≥ 1 and target 1, the residual σ(z) - 1 is computed as -σ(-z), keeping the small
-      -- exponential tail that subtracting one would erase once σ(z) rounds to one. A target with
-      -- primal 1 can carry a tangent, and the `1 - target` term, zero in value, gives the residual
-      -- its derivative -1 with respect to that target.
-      else if target == (1 : α) then (1 - target) - Context.sigmoid (-logit)
-      else Context.sigmoid logit - target
-  -- Kahan-compensate the two sums separately and add them only after the reduction, which keeps
-  -- the centered contribution and leaves the gradient a plain sum over observations.
-  let accumulate (total correction term : α) : α × α :=
-    let adjusted := term - correction
-    let next := total + adjusted
-    (next, (next - total) - adjusted)
-  Tensor.dim fun j =>
-    let ((residualSum, _), (offsetSum, _)) :=
-      (List.finRange n).foldl (fun ((residualSum, residualCorrection),
-          (offsetSum, offsetCorrection)) i =>
-        let feature := Tensor.get2 X i j
-        (accumulate residualSum residualCorrection (Tensor.getScalar residuals i * feature),
-          accumulate offsetSum offsetCorrection (Tensor.getScalar offsets i * feature)))
-        (((0 : α), (0 : α)), ((0 : α), (0 : α)))
-    Tensor.scalar (residualSum + offsetSum)
+variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+
+/-- The negative log-likelihood `Σ_i softplus(z_i) - y_i z_i` of the logits `z = X w + b`, as
+`Loss.binaryCrossEntropyWithLogits` with `reduction = .sum`. For labels `y ∈ {0,1}` it is the summed
+`BCEWithLogitsLoss`; other targets in `[0,1]` give the soft-label cross-entropy. -/
+def objective {batch p : Nat}
+    (weight : Ref (m := m) (α := α) [p]) (bias : Ref (m := m) (α := α) .scalar)
+    (input : Ref (m := m) (α := α) [batch, p]) (target : Ref (m := m) (α := α) [batch]) :
+    m (Ref (m := m) (α := α) .scalar) := do
+  Loss.binaryCrossEntropyWithLogits (m := m) (α := α)
+    (← LinearRegression.predictions (m := m) (α := α) weight bias input) target .sum
+
+end Objective
+
+/-- The shapes of the inputs `[input, target]` of `objectiveProgram`. -/
+abbrev inputShapes (batch p : Nat) : List Shape := [[batch, p], [batch]]
+
+/-- `objective` as a program over the weight and the bias followed by the input and the target,
+the argument order of `autograd.Program.grad`. -/
+def objectiveProgram (batch p : Nat) :
+    ∀ {β : Type}, [Storage β] → [Context β] →
+      Program β (LinearRegression.parameterShapes p ++ inputShapes batch p) .scalar :=
+  fun {β} _ _ {m} _ _ => fun weight bias input target =>
+    objective (α := β) (m := m) weight bias input target
+
+/-- The value of `objective` at `model`, in the pure interpreter. -/
+def loss {batch p : ℕ} (model : LogisticRegression p α) (X : Tensor α [batch, p])
+    (y : Tensor α [batch]) : Tensor α .scalar :=
+  Id.run (objective (m := Id) (α := α) model.weight (Tensor.scalar model.bias) X y)
+
+/-- The value of `objective` and its gradient with respect to the weight and the bias,
+`LinearRegression.gradient` of `objectiveProgram`. -/
+def objectiveGrad {batch p : ℕ} (model : LogisticRegression p α) (X : Tensor α [batch, p])
+    (y : Tensor α [batch]) : IO (Tensor α .scalar × LogisticRegression p α) :=
+  LinearRegression.gradient (objectiveProgram batch p) model (.cons X (.cons y .nil))
+
+/-- One step of gradient descent on `objective`: returns the objective at `model` and the model
+after `θ ← θ - lr * ∇θ`. -/
+def trainStep {batch p : ℕ} (model : LogisticRegression p α) (X : Tensor α [batch, p])
+    (y : Tensor α [batch]) (lr : α) : IO (Tensor α .scalar × LogisticRegression p α) := do
+  let (value, gradient) ← objectiveGrad model X y
+  pure (value, LinearRegression.descend model gradient lr)
+
+end LogisticRegression
 
 /-- A training label outside the binary encoding expected by logistic regression. -/
 inductive LogisticRegression.FitError where
@@ -137,80 +129,51 @@ inductive LogisticRegression.FitError where
   | invalidLabel (row : Nat)
   deriving Repr, BEq
 
-/-- Fit binary logistic regression by `iterations` full-batch gradient-descent steps with rate
-`lr` from zero parameters, after checking the label encoding.
+/-- Fit binary logistic regression by `iterations` full-batch `trainStep`s with rate `lr` from zero
+parameters, after checking the label encoding.
 
 Each target must equal `0` or `1` under the scalar context's equality, so signed SVM labels and
 soft targets give `invalidLabel` with the first offending row. Callers studying other target
-conventions can use `lossGradient`, which accepts any targets.
+conventions can call `trainStep`, which accepts any targets.
 
 The objective is a sum over observations, so duplicating the dataset doubles the gradient.
 An empty dataset has zero gradient and returns the zero initial parameters.
 -/
 def LogisticRegression.fit {n p : ℕ} (X : Tensor α [n, p]) (y : Tensor α [n])
     (lr : α) (iterations : Nat) :
-    Except LogisticRegression.FitError (LogisticRegression p α) := do
+    IO (Except LogisticRegression.FitError (LogisticRegression p α)) := do
   for i in List.finRange n do
     let label := Tensor.getScalar y i
     unless label == (0 : α) || label == (1 : α) do
-      throw (.invalidLabel i.val)
-  let augmentedInputs := augmentWithOnes X
+      return .error (.invalidLabel i.val)
+  let mut model : LogisticRegression p α := { weight := Tensor.full [p] 0, bias := 0 }
+  for _ in [0:iterations] do
+    model := (← LogisticRegression.trainStep model X y lr).2
+  return .ok model
 
-  let initialWeights := Tensor.full (.dim (p + 1) .scalar) (0 : α)
+/-- Probability `σ(x w + b)` of label `1` for each observation `x` of `X : batchShape ++ [p]`, at
+the batch shape: `batchShape := []` gives one observation's probability as a scalar tensor and
+`[n]` the probabilities of `n` rows.
 
-  -- Gradient descent by structural recursion on the step count, for a predictable runtime.
-  let rec
-    /-- `iter` full-batch gradient-descent steps with rate `lr` from `weights`. -/
-    gradientDescent (iter : Nat) (weights : Tensor α [p + 1]) :
-        Tensor α [p + 1] :=
-      match iter with
-      | 0 => weights
-      | Nat.succ k =>
-          let gradient := lossGradient augmentedInputs y weights
-          let scaledGradient := Tensor.scale gradient lr
-          let newWeights := weights - scaledGradient
-          gradientDescent k newWeights
-
-  let finalWeights := gradientDescent iterations initialWeights
-
-  let weights := Tensor.dim (fun i => Tensor.unstack finalWeights ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-  let intercept := Tensor.unstack finalWeights ⟨p, Nat.lt_succ_self p⟩
-
-  return { weights := weights, intercept := item intercept }
-
-/-- Probability `σ(X w + b)` of label `1` for each row of `X`.
-
-Only the feature count `p` must match the fitted weights. The batch may have any number of rows,
-and an empty batch gives an empty tensor.
+The logits are `LinearRegression.forward` of `X`, so an observation gets the same arithmetic and
+rounding order whatever batch it belongs to. Only the feature count `p` must match the fitted
+weights, and an empty batch gives an empty tensor.
 -/
-def LogisticRegression.predictProba {batch p : ℕ} (model : LogisticRegression p α)
-  (X : Tensor α [batch, p]) : Tensor α [batch] :=
-  let linearPred := Tensor.contract X model.weights _ _ [batch] .matVec
-  let biasTerm := Tensor.full (.dim batch .scalar) model.intercept
-  let combined := linearPred + biasTerm
-  Tensor.sigmoid combined
+def LogisticRegression.predictProba {p : ℕ} {batchShape : Shape} (model : LogisticRegression p α)
+  (X : Tensor α (batchShape ++ [p])) : Tensor α batchShape :=
+  Tensor.sigmoid (LinearRegression.forward model X)
 
-/-- Predict binary labels for a batch, using `0.5` as the default probability threshold.
+/-- Predict binary labels at the batch shape of `X`, using `0.5` as the default probability
+threshold.
 
 A probability strictly above the threshold gives label `1`, and every other value gives `0`,
-including a probability equal to the threshold or NaN. The batch may have any number of rows,
-whatever the size of the training batch.
+including a probability equal to the threshold or NaN. The batch may have any shape, whatever the
+size of the training batch.
 -/
-def LogisticRegression.predict {batch p : ℕ} (model : LogisticRegression p α)
-  (X : Tensor α [batch, p]) (threshold : α := (1 : α) / (2 : α)) :
-  Tensor α [batch] :=
-  let probabilities := model.predictProba X
+def LogisticRegression.predict {p : ℕ} {batchShape : Shape} (model : LogisticRegression p α)
+  (X : Tensor α (batchShape ++ [p])) (threshold : α := (1 : α) / (2 : α)) :
+  Tensor α batchShape :=
+  let probabilities := LogisticRegression.predictProba model X
   Tensor.map (fun prob => if prob > threshold then (1 : α) else (0 : α)) probabilities
-
-/-- Probability of label `1` for one feature vector, computed as a one-row batch so that its
-arithmetic and rounding order agree with `predictProba` on the same observation. -/
-def LogisticRegression.predictProbaOne {p : ℕ} (model : LogisticRegression p α)
-  (x : Tensor α [p]) : α :=
-  Tensor.getScalar (model.predictProba (Tensor.dim fun (_ : Fin 1) => x)) ⟨0, by decide⟩
-
-/-- Predict one binary label, with the same threshold and tie rule as `predict`. -/
-def LogisticRegression.predictOne {p : ℕ} (model : LogisticRegression p α)
-  (x : Tensor α [p]) (threshold : α := (1 : α) / (2 : α)) : α :=
-  Tensor.getScalar (model.predict (Tensor.dim fun (_ : Fin 1) => x) threshold) ⟨0, by decide⟩
 
 end TorchLean

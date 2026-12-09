@@ -14,17 +14,38 @@ public meta import Lean.Meta.Eqns
 public meta import TorchLean.CUDA.Kernel.Elab
 public import TorchLean.CUDA.Kernel.Elab
 public import TorchLean.Tensor.Promotion
+public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Ops.Tensor
+public import TorchLean.Tensor.Op.Cert
 
 /-!
 # Recording ordinary calculations on the autograd tape
 
-`Function.run` uses this internal frontend when recording an ordinary scalar or tensor function.
-It maps `+`, `-`, `*`, `/` and negation to `Op.add`, `Op.sub`, `Op.mul`, `Op.div` and `Op.neg`,
-and on tensors `Tensor.relu`, `Tensor.sigmoid`, `Tensor.tanh`, `Tensor.sum` and `Tensor.matmul`
-to their operators and `Tensor.square` to `Op.mul` of the operand with itself. Other definitions
-are unfolded and recorded through their bodies, and a term that does not unfold is rejected.
-Shared local bindings stay shared. Eager execution records the calls on its tape, so the usual
-differentiation engine and gradient representation handle them.
+`Function.run` uses this internal frontend when recording an ordinary scalar or tensor function. It
+maps `+`, `-`, `*`, `/` and negation to `Op.add`, `Op.sub`, `Op.mul`, `Op.div .none` and `Op.neg`,
+on scalars `Context.sigmoid`, `tanh`, `exp`, `log`, `sin`, `cos`, `abs` and `sqrt` to `Op.sigmoid`,
+`Op.tanh`, `Op.exp`, `Op.log`, `Op.sin`, `Op.cos`, `Op.abs` and `Op.sqrt .unclamped` when the
+recorder proves that the operator computes the source function in the recording's context (it
+unfolds the function otherwise), and on tensors `Tensor.relu`, `Tensor.sigmoid`, `Tensor.tanh`,
+`Tensor.square`, `Tensor.sum` and `Tensor.matmul` to their operators. Other definitions are unfolded
+and recorded through their bodies, and a term that does not unfold is rejected. Shared local
+bindings stay shared. Eager execution records the calls on its tape, so the usual differentiation
+engine and gradient representation handle them.
+
+A recorded operator is differentiated by the pullback of its rule in the operator table
+(`Op.rule?`), and two facts about that pullback should be kept apart. Over `ℝ` it is the adjoint of
+the derivative of the operator's real function (the logistic function for `sigmoid`), and the
+operator's derivative certificate (`@[op_cert Op.<operator> derivative]`) proves this where its
+hypotheses hold, which excludes kinks such as `relu` at zero and poles such as `log` at zero. At
+some of those points, the kink of `relu` among them, a `convention` certificate states the stored
+pullback, which claims no derivative there. In a floating-point context the same formula is
+evaluated with rounding, so the computed gradient is a rounded evaluation of the real derivative,
+not the exact derivative of the real forward or of the rounded one. The roundoff bounds of
+`#roundoff_coverage` bound the error of that evaluation for the pullback routes they cover. For
+example, a square is one `Op.square` node, whose pullback in an IEEE format at finite `x` and `g` is
+the exact `2 x g` rounded once (`Tensor.squareBackward`). Where `Op.square` does not compute
+`x * x`, as over dual numbers, a square is `Op.mul` of the operand with itself, and
+`Algebraic.square` rounds the tangent `2 x x'` once.
 
 Every recording of a function `f` adds a kernel-checked theorem about `f` itself: the recorded
 program, run by the pure interpreter `TorchLean.instOpsId` in the recording's element context, maps
@@ -35,20 +56,22 @@ theorem node by node. At every recorded operation it proves that the operator's 
 recording's element context and at arbitrary operands, equals the source application with the
 source's own instances: definitionally within a heartbeat bound, through FloatLib's
 `Capability.run_eq_spec` when two capabilities of a configured format have one specification, or by
-an operator lemma such as `pureApply_matmul`. An operation whose source instance computes something
-other than the operator in that context, for example a local `Mul` instance that subtracts, is an
-error. No ring simplification, reassociation, precision conversion or speculative derivative is
-used.
+a `forward` certificate of the operator (`@[op_cert Op.<operator> forward]`, as `Ops.apply_matmul`
+is for `Op.matmul`). An operation whose source instance computes something other than the operator
+in that context, for example a local `Mul` instance that subtracts, is an error. No ring
+simplification, reassociation, precision conversion or speculative derivative is used.
 
 The theorem covers the pure interpreter only. When a scalar function does not record at its input's
 shape, `Function.run` records it at shape `[]` and lifts that recording to every entry with
 `Recording.elementwise`, and no theorem covers the lifted program. That the eager tape computes the
-same values, and that its backward is the derivative, rest on the local derivative laws and the
-graph-composition theorems and are not part of this check. A foreign backend's implementation lies
-outside it. The element context is the recording's own, which `Function.run` finds by instance
-search, local instances included. The theorem holds in that context, and the gradient is the
-backward of the operators' rules in it. The derivative laws are proved over `ℝ`, so in a context
-whose multiplication is not the scalar's the gradient need not be the derivative of the source.
+same values, and that over `ℝ` its backward is the adjoint of the derivative, rest on the
+derivative certificates and the graph-composition theorems and are not part of this check. A
+foreign backend's implementation lies outside it. The element context is the recording's own,
+which `Function.run` finds by instance search, local instances included. The theorem holds in that
+context, and the gradient is the operators' pullbacks evaluated in it. The derivative certificates
+are proved over `ℝ` only. In a floating-point context the gradient differs from the real
+derivative by rounding error, and in a context whose arithmetic is not the usual arithmetic of
+the scalar the gradient need not be related to the derivative of the source at all.
 
 The call site's input supplies the element type and shape. Captured scalars and tensors are
 constants and receive no gradient. Scalar conditionals inspect the current value and record only
@@ -62,10 +85,10 @@ public section
 namespace TorchLean.autograd
 
 /--
-A forward value and its recorded input pullback. `Result.backward` consumes the recording, and
+A forward value and its recorded input pullback. `TapedValue.backward` consumes the recording, and
 `close` releases it without differentiation. The value remains usable after either operation.
 -/
-structure Result (α : Type) [Storage α] (input output : Shape) where
+structure TapedValue (α : Type) [Storage α] (input output : Shape) where
   /-- Materialized forward value, retaining the requested element type. -/
   value : Tensor α output
   /-- Effective device, including a precision-preserving CPU fallback. -/
@@ -77,17 +100,18 @@ structure Result (α : Type) [Storage α] (input output : Shape) where
 
 /--
 Differentiate with the cotangent `seed`, which defaults to all ones, so that the default
-differentiates the sum of the output entries. The recording is released even when backward fails,
+differentiates the sum of the output entries. The default is elaborated only where the seed is
+omitted, so an explicit seed needs no `One α`. The recording is released even when backward fails,
 and a consumed recording cannot be reused. PyTorch analogue:
 `torch.autograd.grad(output, input, grad_outputs=seed)`.
 -/
-def Result.backward {α : Type} [Storage α] [One α] {input output : Shape}
-    (result : Result α input output) (seed : Tensor α output := Tensor.full output 1) :
+def TapedValue.backward {α : Type} [Storage α] {input output : Shape}
+    (result : TapedValue α input output) (seed : Tensor α output := by exact Tensor.full _ 1) :
     IO (Tensor α input) :=
   result.pullback seed
 
 instance {α : Type} [Storage α] {input output : Shape} [Repr (Tensor α output)] :
-    Repr (Result α input output) where
+    Repr (TapedValue α input output) where
   reprPrec result prec := reprPrec result.value prec
 
 /-- Record each step on the tape, retaining the order of a scalar or tensor recurrence. -/
@@ -109,26 +133,39 @@ theorem iterate_induction {β : Type} (R : Nat → β → Prop) (step : Nat → 
   | zero => exact zero
   | succ n ih => exact succ n _ ih
 
-/-- A function `f` with `f 0 = initial` and `f (n + 1) = step n (f n)` for every `n` equals the
-recursion `Nat.rec initial step` at every `n`. The equations impose no algebraic law or
-reassociation. -/
+/-- A function `f` with `f 0 = initial` and `f (n + 1) = step n (f n)` for every `n` is the
+recurrence `iterate step n initial` in `Id` at every `n`, as `Nat.rec initial step n` is (take
+`f := Nat.rec initial step`). The equations impose no algebraic law or reassociation. -/
 theorem recurrence_eq {α : Type} (f : Nat → α) (initial : α) (step : Nat → α → α)
     (hzero : f 0 = initial) (hsucc : ∀ n, f (n + 1) = step n (f n)) (n : Nat) :
-    Nat.rec initial step n = f n :=
-  iterate_induction (fun n (_ : α) => Nat.rec initial step n = f n) step initial hzero.symm
-    (fun n _ ih => by simpa only [Nat.rec_add_one, ih] using (hsucc n).symm) n
+    iterate (m := Id) step n initial = f n :=
+  iterate_induction (fun n value => value = f n) step initial hzero.symm
+    (fun n _ ih => by rw [ih, hsucc]) n
+
+end TorchLean.autograd
+
+namespace TorchLean.Ops
 
 /-- The pure interpreter's product of two matrices, without batch axes and for any capability
-record and broadcast proofs, is `Tensor.matmul` with the element context's arithmetic. -/
-theorem pureApply_matmul {α : Type} [Storage α] [Context α] {m n p : Nat}
+record and broadcast proofs, is `Tensor.matmul` with the element context's arithmetic, in every
+reduction order. -/
+@[op_cert Op.matmul forward]
+theorem apply_matmul {α : Type} [Storage α] [Context α] {m n p : Nat}
     (hl : false = true → m = 1) (hr : false = true → p = 1)
-    (broadcastA broadcastB : Shape.CanBroadcastTo .scalar .scalar) (caps : Op.Capabilities α)
+    (broadcastA broadcastB : Shape.CanBroadcastTo .scalar .scalar) (order : Tensor.ReduceOrder)
+    [Op.Supported α (Op.matmul (batchA := .scalar) (batchB := .scalar) (batch := .scalar) (n := n)
+      false false hl hr broadcastA broadcastB order)]
     (A : Tensor α [m, n]) (B : Tensor α [n, p]) :
-    Ops.pureApply (Op.matmul (batchA := .scalar) (batchB := .scalar) (batch := .scalar) false
-      false hl hr broadcastA broadcastB) caps (A, B, ()) = Tensor.matmul A B := by
-  have h : Tensor.batchMatmul broadcastA broadcastB A B = Tensor.matmul A B := by
+    Ops.apply (self := instOpsId) (Op.matmul (batchA := .scalar) (batchB := .scalar)
+      (batch := .scalar) (n := n) false false hl hr broadcastA broadcastB order) (A, B, ()) =
+      Tensor.matmul A B order := by
+  have h : Tensor.batchMatmul broadcastA broadcastB A B order = Tensor.matmul A B order := by
     simp only [Tensor.batchMatmul, Tensor.broadcast_self, Tensor.matmulCommonBatch_scalar]
   exact h
+
+end TorchLean.Ops
+
+namespace TorchLean.autograd
 
 /-- An element context and a program written against the `Ops` interface. -/
 structure Recording (α : Type) [Storage α] (input output : Shape) where
@@ -142,34 +179,29 @@ structure Recording (α : Type) [Storage α] (input output : Shape) where
     m (@Ops.Ref m α _ context _ output)
 
 /--
-Lift scalar control flow to every entry of a tensor through `Ops.mapBatch`, a
-balanced traversal of the flattened entries. No unselected branch is evaluated. GPU arithmetic and
-backward stay on the GPU, and scalar decisions synchronize to Lean.
+Lift scalar control flow to every entry of a tensor: `nn.functional.mapLeading` over the whole
+shape, whose `Ops.mapBatch` is a balanced traversal of the flattened entries. No unselected branch
+is evaluated. GPU arithmetic and backward stay on the GPU, and scalar decisions synchronize to Lean.
 -/
 def Recording.elementwise {α : Type} [Storage α] {shape : Shape}
     (recording : Recording α [] []) : Recording α shape shape :=
   letI : Context α := recording.context
   { context := recording.context
-    program := fun {_m} _ _ x => do
-      let flat ← Ops.apply
-          (.reshape (t := [shape.size]) (by simp)) (x, ())
-      let output ← Ops.mapBatch
-        (σ := []) (τ := []) recording.program flat
-      Ops.apply (.reshape (t := shape) (by simp)) (output, ()) }
+    program := fun {_m} _ _ x =>
+      Ops.Ref.cast (List.append_nil shape) <$>
+        nn.functional.mapLeading shape (s := []) (t := [])
+          (Ops.Ref.cast (List.append_nil shape).symm x) recording.program }
 
-/-- Execute in a fresh eager session, owned until backward or explicit close. -/
-def Recording.run {α : Type} [Storage α]
-    [transfer : TensorTransfer α]
+/-- Execute in a fresh eager session, owned until backward or explicit close. The program
+computes with the scalar's own arithmetic, so a configured scalar keeps its bit representation on
+the CUDA tape where the device supports its format (`Session.Config.tapeDevice`). -/
+def Recording.run {α : Type} [Storage α] [TensorTransfer α]
     {input output : Shape} (recording : Recording α input output)
     (value : Tensor α input) (device : Backend.Device) (grad : Bool := true) :
-    IO (Result α input output) :=
+    IO (TapedValue α input output) :=
   letI : Context α := recording.context
-  letI : TensorTransfer α :=
-    if TensorTransfer.supportsEncodedGPU (α := α) then
-      { transfer with dtype? := some .encoded }
-    else transfer
   do
-    let session ← Session.create (α := α) { device := device }
+    let session ← Session.create (α := α) { backend := .maintained device } (encodedTape := true)
     try
       let argument ← session.input value (requiresGrad := grad)
       let result ← recording.program (m := SessionM α)
@@ -199,10 +231,10 @@ namespace TorchLean.autograd
 
 open Lean Meta Elab Term
 
--- Arithmetic may expose the representation behind the public tensor alias. Both carry the full
--- shape in their type, so the rank never has to be inferred from a flattened buffer's length.
+-- A tensor carries its full shape in its type, so the rank never has to be inferred from a
+-- flattened buffer's length.
 private def isTensor (type : Lean.Expr) : Bool :=
-  type.isAppOf ``TorchLean.Tensor || type.isAppOf ``Tensor.Rep
+  type.isAppOf ``TorchLean.Tensor
 
 /-- Fail unless `source` applies `name` to all the arguments of its type. -/
 private def expectArity (name : Name) (source : Lean.Expr) : MetaM Unit := do
@@ -243,7 +275,10 @@ private structure Env where
   inputShape : Lean.Expr
   tensorMode : Bool
   coord : Lean.Expr
-  deriving Inhabited
+
+private instance : Inhabited Env :=
+  ⟨⟨default, default, default, default, default, default, default, default, default, default, false,
+    default⟩⟩
 
 /-- A source variable in scope: its reference, its value in `Id` and the proof relating them. -/
 private structure ScopeEntry where
@@ -253,7 +288,8 @@ private structure ScopeEntry where
   proof : Lean.Expr
   shape : Lean.Expr
   tensorKind : Bool
-  deriving Inhabited
+
+private instance : Inhabited ScopeEntry := ⟨⟨default, default, default, default, default, false⟩⟩
 
 /-- A recorded node: the computation, its value in `Id`, and a proof of `rel value source`. -/
 private structure Recorded where
@@ -262,13 +298,14 @@ private structure Recorded where
   proof : Lean.Expr
   shape : Lean.Expr
   tensorKind : Bool
-  deriving Inhabited
+
+private instance : Inhabited Recorded := ⟨⟨default, default, default, default, false⟩⟩
 
 private def tensorTy (env : Env) (shape : Lean.Expr) : Lean.Expr :=
   mkAppN (mkConst ``TorchLean.Tensor [Level.zero]) #[env.scalar, shape, env.storage]
 
 private def getAt (env : Env) (shape v c : Lean.Expr) : Lean.Expr :=
-  mkAppN (mkConst ``Tensor.Rep.get [Level.zero]) #[env.scalar, env.storage, shape, v, c]
+  mkAppN (mkConst ``Tensor.get [Level.zero]) #[env.scalar, env.storage, shape, v, c]
 
 private def refType (env : Env) (shape : Lean.Expr) : Lean.Expr :=
   mkAppN (mkConst ``Ops.Ref) #[env.monad, env.scalar, env.storage, env.context, env.ops, shape]
@@ -303,12 +340,12 @@ private def reflHint (a type : Lean.Expr) : MetaM Lean.Expr := do
   mkExpectedTypeHint (← mkEqRefl a) type
 
 private def getOf (ty inst shape x c : Lean.Expr) : MetaM Lean.Expr := do
-  return mkAppN (mkConst ``Tensor.Rep.get [← getDecLevel ty]) #[ty, inst, shape, x, c]
+  return mkAppN (mkConst ``Tensor.get [← getDecLevel ty]) #[ty, inst, shape, x, c]
 
 private def pwStop (e : Lean.Expr) : Bool :=
   e.isFVar || e.isAppOfArity ``Tensor.zipWith 10 || e.isAppOfArity ``Tensor.map 7 ||
     e.isAppOfArity ``Tensor.full 4 || e.isAppOfArity ``Tensor.Pointwise.apply 11 ||
-    e.isAppOfArity ``Tensor.Rep.ofFn 4
+    e.isAppOfArity ``Tensor.ofCoordFn 4
 
 /-- The entry of the tensor `e` at `c` as a scalar expression, with a proof that
 `get e c` is that expression. -/
@@ -336,8 +373,8 @@ private partial def pw (ty inst shape e c : Lean.Expr) : MetaM (Lean.Expr × Lea
     let (ex, px) ← pw a[1]! a[4]! a[8]! a[9]! c
     let (ey, py) ← pw a[2]! a[5]! a[8]! a[10]! c
     finish lem (← mkCongr (← mkCongrArg f px) py) (mkApp2 f ex ey)
-  else if r.isAppOfArity ``Tensor.Rep.ofFn 4 then
-    let lem := mkAppN (mkConst ``Tensor.Rep.get_ofFn r.getAppFn.constLevels!) (a.push c)
+  else if r.isAppOfArity ``Tensor.ofCoordFn 4 then
+    let lem := mkAppN (mkConst ``Tensor.get_ofCoordFn r.getAppFn.constLevels!) (a.push c)
     let rhs := (mkApp a[3]! c).headBeta
     return (rhs, ← mkExpectedTypeHint lem (← mkEq lhs rhs))
   else
@@ -479,14 +516,9 @@ private def contextForm (env : Env) (source : Lean.Expr) :
   let form := lam.beta replaced
   return some (form, ← mkExpectedTypeHint (← congrN lam proofs) (← mkEq form source))
 
-/-- Operators whose forward in `Id` is related to the source operation by a lemma. -/
-private def forwardLemmas : List (Name × Name) :=
-  [(``TorchLean.Op.matmul, ``TorchLean.autograd.pureApply_matmul)]
-
-/-- `forward = rhs` by the forward lemma of `operator`, if it has one that applies. -/
-private def forwardStep (operator : Name) (forward : Lean.Expr) :
+/-- `forward = rhs` by the `forward` certificate `name`, if its left side matches `forward`. -/
+private def forwardBy (name : Name) (forward : Lean.Expr) :
     MetaM (Option (Lean.Expr × Lean.Expr)) := do
-  let some (_, name) := forwardLemmas.find? (·.1 == operator) | return none
   let lem ← mkConstWithFreshMVarLevels name
   let (ms, _, type) ← forallMetaTelescopeReducing (← inferType lem)
   let some (_, lhs, rhs) := type.eq? | return none
@@ -497,6 +529,14 @@ private def forwardStep (operator : Name) (forward : Lean.Expr) :
   let proof ← instantiateMVars (mkAppN lem ms)
   if rhs.hasExprMVar || proof.hasExprMVar then return none
   return some (rhs, ← mkExpectedTypeHint proof (← mkEq forward rhs))
+
+/-- `forward = rhs` by the first `forward` certificate of `operator` whose left side matches. -/
+private def forwardStep (operator : Name) (forward : Lean.Expr) :
+    MetaM (Option (Lean.Expr × Lean.Expr)) := do
+  for entry in Op.certificates (← getEnv) operator do
+    unless entry.kind == `forward do continue
+    if let some step ← forwardBy entry.certificate forward then return some step
+  return none
 
 /-- A proof of `rel (top at fresh operands) (source head at fresh operands)`, or the error of
 `reject`. Nodes marked `exact` are compared as a whole after the context's instances replace the
@@ -530,7 +570,7 @@ private def proveFact (env : Env) (exact : Bool) (shape topW : Lean.Expr) (tenso
     let some q ← agree e₁ e₂ | reject source operator env.scalar
     let pi ← mkExpectedTypeHint (← mkEqTrans p₁ (← mkEqTrans q (← mkEqSymm p₂)))
       (← mkEq (getAt env shape topW i) (getAt env shape srcW i))
-    mkExpectedTypeHint (mkAppN (mkConst ``Tensor.Rep.ext [Level.zero])
+    mkExpectedTypeHint (mkAppN (mkConst ``Tensor.ext [Level.zero])
       #[env.scalar, env.storage, shape, topW, srcW, ← mkLambdaFVars #[i] pi]) goal
 
 /-- The `Ops.apply` call built by `build` from the argument tuple of `refs`. -/
@@ -543,11 +583,11 @@ private def call (resultType : Lean.Expr) (refs : Array Lean.Expr)
   synthesizeSyntheticMVarsNoPostponing
   let value ← instantiateMVars value
   if value.hasExprMVar then throwError "recording: unresolved operator call {value}"
-  let some apply := value.find? (·.isAppOfArity ``Ops.apply 11) |
+  let some apply := value.find? (·.isAppOfArity ``Ops.apply 12) |
     throwError "recording: no operator call in {value}"
   let applyArgs := apply.getAppArgs
-  if (applyArgs.extract 5 10).any (·.hasAnyFVar fun id => refs.any (·.fvarId! == id)) then
-    throwError "recording: the operator {applyArgs[8]!} reads its operands"
+  if (applyArgs.extract 6 11).any (·.hasAnyFVar fun id => refs.any (·.fvarId! == id)) then
+    throwError "recording: the operator {applyArgs[9]!} reads its operands"
   return value
 
 /-- Bind the computations of `children` in order and continue with their references. -/
@@ -652,14 +692,15 @@ private partial def record (env : Env) (scope : List ScopeEntry) (fuel : Nat)
       let r ← record env scope fuel (mkAppN value args).headBeta
       return { r with proof := ← mkExpectedTypeHint r.proof (goalOf r.value) }
   let head := fn.constName?.getD .anonymous
-  -- An operator node: record the last `k` arguments, call the operator on their references in
-  -- the order `pattern`, and prove that its forward is the source head at arbitrary operands.
-  let opNode (k : Nat) (pattern : Array Nat) (exact : Bool) (operator : Name)
-      (build : Syntax.Term → TermElabM Syntax.Term) : TermElabM Recorded := do
-    expectArity head source
-    let n := args.size
-    let srcF := mkAppN fn (args.extract 0 (n - k))
-    let children ← (args.extract (n - k) n).toList.mapM (record env scope fuel)
+  -- An operator node: call the operator on the references of `children`, the recorded arguments
+  -- before the last `trailing` ones, in the order `pattern`, and prove that its forward is the
+  -- source head at arbitrary operands. The `trailing` arguments, a reduction order, stay as the
+  -- source has them.
+  let node (children : List Recorded) (trailing : Nat) (pattern : Array Nat) (exact : Bool)
+      (operator : Name) (build : Syntax.Term → TermElabM Syntax.Term) : TermElabM Recorded := do
+    let n := args.size - trailing
+    let rest := args.extract n args.size
+    let srcF := mkAppN fn (args.extract 0 (n - children.length))
     let stored ← IO.mkRef (none : Option Lean.Expr)
     let comp ← bindAll env children #[] fun refs => do
       let value ← call resultType (pattern.map (refs[·]!)) build
@@ -672,13 +713,20 @@ private partial def record (env : Env) (scope : List ScopeEntry) (fuel : Nat)
     let fact ← withFresh (kids.map (tensorTy env ·.shape)) fun ws => do
       let images := (kids.zip ws).map fun (c, w) =>
         if c.tensorKind then w else getAt env c.shape w env.coord
-      let p ← proveFact env exact shape (top.beta ws) tensorKind (mkAppN srcF images) source
-        operator
+      let p ← proveFact env exact shape (top.beta ws) tensorKind
+        (mkAppN (mkAppN srcF images) rest) source operator
       mkLambdaFVars ws p
+    let congruence ← rest.foldlM (fun h a => mkCongrFun h a) (← congrN srcF (kids.map (·.proof)))
     let proof ← mkExpectedTypeHint
-      (← mkEqTrans (mkAppN fact (kids.map (·.value))) (← congrN srcF (kids.map (·.proof))))
-      (goalOf value)
+      (← mkEqTrans (mkAppN fact (kids.map (·.value))) congruence) (goalOf value)
     return { comp, value, proof, shape, tensorKind }
+  -- `node` at the `k` arguments before the last `trailing` ones.
+  let opNode (k trailing : Nat) (pattern : Array Nat) (exact : Bool) (operator : Name)
+      (build : Syntax.Term → TermElabM Syntax.Term) : TermElabM Recorded := do
+    expectArity head source
+    let n := args.size - trailing
+    node (← (args.extract (n - k) n).toList.mapM (record env scope fuel)) trailing pattern exact
+      operator build
   let arith := [(``HAdd.hAdd, ``TorchLean.Op.add), (``HSub.hSub, ``TorchLean.Op.sub),
     (``HMul.hMul, ``TorchLean.Op.mul), (``HDiv.hDiv, ``TorchLean.Op.div)]
   if let some (_, op) := arith.find? (·.1 == head) then
@@ -686,45 +734,88 @@ private partial def record (env : Env) (scope : List ScopeEntry) (fuel : Nat)
     unless (← typeEq args[0]! sourceType) && (← typeEq args[1]! sourceType) do
       throwError "recording: `{source}` combines `{args[0]!}` and `{args[1]!}`; only \
         operands of its result type `{sourceType}` are recorded"
-    return ← opNode 2 #[0, 1] false op fun t => `(Ops.apply $(mkCIdent op) $t)
+    return ← opNode 2 0 #[0, 1] false op fun t =>
+      -- `/` is true division, the rounding mode `.none` of `Op.div`.
+      if op == ``TorchLean.Op.div then `(Ops.apply (TorchLean.Op.div .none) $t)
+      else `(Ops.apply $(mkCIdent op) $t)
   if head == ``Neg.neg then
-    return ← opNode 1 #[0] false ``TorchLean.Op.neg fun t => `(Ops.apply TorchLean.Op.neg $t)
+    return ← opNode 1 0 #[0] false ``TorchLean.Op.neg fun t => `(Ops.apply TorchLean.Op.neg $t)
+  if !env.tensorMode then
+    let unary := [(``TorchLean.Context.sigmoid, ``TorchLean.Op.sigmoid),
+      (``FloatLib.Numerics.MathFunctions.tanh, ``TorchLean.Op.tanh),
+      (``FloatLib.Numerics.MathFunctions.exp, ``TorchLean.Op.exp),
+      (``FloatLib.Numerics.MathFunctions.log, ``TorchLean.Op.log),
+      (``FloatLib.Numerics.MathFunctions.sin, ``TorchLean.Op.sin),
+      (``FloatLib.Numerics.MathFunctions.cos, ``TorchLean.Op.cos),
+      (``FloatLib.Numerics.MathFunctions.abs, ``TorchLean.Op.abs),
+      (``TorchLean.Algebraic.abs, ``TorchLean.Op.abs),
+      (``FloatLib.Numerics.MathFunctions.sqrt, ``TorchLean.Op.sqrt)]
+    if let some (_, op) := unary.find? (·.1 == head) then
+      -- Where the operator does not compute the source head, the head is unfolded below.
+      expectArity head source
+      let children ← [args.back!].mapM (record env scope fuel)
+      let saved ← saveState
+      try
+        return ← node children 0 #[0] false op fun t =>
+          -- `sqrt` is the root without clamping, the policy `.unclamped` of `Op.sqrt`.
+          if op == ``TorchLean.Op.sqrt then `(Ops.apply (TorchLean.Op.sqrt .unclamped) $t)
+          else `(Ops.apply $(mkCIdent op) $t)
+      catch _ => saved.restore
   if env.tensorMode then
     let unary := [(``TorchLean.Tensor.relu, ``TorchLean.Op.relu),
       (``TorchLean.Tensor.sigmoid, ``TorchLean.Op.sigmoid),
       (``TorchLean.Tensor.tanh, ``TorchLean.Op.tanh)]
     if let some (_, op) := unary.find? (·.1 == head) then
-      return ← opNode 1 #[0] false op fun t => `(Ops.apply $(mkCIdent op) $t)
+      return ← opNode 1 0 #[0] false op fun t => `(Ops.apply $(mkCIdent op) $t)
+    if head == ``TorchLean.Tensor.square then
+      -- The operand is recorded once, before either node: an error in it propagates, and nested
+      -- squares record each operand once.
+      expectArity head source
+      let children ← [args.back!].mapM (record env scope fuel)
+      let saved ← saveState
+      try
+        return ← node children 0 #[0] false ``TorchLean.Op.square fun t =>
+          `(Ops.apply TorchLean.Op.square $t)
+      catch _ =>
+        saved.restore
+        return ← node children 0 #[0, 0] false ``TorchLean.Op.mul fun t =>
+          `(Ops.apply TorchLean.Op.mul $t)
     if head == ``TorchLean.Tensor.sum then
-      return ← opNode 1 #[0] true ``TorchLean.Op.reduce fun t =>
+      return ← opNode 1 1 #[0] true ``TorchLean.Op.reduce fun t => do
         `(Ops.Ref.cast (Shape.reduce_finRange _) <$>
           Ops.apply
             (TorchLean.Op.reduce .sum (List.finRange _) false
-              (fun h => by rcases h with h | h <;> cases h))
+              (fun h => by rcases h with h | h <;> cases h) $(← exprToSyntax args.back!))
             $t)
     if head == ``TorchLean.Tensor.scalar then
       expectArity head source
       let c ← record env scope fuel args[2]!
       let item ← mkAppOptM ``Tensor.item #[some env.scalar, some env.storage, some c.value]
       let p ← mkExpectedTypeHint c.proof (← mkEq item args[2]!)
-      let scalarItem := mkAppN (mkConst ``Tensor.scalar_item) #[env.scalar, env.storage, c.value]
+      let scalarItem :=
+        mkAppN (mkConst ``Tensor.scalar_item [Level.zero]) #[env.scalar, env.storage, c.value]
       let proof ← mkExpectedTypeHint
         (← mkEqTrans (← mkEqSymm scalarItem)
-          (← mkCongrArg (mkAppN (mkConst ``Tensor.scalar) #[env.scalar, env.storage]) p))
+          (← mkCongrArg
+            (mkAppN (mkConst ``Tensor.scalar [Level.zero]) #[env.scalar, env.storage]) p))
         (goalOf c.value)
       return { c with proof, shape, tensorKind }
-    if head == ``TorchLean.Tensor.square then
-      return ← opNode 1 #[0, 0] false ``TorchLean.Op.mul fun t =>
-        `(Ops.apply TorchLean.Op.mul $t)
     if head == ``TorchLean.Tensor.matmul then
       expectArity head source
-      return ← opNode 2 #[0, 1] true ``TorchLean.Op.matmul fun t => do
+      -- `Op.matmul` is recorded at the layout of two matrices, whose arguments are `m n p`.
+      let layout ← instantiateMVars args[8]!
+      unless layout.isAppOfArity ``TorchLean.Shape.MatmulLayout.matrix 3 do
+        throwError "recording: the product{indentExpr source}\nhas the layout{indentExpr layout}\n\
+          and only the product of two matrices is recorded"
+      let dims := layout.getAppArgs
+      return ← opNode 2 1 #[0, 1] true ``TorchLean.Op.matmul fun t => do
         `(Ops.apply
           (TorchLean.Op.matmul (batchA := []) (batchB := []) (batch := [])
-            (m := $(← exprToSyntax args[5]!))
-            (n := $(← exprToSyntax args[6]!))
-            (p := $(← exprToSyntax args[7]!)) false false (fun h => nomatch h)
-            (fun h => nomatch h) Shape.BroadcastTo.proof Shape.BroadcastTo.proof)
+            (m := $(← exprToSyntax dims[0]!))
+            (n := $(← exprToSyntax dims[1]!))
+            (p := $(← exprToSyntax dims[2]!)) false false (fun h => nomatch h)
+            (fun h => nomatch h) Shape.BroadcastTo.proof Shape.BroadcastTo.proof
+            $(← exprToSyntax args.back!))
           $t)
   if head == ``ite then
     expectArity head source
@@ -858,7 +949,7 @@ namespace TorchLean.autograd
 Internal call-site translation for recorded functions. Ordinary function definitions need no
 recording annotation.
 -/
-syntax (name := programStx) "record_function% " term:max : term
+syntax (name := recordFunctionStx) "record_function% " term:max : term
 
 open Lean Meta Elab Term
 
@@ -866,30 +957,41 @@ open Lean Meta Elab Term
 a kernel-checked auxiliary theorem (kind `_recordedArithmetic`) that the computation, run by the
 pure interpreter `TorchLean.instOpsId`, is `f`: `∀ t, program t = Tensor.map f t` for a scalar
 function `f`, `program t = f t` for a tensor function and `program t = Tensor.scalar (f t)` for a
-function from a tensor to a scalar. An operation whose source instance computes something other
-than its recorded operator is an error. -/
-@[term_elab programStx]
-def elaborateProgram : TermElab := fun stx expectedType? => withRef stx do
+function from a tensor to a scalar. A scalar function of two scalars reads the last two references,
+of one shape, and `program t u = Tensor.zipWith f t u`. An operation whose source instance computes
+something other than its recorded operator is an error. -/
+@[term_elab recordFunctionStx]
+def Elab.elabRecordFunction : TermElab := fun stx expectedType? => withRef stx do
   let `(record_function% $source) := stx | throwUnsupportedSyntax
   let some expectedType := expectedType? | throwError "recording: missing program type"
   forallTelescopeReducing expectedType fun locals resultType => do
     let some input := locals.back? | throwError "recording: expected a reference input"
-    let inputType ← inferType input
+    let inputType ← instantiateMVars (← inferType input)
     unless inputType.isAppOf ``Ops.Ref do
       throwError "recording: expected a reference input"
     let monadType :=
       mkApp (Lean.mkConst ``Monad [Level.zero, Level.zero]) inputType.getAppArgs[0]!
-    let some monadInst := (← getLCtx).findDecl? fun decl =>
-        if decl.type == monadType then some decl.toExpr else none |
+    -- A binder written `_`, as in `fun {m} _ _ => …`, has an assigned metavariable as its type.
+    let some monadInst ← (← getLCtx).findDeclM? fun decl => do
+        return if (← instantiateMVars decl.type) == monadType then some decl.toExpr else none |
       throwError "recording: expected a program over a monad with an `Ops` instance"
     let arguments := inputType.getAppArgs
     let scalar := arguments[1]!
     let original ← elabTerm source none
     -- Expand a locally bound function, so that its body is recorded.
     let function ← whnf original
-    let .forallE binder domain _ _ ← whnf (← inferType function) |
+    let .forallE binder domain rest _ ← whnf (← inferType function) |
       throwError "recording: expected an ordinary function"
     let tensorMode := isTensor domain
+    -- A function of two scalars: the binder and type of its second argument, whose reference is
+    -- the last input, and the reference of its first argument.
+    let second? ← if tensorMode || rest.hasLooseBVars || locals.size < 2 then pure none else
+      match ← whnf rest with
+      | .forallE binder' domain' _ _ =>
+          let first := locals[locals.size - 2]!
+          if ← isDefEq (← inferType first) inputType then pure (some (binder', domain', first))
+          else pure none
+      | _ => pure none
     if tensorMode then
       let tensor ← mkConstWithFreshMVarLevels ``TorchLean.Tensor
       let tensorType := mkAppN tensor #[scalar, arguments.back!, arguments[2]!]
@@ -897,8 +999,9 @@ def elaborateProgram : TermElab := fun stx expectedType? => withRef stx do
         throwError "recording: the tensor function accepts {domain}, but the input is \
           {tensorType}"
     else
-      unless ← isDefEq domain scalar do
-        throwError "recording: the scalar function must preserve its element type"
+      for domain in #[domain] ++ (second?.map (·.2.1)).toArray do
+        unless ← isDefEq domain scalar do
+          throwError "recording: the scalar function must preserve its element type"
     synthesizeSyntheticMVarsNoPostponing
     let original ← instantiateMVars original
     let function ← instantiateMVars function
@@ -918,7 +1021,10 @@ def elaborateProgram : TermElab := fun stx expectedType? => withRef stx do
     let inputShape := arguments.back!
     let tensorT := mkAppN (mkConst ``TorchLean.Tensor [Level.zero])
       #[arguments[1]!, inputShape, arguments[2]!]
-    let binder := if binder.isAnonymous || binder.hasMacroScopes then `x else binder
+    let named (binder : Name) (default : Name) :=
+      if binder.isAnonymous || binder.hasMacroScopes then default else binder
+    let binder := named binder `x
+    let firstInput := (second?.map (·.2.2)).getD input
     withLocalDeclD `t tensorT fun t => do
     withLocalDeclD `j (← mkAppM ``Shape.Coord #[inputShape]) fun j => do
       let env : Env :=
@@ -929,47 +1035,77 @@ def elaborateProgram : TermElab := fun stx expectedType? => withRef stx do
       withLocalDeclD binder domain fun entry => do
       withLocalDeclD `hin (rel env inputShape tensorMode t entry) fun hin => do
         let top : ScopeEntry :=
-          { source := entry, ref := input, value := t, proof := hin, shape := inputShape,
+          { source := entry, ref := firstInput, value := t, proof := hin, shape := inputShape,
             tensorKind := tensorMode }
-        let root ← record env [top] 4096 (mkApp function entry).headBeta
+        -- The second argument's tensor, entry and relation, none for a function of one argument.
+        let withSecond (k : Array Lean.Expr → TermElabM Lean.Expr) : TermElabM Lean.Expr :=
+          match second? with
+          | none => k #[]
+          | some (binder', domain', _) => do
+              withLocalDeclD `u tensorT fun u => do
+              withLocalDeclD (named binder' `y) (← instantiateMVars domain') fun entry' =>
+              withLocalDeclD `hin' (rel env inputShape false u entry') fun hin' =>
+                k #[u, entry', hin']
+        withSecond fun extra => do
+        let (scope, tensors, entries, sources) := match extra with
+          | #[u, entry', hin'] =>
+              let second : ScopeEntry :=
+                { source := entry', ref := input, value := u, proof := hin', shape := inputShape
+                  tensorKind := false }
+              ([top, second], #[t, u], #[entry, entry'], #[entry, hin, entry', hin'])
+          | _ => ([top], #[t], #[entry], #[entry, hin])
+        let root ← record env scope 4096 (mkAppN function entries).headBeta
         let comp ← instantiateMVars root.comp
-        if [entry, hin, j].any (root.value.containsFVar ·.fvarId!) then
+        if (sources.push j).any (root.value.containsFVar ·.fvarId!) then
           throwError "recording: internal error, the recorded value depends on the source input"
-        if [t, j, entry, hin].any (comp.containsFVar ·.fvarId!) then
+        if (sources ++ tensors.push j).any (comp.containsFVar ·.fvarId!) then
           throwError "recording: internal error, the recorded program depends on proof locals"
         unless ← isDefEq (← inferType comp) resultType do
           throwError "recording: output shape does not match the function"
         let program ← mkLambdaFVars locals comp
-        let run := (idSubst env (← mkLambdaFVars #[input] comp)).beta #[t]
-        let atInput (x : Lean.Expr) : MetaM Lean.Expr := do
-          let hx ← reflHint x (← mkEq x x)
-          return mkAppN (← mkLambdaFVars #[entry, hin] root.proof) #[x, hx]
+        let inputs := if second?.isSome then #[firstInput, input] else #[input]
+        let run := (idSubst env (← mkLambdaFVars inputs comp)).beta tensors
+        let atInput (xs : Array Lean.Expr) : MetaM Lean.Expr := do
+          let mut args := #[]
+          for x in xs do
+            args := args ++ #[x, ← reflHint x (← mkEq x x)]
+          return mkAppN (← mkLambdaFVars sources root.proof) args
         let (target, proof) ← if !tensorMode then do
-            let target := mkAppN (mkConst ``Tensor.map [Level.zero, Level.zero])
-              #[env.scalar, env.storage, env.scalar, env.storage, inputShape, original, t]
-            let mapApply := mkAppN (mkConst ``Tensor.map_apply [Level.zero, Level.zero])
-              #[env.scalar, env.storage, env.scalar, env.storage, inputShape, original, t, j]
+            let (target, apply) := if let #[u, _, _] := extra then
+                let args := #[env.scalar, env.storage, env.scalar, env.storage, env.scalar,
+                  env.storage, inputShape, original, t, u]
+                (mkAppN (mkConst ``Tensor.zipWith [Level.zero, Level.zero, Level.zero]) args,
+                  mkAppN (mkConst ``Tensor.zipWith_apply [Level.zero, Level.zero, Level.zero])
+                    (args.push j))
+              else
+                let args := #[env.scalar, env.storage, env.scalar, env.storage, inputShape,
+                  original, t]
+                (mkAppN (mkConst ``Tensor.map [Level.zero, Level.zero]) args,
+                  mkAppN (mkConst ``Tensor.map_apply [Level.zero, Level.zero]) (args.push j))
             let pj ← mkExpectedTypeHint
-              (← mkEqTrans (← atInput (getAt env inputShape t j)) (← mkEqSymm mapApply))
+              (← mkEqTrans (← atInput (tensors.map (getAt env inputShape · j)))
+                (← mkEqSymm apply))
               (← mkEq (getAt env inputShape root.value j) (getAt env inputShape target j))
-            pure (target, mkAppN (mkConst ``Tensor.Rep.ext [Level.zero])
+            pure (target, mkAppN (mkConst ``Tensor.ext [Level.zero])
               #[env.scalar, env.storage, inputShape, root.value, target,
                 ← mkLambdaFVars #[j] pj])
           else if root.tensorKind then do
-            pure ((mkApp original t).headBeta, ← atInput t)
+            pure ((mkApp original t).headBeta, ← atInput #[t])
           else do
             let value := (mkApp original t).headBeta
-            let target := mkAppN (mkConst ``Tensor.scalar) #[env.scalar, env.storage, value]
+            let target :=
+              mkAppN (mkConst ``Tensor.scalar [Level.zero]) #[env.scalar, env.storage, value]
             let item ← mkAppOptM ``Tensor.item
               #[some env.scalar, some env.storage, some root.value]
-            let h ← mkEqTrans (← mkExpectedTypeHint (← atInput t) (← mkEq item value))
+            let h ← mkEqTrans (← mkExpectedTypeHint (← atInput #[t]) (← mkEq item value))
               (← mkEqSymm
-                (mkAppN (mkConst ``Tensor.item_scalar) #[env.scalar, env.storage, value]))
-            pure (target, mkAppN (mkConst ``Tensor.ext_scalar)
+                (mkAppN (mkConst ``Tensor.item_scalar [Level.zero])
+                  #[env.scalar, env.storage, value]))
+            pure (target, mkAppN (mkConst ``Tensor.ext_scalar [Level.zero])
               #[env.scalar, env.storage, root.value, target, h])
         let equation := mkApp3 (mkConst ``Eq [Level.one]) (tensorTy env root.shape) run target
-        let statement ← mkForallFVars #[t] equation
-        let proof ← mkLambdaFVars #[t] (← mkExpectedTypeHint proof equation)
+        let statement ← mkForallFVars tensors equation
+        let proof ← mkLambdaFVars tensors (← mkExpectedTypeHint proof equation)
         discard <| addChecked statement proof ((← getMainModule) ++ `_recordedArithmetic)
         return program
 

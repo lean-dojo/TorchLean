@@ -28,7 +28,9 @@ scripts/lake.sh -Kcuda=true exe torchlean cnn --device cuda --n-total 1 --steps 
 
 @[expose] public section
 
-namespace TorchLean.Examples.CNN
+namespace TorchLeanExamples.Models.Vision.CNN
+open TorchLean
+open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and parser errors. -/
 def exeName : String := "cnn"
@@ -40,7 +42,7 @@ def defaultLogPath : System.FilePath := Training.artifactPath "cnn"
 Minibatch size of the CIFAR run.
 
 The model owns the batch axis, so this value appears in the input and output shapes and in the
-call to `RealData.trainCifarClassifier`.
+call to `RealData.trainCIFARClassifier`.
 -/
 def batchSize : Nat := 1
 
@@ -61,22 +63,22 @@ CNN configuration read by the model and both shapes. Its one stage applies a `[3
 with stride 2 and padding 1 into four channels, ReLU, and `[2, 2]` max pooling with stride 2.
 -/
 abbrev modelConfig : nn.CNN.Config 2 :=
-  { inputChannels := inputChannels
+  { inChannels := inputChannels
     spatial := [cropHeight, cropWidth]
     stages :=
       [{ block := { convolution :=
            { outChannels := 4
-             kernelSize := [3, 3]
-             stride := [2, 2]
-             padding := [1, 1] } }
-         pooling := { kernelSize := [2, 2], stride := [2, 2] } }]
+             kernel := ![3, 3]
+             stride := ![2, 2]
+             padLow := ![1, 1] } }
+         pooling := { kernel := ![2, 2], stride := ![2, 2] } }]
     classCount := classCount }
 
 /-- Input shape `[1, 3, 8, 8]`: a minibatch of cropped CIFAR images in channel-first layout. -/
-abbrev input : Shape := modelConfig.inputShape [batchSize]
+abbrev inputShape : Shape := modelConfig.inputShape [batchSize]
 
 /-- Output shape `[1, 10]`: one row of class logits per image. -/
-abbrev output : Shape := modelConfig.outputShape [batchSize]
+abbrev outputShape : Shape := modelConfig.outputShape [batchSize]
 
 /--
 Small convolutional classifier from the public model API.
@@ -84,21 +86,21 @@ Small convolutional classifier from the public model API.
 The command picks the CIFAR paths and the runtime flags, and the model is an ordinary
 `nn.Sequential` value.
 -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.cnn modelConfig [batchSize]
 
 /-- Train the CNN with Adam on one-hot cross-entropy over shuffled, cropped CIFAR minibatches. -/
-def train (runtime : Session.Config) (flags : Training.Options NPY.Options) :
+def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
     IO Trainer.Report :=
-  RealData.trainCifarClassifier batchSize cropHeight cropWidth exeName
+  RealData.trainCIFARClassifier batchSize cropHeight cropWidth exeName
     "CNN training" model runtime flags
 
 /-- CIFAR CNN entrypoint for the selected device, by default one step at learning rate `1e-3`. -/
 def main (args : List String) : IO UInt32 :=
   NPY.train exeName args
-    (fun rest => Training.Options.parse exeName rest defaultLogPath 1 1e-3
-      (parseData := RealData.parseCifar))
+    (fun rest => Options.Training.parse exeName rest defaultLogPath 1 1e-3
+      (parseData := RealData.parseCIFAR))
     (Training.banner exeName "CNN training")
     train (fun result => result.printSummary) (target := "class-label")
 
-end TorchLean.Examples.CNN
+end TorchLeanExamples.Models.Vision.CNN

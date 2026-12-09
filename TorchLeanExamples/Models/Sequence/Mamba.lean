@@ -34,9 +34,10 @@ scripts/lake.sh -Kcuda=true exe torchlean mamba --device cuda \
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.Mamba
+namespace TorchLeanExamples.Models.Sequence.Mamba
+open TorchLean
+open TorchLeanExamples.Models.RealData
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "mamba"
@@ -46,7 +47,7 @@ def defaultLogPath : System.FilePath := Training.artifactPath "mamba"
 
 /-- Complete command help, including the text and training flags parsed after runtime selection. -/
 def usage : String :=
-  Module.Command.usage s!"scripts/lake.sh exe torchlean {exeName}" ++ "\n" ++
+  CLI.Command.usage s!"scripts/lake.sh exe torchlean {exeName}" ++ "\n" ++
     String.intercalate "\n"
     [ "Text data:"
     , "  --data-file PATH | --tiny-shakespeare"
@@ -92,13 +93,13 @@ def byteIndex (id : Nat) : Fin vocabularySize :=
   Fin.ofNat vocabularySize id
 
 /-- Input shape: one sequence of one-hot byte tokens. -/
-abbrev input : Shape := modelConfig.inputShape contextLength
+abbrev inputShape : Shape := modelConfig.inputShape contextLength
 
 /-- Output shape: one vocabulary-logit row per input position. -/
-abbrev output : Shape := modelConfig.outputShape contextLength
+abbrev outputShape : Shape := modelConfig.outputShape contextLength
 
 /-- Public Mamba language-model constructor specialized to the example config. -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.Mamba.languageModel modelConfig contextLength
 
 /-- Command-local training, sampling, and corpus-window controls. -/
@@ -137,7 +138,7 @@ end Options
 
 /-- Convert a token window into the one-hot next-token sample consumed by the Mamba model. -/
 def sample (ids : Tensor Nat [contextLength + 1]) :
-    Sample.Supervised Float input output :=
+    Sample.Supervised Float inputShape outputShape :=
   Data.CausalLM.oneHotSample (α := Float) []
     (sequenceLength := contextLength)
     (vocabularySize := vocabularySize)
@@ -145,18 +146,18 @@ def sample (ids : Tensor Nat [contextLength + 1]) :
 
 /-- Build a finite training set from approximately evenly spaced corpus windows. -/
 def samples (corpus : String) (windows : Nat) :
-    Data.SampleStream (Sample.Supervised Float input output) :=
+    Data.SampleStream (Sample.Supervised Float inputShape outputShape) :=
   Data.CausalLM.byteSamples contextLength vocabularySize byteIndex windows corpus paddingByte
 
 /-- Print the current argmax prediction beside the prompt and shifted target text. -/
-def printPrediction (label prompt : String) (logits : Tensor Float output) : IO Unit := do
+def printPrediction (label prompt : String) (logits : Tensor Float outputShape) : IO Unit := do
   IO.println
-    s!"  {label} pred={Text.escape (Text.decodeLogits tokenizer logits)}"
+    s!"  {label} pred={Text.quote (Text.decodeLogits tokenizer logits)}"
   IO.println s!"  prompt={
-    Text.escape (Text.decodeWindow tokenizer contextLength prompt
+    Text.quote (Text.decodeWindow tokenizer contextLength prompt
       (paddingTokenId := paddingByte))}"
   IO.println s!"  target={
-    Text.escape (Text.decodeWindow tokenizer contextLength prompt
+    Text.quote (Text.decodeWindow tokenizer contextLength prompt
       (offset := 1) (paddingTokenId := paddingByte))}"
 
 /--
@@ -164,15 +165,15 @@ Autoregressively extend the prompt with `predict`, restricted to printable ASCII
 is set, and decode the result as text.
 -/
 def generate
-    (predict : Tensor Float input → IO (Tensor Float output))
+    (predict : Tensor Float inputShape → IO (Tensor Float outputShape))
     (generation : Text.GenerationOptions) : IO String := do
   let allowToken :=
-    if generation.asciiOnly then Text.isPrintableAscii else fun _ => true
+    if generation.asciiOnly then Text.isPrintableASCIIOrNewline else fun _ => true
   let ids ←
     Text.generate contextLength paddingByte
       (Tensor.from (tokenizer.encode generation.prompt)) generation
       (fun padded predPos => do
-        let logits ← predict (Tensor.oneHotIndices vocabularySize (padded.map byteIndex))
+        let logits ← predict (Tensor.oneHot vocabularySize (padded.map byteIndex))
         pure (logits.unstack predPos))
       (allowToken := fun i => allowToken i.val)
   pure (tokenizer.decode (ids.to (Array Nat)))
@@ -191,12 +192,12 @@ def train (runtime : Session.Config) (corpus : String)
   let trainer := Trainer.create model <|
     { runtime with
         optimizer := optim.adam { lr := options.training.lr }
-        objective := oneHotCrossEntropy 1 }
+        objective := .crossEntropy 1 }
   let beforeLogits ← trainer.predict reportSample.input
   printPrediction "before" options.generation.prompt beforeLogits
   let trained ← trainer.train
     (Data.fromStream samples)
-    (options.training.trainOptions
+    (options.training.toTrainOptions
       (enableLog := false)
       (logTitle := "Mamba text training")
       (logNotes := #[Training.deviceNote runtime, s!"windows={options.windows}",
@@ -208,7 +209,7 @@ def train (runtime : Session.Config) (corpus : String)
   let lossBefore := trained.report.loss.before
   let lossAfter := trained.report.loss.after
   let generated ← generate trained.predict options.generation
-  IO.println s!"  generated={Text.escape generated}"
+  IO.println s!"  generated={Text.quote generated}"
   IO.println s!"  corpus_bytes={corpus.toByteArray.size} windows={samples.size}"
   IO.println s!"  sampling=top_k({options.generation.topK}), temperature={
     options.generation.temperature}, seed={options.generation.seed}"
@@ -219,7 +220,7 @@ CLI entrypoint for the Mamba text command. The trainer's own log is disabled, an
 one generation log with the losses and the sampled text.
 -/
 def main (args : List String) : IO UInt32 := do
-  Module.Command.run
+  CLI.Command.run
     (config := {
       banner? := some <| Training.banner exeName "Mamba text training"
       usage? := some usage
@@ -237,10 +238,10 @@ def main (args : List String) : IO UInt32 := do
           s!"windows={options.windows}", s!"lr={options.training.lr}",
           Training.cudaMemoryNote runtime options.training.steps
             options.training.cudaMemorySampleEvery]
-      Text.Log.writeGeneration
+      Text.writeGenerationLog
         options.training.logDestination
           "Mamba text training" options.training.steps lossBefore lossAfter
-        options.generation (some (Text.escape generated)) extraNotes
+        options.generation (some (Text.quote generated)) extraNotes
     )
 
-end TorchLean.Examples.Mamba
+end TorchLeanExamples.Models.Sequence.Mamba

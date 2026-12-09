@@ -12,8 +12,14 @@ public import TorchLean.NN.Softmax.FDeriv
 # LogSoftmax
 
 Fréchet derivatives of log-softmax on Euclidean vectors. These statements over $\mathbb R$ justify
-the `logSoftmax` nodes (`Vec n → Vec n`) in the tape and DAG autograd proofs: the closed-form JVP
-is the derivative, and the closed-form VJP is its adjoint.
+the `logSoftmax` nodes (`Vec n → Vec n`) in the tape and DAG autograd proofs: the JVP is the
+derivative, and the VJP is its adjoint.
+
+`Vec.logSoftmax`, `Vec.logSoftmaxJVP` and `Vec.logSoftmaxBackward` are the tensor operations
+`Tensor.logSoftmax`, `Tensor.logSoftmaxJVP` and `Tensor.logSoftmaxBackward` (the last two at the
+output `y`, as the rule of `Op.logSoftmax` runs them) along the one axis of a vector, in Euclidean
+coordinates. `Vec.logSoftmax_apply`, `Vec.logSoftmaxJVP_apply` and `Vec.logSoftmaxBackward_apply`
+give their entries in closed form.
 
 ## References
 - Baydin et al., *Automatic Differentiation in Machine Learning: a Survey* (JMLR 2018).
@@ -30,14 +36,32 @@ open scoped BigOperators
 
 noncomputable section
 
-/--
-Log-softmax on Euclidean vectors: `logSoftmax x i = xᵢ - log(sumExp x)` for `n = succ _`, and
-the identity on the trivial space when `n = 0`.
--/
-def Vec.logSoftmax : {n : Nat} → Vec n → Vec n
-  | 0, x => x
-  | Nat.succ n, x =>
-      WithLp.toLp 2 fun i => x i - Real.log (sumExp (n := Nat.succ n) x)
+open FloatLib.Numerics (MathFunctions)
+
+/-- Log-softmax on Euclidean vectors: `Tensor.logSoftmax` along the axis of the vector `x`. Its
+entries are `xᵢ - log (sumExp x)` (`Vec.logSoftmax_apply`). -/
+def Vec.logSoftmax {n : Nat} (x : Vec n) : Vec n :=
+  Tensor.vectorToVec (Tensor.logSoftmax (Tensor.vectorOfVec x) ⟨0, Nat.one_pos⟩)
+
+/-- Entry `i` of `Vec.logSoftmax x` is `xᵢ - log (sumExp x)`. -/
+theorem Vec.logSoftmax_apply {n : Nat} (x : Vec n) (i : Fin n) :
+    logSoftmax x i = x i - Real.log (sumExp x) := by
+  cases n with
+  | zero => exact i.elim0
+  | succ n =>
+      simp only [logSoftmax, Tensor.vectorToVec_ofLp, Tensor.logSoftmax_zero_vec,
+        LogSoftmax.getScalar_vec_eq_sub_log, Tensor.getScalar_vectorOfVec, sumExp]
+
+/-- Exponentiating the spec log-softmax output recovers the softmax coordinates. -/
+theorem LogSoftmax.getScalar_exp_vec {n : Nat} (x : Tensor ℝ [Nat.succ n])
+    (i : Fin (Nat.succ n)) :
+    Tensor.getScalar (Tensor.exp (vec x)) i =
+      Vec.softmax (n := Nat.succ n) (Tensor.vectorToVec x) i := by
+  have hsumPos : 0 < ∑ j, Real.exp (Tensor.getScalar x j) :=
+    Finset.sum_pos (fun j _ => Real.exp_pos _) Finset.univ_nonempty
+  rw [Tensor.exp, Tensor.getScalar_map, LogSoftmax.getScalar_vec_eq_sub_log,
+    MathFunctions.exp_real, Real.exp_sub, Real.exp_log hsumPos]
+  simp [Vec.softmax_apply, Vec.sumExp]
 
 /--
 Coordinate `i` of the log-softmax derivative at `x` (for `n = succ _`): the linear functional
@@ -56,29 +80,51 @@ def Vec.logSoftmaxDerivCLM : {n : Nat} → Vec n → Vec n →L[ℝ] Vec n
       (EuclideanSpace.equiv (Fin (Nat.succ n)) ℝ).symm.toContinuousLinearMap.comp <|
         ContinuousLinearMap.pi (fun i : Fin (Nat.succ n) => logSoftmaxDerivCoord (n := n) x i)
 
-/--
-Closed-form JVP (directional derivative) for log-softmax.
+/-- The log-softmax tangent at `x` along `dx`: `Tensor.logSoftmaxJVP` at the output
+`logSoftmax x` along the axis of the vector. Its entries are `Vec.logSoftmaxJVP_apply`. -/
+def Vec.logSoftmaxJVP {n : Nat} (x dx : Vec n) : Vec n :=
+  Tensor.vectorToVec (Tensor.logSoftmaxJVP
+    (Tensor.logSoftmax (Tensor.vectorOfVec x) ⟨0, Nat.one_pos⟩) (Tensor.vectorOfVec dx)
+    ⟨0, Nat.one_pos⟩)
 
-For `n = succ _`, if `y = softmax x` and `s = ⟪y, dx⟫`, then `(logSoftmaxJVP x dx)ᵢ = dxᵢ - s`.
--/
-def Vec.logSoftmaxJVP : {n : Nat} → Vec n → Vec n → Vec n
-  | 0, _x, dx => dx
-  | Nat.succ n, x, dx =>
-      let y := softmax (n := Nat.succ n) x
-      let s : ℝ := inner ℝ y dx
-      WithLp.toLp 2 fun i => dx i - s
+/-- If `y = softmax x` and `s = ⟪y, dx⟫`, then `(logSoftmaxJVP x dx)ᵢ = dxᵢ - s`. -/
+theorem Vec.logSoftmaxJVP_apply {n : Nat} (x dx : Vec n) (i : Fin n) :
+    logSoftmaxJVP x dx i = dx i - inner ℝ (softmax x) dx := by
+  cases n with
+  | zero => exact i.elim0
+  | succ n =>
+      change (Tensor.vectorToVec (LogSoftmax.innermostJVP
+        (LogSoftmax.vec (Tensor.vectorOfVec x)) (Tensor.vectorOfVec dx))).ofLp i = _
+      rw [LogSoftmax.innermostJVP_eq]
+      simp only [Tensor.vectorToVec_ofLp, Tensor.sub_def, Tensor.getScalar_zipWith,
+        Tensor.getScalar_full]
+      simp only [Tensor.dot, Tensor.sum_vector, Tensor.getScalar_mul,
+        LogSoftmax.getScalar_exp_vec]
+      simp [inner_eq_sum_mul]
 
-/--
-Closed-form VJP for log-softmax (transpose-Jacobian product).
+/-- The log-softmax pullback at `x` of `δ`: `Tensor.logSoftmaxBackward` at the output
+`logSoftmax x` along the axis of the vector. Its entries are `Vec.logSoftmaxBackward_apply`. -/
+def Vec.logSoftmaxBackward {n : Nat} (x δ : Vec n) : Vec n :=
+  Tensor.vectorToVec (Tensor.logSoftmaxBackward
+    (Tensor.logSoftmax (Tensor.vectorOfVec x) ⟨0, Nat.one_pos⟩) (Tensor.vectorOfVec δ)
+    ⟨0, Nat.one_pos⟩)
 
-For `n = succ _`, if `y = softmax x` and `t = ∑ᵢ δᵢ`, then `(logSoftmaxVJP x δ)ᵢ = δᵢ - yᵢ * t`.
--/
-def Vec.logSoftmaxVJP : {n : Nat} → Vec n → Vec n → Vec n
-  | 0, _x, δ => δ
-  | Nat.succ n, x, δ =>
-      let y := softmax (n := Nat.succ n) x
-      let t : ℝ := ∑ i : Fin (Nat.succ n), δ i
-      WithLp.toLp 2 fun i => δ i - y i * t
+/-- If `y = softmax x` and `t = ∑ᵢ δᵢ`, then `(logSoftmaxBackward x δ)ᵢ = δᵢ - yᵢ * t`. -/
+theorem Vec.logSoftmaxBackward_apply {n : Nat} (x δ : Vec n) (i : Fin n) :
+    logSoftmaxBackward x δ i = δ i - softmax x i * ∑ j, δ j := by
+  cases n with
+  | zero => exact i.elim0
+  | succ n =>
+      have hsum : Tensor.sum (Tensor.vectorOfVec δ) = ∑ j, δ j := by
+        rw [Tensor.sum_vector]
+        simp only [Tensor.getScalar_vectorOfVec]
+      rw [logSoftmaxBackward, Tensor.logSoftmaxBackward_zero_vec, Tensor.logSoftmax_zero_vec]
+      change (Tensor.vectorToVec (LogSoftmax.vecBackward
+        (LogSoftmax.vec (Tensor.vectorOfVec x)) (Tensor.vectorOfVec δ))).ofLp i = _
+      rw [LogSoftmax.vecBackward_eq, Tensor.vectorToVec_ofLp,
+        show (Tensor.vectorOfVec δ - _) = Tensor.zipWith (· - ·) (Tensor.vectorOfVec δ) _ by rfl,
+        Tensor.getScalar_zipWith, Tensor.getScalar_mul, LogSoftmax.getScalar_exp_vec, hsum]
+      simp
 
 /-- The closed-form JVP `logSoftmaxJVP` agrees with the CLM derivative `logSoftmaxDerivCLM`. -/
 theorem Vec.logSoftmaxJVP_eq_deriv {n : Nat} (x dx : Vec n) :
@@ -95,26 +141,26 @@ theorem Vec.logSoftmaxJVP_eq_deriv {n : Nat} (x dx : Vec n) :
             (logSoftmaxDerivCoord (n := n) x i) dx := by
         simp [logSoftmaxDerivCLM, logSoftmaxDerivCoord]
       rw [hR]
-      simp [logSoftmaxJVP, logSoftmaxDerivCoord, inner_eq_sum_mul, sub_eq_add_neg, mul_comm]
+      simp [logSoftmaxJVP_apply, logSoftmaxDerivCoord, inner_eq_sum_mul, sub_eq_add_neg, mul_comm]
 
 /--
 The log-softmax JVP and VJP are adjoint for the Euclidean inner product. With
-`Vec.logSoftmaxJVP_eq_deriv`, this identity justifies `logSoftmaxVJP` as the backward rule.
+`Vec.logSoftmaxJVP_eq_deriv`, this identity justifies `logSoftmaxBackward` as the backward rule.
 -/
-theorem Vec.inner_logSoftmaxJVP_vjp {n : Nat} (x dx δ : Vec n) :
-    inner ℝ (logSoftmaxJVP (n := n) x dx) δ = inner ℝ dx (logSoftmaxVJP (n := n) x δ) := by
+theorem Vec.inner_logSoftmaxJVP_logSoftmaxBackward {n : Nat} (x dx δ : Vec n) :
+    inner ℝ (logSoftmaxJVP (n := n) x dx) δ = inner ℝ dx (Vec.logSoftmaxBackward (n := n) x δ) := by
   classical
   cases n with
   | zero =>
-      simp [logSoftmaxJVP, logSoftmaxVJP]
+      simp [inner_eq_sum_mul]
   | succ n =>
       let y : Vec (Nat.succ n) := softmax (n := Nat.succ n) x
       have hjvp (i : Fin (Nat.succ n)) :
           logSoftmaxJVP (n := Nat.succ n) x dx i = dx i - ∑ j, y j * dx j := by
-        simp [logSoftmaxJVP, y, inner_eq_sum_mul]
+        simp [logSoftmaxJVP_apply, y, inner_eq_sum_mul]
       have hvjp (i : Fin (Nat.succ n)) :
-          logSoftmaxVJP (n := Nat.succ n) x δ i = δ i - y i * ∑ j, δ j := by
-        simp [logSoftmaxVJP, y]
+          Vec.logSoftmaxBackward (n := Nat.succ n) x δ i = δ i - y i * ∑ j, δ j := by
+        simp [logSoftmaxBackward_apply, y]
       rw [inner_eq_sum_mul, inner_eq_sum_mul]
       simp only [hjvp, hvjp]
       -- Both sides equal `∑ᵢ dxᵢ δᵢ - (∑ⱼ yⱼ dxⱼ) (∑ⱼ δⱼ)`.
@@ -138,8 +184,10 @@ theorem Vec.hasFDerivAt_logSoftmax {n : Nat} (x : Vec n) :
   cases n with
   | zero =>
       have hD : logSoftmaxDerivCLM (n := 0) x = (1 : (Vec 0) →L[ℝ] (Vec 0)) := rfl
-      rw [hD]
-      change HasFDerivAt (fun x : Vec 0 => x) (1 : (Vec 0) →L[ℝ] (Vec 0)) x
+      have hid : logSoftmax (n := 0) = fun x => x := funext fun y => by
+        ext i
+        exact i.elim0
+      rw [hD, hid]
       exact ((1 : (Vec 0) →L[ℝ] (Vec 0)).hasFDerivAt (x := x))
   | succ n =>
       -- Derivative of `sumExp`, a finite sum of the coordinate exponentials `x ↦ exp (x j)`.
@@ -157,7 +205,7 @@ theorem Vec.hasFDerivAt_logSoftmax {n : Nat} (x : Vec n) :
         -- `(∑ⱼ exp(xⱼ) dxⱼ) / sumExp x = ∑ⱼ softmax(x)ⱼ dxⱼ`.
         have hlin : (sumExp (n := Nat.succ n) x)⁻¹ • sumDeriv = logDeriv := by
           ext dx
-          simp [logDeriv, y, sumDeriv, inner_eq_sum_mul, softmax, sumExp, div_eq_mul_inv,
+          simp [logDeriv, y, sumDeriv, inner_eq_sum_mul, softmax_apply, sumExp, div_eq_mul_inv,
             Finset.mul_sum, mul_assoc, mul_left_comm, mul_comm]
         exact (hsumF.log (sumExp_ne_zero (n := n) x)).congr_fderiv hlin
 
@@ -178,7 +226,7 @@ theorem Vec.hasFDerivAt_logSoftmax {n : Nat} (x : Vec n) :
               =
             (fun x : Vec (Nat.succ n) => (logSoftmax (n := Nat.succ n) x).ofLp i) := by
           funext x'
-          simp [logSoftmax]
+          simp [logSoftmax_apply]
         -- After the rewrite, `hsub` matches the goal up to unfolding `Vec.logSoftmaxDerivCoord`.
         rw [hfun] at hsub
         simpa [logSoftmaxDerivCoord, logDeriv, y] using hsub
@@ -203,13 +251,19 @@ theorem Vec.hasFDerivAt_logSoftmax {n : Nat} (x : Vec n) :
         (ContinuousLinearMap.hasFDerivAt
           ((EuclideanSpace.equiv (Fin (Nat.succ n)) ℝ).symm.toContinuousLinearMap))
       have hcomp := he'.comp x hFun
+      have hls : logSoftmax (n := Nat.succ n) = fun x : Vec (Nat.succ n) =>
+          WithLp.toLp 2 fun i : Fin (Nat.succ n) => x.ofLp i - Real.log (sumExp x) := by
+        funext x'
+        ext i
+        simp [logSoftmax_apply]
+      rw [hls]
       change HasFDerivAt
         (fun x : Vec (Nat.succ n) => WithLp.toLp 2 fun i : Fin (Nat.succ n) =>
           x.ofLp i - Real.log (sumExp (n := Nat.succ n) x))
         ((EuclideanSpace.equiv (Fin (Nat.succ n)) ℝ).symm.toContinuousLinearMap.comp
           (ContinuousLinearMap.pi (fun i : Fin (Nat.succ n) => logSoftmaxDerivCoord (n := n) x i)))
         x
-      simpa [logSoftmax, logSoftmaxDerivCLM, Function.comp_def,
+      simpa [logSoftmax_apply, logSoftmaxDerivCLM, Function.comp_def,
         ContinuousLinearMap.comp_apply]
         using hcomp
 

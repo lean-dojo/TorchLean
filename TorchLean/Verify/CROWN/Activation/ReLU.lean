@@ -12,21 +12,21 @@ public import TorchLean.Tensor.Context.Real
 /-!
 # Scalar ReLU Upper Bound
 
-The CROWN upper relaxation `relaxScalar l u` lies above ReLU on the whole interval `[l, u]`
-(`relaxScalar_sound`). The graph and phase-aware certificate proofs use this scalar
-inequality.
+The CROWN upper relaxation `relaxUpperScalar l u` lies above ReLU on the whole interval `[l, u]`
+(`relaxUpperScalar_sound`). The graph and phase-aware certificate proofs use this scalar inequality.
 -/
 
 @[expose] public section
 
 namespace TorchLean.CROWN
 
-/-- For `x` in `[l, u]`, ReLU at `x` is at most the CROWN upper line `relaxScalar l u` at `x`. -/
-theorem ReLU.relaxScalar_sound
+/-- For `x` in `[l, u]`, ReLU at `x` is at most the CROWN upper line `relaxUpperScalar l u` at `x`.
+-/
+theorem ReLU.relaxUpperScalar_sound
     (l u x : ℝ) (hlx : l ≤ x) (hxu : x ≤ u) :
-    let rp := CROWN.ReLU.relaxScalar (α := ℝ) l u
+    let rp := CROWN.ReLU.relaxUpperScalar (α := ℝ) l u
     Activation.relu (α := ℝ) x ≤ rp.slope * x + rp.bias := by
-  unfold CROWN.ReLU.relaxScalar
+  unfold CROWN.ReLU.relaxUpperScalar
   by_cases hu : u > 0
   · by_cases hlpos : l > 0
     · have hxpos : 0 < x := lt_of_lt_of_le hlpos hlx

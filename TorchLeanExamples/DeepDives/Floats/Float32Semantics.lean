@@ -56,14 +56,15 @@ open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
 open TorchLean.Activation.Kind
 
-namespace TorchLean.Examples.Float32Semantics
+namespace TorchLeanExamples.DeepDives.Floats.Float32Semantics
+open TorchLean
 
 /-
 The tutorial stays on the public TorchLean API:
 
 - models: `nn.Sequential` built from `nn.*`
 - execution: `nn.Sequential.lowerToTypedGraph model` and `nn.TypedGraphModel.forward`
-- autodiff: `autograd.model.vjp`
+- autodiff: `autograd.Model.vjp`
 
 The file uses only these public entry points, never the autograd tape or session directly.
 -/
@@ -89,22 +90,22 @@ def decimalTenth : Float := 0.1
 #float32_compare_view (1 : Binary32), (Binary.canonicalNaN : Binary32)
 
 /-- The network run with native `Float32` and with FloatLib's `Binary32`. -/
-abbrev model : nn.Sequential [2] [1] :=
+abbrev mlp : nn.Sequential [2] [1] :=
   -- Linear(2 -> 3) -> ReLU -> Linear(3 -> 1), built with the public `nn` layer API.
   -- `run` supplies every parameter tensor, so the init seed `0` has no effect on the results.
   nn.build 0 <| nn.mlp 2 1 { hiddenWidths := [3], activation := relu }
 
 /-- The state layout of `model`: the weight and bias shapes of its two affine layers, in order. -/
-abbrev layout : List Shape :=
+abbrev paramShapes : List Shape :=
   [[3, 2], [3], [1, 3], [1]]
 
 /-- The model builder produces exactly `layout`. -/
-theorem model_stateShapes :
-    nn.Sequential.stateShapes model = layout := by
+theorem stateShapes_mlp :
+    nn.Sequential.stateShapes mlp = paramShapes := by
   rfl
 
 /-- The output of one forward pass, with the parameter and input gradients of the reverse pass. -/
-structure Result (α : Type) [Storage α] where
+structure Pass (α : Type) [Storage α] where
   /-- Output of the forward pass. -/
   output : Tensor α [1]
   /-- Gradient of the hidden layer's weight. -/
@@ -118,13 +119,13 @@ structure Result (α : Type) [Storage α] where
   /-- Gradient of the input. -/
   inputGrad : Tensor α [2]
 
-namespace Result
+namespace Pass
 
 /-- Convert every tensor in a run result while preserving its statically known shape. -/
 def map {α β : Type} [Storage α] [Storage β]
-    (result : Result α)
+    (result : Pass α)
     (f : ∀ {shape}, Tensor α shape → Tensor β shape) :
-    Result β where
+    Pass β where
   output := f result.output
   hiddenWeightGrad := f result.hiddenWeightGrad
   hiddenBiasGrad := f result.hiddenBiasGrad
@@ -132,7 +133,7 @@ def map {α β : Type} [Storage α] [Storage β]
   outputBiasGrad := f result.outputBiasGrad
   inputGrad := f result.inputGrad
 
-end Result
+end Pass
 
 /--
 Run one forward and one backward pass over the fixed parameters at scalar type `α`.
@@ -141,10 +142,10 @@ The scalar parameter `α` lets native `Float32` and FloatLib's `Binary32` use th
 literals, and graph. Both have binary32 precision, so the comparison exercises their scalar
 conversions and arithmetic implementations.
 -/
-def run {α : Type}
+def forwardBackward {α : Type}
     [Storage α] [Context α] [ToString α]
     [FromFloat α]
-    (tag : String) : IO (Result α) := do
+    (tag : String) : IO (Pass α) := do
   -- Public data boundaries use `Float` literals and convert them into the selected scalar `α`.
   let cast : Float → α := ofFloat
 
@@ -161,7 +162,7 @@ def run {α : Type}
       model[2].bias.copy_(torch.tensor([0.4]))
   ```
 
-  `autograd.model.State model α` is shape-indexed: the model fixes the shape of every entry, so a
+  `autograd.Model.State model α` is shape-indexed: the model fixes the shape of every entry, so a
   parameter tensor of the wrong shape is rejected during elaboration.
   -/
   let hiddenWeight : Tensor α [3, 2] :=
@@ -172,14 +173,14 @@ def run {α : Type}
     Tensor.map cast ([[0.7, 0.8, 0.9]] : Tensor Float [1, 3])
   let outputBias : Tensor α [1] :=
     Tensor.map cast ([0.4] : Tensor Float [1])
-  let paramsByLayer : TensorPack α layout :=
+  let paramsByLayer : TensorPack α paramShapes :=
     Pack.nil
       |>.snoc hiddenWeight
       |>.snoc hiddenBias
       |>.snoc outputWeight
       |>.snoc outputBias
-  let params : autograd.model.State model α :=
-    paramsByLayer.cast model_stateShapes.symm
+  let params : autograd.Model.State mlp α :=
+    paramsByLayer.cast stateShapes_mlp.symm
 
   let x : Tensor α [2] :=
     Tensor.map cast ([0.5, 0.8] : Tensor Float [2])
@@ -197,7 +198,7 @@ def run {α : Type}
   graph. TorchLean models are scalar-generic, so this step chooses the scalar `α` used by that
   executable graph.
   -/
-  let graph ← nn.Sequential.lowerToTypedGraph model (α := α)
+  let graph ← nn.Sequential.lowerToTypedGraph mlp (α := α)
   -- `y = model(params, x)` for one example, with no batch dimension.
   let y := nn.TypedGraphModel.forward graph params x
 
@@ -219,10 +220,10 @@ def run {α : Type}
     Tensor.full [1] (cast 1.0)
 
   -- State and input gradients come from the same reverse pass.
-  let (dState, inputGrad) ← autograd.model.vjp (α := α) model params x outputGradient
+  let (dState, inputGrad) ← autograd.Model.vjp (α := α) mlp params x outputGradient
 
   /- TorchLean keeps each parameter-gradient shape in the type of the gradient pack. -/
-  let gradientsByLayer := dState.cast model_stateShapes
+  let gradientsByLayer := dState.cast stateShapes_mlp
   let hiddenWeightGrad := gradientsByLayer.get 0
   let hiddenBiasGrad := gradientsByLayer.get 1
   let outputWeightGrad := gradientsByLayer.get 2
@@ -243,7 +244,7 @@ def run {α : Type}
 The largest absolute entrywise difference between two runs, over the output, the four parameter
 gradients and the input gradient. Both runs are converted to host `Float` before the comparison.
 -/
-def maxAbsDiff (a b : Result Float) : Float :=
+def maxAbsDiff (a b : Pass Float) : Float :=
   let differences : Tensor Float [6] :=
     [ Tensor.maxAbsDiff a.output b.output
     , Tensor.maxAbsDiff a.hiddenWeightGrad b.hiddenWeightGrad
@@ -267,22 +268,22 @@ def usage : String :=
 /-- Run both semantics and print the largest difference between their results. -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
   CLI.requireNoArgs "float32_semantics" args
   IO.println "== Float32 semantics tutorial =="
   IO.println
     "Note: rounded-real binary32 is proof-only and is selected directly in theorem statements."
-  IO.println "[TorchLean] FP32: finite rounded-real proof model"
+  IO.println "[TorchLean] Rounded .binary32: finite rounded-real proof model"
   IO.println "[TorchLean] configured binary32: bit-level binary32 reference"
 
-  let rNative ← run (α := Float32) "Float32 (native runtime)"
-  let r32 ← run (α := Binary32) "ExecFloat.Binary 8 23"
+  let rNative ← forwardBackward (α := Float32) "Float32 (native runtime)"
+  let r32 ← forwardBackward (α := Binary32) "ExecFloat.Binary 8 23"
 
-  let rNativeF : Result Float :=
+  let rNativeF : Pass Float :=
     rNative.map fun {_shape} t => Tensor.map Float32.toFloat t
-  let r32F : Result Float :=
+  let r32F : Pass Float :=
     r32.map fun {_shape} t =>
       Tensor.map (α := Binary32)
         (fun x => Binary.toFloat x) t
@@ -290,4 +291,4 @@ def main (args : List String) : IO Unit := do
   let diff := maxAbsDiff rNativeF r32F
   IO.println s!"max_abs_diff(Float32 vs configured binary32) = {diff.toStringFull}"
 
-end TorchLean.Examples.Float32Semantics
+end TorchLeanExamples.DeepDives.Floats.Float32Semantics

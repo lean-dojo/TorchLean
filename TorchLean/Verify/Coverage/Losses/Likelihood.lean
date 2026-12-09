@@ -13,19 +13,20 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the likelihood losses of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. `Op.crossEntropy` is registered again with `mean := true`, the mean reduction
-losses default to, as routes of their own. The theorems are declared in the namespace
-`TorchLean.Coverage.Losses`, which every module under
-`TorchLean/Verify/Coverage/Losses/` shares.
+`TorchLean.Op.rule?`. `TorchLean.Verify.Coverage.Losses.CrossEntropy` covers `Op.crossEntropy` of
+logits, whose routes take most of the time, in a module of its own that builds in parallel with
+this one, and this module its probabilities form. `Op.poissonNLLLoss`, `Op.binaryCrossEntropy` and
+`Op.crossEntropy` of probabilities have their routes once at `.mean` and once at `.sum`, since the
+command takes their reduction through the constructors of `Loss.Reduction`. Each theorem is named
+`TorchLean.Roundoff.<declaration>.<route>_<kind>` after the declaration it bounds.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Losses
+namespace TorchLean
 
 #roundoff_coverage
-  losses :=
-    Op.poissonLoss, Op.binaryCrossEntropy, Op.crossEntropy, Op.crossEntropy (mean := true),
-    Op.crossEntropyProbabilities
+  losses := Op.poissonNLLLoss, Op.binaryCrossEntropy, Op.binaryCrossEntropyWithLogits,
+    Op.crossEntropy (input := .probabilities)
 
-end TorchLean.Coverage.Losses
+end TorchLean

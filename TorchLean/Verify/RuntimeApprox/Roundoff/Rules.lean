@@ -25,7 +25,7 @@ namespace TorchLean.Roundoff
 structure of their shape, and bounds on their entries that are also `roundoff_rule`s. The analysis
 applies them only where the shape is not built from `.scalar` and `.dim`, such as a shape
 variable. Elsewhere the producer unfolds as usual and its read or bound is not used. -/
-public initialize reads : Lean.LabelExtension ←
+public initialize readExtension : Lean.LabelExtension ←
   Lean.registerLabelAttr `roundoff_read
     "register a coordinate read of a shape-recursive producer, or a bound on its entries"
 

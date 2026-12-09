@@ -54,7 +54,7 @@ def idftMatrix (n : ℕ) [NeZero n] : Matrix (ZMod n) (ZMod n) ℂ :=
   fun j k => ZMod.stdAddChar (j * k) / n
 
 /-- The inverse DFT matrix is a left inverse of the DFT matrix: $F^{-1}F=I$ over `ℂ`. -/
-theorem idft_mul_dft (n : ℕ) [NeZero n] : idftMatrix n * dftMatrix n = 1 := by
+theorem idftMatrix_mul_dftMatrix (n : ℕ) [NeZero n] : idftMatrix n * dftMatrix n = 1 := by
   have hn : (n : ℂ) ≠ 0 := Nat.cast_ne_zero.mpr (NeZero.ne n)
   ext i k
   -- Entry `(i, k)` is `n⁻¹ * ∑ j, ψ (j * (i - k))` for the primitive character `ψ`, and the sum
@@ -87,17 +87,17 @@ theorem idftMatrix_eq_smul_conjTranspose (n : ℕ) [NeZero n] :
 
 /-- Orthogonality of the DFT columns: $F^{\mathrm H}F=nI$, so the columns are orthogonal with
 squared norm `n`. -/
-theorem conjTranspose_dft_mul_dft (n : ℕ) [NeZero n] :
+theorem conjTranspose_dftMatrix_mul_dftMatrix (n : ℕ) [NeZero n] :
     (dftMatrix n)ᴴ * dftMatrix n = (n : ℂ) • 1 := by
   have hn : (n : ℂ) ≠ 0 := Nat.cast_ne_zero.mpr (NeZero.ne n)
-  have h := idft_mul_dft n
+  have h := idftMatrix_mul_dftMatrix n
   rw [idftMatrix_eq_smul_conjTranspose, Matrix.smul_mul] at h
   rw [← h, smul_smul, mul_one_div_cancel hn, one_smul]
 
 /-- The inverse DFT matrix is also a right inverse: $FF^{-1}=I$. -/
-theorem dft_mul_idft (n : ℕ) [NeZero n] : dftMatrix n * idftMatrix n = 1 :=
+theorem dftMatrix_mul_idftMatrix (n : ℕ) [NeZero n] : dftMatrix n * idftMatrix n = 1 :=
   -- Square matrices over a commutative semiring are Dedekind-finite.
-  mul_eq_one_symm (idft_mul_dft n)
+  mul_eq_one_symm (idftMatrix_mul_dftMatrix n)
 
 /-- The forward root powers in Euler form: $\omega_n^{jk}=\cos\theta-i\sin\theta$ with
 $\theta=2\pi jk/n$, for every `n`. At `n = 0` both sides are `1`. -/
@@ -225,7 +225,7 @@ theorem get2_forwardMatrix (n : ℕ) [NeZero n] (t : Fin n) (p : Fin ((n / 2 + 1
       if p.val % 2 = 0 then (ZMod.stdAddChar (-((t.val * (p.val / 2) : ℕ) : ZMod n))).re
       else (ZMod.stdAddChar (-((t.val * (p.val / 2) : ℕ) : ZMod n))).im := by
   rw [RealFFT.forwardMatrix_real]
-  simp only [Tensor.get2, Tensor.unstack_dim, Tensor.getScalar_dim,
+  simp only [Tensor.get2_stackLeading,
     beq_iff_eq, stdAddChar_neg_natCast, omega_pow_re, omega_pow_im]
   split_ifs with h1 h2
   · rfl
@@ -238,11 +238,11 @@ part of the inverse kernel `ZMod.stdAddChar (t * k)` in row `2k` and minus its i
 row `2k + 1`. -/
 theorem get2_inverseMatrix (n : ℕ) [NeZero n] (p : Fin ((n / 2 + 1) * 2)) (t : Fin n) :
     Tensor.get2 (RealFFT.inverseMatrix (α := ℝ) n) p t =
-      (RealFFT.multiplicity n (p.val / 2) : ℝ) / n *
+      (RealFFT.binMultiplicity n (p.val / 2) : ℝ) / n *
         if p.val % 2 = 0 then (ZMod.stdAddChar ((t.val * (p.val / 2) : ℕ) : ZMod n)).re
         else -(ZMod.stdAddChar ((t.val * (p.val / 2) : ℕ) : ZMod n)).im := by
   rw [RealFFT.inverseMatrix_real]
-  simp only [Tensor.get2, Tensor.unstack_dim, Tensor.getScalar_dim,
+  simp only [Tensor.get2_stackLeading,
     beq_iff_eq, stdAddChar_natCast, zeta_pow_re, zeta_pow_im]
   split_ifs with h1 h2
   · rfl

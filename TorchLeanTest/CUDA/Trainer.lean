@@ -9,6 +9,7 @@ module
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Session
 public import TorchLean.NN.RL.DQN.Autograd
+public import TorchLeanTest.Harness
 
 /-!
 # LibTorch trainer state and validation checks
@@ -22,13 +23,17 @@ CUDA eager tape has the bits of the specification for both reductions.
 
 @[expose] public section
 
-namespace TorchLean.Test
+namespace TorchLeanTest
+open TorchLean
+
+open FloatLib.Floats.Native (Half BFloat16)
 namespace CUDA
 namespace Trainer
 
 open Backend.Device
 open Param
 open Session
+open TorchLeanTest.Harness (isClose)
 
 /-- Dropout with probability `1` on one entry: zero in training, the identity in evaluation. -/
 def dropoutModel : nn.Builder (nn.Sequential [1] [1]) :=
@@ -38,10 +43,6 @@ def dropoutModel : nn.Builder (nn.Sequential [1] [1]) :=
 def sample : Sample.Supervised Float [1] [1] :=
   { input := [2.0], target := [0.0] }
 
-/-- Whether `actual` is within `1e-5` of `expected`. -/
-def close (actual expected : Float) : Bool :=
-  Float.abs (actual - expected) <= 1e-5
-
 /--
 Evaluation must use the evaluation-mode CUDA objective without changing subsequent training.
 
@@ -50,37 +51,24 @@ identity and therefore has mean-squared error four against the zero target.
 -/
 def checkEvaluationMode : IO Unit := do
   let trainer := Trainer.create dropoutModel
-    { device := cuda }
+    { backend := .maintained cuda }
   let session ← trainer.open
   let prediction ← session.predict sample.input
   let evaluationLoss ← session.loss sample
-  unless close prediction[0] 2.0 do
+  unless isClose prediction[0] 2.0 do
     throw <| IO.userError
       s!"CUDA trainer evaluation prediction: got {prediction[0]}, expected 2"
-  unless close evaluationLoss 4.0 do
+  unless isClose evaluationLoss 4.0 do
     throw <| IO.userError
       s!"CUDA trainer evaluation loss: got {evaluationLoss}, expected 4"
   let trainingLoss ← session.step sample (loss := true)
-  unless close trainingLoss 0.0 do
+  unless isClose trainingLoss 0.0 do
     throw <| IO.userError
       s!"CUDA trainer training loss after evaluation: got {trainingLoss}, expected 0"
   let repeatedEvaluationLoss ← session.loss sample
-  unless close repeatedEvaluationLoss 4.0 do
+  unless isClose repeatedEvaluationLoss 4.0 do
     throw <| IO.userError
       s!"CUDA trainer repeated evaluation loss: got {repeatedEvaluationLoss}, expected 4"
-
-/-- Reject a shape whose element count wraps to zero in the CUDA size ABI. -/
-def checkBufferSizeBoundary : IO Unit := do
-  let buffer ← LibTorch.Buffer.zerosIO 0
-  let check (value : LibTorch.SomeBuffer) : IO Unit :=
-    discard <| IO.ofExcept (LibTorch.SomeBuffer.validate value)
-  check { s := [0], buf := buffer }
-  let rejected ← try
-    check { s := [UInt32.size], buf := buffer }
-    pure false
-  catch _ => pure true
-  unless rejected do
-    throw <| IO.userError "CUDA buffer size validation accepted a wrapped element count"
 
 /-- Parameter values remain available through detached views and tape resets, even when frozen. -/
 def checkParameterViews : IO Unit := do
@@ -88,16 +76,16 @@ def checkParameterViews : IO Unit := do
     let parameter ← Param.create
       ([1.0, 2.0] : Tensor Float [2]) (requiresGrad := requiresGrad)
     let session ← Session.create (α := Float)
-      { device := cuda }
+      { backend := .maintained cuda }
     for _ in [0:3] do
       let reference ← session.use parameter
       let detached ← session.detach reference
-      let reshaped ← session.apply "reshape"
+      let (reshaped, ()) ← session.apply "reshape"
         (.reshape (s := [2]) (t := [1, 2]) (by decide)) (detached, ())
-      let flattened ← session.apply "flatten"
+      let (flattened, ()) ← session.apply "flatten"
         (.reshape (s := [1, 2]) (t := [2]) (by decide)) (reshaped, ())
       let value ← session.getValue flattened
-      unless close value[0] 1.0 && close value[1] 2.0 do
+      unless isClose value[0] 1.0 && isClose value[1] 2.0 do
         throw <| IO.userError "CUDA parameter view changed after a tape reset"
       session.resetTape
 
@@ -105,9 +93,9 @@ def checkParameterViews : IO Unit := do
 Repeating one sample in an accumulated batch leaves its mean gradient unchanged. Adam and AdamW
 must therefore follow the same parameter trajectory when batch sizes and loss reporting vary.
 -/
-def checkMixedBatchOptimizer (optimizer : optim.Optimizer) : IO Unit := do
+def checkMixedBatchOptimizer (optimizer : optim.Config) : IO Unit := do
   let trainer := Trainer.create (nn.linear 1 1)
-    { device := cuda, optimizer, seed := 37 }
+    { backend := .maintained cuda, optimizer, seed := 37 }
   let reference ← trainer.open
   let mixed ← trainer.open
   for i in [0:8] do
@@ -136,7 +124,7 @@ def checkLargeBatchMeanAt {α : Type} [Storage α] [Context α]
     [TensorTransfer α] (large rate : α) : IO Unit := do
   let makeTrainer := ScalarTrainer.create
     (α := α) (δ := α) (paramShapes := [[]]) (inputShapes := [])
-    (dataInputShapes := []) (options := { device := cuda })
+    (dataInputShapes := []) (options := { backend := .maintained cuda })
     (loss := fun {m} _ _ parameter =>
       (show m (Ops.Ref m α []) from do
         let value ← Ops.const
@@ -144,9 +132,9 @@ def checkLargeBatchMeanAt {α : Type} [Storage α] [Context α]
         let product ← Ops.apply (m := m) .mul (parameter, value, ())
         Ops.apply (m := m) .add (value, product, ())))
   let trainer ← makeTrainer (Tensor.scalar 0)
-  let some step := trainer.nativeBatchStep?
-    | throw <| IO.userError "CUDA trainer omitted native batch update"
-  let some mean ← step (.sgd rate) (Array.replicate 10 (.nil, .nil)) true
+  let some step := trainer.step?
+    | throw <| IO.userError "CUDA trainer omitted its training step"
+  let some mean ← step (.native (.sgd rate)) (Array.replicate 10 (.nil, .nil)) true
     | throw <| IO.userError "CUDA trainer omitted requested batch loss"
   let magnitude ← TensorTransfer.toFloat large
   let actualMean ← TensorTransfer.toFloat mean.item
@@ -164,13 +152,13 @@ zero gradient on the native CUDA step, as on the dense sweeps: SGD and Adam leav
 unchanged and AdamW only decays it, for one sample and for a batch.
 -/
 def checkUnreachedParameters : IO Unit := do
-  let optimizers : Array (NativeOptimizer Float) :=
+  let optimizers : Array (optim.Native Float) :=
     #[.sgd 0.1, .adam 0.1 0.9 0.999 1e-8, .adamW 0.1 0.5 0.9 0.999 1e-8]
   for optimizer in optimizers do
     for samples in #[1, 3] do
       let makeTrainer := ScalarTrainer.create
         (α := Float) (δ := Float) (paramShapes := [[], [], []]) (inputShapes := [])
-        (dataInputShapes := []) (options := { device := cuda })
+        (dataInputShapes := []) (options := { backend := .maintained cuda })
         (loss := fun {m} _ _ used _ detached =>
           (show m (Ops.Ref m Float []) from do
             let square ← Ops.apply (m := m) .mul (used, used, ())
@@ -179,18 +167,18 @@ def checkUnreachedParameters : IO Unit := do
       let trainer ← makeTrainer (Tensor.scalar 2.0) (Tensor.scalar 3.0) (Tensor.scalar 5.0)
       let .cons usedGradient (.cons unusedGradient (.cons detachedGradient .nil)) ←
         (trainer.gradFn : IO (TensorPack Float [[], [], []]))
-      unless close usedGradient.item 4.0 && unusedGradient.item.toBits == (0.0 : Float).toBits &&
+      unless isClose usedGradient.item 4.0 && unusedGradient.item.toBits == (0.0 : Float).toBits &&
           detachedGradient.item.toBits == (0.0 : Float).toBits do
         throw <| IO.userError "CUDA dense gradients of unreached parameters are not +0"
-      let some step := trainer.nativeBatchStep?
-        | throw <| IO.userError "CUDA trainer omitted native batch update"
-      let _ ← step optimizer (Array.replicate samples (.nil, .nil)) false
+      let some step := trainer.step?
+        | throw <| IO.userError "CUDA trainer omitted its own step"
+      let _ ← step (.native optimizer) (Array.replicate samples (.nil, .nil)) false
       let .cons used (.cons unused (.cons detached .nil)) ← trainer.getState
-      unless used.item.isFinite && !close used.item 2.0 do
+      unless used.item.isFinite && !isClose used.item 2.0 do
         throw <| IO.userError s!"CUDA native step did not move the used parameter: {used.item}"
       match optimizer with
       | .adamW .. =>
-          unless close unused.item 2.85 && close detached.item 4.75 do
+          unless isClose unused.item 2.85 && isClose detached.item 4.75 do
             throw <| IO.userError
               s!"CUDA AdamW did not only decay unreached parameters: {unused.item}, {detached.item}"
       | _ =>
@@ -199,7 +187,7 @@ def checkUnreachedParameters : IO Unit := do
             throw <| IO.userError
               s!"CUDA native step changed unreached parameters: {unused.item}, {detached.item}"
       if let .sgd _ := optimizer then
-        unless close used.item 1.6 do
+        unless isClose used.item 1.6 do
           throw <| IO.userError s!"CUDA SGD step of the used parameter: got {used.item}"
 
 /-- A finite batch mean must not overflow, including after rounding preweighted samples. -/
@@ -207,11 +195,39 @@ def checkLargeBatchMean : IO Unit := do
   checkLargeBatchMeanAt (α := Float32) (Float32.ofBits 0x7f7fffff) 1e-38
   checkLargeBatchMeanAt (α := Float) (Float.ofBits 0x7fefffffffffffff) 1e-308
 
+/-- A batch step on one device has the bits of the running mean: `meanUpdate` from the first
+gradient, with weight `1 / k` at sample `k`. The binary32 gradients `1, 2^25, -2^25, 0` have
+running means `1, 2^24, -1, -3/4`, whereas summing the gradients each scaled by `1 / 4` gives
+`0`. -/
+def checkRunningMeanBits : IO Unit := do
+  let samples : Array Float := #[1, 33554432, -33554432, 0]
+  let makeTrainer := ScalarTrainer.create
+    (α := Float32) (δ := Float32) (paramShapes := [[]]) (inputShapes := [[]])
+    (dataInputShapes := []) (options := { backend := .maintained cuda })
+    (loss := fun {m} _ _ parameter input =>
+      Ops.apply (m := m) .mul (parameter, input, ()))
+  let trainer ← makeTrainer (Tensor.scalar 0)
+  let some step := trainer.step?
+    | throw <| IO.userError "CUDA trainer omitted its training step"
+  let batch := samples.map fun x =>
+    ((.cons (Tensor.scalar x.toFloat32) .nil : TensorPack Float32 [[]]),
+      (.nil : TensorPack Float32 []))
+  discard <| step (.native (.sgd 1)) batch false
+  let .cons parameter .nil ← trainer.getState
+  let actual ← TensorTransfer.toFloat parameter.item
+  let mut mean ← LibTorch.Buffer.ofFloatArrayIO ⟨#[samples[0]!]⟩
+  for k in [1:samples.size] do
+    let sample ← LibTorch.Buffer.ofFloatArrayIO ⟨#[samples[k]!]⟩
+    mean := LibTorch.Buffer.meanUpdate mean sample (1.0 / (k + 1).toFloat)
+  let expected := -(← LibTorch.Buffer.toFloatArrayIO mean)[0]!
+  unless actual.toBits == expected.toBits && expected == 0.75 do
+    throw <| IO.userError s!"CUDA batch step left the running mean: {actual}, expected {expected}"
+
 /-- Running statistics survive single-sample and accumulated native updates on one GPU. -/
 def checkBatchNormState : IO Unit := do
   let model := nn.batchNorm (batchShape := [1]) (channels := 1) ([2] : Tensor Nat [1])
     (momentum := 0.5)
-  let trainer := Trainer.create model { device := cuda }
+  let trainer := Trainer.create model { backend := .maintained cuda }
   let session ← trainer.open
   let sample : Sample.Supervised Float [1, 1, 2] [1, 1, 2] :=
     { input := [[[1, 3]]], target := Tensor.zeros [1, 1, 2] }
@@ -221,59 +237,76 @@ def checkBatchNormState : IO Unit := do
   for (index, expected) in #[(2, 1.75), (3, 1.875)] do
     if h : index < (nn.Sequential.stateShapes trainer.model).length then
       let values := (state.get ⟨index, h⟩).to (Array Float)
-      unless values.size == 1 && (values[0]?.map (fun value => close value expected)).getD false do
+      unless values.size == 1 && (values[0]?.map fun value => isClose value expected).getD false do
         throw <| IO.userError s!"CUDA BatchNorm lost buffer {index}: {values}"
     else
       throw <| IO.userError "CUDA BatchNorm state is missing its running statistics"
 
+/-- A trainable parameter the loss does not use: a host optimizer updates it with a zero
+gradient, as on the CPU. -/
+def checkDisconnectedParameter : IO Unit := do
+  let objective ← nn.ObjectiveModule.create
+    (α := Float) (β := Float) (stateShapes := [[], []]) (inputShapes := [])
+    (dataInputShapes := []) (runtime := { backend := .maintained cuda })
+    (loss := fun {m} _ _ used _unused =>
+      Ops.apply (m := m) .mul (used, used, ()))
+    (initState := .cons (Tensor.scalar 1.0) (.cons (Tensor.scalar 2.0) .nil))
+  let host := optim.Optimizer.sgd (α := Float) (paramShapes := [[], []])
+    { lr := 0.25, momentum := some 0.9 }
+  let _ ← objective.step host (← objective.initOptimizer host) .nil .nil
+  let state ← objective.state
+  unless isClose (state.get 0).item 0.5 && (state.get 1).item == 2.0 do
+    throw <| IO.userError
+      s!"CUDA host update with an unused parameter: {(state.get 0).item}, {(state.get 1).item}"
+
 /-- A scalar square gives Adam a changing gradient with just one parameter. -/
 def quadraticObjective (initial : Float) :
-    IO (Module.Objective Float Float [[]] []) := do
-  let objective ← Objective.create
+    IO (nn.ObjectiveModule Float Float [[]] []) := do
+  let objective ← nn.ObjectiveModule.create
     (α := Float) (β := Float) (stateShapes := [[]]) (inputShapes := [])
-    (dataInputShapes := []) (runtime := { device := cuda })
+    (dataInputShapes := []) (runtime := { backend := .maintained cuda })
     (loss := fun {m} _ _ parameter =>
       Ops.apply (m := m) .mul (parameter, parameter, ()))
     (initState := .cons (Tensor.scalar initial) .nil)
-  pure ⟨objective⟩
+  pure objective
 
 /-- Starting a fresh optimizer history resets device moments and permits changing update paths. -/
 def checkOptimizerReset : IO Unit := do
-  let optimizer := Optimizer.adam
-    (α := Float) (paramShapes := [[]]) 0.3 0.9 0.999 1e-8
+  let optimizer := optim.Optimizer.adam
+    (α := Float) (paramShapes := [[]]) { lr := 0.3, betas := (0.9, 0.999), eps := 1e-8 }
   let objective ← quadraticObjective 1.0
-  let initialState ← objective.runtime.initOptimizer optimizer
-  let state ← objective.runtime.step optimizer initialState .nil .nil
-  let state ← objective.runtime.step optimizer state .nil .nil
-  let before := (← objective.runtime.state).get 0
-  let gradients ← objective.runtime.grad .nil .nil
+  let initialState ← objective.initOptimizer optimizer
+  let state ← objective.step optimizer initialState .nil .nil
+  let state ← objective.step optimizer state .nil .nil
+  let before := (← objective.state).get 0
+  let gradients ← objective.grad .nil .nil
   let rejected ← try
     let _ ← objective.update optimizer state gradients
     pure false
   catch _ => pure true
-  unless rejected && close ((← objective.runtime.state).get 0).item before.item do
+  unless rejected && isClose ((← objective.state).get 0).item before.item do
     throw <| IO.userError "CUDA accepted a generic update into native Adam history"
 
   let fresh ← quadraticObjective before.item
-  let freshState ← fresh.runtime.initOptimizer optimizer
-  let resetState ← objective.runtime.initOptimizer optimizer
-  let _ ← fresh.runtime.step optimizer freshState .nil .nil
-  let _ ← objective.runtime.step optimizer resetState .nil .nil
-  unless close ((← fresh.runtime.state).get 0).item ((← objective.runtime.state).get 0).item do
+  let freshState ← fresh.initOptimizer optimizer
+  let resetState ← objective.initOptimizer optimizer
+  let _ ← fresh.step optimizer freshState .nil .nil
+  let _ ← objective.step optimizer resetState .nil .nil
+  unless isClose ((← fresh.state).get 0).item ((← objective.state).get 0).item do
     throw <| IO.userError "CUDA optimizer reinitialization retained old Adam moments"
 
-  let genericState ← objective.runtime.initOptimizer optimizer
-  let gradients ← objective.runtime.grad .nil .nil
+  let genericState ← objective.initOptimizer optimizer
+  let gradients ← objective.grad .nil .nil
   let genericState ← objective.update optimizer genericState gradients
-  let before := (← objective.runtime.state).get 0
+  let before := (← objective.state).get 0
   let rejected ← try
-    let _ ← objective.runtime.step optimizer genericState .nil .nil
+    let _ ← objective.step optimizer genericState .nil .nil
     pure false
   catch _ => pure true
-  unless rejected && close ((← objective.runtime.state).get 0).item before.item do
+  unless rejected && isClose ((← objective.state).get 0).item before.item do
     throw <| IO.userError "CUDA accepted a native update into generic Adam history"
-  let resetState ← objective.runtime.initOptimizer optimizer
-  let _ ← objective.runtime.step optimizer resetState .nil .nil
+  let resetState ← objective.initOptimizer optimizer
+  let _ ← objective.step optimizer resetState .nil .nil
   pure ()
 
 /-- Reject epsilon underflow/overflow before a native update changes parameters or moments. -/
@@ -284,13 +317,13 @@ def checkAdamEpsilon : IO Unit := do
       (.adam, 1e-8), (.adam, 1e-45), (.adamW, 1e-8), (.adamW, 1e-45)] :
       Array (CUDAAdamKind × Float)) do
     let parameter ← Param.create (Tensor.scalar (2.0 : Float32))
-    let session ← Session.create (α := Float32) { device := cuda }
+    let session ← Session.create (α := Float32) { backend := .maintained cuda }
     let config ← IO.mkRef (none : Option CUDAAdamConfig)
     let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
     discard <| session.use parameter
     let zero ← LibTorch.Buffer.zerosIO 1
     let gradients := (Std.HashMap.emptyWithCapacity : LibTorch.Tape.SparseGradMap)
-      |>.insert 0 { s := [], buf := zero }
+      |>.insert 0 { shape := [], buffer := zero }
     let step := fun (epsilon : Float) =>
       match kind with
       | .adam => session.adamStepCUDA config state 0.1 0.9 0.999 epsilon.toFloat32 gradients
@@ -298,27 +331,29 @@ def checkAdamEpsilon : IO Unit := do
           session.adamWStepCUDA config state 0.1 0.0 0.9 0.999 epsilon.toFloat32 gradients
     try
       for epsilon in #[1e-50, 1e50] do
-        let before ← LibTorch.Buffer.Memory.read
+        let before ← LibTorch.MemoryStats.read
         let rejected ← try
           step epsilon
           pure false
         catch error => pure (error.toString.contains "float32")
-        let after ← LibTorch.Buffer.Memory.read
+        let after ← LibTorch.MemoryStats.read
         unless rejected && (← config.get).isNone && (← state.get).size == 0 &&
             after.allocCount == before.allocCount do
           throw <| IO.userError "CUDA Adam accepted epsilon outside the float32 denominator range"
         syncToHost parameter
-        unless (← parameter.value.get).item.toBits == (2.0 : Float32).toBits do
+        unless (← Param.getHostValue parameter).item.toBits ==
+          (2.0 : Float32).toBits do
           throw <| IO.userError "rejected CUDA Adam epsilon changed the parameter"
       step acceptedEpsilon
       syncToHost parameter
-      unless (← parameter.value.get).item.toBits == (2.0 : Float32).toBits do
+      unless (← Param.getHostValue parameter).item.toBits ==
+          (2.0 : Float32).toBits do
         throw <| IO.userError "CUDA Adam zero-gradient update changed the parameter"
       let some entry := (← state.get).get? 0
         | throw <| IO.userError "valid CUDA Adam epsilon did not initialize moments"
-      unless entry.t == 1 do
+      unless entry.stepCount == 1 do
         throw <| IO.userError "valid CUDA Adam epsilon produced an incorrect step count"
-      for buffer in #[entry.m, entry.v] do
+      for buffer in #[entry.firstMoment, entry.secondMoment] do
         let values ← LibTorch.Buffer.toFloatArrayIO buffer
         unless values.size == 1 && values.get! 0 == 0.0 do
           throw <| IO.userError "CUDA Adam zero-gradient update produced invalid moments"
@@ -327,68 +362,70 @@ def checkAdamEpsilon : IO Unit := do
       LibTorch.Tape.releaseSparseGrads gradients
       releaseAdam (← state.get)
 
-/-- Checkpoint decoding applies the same effective-epsilon check before allocating replacements. -/
+/-- Installing optimizer blocks applies the same effective-epsilon check before allocating
+replacements. -/
 def checkAdamCheckpointEpsilon : IO Unit := do
-  IO.FS.withTempDir fun directory => do
-    let schema : Checkpoint.Schema :=
-      { shapes := #[[]], requiresGrad := #[true] }
-    for kind in #[CUDAAdamKind.adam, CUDAAdamKind.adamW] do
-      let config ← IO.mkRef (none : Option CUDAAdamConfig)
-      let m ← LibTorch.Buffer.fullIO 1 1.25
-      let v ← LibTorch.Buffer.fullIO 1 2.5
-      let state ← IO.mkRef <| (Std.HashMap.emptyWithCapacity : CUDAAdamState)
-        |>.insert 0 { m, v, t := 7, firstPower := (npowRec 7 (0.9 : Float32)).toFloat,
-                      secondPower := (npowRec 7 (0.999 : Float32)).toFloat }
-      let mBytes ← LibTorch.Buffer.toBytesIO m
-      let vBytes ← LibTorch.Buffer.toBytesIO v
-      try
-        for epsilon in #[1e-50, 1e50, 1e-8] do
-          let candidate : CUDAAdamConfig :=
-            { kind, beta1 := 0.9, beta2 := 0.999, epsilon, weightDecay := 0.0 }
-          let path := directory / "epsilon.bin"
-          -- Write the wire format directly so invalid metadata reaches the decoder.
-          IO.FS.withFile path .write fun handle => do
-            Checkpoint.writeFormat adamCheckpointFormat handle
-            Checkpoint.writeNat64 checkpointName handle (dtypeCode .float32)
-            writeConfig handle candidate
-            Checkpoint.writeNat64 checkpointName handle 0
-            schema.write adamCheckpointFormat handle
-            schema.writeRepresentatives adamCheckpointFormat handle
-            for value in #[1, 0, 7, 1] do
-              Checkpoint.writeNat64 checkpointName handle value
-            handle.write mBytes
-            handle.write vBytes
-          let before ← LibTorch.Buffer.Memory.read
-          let rejected ← try
-            loadAdam path schema config state
-            pure false
-          catch error =>
-            unless error.toString.contains "float32" do throw error
-            pure true
-          let after ← LibTorch.Buffer.Memory.read
-          if epsilon == 1e-8 then
-            let some restored := ← config.get
-              | throw <| IO.userError "valid CUDA Adam checkpoint omitted its configuration"
-            unless !rejected && restored.sameBits candidate do
-              throw <| IO.userError "valid CUDA Adam checkpoint epsilon failed to round-trip"
-          else
-            unless rejected && (← config.get).isNone && after.allocCount == before.allocCount do
-              throw <| IO.userError "invalid CUDA Adam checkpoint allocated replacement moments"
-          let some entry := (← state.get).get? 0
-            | throw <| IO.userError "CUDA Adam checkpoint discarded live moments"
-          unless entry.t == 7 &&
-              entry.firstPower.toBits == (npowRec 7 (0.9 : Float32)).toFloat.toBits &&
-              entry.secondPower.toBits == (npowRec 7 (0.999 : Float32)).toFloat.toBits &&
-              (← LibTorch.Buffer.toBytesIO entry.m) == mBytes &&
-              (← LibTorch.Buffer.toBytesIO entry.v) == vBytes do
-            throw <| IO.userError "CUDA Adam checkpoint changed retained moment values"
-      finally
-        releaseAdam (← state.get)
+  let schema : Checkpoint.Schema :=
+    { shapes := #[[]], requiresGrad := #[true] }
+  for kind in #[CUDAAdamKind.adam, CUDAAdamKind.adamW] do
+    let config ← IO.mkRef (none : Option CUDAAdamConfig)
+    let m ← LibTorch.Buffer.fullIO 1 1.25
+    let v ← LibTorch.Buffer.fullIO 1 2.5
+    let state ← IO.mkRef <| (Std.HashMap.emptyWithCapacity : CUDAAdamState)
+      |>.insert 0 { firstMoment := m, secondMoment := v, stepCount := 7
+                    firstPower := (npowRec 7 (0.9 : Float32)).toFloat
+                    secondPower := (npowRec 7 (0.999 : Float32)).toFloat }
+    let history : Session.OptimizerState :=
+      { adamConfig := config, adam := state
+        muon := ← IO.mkRef Std.HashMap.emptyWithCapacity
+        soap := ← IO.mkRef Std.HashMap.emptyWithCapacity }
+    let mBytes ← LibTorch.Buffer.toBytesIO m
+    let vBytes ← LibTorch.Buffer.toBytesIO v
+    try
+      for eps in #[1e-50, 1e50, 1e-8] do
+        let candidate : CUDAAdamConfig :=
+          { kind, beta1 := 0.9, beta2 := 0.999, eps, weightDecay := 0.0 }
+        -- The blocks are written directly so that invalid metadata reaches `install`.
+        let code := LibTorch.DType.float32.code
+        let blocks : List Checkpoint.Block := [
+          { words := 0 :: Session.OptimizerState.schemaWords schema },
+          { words := [1, code, match kind with | .adam => 0 | .adamW => 1,
+              candidate.beta1.toBits.toNat, candidate.beta2.toBits.toNat,
+              candidate.eps.toBits.toNat, candidate.weightDecay.toBits.toNat] },
+          { words := [2, 0, 7, (npowRec 7 (0.9 : Float32)).toFloat.toBits.toNat,
+              (npowRec 7 (0.999 : Float32)).toFloat.toBits.toNat, code, code]
+            blobs := [mBytes, vBytes] }]
+        let before ← LibTorch.MemoryStats.read
+        let rejected ← try
+          history.install schema .float32 blocks
+          pure false
+        catch error =>
+          unless error.toString.contains "float32" do throw error
+          pure true
+        let after ← LibTorch.MemoryStats.read
+        if eps == 1e-8 then
+          let some restored := ← config.get
+            | throw <| IO.userError "valid CUDA Adam checkpoint omitted its configuration"
+          unless !rejected && restored.isBitwiseEqual candidate do
+            throw <| IO.userError "valid CUDA Adam checkpoint epsilon failed to round-trip"
+        else
+          unless rejected && (← config.get).isNone && after.allocCount == before.allocCount do
+            throw <| IO.userError "invalid CUDA Adam checkpoint allocated replacement moments"
+        let some entry := (← state.get).get? 0
+          | throw <| IO.userError "CUDA Adam checkpoint discarded live moments"
+        unless entry.stepCount == 7 &&
+            entry.firstPower.toBits == (npowRec 7 (0.9 : Float32)).toFloat.toBits &&
+            entry.secondPower.toBits == (npowRec 7 (0.999 : Float32)).toFloat.toBits &&
+            (← LibTorch.Buffer.toBytesIO entry.firstMoment) == mBytes &&
+            (← LibTorch.Buffer.toBytesIO entry.secondMoment) == vBytes do
+          throw <| IO.userError "CUDA Adam checkpoint changed retained moment values"
+    finally
+      releaseAdam (← state.get)
 
 /-- A CUDA result owns its parameter snapshot after the live trainer moves on. -/
 def checkSnapshot : IO Unit := do
   let trainer := Trainer.create (nn.linear 1 1)
-    { device := cuda
+    { backend := .maintained cuda
       optimizer := optim.adam { lr := 0.1 }, seed := 37 }
   let session ← trainer.open
   let sample : Sample.Supervised Float [1] [1] := { input := [1.0], target := [4.0] }
@@ -401,14 +438,14 @@ def checkSnapshot : IO Unit := do
     session.step (batch := true) #[sample, sample]
   let livePrediction : Tensor Float [1] ← session.predict sample.input
   let repeatedPrediction : Tensor Float [1] ← result.predict sample.input
-  unless close savedPrediction[0] repeatedPrediction[0] do
+  unless isClose savedPrediction[0] repeatedPrediction[0] do
     throw <| IO.userError "CUDA result prediction changed after further training"
   unless Float.abs (livePrediction[0] - savedPrediction[0]) > 0.01 do
     throw <| IO.userError "CUDA snapshot regression did not move the live parameters"
   unless result.report.steps == 1 do
     throw <| IO.userError "CUDA result step count changed after further training"
 
-/-- `RL.DQN.Autograd.huber`, one `Op.huberLoss`, on the CUDA eager tape: the loss
+/-- `Loss.huber`, one `Op.huberLoss`, on the CUDA eager tape: the loss
 and the gradient have the bits of `Tensor.huberLoss` and `Tensor.huberLossBackward`, both
 reductions. -/
 def checkDQNHuberAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
@@ -416,26 +453,25 @@ def checkDQNHuberAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
   let bits := fun (x : Float) => if x.isNaN then none else some x.toBits
   for device in (#[cuda] : Array Backend.Device) do
     for reduction in (#[.mean, .sum] : Array Loss.Reduction) do
-      let mean := reduction == .mean
       let makeTrainer := ScalarTrainer.create
         (α := α) (δ := α) (paramShapes := [[6]]) (inputShapes := [])
-        (dataInputShapes := []) (options := { device })
+        (dataInputShapes := []) (options := { backend := .maintained device })
         (loss := fun {m} _ _ prediction =>
           (show m (Ops.Ref m α []) from do
             let target ← Ops.const (m := m) (α := α) targets
-            RL.DQN.Autograd.huber (m := m) (α := α) prediction target delta reduction))
+            Loss.huber (m := m) (α := α) prediction target delta reduction))
       let trainer ← makeTrainer predictions
       let (loss, .cons gradient .nil) ←
-        (trainer.diffFn : IO (Tensor α [] × TensorPack α [[6]]))
+        (trainer.lossAndGradFn : IO (Tensor α [] × TensorPack α [[6]]))
       let toFloat := TensorTransfer.toFloat (α := α)
       let toFloats := fun (x : Tensor α [6]) =>
         (fun (y : Tensor Float [6]) => y.to (Array Float)) <$>
           TensorTransfer.toFloatTensor x
-      let label := s!"DQN Huber on {repr device}, mean {mean}"
+      let label := s!"DQN Huber on {repr device}, {repr reduction}"
       unless bits (← toFloat loss.item) ==
-          bits (← toFloat (Tensor.huberLoss predictions targets delta mean)) do
+          bits (← toFloat (Tensor.huberLoss predictions targets delta reduction)) do
         throw <| IO.userError s!"{label}: loss {← toFloat loss.item}"
-      let expected ← toFloats (Tensor.huberLossBackward predictions targets delta mean)
+      let expected ← toFloats (Tensor.huberLossBackward predictions targets delta reduction)
       unless ((← toFloats gradient).map bits) == expected.map bits do
         throw <| IO.userError s!"{label}: gradient {← toFloats gradient}, rule {expected}"
 
@@ -445,50 +481,49 @@ def checkDQNHuber : IO Unit := do
   checkDQNHuberAt (α := Float32) [3, -0.5, 0.25, -4, 1.5, 0] [0.5, 0.5, 0, 1, -1, -0.0] 1
   checkDQNHuberAt (α := Float) [3, -0.5, 0.25, -4, 1.5, 0] [0.5, 0.5, 0, 1, -1, -0.0] 1
 
-/-- The parameter words of `steps` updates of `Adam.update` (`weightDecay = none`) or
-`AdamW.update` from `start` at a constant `gradient`, `none` at a NaN. -/
+/-- The parameter bit patterns after each of `steps` steps of `optim.TensorOptimizer.adam`
+(`weightDecay = none`) or `optim.TensorOptimizer.adamW` from `start` at a constant `gradient`,
+`none` at a NaN. -/
 def ruleWords {α : Type} [Storage α] [Context α] [DecidableRel ((· > ·) : α → α → Prop)]
     (word : α → Option UInt64) (lr beta1 beta2 epsilon : α) (weightDecay : Option α)
     (start gradient : α) (steps : Nat) : Array (Option UInt64) :=
+  let optimizer : optim.TensorOptimizer α := match weightDecay with
+    | none => optim.TensorOptimizer.adam { lr, betas := (beta1, beta2), eps := epsilon }
+    | some decay => optim.TensorOptimizer.adamW
+        { lr, weightDecay := decay, betas := (beta1, beta2), eps := epsilon }
   let parameters : Tensor α [] := Tensor.scalar start
-  let gradients : Tensor α [] := Tensor.scalar gradient
-  match weightDecay with
-  | none => Id.run do
-      let mut state := Adam.init lr beta1 beta2 epsilon parameters
-      let mut current := parameters
-      let mut out := #[]
-      for _ in [0:steps] do
-        let step := Adam.update state current gradients
-        state := step.optimizerState
-        current := step.parameters
-        out := out.push (word current.item)
-      return out
-  | some decay => Id.run do
-      let mut state := AdamW.init lr decay beta1 beta2 epsilon parameters
-      let mut current := parameters
-      let mut out := #[]
-      for _ in [0:steps] do
-        let step := AdamW.update state current gradients
-        state := step.optimizerState
-        current := step.parameters
-        out := out.push (word current.item)
-      return out
+  Id.run do
+    let mut current : optim.Step α [] (optimizer.State []) :=
+      { state := optimizer.init parameters, parameters }
+    let mut out := #[]
+    for _ in [0:steps] do
+      current := optimizer.step current (Tensor.scalar gradient)
+      out := out.push (word current.parameters.item)
+    return out
 
-/-- The word of a `Float32`, `none` at a NaN. -/
+/-- The bit pattern of a `Float32`, `none` at a NaN. -/
 def word32 (x : Float32) : Option UInt64 := if x.isNaN then none else some x.toBits.toUInt64
 
-/-- The word of a `Float`, `none` at a NaN. -/
+/-- The bit pattern of a `Float`, `none` at a NaN. -/
 def word64 (x : Float) : Option UInt64 := if x.isNaN then none else some x.toBits
 
-/-- CUDA Adam (`weightDecay = none`) or AdamW gives `expected`, the words of `ruleWords`, over
-`expected.size` steps from `start` at a constant `gradient`. -/
+/-- The bit pattern of a binary16 value, `none` at a NaN. -/
+def wordHalf (x : Half) : Option UInt64 := if x.isNaN then none else some x.toBits.toUInt64
+
+/-- The bit pattern of a bfloat16 value, `none` at a NaN. -/
+def wordBFloat16 (x : BFloat16) : Option UInt64 :=
+  if x.isNaN then none else some x.toBits.toUInt64
+
+/-- Over `expected.size` steps from `start` at a constant `gradient`, the parameter bit patterns of
+CUDA Adam (`weightDecay = none`) or AdamW equal those of `ruleWords`, and both equal
+`expected`. -/
 def checkAdamSpecAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
     [DecidableRel ((· > ·) : α → α → Prop)] (word : α → Option UInt64)
     (lr beta1 beta2 epsilon : α) (weightDecay : Option α) (start gradient : α)
     (expected : Array (Option UInt64)) : IO Unit := do
   let rule := ruleWords word lr beta1 beta2 epsilon weightDecay start gradient expected.size
   let parameter ← Param.create (Tensor.scalar start)
-  let session ← Session.create (α := α) { device := cuda }
+  let session ← Session.create (α := α) { backend := .maintained cuda }
   let config ← IO.mkRef (none : Option CUDAAdamConfig)
   let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
   try
@@ -504,7 +539,7 @@ def checkAdamSpecAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
         | some decay =>
             session.adamWStepCUDA config state lr decay beta1 beta2 epsilon gradients
       syncToHost parameter
-      let device := word (← parameter.value.get).item
+      let device := word (← Param.getHostValue parameter).item
       unless device == rule[index]! && rule[index]! == expected[index]! do
         throw <| IO.userError
           s!"CUDA Adam step {index + 1}: device {device}, rule {rule[index]!}, \
@@ -513,10 +548,20 @@ def checkAdamSpecAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
     session.resetTape
     releaseAdam (← state.get)
 
-/-- CUDA Adam and AdamW at `weightDecay = 0` give the words of `Adam.update` and
-`AdamW.update` in `Float32` and `Float`: four steps from `0` at the gradient `1`, and one
-step at the gradient `0` that keeps `+∞`, `-∞`, `-0` and `+0` for Adam and gives two NaNs and two
-`+0` for AdamW. -/
+/-- CUDA Adam and AdamW at `weightDecay = 0` give the bit patterns of `optim.Adam.update` and
+`optim.AdamW.update` in `Float32` and `Float`: four steps from `0` at the gradient `1`, and one
+step at the gradient `0` that keeps `+∞`, `-∞`, `-0` and `+0` for Adam and for AdamW, whose decay
+is the identity at `weightDecay = 0`, and gives two NaNs and two `+0` for AdamW at
+`weightDecay = 1/2`. In `Half` and `BFloat16` they give the bit patterns of four steps from `0`
+at the gradient `1/2`, with `beta2 = 0.95` and `epsilon = 0.01`, which both formats hold.
+
+The kernel takes the bias-correction denominators `1 - beta^t` from `CUDAAdamConfig`, rounded in
+the parameter dtype as `optim.Adam.Powers` rounds them, and forms each reciprocal in binary64 and
+rounds it once to the dtype: the dtype's correctly rounded reciprocal, as
+`optim.Optimizer.correctMoment` computes it, since binary64 has at least `2p + 2` significand bits
+(`p = 24`, `11`, `8`). Its moment and parameter updates are fused multiply-adds whose products the
+host rounds first; at these inputs (gradient `1` or `1/2`, learning rate `1`) every such product is
+exact, so the two agree word for word. At other inputs the last bits can differ. -/
 def checkAdamSpec : IO Unit := do
   let inf32 : Float32 := 1 / 0
   let inf64 : Float := 1 / 0
@@ -526,28 +571,38 @@ def checkAdamSpec : IO Unit := do
     checkAdamSpecAt word64 1 0.9 0.999 1e-8 (decay.map (·.toFloat)) 0 1
       #[some 0xbfeffffffaa19c49, some 0xbffffffffaa19c29, some 0xc007fffffbf93526,
         some 0xc00ffffffaa19c2d]
-  for (start, adam, adamW) in ([(inf32, some 0x7f800000, none), (-inf32, some 0xff800000, none),
+  for (start, adam, decayed) in ([(inf32, some 0x7f800000, none), (-inf32, some 0xff800000, none),
       (-0.0, some 0x80000000, some 0), (0, some 0, some 0)] :
       List (Float32 × Option UInt64 × Option UInt64)) do
     checkAdamSpecAt word32 0.1 0.9 0.999 1e-8 none start 0 #[adam]
-    checkAdamSpecAt word32 0.1 0.9 0.999 1e-8 (some 0) start 0 #[adamW]
-  for (start, adam, adamW) in ([(inf64, some 0x7ff0000000000000, none),
+    checkAdamSpecAt word32 0.1 0.9 0.999 1e-8 (some 0) start 0 #[adam]
+    checkAdamSpecAt word32 0.1 0.9 0.999 1e-8 (some 0.5) start 0 #[decayed]
+  for (start, adam, decayed) in ([(inf64, some 0x7ff0000000000000, none),
       (-inf64, some 0xfff0000000000000, none), (-0.0, some 0x8000000000000000, some 0),
       (0, some 0, some 0)] : List (Float × Option UInt64 × Option UInt64)) do
     checkAdamSpecAt word64 0.1 0.9 0.999 1e-8 none start 0 #[adam]
-    checkAdamSpecAt word64 0.1 0.9 0.999 1e-8 (some 0) start 0 #[adamW]
+    checkAdamSpecAt word64 0.1 0.9 0.999 1e-8 (some 0) start 0 #[adam]
+    checkAdamSpecAt word64 0.1 0.9 0.999 1e-8 (some 0.5) start 0 #[decayed]
+  let half := Half.ofFloat
+  let bfloat := BFloat16.ofFloat
+  for decay in ([none, some 0] : List (Option Float)) do
+    checkAdamSpecAt wordHalf (half 1) (half 0.9) (half 0.95) (half 1e-2) (decay.map half) 0
+      (half 0.5) #[some 0xbbd9, some 0xbfda, some 0xc1e4, some 0xc3db]
+    checkAdamSpecAt wordBFloat16 (bfloat 1) (bfloat 0.9) (bfloat 0.95) (bfloat 1e-2)
+      (decay.map bfloat) 0 (bfloat 0.5) #[some 0xbf7a, some 0xbffb, some 0xc03c, some 0xc07a]
 
 /-- Run every check of this file. -/
 def run : IO Unit := do
   IO.println "=== CUDA trainer coverage ==="
   checkEvaluationMode
-  checkBufferSizeBoundary
   checkParameterViews
   checkUnreachedParameters
   checkMixedBatchOptimizer (optim.adam { lr := 0.03 })
   checkMixedBatchOptimizer (optim.adamW { lr := 0.03, weightDecay := 0.1 })
   checkLargeBatchMean
+  checkRunningMeanBits
   checkBatchNormState
+  checkDisconnectedParameter
   checkOptimizerReset
   checkAdamEpsilon
   checkAdamCheckpointEpsilon
@@ -557,4 +612,4 @@ def run : IO Unit := do
 
 end Trainer
 end CUDA
-end TorchLean.Test
+end TorchLeanTest

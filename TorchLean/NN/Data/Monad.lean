@@ -16,8 +16,8 @@ import all Init.System.IO
 `MonadAttach.CanReturn x a` says that some run of the action `x` returns `a`. Lean core proves
 `LawfulMonadAttach.canReturn_bind_imp'` (a value of `x >>= f` comes from a value of `x`) and
 `LawfulMonadAttach.eq_of_canReturn_pure` for every monad with a `LawfulMonadAttach` instance, but
-gives that instance to `EStateM` only. This module gives it to `EST`, and through `EST` to `EIO`
-and `IO`, so statements about what an `IO` reader returns can be proved from its code.
+provides that instance for `EStateM` only. This module provides it for `EST`, and through `EST`
+for `EIO` and `IO`, so statements about what an `IO` reader returns can be proved from its code.
 `TorchLean.EIO.not_canReturn_throw` adds that `throw` returns no value.
 
 Primitives such as `IO.FS.Handle.read` are opaque, so these facts say nothing about which values
@@ -52,7 +52,7 @@ instance {ε σ : Type} : WeaklyLawfulMonadAttach (EST ε σ) where
         subst hs
         exact hx.symm
 
-/-- A value an `EST` program can return satisfies the predicate `attach` gives it. -/
+/-- A value an `EST` program can return satisfies the predicate that `attach` attaches to it. -/
 instance {ε σ : Type} : LawfulMonadAttach (EST ε σ) where
   canReturn_map_imp {α P x a} h := by
     obtain ⟨s, s', h⟩ := h
@@ -99,14 +99,15 @@ theorem EIO.not_canReturn_throw {ε α : Type} {e : ε} {a : α} :
 
 universe u v
 
-/-- Continuations that agree on every value `x` can return give the same bind:
+/-- Continuations that agree on every value `x` can return yield the same bind:
 `(∀ a, CanReturn x a → f a = g a) → x >>= f = x >>= g`. -/
-theorem WeaklyLawfulMonadAttach.bind_congr {m : Type u → Type v} [Monad m] [LawfulMonad m]
+theorem WeaklyLawfulMonadAttach.bind_congr_of_canReturn {m : Type u → Type v}
+    [Monad m] [LawfulMonad m]
     [MonadAttach m] [WeaklyLawfulMonadAttach m] {α β : Type u} {x : m α} {f g : α → m β}
     (h : ∀ a, MonadAttach.CanReturn x a → f a = g a) : x >>= f = x >>= g := by
   rw [← WeaklyLawfulMonadAttach.attach_bind_val (f := f),
     ← WeaklyLawfulMonadAttach.attach_bind_val (f := g)]
-  exact _root_.bind_congr fun a => h a.val a.property
+  exact bind_congr fun a => h a.val a.property
 
 end TorchLean
 

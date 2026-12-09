@@ -13,7 +13,7 @@ public import Mathlib.Logic.Equiv.Fin.Basic
 /-!
 # Static tensor shapes and coordinates
 
-The tensor representation `Tensor.Rep` and every einops denotation are built on the finite
+The tensor representation `Tensor` and every einops denotation are built on the finite
 geometry defined here. A shape is an outermost-first list of natural-number dimensions, and its
 coordinates form the corresponding iterated product of finite types:
 
@@ -184,22 +184,22 @@ theorem linearize_cons_val {n : Nat} {s : Shape}
   simp only [linearize_cons, finProdFinEquiv_apply_val]
 
 /-- Horner-form row-major index: each axis scales `acc` by its length and adds its coordinate. -/
-def linearizeAux : (s : Shape) → Nat → Coord s → Nat
+def hornerIndex : (s : Shape) → Nat → Coord s → Nat
   | [], acc, _ => acc
-  | n :: s, acc, coordinate => linearizeAux s (acc * n + coordinate.1.val) coordinate.2
+  | n :: s, acc, coordinate => hornerIndex s (acc * n + coordinate.1.val) coordinate.2
 
 /-- The Horner accumulator adds `acc * size s` to the row-major index. -/
-theorem linearizeAux_eq :
+theorem hornerIndex_eq :
     (s : Shape) → (acc : Nat) → (coordinate : Coord s) →
-      linearizeAux s acc coordinate = acc * Shape.size s + (linearize coordinate).val
+      hornerIndex s acc coordinate = acc * Shape.size s + (linearize coordinate).val
   | [], acc, coordinate => by
       have h : (linearize (s := []) coordinate).val = 0 := by
         have := (linearize (s := []) coordinate).isLt
         simp only [Shape.size_nil] at this
         omega
-      simp [linearizeAux, h]
+      simp [hornerIndex, h]
   | n :: s, acc, (i, j) => by
-      rw [linearizeAux, linearizeAux_eq s, linearize_cons_val, Shape.size_cons]
+      rw [hornerIndex, hornerIndex_eq s, linearize_cons_val, Shape.size_cons]
       simp only [Nat.add_mul, Nat.mul_assoc]
       rw [Nat.mul_comm i.val (Shape.size s)]
       omega
@@ -211,15 +211,15 @@ This is `linearize` without the equivalence structures that `equivFin` builds at
 it replaces `linearize` in compiled code.
 -/
 def linearizeFast {s : Shape} (coordinate : Coord s) : Fin (Shape.size s) :=
-  ⟨linearizeAux s 0 coordinate, by
-    rw [linearizeAux_eq, Nat.zero_mul, Nat.zero_add]
+  ⟨hornerIndex s 0 coordinate, by
+    rw [hornerIndex_eq, Nat.zero_mul, Nat.zero_add]
     exact (linearize coordinate).isLt⟩
 
 /-- Compiled code runs `linearizeFast` in place of `linearize`. -/
-@[csimp] theorem linearizeFast_eq : @linearize = @linearizeFast := by
+@[csimp] theorem linearize_eq_linearizeFast : @linearize = @linearizeFast := by
   funext s coordinate
   apply Fin.ext
-  simp [linearizeFast, linearizeAux_eq]
+  simp [linearizeFast, hornerIndex_eq]
 
 /-- Arithmetic inverse of the row-major index: divide by the tail size and recurse on the rest. -/
 def unlinearizeFast : (s : Shape) → Fin (Shape.size s) → Coord s
@@ -246,7 +246,7 @@ theorem linearize_unlinearizeFast :
       exact Nat.mod_add_div _ _
 
 /-- Compiled code runs `unlinearizeFast` in place of `unlinearize`. -/
-@[csimp] theorem unlinearizeFast_eq : @unlinearize = unlinearizeFast := by
+@[csimp] theorem unlinearize_eq_unlinearizeFast : @unlinearize = unlinearizeFast := by
   funext s index
   apply linearize_injective
   rw [linearize_unlinearize, linearize_unlinearizeFast]
@@ -259,72 +259,19 @@ def equivFinFast (s : Shape) : Coord s ≃ Fin (Shape.size s) where
   toFun := linearizeFast
   invFun := unlinearizeFast s
   left_inv coordinate := by
-    rw [← linearizeFast_eq, ← unlinearizeFast_eq]
+    rw [← linearize_eq_linearizeFast, ← unlinearize_eq_unlinearizeFast]
     exact unlinearize_linearize coordinate
   right_inv index := by
-    rw [← linearizeFast_eq, ← unlinearizeFast_eq]
+    rw [← linearize_eq_linearizeFast, ← unlinearize_eq_unlinearizeFast]
     exact linearize_unlinearize index
 
 /-- Compiled code runs `equivFinFast` in place of `equivFin`. -/
-@[csimp] theorem equivFinFast_eq : @equivFin = @equivFinFast := by
+@[csimp] theorem equivFin_eq_equivFinFast : @equivFin = @equivFinFast := by
   funext s
   apply Equiv.ext
   intro coordinate
   change linearize coordinate = linearizeFast coordinate
-  rw [linearizeFast_eq]
-
-/--
-Project a coordinate from a dimensionwise broadcast target to its source.
-
-Each source dimension must equal the corresponding target dimension or be a singleton. An equal
-dimension keeps the target coordinate and a singleton dimension selects its unique coordinate.
-The recursion runs on the two shape lists, so the compatibility proof stays in `Prop` while the
-coordinate data is built in `Type`.
--/
-def broadcast :
-    (sourceShape targetShape : Shape) →
-      List.Forall₂
-        (fun sourceLength targetLength =>
-          sourceLength = targetLength ∨ sourceLength = 1)
-        sourceShape targetShape →
-      Coord targetShape → Coord sourceShape
-  | [], [], _, _ => PUnit.unit
-  | [], _ :: _, hShape, _ =>
-      False.elim (by simpa using hShape.length_eq)
-  | _ :: _, [], hShape, _ =>
-      False.elim (by simpa using hShape.length_eq)
-  | sourceLength :: sourceShape, targetLength :: targetShape,
-      hShape, targetCoordinate =>
-    if hEqual : sourceLength = targetLength then
-      (Fin.cast hEqual.symm targetCoordinate.1,
-        broadcast sourceShape targetShape
-          (List.forall₂_cons.mp hShape).2 targetCoordinate.2)
-    else
-      have hSingleton : sourceLength = 1 :=
-        (List.forall₂_cons.mp hShape).1.resolve_left hEqual
-      (Fin.cast hSingleton.symm ⟨0, Nat.zero_lt_one⟩,
-        broadcast sourceShape targetShape
-          (List.forall₂_cons.mp hShape).2 targetCoordinate.2)
-
-/--
-Broadcasting a coordinate from a shape to itself returns it unchanged, whatever compatibility
-proof is supplied.
--/
-@[simp] theorem broadcast_self {shape : Shape}
-    (hShape :
-      List.Forall₂
-        (fun sourceLength targetLength =>
-          sourceLength = targetLength ∨ sourceLength = 1)
-        shape shape)
-    (coordinate : Coord shape) :
-    broadcast shape shape hShape coordinate = coordinate := by
-  induction shape with
-  | nil =>
-      cases coordinate
-      rfl
-  | cons length shape induction =>
-      rcases coordinate with ⟨head, tail⟩
-      simp [broadcast, induction (List.forall₂_cons.mp hShape).2 tail]
+  rw [linearize_eq_linearizeFast]
 
 /-- A coordinate of a zero-size shape would yield an element of `Fin 0`. -/
 theorem elim_of_size_eq_zero {s : Shape} (h : Shape.size s = 0) (i : Coord s) : False := by

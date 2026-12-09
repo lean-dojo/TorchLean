@@ -1,20 +1,20 @@
-"""The captures' linear algebra, in the IR's movement, arithmetic and ``matmul``.
+"""Linear algebra for the captures, lowered to the IR's data movement, arithmetic and ``matmul``.
 
-``LinalgImport`` builds ``triangular_solve``, ``cholesky``, ``cholesky_update``,
-``householder_product``, ``ormqr``, ``lu_pivots_to_permutation`` and ``tridiagonal_solve`` each
-as a fixed sequence of IR operations whose products are the IR ``matmul``, a left fold from
+``LinalgImport`` lowers ``triangular_solve``, ``cholesky``, ``cholesky_update``,
+``householder_product``, ``ormqr``, ``lu_pivots_to_permutation`` and ``tridiagonal_solve``, each
+to a fixed sequence of IR operations whose products are the IR ``matmul``, a left fold from
 ``+0``. A capture's builder subclasses it and supplies ``nodes``, ``node``, ``flags``, ``scalar``,
-``current_dtype`` (the dtype of the nodes it makes) and ``refusal`` (the exception of its
-refusals). The Jaxpr importer (``torchlean.jaxpr``) imports all seven; ``pivot_permutation``
-also uses its ``start``, ``iota``, ``bounded`` and ``refusing``, and ``tridiagonal_solve`` its
-``refusing``. The PyTorch capture (``torchlean._emit``) imports
+``current_dtype`` (the dtype of the nodes it makes) and ``refusal`` (the exception class it raises
+for unsupported input). The Jaxpr importer (``torchlean.jaxpr``) uses all seven; for
+``pivot_permutation`` it also supplies ``start``, ``iota``, ``bounded`` and ``refusing``, and for
+``tridiagonal_solve`` ``refusing``. The PyTorch capture (``torchlean._emit``) uses
 ``householder_product`` and ``ormqr``. The methods that build NumPy masks import NumPy
 themselves, so the PyTorch capture of other operators does not need it.
 
-The docstrings below name the definitions and relations of
+The docstrings below cite the definitions and relations of
 ``TorchLean.Tensor.Factorization.Decomposition`` (``householderOp``, ``householderProduct``,
-``pivotPerm``, ``IsTridiagonalSolve``) as the statements each program is read against. No theorem
-connects an imported program with them: the tests compare its values with JAX and PyTorch.
+``pivotPerm``, ``IsTridiagonalSolve``) as the specification each lowering is meant to compute. No
+theorem connects an imported program with them: the tests compare its values with JAX and PyTorch.
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ class LinalgImport:
                          steps=[steps[d] for d in dims])
 
     def binary(self, name: str) -> None:
-        """Refuse the operation ``name`` unless its nodes are binary32 or binary64."""
+        """Reject the operation ``name`` unless its nodes are binary32 or binary64."""
         if self.current_dtype not in ("float32", "float64"):
             raise self.refusal(f"{name}: only binary32 and binary64 operands are imported")
 
@@ -124,14 +124,16 @@ class LinalgImport:
         return x if params["left_side"] else self.permute(x, swap)
 
     def cholesky_update(self, r: int, z: int, shape: list[int], numpy: Any) -> int:
-        """The upper factor R' with R'^T R' = R^T R + z z^T (the documented result) as JAX's own
-        computation of it: for k = 0, ..., n - 1 the Givens rotation of (R[k, k], z[k]), c = 1 and
-        s = 0 where z[k] = 0, otherwise x = R[k, k] / d, y = z[k] / d with d the larger magnitude,
-        rh = 1 / sqrt(x^2 + y^2), c = x rh, s = -y rh, applied to row k and z:
-        R[k, :] = c R[k, :] - s z and z = c z + s R[k, :]. JAX's ``cond`` evaluates one branch; the
-        graph evaluates both and selects, so where z[k] = 0 it rotates (1, 0) in the branch not
-        taken, keeping that branch and its zero cotangent finite where R[k, k] = 0 too
-        (0 / 0 otherwise)."""
+        """The upper factor R' with R'^T R' = R^T R + z z^T (the documented result), computed as
+        JAX computes it.
+
+        For k = 0, ..., n - 1, apply the Givens rotation of (R[k, k], z[k]) to row k and z:
+        R[k, :] = c R[k, :] - s z and z = c z + s R[k, :]. Where z[k] = 0 the rotation is c = 1,
+        s = 0. Otherwise x = R[k, k] / d and y = z[k] / d with d the larger magnitude,
+        rh = 1 / sqrt(x^2 + y^2), c = x rh and s = -y rh. JAX's ``cond`` evaluates one branch,
+        while the graph evaluates both and selects. So where z[k] = 0 the branch not taken rotates
+        (1, 0) instead, which keeps that branch and its zero cotangent finite when R[k, k] = 0 too
+        (it would compute 0 / 0 otherwise)."""
         self.binary("cholesky_update")
         size = shape[-1]
         if len(shape) != 2 or self.shape(z) != [size]:
@@ -221,19 +223,20 @@ class LinalgImport:
     def reflected(self, name: str, a: int, taus: int, c: int, left: bool,
                   transpose: bool) -> int:
         """``op(Q) c`` where ``left`` is set and ``c op(Q)`` otherwise, with
-        ``Q = H_0 H_1 ... H_{k-1}`` and ``op(Q)`` its transpose where ``transpose`` is set:
+        ``Q = H_0 H_1 ... H_{k-1}`` and ``op(Q)`` its transpose where ``transpose`` is set. This is
         ``householderOp`` of ``TorchLean.Tensor.Factorization.Decomposition``, the product that
-        ``lax.linalg.ormqr`` and ``torch.ormqr`` document. ``H_i = 1 - tau_i v_i v_i^T`` is the
-        reflector of ``taus[i]`` and of the vector ``v_i`` that column ``i`` of ``a`` stores: zero
-        above row ``i``, one at row ``i`` and the column below it. The reflectors are applied to
-        ``c`` one at a time in the order of the product, the last first for ``Q c`` and
-        ``c Q^T`` and the first first for ``Q^T c`` and ``c Q``: ``c - tau_i (v_i (v_i^T c))`` on
-        the left and ``c - tau_i ((c v_i) v_i^T)`` on the right, ``v_i^T c`` and ``c v_i`` the IR
-        matmul and each entry of the outer product, of its multiple and of the difference rounded
-        once.
-        The reflector of a column past the last row is the identity (``v_i`` is zero), and is
-        skipped. JAX's shape rule and ``torch.ormqr``'s docstring (``mn``) give ``c`` as many
-        rows (on the left) or columns (on the right) as ``a`` has rows."""
+        ``lax.linalg.ormqr`` and ``torch.ormqr`` document.
+
+        ``H_i = 1 - tau_i v_i v_i^T`` is the reflector with coefficient ``taus[i]`` and vector
+        ``v_i`` stored in column ``i`` of ``a``: zero above row ``i``, one at row ``i``, and the
+        column's entries below it. The reflectors are applied to ``c`` one at a time in the order
+        of the product: the last first for ``Q c`` and ``c Q^T``, the first first for ``Q^T c``
+        and ``c Q``. Each step computes ``c - tau_i (v_i (v_i^T c))`` on the left and
+        ``c - tau_i ((c v_i) v_i^T)`` on the right, where ``v_i^T c`` and ``c v_i`` are the IR
+        matmul and each entry of the outer product, of its multiple and of the difference is
+        rounded once. The reflector of a column past the last row is the identity (``v_i`` is
+        zero) and is skipped. JAX's shape rule and ``torch.ormqr``'s docstring (``mn``) require
+        ``c`` to have as many rows (on the left) or columns (on the right) as ``a`` has rows."""
         import numpy as np
 
         self.binary(name)
@@ -270,10 +273,10 @@ class LinalgImport:
 
     def householder_product(self, a: int, taus: int, shape: list[int]) -> int:
         """The first ``n`` columns of ``Q = H_0 H_1 ... H_{k-1}`` for an ``a`` of shape
-        ``[..., m, n]``: ``householderProduct`` of ``TorchLean.Tensor.Factorization.
-        Decomposition``, the product that ``lax.linalg.householder_product`` and
-        ``torch.linalg.householder_product`` document, computed as ``Q`` applied to the first
-        ``n`` columns of the identity (``reflected``)."""
+        ``[..., m, n]``. This is ``householderProduct`` of
+        ``TorchLean.Tensor.Factorization.Decomposition``, the product that
+        ``lax.linalg.householder_product`` and ``torch.linalg.householder_product`` document,
+        computed by applying ``Q`` to the first ``n`` columns of the identity (``reflected``)."""
         import numpy as np
 
         self.binary("householder_product")
@@ -284,13 +287,14 @@ class LinalgImport:
         return self.reflected("householder_product", a, taus, identity, True, False)
 
     def pivot_permutation(self, pivots: int, shape: list[int]) -> int:
-        """The permutation of the row swaps ``pivots`` of shape ``[..., k]``: from ``iota`` of
-        ``shape``, the entries at ``i`` and ``pivots[i]`` swapped for ``i = 0, ..., k - 1`` in
-        turn, ``pivotPerm`` of ``TorchLean.Tensor.Factorization.Decomposition``, whose docstring
-        cites ``lax.linalg.lu_pivots_to_permutation``. The entries are held in binary64, exact
-        below ``2 ** 53``, and the entry at ``pivots[i]`` is the sum of the entries that ``eq``
-        selects there. The documentation names no permutation for a swap with a row outside
-        ``[0, permutation_size)``, and execution fails at such a pivot (``refusing``)."""
+        """The permutation produced by the row swaps ``pivots`` of shape ``[..., k]``: starting
+        from ``iota`` of ``shape``, swap the entries at ``i`` and ``pivots[i]`` for
+        ``i = 0, ..., k - 1`` in turn. This is ``pivotPerm`` of
+        ``TorchLean.Tensor.Factorization.Decomposition``, whose docstring cites
+        ``lax.linalg.lu_pivots_to_permutation``. The entries are held in binary64, which is exact
+        below ``2 ** 53``, and the entry at ``pivots[i]`` is computed as the sum of the entries
+        that ``eq`` selects there. The documentation defines no permutation for a swap with a row
+        outside ``[0, permutation_size)``, so execution fails at such a pivot (``refusing``)."""
         import numpy as np
 
         lead, size, k = shape[:-1], shape[-1], self.shape(pivots)[-1]
@@ -325,25 +329,31 @@ class LinalgImport:
     def tridiagonal_solve(self, dl: int, d: int, du: int, b: int, shape: list[int]) -> int:
         """The solution ``x`` of ``A x = b`` for ``b`` of shape ``[..., m, n]`` and the tridiagonal
         ``A`` with ``A[i, i - 1] = dl[i]``, ``A[i, i] = d[i]`` and ``A[i, i + 1] = du[i]``
-        (``dl[0]`` and ``du[m - 1]`` are not read): the system that ``lax.linalg.tridiagonal_solve``
-        documents and ``IsTridiagonalSolve`` of ``TorchLean.Tensor.Factorization.Decomposition``
-        states, by the LU factorization with partial pivoting that the docstring names (under
-        ``perturb_singular``) and its CPU lowering calls, LAPACK ``gtsv`` (``gtsv_ffi``; we read
-        dgtsv.f and sgtsv.f of LAPACK 3.12.0, whose test is ``ABS( D( I ) ).GE.ABS( DL( I ) )``,
-        false at a NaN). Step ``i`` keeps rows ``i`` and ``i + 1`` where ``|u_i| >= |l_i|``, ``u_i``
-        the current diagonal entry of row ``i`` and ``l_i = dl[i + 1]`` the one below it,
-        subtracting ``(l_i / u_i)`` times row ``i`` from row ``i + 1``; otherwise (a NaN included)
-        it swaps them first and subtracts ``(u_i / l_i)`` times the new row ``i``, which fills the
-        second superdiagonal. Back substitution is
-        ``x_i = ((b_i - c_i x_{i+1}) - e_i x_{i+2}) / u_i``, with ``c`` and ``e`` the first and
-        second superdiagonals; each operation is rounded once. Both quotients are built before the
-        selection, so the one of the branch not taken divides by 1 instead: it stays finite at
-        finite operands (``1 / 0`` at the identity's ``l_i = 0`` otherwise), and so does its
-        pullback, the zero cotangent ``where`` gives it (``0 * inf`` is NaN). The values selected
-        are unchanged. Execution fails (``refusing``) at a zero pivot, a kept ``u_i = 0`` or a last
-        ``u_{m-1} = 0``, gtsv's test of the rounded pivots (``INFO = I`` at a kept ``D( I ) = 0``
-        and ``INFO = N`` at ``D( N ) = 0``): in exact arithmetic that happens exactly where ``A`` is
-        singular, for which the documentation names no result."""
+        (``dl[0]`` and ``du[m - 1]`` are not read). This is the system that
+        ``lax.linalg.tridiagonal_solve`` documents and that ``IsTridiagonalSolve`` of
+        ``TorchLean.Tensor.Factorization.Decomposition`` states for the band ``dl[1:]``, ``d``,
+        ``du[:-1]``.
+
+        The algorithm is LU factorization with partial pivoting, which the JAX docstring names
+        (under ``perturb_singular``) and its CPU lowering calls as LAPACK ``gtsv`` (``gtsv_ffi``;
+        we read dgtsv.f and sgtsv.f of LAPACK 3.12.0, whose pivot test
+        ``ABS( D( I ) ).GE.ABS( DL( I ) )`` is false at a NaN). Let ``u_i`` be the current
+        diagonal entry of row ``i`` and ``l_i = dl[i + 1]`` the entry below it. Where
+        ``|u_i| >= |l_i|``, step ``i`` keeps rows ``i`` and ``i + 1`` and subtracts
+        ``(l_i / u_i)`` times row ``i`` from row ``i + 1``. Otherwise (a NaN included) it swaps
+        them first and subtracts ``(u_i / l_i)`` times the new row ``i``, which fills the second
+        superdiagonal. Back substitution is ``x_i = ((b_i - c_i x_{i+1}) - e_i x_{i+2}) / u_i``,
+        with ``c`` and ``e`` the first and second superdiagonals; each operation is rounded once.
+
+        Both quotients are built before the selection, so the quotient of the branch not taken
+        divides by 1 instead. It stays finite at finite operands (it would be ``1 / 0`` at the
+        identity's ``l_i = 0``), and so does its pullback, which receives a zero cotangent from
+        ``where`` (``0 * inf`` would be NaN). The selected values are unchanged.
+
+        Execution fails (``refusing``) at a zero pivot, that is a kept ``u_i = 0`` or a last
+        ``u_{m-1} = 0``, which is gtsv's test of the rounded pivots (``INFO = I`` at a kept
+        ``D( I ) = 0`` and ``INFO = N`` at ``D( N ) = 0``). In exact arithmetic this happens
+        exactly when ``A`` is singular, for which the documentation defines no result."""
         self.binary("tridiagonal_solve")
         dtype, rank, lead = self.current_dtype, len(shape), shape[:-2]
         size, width = shape[-2:]

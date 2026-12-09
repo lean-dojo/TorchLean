@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.UniversalApproximation.TensorInput
 public import TorchLean.Tensor.Contract
+public import TorchLean.Tensor.Operations
 
 /-!
 # Approximating multiplication with a 2-layer ReLU MLP (2D box)
@@ -55,7 +56,7 @@ theorem dot_wMinus (x : Tensor ℝ [2]) :
   simp [dotProduct, wMinus, Fin.sum_univ_two, sub_eq_add_neg]
 
 /-- Multiplication as a difference of squares: $xy=((x+y)^2-(x-y)^2)/4$. -/
-theorem mul_identity (x y : ℝ) : x * y = ((x + y) * (x + y) - (x - y) * (x - y)) / 4 := by
+theorem mul_eq_polarization (x y : ℝ) : x * y = ((x + y) * (x + y) - (x - y) * (x - y)) / 4 := by
   ring
 
 /-- If `x ∈ boxN 2 M`, then $x_0+x_1\in[-2M,2M]$. -/
@@ -78,20 +79,13 @@ theorem dot_wMinus_mem_Icc {M : ℝ} {x : Tensor ℝ [2]} (hx : x ∈ boxN 2 M) 
 -- Tensor helpers: concatenating hidden units
 -- ---------------------------------------------------------------------------
 
-/--
-Concatenate two tensors along the leading dimension, used here to append the hidden units of two
-subnetworks.
--/
-noncomputable def appendDim {α : Type} [Storage α] {m n : Nat} {s : Shape}
-    (a : Tensor α (.dim m s)) (b : Tensor α (.dim n s)) : Tensor α (.dim (m+n) s) :=
-  Tensor.dim (Fin.append a.unstack b.unstack)
-
-/-- Append two first-layer linear specs by appending their weight and bias tensors. -/
-noncomputable def appendLinear
-    {inDim m n : Nat} (a : Linear ℝ inDim m) (b : Linear ℝ inDim n) :
-    Linear ℝ inDim (m+n) :=
-  { weights := appendDim a.weights b.weights
-    bias := appendDim a.bias b.bias }
+/-- Append the hidden units of two first-layer linear specs: `Tensor.concat` of their weight rows
+and of their biases. -/
+def appendLinear {α : Type} [Storage α]
+    {inDim m n : Nat} (a : Linear α inDim m) (b : Linear α inDim n) :
+    Linear α inDim (m+n) :=
+  { weight := Tensor.concat a.weight b.weight
+    bias := Tensor.concat a.bias b.bias }
 
 /--
 Combine two scalar-output linear specs into one scalar-output spec on an appended hidden layer.
@@ -103,23 +97,23 @@ noncomputable def combineOutput
     {m n : Nat} (α β γ : ℝ) (a : Linear ℝ m 1) (b : Linear ℝ n 1) :
     Linear ℝ (m+n) 1 :=
   let c : Fin (m+n) → ℝ :=
-    Fin.addCases (fun j : Fin m => α * Tensor.get2 a.weights 0 j)
-      (fun j : Fin n => β * Tensor.get2 b.weights 0 j)
-  { weights := Tensor.matrix (m := 1) (n := m + n) (fun _ j => c j)
+    Fin.addCases (fun j : Fin m => α * Tensor.get2 a.weight 0 j)
+      (fun j : Fin n => β * Tensor.get2 b.weight 0 j)
+  { weight := Tensor.ofCoordFn fun (_, j, _) => c j
     bias := Tensor.ofFn (n := 1)
       (fun _ => γ + α * extractScalarOutput a.bias + β * extractScalarOutput b.bias) }
 
 /-- A `1 × n` matrix times `v` is a one-entry vector holding the dot product of the row with
 `v`. -/
-theorem contract_matVec_one_row {n : Nat} (A : Tensor ℝ [1, n]) (v : Tensor ℝ [n]) :
-    Tensor.contract A v _ _ [1] .matVec =
-      Tensor.dim (fun _ : Fin 1 =>
+theorem contract_matvec_one_row {n : Nat} (A : Tensor ℝ [1, n]) (v : Tensor ℝ [n]) :
+    Tensor.contract A v _ _ [1] .matvec =
+      Tensor.stackLeading (fun _ : Fin 1 =>
         Tensor.scalar (∑ j : Fin n, Tensor.get2 A 0 j * Tensor.getScalar v j)) := by
   classical
   apply Tensor.ext_vector
   intro i
   fin_cases i
-  simp [Tensor.getScalar_contract_matVec_eq_sum]
+  simp [Tensor.getScalar_contract_matvec_eq_sum]
 
 /--
 `mlpEval` equals the output bias plus $\sum_j w_j\operatorname{ReLU}(z_j)$, where $w$ is the
@@ -133,7 +127,7 @@ theorem mlpEval_eq_bias_sum
     (x : Tensor ℝ [inDim]) :
     mlpEval (n := inDim) (hidDim := hidDim) l1 l2 x =
       extractScalarOutput l2.bias
-        + ∑ j : Fin hidDim, (Tensor.get2 l2.weights 0 j) *
+        + ∑ j : Fin hidDim, (Tensor.get2 l2.weight 0 j) *
             relu (Tensor.getScalar (Linear.forward (α := ℝ) l1 x) j) := by
   classical
   unfold mlpEval
@@ -141,26 +135,60 @@ theorem mlpEval_eq_bias_sum
     x)]
   dsimp
   have hmv :
-      Tensor.contract l2.weights
+      Tensor.contract l2.weight
           (Tensor.relu (α := ℝ) (s := .dim hidDim .scalar) (Linear.forward (α := ℝ) l1
-            x)) _ _ [1] .matVec =
-        Tensor.dim (fun _ : Fin 1 =>
+            x)) _ _ [1] .matvec =
+        Tensor.stackLeading (fun _ : Fin 1 =>
           Tensor.scalar (∑ j : Fin hidDim,
-            Tensor.get2 l2.weights 0 j *
+            Tensor.get2 l2.weight 0 j *
               Tensor.getScalar
                 (Tensor.relu (α := ℝ) (s := .dim hidDim .scalar)
                   (Linear.forward (α := ℝ) l1 x)) j)) := by
-    simpa using contract_matVec_one_row (A := l2.weights)
+    simpa using contract_matvec_one_row (A := l2.weight)
       (v := Tensor.relu (α := ℝ) (s := .dim hidDim .scalar) (Linear.forward (α := ℝ) l1
         x))
   change extractScalarOutput
-      ((Tensor.contract l2.weights
-          (Tensor.relu (Linear.forward (α := ℝ) l1 x)) _ _ [1] .matVec) +
+      ((Tensor.contract l2.weight
+          (Tensor.relu (Linear.forward (α := ℝ) l1 x)) _ _ [1] .matvec) +
         l2.bias) = _
   rw [hmv]
   unfold extractScalarOutput
   rw [congrFun (Tensor.getScalar_add _ _) ⟨0, by decide⟩]
   simp [Tensor.relu, add_comm]
+
+/-- The affine map of `appendLinear l1a l1b` is `Tensor.concat` of the affine maps of `l1a` and
+`l1b`. -/
+theorem forward_appendLinear
+    {inDim m n : Nat} (l1a : Linear ℝ inDim m) (l1b : Linear ℝ inDim n) (x : Tensor ℝ [inDim]) :
+    Linear.forward (α := ℝ) (appendLinear l1a l1b) x =
+      Tensor.concat (Linear.forward (α := ℝ) l1a x) (Linear.forward (α := ℝ) l1b x) := by
+  classical
+  have left {s : Shape} (u : Tensor ℝ (.dim m s)) (v : Tensor ℝ (.dim n s)) (i : Fin m) :
+      Tensor.unstack (Tensor.concat u v) (Fin.castAdd n i) = Tensor.unstack u i :=
+    Tensor.unstack_concat_left u v i
+  have right {s : Shape} (u : Tensor ℝ (.dim m s)) (v : Tensor ℝ (.dim n s)) (i : Fin n) :
+      Tensor.unstack (Tensor.concat u v) (Fin.natAdd m i) = Tensor.unstack v i :=
+    Tensor.unstack_concat_right u v i
+  have leftEntry {s : Shape} (u : Tensor ℝ (.dim m s)) (v : Tensor ℝ (.dim n s)) (i : Fin m)
+      (c : Shape.Coord s) : Tensor.concat u v (Fin.castAdd n i, c) = u (i, c) := by
+    rw [← Tensor.unstack_apply, left, Tensor.unstack_apply]
+  have rightEntry {s : Shape} (u : Tensor ℝ (.dim m s)) (v : Tensor ℝ (.dim n s)) (i : Fin n)
+      (c : Shape.Coord s) : Tensor.concat u v (Fin.natAdd m i, c) = v (i, c) := by
+    rw [← Tensor.unstack_apply, right, Tensor.unstack_apply]
+  have leftScalar (p : Tensor ℝ [m]) (q : Tensor ℝ [n]) (i : Fin m) :
+      Tensor.getScalar (Tensor.concat p q) (Fin.castAdd n i) = Tensor.getScalar p i :=
+    leftEntry p q i ()
+  have rightScalar (p : Tensor ℝ [m]) (q : Tensor ℝ [n]) (i : Fin n) :
+      Tensor.getScalar (Tensor.concat p q) (Fin.natAdd m i) = Tensor.getScalar q i :=
+    rightEntry p q i ()
+  apply Tensor.ext_vector
+  intro j
+  refine Fin.addCases (fun i => ?_) (fun i => ?_) j <;>
+  · simp only [leftScalar, rightScalar]
+    unfold Linear.forward
+    rw [congrFun (Tensor.getScalar_add _ _) _, congrFun (Tensor.getScalar_add _ _) _,
+      Tensor.getScalar_contract_matvec_eq_sum, Tensor.getScalar_contract_matvec_eq_sum]
+    simp [appendLinear, Tensor.get2, Tensor.getScalar, leftEntry, rightEntry]
 
 /-- The first `m` outputs of `appendLinear l1a l1b` are the outputs of `l1a`. -/
 theorem appendLinear_left
@@ -170,14 +198,8 @@ theorem appendLinear_left
         (Linear.forward (α := ℝ) (appendLinear (inDim := inDim) l1a l1b) x) (Fin.castAdd n i)
       =
     Tensor.getScalar (Linear.forward (α := ℝ) l1a x) i := by
-  classical
-  unfold Linear.forward
-  rw [congrFun (Tensor.getScalar_add _ _) (Fin.castAdd n i)]
-  rw [congrFun (Tensor.getScalar_add _ _) i]
-  rw [Tensor.getScalar_contract_matVec_eq_sum,
-    Tensor.getScalar_contract_matVec_eq_sum]
-  simp [appendLinear, appendDim, Tensor.get2, Tensor.getScalar,
-    Fin.append]
+  rw [forward_appendLinear]
+  exact congrArg Tensor.item (Tensor.unstack_concat_left _ _ i)
 
 /-- The last `n` outputs of `appendLinear l1a l1b` are the outputs of `l1b`. -/
 theorem appendLinear_right
@@ -187,14 +209,8 @@ theorem appendLinear_right
         (Linear.forward (α := ℝ) (appendLinear (inDim := inDim) l1a l1b) x) (Fin.natAdd m i)
       =
     Tensor.getScalar (Linear.forward (α := ℝ) l1b x) i := by
-  classical
-  unfold Linear.forward
-  rw [congrFun (Tensor.getScalar_add _ _) (Fin.natAdd m i)]
-  rw [congrFun (Tensor.getScalar_add _ _) i]
-  rw [Tensor.getScalar_contract_matVec_eq_sum,
-    Tensor.getScalar_contract_matVec_eq_sum]
-  simp [appendLinear, appendDim, Tensor.get2, Tensor.getScalar,
-    Fin.append]
+  rw [forward_appendLinear]
+  exact congrArg Tensor.item (Tensor.unstack_concat_right _ _ i)
 
 /--
 Appending first layers with `appendLinear` and wiring the output with `combineOutput` gives
@@ -222,42 +238,42 @@ theorem mlpEval_appendLinear
   -- `appendLinear`.
   have hsplit :
       (∑ j : Fin (m + n),
-          Tensor.get2 (combineOutput (m := m) (n := n) α β γ l2a l2b).weights 0 j *
+          Tensor.get2 (combineOutput (m := m) (n := n) α β γ l2a l2b).weight 0 j *
             relu (Tensor.getScalar
               (Linear.forward (α := ℝ) (appendLinear (inDim := inDim) l1a l1b) x) j))
         =
       (∑ j : Fin m,
-          (α * Tensor.get2 l2a.weights 0 j) *
+          (α * Tensor.get2 l2a.weight 0 j) *
             relu (Tensor.getScalar (Linear.forward (α := ℝ) l1a x) j))
       +
       (∑ j : Fin n,
-          (β * Tensor.get2 l2b.weights 0 j) *
+          (β * Tensor.get2 l2b.weight 0 j) *
             relu (Tensor.getScalar (Linear.forward (α := ℝ) l1b x) j)) := by
     classical
     -- Use `Fin.sum_univ_add` and then simplify the `Fin.addCases` selectors.
     have hsum :=
       (Fin.sum_univ_add (a := m) (b := n)
         (f := fun j : Fin (m+n) =>
-          Tensor.get2 (combineOutput (m := m) (n := n) α β γ l2a l2b).weights 0 j *
+          Tensor.get2 (combineOutput (m := m) (n := n) α β γ l2a l2b).weight 0 j *
             relu (Tensor.getScalar
               (Linear.forward (α := ℝ) (appendLinear (inDim := inDim) l1a l1b) x) j)))
     -- Resolve the `castAdd` and `natAdd` branches with the selector lemmas above.
-    simpa [combineOutput, Tensor.matrix, Tensor.get2,
+    simpa [combineOutput,
       appendLinear_left (l1a := l1a) (l1b := l1b) (x := x),
       appendLinear_right (l1a := l1a) (l1b := l1b) (x := x),
       Fin.addCases_left, Fin.addCases_right, mul_assoc, mul_left_comm, mul_comm] using hsum
   -- Factor out the scalars `α`/`β` from the two sums.
   let sumA : ℝ :=
     ∑ j : Fin m,
-      Tensor.get2 l2a.weights 0 j *
+      Tensor.get2 l2a.weight 0 j *
         relu (Tensor.getScalar (Linear.forward (α := ℝ) l1a x) j)
   let sumB : ℝ :=
     ∑ j : Fin n,
-      Tensor.get2 l2b.weights 0 j *
+      Tensor.get2 l2b.weight 0 j *
         relu (Tensor.getScalar (Linear.forward (α := ℝ) l1b x) j)
   have hsumA :
       (∑ j : Fin m,
-          (α * Tensor.get2 l2a.weights 0 j) *
+          (α * Tensor.get2 l2a.weight 0 j) *
             relu (Tensor.getScalar (Linear.forward (α := ℝ) l1a x) j))
         = α * sumA := by
     classical
@@ -265,18 +281,18 @@ theorem mlpEval_appendLinear
     simpa [sumA, mul_assoc, mul_left_comm, mul_comm] using
       (Finset.mul_sum α (s := (Finset.univ : Finset (Fin m)))
           (f := fun j : Fin m =>
-            Tensor.get2 l2a.weights 0 j *
+            Tensor.get2 l2a.weight 0 j *
               relu (Tensor.getScalar (Linear.forward (α := ℝ) l1a x) j))).symm
   have hsumB :
       (∑ j : Fin n,
-          (β * Tensor.get2 l2b.weights 0 j) *
+          (β * Tensor.get2 l2b.weight 0 j) *
             relu (Tensor.getScalar (Linear.forward (α := ℝ) l1b x) j))
         = β * sumB := by
     classical
     simpa [sumB, mul_assoc, mul_left_comm, mul_comm] using
       (Finset.mul_sum β (s := (Finset.univ : Finset (Fin n)))
           (f := fun j : Fin n =>
-            Tensor.get2 l2b.weights 0 j *
+            Tensor.get2 l2b.weight 0 j *
               relu (Tensor.getScalar (Linear.forward (α := ℝ) l1b x) j))).symm
   -- Finish by normalizing the combined output bias and collecting the two hidden sums.
   have hbias :
@@ -336,12 +352,12 @@ theorem relu_mul_box
   -- Use the lifted equality to rewrite the lifted nets as 1D evaluations.
   have hplus_eval :
       mlpEval (n := 2) (hidDim := hidSq) l1Plus l2Sq x =
-        mlpEvalScalar hidSq l1Sq l2Sq (wPlus ⬝ᵥ x.getScalar) := by
+        mlpEval l1Sq l2Sq (Tensor.singleton (wPlus ⬝ᵥ x.getScalar)) := by
     simpa [l1Plus, add_comm] using
       (mlpEval_liftScalarLayer (n := 2) (hidDim := hidSq) l1Sq l2Sq wPlus 0 x)
   have hminus_eval :
       mlpEval (n := 2) (hidDim := hidSq) l1Minus l2Sq x =
-        mlpEvalScalar hidSq l1Sq l2Sq (wMinus ⬝ᵥ x.getScalar) := by
+        mlpEval l1Sq l2Sq (Tensor.singleton (wMinus ⬝ᵥ x.getScalar)) := by
     simpa [l1Minus, add_comm] using
       (mlpEval_liftScalarLayer (n := 2) (hidDim := hidSq) l1Sq l2Sq wMinus 0 x)
   -- Evaluate the combined network as a linear combination of the two lifted nets.
@@ -358,31 +374,31 @@ theorem relu_mul_box
   -- Apply the square approximation bounds.
   have hsq_plus :
       |(wPlus ⬝ᵥ x.getScalar) * (wPlus ⬝ᵥ x.getScalar) -
-          mlpEvalScalar hidSq l1Sq l2Sq (wPlus ⬝ᵥ x.getScalar)| < 2 * ε :=
+          mlpEval l1Sq l2Sq (Tensor.singleton (wPlus ⬝ᵥ x.getScalar))| < 2 * ε :=
     hSq (wPlus ⬝ᵥ x.getScalar) hx_plus
   have hsq_minus :
       |(wMinus ⬝ᵥ x.getScalar) * (wMinus ⬝ᵥ x.getScalar) -
-          mlpEvalScalar hidSq l1Sq l2Sq (wMinus ⬝ᵥ x.getScalar)| < 2 * ε :=
+          mlpEval l1Sq l2Sq (Tensor.singleton (wMinus ⬝ᵥ x.getScalar))| < 2 * ε :=
     hSq (wMinus ⬝ᵥ x.getScalar) hx_minus
   -- Finish via `xy = ((x+y)^2 - (x-y)^2)/4` and the triangle inequality.
   have hmul : mulFun x = ((wPlus ⬝ᵥ x.getScalar) * (wPlus ⬝ᵥ x.getScalar) -
       (wMinus ⬝ᵥ x.getScalar) * (wMinus ⬝ᵥ x.getScalar)) / 4 := by
     -- Rewrite the dot products as coordinate sums and use the algebraic identity.
     rw [dot_wPlus, dot_wMinus]
-    exact mul_identity (x.getScalar 0) (x.getScalar 1)
+    exact mul_eq_polarization (x.getScalar 0) (x.getScalar 1)
   -- Replace `mulFun` and the network output by the “difference of squares” forms.
   rw [hmul, hcomb, hplus_eval, hminus_eval]
   -- Name the two square-approximation errors `e1` and `e2`.
   set e1 := (wPlus ⬝ᵥ x.getScalar) * (wPlus ⬝ᵥ x.getScalar) -
-    mlpEvalScalar hidSq l1Sq l2Sq (wPlus ⬝ᵥ x.getScalar) with he1
+    mlpEval l1Sq l2Sq (Tensor.singleton (wPlus ⬝ᵥ x.getScalar)) with he1
   set e2 := (wMinus ⬝ᵥ x.getScalar) * (wMinus ⬝ᵥ x.getScalar) -
-    mlpEvalScalar hidSq l1Sq l2Sq (wMinus ⬝ᵥ x.getScalar) with he2
+    mlpEval l1Sq l2Sq (Tensor.singleton (wMinus ⬝ᵥ x.getScalar)) with he2
   -- The remaining difference is `(e1 - e2)/4`.
   have hrew :
       ((wPlus ⬝ᵥ x.getScalar) * (wPlus ⬝ᵥ x.getScalar) -
           (wMinus ⬝ᵥ x.getScalar) * (wMinus ⬝ᵥ x.getScalar)) / 4
-        - ((1 / 4 : ℝ) * mlpEvalScalar hidSq l1Sq l2Sq (wPlus ⬝ᵥ x.getScalar) +
-            (-1 / 4 : ℝ) * mlpEvalScalar hidSq l1Sq l2Sq (wMinus ⬝ᵥ x.getScalar))
+        - ((1 / 4 : ℝ) * mlpEval l1Sq l2Sq (Tensor.singleton (wPlus ⬝ᵥ x.getScalar)) +
+            (-1 / 4 : ℝ) * mlpEval l1Sq l2Sq (Tensor.singleton (wMinus ⬝ᵥ x.getScalar)))
       =
       (e1 - e2) / 4 := by
     subst e1 e2

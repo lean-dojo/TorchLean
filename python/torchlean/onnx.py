@@ -1,18 +1,21 @@
 """Write the static fragment of an ONNX model that TorchLean supports as a typed IR artifact.
 
-Run `python3 -m torchlean.onnx MODEL.onnx OUT.json [--sources SOURCES.json]`, or call
-`export_onnx_torchlean_graph_json`. Run it as a module: as a script path, its directory would come
-first on `sys.path` and `import onnx` would import this file. The artifact (`IR.Artifact`)
-has one input step per graph input that is not an initializer and, for each initializer a node
-reads as data, a constant step holding the initializer's own words. An operator step holds the
-operator's codec record, and every step has the floating element type of the ONNX value it
-computes. Lean decodes the document with `IR.Artifact.ofJson`, checks it and builds its
-payload with `Artifact.load`, and runs it with `IR.Program.eval`. ONNX parsing, protobuf
-handling and shape inference stay in Python.
+Run `python3 -m torchlean.onnx MODEL.onnx OUT.json [--sources SOURCES.json] [--bind-defaults]`,
+or call `export_onnx_torchlean_graph_json`. Run it as a module: as a script path, its directory
+would come first on `sys.path` and `import onnx` would import this file. The artifact
+(`IR.Artifact`) has one input step per graph input that is not an initializer and, for each
+initializer a node reads as data, a constant step holding the initializer's bit representation.
+A graph input that is also an initializer is an input with a default value, which the artifact
+cannot represent: it is rejected unless `--bind-defaults` (`bind_defaults`) binds it to its
+default as a constant step. An operator step holds the operator's codec record, and every step
+has the floating element type of the ONNX value it computes. Lean decodes the document with
+`IR.Artifact.ofJson`, checks it and builds its payload with `Artifact.load`, and runs it with
+`IR.Program.eval`. ONNX parsing,
+protobuf handling and shape inference stay in Python.
 
 The format name, the record version, the codes of a sum, of a true division and of the IEEE square
 root, and the JSON of each element type come from Lean's op table (`op_table()`). The record of an
-operator generalized over its element type ends with the element field of the scalar,
+operator that is generic in its element type ends with the element field of the scalar,
 `{"element": "scalar"}`. The lowering follows each supported operator's ONNX version: NumPy
 broadcasting by `Op.broadcast` steps (the `broadcast` and `axis` attributes below opset 7) and
 NumPy's `MatMul`. It computes `Conv` with its groups and every leading axis, and inference
@@ -27,8 +30,8 @@ Supported operators: `Add`, `Sub`, `Mul`, `Max`, `Min` (`Max` and `Min` of any n
 `ReduceSum`, `ReduceMean` (not over an empty fiber), inference `BatchNormalization` and `Conv` with
 explicit padding, on any number of tensor inputs and outputs. Each node's data and result have one
 floating element type (binary16, bfloat16, binary32 or binary64). Integer and Boolean data and other
-operator domains are refused, and integer shape and axis initializers are read as metadata. `Sqrt`
-and `BatchNormalization`'s root are IEEE's square root at every operand.
+operator domains are not supported, and integer shape and axis initializers are read as
+metadata. `Sqrt` and `BatchNormalization`'s root are IEEE's square root at every operand.
 """
 
 from __future__ import annotations
@@ -42,11 +45,11 @@ import numpy as np
 import onnx
 from onnx import helper, numpy_helper, shape_inference
 
-from ._artifact import _LEFT_FOLD, _SCALAR, _matmul, _matmul_out
-from ._table import op_table
+from ._artifact import _LEFT_FOLD, _SCALAR, _matmul
+from ._table import op_record, op_table
 
-# The floating ONNX element types: the name of each one's element type in the op table, and the
-# unsigned integer type of its words.
+# The floating ONNX element types: for each, the name of its element type in the op table and the
+# unsigned integer type that holds its bit representation.
 ELEMENT_TYPES = {
     onnx.TensorProto.FLOAT16: ("float16", np.uint16),
     onnx.TensorProto.BFLOAT16: ("bfloat16", np.uint16),
@@ -141,14 +144,16 @@ def _dtype_json(element_type):
     # The JSON of the element type of the ONNX element type `element_type`.
     return copy.deepcopy(op_table()["dtypes"][ELEMENT_TYPES[element_type][0]])
 
-def _sqrt_raw():
-    # The policy field of `Op.sqrt` at `.raw`, IEEE's root (`TorchLean.Op.Wire.sqrtPolicyCode`).
-    return _nat(op_table()["codes"]["sqrt"]["raw"])
+def _sqrt_unclamped():
+    # The policy field of `Op.sqrt` at `.unclamped`, IEEE's root
+    # (`TorchLean.Op.Wire.sqrtPolicyCode`).
+    return _nat(op_table()["codes"]["sqrt"]["unclamped"])
 
 class _Program:
     # The steps of a typed artifact: each step's JSON, scalar (the JSON of the element type of the
-    # ONNX value it computes), words (constant steps only), output shape and source (the ONNX
-    # input, initializer or node it belongs to, as `export_onnx_torchlean_graph_json` describes).
+    # ONNX value it computes), words (the bit representation, constant steps only), output shape
+    # and source (the ONNX input, initializer or node it belongs to, as
+    # `export_onnx_torchlean_graph_json` describes).
     # `element_type` and `source` describe the steps being added.
 
     def __init__(self):
@@ -169,15 +174,17 @@ class _Program:
                           shape)
 
     def constant(self, values):
-        # A constant step: `values` rounded once to the element type, its words row-major.
+        # A constant step: `values` rounded once to the element type, stored as its words in
+        # row-major order.
         array = np.array(values, dtype=helper.tensor_dtype_to_np_dtype(self.element_type),
                          order="C")
         words = [int(w) for w in array.reshape(-1).view(ELEMENT_TYPES[self.element_type][1])]
         return self._step({"const": {"value": list(array.shape)}}, array.shape, words)
 
     def op(self, tag, fields, inputs, shape):
-        # The record holds a copy of `fields`, so no field of it is `_SCALAR` or another record's.
-        record = {"version": op_table()["version"], "tag": tag, "fields": copy.deepcopy(fields)}
+        # The record holds a copy of `fields`, so it shares no field object with `_SCALAR` or
+        # with another record.
+        record = op_record(tag, copy.deepcopy(fields), op_table())
         return self._step({"op": {"record": record, "inputs": [[int(i), 0] for i in inputs]}},
                           shape)
 
@@ -208,19 +215,16 @@ class _Program:
         out = [s[p] for p in perm]
         return self.op("permute", [_shape(s), _nats(perm), _shape(out), _SCALAR], [source], out)
 
-    def matmul(self, a, b):
-        # NumPy's matmul: an operand of rank one is a vector, the batch prefixes broadcast.
-        dims = _matmul(self.shapes[a], self.shapes[b])
-        left, right, lead, rows, inner, cols, lv, rv = dims
-        fields = [_shape(left), _shape(right), _shape(lead), _nat(rows), _nat(inner), _nat(cols),
-                  _bool(lv), _bool(rv), _LEFT_FOLD]
-        return self.op("matmul", fields, [a, b], _matmul_out(dims))
+    def matmul(self, a, b, out):
+        # NumPy's matmul with the result shape `out` of ONNX's shape inference (`_matmul`).
+        fields, shape = _matmul(self.shapes[a], self.shapes[b], [int(d) for d in out])
+        return self.op("matmul", fields, [a, b], shape)
 
 # Operators of one operand, of two operands and of any number of operands, by ONNX type.
 _UNARY = {"Relu": "relu", "Tanh": "tanh", "Sigmoid": "sigmoid", "Exp": "exp", "Log": "log",
           "Sin": "sin", "Cos": "cos", "Abs": "abs", "Sqrt": "sqrt", "Reciprocal": "reciprocal"}
 _BINARY = {"Add": "add", "Sub": "sub", "Mul": "mul"}
-_VARIADIC = {"Max": "max", "Min": "min"}
+_VARIADIC = {"Max": "maximum", "Min": "minimum"}
 
 def _reduce_axes(node, input_names, rank, initializers):
     # The sorted reduction axes of ReduceSum or ReduceMean with ONNX's defaults: from the `axes`
@@ -296,7 +300,7 @@ def _lower_conv(program, node, inputs):
               _nats(dilations), _nat(group), _shape(lead)]
     return program.op("conv", fields, [weight, bias, x], lead + [out_c] + windows)
 
-def _lower_gemm(program, node, inputs, opset):
+def _lower_gemm(program, node, inputs, out_shape, opset):
     # Gemm as an optional transpose of B, a matrix product and an optional broadcast bias add.
     if len(inputs) < 2:
         raise RuntimeError("Gemm: expected at least A and B inputs")
@@ -309,7 +313,7 @@ def _lower_gemm(program, node, inputs, opset):
         if len(program.shapes[b]) != 2:
             raise RuntimeError(f"Gemm: transB expects rank-2 B, got {program.shapes[b]}")
         b = program.permute(b, [1, 0])
-    result = program.matmul(a, b)
+    result = program.matmul(a, b, out_shape)
     if len(inputs) > 2:
         shape = program.shapes[result]
         # Below opset 7, C has the result's shape unless `broadcast` is set.
@@ -341,7 +345,7 @@ def _lower_batchnorm(program, node, inputs, opset):
     # The schema's default epsilon is the binary32 attribute 1e-5f.
     epsilon = program.constant(np.full(channels, float(_attr(node, "epsilon", np.float32(1e-5)))))
     shifted = program.op("add", [_shape([channels]), _SCALAR], [var, epsilon], [channels])
-    root = program.op("sqrt", [_shape([channels]), _sqrt_raw()], [shifted], [channels])
+    root = program.op("sqrt", [_shape([channels]), _sqrt_unclamped()], [shifted], [channels])
     def spread(value):
         return program.broadcast(value, x_shape, 1)
     centered = program.op("sub", [_shape(x_shape), _SCALAR], [x, spread(mean)], x_shape)
@@ -357,7 +361,7 @@ def _lower(program, node, inputs, input_names, out_shape, opset, initializers):
     if op == "Conv":
         return _lower_conv(program, node, inputs)
     if op == "Gemm":
-        return _lower_gemm(program, node, inputs, opset)
+        return _lower_gemm(program, node, inputs, out_shape, opset)
     if op == "BatchNormalization":
         return _lower_batchnorm(program, node, inputs, opset)
     if not inputs:
@@ -404,14 +408,14 @@ def _lower(program, node, inputs, input_names, out_shape, opset, initializers):
         if len(inputs) != 2:
             raise RuntimeError(f"{op}: TorchLean IR lowering expected two tensor parents, got "
                                f"{len(inputs)}")
-        return program.matmul(inputs[0], inputs[1])
+        return program.matmul(inputs[0], inputs[1], out_shape)
     x = inputs[0]
     x_shape = program.shapes[x]
     rank = len(x_shape)
     if op in _UNARY:
         tag = _UNARY[op]
-        return program.op(tag, [_shape(x_shape)] + ([_sqrt_raw()] if tag == "sqrt" else []), [x],
-                          x_shape)
+        policy = [_sqrt_unclamped()] if tag == "sqrt" else []
+        return program.op(tag, [_shape(x_shape)] + policy, [x], x_shape)
     if op == "Softmax":
         if opset >= 13:
             return program.op("softmax", [_shape(x_shape), _nat(_axis(node, rank, -1))], [x],
@@ -459,11 +463,16 @@ def _lower(program, node, inputs, input_names, out_shape, opset, initializers):
     raise RuntimeError(f"Unsupported ONNX op for TorchLean IR import: {op}")
 
 
-def export_onnx_torchlean_graph_json(onnx_path, out_json_path, sources=None):
+def export_onnx_torchlean_graph_json(onnx_path, out_json_path, sources=None,
+                                     bind_defaults=False):
     """Write the artifact of the ONNX model at `onnx_path` to `out_json_path` and return it.
 
-    A list `sources` receives the source of each step: `("input", None, name)`,
-    `("initializer", None, name)`, or the ONNX node's op type, node name and output name.
+    A graph input that is also an initializer may be supplied or left at the initializer, its
+    default. The artifact has no default values, so such an input is rejected unless
+    `bind_defaults` is set, which turns it into a constant holding its default and so specializes
+    the model to it. A list `sources` receives the source of each step: `("input", None, name)`,
+    `("initializer", None, name)`, `("default", None, name)` for an input bound to its default, or
+    the ONNX node's op type, node name and output name.
     """
     model = onnx.load(str(onnx_path))
     onnx.checker.check_model(model, full_check=True)
@@ -471,6 +480,11 @@ def export_onnx_torchlean_graph_json(onnx_path, out_json_path, sources=None):
     shapes, element_types = _collect_metadata(model)
     opset = _opset(model)
     initializers = {init.name: init for init in model.graph.initializer}
+    defaults = [x.name for x in model.graph.input if x.name in initializers]
+    if defaults and not bind_defaults:
+        raise RuntimeError(f"ONNX inputs {', '.join(defaults)} have initializer defaults, which "
+                           "the artifact cannot hold: bind_defaults (--bind-defaults) binds them "
+                           "to their defaults")
     program = _Program()
     steps = {}
     for index, value in enumerate(x for x in model.graph.input if x.name not in initializers):
@@ -485,7 +499,7 @@ def export_onnx_torchlean_graph_json(onnx_path, out_json_path, sources=None):
         if name not in steps:
             saved = (program.element_type, program.source)
             program.element_type = element_types[name]
-            program.source = ("initializer", None, name)
+            program.source = ("default" if name in defaults else "initializer", None, name)
             steps[name] = program.constant(numpy_helper.to_array(initializers[name]))
             program.element_type, program.source = saved
         return steps[name]
@@ -535,9 +549,12 @@ def main():
     ap.add_argument("onnx_path")
     ap.add_argument("out_json_path")
     ap.add_argument("--sources", help="write the ONNX source of each step here")
+    ap.add_argument("--bind-defaults", action="store_true",
+                    help="bind each graph input that has an initializer default to its default")
     args = ap.parse_args()
     sources = []
-    export_onnx_torchlean_graph_json(args.onnx_path, args.out_json_path, sources)
+    export_onnx_torchlean_graph_json(args.onnx_path, args.out_json_path, sources,
+                                     args.bind_defaults)
     if args.sources:
         Path(args.sources).write_text(json.dumps(sources))
 

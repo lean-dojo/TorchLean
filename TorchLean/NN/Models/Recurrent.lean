@@ -17,11 +17,10 @@ linear model and accepts empty sequences.
 
 The cells come from `TorchLean.NN.Layer.Recurrent`, written by hand. The reset-before GRU is
 eqs. (5) to (8) of Cho et al. (2014) with a bias added to each gate, since their equations carry
-none, and reset-after is the `n_t` of `torch.nn.GRU`. `rnn` is the tanh recurrence of
-`torch.nn.RNN` with a single bias where torch adds `b_ih` and `b_hh`. `lstm` has the gate
-equations of `torch.nn.LSTM`, stored forget, input, candidate, output, where torch packs
-`W_ii|W_if|W_ig|W_io`, and again one bias per gate. No TorchLeanTest test runs these models
-against PyTorch.
+none, and reset-after is the `n_t` of `torch.nn.GRU`. `rnn` is the tanh recurrence of `torch.nn.RNN`
+with a single bias where torch adds `b_ih` and `b_hh`. `lstm` has the gate equations of
+`torch.nn.LSTM`, stored forget, input, candidate, output, where torch packs `W_ii|W_if|W_ig|W_io`,
+and again one bias per gate. No test compares them with PyTorch.
 
 References:
 - Kyunghyun Cho, Bart van Merriënboer, Caglar Gulcehre, Dzmitry Bahdanau, Fethi Bougares, Holger
@@ -145,25 +144,25 @@ def Recurrent.rnn (config : Recurrent.Config) (batchShape : Shape := []) :
 /--
 Gated recurrent layers followed by a time-distributed linear head.
 
-By default each core uses the Cho-style reset-before convention. With reset gate $r_t$, update
-gate $z_t$ and previous hidden state $h_{t-1}$, its candidate and update are
+By default each core uses PyTorch's reset-after convention. With reset gate $r_t$, update gate
+$z_t$ and previous hidden state $h_{t-1}$, its candidate and update are
 
 $$
-n_t = \tanh\!\left(W_{nx}x_t + W_{nh}(r_t \odot h_{t-1}) + b_n\right),
+n_t = \tanh\!\left(W_{nx}x_t + b_{nx} + r_t\odot(W_{nh}h_{t-1} + b_{nh})\right),
 \qquad h_t = (1-z_t)\odot n_t + z_t\odot h_{t-1}.
-$$
-
-Choose `convention := resetAfter` for PyTorch's candidate equation:
-
-$$
-n_t = \tanh\!\left(W_{nx}x_t + b_{nx} + r_t\odot(W_{nh}h_{t-1} + b_{nh})\right).
 $$
 
 Here the reset acts after the recurrent affine map, including its bias. Moving the reset across
 a general recurrent matrix changes the function, and the reset-dependent bias cannot generally
-be folded into a constant bias. Repacking PyTorch weights alone therefore does not preserve a
-general PyTorch GRU's behavior. The reset-after constructor implements this recurrence as written
-and stores `weight_ih, weight_hh, bias_ih, bias_hh` in PyTorch's packed gate order.
+be folded into a constant bias, so repacking PyTorch weights into the reset-before core below does
+not preserve a general PyTorch GRU's behavior. The reset-after core implements this recurrence as
+written and stores `weight_ih, weight_hh, bias_ih, bias_hh` in PyTorch's packed gate order.
+
+Choose `convention := .resetBefore` for Cho et al.'s candidate equation:
+
+$$
+n_t = \tanh\!\left(W_{nx}x_t + W_{nh}(r_t \odot h_{t-1}) + b_n\right).
+$$
 
 The reset-before core stores a matrix and one bias for each gate, in reset, update, candidate order.
 Each matrix has shape `[hiddenWidth, inputWidth + hiddenWidth]`, with input columns followed by
@@ -179,7 +178,7 @@ hidden state and returns all projected time steps. There is no initial-state arg
 final-state result, and hidden state is not carried between calls.
 -/
 def Recurrent.gru (config : Recurrent.Config) (batchShape : Shape := [])
-    (convention : GRU.Convention := .resetBefore) :
+    (convention : GRU.Convention := .resetAfter) :
     nn.Builder (nn.Sequential (config.inputShape batchShape) (config.outputShape batchShape)) :=
   Recurrent.build "GRU" config batchShape fun inputWidth hiddenWidth => by
     simpa only [← List.append_cons] using

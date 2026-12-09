@@ -5,7 +5,7 @@ defaultTargets = ["TorchLeanBlueprint", "blueprint-gen"]
 [[require]]
 name = "TorchLean"
 path = "../.."
-options = { cuda = "false" }
+options = { cuda = "false", torchleanBuildDir = ".lake/build-cpu" }
 
 [[require]]
 name = "VersoBlueprint"

@@ -8,13 +8,15 @@ module
 
 public import TorchLean.NN.FDeriv.Pullback
 public import TorchLean.NN.Lipschitz.TensorNorm
-public import TorchLean.NN.Op.LayerNorm
 public import TorchLean.Tensor.Op.Table.Reduce
-public import TorchLean.NN.Op.Pointwise
+public import TorchLean.NN.Op.Pointwise.Everywhere
+public import TorchLean.NN.Op.Pointwise.Domain
+public import TorchLean.NN.Op.Pointwise.Binary
+public import TorchLean.NN.Op.Pointwise.ForwardMode
 public import TorchLean.NN.Op.Softmax
 public import TorchLean.NN.Tactic.Init
 public import TorchLean.Tensor.Movement.BroadcastAdjoint
-public import TorchLean.Tensor.Reduce.Real
+public import TorchLean.Tensor.Reduce.Sum
 
 /-!
 # Pullback rules for maps into real tensors
@@ -26,13 +28,13 @@ equality, broadcasting, the sum of every entry, a filled tensor and the scalar t
 number, scaling by a fixed real or a real-valued map, the value of a scalar tensor, an entry read,
 and softmax along an axis. With the rules of `TorchLean.NN.FDeriv.Pullback` they let `fun_prop`
 build the derivative of an operator's forward map and its pullback from the parts of the
-specification. An entrywise map has the slope map `Op.slopeCLM` as derivative, a linear operation
-is its own derivative, and each pullback is the adjoint operation read off an inner product
-identity.
+specification. An entrywise map has the slope map `Tensor.slopeCLM` as derivative, a linear
+operation is its own derivative, and each pullback is the adjoint operation read off an inner
+product identity.
 
 The `op_deriv_simps` lemmas here give the named entrywise functions over `ℝ` as `Tensor.map` of
 the real function, the entry of a finite sum of tensors, and the linearity of the stored
-log-softmax pullback in the cotangent.
+log-softmax pullback in the cotangent, by `linearOfTranspose` at `hasPullbackAt_logSoftmax`.
 -/
 
 @[expose] public section
@@ -51,16 +53,16 @@ noncomputable def sumCLM (s : Shape) : Tensor ℝ s →L[ℝ] ℝ :=
 
 /-- `sumCLM s` applied to `y` is `Tensor.sum y`. -/
 @[simp] theorem sumCLM_apply (y : Tensor ℝ s) : sumCLM s y = Tensor.sum y := by
-  rw [sumCLM, _root_.sum_apply, sum_eq_coord_sum]
+  rw [sumCLM, sum_apply, sum_eq_coord_sum]
   rfl
 
 /-- Filling a tensor of shape `s` with a real number, as a continuous linear map. -/
 noncomputable def fullCLM (s : Shape) : ℝ →L[ℝ] Tensor ℝ s :=
   LinearMap.toContinuousLinearMap
     { toFun := fun a => Tensor.full s a
-      map_add' := fun a b => Rep.ext fun c => by simp only [full_apply, Tensor.add_apply]
-      map_smul' := fun a b => Rep.ext fun c => by
-        simp only [full_apply, Rep.smul_apply, RingHom.id_apply, smul_eq_mul] }
+      map_add' := fun a b => Tensor.ext fun c => by simp only [full_apply, Tensor.add_apply]
+      map_smul' := fun a b => Tensor.ext fun c => by
+        simp only [full_apply, Tensor.smul_apply, RingHom.id_apply, smul_eq_mul] }
 
 /-- `fullCLM s` applied to `a` is `Tensor.full s a`. -/
 @[simp] theorem fullCLM_apply (a : ℝ) : fullCLM s a = Tensor.full s a :=
@@ -70,12 +72,12 @@ noncomputable def fullCLM (s : Shape) : ℝ →L[ℝ] Tensor ℝ s :=
 noncomputable def scalarCLM : ℝ →L[ℝ] Tensor ℝ .scalar :=
   LinearMap.toContinuousLinearMap
     { toFun := fun a => Tensor.scalar a
-      map_add' := fun a b => Rep.ext fun c => by
+      map_add' := fun a b => Tensor.ext fun c => by
         rw [Tensor.add_apply]
         exact (scalar_apply (a + b)).trans (congrArg₂ (· + ·) (scalar_apply a).symm
           (scalar_apply b).symm)
-      map_smul' := fun a b => Rep.ext fun c => by
-        rw [Rep.smul_apply, RingHom.id_apply, smul_eq_mul]
+      map_smul' := fun a b => Tensor.ext fun c => by
+        rw [Tensor.smul_apply, RingHom.id_apply, smul_eq_mul]
         exact (scalar_apply (a * b)).trans (congrArg (a * ·) (scalar_apply b).symm) }
 
 /-- `scalarCLM` applied to `a` is `Tensor.scalar a`. -/
@@ -155,25 +157,36 @@ theorem inner_reshape {t : Shape} (h : s.size = t.size) (y : Tensor ℝ s) (δ :
   rfl
 
 /-- The entry at `c` of a finite sum of real tensors is the sum of their entries at `c`. -/
-@[op_deriv_simps] theorem Rep.sum_apply {ι : Type*} (u : Finset ι) (f : ι → Tensor ℝ s)
+@[op_deriv_simps] protected theorem sum_apply {ι : Type*} (u : Finset ι) (f : ι → Tensor ℝ s)
     (c : s.Coord) : (∑ i ∈ u, f i) c = ∑ i ∈ u, f i c := by
-  simpa only [coordinateCLM_apply] using _root_.map_sum (coordinateCLM c) f u
+  simpa only [coordinateCLM_apply] using map_sum (coordinateCLM c) f u
 
 end Tensor
 
-namespace Op
-
+namespace Tensor
+open TorchLean.Op
 variable {s : Shape}
 
 /-- Softmax along `dim` has at `x` the fiberwise derivative of its in-tree certificate, with the
 stored softmax pullback at `x` as its adjoint. -/
 theorem hasPullbackAt_softmax (dim : Fin s.rank) (x : Tensor ℝ s) :
     HasPullbackAt (fun y => Tensor.softmax y dim)
-      (fiberwiseCLM (Shape.Coord.axisEquiv dim (shape := s)) fun r =>
-        Vec.softmaxDerivCLM (fiberCLM (Shape.Coord.axisEquiv dim (shape := s)) r x))
+      (Tensor.fiberwiseCLM (Shape.Coord.axisEquiv dim (shape := s)) fun r =>
+        Vec.softmaxDerivCLM (Tensor.fiberCLM (Shape.Coord.axisEquiv dim (shape := s)) r x))
       (fun δ => Tensor.softmaxBackward x δ dim) x := by
   have h := fun δ => softmax_backward_eq_adjoint dim x δ
   simp only [Op.rule?_softmax, Option.get_some] at h
+  exact HasPullbackAt.of_adjoint (h 0).1 fun δ => by rw [(h δ).2, (h δ).1.fderiv]
+
+/-- Log-softmax along `dim` has at `x` the fiberwise derivative of its in-tree certificate, with
+the stored log-softmax pullback, read at the forward output, as its adjoint. -/
+theorem hasPullbackAt_logSoftmax (dim : Fin s.rank) (x : Tensor ℝ s) :
+    HasPullbackAt (fun y => Tensor.logSoftmax y dim)
+      (Tensor.fiberwiseCLM (Shape.Coord.axisEquiv dim (shape := s)) fun r =>
+        Vec.logSoftmaxDerivCLM (Tensor.fiberCLM (Shape.Coord.axisEquiv dim (shape := s)) r x))
+      (fun δ => Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) δ dim) x := by
+  have h := fun δ => logSoftmax_backward_eq_adjoint dim x δ
+  simp only [Op.rule?_logSoftmax, Option.get_some] at h
   exact HasPullbackAt.of_adjoint (h 0).1 fun δ => by rw [(h δ).2, (h δ).1.fderiv]
 
 /-- The stored log-softmax pullback, read at the forward output, maps a sum of cotangents to the
@@ -182,31 +195,34 @@ sum of their pullbacks. -/
 theorem logSoftmaxBackward_add (x : Tensor ℝ s) (dim : Fin s.rank) (δ δ' : Tensor ℝ s) :
     Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) (δ + δ') dim =
       Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) δ dim +
-        Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) δ' dim := by
-  have h := fun δ => (logSoftmax_backward_eq_adjoint dim x δ).2
-  simp only [Op.rule?_logSoftmax, Option.get_some] at h
-  rw [h, h, h, map_add]
+        Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) δ' dim :=
+  (linearOfTranspose _ _ (hasPullbackAt_logSoftmax dim x).inner_eq).map_add δ δ'
+
+/-- The stored log-softmax pullback, read at the forward output, commutes with multiplying the
+cotangent by a real `k`. -/
+@[op_deriv_simps]
+theorem logSoftmaxBackward_smul (x : Tensor ℝ s) (dim : Fin s.rank) (k : ℝ)
+    (δ : Tensor ℝ s) :
+    Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) (k • δ) dim =
+      k • Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) δ dim :=
+  (linearOfTranspose _ _ (hasPullbackAt_logSoftmax dim x).inner_eq).map_smul k δ
 
 /-- The stored log-softmax pullback, read at the forward output, maps a negated cotangent to the
 negated pullback. -/
 @[op_deriv_simps]
 theorem logSoftmaxBackward_neg (x : Tensor ℝ s) (dim : Fin s.rank) (δ : Tensor ℝ s) :
     Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) (-δ) dim =
-      -Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) δ dim := by
-  have h := fun δ => (logSoftmax_backward_eq_adjoint dim x δ).2
-  simp only [Op.rule?_logSoftmax, Option.get_some] at h
-  rw [h, h, map_neg]
+      -Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) δ dim :=
+  (linearOfTranspose _ _ (hasPullbackAt_logSoftmax dim x).inner_eq).map_neg δ
 
 /-- The stored log-softmax pullback, read at the forward output, maps the zero cotangent to
 zero. -/
 @[op_deriv_simps]
 theorem logSoftmaxBackward_zero (x : Tensor ℝ s) (dim : Fin s.rank) :
-    Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) 0 dim = 0 := by
-  have h := fun δ => (logSoftmax_backward_eq_adjoint dim x δ).2
-  simp only [Op.rule?_logSoftmax, Option.get_some] at h
-  rw [h, map_zero]
+    Tensor.logSoftmaxBackward (Tensor.logSoftmax x dim) 0 dim = 0 :=
+  (linearOfTranspose _ _ (hasPullbackAt_logSoftmax dim x).inner_eq).map_zero
 
-end Op
+end Tensor
 
 namespace HasPullbackAt
 
@@ -221,7 +237,8 @@ slopes. -/
 theorem pointwise (F : Tensor ℝ s → Tensor ℝ s) (φ : s.Coord → ℝ → ℝ) {φ' : s.Coord → ℝ}
     (hF : ∀ y c, F y c = φ c (y c)) (hφ : ∀ c, HasDerivAt (φ c) (φ' c) (f x c))
     (hf : HasPullbackAt f Df bf x) :
-    HasPullbackAt (fun y => F (f y)) ((slopeCLM φ').comp Df) (fun δ => bf (slopeCLM φ' δ)) x :=
+    HasPullbackAt (fun y => F (f y)) ((Tensor.slopeCLM φ').comp Df)
+    (fun δ => bf (Tensor.slopeCLM φ' δ)) x :=
   ⟨(pointwise_hasFDerivAt F φ φ' (f x) hF hφ).comp x hf.hasFDerivAt, fun u δ => by
     rw [ContinuousLinearMap.comp_apply, ← ContinuousLinearMap.adjoint_inner_right,
       slopeCLM_adjoint, hf.inner_eq]⟩
@@ -235,24 +252,25 @@ theorem pointwise₂ (F : Tensor ℝ s → Tensor ℝ s → Tensor ℝ s) (φ : 
       (d₀ c • ContinuousLinearMap.fst ℝ ℝ ℝ + d₁ c • ContinuousLinearMap.snd ℝ ℝ ℝ)
       (f x c, g x c))
     (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
-    HasPullbackAt (fun y => F (f y) (g y)) ((slopeCLM d₀).comp Df + (slopeCLM d₁).comp Dg)
-      (fun δ => bf (slopeCLM d₀ δ) + bg (slopeCLM d₁ δ)) x := by
+    HasPullbackAt (fun y => F (f y) (g y))
+    ((Tensor.slopeCLM d₀).comp Df + (Tensor.slopeCLM d₁).comp Dg)
+      (fun δ => bf (Tensor.slopeCLM d₀ δ) + bg (Tensor.slopeCLM d₁ δ)) x := by
   refine ⟨?_, fun u δ => ?_⟩
   · exact ((pointwise₂_hasFDerivAt (fun p => F p.fst p.snd) φ d₀ d₁ (f x) (g x)
       (fun p c => hF p.fst p.snd c) hφ).comp x (toLp_prod hf hg).hasFDerivAt).congr_fderiv
       (ContinuousLinearMap.ext fun u => rfl)
-  · rw [_root_.add_apply, inner_add_left, inner_add_right, ContinuousLinearMap.comp_apply,
+  · rw [IsAddApply.add_apply, inner_add_left, inner_add_right, ContinuousLinearMap.comp_apply,
       ContinuousLinearMap.comp_apply,
-      ← ContinuousLinearMap.adjoint_inner_right (slopeCLM d₀),
-      ← ContinuousLinearMap.adjoint_inner_right (slopeCLM d₁), slopeCLM_adjoint,
+      ← ContinuousLinearMap.adjoint_inner_right (Tensor.slopeCLM d₀),
+      ← ContinuousLinearMap.adjoint_inner_right (Tensor.slopeCLM d₁), slopeCLM_adjoint,
       slopeCLM_adjoint, hf.inner_eq, hg.inner_eq]
 
 /-- A real function applied at every entry, with derivative `φ' c` at the entry `f x c`. -/
 @[fun_prop]
 theorem map {φ : ℝ → ℝ} {φ' : s.Coord → ℝ} (hφ : ∀ c, HasDerivAt φ (φ' c) (f x c))
     (hf : HasPullbackAt f Df bf x) :
-    HasPullbackAt (fun y => Tensor.map φ (f y)) ((slopeCLM φ').comp Df)
-      (fun δ => bf (slopeCLM φ' δ)) x :=
+    HasPullbackAt (fun y => Tensor.map φ (f y)) ((Tensor.slopeCLM φ').comp Df)
+      (fun δ => bf (Tensor.slopeCLM φ' δ)) x :=
   pointwise _ (fun _ => φ) (fun _ _ => Tensor.map_apply _ _ _) hφ hf
 
 /-- A binary real function with a fixed right operand `z`, with derivative `φ' c` in its left
@@ -260,8 +278,8 @@ argument at `f x c`. -/
 @[fun_prop]
 theorem zipWith_left {φ : ℝ → ℝ → ℝ} (z : Tensor ℝ s) {φ' : s.Coord → ℝ}
     (hφ : ∀ c, HasDerivAt (fun a => φ a (z c)) (φ' c) (f x c)) (hf : HasPullbackAt f Df bf x) :
-    HasPullbackAt (fun y => Tensor.zipWith φ (f y) z) ((slopeCLM φ').comp Df)
-      (fun δ => bf (slopeCLM φ' δ)) x :=
+    HasPullbackAt (fun y => Tensor.zipWith φ (f y) z) ((Tensor.slopeCLM φ').comp Df)
+      (fun δ => bf (Tensor.slopeCLM φ' δ)) x :=
   pointwise _ (fun c a => φ a (z c)) (fun _ _ => zipWith_apply _ _ _ _) hφ hf
 
 /-- A binary real function with a fixed left operand `z`, with derivative `φ' c` in its right
@@ -269,15 +287,15 @@ argument at `f x c`. -/
 @[fun_prop]
 theorem zipWith_right {φ : ℝ → ℝ → ℝ} (z : Tensor ℝ s) {φ' : s.Coord → ℝ}
     (hφ : ∀ c, HasDerivAt (fun a => φ (z c) a) (φ' c) (f x c)) (hf : HasPullbackAt f Df bf x) :
-    HasPullbackAt (fun y => Tensor.zipWith φ z (f y)) ((slopeCLM φ').comp Df)
-      (fun δ => bf (slopeCLM φ' δ)) x :=
+    HasPullbackAt (fun y => Tensor.zipWith φ z (f y)) ((Tensor.slopeCLM φ').comp Df)
+      (fun δ => bf (Tensor.slopeCLM φ' δ)) x :=
   pointwise _ (fun c a => φ (z c) a) (fun _ _ => zipWith_apply _ _ _ _) hφ hf
 
 /-- The entrywise product of two maps, by the product rule at every entry. -/
 @[fun_prop]
 theorem mul (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => f y * g y)
-      ((slopeCLM fun c => g x c).comp Df + (slopeCLM fun c => f x c).comp Dg)
+      ((Tensor.slopeCLM fun c => g x c).comp Df + (Tensor.slopeCLM fun c => f x c).comp Dg)
       (fun δ => bf (δ * g x) + bg (δ * f x)) x := by
   refine ⟨?_, fun u δ => ?_⟩
   · have hc : ∀ c, HasFDerivAt (fun y => (f y * g y) c)
@@ -290,9 +308,9 @@ theorem mul (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
       · rw [add_comm]
       · simp only [Tensor.mul_apply, Pi.mul_apply]
     refine (hasFDerivAt_of_coordinates _ _ x hc).congr_fderiv ?_
-    refine ContinuousLinearMap.ext fun v => Rep.ext fun c => ?_
+    refine ContinuousLinearMap.ext fun v => Tensor.ext fun c => ?_
     simp [slopeCLM_apply, assemble_apply]
-  · rw [_root_.add_apply, inner_add_left, inner_add_right, ← hf.inner_eq, ← hg.inner_eq]
+  · rw [IsAddApply.add_apply, inner_add_left, inner_add_right, ← hf.inner_eq, ← hg.inner_eq]
     simp only [ContinuousLinearMap.comp_apply, inner_eq_sum, slopeCLM_apply, Tensor.mul_apply]
     congr 1 <;> exact Finset.sum_congr rfl fun c _ => by ring
 
@@ -300,18 +318,20 @@ theorem mul (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
 @[fun_prop]
 theorem div (hg0 : ∀ c, g x c ≠ 0) (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => f y / g y)
-      ((slopeCLM fun c => (g x c)⁻¹).comp Df + (slopeCLM fun c => -(f x c / g x c ^ 2)).comp Dg)
-      (fun δ => bf (slopeCLM (fun c => (g x c)⁻¹) δ) +
-        bg (slopeCLM (fun c => -(f x c / g x c ^ 2)) δ)) x := by
+      ((Tensor.slopeCLM fun c => (g x c)⁻¹).comp Df +
+          (Tensor.slopeCLM fun c => -(f x c / g x c ^ 2)).comp Dg)
+      (fun δ => bf (Tensor.slopeCLM (fun c => (g x c)⁻¹) δ) +
+        bg (Tensor.slopeCLM (fun c => -(f x c / g x c ^ 2)) δ)) x := by
   have hinv := pointwise (fun y => Tensor.map (·⁻¹) y) (fun _ a => a⁻¹)
     (fun y c => Tensor.map_apply _ _ _) (fun c => hasDerivAt_inv (hg0 c)) hg
   refine ((hf.mul hinv).congr_deriv ?_ fun δ => ?_).congr_of_eventuallyEq
-    (Filter.Eventually.of_forall fun y => Rep.ext fun c => ?_)
-  · refine ContinuousLinearMap.ext fun v => Rep.ext fun c => ?_
-    simp only [_root_.add_apply, ContinuousLinearMap.comp_apply, Tensor.add_apply, slopeCLM_apply,
+    (Filter.Eventually.of_forall fun y => Tensor.ext fun c => ?_)
+  · refine ContinuousLinearMap.ext fun v => Tensor.ext fun c => ?_
+    simp only [IsAddApply.add_apply, ContinuousLinearMap.comp_apply,
+        Tensor.add_apply, slopeCLM_apply,
       Tensor.map_apply]
     ring
-  · congr 2 <;> refine Rep.ext fun c => ?_ <;>
+  · congr 2 <;> refine Tensor.ext fun c => ?_ <;>
       simp only [slopeCLM_apply, Tensor.mul_apply, Tensor.map_apply] <;> ring
   · simp only [Tensor.div_apply, Tensor.mul_apply, Tensor.map_apply, div_eq_mul_inv]
 
@@ -331,14 +351,14 @@ theorem castShape (h : s = t) (hf : HasPullbackAt f Df bf x) :
   simpa only [castShapeCLM_apply] using
     clm (castShapeCLM h) (fun δ => Tensor.castShape δ h.symm) (inner_castShape h) hf
 
-/-- Broadcasting along `dims`, pulled back by `reduceBroadcast`. -/
+/-- Broadcasting along `dims`, pulled back by `broadcastBackward`. -/
 @[fun_prop]
 theorem broadcast (dims : Fin s.rank → Fin t.rank) (hb : Shape.BroadcastDims s t dims)
     (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => Tensor.broadcast (f y) t dims hb) ((broadcastCLM t dims hb).comp Df)
-      (fun δ => bf (reduceBroadcast dims hb δ)) x := by
+      (fun δ => bf (broadcastBackward dims hb δ)) x := by
   simpa only [broadcastCLM_apply] using
-    clm (broadcastCLM t dims hb) (reduceBroadcast dims hb) (inner_broadcast dims hb) hf
+    clm (broadcastCLM t dims hb) (broadcastBackward dims hb) (inner_broadcast dims hb) hf
 
 /-- The sum of every entry, pulled back by filling. -/
 @[fun_prop]
@@ -373,7 +393,7 @@ theorem scale_const (c : ℝ) (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => Tensor.scale (f y) c) (c • Df) (fun δ => bf (Tensor.scale δ c)) x := by
   simp only [scale_eq_smul]
   exact ⟨hf.hasFDerivAt.const_smul c, fun u δ => by
-    rw [_root_.smul_apply, real_inner_smul_left, ← real_inner_smul_right, hf.inner_eq]⟩
+    rw [IsSMulApply.smul_apply, real_inner_smul_left, ← real_inner_smul_right, hf.inner_eq]⟩
 
 /-- Scaling every entry of a map by a real-valued map `c`, by the product rule, pulled back as
 `bc ⟪f x, δ⟫ + bf (Tensor.scale δ (c x))`. -/
@@ -402,9 +422,9 @@ elsewhere. -/
 @[fun_prop]
 theorem get (c : s.Coord) (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => f y c) ((coordinateCLM c).comp Df)
-      (fun δ => bf (Rep.ofFn fun c' => if c' = c then δ else 0)) x :=
-  clm (coordinateCLM c) (fun δ => Rep.ofFn fun c' => if c' = c then δ else 0) (fun u δ => by
-    simp only [coordinateCLM_apply, inner_eq_sum, Rep.get_ofFn, mul_ite, mul_zero,
+      (fun δ => bf (Tensor.ofCoordFn fun c' => if c' = c then δ else 0)) x :=
+  clm (coordinateCLM c) (fun δ => Tensor.ofCoordFn fun c' => if c' = c then δ else 0) (fun u δ => by
+    simp only [coordinateCLM_apply, inner_eq_sum, Tensor.get_ofCoordFn, mul_ite, mul_zero,
       Finset.sum_ite_eq', Finset.mem_univ, ↓reduceIte, Real.inner_apply]) hf
 
 /-- A binary real function `φ` of the entries of two maps, where at every coordinate `c` the map
@@ -418,8 +438,8 @@ theorem zipWith {φ : ℝ → ℝ → ℝ} {φ₀ φ₁ : s.Coord → ℝ} {u v 
       (φ₀ c • ContinuousLinearMap.fst ℝ ℝ ℝ + φ₁ c • ContinuousLinearMap.snd ℝ ℝ ℝ) (u c, v c))
     (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => Tensor.zipWith φ (f y) (g y))
-      ((slopeCLM φ₀).comp Df + (slopeCLM φ₁).comp Dg)
-      (fun δ => bf (slopeCLM φ₀ δ) + bg (slopeCLM φ₁ δ)) x := by
+      ((Tensor.slopeCLM φ₀).comp Df + (Tensor.slopeCLM φ₁).comp Dg)
+      (fun δ => bf (Tensor.slopeCLM φ₀ δ) + bg (Tensor.slopeCLM φ₁ δ)) x := by
   subst hu hv
   exact pointwise₂ (Tensor.zipWith φ) (fun _ q => φ q.1 q.2) (fun _ _ _ => zipWith_apply _ _ _ _)
     hφ hf hg
@@ -430,10 +450,11 @@ pullback at `f x` first. -/
 @[fun_prop]
 theorem softmax (dim : Fin s.rank) (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => Tensor.softmax (f y) dim)
-      ((fiberwiseCLM (Shape.Coord.axisEquiv dim (shape := s)) fun r =>
-        Vec.softmaxDerivCLM (fiberCLM (Shape.Coord.axisEquiv dim (shape := s)) r (f x))).comp Df)
+      ((Tensor.fiberwiseCLM (Shape.Coord.axisEquiv dim (shape := s)) fun r =>
+        Vec.softmaxDerivCLM (Tensor.fiberCLM (Shape.Coord.axisEquiv dim (shape := s)) r (f x))).comp
+            Df)
       (fun δ => bf (Tensor.softmaxBackward (f x) δ dim)) x :=
-  (hasPullbackAt_softmax dim (f x)).comp hf
+  (Tensor.hasPullbackAt_softmax dim (f x)).comp hf
 
 end HasPullbackAt
 

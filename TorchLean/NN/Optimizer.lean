@@ -7,16 +7,22 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.ScalarTrainer.Loss
-public import TorchLean.NN.Optimizer.Update
+public import TorchLean.NN.Optimizer.TensorOptimizer
 
 /-!
 # Optimizer
 
-TorchLean optimizer wrappers.
+TorchLean's runtime optimizers.
 
-They connect the pure tensor optimizers of `TorchLean/NN/Optimizer/Update.lean` to the runtime
-training structures (`ParamList` with a gradient `TorchLean.TensorPack`). That file also
-holds the core math and the algorithm-level citations (Adam, AdamW, RMSProp and others).
+`ofTensorOptimizer` lifts a per-tensor optimizer (`optim.TensorOptimizer`, which packages an update
+of `TorchLean/NN/Optimizer/Update.lean`) to the runtime training structures (`ParamList` with a
+gradient `TorchLean.TensorPack`). Each constructor below takes the algorithm's options record
+(`optim.Adam.Options α` and the others of `TorchLean/NN/Optimizer/Config.lean`), lifts the matching
+`optim.TensorOptimizer` and adds the parts that exist only at runtime: the list of state values
+that a checkpoint saves and restores, the learning-rate setter that schedules call, and the CUDA
+kernel, if there is one. `ofAlgorithm` builds the runtime optimizer of any `optim.Algorithm α`.
+`Update.lean` holds the core math and the algorithm-level citations (Adam, AdamW, RMSProp and
+others).
 
 Design notes:
 - Optimizer state is stored in a shape-indexed list aligned with the parameter shapes.
@@ -37,11 +43,46 @@ Design notes:
 
 
 namespace TorchLean
-namespace Optimizer
+namespace optim.Optimizer
 
 open TorchLean.Tensor
 
 /-! ## Generic optimizer interface -/
+
+/-- The values of one parameter's optimizer state that change from step to step. -/
+structure StateValues (α : Type) [Storage α] where
+  /-- Momentum buffers, moment averages, accumulators, statistics and bases, in field order. -/
+  tensors : List (Σ s : Shape, Tensor α s) := []
+  /-- Step counters, and flags as `0` or `1`, in field order. -/
+  counts : List ℕ := []
+  /-- Scalars that change from step to step, such as Adam's and SOAP's bias-correction powers,
+  in field order. -/
+  scalars : List α := []
+
+namespace StateValues
+
+variable {α : Type} [Storage α]
+
+/-- Tensor `index` of the listed values, when it has the shape `s`. -/
+def tensor (values : StateValues α) (index : ℕ) (s : Shape) : Except String (Tensor α s) :=
+  match values.tensors[index]? with
+  | some ⟨shape, value⟩ =>
+    if h : shape = s then pure (h ▸ value)
+    else throw s!"optimizer state: tensor {index} has shape {shape}, expected {s}"
+  | none => throw s!"optimizer state: tensor {index} is missing"
+
+/-- Count `index` of the listed values. -/
+def count (values : StateValues α) (index : ℕ) : Except String ℕ :=
+  match values.counts[index]? with
+  | some value => pure value
+  | none => throw s!"optimizer state: count {index} is missing"
+
+end StateValues
+
+end optim.Optimizer
+
+namespace optim
+open TorchLean.optim.Optimizer
 
 /--
 Runtime-facing optimizer interface.
@@ -50,58 +91,69 @@ It is the analogue of a PyTorch `torch.optim.Optimizer` that also declares:
 - which parameter shapes it manages (`paramShapes`), and
 - how it stores internal state (`State`) aligned with those shapes.
 -/
-structure _root_.TorchLean.Optimizer (α : Type) [Storage α] [Context α]
+structure Optimizer (α : Type) [Storage α] [Context α]
     (paramShapes : List Shape) where
   /-- The optimizer's own state type: momentum buffers, second moments, step counts. Keeping it
   abstract lets SGD and Adam share one interface while storing different things. -/
   State : Type
-  /-- Allocate initial state for the given parameters. -/
+  /-- Allocate initial state for the given parameters, read from their host copies. A caller with
+  parameters on a device synchronizes them first (`nn.ObjectiveModule.initOptimizer` does). -/
   init : ParamList α paramShapes → IO State
   /-- One update, taking the state, parameters and gradients and returning the next state.
-  Parameters are updated in place through `ParamList`, so only the state is returned. -/
+  Parameters are updated in place through `ParamList`, so only the state is returned. They are read
+  from their host copies, synchronized by the caller as for `init`. -/
   step : State → ParamList α paramShapes → TensorPack α paramShapes → IO State
   /-- The same state with every parameter's learning rate set to the given value. Schedules call
   it between steps. -/
   setLr : α → State → State
   /--
-  The update this state names among the trainer's native optimizers, if any. A trainer whose
-  backend keeps parameters, gradients and optimizer moments on the device (eager CUDA) runs it in
-  place of the generic `backward` + `step` path, and the state is then kept as is, since the moments
-  live on the device. `none` always takes the generic path.
+  The CUDA kernel that performs this optimizer's update from the current state, if there is one.
+  A trainer with its own step (`ScalarTrainer.step?`) then keeps the optimizer's moments on
+  the device and leaves the host state unchanged; any other optimizer updates on the host from the
+  same summed gradient.
   -/
-  native? : State → Option (NativeOptimizer α) := fun _ => none
+  native? : State → Option (optim.Native α) := fun _ => none
+  /--
+  The kernel that `native?` returns for the initial state, after `setLr` has set every
+  parameter's learning rate to the argument and after the shape checks that `init` performs;
+  `none` when there is no kernel. (Without parameters `native?` keeps the constructor's rate, and
+  there is nothing to update.) A trainer with its own step uses this kernel without building the
+  host state, since a native update never reads the host moments.
+  -/
+  nativeAt? : Option (IO (α → optim.Native α)) := none
+  /--
+  Every value of a state that the next `step` reads and the settings do not determine, one entry
+  per parameter in order (`StateValues`): its tensors, step counts and flags, and scalars such as
+  bias-correction powers, each in the order of the state's fields. Rates and coefficients, which
+  the settings and the learning-rate schedule determine, are left out. `none` when the optimizer
+  does not list them; reading or saving its state then fails rather than covering part of it.
+  -/
+  stateValues? : Option (State → List (StateValues α)) := none
+  /--
+  The state with the values that `stateValues?` lists replaced by the given ones, one entry per
+  parameter in order, and every setting kept. Restoring a run checkpoint applies this to the state
+  that `init` built. It fails when an entry is missing or a tensor has another shape. A scalar that
+  the counts and the settings determine, such as a bias-correction power, is recomputed rather than
+  read. `none` when the optimizer cannot restore its values; restoring a run checkpoint then
+  fails.
+  -/
+  restoreValues? : Option (State → List (StateValues α) → Except String State) := none
 
-/--
-Run `optimizer`'s native update on a nonempty batch when both the optimizer and the trainer's
-backend have one, where a single sample is a batch of one. The outer option reports whether the
-native path ran, and the inner loss is present exactly when `readLoss` is true.
--/
-def nativeBatchStep? {α β : Type} [Storage α] [Storage β] [Context α]
-    {paramShapes inputShapes dataInputShapes : List Shape}
-    (optimizer : Optimizer α paramShapes)
-    (trainer : ScalarTrainer α β paramShapes inputShapes dataInputShapes)
-    (state : optimizer.State)
-    (batch : Array (TensorPack α inputShapes ×
-      TensorPack β dataInputShapes))
-    (readLoss : Bool) : IO (Option (Option (Tensor α []))) :=
-  match optimizer.native? state, trainer.nativeBatchStep? with
-  | some native, some step => some <$> step native batch readLoss
-  | _, _ => pure none
+end optim
+
+namespace optim.Optimizer
+open TorchLean.Tensor
 
 /-- An optimizer state with its shape, used to copy a canonical state into later alias slots. -/
-structure SomeState
-    (State : (α : Type) → [Storage α] → Shape → Type)
-    (α : Type) [Storage α] where
+structure SomeState (State : Shape → Type) where
   /-- Shape of the parameter that owns the state. -/
   shape : Shape
   /-- The optimizer state. -/
-  state : State α shape
+  state : State shape
 
 /-- Retrieve an earlier canonical state without comparing state or tensor contents. -/
-def canonicalState
-    {State : (α : Type) → [Storage α] → Shape → Type}
-    {α : Type} [Storage α] (shape : Shape)
-    (states : Array (SomeState State α)) (index : Nat) : IO (State α shape) := do
+def canonicalState {State : Shape → Type} (shape : Shape)
+    (states : Array (SomeState State)) (index : Nat) : IO (State shape) := do
   let some entry := states[index]?
     | throw <| IO.userError "torch: canonical optimizer state missing"
   if h : entry.shape = shape then
@@ -109,39 +161,45 @@ def canonicalState
   else
     throw <| IO.userError "torch: canonical optimizer state shape mismatch"
 
-/-- Read a shape-independent field from the first optimizer state, or use `fallback` when there
-are no parameters. -/
-def firstStateValue {F : Shape → Type} {β : Type} (fallback : β)
-    (get : {s : Shape} → F s → β) : {ss : List Shape} → Pack F ss → β
-  | [], .nil => fallback
-  | _ :: _, .cons st _ => get st
+/-- Whether `value` is the field `get` of every state in the pack. -/
+def isStateUniform {F : Shape → Type} {β : Type} [BEq β] (value : β)
+    (get : {s : Shape} → F s → β) : {ss : List Shape} → Pack F ss → Bool
+  | [], .nil => true
+  | _ :: _, .cons st rest => get st == value && isStateUniform value get rest
+
+/-- A shape-independent field shared by every optimizer state, `fallback` when there are no
+parameters, and `none` when the states disagree. A native kernel applies one setting to every
+parameter, so a state pack whose settings differ, for example per-parameter learning rates, has no
+native update and takes the host path. -/
+def uniformStateValue? {F : Shape → Type} {β : Type} [BEq β] (fallback : β)
+    (get : {s : Shape} → F s → β) : {ss : List Shape} → Pack F ss → Option β
+  | [], .nil => some fallback
+  | _ :: _, .cons st rest =>
+      if isStateUniform (get st) get rest then some (get st) else none
 
 /--
-Initialize once per trainable storage and copy that immutable state into its alias slots.
+Initialize `opt` once per trainable storage and copy that immutable state into its alias slots.
 
 Frozen slots get independent placeholder states, so the public shape-indexed list keeps one entry
 per parameter. All alias decisions use the same canonical-slot map as SGD and checkpoints.
 -/
-def initStateList {α : Type} [Storage α]
-    {State : (α : Type) → [Storage α] → Shape → Type}
-    {ss : List Shape}
-    (initOne : {s : Shape} → Tensor α s → State α s)
-    (parameters : ParamList α ss) : IO (Pack (State α) ss) := do
+def initStateList {α : Type} [Storage α] [Context α] (opt : optim.TensorOptimizer α)
+    {ss : List Shape} (parameters : ParamList α ss) : IO (Pack opt.State ss) := do
   let slots ← ParamList.canonicalSlotIndices parameters
   let rec
     /-- Build the states of the remaining parameters, given the slot index and the states of the
     earlier slots. -/
     buildStates : {shapes : List Shape} → ParamList α shapes → Nat →
-        Array (SomeState State α) → IO (Pack (State α) shapes)
+        Array (SomeState opt.State) → IO (Pack opt.State shapes)
       | [], .nil, _, _ => pure .nil
       | shape :: _, .cons parameter rest, index, previous => do
           let some slot := slots[index]?
             | throw <| IO.userError "torch: canonical parameter slot missing"
           let state ← match slot with
-            | none => pure (initOne (← parameter.value.get))
+            | none => pure (opt.init (← Param.getHostValue parameter))
             | some canonical =>
                 if canonical = index then
-                  pure (initOne (← parameter.value.get))
+                  pure (opt.init (← Param.getHostValue parameter))
                 else if canonical < index then
                   canonicalState shape previous canonical
                 else
@@ -151,9 +209,9 @@ def initStateList {α : Type} [Storage α]
   buildStates parameters 0 #[]
 
 /--
-Run one optimizer update per trainable storage using its summed occurrence gradients.
+Run one update of `opt` per trainable storage using its summed occurrence gradients.
 
-`updateOne` is called only at canonical slots. The one immutable state it returns is copied into
+`opt.update` is called only at canonical slots. The one immutable state it returns is copied into
 every alias with a shape check, and frozen states are preserved.
 
 Alias states must be coherent, as initialization or previous steps for the same storage layout
@@ -161,22 +219,17 @@ produce them. Generic `State` has no equality operation, so divergent external h
 outside this contract and are neither detected nor merged. Checkpoint restoration must preserve
 this invariant.
 -/
-def stepStateList {α : Type} [Storage α] [Context α]
-    {State : (α : Type) → [Storage α] → Shape → Type}
-    {ss : List Shape}
-    (updateOne :
-      {s : Shape} → State α s → Tensor α s → Tensor α s →
-        OptimizerStep α s (State α s))
-    (parameters : ParamList α ss) (states : Pack (State α) ss)
-    (gradients : TensorPack α ss) : IO (Pack (State α) ss) := do
+def stepStateList {α : Type} [Storage α] [Context α] (opt : optim.TensorOptimizer α)
+    {ss : List Shape} (parameters : ParamList α ss) (states : Pack opt.State ss)
+    (gradients : TensorPack α ss) : IO (Pack opt.State ss) := do
   let slots ← ParamList.canonicalSlotIndices parameters
   let sums ← ParamList.canonicalGradients slots gradients
   let rec
     /-- Update the remaining parameters and their states, given the slot index and the next
     states of the earlier slots. -/
     update : {shapes : List Shape} → ParamList α shapes →
-        Pack (State α) shapes → Nat → Array (SomeState State α) →
-        IO (Pack (State α) shapes)
+        Pack opt.State shapes → Nat → Array (SomeState opt.State) →
+        IO (Pack opt.State shapes)
       | [], .nil, .nil, _, _ => pure .nil
       | shape :: _, .cons parameter restParameters, .cons state restStates, index, previous => do
           let some slot := slots[index]?
@@ -186,10 +239,10 @@ def stepStateList {α : Type} [Storage α] [Context α]
             | some canonical =>
                 if canonical = index then do
                   let gradient ← ParamList.canonicalGradient shape sums index
-                  let current ← parameter.value.get
-                  let result := updateOne state current gradient
+                  let current ← Param.getHostValue parameter
+                  let result := opt.update state current gradient
                   Param.setHostValue parameter result.parameters
-                  pure result.optimizerState
+                  pure result.state
                 else if canonical < index then
                   canonicalState shape previous canonical
                 else
@@ -199,174 +252,281 @@ def stepStateList {α : Type} [Storage α] [Context α]
           pure (.cons nextState rest)
   update parameters states 0 #[]
 
+/-- The values of a pack of per-parameter states, in parameter order, each state's values as
+`valuesOne` lists them. -/
+def packValues {α : Type} [Storage α] {State : Shape → Type} {ss : List Shape}
+    (valuesOne : {s : Shape} → State s → StateValues α)
+    (states : Pack State ss) : List (StateValues α) :=
+  (Pack.toArray (Pack.map (G := fun _ => StateValues α) valuesOne states)).toList
+
+/-- A pack of per-parameter states with the values of each replaced by `restoreOne` from the
+list, one entry per parameter in order. It fails when the list has another length. -/
+def packRestore {α : Type} [Storage α] {State : Shape → Type}
+    (restoreOne : {s : Shape} → State s → StateValues α → Except String (State s)) :
+    {ss : List Shape} → Pack State ss → List (StateValues α) → Except String (Pack State ss)
+  | [], .nil, [] => pure .nil
+  | _ :: _, .cons state rest, values :: more => do
+    pure (.cons (← restoreOne state values) (← packRestore restoreOne rest more))
+  | _, _, _ => throw "optimizer state: the checkpoint lists another number of parameters"
+
+/--
+The runtime optimizer that updates every trainable storage with the per-tensor optimizer `opt`
+(`initStateList`, `stepStateList`) and sets each state's learning rate with `setLr`. It lists no
+state values and has no CUDA kernel; the constructors below add those that they have.
+-/
+def ofTensorOptimizer {α : Type} [Storage α] [Context α] (opt : optim.TensorOptimizer α)
+    (setLr : {s : Shape} → α → opt.State s → opt.State s) {paramShapes : List Shape} :
+    optim.Optimizer α paramShapes where
+  State := Pack opt.State paramShapes
+  init := initStateList opt
+  step := fun states parameters gradients => stepStateList opt parameters states gradients
+  setLr := fun rate states => states.map fun state => setLr rate state
+
 /-! ## Concrete optimizers -/
 
 /--
-Stochastic gradient descent.
+Stochastic gradient descent (`optim.TensorOptimizer.sgd`): plain at `momentum := none`, with a CUDA
+kernel (`optim.Native.sgd`), and with heavy-ball momentum at `momentum := some μ`, where the
+momentum buffer is the only state value it lists.
 
-PyTorch analogy: `torch.optim.SGD(lr=lr)` without momentum.
+PyTorch analogy: `torch.optim.SGD(lr=lr, momentum=momentum)`, whose `momentum=0` is `none`.
 -/
 def sgd {α : Type} [Storage α] [Context α]
-    (lr : α) {paramShapes : List Shape} : Optimizer α paramShapes :=
-  { State := Pack (SGD.State α) paramShapes
-    init := fun ps =>
-      initStateList (α := α) (State := SGD.State)
-        (initOne := fun {s} t =>
-          SGD.init (α := α) (s := s) lr t) ps
-    step := fun st ps grads =>
-      stepStateList (α := α) (State := SGD.State)
-        (updateOne := fun {s} stOne parameters gradients =>
-          SGD.update (α := α) (s := s)
-            stOne parameters gradients)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-    native? := fun st =>
-      some (.sgd (firstStateValue lr (fun state => state.lr) st))
-  }
+    (options : optim.SGD.Options α) {paramShapes : List Shape} : optim.Optimizer α paramShapes :=
+  match options.momentum with
+  | none =>
+    { ofTensorOptimizer (optim.TensorOptimizer.sgd { lr := options.lr })
+        fun rate state => { state with lr := rate } with
+      stateValues? := some (packValues fun _ => {})
+      restoreValues? := some (packRestore fun state _ => pure state)
+      native? := fun st =>
+        (uniformStateValue? options.lr (fun state => state.lr) st).map .sgd
+      nativeAt? := some (pure .sgd) }
+  | some momentum =>
+    { ofTensorOptimizer (optim.TensorOptimizer.sgd { lr := options.lr, momentum := some momentum })
+        fun rate state => { state with lr := rate } with
+      stateValues? := some (packValues fun state => { tensors := [⟨_, state.momentumBuffer⟩] })
+      restoreValues? := some (packRestore fun state values => do
+        pure { state with momentumBuffer := ← values.tensor 0 _ }) }
 
 /--
-SGD with classical momentum.
+AdaGrad (`optim.TensorOptimizer.adagrad`): per-parameter learning rate scaling by accumulated
+squared gradients.
 
-PyTorch analogy: `torch.optim.SGD(lr=lr, momentum=momentum)`.
--/
-def momentumSGD {α : Type} [Storage α] [Context α]
-    (lr momentum : α) {paramShapes : List Shape} : Optimizer α paramShapes :=
-  { State := Pack (MomentumSGD.State α) paramShapes
-    init := fun ps =>
-      initStateList (α := α) (State := MomentumSGD.State)
-        (initOne := fun {s} t =>
-          MomentumSGD.init
-            (α := α) (s := s) lr momentum t) ps
-    step := fun st ps grads =>
-      stepStateList (α := α) (State := MomentumSGD.State)
-        (updateOne := fun {s} stOne params g => MomentumSGD.update (α := α) (s := s)
-          stOne params g)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-  }
-
-/--
-AdaGrad (per-parameter learning rate scaling by accumulated squared gradients).
-
-PyTorch analogy: `torch.optim.Adagrad(lr=lr, eps=epsilon)`.
+PyTorch analogy: `torch.optim.Adagrad(lr=lr, eps=eps)`.
 -/
 def adagrad {α : Type} [Storage α] [Context α]
-    (lr epsilon : α) {paramShapes : List Shape} : Optimizer α paramShapes :=
-  { State := Pack (AdaGrad.State α) paramShapes
-    init := fun ps =>
-      initStateList (α := α) (State := AdaGrad.State)
-        (initOne := fun {s} t =>
-          AdaGrad.init
-            (α := α) (s := s) lr epsilon t) ps
-    step := fun st ps grads =>
-      stepStateList (α := α) (State := AdaGrad.State)
-        (updateOne := fun {s} stOne params g => AdaGrad.update (α := α) (s := s) stOne
-          params g)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-  }
+    (options : optim.Adagrad.Options α) {paramShapes : List Shape} :
+    optim.Optimizer α paramShapes :=
+  { ofTensorOptimizer (optim.TensorOptimizer.adagrad options)
+      fun rate state => { state with lr := rate } with
+    stateValues? := some (packValues fun state => { tensors := [⟨_, state.squaredGradientSum⟩] })
+    restoreValues? := some (packRestore fun state values => do
+      pure { state with squaredGradientSum := ← values.tensor 0 _ }) }
 
 /--
-RMSProp (exponentially-decayed second moment / running average of squared gradients).
+RMSProp (`optim.TensorOptimizer.rmsprop`): an exponentially decayed running average of squared
+gradients.
 
-PyTorch analogy: `torch.optim.RMSprop(lr=lr, alpha=decay, eps=epsilon)` with the common name `decay`
-for PyTorch's `alpha`.
+PyTorch analogy: `torch.optim.RMSprop(lr=lr, alpha=alpha, eps=eps)`.
 -/
 def rmsprop {α : Type} [Storage α] [Context α]
-    (lr decay epsilon : α) {paramShapes : List Shape} : Optimizer α paramShapes :=
-  { State := Pack (RMSProp.State α) paramShapes
-    init := fun ps =>
-      initStateList (α := α) (State := RMSProp.State)
-        (initOne := fun {s} t =>
-          RMSProp.init
-            (α := α) (s := s) lr decay epsilon t) ps
-    step := fun st ps grads =>
-      stepStateList (α := α) (State := RMSProp.State)
-        (updateOne := fun {s} stOne params g => RMSProp.update (α := α) (s := s) stOne
-          params g)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-  }
+    (options : optim.RMSprop.Options α) {paramShapes : List Shape} :
+    optim.Optimizer α paramShapes :=
+  { ofTensorOptimizer (optim.TensorOptimizer.rmsprop options)
+      fun rate state => { state with lr := rate } with
+    stateValues? := some (packValues fun state =>
+      { tensors := [⟨_, state.squaredGradientAverage⟩] })
+    restoreValues? := some (packRestore fun state values => do
+      pure { state with squaredGradientAverage := ← values.tensor 0 _ }) }
 
 /--
-Adam (first/second moment estimates).
+Adam (`optim.TensorOptimizer.adam`): first and second moment estimates.
 
-PyTorch analogy: `torch.optim.Adam(lr=lr, betas=(beta1,beta2), eps=epsilon)`.
+PyTorch analogy: `torch.optim.Adam(lr=lr, betas=betas, eps=eps)`.
 -/
 def adam {α : Type} [Storage α] [Context α]
-    (lr beta1 beta2 epsilon : α)
-    {paramShapes : List Shape} : Optimizer α paramShapes :=
-  { State := Pack (Adam.State α) paramShapes
-    init := fun ps =>
-      initStateList (α := α) (State := fun _ _ => Adam.State α)
-        (initOne := fun {s} t =>
-          Adam.init
-            (α := α) (s := s) lr beta1 beta2 epsilon t) ps
-    step := fun st ps grads =>
-      stepStateList (α := α) (State := fun _ _ => Adam.State α)
-        (updateOne := fun {s} stOne params g => Adam.update (α := α) (s := s) stOne
-          params g)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-    native? := fun st =>
-      some (.adam (firstStateValue lr (fun state => state.lr) st)
-        beta1 beta2 epsilon)
-  }
+    (options : optim.Adam.Options α) {paramShapes : List Shape} :
+    optim.Optimizer α paramShapes :=
+  let beta1 := options.betas.1
+  let beta2 := options.betas.2
+  { ofTensorOptimizer (optim.TensorOptimizer.adam options)
+      fun rate state => { state with lr := rate } with
+    stateValues? := some (packValues fun state =>
+      { tensors := [⟨_, state.firstMoment⟩, ⟨_, state.secondMoment⟩]
+        counts := [state.stepCount], scalars := [state.powers.first, state.powers.second] })
+    restoreValues? := some (packRestore fun state values => do
+      let stepCount ← values.count 0
+      pure { state with
+        firstMoment := ← values.tensor 0 _, secondMoment := ← values.tensor 1 _, stepCount
+        powers := optim.Adam.Powers.compute state.beta1 state.beta2 stepCount })
+    native? := fun st => do
+      let (rate, first, second, stabilizer) ← uniformStateValue? (options.lr, beta1, beta2,
+        options.eps) (fun state => (state.lr, state.beta1, state.beta2, state.eps)) st
+      some (.adam rate first second stabilizer)
+    nativeAt? := some (pure fun rate => .adam rate beta1 beta2 options.eps) }
 
 /--
-AdamW (Adam with decoupled weight decay).
+AdamW (`optim.TensorOptimizer.adamW`): Adam with decoupled weight decay.
 
-PyTorch analogy: `torch.optim.AdamW(lr=lr, weight_decay=weightDecay, betas=(beta1,beta2),
-  eps=epsilon)`.
+PyTorch analogy: `torch.optim.AdamW(lr=lr, weight_decay=weightDecay, betas=betas, eps=eps)`.
 -/
-def adamw {α : Type} [Storage α] [Context α]
-    (lr weightDecay beta1 beta2 epsilon : α)
-    {paramShapes : List Shape} : Optimizer α paramShapes :=
-  { State := Pack (AdamW.State α) paramShapes
-    init := fun ps =>
-      initStateList (α := α) (State := fun _ _ => AdamW.State α)
-        (initOne := fun {s} t =>
-          AdamW.init
-            (α := α) (s := s) lr weightDecay beta1 beta2 epsilon t) ps
-    step := fun st ps grads =>
-      stepStateList (α := α) (State := fun _ _ => AdamW.State α)
-        (updateOne := fun {s} stOne params g => AdamW.update (α := α) (s := s) stOne
-          params g)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-    native? := fun st =>
-      some (.adamW (firstStateValue lr (fun state => state.lr) st)
-        weightDecay beta1 beta2 epsilon)
-  }
+def adamW {α : Type} [Storage α] [Context α]
+    (options : optim.AdamW.Options α) {paramShapes : List Shape} :
+    optim.Optimizer α paramShapes :=
+  let beta1 := options.betas.1
+  let beta2 := options.betas.2
+  { ofTensorOptimizer (optim.TensorOptimizer.adamW options)
+      fun rate state => { state with lr := rate } with
+    stateValues? := some (packValues fun state =>
+      { tensors := [⟨_, state.firstMoment⟩, ⟨_, state.secondMoment⟩]
+        counts := [state.stepCount], scalars := [state.powers.first, state.powers.second] })
+    restoreValues? := some (packRestore fun state values => do
+      let stepCount ← values.count 0
+      pure { state with
+        firstMoment := ← values.tensor 0 _, secondMoment := ← values.tensor 1 _, stepCount
+        powers := optim.Adam.Powers.compute state.beta1 state.beta2 stepCount })
+    native? := fun st => do
+      let (rate, decay, first, second, stabilizer) ← uniformStateValue? (options.lr,
+        options.weightDecay, beta1, beta2, options.eps) (fun state => (state.lr,
+          state.weightDecay, state.beta1, state.beta2, state.eps)) st
+      some (.adamW rate decay first second stabilizer)
+    nativeAt? := some (pure fun rate =>
+      .adamW rate options.weightDecay beta1 beta2 options.eps) }
 
 /--
-AdaDelta (adaptive learning rate method similar to RMSProp but with a running RMS of updates).
+AdaDelta (`optim.TensorOptimizer.adadelta`): an adaptive learning rate method similar to RMSProp,
+with a running RMS of the updates.
 
-PyTorch analogy: `torch.optim.Adadelta(lr=lr, rho=rho, eps=epsilon)`.
+PyTorch analogy: `torch.optim.Adadelta(lr=lr, rho=rho, eps=eps)`.
 -/
 def adadelta {α : Type} [Storage α] [Context α]
-    (lr rho epsilon : α)
-    {paramShapes : List Shape} : Optimizer α paramShapes :=
-  { State := Pack (Adadelta.State α) paramShapes
-    init := fun ps =>
-      initStateList (α := α) (State := Adadelta.State)
-        (initOne := fun {s} t =>
-          Adadelta.init
-            (α := α) (s := s) lr rho epsilon t) ps
-    step := fun st ps grads =>
-      stepStateList (α := α) (State := Adadelta.State)
-        (updateOne := fun {s} stOne params g => Adadelta.update (α := α) (s := s) stOne
-          params g)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-  }
+    (options : optim.Adadelta.Options α) {paramShapes : List Shape} :
+    optim.Optimizer α paramShapes :=
+  { ofTensorOptimizer (optim.TensorOptimizer.adadelta options)
+      fun rate state => { state with lr := rate } with
+    stateValues? := some (packValues fun state =>
+      { tensors := [⟨_, state.squaredGradientAverage⟩, ⟨_, state.squaredUpdateAverage⟩] })
+    restoreValues? := some (packRestore fun state values => do
+      pure { state with
+        squaredGradientAverage := ← values.tensor 0 _
+        squaredUpdateAverage := ← values.tensor 1 _ }) }
 
-end Optimizer
+/-! ## Muon and SOAP -/
+
+/--
+Muon (Jordan et al., 2024, `optim.TensorOptimizer.muon`): momentum, with each parameter's direction
+orthogonalized as `orthogonalizer` says.
+
+Each parameter's state holds the backend that `orthogonalizer` returns for its shape
+(`optim.Muon.State`), and the host update is `optim.Muon.update`. With `.newtonSchulz config`, the
+default at `options.nsSteps` iterations, every matrix parameter's direction is orthogonalized by
+Newton-Schulz iterations (`optim.Muon.NewtonSchulz.orthogonalizer config`), and the other
+parameters take the momentum direction. When every state's backend is Newton-Schulz with one
+configuration, and the states agree on the other settings, the CUDA trainer runs the same
+algorithm on the device (`optim.Native.muon`), chosen from those states.
+
+With `.custom backend`, the caller's backend turns the momentum buffer, or its Nesterov look-ahead,
+into the direction of every parameter, and the update runs on the host. With `nesterov := false`
+the identity backend `.custom optim.Muon.Orthogonalizer.id` moves each parameter as
+`optim.TensorOptimizer.sgd { lr, momentum := some momentum }` does
+(`optim.Muon.update_parameters_eq_sgd`).
+
+PyTorch analogy for `.newtonSchulz config`:
+`torch.optim.Muon(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=config.steps)`, with its
+non-matrix parameters in a momentum-SGD group of the same learning rate.
+-/
+def muon {α : Type} [Storage α] [Context α]
+    (options : optim.Muon.Options α)
+    (orthogonalizer : {s : Shape} → optim.Muon.Backend α s :=
+      .newtonSchulz (optim.Muon.NewtonSchulz.tunedQuintic options.nsSteps))
+    {paramShapes : List Shape} : optim.Optimizer α paramShapes :=
+  { ofTensorOptimizer (optim.TensorOptimizer.muon options orthogonalizer)
+      fun rate state => { state with lr := rate } with
+    stateValues? := some (packValues fun state => { tensors := [⟨_, state.momentumBuffer⟩] })
+    restoreValues? := some (packRestore fun state values => do
+      pure { state with momentumBuffer := ← values.tensor 0 _ })
+    -- One kernel serves every parameter, so the states must agree on every setting, and their
+    -- backend must be Newton-Schulz.
+    native? := fun st => do
+      let (rate, mom, lookAhead, settings) ← uniformStateValue?
+        (options.lr, options.momentum, options.nesterov, none)
+        (fun state => (state.lr, state.momentum, state.nesterov, state.backend.config?)) st
+      some (.muon rate mom lookAhead (← settings))
+    nativeAt? := do
+      let config ← match paramShapes with
+        | [] => none
+        | s :: rest => do
+          let config ← (orthogonalizer (s := s)).config?
+          if rest.all fun t => (orthogonalizer (s := t)).config? == some config then
+            some config else none
+      some (pure fun rate => .muon rate options.momentum options.nesterov config) }
+
+/--
+SOAP (Vyas et al., 2024): Adam in the eigenbasis of Shampoo's preconditioner for every matrix
+parameter, and Adam for the others (`optim.TensorOptimizer.soap`). The CUDA trainer runs the same
+algorithm on the device (`optim.Native.soap`) when every matrix parameter's statistics, `m × m`
+and `n × n` for an `m × n` parameter, have fewer than $2^{32}$ entries, the size of a device
+buffer; otherwise the update runs on the host.
+
+This is SOAP for matrices: a parameter of any other rank takes Adam's step, and both sides of
+every matrix are preconditioned. On CUDA the bases come from ATen's QR factorization, which
+supports binary32 and binary64, and SOAP updates in the master format of the run: CUDA SOAP needs
+binary32 or binary64 parameters, and binary16 or bfloat16 can only be the compute format of a
+mixed-precision run over them (`Session.Config.mixed`).
+-/
+def soap {α : Type} [Storage α] [Context α]
+    (options : optim.SOAP.Options α) {paramShapes : List Shape} :
+    optim.Optimizer α paramShapes :=
+  let beta1 := options.betas.1
+  let beta2 := options.betas.2
+  let shampooBeta := options.shampooBeta?.getD beta2
+  -- Whether every statistic fits a device buffer; the host update has no such limit.
+  let fitsDevice : Bool := paramShapes.all fun shape =>
+    TorchLean.optim.SOAP.rows shape * TorchLean.optim.SOAP.rows shape < UInt32.size &&
+      TorchLean.optim.SOAP.columns shape * TorchLean.optim.SOAP.columns shape < UInt32.size
+  { ofTensorOptimizer (optim.TensorOptimizer.soap options)
+      fun rate state => { state with lr := rate } with
+    stateValues? := some (packValues fun state =>
+      { tensors := [⟨_, state.firstMoment⟩, ⟨_, state.secondMoment⟩, ⟨_, state.leftStatistic⟩,
+          ⟨_, state.rightStatistic⟩, ⟨_, state.leftBasis⟩, ⟨_, state.rightBasis⟩]
+        counts := [if state.started then 1 else 0, state.stepCount]
+        scalars := [state.powers.first, state.powers.second] })
+    restoreValues? := some (packRestore fun state values => do
+      let stepCount ← values.count 1
+      pure { state with
+        firstMoment := ← values.tensor 0 _, secondMoment := ← values.tensor 1 _
+        leftStatistic := ← values.tensor 2 _, rightStatistic := ← values.tensor 3 _
+        leftBasis := ← values.tensor 4 _, rightBasis := ← values.tensor 5 _
+        started := (← values.count 0) != 0, stepCount
+        powers := optim.Adam.Powers.compute state.beta1 state.beta2 stepCount })
+    native? := fun st => do
+      guard fitsDevice
+      let (rate, first, second, stabilizer, decay, shampoo, every) ← uniformStateValue?
+        (options.lr, beta1, beta2, options.eps, options.weightDecay, shampooBeta,
+          options.preconditionFrequency)
+        (fun state => (state.lr, state.beta1, state.beta2, state.eps,
+          state.weightDecay, state.shampooBeta, state.preconditionFrequency)) st
+      some (.soap rate first second stabilizer decay shampoo every)
+    nativeAt? := if fitsDevice then
+        some (pure fun rate => .soap rate beta1 beta2 options.eps options.weightDecay
+          shampooBeta options.preconditionFrequency)
+      else none }
+
+/--
+The runtime optimizer of `algorithm`: the constructor above of its algorithm at its options, Muon
+with the Newton-Schulz backend at `nsSteps` iterations.
+-/
+def ofAlgorithm {α : Type} [Storage α] [Context α] {paramShapes : List Shape} :
+    optim.Algorithm α → optim.Optimizer α paramShapes
+  | .sgd options => sgd options
+  | .adagrad options => adagrad options
+  | .rmsprop options => rmsprop options
+  | .adam options => adam options
+  | .adamW options => adamW options
+  | .adadelta options => adadelta options
+  | .muon options => muon options
+  | .soap options => soap options
+
+end optim.Optimizer
 end TorchLean

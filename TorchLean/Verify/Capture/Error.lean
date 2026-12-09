@@ -12,8 +12,8 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Analysis.Error
 /-!
 # Concrete numerical certificates for captured programs
 
-`checkError` re-executes both artifacts on the reference runtime of the operator IR, including the
-captured casts and reduction order, before checking a rational absolute error budget. It reads
+`checkErrorBound` re-executes both artifacts on the reference runtime of the operator IR, including
+the captured casts and reduction order, before checking a rational absolute error budget. It reads
 the programs, constants and arguments and ignores any reference outputs the artifacts store, so
 the soundness theorem concerns the captured graph executions themselves. Every compared coordinate
 must decode to a finite rational, which rejects NaNs and infinities.
@@ -61,14 +61,14 @@ def rationalAt? (value : Value Machine.reference) (index : Nat) : Option Rat :=
   match value with
   | ⟨⟨⟨.value, s⟩, some (.binary format)⟩, x⟩ | ⟨⟨⟨.frozen, s⟩, some (.binary format)⟩, x⟩
   | ⟨⟨⟨.detached, s⟩, some (.binary format)⟩, x⟩ =>
-      (@Tensor.Rep.data _ (Reference.storage (.binary format)) s x)[index]? >>=
+      (@Tensor.toArray _ (Reference.storage (.binary format)) s x)[index]? >>=
         ExecFloat.Binary.toRat?
   | _ => none
 
 /-- Absolute error at every coordinate, with the tensor shape preserved. -/
 def ErrorLe (bound : Rat) (left right : Value Machine.reference) : Prop :=
-  left.typed.port.shape = right.typed.port.shape ∧
-    ∀ i : Fin (Shape.size left.typed.port.shape),
+  left.type.port.shape = right.type.port.shape ∧
+    ∀ i : Fin (Shape.size left.type.port.shape),
       match left.rationalAt? i.val, right.rationalAt? i.val with
       | some a, some b => |a - b| ≤ bound
       | _, _ => False
@@ -76,7 +76,7 @@ def ErrorLe (bound : Rat) (left right : Value Machine.reference) : Prop :=
 /-- `ErrorLe` is decided by comparing the shapes and checking every coordinate. -/
 instance (bound : Rat) (left right : Value Machine.reference) :
     Decidable (ErrorLe bound left right) := by
-  have coordinate (i : Fin (Shape.size left.typed.port.shape)) : Decidable
+  have coordinate (i : Fin (Shape.size left.type.port.shape)) : Decidable
       (match left.rationalAt? i.val, right.rationalAt? i.val with
        | some a, some b => |a - b| ≤ bound
        | _, _ => False) := by
@@ -87,7 +87,7 @@ instance (bound : Rat) (left right : Value Machine.reference) :
 
 /-- Recover the finite coordinate values bounded by an accepted tensor relation. -/
 theorem ErrorLe.coordinate {bound : Rat} {left right : Value Machine.reference}
-    (h : ErrorLe bound left right) (i : Fin (Shape.size left.typed.port.shape)) :
+    (h : ErrorLe bound left right) (i : Fin (Shape.size left.type.port.shape)) :
     ∃ a b : Rat, left.rationalAt? i.val = some a ∧ right.rationalAt? i.val = some b ∧
       |a - b| ≤ bound := by
   have hi := h.2 i
@@ -102,7 +102,7 @@ theorem ErrorLe.coordinate {bound : Rat} {left right : Value Machine.reference}
 comparison. The compared values are the exact rational decodings (`rationalAt?`) of the tensors. -/
 theorem ErrorLe.preserves_comparison {bound margin : Rat}
     {left right : Value Machine.reference} (h : ErrorLe bound left right)
-    (winner competitor : Fin (Shape.size left.typed.port.shape))
+    (winner competitor : Fin (Shape.size left.type.port.shape))
     {a b : Rat} (hw : left.rationalAt? winner.val = some a)
     (hk : left.rationalAt? competitor.val = some b)
     (hmargin : margin ≤ a - b) (hbound : 2 * bound < margin) :
@@ -121,10 +121,10 @@ theorem ErrorLe.preserves_comparison {bound margin : Rat}
 /-- Every competing finite score is below the chosen coordinate by more than `gap`.
 An invalid winner, a missing coordinate or a nonfinite score does not satisfy the predicate. -/
 def MarginAbove (value : Value Machine.reference) (winner : Nat) (gap : Rat) : Prop :=
-  winner < Shape.size value.typed.port.shape ∧
+  winner < Shape.size value.type.port.shape ∧
     match value.rationalAt? winner with
     | none => False
-    | some score => ∀ i : Fin (Shape.size value.typed.port.shape), i.val ≠ winner →
+    | some score => ∀ i : Fin (Shape.size value.type.port.shape), i.val ≠ winner →
         match value.rationalAt? i.val with
         | none => False
         | some other => gap < score - other
@@ -132,7 +132,7 @@ def MarginAbove (value : Value Machine.reference) (winner : Nat) (gap : Rat) : P
 /-- `MarginAbove` is decided by checking the winner's index and every competing coordinate. -/
 instance (value : Value Machine.reference) (winner : Nat) (gap : Rat) :
     Decidable (MarginAbove value winner gap) := by
-  have coordinate (score : Rat) (i : Fin (Shape.size value.typed.port.shape)) : Decidable
+  have coordinate (score : Rat) (i : Fin (Shape.size value.type.port.shape)) : Decidable
       (i.val ≠ winner → match value.rationalAt? i.val with
         | none => False | some other => gap < score - other) := by
     cases value.rationalAt? i.val <;> infer_instance
@@ -144,13 +144,13 @@ instance (value : Value Machine.reference) (winner : Nat) (gap : Rat) :
 theorem ErrorLe.preserves_winner {bound : Rat} {left right : Value Machine.reference}
     (h : ErrorLe bound left right) {winner : Nat}
     (hm : MarginAbove left winner (2 * bound)) : MarginAbove right winner 0 := by
-  have hw : winner < Shape.size left.typed.port.shape := hm.1
+  have hw : winner < Shape.size left.type.port.shape := hm.1
   refine ⟨by simpa only [← h.1] using hw, ?_⟩
   obtain ⟨score, candidate, hs, hc, _⟩ := h.coordinate ⟨winner, hw⟩
   simp only [MarginAbove, hs] at hm
   simp only [hc]
   intro i hi
-  let j : Fin (Shape.size left.typed.port.shape) :=
+  let j : Fin (Shape.size left.type.port.shape) :=
     ⟨i.val, by simpa only [h.1] using i.isLt⟩
   obtain ⟨other, alternative, ho, ha, _⟩ := h.coordinate j
   have hgap : 2 * bound < score - other := by
@@ -200,7 +200,8 @@ theorem OutputsErrorLe.at {bound : Rat} {left right : Array (Value Machine.refer
   | none => simp [hr] at hi
   | some value => exact ⟨value, rfl, by simpa [hr] using hi⟩
 
-/-- Execute a capture document's own flow (`IR.loadFlow`) and arguments on the reference runtime.
+/-- Execute a capture document's own flow (`IR.loadFlow`) and arguments on the reference runtime,
+as a program that runs on the CPU, whatever platform computed the document's reference outputs.
 No saved output is accepted as its result. -/
 def execute (document : Json) : Except String (Array (Value Machine.reference)) := do
   let (flow, fuel) ← IR.loadFlow document
@@ -233,7 +234,7 @@ theorem execute_of_flat {document artifact : Json}
               MonadStateOf.modifyGet, StateT.modifyGet]
 
 /-- Check a concrete execution-error budget, rejecting failed execution and nonfinite outputs. -/
-def checkError (left right : Json) (bound : Rat) : Bool :=
+def checkErrorBound (left right : Json) (bound : Rat) : Bool :=
   match execute left, execute right with
   | .ok xs, .ok ys => decide (OutputsErrorLe bound xs ys)
   | _, _ => false
@@ -243,10 +244,10 @@ def ErrorBound (left right : Json) (bound : Rat) : Prop :=
   ∃ xs ys, execute left = .ok xs ∧ execute right = .ok ys ∧ OutputsErrorLe bound xs ys
 
 /-- An accepted budget bounds the actual finite outputs of the two imported programs. -/
-theorem checkError_sound (left right : Json) (bound : Rat)
-    (h : checkError left right bound = true) : ErrorBound left right bound := by
+theorem checkErrorBound_sound (left right : Json) (bound : Rat)
+    (h : checkErrorBound left right bound = true) : ErrorBound left right bound := by
   unfold ErrorBound
-  unfold checkError at h
+  unfold checkErrorBound at h
   cases hl : execute left with
   | error message => simp [hl] at h
   | ok xs =>
@@ -257,7 +258,7 @@ theorem checkError_sound (left right : Json) (bound : Rat)
 
 /-- Check that the error budget preserves a chosen winner in one returned tensor.
 `winner` is a row-major coordinate of the whole tensor and competes with every other coordinate. -/
-def checkPrediction (left right : Json) (bound : Rat) (output winner : Nat) : Bool :=
+def checkPredictionStable (left right : Json) (bound : Rat) (output winner : Nat) : Bool :=
   match execute left, execute right with
   | .ok xs, .ok ys =>
       if h : output < xs.size then
@@ -277,11 +278,11 @@ def PredictionStable (left right : Json) (bound : Rat) (output winner : Nat) : P
 
 /-- A successful stability check supplies actual executions and a strictly winning candidate
 coordinate. The comparison follows from the error budget and reference margin. -/
-theorem checkPrediction_sound (left right : Json) (bound : Rat) (output winner : Nat)
-    (h : checkPrediction left right bound output winner = true) :
+theorem checkPredictionStable_sound (left right : Json) (bound : Rat) (output winner : Nat)
+    (h : checkPredictionStable left right bound output winner = true) :
     PredictionStable left right bound output winner := by
   unfold PredictionStable
-  unfold checkPrediction at h
+  unfold checkPredictionStable at h
   cases hl : execute left with
   | error message => simp [hl] at h
   | ok xs =>

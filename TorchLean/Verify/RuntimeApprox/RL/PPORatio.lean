@@ -37,10 +37,10 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 /-- At an IEEE configured format, the importance ratio of a finite log-probability with itself
 decodes to exactly one, for instance of a cached `PolicyGradient.logProb logits action` that the
 objective recomputes bit for bit. -/
-theorem toReal_ratio_self (hformat : format.isIEEE = true) {x : Value}
+theorem toReal_importanceRatio_self (hformat : format.isIEEE = true) {x : Value}
     (hx : ExecFloat.Binary.isFinite x = true) :
-    ExecFloat.Binary.toReal (RL.PolicyGradient.ratio (α := Value) x x) = 1 := by
-  unfold RL.PolicyGradient.ratio
+    ExecFloat.Binary.toReal (RL.PolicyGradient.importanceRatio (α := Value) x x) = 1 := by
+  unfold RL.PolicyGradient.importanceRatio
   rw [ConfiguredBinary.exp_of_isIEEE hformat]
   have hfinite : ExecFloat.Binary.isFinite (x - x) = true :=
     ExecFloat.Binary.isFinite_sub_self hx hformat

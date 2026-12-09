@@ -17,7 +17,7 @@ The dual-number derivation is in `TorchLean.Tensor.Rep.Fiber.Product.DualNumber`
 
 @[expose] public section
 
-namespace TorchLean.Tensor.Rep
+namespace TorchLean.Tensor
 
 open scoped BigOperators
 
@@ -25,7 +25,6 @@ universe u v
 section
 
 open Shape (Coord)
-open Einops (Fiber)
 
 /--
 The algebraic directional derivative of product reduction.
@@ -37,9 +36,9 @@ nor division, so it is valid in any commutative semiring.
 def Product.differential {R : Type u} [Storage R]
     [CommSemiring R] {s t : Shape}
     (f : Coord s → Coord t)
-    (inputTensor inputTangent : Rep R s) : Rep R t :=
-  Rep.ofFn fun outputCoordinate =>
-    ∑ selectedCoordinate : Fiber f outputCoordinate,
+    (inputTensor inputTangent : Tensor R s) : Tensor R t :=
+  Tensor.ofCoordFn fun outputCoordinate =>
+    ∑ selectedCoordinate : Tensor.Fiber f outputCoordinate,
       inputTangent selectedCoordinate.1 *
         (Finset.univ.erase selectedCoordinate).prod
           (fun otherCoordinate => inputTensor otherCoordinate.1)
@@ -51,15 +50,15 @@ Each input coordinate receives its fiber's output cotangent times the product of
 values in the fiber. The product leaves that coordinate out and never divides the forward product
 by it, so the rule is correct when one or more primal values are zero.
 -/
-def Product.vjp {R : Type u} [Storage R]
+def Product.backward {R : Type u} [Storage R]
     [CommSemiring R] {s t : Shape}
     (f : Coord s → Coord t)
-    (inputTensor : Rep R s)
-    (outputCotangent : Rep R t) : Rep R s :=
-  Rep.ofFn fun inputCoordinate =>
+    (inputTensor : Tensor R s)
+    (outputCotangent : Tensor R t) : Tensor R s :=
+  Tensor.ofCoordFn fun inputCoordinate =>
     (Finset.univ.erase
         (⟨inputCoordinate, rfl⟩ :
-          Fiber f (f inputCoordinate))).prod
+          Tensor.Fiber f (f inputCoordinate))).prod
       (fun otherCoordinate => inputTensor otherCoordinate.1) *
       outputCotangent (f inputCoordinate)
 
@@ -71,19 +70,19 @@ The proof partitions the input pairing by reduction fibers, then chooses the
 same omitted-coordinate product on both sides. It therefore covers empty
 fibers and every pattern of zero primal values without side conditions.
 -/
-@[einops_simps] theorem Product.dot_differential_eq_dot_vjp
+@[einops_simps] theorem Product.dotProduct_differential_eq_dotProduct_vjp
     {R : Type u} [Storage R] [CommSemiring R] {s t : Shape}
     (f : Coord s → Coord t)
-    (inputTensor inputTangent : Rep R s)
-    (outputCotangent : Rep R t) :
-    dot
+    (inputTensor inputTangent : Tensor R s)
+    (outputCotangent : Tensor R t) :
+    Tensor.dotProduct
         (differential f inputTensor inputTangent)
         outputCotangent =
-      dot inputTangent
-        (vjp f inputTensor outputCotangent) := by
+      Tensor.dotProduct inputTangent
+        (backward f inputTensor outputCotangent) := by
   classical
-  unfold dot
-  simp only [differential, vjp, get_ofFn,
+  unfold Tensor.dotProduct
+  simp only [differential, backward, get_ofCoordFn,
     Finset.sum_mul, mul_assoc]
   rw [← Fintype.sum_fiberwise f]
   apply Finset.sum_congr rfl
@@ -94,4 +93,4 @@ fibers and every pattern of zero primal values without side conditions.
 
 end
 
-end TorchLean.Tensor.Rep
+end TorchLean.Tensor

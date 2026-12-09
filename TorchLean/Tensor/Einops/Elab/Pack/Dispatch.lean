@@ -8,6 +8,7 @@ module
 public import Mathlib.Basic.Logic.Basic
 public import TorchLean.Tensor.Einops.Lowering.Pack.Index
 public import TorchLean.Tensor.Einops.Elab.Kernel.Index
+public import TorchLean.Tensor.Einops.Elab.Pack.Layout
 public meta import TorchLean.Tensor.Einops.Elab.Pull -- shake: keep
 import TorchLean.Tensor.Einops.Elab.Index
 import TorchLean.Tensor.Native.Construction
@@ -31,14 +32,13 @@ open Lean
 open Lean.Elab
 open Lean.Elab.Term
 open Lean.Meta
-open Tensor (Rep)
 
 /--
 A nonempty component segment for native pack dispatch: the component index, its offset on the
-packed axis, its length there and its star shape.
+packed axis and its length there.
 -/
 private abbrev PackSegment :=
-  Nat × (Nat × (Nat × Shape))
+  Nat × (Nat × Nat)
 
 /--
 Compile one leaf of a native pack dispatcher.
@@ -55,7 +55,7 @@ private def compileNativePackLeaf
     (segment : PackSegment) (pathAssumptions : Array Expr)
     (expectedValue : Expr) :
     TermElabM (Expr × Expr) := do
-  let (componentIndex, offset, segmentLength, starShapeValue) := segment
+  let (componentIndex, offset, segmentLength) := segment
   let componentType ← mkAppM ``Fin #[mkNatLit componentCount]
   let component ← mkNumeral componentType componentIndex
   let specializedChecked ← zetaReduce checked
@@ -63,67 +63,29 @@ private def compileNativePackLeaf
     mkAppM ``Pack.inputShapes #[specializedChecked]
   let inputShape ← mkAppM ``List.get #[inputShapes, component]
   let inputSize ← mkAppM ``Shape.size #[inputShape]
-  -- The generated code uses the literal sizes of the checked pack, each proved equal to the
-  -- checked term below.
+  -- The generated code uses the literal sizes and layout of the checked pack, each proved equal
+  -- to the checked term.
   let literalInputSize :=
     mkNatLit (Shape.size checkedValue.inputShapes[componentIndex]!)
   let leadingSize := Shape.size checkedValue.leadingShape
   let literalLeadingSize := mkNatLit leadingSize
   let literalOutputSize :=
     mkNatLit (leadingSize * (trailingSize * packedAxisLength))
-  let literalStarShape := Lean.toExpr starShapeValue
-  let literalTrailingShape := Lean.toExpr checkedValue.trailingShape
-  let literalPackedAxisLength := mkNatLit packedAxisLength
-  let literalOffset := mkNatLit offset
-  let checkedStarShape ←
-    mkAppM ``Pack.starShape #[
-      specializedChecked, component]
-  let checkedTrailingShape ←
-    mkAppM ``Pack.trailingShape #[specializedChecked]
-  let checkedPackedAxisLength ←
-    mkAppM ``Pack.packedAxisLength #[specializedChecked]
-  let hStarShape ←
-    certifyGeneratedInvariant
-      "that a native pack segment has the checked star shape"
-      (← mkEq literalStarShape checkedStarShape)
-  let hTrailingShape ←
-    certifyGeneratedInvariant
-      "that native pack uses the checked trailing shape"
-      (← mkEq literalTrailingShape checkedTrailingShape)
-  let hPackedAxisLength ←
-    certifyGeneratedInvariant
-      "that native pack uses the checked packed-axis length"
-      (← mkEq literalPackedAxisLength checkedPackedAxisLength)
-  -- The component's offset is the sum of the segment lengths before it.
-  let componentValue ← mkAppM ``Fin.val #[component]
-  let checkedSegmentLengths ←
-    mkAppM ``Pack.segmentLengths #[specializedChecked]
-  let checkedPrefix ←
-    mkAppM ``List.take #[componentValue, checkedSegmentLengths]
-  let checkedPrefixSum ← mkAppM ``List.sum #[checkedPrefix]
-  let hLiteralPrefix ←
-    certifyGeneratedInvariant
-      "that a native pack segment has the checked prefix offset"
-      (← mkEq literalOffset checkedPrefixSum)
-  let hCheckedPrefix ←
-    mkAppM ``Pack.componentOffset_eq_sum_take #[
-      specializedChecked, component]
-  let hOffset ←
-    mkAppM ``Eq.trans #[
-      hLiteralPrefix, ← mkAppM ``Eq.symm #[hCheckedPrefix]]
+  let layout ←
+    packComponentLayout specializedChecked component checkedValue componentIndex
   -- The component's flat index of the output entry, in row-major arithmetic.
   let directIndex ←
-    mkAppM ``Pack.packDirect #[
-      literalStarShape, literalTrailingShape,
-      literalPackedAxisLength, literalOffset, outputIndexNat]
+    mkAppM ``Pack.componentIndex #[
+      layout.starShape, layout.trailingShape,
+      layout.packedAxisLength, layout.offset, outputIndexNat]
   let (compiledIndexValue, hCompiledIndexValue) ←
     compileRowMajorIndex directIndex #[
-      ``Pack.packDirect]
+      ``Pack.componentIndex]
   -- The dispatcher's comparisons place the packed-axis position in this segment.
   let hLower ←
     certifyNativeArithmeticFact
       "that a packed output lies after its selected component prefix"
-      (← mkLE literalOffset positionNat)
+      (← mkLE layout.offset positionNat)
       pathAssumptions
   let hUpper ←
     certifyNativeArithmeticFact
@@ -141,9 +103,9 @@ private def compileNativePackLeaf
     nativeLoopIndexBound outputIndexNat hLiteralOutputSize
       hCheckedOutputBound
   let hDirectInputBound ←
-    mkAppM ``Pack.packDirect_lt #[
-      literalStarShape, literalTrailingShape,
-      literalPackedAxisLength, literalOffset,
+    mkAppM ``Pack.componentIndex_lt #[
+      layout.starShape, layout.trailingShape,
+      layout.packedAxisLength, layout.offset,
       outputIndexNat, literalLeadingSize,
       hTrailing, hLiteralOutputBound, hLower, hUpper]
   let hDirectInputBound ←
@@ -182,11 +144,11 @@ private def compileNativePackLeaf
   -- That component entry is the pack denotation's value at the output entry.
   let hIndex ←
     mkAppM
-      ``Pack.unpackFlat_eq_of_packDirect' #[
+      ``Pack.unpackFlat_eq_of_componentIndex_of_eq #[
       specializedChecked, component, inputIndex, outputFin,
-      literalStarShape, literalTrailingShape,
-      literalPackedAxisLength, literalOffset,
-      hStarShape, hTrailingShape, hPackedAxisLength, hOffset,
+      layout.starShape, layout.trailingShape,
+      layout.packedAxisLength, layout.offset,
+      layout.hStarShape, layout.hTrailingShape, layout.hPackedAxisLength, layout.hOffset,
       hCompiledIndexValue, hTrailing, hLower, hUpper]
   let hSemanticValue ←
     mkAppM ``Pack.getFlat_denotePack_of_eq #[
@@ -198,7 +160,7 @@ private def compileNativePackLeaf
       mkExpectedTypeHint hValue (← mkEq sourceValue expectedValue)
   -- Turn the native read into a copy of that entry onto the output buffer.
   let sourceValue := sourceValue.consumeMData
-  unless sourceValue.isAppOfArity ``Rep.getFlatUSize 6 do
+  unless sourceValue.isAppOfArity ``Tensor.getFlatUSize 6 do
     throwError
       "internal error: a native pack leaf is not a native tensor read"
   let sourceArguments := sourceValue.getAppArgs
@@ -305,7 +267,7 @@ private partial def compileNativePackDispatch
       return (value, hValue)
 
 /- Compile one concrete pack plan to a native output loop. -/
-private def compileNativePackCore?
+private def compileNativePackLoop?
     (compilerChecked checked inputFamily : Expr)
     (checkedValue : Pack) :
     TermElabM (Option Expr) := do
@@ -321,14 +283,12 @@ private def compileNativePackCore?
           some
             (componentIndex,
               (checkedValue.segmentLengths.take componentIndex).sum,
-              segmentLength,
-              PackPattern.starShape checkedValue.pattern
-                checkedValue.inputShapes[componentIndex]!)
+              segmentLength)
   if trailingSize = 0 || packedAxisLength = 0 || segments.isEmpty then
     return none
   let specializedChecked ← zetaReduce compilerChecked
   let outputShape ←
-    mkAppM ``Pack.output #[specializedChecked]
+    mkAppM ``Pack.packedShape #[specializedChecked]
   let outputSize ← mkAppM ``Shape.size #[outputShape]
   let some (outputBound, hOutputBound) ← nativeLoopBound? outputSize
     | return none
@@ -337,12 +297,12 @@ private def compileNativePackCore?
   -- Naming the proof-only reference keeps the reconstruction theorems shallow.
   let compilerReference ←
     sealAuxDefinition `_einops_native_pack_reference rawCompilerReference
-  let values ← mkAppM ``Rep.getFlat #[compilerReference]
+  let values ← mkAppM ``Tensor.getFlat #[compilerReference]
   let componentType ← mkAppM ``Fin #[mkNatLit componentCount]
   let firstComponent ← mkNumeral componentType segments.head!.1
   let firstTensor ←
     withTransparency .all <| whnf (mkApp inputFamily firstComponent)
-  let firstBuffer ← mkAppM ``Rep.buffer #[firstTensor]
+  let firstBuffer ← mkAppM ``Tensor.buffer #[firstTensor]
   let bufferType ← inferType firstBuffer
   let some (nativeStep, hStep) ←
     withLocalDeclD `output bufferType fun buffer => do
@@ -402,9 +362,9 @@ private def compileNativePackCore?
   let implementation ←
     sealAuxDefinition `_einops_native_pack_implementation implementation
   let hNativeImplementation ←
-    mkAppM ``Native.tensorOfCopyFn_correct #[
+    mkAppM ``Native.tensorOfCopyFn_eq_ofFlatFn #[
       outputBound, hOutputBound, nativeStep, values, hStep]
-  let flatReference ← mkAppM ``Rep.ofFlatFn #[values]
+  let flatReference ← mkAppM ``Tensor.ofFlatFn #[values]
   let hNativeImplementationType ← mkEq implementation flatReference
   let hNativeImplementation ←
     withTransparency .all <|
@@ -412,7 +372,7 @@ private def compileNativePackCore?
   let hNativeImplementation ←
     sealCertificate hNativeImplementationType hNativeImplementation
   let hReconstruction ←
-    mkAppM ``Rep.ofFlatFn_getFlat #[compilerReference]
+    mkAppM ``Tensor.ofFlatFn_getFlat #[compilerReference]
   let hReconstructionType ← mkEq flatReference compilerReference
   let hReconstruction ←
     withTransparency .all <|
@@ -451,6 +411,6 @@ def compileNativePack?
     (checkedValue : Pack) :
     TermElabM (Option Expr) := do
   return (← observing?
-    (compileNativePackCore? compilerChecked checked inputFamily checkedValue)).join
+    (compileNativePackLoop? compilerChecked checked inputFamily checkedValue)).join
 
 end TorchLean.Einops.Elab

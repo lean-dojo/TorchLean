@@ -65,6 +65,7 @@ private def rowMajorIndexSimpContext
       ``NormalForm.inputAxes,
       ``NormalForm.outputAxes,
       ``PartialAxisLengths.seed,
+      ``AxisId.seedLength,
       ``PartialAxisLengths.set,
       ``List.lookup] ++ extraDeclarations
   for declaration in declarations do

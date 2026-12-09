@@ -42,13 +42,13 @@ private def isPythonIdentifier (text : String) : Bool :=
   match text.toList with
   | [] => false
   | first :: rest =>
-      PythonUnicode.hasFlag first PythonUnicode.identifierStartFlag &&
-        rest.all fun char => PythonUnicode.hasFlag char PythonUnicode.identifierContinueFlag
+      PythonUnicode.isFlagSet first PythonUnicode.identifierStartFlag &&
+        rest.all fun char => PythonUnicode.isFlagSet char PythonUnicode.identifierContinueFlag
 
 /-- Match Python's Unicode decimal-string predicate. -/
 private def isPythonDecimal (text : String) : Bool :=
   !text.isEmpty &&
-    text.toList.all fun char => PythonUnicode.hasFlag char PythonUnicode.decimalFlag
+    text.toList.all fun char => PythonUnicode.isFlagSet char PythonUnicode.decimalFlag
 
 /-- Convert a nonempty Python decimal string to an arbitrary-precision natural. -/
 private def pythonDecimalToNat? (text : String) : Option Nat :=
@@ -72,7 +72,7 @@ follow `str.isidentifier()`, while anonymous dimensions follow
 -/
 def python : IdentifierPolicy where
   isWordChar := fun char =>
-    char == '_' || PythonUnicode.hasFlag char PythonUnicode.alphanumericFlag
+    char == '_' || PythonUnicode.isFlagSet char PythonUnicode.alphanumericFlag
   isIdentifier := isPythonIdentifier
   isDecimal := isPythonDecimal
   toNat? := pythonDecimalToNat?
@@ -94,8 +94,8 @@ private theorem hasFlag_of_isDigit (character : Char)
     (hDigit : character.isDigit = true) (flag : UInt8)
     (hFlag : flag ∈ [PythonUnicode.alphanumericFlag, PythonUnicode.identifierContinueFlag,
       PythonUnicode.decimalFlag]) :
-    PythonUnicode.hasFlag character flag = true := by
-  unfold PythonUnicode.hasFlag
+    PythonUnicode.isFlagSet character flag = true := by
+  unfold PythonUnicode.isFlagSet
   rw [lookup_of_isDigit character hDigit]
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hFlag
   rcases hFlag with (rfl | rfl | rfl) <;> decide
@@ -264,7 +264,7 @@ Scan source characters while accumulating the current word and token stream in
 reverse order.
 -/
 private def Syntax.lexChars (policy : IdentifierPolicy) (whitespace : LexicalWhitespace) :
-    Nat → Nat → List Char → List Char → List Token → Result (List Token)
+    Nat → Nat → List Char → List Char → List Token → ParseResult (List Token)
   | offset, wordStart, [], wordRev, tokensRev =>
       .ok (emitWord wordStart offset wordRev tokensRev).reverse
   | offset, wordStart, char :: rest, wordRev, tokensRev =>
@@ -326,7 +326,7 @@ private def Syntax.lexChars (policy : IdentifierPolicy) (whitespace : LexicalWhi
 
 /-- Tokenize an einops pattern using the selected identifier and whitespace policies. -/
 def Syntax.lex (source : String) (policy := IdentifierPolicy.python)
-    (whitespace := LexicalWhitespace.transformation) : Result (List Token) :=
+    (whitespace := LexicalWhitespace.transformation) : ParseResult (List Token) :=
   lexChars policy whitespace 0 0 source.toList [] []
 
 /--

@@ -116,7 +116,7 @@ theorem Activation.hasDerivAt_leakyReLU_one (x : ℝ) :
   split_ifs <;> exact hasDerivAt_id x
 
 /-- Correctness of the square derivative spec: `d/dx x^2 = 2x`. -/
-theorem Activation.hasDerivAt_mul_self (x : ℝ) :
+theorem hasDerivAt_mul_self (x : ℝ) :
     HasDerivAt (fun y : ℝ => y * y) ((2 : ℝ) * x) x := by
   simpa [pow_two] using hasDerivAt_pow 2 x
 
@@ -220,12 +220,17 @@ theorem Context.sigmoid_eq_exp_div (x : ℝ) :
   field_simp [hexp, hden]
   ring
 
+/-- Over the reals, `sigmoid (-x) = 1 - sigmoid x`. -/
+theorem Context.sigmoid_neg (x : ℝ) :
+    Context.sigmoid (α := ℝ) (-x) = 1 - Context.sigmoid x := by
+  simpa only [sigmoid_eq_inv_exp, Real.sigmoid_def] using Real.sigmoid_neg x
+
 /-- Over the reals the sigmoid slope `z / (1 + z)²` with `z = exp (-|x|)` is the usual derivative
 `σ(x)(1 - σ(x))`. -/
 theorem Numeric.sigmoidDeriv_eq (x : ℝ) : Numeric.sigmoidDeriv x =
     Context.sigmoid x * (1 - Context.sigmoid x) := by
   unfold Numeric.sigmoidDeriv
-  simp only [Numeric.applySlope,
+  simp only [Numeric.sigmoidTanhSlope,
     Numeric.QuotientArithmetic.supported_real, Bool.false_and, Bool.not_false,
     Bool.false_eq_true, ↓reduceIte]
   by_cases hx : x > 0
@@ -259,7 +264,7 @@ theorem Context.hasDerivAt_sigmoid (x : ℝ) :
 theorem Numeric.tanhDeriv_eq (x : ℝ) :
     Numeric.tanhDeriv x = 1 - Real.tanh x * Real.tanh x := by
   unfold Numeric.tanhDeriv
-  simp only [Numeric.applySlope,
+  simp only [Numeric.sigmoidTanhSlope,
     Numeric.QuotientArithmetic.supported_real, Bool.false_and, Bool.not_false,
     Bool.false_eq_true, ↓reduceIte]
   have he : Real.exp x ≠ 0 := Real.exp_ne_zero x
@@ -295,13 +300,22 @@ theorem Activation.hasDerivAt_tanh (x : ℝ) :
   rw [hfun, ← hderiv]
   exact (Real.hasDerivAt_sinh x).div (Real.hasDerivAt_cosh x) hcosh
 
+end TorchLean
+
+namespace HasDerivAt
+open TorchLean
+
 /-- The chain rule for real `tanh`: if `f` has derivative `f'` at `x`, then `tanh ∘ f` has
 derivative `(1 - tanh² (f x)) f'` there. -/
-theorem _root_.HasDerivAt.tanh {f : ℝ → ℝ} {f' x : ℝ} (hf : HasDerivAt f f' x) :
+theorem tanh {f : ℝ → ℝ} {f' x : ℝ} (hf : HasDerivAt f f' x) :
     HasDerivAt (fun y => Real.tanh (f y))
       ((1 - Real.tanh (f x) * Real.tanh (f x)) * f') x := by
   simpa only [Function.comp_def, Numeric.tanhDeriv_eq,
     MathFunctions.tanh_real] using (Activation.hasDerivAt_tanh (f x)).comp x hf
+
+end HasDerivAt
+
+namespace TorchLean
 
 /--
 The tanh-approximate GELU, `torch.nn.functional.gelu(x, approximate = "tanh")`, has derivative
@@ -392,6 +406,17 @@ theorem Activation.softplus_eq_log_one_add_exp (x : ℝ) :
         simp [add_comm]
   · rfl
 
+/-- Over the reals, `softplus (-x) = softplus x - x`. -/
+theorem Activation.softplus_neg (x : ℝ) :
+    Activation.softplus (α := ℝ) (-x) = Activation.softplus x - x := by
+  have hexp : Real.exp x ≠ 0 := Real.exp_ne_zero x
+  have hinner : (1 : ℝ) + Real.exp (-x) ≠ 0 := by positivity
+  have h : (1 : ℝ) + Real.exp x = Real.exp x * (1 + Real.exp (-x)) := by
+    rw [mul_add, mul_one, ← Real.exp_add, add_neg_cancel, Real.exp_zero, add_comm]
+  rw [softplus_eq_log_one_add_exp, softplus_eq_log_one_add_exp, h, Real.log_mul hexp hinner,
+    Real.log_exp]
+  ring
+
 /-- Softplus has derivative `Context.sigmoid x` at every real `x` (PyTorch:
 `torch.nn.functional.softplus`). -/
 theorem Activation.hasDerivAt_softplus (x : ℝ) :
@@ -418,6 +443,87 @@ theorem Activation.hasDerivAt_softplus (x : ℝ) :
   simpa [MathFunctions.log, MathFunctions.exp, one_div, div_eq_mul_inv, hsig,
     mul_comm, mul_left_comm, mul_assoc, add_comm, add_left_comm, add_assoc] using h_comp
 
+/-- Over the reals, softplus at the scale `beta` is the softplus of `x * beta` divided by `beta`, at
+every `beta`: its positive branch has `x * beta > 0`, so `beta ≠ 0` there. -/
+theorem Activation.softplusWith_eq_div (x beta : ℝ) :
+    Activation.softplusWith x beta = Activation.softplus (x * beta) / beta := by
+  simp only [Activation.softplusWith, Activation.softplus]
+  split_ifs with h
+  · have hb : beta ≠ 0 := by
+      rintro rfl
+      simp at h
+    rw [add_div, mul_div_cancel_right₀ x hb]
+  · rfl
+
+/-- `softplusWith · beta` has derivative `softplusWithDeriv x beta`: the sigmoid of `x * beta`
+where `beta ≠ 0`, and `0` at `beta = 0`, where the forward is the constant `0`. -/
+theorem Activation.hasDerivAt_softplusWith (x beta : ℝ) :
+    HasDerivAt (Activation.softplusWith · beta) (Activation.softplusWithDeriv x beta) x := by
+  by_cases h : beta = 0
+  · subst h
+    have hzero : (Activation.softplusWith · (0 : ℝ)) = fun _ => 0 := by
+      funext y
+      simp [Activation.softplusWith_eq_div]
+    have hslope : Activation.softplusWithDeriv x (0 : ℝ) = 0 := by
+      simp [Activation.softplusWithDeriv, Algebraic.isZero]
+    rw [hzero, hslope]
+    exact hasDerivAt_const x 0
+  have hd := ((Activation.hasDerivAt_softplus (x * beta)).comp x
+    (hasDerivAt_mul_const beta)).div_const beta
+  rw [mul_div_assoc, div_self h, mul_one] at hd
+  have hz : Algebraic.isZero beta = (beta == 0) := rfl
+  have hslope : Activation.softplusWithDeriv x beta = Context.sigmoid (x * beta) := by
+    simp [Activation.softplusWithDeriv, hz, h]
+  rw [funext fun y => Activation.softplusWith_eq_div y beta, hslope]
+  exact hd
+
+/-- Where `x * beta` is not at the threshold, or `beta = 0`, `softplusThreshold · beta threshold`
+has derivative `softplusThresholdDeriv x beta threshold`. At `beta = 0` the forward is `x` at every
+`x` or `0` at every `x`, as `0` is above the threshold or not. At `x * beta = threshold` with
+`beta ≠ 0` it jumps, as `log (1 + exp threshold) ≠ threshold`. -/
+theorem Activation.hasDerivAt_softplusThreshold (x beta threshold : ℝ)
+    (h : beta ≠ 0 → x * beta ≠ threshold) :
+    HasDerivAt (Activation.softplusThreshold · beta threshold)
+      (Activation.softplusThresholdDeriv x beta threshold) x := by
+  by_cases hb : beta = 0
+  · subst hb
+    by_cases ht : threshold < 0
+    · have hid : (Activation.softplusThreshold · (0 : ℝ) threshold) = fun y => y := by
+        funext y
+        simp [Activation.softplusThreshold, ht]
+      have hd : Activation.softplusThresholdDeriv x (0 : ℝ) threshold = 1 := by
+        simp [Activation.softplusThresholdDeriv, ht]
+      rw [hid, hd]
+      exact hasDerivAt_id x
+    · have hzero : (Activation.softplusThreshold · (0 : ℝ) threshold) = fun _ => 0 := by
+        funext y
+        simp [Activation.softplusThreshold, ht, Activation.softplusWith_eq_div]
+      have hd : Activation.softplusThresholdDeriv x (0 : ℝ) threshold = 0 := by
+        simp [Activation.softplusThresholdDeriv, ht, Activation.softplusWithDeriv,
+          Algebraic.isZero]
+      rw [hzero, hd]
+      exact hasDerivAt_const x 0
+  have hcont : Continuous fun y : ℝ => y * beta := continuous_id.mul continuous_const
+  rcases lt_or_gt_of_ne (h hb) with hx | hx
+  · have hev : (Activation.softplusThreshold · beta threshold) =ᶠ[𝓝 x]
+        (Activation.softplusWith · beta) := by
+      filter_upwards [(isOpen_Iio.preimage hcont).mem_nhds hx] with y hy
+      simp only [Set.mem_preimage, Set.mem_Iio] at hy
+      simp [Activation.softplusThreshold, not_lt.mpr hy.le]
+    have hd : Activation.softplusThresholdDeriv x beta threshold =
+        Activation.softplusWithDeriv x beta := by
+      simp [Activation.softplusThresholdDeriv, not_lt.mpr hx.le]
+    rw [hd]
+    exact (Activation.hasDerivAt_softplusWith x beta).congr_of_eventuallyEq hev
+  · have hev : (Activation.softplusThreshold · beta threshold) =ᶠ[𝓝 x] fun y => y := by
+      filter_upwards [(isOpen_Ioi.preimage hcont).mem_nhds hx] with y hy
+      simp only [Set.mem_preimage, Set.mem_Ioi] at hy
+      simp [Activation.softplusThreshold, hy]
+    have hd : Activation.softplusThresholdDeriv x beta threshold = 1 := by
+      simp [Activation.softplusThresholdDeriv, hx]
+    rw [hd]
+    exact (hasDerivAt_id x).congr_of_eventuallyEq hev
+
 /-- Over the reals SiLU is `x * sigmoid x`: splitting the exponential on the branch for `x ≤ 0`
 leaves the value unchanged. -/
 theorem Activation.silu_eq_mul_sigmoid (x : ℝ) :
@@ -430,7 +536,7 @@ theorem Activation.silu_eq_mul_sigmoid (x : ℝ) :
       rw [← Real.exp_add]
       congr 1
       ring
-    simp only [MathFunctions.exp]
+    simp only [MathFunctions.exp, Context.exp]
     rw [mul_assoc x, hr, Context.sigmoid_eq_exp_div]
     ring
 
@@ -447,7 +553,7 @@ theorem Activation.siluDeriv_eq (x : ℝ) :
       rw [← Real.exp_add]
       congr 1
       ring
-    simp only [MathFunctions.exp]
+    simp only [MathFunctions.exp, Context.exp]
     rw [mul_assoc (x + _), hr, Numeric.sigmoidDeriv_eq, Context.sigmoid_eq_exp_div]
     have hd : (1 : ℝ) + Real.exp x ≠ 0 := by positivity
     field_simp
@@ -469,20 +575,22 @@ theorem Activation.hasDerivAt_silu (x : ℝ) :
   simpa only [one_mul] using hprod
 
 /-- Where `softplus x + ε` is nonzero, the smooth log surrogate
-`safeLog x ε = log (softplus x + ε)` has derivative `safeLogDeriv x ε`. -/
-theorem Activation.hasDerivAt_safeLog_of_ne_zero (x ε : ℝ) (h : Activation.softplus x + ε ≠ 0) :
-    HasDerivAt (fun y => Activation.safeLog y ε) (Activation.safeLogDeriv x ε) x := by
-  unfold Activation.safeLog Activation.safeLogDeriv
+`safeLogSoftplus x ε = log (softplus x + ε)` has derivative `safeLogSoftplusDeriv x ε`. -/
+theorem Activation.hasDerivAt_safeLogSoftplus_of_ne_zero (x ε : ℝ)
+    (h : Activation.softplus x + ε ≠ 0) :
+    HasDerivAt (fun y => Activation.safeLogSoftplus y ε)
+        (Activation.safeLogSoftplusDeriv x ε) x := by
+  unfold Activation.safeLogSoftplus Activation.safeLogSoftplusDeriv
   have h_inner : HasDerivAt (fun y : ℝ => Activation.softplus y + ε)
     (Context.sigmoid x) x := by
     simpa using (hasDerivAt_softplus x).const_add ε
   have h_comp := (Real.hasDerivAt_log h).comp x h_inner
-  simpa [Function.comp_def, MathFunctions.log, one_div,
+  simpa [Function.comp_def, MathFunctions.log, Context.log, one_div,
     div_eq_mul_inv, mul_assoc, mul_left_comm, mul_comm] using h_comp
 
 /--
-For `0 < ε`, the smooth log surrogate `Activation.safeLog x ε = log (softplus x + ε)` has derivative
-`Activation.safeLogDeriv x ε`.
+For `0 < ε`, the smooth log surrogate `Activation.safeLogSoftplus x ε = log (softplus x + ε)` has
+derivative `Activation.safeLogSoftplusDeriv x ε`.
 
 PyTorch has no such primitive. With `softplus` nonnegative and `0 < ε`, the logarithm's argument
 is positive at every real `x`, so the surrogate needs no strict-positivity side condition on `x`.
@@ -490,10 +598,10 @@ is positive at every real `x`, so the surrogate needs no strict-positivity side 
 Related PyTorch primitives:
 https://pytorch.org/docs/stable/generated/torch.log.html
 -/
-theorem Activation.hasDerivAt_safeLog (x ε : ℝ) (hε : 0 < ε) :
-    HasDerivAt (fun y => Activation.safeLog y ε) (Activation.safeLogDeriv x
+theorem Activation.hasDerivAt_safeLogSoftplus (x ε : ℝ) (hε : 0 < ε) :
+    HasDerivAt (fun y => Activation.safeLogSoftplus y ε) (Activation.safeLogSoftplusDeriv x
       ε) x := by
-  refine hasDerivAt_safeLog_of_ne_zero x ε (ne_of_gt ?_)
+  refine hasDerivAt_safeLogSoftplus_of_ne_zero x ε (ne_of_gt ?_)
   -- `softplus(x) = log(1+exp x) ≥ 0` and `ε > 0`
   have h1 : (1 : ℝ) ≤ 1 + Real.exp x := by linarith [Real.exp_pos x]
   rw [softplus_eq_log_one_add_exp]
@@ -504,7 +612,7 @@ for every `ε`. -/
 theorem Activation.smoothAbs_eq_sqrt (x ε : ℝ) :
     Activation.smoothAbs x ε = Real.sqrt (x * x + ε) := by
   let scale := max |x| (Real.sqrt |ε|)
-  simp only [Activation.smoothAbs, MathFunctions.abs, MathFunctions.sqrt]
+  simp only [Activation.smoothAbs, Algebraic.abs, MathFunctions.abs, MathFunctions.sqrt]
   change (if scale == 0 || !(scale / scale == scale / scale) then Real.sqrt (x * x + ε)
     else scale * Real.sqrt ((x / scale) * (x / scale) + (ε / scale) / scale)) = _
   by_cases hne : scale = 0

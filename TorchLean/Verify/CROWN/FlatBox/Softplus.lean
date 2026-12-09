@@ -28,7 +28,7 @@ noncomputable section
 
 /-- For `z ≤ 0`, the logarithmic tail `Real.log (1 + Real.exp z)` of the stable softplus branch lies
 between zero and one. -/
-theorem CROWN.Graph.softplus_tail_bounds_real {z : ℝ} (hz : z ≤ 0) :
+theorem Activation.softplus_tail_bounds_real {z : ℝ} (hz : z ≤ 0) :
     0 ≤ Real.log (1 + Real.exp z) ∧ Real.log (1 + Real.exp z) ≤ 1 := by
   have hexp : Real.exp z ≤ 1 := Real.exp_le_one_iff.mpr hz
   have hpositive : 0 < 1 + Real.exp z := by positivity
@@ -44,14 +44,14 @@ evaluates no exponential. -/
 theorem Activation.softplus_envelope_real (x : ℝ) :
     max x 0 ≤ Activation.softplus x ∧
       Activation.softplus x ≤ max x 0 + 1 := by
-  simp only [Activation.softplus, Context.log1p_eq_log_one_add, MathFunctions.exp]
+  simp only [Activation.softplus, Context.log1p_eq_log_one_add, MathFunctions.exp, Context.exp]
   by_cases hx : x > 0
   · simp only [ite_eq_left hx, max_eq_left (le_of_lt hx)]
-    have htail := CROWN.Graph.softplus_tail_bounds_real (neg_nonpos.mpr (le_of_lt hx))
+    have htail := Activation.softplus_tail_bounds_real (neg_nonpos.mpr (le_of_lt hx))
     constructor <;> linarith
   · have hnonpos : x ≤ 0 := le_of_not_gt hx
     simpa only [ite_eq_right hx, max_eq_right hnonpos, zero_add] using
-      CROWN.Graph.softplus_tail_bounds_real hnonpos
+      Activation.softplus_tail_bounds_real hnonpos
 
 end
 

@@ -8,27 +8,26 @@ module
 
 public import TorchLean.Tensor.Op.Cert
 public import TorchLean.NN.Op.Arms
-public import TorchLean.NN.AdjointOp
 public import TorchLean.NN.Softmax.Correctness
 public import TorchLean.Tensor.Elementwise.Real
 public import TorchLean.NN.FDeriv.Reindex
 public import TorchLean.NN.FDeriv.TensorCoordinates
-public import TorchLean.Tensor.Reduce.Real
+public import TorchLean.Tensor.Reduce.Sum
 
 /-!
 # Registered certificates of the operator table
 
 Correctness certificates of operators in `TorchLean.Op`, stated about their arms and registered
-with `op_cert`. A record of the adjointness of a selected tangent map
-(`TorchLean.Tape.AdjointOp ℝ`, `algebraic`) is tied to the arm by a theorem saying
-that the record's operator has the arm's forward value and pullback, at the shapes the record has.
-The linear record fixes the weight and bias and differentiates the input (input `2`). Records are
-registered at `ℝ` only: the arm reads its arithmetic from `Context`, which a commutative semiring
-does not provide. The derivative certificates of the pointwise and binary
-operators, at every shape, are in `TorchLean.NN.Op.Pointwise`. The joint derivative of
+with `op_cert`. An `algebraic` certificate says that the arm's own forward-mode rule `jvp?` is
+adjoint to its pullback over `ℝ`; those of the pointwise operators are in
+`TorchLean.NN.Op.Pointwise.ForwardMode`, of `softmax` and `logSoftmax` at every axis in
+`TorchLean.NN.Op.Softmax`, of the sum and the mean in `TorchLean.NN.Op.Reduce` and of `linear` at
+every leading shape in `TorchLean.NN.Op.Matmul`. The derivative certificates of the pointwise and
+binary operators, at every shape, are under `TorchLean/NN/Op/Pointwise/`. The joint derivative of
 `batchNormRunning` in its input, scale and bias is in `TorchLean.NN.Op.BatchNorm`, the joint
 derivative of `layerNorm` in `TorchLean.NN.Op.LayerNorm`, and the derivatives of `softmax`
-and `logSoftmax` at every shape and axis in `TorchLean.NN.Op.Softmax`.
+and `logSoftmax` at every shape and axis in `TorchLean.NN.Op.Softmax`. The tangent of `detach` is
+zero by convention (`Op.detach_jvp_zero`).
 
 The derivatives of `pad` and `contract` are stated on the real tensors themselves, with their
 Euclidean inner product, at every shape and attribute. `pad` is affine in its input, with the
@@ -44,86 +43,6 @@ open TorchLean.Shape (rank_eq_length)
 
 namespace TorchLean
 
-open TorchLean.Tensor AdjointOp Tape
-open Op (reduce_sum)
-
-/-! ## Records over the reals -/
-
-/-- The operator of the `relu` record has the forward value and pullback of the `Op.relu` arm. -/
-@[op_cert TorchLean.Op.relu algebraic]
-theorem AdjointOp.relu_op {s : Shape} :
-    let rule := (Op.relu (s := s)).rule? (α := ℝ) |>.get rfl
-    (AdjointOp.relu (α := ℝ) (s := s)).op =
-      ⟨fun x => (rule.forward (x, ())).1, fun x g => (rule.backward (x, ()) (g, ())).1⟩ := rfl
-
-/-- The operator of the `sigmoid` record has the forward value and pullback of the
-`Op.sigmoid` arm. -/
-@[op_cert TorchLean.Op.sigmoid algebraic]
-theorem AdjointOp.sigmoid_op {s : Shape} :
-    let rule := (Op.sigmoid (s := s)).rule? (α := ℝ) |>.get rfl
-    (sigmoid (s := s)).op =
-      ⟨fun x => (rule.forward (x, ())).1, fun x g => (rule.backward (x, ()) (g, ())).1⟩ := rfl
-
-/-- The operator of the `tanh` record has the forward value and pullback of the `Op.tanh` arm. -/
-@[op_cert TorchLean.Op.tanh algebraic]
-theorem AdjointOp.tanh_op {s : Shape} :
-    let rule := (Op.tanh (s := s)).rule? (α := ℝ) |>.get rfl
-    (tanh (s := s)).op =
-      ⟨fun x => (rule.forward (x, ())).1, fun x g => (rule.backward (x, ()) (g, ())).1⟩ := rfl
-
-/-- The operator of the `exp` record has the forward value and pullback of the `Op.exp` arm. -/
-@[op_cert TorchLean.Op.exp algebraic]
-theorem AdjointOp.exp_op {s : Shape} :
-    let rule := (Op.exp (s := s)).rule? (α := ℝ) |>.get rfl
-    (exp (s := s)).op =
-      ⟨fun x => (rule.forward (x, ())).1, fun x g => (rule.backward (x, ()) (g, ())).1⟩ := rfl
-
-/-- The record of the total sum is the arm of `Op.reduce` summing over every axis, read through
-the cast of `Shape.reduce_finRange`. -/
-@[op_cert TorchLean.Op.reduce algebraic]
-theorem AdjointOp.sum_op {s : Shape} :
-    let rule := (Op.reduce (s := s) .sum (List.finRange s.rank) false
-      (fun h => absurd h (by decide))).rule? (α := ℝ) |>.get rfl
-    (sum (s := s)).op =
-      ⟨fun x => castShape (rule.forward (x, ())).1 (Shape.reduce_finRange s),
-        fun x g => (rule.backward (x, ()) (castShape g (Shape.reduce_finRange s).symm, ())).1⟩ := by
-  simp only [sum]
-  congr 1
-  · funext x
-    exact ((reduce_sum x).1).symm
-  · funext x g
-    exact (((reduce_sum x).2 g)).symm
-
-/-- The operator of the `softmax n` record has the forward value and pullback of the `Op.softmax`
-arm on axis `0` of `[n]`. -/
-@[op_cert TorchLean.Op.softmax algebraic]
-theorem AdjointOp.softmax_op (n : Nat) :
-    let rule := (Op.softmax (s := [n]) ⟨0, by simp⟩).rule? (α := ℝ) |>.get rfl
-    (softmax n).op =
-      ⟨fun x => (rule.forward (x, ())).1, fun x g => (rule.backward (x, ()) (g, ())).1⟩ := rfl
-
-/-- The operator of the `logSoftmax n` record has the forward value and pullback of the
-`Op.logSoftmax` arm on axis `0` of `[n]`. -/
-@[op_cert TorchLean.Op.logSoftmax algebraic]
-theorem AdjointOp.logSoftmax_op (n : Nat) :
-    let rule := (Op.logSoftmax (s := [n]) ⟨0, by simp⟩).rule? (α := ℝ) |>.get rfl
-    (logSoftmax n).op =
-      ⟨fun x => (rule.forward (x, ())).1, fun x g => (rule.backward (x, ()) (g, ())).1⟩ := rfl
-
-/-- The linear record's operator is the arm at the empty leading shape with the weight and bias
-fixed, on the input. -/
-@[op_cert TorchLean.Op.linear algebraic 2]
-theorem AdjointOp.linear_op {inDim outDim : Nat} (m : Linear ℝ inDim outDim)
-    (x : Tensor ℝ [inDim]) (g : Tensor ℝ [outDim]) :
-    (AdjointOp.linear m).op.forward x =
-        (((Op.linear (lead := []) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ)
-          |>.get rfl).forward
-          (m.weights, m.bias, x, ())).1 ∧
-      (AdjointOp.linear m).op.backward x g =
-        (((Op.linear (lead := []) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ)
-          |>.get rfl).backward
-          (m.weights, m.bias, x, ()) (g, ())).2.2.1 := ⟨rfl, rfl⟩
-
 /-! ## Conventions -/
 
 /-- The tangent of `detach` is zero by AD convention, although its forward value is the identity
@@ -131,6 +50,15 @@ on the reals. The detached input receives no tensor cotangent or tape contributi
 @[op_cert TorchLean.Op.detach convention]
 theorem Op.detach_jvp_zero {s : Shape} :
     ((Op.detach (s := s)).rule? (α := ℝ) |>.get rfl).jvp? = some fun _ _ => (Tensor.full s 0, ()) :=
+  rfl
+
+/-- The tangent of `straightThrough` is the encoder's by the straight-through convention, a
+surrogate and not a derivative: over the reals its value is the selected input. The selected input
+is detached and receives no tensor cotangent. -/
+@[op_cert TorchLean.Op.straightThrough convention]
+theorem Op.straightThrough_jvp {s : Shape} :
+    ((Op.straightThrough (s := s)).rule? (α := ℝ) |>.get rfl).jvp? =
+      some fun _ dxs => (dxs.1, ()) :=
   rfl
 
 end TorchLean
@@ -176,23 +104,19 @@ theorem pad_apply_of_forall_ne (x : Tensor α s) (low high interior : Fin s.rank
 
 end TorchLean.Tensor
 
-namespace TorchLean.Op
-
-open Tensor
-
-section Pad
-
+namespace TorchLean.Tensor
+open TorchLean.Tensor
 variable {s : Shape} (low high interior : Fin s.rank → Nat)
 
 /-- Over the reals, padding with zero adds each input entry at its `padPosition`: the sum over the
 fibers of `padPosition`, the adjoint of reading back through it. -/
 theorem pad_zero_eq_sumFibers (y : Tensor ℝ s) :
     Tensor.pad y low high interior 0 =
-      Rep.sumFibers (Tensor.padPosition low high interior) y := by
+      Tensor.sumFibers (Tensor.padPosition low high interior) y := by
   classical
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro c
-  simp only [Rep.sumFibers, Tensor.Rep.get_ofFn]
+  simp only [Tensor.sumFibers, Tensor.get_ofCoordFn]
   by_cases hc : ∃ c', Tensor.padPosition low high interior c' = c
   · obtain ⟨c', rfl⟩ := hc
     rw [Tensor.pad_padPosition]
@@ -206,7 +130,7 @@ theorem pad_zero_eq_sumFibers (y : Tensor ℝ s) :
 theorem pad_eq_add (y : Tensor ℝ s) (value : ℝ) :
     Tensor.pad y low high interior value =
       Tensor.pad y low high interior 0 + Tensor.pad (0 : Tensor ℝ s) low high interior value := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro c
   simp only [Tensor.add_apply, Tensor.pad_apply]
   split <;> simp
@@ -215,30 +139,37 @@ theorem pad_eq_add (y : Tensor ℝ s) (value : ℝ) :
 theorem pad_zero_eq_smul (value : ℝ) :
     Tensor.pad (0 : Tensor ℝ s) low high interior value =
       value • Tensor.pad (0 : Tensor ℝ s) low high interior 1 := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro c
-  simp only [Tensor.Rep.smul_apply, Tensor.pad_apply]
+  simp only [Tensor.smul_apply, Tensor.pad_apply]
   split <;> simp
+
+end TorchLean.Tensor
+
+namespace TorchLean.Op
+open Tensor
+section Pad
+variable {s : Shape} (low high interior : Fin s.rank → Nat)
 
 /-- With the padding value fixed, the forward of `Op.pad` is affine in its input, with derivative
 the adjoint of reading back through `padPosition`. -/
 theorem pad_hasFDerivAt (value : Tensor ℝ []) (x : Tensor ℝ s) :
     HasFDerivAt (fun y => (((Op.pad (s := s) low high interior).rule? (α := ℝ) |>.get rfl).forward
-        (y, value, ())).1) (Rep.pullCLM (Tensor.padPosition low high interior)).adjoint x := by
+        (y, value, ())).1) (Tensor.pullCLM (Tensor.padPosition low high interior)).adjoint x := by
   have heq : (fun y => (((Op.pad (s := s) low high interior).rule? (α := ℝ) |>.get rfl).forward
       (y, value, ())).1) =
-      fun y => (Rep.pullCLM (Tensor.padPosition low high interior)).adjoint y +
+      fun y => (Tensor.pullCLM (Tensor.padPosition low high interior)).adjoint y +
         Tensor.pad (0 : Tensor ℝ s) low high interior value.item := by
     funext y
-    rw [Rep.pullCLM_adjoint, ← pad_zero_eq_sumFibers]
-    exact pad_eq_add low high interior y value.item
+    rw [Tensor.pullCLM_adjoint, ← Tensor.pad_zero_eq_sumFibers]
+    exact Tensor.pad_eq_add low high interior y value.item
   rw [heq]
-  exact ((Rep.pullCLM _).adjoint.hasFDerivAt).add_const _
+  exact ((Tensor.pullCLM _).adjoint.hasFDerivAt).add_const _
 
 /-- The forward of `pad` is differentiable in its input, the padding value fixed, and its pullback
 to the input, the entries at the `padPosition`s, is the adjoint of the derivative. -/
 @[op_cert TorchLean.Op.pad derivative 0]
-theorem pad_backward_eq_adjoint (value : Tensor ℝ []) (x : Tensor ℝ s)
+theorem pad_input_backward_eq_adjoint (value : Tensor ℝ []) (x : Tensor ℝ s)
     (δ : Tensor ℝ (s.pad low high interior)) :
     DifferentiableAt ℝ (fun y =>
         (((Op.pad (s := s) low high interior).rule? (α := ℝ) |>.get rfl).forward
@@ -249,30 +180,43 @@ theorem pad_backward_eq_adjoint (value : Tensor ℝ []) (x : Tensor ℝ s)
         (y, value, ())).1) x).adjoint δ := by
   refine ⟨(pad_hasFDerivAt low high interior value x).differentiableAt, ?_⟩
   rw [(pad_hasFDerivAt low high interior value x).fderiv, ContinuousLinearMap.adjoint_adjoint]
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro c
-  simp only [Rep.pullCLM_apply, Tensor.Rep.pull_apply]
+  simp only [Tensor.pullCLM_apply, Tensor.pull_apply]
   exact Tensor.padBackward_apply low high interior δ c
+
+end Pad
+end TorchLean.Op
+
+namespace TorchLean.Tensor
+variable {s : Shape} (low high interior : Fin s.rank → Nat)
 
 /-- The tangent map of `pad` in its padding value: the value times the padding mask. -/
 noncomputable def padValueCLM : Tensor ℝ [] →L[ℝ] Tensor ℝ (s.pad low high interior) :=
   (Tensor.coordinateCLM PUnit.unit).smulRight
     (Tensor.pad (0 : Tensor ℝ s) low high interior 1)
 
+end TorchLean.Tensor
+
+namespace TorchLean.Op
+open Tensor
+section Pad
+variable {s : Shape} (low high interior : Fin s.rank → Nat)
+
 /-- With the input fixed, the forward of `Op.pad` is affine in its padding value, with derivative
 `padValueCLM`. -/
 theorem pad_value_hasFDerivAt (x : Tensor ℝ s) (value : Tensor ℝ []) :
     HasFDerivAt (fun v => (((Op.pad (s := s) low high interior).rule? (α := ℝ) |>.get rfl).forward
-        (x, v, ())).1) (padValueCLM low high interior) value := by
+        (x, v, ())).1) (Tensor.padValueCLM low high interior) value := by
   have heq : (fun v => (((Op.pad (s := s) low high interior).rule? (α := ℝ) |>.get rfl).forward
       (x, v, ())).1) =
-      fun v => Tensor.pad x low high interior 0 + padValueCLM low high interior v := by
+      fun v => Tensor.pad x low high interior 0 + Tensor.padValueCLM low high interior v := by
     funext v
     show Tensor.pad x low high interior v.item = _
-    rw [pad_eq_add, pad_zero_eq_smul]
+    rw [Tensor.pad_eq_add, Tensor.pad_zero_eq_smul]
     rfl
   rw [heq]
-  exact (padValueCLM low high interior).hasFDerivAt.const_add _
+  exact (Tensor.padValueCLM low high interior).hasFDerivAt.const_add _
 
 /-- The forward of `pad` is differentiable in its padding value, the input fixed, and its
 pullback to the padding value, the sum of the cotangent over the padding positions, is the adjoint
@@ -294,8 +238,8 @@ theorem pad_value_backward_eq_adjoint (x : Tensor ℝ s) (value : Tensor ℝ [])
   rw [ContinuousLinearMap.adjoint_inner_right]
   show inner ℝ u (Tensor.scalar (Tensor.sum (Tensor.select
     (Tensor.pad (Tensor.full s false) low high interior true) δ (Tensor.full _ 0)))) = _
-  simp only [Tensor.inner_eq_sum, padValueCLM, ContinuousLinearMap.smulRight_apply,
-    Tensor.coordinateCLM_apply, Tensor.Rep.smul_apply, smul_eq_mul,
+  simp only [Tensor.inner_eq_sum, Tensor.padValueCLM, ContinuousLinearMap.smulRight_apply,
+    Tensor.coordinateCLM_apply, Tensor.smul_apply, smul_eq_mul,
     Fintype.sum_unique]
   show _ * (Tensor.scalar _ : Tensor ℝ []) PUnit.unit = _
   rw [Tensor.scalar_apply, Tensor.sum_eq_coord_sum, Finset.mul_sum]
@@ -505,9 +449,7 @@ def ContractValid.contractRightEquiv (h : ContractValid s t dims batchDims) :
 
 end TorchLean.Shape
 
-namespace TorchLean.Tensor
-
-variable {s t : Shape} {dims batchDims : List (Fin s.rank × Fin t.rank)}
+namespace TorchLean.Shape.Coord
 
 /-- A sum over the flat indices of a shape, each read as its coordinate, is the sum over the
 coordinates. -/
@@ -515,14 +457,21 @@ theorem sum_unlinearize {M : Type} [AddCommMonoid M] (u : Shape) (f : u.Coord �
     ∑ i : Fin (Shape.size u), f (Shape.Coord.unlinearize i) = ∑ c, f c :=
   (Shape.Coord.equivFin u).symm.sum_comp f
 
+end TorchLean.Shape.Coord
+
+namespace TorchLean.Tensor
+variable {s t : Shape} {dims batchDims : List (Fin s.rank × Fin t.rank)}
+
 /-- An entry of a real contraction is the sum over the contracted coordinates of the products it
 pairs. -/
 theorem contract_apply_eq_sum (h : Shape.ContractValid s t dims batchDims) (x : Tensor ℝ s)
     (y : Tensor ℝ t) (o : (s.contract t dims batchDims).Coord) :
-    contract x y dims batchDims _ h rfl o =
+    (contract x y dims batchDims _ h rfl) o =
       ∑ r, x (s.contractLeft t dims batchDims o r) * y (h.contractRight o r) := by
-  rw [contract_apply, List.finRange_foldl_add_eq_add_sum, zero_add, Shape.Coord.reindexEq_self]
-  exact sum_unlinearize _ fun r => x (s.contractLeft t dims batchDims o r) * y (h.contractRight o r)
+  rw [contract_apply, TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add,
+      Shape.Coord.reindexEq_self]
+  exact Shape.Coord.sum_unlinearize _ fun r =>
+      x (s.contractLeft t dims batchDims o r) * y (h.contractRight o r)
 
 /-- An entry of the real pullback of `contract` to `x` is a sum over the other axes of `y`. -/
 theorem contractBackwardLeft_apply_eq_sum (h : Shape.ContractValid s t dims batchDims)
@@ -531,8 +480,8 @@ theorem contractBackwardLeft_apply_eq_sum (h : Shape.ContractValid s t dims batc
       ∑ j, g (s.contractOutputLeft t dims batchDims c j) *
         y (h.contractRight (s.contractOutputLeft t dims batchDims c j)
           (c.restrict (dims.map Prod.fst))) := by
-  rw [contractBackwardLeft_apply, List.finRange_foldl_add_eq_add_sum, zero_add]
-  exact sum_unlinearize _ fun j => g (s.contractOutputLeft t dims batchDims c j) *
+  rw [contractBackwardLeft_apply, TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add]
+  exact Shape.Coord.sum_unlinearize _ fun j => g (s.contractOutputLeft t dims batchDims c j) *
     y (h.contractRight (s.contractOutputLeft t dims batchDims c j) (c.restrict (dims.map Prod.fst)))
 
 /-- An entry of the real pullback of `contract` to `y` is a sum over the other axes of `x`. -/
@@ -542,8 +491,9 @@ theorem contractBackwardRight_apply_eq_sum (h : Shape.ContractValid s t dims bat
       ∑ i, x (s.contractLeft t dims batchDims (h.contractOutputRight d i)
           (Shape.Coord.reindexEq h.dims_extents (d.restrict (dims.map Prod.snd)))) *
         g (h.contractOutputRight d i) := by
-  rw [contractBackwardRight_apply, List.finRange_foldl_add_eq_add_sum, zero_add]
-  exact sum_unlinearize _ fun i => x (s.contractLeft t dims batchDims (h.contractOutputRight d i)
+  rw [contractBackwardRight_apply, TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add]
+  exact Shape.Coord.sum_unlinearize _ fun i =>
+      x (s.contractLeft t dims batchDims (h.contractOutputRight d i)
     (Shape.Coord.reindexEq h.dims_extents (d.restrict (dims.map Prod.snd)))) *
       g (h.contractOutputRight d i)
 
@@ -596,15 +546,15 @@ noncomputable def contractLeftCLM (y : Tensor ℝ t) :
     { toFun := fun x => Tensor.contract x y dims batchDims _ h rfl
       map_add' := by
         intro x x'
-        apply Tensor.Rep.ext
+        apply Tensor.ext
         intro o
         simp only [Tensor.add_apply, Tensor.contract_apply_eq_sum h, add_mul,
           Finset.sum_add_distrib]
       map_smul' := by
         intro a x
-        apply Tensor.Rep.ext
+        apply Tensor.ext
         intro o
-        simp only [Tensor.Rep.smul_apply, Tensor.contract_apply_eq_sum h, smul_eq_mul,
+        simp only [Tensor.smul_apply, Tensor.contract_apply_eq_sum h, smul_eq_mul,
           RingHom.id_apply, Finset.mul_sum, mul_assoc] }
   ⟨linear, linear.continuous_of_finiteDimensional⟩
 
@@ -616,22 +566,22 @@ noncomputable def contractRightCLM (x : Tensor ℝ s) :
     { toFun := fun y => Tensor.contract x y dims batchDims _ h rfl
       map_add' := by
         intro y y'
-        apply Tensor.Rep.ext
+        apply Tensor.ext
         intro o
         simp only [Tensor.add_apply, Tensor.contract_apply_eq_sum h, mul_add,
           Finset.sum_add_distrib]
       map_smul' := by
         intro a y
-        apply Tensor.Rep.ext
+        apply Tensor.ext
         intro o
-        simp only [Tensor.Rep.smul_apply, Tensor.contract_apply_eq_sum h, smul_eq_mul,
+        simp only [Tensor.smul_apply, Tensor.contract_apply_eq_sum h, smul_eq_mul,
           RingHom.id_apply, Finset.mul_sum, mul_left_comm] }
   ⟨linear, linear.continuous_of_finiteDimensional⟩
 
 /-- The forward of `contract` is differentiable in its left operand, the right operand fixed, and
 its pullback to the left operand, `contractBackwardLeft`, is the adjoint of the derivative. -/
 @[op_cert TorchLean.Op.contract derivative 0]
-theorem contract_backward_eq_adjoint (x : Tensor ℝ s) (y : Tensor ℝ t)
+theorem contract_left_backward_eq_adjoint (x : Tensor ℝ s) (y : Tensor ℝ t)
     (δ : Tensor ℝ (s.contract t dims batchDims)) :
     DifferentiableAt ℝ (fun x' =>
         (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).forward (x', y, ())).1) x ∧

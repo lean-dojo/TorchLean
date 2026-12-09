@@ -21,57 +21,76 @@ same traversal (`foldError`, `foldRelative`, `foldAbsolute`).
 
 @[expose] public section
 
-namespace TorchLean.Roundoff
-
-open FloatLib.Numerics
-
+namespace TorchLean.Tensor
 variable {α β γ : Type} [Storage β] {shape : Shape}
 
 /-- A sum over the coordinates of a vector is the finite sum over its indices. -/
-theorem _root_.TorchLean.Tensor.Rep.foldl_coordinates_add {M : Type} [AddCommMonoid M] {n : Nat}
+theorem foldl_coordinates_add {M : Type} [AddCommMonoid M] {n : Nat}
     (f : Fin n → M) :
-    (Tensor.Rep.coordinates [n]).foldl (fun sum coordinate => sum + f coordinate.1) 0 =
+    (Tensor.coordinates [n]).foldl (fun sum coordinate => sum + f coordinate.1) 0 =
       ∑ index, f index := by
   rw [← Tensor.fin_foldl_eq_coordinates n (fun sum index => sum + f index),
     Fin.foldl_eq_foldl_finRange, Fin.sum_univ_def, List.sum_eq_foldl, List.foldl_map]
 
 /-- A sum over the coordinates of a nonempty vector is positive when each of its terms is. -/
-theorem _root_.TorchLean.Tensor.Rep.foldl_coordinates_add_pos {n : Nat}
+theorem foldl_coordinates_add_pos {n : Nat}
     {f : Shape.Coord [n + 1] → ℝ} (h : ∀ coordinate, 0 < f coordinate) :
-    0 < (Tensor.Rep.coordinates [n + 1]).foldl
+    0 < (Tensor.coordinates [n + 1]).foldl
       (fun sum coordinate => sum + f coordinate) 0 :=
   (Finset.sum_pos (fun _ _ => h _) Finset.univ_nonempty).trans_eq
-    (Tensor.Rep.foldl_coordinates_add fun index => f (index, ())).symm
+    (Tensor.foldl_coordinates_add fun index => f (index, ())).symm
+
+end TorchLean.Tensor
+
+namespace TorchLean.Roundoff
+open FloatLib.Numerics
+variable {α β γ : Type} [Storage β] {shape : Shape}
 
 /-- A vector fold visits the coordinates in increasing order. -/
 theorem foldl_eq_fin_foldl {n : Nat} (step : α → β → α) (initial : α) (input : Tensor β [n]) :
     Tensor.foldl step initial input =
       Fin.foldl n (fun state i => step state (input.getScalar i)) initial := by
-  have coordinates : Tensor.map (Tensor.Rep.get input)
-      (Tensor.Rep.coordinates [n]) = input :=
-    Tensor.Rep.ext fun coordinate => by simp [Tensor.Rep.coordinates]
+  have coordinates : Tensor.map (Tensor.get input)
+      (Tensor.coordinates [n]) = input :=
+    Tensor.ext fun coordinate => by simp [Tensor.coordinates]
   rw [Tensor.fin_foldl_eq_coordinates]
-  conv_lhs => rw [← coordinates, Tensor.Rep.foldl_map]
+  conv_lhs => rw [← coordinates, Tensor.foldl_map]
   simp only [Tensor.getScalar_eq_apply]
+
+end TorchLean.Roundoff
+
+namespace TorchLean.Tensor
+variable {α β γ : Type} [Storage β] {shape : Shape}
 
 /-- The first component of a tensor fold whose step computes it from the accumulator's first
 component alone is the fold of that component. -/
-theorem _root_.TorchLean.Tensor.Rep.foldl_fst {δ : Type} (step : α × δ → β → α × δ)
+theorem foldl_fst {δ : Type} (step : α × δ → β → α × δ)
     (first : α → β → α)
     (h : ∀ state value, (step state value).1 = first state.1 value) (initial : α × δ)
     (input : Tensor β shape) :
     (Tensor.foldl step initial input).1 =
       Tensor.foldl first initial.1 input :=
-  Tensor.Rep.foldl_rel input input step first (fun state value => state.1 = value)
+  Tensor.foldl_rel input input step first (fun state value => state.1 = value)
     initial initial.1 rfl fun _ _ _ previous => by rw [h, previous]
 
+end TorchLean.Tensor
+
+namespace TorchLean.Tensor
+variable {α β γ : Type} [Storage β] {shape : Shape}
+
 /-- A property of the accumulator that every step keeps holds of the result of a fold. -/
-theorem _root_.TorchLean.Tensor.foldl_induction {step : α → β → α} {initial : α}
+theorem foldl_induction {step : α → β → α} {initial : α}
     {input : Tensor β shape} (motive : α → Prop) (hinit : motive initial)
     (hstep : ∀ state value, motive state → motive (step state value)) :
     motive (Tensor.foldl step initial input) :=
-  Tensor.Rep.foldl_rel input input step step (fun state _ => motive state) initial initial
+  Tensor.foldl_rel input input step step (fun state _ => motive state) initial initial
     hinit fun _ state _ h => hstep state _ h
+
+end TorchLean.Tensor
+
+namespace TorchLean.Roundoff
+open FloatLib.Numerics
+variable {α β γ : Type} [Storage β] {shape : Shape}
 
 /-- `condition` holds at the accumulator and the element of every step of the fold of `step` over
 `input`, before that step. -/
@@ -93,7 +112,7 @@ theorem AllSteps.check_eq_true_iff {step : α → β → α} {condition : α →
     [∀ state value, Decidable (condition state value)]
     {initial : α} {input : Tensor β shape} :
     AllSteps.check step condition initial input = true ↔ AllSteps step condition initial input := by
-  have related := Tensor.Rep.foldl_rel input input
+  have related := Tensor.foldl_rel input input
     (fun state value => (step state.1 value, state.2 && decide (condition state.1 value)))
     (fun state value => (step state.1 value, state.2 ∧ condition state.1 value))
     (fun (checked : α × Bool) (specified : α × Prop) =>
@@ -119,7 +138,7 @@ theorem AllSteps.invariant {step : α → β → α} {condition : α → β → 
     (hstep : ∀ state value, condition state value → invariant state →
       invariant (step state value)) :
     invariant (Tensor.foldl step initial input) := by
-  have related := Tensor.Rep.foldl_rel input input step
+  have related := Tensor.foldl_rel input input step
     (fun state value => (step state.1 value, state.2 ∧ condition state.1 value))
     (fun state checked => state = checked.1 ∧ (checked.2 → invariant state))
     initial (initial, True) ⟨rfl, fun _ => hinit⟩ (by
@@ -137,14 +156,14 @@ theorem AllSteps.of_map (step : α → β → α) (condition : α → β → Pro
     (hcondition : ∀ state value, condition state value = condition' (interpret state) value)
     (hvalid : AllSteps step' condition' (interpret initial) input) :
     AllSteps step condition initial input := by
-  have mapped := Tensor.Rep.map_foldl input
+  have mapped := Tensor.map_foldl input
     (fun state value => (step state.1 value, state.2 ∧ condition state.1 value))
     (initial, True) id (fun state : α × Prop => (interpret state.1, state.2))
     (fun state value => (step' state.1 value, state.2 ∧ condition' state.1 value)) (by
       intro state value
       simp only [hstep, hcondition, id_eq])
   have conditions := congrArg Prod.snd mapped
-  simp only [Tensor.Rep.map_id] at conditions
+  simp only [Tensor.map_id] at conditions
   exact conditions.mpr hvalid
 
 /-- A condition that holds at every accumulator and element holds at every step. -/
@@ -152,7 +171,7 @@ theorem AllSteps.of_forall (step : α → β → α) (condition : α → β → 
     (initial : α) (input : Tensor β shape) (hcondition : ∀ state value, condition state value) :
     AllSteps step condition initial input := by
   unfold AllSteps
-  rw [Tensor.Rep.foldl_eq_fin_foldl, Fin.foldl_eq_foldl_finRange]
+  rw [Tensor.foldl_eq_fin_foldl, Fin.foldl_eq_foldl_finRange]
   apply List.foldlRecOn (motive := fun state : α × Prop => state.2)
   · trivial
   · intro state hstate index _
@@ -166,7 +185,7 @@ theorem AllSteps.map [Storage γ] (step : α → γ → α) (condition : α → 
       AllSteps (fun state value => step state (f value))
         (fun state value => condition state (f value)) initial input := by
   unfold AllSteps
-  rw [Tensor.Rep.foldl_map]
+  rw [Tensor.foldl_map]
 
 /-- The error budget that `List.foldStep` accumulates over `input`, in the fold's traversal
 order. -/
@@ -188,7 +207,7 @@ theorem foldError_map [Storage γ] (step : α → γ → α) (reference : ℝ �
         (fun state realValue budget value => error state realValue budget (f value))
         initial initialReference initialError input := by
   unfold foldError
-  rw [Tensor.Rep.foldl_map]
+  rw [Tensor.foldl_map]
   rfl
 
 /-- If the error step returns its incoming budget, `foldError` is the initial budget, at every
@@ -198,7 +217,7 @@ shape. -/
     foldError step reference (fun _ _ error _ => error)
       initial initialReference initialError input = initialError := by
   unfold foldError
-  rw [Tensor.Rep.foldl_eq_fin_foldl, Fin.foldl_eq_foldl_finRange]
+  rw [Tensor.foldl_eq_fin_foldl, Fin.foldl_eq_foldl_finRange]
   exact List.foldlRecOn (motive := fun state : α × ℝ × ℝ => state.2.2 = initialError)
     _ _ rfl (fun _ h _ _ => h)
 
@@ -222,12 +241,12 @@ theorem fold_error (observe : α → ℝ) (step : α → β → α) (reference :
   have bound := hvalid.invariant (invariant := fun state =>
     |observe state.1 - state.2.1| ≤ state.2.2) hinit
     (fun state value hcondition herror => hstep _ _ _ _ hcondition herror)
-  have actual := Tensor.Rep.map_foldl input (List.foldStep step reference error)
+  have actual := Tensor.map_foldl input (List.foldStep step reference error)
     (initial, initialReference, initialError) id Prod.fst step (fun _ _ => rfl)
-  have referenceValue := Tensor.Rep.map_foldl input (List.foldStep step reference error)
+  have referenceValue := Tensor.map_foldl input (List.foldStep step reference error)
     (initial, initialReference, initialError) id (fun state : α × ℝ × ℝ => state.2.1)
     reference (fun _ _ => rfl)
-  simp only [Tensor.Rep.map_id] at actual referenceValue
+  simp only [Tensor.map_id] at actual referenceValue
   rw [actual, referenceValue] at bound
   exact bound
 
@@ -275,14 +294,14 @@ theorem fold_mixedError (observe : α → ℝ) (step : α → β → α) (refere
   have bound := hvalid.invariant (invariant := fun state =>
     MixedError (observe state.1) state.2.1 state.2.2.1 state.2.2.2 ∧ invariant state.1 state.2.1)
     hinit (fun state value hcondition hstate => hstep _ _ _ _ _ hcondition hstate)
-  have actual := Tensor.Rep.map_foldl input
+  have actual := Tensor.map_foldl input
     (List.mixedFoldStep step reference relative absolute)
     (initial, initialReference, initialRelative, initialAbsolute) id Prod.fst step (fun _ _ => rfl)
-  have referenceValue := Tensor.Rep.map_foldl input
+  have referenceValue := Tensor.map_foldl input
     (List.mixedFoldStep step reference relative absolute)
     (initial, initialReference, initialRelative, initialAbsolute) id
     (fun state : α × ℝ × ℝ × ℝ => state.2.1) reference (fun _ _ => rfl)
-  simp only [Tensor.Rep.map_id] at actual referenceValue
+  simp only [Tensor.map_id] at actual referenceValue
   rw [actual, referenceValue] at bound
   exact bound
 
@@ -322,14 +341,14 @@ theorem fold_eq_of_single (observe : α → ℝ) (step : α → shape.Coord → 
       valid (step state index) ∧ observe (step state index) = value)
     (hrest : ∀ state coordinate, coordinate ≠ index → valid state ∧ observe state = value →
       valid (step state coordinate) ∧ observe (step state coordinate) = value) :
-    valid ((Tensor.Rep.coordinates shape).foldl step initial) ∧
-      observe ((Tensor.Rep.coordinates shape).foldl step initial) = value := by
-  have traversal : (Tensor.Rep.coordinates shape).foldl step initial =
+    valid ((Tensor.coordinates shape).foldl step initial) ∧
+      observe ((Tensor.coordinates shape).foldl step initial) = value := by
+  have traversal : (Tensor.coordinates shape).foldl step initial =
       (List.finRange (Shape.size shape)).foldl
         (fun state flat => step state (Shape.Coord.unlinearize flat)) initial := by
-    rw [Tensor.Rep.foldl_eq_fin_foldl, Fin.foldl_eq_foldl_finRange]
-    simp only [Tensor.Rep.coordinates, Tensor.Rep.ofFn,
-      Tensor.Rep.getFlat_ofFlatFn, id_eq]
+    rw [Tensor.foldl_eq_fin_foldl, Fin.foldl_eq_foldl_finRange]
+    simp only [Tensor.coordinates, Tensor.ofCoordFn,
+      Tensor.getFlat_ofFlatFn, id_eq]
   have hindexed (flat : Fin (Shape.size shape)) :
       Shape.Coord.unlinearize flat = index ↔
         flat = Shape.Coord.linearize index := by

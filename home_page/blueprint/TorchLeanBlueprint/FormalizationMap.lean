@@ -8,7 +8,8 @@ import TorchLeanBlueprint.FormalizationMap.Applications
 /-!
 # Formalization Map
 
-The chapter modules in this directory associate the main TorchLean definitions and theorems with
-stable Blueprint labels. The top-level guide includes them in dependency order and renders the
-interactive graph.
+The modules in this directory are the pages of the Formalization Map, the unnumbered appendix of
+the guide. Each page associates TorchLean definitions and theorems with stable Blueprint labels.
+`TorchLeanBlueprint.Guide` includes the pages in dependency order, followed by the dependency
+graph.
 -/

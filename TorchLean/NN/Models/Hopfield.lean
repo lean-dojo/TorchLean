@@ -25,7 +25,7 @@ and over `Float`. The theorems in `TorchLean/NN/Models/Hopfield/*` are stated ov
 
 Hopfield (1982) is the model here, written by hand with `±1` states where he uses `0` and `1`,
 and with the threshold term `Σ_i θ_i x_i` added to his energy [7]. He lets each unit update at
-random times. Here the caller fixes the order, through `seqStates` or the sweep `cycleUpdate`.
+random times. Here the caller fixes the order, through `trajectory` or the sweep `cycleUpdate`.
 Rule [1] covers inputs above and below the threshold and leaves equality open, which is the tie
 `updateAt` settles. Our `net` and `energy` also keep the diagonal terms that his sums over `j ≠ i`
 skip, and the theorems' zero-diagonal hypothesis removes them. With that, the one-step change
@@ -35,7 +35,7 @@ skip, and the theorems' zero-diagonal hypothesis removes them. With that, the on
 
 - Hopfield (1982),
   "Neural networks and physical systems with emergent collective computational abilities",
-  Proceedings of the National Academy of Sciences 79(8), 2554-2558, equations [1], [7] and [8]:
+  Proceedings of the National Academy of Sciences 79(8), 2554-2558, equations [1], [2], [7] and [8]:
   https://www.pnas.org/doi/10.1073/pnas.79.8.2554
 - Hopfield (1984), "Neurons with graded response have collective computational properties
   like those of two-state neurons", Proceedings of the National Academy of Sciences 81(10),
@@ -57,7 +57,7 @@ energy turns a unit on, and repeated cyclic sweeps reach a fixed point within `2
 
 The definitions correspond to those of “Formalized Hopfield Networks and Boltzmann Machines” (2025)
 as follows:
-- `updateAt` / `seqStates` formalize the asynchronous update dynamics,
+- `updateAt` / `trajectory` formalize the asynchronous update dynamics,
 - `energy` is the Lyapunov/energy functional used for convergence arguments,
 - theorems in `TorchLean.NN.Models.Hopfield.Energy` and
   `TorchLean.NN.Models.Hopfield.Convergence` capture the classic “energy decreases ⇒ convergence”
@@ -67,7 +67,11 @@ as follows:
 
 There is no `TorchLean.nn` model builder for Hopfield networks. The definitions are used by the
 structural proofs in `TorchLean/NN/Models/Hopfield/*` and the guide's rational-arithmetic
-examples.
+examples. `TorchLeanTest/Models/Hopfield.lean` runs them over `ℚ` and `Float`: `net`, `updateAt`,
+`energy`, the sweeps to a fixed point and a schedule against NumPy on every state of a five-unit
+network, the theorems' one-step energy change and progress measure at every state and unit, two
+networks without the hypotheses that cycle, and the recall of three patterns stored by `hebbian`
+in sixteen units. The states are Boolean, so there is no gradient, and there is no CUDA route.
 -/
 
 @[expose] public section
@@ -169,17 +173,37 @@ def energy {α : Type} [Add α] [Mul α] [Zero α] [One α] [Neg α] [Div α] {n
   let linear := (List.finRange n).foldl (fun acc i => acc + p.θ i * x i) 0
   (-(1 / (1 + 1 : α))) * quadratic + linear
 
-/-- State sequence of an asynchronous update schedule: `seqStates p useq s0 k` is the state after
+/-- State sequence of an asynchronous update schedule: `trajectory p useq s0 k` is the state after
 `k` updates from `s0`, where the update from step `k` to step `k + 1` acts on coordinate `useq k`.
 
-PyTorch analogy: typical NN libraries have no counterpart. The closest picture is a deterministic
-update schedule for coordinate descent.
+PyTorch analogy: typical NN libraries have no counterpart. The closest analogue is a
+deterministic update schedule for coordinate descent.
 -/
-def seqStates {α : Type} [Add α] [Mul α] [Zero α] [One α] [Neg α]
+def trajectory {α : Type} [Add α] [Mul α] [Zero α] [One α] [Neg α]
     [LE α] [DecidableRel ((· ≤ ·) : α → α → Prop)] {n : Nat}
     (p : Params α n) (useq : Nat → Fin n) (s0 : State n) : Nat → State n
   | 0 => s0
-  | k + 1 => updateAt (α := α) p (seqStates p useq s0 k) (useq k)
+  | k + 1 => updateAt (α := α) p (trajectory p useq s0 k) (useq k)
+
+/-- One full cyclic sweep, updating the units of `Fin n` one at a time in increasing order. -/
+def cycleUpdate {α : Type} [Add α] [Mul α] [Zero α] [One α] [Neg α]
+    [LE α] [DecidableRel ((· ≤ ·) : α → α → Prop)] {n : Nat}
+    (p : Params α n) (s : State n) : State n :=
+  (List.finRange n).foldl (fun s u => updateAt (α := α) p s u) s
+
+/-! ## Hebbian storage -/
+
+/-- The weights that store `patterns` by Hebb's rule, equation [2] of Hopfield (1982) in `±1`
+form: `W i j = Σ_μ ξ^μ_i ξ^μ_j` off the diagonal and `0` on it, the sum over the patterns added to
+zero in increasing `μ`, with zero thresholds. Over `ℝ` the weights are symmetric with zero
+diagonal (`hebbian_isSymm`, `hebbian_diag`), so the convergence theorems apply. -/
+def hebbian {α : Type} [Add α] [Mul α] [Zero α] [One α] [Neg α] {n m : Nat}
+    (patterns : Fin m → State n) : Params α n where
+  W i j :=
+    if i = j then 0
+    else (List.finRange m).foldl (fun acc μ =>
+      acc + actVec (α := α) (patterns μ) i * actVec (α := α) (patterns μ) j) 0
+  θ _ := 0
 
 end Hopfield
 end TorchLean

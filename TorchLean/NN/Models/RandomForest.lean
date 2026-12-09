@@ -7,13 +7,16 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Random.Permutation
-public import TorchLean.NN.Models.GradientBoostedTrees
+public import TorchLean.NN.Models.DecisionTree
 
 /-!
 # Random Forest
 
-Forests aggregate tree predictions by majority vote for classification or by an arithmetic mean
-for regression. `Regressor.fit` and `Classifier.fit` fit typed CART trees to tensors.
+A `RandomForest α β` holds the CART trees of `TorchLean/NN/Models/DecisionTree.lean` with
+thresholds in `α` and leaves in `β`. `RandomForest.fit` fits them to tensors under a
+`DecisionTree.Criterion`, `squaredError` for regression or `gini` for classification, and the
+forest aggregates the tree predictions by an arithmetic mean (`mean`, regression) or by majority
+vote (`vote`, classification).
 
 Training draws a bootstrap sample of rows for each tree, with replacement. An explicit seed
 makes those draws reproducible: tree `t` samples its rows under the key
@@ -21,7 +24,7 @@ makes those draws reproducible: tree `t` samples its rows under the key
 `TorchLean.Random.keyOf seed (2 * t + 1)`, selects candidate features without replacement at each
 split when `maxFeatures` is smaller than the input width. The default considers every feature.
 
-We wrote both forests by hand from Breiman (2001). The vote is his Definition 1.1, where each tree
+We wrote the forest by hand from Breiman (2001). The vote is his Definition 1.1, where each tree
 casts a unit vote, and the regression mean is his average over the trees. scikit-learn's
 `RandomForestClassifier` averages the trees' class probabilities. Two trees that say class 0 with
 leaf probability 0.6 and one that says class 1 with probability 1 give class 0 here and class 1
@@ -30,6 +33,9 @@ with the default budget of every feature our forest is bagging. He grows unprune
 maximum size. Ours stop at `maxDepth`, or earlier when no split lowers the impurity.
 
 These are standalone reference models, with no API builder and no model-correctness theorem.
+`TorchLeanTest.Models.Trees` checks the bootstrap samples and feature draws against a Python copy
+of `TorchLean.Random`, the trees against scikit-learn's trees on the same samples, and the mean and
+the unit vote with its tie rule.
 
 References:
 
@@ -41,8 +47,15 @@ References:
 
 public section
 
+namespace TorchLean
 
-namespace TorchLean.RandomForest
+/-- A random forest of `nTrees` trees with thresholds in `α` and leaves in `β`: regression trees
+(`β = α`) averaged by `mean`, or classifier trees combined by `vote`. -/
+structure RandomForest (α β : Type) (nTrees maxDepth nFeatures : Nat) where
+  /-- The trees in the ensemble, stored as a fixed-length tensor. -/
+  trees : Tensor (DecisionTree α β nFeatures maxDepth) [nTrees]
+
+namespace RandomForest
 
 variable {α : Type} [Storage α] [Context α]
 
@@ -74,15 +87,10 @@ def sampleFeatures (seed treeIndex nodeIndex nFeatures maxFeatures : Nat) :
   let key := Random.keyOf treeKey.toNat nodeIndex
   (Random.permutation key nFeatures maxFeatures).qsort (fun a b => a.val < b.val)
 
-/-- A regression random forest: an ensemble of regression trees averaged at inference time. -/
-structure Regressor (α : Type) (nTrees maxDepth nFeatures : Nat) where
-  /-- The regression trees in the ensemble, stored as a fixed-length tensor. -/
-  trees : Tensor (DecisionTree α nFeatures maxDepth) [nTrees]
-
-/-- Forward pass: the mean of the tree predictions, as in scikit-learn's
-`RandomForestRegressor.predict`. An empty forest predicts `0`. -/
-def Regressor.forward {nTrees maxDepth nFeatures : Nat}
-  (model : Regressor α nTrees maxDepth nFeatures)
+/-- The mean of the tree predictions, as in scikit-learn's `RandomForestRegressor.predict`. An
+empty forest predicts `0`. -/
+def mean {nTrees maxDepth nFeatures : Nat}
+  (model : RandomForest α α nTrees maxDepth nFeatures)
   (x : Tensor α [nFeatures]) : Tensor α .scalar :=
   if _h0 : nTrees = 0 then
     Tensor.scalar 0
@@ -94,60 +102,17 @@ def Regressor.forward {nTrees maxDepth nFeatures : Nat}
           nFeatures) t x
         go (i + 1) (acc + yi)
       else
-        Context.divNat acc nTrees
+        Algebraic.divNat acc nTrees
     Tensor.scalar (go 0 0)
-
-/--
-Fit a regression forest with seeded row sampling and greedy CART splits.
-
-Each tree receives `batch` paired row/target draws with replacement. At each node, the search
-covers the observed thresholds of at most `maxFeatures` sampled features and splits only when the
-SSE decreases. Ties keep the lower feature index, then the first observed threshold in bootstrap
-row order.
-
-The default seed is `0`, and the default feature budget is the full input width. A smaller budget
-samples a fresh subset at every node, and a budget of `0` gives leaf-only trees. Repeating a call
-with the same data, seed and scalar backend reproduces its forest.
--/
-def Regressor.fit {batch nTrees maxDepth nFeatures : Nat}
-  (x : Tensor α [batch, nFeatures])
-  (y : Tensor α [batch])
-  (hBatch : batch ≠ 0) (seed : Nat := 0) (maxFeatures : Nat := nFeatures) :
-  Regressor α nTrees maxDepth nFeatures :=
-  let trees : Tensor (DecisionTree α nFeatures maxDepth) [nTrees] :=
-    Tensor.ofFn fun k =>
-      let examples : Array (DecisionTree.RegressionExample (α := α) nFeatures) :=
-        (bootstrapIndices seed k.val hBatch).map fun i => { x := x.unstack i, y := y.getScalar i }
-      let root :=
-        if nFeatures ≤ maxFeatures then
-          DecisionTree.fitRegressionNode maxDepth examples
-        else
-          DecisionTree.fitRegressionNode maxDepth examples
-            (sampleFeatures seed k.val · nFeatures maxFeatures)
-      { root := root }
-  { trees := trees }
-
-/-!
-### Classification forest (Gini)
-
-The classification forest mirrors the regression forest with the classifier-tree type of
-`TorchLean/NN/Models/GradientBoostedTrees.lean`, whose leaves can hold arbitrary labels of type
-`β`.
--/
-
-/-- A classification random forest: an ensemble of classifier trees (majority vote). -/
-structure Classifier (α β : Type) (nTrees maxDepth nFeatures : Nat) where
-  /-- The classifier trees in the ensemble, stored as a fixed-length tensor. -/
-  trees : Tensor (DecisionTree.Classifier α β nFeatures maxDepth) [nTrees]
 
 /-- Predict by majority vote across trees, keeping the first tied label in tree order.
 
 An empty forest returns `default`.
 -/
-def Classifier.predict {β : Type} [Storage β]
+def vote {β : Type} [Storage β]
   [DecidableEq β] [Inhabited β]
   {nTrees maxDepth nFeatures : Nat}
-  (model : Classifier α β nTrees maxDepth nFeatures)
+  (model : RandomForest α β nTrees maxDepth nFeatures)
   (x : Tensor α [nFeatures]) : β :=
   if _h0 : nTrees = 0 then
     default
@@ -155,33 +120,42 @@ def Classifier.predict {β : Type} [Storage β]
     let preds : Tensor β [nTrees] :=
       Tensor.ofFn (fun i =>
         let t := model.trees.getScalar i
-        DecisionTree.Classifier.forward (α := α) (β := β)
+        DecisionTree.forward (α := α) (β := β)
           (maxDepth := maxDepth) (nFeatures := nFeatures) t x)
-    DecisionTree.Classifier.majorityLabel (Array.ofFn preds.getScalar)
+    DecisionTree.majorityLabel (Array.ofFn preds.getScalar)
 
-/-- Fit a classification forest with seeded bootstrap samples and Gini-based CART trees.
+/--
+Fit a forest with seeded row sampling and greedy CART trees under `criterion`.
 
-Sampling, defaults and feature/threshold tie-breaking follow `Regressor.fit`. Leaf
-votes keep the first tied label in the node's bootstrap row order.
+Each tree receives `batch` paired row/target draws with replacement. At each node, the search
+covers the observed thresholds of at most `maxFeatures` sampled features and splits only when the
+impurity decreases. Ties keep the lower feature index, then the first observed threshold in
+bootstrap row order, and a `gini` leaf votes for the first tied label in the node's bootstrap row
+order.
+
+The default seed is `0`, and the default feature budget is the full input width. A smaller budget
+samples a fresh subset at every node, and a budget of `0` gives leaf-only trees. Repeating a call
+with the same data, seed and scalar backend reproduces its forest.
 -/
-def Classifier.fit {β : Type}
-  [Storage β] [DecidableEq β] [Inhabited β]
-  {batch nTrees maxDepth nFeatures : Nat}
+def fit {β : Type} [Storage β] {batch nTrees maxDepth nFeatures : Nat}
+  (criterion : DecisionTree.Criterion α β)
   (x : Tensor α [batch, nFeatures])
   (y : Tensor β [batch])
   (hBatch : batch ≠ 0) (seed : Nat := 0) (maxFeatures : Nat := nFeatures) :
-  Classifier α β nTrees maxDepth nFeatures :=
-  let trees : Tensor (DecisionTree.Classifier α β nFeatures maxDepth) [nTrees] :=
+  RandomForest α β nTrees maxDepth nFeatures :=
+  let trees : Tensor (DecisionTree α β nFeatures maxDepth) [nTrees] :=
     Tensor.ofFn fun k =>
-      let examples : Array (DecisionTree.Classifier.Example (α := α) nFeatures β) :=
+      let examples : Array (DecisionTree.Example α β nFeatures) :=
         (bootstrapIndices seed k.val hBatch).map fun i => { x := x.unstack i, y := y.getScalar i }
       let root :=
         if nFeatures ≤ maxFeatures then
-          DecisionTree.Classifier.fitNode maxDepth examples
+          DecisionTree.fitNode criterion maxDepth examples
         else
-          DecisionTree.Classifier.fitNode maxDepth examples
+          DecisionTree.fitNode criterion maxDepth examples
             (sampleFeatures seed k.val · nFeatures maxFeatures)
       { root := root }
   { trees := trees }
 
-end TorchLean.RandomForest
+end RandomForest
+
+end TorchLean

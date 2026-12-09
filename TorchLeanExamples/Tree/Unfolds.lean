@@ -23,9 +23,11 @@ has, so the lists of children of one level have many lengths.
 
 @[expose] public section
 
-namespace TorchLean.Examples.Tree
+namespace TorchLeanExamples.Tree.Unfolds
+open TorchLean
+open TorchLeanExamples.Tree.Types
 
-open Kernel Sig.Inductive
+open Kernel Tree.Sig.Inductive
 
 variable {α : Type}
 
@@ -48,64 +50,68 @@ end BTree
 namespace OfRange
 
 /-- The first entry `lo` of the range of a row. -/
-def lo : Expr α (Row 2 0) .index :=
-  .var (Row.indexVar 0)
+def lo : Expr α (Tree.rowScope 2 0) .index :=
+  .var (Tree.rowScope.indexVar 0)
 
 /-- The end `hi` of the range of a row. -/
-def hi : Expr α (Row 2 0) .index :=
-  .var (Row.indexVar 1)
+def hi : Expr α (Tree.rowScope 2 0) .index :=
+  .var (Tree.rowScope.indexVar 1)
 
 /-- The middle entry of the range of a row. -/
-def mid : Expr α (Row 2 0) .index :=
+def mid : Expr α (Tree.rowScope 2 0) .index :=
   .indexBinary .add lo (.indexBinary .div (.indexBinary .sub hi lo) (.index 2))
 
 /-- Whether the range of a row is empty. -/
-def empty : Expr α (Row 2 0) .predicate :=
+def empty : Expr α (Tree.rowScope 2 0) .predicate :=
   .indexCompare .le hi lo
 
 /-- Whether a call is the first call of its row. -/
-def isFirst : Expr α (Row 2 0) .predicate :=
+def isFirst : Expr α (Tree.rowScope 2 0) .predicate :=
   .indexCompare .eq (.var .zero) (.index 0)
 
 /-- An empty range makes no calls, and a longer range makes one call for each half. -/
-def calls : Expr α (Slots 2 0) .index :=
-  .cond (.indexCompare .le (.var (Slots.indexVar 1)) (.var (Slots.indexVar 0))) (.index 0)
+def calls : Expr α (Tree.slotScope 2 0) .index :=
+  .cond (.indexCompare .le (.var (Tree.slotScope.indexVar 1)) (.var (Tree.slotScope.indexVar 0)))
+      (.index 0)
     (.index 2)
 
 /-- The range of a call: the entries before the middle one for the first call, and the entries
 after it for the second. -/
-def argIndex (i : Fin 2) : Expr α (Row 2 0) .index :=
+def argIndex (i : Fin 2) : Expr α (Tree.rowScope 2 0) .index :=
   if i = 0 then .cond isFirst lo (.indexBinary .add mid (.index 1)) else .cond isFirst mid hi
 
 /-- The constructor number of the node of a row: `0` for a leaf and `1` for a node. -/
-def tag : Expr α (Row 2 0) .index :=
+def tag : Expr α (Tree.rowScope 2 0) .index :=
   .cond empty (.index 0) (.index 1)
 
 /-- Index column `i` of the node of a row: the row of child `i` from the first child, or `0` for a
 leaf. -/
-def child (i : Fin 2) : Expr α (Row 2 0) .index :=
+def nodeIndex (i : Fin 2) : Expr α (Tree.rowScope 2 0) .index :=
   .cond empty (.index 0) (.indexBinary .add (.var .zero) (.index i.val.toUInt64))
 
 /-- The scalar column of the node of a row: the middle entry, or `default` for a leaf. -/
-def node [Inhabited α] : Expr α (Row 2 0) .scalar :=
+def nodeScalar [Inhabited α] : Expr α (Tree.rowScope 2 0) .scalar :=
   .cond empty (.scalar default) (.load 0 mid)
 
 /-- The reference: `BTree.ofRange` over the range of the seed. -/
 def reference :
-    Reader α → Env α (Slots 2 0) → Except Error (Σ _ : Fin BTree.sig.sorts, BTree α) :=
-  fun read env => (BTree.ofRange read (env.get (Slots.indexVar 0)).toNat
-    (env.get (Slots.indexVar 1)).toNat).map (⟨0, ·⟩)
+    Reader α → Env α (Tree.slotScope 2 0) → Except Error (Σ _ : Fin BTree.sig.sorts, BTree α) :=
+  fun read env => (BTree.ofRange read (env.get (Tree.slotScope.indexVar 0)).toNat
+    (env.get (Tree.slotScope.indexVar 1)).toNat).map (⟨0, ·⟩)
 
 /-- The certificate of the unfold of `BTree.ofRange`. -/
 theorem correct [Inhabited α] (A : Arithmetic α) :
-    Unfold.Correct BTree.sig (fun _ => BTree α) A reference calls argIndex Fin.elim0 tag child
-      (fun _ => node) := by
+    Tree.Unfold.Correct BTree.sig (fun _ => BTree α) A reference calls argIndex
+    Fin.elim0 tag nodeIndex
+      (fun _ => nodeScalar) := by
   intro read index value first ys hcalls hfirst hargs tag' index'' value'' htag hindex hscalar
   have hsize : UInt64.size = 2 ^ 64 := rfl
-  simp only [calls, Expr.eval, Slots.get_env_indexVar, Fin.val_zero, Fin.val_one, Compare.index,
+  simp only [calls, Expr.eval, Tree.slotScope.get_env_indexVar, Fin.val_zero,
+      Fin.val_one, Compare.isTrueForIndices,
     Bind.bind, Except.bind, Pure.pure, Except.pure] at hcalls
-  simp only [tag, empty, hi, lo, Expr.eval, Row.get_env_indexVar, Fin.val_zero, Fin.val_one,
-    Compare.index, Bind.bind, Except.bind, Pure.pure, Except.pure] at htag
+  simp only [tag, empty, hi, lo, Expr.eval, Tree.rowScope.get_env_indexVar,
+      Fin.val_zero, Fin.val_one,
+    Compare.isTrueForIndices, Bind.bind, Except.bind, Pure.pure, Except.pure] at htag
   have hb := (index 1).toNat_lt
   -- An empty range is a leaf with no children.
   by_cases hle : index 1 ≤ index 0
@@ -118,21 +124,23 @@ theorem correct [Inhabited α] (A : Arithmetic α) :
       omega
     obtain rfl := List.eq_nil_of_length_eq_zero hlen
     refine ⟨⟨0, .leaf⟩, ?_, rfl, ?_, fun i => ?_, fun i => ?_⟩
-    · simp only [reference, Slots.get_env_indexVar, Fin.val_zero, Fin.val_one]
+    · simp only [reference, Tree.slotScope.get_env_indexVar, Fin.val_zero, Fin.val_one]
       rw [BTree.ofRange, ite_eq_left hle']
       rfl
     · rw [← htag]
       rfl
     · have h := hindex i
-      simp only [child, empty, hi, lo, Expr.eval, Row.get_env_indexVar, Fin.val_zero, Fin.val_one,
-        Compare.index, Bind.bind, Except.bind, Pure.pure, Except.pure, hle, decide_true,
+      simp only [nodeIndex, empty, hi, lo, Expr.eval, Tree.rowScope.get_env_indexVar,
+          Fin.val_zero, Fin.val_one,
+        Compare.isTrueForIndices, Bind.bind, Except.bind, Pure.pure, Except.pure, hle, decide_true,
         Bool.cond_true, Except.ok.injEq] at h
       rw [← h]
       show (0 : UInt64) = (#[] : Array UInt64).getD i 0
       simp
     · have h := hscalar i
-      simp only [node, empty, hi, lo, Expr.eval, Row.get_env_indexVar, Fin.val_zero, Fin.val_one,
-        Compare.index, Bind.bind, Except.bind, Pure.pure, Except.pure, hle, decide_true,
+      simp only [nodeScalar, empty, hi, lo, Expr.eval, Tree.rowScope.get_env_indexVar,
+          Fin.val_zero, Fin.val_one,
+        Compare.isTrueForIndices, Bind.bind, Except.bind, Pure.pure, Except.pure, hle, decide_true,
         Bool.cond_true, Except.ok.injEq] at h
       rw [← h]
       show (default : α) = ([] : List α).getD i default
@@ -168,20 +176,24 @@ theorem correct [Inhabited α] (A : Arithmetic α) :
     have b0 := hi0 1
     have a1 := hi1 0
     have b1 := hi1 1
-    simp only [argIndex, isFirst, mid, lo, hi, Expr.eval, Row.get_env_zero, Row.get_env_indexVar,
-      Fin.val_zero, Fin.val_one, Compare.index, Bind.bind, Except.bind, Pure.pure, Except.pure,
+    simp only [argIndex, isFirst, mid, lo, hi, Expr.eval, Tree.rowScope.get_env_zero,
+        Tree.rowScope.get_env_indexVar,
+      Fin.val_zero, Fin.val_one, Compare.isTrueForIndices, Bind.bind, Except.bind,
+          Pure.pure, Except.pure,
       IndexOp.eval, Fin.isValue, one_ne_zero, ↓reduceIte] at a0 b0 a1 b1
     have h10 : ((1 : UInt64) == 0) = false := by decide
     simp only [Nat.toUInt64_eq, UInt64.reduceOfNat, beq_self_eq_true, Bool.cond_true,
       Except.ok.injEq] at a0 b0
     simp only [Nat.toUInt64_eq, UInt64.reduceOfNat, h10, Bool.cond_false, Except.ok.injEq] at a1 b1
-    simp only [reference, Slots.get_env_indexVar, Fin.val_zero, Fin.val_one,
+    simp only [reference, Tree.slotScope.get_env_indexVar, Fin.val_zero, Fin.val_one,
       List.getElem_cons_zero, List.getElem_cons_succ] at e0 e1
     rw [← a0, ← b0, hmid] at e0
     rw [← a1, ← b1, hmid1] at e1
     have hv := hscalar ⟨0, by decide⟩
-    simp only [node, empty, mid, hi, lo, Expr.eval, Row.get_env_indexVar, Fin.val_zero,
-      Fin.val_one, Compare.index, Bind.bind, Except.bind, Pure.pure, Except.pure, IndexOp.eval,
+    simp only [nodeScalar, empty, mid, hi, lo, Expr.eval,
+        Tree.rowScope.get_env_indexVar, Fin.val_zero,
+      Fin.val_one, Compare.isTrueForIndices, Bind.bind, Except.bind, Pure.pure,
+          Except.pure, IndexOp.eval,
       hle, decide_false, Bool.cond_false] at hv
     have hmid' : ((index 0).toNat + ((index 1).toNat - (index 0).toNat) / 2).toUInt64 =
         index 0 + (index 1 - index 0) / 2 := by
@@ -203,7 +215,7 @@ theorem correct [Inhabited α] (A : Arithmetic α) :
     simp only [Except.map, Except.ok.injEq] at e0 e1
     subst e0 e1
     refine ⟨⟨0, .node l (value'' ⟨0, by decide⟩) r⟩, ?_, rfl, ?_, ?_, ?_⟩
-    · simp only [reference, Slots.get_env_indexVar, Fin.val_zero, Fin.val_one]
+    · simp only [reference, Tree.slotScope.get_env_indexVar, Fin.val_zero, Fin.val_one]
       rw [BTree.ofRange, ite_eq_right (by omega)]
       simp only [hl, hr, hmid', hv, Bind.bind, Except.bind, Pure.pure, Except.pure]
       rfl
@@ -211,8 +223,10 @@ theorem correct [Inhabited α] (A : Arithmetic α) :
       rfl
     · rintro ⟨i, hi2⟩
       have h := hindex ⟨i, hi2⟩
-      simp only [child, empty, hi, lo, Expr.eval, Row.get_env_zero, Row.get_env_indexVar,
-        Fin.val_zero, Fin.val_one, Compare.index, Bind.bind, Except.bind, Pure.pure, Except.pure,
+      simp only [nodeIndex, empty, hi, lo, Expr.eval, Tree.rowScope.get_env_zero,
+          Tree.rowScope.get_env_indexVar,
+        Fin.val_zero, Fin.val_one, Compare.isTrueForIndices, Bind.bind, Except.bind,
+            Pure.pure, Except.pure,
         IndexOp.eval, hle, decide_false, Bool.cond_false, Except.ok.injEq] at h
       rw [← h]
       show _ = (#[first.toUInt64] ++ (#[(first + 1).toUInt64] ++ #[])).getD i 0
@@ -232,18 +246,16 @@ end OfRange
 
 /-- The unfold of the balanced binary trees of ranges of input `0`, in the device arithmetic of
 `α`: a seed holds the first entry and the end of its range in its index slots. -/
-def ofRangeUnfold [Scalar α] [Inhabited α] : Unfold BTree.sig α (fun _ => BTree α) 2 0 where
-  scalar := inferInstance
+def ofRangeUnfold [Scalar α] [Inhabited α] : Tree.Unfold BTree.sig α (fun _ => BTree α) 2 0 where
   arithmetic := Scalar.arithmetic
   inputs := 1
   calls := OfRange.calls
   argIndex := OfRange.argIndex
   argValue := Fin.elim0
-  native := rfl
   reference := OfRange.reference
   tag := OfRange.tag
-  nodeIndex := OfRange.child
-  nodeScalar _ := OfRange.node
+  nodeIndex := OfRange.nodeIndex
+  nodeScalar _ := OfRange.nodeScalar
   correct := OfRange.correct Scalar.arithmetic
 
 namespace Rose
@@ -263,39 +275,42 @@ end Rose
 namespace Binomial
 
 /-- The order of call `j` of a row of order `k`: `k - 1 - j`. -/
-def argIndex : Expr α (Row 1 1) .index :=
-  .indexBinary .sub (.indexBinary .sub (.var (Row.indexVar 0)) (.index 1)) (.var .zero)
+def argIndex : Expr α (Tree.rowScope 1 1) .index :=
+  .indexBinary .sub (.indexBinary .sub (.var (Tree.rowScope.indexVar 0)) (.index 1)) (.var .zero)
 
 /-- The scalar of every call of a row: the scalar of the row times `c`. -/
-def argValue (c : α) : Expr α (Row 1 1) .scalar :=
-  .binary .mul (.var (Row.scalarVar 0)) (.scalar c)
+def argValue (c : α) : Expr α (Tree.rowScope 1 1) .scalar :=
+  .binary .mul (.var (Tree.rowScope.scalarVar 0)) (.scalar c)
 
 /-- Index column `i` of the node of a row: the position of its first child, and then its number
 of children, which is its order. -/
-def slot (i : Fin 2) : Expr α (Row 1 1) .index :=
-  if i.val = 0 then .var .zero else .var (Row.indexVar 0)
+def nodeIndex (i : Fin 2) : Expr α (Tree.rowScope 1 1) .index :=
+  if i.val = 0 then .var .zero else .var (Tree.rowScope.indexVar 0)
 
 /-- The reference: `Rose.binomial` at the order and the scalar of the seed. -/
 def reference (A : Arithmetic α) (c : α) :
-    Reader α → Env α (Slots 1 1) → Except Error (Σ _ : Fin Rose.sig.sorts, Rose α) :=
-  fun _ env => .ok ⟨0, Rose.binomial A c (env.get (Slots.indexVar 0)).toNat
-    (env.get (Slots.scalarVar 0))⟩
+    Reader α → Env α (Tree.slotScope 1 1) → Except Error (Σ _ : Fin Rose.sig.sorts, Rose α) :=
+  fun _ env => .ok ⟨0, Rose.binomial A c (env.get (Tree.slotScope.indexVar 0)).toNat
+    (env.get (Tree.slotScope.scalarVar 0))⟩
 
 /-- The certificate of the unfold of `Rose.binomial`. -/
 theorem correct [Inhabited α] (A : Arithmetic α) (c : α) :
-    Unfold.Correct Rose.sig (fun _ => Rose α) A (reference A c) (.var (Slots.indexVar 0))
-      (fun _ => argIndex) (fun _ => argValue c) (.index 0) slot
-      (fun _ => .var (Row.scalarVar 0)) := by
+    Tree.Unfold.Correct Rose.sig (fun _ => Rose α) A (reference A c)
+    (.var (Tree.slotScope.indexVar 0))
+      (fun _ => argIndex) (fun _ => argValue c) (.index 0) nodeIndex
+      (fun _ => .var (Tree.rowScope.scalarVar 0)) := by
   intro read index value first ys hcalls hfirst hargs tag' index'' value'' htag hindex hscalar
   have hsize : UInt64.size = 2 ^ 64 := rfl
-  simp only [Expr.eval, Slots.get_env_indexVar, Fin.val_zero, Except.ok.injEq] at hcalls htag
+  simp only [Expr.eval, Tree.slotScope.get_env_indexVar, Fin.val_zero,
+      Except.ok.injEq] at hcalls htag
   have hn : (index 0).toNat = ys.length := by
     rw [hcalls, Nat.toUInt64_eq, UInt64.toNat_ofNat']
     omega
   have h0 := hindex ⟨0, by decide⟩
   have h1 := hindex ⟨1, by decide⟩
   have hv := hscalar ⟨0, by decide⟩
-  simp only [slot, Expr.eval, Row.get_env_zero, Row.get_env_indexVar, Row.get_env_scalarVar,
+  simp only [nodeIndex, Expr.eval, Tree.rowScope.get_env_zero, Tree.rowScope.get_env_indexVar,
+      Tree.rowScope.get_env_scalarVar,
     Fin.val_zero, Except.ok.injEq, ↓reduceIte, Nat.one_ne_zero] at h0 h1 hv
   have hbin : Rose.binomial A c (index 0).toNat (value 0) = .node (value 0)
       (List.ofFn fun j : Fin (index 0).toNat =>
@@ -310,10 +325,12 @@ theorem correct [Inhabited α] (A : Arithmetic α) (c : α) :
     obtain ⟨i', v', hi', hv', e'⟩ := hargs j hj'
     have a := hi' 0
     have b := hv' 0
-    simp only [argIndex, argValue, Expr.eval, Row.get_env_zero, Row.get_env_indexVar,
-      Row.get_env_scalarVar, Fin.val_zero, Bind.bind, Except.bind, Pure.pure, Except.pure,
+    simp only [argIndex, argValue, Expr.eval, Tree.rowScope.get_env_zero,
+        Tree.rowScope.get_env_indexVar,
+      Tree.rowScope.get_env_scalarVar, Fin.val_zero, Bind.bind, Except.bind, Pure.pure, Except.pure,
       IndexOp.eval, Except.ok.injEq] at a b
-    simp only [reference, Slots.get_env_indexVar, Slots.get_env_scalarVar, Fin.val_zero,
+    simp only [reference, Tree.slotScope.get_env_indexVar,
+        Tree.slotScope.get_env_scalarVar, Fin.val_zero,
       Except.ok.injEq] at e'
     have hj2 : (index 0 - 1 - j.toUInt64).toNat = (index 0).toNat - 1 - j := by
       have := (index 0).toNat_lt
@@ -346,18 +363,17 @@ end Binomial
 /-- The unfold of binomial trees in the device arithmetic of `α`, with the scalars of the children
 of a node the scalar of the node times `c`: a seed holds the order of its tree in its index slot
 and the scalar of the root in its scalar slot. -/
-def binomialUnfold [Scalar α] [Inhabited α] (c : α) : Unfold Rose.sig α (fun _ => Rose α) 1 1 where
-  scalar := inferInstance
+def binomialUnfold [Scalar α] [Inhabited α] (c : α) :
+    Tree.Unfold Rose.sig α (fun _ => Rose α) 1 1 where
   arithmetic := Scalar.arithmetic
   inputs := 0
-  calls := .var (Slots.indexVar 0)
+  calls := .var (Tree.slotScope.indexVar 0)
   argIndex _ := Binomial.argIndex
   argValue _ := Binomial.argValue c
-  native := rfl
   reference := Binomial.reference Scalar.arithmetic c
   tag := .index 0
-  nodeIndex := Binomial.slot
-  nodeScalar _ := .var (Row.scalarVar 0)
+  nodeIndex := Binomial.nodeIndex
+  nodeScalar _ := .var (Tree.rowScope.scalarVar 0)
   correct := Binomial.correct Scalar.arithmetic c
 
-end TorchLean.Examples.Tree
+end TorchLeanExamples.Tree.Unfolds

@@ -46,11 +46,11 @@ def capsuleNames (p : KernelPlan) : Array String :=
 
 end KernelPlan
 
-/-- The name of the first capsule in `capsules` whose identity (`KernelCapsule.sameIdentity`)
+/-- The name of the first capsule in `capsules` whose identity (`KernelCapsule.isSameIdentity`)
 occurs more than once, if there is one. -/
-def firstDuplicateCapsuleIdentity? (capsules : Array KernelCapsule) : Option String :=
+def KernelCapsule.firstDuplicate? (capsules : Array KernelCapsule) : Option String :=
   capsules.findSome? fun capsule =>
-    if 1 < capsules.countP capsule.sameIdentity then
+    if 1 < capsules.countP capsule.isSameIdentity then
       some capsule.name
     else
       none
@@ -60,7 +60,7 @@ admissible. Two offered capsules with the same name, operator, provider and devi
 since their order would decide the choice. -/
 def planOp (policy : KernelPolicy) (impls : Array Implementation) {ins outs : List Port}
     (op : Op ins outs) : Except String PlannedKernel := do
-  if let some name := firstDuplicateCapsuleIdentity? (Implementation.candidates impls op) then
+  if let some name := KernelCapsule.firstDuplicate? (Implementation.candidates impls op) then
     throw s!"duplicate backend capsule identity `{name}`"
   match chooseCapsuleFor? policy op impls with
   | some capsule => pure { op := Op.encode ⟨ins, outs, op⟩, capsule }
@@ -75,20 +75,10 @@ def planOps (policy : KernelPolicy) (impls : Array Implementation)
   let kernels ← ops.mapM fun e => planOp policy impls e.2.2
   pure { kernels }
 
-/-- Choose backend capsules after filtering the implementations by build availability. -/
-def planOpsAvailable (policy : KernelPolicy) (availability : Availability)
-    (impls : Array Implementation) (ops : Array (Σ ins outs, Op ins outs)) :
-    Except String KernelPlan :=
-  planOps policy (availability.filter impls) ops
-
-/-- Backend choice for one graph node: its id, its operator's wire record and the capsule. -/
-structure PlannedNodeKernel where
+/-- Backend choice for one graph node: the planned kernel of its operator and the node's id. -/
+structure PlannedNodeKernel extends PlannedKernel where
   /-- Id of the source IR node. -/
   nodeId : Nat
-  /-- Wire record of the node's operator. -/
-  op : Op.Wire
-  /-- The selected capsule. -/
-  capsule : KernelCapsule
   deriving Repr
 
 /-- The kernels selected for a graph, each with the id of its source IR node. -/

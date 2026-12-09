@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Autodiff
+public import TorchLean.NN.Autograd.Program
 public import TorchLean.NN.Init
 
 /-!
@@ -14,15 +14,19 @@ public import TorchLean.NN.Init
 
 `TorchLean.nn.Layer` is the `torch.nn`-style builder layer for shape-typed models, and
 `TorchLean.nn.Mode` is its execution mode. A layer packages model-state shapes and initial values
-with an execution-polymorphic forward program, so example code does not have to spell
-`paramShapes := [...]` / `inputShapes := [...]` everywhere.
+with an execution-polymorphic forward program, so model code does not list parameter and input
+shapes by hand.
 
 ## Main definitions
 
 - `TorchLean.nn.Mode` selects training or inference behavior.
-- `Layer σ τ` packages a shape-typed layer with its state (parameters and buffers) and a
-  polymorphic `forward` program.
-- `unbiasedRunningVariance` and `updateRunning` update batch normalization's running buffers
+- `StateSpec` is the state every layer and model owns: its label, state shapes, initialization plan,
+  roles and configuration check.
+- `BufferEffect` describes how a layer's training forward pass changes its buffers: not at all, by
+  an update after the forward pass, or through the updates of nested layers during it.
+- `Layer σ τ` packages a shape-typed layer with its state (parameters and buffers), its buffer
+  effect and a polymorphic `forward` program.
+- `unbiasedVariance` and `updateRunning` update batch normalization's running buffers
   from its batch statistics.
 
 Sequential models (`TorchLean.nn.Sequential`) and their scalar objectives (`TorchLean.nn.Objective`)
@@ -34,10 +38,11 @@ are in `TorchLean.NN.Sequential`.
   whose forward pass is a typed TorchLean program.
 - `Mode` plays the role of `module.train()` and `module.eval()`: dropout and batch-normalization
   layers branch on it.
-- `updateBuffers` updates buffers that take no gradient, such as BatchNorm's running statistics.
+- `BufferEffect.afterForward` updates buffers, such as BatchNorm's running statistics, in a
+  training forward.
 
-The surface covers what TorchLean's executable model constructors and training helpers need and
-leaves out most of the `torch.nn` API.
+The API covers what TorchLean's executable model constructors and training helpers need and leaves
+out most of `torch.nn`.
 
 ## References
 
@@ -78,63 +83,154 @@ open Ops
 /-! ## Layer definitions -/
 
 /--
-A shape-typed layer definition: its model state and an execution-polymorphic forward program.
-
-`Layer σ τ` is the core building block used by `nn.Sequential`. It stores:
-- the shapes of parameters and persistent buffers,
-- initial values for that state, as `Float` tensors for reproducible initialization,
-- per-parameter `requiresGrad` flags, and
-- a `forward` program that is polymorphic over the backend monad and scalar type.
-
-PyTorch analogy: a small `nn.Module`, where:
-- `stateShapes`/`initState` contain parameters and persistent buffers,
-- `forward` corresponds to `Module.forward`,
-- `updateBuffers` corresponds to updating things like `running_mean`/`running_var` in BatchNorm.
+The state of a layer or a model: its label, the shapes of its parameters and persistent buffers,
+the initialization plan of that state, the role of each state tensor and the check of its static
+configuration. `Layer` and `Model` extend it, so every model definition describes its state
+the same way, and `StateSpec.append` is the state of one part followed by another's.
 -/
-structure Layer (σ τ : Shape) where
-  /-- Layer label, shown in model summaries and error messages. -/
+structure StateSpec where
+  /-- Label, shown in model summaries and error messages. -/
   kind : String := "Layer"
-  /-- Shapes of parameters and persistent buffers, in the order expected by `forward`. -/
+  /-- Shapes of parameters and persistent buffers, in the order expected by the forward program. -/
   stateShapes : List Shape
-  /-- Initial model state, stored as `Float` tensors for convenient initialization. -/
-  initState : TensorPack Float stateShapes
   /--
-  Optional storage-first initialization plan for executable `Float` backends.
-
-  The plan leaves `initState` in place for the specification and proof layers, and it lets a
-  runtime create the parameter storage without first enumerating those tensors on the host.
+  Initial state: a seeded scheme or a supplied `Float` tensor for each state shape. Its tensors are
+  `StateSpec.initState`, and every runtime allocates the state from them (`ParamList.ofPlan`).
   -/
-  runtimeInit : Option (Init.Plan stateShapes) :=
-    if h : stateShapes = [] then some (h ▸ .nil) else none
+  init : Init.Plan stateShapes
   /--
-  Gradient flags for model state (defaults to all `true`). Buffers use `false`.
+  The role of each state tensor: a trainable parameter (the default for every tensor), a frozen
+  parameter or a buffer. Only trainable tensors receive gradients and optimizer updates.
 
-  PyTorch analogy: `tensor.requires_grad_(...)` on parameters/buffers.
+  PyTorch analogy: `requires_grad` of a parameter, and `register_buffer`.
   -/
-  requiresGrad : Array Bool := Array.replicate stateShapes.length true
+  roles : StateRoles stateShapes := .all .trainable
   /--
-  Validate the static layer configuration before allocating runtime state or lowering a graph.
+  Validate the static configuration before allocating runtime state or lowering a graph.
 
   The type enforces shape compatibility, and this check covers value-level configuration such as
   a dropout probability that must be finite and in `[0, 1]`.
   -/
   validateConfig : Except String Unit := pure ()
+
+namespace StateSpec
+
+/-- Initial state as `Float` tensors, the value of the plan `init`. -/
+def initState (spec : StateSpec) : TensorPack Float spec.stateShapes :=
+  spec.init.value
+
+/--
+Validate the complete static contract: the own `validateConfig`, then the initialization plan.
+Every execution path runs these checks, so all of them reject a malformed custom layer or model
+alike.
+-/
+def validate (spec : StateSpec) : Except String Unit := do
+  spec.validateConfig
+  spec.init.validate
+
+/--
+The state of `first` followed by that of `second`, labeled `kind`: the shapes, plans and roles
+appended, and the checks of both, `first`'s first.
+-/
+def append (kind : String) (first second : StateSpec) : StateSpec where
+  kind := kind
+  stateShapes := first.stateShapes ++ second.stateShapes
+  init := first.init.append second.init
+  roles := first.roles.append second.roles
+  validateConfig := do
+    first.validate
+    second.validate
+
+end StateSpec
+
+/--
+How a layer's training forward pass changes the layer's buffers in addition to computing its
+output. The change is a host-side effect of the eager runtime, outside the layer's program:
+
+- `none`: the buffers do not change.
+- `afterForward update`: after the forward pass, `update` maps the layer's state, read before any
+  write, and the layer's input to the next state; only the entries at the layer's buffers
+  (`StateRole.buffer`) are written. An evaluation forward pass runs no update.
+- `inForward`: the forward runs nested layers with effects of their own, which issue their updates
+  while it runs, as the branches of `nn.Layer.combineBranches` do.
+
+`nn.Sequential.forwardState` issues an `afterForward` update through the interpreter's
+`Ops.updateBuffers?` (`BufferEffect.observe`). The eager runtime implements that hook: an update
+reads the state before writing it, none runs inside a replayed step (`Session.noteBufferUpdate`),
+and the written values never enter the tape, so no gradient flows through them. The pure
+interpreter, the typed graph builder and the IR recorder do not implement it: they interpret only
+the forward computation, and their graphs and records contain no buffer update.
+-/
+inductive BufferEffect (stateShapes : List Shape) (σ : Shape) where
+  /-- No buffer changes. -/
+  | none
+  /-- After the forward, the next state from the state and the input. -/
+  | afterForward
+      (update : ∀ {α : Type}, [Storage α] → [Context α] →
+        TensorPack α stateShapes → Tensor α σ → IO (TensorPack α stateShapes))
+  /-- The forward's nested layers issue their own updates. -/
+  | inForward
+
+namespace BufferEffect
+
+/-- Whether a training forward may change buffers: every effect but `none`. -/
+def updatesBuffers {ss : List Shape} {σ : Shape} : BufferEffect ss σ → Bool
+  | .none => false
+  | _ => true
+
+/-- The effect with `f update` in place of an `afterForward` update, on a layer of input `τ`. -/
+def mapUpdate {ss : List Shape} {σ τ : Shape}
+    (f : (∀ {α : Type}, [Storage α] → [Context α] →
+        TensorPack α ss → Tensor α σ → IO (TensorPack α ss)) →
+      ∀ {α : Type}, [Storage α] → [Context α] →
+        TensorPack α ss → Tensor α τ → IO (TensorPack α ss)) :
+    BufferEffect ss σ → BufferEffect ss τ
+  | .none => .none
+  | .afterForward update => .afterForward (f update)
+  | .inForward => .inForward
+
+/-- In a training forward, issue the update of an `afterForward` effect on the layer's state
+references `ps`, whose roles are `roles`, and its input `x`, through the interpreter's
+`Ops.updateBuffers?`. Nothing in evaluation mode, for another effect or under an interpreter
+without the hook. -/
+def observe {ss : List Shape} {σ : Shape} (effect : BufferEffect ss σ) (roles : StateRoles ss)
+    {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    (mode : Mode) (ps : Pack (Ref (m := m) (α := α)) ss) (x : Ref (m := m) (α := α) σ) :
+    m Unit :=
+  match mode, effect, Ops.updateBuffers? (m := m) (α := α) with
+  | .train, .afterForward update, some issue => issue roles ps x update
+  | _, _, _ => pure ()
+
+/-- An evaluation forward issues no buffer update. -/
+@[simp] theorem observe_eval {ss : List Shape} {σ : Shape} (effect : BufferEffect ss σ)
+    (roles : StateRoles ss) {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m]
+    [Ops (m := m) (α := α)] (ps : Pack (Ref (m := m) (α := α)) ss)
+    (x : Ref (m := m) (α := α) σ) :
+    effect.observe roles .eval ps x = pure () :=
+  rfl
+
+end BufferEffect
+
+/--
+A shape-typed layer definition: its model state and an execution-polymorphic forward program.
+
+`Layer σ τ` is the core building block used by `nn.Sequential`. It stores:
+- its state (`StateSpec`): the shapes of parameters and persistent buffers, the initialization
+  plan of that state, seeded schemes or `Float` tensors, and the role of each state tensor,
+- a `forward` program that is polymorphic over the backend monad and scalar type.
+
+PyTorch analogy: a small `nn.Module`, where:
+- `stateShapes`/`init` describe parameters and persistent buffers,
+- `forward` corresponds to `Module.forward`,
+- `bufferEffect` corresponds to updating things like `running_mean`/`running_var` in BatchNorm.
+-/
+structure Layer (σ τ : Shape) extends StateSpec where
   /--
-  Optional buffer update, for layers with running statistics such as BatchNorm's `running_mean`
-  and `running_var` buffers. It maps the mode, the layer state and the layer input to the updated
-  state. In `Mode.train`, `nn.Sequential.forwardState` calls it through the interpreter's
-  `updateBuffers?` hook, and `nn.Sequential.updateBuffers` calls it during its reference replay.
+  How a training forward pass changes the layer's buffers, `none` by default. In `Mode.train`,
+  `nn.Sequential.forwardState` issues an `afterForward` update through the interpreter's
+  `Ops.updateBuffers?` hook, so a training-mode `nn.Module.forward` updates the module's buffers.
   -/
-  updateBuffers :
-    Option (
-      nn.Mode → ∀ {α : Type}, [Storage α] → [Context α] →
-        TensorPack α stateShapes → Tensor α σ → IO (TensorPack α stateShapes)
-    ) := none
-  /--
-  Whether the forward program updates the buffers itself, as a composite layer does through its
-  nested layers. `nn.Sequential.forwardState` then skips the layer's `updateBuffers` hook.
-  -/
-  updatesBuffersInForward : Bool := false
+  bufferEffect : BufferEffect stateShapes σ := .none
   /--
   Forward pass as a typed TorchLean program.
 
@@ -145,18 +241,29 @@ structure Layer (σ τ : Shape) where
     nn.Mode → ∀ {α : Type}, [Storage α] → [Context α] →
       Program α (stateShapes ++ [σ]) τ
 
+end nn
+
+namespace BatchNorm
+
 /--
 Exponential moving average with momentum `momentum`, for running statistics of any shape:
 
 `next = (1 - momentum) * running + momentum * batch`.
 
-PyTorch analogy: the update performed for `running_mean` / `running_var` in BatchNorm.
+At momentum `0` it is `running` and at momentum `1` it is `batch`, with no arithmetic, so a NaN or
+an infinity in the statistic of weight zero, which the formula multiplies by zero into a NaN, does
+not reach the result, and a signed zero is kept.
+
+PyTorch analogy: the update performed for `running_mean` / `running_var` in BatchNorm, which
+evaluates the formula at every momentum.
 -/
-def Layer.updateRunning {α : Type} [Storage α] [Add α] [Sub α] [Mul α] [One α]
+def updateRunning {α : Type} [Storage α] [Context α]
     {s : Shape}
     (running batch : Tensor α s) (momentum : Tensor α .scalar) : Tensor α s :=
   let mom := momentum.item
-  Tensor.scale running ((1 : α) - mom) + Tensor.scale batch mom
+  if mom == 0 then running
+  else if mom == 1 then batch
+  else Tensor.scale running ((1 : α) - mom) + Tensor.scale batch mom
 
 /--
 Convert the biased variance used by BatchNorm's training forward pass into the unbiased estimate
@@ -165,7 +272,7 @@ scalar. It is at most `2` and so finite, where a cast of the count `n` itself co
 fewer than two samples there is no unbiased estimate, and the biased value is returned unchanged,
 with no division by zero.
 -/
-def Layer.unbiasedRunningVariance {α : Type} [Storage α] [Mul α] [RatCast α]
+def unbiasedVariance {α : Type} [Storage α] [Mul α] [RatCast α]
     {s : Shape}
     (biased : Tensor α s) (sampleCount : Nat) : Tensor α s :=
   if sampleCount > 1 then
@@ -173,15 +280,13 @@ def Layer.unbiasedRunningVariance {α : Type} [Storage α] [Mul α] [RatCast α]
   else
     biased
 
-namespace Layer
+end BatchNorm
 
-/--
-Validate a layer's complete static contract: one `requiresGrad` flag per state shape, the layer's
-own `validateConfig`, and its runtime initialization plan, if any. Every execution path runs
-these checks, so all of them reject a malformed custom layer alike.
--/
-def validate {σ τ : Shape} (layer : Layer σ τ) : Except String Unit :=
-  validateStatic layer.kind layer.requiresGrad layer.validateConfig layer.runtimeInit
+namespace nn
+open TorchLean.Tensor
+open Ops
+
+namespace Layer
 
 /--
 Run the forward program of a `Layer` on its state references and an input reference, the module
@@ -196,25 +301,6 @@ def forwardRef {σ τ : Shape} (l : Layer σ τ) {α : Type} [Storage α] [Conte
     (x : Ref (m := m) (α := α) σ) : m (Ref (m := m) (α := α) τ) :=
   CurriedRef.uncurry (ss := l.stateShapes ++ [σ]) (Ref := Ref (m := m) (α := α))
     (l.forward mode (α := α) (m := m)) (Pack.append ps (.cons x .nil))
-
-/--
-Run a `Layer` on concrete tensors: validate it, lower its forward program to a typed graph and
-evaluate the graph. `nn.Sequential.updateBuffers` uses it for the intermediate activations of
-its reference replay.
-
-PyTorch analogy: running a forward pass eagerly on concrete tensors.
--/
-def forwardTensor {σ τ : Shape} (l : Layer σ τ) (mode : nn.Mode)
-    {α : Type} [Storage α] [Context α]
-    (ps : TensorPack α l.stateShapes) (x : Tensor α σ) : IO (Tensor α τ) := do
-  IO.ofExcept (l.validate)
-  let graph ← Autodiff.lowerToTypedGraph (α := α)
-    (paramShapes := l.stateShapes) (inputShapes := [σ]) (τ := τ)
-    (l.forward mode)
-  let args : TensorPack α (l.stateShapes ++ [σ]) :=
-    Pack.append (ss₁ := l.stateShapes) (ss₂ := [σ]) ps
-      (.cons x .nil)
-  pure <| TypedGraph.WithData.forward graph args ()
 
 end Layer
 

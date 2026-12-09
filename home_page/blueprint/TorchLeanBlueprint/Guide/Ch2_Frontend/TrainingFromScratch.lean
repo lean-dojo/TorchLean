@@ -5,7 +5,7 @@ import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
-import TorchLean.NN.Data.Synthetic
+import TorchLean.Tensor.Operations
 import TorchLean.NN.Data.CausalLM
 import TorchLean.NN.Models.KAN
 import TorchLean.NN.Models.CNN
@@ -37,25 +37,42 @@ import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Trainer.Objective Trainer Arithmetic
+open TorchLean Trainer Arithmetic
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
-/-! Guide page: one training update of the running MLP, step by step. -/
+/-! Guide page: the training API, the optimizer update rule, and checkpoints. -/
 
 #doc (Manual) "Training" =>
 %%%
 tag := "training-from-scratch"
-file := "Training___-One-State-Transition-At-A-Time"
+file := "Training"
 %%%
 
-A $`2\to8\to1` ReLU network approximates a function from two numbers to one. Its training data is a
-$`5\times5` grid in $`[-1,1]^2`, and the held-out input $`x=(0.25,-0.75)` lies between
-the grid lines where the target is $`0.2`. The untrained network predicts `-0.047640` there. After
-200 Adam updates, it predicts `0.189033`.
+Training a model means computing a sequence of parameter packs $`\theta_0,\theta_1,\ldots`, where
+$`\theta_0` comes from a seeded initializer and each $`\theta_{t+1}` is obtained from $`\theta_t`
+by an optimizer update applied to the gradient of a loss. TorchLean exposes this computation at
+three levels:
 
-# MLP Training
+- `Trainer.create` binds a model builder to an objective, an optimizer and a seed, and returns a
+  `Trainer`;
+- `trainer.train` runs a managed loop over a dataset and returns a `Trainer.TrainedModel` with the
+  final parameters and the mean losses before and after training;
+- `trainer.open` returns a `Trainer.Session` for programs that drive the loop themselves.
 
-Run the two-layer model on the CPU with seed 2026.
+This page covers that API together with the mathematics behind it: the loss, initialization, the
+SGD and Adam update rules, the state an optimizer carries between updates, gradient accumulation
+and tensor minibatches, learning-rate schedules, checkpoints, custom loops and training in other
+scalar types. Device and arithmetic selection are covered in
+{ref "run-configuration"}[Run Configuration].
+
+All examples use one small regression problem, so that the numbers can be compared across
+sections. A $`2\to8\to1` ReLU network is fitted to a piecewise-linear function sampled on a
+$`5\times5` grid in $`[-1,1]^2`. The held-out input $`x=(0.25,-0.75)` lies between the grid lines,
+where the target is $`0.2`.
+
+# A Small Regression Problem
+
+The quickstart command trains the model on the CPU for 200 Adam updates with seed 2026:
 
 ```terminal
 scripts/lake.sh exe torchlean quickstart_mlp \
@@ -81,21 +98,19 @@ steps=200 arithmetic=native scalar=Float32 loss=0.629263 -> 0.002308
 trained(heldout) = [0.189033]
 ```
 
-Each update uses one point from the grid. The trainer visits the 25 points in a fixed order, so
-steps 25, 50, and 75 reach the last grid point on successive passes. The loss printed on those
-lines is measured before that update. It rises from `0.921334` to `1.020417` after the first pass,
-even though the mean loss over the whole grid eventually falls from `0.629263` to `0.002308`. The
-last line evaluates $`x=(0.25,-0.75)`, which is not one of the training points. The complete program
-is in {src "TorchLeanExamples/Quickstart/MLP.lean"}[`MLP.lean`].
+The untrained network predicts `-0.047640` at the held-out point and the trained one `0.189033`.
+Each update uses one grid point, and the trainer visits the 25 points in a fixed order, so steps
+25, 50 and 75 land on the last grid point of successive passes. The loss on a `step` line is the
+loss of that one sample, measured before its update. It rises from `0.921334` to `1.020417`
+between the first two passes while the mean loss over the grid falls from `0.629263` to
+`0.002308` overall. The complete program is
+{src "TorchLeanExamples/Quickstart/MLP.lean"}[`MLP.lean`].
 
-# Model Architecture
+# Model Definition
 
-The input has two coordinates and the output has one value. Between them sits a hidden layer with
-eight ReLU units. Those dimensions determine the two weight matrices before we choose their values.
+The model has a two-coordinate input, a hidden layer of eight ReLU units and one output:
 
 ```lean (name := tfModelDef)
--- The hidden ReLU separates two affine maps with a shared
--- width of eight.
 def tfModel : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
@@ -104,12 +119,7 @@ def tfModel : nn.Builder (nn.Sequential [2] [1]) :=
   ]
 ```
 
-`#check` shows that initialization still needs a seed, while the input and output shapes are already
-fixed:
-
 ```lean (name := tfModelType)
--- The builder type exposes the model boundary before
--- initialization or training.
 #check tfModel
 ```
 
@@ -117,31 +127,28 @@ fixed:
 tfModel : nn.Builder (nn.Sequential [2] [1])
 ```
 
-`nn.Builder` waits for a seed before initializing the weights. The model's outer type records only
-the input and output shapes, `[2]` and `[1]`. The hidden width still fixes the internal weight
-shapes: `[8, 2]` for the first layer and `[1, 8]` for the second.
+An `nn.Builder` is a model description that still needs a seed to initialize its parameters. Its
+type records the input and output shapes, `[2]` and `[1]`. The hidden width fixes the shapes of
+the internal weights, `[8, 2]` for the first layer and `[1, 8]` for the second.
 
 # Loss And Optimizer
 
-For this regression problem, the loss is the squared difference between the prediction and the
-target. Adam {Informal.citet adam2015}[] turns its gradients into parameter updates. We use a
-learning rate of `0.03`. Passing seed 2026 here reproduces the initial weights used by the command.
+`Trainer.create` attaches the objective, the optimizer and the initialization seed. We use mean
+squared error and Adam {Informal.citet adam2015}[] with learning rate `0.03`. Seed 2026 reproduces
+the initial weights of the command above.
 
 ```lean (name := tfTrainerDef)
--- Use the same loss, optimizer, and initialization seed as
--- the command-line run above.
+-- The quickstart's loss, optimizer and seed.
 def tfTrainer (seed : Nat) : Trainer [2] [1] :=
   Trainer.create tfModel
-    { objective := mse
+    { objective := .mse
       optimizer := optim.adam { lr := 0.03 }
       seed := seed }
 ```
 
-The summary counts the parameters in each layer:
+The summary lists the layers with their parameter counts and state shapes:
 
 ```lean (name := tfSummaryRun)
--- The summary counts trainable parameters and all
--- persistent state separately.
 #eval (tfTrainer 2026).printSummary
 ```
 
@@ -153,11 +160,13 @@ Sequential: [2] -> [1], layers=3, params=33, state=33
   [2] Linear(8, 1): [8] -> [1] params=9, state=9 [[1, 8], [1]]
 ```
 
-The first affine layer has $`8\times2` weights and $`8` biases. The second has $`1\times8` weights
-and one bias, for 33 trainable numbers altogether.
+The first affine layer has $`8\times2` weights and $`8` biases, the second $`1\times8` weights and
+one bias, 33 trainable parameters in all. `params` counts trainable parameters and `state` counts
+all persistent state, which also includes buffers such as normalization statistics. This model has
+none, so the two agree.
 
-For regression, the default objective is mean-squared error. For a prediction and target with
-$`n` entries, where $`n>0`, the loss is:
+For regression the default objective is mean squared error. For a prediction and a target with
+$`n>0` entries, the loss is
 
 $$`
 L(\theta;x,y)
@@ -166,19 +175,18 @@ L(\theta;x,y)
 \left(F_\theta(x)_i-y_i\right)^2.
 `
 
-Here the output has shape `[1]`, so the mean contains one squared residual. In the batched version,
-`[5, 1]` contains five residuals and the same objective averages all five. This reduction is part of
-the loss definition because it fixes the scale of the gradients passed to Adam.
+Here the output has shape `[1]`, so the mean has one term. For the batched model later on the page
+the output has shape `[5, 1]` and the loss averages five residuals. The reduction is part of the
+loss definition, and it fixes the scale of the gradients passed to the optimizer.
 
-# Initial Parameter Values
+# Initialization
 
-Seed 2026 fixes all 33 initial parameter values. Reading them before training makes it clear which
-numbers came from initialization and which ones Adam later changed:
+Seed 2026 fixes all 33 initial parameter values. Reading them before training separates what came
+from initialization from what the optimizer changed:
 
 ```lean (name := tfInitDef)
--- Name the four state shapes so each initialized weight or
--- bias can be read at its checked
--- index.
+-- Name the four state shapes so that each initialized
+-- tensor can be read at its index.
 abbrev tfShapes : List Shape := [[8, 2], [8], [1, 8], [1]]
 
 def tfInitial : TensorPack Float tfShapes :=
@@ -204,12 +212,11 @@ input bias    = [0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
 output bias   = [0.000000]
 ```
 
-Two decisions are visible. Biases start at exactly zero. Weights are drawn from Xavier uniform
-initialization {Informal.citep glorot2010}[], whose bound for a $`2\to8` layer is
+Biases start at zero. Weights are drawn from the Xavier uniform distribution
+{Informal.citep glorot2010}[], whose bound for a $`2\to8` layer is $`\sqrt{6/(2+8)}`:
 
 ```lean (name := tfXavier)
--- Xavier uses both fan-in two and fan-out eight to set this
--- layer weight bound.
+-- Xavier's bound uses the fan-in 2 and the fan-out 8.
 #eval Float.sqrt (6.0 / (2.0 + 8.0))
 ```
 
@@ -217,14 +224,12 @@ initialization {Informal.citep glorot2010}[], whose bound for a $`2\to8` layer i
 0.774597
 ```
 
-and every entry above sits inside $`\pm0.774597`, the largest magnitude being `0.767575`.
+Every weight above lies in $`[-0.774597, 0.774597]`; the largest magnitude is `0.767575`. The
+initial model isn't zero, since the weight matrices are nonzero.
 
-Zero biases do not make the initial model zero: the two weight matrices already contain nonzero
-values.
-
-PyTorch makes both decisions differently. Its `Linear` uses Kaiming uniform initialization
-{Informal.citep he2015}[] with bound $`1/\sqrt{n_{\text{in}}}` and gives the bias a random value
-from the same interval:
+PyTorch's `Linear` initializes differently. It uses Kaiming uniform initialization
+{Informal.citep he2015}[] with bound $`1/\sqrt{n_{\text{in}}}` and draws the bias from the same
+interval:
 
 ```terminal +output
 == default Linear(2,8) initialization, seed 2026 ==
@@ -235,17 +240,16 @@ bias           = [0.582698, 0.278374, 0.009535, 0.614985, -0.093329,
 xavier bound   = 0.774597
 ```
 
-Different initialization explains why the two runs begin with different losses on the same
-architecture and seed: `0.629263` here against `0.510072` in PyTorch. Neither the generators nor
-the initialization schemes are matched, so equal seed values don't establish equal parameters.
-Where we do claim agreement with PyTorch (as in {ref "pytorch-roundtrip"}[the round-trip chapter]),
-the agreement is on imported weights and forward values, not on initialization.
+This is why the same architecture and seed start from different losses in the two libraries,
+`0.629263` here against `0.510072` in PyTorch. Neither the random generators nor the
+initialization schemes match, so equal seeds don't give equal parameters. Where we do claim
+agreement with PyTorch (in {ref "pytorch-roundtrip"}[PyTorch and JAX Interoperability]), the claim
+concerns imported weights and forward values, not initialization.
 
-# Training Dataset
+# Training Data
 
-Our quickstart uses a deterministic grid over $`[-1,1]^2` and labels it with a small piecewise
-linear function, so that the target is something a $`2\to8\to1` ReLU network can actually
-represent:
+The dataset is a deterministic grid over $`[-1,1]^2`, labeled with a piecewise-linear function
+that a $`2\to8\to1` ReLU network can represent exactly:
 
 $$`
 y(x)
@@ -255,30 +259,27 @@ y(x)
 +0.2.
 `
 
-In Lean, the mathematical coordinates $`x_1,x_2` correspond to the zero-based `x[0]` and `x[1]`.
-Our label function applies the two ReLUs independently, then combines them:
+The mathematical coordinates $`x_1,x_2` are the zero-based `x[0]` and `x[1]` in Lean:
 
 ```lean (name := tfDataDef)
--- Label each grid point using the fixed target,
--- independently of the model being trained.
 def tfTarget (x : Tensor Float [2]) : Tensor Float [1] :=
   let relu (v : Float) := if v < 0.0 then 0.0 else v
   [0.8 * relu (x[0] + x[1])
      - 0.4 * relu (x[1] - x[0]) + 0.2]
 
-def tfData : Trainer.Dataset [2] [1] :=
-  let inputs := Data.Synthetic.squareGrid (-1.0) 1.0 5
+def tfData : Data.Dataset [2] [1] :=
+  let axis : Tensor Float [5] :=
+    Tensor.linspace (-1.0) 1.0 5
+  let inputs := Tensor.cartesianProd [5, 5] (axis, axis, ())
   Data.fromTensors inputs
     (Tensor.mapLeading [5 * 5] tfTarget inputs)
 ```
 
-`Data.Synthetic.squareGrid` builds a $`5\times5` grid as a `Tensor Float [25, 2]`, and
-`Tensor.mapLeading` applies `tfTarget` to each of the 25 leading rows. Materializing the dataset
-shows what the trainer will actually see:
+`Tensor.linspace` and `Tensor.cartesianProd` build the grid as a `Tensor Float [25, 2]`, and
+`Tensor.mapLeading` applies `tfTarget` to each of its 25 rows. Materializing the dataset gives the
+sample stream the trainer consumes:
 
 ```lean (name := tfDataRun)
--- Read the first materialized item to connect the grid
--- construction to the training stream.
 #eval show IO Unit from do
   let stream ← tfData.materialize (α := Float)
   IO.println s!"samples = {stream.size}"
@@ -295,31 +296,26 @@ input  = [-1.000000, -1.000000]
 target = [0.200000]
 ```
 
-The corner $`(-1,-1)` lands on the constant term: both ReLUs are zero there, so the label is exactly
-`0.2`. That is the same `dataset size = 25` the command-line transcript reports, and the same first
-row PyTorch computes from the same grid.
+At the corner $`(-1,-1)` both ReLU terms vanish, so the label is the constant `0.2`. The 25 samples
+match the `dataset size = 25` of the command-line run.
 
-These labels are computed once from the grid and don't depend on the trainer's parameters. During
-training, only the model's attempt to reproduce them changes. The target's two ReLU terms also
-explain the architecture choice: a hidden unit can form each required linear combination before
-applying ReLU, and the output layer can combine them. Representability makes this a useful small
-regression problem, but it doesn't tell Adam which representation to find or how many updates it
-needs.
+The labels are computed once from the grid and don't depend on the parameters. The two ReLU terms
+of the target also explain the architecture: hidden units can form each linear combination before
+the ReLU, and the output layer can combine them. That the target is representable doesn't tell
+Adam which representation to find or how many updates it needs.
 
-The dataset type matches the model map $`[2]\to[1]`. A batched model would require a batched dataset
-with a leading dimension in both item shapes, which we do further down. Everything about where
-samples come from, how they are shuffled, and what happens to a short final batch belongs to
-{ref "datasets-loaders"}[the data chapter]. Fixing the grid here lets the experiments below vary
-initialization, optimizer, or update grouping while using the same samples.
+The dataset type matches the model's map $`[2]\to[1]`. A batched model needs a batched dataset with
+a leading dimension in both item shapes, as in the minibatch section below. Sources, shuffling and
+the treatment of a short final batch are covered in {ref "datasets-loaders"}[Data and Loaders].
+With the grid fixed, the experiments on this page can vary initialization, optimizer or update
+grouping on the same samples.
 
-# Training And Results
+# Training And Prediction
 
-Here is the Lean call behind the command-line run. It trains for 200 updates, then evaluates the
-same point between the grid lines:
+This is the Lean call behind the command-line run: 200 updates, followed by a prediction at the
+held-out point.
 
 ```lean (name := tfFullRun)
--- The returned result evaluates held-out data using the
--- parameters reached after 200 updates.
 #eval show IO Unit from do
   let trained ← (tfTrainer 2026).train tfData
     { steps := 200, logEvery := 50 }
@@ -341,15 +337,14 @@ steps=200 arithmetic=native scalar=Float32 loss=0.629263 -> 0.002308
 trained(heldout) = [0.189033]
 ```
 
-The checked block reproduces the mean losses and final prediction from the transcript. Its logging
-interval is 50 updates, so it prints every second pass over the grid. `train` returns the final
-parameters together with the two mean losses. Calling `trained.predict` uses those parameters
-directly.
+The mean losses and the final prediction agree with the command-line transcript. The logging
+interval here is 50 updates, every second pass over the grid. `train` returns the final parameters
+together with the two mean losses, and `trained.predict` evaluates the model at those parameters.
 
-## Updated Parameters
+## Reading The Trained Parameters
 
-`trained.state` returns the trained values in the layout printed by the model summary. Comparing
-the output bias with its initial value exposes one component of the parameter update:
+`trained.state` returns the trained values in the layout of the model summary. Comparing the output
+bias with its initial value shows one component of the update:
 
 ```lean (name := tfStateRun)
 -- Check the returned shape list before reading the output
@@ -376,16 +371,16 @@ initial output bias = [0.000000]
 trained output bias = [0.244378]
 ```
 
-Because `trained.stateShapes` is a field of a value returned by `IO`, Lean doesn't know at
-elaboration time that it is `[[8, 2], [8], [1, 8], [1]]`, so the equality is checked once at
-runtime and then serves to transport the state into a type where `get 3` is meaningful. This is the
-same check a checkpoint loader performs, and it's why a checkpoint for a wider model can't be
-quietly accepted here.
+`trained.stateShapes` is a field of a value returned by `IO`, so Lean can't know during
+elaboration that it equals `[[8, 2], [8], [1, 8], [1]]`. The equality is checked once at runtime,
+and its proof `sameShapes` then transports the state into a type in which `get 3` is well typed. A
+checkpoint loader performs the same check, which is why a checkpoint for a wider model is rejected
+here.
 
-# Gradient Descent Updates
+# The Update Rule
 
-Let $`\theta_t` be the parameter pack at update $`t`, $`(x_t,y_t)` the selected sample, and
-$`\eta` the learning rate. A plain SGD update is:
+Let $`\theta_t` be the parameter pack at update $`t`, $`(x_t,y_t)` the selected sample and
+$`\eta` the learning rate. A plain SGD update is
 
 $$`
 g_t=\nabla_\theta L(\theta_t;x_t,y_t),
@@ -393,30 +388,26 @@ g_t=\nabla_\theta L(\theta_t;x_t,y_t),
 \theta_{t+1}=\theta_t-\eta g_t.
 `
 
-Every symbol is structured:
+Each symbol has more structure than a flat vector:
 
-- $`\theta_t` is a shape-indexed pack of differently shaped tensors sharing element type `α`
-- $`g_t` has exactly the same pack structure
-- $`L` is a scalar tensor program
-- the subtraction and scaling occur coordinatewise in the selected arithmetic semantics.
+- $`\theta_t` is a shape-indexed pack of tensors of different shapes sharing the element type `α`;
+- $`g_t` has exactly the same pack structure;
+- $`L` is a scalar-valued tensor program;
+- subtraction and scaling act coordinatewise in the selected arithmetic.
 
-An optimizer is therefore not merely a function from a flat vector to a flat vector. It owns
-shape-aligned state.
+An optimizer is therefore a map on shape-aligned packs, together with state kept for each parameter
+tensor. For this model, reverse mode returns gradients with shapes `[[8, 2], [8], [1, 8], [1]]`, in
+the order of the parameters, and a bias gradient can't be applied to a weight because the two have
+different types. The optimizer traverses corresponding tensors and then corresponding coordinates,
+so the same update code serves this MLP and models with other layer counts and tensor ranks.
 
-For this model, reverse mode returns gradients with shapes `[[8, 2], [8], [1, 8], [1]]`, in the
-same order as the parameters. A bias gradient cannot accidentally be used as a weight gradient
-merely
-because both are stored in the same pack. The optimizer can traverse corresponding tensors and then
-corresponding scalar coordinates. That alignment is what allows the same update implementation to
-work for this MLP and for a model with a different number of layers or tensor ranks.
-
-You can watch a single update in isolation. With `(loss := true)`, `Session.step` returns the loss
-it measured *before* applying the update, so feeding it the same sample twice shows the effect of
-exactly one step. Without that flag it returns `Unit` and avoids reading the loss back to the host:
+`Session.step` performs one update. With `(loss := true)` it returns the loss measured *before*
+the update, so calling it twice on the same sample shows the effect of exactly one update on that
+sample. Without the flag it returns `Unit` and doesn't read the loss back to the host:
 
 ```lean (name := tfOneStep)
--- Repeating the same sample makes the second pre-update
--- loss measure the first update effect.
+-- The second pre-update loss measures the effect of the
+-- first update.
 #eval show IO Unit from do
   let session ← (tfTrainer 2026).open
   let stream ← tfData.materialize (α := Float)
@@ -434,72 +425,17 @@ loss before update 1 = 0.330237
 loss before update 2 = 0.167230
 ```
 
-One Adam step on the corner sample cut its loss from `0.330237` to `0.167230`. Because the seed,
-sample, and arithmetic match, the first value matches the loss used for the first update of the
-longer run (that update falls before its first log at 25 completed updates). The second call
-measures the effect of the first update before applying another update of its own. Both values
-concern the corner sample, and a step that helps it can increase losses on other samples, so
-dataset loss must be measured separately. For the stochastic approximation setting, see
-{Informal.citet robbins1951}[].
+One Adam update on the corner sample reduces its loss from `0.330237` to `0.167230`. The seed,
+sample and arithmetic are those of the longer run, so the first value is also the loss of that
+run's first update (which falls before its first log line at 25 updates). Both values concern the
+corner sample alone; an update that helps it can increase the loss on other samples, so the
+dataset loss has to be measured separately. For the stochastic approximation setting behind such
+updates, see {Informal.citet robbins1951}[].
 
-# Mixed-Dtype Indexed Training
+# Optimizer State
 
-One tensor remains homogeneous, but a training problem need not use one element type everywhere.
-Language models are the standard case: learned parameters, logits, and the scalar loss use a
-floating-point type `α`, while token inputs and targets use bounded indices such as `Fin vocab`.
-TorchLean's public objective API keeps that distinction in its type:
-
-```lean (name := tfDataStep)
--- The reusable step accepts β-valued data while its
--- objective and parameters use α.
-#check @Module.Objective.dataStep
-```
-
-```leanOutput tfDataStep (whitespace := lax)
-@Module.Objective.dataStep : {α β : Type} →
-  [inst : Storage α] →
-    [inst_1 : Storage β] →
-      [inst_2 : Context α] →
-        [FromFloat α] →
-          {stateShapes : List Shape} →
-            {firstShape secondShape : Shape} →
-              Module.Objective α β stateShapes [] [firstShape, secondShape] →
-                optim.Optimizer →
-                  IO (Tensor β firstShape → Tensor β secondShape → IO Unit)
-```
-
-Its outer `IO` action creates a reusable step function taking two `β` tensors. Those tensors
-contain tokens, and the step updates module state and returns `Unit`. The floating-point type `α`
-belongs to the objective and to the values returned by loss evaluation. A character-level GPT uses
-this interface in {src "TorchLeanExamples/Models/Sequence/CharGPT.lean"}[`CharGPT.lean`]:
-
-```
--- Keep discrete token tensors at the data boundary and
--- floating-point logits at the prediction
--- boundary.
-let trainStep ← module.dataStep <|
-  optim.adamW { lr := train.training.lr }
-let evaluateLoss ← module.dataLossEvaluator evalDef
-let predict ← module.indexedPredictor model
-```
-
-`inputTokens` and `targetTokens` keep their discrete element type, while the returned loss and
-logits use `α`. `dataLossEvaluator` creates a reusable evaluator when repeated loss measurements
-should share the trained state. These functions hide the heterogeneous runtime context and its
-session lifecycle. `TensorPack` is the typed internal representation of differently shaped
-parameters and graph inputs, but normal indexed-model code doesn't construct or deconstruct it.
-
-The distinction between `α` and `β` is computational as well as notational. A token chooses a row
-of an embedding table. That row contains floating-point parameters that can receive gradients,
-while the integer identifying it isn't itself a floating-point parameter to optimize. Returning
-`Unit` from the step makes its purpose plain: the observable effect is the updated module state.
-Use the loss evaluator when the caller also needs a scalar measurement, or the predictor when it
-needs the full output tensor.
-
-# Training State
-
-Adam's next update depends on its accumulated moments and step counter as well as the current
-parameters. Changing the next sample or dropout mask changes the gradient it will consume:
+The next update depends on more than the current parameters. This table lists the state a training
+run carries between updates:
 
 :::table +header
 *
@@ -528,25 +464,24 @@ parameters. Changing the next sample or dropout mask changes the gradient it wil
   * it fixes the providers and backward ownership used by the executable step
 :::
 
-A live session owns model and optimizer state, the loop manages sample order, and external
-generators remain the caller's responsibility. A result isn't a snapshot of every row in this
-table. The manual API exposes them when an experiment needs a custom loop or a checkpoint must
-record more than parameter tensors. Saving model state is enough for inference, but it isn't enough
-to resume Adam at the same update.
+A live session owns the model and optimizer state, the training loop owns the sample order, and
+external random generators remain the caller's responsibility. A trained result doesn't record
+every row of this table; the session API exposes the rows for custom loops and for checkpoints that
+must record more than parameters. Model state suffices for inference, but resuming Adam at the
+same update also needs its moments and counter.
 
-The buffers row is not hypothetical. Dropout consumes randomness and denotes a different function
-in training and evaluation mode {Informal.citep dropout2014}[], and batch normalization keeps
-running statistics that the forward pass updates without the optimizer touching them
-{Informal.citep batchnorm2015}[]. Our `state=33` above equals `params=33` only because this model
-has neither.
+Model buffers matter in practice. Dropout consumes randomness and computes a different function in
+training and evaluation mode {Informal.citep dropout2014}[], and batch normalization keeps running
+statistics that the forward pass updates without the optimizer {Informal.citep batchnorm2015}[].
+The summary above has `state=33` equal to `params=33` only because this model has neither.
 
-# Adam Moments And Step Counter
+# Adam
 
 Adam {Informal.citep adam2015}[] maintains an exponentially weighted mean $`m_t` of the gradients
 and a mean $`v_t` of their coordinatewise squares. Here $`t=1` denotes the first update:
 $`\theta_0` is the initial parameter pack, $`m_0=v_0=0`, and $`g_t` is the gradient evaluated
 at $`\theta_{t-1}`. The decay factors $`\beta_1,\beta_2\in[0,1)` determine how much of each
-previous estimate survives:
+previous estimate is retained:
 
 $$`
 m_t=\beta_1m_{t-1}+(1-\beta_1)g_t,
@@ -569,7 +504,7 @@ $$`
 \widehat v_t=\frac{v_t}{1-\beta_2^t},
 `
 
-and the parameter update is:
+and the parameter update is
 
 $$`
 \theta_t
@@ -578,11 +513,11 @@ $$`
 \frac{\widehat m_t}{\sqrt{\widehat v_t}+\epsilon}.
 `
 
-This counter records completed updates, so the first iteration in a zero-based loop has Adam
-counter $`t=1`. Square, square root, and division act coordinatewise. The first moment supplies a
-smoothed gradient, while the square root of the second moment rescales each coordinate. Because
-$`\epsilon` is positive, a zero second-moment estimate can't produce a zero denominator. Both
-moment packs have the same dependent tensor shapes as $`\theta`.
+The counter $`t` records completed updates, so the first iteration of a zero-based loop has
+$`t=1`. Squares, square roots and division act coordinatewise. The first moment is a smoothed
+gradient, and the square root of the second moment rescales each coordinate. Since $`\epsilon>0`, a
+zero second-moment estimate can't produce a zero denominator. Both moment packs have the same
+dependent tensor shapes as $`\theta`.
 
 PyTorch exposes the corresponding state for each parameter:
 
@@ -591,42 +526,42 @@ per-parameter state keys: ['exp_avg', 'exp_avg_sq', 'step']
 step = 1.0 exp_avg shape [8, 2]
 ```
 
-`exp_avg` is $`m_t`, `exp_avg_sq` is $`v_t`, and `step` is $`t`. The shape of `exp_avg` matches the
-weight it belongs to, which is the untyped version of the statement we get from the type: a moment
-pack has the same shape layout as the parameter pack. Momentum {Informal.citep polyak1964}[] is the
-same story with one buffer instead of two, and decoupled weight decay
-{Informal.citep adamw2019}[] changes the update without changing the state layout.
+`exp_avg` is $`m_t`, `exp_avg_sq` is $`v_t` and `step` is $`t`. That the shape of `exp_avg` matches
+its weight is, in PyTorch, a runtime fact; in TorchLean it is part of the type of the moment pack.
+Momentum {Informal.citep polyak1964}[] keeps one buffer of the same layout instead of two, and
+decoupled weight decay {Informal.citep adamw2019}[] changes the update without changing the state
+layout.
 
-TorchLean also provides SGD, momentum SGD, AdamW, AdaGrad, RMSProp, Adadelta, and Muon-related
-module-level runtime configuration. Muon requires an explicit orthogonalization backend and is
-not one of the opaque `optim.Optimizer` constructors accepted by every high-level trainer path.
-Their state and laws remain optimizer-specific.
+`optim.Config` offers `optim.sgd` (plain, or with heavy-ball momentum through `momentum`),
+`optim.adagrad`, `optim.rmsprop`, `optim.adam`, `optim.adamW`, `optim.adadelta`, `optim.muon` and
+`optim.soap`. Muon orthogonalizes the momentum update of each matrix parameter with Newton–Schulz
+iterations, and SOAP runs Adam in the eigenbasis of Shampoo's preconditioner for each matrix
+parameter. Each optimizer has its own state layout and update law.
 
-# Update Counts And Gradient Accumulation
+# Gradient Accumulation And Minibatches
 
-For the unbatched model $`[2]\to[1]`, this configuration:
+For the unbatched model $`[2]\to[1]`, the configuration
 
 ```
--- Four samples contribute to each of the 200 optimizer
--- updates.
+-- 200 optimizer updates, each averaging four sample
+-- gradients.
 steps := 200
 samplesPerStep := 4
 ```
 
-means 200 optimizer updates. Each update consumes four samples, differentiates them at the same
-parameter point, and averages their gradient packs. Logging reports the mean pre-update loss from
-those same forward tapes, so the trainer doesn't run an extra forward pass merely to print that
-loss. Before building those tapes, it advances mutable model buffers once per item, while trainable
-parameters stay fixed until the mean gradient is ready. This matters for dropout, BatchNorm, and
-any operation whose tape retains data needed by backward: the displayed scalar, saved state, and
-gradient come from the same step.
+means 200 optimizer updates, each of which differentiates four samples at the same parameter point
+and averages their gradient packs. The logged loss is the mean pre-update loss of those same four
+forward tapes, so logging costs no extra forward pass. Mutable model buffers advance once per item
+before the tapes are built, while the trainable parameters stay fixed until the mean gradient is
+ready. For dropout, batch normalization and any operation whose tape keeps data for the backward
+pass, the displayed loss, the saved state and the gradient therefore come from the same step.
 
-Fifty updates with one sample each and fifty updates with four samples each are two different
-amounts of work, and they land in different places:
+Fifty updates with one sample each and fifty updates with four samples each are different amounts
+of work, and they end in different places:
 
 ```lean (name := tfAccum)
--- Hold update count fixed while changing how many sample
--- gradients are averaged per update.
+-- Same number of updates, different number of sample
+-- gradients per update.
 #eval show IO Unit from do
   IO.println "-- samplesPerStep = 1"
   let _ ← (tfTrainer 2026).train tfData
@@ -647,22 +582,23 @@ mean_loss(before training) = 0.629263
 mean_loss(after training) = 0.014066
 ```
 
-The second run saw four times as many samples, so this is not evidence that averaging gradients is
-better per unit of work. It is evidence of what the option means: `steps` counts updates, and the
-starting point of both runs is identical because `samplesPerStep` does not touch initialization.
+The second run processes four times as many samples, so the comparison says nothing about whether
+averaging is better per unit of work. It does confirm the semantics of the option: `steps` counts
+updates, and both runs start from the same point because `samplesPerStep` doesn't affect
+initialization.
 
-Averaging four gradients at one parameter point is also different from taking four consecutive
-updates. In the consecutive case, the second gradient sees parameters changed by the first update,
-while in the accumulated case all four gradients see the original parameters. Adam then updates its
-moments once from their mean. So the option changes both how much data contributes to each update
-and how often the optimizer's memory advances, even before considering a vectorized implementation.
+Averaging four gradients at one parameter point also differs from four consecutive updates. In the
+consecutive case the second gradient is evaluated at parameters already changed by the first
+update, whereas accumulated gradients are all evaluated at the original parameters, and Adam then
+updates its moments once from their mean. The option therefore changes both how much data enters
+each update and how often the optimizer state advances.
 
-For a true vectorized minibatch, the batch axis goes into the model type, and `nn.linear` takes it
-as `batchShape`:
+A vectorized minibatch puts the batch axis into the model type, and `nn.linear` takes it as
+`batchShape`:
 
 ```lean (name := tfBatchedDef)
--- Put five samples into each tensor item and carry that
--- axis through both linear layers.
+-- Five samples per tensor item, with the batch axis carried
+-- through both linear layers.
 def tfBatchedModel :
     nn.Builder (nn.Sequential [5, 2] [5, 1]) :=
   nn.Sequential![
@@ -671,18 +607,16 @@ def tfBatchedModel :
     nn.linear 8 1 (batchShape := [5])
   ]
 
-def tfBatchedData : Trainer.Dataset [5, 2] [5, 1] :=
+def tfBatchedData : Data.Dataset [5, 2] [5, 1] :=
   Data.batch 5 tfData (shuffle := true) (seed := 2026)
 ```
 
-Training it is the same call, and the summary tells us that the batch axis cost us no parameters:
+Training uses the same call:
 
 ```lean (name := tfBatchedRun)
--- The model summary verifies shared parameters before the
--- batched training run starts.
 #eval show IO Unit from do
   let trainer := Trainer.create tfBatchedModel
-    { objective := mse
+    { objective := .mse
       optimizer := optim.adam { lr := 0.03 }
       seed := 2026 }
   trainer.printSummary "batched model"
@@ -702,22 +636,22 @@ mean_loss(after training) = 0.017705
 steps=40 arithmetic=native scalar=Float32 loss=0.629263 -> 0.017705
 ```
 
-Batching leaves the parameter count at 33 because all five samples share the layer weights. Here
-the dataset contains five items, each holding five samples, and no incomplete group remains in this
-example. Again the initial mean loss prints as `0.629263`: this MLP applies the same initial
-parameters to the same 25 samples, grouped differently. This output lets us check the grouping
-separately from the subsequent optimizer trajectory.
+The parameter count stays at 33 because the five samples of an item share the layer weights. The
+dataset now has five items of five samples each, with no incomplete group. The initial mean loss is
+again `0.629263`: the same initial parameters are applied to the same 25 samples, grouped
+differently, which checks the grouping independently of the later optimizer trajectory.
 
-With the default `TrainOptions.samplesPerStep := 1`, an update consumes one item and therefore runs
-one vectorized forward and backward pass over five samples. Setting `samplesPerStep` above one
-would accumulate gradients across several of these tensor minibatches. Vectorization can change
-reduction order and performance, but it isn't an optimization flag applied to the first model.
+With the default `TrainOptions.samplesPerStep := 1`, an update consumes one item and so runs one
+vectorized forward and backward pass over five samples. Setting `samplesPerStep` above one
+accumulates gradients across several such minibatches. Vectorization can change the reduction order
+and the performance, and it changes the model's type, so it isn't an optimization flag that can be
+applied to the unbatched model.
 
-Our maintained CSV example is already batched this way:
+The maintained CSV example is batched in the same way:
 
 ```terminal
-# This CSV experiment uses tensor batches of five and its
-# own regression data.
+# Tensor batches of five on the example's own
+# regression data.
 python3 TorchLeanExamples/Data/generate_small_data.py
 scripts/lake.sh exe torchlean data_csv \
   --device cpu --batch 5 --steps 5 --seed 2026
@@ -741,66 +675,190 @@ steps=5 arithmetic=native scalar=Float32 loss=0.207376 -> 0.074301
 predict(batch=heldout) = [[0.293354], [0.293354], [0.293354], [0.293354], [0.293354]]
 ```
 
-Those five identical predictions aren't a bug: the held-out batch repeats one row five times, so a
-batched model answers it five times.
+The held-out batch repeats one row five times, so the batched model returns the same prediction
+five times. This experiment uses its own data and learning rate, so its numbers aren't comparable
+with the grid runs despite the matching architecture.
 
-This is a separate experiment from the grid above: its data and learning rate differ, despite
-the matching architecture.
+# Learning-Rate Schedules
 
-# Device Selection And Backend Profiles
+`Trainer.Schedule` provides constant rates, step and exponential decay, linear warm-up, cosine
+decay, cyclic triangles, one-cycle schedules, and warm-up followed by cosine decay. A schedule is
+indexed by the number of completed optimizer updates. The step schedule below halves a rate of
+`0.1` after every three updates:
 
-Programmatically, `Trainer.Config` extends `Trainer.RunConfig`, so the device can be set in the
-same record as the objective and seed. `withDevice` (inherited from `Session.Config`) checks the
-device against the table of maintained backend profiles and returns the checked `Session.Config` or
-the reason, and `{ run with toConfig := checked }` puts an accepted one back into the run:
+```lean (name := tfDecay)
+-- Index 0 is the rate of the first update, before any
+-- update has completed.
+def tfDecay := Trainer.Schedule.step 0.1 3 0.5
+
+#eval (List.range 10).map
+  tfDecay.rate
+```
+
+```leanOutput tfDecay (whitespace := lax)
+[0.100000, 0.100000, 0.100000, 0.050000, 0.050000, 0.050000,
+ 0.025000, 0.025000, 0.025000, 0.012500]
+```
+
+PyTorch's `StepLR(optimizer, step_size=3, gamma=0.5)` with initial optimizer rate `0.1` produces the
+same ten numbers on the same machine:
+
+```
+[0.1, 0.1, 0.1, 0.05, 0.05, 0.05, 0.025, 0.025, 0.025, 0.0125]
+```
+
+The agreement checks the indexing convention as well as the decay factor: the counter starts at
+zero, so the first decay occurs at index three. A step schedule requires a positive `stepSize`, and
+validation rejects zero before the schedule reaches the optimizer.
+
+Because the index counts optimizer updates, `samplesPerStep` doesn't change its meaning. The rate
+at index three is used after three updates whether each update consumed one sample, four
+accumulated samples or one tensor minibatch, and the index counts neither epochs nor rows read.
+When a schedule moves between these configurations, the number of examples per update has to be
+tracked separately, since the same sequence of rates can then act at very different points of a
+pass through the dataset.
+
+The same schedule attaches to a managed run through the `scheduler` field of
+`Trainer.TrainOptions` and to a session through the `scheduler` argument of `trainer.open`:
+
+```
+-- A managed run and a caller-driven session with the
+-- same schedule.
+def scheduledOptions : Trainer.TrainOptions :=
+  { steps := 10
+    scheduler := some tfDecay }
+
+def scheduledSession := trainer.open (scheduler := some tfDecay)
+```
+
+An attached schedule replaces the optimizer's configured learning rate for the whole run. With the
+model, data and seed fixed:
+
+```lean (name := tfScheduled)
+-- The scheduled run uses the tfDecay sequence in place of
+-- Adam's constant rate.
+#eval show IO Unit from do
+  IO.println "-- constant 0.03 from optim.adam"
+  let _ ← (tfTrainer 2026).train tfData { steps := 100 }
+  IO.println "-- tfDecay, starting from 0.1"
+  let _ ← (tfTrainer 2026).train tfData
+    { steps := 100, scheduler := some tfDecay }
+```
+
+```leanOutput tfScheduled
+-- constant 0.03 from optim.adam
+dataset size = 25
+mean_loss(before training) = 0.629263
+mean_loss(after training) = 0.043302
+-- tfDecay, starting from 0.1
+dataset size = 25
+mean_loss(before training) = 0.629263
+mean_loss(after training) = 0.364432
+```
+
+The scheduled run ends with a much higher loss. `tfDecay` starts at `0.1`, more than three times
+the constant rate, and by index 100 it has decayed far below `0.03`, so the comparison changes the
+entire sequence of rates. The schedule illustrates the indexing convention; these particular
+settings don't help this problem.
+
+Large-batch training can benefit from a gradual warm-up {Informal.citep goyal2017}[]. The next
+schedule combines linear warm-up with cosine annealing {Informal.citep sgdr2017}[]. With a peak of
+`0.001`, a floor of `0.0001`, four warm-up updates and twelve updates in total, the whole curve fits
+on one line:
+
+```lean (name := tfWarmup)
+-- Thirteen indices, so that the endpoint at index twelve is
+-- included.
+def tfWarmup :=
+  Trainer.Schedule.warmupCosine 0.001 0.0001 4 12
+
+#eval (List.range 13).map
+  tfWarmup.rate
+```
+
+```leanOutput tfWarmup (whitespace := lax)
+[0.000250, 0.000500, 0.000750, 0.001000, 0.001000, 0.000966,
+ 0.000868, 0.000722, 0.000550, 0.000378, 0.000232, 0.000134,
+ 0.000100]
+```
+
+Index 0 is `peak / warmupSteps`, index 3 reaches the peak, and index 12 is exactly the floor. The
+peak appears twice, at indices three and four, because the schedule has two pieces: the last
+warm-up update reaches the peak, and the cosine segment starts from it. The same function with
+pretraining-sized counts:
+
+```lean (name := tfPretraining)
+-- A few indices from warm-up and decay. Six-decimal
+-- printing hides the smallest rates.
+def tfPretraining :=
+  Trainer.Schedule.warmupCosine
+    0.0006 0.00006 2000 162761
+
+#eval [0, 1, 1000, 2000, 100000, 162761].map
+  tfPretraining.rate
+```
+
+```leanOutput tfPretraining (whitespace := lax)
+[0.000000, 0.000001, 0.000300, 0.000600, 0.000239, 0.000060]
+```
+
+At six decimals the first entry prints as zero, but it is $`3\times10^{-7}`, and the second is
+$`6\times10^{-7}`. Halfway through warm-up the rate is half the peak, at update 2000 it is the
+peak `0.0006`, and at the final update it is the floor `0.00006`. At and after `totalSteps`,
+`Schedule.rate` returns the floor exactly. A warm-up longer than the run is clamped to
+`totalSteps`. The scheduler changes optimizer state only, and doesn't depend on the model, the
+loss, the dataset or the device.
+
+# Devices And Backend Profiles
+
+`Trainer.Config` extends `Trainer.RunConfig`, so the device is set in the same record as the
+objective and the seed. Its `backend` field, inherited from `Session.Config`, selects the
+maintained backend profile of a device, and the run's device is that profile's device:
 
 ```lean (name := tfDevices)
--- Profile lookup returns either an accepted configuration
--- or the reason no profile was found.
+-- Selecting a device selects its maintained profile.
+-- Nothing runs until a session opens.
 #eval show IO Unit from do
   let run : Trainer.RunConfig :=
     { optimizer := optim.adam { lr := 0.03 } }
   for device in [Backend.Device.cpu, .cuda] do
-    match run.withDevice device with
-    | .ok checked =>
-        let onDevice : Trainer.RunConfig :=
-          { run with toConfig := checked }
-        IO.println s!"{onDevice.device.cliName}: accepted"
-    | .error message =>
-        IO.println s!"{device.cliName}: {message}"
+    let onDevice : Trainer.RunConfig :=
+      { run with backend := .maintained device }
+    let profile := onDevice.effectiveBackendProfile
+    IO.println s!"{onDevice.device.cliName}: {profile.name}"
 ```
 
 ```leanOutput tfDevices (whitespace := lax)
-cpu: accepted
-cuda: accepted
+cpu: checked_cpu
+cuda: libtorch_cuda
 ```
 
-Even the CPU-only guide build accepts `cuda` at this stage. `withDevice` checks whether a
-maintained profile exists, and opening a session later checks whether the binary can execute it.
-CUDA execution also requires a binary linked with the native runtime:
+The guide is built in the CPU profile, and it can still select `cuda` here, because selection
+doesn't execute anything. Opening a session checks whether the binary can execute the profile, and
+CUDA execution requires a binary linked with the native runtime:
 
 ```terminal
-# The CUDA request needs a native-runtime build; the report
-# records selected operation
-# providers.
+# A native-runtime build; the report lists the selected
+# operation providers.
 scripts/lake.sh -Kcuda=true exe torchlean quickstart_mlp \
   --device cuda --steps 20 --seed 2026 --show-backend
 ```
 
-`--show-backend` prints each selected capsule the first time the session selects it (the
-{ref "backend-selection"}[backend chapter] explains the profile, provider, VJP, and evidence fields
-in that report).
+`--show-backend` prints each capsule the first time the session selects it.
+{ref "run-configuration"}[Run Configuration] reads that report for this model, and
+{ref "backend-selection"}[Backend Selection] explains its profile, provider, VJP and evidence
+fields.
 
-# Model And Optimizer Checkpoints
+# Checkpoints
 
 A checkpoint stores every scalar as its exact bits in one binary format, for `Float32`, `Float`,
-configured binary formats, and complex values, on CPU and CUDA. No value passes through decimal
+configured binary formats and complex values, on CPU and CUDA. No value passes through decimal
 text. The expected state shapes come from the model, and every tensor must have the right shape and
 scalar count before the checkpoint is accepted:
 
 ```
--- Use this model's state shapes as the expected tensor
--- manifest for the loaded state.
+-- The model's state shapes are the expected manifest of
+-- the loaded state.
 def loadForThisModel (path : System.FilePath) :=
   let shapes :=
     nn.Sequential.stateShapes (nn.build 2026 tfModel)
@@ -812,16 +870,17 @@ The result is an `IO` action returning tensors whose dependent shape list is exa
 current state with `Checkpoint.State.save (← module.state) path` and installs a loaded one with
 `module.setState`.
 
-Loading requires an exact tensor manifest, so missing tensors, extra tensors, shape mismatches, and
-malformed scalar payloads are rejected before any state is installed. This matters when two models
-share an initial state prefix: a checkpoint for the larger model cannot be accepted as a checkpoint
-for the smaller one merely because the first few shapes agree.
+Loading requires an exact tensor manifest, so missing tensors, extra tensors, shape mismatches and
+malformed scalar payloads are rejected before any state is installed. In particular, when two
+models share a prefix of their state shapes, a checkpoint of the larger model isn't accepted for the
+smaller one.
 
-Here is the round trip, end to end, in a temporary directory that vanishes when the block finishes:
+A round trip through a temporary directory, which is deleted when the block finishes:
 
 ```lean (name := tfCheckpoint)
--- Restore into a differently seeded trainer so unchanged
--- fresh initialization would be visible.
+-- Restore into a trainer with another seed, so that an
+-- unchanged fresh initialization would show in the
+-- prediction.
 #eval show IO Unit from do
   let trained ← (tfTrainer 2026).train tfData
     { steps := 40 }
@@ -846,57 +905,58 @@ trained  = [0.275755]
 restored = [0.275755]
 ```
 
-Because the restoring trainer uses seed `999`, matching predictions show that loading replaced its
-initial state. `steps=0` says the restored result performed no updates. Both losses in the restored
-report are `0.103062`, which equals the trained run's final loss, because `Trainer.load` evaluates
-the supplied dataset once and doesn't copy a number it was handed.
+The restoring trainer uses seed `999`, so the matching predictions show that loading replaced its
+initial state. `steps=0` records that the restored result performed no updates. Both losses in the
+restored summary are `0.103062`, the trained run's final loss, because `Trainer.load` evaluates the
+supplied dataset once at the loaded parameters.
 
-Restoring the model reproduces the displayed prediction, but resuming update forty-one of the old
-Adam process would also require its optimizer history, which this model checkpoint doesn't contain.
+The restored model reproduces the prediction, but continuing with update 41 of the original Adam
+run would also require its optimizer state, which a model checkpoint doesn't contain.
 
-Supervised training paths wire the `loadCheckpoint?` and `saveCheckpoint?` fields of
-`Trainer.TrainOptions` into the checkpoint format selected by the runtime arithmetic. For example:
+Supervised training wires the `loadCheckpoint?` and `saveCheckpoint?` fields of
+`Trainer.TrainOptions` into the checkpoint format of the runtime arithmetic:
 
 ```
--- The per-call save path records model state after the
--- requested training updates.
+-- Save the model state after the requested updates.
 def saveClassifier : Trainer.TrainOptions :=
   { steps := 200
     logEvery := 25
     saveCheckpoint? := some "artifacts/classifier.state" }
 ```
 
-You can also write the same file after the fact with `trained.save` and read it back with
+The same file can be written after training with `trained.save` and read back with
 `Trainer.load`. Loading through `loadCheckpoint?` continues training from the stored parameters.
-Loading through `Trainer.load` instead produces a result whose `steps` is zero and whose two losses
-are both the mean loss of the restored parameters on the supplied data, as printed above.
+Loading through `Trainer.load` produces a result with `steps` zero and both losses equal to the
+mean loss of the restored parameters on the supplied data, as above.
 
-This is a *model-state* checkpoint, not a complete training snapshot. The eager CUDA runtime can
-save Adam or AdamW moments and step counters separately with `Checkpoint.Optimizer.save`, then
-restore them with `Checkpoint.Optimizer.load`. That binary file records the optimizer kind, the
-moment-defining hyperparameters, every parameter shape, the `requiresGrad` mask, and the eager
-session's random counter. Loading rejects a different optimizer configuration or parameter schema
-instead of silently attaching moments to the wrong model. Integer metadata and float32 payloads are
-encoded little-endian, and a save is written to a fresh sibling file before it replaces the
-destination. Its format is version
-5.
+This is a *model-state* checkpoint, not a complete training snapshot. A session writes the complete
+one with `saveRun` and continues from it with `loadRun`: the parameters, the state of every
+optimizer (on the host or on the GPU), the random counter and the step count. `loadRun` refuses a
+run saved with other settings, in another scalar, or with a model of another identity
+(`nn.Sequential.identity`: the operations its forward issues in training and in evaluation mode,
+and its constants as the run's scalar holds them), such as a model with the same parameters and a
+different activation. The eager CUDA runtime can also save the optimizer state held on a GPU with
+`Checkpoint.Optimizer.save` and restore it with `Checkpoint.Optimizer.load`. Both write blocks of
+numbers and byte strings whose decoding inverts their encoding by theorem
+(`Checkpoint.Blocks.decode_encode`). Loading rejects a different parameter schema or Adam
+configuration instead of attaching moments to the wrong model, and a save is written to a fresh
+sibling file before it replaces the destination.
 
-Even that optimizer file isn't a complete training snapshot. Replaying the next batch also needs
-the loader or stream position and any external generator state. The eager dropout counter is saved
-when the caller supplies it, but a file saved without it loads with a warning and can't reproduce
-stochastic continuation. Interpreting the result also needs the model, preprocessing, arithmetic
-semantics, backend profile, and device. A model-state checkpoint remains appropriate for inference
-or a fresh optimizer run. Pairing it with native optimizer state resumes more of an Adam
-trajectory, but only the state that those two files contain.
+Even the optimizer file isn't a complete training snapshot. Replaying the next batch also needs the
+loader or stream position and any external generator state; the eager dropout counter is always in
+the file. Interpreting the result also needs the model, the preprocessing, the arithmetic, the
+backend profile and the device. A model-state checkpoint is the right artifact for inference or a
+fresh optimizer run. Together with the native optimizer state it resumes more of an Adam
+trajectory, but only the state those two files contain.
 
 # Custom Training Loops
 
-`trainer.train` owns the optimizer loop. For custom control at the same API level, open the trainer
-as a session and own the loop in the calling program:
+`trainer.train` owns the optimizer loop. For custom control at the same level of the API, open the
+trainer as a session and write the loop in the calling program:
 
 ```lean (name := tfSession)
--- Own the six updates explicitly, then measure the full
--- dataset at the resulting parameters.
+-- Six explicit updates, then the full dataset at the
+-- resulting parameters.
 #eval show IO Unit from do
   let session ← (tfTrainer 2026).open
   let stream ← tfData.materialize (α := Float)
@@ -920,12 +980,12 @@ step 5: loss = 0.001398
 mean loss after 6 updates = 0.476638
 ```
 
-All six update lines report pre-update losses on neighboring grid points. The final `eval` instead
-measures all 25 samples at the parameters reached after those updates, returning `0.476638` against
-an initial mean of `0.629263`. So the low losses on several visited samples coexist with a much
-larger dataset mean. A custom loop can measure both by choosing when to call `eval`.
+The six update lines report pre-update losses on neighboring grid points. The final `eval` measures
+all 25 samples at the parameters reached after those updates, `0.476638` against an initial mean of
+`0.629263`. The low losses on the visited samples coexist with a much larger dataset mean, and a
+custom loop can measure both by choosing when to call `eval`.
 
-`Trainer.Session` exposes:
+`Trainer.Session` provides:
 
 ```
 -- State and measurements can be queried between updates
@@ -935,43 +995,42 @@ Session.steps
 Session.predict
 Session.loss
 Session.eval
+Session.bind
 Session.state
 Session.save
 Session.load
 Session.finish
 ```
 
-Use it when the program needs a custom accumulation policy, multiple losses, generated batches,
-reinforcement-learning interaction, or detailed instrumentation. Generated batches become the
-nonempty sample arrays passed to `step` with `(batch := true)`. Simulator outputs can supply
-samples when their shapes and the configured objective fit this interface, but a PINN residual may
-require coordinate derivatives in a custom objective. Add `(loss := true)` for the mean pre-update
-loss as a host `Float`. Evaluation over a `Data.SampleStream` uses
+A session is the right interface for a custom accumulation policy, several losses, generated
+batches, reinforcement-learning interaction or detailed instrumentation. Generated batches are the
+nonempty sample arrays passed to `step` with `(batch := true)`. Simulator outputs can supply samples
+when their shapes and the configured objective fit this interface, but a PINN residual may need
+derivatives with respect to coordinates and hence a custom objective. `(loss := true)` returns the
+mean pre-update loss as a host `Float`. Evaluation over a `Data.SampleStream` uses
 `session.loss stream (batch := true)` and returns zero for an empty stream.
 
-`trainer.train` itself opens a session, loops over `step`, and calls `finish`. Writing that loop
-gives us access to the live parameters between updates, with the same model and autograd semantics.
-`finish` packages them as the usual `Trainer.Result`.
+`trainer.train` itself opens a session, loops over `step` and calls `finish`. Writing the loop by
+hand gives access to the live parameters between updates, with the same model and autograd
+semantics, and `finish` packages them as the usual `Trainer.TrainedModel`.
 
-Loading into an existing session has a different lifecycle from constructing a restored result.
-`Session.load` replaces the model parameters and buffers but keeps that session's optimizer history
-and completed-step counter. This is useful only when those retained values are intentional: old Adam
-moments will affect the next update of the loaded parameters. Open a fresh session when the desired
-experiment is a fresh optimizer run from saved weights. Saving and loading model state alone does
-not decide that policy for the caller.
+Loading into an existing session differs from constructing a restored result. `Session.load`
+replaces the model parameters and buffers but keeps the session's optimizer history and
+completed-step counter, so old Adam moments affect the next update of the loaded parameters. For a
+fresh optimizer run from saved weights, open a fresh session.
 
-## Training In Another Precision
+# Training In Other Scalar Types
 
-The quickstart MLP uses `Float32`. A typed CPU session can instead keep any configured FloatLib
-binary
-format through its parameters, predictions, loss, gradients, and optimizer state. For a concrete
-example, take $`a = 1 + 2^{-100}` and the model $`x \mapsto ax+a`. Binary64 would round $`a` to one
-before training starts, while binary128 retains it.
+The managed trainer runs in binary32 by default, and its `precision` field selects binary64,
+binary16 or bfloat16 instead ({ref "run-configuration"}[Run Configuration]). For any other FloatLib
+binary format, a typed CPU session `trainer.open (.cpu α)` keeps the parameters, predictions,
+losses, gradients and optimizer state in `α`.
 
-For input two and target zero, mean squared error is $`(2w+b)^2`. At $`w=b=a`, its parameter
-gradients are $`12a` and $`6a`. A step of size $`1/16` therefore leaves
-$`w=a/4` and $`b=5a/8`, giving prediction $`9a/8`. These parameters, gradients, and the final
-prediction fit in binary128:
+As an example, take $`a = 1 + 2^{-100}` and the model $`x \mapsto ax+a`. Binary64 rounds $`a` to
+one before training starts, while binary128 retains it. For input two and target zero, the mean
+squared error is $`(2w+b)^2`. At $`w=b=a` its gradients with respect to $`w` and $`b` are $`12a`
+and $`6a`, so an SGD step of size $`1/16` gives $`w=a/4` and $`b=5a/8`, and the prediction at two
+is $`9a/8`. These parameters, gradients and the final prediction are representable in binary128:
 
 ```lean (name := tfWideSession)
 abbrev TrainingScalar :=
@@ -981,14 +1040,14 @@ abbrev TrainingScalar :=
 def tfWideStep : IO (Option Rat) := do
   let model := nn.build 0 (nn.linear 1 1)
   let trainer := Trainer.create model
-    { objective := mse
+    { objective := .mse
       optimizer := optim.sgd { lr := 0.0625 } }
   let a : TrainingScalar :=
     Rat.cast (1 + 1 / (2 ^ 100 : Nat) : Rat)
   let state : TensorPack TrainingScalar
       (nn.Sequential.stateShapes model) := .fill a
-  let session ← trainer.openTyped
-    (α := TrainingScalar) (initialState? := some state)
+  let session ← trainer.open (.cpu TrainingScalar)
+    (initialState? := some state)
   let input : Tensor TrainingScalar [1] := [2]
   let sample : Sample.Supervised TrainingScalar [1] [1] :=
     { input, target := Tensor.zeros [1] }
@@ -1008,161 +1067,77 @@ def tfWideStep : IO (Option Rat) := do
 true
 ```
 
-This exact rational comparison observes the small increment that a printed `Float` would lose.
-`session.finish` preserves the typed losses and freezes the current parameters, so later updates to
-the session leave that result unchanged. `session.save`, `session.load`, and the finished result's
-`save` use the selected scalar's exact checkpoint encoding.
+The comparison is exact over `Rat`, so it observes the increment $`2^{-100}` that a printed `Float`
+would lose. `session.finish` keeps the typed losses and freezes the current parameters, so later
+updates to the session leave the result unchanged. `session.save`, `session.load` and the finished
+result's `save` use the exact checkpoint encoding of the selected scalar.
 
 Typed sessions run on the CPU. Their optimizer and scheduler coefficients are configured as `Float`
-and converted into the selected scalar, and the rate above is exactly representable in both. For a
-coefficient that itself needs extra precision, use `nn.sgdStep` with typed parameters and gradients
-(as in the {ref "tensors-shapes"}[tensor chapter]). Without that initial state, seeded
-initialization starts with the model's stored `Float` values, even in a typed session. A typed
-session doesn't supply a verifier or a CUDA provider.
+and converted into the selected scalar; the rate $`1/16` above is exact in both. For a coefficient
+that itself needs extra precision, use `nn.sgdStep` with typed parameters and gradients (as on the
+{ref "tensors-shapes"}[Tensors] page). Without an explicit initial state, seeded initialization
+starts from the model's stored `Float` values, even in a typed session. A typed session doesn't
+supply a verifier or a CUDA provider.
 
-## Learning-Rate Schedules
+# Mixed Element Types
 
-`Trainer.Scheduler.Config` provides constant rates, step and exponential decay, linear warm-up,
-cosine decay, cyclic triangles, one-cycle schedules, and warm-up followed by cosine decay. Here
-a step schedule halves a rate of `0.1` after every three completed optimizer updates:
+A tensor has one element type, but a training problem can use several. Language models are the
+standard case: parameters, logits and the scalar loss use a floating-point type `α`, while input
+and target tokens are bounded indices such as `Fin vocab`. The objective API keeps the two types
+apart:
 
-```lean (name := tfDecay)
--- Index the schedule by completed updates, including zero
--- before the first update.
-def tfDecay := Trainer.Scheduler.Config.step 0.1 3 0.5
-
-#eval (List.range 10).map
-  tfDecay.rate
+```lean (name := tfPackStep)
+-- The step takes β-valued data, while the objective and the
+-- parameters use α.
+#check @nn.ObjectiveModule.packStep
 ```
 
-```leanOutput tfDecay (whitespace := lax)
-[0.100000, 0.100000, 0.100000, 0.050000, 0.050000, 0.050000,
- 0.025000, 0.025000, 0.025000, 0.012500]
+```leanOutput tfPackStep (whitespace := lax)
+@nn.ObjectiveModule.packStep : {α β : Type} →
+  [inst : Storage α] →
+    [inst_1 : Storage β] →
+      [Context α] →
+        [FromFloat α] →
+          {stateShapes inputShapes dataInputShapes : List Shape} →
+            nn.ObjectiveModule α β stateShapes inputShapes dataInputShapes →
+              optim.Config →
+                IO (TensorPack α inputShapes → TensorPack β dataInputShapes → IO Unit)
 ```
 
-PyTorch's `StepLR(optimizer, step_size=3, gamma=0.5)` with initial optimizer rate `0.1` produces the
-same ten numbers on the same box:
+The outer `IO` action creates a reusable step function that takes a pack of `α` inputs and a pack
+of `β` data tensors. A language model has no `α` inputs and two `β` tensors, the input and target
+tokens, and the step updates the module state and returns `Unit`. A character-level GPT uses this
+interface in {src "TorchLeanExamples/Models/Sequence/CharGPT.lean"}[`CharGPT.lean`]:
 
 ```
-[0.1, 0.1, 0.1, 0.05, 0.05, 0.05, 0.025, 0.025, 0.025, 0.0125]
+-- Token tensors stay discrete; logits and losses are
+-- floating point.
+let trainStep ← module.packStep <|
+  optim.adamW { lr := train.training.lr }
+let evaluateLoss ← module.dataLossEvaluator evalDef
+let predict ← module.indexedPredictor model
+trainStep Pack.nil (Pack.pair inputTokens targetTokens)
 ```
 
-These matching sequences check the schedule's indexing as well as its decay factor. Its counter is
-zero-indexed, which is why the first decay occurs at index three. Attaching a step schedule
-requires a positive `stepSize`, and validation rejects zero before it reaches the optimizer.
-Because the schedule is indexed by completed optimizer updates, `samplesPerStep` doesn't change its
-meaning.
+`inputTokens` and `targetTokens` keep their discrete element type, while the loss and the logits use
+`α`. `dataLossEvaluator` creates a reusable evaluator for repeated loss measurements on the trained
+state. These functions hide the heterogeneous runtime context and the session lifecycle.
+`TensorPack` is the typed representation of a list of differently shaped tensors: the step takes
+its inputs and data as packs, built with `Pack.nil`, `Pack.singleton` and `Pack.pair`, while the
+loss evaluator and the predictor take plain tensors.
 
-Consequently, the rate at index three is used after three optimizer updates, whether each update
-consumed one sample, four accumulated samples, or one tensor minibatch. It isn't indexed by epochs
-or by the number of rows read. When moving a schedule between these configurations, keep track of
-how many examples each update represents, because an unchanged sequence of learning rates can act
-at very different points in a pass through the dataset.
+The distinction between `α` and `β` is computational as well as notational. A token selects a row
+of an embedding table; that row holds floating-point parameters that receive gradients, while the
+integer index is not a parameter. The step's only observable effect is the updated module state,
+hence its `Unit` result. Use the loss evaluator for a scalar measurement and the predictor for the
+full output tensor.
 
-One schedule attaches both to a high-level run through the `scheduler` field of
-`Trainer.TrainOptions` and to a caller-driven session through the `scheduler` argument of
-`trainer.open`:
+# Option Validation
 
-```
--- The same schedule can be attached to a managed run or a
--- caller-driven live session.
-def scheduledOptions : Trainer.TrainOptions :=
-  { steps := 10
-    scheduler := some tfDecay }
-
-def scheduledSession := trainer.open (scheduler := some tfDecay)
-```
-
-Attaching the schedule replaces the optimizer's configured learning rate for the whole run. This
-comparison keeps the model, data, and seed fixed:
-
-```lean (name := tfScheduled)
--- The scheduled run replaces the constant Adam rate with
--- the entire tfDecay sequence.
-#eval show IO Unit from do
-  IO.println "-- constant 0.03 from optim.adam"
-  let _ ← (tfTrainer 2026).train tfData { steps := 100 }
-  IO.println "-- tfDecay, starting from 0.1"
-  let _ ← (tfTrainer 2026).train tfData
-    { steps := 100, scheduler := some tfDecay }
-```
-
-```leanOutput tfScheduled
--- constant 0.03 from optim.adam
-dataset size = 25
-mean_loss(before training) = 0.629263
-mean_loss(after training) = 0.043302
--- tfDecay, starting from 0.1
-dataset size = 25
-mean_loss(before training) = 0.629263
-mean_loss(after training) = 0.364432
-```
-
-With the schedule, the run finishes with a substantially higher loss. `tfDecay` starts at `0.1`,
-more than three times the rate configured in `optim.adam`, and by index 100 it has decayed far
-below `0.03`. This experiment changes the entire learning-rate sequence. The schedule is useful for
-exposing the indexing convention, but these settings don't improve this run.
-
-Large-batch training can benefit from a gradual warm-up {Informal.citep goyal2017}[].
-Here we combine warm-up with cosine annealing
-{Informal.citep sgdr2017}[]. On a deliberately tiny configuration, with a peak of `0.001`, a floor
-of `0.0001`, four warm-up updates and twelve total, the whole curve fits on one line:
-
-```lean (name := tfWarmup)
--- Include the endpoint at index twelve to show where cosine
--- decay reaches its floor.
-def tfWarmup :=
-  Trainer.Scheduler.Config.warmupCosine 0.001 0.0001 4 12
-
-#eval (List.range 13).map
-  tfWarmup.rate
-```
-
-```leanOutput tfWarmup (whitespace := lax)
-[0.000250, 0.000500, 0.000750, 0.001000, 0.001000, 0.000966,
- 0.000868, 0.000722, 0.000550, 0.000378, 0.000232, 0.000134,
- 0.000100]
-```
-
-Index 0 is `peak / warmupSteps`, index 3 reaches the peak, and index 12 is the floor exactly.
-
-Because the function has two pieces, the peak repeats at indices three and four: the last warm-up
-update reaches it, and the cosine segment starts at that same peak before descending. Requesting
-thirteen indices displays both the twelve-update interval and its endpoint at index twelve. This
-small example makes these boundary conventions visible before the longer configuration compresses
-them into a handful of printed samples. A longer illustrative pretraining schedule uses the same
-function with larger counts:
-
-```lean (name := tfPretraining)
--- Sample both warm-up and decay indices. Six-decimal
--- printing can hide the smallest rates.
-def tfPretraining :=
-  Trainer.Scheduler.Config.warmupCosine
-    0.0006 0.00006 2000 162761
-
-#eval [0, 1, 1000, 2000, 100000, 162761].map
-  tfPretraining.rate
-```
-
-```leanOutput tfPretraining (whitespace := lax)
-[0.000000, 0.000001, 0.000300, 0.000600, 0.000239, 0.000060]
-```
-
-At six decimals the first entry looks like zero, but it is $`3\times10^{-7}`, and the second is
-$`6\times10^{-7}`. Halfway through warm-up the rate is half the peak, at update 2000 it is the peak
-`0.0006`, and at the final update it is the floor `0.00006`. At and after `totalSteps`,
-`Config.rate` returns the floor exactly. The scheduler changes optimizer state only. It doesn't
-depend on a particular model, loss, dataset, or device. If the requested warm-up is longer than the
-run, TorchLean clamps it to `totalSteps`.
-
-# Training Option Validation
-
-An update that consumes zero samples has no meaning, so `TrainOptions.validate` refuses it before
+An update that consumes zero samples is meaningless, so `TrainOptions.validate` rejects it before
 any tape is built:
 
 ```lean +error (name := tfBadOptions)
--- Reject an update with no contributing samples before
--- constructing its training tape.
 #eval show IO Unit from do
   let trained ← (tfTrainer 2026).train tfData
     { steps := 5, samplesPerStep := 0 }
@@ -1180,32 +1155,30 @@ $ scripts/lake.sh exe torchlean quickstart_mlp --device cpu --steps 0 --seed 202
 error: quickstart_mlp: --steps must be > 0
 ```
 
-{src "TorchLean/NN/CLI/Command.lean"}[`TorchLean.CLI.orThrow`] converts a parse failure to an
-`IO` exception, adding the command name only if the message does not already include it. To inspect
-initialization without updates, use a session evaluation as shown next.
+{src "TorchLean/NN/CLI/Command.lean"}[`TorchLean.CLI.orThrow`] turns a parse failure into an `IO`
+exception and prefixes the command name unless the message already contains it. Initialization
+alone is inspected with a session evaluation, as in the next section.
 
-# Training Experiments
+# Experiments
 
-Keep the held-out point fixed and change one thing about the training run at a time.
-That lets us see what came from initialization, the optimizer, or the choice of samples.
+The experiments below keep the held-out point and the dataset fixed and change one aspect of the
+run at a time, to separate the effects of initialization, the optimizer and the choice of samples.
 
 ## Initialization Only
 
-You do not need a zero-step run for this, because the quickstart already evaluates the untrained
-model on the held-out point and prints both:
+The quickstart already evaluates the untrained model at the held-out point, so no zero-step run is
+needed for it:
 
 ```terminal +output
 untrained(heldout) = [-0.047640]
 trained(heldout) = [0.189033]
 ```
 
-For the initial loss on the whole dataset, `mean_loss(before training)` in any run is exactly that
-number, measured before the first update. If you want it without training at all, open a session and
-evaluate the dataset before any step:
+The initial loss on the whole dataset is the `mean_loss(before training)` line of any run, measured
+before the first update. Without any training, open a session and evaluate the dataset before the
+first step:
 
 ```lean (name := tfInitializationOnly)
--- Evaluate the initialized model without ever asking the
--- session to update it.
 #eval show IO Unit from do
   let session ← (tfTrainer 2026).open
   IO.println s!"initial loss = {← session.eval tfData}"
@@ -1216,13 +1189,12 @@ initial loss = 0.629263
 
 ## Seed Sensitivity
 
-Changing the seed changes the initialized weights, while the biases keep their zero initialization.
-Because the dataset is a deterministic grid consumed in order, this experiment isolates
-initialization:
+Changing the seed changes the initial weights, while the biases stay at zero. The dataset is a
+deterministic grid consumed in order, so this experiment isolates initialization:
 
 ```lean (name := tfSeeds)
--- The deterministic sample order stays fixed while each
--- seed changes initial weights.
+-- The sample order is fixed; only the initial weights
+-- change with the seed.
 #eval show IO Unit from do
   for seed in [2026, 2027, 2028] do
     IO.println s!"-- seed {seed}"
@@ -1245,22 +1217,22 @@ mean_loss(before training) = 0.448431
 mean_loss(after training) = 0.043052
 ```
 
-After the same 100 updates, the best and worst final losses differ by a factor of about 1.2, while
-the initial losses range from `0.328121` to `0.629263`. This experiment measures sensitivity to
-initialization, but identifying which ReLU activation patterns or parameter updates caused the
-spread would require inspecting those runs. Comparing optimizers across several seeds gives a fuller
-account than selecting one final loss.
+After the same 100 updates the best and worst final losses differ by a factor of about 1.2, while
+the initial losses range from `0.328121` to `0.629263`. Explaining the spread, for instance through
+the ReLU activation patterns of each run, would require inspecting the runs themselves. The same
+caution applies to the optimizer comparison below: several seeds give a fuller picture than one
+final loss.
 
 ## Optimizer Sensitivity
 
-Keep the model, seed, dataset, and step count fixed and change only the optimizer:
+With the model, seed, dataset and step count fixed, only the optimizer changes:
 
 ```lean (name := tfOptimizers)
--- Compare SGD and Adam from the same seeded model using the
+-- SGD and Adam from the same initial parameters, with the
 -- same number of updates.
 def tfSgdTrainer : Trainer [2] [1] :=
   Trainer.create tfModel
-    { objective := mse
+    { objective := .mse
       optimizer := optim.sgd { lr := 0.03 }
       seed := 2026 }
 
@@ -1283,14 +1255,13 @@ mean_loss(after training) = 0.056843
 ```
 
 Both runs start from the same parameters and visit the same samples in the same order. After 100
-updates Adam ends lower, at
-`0.043302` against `0.056843`. PyTorch, running the same recipe from its own initialization,
-reports the same ordering with different magnitudes: `0.510072 -> 0.013152` for Adam against
-`0.510072 -> 0.049435` for SGD. This comparison fixes the update count. It does not compare
-wall-clock time or tune the two optimizers separately.
+updates Adam ends lower, at `0.043302` against `0.056843`. PyTorch, running the same recipe from its
+own initialization, gives the same ordering with different magnitudes: `0.510072 -> 0.013152` for
+Adam against `0.510072 -> 0.049435` for SGD. The comparison fixes the number of updates; it
+doesn't compare wall-clock time or tune the two optimizers separately.
 
-These runs describe this model on this grid for a fixed number of updates. The point
-$`(0.25,-0.75)` gives us one check between grid lines. Claims about convergence from every
-initialization or behavior throughout an input region need the hypotheses developed in
-{ref "optimization-theory"}[the optimization chapter] and {ref "certificates"}[the certificate
-chapters].
+These runs describe one model on one grid for a fixed number of updates, and the point
+$`(0.25,-0.75)` is a single check between grid lines. Statements about convergence from every
+initialization, or about behavior throughout an input region, need the hypotheses developed in
+{ref "optimization-theory"}[Optimization Theory] and {ref "certificates"}[Verification
+Certificates].

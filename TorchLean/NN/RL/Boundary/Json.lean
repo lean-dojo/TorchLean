@@ -7,7 +7,6 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.Boundary
-public import TorchLean.NN.PyTorch.Import
 public import TorchLean.NN.Json
 
 /-!
@@ -17,9 +16,8 @@ The JSON side of the RL trust boundary reads a small rollout schema that is easy
 Python and validates each transition against the contract in
 `TorchLean.NN.RL.Boundary`.
 
-Proof files need the contract and checker semantics but not the parser or the PyTorch import layer
-it pulls in, so the loader has its own module. Runtime bridges import it when they load external
-rollouts.
+Proof files need the contract and checker semantics but not the parser, so the loader has its own
+module. Runtime bridges import it when they load external rollouts.
 -/
 
 @[expose] public section
@@ -33,7 +31,7 @@ open Lean
 open Lean.Json
 
 /-!
-## JSON loading (one simple interchange format)
+## JSON loading
 
 The schema is small and easy to emit from Python:
 
@@ -41,67 +39,69 @@ The schema is small and easy to emit from Python:
 {
   "transitions": [
     {
-      "obs": <nested arrays matching obsShape>,
+      "obs": <nested arrays matching observationShape>,
       "action": <nat>,
       "reward": <float>,
       "terminated": <bool>,
       "truncated": <bool>,
-      "next_obs": <nested arrays matching obsShape>
+      "next_obs": <nested arrays matching observationShape>
     },
     ...
   ]
 }
 ```
 
-The schema is one supported integration path, a practical “lowest common denominator” that is easy
-to diff and validate.
+The schema is one supported integration path. It is plain JSON, so a rollout file can be diffed
+and validated outside Lean.
 
 We wrote the schema by hand around the values of Gymnasium's `Env.step`
 (https://gymnasium.farama.org/api/env/), minus `info`, and `scripts/rl/gymnasium_server.py`
 emits it with `allow_nan=False` and zero-based actions. `reward` must be a JSON number. The action
-goes through `Json.parseNatStrict`, so `1.00` and `1e3` read as 1 and 1000 and `1.5` is refused,
-cases that `TorchLean.Test.RL.checkStrictNaturalJson` runs.
+and the counts of the Gymnasium client are read under `naturalPolicy`, so `1.00` and `1e3` read as
+1 and 1000, and `1.5` is refused, as are `2^53 + 1` and `2^64 - 1`, which binary64 rounds, cases
+that `TorchLeanTest.Interop.RL.checkNatPolicies` runs.
 -/
 
 /-!
 ### Tensor parser
 
 The trust-boundary loader and runtime bridges such as the Gymnasium subprocess client read
-naturals, Booleans and floats through `Json` and tensors through `parseTensorE`. It returns
+naturals, Booleans and floats through `Json` and tensors through `tensorOfJson`. It returns
 `Except String ...` for pure loaders, and `IO` code lifts the result with `IO.ofExcept`.
 -/
+
+/-- The naturals of the rollout schema: those below `2 ^ 64` that binary64 represents exactly,
+written with or without decimal places. -/
+def naturalPolicy : Json.NatPolicy := { bound := some (2 ^ 64), binary64 := true }
 
 /--
 Parse a JSON value as a typed tensor of shape `s`.
 
-The value uses TorchLean's nested-array tensor encoding (`PyTorch.parseTensor`), the one the
-Python bridges write, and a value that does not parse at shape `s` gives an error naming `field`.
+The value uses TorchLean's nested-array tensor encoding of JSON numbers
+(`Json.tensorOf Json.floatNumber`), the one the Python bridges write, and a value that does not
+parse at shape `s` gives an error naming `field` and the index path of the value refused.
 -/
-def parseTensorE (field : String) (s : Shape) (j : Json) : Except String (Tensor Float s) :=
-  match PyTorch.parseTensor s j with
-  | some t => .ok t
-  | none =>
-    .error s!"RL boundary: `{field}` did not match the expected shape {s}."
+def tensorOfJson (field : String) (s : Shape) (j : Json) : Except String (Tensor Float s) :=
+  Json.tensorOf Json.floatNumber s!"RL boundary: {field}" s j
 
 /-- Parse one transition object of the rollout schema and validate it with `checkTransition`. -/
-def parseTransitionJson {obsShape : Shape} {nActions : Nat}
-    (c : Contract obsShape nActions) (j : Json) :
-    Except String (Transition obsShape nActions) := do
+def transitionOfJson {observationShape : Shape} {nActions : Nat}
+    (c : Contract observationShape nActions) (j : Json) :
+    Except String (CheckedTransition c) := do
   let ctx := "RL boundary: transition"
   let o ← Json.object ctx j
 
   let obsJ ← Json.field ctx "obs" o
   let nextObsJ ← Json.field ctx "next_obs" o
-  let action ← Json.parseNatStrict s!"{ctx}.action" (← Json.field ctx "action" o)
+  let action ← Json.nat s!"{ctx}.action" (← Json.field ctx "action" o) naturalPolicy
   let reward ← Json.floatField ctx "reward" o
   let terminated ← Json.boolField ctx "terminated" o
   let truncated ← Json.boolField ctx "truncated" o
 
-  let obs ← parseTensorE (field := "obs") obsShape obsJ
-  let nextObs ← parseTensorE (field := "next_obs") obsShape nextObsJ
+  let obs ← tensorOfJson (field := "obs") observationShape obsJ
+  let nextObs ← tensorOfJson (field := "next_obs") observationShape nextObsJ
 
-  checkTransition (obsShape := obsShape) (nActions := nActions) c obs nextObs action reward
-    terminated truncated
+  checkTransition c obs nextObs action reward terminated truncated
 
 /-- Read the JSON object in the rollout file at `path` and return its `transitions` array. -/
 def readRolloutTransitions (path : String) : IO (Array Json) := do
@@ -117,12 +117,12 @@ Load a rollout file and validate every transition, returning one result per entr
 A failed transition does not stop the others, so widget-style debugging can show a *summary* of
 all violations.
 -/
-def loadRolloutAll {obsShape : Shape} {nActions : Nat}
+def loadRolloutAll {observationShape : Shape} {nActions : Nat}
     (path : String)
-    (c : Contract obsShape nActions) :
-    IO (Array (Except String (Transition obsShape nActions))) := do
+    (c : Contract observationShape nActions) :
+    IO (Array (Except String (CheckedTransition c))) := do
   let transitionsArr ← readRolloutTransitions path
-  pure (transitionsArr.map (parseTransitionJson c))
+  pure (transitionsArr.map (transitionOfJson c))
 
 end Boundary
 end RL

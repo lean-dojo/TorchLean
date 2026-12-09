@@ -10,6 +10,19 @@ from pathlib import Path
 import subprocess
 
 
+#: The status of the finding of each check when that check passed. Every other status, and every
+#: status of a check not named here, is a failure.
+PASSED = {"types": "checked", "execute": "executed", "compare": "compared"}
+
+#: The statuses a finding may have.
+STATUSES = frozenset(PASSED.values()) | {"failed", "unsupported"}
+
+
+def passed(finding: dict) -> bool:
+    """Whether the finding `finding` of a validated report records a passed check."""
+    return finding["status"] == PASSED.get(finding["name"])
+
+
 class Checker:
     """Resolve the checker once.
 
@@ -68,17 +81,26 @@ class Checker:
         self._run(["--op-table", str(path), *names])
         return path.read_text(encoding="utf-8")
 
-    def check(self, source: str, requests: Sequence[str], directory: Path) -> dict:
-        """Validate the report identically for native and subprocess calls."""
+    def check(self, source: str, requests: Sequence[str], directory: Path, *,
+              bitwise: bool = False) -> dict:
+        """Run the checks `requests` and validate the report the same way for native and
+        subprocess calls. With `bitwise` set, `compare` also compares the bit patterns of NaNs.
+
+        The report must name the requested checks in order, give each finding a known status and a
+        message, and give the verdict `ok` exactly when every finding has its check's passing
+        status, and a subprocess must exit with 0 exactly then.
+        """
         status = None
         stderr = ""
         if self._native is None:
             path = directory / "artifact.json"
             path.write_text(source, encoding="utf-8")
-            result = self._run([str(path), *requests], report=True)
+            flags = ["--bitwise"] if bitwise else []
+            result = self._run([*flags, str(path), *requests], report=True)
             output, stderr, status = result.stdout, result.stderr, result.returncode
         else:
-            output = self._native.check(source, json.dumps(list(requests)))
+            output = self._native.check(
+                source, json.dumps({"checks": list(requests), "bitwise": bitwise}))
         try:
             report = json.loads(output)
         except (json.JSONDecodeError, TypeError) as error:
@@ -90,6 +112,11 @@ class Checker:
                 or [item.get("name") for item in findings] != list(requests)
                 or type(report.get("ok")) is not bool):
             raise RuntimeError("checker report does not cover the requested checks")
+        if not all(item.get("status") in STATUSES and isinstance(item.get("message"), str)
+                   for item in findings):
+            raise RuntimeError("checker report has a finding without a known status and message")
+        if report["ok"] != all(passed(item) for item in findings):
+            raise RuntimeError("checker verdict conflicts with the statuses of its checks")
         if status is not None and (status == 0) != report["ok"]:
             raise RuntimeError("checker exit status conflicts with its verification report")
         return report

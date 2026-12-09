@@ -14,8 +14,8 @@ public import TorchLean.CUDA.Kernel.Program
 The expression language of kernels compares and loads scalars, but it has no operation that reads
 the word of a scalar and no transcendental function. A `Table` lets a kernel compute a unary
 function `f` of a scalar type of at most `Table.maxWidth` bits from comparisons and loads alone.
-Its keys are scalars of the type, which the search reads as if they increased, and its values are
-the results at the keys. `Table.apply` reads both from two inputs of the kernel and finds its
+Its keys are scalars of the type, which the search treats as increasing, and its values are the
+results at the keys. `Table.apply` reads both from two inputs of the kernel and finds its
 argument among the keys by a binary search unrolled into one load and one comparison for each
 of the `depth` halvings of its `2 ^ depth` keys. Two kinds of input skip the search. One is an
 input that is not equal to itself, a NaN. The other is an input equal to the scalar `zero`, so
@@ -28,7 +28,7 @@ NaN input made quiet with its sign and payload, which is `x + 0` in the arithmet
 Nothing in a `Table` says that its keys are sorted or that its search finds its input, and we prove
 neither. `Table.make` evaluates `f` once at every word of the type, builds a candidate table, runs
 it at every word and returns it only when it gives `f` at every one, bit for bit
-(`Table.eval_eq_of_check`). At the NaNs the candidate tries the input, the input plus `zero`, the
+(`Table.check_sound`). At the NaNs the candidate tries the input, the input plus `zero`, the
 result at the first NaN, the negation of the input, `zero` minus the input and that first result
 divided by the input, in this order, and keeps the first that is `f` at all of them. It does the
 same at the inputs equal to `zero`, where the last form gives the reciprocal its two infinities.
@@ -39,23 +39,25 @@ cannot follow. A `Table.Of A f` is a table with the proof that it gives `f` at e
 inside any expression, failures of the argument included.
 
 For an IEEE format, a table of FloatLib's correctly rounded `exp`, `expm1`, `log` or `logp1`
-makes a kernel compute that function rounded once to nearest, as `Table.Of.toReal_exp` and the
-theorems after it state. The tests find these tables at every word of binary16, bfloat16, a 12-bit
-format and the 8-bit formats e4m3 and e5m2. They find them also in e4m3fn and e4m3fnuz, which have
-no infinities and whose encodings the theorems of rounding do not cover. Other unary functions,
-such as TorchLean's correctly rounded `tan`, the reciprocal and negation, give tables the same way
-when `make` returns one. Wider formats have no tables, and `make` returns `none` for them.
+makes the Lean evaluation of a kernel compute that function rounded once to nearest, at a finite
+argument in the function's domain whose exact result is within the overflow threshold of the
+format, as `Table.Of.toReal_exp` and the theorems after it state. The tests find these tables at
+every word of binary16, bfloat16, a 12-bit format and the 8-bit formats e4m3 and e5m2. They find
+them also in e4m3fn and e4m3fnuz, which have no infinities and whose encodings the theorems of
+rounding do not cover. Other unary functions, such as TorchLean's correctly rounded `tan`, the
+reciprocal and negation, give tables the same way when `make` returns one. Wider formats have no
+tables, and `make` returns `none` for them.
 
 A kernel reads a table as two of its inputs, so one launch can apply several tables and mix them
 with arithmetic. `Table.Of.runDevice` runs the kernel of one table over an array on the device.
 The theorems are about the evaluation of kernels in Lean, and the device run is trusted: the CUDA
-source that `runBytes` renders, which for the configured formats no theorem relates to
-`Expr.eval`, the bytes of the inputs and the results, NVRTC, the launch and its record of failed
-reads, and the agreement of the device arithmetic of `Scalar.precision` with `Scalar.arithmetic`,
-which the class `Scalar` does not state. `Table.Of.runDevice` refuses words wider than their
-storage before the launch and result words wider than the format after it. The tests run the
-tables on the device at every word of their formats and compare the results with the functions
-bit for bit.
+source that `Launch.of` renders, which for the configured formats no theorem relates to
+`Expr.eval`, the bytes of the inputs and the results, the runtime compiler (NVRTC, or hipRTC in a
+ROCm build), the launch and its record of failed reads, and the device's computing the arithmetic of
+the format, `ScalarFormat.arithmetic`, which the class `Scalar` relates to `Scalar.arithmetic`.
+`Table.Of.runDevice` rejects result words wider than the format after the launch. The tests run the
+tables on the device at every word of their formats and compare the results with the functions bit
+for bit.
 -/
 
 @[expose] public section
@@ -63,10 +65,6 @@ bit for bit.
 namespace TorchLean.Kernel
 
 variable {α : Type} {Γ : List Ty}
-
-/-- Reader `R` holds the array `a` as input `op`: every entry of `a` reads back as it is. -/
-def Reader.Holds (R : Reader α) (op : Nat) (a : Array α) : Prop :=
-  ∀ (i : UInt64) (h : i.toNat < a.size), R op i = .ok a[i.toNat]
 
 namespace Table
 
@@ -110,10 +108,10 @@ def Special.expr : Special α → Expr α (.scalar :: Γ) .scalar
 end Table
 
 /-- A candidate table of a unary function: the number of halvings of its search, its keys and its
-values, a scalar `zero`, and what the table gives at the inputs equal to `zero` and at the inputs
-not equal to themselves. At every other input the search `Table.searchFrom` picks a value. Nothing
-here says that the table gives a function, and a `Table.Of A f` carries the proof that it gives
-`f`. -/
+values, a scalar `zero`, and the results the table returns at the inputs equal to `zero` and at the
+inputs not equal to themselves. At every other input the search `Table.searchFrom` picks a value.
+Nothing here guarantees that the table computes a given function; a `Table.Of A f` carries the
+proof that it computes `f`. -/
 structure Table (α : Type) where
   /-- The number of halvings of the search. -/
   depth : Nat
@@ -176,21 +174,15 @@ the keys from input `1` and the values from input `2`. -/
 def kernel (t : Table α) : Expr α [.index] .scalar :=
   t.apply 1 2 (.load 0 (.var .zero))
 
-/-- What the table gives at `x` over the readers `keys` and `values`. -/
-def evalWith (t : Table α) (A : Arithmetic α) (keys values : UInt64 → Except Error α) (x : α) :
-    Except Error α :=
+/-- What the table gives at `x` over the readers `keys` and `values`, by default its own keys read
+as input `0` and its values as input `1`. -/
+def eval (t : Table α) (A : Arithmetic α) (x : α)
+    (keys : UInt64 → Except Error α := Reader.ofArray t.keys 0)
+    (values : UInt64 → Except Error α := Reader.ofArray t.values 1) : Except Error α :=
   bif A.compare .eq x x then
     bif A.compare .eq x t.zero then .ok (t.atZero.result A x)
     else searchFrom A keys values x t.depth 0
   else .ok (t.atNaN.result A x)
-
-/-- The reader of the array `a` as input `op`: entry `i`, or a failed read at or past the end. -/
-def reader (a : Array α) (op : Nat) (i : UInt64) : Except Error α :=
-  if h : i.toNat < a.size then .ok a[i.toNat] else .error (.bounds op i a.size)
-
-/-- What the table gives at `x`, reading its keys as input `0` and its values as input `1`. -/
-def eval (t : Table α) (A : Arithmetic α) (x : α) : Except Error α :=
-  t.evalWith A (reader t.keys 0) (reader t.values 1) x
 
 /-- The search expression with `j` halvings left evaluates to `searchFrom` over the readers of its
 inputs. -/
@@ -212,11 +204,11 @@ theorem eval_searchExpr (A : Arithmetic α) (R : Reader α) (keys values : Nat) 
           | false => exact eval_searchExpr A R keys values env x j lo
           | true => exact eval_searchExpr A R keys values env x j (lo + step j)
 
-/-- The body of a table evaluates to `evalWith` over the readers of its inputs. -/
+/-- The body of a table evaluates to `eval` over the readers of its inputs. -/
 theorem eval_body (t : Table α) (A : Arithmetic α) (R : Reader α) (keys values : Nat)
     (env : Env α Γ) (x : α) :
-    (t.body keys values).eval A R (env.push x) = t.evalWith A (R keys) (R values) x := by
-  simp only [body, evalWith, Expr.eval, Env.get_push_zero, Special.eval_expr, Bind.bind,
+    (t.body keys values).eval A R (env.push x) = t.eval A x (R keys) (R values) := by
+  simp only [body, eval, Expr.eval, Env.get_push_zero, Special.eval_expr, Bind.bind,
     Except.bind, Pure.pure, Except.pure]
   cases A.compare .eq x x
   · rfl
@@ -224,13 +216,12 @@ theorem eval_body (t : Table α) (A : Arithmetic α) (R : Reader α) (keys value
     · exact eval_searchExpr A R keys values env x t.depth 0
     · rfl
 
-/-- The table applied to an expression evaluates the expression and then gives `evalWith` over
-the readers of its inputs at the result, so a failure of the expression is the failure of the
-whole. -/
+/-- The table applied to an expression evaluates the expression and then gives `eval` over the
+readers of its inputs at the result, so a failure of the expression is the failure of the whole. -/
 theorem eval_apply (t : Table α) (A : Arithmetic α) (R : Reader α) (keys values : Nat)
     (x : Expr α Γ .scalar) (env : Env α Γ) :
     (t.apply keys values x).eval A R env =
-      (x.eval A R env).bind (t.evalWith A (R keys) (R values)) := by
+      (x.eval A R env).bind fun v => t.eval A v (R keys) (R values) := by
   simp only [apply, Expr.eval, Bind.bind]
   cases x.eval A R env with
   | error e => rfl
@@ -255,20 +246,6 @@ theorem searchFrom_of_ok (A : Arithmetic α) {keys values keys' values' : UInt64
           rw [hk _ _ hkey]
           exact searchFrom_of_ok A hk hv x h
 
-end Table
-
-/-- A reader that holds `a` as input `op` reads what the reader of `a` reads wherever that read
-succeeds. -/
-theorem Reader.Holds.eq_ok_of_reader {R : Reader α} {op : Nat} {a : Array α} (h : R.Holds op a)
-    (op' : Nat) (i : UInt64) (y : α) (hy : Table.reader a op' i = .ok y) : R op i = .ok y := by
-  unfold Table.reader at hy
-  split at hy
-  · cases hy
-    exact h i ‹_›
-  · cases hy
-
-namespace Table
-
 /-- A table of the function `f` in the arithmetic `A`: a table with the proof that it gives `f` at
 every input. -/
 structure Of (A : Arithmetic α) (f : α → α) where
@@ -279,12 +256,11 @@ structure Of (A : Arithmetic α) (f : α → α) where
 
 /-- Over a reader that holds the keys of a table of `f` as input `keys` and its values as input
 `values`, the table gives `f` at every input. -/
-theorem Of.evalWith_eq {A : Arithmetic α} {f : α → α} (T : Of A f) {R : Reader α}
+theorem Of.eval_eq_of_holds {A : Arithmetic α} {f : α → α} (T : Of A f) {R : Reader α}
     {keys values : Nat} (hk : R.Holds keys T.table.keys) (hv : R.Holds values T.table.values)
-    (x : α) : T.table.evalWith A (R keys) (R values) x = .ok (f x) := by
+    (x : α) : T.table.eval A x (R keys) (R values) = .ok (f x) := by
   have h := T.eval_eq x
-  unfold Table.eval Table.evalWith at h
-  unfold Table.evalWith
+  unfold Table.eval at h ⊢
   cases hn : A.compare .eq x x <;> cases hz : A.compare .eq x T.table.zero <;>
     simp only [hn, hz, Bool.cond_true, Bool.cond_false] at h ⊢
   all_goals first
@@ -300,13 +276,13 @@ theorem Of.eval_apply {A : Arithmetic α} {f : α → α} (T : Of A f) {R : Read
   rw [Table.eval_apply]
   cases x.eval A R env with
   | error e => rfl
-  | ok v => exact T.evalWith_eq hk hv v
+  | ok v => exact T.eval_eq_of_holds hk hv v
 
 /-- The kernel of a table of `f` gives `f` of entry `i` of input `0` at the output index `i`, when
 inputs `1` and `2` hold the keys and the values. -/
-theorem Of.evaluate_kernel {A : Arithmetic α} {f : α → α} (T : Of A f) {R : Reader α}
+theorem Of.evalAt_kernel {A : Arithmetic α} {f : α → α} (T : Of A f) {R : Reader α}
     (hk : R.Holds 1 T.table.keys) (hv : R.Holds 2 T.table.values) (i : UInt64) :
-    evaluate A T.table.kernel R i = (R 0 i).map f :=
+    Expr.evalAt A T.table.kernel R i = (R 0 i).map f :=
   T.eval_apply hk hv _ _
 
 /-- The widest words that `make` tabulates. The tables of a type of `w` bits have up to `2 ^ w`
@@ -333,8 +309,8 @@ def sortKeys (A : Arithmetic α) (es : Array (α × α)) : Array (α × α) :=
 `results.size - 1`. The keys are the words equal to themselves and not to word `0`, sorted with
 the `<` of `A` by `sortKeys` from the order of `signMagnitude`, and the values are the results at
 them, both padded to a power of two with their last entry. Word `0` is the scalar `zero`. At the
-inputs equal to it and at the inputs not equal to themselves, the table gives the first of these
-forms that is every result there: the input, the input plus `zero`, the first result there, the
+inputs equal to it and at the inputs not equal to themselves, the table returns the first of these
+forms that matches every result there: the input, the input plus `zero`, the first result there, the
 negation of the input, `zero` minus the input, and the first result there divided by the input.
 When none is, it gives the first result there, and `check` rejects the table. -/
 def build (A : Arithmetic α) (results : Array α) : Table α :=
@@ -379,7 +355,7 @@ theorem ofNatBits_toNat_toBits (x : α) :
 
 /-- A table that `check` accepts against the results of `f` at all the words gives `f` at every
 input. -/
-theorem eval_eq_of_check (t : Table α) (A : Arithmetic α) (f : α → α)
+theorem check_sound (t : Table α) (A : Arithmetic α) (f : α → α)
     (h : t.check A (results f) = true) (x : α) : t.eval A x = .ok (f x) := by
   have hlt := (Numeric.Word.toBits x).isLt
   unfold check at h
@@ -403,7 +379,7 @@ def make (A : Arithmetic α) (f : α → α) : Option (Of A f) :=
   if Numeric.Word.width (α := α) ≤ maxWidth then
     let rs := results f
     let t := build A rs
-    if h : t.check A rs = true then some ⟨t, eval_eq_of_check t A f h⟩ else none
+    if h : t.check A rs = true then some ⟨t, check_sound t A f h⟩ else none
   else none
 
 end Make
@@ -484,29 +460,21 @@ end CorrectlyRounded
 
 /-- `f` at every entry of `xs`, computed on the device by the kernel of the table over `xs`, with
 the keys and the values of the table as inputs `1` and `2`. It fails when the device has no
-arithmetic for the precision of `α`, when the words of `α` are wider than their storage, when
-`runBytes` fails, which it does without LibTorch also for an empty array, and when a result word
-is not below `2 ^ Numeric.Word.width α`. No Lean theorem covers the device run, as the module doc
-says. -/
+arithmetic for the precision of `α`, when the launch fails (`Launch.runBytes`), which it does
+without LibTorch also for an empty array, and when a result word is not below
+`2 ^ Numeric.Word.width α`
+(`Scalar.unpackWords`). No Lean theorem covers the device run, as the module doc says. -/
 @[no_expose] def Of.runDevice [Scalar α] {f : α → α} (T : Of (Scalar.arithmetic (α := α)) f)
     (xs : Array α) : IO (Array α) := do
   let precision := Scalar.precision α
-  unless precision.supportsGPU do
+  unless precision.isSupportedOnGPU do
     throw <| IO.userError "table: the device has no arithmetic for the scalar format"
-  let width := precision.bytes
-  unless Numeric.Word.width α ≤ 8 * width do
-    throw <| IO.userError "table: the scalar words are wider than their storage"
-  let words (a : Array α) : ByteArray :=
-    a.foldl (fun b x => Bytes.pushWordLE b width (Numeric.Word.toBits x).toNat) .empty
-  let out ← runBytes inferInstance T.table.kernel
-    #[words xs, words T.table.keys, words T.table.values] xs.size.toUInt64
-  unless out.size == xs.size * width do
-    throw <| IO.userError s!"table: expected {xs.size * width} bytes, received {out.size}"
-  let bound := 2 ^ Numeric.Word.width α
-  let results := Array.ofFn fun i : Fin xs.size => Bytes.wordFromLE out (i.val * width) width
-  unless results.all (· < bound) do
-    throw <| IO.userError "table: the device returned a word wider than the format"
-  return results.map Numeric.Word.ofNatBits
+  let words (a : Array α) := Scalar.packArray inferInstance a
+  let launch ← IO.ofExcept (Launch.ofScalar inferInstance 3 T.table.kernel)
+  let out ← launch.runBytes #[words xs, words T.table.keys, words T.table.values] xs.size.toUInt64
+  let result ← IO.ofExcept
+    ((Scalar.unpackWords inferInstance xs.size out).mapError ("table: " ++ ·))
+  return Array.ofFn fun i : Fin xs.size => result i
 
 end Table
 

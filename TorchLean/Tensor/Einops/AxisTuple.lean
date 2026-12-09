@@ -385,6 +385,31 @@ def selectEquiv {ι : Type u} [BEq ι] [LawfulBEq ι]
   left_inv := select_select hTarget hSourceTarget hTargetSource
   right_inv := select_select hSource hTargetSource hSourceTarget
 
+/--
+A permutation of duplicate-free axes induces an equivalence between their
+row-major coordinate spaces.
+
+The equivalence only reorders the components: each named axis keeps its length
+and its bounded coordinate. A checked rearrange lowers through it, and einsum
+planning reorders contracted axes through it.
+-/
+def coordinatePermutationEquiv {ι : Type u} [BEq ι] [LawfulBEq ι]
+    (length : ι → Nat) {original planned : List ι}
+    (hOriginal : original.Nodup) (hPermutation : planned.Perm original) :
+    Coord (planned.map length) ≃ Coord (original.map length) :=
+  let hPlanned : planned.Nodup :=
+    hPermutation.nodup_iff.mpr hOriginal
+  let hOriginalPlanned :
+      ∀ _axis, _axis ∈ original → _axis ∈ planned :=
+    fun _axis hAxis => hPermutation.mem_iff.mpr hAxis
+  let hPlannedOriginal :
+      ∀ _axis, _axis ∈ planned → _axis ∈ original :=
+    fun _axis hAxis => hPermutation.mem_iff.mp hAxis
+  (coordEquiv length planned).trans <|
+    (selectEquiv hOriginal hPlanned
+      hOriginalPlanned hPlannedOriginal).trans <|
+      (coordEquiv length original).symm
+
 end AxisTuple
 
 end TorchLean.Einops

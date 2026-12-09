@@ -12,12 +12,11 @@ public import TorchLean.NN.Tape.Graph
 /-!
 # Lawful nodes
 
-Constructors for algebraic tape nodes: a unary node for any `AdjointOp` and the binary addition
-node `LawfulNode.add`, which pairs the executable `NodeData.add` of
-`TorchLean.NN.TypedGraph.Data` with its local law. Both read their parents through
-typed context indices (`Idx`) and scatter their VJPs into the context with `TensorPack.single`. A
-graph built from such nodes lowers to a runtime tape through
-`Tape.GraphData.toTape` of `TorchLean.NN.TypedGraph`.
+Constructors for algebraic tape nodes: a unary node for any `AdjointOp` and the binary addition node
+`LawfulNode.add`, which pairs the executable `NodeData.add` of `TorchLean.NN.TypedGraph.Data` with
+its local law. Both read their parents through typed context indices (`Idx`) and scatter their VJPs
+into the context with `TensorPack.single`. A graph built from such nodes lowers to a runtime tape
+through `Tape.GraphData.toTape` of `TorchLean.NN.TypedGraph`.
 -/
 
 @[expose] public section
@@ -26,7 +25,7 @@ namespace TorchLean
 namespace Tape
 
 open TorchLean.Tensor
-open Rep (dot)
+open Tensor (dotProduct)
 
 noncomputable section
 
@@ -45,7 +44,7 @@ def ofAdjointOp {α : Type} {Δ : Type} [Storage α] [CommSemiring α]
           TensorPack.single (α := α) (Γ := Γ) idx (op.op.backward (getIdx (xs := ctx) idx) δ) }
     jvp_vjp_adjoint := by
       intro ctx dctx d δ
-      change Rep.dot (op.jvp (getIdx ctx idx) (getIdx dctx idx)) δ =
+      change Tensor.dotProduct (op.jvp (getIdx ctx idx) (getIdx dctx idx)) δ =
         TensorPack.dotList dctx (TensorPack.single idx (op.op.backward (getIdx ctx idx) δ))
       rw [TensorPack.dotList_single]
       exact op.isAdjointPair _ _ δ }
@@ -57,7 +56,7 @@ def add {α : Type} {Δ : Type} [Storage α] [CommSemiring α]
   { toNodeData := NodeData.add (α := α) (Δ := Δ) (Γ := Γ) (s := s) a b
     jvp_vjp_adjoint := by
       intro ctx dctx d δ
-      change Rep.dot (getIdx dctx a + getIdx dctx b) δ =
+      change Tensor.dotProduct (getIdx dctx a + getIdx dctx b) δ =
         TensorPack.dotList dctx
           (TensorPack.add (TensorPack.single a δ) (TensorPack.single b δ))
       rw [Tensor.dot_add_left, TensorPack.dotList_add_right,

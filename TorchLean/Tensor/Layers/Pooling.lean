@@ -14,50 +14,46 @@ public import TorchLean.Tensor.Layers.Conv
 namespace TorchLean
 open TorchLean.Tensor
 
-variable {α : Type} [Storage α] [Context α]
-
 /-!
 # Spatial Pooling
 
 The general pooling operators are `TorchLean.Tensor.pool`, `poolBackward`, `smoothMaxPool` and
-`adaptivePool` (`TorchLean.Tensor.Window`), over any axes of any shape. This module
-defines the output extents of spatial pooling: `Pool.outSpatial`, which applies
-`Shape.poolExtent` to every axis, and `Window.poolOutputSpatial`, the pooling rule of a `Window`.
+`adaptivePool` (`TorchLean.Tensor.Window`), over any axes of any shape. This module gives the
+output grid of a pooling layer with a `Shape.Window` over its spatial axes:
+`Shape.Window.poolOutputSpatial` applies `Shape.poolExtent` to every axis, in floor or ceil mode,
+which `Shape.pool_spatial` relates to the shape of the pool.
 
-Conventions:
-- Every axis of the pooled tensor is spatial.
-- `kernel`, `stride`, and `padding` are per-axis vectors (`Tensor Nat [d]`).
-- Padding is symmetric.
-
-The extents are the floor formula of `torch.nn.MaxPool2d` (PyTorch 2.8 docs),
-`⌊(H_in + 2 padding - dilation (kernel - 1) - 1) / stride + 1⌋`, written by hand at unit dilation.
-The bound of half the kernel on the padding is the one the `torch.nn.AvgPool2d` page asks for.
+Every axis of the pooled tensor is spatial. The extents are the formula of `torch.nn.MaxPool2d`
+(PyTorch 2.8 docs), `⌊(H_in + 2 padding - dilation (kernel - 1) - 1) / stride + 1⌋` in floor mode,
+with the padding before and after each axis apart. The bound of half the kernel on the padding is
+the one the `torch.nn.AvgPool2d` page asks for.
 -/
 
 /-!
 ### Output shapes
 -/
 
-/-- Output grid of spatial pooling with equal padding on both sides of each axis: `Shape.poolExtent`
-in floor mode with unit dilation. An empty input axis or kernel, a zero stride, padding beyond half
-the kernel, or a window longer than the padded axis gives an empty output axis. -/
-def Pool.outSpatial {d : Nat} (inSpatial kernel stride padding : Tensor Nat [d]) :
-    Tensor Nat [d] :=
-  Tensor.ofFn (fun i =>
-    Shape.poolExtent (inSpatial.getScalar i) (kernel.getScalar i) (stride.getScalar i)
-      (padding.getScalar i) (padding.getScalar i) 1 false)
+namespace Shape.Window
+
+/-- Output grid of a pooling layer with this window: `Shape.poolExtent` along each axis, in ceil
+mode when `ceilMode` holds. An empty input axis or kernel, a zero stride or padding beyond half
+the kernel gives an empty output axis, and so does a window longer than the padded axis in floor
+mode. Ceil mode keeps such a window when it runs past the padded axis by less than the stride: a
+kernel of `3` moved by `2` over an axis of `2` without padding gives one window. -/
+def poolOutputSpatial {d : Nat} (window : Shape.Window d) (input : Tensor Nat [d])
+    (ceilMode : Bool := false) : Tensor Nat [d] :=
+  Tensor.ofFn fun a =>
+    Shape.poolExtent (input.getScalar a) (window.kernel a) (window.stride a) (window.padLow a)
+      (window.padHigh a) (window.dilation a) ceilMode
 
 /-- Each output extent of a pooling layer is `Shape.poolExtent` of its axis. -/
-theorem Pool.outSpatial_apply {d : Nat} (inSpatial kernel stride padding : Tensor Nat [d])
-    (axis : Shape.Coord [d]) :
-    outSpatial inSpatial kernel stride padding axis =
-      Shape.poolExtent (inSpatial.getScalar axis.1) (kernel.getScalar axis.1)
-        (stride.getScalar axis.1) (padding.getScalar axis.1) (padding.getScalar axis.1) 1 false :=
+theorem poolOutputSpatial_apply {d : Nat} (window : Shape.Window d) (input : Tensor Nat [d])
+    (ceilMode : Bool) (axis : Shape.Coord [d]) :
+    window.poolOutputSpatial input ceilMode axis =
+      Shape.poolExtent (input.getScalar axis.1) (window.kernel axis.1) (window.stride axis.1)
+        (window.padLow axis.1) (window.padHigh axis.1) (window.dilation axis.1) ceilMode :=
   Tensor.ofFn_apply _ axis
 
-/-- Output grid of a pooling layer with this window (`Pool.outSpatial`). -/
-def Window.poolOutputSpatial {d : Nat} (window : Window d) (input : Tensor Nat [d]) :
-    Tensor Nat [d] :=
-  Pool.outSpatial input window.kernelSize window.stride window.padding
+end Shape.Window
 
 end TorchLean

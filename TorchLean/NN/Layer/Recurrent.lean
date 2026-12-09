@@ -10,19 +10,55 @@ public import TorchLean.NN.Layer
 public import TorchLean.Tensor.Layers.GRU
 
 /-!
-# TorchLean NN: Linear and Recurrent Layers
+# Linear and recurrent layers
 
-The recurrent cells `rnnCell`, `lstmCell` and `gruCell` take their parameters and the previous state
-as arguments. `Recurrent.scan` runs a cell over a sequence from an initial state and returns the
-outputs and the final state. The layers `rnn`, `gru`, `gruResetAfter` and `lstm` run the same cells
-from zero and return every hidden state. `TorchLean.NN.Layer.Recurrent.Correctness` proves that
-under the pure interpreter the cells are the Spec cells and `Recurrent.scan` is the Spec sequence
+`linear` is the affine layer of every width and leading shape, one `Op.linear` with the weight and
+bias drawn by its `Linear.Config` under two seeds; `nn.linear` builds it with seeds from the
+initialization stream. The recurrent cells `rnnCell`, `lstmCell` and `gruCell` take their
+parameters and the previous state as arguments. `Recurrent.scan` runs a cell over a sequence from
+an initial state and returns the outputs and the final state. The layers `rnn`, `gru` (under
+either `GRU.Convention`) and `lstm` run the same cells by `Recurrent.scan` from zero and return
+every hidden state.
+`TorchLean.NN.Layer.Recurrent.Correctness` proves that under the pure interpreter `linear` is
+`Linear.batchForward`, the cells are the Spec cells and `Recurrent.scan` is the Spec sequence
 recursion.
 -/
 
 @[expose] public section
 
 namespace TorchLean
+
+namespace nn
+
+/-- Initializers for the weight and the bias of an affine layer. -/
+structure Linear.Config where
+  /--
+  Weight initializer. `none` selects TorchLean's Xavier-uniform default (Glorot and Bengio,
+  "Understanding the difficulty of training deep feedforward neural networks", AISTATS 2010).
+  Set a scheme here to reproduce a model with a different initialization, or load the same
+  parameter values into both runtimes when comparing them.
+  -/
+  weightInit? : Option Init.Scheme := none
+  /-- Bias initializer. The default starts every output coordinate at zero. -/
+  biasInit : Init.Scheme := .zeros
+
+namespace Linear.Config
+
+/-- Check that both widths are positive and that both initializers pass `Init.Scheme.validate`. -/
+def validate (config : Linear.Config) (inputWidth outputWidth : Nat) : Except String Unit := do
+  if inputWidth = 0 then
+    throw "Linear: input width must be positive"
+  if outputWidth = 0 then
+    throw "Linear: output width must be positive"
+  match config.weightInit? with
+  | none => pure ()
+  | some initialization => initialization.validate
+  config.biasInit.validate
+
+end Linear.Config
+
+end nn
+
 namespace nn.Layer
 
 open TorchLean.Tensor
@@ -109,37 +145,30 @@ def validateRecurrent
   requirePositive kind "hidden width" hiddenWidth
 
 /--
-Fully-connected affine layer on vectors: $y=Wx+b$.
+The affine layer `y = W x + b` on the last axis of an input of shape `batchShape ++ [inputWidth]`:
+one `Op.linear` at the leading shape `batchShape`, which is `Linear.forward` at `batchShape = []`
+and `Linear.batchForward batchShape` otherwise (`Op.rule?_linear_forward`). The weight
+`W : [outputWidth, inputWidth]` is drawn by `config.weightInit?`, Xavier uniform by default, under
+`weightSeed`, and the bias `b : [outputWidth]` by `config.biasInit`, zeros by default, under
+`biasSeed`. The layer's check is `config.validate inputWidth outputWidth`.
 
-Parameters:
-- `W : (outputWidth × inputWidth)` with Xavier uniform initialization under `weightSeed`,
-- `b : (outputWidth)` initialized to zeros.
-
-PyTorch analogy: `torch.nn.Linear(inputWidth, outputWidth)`.
+PyTorch analogue: `torch.nn.Linear(inputWidth, outputWidth)`, on an input with leading axes.
 -/
-def linear (inputWidth outputWidth : Nat) (weightSeed : Nat := 0) :
-    Layer ([inputWidth]) ([outputWidth]) :=
-  let WShape : Shape := [outputWidth, inputWidth]
-  let bShape : Shape := [outputWidth]
-  let w0 : Tensor Float WShape :=
-    Init.xavierUniform (outputWidth := outputWidth) (inputWidth := inputWidth)
-      (seed := weightSeed)
-  let b0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
+def linear (inputWidth outputWidth : Nat) (batchShape : Shape := [])
+    (config : Linear.Config := {}) (weightSeed biasSeed : Nat := 0) :
+    Layer (batchShape ++ [inputWidth]) (batchShape ++ [outputWidth]) :=
   { kind := s!"Linear({inputWidth}, {outputWidth})"
-    stateShapes := [WShape, bShape]
-    initState := .cons w0 (.cons b0 .nil)
-    runtimeInit :=
-      some (.cons (.scheme (.xavierUniform inputWidth outputWidth) weightSeed)
-        (.cons (.scheme .zeros) .nil))
-    requiresGrad := #[true, true]
-    validateConfig := do
-      requirePositive "Linear" "input width" inputWidth
-      requirePositive "Linear" "output width" outputWidth
+    stateShapes := [[outputWidth, inputWidth], [outputWidth]]
+    init := .cons
+      (.scheme (config.weightInit?.getD (.xavierUniform inputWidth outputWidth)) weightSeed)
+      (.cons (.scheme config.biasInit biasSeed) .nil)
+    validateConfig := config.validate inputWidth outputWidth
     forward := fun _ {α} _ _ =>
       fun {m} _ _ =>
         fun w b x =>
           Ops.apply (m := m) (α := α)
-              (.linear (lead := []) (inDim := inputWidth) (outDim := outputWidth)) (w, b, x, ())
+            (.linear (lead := batchShape) (inDim := inputWidth) (outDim := outputWidth))
+            (w, b, x, ())
   }
 
 /-! ## Recurrent cells with explicit state -/
@@ -158,8 +187,8 @@ def lstmCellShapes (inputWidth hiddenWidth : Nat) : List Shape :=
     [hiddenWidth, inputWidth + hiddenWidth], [hiddenWidth]]
 
 /-- The parameter shapes of a GRU cell. Reset-before has a weight on `[x; h]` and a bias for the
-reset, update and candidate gates (`GRU`). Reset-after has PyTorch's packed `weight_ih`,
-`weight_hh`, `bias_ih` and `bias_hh` (`GRU.ResetAfter`). -/
+reset, update and candidate gates (`GRU.ResetBefore`). Reset-after has PyTorch's packed `weight_ih`,
+`weight_hh`, `bias_ih` and `bias_hh` (`GRU`). -/
 def gruCellShapes : GRU.Convention → (inputWidth hiddenWidth : Nat) → List Shape
   | .resetBefore, inputWidth, hiddenWidth =>
       [[hiddenWidth, inputWidth + hiddenWidth], [hiddenWidth],
@@ -235,9 +264,9 @@ One GRU step from the previous hidden state under `convention`.
 
 Reset-before is Cho et al.'s cell, `n = tanh (W_n [x; r * h] + b_n)`. Reset-after is PyTorch's,
 which multiplies the whole recurrent candidate block, recurrent bias included, by the reset gate
-(`GRU.ResetAfter`). Both compute `1 - z` as `sigmoid (-z_pre)`, which subtracts no rounded
-gate from one but needs `neg`. An interpreter that refuses `neg`, such as the verifier recorder,
-therefore refuses the cell.
+(`GRU`). Both compute `1 - z` as `sigmoid (-z_pre)`, which subtracts no rounded
+gate from one but needs `neg`, so an interpreter that does not support `neg` does not support the
+cell.
 -/
 def gruCell {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] (convention : GRU.Convention)
@@ -337,11 +366,17 @@ def gruCell {α : Type} [Storage α] [Context α]
       Ops.apply (m := m) (α := α) (.add (s := [hiddenWidth]))
           (candidateContribution, previousContribution, ())
 
+end nn.Layer
+
+namespace Recurrent
+open TorchLean.nn.Layer
+open TorchLean.Ops
+
 /--
 Run `step` over the leading axis of `inputs` from `initial`: the step outputs stacked along that
 axis, and the final state. An empty sequence gives a zero tensor and `initial`.
 -/
-def _root_.TorchLean.Recurrent.scan {α : Type} [Storage α] [Context α]
+def scan {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {State : Type} {length : Nat}
     {σ τ : Shape} (step : Ref (m := m) (α := α) σ → State → m (State × Ref (m := m) (α := α) τ))
     (initial : State) (inputs : Ref (m := m) (α := α) (Shape.dim length σ)) :
@@ -350,6 +385,12 @@ def _root_.TorchLean.Recurrent.scan {α : Type} [Storage α] [Context α]
     let input ← Ops.apply (m := m) (α := α)
       (.indexAt (s := Shape.dim length σ) ⟨0, Shape.AxisInBounds.proof⟩ t) (inputs, ())
     step input state
+
+end Recurrent
+
+namespace nn.Layer
+open TorchLean.Tensor
+open Ops
 
 /--
 Vanilla RNN layer (time-major sequence, no batch axis).
@@ -360,9 +401,9 @@ h_t=\tanh\!\left(W[x_t;h_{t-1}]+b\right),
 \qquad h_{-1}=0.
 $$
 
-The layer unrolls `sequenceLength` steps of `nn.Layer.rnnCell`, which is built from TorchLean
-operators, so it runs on the CPU and CUDA backends. The weight uses Xavier uniform initialization
-under `weightSeed` and the bias starts at zero.
+The layer runs `nn.Layer.rnnCell`, which is built from TorchLean operators, over the
+`sequenceLength` rows by `Recurrent.scan`, so it runs on the CPU and CUDA backends. The weight
+uses Xavier uniform initialization under `weightSeed` and the bias starts at zero.
 
 PyTorch analogy: `torch.nn.RNN(inputWidth, hiddenWidth, nonlinearity="tanh")` with
 `batch_first=False`, specialized to a single batch element.
@@ -372,17 +413,10 @@ def rnn (sequenceLength inputWidth hiddenWidth : Nat) (weightSeed : Nat := 0) :
     Layer ([sequenceLength, inputWidth]) ([sequenceLength, hiddenWidth]) :=
   let WShape : Shape := [hiddenWidth, inputWidth + hiddenWidth]
   let bShape : Shape := [hiddenWidth]
-  let w0 : Tensor Float WShape :=
-    Init.xavierUniform (outputWidth := hiddenWidth)
-      (inputWidth := inputWidth + hiddenWidth) (seed := weightSeed)
-  let b0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
   { kind := s!"RNN({inputWidth}, {hiddenWidth})"
     stateShapes := [WShape, bShape]
-    initState := .cons w0 (.cons b0 .nil)
-    runtimeInit := some (.cons
-      (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) weightSeed)
-      (.cons (.scheme .zeros) .nil))
-    requiresGrad := #[true, true]
+    init := .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) weightSeed)
+      (.cons (.scheme .zeros) .nil)
     validateConfig :=
       validateRecurrent "RNN" sequenceLength inputWidth hiddenWidth
     forward := fun _ {α} _ _ =>
@@ -391,157 +425,106 @@ def rnn (sequenceLength inputWidth hiddenWidth : Nat) (weightSeed : Nat := 0) :
           let h0T : Tensor α [hiddenWidth] :=
             Tensor.full (α := α) ([hiddenWidth]) (0 : α)
           let h0 ← Ops.const (m := m) (α := α) (s := [hiddenWidth]) h0T
-          Prod.fst <$> scanRows (m := m) (α := α) h0 (fun t hPrev => do
-            let x_t ← Ops.apply (m := m) (α := α)
-                (.indexAt (s := [sequenceLength, inputWidth]) ⟨0, Shape.AxisInBounds.proof⟩ t)
-                (xs, ())
+          Prod.fst <$> Recurrent.scan (m := m) (α := α) (fun x_t hPrev => do
             let h_t ← rnnCell (m := m) (α := α) (.cons w (.cons b .nil)) x_t hPrev
-            pure (h_t, h_t))
+            pure (h_t, h_t)) h0 xs
   }
 
-/--
-GRU layer (time-major sequence, no batch axis).
+/-- The initialization plan of a GRU cell's parameters under `convention`: each weight Xavier
+uniform, the `i`-th in state order under the seed `weightSeeds.getD i 0`, and each bias zero. -/
+def gruCellInit (convention : GRU.Convention) (inputWidth hiddenWidth : Nat)
+    (weightSeeds : Array Nat) : Init.Plan (gruCellShapes convention inputWidth hiddenWidth) :=
+  let seed (i : Nat) := weightSeeds.getD i 0
+  match convention with
+  | .resetBefore =>
+      .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) (seed 0)) <|
+      .cons (.scheme .zeros) <|
+      .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) (seed 1)) <|
+      .cons (.scheme .zeros) <|
+      .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) (seed 2)) <|
+      .cons (.scheme .zeros) .nil
+  | .resetAfter =>
+      .cons (.scheme (.xavierUniform inputWidth (3 * hiddenWidth)) (seed 0)) <|
+      .cons (.scheme (.xavierUniform hiddenWidth (3 * hiddenWidth)) (seed 1)) <|
+      .cons (.scheme .zeros) <| .cons (.scheme .zeros) .nil
 
-The Cho-style reset-before recurrence starts with $h_{-1}=0$ and computes
+/--
+GRU sequence layer (time-major sequence, no batch axis) under `convention`, by default
+`resetAfter`, the recurrence of `torch.nn.GRU`.
+
+Both conventions start from $h_{-1}=0$ and compute
 
 $$
 \begin{aligned}
 r_t &= \operatorname{sigmoid}(W_r[x_t;h_{t-1}]+b_r),\\
 z_t &= \operatorname{sigmoid}(W_z[x_t;h_{t-1}]+b_z),\\
-n_t &= \tanh\!\left(W_{nx}x_t+W_{nh}(r_t\odot h_{t-1})+b_n\right),\\
-h_t &= (1-z_t)\odot n_t+z_t\odot h_{t-1}.
+h_t &= (1-z_t)\odot n_t+z_t\odot h_{t-1},
 \end{aligned}
 $$
 
-The candidate matrix is $W_n=[W_{nx}\;W_{nh}]$: the reset multiplies the previous hidden state
-before the hidden columns of this matrix are applied. PyTorch's GRU applies the reset after the
-recurrent product:
+where `resetBefore`, Cho et al.'s cell, resets the previous hidden state before the hidden columns
+of the candidate matrix $W_n=[W_{nx}\;W_{nh}]$ are applied,
+
+$$
+n_t = \tanh\!\left(W_{nx}x_t+W_{nh}(r_t\odot h_{t-1})+b_n\right),
+$$
+
+and `resetAfter`, PyTorch's, applies the reset after the recurrent product, recurrent candidate
+bias included:
 
 $$
 n_t = \tanh\!\left(W_{nx}x_t+b_{nx}+r_t\odot(W_{nh}h_{t-1}+b_{nh})\right).
 $$
 
-In that equation the reset multiplies the recurrent affine output, including the recurrent
-candidate bias $b_{nh}$. A general matrix does not commute with elementwise reset multiplication,
-and $r_t\odot b_{nh}$ is not a constant bias. Concatenating or reordering checkpoint tensors and
-adding their biases therefore cannot generally turn a PyTorch GRU into this cell.
+A general matrix does not commute with elementwise reset multiplication, and $r_t\odot b_{nh}$ is
+not a constant bias, so concatenating or reordering checkpoint tensors and adding their biases
+cannot generally turn a PyTorch GRU into the reset-before cell.
 
-The six trainable tensors are stored as `wReset, bReset, wUpdate, bUpdate, wNew, bNew`. Every weight
-has shape `[hiddenWidth, inputWidth + hiddenWidth]`, with input columns first and hidden columns
-second, and every bias has shape `[hiddenWidth]`. PyTorch packs reset, update and candidate rows
-into separate input and recurrent matrices, with a separate bias vector for each matrix. Its reset
-and update bias pairs may be summed to reproduce those gates' forward equations. The candidate
-bias and reset placement require the different recurrence shown above. Even where two biases can
-be merged for forward evaluation, training one merged bias differs from updating two independent
-bias parameters.
+The state is `gruCellShapes convention`. Under `resetAfter` it is `weight_ih, weight_hh, bias_ih,
+bias_hh`, with reset/update/candidate rows in each tensor; the fields of `GRU` come in the same
+order, so copied tensors need no gate permutation or bias merging. Under `resetBefore` it is
+`wReset, bReset, wUpdate, bUpdate, wNew, bNew`: every weight has shape
+`[hiddenWidth, inputWidth + hiddenWidth]`, with input columns first and hidden columns second, and
+every bias has shape `[hiddenWidth]`. PyTorch's reset and update bias pairs may be summed to
+reproduce those gates' forward equations, but training one merged bias differs from updating two
+independent bias parameters.
 
-Weights use Xavier uniform initialization with the three supplied seeds, and biases start at zero.
-Each forward call unrolls `[sequenceLength, inputWidth]` into `[sequenceLength, hiddenWidth]` and
-starts from a fresh zero hidden state. The result contains every hidden state, including the last
-one as its final row. The layer accepts no initial hidden state, returns no separate final state,
-and carries no hidden state between calls. `gruCell .resetBefore` with `Recurrent.scan` runs the
-same step from a given state and returns the final state. The public batched wrapper applies this
-core to each sequence independently, with shared parameters.
+The `i`-th weight in state order uses Xavier uniform initialization under the seed
+`weightSeeds.getD i 0`, and the biases start at zero (`gruCellInit`). Each forward call runs
+`gruCell convention` over the `sequenceLength` rows of the input by `Recurrent.scan` from a fresh
+zero hidden state and returns every hidden state, the last one as its final row; the layer accepts
+no initial hidden state and carries none between calls. `gruCell convention` with `Recurrent.scan`
+runs the same step from a supplied state and returns the final state.
 -/
 def gru (sequenceLength inputWidth hiddenWidth : Nat)
-    (resetWeightSeed updateWeightSeed candidateWeightSeed : Nat := 0) :
-    Layer ([sequenceLength, inputWidth]) ([sequenceLength, hiddenWidth]) :=
-  let WShape : Shape := [hiddenWidth, inputWidth + hiddenWidth]
-  let bShape : Shape := [hiddenWidth]
-  let wReset0 : Tensor Float WShape := Init.xavierUniform
-    (outputWidth := hiddenWidth) (inputWidth := inputWidth + hiddenWidth)
-    (seed := resetWeightSeed)
-  let bReset0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
-  let wUpdate0 : Tensor Float WShape := Init.xavierUniform
-    (outputWidth := hiddenWidth) (inputWidth := inputWidth + hiddenWidth)
-    (seed := updateWeightSeed)
-  let bUpdate0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
-  let wNew0 : Tensor Float WShape := Init.xavierUniform
-    (outputWidth := hiddenWidth) (inputWidth := inputWidth + hiddenWidth)
-    (seed := candidateWeightSeed)
-  let bNew0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
-  { kind := s!"ChoGRU({inputWidth}, {hiddenWidth})"
-    stateShapes := [WShape, bShape, WShape, bShape, WShape, bShape]
-    initState :=
-      .cons wReset0 (.cons bReset0 (.cons wUpdate0
-        (.cons bUpdate0 (.cons wNew0 (.cons bNew0 .nil)))))
-    runtimeInit := some <|
-      .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) resetWeightSeed) <|
-      .cons (.scheme .zeros) <|
-      .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) updateWeightSeed) <|
-      .cons (.scheme .zeros) <|
-      .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) candidateWeightSeed) <|
-      .cons (.scheme .zeros) .nil
-    requiresGrad := #[true, true, true, true, true, true]
-    validateConfig :=
-      validateRecurrent "GRU" sequenceLength inputWidth hiddenWidth
-    forward := fun _ {α} _ _ =>
-      fun {m} _ _ =>
-        fun wReset bReset wUpdate bUpdate wNew bNew xs =>
-          show m (Ref (m := m) (α := α) [sequenceLength, hiddenWidth]) from do
-          let h0T : Tensor α [hiddenWidth] :=
-            Tensor.full (α := α) ([hiddenWidth]) (0 : α)
-          let h0 ← Ops.const (m := m) (α := α) (s := [hiddenWidth]) h0T
-          Prod.fst <$> scanRows (m := m) (α := α) h0 (fun t hPrev => do
-            let x_t ← Ops.apply (m := m) (α := α)
-                (.indexAt (s := [sequenceLength, inputWidth]) ⟨0, Shape.AxisInBounds.proof⟩ t)
-                (xs, ())
-            let h_t ← gruCell (m := m) (α := α) .resetBefore
-              (.cons wReset (.cons bReset (.cons wUpdate (.cons bUpdate (.cons wNew
-                (.cons bNew .nil)))))) x_t hPrev
-            pure (h_t, h_t))
-  }
-
-/--
-GRU sequence layer using the reset-after convention.
-
-State order is `weight_ih, weight_hh, bias_ih, bias_hh`, with reset/update/candidate rows in each
-tensor. The fields of `GRU.ResetAfter` come in the same order, so copied tensors need no
-gate permutation or bias merging. Both weights use Xavier uniform initialization, under
-`inputWeightSeed` and `hiddenWeightSeed`, and both biases start at zero. Each call starts from a
-zero hidden state and returns every hidden state. `gruCell .resetAfter` with `Recurrent.scan` runs
-the same step from a supplied state.
--/
-def gruResetAfter (sequenceLength inputWidth hiddenWidth : Nat)
-    (inputWeightSeed hiddenWeightSeed : Nat := 0) :
+    (convention : GRU.Convention := .resetAfter) (weightSeeds : Array Nat := #[]) :
     Layer [sequenceLength, inputWidth] [sequenceLength, hiddenWidth] :=
-  { kind := s!"GRU(resetAfter, {inputWidth}, {hiddenWidth})"
-    stateShapes :=
-      [[3 * hiddenWidth, inputWidth], [3 * hiddenWidth, hiddenWidth],
-        [3 * hiddenWidth], [3 * hiddenWidth]]
-    initState :=
-      .cons (Init.xavierUniform
-        (inputWidth := inputWidth) (outputWidth := 3 * hiddenWidth) (seed := inputWeightSeed)) <|
-      .cons (Init.xavierUniform
-        (inputWidth := hiddenWidth) (outputWidth := 3 * hiddenWidth) (seed := hiddenWeightSeed)) <|
-      .cons (Tensor.zeros (α := Float) [3 * hiddenWidth]) <|
-      .cons (Tensor.zeros (α := Float) [3 * hiddenWidth]) .nil
-    runtimeInit := some <|
-      .cons (.scheme (.xavierUniform inputWidth (3 * hiddenWidth)) inputWeightSeed) <|
-      .cons (.scheme (.xavierUniform hiddenWidth (3 * hiddenWidth)) hiddenWeightSeed) <|
-      .cons (.scheme .zeros) <| .cons (.scheme .zeros) .nil
-    requiresGrad := #[true, true, true, true]
+  { kind := match convention with
+      | .resetBefore => s!"ChoGRU({inputWidth}, {hiddenWidth})"
+      | .resetAfter => s!"GRU(resetAfter, {inputWidth}, {hiddenWidth})"
+    stateShapes := gruCellShapes convention inputWidth hiddenWidth
+    init := gruCellInit convention inputWidth hiddenWidth weightSeeds
     validateConfig :=
       validateRecurrent "GRU" sequenceLength inputWidth hiddenWidth
     forward := fun _ {α} _ _ => fun {m} _ _ =>
-      fun inputWeight hiddenWeight inputBias hiddenBias inputs =>
-        show m (Ref (m := m) (α := α) [sequenceLength, hiddenWidth]) from do
-        let initial ← Ops.const (m := m) (α := α) (Tensor.zeros (α := α) [hiddenWidth])
-        Prod.fst <$> scanRows (m := m) (α := α) initial fun time previous => do
-            let input ← Ops.apply (m := m) (α := α)
-                (.indexAt (s := [sequenceLength, inputWidth]) ⟨0, Shape.AxisInBounds.proof⟩ time)
-                (inputs, ())
-            let hidden ← gruCell (m := m) (α := α) .resetAfter
-              (.cons inputWeight (.cons hiddenWeight (.cons inputBias (.cons hiddenBias .nil))))
-              input previous
-            pure (hidden, hidden) }
+      CurriedRef.curry (Ref := Ref (m := m) (α := α))
+        (ss := gruCellShapes convention inputWidth hiddenWidth ++ [[sequenceLength, inputWidth]])
+        (β := m (Ref (m := m) (α := α) [sequenceLength, hiddenWidth])) fun args => do
+          let (params, inputs) := Pack.unsnoc (F := Ref (m := m) (α := α))
+            (ss := gruCellShapes convention inputWidth hiddenWidth)
+            (τ := [sequenceLength, inputWidth]) args
+          let initial ← Ops.const (m := m) (α := α) (Tensor.zeros (α := α) [hiddenWidth])
+          Prod.fst <$> Recurrent.scan (m := m) (α := α) (fun input previous => do
+            let hidden ← gruCell (m := m) (α := α) convention params input previous
+            pure (hidden, hidden)) initial inputs }
 
 /--
 LSTM layer (time-major sequence, no batch axis).
 
-The layer unrolls `sequenceLength` steps of `nn.Layer.lstmCell`, an LSTM step with the standard four
-gates, from $(h_{-1},c_{-1})=(0,0)$, and returns every hidden state. The four gate weights use
-Xavier uniform initialization, one seed each, and the biases start at zero.
+The layer runs `nn.Layer.lstmCell`, an LSTM step with the standard four gates, over the
+`sequenceLength` rows by `Recurrent.scan` from $(h_{-1},c_{-1})=(0,0)$, and returns every hidden
+state. The four gate weights use Xavier uniform initialization, one seed each, and the biases start
+at zero.
 
 PyTorch analogy: `torch.nn.LSTM(inputWidth, hiddenWidth)` with `batch_first=False`, specialized to a
 single batch element.
@@ -552,28 +535,9 @@ def lstm (sequenceLength inputWidth hiddenWidth : Nat)
     Layer ([sequenceLength, inputWidth]) ([sequenceLength, hiddenWidth]) :=
   let WShape : Shape := [hiddenWidth, inputWidth + hiddenWidth]
   let bShape : Shape := [hiddenWidth]
-  let wF0 : Tensor Float WShape := Init.xavierUniform
-    (outputWidth := hiddenWidth) (inputWidth := inputWidth + hiddenWidth)
-    (seed := forgetWeightSeed)
-  let bF0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
-  let wI0 : Tensor Float WShape := Init.xavierUniform
-    (outputWidth := hiddenWidth) (inputWidth := inputWidth + hiddenWidth)
-    (seed := inputWeightSeed)
-  let bI0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
-  let wC0 : Tensor Float WShape := Init.xavierUniform
-    (outputWidth := hiddenWidth) (inputWidth := inputWidth + hiddenWidth)
-    (seed := candidateWeightSeed)
-  let bC0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
-  let wO0 : Tensor Float WShape := Init.xavierUniform
-    (outputWidth := hiddenWidth) (inputWidth := inputWidth + hiddenWidth)
-    (seed := outputWeightSeed)
-  let bO0 : Tensor Float bShape := Tensor.zeros (α := Float) bShape
   { kind := s!"LSTM({inputWidth}, {hiddenWidth})"
     stateShapes := [WShape, bShape, WShape, bShape, WShape, bShape, WShape, bShape]
-    initState :=
-      .cons wF0 (.cons bF0 (.cons wI0 (.cons bI0
-        (.cons wC0 (.cons bC0 (.cons wO0 (.cons bO0 .nil)))))))
-    runtimeInit := some <|
+    init :=
       .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) forgetWeightSeed) <|
       .cons (.scheme .zeros) <|
       .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) inputWeightSeed) <|
@@ -582,7 +546,6 @@ def lstm (sequenceLength inputWidth hiddenWidth : Nat)
       .cons (.scheme .zeros) <|
       .cons (.scheme (.xavierUniform (inputWidth + hiddenWidth) hiddenWidth) outputWeightSeed) <|
       .cons (.scheme .zeros) .nil
-    requiresGrad := #[true, true, true, true, true, true, true, true]
     validateConfig :=
       validateRecurrent "LSTM" sequenceLength inputWidth hiddenWidth
     forward := fun _ {α} _ _ =>
@@ -593,15 +556,11 @@ def lstm (sequenceLength inputWidth hiddenWidth : Nat)
             Tensor.full (α := α) ([hiddenWidth]) (0 : α)
           let h0 ← Ops.const (m := m) (α := α) (s := [hiddenWidth]) h0T
           let c0 ← Ops.const (m := m) (α := α) (s := [hiddenWidth]) h0T
-          Prod.fst <$> scanRows (m := m) (α := α) (h0, c0) (fun t st => do
-            let (hPrev, cPrev) := st
-            let x_t ← Ops.apply (m := m) (α := α)
-                (.indexAt (s := [sequenceLength, inputWidth]) ⟨0, Shape.AxisInBounds.proof⟩ t)
-                (xs, ())
+          Prod.fst <$> Recurrent.scan (m := m) (α := α) (fun x_t state => do
             let next ← lstmCell (m := m) (α := α)
               (.cons wF (.cons bF (.cons wI (.cons bI (.cons wC (.cons bC (.cons wO
-                (.cons bO .nil)))))))) x_t (hPrev, cPrev)
-            pure (next, next.1))
+                (.cons bO .nil)))))))) x_t state
+            pure (next, next.1)) (h0, c0) xs
   }
 
 end nn.Layer

@@ -17,9 +17,10 @@ for data shuffles and feature sampling.
 We wrote `permutation` by hand after the in-place shuffle of Durstenfeld's Algorithm 235. Ours
 walks up from position `0`, and step `i` swaps position `i` with one of the `n - i` positions at
 or after it. Stopping after `count` steps leaves `count` distinct indices, a sample without
-replacement, which is what feature sampling wants. Step `i` draws `sampleNat key i (n - i)` and so
-carries the modulo bias of `sampleNat`. No theorem says the result is a permutation, and no test
-runs it.
+replacement, as feature sampling requires. Step `i` draws `sampleNat key i (n - i)` and so
+carries the modulo bias of `sampleNat`. No theorem says the result is a permutation.
+`TorchLeanTest.Models.Trees` checks one full permutation of five, and the feature draws of
+`RandomForest.sampleFeatures`, against a Python copy in `scripts/checks/classical_reference.py`.
 
 ## References
 

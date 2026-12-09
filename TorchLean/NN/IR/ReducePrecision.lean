@@ -26,17 +26,16 @@ bits) and back. `toReal_reduce_ieee` proves that for every IEEE format, every su
 finite `x` whose first conversion does not overflow, the result is finite and is
 `roundAt (withFraction fmt m) (toReal x)`, one rounding.
 
-A float8 operand takes four conversions: to binary32, to `reduced fmt m` (one more exponent bit
-than `fmt`, its bias, `m` fraction bits and IEEE's encoding), back to binary32 and back to `fmt`.
-`toReal_cast_of_generic` proves that converting a value on a format's grid to that format is
-exact. `toReal_reduce` composes the two with an exact first conversion: for every finite `x` of
-any format that the premises admit, a finite result of the four conversions is
-`roundAt narrow (toReal x)`. The range step selects the value, a signed zero or a signed
-infinity, so `toReal_cast_of_generic` also converts its finite results back exactly.
-`toReal_reduce_float8` is the import's case: for each of the six float8 settings in `settings`
-and every finite word, the premises hold. Its premise that the conversion to `reduced fmt m` is
-finite is checked by `decide +kernel` at every word, since FloatLib proves that bound only for
-IEEE formats, whose bias is the standard one.
+A float8 operand takes four conversions: to binary32, to `reduced fmt m` (one more exponent bit than
+`fmt`, its bias, `m` fraction bits and IEEE's encoding), back to binary32 and back to `fmt`.
+`toReal_cast_of_generic` proves that converting a value on a format's grid to that format is exact.
+`toReal_reduce` composes the two with an exact first conversion: for every finite `x` of any format
+that the premises admit, a finite result of the four conversions is `roundAt narrow (toReal x)`. The
+range step selects the value, a signed zero or a signed infinity, so `toReal_cast_of_generic` also
+converts its finite results back exactly. `toReal_reduce_float8` is the import's case: for each of
+the six float8 settings in `settings` and every finite word, the premises hold. Its premise that the
+conversion to `reduced fmt m` is finite is checked by `decide +kernel` at every word, since FloatLib
+proves that bound only for IEEE formats, whose bias is the standard one.
 -/
 
 @[expose] public section
@@ -140,9 +139,8 @@ theorem toReal_cast_cast {wide narrow : FloatFormat} (y : Model wide)
   refine ⟨hout, (cast_exact_of_gridExtension _ hwide hfrac hmin hout).trans ?_⟩
   simp [cast_policy _ hy hz, hencoding]
 
-/-- At an IEEE format and at most its fraction bits, the import's two conversions round once:
-where the first is finite, the result is finite and is `withFraction fmt m`'s rounding of the
-value. -/
+/-- At an IEEE format and at most its fraction bits, the import's two conversions round once: where
+the first is finite, the result is finite and is `withFraction fmt m`'s rounding of the value. -/
 theorem toReal_reduce_ieee {fmt : FloatFormat} (hfmt : fmt.isIEEE = true) {m : Nat} (hm : 0 < m)
     (hmf : m ≤ fmt.fracWidth) (x : Model fmt) (hx : isFinite x = true)
     (hz : isFinite (cast fmt (withFraction fmt m hm) x) = true) :
@@ -202,20 +200,20 @@ theorem toReal_reduce {source wide narrow : FloatFormat} (x : Model source)
 
 /-- Each float8 format with `reduced fmt m` for each `m` below its fraction width, the settings
 at which the import rounds. -/
-def settings : List (FloatFormat × FloatFormat) :=
+def float8Settings : List (FloatFormat × FloatFormat) :=
   [(.e5m2, reduced .e5m2 1), (.e4m3, reduced .e4m3 1), (.e4m3, reduced .e4m3 2),
     (.e4m3fnuz, reduced .e4m3fnuz 1), (.e4m3fnuz, reduced .e4m3fnuz 2),
     (.e5m2fnuz, reduced .e5m2fnuz 1)]
 
 /-- At each float8 setting, a finite result of the import's four conversions is the rounding of
 the operand to the reduced format. -/
-theorem toReal_reduce_float8 {fmt narrow : FloatFormat} (hset : (fmt, narrow) ∈ settings)
+theorem toReal_reduce_float8 {fmt narrow : FloatFormat} (hset : (fmt, narrow) ∈ float8Settings)
     (x : Model fmt) (hx : isFinite x = true)
     (hout : isFinite (cast .binary32 fmt (cast narrow .binary32
       (cast .binary32 narrow (cast fmt .binary32 x)))) = true) :
     toReal (cast .binary32 fmt (cast narrow .binary32
       (cast .binary32 narrow (cast fmt .binary32 x)))) = roundAt narrow (toReal x) := by
-  simp only [settings, List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at hset
+  simp only [float8Settings, List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at hset
   have hround : ∀ y : Model fmt, isFinite y = true →
       isFinite (cast .binary32 narrow (cast fmt .binary32 y)) = true := by
     refine forall_words ?_

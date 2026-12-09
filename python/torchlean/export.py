@@ -6,7 +6,7 @@ its nodes with `_artifact.lower`, or with `_flow.lower` where torch.export recor
 `declared_types` gives, for each lowered tensor value, its step output, in its block for a flow
 artifact, and the element type and shape that the capture recorded for it. From a shell:
 `python3 -m torchlean.export MODULE CTOR JSON --example-shape 1,4`, where `--require-torch-export`
-refuses FX's symbolic trace.
+disables the fallback to FX's symbolic trace.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def _document(model, graph, user_input_names, fuel=_flow.FUEL, *, example_tensor
     # _graph._LOCK from the reset on and has run `_check_graph_operators`, which binds the
     # graph's keywords (_bind), so the lowerings read canonical keywords. A control-flow operator
     # (`_hop`) makes the artifact a flow artifact, whose loops run at most `fuel` iterations each
-    # time they are entered. A `fuel` that is not a nonnegative integer is refused, also where no
+    # time they are entered. A `fuel` that is not a nonnegative integer is rejected, even when no
     # flow reads it (`_flow.natural`).
     fuel = _flow.natural(fuel)
     input_names = set(user_input_names)
@@ -236,9 +236,10 @@ def _document(model, graph, user_input_names, fuel=_flow.FUEL, *, example_tensor
                                       fuel)
         place = lambda index: {'block': where[index][0], 'ref': where[index][1]} \
             if index in where else None
-    # A constraint names the values it constrains by their references [step, output], in their
-    # blocks for a flow artifact. One on a value that the artifact does not compute, which no
-    # value it returns reads (`_flow.prune`), constrains nothing and is dropped.
+    # A constraint refers to the values it constrains by their references [step, output], and in
+    # a flow artifact also by their blocks. A constraint on a value that the artifact does not
+    # compute, because dead-code elimination removed it (`_flow.prune`), constrains nothing and
+    # is dropped.
     kept = []
     for constraint in capture_constraints:
         if constraint.get('kind') == 'top_k_mask_agreement':
@@ -286,9 +287,9 @@ def export_torchlean_graph_json(model, example, json_path, require_torch_export=
     """Capture `model` at `example`, write its capture document to `json_path` and return it.
 
     The graph is torch.export's when `prefer_torch_export` holds and it lowers, else FX's symbolic
-    trace, which `require_torch_export` refuses. Each loop of the artifact runs at most `fuel`
-    iterations each time it is entered, and a `fuel` that `_flow.natural` refuses is refused before
-    the capture.
+    trace, unless `require_torch_export` is set. Each while loop of the artifact runs at most
+    `fuel` iterations each time it is entered, and an invalid `fuel` (see `_flow.natural`) is
+    rejected before the capture.
     """
     fuel = _flow.natural(fuel)
     with _capture_state():

@@ -46,9 +46,11 @@ Learning Repository, DOI `10.24432/C58K54`, CC BY 4.0.
 
 @[expose] public section
 
-open TorchLean.Data TorchLean.Trainer.Objective
+open TorchLean.Data
 
-namespace TorchLean.Examples.LSTMRegression
+namespace TorchLeanExamples.Models.Supervised.LSTMRegression
+open TorchLean
+open TorchLeanExamples.Models.TrainCommand
 
 /-- Runner subcommand: `scripts/lake.sh exe torchlean lstm_regression ...`. -/
 def exeName : String := "lstm_regression"
@@ -89,11 +91,11 @@ abbrev modelConfig : nn.Recurrent.Config :=
     outputWidth := outputWidth }
 
 /-- Input shape `[24, 1]`: one scalar observation at each timestep. -/
-abbrev input : Shape :=
+abbrev inputShape : Shape :=
   modelConfig.inputShape
 
 /-- Target and prediction shape `[24, 1]`: the next hour's value at each timestep. -/
-abbrev output : Shape :=
+abbrev outputShape : Shape :=
   modelConfig.outputShape
 
 /--
@@ -106,7 +108,7 @@ followed by a time-distributed `nn.linear hiddenWidth outputWidth`.
 
 Each timestep emits a scalar forecast from its hidden state, and the loss covers all 24 forecasts.
 -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.Recurrent.lstm modelConfig
 
 /-- Data source tags for terminal logs and JSON metadata. -/
@@ -123,19 +125,19 @@ def availableWindows (xPath : System.FilePath) :
 Load the first `windows` prepared windows as `Float` samples. The same array is the training data
 and the source of the report probe.
 -/
-def loadReportSamples (xPath yPath : System.FilePath) (windows : Nat) :
-    IO (Array (Sample.Supervised Float input output)) := do
+def loadWindows (xPath yPath : System.FilePath) (windows : Nat) :
+    IO (Array (Sample.Supervised Float inputShape outputShape)) := do
   let source := Data.SupervisedSource.fromFiles xPath yPath windows
     [sequenceLength, featureCount] [sequenceLength, outputWidth]
   let samples ← source.load (α := Float)
   pure <| by
-    simpa [input, output, modelConfig, source,
+    simpa [inputShape, outputShape, modelConfig, source,
       Data.SupervisedSource.fromFiles] using samples.toArray
 
 /--
 Render the first eight target values of one forecast window, labeled `t+1` to `t+8`.
 -/
-def targetSummary (sample : Sample.Supervised Float input output) : String :=
+def targetSummary (sample : Sample.Supervised Float inputShape outputShape) : String :=
   String.intercalate ", " <|
     (List.finRange (Nat.min sequenceLength 8)).map (fun i =>
       let row : Fin sequenceLength :=
@@ -147,10 +149,10 @@ Trainer probe named `forecast` for one window. Its input text names the window i
 expected text lists the first eight targets.
 -/
 def probe
-    (sample : Sample.Supervised Float input output)
+    (sample : Sample.Supervised Float inputShape outputShape)
     (index : Nat) :
-    Trainer.Probe input :=
-  Trainer.Probe.tensor
+    Trainer.Probe inputShape :=
+  Trainer.Probe.ofTensor
     "forecast"
     sample.input
     (inputText := s!"report_index={index}")
@@ -162,8 +164,8 @@ files, and fail when the input file holds fewer. The forecast for window `--repo
 the window count is reported before and after training.
 -/
 def train (runtime : Session.Config)
-    (flags : Training.Options Forecast.Options) :
-    IO (Trainer.Result input output) := do
+    (flags : Options.Training Options.Forecast) :
+    IO (Trainer.TrainedModel inputShape outputShape) := do
   Data.requirePairedFiles exeName
     "household-power inputs" flags.data.xPath
     "household-power targets" flags.data.yPath
@@ -174,7 +176,7 @@ def train (runtime : Session.Config)
       (s!"{exeName}: requested --windows {flags.data.windows}, "
         ++ s!"but {flags.data.xPath} only contains {available} windows")
   let samples ←
-    loadReportSamples flags.data.xPath flags.data.yPath flags.data.windows
+    loadWindows flags.data.xPath flags.data.yPath flags.data.windows
   let probeIndex := flags.data.reportOffset % Nat.max 1 samples.size
   let probeSample ←
     match samples[probeIndex]? with
@@ -185,12 +187,12 @@ def train (runtime : Session.Config)
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := mse }
+          objective := .mse }
   trainer.train
     (Data.fromSamples samples)
-    (flags.training.trainOptions
+    (flags.training.toTrainOptions
       (logTitle := "LSTM seasonal regression")
-      (logNotes := Forecast.Options.logNotes flags.data ++
+      (logNotes := Options.Forecast.logNotes flags.data ++
         #[Training.cudaMemoryNote runtime flags.training.steps
             flags.training.cudaMemorySampleEvery,
           "task=next-step household power forecasting"] ++
@@ -204,9 +206,9 @@ windows and report offset 96.
 def main (args : List String) : IO UInt32 :=
   Forecast.train exeName args
     (fun rest =>
-      Training.Options.parse exeName rest defaultLogPath 100 0.01
-        (parseData := fun args => Forecast.Options.parse exeName args 512 96))
+      Options.Training.parse exeName rest defaultLogPath 100 0.01
+        (parseData := fun args => Options.Forecast.parse exeName args 512 96))
     (Training.banner exeName "LSTM time-series regression")
     train (fun result => result.printSummary)
 
-end TorchLean.Examples.LSTMRegression
+end TorchLeanExamples.Models.Supervised.LSTMRegression

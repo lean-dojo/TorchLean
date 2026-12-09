@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Trainer.Memory
 public import TorchLean.NN.Trainer.Session
+public import TorchLean.NN.Profiler.Run
 
 /-!
 # Prediction and Training
@@ -18,7 +19,15 @@ Prediction, dataset training, checkpoint restoration, stream training and altern
 
 Each of them opens a `Session`. Training and restoration return a snapshot of its final state, and
 prediction leaves the session's parameters unchanged. A program that needs a different training
-loop opens the session itself with `trainer.open`.
+loop opens the session itself with `trainer.open`. Two loops run on an open session:
+`Session.Samples.runSteps` cycles batches of a dataset bound to it (`Session.bind`) and hands the
+logged losses to an observer, and `Session.fullBatch` takes full-batch steps and returns the mean
+loss before and after them.
+
+Every loop here ends each iteration with `Profiler.step`, as a PyTorch loop calls `prof.step()`, so
+a `Profiler.run` around any of them records the steps its schedule selects. Their work outside the
+steps runs in profiler phases: `bind` (materializing the dataset), `eval` (mean losses, probes and
+evaluation callbacks), `checkpoint` and `log`.
 -/
 
 @[expose] public section
@@ -45,7 +54,8 @@ def nextCyclicBatch {α : Type} (context : String)
     pure batch
 
 /-- Print the predictions of every probe under a title. -/
-def Session.printProbes {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
+def Session.printProbes {σ τ : Shape} {target : autograd.Model.Target}
+    {trainer : TorchLean.Trainer σ τ target}
     (session : Session trainer) (probes : Array (Probe σ)) (title : String) : IO Unit := do
   unless probes.isEmpty do
     IO.println title
@@ -59,14 +69,16 @@ def Session.printProbes {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
       IO.println s!"  {probe.name}:{inputText}{expected}  prediction={Tensor.pretty prediction}"
 
 /-- Restore the optional checkpoint named by the training options. -/
-def Session.loadCheckpoint {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
+def Session.loadCheckpoint {σ τ : Shape} {target : autograd.Model.Target}
+    {trainer : TorchLean.Trainer σ τ target}
     (session : Session trainer) (path? : Option System.FilePath) : IO Unit := do
   match path? with
   | none => pure ()
   | some path => session.load path
 
 /-- Write the optional checkpoint named by the training options. -/
-def Session.saveCheckpoint {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
+def Session.saveCheckpoint {σ τ : Shape} {target : autograd.Model.Target}
+    {trainer : TorchLean.Trainer σ τ target}
     (session : Session trainer) (path? : Option System.FilePath) : IO Unit := do
   match path? with
   | none => pure ()
@@ -75,70 +87,114 @@ def Session.saveCheckpoint {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
       IO.println s!"  wrote checkpoint: {path}"
 
 /--
-Run the requested number of optimizer updates over a finite sample stream.
+Run the requested number of optimizer updates on the samples of a dataset bound to a session
+(`Session.bind`).
 
-Batches of `samplesPerStep` samples cycle through the stream. A step whose loss is logged reads it
-back, and every other step updates without a host readback. CUDA allocator state is sampled at the
-configured cadence.
+Batches of `samplesPerStep` samples cycle through them from the first, so
+`samplesPerStep := samples.size` steps on all of them every time. A step whose loss is logged
+reads it back and passes it to `observe` with the number of completed steps, which by default
+prints `step k: loss=…`; every other step updates without a host readback. CUDA allocator state is
+sampled at the configured cadence.
 -/
-def Session.runSteps {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
-    (session : Session trainer) (options : TrainOptions)
-    (samples : Data.SampleStream (Sample.Supervised Float σ τ)) : IO Unit := do
+def Session.Samples.runSteps {σ τ : Shape} {target : autograd.Model.Target}
+    {trainer : TorchLean.Trainer σ τ target} {β : Type}
+    [ToString β] (samples : Session.Samples trainer β) (options : TrainOptions)
+    (observe : Nat → β → IO Unit := fun step loss => IO.println s!"step {step}: loss={loss}") :
+    IO Unit := do
   let runtime := trainer.runtime.toConfig
   let watchEvery := Memory.cadence runtime options.steps options.cudaMemorySampleEvery
   let mut memorySample? ← Memory.sample runtime watchEvery options.steps 0 none
-  unless samples.isEmpty do
+  unless samples.size == 0 do
     let cursorRef ← IO.mkRef 0
+    let indices : Data.SampleStream (Fin samples.size) := ⟨samples.size, id⟩
     for stepIndex in [0:options.steps] do
       let batch ←
-        nextCyclicBatch "Trainer.train" samples cursorRef options.samplesPerStep
+        nextCyclicBatch "Trainer.train" indices cursorRef options.samplesPerStep
       let completedSteps := stepIndex + 1
-      if Training.shouldReport options.logEvery completedSteps then
-        let lossValue ← session.step (batch := true) batch (loss := true)
-        IO.println s!"step {completedSteps}: loss={lossValue}"
+      if Trainer.isReportStep options.logEvery completedSteps then
+        observe completedSteps (← samples.step batch (loss := true))
       else
-        session.step (batch := true) batch
+        samples.step batch
       memorySample? ←
         Memory.sample runtime watchEvery options.steps completedSteps memorySample?
+      Profiler.step
+
+/--
+Take `steps` optimizer steps on `samples`, each on all of them (`Samples.runSteps` of `samples`
+bound to the session, with `samplesPerStep := samples.size`), and return the evaluation-mode mean
+loss over `samples` before the first and after the last. The session keeps the trained parameters,
+so it predicts with them afterwards.
+
+With `trainingLoss` the two losses are the training-mode ones of the first and the last step, which
+batch-normalized models need: after a few steps their running statistics, which evaluation reads,
+still lag the batch statistics. Steps measure those, so with `trainingLoss` zero steps are an error;
+without it, zero steps measure the initial loss twice. Steps on no samples are an error.
+-/
+def Session.fullBatch {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
+    (session : Session trainer) (samples : Array (Sample.Supervised Float σ τ)) (steps : Nat)
+    (trainingLoss : Bool := false) : IO (Float × Float) := do
+  if 0 < steps && samples.isEmpty then
+    throw <| IO.userError "Session.fullBatch: no samples to take the steps on"
+  if trainingLoss && steps = 0 then
+    throw <| IO.userError <|
+      "Session.fullBatch: the training-mode losses are those of the first and the last step; " ++
+        "zero steps have none"
+  let bound ← session.bind (Data.fromSamples samples)
+  let options : TrainOptions := { steps, samplesPerStep := samples.size }
+  if trainingLoss then
+    let first ← IO.mkRef (none : Option Float)
+    let last ← IO.mkRef (0 : Float)
+    bound.runSteps { options with logEvery := 1 } fun _ loss => do
+      if (← first.get).isNone then first.set (some loss)
+      last.set loss
+    return ((← first.get).getD 0, ← last.get)
+  let before ← bound.meanLoss
+  bound.runSteps options
+  pure (before, ← bound.meanLoss)
 
 /-- A trainer's settings as experiment config entries, each key prefixed with `name`. -/
-def configEntries {σ τ : Shape} (trainer : TorchLean.Trainer σ τ) (name : String := "") :
-    Array Training.ConfigEntry :=
-  let entry (key value : String) : Training.ConfigEntry := { key := name ++ key, value }
-  #[entry "optimizer" (toString trainer.runtime.optimizer),
-    entry "arithmetic" (toString trainer.runtime.arithmetic),
-    entry "device" trainer.runtime.device.cliName,
-    entry "seed" (toString trainer.runtime.seed)]
-
-/-- The loss curve as a one-series metric history. -/
-def lossHistory (curve : Training.Curve) : Training.MetricHistory :=
-  { steps := curve.steps
-    series := #[{ name := "loss", values := curve.values, color := "#4e79a7" }] }
+def configEntries {σ τ : Shape} {target : autograd.Model.Target}
+    (trainer : TorchLean.Trainer σ τ target) (name : String := "") :
+    Array Trainer.ConfigEntry :=
+  let entry (key value : String) : Trainer.ConfigEntry := { key := name ++ key, value }
+  let run := trainer.runtime
+  -- Settings the bits depend on are recorded when they differ from their defaults.
+  let extra (keep : Bool) (key value : String) := if keep then #[entry key value] else #[]
+  #[entry "optimizer" (toString run.optimizer),
+    entry "arithmetic" (toString run.arithmetic),
+    entry "precision" (toString run.precision),
+    entry "device" run.device.cliName,
+    entry "seed" (toString run.seed)] ++
+    extra run.mixed.isSome "mixed" ((run.mixed.map toString).getD "") ++
+    extra (run.lossScale != 1) "lossScale" (toString run.lossScale) ++
+    extra run.deterministic "deterministic" "true" ++
+    extra run.reproducibleMatmul "reproducibleMatmul" "true" ++
+    extra run.reproducibleConv "reproducibleConv" "true"
 
 /--
 Write the training log when `options` enables one: an experiment record of the trainers' settings
-and the training options, the checkpoint files, the caller's notes, and the loss curve.
+and the training options, the checkpoint files, the caller's notes, and the loss history.
 -/
-def writeExperimentLog (config : Array Training.ConfigEntry) (options : TrainOptions)
-    (curve : Training.Curve) : IO Unit := do
+def writeExperimentLog (config : Array Trainer.ConfigEntry) (options : TrainOptions)
+    (history : Trainer.MetricHistory) : IO Unit := do
   if options.logDestination.isEnabled then
-    let entry (key value : String) : Training.ConfigEntry := { key, value }
+    let entry (key value : String) : Trainer.ConfigEntry := { key, value }
     let schedule := match options.scheduler with
       | some scheduler => #[entry "scheduler" (reprStr scheduler)]
       | none => #[]
-    let checkpoint (name : String) : Option System.FilePath → Array Training.Artifact
+    let checkpoint (name : String) : Option System.FilePath → Array Trainer.Artifact
       | some path => #[{ name, path, kind := "model" }]
       | none => #[]
-    let experiment : Training.ExperimentLog :=
+    let experiment : Trainer.ExperimentLog :=
       { run :=
           { name := options.logTitle
             config := config ++ #[entry "steps" (toString options.steps),
               entry "samplesPerStep" (toString options.samplesPerStep)] ++ schedule }
-        history := lossHistory curve
+        history
         artifacts := checkpoint "initial_checkpoint" options.loadCheckpoint? ++
           checkpoint "checkpoint" options.saveCheckpoint?
         notes := options.logNotes }
-    Training.writeLog options.logDestination (experiment.toTrainLog options.logTitle)
+    Trainer.writeLog options.logDestination (experiment.toTrainLog options.logTitle)
 
 /--
 Predict one input, or with `batch := true` a leading axis of `batchSize` inputs, using the
@@ -151,13 +207,13 @@ the optimizer (and on CUDA uploads the parameters). For many inputs, open one se
 
 Example:
 ```lean
--- The freshly initialized parameters give a baseline to print before training starts.
+-- The prediction of the freshly initialized parameters, a baseline to print before training.
 def baseline (trainer : TorchLean.Trainer [2] [1]) : IO (Tensor Float [1]) :=
   trainer.predict ([0.25, -0.75] : Tensor Float [2])
 ```
 -/
-def predict {σ τ inputShape : Shape}
-    (trainer : TorchLean.Trainer σ τ) (input : Tensor Float inputShape)
+def predict {σ τ inputShape : Shape} {target : autograd.Model.Target}
+    (trainer : TorchLean.Trainer σ τ target) (input : Tensor Float inputShape)
     (batch : Bool := false) (batchSize : Nat := 1)
     [BatchInput
       (Tensor Float σ) (Tensor Float (Shape.dim batchSize σ)) batch (Tensor Float inputShape)] :
@@ -168,9 +224,12 @@ def predict {σ τ inputShape : Shape}
 /--
 Train the model with the loss and runtime settings stored in `trainer`.
 
-The signature uses `Tensor Float`, but the run itself executes in binary32: `native` arithmetic
-instantiates the model over `Float32` and `ieee` over `ExecFloat.Binary 8 23`. Dataset samples are
-converted into that scalar as they are used, and results are read back to `Float`.
+The signature uses `Tensor Float`, but the run executes in the format `precision` selects, binary32
+by default: `native` arithmetic instantiates the model over `Float32`, `Float`, `Half` or
+`BFloat16`, and `ieee` over the `ExecFloat.Binary` of the same format (with `mixed`, CUDA runs
+the passes in the narrower format and `precision` is the master's). The dataset is materialized in
+that scalar (`Session.bind`): a `Float` dataset is rounded as its samples are used, and a generic
+one (`Data.generate`) is built in it. Results are read back to `Float`.
 
 The result stores the trained parameters together with prediction, reporting and state access
 methods. `trained.verify center (radius := r)` (`TorchLean.Verify.Trainer`)
@@ -178,74 +237,78 @@ bounds the verifier graph lowered from the trained parameters. Add `(property :=
 when the verification goal is a class label. `trained.save path` writes the parameters, which
 `trainer.load path data` restores.
 
-A positive step count requires a nonempty materialized dataset. The run is `trainer.open`, a loop
-of `step` and `finish`, and the reported losses are the evaluation-mode mean losses over `data`
-before and after the loop. Set `reportLoss := false` to skip those two full passes over the
-dataset.
+A positive step count requires a nonempty materialized dataset. The run is `trainer.open`, a loop of
+`step` and `finish`, and the reported losses are the evaluation-mode mean losses over `data` before
+and after the loop. Set `reportLoss := false` to skip those two full passes over the dataset.
 
 Example:
 ```lean
 -- `trained` owns the parameters the run produced, while `trainer` keeps the untrained model.
 def run (trainer : TorchLean.Trainer [2] [1])
-    (data : Trainer.Dataset [2] [1]) : IO Unit := do
+    (data : Data.Dataset [2] [1]) : IO Unit := do
   let trained ← trainer.train data { steps := 200, logEvery := 25 }
   trained.printSummary
   let prediction ← trained.predict ([0.25, -0.75] : Tensor Float [2])
   IO.println s!"trained(heldout) = {reprStr prediction}"
 ```
 -/
-def train {σ τ : Shape}
-    (trainer : TorchLean.Trainer σ τ)
-    (data : Dataset σ τ) (trainOptions : TrainOptions)
-    (probes : Array (Probe σ) := #[]) : IO (Result σ τ) := do
+def train {σ τ : Shape} {target : autograd.Model.Target}
+    (trainer : TorchLean.Trainer σ τ target)
+    (data : Data.Dataset σ target.shape target.classes) (trainOptions : TrainOptions)
+    (probes : Array (Probe σ) := #[]) : IO (TrainedModel σ τ) := do
   IO.ofExcept trainOptions.validate
-  let samples ← data.materialize (α := Float)
-  if trainOptions.steps > 0 && samples.isEmpty then
+  let session ← trainer.open (scheduler := trainOptions.scheduler)
+  let runtime := trainer.runtime.toConfig
+  let phase {β : Type} (name : String) (action : IO β) : IO β :=
+    Profiler.stage .phase name runtime.isCUDA action
+  let samples ← phase "bind" (session.bind data)
+  if trainOptions.steps > 0 && samples.size == 0 then
     throw <| IO.userError
       "Trainer.train: no training samples; check the dataset and batch size (including drop_last)"
-  let session ← trainer.open trainOptions.scheduler
-  Session.loadCheckpoint session trainOptions.loadCheckpoint?
+  phase "checkpoint" (Session.loadCheckpoint session trainOptions.loadCheckpoint?)
   IO.println s!"dataset size = {samples.size}"
-  let measure (label : String) : IO Float := do
+  let measure (label : String) : IO Float := phase "eval" do
     if trainOptions.reportLoss then
-      let loss ← session.loss samples (batch := true)
+      let loss ← samples.meanLoss
       IO.println s!"mean_loss({label} training) = {loss}"
       pure loss
     else
       pure (0.0 / 0.0)
   let before ← measure "before"
-  Session.printProbes session probes "predictions before training"
-  Session.runSteps session trainOptions samples
+  phase "eval" (Session.printProbes session probes "predictions before training")
+  samples.runSteps trainOptions
   let after ← measure "after"
-  Session.printProbes session probes "predictions after training"
-  Session.saveCheckpoint session trainOptions.saveCheckpoint?
+  phase "eval" (Session.printProbes session probes "predictions after training")
+  phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveCheckpoint?)
   let result ← session.finish { before, after }
-  writeExperimentLog (configEntries trainer) trainOptions
-    (({} : Training.Curve).push 0 before |>.push trainOptions.steps after)
+  phase "log" <| writeExperimentLog (configEntries trainer) trainOptions
+    ((Trainer.MetricHistory.single "loss").push 0 #[before] |>.push trainOptions.steps #[after])
   pure result
 
 /--
-Restore a checkpoint written by `Result.save` or `Checkpoint.State.save` and return it as a trained
-result for this trainer's model, objective and runtime settings.
+Restore a checkpoint written by `TrainedModel.save` or `Checkpoint.State.save` and return it as a
+trained result for this trainer's model, objective and runtime settings.
 
-The stored `Float` state is cast into the run's binary32 scalar, exactly when it came from
-`Result.save`. `data` is evaluated once so that the report describes the restored parameters:
-`steps` is `0` and both losses equal their mean loss on `data`. To continue training from the
-checkpoint, pass `loadCheckpoint? := some path` in `TrainOptions`, and the optimizer and schedule
-start fresh at step zero.
+The stored `Float` state is cast into the run's scalar (`arithmetic`, `precision`). The cast is
+exact when the checkpoint came from `TrainedModel.save` of a run in the same format or in a format
+that embeds in it; otherwise each value is rounded. `data` is
+evaluated once so that the report describes the restored parameters: `steps` is `0` and both losses
+equal their mean loss on `data`. To continue training from the checkpoint, pass
+`loadCheckpoint? := some path` in `TrainOptions`, and the optimizer and schedule start fresh at
+step zero.
 
 Example:
 ```lean
 -- A restored result predicts, verifies and saves like the result of `trainer.train`.
 def restore (trainer : TorchLean.Trainer [2] [1])
-    (data : Trainer.Dataset [2] [1]) : IO (Trainer.Result [2] [1]) :=
+    (data : Data.Dataset [2] [1]) : IO (Trainer.TrainedModel [2] [1]) :=
   trainer.load "checkpoints/mlp.state" data
 ```
 -/
-def load {σ τ : Shape}
-    (trainer : TorchLean.Trainer σ τ)
+def load {σ τ : Shape} {target : autograd.Model.Target}
+    (trainer : TorchLean.Trainer σ τ target)
     (path : System.FilePath)
-    (data : Dataset σ τ) : IO (Result σ τ) := do
+    (data : Data.Dataset σ target.shape target.classes) : IO (TrainedModel σ τ) := do
   let session ← trainer.open
   session.load path
   let loss ← session.eval data
@@ -292,16 +355,17 @@ def trainStream {σ τ : Shape}
     { trainer with
       runtime :=
         { trainer.runtime with toConfig := { options with seed := trainer.runtime.seed } } }
-  let session ← configured.open trainOptions.scheduler
-  Session.loadCheckpoint session trainOptions.loadCheckpoint?
-  let lossBefore ← session.loss evalSample
-  let mut curve : Training.Curve := {}
-  curve := curve.push 0 lossBefore
-  onEval 0 "before training" session.predict
+  let session ← configured.open (scheduler := trainOptions.scheduler)
+  let runtime := configured.runtime.toConfig
+  let phase {β : Type} (name : String) (action : IO β) : IO β :=
+    Profiler.stage .phase name runtime.isCUDA action
+  phase "checkpoint" (Session.loadCheckpoint session trainOptions.loadCheckpoint?)
+  let lossBefore ← phase "eval" (session.loss evalSample)
+  let mut curve := (Trainer.MetricHistory.single "loss").push 0 #[lossBefore]
+  phase "eval" (onEval 0 "before training" session.predict)
   let mut currentLoss := lossBefore
   let steps := trainOptions.steps
   let every : Nat := if curveEvery = 0 then Nat.max 1 (steps / 50) else curveEvery
-  let runtime := configured.runtime.toConfig
   let watchEvery := Memory.cadence runtime steps trainOptions.cudaMemorySampleEvery
   let mut memorySample? ← Memory.sample runtime watchEvery steps 0 none
   for stepIndex in [0:steps] do
@@ -309,24 +373,25 @@ def trainStream {σ τ : Shape}
     for offset in [0:trainOptions.samplesPerStep] do
       batch := batch.push (sampleAt (stepIndex * trainOptions.samplesPerStep + offset))
     let completedSteps := stepIndex + 1
-    let logDue := Training.shouldReport trainOptions.logEvery completedSteps
+    let logDue := Trainer.isReportStep trainOptions.logEvery completedSteps
     if logDue then
       let stepLoss ← session.step (batch := true) batch (loss := true)
       IO.println s!"step {completedSteps}: loss={stepLoss}"
     else
       session.step (batch := true) batch
     memorySample? ← Memory.sample runtime watchEvery steps completedSteps memorySample?
-    if completedSteps < steps && Training.shouldReport every completedSteps then
-      currentLoss ← session.loss evalSample
-      curve := curve.push completedSteps currentLoss
-      onEval completedSteps s!"step {completedSteps}" session.predict
+    if completedSteps < steps && Trainer.isReportStep every completedSteps then
+      currentLoss ← phase "eval" (session.loss evalSample)
+      curve := curve.push completedSteps #[currentLoss]
+      phase "eval" (onEval completedSteps s!"step {completedSteps}" session.predict)
+    Profiler.step
   if steps > 0 then
-    currentLoss ← session.loss evalSample
-    curve := curve.push steps currentLoss
-  onEval steps "after training" session.predict
-  Session.saveCheckpoint session trainOptions.saveCheckpoint?
+    currentLoss ← phase "eval" (session.loss evalSample)
+    curve := curve.push steps #[currentLoss]
+  phase "eval" (onEval steps "after training" session.predict)
+  phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveCheckpoint?)
   let trained ← session.finish { before := lossBefore, after := currentLoss }
-  writeExperimentLog (configEntries configured) trainOptions curve
+  phase "log" (writeExperimentLog (configEntries configured) trainOptions curve)
   pure { trained := trained, curve := curve }
 
 /--
@@ -369,18 +434,21 @@ def trainAlternating {σ₁ τ₁ σ₂ τ₂ : Shape}
   let secondConfigured : TorchLean.Trainer σ₂ τ₂ :=
     { second with
       runtime := { second.runtime with toConfig := { options with seed := second.runtime.seed } } }
-  if firstConfigured.runtime.arithmetic != secondConfigured.runtime.arithmetic then
+  if firstConfigured.runtime.arithmetic != secondConfigured.runtime.arithmetic ||
+      firstConfigured.runtime.precision != secondConfigured.runtime.precision then
     throw <| IO.userError
-      "Trainer.trainAlternating: both trainers must use the same arithmetic"
-  let firstSession ← firstConfigured.open trainOptions.scheduler
-  let secondSession ← secondConfigured.open trainOptions.scheduler
-  let lossBefore ← evalTotal firstSession.predict secondSession.predict
-  let mut curve : Training.Curve := {}
-  curve := curve.push 0 lossBefore
+      "Trainer.trainAlternating: both trainers must use the same arithmetic and precision"
+  let firstSession ← firstConfigured.open (scheduler := trainOptions.scheduler)
+  let secondSession ← secondConfigured.open (scheduler := trainOptions.scheduler)
+  let runtime := firstConfigured.runtime.toConfig
+  let phase {β : Type} (name : String) (action : IO β) : IO β :=
+    Profiler.stage .phase name runtime.isCUDA action
+  let evaluate := phase "eval" (evalTotal firstSession.predict secondSession.predict)
+  let lossBefore ← evaluate
+  let mut curve := (Trainer.MetricHistory.single "loss").push 0 #[lossBefore]
   let mut currentLoss := lossBefore
   let steps := trainOptions.steps
   let every := Nat.max 1 curveEvery
-  let runtime := firstConfigured.runtime.toConfig
   let watchEvery := Memory.cadence runtime steps trainOptions.cudaMemorySampleEvery
   let mut memorySample? ← Memory.sample runtime watchEvery steps 0 none
   for stepIndex in [0:steps] do
@@ -389,24 +457,25 @@ def trainAlternating {σ₁ τ₁ σ₂ τ₂ : Shape}
       secondSession.step sample
     let completedSteps := stepIndex + 1
     memorySample? ← Memory.sample runtime watchEvery steps completedSteps memorySample?
-    let curveDue := completedSteps < steps && Training.shouldReport every completedSteps
+    let curveDue := completedSteps < steps && Trainer.isReportStep every completedSteps
     let logDue :=
-      completedSteps < steps && Training.shouldReport trainOptions.logEvery completedSteps
+      completedSteps < steps && Trainer.isReportStep trainOptions.logEvery completedSteps
     if curveDue || logDue then
-      currentLoss ← evalTotal firstSession.predict secondSession.predict
+      currentLoss ← evaluate
       if curveDue then
-        curve := curve.push completedSteps currentLoss
+        curve := curve.push completedSteps #[currentLoss]
       if logDue then
         IO.println s!"step {completedSteps}: loss={currentLoss}"
+    Profiler.step
   if steps > 0 then
-    currentLoss ← evalTotal firstSession.predict secondSession.predict
-    curve := curve.push steps currentLoss
-    if Training.shouldReport trainOptions.logEvery steps then
+    currentLoss ← evaluate
+    curve := curve.push steps #[currentLoss]
+    if Trainer.isReportStep trainOptions.logEvery steps then
       IO.println s!"step {steps}: loss={currentLoss}"
-  let progress : Training.LossProgress Float := { before := lossBefore, after := currentLoss }
+  let progress : Trainer.LossProgress Float := { before := lossBefore, after := currentLoss }
   let firstResult ← firstSession.finish progress
   let secondResult ← secondSession.finish progress
-  writeExperimentLog (configEntries firstConfigured "first." ++
+  phase "log" <| writeExperimentLog (configEntries firstConfigured "first." ++
     configEntries secondConfigured "second.") trainOptions curve
   pure { first := firstResult, second := secondResult, curve := curve }
 

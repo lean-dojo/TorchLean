@@ -20,13 +20,14 @@ import all Lean.Data.Json.Parser
 A JSON reader and writer whose numbers are exact decimals that keep the sign of zero. Lean's
 `JsonNumber` has an integer mantissa, so it reads `-0` and `-0.0` as `0`, and it expands a positive
 exponent into the mantissa. Here the tokens `-0`, `-0.0` and `-0e3` are the negative zero, and an
-exponent stays an integer.
+exponent stays an integer. As `Lean.Json.parse` does, the reader rejects a token whose written
+exponent is above `100000`, wherever it is in the document.
 
-The number tokens are those of RFC 8259 section 6, and nothing but white space may follow the
-value. An object with a repeated key is refused, a restriction of the certificate format that RFC
-8259 does not make. Keys are compared after decoding, so `"x"` and `"\u0078"` are the same key.
-Strings are decoded as Lean's JSON string parser decodes them, which reads an escaped lone
-surrogate as U+FFFD.
+The number tokens are those of RFC 8259 section 6, and nothing but white space may follow the value.
+An object with a repeated key is rejected, a restriction of the certificate format that RFC 8259
+does not make. Keys are compared after decoding, so `"x"` and `"\u0078"` are the same key. Strings
+are decoded as Lean's JSON string parser decodes them, which reads an escaped lone surrogate as
+U+FFFD.
 
 The reader is total. Its string and digit loops are copies of the loops of `Lean.Json.Parser` by
 well-founded recursion on the position, and its nested calls run on a fuel of
@@ -37,11 +38,11 @@ proves that `parse` reads `Value.render v` back as `v` for every `v` with `Value
 (`parse_render`).
 
 A number is FloatLib's exact `Decimal`. `Model.convertDecimalText` rounds one once into a binary
-format in a given direction, as the conversion of IEEE 754-2019 section 5.12 does. `Decimal.toRat?`
-gives the rational it denotes, refusing a nonzero decimal whose exponent exceeds `2 ^ 11 + Nat.log2`
-of its significand in absolute value. `Decimal.ofBinary32?` writes a finite binary32 value as its
-exact decimal, so writing and rounding back to nearest return the same binary32 value, `-0`
-included.
+format in a given direction, as the conversion of IEEE 754-2019 section 5.12 does.
+`Decimal.toRat?` returns the rational it denotes, and rejects a nonzero decimal whose exponent
+exceeds `2 ^ 11 + Nat.log2` of its significand in absolute value. `Decimal.ofBinary32?` writes a
+finite binary32 value as its exact decimal, so writing and rounding back to nearest return the same
+binary32 value, `-0` included.
 -/
 
 @[expose] public section
@@ -73,7 +74,7 @@ namespace Decimal
 
 /-- Whether `a * 10 ^ e ≤ b * 10 ^ f`, comparing the orders of magnitude first, so that the powers
 formed are bounded by the digit counts of `a` and `b`. -/
-def magnitudeLe (a : Nat) (e : Int) (b : Nat) (f : Int) : Bool :=
+def isMagnitudeLE (a : Nat) (e : Int) (b : Nat) (f : Int) : Bool :=
   if a = 0 then true
   else if b = 0 then false
   else
@@ -83,10 +84,10 @@ def magnitudeLe (a : Nat) (e : Int) (b : Nat) (f : Int) : Bool :=
     else decide (a * 10 ^ (e - min e f).toNat ≤ b * 10 ^ (f - min e f).toNat)
 
 /-- Whether `x ≤ y` as real numbers, where `-0` and `0` are equal. -/
-def le (x y : Decimal) : Bool :=
+def isLE (x y : Decimal) : Bool :=
   match x.negative && x.significand != 0, y.negative && y.significand != 0 with
-  | false, false => magnitudeLe x.significand x.exponent y.significand y.exponent
-  | true, true => magnitudeLe y.significand y.exponent x.significand x.exponent
+  | false, false => isMagnitudeLE x.significand x.exponent y.significand y.exponent
+  | true, true => isMagnitudeLE y.significand y.exponent x.significand x.exponent
   | true, false => true
   | false, true => false
 
@@ -268,22 +269,10 @@ decreasing_by
   · exact Nat.lt_of_le_of_lt (forward_escapedChar _he) (remainingBytes_next_lt h)
   · exact remainingBytes_next_lt h
 
-/-- The decimal digits at the position read after the digits of `acc`, and the position after
-them: the loop `Lean.Json.Parser.natCore`, with the same results, by well-founded recursion on the
-position. -/
-def natCore (acc : Nat) : Parser Nat := fun it =>
-  if h : it.2.IsAtEnd then .success it acc
-  else
-    let c := it.2.get h
-    if '0' <= c && c <= '9' then
-      natCore (10 * acc + (c.val - '0'.val).toNat) ⟨it.1, it.2.next h⟩
-    else .success it acc
-termination_by it => it.2.remainingBytes
-decreasing_by exact remainingBytes_next_lt h
-
 /-- The decimal digits at the position read after the digits of `acc`, with `digits` counting
 them on from its value: the loop `Lean.Json.Parser.natCoreNumDigits`, with the same results, by
-well-founded recursion on the position. -/
+well-founded recursion on the position. Its value alone is the loop `Lean.Json.Parser.natCore`;
+the count is needed only for a fraction, whose leading zeros the value does not show. -/
 def natCoreNumDigits (acc digits : Nat) : Parser (Nat × Nat) := fun it =>
   if h : it.2.IsAtEnd then .success it (acc, digits)
   else
@@ -296,7 +285,10 @@ decreasing_by exact remainingBytes_next_lt h
 
 /-- A JSON number token (RFC 8259 section 6) as its exact decimal, the exponent not expanded. The
 three digit runs are read as `Lean.Json.Parser.nat`, `Lean.Json.Parser.natNumDigits` and
-`Lean.Json.Parser.natMaybeZero` read them, with the loops `natCore` and `natCoreNumDigits`. -/
+`Lean.Json.Parser.natMaybeZero` read them, with the one loop `natCoreNumDigits`: its value for the
+whole part and the exponent, its value and count for the fraction. A written exponent above
+`100000` is rejected, as `Lean.Json.Parser.exponent` rejects it, before the count of fraction digits
+is subtracted from it. -/
 def Parser.decimal : Parser Decimal := do
   let negative ← nextIs (· == '-')
   if negative then skip
@@ -307,7 +299,8 @@ def Parser.decimal : Parser Decimal := do
       pure 0
     else
       Lean.Json.Parser.lookahead (fun c => '1' <= c && c <= '9') "1-9"
-      natCore 0
+      let digits ← natCoreNumDigits 0 0
+      pure digits.1
   let mut frac := 0
   let mut fracDigits := 0
   if (← nextIs (· == '.')) then
@@ -320,8 +313,9 @@ def Parser.decimal : Parser Decimal := do
     let expNegative ← nextIs (· == '-')
     if expNegative || (← nextIs (· == '+')) then skip
     Lean.Json.Parser.lookahead (fun c => '0' <= c && c <= '9') "0-9"
-    let e ← natCore 0
-    exponent := if expNegative then -(e : Int) else e
+    let digits ← natCoreNumDigits 0 0
+    exponent := if expNegative then -(digits.1 : Int) else digits.1
+    if 100000 < exponent then fail "exponent too large"
   pure { negative, significand := whole * 10 ^ fracDigits + frac,
          exponent := exponent - fracDigits }
 
@@ -467,7 +461,7 @@ def field (v : Value) (k ctx : String) : Except String Value :=
 
 /-- The field `k` of `v` if present, with `ctx` naming `v` in the error for a value that is not an
 object. -/
-def optionalField? (v : Value) (k ctx : String) : Except String (Option Value) :=
+def field? (v : Value) (k ctx : String) : Except String (Option Value) :=
   match v with
   | .obj fields => .ok ((fields.find? (·.1 == k)).map (·.2))
   | _ => .error s!"{ctx}: expected an object"

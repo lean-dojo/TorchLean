@@ -26,7 +26,7 @@ public import TorchLeanExamples.Verification.VNNComp.MNISTFC
 public import TorchLeanExamples.Verification.Lyapunov.AllInLean
 
 /-!
-# CLI
+# Verification CLI
 
 Unified verification CLI registry.
 
@@ -44,7 +44,8 @@ References (background on the verifier families exposed here):
 
 @[expose] public section
 
-namespace TorchLean.Examples.Verify
+namespace TorchLeanExamples.Verification.CLI
+open TorchLean
 
 /-!
 ## Tool registry
@@ -111,6 +112,16 @@ def printReport (report : Certificate.Report) : IO Unit := do
 def abcrownLeafSample : String :=
   "TorchLeanExamples/Verification/AbCROWN/sample_abcrown_leaf_artifact_v0_1.json"
 
+/-- Run `Capture.check` on the capture document at `path` with `requests`, `types` if none, and
+the NaN policy `bitwise`, print its JSON report and fail unless every check passed. -/
+def checkIR (path : String) (requests : List String) (bitwise : Bool) : IO Unit := do
+  let artifact ← Json.readFile path
+  let requests := if requests.isEmpty then #["types"] else requests.toArray
+  let report := Capture.check artifact requests bitwise
+  IO.println report.compress
+  unless (← IO.ofExcept ((← IO.ofExcept (report.getObjVal? "ok")).getBool?)) do
+    throw (IO.userError "one or more IR checks failed; see the JSON report")
+
 /-- The registered verification tools, in the order `list` shows them and `all` runs them. -/
 def tools : List Tool :=
   let ibpCertPath := "TorchLeanExamples/Verification/IBPCert/mlp_cert.json"
@@ -120,7 +131,7 @@ def tools : List Tool :=
       defaultArg := some ibpCertPath
       run := fun args => do
         let path ← IO.ofExcept <| getPathOrDefault args ibpCertPath
-        printReport (← IBPCert.verifyCert path) }
+        printReport (← IBPCert.MLP.verify path) }
   , { name := "ir"
       description := "typed graph checks and optional binary sample comparison (JSON report)"
       includeInAll := false
@@ -128,22 +139,17 @@ def tools : List Tool :=
         | "--op-table" :: args => do
             let path :: names@(_ :: _) := args
               | throw (IO.userError "usage: verify ir --op-table <table.json> <dtype>...")
-            IO.FS.writeFile path ((← IO.ofExcept (IR.tableOfNames names)).compress)
-        | path :: requests => do
-            let artifact ← Json.readFile path
-            let requests := if requests.isEmpty then #["structure", "types"] else requests.toArray
-            let report := Capture.check artifact requests
-            IO.println report.compress
-            unless (← IO.ofExcept ((← IO.ofExcept (report.getObjVal? "ok")).getBool?)) do
-              throw (IO.userError "one or more IR checks failed; see the JSON report")
-        | [] => throw <| IO.userError <| "\n".intercalate [
-            "usage: verify ir <document.json> [structure|types|execute|compare|compare_bitwise]",
-            "       verify ir --op-table <table.json> <dtype>..."] }
+            IO.FS.writeFile path ((← IO.ofExcept (IR.opTableOfNames names)).compress)
+        | [] | ["--bitwise"] => throw <| IO.userError <| "\n".intercalate [
+            "usage: verify ir [--bitwise] <document.json> [types|execute|compare]...",
+            "       verify ir --op-table <table.json> <dtype>..."]
+        | "--bitwise" :: path :: requests => checkIR path requests true
+        | path :: requests => checkIR path requests false }
   , { name := "camera-box3d-cert"
       description := "3D camera-box projection certificate check"
-      defaultArg := some Geometry3D.defaultCertPath
+      defaultArg := some Geometry3D.CLI.defaultCertPath
       run := fun args =>
-        Geometry3D.main args }
+        Geometry3D.CLI.main args }
   ,
     { name := "pinn-cert"
       description := "PINN certificate recomputation check"
@@ -154,14 +160,14 @@ def tools : List Tool :=
         PINN.Certificate.verify path }
   , { name := "spline-cert"
       description := "piecewise-polynomial certificate checker (optional Julia regen)"
-      defaultArg := some Splines.defaultCertPath
+      defaultArg := some Splines.PiecewisePolyCLI.defaultCertPath
       run := fun args =>
-        Splines.main args }
+        Splines.PiecewisePolyCLI.main args }
   , { name := "pinn-cli"
       description := "interactive PINN residual-bounding CLI"
       includeInAll := false
       run := fun args =>
-        PINN.main args }
+        PINN.CLI.boundResidual args }
   , { name := "abcrown-leaf"
       description := "consistency check of a converted α,β-CROWN leaf artifact (no bound recheck)"
       defaultArg := some abcrownLeafSample
@@ -172,7 +178,7 @@ def tools : List Tool :=
           "",
           "If no path is provided, runs a small bundled sample artifact:",
           s!"  {abcrownLeafSample}"]
-        if CLI.hasHelp args then
+        if CLI.isHelpRequested args then
           IO.println usage
           return
         match getPathOrDefault args abcrownLeafSample with
@@ -183,7 +189,7 @@ def tools : List Tool :=
       includeInAll := false
       run := fun args => do
         let usage := "Usage:\n  lake exe verify -- crown-query <path/to/query.json>"
-        if CLI.hasHelp args then
+        if CLI.isHelpRequested args then
           IO.println usage
           return
         let (path, rest) ←
@@ -192,11 +198,11 @@ def tools : List Tool :=
         let some path := path
           | throw <| IO.userError s!"missing query path\n\n{usage}"
         let source ← IO.FS.readFile path
-        if Certificate.CROWNQuery.acceptsText source then
+        match Certificate.CROWNQuery.checkText source with
+        | .ok _ =>
           IO.println <| s!"[crown-query] {path}: proved for every real input in the box " ++
-            "(acceptsText_sound)"
-        else
-          let reason := Certificate.CROWNQuery.rejectionReason source
+            "(Certificate.CROWNQuery.isTextAccepted_sound)"
+        | .error reason =>
           throw <| IO.userError s!"[crown-query] {path}: not proved: {reason}" }
   , { name := "torchlean-ibp"
       description := "TorchLean → IR → IBP workflow (MLP)"
@@ -220,20 +226,20 @@ def tools : List Tool :=
         MLPTrainVerifyWorkflow.main args }
   , { name := "pinn-dataset-check"
       description := "PINN dataset pointwise interval containment check"
-      defaultArg := some PINN.Dataset.defaultPath
+      defaultArg := some PINN.DatasetCheck.Dataset.defaultPath
       includeInAll := false
       run := fun args =>
-        PINN.Dataset.main args }
+        PINN.DatasetCheck.Dataset.check args }
   , { name := "ode"
       description := "ODE enclosure verification (sub/super NN bounds)"
       includeInAll := false
       run := fun args =>
-        ODE.main args }
+        ODE.Verify.main args }
   , { name := "vnncomp-mnistfc"
       description := "VNN-COMP-style suite: MNIST-FC (vnncomp2022) via exported JSON"
       includeInAll := false
       run := fun args =>
-        VNNComp.main args }
+        VNNComp.MNISTFC.main args }
   , { name := "twostage-torchlean-cegis-van"
       description := "all-in-Lean two-stage/CEGIS Lyapunov refinement and bound check"
       includeInAll := false
@@ -284,4 +290,4 @@ def dispatch (args : List String) : IO Unit := do
       | some t =>
           t.run rest
 
-end TorchLean.Examples.Verify
+end TorchLeanExamples.Verification.CLI

@@ -8,26 +8,38 @@ module
 
 public import TorchLean.Tensor.Movement
 public import TorchLean.Tensor.Reduce.Backward
+public import FloatLib.Numerics.Reduction.Blocked
 
 /-!
 # Convolution and pooling on any axes
 
-`conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups` is XLA's
+`conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups valid` is XLA's
 `ConvGeneralDilated` at any number `r` of spatial axes. The dimension numbers `dims` say which
 axes of the input hold the batch, the features and the window, and which axes of the kernel hold
-its output and input features and the window. The output keeps the layout of the input. Each
-output entry is one left fold from zero over the kernel's input features and then its window in
-row-major order, and each step adds `xv * w _`, where `xv` is the input entry under the window cell
-or zero at a padding or input-dilation hole.
+its output and input features and the window. `valid` proves the geometry is one XLA and torch
+accept (`Shape.ConvDims.Valid`), which `Shape.ConvDims.check` decides with a message. The output
+keeps the layout of the input. Each output entry is one left fold from zero over the kernel's input
+features and then its window in row-major order, and each step adds `xv * w _`, where `xv` is the
+input entry under the window cell or zero at a padding or input-dilation hole. That is the default
+of a last argument `schedule` (`ConvSchedule`); in the schedule `.reproducible fma` an entry is
+instead TorchLean's reproducible matrix product of the window and the kernel row with the
+multiply-add `fma` (`FloatLib.Numerics.BlockedDot.kernelEntry`), which the CUDA backend computes for
+`Session.Config.reproducibleConv`, and over a commutative semiring the two are the same
+(`conv_reproducible_eq`). `conv` is `convWith` with the entry of its schedule
+(`ConvSchedule.entry`); `convWith` takes any geometry, valid or not, and any reduction of the window
+and the kernel row of an output entry, so its results hold without `valid`.
 
 `convTranspose` is PyTorch's transposed convolution with the same dimension numbers, and
-`pool op x dims kernel stride padLow padHigh dilation ceilMode` is PyTorch's pooling over the axes
-`dims` (`ReduceWindow` for sums, maxima and minima, and the average with or without the padding in
-the count). The other axes of a pooled tensor are kept, so no axis plays the role of a channel.
+`pool op x window ceilMode` is PyTorch's pooling (`ReduceWindow` for sums, maxima and minima, and
+the average with or without the padding in the count). `window : Shape.Window s.rank` gives every
+axis its kernel, stride, low and high padding and dilation; an axis with the unit window is kept,
+so no axis plays the role of a channel. A last argument `order` (`ReduceOrder`, the left fold by
+default) is the order in which a sum or an average adds its window (`poolSum`).
 `smoothMaxPool` is a log-sum-exp over each window of `pool`, and `adaptivePool` is PyTorch's
-adaptive pooling into `outputSize` bins along the axes `dims`. Both convolutions have input and
-kernel gradients (those of `conv` without input dilation or batch groups), and `pool` and
-`smoothMaxPool` have directional derivatives and input gradients.
+adaptive pooling into `outputSize a` bins along each axis `a`, with the same `order`. Both pools
+add a window with `windowSum` and select the extremum of a window with `poolSelect`. Both
+convolutions have input and kernel gradients, those of `conv` at every geometry of its forward,
+and `pool` and `smoothMaxPool` have directional derivatives and input gradients.
 
 We wrote `conv` by hand from the `ConvGeneralDilated` section of XLA's operation semantics
 (`https://openxla.org/xla/operation_semantics`), and `convTranspose` and `pool` from the PyTorch
@@ -46,7 +58,10 @@ zeros with a `5` at a corner, pooled to `2 × 2`, gives `(5 / 3) / 3 = 0.5555555
 * `Shape.ConvDims` holds the dimension numbers and `ConvDims.channelsFirst` PyTorch's layout.
 * `Shape.conv`, `Shape.convTranspose` and `Shape.pool` are the output shapes.
 * `conv_apply`, `convTranspose_apply` and the `pool_*_apply` lemmas read an output entry as its
-  fold.
+  fold, `conv_reproducible_apply` reads one in the reproducible schedule, and `convWith_apply`
+  reads one of `convWith` at any geometry.
+* `poolIndices_rel` and `pool_rel` carry a relation between the entries of two tensors that every
+  choice of `pool.isWinner` keeps to the entries maximum and minimum pools select.
 * `poolFast` and `poolBackwardFast` compute `pool` and `poolBackward` in one pass (`@[csimp]`).
 * `convFast`, `convBackwardInputFast` and `convBackwardWeightFast` compute `conv` and its
   gradients with their shapes, axis tables and window indices built once (`@[csimp]`).
@@ -117,7 +132,7 @@ def convExtent (s t : Shape) {r : Nat} (dims : ConvDims s t r)
   | ⟨0, _⟩ => s.extent (dims.input ⟨0, by omega⟩) / batchGroups
   | ⟨1, _⟩ => t.extent (dims.kernel ⟨0, by omega⟩)
   | ⟨i + 2, h⟩ =>
-      slidingWindowOutDimDilated
+      windowCount
         (dilatedKernelExtent (s.extent (dims.input ⟨i + 2, h⟩)) (inputDilation ⟨i, by omega⟩))
         (t.extent (dims.kernel ⟨i + 2, h⟩)) (stride ⟨i, by omega⟩) (dilation ⟨i, by omega⟩)
         (padLow ⟨i, by omega⟩) (padHigh ⟨i, by omega⟩)
@@ -181,7 +196,7 @@ def ConvDims.inputOffset {s t : Shape} {r : Nat} (dims : ConvDims s t r)
 
 /-- Whether the window cell at position `p` lies on an input entry: past the low padding and on
 the input-dilation grid along a spatial axis, always along the batch and feature axes. -/
-def ConvDims.inputAligned {s t : Shape} {r : Nat} (dims : ConvDims s t r)
+def ConvDims.isInputAligned {s t : Shape} {r : Nat} (dims : ConvDims s t r)
     (stride padLow padHigh inputDilation dilation : Fin r → Nat) (batchGroups : Nat)
     (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord)
     (k : (t.convWindow dims).Coord) : Fin (r + 2) → Bool
@@ -376,12 +391,12 @@ def convBackwardInputWindow (t : Shape) {s : Shape} {r : Nat} (dims : ConvDims s
   t.extent (dims.kernel ⟨0, by omega⟩) / groups ::
     List.ofFn fun i : Fin r => t.extent (dims.kernel i.succ.succ)
 
-/-- The window of the weight gradient of `conv`: the batch, then the output's spatial axes. -/
+/-- The window of the weight gradient of `conv`: the output's batch, then its spatial axes. -/
 def convBackwardWeightWindow (s t : Shape) {r : Nat} (dims : ConvDims s t r)
-    (stride padLow padHigh dilation : Fin r → Nat) : Shape :=
-  convExtent s t dims stride padLow padHigh (fun _ => 1) dilation 1 ⟨0, by omega⟩ ::
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (batchGroups : Nat) : Shape :=
+  convExtent s t dims stride padLow padHigh inputDilation dilation batchGroups ⟨0, by omega⟩ ::
     List.ofFn fun i : Fin r =>
-      convExtent s t dims stride padLow padHigh (fun _ => 1) dilation 1 i.succ.succ
+      convExtent s t dims stride padLow padHigh inputDilation dilation batchGroups i.succ.succ
 
 /-- The window of the input gradient of `convTranspose`: the kernel's output features, then its
 spatial axes. -/
@@ -398,27 +413,38 @@ def convTransposeBackwardWeightWindow (s : Shape) {t : Shape} {r : Nat} (dims : 
     List.ofFn fun i : Fin r => s.extent (dims.input i.succ.succ)
 
 /-- Whether the window cell `k` of the input gradient of `conv` lands the input coordinate `c` on
-an output position: along every spatial position `c + padLow - k * dilation` is a natural number
-divisible by the nonzero stride. -/
-def ConvDims.backwardInputAligned {s t : Shape} {r : Nat} (dims : ConvDims s t r)
-    (stride padLow dilation : Fin r → Nat) (groups : Nat) (c : s.Coord)
+an output position: the output feature `k` reads is in the batch group of the batch index of `c`,
+and along every spatial axis `c * inputDilation + padLow - k * dilation`, the position of `c` on
+the dilated grid seen from `k`, is a natural number divisible by the nonzero stride, where a zero
+input dilation lands only the index zero. -/
+def ConvDims.isBackwardInputAligned {s t : Shape} {r : Nat} (dims : ConvDims s t r)
+    (stride padLow inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) (c : s.Coord)
     (k : (t.convBackwardInputWindow dims groups).Coord) : Bool :=
-  decide (∀ j : Fin r, stride j ≠ 0 ∧
-    Coord.index k (j + 1) * dilation j ≤ Coord.index c (dims.input j.succ.succ).val + padLow j ∧
-    (Coord.index c (dims.input j.succ.succ).val + padLow j -
-      Coord.index k (j + 1) * dilation j) % stride j = 0)
+  decide ((Coord.index c (dims.input ⟨1, by omega⟩).val / t.extent (dims.kernel ⟨1, by omega⟩) *
+          (t.extent (dims.kernel ⟨0, by omega⟩) / groups) + k.1.val) /
+        (t.extent (dims.kernel ⟨0, by omega⟩) / batchGroups) =
+      Coord.index c (dims.input ⟨0, by omega⟩).val /
+        (s.extent (dims.input ⟨0, by omega⟩) / batchGroups) ∧
+    ∀ j : Fin r, stride j ≠ 0 ∧
+      (inputDilation j ≠ 0 ∨ Coord.index c (dims.input j.succ.succ).val = 0) ∧
+      Coord.index k (j + 1) * dilation j ≤
+        Coord.index c (dims.input j.succ.succ).val * inputDilation j + padLow j ∧
+      (Coord.index c (dims.input j.succ.succ).val * inputDilation j + padLow j -
+        Coord.index k (j + 1) * dilation j) % stride j = 0)
 
 /-- The cotangent indices that the window cell `k` of the input gradient of `conv` reads for the
-input coordinate `c`, by position of `dims.output`. -/
+input coordinate `c`, by position of `dims.output`: the batch index of `c` within its batch group,
+the output feature, and along each spatial axis the output position whose window reaches `c`. -/
 def ConvDims.backwardInputOutputIndex {s t : Shape} {r : Nat} (dims : ConvDims s t r)
-    (stride padLow dilation : Fin r → Nat) (groups : Nat) (c : s.Coord)
+    (stride padLow inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) (c : s.Coord)
     (k : (t.convBackwardInputWindow dims groups).Coord) : Fin (r + 2) → Nat
-  | ⟨0, _⟩ => Coord.index c (dims.input ⟨0, by omega⟩).val
+  | ⟨0, _⟩ => Coord.index c (dims.input ⟨0, by omega⟩).val %
+      (s.extent (dims.input ⟨0, by omega⟩) / batchGroups)
   | ⟨1, _⟩ => Coord.index c (dims.input ⟨1, by omega⟩).val /
       t.extent (dims.kernel ⟨1, by omega⟩) * (t.extent (dims.kernel ⟨0, by omega⟩) / groups) +
         k.1.val
-  | ⟨j + 2, h⟩ => (Coord.index c (dims.input ⟨j + 2, h⟩).val + padLow ⟨j, by omega⟩ -
-      Coord.index k (j + 1) * dilation ⟨j, by omega⟩) / stride ⟨j, by omega⟩
+  | ⟨j + 2, h⟩ => (Coord.index c (dims.input ⟨j + 2, h⟩).val * inputDilation ⟨j, by omega⟩ +
+      padLow ⟨j, by omega⟩ - Coord.index k (j + 1) * dilation ⟨j, by omega⟩) / stride ⟨j, by omega⟩
 
 /-- The kernel indices that the window cell `k` of the input gradient of `conv` reads for the
 input coordinate `c`, by position of `dims.kernel`. -/
@@ -431,32 +457,44 @@ def ConvDims.backwardInputKernelIndex {s t : Shape} {r : Nat} (dims : ConvDims s
   | ⟨1, _⟩ => Coord.index c (dims.input ⟨1, by omega⟩).val % t.extent (dims.kernel ⟨1, by omega⟩)
   | ⟨j + 2, _⟩ => Coord.index k (j + 1)
 
-/-- Whether no spatial index `o * stride + k * dilation` that the kernel coordinate `w` of the
-weight gradient of `conv` reads at the output position `o` lies in the low padding. -/
-def ConvDims.backwardWeightAbovePadLow {s t : Shape} {r : Nat} (dims : ConvDims s t r)
-    (stride padLow padHigh dilation : Fin r → Nat) (w : t.Coord)
-    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh dilation).Coord) : Bool :=
-  decide (∀ j : Fin r, padLow j ≤ Coord.index o (j + 1) * stride j +
-    Coord.index w (dims.kernel j.succ.succ).val * dilation j)
+/-- Whether the spatial position `o * stride + k * dilation - padLow` that the kernel coordinate
+`w` of the weight gradient of `conv` reads at the output position `o` lies on an input entry: past
+the low padding and on the input-dilation grid along every spatial axis. -/
+def ConvDims.backwardWeightAligned {s t : Shape} {r : Nat} (dims : ConvDims s t r)
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (batchGroups : Nat) (w : t.Coord)
+    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh inputDilation dilation
+      batchGroups).Coord) : Bool :=
+  decide (∀ j : Fin r,
+    padLow j ≤ Coord.index o (j + 1) * stride j + Coord.index w (dims.kernel j.succ.succ).val *
+      dilation j ∧
+    (Coord.index o (j + 1) * stride j + Coord.index w (dims.kernel j.succ.succ).val * dilation j -
+      padLow j) % inputDilation j = 0)
 
 /-- The input indices that the kernel coordinate `w` of the weight gradient of `conv` reads at the
-output position `o`, by position of `dims.input`. -/
+output position `o`, by position of `dims.input`: the batch of the batch group of the output
+feature, the input feature of its group, and the spatial positions divided by the input dilation. -/
 def ConvDims.backwardWeightInputIndex {s t : Shape} {r : Nat} (dims : ConvDims s t r)
-    (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat) (w : t.Coord)
-    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh dilation).Coord) :
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat)
+    (w : t.Coord)
+    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh inputDilation dilation
+      batchGroups).Coord) :
     Fin (r + 2) → Nat
-  | ⟨0, _⟩ => o.1.val
+  | ⟨0, _⟩ => Coord.index w (dims.kernel ⟨0, by omega⟩).val /
+      (t.extent (dims.kernel ⟨0, by omega⟩) / batchGroups) *
+        (s.extent (dims.input ⟨0, by omega⟩) / batchGroups) + o.1.val
   | ⟨1, _⟩ => Coord.index w (dims.kernel ⟨0, by omega⟩).val /
       (t.extent (dims.kernel ⟨0, by omega⟩) / groups) * t.extent (dims.kernel ⟨1, by omega⟩) +
         Coord.index w (dims.kernel ⟨1, by omega⟩).val
-  | ⟨j + 2, h⟩ => Coord.index o (j + 1) * stride ⟨j, by omega⟩ +
-      Coord.index w (dims.kernel ⟨j + 2, h⟩).val * dilation ⟨j, by omega⟩ - padLow ⟨j, by omega⟩
+  | ⟨j + 2, h⟩ => (Coord.index o (j + 1) * stride ⟨j, by omega⟩ +
+      Coord.index w (dims.kernel ⟨j + 2, h⟩).val * dilation ⟨j, by omega⟩ - padLow ⟨j, by omega⟩) /
+        inputDilation ⟨j, by omega⟩
 
 /-- The cotangent indices that the kernel coordinate `w` of the weight gradient of `conv` reads at
 the output position `o`, by position of `dims.output`. -/
 def ConvDims.backwardWeightOutputIndex {s t : Shape} {r : Nat} (dims : ConvDims s t r)
-    (stride padLow padHigh dilation : Fin r → Nat) (w : t.Coord)
-    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh dilation).Coord) :
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (batchGroups : Nat) (w : t.Coord)
+    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh inputDilation dilation
+      batchGroups).Coord) :
     Fin (r + 2) → Nat
   | ⟨0, _⟩ => o.1.val
   | ⟨1, _⟩ => Coord.index w (dims.kernel ⟨0, by omega⟩).val
@@ -464,7 +502,7 @@ def ConvDims.backwardWeightOutputIndex {s t : Shape} {r : Nat} (dims : ConvDims 
 
 /-- Whether no spatial index `c * stride + k * dilation` that the window cell `k` of the input
 gradient of `convTranspose` reads for the input coordinate `c` lies in the low padding. -/
-def ConvDims.transposeBackwardInputAbovePadLow {s t : Shape} {r : Nat} (dims : ConvDims s t r)
+def ConvDims.isTransposeBackwardInputAbovePadLow {s t : Shape} {r : Nat} (dims : ConvDims s t r)
     (stride padLow dilation : Fin r → Nat) (c : s.Coord)
     (k : (t.convTransposeBackwardInputWindow dims).Coord) : Bool :=
   decide (∀ j : Fin r, padLow j ≤ Coord.index c (dims.input j.succ.succ).val * stride j +
@@ -496,7 +534,7 @@ def ConvDims.transposeBackwardInputOutputIndex {s t : Shape} {r : Nat} (dims : C
 
 /-- Whether no spatial index `c * stride + k * dilation` that the kernel coordinate `w` of the
 weight gradient of `convTranspose` reads at the input position `c` lies in the low padding. -/
-def ConvDims.transposeBackwardWeightAbovePadLow {s t : Shape} {r : Nat} (dims : ConvDims s t r)
+def ConvDims.isTransposeBackwardWeightAbovePadLow {s t : Shape} {r : Nat} (dims : ConvDims s t r)
     (stride padLow dilation : Fin r → Nat) (w : t.Coord)
     (c : (s.convTransposeBackwardWeightWindow dims).Coord) : Bool :=
   decide (∀ j : Fin r, padLow j ≤ Coord.index c (j + 1) * stride j +
@@ -614,26 +652,209 @@ def poolExtent (n kernel stride padLow padHigh dilation : Nat) (ceilMode : Bool)
       let count :=
         (n + padLow + padHigh + (stride - 1) - dilatedKernelExtent kernel dilation) / stride + 1
       if (count - 1) * stride ≥ n + padLow then count - 1 else count
-  else slidingWindowOutDimDilated n kernel stride dilation padLow padHigh
+  else windowCount n kernel stride dilation padLow padHigh
 
-/-- The output shape of `pool` over the axes `dims`, which keeps every other axis. -/
-def pool (s : Shape) (dims : List (Fin s.rank)) (kernel stride padLow padHigh dilation : List Nat)
-    (ceilMode : Bool) : Shape :=
+/-- A sliding window along each axis of a shape of rank `r`: along axis `a`, windows of
+`kernel a` cells spaced by `dilation a`, moved by `stride a` over the axis padded by `padLow a` and
+`padHigh a`. Every axis has its own entry, so no axis is listed twice and none lacks a value. An
+axis that a pool leaves alone has the unit window (`Window.unit`), one cell moved by one without
+padding, which keeps it (`poolExtent_one`). The stride and the dilation are one and the padding
+zero unless given, and the padding after an axis is the padding before it unless given, as PyTorch's
+`padding` pads both sides alike: the window of a convolution, transpose convolution or pooling
+layer is `{ kernel := ![3, 3], padLow := ![1, 1] }`. -/
+structure Window (r : Nat) where
+  /-- The number of cells of a window along each axis. -/
+  kernel : Fin r → Nat
+  /-- The step between consecutive windows along each axis. -/
+  stride : Fin r → Nat := fun _ => 1
+  /-- The padding before each axis. -/
+  padLow : Fin r → Nat := fun _ => 0
+  /-- The padding after each axis. -/
+  padHigh : Fin r → Nat := padLow
+  /-- The spacing of the cells of a window along each axis. -/
+  dilation : Fin r → Nat := fun _ => 1
+
+namespace Window
+
+/-- The window of one cell moved by one, without padding, along every axis. -/
+def unit (r : Nat) : Window r :=
+  { kernel := fun _ => 1 }
+
+/-- Whether axis `a` has the unit window. -/
+def isUnitAt {r : Nat} (window : Window r) (a : Fin r) : Bool :=
+  window.kernel a == 1 && window.stride a == 1 && window.padLow a == 0 &&
+    window.padHigh a == 0 && window.dilation a == 1
+
+/-- The trailing axes a pool with this window moves along: those after the longest run of outermost
+axes with the unit window, or the last axis when every axis has the unit window, whose one-cell
+window keeps each entry. A backend that pools trailing axes folds the axes before these into its
+channel axis. -/
+def pooledAxes {r : Nat} (window : Window r) : List (Fin r) :=
+  (List.finRange r).drop (min ((List.finRange r).takeWhile window.isUnitAt).length (r - 1))
+
+/-- `window` behind a new outermost axis of extent `n`, with the unit window. -/
+def cons {n : Nat} {s : Shape} (window : Window s.rank) : Window (Shape.rank (n :: s)) :=
+  ⟨Fin.cons 1 window.kernel, Fin.cons 1 window.stride, Fin.cons 0 window.padLow,
+    Fin.cons 0 window.padHigh, Fin.cons 1 window.dilation⟩
+
+/-- `window` behind the axes of a leading shape `L`, each with the unit window. -/
+def leading {S : Shape} : (L : Shape) → Window S.rank → Window (L ++ S).rank
+  | .scalar, window => window
+  | .dim _ L, window => (leading L window).cons
+
+/-- `window` over `r` axes, `r` being `d`, as the window of a layer over the `d` spatial axes of a
+shape whose rank is `r`. -/
+def cast {d r : Nat} (window : Window d) (h : r = d) : Window r :=
+  ⟨fun a => window.kernel (Fin.cast h a), fun a => window.stride (Fin.cast h a),
+    fun a => window.padLow (Fin.cast h a), fun a => window.padHigh (Fin.cast h a),
+    fun a => window.dilation (Fin.cast h a)⟩
+
+end Window
+
+/-- The window of a convolution or a transposed convolution with the dimension numbers `dims`, along
+its spatial axes: along axis `i`, the kernel's extent at position `i + 2`, with the stride, the
+padding before and after and the dilation of that axis. `ConvDims.check` checks it for a
+convolution, and `Op.check` for a transposed convolution, as `Op.checkWindow` checks a pooling's. -/
+def ConvDims.window {s t : Shape} {r : Nat} (dims : ConvDims s t r)
+    (stride padLow padHigh dilation : Fin r → Nat) : Window r :=
+  ⟨fun i => t.extent (dims.kernel ⟨i.val + 2, by omega⟩), stride, padLow, padHigh, dilation⟩
+
+end TorchLean.Shape
+
+namespace TorchLean.Op
+
+/-- The window of a pooling or of a convolution's spatial axes (`Shape.ConvDims.window`): every
+kernel extent, stride and dilation positive. -/
+def checkWindow {r : Nat} (label : String) (window : Shape.Window r) :
+    Except String Unit := do
+  if (List.finRange r).any (window.kernel · = 0) then
+    throw s!"autograd: {label} requires kernel_size > 0 on every axis"
+  if (List.finRange r).any (window.stride · = 0) then
+    throw s!"autograd: {label} requires stride > 0 on every axis"
+  if (List.finRange r).any (window.dilation · = 0) then
+    throw s!"autograd: {label} requires dilation > 0 on every axis"
+
+end TorchLean.Op
+
+namespace TorchLean.Shape
+
+/-- A convolution geometry that `conv` and its gradients accept, PyTorch's and XLA's conditions:
+positive kernel extents, strides, input dilations and dilations along every spatial axis, positive
+`groups` dividing the kernel's output features `O` with an input of `groups` times the kernel's
+input features, and positive `batchGroups` dividing `O` and the input's batch. Every extent may be
+zero otherwise. `ConvDims.check` decides it with a message for the first condition that fails
+(`ConvDims.check_eq_ok`). -/
+structure ConvDims.Valid {s t : Shape} {r : Nat} (dims : ConvDims s t r)
+    (stride inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) : Prop where
+  /-- Every spatial kernel extent is positive. -/
+  kernel_pos : ∀ j : Fin r, 0 < t.extent (dims.kernel ⟨j.val + 2, by omega⟩)
+  /-- Every stride is positive. -/
+  stride_pos : ∀ j, 0 < stride j
+  /-- Every dilation is positive. -/
+  dilation_pos : ∀ j, 0 < dilation j
+  /-- Every input dilation is positive. -/
+  inputDilation_pos : ∀ j, 0 < inputDilation j
+  /-- There is at least one feature group. -/
+  groups_pos : 0 < groups
+  /-- The feature groups divide the kernel's output features. -/
+  groups_dvd : groups ∣ t.extent (dims.kernel ⟨0, by omega⟩)
+  /-- The input has `groups` times the kernel's input features. -/
+  features : groups * t.extent (dims.kernel ⟨1, by omega⟩) = s.extent (dims.input ⟨1, by omega⟩)
+  /-- There is at least one batch group. -/
+  batchGroups_pos : 0 < batchGroups
+  /-- The batch groups divide the kernel's output features. -/
+  batchGroups_dvd : batchGroups ∣ t.extent (dims.kernel ⟨0, by omega⟩)
+  /-- The batch groups divide the input's batch. -/
+  batchGroups_dvd_batch : batchGroups ∣ s.extent (dims.input ⟨0, by omega⟩)
+
+instance {s t : Shape} {r : Nat} (dims : ConvDims s t r)
+    (stride inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) :
+    Decidable (dims.Valid stride inputDilation dilation groups batchGroups) :=
+  decidable_of_iff ((∀ j : Fin r, 0 < t.extent (dims.kernel ⟨j.val + 2, by omega⟩)) ∧
+      (∀ j, 0 < stride j) ∧ (∀ j, 0 < dilation j) ∧ (∀ j, 0 < inputDilation j) ∧ 0 < groups ∧
+      groups ∣ t.extent (dims.kernel ⟨0, by omega⟩) ∧
+      groups * t.extent (dims.kernel ⟨1, by omega⟩) = s.extent (dims.input ⟨1, by omega⟩) ∧
+      0 < batchGroups ∧ batchGroups ∣ t.extent (dims.kernel ⟨0, by omega⟩) ∧
+      batchGroups ∣ s.extent (dims.input ⟨0, by omega⟩))
+    ⟨fun h => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2.1,
+        h.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2.2⟩,
+      fun v => ⟨v.kernel_pos, v.stride_pos, v.dilation_pos, v.inputDilation_pos, v.groups_pos,
+        v.groups_dvd, v.features, v.batchGroups_pos, v.batchGroups_dvd, v.batchGroups_dvd_batch⟩⟩
+
+/-- The check of a convolution geometry, `ConvDims.Valid` with a message for the first condition
+that fails: the window of the spatial axes (`Op.checkWindow`), the input dilation, then the feature
+groups and the batch groups. `label` names the operator. -/
+def ConvDims.check {s t : Shape} {r : Nat} (label : String) (dims : ConvDims s t r)
+    (stride inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) :
+    Except String Unit := do
+  Op.checkWindow label (dims.window stride (fun _ => 0) (fun _ => 0) dilation)
+  unless ∀ j, 0 < inputDilation j do
+    throw s!"autograd: {label} requires input dilation > 0 on every axis"
+  unless 0 < groups do throw s!"{label}: groups must be positive"
+  unless groups ∣ t.extent (dims.kernel ⟨0, by omega⟩) do
+    throw s!"{label}: groups must divide the kernel's output features"
+  unless groups * t.extent (dims.kernel ⟨1, by omega⟩) = s.extent (dims.input ⟨1, by omega⟩) do
+    throw s!"{label}: the input's features must be groups times the kernel's input features"
+  unless 0 < batchGroups do throw s!"{label}: batch groups must be positive"
+  unless batchGroups ∣ t.extent (dims.kernel ⟨0, by omega⟩) do
+    throw s!"{label}: batch groups must divide the kernel's output features"
+  unless batchGroups ∣ s.extent (dims.input ⟨0, by omega⟩) do
+    throw s!"{label}: batch groups must divide the input's batch"
+
+private theorem bind_eq_ok {x : Except String Unit} {f : Unit → Except String Unit} :
+    x >>= f = .ok () ↔ x = .ok () ∧ f () = .ok () := by
+  rcases x with _ | ⟨⟩
+  · exact ⟨nofun, fun h => nomatch h.1⟩
+  · exact (and_iff_right rfl).symm
+
+private theorem throw_bind {m : String} {f : Unit → Except String Unit} :
+    (throw m : Except String Unit) >>= f = throw m :=
+  rfl
+
+private theorem ite_throw_eq_ok {c : Prop} [Decidable c] {m : String} {e : Except String Unit} :
+    (if c then throw m else e) = .ok () ↔ ¬c ∧ e = .ok () := by
+  by_cases h : c
+  · simp only [h, ite_true, not_true, false_and, iff_false]; nofun
+  · simp only [h, ite_false, not_false_eq_true, true_and]
+
+private theorem ite_eq_ok_throw {c : Prop} [Decidable c] {m : String} {e : Except String Unit} :
+    (if c then e else throw m) = .ok () ↔ c ∧ e = .ok () := by
+  by_cases h : c
+  · simp only [h, ite_true, true_and]
+  · simp only [h, ite_false, false_and, iff_false]; nofun
+
+/-- `ConvDims.check` passes exactly on a valid geometry. -/
+theorem ConvDims.check_eq_ok {s t : Shape} {r : Nat} (label : String) (dims : ConvDims s t r)
+    (stride inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) :
+    dims.check label stride inputDilation dilation groups batchGroups = .ok () ↔
+      dims.Valid stride inputDilation dilation groups batchGroups := by
+  have hp : (pure () : Except String Unit) = .ok () ↔ True := iff_of_true rfl trivial
+  simp only [check, Op.checkWindow, window, throw_bind, bind_eq_ok, ite_throw_eq_ok,
+    ite_eq_ok_throw, List.any_eq_true, List.mem_finRange, true_and, not_exists, hp, and_true]
+  have pos {n : Nat} (h : ¬decide (n = 0) = true) : 0 < n :=
+    Nat.pos_of_ne_zero fun h0 => h (decide_eq_true h0)
+  have ne {n : Nat} (h : 0 < n) : ¬decide (n = 0) = true := fun h0 => h.ne' (of_decide_eq_true h0)
+  exact ⟨fun ⟨⟨a, b, c⟩, d, e, f, g, h, i, j⟩ =>
+      ⟨fun x => pos (a x), fun x => pos (b x), fun x => pos (c x), d, e, f, g, h, i, j⟩,
+    fun v => ⟨⟨fun x => ne (v.kernel_pos x), fun x => ne (v.stride_pos x),
+      fun x => ne (v.dilation_pos x)⟩, v.inputDilation_pos, v.groups_pos, v.groups_dvd,
+      v.features, v.batchGroups_pos, v.batchGroups_dvd, v.batchGroups_dvd_batch⟩⟩
+
+/-- The output shape of `pool`: `poolExtent` along each axis, with the window of that axis. -/
+def pool (s : Shape) (window : Window s.rank) (ceilMode : Bool) : Shape :=
   List.ofFn fun a =>
-    poolExtent (s.extent a) (valueAt dims kernel 1 a) (valueAt dims stride 1 a)
-      (valueAt dims padLow 0 a) (valueAt dims padHigh 0 a) (valueAt dims dilation 1 a) ceilMode
+    poolExtent (s.extent a) (window.kernel a) (window.stride a) (window.padLow a)
+      (window.padHigh a) (window.dilation a) ceilMode
 
-/-- The window of `pool`: the kernel extent along each listed axis and one elsewhere. -/
-def poolWindow (s : Shape) (dims : List (Fin s.rank)) (kernel : List Nat) : Shape :=
-  List.ofFn fun a : Fin s.rank => valueAt dims kernel 1 a
+/-- The cells of a window of `pool`: its kernel extent along each axis. -/
+def poolWindow (s : Shape) (window : Window s.rank) : Shape :=
+  List.ofFn window.kernel
 
 /-- The position along axis `a` of the padded input of the window cell `k` of the output
 coordinate `o`: `o * stride + k * dilation`. -/
-def poolPosition {s : Shape} (dims : List (Fin s.rank)) (kernel stride padLow padHigh dilation :
-    List Nat) (ceilMode : Bool)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord)
-    (k : (s.poolWindow dims kernel).Coord) (a : Fin s.rank) : Nat :=
-  Coord.index o a.val * valueAt dims stride 1 a + Coord.index k a.val * valueAt dims dilation 1 a
+def poolPosition {s : Shape} (window : Window s.rank) (ceilMode : Bool)
+    (o : (s.pool window ceilMode).Coord) (k : (s.poolWindow window).Coord) (a : Fin s.rank) : Nat :=
+  Coord.index o a.val * window.stride a + Coord.index k a.val * window.dilation a
 
 /-- An output position of `poolExtent` comes from a nonempty kernel, and its window starts inside
 the padded input. -/
@@ -671,7 +892,7 @@ theorem kernel_ne_zero_and_mul_stride_lt_of_lt_poolExtent
       omega
   · obtain ⟨hk, hs, heff⟩ := valid hA
     refine ⟨hk, ?_⟩
-    unfold slidingWindowOutDimDilated at h
+    unfold windowCount at h
     dsimp only at h
     split_ifs at h with hB
     · omega
@@ -696,7 +917,7 @@ def convSource {r : Nat} (dims : Shape.ConvDims s t r)
     (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat)
     (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord)
     (k : (t.convWindow dims).Coord) : Option s.Coord :=
-  if h : ∀ p, dims.inputAligned stride padLow padHigh inputDilation dilation batchGroups o k p =
+  if h : ∀ p, dims.isInputAligned stride padLow padHigh inputDilation dilation batchGroups o k p =
         true ∧
       dims.inputIndex stride padLow padHigh inputDilation dilation groups batchGroups o k p <
         s.extent (dims.input p) then
@@ -705,54 +926,171 @@ def convSource {r : Nat} (dims : Shape.ConvDims s t r)
         (h p).2⟩)
   else none
 
-/-- The input entry under the window cell `k` of the output coordinate `o`, or zero at a padding
-or input-dilation hole. -/
+/-- The input entry under the window cell `k` of the output coordinate `o`: the entry at
+`convSource`, or zero at a padding or input-dilation hole. -/
 def convInput [Zero α] (x : Tensor α s) {r : Nat} (dims : Shape.ConvDims s t r)
     (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat)
     (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord)
     (k : (t.convWindow dims).Coord) : α :=
-  if h : ∀ p, dims.inputAligned stride padLow padHigh inputDilation dilation batchGroups o k p =
-        true ∧
-      dims.inputIndex stride padLow padHigh inputDilation dilation groups batchGroups o k p <
-        s.extent (dims.input p) then
-    x (Shape.Coord.ofPositions dims.input fun p =>
-      ⟨dims.inputIndex stride padLow padHigh inputDilation dilation groups batchGroups o k p,
-        (h p).2⟩)
-  else 0
+  match convSource dims stride padLow padHigh inputDilation dilation groups batchGroups o k with
+  | none => 0
+  | some c => x c
+
+/-- How an entry of `conv` adds the products of the input entries under its window and the kernel
+entries of its output feature, over the cells in row-major order of the kernel's input features
+and window. -/
+inductive ConvSchedule (α : Type) where
+  /-- One product after another, from zero. -/
+  | leftFold
+  /-- TorchLean's reproducible matrix product with the multiply-add `fma`
+  (`FloatLib.Numerics.BlockedDot.kernelEntry`): each block of 32 cells a chain of `fma` from zero,
+  and the block sums added left to right from the first. -/
+  | reproducible (fma : α → α → α → α)
+
+omit [Storage α] in
+/-- The entry that the schedule computes from a window row `a` and a kernel row `b` of `n` cells:
+in the left fold the products `a i * b i` added to zero one after another, and in
+`.reproducible fma` `kernelEntry fma` on the rows extended by zero past `n`, in blocks of 32 cells.
+-/
+def ConvSchedule.entry [Add α] [Mul α] [Zero α] :
+    ConvSchedule α → (n : Nat) → (Fin n → α) → (Fin n → α) → α
+  | .leftFold, n, a, b => (List.finRange n).foldl (fun acc i => acc + a i * b i) 0
+  | .reproducible fma, n, a, b =>
+      FloatLib.Numerics.BlockedDot.kernelEntry fma (· + ·) 0
+        (fun j => if h : j < n then a ⟨j, h⟩ else 0) (fun j => if h : j < n then b ⟨j, h⟩ else 0)
+        32 n none
+
+/-- The window of the output coordinate `o` as a row: the input entry under window cell `i`, in
+row-major order of the kernel's input features and cells, zero at a padding or input-dilation hole
+and past the window. -/
+def convInputRow [Zero α] (x : Tensor α s) {r : Nat} (dims : Shape.ConvDims s t r)
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat)
+    (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord) :
+    Nat → α :=
+  fun i =>
+    if h : i < Shape.size (t.convWindow dims) then
+      convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups o
+        (Shape.Coord.unlinearize ⟨i, h⟩)
+    else 0
+
+/-- The kernel row of the output feature `f`: the kernel entry at window cell `i`, zero past the
+window. -/
+def convKernelRow [Zero α] (w : Tensor α t) {r : Nat} (dims : Shape.ConvDims s t r)
+    (f : Fin (t.extent (dims.kernel ⟨0, by omega⟩))) : Nat → α :=
+  fun i =>
+    if h : i < Shape.size (t.convWindow dims) then
+      w (dims.kernelCoord f (Shape.Coord.unlinearize ⟨i, h⟩))
+    else 0
+
+/-- The convolution of `x` with `w` at any geometry, valid or not, whose entry at the output
+coordinate `o` is `entry n a b` for the `n` cells of the window, in row-major order of the kernel's
+input features and window: `a i` is the input entry under cell `i` (`convInput`, zero at a padding
+or input-dilation hole) and `b i` the kernel entry of the output feature of `o` at cell `i`. `conv`
+is `convWith` with the entry of its schedule (`ConvSchedule.entry`) at a valid geometry. Any other
+reduction of the two rows is an `entry` too, such as `kernelEntry fma add zero` on the rows
+extended by zero, with a block combiner `add` and a seed `zero` of its own. -/
+def convWith [Zero α] (x : Tensor α s) (w : Tensor α t) {r : Nat} (dims : Shape.ConvDims s t r)
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat)
+    (entry : (n : Nat) → (Fin n → α) → (Fin n → α) → α) :
+    Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups) :=
+  Tensor.ofCoordFn fun o => entry (Shape.size (t.convWindow dims))
+    (fun i => convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups o
+      (Shape.Coord.unlinearize i))
+    (fun i => w (dims.kernelCoord (dims.outFeature o) (Shape.Coord.unlinearize i)))
+
+/-- An entry of `convWith` is `entry` on the window row and the kernel row of its output
+coordinate, at any geometry. -/
+@[simp] theorem convWith_apply [Zero α] (x : Tensor α s) (w : Tensor α t) {r : Nat}
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat) (entry : (n : Nat) → (Fin n → α) → (Fin n → α) → α)
+    (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord) :
+    convWith x w dims stride padLow padHigh inputDilation dilation groups batchGroups entry o =
+      entry (Shape.size (t.convWindow dims))
+        (fun i => convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups
+          o (Shape.Coord.unlinearize i))
+        (fun i => w (dims.kernelCoord (dims.outFeature o) (Shape.Coord.unlinearize i))) :=
+  Tensor.get_ofCoordFn _ o
 
 /-- Convolve `x` with the kernel `w` (XLA's `ConvGeneralDilated`): the output entry at `o` adds,
-from zero, over the kernel's input features and then its window in row-major order, the input
-entry under each window cell times the kernel entry. A padding or input-dilation hole contributes
-zero times the kernel entry. The output feature `f` reads the input features of its group
-`f / (O / groups)` and the batch of its batch group `f / (O / batchGroups)`. `Op.check` accepts
-an `Op.conv` only at positive `groups` dividing `O` and an input with `groups` times the kernel's
-input features. -/
+over the kernel's input features and then its window in row-major order, the input entry under
+each window cell times the kernel entry, from zero one after another in the left fold, the
+default schedule. In the schedule `.reproducible fma` it is `kernelEntry fma` on the window and
+the kernel row (`convInputRow`, `convKernelRow`) in blocks of 32 cells. A padding or
+input-dilation hole contributes zero times the kernel entry. The output feature `f` reads the
+input features of its group `f / (O / groups)` and the batch of its batch group
+`f / (O / batchGroups)`. The geometry is valid (`Shape.ConvDims.Valid`): positive kernel extents,
+strides, input dilations and dilations, positive `groups` dividing `O` with an input of `groups`
+times the kernel's input features, and positive `batchGroups` dividing `O` and the batch. `conv` is
+`convWith` with the entry of the schedule (`ConvSchedule.entry`), whose results hold at any
+geometry. -/
+-- The definition reads no validity proof; the proof makes `conv` apply only at a geometry torch
+-- and XLA accept.
+@[nolint unusedArguments]
 def conv [Add α] [Mul α] [Zero α] (x : Tensor α s) (w : Tensor α t) {r : Nat}
     (dims : Shape.ConvDims s t r) (stride padLow padHigh : Fin r → Nat)
-    (inputDilation dilation : Fin r → Nat := fun _ => 1) (groups batchGroups : Nat := 1) :
+    (inputDilation dilation : Fin r → Nat := fun _ => 1) (groups batchGroups : Nat := 1)
+    (_valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (schedule : ConvSchedule α := .leftFold) :
     Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups) :=
-  Rep.ofFn fun o =>
-    (List.finRange (Shape.size (t.convWindow dims))).foldl
-      (fun acc i =>
-        acc + convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups o
-            (Shape.Coord.unlinearize i) *
-          w (dims.kernelCoord (dims.outFeature o) (Shape.Coord.unlinearize i)))
-      0
+  convWith x w dims stride padLow padHigh inputDilation dilation groups batchGroups schedule.entry
 
-/-- An entry of `conv` adds the products of the input entries under the window and the kernel
-entries to zero, in row-major order of the kernel's input features and window. -/
+/-- In the left fold, an entry of `conv` adds the products of the input entries under the window
+and the kernel entries to zero, in row-major order of the kernel's input features and window. -/
 @[simp] theorem conv_apply [Add α] [Mul α] [Zero α] (x : Tensor α s) (w : Tensor α t) {r : Nat}
     (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
     (groups batchGroups : Nat)
+    (valid : dims.Valid stride inputDilation dilation groups batchGroups)
     (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord) :
-    conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups o =
+    (conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups valid) o =
       (List.finRange (Shape.size (t.convWindow dims))).foldl
         (fun acc i =>
           acc + convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups o
               (Shape.Coord.unlinearize i) *
             w (dims.kernelCoord (dims.outFeature o) (Shape.Coord.unlinearize i)))
         0 :=
-  Rep.get_ofFn _ o
+  convWith_apply ..
+
+/-- In the reproducible schedule, an entry of `conv` is `kernelEntry` on its window and its kernel
+row, in blocks of 32 cells. -/
+theorem conv_reproducible_apply [Add α] [Mul α] [Zero α] (fma : α → α → α → α) (x : Tensor α s)
+    (w : Tensor α t) {r : Nat} (dims : Shape.ConvDims s t r)
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat)
+    (valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord) :
+    conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups valid
+        (.reproducible fma) o =
+      FloatLib.Numerics.BlockedDot.kernelEntry fma (· + ·) 0
+        (convInputRow x dims stride padLow padHigh inputDilation dilation groups batchGroups o)
+        (convKernelRow w dims (dims.outFeature o)) 32 (Shape.size (t.convWindow dims)) none :=
+  convWith_apply ..
+
+omit [Storage α] in
+/-- Over a commutative semiring, the entry of the schedule `.reproducible` with the multiply-add
+`fun a b c => a * b + c` is that of the left fold, at every number of cells and every pair of rows.
+-/
+theorem ConvSchedule.entry_reproducible_eq [CommSemiring α] :
+    (ConvSchedule.reproducible fun a b c => a * b + c : ConvSchedule α).entry =
+      ConvSchedule.leftFold.entry := by
+  funext n a b
+  dsimp only [ConvSchedule.entry]
+  rw [FloatLib.Numerics.BlockedDot.kernelEntry_eq_sum _ _ 32 _ (by omega), Option.getD_none,
+    zero_add, TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add,
+    ← Fin.sum_univ_eq_sum_range (fun j =>
+      (if h : j < n then a ⟨j, h⟩ else 0) * (if h : j < n then b ⟨j, h⟩ else 0))]
+  refine Finset.sum_congr rfl fun i _ => ?_
+  simp only [i.isLt, ↓reduceDIte, Fin.eta]
+
+/-- **The reproducible schedule is the left fold over a commutative semiring.** With the
+multiply-add `fun a b c => a * b + c`, `conv` in the schedule `.reproducible` is `conv`
+(`ConvSchedule.entry_reproducible_eq`, which `convWith` carries to every geometry). -/
+theorem conv_reproducible_eq [CommSemiring α] (x : Tensor α s) (w : Tensor α t) {r : Nat}
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat)
+    (valid : dims.Valid stride inputDilation dilation groups batchGroups) :
+    conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups valid
+        (.reproducible fun a b c => a * b + c) =
+      conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups valid := by
+  simp only [conv, ConvSchedule.entry_reproducible_eq]
 
 /-! ## Transposed convolution -/
 
@@ -804,7 +1142,7 @@ def convTransposeOffset {s t : Shape} {r : Nat} (dims : Shape.ConvDims s t r)
 /-- Whether the window cell at position `p` of a transposed convolution lands on an input entry:
 always along the batch and feature axes, and along a spatial axis when `k * dilation ≤ o + padLow`
 and the stride divides the difference. -/
-def convTransposeAligned {s t : Shape} {r : Nat} (dims : Shape.ConvDims s t r)
+def isConvTransposeAligned {s t : Shape} {r : Nat} (dims : Shape.ConvDims s t r)
     (stride padLow padHigh outputPadding dilation : Fin r → Nat) (groups : Nat)
     (o : (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups).Coord)
     (k : (s.convTransposeWindow t dims groups).Coord) : Fin (r + 2) → Bool
@@ -834,7 +1172,8 @@ def convTransposeSource {r : Nat} (dims : Shape.ConvDims s t r)
     (stride padLow padHigh outputPadding dilation : Fin r → Nat) (groups : Nat)
     (o : (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups).Coord)
     (k : (s.convTransposeWindow t dims groups).Coord) : Option s.Coord :=
-  if h : ∀ p, convTransposeAligned dims stride padLow padHigh outputPadding dilation groups o k p =
+  if h : ∀ p, isConvTransposeAligned dims stride padLow padHigh outputPadding
+      dilation groups o k p =
         true ∧
       convTransposeIndex dims stride padLow padHigh outputPadding dilation groups o k p <
         s.extent (dims.input p) then
@@ -843,18 +1182,14 @@ def convTransposeSource {r : Nat} (dims : Shape.ConvDims s t r)
   else none
 
 /-- The input entry that the window cell `k` of the output coordinate `o` of a transposed
-convolution reads, or zero where no input entry lands. -/
+convolution reads: the entry at `convTransposeSource`, or zero where no input entry lands. -/
 def convTransposeInput [Zero α] (x : Tensor α s) {r : Nat} (dims : Shape.ConvDims s t r)
     (stride padLow padHigh outputPadding dilation : Fin r → Nat) (groups : Nat)
     (o : (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups).Coord)
     (k : (s.convTransposeWindow t dims groups).Coord) : α :=
-  if h : ∀ p, convTransposeAligned dims stride padLow padHigh outputPadding dilation groups o k p =
-        true ∧
-      convTransposeIndex dims stride padLow padHigh outputPadding dilation groups o k p <
-        s.extent (dims.input p) then
-    x (Shape.Coord.ofPositions dims.input fun p =>
-      ⟨convTransposeIndex dims stride padLow padHigh outputPadding dilation groups o k p, (h p).2⟩)
-  else 0
+  match convTransposeSource dims stride padLow padHigh outputPadding dilation groups o k with
+  | none => 0
+  | some c => x c
 
 /-- The transposed convolution of `x` with the kernel `w`, PyTorch's `conv_transpose` with
 asymmetric padding: the output entry at `o` adds, from zero, over the input features of the
@@ -868,7 +1203,7 @@ def convTranspose [Add α] [Mul α] [Zero α] (x : Tensor α s) (w : Tensor α t
     (outputPadding : Fin r → Nat := fun _ => 0) (dilation : Fin r → Nat := fun _ => 1)
     (groups : Nat := 1) :
     Tensor α (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups) :=
-  Rep.ofFn fun o =>
+  Tensor.ofCoordFn fun o =>
     (List.finRange (Shape.size (s.convTransposeWindow t dims groups))).foldl
       (fun acc i =>
         acc + convTransposeInput x dims stride padLow padHigh outputPadding dilation groups o
@@ -889,85 +1224,76 @@ kernel entries to zero, in row-major order of the group's input features and the
               (Shape.Coord.unlinearize i) *
             w (convTransposeKernel dims o (Shape.Coord.unlinearize i)))
         0 :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
 /-! ## Convolution gradients -/
 
-/-- The entry of `x` whose index along the axis `e p` is `index p` for every position `p`, or zero
-when an index is out of range. -/
-def getOrZero [Zero α] (x : Tensor α s) {n : Nat} (e : Fin n ≃ Fin s.rank) (index : Fin n → Nat) :
+/-- The entry of `x` whose index along the axis `e p` is `index p` for every position `p`: the
+entry at `Shape.Coord.ofIndices? e index`, or zero when an index is out of range. -/
+def getPositionsOrZero [Zero α] (x : Tensor α s) {n : Nat} (e : Fin n ≃ Fin s.rank)
+    (index : Fin n → Nat) :
     α :=
-  if h : ∀ p, index p < s.extent (e p) then
-    x (Shape.Coord.ofPositions e fun p => ⟨index p, h p⟩)
-  else 0
+  match Shape.Coord.ofIndices? e index with
+  | none => 0
+  | some c => x c
 
-/-- The gradient of `conv` without input dilation or batch groups with respect to its input, for
-the cotangent `dy`. The entry at `c` folds from zero over the output features of the group of its
-feature and then the kernel window in row-major order. Where the window cell `k` lands `c` on the
-output position `(c + padLow - k * dilation) / stride` it adds the entry of `dy` there, or zero
-past the output, times the kernel entry. Elsewhere it adds zero. -/
+/-- The gradient of `conv` with respect to its input, for the cotangent `dy`, at every geometry of
+the forward. The entry at `c` folds from zero over the output features of the group of its feature
+and then the kernel window in row-major order. Where the window cell `k` lands `c` on an output
+position (`Shape.ConvDims.isBackwardInputAligned`), it adds the entry of `dy` there, or zero past
+the output, times the kernel entry. Elsewhere it adds zero. -/
+-- The definition reads no validity proof; the proof makes it apply only at a geometry `conv`
+-- accepts.
+@[nolint unusedArguments]
 def convBackwardInput [Add α] [Mul α] [Zero α] (w : Tensor α t) {r : Nat}
-    (dims : Shape.ConvDims s t r) (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat)
-    (dy : Tensor α (s.conv t dims stride padLow padHigh (fun _ => 1) dilation 1)) : Tensor α s :=
-  Rep.ofFn fun c =>
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat)
+    (_valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (dy : Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)) :
+    Tensor α s :=
+  Tensor.ofCoordFn fun c =>
     (List.finRange (Shape.size (t.convBackwardInputWindow dims groups))).foldl
       (fun acc i =>
-        let k : (t.convBackwardInputWindow dims groups).Coord := Shape.Coord.unlinearize i
-        let feature := Shape.Coord.index c (dims.input ⟨1, by omega⟩).val
-        let inner := t.extent (dims.kernel ⟨1, by omega⟩)
-        let out := feature / inner * (t.extent (dims.kernel ⟨0, by omega⟩) / groups) + k.1.val
-        if ∀ j : Fin r, stride j ≠ 0 ∧
-            Shape.Coord.index k (j + 1) * dilation j ≤
-              Shape.Coord.index c (dims.input j.succ.succ).val + padLow j ∧
-            (Shape.Coord.index c (dims.input j.succ.succ).val + padLow j -
-              Shape.Coord.index k (j + 1) * dilation j) % stride j = 0 then
-          acc + getOrZero dy (dims.output stride padLow padHigh (fun _ => 1) dilation 1)
-              (fun
-                | ⟨0, _⟩ => Shape.Coord.index c (dims.input ⟨0, by omega⟩).val
-                | ⟨1, _⟩ => out
-                | ⟨j + 2, h⟩ => (Shape.Coord.index c (dims.input ⟨j + 2, h⟩).val +
-                    padLow ⟨j, by omega⟩ - Shape.Coord.index k (j + 1) * dilation ⟨j, by omega⟩) /
-                      stride ⟨j, by omega⟩) *
-            getOrZero w dims.kernel
-              (fun
-                | ⟨0, _⟩ => out
-                | ⟨1, _⟩ => feature % inner
-                | ⟨j + 2, _⟩ => Shape.Coord.index k (j + 1))
+        if dims.isBackwardInputAligned stride padLow inputDilation dilation groups batchGroups c
+            (Shape.Coord.unlinearize i) then
+          acc + getPositionsOrZero dy
+              (dims.output stride padLow padHigh inputDilation dilation batchGroups)
+              (dims.backwardInputOutputIndex stride padLow inputDilation dilation groups batchGroups
+                c (Shape.Coord.unlinearize i)) *
+            getPositionsOrZero w dims.kernel
+              (dims.backwardInputKernelIndex groups c (Shape.Coord.unlinearize i))
         else acc + 0)
       0
 
-/-- The gradient of `conv` without input dilation or batch groups with respect to its kernel, for
-the cotangent `dy`. The entry at the kernel coordinate `(f, j, k)` adds to zero, over the batch and
-then the output positions `o` in row-major order, the input entry under the window cell `k` of `o`
-(zero at a hole) times the entry of `dy` at `o` and the output feature `f`. -/
+/-- The gradient of `conv` with respect to its kernel, for the cotangent `dy`, at every geometry of
+the forward. The entry at the kernel coordinate `(f, j, k)` adds to zero, over the output's batch
+and then its spatial positions `o` in row-major order, the input entry under the window cell `k`
+of `o` (zero at a padding or input-dilation hole) times the entry of `dy` at `o` and the output
+feature `f`. -/
+-- The definition reads no validity proof; the proof makes it apply only at a geometry `conv`
+-- accepts.
+@[nolint unusedArguments]
 def convBackwardWeight [Add α] [Mul α] [Zero α] (x : Tensor α s) {r : Nat}
-    (dims : Shape.ConvDims s t r) (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat)
-    (dy : Tensor α (s.conv t dims stride padLow padHigh (fun _ => 1) dilation 1)) : Tensor α t :=
-  Rep.ofFn fun w =>
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat)
+    (_valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (dy : Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)) :
+    Tensor α t :=
+  Tensor.ofCoordFn fun w =>
     (List.finRange (Shape.size (s.convBackwardWeightWindow t dims stride padLow padHigh
-        dilation))).foldl
+        inputDilation dilation batchGroups))).foldl
       (fun acc i =>
-        let o : (s.convBackwardWeightWindow t dims stride padLow padHigh dilation).Coord :=
-          Shape.Coord.unlinearize i
-        let out := Shape.Coord.index w (dims.kernel ⟨0, by omega⟩).val
         acc +
-          (if ∀ j : Fin r, padLow j ≤ Shape.Coord.index o (j + 1) * stride j +
-              Shape.Coord.index w (dims.kernel j.succ.succ).val * dilation j then
-            getOrZero x dims.input
-              (fun
-                | ⟨0, _⟩ => o.1.val
-                | ⟨1, _⟩ => out / (t.extent (dims.kernel ⟨0, by omega⟩) / groups) *
-                    t.extent (dims.kernel ⟨1, by omega⟩) +
-                      Shape.Coord.index w (dims.kernel ⟨1, by omega⟩).val
-                | ⟨j + 2, h⟩ => Shape.Coord.index o (j + 1) * stride ⟨j, by omega⟩ +
-                    Shape.Coord.index w (dims.kernel ⟨j + 2, h⟩).val * dilation ⟨j, by omega⟩ -
-                      padLow ⟨j, by omega⟩)
+          (if dims.backwardWeightAligned stride padLow padHigh inputDilation dilation batchGroups w
+              (Shape.Coord.unlinearize i) then
+            getPositionsOrZero x dims.input
+              (dims.backwardWeightInputIndex stride padLow padHigh inputDilation dilation groups
+                batchGroups w (Shape.Coord.unlinearize i))
           else 0) *
-            getOrZero dy (dims.output stride padLow padHigh (fun _ => 1) dilation 1)
-              (fun
-                | ⟨0, _⟩ => o.1.val
-                | ⟨1, _⟩ => out
-                | ⟨j + 2, _⟩ => Shape.Coord.index o (j + 1)))
+            getPositionsOrZero dy
+              (dims.output stride padLow padHigh inputDilation dilation batchGroups)
+              (dims.backwardWeightOutputIndex stride padLow padHigh inputDilation dilation
+                batchGroups w (Shape.Coord.unlinearize i)))
       0
 
 /-- The gradient of `convTranspose` with respect to its input, for the cotangent `dy`. The entry
@@ -979,7 +1305,7 @@ def convTransposeBackwardInput [Add α] [Mul α] [Zero α] (w : Tensor α t) {r 
     (groups : Nat)
     (dy : Tensor α (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups)) :
     Tensor α s :=
-  Rep.ofFn fun c =>
+  Tensor.ofCoordFn fun c =>
     (List.finRange (Shape.size (t.convTransposeBackwardInputWindow dims))).foldl
       (fun acc i =>
         let k : (t.convTransposeBackwardInputWindow dims).Coord := Shape.Coord.unlinearize i
@@ -987,13 +1313,14 @@ def convTransposeBackwardInput [Add α] [Mul α] [Zero α] (w : Tensor α t) {r 
         let size := s.extent (dims.input ⟨1, by omega⟩) / groups
         if ∀ j : Fin r, padLow j ≤ Shape.Coord.index c (dims.input j.succ.succ).val * stride j +
             Shape.Coord.index k (j + 1) * dilation j then
-          acc + getOrZero w dims.kernel
+          acc + getPositionsOrZero w dims.kernel
               (fun
                 | ⟨0, _⟩ => k.1.val
                 | ⟨1, _⟩ => feature / size * (t.extent (dims.kernel ⟨1, by omega⟩) / groups) +
                     feature % size
                 | ⟨j + 2, _⟩ => Shape.Coord.index k (j + 1)) *
-            getOrZero dy (dims.transposeOutput stride padLow padHigh outputPadding dilation groups)
+            getPositionsOrZero dy
+                (dims.transposeOutput stride padLow padHigh outputPadding dilation groups)
               (fun
                 | ⟨0, _⟩ => Shape.Coord.index c (dims.input ⟨0, by omega⟩).val
                 | ⟨1, _⟩ => feature / size * t.extent (dims.kernel ⟨0, by omega⟩) + k.1.val
@@ -1013,7 +1340,7 @@ def convTransposeBackwardWeight [Add α] [Mul α] [Zero α] (x : Tensor α s) {r
     (groups : Nat)
     (dy : Tensor α (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups)) :
     Tensor α t :=
-  Rep.ofFn fun w =>
+  Tensor.ofCoordFn fun w =>
     (List.finRange (Shape.size (s.convTransposeBackwardWeightWindow dims))).foldl
       (fun acc i =>
         let c : (s.convTransposeBackwardWeightWindow dims).Coord := Shape.Coord.unlinearize i
@@ -1021,13 +1348,14 @@ def convTransposeBackwardWeight [Add α] [Mul α] [Zero α] (x : Tensor α s) {r
         let size := t.extent (dims.kernel ⟨1, by omega⟩) / groups
         if ∀ j : Fin r, padLow j ≤ Shape.Coord.index c (j + 1) * stride j +
             Shape.Coord.index w (dims.kernel j.succ.succ).val * dilation j then
-          acc + getOrZero x dims.input
+          acc + getPositionsOrZero x dims.input
               (fun
                 | ⟨0, _⟩ => c.1.val
                 | ⟨1, _⟩ => inner / size * (s.extent (dims.input ⟨1, by omega⟩) / groups) +
                     inner % size
                 | ⟨j + 2, _⟩ => Shape.Coord.index c (j + 1)) *
-            getOrZero dy (dims.transposeOutput stride padLow padHigh outputPadding dilation groups)
+            getPositionsOrZero dy
+                (dims.transposeOutput stride padLow padHigh outputPadding dilation groups)
               (fun
                 | ⟨0, _⟩ => c.1.val
                 | ⟨1, _⟩ => inner / size * t.extent (dims.kernel ⟨0, by omega⟩) +
@@ -1055,64 +1383,61 @@ inductive PoolOp
 
 section Pool
 
-variable [Context α] {dims : List (Fin s.rank)} {kernel stride padLow padHigh dilation : List Nat}
-  {ceilMode : Bool}
+variable [Context α] {window : Shape.Window s.rank} {ceilMode : Bool}
 
 /-- The input coordinate under the window cell `k` of the output coordinate `o`, or `none` in the
 padding. -/
-def poolSource (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord)
-    (k : (s.poolWindow dims kernel).Coord) : Option s.Coord :=
-  if h : ∀ a, Shape.valueAt dims padLow 0 a ≤ Shape.poolPosition dims kernel stride padLow padHigh
-        dilation ceilMode o k a ∧
-      Shape.poolPosition dims kernel stride padLow padHigh dilation ceilMode o k a -
-        Shape.valueAt dims padLow 0 a < s.extent a then
+def poolSource (o : (s.pool window ceilMode).Coord) (k : (s.poolWindow window).Coord) :
+    Option s.Coord :=
+  if h : ∀ a, window.padLow a ≤ Shape.poolPosition window ceilMode o k a ∧
+      Shape.poolPosition window ceilMode o k a - window.padLow a < s.extent a then
     some (Shape.Coord.ofFun fun a =>
-      ⟨Shape.poolPosition dims kernel stride padLow padHigh dilation ceilMode o k a -
-        Shape.valueAt dims padLow 0 a, (h a).2⟩)
+      ⟨Shape.poolPosition window ceilMode o k a - window.padLow a, (h a).2⟩)
   else none
 
 /-- The input entry under the window cell `k` of the output coordinate `o`, or zero in the
 padding. -/
-def poolInput (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord)
-    (k : (s.poolWindow dims kernel).Coord) : α :=
+def poolInput (x : Tensor α s) (o : (s.pool window ceilMode).Coord)
+    (k : (s.poolWindow window).Coord) : α :=
   match poolSource o k with
   | none => 0
   | some c => x c
 
-/-- The sum over the window of the output coordinate `o`, from zero in row-major order, with
-padding adding zero. -/
-def poolSum (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) : α :=
-  (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
-    (fun acc i => acc + poolInput x o (Shape.Coord.unlinearize i)) 0
+/-- The sum of the entries `read i` of the `n` cells of a window from zero, in the order `order`:
+in cell order in the left fold, the default, and with `order.fold` in another order. Fixed and
+adaptive pools add their windows with it. -/
+def windowSum {n : Nat} (read : Fin n → α) (order : ReduceOrder := .leftFold) : α :=
+  match order with
+  | .leftFold => (List.finRange n).foldl (fun acc i => acc + read i) 0
+  | order => order.fold _ (· + ·) 0 read
+
+/-- The sum over the window of the output coordinate `o` from zero, with padding adding zero, in
+the order `order`, over the cells in row-major order in the left fold, the default. -/
+def poolSum (x : Tensor α s) (o : (s.pool window ceilMode).Coord)
+    (order : ReduceOrder := .leftFold) : α :=
+  windowSum (fun i => poolInput x o (Shape.Coord.unlinearize i)) order
 
 /-- The number of cells of the window of `o` that an average divides by: those in the padded input
 when `countIncludePad`, those in the input otherwise. -/
-def poolCount (countIncludePad : Bool)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) : Nat :=
-  (List.finRange (Shape.size (s.poolWindow dims kernel))).countP fun i =>
+def poolCount (countIncludePad : Bool) (o : (s.pool window ceilMode).Coord) : Nat :=
+  (List.finRange (Shape.size (s.poolWindow window))).countP fun i =>
     if countIncludePad then
-      decide (∀ a, Shape.poolPosition dims kernel stride padLow padHigh dilation ceilMode o
-        (Shape.Coord.unlinearize i) a <
-          s.extent a + Shape.valueAt dims padLow 0 a + Shape.valueAt dims padHigh 0 a)
+      decide (∀ a, Shape.poolPosition window ceilMode o (Shape.Coord.unlinearize i) a <
+          s.extent a + window.padLow a + window.padHigh a)
     else (poolSource o (Shape.Coord.unlinearize i)).isSome
 
 /-- The first cell of every window of a pool lies in the padded input, so `poolCount true` is
 positive. -/
-theorem poolCount_true_pos
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    0 < poolCount true o := by
-  have hout : ∀ a : Fin s.rank, Shape.valueAt dims kernel 1 a ≠ 0 ∧
-      Shape.Coord.index o a.val * Shape.valueAt dims stride 1 a <
-        s.extent a + Shape.valueAt dims padLow 0 a + Shape.valueAt dims padHigh 0 a :=
+theorem poolCount_true_pos (o : (s.pool window ceilMode).Coord) : 0 < poolCount true o := by
+  have hout : ∀ a : Fin s.rank, window.kernel a ≠ 0 ∧ Shape.Coord.index o a.val * window.stride a <
+      s.extent a + window.padLow a + window.padHigh a :=
     fun a => Shape.kernel_ne_zero_and_mul_stride_lt_of_lt_poolExtent
       (Shape.Coord.index_lt_ofFn _ o a)
-  have hpos : ∀ a, 0 < (s.poolWindow dims kernel).extent a := by
+  have hpos : ∀ a, 0 < (s.poolWindow window).extent a := by
     intro a
     have ha : a.val < s.rank := by simpa [Shape.poolWindow, Shape.rank_eq_length] using a.isLt
     simpa [Shape.poolWindow, Shape.extent, Nat.pos_iff_ne_zero] using (hout ⟨a.val, ha⟩).1
-  let first : (s.poolWindow dims kernel).Coord := Shape.Coord.ofFun fun a => ⟨0, hpos a⟩
+  let first : (s.poolWindow window).Coord := Shape.Coord.ofFun fun a => ⟨0, hpos a⟩
   unfold poolCount
   simp only [ite_true]
   rw [List.countP_pos_iff]
@@ -1126,102 +1451,109 @@ theorem poolCount_true_pos
 
 /-- Whether `v` replaces `b` as the selected entry: when it is larger for a maximum or smaller for
 a minimum, and always when it is a NaN (an entry not equal to itself). As in the IEEE 754-2019
-`maximum` and `minimum`, `-0` is below `0`, with the signs read through `Context.copysign 1`. -/
-def poolWins (largest : Bool) (v b : α) : Bool :=
-  if largest then Context.gtBool v b || (!(Context.gtBool b v) &&
-    (!(v == v) || (b == b && Context.gtBool (Context.copysign 1 v) (Context.copysign 1 b))))
-  else Context.gtBool b v || (!(Context.gtBool v b) &&
-    (!(v == v) || (b == b && Context.gtBool (Context.copysign 1 b) (Context.copysign 1 v))))
+`maximum` and `minimum`, `-0` is below `0`, with the signs read through `Algebraic.copysign 1`. -/
+def pool.isWinner (largest : Bool) (v b : α) : Bool :=
+  if largest then Context.isGreater v b || (!(Context.isGreater b v) &&
+    (!(v == v) || (b == b && Context.isGreater (Algebraic.copysign 1 v) (Algebraic.copysign 1 b))))
+  else Context.isGreater b v || (!(Context.isGreater v b) &&
+    (!(v == v) || (b == b && Context.isGreater (Algebraic.copysign 1 b) (Algebraic.copysign 1 v))))
 
-/-- The input coordinate a maximum (`largest`) or minimum pool selects in each window, skipping
-padding: the first extremum in row-major window order, with `-0` below `0`, where a NaN wins over
-numbers and a later NaN replaces it. A window that holds no input entry selects nothing. -/
-def poolIndices (largest : Bool) (x : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool := false) :
-    Tensor (Option s.Coord) (s.pool dims kernel stride padLow padHigh dilation ceilMode) :=
-  Rep.ofFn fun o =>
-    (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
-      (fun best i =>
-        match poolSource o (Shape.Coord.unlinearize i), best with
-        | none, _ => best
-        | some c, none => some c
-        | some c, some b => if poolWins largest (x c) (x b) then some c else best)
-      none
+/-- The input coordinate a maximum (`largest`) or minimum selects in a window of `n` cells, where
+`source i` is the input coordinate under cell `i`, or `none` in the padding: the first extremum
+in cell order, skipping padding, with `-0` below `0` (`pool.isWinner`), where a NaN wins over
+numbers and a later NaN replaces it. A window that holds no input entry selects nothing. Fixed and
+adaptive pools select with it. -/
+def poolSelect (largest : Bool) (x : Tensor α s) {n : Nat} (source : Fin n → Option s.Coord) :
+    Option s.Coord :=
+  (List.finRange n).foldl
+    (fun best i =>
+      match source i, best with
+      | none, _ => best
+      | some c, none => some c
+      | some c, some b => if pool.isWinner largest (x c) (x b) then some c else best)
+    none
 
-/-- Pool `x` over the axes `dims` with windows of `kernel` cells spaced by `dilation`, moved by
-`stride` over the input padded by `padLow` and `padHigh`, in PyTorch's floor or ceil mode. A sum
-adds the window to zero in row-major order, with padding adding zero, and an average divides that
-sum once by the count `poolCount` (`Context.divNat`). A maximum or minimum reads the entry
-`poolIndices` selects, or gives zero for a window of padding only. -/
-def pool (op : PoolOp) (x : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool := false) :
-    Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode) :=
+/-- The input coordinate a maximum (`largest`) or minimum pool selects in each window by
+`poolSelect`, in row-major window order. -/
+def poolIndices (largest : Bool) (x : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool := false) : Tensor (Option s.Coord) (s.pool window ceilMode) :=
+  Tensor.ofCoordFn fun o => poolSelect largest x fun i => poolSource o (Shape.Coord.unlinearize i)
+
+/-- Pool `x` with `window`, along each axis windows of `kernel` cells spaced by `dilation`, moved by
+`stride` over the input padded by `padLow` and `padHigh`, in PyTorch's floor or ceil mode. An axis
+with the unit window is kept (`Shape.Window.unit`). A sum
+adds the window to zero with `poolSum` in the order `order`, in row-major order in the left fold,
+the default, with padding adding zero, and an average divides that sum once by the count
+`poolCount` (`Algebraic.divNat`). A maximum or minimum reads the entry `poolIndices` selects, or
+gives zero for a window of padding only, in every order. -/
+def pool (op : PoolOp) (x : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool := false) (order : ReduceOrder := .leftFold) :
+    Tensor α (s.pool window ceilMode) :=
   match op with
-  | .sum => Rep.ofFn fun o => poolSum x o
-  | .avg countIncludePad => Rep.ofFn fun o =>
-      Context.divNat (poolSum x o) (poolCount countIncludePad o)
-  | .max => Rep.ofFn fun o =>
-      match poolIndices true x dims kernel stride padLow padHigh dilation ceilMode o with
+  | .sum => Tensor.ofCoordFn fun o => poolSum x o order
+  | .avg countIncludePad => Tensor.ofCoordFn fun o =>
+      Algebraic.divNat (poolSum x o order) (poolCount countIncludePad o)
+  | .max => Tensor.ofCoordFn fun o =>
+      match poolIndices true x window ceilMode o with
       | none => 0
       | some c => x c
-  | .min => Rep.ofFn fun o =>
-      match poolIndices false x dims kernel stride padLow padHigh dilation ceilMode o with
+  | .min => Tensor.ofCoordFn fun o =>
+      match poolIndices false x window ceilMode o with
       | none => 0
       | some c => x c
 
-variable (x : Tensor α s) (dims kernel stride padLow padHigh dilation ceilMode)
+variable (x : Tensor α s) (window ceilMode)
 
-/-- An entry of a sum pool adds its window to zero in row-major order. -/
+/-- In the left fold, an entry of a sum pool adds its window to zero in row-major order. -/
 @[simp] theorem pool_sum_apply
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    pool .sum x dims kernel stride padLow padHigh dilation ceilMode o =
-      (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+    (o : (s.pool window ceilMode).Coord) : (pool .sum x window ceilMode) o =
+      (List.finRange (Shape.size (s.poolWindow window))).foldl
         (fun acc i => acc + poolInput x o (Shape.Coord.unlinearize i)) 0 :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of an average pool divides the sum of its window once by the count of its cells. -/
+/-- In the left fold, an entry of an average pool divides the sum of its window once by the count
+of its cells. -/
 @[simp] theorem pool_avg_apply (countIncludePad : Bool)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    pool (.avg countIncludePad) x dims kernel stride padLow padHigh dilation ceilMode o =
-      Context.divNat ((List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+    (o : (s.pool window ceilMode).Coord) : (pool (.avg countIncludePad) x window ceilMode) o =
+      Algebraic.divNat ((List.finRange (Shape.size (s.poolWindow window))).foldl
           (fun acc i => acc + poolInput x o (Shape.Coord.unlinearize i)) 0)
         (poolCount countIncludePad o) :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of a maximum pool reads the input at the coordinate `poolIndices` selects. -/
+/-- An entry of a maximum pool reads the input at the coordinate `poolIndices` selects, in every
+order. -/
 @[simp] theorem pool_max_apply
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    pool .max x dims kernel stride padLow padHigh dilation ceilMode o =
-      match poolIndices true x dims kernel stride padLow padHigh dilation ceilMode o with
+    (o : (s.pool window ceilMode).Coord) (order : ReduceOrder := .leftFold) :
+    pool .max x window ceilMode order o =
+      match poolIndices true x window ceilMode o with
       | none => 0
       | some c => x c :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of a minimum pool reads the input at the coordinate `poolIndices` selects. -/
+/-- An entry of a minimum pool reads the input at the coordinate `poolIndices` selects, in every
+order. -/
 @[simp] theorem pool_min_apply
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    pool .min x dims kernel stride padLow padHigh dilation ceilMode o =
-      match poolIndices false x dims kernel stride padLow padHigh dilation ceilMode o with
+    (o : (s.pool window ceilMode).Coord) (order : ReduceOrder := .leftFold) :
+    pool .min x window ceilMode order o =
+      match poolIndices false x window ceilMode o with
       | none => 0
       | some c => x c :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
 /-- The directional derivative of `pool op` at `x` along `dx`. Sums and averages are linear, so it
 pools `dx`, and a maximum or minimum pool reads `dx` at the coordinate `poolIndices` selects in
 `x`, which at a tie is the derivative of the selected branch and not of the pool. -/
-def poolJVP (op : PoolOp) (x dx : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool := false) :
-    Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode) :=
+def poolJVP (op : PoolOp) (x dx : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool := false) : Tensor α (s.pool window ceilMode) :=
   match op with
-  | .sum => pool .sum dx dims kernel stride padLow padHigh dilation ceilMode
-  | .avg countIncludePad => pool (.avg countIncludePad) dx dims kernel stride padLow padHigh
-      dilation ceilMode
-  | .max => Rep.ofFn fun o =>
-      match poolIndices true x dims kernel stride padLow padHigh dilation ceilMode o with
+  | .sum => pool .sum dx window ceilMode
+  | .avg countIncludePad => pool (.avg countIncludePad) dx window ceilMode
+  | .max => Tensor.ofCoordFn fun o =>
+      match poolIndices true x window ceilMode o with
       | none => 0
       | some c => dx c
-  | .min => Rep.ofFn fun o =>
-      match poolIndices false x dims kernel stride padLow padHigh dilation ceilMode o with
+  | .min => Tensor.ofCoordFn fun o =>
+      match poolIndices false x window ceilMode o with
       | none => 0
       | some c => dx c
 
@@ -1229,46 +1561,41 @@ def poolJVP (op : PoolOp) (x dx : Tensor α s) (dims : List (Fin s.rank))
 minimum pool adds each output entry of `dy` into the coordinate it selected, in row-major order
 of the output. A sum or average adds each entry of `dy`, divided by the count for an average, into
 every input coordinate of its window, in row-major order of the output and then the window. -/
-def poolBackward (op : PoolOp) (x : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool)
-    (dy : Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode)) : Tensor α s :=
+def poolBackward (op : PoolOp) (x : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool) (dy : Tensor α (s.pool window ceilMode)) : Tensor α s :=
   match op with
-  | .max => Rep.ofFn fun c =>
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+  | .max => Tensor.ofCoordFn fun c =>
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
-          if poolIndices true x dims kernel stride padLow padHigh dilation ceilMode
+          if poolIndices true x window ceilMode
               (Shape.Coord.unlinearize i) = some c then acc + dy (Shape.Coord.unlinearize i)
           else acc)
         0
-  | .min => Rep.ofFn fun c =>
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+  | .min => Tensor.ofCoordFn fun c =>
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
-          if poolIndices false x dims kernel stride padLow padHigh dilation ceilMode
+          if poolIndices false x window ceilMode
               (Shape.Coord.unlinearize i) = some c then acc + dy (Shape.Coord.unlinearize i)
           else acc)
         0
-  | .sum => Rep.ofFn fun c =>
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+  | .sum => Tensor.ofCoordFn fun c =>
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
-          (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+          (List.finRange (Shape.size (s.poolWindow window))).foldl
             (fun acc j =>
               if poolSource (Shape.Coord.unlinearize i) (Shape.Coord.unlinearize j) =
                   some c then acc + dy (Shape.Coord.unlinearize i)
               else acc)
             acc)
         0
-  | .avg countIncludePad => Rep.ofFn fun c =>
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+  | .avg countIncludePad => Tensor.ofCoordFn fun c =>
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
-          (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+          (List.finRange (Shape.size (s.poolWindow window))).foldl
             (fun acc j =>
               if poolSource (Shape.Coord.unlinearize i) (Shape.Coord.unlinearize j) =
                   some c then
-                acc + Context.divNat (dy (Shape.Coord.unlinearize i))
+                acc + Algebraic.divNat (dy (Shape.Coord.unlinearize i))
                   (poolCount countIncludePad (Shape.Coord.unlinearize i))
               else acc)
             acc)
@@ -1276,36 +1603,84 @@ def poolBackward (op : PoolOp) (x : Tensor α s) (dims : List (Fin s.rank))
 
 end Pool
 
+/-- The coordinates that a maximum (`largest`) or minimum pool selects in two tensors read related
+entries, for a relation between the tensors' entries at each coordinate that every choice of
+`pool.isWinner` keeps. -/
+theorem poolIndices_rel {β γ : Type} [Storage β] [Context β]
+    [Storage γ] [Context γ]
+    {R : β → γ → Prop} {largest : Bool} {x : Tensor β s} {y : Tensor γ s}
+    {window : Shape.Window s.rank} {ceilMode : Bool} (hxy : ∀ c, R (x c) (y c))
+    (hwins : ∀ a b c d, R a c → R b d →
+      R (if pool.isWinner largest a b then a else b) (if pool.isWinner largest c d then c else d))
+    (o : (s.pool window ceilMode).Coord) :
+    Option.Rel (fun c d => R (x c) (y d))
+      (poolIndices largest x window ceilMode o) (poolIndices largest y window ceilMode o) := by
+  unfold poolIndices poolSelect
+  rw [Tensor.get_ofCoordFn, Tensor.get_ofCoordFn]
+  beta_reduce
+  refine List.foldl_rel (r := Option.Rel fun c d => R (x c) (y d)) .none fun i _ p q hpq => ?_
+  cases poolSource o (Shape.Coord.unlinearize i) with
+  | none => exact hpq
+  | some c =>
+    cases hpq with
+    | none => exact .some (hxy c)
+    | @some b d hbd =>
+      have h := hwins _ _ _ _ (hxy c) hbd
+      dsimp only
+      split_ifs at h ⊢ <;> exact .some h
+
+/-- Maximum or minimum pools of two tensors are related entrywise, for a relation between the
+tensors' entries at each coordinate that relates the zeros and that every choice of `pool.isWinner`
+keeps. -/
+theorem pool_rel {β γ : Type} [Storage β] [Context β]
+    [Storage γ] [Context γ]
+    {R : β → γ → Prop} {op : PoolOp} (hop : op = .max ∨ op = .min)
+    {x : Tensor β s} {y : Tensor γ s} {window : Shape.Window s.rank} {ceilMode : Bool} (h0 : R 0 0)
+    (hxy : ∀ c, R (x c) (y c))
+    (hwins : ∀ largest a b c d, R a c → R b d →
+      R (if pool.isWinner largest a b then a else b) (if pool.isWinner largest c d then c else d))
+    (o : (s.pool window ceilMode).Coord) :
+    R ((pool op x window ceilMode) o) ((pool op y window ceilMode) o) := by
+  rcases hop with rfl | rfl
+  · rw [pool_max_apply, pool_max_apply]
+    have h := poolIndices_rel hxy (hwins true) o
+    generalize poolIndices true x window ceilMode o = p at h ⊢
+    generalize poolIndices true y window ceilMode o = q at h ⊢
+    cases h <;> assumption
+  · rw [pool_min_apply, pool_min_apply]
+    have h := poolIndices_rel hxy (hwins false) o
+    generalize poolIndices false x window ceilMode o = p at h ⊢
+    generalize poolIndices false y window ceilMode o = q at h ⊢
+    cases h <;> assumption
+
 /-! ## Smooth maximum pooling -/
 
 section SmoothMaxPool
 
-variable [Context α] {dims : List (Fin s.rank)} {kernel stride padLow padHigh dilation : List Nat}
-  {ceilMode : Bool}
+variable [Context α] {window : Shape.Window s.rank} {ceilMode : Bool}
 
 /-- The pivot of a smooth maximum pool at the output coordinate `o`: the maximum of the window for
 `beta > 0` and its minimum otherwise, folded from the first window cell over every cell, with
 padding read as zero. -/
 def smoothMaxPoolPivot (beta : α) (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) : α :=
-  (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+    (o : (s.pool window ceilMode).Coord) : α :=
+  (List.finRange (Shape.size (s.poolWindow window))).foldl
     (fun pivot i =>
       if beta > 0 then Max.max pivot (poolInput x o (Shape.Coord.unlinearize i))
       else Min.min pivot (poolInput x o (Shape.Coord.unlinearize i)))
-    (if h : 0 < Shape.size (s.poolWindow dims kernel) then
-      poolInput x o (Shape.Coord.unlinearize ⟨0, h⟩)
+    (if h : 0 < Shape.size (s.poolWindow window) then poolInput x o (Shape.Coord.unlinearize ⟨0, h⟩)
     else 0)
 
 /-- The shift of a smooth maximum pool at `o`: its pivot, or zero when the pivot is infinite,
 where `∞ - ∞` would be NaN. -/
 def smoothMaxPoolShift (beta : α) (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) : α :=
-  if Context.isInf (smoothMaxPoolPivot beta x o) then 0 else smoothMaxPoolPivot beta x o
+    (o : (s.pool window ceilMode).Coord) : α :=
+  if Algebraic.isInf (smoothMaxPoolPivot beta x o) then 0 else smoothMaxPoolPivot beta x o
 
 /-- The sum over the window of `o` of `exp (beta * (v - shift))`, from zero in row-major order. -/
 def smoothMaxPoolSum (beta : α) (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) (shift : α) : α :=
-  (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+    (o : (s.pool window ceilMode).Coord) (shift : α) : α :=
+  (List.finRange (Shape.size (s.poolWindow window))).foldl
     (fun acc i => acc + MathFunctions.exp (beta *
       (poolInput x o (Shape.Coord.unlinearize i) - shift)))
     0
@@ -1314,10 +1689,9 @@ def smoothMaxPoolSum (beta : α) (x : Tensor α s)
 `pool`, evaluated as `shift + log (Σ exp (beta * (v - shift))) / beta` with the shift of
 `smoothMaxPoolShift`, the pivot of `smoothMaxPoolPivot` or zero when that is infinite. Padding is
 read as zero. -/
-def smoothMaxPool (beta : α) (x : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool := false) :
-    Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode) :=
-  Rep.ofFn fun o =>
+def smoothMaxPool (beta : α) (x : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool := false) : Tensor α (s.pool window ceilMode) :=
+  Tensor.ofCoordFn fun o =>
     let shift := smoothMaxPoolShift beta x o
     -- Dividing by `beta` rounds once, and at a subnormal `beta` the reciprocal `1 / beta`
     -- overflows, so a window whose sum is `1` would give `log 1 * (1 / beta) = 0 * ∞`, NaN.
@@ -1326,13 +1700,12 @@ def smoothMaxPool (beta : α) (x : Tensor α s) (dims : List (Fin s.rank))
 /-- The directional derivative of `smoothMaxPool` at `x` along `dx`: the sum over each window of
 the softmax weight `exp (beta * (v - pivot)) / Σ` of each cell times the cell of `dx`. At an
 infinite pivot, where no derivative exists, the weights are NaN. -/
-def smoothMaxPoolJVP (beta : α) (x dx : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool := false) :
-    Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode) :=
-  Rep.ofFn fun o =>
+def smoothMaxPoolJVP (beta : α) (x dx : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool := false) : Tensor α (s.pool window ceilMode) :=
+  Tensor.ofCoordFn fun o =>
     let pivot := smoothMaxPoolPivot beta x o
     let sum := smoothMaxPoolSum beta x o pivot
-    (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+    (List.finRange (Shape.size (s.poolWindow window))).foldl
       (fun acc i => acc + (MathFunctions.exp (beta *
           (poolInput x o (Shape.Coord.unlinearize i) - pivot)) / sum) *
         poolInput dx o (Shape.Coord.unlinearize i))
@@ -1342,17 +1715,15 @@ def smoothMaxPoolJVP (beta : α) (x dx : Tensor α s) (dims : List (Fin s.rank))
 softmax weight of each cell of its window, is added into the input coordinate of that cell, in
 row-major order of the output and then the window. At an infinite pivot, where no
 derivative exists, the weights are NaN. -/
-def smoothMaxPoolBackward (beta : α) (x : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool)
-    (dy : Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode)) : Tensor α s :=
-  Rep.ofFn fun c =>
-    (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-        ceilMode))).foldl
+def smoothMaxPoolBackward (beta : α) (x : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool) (dy : Tensor α (s.pool window ceilMode)) : Tensor α s :=
+  Tensor.ofCoordFn fun c =>
+    (List.finRange (Shape.size (s.pool window ceilMode))).foldl
       (fun acc i =>
         let o := Shape.Coord.unlinearize i
         let pivot := smoothMaxPoolPivot beta x o
         let sum := smoothMaxPoolSum beta x o pivot
-        (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+        (List.finRange (Shape.size (s.poolWindow window))).foldl
           (fun acc j =>
             if poolSource o (Shape.Coord.unlinearize j) = some c then
               acc + dy o * (MathFunctions.exp (beta *
@@ -1363,33 +1734,32 @@ def smoothMaxPoolBackward (beta : α) (x : Tensor α s) (dims : List (Fin s.rank
 
 /-- An entry of a smooth maximum pool is its shift plus the logarithm of its sum of shifted
 exponentials divided by `beta`. -/
-@[simp] theorem smoothMaxPool_apply (beta : α) (x : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    smoothMaxPool beta x dims kernel stride padLow padHigh dilation ceilMode o =
+@[simp] theorem smoothMaxPool_apply (beta : α) (x : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool) (o : (s.pool window ceilMode).Coord) :
+    smoothMaxPool beta x window ceilMode o =
       let shift := smoothMaxPoolShift beta x o
       shift + MathFunctions.log (smoothMaxPoolSum beta x o shift) / beta :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
 end SmoothMaxPool
 
 /-! ## Adaptive pooling -/
 
 /-- The start of bin `i` of `out` bins over an axis of extent `n`: `⌊i * n / out⌋`. -/
-def adaptiveStart (n out i : Nat) : Nat :=
+def adaptivePoolStart (n out i : Nat) : Nat :=
   i * n / out
 
 /-- The end of bin `i` of `out` bins over an axis of extent `n`: `⌈(i + 1) * n / out⌉`. -/
-def adaptiveEnd (n out i : Nat) : Nat :=
+def adaptivePoolEnd (n out i : Nat) : Nat :=
   ((i + 1) * n + out - 1) / out
 
 /-- Every adaptive-pooling bin is nonempty when the input and output extents are positive.
 
 Both hypotheses are needed: an empty input axis gives `start = end = 0`, and `out = 0` makes both
 quotients zero under Lean's total division. -/
-theorem adaptiveStart_lt_adaptiveEnd (n out i : Nat) (hn : n ≠ 0) (hout : out ≠ 0) :
-    adaptiveStart n out i < adaptiveEnd n out i := by
-  unfold adaptiveStart adaptiveEnd
+theorem adaptivePoolStart_lt_adaptivePoolEnd (n out i : Nat) (hn : n ≠ 0) (hout : out ≠ 0) :
+    adaptivePoolStart n out i < adaptivePoolEnd n out i := by
+  unfold adaptivePoolStart adaptivePoolEnd
   have hle : i * n / out * out ≤ i * n := Nat.div_mul_le_self _ _
   rw [Nat.lt_iff_add_one_le, Nat.le_div_iff_mul_le (Nat.pos_of_ne_zero hout), Nat.add_mul,
     Nat.one_mul, Nat.succ_mul]
@@ -1401,74 +1771,72 @@ theorem adaptiveStart_lt_adaptiveEnd (n out i : Nat) (hn : n ≠ 0) (hout : out 
     exact Nat.add_le_add_left hpos _
   exact le_trans (Nat.add_le_add_right hle out) (Nat.le_sub_of_add_le hstep)
 
-/-- The output shape of `adaptivePool`: `outputSize` bins along each listed axis, every other axis
-kept. -/
-def _root_.TorchLean.Shape.adaptivePool (s : Shape) (dims : List (Fin s.rank))
-    (outputSize : List Nat) :
-    Shape :=
-  List.ofFn fun a => Shape.valueAt dims outputSize (s.extent a) a
+end TorchLean.Tensor
+
+namespace TorchLean.Shape
+variable {α : Type} [Storage α] {s t : Shape}
+
+/-- The output shape of `adaptivePool`: `outputSize a` bins along each axis `a`. An axis whose
+output size is its extent is kept, one cell per bin. -/
+def adaptivePool (s : Shape) (outputSize : Fin s.rank → Nat) : Shape :=
+  List.ofFn outputSize
+
+end TorchLean.Shape
+
+namespace TorchLean.Tensor
+variable {α : Type} [Storage α] {s t : Shape}
 
 /-- The bin of the output coordinate `o` of an adaptive pool: its width along each axis. -/
-def adaptiveBin {s : Shape} {dims : List (Fin s.rank)} {outputSize : List Nat}
-    (o : (s.adaptivePool dims outputSize).Coord) : Shape :=
+def adaptivePoolBin {s : Shape} {outputSize : Fin s.rank → Nat}
+    (o : (s.adaptivePool outputSize).Coord) : Shape :=
   List.ofFn fun a : Fin s.rank =>
-    adaptiveEnd (s.extent a) (Shape.valueAt dims outputSize (s.extent a) a)
-        (Shape.Coord.index o a.val) -
-      adaptiveStart (s.extent a) (Shape.valueAt dims outputSize (s.extent a) a)
-        (Shape.Coord.index o a.val)
+    adaptivePoolEnd (s.extent a) (outputSize a) (Shape.Coord.index o a.val) -
+      adaptivePoolStart (s.extent a) (outputSize a) (Shape.Coord.index o a.val)
 
 /-- The input coordinate at the cell `k` of the bin of `o`, if it lies in the input. -/
-def adaptiveSource {dims : List (Fin s.rank)} {outputSize : List Nat}
-    (o : (s.adaptivePool dims outputSize).Coord) (k : (adaptiveBin o).Coord) : Option s.Coord :=
-  if h : ∀ a, adaptiveStart (s.extent a) (Shape.valueAt dims outputSize (s.extent a) a)
-        (Shape.Coord.index o a.val) + Shape.Coord.index k a.val < s.extent a then
+def adaptivePoolSource {outputSize : Fin s.rank → Nat}
+    (o : (s.adaptivePool outputSize).Coord) (k : (adaptivePoolBin o).Coord) : Option s.Coord :=
+  if h : ∀ a, adaptivePoolStart (s.extent a) (outputSize a) (Shape.Coord.index o a.val) +
+      Shape.Coord.index k a.val < s.extent a then
     some (Shape.Coord.ofFun fun a =>
-      ⟨adaptiveStart (s.extent a) (Shape.valueAt dims outputSize (s.extent a) a)
-        (Shape.Coord.index o a.val) + Shape.Coord.index k a.val, h a⟩)
+      ⟨adaptivePoolStart (s.extent a) (outputSize a) (Shape.Coord.index o a.val) +
+        Shape.Coord.index k a.val, h a⟩)
   else none
 
 /-- The input entry at the cell `k` of the bin of `o`, or zero outside the input. -/
-def adaptiveInput [Zero α] (x : Tensor α s) {dims : List (Fin s.rank)} {outputSize : List Nat}
-    (o : (s.adaptivePool dims outputSize).Coord) (k : (adaptiveBin o).Coord) : α :=
-  match adaptiveSource o k with
+def adaptivePoolInput [Zero α] (x : Tensor α s) {outputSize : Fin s.rank → Nat}
+    (o : (s.adaptivePool outputSize).Coord) (k : (adaptivePoolBin o).Coord) : α :=
+  match adaptivePoolSource o k with
   | none => 0
   | some c => x c
 
-/-- The input coordinate an adaptive maximum (`largest`) or minimum pool selects in each bin: the
-first extremum in row-major bin order, with `-0` below `0`, a NaN winning over numbers and a later
-NaN replacing it. -/
-def adaptiveIndices [Context α] (largest : Bool) (x : Tensor α s) (dims : List (Fin s.rank))
-    (outputSize : List Nat) : Tensor (Option s.Coord) (s.adaptivePool dims outputSize) :=
-  Rep.ofFn fun o =>
-    (List.finRange (Shape.size (adaptiveBin o))).foldl
-      (fun best i =>
-        match adaptiveSource o (Shape.Coord.unlinearize i), best with
-        | none, _ => best
-        | some c, none => some c
-        | some c, some b => if poolWins largest (x c) (x b) then some c else best)
-      none
+/-- The input coordinate an adaptive maximum (`largest`) or minimum pool selects in each bin by
+`poolSelect`, in row-major bin order. -/
+def adaptivePoolIndices [Context α] (largest : Bool) (x : Tensor α s)
+    (outputSize : Fin s.rank → Nat) : Tensor (Option s.Coord) (s.adaptivePool outputSize) :=
+  Tensor.ofCoordFn fun o =>
+    poolSelect largest x fun i => adaptivePoolSource o (Shape.Coord.unlinearize i)
 
-/-- PyTorch's adaptive pooling over the axes `dims`: `outputSize` bins along each listed axis,
-bin `i` covering `⌊i * n / out⌋` to `⌈(i + 1) * n / out⌉`. A sum or average folds the bin from
-zero in row-major order (an average divides once by the number of its cells). A maximum or minimum
-reads the entry `adaptiveIndices` selects, and is zero on an empty bin. Torch 2.8.0 also averages
+/-- PyTorch's adaptive pooling: `outputSize a` bins along each axis `a`, bin `i` of an axis of
+extent `n` covering `⌊i * n / out⌋` to `⌈(i + 1) * n / out⌉`. A sum or average adds the bin from
+zero with `windowSum` in the order `order`, in row-major order in the left fold, the default (an
+average divides once by the number of its cells). A maximum or minimum reads the entry
+`adaptivePoolIndices` selects, and is zero on an empty bin. Torch 2.8.0 also averages
 `[0, 1, 2, 3, 4]` into `[0.5, 2, 3.5]`. No test runs this definition against torch, since the
 importer lowers `adaptive_avg_pool` to slices, sums and divisions of its own. -/
-def adaptivePool [Context α] (op : PoolOp) (x : Tensor α s) (dims : List (Fin s.rank))
-    (outputSize : List Nat) : Tensor α (s.adaptivePool dims outputSize) :=
-  Rep.ofFn fun o =>
+def adaptivePool [Context α] (op : PoolOp) (x : Tensor α s) (outputSize : Fin s.rank → Nat)
+    (order : ReduceOrder := .leftFold) : Tensor α (s.adaptivePool outputSize) :=
+  Tensor.ofCoordFn fun o =>
+    let read := fun i => adaptivePoolInput x o (Shape.Coord.unlinearize i)
     match op with
-    | .sum => (List.finRange (Shape.size (adaptiveBin o))).foldl
-        (fun acc i => acc + adaptiveInput x o (Shape.Coord.unlinearize i)) 0
-    | .avg _ => Context.divNat ((List.finRange (Shape.size (adaptiveBin o))).foldl
-        (fun acc i => acc + adaptiveInput x o (Shape.Coord.unlinearize i)) 0)
-          (Shape.size (adaptiveBin o))
+    | .sum => windowSum read order
+    | .avg _ => Algebraic.divNat (windowSum read order) (Shape.size (adaptivePoolBin o))
     | .max =>
-        match adaptiveIndices true x dims outputSize o with
+        match adaptivePoolIndices true x outputSize o with
         | none => 0
         | some c => x c
     | .min =>
-        match adaptiveIndices false x dims outputSize o with
+        match adaptivePoolIndices false x outputSize o with
         | none => 0
         | some c => x c
 
@@ -1486,9 +1854,8 @@ theorem convInput_eq_convSource [Zero α] (x : Tensor α s) (dims : Shape.ConvDi
     convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups o k =
       match convSource dims stride padLow padHigh inputDilation dilation groups batchGroups o k with
       | none => 0
-      | some c => x c := by
-  unfold convInput convSource
-  split <;> rfl
+      | some c => x c :=
+  rfl
 
 /-- `convTransposeInput` reads the input at `convTransposeSource`, and is zero where no input
 entry lands. -/
@@ -1500,69 +1867,67 @@ theorem convTransposeInput_eq_convTransposeSource [Zero α] (x : Tensor α s)
     convTransposeInput x dims stride padLow padHigh outputPadding dilation groups o k =
       match convTransposeSource dims stride padLow padHigh outputPadding dilation groups o k with
       | none => 0
-      | some c => x c := by
-  unfold convTransposeInput convTransposeSource
-  split <;> rfl
+      | some c => x c :=
+  rfl
 
-/-- `getOrZero` reads `x` at `Shape.Coord.ofIndices? e index`, and is zero at `none`. -/
-theorem getOrZero_eq_ofIndices? [Zero α] (x : Tensor α s) {n : Nat} (e : Fin n ≃ Fin s.rank)
+/-- `getPositionsOrZero` reads `x` at `Shape.Coord.ofIndices? e index`, and is zero at `none`. -/
+theorem getPositionsOrZero_eq_ofIndices? [Zero α] (x : Tensor α s) {n : Nat}
+    (e : Fin n ≃ Fin s.rank)
     (index : Fin n → Nat) :
-    getOrZero x e index =
+    getPositionsOrZero x e index =
       match Shape.Coord.ofIndices? e index with
       | none => 0
-      | some c => x c := by
-  unfold getOrZero Shape.Coord.ofIndices?
-  by_cases h : ∀ p, index p < s.extent (e p) <;> simp [h]
+      | some c => x c :=
+  rfl
 
 /-- An entry of the input gradient of `conv` is its fold over the group's output features and the
 window. -/
 theorem convBackwardInput_apply [Add α] [Mul α] [Zero α] (w : Tensor α t)
-    (dims : Shape.ConvDims s t r) (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat)
-    (dy : Tensor α (s.conv t dims stride padLow padHigh (fun _ => 1) dilation 1)) (c : s.Coord) :
-    convBackwardInput w dims stride padLow padHigh dilation groups dy c =
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat) (valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (dy : Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups))
+    (c : s.Coord) :
+    convBackwardInput w dims stride padLow padHigh inputDilation dilation groups batchGroups valid
+      dy c =
       (List.finRange (Shape.size (t.convBackwardInputWindow dims groups))).foldl
         (fun acc i =>
-          if dims.backwardInputAligned stride padLow dilation groups c
+          if dims.isBackwardInputAligned stride padLow inputDilation dilation groups batchGroups c
               (Shape.Coord.unlinearize i) then
-            acc + getOrZero dy (dims.output stride padLow padHigh (fun _ => 1) dilation 1)
-                (dims.backwardInputOutputIndex stride padLow dilation groups c
-                  (Shape.Coord.unlinearize i)) *
-              getOrZero w dims.kernel
+            acc + getPositionsOrZero dy
+                (dims.output stride padLow padHigh inputDilation dilation batchGroups)
+                (dims.backwardInputOutputIndex stride padLow inputDilation dilation groups
+                  batchGroups c (Shape.Coord.unlinearize i)) *
+              getPositionsOrZero w dims.kernel
                 (dims.backwardInputKernelIndex groups c (Shape.Coord.unlinearize i))
           else acc + 0)
-        0 := by
-  rw [convBackwardInput, Rep.get_ofFn]
-  congr 1
-  funext acc i
-  simp only [Shape.ConvDims.backwardInputAligned, decide_eq_true_eq]
-  split_ifs
-  · congr 2
-  · rfl
+        0 :=
+  Tensor.get_ofCoordFn _ c
 
-/-- An entry of the weight gradient of `conv` is its fold over the batch and output positions. -/
+/-- An entry of the weight gradient of `conv` is its fold over the output's batch and spatial
+positions. -/
 theorem convBackwardWeight_apply [Add α] [Mul α] [Zero α] (x : Tensor α s)
-    (dims : Shape.ConvDims s t r) (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat)
-    (dy : Tensor α (s.conv t dims stride padLow padHigh (fun _ => 1) dilation 1)) (w : t.Coord) :
-    convBackwardWeight x dims stride padLow padHigh dilation groups dy w =
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat) (valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (dy : Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups))
+    (w : t.Coord) :
+    convBackwardWeight x dims stride padLow padHigh inputDilation dilation groups batchGroups valid
+      dy w =
       (List.finRange (Shape.size (s.convBackwardWeightWindow t dims stride padLow padHigh
-          dilation))).foldl
+          inputDilation dilation batchGroups))).foldl
         (fun acc i =>
           acc +
-            (if dims.backwardWeightAbovePadLow stride padLow padHigh dilation w
-                (Shape.Coord.unlinearize i) then
-              getOrZero x dims.input
-                (dims.backwardWeightInputIndex stride padLow padHigh dilation groups w
-                  (Shape.Coord.unlinearize i))
+            (if dims.backwardWeightAligned stride padLow padHigh inputDilation dilation batchGroups
+                w (Shape.Coord.unlinearize i) then
+              getPositionsOrZero x dims.input
+                (dims.backwardWeightInputIndex stride padLow padHigh inputDilation dilation groups
+                  batchGroups w (Shape.Coord.unlinearize i))
             else 0) *
-              getOrZero dy (dims.output stride padLow padHigh (fun _ => 1) dilation 1)
-                (dims.backwardWeightOutputIndex stride padLow padHigh dilation w
-                  (Shape.Coord.unlinearize i)))
-        0 := by
-  rw [convBackwardWeight, Rep.get_ofFn]
-  congr 1
-  funext acc i
-  simp only [Shape.ConvDims.backwardWeightAbovePadLow, decide_eq_true_eq]
-  split_ifs <;> congr 2
+              getPositionsOrZero dy
+                (dims.output stride padLow padHigh inputDilation dilation batchGroups)
+                (dims.backwardWeightOutputIndex stride padLow padHigh inputDilation dilation
+                  batchGroups w (Shape.Coord.unlinearize i)))
+        0 :=
+  Tensor.get_ofCoordFn _ w
 
 /-- An entry of the input gradient of `convTranspose` is its fold over the kernel's output features
 and window. -/
@@ -1574,20 +1939,20 @@ theorem convTransposeBackwardInput_apply [Add α] [Mul α] [Zero α] (w : Tensor
     convTransposeBackwardInput w dims stride padLow padHigh outputPadding dilation groups dy c =
       (List.finRange (Shape.size (t.convTransposeBackwardInputWindow dims))).foldl
         (fun acc i =>
-          if dims.transposeBackwardInputAbovePadLow stride padLow dilation c
+          if dims.isTransposeBackwardInputAbovePadLow stride padLow dilation c
               (Shape.Coord.unlinearize i) then
-            acc + getOrZero w dims.kernel
+            acc + getPositionsOrZero w dims.kernel
                 (dims.transposeBackwardInputKernelIndex groups c (Shape.Coord.unlinearize i)) *
-              getOrZero dy
+              getPositionsOrZero dy
                 (dims.transposeOutput stride padLow padHigh outputPadding dilation groups)
                 (dims.transposeBackwardInputOutputIndex stride padLow dilation groups c
                   (Shape.Coord.unlinearize i))
           else acc)
         0 := by
-  rw [convTransposeBackwardInput, Rep.get_ofFn]
+  rw [convTransposeBackwardInput, Tensor.get_ofCoordFn]
   congr 1
   funext acc i
-  simp only [Shape.ConvDims.transposeBackwardInputAbovePadLow, decide_eq_true_eq]
+  simp only [Shape.ConvDims.isTransposeBackwardInputAbovePadLow, decide_eq_true_eq]
   split_ifs <;> congr 2
 
 /-- An entry of the weight gradient of `convTranspose` is its fold over the batch and input
@@ -1600,29 +1965,27 @@ theorem convTransposeBackwardWeight_apply [Add α] [Mul α] [Zero α] (x : Tenso
     convTransposeBackwardWeight x dims stride padLow padHigh outputPadding dilation groups dy w =
       (List.finRange (Shape.size (s.convTransposeBackwardWeightWindow dims))).foldl
         (fun acc i =>
-          if dims.transposeBackwardWeightAbovePadLow stride padLow dilation w
+          if dims.isTransposeBackwardWeightAbovePadLow stride padLow dilation w
               (Shape.Coord.unlinearize i) then
-            acc + getOrZero x dims.input
+            acc + getPositionsOrZero x dims.input
                 (dims.transposeBackwardWeightInputIndex groups w (Shape.Coord.unlinearize i)) *
-              getOrZero dy
+              getPositionsOrZero dy
                 (dims.transposeOutput stride padLow padHigh outputPadding dilation groups)
                 (dims.transposeBackwardWeightOutputIndex stride padLow dilation groups w
                   (Shape.Coord.unlinearize i))
           else acc)
         0 := by
-  rw [convTransposeBackwardWeight, Rep.get_ofFn]
+  rw [convTransposeBackwardWeight, Tensor.get_ofCoordFn]
   congr 1
   funext acc i
-  simp only [Shape.ConvDims.transposeBackwardWeightAbovePadLow, decide_eq_true_eq]
+  simp only [Shape.ConvDims.isTransposeBackwardWeightAbovePadLow, decide_eq_true_eq]
   split_ifs <;> congr 2
 
-variable [Context α] {dims : List (Fin s.rank)} {kernel stride padLow padHigh dilation : List Nat}
-  {ceilMode : Bool}
+variable [Context α] {window : Shape.Window s.rank} {ceilMode : Bool}
 
 /-- `poolInput` is the input entry at `poolSource`, or zero in the padding. -/
 theorem poolInput_def (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord)
-    (k : (s.poolWindow dims kernel).Coord) :
+    (o : (s.pool window ceilMode).Coord) (k : (s.poolWindow window).Coord) :
     poolInput x o k =
       match poolSource o k with
       | none => 0
@@ -1632,92 +1995,85 @@ theorem poolInput_def (x : Tensor α s)
 /-- An entry of the gradient of a maximum pool adds the cotangent entries whose window selected
 it. -/
 theorem poolBackward_max_apply (x : Tensor α s)
-    (dy : Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode)) (c : s.Coord) :
-    poolBackward .max x dims kernel stride padLow padHigh dilation ceilMode dy c =
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+    (dy : Tensor α (s.pool window ceilMode)) (c : s.Coord) :
+    poolBackward .max x window ceilMode dy c =
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
-          if poolIndices true x dims kernel stride padLow padHigh dilation ceilMode
+          if poolIndices true x window ceilMode
               (Shape.Coord.unlinearize i) = some c then acc + dy (Shape.Coord.unlinearize i)
           else acc)
         0 :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 /-- An entry of the gradient of a minimum pool adds the cotangent entries whose window selected
 it. -/
 theorem poolBackward_min_apply (x : Tensor α s)
-    (dy : Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode)) (c : s.Coord) :
-    poolBackward .min x dims kernel stride padLow padHigh dilation ceilMode dy c =
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+    (dy : Tensor α (s.pool window ceilMode)) (c : s.Coord) :
+    poolBackward .min x window ceilMode dy c =
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
-          if poolIndices false x dims kernel stride padLow padHigh dilation ceilMode
+          if poolIndices false x window ceilMode
               (Shape.Coord.unlinearize i) = some c then acc + dy (Shape.Coord.unlinearize i)
           else acc)
         0 :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 /-- An entry of the gradient of a sum pool adds the cotangent entry of every window containing
 it, once for each of its cells there. -/
 theorem poolBackward_sum_apply (x : Tensor α s)
-    (dy : Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode)) (c : s.Coord) :
-    poolBackward .sum x dims kernel stride padLow padHigh dilation ceilMode dy c =
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+    (dy : Tensor α (s.pool window ceilMode)) (c : s.Coord) :
+    poolBackward .sum x window ceilMode dy c =
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
-          (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+          (List.finRange (Shape.size (s.poolWindow window))).foldl
             (fun acc j =>
               if poolSource (Shape.Coord.unlinearize i) (Shape.Coord.unlinearize j) =
                   some c then acc + dy (Shape.Coord.unlinearize i)
               else acc)
             acc)
         0 :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 /-- An entry of the gradient of an average pool adds the cotangent entry of every window containing
 it divided by the window's count. -/
 theorem poolBackward_avg_apply (countIncludePad : Bool) (x : Tensor α s)
-    (dy : Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode)) (c : s.Coord) :
-    poolBackward (.avg countIncludePad) x dims kernel stride padLow padHigh dilation ceilMode dy c =
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+    (dy : Tensor α (s.pool window ceilMode)) (c : s.Coord) :
+    poolBackward (.avg countIncludePad) x window ceilMode dy c =
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
-          (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+          (List.finRange (Shape.size (s.poolWindow window))).foldl
             (fun acc j =>
               if poolSource (Shape.Coord.unlinearize i) (Shape.Coord.unlinearize j) =
                   some c then
-                acc + Context.divNat (dy (Shape.Coord.unlinearize i))
+                acc + Algebraic.divNat (dy (Shape.Coord.unlinearize i))
                   (poolCount countIncludePad (Shape.Coord.unlinearize i))
               else acc)
             acc)
         0 :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 /-- The pivot of a smooth maximum pool is its fold over the window. -/
 theorem smoothMaxPoolPivot_def (beta : α) (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    smoothMaxPoolPivot beta x o =
-      (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+    (o : (s.pool window ceilMode).Coord) : smoothMaxPoolPivot beta x o =
+      (List.finRange (Shape.size (s.poolWindow window))).foldl
         (fun pivot i =>
           if beta > 0 then Max.max pivot (poolInput x o (Shape.Coord.unlinearize i))
           else Min.min pivot (poolInput x o (Shape.Coord.unlinearize i)))
-        (if h : 0 < Shape.size (s.poolWindow dims kernel) then
+        (if h : 0 < Shape.size (s.poolWindow window) then
           poolInput x o (Shape.Coord.unlinearize ⟨0, h⟩)
         else 0) :=
   rfl
 
 /-- The shift of a smooth maximum pool is its pivot, or zero when the pivot is infinite. -/
 theorem smoothMaxPoolShift_def (beta : α) (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    smoothMaxPoolShift beta x o =
-      if Context.isInf (smoothMaxPoolPivot beta x o) then 0 else smoothMaxPoolPivot beta x o :=
+    (o : (s.pool window ceilMode).Coord) : smoothMaxPoolShift beta x o =
+      if Algebraic.isInf (smoothMaxPoolPivot beta x o) then 0 else smoothMaxPoolPivot beta x o :=
   rfl
 
 /-- The sum of shifted exponentials of a smooth maximum pool is its fold over the window. -/
 theorem smoothMaxPoolSum_def (beta : α) (x : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) (shift : α) :
-    smoothMaxPoolSum beta x o shift =
-      (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+    (o : (s.pool window ceilMode).Coord) (shift : α) : smoothMaxPoolSum beta x o shift =
+      (List.finRange (Shape.size (s.poolWindow window))).foldl
         (fun acc i => acc + MathFunctions.exp (beta *
           (poolInput x o (Shape.Coord.unlinearize i) - shift)))
         0 :=
@@ -1726,28 +2082,26 @@ theorem smoothMaxPoolSum_def (beta : α) (x : Tensor α s)
 /-- An entry of the directional derivative of a smooth maximum pool is its weighted fold over the
 window. -/
 theorem smoothMaxPoolJVP_apply (beta : α) (x dx : Tensor α s)
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
-    smoothMaxPoolJVP beta x dx dims kernel stride padLow padHigh dilation ceilMode o =
+    (o : (s.pool window ceilMode).Coord) : smoothMaxPoolJVP beta x dx window ceilMode o =
       let pivot := smoothMaxPoolPivot beta x o
       let sum := smoothMaxPoolSum beta x o pivot
-      (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+      (List.finRange (Shape.size (s.poolWindow window))).foldl
         (fun acc i => acc + (MathFunctions.exp (beta *
             (poolInput x o (Shape.Coord.unlinearize i) - pivot)) / sum) *
           poolInput dx o (Shape.Coord.unlinearize i))
         0 :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
 /-- An entry of the gradient of a smooth maximum pool is its fold over the windows containing it. -/
 theorem smoothMaxPoolBackward_apply (beta : α) (x : Tensor α s)
-    (dy : Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode)) (c : s.Coord) :
-    smoothMaxPoolBackward beta x dims kernel stride padLow padHigh dilation ceilMode dy c =
-      (List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation
-          ceilMode))).foldl
+    (dy : Tensor α (s.pool window ceilMode)) (c : s.Coord) :
+    smoothMaxPoolBackward beta x window ceilMode dy c =
+      (List.finRange (Shape.size (s.pool window ceilMode))).foldl
         (fun acc i =>
           let o := Shape.Coord.unlinearize i
           let pivot := smoothMaxPoolPivot beta x o
           let sum := smoothMaxPoolSum beta x o pivot
-          (List.finRange (Shape.size (s.poolWindow dims kernel))).foldl
+          (List.finRange (Shape.size (s.poolWindow window))).foldl
             (fun acc j =>
               if poolSource o (Shape.Coord.unlinearize j) = some c then
                 acc + dy o * (MathFunctions.exp (beta *
@@ -1755,7 +2109,7 @@ theorem smoothMaxPoolBackward_apply (beta : α) (x : Tensor α s)
               else acc)
             acc)
         0 :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 end Reads
 
@@ -1772,53 +2126,54 @@ section PoolFast
 variable [Context α]
 
 /-- `pool`, building the `poolIndices` tensor of a maximum or minimum pool once for all entries. -/
-def poolFast (op : PoolOp) (x : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool := false) :
-    Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode) :=
+def poolFast (op : PoolOp) (x : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool := false) (order : ReduceOrder := .leftFold) :
+    Tensor α (s.pool window ceilMode) :=
   match op with
-  | .sum => Rep.ofFn fun o => poolSum x o
-  | .avg countIncludePad => Rep.ofFn fun o =>
-      Context.divNat (poolSum x o) (poolCount countIncludePad o)
+  | .sum => Tensor.ofCoordFn fun o => poolSum x o order
+  | .avg countIncludePad => Tensor.ofCoordFn fun o =>
+      Algebraic.divNat (poolSum x o order) (poolCount countIncludePad o)
   | .max =>
-      let selected := poolIndices true x dims kernel stride padLow padHigh dilation ceilMode
-      Rep.ofFn fun o =>
+      let selected := poolIndices true x window ceilMode
+      Tensor.ofCoordFn fun o =>
         match selected o with
         | none => 0
         | some c => x c
   | .min =>
-      let selected := poolIndices false x dims kernel stride padLow padHigh dilation ceilMode
-      Rep.ofFn fun o =>
+      let selected := poolIndices false x window ceilMode
+      Tensor.ofCoordFn fun o =>
         match selected o with
         | none => 0
         | some c => x c
 
 /-- `pool` runs as `poolFast`. -/
-@[csimp] theorem poolFast_eq : @pool = @poolFast := by
-  funext α _ s _ op x dims kernel stride padLow padHigh dilation ceilMode
+@[csimp] theorem pool_eq_poolFast : @pool = @poolFast := by
+  funext α _ s _ op x window ceilMode order
   cases op <;> rfl
 
 /-- Add `value` into the row-major entry of `target` in `acc`, if there is a target. -/
-def addInto (acc : Array α) (target : Option s.Coord) (value : α) : Array α :=
+def poolBackwardFast.addInto (acc : Array α) (target : Option s.Coord) (value : α) : Array α :=
   match target with
   | none => acc
   | some c => acc.modify (Shape.Coord.linearize c) (· + value)
 
 omit [Storage α] in
-/-- `addInto` adds `value` to the entry of `c` exactly when the target is `c`. -/
-private theorem getElem?_addInto (acc : Array α) (target : Option s.Coord) (value : α)
+/-- `poolBackwardFast.addInto` adds `value` to the entry of `c` exactly when the target is `c`. -/
+private theorem poolBackwardFast.getElem?_addInto (acc : Array α)
+    (target : Option s.Coord) (value : α)
     (c : s.Coord) :
-    (addInto acc target value)[(Shape.Coord.linearize c : Nat)]? =
+    (poolBackwardFast.addInto acc target value)[(Shape.Coord.linearize c : Nat)]? =
       acc[(Shape.Coord.linearize c : Nat)]?.map fun a =>
         if target = some c then a + value else a := by
   cases target with
-  | none => simp [addInto]
+  | none => simp [poolBackwardFast.addInto]
   | some t =>
     by_cases h : t = c
     · subst h
-      simp [addInto, Array.getElem?_modify]
+      simp [poolBackwardFast.addInto, Array.getElem?_modify]
     · have hne : (Shape.Coord.linearize t : Nat) ≠ Shape.Coord.linearize c :=
         fun e => h (Shape.Coord.linearize_injective (Fin.ext e))
-      simp [addInto, Array.getElem?_modify, hne, h]
+      simp [poolBackwardFast.addInto, Array.getElem?_modify, hne, h]
 
 /-- An entry of a left fold whose every step acts on that entry by `cell` is the fold of `cell`. -/
 private theorem getElem?_foldl_of_step {β γ : Type} (k : Nat) (step : Array γ → β → Array γ)
@@ -1830,85 +2185,95 @@ private theorem getElem?_foldl_of_step {β γ : Type} (k : Nat) (step : Array γ
   | cons b l ih => simp [ih, hstep, Option.map_map, Function.comp_def]
 
 omit [Storage α] in
-/-- An entry of a fold of `addInto` adds, in order, the values whose target is its coordinate. -/
-private theorem getElem?_foldl_addInto {β : Type} (target : β → Option s.Coord) (value : β → α)
+/-- An entry of a fold of `poolBackwardFast.addInto` adds, in order, the values whose target is its
+coordinate. -/
+private theorem poolBackwardFast.getElem?_foldl_addInto {β : Type}
+    (target : β → Option s.Coord) (value : β → α)
     (c : s.Coord) (l : List β) (acc : Array α) :
-    (l.foldl (fun acc b => addInto acc (target b) (value b)) acc)[
+    (l.foldl (fun acc b => poolBackwardFast.addInto acc (target b) (value b)) acc)[
         (Shape.Coord.linearize c : Nat)]? =
       acc[(Shape.Coord.linearize c : Nat)]?.map fun a =>
         l.foldl (fun a b => if target b = some c then a + value b else a) a :=
-  getElem?_foldl_of_step _ _ _ (fun acc b => getElem?_addInto acc (target b) (value b) c) l acc
+  getElem?_foldl_of_step _ _ _
+      (fun acc b => poolBackwardFast.getElem?_addInto acc (target b) (value b) c) l acc
 
 omit [Storage α] in
-/-- An entry of a nested fold of `addInto` adds, in order, the values whose target is its
-coordinate. -/
-private theorem getElem?_foldl_foldl_addInto {β δ : Type} (target : β → δ → Option s.Coord)
+/-- An entry of a nested fold of `poolBackwardFast.addInto` adds, in order, the values whose
+target is its coordinate. -/
+private theorem poolBackwardFast.getElem?_foldl_foldl_addInto {β δ : Type}
+    (target : β → δ → Option s.Coord)
     (value : β → α) (c : s.Coord) (l : List β) (m : List δ) (acc : Array α) :
-    (l.foldl (fun acc b => m.foldl (fun acc d => addInto acc (target b d) (value b)) acc) acc)[
+    (l.foldl (fun acc b =>
+    m.foldl (fun acc d => poolBackwardFast.addInto acc (target b d) (value b)) acc) acc)[
         (Shape.Coord.linearize c : Nat)]? =
       acc[(Shape.Coord.linearize c : Nat)]?.map fun a =>
         l.foldl (fun a b => m.foldl (fun a d => if target b d = some c then a + value b else a) a)
           a :=
   getElem?_foldl_of_step _ _ _
-    (fun acc b => getElem?_foldl_addInto (target b) (fun _ => value b) c m acc) l acc
+    (fun acc b => poolBackwardFast.getElem?_foldl_addInto (target b) (fun _ => value b) c m acc) l
+        acc
 
 /-- `poolBackward` in one pass over the output. Each entry of `dy` is added into the coordinate its
 window selected for a maximum or minimum pool, and into every input coordinate of its window for a
 sum or average pool, in the order of `poolBackward`. -/
-def poolBackwardFast (op : PoolOp) (x : Tensor α s) (dims : List (Fin s.rank))
-    (kernel stride padLow padHigh dilation : List Nat) (ceilMode : Bool)
-    (dy : Tensor α (s.pool dims kernel stride padLow padHigh dilation ceilMode)) : Tensor α s :=
-  let outputs :=
-    List.finRange (Shape.size (s.pool dims kernel stride padLow padHigh dilation ceilMode))
-  let window := List.finRange (Shape.size (s.poolWindow dims kernel))
+def poolBackwardFast (op : PoolOp) (x : Tensor α s) (window : Shape.Window s.rank)
+    (ceilMode : Bool) (dy : Tensor α (s.pool window ceilMode)) : Tensor α s :=
+  let outputs := List.finRange (Shape.size (s.pool window ceilMode))
+  let cells := List.finRange (Shape.size (s.poolWindow window))
   let zeros : Array α := Array.replicate (Shape.size s) 0
   let sums := match op with
     | .max =>
-        let selected := poolIndices true x dims kernel stride padLow padHigh dilation ceilMode
+        let selected := poolIndices true x window ceilMode
         outputs.foldl (fun acc i =>
-          addInto acc (selected (Shape.Coord.unlinearize i)) (dy (Shape.Coord.unlinearize i)))
+          poolBackwardFast.addInto acc (selected (Shape.Coord.unlinearize i))
+              (dy (Shape.Coord.unlinearize i)))
           zeros
     | .min =>
-        let selected := poolIndices false x dims kernel stride padLow padHigh dilation ceilMode
+        let selected := poolIndices false x window ceilMode
         outputs.foldl (fun acc i =>
-          addInto acc (selected (Shape.Coord.unlinearize i)) (dy (Shape.Coord.unlinearize i)))
+          poolBackwardFast.addInto acc (selected (Shape.Coord.unlinearize i))
+              (dy (Shape.Coord.unlinearize i)))
           zeros
     | .sum =>
         outputs.foldl (fun acc i =>
-          window.foldl (fun acc j =>
-            addInto acc (poolSource (Shape.Coord.unlinearize i) (Shape.Coord.unlinearize j))
+          cells.foldl (fun acc j =>
+            poolBackwardFast.addInto acc
+                (poolSource (Shape.Coord.unlinearize i) (Shape.Coord.unlinearize j))
               (dy (Shape.Coord.unlinearize i))) acc) zeros
     | .avg countIncludePad =>
         outputs.foldl (fun acc i =>
-          let share := Context.divNat (dy (Shape.Coord.unlinearize i))
+          let share := Algebraic.divNat (dy (Shape.Coord.unlinearize i))
             (poolCount countIncludePad (Shape.Coord.unlinearize i))
-          window.foldl (fun acc j =>
-            addInto acc (poolSource (Shape.Coord.unlinearize i) (Shape.Coord.unlinearize j))
+          cells.foldl (fun acc j =>
+            poolBackwardFast.addInto acc
+                (poolSource (Shape.Coord.unlinearize i) (Shape.Coord.unlinearize j))
               share) acc) zeros
-  Rep.ofFlatFn fun k => sums.getD k 0
+  Tensor.ofFlatFn fun k => sums.getD k 0
 
 /-- `poolBackward` runs as `poolBackwardFast`. -/
-@[csimp] theorem poolBackwardFast_eq : @poolBackward = @poolBackwardFast := by
-  funext α _ s _ op x dims kernel stride padLow padHigh dilation ceilMode dy
-  apply Rep.ext
+@[csimp] theorem poolBackward_eq_poolBackwardFast : @poolBackward = @poolBackwardFast := by
+  funext α _ s _ op x window ceilMode dy
+  apply Tensor.ext
   intro c
   have hzero : (Array.replicate (Shape.size s) (0 : α))[(Shape.Coord.linearize c : Nat)]? =
       some 0 := by
     simp
   cases op with
   | max =>
-    simp only [poolBackwardFast, Rep.get_ofFlatFn, Array.getD_eq_getD_getElem?,
-      getElem?_foldl_addInto, hzero, Option.map_some, Option.getD_some, poolBackward_max_apply]
+    simp only [poolBackwardFast, Tensor.get_ofFlatFn, Array.getD_eq_getD_getElem?,
+      poolBackwardFast.getElem?_foldl_addInto, hzero, Option.map_some, Option.getD_some,
+          poolBackward_max_apply]
   | min =>
-    simp only [poolBackwardFast, Rep.get_ofFlatFn, Array.getD_eq_getD_getElem?,
-      getElem?_foldl_addInto, hzero, Option.map_some, Option.getD_some, poolBackward_min_apply]
+    simp only [poolBackwardFast, Tensor.get_ofFlatFn, Array.getD_eq_getD_getElem?,
+      poolBackwardFast.getElem?_foldl_addInto, hzero, Option.map_some, Option.getD_some,
+          poolBackward_min_apply]
   | sum =>
-    simp only [poolBackwardFast, Rep.get_ofFlatFn, Array.getD_eq_getD_getElem?,
-      getElem?_foldl_foldl_addInto, hzero, Option.map_some, Option.getD_some,
+    simp only [poolBackwardFast, Tensor.get_ofFlatFn, Array.getD_eq_getD_getElem?,
+      poolBackwardFast.getElem?_foldl_foldl_addInto, hzero, Option.map_some, Option.getD_some,
       poolBackward_sum_apply]
   | avg countIncludePad =>
-    simp only [poolBackwardFast, Rep.get_ofFlatFn, Array.getD_eq_getD_getElem?,
-      getElem?_foldl_foldl_addInto, hzero, Option.map_some, Option.getD_some,
+    simp only [poolBackwardFast, Tensor.get_ofFlatFn, Array.getD_eq_getD_getElem?,
+      poolBackwardFast.getElem?_foldl_foldl_addInto, hzero, Option.map_some, Option.getD_some,
       poolBackward_avg_apply]
 
 end PoolFast
@@ -1927,9 +2292,9 @@ section ConvFast
 variable {r : Nat}
 
 /-- Whether the window cell at position `p` lies on an input entry, as
-`Shape.ConvDims.inputAligned`, read from the indices `oi` of an output entry and `ki` of a window
+`Shape.ConvDims.isInputAligned`, read from the indices `oi` of an output entry and `ki` of a window
 cell by position. -/
-def convAlignedAt (stride padLow inputDilation dilation : Fin r → Nat) (oi : Fin (r + 2) → Nat)
+def isConvAlignedAt (stride padLow inputDilation dilation : Fin r → Nat) (oi : Fin (r + 2) → Nat)
     (ki : Fin (r + 1) → Nat) : Fin (r + 2) → Bool
   | ⟨0, _⟩ => true
   | ⟨1, _⟩ => true
@@ -1956,51 +2321,62 @@ def convIndexAt (dims : Shape.ConvDims s t r) (stride padLow inputDilation dilat
       (oi ⟨i + 2, h⟩ * stride ⟨i, by omega⟩ + ki ⟨i + 1, by omega⟩ * dilation ⟨i, by omega⟩ -
         padLow ⟨i, by omega⟩) / inputDilation ⟨i, by omega⟩
 
-/-- `conv` with the output and window shapes, the axis tables and the indices of every window cell
-computed once, each step reading the input and the kernel at their row-major offsets. -/
+/-- `conv` with, in the left fold, the output and window shapes, the axis tables and the indices of
+every window cell computed once, each step reading the input and the kernel at their row-major
+offsets. -/
+-- The definition reads no validity proof; it takes one to have the signature of `conv`
+-- (`conv_eq_convFast`).
+@[nolint unusedArguments]
 def convFast [Add α] [Mul α] [Zero α] (x : Tensor α s) (w : Tensor α t) {r : Nat}
     (dims : Shape.ConvDims s t r) (stride padLow padHigh : Fin r → Nat)
-    (inputDilation dilation : Fin r → Nat := fun _ => 1) (groups batchGroups : Nat := 1) :
+    (inputDilation dilation : Fin r → Nat := fun _ => 1) (groups batchGroups : Nat := 1)
+    (_valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (schedule : ConvSchedule α := .leftFold) :
     Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups) :=
-  let out := s.conv t dims stride padLow padHigh inputDilation dilation batchGroups
-  let window := t.convWindow dims
-  let cells : Array (Array Nat) := Array.ofFn fun i : Fin (Shape.size window) =>
-    Array.ofFn fun q : Fin (r + 1) => Shape.Coord.index (Shape.Coord.unlinearize i) q.val
-  let kernelOffsets : Array Nat := Array.ofFn fun i : Fin (Shape.size window) =>
-    (List.ofFn fun q : Fin (r + 1) =>
-      (cells.getD i #[]).getD q 0 * t.stride (dims.kernel q.succ)).sum
-  let extents : Array Nat := Array.ofFn fun p : Fin (r + 2) => s.extent (dims.input p)
-  let strides : Array Nat := Array.ofFn fun p : Fin (r + 2) => s.stride (dims.input p)
-  let strideV := Array.ofFn stride
-  let padLowV := Array.ofFn padLow
-  let inputDilationV := Array.ofFn inputDilation
-  let dilationV := Array.ofFn dilation
-  let strideAt : Fin r → Nat := fun j => strideV.getD j 0
-  let padLowAt : Fin r → Nat := fun j => padLowV.getD j 0
-  let inputDilationAt : Fin r → Nat := fun j => inputDilationV.getD j 0
-  let dilationAt : Fin r → Nat := fun j => dilationV.getD j 0
-  let extentAt : Fin (r + 2) → Nat := fun p => extents.getD p 0
-  let strideOf : Fin (r + 2) → Nat := fun p => strides.getD p 0
-  let featureStride := t.stride (dims.kernel ⟨0, by omega⟩)
-  Rep.ofFn (s := out) fun o =>
-    let ov : Array Nat := Array.ofFn fun p : Fin (r + 2) =>
-      Shape.Coord.index o (dims.input p).val
-    let oi : Fin (r + 2) → Nat := fun p => ov.getD p 0
-    let feature := Shape.Coord.index o (dims.input ⟨1, by omega⟩).val
-    (List.finRange (Shape.size window)).foldl
-      (fun acc (i : Fin (Shape.size window)) =>
-        let kv := cells.getD i #[]
-        let ki : Fin (r + 1) → Nat := fun q => kv.getD q 0
-        let aligned := convAlignedAt strideAt padLowAt inputDilationAt dilationAt oi ki
-        let index := convIndexAt dims strideAt padLowAt inputDilationAt dilationAt groups
-          batchGroups oi ki
-        let xv := if ∀ p, aligned p = true ∧ index p < extentAt p then
-            let n := (List.ofFn fun p => index p * strideOf p).sum
-            if h : n < Shape.size s then x.getFlat ⟨n, h⟩ else 0
-          else 0
-        let n := feature * featureStride + kernelOffsets.getD i 0
-        acc + xv * (if h : n < Shape.size t then w.getFlat ⟨n, h⟩ else 0))
-      0
+  match schedule with
+  | .reproducible fma =>
+      convWith x w dims stride padLow padHigh inputDilation dilation groups batchGroups
+        (ConvSchedule.reproducible fma).entry
+  | .leftFold =>
+    let out := s.conv t dims stride padLow padHigh inputDilation dilation batchGroups
+    let window := t.convWindow dims
+    let cells : Array (Array Nat) := Array.ofFn fun i : Fin (Shape.size window) =>
+      Array.ofFn fun q : Fin (r + 1) => Shape.Coord.index (Shape.Coord.unlinearize i) q.val
+    let kernelOffsets : Array Nat := Array.ofFn fun i : Fin (Shape.size window) =>
+      (List.ofFn fun q : Fin (r + 1) =>
+        (cells.getD i #[]).getD q 0 * t.stride (dims.kernel q.succ)).sum
+    let extents : Array Nat := Array.ofFn fun p : Fin (r + 2) => s.extent (dims.input p)
+    let strides : Array Nat := Array.ofFn fun p : Fin (r + 2) => s.stride (dims.input p)
+    let strideV := Array.ofFn stride
+    let padLowV := Array.ofFn padLow
+    let inputDilationV := Array.ofFn inputDilation
+    let dilationV := Array.ofFn dilation
+    let strideAt : Fin r → Nat := fun j => strideV.getD j 0
+    let padLowAt : Fin r → Nat := fun j => padLowV.getD j 0
+    let inputDilationAt : Fin r → Nat := fun j => inputDilationV.getD j 0
+    let dilationAt : Fin r → Nat := fun j => dilationV.getD j 0
+    let extentAt : Fin (r + 2) → Nat := fun p => extents.getD p 0
+    let strideOf : Fin (r + 2) → Nat := fun p => strides.getD p 0
+    let featureStride := t.stride (dims.kernel ⟨0, by omega⟩)
+    Tensor.ofCoordFn (s := out) fun o =>
+      let ov : Array Nat := Array.ofFn fun p : Fin (r + 2) =>
+        Shape.Coord.index o (dims.input p).val
+      let oi : Fin (r + 2) → Nat := fun p => ov.getD p 0
+      let feature := Shape.Coord.index o (dims.input ⟨1, by omega⟩).val
+      (List.finRange (Shape.size window)).foldl
+        (fun acc (i : Fin (Shape.size window)) =>
+          let kv := cells.getD i #[]
+          let ki : Fin (r + 1) → Nat := fun q => kv.getD q 0
+          let aligned := isConvAlignedAt strideAt padLowAt inputDilationAt dilationAt oi ki
+          let index := convIndexAt dims strideAt padLowAt inputDilationAt dilationAt groups
+            batchGroups oi ki
+          let xv := if ∀ p, aligned p = true ∧ index p < extentAt p then
+              let n := (List.ofFn fun p => index p * strideOf p).sum
+              if h : n < Shape.size s then x.getFlat ⟨n, h⟩ else 0
+            else 0
+          let n := feature * featureStride + kernelOffsets.getD i 0
+          acc + xv * (if h : n < Shape.size t then w.getFlat ⟨n, h⟩ else 0))
+        0
 
 /-- The row-major index of `Shape.Coord.ofPositions e f` adds each index times the stride of its
 axis. -/
@@ -2018,7 +2394,7 @@ private theorem convInput_eq_getFlat [Zero α] (x : Tensor α s) (dims : Shape.C
     (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord)
     (k : (t.convWindow dims).Coord) :
     convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups o k =
-      if ∀ p, convAlignedAt stride padLow inputDilation dilation
+      if ∀ p, isConvAlignedAt stride padLow inputDilation dilation
             (fun p => Shape.Coord.index o (dims.input p).val) (fun q => Shape.Coord.index k q.val)
             p = true ∧
           convIndexAt dims stride padLow inputDilation dilation groups batchGroups
@@ -2031,18 +2407,18 @@ private theorem convInput_eq_getFlat [Zero α] (x : Tensor α s) (dims : Shape.C
           x.getFlat ⟨_, h⟩
         else 0
       else 0 := by
-  have hA : ∀ p, convAlignedAt stride padLow inputDilation dilation
+  have hA : ∀ p, isConvAlignedAt stride padLow inputDilation dilation
       (fun p => Shape.Coord.index o (dims.input p).val) (fun q => Shape.Coord.index k q.val) p =
-        dims.inputAligned stride padLow padHigh inputDilation dilation batchGroups o k p := by
+        dims.isInputAligned stride padLow padHigh inputDilation dilation batchGroups o k p := by
     rintro ⟨_ | _ | j, hp⟩ <;> rfl
   have hI : ∀ p, convIndexAt dims stride padLow inputDilation dilation groups batchGroups
       (fun p => Shape.Coord.index o (dims.input p).val) (fun q => Shape.Coord.index k q.val) p =
         dims.inputIndex stride padLow padHigh inputDilation dilation groups batchGroups o k p := by
     rintro ⟨_ | _ | j, hp⟩ <;> rfl
   simp only [hA, hI]
-  unfold convInput
+  unfold convInput convSource
   split_ifs with hc hn
-  · change Rep.getFlat x (Shape.Coord.linearize _) = _
+  · change Tensor.getFlat x (Shape.Coord.linearize _) = _
     exact congrArg x.getFlat (Fin.ext (linearize_ofPositions_val dims.input _))
   · exact absurd ((linearize_ofPositions_val dims.input
       (fun p => ⟨_, (hc p).2⟩)) ▸ (Shape.Coord.linearize _).isLt) hn
@@ -2064,62 +2440,74 @@ private theorem get_kernelCoord [Zero α] (w : Tensor α t) (dims : Shape.ConvDi
     rw [Shape.ConvDims.kernelCoord, linearize_ofPositions_val, List.ofFn_succ, List.sum_cons]
     rfl
   split_ifs with h
-  · change Rep.getFlat w (Shape.Coord.linearize _) = _
+  · change Tensor.getFlat w (Shape.Coord.linearize _) = _
     exact congrArg w.getFlat (Fin.ext hval)
   · exact absurd (hval ▸ (Shape.Coord.linearize _).isLt) h
 
 /-- `conv` runs as `convFast`. -/
-@[csimp] theorem convFast_eq : @conv = @convFast := by
+@[csimp] theorem conv_eq_convFast : @conv = @convFast := by
   funext α _ s t _ _ _ x w r dims stride padLow padHigh inputDilation dilation groups batchGroups
-  apply Rep.ext
-  intro o
-  rw [conv_apply]
-  simp only [convFast, Rep.get_ofFn, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn,
-    Fin.is_lt, ↓reduceDIte, Option.getD_some, Fin.eta]
-  congr 1
-  funext acc i
-  rw [convInput_eq_getFlat, get_kernelCoord]
-  rfl
+    valid schedule
+  cases schedule with
+  | reproducible fma => rfl
+  | leftFold =>
+    apply Tensor.ext
+    intro o
+    rw [conv_apply]
+    simp only [convFast, Tensor.get_ofCoordFn, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn,
+      Fin.is_lt, ↓reduceDIte, Option.getD_some, Fin.eta]
+    congr 1
+    funext acc i
+    rw [convInput_eq_getFlat, get_kernelCoord]
+    rfl
 
 /-- The entry of `x` at the row-major offset of `index` for the strides `strides` of the axes by
 position, or zero when an index is not below its extent in `extents`. -/
-def getOrZeroAt [Zero α] (x : Tensor α s) {n : Nat} (extents strides : Fin n → Nat)
+def getFlatOrZero [Zero α] (x : Tensor α s) {n : Nat} (extents strides : Fin n → Nat)
     (index : Fin n → Nat) : α :=
   if ∀ p, index p < extents p then
     if h : (List.ofFn fun p => index p * strides p).sum < Shape.size s then x.getFlat ⟨_, h⟩
     else 0
   else 0
 
-/-- `getOrZero x e` is `getOrZeroAt` at the extents and strides of the axes `e p`. -/
-theorem getOrZero_eq_getOrZeroAt [Zero α] (x : Tensor α s) {n : Nat} (e : Fin n ≃ Fin s.rank)
+/-- `getPositionsOrZero x e` is `getFlatOrZero` at the extents and strides of the axes `e p`. -/
+theorem getPositionsOrZero_eq_getFlatOrZero [Zero α] (x : Tensor α s) {n : Nat}
+    (e : Fin n ≃ Fin s.rank)
     (index : Fin n → Nat) :
-    getOrZero x e index =
-      getOrZeroAt x (fun p => s.extent (e p)) (fun p => s.stride (e p)) index := by
-  unfold getOrZero getOrZeroAt
+    getPositionsOrZero x e index =
+      getFlatOrZero x (fun p => s.extent (e p)) (fun p => s.stride (e p)) index := by
+  unfold getPositionsOrZero Shape.Coord.ofIndices? getFlatOrZero
   split_ifs with hc hn
-  · change Rep.getFlat x (Shape.Coord.linearize _) = _
+  · change Tensor.getFlat x (Shape.Coord.linearize _) = _
     exact congrArg x.getFlat (Fin.ext (linearize_ofPositions_val e _))
   · exact absurd ((linearize_ofPositions_val e (fun p => ⟨_, hc p⟩)) ▸
       (Shape.Coord.linearize _).isLt) hn
   · rfl
 
-/-- `Shape.ConvDims.backwardInputAligned`, read from the indices `ci` of an input entry and `ki` of
-a window cell by position. -/
-def convBackwardInputAlignedAt (stride padLow dilation : Fin r → Nat) (ci : Fin (r + 2) → Nat)
+/-- `Shape.ConvDims.isBackwardInputAligned`, read from the indices `ci` of an input entry and `ki`
+of a window cell by position, for `inner` input features of the kernel, `outPerGroup` output
+features in a group, `outPerBatchGroup` output features in a batch group and `batchPerGroup` batch
+entries in one. -/
+def isConvBackwardInputAlignedAt (stride padLow inputDilation dilation : Fin r → Nat)
+    (inner outPerGroup outPerBatchGroup batchPerGroup : Nat) (ci : Fin (r + 2) → Nat)
     (ki : Fin (r + 1) → Nat) : Bool :=
-  decide (∀ j : Fin r, stride j ≠ 0 ∧ ki j.succ * dilation j ≤ ci j.succ.succ + padLow j ∧
-    (ci j.succ.succ + padLow j - ki j.succ * dilation j) % stride j = 0)
+  decide ((ci ⟨1, by omega⟩ / inner * outPerGroup + ki ⟨0, by omega⟩) / outPerBatchGroup =
+      ci ⟨0, by omega⟩ / batchPerGroup ∧
+    ∀ j : Fin r, stride j ≠ 0 ∧ (inputDilation j ≠ 0 ∨ ci j.succ.succ = 0) ∧
+      ki j.succ * dilation j ≤ ci j.succ.succ * inputDilation j + padLow j ∧
+      (ci j.succ.succ * inputDilation j + padLow j - ki j.succ * dilation j) % stride j = 0)
 
 /-- `Shape.ConvDims.backwardInputOutputIndex`, read from the indices `ci` of an input entry and `ki`
-of a window cell by position, for `inner` input features of the kernel and `outPerGroup` output
-features in a group. -/
-def convBackwardInputOutputIndexAt (stride padLow dilation : Fin r → Nat) (inner outPerGroup : Nat)
-    (ci : Fin (r + 2) → Nat) (ki : Fin (r + 1) → Nat) : Fin (r + 2) → Nat
-  | ⟨0, _⟩ => ci ⟨0, by omega⟩
+of a window cell by position, for `inner` input features of the kernel, `outPerGroup` output
+features in a group and `batchPerGroup` batch entries in a batch group. -/
+def convBackwardInputOutputIndexAt (stride padLow inputDilation dilation : Fin r → Nat)
+    (inner outPerGroup batchPerGroup : Nat) (ci : Fin (r + 2) → Nat) (ki : Fin (r + 1) → Nat) :
+    Fin (r + 2) → Nat
+  | ⟨0, _⟩ => ci ⟨0, by omega⟩ % batchPerGroup
   | ⟨1, _⟩ => ci ⟨1, by omega⟩ / inner * outPerGroup + ki ⟨0, by omega⟩
   | ⟨j + 2, h⟩ =>
-      (ci ⟨j + 2, h⟩ + padLow ⟨j, by omega⟩ - ki ⟨j + 1, by omega⟩ * dilation ⟨j, by omega⟩) /
-        stride ⟨j, by omega⟩
+      (ci ⟨j + 2, h⟩ * inputDilation ⟨j, by omega⟩ + padLow ⟨j, by omega⟩ -
+        ki ⟨j + 1, by omega⟩ * dilation ⟨j, by omega⟩) / stride ⟨j, by omega⟩
 
 /-- `Shape.ConvDims.backwardInputKernelIndex`, read from the indices `ci` of an input entry and `ki`
 of a window cell by position, for `inner` input features of the kernel and `outPerGroup` output
@@ -2133,24 +2521,32 @@ def convBackwardInputKernelIndexAt (inner outPerGroup : Nat) (ci : Fin (r + 2) �
 /-- `convBackwardInput` with the cotangent and window shapes, the axis tables and the indices of
 every window cell computed once, each step reading the cotangent and the kernel at their row-major
 offsets. -/
+-- The definition reads no validity proof; it takes one to have the signature of
+-- `convBackwardInput` (`convBackwardInput_eq_convBackwardInputFast`).
+@[nolint unusedArguments]
 def convBackwardInputFast [Add α] [Mul α] [Zero α] (w : Tensor α t) {r : Nat}
-    (dims : Shape.ConvDims s t r) (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat)
-    (dy : Tensor α (s.conv t dims stride padLow padHigh (fun _ => 1) dilation 1)) : Tensor α s :=
-  let out := s.conv t dims stride padLow padHigh (fun _ => 1) dilation 1
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat)
+    (_valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (dy : Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)) :
+    Tensor α s :=
+  let out := s.conv t dims stride padLow padHigh inputDilation dilation batchGroups
   let window := t.convBackwardInputWindow dims groups
   let cells : Array (Array Nat) := Array.ofFn fun i : Fin (Shape.size window) =>
     Array.ofFn fun q : Fin (r + 1) => Shape.Coord.index (Shape.Coord.unlinearize i) q.val
   let outExtents : Array Nat := Array.ofFn fun p : Fin (r + 2) =>
-    out.extent (dims.output stride padLow padHigh (fun _ => 1) dilation 1 p)
+    out.extent (dims.output stride padLow padHigh inputDilation dilation batchGroups p)
   let outStrides : Array Nat := Array.ofFn fun p : Fin (r + 2) =>
-    out.stride (dims.output stride padLow padHigh (fun _ => 1) dilation 1 p)
+    out.stride (dims.output stride padLow padHigh inputDilation dilation batchGroups p)
   let kernelExtents : Array Nat := Array.ofFn fun p : Fin (r + 2) => t.extent (dims.kernel p)
   let kernelStrides : Array Nat := Array.ofFn fun p : Fin (r + 2) => t.stride (dims.kernel p)
   let strideV := Array.ofFn stride
   let padLowV := Array.ofFn padLow
+  let inputDilationV := Array.ofFn inputDilation
   let dilationV := Array.ofFn dilation
   let strideAt : Fin r → Nat := fun j => strideV.getD j 0
   let padLowAt : Fin r → Nat := fun j => padLowV.getD j 0
+  let inputDilationAt : Fin r → Nat := fun j => inputDilationV.getD j 0
   let dilationAt : Fin r → Nat := fun j => dilationV.getD j 0
   let outExtentAt : Fin (r + 2) → Nat := fun p => outExtents.getD p 0
   let outStrideAt : Fin (r + 2) → Nat := fun p => outStrides.getD p 0
@@ -2158,7 +2554,9 @@ def convBackwardInputFast [Add α] [Mul α] [Zero α] (w : Tensor α t) {r : Nat
   let kernelStrideAt : Fin (r + 2) → Nat := fun p => kernelStrides.getD p 0
   let inner := t.extent (dims.kernel ⟨1, by omega⟩)
   let outPerGroup := t.extent (dims.kernel ⟨0, by omega⟩) / groups
-  Rep.ofFn fun c =>
+  let outPerBatchGroup := t.extent (dims.kernel ⟨0, by omega⟩) / batchGroups
+  let batchPerGroup := s.extent (dims.input ⟨0, by omega⟩) / batchGroups
+  Tensor.ofCoordFn fun c =>
     let cv : Array Nat := Array.ofFn fun p : Fin (r + 2) =>
       Shape.Coord.index c (dims.input p).val
     let ci : Fin (r + 2) → Nat := fun p => cv.getD p 0
@@ -2166,33 +2564,39 @@ def convBackwardInputFast [Add α] [Mul α] [Zero α] (w : Tensor α t) {r : Nat
       (fun acc (i : Fin (Shape.size window)) =>
         let kv := cells.getD i #[]
         let ki : Fin (r + 1) → Nat := fun q => kv.getD q 0
-        if convBackwardInputAlignedAt strideAt padLowAt dilationAt ci ki then
-          acc + getOrZeroAt dy outExtentAt outStrideAt
-              (convBackwardInputOutputIndexAt strideAt padLowAt dilationAt inner outPerGroup ci
-                ki) *
-            getOrZeroAt w kernelExtentAt kernelStrideAt
+        if isConvBackwardInputAlignedAt strideAt padLowAt inputDilationAt dilationAt inner
+            outPerGroup outPerBatchGroup batchPerGroup ci ki then
+          acc + getFlatOrZero dy outExtentAt outStrideAt
+              (convBackwardInputOutputIndexAt strideAt padLowAt inputDilationAt dilationAt inner
+                outPerGroup batchPerGroup ci ki) *
+            getFlatOrZero w kernelExtentAt kernelStrideAt
               (convBackwardInputKernelIndexAt inner outPerGroup ci ki)
         else acc + 0)
       0
 
-/-- `convBackwardInputAlignedAt` at the indices of `c` and `k` is `backwardInputAligned`. -/
+/-- `isConvBackwardInputAlignedAt` at the indices of `c` and `k` is `isBackwardInputAligned`. -/
 private theorem convBackwardInputAlignedAt_eq (dims : Shape.ConvDims s t r)
-    (stride padLow dilation : Fin r → Nat) (groups : Nat) (c : s.Coord)
+    (stride padLow inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) (c : s.Coord)
     (k : (t.convBackwardInputWindow dims groups).Coord) :
-    convBackwardInputAlignedAt stride padLow dilation
+    isConvBackwardInputAlignedAt stride padLow inputDilation dilation
+        (t.extent (dims.kernel ⟨1, by omega⟩)) (t.extent (dims.kernel ⟨0, by omega⟩) / groups)
+        (t.extent (dims.kernel ⟨0, by omega⟩) / batchGroups)
+        (s.extent (dims.input ⟨0, by omega⟩) / batchGroups)
         (fun p => Shape.Coord.index c (dims.input p).val) (fun q => Shape.Coord.index k q.val) =
-      dims.backwardInputAligned stride padLow dilation groups c k :=
+      dims.isBackwardInputAligned stride padLow inputDilation dilation groups batchGroups c k :=
   rfl
 
 /-- `convBackwardInputOutputIndexAt` at the indices of `c` and `k` is
 `backwardInputOutputIndex`. -/
 private theorem convBackwardInputOutputIndexAt_eq (dims : Shape.ConvDims s t r)
-    (stride padLow dilation : Fin r → Nat) (groups : Nat) (c : s.Coord)
+    (stride padLow inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) (c : s.Coord)
     (k : (t.convBackwardInputWindow dims groups).Coord) :
-    convBackwardInputOutputIndexAt stride padLow dilation (t.extent (dims.kernel ⟨1, by omega⟩))
-        (t.extent (dims.kernel ⟨0, by omega⟩) / groups)
+    convBackwardInputOutputIndexAt stride padLow inputDilation dilation
+        (t.extent (dims.kernel ⟨1, by omega⟩)) (t.extent (dims.kernel ⟨0, by omega⟩) / groups)
+        (s.extent (dims.input ⟨0, by omega⟩) / batchGroups)
         (fun p => Shape.Coord.index c (dims.input p).val) (fun q => Shape.Coord.index k q.val) =
-      dims.backwardInputOutputIndex stride padLow dilation groups c k := by
+      dims.backwardInputOutputIndex stride padLow inputDilation dilation groups batchGroups c
+        k := by
   funext p
   rcases p with ⟨_ | _ | j, hp⟩ <;> rfl
 
@@ -2208,34 +2612,41 @@ private theorem convBackwardInputKernelIndexAt_eq (dims : Shape.ConvDims s t r) 
   rcases p with ⟨_ | _ | j, hp⟩ <;> rfl
 
 /-- `convBackwardInput` runs as `convBackwardInputFast`. -/
-@[csimp] theorem convBackwardInputFast_eq : @convBackwardInput = @convBackwardInputFast := by
-  funext α _ s t _ _ _ w r dims stride padLow padHigh dilation groups dy
-  apply Rep.ext
+@[csimp] theorem convBackwardInput_eq_convBackwardInputFast :
+    @convBackwardInput = @convBackwardInputFast := by
+  funext α _ s t _ _ _ w r dims stride padLow padHigh inputDilation dilation groups batchGroups
+    valid dy
+  apply Tensor.ext
   intro c
   rw [convBackwardInput_apply]
-  simp only [convBackwardInputFast, Rep.get_ofFn, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn,
+  simp only [convBackwardInputFast, Tensor.get_ofCoordFn, Array.getD_eq_getD_getElem?,
+      Array.getElem?_ofFn,
     Fin.is_lt, ↓reduceDIte, Option.getD_some, Fin.eta]
   congr 1
   funext acc i
-  rw [getOrZero_eq_getOrZeroAt, getOrZero_eq_getOrZeroAt, ← convBackwardInputAlignedAt_eq,
+  rw [getPositionsOrZero_eq_getFlatOrZero, getPositionsOrZero_eq_getFlatOrZero, ←
+      convBackwardInputAlignedAt_eq,
     ← convBackwardInputOutputIndexAt_eq, ← convBackwardInputKernelIndexAt_eq]
 
-/-- `Shape.ConvDims.backwardWeightAbovePadLow`, read from the indices `wi` of a kernel entry and
-`oi` of a window cell by position. -/
-def convBackwardWeightAbovePadLowAt (stride padLow dilation : Fin r → Nat)
+/-- `Shape.ConvDims.backwardWeightAligned`, read from the indices `wi` of a kernel entry and `oi`
+of a window cell by position. -/
+def convBackwardWeightAlignedAt (stride padLow inputDilation dilation : Fin r → Nat)
     (wi : Fin (r + 2) → Nat) (oi : Fin (r + 1) → Nat) : Bool :=
-  decide (∀ j : Fin r, padLow j ≤ oi j.succ * stride j + wi j.succ.succ * dilation j)
+  decide (∀ j : Fin r, padLow j ≤ oi j.succ * stride j + wi j.succ.succ * dilation j ∧
+    (oi j.succ * stride j + wi j.succ.succ * dilation j - padLow j) % inputDilation j = 0)
 
 /-- `Shape.ConvDims.backwardWeightInputIndex`, read from the indices `wi` of a kernel entry and `oi`
-of a window cell by position, for `outPerGroup` output features in a group and `inner` input
-features of the kernel. -/
-def convBackwardWeightInputIndexAt (stride padLow dilation : Fin r → Nat) (outPerGroup inner : Nat)
-    (wi : Fin (r + 2) → Nat) (oi : Fin (r + 1) → Nat) : Fin (r + 2) → Nat
-  | ⟨0, _⟩ => oi ⟨0, by omega⟩
+of a window cell by position, for `outPerGroup` output features in a group, `inner` input features
+of the kernel, `outPerBatchGroup` output features in a batch group and `batchPerGroup` batch
+entries in one. -/
+def convBackwardWeightInputIndexAt (stride padLow inputDilation dilation : Fin r → Nat)
+    (outPerGroup inner outPerBatchGroup batchPerGroup : Nat) (wi : Fin (r + 2) → Nat)
+    (oi : Fin (r + 1) → Nat) : Fin (r + 2) → Nat
+  | ⟨0, _⟩ => wi ⟨0, by omega⟩ / outPerBatchGroup * batchPerGroup + oi ⟨0, by omega⟩
   | ⟨1, _⟩ => wi ⟨0, by omega⟩ / outPerGroup * inner + wi ⟨1, by omega⟩
   | ⟨j + 2, h⟩ =>
-      oi ⟨j + 1, by omega⟩ * stride ⟨j, by omega⟩ + wi ⟨j + 2, h⟩ * dilation ⟨j, by omega⟩ -
-        padLow ⟨j, by omega⟩
+      (oi ⟨j + 1, by omega⟩ * stride ⟨j, by omega⟩ + wi ⟨j + 2, h⟩ * dilation ⟨j, by omega⟩ -
+        padLow ⟨j, by omega⟩) / inputDilation ⟨j, by omega⟩
 
 /-- `Shape.ConvDims.backwardWeightOutputIndex`, read from the indices `wi` of a kernel entry and
 `oi` of a window cell by position. -/
@@ -2248,24 +2659,33 @@ def convBackwardWeightOutputIndexAt (wi : Fin (r + 2) → Nat) (oi : Fin (r + 1)
 /-- `convBackwardWeight` with the cotangent and window shapes, the axis tables and the indices of
 every window cell computed once, each step reading the input and the cotangent at their row-major
 offsets. -/
+-- The definition reads no validity proof; it takes one to have the signature of
+-- `convBackwardWeight` (`convBackwardWeight_eq_convBackwardWeightFast`).
+@[nolint unusedArguments]
 def convBackwardWeightFast [Add α] [Mul α] [Zero α] (x : Tensor α s) {r : Nat}
-    (dims : Shape.ConvDims s t r) (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat)
-    (dy : Tensor α (s.conv t dims stride padLow padHigh (fun _ => 1) dilation 1)) : Tensor α t :=
-  let out := s.conv t dims stride padLow padHigh (fun _ => 1) dilation 1
-  let window := s.convBackwardWeightWindow t dims stride padLow padHigh dilation
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat)
+    (_valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (dy : Tensor α (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)) :
+    Tensor α t :=
+  let out := s.conv t dims stride padLow padHigh inputDilation dilation batchGroups
+  let window :=
+    s.convBackwardWeightWindow t dims stride padLow padHigh inputDilation dilation batchGroups
   let cells : Array (Array Nat) := Array.ofFn fun i : Fin (Shape.size window) =>
     Array.ofFn fun q : Fin (r + 1) => Shape.Coord.index (Shape.Coord.unlinearize i) q.val
   let outExtents : Array Nat := Array.ofFn fun p : Fin (r + 2) =>
-    out.extent (dims.output stride padLow padHigh (fun _ => 1) dilation 1 p)
+    out.extent (dims.output stride padLow padHigh inputDilation dilation batchGroups p)
   let outStrides : Array Nat := Array.ofFn fun p : Fin (r + 2) =>
-    out.stride (dims.output stride padLow padHigh (fun _ => 1) dilation 1 p)
+    out.stride (dims.output stride padLow padHigh inputDilation dilation batchGroups p)
   let inputExtents : Array Nat := Array.ofFn fun p : Fin (r + 2) => s.extent (dims.input p)
   let inputStrides : Array Nat := Array.ofFn fun p : Fin (r + 2) => s.stride (dims.input p)
   let strideV := Array.ofFn stride
   let padLowV := Array.ofFn padLow
+  let inputDilationV := Array.ofFn inputDilation
   let dilationV := Array.ofFn dilation
   let strideAt : Fin r → Nat := fun j => strideV.getD j 0
   let padLowAt : Fin r → Nat := fun j => padLowV.getD j 0
+  let inputDilationAt : Fin r → Nat := fun j => inputDilationV.getD j 0
   let dilationAt : Fin r → Nat := fun j => dilationV.getD j 0
   let outExtentAt : Fin (r + 2) → Nat := fun p => outExtents.getD p 0
   let outStrideAt : Fin (r + 2) → Nat := fun p => outStrides.getD p 0
@@ -2273,7 +2693,9 @@ def convBackwardWeightFast [Add α] [Mul α] [Zero α] (x : Tensor α s) {r : Na
   let inputStrideAt : Fin (r + 2) → Nat := fun p => inputStrides.getD p 0
   let outPerGroup := t.extent (dims.kernel ⟨0, by omega⟩) / groups
   let inner := t.extent (dims.kernel ⟨1, by omega⟩)
-  Rep.ofFn fun w =>
+  let outPerBatchGroup := t.extent (dims.kernel ⟨0, by omega⟩) / batchGroups
+  let batchPerGroup := s.extent (dims.input ⟨0, by omega⟩) / batchGroups
+  Tensor.ofCoordFn fun w =>
     let wv : Array Nat := Array.ofFn fun p : Fin (r + 2) =>
       Shape.Coord.index w (dims.kernel p).val
     let wi : Fin (r + 2) → Nat := fun p => wv.getD p 0
@@ -2282,58 +2704,69 @@ def convBackwardWeightFast [Add α] [Mul α] [Zero α] (x : Tensor α s) {r : Na
         let ov := cells.getD i #[]
         let oi : Fin (r + 1) → Nat := fun q => ov.getD q 0
         acc +
-          (if convBackwardWeightAbovePadLowAt strideAt padLowAt dilationAt wi oi then
-            getOrZeroAt x inputExtentAt inputStrideAt
-              (convBackwardWeightInputIndexAt strideAt padLowAt dilationAt outPerGroup inner wi
-                oi)
+          (if convBackwardWeightAlignedAt strideAt padLowAt inputDilationAt dilationAt wi oi then
+            getFlatOrZero x inputExtentAt inputStrideAt
+              (convBackwardWeightInputIndexAt strideAt padLowAt inputDilationAt dilationAt
+                outPerGroup inner outPerBatchGroup batchPerGroup wi oi)
           else 0) *
-            getOrZeroAt dy outExtentAt outStrideAt (convBackwardWeightOutputIndexAt wi oi))
+            getFlatOrZero dy outExtentAt outStrideAt (convBackwardWeightOutputIndexAt wi oi))
       0
 
-/-- `convBackwardWeightAbovePadLowAt` at the indices of `w` and `o` is
-`backwardWeightAbovePadLow`. -/
-private theorem convBackwardWeightAbovePadLowAt_eq (dims : Shape.ConvDims s t r)
-    (stride padLow padHigh dilation : Fin r → Nat) (w : t.Coord)
-    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh dilation).Coord) :
-    convBackwardWeightAbovePadLowAt stride padLow dilation
+/-- `convBackwardWeightAlignedAt` at the indices of `w` and `o` is `backwardWeightAligned`. -/
+private theorem convBackwardWeightAlignedAt_eq (dims : Shape.ConvDims s t r)
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (batchGroups : Nat) (w : t.Coord)
+    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh inputDilation dilation
+      batchGroups).Coord) :
+    convBackwardWeightAlignedAt stride padLow inputDilation dilation
         (fun p => Shape.Coord.index w (dims.kernel p).val) (fun q => Shape.Coord.index o q.val) =
-      dims.backwardWeightAbovePadLow stride padLow padHigh dilation w o :=
+      dims.backwardWeightAligned stride padLow padHigh inputDilation dilation batchGroups w o :=
   rfl
 
 /-- `convBackwardWeightInputIndexAt` at the indices of `w` and `o` is
 `backwardWeightInputIndex`. -/
 private theorem convBackwardWeightInputIndexAt_eq (dims : Shape.ConvDims s t r)
-    (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat) (w : t.Coord)
-    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh dilation).Coord) :
-    convBackwardWeightInputIndexAt stride padLow dilation
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat)
+    (w : t.Coord)
+    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh inputDilation dilation
+      batchGroups).Coord) :
+    convBackwardWeightInputIndexAt stride padLow inputDilation dilation
         (t.extent (dims.kernel ⟨0, by omega⟩) / groups) (t.extent (dims.kernel ⟨1, by omega⟩))
+        (t.extent (dims.kernel ⟨0, by omega⟩) / batchGroups)
+        (s.extent (dims.input ⟨0, by omega⟩) / batchGroups)
         (fun p => Shape.Coord.index w (dims.kernel p).val) (fun q => Shape.Coord.index o q.val) =
-      dims.backwardWeightInputIndex stride padLow padHigh dilation groups w o := by
+      dims.backwardWeightInputIndex stride padLow padHigh inputDilation dilation groups batchGroups
+        w o := by
   funext p
   rcases p with ⟨_ | _ | j, hp⟩ <;> rfl
 
 /-- `convBackwardWeightOutputIndexAt` at the indices of `w` and `o` is
 `backwardWeightOutputIndex`. -/
 private theorem convBackwardWeightOutputIndexAt_eq (dims : Shape.ConvDims s t r)
-    (stride padLow padHigh dilation : Fin r → Nat) (w : t.Coord)
-    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh dilation).Coord) :
+    (stride padLow padHigh inputDilation dilation : Fin r → Nat) (batchGroups : Nat) (w : t.Coord)
+    (o : (s.convBackwardWeightWindow t dims stride padLow padHigh inputDilation dilation
+      batchGroups).Coord) :
     convBackwardWeightOutputIndexAt (fun p => Shape.Coord.index w (dims.kernel p).val)
         (fun q => Shape.Coord.index o q.val) =
-      dims.backwardWeightOutputIndex stride padLow padHigh dilation w o := by
+      dims.backwardWeightOutputIndex stride padLow padHigh inputDilation dilation batchGroups w
+        o := by
   funext p
   rcases p with ⟨_ | _ | j, hp⟩ <;> rfl
 
 /-- `convBackwardWeight` runs as `convBackwardWeightFast`. -/
-@[csimp] theorem convBackwardWeightFast_eq : @convBackwardWeight = @convBackwardWeightFast := by
-  funext α _ s t _ _ _ x r dims stride padLow padHigh dilation groups dy
-  apply Rep.ext
+@[csimp] theorem convBackwardWeight_eq_convBackwardWeightFast :
+    @convBackwardWeight = @convBackwardWeightFast := by
+  funext α _ s t _ _ _ x r dims stride padLow padHigh inputDilation dilation groups batchGroups
+    valid dy
+  apply Tensor.ext
   intro w
   rw [convBackwardWeight_apply]
-  simp only [convBackwardWeightFast, Rep.get_ofFn, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn,
+  simp only [convBackwardWeightFast, Tensor.get_ofCoordFn, Array.getD_eq_getD_getElem?,
+      Array.getElem?_ofFn,
     Fin.is_lt, ↓reduceDIte, Option.getD_some, Fin.eta]
   congr 1
   funext acc i
-  rw [getOrZero_eq_getOrZeroAt, getOrZero_eq_getOrZeroAt, ← convBackwardWeightAbovePadLowAt_eq,
+  rw [getPositionsOrZero_eq_getFlatOrZero, getPositionsOrZero_eq_getFlatOrZero, ←
+      convBackwardWeightAlignedAt_eq,
     ← convBackwardWeightInputIndexAt_eq, ← convBackwardWeightOutputIndexAt_eq]
 
 end ConvFast
@@ -2342,51 +2775,52 @@ end ConvFast
 
 section AdaptiveReads
 
-variable {dims : List (Fin s.rank)} {outputSize : List Nat}
+variable {outputSize : Fin s.rank → Nat}
 
-/-- `adaptiveInput` is the input entry at `adaptiveSource`, or zero outside the input. -/
-theorem adaptiveInput_def [Zero α] (x : Tensor α s) (o : (s.adaptivePool dims outputSize).Coord)
-    (k : (adaptiveBin o).Coord) :
-    adaptiveInput x o k =
-      match adaptiveSource o k with
+/-- `adaptivePoolInput` is the input entry at `adaptivePoolSource`, or zero outside the input. -/
+theorem adaptivePoolInput_def [Zero α] (x : Tensor α s) (o : (s.adaptivePool outputSize).Coord)
+    (k : (adaptivePoolBin o).Coord) :
+    adaptivePoolInput x o k =
+      match adaptivePoolSource o k with
       | none => 0
       | some c => x c :=
   rfl
 
-variable [Context α] (x : Tensor α s) (o : (s.adaptivePool dims outputSize).Coord)
+variable [Context α] (x : Tensor α s) (o : (s.adaptivePool outputSize).Coord)
 
-/-- An entry of an adaptive sum pool adds its bin to zero in row-major order. -/
+/-- In the left fold, an entry of an adaptive sum pool adds its bin to zero in row-major order. -/
 theorem adaptivePool_sum_apply :
-    adaptivePool .sum x dims outputSize o =
-      (List.finRange (Shape.size (adaptiveBin o))).foldl
-        (fun acc i => acc + adaptiveInput x o (Shape.Coord.unlinearize i)) 0 :=
-  Rep.get_ofFn _ o
+    (adaptivePool .sum x outputSize) o =
+      (List.finRange (Shape.size (adaptivePoolBin o))).foldl
+        (fun acc i => acc + adaptivePoolInput x o (Shape.Coord.unlinearize i)) 0 :=
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of an adaptive average pool divides the sum of its bin once by its number of cells. -/
+/-- In the left fold, an entry of an adaptive average pool divides the sum of its bin once by its
+number of cells. -/
 theorem adaptivePool_avg_apply (countIncludePad : Bool) :
-    adaptivePool (.avg countIncludePad) x dims outputSize o =
-      Context.divNat ((List.finRange (Shape.size (adaptiveBin o))).foldl
-          (fun acc i => acc + adaptiveInput x o (Shape.Coord.unlinearize i)) 0)
-        (Shape.size (adaptiveBin o)) :=
-  Rep.get_ofFn _ o
+    (adaptivePool (.avg countIncludePad) x outputSize) o =
+      Algebraic.divNat ((List.finRange (Shape.size (adaptivePoolBin o))).foldl
+          (fun acc i => acc + adaptivePoolInput x o (Shape.Coord.unlinearize i)) 0)
+        (Shape.size (adaptivePoolBin o)) :=
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of an adaptive maximum pool reads the input at the coordinate `adaptiveIndices`
-selects. -/
-theorem adaptivePool_max_apply :
-    adaptivePool .max x dims outputSize o =
-      match adaptiveIndices true x dims outputSize o with
+/-- An entry of an adaptive maximum pool reads the input at the coordinate `adaptivePoolIndices`
+selects, in every order. -/
+theorem adaptivePool_max_apply (order : ReduceOrder := .leftFold) :
+    adaptivePool .max x outputSize order o =
+      match adaptivePoolIndices true x outputSize o with
       | none => 0
       | some c => x c :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of an adaptive minimum pool reads the input at the coordinate `adaptiveIndices`
-selects. -/
-theorem adaptivePool_min_apply :
-    adaptivePool .min x dims outputSize o =
-      match adaptiveIndices false x dims outputSize o with
+/-- An entry of an adaptive minimum pool reads the input at the coordinate `adaptivePoolIndices`
+selects, in every order. -/
+theorem adaptivePool_min_apply (order : ReduceOrder := .leftFold) :
+    adaptivePool .min x outputSize order o =
+      match adaptivePoolIndices false x outputSize o with
       | none => 0
       | some c => x c :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
 end AdaptiveReads
 

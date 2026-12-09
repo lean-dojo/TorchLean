@@ -19,9 +19,9 @@ public import TorchLean.Tensor.Cumulative
 We prove that the stored backward of `Op.sort`, `Op.topk`, `Op.cummax` and `Op.cummin` is the
 adjoint of the derivative of the value output of the real forward, on the exact set where this
 holds, for `cummax` and `cummin` in every order that covers the length of the axis
-(`Tensor.cummaxIn_real`, `Tensor.cumminIn_real`). For each operator a `convention` certificate
-states the stored backward at every real input in closed form, so its routing at ties is on record.
-The index outputs are index ports and carry no gradient.
+(`Tensor.cummax_eq_leftFold_real`, `Tensor.cummin_eq_leftFold_real`). For each operator a
+`convention` certificate states the stored backward at every real input in closed form, so its
+routing at ties is on record. The index outputs are index ports and carry no gradient.
 
 Each value output reads its input along its own index output (`sort_fst_apply`, `topk_fst`,
 `cummax_fst_apply`). Where the comparisons that pick those indices are strict, they persist near
@@ -81,12 +81,12 @@ variable {s : Shape}
 
 /-! ## Locally constant reads -/
 
-/-- A map of real tensors that agrees near `x` with the coordinate pullback `Rep.pull σ` has
-derivative `Rep.pullCLM σ` at `x` and pullback `Rep.sumFibers σ`. -/
+/-- A map of real tensors that agrees near `x` with the coordinate pullback `Tensor.pull σ` has
+derivative `Tensor.pullCLM σ` at `x` and pullback `Tensor.sumFibers σ`. -/
 theorem hasPullbackAt_of_eventuallyEq_pull {t : Shape} {f : Tensor ℝ s → Tensor ℝ t}
-    {x : Tensor ℝ s} (σ : t.Coord → s.Coord) (hf : f =ᶠ[𝓝 x] Rep.pull σ) :
-    HasPullbackAt f (Rep.pullCLM σ) (Rep.sumFibers σ) x :=
-  HasPullbackAt.of_eventuallyEq_clm _ _ (Rep.inner_pull_sumFibers σ) hf
+    {x : Tensor ℝ s} (σ : t.Coord → s.Coord) (hf : f =ᶠ[𝓝 x] Tensor.pull σ) :
+    HasPullbackAt f (Tensor.pullCLM σ) (Tensor.sumFibers σ) x :=
+  HasPullbackAt.of_eventuallyEq_clm _ _ (Tensor.inner_pull_sumFibers σ) hf
 
 /-- The inputs `y` such that `x a < x b` implies `y a < y b` for all coordinates `a` and `b` form a
 neighbourhood of `x`. -/
@@ -174,9 +174,9 @@ theorem sort_snd_eq_of_lt_iff (x y : Tensor ℝ s) (dim : Fin s.rank) (descendin
       y (Shape.Coord.update c dim i) < y (Shape.Coord.update c dim j) ↔
         x (Shape.Coord.update c dim i) < x (Shape.Coord.update c dim j)) :
     (sort y dim descending).2 = (sort x dim descending).2 :=
-  Rep.ext fun c => by
+  Tensor.ext fun c => by
     rw [sort_snd_apply, sort_snd_apply]
-    simp only [beq_self_eq_true, gt_iff_lt, h]
+    simp only [sortLE, beq_self_eq_true, gt_iff_lt, h]
 
 /-- Along the fiber through `c`, distinct indices have distinct `sort` indices. -/
 theorem sort_snd_update_injective {α : Type} [Storage α] [BEq α] [LT α]
@@ -206,9 +206,9 @@ theorem eventually_update_lt_iff (x : Tensor ℝ s) (dim : Fin s.rank)
 `sort`, the map `c ↦ update c dim ((sort x dim descending).2 c)`. -/
 theorem sortBackward_eq_sumFibers (x g : Tensor ℝ s) (dim : Fin s.rank) (descending : Bool) :
     sortBackward x g dim descending =
-      Rep.sumFibers (fun c => Shape.Coord.update c dim ((sort x dim descending).2 c)) g := by
-  refine Rep.ext fun c => ?_
-  rw [sortBackward_apply, Rep.sumFibers, Rep.get_ofFn, sum_ite_update_eq]
+      Tensor.sumFibers (fun c => Shape.Coord.update c dim ((sort x dim descending).2 c)) g := by
+  refine Tensor.ext fun c => ?_
+  rw [sortBackward_apply, Tensor.sumFibers, Tensor.get_ofCoordFn, sum_ite_update_eq]
   exact foldl_finRange_ite_eq_sum _ _ fun i j hi hj =>
     sort_snd_update_injective x dim descending c (hi.trans hj.symm)
 
@@ -219,13 +219,13 @@ theorem hasPullbackAt_sort (x : Tensor ℝ s) (dim : Fin s.rank) (descending : B
     (hx : ∀ (c : s.Coord) (i j : Fin (s.extent dim)), i ≠ j →
       x (Shape.Coord.update c dim i) ≠ x (Shape.Coord.update c dim j)) :
     HasPullbackAt (fun y : Tensor ℝ s => (sort y dim descending).1)
-      (Rep.pullCLM fun c => Shape.Coord.update c dim ((sort x dim descending).2 c))
-      (Rep.sumFibers fun c => Shape.Coord.update c dim ((sort x dim descending).2 c)) x := by
+      (Tensor.pullCLM fun c => Shape.Coord.update c dim ((sort x dim descending).2 c))
+      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((sort x dim descending).2 c)) x := by
   refine hasPullbackAt_of_eventuallyEq_pull _ ?_
   filter_upwards [eventually_update_lt_iff x dim hx] with y hy
-  refine Rep.ext fun c => ?_
-  show (sort y dim descending).1 c = Rep.pull _ y c
-  rw [sort_fst_apply, Rep.pull_apply, sort_snd_eq_of_lt_iff x y dim descending hy]
+  refine Tensor.ext fun c => ?_
+  show (sort y dim descending).1 c = Tensor.pull _ y c
+  rw [sort_fst_apply, Tensor.pull_apply, sort_snd_eq_of_lt_iff x y dim descending hy]
 
 end Sorting
 
@@ -309,22 +309,28 @@ private theorem cummin_snd_eq_of_lt (x y : Tensor ℝ s) (dim : Fin s.rank) (c :
   rw [cummin_fst_apply] at h
   exact absurd (hy _ (cummin_snd_le y dim c) hne) (not_lt.mpr h)
 
-/-- Over the reals, `cummaxBackward` sums the incoming gradient over the fibers of the read of
-`cummax`, the map `c ↦ update c dim ((cummax x dim).2 c)`. -/
-theorem cummaxBackward_eq_sumFibers (x g : Tensor ℝ s) (dim : Fin s.rank) :
-    cummaxBackward x g dim =
-      Rep.sumFibers (fun c => Shape.Coord.update c dim ((cummax x dim).2 c)) g := by
-  refine Rep.ext fun c => ?_
-  rw [cummaxBackward_apply, Rep.sumFibers, Rep.get_ofFn, sum_ite_update_eq]
+/-- Over the reals and in every order, `cummaxBackward` sums the incoming gradient over the
+fibers of the read of `cummax` in that order, the map
+`c ↦ update c dim ((cummax x dim order).2 c)`. -/
+theorem cummaxBackward_eq_sumFibers (x g : Tensor ℝ s) (dim : Fin s.rank)
+    (order : ReduceOrder := .leftFold) :
+    cummaxBackward x g dim order =
+      Tensor.sumFibers (fun c => Shape.Coord.update c dim ((cummax x dim order).2 c)) g := by
+  refine Tensor.ext fun c => ?_
+  rw [cummaxBackward_apply (order := order), Tensor.sumFibers, Tensor.get_ofCoordFn,
+    sum_ite_update_eq]
   exact foldl_finRange_add_ite_eq_sum _ _
 
-/-- Over the reals, `cumminBackward` sums the incoming gradient over the fibers of the read of
-`cummin`, the map `c ↦ update c dim ((cummin x dim).2 c)`. -/
-theorem cumminBackward_eq_sumFibers (x g : Tensor ℝ s) (dim : Fin s.rank) :
-    cumminBackward x g dim =
-      Rep.sumFibers (fun c => Shape.Coord.update c dim ((cummin x dim).2 c)) g := by
-  refine Rep.ext fun c => ?_
-  rw [cumminBackward_apply, Rep.sumFibers, Rep.get_ofFn, sum_ite_update_eq]
+/-- Over the reals and in every order, `cumminBackward` sums the incoming gradient over the
+fibers of the read of `cummin` in that order, the map
+`c ↦ update c dim ((cummin x dim order).2 c)`. -/
+theorem cumminBackward_eq_sumFibers (x g : Tensor ℝ s) (dim : Fin s.rank)
+    (order : ReduceOrder := .leftFold) :
+    cumminBackward x g dim order =
+      Tensor.sumFibers (fun c => Shape.Coord.update c dim ((cummin x dim order).2 c)) g := by
+  refine Tensor.ext fun c => ?_
+  rw [cumminBackward_apply (order := order), Tensor.sumFibers, Tensor.get_ofCoordFn,
+    sum_ite_update_eq]
   exact foldl_finRange_add_ite_eq_sum _ _
 
 /-- At a real input in which every tie `x i = x j` with `i < j` of a fiber along `dim` has an
@@ -335,13 +341,13 @@ theorem hasPullbackAt_cummax (x : Tensor ℝ s) (dim : Fin s.rank)
       x (Shape.Coord.update c dim i) = x (Shape.Coord.update c dim j) →
         ∃ l < j, x (Shape.Coord.update c dim j) < x (Shape.Coord.update c dim l)) :
     HasPullbackAt (fun y : Tensor ℝ s => (cummax y dim).1)
-      (Rep.pullCLM fun c => Shape.Coord.update c dim ((cummax x dim).2 c))
-      (Rep.sumFibers fun c => Shape.Coord.update c dim ((cummax x dim).2 c)) x := by
+      (Tensor.pullCLM fun c => Shape.Coord.update c dim ((cummax x dim).2 c))
+      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((cummax x dim).2 c)) x := by
   refine hasPullbackAt_of_eventuallyEq_pull _ ?_
   filter_upwards [eventually_forall_lt_of_lt x] with y hy
-  refine Rep.ext fun c => ?_
-  show (cummax y dim).1 c = Rep.pull _ y c
-  rw [cummax_fst_apply, Rep.pull_apply, cummax_snd_eq_of_lt x y dim c fun i hi hne =>
+  refine Tensor.ext fun c => ?_
+  show (cummax y dim).1 c = Tensor.pull _ y c
+  rw [cummax_fst_apply, Tensor.pull_apply, cummax_snd_eq_of_lt x y dim c fun i hi hne =>
     hy _ _ (lt_cummax_of_ne x dim hx c i hi hne)]
 
 /-- At a real input in which every tie `x i = x j` with `i < j` of a fiber along `dim` has an
@@ -352,13 +358,13 @@ theorem hasPullbackAt_cummin (x : Tensor ℝ s) (dim : Fin s.rank)
       x (Shape.Coord.update c dim i) = x (Shape.Coord.update c dim j) →
         ∃ l < j, x (Shape.Coord.update c dim l) < x (Shape.Coord.update c dim j)) :
     HasPullbackAt (fun y : Tensor ℝ s => (cummin y dim).1)
-      (Rep.pullCLM fun c => Shape.Coord.update c dim ((cummin x dim).2 c))
-      (Rep.sumFibers fun c => Shape.Coord.update c dim ((cummin x dim).2 c)) x := by
+      (Tensor.pullCLM fun c => Shape.Coord.update c dim ((cummin x dim).2 c))
+      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((cummin x dim).2 c)) x := by
   refine hasPullbackAt_of_eventuallyEq_pull _ ?_
   filter_upwards [eventually_forall_lt_of_lt x] with y hy
-  refine Rep.ext fun c => ?_
-  show (cummin y dim).1 c = Rep.pull _ y c
-  rw [cummin_fst_apply, Rep.pull_apply, cummin_snd_eq_of_lt x y dim c fun i hi hne =>
+  refine Tensor.ext fun c => ?_
+  show (cummin y dim).1 c = Tensor.pull _ y c
+  rw [cummin_fst_apply, Tensor.pull_apply, cummin_snd_eq_of_lt x y dim c fun i hi hne =>
     hy _ _ (cummin_lt_of_ne x dim hx c i hi hne)]
 
 end Running
@@ -396,9 +402,9 @@ theorem sliceSource_prefixCoord (h : k ≤ s.extent dim) (hv : Shape.SliceValid 
 theorem topk_snd_apply_eq_sort_snd {α : Type} [Storage α] [BEq α] [LT α]
     [DecidableRel ((· > ·) : α → α → Prop)] (x : Tensor α s) (largest : Bool)
     (h : k ≤ s.extent dim) (c : (s.slice [dim] [0] [k] [1]).Coord) :
-    (topk x dim k largest h).2 c =
+    (topk x k dim h largest).2 c =
       (sort x dim largest).2 (sliceSource (Shape.sliceValid_prefix h) c) :=
-  Rep.pull_apply (sliceSource (Shape.sliceValid_prefix h)) (sort x dim largest).2 c
+  Tensor.pull_apply (sliceSource (Shape.sliceValid_prefix h)) (sort x dim largest).2 c
 
 /-- If `σ` permutes `Fin n` so that a key `a` decreases along it, and every tie of `a` has at least
 `k` keys strictly above it, then below rank `k` the key at each rank is strictly above the keys at
@@ -496,17 +502,17 @@ private theorem sort_snd_eq_of_val_lt (x y : Tensor ℝ s) (largest : Bool)
   simpa only [Shape.Coord.update_get] using key (Shape.Coord.get c dim) hc
 
 /-- Over the reals, `topkBackward` sums the incoming gradient over the fibers of the read of
-`topk`, the map `c ↦ update (sliceSource _ c) dim ((topk x dim k largest h).2 c)`. -/
-theorem topkBackward_eq_sumFibers (x : Tensor ℝ s) (dim : Fin s.rank) (k : Nat) (largest : Bool)
-    (h : k ≤ s.extent dim) (g : Tensor ℝ (s.slice [dim] [0] [k] [1])) :
-    topkBackward x dim k largest h g = Rep.sumFibers (fun c => Shape.Coord.update
-      (sliceSource (Shape.sliceValid_prefix h) c) dim ((topk x dim k largest h).2 c)) g := by
+`topk`, the map `c ↦ update (sliceSource _ c) dim ((topk x k dim h largest).2 c)`. -/
+theorem topkBackward_eq_sumFibers (x : Tensor ℝ s) (k : Nat) (dim : Fin s.rank)
+    (h : k ≤ s.extent dim) (g : Tensor ℝ (s.slice [dim] [0] [k] [1])) (largest : Bool) :
+    topkBackward x k dim h g largest = Tensor.sumFibers (fun c => Shape.Coord.update
+      (sliceSource (Shape.sliceValid_prefix h) c) dim ((topk x k dim h largest).2 c)) g := by
   have hidx : ∀ (c : s.Coord) (j : Fin k),
-      (topk x dim k largest h).2 (Shape.prefixCoord s dim k c j) =
+      (topk x k dim h largest).2 (Shape.prefixCoord s dim k c j) =
         (sort x dim largest).2 (Shape.Coord.update c dim (Fin.castLE h j)) := fun c j =>
     slice_prefixCoord (sort x dim largest).2 dim k h (Shape.sliceValid_prefix h) c j
-  refine Rep.ext fun c => ?_
-  rw [topkBackward_apply, Rep.sumFibers, Rep.get_ofFn]
+  refine Tensor.ext fun c => ?_
+  rw [topkBackward_apply, Tensor.sumFibers, Tensor.get_ofCoordFn]
   refine (foldl_finRange_ite_eq_sum _ _ fun i j hi hj => Fin.ext ?_).trans ?_
   · have hij := sort_snd_update_injective x dim largest c
       (((hidx c i).symm.trans hi).trans (hj.symm.trans (hidx c j)))
@@ -532,8 +538,8 @@ theorem topkBackward_eq_sumFibers (x : Tensor ℝ s) (dim : Fin s.rank) (k : Nat
 above it (strictly below it when `largest = false`), the values of `topk` agree near the input
 with the read along its indices, so they have that read as derivative and the fiber sum along it
 as pullback. -/
-theorem hasPullbackAt_topk (x : Tensor ℝ s) (dim : Fin s.rank) (k : Nat) (largest : Bool)
-    (h : k ≤ s.extent dim)
+theorem hasPullbackAt_topk (x : Tensor ℝ s) (k : Nat) (dim : Fin s.rank) (h : k ≤ s.extent dim)
+    (largest : Bool)
     (hlarge : largest = true → ∀ (c : s.Coord) (i j : Fin (s.extent dim)), i ≠ j →
       x (Shape.Coord.update c dim i) = x (Shape.Coord.update c dim j) →
         k ≤ (Finset.univ.filter fun l =>
@@ -542,17 +548,17 @@ theorem hasPullbackAt_topk (x : Tensor ℝ s) (dim : Fin s.rank) (k : Nat) (larg
       x (Shape.Coord.update c dim i) = x (Shape.Coord.update c dim j) →
         k ≤ (Finset.univ.filter fun l =>
           x (Shape.Coord.update c dim l) < x (Shape.Coord.update c dim i)).card) :
-    HasPullbackAt (fun y : Tensor ℝ s => (topk y dim k largest h).1)
-      (Rep.pullCLM fun c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c) dim
-        ((topk x dim k largest h).2 c))
-      (Rep.sumFibers fun c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c) dim
-        ((topk x dim k largest h).2 c)) x := by
+    HasPullbackAt (fun y : Tensor ℝ s => (topk y k dim h largest).1)
+      (Tensor.pullCLM fun c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c) dim
+        ((topk x k dim h largest).2 c))
+      (Tensor.sumFibers fun c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c) dim
+        ((topk x k dim h largest).2 c)) x := by
   refine hasPullbackAt_of_eventuallyEq_pull _ ?_
   filter_upwards [eventually_forall_lt_of_lt x] with y hy
-  refine Rep.ext fun c => ?_
-  show (topk y dim k largest h).1 c = Rep.pull _ y c
-  rw [Rep.pull_apply, topk_fst y dim k largest h (Shape.sliceValid_prefix h), slice_eq_pull,
-    Rep.pull_apply, sort_fst_apply, sort_snd_eq_of_val_lt x y largest hlarge hsmall hy _
+  refine Tensor.ext fun c => ?_
+  show (topk y k dim h largest).1 c = Tensor.pull _ y c
+  rw [Tensor.pull_apply, topk_fst y k dim h largest (Shape.sliceValid_prefix h), slice_eq_pull,
+    Tensor.pull_apply, sort_fst_apply, sort_snd_eq_of_val_lt x y largest hlarge hsmall hy _
       (val_get_sliceSource_lt _ c), topk_snd_apply_eq_sort_snd]
 
 end TopK
@@ -577,7 +583,7 @@ theorem sort_fst (dim : Fin s.rank) (descending : Bool)
       f x (Shape.Coord.update c dim i) ≠ f x (Shape.Coord.update c dim j))
     (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => (Tensor.sort (f y) dim descending).1)
-      ((Rep.pullCLM fun c =>
+      ((Tensor.pullCLM fun c =>
         Shape.Coord.update c dim ((Tensor.sort (f x) dim descending).2 c)).comp Df)
       (fun δ => bf (Tensor.sortBackward (f x) δ dim descending)) x :=
   ((hasPullbackAt_sort (f x) dim descending hx).comp hf).congr_deriv rfl fun δ =>
@@ -594,7 +600,7 @@ theorem cummax_fst (dim : Fin s.rank)
         ∃ l < j, f x (Shape.Coord.update c dim j) < f x (Shape.Coord.update c dim l))
     (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => (Tensor.cummax (f y) dim).1)
-      ((Rep.pullCLM fun c => Shape.Coord.update c dim ((Tensor.cummax (f x) dim).2 c)).comp Df)
+      ((Tensor.pullCLM fun c => Shape.Coord.update c dim ((Tensor.cummax (f x) dim).2 c)).comp Df)
       (fun δ => bf (Tensor.cummaxBackward (f x) δ dim)) x :=
   ((hasPullbackAt_cummax (f x) dim hx).comp hf).congr_deriv rfl fun δ =>
     congrArg bf (cummaxBackward_eq_sumFibers (f x) δ dim).symm
@@ -610,7 +616,7 @@ theorem cummin_fst (dim : Fin s.rank)
         ∃ l < j, f x (Shape.Coord.update c dim l) < f x (Shape.Coord.update c dim j))
     (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => (Tensor.cummin (f y) dim).1)
-      ((Rep.pullCLM fun c => Shape.Coord.update c dim ((Tensor.cummin (f x) dim).2 c)).comp Df)
+      ((Tensor.pullCLM fun c => Shape.Coord.update c dim ((Tensor.cummin (f x) dim).2 c)).comp Df)
       (fun δ => bf (Tensor.cumminBackward (f x) δ dim)) x :=
   ((hasPullbackAt_cummin (f x) dim hx).comp hf).congr_deriv rfl fun δ =>
     congrArg bf (cumminBackward_eq_sumFibers (f x) δ dim).symm
@@ -625,7 +631,7 @@ above it (strictly below it when `largest = false`), the values of the real `top
 `dim` have the read along the indices of `topk (f x)` as derivative and the stored `topkBackward`
 at `f x` as pullback, composed with those of `f`. -/
 @[fun_prop]
-theorem topk_fst (dim : Fin s.rank) (k : Nat) (largest : Bool) (h : k ≤ s.extent dim)
+theorem topk_fst (k : Nat) (dim : Fin s.rank) (h : k ≤ s.extent dim) (largest : Bool)
     (hlarge : largest = true → ∀ (c : s.Coord) (i j : Fin (s.extent dim)), i ≠ j →
       f x (Shape.Coord.update c dim i) = f x (Shape.Coord.update c dim j) →
         k ≤ (Finset.univ.filter fun l =>
@@ -635,14 +641,16 @@ theorem topk_fst (dim : Fin s.rank) (k : Nat) (largest : Bool) (h : k ≤ s.exte
         k ≤ (Finset.univ.filter fun l =>
           f x (Shape.Coord.update c dim l) < f x (Shape.Coord.update c dim i)).card)
     (hf : HasPullbackAt f Df bf x) :
-    HasPullbackAt (fun y => (Tensor.topk (f y) dim k largest h).1)
-      ((Rep.pullCLM fun c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c) dim
-        ((Tensor.topk (f x) dim k largest h).2 c)).comp Df)
-      (fun δ => bf (Tensor.topkBackward (f x) dim k largest h δ)) x :=
-  ((hasPullbackAt_topk (f x) dim k largest h hlarge hsmall).comp hf).congr_deriv rfl fun δ =>
-    congrArg bf (topkBackward_eq_sumFibers (f x) dim k largest h δ).symm
+    HasPullbackAt (fun y => (Tensor.topk (f y) k dim h largest).1)
+      ((Tensor.pullCLM fun c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c) dim
+        ((Tensor.topk (f x) k dim h largest).2 c)).comp Df)
+      (fun δ => bf (Tensor.topkBackward (f x) k dim h δ largest)) x :=
+  ((hasPullbackAt_topk (f x) k dim h largest hlarge hsmall).comp hf).congr_deriv rfl fun δ =>
+    congrArg bf (topkBackward_eq_sumFibers (f x) k dim h δ largest).symm
 
 end HasPullbackAt
+
+namespace Op
 
 /-! ## Certificates -/
 
@@ -679,7 +687,7 @@ descending. -/
 @[op_cert TorchLean.Op.sort convention]
 theorem sort_backward_eq {s : Shape} (dim : Fin s.rank) (descending : Bool) (x δ : Tensor ℝ s) :
     (((Op.sort dim descending).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, (), ())).1 =
-      Tensor.Rep.sumFibers
+      Tensor.sumFibers
         (fun c => Shape.Coord.update c dim ((Tensor.sort x dim descending).2 c)) δ := by
   simp only [Op.rule?_sort, Option.get_some]
   exact Tensor.sortBackward_eq_sumFibers x δ dim descending
@@ -705,12 +713,14 @@ theorem cummax_backward_eq_adjoint {s : Shape} (dim : Fin s.rank) (order : Tenso
       (fderiv ℝ (fun x' =>
         (((Op.cummax dim order).rule? (α := ℝ)
           |>.get (by cases order <;> rfl)).forward (x', ())).1) x).adjoint δ := by
-  simp only [Op.rule?_cummax, Option.get_some, Tensor.cummaxIn_real _ dim hcov]
+  simp only [Op.rule?_cummax, Option.get_some, Tensor.cummax_eq_leftFold_real _ dim hcov,
+    Tensor.cummaxBackward_eq_leftFold_real _ _ dim hcov]
   op_deriv
 
 /-- At every real input and in every order, the backward of `Op.cummax dim order` adds the
 incoming gradient at each coordinate to the entry of the input at the index output of
-`Tensor.cummax` there, the latest maximizer of the prefix. At a tie each output adds its `δ` times
+`Tensor.cummax` in that order there, in an order that covers the axis the latest maximizer of the
+prefix (`Tensor.cummax_eq_leftFold_real`). At a tie each output adds its `δ` times
 its right partial in the latest maximizer and times its left partial in the other maximizers of the
 prefix. -/
 @[op_cert TorchLean.Op.cummax convention]
@@ -718,10 +728,10 @@ theorem cummax_backward_eq {s : Shape} (dim : Fin s.rank) (order : Tensor.Reduce
     (x δ : Tensor ℝ s) :
     (((Op.cummax dim order).rule? (α := ℝ)
       |>.get (by cases order <;> rfl)).backward (x, ()) (δ, (), ())).1 =
-      Tensor.Rep.sumFibers
-        (fun c => Shape.Coord.update c dim ((Tensor.cummax x dim).2 c)) δ := by
+      Tensor.sumFibers
+        (fun c => Shape.Coord.update c dim ((Tensor.cummax x dim order).2 c)) δ := by
   simp only [Op.rule?_cummax, Option.get_some]
-  exact Tensor.cummaxBackward_eq_sumFibers x δ dim
+  exact Tensor.cummaxBackward_eq_sumFibers x δ dim order
 
 /-- The forward of `Op.cummin dim order` is differentiable at a real input in which every tie
 `x i = x j` with `i < j` of a fiber along `dim` has an entry before `j` below `x j`, and its
@@ -744,12 +754,14 @@ theorem cummin_backward_eq_adjoint {s : Shape} (dim : Fin s.rank) (order : Tenso
       (fderiv ℝ (fun x' =>
         (((Op.cummin dim order).rule? (α := ℝ)
           |>.get (by cases order <;> rfl)).forward (x', ())).1) x).adjoint δ := by
-  simp only [Op.rule?_cummin, Option.get_some, Tensor.cumminIn_real _ dim hcov]
+  simp only [Op.rule?_cummin, Option.get_some, Tensor.cummin_eq_leftFold_real _ dim hcov,
+    Tensor.cumminBackward_eq_leftFold_real _ _ dim hcov]
   op_deriv
 
 /-- At every real input and in every order, the backward of `Op.cummin dim order` adds the
 incoming gradient at each coordinate to the entry of the input at the index output of
-`Tensor.cummin` there, the latest minimizer of the prefix. At a tie each output adds its `δ` times
+`Tensor.cummin` in that order there, in an order that covers the axis the latest minimizer of the
+prefix (`Tensor.cummin_eq_leftFold_real`). At a tie each output adds its `δ` times
 its left partial in the latest minimizer and times its right partial in the other minimizers of the
 prefix. -/
 @[op_cert TorchLean.Op.cummin convention]
@@ -757,20 +769,20 @@ theorem cummin_backward_eq {s : Shape} (dim : Fin s.rank) (order : Tensor.Reduce
     (x δ : Tensor ℝ s) :
     (((Op.cummin dim order).rule? (α := ℝ)
       |>.get (by cases order <;> rfl)).backward (x, ()) (δ, (), ())).1 =
-      Tensor.Rep.sumFibers
-        (fun c => Shape.Coord.update c dim ((Tensor.cummin x dim).2 c)) δ := by
+      Tensor.sumFibers
+        (fun c => Shape.Coord.update c dim ((Tensor.cummin x dim order).2 c)) δ := by
   simp only [Op.rule?_cummin, Option.get_some]
-  exact Tensor.cumminBackward_eq_sumFibers x δ dim
+  exact Tensor.cumminBackward_eq_sumFibers x δ dim order
 
-/-- The forward of `Op.topk dim k largest h` is differentiable at a real input in which every tie
+/-- The forward of `Op.topk k dim h largest` is differentiable at a real input in which every tie
 `x i = x j` with `i ≠ j` of a fiber along `dim` has at least `k` entries strictly above `x i`
 (strictly below it when `largest = false`), and its backward is the adjoint of the derivative of
 the value output there. The set is exact: off it a tie group starts within the first `k` sorted
 positions, and near the input the output there is the maximum of the group (the minimum when
 `largest = false`), which has no derivative, as at `x = (1, 1)` with `k = 1`. -/
 @[op_cert TorchLean.Op.topk derivative]
-theorem topk_backward_eq_adjoint {s : Shape} (dim : Fin s.rank) (k : Nat) (largest : Bool)
-    (h : k ≤ s.extent dim) (x : Tensor ℝ s)
+theorem topk_backward_eq_adjoint {s : Shape} (k : Nat) (dim : Fin s.rank) (h : k ≤ s.extent dim)
+    (largest : Bool) (x : Tensor ℝ s)
     (hlarge : largest = true → ∀ (c : s.Coord) (i j : Fin (s.extent dim)), i ≠ j →
       x (Shape.Coord.update c dim i) = x (Shape.Coord.update c dim j) →
         k ≤ (Finset.univ.filter fun l =>
@@ -781,14 +793,14 @@ theorem topk_backward_eq_adjoint {s : Shape} (dim : Fin s.rank) (k : Nat) (large
           x (Shape.Coord.update c dim l) < x (Shape.Coord.update c dim i)).card)
     (δ : Tensor ℝ (s.slice [dim] [0] [k] [1])) :
     DifferentiableAt ℝ (fun x' =>
-        (((Op.topk dim k largest h).rule? (α := ℝ) |>.get rfl).forward (x', ())).1) x ∧
-    (((Op.topk dim k largest h).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, (), ())).1 =
+        (((Op.topk k dim h largest).rule? (α := ℝ) |>.get rfl).forward (x', ())).1) x ∧
+    (((Op.topk k dim h largest).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, (), ())).1 =
       (fderiv ℝ (fun x' =>
-        (((Op.topk dim k largest h).rule? (α := ℝ) |>.get rfl).forward (x', ())).1)
+        (((Op.topk k dim h largest).rule? (α := ℝ) |>.get rfl).forward (x', ())).1)
         x).adjoint δ := by
   op_deriv
 
-/-- At every real input, the backward of `Op.topk dim k largest h` sends the incoming gradient at
+/-- At every real input, the backward of `Op.topk k dim h largest` sends the incoming gradient at
 each position of the prefix to the entry of the input that the position reads, through the index
 output of `Tensor.topk`, and is zero at the other entries. At a tie group of a fiber with
 `largest = true` the value is `δ` paired with the right partial at the group's lowest index,
@@ -796,13 +808,15 @@ with the left partial at its highest index and at its members past the first `k`
 and at the others it differs from both pairings for some `δ`, with left and right swapped when
 `largest = false`. -/
 @[op_cert TorchLean.Op.topk convention]
-theorem topk_backward_eq {s : Shape} (dim : Fin s.rank) (k : Nat) (largest : Bool)
-    (h : k ≤ s.extent dim) (x : Tensor ℝ s) (δ : Tensor ℝ (s.slice [dim] [0] [k] [1])) :
-    (((Op.topk dim k largest h).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, (), ())).1 =
-      Tensor.Rep.sumFibers (fun c => Shape.Coord.update
+theorem topk_backward_eq {s : Shape} (k : Nat) (dim : Fin s.rank) (h : k ≤ s.extent dim)
+    (largest : Bool) (x : Tensor ℝ s) (δ : Tensor ℝ (s.slice [dim] [0] [k] [1])) :
+    (((Op.topk k dim h largest).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, (), ())).1 =
+      Tensor.sumFibers (fun c => Shape.Coord.update
         (Tensor.sliceSource (Shape.sliceValid_prefix h) c) dim
-        ((Tensor.topk x dim k largest h).2 c)) δ := by
+        ((Tensor.topk x k dim h largest).2 c)) δ := by
   simp only [Op.rule?_topk, Option.get_some]
-  exact Tensor.topkBackward_eq_sumFibers x dim k largest h δ
+  exact Tensor.topkBackward_eq_sumFibers x k dim h δ largest
+
+end Op
 
 end TorchLean

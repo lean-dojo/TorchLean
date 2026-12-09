@@ -13,9 +13,9 @@ public import TorchLean.NN.Data.Dataset -- shake: keep
 # Text Datasets
 
 Causal language-model samples from token tensors and text. A window of `sequenceLength + 1` tokens
-gives an input and a next-token target of length `sequenceLength`. `tokenSample` splits windows,
-`tokenBatch` draws seeded batches from a token corpus, and `byteSample`, `byteSamples` and
-`byteBatch` build one-hot samples from UTF-8 bytes.
+yields an input and a next-token target, each of length `sequenceLength`. `tokenSample` splits
+windows, `tokenBatch` draws seeded batches from a token corpus, and `byteSample`, `byteSamples`
+and `byteBatch` build one-hot samples from UTF-8 bytes.
 -/
 
 @[expose] public section
@@ -59,8 +59,8 @@ def oneHotSample
       (batchShape ++ [sequenceLength] ++ [vocabularySize])
       (batchShape ++ [sequenceLength] ++ [vocabularySize]) :=
   let sample := tokenSample batchShape sequenceLength tokens
-  { input := Tensor.oneHotIndices vocabularySize sample.input
-    target := Tensor.oneHotIndices vocabularySize sample.target }
+  { input := Tensor.oneHot vocabularySize sample.input
+    target := Tensor.oneHot vocabularySize sample.target }
 
 /--
 Draw a causal-language-model batch of token indices from a tensor corpus, with windows chosen by
@@ -102,7 +102,7 @@ def byteSample
   oneHotSample (α := α) [] sequenceLength vocabularySize tokens
 
 /--
-Build an indexed stream of `windowCount` causal-language-model samples from roughly evenly spaced
+Build an indexed stream of `windowCount` causal-language-model samples from evenly spaced
 byte windows of `text`.
 
 Offsets count UTF-8 bytes, as in `byteSample`, and `Text.byteTokenWindow` pads a short corpus

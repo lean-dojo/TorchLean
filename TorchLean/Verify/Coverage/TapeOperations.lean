@@ -19,7 +19,7 @@ registered operator, and `Tape.record`, which appends its prepared node): the fo
 node it records and each contribution its backward closure sends to a parent, with the saved values
 it uses. It runs `roundoff` on each of these routes and on the sum with which the reverse sweep
 accumulates contributions, for the configured scalar of an arbitrary format, for native
-`Float32` and for the rounded reals `FP32`. A route that applies a registered operator
+`Float32` and for the rounded reals `Rounded .binary32`. A route that applies a registered operator
 specification to the saved values shares that specification's outcome.
 
 The accumulation casts a contribution to the shape of the parent's gradient once the two shapes
@@ -31,7 +31,7 @@ that a route with the statement of a route there records that theorem instead of
 
 public section
 
-namespace TorchLean.Coverage.TapeOperations
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
@@ -39,4 +39,4 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
   builder := Tape.leaf, Tape.apply, Tape.record
   accumulation := SomeTensor.add
 
-end TorchLean.Coverage.TapeOperations
+end TorchLean

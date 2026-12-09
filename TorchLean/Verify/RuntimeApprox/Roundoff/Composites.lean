@@ -16,10 +16,10 @@ public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Reduction
 /-!
 # Rounding error of cross-entropy of logits and of the embedding lookup
 
-At finite logits `roundoff` reads each term of cross-entropy of logits through the
-log-probabilities of its fiber (`CrossEntropy.log_probs_error`), and the embedding lookup is exact
-at any index shape in every format, IEEE or not. The other tensor composites are analyzed by their
-coverage theorems in `TorchLean.Coverage.TensorComposites`.
+At finite logits `roundoff` reads each term of cross-entropy of logits through the two-level
+log-probabilities of its fiber (`CrossEntropy.twoLevelVec_mixedError`), and the embedding lookup is
+exact at any index shape in every format, IEEE or not. The other tensor composites are analyzed by
+their coverage theorems `TorchLean.Roundoff.<declaration>.<route>_<kind>`.
 -/
 
 public section
@@ -37,10 +37,12 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 
 section
 
-attribute [local roundoff_rule] softmax_error log_softmax_error CrossEntropy.log_probs_error
+attribute [local roundoff_rule] Softmax.vec_mixedError LogSoftmax.vec_succ_mixedError
+    CrossEntropy.twoLevelVec_mixedError
 
 /-- Cross-entropy of logits with classes along any axis: each term reads the log-probabilities of
-its fiber through `CrossEntropy.log_probs_error`, and the terms are summed in one flat fold. -/
+its fiber through `CrossEntropy.twoLevelVec_mixedError`, and the terms are summed in one flat
+fold. -/
 roundoff theorem CrossEntropy.logits_error :=
   fun [Storage Value] {s : Shape} (dim : Fin s.rank) (x target : Tensor Value s)
     (_hformat : format.isIEEE = true) (_hfinite : ∀ c, ExecFloat.Binary.isFinite (x c) = true) =>

@@ -48,7 +48,7 @@ def _wide(component: str, precision: int | None = None) -> dict[str, Any]:
                 bias=2 ** (bits - 1) - 1, encoding="ieee")
 
 
-# The lax primitives that TorchLean.Op.complex applies to a complex operand, the names of its
+# The lax primitives that TorchLean.Op.complexUnary applies to a complex operand, the names of its
 # functions (ComplexFn.jaxName).
 _FUNCTIONS = ("exp", "expm1", "log", "log1p", "sqrt", "rsqrt", "sin", "cos", "tan", "sinh", "cosh",
               "tanh", "asin", "acos", "atan", "asinh", "acosh", "atanh")
@@ -147,18 +147,18 @@ class ComplexImport:
 
     def product(self, a: int, b: int, c: int, d: int, shape: list[int],
                 component: str) -> tuple[int, int]:
-        """The real and imaginary parts of ``(a + ib)(c + id)``, written by hand from the
-        definition of the product, ``ac - bd`` and ``ad + bc`` (Mathlib's ``Complex.mul_re`` and
-        ``Complex.mul_im``). The parts are converted exactly to ``_wide(component)``, where the
-        four products and the two sums are exact, and each result is rounded once to
-        ``component``: each part of finite operands is the exact part rounded to nearest with ties
-        to even (IEEE 754-2019 4.3.1), an infinity only where that overflows, and a part stays
-        finite where the other overflows. JAX documents ``lax.mul`` as ``x × y`` and names no
-        rounding of the parts; XLA's CPU code fuses products, so its last places can differ. An
-        infinite or NaN part gives what IEEE 754-2019's operations give the formula
-        without rounding, where a product of finite parts is finite, so that
-        ``(inf + 2^600 i)(1 + 2^600 i)`` is ``inf + inf i`` in binary64, and without the recovery
-        of C's Annex G: ``(inf + inf i)(inf + 0i)`` is ``NaN + NaN i``."""
+        """The real and imaginary parts of ``(a + ib)(c + id)``, written by hand from the definition
+        of the product, ``ac - bd`` and ``ad + bc`` (Mathlib's ``Complex.mul_re`` and
+        ``Complex.mul_im``). The parts are converted exactly to ``_wide(component)``, where the four
+        products and the two sums are exact, and each result is rounded once to ``component``: each
+        part of finite operands is the exact part rounded to nearest with ties to even (IEEE
+        754-2019 4.3.1), an infinity only where that overflows, and a part stays finite where the
+        other overflows. JAX documents ``lax.mul`` as ``x × y`` and names no rounding of the parts;
+        XLA's CPU code fuses products, so its last places can differ. With an infinite or NaN part,
+        the result is the formula evaluated with IEEE 754-2019's operations and no intermediate
+        rounding, so a product of finite parts is finite and ``(inf + 2^600 i)(1 + 2^600 i)`` is
+        ``inf + inf i`` in binary64, without the recovery of C's Annex G:
+        ``(inf + inf i)(inf + 0i)`` is ``NaN + NaN i``."""
         wide = _wide(component)
         a, b, c, d = [self.converted(i, wide) for i in (a, b, c, d)]
 
@@ -180,9 +180,9 @@ class ComplexImport:
         nearest with ties to even, an infinity only where that overflows, and
         ``(2^127 + 2^127 i) / (2^127 + 2^127 i)`` is ``1 + 0i`` in binary32. JAX documents
         ``lax.div`` as ``x ÷ y`` and names no algorithm; XLA's CPU code divides by Smith's
-        algorithm, whose last places differ at most operands and which loses that quotient. A zero
-        or infinite divisor, or an infinite or NaN part, gives what IEEE
-        754-2019's operations give the formula without rounding, and without the recovery of C's
+        algorithm, whose last places differ at most operands and which loses that quotient. With a
+        zero or infinite divisor, or an infinite or NaN part, the result is the formula evaluated
+        with IEEE 754-2019's operations and no intermediate rounding, without the recovery of C's
         Annex G: ``(1 - i) / 0`` and ``(1 - i) / (inf + inf i)`` are ``NaN + NaN i``."""
         wide = _wide(component)
         a, b, c, d = [self.converted(i, wide) for i in (a, b, c, d)]
@@ -203,25 +203,26 @@ class ComplexImport:
         written by hand from that definition: ``a / sqrt(a^2 + b^2)`` and ``b / sqrt(a^2 + b^2)``,
         and ``a + ib`` itself where both parts are zero, as ``lax.sign`` gives a real zero its own
         sign. They are computed in ``_wide(component, P)`` for ``P = 2 emax - 3 emin + 4 p + 6``,
-        where ``N = a^2 + b^2`` is exact (``_wide``), ``sqrt(N)`` and the quotient are each
-        rounded once, and the result rounded again to ``component``: each part of finite
-        operands is the exact part rounded to nearest with ties to even.
+        where ``N = a^2 + b^2`` is exact (``_wide``), ``sqrt(N)`` and the quotient are each rounded
+        once, and the result rounded again to ``component``: each part of finite operands is the
+        exact part rounded to nearest with ties to even.
 
-        The exact part ``u = a / sqrt(N)`` lies in ``[-1, 1]`` and the computed one is ``u (1 +
-        t)`` with ``|t| < 2^(2 - P)``. A point where rounding to ``component`` changes, near
-        ``u``, is a midpoint ``m``, an odd multiple of ``2^k`` with ``emin - p <= k < 0`` and
+        The exact part ``u = a / sqrt(N)`` lies in ``[-1, 1]`` and the computed one is ``u (1 + t)``
+        with ``|t| < 2^(2 - P)``. A point where rounding to ``component`` changes, near ``u``, is a
+        midpoint ``m``, an odd multiple of ``2^k`` with ``emin - p <= k < 0`` and
         ``|m| < 2^(k + p + 1)``, and ``u`` is never one: ``u = m = M 2^-j`` with ``M`` odd would
-        make ``b / sqrt(N) = b m / a`` a rational ``r / q`` in lowest terms with ``m^2 + (r / q)^2
-        = 1``, so that ``2^j`` divides ``q``, ``q = 2^j`` and ``r`` is odd, and ``M^2 + r^2 = 4^j``,
-        which is 2 modulo 4. So ``a^2 - m^2 N``, a multiple of ``s^2 2^(2k)`` for ``s = 2^(emin -
-        p + 1)``, is at least that in magnitude, and ``|u - m| = |a^2 - m^2 N| / (N |u + m|)`` is
-        at least ``s^2 2^(2k) / (2 N)`` for ``m`` of the sign of ``u``, with ``N < 2^(2 emax +
-        3)``. Were ``m`` between ``u`` and the computed part or equal to it, ``|u - m| <= |t| |u|``
-        and ``|u| < 2^(k + p + 2)``, which that bound excludes at this ``P``. Binary32 parts take
-        734 significand bits and binary64 parts 5330, with ``_wide``'s exponents, between whose
-        bounds ``N``, ``sqrt(N)`` and the quotients, at least ``2^(emin - p - emax - 1)`` in
-        magnitude, lie. An infinite or NaN part gives what IEEE 754-2019's operations give the
-        formula without rounding, so that ``inf + 1i`` gives ``NaN + 0i``."""
+        make ``b / sqrt(N) = b m / a`` a rational ``r / q`` in lowest terms with
+        ``m^2 + (r / q)^2 = 1``, so that ``2^j`` divides ``q``, ``q = 2^j`` and ``r`` is odd, and
+        ``M^2 + r^2 = 4^j``, which is 2 modulo 4. So ``a^2 - m^2 N``, a multiple of ``s^2 2^(2k)``
+        for ``s = 2^(emin - p + 1)``, is at least that in magnitude, and
+        ``|u - m| = |a^2 - m^2 N| / (N |u + m|)`` is at least ``s^2 2^(2k) / (2 N)`` for ``m`` of
+        the sign of ``u``, with ``N < 2^(2 emax + 3)``. Were ``m`` between ``u`` and the computed
+        part or equal to it, ``|u - m| <= |t| |u|`` and ``|u| < 2^(k + p + 2)``, which that bound
+        excludes at this ``P``. Binary32 parts take 734 significand bits and binary64 parts 5330,
+        with ``_wide``'s exponents, between whose bounds ``N``, ``sqrt(N)`` and the quotients, at
+        least ``2^(emin - p - emax - 1)`` in magnitude, lie. With an infinite or NaN part, the
+        result is the formula evaluated with IEEE 754-2019's operations and no intermediate
+        rounding, so ``inf + 1i`` gives ``NaN + 0i``."""
         from .jaxpr import _PRECISIONS
         p, emin, emax = _PRECISIONS[component]
         wide = _wide(component, 2 * emax - 3 * emin + 4 * p + 6)
@@ -247,7 +248,8 @@ class ComplexImport:
 
     def rooted(self, x: int, shape: list[int], wide: dict[str, Any]) -> int:
         """``sqrt(x)`` at the format ``wide``, rounded once (TorchLean.Op.sqrt)."""
-        fields = [{"shape": shape}, {"nat": op_table(self.checker)["codes"]["sqrt"]["raw"]}]
+        policy = op_table(self.checker)["codes"]["sqrt"]["unclamped"]
+        fields = [{"shape": shape}, {"nat": policy}]
         return self.registered("sqrt", fields, [x], shape, wide, dtype=wide)
 
     def selected(self, x: tuple[int, int], y: tuple[int, int], name: str, shape: list[int],
@@ -313,13 +315,12 @@ class ComplexImport:
         index vectors in which the IR applies a real scatter's updates (``_Builder.indexed``). A
         step gathers the slice at the scatter's dimension numbers, multiplies it by the window as
         ``mul`` does (``product``) and scatters the result back as a replacement in the scatter's
-        mode, so a window that the scatter drops writes nothing. StableHLO applies the updates in
-        an implementation-defined order (spec.md:6010), and JAX's documentation of ``.at``
+        mode, so a window that the scatter drops writes nothing. StableHLO applies the updates in an
+        implementation-defined order (spec.md:6010), and JAX's documentation of ``.at``
         (jax/_src/numpy/array_methods.py) calls the order of conflicting updates
         "implementation-defined and may be nondeterministic", so this is one admissible order, the
-        real import's. The node count
-        grows with the number of index vectors. A scatter with batching dimensions, which
-        ``jax.vmap`` writes, is refused."""
+        real import's. The node count grows with the number of index vectors. A scatter with
+        batching dimensions, which ``jax.vmap`` produces, is not supported."""
         import jax
 
         from .jaxpr import Unsupported, _plain_update
@@ -364,79 +365,89 @@ class ComplexImport:
     def complex(self, equation: Any, parents: list[int]) -> int:
         """A primitive with a complex operand or result, on the paired-real form (``paired``).
 
-        ``fft`` transforms the trailing axes that its lengths name. Along the last one, type RFFT
-        is ``Op.rfft`` and type IRFFT ``Op.irfft``, the transforms PyTorch's ``rfft`` and
-        ``irfft`` import as. Types FFT and IFFT, and RFFT and IRFFT along the other axes, are the
-        complex transforms of ``fourier``, built from ``Op.rfft`` of each part; an IRFFT
-        transforms those axes first and its last axis after, as ``numpy.fft.irfftn``, which
-        ``jnp.fft.irfftn`` follows, does. These are TorchLean's sums and not XLA's FFT schedule,
-        so their rounding differs. ``real`` and ``imag`` read a part, ``complex`` pairs two,
-        ``conj`` negates the imaginary part, and ``add``, ``sub`` and ``neg`` act on each part,
-        which is complex addition, subtraction and negation exactly; so are ``reduce_sum`` and
-        ``cumsum``, a sum of each part in the IR's order, as XLA's CPU code sums each part.
+        ``fft`` transforms as many trailing axes as it has lengths. Along the last one, type RFFT is
+        ``Op.rfft`` and type IRFFT ``Op.irfft``, the transforms PyTorch's ``rfft`` and ``irfft``
+        import as. Types FFT and IFFT, and RFFT and IRFFT along the other axes, are the complex
+        transforms of ``fourier``, built from ``Op.rfft`` of each part; an IRFFT transforms those
+        axes first and its last axis after, as ``numpy.fft.irfftn``, which ``jnp.fft.irfftn``
+        follows, does. These are TorchLean's sums and not XLA's FFT schedule, so their rounding
+        differs. ``real`` and ``imag`` read a part, ``complex`` pairs two, ``conj`` negates the
+        imaginary part, and ``add``, ``sub`` and ``neg`` act on each part, which is complex
+        addition, subtraction and negation exactly; so are ``reduce_sum`` and ``cumsum``, a sum of
+        each part in the IR's order, as XLA's CPU code sums each part.
+
         ``mul`` and ``div`` are the definitions, ``product`` and ``quotient``: each part is the
         exact part rounded once. ``lax.mul`` with an ``out_dtype`` converts its operands to that
-        type first, as JAX 0.11.1 lowers it (``operand``), and a real operand is the real part,
-        with imaginary part ``+0``. XLA's CPU code computes neither so, and its last places differ
-        (``TorchLean/NN/IR/README.md``). ``dot_general`` is the product extended by linearity: four
-        real contractions of the parts, ``re = a c - b d`` and
-        ``im = b c + a d``, each summed in the IR's order as a real ``dot_general`` is, so a
-        contraction of one term rounds ``a c`` and ``b d`` apart where ``mul`` rounds once. A
-        real operand is converted with imaginary part ``+0``, so an infinite ``d`` makes ``re``
-        NaN through ``0 inf``. XLA's CPU code (Eigen's complex GEBP) also keeps the four
-        contractions apart: it sums two matrices in that order up to 7 terms, and a vector
-        operand so in binary64 but not in binary32, groups longer sums by the output's place in
-        its packing, and contracts one term as its ``mul``, so the last places can differ there.
-        ``conv_general_dilated`` is four real convolutions of the parts in the same way, each
-        the IR's (``convolution``), with the parts of a kernel known at capture (``fixed``) as
-        their payloads. XLA's CPU code sums in another order, so its words are these where every
-        sum is exact and differ in most last places elsewhere.
+        type first, as JAX 0.11.1 lowers it (``operand``), and a real operand is the real part, with
+        imaginary part ``+0``. XLA's CPU code computes neither so, and its last places differ
+        (``docs/IR.md``).
+
+        ``dot_general`` is the product extended by linearity: four real contractions of the parts,
+        ``re = a c - b d`` and ``im = b c + a d``, each summed in the IR's order as a real
+        ``dot_general`` is, so a contraction of one term rounds ``a c`` and ``b d`` apart where
+        ``mul`` rounds once. A real operand is converted with imaginary part ``+0``, so an infinite
+        ``d`` makes ``re`` NaN through ``0 inf``. XLA's CPU code (Eigen's complex GEBP) also keeps
+        the four contractions apart: it sums two matrices in that order up to 7 terms, and a vector
+        operand so in binary64 but not in binary32, groups longer sums by the output's place in its
+        packing, and contracts one term as its ``mul``, so the last places can differ there.
+
+        ``conv_general_dilated`` is four real convolutions of the parts in the same way, each the
+        IR's (``convolution``), with the parts of a kernel known at capture (``fixed``) as their
+        payloads. XLA's CPU code sums in another order, so its bits are these where every sum is
+        exact and differ in most last places elsewhere.
+
         ``eq`` holds where both parts are equal and ``ne`` where either differs, as StableHLO
-        compares complex values. ``abs`` is the IR's ``hypot`` of the parts:
-        JAX documents the modulus ``sqrt(a^2 + b^2)``, and ``hypot`` is that exact value rounded
-        once, ``+inf`` when a part is infinite even if the other is a quiet NaN, as IEEE 754-2019
-        9.2.1 specifies it, and a quiet NaN when a part is a signaling NaN. XLA's CPU code returned
-        NaN there and was up to two units in the last place away at the random pairs sampled.
+        compares complex values. ``abs`` is the IR's ``hypot`` of the parts: JAX documents the
+        modulus ``sqrt(a^2 + b^2)``, and ``hypot`` is that exact value rounded once, ``+inf`` when a
+        part is infinite even if the other is a quiet NaN, as IEEE 754-2019 9.2.1 specifies it, and
+        a quiet NaN when a part is a signaling NaN. XLA's CPU code returned NaN there and was up to
+        two units in the last place away at the random pairs sampled.
+
         ``sign`` is the phase ``z / |z|`` (``phase``), each part the exact part rounded once, and
         ``z`` itself at zero. XLA's CPU code returned ``z`` where both parts are subnormal and
         ``1 + 0i`` at ``2^-126 + 2^-127 i``, the results of zero parts (how it loses them is our
         inference, not read from its code), and ``0`` at the greatest finite pair.
+
         ``exp``, ``expm1``, ``log``, ``log1p``, ``sqrt``, ``rsqrt``, ``sin``, ``cos``, ``tan``,
         ``sinh``, ``cosh``, ``tanh``, ``asin``, ``acos``, ``atan``, ``asinh``, ``acosh`` and
-        ``atanh`` are ``Op.complex`` of the function of that name (``_FUNCTIONS``), FloatLib's
-        ``ExecComplex`` function, whose parts at a finite argument are the parts of the exact
-        result rounded once (``TorchLean.Tensor.ConfiguredBinary.Complex``), with the special
-        values and branch cuts of C23 7.3 and Annex G, the sign of a zero part selecting the side
-        of a cut. ``rsqrt``, which C does not have, is ``1 / √z``, as JAX documents ``lax.rsqrt``
+        ``atanh`` are ``Op.complexUnary`` of the function of that name (``_FUNCTIONS``), FloatLib's
+        ``ExecComplex`` function, whose parts at a finite argument are the parts of the exact result
+        rounded once (``TorchLean.Tensor.ConfiguredBinary.Complex``), with the special values and
+        branch cuts of C23 7.3 and Annex G, the sign of a zero part selecting the side of a cut.
+        ``rsqrt``, which C does not have, is ``1 / √z``, as JAX documents ``lax.rsqrt``
         (``jax/_src/lax/lax.py`` in 0.11.1); its values at ``0`` and ``inf``, which JAX does not
         name, are C23's ``(1 + 0i) / (0 + 0i)``, ``+inf + NaN i``, and the limit
-        ``+0 - i copysign(0, b)``. XLA's CPU code gave ``0 + 2i`` for ``sqrt(-4 - 0i)`` and the
-        root of the conjugate at a negative subnormal ``b``, the results of a ``+0`` part (again
-        our inference), ``0`` for a subnormal part of the root, ``NaN + NaN i`` where C's results
-        are infinite beside a NaN, and a unit or two in the last place away at about a quarter of
-        the parts of 500 random pairs. For ``rsqrt`` it gave ``inf + NaN i`` and ``0 - 0i`` at
-        ``0`` and ``inf``, a nonzero real part at ``-4 ∓ 0i``, where ``1 / √z`` is ``±0.5i``, and
-        a part a unit in the last place from the correctly rounded one at ``3 + 4i``.
+        ``+0 - i copysign(0, b)``. XLA's CPU code gave ``0 + 2i`` for ``sqrt(-4 - 0i)`` and the root
+        of the conjugate at a negative subnormal ``b``, the results of a ``+0`` part (again our
+        inference), ``0`` for a subnormal part of the root, ``NaN + NaN i`` where C's results are
+        infinite beside a NaN, and a unit or two in the last place away at about a quarter of the
+        parts of 500 random pairs. For ``rsqrt`` it gave ``inf + NaN i`` and ``0 - 0i`` at ``0`` and
+        ``inf``, a nonzero real part at ``-4 ∓ 0i``, where ``1 / √z`` is ``±0.5i``, and a part a
+        unit in the last place from the correctly rounded one at ``3 + 4i``.
+
         ``pow`` is ``Op.complexPow``, FloatLib's ``ExecComplex.pow``, C23's ``cpow``
         ``exp (w log z)``: at a finite base other than zero and a finite exponent, each part of a
         result it certifies is the exact part rounded once, the sign of the base's zero imaginary
-        part selecting the side of the cut of ``log``. ``z^0`` is ``1 ± 0i``, at a NaN too, with
-        the sign of the base's imaginary part, and a zero base gives ``+0 + 0i``, ``inf + NaN i``
-        or ``NaN + NaN i`` as the real part of the exponent is positive, negative or zero. An
-        integer exponent is converted to the complex type, its value rounded once and its
-        imaginary part ``+0``, as JAX documents for ``lax.pow`` and lowers it (StableHLO's
-        ``convert`` in ``_pow_lower``, ``jax/_src/lax/lax.py`` in 0.11.1). XLA's CPU code gave
-        ``NaN + NaN i`` at a zero base, ``inf + 0i`` for ``inf^1``, a nonzero real part for
-        ``(-1 ± 0i)^0.5`` and ``(1 + i)^2``, and parts 4 and 2 units in the last place from the
-        correctly rounded ones for ``(1 + 2i)^(3 - i)`` in binary32. ``exp2`` is ``2^z``, as JAX
-        documents ``lax.exp2``, the power of the base ``2 + 0i``; JAX lowers it as ``exp`` of
-        ``z`` times ``log 2`` rounded (``_exp2_lower``).
+        part selecting the side of the cut of ``log``. ``z^0`` is ``1 ± 0i``, at a NaN too, with the
+        sign of the base's imaginary part, and a zero base gives ``+0 + 0i``, ``inf + NaN i`` or
+        ``NaN + NaN i`` as the real part of the exponent is positive, negative or zero. An integer
+        exponent is converted to the complex type, its value rounded once and its imaginary part
+        ``+0``, as JAX documents for ``lax.pow`` and lowers it (StableHLO's ``convert`` in
+        ``_pow_lower``, ``jax/_src/lax/lax.py`` in 0.11.1). XLA's CPU code gave ``NaN + NaN i`` at a
+        zero base, ``inf + 0i`` for ``inf^1``, a nonzero real part for ``(-1 ± 0i)^0.5`` and
+        ``(1 + i)^2``, and parts 4 and 2 units in the last place from the correctly rounded ones for
+        ``(1 + 2i)^(3 - i)`` in binary32. ``exp2`` is ``2^z``, as JAX documents ``lax.exp2``, the
+        power of the base ``2 + 0i``; JAX lowers it as ``exp`` of ``z`` times ``log 2`` rounded
+        (``_exp2_lower``).
+
         ``integer_pow`` multiplies in the order of JAX's ``lax._integer_pow`` (``integer_pow``),
         each product ``product`` and the reciprocal of a negative power ``quotient``, so that each
         part of ``z^2`` and ``z^-1`` is the exact part rounded once and the other powers round at
-        each step; ``z^0`` is ``1 + 0i``, at a NaN too, as ``lax._integer_pow`` gives. ``square``
-        is ``z^2``. ``max`` and ``min`` (``selected``) compare the pairs lexicographically, which is
-        all that JAX documents for complex operands (the docstrings of ``lax.max`` and ``lax.min``,
+        each step; ``z^0`` is ``1 + 0i``, at a NaN too, as ``lax._integer_pow`` gives. ``square`` is
+        ``z^2``.
+
+        ``max`` and ``min`` (``selected``) compare the pairs lexicographically, which is all that
+        JAX documents for complex operands (the docstrings of ``lax.max`` and ``lax.min``,
         jax/_src/lax/lax.py in 0.11.1): of pairs without a NaN part, ``x`` where the real parts
         compare so, or are equal and the imaginary parts do, and ``y`` elsewhere. Where a NaN part
         decides the comparison JAX documents nothing, and IEEE 754-2019 has no complex maximum, so
@@ -445,40 +456,44 @@ class ComplexImport:
         NaN: ``y`` where the real parts are unordered, or equal beside unordered imaginary parts. So
         ``max(NaN + 0i, 1 + 0i)`` is ``1 + 0i`` and ``max(1 + 0i, NaN + 0i)`` is ``NaN + 0i``, while
         ``max(2 + NaN i, 1 + 0i)`` is ``2 + NaN i``, which the real parts decide.
+
         ``reduce_prod``, ``reduce_max`` and ``reduce_min``, and ``cumprod``, ``cummax`` and
-        ``cummin`` over each prefix or suffix, fold ``product`` or ``selected`` from the first
-        entry (``folded``), as JAX documents the product, maximum or minimum of the elements; over
-        no entry they are ``1 + 0i``, ``-inf + 0i`` and ``inf + 0i``, the initial values of the
-        ``reduce`` and ``reduce_window`` JAX 0.11.1 lowers them to. Those values are not
-        identities here: ``(1 + 0i)(inf + 0i)`` is ``inf + NaN i``, ``max(-inf + 0i, -inf - i)``
-        is ``-inf + 0i``, and ``selected`` is not associative at a NaN, where the docstring of
-        ``lax.reduce`` (jax/_src/lax/lax.py) leaves XLA's result undefined. XLA's CPU words
-        were those of the left fold from the initial value, the accumulator first, along 2 to 32
-        entries of a reduction and 1 to 8 of a cumulative one, a reverse one folding each suffix
-        first to last; it returns a lone entry of a reduction, and longer extrema follow neither
-        fold. ``reduce_window_sum``, ``reduce_window_max`` and ``reduce_window_min``, and
-        ``reduce_window`` with one add, mul, max or min as its body, fold each window from the
-        init value in row-major order of its cells, as the real window reductions do
-        (``windows``), by each part's sum, ``product`` or ``selected``, on the operand padded
-        with the init value's parts. The init values of the first three are those JAX 0.11.1
-        lowers them with (``_reduce_window_lower`` in ``jax/_src/lax/windowed_reductions.py``):
-        ``0``, and ``_get_max_identity``'s ``-inf + 0i`` and ``_get_min_identity``'s
-        ``inf + 0i``. ``sort`` reaches ``OrderImport.sort``, for real and complex operands
-        alike: it orders a complex key by its real and then its imaginary part, each taken as
-        JAX's comparator takes a real key, ``-0`` as ``+0`` and a NaN as one that follows
-        ``+inf``, equal entries in their order, and moves a complex operand part by part. XLA's
-        CPU words were the same at parts drawn from a few values, NaN, signed zeros and
-        infinities among them.
+        ``cummin`` over each prefix or suffix, fold ``product`` or ``selected`` from the first entry
+        (``folded``), as JAX documents the product, maximum or minimum of the elements; over no
+        entry they are ``1 + 0i``, ``-inf + 0i`` and ``inf + 0i``, the initial values of the
+        ``reduce`` and ``reduce_window`` JAX 0.11.1 lowers them to. Those values are not identities
+        here: ``(1 + 0i)(inf + 0i)`` is ``inf + NaN i``, ``max(-inf + 0i, -inf - i)`` is
+        ``-inf + 0i``, and ``selected`` is not associative at a NaN, where the docstring of
+        ``lax.reduce`` (jax/_src/lax/lax.py) leaves XLA's result undefined. XLA's CPU words were
+        those of the left fold from the initial value, the accumulator first, along 2 to 32 entries
+        of a reduction and 1 to 8 of a cumulative one, a reverse one folding each suffix first to
+        last; it returns a lone entry of a reduction, and longer extrema follow neither fold.
+
+        ``reduce_window_sum``, ``reduce_window_max`` and ``reduce_window_min``, and
+        ``reduce_window`` with one add, mul, max or min as its body, fold each window from the init
+        value in row-major order of its cells, as the real window reductions do (``windows``), by
+        each part's sum, ``product`` or ``selected``, on the operand padded with the init value's
+        parts. The init values of the first three are those JAX 0.11.1 lowers them with
+        (``_reduce_window_lower`` in ``jax/_src/lax/windowed_reductions.py``): ``0``, and
+        ``_get_max_identity``'s ``-inf + 0i`` and ``_get_min_identity``'s ``inf + 0i``.
+
+        ``sort`` reaches ``OrderImport.sort``, for real and complex operands alike: it orders a
+        complex key by its real and then its imaginary part, each taken as JAX's comparator takes a
+        real key, ``-0`` as ``+0`` and a NaN as one that follows ``+inf``, equal entries in their
+        order, and moves a complex operand part by part. XLA's CPU words were the same at parts
+        drawn from a few values, NaN, signed zeros and infinities among them.
+
         ``convert_element_type`` to a complex type converts the parts, and a real value becomes the
         real part, with imaginary part ``+0``. ``reshape``, ``squeeze``, ``transpose``,
-        ``broadcast_in_dim``, ``slice``, ``rev``, ``concatenate``, ``stack``, ``tile`` and
-        ``copy`` move the pairs, as ``split`` and ``unstack`` do (``_Builder.equation``), and
-        ``pad`` pads each part with that part of the padding value.
+        ``broadcast_in_dim``, ``slice``, ``rev``, ``concatenate``, ``stack``, ``tile`` and ``copy``
+        move the pairs, as ``split`` and ``unstack`` do (``_Builder.equation``), and ``pad`` pads
+        each part with that part of the padding value.
+
         ``select_n``, ``gather``, ``dynamic_slice``, ``dynamic_update_slice`` and ``scatter`` move
-        each part at the same real predicate or indices, ``scatter-add`` and ``scatter-sub`` add
-        or subtract each part of the updates, and ``scatter-mul`` multiplies by the updates in turn
-        (``multiplied``). Every other primitive with a complex operand or result is refused, so a
-        complex value never reaches anything but these."""
+        each part at the same real predicate or indices, ``scatter-add`` and ``scatter-sub`` add or
+        subtract each part of the updates, and ``scatter-mul`` multiplies by the updates in turn
+        (``multiplied``). Every other primitive with a complex operand or result is rejected, so a
+        complex value only ever reaches these."""
         from .jaxpr import Unsupported, _WINDOWED, _component, _dtype, _shape
         name, params = equation.primitive.name, equation.params
         if len(equation.outvars) != 1:
@@ -504,7 +519,8 @@ class ComplexImport:
             if kind == 3:
                 for axis in axes[:-1]:
                     index = self.fourier(index, axis, inverse=True)
-                return self.registered("irfft", [{"shape": shape}, {"nat": rank - 1},
+                bins = shape[:-1] + [lengths[-1] // 2 + 1]
+                return self.registered("irfft", [{"shape": bins}, {"nat": rank - 1},
                                                  {"nat": lengths[-1]}],
                                        [self.hermitian(index, lengths[-1])], shape,
                                        self.current_dtype)
@@ -526,15 +542,15 @@ class ComplexImport:
             return self.pair(*self.phase(*[self.part(parents[0], k) for k in (0, 1)], shape,
                                          component))
         elif name in _FUNCTIONS:
-            index = self.registered("complex", [{"name": name}, {"shape": shape}], parents, paired,
-                                    component)
+            index = self.registered("complexUnary", [{"name": name}, {"shape": shape}], parents,
+                                    paired, component)
         elif name in ("pow", "exp2"):
             # The base is complex; a scalar or an integer exponent is broadcast and converted.
             if name == "exp2":
                 parents = [self.pair(*[self.scalar(v, component, shape) for v in (2, 0)]), *parents]
             operands = [i if i in self.paired and self.shape(i) == paired else
                         self.pair(*self.operand(i, shape, component)) for i in parents]
-            index = self.registered("complex_pow", [{"shape": shape}], operands, paired,
+            index = self.registered("complexPow", [{"shape": shape}], operands, paired,
                                     component)
         elif name in ("max", "min"):
             x, y = [self.operand(i, shape, component) for i in parents]
@@ -630,8 +646,6 @@ class ComplexImport:
         elif name in _WINDOWED or name == "reduce_window":
             kind, swapped = (_WINDOWED[name], False) if name in _WINDOWED else \
                 self.monoid(name, params)
-            if len(parents) != (1 if name in _WINDOWED else 2):
-                raise Unsupported(f"{name}: only one operand is imported")
             init = ([self.part(parents[1], k) for k in (0, 1)] if name == "reduce_window" else
                     [self.scalar(v, component, []) for v in (
                         {"add": 0.0, "max_elem": -math.inf, "min_elem": math.inf}[kind], 0.0)])

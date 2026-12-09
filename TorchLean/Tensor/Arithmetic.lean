@@ -47,9 +47,25 @@ map as well as the graph's zero JVP and VJP: otherwise a later operation could s
 from the detached value while computing a higher-order derivative.
 -/
 def detach {s : Shape} (x : Tensor α s) : Tensor α s :=
-  match Context.stopGradient? (α := α) with
+  match Algebraic.detach? (α := α) with
   | none => x
   | some clear => Tensor.map clear x
+
+/--
+The values of `y` with the differentiation metadata of `x`, the value of `Op.straightThrough`.
+
+For ordinary numeric tensors, this returns `y` itself (`straightThrough_of_none`). Dual-valued
+tensors take the tangents of `x` at every entry (`Algebraic.straightThrough?`).
+-/
+def straightThrough {s : Shape} (x y : Tensor α s) : Tensor α s :=
+  match Algebraic.straightThrough? (α := α) with
+  | none => y
+  | some f => Tensor.zipWith f x y
+
+/-- Without differentiation metadata, `straightThrough x y` is `y`. -/
+theorem straightThrough_of_none (h : Algebraic.straightThrough? (α := α) = none) {s : Shape}
+    (x y : Tensor α s) : straightThrough x y = y := by
+  simp only [straightThrough, h]
 
 /-- A pointwise binary operation computes directly on scalar tensors. -/
 @[simp] theorem zipWith_scalar {α β γ : Type}
@@ -58,13 +74,13 @@ def detach {s : Shape} (x : Tensor α s) : Tensor α s :=
     (f : α → β → γ) (left : α) (right : β) :
     zipWith f (Tensor.scalar left) (Tensor.scalar right) =
       Tensor.scalar (f left right) := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
   cases coordinate
   simp [Tensor.scalar]
 
 /-- Extracting a scalar after a pointwise binary map combines the two scalar values. -/
-@[simp] theorem toScalar_zipWith {α β γ : Type}
+@[simp] theorem item_zipWith {α β γ : Type}
     [TorchLean.Storage α] [TorchLean.Storage β]
     [TorchLean.Storage γ]
     (f : α → β → γ) (left : Tensor α .scalar)
@@ -80,7 +96,7 @@ def detach {s : Shape} (x : Tensor α s) : Tensor α s :=
     (left : Tensor α (.dim n s)) (right : Tensor β (.dim n s)) (i : Fin n) :
     Tensor.unstack (zipWith f left right) i =
       zipWith f (Tensor.unstack left i) (Tensor.unstack right i) := by
-  exact (Tensor.Rep.zipWith_unstack f left right i).symm
+  exact (Tensor.zipWith_unstack f left right i).symm
 
 /-- Vector indexing commutes with a pointwise binary tensor operation. -/
 @[simp] theorem getScalar_zipWith {α β γ : Type}
@@ -90,9 +106,8 @@ def detach {s : Shape} (x : Tensor α s) : Tensor α s :=
     (left : Tensor α [n]) (right : Tensor β [n]) (i : Fin n) :
     TorchLean.Tensor.getScalar (zipWith f left right) i =
       f (TorchLean.Tensor.getScalar left i)
-        (TorchLean.Tensor.getScalar right i) := by
-  rw [Tensor.getScalar_eq_apply, zipWith_apply,
-    ← Tensor.getScalar_eq_apply, ← Tensor.getScalar_eq_apply]
+        (TorchLean.Tensor.getScalar right i) :=
+  zipWith_apply f left right (i, PUnit.unit)
 
 /-- Matrix indexing commutes with a pointwise binary tensor operation. -/
 @[simp] theorem get2_zipWith {α β γ : Type}
@@ -102,19 +117,8 @@ def detach {s : Shape} (x : Tensor α s) : Tensor α s :=
     (left : Tensor α [m, n])
     (right : Tensor β [m, n]) (i : Fin m) (j : Fin n) :
     get2 (zipWith f left right) i j =
-      f (get2 left i j) (get2 right i j) := by
-  simp [get2, Tensor.getScalar,
-    Tensor.item]
-
-omit [Context α] in
-/-- Matrix indexing commutes with a pointwise unary tensor operation. -/
-@[simp] theorem get2_map
-    {m n : Nat} (f : α → α) (tensor : Tensor α [m, n])
-    (i : Fin m) (j : Fin n) :
-    get2 (Tensor.map f tensor) i j =
-      f (get2 tensor i j) := by
-  simp [get2, Tensor.getScalar,
-    Tensor.item]
+      f (get2 left i j) (get2 right i j) :=
+  zipWith_apply f left right (i, j, PUnit.unit)
 
 /-- Transport two pointwise properties through a binary shape-preserving operation. -/
 theorem forall_zipWith {α β γ : Type}
@@ -146,14 +150,14 @@ theorem add_def {α : Type} [TorchLean.Storage α] [Add α] {s : Shape} (x y : T
 /-- Adding the all-zero tensor on the left is the identity. -/
 @[simp] theorem full_zero_add {α : Type} [TorchLean.Storage α] [AddZeroClass α] {s : Shape}
     (x : Tensor α s) : Tensor.full s (0 : α) + x = x := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
   simp [add_def]
 
 /-- Adding the all-zero tensor on the right is the identity. -/
 @[simp] theorem add_full_zero {α : Type} [TorchLean.Storage α] [AddZeroClass α] {s : Shape}
     (x : Tensor α s) : x + Tensor.full s (0 : α) = x := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
   simp [add_def]
 
@@ -189,14 +193,14 @@ theorem mul_def {α : Type} [TorchLean.Storage α] [Mul α] {s : Shape} (x y : T
 /-- The entry of the zero scalar tensor is zero. -/
 @[simp] theorem item_zero {α : Type} [TorchLean.Storage α] [Zero α] :
     (0 : Tensor α .scalar).item = 0 :=
-  Tensor.Rep.zero_apply PUnit.unit
+  Tensor.zero_apply PUnit.unit
 
 /-- Multiplication by a filled tensor is coordinatewise multiplication by its scalar value. -/
 @[simp] theorem full_mul {α : Type}
     [TorchLean.Storage α] [Mul α] {s : Shape} (coefficient : α)
     (tensor : Tensor α s) :
     Tensor.full s coefficient * tensor = Tensor.map (coefficient * ·) tensor := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
   simp [mul_def]
 
@@ -219,17 +223,14 @@ theorem div_def {α : Type} [TorchLean.Storage α] [Div α] {s : Shape} (x y : T
     (x y : Tensor α s) (i : s.Coord) : (x / y) i = x i / y i :=
   zipWith_apply _ x y i
 
-/-- Epsilon-shifted division, $x/(y+\varepsilon)$ with $\varepsilon$ the backend's
-`Context.defaultEpsilon`. The shifted denominator can be zero. -/
-def safeDiv {s : Shape} (t1 t2 : Tensor α s) : Tensor α s :=
-  zipWith (fun x y => x / (y + Context.defaultEpsilon)) t1 t2
-
 /-- Scale a tensor by a scalar. -/
 def scale {α : Type} [TorchLean.Storage α] [Mul α]
     {s : Shape} (t : Tensor α s) (scalar : α) : Tensor α s :=
   Tensor.map (fun x => x * scalar) t
 
-/-- Square each element of a tensor. -/
+/-- Square each element of a tensor, `x * x`. `Op.square` computes `Algebraic.square`, which is
+the same product except over dual numbers, where the tangent `2 x x'` is rounded once and the
+product rule here rounds `x x'` twice. -/
 def square {α : Type} [TorchLean.Storage α] [Mul α]
     {s : Shape} (t : Tensor α s) : Tensor α s :=
   Tensor.map (fun x => x * x) t
@@ -238,13 +239,13 @@ def square {α : Type} [TorchLean.Storage α] [Mul α]
 theorem square_eq_mul {α : Type} [TorchLean.Storage α] [Mul α]
     {s : Shape} (t : Tensor α s) :
     square t = t * t := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
   simp [square, mul_def]
 
 /-- Absolute value of each element. -/
 def abs {s : Shape} (t : Tensor α s) : Tensor α s :=
-  Tensor.map MathFunctions.abs t
+  Tensor.map Algebraic.abs t
 
 /-- Elementwise natural logarithm. -/
 def log {s : Shape} (t : Tensor α s) : Tensor α s :=
@@ -308,6 +309,6 @@ theorem update_add_apply {α : Type} [TorchLean.Storage α]
       by_cases same : updated = coordinate
       · subst same
         simp
-      · simp [same, Tensor.Rep.get_set_ne _ _ same]
+      · simp [same, Tensor.get_set_ne _ _ same]
 
 end TorchLean.Tensor

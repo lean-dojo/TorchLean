@@ -47,130 +47,207 @@ open nn
 namespace Loss
 
 /--
-Reduction mode for losses that start as elementwise tensors.
-
-PyTorch analogy: `reduction="mean"` or `reduction="sum"`.
--/
-inductive Reduction where
-  | mean
-  | sum
-  deriving Repr, DecidableEq
-
-/--
 Reduce an elementwise loss tensor to a scalar according to `reduction`, the common final step of
 losses like MSE and cross-entropy.
 -/
-def «reduce» {α : Type} [TorchLean.Storage α] [Context α]
+def reduce {α : Type} [TorchLean.Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {s : Shape} (x : Ref (m := m) (α := α) s) (reduction : Reduction) :
     m (Ref (m := m) (α := α) Shape.scalar) := by
   cases reduction with
   | mean => exact functional.mean (m := m) (α := α) (s := s) x
-  | sum => exact (Ref.cast (Shape.reduce_finRange s) <$> Ops.apply (m := m)
-        (α := α) (.reduce (s := s) .sum (List.finRange _) false
-          (fun h => by rcases h with h | h <;> cases h)) (x, ()))
+  | sum => exact functional.sum (m := m) (α := α) (s := s) x
 
 /--
-Mean squared error (MSE) loss between predictions and targets.
+Mean squared error between predictions and targets, as `torch.nn.functional.mse_loss`: the squared
+difference at every coordinate, reduced by `reduction`. Without a weight it is the registered
+operator `Op.mseLoss reduction`. A weight `w` multiplies the coordinate loss `l = (ŷ - y)²` at each
+coordinate: `.sum` gives `Σ w l` and `.mean` the weighted mean `Σ w l / Σ w`.
 
-It is backend-generic and supports both `mean` and `sum` reduction.
+The mean scales the weights by `c`, the largest `|w|`. A first run, cut from the tape by
+`Op.detach`, forms `N = Σ Op.mulDiv l w c` and `D = Σ w / c`, which are `Σ w l / c` and `Σ w / c`
+over `ℚ` and `ℝ` where `c` is nonzero, each term rounded once from the original factors, and the
+mean is `N / D` where both are finite. In binary64 it is `2^-100` at the losses `[2^1000, 0]` and
+the weights `[2^-100, 2^1000]`, where the share `2^-100 / 2^1000` underflows, and `2^-1074` at the
+losses `[2^-1074, 2^-1074]` and the weights `[1, 1]`, where each term `2^-1074 / 2` of
+`Σ (w / Σ w) l` rounds to zero. Where `N` or `D` overflows, both sums take each term times `k`,
+`1 / n` rounded once for the `n` entries, so the mean is `1` at the losses `[1, 1]` and the
+weights `[2^1023, 2^1023]`, where `Σ w` overflows, `9 · 2^1020` at the differences
+`[3 · 2^510, 3 · 2^510]` and the weights `[1, 1]`, as `Op.mseLoss .mean` gives without a weight,
+and `1` at sixteen unit losses and weights in the format of exponent width 3 and fraction width 8,
+whose largest finite value is `15.96875`. In that format `k` is zero from `n = 2048` on, and the
+mean of overflowing sums is a NaN there.
+
+The value is that first run, and `Op.straightThrough` gives it the gradient and the tangent of
+`Σ p (l - μ) / D` at the mean `μ`, with the shares `p = Op.mulDiv w 1 c`, or `k p` over `Σ k p`
+where the sums overflow. Over `ℝ` that is the derivative of the mean, since `Σ p (l - μ)` is zero.
+A loss receives `p g / D`, so a loss whose share underflows receives none, as in PyTorch's
+`(l * w).sum() / w.sum()`: the loss at the weight `2^-100` above. A share receives
+`(l - μ) g / D`, so the weight gradient at one coordinate is zero at every finite nonzero weight.
+`c` stays on the tape: its cotangent is zero over `ℝ` and a rounding error of `Σ (l - μ) w`
+otherwise, while a share's tangent at `w = c` is zero, where `dw / c` with `c` held constant
+overflows, as at the one weight `2^-1074` along the direction `1`.
+
+`D` cancels as `Σ w` does: at the weights `[3, -2, -1]` and the losses `[1, 0, 0]` it is zero and
+the mean is `+∞`, where the shares `w / c` sum to `2^-54`, and at the weights `[1, -1 + 2^-52]` and
+the losses `[2^980, 2^980]` the mean is `2^980`. A zero total weight gives the quotient `N / 0` in
+the IEEE formats, `±∞` for a nonzero numerator and NaN for a zero one, as
+`(l * w).sum() / w.sum()` does in PyTorch: `-∞` at the losses `[1, 4]` and the weights `[1, -1]`.
+All-zero weights and an empty tensor give NaN there, and `0` over `ℚ` and `ℝ`, where division by
+zero is zero. A zero weight removes a finite coordinate loss, while a NaN or infinite loss stays
+NaN, because each loss is evaluated before the weight is applied.
 -/
 def mse {α : Type} [TorchLean.Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {s : Shape}
     (yhat y : Ref (m := m) (α := α) s)
-    (reduction : Reduction := .mean) :
-    m (Ref (m := m) (α := α) Shape.scalar) := by
-  cases reduction with
-  | mean =>
-      exact Ops.apply (m := m) (α := α) (.mseLoss (s := s)) (yhat, y, ())
-  | sum =>
-      exact (do
-        let diff ← Ops.apply (m := m) (α := α) (.sub (s := s)) (yhat, y, ())
-        let sq ← functional.square (m := m) (α := α) (s := s) diff
-        (Ref.cast (Shape.reduce_finRange s) <$> Ops.apply (m := m) (α := α)
-              (.reduce (s := s) .sum (List.finRange _) false
-                (fun h => by rcases h with h | h <;> cases h)) (sq, ()))
-      )
-
-/--
-Weighted mean-squared error.
-
-It returns `sum (weights * (prediction - target)^2)` without implicit normalization, so weights
-whose sum is one define a weighted mean. A zero weight excludes a finite coordinate loss, while a
-NaN or infinite one gives NaN, because each loss is evaluated before the multiplication.
--/
-def mseWeighted {α : Type} [TorchLean.Storage α] [Context α]
-    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
-    {s : Shape}
-    (yhat y weights : Ref (m := m) (α := α) s) :
-    m (Ref (m := m) (α := α) Shape.scalar) := do
-  let diff ← Ops.apply (m := m) (α := α) (.sub (s := s)) (yhat, y, ())
-  let squared ← functional.square (m := m) (α := α) (s := s) diff
-  let weighted ← Ops.apply (m := m) (α := α) (.mul (s := s)) (squared, weights, ())
-  (Ref.cast (Shape.reduce_finRange s) <$> Ops.apply (m := m) (α := α)
-        (.reduce (s := s) .sum (List.finRange _) false
-          (fun h => by rcases h with h | h <;> cases h)) (weighted, ()))
-
-/--
-Cross-entropy on logits with one-hot targets. Eager and typed-graph backends keep the original
-logits inside the loss, so a zero target need not multiply an overflowing log-probability.
-The same weighted formula accepts soft targets, and both inputs keep their gradients.
-`reduction` selects the sum or mean over samples, without normalizing target weights.
-
-For integer class labels, use `crossEntropy`, whose `Fin classes` target tensor records the class
-bound in its element type.
--/
-def oneHotCrossEntropy {α : Type} [TorchLean.Storage α] [Context α]
-    {m : Type → Type} [Ops (m := m) (α := α)]
-    {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s]
-    (logits targetOneHot : Ref (m := m) (α := α) s)
-    (reduction : Reduction := .mean) :
+    (reduction : Reduction := .mean) (weight : Option (Ref (m := m) (α := α) s) := none) :
     m (Ref (m := m) (α := α) Shape.scalar) :=
-  Ops.apply (.crossEntropy ⟨axis, Shape.AxisInBounds.proof⟩ (reduction == .mean))
-      (logits, targetOneHot, ())
+  match weight with
+  | none => Ops.apply (m := m) (α := α) (.mseLoss (s := s) reduction) (yhat, y, ())
+  | some weight => do
+      let diff ← Ops.apply (m := m) (α := α) (.sub (s := s)) (yhat, y, ())
+      let squared ← functional.square (m := m) (α := α) (s := s) diff
+      match reduction with
+      | .sum =>
+          reduce (m := m) (α := α)
+            (← Ops.apply (m := m) (α := α) (.mul (s := s)) (squared, weight, ())) .sum
+      | .mean => do
+          let spread (x : Ref (m := m) (α := α) Shape.scalar) :=
+            Ops.apply (m := m) (α := α)
+              (.broadcast (s := Shape.scalar) (t := s) (Shape.scalar_canBroadcastTo s).dims
+                (Shape.scalar_canBroadcastTo s).broadcastDims) (x, ())
+          let detach (x : Ref (m := m) (α := α) Shape.scalar) :=
+            Ops.apply (m := m) (α := α) (.detach (s := Shape.scalar)) (x, ())
+          let sum (x : Ref (m := m) (α := α) s) := reduce (m := m) (α := α) x .sum
+          let one ← Ops.const (m := m) (α := α) (s := Shape.scalar) (Tensor.scalar 1)
+          let largest ←
+            if h : ∀ d ∈ List.finRange s.rank, 0 < s.extent d then do
+              pure (Ref.cast (Shape.reduce_finRange s) (← Ops.apply (m := m) (α := α)
+                (.reduce (s := s) .max (List.finRange _) false fun _ => h)
+                (← Ops.apply (m := m) (α := α) (.abs (s := s)) (weight, ()), ())))
+            else pure one
+          let share ← Ops.apply (m := m) (α := α) (.mulDiv (s := s))
+            (weight, ← spread one, ← spread largest, ())
+          let terms ← Ops.apply (m := m) (α := α) (.mulDiv (s := s))
+            (squared, weight, ← spread largest, ())
+          let numer ← sum terms
+          let denom ← Ops.apply (m := m) (α := α) (.div (s := Shape.scalar) .none)
+            (← sum weight, largest, ())
+          let probe ← detach (← Ops.apply (m := m) (α := α) (.add (s := Shape.scalar))
+            (numer, denom, ()))
+          let zero ← Ops.apply (m := m) (α := α) (.sub (s := Shape.scalar)) (probe, probe, ())
+          let pick (x y : Ref (m := m) (α := α) Shape.scalar) := do
+            functional.whereFinite (m := m) (α := α)
+              (← Ops.apply (m := m) (α := α) (.add (s := Shape.scalar)) (x, zero, ())) y
+          let count ← Ops.const (m := m) (α := α) (s := Shape.scalar)
+            (Tensor.scalar (Algebraic.divNat 1 (meanDenominator s)))
+          let scaled (x : Ref (m := m) (α := α) s) := do
+            sum (← Ops.apply (m := m) (α := α) (.mul (s := s)) (← spread count, x, ()))
+          let factor ← pick one count
+          let numer ← detach (← pick numer (← scaled terms))
+          let denom ← detach (← pick denom (← scaled share))
+          let mean ← Ops.apply (m := m) (α := α) (.div (s := Shape.scalar) .none) (numer, denom, ())
+          let surrogate ← Ops.apply (m := m) (α := α) (.mul (s := s))
+            ((← Ops.apply (m := m) (α := α) (.mul (s := s)) (← spread factor, share, ())),
+              ← Ops.apply (m := m) (α := α) (.sub (s := s)) (squared, ← spread mean, ()), ())
+          Ops.apply (m := m) (α := α) (.straightThrough (s := Shape.scalar))
+            ((← Ops.apply (m := m) (α := α) (.div (s := Shape.scalar) .none)
+              (← sum surrogate, denom, ())), mean, ())
 
-/-- Cross-entropy from a fixed teacher's logits along `axis`.
+/--
+Huber loss between predictions and targets, the two branches of `torch.nn.HuberLoss` (PyTorch 2.8)
+with its defaults `delta = 1` and the mean: one application of `Op.huberLoss`, the mean or the sum
+by `reduction` over all entries of the prediction tensor. For a positive `delta`, the elementwise
+loss is `d² / 2` when `|d| ≤ delta` and `delta * (|d| - delta / 2)` otherwise, where
+`d = prediction - target` (`Loss.Huber.term`).
+
+The target receives zero gradient, because `Op.huberLoss` freezes its target port as `Op.l1Loss`,
+`Op.hingeLoss` and `Op.logCoshLoss` do, while `F.huber_loss` differentiates both inputs. Outside
+`[-delta, delta]` the derivative has magnitude `delta`. Huber loss is `delta` times Smooth L1 loss
+with `beta = delta`, so the two agree only for `delta = 1`.
+
+`checkDQNHuber` in `TorchLeanTest/CUDA/Trainer.lean` runs it on the CUDA tape in binary32 and
+binary64, both reductions, and compares the bits of the loss and the gradient with
+`Tensor.huberLoss` and `Tensor.huberLossBackward`. That reference is ours, and no test runs PyTorch
+on this loss.
+-/
+def huber {α : Type} [TorchLean.Storage α] [Context α]
+    {m : Type → Type} [Ops (m := m) (α := α)] [Functor m]
+    {s : Shape}
+    (prediction target : Ref (m := m) (α := α) s)
+    (delta : α := 1) (reduction : Reduction := .mean) :
+    m (Ref (m := m) (α := α) Shape.scalar) :=
+  Ops.apply (m := m) (α := α) (.huberLoss reduction)
+    (prediction, .ref target,
+      .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar delta)), ())
+
+/--
+The hinge loss `max(0, margin - z y)` of scores `z` and labels `y ∈ {-1, 1}` at every entry,
+reduced by `reduction` (default the mean). The default `margin := 1` is the soft-margin SVM loss,
+whose mean is `Tensor.hingeLoss z y`, and `margin := 0` is the perceptron criterion `max(0, -z y)`
+(Bishop, eq. 4.54). It is composed from `Op.mul`, `Op.sub` and `Op.relu`, so the label receives the
+gradient `-z` where the margin is violated, as `Op.mul` differentiates both inputs, while the
+registered `Op.hingeLoss` freezes its target. PyTorch analogue: `torch.relu(margin - y * z).mean()`.
+-/
+def hinge {α : Type} [TorchLean.Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {s : Shape} (scores labels : Ref (m := m) (α := α) s) (margin : α := 1)
+    (reduction : Reduction := .mean) :
+    m (Ref (m := m) (α := α) Shape.scalar) := do
+  let product ← Ops.apply (m := m) (α := α) (.mul (s := s)) (scores, labels, ())
+  let level ← Ops.const (m := m) (α := α) (s := s) (Tensor.full s margin)
+  let slack ← Ops.apply (m := m) (α := α) (.sub (s := s)) (level, product, ())
+  reduce (m := m) (α := α) (← Ops.apply (m := m) (α := α) (.relu (s := s)) (slack, ())) reduction
+
+/-- Cross-entropy from a fixed teacher's logits along `dim`.
 
 The loss keeps the teacher's logit differences available for a cancellation-resistant student
 gradient, so the teacher's predictions need no rounding to probabilities first. The teacher is
-detached in both forward and reverse mode, and `mean` divides the summed loss by the number of
-class slices. Eager CPU, LibTorch CUDA and typed graphs implement this loss, which has no
-canonical IR export.
+detached in both forward and reverse mode. The loss is the plain sum at `.sum`, and `.mean`
+divides that sum by the number of class slices. Eager CPU, LibTorch CUDA and typed graphs
+implement this loss, which has no canonical IR export.
 -/
 def distill {α : Type} [TorchLean.Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
-    {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s]
+    {s : Shape} (dim : Nat) [Shape.AxisInBounds dim s]
     (student teacher : Ref (m := m) (α := α) s) (reduction : Reduction := .mean) :
     m (Ref (m := m) (α := α) Shape.scalar) := do
   let teacher ← Ops.apply .detach (teacher, ())
-  let loss ← Ops.apply (.distill ⟨axis, Shape.AxisInBounds.proof⟩) (student, teacher, ())
-  match reduction with
-  | .mean => pure loss
-  | .sum => Ops.apply .scale (loss, .data (Ops.dataConst
-      (Tensor.scalar (Tensor.axisMeanDenom s ⟨axis, Shape.AxisInBounds.proof⟩ : α))), ())
+  Ops.apply (.distillLoss ⟨dim, Shape.AxisInBounds.proof⟩ reduction) (student, teacher, ())
 
 /--
-Unreduced indexed negative log-likelihood along an arbitrary class axis.
+The shape of a loss over terms of shape `s` at `reduction`: `s` itself with no reduction (`none`,
+PyTorch's `reduction="none"`), the scalar at the sum or the mean.
+-/
+abbrev reducedShape (s : Shape) : Option Reduction → Shape
+  | none => s
+  | some _ => Shape.scalar
+
+/--
+Indexed negative log-likelihood along an arbitrary class axis, as `torch.nn.functional.nll_loss`.
 
 The shape contract is:
 
 * `logProbs` has shape `prefix ++ [classes] ++ suffix`,
-* `classAxis = rank prefix` identifies the `classes` dimension,
+* `dim = rank prefix` identifies the `classes` dimension,
 * `target` has shape `prefix ++ suffix` and element type `Fin classes`, and
-* the result has the same shape as `target`, with the class axis removed.
+* each term is `-logProbs[..., target[...], ...]` at a coordinate of `prefix ++ suffix`, the
+  shape with the class axis removed, which keeps every suffix coordinate aligned with its label.
 
-Each output coordinate is `-logProbs[..., target[...], ...]`, which keeps every suffix coordinate
-aligned with its label. Invalid class labels are unrepresentable.
+With `reduction := none` the result is the tensor of the terms, of shape `prefix ++ suffix`; with
+`some r` it is their sum or mean, a scalar (`reducedShape`). Invalid class labels are
+unrepresentable.
 -/
-def nllUnreduced {α : Type} [TorchLean.Storage α] [Context α]
+def nll {α : Type} [TorchLean.Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {leading trailing : Shape} {classes : Nat}
-    (classAxis : Nat) (_hClassAxis : classAxis = leading.rank)
+    (dim : Nat) (_hDim : dim = leading.rank)
     (logProbs : Ref (m := m) (α := α) (leading ++ (Shape.dim classes trailing)))
     (target : Ops.DataRef (m := m) (α := α) (Fin classes)
-      (leading ++ trailing)) :
-    m (Ref (m := m) (α := α) (leading ++ trailing)) := do
+      (leading ++ trailing))
+    (reduction : Option Reduction := some .mean) :
+    m (Ref (m := m) (α := α) (reducedShape (leading ++ trailing) reduction)) := do
   let toIndices := fun (target : Tensor (Fin classes) (leading ++ trailing)) =>
     (Tensor.ofFn fun i =>
       let targetClass := target.getFlat i
@@ -228,76 +305,93 @@ def nllUnreduced {α : Type} [TorchLean.Storage α] [Context α]
         (flat, flatTarget, ())
   let losses ← Ops.apply (m := m) (α := α) (.scale (s := [Shape.size (leading ++ trailing)]))
       (picked, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar (-1))), ())
-  Ops.apply (m := m) (α := α)
+  let losses ← Ops.apply (m := m) (α := α)
       (.reshape (s := [Shape.size (leading ++ trailing)]) (t := leading ++ trailing)
         (by simp)) (losses, ())
+  (match reduction with
+    | none => pure losses
+    | some reduction => reduce (m := m) (α := α) losses reduction :
+    m (Ref (m := m) (α := α) (reducedShape (leading ++ trailing) reduction)))
 
 /--
-Indexed negative log-likelihood along an arbitrary class axis.
+The target of a cross-entropy along the class axis `dim` of logits of shape `s`, in one of the two
+representations of `torch.nn.functional.cross_entropy`:
 
-The log-probabilities, labels and class-axis contract are those of `nllUnreduced`. The requested
-reduction is applied over every coordinate of the class-erased output shape.
+* `labels`: a class index at every coordinate of the class-erased shape `prefix ++ suffix`, data of
+  element type `Fin classes`, for logits of shape `prefix ++ [classes] ++ suffix` and `dim = rank
+  prefix`; a label receives no gradient, and an invalid class is unrepresentable.
+* `weights`: a weight per class at every coordinate, a reference of the logits' shape, such as
+  one-hot rows or class probabilities; the weights receive their gradient, minus the
+  log-probabilities.
 -/
-def nll {α : Type} [TorchLean.Storage α] [Context α]
-    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
-    {leading trailing : Shape} {classes : Nat}
-    (classAxis : Nat) (hClassAxis : classAxis = leading.rank)
-    (logProbs : Ref (m := m) (α := α) (leading ++ (Shape.dim classes trailing)))
-    (target : Ops.DataRef (m := m) (α := α) (Fin classes)
-      (leading ++ trailing))
-    (reduction : Reduction := .mean) :
-    m (Ref (m := m) (α := α) Shape.scalar) := do
-  let losses ← nllUnreduced (m := m) (α := α) classAxis hClassAxis logProbs target
-  Loss.reduce (m := m) (α := α) (s := leading ++ trailing) losses reduction
+inductive ClassTarget {α : Type} [TorchLean.Storage α] [Context α]
+    {m : Type → Type} [Ops (m := m) (α := α)] : (s : Shape) → (dim : Nat) → Type where
+  /-- Class indices of the class-erased shape, the class axis after `leading`. -/
+  | labels {leading trailing : Shape} {classes : Nat}
+      (labels : Ops.DataRef (m := m) (α := α) (Fin classes) (leading ++ trailing)) :
+      ClassTarget (leading ++ Shape.dim classes trailing) leading.rank
+  /-- Class weights of the logits' shape along the axis `dim`. -/
+  | weights {s : Shape} {dim : Nat} [bounds : Shape.AxisInBounds dim s]
+      (weights : Ref (m := m) (α := α) s) : ClassTarget s dim
 
 /--
-Indexed cross-entropy along an arbitrary class axis.
+Cross-entropy of logits along the class axis `dim` against `target`, reduced by `reduction` (the
+mean by default), as `torch.nn.functional.cross_entropy`.
 
-It applies log-softmax along `classAxis` and then `nll`. Shapes follow the
-`prefix ++ [classes] ++ suffix` contract documented on `nllUnreduced`.
+* Labels (`ClassTarget.labels`): `Op.logSoftmax` along `dim`, then `nll`, the mean over the
+  coordinates of the class-erased shape. The labels stay indices, with no target of the classes'
+  width at each coordinate, so the log-probabilities are those of `Op.logSoftmax`, normalized in
+  one level (`LogSoftmax.vec`). Where every exponential `exp (x j - x p)` of a fiber's tail, `p`
+  its largest logit, rounds to zero, the term at the label `p` and its gradient are zero: at the
+  binary64 logits `[0, -746, -746, -746, -746]` and the label `0` both are `0`, where
+  `log (1 + 4 exp (-746))` rounds to `2^-1074` and the weights form gives that term and the
+  gradient `-2^-1074`. The exact term there is at most about `(n - 1) u` for `n` classes and `u`
+  half the least subnormal: `2^-1075` in binary64, but `2^-25` in binary16, so up to about `9e-4`
+  over 30522 classes.
+* Weights (`ClassTarget.weights`): the registered operator `Op.crossEntropy`, `-Σ w log_softmax`
+  along `dim`, the mean over the class slices, with the two-level normalizer
+  (`LogSoftmax.twoLevelVec`). The eager and typed-graph backends keep the original logits inside
+  the loss, so a zero weight need not multiply an overflowing log-probability, and the weights
+  keep their gradients. The weights are not normalized.
 -/
 def crossEntropy {α : Type} [TorchLean.Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
-    {leading trailing : Shape} {classes : Nat}
-    (classAxis : Nat) (hClassAxis : classAxis = leading.rank)
-    (logits : Ref (m := m) (α := α) (leading ++ (Shape.dim classes trailing)))
-    (target : Ops.DataRef (m := m) (α := α) (Fin classes)
-      (leading ++ trailing))
-    (reduction : Reduction := .mean) :
+    {s : Shape} (dim : Nat) (logits : Ref (m := m) (α := α) s)
+    (target : ClassTarget (m := m) (α := α) s dim) (reduction : Reduction := .mean) :
     m (Ref (m := m) (α := α) Shape.scalar) :=
-  letI : Shape.AxisInBounds classAxis (leading ++ (Shape.dim classes trailing)) :=
-    Shape.AxisInBounds.mk <| by
-      rw [hClassAxis]
-      simp [Shape.rank_concat]
-  do
-  let logp ← Ops.apply (m := m) (α := α)
-      (.logSoftmax (s := leading ++ (Shape.dim classes trailing))
-        ⟨classAxis, Shape.AxisInBounds.proof⟩) (logits, ())
-  nll (m := m) (α := α) classAxis hClassAxis logp target (reduction := reduction)
+  match target, logits with
+  | .labels (leading := leading) (trailing := trailing) (classes := classes) labels, logits =>
+      letI : Shape.AxisInBounds leading.rank (leading ++ (Shape.dim classes trailing)) :=
+        ⟨by simp [Shape.rank_concat]⟩
+      do
+      let logp ← Ops.apply (m := m) (α := α)
+          (.logSoftmax (s := leading ++ (Shape.dim classes trailing))
+            ⟨leading.rank, Shape.AxisInBounds.proof⟩) (logits, ())
+      nll (m := m) (α := α) leading.rank rfl logp labels (reduction := some reduction)
+  | .weights (s := s) (dim := dim) (bounds := bounds) weights, logits =>
+      Ops.apply (m := m) (α := α)
+        (.crossEntropy (s := s) ⟨dim, bounds.proof⟩ reduction .logits) (logits, weights, ())
 
 /--
-Binary cross-entropy with logits (elementwise), using the stable identity:
-`BCEWithLogits(x,y) = y * softplus(-x) + (1-y) * softplus(x)`.
+Binary cross-entropy with logits, `torch.nn.functional.binary_cross_entropy_with_logits`: the
+elementwise `Op.binaryCrossEntropyWithLogits`, `y * softplus(-x) + (1-y) * softplus(x)` with a
+term of zero weight dropped, then `reduction`. A correct infinite logit costs zero, at `x = +∞,
+y = 1` and at `x = -∞, y = 0`, where the weighted sum would be the NaN `0 · ∞`. A wrong infinite
+logit costs `+∞`, and a NaN logit or target gives a NaN.
 
+The logits receive `g ((1 - y) σ(x) - y σ(-x))`, so the tail `σ(-x)` of a confident correct logit
+survives where `σ(x) - y` would round to zero, and the target receives `-(x g)`.
 Targets are expected in `[0,1]` (typically 0/1), same shape as `logits`.
 -/
-def bceWithLogits {α : Type} [TorchLean.Storage α] [Context α]
+def binaryCrossEntropyWithLogits {α : Type} [TorchLean.Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {s : Shape}
     (logits target : Ref (m := m) (α := α) s)
     (reduction : Reduction := .mean) :
     m (Ref (m := m) (α := α) Shape.scalar) := do
-  let onesT : Tensor α s := Tensor.full s (1 : α)
-  let ones ← Ops.const (m := m) (α := α) (s := s) onesT
-  let oneMinusY ← Ops.apply (m := m) (α := α) (.sub (s := s)) (ones, target, ())
-  let negLogits ← Ops.apply (m := m) (α := α) (.scale (s := s))
-      (logits, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar (-1))), ())
-  let spNeg ← Ops.apply (m := m) (α := α) (.softplus (s := s)) (negLogits, ())
-  let spPos ← Ops.apply (m := m) (α := α) (.softplus (s := s)) (logits, ())
-  let t1 ← Ops.apply (m := m) (α := α) (.mul (s := s)) (target, spNeg, ())
-  let t2 ← Ops.apply (m := m) (α := α) (.mul (s := s)) (oneMinusY, spPos, ())
-  let lossVec ← Ops.apply (m := m) (α := α) (.add (s := s)) (t1, t2, ())
-  Loss.reduce (m := m) (α := α) (s := s) lossVec reduction
+  let losses ← Ops.apply (m := m) (α := α) (.binaryCrossEntropyWithLogits (s := s))
+    (logits, target, ())
+  Loss.reduce (m := m) (α := α) (s := s) losses reduction
 
 end Loss
 

@@ -6,16 +6,19 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.NN.Autograd.Program
+public import TorchLean.NN.Loss
+public import TorchLean.Tensor.Cumulative
 public import TorchLean.Tensor.LinearAlgebra.Algorithms
-public import TorchLean.Tensor.Layers.Linear
+public import TorchLean.NN.Ops.Pure
 
 /-!
 # PCA (spec model)
 
 Principal Component Analysis is modeled as a centered linear projection: subtract a stored mean,
 then multiply by a matrix whose rows are the learned components. The transform and the inverse
-transform are exact operations on these parameters. Fitting is approximate, and its name says so:
-`fitLeadingComponent` estimates one leading component by power iteration.
+transform are closed-form functions of these parameters. Fitting is iterative and approximate,
+and its name says so: `fitLeadingComponent` estimates one leading component by power iteration.
 
 The maximum-variance formulation in Bishop's Section 12.1.1 is the definition we coded by hand:
 the leading component is a unit eigenvector for the largest eigenvalue of the sample covariance.
@@ -36,10 +39,17 @@ References:
 - scikit-learn 1.9.1, `sklearn.decomposition.PCA` (SVD solver, `explained_variance_`).
   https://scikit-learn.org/1.9/modules/generated/sklearn.decomposition.PCA.html
 
+The projection, the inverse transform and the reconstruction error are written once, in
+`PCA.project`, `PCA.reconstruct` and `PCA.squaredError`, with registered operators. Their gradients
+come from the tape and their values from the pure interpreter `Ops Id α`, which `forward`,
+`inverse` and `reconstructionError` evaluate. No backward pass is written by hand.
+
 ## Implementation status
 
-No API builder implements this model, and no theorem is proved about it. It is a reference
-definition only.
+No API builder implements this model, and no theorem is proved about it.
+`TorchLeanTest/Models/PCA.lean` checks the fit against scikit-learn's `PCA`, the tape gradients
+against PyTorch and central differences, and gradient descent on the reconstruction error, and
+`TorchLeanTest/CUDA/PCA.lean` runs that descent on CUDA.
 -/
 
 @[expose] public section
@@ -56,8 +66,8 @@ variable {α : Type} [Storage α] [Context α]
 /-- Parameters of a PCA model: `outDim` principal directions over `inDim` input coordinates, the
 mean used for centering and the variance that each direction explains.
 
-The layout follows the usual PCA API. `PCA.forward` (or `PCA.transform` for a batch) maps an
-input to `outDim` coordinates, and `PCA.inverse` maps coordinates back to `inDim`.
+The layout follows the usual PCA API. `PCA.forward` maps every input of a batch of any shape to
+`outDim` coordinates, and `PCA.inverse` maps coordinates back to `inDim`.
 -/
 structure PCA (α : Type) [Storage α]
     (inDim outDim : Nat) where
@@ -68,44 +78,80 @@ structure PCA (α : Type) [Storage α]
   /-- Covariance eigenvalue associated with each selected component. -/
   explainedVariance : Tensor α [outDim]
 
-/-- Center the input and project it onto the components: `y = components · (x - mean)`. -/
-def PCA.forward {inDim outDim : Nat}
-  (m : PCA α inDim outDim)
-  (input : Tensor α [inDim]) :
-  Tensor α [outDim] :=
-  let centered := input - m.mean
-  Tensor.contract m.components centered _ _ [outDim] .matVec
+namespace PCA
+section Programs
+open Ops
+variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
 
-/-- Inverse transform: reconstruct `x ≈ componentsᵀ · y + mean`. -/
-def PCA.inverse {inDim outDim : Nat}
-  (m : PCA α inDim outDim)
-  (reduced : Tensor α [outDim]) :
-  Tensor α [inDim] :=
-  let reconstructed := Tensor.contract reduced m.components _ _ [inDim] .vecMat
-  reconstructed + m.mean
+/-- The projection `components · (x - mean)`: a `.sub`, then one `.matmul` of the component matrix
+with the centered input. -/
+def project {inDim outDim : Nat}
+    (components : Ref (m := m) (α := α) [outDim, inDim]) (mean : Ref (m := m) (α := α) [inDim])
+    (input : Ref (m := m) (α := α) [inDim]) :
+    m (Ref (m := m) (α := α) [outDim]) := do
+  let centered ← Ops.apply (m := m) (α := α) .sub (input, mean, ())
+  Ops.apply (m := m) (α := α)
+    (.matmul (batchA := []) (batchB := []) (batch := []) (m := outDim) (n := inDim) (p := 1)
+      false true (fun h => nomatch h) (fun _ => rfl) Shape.BroadcastTo.proof
+      Shape.BroadcastTo.proof) (components, centered, ())
 
-/-- Gradients of `PCA.forward` with respect to its parameters and its input. -/
-structure PCA.Grads (α : Type) [Storage α] (inDim outDim : Nat) where
-  /-- Gradient with respect to the component matrix. -/
-  componentsGradient : Tensor α [outDim, inDim]
-  /-- Gradient with respect to the stored mean. -/
-  meanGradient : Tensor α [inDim]
-  /-- Gradient with respect to the input before centering. -/
-  inputGradient : Tensor α [inDim]
+/-- The inverse transform `componentsᵀ · y + mean`: one `.matmul` of the coordinates, as a row,
+with the component matrix, then an `.add`. -/
+def reconstruct {inDim outDim : Nat}
+    (components : Ref (m := m) (α := α) [outDim, inDim]) (mean : Ref (m := m) (α := α) [inDim])
+    (reduced : Ref (m := m) (α := α) [outDim]) :
+    m (Ref (m := m) (α := α) [inDim]) := do
+  let combination ← Ops.apply (m := m) (α := α)
+    (.matmul (batchA := []) (batchB := []) (batch := []) (m := 1) (n := outDim) (p := inDim)
+      true false (fun _ => rfl) (fun h => nomatch h) Shape.BroadcastTo.proof
+      Shape.BroadcastTo.proof) (reduced, components, ())
+  Ops.apply (m := m) (α := α) .add (combination, mean, ())
 
-/-- Backward pass of `PCA.forward`. The component gradient is the outer product
-`gradOutput ⊗ (x - mean)`, and the input and mean gradients are `componentsᵀ · gradOutput` and its
-negation. -/
-def PCA.backward {inDim outDim : Nat}
+/-- The squared reconstruction error `Σ_i (x - reconstruct (project x))_i²`. -/
+def squaredError {inDim outDim : Nat}
+    (components : Ref (m := m) (α := α) [outDim, inDim]) (mean : Ref (m := m) (α := α) [inDim])
+    (input : Ref (m := m) (α := α) [inDim]) :
+    m (Ref (m := m) (α := α) .scalar) := do
+  let reduced ← project (m := m) (α := α) components mean input
+  let reconstructed ← reconstruct (m := m) (α := α) components mean reduced
+  let residual ← Ops.apply (m := m) (α := α) .sub (input, reconstructed, ())
+  TorchLean.Loss.reduce (m := m) (α := α)
+    (← Ops.apply (m := m) (α := α) .mul (residual, residual, ())) .sum
+
+end Programs
+
+/-- The shapes of the parameters `[components, mean]` of `squaredErrorProgram`. -/
+abbrev parameterShapes (inDim outDim : Nat) : List Shape := [[outDim, inDim], [inDim]]
+
+/-- `squaredError` as a program over the components and the mean followed by the input, the
+argument order of `autograd.Program.grad`. -/
+def squaredErrorProgram (inDim outDim : Nat) :
+    ∀ {β : Type}, [Storage β] → [Context β] →
+      Program β (parameterShapes inDim outDim ++ [[inDim]]) .scalar :=
+  fun {β} _ _ {m} _ _ => fun components mean input =>
+    squaredError (α := β) (m := m) components mean input
+
+end PCA
+
+/-- Center every input of `input : batchShape ++ [inDim]` and project it onto the components:
+`y = components · (x - mean)`, `project` in the pure interpreter on each input, at the batch shape.
+`batchShape := []` projects one input and `[n]` the `n` rows of a matrix. -/
+def PCA.forward {inDim outDim : Nat} {batchShape : Shape}
   (m : PCA α inDim outDim)
-  (input : Tensor α [inDim])
-  (gradOutput : Tensor α [outDim]) :
-  Grads α inDim outDim :=
-  let centered := input - m.mean
-  let gradInput := Tensor.contract gradOutput m.components _ _ [inDim] .vecMat
-  { componentsGradient := Linear.weightsDeriv centered gradOutput
-    meanGradient := Tensor.neg gradInput
-    inputGradient := gradInput }
+  (input : Tensor α (batchShape ++ [inDim])) :
+  Tensor α (batchShape ++ [outDim]) :=
+  Tensor.mapLeading batchShape
+    (fun x => Id.run (project (m := Id) (α := α) m.components m.mean x)) input
+
+/-- Inverse transform: reconstruct `x ≈ componentsᵀ · y + mean` from every coordinate vector of
+`reduced : batchShape ++ [outDim]`, `reconstruct` in the pure interpreter on each, at the batch
+shape. -/
+def PCA.inverse {inDim outDim : Nat} {batchShape : Shape}
+  (m : PCA α inDim outDim)
+  (reduced : Tensor α (batchShape ++ [outDim])) :
+  Tensor α (batchShape ++ [inDim]) :=
+  Tensor.mapLeading batchShape
+    (fun y => Id.run (reconstruct (m := Id) (α := α) m.components m.mean y)) reduced
 
 /-- Approximate one leading PCA component with deterministic multistart power iteration.
 
@@ -128,27 +174,27 @@ def PCA.fitLeadingComponent {nSamples inDim : Nat}
   (hSamples : 1 < nSamples) (hDim : 0 < inDim) :
   PCA α inDim 1 :=
   -- The mean sums over axis 0, which `hSamples` makes nonempty.
-  have inst : Shape.HasNonemptyAxis 0 (Shape.dim nSamples (Shape.dim inDim Shape.scalar)) := by
-    apply Shape.hasNonemptyAxis_zero_of_ne
+  have inst : Shape.NonemptyAxis 0 (Shape.dim nSamples (Shape.dim inDim Shape.scalar)) := by
+    apply Shape.nonemptyAxis_zero_of_ne
     intro h
     subst nSamples
     simp at hSamples
-  let mean : Tensor α [inDim] := Tensor.map (Context.divNat · nSamples)
-    (castShape (reduce .sum data [⟨0, inst.proof.axisInBounds.proof⟩] false)
+  let mean : Tensor α [inDim] := Tensor.map (Algebraic.divNat · nSamples)
+    (castShape (reduce .sum data [⟨0, inst.axisInBounds.proof⟩] false)
       (Shape.reduce_singleton _ _))
 
-  let centeredData := Tensor.dim (fun i => Tensor.unstack data i - mean)
+  let centeredData := Tensor.stackLeading (fun i => Tensor.unstack data i - mean)
 
   -- Sample covariance Xᵀ X / (n - 1). The n - 1 (Bessel's correction) makes it unbiased.
   let covariance := Tensor.matmul (Tensor.permute centeredData
       (Shape.adjacentSwap [nSamples, inDim] 0) [inDim, nSamples]) centeredData
-  let covarianceScaled := Tensor.scale covariance (Context.divNat 1 (nSamples - 1))
+  let covarianceScaled := Tensor.scale covariance (Algebraic.divNat 1 (nSamples - 1))
 
   -- Rescale before taking squared norms, which otherwise lose very small or large covariance.
   let coordinates := List.finRange inDim
   let matrixScale := coordinates.foldl (fun largest i =>
     coordinates.foldl (fun largest j =>
-      Max.max largest (MathFunctions.abs (getScalar (Tensor.unstack covarianceScaled i) j)))
+      Max.max largest (Algebraic.abs (getScalar (Tensor.unstack covarianceScaled i) j)))
         largest) 0
   let (iterationMatrix, restoreScale) := if matrixScale > 0 then
     (Tensor.map (fun value => value / matrixScale) covarianceScaled, matrixScale)
@@ -167,19 +213,13 @@ def PCA.fitLeadingComponent {nSamples inDim : Nat}
   let oriented := Tensor.scale eigenvector sign
 
   {
-    components := Tensor.dim (fun _ => oriented),
+    components := Tensor.stackLeading (fun _ => oriented),
     mean := mean,
-    explainedVariance := Tensor.dim (fun _ => Tensor.scalar eigenvalue)
+    explainedVariance := Tensor.stackLeading (fun _ => Tensor.scalar eigenvalue)
   }
 
-/-- Apply a fitted PCA transform to a batch of samples. -/
-def PCA.transform {nSamples inDim outDim : Nat}
-  (m : PCA α inDim outDim)
-  (data : Tensor α [nSamples, inDim]) :
-  Tensor α [nSamples, outDim] :=
-  Tensor.dim (fun i => forward m (Tensor.unstack data i))
-
-/-- Reconstruction error: `||x - inverse(transform(x))||_2^2` (sum of squared coordinates).
+/-- Reconstruction error: `||x - inverse(forward(x))||_2^2` (sum of squared coordinates),
+`squaredError` in the pure interpreter.
 
 PyTorch analogy: `torch.sum((x - x_hat) ** 2)`.
 -/
@@ -187,20 +227,14 @@ def PCA.reconstructionError {inDim outDim : Nat}
   (m : PCA α inDim outDim)
   (input : Tensor α [inDim]) :
   α :=
-  let reduced := forward m input
-  let reconstructed := inverse m reduced
-  let error := input - reconstructed
-  let squaredError := Tensor.square error
-  item (castShape (reduce .sum squaredError [⟨0, by simp⟩] false) (Shape.reduce_singleton _ _))
+  (Id.run (squaredError (m := Id) (α := α) m.components m.mean input)).item
 
-/-- Cumulative explained variance, obtained by prefix-summing `explainedVariance`. -/
+/-- Cumulative explained variance: the prefix sums of `explainedVariance` (`Tensor.cumsum`). -/
 def PCA.cumulativeExplainedVariance {α : Type} [Add α] [Zero α]
     [Storage α]
     {inDim outDim : Nat} (m : PCA α inDim outDim) :
     Tensor α [outDim] :=
-  (Sequence.mapAccum outDim (0 : α) fun i total =>
-    let next := total + Tensor.getScalar m.explainedVariance i
-    (next, next)).2
+  Tensor.cumsum m.explainedVariance ⟨0, Nat.zero_lt_one⟩
 
 
 end TorchLean

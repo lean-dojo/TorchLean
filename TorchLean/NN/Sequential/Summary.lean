@@ -28,14 +28,6 @@ namespace nn
 private def elementCount (shapes : List Shape) : Nat :=
   shapes.foldl (fun acc s => acc + Shape.size s) 0
 
-/-- Number of trainable scalar elements in a model-state shape list. -/
-private def trainableCount (shapes : List Shape) (flags : Array Bool) : Nat :=
-  let rec go : List Shape → Nat → Nat
-    | .nil, _ => 0
-    | .cons shape rest, index =>
-        (if flags[index]?.getD false then Shape.size shape else 0) + go rest (index + 1)
-  go shapes 0
-
 /-- Display a shape as a bracketed list of its dimensions, or as `scalar` when it has none. -/
 private def shapeDisplay (shape : Shape) : String :=
   match shape with
@@ -54,9 +46,9 @@ structure LayerSummary where
   /-- User-facing layer kind string. -/
   kind : String
   /-- Checked input shape for this layer. -/
-  input : Shape
+  inputShape : Shape
   /-- Checked output shape for this layer. -/
-  output : Shape
+  outputShape : Shape
   /-- Trainable parameter and persistent-buffer shapes owned by this layer. -/
   stateShapes : Array Shape
   /-- Number of trainable scalar parameters in this layer. -/
@@ -68,8 +60,8 @@ namespace LayerSummary
 
 /-- One-line rendering of one layer summary. -/
 @[no_expose] def render (summary : LayerSummary) : String :=
-  s!"  [{summary.index}] {summary.kind}: {shapeDisplay summary.input} -> " ++
-    s!"{shapeDisplay summary.output} params={summary.parameterCount}, " ++
+  s!"  [{summary.index}] {summary.kind}: {shapeDisplay summary.inputShape} -> " ++
+    s!"{shapeDisplay summary.outputShape} params={summary.parameterCount}, " ++
     s!"state={summary.stateElementCount} " ++
     shapeArrayString summary.stateShapes
 
@@ -81,9 +73,9 @@ end LayerSummary
 /-- Summary of a whole sequential model: its shapes, its layers in order and their totals. -/
 structure ModelSummary where
   /-- Checked input shape for the full model. -/
-  input : Shape
+  inputShape : Shape
   /-- Checked output shape for the full model. -/
-  output : Shape
+  outputShape : Shape
   /-- Per-layer summaries in order. -/
   layers : Array LayerSummary
   /-- Total number of layers in the sequential model. -/
@@ -97,8 +89,8 @@ namespace ModelSummary
 
 /-- Header line for the model summary. -/
 @[no_expose] def header (summary : ModelSummary) : String :=
-  s!"Sequential: {shapeDisplay summary.input} -> " ++
-    s!"{shapeDisplay summary.output}, " ++
+  s!"Sequential: {shapeDisplay summary.inputShape} -> " ++
+    s!"{shapeDisplay summary.outputShape}, " ++
     s!"layers={summary.layerCount}, params={summary.totalParameterCount}, " ++
     s!"state={summary.totalStateElementCount}"
 
@@ -120,10 +112,10 @@ private def layerSummaries :
       let row : LayerSummary :=
         { index := i
           kind := layer.kind
-          input := σ
-          output := τ'
+          inputShape := σ
+          outputShape := τ'
           stateShapes := layer.stateShapes.toArray
-          parameterCount := trainableCount layer.stateShapes layer.requiresGrad
+          parameterCount := layer.roles.trainableSize
           stateElementCount := elementCount layer.stateShapes }
       layerSummaries (i + 1) rest (rows.push row)
 
@@ -132,8 +124,8 @@ private def layerSummaries :
   Sequential.validate model
   let layers := layerSummaries 0 model #[]
   pure
-    { input := σ
-      output := τ
+    { inputShape := σ
+      outputShape := τ
       layers := layers
       layerCount := layers.size
       totalParameterCount := layers.foldl (fun total layer => total + layer.parameterCount) 0

@@ -48,7 +48,7 @@ structure VocabularyEntry where
 deriving Repr, DecidableEq
 
 /-- One ranked merge from GPT-2's `merges.txt`. Lower rank is applied earlier. -/
-structure MergeRank where
+structure Merge where
   /-- Left symbol. -/
   left : String
   /-- Right symbol. -/
@@ -63,7 +63,7 @@ structure Tables where
   /-- Token vocabulary as loaded from `vocab.json`. -/
   vocabulary : Array VocabularyEntry
   /-- Ranked merge table from `merges.txt`. -/
-  merges : Array MergeRank
+  merges : Array Merge
   /-- Fast token-to-id lookup derived from `vocabulary`. -/
   tokenIds : Std.HashMap String Nat := Std.HashMap.emptyWithCapacity
   /-- Fast id-to-token lookup derived from `vocabulary`. -/
@@ -157,7 +157,7 @@ def isRegexOther (c : Char) : Bool :=
   !Unicode.isRegexWhitespace c && !Unicode.isLetter c && !Unicode.isNumber c
 
 /-- Test whether a character belongs to one of the GPT-2 regex classes. -/
-def matchesRegexClass (cls : RegexClass) (c : Char) : Bool :=
+def isInRegexClass (cls : RegexClass) (c : Char) : Bool :=
   match cls with
   | .letter => Unicode.isLetter c
   | .number => Unicode.isNumber c
@@ -177,14 +177,14 @@ def consumeContraction? : List Char → Option (String × List Char)
 /-- Consume one GPT-2 letter/number/other run, allowing a leading ASCII space. -/
 def consumeClassRun? (cls : RegexClass) : List Char → Option (String × List Char)
   | List.cons ' ' (List.cons c rest) =>
-      if matchesRegexClass cls c then
-        let (body, rest') := (c :: rest).span (matchesRegexClass cls)
+      if isInRegexClass cls c then
+        let (body, rest') := (c :: rest).span (isInRegexClass cls)
         some (String.ofList (' ' :: body), rest')
       else
         none
   | List.cons c rest =>
-      if matchesRegexClass cls c then
-        let (body, rest') := (c :: rest).span (matchesRegexClass cls)
+      if isInRegexClass cls c then
+        let (body, rest') := (c :: rest).span (isInRegexClass cls)
         some (String.ofList body, rest')
       else
         none
@@ -226,7 +226,7 @@ leading space, then whitespace not followed by a non-space character, and last a
 run. The fuel keeps the definition total, and `pretokenize` supplies enough of it for the whole
 input.
 -/
-def pretokenizeWithFuel : Nat → List Char → List String
+def pretokenize.go : Nat → List Char → List String
   | 0, _ => []
   | _fuel + 1, List.nil => []
   | fuel + 1, xs =>
@@ -237,18 +237,18 @@ def pretokenizeWithFuel : Nat → List Char → List String
         consumeLookaheadWhitespace? xs <|>
         consumeWhitespaceRun? xs
       match fragment? with
-      | some (token, rest) => token :: pretokenizeWithFuel fuel rest
+      | some (token, rest) => token :: go fuel rest
       | none => []
 
 /-- Split a string into GPT-2-style pre-token fragments. -/
 def pretokenize (s : String) : List String :=
   let cs := s.toList
-  pretokenizeWithFuel (cs.length + 1) cs
+  pretokenize.go (cs.length + 1) cs
 
 /-! ## BPE Merging -/
 
 /-- Look up a token id in a loaded tokenizer. -/
-def tokenId? (tokenizer : Tables) (token : String) : Option Nat :=
+def Tables.tokenId? (tokenizer : Tables) (token : String) : Option Nat :=
   tokenizer.tokenIds[token]?
 
 /-- Look up the token spelling for a token id. -/
@@ -261,7 +261,7 @@ def mergeRank? (tokenizer : Tables) (left right : String) : Option Nat :=
 
 /-- Find the adjacent pair with the lowest merge rank in a symbol list, the leftmost on a tie, or
 `none` when no adjacent pair has a rank. -/
-def bestMerge? (tokenizer : Tables) : List String → Option MergeRank
+def bestMerge? (tokenizer : Tables) : List String → Option Merge
   | left :: right :: rest =>
       let here := (mergeRank? tokenizer left right).map fun rank =>
         { left, right, rank }
@@ -295,7 +295,7 @@ def applyMerges (tokenizer : Tables) : Nat → List String → List String
 /-- Look up the token id of a BPE piece, failing with an error that names the piece when it is
 absent from the vocabulary. -/
 def requireTokenId (tokenizer : Tables) (piece : String) : Except String Nat :=
-  match tokenId? tokenizer piece with
+  match Tables.tokenId? tokenizer piece with
   | some id => pure id
   | none => throw s!"BPE piece is absent from vocabulary: {repr piece}"
 
@@ -323,7 +323,7 @@ def tokensByIdFromVocabulary (vocabulary : Array VocabularyEntry) :
     Std.HashMap.emptyWithCapacity
 
 /-- Build the pair-to-rank lookup table stored in a loaded GPT-2 BPE tokenizer. -/
-def mergeRanksFromMerges (merges : Array MergeRank) :
+def mergeRanksFromMerges (merges : Array Merge) :
     Std.HashMap (String × String) Nat :=
   merges.foldl
     (fun mergeRanks merge =>
@@ -332,7 +332,7 @@ def mergeRanksFromMerges (merges : Array MergeRank) :
 
 /-- Assemble a tokenizer and its lookup maps from parsed GPT-2 vocabulary and merge tables. -/
 def buildTables (vocabulary : Array VocabularyEntry)
-    (merges : Array MergeRank) : Tables :=
+    (merges : Array Merge) : Tables :=
   { vocabulary
     merges := merges
     tokenIds := tokenIdsFromVocabulary vocabulary
@@ -350,17 +350,15 @@ structure Tokenizer where
   private mk ::
   private representation : Tables
   private isCanonical :
-    representation =
-      buildTables representation.vocabulary representation.merges
+    buildTables representation.vocabulary representation.merges = representation
 
 namespace Tokenizer
 
 /-- Wrap a canonical GPT-2 BPE representation at the public API boundary. -/
 opaque create (representation : GPT2BPE.Tables)
     (isCanonical :
-      representation =
-        GPT2BPE.buildTables
-          representation.vocabulary representation.merges) :
+      GPT2BPE.buildTables representation.vocabulary representation.merges =
+        representation) :
     Tokenizer :=
   ⟨representation, isCanonical⟩
 
@@ -377,7 +375,7 @@ def Tokenizer.vocabularySize (tokenizer : Tokenizer) : Nat :=
 
 /-- Look up a complete vocabulary token, including special tokens, without splitting it as text. -/
 def Tokenizer.tokenId? (tokenizer : Tokenizer) (token : String) : Option Nat :=
-  GPT2BPE.tokenId? (Tokenizer.view tokenizer) token
+  GPT2BPE.Tables.tokenId? (Tokenizer.view tokenizer) token
 
 /-- Encode text using the loaded GPT-2 BPE files. -/
 def encode (tokenizer : Tokenizer) (text : String) : Except String (Array Nat) := do
@@ -430,7 +428,7 @@ def skipJsonWs (cs : Array Char) (i : Nat) : Nat :=
     return j
 
 /-- Interpret one hexadecimal digit from a JSON unicode escape. -/
-def hexVal? (c : Char) : Option Nat :=
+def parseJsonStringAt.parseHex4?.hexVal? (c : Char) : Option Nat :=
   let n := c.toNat
   if 48 ≤ n && n ≤ 57 then
     some (n - 48)
@@ -442,19 +440,19 @@ def hexVal? (c : Char) : Option Nat :=
     none
 
 /-- Parse four hexadecimal digits starting at `i`. -/
-def parseHex4? (cs : Array Char) (i : Nat) : Option Nat := do
-  let a ← hexVal? (charAtOrNull cs i)
-  let b ← hexVal? (charAtOrNull cs (i + 1))
-  let c ← hexVal? (charAtOrNull cs (i + 2))
-  let d ← hexVal? (charAtOrNull cs (i + 3))
+def parseJsonStringAt.parseHex4? (cs : Array Char) (i : Nat) : Option Nat := do
+  let a ← parseHex4?.hexVal? (charAtOrNull cs i)
+  let b ← parseHex4?.hexVal? (charAtOrNull cs (i + 1))
+  let c ← parseHex4?.hexVal? (charAtOrNull cs (i + 2))
+  let d ← parseHex4?.hexVal? (charAtOrNull cs (i + 3))
   some (((a * 16 + b) * 16 + c) * 16 + d)
 
 /-- Combine a JSON UTF-16 surrogate pair into one Unicode code point. -/
-def combineSurrogate (hi lo : Nat) : Nat :=
+def parseJsonStringAt.combineSurrogate (hi lo : Nat) : Nat :=
   0x10000 + ((hi - 0xD800) * 0x400) + (lo - 0xDC00)
 
 /-- Fuel-bounded worker for JSON string parsing with escape handling. -/
-def parseJsonStringWithFuel (cs : Array Char) : Nat → Nat → List Char →
+def parseJsonStringAt.go (cs : Array Char) : Nat → Nat → List Char →
     Except String (String × Nat)
   | 0, _, _ => throw "vocab.json: string parser exhausted fuel"
   | fuel + 1, i, acc =>
@@ -470,14 +468,14 @@ def parseJsonStringWithFuel (cs : Array Char) : Nat → Nat → List Char →
             throw "vocab.json: unterminated JSON escape"
           else
             match charAtOrNull cs j with
-            | '"' => parseJsonStringWithFuel cs fuel (j + 1) ('"' :: acc)
-            | '\\' => parseJsonStringWithFuel cs fuel (j + 1) ('\\' :: acc)
-            | '/' => parseJsonStringWithFuel cs fuel (j + 1) ('/' :: acc)
-            | 'b' => parseJsonStringWithFuel cs fuel (j + 1) ('\x08' :: acc)
-            | 'f' => parseJsonStringWithFuel cs fuel (j + 1) ('\x0c' :: acc)
-            | 'n' => parseJsonStringWithFuel cs fuel (j + 1) ('\n' :: acc)
-            | 'r' => parseJsonStringWithFuel cs fuel (j + 1) ('\r' :: acc)
-            | 't' => parseJsonStringWithFuel cs fuel (j + 1) ('\t' :: acc)
+            | '"' => go cs fuel (j + 1) ('"' :: acc)
+            | '\\' => go cs fuel (j + 1) ('\\' :: acc)
+            | '/' => go cs fuel (j + 1) ('/' :: acc)
+            | 'b' => go cs fuel (j + 1) ('\x08' :: acc)
+            | 'f' => go cs fuel (j + 1) ('\x0c' :: acc)
+            | 'n' => go cs fuel (j + 1) ('\n' :: acc)
+            | 'r' => go cs fuel (j + 1) ('\r' :: acc)
+            | 't' => go cs fuel (j + 1) ('\t' :: acc)
             | 'u' =>
                 match parseHex4? cs (j + 1) with
                 | none => throw "vocab.json: invalid unicode escape"
@@ -489,7 +487,7 @@ def parseJsonStringWithFuel (cs : Array Char) : Nat → Nat → List Char →
                       match parseHex4? cs (afterHi + 2) with
                       | some lo =>
                           if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
-                            parseJsonStringWithFuel cs fuel (afterHi + 6)
+                            go cs fuel (afterHi + 6)
                               (Char.ofNat (combineSurrogate hi lo) :: acc)
                           else
                             throw "vocab.json: invalid low surrogate"
@@ -497,18 +495,18 @@ def parseJsonStringWithFuel (cs : Array Char) : Nat → Nat → List Char →
                     else if 0xD800 ≤ hi && hi ≤ 0xDFFF then
                       throw "vocab.json: unpaired unicode surrogate"
                     else
-                      parseJsonStringWithFuel cs fuel afterHi (Char.ofNat hi :: acc)
+                      go cs fuel afterHi (Char.ofNat hi :: acc)
             | esc => throw s!"vocab.json: unsupported escape \\{esc}"
         else if c.toNat < 32 then
           throw "vocab.json: unescaped control character in string"
         else
-          parseJsonStringWithFuel cs fuel (i + 1) (c :: acc)
+          go cs fuel (i + 1) (c :: acc)
 
 /-- Parse a JSON string beginning at index `i`. -/
 def parseJsonStringAt (cs : Array Char) (i : Nat) : Except String (String × Nat) := do
   if charAtOrNull cs i != '"' then
     throw "vocab.json: expected JSON string"
-  parseJsonStringWithFuel cs (cs.size - i + 1) (i + 1) []
+  parseJsonStringAt.go cs (cs.size - i + 1) (i + 1) []
 
 /-- Parse a natural-number literal beginning at index `i`. -/
 def parseNatAt (cs : Array Char) (i : Nat) : Except String (Nat × Nat) := do
@@ -532,7 +530,7 @@ def parseNatAt (cs : Array Char) (i : Nat) : Except String (Nat × Nat) := do
     throw "vocab.json: expected natural number"
 
 /-- Finish the object only when its closing brace is followed by JSON whitespace. -/
-def finishVocabulary (cs : Array Char) (closing : Nat) (entries : Array VocabularyEntry) :
+def parseVocabularyText.finish (cs : Array Char) (closing : Nat) (entries : Array VocabularyEntry) :
     Except String (Array VocabularyEntry) :=
   if skipJsonWs cs (closing + 1) == cs.size then
     pure entries
@@ -540,7 +538,7 @@ def finishVocabulary (cs : Array Char) (closing : Nat) (entries : Array Vocabula
     throw "vocab.json: unexpected content after object"
 
 /-- Fuel-bounded loop for the specialized GPT-2 `vocab.json` object parser. -/
-def parseVocabularyTextLoop (cs : Array Char) :
+def parseVocabularyText.go (cs : Array Char) :
     Nat → Nat → Array VocabularyEntry → Except String (Array VocabularyEntry)
   | 0, _, _ => throw "vocab.json: parser exhausted fuel"
   | fuel + 1, i, acc => do
@@ -548,7 +546,7 @@ def parseVocabularyTextLoop (cs : Array Char) :
       if i ≥ cs.size then
         throw "vocab.json: unexpected end of file"
       else if charAtOrNull cs i == '}' then
-        finishVocabulary cs i acc
+        finish cs i acc
       else
         let (tok, i) ← parseJsonStringAt cs i
         let i := skipJsonWs cs i
@@ -563,9 +561,9 @@ def parseVocabularyTextLoop (cs : Array Char) :
             if charAtOrNull cs (skipJsonWs cs (i + 1)) == '}' then
               throw "vocab.json: trailing comma"
             else
-              parseVocabularyTextLoop cs fuel (i + 1) acc
+              go cs fuel (i + 1) acc
           else if charAtOrNull cs i == '}' then
-            finishVocabulary cs i acc
+            finish cs i acc
           else
             throw "vocab.json: expected ',' or '}'"
 
@@ -575,7 +573,7 @@ def parseVocabularyText (s : String) : Except String (Array VocabularyEntry) := 
   let i := skipJsonWs cs 0
   if charAtOrNull cs i != '{' then
     throw "vocab.json: expected top-level object"
-  let vocabulary ← parseVocabularyTextLoop cs (cs.size + 1) (i + 1) #[]
+  let vocabulary ← parseVocabularyText.go cs (cs.size + 1) (i + 1) #[]
   let mut tokens : Std.HashMap String Nat := {}
   let mut ids : Std.HashMap Nat String := {}
   for entry in vocabulary do
@@ -590,7 +588,7 @@ def parseVocabularyText (s : String) : Except String (Array VocabularyEntry) := 
   pure vocabulary
 
 /-- Parse one `merges.txt` line, skipping the version header and blank lines. -/
-def parseMergeLine (rank : Nat) (line : String) : Except String (Option MergeRank) :=
+def parseMergeLine (rank : Nat) (line : String) : Except String (Option Merge) :=
   let s := line.trimAscii.toString
   if s.isEmpty || String.isPrefixOf "#version:" s then
     pure none
@@ -604,7 +602,7 @@ def parseMergeLine (rank : Nat) (line : String) : Except String (Option MergeRan
         s!"merges.txt line {rank + 1}: expected two whitespace-separated symbols"
 
 /-- Parse GPT-2 `merges.txt`, retaining hash-prefixed symbols and rejecting malformed pairs. -/
-def parseMerges (s : String) : Except String (Array MergeRank) := do
+def parseMerges (s : String) : Except String (Array Merge) := do
   let lines := s.splitOn "\n"
   let parsed ← lines.zipIdx.mapM (fun (line, rank) => parseMergeLine rank line)
   pure (parsed.filterMap id).toArray

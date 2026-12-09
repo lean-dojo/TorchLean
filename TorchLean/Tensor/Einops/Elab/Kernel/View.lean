@@ -28,7 +28,6 @@ open Lean
 open Lean.Elab
 open Lean.Elab.Term
 open Lean.Meta
-open Tensor (Rep)
 
 /--
 Compile one logical operand read, optionally through a certified source view.
@@ -88,7 +87,7 @@ def compileInputViewRead
       -- Read the source, natively when its shape allows, and transport the read by `hRead`.
       let sourceTensorType ← whnf (← inferType sourceTensor)
       let sourceTensorType := sourceTensorType.consumeMData
-      unless sourceTensorType.isAppOfArity ``Rep 3 do
+      unless sourceTensorType.isAppOfArity ``Tensor 3 do
         throwError
           "internal error: a fused einsum input view has a non-tensor source"
       let sourceShape := sourceTensorType.getAppArgs[1]!
@@ -106,7 +105,7 @@ def compileInputViewRead
       let hLogicalValue := mkApp hRead certifiedInputIndex
       let hValue ← mkAppM ``Eq.trans #[hSourceValue, hLogicalValue]
       let logicalValue ←
-        mkAppM ``Rep.getFlat #[logicalTensor, certifiedInputIndex]
+        mkAppM ``Tensor.getFlat #[logicalTensor, certifiedInputIndex]
       let hValue ←
         withTransparency .all <|
           mkExpectedTypeHint hValue (← mkEq sourceValue logicalValue)

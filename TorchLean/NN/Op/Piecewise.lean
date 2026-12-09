@@ -13,7 +13,7 @@ public import Mathlib.Analysis.SpecialFunctions.Complex.LogDeriv
 import Mathlib.Analysis.Calculus.Deriv.Prod
 
 /-!
-# Derivatives of copysign, fmax, fmin, atan2, max and min, and conventions at kinks
+# Derivatives of copysign, fmax, fmin, atan2, maximum, minimum and clamp, and conventions at kinks
 
 We prove that the stored backward of `copysign`, `fmax`, `fmin` and `atan2` is the adjoint of the
 Fréchet derivative of the real forward on the exact set where that derivative exists and the
@@ -30,12 +30,22 @@ and `atan2`, state the stored backwards over the reals as `@[op_deriv_simps]` eq
 close the `derivative` certificates with `op_deriv` and the `convention` certificates with
 `simp only`.
 
-For `max` and `min` we prove the joint `derivative` certificate off ties from
+For `maximum` and `minimum` we prove the joint `derivative` certificate off ties from
 `TorchLean.Op.pointwise₂_backward_eq_adjoint`, and at a tie we record that the stored backward
-gives each input half of the cotangent. For `relu`, `abs`, `leakyReLU`, `elu` and `clamp` we state
-the stored backward at every input, and for `smoothAbs` at a zero entry, in `convention`
-certificates whose docstrings say which one-sided derivative, or which mean of the two, the stored
-value is `δ` times at each kink, a point where both one-sided derivatives exist and differ.
+gives each input half of the cotangent. Where both inputs are one node, the `prepared` certificates
+`maximum_alias_pullback` and `minimum_alias_pullback` show that the alias rule's pullback is the
+pullback of the diagonal map, the sum of the two contributions, which is the cotangent.
+
+For `clamp` at each choice of bounds and either tie rule we prove the `derivative` certificate in
+its value inputs off the points where it selects among equal operands, from
+`TorchLean.Op.pointwise_backward_eq_adjoint`, `TorchLean.Op.pointwise₂_backward_eq_adjoint` and a
+three-input form of them. At frozen bounds with `hi < lo` the forward is the constant `hi` and the
+certificate holds at every input.
+
+For `relu`, `abs`, `leakyReLU`, `elu` and `clamp` we state the stored backward at every input, and
+for `smoothAbs` at a zero entry, in `convention` certificates whose docstrings say which one-sided
+derivative, or which mean of the two, the stored value is `δ` times at each kink, a point where
+both one-sided derivatives exist and differ.
 `Activation.hasDerivAt_celu` proves that `elu` at CELU's scalars has no kink.
 -/
 
@@ -48,23 +58,23 @@ namespace TorchLean
 namespace Context
 
 /-- Over the reals, `copysign x y` is `-|x|` where `y` is negative and `|x|` elsewhere. -/
-theorem copysign_real (x y : ℝ) : Context.copysign x y = if y < 0 then -|x| else |x| := by
+theorem copysign_real (x y : ℝ) : Algebraic.copysign x y = if y < 0 then -|x| else |x| := by
   show (if 0 > y then -|x| else |x|) = _
   by_cases h : y < 0 <;> simp [h]
 
 /-- Over the reals, `copysign x y` is `-|x|` for negative `y`. -/
-theorem copysign_of_neg {y : ℝ} (x : ℝ) (hy : y < 0) : Context.copysign x y = -|x| := by
+theorem copysign_of_neg {y : ℝ} (x : ℝ) (hy : y < 0) : Algebraic.copysign x y = -|x| := by
   rw [copysign_real, ite_eq_left hy]
 
 /-- Over the reals, `copysign x y` is `|x|` for nonnegative `y`. -/
-theorem copysign_of_nonneg {y : ℝ} (x : ℝ) (hy : 0 ≤ y) : Context.copysign x y = |x| := by
+theorem copysign_of_nonneg {y : ℝ} (x : ℝ) (hy : 0 ≤ y) : Algebraic.copysign x y = |x| := by
   rw [copysign_real, ite_eq_right (not_lt.mpr hy)]
 
 /-- Over the reals, the stored tangent of `copysign x y` along `x` is `sign x` times the sign
 factor of `y` (`-1` for negative `y`, `1` elsewhere) times `dx`. -/
-theorem copysignTangent_real (x y dx : ℝ) :
-    Context.copysignTangent x y dx = Real.sign x * (if y < 0 then -1 else 1) * dx := by
-  unfold Context.copysignTangent
+theorem copysignJVP_real (x y dx : ℝ) :
+    Context.copysignJVP x y dx = Real.sign x * (if y < 0 then -1 else 1) * dx := by
+  unfold Context.copysignJVP
   rw [copysign_real, copysign_real, abs_one]
   rcases lt_trichotomy x 0 with hx | rfl | hx <;> rcases lt_or_ge y 0 with hy | hy
   · norm_num [hx, hy, hx.ne, Real.sign_of_neg hx]
@@ -74,23 +84,23 @@ theorem copysignTangent_real (x y dx : ℝ) :
   · norm_num [not_lt.mpr hx.le, hy, hx.ne', Real.sign_of_pos hx]
   · norm_num [not_lt.mpr hx.le, not_lt.mpr hy, hx.ne', Real.sign_of_pos hx]
 
-/-- Over the reals, the test `fmaxTakesFirst x y`, by which `fmax x y` takes its first operand,
+/-- Over the reals, the test `isFmaxFirst x y`, by which `fmax x y` takes its first operand,
 holds exactly where `y ≤ x`. -/
-theorem fmaxTakesFirst_real (x y : ℝ) : Context.fmaxTakesFirst x y = decide (y ≤ x) := by
+theorem isFmaxFirst_real (x y : ℝ) : Context.isFmaxFirst x y = decide (y ≤ x) := by
   rcases lt_trichotomy x y with h | rfl | h
-  · simp [Context.fmaxTakesFirst, Context.gtBool, h, not_le.mpr h]
-  · simp [Context.fmaxTakesFirst, Context.gtBool]
+  · simp [Context.isFmaxFirst, Context.isGreater, h, not_le.mpr h]
+  · simp [Context.isFmaxFirst, Context.isGreater]
     exact le_total _ _
-  · simp [Context.fmaxTakesFirst, Context.gtBool, h, lt_asymm h, h.le]
+  · simp [Context.isFmaxFirst, Context.isGreater, h, lt_asymm h, h.le]
 
-/-- Over the reals, the test `fminTakesFirst x y`, by which `fmin x y` takes its first operand,
+/-- Over the reals, the test `isFminFirst x y`, by which `fmin x y` takes its first operand,
 holds exactly where `x ≤ y`. -/
-theorem fminTakesFirst_real (x y : ℝ) : Context.fminTakesFirst x y = decide (x ≤ y) := by
+theorem isFminFirst_real (x y : ℝ) : Context.isFminFirst x y = decide (x ≤ y) := by
   rcases lt_trichotomy x y with h | rfl | h
-  · simp [Context.fminTakesFirst, Context.gtBool, h, lt_asymm h, h.le]
-  · simp [Context.fminTakesFirst, Context.gtBool]
+  · simp [Context.isFminFirst, Context.isGreater, h, lt_asymm h, h.le]
+  · simp [Context.isFminFirst, Context.isGreater]
     exact le_total _ _
-  · simp [Context.fminTakesFirst, Context.gtBool, h, not_le.mpr h]
+  · simp [Context.isFminFirst, Context.isGreater, h, not_le.mpr h]
 
 end Context
 
@@ -98,20 +108,26 @@ namespace Numeric
 
 /-- Over the reals, the stored angle tangent is `(x dy - y dx) / (x² + y²)`, zero at the
 origin. -/
-theorem angleTangent_real (x y dx dy : ℝ) :
-    angleTangent x y dx dy = (x * dy - y * dx) / (x * x + y * y) := by
+theorem atan2JVP_real (x y dx dy : ℝ) :
+    atan2JVP x y dx dy = (x * dy - y * dx) / (x * x + y * y) := by
   by_cases horigin : x = 0 ∧ y = 0
   · obtain ⟨rfl, rfl⟩ := horigin
-    simp [angleTangent]
+    simp [atan2JVP]
   have hs : max |x| |y| ≠ 0 := by
     intro hs
     have hx : x = 0 := abs_nonpos_iff.mp (by simpa [hs] using le_max_left |x| |y|)
     have hy : y = 0 := abs_nonpos_iff.mp (by simpa [hs] using le_max_right |x| |y|)
     exact horigin ⟨hx, hy⟩
-  simp only [angleTangent, QuotientArithmetic.supported_real, Bool.not_false, ↓reduceIte]
+  simp only [atan2JVP, QuotientArithmetic.supported_real, Bool.not_false, ↓reduceIte]
   rw [ite_eq_right (by simp [horigin])]
   simp only [div_mul_div_comm, ← sub_div, ← add_div]
   exact div_div_div_cancel_right₀ (mul_ne_zero hs hs) _ _
+
+/-- Over the reals, `average x y` is `(x + y) / 2`. -/
+theorem average_real (x y : ℝ) : average x y = (x + y) / 2 := by
+  simp only [average, QuotientArithmetic.supported_real, Bool.not_false, ↓reduceIte]
+  push_cast
+  ring
 
 end Numeric
 
@@ -169,10 +185,15 @@ theorem hasFDerivAt_min_of_ne {a b : ℝ} (h : a ≠ b) :
     rw [min_eq_right hq.le]
     ring
 
+end Op
+
+namespace Context
+open TorchLean.Op
+
 /-- Where both entries are nonzero, the real `copysign` on `ℝ × ℝ` has derivative
 `sign a` times the sign factor of `b` in the first coordinate and zero in the second. -/
 theorem hasFDerivAt_copysign {a b : ℝ} (ha : a ≠ 0) (hb : b ≠ 0) :
-    HasFDerivAt (fun q : ℝ × ℝ => Context.copysign q.1 q.2)
+    HasFDerivAt (fun q : ℝ × ℝ => Algebraic.copysign q.1 q.2)
       ((Real.sign a * (if b < 0 then -1 else 1)) • ContinuousLinearMap.fst ℝ ℝ ℝ +
         (0 : ℝ) • ContinuousLinearMap.snd ℝ ℝ ℝ) (a, b) := by
   refine hasFDerivAt_of_eventuallyEq_linear ?_
@@ -187,7 +208,7 @@ theorem hasFDerivAt_copysign {a b : ℝ} (ha : a ≠ 0) (hb : b ≠ 0) :
       filter_upwards [hq] with q hq
       rw [abs_of_pos hq, Real.sign_of_pos ha, one_mul]
   have h₂ : ∀ᶠ q : ℝ × ℝ in 𝓝 (a, b),
-      Context.copysign q.1 q.2 = (if b < 0 then -1 else 1) * |q.1| := by
+      Algebraic.copysign q.1 q.2 = (if b < 0 then -1 else 1) * |q.1| := by
     rcases hb.lt_or_gt with hb | hb
     · have hq : ∀ᶠ q : ℝ × ℝ in 𝓝 (a, b), q.2 < 0 :=
         continuous_snd.continuousAt.eventually_lt continuousAt_const hb
@@ -204,7 +225,7 @@ theorem hasFDerivAt_copysign {a b : ℝ} (ha : a ≠ 0) (hb : b ≠ 0) :
 /-- At a nonzero `a`, the real `copysign t b` has derivative `sign a` times the sign factor of `b`
 in `t`. -/
 theorem hasDerivAt_copysign_left {a : ℝ} (b : ℝ) (ha : a ≠ 0) :
-    HasDerivAt (fun t => Context.copysign t b) (Real.sign a * (if b < 0 then -1 else 1)) a := by
+    HasDerivAt (fun t => Algebraic.copysign t b) (Real.sign a * (if b < 0 then -1 else 1)) a := by
   have habs : HasDerivAt (fun t : ℝ => |t|) (Real.sign a) a := by
     rcases ha.lt_or_gt with ha | ha
     · rw [Real.sign_of_neg ha]
@@ -221,7 +242,7 @@ theorem hasDerivAt_copysign_left {a : ℝ} (b : ℝ) (ha : a ≠ 0) :
 
 /-- Where `a = 0` or `b ≠ 0`, the real `copysign a t` has derivative zero in `t` at `b`. -/
 theorem hasDerivAt_copysign_right {a b : ℝ} (h : a = 0 ∨ b ≠ 0) :
-    HasDerivAt (fun t => Context.copysign a t) 0 b := by
+    HasDerivAt (fun t => Algebraic.copysign a t) 0 b := by
   rcases h with rfl | hb
   · refine (hasDerivAt_const b (0 : ℝ)).congr_of_eventuallyEq (Eventually.of_forall fun t => ?_)
     simp only [Context.copysign_real, abs_zero, neg_zero, ite_self]
@@ -232,6 +253,10 @@ theorem hasDerivAt_copysign_right {a b : ℝ} (h : a = 0 ∨ b ≠ 0) :
   · refine (hasDerivAt_const b |a|).congr_of_eventuallyEq ?_
     filter_upwards [Ioi_mem_nhds hb] with t ht
     exact Context.copysign_of_nonneg a (le_of_lt ht)
+
+end Context
+
+namespace InverseTrig
 
 /-- Off the closed negative real axis, the real `atan2 y x`, the argument of `x + y i`, has
 derivative `(x dy - y dx) / (x² + y²)` on `ℝ × ℝ` at `(y, x)`. -/
@@ -249,9 +274,9 @@ theorem hasFDerivAt_atan2 {y x : ℝ} (h : y ≠ 0 ∨ 0 < x) :
     ((Complex.hasStrictFDerivAt_log_real hz).hasFDerivAt.comp (y, x) L.hasFDerivAt)
   refine (him.congr_fderiv (ContinuousLinearMap.ext fun q => ?_)).congr_of_eventuallyEq
     (Eventually.of_forall fun q => ?_)
-  · simp only [ContinuousLinearMap.comp_apply, _root_.smul_apply, one_apply_eq_self,
+  · simp only [ContinuousLinearMap.comp_apply, IsSMulApply.smul_apply, one_apply_eq_self,
       smul_eq_mul, Complex.imCLM_apply, hL, Complex.mul_im, Complex.inv_re, Complex.inv_im,
-      Complex.normSq_mk, _root_.add_apply, ContinuousLinearMap.coe_fst',
+      Complex.normSq_mk, IsAddApply.add_apply, ContinuousLinearMap.coe_fst',
       ContinuousLinearMap.coe_snd']
     ring
   · simp only [Function.comp_apply, Complex.imCLM_apply, Complex.log_im, hL]
@@ -262,7 +287,7 @@ theorem hasFDerivAt_atan2 {y x : ℝ} (h : y ≠ 0 ∨ 0 < x) :
 theorem hasDerivAt_atan2_right {y x : ℝ} (h : y ≠ 0 ∨ x ≠ 0) :
     HasDerivAt (fun t => InverseTrig.atan2 y t) (-(y / (x * x + y * y))) x := by
   by_cases hs : y ≠ 0 ∨ 0 < x
-  · refine ((hasFDerivAt_atan2 hs).comp_hasDerivAt x
+  · refine ((InverseTrig.hasFDerivAt_atan2 hs).comp_hasDerivAt x
       (HasDerivAt.prodMk (hasDerivAt_const x y) (hasDerivAt_id' x))).congr_deriv ?_
     simp
   push Not at hs
@@ -273,7 +298,7 @@ theorem hasDerivAt_atan2_right {y x : ℝ} (h : y ≠ 0 ∨ x ≠ 0) :
   filter_upwards [Iio_mem_nhds hx] with t ht
   exact Complex.arg_ofReal_of_neg ht
 
-end Op
+end InverseTrig
 
 namespace Tensor
 
@@ -284,35 +309,75 @@ elsewhere. -/
 @[op_deriv_simps] theorem fmaxBackward_real (a b g : Tensor ℝ s) :
     fmaxBackward a b g = (zipWith3 (fun a b g => if b ≤ a then g else 0) a b g,
       zipWith3 (fun a b g => if b ≤ a then 0 else g) a b g) := by
-  simp only [fmaxBackward, Context.fmaxTakesFirst_real, decide_eq_true_eq]
+  simp only [fmaxBackward, Context.isFmaxFirst_real, decide_eq_true_eq]
 
 /-- Over the reals, the stored pullbacks of `fmin a b` route `g` to `a` where `a ≤ b` and to `b`
 elsewhere. -/
 @[op_deriv_simps] theorem fminBackward_real (a b g : Tensor ℝ s) :
     fminBackward a b g = (zipWith3 (fun a b g => if a ≤ b then g else 0) a b g,
       zipWith3 (fun a b g => if a ≤ b then 0 else g) a b g) := by
-  simp only [fminBackward, Context.fminTakesFirst_real, decide_eq_true_eq]
+  simp only [fminBackward, Context.isFminFirst_real, decide_eq_true_eq]
 
 /-- Over the reals, the stored pullback of `copysign a b` to `a` is `sign a` times the sign factor
 of `b` times `g`, and the pullback to `b` is zero. -/
 @[op_deriv_simps] theorem copysignBackward_real (a b g : Tensor ℝ s) :
     copysignBackward a b g =
       (zipWith3 (fun a b g => Real.sign a * (if b < 0 then -1 else 1) * g) a b g, 0) := by
-  refine Prod.ext (Rep.ext fun c => ?_) (Rep.ext fun c => ?_)
-  · simp only [copysignBackward, zipWith3_apply, Context.copysignTangent_real]
-  · simp only [copysignBackward, Tensor.map_apply, Rep.zero_apply]
+  refine Prod.ext (Tensor.ext fun c => ?_) (Tensor.ext fun c => ?_)
+  · simp only [copysignBackward, zipWith3_apply, Context.copysignJVP_real]
+  · simp only [copysignBackward, Tensor.map_apply, Tensor.zero_apply]
 
 /-- Over the reals, the stored pullbacks of `atan2 y x` are `g x / (x² + y²)` and
 `-(g y / (x² + y²))`, zero at a coordinate where both entries are zero. -/
 @[op_deriv_simps] theorem atan2Backward_real (y x g : Tensor ℝ s) :
     atan2Backward y x g = (g * x / (x * x + y * y), -(g * y / (x * x + y * y))) := by
-  refine Prod.ext (Rep.ext fun c => ?_) (Rep.ext fun c => ?_)
-  · simp only [atan2Backward, zipWith3_apply, Numeric.angleTangent_real, Tensor.div_apply,
+  refine Prod.ext (Tensor.ext fun c => ?_) (Tensor.ext fun c => ?_)
+  · simp only [atan2Backward, zipWith3_apply, Numeric.atan2JVP_real, Tensor.div_apply,
       Tensor.mul_apply, Tensor.add_apply]
     ring
-  · simp only [atan2Backward, zipWith3_apply, Numeric.angleTangent_real, Rep.neg_apply,
+  · simp only [atan2Backward, zipWith3_apply, Numeric.atan2JVP_real, Tensor.neg_apply,
       Tensor.div_apply, Tensor.mul_apply, Tensor.add_apply]
     ring
+
+/-- Over the reals, the masks of `clamp x lo hi` in the input and in the two bounds sum to one at
+every entry, at either tie rule and in either order of the bounds: at `x = lo = 0` and `hi = 1` the
+seed goes to `x` at `.closed` and to `lo` at `.interior`, and at `lo = 1 > hi = 0` to `hi`. -/
+theorem clampDerivative_add_lower_add_upper_real (x lo hi : Tensor ℝ s) (ties : ClampTies) :
+    clampDerivative x lo hi ties + clampLowerDerivative x lo hi ties +
+      clampUpperDerivative x lo hi ties = 1 :=
+  Tensor.ext fun c => by
+    change _ = Tensor.full s 1 c
+    cases ties <;>
+    simp only [clampDerivative, clampLowerDerivative, clampUpperDerivative, Tensor.add_apply,
+      zipWith3_apply, Tensor.full_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater,
+      Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] <;>
+    split_ifs <;> grind
+
+/-- Over the reals, the masks of `maximum x lo` in the input at `ties` and in the bound at
+`ties.swap` sum to one at every entry: at `x = lo` the input receives the seed at `.closed` and the
+bound at `.interior`. -/
+theorem clampBelowDerivative_add_real (x lo : Tensor ℝ s) (ties : ClampTies) :
+    clampBelowDerivative x lo ties + clampAboveDerivative x lo ties.swap = 1 :=
+  Tensor.ext fun c => by
+    change _ = Tensor.full s 1 c
+    cases ties <;>
+    simp only [clampBelowDerivative, clampAboveDerivative, Tensor.add_apply, zipWith_apply,
+      Tensor.full_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
+      decide_eq_true_eq, beq_iff_eq] <;>
+    split_ifs <;> grind
+
+/-- Over the reals, the masks of `minimum x hi` in the input at `ties` and in the bound at
+`ties.swap` sum to one at every entry: at `x = hi` the input receives the seed at `.closed` and the
+bound at `.interior`. -/
+theorem clampAboveDerivative_add_real (x hi : Tensor ℝ s) (ties : ClampTies) :
+    clampAboveDerivative x hi ties + clampBelowDerivative x hi ties.swap = 1 :=
+  Tensor.ext fun c => by
+    change _ = Tensor.full s 1 c
+    cases ties <;>
+    simp only [clampBelowDerivative, clampAboveDerivative, Tensor.add_apply, zipWith_apply,
+      Tensor.full_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
+      decide_eq_true_eq, beq_iff_eq] <;>
+    split_ifs <;> grind
 
 end Tensor
 
@@ -331,16 +396,16 @@ followed by the pullbacks of the maps is its pullback. -/
 theorem fmax (h : ∀ c, f x c ≠ g x c) (hf : HasPullbackAt f Df bf x)
     (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => Tensor.fmax (f y) (g y))
-      ((slopeCLM fun c => if g x c ≤ f x c then 1 else 0).comp Df +
-        (slopeCLM fun c => if g x c ≤ f x c then 0 else 1).comp Dg)
+      ((Tensor.slopeCLM fun c => if g x c ≤ f x c then 1 else 0).comp Df +
+        (Tensor.slopeCLM fun c => if g x c ≤ f x c then 0 else 1).comp Dg)
       (fun δ => bf (fmaxBackward (f x) (g x) δ).1 + bg (fmaxBackward (f x) (g x) δ).2) x := by
   refine (pointwise₂ Tensor.fmax (fun _ q => Max.max q.1 q.2)
     (fun y z c => (fmax_apply y z c).trans (Context.fmax_real _ _))
     (fun c => hasFDerivAt_max_of_ne (h c)) hf hg).congr_deriv rfl fun δ => ?_
   have e : fmaxBackward (f x) (g x) δ =
-      (slopeCLM (fun c => if g x c ≤ f x c then 1 else 0) δ,
-        slopeCLM (fun c => if g x c ≤ f x c then 0 else 1) δ) := by
-    refine Prod.ext (Rep.ext fun c => ?_) (Rep.ext fun c => ?_) <;>
+      (Tensor.slopeCLM (fun c => if g x c ≤ f x c then 1 else 0) δ,
+        Tensor.slopeCLM (fun c => if g x c ≤ f x c then 0 else 1) δ) := by
+    refine Prod.ext (Tensor.ext fun c => ?_) (Tensor.ext fun c => ?_) <;>
       simp only [fmaxBackward_real, zipWith3_apply, slopeCLM_apply, ite_mul, one_mul, zero_mul]
   simp only [e]
 
@@ -351,16 +416,16 @@ followed by the pullbacks of the maps is its pullback. -/
 theorem fmin (h : ∀ c, f x c ≠ g x c) (hf : HasPullbackAt f Df bf x)
     (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => Tensor.fmin (f y) (g y))
-      ((slopeCLM fun c => if f x c ≤ g x c then 1 else 0).comp Df +
-        (slopeCLM fun c => if f x c ≤ g x c then 0 else 1).comp Dg)
+      ((Tensor.slopeCLM fun c => if f x c ≤ g x c then 1 else 0).comp Df +
+        (Tensor.slopeCLM fun c => if f x c ≤ g x c then 0 else 1).comp Dg)
       (fun δ => bf (fminBackward (f x) (g x) δ).1 + bg (fminBackward (f x) (g x) δ).2) x := by
   refine (pointwise₂ Tensor.fmin (fun _ q => Min.min q.1 q.2)
     (fun y z c => (fmin_apply y z c).trans (Context.fmin_real _ _))
     (fun c => hasFDerivAt_min_of_ne (h c)) hf hg).congr_deriv rfl fun δ => ?_
   have e : fminBackward (f x) (g x) δ =
-      (slopeCLM (fun c => if f x c ≤ g x c then 1 else 0) δ,
-        slopeCLM (fun c => if f x c ≤ g x c then 0 else 1) δ) := by
-    refine Prod.ext (Rep.ext fun c => ?_) (Rep.ext fun c => ?_) <;>
+      (Tensor.slopeCLM (fun c => if f x c ≤ g x c then 1 else 0) δ,
+        Tensor.slopeCLM (fun c => if f x c ≤ g x c then 0 else 1) δ) := by
+    refine Prod.ext (Tensor.ext fun c => ?_) (Tensor.ext fun c => ?_) <;>
       simp only [fminBackward_real, zipWith3_apply, slopeCLM_apply, ite_mul, one_mul, zero_mul]
   simp only [e]
 
@@ -372,19 +437,19 @@ maps is its pullback. -/
 theorem copysign (h : ∀ c, f x c ≠ 0 ∧ g x c ≠ 0) (hf : HasPullbackAt f Df bf x)
     (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => Tensor.copysign (f y) (g y))
-      ((slopeCLM fun c => Real.sign (f x c) * (if g x c < 0 then -1 else 1)).comp Df +
-        (slopeCLM fun _ => 0).comp Dg)
+      ((Tensor.slopeCLM fun c => Real.sign (f x c) * (if g x c < 0 then -1 else 1)).comp Df +
+        (Tensor.slopeCLM fun _ => 0).comp Dg)
       (fun δ => bf (copysignBackward (f x) (g x) δ).1 +
         bg (copysignBackward (f x) (g x) δ).2) x := by
-  refine (pointwise₂ Tensor.copysign (fun _ q => Context.copysign q.1 q.2)
-    (fun y z c => copysign_apply y z c) (fun c => hasFDerivAt_copysign (h c).1 (h c).2) hf
+  refine (pointwise₂ Tensor.copysign (fun _ q => Algebraic.copysign q.1 q.2)
+    (fun y z c => copysign_apply y z c) (fun c => Context.hasFDerivAt_copysign (h c).1 (h c).2) hf
     hg).congr_deriv rfl fun δ => ?_
   have e : copysignBackward (f x) (g x) δ =
-      (slopeCLM (fun c => Real.sign (f x c) * (if g x c < 0 then -1 else 1)) δ,
-        slopeCLM (fun _ => 0) δ) := by
-    refine Prod.ext (Rep.ext fun c => ?_) (Rep.ext fun c => ?_)
+      (Tensor.slopeCLM (fun c => Real.sign (f x c) * (if g x c < 0 then -1 else 1)) δ,
+        Tensor.slopeCLM (fun _ => 0) δ) := by
+    refine Prod.ext (Tensor.ext fun c => ?_) (Tensor.ext fun c => ?_)
     · simp only [copysignBackward_real, zipWith3_apply, slopeCLM_apply]
-    · simp only [copysignBackward_real, Rep.zero_apply, slopeCLM_apply, zero_mul]
+    · simp only [copysignBackward_real, Tensor.zero_apply, slopeCLM_apply, zero_mul]
   simp only [e]
 
 /-- Where each coordinate has `f x c ≠ 0` or `0 < g x c`, the entrywise `atan2` of two maps has
@@ -394,12 +459,12 @@ them. -/
 theorem atan2 (h : ∀ c, f x c ≠ 0 ∨ 0 < g x c) (hf : HasPullbackAt f Df bf x)
     (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => Tensor.atan2 (f y) (g y))
-      ((slopeCLM fun c => g x c / (g x c * g x c + f x c * f x c)).comp Df +
-        (slopeCLM fun c => -(f x c / (g x c * g x c + f x c * f x c))).comp Dg)
-      (fun δ => bf (slopeCLM (fun c => g x c / (g x c * g x c + f x c * f x c)) δ) +
-        bg (slopeCLM (fun c => -(f x c / (g x c * g x c + f x c * f x c))) δ)) x :=
+      ((Tensor.slopeCLM fun c => g x c / (g x c * g x c + f x c * f x c)).comp Df +
+        (Tensor.slopeCLM fun c => -(f x c / (g x c * g x c + f x c * f x c))).comp Dg)
+      (fun δ => bf (Tensor.slopeCLM (fun c => g x c / (g x c * g x c + f x c * f x c)) δ) +
+        bg (Tensor.slopeCLM (fun c => -(f x c / (g x c * g x c + f x c * f x c))) δ)) x :=
   pointwise₂ Tensor.atan2 (fun _ q => InverseTrig.atan2 q.1 q.2)
-    (fun y z c => atan2_apply y z c) (fun c => hasFDerivAt_atan2 (h c)) hf hg
+    (fun y z c => atan2_apply y z c) (fun c => InverseTrig.hasFDerivAt_atan2 (h c)) hf hg
 
 end HasPullbackAt
 
@@ -496,15 +561,15 @@ theorem copysign_backward_eq_adjoint (a b δ : Tensor ℝ s) (h : ∀ c, a c ≠
 derivative of its forward in `a`. The set is exact since at `a c = 0` the entry
 `copysign t (b c)` is `|t|` or `-|t|`, which has no derivative at `t = 0`. -/
 @[op_cert TorchLean.Op.copysign derivative 0]
-theorem copysign_backward_eq_adjoint_left (a b δ : Tensor ℝ s) (h : ∀ c, a c ≠ 0) :
+theorem copysign_left_backward_eq_adjoint (a b δ : Tensor ℝ s) (h : ∀ c, a c ≠ 0) :
     DifferentiableAt ℝ (fun y => (((Op.copysign (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (y, b, ())).1) a ∧
     (((Op.copysign (s := s)).rule? (α := ℝ) |>.get rfl).backward (a, b, ()) (δ, ())).1 =
       (fderiv ℝ (fun y => (((Op.copysign (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (y, b, ())).1) a).adjoint δ := by
-  have hd : ∀ c, HasDerivAt (fun t => Context.copysign t (b c))
+  have hd : ∀ c, HasDerivAt (fun t => Algebraic.copysign t (b c))
       (Real.sign (a c) * (if b c < 0 then -1 else 1)) (a c) :=
-    fun c => hasDerivAt_copysign_left (b c) (h c)
+    fun c => Context.hasDerivAt_copysign_left (b c) (h c)
   op_deriv [Tensor.copysign]
 
 /-- Where every coordinate has `a c = 0` or `b c ≠ 0`, the stored backward of `copysign` is the
@@ -512,14 +577,14 @@ adjoint of the derivative of its forward in `b`. The set is exact since `copysig
 every `t`, and for `a c ≠ 0` the entry `copysign (a c) t` jumps from `-|a c|` to `|a c|` at
 `t = 0`. -/
 @[op_cert TorchLean.Op.copysign derivative 1]
-theorem copysign_backward_eq_adjoint_right (a b δ : Tensor ℝ s) (h : ∀ c, a c = 0 ∨ b c ≠ 0) :
+theorem copysign_right_backward_eq_adjoint (a b δ : Tensor ℝ s) (h : ∀ c, a c = 0 ∨ b c ≠ 0) :
     DifferentiableAt ℝ (fun y => (((Op.copysign (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (a, y, ())).1) b ∧
     (((Op.copysign (s := s)).rule? (α := ℝ) |>.get rfl).backward (a, b, ()) (δ, ())).2.1 =
       (fderiv ℝ (fun y => (((Op.copysign (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (a, y, ())).1) b).adjoint δ := by
-  have hd : ∀ c, HasDerivAt (fun t => Context.copysign (a c) t) 0 (b c) :=
-    fun c => hasDerivAt_copysign_right (h c)
+  have hd : ∀ c, HasDerivAt (fun t => Algebraic.copysign (a c) t) 0 (b c) :=
+    fun c => Context.hasDerivAt_copysign_right (h c)
   op_deriv [Tensor.copysign]
 
 /-- At every input, the stored backward of `copysign` is `sign (a c)` times the sign factor of
@@ -535,7 +600,7 @@ theorem copysign_backward_eq (a b δ : Tensor ℝ s) (c : s.Coord) :
       (((Op.copysign (s := s)).rule? (α := ℝ) |>.get rfl).backward (a, b, ()) (δ, ())).2.1 c =
         0 := by
   constructor <;> simp only [Op.rule?_copysign, Option.get_some, Tensor.copysignBackward_real,
-    Tensor.zipWith3_apply, Tensor.Rep.zero_apply]
+    Tensor.zipWith3_apply, Tensor.zero_apply]
 
 /-- Where every point `x c + y c i` lies off the closed negative real axis, that is `y c ≠ 0` or
 `0 < x c`, the stored backward of `atan2 y x` is the adjoint of the derivative of its forward,
@@ -560,7 +625,7 @@ theorem atan2_backward_eq_adjoint (y x δ : Tensor ℝ s) (h : ∀ c, y c ≠ 0 
 adjoint of the derivative of its forward in `x`. The set is exact since `atan2 0 t` is `π` for
 `t < 0` and `0` for `t ≥ 0`, so only the origin is excluded. -/
 @[op_cert TorchLean.Op.atan2 derivative 1]
-theorem atan2_backward_eq_adjoint_right (y x δ : Tensor ℝ s) (h : ∀ c, y c ≠ 0 ∨ x c ≠ 0) :
+theorem atan2_right_backward_eq_adjoint (y x δ : Tensor ℝ s) (h : ∀ c, y c ≠ 0 ∨ x c ≠ 0) :
     DifferentiableAt ℝ (fun x' => (((Op.atan2 (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (y, x', ())).1) x ∧
     (((Op.atan2 (s := s)).rule? (α := ℝ) |>.get rfl).backward (y, x, ()) (δ, ())).2.1 =
@@ -569,7 +634,7 @@ theorem atan2_backward_eq_adjoint_right (y x δ : Tensor ℝ s) (h : ∀ c, y c 
   have e : (Op.atan2 (s := s)).rule? (α := ℝ) = _ := Op.rule?_atan2 (α := ℝ) (s := s)
   have hd : ∀ c, HasDerivAt (fun t => InverseTrig.atan2 (y c) t)
       (-(y c / (x c * x c + y c * y c))) (x c) :=
-    fun c => hasDerivAt_atan2_right (h c)
+    fun c => InverseTrig.hasDerivAt_atan2_right (h c)
   op_deriv [e, Tensor.atan2]
 
 /-- At every input, the stored backward of `atan2 y x` is `δ c * x c / (x c² + y c²)` for `y` and
@@ -584,105 +649,549 @@ theorem atan2_backward_eq (y x δ : Tensor ℝ s) (c : s.Coord) :
         -(δ c * y c / (x c * x c + y c * y c)) := by
   have e : (Op.atan2 (s := s)).rule? (α := ℝ) = _ := Op.rule?_atan2 (α := ℝ) (s := s)
   constructor <;> simp only [e, Option.get_some, Tensor.atan2Backward_real, Tensor.div_apply,
-    Tensor.mul_apply, Tensor.add_apply, Tensor.Rep.neg_apply]
+    Tensor.mul_apply, Tensor.add_apply, Tensor.neg_apply]
 
-/-! ## `max` and `min` in both inputs, and their ties -/
+/-! ## `maximum` and `minimum` in both inputs, and their ties -/
 
-/-- Where no entry of `x` equals the entry of `y`, the stored backward of `max` is the adjoint of
-the derivative of its forward, jointly in both inputs. The set is exact, since at `x c = y c` the
+/-- Where no entry of `x` equals the entry of `y`, the stored backward of `maximum` is the adjoint
+of the derivative of its forward, jointly in both inputs. The set is exact, since at `x c = y c` the
 entry `max (x c + t) (y c) = x c + max t 0` has no derivative at `t = 0`. -/
-@[op_cert TorchLean.Op.max derivative 0 1]
-theorem max_backward_eq_adjoint_prod (x y δ : Tensor ℝ s) (hxy : ∀ c, x c ≠ y c) :
+@[op_cert TorchLean.Op.maximum derivative 0 1]
+theorem maximum_prod_backward_eq_adjoint (x y δ : Tensor ℝ s) (hxy : ∀ c, x c ≠ y c) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
+        (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
       (WithLp.toLp 2 (x, y)) ∧
     WithLp.toLp 2
-        ((((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1,
-        (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1) =
+        ((((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1,
+        (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
+        (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
         (WithLp.toLp 2 (x, y))).adjoint δ := by
   have hp := pointwise₂_backward_eq_adjoint
     (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-      (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
+      (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
     (fun _ q => Max.max q.1 q.2) (fun c => if y c ≤ x c then 1 else 0)
     (fun c => if y c ≤ x c then 0 else 1) x y δ
-    (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1
-    (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1
+    (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1
+    (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1
     (fun p c => by
       show (Tensor.maximum p.fst p.snd) c = _
       simp only [Tensor.maximum_apply, Context.maximum_real])
     (fun c => hasFDerivAt_max_of_ne (hxy c))
     (fun c => by
-      rw [max_backward_apply]
+      rw [maximum_backward_apply]
       rcases (hxy c).lt_or_gt with h | h
       · rw [ite_eq_right (not_lt.mpr h.le), ite_eq_left h, ite_eq_right (not_le.mpr h)]
       · rw [ite_eq_left h, ite_eq_left h.le])
     (fun c => by
-      show (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).backward (y, x, ()) (δ, ())).1 c = _
-      rw [max_backward_apply]
+      show (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (y, x, ()) (δ, ())).1 c = _
+      rw [maximum_backward_apply]
       rcases (hxy c).lt_or_gt with h | h
       · rw [ite_eq_left h, ite_eq_right (not_le.mpr h)]
       · rw [ite_eq_right (not_lt.mpr h.le), ite_eq_left h, ite_eq_left h.le])
   exact ⟨hp.1.differentiableAt, hp.2⟩
 
-/-- Where no entry of `x` equals the entry of `y`, the stored backward of `min` is the adjoint of
-the derivative of its forward, jointly in both inputs. The set is exact, since at `x c = y c` the
+/-- Where no entry of `x` equals the entry of `y`, the stored backward of `minimum` is the adjoint
+of the derivative of its forward, jointly in both inputs. The set is exact, since at `x c = y c` the
 entry `min (x c + t) (y c) = x c + min t 0` has no derivative at `t = 0`. -/
-@[op_cert TorchLean.Op.min derivative 0 1]
-theorem min_backward_eq_adjoint_prod (x y δ : Tensor ℝ s) (hxy : ∀ c, x c ≠ y c) :
+@[op_cert TorchLean.Op.minimum derivative 0 1]
+theorem minimum_prod_backward_eq_adjoint (x y δ : Tensor ℝ s) (hxy : ∀ c, x c ≠ y c) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
+        (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
       (WithLp.toLp 2 (x, y)) ∧
     WithLp.toLp 2
-        ((((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1,
-        (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1) =
+        ((((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1,
+        (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
+        (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
         (WithLp.toLp 2 (x, y))).adjoint δ := by
   have hp := pointwise₂_backward_eq_adjoint
     (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-      (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
+      (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
     (fun _ q => Min.min q.1 q.2) (fun c => if x c ≤ y c then 1 else 0)
     (fun c => if x c ≤ y c then 0 else 1) x y δ
-    (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1
-    (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1
+    (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1
+    (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1
     (fun p c => by
       show (Tensor.minimum p.fst p.snd) c = _
       simp only [Tensor.minimum_apply, Context.minimum_real])
     (fun c => hasFDerivAt_min_of_ne (hxy c))
     (fun c => by
-      rw [min_backward_apply]
+      rw [minimum_backward_apply]
       rcases (hxy c).lt_or_gt with h | h
       · rw [ite_eq_left h, ite_eq_left h.le]
       · rw [ite_eq_right (not_lt.mpr h.le), ite_eq_left h, ite_eq_right (not_le.mpr h)])
     (fun c => by
-      show (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).backward (y, x, ()) (δ, ())).1 c = _
-      rw [min_backward_apply]
+      show (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (y, x, ()) (δ, ())).1 c = _
+      rw [minimum_backward_apply]
       rcases (hxy c).lt_or_gt with h | h
       · rw [ite_eq_right (not_lt.mpr h.le), ite_eq_left h, ite_eq_left h.le]
       · rw [ite_eq_left h, ite_eq_right (not_le.mpr h)])
   exact ⟨hp.1.differentiableAt, hp.2⟩
 
-/-- At a tie `x c = y c`, the stored backward of `max` gives each input half of `δ c`. This is
+/-- At a tie `x c = y c`, the stored backward of `maximum` gives each input half of `δ c`. This is
 `δ c` times the mean of the two one-sided partials, `1` and `0`, of either input. -/
-@[op_cert TorchLean.Op.max convention]
-theorem max_backward_eq_of_eq (x y δ : Tensor ℝ s) (c : s.Coord) (h : x c = y c) :
-    (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1 c =
+@[op_cert TorchLean.Op.maximum convention]
+theorem maximum_backward_eq_of_eq (x y δ : Tensor ℝ s) (c : s.Coord) (h : x c = y c) :
+    (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1 c =
         1 / 2 * δ c ∧
-      (((Op.max (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1 c =
+      (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1 c =
         1 / 2 * δ c :=
-  ⟨max_backward_apply_of_eq x y δ c h, max_backward_apply_of_eq y x δ c h.symm⟩
+  ⟨maximum_backward_apply_of_eq x y δ c h, maximum_backward_apply_of_eq y x δ c h.symm⟩
 
-/-- At a tie `x c = y c`, the stored backward of `min` gives each input half of `δ c`. This is
+/-- At a tie `x c = y c`, the stored backward of `minimum` gives each input half of `δ c`. This is
 `δ c` times the mean of the two one-sided partials, `1` and `0`, of either input. -/
-@[op_cert TorchLean.Op.min convention]
-theorem min_backward_eq_of_eq (x y δ : Tensor ℝ s) (c : s.Coord) (h : x c = y c) :
-    (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1 c =
+@[op_cert TorchLean.Op.minimum convention]
+theorem minimum_backward_eq_of_eq (x y δ : Tensor ℝ s) (c : s.Coord) (h : x c = y c) :
+    (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1 c =
         1 / 2 * δ c ∧
-      (((Op.min (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1 c =
+      (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1 c =
         1 / 2 * δ c :=
-  ⟨min_backward_apply_of_eq x y δ c h, min_backward_apply_of_eq y x δ c h.symm⟩
+  ⟨minimum_backward_apply_of_eq x y δ c h, minimum_backward_apply_of_eq y x δ c h.symm⟩
+
+/-- Where both inputs of `maximum` are one node, the recorder applies the alias rule, the pullback
+of the diagonal map `x ↦ max x x`, which is the identity. With every input flagged it sends the
+cotangent `δ` to the first input and nothing to the second, the sum of the two contributions of the
+stored backward at the diagonal, which is `δ`. The rounded alias backward is the route
+`alias backward`. -/
+@[op_cert TorchLean.Op.maximum prepared]
+theorem maximum_alias_pullback (x δ : Tensor ℝ s) :
+    (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).forward (x, x, ())).1 = x ∧
+      ((((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).alias?.get rfl).prepare (x, x, ())
+          (Port.Flags.all _)).pullback (δ, ()) =
+        (some ((((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).1 +
+          (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).2.1),
+          none, ()) ∧
+      (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).1 +
+          (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).2.1 =
+        δ := by
+  have sum : (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).1 +
+      (((Op.maximum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).2.1 = δ := by
+    apply Tensor.ext
+    intro c
+    obtain ⟨first, second⟩ := maximum_backward_eq_of_eq x x δ c rfl
+    rw [Tensor.add_apply]
+    linear_combination first + second
+  refine ⟨?_, ?_, sum⟩
+  · apply Tensor.ext
+    intro c
+    show (Tensor.maximum x x) c = x c
+    simp only [Tensor.maximum_apply, Context.maximum_real, max_self]
+  · rw [sum]
+    show (some (Tensor.map (fun gradient => Numeric.average gradient gradient) δ), none, ()) = _
+    congr
+    apply Tensor.ext
+    intro c
+    rw [Tensor.map_apply, Numeric.average_real, add_self_div_two]
+
+/-- Where both inputs of `minimum` are one node, the recorder applies the alias rule, the pullback
+of the diagonal map `x ↦ min x x`, which is the identity. With every input flagged it sends the
+cotangent `δ` to the first input and nothing to the second, the sum of the two contributions of the
+stored backward at the diagonal, which is `δ`. The rounded alias backward is the route
+`alias backward`. -/
+@[op_cert TorchLean.Op.minimum prepared]
+theorem minimum_alias_pullback (x δ : Tensor ℝ s) :
+    (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).forward (x, x, ())).1 = x ∧
+      ((((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).alias?.get rfl).prepare (x, x, ())
+          (Port.Flags.all _)).pullback (δ, ()) =
+        (some ((((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).1 +
+          (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).2.1),
+          none, ()) ∧
+      (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).1 +
+          (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).2.1 =
+        δ := by
+  have sum : (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).1 +
+      (((Op.minimum (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, x, ()) (δ, ())).2.1 = δ := by
+    apply Tensor.ext
+    intro c
+    obtain ⟨first, second⟩ := minimum_backward_eq_of_eq x x δ c rfl
+    rw [Tensor.add_apply]
+    linear_combination first + second
+  refine ⟨?_, ?_, sum⟩
+  · apply Tensor.ext
+    intro c
+    show (Tensor.minimum x x) c = x c
+    simp only [Tensor.minimum_apply, Context.minimum_real, min_self]
+  · rw [sum]
+    show (some (Tensor.map (fun gradient => Numeric.average gradient gradient) δ), none, ()) = _
+    congr
+    apply Tensor.ext
+    intro c
+    rw [Tensor.map_apply, Numeric.average_real, add_self_div_two]
+
+/-! ## `clamp` at either tie rule, in its value inputs -/
+
+/-- Off the boundaries where it selects another operand, `min (max q.1 q.2.1) q.2.2` on
+`ℝ × ℝ × ℝ` has as derivative the projection onto the operand it selects: `q.2.2` where it lies
+below `q.1` or `q.2.1`, and the larger of `q.1` and `q.2.1` where both lie below `q.2.2` and are
+distinct. -/
+private theorem hasFDerivAt_clamp_prod {a b e : ℝ} (h : e < a ∨ e < b ∨ a ≠ b ∧ a < e ∧ b < e) :
+    HasFDerivAt (fun q : ℝ × ℝ × ℝ => Min.min (Max.max q.1 q.2.1) q.2.2)
+      ((if b < a ∧ a < e then 1 else 0 : ℝ) • ContinuousLinearMap.fst ℝ ℝ (ℝ × ℝ) +
+        (if a < b ∧ b < e then 1 else 0 : ℝ) •
+          (ContinuousLinearMap.fst ℝ ℝ ℝ).comp (ContinuousLinearMap.snd ℝ ℝ (ℝ × ℝ)) +
+        (if e < a ∨ e < b then 1 else 0 : ℝ) •
+          (ContinuousLinearMap.snd ℝ ℝ ℝ).comp (ContinuousLinearMap.snd ℝ ℝ (ℝ × ℝ)))
+      (a, b, e) := by
+  rcases h with h | h | ⟨hab, ha, hb⟩
+  · rw [ite_eq_right fun h' => by linarith [h'.2], ite_eq_right fun h' => by linarith [h'.1, h'.2],
+      ite_eq_left (Or.inl h)]
+    refine (ContinuousLinearMap.hasFDerivAt _).congr_of_eventuallyEq ?_
+    filter_upwards [continuous_snd.snd.continuousAt.eventually_lt continuous_fst.continuousAt h]
+      with q hq
+    rw [min_eq_right (hq.le.trans (le_max_left _ _))]
+    simp
+  · rw [ite_eq_right fun h' => by linarith [h'.1, h'.2], ite_eq_right fun h' => by linarith [h'.2],
+      ite_eq_left (Or.inr h)]
+    refine (ContinuousLinearMap.hasFDerivAt _).congr_of_eventuallyEq ?_
+    filter_upwards [continuous_snd.snd.continuousAt.eventually_lt continuous_snd.fst.continuousAt h]
+      with q hq
+    rw [min_eq_right (hq.le.trans (le_max_right _ _))]
+    simp
+  · have hn : ¬(e < a ∨ e < b) := not_or.mpr ⟨not_lt.mpr ha.le, not_lt.mpr hb.le⟩
+    rcases hab.lt_or_gt with hab | hab
+    · rw [ite_eq_right fun h' => by linarith [h'.1], ite_eq_left ⟨hab, hb⟩, ite_eq_right hn]
+      refine (ContinuousLinearMap.hasFDerivAt _).congr_of_eventuallyEq ?_
+      filter_upwards [continuous_fst.continuousAt.eventually_lt continuous_snd.fst.continuousAt hab,
+        continuous_snd.fst.continuousAt.eventually_lt continuous_snd.snd.continuousAt hb]
+        with q h₁ h₂
+      rw [max_eq_right h₁.le, min_eq_left h₂.le]
+      simp
+    · rw [ite_eq_left ⟨hab, ha⟩, ite_eq_right fun h' => by linarith [h'.1], ite_eq_right hn]
+      refine (ContinuousLinearMap.hasFDerivAt _).congr_of_eventuallyEq ?_
+      filter_upwards [continuous_snd.fst.continuousAt.eventually_lt continuous_fst.continuousAt hab,
+        continuous_fst.continuousAt.eventually_lt continuous_snd.snd.continuousAt ha]
+        with q h₁ h₂
+      rw [max_eq_left h₁.le, min_eq_left h₂.le]
+      simp
+
+/-- If `F` applies `f c` to the entries `c` of three tensors and `f c` has partial slopes `d₀ c`,
+`d₁ c` and `d₂ c` at `(x c, y c, z c)`, then `F` is differentiable at `(x, (y, z))` on the nested
+L2 product, and cotangents that multiply `δ` by the slopes are the adjoint of its derivative
+applied to `δ`. -/
+private theorem pointwise₃_backward_eq_adjoint
+    (F : WithLp 2 (Tensor ℝ s × WithLp 2 (Tensor ℝ s × Tensor ℝ s)) → Tensor ℝ s)
+    (f : s.Coord → ℝ × ℝ × ℝ → ℝ) (d₀ d₁ d₂ : s.Coord → ℝ) (x y z δ g₀ g₁ g₂ : Tensor ℝ s)
+    (hF : ∀ p c, F p c = f c (p.fst c, p.snd.fst c, p.snd.snd c))
+    (hf : ∀ c, HasFDerivAt (f c) (d₀ c • ContinuousLinearMap.fst ℝ ℝ (ℝ × ℝ) +
+      d₁ c • (ContinuousLinearMap.fst ℝ ℝ ℝ).comp (ContinuousLinearMap.snd ℝ ℝ (ℝ × ℝ)) +
+      d₂ c • (ContinuousLinearMap.snd ℝ ℝ ℝ).comp (ContinuousLinearMap.snd ℝ ℝ (ℝ × ℝ)))
+      (x c, y c, z c))
+    (hg₀ : ∀ c, g₀ c = d₀ c * δ c) (hg₁ : ∀ c, g₁ c = d₁ c * δ c)
+    (hg₂ : ∀ c, g₂ c = d₂ c * δ c) :
+    DifferentiableAt ℝ F (WithLp.toLp 2 (x, WithLp.toLp 2 (y, z))) ∧
+      WithLp.toLp 2 (g₀, WithLp.toLp 2 (g₁, g₂)) =
+        (fderiv ℝ F (WithLp.toLp 2 (x, WithLp.toLp 2 (y, z)))).adjoint δ := by
+  let D := (Tensor.slopeCLM d₀).comp
+      (WithLp.fstL 2 ℝ (Tensor ℝ s) (WithLp 2 (Tensor ℝ s × Tensor ℝ s))) +
+    ((Tensor.slopeCLM d₁).comp (WithLp.fstL 2 ℝ (Tensor ℝ s) (Tensor ℝ s)) +
+      (Tensor.slopeCLM d₂).comp (WithLp.sndL 2 ℝ (Tensor ℝ s) (Tensor ℝ s))).comp
+      (WithLp.sndL 2 ℝ (Tensor ℝ s) (WithLp 2 (Tensor ℝ s × Tensor ℝ s)))
+  have hc : ∀ c, HasFDerivAt (fun p => F p c) ((Tensor.coordinateCLM c).comp D)
+      (WithLp.toLp 2 (x, WithLp.toLp 2 (y, z))) := by
+    intro c
+    let L := ((Tensor.coordinateCLM c).comp
+        (WithLp.fstL 2 ℝ (Tensor ℝ s) (WithLp 2 (Tensor ℝ s × Tensor ℝ s)))).prod
+      ((((Tensor.coordinateCLM c).comp (WithLp.fstL 2 ℝ (Tensor ℝ s) (Tensor ℝ s))).comp
+          (WithLp.sndL 2 ℝ (Tensor ℝ s) (WithLp 2 (Tensor ℝ s × Tensor ℝ s)))).prod
+        (((Tensor.coordinateCLM c).comp (WithLp.sndL 2 ℝ (Tensor ℝ s) (Tensor ℝ s))).comp
+          (WithLp.sndL 2 ℝ (Tensor ℝ s) (WithLp 2 (Tensor ℝ s × Tensor ℝ s)))))
+    have hp : HasFDerivAt (fun p : WithLp 2 (Tensor ℝ s × WithLp 2 (Tensor ℝ s × Tensor ℝ s)) =>
+        (p.fst c, p.snd.fst c, p.snd.snd c)) L (WithLp.toLp 2 (x, WithLp.toLp 2 (y, z))) :=
+      L.hasFDerivAt
+    have h := (hf c).comp (WithLp.toLp 2 (x, WithLp.toLp 2 (y, z))) hp
+    simp only [Function.comp_def, ← hF] at h
+    refine h.congr_fderiv (ContinuousLinearMap.ext fun p => ?_)
+    simp only [ContinuousLinearMap.comp_apply, IsAddApply.add_apply, IsSMulApply.smul_apply,
+      ContinuousLinearMap.prod_apply, ContinuousLinearMap.coe_fst', ContinuousLinearMap.coe_snd',
+      smul_eq_mul, L, D, Tensor.coordinateCLM_apply, Tensor.add_apply, slopeCLM_apply,
+      WithLp.fstL_apply, WithLp.sndL_apply]
+    ring
+  have h : HasFDerivAt F D (WithLp.toLp 2 (x, WithLp.toLp 2 (y, z))) :=
+    (Tensor.hasFDerivAt_of_coordinates F _ _ hc).congr_fderiv
+      (ContinuousLinearMap.ext fun p => Tensor.ext fun c => by
+        simp only [Tensor.assemble_apply, ContinuousLinearMap.comp_apply,
+          Tensor.coordinateCLM_apply])
+  have e (d : s.Coord → ℝ) (g : Tensor ℝ s) (hg : ∀ c, g c = d c * δ c) :
+      g = (Tensor.slopeCLM d).adjoint δ := by
+    rw [slopeCLM_adjoint]
+    exact Tensor.ext fun c => by rw [slopeCLM_apply, hg]
+  refine ⟨h.differentiableAt, ?_⟩
+  rw [h.fderiv, adjoint_comp_fstL_add_comp_sndL, adjoint_comp_fstL_add_comp_sndL,
+    ← e d₀ g₀ hg₀, ← e d₁ g₁ hg₁, ← e d₂ g₂ hg₂]
+
+/-- Away from both bounds, or at every input for bounds with `hi < lo` where the forward is the
+constant `hi`, `clamp` at frozen bounds on both sides and either tie rule has its slope map as
+derivative, the bounds fixed, and its pullback is the adjoint of the derivative. For `lo < hi`
+the one-sided slopes at either bound are zero and one, so no derivative exists there. At
+`x c = lo.item = hi.item` the forward is constant near `x`. The mask of `.closed` is one there, so
+the set is exact for `.closed`. The mask of `.interior` is zero there, so for `.interior` the
+conclusion also holds at such entries and the set is the domain common to both tie rules. -/
+@[op_cert TorchLean.Op.clamp derivative 0]
+theorem clamp_ties_backward_eq_adjoint (ties : Tensor.ClampTies) (x δ : Tensor ℝ s)
+    (lo hi : Tensor ℝ []) (h : hi.item < lo.item ∨ ∀ c, x c ≠ lo.item ∧ x c ≠ hi.item) :
+    HasFDerivAt
+        (fun y => (((Op.clamp (s := s) .both .frozen ties).rule? (α := ℝ) |>.get rfl).forward
+          (y, lo, hi, ())).1)
+        (Tensor.slopeCLM fun c => if lo.item < x c ∧ x c < hi.item then 1 else 0) x ∧
+      (((Op.clamp (s := s) .both .frozen ties).rule? (α := ℝ) |>.get rfl).backward (x, lo, hi, ())
+          (δ, ())).1 =
+        (fderiv ℝ
+          (fun y => (((Op.clamp (s := s) .both .frozen ties).rule? (α := ℝ) |>.get rfl).forward
+            (y, lo, hi, ())).1) x).adjoint δ :=
+  pointwise_backward_eq_adjoint _ (fun _ z => Min.min hi.item (Max.max lo.item z))
+    (fun c => if lo.item < x c ∧ x c < hi.item then 1 else 0) x δ _
+    (fun y c => by
+      show (Tensor.clampSelect y (Tensor.full s lo.item) (Tensor.full s hi.item) ties) c = _
+      rw [Tensor.clampSelect_of_none (α := ℝ) rfl, Tensor.clamp_apply, Tensor.full_apply,
+        Tensor.full_apply, Context.clamp_real, max_comm, min_comm])
+    (fun c => h.elim
+      (fun hlt => by
+        rw [ite_eq_right fun h' => (h'.1.trans h'.2).not_gt hlt]
+        exact (hasDerivAt_const (x c) hi.item).congr_of_eventuallyEq
+          (Filter.Eventually.of_forall fun z => min_eq_left (hlt.le.trans (le_max_left _ z))))
+      fun hx => hasDerivAt_clamp (hx c).1 (hx c).2)
+    (fun c => by
+      show (Tensor.clampDerivative x (Tensor.full s lo.item) (Tensor.full s hi.item) ties * δ) c = _
+      cases ties
+      · simp only [Tensor.clampDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+          Tensor.zipWith3_apply, Tensor.full_apply]
+      · have := h.imp_right (· c)
+        simp only [Tensor.clampDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+          Tensor.zipWith3_apply, Tensor.full_apply, Context.isAtLeast, Context.isAtMost,
+          Context.isGreater, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+        split_ifs <;> grind)
+
+/-- Away from the bound, `clamp` at a frozen lower bound and either tie rule has its slope map as
+derivative, the bound fixed, and its pullback is the adjoint of the derivative. The set is exact,
+since at `x c = lo.item` the entry `max (x c + t) lo.item = lo.item + max t 0` has no derivative at
+`t = 0`. -/
+@[op_cert TorchLean.Op.clamp derivative 0]
+theorem clamp_below_backward_eq_adjoint (ties : Tensor.ClampTies) (x δ : Tensor ℝ s)
+    (lo : Tensor ℝ []) (h : ∀ c, x c ≠ lo.item) :
+    HasFDerivAt
+        (fun y => (((Op.clamp (s := s) .below .frozen ties).rule? (α := ℝ) |>.get rfl).forward
+          (y, lo, ())).1)
+        (Tensor.slopeCLM fun c => if lo.item < x c then 1 else 0) x ∧
+      (((Op.clamp (s := s) .below .frozen ties).rule? (α := ℝ) |>.get rfl).backward (x, lo, ())
+          (δ, ())).1 =
+        (fderiv ℝ
+          (fun y => (((Op.clamp (s := s) .below .frozen ties).rule? (α := ℝ) |>.get rfl).forward
+            (y, lo, ())).1) x).adjoint δ :=
+  pointwise_backward_eq_adjoint _ (fun _ z => Max.max lo.item z)
+    (fun c => if lo.item < x c then 1 else 0) x δ _
+    (fun y c => by
+      show (Tensor.clampBelowSelect y (Tensor.full s lo.item) ties) c = _
+      rw [Tensor.clampBelowSelect_of_none (α := ℝ) rfl, Tensor.maximum_apply, Tensor.full_apply,
+        Context.maximum_real, max_comm])
+    (fun c => hasDerivAt_const_max_of_ne (h c).symm)
+    (fun c => by
+      show (Tensor.clampBelowDerivative x (Tensor.full s lo.item) ties * δ) c = _
+      cases ties
+      · simp only [Tensor.clampBelowDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+          Tensor.full_apply]
+      · have := h c
+        simp only [Tensor.clampBelowDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+          Tensor.full_apply, Context.isAtLeast, Context.isGreater, Bool.or_eq_true,
+          decide_eq_true_eq, beq_iff_eq]
+        split_ifs <;> grind)
+
+/-- Away from the bound, `clamp` at a frozen upper bound and either tie rule has its slope map as
+derivative, the bound fixed, and its pullback is the adjoint of the derivative. The set is exact,
+since at `x c = hi.item` the entry `min (x c + t) hi.item = hi.item + min t 0` has no derivative at
+`t = 0`. -/
+@[op_cert TorchLean.Op.clamp derivative 0]
+theorem clamp_above_backward_eq_adjoint (ties : Tensor.ClampTies) (x δ : Tensor ℝ s)
+    (hi : Tensor ℝ []) (h : ∀ c, x c ≠ hi.item) :
+    HasFDerivAt
+        (fun y => (((Op.clamp (s := s) .above .frozen ties).rule? (α := ℝ) |>.get rfl).forward
+          (y, hi, ())).1)
+        (Tensor.slopeCLM fun c => if x c < hi.item then 1 else 0) x ∧
+      (((Op.clamp (s := s) .above .frozen ties).rule? (α := ℝ) |>.get rfl).backward (x, hi, ())
+          (δ, ())).1 =
+        (fderiv ℝ
+          (fun y => (((Op.clamp (s := s) .above .frozen ties).rule? (α := ℝ) |>.get rfl).forward
+            (y, hi, ())).1) x).adjoint δ :=
+  pointwise_backward_eq_adjoint _ (fun _ z => Min.min hi.item z)
+    (fun c => if x c < hi.item then 1 else 0) x δ _
+    (fun y c => by
+      show (Tensor.clampAboveSelect y (Tensor.full s hi.item) ties) c = _
+      rw [Tensor.clampAboveSelect_of_none (α := ℝ) rfl, Tensor.minimum_apply, Tensor.full_apply,
+        Context.minimum_real, min_comm])
+    (fun c => hasDerivAt_const_min_of_ne (h c).symm)
+    (fun c => by
+      show (Tensor.clampAboveDerivative x (Tensor.full s hi.item) ties * δ) c = _
+      cases ties
+      · simp only [Tensor.clampAboveDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+          Tensor.full_apply]
+      · have := h c
+        simp only [Tensor.clampAboveDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+          Tensor.full_apply, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
+          decide_eq_true_eq, beq_iff_eq]
+        split_ifs <;> grind)
+
+/-- Where no entry of `x` equals the entry of `lo`, the stored backward of `clamp` at a tensor
+lower bound and either tie rule is the adjoint of the derivative of its forward, jointly in the
+input and the bound. The set is exact, since at `x c = lo c` the entry
+`max (x c + t) (lo c) = lo c + max t 0` has no derivative at `t = 0`. -/
+@[op_cert TorchLean.Op.clamp derivative 0 1]
+theorem clamp_below_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x lo δ : Tensor ℝ s)
+    (h : ∀ c, x c ≠ lo c) :
+    DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
+        (((Op.clamp (s := s) .below .tensor ties).rule? (α := ℝ) |>.get rfl).forward
+          (p.fst, p.snd, ())).1)
+      (WithLp.toLp 2 (x, lo)) ∧
+    WithLp.toLp 2
+        ((((Op.clamp (s := s) .below .tensor ties).rule? (α := ℝ) |>.get rfl).backward (x, lo, ())
+          (δ, ())).1,
+        (((Op.clamp (s := s) .below .tensor ties).rule? (α := ℝ) |>.get rfl).backward (x, lo, ())
+          (δ, ())).2.1) =
+      (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
+        (((Op.clamp (s := s) .below .tensor ties).rule? (α := ℝ) |>.get rfl).forward
+          (p.fst, p.snd, ())).1)
+        (WithLp.toLp 2 (x, lo))).adjoint δ := by
+  have hp := pointwise₂_backward_eq_adjoint
+    (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
+      (((Op.clamp (s := s) .below .tensor ties).rule? (α := ℝ) |>.get rfl).forward
+        (p.fst, p.snd, ())).1)
+    (fun _ q => Max.max q.1 q.2) (fun c => if lo c ≤ x c then 1 else 0)
+    (fun c => if lo c ≤ x c then 0 else 1) x lo δ
+    (((Op.clamp (s := s) .below .tensor ties).rule? (α := ℝ) |>.get rfl).backward (x, lo, ())
+      (δ, ())).1
+    (((Op.clamp (s := s) .below .tensor ties).rule? (α := ℝ) |>.get rfl).backward (x, lo, ())
+      (δ, ())).2.1
+    (fun p c => by
+      show (Tensor.clampBelowSelect p.fst p.snd ties) c = _
+      rw [Tensor.clampBelowSelect_of_none (α := ℝ) rfl, Tensor.maximum_apply,
+        Context.maximum_real])
+    (fun c => hasFDerivAt_max_of_ne (h c))
+    (fun c => by
+      show (Tensor.clampBelowDerivative x lo ties * δ) c = _
+      have := h c
+      cases ties <;>
+      simp only [Tensor.clampBelowDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+        Context.isAtLeast, Context.isGreater, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] <;>
+      split_ifs <;> grind)
+    (fun c => by
+      show (Tensor.clampAboveDerivative x lo ties.swap * δ) c = _
+      have := h c
+      cases ties <;>
+      simp only [Tensor.clampAboveDerivative, Tensor.mul_def,
+        Tensor.zipWith_apply, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
+        decide_eq_true_eq, beq_iff_eq] <;>
+      split_ifs <;> grind)
+  exact ⟨hp.1.differentiableAt, hp.2⟩
+
+/-- Where no entry of `x` equals the entry of `hi`, the stored backward of `clamp` at a tensor
+upper bound and either tie rule is the adjoint of the derivative of its forward, jointly in the
+input and the bound. The set is exact, since at `x c = hi c` the entry
+`min (x c + t) (hi c) = hi c + min t 0` has no derivative at `t = 0`. -/
+@[op_cert TorchLean.Op.clamp derivative 0 1]
+theorem clamp_above_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x hi δ : Tensor ℝ s)
+    (h : ∀ c, x c ≠ hi c) :
+    DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
+        (((Op.clamp (s := s) .above .tensor ties).rule? (α := ℝ) |>.get rfl).forward
+          (p.fst, p.snd, ())).1)
+      (WithLp.toLp 2 (x, hi)) ∧
+    WithLp.toLp 2
+        ((((Op.clamp (s := s) .above .tensor ties).rule? (α := ℝ) |>.get rfl).backward (x, hi, ())
+          (δ, ())).1,
+        (((Op.clamp (s := s) .above .tensor ties).rule? (α := ℝ) |>.get rfl).backward (x, hi, ())
+          (δ, ())).2.1) =
+      (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
+        (((Op.clamp (s := s) .above .tensor ties).rule? (α := ℝ) |>.get rfl).forward
+          (p.fst, p.snd, ())).1)
+        (WithLp.toLp 2 (x, hi))).adjoint δ := by
+  have hp := pointwise₂_backward_eq_adjoint
+    (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
+      (((Op.clamp (s := s) .above .tensor ties).rule? (α := ℝ) |>.get rfl).forward
+        (p.fst, p.snd, ())).1)
+    (fun _ q => Min.min q.1 q.2) (fun c => if x c ≤ hi c then 1 else 0)
+    (fun c => if x c ≤ hi c then 0 else 1) x hi δ
+    (((Op.clamp (s := s) .above .tensor ties).rule? (α := ℝ) |>.get rfl).backward (x, hi, ())
+      (δ, ())).1
+    (((Op.clamp (s := s) .above .tensor ties).rule? (α := ℝ) |>.get rfl).backward (x, hi, ())
+      (δ, ())).2.1
+    (fun p c => by
+      show (Tensor.clampAboveSelect p.fst p.snd ties) c = _
+      rw [Tensor.clampAboveSelect_of_none (α := ℝ) rfl, Tensor.minimum_apply,
+        Context.minimum_real])
+    (fun c => hasFDerivAt_min_of_ne (h c))
+    (fun c => by
+      show (Tensor.clampAboveDerivative x hi ties * δ) c = _
+      have := h c
+      cases ties <;>
+      simp only [Tensor.clampAboveDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+        Context.isAtMost, Context.isGreater, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] <;>
+      split_ifs <;> grind)
+    (fun c => by
+      show (Tensor.clampBelowDerivative x hi ties.swap * δ) c = _
+      have := h c
+      cases ties <;>
+      simp only [Tensor.clampBelowDerivative, Tensor.mul_def,
+        Tensor.zipWith_apply, Context.isAtLeast, Context.isGreater, Bool.or_eq_true,
+        decide_eq_true_eq, beq_iff_eq] <;>
+      split_ifs <;> grind)
+  exact ⟨hp.1.differentiableAt, hp.2⟩
+
+/-- Where at each entry `hi` lies below `x` or `lo`, or `x` and `lo` are distinct and both lie
+below `hi`, the stored backward of `clamp` at tensor bounds on both sides and either tie rule is
+the adjoint of the derivative of its forward, jointly in the input and the bounds. The set is
+exact, since elsewhere `x c = lo c` lies below `hi c`, where the `max` has no derivative, or the
+larger of `x c` and `lo c` is `hi c`, where the `min` has none. -/
+@[op_cert TorchLean.Op.clamp derivative 0 1 2]
+theorem clamp_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x lo hi δ : Tensor ℝ s)
+    (h : ∀ c, hi c < x c ∨ hi c < lo c ∨ x c ≠ lo c ∧ x c < hi c ∧ lo c < hi c) :
+    DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × WithLp 2 (Tensor ℝ s × Tensor ℝ s)) =>
+        (((Op.clamp (s := s) .both .tensor ties).rule? (α := ℝ) |>.get rfl).forward
+          (p.fst, p.snd.fst, p.snd.snd, ())).1)
+      (WithLp.toLp 2 (x, WithLp.toLp 2 (lo, hi))) ∧
+    WithLp.toLp 2
+        ((((Op.clamp (s := s) .both .tensor ties).rule? (α := ℝ) |>.get rfl).backward
+          (x, lo, hi, ()) (δ, ())).1,
+        WithLp.toLp 2
+          ((((Op.clamp (s := s) .both .tensor ties).rule? (α := ℝ) |>.get rfl).backward
+            (x, lo, hi, ()) (δ, ())).2.1,
+          (((Op.clamp (s := s) .both .tensor ties).rule? (α := ℝ) |>.get rfl).backward
+            (x, lo, hi, ()) (δ, ())).2.2.1)) =
+      (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × WithLp 2 (Tensor ℝ s × Tensor ℝ s)) =>
+        (((Op.clamp (s := s) .both .tensor ties).rule? (α := ℝ) |>.get rfl).forward
+          (p.fst, p.snd.fst, p.snd.snd, ())).1)
+        (WithLp.toLp 2 (x, WithLp.toLp 2 (lo, hi)))).adjoint δ :=
+  pointwise₃_backward_eq_adjoint _ (fun _ q => Min.min (Max.max q.1 q.2.1) q.2.2)
+    (fun c => if lo c < x c ∧ x c < hi c then 1 else 0)
+    (fun c => if x c < lo c ∧ lo c < hi c then 1 else 0)
+    (fun c => if hi c < x c ∨ hi c < lo c then 1 else 0) x lo hi δ _ _ _
+    (fun p c => by
+      show (Tensor.clampSelect p.fst p.snd.fst p.snd.snd ties) c = _
+      rw [Tensor.clampSelect_of_none (α := ℝ) rfl, Tensor.clamp_apply, Context.clamp_real])
+    (fun c => hasFDerivAt_clamp_prod (h c))
+    (fun c => by
+      show (Tensor.clampDerivative x lo hi ties * δ) c = _
+      cases ties
+      · simp only [Tensor.clampDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+          Tensor.zipWith3_apply]
+      · have := h c
+        simp only [Tensor.clampDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+          Tensor.zipWith3_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater,
+          Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+        split_ifs <;> grind)
+    (fun c => by
+      show (Tensor.clampLowerDerivative x lo hi ties * δ) c = _
+      have := h c
+      cases ties <;>
+      simp only [Tensor.clampLowerDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+        Tensor.zipWith3_apply, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
+        decide_eq_true_eq, beq_iff_eq] <;>
+      split_ifs <;> grind)
+    (fun c => by
+      show (Tensor.clampUpperDerivative x lo hi ties * δ) c = _
+      have := h c
+      cases ties <;>
+      simp only [Tensor.clampUpperDerivative, Tensor.mul_def, Tensor.zipWith_apply,
+        Tensor.zipWith3_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater,
+        Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] <;>
+      split_ifs <;> grind)
 
 /-! ## Conventions at kinks -/
 

@@ -20,12 +20,12 @@ import TorchLean.Tensor.Einops.Elab.Index
 # Certified native flat pullbacks
 
 A certified output-to-source flat map compiles into one native output loop that
-reads the source buffer, and rearrangement, repetition and other shape-only
+reads the source buffer, and rearrangement, expansion and other shape-only
 transformations share this operation-independent lowering. Concrete rank-two
-swaps and leading-axis repeats have specialized transpose and slice-copy
+swaps and leading-axis expands have specialized transpose and slice-copy
 kernels.
 
-The generated term carries its pointwise equality to `Rep.pullFlat`. Output
+The generated term carries its pointwise equality to `Tensor.pullFlat`. Output
 sizes that are concrete and portable use `USize` counters, and all other output
 sizes use the general lowering. Source reads use native indices when the source
 buffer has a concrete size below `2^32`, and bounded `Fin` reads otherwise.
@@ -35,17 +35,18 @@ public meta section
 
 namespace TorchLean.Einops.Elab
 
+variable {kind : TransformKind}
+
 open Lean
 open Lean.Elab
 open Lean.Elab.Term
 open Lean.Meta
-open Tensor (Rep)
 open Native (transpose2DIndex)
 
 /--
 Compile the native and semantic callbacks shared by flat-pullback kernels.
 -/
-private def compileNativePullFlatData?
+private def compileNativePullCallbacks?
     (outputShape sourceTensor runtimeFlatMap semanticFlatMap
       hFlatMap : Expr)
     (nativeSourceDimensions? : Option (List Expr) := none) :
@@ -57,7 +58,7 @@ private def compileNativePullFlatData?
     | return none
   let sourceTensorType ← whnf (← inferType sourceTensor)
   let sourceTensorType := sourceTensorType.consumeMData
-  unless sourceTensorType.isAppOfArity ``Rep 3 do
+  unless sourceTensorType.isAppOfArity ``Tensor 3 do
     throwError
       "internal error: a native flat pullback has a non-tensor source"
   let sourceShape := sourceTensorType.getAppArgs[1]!
@@ -75,7 +76,7 @@ private def compileNativePullFlatData?
   let values ←
     withLocalDeclD `outputIndex outputIndexType fun outputIndex => do
       let sourceIndex := mkApp semanticFlatMap outputIndex
-      let value ← mkAppM ``Rep.getFlat #[sourceTensor, sourceIndex]
+      let value ← mkAppM ``Tensor.getFlat #[sourceTensor, sourceIndex]
       mkLambdaFVars #[outputIndex] value
   let (nativeValues, hValues, nativeGather?) ←
     withLocalDeclD `outputIndex (mkConst ``USize) fun outputIndex => do
@@ -124,7 +125,7 @@ private def compileNativePullFlatData?
         let nativeGather? ←
           if useNativeSourceIndex then
             let sourceValue := sourceValue.consumeMData
-            unless sourceValue.isAppOfArity ``Rep.getFlatUSize 6 do
+            unless sourceValue.isAppOfArity ``Tensor.getFlatUSize 6 do
               throwError
                 "internal error: a native pullback read is not a native \
                   tensor read"
@@ -161,7 +162,7 @@ private def compileNativePullFlatData?
     (outputBound, hOutputBound, nativeValues, values, hValues, nativeGather?)
 
 /-- Build the physical gather when available, otherwise retain scalar fill. -/
-private def buildNativePullImplementation
+private def buildNativeGatherOrFill
     (sourceTensor outputBound hOutputBound nativeValues values hValues : Expr)
     (nativeGather? : Option (Expr × Expr)) :
     TermElabM (Expr × Expr) := do
@@ -172,7 +173,7 @@ private def buildNativePullImplementation
           sourceTensor, outputBound, hOutputBound,
           sourceIndices, hSourceIndices, values, hValues]
       let hImplementation ←
-        mkAppM ``Native.tensorGather_correct #[
+        mkAppM ``Native.tensorGather_eq_ofFlatFn #[
           sourceTensor, outputBound, hOutputBound,
           sourceIndices, hSourceIndices, values, hValues]
       return (implementation, hImplementation)
@@ -181,28 +182,28 @@ private def buildNativePullImplementation
         mkAppM ``Native.tensorOfFlatFn #[
           outputBound, hOutputBound, nativeValues, values, hValues]
       let hImplementation ←
-        mkAppM ``Native.tensorOfFlatFn_correct #[
+        mkAppM ``Native.tensorOfFlatFn_eq_ofFlatFn #[
           outputBound, hOutputBound, nativeValues, values, hValues]
       return (implementation, hImplementation)
 
 /--
-Return the number of contiguous source-buffer copies represented by a repeat
+Return the number of contiguous source-buffer copies represented by an expand
 whose original logical axes are the exact suffix of the output axes.
 
 For example, `column -> row column` lays out each repeated row as one complete
-copy of the source buffer. Interleaved repeats retain the general gather
+copy of the source buffer. Interleaved expands retain the general gather
 kernel.
 -/
 private def leadingExpandCount?
-    (checked : Transform) : Option Nat := do
-  guard (checked.value.normalized.kind = .expand)
-  let inputAxes := checked.value.normalized.inputAxes
-  let outputAxes := checked.value.normalized.outputAxes
+    (checked : Transform kind) : Option Nat := do
+  guard (kind = .expand)
+  let inputAxes := checked.plan.normalized.inputAxes
+  let outputAxes := checked.plan.normalized.outputAxes
   guard (inputAxes.length ≤ outputAxes.length)
   let introducedCount := outputAxes.length - inputAxes.length
   guard (outputAxes.drop introducedCount = inputAxes)
   let introducedAxes := outputAxes.take introducedCount
-  return (introducedAxes.map checked.value.axisLength).prod
+  return (introducedAxes.map checked.plan.axisLength).prod
 
 /--
 Recognize the exact rank-two axis swap represented by `row column ->
@@ -212,12 +213,12 @@ Composite axes and rank-changing patterns deliberately stay on the general
 certified gather path.
 -/
 private def transpose2DDimensions?
-    (checked : Transform) : Option (Nat × Nat) := do
-  guard (checked.value.normalized.kind = .rearrange)
-  match checked.value.normalized.inputGroups,
-      checked.value.normalized.outputGroups,
-      checked.value.normalized.input,
-      checked.value.output with
+    (checked : Transform kind) : Option (Nat × Nat) := do
+  guard (kind = .rearrange)
+  match checked.plan.normalized.inputGroups,
+      checked.plan.normalized.outputGroups,
+      checked.plan.normalized.inputShape,
+      checked.plan.outputShape with
   | [[inputRow], [inputColumn]],
       [[outputColumn], [outputRow]],
       [rows, columns], [outputColumns, outputRows] =>
@@ -235,14 +236,14 @@ We return `none`, and elaboration falls back to the generic gather, when the sha
 row-major-normalized index program differ from the exact swap.
 -/
 private def compileNativeTranspose2D?
-    (checkedValue : Transform)
+    (checkedValue : Transform kind)
     (outputShape sourceTensor runtimeFlatMap : Expr) :
     TermElabM (Option (Expr × Expr)) := do
   let some (rows, columns) := transpose2DDimensions? checkedValue
     | return none
   let sourceTensorType ← whnf (← inferType sourceTensor)
   let sourceTensorType := sourceTensorType.consumeMData
-  unless sourceTensorType.isAppOfArity ``Rep 3 do
+  unless sourceTensorType.isAppOfArity ``Tensor 3 do
     return none
   let sourceArguments := sourceTensorType.getAppArgs
   let sourceShape := sourceArguments[1]!
@@ -290,10 +291,10 @@ private def compileNativeTranspose2D?
     mkAppM ``Native.transpose2D #[
       literalRows, literalColumns, bound, hBound, sourceTensor]
   let hNative ←
-    mkAppM ``Native.transpose2D_correct #[
+    mkAppM ``Native.transpose2D_eq_pullFlat #[
       literalRows, literalColumns, bound, hBound, sourceTensor]
   let hPullback ←
-    mkAppM ``Rep.pullFlat_congr #[
+    mkAppM ``Tensor.pullFlat_congr #[
       canonicalFlatMap, runtimeFlatMap, hFlatMap, sourceTensor]
   let hImplementation ← mkAppM ``Eq.trans #[hNative, hPullback]
   return some (implementation, hImplementation)
@@ -329,7 +330,7 @@ def compileNativeSlices?
     | return none
   let sourceTensorType ← whnf (← inferType sourceTensor)
   let sourceTensorType := sourceTensorType.consumeMData
-  unless sourceTensorType.isAppOfArity ``Rep 3 do
+  unless sourceTensorType.isAppOfArity ``Tensor 3 do
     throwError
       "internal error: a native slice copy received a non-tensor source"
   let scalarType := sourceTensorType.getAppArgs[0]!
@@ -356,7 +357,7 @@ def compileNativeSlices?
     withLocalDeclD `outputIndex (← mkAppM ``Fin #[outputSize])
         fun outputIndex => do
       let value ←
-        mkAppM ``Rep.getFlat #[
+        mkAppM ``Tensor.getFlat #[
           sourceTensor, mkApp flatMap outputIndex]
       mkLambdaFVars #[outputIndex] value
   -- Entry `(row, column)` of the copy is the pullback's value at the same output index.
@@ -389,12 +390,12 @@ def compileNativeSlices?
         let hIndex ←
           certifyIndex sourceSize sourceIndexValue sourceIndex mappedIndex
         let sourceValue ←
-          mkAppM ``Rep.getFlat #[sourceTensor, sourceIndex]
+          mkAppM ``Tensor.getFlat #[sourceTensor, sourceIndex]
         let expectedValue := mkApp values outputIndex
         let getFlatFunction ←
           withLocalDeclD `index (← mkAppM ``Fin #[sourceSize])
               fun index => do
-            let value ← mkAppM ``Rep.getFlat #[sourceTensor, index]
+            let value ← mkAppM ``Tensor.getFlat #[sourceTensor, index]
             mkLambdaFVars #[index] value
         let hValue ← mkAppM ``congrArg #[getFlatFunction, hIndex]
         let hValue ←
@@ -410,9 +411,9 @@ def compileNativeSlices?
     literalSourceOffset, hShapeSize, rowBound, hRowBound, sourceTensor,
     values, hRanges, hValues]
   let implementation ← mkAppM ``Native.tensorOfSlices arguments
-  let hImplementation ← mkAppM ``Native.tensorOfSlices_correct arguments
+  let hImplementation ← mkAppM ``Native.tensorOfSlices_eq_ofFlatFn arguments
   let compiled ←
-    mkAppOptM ``Rep.pullFlat #[
+    mkAppOptM ``Tensor.pullFlat #[
       some scalarType, some storage, none, none,
       some flatMap, some sourceTensor]
   let hImplementation ←
@@ -422,19 +423,19 @@ def compileNativeSlices?
   return some (implementation, hImplementation)
 
 /--
-Compile a leading-axis repeat to `compileNativeSlices?` with one full copy of the source buffer
+Compile a leading-axis expand to `compileNativeSlices?` with one full copy of the source buffer
 per repeated row, so the slice stride and offset are zero.
 
 `simp` and `omega` prove that each slice position is the source index the checked flat map selects.
 -/
 private def compileExpandSlices?
-    (checkedValue : Transform)
+    (checkedValue : Transform kind)
     (outputShape sourceTensor runtimeFlatMap : Expr) :
     TermElabM (Option (Expr × Expr)) := do
   let some rowCount := leadingExpandCount? checkedValue
     | return none
-  let rowLength := Shape.size checkedValue.value.normalized.input
-  if rowCount * rowLength != Shape.size checkedValue.value.output then
+  let rowLength := Shape.size checkedValue.plan.normalized.inputShape
+  if rowCount * rowLength != Shape.size checkedValue.plan.outputShape then
     return none
   compileNativeSlices? outputShape sourceTensor runtimeFlatMap
       rowCount rowLength 0 0
@@ -444,7 +445,7 @@ private def compileExpandSlices?
       -- literal product in its type, the value lemma does not match.
       let hIndexValue ←
         certifyWithTactic
-          "that leading-repeat slices implement the checked flat map"
+          "that leading-expand slices implement the checked flat map"
           (← mkEq position mappedValue)
           (← `(tactic|
             simp only [Equiv.toFun_as_coe, Fin.val_cast,
@@ -474,20 +475,20 @@ def compileNativePullFlat?
   let some
       (outputBound, hOutputBound, nativeValues, values, hValues,
         nativeGather?) ←
-      compileNativePullFlatData? outputShape sourceTensor flatMap flatMap
+      compileNativePullCallbacks? outputShape sourceTensor flatMap flatMap
         hFlatMap nativeSourceDimensions?
     | return none
   let reference ←
-    mkAppM ``Rep.pullFlat #[flatMap, sourceTensor]
+    mkAppM ``Tensor.pullFlat #[flatMap, sourceTensor]
   let (implementation, hImplementation) ←
-    buildNativePullImplementation sourceTensor outputBound hOutputBound
+    buildNativeGatherOrFill sourceTensor outputBound hOutputBound
       nativeValues values hValues nativeGather?
   let hCompiled ← mkEqRefl reference
   let result ←
     mkAppM ``Native.tensorKernel #[
       reference, reference, implementation, hCompiled, hImplementation]
   let correctness ←
-    mkAppM ``Native.tensorKernel_correct #[
+    mkAppM ``Native.tensorKernel_eq_reference #[
       reference, reference, implementation, hCompiled, hImplementation]
   let correctness ←
     withTransparency .all <|
@@ -496,20 +497,20 @@ def compileNativePullFlat?
   return some (result, correctness)
 
 /--
-Compile a checked rearrangement or repeat, including any preceding shape-only
+Compile a checked rearrangement or expand, including any preceding shape-only
 chain, to one certified native output loop.
 -/
 def compileNativeTransform?
     (checked hAxes inputFlatMap sourceTensor reference
       hSemanticReference : Expr)
     (hasPrecedingTransform : Bool)
-    (concreteChecked? : Option Transform := none) :
+    (concreteChecked? : Option (Transform kind) := none) :
     TermElabM (Option Expr) := do
   let specializedChecked ← zetaReduce checked
   let specializedHAxes ← zetaReduce hAxes
   let value ←
-    mkAppM ``Transform.value #[specializedChecked]
-  let outputShape ← mkAppM ``TransformPlan.output #[value]
+    mkAppM ``Transform.plan #[specializedChecked]
+  let outputShape ← mkAppM ``TransformPlan.outputShape #[value]
   let outputSize ← mkAppM ``Shape.size #[outputShape]
   let outputIndexType ← mkAppM ``Fin #[outputSize]
   let checkedFlatMap ←
@@ -551,12 +552,12 @@ def compileNativeTransform?
       mkLambdaFVars #[outputIndex] (← mkEqRefl sourceIndex)
   -- The pull through the compiled map equals the reference.
   let compiled ←
-    mkAppM ``Rep.pullFlat #[runtimeFlatMap, sourceTensor]
+    mkAppM ``Tensor.pullFlat #[runtimeFlatMap, sourceTensor]
   let hCompiledSemantic ←
-    mkAppM ``Rep.pullFlat_congr #[
+    mkAppM ``Tensor.pullFlat_congr #[
       runtimeFlatMap, semanticFlatMap, hFlatMap, sourceTensor]
   let semantic ←
-    mkAppM ``Rep.pullFlat #[semanticFlatMap, sourceTensor]
+    mkAppM ``Tensor.pullFlat #[semanticFlatMap, sourceTensor]
   let hSemanticReference ←
     withTransparency .all <|
       mkExpectedTypeHint hSemanticReference
@@ -584,10 +585,10 @@ def compileNativeTransform?
         let some
             (outputBound, hOutputBound, nativeValues, values, hValues,
               nativeGather?) ←
-            compileNativePullFlatData? outputShape sourceTensor runtimeFlatMap
+            compileNativePullCallbacks? outputShape sourceTensor runtimeFlatMap
               runtimeFlatMap hRuntimeFlatMap
           | return none
-        buildNativePullImplementation sourceTensor outputBound hOutputBound
+        buildNativeGatherOrFill sourceTensor outputBound hOutputBound
           nativeValues values hValues nativeGather?
   let hImplementation ←
     withTransparency .all <|

@@ -23,7 +23,7 @@ decompositions of PyTorch 2.13 and JAX 0.11.1, over `ℝ` or `ℂ` (`RCLike 𝕜
 | operation | predicate |
 | --- | --- |
 | `qr` (`torch.linalg.qr`, `jax.lax.linalg.qr`) | `IsQR`, `IsPivotedQR` |
-| `geqrf`, `geqp3` | `IsGeqrf`, `IsGeqp3` |
+| `geqrf`, `geqp3` | `IsGeqrf` (`geqp3` with a permutation `P`) |
 | `householder_product`, `ormqr` | `householderProduct`, `householderOp` |
 | `lu`, `lu_pivots_to_permutation` | `IsLU`, `pivotPerm` |
 | `eigh`, `eig` | `IsEigh`, `IsEig` |
@@ -56,13 +56,16 @@ documentation defines them by a formula.
 * `exists_isQR`: every matrix has a complete QR factorization, rank-deficient ones included (`Q`
   from Mathlib's Gram-Schmidt basis, `InnerProductSpace.gramSchmidtOrthonormalBasis`, and
   `R = Qᴴ A`), and so, by `IsQR.reduce`, a reduced one.
-* `exists_isGeqrf`: every matrix has a `geqrf` factorization (by induction on the number of
-  columns, with a Householder reflector from `exists_householder` and `householderQ_cons`),
-  and so, applied to the columns of `A` permuted by `P`, a `geqp3` factorization for every `P`.
-* `exists_isPivotedQR`: every matrix has a column-pivoted QR factorization, with the moduli of
-  `R`'s diagonal non-increasing (by induction on the number of columns, moving first a column of
-  largest norm, with a Householder reflector from `exists_householder`; `sum_norm_sq_mulVec`:
-  a matrix with orthonormal columns keeps the norm, which bounds the rest of the diagonal).
+* `exists_isGeqrf`: every matrix has a `geqrf` factorization, and a `geqp3` one for every column
+  permutation `P` (by induction on the number of columns, with a Householder reflector from
+  `exists_householder` and `householderQ_cons`).
+* `exists_isMaxResidualPivot`: every matrix has a QR factorization of its columns in an order that
+  pivoting by largest residual norm chooses (by induction on the number of columns, moving first a
+  column of largest norm, with a Householder reflector from `exists_householder`;
+  `sum_norm_sq_mulVec`: a matrix with orthonormal columns keeps the norm, so each column of `R`
+  has the norm of a column of `A`). `IsMaxResidualPivot.isPivotedQR` projects the pivot choice
+  onto the moduli of `R`'s diagonal non-increasing, so `exists_isPivotedQR`: every matrix has a
+  column-pivoted QR factorization.
 * `exists_isSchur`: every complex matrix has a Schur decomposition (by induction on its size,
   from `exists_isEig`, `exists_unitary_extension` and `unitary_blockOne`).
 * `exists_isGehrd`: every matrix, real or complex, has a `hessenberg` output, with a real first
@@ -80,38 +83,38 @@ documentation defines them by a formula.
   `tridiagonal`'s relations.
 * `IsLU.eq_mul`: JAX's `A[perm] = L U` is PyTorch's `A = P L U` for `P` the permutation matrix
   of `perm⁻¹`.
-* Uniqueness up to the freedom PyTorch's warnings name: `IsQR.isQR_iff`, with the
+* Uniqueness up to the freedom PyTorch's warnings name: `IsQR.iff_exists_diagonal_signs`, with the
   first `k` columns of `A` linearly independent a QR factorization is unique up to the signs of
-  `R`'s diagonal (`exists_signs` for the square case); `IsLU.unique`, with the permutation fixed
-  and the first `k` columns independent `L` and `U` are unique (`eq_of_mul_eq_mul`);
-  `IsEigh.isEigh_iff`, with distinct eigenvalues the eigenvectors are unique up to a phase each
-  (`eq_mul_diagonal`); `IsEig.isEig_iff`, with distinct eigenvalues an output of `eig` is unique
-  up to the order of the eigenvalues and a phase for each eigenvector (`IsEig.isUnit_det`,
-  `IsEig.submatrix`, `IsEig.mul_diagonal`);
-  `IsSVD.singularValues_eq`, the singular values are unique (through `IsSVD.reduce` to the
-  reduced shapes and `IsSVD.charpoly`, the characteristic polynomial of `Aᴴ A`), and
-  `IsSVD.isSVD_iff`, with distinct positive singular values the reduced singular vectors are
-  unique up to a phase for each pair.
+  `R`'s diagonal (`exists_signs` for the square case); `IsLU.unique`, with the permutation fixed and
+  the first `k` columns independent `L` and `U` are unique (`eq_of_mul_eq_mul`);
+  `IsEigh.iff_exists_diagonal_phase`, with distinct eigenvalues the eigenvectors are unique up to a
+  phase each (`eq_mul_diagonal`); `IsEig.iff_exists_perm_diagonal_phase`, with distinct eigenvalues
+  an output of `eig` is unique up to the order of the eigenvalues and a phase for each eigenvector
+  (`IsEig.isUnit_det`, `IsEig.submatrix`, `IsEig.mul_diagonal`); `IsSVD.singularValues_eq`, the
+  singular values are unique (through `IsSVD.reduce` to the reduced shapes and `IsSVD.charpoly`, the
+  characteristic polynomial of `Aᴴ A`), and `IsSVD.iff_exists_paired_diagonal_phase`, with distinct
+  positive singular values the reduced singular vectors are unique up to a phase for each pair.
 * `isTridiagonalSolve_iff`: for an invertible tridiagonal matrix the solution is unique.
-* `upperBand_zero_iff`, `upperBand_one_iff`: on square matrices `UpperBand 0` and `UpperBand 1`
-  are Mathlib's `Matrix.IsUpperTriangular` and `Matrix.IsUpperHessenberg`, which `IsSchur`,
-  `IsRealSchur` and `IsHessenberg` use.
-* Instances: `isQR_one`, `isGeqrf_self`, `isGeqp3_one`, `isPivotedQR_one`, `isLU_one`,
+* `upperBand_zero_iff_isUpperTriangular`, `upperBand_one_iff_isUpperHessenberg`: on square matrices
+  `UpperBand 0` and `UpperBand 1` are Mathlib's `Matrix.IsUpperTriangular` and
+  `Matrix.IsUpperHessenberg`, which `IsSchur`, `IsRealSchur` and `IsHessenberg` use.
+* Instances: `isQR_one`, `isGeqrf_self`, `isPivotedQR_one`, `isLU_one`,
   `pivotPerm_castLE`, `isEig_diagonal`, `isSVD_rectDiagonal`, `isRealSchur_two`,
   `isGehrd_self`, `isSytrd_symTridiagonal`.
 
-The factorizations of TorchLean's executable `Factorization.qr` satisfy `IsQR`
-(`TorchLean.Tensor.Factorization.Orthonormal`, `isQR_of_pos`), and every real matrix has a real
-Schur decomposition (`TorchLean.Tensor.Factorization.RealSchur`, `exists_isRealSchur`). No
-operator of TorchLean's operator table is specified by these relations yet: they are the
-mathematical statements its decompositions are to be checked against.
+The factors of TorchLean's executable `Tensor.qr` in mode `.sameShape` satisfy `IsQR` under positive
+pivots (`TorchLean.Tensor.Factorization.Orthonormal`, `isQR_of_pos`), and every real matrix has a
+real Schur decomposition (`TorchLean.Tensor.Factorization.RealSchur`, `exists_isRealSchur`). No
+operator of TorchLean's operator table is specified by these relations. They are the mathematical
+statements of the decompositions, for checking an implementation against.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Factorization
+-- Before `namespace TorchLean`, where `Matrix` and `Polynomial` would name TorchLean's.
+open Matrix Polynomial
 
-open Matrix
+namespace TorchLean.Matrix
 
 variable {α 𝕜 : Type*} [RCLike 𝕜] {m n k p q r : ℕ}
 
@@ -120,7 +123,7 @@ variable {α 𝕜 : Type*} [RCLike 𝕜] {m n k p q r : ℕ}
 /-- `R` vanishes below its `b`-th subdiagonal: `R i j = 0` whenever `j + b < i`. `UpperBand 0 R`
 says that `R`, of any shape, is upper triangular, and `UpperBand 1 R` that it is upper
 Hessenberg; on square matrices these are Mathlib's `IsUpperTriangular` and `IsUpperHessenberg`
-(`upperBand_zero_iff`, `upperBand_one_iff`). -/
+(`upperBand_zero_iff_isUpperTriangular`, `upperBand_one_iff_isUpperHessenberg`). -/
 def UpperBand [Zero α] (b : ℕ) (R : Matrix (Fin k) (Fin n) α) : Prop :=
   ∀ i j, j.val + b < i.val → R i j = 0
 
@@ -184,18 +187,19 @@ theorem rectDiagonal_eq_mul [NonAssocSemiring α] {s : ℕ} (d : Fin s → α) (
     · simp [e1]
 
 /-- On square matrices, `UpperBand 0` is Mathlib's `IsUpperTriangular`. -/
-theorem upperBand_zero_iff [Zero α] {R : Matrix (Fin n) (Fin n) α} :
+theorem upperBand_zero_iff_isUpperTriangular [Zero α] {R : Matrix (Fin n) (Fin n) α} :
     UpperBand 0 R ↔ R.IsUpperTriangular :=
   ⟨fun h i j hij => h i j (Fin.lt_def.mp hij), fun h _ _ hij => h (Fin.lt_def.mpr hij)⟩
 
 /-- On square matrices, `UpperBand 1` is Mathlib's `IsUpperHessenberg`. -/
-theorem upperBand_one_iff [Zero α] {R : Matrix (Fin n) (Fin n) α} :
+theorem upperBand_one_iff_isUpperHessenberg [Zero α] {R : Matrix (Fin n) (Fin n) α} :
     UpperBand 1 R ↔ R.IsUpperHessenberg :=
   isUpperHessenberg_fin_iff.symm
 
 /-- A square factor `T` of `X T` is invertible when `X T` has linearly independent columns
 (`mulVec` injective). -/
-theorem isUnit_det_of_injective {X : Matrix (Fin m) (Fin k) 𝕜} {T : Matrix (Fin k) (Fin k) 𝕜}
+theorem isUnit_det_of_injective_mulVec_mul {X : Matrix (Fin m) (Fin k) 𝕜}
+    {T : Matrix (Fin k) (Fin k) 𝕜}
     (h : Function.Injective (X * T).mulVec) : IsUnit T.det :=
   (isUnit_iff_isUnit_det T).mp <| mulVec_injective_iff_isUnit.mp <|
     Function.Injective.of_comp (f := X.mulVec) (by simpa [Function.comp_def, mulVec_mulVec] using h)
@@ -210,9 +214,18 @@ theorem isUpperTriangular_of_eq_mul {T D T' : Matrix (Fin k) (Fin k) 𝕜}
   exact hT.mul (blockTriangular_inv_of_blockTriangular hT')
 
 /-- A matrix both upper and lower triangular is diagonal. -/
-theorem isDiag_of_triangular [Zero α] {D : Matrix (Fin k) (Fin k) α} (hu : D.IsUpperTriangular)
+theorem isDiag_of_isUpperTriangular_of_isLowerTriangular [Zero α] {D : Matrix (Fin k) (Fin k) α}
+    (hu : D.IsUpperTriangular)
     (hl : D.IsLowerTriangular) : D.IsDiag := fun _ _ hij =>
   (lt_or_gt_of_ne hij).elim (fun h => hl (OrderDual.toDual_lt_toDual.mpr h)) fun h => hu h
+
+end TorchLean.Matrix
+
+-- The factorizations below state their shapes by their short names.
+open TorchLean.Matrix
+
+namespace TorchLean.Factorization
+variable {α 𝕜 : Type*} [RCLike 𝕜] {m n k p q r : ℕ}
 
 /-! ## QR factorizations -/
 
@@ -283,6 +296,51 @@ theorem isPivotedQR_one {A : Matrix (Fin m) (Fin n) 𝕜} (hA : UpperBand 0 A)
     IsPivotedQR A 1 1 A :=
   ⟨by rw [Equiv.Perm.coe_one, submatrix_id_id]; exact isQR_one hA hd, hP⟩
 
+/-- The squared residual norm of column `l` of `R` after `j` steps: the squared moduli of its
+entries in rows `j` and below. When `A.submatrix id P = Q * R` with `Qᴴ Q = 1`, the entries of
+column `l` of `R` in rows `i < j` are the coordinates of column `P l` of `A` along the first `j`
+columns of `Q`, so this is the squared distance from column `P l` of `A` to their span, which holds
+the columns `P 0, …, P (j - 1)` of `A` when `R` is upper triangular. -/
+def residualNormSq (R : Matrix (Fin k) (Fin n) 𝕜) (j : ℕ) (l : Fin n) : ℝ :=
+  ∑ i : Fin k, if j ≤ i.val then ‖R i l‖ ^ 2 else 0
+
+/-- At each step `j < min k n`, no column `l ≥ j` of `R` still to choose has a squared residual
+norm above `slack * ‖R j j‖ ^ 2`. When `R` is upper triangular, `‖R j j‖ ^ 2` is the squared
+residual norm of the column placed at `j`, so the columns are in the order that pivoting by largest
+residual norm chooses, up to the factor `slack`. It is the rule of Businger and Golub ("Linear
+least squares solutions by Householder transformations", Numer. Math. 7 (1965) 269-276) that
+LAPACK's `geqp3` follows, with ties broken either way: `geqp3` picks the first largest norm among
+the columns' current positions, which the earlier swaps have changed. `slack = 1`, the default, is
+the exact rule; `geqp3` updates its norms as it goes rather than computing them again, so in
+floating point the updated norms can choose a column that meets the rule only for a `slack` above
+`1`. -/
+def IsMaxResidualPivot (R : Matrix (Fin k) (Fin n) 𝕜) (slack : ℝ := 1) : Prop :=
+  ∀ (j : Fin (min k n)) (l : Fin n), j.val ≤ l.val →
+    residualNormSq R j l ≤ slack * ‖rectDiag R j‖ ^ 2
+
+/-- Pivoting by largest residual norm, with no slack, orders the diagonal by modulus: entry `i'`
+of the diagonal is in the residual of its column at step `i ≤ i'`, so `‖R i' i'‖ ≤ ‖R i i‖`. -/
+theorem IsMaxResidualPivot.antitone {R : Matrix (Fin k) (Fin n) 𝕜} (h : IsMaxResidualPivot R) :
+    Antitone fun i => ‖rectDiag R i‖ := by
+  intro i i' hii'
+  have hle := h i (Fin.castLE (min_le_right k n) i') (by simpa using Fin.le_def.mp hii')
+  rw [one_mul] at hle
+  refine (pow_le_pow_iff_left₀ (norm_nonneg _) (norm_nonneg _) two_ne_zero).mp
+    (le_trans ?_ hle)
+  have hi : (i : ℕ) ≤ (Fin.castLE (min_le_left k n) i' : Fin k).val := by
+    simpa using Fin.le_def.mp hii'
+  refine le_trans (le_of_eq ?_) (Finset.single_le_sum
+    (f := fun r : Fin k => if (i : ℕ) ≤ r.val then ‖R r (Fin.castLE (min_le_right k n) i')‖ ^ 2
+      else 0) (fun r _ => by positivity) (Finset.mem_univ (Fin.castLE (min_le_left k n) i')))
+  rw [ite_eq_left hi, rectDiag]
+
+/-- A QR factorization of the columns of `A` permuted by `P` whose order pivoting by largest
+residual norm chooses is a column-pivoted QR factorization of `A`. -/
+theorem IsMaxResidualPivot.isPivotedQR {A : Matrix (Fin m) (Fin n) 𝕜} {P : Equiv.Perm (Fin n)}
+    {Q : Matrix (Fin m) (Fin k) 𝕜} {R : Matrix (Fin k) (Fin n) 𝕜}
+    (hQR : IsQR (A.submatrix id P) Q R) (h : IsMaxResidualPivot R) : IsPivotedQR A P Q R :=
+  ⟨hQR, h.antitone⟩
+
 /-- Two factorizations `Q T = Q' T'` with orthonormal columns and invertible upper triangular
 square factors with real diagonals differ by signs: `Q' = Q S` for a diagonal `S` of `±1`. -/
 theorem exists_signs {Q Q' : Matrix (Fin m) (Fin k) 𝕜} {T T' : Matrix (Fin k) (Fin k) 𝕜}
@@ -295,7 +353,8 @@ theorem exists_signs {Q Q' : Matrix (Fin m) (Fin k) 𝕜} {T T' : Matrix (Fin k)
   have hT'D : T' = (Qᴴ * Q')ᴴ * T := by
     rw [conjTranspose_mul, conjTranspose_conjTranspose, Matrix.mul_assoc, h, ← Matrix.mul_assoc,
       hQ', Matrix.one_mul]
-  have hD : (Qᴴ * Q').IsDiag := isDiag_of_triangular (isUpperTriangular_of_eq_mul hT hT' hu' hTD)
+  have hD : (Qᴴ * Q').IsDiag :=
+      isDiag_of_isUpperTriangular_of_isLowerTriangular (isUpperTriangular_of_eq_mul hT hT' hu' hTD)
     fun i j hij => by
       simpa using isUpperTriangular_of_eq_mul hT' hT hu hT'D (OrderDual.toDual_lt_toDual.mp hij)
   obtain ⟨s, hs⟩ : ∃ s, Qᴴ * Q' = diagonal s := ⟨_, hD.diagonal_diag.symm⟩
@@ -325,7 +384,8 @@ unique up to the signs of the diagonal of `R`: `(Q', R')` is one exactly when `Q
 `torch.linalg.qr` (quoted at `IsQR`), proved for every `k ≤ n`: the reduced mode `k = min m n`,
 and the complete mode when `m ≤ n`. In the complete mode with `m > n` the last `m - n` columns of
 `Q` are any orthonormal completion, which `IsQR` leaves free too. -/
-theorem IsQR.isQR_iff {A : Matrix (Fin m) (Fin n) 𝕜} {Q Q' : Matrix (Fin m) (Fin k) 𝕜}
+theorem IsQR.iff_exists_diagonal_signs {A : Matrix (Fin m) (Fin n) 𝕜}
+    {Q Q' : Matrix (Fin m) (Fin k) 𝕜}
     {R R' : Matrix (Fin k) (Fin n) 𝕜} (h : IsQR A Q R) (hk : k ≤ n)
     (hA : LinearIndependent 𝕜 (A.submatrix id (Fin.castLE hk)).col) :
     IsQR A Q' R' ↔ ∃ s : Fin k → 𝕜, (∀ i, s i = 1 ∨ s i = -1) ∧ Q' = Q * diagonal s ∧
@@ -338,8 +398,9 @@ theorem IsQR.isQR_iff {A : Matrix (Fin m) (Fin n) 𝕜} {Q Q' : Matrix (Fin m) (
     intro Q₀ R₀ h₀
     have hA₀ : A.submatrix id (Fin.castLE hk) = Q₀ * R₀.submatrix id (Fin.castLE hk) := by
       rw [h₀.2.2.2, submatrix_mul _ _ _ _ _ Function.bijective_id, submatrix_id_id]
-    refine ⟨hA₀, upperBand_zero_iff.mp fun i j hij => h₀.2.1 i (Fin.castLE hk j) hij,
-      isUnit_det_of_injective (X := Q₀) ?_,
+    refine ⟨hA₀, upperBand_zero_iff_isUpperTriangular.mp fun i j hij =>
+        h₀.2.1 i (Fin.castLE hk j) hij,
+      isUnit_det_of_injective_mulVec_mul (X := Q₀) ?_,
       fun i => h₀.2.2.1 ⟨i, lt_min i.isLt (lt_of_lt_of_le i.isLt hk)⟩⟩
     rw [← hA₀]
     exact mulVec_injective_iff.mpr hA
@@ -417,29 +478,24 @@ def householderOp (a : Matrix (Fin m) (Fin n) 𝕜) (τ : Fin k → 𝕜) (h : k
 
 /-- `(a, τ)` is a `geqrf` factorization of `A`: `R` is the upper triangle of `a`, the reflectors
 below its diagonal and `τ` give `Q = householderQ a 0 τ`, and `(Q, R)` is a QR factorization of
-`A` (with `Q` square).
+`A` (with `Q` square), and with a column permutation `P` a `geqp3` factorization: a `geqrf`
+factorization of the columns of `A` permuted by `P`, column `j` of the product being column `P j`
+of `A`.
 
 We wrote it by hand from the docstrings of `torch.geqrf` in PyTorch 2.13 (torch/_torch_docs.py),
 "The elements of `R` are stored on and above the diagonal. Elementary reflectors (or Householder
 vectors) implicitly defining matrix `Q` are stored below the diagonal", and of `geqrf` in JAX
 0.11.1 (jax/_src/lax/linalg.py, where `jax.lax.linalg.qr` calls it; `jax.lax.linalg` does not
 export it), "`r` is in the upper triangle of `a`, `q` is represented in the lower triangle of `a`
-and in `taus` as elementary Householder reflectors". `exists_isGeqrf` gives every `A` one. -/
-def IsGeqrf (A a : Matrix (Fin m) (Fin n) 𝕜) (τ : Fin (min m n) → 𝕜) : Prop :=
-  IsQR A (householderQ a 0 τ (min_le_right m n)) (upperPart 0 a)
-
-/-- `(a, P, τ)` is a `geqp3` factorization of `A`: `(a, τ)` is a `geqrf` factorization of the
-columns of `A` permuted by `P`.
-
-We wrote it by hand from the docstring of `geqp3` in JAX 0.11.1 (jax/_src/lax/linalg.py, not
+and in `taus` as elementary Householder reflectors", and of `geqp3` in JAX 0.11.1 (same file, not
 exported by `jax.lax.linalg`), "`jpvt` is the column-pivot indices such that `a[:, jpvt] = q @ r`",
 which, unlike `qr` with `pivoting=True`, says nothing of the order of the diagonal. The primitive's
 `jpvt` is 1-based, as `qr`'s lowering there says ("Convert geqp3's 1-based indices to 0-based
-indices by subtracting 1"), so `P j = jpvt[j] - 1`. `exists_isGeqrf` of `A.submatrix id P` gives
-every `A` one for every `P`. -/
-def IsGeqp3 (A : Matrix (Fin m) (Fin n) 𝕜) (P : Equiv.Perm (Fin n)) (a : Matrix (Fin m) (Fin n) 𝕜)
-    (τ : Fin (min m n) → 𝕜) : Prop :=
-  IsGeqrf (A.submatrix id P) a τ
+indices by subtracting 1"), so `P j = jpvt[j] - 1`. `IsMaxResidualPivot (upperPart 0 a)` states
+the order LAPACK's `geqp3` chooses. `exists_isGeqrf` gives every `A` one for every `P`. -/
+def IsGeqrf (A a : Matrix (Fin m) (Fin n) 𝕜) (τ : Fin (min m n) → 𝕜)
+    (P : Equiv.Perm (Fin n) := 1) : Prop :=
+  IsQR (A.submatrix id P) (householderQ a 0 τ (min_le_right m n)) (upperPart 0 a)
 
 /-- The reflector of `τ = 0` is the identity. -/
 theorem reflector_zero (v : Fin m → 𝕜) : reflector v 0 = 1 := by
@@ -505,15 +561,8 @@ theorem conjTranspose_householderProduct_mul_self {a : Matrix (Fin m) (Fin n) �
 `τ = 0`. -/
 theorem isGeqrf_self {A : Matrix (Fin m) (Fin n) 𝕜} (hA : UpperBand 0 A)
     (hd : ∀ i, IsSelfAdjoint (rectDiag A i)) : IsGeqrf A A 0 := by
-  rw [IsGeqrf, householderQ_zero, upperPart_eq_self hA]
+  rw [IsGeqrf, Equiv.Perm.coe_one, submatrix_id_id, householderQ_zero, upperPart_eq_self hA]
   exact isQR_one hA hd
-
-/-- An upper triangular `A` whose diagonal entries are self-adjoint is its own `geqp3` output with
-`P = 1` and `τ = 0`. -/
-theorem isGeqp3_one {A : Matrix (Fin m) (Fin n) 𝕜} (hA : UpperBand 0 A)
-    (hd : ∀ i, IsSelfAdjoint (rectDiag A i)) : IsGeqp3 A 1 A 0 := by
-  rw [IsGeqp3, Equiv.Perm.coe_one, submatrix_id_id]
-  exact isGeqrf_self hA hd
 
 /-! ## LU factorizations -/
 
@@ -581,7 +630,7 @@ theorem eq_of_mul_eq_mul {L L' U U' : Matrix (Fin k) (Fin k) 𝕜} (hl : L.IsLow
   have hLM : L = L' * (U' * U⁻¹) := by
     rw [← Matrix.mul_assoc, ← h, mul_nonsing_inv_cancel_right U _ hU]
   have hML : U' * U⁻¹ = L'⁻¹ * L := by rw [hLM, nonsing_inv_mul_cancel_left L' _ hL']
-  have hD : (U' * U⁻¹).IsDiag := isDiag_of_triangular
+  have hD : (U' * U⁻¹).IsDiag := isDiag_of_isUpperTriangular_of_isLowerTriangular
     (hu'.mul (blockTriangular_inv_of_blockTriangular hu))
     (hML ▸ (blockTriangular_inv_of_blockTriangular hl').mul hl)
   have h1 : U' * U⁻¹ = 1 := by
@@ -618,8 +667,8 @@ theorem IsLU.unique {A : Matrix (Fin m) (Fin n) 𝕜} {σ : Equiv.Perm (Fin m)}
     refine ⟨hA₀, by rw [h₀.2.2.2, submatrix_mul _ _ _ _ _ Function.bijective_id, submatrix_id_id],
       fun i j hij => h₀.1 j (Fin.castLE hm i) (OrderDual.toDual_lt_toDual.mp hij),
       fun i => h₀.2.1 ⟨i, lt_min (lt_of_lt_of_le i.isLt hm) i.isLt⟩,
-      upperBand_zero_iff.mp fun i j hij => h₀.2.2.1 i (Fin.castLE hn j) hij,
-      isUnit_det_of_injective (X := L₀) ?_⟩
+      upperBand_zero_iff_isUpperTriangular.mp fun i j hij => h₀.2.2.1 i (Fin.castLE hn j) hij,
+      isUnit_det_of_injective_mulVec_mul (X := L₀) ?_⟩
     rw [← hA₀]
     intro v v' hv
     refine mulVec_injective_iff.mpr hA (funext fun i => ?_)
@@ -744,12 +793,11 @@ eigenvalue `w[..., i]`" with `w` "in ascending order" when `sort_eigenvalues` is
 default. The relation is for a Hermitian `A`: PyTorch reads the lower triangle of its input by
 default, and JAX's `eigh` passes `(x + xᴴ) / 2` to the primitive by default. `subset_by_index`
 is not covered. PyTorch warns that "the eigenvectors of a symmetric matrix are not unique";
-`IsEigh.eigenvalues_eq` shows the eigenvalues are, and `IsEigh.isEigh_iff` that with distinct
-eigenvalues the eigenvectors are unique up to the phases PyTorch names. -/
+`IsEigh.eigenvalues_eq` shows the eigenvalues are, and `IsEigh.iff_exists_diagonal_phase` that with
+distinct eigenvalues the eigenvectors are unique up to the phases PyTorch names. -/
 def IsEigh (A V : Matrix (Fin n) (Fin n) 𝕜) (w : Fin n → ℝ) : Prop :=
   Vᴴ * V = 1 ∧ Monotone w ∧ A = V * diagonal (fun i => (w i : 𝕜)) * Vᴴ
 
-open Polynomial in
 /-- `(w, V)` is an eigendecomposition of a complex `A`: `w` lists the roots of the characteristic
 polynomial with their multiplicities, the columns of `V` have unit norm, `A V = V diag(w)`, and
 `V` is invertible when `A` is diagonalizable (`A P = P diag(d)` for some invertible `P`).
@@ -759,16 +807,15 @@ We wrote it by hand from the docstrings of `torch.linalg.eig` in PyTorch 2.13
 `A` is diagonalizable", "If it is not diagonalizable, the returned eigenvalues will be correct but
 `A ≠ V diag(Λ)V^{-1}`", and "The returned eigenvectors are normalized to have norm `1`", and of
 `jax.lax.linalg.eig` in JAX 0.11.1 (jax/_src/lax/linalg.py), which at `enable_eigvec_derivs`
-describes LAPACK `geev`'s normalisation, "each eigenvector has unit 2-norm and its
-largest-magnitude component is real", as LAPACK 3.12.0 states it (zgeev.f, dgeev.f): "The computed
-eigenvectors are normalized to have Euclidean norm equal to 1 and largest component real" (`IsEig`
-leaves that phase free). For a diagonalizable `A` the relation is the decomposition,
-`A = V diag(w) V⁻¹`; for any other `A` the documentation promises only the eigenvalues, and the
-relation asks only that the columns of `V` be unit eigenvectors. `exists_isEig` gives every complex
-`A` an output. A real input is read as its complex image, and JAX's left eigenvectors `vl`,
-`vlᴴ A = diag(w) vlᴴ`, are read as `IsEig Aᴴ (star w) vl`. `IsEig.isEig_iff` shows that with
-distinct eigenvalues the order of the eigenvalues and the phases of the eigenvectors are the only
-freedom. -/
+describes LAPACK `geev`'s normalisation, "each eigenvector has unit 2-norm and its largest-magnitude
+component is real", as LAPACK 3.12.0 states it (zgeev.f, dgeev.f): "The computed eigenvectors are
+normalized to have Euclidean norm equal to 1 and largest component real" (`IsEig` leaves that phase
+free). For a diagonalizable `A` the relation is the decomposition, `A = V diag(w) V⁻¹`; for any
+other `A` the documentation promises only the eigenvalues, and the relation asks only that the
+columns of `V` be unit eigenvectors. `exists_isEig` gives every complex `A` an output. A real input
+is read as its complex image, and JAX's left eigenvectors `vl`, `vlᴴ A = diag(w) vlᴴ`, are read as
+`IsEig Aᴴ (star w) vl`. `IsEig.iff_exists_perm_diagonal_phase` shows that with distinct eigenvalues
+the order of the eigenvalues and the phases of the eigenvectors are the only freedom. -/
 def IsEig (A : Matrix (Fin n) (Fin n) ℂ) (w : Fin n → ℂ) (V : Matrix (Fin n) (Fin n) ℂ) : Prop :=
   A.charpoly = ∏ i, (X - C (w i)) ∧ (∀ j, (Vᴴ * V) j j = 1) ∧ A * V = V * diagonal w ∧
     ∀ (P : Matrix (Fin n) (Fin n) ℂ) (d : Fin n → ℂ), IsUnit P.det → A * P = P * diagonal d →
@@ -787,9 +834,9 @@ when `full_matrices=True` (`p = m`, `q = n`) and `U ∈ 𝕂^{m × k}`, `V ∈ �
 vectors, the singular values, and the adjoint of the right singular vectors"; both of PyTorch's
 shapes have `min m n ≤ p, q`. `exists_isSVD` gives every `A` a full decomposition and
 `IsSVD.reduce` a reduced one. PyTorch warns that `U` and `V` are not unique;
-`IsSVD.singularValues_eq` shows `S` is, and `IsSVD.isSVD_iff` that with distinct positive singular
-values the reduced `U` and `Vh` are unique up to a phase for each pair of singular vectors.
-`subset_by_index` is not covered. -/
+`IsSVD.singularValues_eq` shows `S` is, and `IsSVD.iff_exists_paired_diagonal_phase` that with
+distinct positive singular values the reduced `U` and `Vh` are unique up to a phase for each pair of
+singular vectors. `subset_by_index` is not covered. -/
 def IsSVD (A : Matrix (Fin m) (Fin n) 𝕜) (U : Matrix (Fin m) (Fin p) 𝕜) (S : Fin (min m n) → ℝ)
     (Vh : Matrix (Fin q) (Fin n) 𝕜) : Prop :=
   Uᴴ * U = 1 ∧ Vh * Vhᴴ = 1 ∧ (∀ i, 0 ≤ S i) ∧ Antitone S ∧
@@ -854,17 +901,18 @@ github.com/Reference-LAPACK/lapack. The installed `jax.scipy.linalg.hessenberg`
 def IsGehrd (A a : Matrix (Fin n) (Fin n) 𝕜) (τ : Fin (n - 1) → 𝕜) : Prop :=
   IsHessenberg A (householderQ a 1 τ (Nat.sub_le n 1)) (upperPart 1 a)
 
-/-- The matrix with diagonal `d`, subdiagonal `dl i` at `(i, i - 1)` and superdiagonal `du i`
-at `(i, i + 1)`; `dl 0` and `du (n - 1)` are not used. -/
-def tridiagonal [Zero α] (dl d du : Fin n → α) : Matrix (Fin n) (Fin n) α :=
-  of fun i j => if i = j then d i else if j.val + 1 = i.val then dl i
-    else if i.val + 1 = j.val then du i else 0
+/-- The tridiagonal matrix of the band `(dl, d, du)`: diagonal `d`, subdiagonal `dl j` at
+`(j + 1, j)` and superdiagonal `du j` at `(j, j + 1)`, for each `j < n - 1`. -/
+def tridiagonal [Zero α] (dl : Fin (n - 1) → α) (d : Fin n → α) (du : Fin (n - 1) → α) :
+    Matrix (Fin n) (Fin n) α :=
+  of fun i j => if i = j then d i
+    else if h : j.val + 1 = i.val then dl ⟨j.val, by have := i.isLt; omega⟩
+    else if h : i.val + 1 = j.val then du ⟨i.val, by have := j.isLt; omega⟩ else 0
 
-/-- The real symmetric tridiagonal matrix with diagonal `d` and off-diagonal `e`. -/
+/-- The real symmetric tridiagonal matrix with diagonal `d` and off-diagonal `e` on both sides of
+it, its entries cast to `𝕜`. -/
 def symTridiagonal (d : Fin n → ℝ) (e : Fin (n - 1) → ℝ) : Matrix (Fin n) (Fin n) 𝕜 :=
-  tridiagonal (fun i => if h : 0 < i.val then (e ⟨i.val - 1, by have := i.isLt; omega⟩ : 𝕜)
-      else 0) (fun i => (d i : 𝕜))
-    (fun i => if h : i.val + 1 < n then (e ⟨i.val, by omega⟩ : 𝕜) else 0)
+  tridiagonal (fun j => (e j : 𝕜)) (fun i => (d i : 𝕜)) fun j => (e j : 𝕜)
 
 /-- `(Q, d, e)` is a tridiagonal decomposition of `A`: `Q` is unitary and `A = Q T Qᴴ` for the
 real symmetric tridiagonal `T` of `d` and `e`. -/
@@ -872,9 +920,13 @@ def IsTridiagonal (A Q : Matrix (Fin n) (Fin n) 𝕜) (d : Fin n → ℝ) (e : F
     Prop :=
   Qᴴ * Q = 1 ∧ A = Q * symTridiagonal d e * Qᴴ
 
-/-- `(a, d, e, τ)` is a `tridiagonal` output for `A` with `lower=True`: the reflectors below the
-first subdiagonal of `a` and `τ` give `Q = householderQ a 1 τ`, `(Q, d, e)` is a tridiagonal
-decomposition of `A`, and the diagonal and first subdiagonal of `a` are `d` and `e`.
+/-- `(a, d, e, τ)` is a `tridiagonal` output for `A` with `lower=True` (the default): the
+reflectors below the first subdiagonal of `a` and `τ` give `Q = householderQ a 1 τ`, `(Q, d, e)` is
+a tridiagonal decomposition of `A`, and the diagonal and first subdiagonal of `a` are `d` and `e`.
+With `lower := false` the diagonal and first superdiagonal of `a` are `d` and `e`, and reversing
+both indices of `A` and `a` and the entries of `d`, `e` and `τ` gives the relation with
+`lower=True`: the reflectors above the first superdiagonal, read from the last one, are the
+reflectors below the first subdiagonal of the reversed `a`.
 
 We wrote it by hand from the docstring of `jax.lax.linalg.tridiagonal` in JAX 0.11.1
 (jax/_src/lax/linalg.py): "If `lower=True`, the diagonal and first subdiagonal of matrix ... `a`
@@ -891,30 +943,57 @@ reflectors `Q = H(1) H(2) . . . H(n-1)`. Each `H(i)` has the form `H(i) = I - ta
 `IsGehrd`. We checked the quotation word for word against zhetrd.f and dsytrd.f at the tag v3.12.0
 of github.com/Reference-LAPACK/lapack. No installed JAX code builds `Q` from this output; JAX's
 docstring, with the reflectors below the first subdiagonal and `e` on it, is consistent with the
-offset but does not fix it. `lower=False` is not covered. `exists_isSytrd` gives every Hermitian `A`
-one. -/
+offset but does not fix it. For `lower=False` the docstring says "the diagonal and first
+superdiagonal of the matrix contains the tridiagonal representation, and elements above the first
+superdiagonal contain the elementary Householder reflectors, where additionally `d` contains the
+diagonal of the matrix and `e` contains the first superdiagonal", and the lowering passes
+`uplo = 'U'`, which the same paragraph of zhetrd.f documents as `Q = H(n-1) . . . H(2) H(1)`, `H(i)`
+with `v(i+1:n) = 0`, `v(i) = 1` and `v(1:i-1)` stored in `A(1:i-1,i+1)`; we did not check that
+sentence word for word. Reversing the indices takes this `H(i)` to the reflector `H(n-i)` of
+`UPLO = 'L'`, its vector stored below the first subdiagonal, and `Q` to `H(1) ⋯ H(n-1)`.
+`exists_isSytrd` gives every Hermitian `A` one in either triangle. -/
 def IsSytrd (A a : Matrix (Fin n) (Fin n) 𝕜) (d : Fin n → ℝ) (e : Fin (n - 1) → ℝ)
-    (τ : Fin (n - 1) → 𝕜) : Prop :=
-  IsTridiagonal A (householderQ a 1 τ (Nat.sub_le n 1)) d e ∧ (∀ i, a i i = (d i : 𝕜)) ∧
-    ∀ j : Fin (n - 1), a ⟨j.val + 1, by have := j.isLt; omega⟩ ⟨j.val, by have := j.isLt; omega⟩
-      = (e j : 𝕜)
+    (τ : Fin (n - 1) → 𝕜) (lower : Bool := true) : Prop :=
+  match lower with
+  | true =>
+    IsTridiagonal A (householderQ a 1 τ (Nat.sub_le n 1)) d e ∧ (∀ i, a i i = (d i : 𝕜)) ∧
+      ∀ j : Fin (n - 1), a ⟨j.val + 1, by have := j.isLt; omega⟩ ⟨j.val, by have := j.isLt; omega⟩
+        = (e j : 𝕜)
+  | false =>
+    IsTridiagonal (A.submatrix Fin.rev Fin.rev)
+        (householderQ (a.submatrix Fin.rev Fin.rev) 1 (τ ∘ Fin.rev) (Nat.sub_le n 1))
+        (d ∘ Fin.rev) (e ∘ Fin.rev) ∧ (∀ i, a i i = (d i : 𝕜)) ∧
+      ∀ j : Fin (n - 1), a ⟨j.val, by have := j.isLt; omega⟩ ⟨j.val + 1, by have := j.isLt; omega⟩
+        = (e j : 𝕜)
 
 /-- `X` solves the tridiagonal system `A X = B`, `A = tridiagonal dl d du`.
 
 We wrote it by hand from the docstring of `jax.lax.linalg.tridiagonal_solve` in JAX 0.11.1
 (jax/_src/lax/linalg.py): "`dl[i] := A[i, i-1]` ... `d[i]  := A[i, i]` ... `du[i] := A[i, i+1]`".
-It notes "`dl[0] = 0`", and under `du` "`dl[m - 1] = 0`", evidently meant of `du[m - 1]`;
-`tridiagonal` reads neither entry. -/
-def IsTridiagonalSolve (dl d du : Fin m → 𝕜) (B X : Matrix (Fin m) (Fin r) 𝕜) : Prop :=
+It notes "`dl[0] = 0`", and under `du` "`dl[m - 1] = 0`", evidently meant of `du[m - 1]`: JAX pads
+both off-diagonals to the length `m` of `d` with an entry outside the matrix. The band here has
+the `m - 1` entries of each, so JAX's `dl[j + 1]` is `dl j` and its `du[j]` is `du j`, the entries
+that the importer's `tridiagonal_solve` (python/torchlean/_linalg.py) reads. -/
+def IsTridiagonalSolve (dl : Fin (m - 1) → 𝕜) (d : Fin m → 𝕜) (du : Fin (m - 1) → 𝕜)
+    (B X : Matrix (Fin m) (Fin r) 𝕜) : Prop :=
   tridiagonal dl d du * X = B
 
-open Polynomial in
+end TorchLean.Factorization
+
+namespace TorchLean.Polynomial
+variable {α 𝕜 : Type*} [RCLike 𝕜] {m n k p q r : ℕ}
+
 /-- The roots of `∏ i, (X - u i)` are the values of `u`, each as often as it occurs. -/
 theorem roots_prod_X_sub_C_univ {K : Type*} [Field K] (u : Fin n → K) :
     (∏ i, (X - C (u i))).roots = Multiset.map u Finset.univ.val := by
   rw [Polynomial.roots_prod]
   · simp
   · simp [Finset.prod_ne_zero_iff, Polynomial.X_sub_C_ne_zero]
+
+end TorchLean.Polynomial
+
+namespace TorchLean.Matrix
+variable {α 𝕜 : Type*} [RCLike 𝕜] {m n k p q r : ℕ}
 
 /-- A matrix that commutes with `diag(w)` for an injective `w` is diagonal. -/
 theorem isDiag_of_diagonal_mul_eq {K : Type*} [Field K] {w : Fin n → K}
@@ -949,6 +1028,11 @@ theorem conjTranspose_mul_diagonal_apply (V : Matrix (Fin m) (Fin n) 𝕜) (c : 
     diagonal_mul, mul_diagonal, Pi.star_apply]
   ring
 
+end TorchLean.Matrix
+
+namespace TorchLean.Factorization
+variable {α 𝕜 : Type*} [RCLike 𝕜] {m n k p q r : ℕ}
+
 open scoped InnerProductSpace in
 /-- The matrix whose columns are an orthonormal basis of `EuclideanSpace 𝕜 (Fin m)` is unitary:
 Mathlib's `OrthonormalBasis.toMatrix_orthonormalBasis_conjTranspose_mul_self` for the standard
@@ -979,12 +1063,22 @@ theorem exists_unitary_extension {s : Set (Fin m)} (u : Fin m → Fin m → 𝕜
       · rw [ite_eq_right fun e => hij (Subtype.ext e), ite_eq_right hij])
   exact ⟨of fun i j => b j i, conjTranspose_mul_basis b, fun j hj i => by simp [hb j hj]⟩
 
+end TorchLean.Factorization
+
+namespace TorchLean.Matrix
+variable {α 𝕜 : Type*} [RCLike 𝕜] {m n k p q r : ℕ}
+
 /-- `A = Q (Qᴴ A Q) Qᴴ` for a unitary `Q`. -/
 theorem eq_mul_mul_conjTranspose {Q : Matrix (Fin n) (Fin n) 𝕜} (hQ : Qᴴ * Q = 1)
     (A : Matrix (Fin n) (Fin n) 𝕜) : A = Q * (Qᴴ * A * Q) * Qᴴ := by
   have hQ' := mul_eq_one_comm.mp hQ
   simp only [← Matrix.mul_assoc]
   rw [hQ', Matrix.one_mul, Matrix.mul_assoc, hQ', Matrix.mul_one]
+
+end TorchLean.Matrix
+
+namespace TorchLean.Factorization
+variable {α 𝕜 : Type*} [RCLike 𝕜] {m n k p q r : ℕ}
 
 open scoped ComplexOrder in
 /-- A nonzero vector has a multiple of unit norm, `star (c v) ⬝ᵥ c v = 1` for a nonzero `c`. -/
@@ -1225,19 +1319,21 @@ theorem exists_householder (x : Fin (m + 1) → 𝕜) :
         Pi.zero_apply]
       rw [mul_left_comm, hkey, div_mul_cancel₀ _ hαβ, sub_self]
 
-/-- Every matrix has a `geqrf` factorization. By induction on the number of columns: a reflector
-`H = 1 - τ₀ v vᴴ` with `v 0 = 1` and `Hᴴ` taking the first column of `A` to `β` times the first
-unit vector, `β` real (`exists_householder`), and a factorization `(a', τ')` of the lower right
-block of `B = Hᴴ A` give `a` with first column `β` above `v`'s other entries, first row that of
-`B`, and `a'` below and to the right of it, and `τ = (τ₀, τ')`. The reflectors of `a` and `τ`
-multiply to `H diag(1, Q')` for those `Q'` of `a'` and `τ'` (`householderQ_cons`). -/
-theorem exists_isGeqrf (A : Matrix (Fin m) (Fin n) 𝕜) :
-    ∃ (a : Matrix (Fin m) (Fin n) 𝕜) (τ : Fin (min m n) → 𝕜), IsGeqrf A a τ := by
+/-- Every matrix has a `geqrf` factorization, and a `geqp3` one for every `P`. By induction on the
+number of columns: a reflector `H = 1 - τ₀ v vᴴ` with `v 0 = 1` and `Hᴴ` taking the first column
+of `A` to `β` times the first unit vector, `β` real (`exists_householder`), and a factorization
+`(a', τ')` of the lower right block of `B = Hᴴ A` give `a` with first column `β` above `v`'s other
+entries, first row that of `B`, and `a'` below and to the right of it, and `τ = (τ₀, τ')`. The
+reflectors of `a` and `τ` multiply to `H diag(1, Q')` for those `Q'` of `a'` and `τ'`
+(`householderQ_cons`). -/
+theorem exists_isGeqrf (A : Matrix (Fin m) (Fin n) 𝕜) (P : Equiv.Perm (Fin n) := 1) :
+    ∃ (a : Matrix (Fin m) (Fin n) 𝕜) (τ : Fin (min m n) → 𝕜), IsGeqrf A a τ P := by
   -- Generalize the rows and the reflector count `k = min m n`, which the induction shrinks.
   suffices h : ∀ {m} (A : Matrix (Fin m) (Fin n) 𝕜) k (_ : k = min m n) (h : k ≤ n),
       ∃ (a : Matrix (Fin m) (Fin n) 𝕜) (τ : Fin k → 𝕜),
-        IsQR A (householderQ a 0 τ h) (upperPart 0 a) by exact h A _ rfl (min_le_right m n)
-  clear A
+        IsQR A (householderQ a 0 τ h) (upperPart 0 a) by
+    exact h (A.submatrix id P) _ rfl (min_le_right m n)
+  clear A P
   induction n with
   | zero =>
     -- Without columns, or below without rows, there is no reflector and `A` is upper triangular.
@@ -1322,8 +1418,7 @@ theorem exists_isGeqrf (A : Matrix (Fin m) (Fin n) 𝕜) :
         rw [Matrix.mul_assoc, ← hBR, hB, ← Matrix.mul_assoc, mul_eq_one_comm.mp hH,
           Matrix.one_mul]
 
-/-- A matrix with orthonormal columns keeps the sum of the squared moduli of a vector's
-entries. -/
+/-- A matrix with orthonormal columns keeps the sum of the squared moduli of a vector's entries. -/
 theorem sum_norm_sq_mulVec {U : Matrix (Fin m) (Fin k) 𝕜} (hU : Uᴴ * U = 1) (x : Fin k → 𝕜) :
     ∑ r, ‖(U *ᵥ x) r‖ ^ 2 = ∑ r, ‖x r‖ ^ 2 := by
   have h : ∀ {p} (y : Fin p → 𝕜), ((∑ r, ‖y r‖ ^ 2 : ℝ) : 𝕜) = star y ⬝ᵥ y := fun y => by
@@ -1333,29 +1428,29 @@ theorem sum_norm_sq_mulVec {U : Matrix (Fin m) (Fin k) 𝕜} (hU : Uᴴ * U = 1)
   apply (RCLike.ofReal_injective (K := 𝕜))
   rw [h, h, star_mulVec, ← dotProduct_mulVec, mulVec_mulVec, hU, one_mulVec]
 
-/-- Every matrix has a column-pivoted QR factorization, with `Q` square. By induction on the
-number of columns, moving first a column `j₀` of `A` of largest norm: a reflector `H` with `Hᴴ`
-taking column `j₀` to `β` times the first unit vector, `β` real (`exists_householder`), and a
-column-pivoted factorization `(P', Q', R')` of the lower right block of `B = Hᴴ A'`, `A'` being
-`A` with columns `0` and `j₀` swapped, give `P` (`P 0 = j₀`, and `P` on the other columns is `P'`
-followed by the swap, `Equiv.Perm.decomposeFin`), `Q = H diag(1, Q')` and `R` with first row `β`
-followed by `B`'s row zero in `P'`'s order, and `R'` below and to the right of it. `|β|` is the
-norm of column `j₀`, and each entry of `R'` has modulus at most the norm of a column of `B`'s
-lower right block, which is at most that of a column of `B`, so of `A'` (`sum_norm_sq_mulVec`),
-and so at most `|β|`. -/
-theorem exists_isPivotedQR (A : Matrix (Fin m) (Fin n) 𝕜) :
+/-- Every matrix has a QR factorization, with `Q` square, of its columns in an order that pivoting
+by largest residual norm chooses. By induction on the number of columns, moving first a column
+`j₀` of `A` of largest norm: a reflector `H` with `Hᴴ` taking column `j₀` to `β` times the first
+unit vector, `β` real (`exists_householder`), and such a factorization `(P', Q', R')` of the lower
+right block of `B = Hᴴ A'`, `A'` being `A` with columns `0` and `j₀` swapped, give `P` (`P 0 = j₀`,
+and `P` on the other columns is `P'` followed by the swap, `Equiv.Perm.decomposeFin`),
+`Q = H diag(1, Q')` and `R` with first row `β` followed by `B`'s row zero in `P'`'s order, and `R'`
+below and to the right of it. `|β|` is the norm of column `j₀`, and each column of `R` has the norm
+of a column of `B` (`sum_norm_sq_mulVec`), so of `A'`, at most `|β|`; past the first step the
+residuals of `R` are those of `R'`. -/
+theorem exists_isMaxResidualPivot (A : Matrix (Fin m) (Fin n) 𝕜) :
     ∃ (P : Equiv.Perm (Fin n)) (Q : Matrix (Fin m) (Fin m) 𝕜) (R : Matrix (Fin m) (Fin n) 𝕜),
-      IsPivotedQR A P Q R := by
-  -- With no columns or no rows the identity factors `A`.
+      IsQR (A.submatrix id P) Q R ∧ IsMaxResidualPivot R := by
+  -- With no columns or no rows the identity factors `A`, and there is no step.
   induction n generalizing m with
   | zero =>
-    exact ⟨1, 1, A, isPivotedQR_one (fun _ j => j.elim0) (fun i => absurd i.isLt (by simp))
-      (by intro i; exact absurd i.isLt (by simp))⟩
+    exact ⟨1, 1, A, (isPivotedQR_one (fun _ j => j.elim0) (fun i => absurd i.isLt (by simp))
+      (by intro i; exact absurd i.isLt (by simp))).1, fun j _ _ => absurd j.isLt (by simp)⟩
   | succ n ih =>
     cases m with
     | zero =>
-      exact ⟨1, 1, A, isPivotedQR_one (fun i _ => i.elim0) (fun i => absurd i.isLt (by simp))
-        (by intro i; exact absurd i.isLt (by simp))⟩
+      exact ⟨1, 1, A, (isPivotedQR_one (fun i _ => i.elim0) (fun i => absurd i.isLt (by simp))
+        (by intro i; exact absurd i.isLt (by simp))).1, fun j _ _ => absurd j.isLt (by simp)⟩
     | succ m =>
       -- Pivot on a column `j₀` of largest norm, which `Hᴴ` takes to `β` times `e₀`.
       obtain ⟨j₀, -, hj₀⟩ := Finset.exists_max_image Finset.univ
@@ -1379,26 +1474,16 @@ theorem exists_isPivotedQR (A : Matrix (Fin m) (Fin n) 𝕜) :
         rw [← Equiv.swap_apply_left 0 j₀, ← hBcol, Fin.sum_univ_succ]
         simp [hB0]
       -- Factor the lower right block of `B`.
-      obtain ⟨P', Q', R', ⟨hQ', hU', hd', hA'⟩, hanti'⟩ := ih (B.submatrix Fin.succ Fin.succ)
+      obtain ⟨P', Q', R', ⟨hQ', hU', hd', hA'⟩, hpiv'⟩ := ih (B.submatrix Fin.succ Fin.succ)
       have hR' : Q'ᴴ * (B.submatrix Fin.succ Fin.succ).submatrix id P' = R' := by
         rw [hA', ← Matrix.mul_assoc, hQ', Matrix.one_mul]
       have hQ'' : (Q'ᴴ)ᴴ * Q'ᴴ = 1 := by
         rw [conjTranspose_conjTranspose]
         exact mul_eq_one_comm.mp hQ'
-      -- Every entry of `R'` has modulus at most `|β|`.
-      have hcol : ∀ i b, ‖R' i b‖ ^ 2 ≤ ‖(β : 𝕜)‖ ^ 2 := fun i b => by
-        calc ‖R' i b‖ ^ 2 ≤ ∑ r, ‖R' r b‖ ^ 2 :=
-              Finset.single_le_sum (f := fun r => ‖R' r b‖ ^ 2) (fun _ _ => by positivity)
-                (Finset.mem_univ i)
-          _ = ∑ r : Fin m, ‖B r.succ (P' b).succ‖ ^ 2 := by
-              rw [← hR']
-              exact sum_norm_sq_mulVec hQ'' fun r => B r.succ (P' b).succ
-          _ ≤ ∑ r, ‖B r (P' b).succ‖ ^ 2 := by
-              rw [Fin.sum_univ_succ (f := fun r => ‖B r (P' b).succ‖ ^ 2)]
-              exact le_add_of_nonneg_left (by positivity)
-          _ ≤ ‖(β : 𝕜)‖ ^ 2 := by
-              rw [hBcol, hβA]
-              exact hj₀ _ (Finset.mem_univ _)
+      -- Each column of `R'` has the norm of a column of `B`'s lower right block.
+      have hcol : ∀ b, ∑ r, ‖R' r b‖ ^ 2 = ∑ r : Fin m, ‖B r.succ (P' b).succ‖ ^ 2 := fun b => by
+        rw [← hR']
+        exact sum_norm_sq_mulVec hQ'' fun r => B r.succ (P' b).succ
       obtain ⟨P, hP0, hPs⟩ : ∃ P : Equiv.Perm (Fin (n + 1)),
           P 0 = j₀ ∧ ∀ j, P j.succ = Equiv.swap 0 j₀ (P' j).succ :=
         ⟨Equiv.Perm.decomposeFin.symm (j₀, P'), by simp, fun j => by simp⟩
@@ -1425,8 +1510,8 @@ theorem exists_isPivotedQR (A : Matrix (Fin m) (Fin n) 𝕜) :
             Fin.succ ⟨w, by omega⟩ := rfl
         rw [rectDiag, e1, e2, hss]
         rfl
-      -- `Q` is unitary, `R` is upper triangular with a real diagonal, `A P = Q R`, and the
-      -- diagonal moduli do not increase.
+      -- `Q` is unitary, `R` is upper triangular with a real diagonal, `A P = Q R`, and the order
+      -- of the columns is that of largest residual norm.
       refine ⟨P, H * blockOne Q', R, ⟨?_, fun i j hij => ?_, fun i => ?_, ?_⟩, ?_⟩
       · rw [conjTranspose_mul, Matrix.mul_assoc, ← Matrix.mul_assoc Hᴴ, hH, Matrix.one_mul,
           conjTranspose_blockOne, ← map_mul, hQ', map_one]
@@ -1465,30 +1550,42 @@ theorem exists_isPivotedQR (A : Matrix (Fin m) (Fin n) 𝕜) :
               simp only [submatrix_apply, id_eq, Matrix.mul_apply] at e
               simp [blockOne, hss, e]
         rw [Matrix.mul_assoc, ← hBR, ← Matrix.mul_assoc, mul_eq_one_comm.mp hH, Matrix.one_mul]
-      · have hle : ∀ i, ‖rectDiag R' i‖ ≤ ‖(β : 𝕜)‖ := fun i => by
-          have := hcol (Fin.castLE (min_le_left _ _) i) (Fin.castLE (min_le_right _ _) i)
-          rw [rectDiag]
-          nlinarith [norm_nonneg (R' (Fin.castLE (min_le_left _ _) i)
-            (Fin.castLE (min_le_right _ _) i)), norm_nonneg (β : 𝕜)]
-        rintro ⟨vi, hi⟩ ⟨vj, hj⟩ hij
-        rw [Fin.mk_le_mk] at hij
+      · rintro ⟨vj, hj⟩ l hjl
+        rw [one_mul, residualNormSq, Fin.sum_univ_succ]
         cases vj with
         | zero =>
-          obtain rfl : vi = 0 := by omega
-          exact le_rfl
+          -- Step `0` chose column `j₀`, of largest norm, and each column of `R` has the norm of a
+          -- column of `A`.
+          have e1 : (Fin.castLE (min_le_left _ _) ⟨0, hj⟩ : Fin (m + 1)) = 0 := rfl
+          have e2 : (Fin.castLE (min_le_right _ _) ⟨0, hj⟩ : Fin (n + 1)) = 0 := rfl
+          rw [rectDiag, e1, e2, h00]
+          simp only [Fin.val_zero, Fin.val_succ, zero_le, ite_true]
+          cases l using Fin.cases with
+          | zero => simp [h00, hs0]
+          | succ l =>
+            rw [h0s]
+            simp only [hss]
+            rw [hcol, ← Fin.sum_univ_succ (f := fun r => ‖B r (P' l).succ‖ ^ 2), hBcol, hβA]
+            exact hj₀ _ (Finset.mem_univ _)
         | succ w =>
-          show ‖rectDiag R ⟨w + 1, hj⟩‖ ≤ ‖rectDiag R ⟨vi, hi⟩‖
-          rw [hdiag w hj]
-          cases vi with
-          | zero =>
-            have e1 : (Fin.castLE (min_le_left _ _) ⟨0, hi⟩ : Fin (m + 1)) = 0 := rfl
-            have e2 : (Fin.castLE (min_le_right _ _) ⟨0, hi⟩ : Fin (n + 1)) = 0 := rfl
-            have h0 : rectDiag R ⟨0, hi⟩ = β := by rw [rectDiag, e1, e2, h00]
-            rw [h0]
-            exact hle _
-          | succ v =>
-            rw [hdiag v hi]
-            exact hanti' (Fin.mk_le_mk.mpr (by omega))
+          -- Past step `0` the residuals and the diagonal of `R` are those of `R'`.
+          cases l using Fin.cases with
+          | zero => simp at hjl
+          | succ l =>
+            have hpiv := hpiv' ⟨w, by
+              obtain ⟨h1, h2⟩ := Nat.lt_min.mp hj
+              exact Nat.lt_min.mpr ⟨by omega, by omega⟩⟩ l (by simp at hjl; simpa using hjl)
+            rw [one_mul, residualNormSq] at hpiv
+            rw [hdiag w hj]
+            simpa [hss] using hpiv
+
+/-- Every matrix has a column-pivoted QR factorization, with `Q` square: the order that pivoting
+by largest residual norm chooses (`exists_isMaxResidualPivot`) orders the diagonal. -/
+theorem exists_isPivotedQR (A : Matrix (Fin m) (Fin n) 𝕜) :
+    ∃ (P : Equiv.Perm (Fin n)) (Q : Matrix (Fin m) (Fin m) 𝕜) (R : Matrix (Fin m) (Fin n) 𝕜),
+      IsPivotedQR A P Q R := by
+  obtain ⟨P, Q, R, hQR, h⟩ := exists_isMaxResidualPivot A
+  exact ⟨P, Q, R, h.isPivotedQR hQR⟩
 
 /-- Every matrix, real or complex, has a `hessenberg` output, with a real first subdiagonal. By
 induction on the size: for `A` of size `n + 2`, a reflector `H = 1 - τ₀ v vᴴ` with `v 0 = 1` and
@@ -1509,7 +1606,7 @@ theorem exists_isGehrd (A : Matrix (Fin n) (Fin n) 𝕜) :
         (householderQ a 1 τ h)ᴴ * A * householderQ a 1 τ h = upperPart 1 a ∧
         ∀ i j : Fin n, i.val = j.val + 1 → star (a i j) = a i j by
     obtain ⟨a, τ, hQ, hH, hr⟩ := h A _ rfl (Nat.sub_le n 1)
-    refine ⟨a, τ, ⟨hQ, upperBand_one_iff.mp (upperBand_upperPart 1 a), ?_⟩, hr⟩
+    refine ⟨a, τ, ⟨hQ, upperBand_one_iff_isUpperHessenberg.mp (upperBand_upperPart 1 a), ?_⟩, hr⟩
     rw [← hH]
     exact eq_mul_mul_conjTranspose hQ A
   clear A
@@ -1608,13 +1705,32 @@ theorem exists_isHessenberg (A : Matrix (Fin n) (Fin n) 𝕜) : ∃ Q H, IsHesse
   obtain ⟨_, _, h, -⟩ := exists_isGehrd A
   exact ⟨_, _, h⟩
 
-/-- Every Hermitian matrix has a `tridiagonal` output with `lower=True`. An output `(a, τ)` of
-`hessenberg` with a real first subdiagonal (`exists_isGehrd`) has `upperPart 1 a = Qᴴ A Q`
-Hermitian, so tridiagonal with a real diagonal, and `d` and `e` are the real parts of `a`'s
-diagonal and first subdiagonal. -/
-theorem exists_isSytrd {A : Matrix (Fin n) (Fin n) 𝕜} (hA : A.IsHermitian) :
+/-- Every Hermitian matrix has a `tridiagonal` output, in either triangle. With `lower=True`, an
+output `(a, τ)` of `hessenberg` with a real first subdiagonal (`exists_isGehrd`) has
+`upperPart 1 a = Qᴴ A Q` Hermitian, so tridiagonal with a real diagonal, and `d` and `e` are the
+real parts of `a`'s diagonal and first subdiagonal; with `lower=False`, the output with
+`lower=True` of the Hermitian matrix with both indices reversed, reversed back. -/
+theorem exists_isSytrd {A : Matrix (Fin n) (Fin n) 𝕜} (hA : A.IsHermitian) (lower : Bool := true) :
     ∃ (a : Matrix (Fin n) (Fin n) 𝕜) (d : Fin n → ℝ) (e : Fin (n - 1) → ℝ)
-      (τ : Fin (n - 1) → 𝕜), IsSytrd A a d e τ := by
+      (τ : Fin (n - 1) → 𝕜), IsSytrd A a d e τ lower := by
+  suffices h : ∀ {A : Matrix (Fin n) (Fin n) 𝕜}, A.IsHermitian →
+      ∃ (a : Matrix (Fin n) (Fin n) 𝕜) (d : Fin n → ℝ) (e : Fin (n - 1) → ℝ)
+        (τ : Fin (n - 1) → 𝕜), IsSytrd A a d e τ by
+    cases lower
+    · obtain ⟨a, d, e, τ, hT, hd, he⟩ := h (hA.submatrix Fin.rev)
+      have ha : (a.submatrix Fin.rev Fin.rev).submatrix Fin.rev Fin.rev = a := by ext; simp
+      have hd' : (d ∘ Fin.rev) ∘ Fin.rev = d := by ext; simp
+      have he' : (e ∘ Fin.rev) ∘ Fin.rev = e := by ext; simp
+      have hτ : (τ ∘ Fin.rev) ∘ Fin.rev = τ := by ext; simp
+      refine ⟨a.submatrix Fin.rev Fin.rev, d ∘ Fin.rev, e ∘ Fin.rev, τ ∘ Fin.rev, ?_,
+        fun i => hd (Fin.rev i), fun j => ?_⟩
+      · rw [ha, hd', he', hτ]
+        exact hT
+      · have hj := j.isLt
+        simp only [submatrix_apply, Function.comp_apply]
+        convert he (Fin.rev j) using 2 <;> ext <;> simp only [Fin.val_rev] <;> omega
+    · exact h hA
+  intro A hA
   obtain ⟨a, τ, ⟨hQ, -, hA'⟩, hr⟩ := exists_isGehrd A
   obtain ⟨Q, hQd⟩ : ∃ Q, Q = householderQ a 1 τ (Nat.sub_le n 1) := ⟨_, rfl⟩
   rw [← hQd] at hQ hA'
@@ -1644,9 +1760,9 @@ theorem exists_isSytrd {A : Matrix (Fin n) (Fin n) 𝕜} (hA : A.IsHermitian) :
         · subst h3
           have e1 := hr ⟨i + 1, hj⟩ ⟨i, hi⟩ rfl
           simp only [show i + 1 ≤ i + 1 by omega, show i ≤ i + 1 + 1 by omega, ite_true] at e
-          simp [h2, hj, ← e, e1, hre _ _ e1]
+          simp [h2, ← e, e1, hre _ _ e1]
           intro h; omega
-        · simp only [h1, h2, h3, ite_false]
+        · simp only [h1, h2, h3, ite_false, dite_false]
           split_ifs at e ⊢ with h4 h5
           · omega
           · rw [← e, star_zero]
@@ -1692,17 +1808,15 @@ theorem IsEigh.isHermitian (h : IsEigh A V w) : A.IsHermitian := by
   rw [h.2.2]
   exact isHermitian_mul_mul_conjTranspose V (isHermitian_diagonal_of_self_adjoint _ hd)
 
-open Polynomial in
 /-- The characteristic polynomial of `A` is `∏ i, (X - w i)`. -/
 theorem IsEigh.charpoly (h : IsEigh A V w) : A.charpoly = ∏ i, (X - C (w i : 𝕜)) := by
   rw [h.2.2, charpoly_mul_comm, ← mul_assoc, h.1, one_mul, charpoly_diagonal]
 
-open Polynomial in
 /-- A monotone `w` lists the roots of `∏ i, (X - w i)` ascending. -/
 theorem sort_roots_prod {w : Fin n → ℝ} (hw : Monotone w) :
     ((∏ i, (X - C (w i : 𝕜))).roots.map RCLike.re).sort (· ≤ ·) = List.ofFn w := by
   have hr : (∏ i, (X - C (w i : 𝕜))).roots = Multiset.map (fun i => (w i : 𝕜)) Finset.univ.val :=
-    roots_prod_X_sub_C_univ _
+    Polynomial.roots_prod_X_sub_C_univ _
   simp_rw [hr, Fin.univ_val_map, Multiset.map_coe, List.map_ofFn, Function.comp_def,
     RCLike.ofReal_re, Multiset.coe_sort]
   apply List.mergeSort_of_pairwise
@@ -1725,7 +1839,8 @@ of its eigenvectors: `(V', w')` is one exactly when `w' = w` and `V' = V diag(d)
 `star (d i) * d i = 1`, so `d i = ±1` over `ℝ`. This is the freedom of PyTorch's warning at
 `torch.linalg.eigh`, "multiplying an eigenvector by `-1` in the real case or by `e^{i φ}, φ ∈ ℝ`
 in the complex case produces another set of valid eigenvectors of the matrix". -/
-theorem IsEigh.isEigh_iff (h : IsEigh A V w) (hw : StrictMono w) {V' : Matrix (Fin n) (Fin n) 𝕜}
+theorem IsEigh.iff_exists_diagonal_phase (h : IsEigh A V w) (hw : StrictMono w)
+    {V' : Matrix (Fin n) (Fin n) 𝕜}
     {w' : Fin n → ℝ} :
     IsEigh A V' w' ↔
       w' = w ∧ ∃ d : Fin n → 𝕜, (∀ i, star (d i) * d i = 1) ∧ V' = V * diagonal d := by
@@ -1849,14 +1964,16 @@ eigenvalues and the phases of the eigenvectors: `(w', V')` is one exactly when `
 PyTorch's documentation of `torch.linalg.eig` names: "The returned eigenvalues are not
 guaranteed to be in any specific order", and "multiplying an eigenvector by ...
 `e^{i φ}, φ ∈ ℝ` produces another set of valid eigenvectors of the matrix". -/
-theorem IsEig.isEig_iff (h : IsEig A w V) (hw : Function.Injective w) {w' : Fin n → ℂ}
+theorem IsEig.iff_exists_perm_diagonal_phase (h : IsEig A w V)
+    (hw : Function.Injective w) {w' : Fin n → ℂ}
     {V' : Matrix (Fin n) (Fin n) ℂ} :
     IsEig A w' V' ↔ ∃ σ : Equiv.Perm (Fin n), w' = w ∘ σ ∧
       ∃ d : Fin n → ℂ, (∀ i, star (d i) * d i = 1) ∧ V' = V.submatrix id σ * diagonal d := by
   constructor
   · intro h'
     have hm : Multiset.map w' Finset.univ.val = Multiset.map w Finset.univ.val := by
-      rw [← roots_prod_X_sub_C_univ w', ← roots_prod_X_sub_C_univ w, ← h'.1, h.1]
+      rw [← Polynomial.roots_prod_X_sub_C_univ w', ←
+          Polynomial.roots_prod_X_sub_C_univ w, ← h'.1, h.1]
     have hnd : (Multiset.map w' Finset.univ.val).Nodup := by
       rw [hm]
       exact Finset.univ.nodup.map hw
@@ -1878,12 +1995,10 @@ theorem IsEig.isEig_iff (h : IsEig A w V) (hw : Function.Injective w) {w' : Fin 
   · rintro ⟨σ, rfl, d, hd, rfl⟩
     exact (h.submatrix σ).mul_diagonal hd
 
-open Polynomial in
 /-- Every complex matrix has an output of `eig`. A diagonalizable `A`, `A P = P diag(d)` for an
 invertible `P`, has `w = d` and `V` the columns of `P` scaled to unit norm, invertible, and
-`A.charpoly = (diagonal d).charpoly`. For any other `A`, the characteristic polynomial splits
-over `ℂ`, `w` lists its roots, and column `j` of `V` is an eigenvector of `w j` scaled to unit
-norm. -/
+`A.charpoly = (diagonal d).charpoly`. For any other `A`, the characteristic polynomial splits over
+`ℂ`, `w` lists its roots, and column `j` of `V` is an eigenvector of `w j` scaled to unit norm. -/
 theorem exists_isEig (A : Matrix (Fin n) (Fin n) ℂ) : ∃ w V, IsEig A w V := by
   by_cases hA : ∃ (P : Matrix (Fin n) (Fin n) ℂ) (d : Fin n → ℂ), IsUnit P.det ∧
       A * P = P * diagonal d
@@ -1939,11 +2054,10 @@ theorem exists_isEig (A : Matrix (Fin n) (Fin n) ℂ) : ∃ w V, IsEig A w V := 
     simp only [of_apply]
     rw [this, mul_comm]
 
-/-- Every complex matrix has a Schur decomposition, by induction on its size: a unit eigenvector
-`v` (`exists_isEig`) is the first column of a unitary `Q₁` (`exists_unitary_extension`), so the
-first column of `B = Q₁ᴴ A Q₁` is `w 0` times the first unit vector, and a unitary `Q₂`
-triangularizing the lower right block of `B` gives `Q = Q₁ diag(1, Q₂)` (`unitary_blockOne`),
-with `T = Qᴴ A Q`. -/
+/-- Every complex matrix has a Schur decomposition, by induction on its size: a unit eigenvector `v`
+(`exists_isEig`) is the first column of a unitary `Q₁` (`exists_unitary_extension`), so the first
+column of `B = Q₁ᴴ A Q₁` is `w 0` times the first unit vector, and a unitary `Q₂` triangularizing
+the lower right block of `B` gives `Q = Q₁ diag(1, Q₂)` (`unitary_blockOne`), with `T = Qᴴ A Q`. -/
 theorem exists_isSchur (A : Matrix (Fin n) (Fin n) ℂ) : ∃ Q T, IsSchur A Q T := by
   suffices h : ∀ A : Matrix (Fin n) (Fin n) ℂ, ∃ Q, Qᴴ * Q = 1 ∧ (Qᴴ * A * Q).IsUpperTriangular by
     obtain ⟨Q, hQ, hT⟩ := h A
@@ -2030,7 +2144,6 @@ theorem IsSVD.reduce {A : Matrix (Fin m) (Fin n) 𝕜} {U : Matrix (Fin m) (Fin 
   · rw [h.2.2.2.2.1, rectDiagonal_eq_mul _ hp hq, rectDiagonal_eq_diagonal, ← e1, ← e2]
     simp only [Matrix.mul_assoc]
 
-open Polynomial in
 /-- For a reduced SVD, the characteristic polynomial of `Aᴴ A` is `X^(n - min m n)` times
 `∏ i, (X - S i ^ 2)`. -/
 theorem IsSVD.charpoly {A : Matrix (Fin m) (Fin n) 𝕜} {U : Matrix (Fin m) (Fin (min m n)) 𝕜}
@@ -2055,7 +2168,6 @@ theorem IsSVD.charpoly {A : Matrix (Fin m) (Fin n) 𝕜} {U : Matrix (Fin m) (Fi
   rw [hA, charpoly_mul_comm_of_le _ _ (by simp), Matrix.mul_assoc, h.2.1,
     Matrix.mul_one, charpoly_diagonal, Fintype.card_fin, Fintype.card_fin]
 
-open Polynomial in
 /-- The singular values are unique: two SVDs of `A` have the same `S`. PyTorch's warning at
 `torch.linalg.svd` is that "The returned tensors `U` and `V` are not unique"; `S`, "returned in
 descending order", is determined, being the descending square roots of the roots of `Aᴴ A`'s
@@ -2089,7 +2201,8 @@ PyTorch's warning at `torch.linalg.svd`, "multiplying any pair of singular vecto
 singular vectors of the matrix". For the full shapes, `IsSVD.reduce` gives the first `min m n`
 columns of `U` and rows of `Vh` this freedom; the others, PyTorch notes, "can be arbitrary bases
 of the corresponding subspaces". -/
-theorem IsSVD.isSVD_iff {A : Matrix (Fin m) (Fin n) 𝕜} {U U' : Matrix (Fin m) (Fin (min m n)) 𝕜}
+theorem IsSVD.iff_exists_paired_diagonal_phase {A : Matrix (Fin m) (Fin n) 𝕜}
+    {U U' : Matrix (Fin m) (Fin (min m n)) 𝕜}
     {S S' : Fin (min m n) → ℝ} {Vh Vh' : Matrix (Fin (min m n)) (Fin n) 𝕜} (h : IsSVD A U S Vh)
     (hS : StrictAnti S) (h0 : ∀ i, 0 < S i) :
     IsSVD A U' S' Vh' ↔ S' = S ∧ ∃ d : Fin (min m n) → 𝕜, (∀ i, star (d i) * d i = 1) ∧
@@ -2312,7 +2425,6 @@ theorem exists_isSVD (A : Matrix (Fin m) (Fin n) 𝕜) :
     rw [conjTranspose_conjTranspose] at h'
     exact ⟨_, _, _, h'⟩
 
-open Polynomial in
 /-- `diagonal d` has the eigenvalues `d` with the eigenvectors `1`: `IsEig (diagonal d) d 1`. -/
 theorem isEig_diagonal (d : Fin n → ℂ) : IsEig (diagonal d) d 1 :=
   ⟨charpoly_diagonal d, fun j => by simp, by simp, fun _ _ _ _ => by simp⟩
@@ -2327,7 +2439,8 @@ theorem isSVD_rectDiagonal {S : Fin (min m n) → ℝ} (h0 : ∀ i, 0 ≤ S i) (
 /-- Every 2 × 2 real matrix with a negative discriminant is its own real Schur form. -/
 theorem isRealSchur_two {a b c d : ℝ} (h : (a - d) ^ 2 + 4 * b * c < 0) :
     IsRealSchur !![a, b; c, d] 1 !![a, b; c, d] := by
-  refine ⟨by simp, upperBand_one_iff.mp fun i j hij => absurd hij (by have := i.isLt; omega),
+  refine ⟨by simp, upperBand_one_iff_isUpperHessenberg.mp fun i j hij =>
+      absurd hij (by have := i.isLt; omega),
     fun i j hij _ => ?_, by simp⟩
   fin_cases i <;> fin_cases j <;> simp at hij
   exact ⟨by simpa using h, fun l hl => absurd hl (by have := l.isLt; simp; omega)⟩
@@ -2335,7 +2448,7 @@ theorem isRealSchur_two {a b c d : ℝ} (h : (a - d) ^ 2 + 4 * b * c < 0) :
 /-- An upper Hessenberg `A` is its own `gehrd` output with `τ = 0`. -/
 theorem isGehrd_self {A : Matrix (Fin n) (Fin n) 𝕜} (hA : A.IsUpperHessenberg) :
     IsGehrd A A 0 := by
-  rw [IsGehrd, householderQ_zero, upperPart_eq_self (upperBand_one_iff.mpr hA)]
+  rw [IsGehrd, householderQ_zero, upperPart_eq_self (upperBand_one_iff_isUpperHessenberg.mpr hA)]
   exact ⟨by simp, hA, by simp⟩
 
 /-- `symTridiagonal d e` is its own `sytrd` output with diagonal `d`, subdiagonal `e` and `τ = 0`.
@@ -2348,7 +2461,8 @@ theorem isSytrd_symTridiagonal (d : Fin n → ℝ) (e : Fin (n - 1) → ℝ) :
   · simp [symTridiagonal, tridiagonal]
 
 /-- For an invertible tridiagonal matrix, the solution of `A X = B` is `A⁻¹ B`. -/
-theorem isTridiagonalSolve_iff {dl d du : Fin m → 𝕜} {B X : Matrix (Fin m) (Fin r) 𝕜}
+theorem isTridiagonalSolve_iff {dl du : Fin (m - 1) → 𝕜} {d : Fin m → 𝕜}
+    {B X : Matrix (Fin m) (Fin r) 𝕜}
     (hu : IsUnit (tridiagonal dl d du).det) :
     IsTridiagonalSolve dl d du B X ↔ X = (tridiagonal dl d du)⁻¹ * B := by
   constructor

@@ -5,6 +5,7 @@ Authors: TorchLean Team
 -/
 
 module
+public import TorchLean.Verify.CROWN.BoundOps
 public import TorchLean.Verify.CROWN.FlatBox
 public meta import TorchLean.Tensor.Einops.Elab.Einsum
 public meta import TorchLean.Tensor.Einops.Elab.Pack
@@ -33,11 +34,13 @@ namespace Verification
 inductive Algorithm where
   /-- Fast interval bound propagation. -/
   | ibp
-  /-- CROWN output bounds: forward affine on exact backends, directed backward on rounded ones. -/
+  /-- Directed CROWN: the backward pass met with interval propagation (`CROWN.Op.outputBoxCROWN?`),
+  which rounds coefficients and constants outward at a rounded scalar. -/
   | crown
   /-- Fixed-relaxation alpha-CROWN with the ReLU phases IBP proves, without beta splits or a
-  branch-and-bound search, printed as `Alpha-CROWN (IBP phases)`. On a rounded scalar it runs
-  directed CROWN, and the report says `CROWN`. -/
+  branch-and-bound search. Its forward pass `CROWN.Op.outputBoxAlphaCROWN?` needs the exact algebra
+  `LawfulContext α`, which `trained.verify` does not ask for, so `trained.verify` runs directed
+  CROWN for it at every scalar and the report says `CROWN`. -/
   | alphaCROWN
   deriving DecidableEq, Repr
 
@@ -82,65 +85,87 @@ instance : ToString Property where
 
 end Property
 
-/-- Reject a radius that is not finite or is negative before verification begins. -/
+/-- Reject a radius that is not finite or has its sign bit set before verification begins. Testing
+the sign bit rejects `-0.0` along with the negative radii, which matters because a negative decimal
+of small magnitude, such as `-1e-400`, rounds to `-0.0`. -/
 def validateRadius (radius : Float) : Except String Unit := do
-  unless radius.isFinite && 0.0 ≤ radius do
-    throw s!"verification radius must be finite and nonnegative, got {radius}"
+  unless radius.isFinite && !Numeric.HostFloat.signBit radius do
+    throw s!"verification radius must be +0.0 or a finite positive number, got {radius}"
 
 /-- Reject an input-region center with a NaN or infinite entry before verification begins. -/
 def validateCenter {σ : Shape} (center : Tensor Float σ) : Except String Unit := do
   unless Tensor.foldl (fun finite value => finite && value.isFinite) true center do
     throw "verification center must have finite entries"
 
-/-- Result of evaluating a requested output property from valid bounds. -/
-inductive Result where
+/-- Result of evaluating the output property `property` on valid bounds. The property selects the
+constructor, so a result always answers the property it was evaluated for. -/
+inductive Result : Property → Type where
   /-- The report contains an output enclosure but no additional assertion. -/
-  | bounds
-  /--
-  Top-label outcome. `margin` is the lower bound of output `label` minus the largest upper bound
-  among the other outputs, and `certified` says whether it is positive. The binary64 difference
-  can overflow to infinity even when both endpoints are finite.
-  -/
-  | topLabel (label : Nat) (margin : Float) (certified : Bool)
+  | outputBounds : Result .outputBounds
+  /-- The two endpoints a top-label check compares: `lower`, the lower bound of output `label`, and
+  `competitor`, the largest upper bound among the other outputs. -/
+  | topLabel {label : Nat} (lower competitor : Float) : Result (.topLabel label)
   deriving Repr
 
 namespace Result
 
+/-- A lower bound on `lower - competitor`: their binary64 difference moved one value down
+(`BoundOps.subDown`), since the nearest difference can lie above the exact one. -/
+def margin {label : Nat} : Result (.topLabel label) → Float
+  | .topLabel lower competitor => CROWN.BoundOps.subDown lower competitor
+
+/-- Whether `lower` lies strictly above `competitor`, compared exactly: the bounds separate output
+`label` from every other output. This compares the bounds alone; that they enclose the model's
+outputs is not part of the result (see `Report`). -/
+def separated {label : Nat} : Result (.topLabel label) → Bool
+  | .topLabel lower competitor => competitor < lower
+
 /-- One-line rendering of a verification result. -/
-def summary : Result → String
-  | .bounds => "output bounds"
-  | .topLabel label margin certified =>
-      s!"label={label} margin={margin} certified={certified}"
+def summary : {property : Property} → Result property → String
+  | .outputBounds, _ => "output bounds"
+  | .topLabel label, result =>
+      s!"label={label} margin={result.margin} separated={result.separated}"
 
 /-- A result prints as its one-line rendering, `Result.summary`. -/
-instance : ToString Result where
+instance {property : Property} : ToString (Result property) where
   toString := summary
 
 /-- Evaluate `property` against componentwise output bounds, after checking that every endpoint is
 finite and that `lo ≤ hi` in every coordinate. -/
 def fromBounds (property : Property) (bounds : CROWN.FlatBox Float) :
-    Except String Result := do
+    Except String (Result property) := do
   unless (List.finRange bounds.dim).all fun index =>
-      bounds.lo[index].isFinite && bounds.hi[index].isFinite do
+      bounds.box.lo[index].isFinite && bounds.box.hi[index].isFinite do
     throw "verification returned a non-finite output bound"
-  unless Tensor.boundsOrdered bounds.lo bounds.hi do
+  unless CROWN.Box.isOrdered bounds.box.lo bounds.box.hi do
     throw "verification returned an output interval with lower bound above upper bound"
-  match property with
-  | .outputBounds => pure .bounds
-  | .topLabel label =>
-      let index : Fin bounds.dim ←
-        if h : label < bounds.dim then pure ⟨label, h⟩
-        else throw s!"class label {label} is out of bounds for {bounds.dim} outputs"
-      let competitor ←
-        match bounds.maxOther? label with
-        | some value => pure value
-        | none => throw "top-label verification requires at least two output classes"
-      let margin := bounds.lo[index] - competitor
-      pure (.topLabel label margin (margin > 0.0))
+  evaluate property
+where
+  /-- The property evaluated on bounds already checked. -/
+  evaluate : (property : Property) → Except String (Result property)
+    | .outputBounds => pure .outputBounds
+    | .topLabel label => do
+        let index : Fin bounds.dim ←
+          if h : label < bounds.dim then pure ⟨label, h⟩
+          else throw s!"class label {label} is out of bounds for {bounds.dim} outputs"
+        let competitor ←
+          match bounds.maxOther? index with
+          | some value => pure value
+          | none => throw "top-label verification requires at least two output classes"
+        pure (.topLabel bounds.box.lo[index] competitor)
 
 end Result
 
-/-- Complete report returned by `trained.verify`. -/
+/--
+Complete report returned by `trained.verify`: the request, the bounds the selected algorithm
+produced, and the property evaluated on them.
+
+`checked` and `evaluated` record that the radius passed `validateRadius` and that `result` is
+`Result.fromBounds property bounds`, so every report has passed the checks of `Report.fromBounds`.
+They concern the numbers alone. That `bounds` enclose the model's outputs on the input region is
+not recorded: at a scalar without `LawfulBoundOps`, such as host `Float` or binary32, no theorem
+says so.
+-/
 structure Report where
   /-- Radius of the checked input region around the supplied center tensor. -/
   radius : Float
@@ -150,35 +175,38 @@ structure Report where
   algorithm : Algorithm
   /-- Output enclosure produced by the selected algorithm. -/
   bounds : CROWN.FlatBox Float
-  /-- Chosen property evaluated from the output enclosure. -/
-  result : Result
-  deriving Repr
+  /-- The property evaluated from the output enclosure. -/
+  result : Result property
+  /-- The radius is finite and its sign bit is clear. -/
+  checked : validateRadius radius = .ok ()
+  /-- The bounds are finite and ordered, and `result` is the property evaluated on them. -/
+  evaluated : Result.fromBounds property bounds = .ok result
 
 namespace Report
 
 /--
-Build a report after checking that the radius is finite and nonnegative, that the bounds are
+Build a report after checking that the radius is finite with a clear sign bit, that the bounds are
 finite with `lo ≤ hi`, and that the property can be evaluated.
 
-That the bounds enclose the model's outputs is the caller's guarantee. These run-time checks look
-at the numbers alone and cannot establish it.
+Whether the bounds enclose the model's outputs is the caller's responsibility. These run-time
+checks look only at the numbers and cannot establish it.
 -/
 def fromBounds (radius : Float) (bounds : CROWN.FlatBox Float)
     (property : Property := .outputBounds)
     (algorithm : Algorithm := .crown) :
-    Except String Report := do
-  validateRadius radius
-  let result ← Result.fromBounds property bounds
-  pure { radius, property, algorithm, bounds, result }
+    Except String Report :=
+  match checked : validateRadius radius, evaluated : Result.fromBounds property bounds with
+  | .ok (), .ok result => pure { radius, property, algorithm, bounds, result, checked, evaluated }
+  | .error e, _ | .ok (), .error e => throw e
 
 /-- One-line human-readable verification summary. -/
 def summary (report : Report) : String :=
   let header :=
     s!"{report.algorithm} radius={report.radius} " ++
-      s!"lower={reprStr report.bounds.lo} upper={reprStr report.bounds.hi}"
-  match report.result with
-  | .bounds => header
-  | .topLabel .. => s!"{header} {report.result.summary}"
+      s!"lower={reprStr report.bounds.box.lo} upper={reprStr report.bounds.box.hi}"
+  match report.property, report.result with
+  | .outputBounds, _ => header
+  | .topLabel _, result => s!"{header} {result.summary}"
 
 /-- Print the concise verification summary. -/
 def printSummary (report : Report) : IO Unit :=

@@ -48,30 +48,25 @@ public section
 namespace TorchLean.Einops
 
 /--
-The identity of one logical einsum dimension after ellipsis expansion.
+The identity of one logical einsum dimension after ellipsis expansion, the label of a
+transformation axis without the anonymous numeric form.
 
 Named labels preserve the user's full identifier. Ellipsis slots are numbered
 from left to right in the common right-aligned ellipsis shape.
 -/
-inductive EinsumAxis where
-  /-- A logical dimension identified by the label written in the pattern. -/
-  | named (name : String)
-  /-- One slot of the common right-aligned ellipsis dimensions. -/
-  | ellipsis (index : Nat)
-deriving Repr, @[expose] BEq, @[expose] ReflBEq,
-  @[expose] LawfulBEq, @[expose] DecidableEq
+abbrev EinsumAxis := AxisLabel false
 
-attribute [implicit_reducible]
-  instBEqEinsumAxis instDecidableEqEinsumAxis
-
-namespace EinsumAxis
-
-/-- A readable label used in concrete shape diagnostics. -/
-def description : EinsumAxis → String
-  | .named name => s!"axis '{name}'"
-  | .ellipsis index => s!"ellipsis dimension {index}"
-
-end EinsumAxis
+/-- Whether one top-level position of an einsum expression holds a named label or a bare
+ellipsis. -/
+@[expose, implicit_reducible]
+def CompositeAxis.isEinsumSupported (composite : CompositeAxis) : Bool :=
+  match composite.semanticAxes with
+  | [axis] =>
+      match axis.value with
+      | .named _ => true
+      | .ellipsis => !composite.parenthesized
+      | _ => false
+  | _ => false
 
 /--
 Whether an einsum expression uses only the axis forms that einops v0.8.2 supports.
@@ -83,15 +78,7 @@ unit axes and numeric axes are rejected.
 -/
 @[expose, implicit_reducible]
 def Expression.isEinsumSupported (expression : Expression) : Bool :=
-  decide (expression.ellipsisCount ≤ 1) &&
-    expression.axes.all fun composite =>
-      match composite.semanticAxes with
-      | [axis] =>
-          match axis.value with
-          | .named _ => true
-          | .ellipsis => !composite.parenthesized
-          | .anonymous _ _ | .unit => false
-      | _ => false
+  decide (expression.ellipsisCount ≤ 1) && expression.axes.all CompositeAxis.isEinsumSupported
 
 /-- Whether every input and the output use the supported einsum surface. -/
 @[expose, implicit_reducible]
@@ -128,24 +115,11 @@ def EinsumPattern.ellipsisRank (pattern : EinsumPattern) (inputShapes : List Sha
   ((pattern.inputs.zip inputShapes).map fun input =>
       Expression.ellipsisRank input.1 input.2).foldl Nat.max 0
 
-/-- Common ellipsis slots occupied by an operand with the given local rank. -/
-@[expose, implicit_reducible]
-def EinsumAxis.ellipsisSlots (commonRank operandRank : Nat) : List EinsumAxis :=
-  (List.range operandRank).map fun index =>
-    .ellipsis (commonRank - operandRank + index)
-
-/-- Expanding an ellipsis never introduces duplicate logical axes. -/
-theorem EinsumAxis.ellipsisSlots_nodup (commonRank operandRank : Nat) :
-    (ellipsisSlots commonRank operandRank).Nodup := by
-  apply List.nodup_range.map
-  intro firstIndex secondIndex hEqual
-  exact Nat.add_left_cancel (EinsumAxis.ellipsis.inj hEqual)
-
 /--
 Expand one supported expression to logical labels.
 
 `ellipsisRank` is the local captured rank for an input and the common rank for the output.
-Unsupported composites contribute no labels, a case that `surface_supported` excludes for checked
+Unsupported composites contribute no labels, a case that `isSupported` excludes for checked
 patterns.
 -/
 @[expose, implicit_reducible]
@@ -153,11 +127,7 @@ def Expression.einsumAxes (commonRank ellipsisRank : Nat)
     (expression : Expression) : List EinsumAxis :=
   expression.axes.flatMap fun composite =>
     match composite.semanticAxes with
-    | [axis] =>
-        match axis.value with
-        | .named name => [.named name]
-        | .ellipsis => EinsumAxis.ellipsisSlots commonRank ellipsisRank
-        | .anonymous _ _ | .unit => []
+    | [axis] => Axis.expandEllipsis (AxisLabel.ellipsisSlots commonRank ellipsisRank) axis.value
     | _ => []
 
 /-- Expanded logical labels for every input operand. -/
@@ -187,12 +157,32 @@ def EinsumPattern.globalAxes (pattern : EinsumPattern)
     (inputShapes : List Shape) : List EinsumAxis :=
   (inputAxes pattern inputShapes).flatten.eraseDups
 
+/--
+Every physical dimension of the operands paired with its expanded logical label, over any type
+`δ` of dimensions.
+
+This is the one occurrence plan of an einsum call. The checker reads it at `Nat`
+(`axisOccurrences`), and the elaborator reads it at the symbolic dimension expressions of the
+operand types, so both resolve the same occurrences in the same order.
+-/
+@[expose, implicit_reducible]
+def EinsumPattern.occurrences {δ : Type} (inputAxes : List (List EinsumAxis))
+    (inputDimensions : List (List δ)) : List (EinsumAxis × δ) :=
+  (inputAxes.zip inputDimensions).flatMap fun input =>
+    input.1.zip input.2
+
+/-- The dimensions at which one logical label occurs, in occurrence order. -/
+@[expose, implicit_reducible]
+def EinsumPattern.axisDimensions {δ : Type} (occurrences : List (EinsumAxis × δ))
+    (axis : EinsumAxis) : List δ :=
+  occurrences.filterMap fun occurrence =>
+    if occurrence.1 == axis then some occurrence.2 else none
+
 /-- Every physical input dimension paired with its expanded logical label. -/
 @[expose, implicit_reducible]
 def EinsumPattern.axisOccurrences (pattern : EinsumPattern)
     (inputShapes : List Shape) : List (EinsumAxis × Nat) :=
-  ((inputAxes pattern inputShapes).zip inputShapes).flatMap fun input =>
-    input.1.zip input.2
+  occurrences (inputAxes pattern inputShapes) inputShapes
 
 /--
 The broadcast dimension of one logical label.
@@ -200,29 +190,20 @@ The broadcast dimension of one logical label.
 The first non-singleton occurrence determines the result, and the result is one when every
 occurrence is singleton. Compatibility checking proves that every other occurrence is singleton
 or equal to this dimension. A zero dimension next to singleton dimensions therefore resolves to
-zero.
+zero. The elaborator resolves symbolic dimensions by the same rule over the same
+`axisDimensions`.
 -/
 @[expose, implicit_reducible]
 def EinsumPattern.axisLength (pattern : EinsumPattern) (inputShapes : List Shape)
     (axis : EinsumAxis) : Nat :=
-  match (axisOccurrences pattern inputShapes).find? fun occurrence =>
-      occurrence.1 == axis && occurrence.2 != 1 with
-  | some occurrence => occurrence.2
-  | none => 1
-
-/-- The concrete output, in the axis order written by the user. -/
-@[expose, implicit_reducible]
-def EinsumPattern.outputShape (pattern : EinsumPattern)
-    (inputShapes : List Shape) : Shape :=
-  (outputAxes pattern inputShapes).map
-    (axisLength pattern inputShapes)
+  ((axisDimensions (axisOccurrences pattern inputShapes) axis).find? (· != 1)).getD 1
 
 /--
 Whether repeated occurrences of a label inside one operand have equal
 physical dimensions.
 -/
 @[expose, implicit_reducible]
-def EinsumPattern.repeatedDimensionsAgree
+def EinsumPattern.isRepeatedDimensionAssignmentValid
     (axes : List EinsumAxis) (inputShape : Shape) : Bool :=
   let occurrences := axes.zip inputShape
   occurrences.all fun left =>
@@ -233,12 +214,12 @@ def EinsumPattern.repeatedDimensionsAgree
 The Boolean repeated-label check is exactly pairwise equality of dimensions
 for equal labels.
 -/
-theorem EinsumPattern.repeatedDimensionsAgree_iff
+theorem EinsumPattern.isRepeatedDimensionAssignmentValid_iff
     {axes : List EinsumAxis} {inputShape : Shape} :
-    repeatedDimensionsAgree axes inputShape = true ↔
+    isRepeatedDimensionAssignmentValid axes inputShape = true ↔
       ∀ left ∈ axes.zip inputShape, ∀ right ∈ axes.zip inputShape,
         left.1 = right.1 → left.2 = right.2 := by
-  simp only [repeatedDimensionsAgree, List.all_eq_true, Bool.or_eq_true,
+  simp only [isRepeatedDimensionAssignmentValid, List.all_eq_true, Bool.or_eq_true,
     bne_iff_ne, beq_iff_eq]
   constructor
   · intro h left hLeft right hRight hAxis
@@ -249,6 +230,25 @@ theorem EinsumPattern.repeatedDimensionsAgree_iff
     by_cases hAxis : left.1 = right.1
     · exact Or.inr (h left hLeft right hRight hAxis)
     · exact Or.inl hAxis
+
+/--
+`List.Forall₂` decided by recursion on both lists. Batteries' instance decides it through
+`List.all₂`, whose body is not exposed, so the kernel cannot reduce it in a public declaration of a
+module; through this one it decides the `RepeatedDimensions` and `InputDimensions` certificates of
+a literal einsum.
+-/
+instance (priority := high) decidableForall₂ {α β : Type} {R : α → β → Prop}
+    [∀ a b, Decidable (R a b)] :
+    (left : List α) → (right : List β) → Decidable (List.Forall₂ R left right)
+  | [], [] => isTrue .nil
+  | a :: left, b :: right =>
+      if hHead : R a b then
+        match decidableForall₂ left right with
+        | isTrue hTail => isTrue (.cons hHead hTail)
+        | isFalse hTail => isFalse fun h => hTail (List.forall₂_cons.mp h).2
+      else isFalse fun h => hHead (List.forall₂_cons.mp h).1
+  | [], _ :: _ => isFalse nofun
+  | _ :: _, [] => isFalse nofun
 
 /--
 Every physical input dimension is a singleton or the resolved length of its logical axis.
@@ -270,59 +270,41 @@ Together with `InputDimensions`, the check forces length one on an axis whose oc
 are all singleton, so no larger broadcast result can be invented for it.
 -/
 @[expose, implicit_reducible]
-def EinsumPattern.axisLengthsJustified (pattern : EinsumPattern)
+def EinsumPattern.isAxisLengthAssignmentJustified (pattern : EinsumPattern)
     (inputShapes : List Shape) (axisLength : EinsumAxis → Nat) : Bool :=
   (globalAxes pattern inputShapes).all fun axis =>
     axisLength axis == 1 ||
       (axisOccurrences pattern inputShapes).any fun occurrence =>
         occurrence.1 == axis && occurrence.2 == axisLength axis
 
+/-- The broadcast lengths of `axisLength` are one or the dimension of an occurrence. -/
+theorem EinsumPattern.isAxisLengthAssignmentJustified_axisLength (pattern : EinsumPattern)
+    (inputShapes : List Shape) :
+    isAxisLengthAssignmentJustified pattern inputShapes
+        (axisLength pattern inputShapes) = true := by
+  simp only [isAxisLengthAssignmentJustified, List.all_eq_true]
+  intro axis _
+  unfold axisLength
+  cases hFind : (axisDimensions (axisOccurrences pattern inputShapes) axis).find? (· != 1) with
+  | none => simp
+  | some dimension =>
+      obtain ⟨occurrence, hOccurrence, hSome⟩ :=
+        List.mem_filterMap.mp (List.mem_of_find?_eq_some hFind)
+      split at hSome
+      · rename_i hAxis
+        simp only [Option.some.injEq] at hSome
+        simp only [Option.getD_some, Bool.or_eq_true, List.any_eq_true, Bool.and_eq_true,
+          beq_iff_eq]
+        exact Or.inr ⟨occurrence, hOccurrence, beq_iff_eq.mp hAxis, hSome⟩
+      · cases hSome
+
 /-- In every operand, repeated labels have equal dimensions. -/
 abbrev EinsumPattern.RepeatedDimensions (pattern : EinsumPattern)
     (inputShapes : List Shape) : Prop :=
   List.Forall₂
     (fun inputShape axes =>
-      repeatedDimensionsAgree axes inputShape = true)
+      isRepeatedDimensionAssignmentValid axes inputShape = true)
     inputShapes (inputAxes pattern inputShapes)
-
-/--
-Computable form of the repeated-label invariant carried by a checked einsum.
--/
-private def EinsumPattern.repeatedDimensionsValid (pattern : EinsumPattern)
-    (inputShapes : List Shape) : Bool :=
-  List.all₂
-    (fun inputShape axes =>
-      repeatedDimensionsAgree axes inputShape)
-    inputShapes (inputAxes pattern inputShapes)
-
-/-- The Boolean repeated-dimension check is equivalent to its logical invariant. -/
-private theorem EinsumPattern.repeatedDimensionsValid_iff
-    {pattern : EinsumPattern} {inputShapes : List Shape} :
-    repeatedDimensionsValid pattern inputShapes = true ↔
-      RepeatedDimensions pattern inputShapes := by
-  simp [repeatedDimensionsValid, RepeatedDimensions]
-
-/--
-Computable form of the singleton-broadcasting invariant carried by a checked
-einsum.
--/
-private def EinsumPattern.inputDimensionsValid (pattern : EinsumPattern)
-    (inputShapes : List Shape) (axisLength : EinsumAxis → Nat) : Bool :=
-  List.all₂
-    (fun inputShape axes =>
-      List.all₂
-        (fun dimension axis =>
-          dimension == axisLength axis || dimension == 1)
-        inputShape axes)
-    inputShapes (inputAxes pattern inputShapes)
-
-/-- The Boolean broadcast-dimension check is equivalent to its logical invariant. -/
-private theorem EinsumPattern.inputDimensionsValid_iff
-    {pattern : EinsumPattern} {inputShapes : List Shape}
-    {axisLength : EinsumAxis → Nat} :
-    inputDimensionsValid pattern inputShapes axisLength = true ↔
-      InputDimensions pattern inputShapes axisLength := by
-  simp [inputDimensionsValid, InputDimensions, Bool.or_eq_true]
 
 /-- Removing duplicates under lawful equality always produces a duplicate-free list. -/
 private theorem eraseDups_nodup {α : Type*} [BEq α] [LawfulBEq α]
@@ -355,23 +337,23 @@ structure Einsum where
   /-- Resolved length of each logical named or ellipsis axis. -/
   axisLength : EinsumAxis → Nat
   /-- The pattern contains exactly one input expression per operand shape. -/
-  input_count : pattern.inputs.length = inputShapes.length
+  inputs_length : pattern.inputs.length = inputShapes.length
   /-- Every input and output expression belongs to the supported einsum grammar. -/
-  surface_supported : EinsumPattern.isSupported pattern = true
+  isSupported_eq_true : EinsumPattern.isSupported pattern = true
   /-- Repeated labels within one operand always index equal-sized dimensions. -/
-  repeated_dimensions : EinsumPattern.RepeatedDimensions pattern inputShapes
+  repeatedDimensions : EinsumPattern.RepeatedDimensions pattern inputShapes
   /-- Every physical dimension is its logical broadcast length or a singleton. -/
-  input_dimensions :
+  inputDimensions :
     EinsumPattern.InputDimensions pattern inputShapes axisLength
   /-- Every non-singleton logical length is witnessed by an input occurrence. -/
-  axis_lengths :
-    EinsumPattern.axisLengthsJustified pattern inputShapes axisLength = true
+  isAxisLengthAssignmentJustified_eq_true :
+    EinsumPattern.isAxisLengthAssignmentJustified pattern inputShapes axisLength = true
   /-- Output labels are unique after ellipsis expansion. -/
-  output_axes_nodup :
+  outputAxes_nodup :
     (EinsumPattern.outputAxes pattern inputShapes).Nodup
   /-- Every output label is supplied by at least one input operand. -/
-  output_axes_known :
-    axesSubset
+  isAxisSubset_outputAxes_eq_true :
+    isAxisSubset
       (EinsumPattern.outputAxes pattern inputShapes)
       (EinsumPattern.globalAxes pattern inputShapes) = true
 
@@ -395,62 +377,71 @@ namespace Einsum
     !checked.outputAxes.contains axis
 
 /-- The global logical-axis list contains each label exactly once. -/
-theorem global_axes_nodup (checked : Einsum) :
+theorem globalAxes_nodup (checked : Einsum) :
     checked.globalAxes.Nodup := by
   exact eraseDups_nodup _
 
 /-- The inferred shape of the checked output tensor. -/
-@[expose] def output (checked : Einsum) : Shape :=
+@[expose] def outputShape (checked : Einsum) : Shape :=
   checked.outputAxes.map checked.axisLength
 
 /-- Every checked output label belongs to the global input-label list. -/
-theorem output_axis_mem_global (checked : Einsum) :
+theorem outputAxes_subset_globalAxes (checked : Einsum) :
     ∀ ⦃axis⦄, axis ∈ checked.outputAxes → axis ∈ checked.globalAxes :=
-  axesSubset_eq_true_iff.mp checked.output_axes_known
+  isAxisSubset_eq_true_iff.mp checked.isAxisSubset_outputAxes_eq_true
 
 end Einsum
 
 /-- Construct a source-located diagnostic for an unsupported einsum axis form. -/
-private def EinsumPattern.unsupportedAxis
-    (message : String) (span : Span) : Result Unit :=
+private def EinsumPattern.unsupportedAxis {α : Type}
+    (message : String) (span : Span) : CheckResult α :=
   .error { code := .unsupportedEinsumAxis, message, span }
 
+/-- Run `check` on every item in order. Success gives that `p` holds for all of them. -/
+private def EinsumPattern.checkAll {α : Type} {p : α → Bool}
+    (check : (item : α) → CheckResult (PLift (p item = true))) :
+    (items : List α) → CheckResult (PLift (items.all p = true))
+  | [] => .ok ⟨rfl⟩
+  | item :: items => do
+      let ⟨head⟩ ← check item
+      let ⟨rest⟩ ← checkAll check items
+      pure ⟨by simp only [List.all_cons, head, rest, Bool.and_self]⟩
+
 /-- Validate the restricted surface form of one physical einsum axis. -/
-private def EinsumPattern.checkComposite (composite : CompositeAxis) : Result Unit :=
-  match composite.semanticAxes with
+private def EinsumPattern.checkComposite (composite : CompositeAxis) :
+    CheckResult (PLift (composite.isEinsumSupported = true)) :=
+  match hAxes : composite.semanticAxes with
   | [] =>
       unsupportedAxis
         "singleton and unit axes are not supported by einops einsum"
         composite.span
   | [axis] =>
-      match axis.value with
-      | .named _ => .ok ()
-      | .anonymous _ _ =>
-          unsupportedAxis
-            "anonymous numeric axes are not supported by einops einsum"
-            axis.span
+      match hValue : axis.value with
+      | .named _ => .ok ⟨by simp [CompositeAxis.isEinsumSupported, hAxes, hValue]⟩
       | .ellipsis =>
-          if composite.parenthesized then
+          if hParenthesized : composite.parenthesized then
             unsupportedAxis
               "an einsum ellipsis must be a bare top-level axis"
               composite.span
           else
-            .ok ()
-      | .unit =>
-          .error
-            { code := .invariantFailed
-              message := "a semantic einsum axis unexpectedly retained a unit axis"
-              span := axis.span }
+            .ok ⟨by simp [CompositeAxis.isEinsumSupported, hAxes, hValue, hParenthesized]⟩
+      -- A numeric axis: `semanticAxes` has no unit axis.
+      | _ =>
+          unsupportedAxis
+            "anonymous numeric axes are not supported by einops einsum"
+            axis.span
   | _ =>
       unsupportedAxis
         "grouped axes are not supported by einops einsum"
         composite.span
 
 /-- Validate one einsum operand or output expression before shape checking. -/
-private def EinsumPattern.checkExpression (expression : Expression) : Result Unit := do
-  if expression.ellipsisCount ≤ 1 then
-    for composite in expression.axes do
-      checkComposite composite
+private def EinsumPattern.checkExpression (expression : Expression) :
+    CheckResult (PLift (expression.isEinsumSupported = true)) := do
+  if hEllipsis : expression.ellipsisCount ≤ 1 then
+    let ⟨hAxes⟩ ← checkAll checkComposite expression.axes
+    pure ⟨by simp only [Expression.isEinsumSupported, decide_eq_true hEllipsis, hAxes,
+      Bool.and_self]⟩
   else
     .error
       { code := .invalidEllipsis
@@ -458,14 +449,15 @@ private def EinsumPattern.checkExpression (expression : Expression) : Result Uni
         span := expression.span }
 
 /-- Validate every expression in an einsum pattern's surface syntax. -/
-private def EinsumPattern.checkSurface (pattern : EinsumPattern) : Result Unit := do
-  for input in pattern.inputs do
-    checkExpression input
-  checkExpression pattern.output
+private def EinsumPattern.checkSurface (pattern : EinsumPattern) :
+    CheckResult (PLift (isSupported pattern = true)) := do
+  let ⟨hInputs⟩ ← checkAll checkExpression pattern.inputs
+  let ⟨hOutput⟩ ← checkExpression pattern.output
+  pure ⟨by simp only [isSupported, hInputs, hOutput, Bool.and_self]⟩
 
 /-- Check each operand expression against its corresponding physical rank. -/
 private def EinsumPattern.checkRanks :
-    List Expression → List Shape → Nat → Result Unit
+    List Expression → List Shape → Nat → CheckResult Unit
   | [], [], _ => .ok ()
   | expression :: expressions, inputShape :: inputShapes, operand => do
       if expression.ellipsisCount = 0 then
@@ -506,13 +498,41 @@ private def EinsumPattern.firstRepeatedMismatch? :
       | some other => some (occurrence.1, occurrence.2, other.2)
       | none => firstRepeatedMismatch? occurrences
 
-/-- Validate repeated-label diagonal dimensions independently for each operand. -/
+/-- Where `firstRepeatedMismatch?` finds no mismatch, any two occurrences of a label have one
+length. -/
+private theorem EinsumPattern.agree_of_firstRepeatedMismatch?_eq_none :
+    {occurrences : List (EinsumAxis × Nat)} → firstRepeatedMismatch? occurrences = none →
+      ∀ left ∈ occurrences, ∀ right ∈ occurrences, left.1 = right.1 → left.2 = right.2
+  | [], _ => by simp
+  | occurrence :: occurrences, h => by
+      unfold firstRepeatedMismatch? at h
+      split at h
+      · simp at h
+      · rename_i hFind
+        have hOthers := agree_of_firstRepeatedMismatch?_eq_none h
+        have hHead : ∀ other ∈ occurrences, other.1 = occurrence.1 → other.2 = occurrence.2 := by
+          intro other hOther hAxis
+          have := List.find?_eq_none.mp hFind other hOther
+          simpa [hAxis] using this
+        intro left hLeft right hRight hAxis
+        rcases List.mem_cons.mp hLeft with rfl | hLeftTail <;>
+          rcases List.mem_cons.mp hRight with rfl | hRightTail
+        · rfl
+        · exact (hHead right hRightTail hAxis.symm).symm
+        · exact hHead left hLeftTail hAxis
+        · exact hOthers left hLeftTail right hRightTail hAxis
+
+/-- Validate repeated-label diagonal dimensions independently for each operand. Success gives
+the repeated-label invariant of every operand. -/
 private def EinsumPattern.checkRepeatedDimensions :
-    List Expression → List (List EinsumAxis) → List Shape → Nat → Result Unit
-  | [], [], [], _ => .ok ()
+    List Expression → (axes : List (List EinsumAxis)) → (inputShapes : List Shape) → Nat →
+      CheckResult (PLift (List.Forall₂
+        (fun inputShape axes =>
+            isRepeatedDimensionAssignmentValid axes inputShape = true) inputShapes axes))
+  | [], [], [], _ => .ok ⟨.nil⟩
   | expression :: expressions, axes :: remainingAxes,
       inputShape :: inputShapes, operand =>
-      match firstRepeatedMismatch? (axes.zip inputShape) with
+      match h : firstRepeatedMismatch? (axes.zip inputShape) with
       | some (axis, firstLength, secondLength) =>
           .error
             { code := .repeatedEinsumAxisMismatch
@@ -520,9 +540,11 @@ private def EinsumPattern.checkRepeatedDimensions :
                 s!"einsum operand {operand} repeats {axis.description} with " ++
                   s!"different lengths {firstLength} and {secondLength}"
               span := expression.span }
-      | none =>
-          checkRepeatedDimensions
-            expressions remainingAxes inputShapes (operand + 1)
+      | none => do
+          let ⟨rest⟩ ←
+            checkRepeatedDimensions expressions remainingAxes inputShapes (operand + 1)
+          pure ⟨.cons (isRepeatedDimensionAssignmentValid_iff.mpr
+            (agree_of_firstRepeatedMismatch?_eq_none h)) rest⟩
   | _, _, _, _ =>
       .error
         { code := .invariantFailed
@@ -530,18 +552,51 @@ private def EinsumPattern.checkRepeatedDimensions :
           span := ⟨0, 0⟩ }
 
 /--
-Find the first input occurrence that is neither singleton nor the resolved
-logical-axis length.
+Check that each dimension of one operand is singleton or the resolved length of its label,
+reporting the first that is neither. Success gives the broadcast invariant of the operand.
 -/
-private def EinsumPattern.firstBroadcastMismatch? (axisLength : EinsumAxis → Nat) :
-    List (EinsumAxis × Nat) → Option (EinsumAxis × Nat × Nat)
-  | [] => none
-  | occurrence :: occurrences =>
-      let expected := axisLength occurrence.1
-      if occurrence.2 = expected ∨ occurrence.2 = 1 then
-        firstBroadcastMismatch? axisLength occurrences
+private def EinsumPattern.checkBroadcastDimensions (pattern : EinsumPattern)
+    (axisLength : EinsumAxis → Nat) :
+    (inputShape : Shape) → (axes : List EinsumAxis) →
+      CheckResult (PLift (List.Forall₂
+        (fun dimension axis => dimension = axisLength axis ∨ dimension = 1) inputShape axes))
+  | [], [] => .ok ⟨.nil⟩
+  | dimension :: inputShape, axis :: axes =>
+      if hDimension : dimension = axisLength axis ∨ dimension = 1 then do
+        let ⟨rest⟩ ← checkBroadcastDimensions pattern axisLength inputShape axes
+        pure ⟨.cons hDimension rest⟩
       else
-        some (occurrence.1, occurrence.2, expected)
+        .error
+          { code := .incompatibleEinsumBroadcast
+            message :=
+              s!"{axis.description} has incompatible lengths " ++
+                s!"{dimension} and {axisLength axis}; one must be singleton"
+            span := pattern.span }
+  | _, _ =>
+      .error
+        { code := .invariantFailed
+          message := "einsum broadcast checking received an operand of another rank than its labels"
+          span := pattern.span }
+
+/-- Check the dimensions of every operand in turn. Success gives the broadcast invariant. -/
+private def EinsumPattern.checkBroadcast (pattern : EinsumPattern)
+    (axisLength : EinsumAxis → Nat) :
+    (inputShapes : List Shape) → (axes : List (List EinsumAxis)) →
+      CheckResult (PLift (List.Forall₂
+        (fun inputShape axes =>
+          List.Forall₂ (fun dimension axis => dimension = axisLength axis ∨ dimension = 1)
+            inputShape axes)
+        inputShapes axes))
+  | [], [] => .ok ⟨.nil⟩
+  | inputShape :: inputShapes, axes :: remainingAxes => do
+      let ⟨head⟩ ← checkBroadcastDimensions pattern axisLength inputShape axes
+      let ⟨rest⟩ ← checkBroadcast pattern axisLength inputShapes remainingAxes
+      pure ⟨.cons head rest⟩
+  | _, _ =>
+      .error
+        { code := .invariantFailed
+          message := "einsum broadcast checking received different operand and shape counts"
+          span := pattern.span }
 
 /-- Find the first output label absent from every input expression. -/
 private def EinsumPattern.firstUnknownOutputAxis? (pattern : EinsumPattern) :
@@ -552,6 +607,128 @@ private def EinsumPattern.firstUnknownOutputAxis? (pattern : EinsumPattern) :
   pattern.output.namedAxes.find? fun output =>
     !inputNames.contains output.value
 
+/-- A supported position holds exactly the one axis found in it. -/
+private theorem CompositeAxis.semanticAxes_eq_of_isEinsumSupported {composite : CompositeAxis}
+    (hSupported : composite.isEinsumSupported = true) {axis : Located Axis}
+    (hAxis : axis ∈ composite.semanticAxes) : composite.semanticAxes = [axis] := by
+  unfold isEinsumSupported at hSupported
+  split at hSupported
+  · rename_i only hOnly
+    rw [hOnly] at hAxis ⊢
+    rw [List.mem_singleton.mp hAxis]
+  · simp at hSupported
+
+/-- A supported expression expands each label it names, and has the ellipsis slots of its
+ellipsis rank where it holds an ellipsis. -/
+private theorem Expression.mem_einsumAxes {expression : Expression}
+    (hSupported : expression.isEinsumSupported = true) {axis : Located Axis}
+    (hAxis : axis ∈ expression.flatAxes) (commonRank ellipsisRank : Nat) :
+    (∀ name, axis.value = .named name →
+      AxisLabel.named name ∈ einsumAxes commonRank ellipsisRank expression) ∧
+    (axis.value = .ellipsis →
+      ∀ slot ∈ AxisLabel.ellipsisSlots commonRank ellipsisRank,
+        slot ∈ einsumAxes commonRank ellipsisRank expression) := by
+  simp only [isEinsumSupported, Bool.and_eq_true, List.all_eq_true] at hSupported
+  obtain ⟨composite, hComposite, hMem⟩ := List.mem_flatMap.mp hAxis
+  have hOnly := CompositeAxis.semanticAxes_eq_of_isEinsumSupported
+    (hSupported.2 composite hComposite) hMem
+  refine ⟨fun name hName => ?_, fun hEllipsis slot hSlot => ?_⟩
+  · exact List.mem_flatMap.mpr
+      ⟨composite, hComposite, by simp [hOnly, hName, Axis.expandEllipsis]⟩
+  · exact List.mem_flatMap.mpr
+      ⟨composite, hComposite, by simp [hOnly, hEllipsis, hSlot, Axis.expandEllipsis]⟩
+
+/-- A fold of `Nat.max` returns its initial value or a member of the list. -/
+private theorem foldl_max_eq_or_mem :
+    (values : List Nat) → (initial : Nat) →
+      values.foldl Nat.max initial = initial ∨ values.foldl Nat.max initial ∈ values
+  | [], _ => .inl rfl
+  | value :: values, initial => by
+      rcases foldl_max_eq_or_mem values (Nat.max initial value) with h | h
+      · rw [List.foldl_cons, h]
+        rcases Nat.le_total initial value with hLe | hLe
+        · exact .inr (by simp [Nat.max_eq_right hLe])
+        · exact .inl (Nat.max_eq_left hLe)
+      · exact .inr (List.mem_cons_of_mem _ h)
+
+/--
+With the supported surface and no unknown output label, every expanded output axis is an
+expanded input axis. A named label is expanded in an input naming it, and an ellipsis slot
+exists only for a positive common rank, which is the rank of an input ellipsis holding every
+slot.
+-/
+private theorem EinsumPattern.axesSubset_outputAxes (pattern : EinsumPattern)
+    (inputShapes : List Shape) (hCount : pattern.inputs.length = inputShapes.length)
+    (hSurface : isSupported pattern = true) (hKnown : firstUnknownOutputAxis? pattern = none) :
+    isAxisSubset (outputAxes pattern inputShapes) (globalAxes pattern inputShapes) = true := by
+  simp only [isSupported, Bool.and_eq_true, List.all_eq_true] at hSurface
+  rw [isAxisSubset_eq_true_iff]
+  intro axis hAxis
+  simp only [globalAxes, inputAxes, List.mem_eraseDups, List.mem_flatten, List.mem_map]
+  have hPaired :
+      ∀ input ∈ pattern.inputs, ∃ shape, (input, shape) ∈ pattern.inputs.zip inputShapes := by
+    intro input hInput
+    obtain ⟨index, hIndex, rfl⟩ := List.getElem_of_mem hInput
+    exact ⟨inputShapes[index]'(hCount ▸ hIndex),
+      List.mem_iff_getElem.mpr ⟨index, by simp only [List.length_zip]; omega, by simp⟩⟩
+  obtain ⟨composite, hComposite, hMem⟩ := List.mem_flatMap.mp hAxis
+  have hOutput := hSurface.2
+  simp only [Expression.isEinsumSupported, Bool.and_eq_true, List.all_eq_true] at hOutput
+  have hSupported := hOutput.2 composite hComposite
+  rcases hSemantic : composite.semanticAxes with _ | ⟨located, _ | ⟨other, rest⟩⟩
+  · simp [CompositeAxis.isEinsumSupported, hSemantic] at hSupported
+  case cons.nil =>
+    have hFlat : located ∈ pattern.output.flatAxes :=
+      List.mem_flatMap.mpr ⟨composite, hComposite, by simp [hSemantic]⟩
+    rw [hSemantic] at hMem
+    dsimp only at hMem
+    rcases hLocated : located.value with name | ⟨value, occurrence⟩ | _ | _
+    · simp only [hLocated, Axis.expandEllipsis, List.mem_singleton] at hMem
+      subst hMem
+      have hNamedOutput :
+          (⟨name, located.span⟩ : Located String) ∈ pattern.output.namedAxes := by
+        simp only [Expression.namedAxes, List.mem_filterMap]
+        exact ⟨located, hFlat, by simp [hLocated]⟩
+      have hContains := List.find?_eq_none.mp hKnown _ hNamedOutput
+      simp only [List.contains_eq_mem, List.mem_flatMap, List.mem_map, Bool.not_eq_eq_eq_not,
+        Bool.not_true, Bool.not_eq_false, decide_eq_true_eq] at hContains
+      obtain ⟨input, hInput, inputName, hInputName, hValue⟩ := hContains
+      simp only [Expression.namedAxes, List.mem_filterMap] at hInputName
+      obtain ⟨inputAxis, hInputAxis, hInputValue⟩ := hInputName
+      have hInputNamed : inputAxis.value = .named name := by
+        split at hInputValue
+        · simp only [Option.some.injEq] at hInputValue
+          subst hInputValue
+          simp_all
+        · simp at hInputValue
+      obtain ⟨shape, hPair⟩ := hPaired input hInput
+      exact ⟨_, ⟨(input, shape), hPair, rfl⟩,
+        (Expression.mem_einsumAxes (hSurface.1 input hInput) hInputAxis _ _).1 name hInputNamed⟩
+    · simp [hLocated, Axis.expandEllipsis] at hMem
+    · simp [hLocated, Axis.expandEllipsis] at hMem
+    · simp only [hLocated, Axis.expandEllipsis] at hMem
+      have hPositive : 0 < ellipsisRank pattern inputShapes := by
+        rcases Nat.eq_zero_or_pos (ellipsisRank pattern inputShapes) with h | h
+        · simp [h, AxisLabel.ellipsisSlots] at hMem
+        · exact h
+      rcases foldl_max_eq_or_mem ((pattern.inputs.zip inputShapes).map fun input =>
+          Expression.ellipsisRank input.1 input.2) 0 with hZero | hMax
+      · exact absurd hZero (Nat.ne_of_gt hPositive)
+      · obtain ⟨⟨input, shape⟩, hPair, hRank⟩ := List.mem_map.mp hMax
+        change Expression.ellipsisRank input shape = ellipsisRank pattern inputShapes at hRank
+        have hInput := (List.of_mem_zip hPair).1
+        have hCountPositive : 0 < input.ellipsisCount := by
+          refine Nat.pos_of_ne_zero fun hNone => ?_
+          simp only [Expression.ellipsisRank, hNone, ite_true] at hRank
+          omega
+        obtain ⟨ellipsis, hEllipsis, hIsEllipsis⟩ := List.countP_pos_iff.mp hCountPositive
+        refine ⟨_, ⟨(input, shape), hPair, rfl⟩, ?_⟩
+        dsimp only
+        rw [hRank]
+        exact (Expression.mem_einsumAxes (hSurface.1 input hInput) hEllipsis _ _).2
+          (by simpa using hIsEllipsis) _ hMem
+  · simp [CompositeAxis.isEinsumSupported, hSemantic] at hSupported
+
 /--
 Check an einsum pattern against the concrete shapes of all input tensors.
 
@@ -560,21 +737,20 @@ and broadcast failures separately. A successful value carries the facts used
 by the independent contraction semantics.
 -/
 def EinsumPattern.check (pattern : EinsumPattern)
-    (inputShapes : List Shape) : Result Einsum := do
+    (inputShapes : List Shape) : CheckResult Einsum := do
   if hCount : pattern.inputs.length = inputShapes.length then
     -- The diagnostic checks, each with its own error.
-    checkSurface pattern
+    let ⟨hSurface⟩ ← checkSurface pattern
     checkRanks pattern.inputs inputShapes 0
     let inputAxes := EinsumPattern.inputAxes pattern inputShapes
-    checkRepeatedDimensions pattern.inputs inputAxes inputShapes 0
-    let outputNames := pattern.output.namedAxes.map Located.value
-    if !outputNames.Nodup then
+    let ⟨hRepeated⟩ ← checkRepeatedDimensions pattern.inputs inputAxes inputShapes 0
+    if hDuplicate : ¬(outputAxes pattern inputShapes).Nodup then
       .error
         { code := .duplicateEinsumOutputAxis
           message := "an einsum output label may occur only once"
           span := pattern.output.span }
     else
-      match firstUnknownOutputAxis? pattern with
+      match hKnown : firstUnknownOutputAxis? pattern with
       | some unknown =>
           .error
             { code := .unknownEinsumOutputAxis
@@ -583,83 +759,20 @@ def EinsumPattern.check (pattern : EinsumPattern)
               span := unknown.span }
       | none =>
           let axisLength := EinsumPattern.axisLength pattern inputShapes
-          match
-              firstBroadcastMismatch? axisLength
-                (axisOccurrences pattern inputShapes) with
-          | some (axis, actual, expected) =>
-            .error
-              { code := .incompatibleEinsumBroadcast
-                message :=
-                  s!"{axis.description} has incompatible lengths " ++
-                    s!"{actual} and {expected}; one must be singleton"
-                span := pattern.span }
-          | none =>
-              -- The decidable facts the `Einsum` fields carry. The checks above imply them, so
-              -- a failure here is an internal error.
-              if hSurface : isSupported pattern = true then
-                if hRepeatedValid :
-                    repeatedDimensionsValid pattern inputShapes = true then
-                  let hRepeated :=
-                    repeatedDimensionsValid_iff.mp hRepeatedValid
-                  if hDimensionsValid :
-                      inputDimensionsValid pattern inputShapes
-                        axisLength = true then
-                    let hDimensions :=
-                      inputDimensionsValid_iff.mp hDimensionsValid
-                    if hAxisLengths :
-                        axisLengthsJustified pattern inputShapes axisLength = true then
-                      if hOutputNodup :
-                          (outputAxes pattern inputShapes).Nodup then
-                        if hOutputKnown :
-                            axesSubset
-                              (outputAxes pattern inputShapes)
-                              (globalAxes pattern inputShapes) = true then
-                          .ok
-                            { pattern
-                              inputShapes
-                              axisLength
-                              input_count := hCount
-                              surface_supported := hSurface
-                              repeated_dimensions := hRepeated
-                              input_dimensions := hDimensions
-                              axis_lengths := hAxisLengths
-                              output_axes_nodup := hOutputNodup
-                              output_axes_known := hOutputKnown }
-                        else
-                          .error
-                            { code := .invariantFailed
-                              message :=
-                                "a validated einsum output contains an unknown expanded axis"
-                              span := pattern.output.span }
-                      else
-                        .error
-                          { code := .invariantFailed
-                            message :=
-                              "validated einsum output axes are unexpectedly duplicated"
-                            span := pattern.output.span }
-                    else
-                      .error
-                        { code := .invariantFailed
-                          message :=
-                            "validated einsum axis lengths lack an input source"
-                          span := pattern.span }
-                  else
-                    .error
-                      { code := .invariantFailed
-                        message :=
-                          "validated einsum dimensions do not satisfy broadcasting"
-                        span := pattern.span }
-                else
-                  .error
-                    { code := .invariantFailed
-                      message :=
-                        "validated repeated einsum labels disagree in dimension"
-                      span := pattern.span }
-              else
-                .error
-                  { code := .invariantFailed
-                    message := "validated einsum syntax is marked unsupported"
-                    span := pattern.span }
+          let ⟨hDimensions⟩ ← checkBroadcast pattern axisLength inputShapes inputAxes
+          .ok
+            { pattern
+              inputShapes
+              axisLength
+              inputs_length := hCount
+              isSupported_eq_true := hSurface
+              repeatedDimensions := hRepeated
+              inputDimensions := hDimensions
+              isAxisLengthAssignmentJustified_eq_true :=
+                  isAxisLengthAssignmentJustified_axisLength pattern inputShapes
+              outputAxes_nodup := Decidable.of_not_not hDuplicate
+              isAxisSubset_outputAxes_eq_true :=
+                axesSubset_outputAxes pattern inputShapes hCount hSurface hKnown }
   else
     .error
       { code := .einsumOperandCountMismatch

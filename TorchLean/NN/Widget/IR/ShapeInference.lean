@@ -18,11 +18,11 @@ public import TorchLean.Tensor.Tactic.Init
 # IR shape inference
 
 `#shape_infer_view g` shows a table with one row per node of a graph of registered operators. Each
-row gives the ports its operator expects, the ports its references name, the ports it produces and
-the result of `Node.check`, which checks each node against the ports of the nodes before it. A
-header lists the graph's outputs with their ports. Output ports follow from each node's operator
-(`Node.outs`), so a shape error shows up as a reference whose port the operator's input does not
-accept.
+row lists the ports its operator expects, the ports of the values its references point to, the
+ports it produces and the result of `Node.check`, which checks each node against the ports of the
+nodes before it. A header lists the graph's outputs with their ports. Output ports follow from
+each node's operator (`Node.outs`), so a shape error shows up as a reference whose port the
+operator's input does not accept.
 -/
 
 public meta section
@@ -64,7 +64,7 @@ private def rows (g : Graph) : Array Row :=
               | none => "?"))
       | _ => ("[]", "[]", "[]")
     { id := i, op := n.tag, inputs, expects, reads, produces := n.outsPretty
-      err? := match n.check (g.portBefore i) i with
+      err? := match n.check (g.portBefore i) "node" i with
         | .ok () => none
         | .error msg => some msg }
 

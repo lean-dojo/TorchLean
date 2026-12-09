@@ -28,7 +28,7 @@ structure RunOptions where
   /-- Number of in-memory samples consumed by one optimizer update. -/
   batchSize : Nat := 1
   /-- Destination for the JSON training log. -/
-  logDestination : Training.LogDestination
+  logDestination : Trainer.LogDestination
   /--
   Number of completed steps between CUDA allocator samples. With `0`, `Trainer.Memory.cadence`
   samples every `steps / 10` steps on CUDA runs of at least 1000 steps and never otherwise.
@@ -60,7 +60,7 @@ def parse
   if batchSize = 0 then
     throw s!"{exeName}: --batch-size must be > 0"
   let logDestination :=
-    Training.LogDestination.resolve (.jsonFile defaultLogPath) logRaw?
+    Trainer.LogDestination.resolve (.jsonFile defaultLogPath) logRaw?
   pure
     ({ steps, batchSize, logDestination,
        cudaMemorySampleEvery := cudaMemorySampleEvery?.getD 0 }, arguments)

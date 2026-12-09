@@ -20,7 +20,9 @@ certificate, so the CLI runs without network access, a GPU or model downloads.
 
 @[expose] public section
 
-namespace TorchLean.Examples.Geometry3D
+namespace TorchLeanExamples.Verification.Geometry3D.CLI
+open TorchLean
+open TorchLeanExamples.Verification.Geometry3D.Box3D
 
 /-- Default sample certificate used when no path is passed to `scripts/lake.sh exe verify`. -/
 def defaultCertPath : String :=
@@ -40,4 +42,4 @@ def main (args : List String) : IO Unit := do
   IO.ofExcept <| CLI.checkNoArgs args
   checkOrThrow path
 
-end TorchLean.Examples.Geometry3D
+end TorchLeanExamples.Verification.Geometry3D.CLI

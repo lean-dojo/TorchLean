@@ -26,7 +26,7 @@ continuous-time probability-flow ODE samplers.
 
 `EpsModel` is the `ε_θ(x_t, t)` of Ho, Jain and Abbeel, their Section 3.2. The two helpers come
 from no paper. They're our guards, and on `Float`, `Float32` and `ℝ` the shift
-`Context.defaultEpsilon` is `1e-6`, so even `safeDiv 1 1` is `1 / 1.000001 ≈ 0.999999`.
+`Algebraic.defaultEpsilon` is `1e-6`, so even `safeDiv 1 1` is `1 / 1.000001 ≈ 0.999999`.
 
 References:
 
@@ -62,7 +62,7 @@ The shift regularizes small denominators in schedules and samplers. `Context` im
 nonzero-denominator law, and the shifted denominator is zero at $y=-\varepsilon$.
 -/
 def safeDiv (x y : α) : α :=
-  x / (y + Context.defaultEpsilon)
+  x / (y + Algebraic.defaultEpsilon)
 
 /-- Noise-prediction model interface: $\varepsilon_\theta(x,t)$ predicts the noise used to
 construct the noisy sample `x` at time `t`.

@@ -33,11 +33,11 @@ position is kept as written.
 `Einops.ParseShape.check` establishes the structural and rank preconditions under which this list
 has exactly `inputRank` entries.
 -/
-def expandAxes (expression : Expression) (inputRank : Nat) :
+def expandEllipsis (expression : Expression) (inputRank : Nat) :
     List (Option CompositeAxis) :=
   let ellipsisRank := inputRank - (expression.axes.length - 1)
   expression.axes.flatMap fun axis =>
-    if axis.hasEllipsis then
+    if axis.isEllipsisPresent then
       List.replicate ellipsisRank none
     else
       [some axis]
@@ -79,14 +79,14 @@ theorem binding?_eq_some_length {patternAxis : Option CompositeAxis}
                   · simp [binding?, hAxes, hItem, hUnderscore] at h
                   · have hMapped := congrArg (Option.map Prod.snd) h
                     simpa [binding?, hAxes, hItem, hUnderscore] using hMapped
-              | anonymous value occurrence => simp [binding?, hAxes, hItem] at h
-              | unit => simp [binding?, hAxes, hItem] at h
-              | ellipsis => simp [binding?, hAxes, hItem] at h
+              | anonymous value occurrence | unit | ellipsis => simp [binding?, hAxes, hItem] at h
 
 /--
 The declarative dimension condition for one expanded parse-shape position. Named axes,
 underscores and ellipsis-expanded positions accept any dimension, while a unit axis needs
-dimension one and a numeric axis needs its literal length.
+dimension one and a numeric axis needs its literal length. A unit axis has no semantic axis
+(`CompositeAxis.semanticAxes` removes it), so a single semantic axis is named, numeric or an
+unexpanded ellipsis.
 -/
 def AxisMatches (patternAxis : Option CompositeAxis) (dimension : Nat) : Prop :=
   match patternAxis with
@@ -98,8 +98,7 @@ def AxisMatches (patternAxis : Option CompositeAxis) (dimension : Nat) : Prop :=
           match item.value with
           | .named _ => True
           | .anonymous value _ => dimension = value
-          | .unit => dimension = 1
-          | .ellipsis => False
+          | _ => False
       | _ => False
 
 end ParseShape
@@ -108,7 +107,7 @@ namespace ParseShape
 
 /-- Check one expanded parse-shape axis against its physical dimension. -/
 def validateAxis (patternAxis : Option CompositeAxis)
-    (dimension : Nat) : Result Unit :=
+    (dimension : Nat) : CheckResult Unit :=
   match patternAxis with
   | none => .ok ()
   | some axis =>
@@ -135,16 +134,7 @@ def validateAxis (patternAxis : Option CompositeAxis)
                       s!"physical dimension {dimension} does not match " ++
                         s!"anonymous axis length {value}"
                     span := item.span }
-          | .unit =>
-              if dimension = 1 then
-                .ok ()
-              else
-                .error
-                  { code := .dimensionMismatch
-                    message :=
-                      s!"physical dimension {dimension} does not match unit axis length 1"
-                    span := item.span }
-          | .ellipsis =>
+          | _ =>
               .error
                 { code := .invariantFailed
                   message := "parse-shape ellipsis was not expanded"
@@ -157,7 +147,7 @@ def validateAxis (patternAxis : Option CompositeAxis)
 
 /-- Validate expanded parse-shape axes and physical dimensions in lockstep. -/
 def validateAxes :
-    List (Option CompositeAxis) → Shape → Result Unit
+    List (Option CompositeAxis) → Shape → CheckResult Unit
   | [], [] => .ok ()
   | patternAxis :: patternAxes, dimension :: dimensions =>
       match validateAxis patternAxis dimension with
@@ -191,10 +181,7 @@ private theorem validateAxis_sound {patternAxis : Option CompositeAxis}
               | anonymous value occurrence =>
                   simp [validateAxis, hAxes, hItem] at h
                   simpa [ParseShape.AxisMatches, hAxes, hItem] using h
-              | unit =>
-                  simp [validateAxis, hAxes, hItem] at h
-                  simpa [ParseShape.AxisMatches, hAxes, hItem] using h
-              | ellipsis =>
+              | unit | ellipsis =>
                   simp [validateAxis, hAxes, hItem] at h
 
 /-- Successful lockstep validation establishes the match invariant for every axis. -/
@@ -229,8 +216,8 @@ The checker rejects genuine composite axes, malformed ellipses, rank
 mismatches, literal-length mismatches, and duplicate returned names.
 -/
 def ParseShape.check (expression : Expression) (inputShape : Shape) :
-    Result SupplementaryLengths :=
-  if expression.hasCompositeAxes then
+    CheckResult SupplementaryLengths :=
+  if expression.isAnyAxisComposite then
     .error
       { code := .compositeParseShapeAxis
         message := "parse_shape does not permit composite axes"
@@ -240,7 +227,7 @@ def ParseShape.check (expression : Expression) (inputShape : Shape) :
       { code := .invalidEllipsis
         message := "a parse_shape expression may contain only one ellipsis"
         span := expression.span }
-  else if expression.hasParenthesizedEllipsis then
+  else if expression.isEllipsisParenthesized then
     .error
       { code := .invalidEllipsis
         message := "the parse_shape ellipsis may not be parenthesized"
@@ -258,7 +245,7 @@ def ParseShape.check (expression : Expression) (inputShape : Shape) :
         message := "tensor rank is too small for the parse_shape ellipsis"
         span := expression.span }
   else
-    let expanded := ParseShape.expandAxes expression inputShape.length
+    let expanded := ParseShape.expandEllipsis expression inputShape.length
     match ParseShape.validateAxes expanded inputShape with
     | .error diagnostic => .error diagnostic
     | .ok () =>
@@ -281,10 +268,10 @@ private theorem ParseShape.check_success {expression : Expression}
     {inputShape : Shape} {bindings : SupplementaryLengths}
     (h : check expression inputShape = .ok bindings) :
     ParseShape.validateAxes
-        (ParseShape.expandAxes expression inputShape.length) inputShape =
+        (ParseShape.expandEllipsis expression inputShape.length) inputShape =
         .ok () ∧
       bindings =
-        ((ParseShape.expandAxes expression inputShape.length).zip inputShape).filterMap
+        ((ParseShape.expandEllipsis expression inputShape.length).zip inputShape).filterMap
           (fun item => ParseShape.binding? item.1 item.2) ∧
       (SupplementaryLengths.names bindings).Nodup := by
   unfold check at h
@@ -296,7 +283,7 @@ private theorem ParseShape.check_success {expression : Expression}
   dsimp only at h
   cases hValidation :
       ParseShape.validateAxes
-        (ParseShape.expandAxes expression inputShape.length) inputShape with
+        (ParseShape.expandEllipsis expression inputShape.length) inputShape with
   | error diagnostic =>
       rw [hValidation] at h
       contradiction
@@ -319,7 +306,7 @@ theorem ParseShape.check_ordered_bindings {expression : Expression}
     {inputShape : Shape} {bindings : SupplementaryLengths}
     (h : check expression inputShape = .ok bindings) :
     bindings =
-      ((ParseShape.expandAxes expression inputShape.length).zip inputShape).filterMap
+      ((ParseShape.expandEllipsis expression inputShape.length).zip inputShape).filterMap
         fun item => ParseShape.binding? item.1 item.2 := by
   exact (check_success h).2.1
 
@@ -339,7 +326,7 @@ theorem ParseShape.check_axes_match {expression : Expression}
     {inputShape : Shape} {bindings : SupplementaryLengths}
     (h : check expression inputShape = .ok bindings) :
     List.Forall₂ ParseShape.AxisMatches
-      (ParseShape.expandAxes expression inputShape.length) inputShape := by
+      (ParseShape.expandEllipsis expression inputShape.length) inputShape := by
   exact ParseShape.validateAxes_sound (check_success h).1
 
 /--
@@ -352,7 +339,7 @@ theorem ParseShape.check_dimension_agreement {expression : Expression}
     {name : String} {length : Nat} (hBinding : (name, length) ∈ bindings) :
     ∃ patternAxis,
       (patternAxis, length) ∈
-        (ParseShape.expandAxes expression inputShape.length).zip inputShape ∧
+        (ParseShape.expandEllipsis expression inputShape.length).zip inputShape ∧
       ParseShape.binding? patternAxis length = some (name, length) := by
   rw [check_ordered_bindings h] at hBinding
   simp only [List.mem_filterMap] at hBinding

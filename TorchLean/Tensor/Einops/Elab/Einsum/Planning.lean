@@ -142,7 +142,7 @@ def planContraction?
   let axisLength ←
     mkAppM ``Einsum.axisLength #[checked]
   let coordinateEquiv ←
-    mkAppM ``Lowering.coordinatePermutationEquiv #[
+    mkAppM ``AxisTuple.coordinatePermutationEquiv #[
       axisLength, hOriginal, hLiteralPermutation]
   let plannedShape ← shapeExpr plannedLengths
   let plannedCoordinateType ← mkAppM ``Shape.Coord #[plannedShape]

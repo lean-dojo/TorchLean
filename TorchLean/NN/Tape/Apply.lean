@@ -7,7 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Tape.CPU
-public import TorchLean.Tensor.Op.Table.Rule
+public import TorchLean.Tensor.Op.Args
+public import TorchLean.Tensor.Op.Run
 
 /-!
 # Recording a registered operator on the CPU tape
@@ -18,10 +19,10 @@ through its rule `Op.rule?`. It checks the attributes and the value domain, and 
 flags, which say which value parents need a gradient. It stores the value output, if there is one,
 as one node and returns that node's id with the other outputs as tensors. The node needs a gradient
 when some value-port parent does. Its backward seeds the prepared pullback and sends a contribution
-to every value parent that needs a gradient, in the rule's order, so an arm can skip the products of
-the others (PyTorch's `needs_input_grad`). The reverse sweeps drop a contribution to a node without
-a gradient, so the sweeps are those of the node prepared with every input flagged
-(`TorchLean.Tape.apply_backwardDense`).
+to every value parent that needs a gradient, at the parent's position, in the rule's order, so an
+arm can skip the products of the others (PyTorch's `needs_input_grad`). The reverse sweeps drop a
+contribution to a node without a gradient, so every sweep returns the same result as with the node
+prepared with every input flagged (`TorchLean.Tape.apply_backwardDense`).
 -/
 @[expose] public section
 
@@ -31,57 +32,61 @@ variable {α : Type} [Storage α]
 
 namespace Tape
 
-/-- A parent of a recorded operator: a tape node for a value or detached port, the tensor it carries
-for a frozen, index, Boolean or integer port. -/
-abbrev Arg (α : Type) [Storage α] : Port → Type :=
-  Port.Slot (fun _ => Nat) (fun s => Tensor α s) (fun _ => Nat)
-
-/-- The parents of a list of ports, as nested pairs ending in `Unit`. -/
-abbrev Args (α : Type) [Storage α] : List Port → Type := List.TProd (Arg α)
-
-/-- The node id of a value or detached parent, and `none` for the other ports. -/
-def Arg.id? : (p : Port) → Arg α p → Option Nat
-  | ⟨.value, _⟩, id => some id
-  | ⟨.frozen, _⟩, _ => none
-  | ⟨.detached, _⟩, id => some id
-  | ⟨.index _, _⟩, _ => none
-  | ⟨.bool, _⟩, _ => none
-  | ⟨.integer _ _, _⟩, _ => none
-
-/-- The node ids of the value and detached parents, one entry per port. -/
-def Args.ids : (ps : List Port) → Args α ps → List (Option Nat)
-  | [], _ => []
-  | p :: ps, (a, as) => Arg.id? p a :: ids ps as
-
-/-- Read a parent's tensor: a value or detached port reads its node, checking its shape. -/
-def Arg.read (t : Tape (SomeTensor α)) : (p : Port) → Arg α p → Result (p.Carrier α)
+/-- Read a parent's tensor: a value or detached port reads its node, checking its shape. The
+parents of a recorded operator (`Port.Args (fun _ => Nat) (Tensor α ·)`) are a tape node for a
+value or detached port and the tensor itself for a frozen, index, Boolean or integer port. A frozen
+or detached parent is read detached (`Tensor.detach`), as `Port.Args.values` and
+`TypedGraph.GraphM.ResolvedArgs.read` read it, so over dual scalars it carries no tangent. -/
+def Arg.read [Context α] (t : Tape (SomeTensor α)) :
+    (p : Port) → Port.Slot (fun _ => Nat) (Tensor α ·) (fun _ => Nat) (fun β _ s => Tensor β s) p →
+      Result (p.Carrier α)
   | ⟨.value, s⟩, id => requireValue (s := s) t id
-  | ⟨.frozen, _⟩, x => pure x
-  | ⟨.detached, s⟩, id => requireValue (s := s) t id
+  | ⟨.frozen, _⟩, x => pure (Tensor.detach x)
+  | ⟨.detached, s⟩, id => Tensor.detach <$> requireValue (s := s) t id
   | ⟨.index _, _⟩, x => pure x
   | ⟨.bool, _⟩, x => pure x
   | ⟨.integer _ _, _⟩, x => pure x
 
 /-- Read every parent, in port order. -/
-def Args.read (t : Tape (SomeTensor α)) : (ps : List Port) → Args α ps → Result (Values α ps)
-  | [], _ => pure ()
-  | p :: ps, (a, as) => do
-      let x ← Arg.read t p a
-      pure (x, ← read t ps as)
+def Args.read [Context α] (t : Tape (SomeTensor α)) (ps : List Port)
+    (args : Port.Args (fun _ => Nat) (Tensor α ·) ps) : Result (Port.Values α ps) :=
+  List.TProd.mapM (Arg.read t) ps args
 
-/-- A value parent needs a gradient when its node does, and the other ports, a detached one
-included, never do. -/
-def Args.flags (t : Tape (SomeTensor α)) : (ps : List Port) → Args α ps → Flags ps
-  | [], _ => ()
-  | ⟨.value, _⟩ :: ps, (id, as) => ((t.getNode? id).any (·.requiresGrad), flags t ps as)
-  | ⟨.frozen, _⟩ :: ps, (_, as) => (false, flags t ps as)
-  | ⟨.detached, _⟩ :: ps, (_, as) => (false, flags t ps as)
-  | ⟨.index _, _⟩ :: ps, (_, as) => (false, flags t ps as)
-  | ⟨.bool, _⟩ :: ps, (_, as) => (false, flags t ps as)
-  | ⟨.integer _ _, _⟩ :: ps, (_, as) => (false, flags t ps as)
+@[simp] theorem Args.read_nil [Context α] (t : Tape (SomeTensor α))
+    (args : Port.Args (fun _ => Nat) (Tensor α ·) []) : Args.read t [] args = pure () :=
+  rfl
+
+@[simp] theorem Args.read_cons [Context α] (t : Tape (SomeTensor α)) (p : Port) (ps : List Port)
+    (args : Port.Args (fun _ => Nat) (Tensor α ·) (p :: ps)) :
+    Args.read t (p :: ps) args = (do
+      let x ← Arg.read t p args.1
+      pure (x, ← Args.read t ps args.2)) :=
+  rfl
+
+/-- Whether a parent needs a gradient: a value parent when its node does, and the other ports, a
+detached one included, never. -/
+def Arg.requiresGrad (t : Tape (SomeTensor α)) :
+    (p : Port) → Port.Slot (fun _ => Nat) (Tensor α ·) (fun _ => Nat) (fun β _ s => Tensor β s) p →
+      Bool
+  | ⟨.value, _⟩, id => (t.getNode? id).any (·.requiresGrad)
+  | ⟨.frozen, _⟩, _ => false
+  | ⟨.detached, _⟩, _ => false
+  | ⟨.index _, _⟩, _ => false
+  | ⟨.bool, _⟩, _ => false
+  | ⟨.integer _ _, _⟩, _ => false
+
+/-- The flags of the parents: whether each needs a gradient. -/
+def Args.flags (t : Tape (SomeTensor α)) (ps : List Port)
+    (args : Port.Args (fun _ => Nat) (Tensor α ·) ps) : Port.Flags ps :=
+  List.TProd.map (Arg.requiresGrad t) ps args
+
+@[simp] theorem Args.flags_cons (t : Tape (SomeTensor α)) (p : Port) (ps : List Port)
+    (args : Port.Args (fun _ => Nat) (Tensor α ·) (p :: ps)) :
+    Args.flags t (p :: ps) args = (Arg.requiresGrad t p args.1, Args.flags t ps args.2) :=
+  rfl
 
 /-- The contribution a prepared pullback makes to one port, as a tape contribution. -/
-def Grad.contribution? : (p : Port) → Option Nat → p.Grad α → Option (Nat × SomeTensor α)
+def gradContribution? : (p : Port) → Option Nat → p.Grad α → Option (Nat × SomeTensor α)
   | ⟨.value, _⟩, some id, some g => some (id, SomeTensor.ofTensor g)
   | ⟨.value, _⟩, _, _ => none
   | ⟨.frozen, _⟩, _, _ => none
@@ -91,55 +96,41 @@ def Grad.contribution? : (p : Port) → Option Nat → p.Grad α → Option (Nat
   | ⟨.integer _ _, _⟩, _, _ => none
 
 /-- The contributions of a prepared pullback, one entry per port. -/
-def Grads.contributions : (ps : List Port) → List (Option Nat) → Grads α ps →
+def gradContributions : (ps : List Port) → List (Option Nat) → Port.Grads α ps →
     List (Option (Nat × SomeTensor α))
   | [], _, _ => []
-  | p :: ps, id :: ids, (g, gs) => Grad.contribution? p id g :: contributions ps ids gs
-  | p :: ps, [], (g, gs) => Grad.contribution? p none g :: contributions ps [] gs
-
-/-- The outputs of a recorded operator: the node id for its value output, the tensor for an
-index, Boolean or integer output. -/
-abbrev Out (α : Type) [Storage α] : Port → Type :=
-  Port.Slot (fun _ => Nat) (fun s => Tensor α s) (fun s => Tensor α s)
-
-/-- The outputs of a list of ports, as nested pairs ending in `Unit`. -/
-abbrev Outs (α : Type) [Storage α] : List Port → Type := List.TProd (Out α)
+  | p :: ps, id :: ids, (g, gs) => gradContribution? p id g :: gradContributions ps ids gs
+  | p :: ps, [], (g, gs) => gradContribution? p none g :: gradContributions ps [] gs
 
 /-- The number of value ports. -/
 def valuePorts (ps : List Port) : Nat := ps.countP (·.kind == .value)
 
-/-- The value output as a tape value, if there is one. -/
-def Values.value? : (ps : List Port) → Values α ps → Option (SomeTensor α)
-  | [], _ => none
-  | ⟨.value, _⟩ :: _, (x, _) => some (SomeTensor.ofTensor x)
-  | ⟨.frozen, _⟩ :: ps, (_, xs) => value? ps xs
-  | ⟨.detached, _⟩ :: ps, (_, xs) => value? ps xs
-  | ⟨.index _, _⟩ :: ps, (_, xs) => value? ps xs
-  | ⟨.bool, _⟩ :: ps, (_, xs) => value? ps xs
-  | ⟨.integer _ _, _⟩ :: ps, (_, xs) => value? ps xs
+/-- The output at port `p` as a tape value: the tensor at a value port, `none` at the others. -/
+def valueOutputAt? : (p : Port) → p.Carrier α → Option (SomeTensor α)
+  | ⟨.value, _⟩, x => some (SomeTensor.ofTensor x)
+  | ⟨.frozen, _⟩, _ | ⟨.detached, _⟩, _ | ⟨.index _, _⟩, _ | ⟨.bool, _⟩, _ | ⟨.integer _ _, _⟩, _ =>
+      none
 
-/-- The outputs, with `id` for the value output. -/
-def Values.outs (id : Nat) : (ps : List Port) → Values α ps → Outs α ps
-  | [], _ => ()
-  | ⟨.value, _⟩ :: ps, (_, xs) => (id, outs id ps xs)
-  | ⟨.frozen, _⟩ :: ps, (x, xs) => (x, outs id ps xs)
-  | ⟨.detached, _⟩ :: ps, (x, xs) => (x, outs id ps xs)
-  | ⟨.index _, _⟩ :: ps, (x, xs) => (x, outs id ps xs)
-  | ⟨.bool, _⟩ :: ps, (x, xs) => (x, outs id ps xs)
-  | ⟨.integer _ _, _⟩ :: ps, (x, xs) => (x, outs id ps xs)
+/-- The value output as a tape value, if there is one: that of the first port with one
+(`valueOutputAt?`). -/
+def valueOutput? (ps : List Port) (xs : Port.Values α ps) : Option (SomeTensor α) :=
+  (List.TProd.toList valueOutputAt? ps xs).findSome? id
 
-/-- The output cotangents for an upstream gradient of the value output, checked against its
-shape. -/
-def seed (g : SomeTensor α) : (ps : List Port) → Result (Tangents α ps)
-  | [] => pure ()
-  | ⟨.value, s⟩ :: ps => do
-      let g' ← requireGrad (τ := s) g
-      pure (g', ← seed g ps)
-  | ⟨.frozen, _⟩ :: ps => do pure ((), ← seed g ps)
-  | ⟨.detached, _⟩ :: ps => do pure ((), ← seed g ps)
-  | ⟨.index _, _⟩ :: ps => do pure ((), ← seed g ps)
-  | ⟨.bool, _⟩ :: ps => do pure ((), ← seed g ps)
-  | ⟨.integer _ _, _⟩ :: ps => do pure ((), ← seed g ps)
+/-- The outputs of a recorded operator from its output values: `id` at the value output and the
+value itself at an index, Boolean or integer output. -/
+def Outs.ofValues (id : Nat) (ps : List Port) (xs : Port.Values α ps) :
+    Port.Outs (fun _ => Nat) ps :=
+  List.TProd.map (Port.Slot.map (fun _ => id) (fun _ => ()) (fun _ => ()) (fun x => x)) ps xs
+
+/-- The cotangent at port `p` for an upstream gradient `g` of the value output: `g`, checked
+against the shape, at a value port and `Unit` at the other ports. -/
+def seedAt (g : SomeTensor α) : (p : Port) → Result (Port.Tangent α p)
+  | ⟨.value, s⟩ => requireGrad (τ := s) g
+  | ⟨.frozen, _⟩ | ⟨.detached, _⟩ | ⟨.index _, _⟩ | ⟨.bool, _⟩ | ⟨.integer _ _, _⟩ => pure ()
+
+/-- The output cotangents for an upstream gradient of the value output, `seedAt` at each port. -/
+def seed (g : SomeTensor α) (ps : List Port) : Result (Port.Tangents α ps) :=
+  List.TProd.mapM (β := fun _ => Unit) (fun p _ => seedAt g p) ps (List.TProd.mk ps fun _ => ())
 
 /-- The alias rule of `rule` when it is enabled and its two positions name one node. -/
 def aliasOf {ins outs : List Port} (rule : Op.Rule α ins outs) (ids : List (Option Nat)) :
@@ -151,14 +142,35 @@ def aliasOf {ins outs : List Port} (rule : Op.Rule α ins outs) (ids : List (Opt
 /-- The node prepared from `xs` with `flags` and the input position left out of the parents: the
 alias rule's node and its second position when `aliasOf` finds it, the rule's node otherwise. -/
 def prepared {ins outs : List Port} (rule : Op.Rule α ins outs) (ids : List (Option Nat))
-    (xs : Values α ins) (flags : Flags ins) : Op.Prepared α ins outs × Option Nat :=
+    (xs : Port.Values α ins) (flags : Port.Flags ins) : Op.Prepared α ins outs × Option Nat :=
   match aliasOf rule ids with
   | some r => (r.prepare xs flags, some r.second.val)
   | none => (rule.prepare xs flags, none)
 
+/-- The node that `prepared` returns, after the value-domain check: the alias rule's node checked by
+`validate`, the rule's node by its checked entry `check`, which prepares it from the inputs that
+`validate` decodes where the rule's check decodes them. -/
+def checkedPrepared {ins outs : List Port} (rule : Op.Rule α ins outs) (ids : List (Option Nat))
+    (xs : Port.Values α ins) (flags : Port.Flags ins) :
+    Result (Op.Prepared α ins outs × Option Nat) :=
+  match aliasOf rule ids with
+  | some r => rule.validate xs >>= fun _ => pure (r.prepare xs flags, some r.second.val)
+  | none => (rule.check xs flags).map fun p => (p, none)
+
+/-- The checked node is the value-domain check, then the node that `prepared` returns. -/
+theorem checkedPrepared_eq {ins outs : List Port} (rule : Op.Rule α ins outs)
+    (ids : List (Option Nat)) (xs : Port.Values α ins) (flags : Port.Flags ins) :
+    checkedPrepared rule ids xs flags =
+      (rule.validate xs >>= fun _ => pure (prepared rule ids xs flags)) := by
+  unfold checkedPrepared prepared
+  split
+  · rfl
+  · rw [rule.check_eq]
+    cases rule.validate xs <;> rfl
+
 /-- The prepared node computes the rule's forward map, with or without the alias rule. -/
 theorem prepared_value {ins outs : List Port} (rule : Op.Rule α ins outs)
-    (ids : List (Option Nat)) (xs : Values α ins) (flags : Flags ins) :
+    (ids : List (Option Nat)) (xs : Port.Values α ins) (flags : Port.Flags ins) :
     (prepared rule ids xs flags).1.value = rule.forward xs := by
   unfold prepared
   split
@@ -167,51 +179,72 @@ theorem prepared_value {ins outs : List Port} (rule : Op.Rule α ins outs)
 
 /-- The tape contributions of the input gradients `gs`, in the rule's order. -/
 def emit {ins outs : List Port} (rule : Op.Rule α ins outs) (ids : List (Option Nat))
-    (gs : Grads α ins) : Array (Nat × SomeTensor α) :=
-  (rule.order.filterMap fun i => ((Grads.contributions ins ids gs)[i.val]?).join).toArray
+    (gs : Port.Grads α ins) : Array (Nat × SomeTensor α) :=
+  (rule.order.filterMap fun i => ((gradContributions ins ids gs)[i.val]?).join).toArray
+
+/-- The parents of a recorded node: the nodes of the value and detached parents, in port order,
+but the one at the left-out position `skip`. -/
+def recordedParents (ins : List Port) (ids : List (Option Nat)) (skip : Option Nat) : Array Nat :=
+  ((List.finRange ins.length).filterMap fun i =>
+    if skip = some i.val then none else (ids[i.val]?).join).toArray
 
 /-- The node of the prepared node `p` with value `y`: it needs a gradient when some input is
 flagged, its parents are the value and detached parents but the left-out position, and its backward
-checks the upstream gradient and emits the prepared pullback. -/
+checks the upstream gradient and emits the prepared pullback, each contribution at its parent's
+position. -/
 def recordedNode {ins outs : List Port} (name : String) (rule : Op.Rule α ins outs)
-    (ids : List (Option Nat)) (flags : Flags ins) (p : Op.Prepared α ins outs × Option Nat)
+    (ids : List (Option Nat)) (flags : Port.Flags ins) (p : Op.Prepared α ins outs × Option Nat)
     (y : SomeTensor α) : Node (SomeTensor α) where
   name := some name
   value := y
-  requiresGrad := (List.finRange ins.length).any fun i => Flags.get ins flags i
-  parents := ((List.finRange ins.length).filterMap fun i =>
-    if p.2 = some i.val then none else (ids[i.val]?).join).toArray
+  requiresGrad := (List.finRange ins.length).any fun i => Port.Flags.isSet ins flags i
+  parents := recordedParents ins ids p.2
   backward g := do
     let gs ← seed g outs
-    pure (emit rule ids (p.1.pullback gs))
+    pure (positionsIn (recordedParents ins ids p.2) (emit rule ids (p.1.pullback gs)))
 
 /-- Append the node of the prepared node `p` when it has a value output, and return the outputs
 with the appended node's id for the value output. -/
 def record {ins outs : List Port} (t : Tape (SomeTensor α)) (name : String)
-    (rule : Op.Rule α ins outs) (ids : List (Option Nat)) (flags : Flags ins)
-    (p : Op.Prepared α ins outs × Option Nat) : Result (Tape (SomeTensor α) × Outs α outs) :=
+    (rule : Op.Rule α ins outs) (ids : List (Option Nat)) (flags : Port.Flags ins)
+    (p : Op.Prepared α ins outs × Option Nat) :
+    Result (Tape (SomeTensor α) × Port.Outs (fun _ => Nat) outs) :=
   if valuePorts outs > 1 then throw s!"op: {name} has several value outputs" else
-  match Values.value? outs p.1.value with
-  | none => pure (t, Values.outs t.size outs p.1.value)
-  | some y => pure ((t.addNode (recordedNode name rule ids flags p y)).1,
-      Values.outs t.size outs p.1.value)
+  match valueOutput? outs p.1.value with
+  | none => pure (t, Outs.ofValues t.size outs p.1.value)
+  | some y =>
+    -- The id is the one `addNode` returns, so `t` is not held across the push; where nothing
+    -- else holds the tape, the push then extends its nodes array instead of copying it.
+    let added := t.addNode (recordedNode name rule ids flags p y)
+    pure (added.1, Outs.ofValues added.2 outs p.1.value)
 
 variable [Context α] [Op.Capabilities α]
 
 /-- Record a registered operator on the CPU tape. The first failure is reported, in this order:
-the attributes (`Op.check`), whether the scalar has a rule for the operator, the reads of the
-parents in port order, the value domain (`validate`), then whether the operator has more than one
-value output (`record`). The node is prepared with the parents' runtime flags (`Args.flags`) and
-needs a gradient when some value-port parent does. -/
+the operator-level stages of every checked runner (`Op.checkedRule`), the attributes (`Op.check`)
+and whether the scalar has a rule for the operator, then the reads of the parents in port order,
+the value domain (`validate`, `checkedPrepared`), and whether the operator has more than one value
+output, which the tape cannot store (`record`). The node is prepared with the parents' runtime
+flags (`Args.flags`) and needs a gradient when some value-port parent does. -/
 def apply {ins outs : List Port} (t : Tape (SomeTensor α)) (name : String) (op : Op ins outs)
-    (args : Args α ins) : Result (Tape (SomeTensor α) × Outs α outs) := do
-  op.check
-  let some rule := op.rule? (α := α) | throw s!"op: {name} has no rule for this scalar"
+    (args : Port.Args (fun _ => Nat) (Tensor α ·) ins) :
+    Result (Tape (SomeTensor α) × Port.Outs (fun _ => Nat) outs) := do
+  let rule ← op.checkedRule s!"op: {name} has no rule for this scalar"
   let xs ← Args.read t ins args
-  rule.validate xs
-  let ids := Args.ids ins args
+  let ids := Port.Args.refs id ins args
   let flags := Args.flags t ins args
-  record t name rule ids flags (prepared rule ids xs flags)
+  record t name rule ids flags (← checkedPrepared rule ids xs flags)
+
+/-- `apply` is the value-domain check, then the record of the node that `prepared` returns. -/
+theorem apply_eq_validate {ins outs : List Port} (t : Tape (SomeTensor α)) (name : String)
+    (op : Op ins outs) (args : Port.Args (fun _ => Nat) (Tensor α ·) ins) :
+    apply t name op args = (do
+      let rule ← op.checkedRule s!"op: {name} has no rule for this scalar"
+      let xs ← Args.read t ins args
+      rule.validate xs
+      record t name rule (Port.Args.refs id ins args) (Args.flags t ins args)
+        (prepared rule (Port.Args.refs id ins args) xs (Args.flags t ins args))) := by
+  simp only [apply, checkedPrepared_eq, bind_assoc, pure_bind]
 
 end Tape
 

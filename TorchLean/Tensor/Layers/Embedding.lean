@@ -14,8 +14,8 @@ public import TorchLean.Tensor.Scatter
 # Embeddings
 
 An embedding is a table whose rows are indexed by a finite vocabulary.
-`Tensor.embedding weight indices` gathers the rows of `weight : Tensor α [num, dim]` that an index
-tensor of any shape `t` names, giving `Tensor α (t ++ [dim])`, as PyTorch's `functional.embedding`
+`Tensor.embedding weight indices` gathers the rows of `weight : Tensor α [num, dim]` selected by an
+index tensor of any shape `t`, giving `Tensor α (t ++ [dim])`, as PyTorch's `functional.embedding`
 does. The indices have type `Fin num`, so every token id is in range by construction.
 `Tensor.embeddingBackward indices dY` is its gradient for the table: a scatter-add of the rows of
 `dY` into a zero table, in row-major order of `indices`, as ATen's `embedding_dense_backward`.
@@ -64,7 +64,7 @@ def embedding {num dim : Nat} (weight : Tensor α [num, dim]) {t : Shape}
 `dY` whose index names it, in row-major order of `indices`. -/
 def embeddingBackward [Add α] [Zero α] {num dim : Nat} {t : Shape}
     (indices : Tensor (Fin num) t) (dY : Tensor α (t ++ [dim])) : Tensor α [num, dim] :=
-  scatter .sum (full [num, dim] 0) (Shape.selectDims [num, dim] ⟨0, Nat.zero_lt_two⟩)
+  scatter (.reduce .sum) (full [num, dim] 0) (Shape.selectDims [num, dim] ⟨0, Nat.zero_lt_two⟩)
     (map (fun i => some fun k => Fin.cast (congrArg (Shape.extent _)
       (Shape.get_selectDims [num, dim] ⟨0, Nat.zero_lt_two⟩ k).symm) i) indices) dY
 

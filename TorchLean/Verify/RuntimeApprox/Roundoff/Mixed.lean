@@ -31,9 +31,9 @@ namespace TorchLean.Roundoff
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
 
 /-- The slice count of a mean reduction is positive as a real number. -/
-theorem cast_axisMeanDenom_pos (s : Shape) (dim : Fin s.rank) :
-    (0 : ℝ) < Tensor.axisMeanDenom s dim :=
-  Nat.cast_pos.mpr (Tensor.axisMeanDenom_pos s dim)
+theorem cast_axisMeanDenominator_pos (s : Shape) (dim : Fin s.rank) :
+    (0 : ℝ) < Tensor.axisMeanDenominator s dim :=
+  Nat.cast_pos.mpr (Tensor.axisMeanDenominator_pos s dim)
 
 /-- The element count of a mean, taken as one on an empty shape, is positive as a real number. -/
 theorem cast_meanDenominator_pos (s : Shape) :
@@ -93,7 +93,8 @@ theorem toReal_natCast_one (hformat : format.isIEEE = true) :
 /-- The default safeguard is finite in an IEEE format: it is `1e-6` rounded once, or the least
 positive subnormal when that rounding gives zero. -/
 theorem isFinite_defaultEpsilon (hformat : format.isIEEE = true) :
-    isFinite (Context.defaultEpsilon : ExecFloat (Configured.Family format code plan)) = true := by
+    isFinite (Algebraic.defaultEpsilon : ExecFloat (Configured.Family format code plan)) =
+      true := by
   change isFinite (if isZero (ofModel (Model.ofRat format (1 / 1000000 : ℚ)) :
       ExecFloat (Configured.Family format code plan)) then ofNatBits 1
     else ofModel (Model.ofRat format (1 / 1000000 : ℚ))) = true
@@ -113,7 +114,7 @@ section CountDivision
 zero and `q / n` rounded once otherwise. -/
 theorem divNat_eq_of_toRat? {x : ExecFloat (Configured.Family format code plan)} {n : ℕ} {q : ℚ}
     (hn : n ≠ 0) (hq : toRat? x = some q) :
-    Context.divNat x n = if q = 0 then x else ofRat (q / n) := by
+    Algebraic.divNat x n = if q = 0 then x else ofRat (q / n) := by
   change ConfiguredBinary.divNat x n = _
   unfold ConfiguredBinary.divNat
   simp only [hn, ↓reduceIte, hq]
@@ -122,7 +123,7 @@ theorem divNat_eq_of_toRat? {x : ExecFloat (Configured.Family format code plan)}
 value divided by one. -/
 theorem divNat_eq_of_toRat?_eq_none {x : ExecFloat (Configured.Family format code plan)} {n : ℕ}
     (hn : n ≠ 0) (hq : toRat? x = none) :
-    Context.divNat x n = x / ofModel (Model.ofRat format 1) := by
+    Algebraic.divNat x n = x / ofModel (Model.ofRat format 1) := by
   change ConfiguredBinary.divNat x n = _
   unfold ConfiguredBinary.divNat
   simp only [hn, ↓reduceIte, hq]
@@ -132,7 +133,7 @@ finiteness rule after `isFinite_divNat_of_mixedError`, for an operand whose exac
 enclose, such as an opaque function of a value. -/
 theorem isFinite_divNat (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)} {n : ℕ} (hn : (n : ℝ) ≠ 0)
-    (hx : isFinite x = true) : isFinite (Context.divNat x n) = true := by
+    (hx : isFinite x = true) : isFinite (Algebraic.divNat x n) = true := by
   obtain ⟨q, hq, hreal⟩ := Model.Algebraic.exists_toRat?_of_isFinite hx
   have hq' : toRat? x = some q := hq
   have hxq : toReal x = q := hreal
@@ -155,14 +156,14 @@ theorems of the configured operations. -/
 theorem isFinite_divNat_of_mixedError (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)} {n : ℕ} (hn : (n : ℝ) ≠ 0)
     (hx : isFinite x = true) (_bound : MixedError (toReal x / n) x₀ r a) :
-    isFinite (Context.divNat x n) = true :=
+    isFinite (Algebraic.divNat x n) = true :=
   isFinite_divNat hformat hn hx
 
 /-- A finite value divided by a nonzero count is the exact quotient rounded once. -/
 theorem toReal_divNat (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)} {n : ℕ} (hn : (n : ℝ) ≠ 0)
     (hx : isFinite x = true) :
-    toReal (Context.divNat x n) = Model.roundAt format (toReal x / n) := by
+    toReal (Algebraic.divNat x n) = Model.roundAt format (toReal x / n) := by
   obtain ⟨q, hq, hreal⟩ := Model.Algebraic.exists_toRat?_of_isFinite hx
   have hq' : toRat? x = some q := hq
   have hxq : toReal x = q := hreal
@@ -180,7 +181,7 @@ theorem toReal_divNat (hformat : format.isIEEE = true)
 without a rational value is divided by one, which keeps an infinity or a NaN. -/
 theorem isFinite_of_isFinite_divNat (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)} {n : ℕ} (hn : (n : ℝ) ≠ 0)
-    (h : isFinite (Context.divNat x n) = true) : isFinite x = true := by
+    (h : isFinite (Algebraic.divNat x n) = true) : isFinite x = true := by
   cases hq : (toRat? x) with
   | some q => exact Model.Algebraic.isFinite_of_toRat?_eq_some hq
   | none =>
@@ -191,8 +192,8 @@ theorem isFinite_of_isFinite_divNat (hformat : format.isIEEE = true)
 is the quotient's finiteness, and the operand's follows from it (`isFinite_of_isFinite_divNat`). -/
 theorem abs_toReal_divNat_sub_le (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)} {n : ℕ} (hn : (n : ℝ) ≠ 0)
-    (hq : isFinite (Context.divNat x n) = true) :
-    |toReal (Context.divNat x n) - toReal x / n| ≤ Model.halfUlpAt format (toReal x / n) := by
+    (hq : isFinite (Algebraic.divNat x n) = true) :
+    |toReal (Algebraic.divNat x n) - toReal x / n| ≤ Model.halfUlpAt format (toReal x / n) := by
   rw [toReal_divNat hformat hn (isFinite_of_isFinite_divNat hformat hn hq)]
   exact Model.abs_roundAt_sub_le format _
 
@@ -203,8 +204,8 @@ Where no rule proves the count positive, such as for the input cells of a poolin
 analysis uses `isFinite_divNat_and_rounding`. -/
 theorem divNat_rounding (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)} {n : ℕ} (hn : (0 : ℝ) < n)
-    (hq : isFinite (Context.divNat x n) = true) :
-    MixedError (toReal (Context.divNat x n)) (toReal x / n)
+    (hq : isFinite (Algebraic.divNat x n) = true) :
+    MixedError (toReal (Algebraic.divNat x n)) (toReal x / n)
       (Model.unitRoundoffAt format) (Model.underflowErrorAt format) :=
   mixedError_toReal_of_eq_roundAt
     (toReal_divNat hformat hn.ne' (isFinite_of_isFinite_divNat hformat hn.ne' hq))
@@ -227,8 +228,8 @@ theorem isFinite_divNat_and_rounding (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)} {n : ℕ} {z r a : ℝ}
     (h : MixedError (toReal x / n) z r a)
     (hn : Model.unitRoundoffAt format * |(n : ℝ)| < |(n : ℝ)|) (hx : isFinite x = true) :
-    isFinite (Context.divNat x n) = true ∧
-      MixedError (toReal (Context.divNat x n)) z
+    isFinite (Algebraic.divNat x n) = true ∧
+      MixedError (toReal (Algebraic.divNat x n)) z
         ((1 + Model.unitRoundoffAt format) * r + Model.unitRoundoffAt format)
         ((1 + Model.unitRoundoffAt format) * a + Model.underflowErrorAt format) := by
   have hcount := ne_zero_of_mul_abs_lt_abs hn
@@ -239,18 +240,19 @@ theorem isFinite_divNat_and_rounding (hformat : format.isIEEE = true)
 the analysis proves after enclosing the operand, and the operand's finiteness follows from it. -/
 theorem divNat_one_rounding (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)}
-    (hq : isFinite (Context.divNat x 1) = true) :
-    MixedError (toReal (Context.divNat x 1)) (toReal x) 0 0 := by
+    (hq : isFinite (Algebraic.divNat x 1) = true) :
+    MixedError (toReal (Algebraic.divNat x 1)) (toReal x) 0 0 := by
   have hx := isFinite_of_isFinite_divNat hformat (by norm_num) hq
   refine MixedError.of_eq ?_
   rw [toReal_divNat hformat (by norm_num) hx, Nat.cast_one, div_one]
   exact Model.roundAt_toReal_eq (toModel x) hx
 
 /-- A finite quotient by the slice count of a vector, which is one, is exact. -/
-theorem divNat_axisMeanDenom_rounding (hformat : format.isIEEE = true)
+theorem divNat_axisMeanDenominator_rounding (hformat : format.isIEEE = true)
     {x : ExecFloat (Configured.Family format code plan)} {k : ℕ} (h : 0 < Shape.rank [k])
-    (hq : isFinite (Context.divNat x (Tensor.axisMeanDenom [k] ⟨0, h⟩)) = true) :
-    MixedError (toReal (Context.divNat x (Tensor.axisMeanDenom [k] ⟨0, h⟩))) (toReal x) 0 0 :=
+    (hq : isFinite (Algebraic.divNat x (Tensor.axisMeanDenominator [k] ⟨0, h⟩)) = true) :
+    MixedError (toReal (Algebraic.divNat x (Tensor.axisMeanDenominator [k] ⟨0, h⟩))) (toReal x)
+      0 0 :=
   divNat_one_rounding hformat hq
 
 end CountDivision

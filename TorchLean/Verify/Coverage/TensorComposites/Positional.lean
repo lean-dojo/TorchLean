@@ -19,18 +19,17 @@ public import TorchLean.Tensor.Layers.PositionalEncoding
 factor tables and of RoPE, at a coordinate of the result. Shapes, axes, block sizes and every other
 parameter are variables, so each theorem holds at every axis and rank. Each route is analyzed for
 the configured scalar of an arbitrary format, for native `Float32` and for the rounded reals
-`FP32`. The theorems are declared in the namespace
-`TorchLean.Coverage.TensorComposites`, which every module under
-`TorchLean/Verify/Coverage/TensorComposites/` shares.
+`Rounded .binary32`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 -/
 
 public section
 
-namespace TorchLean.Coverage.TensorComposites
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
 #roundoff_coverage
   positional := Tensor.sinusoidalPositionalEncoding, Tensor.ropeCos, Tensor.ropeSin, Tensor.rope
 
-end TorchLean.Coverage.TensorComposites
+end TorchLean

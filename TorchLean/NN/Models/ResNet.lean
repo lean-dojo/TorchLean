@@ -43,7 +43,7 @@ inductive ResNet.Shortcut (d : Nat) where
   | projection (convolution : Conv.Config d)
 
 /-- Two convolutions with a ReLU between them, a configured shortcut and a final ReLU. -/
-structure ResNetStage.Config (d : Nat) where
+structure ResNet.StageConfig (d : Nat) where
   /-- First branch convolution, whose stride may downsample the input grid. -/
   first : Conv.Config d
   /-- Second branch convolution. -/
@@ -51,46 +51,46 @@ structure ResNetStage.Config (d : Nat) where
   /-- Shortcut whose output must match the branch's channels and spatial grid. -/
   shortcut : ResNet.Shortcut d := .identity
 
-namespace ResNetStage.Config
+namespace ResNet.StageConfig
 
 /-- Grid after both branch convolutions. -/
-def outputSpatial {d : Nat} (stage : ResNetStage.Config d)
+def outputSpatial {d : Nat} (stage : ResNet.StageConfig d)
     (spatial : Tensor Nat [d]) : Tensor Nat [d] :=
   stage.second.convOutputSpatial (stage.first.convOutputSpatial spatial)
 
 /-- Feature shape after adding the branch and shortcut. -/
-abbrev outputShape {d : Nat} (stage : ResNetStage.Config d)
+abbrev outputShape {d : Nat} (stage : ResNet.StageConfig d)
     (spatial : Tensor Nat [d]) (batchShape : Shape := []) : Shape :=
   batchShape ++ (Shape.dim stage.second.outChannels ((stage.outputSpatial spatial).to Shape))
 
 /-- Check both branch convolutions and the shortcut before allocating parameters. -/
-def validate {d : Nat} (stage : ResNetStage.Config d)
-    (inputChannels : Nat) (spatial : Tensor Nat [d]) : Except String Unit := do
-  stage.first.validate inputChannels spatial (kind := "ResNet")
+def validate {d : Nat} (stage : ResNet.StageConfig d)
+    (inChannels : Nat) (spatial : Tensor Nat [d]) : Except String Unit := do
+  stage.first.validate inChannels spatial (kind := "ResNet")
   stage.second.validate stage.first.outChannels (stage.first.convOutputSpatial spatial)
     (kind := "ResNet")
   match stage.shortcut with
   | .identity =>
-      if stage.outputShape spatial ≠ Shape.dim inputChannels (spatial.to Shape) then
+      if stage.outputShape spatial ≠ Shape.dim inChannels (spatial.to Shape) then
         throw "ResNet: identity shortcut must preserve the branch input shape"
   | .projection convolution =>
-      convolution.validate inputChannels spatial (kind := "ResNet")
+      convolution.validate inChannels spatial (kind := "ResNet")
       if Shape.dim convolution.outChannels ((convolution.convOutputSpatial spatial).to Shape) ≠
           stage.outputShape spatial then
         throw "ResNet: projection shortcut must match the branch output shape"
 
-end ResNetStage.Config
+end ResNet.StageConfig
 
 /-- Configuration for a residual classifier over `d` spatial axes. -/
 structure ResNet.Config (d : Nat) where
   /-- Number of channels in each input sample. -/
-  inputChannels : Nat
+  inChannels : Nat
   /-- Size of each input axis, written as a literal such as `[32, 32]`. -/
   spatial : Tensor Nat [d]
   /-- Convolutional stem, followed by a ReLU. -/
   stem : Conv.Config d
   /-- Residual stages in execution order. With none, global pooling reads the stem output. -/
-  stages : List (ResNetStage.Config d) := []
+  stages : List (ResNet.StageConfig d) := []
   /-- Number of classifier logits per sample. -/
   classCount : Nat
 
@@ -101,13 +101,13 @@ def validate {d : Nat} (config : ResNet.Config d) : Except String Unit := do
   let rec
     /-- Validate each stage for the channel count and spatial extents it receives. -/
     stages (channels : Nat) (spatial : Tensor Nat [d])
-        (stages : List (ResNetStage.Config d)) : Except String Unit := do
+        (stages : List (ResNet.StageConfig d)) : Except String Unit := do
       match stages with
       | [] => pure ()
       | stage :: rest =>
           stage.validate channels spatial
           validate.stages stage.second.outChannels (stage.outputSpatial spatial) rest
-  config.stem.validate config.inputChannels config.spatial (kind := "ResNet")
+  config.stem.validate config.inChannels config.spatial (kind := "ResNet")
   validate.stages config.stem.outChannels (config.stem.convOutputSpatial config.spatial)
     config.stages
   if config.classCount = 0 then
@@ -116,7 +116,7 @@ def validate {d : Nat} (config : ResNet.Config d) : Except String Unit := do
 /-- Input tensor shape with an arbitrary batch shape. -/
 abbrev inputShape {d : Nat} (config : ResNet.Config d)
     (batchShape : Shape := []) : Shape :=
-  batchShape ++ (Shape.dim config.inputChannels (config.spatial.to Shape))
+  batchShape ++ (Shape.dim config.inChannels (config.spatial.to Shape))
 
 /-- Classifier output shape with the same batch shape as the input. -/
 abbrev outputShape {d : Nat} (config : ResNet.Config d)
@@ -128,16 +128,16 @@ end ResNet.Config
 namespace ResNet
 
 /-- Build one stage, retaining the branch-first parameter and addition order. -/
-def buildStage {d : Nat} (channels : Nat) (spatial : Tensor Nat [d])
-    (stage : ResNetStage.Config d) (batchShape : Shape) :
+def stage {d : Nat} (channels : Nat) (spatial : Tensor Nat [d])
+    (stage : ResNet.StageConfig d) (batchShape : Shape) :
     Builder (Sequential (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (stage.outputShape spatial batchShape)) := do
   let branch : Sequential (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (stage.outputShape spatial batchShape) ← nn.Sequential![
-    conv spatial stage.first (batchShape := batchShape) (inputChannels := channels),
+    conv spatial stage.first (batchShape := batchShape) (inChannels := channels),
     nn.op .relu,
     conv (stage.first.convOutputSpatial spatial) stage.second
-      (batchShape := batchShape) (inputChannels := stage.first.outChannels)
+      (batchShape := batchShape) (inChannels := stage.first.outChannels)
   ]
   let combined : Sequential (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (stage.outputShape spatial batchShape) ← match stage.shortcut with
@@ -158,7 +158,7 @@ def buildStage {d : Nat} (channels : Nat) (spatial : Tensor Nat [d])
               ((convolution.convOutputSpatial spatial).to Shape)) =
             stage.outputShape spatial batchShape then
           let shortcut ← conv spatial convolution
-            (batchShape := batchShape) (inputChannels := channels)
+            (batchShape := batchShape) (inChannels := channels)
           let matchingShape : Sequential
               (batchShape ++ (Shape.dim channels (spatial.to Shape)))
               (stage.outputShape spatial batchShape) := by
@@ -183,14 +183,14 @@ def resnet {d : Nat} (config : ResNet.Config d) (batchShape : Shape := []) :
   | .ok () => do
       let stem ← nn.Sequential![
         conv config.spatial config.stem
-          (batchShape := batchShape) (inputChannels := config.inputChannels),
+          (batchShape := batchShape) (inChannels := config.inChannels),
         nn.op .relu
       ]
       let rec
         /-- The `stages` on `channels` channels of spatial extents `spatial`, followed by global
         average pooling and the linear classifier. -/
         buildStages (channels : Nat) (spatial : Tensor Nat [d])
-            (stages : List (ResNetStage.Config d)) :
+            (stages : List (ResNet.StageConfig d)) :
             Builder (Sequential (batchShape ++ (Shape.dim channels (spatial.to Shape)))
               (config.outputShape batchShape)) :=
           match stages with
@@ -199,7 +199,7 @@ def resnet {d : Nat} (config : ResNet.Config d) (batchShape : Shape := []) :
               linear channels config.classCount (batchShape := batchShape)
             ]
           | stage :: rest => do
-              let current ← ResNet.buildStage channels spatial stage batchShape
+              let current ← ResNet.stage channels spatial stage batchShape
               let remaining ← buildStages stage.second.outChannels
                 (stage.outputSpatial spatial) rest
               pure (current >>> remaining)

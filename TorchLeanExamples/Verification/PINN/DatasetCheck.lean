@@ -32,7 +32,10 @@ References:
 @[expose] public section
 
 
-namespace TorchLean.Examples.PINN
+namespace TorchLeanExamples.Verification.PINN.DatasetCheck
+open TorchLean
+open TorchLeanExamples.Verification.PINN.PyTorch.Load
+open TorchLeanExamples.Verification.PINN.Dataset
 
 /-- CLI options for `pinn-dataset-check`. -/
 structure DatasetOptions where
@@ -69,7 +72,7 @@ def usage : String :=
 /-- Parse command-line flags for `pinn-dataset-check`. -/
 def parseArgs (args : List String) : Except String DatasetOptions := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     throw usage
   let (weights?, args) ← CLI.takeFlagValue? args "weights"
   let (dataset?, args) ← CLI.takeFlagValue? args "dataset"
@@ -78,8 +81,7 @@ def parseArgs (args : List String) : Except String DatasetOptions := do
   let (maxPts, args) ← CLI.takeNatFlag args "max" (default := 200)
   let (strict, args) ← CLI.takeBoolFlag args "strict"
   CLI.checkNoArgs args
-  unless eps.isFinite && eps ≥ 0.0 do
-    throw s!"--eps must be finite and nonnegative, got {eps}"
+  Verification.validateRadius eps |>.mapError ("--eps: " ++ ·)
   unless tol.isFinite && tol ≥ 0.0 do
     throw s!"--tol must be finite and nonnegative, got {tol}"
   pure { weights := weights?
@@ -90,37 +92,48 @@ def parseArgs (args : List String) : Except String DatasetOptions := do
          strict := strict }
 
 /-- Load a PINN as a graph of registered operators with its payload. Without a weights file it uses
-the two-input `referenceModel 2`, and a weights file that does not match the expected shapes is
-rejected. -/
-def loadModel (weightsPath? : Option String) :
+the two-input `referenceGraph 2`, and a weights file that does not match the expected shapes or has
+more than one output is rejected. -/
+def loadGraph (weightsPath? : Option String) :
     IO (IR.Graph × IR.Payload Float) := do
   match weightsPath? with
-  | none => IO.ofExcept (referenceModel 2)
+  | none => IO.ofExcept (referenceGraph 2)
   | some path =>
     let j ← Json.readFile path
     match Checkpoint.ofJson? j with
-    | some sd => IO.ofExcept (Checkpoint.model (fun x => x) sd)
+    | some sd =>
+      unless sd.outputDim = 1 do
+        throw <| IO.userError s!"Weights JSON has {sd.outputDim} outputs, expected one"
+      IO.ofExcept (Checkpoint.toGraph (fun x => x) sd)
     | none =>
       throw <| IO.userError "Weights JSON did not match expected shapes"
 
 /-- Check the first `maxPts` points of one dataset section and return
-`(contained, missed, maxAbsMidpointError)`. -/
+`(contained, missed, maxAbsMidpointError)`, the error measured from the correctly rounded
+midpoint of the output interval. A radius that `Verification.validateRadius` rejects is an
+error. -/
 def checkSection
     (g : IR.Graph) (payload : IR.Payload Float) (options : DatasetOptions)
     (sectionName : String) (pts : Array Sample) : IO (Nat × Nat × Float) := do
+  IO.ofExcept (Verification.validateRadius options.eps)
   let pts := pts.take options.maxPts
   let mut okCount : Nat := 0
   let mut badCount : Nat := 0
   let mut maxAbsErr : Float := 0.0
   for point in pts do
     let center : Tensor Float [2] :=
-      Tensor.dim fun i =>
+      Tensor.stackLeading fun i =>
         Tensor.scalar <| if i.val = 0 then point.x else point.yOrT
-    let ibp := Op.runIBP g payload (Op.inputSeeds g [FlatBox.lInfBall center options.eps])
+    let xB := FlatBox.linfBox center (Tensor.full [2] options.eps)
+    let ibp := Op.runIBP g payload (Op.inputSeeds g [xB])
     let box ← IO.ofExcept (outputInterval s!"IBP failed at output for {sectionName}" g ibp 0)
-    let mid := (box.lo + box.hi) / 2.0
+    -- `(lo + hi) / 2` is correctly rounded unless the sum overflows. Finite endpoints whose sum
+    -- overflows both have magnitude at least 2^970, so their halves are exact and the sum of the
+    -- halves is correctly rounded too.
+    let sum := box.lo + box.hi
+    let mid := if sum.isFinite then sum / 2.0 else box.lo / 2.0 + box.hi / 2.0
     maxAbsErr := max maxAbsErr (Float.abs (mid - point.u))
-    if Dataset.containsWithTol point.u box.lo box.hi options.tol then
+    if Dataset.isWithin point.u box.lo box.hi options.tol then
       okCount := okCount + 1
     else
       badCount := badCount + 1
@@ -129,16 +142,17 @@ def checkSection
 /--
 Entry point of the dataset-backed interval containment check, registered in the unified dispatcher
 as `scripts/lake.sh exe verify -- pinn-dataset-check [PATH.json]`. Without a path it checks the
-bundled `defaultPath`, and with `--strict` any missed point fails the command.
+bundled `defaultPath`, and with `--strict` any missed point of the checked ones, the first
+`maxPts` of each section, fails the command.
 -/
-def main (args : List String) : IO Unit := do
+def check (args : List String) : IO Unit := do
   let args := CLI.normalizePathFlag args "dataset" defaultPath
   let options ←
     match parseArgs args with
     | .ok o => pure o
     | .error msg => throw <| IO.userError s!"{msg}\n\n{usage}"
   let some datasetPath := options.dataset | throw <| IO.userError usage
-  let (g, payload) ← loadModel options.weights
+  let (g, payload) ← loadGraph options.weights
   let initial ← Dataset.loadSection datasetPath "initial"
   let boundary ← Dataset.loadSection datasetPath "boundary"
   let data ← Dataset.loadSection datasetPath "data"
@@ -157,4 +171,4 @@ def main (args : List String) : IO Unit := do
 
 end Dataset
 
-end TorchLean.Examples.PINN
+end TorchLeanExamples.Verification.PINN.DatasetCheck

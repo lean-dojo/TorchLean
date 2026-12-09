@@ -5,7 +5,7 @@ Authors: TorchLean Team
 -/
 module
 
-public import TorchLean.Tensor.Einops.Lowering.Reduce.View
+public import TorchLean.Tensor.Einops.Lowering.Reduce
 public import TorchLean.Tensor.Native.Construction -- shake: keep
 public meta import TorchLean.Tensor.Einops.Elab.Kernel.Affine
 public meta import TorchLean.Tensor.Einops.Elab.Kernel.Index
@@ -37,29 +37,28 @@ open Shape (Coord)
 Reduce every fiber with native output and fiber counters.
 
 The executable callback receives both counters as `USize`. Its pointwise
-certificate is erased and proves agreement with the existing flat-reader
-reduction at the corresponding bounded indices.
+certificate is erased and proves agreement with `Lowering.reduceFold` through
+`read` at the corresponding bounded indices.
 -/
-@[inline] def reduceFoldView
+@[inline] def reduceFold
     {α : Type u} {β : Type v} {γ : Type w}
     [Storage α] [Storage γ]
     (step : β → α → β) (initial : β)
     (finish : β → Nat → γ)
-    (checked : Transform)
-    (_hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor α)
     (read :
-      Fin (Shape.size checked.value.normalized.input) → α)
+      Fin (Shape.size checked.plan.normalized.inputShape) → α)
     (_hRead : ∀ inputIndex, read inputIndex = inputTensor.getFlat inputIndex)
     (outputBound : USize)
     (hOutputBound :
-      outputBound.toNat = Shape.size checked.value.output)
+      outputBound.toNat = Shape.size checked.plan.outputShape)
     (fiberBound : USize)
     (hFiberBound :
       fiberBound.toNat = Shape.size checked.reductionShape)
     (nativeRead :
       (outputIndex : USize) →
-      outputIndex.toNat < Shape.size checked.value.output →
+      outputIndex.toNat < Shape.size checked.plan.outputShape →
       (fiberIndex : USize) →
       fiberIndex.toNat < Shape.size checked.reductionShape →
       α)
@@ -85,7 +84,7 @@ reduction at the corresponding bounded indices.
         checked.reductionFiberSize)
     (fun outputIndex =>
       finish
-        (foldlFromFlat step initial checked read <|
+        (Reduction.foldl step initial checked read <|
           Coord.unlinearize outputIndex)
         checked.reductionFiberSize)
     (by
@@ -97,28 +96,27 @@ reduction at the corresponding bounded indices.
       rw [hNativeRead outputIndex hOutputIndex fiberIndex hFiberIndex])
 
 /--
-The native ordered reduction is exactly the existing flat-reader reduction.
+The native ordered reduction is exactly `Lowering.reduceFold` through the same reader.
 -/
-theorem reduceFoldView_correct
+theorem reduceFold_eq
     {α : Type u} {β : Type v} {γ : Type w}
     [Storage α] [Storage γ]
     (step : β → α → β) (initial : β)
     (finish : β → Nat → γ)
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor α)
     (read :
-      Fin (Shape.size checked.value.normalized.input) → α)
+      Fin (Shape.size checked.plan.normalized.inputShape) → α)
     (hRead : ∀ inputIndex, read inputIndex = inputTensor.getFlat inputIndex)
     (outputBound : USize)
     (hOutputBound :
-      outputBound.toNat = Shape.size checked.value.output)
+      outputBound.toNat = Shape.size checked.plan.outputShape)
     (fiberBound : USize)
     (hFiberBound :
       fiberBound.toNat = Shape.size checked.reductionShape)
     (nativeRead :
       (outputIndex : USize) →
-      outputIndex.toNat < Shape.size checked.value.output →
+      outputIndex.toNat < Shape.size checked.plan.outputShape →
       (fiberIndex : USize) →
       fiberIndex.toNat < Shape.size checked.reductionShape →
       α)
@@ -130,12 +128,12 @@ theorem reduceFoldView_correct
               (Coord.unlinearize
                 ⟨outputIndex.toNat, hOutputIndex⟩)
               ⟨fiberIndex.toNat, hFiberIndex⟩)) :
-    reduceFoldView step initial finish checked hKind
+    reduceFold step initial finish checked
         inputTensor read hRead outputBound hOutputBound fiberBound
         hFiberBound nativeRead hNativeRead =
-      Lowering.reduceFoldView step initial finish checked hKind
+      Lowering.reduceFold step initial finish checked
         inputTensor read hRead := by
-  apply tensorOfFlatFn_correct
+  apply tensorOfFlatFn_eq_ofFlatFn
 
 end TorchLean.Native
 
@@ -149,6 +147,22 @@ open Lean.Elab.Term
 open Lean.Meta
 
 /--
+The default `read` of `reduction`, a `Lowering.reduce`, `Lowering.reduceFold` or
+`Lowering.reduceNonemptyFold` applied to its arguments before `read`, and its certificate
+`fun i => rfl`. The reader is the input's own storage, as the default elaborates, so the term
+matches the right side of `Lowering.reduceFold_congr`.
+-/
+def storageReader (reduction : Expr) : MetaM (Expr × Expr) := do
+  let .forallE _ readType hReadType _ ← whnf (← inferType reduction)
+    | throwError "einops: {reduction} takes no flat reader"
+  let some read := readType.getOptParamDefault?
+    | throwError "einops: the flat reader of {reduction} has no default"
+  let hReadType := (hReadType.bindingDomain!.instantiate1 read).consumeTypeAnnotations
+  let hRead ← forallTelescope hReadType fun inputIndex equation => do
+    mkLambdaFVars inputIndex (← mkEqRefl equation.appFn!.appArg!)
+  pure (read, hRead)
+
+/--
 Compile an ordered flat-reader reduction to nested native loops.
 
 The source map may be the identity map of an ordinary tensor or a certified
@@ -159,11 +173,11 @@ Nonconcrete or nonportable output, fiber, and logical-input sizes return
 This function does not transactionally catch failed optimizations.
 -/
 def compileNativeReduceFold?
-    (step initial finish checked hKind inputTensor semanticInputTensor
+    (step initial finish checked inputTensor semanticInputTensor
       hInputTensor read hRead sourceTensor inputFlatMap : Expr) :
     TermElabM (Option Expr) := do
-  let value ← mkAppM ``Transform.value #[checked]
-  let outputShape ← mkAppM ``TransformPlan.output #[value]
+  let value ← mkAppM ``Transform.plan #[checked]
+  let outputShape ← mkAppM ``TransformPlan.outputShape #[value]
   let outputSize ← mkAppM ``Shape.size #[outputShape]
   let fiberShape ←
     mkAppM ``Transform.reductionShape #[checked]
@@ -171,7 +185,7 @@ def compileNativeReduceFold?
   let valueNormalized ←
     mkAppM ``TransformPlan.normalized #[value]
   let logicalInputShape ←
-    mkAppM ``NormalForm.input #[valueNormalized]
+    mkAppM ``NormalForm.inputShape #[valueNormalized]
   let logicalInputSize ←
     mkAppM ``Shape.size #[logicalInputShape]
   let some (outputBound, hOutputBound) ← nativeLoopBound? outputSize
@@ -183,7 +197,7 @@ def compileNativeReduceFold?
     | return none
   let sourceTensorType ← whnf (← inferType sourceTensor)
   let sourceTensorType := sourceTensorType.consumeMData
-  unless sourceTensorType.isAppOfArity ``Tensor.Rep 3 do
+  unless sourceTensorType.isAppOfArity ``Tensor 3 do
     throwError "internal error: a native reduction has a non-tensor source"
   let sourceShape := sourceTensorType.getAppArgs[1]!
   let sourceSize ← mkAppM ``Shape.size #[sourceShape]
@@ -284,26 +298,28 @@ def compileNativeReduceFold?
   let nativeRead ← sealAuxDefinition `_einops_native_reduce_callback nativeRead
   let hNativeReadType ← inferType hNativeRead
   let hNativeRead ← sealCertificate hNativeReadType hNativeRead
-  -- The native loops, the flat-reader fold and the reference fold, proved equal in turn.
+  -- The native loops, the fold through `read` and the fold through the input's own storage,
+  -- proved equal in turn.
   let implementation ←
-    mkAppM ``Native.reduceFoldView #[
-      step, initial, finish, checked, hKind, inputTensor, read, hRead,
+    mkAppM ``Native.reduceFold #[
+      step, initial, finish, checked, inputTensor, read, hRead,
       outputBound, hOutputBound, fiberBound, hFiberBound,
       nativeRead, hNativeRead]
   let compiled ←
-    mkAppM ``Lowering.reduceFoldView #[
-      step, initial, finish, checked, hKind, inputTensor, read, hRead]
-  let reference ←
     mkAppM ``Lowering.reduceFold #[
-      step, initial, finish, checked, hKind, inputTensor]
+      step, initial, finish, checked, inputTensor, read, hRead]
+  let storageFold ←
+    mkAppM ``Lowering.reduceFold #[step, initial, finish, checked, inputTensor]
+  let (storageRead, hStorageRead) ← storageReader storageFold
+  let reference := mkApp2 storageFold storageRead hStorageRead
   let hImplementation ←
-    mkAppM ``Native.reduceFoldView_correct #[
-      step, initial, finish, checked, hKind, inputTensor, read, hRead,
+    mkAppM ``Native.reduceFold_eq #[
+      step, initial, finish, checked, inputTensor, read, hRead,
       outputBound, hOutputBound, fiberBound, hFiberBound,
       nativeRead, hNativeRead]
   let hCompiled ←
-    mkAppM ``Lowering.reduceFoldView_eq #[
-      step, initial, finish, checked, hKind, inputTensor, read, hRead]
+    mkAppM ``Lowering.reduceFold_congr #[
+      step, initial, finish, checked, inputTensor, read, hRead]
   let nativeKernel ← mkAppM ``Native.tensorKernel #[
     reference, compiled, implementation, hCompiled, hImplementation]
   if inputTensor == semanticInputTensor then
@@ -313,12 +329,12 @@ def compileNativeReduceFold?
   let reduceInput ←
     withLocalDeclD `logicalInput inputTensorType fun logicalInput => do
       let body ←
-        mkAppM ``Lowering.reduceFold #[
-          step, initial, finish, checked, hKind, logicalInput]
-      mkLambdaFVars #[logicalInput] body
+        mkAppM ``Lowering.reduceFold #[step, initial, finish, checked, logicalInput]
+      let (storageRead, hStorageRead) ← storageReader body
+      mkLambdaFVars #[logicalInput] (mkApp2 body storageRead hStorageRead)
   let hReference ← mkAppM ``congrArg #[reduceInput, hInputTensor]
   let hNativeReference ←
-    mkAppM ``Native.tensorKernel_correct #[
+    mkAppM ``Native.tensorKernel_eq_reference #[
       reference, compiled, implementation, hCompiled, hImplementation]
   let hNativeSemantic ←
     mkAppM ``Eq.trans #[hNativeReference, hReference]

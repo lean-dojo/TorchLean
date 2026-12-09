@@ -144,6 +144,7 @@ class _Compilation:
 
     def _check(self, artifact: dict[str, Any], frontend: str) -> None:
         from . import verify
+        from ._checker import passed
 
         self._artifact = copy.deepcopy(artifact)
         self._report = None
@@ -152,8 +153,8 @@ class _Compilation:
         report["autograd"] = "framework"
         self._report = report
         if not report["ok"]:
-            details = "; ".join(f"{item['name']}: {item.get('message', item['status'])}"
-                                for item in report["checks"] if item["status"] != "checked")
+            details = "; ".join(f"{item['name']}: {item['message']}"
+                                for item in report["checks"] if not passed(item))
             raise RuntimeError(f"TorchLean compilation failed: {details}")
         self._graphs.append({"artifact": copy.deepcopy(artifact), "report": copy.deepcopy(report)})
 
@@ -269,7 +270,7 @@ def _tracing_torch():
 
 
 def compile(function=None, *, checker=None):
-    """Lower lazily captured framework graphs to TorchLean IR and check their structure/types.
+    """Lower lazily captured framework graphs to TorchLean IR and check their types.
 
     Use ``@torchlean.compile`` on a function or a PyTorch module class, or call
     ``torchlean.compile(module)``. Normal calls select the frontend automatically.

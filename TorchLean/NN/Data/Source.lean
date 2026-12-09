@@ -45,7 +45,7 @@ Require one named data file to exist.
 
 Example:
 ```lean
--- A missing fixture should fail with a sentence the reader can act on.
+-- A missing fixture fails with the path and the hint for producing it.
 def checkFixtures : IO Unit :=
   Data.requireFile "cifar10_images" "input tensor" "data/cifar_x.npy"
     (hint := "run: python3 TorchLeanExamples/Data/generate_small_data.py")
@@ -117,14 +117,14 @@ def tensorFromFloatArray
     (tag : String) (dims : Shape) (values : FloatArray) :
     Except String (Tensor Float dims) :=
   -- The length is read through the storage instance, which is how the tensor states its shape.
-  if h : @TorchLean.Storage.size Float TorchLean.instFloatStorage values = dims.size then
+  if h : @TorchLean.Storage.size Float TorchLean.instStorageFloat values = dims.size then
     .ok <| (Tensor.from values).reshape dims (by
-      show Shape.size [@TorchLean.Storage.size Float TorchLean.instFloatStorage values]
+      show Shape.size [@TorchLean.Storage.size Float TorchLean.instStorageFloat values]
         = dims.size
       simpa using h)
   else
     .error s!"{tag}: expected {dims.size} values for shape {dims}, got \
-      {@TorchLean.Storage.size Float TorchLean.instFloatStorage values}"
+      {@TorchLean.Storage.size Float TorchLean.instStorageFloat values}"
 
 /-- How a file's physical shape is matched against the requested tensor shape. -/
 inductive TensorShapeMatch where
@@ -155,7 +155,7 @@ def NPY.readTensor (path : System.FilePath) (dims : Shape)
           else
             pure <| Data.tensorFromFloatArray "npy" dims data.values
   | .leadingPrefix =>
-      let res ← readPrefix path dims.toArray
+      let res ← read path (leadingPrefix := some dims.toArray)
       match res with
       | .error e => pure (.error e)
       | .ok data => pure <| Data.tensorFromFloatArray "npy" dims data.values
@@ -192,7 +192,7 @@ private def classificationSamples {α : Type} [TorchLean.Storage α]
   let labels ← Tensor.mapM (finLabelOfFloat tag classes) y
   pure <| SampleStream.mk n fun i =>
     { input := Tensor.map ofFloat (Tensor.unstack X i)
-      target := TorchLean.Tensor.oneHot classes labels[i] }
+      target := TorchLean.Tensor.oneHot classes (.scalar labels[i]) }
 
 /--
 Load a supervised dataset from a CSV whose rows hold `inputWidth` input columns followed by
@@ -218,7 +218,7 @@ private def CSV.readSupervised {α : Type} [TorchLean.Storage α]
           pure { input, target })
       pure <| samplesResult.map (fun samples =>
         SampleStream.fromArray <| samples.map fun sample =>
-          Sample.map
+          Sample.Supervised.map
             (Tensor.map ofFloat)
             (Tensor.map ofFloat)
             sample)
@@ -349,17 +349,17 @@ end Tensor
 namespace Data
 
 /--
-Supervised data in two files: `inputPath` holds shape `(sampleCount, input...)` and `targetPath`
-holds `(sampleCount, target...)`. NPY files must be in C order and may hold more rows, of which
-the first `sampleCount` are read.
+Supervised data in two files: `inputPath` holds shape `(sampleCount, inputShape...)` and
+`targetPath` holds `(sampleCount, targetShape...)`. NPY files must be in C order and may hold more
+rows, of which the first `sampleCount` are read.
 -/
 structure SupervisedSource where
   /-- Number of samples along the leading batch axis. -/
   sampleCount : Nat
   /-- Shape of one input sample. -/
-  input : Shape
+  inputShape : Shape
   /-- Shape of one target sample. -/
-  target : Shape
+  targetShape : Shape
   /-- Path to the batched input tensor. -/
   inputPath : System.FilePath
   /-- Path to the batched target tensor. -/
@@ -378,13 +378,13 @@ Example:
 def source : Data.SupervisedSource :=
   Data.SupervisedSource.fromFiles
     (inputPath := "data/inputs.npy") (targetPath := "data/targets.npy")
-    (sampleCount := 64) (input := [16]) (target := [1])
+    (sampleCount := 64) (inputShape := [16]) (targetShape := [1])
 ```
 -/
 def fromFiles (inputPath targetPath : System.FilePath)
-    (sampleCount : Nat) (input target : Shape)
+    (sampleCount : Nat) (inputShape targetShape : Shape)
     (csvOptions : CSV.Options := {}) : SupervisedSource :=
-  { sampleCount, input, target, inputPath, targetPath, csvOptions }
+  { sampleCount, inputShape, targetShape, inputPath, targetPath, csvOptions }
 
 /--
 Load a supervised dataset by slicing the leading batch axis of the two tensors. Regression and
@@ -394,14 +394,14 @@ CSV tables.
 opaque load {α : Type} [TorchLean.Storage α]
     [FromFloat α] (source : SupervisedSource) :
     IO (SampleStream
-      (TorchLean.Sample.Supervised α source.input source.target)) := do
+      (TorchLean.Sample.Supervised α source.inputShape source.targetShape)) := do
   -- An NPY file may hold more than `sampleCount` rows and only the first `sampleCount` are read,
   -- while a CSV source must have the requested shape.
   let inputResult ← loadFloatTensor source.inputPath
-    (Shape.dim source.sampleCount source.input)
+    (Shape.dim source.sampleCount source.inputShape)
     source.csvOptions .leadingPrefix
   let targetResult ← loadFloatTensor source.targetPath
-    (Shape.dim source.sampleCount source.target)
+    (Shape.dim source.sampleCount source.targetShape)
     source.csvOptions .leadingPrefix
   let inputs ← IO.ofExcept <|
     inputResult.mapError fun message => s!"SupervisedSource.load: {message}"
@@ -414,15 +414,15 @@ opaque load {α : Type} [TorchLean.Storage α]
 end SupervisedSource
 
 /--
-Labeled classification data in two files: `inputPath` holds shape `(sampleCount, input...)` and
-`labelPath` holds `(sampleCount,)` integer class labels in `[0, classCount)`. NPY files follow
+Labeled classification data in two files: `inputPath` holds shape `(sampleCount, inputShape...)`
+and `labelPath` holds `(sampleCount,)` integer class labels in `[0, classCount)`. NPY files follow
 the row convention of `SupervisedSource`.
 -/
 structure LabeledSource where
   /-- Number of samples along the leading batch axis. -/
   sampleCount : Nat
   /-- Shape of one input sample. -/
-  input : Shape
+  inputShape : Shape
   /-- Number of classes for one-hot targets. -/
   classCount : Nat
   /-- Path to the batched input tensor. -/
@@ -436,9 +436,9 @@ namespace LabeledSource
 
 /-- Describe input and class-label tensor files. Encodings are inferred from their extensions. -/
 def fromFiles (inputPath labelPath : System.FilePath)
-    (sampleCount : Nat) (input : Shape) (classCount : Nat)
+    (sampleCount : Nat) (inputShape : Shape) (classCount : Nat)
     (csvOptions : CSV.Options := {}) : LabeledSource :=
-  { sampleCount, input, classCount, inputPath, labelPath, csvOptions }
+  { sampleCount, inputShape, classCount, inputPath, labelPath, csvOptions }
 
 /--
 Load a labeled classification dataset by slicing the leading batch axis and one-hot encoding the
@@ -449,11 +449,11 @@ opaque load {α : Type} [TorchLean.Storage α]
     [Zero α] [One α] [FromFloat α]
     (source : LabeledSource) :
     IO (SampleStream
-      (TorchLean.Sample.Supervised α source.input [source.classCount])) := do
+      (TorchLean.Sample.Supervised α source.inputShape [source.classCount])) := do
   -- Labels use the same prefix-row convention as supervised tensors, so one exported label vector
   -- can back runs of different sample counts without separate copies on disk.
   let inputResult ← loadFloatTensor source.inputPath
-    (Shape.dim source.sampleCount source.input)
+    (Shape.dim source.sampleCount source.inputShape)
     source.csvOptions .leadingPrefix
   let labelResult ← loadFloatTensor source.labelPath [source.sampleCount]
     source.csvOptions .leadingPrefix

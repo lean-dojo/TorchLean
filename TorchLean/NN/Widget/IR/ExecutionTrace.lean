@@ -18,7 +18,7 @@ public import TorchLean.NN.IR.Eval
 
 `#ir_exec_trace_view g, inputs` evaluates the nodes of a graph of registered operators in order
 with `Node.eval` and shows the outputs of every node up to the first evaluation error. The inputs
-form a `List (TorchLean.Op.Value α)`. The two-argument form passes the empty payload, so a graph
+form a `List (TorchLean.ErasedValue α)`. The two-argument form passes the empty payload, so a graph
 with constant or custom nodes needs `#ir_exec_trace_view g, payload, inputs` with an
 `TorchLean.IR.Payload α` that holds them.
 
@@ -45,15 +45,15 @@ private def checkBadge (name : String) (r : Except String Unit) : ProofWidgets.H
 /-- Result of a step-by-step graph execution: the outputs produced, and where it stopped. -/
 private structure Trace (α : Type) [Storage α] where
   /-- Outputs of the nodes that ran, in node order. -/
-  outs : Array (List (Op.Value α))
+  outs : Array (List (ErasedValue α))
   /-- Node index and message of the first failure, `none` when the whole graph ran. -/
   failedAt? : Option (Nat × String)
 
 /-- Execute a graph node by node, recording outputs until the first error. -/
 private def execTrace
     {α : Type} [Storage α] [Context α] [Op.Capabilities α]
-    (g : Graph) (payload : Payload α) (inputs : List (Op.Value α)) : Trace α :=
-  let rec go (i : Nat) (outs : Array (List (Op.Value α))) : Trace α :=
+    (g : Graph) (payload : Payload α) (inputs : List (ErasedValue α)) : Trace α :=
+  let rec go (i : Nat) (outs : Array (List (ErasedValue α))) : Trace α :=
     if h : i < g.nodes.size then
       match g.nodes[i].eval payload inputs outs i with
       | .ok vs => go (i + 1) (outs.push vs)
@@ -65,19 +65,19 @@ private def execTrace
 /-- Render one output as a tensor preview when its port carries scalars (a value, frozen or
 detached port) and as a badge naming the port otherwise. -/
 private def valueHtml {α : Type} [Storage α] [ToString α] :
-    Op.Value α → ProofWidgets.Html
+    ErasedValue α → ProofWidgets.Html
   | ⟨⟨.value, s⟩, x⟩ =>
-      packedTensorHtml (α := α) ⟨s, x⟩ (maxRows := 10) (maxCols := 12) (maxElems := 64)
+      someTensorHtml (α := α) ⟨s, x⟩ (maxRows := 10) (maxCols := 12) (maxElems := 64)
   | ⟨⟨.frozen, s⟩, x⟩ =>
-      packedTensorHtml (α := α) ⟨s, x⟩ (maxRows := 10) (maxCols := 12) (maxElems := 64)
+      someTensorHtml (α := α) ⟨s, x⟩ (maxRows := 10) (maxCols := 12) (maxElems := 64)
   | ⟨⟨.detached, s⟩, x⟩ =>
-      packedTensorHtml (α := α) ⟨s, x⟩ (maxRows := 10) (maxCols := 12) (maxElems := 64)
+      someTensorHtml (α := α) ⟨s, x⟩ (maxRows := 10) (maxCols := 12) (maxElems := 64)
   | ⟨p, _⟩ => pill s!"value at {p.pretty}"
 
 /-- The expandable row of node `i`: its operation, references and output ports, a status badge
 (`ok`, `port mismatch` or `not executed`) and the outputs it produced. -/
 private def nodeRowHtml {α : Type} [Storage α] [ToString α]
-    (g : Graph) (i : Nat) (outs? : Option (List (Op.Value α))) : ProofWidgets.Html :=
+    (g : Graph) (i : Nat) (outs? : Option (List (ErasedValue α))) : ProofWidgets.Html :=
   let n? := g.nodes[i]?
   let op := match n? with | none => "<missing>" | some n => n.tag
   let inputs := match n? with
@@ -108,11 +108,11 @@ private def nodeRowHtml {α : Type} [Storage α] [ToString α]
 `Graph.check` badge, the evaluation status and one expandable row per node. -/
 def irExecTraceHtml
     {α : Type} [Storage α] [Context α] [Op.Capabilities α] [ToString α]
-    (g : Graph) (payload : Payload α) (inputs : List (Op.Value α)) :
+    (g : Graph) (payload : Payload α) (inputs : List (ErasedValue α)) :
     ProofWidgets.Html :=
   let checked := g.check
   let tr := execTrace (α := α) g payload inputs
-  let outs : Array (Option (List (Op.Value α))) :=
+  let outs : Array (Option (List (ErasedValue α))) :=
     (Array.range g.nodes.size).map (fun i => tr.outs[i]?)
   let inputPorts := "[" ++ ", ".intercalate (inputs.map fun v => v.1.pretty) ++ "]"
   ;

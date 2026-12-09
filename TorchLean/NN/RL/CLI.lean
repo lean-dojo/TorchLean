@@ -34,15 +34,15 @@ namespace CLI
 /-- Shared training, evaluation, and logging options for RL commands. -/
 structure Options where
   /-- Number of training updates, set by `--updates`. -/
-  updateCount : Nat
+  updates : Nat
   /-- Number of updates between policy evaluations, set by `--eval-every`. -/
-  evaluationInterval : Nat
+  evaluationEvery : Nat
   /-- Number of episodes in each evaluation, set by `--eval-episodes`. -/
   evaluationEpisodes : Nat
   /-- Step limit for each evaluation episode, set by `--eval-max-steps`. -/
   maximumEvaluationSteps : Nat
   /-- Destination of the training log, set by `--log`. -/
-  logDestination : Training.LogDestination
+  logDestination : Trainer.LogDestination
 deriving Repr
 
 namespace Options
@@ -61,15 +61,15 @@ def usage (exeName : String) (artifactOptions : Array String := #[]) : String :=
   ] ++ artifactOptions ++ #[
     "",
     "Runtime:",
-    s!"  --device auto|{Backend.Device.help}",
-    "  --arithmetic native",
+    s!"  --device auto|{Backend.Device.choices}",
+    "  --arithmetic native --precision binary64",
     "  --seed N --show-backend"
   ]).toList
 
 /--
 Parse the shared RL options out of `arguments` and return them with the arguments left over.
 
-A count flag that is absent takes the matching default argument, such as `defaultUpdateCount`.
+A count flag that is absent takes the matching default argument, such as `defaultUpdates`.
 Zero is rejected for every count, because a run that does nothing usually comes from a mistake on
 the command line. `--log` with `false`, `off`, `none`, `no` or `disabled`, in any letter case,
 selects `LogDestination.disabled`, another value names the JSON log file, and without the flag the
@@ -77,15 +77,15 @@ log goes to `defaultLogPath`.
 -/
 def parse (exeName : String) (arguments : List String)
     (defaultLogPath : System.FilePath)
-    (defaultUpdateCount defaultEvaluationInterval defaultEvaluationEpisodes
+    (defaultUpdates defaultEvaluationEvery defaultEvaluationEpisodes
       defaultMaximumEvaluationSteps : Nat) :
     Except String (Options × List String) := do
   let (logRaw?, arguments) ← TorchLean.CLI.takeFlagValue? arguments "log"
-  let (updateCount, arguments) ←
-    TorchLean.CLI.takePositiveNatFlag arguments exeName "updates" (default := defaultUpdateCount)
-  let (evaluationInterval, arguments) ←
+  let (updates, arguments) ←
+    TorchLean.CLI.takePositiveNatFlag arguments exeName "updates" (default := defaultUpdates)
+  let (evaluationEvery, arguments) ←
     TorchLean.CLI.takePositiveNatFlag
-      arguments exeName "eval-every" (default := defaultEvaluationInterval)
+      arguments exeName "eval-every" (default := defaultEvaluationEvery)
   let (evaluationEpisodes, arguments) ←
     TorchLean.CLI.takePositiveNatFlag
       arguments exeName "eval-episodes" (default := defaultEvaluationEpisodes)
@@ -94,10 +94,10 @@ def parse (exeName : String) (arguments : List String)
       arguments exeName "eval-max-steps" (default := defaultMaximumEvaluationSteps)
 
   let logDestination :=
-    Training.LogDestination.resolve (.jsonFile defaultLogPath) logRaw?
+    Trainer.LogDestination.resolve (.jsonFile defaultLogPath) logRaw?
   pure
-    ({ updateCount
-       evaluationInterval
+    ({ updates
+       evaluationEvery
        evaluationEpisodes
        maximumEvaluationSteps
        logDestination },

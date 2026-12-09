@@ -10,14 +10,21 @@ Run commands from the repository root, and pass `--help` to any command-line too
 | `checks/repo_lint.py` | Check source hygiene, public interfaces, and documentation references. |
 | `checks/dependency_audit.py` | Inspect imports and check library dependency boundaries. |
 | `checks/libtorch_abi.py` | Check the ATen operator schemas and torch C functions the LibTorch bridge calls against `docs/TRUST_BOUNDARIES.md`, and regenerate `csrc/libtorch/schemas.h`. `lake.sh lint` runs the source checks, and `libtorch_build.py` checks the LibTorch SDK and the built library. |
-| `checks/Library.lean` | Check that every theorem of the libraries depends on at most `propext`, `Classical.choice` and `Quot.sound`, that the operators have their `#roundoff_coverage` registrations, equation lemmas and routes, and that the outcomes of their analyses match `checks/roundoff_baseline.jsonl`. `lake.sh lint` runs it. A worse outcome fails, and so does a new or better one until `TORCHLEAN_ROUNDOFF_BASELINE=update scripts/lake.sh env lean scripts/checks/Library.lean` rewrites the file. That command refuses while there are regressions, which `TORCHLEAN_ROUNDOFF_BASELINE=accept` writes too. |
+| `checks/Library.lean` | Run the environment linters of Batteries and Mathlib (`#lint`) on `TorchLean/`, check that every theorem of the libraries depends on at most `propext`, `Classical.choice` and `Quot.sound` and that the operators have their `#roundoff_coverage` registrations, equation lemmas and routes. `lake.sh lint` runs it. |
+| `checks/TorchLeanLint.lean` | The driver of `lake.sh lint`: it runs `checks/repo_lint.py`, `checks/dependency_audit.py`, `checks/libtorch_abi.py` and `checks/Library.lean` in that order and stops at the first that fails. |
 | `checks/cuda.sh` | Run GPU `parity` (binary32 vs ATen/C ABI) or `sanitize` (Compute Sanitizer). |
+| `checks/classical_reference.py` | Print the NumPy, scikit-learn and PyTorch values that the classical-model tests under `TorchLeanTest/Models` embed. |
+| `checks/t5_reference.py` | Print the T5 reference values of `TorchLeanTest/Models/T5.lean` from `transformers`. |
+| `checks/test_python_boundary.py` | Test the Python package: its report checker and op tables with stand-in transports, a few live captures when PyTorch or JAX and the built `verify` are available, and the import of the recorded StableHLO modules when JAX and `verify` are available. `lake test` runs it. |
+| `checks/frontends.py` | Name the PyTorch and JAX releases that the live interop checks need and check the installed ones against them in PEP 440 order. `checks/test_python_boundary.py` and `TorchLeanTest/Interop/IRPyTorch.lean` read it. |
+| `checks/stablehlo/` | Small StableHLO modules recorded from JAX 0.12.1, TensorFlow 2.22.0 and PyTorch 2.8.0 with torch_xla 2.8.0, with their arguments and the producer's outputs (`records.json`). `checks/test_python_boundary.py` imports each, runs it in Lean and compares its outputs bit for bit. |
 | `lean_allocator.py`, `checks/allocator.py` | Build the private Linux allocator and check its memory-release behavior. |
 | `docs/build_site.sh` | Build the API reference, Lean guide, import graph, and Jekyll website. |
-| `bench/` | Measure runtime and elaboration times, or compare them between two checkouts. |
+| `amd/` | Run the GPU checks of a ROCm build on an AMD node. |
+| `bench/` | Measure runtime and elaboration times, compare them between two checkouts, or measure the profiler's overhead on a training step against `torch.profiler` (`profiler_torch.py`, `profiler_compare.py`). |
 | `datasets/` | Download example data and convert tensor files. |
-| `rl/gymnasium_server.py` | Serve Gymnasium environments or export a seeded rollout with `--out`. |
-| `verification/` | Produce artifacts consumed by Lean checkers. |
+| `rl/gymnasium_server.py` | Run a Gymnasium environment for a Lean process over standard input and output, or export a seeded rollout with `--out`. |
+| `verification/` | Produce the artifacts that the Lean checkers read. |
 | `generate_unicode_table.py` | Regenerate the lexer table with pinned CPython/Unicode versions. |
 
 ```bash
@@ -40,25 +47,25 @@ behavior only.
 Install the pinned Python dependencies for CPU interoperability checks:
 
 ```bash
-python3 -m pip install -r scripts/checks/requirements-interop.txt
-python3 -c 'import torch, numpy, onnx; print(torch.__version__, numpy.__version__, onnx.__version__)'
+python3 -m pip install -e python -r scripts/checks/requirements-interop.txt torch==2.13.0 \
+  jax==0.12.1 'gymnasium>=1.0'
+python3 -c 'import numpy, onnx; print(numpy.__version__, onnx.__version__)'
 scripts/lake.sh -Kcuda=false build TorchLean.Tensor TorchLean.CUDA TorchLean.NN TorchLean.Verify \
   TorchLeanExamples TorchLeanTest verify
 TORCHLEAN_REQUIRE_INTEROP=1 scripts/lake.sh -Kcuda=false test
 scripts/lake.sh -Kcuda=false lint
 ```
 
-That requirements file pins CPU PyTorch 2.11.0 for the interoperability checks. The live operator
-captures that `scripts/checks/test_ir_capture.py` runs (including operator-family and control-flow
-cases in the sibling `ir_capture_*.py` modules, with helpers in `ir_capture_support.py`) and the
-differential fuzzer
-`scripts/checks/test_frontend_fuzz.py` (seeded random programs through torch.export, FX, Dynamo and
-eager JAX, every value compared with the framework's, `TORCHLEAN_FUZZ_COUNT` programs per framework
-from the seed `TORCHLEAN_FUZZ_SEED`) also need the `verify` executable built above. `lake test` runs
-both. Their JAX cases run only where JAX is installed, and `TORCHLEAN_REQUIRE_JAX=1` turns a missing
-JAX into an error. The requirements file does not select the LibTorch backend SDK. Install the
-requirements in a separate Python environment: in a GPU SDK environment they can replace its
-CUDA PyTorch package.
+`-e python` installs the Python package with PyYAML, which its PyTorch pullback reads. That
+requirements file pins NumPy and ONNX for the ONNX bridge check. The PyTorch and JAX cases of
+`checks/test_python_boundary.py` need the releases that the command pins or later ones
+(`checks/frontends.py`), and its live captures the built `verify`. `lake test` also runs PyTorch on
+the modules that `PyTorch.emit` writes (`TorchLeanTest/Interop/IRPyTorch.lean`), with the same
+release rule, and otherwise reads recorded captures. Without `TORCHLEAN_REQUIRE_INTEROP=1` a test
+whose package is missing or older than that skips itself, and so does a case without `verify`. With
+it they fail, while the other cases run. The CartPole test needs `gymnasium`. CI runs `build`,
+`test` and `lint` on this profile without those packages, so the tests that need them skip
+themselves there.
 
 On Linux, the build links a private allocator object and leaves the installed Lean runtime
 unmodified. It downloads the pinned mimalloc source archive once and checks its SHA-256 digest.
@@ -90,12 +97,12 @@ is no fused attention selector.
 
 The SDK root is `-Klibtorch_home=PATH` if given, then `TORCHLEAN_LIBTORCH_HOME`, then `libtorch/`
 under the package root, and relative paths resolve against the package. The build requires Linux,
-Python 3, CMake 3.22 or newer, Make, the pinned Lean headers and a C++20 compiler compatible with
-the SDK, whose CMake package supplies the ABI flags, any stricter C++ standard requirement, the
-libraries and the runtime library paths. The build includes a compiler/ABI/link check and checks
-the operators and torch functions the built library uses against `docs/TRUST_BOUNDARIES.md`.
-Numerical compatibility still requires the GPU regressions, so rerun them after a change of the
-SDK or of the torch runtime.
+Python 3.12 or newer, CMake 3.22 or newer, Make, the pinned Lean headers and a C++20 compiler
+compatible with the SDK, whose CMake package supplies the ABI flags, any stricter C++ standard
+requirement, the libraries and the runtime library paths. The build includes a compiler/ABI/link
+check and checks the operators and torch functions the built library uses against
+`docs/TRUST_BOUNDARIES.md`. Numerical compatibility still requires the GPU regressions, so rerun
+them after a change of the SDK or of the torch runtime.
 
 ```bash
 export TORCHLEAN_LIBTORCH_HOME=/path/to/torch
@@ -105,11 +112,12 @@ TORCHLEAN_REQUIRE_CUDA=1 scripts/lake.sh -Kcuda=true test
 scripts/lake.sh -Kcuda=true lint
 ```
 
-`TORCHLEAN_REQUIRE_CUDA=1` makes the test suite fail on a build without LibTorch or a host with no
-CUDA device, and the sanitizer wrapper sets it. GPU execution needs a supported visible device, and
-SDK configuration may probe the visible devices too. TorchLean builds one shared C++ adapter and
-needs no `nvcc` itself, though the SDK's CMake package may require a matching CUDA development
-toolkit and run its compiler during discovery.
+`TORCHLEAN_REQUIRE_CUDA=1` makes the test suite and `tree_tests`, with any selector, fail on a build
+without LibTorch, and the sanitizer wrapper sets it; a CUDA build fails on a host with no usable
+CUDA device either way. GPU execution needs a supported visible device, and SDK configuration may
+probe the visible devices too. TorchLean builds one shared C++ adapter and needs no `nvcc` itself,
+though the SDK's CMake package may require a matching CUDA development toolkit and run its compiler
+during discovery.
 
 Build controls:
 
@@ -131,33 +139,51 @@ TorchLean sets no architecture override, and the SDK's architecture controls lea
 architectures and arithmetic of its packaged GPU kernels unchanged. Repeat the SDK and toolkit
 settings on every later `build`, `exe` and `env` invocation.
 
-The wrapper keeps separate `cpu` and `cuda-libtorch` build directories for each checkout and
-toolchain under `${XDG_CACHE_HOME:-$HOME/.cache}/torchlean/build`, selects one through the
-`.lake/build` symlink, and holds a checkout lock. `TORCHLEAN_BUILD_ROOT` sets another location,
-and `TORCHLEAN_BUILD_PROFILE` supplies a custom profile name. Use distinct custom names for
-different backends. `--torchlean-build-dir` prints the selected path without building.
-The wrapper does not delete a real `.lake/build` directory: move it aside once before using the
-wrapper.
+`-Krocm=true`, in place of `-Kcuda=true`, builds the same backend for a ROCm torch on AMD GPUs: the
+bridge's own device calls go to the HIP runtime and generated kernels compile with hipRTC
+(`csrc/libtorch/gpu.h`, `csrc/libtorch/compiler.h`), with the options of NVRTC's. A ROCm wheel's
+CMake package needs a ROCm installation, `ROCM_PATH` (default `/opt/rocm`), for its HIP packages and
+headers, and `PYTORCH_ROCM_ARCH`, for example `gfx950`. The bridge links the HIP runtime and hipRTC
+that the wheel bundles, so torch and the bridge share one HIP runtime. `TORCHLEAN_REQUIRE_CUDA` and
+the `cuda` device names keep their meaning, since a ROCm torch names its devices `cuda`. A ROCm
+build needs CMake 3.25 or newer: the hipBLASLt configuration that the wheel's CMake package reads
+uses `block()`. [`scripts/amd/README.md`](amd/README.md) shows how `lease.sh` runs the GPU checks
+on an AMD Instinct MI355X node.
+
+The wrapper keeps separate `cpu`, `cuda-libtorch` and `rocm-libtorch` build directories for each
+checkout and toolchain under `${XDG_CACHE_HOME:-$HOME/.cache}/torchlean/build`, selects one through
+the `.lake/build` symlink, and holds a checkout lock and the build directory's lock
+(`<directory>.lock` beside it). It names a checkout by its physical path, so every spelling of the
+path through symlinks selects the same directory and locks. The guide (`home_page/blueprint`) and
+the Python bindings build the parent package in its `cpu` directory through the parent's
+`.lake/build-cpu` link and share its `.lake/packages`, so they hold the parent's checkout lock and
+that directory's lock too, and wait for the parent's builds. Run `lake update` while no other build
+runs. `TORCHLEAN_BUILD_ROOT` sets another location, and `TORCHLEAN_BUILD_PROFILE` supplies a custom
+profile name. Use distinct custom names for different backends. `--torchlean-build-dir` prints the
+selected path without building. The wrapper does not delete a real `.lake/build` directory: move it
+aside once before using the wrapper.
 
 For an early C++ build before the full Lean build, run the helper directly:
 
 ```bash
 export TORCHLEAN_LEAN_PREFIX="$(lean --print-prefix)"
 torchlean_build_dir="$(scripts/lake.sh -Kcuda=true --torchlean-build-dir)"
-python3 scripts/libtorch_build.py --package-dir "$PWD" \
+python3 -I scripts/libtorch_build.py --package-dir "$PWD" \
   --build-dir "$torchlean_build_dir" \
   --lean-include "$TORCHLEAN_LEAN_PREFIX/include"
 export TORCHLEAN_BACKEND_LIBRARY="$torchlean_build_dir/libtorch/libtorchlean_libtorch.so"
 ```
 
-The helper builds the backend's sources in `csrc/libtorch` (`torchlean.cpp`, `conv_pool.cpp`,
-`tree.cpp`, `kernels.cpp` and `unstable.cpp`) with `TORCHLEAN_LIBTORCH` defined, runs
-`scripts/checks/libtorch_abi.py` on the library, prints a cache fingerprint on stdout and sends
-CMake's output to stderr. `libtorch/build.json` tracks the SDK's headers,
-version and ABI, the compiler identity, flags, sources and discovered build dependencies, with
-SDK libraries tracked by file metadata and the backend output by hash. Any changed input
-triggers a clean private CMake build, and `libtorch/cmake/sdk.txt` records the discovered SDK
-and compiler settings. The link-check executable is built in the same CMake project as the
+The helper builds the backend's sources in `csrc/libtorch` (`CMakeLists.txt` lists them) with
+`TORCHLEAN_LIBTORCH` defined, runs `scripts/checks/libtorch_abi.py` on the library, prints a cache
+fingerprint on stdout and sends CMake's output to stderr. `libtorch/build.json` tracks the SDK's
+headers, version and ABI, the compiler identity, flags, sources and discovered build dependencies,
+with SDK libraries tracked by file metadata and the backend output by hash. `PATH` is an input,
+since CMake selects tools and SDK packages through it. Any changed input triggers a clean private
+CMake build, and `libtorch/cmake/sdk.txt` records the discovered SDK and compiler
+settings. The build links `libtorch/cmake/output/libtorchlean_libtorch.so`, which then replaces
+`libtorch/libtorchlean_libtorch.so`, so a process that loads the backend during a rebuild gets the
+previous one. The link-check executable is built in the same CMake project as the
 backend, so the SDK's alias targets remain available. It is never executed.
 
 Lake links the executables with one shared backend, which finds the SDK's libraries through the
@@ -188,8 +214,10 @@ scripts/checks/cuda.sh sanitize --libtorch-home "$TORCHLEAN_LIBTORCH_HOME" --all
 The C++ regression runs separately from `lake test`, in a temporary build directory so that
 generating the CPU Lean reference can switch profiles. Keep manual CMake test builds outside the
 `.lake/build` symlink and pass an absolute backend path.
-See [the harness README](../csrc/libtorch/tests/elementwise/README.md) for coverage and direct CMake
-commands, or use `cuda.sh parity --help` and `cuda.sh sanitize --help` for options.
+See [the harness README](../csrc/libtorch/tests/elementwise/README.md) for its coverage, or use
+`cuda.sh parity --help` and `cuda.sh sanitize --help` for options. The
+[downstream replay check](../csrc/libtorch/tests/downstream/README.md), which marks another
+library's exports replayable, is built with CMake directly, as its README shows.
 These checks cover the paths a run executes. They do not cover every input or every native memory
 operation.
 
@@ -197,17 +225,24 @@ operation.
 
 Build the full site with `scripts/docs/build_site.sh`. It builds the library, API reference, guide,
 dependency graph and Jekyll pages, then checks local links. Named steps run parts of it: `lean`,
-`api`, `guide`, `graphs`, `bundle`, `timings`, `website` and `links`, for example
-`scripts/docs/build_site.sh guide website`. With `JEKYLL_ENV=production` it builds and checks the
-site for the published base URL `/TorchLean` instead of a local preview. The API post-processor
-removes local dependency pages and points their links upstream, and a second run with
-`--importgraph PAGE` styles the import viewer. The guide post-processor polishes the generated
-HTML and checks the KaTeX runtime, section anchors and page layout.
+`api`, `guide`, `graphs`, `bundle`, `timings`, `website` and `links`. `api` and `guide` build what
+they need, so `scripts/docs/build_site.sh guide` rebuilds the guide on a fresh checkout. `graphs`
+reads the modules that `lean` builds, so it needs `lean` first:
+`scripts/docs/build_site.sh lean graphs`. `website` assembles the output of `api`, `guide` and
+`graphs` with the gems that `bundle` installs, and names the step to run for an input it lacks.
+`links` checks the site that `website` assembled. After a full build,
+`scripts/docs/build_site.sh guide website links` refreshes the guide and checks the site again. With
+`JEKYLL_ENV=production` it builds and checks the site for the published base URL `/TorchLean`
+instead of a local preview. The API post-processor removes local dependency pages and points their
+links upstream, and a second run with `--importgraph PAGE` styles the import viewer. The guide
+post-processor polishes the generated HTML and checks the KaTeX runtime, section anchors and page
+layout.
 
-Every push to `main` builds the Jekyll pages, refreshes the timing data and checks links before
-deployment. CI reuses the last generated API reference, guide and import graphs from the cache,
-or from the published site's archive if the cache has expired. Regular pushes do not install
-Lean or run Lake.
+On every push to `main` the documentation workflow (`.github/workflows/blueprint.yml`) builds the
+Jekyll pages, refreshes the timing data and checks links before deployment. It reuses the last
+generated API reference, guide and import graphs from the cache, or from the published site's
+archive if the cache has expired. On regular pushes it does not install Lean or run Lake; the
+library checks run in `.github/workflows/ci.yml`.
 
 After changing the API or guide, open **Actions → Publish documentation → Run workflow** and
 select **Rebuild Lean documentation**. That run regenerates the API reference, checks the guide,
@@ -234,9 +269,8 @@ saves a run's results there, and the `timings` step renders the section from the
 | Guide and formalization map | `home_page/blueprint/TorchLeanBlueprint/{Guide,FormalizationMap}/` |
 | API reference | `TorchLean/**/*.lean` and `TorchLeanExamples/**/*.lean` module and declaration docstrings |
 | Graphs and import explorer | `home_page/graphs/index.md`, `checks/dependency_audit.py` |
-| Companion projects | `home_page/tools/index.md` (link to each project's own documentation) |
 | Performance and updates | `home_page/performance/index.md`, `home_page/updates/index.md` |
-| CUDA and trust boundaries | `home_page/cuda/index.md`, `docs/TRUST_BOUNDARIES.md` |
+| GPUs and trust boundaries | `home_page/cuda/index.md`, `docs/TRUST_BOUNDARIES.md` |
 
 Edit the sources. The HTML under `home_page/docs`, `home_page/importgraph` and `home_page/_site` is
 generated. Jekyll excludes the guide package, and the full builder copies the guide's
@@ -277,6 +311,7 @@ IBP certificate producers import. The other producers live beside their examples
 `TorchLeanExamples/Verification/`.
 
 Example dataset downloads need Python 3.12 or newer and NumPy, and WikiText also needs PyArrow.
-The basic build wrapper needs only Bash and Python 3, and a CPU installation downloads no datasets.
+The basic build wrapper needs only Bash and Python 3.12 or newer, and a CPU installation downloads
+no datasets.
 
 Keep downloaded data and generated artifacts under `data/`, `_out/`, or a temporary directory.

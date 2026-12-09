@@ -13,14 +13,16 @@ public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
 `#roundoff_coverage` runs `roundoff` on `argmax`, `argmin`, `cumsum`, `cumprod`, `cummax`, `cummin`,
 `sort` and `topk` and their vector-Jacobian products, at a coordinate of each result. The registered
 operators are recorded with the operator table's coverage. `dim`, `k`, the direction and the shapes
-are variables, so each theorem holds at every axis and rank. An index tensor is read through the
-cast of its entry into the scalar. Each route is analyzed for the configured scalar of an arbitrary
-format, for native `Float32` and for the rounded reals `FP32`.
+are variables, so each theorem holds at every axis and rank. An index is read exactly: its theorem
+equates it with the index computed from the real values of finite inputs, and an index chosen by
+comparing native `Float32` values, which no rule reads in the reals, is unsupported. Each route is
+analyzed for the configured scalar of an arbitrary format, for native `Float32` and for the rounded
+reals `Rounded .binary32`.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Ordering
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
@@ -32,4 +34,4 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
     Tensor.cumsumBackward, Tensor.cumprodBackward, Tensor.cumprodJVP, Tensor.cummaxBackward,
     Tensor.cumminBackward, Tensor.sortBackward, Tensor.topkBackward
 
-end TorchLean.Coverage.Ordering
+end TorchLean

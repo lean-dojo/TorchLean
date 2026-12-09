@@ -55,9 +55,10 @@ Public API used here:
 
 @[expose] public section
 
-namespace TorchLean.Examples.NPY
+namespace TorchLeanExamples.Data.Loaders.NPY
+open TorchLean
 
-open Data Trainer.Objective
+open Data
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
 def exeName : String := "data_npy"
@@ -97,33 +98,33 @@ def usage : String :=
     , "  --batch N"
     , "  --steps N"
     , "  --arithmetic native|ieee"
-    , s!"  --device auto|{Backend.Device.help}"
+    , s!"  --device auto|{Backend.Device.choices}"
     , "  --show-backend                    print backend capsules as they are selected"
     ]
 
 /-- Entry point: load the NumPy arrays, then train the same MLP the CSV tutorial trains. -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
 
   let (dataDir, args) ← CLI.orThrow exeName <| CLI.takePathFlag args "data-dir"
-    (default := Examples.SampleData.defaultDataDir)
+    (default := Data.SamplePaths.defaultDataDir)
   let (seed, args) ← CLI.orThrow exeName <| CLI.takeSeed args (default := 0)
   let (steps, args) ← CLI.orThrow exeName <| CLI.takeNatFlag args "steps" (default := 20)
   let (batchSize, args) ←
     CLI.orThrow exeName <| CLI.takePositiveNatFlag args exeName "batch" (default := 5)
   let (xPath, args) ← CLI.orThrow exeName <| CLI.takePathFlag args "x"
-    (default := Examples.SampleData.regressionX dataDir)
+    (default := Data.SamplePaths.regressionX dataDir)
   let (yPath, args) ← CLI.orThrow exeName <| CLI.takePathFlag args "y"
-    (default := Examples.SampleData.regressionY dataDir)
+    (default := Data.SamplePaths.regressionY dataDir)
 
-  let network := CSV.model (batchSize := batchSize)
+  let network := CSV.mlp (batchSize := batchSize)
   let run ← Trainer.RunConfig.parseCommandLine exeName args
     { optimizer := optim.adam { lr := 0.05 } }
   let trainer := Trainer.create network <|
-    { run with objective := mse, seed }
+    { run with objective := .mse, seed }
 
   IO.println "== NPY loader training tutorial =="
   trainer.printSummary
@@ -152,4 +153,4 @@ def main (args : List String) : IO Unit := do
     Tensor.full [batchSize, CSV.inputWidth] 0.25
   trained.printPrediction "predict(batch=heldout)" heldout
 
-end TorchLean.Examples.NPY
+end TorchLeanExamples.Data.Loaders.NPY

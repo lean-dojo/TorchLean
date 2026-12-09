@@ -12,28 +12,26 @@ public import TorchLean.Tensor.SomeTensor
 /-!
 # CPU tape values
 
-The CPU tape is `Tape (TorchLean.SomeTensor α)`: the one tape of
-`TorchLean.NN.Tape`, storing shape-erased CPU tensors. Those values get
-their `GradValue` and `GradZero` instances here, together with the typed reads of node values and
-upstream gradients.
+The CPU tape is `Tape (TorchLean.SomeTensor α)`: the one tape of `TorchLean.NN.Tape`, storing
+shape-erased CPU tensors. Those values get their `GradValue` and `GradZero` instances here, together
+with the typed reads of node values and upstream gradients.
 
 Design goals:
 - Works for arbitrary `Tensor α s` shapes using `TorchLean.SomeTensor` values.
 - Supports DAGs (shared subexpressions): gradients are accumulated by summation.
 - Preserves typed tensors at operator boundaries and reports dynamic shape mismatches as errors.
 
-Analytic correctness theorems for supported operations live in modules such as
-`TorchLean.NN.AdjointOp`, `TorchLean.NN.FDeriv` and those under `TorchLean/NN/Tape/Lowering/`, and
-runtime checks cover the integration between those operations and the tape. The eager session of
-`TorchLean.NN.Session` and the modules under `TorchLean/NN/Session/` hold the imperative frontend
-over this engine.
+Analytic correctness theorems for supported operations, stated over `ℝ`, live in modules such as
+`TorchLean.NN.FDeriv` and those under `TorchLean/NN/Op/Pointwise/` and
+`TorchLean/NN/Tape/Lowering/`. `TorchLean.NN.Tape.Apply.Correctness` proves what the CPU tape
+records for each registered operator, at any scalar, and runtime checks cover the rest of the
+integration between those operations and the tape. The eager session of `TorchLean.NN.Session` and
+the modules under `TorchLean/NN/Session/` hold the imperative frontend over this engine.
 
 References (PyTorch / background reading):
 - PyTorch docs: `torch.autograd` and "Autograd mechanics":
-  https://pytorch.org/docs/stable/autograd.html
-  https://pytorch.org/docs/stable/notes/autograd.html
-- "micrograd" (small autograd engine, useful for intuition):
-  https://github.com/karpathy/micrograd
+  https://pytorch.org/docs/stable/autograd.html https://pytorch.org/docs/stable/notes/autograd.html
+- "micrograd" (small autograd engine, useful for intuition): https://github.com/karpathy/micrograd
 -/
 
 @[expose] public section
@@ -61,8 +59,7 @@ def add {α : Type} [Storage α] [Add α]
 
 end SomeTensor
 
-/-- CPU gradients are shape-erased tensors whose ownership needs no bookkeeping, so `check` and
-`drop` keep their defaults. -/
+/-- CPU gradients are shape-erased tensors, with no device checks, so `check` keeps its default. -/
 instance {α : Type} [Storage α] [Add α] : GradValue (SomeTensor α) where
   shape v := v.shape
   retag g _ h := SomeTensor.ofTensor (g.cast h)
@@ -88,10 +85,6 @@ instance {α : Type} [Storage α] [Zero α] : GradZero (SomeTensor α) where
 /-- CPU gradients are summed with `SomeTensor.add`. -/
 @[simp] theorem GradValue.add_someTensor {α : Type} [Storage α] [Add α]
     (a b : SomeTensor α) : GradValue.add a b = SomeTensor.add a b := rfl
-
-/-- Retiring a CPU gradient continues with `rest` unchanged. -/
-@[simp] theorem GradValue.drop_someTensor {α β : Type} [Storage α] [Add α]
-    (g : SomeTensor α) (rest : β) : GradValue.drop g rest = rest := rfl
 
 /-- The CPU zero gradient of `v` is the zero tensor of its shape. -/
 @[simp] theorem GradZero.zerosLike_someTensor {α : Type} [Storage α] [Zero α]

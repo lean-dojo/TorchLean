@@ -36,13 +36,13 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 
 /-- The stable log-softmax of a vector of any length `n`, at `i : Fin n`: the match on the length
 is read at `n - 1 + 1`. -/
-roundoff mixed theorem length_log_softmax_error :=
+roundoff mixed theorem LogSoftmax.vec_mixedError :=
   fun [Storage Value] {n : Nat} (t : Tensor Value [n]) (_hformat : format.isIEEE = true)
     (_hfinite : ∀ i, ExecFloat.Binary.isFinite (t.getScalar i) = true) (i : Fin n) =>
     ExecFloat.Binary.toReal ((LogSoftmax.vec t).getScalar i)
 
 /-- The log-softmax VJP of vectors of any length `n`, at `i : Fin n`. -/
-roundoff mixed theorem length_log_softmax_backward_error :=
+roundoff mixed theorem LogSoftmax.vecBackward_mixedError :=
   fun [Storage Value] {n : Nat} (y v : Tensor Value [n]) (_hformat : format.isIEEE = true)
     (_hy : ∀ i, ExecFloat.Binary.isFinite (y.getScalar i) = true)
     (_hv : ∀ i, ExecFloat.Binary.isFinite (v.getScalar i) = true) (i : Fin n) =>
@@ -50,35 +50,35 @@ roundoff mixed theorem length_log_softmax_backward_error :=
 
 /-- The last-axis log-softmax of a tensor of any shape, at any coordinate: zero on a scalar and
 the log-softmax of the row through the coordinate otherwise. -/
-roundoff mixed theorem last_axis_log_softmax_error :=
+roundoff mixed theorem LogSoftmax.innermost_mixedError :=
   fun [Storage Value] {s : Shape} (x : Tensor Value s) (_hformat : format.isIEEE = true)
     (_hfinite : ∀ c, ExecFloat.Binary.isFinite (x c) = true) (p : s.Coord) =>
-    ExecFloat.Binary.toReal (LogSoftmax.innermost x p)
+    ExecFloat.Binary.toReal ((LogSoftmax.innermost x) p)
 
 section
 
-attribute [local roundoff_rule] softmax_error log_softmax_error
-  log_softmax_backward_error
+attribute [local roundoff_rule] Softmax.vec_mixedError LogSoftmax.vec_succ_mixedError
+  LogSoftmax.vecBackward_succ_mixedError
 
-/-- Softmax along `axis` of a tensor of any shape: `softmax_error` at the fiber
+/-- Softmax along `axis` of a tensor of any shape: `Softmax.vec_mixedError` at the fiber
 through the coordinate. -/
-roundoff mixed theorem axis_softmax_error :=
+roundoff mixed theorem softmax_mixedError :=
   fun [Storage Value] {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s] (x : Tensor Value s)
     (_hformat : format.isIEEE = true) (_hfinite : ∀ c, ExecFloat.Binary.isFinite (x c) = true)
     (c : s.Coord) =>
     ExecFloat.Binary.toReal ((Tensor.softmax x ⟨axis, Shape.AxisInBounds.proof⟩) c)
 
-/-- Log-softmax along `axis` of a tensor of any shape: `log_softmax_error` at the
+/-- Log-softmax along `axis` of a tensor of any shape: `vec_succ_mixedError` at the
 fiber through the coordinate. -/
-roundoff mixed theorem axis_log_softmax_error :=
+roundoff mixed theorem logSoftmax_mixedError :=
   fun [Storage Value] {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s] (x : Tensor Value s)
     (_hformat : format.isIEEE = true) (_hfinite : ∀ c, ExecFloat.Binary.isFinite (x c) = true)
     (c : s.Coord) =>
-    ExecFloat.Binary.toReal (Tensor.logSoftmax x ⟨axis, Shape.AxisInBounds.proof⟩ c)
+    ExecFloat.Binary.toReal ((Tensor.logSoftmax x ⟨axis, Shape.AxisInBounds.proof⟩) c)
 
 /-- The log-softmax VJP along `axis` of tensors of any shape:
-`log_softmax_backward_error` at the fibers through the coordinate. -/
-roundoff mixed theorem axis_log_softmax_backward_error :=
+`vecBackward_succ_mixedError` at the fibers through the coordinate. -/
+roundoff mixed theorem logSoftmaxBackward_mixedError :=
   fun [Storage Value] {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s] (y v : Tensor Value s)
     (_hformat : format.isIEEE = true) (_hy : ∀ c, ExecFloat.Binary.isFinite (y c) = true)
     (_hv : ∀ c, ExecFloat.Binary.isFinite (v c) = true) (c : s.Coord) =>

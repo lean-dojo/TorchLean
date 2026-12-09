@@ -15,7 +15,7 @@ public import TorchLean.NN.Data.Dataset
 /-!
 # CSV loader tutorial
 
-The tutorial mirrors the "data first" workflow people expect from PyTorch:
+The tutorial follows the usual PyTorch data workflow:
 
 1. Load a dataset from disk (CSV).
 2. Turn it into a fixed-size batched dataset.
@@ -53,9 +53,10 @@ Public API used here:
 
 @[expose] public section
 
-namespace TorchLean.Examples.CSV
+namespace TorchLeanExamples.Data.Loaders.CSV
+open TorchLean
 
-open Data Trainer.Objective
+open Data
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
 def exeName : String := "data_csv"
@@ -73,7 +74,7 @@ def hiddenWidth : Nat := 8
 def outputWidth : Nat := 1
 
 /-- A small 2-layer batched MLP `2 -> 8 -> 1`. -/
-def model {batchSize : Nat} :
+def mlp {batchSize : Nat} :
     nn.Builder (nn.Sequential [batchSize, inputWidth] [batchSize, outputWidth]) :=
   nn.mlp inputWidth outputWidth { hiddenWidths := [hiddenWidth] } [batchSize]
 
@@ -92,31 +93,31 @@ def usage : String :=
     , "  --batch N"
     , "  --steps N"
     , "  --arithmetic native|ieee"
-    , s!"  --device auto|{Backend.Device.help}"
+    , s!"  --device auto|{Backend.Device.choices}"
     , "  --show-backend                    print backend capsules as they are selected"
     ]
 
 /-- Entry point: read the CSV, build the loader, then train the `2 -> 8 -> 1` MLP on it. -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
 
   let (dataDir, args) ← CLI.orThrow exeName <| CLI.takePathFlag args "data-dir"
-    (default := Examples.SampleData.defaultDataDir)
+    (default := Data.SamplePaths.defaultDataDir)
   let (seed, args) ← CLI.orThrow exeName <| CLI.takeSeed args (default := 0)
   let (steps, args) ← CLI.orThrow exeName <| CLI.takeNatFlag args "steps" (default := 30)
   let (batchSize, args) ←
     CLI.orThrow exeName <| CLI.takePositiveNatFlag args exeName "batch" (default := 5)
   let (csvPath, args) ← CLI.orThrow exeName <|
-    CLI.takePathFlag args "csv" (default := (Examples.SampleData.regressionCSV dataDir))
+    CLI.takePathFlag args "csv" (default := (Data.SamplePaths.regressionCSV dataDir))
 
-  let network := model (batchSize := batchSize)
+  let network := mlp (batchSize := batchSize)
   let run ← Trainer.RunConfig.parseCommandLine exeName args
     { optimizer := optim.adam { lr := 0.05 } }
   let trainer := Trainer.create network <|
-    { run with objective := mse, seed }
+    { run with objective := .mse, seed }
 
   IO.println "== CSV loader training tutorial =="
   trainer.printSummary
@@ -138,4 +139,4 @@ def main (args : List String) : IO Unit := do
     Tensor.full [batchSize, inputWidth] 0.25
   trained.printPrediction "predict(batch=heldout)" heldout
 
-end TorchLean.Examples.CSV
+end TorchLeanExamples.Data.Loaders.CSV

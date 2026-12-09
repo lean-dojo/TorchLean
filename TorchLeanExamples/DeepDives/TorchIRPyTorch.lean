@@ -7,7 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.PPO.ActorCritic
-public import TorchLean.Verify.Lowering
+public import TorchLean.NN.Sequential.Execution
+public import TorchLean.Verify.CROWN.Arithmetic
 public import TorchLean.NN.PyTorch.Export.IR
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
@@ -16,7 +17,7 @@ public import TorchLean.NN.Training.Reporting
 /-!
 # TorchLean IR to PyTorch
 
-Tutorial: TorchLean → operator graph (`LoweredModel.toImported`) → emitted PyTorch code.
+Tutorial: TorchLean → operator graph (`IR.LoweredGraph`) → emitted PyTorch code.
 
 Run:
   `scripts/lake.sh exe torchlean torch_ir_pytorch --arch linear > exported_model.py`
@@ -33,14 +34,16 @@ Then:
 writes a standalone Python script with the selected architecture and its initialized, untrained
 parameters as an `nn.Module` class. Running the file needs PyTorch: its `__main__` block computes
 the MSE loss of the model on a random input and target, takes one Adam step when the model has
-parameters, and prints that loss. Neither the export nor the script checks that PyTorch reproduces
-TorchLean's numbers.
+parameters, and prints that loss. The export writes the linear maps, sums and softmaxes with
+PyTorch's kernels and autograd's gradients (`nativeKernels := true`), whose rounding can differ from
+TorchLean's, and neither it nor the script checks that PyTorch reproduces TorchLean's numbers.
 -/
 
 @[expose] public section
 
 
-namespace TorchLean.Examples.TorchIRPyTorch
+namespace TorchLeanExamples.DeepDives.TorchIRPyTorch
+open TorchLean
 
 open Activation.Kind
 
@@ -76,9 +79,9 @@ def autoencoder : nn.Builder (nn.Sequential [3] [3]) :=
 
 /-- Two-head self-attention over a length-four sequence of width eight, with an optional mask. With
 `some (Attention.causalMask 4)` the attention is causal: position `i` attends only to `j ≤ i`. -/
-def attention (mask : Option (Tensor Bool [4, 4]) := none) :
+def multiheadAttention (mask : Option (Tensor Bool [4, 4]) := none) :
     nn.Builder (nn.Sequential [1, 4, 8] [1, 4, 8]) :=
-  nn.attention { headCount := 2, headWidth := 4 }
+  nn.multiheadAttention { headCount := 2, headWidth := 4 }
     (mask := mask) (batchShape := [1]) (sequenceLength := 4) (modelWidth := 8)
 
 /--
@@ -89,7 +92,7 @@ We choose ReLU explicitly because the lowering to the verifier IR rejects GELU.
 -/
 def transformer :
     nn.Builder (nn.Sequential [1, 2, 2] [1, 2, 2]) :=
-  nn.transformerBlock
+  nn.transformerEncoderLayer
     { headCount := 1
     , headWidth := 2
     , feedForwardWidth := 2
@@ -118,12 +121,15 @@ def usage : String :=
 
 /-! ## Export driver -/
 
-/-- Lower a model with its initial state to verifier IR, convert it to an operator graph with
-`LoweredModel.toImported`, and print the generated PyTorch module, named `className`, to stdout. -/
+/-- Lower a model with its initial state to a lowered graph of the verifier IR, its parameters
+trainable as the model says, and print the generated PyTorch module, named `className`, to
+stdout. -/
 def emit {σ τ : Shape} (className : String) (model : nn.Sequential σ τ) : IO Unit := do
-  let lowered ← IO.ofExcept <| Verification.lowerForwardToIR model (nn.initialState model)
-  let imported := lowered.toImported
-  let code ← IO.ofExcept <| PyTorch.emit imported (options := { className := className })
+  let lowered ← IO.ofExcept <|
+    IR.lowerForward (nn.Sequential.forward model (α := Float)) (nn.initialState model)
+      (nn.Sequential.roles model)
+  let code ← IO.ofExcept <| PyTorch.emit lowered
+    (options := { className := className, nativeKernels := true })
   IO.println code
 
 /--
@@ -132,7 +138,7 @@ Entry point. `--arch` picks the architecture (default `mlp`) and `--seed` its in
 -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
   else
     let (seed, args) ← CLI.orThrow exeName <| CLI.takeSeed args (default := 0)
@@ -148,10 +154,10 @@ def main (args : List String) : IO Unit := do
     else if arch == "autoencoder" then
       emit (className := "TorchLeanAutoencoder") (nn.build seed autoencoder)
     else if arch == "mha" then
-      emit (className := "TorchLeanMHA") (nn.build seed attention)
+      emit (className := "TorchLeanMHA") (nn.build seed multiheadAttention)
     else if arch == "mha-mask" then
       emit (className := "TorchLeanMHAMasked")
-        (nn.build seed (attention (mask := some (Attention.causalMask 4))))
+        (nn.build seed (multiheadAttention (mask := some (Attention.causalMask 4))))
     else if arch == "transformer" then
       emit (className := "TorchLeanTransformerBlock") (nn.build seed transformer)
     else
@@ -159,4 +165,4 @@ def main (args : List String) : IO Unit := do
         (s!"unknown --arch {arch} (supported: linear | mlp | sum | autoencoder | " ++
           s!"mha | mha-mask | transformer)")
 
-end TorchLean.Examples.TorchIRPyTorch
+end TorchLeanExamples.DeepDives.TorchIRPyTorch

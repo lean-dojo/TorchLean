@@ -11,11 +11,14 @@ public import TorchLean.Tensor.AdjacentSwap
 /-!
 # Shape-Erased Tensors
 
-`SomeTensor` stores a `TorchLean.Tensor` together with the shape that indexes its type. It erases
-the shape of a tensor over a fixed element type. `TorchLean.Op.Value` erases a whole port, its
-element sort and its shape, and `TorchLean.IR.someTensor?` reads a value at a value port as a
-`SomeTensor`. Runtime collections use `SomeTensor` when they must contain tensors of different
-shapes, including autograd tapes, graph interpreters, and certificate checkers.
+`SomeTensorOf shapeOf α` stores a `TorchLean.Tensor` of shape `shapeOf i` together with the index
+`i`, for a family `shapeOf : ι → Shape` of the shapes a package may hold. `SomeTensor` takes the
+shape itself as the index and erases the shape of a tensor over a fixed element type. The flat
+values of the bound passes, `TorchLean.CROWN.FlatTensor`, take a length `n` for the shape `[n]`, so
+their type keeps the rank. `TorchLean.ErasedValue` erases a whole port, its element type and its
+shape, and `TorchLean.ErasedValue.toSomeTensor` reads a value at a value port as a `SomeTensor`.
+Runtime collections use `SomeTensor` when they must contain tensors of different shapes, including
+autograd tapes, graph interpreters, and certificate checkers.
 
 Backend resources have records of their own. The CUDA tape keeps an opaque device buffer with its
 runtime shape (`SomeBuffer`), and operation-polymorphic programs package references owned by a
@@ -24,18 +27,39 @@ monad.
 
 @[expose] public section
 
+universe u v w x
+
 namespace TorchLean
 
+/-- A tensor paired with the index of its shape in the family `shapeOf`. -/
+structure SomeTensorOf {ι : Type} (shapeOf : ι → Shape) (α : Type u) [Storage α] where
+  /-- The runtime index of the tensor's shape. -/
+  shape : ι
+  /-- The tensor value, at the shape of its stored index. -/
+  tensor : Tensor α (shapeOf shape)
+
+namespace SomeTensorOf
+
+variable {ι : Type} {shapeOf : ι → Shape} {α : Type u} [Storage α]
+
+/-- Two packages are equal when their indices are equal and the first tensor, cast to the second
+index, is the second tensor. -/
+theorem mk_eq_mk {i i' : ι} (h : i = i') {t : Tensor α (shapeOf i)} {t' : Tensor α (shapeOf i')}
+    (ht : Tensor.castShape t (congrArg shapeOf h) = t') :
+    (⟨i, t⟩ : SomeTensorOf shapeOf α) = ⟨i', t'⟩ := by
+  cases h
+  cases ht
+  rfl
+
+end SomeTensorOf
+
 /-- A tensor paired with the shape that indexes its type. -/
-structure SomeTensor (α : Type) [Storage α] where
-  /-- The runtime shape of the tensor. -/
-  shape : Shape
-  /-- The tensor value, indexed by its stored shape. -/
-  tensor : Tensor α shape
+abbrev SomeTensor (α : Type u) [Storage α] :=
+  SomeTensorOf (fun shape : Shape => shape) α
 
 namespace SomeTensor
 
-variable {α : Type} [Storage α]
+variable {α : Type u} [Storage α]
 
 /-- Package a statically shaped tensor for shape-erased storage. -/
 @[simp] def ofTensor {shape : Shape} (tensor : Tensor α shape) : SomeTensor α :=
@@ -52,7 +76,7 @@ variable {α : Type} [Storage α]
   rfl
 
 /-- The stored tensor at type `Tensor α shape`, given a proof that its runtime shape is `shape`. -/
-def cast {shape : Shape} (value : SomeTensor α) (h : value.shape = shape) :
+protected def cast {shape : Shape} (value : SomeTensor α) (h : value.shape = shape) :
     Tensor α shape :=
   Tensor.castShape value.tensor h
 
@@ -65,7 +89,7 @@ def cast {shape : Shape} (value : SomeTensor α) (h : value.shape = shape) :
 coordinate. -/
 theorem cast_apply {shape : Shape} (value : SomeTensor α) (h : value.shape = shape)
     (index : Shape.Coord shape) :
-    value.cast h index = value.tensor (_root_.cast (congrArg Shape.Coord h.symm) index) := by
+    value.cast h index = value.tensor (cast (congrArg Shape.Coord h.symm) index) := by
   cases value
   cases h
   rfl
@@ -79,7 +103,10 @@ theorem tensor_apply_of_eq {value : SomeTensor α} {s : Shape} {x : Tensor α s}
   rw [Shape.Coord.reindexEq_self]
 
 /-- Repacking a cast tensor recovers the original value. -/
-@[simp] theorem ofTensor_cast (value : SomeTensor α) {shape : Shape}
+-- Not a simpNF failure: the linter unfolds `ofTensor` first, and proofs use this lemma with
+-- `simp [-SomeTensor.ofTensor]`.
+@[simp, nolint simpNF]
+theorem ofTensor_cast (value : SomeTensor α) {shape : Shape}
     (h : value.shape = shape) : ofTensor (value.cast h) = value := by
   subst shape
   rw [cast_self]
@@ -87,18 +114,14 @@ theorem tensor_apply_of_eq {value : SomeTensor α} {s : Shape} {x : Tensor α s}
   rfl
 
 /-- Erasing a tensor's shape after transport recovers the original shape-erased value. -/
-@[simp] theorem ofTensor_castShape {shape shape' : Shape}
+-- Not a simpNF failure: the linter unfolds `ofTensor` first, and proofs use this lemma with
+-- `simp [-SomeTensor.ofTensor]`.
+@[simp, nolint simpNF]
+theorem ofTensor_castShape {shape shape' : Shape}
     (tensor : Tensor α shape) (h : shape = shape') :
     ofTensor (Tensor.castShape tensor h) = ofTensor tensor := by
   cases h
   rfl
-
-/-- Swap the axes at depths `depth` and `depth + 1`, and store the result with its swapped shape. -/
-def swapAdjacentAtDepth (value : SomeTensor α) (depth : Nat) : SomeTensor α :=
-  match value with
-  | ⟨shape, tensor⟩ =>
-      ⟨shape.swapAdjacentAtDepth depth,
-          Tensor.permute tensor (shape.adjacentSwap depth) (shape.swapAdjacentAtDepth depth)⟩
 
 end SomeTensor
 end TorchLean

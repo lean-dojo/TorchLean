@@ -232,7 +232,7 @@ def Native.floatBufferTranspose2D
   ⟨arrayBufferTranspose2D source.data rows columns hSize⟩
 
 /-- The platform-native source index that a row-major transpose reads for one output index. -/
-def Einops.Elab.transpose2DSourceIndex (rows columns : Nat) (hFits : columns * rows < USize.size)
+def Native.transpose2DSourceIndex (rows columns : Nat) (hFits : columns * rows < USize.size)
     (index : USize) (hIndex : index.toNat < columns * rows) : USize :=
   USize.ofNatLT (index.toNat / rows + columns * (index.toNat % rows)) (by
     have hValue := Native.transpose2DIndexValue_lt rows columns index.toNat hIndex
@@ -240,10 +240,10 @@ def Einops.Elab.transpose2DSourceIndex (rows columns : Nat) (hFits : columns * r
     exact Nat.lt_trans hValue hFits)
 
 /-- A transpose source index addresses an entry of the `rows × columns` source. -/
-theorem Einops.Elab.transpose2DSourceIndex_lt (rows columns : Nat)
+theorem Native.transpose2DSourceIndex_lt (rows columns : Nat)
     (hFits : columns * rows < USize.size) (index : USize) (hIndex : index.toNat < columns * rows) :
-    (transpose2DSourceIndex rows columns hFits index hIndex).toNat < rows * columns := by
-  rw [transpose2DSourceIndex, USize.toNat_ofNatLT]
+    (Native.transpose2DSourceIndex rows columns hFits index hIndex).toNat < rows * columns := by
+  rw [Native.transpose2DSourceIndex, USize.toNat_ofNatLT]
   exact Native.transpose2DIndexValue_lt rows columns index.toNat hIndex
 
 end TorchLean
@@ -275,9 +275,8 @@ class Storage (α : Type u) where
   /--
   Append one physical entry of a source buffer to an output buffer.
 
-  The result equals `push output (uget source index ...)`, but the scalar never reaches the
-  caller, so generic arrays move the existing boxed object and scalar arrays copy the unboxed
-  value.
+  The result equals `push output (uget source index ...)`, but the scalar never reaches the caller,
+  so generic arrays move the existing boxed object and scalar arrays copy the unboxed value.
   -/
   copyAt : (source : Buffer) → (index : USize) →
     index.toNat < size source → Buffer → Buffer
@@ -323,11 +322,11 @@ class Storage (α : Type u) where
     bound.toNat = columns * rows → size source = rows * columns → Buffer :=
     fun source rows columns bound hBound hSize =>
       gather source (columns * rows) bound hBound
-        (Einops.Elab.transpose2DSourceIndex rows columns
+        (Native.transpose2DSourceIndex rows columns
           (hBound ▸ USize.toNat_lt_size bound))
         (fun index hIndex => by
           rw [hSize]
-          exact Einops.Elab.transpose2DSourceIndex_lt rows columns _ index hIndex)
+          exact Native.transpose2DSourceIndex_lt rows columns _ index hIndex)
   /-- Read one scalar using a natural-number index. -/
   get : (buffer : Buffer) → (index : Nat) → index < size buffer → α
   /-- Read one scalar using a platform-native index. -/
@@ -527,11 +526,11 @@ theorem arrayBufferTranspose2D_eq_finFoldl {α Buffer : Type u}
     (hStep : ∀ output index hIndex,
       toArray (step output index hIndex) =
         (toArray output).push ((toArray source).uget
-          (Einops.Elab.transpose2DSourceIndex rows columns
+          (Native.transpose2DSourceIndex rows columns
             (hBound ▸ USize.toNat_lt_size bound) index hIndex)
           (by
             rw [hSize]
-            exact Einops.Elab.transpose2DSourceIndex_lt rows columns _ index
+            exact Native.transpose2DSourceIndex_lt rows columns _ index
               hIndex)))
     (hInitial : toArray initial = Array.emptyWithCapacity (columns * rows)) :
     Native.arrayBufferTranspose2D (toArray source) rows columns hSize =
@@ -562,8 +561,7 @@ theorem arrayBufferTranspose2D_eq_finFoldl {α Buffer : Type u}
   rfl
 
 /--
-Observing finite pushes from any reserved capacity gives the corresponding
-ordinary function array.
+Observing finite pushes from any reserved capacity gives the corresponding ordinary function array.
 -/
 theorem toArray_fin_foldl_push_eq_ofFn
     {α : Type u} [storage : Storage α]
@@ -585,7 +583,7 @@ theorem toArray_ofFn {α : Type u} [storage : Storage α]
   exact toArray_fin_foldl_push_eq_ofFn length values
 
 /-- A buffer built by `ofFn` has `length` entries. -/
-theorem size_ofFn {α : Type u} [storage : Storage α]
+@[simp] theorem size_ofFn {α : Type u} [storage : Storage α]
     {length : Nat} (values : Fin length → α) :
     storage.size (ofFn values) = length := by
   rw [← storage.toArray_size, toArray_ofFn, Array.size_ofFn]
@@ -609,14 +607,14 @@ theorem size_eq_of_toArray_eq_ofFn
   rw [← storage.toArray_size, hData, Array.size_ofFn]
 
 /-- Empty physical storage contains no scalar entries. -/
-theorem size_emptyWithCapacity
+@[simp] theorem size_emptyWithCapacity
     {α : Type u} [storage : Storage α] (capacity : Nat) :
     storage.size (storage.emptyWithCapacity capacity) = 0 := by
   rw [← storage.toArray_size, storage.toArray_emptyWithCapacity]
   rfl
 
 /-- Appending one scalar increases physical storage length by one. -/
-theorem size_push
+@[simp] theorem size_push
     {α : Type u} [storage : Storage α]
     (buffer : storage.Buffer) (value : α) :
     storage.size (storage.push buffer value) = storage.size buffer + 1 := by
@@ -624,7 +622,7 @@ theorem size_push
     storage.toArray_size]
 
 /-- Constructing physical storage from an array preserves its length. -/
-theorem size_ofArray
+@[simp] theorem size_ofArray
     {α : Type u} [storage : Storage α] (values : Array α) :
     storage.size (storage.ofArray values) = values.size := by
   rw [← storage.toArray_size, storage.toArray_ofArray]
@@ -632,16 +630,16 @@ theorem size_ofArray
 end Storage
 
 /-- Append one contiguous ordinary-array interval to an output array. -/
-@[inline] def Storage.appendArraySlice {α : Type u}
+@[inline] def Storage.arrayBufferAppendSlice {α : Type u}
     (source : Array α) (start stop : Nat) (output : Array α) : Array α :=
   source.foldl (fun result value => result.push value) output start stop
 
 /-- Ordinary-array slice traversal is extraction followed by append. -/
-theorem Storage.appendArraySlice_eq_extract {α : Type u}
+theorem Storage.arrayBufferAppendSlice_eq_extract {α : Type u}
     (source : Array α) (start stop : Nat) (output : Array α) :
-    appendArraySlice source start stop output =
+    arrayBufferAppendSlice source start stop output =
       output ++ source.extract start stop := by
-  rw [appendArraySlice, Array.foldl_eq_foldl_extract]
+  rw [arrayBufferAppendSlice, Array.foldl_eq_foldl_extract]
   change
     (source.extract start stop).foldl
         (fun result value => result.push (id value)) output =
@@ -651,8 +649,7 @@ theorem Storage.appendArraySlice_eq_extract {α : Type u}
   exact congrArg (output ++ ·) (Array.map_id _)
 
 /--
-Copy one ordinary-array entry without exposing its scalar at the caller
-boundary.
+Copy one ordinary-array entry without exposing its scalar at the caller boundary.
 
 Specializing a scalar-valued callback can unbox and immediately rebox values
 such as `Float32`. Keeping the transfer inside this polymorphic primitive lets
@@ -674,14 +671,14 @@ instance (priority := low) instArrayStorage (α : Type u) :
   copyAt := Storage.copyArrayAt
   transpose2D := fun source rows columns _ _ hSize =>
     Native.arrayBufferTranspose2D source rows columns hSize
-  appendSlice := Storage.appendArraySlice
+  appendSlice := Storage.arrayBufferAppendSlice
   foldl := fun step initial buffer => buffer.foldl step initial
   size := Array.size
   get := fun buffer index hIndex => buffer[index]'hIndex
   uget := Array.uget
   toArray := id
   ofArray := id
-  toArray_appendSlice := Storage.appendArraySlice_eq_extract
+  toArray_appendSlice := Storage.arrayBufferAppendSlice_eq_extract
   toArray_transpose2D := by intros; rfl
   toArray_injective := Function.injective_id
 
@@ -729,11 +726,16 @@ theorem data_byteBufferAppendSlice
 
 universe v
 
+end Storage
+
+namespace ByteArray
+universe v
+
 /--
 A monadic left fold over a `ByteArray` from `start` to `stop` is the same fold over its `data`
 array, in every monad.
 -/
-theorem _root_.TorchLean.ByteArray.foldlM_eq_foldlM_data {β : Type u}
+theorem foldlM_eq_foldlM_data {β : Type u}
     {m : Type u → Type v} [Monad m]
     {f : β → UInt8 → m β} {init : β} {as : ByteArray} {start stop : Nat} :
     as.foldlM f init start stop = as.data.foldlM f init start stop := by
@@ -755,11 +757,16 @@ theorem _root_.TorchLean.ByteArray.foldlM_eq_foldlM_data {β : Type u}
   · simp only [ByteArray.size_data, hstop, ↓reduceDIte]
     exact loop ..
 
+end ByteArray
+
+namespace FloatArray
+universe v
+
 /--
 A monadic left fold over a `FloatArray` from `start` to `stop` is the same fold over its `data`
 array, in every monad.
 -/
-theorem _root_.TorchLean.FloatArray.foldlM_eq_foldlM_data {β : Type u}
+theorem foldlM_eq_foldlM_data {β : Type u}
     {m : Type u → Type v} [Monad m]
     {f : β → Float → m β} {init : β} {as : FloatArray} {start stop : Nat} :
     as.foldlM f init start stop = as.data.foldlM f init start stop := by
@@ -782,6 +789,11 @@ theorem _root_.TorchLean.FloatArray.foldlM_eq_foldlM_data {β : Type u}
   · simp only [hsize, hstop, ↓reduceDIte]
     exact loop ..
 
+end FloatArray
+
+namespace Storage
+universe v
+
 /--
 Append the entries of `source` from `start` to `stop`, clamped as by `Array.extract`, to `output`.
 
@@ -793,7 +805,7 @@ and big-`Nat` bounds.
 def floatBufferAppendSlice
     (source : @& FloatArray) (start stop : @& Nat)
     (output : FloatArray) : FloatArray :=
-  ⟨appendArraySlice source.data start stop output.data⟩
+  ⟨arrayBufferAppendSlice source.data start stop output.data⟩
 
 end Storage
 
@@ -836,7 +848,7 @@ instance instUInt8Storage : Storage UInt8 where
 `appendSlice` and `transpose2D`, which run C kernels. We prove the laws from core's definitions
 and the Lean bodies of `floatBufferAppendSlice` and `floatBufferTranspose2D`.
 -/
-instance instFloatStorage : Storage Float where
+instance instStorageFloat : Storage Float where
   decEq? := some inferInstance
   Buffer := FloatArray
   emptyWithCapacity := FloatArray.emptyWithCapacity
@@ -863,7 +875,7 @@ instance instFloatStorage : Storage Float where
     intro source start stop output
     cases source
     cases output
-    exact Storage.appendArraySlice_eq_extract _ _ _ _
+    exact Storage.arrayBufferAppendSlice_eq_extract _ _ _ _
   toArray_foldl := by
     intro β step initial buffer
     exact FloatArray.foldlM_eq_foldlM_data
@@ -884,8 +896,8 @@ instance instUInt8StorageUpdate :
     rfl
 
 /-- Float tensors replace entries in their unboxed native buffer with `FloatArray.set`. -/
-instance instFloatStorageUpdate :
-    @Storage.Update Float instFloatStorage where
+instance instStorageFloatUpdate :
+    @Storage.Update Float instStorageFloat where
   set buffer index hBuffer value := buffer.set index value hBuffer
   toArray_set := by
     intro buffer index hBuffer value

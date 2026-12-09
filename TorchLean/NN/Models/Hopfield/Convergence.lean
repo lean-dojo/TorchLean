@@ -19,7 +19,7 @@ sweeps from any initial state, that is, within `n * 2^n` single-unit updates.
 
 The statements are about full sweeps (one pass over the coordinates in order), written with
 Mathlib's iterate notation `(cycleUpdate p)^[k]`. No theorem here relates a sweep to `n` steps of
-`seqStates` under the cyclic schedule `Fin.ofNat n`.
+`trajectory` under the cyclic schedule `Fin.ofNat n`.
 -/
 
 @[expose] public section

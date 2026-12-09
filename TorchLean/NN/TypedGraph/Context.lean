@@ -60,33 +60,33 @@ def toPack : {shapes : List Shape} → TensorLookup α shapes → TensorPack α 
   | [], _ => .nil
   | _ :: shapes, lookup =>
       .cons (lookup.read ⟨0, rfl⟩)
-        (toPack (shapes := shapes) ⟨fun idx => lookup.read ⟨idx.i.succ, idx.h⟩⟩)
+        (toPack (shapes := shapes) ⟨fun idx => lookup.read ⟨idx.pos.succ, idx.get_eq⟩⟩)
 
 /-- Reading the pack built by `toPack` at an index gives the tensor of the reader there. -/
 @[simp] theorem getIdx_toPack {shapes : List Shape} (lookup : TensorLookup α shapes)
     {shape : Shape} (idx : Idx shapes shape) :
     getIdx lookup.toPack idx = lookup.read idx := by
   induction shapes with
-  | nil => exact Fin.elim0 idx.i
+  | nil => exact Fin.elim0 idx.pos
   | cons head shapes ih =>
       obtain ⟨i, h⟩ := idx
       cases i using Fin.cases with
       | zero => cases h; rfl
       | succ i =>
-          exact ih ⟨fun idx => lookup.read ⟨idx.i.succ, idx.h⟩⟩ ⟨i, h⟩
+          exact ih ⟨fun idx => lookup.read ⟨idx.pos.succ, idx.get_eq⟩⟩ ⟨i, h⟩
 
 /-- Equal context positions certify equal tensor shapes. -/
 theorem shape_eq_of_index_eq {shapes : List Shape} {source target : Shape}
     (left : Idx shapes source) (right : Idx shapes target)
-    (same : left.i.val = right.i.val) : source = target :=
-  left.h.symm.trans ((congrArg shapes.get (Fin.ext same)).trans right.h)
+    (same : left.pos.val = right.pos.val) : source = target :=
+  left.get_eq.symm.trans ((congrArg shapes.get (Fin.ext same)).trans right.get_eq)
 
 /-- Replace one typed entry of a reader. -/
 def set {shapes : List Shape} (lookup : TensorLookup α shapes)
     {shape : Shape} (idx : Idx shapes shape) (value : Tensor α shape) :
     TensorLookup α shapes :=
   ⟨fun other =>
-    if same : idx.i.val = other.i.val then
+    if same : idx.pos.val = other.pos.val then
       Tensor.castShape value (shape_eq_of_index_eq idx other same)
     else
       lookup.read other⟩
@@ -101,7 +101,7 @@ def set {shapes : List Shape} (lookup : TensorLookup α shapes)
 /-- Updating a reader at one index keeps its tensors at every other position. -/
 @[simp] theorem read_set_other {shapes : List Shape} (lookup : TensorLookup α shapes)
     {shape otherShape : Shape} (idx : Idx shapes shape) (value : Tensor α shape)
-    (other : Idx shapes otherShape) (different : idx.i.val ≠ other.i.val) :
+    (other : Idx shapes otherShape) (different : idx.pos.val ≠ other.pos.val) :
     (lookup.set idx value).read other = lookup.read other := by
   simp only [set, dite_eq_right different]
 
@@ -110,9 +110,9 @@ theorem ofTensor_read_set {shapes : List Shape} (lookup : TensorLookup α shapes
     {shape otherShape : Shape} (idx : Idx shapes shape) (value : Tensor α shape)
     (other : Idx shapes otherShape) :
     SomeTensor.ofTensor ((lookup.set idx value).read other) =
-      if idx.i.val = other.i.val then SomeTensor.ofTensor value
+      if idx.pos.val = other.pos.val then SomeTensor.ofTensor value
       else SomeTensor.ofTensor (lookup.read other) := by
-  by_cases same : idx.i.val = other.i.val
+  by_cases same : idx.pos.val = other.pos.val
   · simp only [set, dite_eq_left same, ite_eq_left same, SomeTensor.ofTensor_castShape]
   · simp only [set, dite_eq_right same, ite_eq_right same]
 
@@ -120,8 +120,8 @@ theorem ofTensor_read_set {shapes : List Shape} (lookup : TensorLookup α shapes
 theorem read_set_from {shapes : List Shape} (lookup source : TensorLookup α shapes)
     {shape otherShape : Shape} (idx : Idx shapes shape) (other : Idx shapes otherShape) :
     (lookup.set idx (source.read idx)).read other =
-      if other.i.val = idx.i.val then source.read other else lookup.read other := by
-  by_cases same : other.i.val = idx.i.val
+      if other.pos.val = idx.pos.val then source.read other else lookup.read other := by
+  by_cases same : other.pos.val = idx.pos.val
   · have shapes := shape_eq_of_index_eq idx other same.symm
     cases shapes
     have positions : idx = other := by
@@ -157,15 +157,15 @@ theorem size_values (ctx : TensorContext α shapes) : ctx.values.size = shapes.l
 
 private theorem shape_get (ctx : TensorContext α shapes) {shape : Shape}
     (idx : Idx shapes shape) :
-    (ctx.values[idx.i.val]'(by rw [size_values]; exact idx.i.isLt)).shape = shape := by
+    (ctx.values[idx.pos.val]'(by rw [size_values]; exact idx.pos.isLt)).shape = shape := by
   obtain ⟨xs, h⟩ := ctx.valid
   simpa only [h, TensorPack.get_erase,
-    SomeTensor.shape_ofTensor] using idx.h
+    SomeTensor.shape_ofTensor] using idx.get_eq
 
 /-- Read a checked position in constant time. -/
 @[no_expose] def lookup (ctx : TensorContext α shapes) : TensorLookup α shapes :=
   ⟨fun idx =>
-    (ctx.values[idx.i.val]'(by rw [size_values]; exact idx.i.isLt)).cast (shape_get ctx idx)⟩
+    (ctx.values[idx.pos.val]'(by rw [size_values]; exact idx.pos.isLt)).cast (shape_get ctx idx)⟩
 
 /-- Array lookup agrees with the original typed pack lookup. -/
 @[simp] theorem lookup_ofPack (xs : TensorPack α shapes) :
@@ -178,17 +178,20 @@ private theorem shape_get (ctx : TensorContext α shapes) {shape : Shape}
   rfl
 
 /-- Erasing the shape of a looked-up tensor gives the runtime array entry at the same position. -/
-@[simp] theorem ofTensor_lookup (ctx : TensorContext α shapes) {shape : Shape}
+-- Not a simpNF failure: the linter unfolds `ofTensor` first, and proofs use this lemma with
+-- `simp [-SomeTensor.ofTensor]`.
+@[simp, nolint simpNF]
+theorem ofTensor_lookup (ctx : TensorContext α shapes) {shape : Shape}
     (idx : Idx shapes shape) :
     SomeTensor.ofTensor (ctx.lookup.read idx) =
-      ctx.values[idx.i.val]'(by rw [size_values]; exact idx.i.isLt) := by
+      ctx.values[idx.pos.val]'(by rw [size_values]; exact idx.pos.isLt) := by
   simp only [lookup, SomeTensor.ofTensor_cast]
 
 /-- Update one tensor reference without copying the context when it is uniquely owned. -/
 def set (ctx : TensorContext α shapes) {shape : Shape} (idx : Idx shapes shape)
     (value : Tensor α shape) : TensorContext α shapes :=
-  ⟨ctx.values.set idx.i.val (SomeTensor.ofTensor value)
-      (h := by rw [size_values]; exact idx.i.isLt), by
+  ⟨ctx.values.set idx.pos.val (SomeTensor.ofTensor value)
+      (h := by rw [size_values]; exact idx.pos.isLt), by
     refine ⟨(ctx.lookup.set idx value).toPack, ?_⟩
     apply Array.ext
     · simp only [Array.size_set, TensorPack.size_erase, size_values]
@@ -199,8 +202,8 @@ def set (ctx : TensorContext α shapes) {shape : Shape} (idx : Idx shapes shape)
         simpa only [TensorPack.size_erase] using rightBound⟩) :=
         ⟨⟨i, by simpa only [TensorPack.size_erase] using rightBound⟩, rfl⟩
       rw [Array.getElem_set,
-        TensorPack.get_erase _ other.i]
-      change (if idx.i.val = i then SomeTensor.ofTensor value else ctx.values[i]) =
+        TensorPack.get_erase _ other.pos]
+      change (if idx.pos.val = i then SomeTensor.ofTensor value else ctx.values[i]) =
         SomeTensor.ofTensor (getIdx (ctx.lookup.set idx value).toPack other)
       rw [TensorLookup.getIdx_toPack, TensorLookup.ofTensor_read_set, ofTensor_lookup]
       ⟩
@@ -216,7 +219,7 @@ def set (ctx : TensorContext α shapes) {shape : Shape} (idx : Idx shapes shape)
         SomeTensor.ofTensor ((ctx.lookup.set idx value).read other) := by
     rw [ofTensor_lookup, TensorLookup.ofTensor_read_set, ofTensor_lookup]
     simp only [set, Array.getElem_set]
-  simpa only [SomeTensor.ofTensor, SomeTensor.mk.injEq, heq_eq_eq, true_and] using same
+  simpa only [SomeTensor.ofTensor, SomeTensorOf.mk.injEq, heq_eq_eq, true_and] using same
 
 /-- Transport the type index without changing the runtime array. -/
 def cast {other : List Shape} (h : shapes = other) (ctx : TensorContext α shapes) :
@@ -359,11 +362,6 @@ def add [Add α] (left right : TensorLookup α shapes) : TensorLookup α shapes 
       | zero => rfl
       | succ i => exact ih i
 
-/-- The reader of the zero pack is the constant reader `fill 0`. -/
-@[simp] theorem ofPack_zero [Zero α] :
-    ofPack (TensorPack.zero (α := α) (ss := shapes)) = fill 0 := by
-  exact ofPack_fill 0
-
 /-- The reader of the sum of two packs is the sum of their readers. -/
 @[simp] theorem ofPack_add [Add α] (left right : TensorPack α shapes) :
     ofPack (TensorPack.add left right) = add (ofPack left) (ofPack right) := by
@@ -397,7 +395,7 @@ structure Contributions (α : Type) [Storage α] (shapes : List Shape) where
   ofPack_dense : TensorLookup.ofPack (dense ()) = lookup
   /-- Every omitted position really is uniform, without assuming any law about zero. -/
   outside : ∀ {shape} (idx : Idx shapes shape),
-    (∀ entry ∈ support, entry.2.i.val ≠ idx.i.val) →
+    (∀ entry ∈ support, entry.2.pos.val ≠ idx.pos.val) →
       lookup.read idx = Tensor.full shape uniform
 
 namespace Contributions
@@ -406,17 +404,17 @@ variable {α : Type} [Storage α] {shapes : List Shape}
 
 /-- The contribution of the zero pack, uniformly `0` with empty support. -/
 def zero [Zero α] : Contributions α shapes :=
-  { dense := fun _ => TensorPack.zero
+  { dense := fun _ => TensorPack.fill 0
     lookup := TensorLookup.fill 0
     uniform := 0
     support := []
-    ofPack_dense := TensorLookup.ofPack_zero
+    ofPack_dense := TensorLookup.ofPack_fill 0
     outside := fun _ _ => rfl }
 
 private theorem add_full [Add α] (shape : Shape) (left right : α) :
     Tensor.full shape left + Tensor.full shape right =
       Tensor.full shape (left + right) := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
   simp [Tensor.add_def]
 

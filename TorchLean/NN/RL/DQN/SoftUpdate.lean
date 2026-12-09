@@ -17,9 +17,12 @@ Algebraic facts about the DQN runtime helpers, chiefly the soft target-network u
 `One`, `Add`, `Sub` and `Mul`, with no laws, and floating-point arithmetic is not a ring, so the
 identities are stated over `ℝ`.
 
-We proved them by hand, with `simp` and `ring` after unfolding `updateTarget`. Against a fixed
-online value, `updateTarget_sub_target` leaves `1 - tau` of the gap after each update, so at
-`tau = 0.001` half of it is gone after 693 updates (0.999^693 ≈ 0.4999).
+We proved them by hand, with `simp`, `ring` and `linarith` after unfolding `updateTarget`.
+Against a fixed online value, `updateTarget_sub_target` leaves `1 - tau` of the gap after each
+update, so at `tau = 0.001` half of it is gone after 693 updates (0.999^693 ≈ 0.4999). For
+`0 ≤ tau ≤ 1` the update is a convex combination and stays between the online and target values
+(`min_le_updateTarget`, `updateTarget_le_max`), so `polyakUpdate` keeps every target parameter
+between its old value and the online one.
 
 References:
 - Mnih et al., "Human-level control through deep reinforcement learning" (2015), Nature
@@ -62,6 +65,23 @@ theorem updateTarget_sub_target (tau online target : ℝ) :
       tau * (online - target) := by
   unfold RL.DQN.updateTarget
   ring
+
+/-- For `0 ≤ tau ≤ 1` a soft update is a convex combination, so it is at least the smaller of the
+online and target values. -/
+theorem min_le_updateTarget {tau : ℝ} (h0 : 0 ≤ tau) (h1 : tau ≤ 1) (online target : ℝ) :
+    min online target ≤ RL.DQN.updateTarget (α := ℝ) tau online target := by
+  have hOnline := mul_le_mul_of_nonneg_left (min_le_left online target) h0
+  have hTarget := mul_le_mul_of_nonneg_left (min_le_right online target) (sub_nonneg.2 h1)
+  unfold RL.DQN.updateTarget
+  linarith
+
+/-- For `0 ≤ tau ≤ 1` a soft update is at most the larger of the online and target values. -/
+theorem updateTarget_le_max {tau : ℝ} (h0 : 0 ≤ tau) (h1 : tau ≤ 1) (online target : ℝ) :
+    RL.DQN.updateTarget (α := ℝ) tau online target ≤ max online target := by
+  have hOnline := mul_le_mul_of_nonneg_left (le_max_left online target) h0
+  have hTarget := mul_le_mul_of_nonneg_left (le_max_right online target) (sub_nonneg.2 h1)
+  unfold RL.DQN.updateTarget
+  linarith
 
 end DQN
 end RL

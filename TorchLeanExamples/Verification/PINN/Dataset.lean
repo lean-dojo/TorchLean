@@ -16,7 +16,8 @@ Reusable parsing and interval diagnostics for dataset-backed PINN checks.
 
 @[expose] public section
 
-namespace TorchLean.Examples.PINN
+namespace TorchLeanExamples.Verification.PINN.Dataset
+open TorchLean
 
 open Lean
 open Lean.Json
@@ -31,29 +32,39 @@ structure Sample where
   u : Float
 deriving Repr
 
-/-- Whether `u` lies in `[lo - tol, hi + tol]`, the interval widened by `tol` at both endpoints. -/
-def Dataset.containsWithTol (u lo hi tol : Float) : Bool :=
-  (u ≥ lo - tol) && (u ≤ hi + tol)
+open FloatLib.Floats.Formats.BinaryInterchange (Model) in
+/-- Whether `u` lies in `[lo - tol, hi + tol]`, the interval widened by `tol` at both endpoints. The
+differences `lo - u` and `u - hi` are compared with `tol` as exact rationals, so a widened endpoint
+that rounds past `u` admits nothing. A lower endpoint `-∞` or an upper endpoint `+∞` bounds
+nothing, a lower `+∞` or an upper `-∞` admits nothing, and a NaN or an infinite `u` or `tol` gives
+`false`. -/
+def isWithin (u lo hi tol : Float) : Bool :=
+  let exact (x : Float) := Model.toRat? (Numeric.HostFloat.toModel x)
+  match exact u, exact tol with
+  | some u, some tol =>
+    (lo.isInf && lo < 0 || (exact lo).any (· - u ≤ tol)) &&
+      (hi.isInf && 0 < hi || (exact hi).any (u - · ≤ tol))
+  | _, _ => false
 
 /-- Read the second coordinate, accepting either `y` for 2D data or `t` for 1D-in-time data. -/
-def Dataset.getSecondCoordinate (j : Json) : Except String Float := do
+def getSecondCoordinate (j : Json) : Except String Float := do
   let o ← Json.object "dataset point" j
   match Std.TreeMap.Raw.get? o "y" with
-  | some y => Json.parseFiniteFloat "dataset point.y" y
+  | some y => Json.finiteFloat "dataset point.y" y
   | none =>
-      Json.parseFiniteFloat "dataset point.t" (← Json.field "dataset point" "t" o)
+      Json.finiteFloat "dataset point.t" (← Json.field "dataset point" "t" o)
 
 /-- Parse one dataset point as `(x, y-or-t, u)`. -/
-def Dataset.parseSample (j : Json) : Except String Sample := do
+def parseSample (j : Json) : Except String Sample := do
   let o ← Json.object "dataset point" j
-  let x ← Json.parseFiniteFloat "dataset point.x" (← Json.field "dataset point" "x" o)
+  let x ← Json.finiteFloat "dataset point.x" (← Json.field "dataset point" "x" o)
   let yOrT ← getSecondCoordinate j
-  let u ← Json.parseFiniteFloat "dataset point.u" (← Json.field "dataset point" "u" o)
+  let u ← Json.finiteFloat "dataset point.u" (← Json.field "dataset point" "u" o)
   pure { x := x, yOrT := yOrT, u := u }
 
 /-- Load one named dataset section into checked PINN sample points, reading a missing or `null`
 section as empty. -/
-def Dataset.loadSection (path : String) (sectionName : String) : IO (Array Sample) := do
+def loadSection (path : String) (sectionName : String) : IO (Array Sample) := do
   let j ← Json.readFile path
   let entries : Except String (Array Json) := do
     match (← Json.object "dataset" j).get? sectionName with
@@ -69,4 +80,4 @@ def Dataset.loadSection (path : String) (sectionName : String) : IO (Array Sampl
     | .error msg => throw <| IO.userError s!"Dataset.{sectionName}: {msg}"
   pure out
 
-end TorchLean.Examples.PINN
+end TorchLeanExamples.Verification.PINN.Dataset

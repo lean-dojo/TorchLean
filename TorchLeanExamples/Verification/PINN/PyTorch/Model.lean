@@ -14,31 +14,27 @@ public import TorchLeanExamples.Verification.PINN.PyTorch.Load
 
 The graph of registered operators of a PyTorch-trained PINN checkpoint.
 
-The verification CLIs run PINNs as graphs of registered operators, and `model` builds the
-checkpoint's graph with `Architecture.model` after converting its weights and biases to the
-chosen scalar.
+The verification CLIs run PINNs as graphs of registered operators, and `toGraph` builds the
+graph of the checkpoint's layer chain with `IR.Graph.mlp` after converting its weights and biases
+to the chosen scalar.
 -/
 
 @[expose] public section
 
-namespace TorchLean
-namespace Examples.PINN.Checkpoint
+namespace TorchLeanExamples.Verification.PINN.PyTorch.Load.Checkpoint
+open TorchLean
 
 
 /--
 The graph of registered operators of a loaded checkpoint over an arbitrary scalar `α`, each weight
-and bias entry converted by `ofFloat`. It fails when the layer dimensions differ from
-`sd.arch.linearDims`.
+and bias entry converted by `ofFloat`: `IR.Graph.mlp` of the layers of its chain, with the
+checkpoint's activation between consecutive layers.
 
 The same trained parameters thus serve the executable backends (`Float`,
 `Binary32`) and, with an appropriate `ofFloat`, proof-level backends.
 -/
-def model {α : Type} [Storage α] [Context α] (ofFloat : Float → α) (sd : Checkpoint) :
+def toGraph {α : Type} [Storage α] [Context α] (ofFloat : Float → α) (sd : Checkpoint) :
     Except String (IR.Graph × IR.Payload α) :=
-  sd.arch.model <| sd.layers.map fun layer =>
-    { inDim := layer.inDim, outDim := layer.outDim
-      spec := { weights := Tensor.map ofFloat layer.spec.weights
-                bias := Tensor.map ofFloat layer.spec.bias } }
+  IR.Graph.mlp sd.activation.operator (sd.layers.map ofFloat).layers
 
-end Examples.PINN.Checkpoint
-end TorchLean
+end TorchLeanExamples.Verification.PINN.PyTorch.Load.Checkpoint

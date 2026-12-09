@@ -71,7 +71,7 @@ def seed {α : Type} [Storage α] [Context α] : {n : Nat} → (Fin n → α) �
 /-- Read the coefficient that contains every differentiation direction exactly once. -/
 def tangent {α : Type} : {n : Nat} → Nested α n → α
   | 0, value => value
-  | _ + 1, value => tangent value.du
+  | _ + 1, value => tangent (Dual.tangent value)
 
 /-- Zero directions give the same coefficients as a constant embedding. -/
 @[simp] theorem seed_zero {α : Type} [Storage α] [Context α] (n : Nat) (x : α) :
@@ -83,11 +83,13 @@ def tangent {α : Type} : {n : Nat} → Nested α n → α
       Dual.mk (ofPrimal n x) 0
     rw [ih, ofPrimal_zero]
 
-/-- Seed a direction tuple of arbitrary tensor shape, coordinate by coordinate. -/
+/-- Seed a direction tuple of arbitrary tensor shape, coordinate by coordinate. Seeding `n + 1`
+directions pairs the seeding of the first `n` with the last direction as tangent
+(`seedTensor_succ`). -/
 def seedTensor {α : Type} [Storage α] [Context α] {shape : Shape} {n : Nat}
     (directions : Fin n → Tensor α shape) (input : Tensor α shape) :
     Tensor (Nested α n) shape :=
-  Tensor.Rep.ofFn fun i => seed (fun k => directions k i) (input i)
+  Tensor.ofCoordFn fun i => seed (fun k => directions k i) (input i)
 
 /-- Extract the mixed derivative coefficient at every output coordinate. -/
 def tangentTensor {α : Type} [Storage α] {shape : Shape} {n : Nat}
@@ -101,13 +103,13 @@ input.
 @[simp] theorem seedTensor_apply {α : Type} [Storage α] [Context α] {shape : Shape} {n : Nat}
     (directions : Fin n → Tensor α shape) (input : Tensor α shape) (i : shape.Coord) :
     seedTensor directions input i = seed (fun k => directions k i) (input i) :=
-  Tensor.Rep.get_ofFn _ i
+  Tensor.get_ofCoordFn _ i
 
 /-- Seeding a tensor with zero directions embeds every coordinate with `ofPrimal`. -/
 @[simp] theorem seedTensor_zero {α : Type} [Storage α] [Context α] {shape : Shape}
     (n : Nat) (x : Tensor α shape) :
     seedTensor (fun _ : Fin n => Tensor.zeros shape) x = Tensor.map (ofPrimal n) x := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro i
   simp only [seedTensor_apply, Tensor.map_apply, Tensor.zeros,
     Tensor.full_apply, seed_zero]
@@ -124,7 +126,7 @@ theorem seedTensor_succ {α : Type} [Storage α] [Context α] {shape : Shape} {n
     seedTensor directions input =
       DualTensor.withTangents (seedTensor (Fin.init directions) input)
         (Tensor.map (ofPrimal n) (directions (Fin.last n))) := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro i
   change (seedTensor directions input i : Dual (Nested α n)) =
     (DualTensor.withTangents (seedTensor (Fin.init directions) input)

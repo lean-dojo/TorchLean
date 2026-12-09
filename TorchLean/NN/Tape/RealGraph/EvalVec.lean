@@ -43,16 +43,16 @@ def blockOffset : List Shape → Nat → Nat
 /-- Every coordinate of a block lies inside the flattened context. -/
 theorem blockOffset_add_lt :
     ∀ {Γ : List Shape} (i : Fin Γ.length) (j : Fin (Shape.size (Γ.get i))),
-      blockOffset Γ i.val + j.val < ctxSize Γ
+      blockOffset Γ i.val + j.val < Tape.contextSize Γ
   | [], i, _ => nomatch i
   | s :: ss, ⟨0, _⟩, j => by
       have hj := j.isLt
       simp only [List.get_eq_getElem, List.getElem_cons_zero] at hj
-      simp only [blockOffset, ctxSize, Nat.zero_add]
+      simp only [blockOffset, Tape.contextSize, Nat.zero_add]
       exact Nat.lt_of_lt_of_le hj (Nat.le_add_right _ _)
   | s :: ss, ⟨k + 1, hk⟩, j => by
       have ih := blockOffset_add_lt (Γ := ss) ⟨k, Nat.lt_of_succ_lt_succ hk⟩ j
-      simp only [blockOffset, ctxSize] at ih ⊢
+      simp only [blockOffset, Tape.contextSize] at ih ⊢
       rw [Nat.add_assoc]
       exact Nat.add_lt_add_left ih _
 
@@ -75,26 +75,26 @@ theorem getBlock_ofLp :
 /-- Every coordinate of the block selected by a typed index lies inside the context. -/
 theorem blockOffset_idx_add_lt {Γ : List Shape} {s : Shape} (idx : Idx Γ s)
     (j : Fin (Shape.size s)) :
-    blockOffset Γ idx.i.val + j.val < ctxSize Γ := by
-  have h := blockOffset_add_lt idx.i (Fin.cast (congrArg Shape.size idx.h).symm j)
+    blockOffset Γ idx.pos.val + j.val < Tape.contextSize Γ := by
+  have h := blockOffset_add_lt idx.pos (Fin.cast (congrArg Shape.size idx.get_eq).symm j)
   simpa using h
 
 /-- Coordinate description of `CtxVec.get`. -/
 theorem get_ofLp {Γ : List Shape} {s : Shape} (idx : Idx Γ s) (x : CtxVec Γ)
     (j : Fin (Shape.size s)) :
     (get (Γ := Γ) (s := s) idx x).ofLp j =
-      x.ofLp ⟨blockOffset Γ idx.i.val + j.val, blockOffset_idx_add_lt idx j⟩ := by
+      x.ofLp ⟨blockOffset Γ idx.pos.val + j.val, blockOffset_idx_add_lt idx j⟩ := by
   simp only [get, LinearIsometryEquiv.piLpCongrLeft_apply, Equiv.piCongrLeft'_apply,
     finCongr_symm_apply]
   rw [getBlock_ofLp]
   rfl
 
-/-- The block right after a prefix `Γ` starts at `ctxSize Γ`. -/
+/-- The block right after a prefix `Γ` starts at `contextSize Γ`. -/
 theorem blockOffset_append_length :
-    ∀ (Γ rest : List Shape), blockOffset (Γ ++ rest) Γ.length = ctxSize Γ
-  | [], rest => by cases rest <;> simp [blockOffset, ctxSize]
+    ∀ (Γ rest : List Shape), blockOffset (Γ ++ rest) Γ.length = Tape.contextSize Γ
+  | [], rest => by cases rest <;> simp [blockOffset, Tape.contextSize]
   | s :: Γ, rest => by
-      simp [blockOffset, ctxSize, blockOffset_append_length Γ rest]
+      simp [blockOffset, Tape.contextSize, blockOffset_append_length Γ rest]
 
 /-- Appending shapes does not move the blocks of the prefix. -/
 theorem blockOffset_append_of_lt :
@@ -110,7 +110,8 @@ theorem getBlock_toVec_zero {s : Shape} {ss : List Shape} (X : Tensor ℝ s)
     (xs : TensorPack ℝ ss) (h : 0 < (s :: ss).length) :
     getBlock (Γ := s :: ss) ⟨0, h⟩ (TensorPack.toVec (Γ := s :: ss) (.cons X xs)) =
       Tensor.toVec X := by
-  rw [getBlock_toVec, Pack.get_cons_zero]
+  rw [getBlock_toVec]
+  rfl
 
 /-- Later blocks of a flattened tensor pack are blocks of the tail. -/
 theorem getBlock_toVec_succ {s : Shape} {ss : List Shape} (X : Tensor ℝ s)
@@ -126,31 +127,34 @@ end CtxVec
 
 /-- Coordinates of `cast` are coordinates of the original vector. -/
 theorem CtxVec.cast_ofLp {Γ₁ Γ₂ : List Shape} (h : Γ₁ = Γ₂) (x : CtxVec Γ₁)
-    (k : Fin (ctxSize Γ₂)) :
+    (k : Fin (Tape.contextSize Γ₂)) :
     (cast (Γ₁ := Γ₁) (Γ₂ := Γ₂) h x).ofLp k =
-      x.ofLp (Fin.cast (congrArg ctxSize h).symm k) := by
+      x.ofLp (Fin.cast (congrArg Tape.contextSize h).symm k) := by
   simp [cast]
 
 /-- Coordinates of `snoc` below the prefix size read the prefix. -/
 theorem CtxVec.snoc_ofLp_of_lt {Γ : List Shape} {τ : Shape} (ctx : CtxVec Γ)
-    (t : Vec (Shape.size τ)) (k : Fin (ctxSize (Γ ++ [τ]))) (hk : k.val < ctxSize Γ) :
+    (t : Vec (Shape.size τ)) (k : Fin (Tape.contextSize (Γ ++ [τ])))
+    (hk : k.val < Tape.contextSize Γ) :
     (snoc (Γ := Γ) (τ := τ) ctx t).ofLp k = ctx.ofLp ⟨k.val, hk⟩ := by
   simp only [snoc, LinearIsometryEquiv.piLpCongrLeft_apply, Equiv.piCongrLeft'_apply,
     finCongr_symm_apply]
   have hcast :
-      Fin.cast (ctxSize_snoc Γ τ).symm.symm k = Fin.castAdd (Shape.size τ) ⟨k.val, hk⟩ := by
+      Fin.cast (Tape.contextSize_snoc Γ τ).symm.symm k =
+          Fin.castAdd (Shape.size τ) ⟨k.val, hk⟩ := by
     ext
     simp
   rw [hcast, Vec.append_ofLp_castAdd]
 
 /-- Coordinates of `snoc` at or above the prefix size read the appended block. -/
 theorem CtxVec.snoc_ofLp_last {Γ : List Shape} {τ : Shape} (ctx : CtxVec Γ)
-    (t : Vec (Shape.size τ)) (k : Fin (ctxSize (Γ ++ [τ]))) (j : Fin (Shape.size τ))
-    (hk : k.val = ctxSize Γ + j.val) :
+    (t : Vec (Shape.size τ)) (k : Fin (Tape.contextSize (Γ ++ [τ]))) (j : Fin (Shape.size τ))
+    (hk : k.val = Tape.contextSize Γ + j.val) :
     (snoc (Γ := Γ) (τ := τ) ctx t).ofLp k = t.ofLp j := by
   simp only [snoc, LinearIsometryEquiv.piLpCongrLeft_apply, Equiv.piCongrLeft'_apply,
     finCongr_symm_apply]
-  have hcast : Fin.cast (ctxSize_snoc Γ τ).symm.symm k = Fin.natAdd (ctxSize Γ) j := by
+  have hcast : Fin.cast (Tape.contextSize_snoc Γ τ).symm.symm k =
+      Fin.natAdd (Tape.contextSize Γ) j := by
     ext
     simp [hk]
   rw [hcast, Vec.append_ofLp_natAdd]
@@ -161,7 +165,7 @@ namespace GraphData
 
 /-- Evaluating the empty graph leaves every block in place. -/
 theorem get_evalVec_nil {Δ : Type} {Γ : List Shape} {s : Shape} (d : Δ) (xV : CtxVec Γ)
-    (idx : Idx (Γ ++ []) s) (idx' : Idx Γ s) (hv : idx.i.val = idx'.i.val) :
+    (idx : Idx (Γ ++ []) s) (idx' : Idx Γ s) (hv : idx.pos.val = idx'.pos.val) :
     CtxVec.get (Γ := Γ ++ []) (s := s) idx (evalVec (Γ := Γ) (ss := []) .nil d xV) =
       CtxVec.get (Γ := Γ) (s := s) idx' xV := by
   apply PiLp.ext
@@ -173,7 +177,7 @@ theorem get_evalVec_nil {Δ : Type} {Γ : List Shape} {s : Shape} (d : Δ) (xV :
 /-- The block appended by `snoc` is the node's forward value on the prefix evaluation. -/
 theorem get_evalVec_snoc_last {Δ : Type} {Γ ss : List Shape} {τ : Shape}
     (g : GraphData ℝ Δ Γ ss) (node : NodeData ℝ Δ (Γ ++ ss) τ) (d : Δ) (xV : CtxVec Γ)
-    (idx : Idx (Γ ++ (ss ++ [τ])) τ) (hv : idx.i.val = (Γ ++ ss).length) :
+    (idx : Idx (Γ ++ (ss ++ [τ])) τ) (hv : idx.pos.val = (Γ ++ ss).length) :
     CtxVec.get (Γ := Γ ++ (ss ++ [τ])) (s := τ) idx
         (evalVec (Γ := Γ) (ss := ss ++ [τ]) (.snoc g node) d xV) =
       node.forwardVec (Γ := Γ ++ ss) (τ := τ) d (evalVec (Γ := Γ) (ss := ss) g d xV) := by
@@ -188,7 +192,7 @@ theorem get_evalVec_snoc_last {Δ : Type} {Γ ss : List Shape} {τ : Shape}
 /-- Blocks below the appended one are unchanged by `snoc`. -/
 theorem get_evalVec_snoc_of_lt {Δ : Type} {Γ ss : List Shape} {τ s : Shape}
     (g : GraphData ℝ Δ Γ ss) (node : NodeData ℝ Δ (Γ ++ ss) τ) (d : Δ) (xV : CtxVec Γ)
-    (idx : Idx (Γ ++ (ss ++ [τ])) s) (idx' : Idx (Γ ++ ss) s) (hv : idx.i.val = idx'.i.val) :
+    (idx : Idx (Γ ++ (ss ++ [τ])) s) (idx' : Idx (Γ ++ ss) s) (hv : idx.pos.val = idx'.pos.val) :
     CtxVec.get (Γ := Γ ++ (ss ++ [τ])) (s := s) idx
         (evalVec (Γ := Γ) (ss := ss ++ [τ]) (.snoc g node) d xV) =
       CtxVec.get (Γ := Γ ++ ss) (s := s) idx' (evalVec (Γ := Γ) (ss := ss) g d xV) := by
@@ -197,10 +201,10 @@ theorem get_evalVec_snoc_of_lt {Δ : Type} {Γ ss : List Shape} {τ s : Shape}
   rw [CtxVec.get_ofLp, CtxVec.get_ofLp]
   simp only [evalVec, CtxVec.cast_ofLp]
   have hoff :
-      CtxVec.blockOffset (Γ ++ (ss ++ [τ])) idx.i.val =
-        CtxVec.blockOffset (Γ ++ ss) idx'.i.val := by
+      CtxVec.blockOffset (Γ ++ (ss ++ [τ])) idx.pos.val =
+        CtxVec.blockOffset (Γ ++ ss) idx'.pos.val := by
     rw [hv, ← List.append_assoc]
-    exact CtxVec.blockOffset_append_of_lt _ _ _ idx'.i.isLt
+    exact CtxVec.blockOffset_append_of_lt _ _ _ idx'.pos.isLt
   rw [CtxVec.snoc_ofLp_of_lt _ _ _ (by simpa [hoff] using CtxVec.blockOffset_idx_add_lt idx' j)]
   exact congrArg _ (Fin.ext (by simp [hoff]))
 
@@ -220,7 +224,7 @@ theorem get_evalVec_weaken {Δ : Type} {Γ : List Shape} {s : Shape} (idx : Idx 
 block of `idx'`, whatever the graph. -/
 theorem get_evalVec_input {Δ : Type} {Γ ss : List Shape} {s : Shape}
     (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
-    (idx : Idx (Γ ++ ss) s) (idx' : Idx Γ s) (hv : idx.i.val = idx'.i.val) :
+    (idx : Idx (Γ ++ ss) s) (idx' : Idx Γ s) (hv : idx.pos.val = idx'.pos.val) :
     CtxVec.get (Γ := Γ ++ ss) (s := s) idx (evalVec (Γ := Γ) (ss := ss) g d xV) =
       CtxVec.get (Γ := Γ) (s := s) idx' xV := by
   have hidx : idx = Idx.weaken idx' ss := Idx.ext (Fin.ext hv)

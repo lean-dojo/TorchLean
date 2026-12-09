@@ -20,12 +20,13 @@ without importing diffusion schedules, PPM paths or prepared-dataset defaults.
 
 @[expose] public section
 
-namespace TorchLean.Examples
+namespace TorchLeanExamples.Models.Options
+open TorchLean
 
 /-! ## Generative-model artifacts -/
 
 /-- Diffusion schedule parameters exposed by the runnable diffusion example. -/
-structure DiffusionSchedule.Options where
+structure DiffusionSchedule where
   /-- Number of diffusion timesteps in the schedule. -/
   timesteps : Nat
   /-- First beta value in the schedule. -/
@@ -34,7 +35,7 @@ structure DiffusionSchedule.Options where
   betaEnd : Float
 deriving Repr
 
-namespace DiffusionSchedule.Options
+namespace DiffusionSchedule
 
 /-- Parse `--T`, `--beta-start`, and `--beta-end`. -/
 def parse
@@ -42,17 +43,17 @@ def parse
     (defaultT : Nat := 100)
     (defaultBetaStart : Float := 1e-4)
     (defaultBetaEnd : Float := 0.12) :
-    Except String (DiffusionSchedule.Options × List String) := do
+    Except String (Options.DiffusionSchedule × List String) := do
   let (T, args) ← CLI.takeNatFlag args "T" (default := defaultT)
   let (betaStart, args) ← CLI.takeFloatFlag args "beta-start" (default := defaultBetaStart)
   let (betaEnd, args) ← CLI.takeFloatFlag args "beta-end" (default := defaultBetaEnd)
   pure ({ timesteps := T, betaStart, betaEnd }, args)
 
 /-- Stable TrainLog metadata for a diffusion schedule. -/
-def logNotes (config : DiffusionSchedule.Options) : Array String :=
+def logNotes (config : Options.DiffusionSchedule) : Array String :=
   #[s!"T={config.timesteps}", s!"betaStart={config.betaStart}", s!"betaEnd={config.betaEnd}"]
 
-end DiffusionSchedule.Options
+end DiffusionSchedule
 
 /-- Optional image artifacts emitted by generation and reconstruction examples. -/
 structure Image.OutputOptions where
@@ -148,7 +149,7 @@ def logNotes (config : NPY.SplitOptions) : Array String :=
 end NPY.SplitOptions
 
 /-- Prepared NPY feature/target paths and their row budget. -/
-structure NPY.Options where
+structure NPY where
   /-- Prepared feature or image tensor path. -/
   xPath : System.FilePath
   /-- Prepared label or target tensor path. -/
@@ -157,24 +158,24 @@ structure NPY.Options where
   nRows : Nat
 deriving Repr
 
-namespace NPY.Options
+namespace NPY
 
 /-- Parse `--n-total`, `--x`, and `--y` for an NPY-backed example. -/
 def parse
     (args : List String)
     (defaultX defaultY : System.FilePath)
     (defaultRows : Nat) :
-    Except String (NPY.Options × List String) := do
+    Except String (Options.NPY × List String) := do
   let (nRows, args) ← CLI.takeNatFlag args "n-total" (default := defaultRows)
   let (xPath, args) ← CLI.takePathFlag args "x" (default := defaultX)
   let (yPath, args) ← CLI.takePathFlag args "y" (default := defaultY)
   pure ({ xPath, yPath, nRows }, args)
 
 /-- Stable TrainLog metadata for an NPY-backed dataset branch. -/
-def logNotes (config : NPY.Options) (datasetName : String) : Array String :=
+def logNotes (config : Options.NPY) (datasetName : String) : Array String :=
   #[s!"data={datasetName}", s!"x={config.xPath}", s!"y={config.yPath}", s!"nRows={config.nRows}"]
 
-end NPY.Options
+end NPY
 
 /-- Prepared image datasets understood by the built-in image-model commands. -/
 inductive Image.Dataset where
@@ -197,7 +198,7 @@ def parse (args : List String) : Except String (Image.Dataset × List String) :=
 end Image.Dataset
 
 /-- Prepared forecasting-window paths and report controls. -/
-structure Forecast.Options where
+structure Forecast where
   /-- Prepared input-window tensor path. -/
   xPath : System.FilePath
   /-- Prepared target-window tensor path. -/
@@ -208,10 +209,10 @@ structure Forecast.Options where
   reportOffset : Nat
 deriving Repr
 
-namespace Forecast.Options
+namespace Forecast
 
 /-- Stable TrainLog metadata for forecasting-window datasets. -/
-def logNotes (config : Forecast.Options) : Array String :=
+def logNotes (config : Options.Forecast) : Array String :=
   #[
     s!"windows={config.windows}",
     s!"report_index={config.reportOffset}",
@@ -219,30 +220,30 @@ def logNotes (config : Forecast.Options) : Array String :=
     s!"y={config.yPath}"
   ]
 
-end Forecast.Options
+end Forecast
 
 /-! ## Data plus training controls -/
 
-namespace Training
-
 /-- Training controls paired with the caller's data options. -/
-structure Options (Data : Type) where
+structure Training (Data : Type) where
   /-- Learning rate, step count, batch size, log destination and CUDA allocator sampling. -/
   training : CLI.Training.OptimizerOptions
   /-- Dataset paths and data-specific controls. -/
   data : Data
 deriving Repr
 
+namespace Training
+
 /-- Parse the data options with `parseData`, then the shared run and optimizer options, and return
 the arguments that neither parser consumed. -/
-def Options.parse {Data : Type}
+def parse {Data : Type}
     (exeName : String)
     (args : List String)
     (defaultLogPath : System.FilePath)
     (defaultSteps : Nat := 1)
     (defaultLr : Float := 1e-3)
     (parseData : List String → Except String (Data × List String)) :
-    Except String (Options Data × List String) := do
+    Except String (Training Data × List String) := do
   let (data, rest) ← parseData args
   let (training, rest) ←
     CLI.Training.OptimizerOptions.parse exeName rest defaultLogPath
@@ -251,20 +252,20 @@ def Options.parse {Data : Type}
 
 end Training
 
-namespace CSV
-
 /-- Data options for a command that reads one supervised CSV. -/
-structure Options where
+structure CSV where
   /-- CSV file containing model inputs and targets. -/
   path : System.FilePath
 deriving Repr
 
+namespace CSV
+
 /-- Parse `--csv`, defaulting to `defaultPath`, and return the other arguments. -/
-def Options.parse (args : List String) (defaultPath : System.FilePath) :
-    Except String (Options × List String) := do
+def parse (args : List String) (defaultPath : System.FilePath) :
+    Except String (CSV × List String) := do
   let (path, args) ← CLI.takePathFlag args "csv" (default := defaultPath)
   pure ({ path }, args)
 
 end CSV
 
-end TorchLean.Examples
+end TorchLeanExamples.Models.Options

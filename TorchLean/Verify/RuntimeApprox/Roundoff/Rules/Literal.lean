@@ -14,11 +14,11 @@ public import FloatLib.Tactic.Roundoff.Extension
 /-!
 # Literal constants for `roundoff`
 
-When `1e-6` rounds to zero in a configured binary format, `Context.defaultEpsilon` is the encoding
+When `1e-6` rounds to zero in a configured binary format, `Algebraic.defaultEpsilon` is the encoding
 word `1`, the least positive subnormal. `roundoff` reads its value as one over a natural power of
 two, which the analysis treats as exact natural-number data, and takes its finiteness from
 FloatLib's `isFinite_ofNatBits_one`. Whether or not `1e-6` rounds to zero, `isFinite_defaultEpsilon`
-in `TorchLean.Verify.RuntimeApprox.Roundoff.Mixed` proves that `Context.defaultEpsilon` is finite.
+in `TorchLean.Verify.RuntimeApprox.Roundoff.Mixed` proves that `Algebraic.defaultEpsilon` is finite.
 
 When the cast of a count overflows, the configured `Context.sqrtNat` rounds the rational square
 root of the count (`Model.AlgebraicRounding.sqrtRat`) without casting it, and the attention scale

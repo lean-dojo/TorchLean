@@ -5,7 +5,6 @@ import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
-import TorchLean.NN.Data.Synthetic
 import TorchLean.NN.Data.CausalLM
 import TorchLean.NN.Models.KAN
 import TorchLean.NN.Models.CNN
@@ -29,7 +28,10 @@ import TorchLean.NN.Text.Generation
 import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
 import TorchLean.NN.Data.Image
-import TorchLean.NN.AdjointOp
+import TorchLean.NN.Op.Pointwise.Everywhere
+import TorchLean.NN.Op.Pointwise.Domain
+import TorchLean.NN.Op.Pointwise.Binary
+import TorchLean.NN.Op.Pointwise.ForwardMode
 import TorchLean.NN.FDeriv
 import TorchLean.NN.Gradients.Linear
 import TorchLeanBlueprint.Bib
@@ -42,8 +44,8 @@ open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
 open TorchLean (Ops)
-open AdjointOp Tape
-open Tensor.Rep (dot)
+open Tape
+open Tape.AdjointOp (mlp)
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 /-! Guide page: reverse-mode differentiation worked through small examples. -/
@@ -51,29 +53,51 @@ open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 #doc (Manual) "Differentiation" =>
 %%%
 tag := "autograd-walkthrough"
-file := "Differentiation-By-Example"
+file := "Differentiation"
 %%%
 
-Squaring two coordinates gives two outputs. To differentiate their sum, reverse mode starts with
-weight one on each output, and to give the second output ten times the influence, we change that
-weight to ten. Those weights form the output cotangent. Together with the function and its input,
-they determine the vector-Jacobian product.
+Let $`f:\mathbb R^n\to\mathbb R^m` be differentiable at $`x`, with derivative
+$`Df(x)\in\mathbb R^{m\times n}`. Automatic differentiation evaluates two linear maps of this
+derivative without forming the matrix. The Jacobian-vector product (JVP) and the vector-Jacobian
+product (VJP) are
 
-Keep the input fixed and change only the output cotangent. Which input gradient changes, and by
-how much? After that, an affine model with explicit parameters lets us calculate the loss,
-parameter gradient, and curvature by hand and compare them with the returned tensors.
+$$`\operatorname{JVP}_f(x,v)=Df(x)\,v,\qquad \operatorname{VJP}_f(x,w)=Df(x)^{\mathsf T}w,`
 
-After the command-line examples, the tensor calculations use:
+with a tangent $`v\in\mathbb R^n` and a cotangent $`w\in\mathbb R^m`. Forward mode computes the
+JVP alongside $`f(x)`. Reverse mode records the evaluation of $`f(x)` and then computes the VJP.
+For a scalar function ($`m=1`) the gradient is $`\nabla f(x)=\operatorname{VJP}_f(x,1)`, and the
+Hessian-vector product $`H_f(x)v` is the JVP of $`\nabla f` along $`v`. The chain rule
+$`D(g\circ f)(x)=Dg(f(x))\,Df(x)` makes both maps compositional:
+
+$$`
+\operatorname{JVP}_{g\circ f}(x,v)=\operatorname{JVP}_g\bigl(f(x),\operatorname{JVP}_f(x,v)\bigr),
+\qquad
+\operatorname{VJP}_{g\circ f}(x,w)=\operatorname{VJP}_f\bigl(x,\operatorname{VJP}_g(f(x),w)\bigr).
+`
+
+TorchLean represents a differentiable function as an `autograd.TensorFunction σ τ`, a program from
+shape `σ` to shape `τ` written against the operation interface `Ops`. The function transforms
+`autograd.grad`, `autograd.vjp`, `autograd.jacfwd`, `autograd.jacrev` and `autograd.hessian` take
+such a program and a point. The model transforms `autograd.Model.grad`, `vjp`, `jvp`, `hvp` and
+`jacrev` differentiate a model with respect to its parameters and its input. Each transform lowers
+the program once to a typed graph and runs a checked forward-mode or reverse-mode pass on it, and
+the Hessian transforms run the reverse pass over dual numbers. The derivative comes back as a
+value, with its shape in its type.
+
+The proofs follow the same structure. Each local rule satisfies an adjointness law between its
+forward-mode and reverse-mode maps, `AdjointOp.compose` shows that composition preserves the law,
+and {ref "autograd-proofs"}[Autograd Proofs] identifies the executed reverse sweep with the adjoint
+of Mathlib's Fréchet derivative. This page works through the API on small inputs whose derivatives
+can be computed by hand. Most tensor examples are evaluated at
 
 $$`x=(0.5,\,-1.2).`
 
-# Runnable Differentiation Examples
+# Runnable Examples
 
-There are two runnable examples:
+Two executables exercise the transforms from the command line:
 
 ```terminal
-# Compare tensor differentiation with differentiation of a
-# model loss.
+# Differentiate a tensor function and a model loss.
 scripts/lake.sh exe torchlean quickstart_autograd
 ```
 
@@ -90,7 +114,7 @@ gradient = [[1, 2]: [[-0.877432, 1.754865]], [1]: [-1.754865]]
 and
 
 ```terminal
-# Request directional derivatives and curvature without an
+# Directional derivatives and curvature, without an
 # optimizer update.
 scripts/lake.sh exe torchlean autograd_transforms
 ```
@@ -111,95 +135,91 @@ Their sources are {src "TorchLeanExamples/Quickstart/Autograd.lean"}[`Autograd.l
 and {src "TorchLeanExamples/DeepDives/AutogradTransforms.lean"}[`AutogradTransforms.lean`].
 
 The first transcript uses $`x=(1,2,3)`: `mean(x^2) = 4.666667` is $`(1+4+9)/3`, and the gradient is
-$`2x/3`. Its model result also depends on the weights drawn by `nn.build 0 (nn.linear 2 1)`.
-Reproducing `-0.877432` by hand would require those weights, the sample, and the loss. We set every
-parameter to a stated constant in the model calculations below, so the output and each derivative
-can be derived from those constants.
+$`2x/3`. Its model result depends on the weights drawn by `nn.build 0 (nn.linear 2 1)`, so it can't
+be reproduced by hand without them. The model calculations below set every parameter to a stated
+constant instead.
 
-In the second transcript, the Jacobian has one row per output of the square function. Its first row
-says that changing the first input changes only the first output, and the second row says the same
-for the second coordinate (with a negative slope at $`-1.2`). But the Hessian columns describe a
-different function, the scalar mean of those squares. Since that Hessian is the identity matrix,
-the mean's gradient changes by exactly the perturbation applied to the input. The final zero pack
-belongs to the detached loss, so compare it with the ordinary model gradient, not with a zero
-forward loss. These distinctions matter when several derivative objects appear in one log.
+In the second transcript the Jacobian of the elementwise square has one row per output, and
+$`\operatorname{diag}(2x_0,2x_1)` at $`x=(0.5,-1.2)` gives the two diagonal entries. The Hessian
+belongs to a different function, the scalar mean of the squares, whose gradient is $`x` and whose
+Hessian is therefore the identity. The zero pack is the gradient of a loss whose model output is
+detached. Its forward loss is unchanged, and only the derivative along the model output is removed.
 
-The last two calls differentiate model inputs, not parameters. Here the model applies $`\tanh` to
-each coordinate independently, so its mixed derivative in the two coordinate directions is zero.
-Repeating the first direction three times gives $`\tanh'''(0)=-2` in the first output and zero in
-the second. `autograd.model.derivative` takes one tensor of directions, whose leading axis chooses
-the derivative order. So two directions of shape `[2]` form a tensor of shape `[2, 2]`.
+The last two lines differentiate a model with respect to its input. The model applies $`\tanh`
+to each coordinate independently, so its mixed derivative in the two coordinate directions is zero,
+and the third derivative along the first coordinate is $`\tanh'''(0)=-2`.
+`autograd.Model.derivative` takes one tensor of directions, whose leading axis is the derivative
+order, so two directions of shape `[2]` form a tensor of shape `[2, 2]`.
 
-In that transcript, the affine model's initial state is seeded, whereas `agState` below replaces
-that state with constants. That's why its directional derivative is `0.011629` and the later
-fixed-state calculation gives `-0.004200`.
+The affine model in this transcript starts from seeded random parameters, while `agState` below
+fixes every parameter to `0.1`. That is why the transcript's directional derivative is `0.011629`
+and the later fixed-parameter calculation gives `-0.004200`.
 
-# The Differentiable Program Type
+# Differentiable Programs
 
-What gets differentiated isn't a `Tensor α σ → Tensor α τ`:
+The transforms don't differentiate a function `Tensor α σ → Tensor α τ`:
 
 ```lean (name := agFnType)
--- The two shapes describe the input and output, and the
--- interpreter is quantified inside.
-#check @autograd.Function
+#check @autograd.TensorFunction
 ```
 
 ```leanOutput agFnType (whitespace := lax)
-autograd.Function : Shape → Shape → Type 1
+autograd.TensorFunction : Shape → Shape → Type 1
 ```
 
-That declaration abbreviates this:
+The declaration is an abbreviation:
 
 ```
 -- Scalar and interpreter choices remain arguments of the
 -- program.
-abbrev Function (σ τ : Shape) :=
+abbrev TensorFunction (σ τ : Shape) :=
   ∀ {α : Type}, [TorchLean.Storage α] → [Context α] → {m : Type → Type} → [Monad m] →
       [TorchLean.Ops (m := m) (α := α)] →
       TorchLean.Ops.Ref (m := m) (α := α) σ →
       m (TorchLean.Ops.Ref (m := m) (α := α) τ)
 ```
 
-The quantifiers separate the program from the scalar representation and execution machinery.
+Each binder separates the program from one part of its execution.
 
-`{α : Type}` with `[Storage α]` and `[Context α]` means the function doesn't know its scalar type:
-the same source text runs at `Float`, at software binary32, and at `ℝ` for proofs.
+- `{α : Type}` with `[Storage α]` and `[Context α]` abstracts the scalar type. The same program
+  runs at `Float`, at software binary32, and at `ℝ` in proofs.
+- `{m : Type → Type}` with `[Monad m]` abstracts how operations are executed or recorded: on an
+  eager tape, into a typed graph, or by a pure interpreter.
+- `[Ops (m := m) (α := α)]` is the operation interface. `Ops.apply` runs or records a registered
+  operator (`Op.add`, `Op.matmul`, `Op.relu`, `Op.detach` and the others) at a scalar with the
+  capability the operator needs. An interpreter may refuse an operator it doesn't implement: the
+  typed graph refuses one without a forward-mode rule (`Op.Rule.jvp?`).
+- `Ops.Ref … σ` is a handle whose shape is in its type, not a tensor. The program passes handles
+  between operations and cannot read their values. The one exception is `Ops.observe`, which reads
+  a scalar for eager control flow. The typed graph builder that the transforms use rejects it, with
+  the error `autograd: input-dependent scalar control requires an eager tape`.
 
-`{m : Type → Type}` with `[Monad m]` means it doesn't know how operations are being recorded. It
-could be building an eager tape, or a typed graph, or nothing at all.
+This is a typed tagless-final encoding {Informal.citep kiselyov2012}[]: the program is written
+against an abstract interpreter, and `autograd.grad` differentiates it by running it in a
+graph-building interpreter, not by inspecting Lean syntax. JAX also makes differentiation a
+transformation of functions instead of a method on tensors {Informal.citep jax2018}[]. JAX obtains
+the program by tracing a Python function into a jaxpr. In TorchLean the polymorphism is in the
+type, and Lean's elaborator instantiates it.
 
-`[Ops (m := m) (α := α)]` is the operation interface: `Ops.apply` runs or records a registered
-operator (`Op.add`, `Op.matmul`, `Op.relu`, `Op.detach`, and so on) on its arguments, at a scalar
-with the capability the operator needs. An interpreter can still refuse an operator it doesn't
-implement: the typed graph refuses one without a forward-mode rule, such as `Op.square`. A
-`Function` may only call operators through `Ops.apply`.
+Because a `TensorFunction` quantifies over `α`, it lives in `Type 1`, so it can't be stored in an
+`IO` reference or returned from `IO` without care. For the transforms, data-dependent control flow
+has to be expressed as an operation (a `clamp`, a mask, a `max`) instead of an `if` on an
+intermediate value. That restriction is what lets the same text be differentiated, proved about
+and executed at several scalar types.
 
-`Ops.Ref … σ` is a handle with a shape in its type, not a tensor. A function's
-body can pass handles around but can't look inside one.
+The transforms take the program at the scalar they run, `Program α [σ] τ`, and `autograd.hessian`
+takes it at dual scalars, `Program (Dual α) [σ] []`. A `TensorFunction` is passed as it is and
+instantiated there. A program that records a tensor of one fixed scalar type with `Ops.const` is
+accepted at that type only.
 
-A `Function` is a shape-correct program written against an abstract interpreter: a typed
-tagless-final encoding {Informal.citep kiselyov2012}[]. So `autograd.grad` doesn't inspect Lean
-source syntax. It applies the function to a graph-building interpreter, recording supported
-operations for differentiation. That's the same reason JAX made differentiation a function on
-functions instead of a method on a tensor {Informal.citep jax2018}[], reached by a different
-route: JAX traces a Python function into a jaxpr, whereas here the polymorphism is in the type and
-Lean's elaborator does the work.
+The shape indices also say which handle each operation returns. In `agSumSq` below, the input
+handle has shape `[2]`, squaring preserves it, and the reduction returns shape `[]`, which denotes
+a single scalar (not an empty tensor). Since the body never extracts a host array, the recorder
+keeps the dependence of the scalar result on both input coordinates. Computing with host arithmetic
+on extracted numbers would leave the recorded graph, and the derivative would be lost unless the
+new operation came with its own derivative rule.
 
-Because a `Function` is universally quantified over `α`, it lives in `Type 1`, so it can't be
-stored in an `IO` reference or returned from `IO` without care, and it can't branch on the numeric
-value of an intermediate tensor. Data-dependent control flow has to be expressed as an operation (a
-`clamp`, a mask, a `max`), not as an `if`. That restriction is what makes the same text
-differentiable, provable, and executable at three scalar types.
-
-A shape index tells the interpreter which kind of handle it must return. For `agSumSq`, the input
-handle has shape `[2]`, squaring preserves that shape, and reduction returns shape `[]`. That empty
-shape denotes one scalar value, not an empty tensor. The body never needs to extract a host array
-to make the reduction, so a recorder can retain the connection from the scalar result to both input
-coordinates. Extracting numbers and computing with ordinary host arithmetic would require a
-different interface and would lose that recorded connection unless a derivative rule were supplied
-for the new operation.
-
-# Scalar Gradients
+# Gradients
 
 Take
 
@@ -208,11 +228,9 @@ $$`f(x_0,x_1)=\frac{x_0^2+x_1^2}{2},`
 which in TorchLean is a two-line `do` block, and differentiate it:
 
 ```lean (name := agGrad)
--- Keep the input fixed so the mean reduction and its
--- gradient can be checked together.
 def agX : Tensor Float [2] := [0.5, -1.2]
 
-def agSumSq : autograd.Function [2] [] := fun x => do
+def agSumSq : autograd.TensorFunction [2] [] := fun x => do
   let squared ← nn.functional.square x
   nn.functional.mean squared
 
@@ -228,24 +246,21 @@ value    = 0.845000
 gradient = [0.500000, -1.200000]
 ```
 
-By hand, $`f(x)=(0.25+1.44)/2=0.845` and $`\nabla f(x)=x=(0.5,-1.2)`. Both agree.
+By hand, $`f(x)=(0.25+1.44)/2=0.845` and $`\nabla f(x)=x=(0.5,-1.2)`. Replacing `mean` with `sum`
+leaves the square rule unchanged and doubles the gradient.
 
-Replacing `mean` with `sum` leaves the square rule unchanged but doubles the final gradient.
-
-The signature explains the `(value := true)`:
+The signature explains `(value := true)`:
 
 ```lean (name := agGradSig)
--- The value option changes the result type, so callers
--- cannot confuse a pair with a gradient.
 #check @autograd.grad
 ```
 
 ```leanOutput agGradSig (whitespace := lax)
 @autograd.grad : {σ : Shape} →
-  autograd.Function σ [] →
-    {α : Type} →
-      [inst : Storage α] →
-        [Context α] →
+  {α : Type} →
+    [inst : Storage α] →
+      [inst_1 : Context α] →
+        Program α [σ] [] [] Unit →
           Tensor α σ →
             (value : optParam Bool false) →
               IO
@@ -254,25 +269,21 @@ The signature explains the `(value := true)`:
                 | true => Tensor α σ × Tensor α [])
 ```
 
-The return type is computed from `value`. With its default `false`, the result is just the
-input-shaped gradient. With `true`, it's a pair containing that gradient and the scalar forward
-value (often called the primal). A caller can request both results from one evaluation, and the
-type records which form was requested.
+The return type is computed from `value`. With the default `false` the result is the input-shaped
+gradient. With `true` it is the pair of that gradient and the scalar forward value (the primal),
+both from one evaluation, in the order `(gradient, value)`. The `IO` in the result lets the
+transform build and run its graph and report failures. The tensor it returns is an ordinary value,
+not a mutable gradient buffer. The polymorphic signature also doesn't promise that every
+interpreter implements every operator: the selected interpreter must support the operations the
+function calls.
 
-Watch the order of the pair at the call site: `(gradient, value)`, with the input-shaped object
-first. `IO` in the signature lets the helper construct and execute its recorded computation and
-report failures, but it doesn't make the tensor itself a mutable gradient container. Nor does the
-polymorphic `Function` signature promise that every backend implements every primitive: the
-selected interpreter has to support the operations the function calls.
+## Comparison With PyTorch
 
-## PyTorch Gradients
-
-The same square in PyTorch exposes a small decimal difference in the second derivative entry. Its
-source is the input dtype, not the differentiation rule:
+The same computation in PyTorch prints a different second gradient component. The difference comes
+from the input dtype, not from differentiation:
 
 ```
-# Keep PyTorch's default float32 visible when comparing
-# printed derivatives.
+# PyTorch's default dtype is float32.
 import torch
 x = torch.tensor([0.5, -1.2], requires_grad=True)
 y = (x ** 2).mean()
@@ -284,38 +295,31 @@ print("%.6f" % y.item(), g.tolist())
 0.845000 [0.5, -1.2000000476837158]
 ```
 
-The value matches. But the gradient's second component doesn't print the same way, and the reason
-isn't automatic differentiation at all: `torch.tensor([0.5, -1.2])` is float32, and `-1.2` isn't a
-binary fraction, so the stored number is `-1.2000000476837158`. TorchLean's `Float` is binary64
-here, where the same literal rounds to something that prints as `-1.200000`. Neither library made
-an arithmetic mistake: they were asked to differentiate at slightly different points
-{Informal.citep goldberg1991}[]. {ref "floats"}[Floating-Point Semantics] is where this stops
-being a printing curiosity, and {ref "tensors-shapes"}[Tensors And Shapes] states which scalar
+`torch.tensor([0.5, -1.2])` is float32, and `-1.2` has no finite binary expansion, so the stored
+value is `-1.2000000476837158`. TorchLean's `Float` is binary64, where the same literal rounds to a
+value that prints as `-1.200000`. Both libraries differentiate correctly, at slightly different
+points {Informal.citep goldberg1991}[]. {ref "floats"}[Floating-Point Semantics] treats these
+representation effects in general, and {ref "tensors-shapes"}[Tensors] states which scalar
 contract each entry point uses.
 
-For a numerical comparison, first align the input dtype and then compare the stored values.
-Printing both answers to six places hides the distinction in this example, while printing many
-digits exposes it. Neither choice changes the derivative program. A tolerance comparison asks
-whether the numerical answers are sufficiently close for a stated purpose, and a bit comparison
-asks whether the representations agree exactly. Those are useful but different questions, even
-before a reduction tree or a GPU kernel enters the calculation.
+A numerical comparison should therefore align the input dtype first. Printing six digits hides the
+difference in this example, and printing all digits shows it. A tolerance comparison asks whether
+two results are close enough for a stated purpose, and a bitwise comparison asks whether their
+representations agree. Both are useful, and they answer different questions even before a
+reduction order or a GPU kernel is involved.
 
 # Vector-Jacobian Products
 
-For
-
-$$`f:\mathbb R^n\to\mathbb R^m`
-
-with Jacobian $`J_f(x)\in\mathbb R^{m\times n}`, reverse mode accepts an output cotangent
-$`\bar y\in\mathbb R^m` and returns
+For $`f:\mathbb R^n\to\mathbb R^m` with Jacobian $`J_f(x)\in\mathbb R^{m\times n}`, reverse mode
+takes an output cotangent $`\bar y\in\mathbb R^m` and returns
 
 $$`\bar x=J_f(x)^{\mathsf T}\bar y.`
 
-The cotangent assigns a weight to each output component. Holding those weights fixed, the VJP is
-the input gradient of their weighted sum. No Jacobian is built. One reverse traversal costs about
-what one forward evaluation costs, whatever
-$`n` is, which is the fact that makes training large models possible at all
-{Informal.citep baydin2018}[].
+Equivalently, $`\bar x` is the gradient of the scalar $`\langle\bar y,f(x)\rangle` with
+$`\bar y` held fixed. The Jacobian is never formed, and one reverse pass costs a small constant
+multiple of one forward evaluation, independent of $`n` {Informal.citep baydin2018}[]. This is why
+reverse mode is the standard way to compute gradients of a scalar loss with respect to many
+parameters.
 
 Take the elementwise square
 
@@ -323,12 +327,10 @@ $$`g(x_0,x_1)=(x_0^2,x_1^2),
 \qquad
 J_g(x)=\begin{bmatrix}2x_0&0\\0&2x_1\end{bmatrix},`
 
-and pull two different cotangents back through it:
+and pull back two cotangents:
 
 ```lean (name := agVjp)
--- Changing only the output cotangent isolates the weighting
--- performed by reverse mode.
-def agSquare : autograd.Function [2] [2] := fun x =>
+def agSquare : autograd.TensorFunction [2] [2] := fun x =>
   nn.functional.square x
 
 #eval show IO Unit from do
@@ -345,48 +347,44 @@ seed (1, 1)  -> [1.000000, -2.400000]
 seed (1, 10) -> [1.000000, -24.000000]
 ```
 
-$`J_g(x)^{\mathsf T}(1,1)=(2\cdot0.5,\,2\cdot(-1.2))=(1,-2.4)`, and scaling the second seed
-component by ten scales the second output by ten. PyTorch reports the same two vectors from
-`torch.autograd.grad(out, x, grad_outputs=seed)`.
+$`J_g(x)^{\mathsf T}(1,1)=(2\cdot0.5,\,2\cdot(-1.2))=(1,-2.4)`. Scaling the second component of the
+cotangent by ten scales the second component of the result by ten, since $`J_g(x)` is diagonal.
+PyTorch reports the same two vectors from `torch.autograd.grad(out, x, grad_outputs=seed)`.
 
-`autograd.vjp` takes this cotangent as an argument, with the output shape:
+`autograd.vjp` takes the cotangent as an argument of the output shape:
 
 ```lean (name := agVjpSig)
--- The seed has output shape, while the returned sensitivity
--- has input shape.
 #check @autograd.vjp
 ```
 
 ```leanOutput agVjpSig (whitespace := lax)
 @autograd.vjp : {σ τ : Shape} →
-  autograd.Function σ τ →
-  {α : Type} → [inst : Storage α] → [Context α] →
-  Tensor α σ → Tensor α τ → IO (Tensor α σ)
+  {α : Type} →
+    [inst : Storage α] → [inst_1 : Context α] → Program α [σ] τ [] Unit →
+      Tensor α σ → Tensor α τ → IO (Tensor α σ)
 ```
 
-Input, output cotangent, and result: `Tensor α σ`, `Tensor α τ`, `Tensor α σ`. Handing in a seed of
-the wrong shape is a compile error, not a runtime broadcast.
+The input, the cotangent and the result have types `Tensor α σ`, `Tensor α τ` and `Tensor α σ`, so
+a cotangent of the wrong shape is a type error, not a runtime broadcast.
 
-A scalar gradient is the special case in which the output has one coordinate and its cotangent is
-one. In the real linear pullback, a zero cotangent returns zero even when the function itself is
-sensitive to its inputs. Executable rules at singular or nonfinite values need separate care (an
-intermediate expression such as `0 * Inf` can produce NaN). So the seed is part of the meaning of a
-VJP, not an incidental implementation argument. That role also explains why an output-shaped seed
-is enough: the reverse traversal combines its weights with local rules without allocating a matrix
-with one entry for every input/output pair.
+A gradient is the special case of a scalar output with cotangent one. The cotangent is part of the
+definition of a VJP: over the reals a zero cotangent gives a zero result even where $`f` is
+sensitive to its inputs. In floating point, rules evaluated at singular or nonfinite values need
+more care, since an intermediate such as `0 * Inf` produces NaN. An output-shaped cotangent is
+also all the reverse pass needs: it combines the cotangent with the local rules without allocating
+a matrix with one entry per input/output pair.
 
-# Full Jacobians And Signed Zero
+# Jacobians and Signed Zeros
 
-Sometimes the whole Jacobian is what you want. TorchLean builds it both ways:
+When the whole Jacobian is needed, TorchLean computes it in either mode:
 
-- `jacfwd` runs forward mode once per input coordinate.
-- `jacrev` runs reverse mode once per output coordinate.
+- `jacfwd` runs one forward-mode pass per input coordinate.
+- `jacrev` runs one reverse-mode pass per output coordinate.
 
-Both return a tensor whose output axes come first, followed by the input axes.
+Both lower the program once and return a tensor whose output axes come first, followed by the
+input axes.
 
 ```lean (name := agJac)
--- Compute both orientations of the same Jacobian to expose
--- their numerical conventions.
 #eval show IO Unit from do
   let forward ← autograd.jacfwd agSquare agX
   let reverse ← autograd.jacrev agSquare agX
@@ -399,47 +397,43 @@ jacfwd [[1.000000, 0.000000], [-0.000000, -2.400000]]
 jacrev [[1.000000, 0.000000], [0.000000, -2.400000]]
 ```
 
-Both transforms recover $`\operatorname{diag}(1,-2.4)` as a `Tensor Float [2, 2]`. For higher-rank
-inputs and outputs, the concatenated shape preserves their axes.
+Both compute $`\operatorname{diag}(1,-2.4)` as a `Tensor Float [2, 2]`. For inputs and outputs of
+higher rank the concatenated shape keeps all their axes.
 
-Look at the first column: `-0.000000`. That off-diagonal entry is negative zero, and it's negative
-because forward mode computed $`2x_1\cdot 0 = 2\cdot(-1.2)\cdot 0`, whose IEEE 754 result is $`-0`.
-Reverse-mode accumulation can add a $`-0` contribution to an initial $`+0`, producing $`+0`.
-Reversing the order of multiplication alone wouldn't change its sign. PyTorch does the same thing
-with the following signed-zero entries:
+The off-diagonal entry `-0.000000` at $`(1,0)` in the forward-mode result is a negative zero.
+Forward mode computes it as $`2x_1\cdot 0 = 2\cdot(-1.2)\cdot 0`, which is $`-0` in IEEE 754
+arithmetic. Reverse mode forms the same product at the transposed entry $`(0,1)`, where
+accumulation can add it to an initial $`+0`, and $`(+0)+(-0)=+0` under round-to-nearest.
+PyTorch's `jacfwd` has the same negative zero at $`(1,0)`, and its `jacrev` keeps the $`-0`
+product at $`(0,1)`:
 
 ```
 jacfwd = [[1.0, 0.0], [-0.0, -2.4000000953674316]]
 jacrev = [[1.0, -0.0], [0.0, -2.4000000953674316]]
 ```
 
-IEEE equality treats `-0.0` and `0.0` as equal, but their bits differ. Operations such as
-reciprocal, copy-sign, and some elementary functions expose that distinction, and even adding a
-signed zero can change a zero result's sign. Over the reals, the Jacobian doesn't record it.
-{ref "floats"}[Floating-Point Semantics] explains why numerical equality and bit equality must be
-reported separately.
+IEEE equality treats `-0.0` and `0.0` as equal, but their bit patterns differ, and operations such
+as reciprocal and copy-sign distinguish them. Over the reals the Jacobian has no signed zeros.
+{ref "floats"}[Floating-Point Semantics] explains why numerical equality and bitwise equality have
+to be reported separately.
 
-Choosing between the two modes is a shape question. Forward mode costs one pass per input
-coordinate, reverse mode one pass per output coordinate, so a function from many inputs to one
-scalar wants `jacrev`, and one from a few inputs to many outputs wants `jacfwd`. Either way,
-choosing the cheaper mode takes $`\min(n,m)` directional passes, with storage for $`nm` entries.
-Most scalar-loss training needs only one VJP instead.
+The choice between the modes depends on the shape of the function. Forward mode costs one pass per
+input coordinate and reverse mode one pass per output coordinate, so `jacrev` suits many inputs and
+few outputs, and `jacfwd` suits few inputs and many outputs. Either way the cheaper mode takes
+$`\min(n,m)` passes and stores $`nm` entries.
 
-For this two-coordinate function, the full Jacobian occupies four entries although only two are
-nonzero. A function from an image tensor to ten scores would retain the image axes after a leading
-score axis, so materializing the Jacobian would store ten image-sized arrays. If the next
-computation only needs a weighted sum of those scores, one VJP computes precisely that combination.
-So the choice depends on the derivative information the caller needs, as well as on which mode
-takes fewer passes.
+Often the full Jacobian isn't needed at all. For a function from an image to ten class scores, the
+Jacobian holds ten image-sized arrays. If the next computation needs only a weighted sum of the
+scores, one VJP computes exactly that combination. Training on a scalar loss needs only the VJP
+with cotangent one, that is, the gradient.
 
-# Gradient Return Values And Accumulation
+# Gradients as Values
 
-PyTorch's usual training-loop idiom stores gradients on tensors. Two backward calls without
-clearing that storage show its accumulation behavior:
+In PyTorch's usual training loop, gradients are stored on tensors. Two backward calls without
+clearing that storage show how it accumulates:
 
 ```
-# Rebuild the forward expression but retain the same leaf
-# gradient buffer.
+# Two backward passes into the same leaf gradient buffer.
 xa = torch.tensor([0.5, -1.2], requires_grad=True)
 (xa ** 2).mean().backward()
 print("after one backward :", xa.grad.tolist())
@@ -456,35 +450,31 @@ after two backwards: [1.0, -2.4000000953674316]
 after zeroing      : [0.5, -1.2000000476837158]
 ```
 
-The second reverse pass didn't report the second gradient. It added to the first one, because
-`.grad` is a mutable buffer that `backward` accumulates into. That behavior is deliberate and
-useful in PyTorch: it's how gradient accumulation over microbatches works, and how a parameter
-shared between two subgraphs collects both contributions {Informal.citep pytorch2019}[]. But it's
-also a source of training mistakes, such as a forgotten `optimizer.zero_grad()`, which doesn't
-crash and doesn't warn. It quietly trains a different model.
+The second backward call adds to the first result because `.grad` is a mutable buffer that
+`backward` accumulates into. PyTorch does this deliberately: it is how gradients are accumulated
+over microbatches, and how a parameter shared between two subgraphs collects both contributions
+{Informal.citep pytorch2019}[]. It is also behind a familiar training error, a forgotten
+`optimizer.zero_grad()`, which raises no error and trains with the wrong gradient.
 
-TorchLean's transforms return the derivative as a value. There's no `.grad` field to clear, and
-repeating this fixed square query returns a fresh result instead of adding to a retained gradient.
-Stochastic programs also require the same random state for a reproducibility comparison. To
-accumulate across microbatches, you add the returned packs yourself.
+TorchLean's transforms return the derivative as a value. There is no `.grad` field to clear, and
+repeating the query above returns the same result instead of adding to a retained gradient.
+(Stochastic programs also need the same random state for two queries to agree.) Accumulating over
+microbatches means adding the returned gradient packs explicitly.
 
-You supply the function to differentiate and pass the resulting gradient to its consumer. In a
-language where values are immutable and sharing is managed by reference counting
-{Informal.citep immutablebeans2019}[], returning the pack can avoid a copy when ownership permits
-buffer reuse. But the actual allocation cost depends on the operations that build and consume the
-pack. {ref "runtime-autograd"}[Runtime and Autograd] shows the tape underneath, where accumulation
-across several consumers of one value is the same addition PyTorch performs, at a different level.
+Lean values are immutable and their sharing is managed by reference counting
+{Informal.citep immutablebeans2019}[], so a returned pack can be updated in place when it is not
+shared. The actual allocation cost depends on the operations that build and consume the pack.
+{ref "runtime-autograd"}[Runtime and Autograd] shows the tape underneath, where contributions from
+several consumers of one value are added within one reverse pass, as PyTorch adds them.
 
-# Parameter VJPs
+# Model VJPs
 
 Take the affine model
 
 $$`y=Wx+b,\qquad W\in\mathbb R^{3\times2},\ b\in\mathbb R^3,`
 
-with every entry of $`W` and $`b` set to $`0.1`. These fixed parameters let us calculate the
-forward value and all three parts of the pullback.
-
-For an output cotangent $`\bar y`, calculus gives three derivatives:
+with every entry of $`W` and $`b` set to $`0.1`, so that the forward value and all three parts of
+the pullback can be computed by hand. For an output cotangent $`\bar y`,
 
 $$`
 \bar W=\bar y\,x^{\mathsf T},
@@ -494,19 +484,17 @@ $$`
 \bar x=W^{\mathsf T}\bar y.
 `
 
-With $`\bar y=(1,1,1)`, that predicts every row of $`\bar W` equal to $`x=(0.5,-1.2)`, every
-component of $`\bar b` equal to one, and $`\bar x=(0.3,0.3)` because each column of $`W` sums to
-$`0.3`. One reverse pass, all three:
+With $`\bar y=(1,1,1)`, every row of $`\bar W` equals $`x=(0.5,-1.2)`, every component of
+$`\bar b` is one, and $`\bar x=(0.3,0.3)` because each column of $`W` sums to $`0.3`. One reverse
+pass computes all three:
 
 ```lean (name := agModelVjp)
--- Build the parameter layout once, then replace
--- initialization with known values.
 def agModel : nn.Sequential [2] [3] :=
   nn.build 0 (nn.linear 2 3)
 
 /-- Every weight and bias pinned to `0.1`, so the numbers
 below can be checked by hand. -/
-def agState : autograd.model.State agModel Float :=
+def agState : autograd.Model.State agModel Float :=
   .fill 0.1
 
 def agIn : Tensor Float [2] := [0.5, -1.2]
@@ -514,7 +502,7 @@ def agIn : Tensor Float [2] := [0.5, -1.2]
 #eval show IO Unit from do
   let ones : Tensor Float [3] := [1.0, 1.0, 1.0]
   let (stateGrad, inputGrad) ←
-    autograd.model.vjp agModel agState agIn ones
+    autograd.Model.vjp agModel agState agIn ones
   IO.println s!"state gradient = {reprStr stateGrad}"
   IO.println s!"input gradient = {reprStr inputGrad}"
 ```
@@ -526,43 +514,38 @@ state gradient = [[3, 2]: [[0.500000, -1.200000],
 input gradient = [0.300000, 0.300000]
 ```
 
-One call returns all three predictions. PyTorch's
-`torch.autograd.grad(out, [lin.weight, lin.bias, xi], grad_outputs=torch.ones(3))` returns the same
-three objects with the same numbers.
+PyTorch's `torch.autograd.grad(out, [lin.weight, lin.bias, xi], grad_outputs=torch.ones(3))`
+returns the same three tensors.
 
-Those printed shape tags correspond to the return type:
+The printed shape tags follow the return type:
 
 ```lean (name := agModelVjpSig)
--- One reverse pass returns both model-state and input
--- sensitivities.
-#check @autograd.model.vjp
+#check @autograd.Model.vjp
 ```
 
 ```leanOutput agModelVjpSig (whitespace := lax)
-@autograd.model.vjp : {σ τ : Shape} →
+@autograd.Model.vjp : {σ τ : Shape} →
   (model : nn.Sequential σ τ) →
   {α : Type} → [inst : Storage α] → [Context α] →
-  autograd.model.State model α → Tensor α σ →
-  Tensor α τ →
-  IO (autograd.model.State model α × Tensor α σ)
+  autograd.Model.State model α → Tensor α σ →
+  Tensor α τ → optParam nn.Mode nn.Mode.eval →
+  IO (autograd.Model.State model α × Tensor α σ)
 ```
 
-The returned state gradient has type `autograd.model.State model α` (the same type as the
-parameters that went in). That pack checks the parameters' ordered shape list, but it can't detect
-a semantic swap between gradients for two parameters with equal shapes. And since the input
-gradient is returned alongside the state gradient, both results come from the same reverse pass.
+The state gradient has type `autograd.Model.State model α`, the type of the parameters themselves.
+That type fixes the ordered list of parameter shapes, so it rules out a gradient of the wrong
+shape, though not a swap between two parameters of equal shape. The state gradient and the input
+gradient come from the same reverse pass.
 
-For a model with persistent state, `State` can also include buffers. The model transform computes
-sensitivities for the state entries, while the optimizer's trainability mask separately determines
-which entries it updates. A derivative result by itself isn't an instruction to modify every state
-tensor.
+For a model with persistent state, `State` can also hold buffers. The model transforms compute
+derivatives for every state entry, and the optimizer's trainability mask separately decides which
+entries are updated.
 
-# Loss And Parameter Gradients
+# Loss Gradients
 
 A loss determines the output cotangent. Write the model output as $`\widehat y=F_\theta(x)` and the
-target as $`y`, with the same shape. The Jacobian $`J_{F_\theta}^{\theta}(x)` measures how that
-output changes with the parameters $`\theta`, and the chain rule pulls the loss's output gradient
-back through this Jacobian:
+target as $`y`, with the same shape. With $`J_{F_\theta}^{\theta}(x)` the Jacobian of the output
+with respect to the parameters $`\theta`, the chain rule gives
 
 $$`
 \nabla_\theta L
@@ -571,26 +554,24 @@ J_{F_\theta}^{\theta}(x)^{\mathsf T}\,
 \nabla_{\widehat y}L(\widehat y,y).
 `
 
-With all parameters at $`0.1` and $`x=(0.5,-1.2)`, the model output is
-$`0.1\cdot0.5+0.1\cdot(-1.2)+0.1=0.03` in each of the three components. Against the target
-$`(0.7,0.1,-0.5)` the residuals are $`(-0.67,-0.07,0.53)`, so the mean squared error is
+With all parameters at $`0.1` and $`x=(0.5,-1.2)`, each of the three output components is
+$`0.1\cdot0.5+0.1\cdot(-1.2)+0.1=0.03`. Against the target $`(0.7,0.1,-0.5)` the residuals are
+$`(-0.67,-0.07,0.53)`, so the mean squared error is
 
 $$`\frac{0.4489+0.0049+0.2809}{3}=0.2449,`
 
-and the output gradient of the mean squared error is $`\tfrac23(\widehat y-y)`, that is
-$`(-0.446\overline6,\,-0.046\overline6,\,0.353\overline3)`:
+and its output gradient is
+$`\tfrac23(\widehat y-y)=(-0.446\overline6,\,-0.046\overline6,\,0.353\overline3)`:
 
 ```lean (name := agModelGrad)
--- The loss supplies the output cotangent from prediction
--- errors against this target.
 def agTarget : Tensor Float [3] := [0.7, 0.1, -0.5]
 
-def agMse : autograd.model.Loss [3] [3] :=
-  autograd.model.Loss.mse
+def agMse : autograd.Model.Loss [3] (.value [3]) :=
+  autograd.Model.Loss.mse
 
 #eval show IO Unit from do
   let (gradient, lossValue) ←
-    autograd.model.grad agModel agMse agState agIn agTarget
+    autograd.Model.grad agModel agMse agState agIn agTarget
       (value := true)
   IO.println s!"loss     = {lossValue}"
   IO.println s!"gradient = {reprStr gradient}"
@@ -603,58 +584,58 @@ gradient = [[3, 2]: [[-0.223333, 0.536000],
   [3]: [-0.446667, -0.046667, 0.353333]]
 ```
 
-PyTorch's `mse_loss` and `torch.autograd.grad` return `0.244900` and the same two arrays.
+PyTorch's `mse_loss` with `torch.autograd.grad` returns `0.244900` and the same two arrays.
 
-Here the bias gradient is the output gradient. Each weight row is the corresponding bias gradient
-times $`x`: $`-0.446\overline6\cdot0.5=-0.223\overline3` and $`-0.446\overline6\cdot(-1.2)=0.536`.
-That's $`\bar W=\bar y\,x^{\mathsf T}` again, this time with $`\bar y` supplied by the loss instead
-of by us.
+The bias gradient equals the output gradient, and each weight row is the corresponding bias
+gradient times $`x`, for example $`-0.446\overline6\cdot0.5=-0.223\overline3` and
+$`-0.446\overline6\cdot(-1.2)=0.536`. This is $`\bar W=\bar y\,x^{\mathsf T}` again, with
+$`\bar y` now supplied by the loss.
 
-## The Outer-Product Gradient Theorem
+## The Outer-Product Rule
 
-That outer-product rule also describes the final layer of a two-layer ReLU network. Write
+The same rule gives the gradient of the last layer of a two-layer ReLU network. Write
 $`a_1=\operatorname{ReLU}(W_1x+b_1)` for the hidden activation and $`y=W_2a_1+b_2` for the output.
-For the derivative with respect to $`W_2`, $`a_1` is fixed (it plays the role that $`x` played in
-our affine example). Then the mean squared error supplies the output gradient $`\bar y`, giving
+With respect to $`W_2`, the activation $`a_1` is a constant input to the last layer, so
 $`\bar W_2=\bar y\,a_1^{\mathsf T}`.
 
-{src "TorchLean/NN/Gradients/Linear.lean"}[`Linear.lean`] states this rule for the
-derivative specification of a linear layer, with the layer input in the role of $`a_1`:
+{src "TorchLean/NN/Gradients/Linear.lean"}[`Linear.lean`] states this rule for the derivative
+specification of a linear layer, with the layer input in the role of $`a_1`:
 
 ```lean (name := agFDeriv)
--- The outer-product rule of the derivative specification,
--- independent of a floating-point run.
-#check @Linear.weightsDeriv_apply
+-- A statement about the specification over ℝ, independent
+-- of any floating-point run.
+#check @Linear.batchBackwardWeight_scalar_apply
 ```
 
 ```leanOutput agFDeriv (whitespace := lax)
-@Linear.weightsDeriv_apply :
+@Linear.batchBackwardWeight_scalar_apply :
   ∀ {inDim outDim : ℕ} (x : Tensor ℝ [inDim])
     (δ : Tensor ℝ [outDim]) (i : Fin outDim) (j : Fin inDim),
-  (Linear.weightsDeriv x δ).get2 i j = δ.getScalar i * x.getScalar j
+  (Linear.batchBackwardWeight [] x δ).get2 i j = δ.getScalar i * x.getScalar j
 ```
 
-Entry $`(i,j)` of the weight gradient is $`\delta_i x_j`. With $`\delta=\bar y` and $`x=a_1`, that
-is $`\bar W_2=\bar y\,a_1^{\mathsf T}`. It is an identity of the specification, not a statement
-about a derivative. The derivative theorems use Mathlib's Fréchet derivative and adjoint
-{Informal.citep mathlib2020}[]. `VJPOp.mlp_backward_eq_fderiv`, shown below,
-equates the spec-level backward pass of a two-layer ReLU network with the adjoint of its
-derivative. `Tape.Graph.backwardDenseAll_eq_fderiv` proves the same identity for the
-executed backward sweep on a lowered graph, at an input where the graph's nodes are differentiable.
+Entry $`(i,j)` of the weight gradient is $`\delta_i x_j`, so with $`\delta=\bar y` and $`x=a_1`
+it is $`\bar W_2=\bar y\,a_1^{\mathsf T}`. This theorem is an identity about the specification
+and says nothing about derivatives by itself. The derivative theorems use Mathlib's Fréchet
+derivative and adjoint {Informal.citep mathlib2020}[]. `Tape.AdjointOp.mlp_backward_eq_fderiv`,
+shown below, proves that the specification's backward pass of a two-layer ReLU network is the
+adjoint of its derivative. `Tape.Graph.backwardDenseAll_eq_fderiv` proves the same identity for the
+executed backward sweep of a lowered `Tape.Graph` over `ℝ`, at an input where the graph's nodes
+are differentiable (`GraphData.FDerivCorrectAt`).
 
-For one input the runtime printed `-0.223333`, while the theorem establishes the outer-product
-formula for all inputs over `ℝ`. Connecting a floating-point execution to this real-valued
-statement also requires a refinement argument about rounding (developed in
-{ref "fp32-soundness"}[Float32 Soundness]).
+The runtime printed `-0.223333` for one input in binary64, and the theorem establishes the
+outer-product formula for all inputs over `ℝ`. Relating a floating-point run to the real-valued
+statement takes a separate rounding argument, developed in {ref "fp32-soundness"}[Float32
+Soundness].
 
-# ReLU Derivatives At Zero
+# ReLU at Zero
 
-ReLU has no derivative at zero, but autograd still has to return something. TorchLean returns zero:
+ReLU is not differentiable at zero, and an autograd system still has to return a value there.
+TorchLean returns zero:
 
 ```lean (name := agKink)
--- Include a zero input to distinguish the selected ReLU
--- rule from its smooth branches.
-def agRelu : autograd.Function [3] [3] := fun x =>
+-- The middle input sits on the kink.
+def agRelu : autograd.TensorFunction [3] [3] := fun x =>
   Ops.apply .relu (x, ())
 
 #eval show IO Unit from do
@@ -668,65 +649,57 @@ def agRelu : autograd.Function [3] [3] := fun x =>
 relu vjp at (-1, 0, 1) = [0.000000, 0.000000, 1.000000]
 ```
 
-PyTorch prints `[0.0, 0.0, 1.0]` for the same input, so the convention agrees, and it's a
-convention: $`0`, $`1`, and $`\tfrac12` are all defensible choices at the kink, and different
-libraries have shipped different ones. Bolte and Pauwels' conservative-field model
-{Informal.citep bolte2020}[] is the modern justification for treating the returned value as a
-real derivative object, not as an error. It provides a framework for nonsmooth differentiation and
-convergence results under stated hypotheses, but it isn't an unconditional convergence guarantee
-for arbitrary selections or training.
+PyTorch prints `[0.0, 0.0, 1.0]` for the same input, so the two libraries use the same convention.
+Any value in $`[0,1]` is an element of the Clarke subdifferential at the kink. Bolte and Pauwels'
+conservative fields {Informal.citep bolte2020}[] justify treating such a selection as a generalized
+derivative, with convergence results for nonsmooth training under stated hypotheses. These results
+are not an unconditional guarantee for arbitrary selections.
 
-For the two-layer network, the theorem states the smoothness requirement as a hypothesis:
+The theorem for the two-layer network states its smoothness requirement as a hypothesis:
 
 ```lean (name := agKinkThm)
--- The nonzero-preactivation hypothesis is needed when the
--- derivative crosses ReLU.
-#check @VJPOp.mlp_backward_eq_fderiv
+#check @Tape.AdjointOp.mlp_backward_eq_fderiv
 ```
 
 ```leanOutput agKinkThm (whitespace := lax)
-@VJPOp.mlp_backward_eq_fderiv : ∀ {inDim hidDim outDim : ℕ}
+@AdjointOp.mlp_backward_eq_fderiv : ∀ {inDim hidDim outDim : ℕ}
   (l1 : Linear ℝ inDim hidDim)
   (l2 : Linear ℝ hidDim outDim) (x : Tensor ℝ [inDim]),
   (∀ (i : Fin hidDim),
-      have W1 := (Tensor.Rep.matrixEquiv ℝ hidDim inDim) l1.weights;
-      have b1 := l1.bias.getScalarE;
-      (Vec.affine W1 b1 x.getScalarE).ofLp i ≠ 0) →
+      have W1 := (Tensor.matrixEquiv ℝ hidDim inDim) l1.weight;
+      have b1 := l1.bias.vectorToVec;
+      (Vec.affine W1 b1 x.vectorToVec).ofLp i ≠ 0) →
     ∀ (δ : Tensor ℝ [outDim]),
-      ((mlp l1 l2).op.backward x δ).getScalarE =
-        (ContinuousLinearMap.adjoint (fderiv ℝ (Vec.mlp l1 l2) x.getScalarE))
-          δ.getScalarE
+      ((mlp l1 l2).op.backward x δ).vectorToVec =
+        (ContinuousLinearMap.adjoint (fderiv ℝ (Vec.mlp l1 l2) x.vectorToVec))
+          δ.vectorToVec
 ```
 
-The hypothesis says that no hidden pre-activation $`W_1x+b_1` sits exactly on the kink. Because the
-backward pass sends the cotangent through the ReLU derivative, the theorem is stated only where
-that derivative exists.
+The hypothesis requires every hidden pre-activation $`(W_1x+b_1)_i` to be nonzero. The backward
+pass multiplies the cotangent by the ReLU derivative, so the theorem is stated only where that
+derivative exists. A theorem covering the kink would have to say which generalized derivative it
+describes.
 
-A gradient's shape doesn't establish differentiability. Here the theorem excludes hidden
-pre-activations at zero. A theorem covering those points would need to state which generalized
-derivative it describes.
+In the three-entry example, the negative input gets zero because ReLU is locally constant there,
+and the positive input gets one because ReLU is locally the identity. The middle zero is the
+selected value at the boundary. A central finite difference at that point averages the two sides
+and reports $`\tfrac12`, so a gradient check at a nonsmooth point has to account for the selection
+before treating a mismatch as an implementation error.
 
-In the three-entry ReLU output, the negative input contributes zero because changing it slightly
-still leaves the activation at zero. The positive input contributes one because ReLU is locally the
-identity there. But the middle zero comes from the selected rule at the boundary. A finite
-difference centered on that boundary can average behavior from both sides and report a different
-number. Such a comparison must account for nonsmoothness before diagnosing the local rule as an
-implementation error.
+# Local Rules and Reverse Accumulation
 
-# Local Rules And The Global Reverse Pass
-
-At runtime each primitive contributes a forward value, references to its parents, and a local VJP
-rule. Reverse traversal seeds the output, applies the local rules in reverse topological order, and
-adds cotangents wherever several paths meet. To see why addition is necessary, consider
+At runtime each primitive contributes a forward value, references to its parents and a local VJP
+rule. The reverse pass seeds the output, applies the local rules in reverse topological order, and
+adds the cotangents wherever several paths meet. For
 
 $$`z=\tfrac12\!\left(x^2+x^2\right),`
 
-the two paths each contribute $`x`, so the gradient must be $`2x`:
+each of the two paths contributes $`x`, so the gradient is $`2x`:
 
 ```lean (name := agAccum)
--- Both square nodes depend on x, so their cotangents must
--- be added at that shared input.
-def agTwice : autograd.Function [2] [] := fun x => do
+-- Both square nodes read x, so their cotangents are added
+-- at that shared input.
+def agTwice : autograd.TensorFunction [2] [] := fun x => do
   let a ← nn.functional.square x
   let b ← nn.functional.square x
   let s ← Ops.apply .add (a, b, ())
@@ -741,30 +714,30 @@ def agTwice : autograd.Function [2] [] := fun x => do
 grad of mean(x^2 + x^2) = [1.000000, -2.400000]
 ```
 
-Exactly twice the `[0.500000, -1.200000]` from the single-path version. A tape that overwrote one
-parent contribution instead of adding would print `[0.500000, -1.200000]` here and would be wrong
-while every local rule was right. This accumulation occurs within one reverse pass, whenever a
-value has several consumers, and it's separate from retaining gradients across successive backward
-calls (as PyTorch's `.grad` buffers do).
+This is twice the single-path result `[0.500000, -1.200000]`. A reverse pass that overwrote one
+contribution instead of adding would print the single-path result here, even with every local rule
+correct. This accumulation happens within one reverse pass whenever a value has several consumers.
+It is a different mechanism from accumulating across backward calls, as PyTorch's `.grad` buffers
+do.
 
-Our proofs follow the same split into local rules plus a global traversal. The algebraic property
-each local rule must satisfy is adjointness of its forward and reverse derivatives:
+The proofs follow the same split into local rules and a global traversal. The property each local
+rule must satisfy is adjointness of its forward-mode and reverse-mode maps:
 
 ```lean (name := agVjpCorrect)
--- Read the three functions as the forward map, its chosen
--- JVP, and its chosen VJP.
+-- The first function is the selected JVP, the second the
+-- selected VJP.
 #check @Tape.IsAdjointPair
 ```
 
 ```leanOutput agVjpCorrect (whitespace := lax)
 @IsAdjointPair : {α : Type} →
   [inst : Storage α] → [CommSemiring α] → {σ τ : Shape} →
-  (Tensor α σ → Tensor α τ) →
   (Tensor α σ → Tensor α σ → Tensor α τ) →
   (Tensor α σ → Tensor α τ → Tensor α σ) → Prop
 ```
 
-The scalars `α` form any commutative semiring, and the rules below take `α := ℝ`. Unfolded, it is
+The scalars form a commutative semiring, and the rules below take `α := ℝ`. Unfolded, the
+definition says
 
 $$`
 \bigl\langle \operatorname{JVP}(x,dx),\,\delta\bigr\rangle
@@ -773,21 +746,17 @@ $$`
 \quad\text{for all }x,\ dx,\ \delta,
 `
 
-with $`\langle\cdot,\cdot\rangle` the tensor dot product. In words, forward mode and reverse mode
-are adjoint to each other. Identifying the chosen JVP with the analytic derivative requires a
-separate result. Once that's established, this is the Jacobian-transpose law
-$`\langle J\,dx,\delta\rangle=\langle dx,J^{\mathsf T}\delta\rangle`. We chose this adjointness
-form deliberately in preference to "the VJP equals the analytic Jacobian transpose": it's provable
-by algebra for elementwise rules, it's what the reverse pass needs in order to compose, and it
-makes sense for rules whose local derivative is a chosen mask instead of a classical derivative
-{Informal.citep pearlmutter2008}[].
+where $`\langle\cdot,\cdot\rangle` is the tensor dot product. Identifying the selected JVP with
+the analytic derivative is a separate result. Once it is established, this is the
+Jacobian-transpose law $`\langle J\,dx,\delta\rangle=\langle dx,J^{\mathsf T}\delta\rangle`. We
+state correctness as adjointness rather than as "the VJP equals the analytic Jacobian transpose"
+for three reasons: it is provable by algebra for elementwise rules, it is the property that
+composes along the reverse pass, and it makes sense for rules whose local derivative is a selected
+mask rather than a classical derivative {Informal.citep pearlmutter2008}[].
 
-A proved-correct operation bundles the forward map, the reverse rule, the forward rule, and the
-proof:
+`Tape.AdjointOp` bundles the forward map, the reverse rule, the forward-mode rule and the proof:
 
 ```lean (name := agOpSpec)
--- This bundle stores local derivative rules together with
--- their adjointness proof.
 #check @Tape.AdjointOp
 ```
 
@@ -796,34 +765,40 @@ AdjointOp : (α : Type) → [Storage α] → [CommSemiring α] →
   Shape → Shape → Type
 ```
 
+The operators of the operator table carry the same identity for the rules the runtimes execute.
+The `algebraic` certificate of `Op.square`, registered with `op_cert`, states that the forward-mode
+map `jvp?` of its rule in `Op.rule?` and its backward rule are adjoint at every shape:
+
 ```lean (name := agSquareCorrect)
--- The square rule preserves shape and supplies an
--- adjointness proof at every shape.
-#check @AdjointOp.square
+#check @Op.square_jvp_adjoint
 ```
 
 ```leanOutput agSquareCorrect (whitespace := lax)
-@square : {s : Shape} → AdjointOp ℝ s s
+@Op.square_jvp_adjoint : ∀ {s : Shape} (x dx δ : Tensor ℝ s),
+  let rule := Op.square.rule?.get ⋯;
+  Tensor.dotProduct (rule.jvp?.get ⋯ (x, ()) (dx, ())).1 δ =
+    dx.dotProduct (rule.backward (x, ()) (δ, ())).1
 ```
 
-The bundled proof specializes to the shape used in this example:
+It specializes to the shape of this example:
 
 ```lean (name := agAdjointThm)
--- Specialize the bundled identity without introducing a new
--- derivative assumption.
 /-- Adjointness for `square`, at the shape we use. -/
 theorem agSquareAdjoint (x dx delta : Tensor ℝ [2]) :
-    dot ((square (s := [2])).jvp x dx) delta =
-      dot dx
-        ((square (s := [2])).op.backward x delta) :=
-  (square (s := [2])).isAdjointPair x dx delta
+    let rule :=
+      (Op.square (s := [2])).rule? (α := ℝ) |>.get rfl
+    Tensor.dotProduct
+        ((rule.jvp?.get rfl) (x, ()) (dx, ())).1 delta =
+      Tensor.dotProduct dx
+        (rule.backward (x, ()) (delta, ())).1 :=
+  Op.square_jvp_adjoint x dx delta
 ```
 
-And the reverse-mode chain rule is a function on those bundles:
+The reverse-mode chain rule is a function on these bundles:
 
 ```lean (name := agCompose)
--- The intermediate shape is shared by the first output and
--- the second input.
+-- The intermediate shape τ is the first output and the
+-- second input.
 #check @AdjointOp.compose
 ```
 
@@ -834,50 +809,47 @@ And the reverse-mode chain rule is a function on those bundles:
   AdjointOp α σ υ
 ```
 
-Composing two proved operations produces a proved operation, with no new obligation for the caller:
+Composing two certified operations gives a certified operation, with no new proof obligation:
 
 ```lean (name := agChain)
--- Composition carries the adjointness evidence through both
--- chosen local rules.
-/-- ReLU followed by squaring, carrying its own proof. -/
-noncomputable def agReluSquare :
+/-- A linear layer followed by ReLU, carrying its own
+proof. -/
+noncomputable def agLinearRelu (layer : Linear ℝ 2 2) :
     Tape.AdjointOp ℝ [2] [2] :=
-  (AdjointOp.relu (α := ℝ) (s := [2])).compose
-    (square (s := [2]))
+  (AdjointOp.linear layer).compose
+    (AdjointOp.relu (α := ℝ) (s := [2]))
 
 /-- The composite obeys the same law. Nothing to prove here:
 `compose` already did it. -/
-theorem agChainAdjoint (x dx delta : Tensor ℝ [2]) :
-    dot (agReluSquare.jvp x dx) delta =
-      dot dx (agReluSquare.op.backward x delta) :=
-  agReluSquare.isAdjointPair x dx delta
+theorem agChainAdjoint (layer : Linear ℝ 2 2)
+    (x dx delta : Tensor ℝ [2]) :
+    Tensor.dotProduct
+        ((agLinearRelu layer).jvp x dx) delta =
+      Tensor.dotProduct dx
+        ((agLinearRelu layer).op.backward x delta) :=
+  (agLinearRelu layer).isAdjointPair x dx delta
 ```
 
-Primitive rules establish adjointness, `compose` establishes that composition preserves it, and the
-tape soundness results in {ref "autograd-proofs"}[Autograd Correctness] connect a recorded
-traversal to that composition.
-{src "TorchLean/NN/Tape/AdjointOp.lean"}[`AdjointOp.lean`]
-holds the interface, `compose`, and the bundles that need only commutative semiring algebra: ReLU
-and linear layers. Exact backends such as `ℚ` use them without real analysis.
-{src "TorchLean/NN/AdjointOp.lean"}[`AdjointOp.lean`] carries the
-bundles over `ℝ`: sigmoid, tanh, exp, square, and the total sum. The bundles for ReLU,
-sigmoid, tanh, exp, the total sum, softmax, log-softmax and the linear layer are also registered on
-the operator table the CPU tape records with: an `op_cert` certificate in
-{src "TorchLean/NN/Op/Certificates.lean"}[`Certificates.lean`] (such as
-`AdjointOp.relu_op`) states that the bundle's forward map and backward rule are those
-of the operator's rule in `Op.rule?` over the reals, at the bundle's shapes.
+Primitive rules establish adjointness, `compose` preserves it, and the tape soundness results in
+{ref "autograd-proofs"}[Autograd Proofs] connect a recorded traversal to that composition.
+{src "TorchLean/NN/Tape/AdjointOp.lean"}[`AdjointOp.lean`] holds the interface, `compose`, and the
+two bundles that need only commutative semiring algebra, ReLU and the linear layer, so exact
+scalars such as `ℚ` can use them without real analysis. Over `ℝ`, the operator table that the CPU
+tape records with has an `algebraic` certificate like `Op.square_jvp_adjoint` at every shape for
+the pointwise operators ReLU, sigmoid, tanh, exp, square, log, abs, reciprocal, square root (both
+variants) and division ({src "TorchLean/NN/Op/Pointwise/ForwardMode.lean"}[`ForwardMode.lean`]),
+for the sum and mean reductions in every reduction order that covers the reduced entries, for
+softmax and log-softmax at every axis, and for the linear layer at every leading shape.
 
-# `detach` And Gradient Flow
+# Stopping Gradients
 
-`autograd.model.Loss.detach` leaves the forward value alone and replaces the backward map by zero:
+`autograd.Model.Loss.detach` keeps the forward value and replaces the backward map by zero:
 
 ```lean (name := agDetach)
--- Stop the model-output path while retaining the same
--- prediction and target in the loss.
 #eval show IO Unit from do
-  let detached := autograd.model.Loss.detach agMse
+  let detached := autograd.Model.Loss.detach agMse
   let (gradient, lossValue) ←
-    autograd.model.grad agModel detached agState agIn
+    autograd.Model.grad agModel detached agState agIn
       agTarget (value := true)
   IO.println s!"detached loss     = {lossValue}"
   IO.println s!"detached gradient = {reprStr gradient}"
@@ -890,35 +862,34 @@ detached gradient = [[3, 2]: [[0.000000, 0.000000],
   [3]: [0.000000, 0.000000, 0.000000]]
 ```
 
-Detaching leaves the loss at `0.244900`, while every parameter gradient is zero. Both results
-matter: detach must preserve the forward value and remove the derivative contribution along this
-path.
+The loss is still `0.244900`, and every parameter gradient is zero: detach preserves the forward
+value and removes the derivative contribution along this path.
 
-Detach is used in target networks, stop-gradient estimators, contrastive objectives, and statistics
-that must not receive gradients. It changes the update rule without changing the forward scalar
-value. The resulting vector field need not be the gradient of any scalar objective, so adding a
-detach requires mathematical intent. {ref "runtime-autograd"}[Runtime and Autograd] shows the same
-idea one level down, where detach is a tape node that the reverse traversal never crosses.
+Stop-gradients appear in target networks, stop-gradient estimators, contrastive objectives, and
+statistics that must not receive gradients. They change the update rule without changing the
+forward value. The resulting vector field need not be the gradient of any scalar objective, so a
+detach changes the mathematics of the method and should be placed deliberately. Likewise, this zero
+gradient says nothing about whether the undetached loss is at a stationary point.
+{ref "runtime-autograd"}[Runtime and Autograd] shows the same operation on the tape, where detach
+is a node that the reverse traversal never crosses.
 
-This zero gradient doesn't establish that the original, undetached loss is at a stationary point.
+# JVPs and Hessian-Vector Products
 
-# JVPs And Hessian-Vector Products
-
-Forward mode computes $`J_f(x)v`, and composing it with reverse mode gives a Hessian-vector product
-$`H_f(x)v` without ever forming $`H_f(x)`, which is Pearlmutter's trick
-{Informal.citep pearlmutter2008}[]. For model parameters:
+Forward mode computes $`J_f(x)v`. Applying it to the gradient computed by reverse mode gives a
+Hessian-vector product $`H_f(x)v` without forming $`H_f(x)` {Informal.citep pearlmutter2008}[]. For
+model parameters:
 
 ```lean (name := agHvp)
--- Use one state-shaped direction for both the loss slope
--- and the change in its gradient.
+-- One state-shaped direction for both the directional
+-- derivative and the Hessian-vector product.
 #eval show IO Unit from do
-  let direction : autograd.model.State agModel Float :=
+  let direction : autograd.Model.State agModel Float :=
     .fill 0.1
   let d ←
-    autograd.model.jvp agModel agMse agState agIn agTarget
+    autograd.Model.jvp agModel agMse agState agIn agTarget
       direction
   let c ←
-    autograd.model.hvp agModel agMse agState agIn agTarget
+    autograd.Model.hvp agModel agMse agState agIn agTarget
       direction
   IO.println s!"directional derivative = {d}"
   IO.println s!"Hessian-vector product = {reprStr c}"
@@ -931,22 +902,24 @@ Hessian-vector product = [[3, 2]: [[0.010000, -0.024000],
   [3]: [0.020000, 0.020000, 0.020000]]
 ```
 
-Both numbers are checkable, which is why we pinned the parameters. The direction sets every entry
-to $`0.1`, so its effect on each output component is $`0.1\cdot0.5+0.1\cdot(-1.2)+0.1=0.03`. With
-the factor $`\tfrac23` that the mean squared error contributes, the bias block of $`Hv` is
-$`\tfrac23\cdot0.03=0.02` and each weight row is $`0.02\,x=(0.01,-0.024)`. The directional
-derivative is the dot product of the earlier gradient with the direction, which is
-$`0.1\cdot0.098-0.1\cdot0.14=-0.0042` (in exact arithmetic). For this model the Hessian is exactly
-$`\tfrac23 J^{\mathsf T}J`, because the output is linear in the parameters. Nonlinear dependence on
-parameters can add second-order terms, and the transform must also support the operations and
-derivative rules used.
+Both results can be checked by hand. The direction sets every parameter to $`0.1`, so it changes
+each output component by $`0.1\cdot0.5+0.1\cdot(-1.2)+0.1=0.03`. With the factor $`\tfrac23` from
+the mean squared error, the bias block of $`Hv` is $`\tfrac23\cdot0.03=0.02` and each weight row is
+$`0.02\,x=(0.01,-0.024)`. The directional derivative is the dot product of the earlier gradient
+with the direction, $`0.1\cdot0.098-0.1\cdot0.14=-0.0042` in exact arithmetic. Because the output is
+linear in the parameters, the Hessian of this loss is exactly $`\tfrac23 J^{\mathsf T}J`. A model
+that is nonlinear in its parameters adds second-order terms.
 
-For a scalar function of a small input, the full Hessian is also available, and for
-$`f(x)=\tfrac12(x_0^2+x_1^2)` it should be the identity:
+`autograd.Model.hvp` lowers the loss at dual scalars and runs one reverse pass over dual values
+whose tangents are the direction. The tangent part of the resulting gradient is the
+Hessian-vector product. At a point where the loss is not twice differentiable, such as a ReLU
+input at zero, the result is the derivative of the gradient on the branch selected at that point,
+not a Hessian-vector product.
+
+For a scalar function of a small input, the full Hessian is also available. For
+$`f(x)=\tfrac12(x_0^2+x_1^2)` it is the identity:
 
 ```lean (name := agHessian)
--- The mean of two squares has identity Hessian because its
--- gradient is x.
 #eval show IO Unit from do
   let hessian ← autograd.hessian agSumSq agX
   IO.println s!"hessian {hessian}"
@@ -956,59 +929,57 @@ $`f(x)=\tfrac12(x_0^2+x_1^2)` it should be the identity:
 hessian [[1.000000, 0.000000], [0.000000, 1.000000]]
 ```
 
-`torch.func.hessian(lambda v: (v ** 2).mean())` prints the same matrix. Change `mean` to `sum` and
-it becomes $`2I`, which is the reduction convention showing up in the second derivative as well.
+`torch.func.hessian(lambda v: (v ** 2).mean())` prints the same matrix. With `sum` instead of `mean`
+it becomes $`2I`, the reduction convention again, now in the second derivative.
 
-Cost is the reason `hvp` exists next to `hessian`. A Hessian-vector product is a constant number of
-passes. A full Hessian for a model with $`p` parameters is $`p` of them, and $`p^2` numbers to
-store.
+`autograd.hessian` computes column $`i` as the Hessian-vector product along the $`i`-th basis
+vector. A Hessian-vector product costs a constant number of passes, while a full Hessian of a model
+with $`p` parameters costs $`p` of them and stores $`p^2` numbers.
 
 The Hessian-vector product has the same two blocks as the parameter direction, so it can be paired
-with that direction or passed to an iterative curvature method without flattening the state. Its
-positive and negative entries reflect the signs of the two input coordinates, but they don't by
-themselves say the Hessian is indefinite. For this affine squared-loss example the quadratic form
-is nonnegative over the reals because it's a scaled squared norm of `Jv`. That conclusion comes
-from the stated model and loss, not from the signs of a printed vector.
+with the direction or passed to an iterative curvature method without flattening the state. The
+signs of its entries follow the signs of the two input coordinates and say nothing by themselves
+about the definiteness of the Hessian. For this affine model with squared loss the Hessian is
+positive semidefinite because $`v^{\mathsf T}Hv=\tfrac23\lVert Jv\rVert^2`, a conclusion that comes
+from the model and the loss, not from the printed vector.
 
-# Runtime Derivatives And Mathematical Derivatives
+# Executable and Mathematical Derivatives
 
-Differentiation connects three distinct objects:
+Differentiation involves three distinct objects:
 
-1. the calculus derivative of the ideal real-valued operation
-2. the derivative program TorchLean's transform builds
-3. the numbers a CPU, a CUDA kernel, or an external provider produces when it runs.
+1. the derivative of the ideal real-valued function,
+2. the derivative program that a TorchLean transform builds,
+3. the numbers produced when that program runs on a CPU, a GPU kernel or an external provider.
 
-The adjointness bundles and the `fderiv` results relate claims 1 and 2 for supported primitives and
-well-formed graphs. Claim 3 needs a rounding argument or an explicit backend boundary. A CUDA
-kernel may implement the same
-formal VJP equation with a different reduction tree and produce different last bits, which isn't a
-bug in either the kernel or the theorem, and is precisely why they're counted as different claims.
+The adjointness bundles and the `fderiv` theorems relate 1 and 2 for supported primitives and
+well-formed graphs. Relating 2 and 3 needs a rounding argument or an explicit backend boundary. A
+CUDA kernel can implement the same VJP equation with a different reduction tree and produce
+different low-order bits. That is neither a bug in the kernel nor a contradiction of the theorem,
+which is why the two relations are stated separately.
 
-First-order `autograd` helpers lower to a typed graph: forward-mode queries use its checked JVP
-rules, and reverse-mode queries use a seeded pullback. HVPs evaluate a reverse pass over dual
-scalars, and the tangent parts of the returned gradients give the curvature product. These helpers
-also use the tape lowering described in the runtime chapter. A trainer's device and arithmetic (and
-its selection of native kernels) are separate decisions described in
-{ref "run-configuration"}[Choosing How A Model Runs] and {ref "backend-selection"}[Backend
-Selection]. Primals, cotangents, parameters, and returned derivatives all follow the scalar
-contract from {ref "tensors-shapes"}[Tensors And Shapes].
+The first-order transforms lower the program to a typed graph. Forward-mode queries run its
+checked JVP rules, and reverse-mode queries run a seeded pullback. Hessian-vector products run a
+reverse pass over dual scalars and read the tangent parts of the gradients.
+{ref "runtime-autograd"}[Runtime and Autograd] describes this checked execution and its relation
+to the eager tape. A trainer's device and arithmetic, and its selection of native kernels, are
+configured separately, as described in {ref "run-configuration"}[Run Configuration] and
+{ref "backend-selection"}[Backend Selection]. Primals, cotangents, parameters and returned
+derivatives all follow the scalar contract of {ref "tensors-shapes"}[Tensors].
 
-# Tape Inspection In VS Code
+# Tape Inspection in VS Code
 
-Place the cursor on one of:
+Place the cursor on one of
 
 ```
--- Inspect connectivity and cotangent accumulation in an
--- existing recorded example.
 #tape_view ...
 #tape_grads_view ...
 #tape_trace_view ...
 ```
 
-For `agTwice`, inspect the two square nodes and the cotangents that meet at their shared input. For
-the detached loss, inspect where the reverse path stops. Those views also identify parameter leaves
-and show the accumulated gradient at each reached node. {ref "widgets"}[Interactive Widgets]
-documents the controls.
+For `agTwice`, the views show the two square nodes and the cotangents that meet at their shared
+input. For the detached loss, they show where the reverse path stops. They also mark parameter
+leaves and show the accumulated gradient at each node the reverse pass reaches.
+{ref "widgets"}[Widgets] documents the controls.
 
 # API Summary
 
@@ -1047,7 +1018,7 @@ The transforms differ in what they seed and what they return:
   * small output dimension
 *
   * `hessian`
-  * nested forward and reverse queries
+  * input basis tangents, over dual scalars
   * Hessian tensor, input axes repeated
   * small scalar problems
 *
@@ -1057,31 +1028,31 @@ The transforms differ in what they seed and what they return:
   * curvature without a full Hessian
 :::
 
-Namespace completion after `autograd.` lists the function transforms, and after `autograd.model.`
-the model transforms and the loss namespace. Named options such as `value` live in the signature,
-so there's no second declaration per variant.
+Completion after `autograd.` lists the function transforms, and after `autograd.Model.` the model
+transforms and the `Loss` namespace. Options such as `value` are named arguments in the signature,
+so there is no separate declaration per variant.
 
-# Differentiation Experiments
+# Exercises
 
-Our examples isolate several aspects of the derivative rules, and small changes let you check each
-one independently:
+Each of these small changes isolates one aspect of the derivative rules:
 
-1. Replacing `nn.functional.mean` with a sum in `agSumSq` doubles the gradient by removing the
-   division by two.
-2. In `autograd.vjp agSquare`, the seed $`(0,1)` selects the second Jacobian row.
+1. Replacing `nn.functional.mean` with a sum in `agSumSq` doubles the gradient, since the division
+   by two is gone.
+2. In `autograd.vjp agSquare`, the cotangent $`(0,1)` selects the second row of the Jacobian.
 3. Setting `agState` to `.fill 0.2` changes the loss through the affine model output, and the same
    residual calculation predicts the new value.
-4. Setting one coordinate of `agIn` to $`0` makes the corresponding weight-gradient column zero.
+4. Setting one coordinate of `agIn` to $`0` makes the corresponding column of the weight gradient
+   zero.
 5. Evaluating `agRelu` at `[-1.0, 1.0e-30, 1.0]` and then at `[-1.0, -1.0e-30, 1.0]` crosses the
-   kink, and the reported derivative jumps between $`0` and $`1` across a distance of
-   $`2\cdot10^{-30}`.
-6. Replacing `AdjointOp.relu (α := ℝ)` in `agReluSquare` with `AdjointOp.tanh` preserves the
-   adjointness proof through `compose`, but operations whose intermediate shapes disagree can't be
-   composed.
+   kink: the derivative jumps between $`1` and $`0` across a distance of $`2\cdot10^{-30}`.
+6. Replacing `AdjointOp.relu (α := ℝ) (s := [2])` in `agLinearRelu` with `AdjointOp.linear layer`
+   keeps the adjointness proof through `compose`. Operations whose intermediate shapes disagree
+   can't be composed at all.
 7. Adding a third `nn.functional.square` path to `agTwice` adds one more copy of the single-path
    gradient.
 
-The next page applies these transforms to a scientific equation, using input derivatives to build
-a differential-equation residual.
-{ref "runtime-autograd"}[Runtime and Autograd] then opens the runtime and shows which graph or tape
-each of these calls actually builds, and why the canonical verification IR is a third artifact.
+{ref "runtime-autograd"}[Runtime and Autograd] shows which graph or tape each of these calls
+builds, and how the eager tape used for training differs from the typed graph used by the
+transforms. {ref "autograd-proofs"}[Autograd Proofs] then states the correctness theorems, and
+{ref "scientific-forward-models"}[Differentiable Scientific Models] uses input derivatives to build
+the residual of a differential equation.

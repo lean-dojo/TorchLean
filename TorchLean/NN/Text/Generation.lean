@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Text.Options
+public import TorchLean.Tensor.ArgMax
 public import Batteries.Data.BinomialHeap.Basic
 
 /-!
@@ -35,7 +36,7 @@ structure ScoredToken (vocabularySize : Nat) where
 
 /-- Whether `left` ranks no better than `right`: a lower score ranks worse, and between equal
 scores the larger token id ranks worse. -/
-def ScoredToken.worseOrEqual {vocabularySize : Nat}
+def ScoredToken.isWorseOrEqual {vocabularySize : Nat}
     (left right : ScoredToken vocabularySize) : Bool :=
   left.score < right.score || (left.score == right.score && left.token.val ≥ right.token.val)
 
@@ -54,7 +55,7 @@ def topCandidates {vocabularySize : Nat} (scores : Tensor Float [vocabularySize]
     (allowToken : Fin vocabularySize → Bool) : Array (ScoredToken vocabularySize) := Id.run do
   if k = 0 then return #[]
   let mut heap : Batteries.BinomialHeap (ScoredToken vocabularySize)
-    ScoredToken.worseOrEqual := .empty
+    ScoredToken.isWorseOrEqual := .empty
   let mut count := 0
   for index in [:vocabularySize] do
     if let some candidate := scoredTokenAt? scores allowToken index then
@@ -62,7 +63,7 @@ def topCandidates {vocabularySize : Nat} (scores : Tensor Float [vocabularySize]
         heap := heap.insert candidate
         count := count + 1
       else if let some worst := heap.head? then
-        if !ScoredToken.worseOrEqual candidate worst then
+        if !ScoredToken.isWorseOrEqual candidate worst then
           heap := heap.tail.insert candidate
   return heap.toArray.reverse
 
@@ -73,7 +74,7 @@ def bestCandidate? {vocabularySize : Nat} (count : Nat)
   let mut best := none
   for index in [:count] do
     if let some candidate := candidateAt? index then
-      if best.all (fun previous => !ScoredToken.worseOrEqual candidate previous) then
+      if best.all (fun previous => !ScoredToken.isWorseOrEqual candidate previous) then
         best := some candidate
   return best
 
@@ -93,10 +94,10 @@ Example:
 -- Highest scores first. `allowToken` removes banned tokens from the candidates without a masking
 -- constant, so a banned token cannot become selectable however low the real scores are.
 def best (scores : Tensor Float [256]) : Tensor (Option (Fin 256)) [8] :=
-  Text.topK scores 8 (allowToken := fun token => token.val < 128)
+  Text.topk scores 8 (allowToken := fun token => token.val < 128)
 ```
 -/
-def topK
+def topk
     {vocabularySize : Nat}
     (scores : Tensor Float [vocabularySize])
     (k : Nat)
@@ -148,11 +149,11 @@ def penalizeRepeats
       scores[token] - repeatPenalty * Float.ofNat ((counts[token.val]?).getD 0)
 
 /-- True for byte tokens in the printable ASCII range, plus newline. -/
-def isPrintableAscii (token : Nat) : Bool :=
+def isPrintableASCIIOrNewline (token : Nat) : Bool :=
   token = 10 || (32 ≤ token && token ≤ 126)
 
 /-- Escape one byte token for display inside a quoted string. Used only by `formatBytes`. -/
-def escapeByteToken (token : Nat) : String :=
+def formatBytes.quoteByteToken (token : Nat) : String :=
   if token = 10 then "\\n"
   else if token = 9 then "\\t"
   else if token = 34 then "\\\""
@@ -177,7 +178,7 @@ def display {n : Nat} (tokens : Tensor Nat [n]) : String := Text.formatBytes tok
 ```
 -/
 def formatBytes {n : Nat} (tokens : Tensor Nat [n]) : String :=
-  tokens.foldl (fun result token => result ++ escapeByteToken token) "\"" ++ "\""
+  tokens.foldl (fun result token => result ++ formatBytes.quoteByteToken token) "\"" ++ "\""
 
 /-- Stable softmax weight relative to a finite maximum and a positive finite temperature. -/
 def samplingWeight (score maximum temperature : Float) : Float :=
@@ -253,10 +254,10 @@ Example:
 def next (scores : Tensor Float [256])
     (options : Text.GenerationOptions) (step : Nat) :
     Except String (Fin 256) :=
-  Text.next scores options (counter := step) (recentTokens := Tensor.full [0] 0)
+  Text.nextToken scores options (counter := step) (recentTokens := Tensor.full [0] 0)
 ```
 -/
-def next {vocabularySize recentCount : Nat} (scores : Tensor Float [vocabularySize])
+def nextToken {vocabularySize recentCount : Nat} (scores : Tensor Float [vocabularySize])
     (options : GenerationOptions) (counter : Nat) (recentTokens : Tensor Nat [recentCount])
     (allowToken : Fin vocabularySize → Bool := fun _ => true) :
     Except String (Fin vocabularySize) := do
@@ -326,13 +327,14 @@ def generate {vocabularySize promptLength : Nat}
       let recentTokens :=
         Tensor.window tokens recentCount (activeLength - recentCount) paddingTokenId
       let nextToken ← IO.ofExcept <|
-        next scores options step.val recentTokens allowToken
+        nextToken scores options step.val recentTokens allowToken
       let outputIndex : Fin (promptLength + options.continuationLength) := ⟨activeLength, by omega⟩
       tokens := Tensor.set tokens (outputIndex, PUnit.unit) nextToken.val
     return tokens
 
 /--
-Decode a matrix of token logits by taking `argmax` independently at each sequence position.
+Decode a matrix of token logits by `Tensor.argmax` along the vocabulary axis: the first maximum
+of each position's logits, or the first NaN among them.
 
 The shape is `(sequenceLength × vocabularySize)`, one logits vector per token position, and an
 empty vocabulary gives `0` at every position. The helper is for inspection and debugging and is
@@ -342,10 +344,9 @@ def argmaxTokens {α : Type} [TorchLean.Storage α] [BEq α] [LT α]
     [DecidableRel ((· > ·) : α → α → Prop)]
     {sequenceLength vocabularySize : Nat} (logits : Tensor α [sequenceLength, vocabularySize]) :
     Tensor Nat [sequenceLength] :=
-  Tensor.ofFn fun position : Fin sequenceLength =>
-    if h : 0 < vocabularySize then
-      (Tensor.argmax (Tensor.unstack logits position) ⟨0, Nat.one_pos⟩ false h).item.val
-    else 0
+  if h : 0 < vocabularySize then
+    Tensor.map Fin.val (Tensor.argmax logits ⟨1, Nat.one_lt_two⟩ false h)
+  else Tensor.full [sequenceLength] 0
 
 /-- Decode logits as text, choosing the largest score at each sequence position. -/
 def decodeLogits {α : Type} [TorchLean.Storage α] [BEq α] [LT α]

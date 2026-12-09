@@ -4,15 +4,22 @@ title: Performance
 
 # Performance
 
-We time three CPU workloads on the release checkout. Below those results are the timings from
-our [GitHub Actions site builds](https://github.com/lean-dojo/TorchLean/actions/workflows/blueprint.yml).
+This page reports three sets of measurements: three CPU workloads, one training step of five model
+families on a GPU next to PyTorch and JAX, and the timings of our
+[GitHub Actions site builds](https://github.com/lean-dojo/TorchLean/actions/workflows/blueprint.yml).
+
+The CPU workloads run under `scripts/bench/bench.py`. Each repetition runs one command and records
+its user and system CPU time, its wall time and the largest resident set of its process tree. The
+instruction count is the number of user-space instructions of that tree, read from hardware
+counters with `perf_event_open`. The runs below were restricted to 4 of the machine's cores.
 
 <!-- runtime-bench:start (scripts/docs/runtime_bench.py renders this section) -->
 <div class="performance-dashboard">
   <section class="performance-panel" aria-labelledby="performance-runtime-title">
     <h2 id="performance-runtime-title">Runtime benchmarks</h2>
     <p class="performance-panel-intro">
-      We ran each command 5 times. The table shows the medians. CPU times varied by at most 4.5%.
+      We ran each command 5 times. The table shows the medians. CPU times varied by at most 5.8%.
+      Instruction counts varied by less than 0.01%.
     </p>
     <div class="performance-table-wrap">
       <table class="performance-table">
@@ -20,6 +27,7 @@ our [GitHub Actions site builds](https://github.com/lean-dojo/TorchLean/actions/
           <tr>
             <th scope="col">Benchmark</th>
             <th scope="col">Workload</th>
+            <th scope="col">Instructions</th>
             <th scope="col">CPU time</th>
             <th scope="col">Wall time</th>
             <th scope="col">Peak memory</th>
@@ -29,30 +37,32 @@ our [GitHub Actions site builds](https://github.com/lean-dojo/TorchLean/actions/
           <tr>
             <td><code>qs_mlp_ieee</code></td>
             <td>the quickstart MLP's training loop and Adam in FloatLib binary32</td>
-            <td>5.83 s</td>
-            <td>5.85 s</td>
-            <td>78 MiB</td>
+            <td>35.0 billion</td>
+            <td>4.15 s</td>
+            <td>4.16 s</td>
+            <td>83 MiB</td>
           </tr>
           <tr>
             <td><code>gpt2</code></td>
             <td>a byte-level GPT on Tiny Shakespeare</td>
-            <td>10.59 s</td>
-            <td>10.59 s</td>
-            <td>90 MiB</td>
+            <td>82.4 billion</td>
+            <td>8.72 s</td>
+            <td>8.72 s</td>
+            <td>95 MiB</td>
           </tr>
           <tr>
             <td><code>crown_query</code></td>
             <td>exact-rational CROWN bounds of a 24-48-48-48-8 ReLU chain</td>
-            <td>6.46 s</td>
-            <td>6.47 s</td>
-            <td>106 MiB</td>
+            <td>67.0 billion</td>
+            <td>7.25 s</td>
+            <td>7.25 s</td>
+            <td>102 MiB</td>
           </tr>
         </tbody>
       </table>
     </div>
     <p class="performance-chart-caption">
-      Measured on 2026-11-20 with Lean 4.36.0 on AMD EPYC 7742 64-Core Processor. Source commit
-      <code>534b505e1169</code> with local changes.
+      Measured on 2026-12-07 with Lean 4.36.0 on Intel(R) Xeon(R) Platinum 8275CL CPU @ 3.00GHz.
     </p>
     <details>
       <summary>Commands</summary>
@@ -67,6 +77,73 @@ our [GitHub Actions site builds](https://github.com/lean-dojo/TorchLean/actions/
   </section>
 </div>
 <!-- runtime-bench:end -->
+
+<div class="performance-dashboard">
+  <section class="performance-panel" aria-labelledby="performance-training-title">
+    <h2 id="performance-training-title">Training on a GPU</h2>
+    <p class="performance-panel-intro">
+      One training step is the forward pass, the loss, the backward pass and the SGD update, timed
+      with the GPU synchronized. We train the same model on the same batch in TorchLean, PyTorch and
+      JAX, at three sizes (S, M and L) of an MLP, a CNN, a GPT-style transformer, a vision
+      transformer and a GRU, in float32 on one A100. The comparison is between eager executions:
+      PyTorch eager, and JAX without <code>jax.jit</code>, one operation at a time. TorchLean runs
+      with the eager tape and with replay (the step's native calls recorded once and launched again
+      as one CUDA graph), and the CNN and the two transformers also run with replay and one-hot
+      targets in place of class indices.
+    </p>
+    <figure class="home-overview">
+      <img src="{{ '/assets/media/figures/performance-training-steps.png' | relative_url }}"
+        alt="Median time of one training step relative to PyTorch eager, for an MLP, a CNN, a transformer, a vision transformer and a GRU at three sizes, for TorchLean, TorchLean with replay, TorchLean with replay and one-hot targets, and JAX without jit."
+        loading="lazy" />
+      <figcaption>Figure 1. Median time of one training step divided by PyTorch eager's, on a log
+        scale. Below the dashed line is faster than PyTorch eager.</figcaption>
+    </figure>
+    <p class="performance-panel-intro">
+      On the MLP, TorchLean with replay takes 0.62 to 1.59 ms against PyTorch's 0.85 to 1.32 ms:
+      faster at the two smaller widths, 1.2 times slower at the largest. The CNN is 1.4 to 2.2 times
+      slower with one-hot targets, and 2.5 to 3.6 times without them, since the row gather behind
+      class-index targets can't be replayed yet. Transformers and vision transformers are 3 to 13
+      times slower. The GRU is the outlier, hundreds to thousands of times slower: TorchLean unrolls
+      it into one cell per time step, where PyTorch calls a single fused kernel. Much work remains
+      on attention, convolutions and recurrent layers.
+    </p>
+    <div class="performance-table-wrap">
+      <table class="performance-table">
+        <thead>
+          <tr>
+            <th scope="col">Model</th>
+            <th scope="col">Size</th>
+            <th scope="col">TorchLean, fastest</th>
+            <th scope="col">PyTorch eager</th>
+            <th scope="col">JAX, no jit</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>MLP</td><td>S</td><td>0.62</td><td>0.88</td><td>17.00</td></tr>
+          <tr><td>MLP</td><td>M</td><td>0.70</td><td>0.85</td><td>16.54</td></tr>
+          <tr><td>MLP</td><td>L</td><td>1.59</td><td>1.32</td><td>16.51</td></tr>
+          <tr><td>CNN</td><td>S</td><td>1.59</td><td>1.11</td><td>23.55</td></tr>
+          <tr><td>CNN</td><td>M</td><td>2.72</td><td>1.51</td><td>34.62</td></tr>
+          <tr><td>CNN</td><td>L</td><td>6.50</td><td>2.96</td><td>30.18</td></tr>
+          <tr><td>Transformer</td><td>S</td><td>12.68</td><td>4.45</td><td>123</td></tr>
+          <tr><td>Transformer</td><td>M</td><td>55.07</td><td>8.71</td><td>233</td></tr>
+          <tr><td>Transformer</td><td>L</td><td>289</td><td>22.05</td><td>340</td></tr>
+          <tr><td>Vision transformer</td><td>S</td><td>14.57</td><td>5.07</td><td>124</td></tr>
+          <tr><td>Vision transformer</td><td>M</td><td>40.75</td><td>8.53</td><td>222</td></tr>
+          <tr><td>Vision transformer</td><td>L</td><td>155</td><td>23.47</td><td>329</td></tr>
+          <tr><td>GRU</td><td>S</td><td>487</td><td>1.23</td><td>320</td></tr>
+          <tr><td>GRU</td><td>M</td><td>1,949</td><td>1.23</td><td>637</td></tr>
+          <tr><td>GRU</td><td>L</td><td>7,825</td><td>3.13</td><td>1,304</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="performance-chart-caption">
+      Median milliseconds per step over three runs of 1,000 timed steps each. The TorchLean column
+      is the fastest of its configurations. Measured on 2026-12-06 with PyTorch 2.13.0 and
+      JAX 0.12.1 on an NVIDIA A100-SXM4-80GB.
+    </p>
+  </section>
+</div>
 
 <div class="performance-dashboard" id="performance-dashboard">
   <div class="performance-notice" id="performance-notice" role="status" aria-live="polite">

@@ -9,6 +9,7 @@ module
 public import TorchLean.NN.FDeriv.TensorVectorization
 public import TorchLean.NN.Tape.AdjointOp
 public import TorchLean.NN.Tape.Graph
+public import TorchLean.NN.TypedGraph.GraphM.Apply
 public import TorchLean.Tensor.Euclidean
 public import TorchLean.Tensor.Op.Table.Rule
 
@@ -16,139 +17,217 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Tape nodes from operator arms
 
 We build the tape node of an operator arm with one value output once, for every arm.
-`Tape.LawfulNode.ofArm` reads the arm's inputs from the context through `ArmArgs` (a context entry
-for each value port, a fixed tensor for each other port), runs the arm's `forward` and `backward`,
-and takes as JVP any map that a proof `adj` shows adjoint to the arm's pullback. The converters in
-`Arm` produce `adj` from the arm's `op_cert` certificates: a derivative certificate gives its
-derivative as the JVP, an algebraic one the arm's own forward-mode rule `jvp?`.
+`Tape.LawfulNode.ofArm` takes the arm's arguments as the typed graph resolves them: a context entry
+for a value or detached port or a frozen reference, data of the environment for frozen data and for
+an index, Boolean or integer port. It reads the inputs and their tangents as the typed graph does
+(`TypedGraph.GraphM.ResolvedArgs.read` and `tangents`; over `ℝ` the detaching of frozen and
+detached inputs is the identity, `Tensor.detach_real`), runs the arm's `forward` and `backward`,
+emits the pullback's contributions into the context (`ResolvedArgs.emit`), and takes as JVP any map
+that a proof `adj` shows adjoint to the arm's pullback. `ResolvedArgs.dotList_emit` states that the
+emission is adjoint to reading the tangents. The pairing of input tangents `Port.Tangents.dot` sums
+the pairing of one port `Port.dot` over the inputs, and the contributions pair with a context
+tangent through `ResolvedArgs.dotList_contribution?`, the statement at one input.
+`Op.Rule.adjoint_of_cert` produces `adj` from a derivative certificate of the arm (`op_cert`), with
+the certificate's derivative as the JVP. An `algebraic` certificate of the arm, the adjointness of
+its own forward-mode rule `jvp?` (`Op.log_jvp_adjoint` and the others), is `adj` for that rule.
 
-`Tape.RealNode.FDerivCorrect.ofArm₁` and `Tape.RealNode.FDerivCorrect.ofArm₂`, with their
-`Tape.RealNode.FDerivCorrectAt` forms, turn a derivative certificate of the arm into the Fréchet
-derivative of its node, everywhere or at one point, for one value port with the other ports fixed
-and for two value ports. `Tape.NodeData.forwardVec_of_map` and `Tape.NodeData.forwardVec_of_zipWith`
-give the vectorized forward map of any node that acts entrywise on one or two context entries.
+`Tape.NodeData.FDerivCorrect.ofArm` and `Tape.NodeData.FDerivCorrectAt.ofArm` turn a derivative
+certificate of the arm into the Fréchet derivative of its node, everywhere or at one point, for any
+value ports and any space of the certificate: a continuous linear map reads the varying inputs from
+the context as a point of that space. `Tape.NodeData.forwardVec_of_map` and
+`Tape.NodeData.forwardVec_of_zipWith` give the vectorized forward map of any node that acts
+entrywise on one or two context entries.
 -/
 
 @[expose] public section
 
 namespace TorchLean
 
-open Tensor.Rep (dot)
+open Tensor (dotProduct)
 
 noncomputable section
 
 open TensorPack (getIdx)
 
-/-- What feeds one input port of an arm in a tape context: a context entry for a value port, a
-fixed tensor for every other port. -/
-abbrev ArmArg (Γ : List Shape) : Port → Type
-  | ⟨.value, s⟩ => Idx Γ s
-  | ⟨.frozen, s⟩ => Tensor ℝ s
-  | ⟨.detached, s⟩ => Tensor ℝ s
-  | ⟨.index bounds, s⟩ => Tensor (Port.IndexTuple bounds) s
-  | ⟨.bool, s⟩ => Tensor Bool s
-  | ⟨.integer _ width, s⟩ => Tensor (BitVec width) s
+/-- Over `ℝ` detaching a tensor is the identity, since `Algebraic.detach?` is `none` there, so
+`TypedGraph.GraphM.ResolvedArgs.read` preserves the values of frozen and detached inputs over
+`ℝ`. -/
+@[simp] theorem Tensor.detach_real {s : Shape} (x : Tensor ℝ s) : Tensor.detach x = x :=
+  rfl
 
-/-- One `ArmArg` per input port, as nested pairs ending in `Unit`. -/
-abbrev ArmArgs (Γ : List Shape) : List Port → Type
-  | [] => Unit
-  | p :: ps => ArmArg Γ p × ArmArgs Γ ps
+/-- The pairing of two tangents of one port: `dotProduct` at a value port, `0` at the others. -/
+def Port.dot : (p : Port) → p.Tangent ℝ → p.Tangent ℝ → ℝ
+  | ⟨.value, _⟩, a, b => Tensor.dotProduct a b
+  | ⟨.frozen, _⟩, _, _ | ⟨.detached, _⟩, _, _ | ⟨.index _, _⟩, _, _ | ⟨.bool, _⟩, _, _
+  | ⟨.integer _ _, _⟩, _, _ => 0
 
-namespace ArmArgs
+/-- A port that is not a value port pairs to `0`. -/
+theorem Port.dot_of_kind_ne_value {p : Port} (h : p.kind ≠ .value) (a b : p.Tangent ℝ) :
+    p.dot a b = 0 := by
+  obtain ⟨k, s⟩ := p
+  cases k <;> (try cases ‹Port.Role›) <;> first | exact absurd rfl h | rfl
 
-variable {Γ : List Shape}
+namespace Port.Tangents
 
-/-- The input values of an arm, read from a context. -/
-def values : {ins : List Port} → ArmArgs Γ ins → TensorPack ℝ Γ → Values ℝ ins
-  | [], (), _ => ()
-  | ⟨.value, _⟩ :: _, (i, r), ctx => (getIdx ctx i, values r ctx)
-  | ⟨.frozen, _⟩ :: _, (c, r), ctx => (c, values r ctx)
-  | ⟨.detached, _⟩ :: _, (c, r), ctx => (c, values r ctx)
-  | ⟨.index _, _⟩ :: _, (c, r), ctx => (c, values r ctx)
-  | ⟨.bool, _⟩ :: _, (c, r), ctx => (c, values r ctx)
-  | ⟨.integer _ _, _⟩ :: _, (c, r), ctx => (c, values r ctx)
+/-- The pairing of two tangents of an arm's inputs: the sum of the pairings at each port
+(`Port.dot`), so of `dotProduct` over its value ports. -/
+def dot (ins : List Port) (a b : Port.Tangents ℝ ins) : ℝ :=
+  (List.TProd.toList (fun _ r => r) ins
+    (List.TProd.zipWith (δ := fun _ => ℝ) (fun p => p.dot) ins a b)).sum
 
-/-- The input tangents of an arm, read from a context tangent. -/
-def tangents : {ins : List Port} → ArmArgs Γ ins → TensorPack ℝ Γ → Tangents ℝ ins
-  | [], (), _ => ()
-  | ⟨.value, _⟩ :: _, (i, r), dctx => (getIdx dctx i, tangents r dctx)
-  | ⟨.frozen, _⟩ :: _, (_, r), dctx => ((), tangents r dctx)
-  | ⟨.detached, _⟩ :: _, (_, r), dctx => ((), tangents r dctx)
-  | ⟨.index _, _⟩ :: _, (_, r), dctx => ((), tangents r dctx)
-  | ⟨.bool, _⟩ :: _, (_, r), dctx => ((), tangents r dctx)
-  | ⟨.integer _ _, _⟩ :: _, (_, r), dctx => ((), tangents r dctx)
+/-- The pairing of no inputs is `0`. -/
+@[simp] theorem dot_nil (a b : Port.Tangents ℝ []) : dot [] a b = 0 :=
+  rfl
 
-/-- The input cotangents of an arm, added into a context at the entries of its value ports. -/
-def scatter : {ins : List Port} → ArmArgs Γ ins → Tangents ℝ ins → TensorPack ℝ Γ
-  | [], (), () => TensorPack.zero
-  | ⟨.value, _⟩ :: _, (i, r), (g, gs) =>
-      TensorPack.add (TensorPack.single i g) (scatter r gs)
-  | ⟨.frozen, _⟩ :: _, (_, r), (_, gs) => scatter r gs
-  | ⟨.detached, _⟩ :: _, (_, r), (_, gs) => scatter r gs
-  | ⟨.index _, _⟩ :: _, (_, r), (_, gs) => scatter r gs
-  | ⟨.bool, _⟩ :: _, (_, r), (_, gs) => scatter r gs
-  | ⟨.integer _ _, _⟩ :: _, (_, r), (_, gs) => scatter r gs
+/-- The pairing at a value port, for tangents that are not written as pairs. -/
+@[simp] theorem dot_cons_value {s : Shape} {ps : List Port}
+    (a b : Port.Tangents ℝ (.value s :: ps)) :
+    dot (.value s :: ps) a b = Tensor.dotProduct a.1 b.1 + dot ps a.2 b.2 :=
+  rfl
 
-end ArmArgs
+/-- A port that is not a value port adds nothing to the pairing. -/
+@[simp] theorem dot_cons_of_kind_ne_value {p : Port} {ps : List Port} (h : p.kind ≠ .value)
+    (a b : Port.Tangents ℝ (p :: ps)) : dot (p :: ps) a b = dot ps a.2 b.2 :=
+  (congrArg (· + dot ps a.2 b.2) (p.dot_of_kind_ne_value h a.1 b.1)).trans (zero_add _)
 
-namespace Arm
+end Port.Tangents
 
-/-- The pairing of two tangents of an arm's inputs: the sum of `dot` over its value ports. -/
-def tangentsDot : (ins : List Port) → Tangents ℝ ins → Tangents ℝ ins → ℝ
-  | [], _, _ => 0
-  | ⟨.value, _⟩ :: ps, (a, as), (b, bs) => dot a b + tangentsDot ps as bs
-  | ⟨.frozen, _⟩ :: ps, (_, as), (_, bs) => tangentsDot ps as bs
-  | ⟨.detached, _⟩ :: ps, (_, as), (_, bs) => tangentsDot ps as bs
-  | ⟨.index _, _⟩ :: ps, (_, as), (_, bs) => tangentsDot ps as bs
-  | ⟨.bool, _⟩ :: ps, (_, as), (_, bs) => tangentsDot ps as bs
-  | ⟨.integer _ _, _⟩ :: ps, (_, as), (_, bs) => tangentsDot ps as bs
+namespace TypedGraph.GraphM.ResolvedArgs
 
-end Arm
+open Tape (Contributions)
 
-/-- Adding cotangents into a context is adjoint to reading tangents from it. -/
-theorem ArmArgs.dotList_scatter {Γ : List Shape} :
-    {ins : List Port} → (r : ArmArgs Γ ins) → (dctx : TensorPack ℝ Γ) → (g : Tangents ℝ ins) →
-    TensorPack.dotList dctx (r.scatter g) = Arm.tangentsDot ins (r.tangents dctx) g
-  | [], (), dctx, () => TensorPack.dotList_zero_right dctx
-  | ⟨.value, _⟩ :: _, (i, r), dctx, (g, gs) => by
-      rw [scatter, TensorPack.dotList_add_right, TensorPack.dotList_single,
-        dotList_scatter r dctx gs]
-      rfl
-  | ⟨.frozen, _⟩ :: _, (_, r), dctx, (_, gs) => dotList_scatter r dctx gs
-  | ⟨.detached, _⟩ :: _, (_, r), dctx, (_, gs) => dotList_scatter r dctx gs
-  | ⟨.index _, _⟩ :: _, (_, r), dctx, (_, gs) => dotList_scatter r dctx gs
-  | ⟨.bool, _⟩ :: _, (_, r), dctx, (_, gs) => dotList_scatter r dctx gs
-  | ⟨.integer _ _, _⟩ :: _, (_, r), dctx, (_, gs) => dotList_scatter r dctx gs
+variable {shapes : List Shape} {Frozen : Shape → Type}
+  {Data : (β : Type) → [Storage β] → Shape → Type}
+
+/-- The pairing of a context with contributions added left to right from the first is the sum of
+its pairings with each. -/
+theorem dotList_foldl_add (dctx : TensorPack ℝ shapes) :
+    (cs : List (Contributions ℝ shapes)) → (c : Contributions ℝ shapes) →
+    TensorPack.dotList dctx ((cs.foldl Contributions.add c).dense ()) =
+      TensorPack.dotList dctx (c.dense ()) +
+        (cs.map fun c => TensorPack.dotList dctx (c.dense ())).sum
+  | [], _ => (add_zero _).symm
+  | c' :: cs, c => by
+      rw [List.foldl_cons, dotList_foldl_add dctx cs (Contributions.add c c'), List.map_cons,
+        List.sum_cons, ← add_assoc]
+      exact congrArg (· + _) (TensorPack.dotList_add_right dctx (c.dense ()) (c'.dense ()))
+
+/-- The pairing of a context with the emitted contributions is the sum of its pairings with the
+contribution of each input in the order `order`. -/
+theorem dotList_emit_eq_sum {ins : List Port} (order : List (Fin ins.length))
+    (xs : Port.Args (Idx shapes) Frozen ins Data) (gs : Port.Grads ℝ ins)
+    (dctx : TensorPack ℝ shapes) :
+    TensorPack.dotList dctx ((emit order xs gs).dense ()) =
+      ((order.filterMap fun i => ((contributions ins xs gs)[i.val]?).join).map
+        fun c => TensorPack.dotList dctx (c.dense ())).sum := by
+  unfold emit
+  generalize order.filterMap (fun i => ((contributions ins xs gs)[i.val]?).join) = L
+  cases L with
+  | nil => exact TensorPack.dotList_zero_right dctx
+  | cons c cs =>
+      rw [List.map_cons, List.sum_cons]
+      exact dotList_foldl_add dctx cs c
+
+/-- The sum over the kept entries of a `filterMap` is the sum over all entries, with `0` at those
+it drops. -/
+theorem sum_map_filterMap {ι C : Type} (F : ι → Option C) (h : C → ℝ) : (l : List ι) →
+    ((l.filterMap F).map h).sum = (l.map fun i => (F i).elim 0 h).sum
+  | [] => rfl
+  | i :: l => by
+      have ih := sum_map_filterMap F h l
+      rcases hF : F i with _ | c <;> simp [hF, ih]
+
+/-- The sum of `f` over the entries of `l` read by position is the sum of `f` over the entries. -/
+theorem sum_finRange_getElem? {β : Type} (f : Option β → ℝ) (l : List β) {n : Nat}
+    (hn : l.length = n) :
+    ((List.finRange n).map fun i => f l[i.val]?).sum = (l.map fun b => f (some b)).sum := by
+  subst hn
+  induction l with
+  | nil => rfl
+  | cons b l ih =>
+      show ((List.finRange (l.length + 1)).map fun i => f (b :: l)[i.val]?).sum =
+        f (some b) + (l.map fun b => f (some b)).sum
+      rw [List.finRange_succ, List.map_cons, List.map_map, List.sum_cons, ← ih]
+      congr 1
+
+/-- The contribution of the dense pullback `g` at one input pairs with a context tangent as `g`
+pairs with the tangent the argument reads from it. -/
+theorem dotList_contribution? (dctx : TensorPack ℝ shapes) : (p : Port) →
+    (x : Port.Slot (Idx shapes) Frozen (Idx shapes) Data p) → (g : p.Tangent ℝ) →
+    (contribution? p x (p.select true g)).elim 0 (fun c => TensorPack.dotList dctx (c.dense ())) =
+      p.dot (Port.Slot.map (Tape.TensorLookup.ofPack dctx).read (fun _ => ()) (fun _ => ())
+        (fun _ => ()) p x) g
+  | ⟨.value, _⟩, i, g => TensorPack.dotList_single dctx i g
+  | ⟨.frozen, _⟩, _, _ | ⟨.detached, _⟩, _, _ | ⟨.index _, _⟩, _, _ | ⟨.bool, _⟩, _, _
+  | ⟨.integer _ _, _⟩, _, _ => rfl
+
+/-- The contributions of the dense pullback `gs` at every input pair with a context tangent as
+`gs` pairs with the tangents the arguments read from it: `dotList_contribution?` at each input. -/
+theorem sum_contributions (dctx : TensorPack ℝ shapes) : (ps : List Port) →
+    (xs : Port.Args (Idx shapes) Frozen ps Data) → (gs : Port.Tangents ℝ ps) →
+    ((contributions ps xs (Port.Tangents.select ps (Port.Flags.all ps) gs)).map
+        fun o => o.elim 0 fun c => TensorPack.dotList dctx (c.dense ())).sum =
+      Port.Tangents.dot ps (tangents (.ofPack dctx) ps xs) gs
+  | [], (), () => rfl
+  | p :: ps, (x, xs), (g, gs) =>
+      congrArg₂ (· + ·) (dotList_contribution? dctx p x g) (sum_contributions dctx ps xs gs)
+
+/-- Emitting the contributions of the dense pullback `gs` at every input, in an order that lists
+every input once, is adjoint to reading the input tangents: they pair with a context tangent as
+`gs` pairs with the tangents the arguments read from it. -/
+theorem dotList_emit {ins : List Port} (order : List (Fin ins.length))
+    (horder : order.Perm (List.finRange ins.length)) (xs : Port.Args (Idx shapes) Frozen ins Data)
+    (gs : Port.Tangents ℝ ins) (dctx : TensorPack ℝ shapes) :
+    TensorPack.dotList dctx
+        ((emit order xs (Port.Tangents.select ins (Port.Flags.all ins) gs)).dense ()) =
+      Port.Tangents.dot ins (tangents (.ofPack dctx) ins xs) gs := by
+  rw [dotList_emit_eq_sum, sum_map_filterMap, (horder.map _).sum_eq,
+    sum_finRange_getElem? (fun o => o.join.elim 0 fun c => TensorPack.dotList dctx (c.dense ()))
+      (contributions ins xs (Port.Tangents.select ins (Port.Flags.all ins) gs))
+      (List.TProd.length_toList _ ins _)]
+  exact sum_contributions dctx ins xs gs
+
+end TypedGraph.GraphM.ResolvedArgs
+
+open TypedGraph.GraphM
 
 namespace Tape.LawfulNode
 
-/-- The tape node of an operator arm with one value output, reading its inputs through `args`:
-its forward map and VJP are the arm's `forward` and `backward`, and `adj` gives its JVP. -/
+/-- The tape node of an operator arm with one value output, on the resolved arguments `args`: its
+forward map is the arm's `forward` of the inputs they read, its VJP the arm's `backward` emitted at
+the value ports in port order, and `adj` gives its JVP. -/
 def ofArm {Δ : Type} {Γ : List Shape} {ins : List Port} {τ : Shape}
-    (op : Op ins [.value τ]) (h : (op.rule? (α := ℝ)).isSome = true) (args : ArmArgs Γ ins)
-    {jvp : Values ℝ ins → Tangents ℝ ins → Tensor ℝ τ}
-    (adj : ∀ xs dxs (δ : Tensor ℝ τ), dot (jvp xs dxs) δ =
-      Arm.tangentsDot ins dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))) :
+    (op : Op ins [.value τ]) (h : (op.rule? (α := ℝ)).isSome = true)
+    (args : ResolvedArgs ℝ Δ Γ ins)
+    {jvp : Port.Values ℝ ins → Port.Tangents ℝ ins → Tensor ℝ τ}
+    (adj : ∀ xs dxs (δ : Tensor ℝ τ), Tensor.dotProduct (jvp xs dxs) δ =
+      Port.Tangents.dot ins dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))) :
     Tape.LawfulNode (α := ℝ) Δ Γ τ where
-  forward ctx _ := (((op.rule? (α := ℝ)).get h).forward (args.values ctx)).1
-  jvp ctx dctx _ := jvp (args.values ctx) (args.tangents dctx)
-  vjp ctx _ δ := args.scatter (((op.rule? (α := ℝ)).get h).backward (args.values ctx) (δ, ()))
+  forward ctx d := (((op.rule? (α := ℝ)).get h).forward
+    (ResolvedArgs.read (.ofPack ctx) d ins args)).1
+  jvp ctx dctx d := jvp (ResolvedArgs.read (.ofPack ctx) d ins args)
+    (ResolvedArgs.tangents (.ofPack dctx) ins args)
+  vjp ctx d δ := (ResolvedArgs.emit (List.finRange ins.length) args
+    (Port.Tangents.select ins (Port.Flags.all ins) (((op.rule? (α := ℝ)).get h).backward
+      (ResolvedArgs.read (.ofPack ctx) d ins args) (δ, ())))).dense ()
   jvp_vjp_adjoint := by
     intro ctx dctx _ δ
-    show dot _ δ = _
-    rw [ArmArgs.dotList_scatter]
+    show Tensor.dotProduct _ δ = _
+    rw [ResolvedArgs.dotList_emit _ (List.Perm.refl _)]
     exact adj _ _ δ
 
 /-- The vectorized forward map of an arm's node is the arm's forward map on the inputs read from
 the context. -/
 @[simp] theorem forwardVec_ofArm {Δ : Type} {Γ : List Shape} {ins : List Port} {τ : Shape}
-    {op : Op ins [.value τ]} {h : (op.rule? (α := ℝ)).isSome = true} {args : ArmArgs Γ ins}
-    {jvp : Values ℝ ins → Tangents ℝ ins → Tensor ℝ τ}
-    {adj : ∀ xs dxs (δ : Tensor ℝ τ), dot (jvp xs dxs) δ =
-      Arm.tangentsDot ins dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))}
+    {op : Op ins [.value τ]} {h : (op.rule? (α := ℝ)).isSome = true}
+    {args : ResolvedArgs ℝ Δ Γ ins}
+    {jvp : Port.Values ℝ ins → Port.Tangents ℝ ins → Tensor ℝ τ}
+    {adj : ∀ xs dxs (δ : Tensor ℝ τ), Tensor.dotProduct (jvp xs dxs) δ =
+      Port.Tangents.dot ins dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))}
     (d : Δ) (xV : CtxVec Γ) :
     (ofArm (Δ := Δ) op h args adj).forwardVec d xV =
-      Tensor.toVec (((op.rule? (α := ℝ)).get h).forward (args.values (TensorPack.ofVec xV))).1 :=
+      Tensor.toVec (((op.rule? (α := ℝ)).get h).forward
+        (ResolvedArgs.read (.ofPack (TensorPack.ofVec xV)) d ins args)).1 :=
   rfl
 
 end Tape.LawfulNode
@@ -167,7 +246,7 @@ theorem forwardVec_of_map {Δ : Type} {Γ : List Shape} {s : Shape}
   dsimp only
   rw [← CtxVec.toVec_getTensorCLM, CtxVec.getTensorCLM_apply]
   show Tensor.toVec (node.forward (TensorPack.ofVec xV) d) i = _
-  rw [hF, toVec_apply, toVec_apply]
+  rw [hF, Tensor.toVec_apply, Tensor.toVec_apply]
   exact Tensor.map_apply f _ _
 
 /-- A node whose forward map combines the context entries `a` and `b` entrywise by `f`: its
@@ -184,106 +263,55 @@ theorem forwardVec_of_zipWith {Δ : Type} {Γ : List Shape} {s : Shape}
   rw [← CtxVec.toVec_getTensorCLM a, ← CtxVec.toVec_getTensorCLM b,
     CtxVec.getTensorCLM_apply, CtxVec.getTensorCLM_apply]
   show Tensor.toVec (node.forward (TensorPack.ofVec xV) d) i = _
-  rw [hF, toVec_apply, toVec_apply, toVec_apply]
+  rw [hF, Tensor.toVec_apply, Tensor.toVec_apply, Tensor.toVec_apply]
   exact Tensor.zipWith_apply f _ _ _
+
+/-- A node whose forward map applies `F` to the context entry `idx`: its vectorized forward map
+applies `F` to the block of `idx` read as a tensor. -/
+theorem forwardVec_of_entry {Δ : Type} {Γ : List Shape} {s τ : Shape}
+    {node : Tape.NodeData ℝ Δ Γ τ} (idx : Idx Γ s) (F : Tensor ℝ s → Tensor ℝ τ)
+    (hF : ∀ ctx d, node.forward ctx d = F (getIdx ctx idx) := by intros; rfl)
+    (d : Δ) (xV : CtxVec Γ) :
+    node.forwardVec d xV = Tensor.toVec (F (Tensor.ofVec (CtxVec.get idx xV))) := by
+  show Tensor.toVec (node.forward (TensorPack.ofVec xV) d) = _
+  rw [hF, CtxVec.getIdx_unflattenCtx]
 
 end Tape.NodeData
 
-namespace Arm
+namespace Op.Rule
 
-/-- One value port: an unconditional derivative certificate gives the adjointness of an arm, with
-the certificate's derivative as JVP. -/
-theorem adj_of_cert₁ {s τ : Shape} {rest : List Port}
-    {rule : Op.Rule ℝ (.value s :: rest) [.value τ]}
-    {D : Values ℝ (.value s :: rest) → Tensor ℝ s →L[ℝ] Tensor ℝ τ}
-    (cert : ∀ xs (δ : Tensor ℝ τ),
-      HasFDerivAt (fun y => (rule.forward (y, xs.2)).1) (D xs) xs.1 ∧
-        (rule.backward xs (δ, ())).1 =
-          (fderiv ℝ (fun y => (rule.forward (y, xs.2)).1) xs.1).adjoint δ)
-    (hrest : ∀ a b, tangentsDot rest a b = 0 := by intros; rfl) :
-    ∀ xs dxs δ, dot (D xs dxs.1) δ = tangentsDot _ dxs (rule.backward xs (δ, ())) := by
+/-- A derivative certificate of an arm at every input gives the adjointness of the arm, with the
+certificate's derivative as JVP. The certificate is on any space `V` of the inputs it varies, one
+tensor or the L2 product of several as `op_cert` states it, and `pack` places the tangents of those
+inputs in `V`; `hpullback` says that they pair with the certificate's pullback `B` as with the
+arm's. -/
+theorem adjoint_of_cert {ins : List Port} {τ : Shape} {rule : Op.Rule ℝ ins [.value τ]}
+    {V : Type} [NormedAddCommGroup V] [InnerProductSpace ℝ V] [CompleteSpace V]
+    (pack : Port.Tangents ℝ ins → V) {F : Port.Values ℝ ins → V → Tensor ℝ τ}
+    {D : Port.Values ℝ ins → V →L[ℝ] Tensor ℝ τ} {x : Port.Values ℝ ins → V}
+    {B : Port.Values ℝ ins → Tensor ℝ τ → V}
+    (cert : ∀ xs δ, HasFDerivAt (F xs) (D xs) (x xs) ∧
+      B xs δ = (fderiv ℝ (F xs) (x xs)).adjoint δ)
+    (hpullback : ∀ xs dxs δ, Port.Tangents.dot ins dxs (rule.backward xs (δ, ())) =
+      inner ℝ (pack dxs) (B xs δ) := by
+        intros
+        simp (disch := decide) only [Port.Tangents.dot_cons_value,
+          Port.Tangents.dot_cons_of_kind_ne_value, Port.Tangents.dot_nil]
+        simp [Tensor.dot_eq_inner] <;> rfl) :
+    ∀ xs dxs δ, Tensor.dotProduct (D xs (pack dxs)) δ =
+      Port.Tangents.dot ins dxs (rule.backward xs (δ, ())) := by
   intro xs dxs δ
   obtain ⟨hD, hB⟩ := cert xs δ
-  show _ = dot dxs.1 (rule.backward xs (δ, ())).1 + tangentsDot rest _ _
-  rw [hrest, add_zero, Tensor.dot_eq_inner, Tensor.dot_eq_inner, hB, hD.fderiv,
-    ContinuousLinearMap.adjoint_inner_right]
+  rw [hpullback, hB, hD.fderiv, Tensor.dot_eq_inner, ContinuousLinearMap.adjoint_inner_right]
 
-/-- Two value ports: an unconditional derivative certificate on the L2 product of their tensors
-gives the adjointness of an arm, with the certificate's derivative as JVP. -/
-theorem adj_of_cert₂ {s t τ : Shape} {rest : List Port}
-    {rule : Op.Rule ℝ (.value s :: .value t :: rest) [.value τ]}
-    {D : Values ℝ (.value s :: .value t :: rest) →
-      WithLp 2 (Tensor ℝ s × Tensor ℝ t) →L[ℝ] Tensor ℝ τ}
-    (cert : ∀ xs (δ : Tensor ℝ τ),
-      HasFDerivAt (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ t) =>
-          (rule.forward (p.fst, p.snd, xs.2.2)).1) (D xs) (WithLp.toLp 2 (xs.1, xs.2.1)) ∧
-        WithLp.toLp 2 ((rule.backward xs (δ, ())).1, (rule.backward xs (δ, ())).2.1) =
-          (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ t) =>
-            (rule.forward (p.fst, p.snd, xs.2.2)).1) (WithLp.toLp 2 (xs.1, xs.2.1))).adjoint δ)
-    (hrest : ∀ a b, tangentsDot rest a b = 0 := by intros; rfl) :
-    ∀ xs dxs δ, dot (D xs (WithLp.toLp 2 (dxs.1, dxs.2.1))) δ =
-      tangentsDot _ dxs (rule.backward xs (δ, ())) := by
-  intro xs dxs δ
-  obtain ⟨hD, hB⟩ := cert xs δ
-  rw [hD.fderiv] at hB
-  have h := (D xs).adjoint_inner_right (WithLp.toLp 2 (dxs.1, dxs.2.1)) δ
-  rw [← hB, WithLp.prod_inner_apply] at h
-  show _ = dot dxs.1 (rule.backward xs (δ, ())).1 +
-    (dot dxs.2.1 (rule.backward xs (δ, ())).2.1 + tangentsDot rest _ _)
-  rw [hrest, add_zero, Tensor.dot_eq_inner, Tensor.dot_eq_inner, Tensor.dot_eq_inner]
-  exact h.symm
-
-/-- One value port: an algebraic certificate whose operation is the arm's forward map and pullback
-gives the adjointness of the arm, with the certificate's tangent map as JVP. -/
-theorem adj_of_opSpecCorrect {s τ : Shape} {rule : Op.Rule ℝ [.value s] [.value τ]}
-    (C : Tape.AdjointOp ℝ s τ)
-    (htie : C.op = ⟨fun x => (rule.forward (x, ())).1,
-      fun x g => (rule.backward (x, ()) (g, ())).1⟩) :
-    ∀ xs dxs δ, dot (C.jvp xs.1 dxs.1) δ = tangentsDot _ dxs (rule.backward xs (δ, ())) := by
-  intro xs dxs δ
-  have hc := C.isAdjointPair xs.1 dxs.1 δ
-  rw [htie] at hc
-  show _ = dot dxs.1 (rule.backward xs (δ, ())).1 + 0
-  rw [add_zero]
-  exact hc
-
-/-- One value port: the adjointness of an arm's own forward-mode rule `jvp?` and its pullback gives
-the adjointness of the arm, with that rule as JVP. -/
-theorem adj_of_jvp₁ {s τ : Shape} {rest : List Port}
-    {rule : Op.Rule ℝ (.value s :: rest) [.value τ]} (hj : rule.jvp?.isSome = true)
-    (h : ∀ xs dxs (δ : Tensor ℝ τ),
-      dot ((rule.jvp?.get hj) xs dxs).1 δ = dot dxs.1 (rule.backward xs (δ, ())).1)
-    (hrest : ∀ a b, tangentsDot rest a b = 0 := by intros; rfl) :
-    ∀ xs dxs δ, dot ((rule.jvp?.get hj) xs dxs).1 δ =
-      tangentsDot _ dxs (rule.backward xs (δ, ())) := by
-  intro xs dxs δ
-  show _ = dot dxs.1 (rule.backward xs (δ, ())).1 + tangentsDot rest _ _
-  rw [hrest, add_zero]
-  exact h xs dxs δ
-
-/-- Two value ports: the adjointness of an arm's own forward-mode rule `jvp?` and its pair of
-pullbacks gives the adjointness of the arm, with that rule as JVP. -/
-theorem adj_of_jvp₂ {s t τ : Shape} {rest : List Port}
-    {rule : Op.Rule ℝ (.value s :: .value t :: rest) [.value τ]} (hj : rule.jvp?.isSome = true)
-    (h : ∀ xs dxs (δ : Tensor ℝ τ), dot ((rule.jvp?.get hj) xs dxs).1 δ =
-      dot dxs.1 (rule.backward xs (δ, ())).1 + dot dxs.2.1 (rule.backward xs (δ, ())).2.1)
-    (hrest : ∀ a b, tangentsDot rest a b = 0 := by intros; rfl) :
-    ∀ xs dxs δ, dot ((rule.jvp?.get hj) xs dxs).1 δ =
-      tangentsDot _ dxs (rule.backward xs (δ, ())) := by
-  intro xs dxs δ
-  show _ = dot dxs.1 (rule.backward xs (δ, ())).1 +
-    (dot dxs.2.1 (rule.backward xs (δ, ())).2.1 + tangentsDot rest _ _)
-  rw [hrest, add_zero]
-  exact h xs dxs δ
-
-end Arm
+end Op.Rule
 
 /-! ### Derivatives of `ofArm` nodes -/
 
 /-- A node whose vectorized forward map is `Tensor.toVec ∘ F ∘ L` has the derivative
 `Tensor.toVec ∘ D ∘ L` at `xV` when `F` has derivative `D` at `L xV` with adjoint `B`, and the
 node's JVP pairs with every cotangent `δ` as `L` pairs with `B δ`. -/
-def Tape.RealNode.FDerivCorrectAt.ofAdjoint {Δ : Type} {Γ : List Shape} {τ : Shape}
+def Tape.NodeData.FDerivCorrectAt.ofAdjoint {Δ : Type} {Γ : List Shape} {τ : Shape}
     {V : Type} [NormedAddCommGroup V] [InnerProductSpace ℝ V] [CompleteSpace V]
     {node : NodeData ℝ Δ Γ τ} {d : Δ} {xV : CtxVec Γ}
     (L : CtxVec Γ →L[ℝ] V) {F : V → Tensor ℝ τ} {D : V →L[ℝ] Tensor ℝ τ}
@@ -291,7 +319,7 @@ def Tape.RealNode.FDerivCorrectAt.ofAdjoint {Δ : Type} {Γ : List Shape} {τ : 
     (hforward : ∀ yV, node.forwardVec d yV = Tensor.toVec (F (L yV)))
     (hjvp : ∀ dxV δ, inner ℝ (node.jvpVec d xV dxV) (Tensor.toVec δ) = inner ℝ (L dxV) (B δ))
     (cert : ∀ δ, HasFDerivAt F D (L xV) ∧ B δ = (fderiv ℝ F (L xV)).adjoint δ) :
-    FDerivCorrectAt node d xV where
+    Tape.NodeData.FDerivCorrectAt node d xV where
   deriv := (Tensor.toVecₗᵢ τ).toContinuousLinearEquiv.toContinuousLinearMap ∘L D ∘L L
   hasFDerivAt := by
     rw [show node.forwardVec d = fun yV => Tensor.toVec (F (L yV)) from funext hforward]
@@ -305,130 +333,76 @@ def Tape.RealNode.FDerivCorrectAt.ofAdjoint {Δ : Type} {Γ : List Shape} {τ : 
     rw [Tensor.toVecₗᵢ_apply, hjvp, hB, hD.fderiv, ContinuousLinearMap.adjoint_inner_right]
     exact ((Tensor.toVecₗᵢ τ).inner_map_map (D (L dxV)) δ).symm
 
-/-- One value port `idx`, fixed values `v` on the other ports: the derivative certificate of the
-arm at the input read from `xV` gives the derivative of its node at `xV`. -/
-def Tape.RealNode.FDerivCorrectAt.ofArm₁ {Δ : Type} {Γ : List Shape} {s τ : Shape}
-    {rest : List Port}
-    {op : Op (.value s :: rest) [.value τ]} {h : (op.rule? (α := ℝ)).isSome = true}
-    {idx : Idx Γ s} {r : ArmArgs Γ rest}
-    {jvp : Values ℝ (.value s :: rest) → Tangents ℝ (.value s :: rest) → Tensor ℝ τ}
-    {adj : ∀ xs dxs (δ : Tensor ℝ τ), dot (jvp xs dxs) δ =
-      Arm.tangentsDot _ dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))}
-    {d : Δ} {xV : CtxVec Γ} {v : Values ℝ rest} {D : Tensor ℝ s →L[ℝ] Tensor ℝ τ}
-    (cert : ∀ δ : Tensor ℝ τ,
-      HasFDerivAt (fun y => (((op.rule? (α := ℝ)).get h).forward (y, v)).1) D
-          (CtxVec.getTensorCLM idx xV) ∧
-        (((op.rule? (α := ℝ)).get h).backward (CtxVec.getTensorCLM idx xV, v) (δ, ())).1 =
-          (fderiv ℝ (fun y => (((op.rule? (α := ℝ)).get h).forward (y, v)).1)
-            (CtxVec.getTensorCLM idx xV)).adjoint δ)
-    (hv : ∀ ctx, r.values ctx = v := by intros; rfl)
-    (hrest : ∀ a b, Arm.tangentsDot rest a b = 0 := by intros; rfl) :
-    FDerivCorrectAt (LawfulNode.ofArm (Δ := Δ) op h (idx, r) adj).toNodeData d xV :=
-  FDerivCorrectAt.ofAdjoint (CtxVec.getTensorCLM idx)
-    (fun yV => by
-      show Tensor.toVec (((op.rule? (α := ℝ)).get h).forward
-        (getIdx (TensorPack.ofVec yV) idx, r.values (TensorPack.ofVec yV))).1 = _
-      rw [hv, CtxVec.getTensorCLM_apply])
+/-- The derivative certificate of an arm at the inputs read from `xV` gives the derivative of its
+node at `xV`. `read` reads the inputs that the certificate varies from a context, as a point of its
+space `V`, and the certificate is at the point `x` read from `xV`. `hforward` says that its map `F`
+is the arm's forward map of what `read` reads, and `hpullback` that `read` pairs with its pullback
+`B` as the node's tangents pair with the arm's pullback. -/
+def Tape.NodeData.FDerivCorrectAt.ofArm {Δ : Type} {Γ : List Shape} {ins : List Port} {τ : Shape}
+    {op : Op ins [.value τ]} {h : (op.rule? (α := ℝ)).isSome = true}
+    {args : ResolvedArgs ℝ Δ Γ ins}
+    {jvp : Port.Values ℝ ins → Port.Tangents ℝ ins → Tensor ℝ τ}
+    {adj : ∀ xs dxs (δ : Tensor ℝ τ), Tensor.dotProduct (jvp xs dxs) δ =
+      Port.Tangents.dot ins dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))}
+    {d : Δ} {xV : CtxVec Γ} {V : Type} [NormedAddCommGroup V] [InnerProductSpace ℝ V]
+    [CompleteSpace V] (read : CtxVec Γ →L[ℝ] V) {F : V → Tensor ℝ τ} {D : V →L[ℝ] Tensor ℝ τ}
+    {x : V} {B : Tensor ℝ τ → V}
+    (cert : ∀ δ, HasFDerivAt F D x ∧ B δ = (fderiv ℝ F x).adjoint δ)
+    (hx : read xV = x := by rfl)
+    (hforward : ∀ yV, (((op.rule? (α := ℝ)).get h).forward
+      (ResolvedArgs.read (.ofPack (TensorPack.ofVec yV)) d ins args)).1 = F (read yV) := by
+        intro; simp [TypedGraph.GraphM.ResolvedArgs.read, List.TProd.map, Port.Slot.map,
+          Tape.TensorLookup.ofPack])
+    (hpullback : ∀ dxV δ,
+      Port.Tangents.dot ins (ResolvedArgs.tangents (.ofPack (TensorPack.ofVec dxV)) ins args)
+        (((op.rule? (α := ℝ)).get h).backward
+          (ResolvedArgs.read (.ofPack (TensorPack.ofVec xV)) d ins args) (δ, ())) =
+      inner ℝ (read dxV) (B δ) := by
+        intros
+        simp (disch := decide) only [Port.Tangents.dot_cons_value,
+          Port.Tangents.dot_cons_of_kind_ne_value, Port.Tangents.dot_nil]
+        simp [TypedGraph.GraphM.ResolvedArgs.read, TypedGraph.GraphM.ResolvedArgs.tangents,
+          List.TProd.map, Port.Slot.map, Tape.TensorLookup.ofPack, Tensor.dot_eq_inner]) :
+    Tape.NodeData.FDerivCorrectAt (LawfulNode.ofArm (Δ := Δ) op h args adj).toNodeData d xV :=
+  Tape.NodeData.FDerivCorrectAt.ofAdjoint (D := D) (B := B) read
+    (fun yV => congrArg Tensor.toVec (hforward yV))
     (fun dxV δ => by
-      show inner ℝ (Tensor.toVec
-        (jvp (getIdx (TensorPack.ofVec xV) idx, r.values (TensorPack.ofVec xV))
-        (getIdx (TensorPack.ofVec dxV) idx, r.tangents (TensorPack.ofVec dxV))))
+      show inner ℝ (Tensor.toVec (jvp (ResolvedArgs.read (.ofPack (TensorPack.ofVec xV)) d ins args)
+        (ResolvedArgs.tangents (.ofPack (TensorPack.ofVec dxV)) ins args)))
           (Tensor.toVec δ) = _
-      rw [← Tensor.dot_eq_inner_toVec]
-      erw [adj]
-      show dot _ _ + Arm.tangentsDot rest _ _ = _
-      rw [hrest, add_zero, Tensor.dot_eq_inner, hv, CtxVec.getTensorCLM_apply,
-        CtxVec.getTensorCLM_apply])
-    cert
+      rw [← Tensor.dot_eq_inner_toVec, adj, hpullback])
+    (by rw [hx]; exact cert)
 
-/-- One value port `idx`, fixed values `v` on the other ports: a derivative certificate of the arm
-at every input gives the derivative of its node everywhere. -/
-def Tape.RealNode.FDerivCorrect.ofArm₁ {Δ : Type} {Γ : List Shape} {s τ : Shape} {rest : List Port}
-    {op : Op (.value s :: rest) [.value τ]} {h : (op.rule? (α := ℝ)).isSome = true}
-    {idx : Idx Γ s} {r : ArmArgs Γ rest}
-    {jvp : Values ℝ (.value s :: rest) → Tangents ℝ (.value s :: rest) → Tensor ℝ τ}
-    {adj : ∀ xs dxs (δ : Tensor ℝ τ), dot (jvp xs dxs) δ =
-      Arm.tangentsDot _ dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))}
-    {d : Δ} {v : Values ℝ rest} {D : Tensor ℝ s → Tensor ℝ s →L[ℝ] Tensor ℝ τ}
-    (cert : ∀ (x : Tensor ℝ s) (δ : Tensor ℝ τ),
-      HasFDerivAt (fun y => (((op.rule? (α := ℝ)).get h).forward (y, v)).1) (D x) x ∧
-        (((op.rule? (α := ℝ)).get h).backward (x, v) (δ, ())).1 =
-          (fderiv ℝ (fun y => (((op.rule? (α := ℝ)).get h).forward (y, v)).1) x).adjoint δ)
-    (hv : ∀ ctx, r.values ctx = v := by intros; rfl)
-    (hrest : ∀ a b, Arm.tangentsDot rest a b = 0 := by intros; rfl) :
-    FDerivCorrect (LawfulNode.ofArm (Δ := Δ) op h (idx, r) adj).toNodeData d where
-  deriv xV := (FDerivCorrectAt.ofArm₁ (xV := xV) (cert _) hv hrest).deriv
-  hasFDerivAt xV := (FDerivCorrectAt.ofArm₁ (xV := xV) (cert _) hv hrest).hasFDerivAt
-  jvp_eq xV := (FDerivCorrectAt.ofArm₁ (xV := xV) (cert _) hv hrest).jvp_eq
-
-/-- Two value ports `a` and `b`: the derivative certificate of the arm on the L2 product of its
-inputs, at the inputs read from `xV`, gives the derivative of its node at `xV`. -/
-def Tape.RealNode.FDerivCorrectAt.ofArm₂ {Δ : Type} {Γ : List Shape} {s t τ : Shape}
-    {op : Op [.value s, .value t] [.value τ]} {h : (op.rule? (α := ℝ)).isSome = true}
-    {a : Idx Γ s} {b : Idx Γ t}
-    {jvp : Values ℝ [.value s, .value t] → Tangents ℝ [.value s, .value t] → Tensor ℝ τ}
-    {adj : ∀ xs dxs (δ : Tensor ℝ τ), dot (jvp xs dxs) δ =
-      Arm.tangentsDot _ dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))}
-    {d : Δ} {xV : CtxVec Γ} {D : WithLp 2 (Tensor ℝ s × Tensor ℝ t) →L[ℝ] Tensor ℝ τ}
-    (cert : ∀ δ : Tensor ℝ τ,
-      HasFDerivAt (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ t) =>
-          (((op.rule? (α := ℝ)).get h).forward (p.fst, p.snd, ())).1) D
-          (WithLp.toLp 2 (CtxVec.getTensorCLM a xV, CtxVec.getTensorCLM b xV)) ∧
-        WithLp.toLp 2
-            ((((op.rule? (α := ℝ)).get h).backward
-              (CtxVec.getTensorCLM a xV, CtxVec.getTensorCLM b xV, ()) (δ, ())).1,
-             (((op.rule? (α := ℝ)).get h).backward
-              (CtxVec.getTensorCLM a xV, CtxVec.getTensorCLM b xV, ()) (δ, ())).2.1) =
-          (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ t) =>
-            (((op.rule? (α := ℝ)).get h).forward (p.fst, p.snd, ())).1)
-            (WithLp.toLp 2 (CtxVec.getTensorCLM a xV, CtxVec.getTensorCLM b xV))).adjoint δ) :
-    FDerivCorrectAt (LawfulNode.ofArm (Δ := Δ) op h (a, b, ()) adj).toNodeData d xV :=
-  FDerivCorrectAt.ofAdjoint
-    ((WithLp.prodContinuousLinearEquiv 2 ℝ (Tensor ℝ s) (Tensor ℝ t)).symm.toContinuousLinearMap ∘L
-      (CtxVec.getTensorCLM a).prod (CtxVec.getTensorCLM b))
-    (fun yV => by
-      show Tensor.toVec (((op.rule? (α := ℝ)).get h).forward
-          (getIdx (TensorPack.ofVec yV) a, getIdx (TensorPack.ofVec yV) b, ())).1 =
-        Tensor.toVec (((op.rule? (α := ℝ)).get h).forward
-          (CtxVec.getTensorCLM a yV, CtxVec.getTensorCLM b yV, ())).1
-      rw [CtxVec.getTensorCLM_apply, CtxVec.getTensorCLM_apply])
-    (fun dxV δ => by
-      show inner ℝ (Tensor.toVec
-        (jvp (getIdx (TensorPack.ofVec xV) a, getIdx (TensorPack.ofVec xV) b, ())
-          (getIdx (TensorPack.ofVec dxV) a, getIdx (TensorPack.ofVec dxV) b, ())))
-            (Tensor.toVec δ) =
-        inner ℝ (CtxVec.getTensorCLM a dxV) (((op.rule? (α := ℝ)).get h).backward
-            (CtxVec.getTensorCLM a xV, CtxVec.getTensorCLM b xV, ()) (δ, ())).1 +
-          inner ℝ (CtxVec.getTensorCLM b dxV) (((op.rule? (α := ℝ)).get h).backward
-            (CtxVec.getTensorCLM a xV, CtxVec.getTensorCLM b xV, ()) (δ, ())).2.1
-      rw [← Tensor.dot_eq_inner_toVec]
-      erw [adj]
-      show dot _ _ + (dot _ _ + 0) = _
-      simp only [add_zero, Tensor.dot_eq_inner, CtxVec.getTensorCLM_apply])
-    cert
-
-/-- Two value ports `a` and `b`: a derivative certificate of the arm at every pair of inputs
-gives the derivative of its node everywhere. -/
-def Tape.RealNode.FDerivCorrect.ofArm₂ {Δ : Type} {Γ : List Shape} {s t τ : Shape}
-    {op : Op [.value s, .value t] [.value τ]} {h : (op.rule? (α := ℝ)).isSome = true}
-    {a : Idx Γ s} {b : Idx Γ t}
-    {jvp : Values ℝ [.value s, .value t] → Tangents ℝ [.value s, .value t] → Tensor ℝ τ}
-    {adj : ∀ xs dxs (δ : Tensor ℝ τ), dot (jvp xs dxs) δ =
-      Arm.tangentsDot _ dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))}
-    {d : Δ} {D : Tensor ℝ s → Tensor ℝ t → WithLp 2 (Tensor ℝ s × Tensor ℝ t) →L[ℝ] Tensor ℝ τ}
-    (cert : ∀ (x : Tensor ℝ s) (y : Tensor ℝ t) (δ : Tensor ℝ τ),
-      HasFDerivAt (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ t) =>
-          (((op.rule? (α := ℝ)).get h).forward (p.fst, p.snd, ())).1) (D x y)
-          (WithLp.toLp 2 (x, y)) ∧
-        WithLp.toLp 2 ((((op.rule? (α := ℝ)).get h).backward (x, y, ()) (δ, ())).1,
-            (((op.rule? (α := ℝ)).get h).backward (x, y, ()) (δ, ())).2.1) =
-          (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ t) =>
-            (((op.rule? (α := ℝ)).get h).forward (p.fst, p.snd, ())).1)
-            (WithLp.toLp 2 (x, y))).adjoint δ) :
-    FDerivCorrect (LawfulNode.ofArm (Δ := Δ) op h (a, b, ()) adj).toNodeData d where
-  deriv xV := (FDerivCorrectAt.ofArm₂ (xV := xV) (cert _ _)).deriv
-  hasFDerivAt xV := (FDerivCorrectAt.ofArm₂ (xV := xV) (cert _ _)).hasFDerivAt
-  jvp_eq xV := (FDerivCorrectAt.ofArm₂ (xV := xV) (cert _ _)).jvp_eq
+/-- A derivative certificate of an arm at every point of its space `V` gives the derivative of its
+node everywhere, `read`, `hforward` and `hpullback` as in `FDerivCorrectAt.ofArm`. -/
+def Tape.NodeData.FDerivCorrect.ofArm {Δ : Type} {Γ : List Shape} {ins : List Port} {τ : Shape}
+    {op : Op ins [.value τ]} {h : (op.rule? (α := ℝ)).isSome = true}
+    {args : ResolvedArgs ℝ Δ Γ ins}
+    {jvp : Port.Values ℝ ins → Port.Tangents ℝ ins → Tensor ℝ τ}
+    {adj : ∀ xs dxs (δ : Tensor ℝ τ), Tensor.dotProduct (jvp xs dxs) δ =
+      Port.Tangents.dot ins dxs (((op.rule? (α := ℝ)).get h).backward xs (δ, ()))}
+    {d : Δ} {V : Type} [NormedAddCommGroup V] [InnerProductSpace ℝ V] [CompleteSpace V]
+    (read : CtxVec Γ →L[ℝ] V) {F : V → Tensor ℝ τ} {D : V → V →L[ℝ] Tensor ℝ τ}
+    {B : V → Tensor ℝ τ → V}
+    (cert : ∀ v δ, HasFDerivAt F (D v) v ∧ B v δ = (fderiv ℝ F v).adjoint δ)
+    (hforward : ∀ yV, (((op.rule? (α := ℝ)).get h).forward
+      (ResolvedArgs.read (.ofPack (TensorPack.ofVec yV)) d ins args)).1 = F (read yV) := by
+        intro; simp [TypedGraph.GraphM.ResolvedArgs.read, List.TProd.map, Port.Slot.map,
+          Tape.TensorLookup.ofPack])
+    (hpullback : ∀ xV dxV δ,
+      Port.Tangents.dot ins (ResolvedArgs.tangents (.ofPack (TensorPack.ofVec dxV)) ins args)
+        (((op.rule? (α := ℝ)).get h).backward
+          (ResolvedArgs.read (.ofPack (TensorPack.ofVec xV)) d ins args) (δ, ())) =
+      inner ℝ (read dxV) (B (read xV) δ) := by
+        intros
+        simp (disch := decide) only [Port.Tangents.dot_cons_value,
+          Port.Tangents.dot_cons_of_kind_ne_value, Port.Tangents.dot_nil]
+        simp [TypedGraph.GraphM.ResolvedArgs.read, TypedGraph.GraphM.ResolvedArgs.tangents,
+          List.TProd.map, Port.Slot.map, Tape.TensorLookup.ofPack, Tensor.dot_eq_inner]) :
+    Tape.NodeData.FDerivCorrect (LawfulNode.ofArm (Δ := Δ) op h args adj).toNodeData d :=
+  let hAt xV : Tape.NodeData.FDerivCorrectAt _ d xV :=
+    Tape.NodeData.FDerivCorrectAt.ofArm read (cert (read xV)) rfl hforward (hpullback xV)
+  ⟨fun xV => (hAt xV).deriv, fun xV => (hAt xV).hasFDerivAt, fun xV => (hAt xV).jvp_eq⟩
 
 end
 

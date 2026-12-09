@@ -1,93 +1,12 @@
 # TorchLean tests
 
-`TorchLeanTest` holds the checks of TorchLean against references outside Lean: PyTorch, JAX and
-ONNX, LibTorch on CUDA, the C kernels in `csrc/`, CPython, mpmath and numpy, the host's floating
-point, and files in the NPY, CSV, PPM and certificate formats. `Suite.lean` is the root of the
-`nn_tests_suite` executable, which `scripts/lake.sh test` runs. Build-time `#guard` checks also
-cover operator records, scalar capabilities, tensor arithmetic and proof registration.
-
-- `Data/`: `NPY.lean` decodes `.npy` payloads bit for bit, signed zeros and infinities included, and
-  every NaN as the canonical NaN. `Text.lean` covers the decimal parser behind CSV cells, CLI float
-  flags and certificate numbers, the CSV final newline and the PPM writer.
-- `Floats/`: the developer-only `native_float32_parity` executable. It compares the host's binary32
-  `add`, `mul`, `div` and `sqrt` with `ExecFloat.Binary 8 23` and emits the `fma` cases that
-  `scripts/checks/cuda.sh parity` runs. `DirectedConversion.lean` checks the native binary64 to
-  binary32 conversion.
-- `IR/`: `MoEImport.lean` captures Mixtral's mixture-of-experts block with `torch.export` through
-  `python3 -m torchlean.export` and compares Lean's binary32 interpreter with PyTorch's output.
-  `Pointwise.lean` runs one-node IR artifacts against the words eager PyTorch 2.13 returns on CPU,
-  apart from the two deviations it lists, with JAX 0.11.2 for the comparison cases.
-  `Capture.lean` writes Lean's op table to a file for the Python captures and runs them on the
-  repository's `python` package. `Flow.lean` checks branches, scans, while-loop fuel and typed
-  block composition, with derivative and rounding examples for the real-valued flow language.
-- `OpTable.lean`: the gradients of `scatter_reduce` with `prod`, `amax` and `amin` against
-  torch autograd's, in `Float` and `Float32`.
-- `CUDA/`: the LibTorch CUDA kernels against the CPU tape or the specification's bits, and stress
-  and memory probes. The checks cover softmax, elementwise operators, attention, the selective scan,
-  the real FFT, gather and scatter, the deterministic tree sum, graph evaluation and the trainer.
-  Mixture-of-experts routing and gradients (`MoE.lean`), learning-rate schedules (`Scheduler.lean`)
-  and tied AdamW parameters (`ParameterAliases.lean`) are checked on LibTorch's CUDA backend,
-  against the CPU tape or a reference run. `SessionRefIdentity.lean` checks CUDA session references.
-  `KernelGradient.lean` runs the tangent and gradient kernels of four custom operations, in
-  binary32 and binary64, against their analytic derivatives on the CPU, and their GPU runs against
-  the CPU bits. At the kink of the branched operation the tangent is checked against the derivative
-  of the branch that the kink selects.
-- `Interop/`: the PyTorch module `PyTorch.emit` writes. It also covers the checked-in MLP, CNN and
-  transformer weights through PyTorch, strict JSON integers from an RL process, and ONNX models
-  through `python3 -m torchlean.onnx`.
-- `RL/`: `PolicyKL.lean` checks the policy KL divergences and `expm1x` against 100-digit mpmath
-  on binary64 and native `Float32` and `Float`.
-- `Tensor/`: `Elementary.lean` against 400-digit mpmath, CPython's `cmath` and numpy,
-  `Elementwise.lean` against IEEE 754-2019, Python's `%` and `jax.lax.sign`, and `EinopsLexer.lean`
-  against the Unicode predicates of CPython 3.12.13. `Operations.lean` and `Storage.lean` run the C
-  kernels of `csrc/cpu/torchlean_tensor.c` against the host's scalar operations.
-  `OnlineSoftmax.lean` checks the online softmax step on native `Float32` and `Float`.
-  `Special.lean`, `Fma.lean`, `Frexp.lean` and `Order.lean` check special-function capabilities,
-  fused arithmetic, mantissa/exponent decomposition and explicit reduction orders at build time.
-- `Tree/`: `Main.lean` is the root of the `tree_tests` executable. It checks tree arenas, derived
-  signatures, folds, folds compiled with `Fold.of`, hylomorphisms, unfolds, scalars held as their
-  encodings and unary functions as kernel tables on the host, then on the device when LibTorch and a
-  device are available. It compares every result with the Lean function bit for bit.
-  `scripts/lake.sh test` runs the host checks too, and in builds without LibTorch it checks that
-  uploads and device tables are refused and that hylomorphisms and unfolds compute on the host.
-- `Verification/`: `BuilderImport.lean` builds operator graphs from checkpoints in PyTorch's
-  state-dictionary layout, `CameraCertificates.lean` and `CertificateParsing.lean` read certificate
-  JSON, and `CertificatePreconditions.lean` checks the readers and writers of certificate text.
-  `OpDeriv.lean` has 61 theorems that prove with `op_deriv` the derivatives and pullbacks of
-  programs outside the operator table, among them a two-layer network, attention and
-  cross-entropy, and check hand-written backward passes against them. `OpDerivScatter.lean` does
-  the same through the scatters and instantiates the certificates of `Op.scatter`, and
-  `OpDerivCat.lean` through a concatenation, instantiating the certificate of `Op.cat`.
-  `OpCert.lean` checks that `op_cert` rejects derivative certificates that are not in the canonical
-  `DerivCert` form, among them the tautology `backward = backward`, and that the library's
-  certificates of `relu`, `exp`, `cat` and `pad` have that form. `Recorder.lean` checks that
-  `record_function%` records ordinary programs with their checked equality and rejects instances
-  that compute something other than the recorded operator.
-  `CertificateVerdict.lean` checks that `CROWNNode.check` decides by `FiniteArtifact.accepts`, on
-  an artifact that the binary32 replay accepts and the verdict rejects.
-  `RoundoffBaseline.lean` checks that a reference that branches on a rounded value makes an
-  analysis conditional, and runs the comparison of the roundoff coverage with
-  `scripts/checks/roundoff_baseline.jsonl` on rows that differ in one way each.
-  `RoundoffBinders.lean` checks that a generated theorem takes the hypothesis that the format is
-  IEEE exactly where its proof uses it, over every configured route of the imported coverage
-  modules, and applies the absolute theorem of `Tensor.fmax` at OCP's E4M3 format.
-  `RoundoffMatcher.lean` checks that the splitter and equations of a private matcher, of this
-  module or an imported one, are realized again after a restored state dropped them, from the
-  matcher they belong to when `RoundoffMatcherTwin.lean` has a private matcher of the same name.
-  `RoundoffReuse.lean` checks that an analysis applied under an imported propagation theorem with
-  its statement keeps the arms and primitive theorems the declaring module recorded, and that
-  `#roundoff_propagation` of the same route declares nothing.
-  `SoftmaxBound.lean` proves with `softmax_bound` the closed form of online softmax at 1024 keys in
-  blocks of 64, and checks that it leaves a bound in a variable open and proves neither a bound
-  below the evaluated closed form nor a range premise below the normalizer's range.
-  `GradientKernel.lean` proves that the gradient kernels of `x / (x² + 1)` and of a branched
-  rational function away from its kink compute the adjoints of their derivatives, and
-  `KernelMap.lean` proves it for `x * x + 1` written with `Program.of` over binary32 and over
-  `Float32`, and for the two-input quotient `a b / (a² + 1)` of the kernel README over `Float32`.
-- `Harness.lean`: the Python dependency policy and the tolerance assertion, depending only on `Std`.
-
-`Suite.lean` also runs the native `Float32` softmax cross-entropy example of
-`TorchLeanExamples/DeepDives/Floats/RoundingBugs.lean`.
+`TorchLeanTest` holds the checks of TorchLean's executable code against references outside Lean's
+proofs: recorded PyTorch and JAX outputs and captures, ONNX, LibTorch on a GPU, the C kernels in
+`csrc/`, CPython, mpmath, numpy and scikit-learn, the host's floating point, and files in the NPY,
+CSV, PPM and certificate formats. It also holds checks of bugs fixed in executable code, of the
+refusals of the PyTorch exporter and of the metaprograms of `roundoff`, and one short training of
+each model family. `Suite.lean` is the root of the `nn_tests_suite` executable, which
+`scripts/lake.sh test` runs.
 
 ## Running the tests
 
@@ -96,11 +15,21 @@ scripts/lake.sh build TorchLeanTest
 scripts/lake.sh test
 ```
 
-`scripts/lake.sh exe nn_tests_suite` runs the suite directly. Without LibTorch it prints
+`scripts/lake.sh exe nn_tests_suite` runs the suite directly. It runs the checks on
+`TORCHLEAN_TEST_JOBS` threads (by default the hardware threads, at most 8): the CUDA checks, when
+they run, one at a time on one of them, each after the host runs it compares with, and the host
+checks on the others (`TorchLeanTest.Harness.runChecks`); each check's output is printed whole
+when it ends, with its time. Without LibTorch it prints
 `CUDA kernels: skipped (LibTorch not linked)`. Two variables turn a skip into a failure:
-`TORCHLEAN_REQUIRE_INTEROP=1` when the `torch`, `numpy`, or `onnx` Python package is missing, and
-`TORCHLEAN_REQUIRE_CUDA=1` when LibTorch is not linked. A suite built with `-Kcuda=true` fails
-when no CUDA device is visible.
+`TORCHLEAN_REQUIRE_INTEROP=1` when a Python package a check needs is missing, and
+`TORCHLEAN_REQUIRE_CUDA=1` when LibTorch is not linked. A suite built with LibTorch (`-Kcuda=true`
+or `-Krocm=true`) fails when no usable GPU device is visible. The CUDA rules hold for every
+selector (`examples`, `checks`) and for `tree_tests` (`TorchLeanTest.Harness.Runtime.cudaChecks`).
+The Python rule holds in the suite's checks that need `numpy` and `onnx`, `gymnasium` or `torch`
+(`TorchLeanTest.Harness.checkInteropDependency`), and in the cases of
+`scripts/checks/test_python_boundary.py`, which the suite runs, that need PyTorch or JAX and the
+built `verify`. A PyTorch before 2.13.0 or a JAX before 0.12.1 counts as missing in both.
+`tree_tests` calls no Python.
 
 ```bash
 TORCHLEAN_REQUIRE_INTEROP=1 scripts/lake.sh -Kcuda=false test
@@ -109,6 +38,171 @@ TORCHLEAN_REQUIRE_CUDA=1 scripts/lake.sh -Kcuda=true test
 
 The first command needs the Python packages listed in [CPU checks](../scripts/README.md#cpu-checks)
 and the second the SDK described in [LibTorch CUDA build](../scripts/README.md#libtorch-cuda-build).
-Setting `TORCHLEAN_LIBTORCH_MEMORY_PROBE` to `accounting`, `attention-buffers`, or `oom-recovery`
-runs only that LibTorch memory probe, and the CUDA stress suite starts each probe this way in a
-fresh process. The GitHub Actions workflow publishes documentation and runs none of these tests.
+`TORCHLEAN_RGEMM_PROBE` names one refused call of the reproducible product,
+`TORCHLEAN_DEVICE_PROBE` one refused operation on buffers of two devices and `TORCHLEAN_GRAPH_PROBE`
+one refused host computation on configured buffers of incompatible storage or one refused pooling
+whose positions overflow a native size; the suite then makes only that call, and
+`CUDA/Matmul.lean`, `CUDA/Devices.lean` and `CUDA/Graph.lean` start each refusal this way in a
+fresh process. CI (`.github/workflows/ci.yml`) runs `lake test` on the CPU profile without either
+requirement, so the interoperability cases whose packages it lacks and every CUDA check skip there.
+
+## What each directory checks
+
+- `CUDA/`: the LibTorch CUDA kernels and runtime against the CPU tape, the host's scalar
+  operations or the bits of a specification: softmax, attention, elementwise operators, gather,
+  scatter and embedding, the selective scan, the real FFT, the deterministic sum, convolutions as
+  products of their windows, the generated reproducible product (`Matmul.lean`) and generated
+  kernels (`Generated.lean`, `KernelGradient.lean`), graph evaluation, CUDA graph replay, batched
+  layers, initial parameters, training steps in every format, the trainer's state, buffer updates,
+  providers, sweeps, several devices, mixtures of experts, schedules and tied parameters. The
+  classical models (`LinearRegression.lean`, `LogisticRegression.lean`, `SVM.lean`, `PCA.lean`,
+  `GMM.lean`, `Classifier.lean`) run their objectives and gradients on CUDA against the CPU session
+  and the typed graph. `Stress.lean` checks the random draws, the release of a buffer, malformed
+  lengths, buffers of 200003 entries and fixed bugs of the CUDA tape. `Suite.lean` runs them.
+- `Data/`: `NPY.lean` decodes `.npy` payloads bit for bit. `Text.lean` checks the decimal parser
+  behind CSV cells, CLI float flags and certificate numbers, the CSV final newline and the PPM
+  writer. `Readers.lean` checks the exact-length reader and the loader's epochs.
+- `Examples/`: example models of `TorchLeanExamples` by family, each trained on the host until it
+  learns: the perceptron (`Supervised.lean`), the convolutional classifier (`Vision.lean`), GPT-2
+  (`Sequence.lean`), the autoencoder and the diffusion model (`Generative.lean`), and the
+  physics-informed network and the Fourier neural operator (`Operators.lean`). Each but the
+  physics-informed network repeats its first steps on CUDA against the host run.
+  `Operators.lean` also checks the physics-informed network's second derivative and the gradient
+  through it in native `Float` against binary128 and central differences, and the native `Float32`
+  iterates of the complex regression against their closed form.
+  `nn_tests_suite examples <family>` runs one family.
+- `Floats/`: the native binary32 operations against FloatLib's model. `NativePrimitivesMain.lean`
+  is the root of the `native_float32_parity` executable, which compares the host's binary32 `add`,
+  `mul`, `div` and `sqrt` with `ExecFloat.Binary 8 23` and with `--emit-cases` prints the
+  reference bits that `scripts/checks/cuda.sh parity` runs. `DirectedConversion.lean` checks the
+  native binary64 to binary32 conversion, and `HalfPrecision.lean` checkpoints, optimizer
+  validation and CPU training in FloatLib's native binary16 and bfloat16. `Float32Semantics.lean`
+  runs the forward and reverse pass of the `float32_semantics` example network in native `Float32`
+  and in `Binary32` and compares them bit for bit.
+- `GPU/`: `Main.lean` is the root of the `gpu_checks` executable, which runs a subset of the device
+  checks of `nn_tests_suite` and `tree_tests` one per process, for a GPU node that runs only them
+  (`scripts/amd/lease.sh`), and needs a build with `-Kcuda=true` or `-Krocm=true`. The other CUDA
+  checks, among them the CUDA trainings of the models and the CUDA steps of the model families
+  against their host runs, run only in `nn_tests_suite`.
+  `gpu_checks list` prints the names of the checks, and `gpu_checks <name>` runs one.
+- `Harness.lean` and `Harness/`: the assertions, the tolerance comparisons, the runner of the
+  checks on several threads (`Harness.runChecks`), the CPU and CUDA tape comparisons
+  (`Harness/CUDA.lean`), the exact and binary128 references and central differences of the model
+  checks (`Harness/Exact.lean`, `Harness/Gradient.lean`, `Harness/Model.lean`,
+  `Harness/Sequence.lean`), the built executables run as subprocesses (`Harness/Process.lean`),
+  the IR evaluator compiled once (`Harness/Rule.lean`) and the CUDA policy of the executables
+  (`Harness/Runtime.lean`).
+- `Init/`: `Seed.lean` checks that concurrent draws from the global seed stream take each seed
+  once.
+- `Interop/`: the checked-in MLP, CNN and transformer weights against PyTorch's recorded outputs
+  (`PyTorchRoundtrip.lean`), the JSON naturals of artifacts, certificates and rollouts
+  (`RL.lean`), and ONNX models through `python3 -m torchlean.onnx` (`ONNX.lean`).
+  `IRPyTorch.lean` runs in PyTorch on the CPU the modules `PyTorch.emit` writes and compares them
+  with `Graph.eval`: SiLU and both GELU formulas at `±∞`, `±0` and a NaN, with their autograd
+  slopes at `±∞`, then in binary64 and binary32 the extrema and `relu` at signed zeros and NaNs, a
+  product whose partial products overflow, an empty mean, the values and indices of `topk` at ties,
+  the draws of one key, `mulDiv` and the tangent graphs of `1 / y`. Each graph is refused at
+  `nativeKernels := false` exactly when it has a row of `PyTorch.nativeRow?`. Without `torch` it
+  skips itself.
+  `PyTorchEmit.lean` checks at elaboration time, without Python, the graphs `PyTorch.emit` refuses
+  (dangling node outputs, constants of another shape than their port, contractions past the 52
+  einsum letters, rows written only at `nativeKernels := true`, the training script of a graph
+  without exactly one output, two reads of one slot as different tensors, input nodes reading one
+  argument at contradictory ports, a class name the module uses otherwise, such as `_MulDiv` or
+  `super`, and a layer normalization over no axes or an empty axis) and the lines of its fixed bugs:
+  `mulDiv` through the `torch.autograd.Function` of its pullbacks, `fmax` and `fmin` selecting the
+  operand their pullbacks name at a tie of opposite zeros, a broadcast iota read from a buffer, the
+  mean squared error where the squares overflow, a replacing scatter whose updates collide, the
+  detached frozen operands of a batch normalization, an epsilon that reads a state slot read from
+  its attribute, every output returned, one attribute per state slot, a parameter only when
+  trainable, a flip naming a repeated axis once, and a training step taken only where the loss has a
+  gradient.
+  `Tensor/Frexp.lean` checks that `torch.frexp` is written only at `nativeKernels := true`.
+- `IR/`: recorded captures through TorchLean IR. `MoEImport.lean` reads a `torch.export` capture
+  of Mixtral's mixture-of-experts block, `TupleImport.lean` captures of `lax.top_k`, `topk`,
+  `sort`, `cummax` and `frexp`, and `PrimitiveImport.lean` twelve JAX and PyTorch captures of
+  random bits, loops, integer division, scales, reductions, selections, scatters, backward
+  operators and Python's arithmetic on numbers read by `.item()`, each against the framework's
+  output words. `Pointwise.lean` runs one-node artifacts against the words of eager PyTorch 2.13
+  on CPU, and `Matmul.lean` the matrix products of the captures against
+  `IR.inferMatmulOutShape`. `Capture.lean` writes Lean's op table for the Python bridge.
+  `Export.lean` exports three of the captures as the Lean module that
+  `torchlean.verify(..., export=...)` writes and compiles each with `lean`, which checks its proofs
+  of decoding and `Program.check`.
+- `Models/`: the classical models against scikit-learn, NumPy and PyTorch, from the values that
+  `scripts/checks/classical_reference.py` prints (`LinearRegression.lean`,
+  `LogisticRegression.lean`, `SVM.lean`, `KNN.lean`, `NaiveBayes.lean`, `Trees.lean`, `PCA.lean`,
+  `GMM.lean`, `HMM.lean`, `Hopfield.lean`, `Classifier.lean`), T5 against Hugging Face
+  `transformers` (`T5.lean`), the trainings of GAT and word2vec on the CPU and CLIP on CUDA
+  (`Learning.lean`), the k-means++ and Lloyd fit in native `Float` against the same fit over `ℚ`
+  (`KMeans.lean`), the reverse DDPM step in native `Float` against the step over `ℚ`
+  (`Diffusion.lean`), and, against binary128, the VAE's KL term in native `Float` and `Float32`
+  with its `Float` gradient (`VAE.lean`) and a Glow step's image, log-determinant and inverse in
+  `Float` (`Flow.lean`). `GCN.lean` checks the GCN's
+  loss and gradient in native `Float` against `ℚ` and trains it to tell whether two marked nodes
+  of a ring neighbour, `MAE.lean` checks the masked patch reconstructor against binary128 and
+  trains it on affine images, and `CausalTransformer.lean` checks the tied token table's gradient
+  against binary128. `Mamba.lean` checks the Mamba layer against its recurrence in binary128 and
+  native `Float` and trains a Mamba language model to recall the first token, its first steps
+  also on CUDA. `VQVAE.lean` and `GAN.lean` train a VQ-VAE and a GAN on clusters of points,
+  and the GAN's first steps run on CUDA against the CPU run.
+  `Layers.lean` checks native layers on the CPU against their equations in binary128: the stored
+  sinusoidal table, masked online attention, the spectral convolution, an LSTM from a nonzero state
+  and the selective scan with shared coefficients.
+- `OpTable.lean`: the gradients of `scatter_reduce` against torch autograd's, of `leaky_relu`,
+  `softplus` and `clamp` where torch's conventions decide them, and the values and slopes of both
+  softplus tails below the threshold within the roundings of torch's and the rules' computations.
+- `Profiler.lean` and `Profiler/`: the profiler's recorder, analysis, schedules, comparisons,
+  captures, exports and runs, its automatic spans on a CPU training (`Trainer.lean`) and the
+  operators' static cost (`Work.lean`). `Alone.lean` is the root of the `profiler_alone` executable,
+  which imports only the profiler's modules and records a capture on two threads, so its link
+  shows that the profiler needs none of TorchLean's other native code.
+- `RL/`: `PolicyKL.lean` checks the policy KL divergences against 100-digit mpmath, and
+  `CartPole.lean` the Lean CartPole against Gymnasium's `CartPole-v1` and a short PPO training.
+  `DQN.lean` trains DQN on the GridWorld of `dqn_gridworld` to its optimal greedy return and near
+  the closed-form action values. `Losses.lean` checks the CPU tape gradient of SAC's actor loss
+  against central differences of the loss written out on the host, with its two stops, and that of
+  PPO's loss, with the clip on and off, against the gradient written out on the host, with the
+  derivatives in the old log-probabilities zero where the clip binds, and that of AlphaZero's loss
+  against central differences of the loss written out on the host; and the CUDA tape against the
+  CPU tape. `AlphaZero.lean` trains the agent of `alphazero_nim` until it plays the winning moves
+  of Nim.
+- `Tape/`: `BufferPlan.lean` checks that a configured scalar refuses a native device dtype.
+- `Tensor/`: `Elementary.lean` against 400-digit mpmath, CPython's `cmath` and numpy,
+  `Elementwise.lean` against IEEE 754-2019, Python's `%` and `jax.lax.sign`, `EinopsLexer.lean`
+  against the Unicode predicates of CPython 3.12.13, `FMA.lean` the native `fmaf` and `fma`
+  against the single rounding of IEEE 754, and `Frexp.lean` against `torch.frexp` and C's
+  `frexp`. `Operations.lean` and `Storage.lean` run the C kernels of `csrc/cpu/torchlean_tensor.c`
+  against the host's scalar operations, and `ReduceOrder.lean` checks the compiled folds of
+  reduction orders against bracketings written out by hand and against their trees.
+  `RandomGamma.lean` holds the fixed bugs of `Random.betaScalar` on `Float` where a gamma draw
+  underflows: a NaN shape in either position, and both shapes `1e-20` or both `1e-320`.
+- `Tree/`: `Main.lean` is the root of the `tree_tests` executable. It runs tree arenas, folds,
+  folds compiled with `Fold.of`, hylomorphisms, unfolds, scalars held as their encodings and unary
+  functions as kernel tables on the device when LibTorch and a device are available, and compares
+  every result with the host computation bit for bit.
+- `Verification/`: the readers of certificate files written by other tools
+  (`CertificateParsing.lean`, `CertificatePreconditions.lean`, `CameraCertificates.lean`), the
+  α,β-CROWN exporter at the leaf checker (`AbCROWNExport.lean`), checkpoints in PyTorch's
+  state-dictionary layout as operator graphs (`BuilderImport.lean`), the interval passes in the
+  host's `Float` against exact references (`HostBounds.lean`), the CROWN node verdict
+  against its binary32 replay (`CertificateVerdict.lean`), the bundled certificates of the built
+  `verify` executable (`Bundled.lean`), a GPT-2-small block run on the host and on CUDA within its
+  proved rounding bound (`BlockRounding.lean`), and the refusal of a recording whose local
+  multiplication subtracts (`Recorder.lean`). `RoundoffMatcher.lean` checks that the
+  splitter and equations of a private matcher, of this module or an imported one, are realized
+  again after a restored state dropped them, from the matcher they belong to when
+  `RoundoffMatcherTwin.lean` has a private matcher of the same name. `RoundoffMeaning.lean` checks
+  which analyses are conditional, what is read from a bound's statement, and that the meaning of a
+  constant, which the record of a route's analysis keys on, follows the constants it uses.
+  `RoundoffReuse.lean` checks that `#roundoff_propagation` on a route whose propagation theorem an
+  imported module declares applies that theorem and declares nothing.
+  `RoundoffDiscrete.lean` checks that the discrete reading has no reading of the bits of a native
+  `Float32`, which tell `+0` from `-0`. `OpCert.lean` checks that `op_cert` rejects and registers
+  nowhere a certificate of `relu` under two premises on the rank that `omega` refutes after
+  `simp_all` leaves them open.
+
+`Suite.lean` also runs the native `Float32` softmax cross-entropy example of
+`TorchLeanExamples/DeepDives/Floats/RoundingBugs.lean`. In a build without LibTorch its
+`runUnlinked` checks the backend that `csrc/libtorch/unavailable.c` generates from `abi.h`: device,
+counter and setting readings of zero, and IO actions, a CUDA session among them, refused.

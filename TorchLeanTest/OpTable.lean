@@ -7,138 +7,105 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Op.Table.Rule
-public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Literal
-public meta import TorchLean.Tensor.Literal
 public meta import TorchLean.Tensor.Op.Table.Rule
-public meta import TorchLean.Tensor.ConfiguredBinary
+public meta import TorchLean.Tensor.Literal
 
 /-!
-# Gradients of `scatter_reduce` against torch autograd
+# Gradients of captured operators against torch autograd
 
-The Op rules composed as the PyTorch capture composes `scatter_reduce` with `prod`, `amax` and
-`amin` give torch autograd's gradients of the same vectors in `Float` and `Float32`. The last
-checks compare the gradient of `leaky_relu` at zero under `Op.leakyReLU`, which the capture
-writes, and under the maximum it wrote before.
+The PyTorch importer translates `scatter_reduce` with `sum`, `prod`, `amax` and `amin`, with the
+base and without it, to `Op.scatter`. On the same vectors its rules reproduce torch autograd's
+values and gradients in `Float`, and in `Float32` for `prod`, `amax` and `amin`. The rules of
+`Op.leakyReLU`, `Op.softplus` and `Op.clamp` match torch's gradients at the points where torch's
+conventions choose them: `leaky_relu` at zero, `softplus` above its threshold, and `clamp` and
+`hardtanh` at a bound. Below its threshold both tails of `Op.softplus` give torch's values and
+slopes within the roundings of the two computations.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Test.OpTable
+namespace TorchLeanTest.OpTable
+open TorchLean
 
-/-- The gradients at `g` of `base.scatter_reduce(0, index, updates, rule, includeSelf)` as the
-PyTorch capture imports it when `includeSelf` holds or `rule` is `prod`: `Op.scatter rule` at the
-index, after, for a product without `includeSelf`, a replacing scatter of `1` at the index, whose
-base pullback is zero where it wrote. The base gradient, then the update gradient. -/
-def scatterReduceGradients {α : Type} [Storage α] [Context α] [Op.Capabilities α]
-    (rule : Tensor.ScatterReduce) (includeSelf : Bool) {n m : Nat} (base : Tensor α [n])
-    (index : Tensor (Fin n) [m]) (updates : Tensor α [m]) (g : Tensor α [n]) :
-    Option (Array α × Array α) := do
-  let reduced ← (Op.scatter (s := [n]) (t := [m]) rule [⟨0, Nat.one_pos⟩] (by simp)).rule?
-    (α := α)
-  let replaced ← (Op.scatter (s := [n]) (t := [m]) .replace [⟨0, Nat.one_pos⟩] (by simp)).rule?
-    (α := α)
-  let seeds : Tensor α [m] := Tensor.full _ 1
-  let seeded := if includeSelf then base else (replaced.forward (base, index, seeds, ())).1
-  let gradients := reduced.backward (seeded, index, updates, ()) (g, ())
-  let baseGradient := if includeSelf then gradients.1 else
-    (replaced.backward (base, index, seeds, ()) (gradients.1, ())).1
-  pure (baseGradient.to (Array α), gradients.2.2.1.to (Array α))
+/-- The value and the gradients at `g` of `base.scatter_reduce(0, index, updates, rule)` as the
+PyTorch capture imports it: `Op.scatter rule` at the index, `rule` with or without the base. The
+value, the base gradient, then the update gradient. -/
+@[noinline, nospecialize]
+def scatterGradients {α : Type} [Storage α] [Context α] [Op.Capabilities α]
+    (rule : Tensor.ScatterOp) {n m : Nat} (base : Tensor α [n]) (index : Tensor (Fin n) [m])
+    (updates : Tensor α [m]) (g : Tensor α [n]) : Option (Array α × Array α × Array α) := do
+  let reduced ← Op.ruleAt? (α := α) (Op.scatter (s := [n]) (t := [m]) rule [⟨0, Nat.one_pos⟩]
+    (by simp))
+  let gradients := reduced.backward (base, index, updates, ()) (g, ())
+  pure ((reduced.forward (base, index, updates, ())).1.to (Array α), gradients.1.to (Array α),
+    gradients.2.2.1.to (Array α))
 
-/-- The gradients at `g` of `base.scatter_reduce(0, index, updates, rule, include_self=False)`
-with `rule` `max` or `min` as the PyTorch capture imports it on a vector of `n`: the base padded by
-one entry, a replacing scatter of each target's first update (`seed`, the later updates sent to the
-padding), then `rule` with the other updates (`fold`, the first ones sent to the padding), and the
-padding cropped, so the base entry at a written target takes no part. `base` and `g` come padded,
-and the base gradient drops the padding. -/
-def firstSeededGradients {α : Type} [Storage α] [Context α] [Op.Capabilities α]
-    (rule : Tensor.ScatterReduce) {n m : Nat} (base : Tensor α [n + 1])
-    (seed fold : Tensor (Fin (n + 1)) [m]) (updates : Tensor α [m]) (g : Tensor α [n + 1]) :
-    Option (Array α × Array α) := do
-  let reduced ← (Op.scatter (s := [n + 1]) (t := [m]) rule [⟨0, Nat.one_pos⟩] (by simp)).rule?
-    (α := α)
-  let replaced ← (Op.scatter (s := [n + 1]) (t := [m]) .replace [⟨0, Nat.one_pos⟩]
-    (by simp)).rule? (α := α)
-  let seeded := (replaced.forward (base, seed, updates, ())).1
-  let folded := reduced.backward (seeded, fold, updates, ()) (g, ())
-  let seededGradients := replaced.backward (base, seed, updates, ()) (folded.1, ())
-  pure ((seededGradients.1.to (Array α)).pop,
-    Array.zipWith (· + ·) (folded.2.2.1.to (Array α)) (seededGradients.2.2.1.to (Array α)))
-
--- Gradient parity with torch autograd (torch 2.13, CPU, binary64 for `Float` and binary32 for
--- `Float32`) of the Op rules composed as the capture composes them, evaluated here in `Float` and
--- `Float32`, not in the IR's binary formats and not by running a captured graph's backward. `amax`
--- and `amin` are the rules `max` and `min`, and ties share evenly.
+-- Gradient parity with torch autograd (torch 2.8.0, CPU, binary64 for `Float` and binary32 for
+-- `Float32`) of the `Op.scatter` rules that `scatter_reduce` is imported as, evaluated here
+-- in `Float` and `Float32`, not in the IR's binary formats and not by running a captured graph's
+-- backward. `amax` and `amin` are the rules `max` and `min`, and ties share evenly.
 /-- The index sending both updates to entry `0` of a vector of two. -/
 def pair0 : Tensor (Fin 2) [2] := [0, 0]
 /-- The index sending one update to entry `0` of a vector of two. -/
 def first0 : Tensor (Fin 2) [1] := [0]
 /-- The cotangent of ones on a vector of two, in `Float`. -/
 def ones2 : Tensor Float [2] := [1, 1]
-/-- `ones2` in `Float32`. -/
-def ones2f : Tensor Float32 [2] := [1, 1]
 /-- The index sending three updates to entries `0, 1, 1` of a vector of three. -/
 def spread : Tensor (Fin 3) [3] := [0, 1, 1]
 /-- The index sending three updates to entries `2, 2, 0` of a vector of three. -/
 def reversed : Tensor (Fin 3) [3] := [2, 2, 0]
-/-- `spread` as the `seed` index of `firstSeededGradients`: the first update of each target, with
-the later update sent to the padding entry `3`. -/
-def seedSpread : Tensor (Fin 4) [3] := [0, 1, 3]
-/-- `spread` as the `fold` index of `firstSeededGradients`: the later update, with the first ones
-sent to the padding entry `3`. -/
-def foldSpread : Tensor (Fin 4) [3] := [3, 3, 1]
 /-- The updates of the `spread` cases, in `Float`. -/
 def spreadUpdates : Tensor Float [3] := [4, 2, 1 / 2]
-/-- `spreadUpdates` in `Float32`. -/
-def spreadUpdatesf : Tensor Float32 [3] := [4, 2, 1 / 2]
-/-- A cotangent on the padded vector of four, zero at the padding, in `Float`. -/
-def spreadGradient : Tensor Float [4] := [7, 8, 9, 0]
-/-- `spreadGradient` in `Float32`. -/
-def spreadGradientf : Tensor Float32 [4] := [7, 8, 9, 0]
-/-- The base of the product case, in `Float`. -/
-def productBase : Tensor Float [3] := [3 / 2, 2, 3]
-/-- `productBase` in `Float32`. -/
-def productBasef : Tensor Float32 [3] := [3 / 2, 2, 3]
-/-- The updates of the product case, in `Float`. -/
-def productUpdates : Tensor Float [3] := [2, 1 / 2, 4]
-/-- `productUpdates` in `Float32`. -/
-def productUpdatesf : Tensor Float32 [3] := [2, 1 / 2, 4]
 /-- A cotangent on a vector of three, in `Float`. -/
 def upstream3 : Tensor Float [3] := [7, 8, 9]
-/-- `upstream3` in `Float32`. -/
-def upstream3f : Tensor Float32 [3] := [7, 8, 9]
-#guard scatterReduceGradients .max true ([1, 0] : Tensor Float [2]) pair0
-    ([1, 1] : Tensor Float [2]) ones2 == some (#[1 / 3, 1], #[1 / 3, 1 / 3])
-#guard scatterReduceGradients .min true ([-0.0, 0] : Tensor Float [2]) first0
-    ([0] : Tensor Float [1]) ones2 == some (#[1 / 2, 1], #[1 / 2])
-#guard scatterReduceGradients .prod true ([2, 1] : Tensor Float [2]) pair0
-    ([4, 3] : Tensor Float [2]) ones2 == some (#[12, 1], #[6, 8])
-#guard scatterReduceGradients .prod false ([2, 1] : Tensor Float [2]) pair0
-    ([4, 3] : Tensor Float [2]) ones2 == some (#[0, 1], #[3, 4])
-#guard scatterReduceGradients .prod true ([2, 1] : Tensor Float [2]) pair0
-    ([0, 3] : Tensor Float [2]) ones2 == some (#[0, 1], #[6, 0])
-#guard scatterReduceGradients .prod false ([0, 1] : Tensor Float [2]) pair0
-    ([0, 3] : Tensor Float [2]) ones2 == some (#[0, 1], #[3, 0])
-#guard scatterReduceGradients .max true ([1, 2, 3] : Tensor Float [3]) spread
-    spreadUpdates upstream3 == some (#[0, 4, 9], #[7, 4, 0])
-#guard firstSeededGradients .min ([1, 2, 3, 0] : Tensor Float [4]) seedSpread foldSpread
-    spreadUpdates spreadGradient == some (#[0, 0, 9], #[7, 0, 8])
-#guard scatterReduceGradients .prod true productBase reversed productUpdates upstream3 ==
-  some (#[28, 8, 9], #[27 / 2, 54, 21 / 2])
-#guard scatterReduceGradients .max true ([1, 0] : Tensor Float32 [2]) pair0
-    ([1, 1] : Tensor Float32 [2]) ones2f == some (#[1 / 3, 1], #[1 / 3, 1 / 3])
-#guard firstSeededGradients .min ([1, 2, 3, 0] : Tensor Float32 [4]) seedSpread foldSpread
-    spreadUpdatesf spreadGradientf == some (#[0, 0, 9], #[7, 0, 8])
-#guard scatterReduceGradients .prod true productBasef reversed productUpdatesf upstream3f ==
-  some (#[28, 8, 9], #[27 / 2, 54, 21 / 2])
+/-- A cotangent on a vector of two, in `Float`. -/
+def upstream2 : Tensor Float [2] := [5, 6]
+#guard scatterGradients (.reduce .min) ([-0.0, 0] : Tensor Float [2]) first0
+    ([0] : Tensor Float [1]) ones2 == some (#[0, 0], #[1 / 2, 1], #[1 / 2])
+#guard scatterGradients (.reduce .sum) ([2, 1] : Tensor Float [2]) pair0
+    ([4, 3] : Tensor Float [2]) upstream2 == some (#[9, 1], #[5, 6], #[5, 5])
+#guard scatterGradients (.reduce .sum false) ([2, 1] : Tensor Float [2]) pair0
+    ([4, 3] : Tensor Float [2]) upstream2 == some (#[7, 1], #[0, 6], #[5, 5])
+#guard scatterGradients (.reduce .prod) ([2, 1] : Tensor Float [2]) pair0
+    ([4, 3] : Tensor Float [2]) ones2 == some (#[24, 1], #[12, 1], #[6, 8])
+#guard scatterGradients (.reduce .prod false) ([2, 1] : Tensor Float [2]) pair0
+    ([4, 3] : Tensor Float [2]) ones2 == some (#[12, 1], #[0, 1], #[3, 4])
+#guard scatterGradients (.reduce .prod) ([2, 1] : Tensor Float [2]) pair0
+    ([0, 3] : Tensor Float [2]) ones2 == some (#[0, 1], #[0, 1], #[6, 0])
+#guard scatterGradients (.reduce .prod false) ([0, 1] : Tensor Float [2]) pair0
+    ([0, 3] : Tensor Float [2]) ones2 == some (#[0, 1], #[0, 1], #[3, 0])
+#guard scatterGradients (.reduce .max) ([1, 2, 3] : Tensor Float [3]) spread
+    spreadUpdates upstream3 == some (#[4, 2, 3], #[0, 4, 9], #[7, 4, 0])
+#guard scatterGradients (.reduce .max false) ([5, 0] : Tensor Float [2]) pair0
+    ([1, 3] : Tensor Float [2]) ones2 == some (#[3, 0], #[0, 1], #[0, 1])
+#guard scatterGradients (.reduce .min false) ([-5, 0] : Tensor Float [2]) pair0
+    ([1, 3] : Tensor Float [2]) ones2 == some (#[1, 0], #[0, 1], #[1, 0])
+
+/-- The cases of both widths in the scalar `α`: ties of `max` share evenly, `min` without the base
+sends nothing to a written base entry, and a product sends each factor the product of the others,
+`27 / 2` and `21 / 2` included. Without the base the updates tied at a maximum share it, `1 / 2`
+each, where torch 2.8 also counts the base entry equal to them and gives it nothing, `1 / 3`
+each. -/
+def isScatterCorrect (α : Type) [Storage α] [Context α] [Op.Capabilities α] : Bool :=
+  scatterGradients (.reduce .max) ([1, 0] : Tensor α [2]) pair0 [1, 1] [1, 1] ==
+      some (#[1, 0], #[1 / 3, 1], #[1 / 3, 1 / 3]) &&
+    scatterGradients (.reduce .max false) ([1, 0] : Tensor α [2]) pair0 [1, 1] [1, 1] ==
+      some (#[1, 0], #[0, 1], #[1 / 2, 1 / 2]) &&
+    scatterGradients (.reduce .min false) ([1, 2, 3] : Tensor α [3]) spread [4, 2, 1 / 2]
+      [7, 8, 9] == some (#[4, 1 / 2, 3], #[0, 0, 9], #[7, 0, 8]) &&
+    scatterGradients (.reduce .prod) ([3 / 2, 2, 3] : Tensor α [3]) reversed [2, 1 / 2, 4]
+      [7, 8, 9] == some (#[6, 2, 3], #[28, 8, 9], #[27 / 2, 54, 21 / 2])
+
+#guard isScatterCorrect Float
+#guard isScatterCorrect Float32
 
 /-- The gradient at `x` of seed `1` through `leaky_relu` with slope `1 / 2`: by `Op.leakyReLU`,
-then by `maximum (x, x * slope)`, `Op.max` after `Op.mul`, the composition the PyTorch capture
-imported before it wrote `Op.leakyReLU`. -/
+then by `maximum (x, x * slope)`, `Op.maximum` after `Op.mul`. -/
 def leakyReLUGradients (x : Float) : Option (Array Float × Array Float) := do
-  let leaky ← (Op.leakyReLU (s := [1])).rule? (α := Float)
-  let product ← (Op.mul (s := [1])).rule? (α := Float)
-  let larger ← (Op.max (s := [1])).rule? (α := Float)
+  let leaky ← Op.ruleAt? (α := Float) (Op.leakyReLU (s := [1]))
+  let product ← Op.ruleAt? (α := Float) (Op.mul (s := [1]))
+  let larger ← Op.ruleAt? (α := Float) (Op.maximum (s := [1]))
   let input : Tensor Float [1] := Tensor.full _ x
   let slope : Tensor Float [1] := Tensor.full _ (1 / 2)
   let seed : Tensor Float [1] := Tensor.full _ 1
@@ -155,4 +122,84 @@ def leakyReLUGradients (x : Float) : Option (Array Float × Array Float) := do
 #guard leakyReLUGradients (-2) == some (#[1 / 2], #[1 / 2])
 #guard leakyReLUGradients 2 == some (#[1], #[1])
 
-end TorchLean.Test.OpTable
+/-- The value and the gradient at `x` of seed `1` through `softplus(x, beta, threshold)`, by
+`Op.softplus` at its linear tail, which the PyTorch capture writes, then by its smooth tail at the
+same `beta`. -/
+def softplusGradients (x beta threshold : Float) : Option ((Float × Float) × Float × Float) := do
+  let linear ← Op.ruleAt? (α := Float) (Op.softplus (s := []) .linear)
+  let smooth ← Op.ruleAt? (α := Float) (Op.softplus (s := []))
+  let (input, b, t) := (Tensor.scalar x, Tensor.scalar beta, Tensor.scalar threshold)
+  let seed : Tensor Float [] := Tensor.scalar 1
+  pure (((linear.forward (input, b, t, ())).1.item,
+      (linear.backward (input, b, t, ()) (seed, ())).1.item),
+    (smooth.forward (input, b, ())).1.item, (smooth.backward (input, b, ()) (seed, ())).1.item)
+
+-- Where `x * beta` is above the threshold the linear tail gives torch's `x` and slope `1`.
+#guard (softplusGradients 21 1 20).map (·.1) == some (21, 1)
+#guard (softplusGradients 11 2 20).map (·.1) == some (11, 1)
+-- Below it both tails give torch 2.13's value and slope within `2⁻⁴⁹` relatively, at `x * beta`
+-- positive, negative, and negative at a negative `beta`. Each side computes the value with an
+-- exponential, a `log1p`, a quotient and at most a sum of terms of one sign, and the slope with an
+-- exponential, a sum and a quotient, from `x * beta`, exact at these points. With `exp` and `log1p`
+-- within an ulp in both libms, each result is within `6 · 2⁻⁵³` of the exact one relatively, to
+-- first order, so two of them are within `12 · 2⁻⁵³`, below `2⁻⁴⁹`. torch's value at `x = 1` and
+-- `beta = -1` is an ulp from the exact one, and so is its slope at `x = -3` and `beta = 2`.
+#guard [(1, 2, 1.0634640055214863, 0.8807970779778824),
+    (-3, 2, 0.0012378425688652247, 0.0024726231566347748),
+    (1, -1, -0.31326168751822286, 0.2689414213699951)].all fun (x, beta, value, slope) =>
+  (softplusGradients x beta 20).any fun ((v, d), w, e) =>
+    [(v, value), (w, value), (d, slope), (e, slope)].all fun (a, r) =>
+      (a - r).abs ≤ Float.scaleB r.abs (-49)
+
+/-- The value of `clamp x lo hi` by `Op.clamp` at tensor bounds and `ties`, the pullbacks of seed
+`1` to `x`, `lo` and `hi`, and the pullback to `x` at the same bounds frozen. -/
+def clampGradients (ties : Tensor.ClampTies) (x lo hi : Float) :
+    Option (Float × Float × Float × Float × Float) := do
+  let tensor ← Op.ruleAt? (α := Float) (Op.clamp (s := []) .both .tensor ties)
+  let frozen ← Op.ruleAt? (α := Float) (Op.clamp (s := []) .both .frozen ties)
+  let (input, l, h) := (Tensor.scalar x, Tensor.scalar lo, Tensor.scalar hi)
+  let seed : Tensor Float [] := Tensor.scalar 1
+  let (dx, dlo, dhi, ()) := tensor.backward (input, l, h, ()) (seed, ())
+  pure ((tensor.forward (input, l, h, ())).1.item, dx.item, dlo.item, dhi.item,
+    (frozen.backward (input, l, h, ()) (seed, ())).1.item)
+
+-- At a bound `x` receives the seed at `.closed`, as from `torch.clamp`, and the bound receives it
+-- at `.interior`, where `F.hardtanh` gives `x` nothing; a bound receives it where `x` lies beyond
+-- it, and where `lo > hi`, where the value is `hi`, the upper bound does.
+#guard clampGradients .closed 0 0 1 == some (0, 1, 0, 0, 1)
+#guard clampGradients .interior 0 0 1 == some (0, 0, 1, 0, 0)
+#guard clampGradients .closed 1 0 1 == some (1, 1, 0, 0, 1)
+#guard clampGradients .interior 1 0 1 == some (1, 0, 0, 1, 0)
+#guard [Tensor.ClampTies.interior, .closed].all fun ties =>
+  clampGradients ties 0.5 0 1 == some (0.5, 1, 0, 0, 1) &&
+    clampGradients ties (-2) 0 1 == some (0, 0, 1, 0, 0) &&
+    clampGradients ties 3 0 1 == some (1, 0, 0, 1, 0) &&
+    clampGradients ties 0.5 2 1 == some (1, 0, 0, 1, 0) &&
+    ((clampGradients ties (0 / 0) 0 1).map fun (v, d) => (v.isNaN, d)) ==
+      some (true, 0, 0, 0, 0)
+
+/-- The value of `Op.clamp` at the one tensor bound `b` below (`maximum`) and above (`minimum`) at
+`ties`, and the pullbacks of seed `1` to `x` and `b`. -/
+def clampOneGradients (ties : Tensor.ClampTies) (x b : Float) :
+    Option ((Float × Float × Float) × Float × Float × Float) := do
+  let below ← Op.ruleAt? (α := Float) (Op.clamp (s := []) .below .tensor ties)
+  let above ← Op.ruleAt? (α := Float) (Op.clamp (s := []) .above .tensor ties)
+  let (input, bound) := (Tensor.scalar x, Tensor.scalar b)
+  let seed : Tensor Float [] := Tensor.scalar 1
+  let (dx, db, ()) := below.backward (input, bound, ()) (seed, ())
+  let (ex, eb, ()) := above.backward (input, bound, ()) (seed, ())
+  pure (((below.forward (input, bound, ())).1.item, dx.item, db.item),
+    (above.forward (input, bound, ())).1.item, ex.item, eb.item)
+
+-- At a tie `x` receives the seed at `.closed` and the bound receives it at `.interior`, below and
+-- above; the bound also receives it where `x` lies strictly beyond it. Below `+0` the value at
+-- `x = -0` is the IEEE maximum `+0`.
+#guard clampOneGradients .closed 1 1 == some ((1, 1, 0), 1, 1, 0)
+#guard clampOneGradients .interior 1 1 == some ((1, 0, 1), 1, 0, 1)
+#guard [Tensor.ClampTies.interior, .closed].all fun ties =>
+  clampOneGradients ties (-1) 0 == some ((0, 0, 1), -1, 1, 0) &&
+    clampOneGradients ties 2 0 == some ((2, 1, 0), 0, 0, 1) &&
+    ((clampOneGradients ties (-0.0) 0).map fun ((v, _), w, _) => (1 / v, 1 / w)) ==
+      some (1 / 0, -1 / 0)
+
+end TorchLeanTest.OpTable

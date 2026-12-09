@@ -6,6 +6,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.CUDA.Kernel.Tangent
+public import TorchLean.Tensor.Context.Real
 public import Mathlib.Analysis.Calculus.Deriv.Inv
 public import Mathlib.Analysis.Calculus.FDeriv.Mul
 
@@ -20,20 +21,21 @@ derivative `x' j i` there. Then the value of `e` has a derivative `D` at `θ₀`
 expression computes `D u` with the dual reader that holds the primal inputs `x θ₀` and the
 tangents `x' j i u` (`Expr.exists_hasFDerivAt_tangent`).
 
-The hypothesis `Expr.Regular` asks that the evaluation at `θ₀` divides by no zero and compares no
+The hypothesis `Expr.Regular` is that the evaluation at `θ₀` divides by no zero and compares no
 two equal scalars unless both are constants (`Expr.IsConstant`). Then the evaluation near `θ₀`
 takes the same branches and the same numbers of fold steps, so near `θ₀` the value is built from
-input reads by the four arithmetic operations. The condition is sufficient and not necessary:
+input reads by the four arithmetic operations and fused multiply-adds, which over the reals are
+`x * y + z` (`FMA.fma_real`). The condition is sufficient and not necessary:
 `max x x` has a derivative although its comparison is a tie. It also rejects a tie whose outcome
 does not depend on the inputs, such as `acc < 0` at the first step of a fold that starts from `0`,
 or `mask[i] == 1` on an input `mask` that does not move. With one more case at comparisons, the
 induction below also allows a comparison whose operands agree near `θ₀` as functions of `θ`. We do
-not state that condition, since `Expr.Regular` sees the evaluation at `θ₀` only.
+not state that condition, since `Expr.Regular` constrains the evaluation at `θ₀` only.
 
 The proof is one induction over the expression. It carries, for every scalar variable in scope,
 the derivative of its value, and for every index or predicate variable, its value, which does not
 change near `θ₀`. A scalar `let` and a fold step pass the derivative of their value to their body.
-`Expr.hasDerivAt_evaluate_tangent` states the result on a line `x + s dx` through the inputs,
+`Expr.hasDerivAt_evalAt_tangent` states the result on a line `x + s dx` through the inputs,
 where the tangent inputs are `dx`.
 -/
 
@@ -91,7 +93,7 @@ end Reader
 
 namespace Arithmetic
 
-variable {α : Type} [Add α] [Sub α] [Mul α] [Div α] [Neg α] [BEq α] [LT α] [LE α]
+variable {α : Type} [Add α] [Sub α] [Mul α] [Div α] [Neg α] [FMA α] [BEq α] [LT α] [LE α]
   [DecidableLT α] [DecidableLE α]
 
 /-- `ofOps` adds with the type's `+`. -/
@@ -112,6 +114,10 @@ variable {α : Type} [Add α] [Sub α] [Mul α] [Div α] [Neg α] [BEq α] [LT �
 
 /-- `ofOps` negates with the type's `-`. -/
 @[simp] theorem ofOps_neg (x : α) : (ofOps : Arithmetic α).neg x = -x := rfl
+
+/-- `ofOps` computes a fused multiply-add with the type's `FMA.fma`. -/
+@[simp] theorem ofOps_fma (x y z : α) : (ofOps : Arithmetic α).fma x y z = FMA.fma x y z :=
+  rfl
 
 end Arithmetic
 
@@ -155,6 +161,9 @@ def Regular (read : Reader ℝ) : {Γ : List Ty} → {t : Ty} → Expr ℝ Γ t 
       ∀ a, x.eval Arithmetic.ofOps read env = .ok a → y.Regular read env ∧
         (op = .div → ∀ b, y.eval Arithmetic.ofOps read env = .ok b → b ≠ 0)
   | _, _, .neg x, env => x.Regular read env
+  | _, _, .fma x y z, env => x.Regular read env ∧
+      ∀ a, x.eval Arithmetic.ofOps read env = .ok a → y.Regular read env ∧
+        ∀ b, y.eval Arithmetic.ofOps read env = .ok b → z.Regular read env
   | _, _, .indexBinary _ x y, env => x.Regular read env ∧
       ∀ a, x.eval Arithmetic.ofOps read env = .ok a → y.Regular read env
   | _, _, .compare _ x y, env => x.Regular read env ∧
@@ -198,32 +207,36 @@ variable {α : Type}
 
 /-- The evaluation of an expression that does not read the variable `v` does not depend on the
 value of `v`. -/
-theorem eval_congr_of_reads (arithmetic : Arithmetic α) (read : Reader α) {Γ : List Ty} {t : Ty}
-    (e : Expr α Γ t) {s : Ty} (v : Var Γ s) (hv : e.reads v = false) {env env' : Env α Γ}
-    (h : ∀ {s' : Ty} (w : Var Γ s'), v.same w = false → env.get w = env'.get w) :
+theorem eval_congr_of_isVariableRead_eq_false (arithmetic : Arithmetic α) (read : Reader α)
+    {Γ : List Ty} {t : Ty}
+    (e : Expr α Γ t) {s : Ty} (v : Var Γ s) (hv : e.isVariableRead v = false) {env env' : Env α Γ}
+    (h : ∀ {s' : Ty} (w : Var Γ s'), v.isSamePosition w = false → env.get w = env'.get w) :
     e.eval arithmetic read env = e.eval arithmetic read env' := by
   induction e with
   | scalar | index | predicate => rfl
   | var w => simp only [eval, h w hv]
   | load j i ih => simp only [eval, ih v hv h]
   | binary op x y hx hy =>
-      simp only [reads, Bool.or_eq_false_iff] at hv
+      simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hx v hv.1 h, hy v hv.2 h]
   | neg x hx => simp only [eval, hx v hv h]
+  | fma x y z hx hy hz =>
+      simp only [isVariableRead, Bool.or_eq_false_iff] at hv
+      simp only [eval, hx v hv.1.1 h, hy v hv.1.2 h, hz v hv.2 h]
   | indexBinary op x y hx hy =>
-      simp only [reads, Bool.or_eq_false_iff] at hv
+      simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hx v hv.1 h, hy v hv.2 h]
   | compare op x y hx hy =>
-      simp only [reads, Bool.or_eq_false_iff] at hv
+      simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hx v hv.1 h, hy v hv.2 h]
   | indexCompare op x y hx hy =>
-      simp only [reads, Bool.or_eq_false_iff] at hv
+      simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hx v hv.1 h, hy v hv.2 h]
   | cond p yes no hp hyes hno =>
-      simp only [reads, Bool.or_eq_false_iff] at hv
+      simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hp v hv.1.1 h, hyes v hv.1.2 h, hno v hv.2 h]
   | letIn value body hval hbody =>
-      simp only [reads, Bool.or_eq_false_iff] at hv
+      simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hval v hv.1 h]
       congr 1
       funext a
@@ -232,7 +245,7 @@ theorem eval_congr_of_reads (arithmetic : Arithmetic α) (read : Reader α) {Γ 
       | zero => rfl
       | succ w => exact h w hw
   | fold count initial body hc hi hb =>
-      simp only [reads, Bool.or_eq_false_iff] at hv
+      simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hc v hv.1.1 h, hi v hv.1.2 h]
       congr 1
       funext c
@@ -278,13 +291,13 @@ theorem eval_foldTangent (arithmetic : Arithmetic α) (read : Reader α) {Γ : L
   · simp only [eval, Env.get_push_zero, Env.get_push_succ, ← except_pure, pure_bind, eval_rename,
       Env.pull_push, Env.pull_succ_push, Env.pull_succ_succ_push, ha, hn, hg]
   · simp only [eval, Env.get_push_zero, ← except_pure, pure_bind]
-    refine eval_congr_of_reads arithmetic read body' (Var.succ Var.zero)
+    refine eval_congr_of_isVariableRead_eq_false arithmetic read body' (Var.succ Var.zero)
       (Bool.eq_false_iff.mpr hr) fun w hw => ?_
     cases w with
     | zero => rfl
     | succ w =>
         cases w with
-        | zero => simp only [Var.same, Bool.true_eq_false] at hw
+        | zero => simp only [Var.isSamePosition, Bool.true_eq_false] at hw
         | succ w => rfl
 
 /-- On the reals, a comparison has the same result at two pairs in the same strict order. -/
@@ -355,7 +368,7 @@ private theorem good {read : Reader ℝ} {k : Nat} (hk : ∀ j i y, read j i = .
   | scalar c =>
       refine ⟨fun _ => c, 0, Eventually.of_forall fun θ => rfl, hasFDerivAt_const c θ₀,
         fun u => ?_⟩
-      simp only [tangent, eval, _root_.zero_apply]
+      simp only [tangent, eval, IsZeroApply.zero_apply]
   | index c => exact ⟨c, Eventually.of_forall fun θ => rfl, fun u => rfl⟩
   | predicate c => exact ⟨c, Eventually.of_forall fun θ => rfl, fun u => rfl⟩
   | @var _ t v =>
@@ -405,17 +418,17 @@ private theorem good {read : Reader ℝ} {k : Nat} (hk : ∀ j i y, read j i = .
       | add =>
           refine ⟨fun θ => g₁ θ + g₂ θ, D₁ + D₂, hF, hg₁.add hg₂, fun u => ?_⟩
           simp only [tangent, eval, hT₁ u, hT₂ u, ← except_pure, pure_bind,
-            Arithmetic.ofOps_binary_add, _root_.add_apply]
+            Arithmetic.ofOps_binary_add, IsAddApply.add_apply]
       | sub =>
           refine ⟨fun θ => g₁ θ - g₂ θ, D₁ - D₂, hF, hg₁.sub hg₂, fun u => ?_⟩
           simp only [tangent, eval, hT₁ u, hT₂ u, ← except_pure, pure_bind,
-            Arithmetic.ofOps_binary_sub, _root_.sub_apply]
+            Arithmetic.ofOps_binary_sub, IsSubApply.sub_apply]
       | mul =>
           refine ⟨fun θ => g₁ θ * g₂ θ, g₁ θ₀ • D₂ + g₂ θ₀ • D₁, hF, hg₁.fun_mul hg₂,
             fun u => ?_⟩
           simp only [tangent, eval, hT₁ u, hT₂ u, hp₁ u, hp₂ u, ← except_pure, pure_bind,
             Arithmetic.ofOps_binary_add, Arithmetic.ofOps_binary_mul,
-            _root_.add_apply, _root_.smul_apply, smul_eq_mul]
+            IsAddApply.add_apply, IsSMulApply.smul_apply, smul_eq_mul]
           congr 1
           ring
       | div =>
@@ -429,8 +442,8 @@ private theorem good {read : Reader ℝ} {k : Nat} (hk : ∀ j i y, read j i = .
             hg₁.fun_mul hinv, fun u => ?_⟩
           simp only [tangent, eval, hT₁ u, hT₂ u, hp₁ u, hp₂ u, ← except_pure, pure_bind,
             Arithmetic.ofOps_binary_sub, Arithmetic.ofOps_binary_mul,
-            Arithmetic.ofOps_binary_div, _root_.add_apply,
-            _root_.smul_apply, ContinuousLinearMap.comp_apply,
+            Arithmetic.ofOps_binary_div, IsAddApply.add_apply,
+            IsSMulApply.smul_apply, ContinuousLinearMap.comp_apply,
             ContinuousLinearMap.toSpanSingleton_apply, smul_eq_mul]
           congr 1
           field_simp
@@ -444,7 +457,34 @@ private theorem good {read : Reader ℝ} {k : Nat} (hk : ∀ j i y, read j i = .
         hF₁.mono fun θ h => by simp only [eval, h, ← except_pure, pure_bind,
           Arithmetic.ofOps_neg], hg₁.neg, fun u => ?_⟩
       simp only [tangent, eval, hT₁ u, ← except_pure, pure_bind, Arithmetic.ofOps_neg,
-        _root_.neg_apply]
+        IsNegApply.neg_apply]
+  | fma e₁ e₂ e₃ ih₁ ih₂ ih₃ =>
+      obtain ⟨y, hy⟩ := hok
+      simp only [eval] at hy
+      obtain ⟨a, ha, hy⟩ := except_bind_eq_ok.mp hy
+      obtain ⟨b, hb, hy⟩ := except_bind_eq_ok.mp hy
+      obtain ⟨c, hc, -⟩ := except_bind_eq_ok.mp hy
+      obtain ⟨hreg₁, hreg₂⟩ := hreg
+      obtain ⟨hreg₂, hreg₃⟩ := hreg₂ a ha
+      obtain ⟨g₁, D₁, hF₁, hg₁, hT₁⟩ := ih₁ htr ⟨a, ha⟩ hreg₁
+      obtain ⟨g₂, D₂, hF₂, hg₂, hT₂⟩ := ih₂ htr ⟨b, hb⟩ hreg₂
+      obtain ⟨g₃, D₃, hF₃, hg₃, hT₃⟩ := ih₃ htr ⟨c, hc⟩ (hreg₃ b hb)
+      have hp₁ : ∀ u, e₁.primal.eval Arithmetic.ofOps (read.dual k (x θ₀) fun j i => x' j i u)
+          (denv u) = .ok (g₁ θ₀) :=
+        fun u => eval_primal _ (hread u) e₁ (htr.primal u) hF₁.self_of_nhds
+      have hp₂ : ∀ u, e₂.primal.eval Arithmetic.ofOps (read.dual k (x θ₀) fun j i => x' j i u)
+          (denv u) = .ok (g₂ θ₀) :=
+        fun u => eval_primal _ (hread u) e₂ (htr.primal u) hF₂.self_of_nhds
+      refine ⟨fun θ => g₁ θ * g₂ θ + g₃ θ, g₁ θ₀ • D₂ + g₂ θ₀ • D₁ + D₃,
+        (hF₁.and (hF₂.and hF₃)).mono fun θ h => by
+          simp only [eval, h.1, h.2.1, h.2.2, ← except_pure, pure_bind, Arithmetic.ofOps_fma,
+            FMA.fma_real],
+        (hg₁.fun_mul hg₂).add hg₃, fun u => ?_⟩
+      simp only [tangent, eval, hT₁ u, hT₂ u, hT₃ u, hp₁ u, hp₂ u, ← except_pure, pure_bind,
+        Arithmetic.ofOps_fma, FMA.fma_real, IsAddApply.add_apply,
+            IsSMulApply.smul_apply, smul_eq_mul]
+      congr 1
+      ring
   | indexBinary op e₁ e₂ ih₁ ih₂ =>
       obtain ⟨y, hy⟩ := hok
       simp only [eval] at hy
@@ -504,7 +544,7 @@ private theorem good {read : Reader ℝ} {k : Nat} (hk : ∀ j i y, read j i = .
       obtain ⟨a', hF₁, -⟩ := ih₁ htr ⟨a, ha⟩ hreg.1
       obtain ⟨b', hF₂, -⟩ := ih₂ htr ⟨b, hb⟩ (hreg.2 a ha)
       have hF : ∀ᶠ θ in 𝓝 θ₀, (indexCompare op e₁ e₂).eval Arithmetic.ofOps
-          (read.withValues (x θ)) (env θ) = .ok (op.index a' b') :=
+          (read.withValues (x θ)) (env θ) = .ok (op.isTrueForIndices a' b') :=
         (hF₁.and hF₂).mono fun θ h => by simp only [eval, h.1, h.2, ← except_pure, pure_bind]
       exact ⟨_, hF, fun u =>
         eval_primal _ (hread u) (indexCompare op e₁ e₂) (htr.primal u) hF.self_of_nhds⟩
@@ -676,7 +716,7 @@ private theorem good {read : Reader ℝ} {k : Nat} (hk : ∀ j i y, read j i = .
                   | succ v =>
                       cases v with
                       | succ v => exact htr.predicate v θ }
-            -- The body at step `n` sees the accumulator `g` and the index `n`.
+            -- The body at step `n` reads the accumulator `g` and the index `n`.
             obtain ⟨g', D', hF', hg', hT'⟩ :=
               ihb htr₂ ⟨z, hz⟩ (hregb (g₀ θ₀) ha n hlt (g θ₀) hF.self_of_nhds)
             refine ⟨g', D', (hF.and hF').mono fun θ h => ?_, hg', fun u => ?_⟩
@@ -706,12 +746,12 @@ theorem exists_hasFDerivAt_tangent (e : Expr ℝ [.index] .scalar) {k : Nat} {re
     {x' : Nat → UInt64 → P →L[ℝ] ℝ}
     (hx : ∀ j i y, read j i = .ok y → HasFDerivAt (fun θ => x θ j i) (x' j i) θ₀)
     {index : UInt64} {y : ℝ}
-    (hy : evaluate Arithmetic.ofOps e (read.withValues (x θ₀)) index = .ok y)
+    (hy : Expr.evalAt Arithmetic.ofOps e (read.withValues (x θ₀)) index = .ok y)
     (hreg : e.Regular (read.withValues (x θ₀)) (Env.output index)) :
     ∃ (f : P → ℝ) (D : P →L[ℝ] ℝ),
-      (∀ᶠ θ in 𝓝 θ₀, evaluate Arithmetic.ofOps e (read.withValues (x θ)) index = .ok (f θ)) ∧
+      (∀ᶠ θ in 𝓝 θ₀, Expr.evalAt Arithmetic.ofOps e (read.withValues (x θ)) index = .ok (f θ)) ∧
       HasFDerivAt f D θ₀ ∧
-      ∀ u, evaluate Arithmetic.ofOps (e.tangent k) (read.dual k (x θ₀) fun j i => x' j i u)
+      ∀ u, Expr.evalAt Arithmetic.ofOps (e.tangent k) (read.dual k (x θ₀) fun j i => x' j i u)
         index = .ok (D u) := by
   have htr : Tracks θ₀ (fun _ => Env.output index)
       (fun _ => (Env.output index : Env ℝ (dualScope [.index]))) :=
@@ -733,15 +773,15 @@ theorem exists_hasFDerivAt_tangent (e : Expr ℝ [.index] .scalar) {k : Nat} {re
 at `θ₀` is regular, `read` succeeds only below operand `k` and each input entry `x θ j i` has the
 derivative `x' j i` at `θ₀`, then `f` has a derivative `D` at `θ₀` and the tangent expression
 computes `D u` from the primal inputs `x θ₀` and the input tangents `x' j i u`. -/
-theorem hasFDerivAt_evaluate_tangent (e : Expr ℝ [.index] .scalar) {k : Nat} {read : Reader ℝ}
+theorem hasFDerivAt_evalAt_tangent (e : Expr ℝ [.index] .scalar) {k : Nat} {read : Reader ℝ}
     (hk : ∀ j i y, read j i = .ok y → j < k) {x : P → Nat → UInt64 → ℝ}
     {x' : Nat → UInt64 → P →L[ℝ] ℝ}
     (hx : ∀ j i y, read j i = .ok y → HasFDerivAt (fun θ => x θ j i) (x' j i) θ₀)
     {index : UInt64} {f : P → ℝ}
-    (hf : ∀ᶠ θ in 𝓝 θ₀, evaluate Arithmetic.ofOps e (read.withValues (x θ)) index = .ok (f θ))
+    (hf : ∀ᶠ θ in 𝓝 θ₀, Expr.evalAt Arithmetic.ofOps e (read.withValues (x θ)) index = .ok (f θ))
     (hreg : e.Regular (read.withValues (x θ₀)) (Env.output index)) :
     ∃ D : P →L[ℝ] ℝ, HasFDerivAt f D θ₀ ∧
-      ∀ u, evaluate Arithmetic.ofOps (e.tangent k) (read.dual k (x θ₀) fun j i => x' j i u)
+      ∀ u, Expr.evalAt Arithmetic.ofOps (e.tangent k) (read.dual k (x θ₀) fun j i => x' j i u)
         index = .ok (D u) := by
   obtain ⟨f', D, hf', hD, hT⟩ := exists_hasFDerivAt_tangent e hk hx hf.self_of_nhds hreg
   exact ⟨D, hD.congr_of_eventuallyEq
@@ -750,13 +790,13 @@ theorem hasFDerivAt_evaluate_tangent (e : Expr ℝ [.index] .scalar) {k : Nat} {
 /-- Over the reals, the tangent expression run with the primal inputs `x` and the tangent inputs
 `dx` computes the derivative at `0` of the value `f s` of `e` on the line of inputs `x + s dx`,
 where the evaluation at `x` is regular and `read` succeeds only below operand `k`. -/
-theorem hasDerivAt_evaluate_tangent (e : Expr ℝ [.index] .scalar) {k : Nat} {read : Reader ℝ}
+theorem hasDerivAt_evalAt_tangent (e : Expr ℝ [.index] .scalar) {k : Nat} {read : Reader ℝ}
     (hk : ∀ j i y, read j i = .ok y → j < k) (x dx : Nat → UInt64 → ℝ) {index : UInt64}
     {f : ℝ → ℝ}
-    (hf : ∀ᶠ s in 𝓝 0, evaluate Arithmetic.ofOps e
+    (hf : ∀ᶠ s in 𝓝 0, Expr.evalAt Arithmetic.ofOps e
       (read.withValues fun j i => x j i + s * dx j i) index = .ok (f s))
     (hreg : e.Regular (read.withValues x) (Env.output index)) :
-    ∃ d, evaluate Arithmetic.ofOps (e.tangent k) (read.dual k x dx) index = .ok d ∧
+    ∃ d, Expr.evalAt Arithmetic.ofOps (e.tangent k) (read.dual k x dx) index = .ok d ∧
       HasDerivAt f d 0 := by
   have hx : ∀ j i (y : ℝ), read j i = .ok y → HasFDerivAt (fun s : ℝ => x j i + s * dx j i)
       (ContinuousLinearMap.toSpanSingleton ℝ (dx j i)) 0 := fun j i _ _ =>
@@ -764,7 +804,7 @@ theorem hasDerivAt_evaluate_tangent (e : Expr ℝ [.index] .scalar) {k : Nat} {r
       rw [ContinuousLinearMap.toSpanSingleton_apply_one]
       exact (((hasDerivAt_id' (0 : ℝ)).mul_const (dx j i)).const_add (x j i)).congr_deriv
         (one_mul _))
-  obtain ⟨D, hD, hT⟩ := hasFDerivAt_evaluate_tangent e hk hx hf
+  obtain ⟨D, hD, hT⟩ := hasFDerivAt_evalAt_tangent e hk hx hf
     (by simpa only [zero_mul, add_zero] using hreg)
   refine ⟨D 1, ?_, hD.hasDerivAt⟩
   simpa only [zero_mul, add_zero, ContinuousLinearMap.toSpanSingleton_apply_one] using hT 1

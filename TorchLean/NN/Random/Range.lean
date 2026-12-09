@@ -64,7 +64,7 @@ theorem uniform_apply {α : Type} [Storage α] [Context α] (key : UInt64) {s : 
     (c : s.Coord) :
     uniform (α := α) key c =
       sampleUnit (sampleNat key (Coord.linearize c).val) (2 ^ 32) := by
-  exact Tensor.Rep.get_ofFn _ c
+  exact Tensor.get_ofCoordFn _ c
 
 /-- Every seeded real uniform coordinate belongs to the half-open unit interval. -/
 theorem uniform_mem_Ico (key : UInt64) {s : Shape} (c : s.Coord) :
@@ -73,32 +73,31 @@ theorem uniform_mem_Ico (key : UInt64) {s : Shape} (c : s.Coord) :
   exact ⟨sampleUnit_nonneg _ _, sampleUnit_lt_one (sampleNat_lt _ _ (by positivity))⟩
 
 /-- A mask coordinate is the source keep decision at its row-major index. -/
-theorem mask_apply {α : Type} [Storage α] [Context α] (key : UInt64) (keepProb : α)
+theorem bernoulli_apply {α : Type} [Storage α] [Context α] (key : UInt64) (p : α)
     {s : Shape} (c : s.Coord) :
-    mask key keepProb c =
-      keepBit keepProb (sampleNat key (Coord.linearize c).val) (2 ^ 32) := by
-  exact Tensor.Rep.get_ofFn _ c
+    bernoulli key p c = keepBit p (sampleNat key (Coord.linearize c).val) (2 ^ 32) := by
+  exact Tensor.get_ofCoordFn _ c
 
 /-- Every seeded mask coordinate is binary, for every keep probability. -/
-theorem mask_eq_zero_or_eq_one {α : Type} [Storage α] [Context α]
-    (key : UInt64) (keepProb : α) {s : Shape} (c : s.Coord) :
-    mask key keepProb c = 0 ∨ mask key keepProb c = 1 := by
-  rw [mask_apply]
+theorem bernoulli_eq_zero_or_eq_one {α : Type} [Storage α] [Context α]
+    (key : UInt64) (p : α) {s : Shape} (c : s.Coord) :
+    bernoulli key p c = 0 ∨ bernoulli key p c = 1 := by
+  rw [bernoulli_apply]
   exact keepBit_eq_zero_or_eq_one _ _ _
 
 /-- Every seeded real mask coordinate lies in the closed unit interval. -/
-theorem mask_mem_Icc (key : UInt64) (keepProb : ℝ) {s : Shape} (c : s.Coord) :
-    mask key keepProb c ∈ Set.Icc (0 : ℝ) 1 := by
-  rcases mask_eq_zero_or_eq_one key keepProb c with h | h <;> simp [h]
+theorem bernoulli_mem_Icc (key : UInt64) (p : ℝ) {s : Shape} (c : s.Coord) :
+    bernoulli key p c ∈ Set.Icc (0 : ℝ) 1 := by
+  rcases bernoulli_eq_zero_or_eq_one key p c with h | h <;> simp [h]
 
 /-- A seeded real mask at keep probability zero drops every coordinate. -/
-@[simp] theorem mask_zero_apply (key : UInt64) {s : Shape} (c : s.Coord) :
-    mask key (0 : ℝ) c = 0 := by
-  simp only [mask_apply, keepBit_zero]
+@[simp] theorem bernoulli_zero_apply (key : UInt64) {s : Shape} (c : s.Coord) :
+    bernoulli key (0 : ℝ) c = 0 := by
+  simp only [bernoulli_apply, keepBit_zero]
 
 /-- A seeded real mask at keep probability one keeps every coordinate. -/
-@[simp] theorem mask_one_apply (key : UInt64) {s : Shape} (c : s.Coord) :
-    mask key (1 : ℝ) c = 1 := by
-  simp only [mask_apply, keepBit_one]
+@[simp] theorem bernoulli_one_apply (key : UInt64) {s : Shape} (c : s.Coord) :
+    bernoulli key (1 : ℝ) c = 1 := by
+  simp only [bernoulli_apply, keepBit_one]
 
 end TorchLean.Random

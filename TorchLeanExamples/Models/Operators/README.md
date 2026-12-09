@@ -1,106 +1,64 @@
-# Operator-Learning Examples
+# Operator-learning examples
 
-Here we train a physics-informed neural network (PINN) entirely in Lean, fit a model with
-complex parameters, and learn the 1D viscous Burgers operator with a Fourier neural operator (FNO).
+These examples train a physics-informed neural network (PINN) in Lean, fit a model with complex
+parameters, and learn the 1D viscous Burgers operator with a Fourier neural operator (FNO).
 
-## Files
-
-- `ComplexRegression.lean`: fits both components of complex binary32 weights and bias using a
-  real loss, then reports a held-out complex prediction and saves an optional checkpoint.
-- `FNOBurgers.lean`: native TorchLean 1D Fourier neural operator for the viscous Burgers dataset.
-  The command learns the operator `u0(x) -> u(x,T)` on a fixed grid and can export prediction CSVs
-  for plotting.
-- `PINNPoisson.lean`: trains a tanh MLP on `u'' = -2` and the boundary conditions
-  `u(-1) = u(1) = 0`. Lean computes coordinate derivatives, differentiates the residual with respect
-  to parameters, and updates the model. No Python process, dataset download, or solution labels are
-  needed.
-
-## A Lean-only PINN
+## An example
 
 ```bash
 scripts/lake.sh exe torchlean pinn
-# Or choose the number of SGD steps:
-scripts/lake.sh exe torchlean pinn 300
 ```
 
-The default is 1,500 steps. In the recorded CPU run the residual objective fell from `2.244093` to
-`0.006179`, and at the held-out point `x = -0.75` the prediction was `0.446573` against the exact
-value `0.4375`. These numbers are training diagnostics and give no uniform error bound. The exact
-solution `1 - x²` appears only in the final report.
+`PINNPoisson.lean` trains a tanh MLP with one hidden layer of width 8 on `u''(x) = -2` over
+`[-1, 1]`, with `u(-1) = u(1) = 0`. The objective is half the mean squared equation residual plus
+half the mean squared boundary residual, and plain SGD runs 1500 steps (`pinn 300` runs 300). It
+needs no Python, no download and no solution labels: the exact solution `1 - x²` appears only in
+the final report, which compares it with the prediction at seven points. In a CPU run the
+objective falls from `2.324871` to `0.008627`, and the prediction at `x = -0.75` is `0.442554`
+against the exact `0.4375`. These residuals and errors are measured at the sample points only.
 
-The derivatives come from `autograd.model.derivative` and `autograd.model.derivativeVJP`, which
-accept arbitrary input directions and repeated or mixed derivatives. The example uses one spatial
-coordinate and a second-order equation, but the API has neither restriction.
+`autograd.Model.derivative` computes the input derivatives, and `autograd.Model.derivativeBackward`
+pulls the equation residual back through the second input derivative to every parameter. Both take
+any input directions and any derivative order.
 
-## Complex Parameters
+## Building and using them
 
 ```bash
 scripts/lake.sh exe torchlean complex_regression \
   --steps 50 --save-checkpoint /tmp/complex-regression.state
 ```
 
-The example fits `z ↦ (2-i)*z + (1/2+3i/4)` at four points on the unit circle. Parameters,
-predictions, and saved state are complex, and only the squared-residual objective is real.
-`autograd.complex.grad` differentiates that objective in forward mode with respect to the real and
-imaginary coordinates of every parameter, and `nn.sgdStep` updates both. It is a small training
-example, separate from the supervised trainer, and does not benchmark native complex GPU training.
+`ComplexRegression.lean` fits `z ↦ (2-i)*z + (1/2+3i/4)` at four points on the unit circle in
+complex binary32. Parameters, predictions and the checkpoint are complex, and only the
+squared-residual objective is real. `autograd.Complex.grad` differentiates it with respect to both
+coordinates of every parameter, and `nn.sgdStep` updates them together. The command prints the
+objective before and after, the fitted weight and bias, and the prediction at a held-out input.
 
-## Data Boundary
-
-The public Burgers data starts as a `.mat` file. Python downloads and converts it, and Lean
-owns the typed model, loss, optimizer, training loop, and prediction artifact.
-
-```bash
-python3 TorchLeanExamples/Data/prepare_fno1d_burgers.py \
-  --download --grid 32 --ntrain 128 --ntest 32
-```
-
-The script writes these files under `data/real/fno/`:
-
-```text
-burgers_train_X.npy
-burgers_train_y.npy
-burgers_test_X.npy
-burgers_test_y.npy
-burgers_meta.json
-```
-
-## Commands
-
-Quick CUDA check:
+`FNOBurgers.lean` learns the operator `u₀(x) ↦ u(x, T)` of the viscous Burgers equation on a fixed
+periodic grid with `nn.fno`. Python downloads and reshapes the public `burgers_data_R10.mat` and
+plots the prediction CSV, and the model, loss, optimizer and training loop are TorchLean code:
 
 ```bash
-scripts/lake.sh -Kcuda=true exe torchlean fno1d_burgers --device cuda --steps 1
-```
-
-Longer run with a prediction artifact:
-
-```bash
+python3 TorchLeanExamples/Data/prepare_fno1d_burgers.py --download --grid 32 --ntrain 128 --ntest 32
 scripts/lake.sh -Kcuda=true exe torchlean fno1d_burgers --device cuda \
   --steps 700 --lr 0.003 \
   --plot-csv data/real/fno/predictions.csv \
   --log data/real/fno/trainlog.json
-
-python3 TorchLeanExamples/Data/plot_fno1d_burgers.py \
-  --csv data/real/fno/predictions.csv
+python3 TorchLeanExamples/Data/plot_fno1d_burgers.py --csv data/real/fno/predictions.csv
 ```
 
-## Runtime and Verification Boundary
+The prepare script writes `burgers_{train,test}_{X,y}.npy` and `burgers_meta.json` under
+`data/real/fno/`, where `fno1d_burgers` reads them by default. `nn.fno` takes any spatial rank and
+batch shape. With its default `spectralPath := .automatic`, each spatial axis is transformed by
+cuFFT in eager CUDA execution and by the rules `Tensor.rfft` and `Tensor.irfft` on the other
+interpreters. `.denseReference` multiplies by the dense matrices `RealFFT.forwardMatrix` and
+`RealFFT.inverseMatrix` instead. Both paths keep the same parameters and checkpoint layout.
 
-The command trains the shared `nn.fno` model on a one-dimensional Burgers grid. The model
-supports any spatial rank and batch shape, and the dataset fixes the dimensions used here. Its
-default `spectralPath := automatic` transforms each spatial axis separately, calling LibTorch FFT
-operations in eager CUDA execution and dense per-axis operations otherwise. Setting
-`spectralPath := denseReference` in the model configuration selects full-grid DFT matrices. Both
-paths share weights and checkpoint layout. The spectral-convolution checks in
-[`TorchLeanTest/CUDA/FFT.lean`](../../../TorchLeanTest/CUDA/FFT.lean) compare
-forward values, input gradients, and real and imaginary spectral-weight gradients against the dense
-reference. They test the spectral operation on its own, without the rest of a complete FNO model.
+These commands train and predict, and they emit no certificate. The PINN residual certificates are
+in [`TorchLeanExamples/Verification/PINN`](../../Verification/PINN/README.md).
 
-TorchLean records the differentiation tape and runs the trainer and optimizer. LibTorch computes
-the native tensor values, FFTs included. Dataset metadata and prediction artifacts are visible in
-TorchLean, while native execution happens outside the Lean proof checker.
+## Documentation
 
-For PINN residual certificates and scientific ML verification artifacts, use
-`TorchLeanExamples/Verification/PINN`. The FNO command trains and predicts and emits no
-certificate.
+The module docstring of each file describes its model, data and references, and `nn.fno` is
+documented in `TorchLean/NN/Models/FNO.lean`. [`../README.md`](../README.md) lists the other model
+families.

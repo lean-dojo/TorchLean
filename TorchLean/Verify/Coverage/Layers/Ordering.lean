@@ -13,8 +13,8 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the sorting, cumulative and arg-extremum operators of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. The theorems are declared in the namespace `TorchLean.Coverage.Layers`,
-which every module under `TorchLean/Verify/Coverage/Layers/` shares.
+`TorchLean.Op.rule?`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 
 `Op.cumprod` is also covered in the orders `pairwise`, `blocked ?width` and `ofTree ?tree`
 (`Tensor.ReduceOrder`), the width and the tree variables of its routes. Each prefix product in such
@@ -26,7 +26,7 @@ index the order selects, with the input's error there.
 
 public section
 
-namespace TorchLean.Coverage.Layers
+namespace TorchLean
 
 #roundoff_coverage
   layers := Op.sort, Op.topk, Op.cumprod, Op.cummax, Op.cummin, Op.argmax, Op.argmin,
@@ -36,4 +36,4 @@ namespace TorchLean.Coverage.Layers
     Op.cummin (order := .pairwise), Op.cummin (order := .blocked ?width),
     Op.cummin (order := .ofTree ?tree)
 
-end TorchLean.Coverage.Layers
+end TorchLean

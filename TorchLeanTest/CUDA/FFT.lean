@@ -12,13 +12,15 @@ public import TorchLean.NN.ScalarTrainer.EagerOps
 public import TorchLeanTest.Harness.CUDA
 
 /-!
-# CUDA Kernel Coverage: Real FFT
+# Real FFT buffers on CUDA
 
 Low-level coverage of the packed real FFT buffer primitives:
 
 - `Buffer.rfftPacked`: `(batch, n)` real float32 rows to `(batch, n/2+1, 2)`,
-- `Buffer.irfftPacked`: packed half-spectrum back to normalized real rows,
-- `Buffer.rfftAdjoint`: the adjoint of the real transform, at both ends of the binary32 range.
+- `Buffer.irfftPacked`: packed half-spectrum back to normalized real rows, or with
+  `normalized := false` to rows `n` times those,
+- `Buffer.rfftPackedBackward`: the adjoint of the real transform, at both ends of the binary32
+  range.
 
 The CUDA backend calls ATen's `aten::fft_rfft` and, for the inverse, `aten::_fft_c2r`, the
 operator inside `fft_irfft`. The spectral convolution checks run the public Lean composition,
@@ -28,7 +30,8 @@ against finite differences on odd and even grids, with two channels and with no 
 
 @[expose] public section
 
-namespace TorchLean.Test
+namespace TorchLeanTest
+open TorchLean
 namespace CUDA
 namespace FFT
 
@@ -61,14 +64,16 @@ def evaluateSpectralConv (grid width modes : Nat) (x wRe wIm dY : Array Float)
     unless x.size == grid * width && dY.size == grid * width &&
         wRe.size == modes * width * width && wIm.size == modes * width * width do
       throw <| IO.userError "spectral test input shape mismatch"
-    let session ← Session.create (α := Float) { device }
+    let session ← Session.create (α := Float) { backend := .maintained device }
     try
       let xRef ← session.input
-        (Tensor.generateFlat [grid, width] fun i => x[i]!) (requiresGrad := backward)
+        (Tensor.ofFlatFn (s := [grid, width]) fun ⟨i, _⟩ => x[i]!) (requiresGrad := backward)
       let realRef ← session.input
-        (Tensor.generateFlat [modes, width, width] fun i => wRe[i]!) (requiresGrad := backward)
+        (Tensor.ofFlatFn (s := [modes, width, width]) fun ⟨i, _⟩ => wRe[i]!)
+        (requiresGrad := backward)
       let imagRef ← session.input
-        (Tensor.generateFlat [modes, width, width] fun i => wIm[i]!) (requiresGrad := backward)
+        (Tensor.ofFlatFn (s := [modes, width, width]) fun ⟨i, _⟩ => wIm[i]!)
+        (requiresGrad := backward)
       let outputRef ← (nn.functional.spectralConv (α := Float) (m := SessionM Float)
         valid.1 valid.2.1 valid.2.2 xRef realRef imagRef path) session
       let output := FloatArray.mk ((← session.getValue outputRef).to (Array Float))
@@ -81,7 +86,7 @@ def evaluateSpectralConv (grid width modes : Nat) (x wRe wIm dY : Array Float)
           throw <| IO.userError "spectral composition selected incorrect FFT primitives"
       if !backward then return (output, FloatArray.empty, FloatArray.empty, FloatArray.empty)
       let gradients ← session.backwardDenseAll outputRef
-        (Tensor.generateFlat [grid, width] fun i => dY[i]!)
+        (Tensor.ofFlatFn (s := [grid, width]) fun ⟨i, _⟩ => dY[i]!)
       let dx ← Session.grad gradients xRef
       let dReal ← Session.grad gradients realRef
       let dImag ← Session.grad gradients imagRef
@@ -123,7 +128,7 @@ def runKnownSpectrum : IO Unit := do
   assertFloatArrayApprox "rfft1dPacked known" got expected (tol := 1e-4)
 
 /-- `Buffer.irfftPacked` after `Buffer.rfftPacked` returns two rows of length 8 and two rows of
-length 5 to `2e-4`. -/
+length 5 to `2e-4`, and without normalization exactly `8` times the normalized rows of length 8. -/
 def runRoundtripEvenOdd : IO Unit := do
   IO.println "== rfft1d/irfft1d packed roundtrip =="
 
@@ -134,8 +139,14 @@ def runRoundtripEvenOdd : IO Unit := do
     -0.30, 0.20, 0.90, -0.10, 0.45, -0.65, 1.10, -0.95
   ]
   let evenBuf ← Buffer.ofFloatArrayIO even
-  let evenBack := Buffer.toFloatArray (Buffer.irfftPacked (Buffer.rfftPacked evenBuf 2 8) 2 8)
+  let evenSpectrum := Buffer.rfftPacked evenBuf 2 8
+  let evenBack := Buffer.toFloatArray (Buffer.irfftPacked evenSpectrum 2 8)
   assertFloatArrayApprox "rfft/irfft roundtrip even" evenBack even (tol := 2e-4)
+  -- The unnormalized inverse omits the division by `8`, which is exact in binary32.
+  let unnormalized :=
+    Buffer.toFloatArray (Buffer.irfftPacked evenSpectrum 2 8 (normalized := false))
+  assertFloatArrayApprox "unnormalized irfft is 8 times the normalized one" unnormalized
+    (FloatArray.mk (evenBack.data.map (8.0 * ·))) (tol := 0.0)
 
   let odd := FloatArray.mk #[
     0.10, 0.30, -0.20, 0.70, -0.40,
@@ -167,16 +178,16 @@ def runSpectralConvIdentity : IO Unit := do
   let (got, _, _, _) ← evaluateSpectralConv 4 2 3 x wRe wIm x (backward := false)
   assertFloatArrayApprox "spectral convolution identity" got (FloatArray.mk x) (tol := 3e-4)
 
-/-- `Buffer.rfftAdjoint` sends a DC cotangent of `2^126` or of `2^-149` to that value at each of
-four entries, so it neither amplifies its spectrum into overflow nor normalizes tiny results to
+/-- `Buffer.rfftPackedBackward` sends a DC cotangent of `2^126` or of `2^-149` to that value at each
+of four entries, so it neither amplifies its spectrum into overflow nor normalizes tiny results to
 zero. The large cotangent passes through the public spectral composition as well, and no payload
 outlives the checks. Exact powers of two keep both range boundaries free of decimal rounding. -/
 def runAdjointRange : IO Unit := do
   IO.println "== real FFT adjoint range =="
-  let before ← Buffer.Memory.read
+  let before ← MemoryStats.read
   for dc in #[Float.ofNat (2 ^ 126), 1.0 / Float.ofNat (2 ^ 149)] do
     let gradient ← Buffer.ofFloatArrayIO <| FloatArray.mk #[dc, 0.0, 0.0, 0.0, 0.0, 0.0]
-    let result ← IO.lazyPure fun _ => Buffer.rfftAdjoint gradient 1 4
+    let result ← IO.lazyPure fun _ => Buffer.rfftPackedBackward gradient 1 4
     assertFloatArrayApprox "rfft adjoint preserves finite DC"
       (← Buffer.toFloatArrayIO result) (FloatArray.mk #[dc, dc, dc, dc]) (tol := 0.0)
     for buffer in #[gradient, result] do
@@ -188,7 +199,7 @@ def runAdjointRange : IO Unit := do
   assertFloatArrayApprox "spectral zero forward" output (FloatArray.mk #[0.0, 0.0, 0.0, 0.0]) 0.0
   assertFloatArrayApprox "spectral finite large dX" dx
     (FloatArray.mk #[large, large, large, large]) 0.0
-  let after ← Buffer.Memory.read
+  let after ← MemoryStats.read
   unless after.liveBytes == before.liveBytes do
     throw <| IO.userError "FFT range checks retained tensor payloads"
 
@@ -205,9 +216,9 @@ def checkSpectralConvFiniteDiff (grid width modes : Nat)
   let eps := 1e-2
   let tol := 2e-2
 
-  let before ← Buffer.Memory.read
+  let before ← MemoryStats.read
   let (actual, dX, dWRe, dWIm) ← evaluateSpectralConv grid width modes x wRe wIm dY
-  let after ← Buffer.Memory.read
+  let after ← MemoryStats.read
   unless after.liveBytes == before.liveBytes do
     throw <| IO.userError "spectral composition retained tensor payloads after session reset"
   unless dX.size == x.size && dWRe.size == wRe.size && dWIm.size == wIm.size do
@@ -264,4 +275,4 @@ def run : IO Unit := do
 
 end FFT
 end CUDA
-end TorchLean.Test
+end TorchLeanTest

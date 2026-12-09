@@ -6,68 +6,84 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Pack
+public import TorchLean.Tensor.TensorPack
 
 /-!
 # Supervised Samples
 
-`Sample.Supervised α σ τ` is a typed input-target record, the `(input, target)` pair a PyTorch
-dataset yields, with both shapes in the type. Datasets and trainers pass samples in this form,
-and `Sample.Batch` is the same record with a leading batch dimension. `mapInput`, `mapTarget` and
-`map` transform the tensors.
-
-Application code works with the named `input` and `target` fields. The runtime conversion to its
-heterogeneous graph-argument representation is `Sample.arguments`.
+`Sample.Supervised α σ τ γ` is a typed input-target record, the `(input, target)` pair a PyTorch
+dataset yields, with both shapes in the type: an input in the scalar `α` and a target with entries
+in `γ`, the scalar itself by default and class indices `Fin classes` for labels. Datasets and
+trainers pass samples in this form, and `Sample.Batch` is the same record with a leading batch
+dimension. `mapInput`, `mapTarget` and `map` transform the tensors. `Sample.Entry α classes` is the
+entry type of a target in a dataset of the scalar `α`: `α` itself, or `Fin c` for `some c`.
 -/
 
 @[expose] public section
 
 namespace TorchLean.Sample
 
-/-- A supervised input-target sample with both shapes tracked statically. -/
+/-- A supervised input-target sample with both shapes tracked statically, its target entries in
+`γ`: the scalar `α` by default, class indices for labels. -/
 structure Supervised (α : Type) [TorchLean.Storage α]
-    (σ τ : Shape) where
+    (σ τ : Shape) (γ : Type := α) [TorchLean.Storage γ] where
   /-- Model input. -/
   input : Tensor α σ
-  /-- Expected model output. -/
-  target : Tensor α τ
+  /-- Expected model output, or the class indices it is scored against. -/
+  target : Tensor γ τ
 deriving Repr
 
 /-- A fixed-size minibatch whose tensors share the leading dimension `n`. -/
 abbrev Batch (α : Type) [TorchLean.Storage α]
-    (n : Nat) (σ τ : Shape) :=
-  Supervised α (Shape.dim n σ) (Shape.dim n τ)
+    (n : Nat) (σ τ : Shape) (γ : Type := α) [TorchLean.Storage γ] :=
+  Supervised α (Shape.dim n σ) (Shape.dim n τ) γ
+
+/-- The entry type of a target in a dataset of the scalar `α`: `α` for `none`, class indices
+`Fin classes` for `some classes`. Reducible, so that a target of `none` is a tensor in `α` to
+instance search. -/
+@[reducible] def Entry (α : Type) : Option Nat → Type
+  | none => α
+  | some classes => Fin classes
+
+/-- The storage of a target entry: that of `α` for `none`, that of `Fin classes` for labels. -/
+@[reducible] instance Entry.storage (α : Type) [TorchLean.Storage α] :
+    (classes : Option Nat) → TorchLean.Storage (Entry α classes)
+  | none => inferInstanceAs (TorchLean.Storage α)
+  | some classes => inferInstanceAs (TorchLean.Storage (Fin classes))
+
+/-- Carry a target tensor into another scalar: `convert` for a target in the scalar, the class
+indices unchanged for labels. -/
+def Entry.mapTensor {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β]
+    (convert : {s : Shape} → Tensor α s → Tensor β s) :
+    (classes : Option Nat) → {s : Shape} → Tensor (Entry α classes) s →
+      Tensor (Entry β classes) s
+  | none, _, tensor => convert tensor
+  | some _, _, tensor => tensor
 
 /-- Map the input tensor, optionally changing its shape. -/
-def mapInput {α : Type} [TorchLean.Storage α]
+def Supervised.mapInput {α γ : Type} [TorchLean.Storage α] [TorchLean.Storage γ]
     {σ σ' τ : Shape}
     (f : Tensor α σ → Tensor α σ')
-    (sample : Supervised α σ τ) :
-    Supervised α σ' τ :=
+    (sample : Supervised α σ τ γ) :
+    Supervised α σ' τ γ :=
   { input := f sample.input, target := sample.target }
 
-/-- Map the target tensor, optionally changing its shape. -/
-def mapTarget {α : Type} [TorchLean.Storage α]
-    {σ τ τ' : Shape}
-    (f : Tensor α τ → Tensor α τ')
-    (sample : Supervised α σ τ) :
-    Supervised α σ τ' :=
+/-- Map the target tensor, optionally changing its shape and entry type. -/
+def Supervised.mapTarget {α γ γ' : Type} [TorchLean.Storage α] [TorchLean.Storage γ]
+    [TorchLean.Storage γ'] {σ τ τ' : Shape}
+    (f : Tensor γ τ → Tensor γ' τ')
+    (sample : Supervised α σ τ γ) :
+    Supervised α σ τ' γ' :=
   { input := sample.input, target := f sample.target }
 
-/-- Map both tensors, optionally changing their element type and shapes. -/
-def map {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β]
+/-- Map both tensors, optionally changing their element types and shapes. -/
+def Supervised.map {α β γ δ : Type} [TorchLean.Storage α] [TorchLean.Storage β]
+    [TorchLean.Storage γ] [TorchLean.Storage δ]
     {σ τ σ' τ' : Shape}
     (mapInput : Tensor α σ → Tensor β σ')
-    (mapTarget : Tensor α τ → Tensor β τ')
-    (sample : Supervised α σ τ) :
-    Supervised β σ' τ' :=
+    (mapTarget : Tensor γ τ → Tensor δ τ')
+    (sample : Supervised α σ τ γ) :
+    Supervised β σ' τ' δ :=
   { input := mapInput sample.input, target := mapTarget sample.target }
-
-/-- The sample as the two-tensor `TensorPack` (input, then target) that graph runtimes take. -/
-def arguments {α : Type} [TorchLean.Storage α]
-    {σ τ : Shape}
-    (sample : Supervised α σ τ) :
-    TorchLean.TensorPack α [σ, τ] :=
-  .pair sample.input sample.target
 
 end TorchLean.Sample

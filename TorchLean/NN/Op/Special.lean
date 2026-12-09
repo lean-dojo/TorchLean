@@ -6,14 +6,17 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Op.Pointwise
+public import TorchLean.NN.Op.Pointwise.Everywhere
+public import TorchLean.NN.Op.Pointwise.Domain
+public import TorchLean.NN.Op.Pointwise.Binary
+public import TorchLean.NN.Op.Pointwise.ForwardMode
 public import TorchLean.Tensor.Special.Fn
 
 /-!
 # The derivative certificate and the derivative theorems of the special functions
 
-Over the reals `Op.special orders f` is the partial derivative `Special.deriv f orders.get` of
-`f.real` at each tuple of entries of its inputs, of order `orders.get i` in input `i`, and its
+Over the reals `Op.special orders f` is the partial derivative `SpecialFunctions.deriv f orders.get`
+of `f.real` at each tuple of entries of its inputs, of order `orders.get i` in input `i`, and its
 pullback to input `i` multiplies the cotangent by orders `orders.get + Pi.single i 1`. Where
 `f.real` is smooth at every tuple of entries, those are the components of the derivative of order
 `orders.get`, since there the derivatives in different arguments commute
@@ -51,39 +54,41 @@ in its inputs, wherever orders `orders.get + Pi.single i 1` of `f` are the compo
 derivative of order `orders.get` at every tuple of entries. The derivative theorems of
 `Op.special` follow from it. -/
 private theorem special_backward_of_hasFDerivAt (orders : List ℕ) (f : SpecialFn orders.length)
-    (xs : Values ℝ (orders.map fun _ => .value s)) (δ : Tensor ℝ s)
-    (h : ∀ c, HasFDerivAt (Special.deriv f orders.get)
-      (∑ i, Special.deriv f (orders.get + Pi.single i 1)
-          (fun j => TProd.parts (fun _ => Port.value s) orders xs j c) •
+    (xs : Port.Values ℝ (orders.map fun _ => .value s)) (δ : Tensor ℝ s)
+    (h : ∀ c, HasFDerivAt (SpecialFunctions.deriv f orders.get)
+      (∑ i, SpecialFunctions.deriv f (orders.get + Pi.single i 1)
+          (fun j => List.TProd.parts (fun _ => Port.value s) orders xs j c) •
         (ContinuousLinearMap.proj i : (Fin orders.length → ℝ) →L[ℝ] ℝ))
-      fun j => TProd.parts (fun _ => Port.value s) orders xs j c) :
+      fun j => List.TProd.parts (fun _ => Port.value s) orders xs j c) :
     DerivCert (fun p : PiLp 2 (fun _ : Fin orders.length => Tensor ℝ s) =>
         (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).forward
-          (TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
-      (WithLp.toLp 2 (TProd.parts (fun _ => Port.value s) orders xs)) δ
-      (WithLp.toLp 2 (TProd.parts (fun _ => Port.value s) orders
+          (List.TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
+      (WithLp.toLp 2 (List.TProd.parts (fun _ => Port.value s) orders xs)) δ
+      (WithLp.toLp 2 (List.TProd.parts (fun _ => Port.value s) orders
         (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).backward xs (δ, ())))) := by
   have hp := pointwisePi_backward_eq_adjoint
     (fun p : PiLp 2 (fun _ : Fin orders.length => Tensor ℝ s) =>
       (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).forward
-        (TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
-    (fun _ => Special.deriv f orders.get)
-    (fun i c => Special.deriv f (orders.get + Pi.single i 1)
-      fun j => TProd.parts (fun _ => Port.value s) orders xs j c)
-    (TProd.parts (fun _ => Port.value s) orders xs) δ
-    (TProd.parts (fun _ => Port.value s) orders
+        (List.TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
+    (fun _ => SpecialFunctions.deriv f orders.get)
+    (fun i c => SpecialFunctions.deriv f (orders.get + Pi.single i 1)
+      fun j => List.TProd.parts (fun _ => Port.value s) orders xs j c)
+    (List.TProd.parts (fun _ => Port.value s) orders xs) δ
+    (List.TProd.parts (fun _ => Port.value s) orders
       (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).backward xs (δ, ())))
     (fun p c => by
-      show Tensor.special f orders.get (TProd.parts (β := Port.Carrier ℝ) (fun _ => Port.value s)
-        orders (TProd.ofParts (β := Port.Carrier ℝ) (fun _ => Port.value s) orders p.ofLp)) c = _
-      simp only [TProd.parts_ofParts, Tensor.special_apply])
+      show Tensor.special f orders.get
+          (List.TProd.parts (β := Port.Carrier ℝ) (fun _ => Port.value s)
+        orders (List.TProd.ofParts (β := Port.Carrier ℝ) (fun _ => Port.value s) orders p.ofLp)) c =
+            _
+      simp only [List.TProd.parts_ofParts, Tensor.special_apply])
     h
     (fun i c => by
-      show TProd.parts (β := Port.Tangent ℝ) (fun _ => Port.value s) orders
-        (TProd.ofParts (β := Port.Tangent ℝ) (fun _ => Port.value s) orders fun i =>
-          Tensor.Rep.ofFn fun c => δ c * Special.deriv f (orders.get + Pi.single i 1)
-            fun j => TProd.parts (fun _ => Port.value s) orders xs j c) i c = _
-      simp only [TProd.parts_ofParts, Tensor.Rep.get_ofFn]
+      show List.TProd.parts (β := Port.Tangent ℝ) (fun _ => Port.value s) orders
+        (List.TProd.ofParts (β := Port.Tangent ℝ) (fun _ => Port.value s) orders fun i =>
+          Tensor.ofCoordFn fun c => δ c * SpecialFunctions.deriv f (orders.get + Pi.single i 1)
+            fun j => List.TProd.parts (fun _ => Port.value s) orders xs j c) i c = _
+      simp only [List.TProd.parts_ofParts, Tensor.get_ofCoordFn]
       exact mul_comm _ _)
   exact ⟨hp.1.differentiableAt, hp.2⟩
 
@@ -91,13 +96,14 @@ private theorem special_backward_of_hasFDerivAt (orders : List ℕ) (f : Special
 forward of `Op.special orders f` is differentiable at the inputs and its pullback of `δ` is the
 adjoint of its derivative applied to `δ`, jointly in the inputs. -/
 theorem special_backward_eq_adjoint_of_contDiffAt (orders : List ℕ) (f : SpecialFn orders.length)
-    (xs : Values ℝ (orders.map fun _ => .value s)) (δ : Tensor ℝ s)
-    (h : ∀ c, ContDiffAt ℝ ∞ f.real fun i => TProd.parts (fun _ => Port.value s) orders xs i c) :
+    (xs : Port.Values ℝ (orders.map fun _ => .value s)) (δ : Tensor ℝ s)
+    (h : ∀ c, ContDiffAt ℝ ∞ f.real fun i =>
+    List.TProd.parts (fun _ => Port.value s) orders xs i c) :
     DerivCert (fun p : PiLp 2 (fun _ : Fin orders.length => Tensor ℝ s) =>
         (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).forward
-          (TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
-      (WithLp.toLp 2 (TProd.parts (fun _ => Port.value s) orders xs)) δ
-      (WithLp.toLp 2 (TProd.parts (fun _ => Port.value s) orders
+          (List.TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
+      (WithLp.toLp 2 (List.TProd.parts (fun _ => Port.value s) orders xs)) δ
+      (WithLp.toLp 2 (List.TProd.parts (fun _ => Port.value s) orders
         (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).backward xs (δ, ())))) :=
   special_backward_of_hasFDerivAt orders f xs δ fun c =>
     SpecialFn.hasFDerivAt_deriv f orders.get (h c)
@@ -107,13 +113,13 @@ theorem special_backward_eq_adjoint_of_contDiffAt (orders : List ℕ) (f : Speci
 of its forward, jointly in the inputs. -/
 @[op_cert TorchLean.Op.special derivative]
 theorem special_backward_eq_adjoint (orders : List ℕ) (f : SpecialFn orders.length)
-    (xs : Values ℝ (orders.map fun _ => .value s)) (δ : Tensor ℝ s)
-    (hx : ∀ c, (fun i => TProd.parts (fun _ => Port.value s) orders xs i c) ∈ f.smoothDomain) :
+    (xs : Port.Values ℝ (orders.map fun _ => .value s)) (δ : Tensor ℝ s)
+    (hx : ∀ c, (fun i => List.TProd.parts (fun _ => Port.value s) orders xs i c) ∈ f.smoothDomain) :
     DerivCert (fun p : PiLp 2 (fun _ : Fin orders.length => Tensor ℝ s) =>
         (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).forward
-          (TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
-      (WithLp.toLp 2 (TProd.parts (fun _ => Port.value s) orders xs)) δ
-      (WithLp.toLp 2 (TProd.parts (fun _ => Port.value s) orders
+          (List.TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
+      (WithLp.toLp 2 (List.TProd.parts (fun _ => Port.value s) orders xs)) δ
+      (WithLp.toLp 2 (List.TProd.parts (fun _ => Port.value s) orders
         (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).backward xs (δ, ())))) :=
   special_backward_eq_adjoint_of_contDiffAt orders f xs δ fun c =>
     SpecialFn.contDiffAt_real (hx c)
@@ -123,15 +129,16 @@ differentiable at every tuple of entries of the inputs, the forward of `Op.speci
 differentiable at the inputs and its pullback of `δ` is the adjoint of its derivative applied to
 `δ`, jointly in the inputs. -/
 theorem special_backward_eq_adjoint_of_differentiableAt (orders : List ℕ)
-    (f : SpecialFn orders.length) (xs : Values ℝ (orders.map fun _ => .value s)) (δ : Tensor ℝ s)
+    (f : SpecialFn orders.length)
+    (xs : Port.Values ℝ (orders.map fun _ => .value s)) (δ : Tensor ℝ s)
     (h0 : ∀ i, orders.get i = 0)
     (h : ∀ c, DifferentiableAt ℝ f.real
-      fun i => TProd.parts (fun _ => Port.value s) orders xs i c) :
+      fun i => List.TProd.parts (fun _ => Port.value s) orders xs i c) :
     DerivCert (fun p : PiLp 2 (fun _ : Fin orders.length => Tensor ℝ s) =>
         (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).forward
-          (TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
-      (WithLp.toLp 2 (TProd.parts (fun _ => Port.value s) orders xs)) δ
-      (WithLp.toLp 2 (TProd.parts (fun _ => Port.value s) orders
+          (List.TProd.ofParts (fun _ => Port.value s) orders p.ofLp)).1)
+      (WithLp.toLp 2 (List.TProd.parts (fun _ => Port.value s) orders xs)) δ
+      (WithLp.toLp 2 (List.TProd.parts (fun _ => Port.value s) orders
         (((Op.special orders f (s := s)).rule? (α := ℝ) |>.get rfl).backward xs (δ, ())))) :=
   special_backward_of_hasFDerivAt orders f xs δ fun c => by
     have hk : orders.get = 0 := funext h0
@@ -146,7 +153,7 @@ theorem special₁_backward_eq_adjoint (f : SpecialFn 1) (k : ℕ) (x δ : Tenso
     (hx : ∀ c, DifferentiableAt ℝ (deriv^[k] f.real₁) (x c)) :
     HasFDerivAt (fun y => (((Op.special [k] f (s := s)).rule? (α := ℝ) |>.get rfl).forward
           (y, ())).1)
-        (slopeCLM fun c => Special.deriv f (fun _ => k + 1) fun _ => x c) x ∧
+        (Tensor.slopeCLM fun c => SpecialFunctions.deriv f (fun _ => k + 1) fun _ => x c) x ∧
       (((Op.special [k] f (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, ())).1 =
         (fderiv ℝ (fun y => (((Op.special [k] f (s := s)).rule? (α := ℝ) |>.get rfl).forward
           (y, ())).1) x).adjoint δ := by
@@ -154,23 +161,25 @@ theorem special₁_backward_eq_adjoint (f : SpecialFn 1) (k : ℕ) (x δ : Tenso
   have hk : ([k].get + Pi.single 0 1 : Fin 1 → ℕ) = fun _ => k + 1 :=
     funext fun i => by rw [one i]; simp
   have hp (y : Tensor ℝ s) (c : s.Coord) :
-      (fun j => TProd.parts (β := Port.Carrier ℝ) (fun _ => Port.value s) [k] (y, ()) j c) =
+      (fun j => List.TProd.parts (β := Port.Carrier ℝ) (fun _ => Port.value s) [k] (y, ()) j c) =
         fun _ => y c :=
     funext fun j => by rw [one j]; rfl
-  refine pointwise_backward_eq_adjoint _ (fun _ t => Special.deriv f (fun _ => k) fun _ => t)
-    (fun c => Special.deriv f (fun _ => k + 1) fun _ => x c) x δ _ (fun y c => ?_)
+  refine pointwise_backward_eq_adjoint _
+      (fun _ t => SpecialFunctions.deriv f (fun _ => k) fun _ => t)
+    (fun c => SpecialFunctions.deriv f (fun _ => k + 1) fun _ => x c) x δ _ (fun y c => ?_)
     (fun c => ?_) (fun c => ?_)
   · show Tensor.special (n := 1) f [k].get
-      (TProd.parts (β := Port.Carrier ℝ) (fun _ => Port.value s) [k] (y, ())) c = _
+      (List.TProd.parts (β := Port.Carrier ℝ) (fun _ => Port.value s) [k] (y, ())) c = _
     rw [Tensor.special_apply]
     exact congrArg₂ _ (funext fun i => by rw [one i]; rfl) (hp y c)
   · have h := SpecialFn.hasDerivAt_deriv f (k := fun _ => k) (hx c)
     have e : ((fun _ => k) + Pi.single 0 1 : Fin 1 → ℕ) = fun _ => k + 1 :=
       funext fun i => by rw [one i]; simp
     rwa [e] at h
-  · show (Tensor.Rep.ofFn fun c => δ c * Special.deriv (n := 1) f ([k].get + Pi.single 0 1)
-      fun j => TProd.parts (β := Port.Carrier ℝ) (fun _ => Port.value s) [k] (x, ()) j c) c = _
-    rw [Tensor.Rep.get_ofFn, hk]
+  · show (Tensor.ofCoordFn fun c =>
+      δ c * SpecialFunctions.deriv (n := 1) f ([k].get + Pi.single 0 1)
+      fun j => List.TProd.parts (β := Port.Carrier ℝ) (fun _ => Port.value s) [k] (x, ()) j c) c = _
+    rw [Tensor.get_ofCoordFn, hk]
     exact (mul_comm _ _).trans (congrArg (· * δ c) (congrArg _ (hp x c)))
 
 end TorchLean.Op

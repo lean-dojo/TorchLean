@@ -1,57 +1,46 @@
-# Vision Examples
+# Vision examples
 
-The three models here classify the prepared CIFAR-10 tensors. CIFAR is stored channel-first, and
-the TorchLean tensor and layer APIs are rank-polymorphic: convolution and pooling consume a
-declared spatial suffix and keep any leading axes.
+These are image classifiers, from LeNet-5 to a small ViT. Three of them train on crops of the
+prepared CIFAR-10 images, and the other six learn a synthetic two-class task, so they need no data.
 
-## Files
+## An example
 
-- `CNN.lean`: compact convolutional CIFAR-10 classifier on an `8 × 8` crop, small enough for a quick
-  runtime check that runs real convolution and pooling.
-- `ResNet.lean`: residual classifier over an `8 × 8` crop, with global average pooling over both
-  spatial axes. Architecture dimensions are source-level configuration values.
-- `ViT.lean`: compact ViT-style CIFAR-10 classifier on a `4 × 4` crop. It uses convolutional patch
-  embedding, token reshape, an encoder stack configured in the source, learned positions, and
-  class-token pooling.
+```bash
+scripts/lake.sh exe torchlean lenet5 --device cpu
+```
 
-## Data
+```text
+lenet5 (device=cpu): 8 samples, 30 steps, loss 0.471528 -> 0.000015
+```
 
-Prepare the small real CIFAR-10 subset with:
+`lenet5` trains `CNN.Config.leNet5` on eight `32 × 32` grey images for 30 full-batch steps with
+Adam on the cross-entropy, and prints the loss before and after. An image of class 0 is bright in
+its left half, one of class 1 in its right half.
+
+## Building and using them
+
+| File | Commands | Data |
+| --- | --- | --- |
+| `CNN.lean` | `cnn` | the top-left `8 × 8` crop of CIFAR-10, through `nn.cnn` |
+| `ResNet.lean` | `resnet` | the same crop, through a convolutional stem, two residual stages, global average pooling and a linear classifier |
+| `ViT.lean` | `vit` | the top-left `4 × 4` crop, as four `2 × 2` patches and a class token through two Transformer blocks (`nn.vit`) |
+| `Classic.lean` | `lenet5`, `alexnet`, `vgg11` | synthetic images: `32 × 32` grey for LeNet-5, `64 × 64` and `32 × 32` colour for AlexNet and VGG-11, whose channel counts are divided by 16 |
+| `Efficient.lean` | `mobilenetv2`, `efficientnetb0`, `densenet121` | the same synthetic task on `3 × 32 × 32` images, through `nn.mbconvNet` and `nn.denseNet` with channel counts divided by 8 |
+
+The CIFAR commands read the `.npy` arrays the download script writes under `data/real/cifar10/`:
 
 ```bash
 python3 scripts/datasets/download_example_data.py --cifar10
-```
-
-The loader reads `.npy` arrays under `data/real/cifar10/`. The examples crop the images to small
-typed shapes, so they run quickly and cross the same data boundary as larger image runs.
-
-## Commands
-
-```bash
-scripts/lake.sh exe torchlean cnn --n-total 1 --steps 1
-scripts/lake.sh exe torchlean resnet --n-total 1 --steps 1
-scripts/lake.sh exe torchlean vit --n-total 1 --steps 1
-```
-
-With `-Kcuda=true` and `--device cuda`, the same commands run on CUDA:
-
-```bash
-scripts/lake.sh -Kcuda=true exe torchlean cnn --device cuda --n-total 1 --steps 1
-scripts/lake.sh -Kcuda=true exe torchlean resnet --device cuda --n-total 1 --steps 1
+scripts/lake.sh exe torchlean cnn --device cpu --n-total 1 --steps 1
 scripts/lake.sh -Kcuda=true exe torchlean vit --device cuda --n-total 1 --steps 1
+scripts/lake.sh -Kcuda=true exe torchlean mobilenetv2 --device cuda
 ```
 
-## What To Inspect
+`cnn`, `resnet` and `vit` take the data, training and runtime flags their `--help` lists, among them
+`--log PATH` for the `TrainLog` JSON. The six synthetic commands take only the runtime flags:
+`--device`, `--arithmetic`, `--precision`, `--mixed` and `--show-backend`.
 
-When you change the image-classification training path, check:
+## Documentation
 
-- the training loss before and after
-- the `TrainLog` JSON, when `--log PATH` is passed
-- the typed image shapes in the Lean source
-- CPU and CUDA parity, and regression evidence when the change touches image kernels
-
-Geometry3D detector certificates live elsewhere. Scripts in
-`TorchLeanExamples/Verification/Geometry3D/` export detector outputs as certificate artifacts and
-render overlays for inspection, and `scripts/lake.sh exe verify -- camera-box3d-cert` checks the
-camera projection and box enclosure conditions in
-`TorchLeanExamples/Verification/Geometry3D/Box3D.lean`.
+The module docstring of each file describes its model and data. The CIFAR loader and its crop are in
+`../RealData.lean`, and [`../README.md`](../README.md) lists the other model families.

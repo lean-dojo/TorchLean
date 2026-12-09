@@ -46,7 +46,7 @@ def Syntax.tokenListSpan (fallback : Span) : List Token → Span
 
 /-- Parse comma-separated einsum operands in source order. -/
 def EinsumPattern.parseInputs (policy : IdentifierPolicy) :
-    List (Nat × List Token) → List Expression → Result (List Expression)
+    List (Nat × List Token) → List Expression → ParseResult (List Expression)
   | [], parsedRev => .ok parsedRev.reverse
   | (start, tokens) :: rest, parsedRev => do
       let span := tokenListSpan (Span.point start) tokens
@@ -55,7 +55,7 @@ def EinsumPattern.parseInputs (policy : IdentifierPolicy) :
 
 /-- Parse an einsum pattern with one or more comma-separated input expressions. -/
 def EinsumPattern.parse (source : String)
-    (policy := IdentifierPolicy.python) : Result EinsumPattern := do
+    (policy := IdentifierPolicy.python) : ParseResult EinsumPattern := do
   let whole := sourceSpan source
   let tokens ← lex source policy .transformation
   let (inputTokens, arrow, outputTokens) ← splitArrow (Span.point whole.stop) tokens []

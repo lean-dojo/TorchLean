@@ -6,6 +6,7 @@ Authors: TorchLean Team
 
 module
 
+public import FloatLib.Floats.Formats.BinaryInterchange.Transcendentals.Pi.Runtime
 public import FloatLib.Numerics.Capabilities.Elementary
 public import TorchLean.Tensor.Numeric.Enclosure
 
@@ -16,21 +17,27 @@ FloatLib owns the `MathFunctions` class of transcendental operations and its `Fl
 instances, and its elementary capability module imports real analysis. Files that name the class
 open it with `open FloatLib.Numerics (MathFunctions)`. This module supplies TorchLean's native
 binary32 instance of that class, compensated `log1p`/`expm1` formulas, and input-based sigmoid/tanh
-slopes and weighted pullbacks. It knows nothing about tensors, model composition or runtimes.
+slopes and weighted pullbacks. It does not depend on tensors, model composition or runtimes.
 
 Most formulas run their ordinary arithmetic through the checked operations of
 `QuotientArithmetic`. When an intermediate loses range, a rational expression is replayed over
-finite coefficients and only its result is rounded. The power rules, `log1p`, and a sigmoid or
+finite coefficients and only its result is rounded (`QuotientArithmetic.recover`). At `Dual α` the
+primal of that replay is the same formula's at `α` on the primals, so a range loss in the tangent
+arithmetic alone leaves the primal that `α` computes. The power rules, `log1p`, and a sigmoid or
 tanh slope whose half exponential itself loses range use a bounded enclosure search instead,
-which evaluates the complete expression before rounding. Nested floating-point differentiation
-uses reciprocal cosh identities to keep small derivative coefficients near zero.
+which evaluates the complete expression before rounding. The power rules and the slopes merge
+their repair with the ordinary value (`QuotientArithmetic.merge`), so at `Dual α` a range loss in
+the tangent arithmetic alone leaves the ordinary primal; `log1p` repairs only where the primal of
+its sum is nonfinite. Nested floating-point differentiation uses reciprocal cosh identities to
+keep small derivative coefficients near zero.
 
 The main definitions are `sigmoid`, the input-based slopes `sigmoidDeriv` and `tanhDeriv`, the
 weighted pullbacks `sigmoidBackward` and `tanhBackward`, `log1p`, `log1pBackward`, `expm1` and
 `normalizationEpsilon`. The shared chain rules include `Numeric.sqrtBackward`,
-`Numeric.hypotBackward`, `Numeric.angleTangent`, `Numeric.powerBackward` and
-`Numeric.powerTangent`. Integer and rational constants use the standard numerical interfaces,
-and the neural-model interface `Context` lives in `TorchLean.Tensor.Context`.
+`Numeric.hypotBackward`, `Numeric.atan2JVP`, `Numeric.powBackwardBase`,
+`Numeric.powerExponentBackward` and `Numeric.powJVP`. Integer and rational constants use the
+standard numerical interfaces, and the neural-model interface `Context` lives in
+`TorchLean.Tensor.Context`.
 -/
 
 public section
@@ -60,16 +67,7 @@ still returns that value. Unsupported carriers use the ordinary branch formula.
     let (denominator, flags) := ops.addWithFlags 1 z
     let ordinary := numerator / denominator
     if flags == 0 then ordinary
-    else
-      match ops.encode (1 : α), ops.encode z with
-      | some one, some tail =>
-          let denominator := QuotientCoefficients.add one tail
-          if denominator.primal == 0 then ordinary
-          else
-            let coefficients := QuotientCoefficients.div (if positive then one else tail)
-              denominator
-            (ops.decode coefficients).getD ordinary
-      | _, _ => ordinary
+    else ops.recover flags ![numerator, 1, z] (fun x => x 0 / (x 1 + x 2)) ordinary
 
 /-- Average of two derivative coefficients that keeps a representable result through the halving.
 
@@ -85,15 +83,24 @@ inputs keep the ordinary result. -/
     let (left, leftFlags) := ops.mulWithFlags half x
     let (right, rightFlags) := ops.mulWithFlags half y
     let (ordinary, sumFlags) := ops.addWithFlags left right
-    if leftFlags ||| rightFlags ||| sumFlags == 0 then ordinary
-    else
-      match ops.encode x, ops.encode y with
-      | some x, some y =>
-          let exact := QuotientCoefficients.mul
-            (QuotientCoefficients.ofScalar ops.depth (1 / 2 : Rat))
-            (QuotientCoefficients.add x y)
-          (ops.decode exact).getD ordinary
-      | _, _ => ordinary
+    let flags := leftFlags ||| rightFlags ||| sumFlags
+    if flags == 0 then ordinary
+    else ops.recover flags ![x, y] (fun x => Exact.ofRat (1 / 2) * (x 0 + x 1)) ordinary
+
+/-- `x + y - z`, which keeps a representable result where `x + y` loses range before `z` cancels
+it.
+
+The ordinary path computes `(x + y) - z`. If the checked sum or difference loses range, the exact
+`x + y - z` is replayed over finite rational coefficients and only its result is rounded. In
+binary64 at `x = y = z = 2^1023`, where `x + y` overflows, that gives `2^1023`. Nonfinite inputs
+keep the ordinary result, and unsupported carriers compute `(x + y) - z`. -/
+@[expose] def addSub {α : Type} [Add α] [Sub α] [ops : QuotientArithmetic α] (x y z : α) : α :=
+  if !ops.supported then x + y - z
+  else
+    let (sum, sumFlags) := ops.addWithFlags x y
+    let (ordinary, flags) := ops.subWithFlags sum z
+    if sumFlags ||| flags == 0 then ordinary
+    else ops.recover (sumFlags ||| flags) ![x, y, z] (fun x => x 0 + x 1 - x 2) ordinary
 
 /-- Chain rule of the square root, `seed / (2 * root)`, from the root the forward pass computed.
 
@@ -111,19 +118,8 @@ stays in the result. Nonfinite inputs keep the ordinary result. -/
     let (ordinary, flags) := ops.divWithFlags seed denominator
     if denominatorFlags ||| flags == 0 then ordinary
     else
-      match ops.encode root, ops.encode seed with
-      | some rootCoefficients, some seedCoefficients =>
-          let denominator := QuotientCoefficients.mul
-            (QuotientCoefficients.ofScalar ops.depth (2 : Rat)) rootCoefficients
-          if denominator.primal == 0 then ordinary
-          else
-            match ops.decode (QuotientCoefficients.div seedCoefficients denominator) with
-            | none => ordinary
-            | some value =>
-                -- Rational zero has no sign, so the native quotient `seed / root` supplies it.
-                if seedCoefficients.primal == 0 then ops.copyPrimal (seed / root) value
-                else value
-      | _, _ => ordinary
+      ops.recover (denominatorFlags ||| flags) ![root, seed]
+        (fun x => x 1 / (Exact.ofRat 2 * x 0)) ordinary
 
 /-- The chain rule of `asinh`, `seed / √(x² + 1)`, from the radius `√(x² + 1)` that the caller
 computes as `hypot x 1`, which does not square `x`. -/
@@ -166,14 +162,8 @@ radius is finite. -/
     let (ordinary, quotientFlags) := ops.divWithFlags product radius
     if productFlags ||| quotientFlags == 0 then ordinary
     else
-      match ops.encode coordinate, ops.encode radius, ops.encode seed with
-      | some x, some h, some g =>
-          match ops.decode (QuotientCoefficients.div (QuotientCoefficients.mul g x) h) with
-          | none => ordinary
-          | some recovered =>
-              if ordinary == 0 && recovered == 0 then ops.copyPrimal ordinary recovered
-              else recovered
-      | _, _, _ => ordinary
+      ops.recover (productFlags ||| quotientFlags) ![coordinate, radius, seed]
+        (fun x => x 2 * x 0 / x 1) ordinary
 
 /-- Directional derivative `(x * dy - y * dx) / (x² + y²)` of the angle of `(x, y)` in the
 direction `(dx, dy)`.
@@ -185,7 +175,7 @@ direction can overflow even when the derivative is representable. At the origin,
 infinite coordinate where the derivative tends to zero, the result is the zero slope
 `0 * dx + 0 * dy`. A NaN coordinate keeps the ordinary formula. Across the branch cut, where the
 principal angle jumps, the formula is the derivative of the continuous local branch. -/
-@[expose] def angleTangent {α : Type} [Zero α] [Add α] [Sub α] [Mul α] [Div α]
+@[expose] def atan2JVP {α : Type} [Zero α] [Add α] [Sub α] [Mul α] [Div α]
     [BEq α] [Max α] [MathFunctions α] [ops : QuotientArithmetic α] (x y dx dy : α) : α :=
   let scale := max (MathFunctions.abs x) (MathFunctions.abs y)
   if x == 0 && y == 0 || x == x && y == y && !(scale - scale == 0) then 0 * dx + 0 * dy else
@@ -210,20 +200,8 @@ principal angle jumps, the formula is the derivative of the continuous local bra
       let cancellation := numerator == 0 && (left != 0 || right != 0)
       if flags == 0 && !cancellation then ordinary
       else
-        match ops.encode x, ops.encode y, ops.encode dx, ops.encode dy with
-        | some x, some y, some dx, some dy =>
-            let numerator := QuotientCoefficients.sub
-              (QuotientCoefficients.mul x dy) (QuotientCoefficients.mul y dx)
-            let denominator := QuotientCoefficients.add
-              (QuotientCoefficients.mul x x) (QuotientCoefficients.mul y y)
-            if denominator.primal == 0 then ordinary else
-              match ops.decode (QuotientCoefficients.div numerator denominator) with
-              | none => ordinary
-              | some recovered =>
-                  if numerator.primal == 0 && ordinary == 0 then
-                    ops.copyPrimal ordinary recovered
-                  else recovered
-        | _, _, _, _ => ordinary
+        ops.recover (flags ||| cancellation.toNat) ![x, y, dx, dy]
+          (fun x => (x 0 * x 3 - x 1 * x 2) / (x 0 * x 0 + x 1 * x 1)) ordinary
 
 /-- Power rule `exponent * base ^ (exponent - 1) * seed` for a constant exponent, without rounding
 an out-of-range local factor first.
@@ -231,10 +209,12 @@ an out-of-range local factor first.
 The ordinary arithmetic order stays unless a checked intermediate loses range or the computed
 `base ^ (exponent - 1)` is zero at a nonzero base. Recovery then encloses the complete weighted
 expression, nested derivative coefficients included, from the original inputs with
-`enclosedPowerSlope?`. Nonfinite inputs, unsupported carriers and inconclusive bounds keep the
-ordinary result. The supplied zero predicate `isZero` must inspect every differentiation
-coefficient, and a zero exponent gives `0 * seed`. -/
-@[expose] def powerBackward {α : Type} [Zero α] [One α] [Sub α] [Mul α] [Pow α α]
+`enclosedPowerSlope?`, and `QuotientArithmetic.merge` keeps the ordinary primal at `Dual α` where
+only the tangent arithmetic loses range or the power vanishes at a base whose primal is zero.
+Nonfinite inputs, unsupported carriers and inconclusive bounds keep the ordinary result. The
+supplied zero predicate `isZero` must inspect every differentiation coefficient, and a zero
+exponent gives `0 * seed`. -/
+@[expose] def powBackwardBase {α : Type} [Zero α] [One α] [Sub α] [Mul α] [Pow α α]
     [BEq α] [ops : QuotientArithmetic α] (isZero : α → Bool) (base exponent seed : α) : α :=
   if !ops.supported then
     (if isZero exponent then 0 else exponent * base ^ (exponent - 1)) * seed
@@ -245,25 +225,72 @@ coefficient, and a zero exponent gives `0 * seed`. -/
     let (_, powerFlags) := ops.addWithFlags power 0
     let (factor, factorFlags) := ops.mulWithFlags exponent power
     let (ordinary, productFlags) := ops.mulWithFlags factor seed
-    if shiftFlags ||| powerFlags ||| factorFlags ||| productFlags == 0 &&
-        !(power == 0 && !isZero base) then ordinary
+    let flags := shiftFlags ||| powerFlags ||| factorFlags ||| productFlags
+    if flags == 0 && !(power == 0 && !isZero base) then ordinary
     else
       match enclosedPowerSlope? base exponent seed with
       | none => ordinary
       | some recovered =>
-          if ordinary == 0 && recovered == 0 then ops.copyPrimal ordinary recovered
-          else recovered
+          -- A vanished power is a condition from the least depth at which the base is nonzero.
+          let vanished : Nat := if power == 0 && !isZero base then
+            1 <<< ((ops.encode base).bind CoefficientTree.nonzeroDepth?).getD 0 else 0
+          ops.merge (flags ||| vanished) ordinary
+            (if ordinary == 0 && recovered == 0 then ops.copyPrimal ordinary recovered
+            else recovered)
+
+/-- Pullback of `base ^ exponent` to the exponent, `seed * (power * log base)` from the `power` the
+forward pass computed, in the order of PyTorch's `pow_backward_exponent` (PyTorch 2.8,
+`torch/csrc/autograd/FunctionsManual.cpp`). Where `isZero base` holds and the exponent is zero or
+positive, the factor `power * log base` is zero, as there: the power is then `1` or `0` and
+`log 0 = -∞`, so the product would be an infinity or a NaN. A NaN exponent is neither, and keeps the
+product. The seed multiplies the factor in every case, so an infinite or NaN seed gives a NaN at
+a zero factor.
+
+If a checked step loses range, or the supplied power is zero at a nonzero base, `enclosedPowJVP?`
+encloses `base ^ exponent * (seed * log base)` from the original base, exponent and seed, so the
+result does not depend on a rounded power or factor out of range. In binary64 it is
+`2^1013 * 1023 * log 2` at the base `2^1023`, the exponent `1` and the seed `2^-10`, where
+`power * log base` overflows, and `2^-200 * log 2` at the base `2`, the exponent `-1200` and the
+seed `2^1000`, where the power rounds to zero. `QuotientArithmetic.merge` keeps the ordinary primal
+at `Dual α` where only the tangent arithmetic loses range. Unsupported carriers, nonpositive bases,
+nonfinite encodings and inconclusive bounds keep the ordinary result. Over the reals `log 0 = 0`,
+and the result is `seed * (power * log base)` at every base (`powerExponentBackward_real`). -/
+@[expose] def powerExponentBackward {α : Type} [Zero α] [Mul α] [LT α]
+    [DecidableRel (α := α) (· < ·)] [BEq α] [MathFunctions α] [ops : QuotientArithmetic α]
+    (isZero : α → Bool) (base exponent power seed : α) : α :=
+  if isZero base && (decide (0 < exponent) || isZero exponent) then seed * 0
+  else if !ops.supported then seed * (power * MathFunctions.log base)
+  else
+    let logarithm := MathFunctions.log base
+    let (_, logarithmFlags) := ops.addWithFlags logarithm 0
+    let (_, powerFlags) := ops.addWithFlags power 0
+    let (factor, factorFlags) := ops.mulWithFlags power logarithm
+    let (ordinary, productFlags) := ops.mulWithFlags seed factor
+    let flags := logarithmFlags ||| powerFlags ||| factorFlags ||| productFlags
+    if flags == 0 && !(power == 0 && !isZero base) then ordinary
+    else
+      match enclosedPowJVP? base exponent 0 seed with
+      | none => ordinary
+      | some recovered =>
+          -- A vanished power is a condition from the least depth at which the base is nonzero.
+          let vanished : Nat := if power == 0 && !isZero base then
+            1 <<< ((ops.encode base).bind CoefficientTree.nonzeroDepth?).getD 0 else 0
+          ops.merge (flags ||| vanished) ordinary
+            (if ordinary == 0 && recovered == 0 then ops.copyPrimal ordinary recovered
+            else recovered)
 
 /-- Joint tangent of `base ^ exponent` in both arguments,
 `power * (exponentDirection * log base + exponent * (baseDirection / base))`, from the `power`
 the forward pass computed and in its ordinary arithmetic order.
 
 If an intermediate loses range, the supplied power is zero at a nonzero base, or the two terms
-cancel after rounding, `enclosedPowerTangent?` rebuilds the whole positive-base expression from
-the original base, exponent and directions. The supplied `power` enters only the ordinary path.
-Unsupported domains, nonfinite encodings and inconclusive bounds keep the ordinary result.
+cancel after rounding, `enclosedPowJVP?` rebuilds the whole positive-base expression from
+the original base, exponent and directions, and `QuotientArithmetic.merge` keeps the ordinary
+primal at `Dual α` where only the tangent arithmetic loses range. The supplied `power` enters only
+the ordinary path. Unsupported domains, nonfinite encodings and inconclusive bounds keep the
+ordinary result.
 -/
-@[expose] def powerTangent {α : Type} [Zero α] [Add α] [Mul α] [Div α]
+@[expose] def powJVP {α : Type} [Zero α] [Add α] [Mul α] [Div α]
     [BEq α] [MathFunctions α] [ops : QuotientArithmetic α]
     (base exponent power baseDirection exponentDirection : α) : α :=
   if !ops.supported then
@@ -282,11 +309,12 @@ Unsupported domains, nonfinite encodings and inconclusive bounds keep the ordina
     let cancellation := sum == 0 && (left != 0 || right != 0)
     if flags == 0 && !(power == 0 && base != 0) && !cancellation then ordinary
     else
-      match enclosedPowerTangent? base exponent baseDirection exponentDirection with
+      match enclosedPowJVP? base exponent baseDirection exponentDirection with
       | none => ordinary
       | some recovered =>
-          if ordinary == 0 && recovered == 0 then ops.copyPrimal ordinary recovered
-          else recovered
+          ops.merge (flags ||| (power == 0 && base != 0 || cancellation).toNat) ordinary
+            (if ordinary == 0 && recovered == 0 then ops.copyPrimal ordinary recovered
+            else recovered)
 
 /-- Sigmoid or tanh slope at `x`, multiplied by the incoming gradient when one is given.
 
@@ -295,10 +323,13 @@ reciprocal cosh identities, which avoid cancellation near zero. When a checked s
 the slope is rebuilt over finite rational coefficients from the half exponential, so the local
 slope is not rounded to zero before the gradient is applied. If the half exponential itself loses
 range, the original input and seed go to the complete coefficient enclosure `enclosedSlope?`
-instead. Without a seed the result is the slope itself, with no extra multiplication. Exposed
-callers need this helper visible for specialization.
+instead. `QuotientArithmetic.merge` keeps the primal of the ordinary slope at `Dual α` where only
+the tangent arithmetic loses range or meets a condition that only nested carriers check. That
+primal is computed by the reciprocal cosh identities unless the input loses range, so it need not
+be the slope at `α`. Without a seed the result is the slope itself, with no extra multiplication.
+Exposed callers need this helper visible for specialization.
 -/
-@[expose] def applySlope {α : Type} [Zero α] [One α] [Add α] [Mul α] [Div α] [Neg α]
+@[expose] def sigmoidTanhSlope {α : Type} [Zero α] [One α] [Add α] [Mul α] [Div α] [Neg α]
     [LT α] [DecidableRel ((· > ·) : α → α → Prop)] [BEq α] [RatCast α] [MathFunctions α]
     [ops : QuotientArithmetic α] (x : α) (seed : Option α) (isTanh : Bool) : α :=
   let inputFlags := if ops.supported && ops.depth != 0 then
@@ -337,6 +368,9 @@ callers need this helper visible for specialization.
     if slopeFlags ||| productFlags ||| sourceFlags == 0 && !(slope == 0) &&
         !roundedUnit then ordinary
     else
+      -- Every nested carrier checks `roundedUnit`, so it is a condition from depth one.
+      let flags : Nat := slopeFlags ||| productFlags ||| sourceFlags ||| (slope == 0).toNat |||
+        roundedUnit.toNat <<< 1
       let half : α := Rat.cast (1 / 2 : Rat)
       let (argument, argumentFlags) := ops.mulWithFlags (if x > 0 then -x else x) half
       let q := MathFunctions.exp argument
@@ -348,26 +382,28 @@ callers need this helper visible for specialization.
         enclosedSlope? x seed isTanh else none
       match enclosed with
       | some repaired =>
-          if ordinary == 0 && repaired == 0 then ops.copyPrimal ordinary repaired else repaired
+          ops.merge flags ordinary
+            (if ordinary == 0 && repaired == 0 then ops.copyPrimal ordinary repaired else repaired)
       | none =>
           if q == 0 then ordinary else
             match ops.encode q, ops.encode (seed.getD 1), ops.encode (1 : α) with
             | some tail, some upstream, some one =>
-                let square := QuotientCoefficients.mul tail tail
-                let z := if isTanh then QuotientCoefficients.mul square square else square
-                let denominator := QuotientCoefficients.add one z
+                let square := CoefficientTree.mul tail tail
+                let z := if isTanh then CoefficientTree.mul square square else square
+                let denominator := CoefficientTree.add one z
                 if denominator.primal == 0 then ordinary
                 else
-                  let slope := QuotientCoefficients.div z
-                    (QuotientCoefficients.mul denominator denominator)
-                  let twice := QuotientCoefficients.add slope slope
-                  let slope := if isTanh then QuotientCoefficients.add twice twice else slope
-                  let coefficients := QuotientCoefficients.mul slope upstream
+                  let slope := CoefficientTree.div z
+                    (CoefficientTree.mul denominator denominator)
+                  let twice := CoefficientTree.add slope slope
+                  let slope := if isTanh then CoefficientTree.add twice twice else slope
+                  let coefficients := CoefficientTree.mul slope upstream
                   match ops.decode coefficients with
                   | some repaired =>
-                      if coefficients.primal == 0 && ordinary == 0 then
-                        ops.copyPrimal ordinary repaired
-                      else repaired
+                      ops.merge flags ordinary
+                        (if coefficients.primal == 0 && ordinary == 0 then
+                          ops.copyPrimal ordinary repaired
+                        else repaired)
                   | none => ordinary
             | _, _, _ => ordinary
 
@@ -382,7 +418,7 @@ input keeps the algebraic formula.
 @[expose] def sigmoidDeriv {α : Type} [Zero α] [One α] [Add α] [Mul α] [Div α] [Neg α]
     [LT α] [DecidableRel ((· > ·) : α → α → Prop)] [BEq α] [RatCast α] [MathFunctions α]
     [QuotientArithmetic α] (x : α) : α :=
-  applySlope x none false
+  sigmoidTanhSlope x none false
 
 /-- Tanh slope as the square of the reciprocal cosh `(z + z) / (1 + z * z)`, from the decaying
 exponential `z`, so no rounded square is subtracted from one.
@@ -394,7 +430,7 @@ formats whose range cannot hold an intermediate `2`.
 @[expose] def tanhDeriv {α : Type} [Zero α] [One α] [Add α] [Mul α] [Div α] [Neg α]
     [LT α] [DecidableRel ((· > ·) : α → α → Prop)] [BEq α] [RatCast α] [MathFunctions α]
     [QuotientArithmetic α] (x : α) : α :=
-  applySlope x none true
+  sigmoidTanhSlope x none true
 
 /-- Sigmoid derivative at `x` times the incoming gradient `seed`, without first losing the
 slope's small tail.
@@ -413,7 +449,7 @@ Unsupported carriers and nonfinite inputs use ordinary arithmetic.
 @[expose] def sigmoidBackward {α : Type} [Zero α] [One α] [Add α] [Mul α] [Div α] [Neg α]
     [LT α] [DecidableRel ((· > ·) : α → α → Prop)] [BEq α] [RatCast α] [MathFunctions α]
     [QuotientArithmetic α] (x seed : α) : α :=
-  applySlope x (some seed) false
+  sigmoidTanhSlope x (some seed) false
 
 /-- Tanh derivative at `x` times the incoming gradient `seed`, with intermediate range loss
 repaired.
@@ -428,7 +464,7 @@ arithmetic. Nested carriers share the reciprocal-cosh calculation and range chec
 @[expose] def tanhBackward {α : Type} [Zero α] [One α] [Add α] [Mul α] [Div α] [Neg α]
     [LT α] [DecidableRel ((· > ·) : α → α → Prop)] [BEq α] [RatCast α] [MathFunctions α]
     [QuotientArithmetic α] (x seed : α) : α :=
-  applySlope x (some seed) true
+  sigmoidTanhSlope x (some seed) true
 
 /-- `log (1 + x)` with the rounding of `1 + x` compensated: for the rounded sum `s` it computes
 `log s * (x / (s - 1))`, and `x` itself when the sum rounds to one.
@@ -449,7 +485,7 @@ which may be nonfinite.
   else
     match ops.encode x, ops.encode (1 : α) with
     | some input, some one =>
-        match enclosedLog? (QuotientCoefficients.add one input) with
+        match enclosedLog? (CoefficientTree.add one input) with
         | some recovered => recovered
         | none => ordinary ()
     | _, _ => ordinary ()
@@ -460,25 +496,16 @@ The ordinary quotient keeps its arithmetic order. If the sum or the quotient los
 whole quotient is replayed over finite rational coefficients, nested derivative coefficients
 included, and rounded once.
 -/
-@[expose] def log1pBackward {α : Type} [Zero α] [One α] [Add α] [Div α] [BEq α]
-    [ops : QuotientArithmetic α] (x seed : α) : α :=
+@[expose] def log1pBackward {α : Type} [One α] [Add α] [Div α] [ops : QuotientArithmetic α]
+    (x seed : α) : α :=
   if !ops.supported then seed / (1 + x)
   else
     let (denominator, sumFlags) := ops.addWithFlags 1 x
     let (ordinary, quotientFlags) := ops.divWithFlags seed denominator
     if sumFlags ||| quotientFlags == 0 then ordinary
     else
-      match ops.encode (1 : α), ops.encode x, ops.encode seed with
-      | some one, some input, some upstream =>
-          let denominator := QuotientCoefficients.add one input
-          if denominator.primal == 0 then ordinary
-          else
-            match ops.decode (QuotientCoefficients.div upstream denominator) with
-            | none => ordinary
-            | some recovered =>
-                if ordinary == 0 && recovered == 0 then ops.copyPrimal ordinary recovered
-                else recovered
-      | _, _, _ => ordinary
+      ops.recover (sumFlags ||| quotientFlags) ![1, x, seed] (fun x => x 2 / (x 0 + x 1))
+        ordinary
 
 /-- `exp x - 1` without losing small arguments to the subtraction. For `|x| < 1` it computes
 `(e - 1) * (x / log e)` with `e = exp x`, and `x` itself when `e` rounds to one.
@@ -496,6 +523,44 @@ scalar `exp` and `log`.
     else (e - 1) * (x / MathFunctions.log e)
   else e - 1
 
+/-- Whether `a * b / c` in two roundings divides `a` by `c` rather than `b`: where both `|c| > 1`
+and `|a| > |b|` hold or neither does, with the absolute value `abs`. Where `|c| > 1` the larger of
+`|a|` and `|b|` is divided, and elsewhere the smaller. In an IEEE format (`format.isIEEE`), where
+`a`, `b`, `c` and the exact `a b / c` are normal and at most the largest finite value, the quotient
+this selects is in range too (`TorchLean.Roundoff.isFinite_and_mixedError_mulDiv`). With another
+bias it can overflow: at exponent width `3`, fraction width `2` and bias `5`, `a = 1/4`, `b = 1/2`
+and `c = 1/16` are normal and so is `a b / c = 2`, but `a / c = 4` is past the largest finite
+value `3.5`, and the checked arithmetic of `Numeric.mulDiv` rounds the exact `a b / c` once
+instead. -/
+@[expose] def mulDivDividesFirst {α : Type} [One α] [LT α]
+    [DecidableRel ((· > ·) : α → α → Prop)] (abs : α → α) (a b c : α) : Bool :=
+  decide (abs c > 1) == decide (abs a > abs b)
+
+/-- The two factors whose product is `a * b / c` in two roundings: `(a / c, b)` where
+`mulDivDividesFirst abs a b c` holds and `(a, b / c)` elsewhere. -/
+@[expose] def mulDivFactors {α : Type} [One α] [Div α] [LT α]
+    [DecidableRel ((· > ·) : α → α → Prop)] (abs : α → α) (a b c : α) : α × α :=
+  if mulDivDividesFirst abs a b c then (a / c, b) else (a, b / c)
+
+/-- `a * b / c` in two roundings, the product of the factors of
+`mulDivFactors MathFunctions.abs a b c`, computed in checked arithmetic
+(`QuotientArithmetic.rational`). Where the quotient or the product is subnormal or not finite, or
+rounds a nonzero value to zero, the exact `a b / c` is rounded once instead. So at finite `a`, `b`
+and `c` with `c` nonzero the result is finite wherever the rounding of `a b / c` is finite: in
+binary64 it is the largest finite value `M` at `a = M` and `b = c = 3`, where `M / 3` rounds up
+and `M / 3 * 3` overflows. A carrier without checked arithmetic returns the product of the
+factors. The checked arithmetic allocates its flagged values and closures at every call, so at
+native `Float` a call costs about seven times the two roundings `a / c * b`, and a flagged call,
+which rounds the exact rational, about a hundred times. -/
+@[expose] def mulDiv {α : Type} [One α] [Mul α] [Div α] [LT α]
+    [DecidableRel ((· > ·) : α → α → Prop)] [MathFunctions α] [QuotientArithmetic α]
+    (a b c : α) : α :=
+  let divideFirst := mulDivDividesFirst MathFunctions.abs a b c
+  QuotientArithmetic.rational
+    (fun x => if divideFirst then x 0 / x 2 * x 1 else x 0 * (x 1 / x 2)) ![a, b, c] fun _ =>
+      let (x, y) := mulDivFactors MathFunctions.abs a b c
+      x * y
+
 end Numeric
 
 /-- Default normalization stabilizer `1e-5`, cast once from the exact rational `1 / 100000`.
@@ -512,7 +577,9 @@ end TorchLean
 
 namespace TorchLean
 
-/-- Native binary32 implementations of the scalar transcendental interface. -/
+open FloatLib.Floats in
+/-- Native binary32 implementations of the scalar transcendental interface. Its `pi` is FloatLib's
+π rounded once to binary32 (`Model.pi`), the configured formats' constant. -/
 instance instMathFunctionsFloat32 : MathFunctions Float32 where
   exp := Float32.exp
   tanh := Float32.tanh
@@ -520,7 +587,8 @@ instance instMathFunctionsFloat32 : MathFunctions Float32 where
   sqrt := Float32.sqrt
   abs := Float32.abs
   log := Float32.log
-  pi := (3.14159265358979323846 : Float).toFloat32
+  pi := ExecFloat.Binary.toFloat32
+    (ExecFloat.Binary.ofModel (Formats.BinaryInterchange.Model.pi .binary32) : Binary32)
   cos := Float32.cos
   sin := Float32.sin
   sinh := Float32.sinh

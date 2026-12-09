@@ -8,15 +8,16 @@ module
 
 public import TorchLean.NN.Tactic.OpDeriv
 public import TorchLean.NN.FDeriv.TensorCoordinates
+public import TorchLean.Tensor.Layers.StateSpace.Fold
 
 /-!
 # Derivative certificates of the scans
 
 We prove the `derivative` certificates of `Op.cumprod` and `Op.selectiveScan` at every input.
 Over the reals an entry of `Tensor.cumprod` is a finite product of entries of its fiber, so it has
-the derivative `cumprodCLM`, and swapping the double sum over each fiber gives the adjoint identity
-with `cumprodBackward` (`inner_cumprodJVP`). The rule `HasPullbackAt.cumprod` lets `op_deriv`
-prove the cumulative product certificate.
+the derivative `cumprodDerivCLM`, and swapping the double sum over each fiber gives the adjoint
+identity with `cumprodBackward` (`inner_cumprodJVP`). The rule `HasPullbackAt.cumprod` lets
+`op_deriv` prove the cumulative product certificate.
 
 Each fiber of `Tensor.selectiveScan` along `dim` is the recursion `StateSpace.stateAt`, whose
 derivative `StateSpace.stateDeriv` follows by induction on the steps (`hasFDerivAt_stateAt`).
@@ -32,9 +33,9 @@ open scoped RealInnerProductSpace
 
 namespace TorchLean
 
-namespace Tensor
-
 /-! ## Folds over prefixes -/
+
+namespace Fin
 
 /-- A product over `Fin (k + 1)` read through `Fin.castLE` is the product over the indices of
 `Fin n` at most `k`. -/
@@ -60,26 +61,31 @@ theorem prod_castLE_eq_prod_Iic {M : Type*} [CommMonoid M] {n : Nat} (k : Fin n)
   · intro i _
     rfl
 
+end Fin
+
+namespace Tensor
+
 /-- A left fold of sums over the prefix through `k` of `Fin n` is the sum over the indices at most
 `k`. -/
 private theorem foldl_add_prefix {n : Nat} (k : Fin n) (f : Fin n → ℝ) :
     ((List.finRange (k.val + 1)).map (Fin.castLE k.isLt)).foldl (fun acc i => acc + f i) 0 =
       ∑ i ∈ Finset.Iic k, f i := by
-  rw [List.foldl_map, ← sum_castLE_eq_sum_Iic, Fin.sum_univ_def, List.sum_eq_foldl,
+  rw [List.foldl_map, ← Fin.sum_castLE_eq_sum_Iic, Fin.sum_univ_def, List.sum_eq_foldl,
     List.foldl_map]
 
-/-- A left fold of products over the prefix through `k` of `Fin n` that skips the index `i` is the
-product over the indices at most `k` other than `i`. -/
-private theorem foldl_mul_prefix_erase {n : Nat} (k i : Fin n) (f : Fin n → ℝ) :
+/-- A left fold of products from `a` over the prefix through `k` of `Fin n` that skips the index
+`i` is `a` times the product over the indices at most `k` other than `i`. -/
+private theorem foldl_mul_prefix_erase {n : Nat} (k i : Fin n) (f : Fin n → ℝ) (a : ℝ) :
     ((List.finRange (k.val + 1)).map (Fin.castLE k.isLt)).foldl
-        (fun product j => if j = i then product else product * f j) 1 =
-      ∏ j ∈ (Finset.Iic k).erase i, f j := by
+        (fun product j => if j = i then product else product * f j) a =
+      a * ∏ j ∈ (Finset.Iic k).erase i, f j := by
   have hstep : (fun (product : ℝ) (j : Fin n) => if j = i then product else product * f j) =
       fun product j => product * if j = i then 1 else f j := by
     funext product j
     split_ifs <;> simp
-  rw [hstep, List.foldl_map, ← Finset.filter_ne', Finset.prod_filter, ← prod_castLE_eq_prod_Iic,
-    Fin.prod_univ_def, List.prod_eq_foldl, List.foldl_map]
+  rw [hstep, List.foldl_map, ← Finset.filter_ne', Finset.prod_filter,
+    ← Fin.prod_castLE_eq_prod_Iic, Fin.prod_univ_def, List.prod_eq_foldl,
+    ← List.foldl_assoc (op := fun x y : ℝ => x * y), mul_one, List.foldl_map]
   congr 1
   funext product j
   congr 1
@@ -102,9 +108,9 @@ variable {s : Shape}
 /-- Over the reals, an entry of `cumprod x dim` is the product of the entries of its fiber along
 `dim` with index at most its own. -/
 theorem cumprod_apply_eq_prod (x : Tensor ℝ s) (dim : Fin s.rank) (c : s.Coord) :
-    cumprod x dim c =
+    (cumprod x dim) c =
       ∏ i ∈ Finset.Iic (Shape.Coord.get c dim), x (Shape.Coord.update c dim i) := by
-  rw [cumprod_apply, foldl_ofFn, ← prod_castLE_eq_prod_Iic, Fin.prod_univ_def,
+  rw [cumprod_apply, foldl_ofFn, ← Fin.prod_castLE_eq_prod_Iic, Fin.prod_univ_def,
     List.prod_eq_foldl, List.foldl_map]
 
 /-- Over the reals, an entry of `cumprodJVP x dx dim` adds, over the indices `i` of its prefix
@@ -113,7 +119,7 @@ theorem cumprodJVP_apply_eq_sum (x dx : Tensor ℝ s) (dim : Fin s.rank) (c : s.
     cumprodJVP x dx dim c =
       ∑ i ∈ Finset.Iic (Shape.Coord.get c dim), dx (Shape.Coord.update c dim i) *
         ∏ j ∈ (Finset.Iic (Shape.Coord.get c dim)).erase i, x (Shape.Coord.update c dim j) := by
-  rw [cumprodJVP, Rep.get_ofFn]
+  rw [cumprodJVP, Tensor.get_ofCoordFn]
   simp only [foldl_mul_prefix_erase]
   rw [foldl_add_prefix]
 
@@ -126,23 +132,24 @@ theorem cumprodBackward_apply_eq_sum (x g : Tensor ℝ s) (dim : Fin s.rank) (c 
         ∏ i ∈ (Finset.Iic j).erase (Shape.Coord.get c dim), x (Shape.Coord.update c dim i) := by
   rw [cumprodBackward_apply]
   simp only [foldl_mul_prefix_erase]
-  rw [List.finRange_foldl_ite_add_eq_add_sum, zero_add, ← Finset.sum_filter,
+  rw [TorchLean.List.finRange_foldl_ite_add_eq_add_sum, zero_add, ← Finset.sum_filter,
     Finset.filter_le_eq_Ici]
 
 /-- The derivative of the real cumulative product along `dim` at `x`, as a continuous linear map:
 it sends a tangent `u` to `cumprodJVP x u dim`. -/
-noncomputable def cumprodCLM (x : Tensor ℝ s) (dim : Fin s.rank) : Tensor ℝ s →L[ℝ] Tensor ℝ s :=
+noncomputable def cumprodDerivCLM (x : Tensor ℝ s) (dim : Fin s.rank) :
+    Tensor ℝ s →L[ℝ] Tensor ℝ s :=
   LinearMap.toContinuousLinearMap
     { toFun := fun u => cumprodJVP x u dim
-      map_add' := fun u v => Rep.ext fun c => by
+      map_add' := fun u v => Tensor.ext fun c => by
         simp only [cumprodJVP_apply_eq_sum, Tensor.add_apply, add_mul, Finset.sum_add_distrib]
-      map_smul' := fun a u => Rep.ext fun c => by
-        simp only [cumprodJVP_apply_eq_sum, Rep.smul_apply, RingHom.id_apply, smul_eq_mul,
+      map_smul' := fun a u => Tensor.ext fun c => by
+        simp only [cumprodJVP_apply_eq_sum, Tensor.smul_apply, RingHom.id_apply, smul_eq_mul,
           Finset.mul_sum, mul_assoc] }
 
-/-- `cumprodCLM x dim` applied to `u` is `cumprodJVP x u dim`. -/
-@[simp] theorem cumprodCLM_apply (x u : Tensor ℝ s) (dim : Fin s.rank) :
-    cumprodCLM x dim u = cumprodJVP x u dim :=
+/-- `cumprodDerivCLM x dim` applied to `u` is `cumprodJVP x u dim`. -/
+@[simp] theorem cumprodDerivCLM_apply (x u : Tensor ℝ s) (dim : Fin s.rank) :
+    cumprodDerivCLM x dim u = cumprodJVP x u dim :=
   rfl
 
 /-- Over the reals, the adjoint of `cumprodJVP x · dim` is `cumprodBackward x · dim`. -/
@@ -161,34 +168,35 @@ theorem inner_cumprodJVP (x u δ : Tensor ℝ s) (dim : Fin s.rank) :
     Shape.Coord.get_update_self]
   split_ifs <;> ring
 
-/-- Over the reals, the cumulative product along `dim` has the derivative `cumprodCLM x dim` at
+/-- Over the reals, the cumulative product along `dim` has the derivative `cumprodDerivCLM x dim` at
 every `x`. -/
 theorem hasFDerivAt_cumprod (x : Tensor ℝ s) (dim : Fin s.rank) :
-    HasFDerivAt (fun y => cumprod y dim) (cumprodCLM x dim) x := by
-  have h : ∀ c : s.Coord, HasFDerivAt (fun y : Tensor ℝ s => cumprod y dim c)
-      ((coordinateCLM c).comp (cumprodCLM x dim)) x := fun c => by
+    HasFDerivAt (fun y => cumprod y dim) (cumprodDerivCLM x dim) x := by
+  have h : ∀ c : s.Coord, HasFDerivAt (fun y : Tensor ℝ s => (cumprod y dim) c)
+      ((coordinateCLM c).comp (cumprodDerivCLM x dim)) x := fun c => by
     have hp := HasFDerivAt.finsetProd
       (u := Finset.Iic (Shape.Coord.get c dim))
       (g := fun i (y : Tensor ℝ s) => y (Shape.Coord.update c dim i))
       (g' := fun i => coordinateCLM (Shape.Coord.update c dim i)) (x := x)
       fun i _ => (coordinateCLM (Shape.Coord.update c dim i)).hasFDerivAt
-    have hf : (fun y : Tensor ℝ s => cumprod y dim c) =
+    have hf : (fun y : Tensor ℝ s => (cumprod y dim) c) =
         fun y => ∏ i ∈ Finset.Iic (Shape.Coord.get c dim), y (Shape.Coord.update c dim i) :=
       funext fun y => cumprod_apply_eq_prod y dim c
     rw [hf]
     refine hp.congr_fderiv (ContinuousLinearMap.ext fun u => ?_)
-    simp only [_root_.sum_apply, _root_.smul_apply, coordinateCLM_apply, smul_eq_mul,
-      ContinuousLinearMap.comp_apply, cumprodCLM_apply, cumprodJVP_apply_eq_sum]
+    simp only [sum_apply, IsSMulApply.smul_apply, coordinateCLM_apply, smul_eq_mul,
+      ContinuousLinearMap.comp_apply, cumprodDerivCLM_apply, cumprodJVP_apply_eq_sum]
     exact Finset.sum_congr rfl fun i _ => mul_comm _ _
   exact (hasFDerivAt_of_coordinates (fun y : Tensor ℝ s => cumprod y dim) _ x h).congr_fderiv
-    (ContinuousLinearMap.ext fun u => Rep.ext fun c => by rw [assemble_apply]; rfl)
+    (ContinuousLinearMap.ext fun u => Tensor.ext fun c => by rw [assemble_apply]; rfl)
 
-/-- Over the reals, the cumulative product along `dim` has the derivative `cumprodCLM x dim` at
+/-- Over the reals, the cumulative product along `dim` has the derivative `cumprodDerivCLM x dim` at
 every `x` and the pullback `cumprodBackward x · dim`. -/
 theorem hasPullbackAt_cumprod (x : Tensor ℝ s) (dim : Fin s.rank) :
-    HasPullbackAt (fun y => cumprod y dim) (cumprodCLM x dim) (fun δ => cumprodBackward x δ dim)
+    HasPullbackAt (fun y => cumprod y dim) (cumprodDerivCLM x dim)
+        (fun δ => cumprodBackward x δ dim)
       x :=
-  ⟨hasFDerivAt_cumprod x dim, fun u δ => by rw [cumprodCLM_apply, inner_cumprodJVP]⟩
+  ⟨hasFDerivAt_cumprod x dim, fun u δ => by rw [cumprodDerivCLM_apply, inner_cumprodJVP]⟩
 
 end Tensor
 
@@ -200,7 +208,7 @@ variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E] {s : Shape
 /-- A cumulative product along `dim`, pulled back by `cumprodBackward` at the inner value. -/
 @[fun_prop]
 theorem cumprod (dim : Fin s.rank) (hf : HasPullbackAt f Df bf x) :
-    HasPullbackAt (fun y => Tensor.cumprod (f y) dim) ((Tensor.cumprodCLM (f x) dim).comp Df)
+    HasPullbackAt (fun y => Tensor.cumprod (f y) dim) ((Tensor.cumprodDerivCLM (f x) dim).comp Df)
       (fun δ => bf (Tensor.cumprodBackward (f x) δ dim)) x :=
   (Tensor.hasPullbackAt_cumprod (f x) dim).comp hf
 
@@ -219,7 +227,7 @@ theorem Op.cumprod_backward_eq_adjoint {s : Shape} (dim : Fin s.rank)
       (fderiv ℝ (fun x' =>
         (((Op.cumprod dim order).rule? (α := ℝ)
           |>.get (by cases order <;> rfl)).forward (x', ())).1) x).adjoint δ := by
-  simp only [Op.rule?_cumprod, Option.get_some, Tensor.scanIn_mul_real _ dim hcov]
+  simp only [Op.rule?_cumprod, Option.get_some, Tensor.cumprod_eq_leftFold_real _ dim hcov]
   op_deriv
 
 namespace StateSpace
@@ -228,41 +236,42 @@ variable {n : Nat}
 
 /-! ## The states and adjoint states of one fiber -/
 
-/-- The state of a diagonal affine scan of length `n` after its first `k` steps:
-`h (k + 1) = a k * h k + b k * x k` from `h 0 = initial`, unchanged past step `n`. -/
-noncomputable def stateAt (a b x : Fin n → ℝ) (initial : ℝ) : ℕ → ℝ
+section Generic
+
+variable {α : Type} [Context α]
+
+/-- The state of a diagonal affine scan of length `n` after its first `k` steps in any scalar
+context, `h (k + 1) = a k * h k + b k * x k` from `h 0 = initial`, unchanged past step `n`. -/
+def stateAt (a b x : Fin n → α) (initial : α) : ℕ → α
   | 0 => initial
   | k + 1 =>
     if h : k < n then a ⟨k, h⟩ * stateAt a b x initial k + b ⟨k, h⟩ * x ⟨k, h⟩
     else stateAt a b x initial k
 
-/-- The fold of `scanStates` over its first `k` steps holds the state after them and the states
-so far, newest first. -/
-private theorem foldl_take_finRange (a b x : Fin n → ℝ) (initial : ℝ) {k : ℕ} (hk : k ≤ n) :
-    ((List.finRange n).take k).foldl (fun (acc : ℝ × List ℝ) t =>
-        (a t * acc.1 + b t * x t, (a t * acc.1 + b t * x t) :: acc.2)) (initial, []) =
-      (stateAt a b x initial k,
-        ((List.range k).map fun i => stateAt a b x initial (i + 1)).reverse) := by
+/-- In any scalar context, the fold of the update `a i * h + b i * x i` over the first `k` steps
+from `initial` is the state after them. -/
+private theorem foldl_finRange_eq_stateAt (a b x : Fin n → α) (initial : α) {k : ℕ}
+    (hk : k ≤ n) :
+    (List.finRange k).foldl (fun state i =>
+        a (Fin.castLE hk i) * state + b (Fin.castLE hk i) * x (Fin.castLE hk i)) initial =
+      stateAt a b x initial k := by
   induction k with
-  | zero => simp [stateAt]
+  | zero => rfl
   | succ k ih =>
-    have hk' : k < n := hk
-    rw [List.take_add_one, List.foldl_append, ih hk'.le,
-      List.getElem?_eq_getElem (by simpa using hk')]
-    simp [stateAt, hk', List.range_succ]
+    rw [List.finRange_succ_last, List.foldl_append, List.foldl_map]
+    simp only [Fin.castLE_castSucc]
+    rw [ih (by omega), List.foldl_cons, List.foldl_nil, stateAt.eq_2, dite_eq_left (by omega)]
+    rfl
 
-/-- Over the reals, the entry of `scanStates a b x initial` at a step `t` is the state after the
-first `t + 1` steps. -/
-theorem scanStates_getD (a b x : Fin n → ℝ) (initial : ℝ) {t : ℕ} (ht : t < n) :
+/-- The entry of `scanStates a b x initial` at a step `t` is the state after the first `t + 1`
+steps. -/
+theorem scanStates_getD (a b x : Fin n → α) (initial : α) {t : ℕ} (ht : t < n) :
     (scanStates a b x initial).getD t 0 = stateAt a b x initial (t + 1) := by
-  have h := foldl_take_finRange a b x initial le_rfl
-  rw [List.take_of_length_le (by simp)] at h
-  rw [scanStates, h]
-  simp [List.getD_eq_getElem?_getD, List.getElem?_range ht]
+  rw [scanStates_getD_eq_foldl, dite_eq_left ht, foldl_finRange_eq_stateAt]
 
-/-- Over the reals, the state before a step `t` of `scanStates a b x initial`, read as `initial`
-before the first step, is the state after the first `t` steps. -/
-theorem scanStates_getD_pred (a b x : Fin n → ℝ) (initial : ℝ) (t : Fin n) :
+/-- The state before a step `t` of `scanStates a b x initial`, read as `initial` before the first
+step as `Tensor.selectiveScanBackward` reads it, is the state after the first `t` steps. -/
+theorem scanStates_getD_pred (a b x : Fin n → α) (initial : α) (t : Fin n) :
     (if t.val = 0 then initial else (scanStates a b x initial).getD (t.val - 1) 0) =
       stateAt a b x initial t.val := by
   split_ifs with h
@@ -270,72 +279,7 @@ theorem scanStates_getD_pred (a b x : Fin n → ℝ) (initial : ℝ) (t : Fin n)
     rfl
   · rw [scanStates_getD a b x initial (by omega), Nat.sub_add_cancel (Nat.pos_of_ne_zero h)]
 
-/-- One step of the adjoint scan of `scanAdjoints a g` at the step `t`. -/
-private noncomputable def adjointStep (a g : Fin n → ℝ) (t : Fin n)
-    (acc : Option (Fin n) × ℝ × List ℝ) : Option (Fin n) × ℝ × List ℝ :=
-  let adjoint := match acc.1 with
-    | none => g t
-    | some later => g t + acc.2.1 * a later
-  (some t, adjoint, adjoint :: acc.2.2)
-
-/-- The adjoint scan of `scanAdjoints a g` over the steps from `k` on. -/
-private noncomputable def adjointsFrom (a g : Fin n → ℝ) (k : ℕ) :
-    Option (Fin n) × ℝ × List ℝ :=
-  ((List.finRange n).drop k).foldr (adjointStep a g) (none, 0, [])
-
-/-- The adjoint states of `scanAdjoints a g` are those of the adjoint scan over every step. -/
-private theorem scanAdjoints_eq (a g : Fin n → ℝ) :
-    scanAdjoints a g = (adjointsFrom a g 0).2.2 := by
-  rw [scanAdjoints, List.foldl_reverse]
-  rfl
-
-/-- Before the last step, the adjoint scan from `k` is the adjoint step at `k` after the adjoint
-scan from `k + 1`. -/
-private theorem adjointsFrom_of_lt (a g : Fin n → ℝ) {k : ℕ} (hk : k < n) :
-    adjointsFrom a g k = adjointStep a g ⟨k, hk⟩ (adjointsFrom a g (k + 1)) := by
-  rw [adjointsFrom, List.drop_eq_getElem_cons (by simpa using hk), List.foldr_cons,
-    List.getElem_finRange]
-  rfl
-
-/-- The adjoint scan over the steps from `n` on is the empty accumulator. -/
-private theorem adjointsFrom_self (a g : Fin n → ℝ) : adjointsFrom a g n = (none, 0, []) := by
-  rw [adjointsFrom, List.drop_eq_nil_of_le (by simp)]
-  rfl
-
-/-- The adjoint scan from `k` records the step `k` when `k < n` and no step otherwise. -/
-private theorem adjointsFrom_fst (a g : Fin n → ℝ) {k : ℕ} (hk : k ≤ n) :
-    (adjointsFrom a g k).1 = if h : k < n then some ⟨k, h⟩ else none := by
-  rcases Nat.lt_or_eq_of_le hk with h | rfl
-  · rw [adjointsFrom_of_lt a g h, dite_eq_left h]
-    rfl
-  · rw [adjointsFrom_self, dite_eq_right (lt_irrefl _)]
-
-/-- The entry `t` of the adjoint states of the scan from `k` is the first adjoint state of the
-scan from `k + t`. -/
-private theorem getD_adjointsFrom (a g : Fin n → ℝ) (k t : ℕ) (h : k + t ≤ n) :
-    (adjointsFrom a g k).2.2.getD t 0 = (adjointsFrom a g (k + t)).2.2.getD 0 0 := by
-  induction t generalizing k with
-  | zero => rfl
-  | succ t ih =>
-    rw [adjointsFrom_of_lt a g (by omega : k < n), show k + (t + 1) = k + 1 + t by omega,
-      ← ih (k + 1) (by omega)]
-    simp only [adjointStep, List.getD_cons_succ]
-
-/-- The first of the adjoint states of the scan from `k` is its current adjoint state. -/
-private theorem getD_zero_adjointsFrom (a g : Fin n → ℝ) {k : ℕ} (hk : k ≤ n) :
-    (adjointsFrom a g k).2.2.getD 0 0 = (adjointsFrom a g k).2.1 := by
-  rcases Nat.lt_or_eq_of_le hk with h | rfl
-  · rw [adjointsFrom_of_lt a g h]
-    simp only [adjointStep, List.getD_cons_zero]
-  · rw [adjointsFrom_self]
-    rfl
-
-/-- The entry `t` of `scanAdjoints a g` is the current adjoint state of the adjoint scan from
-`t`. -/
-private theorem scanAdjoints_getD_eq (a g : Fin n → ℝ) {t : ℕ} (ht : t ≤ n) :
-    (scanAdjoints a g).getD t 0 = (adjointsFrom a g t).2.1 := by
-  rw [scanAdjoints_eq, getD_adjointsFrom a g 0 t (by omega), Nat.zero_add,
-    getD_zero_adjointsFrom a g ht]
+end Generic
 
 /-- Over the reals, before the last step the adjoint states satisfy
 `λ t = g t + λ (t + 1) * a (t + 1)`, reading `a` as zero past the last step. -/
@@ -343,11 +287,8 @@ theorem scanAdjoints_getD (a g : Fin n → ℝ) {t : ℕ} (ht : t < n) :
     (scanAdjoints a g).getD t 0 =
       g ⟨t, ht⟩ + (scanAdjoints a g).getD (t + 1) 0 *
         (if h : t + 1 < n then a ⟨t + 1, h⟩ else 0) := by
-  rw [scanAdjoints_getD_eq a g ht.le, scanAdjoints_getD_eq a g (by omega : t + 1 ≤ n),
-    adjointsFrom_of_lt a g ht]
-  simp only [adjointStep]
-  rw [adjointsFrom_fst a g (by omega : t + 1 ≤ n)]
-  split_ifs with h
+  rw [scanAdjoints_getD_succ a g ht]
+  split_ifs
   · rfl
   · rw [mul_zero, add_zero]
 
@@ -447,7 +388,7 @@ theorem stateDeriv_succ (aL bL xL : Fin n → P →L[ℝ] ℝ) (hL : P →L[ℝ]
       aL ⟨t, ht⟩ p * stateDeriv aL bL xL hL p t u +
         (stateAt (aL · p) (bL · p) (xL · p) (hL p) t * aL ⟨t, ht⟩ u +
           xL ⟨t, ht⟩ p * bL ⟨t, ht⟩ u + bL ⟨t, ht⟩ p * xL ⟨t, ht⟩ u) := by
-  simp only [stateDeriv, dite_eq_left ht, _root_.add_apply, _root_.smul_apply, smul_eq_mul]
+  simp only [stateDeriv, dite_eq_left ht, IsAddApply.add_apply, IsSMulApply.smul_apply, smul_eq_mul]
   ring
 
 /-- Over the reals, the derivatives along `u` of the states after each step against a cotangent
@@ -485,7 +426,7 @@ variable {s : Shape}
 continuous linear functional of the coefficient tensor. -/
 noncomputable def scanCoefficientCLM (dim : Fin s.rank) (shared : Bool)
     (t : Fin (s.axisSize dim.val)) (rest : Shape.Coord (s.eraseIdx dim.val)) :
-    Tensor ℝ (scanCoefficients s dim shared) →L[ℝ] ℝ :=
+    Tensor ℝ (scanCoefficientShape s dim shared) →L[ℝ] ℝ :=
   LinearMap.toContinuousLinearMap
     { toFun := fun a => scanCoefficient dim shared a t rest
       map_add' := fun a a' => by
@@ -494,32 +435,33 @@ noncomputable def scanCoefficientCLM (dim : Fin s.rank) (shared : Bool)
         · exact Tensor.add_apply a a' rest
       map_smul' := fun r a => by
         cases shared
-        · exact Rep.smul_apply r a ((Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, rest))
-        · exact Rep.smul_apply r a rest }
+        · exact Tensor.smul_apply r a ((Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, rest))
+        · exact Tensor.smul_apply r a rest }
 
 /-- `scanCoefficientCLM dim shared t rest` reads the coefficient at the step `t` and the indices
 `rest`. -/
 @[simp] theorem scanCoefficientCLM_apply (dim : Fin s.rank) (shared : Bool)
     (t : Fin (s.axisSize dim.val)) (rest : Shape.Coord (s.eraseIdx dim.val))
-    (a : Tensor ℝ (scanCoefficients s dim shared)) :
+    (a : Tensor ℝ (scanCoefficientShape s dim shared)) :
     scanCoefficientCLM dim shared t rest a = scanCoefficient dim shared a t rest :=
   rfl
 
 /-- Over the reals, a shared coefficient gradient is at the indices `rest` the sum of `f` over the
 steps. -/
-theorem scanCoefficientGrad_true_apply (dim : Fin s.rank)
+theorem scanCoefficientBackward_true_apply (dim : Fin s.rank)
     (f : Fin (s.axisSize dim.val) → Shape.Coord (s.eraseIdx dim.val) → ℝ)
     (rest : Shape.Coord (s.eraseIdx dim.val)) :
-    scanCoefficientGrad dim true f rest = ∑ t, f t rest := by
-  rw [scanCoefficientGrad, Rep.get_ofFn, List.finRange_foldl_add_eq_add_sum, zero_add]
+    scanCoefficientBackward dim true f rest = ∑ t, f t rest := by
+  rw [scanCoefficientBackward, Tensor.get_ofCoordFn, TorchLean.List.finRange_foldl_add_eq_add_sum,
+    zero_add]
 
 /-- A per-step coefficient gradient is `f` at each step and each choice of the other indices. -/
-theorem scanCoefficientGrad_false_apply {α : Type} [Storage α] [Context α] (dim : Fin s.rank)
+theorem scanCoefficientBackward_false_apply {α : Type} [Storage α] [Context α] (dim : Fin s.rank)
     (f : Fin (s.axisSize dim.val) → Shape.Coord (s.eraseIdx dim.val) → α)
     (t : Fin (s.axisSize dim.val)) (rest : Shape.Coord (s.eraseIdx dim.val)) :
-    scanCoefficientGrad dim false f
+    scanCoefficientBackward dim false f
         ((Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, rest)) = f t rest := by
-  simp only [scanCoefficientGrad, Rep.get_ofFn, Equiv.apply_symm_apply]
+  simp only [scanCoefficientBackward, Tensor.get_ofCoordFn, Equiv.apply_symm_apply]
 
 /-- The inner product of real tensors is the sum over the fibers along `dim` of the sums of the
 products along each fiber. -/
@@ -531,25 +473,25 @@ private theorem inner_eq_sum_axisEquiv (dim : Fin s.rank) (u v : Tensor ℝ s) :
 
 /-- Over the reals, the inner product of a coefficient tangent with the coefficient gradient of
 `f` is the sum over the steps and the other indices of the coefficient times `f`. -/
-theorem inner_scanCoefficientGrad (dim : Fin s.rank) (shared : Bool)
-    (da : Tensor ℝ (scanCoefficients s dim shared))
+theorem inner_scanCoefficientBackward (dim : Fin s.rank) (shared : Bool)
+    (da : Tensor ℝ (scanCoefficientShape s dim shared))
     (f : Fin (s.axisSize dim.val) → Shape.Coord (s.eraseIdx dim.val) → ℝ) :
-    ⟪da, scanCoefficientGrad dim shared f⟫ =
+    ⟪da, scanCoefficientBackward dim shared f⟫ =
       ∑ rest, ∑ t, scanCoefficient dim shared da t rest * f t rest := by
   cases shared
-  · refine (inner_eq_sum_axisEquiv dim da (scanCoefficientGrad dim false f)).trans
+  · refine (inner_eq_sum_axisEquiv dim da (scanCoefficientBackward dim false f)).trans
       (Finset.sum_congr rfl fun rest _ => Finset.sum_congr rfl fun t _ => ?_)
-    exact congrArg (HMul.hMul _) (scanCoefficientGrad_false_apply dim f t rest)
+    exact congrArg (HMul.hMul _) (scanCoefficientBackward_false_apply dim f t rest)
   · rw [inner_eq_sum]
     refine Finset.sum_congr rfl fun rest _ => ?_
-    rw [scanCoefficientGrad_true_apply, Finset.mul_sum]
+    rw [scanCoefficientBackward_true_apply, Finset.mul_sum]
     rfl
 
 /-- Over the reals, an entry of `selectiveScan` is the state of its fiber along `dim` after the
 steps up to its own. -/
 theorem selectiveScan_apply_eq_stateAt (dim : Fin s.rank) (sharedA sharedB : Bool)
-    (a : Tensor ℝ (scanCoefficients s dim sharedA))
-    (b : Tensor ℝ (scanCoefficients s dim sharedB)) (x : Tensor ℝ s)
+    (a : Tensor ℝ (scanCoefficientShape s dim sharedA))
+    (b : Tensor ℝ (scanCoefficientShape s dim sharedB)) (x : Tensor ℝ s)
     (initial : Tensor ℝ (s.eraseIdx dim.val)) (c : s.Coord) :
     selectiveScan dim sharedA sharedB a b x initial c =
       StateSpace.stateAt
@@ -559,20 +501,21 @@ theorem selectiveScan_apply_eq_stateAt (dim : Fin s.rank) (sharedA sharedB : Boo
           (t, (Shape.Coord.axisEquiv dim.val (shape := s) c).2)))
         (initial (Shape.Coord.axisEquiv dim.val (shape := s) c).2)
         ((Shape.Coord.axisEquiv dim.val (shape := s) c).1.val + 1) := by
-  rw [selectiveScan, Rep.get_ofFn]
+  rw [selectiveScan_get]
   exact StateSpace.scanStates_getD _ _ _ _ (Shape.Coord.axisEquiv dim.val (shape := s) c).1.isLt
 
 /-- The inputs of a real selective scan along `dim` on their nested L2 product: the two
 coefficients, the input and the initial state. -/
-abbrev ScanInputs (s : Shape) (dim : Fin s.rank) (sharedA sharedB : Bool) : Type :=
-  WithLp 2 (Tensor ℝ (scanCoefficients s dim sharedA) ×
-    WithLp 2 (Tensor ℝ (scanCoefficients s dim sharedB) ×
+abbrev SelectiveScanInputs (s : Shape) (dim : Fin s.rank) (sharedA sharedB : Bool) : Type :=
+  WithLp 2 (Tensor ℝ (scanCoefficientShape s dim sharedA) ×
+    WithLp 2 (Tensor ℝ (scanCoefficientShape s dim sharedB) ×
       WithLp 2 (Tensor ℝ s × Tensor ℝ (s.eraseIdx dim.val))))
 
 /-- The derivative at `p` of the real selective scan along `dim` as a map of its inputs: its
 entry at `c` is the derivative `StateSpace.stateDeriv` of the state of the fiber of `c`. -/
-noncomputable def selectiveScanCLM (dim : Fin s.rank) (sharedA sharedB : Bool)
-    (p : ScanInputs s dim sharedA sharedB) : ScanInputs s dim sharedA sharedB →L[ℝ] Tensor ℝ s :=
+noncomputable def selectiveScanDerivCLM (dim : Fin s.rank) (sharedA sharedB : Bool)
+    (p : SelectiveScanInputs s dim sharedA sharedB) :
+    SelectiveScanInputs s dim sharedA sharedB →L[ℝ] Tensor ℝ s :=
   assemble fun c =>
     StateSpace.stateDeriv
       (fun t => (scanCoefficientCLM dim sharedA t
@@ -588,15 +531,15 @@ noncomputable def selectiveScanCLM (dim : Fin s.rank) (sharedA sharedB : Bool)
       p ((Shape.Coord.axisEquiv dim.val (shape := s) c).1.val + 1)
 
 /-- Over the reals, the selective scan along `dim` as a map of its four inputs on their nested L2
-product has the derivative `selectiveScanCLM` and the pullback given by the four gradients of
+product has the derivative `selectiveScanDerivCLM` and the pullback given by the four gradients of
 `selectiveScanBackward` at every input. -/
 theorem hasPullbackAt_selectiveScan (dim : Fin s.rank) (sharedA sharedB : Bool)
-    (a : Tensor ℝ (scanCoefficients s dim sharedA))
-    (b : Tensor ℝ (scanCoefficients s dim sharedB)) (x : Tensor ℝ s)
+    (a : Tensor ℝ (scanCoefficientShape s dim sharedA))
+    (b : Tensor ℝ (scanCoefficientShape s dim sharedB)) (x : Tensor ℝ s)
     (initial : Tensor ℝ (s.eraseIdx dim.val)) :
-    HasPullbackAt (fun p : ScanInputs s dim sharedA sharedB =>
+    HasPullbackAt (fun p : SelectiveScanInputs s dim sharedA sharedB =>
         selectiveScan dim sharedA sharedB p.fst p.snd.fst p.snd.snd.fst p.snd.snd.snd)
-      (selectiveScanCLM dim sharedA sharedB
+      (selectiveScanDerivCLM dim sharedA sharedB
         (WithLp.toLp 2 (a, WithLp.toLp 2 (b, WithLp.toLp 2 (x, initial)))))
       (fun δ => WithLp.toLp 2 ((selectiveScanBackward dim sharedA sharedB a b x initial δ).1,
         WithLp.toLp 2 ((selectiveScanBackward dim sharedA sharedB a b x initial δ).2.1,
@@ -607,11 +550,11 @@ theorem hasPullbackAt_selectiveScan (dim : Fin s.rank) (sharedA sharedB : Bool)
   · refine (StateSpace.hasFDerivAt_stateAt _ _ _ _ _ _).congr_of_eventuallyEq
       (Filter.Eventually.of_forall fun q => ?_)
     exact selectiveScan_apply_eq_stateAt dim sharedA sharedB _ _ _ _ c
-  · simp only [selectiveScanCLM, selectiveScanBackward, WithLp.prod_inner_apply]
-    rw [inner_eq_sum_axisEquiv dim, inner_eq_sum_axisEquiv dim, inner_scanCoefficientGrad,
-      inner_scanCoefficientGrad, inner_eq_sum]
-    simp only [assemble_apply, Rep.get_ofFn, Equiv.apply_symm_apply,
-      StateSpace.scanStates_getD_pred, ← Finset.sum_add_distrib]
+  · simp only [selectiveScanDerivCLM, selectiveScanBackward, WithLp.prod_inner_apply]
+    rw [inner_eq_sum_axisEquiv dim, inner_eq_sum_axisEquiv dim, inner_scanCoefficientBackward,
+      inner_scanCoefficientBackward, inner_eq_sum]
+    simp only [assemble_apply, Tensor.get_ofCoordFn, Equiv.apply_symm_apply, scanFibers_get,
+      StateSpace.getD_toArray, StateSpace.scanStates_getD_pred, ← Finset.sum_add_distrib]
     refine Finset.sum_congr rfl fun rest _ => ?_
     exact StateSpace.sum_stateDeriv_mul_eq _ _ _ _ _ u _
 
@@ -625,20 +568,20 @@ variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E] {s : Shape
 state, pulled back by the four gradients of `selectiveScanBackward` at their values. -/
 @[fun_prop]
 theorem selectiveScan (dim : Fin s.rank) (sharedA sharedB : Bool)
-    {fa : E → Tensor ℝ (Tensor.scanCoefficients s dim sharedA)}
-    {fb : E → Tensor ℝ (Tensor.scanCoefficients s dim sharedB)} {fx : E → Tensor ℝ s}
+    {fa : E → Tensor ℝ (Tensor.scanCoefficientShape s dim sharedA)}
+    {fb : E → Tensor ℝ (Tensor.scanCoefficientShape s dim sharedB)} {fx : E → Tensor ℝ s}
     {fi : E → Tensor ℝ (s.eraseIdx dim.val)}
-    {Da : E →L[ℝ] Tensor ℝ (Tensor.scanCoefficients s dim sharedA)}
-    {Db : E →L[ℝ] Tensor ℝ (Tensor.scanCoefficients s dim sharedB)} {Dx : E →L[ℝ] Tensor ℝ s}
+    {Da : E →L[ℝ] Tensor ℝ (Tensor.scanCoefficientShape s dim sharedA)}
+    {Db : E →L[ℝ] Tensor ℝ (Tensor.scanCoefficientShape s dim sharedB)} {Dx : E →L[ℝ] Tensor ℝ s}
     {Di : E →L[ℝ] Tensor ℝ (s.eraseIdx dim.val)}
-    {ba : Tensor ℝ (Tensor.scanCoefficients s dim sharedA) → E}
-    {bb : Tensor ℝ (Tensor.scanCoefficients s dim sharedB) → E} {bx : Tensor ℝ s → E}
+    {ba : Tensor ℝ (Tensor.scanCoefficientShape s dim sharedA) → E}
+    {bb : Tensor ℝ (Tensor.scanCoefficientShape s dim sharedB) → E} {bx : Tensor ℝ s → E}
     {bi : Tensor ℝ (s.eraseIdx dim.val) → E}
     (ha : HasPullbackAt fa Da ba x) (hb : HasPullbackAt fb Db bb x)
     (hx : HasPullbackAt fx Dx bx x) (hi : HasPullbackAt fi Di bi x) :
     HasPullbackAt
       (fun y => Tensor.selectiveScan dim sharedA sharedB (fa y) (fb y) (fx y) (fi y))
-      ((Tensor.selectiveScanCLM dim sharedA sharedB
+      ((Tensor.selectiveScanDerivCLM dim sharedA sharedB
           (WithLp.toLp 2 (fa x, WithLp.toLp 2 (fb x, WithLp.toLp 2 (fx x, fi x))))).comp
         ((WithLp.prodContinuousLinearEquiv 2 ℝ _ _).symm.toContinuousLinearMap.comp
           (Da.prod ((WithLp.prodContinuousLinearEquiv 2 ℝ _ _).symm.toContinuousLinearMap.comp
@@ -666,11 +609,11 @@ its input and its initial state on their nested L2 product at every input, and i
 the adjoint of that derivative. -/
 @[op_cert TorchLean.Op.selectiveScan derivative 0 1 2 3]
 theorem Op.selectiveScan_prod_backward_eq_adjoint {s : Shape} (dim : Fin s.rank)
-    (sharedA sharedB : Bool) (a : Tensor ℝ (Tensor.scanCoefficients s dim sharedA))
-    (b : Tensor ℝ (Tensor.scanCoefficients s dim sharedB)) (x : Tensor ℝ s)
+    (sharedA sharedB : Bool) (a : Tensor ℝ (Tensor.scanCoefficientShape s dim sharedA))
+    (b : Tensor ℝ (Tensor.scanCoefficientShape s dim sharedB)) (x : Tensor ℝ s)
     (initial : Tensor ℝ (s.eraseIdx dim.val)) (δ : Tensor ℝ s) :
-    DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ (Tensor.scanCoefficients s dim sharedA) ×
-          WithLp 2 (Tensor ℝ (Tensor.scanCoefficients s dim sharedB) ×
+    DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ (Tensor.scanCoefficientShape s dim sharedA) ×
+          WithLp 2 (Tensor ℝ (Tensor.scanCoefficientShape s dim sharedB) ×
             WithLp 2 (Tensor ℝ s × Tensor ℝ (s.eraseIdx dim.val)))) =>
         (((Op.selectiveScan dim sharedA sharedB).rule? (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd.fst, p.snd.snd.fst, p.snd.snd.snd, ())).1)
@@ -686,8 +629,8 @@ theorem Op.selectiveScan_prod_backward_eq_adjoint {s : Shape} (dim : Fin s.rank)
               (a, b, x, initial, ()) (δ, ())).2.2.1,
             (((Op.selectiveScan dim sharedA sharedB).rule? (α := ℝ) |>.get rfl).backward
               (a, b, x, initial, ()) (δ, ())).2.2.2.1))) =
-      (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ (Tensor.scanCoefficients s dim sharedA) ×
-          WithLp 2 (Tensor ℝ (Tensor.scanCoefficients s dim sharedB) ×
+      (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ (Tensor.scanCoefficientShape s dim sharedA) ×
+          WithLp 2 (Tensor ℝ (Tensor.scanCoefficientShape s dim sharedB) ×
             WithLp 2 (Tensor ℝ s × Tensor ℝ (s.eraseIdx dim.val)))) =>
         (((Op.selectiveScan dim sharedA sharedB).rule? (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd.fst, p.snd.snd.fst, p.snd.snd.snd, ())).1)

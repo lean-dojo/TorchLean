@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Checkpoint.State
+public import TorchLean.NN.Checkpoint.Blocks
 public import TorchLean.NN.Builder.Layer
 
 /-!
@@ -21,9 +22,11 @@ Trainers, sessions and runtime modules all go through this checked API.
 
 ## Scalar encodings
 
-`Checkpoint.Encoding α` fixes the format tag and the stored word of each scalar. The instances keep
-the exact bits of `Float`, `Float32` and configured binary formats of every supported width, and
-the complex instance stores both coordinates in their component encoding. Loading checks the
+`Checkpoint.Encoding α` fixes the format tag and the stored word of each scalar. The instances
+store the exact bits of `Float`, `Float32` and configured binary formats of every supported width,
+and every stored value decodes to itself (`Checkpoint.Encoding.decode_encode_scalar`); a native
+NaN word that Lean would canonicalize on reading is rejected. The complex instance stores both
+coordinates in their component encoding. Loading checks the
 format tag as well as the state layout, so a checkpoint is never cast silently to another scalar
 format.
 
@@ -44,39 +47,68 @@ namespace Checkpoint
 namespace Optimizer
 
 /--
-Save the optimizer state that the module's runtime backend keeps on its side. Only eager CUDA
-Adam and AdamW have such state: their moment buffers live on the device. The file also records
-the eager session's random counter, so dropout continues with the next mask after a restore.
+Save what the module's runtime backend keeps on its side (`ScalarTrainer.checkpointBlocks`) to
+`path`: the optimizer state the eager CUDA trainer holds on the device, for Adam, AdamW, Muon and
+SOAP alike, the random counter, so dropout continues with the next mask after a restore, and the
+update path. The file is the blocks' encoding (`Checkpoint.Blocks.encode`), the format of run
+checkpoints.
 
-When the trainer has no backend-owned optimizer state, the call fails instead of writing a resume
-checkpoint without the moments.
+A CPU trainer has no backend-owned optimizer state, and the call fails instead of writing a
+resume checkpoint without the optimizer's state, which the caller then holds. On CUDA the state
+of an optimizer that updates on the host is the caller's too and is not in the file; a run
+checkpoint (`Trainer.Session.saveRun`) holds it.
 -/
 def save
-    {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β] [Context α]
+    {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β]
     {stateShapes inputShapes dataInputShapes : List Shape}
-    (objective : TorchLean.Module.Objective α β stateShapes inputShapes
+    (objective : TorchLean.nn.ObjectiveModule α β stateShapes inputShapes
       dataInputShapes)
     (path : System.FilePath) : IO Unit := do
-  let runtimeObjective := Module.Objective.runtime objective
-  match runtimeObjective.trainer.optimizerStateCheckpoint? with
-  | some checkpoint => checkpoint.save path
+  match objective.optimizerStateReader? with
+  | some _ =>
+      let bytes := Checkpoint.Blocks.encode (← objective.checkpointBlocks)
+      Checkpoint.writeAtomically path fun handle => handle.write bytes
   | none =>
       throw <| IO.userError
         "Checkpoint: selected trainer does not expose backend-owned optimizer state"
 
 /--
-Restore the optimizer state and random counter written by `save`. A file without the counter loads
-its moments with a warning, and a stochastic run cannot resume exactly from it.
+Restore the optimizer state, random counter and update path written by `save`. A file that does
+not decode, belongs to another parameter layout or dtype, or to another Adam configuration than
+the trainer's history has, and a state that fails a check of `Session.OptimizerState.install`,
+are rejected, leaving the backend's state unchanged. The settings of Muon and SOAP are not in the
+file and are not compared.
 -/
 def load
-    {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β] [Context α]
+    {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β]
     {stateShapes inputShapes dataInputShapes : List Shape}
-    (objective : TorchLean.Module.Objective α β stateShapes inputShapes
+    (objective : TorchLean.nn.ObjectiveModule α β stateShapes inputShapes
       dataInputShapes)
     (path : System.FilePath) : IO Unit := do
-  let runtimeObjective := Module.Objective.runtime objective
-  match runtimeObjective.trainer.optimizerStateCheckpoint? with
-  | some checkpoint => checkpoint.load path
+  match objective.optimizerStateReader? with
+  | some _ =>
+      let some found := Checkpoint.Blocks.decode (← IO.FS.readBinFile path)
+        | throw <| IO.userError s!"Checkpoint: {path} holds no optimizer state"
+      objective.installRunBlocks found
+  | none =>
+      throw <| IO.userError
+        "Checkpoint: selected trainer does not expose backend-owned optimizer state"
+
+/-- Hand `visit` the backend-owned optimizer state as binary64 values, one tensor at a time
+(`ScalarTrainer.OptimizerStateReader.forValues?`): by parameter, the moments, statistics and bases a
+GPU holds, then one array of their step counts (exact up to $2^{53}$) and bias-correction powers.
+Nothing changes. Fails, as `save` does, when the trainer exposes no backend-owned state, and when
+its backend does not list it. -/
+def forValues
+    {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β]
+    {stateShapes inputShapes dataInputShapes : List Shape}
+    (objective : TorchLean.nn.ObjectiveModule α β stateShapes inputShapes
+      dataInputShapes)
+    (visit : FloatArray → IO Unit) : IO Unit := do
+  match objective.optimizerStateReader? with
+  | some { forValues? := some forValues, .. } => forValues visit
+  | some _ =>
+      throw <| IO.userError "Checkpoint: selected trainer does not list its optimizer state"
   | none =>
       throw <| IO.userError
         "Checkpoint: selected trainer does not expose backend-owned optimizer state"

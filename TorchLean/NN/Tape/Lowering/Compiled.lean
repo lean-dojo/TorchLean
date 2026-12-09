@@ -27,7 +27,7 @@ runtime modules do not import.
   gradients of `GraphData.backpropAllCtx`.
 - `TorchLean.TypedGraph.Compiled.backwardDenseFrom_eq_tape`: the dense pass agrees with
   `Tape.backwardDenseFrom` on the lowered tape.
-- `TorchLean.TypedGraph.WithData.vjpChecked_eq_of_lowerChecked`: a successful domain
+- `TorchLean.TypedGraph.vjpChecked_eq_of_ofGraphChecked`: a successful domain
   check returns the output and VJP of pure evaluation.
 -/
 
@@ -46,7 +46,7 @@ theorem ofGraph_toTape {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ
   | nil => rfl
   | snoc previous node ih =>
       simp only [ofGraph, toTape, GraphData.toTape, ih, ofGraph_context_eq,
-        NodeData.prepare_value_ofPack, TypedGraph.lowerPreparedNode_ofPack,
+        NodeData.prepare_value_ofPack, Tape.PreparedNode.toNode_prepare_ofPack,
         GraphData.toTape_ctx_eq_eval]
 
 end TorchLean.Tape.SavedGraph
@@ -59,32 +59,32 @@ open TorchLean (Idx)
 /-- Successful compilation has the original complete forward context. -/
 theorem compileChecked_context {α Δ : Type} [Storage α] {Γ ss : List Shape}
     (graph : Tape.GraphData α Δ Γ ss)
-    (inputs : TensorPack α Γ) (data : Δ) (compiled : Compiled α Γ ss)
+    (inputs : TensorPack α Γ) (data : Δ) (compiled : Execution α Γ ss)
     (checked : compileChecked graph inputs data = .ok compiled) :
     compiled.context.toPack = graph.eval inputs data := by
-  cases outcome : SavedGraph.lowerChecked graph inputs data with
+  cases outcome : SavedGraph.ofGraphChecked graph inputs data with
   | error message => simp [compileChecked, outcome, Except.map] at checked
   | ok result =>
       simp only [compileChecked, outcome, Except.map, Except.ok.injEq] at checked
       subst compiled
-      rw [SavedGraph.lowerChecked_eq _ _ _ _ outcome, SavedGraph.ofGraph_context_eq,
+      rw [SavedGraph.ofGraphChecked_eq _ _ _ _ outcome, SavedGraph.ofGraph_context_eq,
         TensorContext.toPack_ofPack]
 
 /-- Compiled reverse execution agrees with full graph backpropagation for every seed pack. -/
-theorem Compiled.backwardDenseFrom_eq {α Δ : Type} [Storage α] [Add α]
+theorem Execution.backwardDenseFrom_eq {α Δ : Type} [Storage α] [Add α]
     {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
-    (inputs : TensorPack α Γ) (data : Δ) (compiled : Compiled α Γ ss)
+    (inputs : TensorPack α Γ) (data : Δ) (compiled : Execution α Γ ss)
     (checked : compileChecked graph inputs data = .ok compiled)
     (seed : TensorPack α (Γ ++ ss)) :
     compiled.backwardDenseFrom seed =
       (graph.backpropAllCtx inputs data seed).erase := by
-  cases outcome : SavedGraph.lowerChecked graph inputs data with
+  cases outcome : SavedGraph.ofGraphChecked graph inputs data with
   | error message => simp [compileChecked, outcome, Except.map] at checked
   | ok result =>
       simp only [compileChecked, outcome, Except.map, Except.ok.injEq] at checked
       subst compiled
-      simp only [Compiled.backwardDenseFrom, SavedGraph.lowerChecked_eq _ _ _ _ outcome]
-      have same := SavedGraph.ofGraph_backpropStored graph inputs data seed
+      simp only [Execution.backwardDenseFrom, SavedGraph.ofGraphChecked_eq _ _ _ _ outcome]
+      have same := SavedGraph.ofGraph_backprop graph inputs data seed
       have arrays := congrArg TensorPack.erase same
       have materialized (ctx : TensorContext α (Γ ++ ss)) :
           ctx.toPack.erase = ctx.values :=
@@ -92,11 +92,11 @@ theorem Compiled.backwardDenseFrom_eq {α Δ : Type} [Storage α] [Add α]
       rw [materialized] at arrays
       exact arrays
 
-/-- `Compiled.backwardDenseFrom` agrees with `Tape.backwardDenseFrom` on the lowered tape. -/
-theorem Compiled.backwardDenseFrom_eq_tape
+/-- `Execution.backwardDenseFrom` agrees with `Tape.backwardDenseFrom` on the lowered tape. -/
+theorem Execution.backwardDenseFrom_eq_tape
     {α Δ : Type} [Storage α] [Add α] {Γ ss : List Shape}
     (graph : Tape.GraphData α Δ Γ ss)
-    (inputs : TensorPack α Γ) (data : Δ) (compiled : Compiled α Γ ss)
+    (inputs : TensorPack α Γ) (data : Δ) (compiled : Execution α Γ ss)
     (checked : compileChecked graph inputs data = .ok compiled)
     (seed : TensorPack α (Γ ++ ss)) :
     .ok (compiled.backwardDenseFrom seed) =
@@ -108,7 +108,7 @@ theorem Compiled.backwardDenseFrom_eq_tape
 end TorchLean.TypedGraph
 
 namespace TorchLean
-namespace TypedGraph.WithData
+namespace TypedGraph
 
 open TorchLean.Tensor
 open Tape
@@ -117,19 +117,19 @@ open TensorPack (getIdx)
 
 /-- A successful domain check returns the same output and dependency-aware VJP as pure
 evaluation. This does not identify single-output traversal with the all-seeds dense reference. -/
-theorem vjpChecked_eq_of_lowerChecked {α Δ : Type} [Storage α] [Add α] [Zero α]
-    {Γ : List Shape} {τ : Shape} (graph : WithData α Δ Γ τ)
+theorem vjpChecked_eq_of_ofGraphChecked {α Δ : Type} [Storage α] [Add α] [Zero α]
+    {Γ : List Shape} {τ : Shape} (graph : TypedGraph α Γ τ Δ)
     (inputs : TensorPack α Γ) (data : Δ) (seed : Tensor α τ)
     (execution : SavedGraph α Γ graph.nodeShapes × TensorContext α (Γ ++ graph.nodeShapes))
-    (checked : SavedGraph.lowerChecked graph.data inputs data = .ok execution) :
+    (checked : SavedGraph.ofGraphChecked graph.nodes inputs data = .ok execution) :
     graph.vjpChecked inputs data seed = .ok (graph.vjp inputs data seed,
       graph.forward inputs data) := by
-  have same := SavedGraph.lowerChecked_eq graph.data inputs data execution checked
+  have same := SavedGraph.ofGraphChecked_eq graph.nodes inputs data execution checked
   simp only [vjpChecked, TypedGraph.compileChecked, checked,
     Except.map, Bind.bind, Except.bind, Pure.pure, Except.pure]
   rw [same]
   simp only [vjp, forward, SavedGraph.ofGraph_context_eq, TensorContext.lookup_ofPack,
     TensorLookup.ofPack]
 
-end TypedGraph.WithData
+end TypedGraph
 end TorchLean

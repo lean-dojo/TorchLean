@@ -31,15 +31,15 @@ open CROWN
 
 /-- Rationals have no NaN, so the IEEE maximum `Context.maximum` is `max`. -/
 theorem maximum_eq_max (a b : ℚ) : Context.maximum a b = max a b :=
-  Context.maximum_eq_max (fun _ => by simp [Context.isNaN]) (fun _ _ _ => rfl)
+  Context.maximum_eq_max (fun _ => by simp [Algebraic.isNaN]) (fun _ _ _ => rfl)
     (fun _ _ => Iff.rfl) a b
 
 /-- Rationals have no NaN, so the IEEE minimum `Context.minimum` is `min`. -/
 theorem minimum_eq_min (a b : ℚ) : Context.minimum a b = min a b :=
-  Context.minimum_eq_min (fun _ => by simp [Context.isNaN]) (fun _ _ _ => rfl)
+  Context.minimum_eq_min (fun _ => by simp [Algebraic.isNaN]) (fun _ _ _ => rfl)
     (fun _ _ => Iff.rfl) a b
 
-/-- Rational certificate arithmetic is exact, including affine reassociation. -/
+/-- Rational certificate arithmetic is exact, `BoundOps.exact ℚ`. -/
 scoped instance instBoundOpsRat : BoundOps ℚ := .exact ℚ
 
 /-- The rational arithmetic dictionary satisfies the real enclosure laws. -/
@@ -79,63 +79,61 @@ noncomputable def realTensor {s : Shape} (t : Tensor ℚ s) : Tensor ℝ s :=
 
 /-- Each entry of `realTensor t` is the cast of the entry of `t`. -/
 @[simp] theorem realTensor_getScalar {n : Nat} (t : Tensor ℚ [n]) (i : Fin n) :
-    (realTensor t).getScalar i = (t.getScalar i : ℝ) := by
-  simp [realTensor]
+    (realTensor t).getScalar i = (t.getScalar i : ℝ) :=
+  Tensor.getScalar_map _ t i
 
 /-- Each entry of the matrix `realTensor t` is the cast of the entry of `t`. -/
 @[simp] theorem realTensor_get2 {m n : Nat} (t : Tensor ℚ [m, n]) (i : Fin m) (j : Fin n) :
-    get2 (realTensor t) i j = ((get2 t i j : ℚ) : ℝ) := by
-  simp [get2_eq_getScalar_unstack]
+    get2 (realTensor t) i j = ((get2 t i j : ℚ) : ℝ) :=
+  Tensor.get2_map _ t i j
 
 /-- `realTensor` of a constant tensor is the constant tensor of the cast. -/
 @[simp] theorem realTensor_full {s : Shape} (q : ℚ) :
     realTensor (Tensor.full s q) = Tensor.full s (q : ℝ) := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro i
   simp [realTensor]
 
 /-- `realTensor` commutes with addition. -/
 @[simp] theorem realTensor_add {s : Shape} (a b : Tensor ℚ s) :
     realTensor (a + b) = realTensor a + realTensor b := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro i
   simp [realTensor, Tensor.add_def]
 
 /-- `realTensor` commutes with the matrix-vector contraction. -/
-@[simp] theorem realTensor_contract_matVec {m n : Nat} (a : Tensor ℚ [m, n]) (b : Tensor ℚ [n]) :
-    realTensor (Tensor.contract a b _ _ [m] .matVec) =
-        Tensor.contract (realTensor a) (realTensor b) _ _ [m] .matVec := by
+@[simp] theorem realTensor_contract_matvec {m n : Nat} (a : Tensor ℚ [m, n]) (b : Tensor ℚ [n]) :
+    realTensor (Tensor.contract a b _ _ [m] .matvec) =
+        Tensor.contract (realTensor a) (realTensor b) _ _ [m] .matvec := by
   apply Tensor.ext_vector
   intro i
-  simp [Tensor.getScalar_contract_matVec_eq_sum]
+  simp [Tensor.getScalar_contract_matvec_eq_sum]
 
 /-- `realTensor` commutes with `Tensor.matmul`. -/
 @[simp] theorem realTensor_matmul {m n p : Nat} (a : Tensor ℚ [m, n]) (b : Tensor ℚ [n, p]) :
     realTensor (Tensor.matmul a b) = Tensor.matmul (realTensor a) (realTensor b) := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro i
   simp only [realTensor, Tensor.map_apply,
-    Tensor.matmul_eq_ofFn, Tensor.Rep.get_ofFn]
+    Tensor.matmul_eq_ofFn, Tensor.get_ofCoordFn]
   conv_rhs => rw [← Rat.cast_zero]
   refine (List.foldl_hom (fun q : ℚ => (q : ℝ)) ?_).symm
   intro acc k
-  simp [get2_eq_getScalar_unstack, Tensor.getScalar, Tensor.item]
+  simp [get2_eq_getScalar_unstack, Tensor.getScalar]
 
-/-- `realTensor` commutes with the positive part `IBP.matPos` of a weight matrix. -/
-@[simp] theorem realTensor_matPos {m n : Nat} (w : Tensor ℚ [m, n]) :
+/-- `realTensor` commutes with the positive part `IBP.matPos` of a coefficient tensor. -/
+@[simp] theorem realTensor_matPos {s : Shape} (w : Tensor ℚ s) :
     realTensor (IBP.matPos w) = IBP.matPos (realTensor w) := by
-  apply Tensor.Rep.ext
-  rintro ⟨i, j, ⟨⟩⟩
-  by_cases h : 0 < w (i, j, PUnit.unit) <;>
-    simp [h, realTensor, IBP.matPos]
+  apply Tensor.ext
+  intro i
+  by_cases h : 0 < w i <;> simp [h, realTensor, IBP.matPos]
 
-/-- `realTensor` commutes with the negative part `IBP.matNeg` of a weight matrix. -/
-@[simp] theorem realTensor_matNeg {m n : Nat} (w : Tensor ℚ [m, n]) :
+/-- `realTensor` commutes with the negative part `IBP.matNeg` of a coefficient tensor. -/
+@[simp] theorem realTensor_matNeg {s : Shape} (w : Tensor ℚ s) :
     realTensor (IBP.matNeg w) = IBP.matNeg (realTensor w) := by
-  apply Tensor.Rep.ext
-  rintro ⟨i, j, ⟨⟩⟩
-  by_cases h : 0 < w (i, j, PUnit.unit) <;>
-    simp [h, realTensor, IBP.matNeg]
+  apply Tensor.ext
+  intro i
+  by_cases h : 0 < w i <;> simp [h, realTensor, IBP.matNeg]
 
 /-- Interpret both endpoints of a rational box over the reals. -/
 noncomputable def realBox {s : Shape} (b : Box ℚ s) : Box ℝ s :=
@@ -143,112 +141,143 @@ noncomputable def realBox {s : Shape} (b : Box ℚ s) : Box ℝ s :=
 
 /-- Interpret the coefficients of an exact affine form. -/
 noncomputable def realAffine {n m : Nat} (a : Linear ℚ n m) : Linear ℝ n m :=
-  ⟨realTensor a.weights, realTensor a.bias⟩
+  a.map fun q : ℚ => (q : ℝ)
+
+/-- The coefficients of `realAffine a` are those of `a` read by `realTensor`. -/
+theorem realAffine_eq {n m : Nat} (a : Linear ℚ n m) :
+    realAffine a = ⟨realTensor a.weight, realTensor a.bias⟩ :=
+  rfl
 
 /-- Interpret a pair of exact affine bounds. -/
 noncomputable def realAffineBounds (b : FlatAffineBounds ℚ) : FlatAffineBounds ℝ :=
-  ⟨b.inDim, b.outDim, realAffine b.loAff, realAffine b.hiAff⟩
+  ⟨b.inDim, b.outDim, realAffine b.affine.lo, realAffine b.affine.hi⟩
+
+end TorchLean.Certificate.Rational
+
+namespace TorchLean.Linear
 
 /-- Casting the output dimension of an affine form along `m = m` leaves it unchanged. -/
-@[simp] theorem castAffineOut_self {α : Type} {n m : Nat}
+@[simp] theorem castOutput_self {α : Type} {n m : Nat}
     (a : Linear α n m) (h : m = m) :
-    CROWN.Graph.castAffineOut h a = a := by
+    castOutput h a = a := by
   rfl
 
-/-- `realAffineBounds` commutes with `CROWN.Graph.propagateLinearBounds`. -/
+end TorchLean.Linear
+
+namespace TorchLean.Certificate.Rational
+open Tensor
+open CROWN Graph
+open scoped RationalAlgebraic
+
+/-- `realAffineBounds` commutes with `CROWN.FlatAffineBounds.linear`. -/
 @[simp] theorem realAffineBounds_linear {n m : Nat}
     (w : Tensor ℚ [m, n]) (bias : Tensor ℚ [m]) (b : FlatAffineBounds ℚ)
     (h : b.outDim = n) :
-    realAffineBounds (CROWN.Graph.propagateLinearBounds w bias b h) =
-      CROWN.Graph.propagateLinearBounds
+    realAffineBounds (CROWN.FlatAffineBounds.linear w bias b h) =
+      CROWN.FlatAffineBounds.linear
         (realTensor w) (realTensor bias) (realAffineBounds b) h := by
   rcases b with ⟨inDim, outDim, lo, hi⟩
   dsimp at h
   subst outDim
-  simp [CROWN.Graph.propagateLinearBounds, realAffineBounds, realAffine]
+  simp [CROWN.FlatAffineBounds.linear, CROWN.AffineBounds.linear, realAffineBounds,
+    realAffine_eq]
   exact ⟨rfl, rfl⟩
 
-/-- `realAffineBounds` commutes with `CROWN.Graph.boundsConst`. -/
+/-- `realAffineBounds` commutes with `CROWN.FlatAffineBounds.const`. -/
 @[simp] theorem realAffineBounds_const (n m : Nat) (lo hi : Tensor ℚ [m]) :
-    realAffineBounds (CROWN.Graph.boundsConst n m lo hi) =
-      CROWN.Graph.boundsConst n m (realTensor lo) (realTensor hi) := by
-  simp [CROWN.Graph.boundsConst, realAffineBounds, realAffine]
+    realAffineBounds (CROWN.FlatAffineBounds.const n m lo hi) =
+      CROWN.FlatAffineBounds.const n m (realTensor lo) (realTensor hi) := by
+  simp [CROWN.FlatAffineBounds.const, realAffineBounds, realAffine_eq]
 
 /-- `realAffineBounds` maps the identity bounds over `ℚ` to the identity bounds over `ℝ`. -/
 @[simp] theorem realAffineBounds_identity (n : Nat) :
-    realAffineBounds (CROWN.Graph.boundsIdentity n) =
-      CROWN.Graph.boundsIdentity n := by
+    realAffineBounds (CROWN.FlatAffineBounds.identity n) =
+      CROWN.FlatAffineBounds.identity n := by
   have hmatrix :
-      realTensor (CROWN.Graph.affIdentity (α := ℚ) n).weights =
-        (CROWN.Graph.affIdentity (α := ℝ) n).weights := by
-    apply Tensor.Rep.ext
+      realTensor (Linear.identity (α := ℚ) n).weight =
+        (Linear.identity (α := ℝ) n).weight := by
+    apply Tensor.ext
     rintro ⟨i, j, ⟨⟩⟩
-    simp [CROWN.Graph.affIdentity, realTensor,
-      Tensor.identity, apply_ite]
-  have hconstant : realTensor (CROWN.Graph.affIdentity (α := ℚ) n).bias =
-      (CROWN.Graph.affIdentity (α := ℝ) n).bias := by
-    simp [CROWN.Graph.affIdentity]
-  simp only [CROWN.Graph.boundsIdentity, realAffineBounds, realAffine,
-    hmatrix, hconstant]
+    simp [Linear.identity, realTensor,
+      Tensor.eye, apply_ite]
+  have hconstant : realTensor (Linear.identity (α := ℚ) n).bias =
+      (Linear.identity (α := ℝ) n).bias := by
+    simp [Linear.identity]
+  simp only [CROWN.FlatAffineBounds.identity, CROWN.AffineBounds.identity, realAffineBounds,
+    realAffine_eq, hmatrix, hconstant]
 
 /-- `realTensor` commutes with `Tensor.relu`. -/
 @[simp] theorem realTensor_relu {s : Shape} (t : Tensor ℚ s) :
     realTensor (Tensor.relu t) = Tensor.relu (realTensor t) := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro i
   simp [realTensor, Tensor.relu,
     Activation.relu_eq_max, Rat.cast_max]
 
 /-- Interpret the slope and offset of a ReLU relaxation exactly. -/
-noncomputable def realRelax (r : CROWN.ReLURelax ℚ) : CROWN.ReLURelax ℝ :=
+noncomputable def realRelax (r : ReLU.Relaxation ℚ) : ReLU.Relaxation ℝ :=
   ⟨(r.slope : ℝ), (r.bias : ℝ)⟩
 
-/-- `realRelax` commutes with the ReLU relaxation `ReLU.relaxScalar`. -/
-@[simp] theorem realRelax_upper (l u : ℚ) :
-    realRelax (ReLU.relaxScalar l u) =
-      ReLU.relaxScalar (l : ℝ) (u : ℝ) := by
+/-- `realRelax` commutes with the ReLU relaxation `ReLU.relaxUpperScalar`. -/
+@[simp] theorem realRelax_relaxUpperScalar (l u : ℚ) :
+    realRelax (ReLU.relaxUpperScalar l u) =
+      ReLU.relaxUpperScalar (l : ℝ) (u : ℝ) := by
   by_cases hu : 0 < u <;> by_cases hl : 0 < l <;>
-    simp [ReLU.relaxScalar, realRelax, hu, hl]
+    simp [ReLU.relaxUpperScalar, realRelax, hu, hl]
 
-/-- `realRelax` commutes with the lower relaxation `CROWN.Cert.alphaRelaxLowerScalar`. -/
-@[simp] theorem realRelax_lower (l u a : ℚ) :
-    realRelax (CROWN.Cert.alphaRelaxLowerScalar l u a) =
-      CROWN.Cert.alphaRelaxLowerScalar (l : ℝ) (u : ℝ) (a : ℝ) := by
+/-- `realRelax` commutes with the lower relaxation `CROWN.ReLU.alphaRelaxLowerScalar`. -/
+@[simp] theorem realRelax_alphaRelaxLowerScalar (l u a : ℚ) :
+    realRelax (CROWN.ReLU.alphaRelaxLowerScalar l u a) =
+      CROWN.ReLU.alphaRelaxLowerScalar (l : ℝ) (u : ℝ) (a : ℝ) := by
   by_cases hu : 0 < u <;> by_cases hl : 0 < l <;>
-    simp [CROWN.Cert.alphaRelaxLowerScalar, realRelax, hu, hl]
+    simp [CROWN.ReLU.alphaRelaxLowerScalar, realRelax, hu, hl]
 
-/-- `realRelax` commutes entrywise with `ReLU.relaxVector`. -/
-@[simp] theorem realRelax_upperVec {n : Nat} (lo hi : Tensor ℚ [n]) :
-    Tensor.map realRelax (ReLU.relaxVector lo hi) =
-      ReLU.relaxVector (realTensor lo) (realTensor hi) := by
+/-- `realRelax` commutes with the upper relaxation `ReLU.phaseRelaxUpperScalar` of each phase. -/
+@[simp] theorem realRelax_phaseRelaxUpperScalar (l u : ℚ) (ph : ReLU.Phase) :
+    realRelax (ReLU.phaseRelaxUpperScalar l u ph) =
+      ReLU.phaseRelaxUpperScalar (l : ℝ) (u : ℝ) ph := by
+  cases ph <;> simp only [ReLU.phaseRelaxUpperScalar, realRelax_relaxUpperScalar] <;>
+    simp [realRelax]
+
+/-- `realRelax` commutes with the lower relaxation `ReLU.phaseRelaxLowerScalar` of each phase. -/
+@[simp] theorem realRelax_phaseRelaxLowerScalar (l u a : ℚ) (ph : ReLU.Phase) :
+    realRelax (ReLU.phaseRelaxLowerScalar l u a ph) =
+      ReLU.phaseRelaxLowerScalar (l : ℝ) (u : ℝ) (a : ℝ) ph := by
+  cases ph <;> simp only [ReLU.phaseRelaxLowerScalar, realRelax_alphaRelaxLowerScalar] <;>
+    simp [realRelax]
+
+/-- `realRelax` commutes entrywise with `ReLU.phaseRelaxUpperVector`. -/
+@[simp] theorem map_realRelax_phaseRelaxUpperVector {n : Nat} (lo hi : Tensor ℚ [n])
+    (ph : Tensor ReLU.Phase [n]) :
+    Tensor.map realRelax (ReLU.phaseRelaxUpperVector lo hi ph) =
+      ReLU.phaseRelaxUpperVector (realTensor lo) (realTensor hi) ph := by
   apply Tensor.ext_vector
   intro i
-  simp [ReLU.relaxVector]
+  simp [ReLU.phaseRelaxUpperVector]
 
-/-- `realRelax` commutes entrywise with `CROWN.Cert.alphaRelaxLowerVec`. -/
-@[simp] theorem realRelax_lowerVec {n : Nat} (lo hi alpha : Tensor ℚ [n]) :
-    Tensor.map realRelax (CROWN.Cert.alphaRelaxLowerVec lo hi alpha) =
-      CROWN.Cert.alphaRelaxLowerVec
-        (realTensor lo) (realTensor hi) (realTensor alpha) := by
+/-- `realRelax` commutes entrywise with `ReLU.phaseRelaxLowerVector`. -/
+@[simp] theorem map_realRelax_phaseRelaxLowerVector {n : Nat} (lo hi alpha : Tensor ℚ [n])
+    (ph : Tensor ReLU.Phase [n]) :
+    Tensor.map realRelax (ReLU.phaseRelaxLowerVector lo hi alpha ph) =
+      ReLU.phaseRelaxLowerVector (realTensor lo) (realTensor hi) (realTensor alpha) ph := by
   apply Tensor.ext_vector
   intro i
-  simp [CROWN.Cert.alphaRelaxLowerVec]
+  simp [ReLU.phaseRelaxLowerVector]
 
 /-- `realAffine` commutes with `ReLU.propagateAffine`. -/
 @[simp] theorem realAffine_propagate {n m : Nat}
-    (r : Tensor (CROWN.ReLURelax ℚ) [m]) (a : Linear ℚ n m) :
+    (r : Tensor (ReLU.Relaxation ℚ) [m]) (a : Linear ℚ n m) :
     realAffine (ReLU.propagateAffine r a) =
       ReLU.propagateAffine (Tensor.map realRelax r) (realAffine a) := by
   rcases a with ⟨w, bias⟩
   apply congrArg₂ (Linear.mk (α := ℝ) (inDim := n) (outDim := m))
-  · apply Tensor.Rep.ext
+  · apply Tensor.ext
     rintro ⟨i, j, ⟨⟩⟩
-    simp [ReLU.propagateAffine, realAffine, realTensor, realRelax,
-      get2_eq_getScalar_unstack, Tensor.getScalar, Tensor.item,
-      Tensor.scalar]
+    simp [ReLU.propagateAffine, realAffine_eq, realTensor, realRelax,
+      get2_eq_getScalar_unstack, Tensor.getScalar, Tensor.scalar]
   · apply Tensor.ext_vector
     intro i
-    simp [ReLU.propagateAffine, realAffine, realTensor, realRelax]
+    simp [ReLU.propagateAffine, realAffine_eq, realTensor, realRelax]
 
 private theorem cast_minimum (a b : ℚ) :
     ((Context.minimum a b : ℚ) : ℝ) = Context.minimum (a : ℝ) (b : ℝ) := by
@@ -267,7 +296,7 @@ private theorem cast_maximum (a b : ℚ) :
   congr 1
   · apply Tensor.ext_vector
     intro i
-    simp only [realTensor_getScalar, getScalar_dim_entry, item_scalar]
+    simp only [realTensor_getScalar, getScalar_stackLeading_entry, item_scalar]
     simp only [BoundOps.addDown, Rat.cast_add]
     congr 1
     conv_rhs => rw [← Rat.cast_zero]
@@ -276,7 +305,7 @@ private theorem cast_maximum (a b : ℚ) :
     simp only [BoundOps.mulDown, Rat.cast_add, cast_minimum, Rat.cast_mul, realTensor_get2]
   · apply Tensor.ext_vector
     intro i
-    simp only [realTensor_getScalar, getScalar_dim_entry, item_scalar]
+    simp only [realTensor_getScalar, getScalar_stackLeading_entry, item_scalar]
     simp only [BoundOps.addUp, Rat.cast_add]
     congr 1
     conv_rhs => rw [← Rat.cast_zero]

@@ -29,8 +29,9 @@ Mathlib's `gramSchmidtNormed_orthonormal'`.
   executable factors, which adds the reconstruction `A = Q · R` and the upper-triangular `R` from
   `TorchLean.Tensor.Factorization.Reconstruction` (a real diagonal holds over `ℝ`).
 * `eq_of_isQR`: under positive pivots the executable factors are the only QR factorization of
-  `A` whose `R` has a positive diagonal (`IsQR.isQR_iff`).
-* `qrQ_orthonormal`: the tensor-level corollary for the `Q` factor `(Factorization.qr A).1`.
+  `A` whose `R` has a positive diagonal (`IsQR.iff_exists_diagonal_signs`).
+* `qrQ_orthonormal`: the tensor-level corollary for the `Q` factor
+  `(Tensor.qr A .sameShape).q`.
 
 ## Method
 
@@ -42,9 +43,12 @@ the identification of the earlier `Q` columns into `gramSchmidt_def''`, term by 
 
 @[expose] public section
 
+-- Before `namespace TorchLean`, where `Matrix` would name `TorchLean.Matrix`.
+open Matrix
+open TorchLean.Matrix
+
 namespace TorchLean.Factorization
 
-open Matrix
 open scoped BigOperators RealInnerProductSpace
 open InnerProductSpace
 
@@ -67,9 +71,9 @@ theorem dotFn_eq_inner {p : Nat} (u v : Fin p → ℝ) :
 /-- The executable Euclidean norm is the `EuclideanSpace` norm over `ℝ`. -/
 theorem normFn_eq_norm {p : Nat} (v : Fin p → ℝ) :
     Factorization.normFn v = ‖(WithLp.toLp 2 v : EuclideanSpace ℝ (Fin p))‖ := by
-  rw [Factorization.normFn, MathFunctions.sqrt_real, EuclideanSpace.norm_eq]
+  rw [Factorization.normFn_eq_sqrt, EuclideanSpace.norm_eq]
   congr 1
-  rw [dotFn_eq_sum]
+  rw [dotProduct]
   apply Finset.sum_congr rfl
   intro i _
   rw [PiLp.toLp_apply, Real.norm_eq_abs, sq_abs, sq]
@@ -90,6 +94,11 @@ theorem gramSchmidtNormed_eq_inv_norm_smul {n : Nat} {F : Type*} [NormedAddCommG
   rw [gramSchmidtNormed]
   norm_num
 
+end TorchLean.Factorization
+
+namespace TorchLean.Finset
+open scoped BigOperators RealInnerProductSpace
+
 /-- A masked full sum equals the sum over `Iio`. -/
 theorem sum_Iio_eq_sum_ite {n : Nat} (k : Fin n) (h : Fin n → ℝ) :
     ∑ i ∈ Finset.Iio k, h i = ∑ i, if i.val < k.val then h i else 0 := by
@@ -97,6 +106,12 @@ theorem sum_Iio_eq_sum_ite {n : Nat} (k : Fin n) (h : Fin n → ℝ) :
   congr 1
   ext i
   simp only [Finset.mem_Iio, Finset.mem_filter, Finset.mem_univ, true_and, Fin.lt_def]
+
+end TorchLean.Finset
+
+namespace TorchLean.Factorization
+open scoped BigOperators RealInnerProductSpace
+open InnerProductSpace
 
 /-! ## The bridge to Mathlib's `gramSchmidt` -/
 
@@ -106,11 +121,11 @@ variable {m n : Nat}
 
 /-- Column `j` of `A` as a vector of `EuclideanSpace ℝ (Fin m)`. -/
 noncomputable def gsCol (A : Fin m → Fin n → ℝ) (j : Fin n) : EuclideanSpace ℝ (Fin m) :=
-  WithLp.toLp 2 (gsA A j)
+  WithLp.toLp 2 (GramSchmidt.column A j)
 
 /-- `gsCol A k` reads as the executable column `gsA A k`. -/
 theorem gsCol_apply (A : Fin m → Fin n → ℝ) (k : Fin n) (r : Fin m) :
-    gsCol A k r = gsA A k r := rfl
+    gsCol A k r = GramSchmidt.column A k r := rfl
 
 /-- If the `Q` columns before index `k` are Mathlib's normalized Gram–Schmidt vectors (`ih`) and the
 pivot `rMat A k k` is positive (`hk`), the orthogonalized vector `gsV` at index `k` is Mathlib's
@@ -118,7 +133,7 @@ unnormalized `gramSchmidt` vector. -/
 theorem gramSchmidt_eq_toLp_gsV (A : Fin m → Fin n → ℝ) (k : Fin n) (hk : 0 < rMat A k k)
     (ih : ∀ i : Fin n, i.val < k.val →
         (WithLp.toLp 2 (qCol A i) : EuclideanSpace ℝ (Fin m)) = gramSchmidtNormed ℝ (gsCol A) i) :
-    gramSchmidt ℝ (gsCol A) k = WithLp.toLp 2 (gsV A (qsPrefix A k) k) := by
+    gramSchmidt ℝ (gsCol A) k = WithLp.toLp 2 (GramSchmidt.residual A (qsPrefix A k) k) := by
   rw [show gramSchmidt ℝ (gsCol A) k
         = gsCol A k - ∑ i ∈ Finset.Iio k,
             (⟪gramSchmidt ℝ (gsCol A) i, gsCol A k⟫_ℝ / ‖gramSchmidt ℝ (gsCol A) i‖ ^ 2)
@@ -137,7 +152,7 @@ theorem gramSchmidt_eq_toLp_gsV (A : Fin m → Fin n → ℝ) (k : Fin n) (hk : 
   rw [Finset.sum_congr rfl hproj]
   ext r
   rw [PiLp.sub_apply]
-  show gsCol A k r - _ = gsV A (qsPrefix A k) k r
+  show gsCol A k r - _ = GramSchmidt.residual A (qsPrefix A k) k r
   rw [gsV_eq, gsCol_apply]
   congr 1
   -- The Euclidean `Iio` sum, applied at `r`, equals the executable list projection sum.
@@ -145,14 +160,16 @@ theorem gramSchmidt_eq_toLp_gsV (A : Fin m → Fin n → ℝ) (k : Fin n) (hk : 
   rw [show ∑ i ∈ Finset.Iio k,
         (WithLp.ofLp (⟪(WithLp.toLp 2 (qCol A i) : EuclideanSpace ℝ (Fin m)), gsCol A k⟫_ℝ
           • (WithLp.toLp 2 (qCol A i) : EuclideanSpace ℝ (Fin m)))) r
-      = ∑ i ∈ Finset.Iio k, Factorization.dotFn (qCol A i) (gsA A k) * qCol A i r from by
+      = ∑ i ∈ Finset.Iio k,
+          Factorization.dotFn (qCol A i) (GramSchmidt.column A k) * qCol A i r from by
         apply Finset.sum_congr rfl
         intro i _
         rw [show WithLp.ofLp (⟪(WithLp.toLp 2 (qCol A i) : EuclideanSpace ℝ (Fin m)), gsCol A k⟫_ℝ
               • (WithLp.toLp 2 (qCol A i) : EuclideanSpace ℝ (Fin m))) r
             = ⟪(WithLp.toLp 2 (qCol A i) : EuclideanSpace ℝ (Fin m)), gsCol A k⟫_ℝ • qCol A i r
             from rfl, smul_eq_mul, gsCol, ← dotFn_eq_inner]]
-  rw [sum_Iio_eq_sum_ite, qsPrefix_eq_map A k hk, List.map_map, take_map_sum_eq]
+  rw [Finset.sum_Iio_eq_sum_ite, qsPrefix_eq_map A k hk, List.map_map,
+      List.sum_map_take_finRange_eq_sum_ite]
   rfl
 
 /-- If every diagonal entry of `R` is positive, the `Q` column at each index `k` is Mathlib's
@@ -177,9 +194,11 @@ theorem toLp_qCol_eq_gramSchmidtNormed (A : Fin m → Fin n → ℝ)
       show qCol A k r = _
       rw [show qCol A k r = qMat A r k from rfl, qMat_eq A r k (hrank k), qStep_apply,
         ← normFn_eq_norm]
-      show gsV A (qsPrefix A k) k r / gsRjj A (qsPrefix A k) k
-        = (Factorization.normFn (gsV A (qsPrefix A k) k))⁻¹ * gsV A (qsPrefix A k) k r
-      rw [show Factorization.normFn (gsV A (qsPrefix A k) k) = gsRjj A (qsPrefix A k) k from rfl,
+      show GramSchmidt.residual A (qsPrefix A k) k r / GramSchmidt.pivot A (qsPrefix A k) k
+        = (Factorization.normFn (GramSchmidt.residual A (qsPrefix A k) k))⁻¹ *
+            GramSchmidt.residual A (qsPrefix A k) k r
+      rw [show Factorization.normFn (GramSchmidt.residual A (qsPrefix A k) k) =
+          GramSchmidt.pivot A (qsPrefix A k) k from rfl,
         div_eq_mul_inv, mul_comm]
   exact fun k => main k.val k rfl
 
@@ -227,20 +246,20 @@ theorem isQR_of_pos (A : Fin m → Fin n → ℝ) (hrank : ∀ j : Fin n, 0 < rM
     Factorization.IsQR (Matrix.of A) (Matrix.of (fun i k => qMat A i k))
       (Matrix.of (fun k j => rMat A k j)) := by
   refine ⟨by rw [conjTranspose_eq_transpose_of_trivial]; exact qMat_transpose_mul_self A hrank,
-    fun i j hji => ?_, fun _ => IsSelfAdjoint.all _, qr_mul_eq A hrank⟩
+    fun i j hji => ?_, fun _ => IsSelfAdjoint.all _, eq_qMat_mul_rMat A hrank⟩
   show rMat A i j = 0
   exact rMat_upper_triangular A hji
 
 /-- For `A` with positive `R`-pivots, the Gram–Schmidt factors are the only QR factorization of
-`A` whose `R` has a positive diagonal: by `IsQR.isQR_iff` another differs by signs, and positive
-diagonals leave each sign `1`. -/
+`A` whose `R` has a positive diagonal: by `IsQR.iff_exists_diagonal_signs` another differs by signs,
+and positive diagonals leave each sign `1`. -/
 theorem eq_of_isQR (A : Fin m → Fin n → ℝ) (hrank : ∀ j : Fin n, 0 < rMat A j j)
     {Q : Matrix (Fin m) (Fin n) ℝ} {R : Matrix (Fin n) (Fin n) ℝ}
     (h : Factorization.IsQR (Matrix.of A) Q R) (hR : ∀ j, 0 < R j j) :
     Q = Matrix.of (fun i k => qMat A i k) ∧ R = Matrix.of (fun k j => rMat A k j) := by
   have h₀ := isQR_of_pos A hrank
   have hu : IsUnit (Matrix.of fun k j => rMat A k j).det := by
-    rw [det_of_isUpperTriangular (upperBand_zero_iff.mp h₀.2.1)]
+    rw [det_of_isUpperTriangular (upperBand_zero_iff_isUpperTriangular.mp h₀.2.1)]
     exact (Finset.prod_pos fun j _ => hrank j).ne'.isUnit
   have hA : LinearIndependent ℝ ((Matrix.of A).submatrix id (Fin.castLE le_rfl)).col := by
     refine mulVec_injective_iff.mp fun v w hvw => ?_
@@ -250,7 +269,7 @@ theorem eq_of_isQR (A : Fin m → Fin n → ℝ) (hrank : ∀ j : Fin n, 0 < rMa
         Matrix.one_mul]
     apply mulVec_injective_iff_isUnit.mpr ((isUnit_iff_isUnit_det _).mpr hu)
     rw [e, e, hvw]
-  obtain ⟨s, hs, hQ, hR'⟩ := (h₀.isQR_iff le_rfl hA).mp h
+  obtain ⟨s, hs, hQ, hR'⟩ := (h₀.iff_exists_diagonal_signs le_rfl hA).mp h
   have hs1 : diagonal s = 1 := by
     rw [← diagonal_one]
     congr 1
@@ -263,18 +282,16 @@ theorem eq_of_isQR (A : Fin m → Fin n → ℝ) (hrank : ∀ j : Fin n, 0 < rMa
     linarith
   exact ⟨by rw [hQ, hs1, Matrix.mul_one], by rw [hR', hs1, Matrix.one_mul]⟩
 
-/-- For a tensor `A` whose `qr` `R` factor has positive diagonal pivots, the columns of the
-`Q` factor `(qr A).1` are orthonormal: `Σ_i Q[i,a]·Q[i,b] = δₐᵦ`. -/
+/-- For a tensor `A` whose `R` factor of `Tensor.qr A .sameShape` has positive diagonal pivots, the
+columns of the `Q` factor are orthonormal: `Σ_i Q[i,a]·Q[i,b] = δₐᵦ`. -/
 theorem qrQ_orthonormal (A : Tensor ℝ [m, n])
-    (hrank : ∀ j : Fin n, 0 < Tensor.get2 (Factorization.qr A).2 j j) (a b : Fin n) :
-    (∑ i, Tensor.get2 (Factorization.qr A).1 i a * Tensor.get2 (Factorization.qr A).1 i b)
+    (hrank : ∀ j : Fin n, 0 < Tensor.get2 (Tensor.qr A .sameShape).r j j) (a b : Fin n) :
+    (∑ i, Tensor.get2 (Tensor.qr A .sameShape).q i a * Tensor.get2 (Tensor.qr A .sameShape).q i b)
       = if a = b then 1 else 0 := by
-  have hQ : ∀ x y, Tensor.get2 (Factorization.qr A).1 x y = qMat (Tensor.get2 A) x y := by
-    intro x y
-    simp [Factorization.qr, Tensor.get2_matrix, qMat]
-  have hR : ∀ x y, Tensor.get2 (Factorization.qr A).2 x y = rMat (Tensor.get2 A) x y := by
-    intro x y
-    simp [Factorization.qr, Tensor.get2_matrix, rMat]
+  have hQ : ∀ x y, Tensor.get2 (Tensor.qr A .sameShape).q x y = qMat (Tensor.get2 A) x y :=
+    Tensor.get2_qr_q A .sameShape
+  have hR : ∀ x y, Tensor.get2 (Tensor.qr A .sameShape).r x y = rMat (Tensor.get2 A) x y :=
+    Tensor.get2_qr_r A .sameShape
   simp only [hQ]
   rw [show (∑ i, qMat (Tensor.get2 A) i a * qMat (Tensor.get2 A) i b)
         = Factorization.dotFn (qCol (Tensor.get2 A) a)

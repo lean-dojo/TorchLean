@@ -10,6 +10,7 @@ public import TorchLean.NN.IR.MatmulLayout
 public import TorchLean.NN.IR.Eval
 public import TorchLean.Verify.CROWN.FlatBox.Real
 public import TorchLean.Verify.CROWN.FlatBox.Conv
+public import TorchLean.Tensor.ConvLayout
 
 /-!
 # CROWN on operator graphs: node access
@@ -21,10 +22,11 @@ node `r.node` when `r.out = 0` and none otherwise. A parameter (a linear layer's
 a constant only when its reference names output `0` of a constant node. `constAt? G P r p` reads the
 payload constant at the constant node's port and then at the consumer's port `p`, as a run reads it,
 and is none for any other reference, so a rule that needs a constant gives no box for a computed
-parameter. The file also defines the interval boxes of a linear layer and of a convolution in
-PyTorch's layout (`ibpLinearAt`, `convOpBox?`) and the port layouts of a matrix product and a
-concatenation (`matmulLayout`, `catLayout`). `runVal` is the flat value of a node in a run, and
-`TopoSorted` says that every reference of an operator node names an earlier node.
+parameter. The file also defines the interval box of a permutation of the axes (`permuteBox?`),
+of a convolution in any layout (`convBox?`, through PyTorch's layout, `channelsFirstConvBox?`) and
+the port layouts of a matrix product and a concatenation (`matmulLayout`, `catLayout`). `runValue?`
+is the flat value of a node in a run, and `TopologicallySorted` says that every reference of an
+operator node names an earlier node.
 
 `tabulate step k` runs a step node by node in order: entry `j` is the step at `j` on the entries
 before it. A step that reads only the entries of earlier nodes has its table as a fixpoint
@@ -37,7 +39,7 @@ open TorchLean.Shape (size)
 
 namespace TorchLean.CROWN.Op
 
-open Graph (FlatTensor)
+
 
 variable {α : Type} [Storage α] [Context α]
 
@@ -47,16 +49,15 @@ def box? {β : Type} (boxes : Array (Option β)) (r : IR.Ref) : Option β :=
 
 /-- The flat tensor of a value at a port of the scalar (a value, frozen or detached port), and none
 at an index, Boolean or integer port. -/
-def flatOf : Op.Value α → Option (FlatTensor α)
+def flatOf : ErasedValue α → Option (FlatTensor α)
   | ⟨⟨.value, s⟩, x⟩ => some ⟨s.size, Tensor.reshape x [_] (Shape.size_vector _).symm⟩
   | ⟨⟨.frozen, s⟩, x⟩ => some ⟨s.size, Tensor.reshape x [_] (Shape.size_vector _).symm⟩
   | ⟨⟨.detached, s⟩, x⟩ => some ⟨s.size, Tensor.reshape x [_] (Shape.size_vector _).symm⟩
   | _ => none
 
-/-- The value of constant node `id` as the run reads it: the payload constant at the node's
-port. -/
+/-- The value of constant node `id` as the run reads it: the payload constant at the node's port. -/
 def constValue? (G : IR.Graph) (P : IR.Payload α) (id : Nat) :
-    Option (Op.Value α) :=
+    Option (ErasedValue α) :=
   match G.nodes[id]? with
   | some (.const p) => do
       let v ← P.const? id
@@ -73,20 +74,6 @@ def constAt? (G : IR.Graph) (P : IR.Payload α) (r : IR.Ref) (p : Port) :
     let v ← constValue? G P r.node
     (p.read v).toOption
   else none
-
-/-- The interval box of a linear layer with parameters `p` on the box of an input at port shape
-`x`: at an empty input extent the exact bias at each leading row of `x` (the box must have width
-`0`), otherwise `ibpLinearParams`, which is `none` unless the box has `p.inDim` entries, so an
-input with more than one leading row gets no box. -/
-def ibpLinearAt [CROWN.BoundOps α] (p : SomeLinear α)
-    (x : Shape) (Xin : CROWN.FlatBox α) : Option (CROWN.FlatBox α) :=
-  if p.inDim = 0 then
-    if Xin.dim = 0 then
-      let bias := CROWN.Graph.linearBiasRows p.spec.bias
-        (Shape.size x.dropLast)
-      some { dim := _, lo := bias, hi := bias }
-    else none
-  else CROWN.Graph.ibpLinearParams (α := α) p Xin
 
 /-- The flat layout of the product `Op.matmul lv rv` computes at its ports: the batch prefixes
 `batchA` and `batchB` broadcast to `batch`, an `m × n` by `n × p` product, a vector operand where
@@ -107,7 +94,7 @@ def matmulLayout (lv rv : Bool) (batchA batchB batch : Shape) (m n p : Nat) :
 /-- The concat layout of `Op.cat dim sizes` at its ports: the axes of `s` before and after `dim`,
 and the inputs' extents along it. -/
 def catLayout (s : Shape) (dim : Nat) (sizes : List Nat) :
-    CROWN.Graph.ConcatLayout where
+    CROWN.CatLayout where
   leading := s.take dim
   trailing := s.drop (dim + 1)
   lengths := sizes
@@ -124,35 +111,24 @@ instance {s t : Shape} {r : Nat} (dims : Shape.ConvDims s t r) : Decidable (Chan
   inferInstanceAs
     (Decidable (∀ p : Fin (r + 2), (dims.input p).val = p.val ∧ (dims.kernel p).val = p.val))
 
-/-- The vector of the entries of a list of length `r`. -/
-def vecOf (l : List Nat) {r : Nat} (h : l.length = r) : Tensor Nat [r] :=
-  Tensor.ofFn fun j => l[j.val]'(h ▸ j.isLt)
-
-/-- The entries of `vecOf l` are those of `l`. -/
-@[simp] theorem vecOf_toList (l : List Nat) {r : Nat} (h : l.length = r) :
-    (vecOf l h).data.toList = l := by
-  apply List.ext_getElem (by simp [h])
-  intro j h₁ h₂
-  rw [Tensor.getElem_data_toList (vecOf l h) ⟨j, by simpa using h₁⟩]
-  simp [vecOf]
-
-/-- The interval box of `Op.conv` on the box of its input, from its kernel `K` and bias `b`. For a
-convolution in PyTorch's layout (`ChannelsFirst`), with an input `(n, inC, spatial...)` whose batch
-axis stands for the axes `lead` and a kernel `(outC, inC / groups, kernel...)`, it is
-`Graph.convBox?` at the operator's kernel extents, stride, padding before and after, dilation and
-spatial extents. Any other layout or shape gives none. -/
-def convOpBox? [CROWN.BoundOps α] {s k : Shape} {r : Nat} (dims : Shape.ConvDims s k r)
-    (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat) (lead : Shape) (K : Tensor α k)
+/-- The interval box of `Op.conv` in PyTorch's layout on the box of its input, from its kernel `K`
+and bias `b`. For a convolution in that layout (`ChannelsFirst`), with an input
+`(n, inC, spatial...)` and a kernel `(outC, inC / groups, kernel...)`, it is `FlatBox.conv?` at the
+batch extent `n` and the operator's kernel extents, stride, padding before and after, dilation and
+spatial extents. Any other layout or shape gives none; `convBox?` takes every layout to this one. -/
+def channelsFirstConvBox? [CROWN.BoundOps α] {s k : Shape} {r : Nat} (dims : Shape.ConvDims s k r)
+    (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat) (K : Tensor α k)
     (b : Tensor α [k.extent (dims.kernel ⟨0, by omega⟩)]) (X : CROWN.FlatBox α) :
     Option (CROWN.FlatBox α) :=
   match s, k, dims, K, b with
-  | _ :: C :: sp, O :: I :: ks, dims, K, b =>
+  | N :: C :: sp, O :: I :: ks, dims, K, b =>
       if h : ChannelsFirst dims ∧ I = C / groups ∧ ks.length = r ∧ sp.length = r then
-        CROWN.Graph.convBox? (vecOf ks h.2.2.1) (Tensor.ofFn stride)
-          (Tensor.ofFn padLow) (Tensor.ofFn padHigh) (Tensor.ofFn dilation) (vecOf sp h.2.2.2)
-          groups lead
-          (Tensor.castShape K (by rw [vecOf_toList, h.2.1]) :
-            Tensor α (O :: C / groups :: (vecOf ks h.2.2.1).data.toList))
+        CROWN.FlatBox.conv? (Tensor.castShape (Tensor.ofList ks) (by rw [h.2.2.1]))
+          (Tensor.ofFn stride) (Tensor.ofFn padLow) (Tensor.ofFn padHigh) (Tensor.ofFn dilation)
+          (Tensor.castShape (Tensor.ofList sp) (by rw [h.2.2.2])) groups N
+          (Tensor.castShape K (by simp [h.2.1]) :
+            Tensor α (O :: C / groups ::
+              (Tensor.castShape (Tensor.ofList ks) (by rw [h.2.2.1])).toArray.toList))
           (Tensor.castShape b (by
             have h0 := (h.1 ⟨0, by omega⟩).2
             simp only [Shape.extent]
@@ -163,14 +139,50 @@ def convOpBox? [CROWN.BoundOps α] {s k : Shape} {r : Nat} (dims : Shape.ConvDim
       else none
   | _, _, _, _, _ => none
 
+/-- The interval box of `Tensor.permute x σ out` on a box of `x`: both endpoints permuted. None
+unless the box has `s.size` entries. -/
+def permuteBox? {s : Shape} (σ : Equiv.Perm (Fin s.rank)) (out : Shape) (hout : out = s.permute σ)
+    (B : CROWN.FlatBox α) : Option (CROWN.FlatBox α) :=
+  if h : B.dim = s.size then
+    let move (v : Tensor α [B.dim]) : Tensor α [out.size] :=
+      Tensor.reshape
+        (Tensor.permute (Tensor.reshape v s ((Shape.size_vector _).trans h)) σ out hout)
+        [out.size] (Shape.size_vector _).symm
+    some ⟨out.size, move B.box.lo, move B.box.hi⟩
+  else none
+
+/-- The interval box of `Op.conv` in any layout on the box of its input, from its kernel `K` and
+bias `b`: the input box and the kernel permuted into the order of the positions of `dims`
+(`Shape.positionPerm`), `channelsFirstConvBox?` in PyTorch's layout `dims.atPositions`, and its
+box permuted back into the layout of the input (`Tensor.convBias_atPositions`). -/
+def convBox? [CROWN.BoundOps α] {s k : Shape} {r : Nat} (dims : Shape.ConvDims s k r)
+    (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat) (K : Tensor α k)
+    (b : Tensor α [k.extent (dims.kernel ⟨0, by omega⟩)]) (X : CROWN.FlatBox α) :
+    Option (CROWN.FlatBox α) := do
+  let X ← permuteBox? (Shape.positionPerm dims.input) _ (s.atPositions_eq_permute _) X
+  let Y ← channelsFirstConvBox? dims.atPositions stride padLow padHigh dilation groups
+    (Tensor.permute K (Shape.positionPerm dims.kernel) _ (k.atPositions_eq_permute _)) b X
+  let hout := Shape.conv_atPositions dims stride padLow padHigh (fun _ => 1) dilation 1
+  permuteBox? (Shape.unpermute _ _ hout) _ (Shape.permute_unpermute _ _ hout).symm Y
+
 /-- The flat value of output `0` of node `id` in a run's outputs. -/
-def runVal (values : Array (List (Op.Value α))) (id : Nat) : Option (FlatTensor α) :=
+def runValue? (values : Array (List (ErasedValue α))) (id : Nat) : Option (FlatTensor α) :=
   (values[id]? >>= (·[0]?)) >>= flatOf
 
+end TorchLean.CROWN.Op
+
+namespace TorchLean.IR.Graph
+variable {α : Type} [Storage α] [Context α]
+
 /-- Every reference of an operator node names an earlier node. -/
-def TopoSorted (G : IR.Graph) : Prop :=
+def TopologicallySorted (G : IR.Graph) : Prop :=
   ∀ id, id < G.nodes.size → ∀ (o : IR.Operator) (refs : Array IR.Ref),
     G.nodes[id]? = some (.op o refs) → ∀ r ∈ refs, r.node < id
+
+end TorchLean.IR.Graph
+
+namespace TorchLean.CROWN.Op
+variable {α : Type} [Storage α] [Context α]
 
 section Tabulate
 
@@ -179,7 +191,9 @@ variable {β : Type} (step : Array (Option β) → Nat → Option β)
 /-- The first `k` entries of the table `step` computes node by node in order. -/
 def tabulate : Nat → Array (Option β)
   | 0 => #[]
-  | k + 1 => (tabulate k).push (step (tabulate k) k)
+  | k + 1 =>
+      let prev := tabulate k
+      prev.push (step prev k)
 
 /-- `tabulate step k` has `k` entries. -/
 theorem size_tabulate : ∀ k, (tabulate step k).size = k

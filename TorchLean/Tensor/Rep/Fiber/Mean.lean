@@ -16,7 +16,7 @@ every coordinate map whose fibers are nonempty.
 
 @[expose] public section
 
-namespace TorchLean.Tensor.Rep
+namespace TorchLean.Tensor
 
 open scoped BigOperators
 
@@ -34,12 +34,12 @@ The definition is geometric, depending on the coordinate map and never on the pr
 Nonemptiness and characteristic zero matter for the forward mean and the adjoint theorem, and
 evaluating this map needs neither.
 -/
-def Mean.vjp {R : Type u} [Storage R] [DivisionRing R]
+def Mean.backward {R : Type u} [Storage R] [DivisionRing R]
     {s t : Shape}
     (f : Coord s → Coord t)
-    (outputCotangent : Rep R t) : Rep R s :=
-  Rep.ofFn fun inputCoordinate =>
-    (Fintype.card (Fiber f (f inputCoordinate)) : R)⁻¹ *
+    (outputCotangent : Tensor R t) : Tensor R s :=
+  Tensor.ofCoordFn fun inputCoordinate =>
+    (Fintype.card (Tensor.Fiber f (f inputCoordinate)) : R)⁻¹ *
       outputCotangent (f inputCoordinate)
 
 /--
@@ -49,38 +49,38 @@ The theorem covers every coordinate map, whether or not einops produced it, and 
 positive-cardinality premise rules out empty means. The proof partitions the input pairing into
 the fibers of the forward reduction and needs no commutativity of multiplication.
 -/
-theorem Mean.dot_reduceNonempty_eq_dot_vjp
+theorem Mean.dotProduct_reduceFibersNonempty_eq_dotProduct_vjp
     {R : Type u} [Storage R] [DivisionRing R] [CharZero R]
     {s t : Shape}
     (f : Coord s → Coord t)
     (fiberNonempty :
-      ∀ outputCoordinate, 0 < Fintype.card (Fiber f outputCoordinate))
-    (inputTangent : Rep R s)
-    (outputCotangent : Rep R t) :
-    dot
-        (reduceNonempty Reduction.mean f fiberNonempty inputTangent)
+      ∀ outputCoordinate, 0 < Fintype.card (Tensor.Fiber f outputCoordinate))
+    (inputTangent : Tensor R s)
+    (outputCotangent : Tensor R t) :
+    Tensor.dotProduct
+        (reduceFibersNonempty Reduction.mean f fiberNonempty inputTangent)
         outputCotangent =
-      dot inputTangent (vjp f outputCotangent) := by
+      Tensor.dotProduct inputTangent (backward f outputCotangent) := by
   classical
-  unfold dot
-  simp only [reduceNonempty, Reduction.mean, vjp, get_ofFn,
-    Fiber.values_card, Fiber.values_sum]
+  unfold Tensor.dotProduct
+  simp only [reduceFibersNonempty, Reduction.mean, backward, get_ofCoordFn,
+    Tensor.Fiber.values_card, Tensor.Fiber.values_sum]
   change
     (∑ outputCoordinate,
-      ((∑ inputCoordinate : Fiber f outputCoordinate,
+      ((∑ inputCoordinate : Tensor.Fiber f outputCoordinate,
           inputTangent inputCoordinate.1) /
-        (Fintype.card (Fiber f outputCoordinate) : R)) *
+        (Fintype.card (Tensor.Fiber f outputCoordinate) : R)) *
         outputCotangent outputCoordinate) =
       ∑ inputCoordinate,
         inputTangent inputCoordinate *
-          ((Fintype.card (Fiber f (f inputCoordinate)) : R)⁻¹ *
+          ((Fintype.card (Tensor.Fiber f (f inputCoordinate)) : R)⁻¹ *
             outputCotangent (f inputCoordinate))
   calc
     _ =
         ∑ outputCoordinate,
-          ∑ inputCoordinate : Fiber f outputCoordinate,
+          ∑ inputCoordinate : Tensor.Fiber f outputCoordinate,
             inputTangent inputCoordinate.1 *
-              ((Fintype.card (Fiber f outputCoordinate) : R)⁻¹ *
+              ((Fintype.card (Tensor.Fiber f outputCoordinate) : R)⁻¹ *
                 outputCotangent outputCoordinate) := by
       apply Finset.sum_congr rfl
       intro outputCoordinate _
@@ -88,7 +88,7 @@ theorem Mean.dot_reduceNonempty_eq_dot_vjp
     _ =
         ∑ inputCoordinate,
           inputTangent inputCoordinate *
-            ((Fintype.card (Fiber f (f inputCoordinate)) : R)⁻¹ *
+            ((Fintype.card (Tensor.Fiber f (f inputCoordinate)) : R)⁻¹ *
               outputCotangent (f inputCoordinate)) := by
       rw [← Fintype.sum_fiberwise f]
       apply Finset.sum_congr rfl
@@ -99,4 +99,4 @@ theorem Mean.dot_reduceNonempty_eq_dot_vjp
 
 end
 
-end TorchLean.Tensor.Rep
+end TorchLean.Tensor

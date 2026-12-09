@@ -15,15 +15,15 @@ public import TorchLean.NN.Json
 
 Pure training-log data plus the stable JSON codec used by examples, widgets, and CLI artifacts.
 
-Four compact structures carry the data:
+Three compact structures carry the data:
 - `Series` is one named scalar metric, such as loss or accuracy,
-- `Curve` is the convenient builder for one metric over time,
-- `MetricHistory` is the convenient builder for several aligned metrics, and
+- `MetricHistory` is the builder for aligned metrics over time, one (`MetricHistory.single`) or
+  several, and
 - `TrainLog` is the artifact that JSON IO writes and widgets display.
 
 For W&B-style workflows, `ExperimentLog` adds run metadata, config entries, tags, and artifact
 references, and it lowers to the same `TrainLog` JSON that the TorchLean widgets render. Examples
-get one clean local artifact format and a straightforward bridge to hosted trackers.
+write one local artifact format, whose fields follow the vocabulary of hosted trackers.
 
 Metric values are `Float` on purpose. A logged loss or accuracy is a reporting scalar that has
 already left the generic `α` optimizer layer: it is converted once at the call site and then only
@@ -31,13 +31,13 @@ compared, plotted, and written as a JSON number. Generalising the log over `α` 
 `ToJson`/`FromJson` obligation onto every scalar type for no gain in precision.
 
 We keep JSON support in the same module as the data model so there is one canonical logging API:
-`TorchLean.Training.TrainLog.writeJson` / `readJson`. Widgets live in
+`TorchLean.Trainer.TrainLog.writeJson` / `readJson`. Widgets live in
 `TorchLean.NN.Widget.Training` and render these logs in the infoview.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Training
+namespace TorchLean.Trainer
 
 open Lean
 open Lean.Json
@@ -89,7 +89,7 @@ structure RunInfo where
   given none. -/
   name : String := ""
   /-- Stable run identifier, useful when several artifacts belong to one run. -/
-  runId : String := ""
+  id : String := ""
   /-- Optional group/sweep name. -/
   group : String := ""
   /-- Tags for filtering/comparing runs. -/
@@ -112,13 +112,10 @@ structure Series where
 structure TrainLog where
   /-- Title shown at the top of viewers. -/
   title : String := "Training"
-  /--
-  Optional step indices.
-
-  If empty, viewers typically use `0..(n-1)`.
-  -/
+  /-- Step indices, one per row. The viewer numbers a row without an index, as every row of an empty
+  array, by its position from `0`. -/
   steps : Array Nat := #[]
-  /-- One or more metric series (should have compatible lengths). -/
+  /-- Metric series, each with one value per row; the viewer flags series of unequal lengths. -/
   series : Array Series := #[]
   /-- Free-form notes (hyperparameters, dataset, run id, etc.). -/
   notes : Array String := #[]
@@ -129,7 +126,7 @@ namespace TrainLog
 Build a two-point loss log from scalar losses measured before and after training.
 
 It suits any training routine that records a baseline loss at step `0` and another loss after
-`steps` updates. Loops that record more points use `Curve` or `MetricHistory` below.
+`steps` updates. Loops that record more points use `MetricHistory` below.
 -/
 def lossComparison (title : String) (steps : Nat) (lossBefore lossAfter : Float)
     (notes : Array String := #[]) (color : String := "#4e79a7") : TrainLog :=
@@ -142,48 +139,14 @@ def lossComparison (title : String) (steps : Nat) (lossBefore lossAfter : Float)
 
 end TrainLog
 
-/--
-A single scalar curve over discrete training steps.
-
-Use it when a training routine records one scalar repeatedly, such as training loss, validation
-loss, learning rate, or reward, and convert it to `TrainLog` for JSON persistence and widgets.
-Curves are `Array`s because their lengths are known only at run time and they are persisted as
-JSON for widgets, while typed tensors are reserved for fixed-shape model inputs and outputs.
--/
-structure Curve where
-  /-- Step indices (e.g. update number). -/
-  steps : Array Nat := #[]
-  /-- Scalar metric values aligned with `steps`. -/
-  values : Array Float := #[]
-  deriving Inhabited
-
-namespace Curve
-
-/-- Append one point `(step, value)` to a curve. -/
-def push (c : Curve) (step : Nat) (value : Float) : Curve :=
-  { steps := c.steps.push step, values := c.values.push value }
-
-/--
-Convert a single curve into a `TrainLog` with one series, the form that TorchLean's widgets
-(`#train_log_file_view`) display.
--/
-def toTrainLog (c : Curve) (title : String) (seriesName : String)
-    (color : String := "#4e79a7") (notes : Array String := #[]) : TrainLog :=
-  { title := title
-    steps := c.steps
-    series := #[
-      { name := seriesName, values := c.values, color := color }
-    ]
-    notes := notes }
-
-end Curve
-
 /-!
-## Multi-metric histories
+## Metric histories
 
-A `Curve` holds a single scalar, but many training runs record several aligned metrics: train loss,
-validation loss, accuracy, learning rate, reward, and so on. `MetricHistory` stores that
-table-shaped history and converts it to the `TrainLog` artifact read by JSON IO and widgets.
+A training routine records one scalar repeatedly, such as training loss, learning rate or reward,
+or several aligned ones. `MetricHistory` stores that table-shaped history and converts it to the
+`TrainLog` artifact read by JSON IO and widgets. Its series are `Array`s because their lengths are
+known only at run time and they are persisted as JSON for widgets, while typed tensors are reserved
+for fixed-shape model inputs and outputs.
 -/
 
 /-- A multi-series scalar history aligned by step. -/
@@ -202,6 +165,10 @@ def empty (metrics : Array (String × String)) : MetricHistory :=
     series := metrics.map (fun (name, color) =>
       { name := name, values := #[], color := color }) }
 
+/-- Construct an empty history of the one metric `name`, drawn in `color`. -/
+def single (name : String) (color : String := "#4e79a7") : MetricHistory :=
+  empty #[(name, color)]
+
 /--
 Append one row of metric values.
 
@@ -216,6 +183,10 @@ def push (h : MetricHistory) (step : Nat) (values : Array Float) : MetricHistory
         { s with values := s.values.push (values[i]!) }) }
   else
     h
+
+/-- The values of the first series named `name`, empty when the history has none. -/
+def values (h : MetricHistory) (name : String) : Array Float :=
+  ((h.series.find? (·.name == name)).map (·.values)).getD #[]
 
 /-- Convert a multi-metric history into a stable `TrainLog` artifact. -/
 def toTrainLog (h : MetricHistory) (title : String) (notes : Array String := #[]) : TrainLog :=
@@ -258,7 +229,7 @@ def toNotes (run : RunInfo) : Array String :=
   let base :=
     #[ s!"project={run.project}" ]
   let base := if run.name.isEmpty then base else base.push s!"run_name={run.name}"
-  let base := if run.runId.isEmpty then base else base.push s!"run_id={run.runId}"
+  let base := if run.id.isEmpty then base else base.push s!"run_id={run.id}"
   let base := if run.group.isEmpty then base else base.push s!"group={run.group}"
   let base :=
     if run.tags.isEmpty then base
@@ -382,16 +353,18 @@ The decoders read through `Json`, whose `Json.float` also reads the sentinels. E
 tests, widgets and external tools all read and write this one format.
 -/
 
-namespace JsonCodec
+end TorchLean.Trainer
 
-/-! ### Primitive arrays -/
+namespace TorchLean.Json
+open TorchLean.Trainer
+open Lean
 
 /-- Encode finite metric values without losing precision to the default six-decimal formatter:
 when Lean's JSON number does not read back to the same `Float`, the exact decimal expansion of the
 binary value is written. Non-finite values use Lean's string sentinels, and both signed zeros
 serialize as JSON `0`.
 -/
-def floatToJson (x : Float) : Json :=
+def ofFloat (x : Float) : Json :=
   match JsonNumber.fromFloat? x with
   | .inl s => .str s
   | .inr short =>
@@ -408,9 +381,16 @@ def floatToJson (x : Float) : Json :=
             .num ⟨signed, places⟩
         | _ => .num short
 
+end TorchLean.Json
+
+namespace TorchLean.Trainer
+open Lean
+open Lean.Json
+namespace JsonCodec
+
 /-- Encode a float-valued metric series. -/
 def floatArrayToJson (xs : Array Float) : Json :=
-  .arr (xs.map floatToJson)
+  .arr (xs.map Json.ofFloat)
 
 /-- Create parent directories, then encode and write a newline-terminated JSON artifact. -/
 def writeFile {α : Type} (path : System.FilePath) (encode : α → Json)
@@ -435,7 +415,7 @@ def toJson (s : Series) : Json :=
     ]
 
 /-- JSON decoding for one named metric series. -/
-def ofJsonE (j : Json) : Except String Series := do
+def ofJson (j : Json) : Except String Series := do
   let ctx := "TrainLog JSON: series"
   let o ← Json.object ctx j
   let nameJ ← Json.field ctx "name" o
@@ -462,13 +442,13 @@ def toJson (log : TrainLog) : Json :=
 /-- JSON decoding for the stable `TrainLog` artifact. A missing `title`, `steps`, `series` or
 `notes` field falls back to its default, while a field of the wrong type or a malformed series is
 an error. -/
-def ofJsonE (j : Json) : Except String TrainLog := do
+def ofJson (j : Json) : Except String TrainLog := do
   let o ← Json.object "TrainLog JSON" j
   let fieldOr (key : String) (fallback : Json) : Json := (o.get? key).getD fallback
   let title ← Json.string "TrainLog JSON: title" (fieldOr "title" (.str "Training"))
   let steps ← Json.nats "TrainLog JSON: steps" (fieldOr "steps" (.arr #[]))
   let series ← (← Json.array "TrainLog JSON: series" (fieldOr "series" (.arr #[]))).mapM
-    Series.ofJsonE
+    Series.ofJson
   let notes ← (← Json.array "TrainLog JSON: notes" (fieldOr "notes" (.arr #[]))).mapM
     (Json.string "TrainLog JSON: notes")
   pure { title := title, steps := steps, series := series, notes := notes }
@@ -479,7 +459,7 @@ def writeJson (path : System.FilePath) (log : TrainLog) (pretty : Bool := true) 
 
 /-- Read a `TrainLog` from a JSON file. -/
 def readJson (path : System.FilePath) : IO TrainLog := do
-  IO.ofExcept (ofJsonE (← Json.readFile path))
+  IO.ofExcept (ofJson (← Json.readFile path))
 
 end TrainLog
 
@@ -519,4 +499,4 @@ def writeTrainLog (dest : LogDestination) (log : TrainLog) (pretty : Bool := tru
 
 end LogDestination
 
-end TorchLean.Training
+end TorchLean.Trainer

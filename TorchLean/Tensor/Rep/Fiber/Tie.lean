@@ -18,14 +18,13 @@ and for any reducer the resulting differential and VJP are adjoint.
 
 @[expose] public section
 
-namespace TorchLean.Tensor.Rep
+namespace TorchLean.Tensor
 
 open scoped BigOperators
 
 universe u v
 section
 
-open Einops (Fiber)
 open Shape (Coord)
 
 /--
@@ -41,14 +40,14 @@ def Tie.weight {R : Type u} [Storage R]
     (aggregate : (values : Multiset R) → values ≠ 0 → R)
     (f : Coord s → Coord t)
     (fiberNonempty :
-      ∀ outputCoordinate, 0 < Fintype.card (Fiber f outputCoordinate))
-    (inputTensor : Rep R s)
+      ∀ outputCoordinate, 0 < Fintype.card (Tensor.Fiber f outputCoordinate))
+    (inputTensor : Tensor R s)
     (outputCoordinate : Coord t)
-    (inputCoordinate : Fiber f outputCoordinate) : R :=
+    (inputCoordinate : Tensor.Fiber f outputCoordinate) : R :=
   let selectedCoordinates :=
-    (Finset.univ : Finset (Fiber f outputCoordinate)).filter fun coordinate =>
+    (Finset.univ : Finset (Tensor.Fiber f outputCoordinate)).filter fun coordinate =>
       inputTensor coordinate.1 =
-        reduceNonempty aggregate f fiberNonempty inputTensor outputCoordinate
+        reduceFibersNonempty aggregate f fiberNonempty inputTensor outputCoordinate
   if inputCoordinate ∈ selectedCoordinates then
     (selectedCoordinates.card : R)⁻¹
   else
@@ -66,10 +65,10 @@ def Tie.differential {R : Type u} [Storage R]
     (aggregate : (values : Multiset R) → values ≠ 0 → R)
     (f : Coord s → Coord t)
     (fiberNonempty :
-      ∀ outputCoordinate, 0 < Fintype.card (Fiber f outputCoordinate))
-    (inputTensor inputTangent : Rep R s) : Rep R t :=
-  Rep.ofFn fun outputCoordinate =>
-    ∑ inputCoordinate : Fiber f outputCoordinate,
+      ∀ outputCoordinate, 0 < Fintype.card (Tensor.Fiber f outputCoordinate))
+    (inputTensor inputTangent : Tensor R s) : Tensor R t :=
+  Tensor.ofCoordFn fun outputCoordinate =>
+    ∑ inputCoordinate : Tensor.Fiber f outputCoordinate,
       weight aggregate f fiberNonempty inputTensor
           outputCoordinate inputCoordinate *
         inputTangent inputCoordinate.1
@@ -80,16 +79,16 @@ The reverse map adjoint to `differential`.
 Each selected input, one whose value attains the reduced value, receives the same fraction of its
 fiber's output cotangent, and every other input receives zero.
 -/
-def Tie.vjp {R : Type u} [Storage R]
+def Tie.backward {R : Type u} [Storage R]
     [DivisionRing R] [DecidableEq R]
     {s t : Shape}
     (aggregate : (values : Multiset R) → values ≠ 0 → R)
     (f : Coord s → Coord t)
     (fiberNonempty :
-      ∀ outputCoordinate, 0 < Fintype.card (Fiber f outputCoordinate))
-    (inputTensor : Rep R s)
-    (outputCotangent : Rep R t) : Rep R s :=
-  Rep.ofFn fun inputCoordinate =>
+      ∀ outputCoordinate, 0 < Fintype.card (Tensor.Fiber f outputCoordinate))
+    (inputTensor : Tensor R s)
+    (outputCotangent : Tensor R t) : Tensor R s :=
+  Tensor.ofCoordFn fun inputCoordinate =>
     weight aggregate f fiberNonempty inputTensor
         (f inputCoordinate) ⟨inputCoordinate, rfl⟩ *
       outputCotangent (f inputCoordinate)
@@ -112,34 +111,34 @@ theorem Tie.sum_weight
         aggregate values hValues ∈ values)
     (f : Coord s → Coord t)
     (fiberNonempty :
-      ∀ outputCoordinate, 0 < Fintype.card (Fiber f outputCoordinate))
-    (inputTensor : Rep R s)
+      ∀ outputCoordinate, 0 < Fintype.card (Tensor.Fiber f outputCoordinate))
+    (inputTensor : Tensor R s)
     (outputCoordinate : Coord t) :
-    (∑ inputCoordinate : Fiber f outputCoordinate,
+    (∑ inputCoordinate : Tensor.Fiber f outputCoordinate,
         weight aggregate f fiberNonempty inputTensor
           outputCoordinate inputCoordinate) =
       1 := by
   classical
   let selectedCoordinates :=
-    (Finset.univ : Finset (Fiber f outputCoordinate)).filter fun coordinate =>
+    (Finset.univ : Finset (Tensor.Fiber f outputCoordinate)).filter fun coordinate =>
       inputTensor coordinate.1 =
-        reduceNonempty aggregate f fiberNonempty inputTensor outputCoordinate
+        reduceFibersNonempty aggregate f fiberNonempty inputTensor outputCoordinate
   have hReducedValue :
-      reduceNonempty aggregate f fiberNonempty inputTensor outputCoordinate ∈
-        Fiber.values f outputCoordinate inputTensor := by
-    simp only [reduceNonempty, get_ofFn]
+      reduceFibersNonempty aggregate f fiberNonempty inputTensor outputCoordinate ∈
+        Tensor.Fiber.values f outputCoordinate inputTensor := by
+    simp only [reduceFibersNonempty, get_ofCoordFn]
     exact aggregate_mem _ _
   obtain ⟨selectedCoordinate, hSelectedValue⟩ :
-      ∃ coordinate : Fiber f outputCoordinate,
+      ∃ coordinate : Tensor.Fiber f outputCoordinate,
         inputTensor coordinate.1 =
-          reduceNonempty aggregate f fiberNonempty inputTensor
+          reduceFibersNonempty aggregate f fiberNonempty inputTensor
             outputCoordinate := by
-    simpa [Fiber.values] using hReducedValue
+    simpa [Tensor.Fiber.values] using hReducedValue
   have hSelectedCoordinates : selectedCoordinates.Nonempty := by
     exact ⟨selectedCoordinate,
       Finset.mem_filter.mpr ⟨Finset.mem_univ _, hSelectedValue⟩⟩
   change
-    (∑ inputCoordinate : Fiber f outputCoordinate,
+    (∑ inputCoordinate : Tensor.Fiber f outputCoordinate,
       if inputCoordinate ∈ selectedCoordinates then
         (selectedCoordinates.card : R)⁻¹
       else
@@ -158,24 +157,24 @@ The equal-sharing differential and VJP are adjoint under the finite tensor pairi
 The identity is algebraic and holds for every reducer. At a minimum or maximum tie the pair
 describes one symmetric generalized derivative, and the ordinary derivative need not exist there.
 -/
-@[einops_simps] theorem Tie.dot_differential_eq_dot_vjp
+@[einops_simps] theorem Tie.dotProduct_differential_eq_dotProduct_vjp
     {R : Type u} [Storage R] [DivisionRing R] [DecidableEq R] {s t : Shape}
     (aggregate : (values : Multiset R) → values ≠ 0 → R)
     (f : Coord s → Coord t)
     (fiberNonempty :
-      ∀ outputCoordinate, 0 < Fintype.card (Fiber f outputCoordinate))
-    (inputTensor inputTangent : Rep R s)
-    (outputCotangent : Rep R t) :
-    dot
+      ∀ outputCoordinate, 0 < Fintype.card (Tensor.Fiber f outputCoordinate))
+    (inputTensor inputTangent : Tensor R s)
+    (outputCotangent : Tensor R t) :
+    Tensor.dotProduct
         (differential aggregate f fiberNonempty inputTensor
           inputTangent)
         outputCotangent =
-      dot inputTangent
-        (vjp aggregate f fiberNonempty inputTensor
+      Tensor.dotProduct inputTangent
+        (backward aggregate f fiberNonempty inputTensor
           outputCotangent) := by
   classical
-  unfold dot
-  simp only [differential, vjp, get_ofFn,
+  unfold Tensor.dotProduct
+  simp only [differential, backward, get_ofCoordFn,
     Finset.sum_mul, mul_assoc]
   rw [← Fintype.sum_fiberwise f]
   apply Finset.sum_congr rfl
@@ -190,4 +189,4 @@ describes one symmetric generalized derivative, and the ordinary derivative need
 
 end
 
-end TorchLean.Tensor.Rep
+end TorchLean.Tensor

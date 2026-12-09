@@ -26,24 +26,16 @@ norm of each weight matrix as the layer constant. Distances and norms are Mathli
 
 namespace TorchLean
 
-open _root_.TorchLean.Tensor
+open TorchLean.Tensor
 
 /-- Adding the same bias to two linear outputs does not change their L2 distance. -/
 private theorem Linear.dist_eq_contract {inDim outDim : ℕ}
     (layer : Linear ℝ inDim outDim) (x y : Tensor ℝ [inDim]) :
     dist (forward layer x) (forward layer y) =
-      dist (Tensor.contract layer.weights x _ _ [outDim] .matVec)
-          (Tensor.contract layer.weights y _ _ [outDim] .matVec) := by
+      dist (Tensor.contract layer.weight x _ _ [outDim] .matvec)
+          (Tensor.contract layer.weight y _ _ [outDim] .matvec) := by
   unfold forward
   rw [dist_eq_norm, dist_eq_norm, add_sub_add_right_eq_sub]
-
-/-- The Frobenius norm of a nonzero weight matrix is positive. -/
-theorem Linear.norm_weights_pos {inDim outDim : ℕ}
-    (layer : Linear ℝ inDim outDim)
-    (h_weights_nonzero : layer.weights ≠ Tensor.full _ (0 : ℝ)) :
-    0 < ‖layer.weights‖ := by
-  rw [Tensor.full_zero_eq_zero] at h_weights_nonzero
-  exact norm_pos_iff.2 h_weights_nonzero
 
 /--
 A linear layer is Lipschitz in L2 with the Frobenius norm of its weights as constant, an upper
@@ -51,9 +43,9 @@ bound on the spectral norm. The bias cancels in the difference of two outputs.
 -/
 theorem Linear.dist_forward_le {inDim outDim : ℕ}
     (layer : Linear ℝ inDim outDim) (x y : Tensor ℝ [inDim]) :
-    dist (forward layer x) (forward layer y) ≤ ‖layer.weights‖ * dist x y := by
+    dist (forward layer x) (forward layer y) ≤ ‖layer.weight‖ * dist x y := by
   rw [dist_eq_contract]
-  exact Tensor.l2Dist_matVec_le layer.weights x y
+  exact Tensor.dist_contract_matvec_le layer.weight x y
 
 /-- A two-layer ReLU MLP is Lipschitz in L2, with the product of the Frobenius norms of its two
 weight matrices as constant.
@@ -65,19 +57,12 @@ theorem MLP.forward_dist_le {inDim hidDim outDim : ℕ}
     (l1 : Linear ℝ inDim hidDim)
     (l2 : Linear ℝ hidDim outDim) (x y : Tensor ℝ [inDim]) :
     dist (forward l1 l2 x) (forward l1 l2 y) ≤
-      (‖l2.weights‖ * ‖l1.weights‖) * dist x y := by
-  have hL2 := norm_nonneg l2.weights
+      (‖l2.weight‖ * ‖l1.weight‖) * dist x y := by
   unfold forward
-  calc dist (Linear.forward l2 (Tensor.relu (Linear.forward l1 x)))
-        (Linear.forward l2 (Tensor.relu (Linear.forward l1 y)))
-      ≤ ‖l2.weights‖ * dist
-          (Tensor.relu (Linear.forward l1 x))
-          (Tensor.relu (Linear.forward l1 y)) := Linear.dist_forward_le l2 _ _
-    _ ≤ ‖l2.weights‖ * dist (Linear.forward l1 x) (Linear.forward l1 y) :=
-        mul_le_mul_of_nonneg_left (Tensor.l2Dist_relu_le _ _) hL2
-    _ ≤ ‖l2.weights‖ * (‖l1.weights‖ * dist x y) :=
-        mul_le_mul_of_nonneg_left (Linear.dist_forward_le l1 x y) hL2
-    _ = _ := by ring
+  exact Tensor.dist_comp_le (fun x => Tensor.relu (Linear.forward l1 x)) (Linear.forward l2)
+    ‖l1.weight‖ ‖l2.weight‖
+    (fun x y => (Tensor.dist_relu_le _ _).trans (Linear.dist_forward_le l1 x y))
+    (Linear.dist_forward_le l2) (norm_nonneg _) x y
 
 /--
 A two-layer ReLU MLP is `Robustness.IsLipschitzContinuous` in L2, with the product of the
@@ -93,7 +78,7 @@ theorem MLP.forward_lipschitz {inDim hidDim outDim : ℕ}
       (f := fun x => forward l1 l2 x)
       (norm₁ := (‖·‖))
       (norm₂ := (‖·‖))
-      (‖l2.weights‖ * ‖l1.weights‖) := by
+      (‖l2.weight‖ * ‖l1.weight‖) := by
   intro x y
   simpa [Robustness.distance, dist_eq_norm] using
     forward_dist_le l1 l2 x y

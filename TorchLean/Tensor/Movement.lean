@@ -18,7 +18,7 @@ public import TorchLean.Tensor.Rep.Segment
 
 These operators take the axes they act on as `Fin s.rank` arguments and work at every rank. Each
 output entry of an operator in the table, of `sliceBackward` or of `padBackward` is an input entry
-or a constant (the padding value of `pad`, the coordinates of `indices`, the zeros of
+or a constant (the padding value of `pad`, the coordinates of `broadcastedIota`, the zeros of
 `sliceBackward`), so they do no arithmetic and add no rounding. Each operator in the table has a
 read lemma `op_apply` that gives its value at an output coordinate.
 
@@ -27,27 +27,31 @@ read lemma `op_apply` that gives its value at an output coordinate.
 | `broadcast x t dims` | `expand`, `unsqueeze` | `broadcast_in_dim` |
 | `permute x σ out` | `permute` | `transpose` |
 | `reshape x t` | `reshape` | `reshape` |
-| `slice x dims starts stops steps` | `x[a:b:c]`, `narrow` | `slice` |
+| `slice x dims starts stops steps` | `x[a:b:c]` | `slice` |
+| `narrow x dim start length` | `narrow` | `slice_in_dim` |
 | `pad x low high interior value` | `F.pad` (constant) | `pad` |
 | `cat dim sizes xs out` | `cat` | `concatenate` |
 | `flip x dims` | `flip` | `rev` |
-| `indices s dim` | `arange`, broadcast | `iota` |
+| `broadcastedIota s dim` | `arange`, broadcast | `iota` |
 | `gather x dims batchDims indices out` | `gather`, `index_select`, `embedding` | `gather` |
 
 `sliceBackward`, the pullback of `slice`, writes each upstream entry back where the slice read it
 and zero elsewhere. `padBackward`, the pullback of `pad` to its input, reads the upstream entry at
-`padPosition`, where `pad` placed the input entry (`pad_padPosition`). `reduceBroadcast dims h`,
-the pullback of `broadcast`, is the one operator here that adds. It sums over each axis of `t`
-that no axis of `s` is placed at and over each repeated axis of extent one, one zero-seeded sum
-per axis, by recursion over the axes of `t`. PyTorch's right-aligned placement of
-`cb : CanBroadcastTo s t` is `cb.dims`, and at `s = t` the reduction returns its argument
-(`reduceBroadcast_self`).
+`padPosition`, where `pad` placed the input entry (`pad_padPosition`). `resizeAlong`, which fits
+one axis to a length by trimming its end or padding it with zeros, reads its input through two
+splittings of the coordinates into an index along that axis and the others, and swapping them is
+its pullback. `broadcastBackward dims h`, the pullback of `broadcast`, is the one operator here that
+adds. It sums over each axis of `t` that no axis of `s` is placed at and over each repeated axis of
+extent one, one zero-seeded sum per axis, by recursion over the axes of `t`. PyTorch's
+right-aligned placement of `cb : CanBroadcastTo s t` is `cb.dims`. At `s = t` the only placement
+is the identity, where `broadcast` and the reduction return their argument (`broadcast_self`,
+`broadcastBackward_self`).
 
 `reshape` is `Tensor.reshape`, and `reshape_apply` reads it. `permute`, `cat` and `gather` take
 their output shape `out` as an argument with a proof that it is the shape they compute, which the
 `tensor_shape` tactic supplies by default. Compiled code computes `permute` through
-`permuteFast_eq`, one pass over the flat output that reads each entry at its strided flat
-index (`weightedIndex_permute`). `cat` is the family concatenation `Tensor.Rep.concatenateAxes`,
+`permute_eq_permuteFast`, one pass over the flat output that reads each entry at its strided flat
+index (`weightedIndex_permute`). `cat` is the family concatenation `Tensor.concatAxis`,
 with the axes before `dim` leading and the axes after it trailing.
 
 The `index_*` lemmas give the indices of the coordinates that `Coord.setEquiv`,
@@ -60,16 +64,13 @@ is `gather` along one axis that batches every other axis with itself (`Shape.sel
 `Shape.selectBatch`, `selectIndices`), and a scatter-add along one axis scatters over every axis
 at the index tuples of `selectSources`.
 
-Each operator is a hand transcription of the PyTorch and JAX semantics in the table. The capture
-tests `test_data_movement` and `test_constant_index_gather_and_scatter_match_eager_words` in
-`scripts/checks/ir_capture_pytorch_operators.py` compare `pad`, `flip`, `broadcast`, `slice`,
-`cat`, `permute`, `reshape` and `gather` with eager PyTorch, and
-`test_data_movement_and_contraction` in `scripts/checks/ir_capture_jax_operators.py` compares
-`slice`, `pad`, `flip`, `cat` and `broadcast` with eager JAX. An imported index outside its axis
-stops the run, as torch raises (`test_runtime_index_outside_its_axis_fails_execution`).
+Each operator is a hand transcription of the PyTorch and JAX semantics in the table. An imported
+index outside its axis stops the run, as torch raises.
 -/
 
 @[expose] public section
+
+universe u v w x
 
 open TorchLean.Shape.Coord (linearize unlinearize)
 open TorchLean.Shape (rank rank_cons)
@@ -180,18 +181,16 @@ namespace TorchLean.Tensor
 
 open Shape (Coord)
 
-variable {α : Type} [Storage α] {s : Shape}
+variable {α : Type u} [Storage α] {s : Shape}
 
 /-! ## Broadcasting -/
 
-/-- Broadcast `x` to the shape `t`, placing axis `i` of `x` at axis `dims i` of `t`. The result
-is constant along the other axes of `t`, and an axis of extent one is repeated along its target
-axis. -/
+/-- Broadcast `x` to the shape `t`, placing axis `i` of `x` at axis `dims i` of `t`: the pull along
+`broadcastSource dims h` (`TorchLean.Tensor.Axes`). The result is constant along the other axes of
+`t`, and an axis of extent one is repeated along its target axis. -/
 def broadcast (x : Tensor α s) (t : Shape) (dims : Fin s.rank → Fin t.rank)
     (h : Shape.BroadcastDims s t dims) : Tensor α t :=
-  Rep.pull (fun c => Shape.Coord.ofFun fun i =>
-    if hi : s.extent i = 1 then ⟨0, by omega⟩
-    else Fin.cast ((h.extent_eq i).resolve_left hi).symm (Shape.Coord.get c (dims i))) x
+  Tensor.pull (broadcastSource dims h) x
 
 /-- An output coordinate of `broadcast` reads `x` at its indices along the axes `dims i`, and at
 index zero along each axis of extent one. -/
@@ -200,7 +199,7 @@ index zero along each axis of extent one. -/
     broadcast x t dims h c = x (Shape.Coord.ofFun fun i =>
       if hi : s.extent i = 1 then ⟨0, by omega⟩
       else Fin.cast ((h.extent_eq i).resolve_left hi).symm (Shape.Coord.get c (dims i))) :=
-  Rep.pull_apply _ x c
+  Tensor.pull_apply _ x c
 
 /-- When no axis of extent one has to be repeated, `broadcast` reads `x` at the indices along the
 axes `dims i`. -/
@@ -220,9 +219,16 @@ theorem broadcast_apply_of_extent_eq {t : Shape} (x : Tensor α s) (dims : Fin s
     omega
   · rfl
 
+end TorchLean.Tensor
+
+namespace TorchLean.Shape.CanBroadcastTo
+open TorchLean.Tensor
+open TorchLean.Shape (Coord)
+variable {α : Type u} [Storage α] {s : Shape}
+
 /-- `Shape.CanBroadcastTo` in the list form used by the internal representation: after padding the
 source with leading ones to the target rank, extents agree pointwise or the source extent is one. -/
-theorem _root_.TorchLean.Shape.CanBroadcastTo.forall₂_toList {s₁ s₂ : Shape}
+theorem forall₂_toList {s₁ s₂ : Shape}
     (h : Shape.CanBroadcastTo s₁ s₂) :
     List.Forall₂ (fun a b => a = b ∨ a = 1)
       (Shape.padLeft (s₂.rank - s₁.rank) s₁) s₂ := by
@@ -260,13 +266,13 @@ theorem _root_.TorchLean.Shape.CanBroadcastTo.forall₂_toList {s₁ s₂ : Shap
 
 /-- The right-aligned placement of `CanBroadcastTo s t`, as in PyTorch's `broadcast_to`: axis `i`
 of `s` goes to axis `i + (t.rank - s.rank)` of `t`. -/
-def _root_.TorchLean.Shape.CanBroadcastTo.dims {s t : Shape} (h : Shape.CanBroadcastTo s t) :
+def dims {s t : Shape} (h : Shape.CanBroadcastTo s t) :
     Fin s.rank → Fin t.rank :=
   fun i => ⟨i.val + (t.rank - s.rank), by have := h.rank_le; omega⟩
 
 /-- Right-aligned broadcasting places axis `i` of `s` at axis `i + (t.rank - s.rank)` of `t`, and
 each extent of `s` is one or the extent there. -/
-theorem _root_.TorchLean.Shape.CanBroadcastTo.broadcastDims {s t : Shape}
+theorem broadcastDims {s t : Shape}
     (h : Shape.CanBroadcastTo s t) :
     Shape.BroadcastDims s t h.dims where
   strictMono a b hab := by
@@ -286,23 +292,24 @@ theorem _root_.TorchLean.Shape.CanBroadcastTo.broadcastDims {s t : Shape}
     · exact Or.inr hpad
     · exact Or.inl hpad
 
-/-- Broadcasting a tensor to its own shape returns it. -/
-@[simp] theorem broadcast_self (x : Tensor α s) (h : Shape.CanBroadcastTo s s) :
-    broadcast x s h.dims h.broadcastDims = x := by
-  apply Rep.ext
-  intro c
-  rw [broadcast_apply]
-  congr 1
-  apply Shape.Coord.ext_val
-  intro i
-  simp only [Shape.Coord.get_ofFun]
-  split_ifs with hi
-  · have := (Shape.Coord.get c i).isLt
-    show 0 = (Shape.Coord.get c i).val
-    omega
-  · show (Shape.Coord.get c (h.dims i)).val = (Shape.Coord.get c i).val
-    rw [Shape.Coord.val_get, Shape.Coord.val_get]
-    simp [Shape.CanBroadcastTo.dims]
+end TorchLean.Shape.CanBroadcastTo
+
+namespace TorchLean.Tensor
+open Shape (Coord)
+variable {α : Type u} [Storage α] {s : Shape}
+
+/-- Broadcasting a tensor to its own shape returns it, at every placement of its axes in itself
+(the identity is the only one). -/
+@[simp] theorem broadcast_self (x : Tensor α s) (dims : Fin s.rank → Fin s.rank)
+    (h : Shape.BroadcastDims s s dims) : broadcast x s dims h = x :=
+  Tensor.ext fun c => (Tensor.pull_apply _ x c).trans (congrArg x (broadcastSource_self dims h c))
+
+end TorchLean.Tensor
+
+namespace TorchLean.Tensor
+open Shape (Coord)
+-- `Tensor.reduce` and its scalar dictionaries are at `Type`.
+variable {α : Type} [Storage α] {s : Shape}
 
 /-- The pullback of `broadcast x t dims h`, by recursion over the axes of `t`. An outermost axis of
 `t` with no axis of `s` placed at it is summed away, and one with an axis of the same extent placed
@@ -310,33 +317,34 @@ at it passes through slice by slice. One with an axis of extent one placed at it
 extent, is summed and kept as a singleton. Every sum adds the slices in order from zero, even at
 extent one or zero. Over a commutative additive monoid it sums each fiber of the coordinate map of
 `broadcast`, and over the reals it is the adjoint of `broadcast`
-(`reduceBroadcast_apply` and `inner_broadcast` in
+(`broadcastBackward_apply` and `inner_broadcast` in
 `TorchLean.Tensor.Movement.BroadcastAdjoint`). -/
-def reduceBroadcast [Add α] [Zero α] :
+def broadcastBackward [Add α] [Zero α] :
     {s t : Shape} → (dims : Fin s.rank → Fin t.rank) → Shape.BroadcastDims s t dims →
       Tensor α t → Tensor α s
   | .scalar, .scalar, _, _, g => g
   | .dim _ _, .scalar, dims, _, _ => (dims ⟨0, Nat.succ_pos _⟩).elim0
   | .scalar, .dim _ t, _, _, g =>
-      reduceBroadcast (fun i => i.elim0) (Shape.BroadcastDims.scalar t)
+      broadcastBackward (fun i => i.elim0) (Shape.BroadcastDims.scalar t)
         (castShape (reduce .sum g [⟨0, Nat.succ_pos _⟩] false) (Shape.reduce_singleton _ _))
   | .dim m _, .dim n _, dims, h, g =>
       if placed : (dims ⟨0, Nat.succ_pos _⟩).val = 0 then
         if hExtent : m = n then
-          Tensor.dim fun i => reduceBroadcast _ h.tail (Tensor.unstack g (Fin.cast hExtent i))
+          Tensor.stackLeading fun i =>
+              broadcastBackward _ h.tail (Tensor.unstack g (Fin.cast hExtent i))
         else
-          let summed := reduceBroadcast _ h.tail
+          let summed := broadcastBackward _ h.tail
             (castShape (reduce .sum g [⟨0, Nat.succ_pos _⟩] false) (Shape.reduce_singleton _ _))
-          Tensor.dim fun _ => summed
+          Tensor.stackLeading fun _ => summed
       else
-        reduceBroadcast _ (h.shift (h.avoids_of_head placed))
+        broadcastBackward _ (h.shift (h.avoids_of_head placed))
           (castShape (reduce .sum g [⟨0, Nat.succ_pos _⟩] false) (Shape.reduce_singleton _ _))
 
-/-- A map of scalars that preserves zero and addition commutes with `reduceBroadcast`. -/
-theorem map_reduceBroadcast {β : Type} [Add α] [Zero α] [Storage β] [Add β] [Zero β] (f : α → β)
+/-- A map of scalars that preserves zero and addition commutes with `broadcastBackward`. -/
+theorem map_broadcastBackward {β : Type} [Add α] [Zero α] [Storage β] [Add β] [Zero β] (f : α → β)
     (zero : f 0 = 0) (add : ∀ a b, f (a + b) = f a + f b) {t : Shape}
     (dims : Fin s.rank → Fin t.rank) (h : Shape.BroadcastDims s t dims) (g : Tensor α t) :
-    map f (reduceBroadcast dims h g) = reduceBroadcast dims h (map f g) := by
+    map f (broadcastBackward dims h g) = broadcastBackward dims h (map f g) := by
   have columns {n : Nat} {inner : Shape} (t : Tensor α (.dim n inner)) :
       map f (castShape (target := inner) (reduce .sum t [⟨0, Nat.succ_pos _⟩] false)
           (Shape.reduce_singleton _ _)) =
@@ -344,59 +352,59 @@ theorem map_reduceBroadcast {β : Type} [Add α] [Zero α] [Storage β] [Add β]
           (Shape.reduce_singleton _ _) := by
     rw [← map_reduce_sum f zero add]
     exact map_castShape f _ _
-  induction dims, h, g using reduceBroadcast.induct with
+  induction dims, h, g using broadcastBackward.induct with
   | case1 => rfl
   | case2 _ _ _ dims => exact (dims ⟨0, Nat.succ_pos _⟩).elim0
-  | case3 _ _ _ _ _ ih => rw [reduceBroadcast, reduceBroadcast, ih, columns]
+  | case3 _ _ _ _ _ ih => rw [broadcastBackward, broadcastBackward, ih, columns]
   | case4 _ _ _ _ _ _ placed ih =>
-      rw [reduceBroadcast, reduceBroadcast, dite_eq_left placed, dite_eq_left placed,
-        dite_eq_left rfl, dite_eq_left rfl, map_dim]
+      rw [broadcastBackward, broadcastBackward, dite_eq_left placed, dite_eq_left placed,
+        dite_eq_left rfl, dite_eq_left rfl, map_stackLeading]
       simp only [unstack_map, ih]
   | case5 _ _ _ _ hExtent _ _ _ placed ih =>
-      rw [reduceBroadcast, reduceBroadcast, dite_eq_left placed, dite_eq_left placed,
-        dite_eq_right hExtent, dite_eq_right hExtent, map_dim, ih, columns]
+      rw [broadcastBackward, broadcastBackward, dite_eq_left placed, dite_eq_left placed,
+        dite_eq_right hExtent, dite_eq_right hExtent, map_stackLeading, ih, columns]
   | case6 _ _ _ _ _ _ _ unplaced ih =>
-      rw [reduceBroadcast, reduceBroadcast, dite_eq_right unplaced, dite_eq_right unplaced, ih,
+      rw [broadcastBackward, broadcastBackward, dite_eq_right unplaced, dite_eq_right unplaced, ih,
         columns]
 
 /-- A property of scalars that holds at zero and is closed under addition holds at every entry
-of `reduceBroadcast` of a tensor whose entries all have it. -/
-theorem reduceBroadcast_induction [Add α] [Zero α] (p : α → Prop)
+of `broadcastBackward` of a tensor whose entries all have it. -/
+theorem broadcastBackward_induction [Add α] [Zero α] (p : α → Prop)
     (hom : ∀ a b, p a → p b → p (a + b)) (unit : p 0) {t : Shape}
     (dims : Fin s.rank → Fin t.rank) (h : Shape.BroadcastDims s t dims) (g : Tensor α t)
-    (base : ∀ c, p (g c)) (c : s.Coord) : p (reduceBroadcast dims h g c) := by
+    (base : ∀ c, p (g c)) (c : s.Coord) : p (broadcastBackward dims h g c) := by
   let _ : Add {a // p a} := ⟨fun a b => ⟨a + b, hom _ _ a.2 b.2⟩⟩
   let _ : Zero {a // p a} := ⟨⟨0, unit⟩⟩
-  let lifted : Tensor {a // p a} t := Rep.ofFn fun c => ⟨g c, base c⟩
-  have values : map Subtype.val lifted = g := Rep.ext fun c => by simp [lifted]
-  have reduced := map_reduceBroadcast Subtype.val rfl (fun _ _ => rfl) dims h lifted
+  let lifted : Tensor {a // p a} t := Tensor.ofCoordFn fun c => ⟨g c, base c⟩
+  have values : map Subtype.val lifted = g := Tensor.ext fun c => by simp [lifted]
+  have reduced := map_broadcastBackward Subtype.val rfl (fun _ _ => rfl) dims h lifted
   rw [values] at reduced
   rw [← reduced, Tensor.map_apply]
-  exact (reduceBroadcast dims h lifted c).2
+  exact (broadcastBackward dims h lifted c).2
 
-/-- `reduceBroadcast` at a placement of `s` into itself that keeps each axis in place returns its
-argument. -/
-private theorem reduceBroadcast_eq_self [Add α] [Zero α] :
-    {s : Shape} → (dims : Fin s.rank → Fin s.rank) → (h : Shape.BroadcastDims s s dims) →
-      (∀ i, (dims i).val = i.val) → (g : Tensor α s) → reduceBroadcast dims h g = g
-  | .scalar, _, _, _, _ => rfl
-  | .dim _ inner, dims, h, hd, g => by
-      have placed : (dims ⟨0, Nat.succ_pos _⟩).val = 0 := hd _
-      rw [reduceBroadcast, dite_eq_left placed, dite_eq_left rfl]
-      apply Rep.ext
+/-- `broadcastBackward` at a placement of `s` into itself returns its argument: the placement is the
+identity, so each axis passes through slice by slice. -/
+theorem broadcastBackward_self [Add α] [Zero α] :
+    {s : Shape} → (g : Tensor α s) → (dims : Fin s.rank → Fin s.rank) →
+      (h : Shape.BroadcastDims s s dims) → broadcastBackward dims h g = g
+  | .scalar, _, _, _ => rfl
+  | .dim _ inner, g, dims, h => by
+      have placed : (dims ⟨0, Nat.succ_pos _⟩).val = 0 :=
+        congrArg Fin.val (congrFun h.eq_id _)
+      rw [broadcastBackward, dite_eq_left placed, dite_eq_left rfl]
+      apply Tensor.ext
       rintro ⟨outer, coordinate⟩
-      rw [Tensor.dim_apply]
-      change (reduceBroadcast _ h.tail (Tensor.unstack g outer)) coordinate = g (outer, coordinate)
-      rw [reduceBroadcast_eq_self _ h.tail (fun j => by
-        have e := hd j.succ
-        simp only [Shape.BroadcastDims.shiftDims, Fin.val_succ, Shape.rank_cons] at e ⊢; omega)
-        (Tensor.unstack g outer)]
+      rw [Tensor.stackLeading_apply]
+      change (broadcastBackward _ h.tail (Tensor.unstack g outer)) coordinate =
+          g (outer, coordinate)
+      rw [broadcastBackward_self (Tensor.unstack g outer) _ h.tail]
       exact Tensor.unstack_apply g outer coordinate
 
-/-- `reduceBroadcast` at the placement of `s` into itself returns its argument. -/
-theorem reduceBroadcast_self [Add α] [Zero α] (g : Tensor α s) (h : Shape.CanBroadcastTo s s) :
-    reduceBroadcast h.dims h.broadcastDims g = g :=
-  reduceBroadcast_eq_self _ _ (fun i => show i.val + (s.rank - s.rank) = i.val by omega) g
+end TorchLean.Tensor
+
+namespace TorchLean.Tensor
+open Shape (Coord)
+variable {α : Type u} [Storage α] {s : Shape}
 
 /-! ## Permutation -/
 
@@ -404,7 +412,7 @@ theorem reduceBroadcast_self [Add α] [Zero α] (g : Tensor α s) (h : Shape.Can
 PyTorch's `x.permute(σ 0, ..., σ (r - 1))`. -/
 def permute (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank)) (out : Shape)
     (hout : out = s.permute σ := by tensor_shape) : Tensor α out :=
-  Rep.pull (fun c => Shape.Coord.ofFun fun j =>
+  Tensor.pull (fun c => Shape.Coord.ofFun fun j =>
     Fin.cast (s.extent_permute_symm σ j)
       (Shape.Coord.get (Shape.Coord.reindexEq hout c) ((σ.symm j).cast (s.rank_permute σ).symm))) x
 
@@ -415,7 +423,7 @@ def permute (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank)) (out : Shape)
       Fin.cast (s.extent_permute_symm σ j)
         (Shape.Coord.get (Shape.Coord.reindexEq hout c)
           ((σ.symm j).cast (s.rank_permute σ).symm))) :=
-  Rep.pull_apply _ x c
+  Tensor.pull_apply _ x c
 
 /-- Permuting `permute x σ out hout` by `s.unpermute σ hout` back into `s` returns `x`. -/
 theorem permute_unpermute (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank)) {out : Shape}
@@ -423,7 +431,7 @@ theorem permute_unpermute (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank)) {out 
     permute (permute x σ out hout) (s.unpermute σ hout) s (s.permute_unpermute σ hout).symm =
       x := by
   subst hout
-  refine Rep.ext fun c => ?_
+  refine Tensor.ext fun c => ?_
   rw [permute_apply, permute_apply]
   congr 1
   apply Shape.Coord.ext_index
@@ -433,12 +441,27 @@ theorem permute_unpermute (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank)) {out 
     Shape.Coord.index_ofFun]
   simp [Shape.unpermute, Equiv.permCongr_def]
 
+/-- Permuting `x` into `out` by the permutation that undoes `s.unpermute σ hout` is permuting it by
+`σ`. -/
+theorem permute_unpermute_unpermute (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank)) {out : Shape}
+    (hout : out = s.permute σ) (h : s = out.permute (s.unpermute σ hout)) :
+    permute x (out.unpermute (s.unpermute σ hout) h) out (out.permute_unpermute _ h).symm =
+      permute x σ out hout := by
+  have := permute_unpermute (permute x σ out hout) (s.unpermute σ hout) h
+  rwa [permute_unpermute x σ hout] at this
+
+end TorchLean.Tensor
+
+namespace TorchLean.Shape.Coord
+open TorchLean.Shape (Coord)
+variable {α : Type u} [Storage α] {s : Shape}
+
 /-- Map an output coordinate back to the input coordinate of an adjacent-axis swap.
 
 At depth zero, an output coordinate `(j, i, rest)` reads `(i, j, rest)`. At greater
 depths, the preceding coordinates stay fixed. If there are fewer than two axes
 left to exchange, the coordinate stays unchanged, as in `Shape.swapAdjacentAtDepth`. -/
-def _root_.TorchLean.Shape.Coord.swapAdjacentAtDepth (shape : Shape) (depth : Nat) :
+def swapAdjacentAtDepth (shape : Shape) (depth : Nat) :
     (shape.swapAdjacentAtDepth depth).Coord → shape.Coord :=
   match depth, shape with
   | 0, .dim _ (.dim _ _) =>
@@ -451,7 +474,7 @@ def _root_.TorchLean.Shape.Coord.swapAdjacentAtDepth (shape : Shape) (depth : Na
   | 0, .dim _ .scalar => id
 
 /-- The source coordinate of an adjacent-axis swap swaps the indices at `depth`. -/
-theorem _root_.TorchLean.Shape.Coord.toList_swapAdjacentAtDepth (s : Shape) (depth : Nat)
+theorem toList_swapAdjacentAtDepth (s : Shape) (depth : Nat)
     (c : (s.swapAdjacentAtDepth depth).Coord) :
     Shape.Coord.toList s (Coord.swapAdjacentAtDepth s depth c) =
       Shape.swapAdjacentAtDepth (Shape.Coord.toList _ c) depth := by
@@ -465,6 +488,12 @@ theorem _root_.TorchLean.Shape.Coord.toList_swapAdjacentAtDepth (s : Shape) (dep
       match s with
       | .scalar => rfl
       | .dim _ s => exact congrArg (c.1.val :: ·) (ih s c.2)
+
+end TorchLean.Shape.Coord
+
+namespace TorchLean.Tensor
+open Shape (Coord)
+variable {α : Type u} [Storage α] {s : Shape}
 
 /-- The source coordinate of an adjacent swap reads the swapped position. -/
 private theorem index_swapAdjacentAtDepth : (depth : Nat) → (s : Shape) →
@@ -548,7 +577,7 @@ theorem permute_adjacentSwap_of_rank_le (tensor : Tensor α s) (depth : Nat)
     (h : s.rank ≤ depth + 1)
     (hout : s = s.permute (s.adjacentSwap depth)) :
     permute tensor (s.adjacentSwap depth) s hout = tensor := by
-  apply Rep.ext
+  apply Tensor.ext
   intro c
   rw [permute_adjacentSwap_apply]
   congr 1
@@ -584,33 +613,39 @@ def permuteFast {s : Shape} (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank))
     (out : Shape) (hout : out = s.permute σ) : Tensor α out :=
   let axes := List.ofFn fun k : Fin out.rank =>
     (out.stride k, s.stride (σ (k.cast ((congrArg Shape.rank hout).trans (s.rank_permute σ)))))
-  Rep.pullFlat (fun o => ⟨Shape.weightedIndex axes o.val, by
+  Tensor.pullFlat (fun o => ⟨Shape.weightedIndex axes o.val, by
     rw [weightedIndex_permute σ out hout o]
     exact (Coord.linearize _).isLt⟩) x
 
 /-- Compiled code computes `permute` with `permuteFast`. -/
-@[csimp] theorem permuteFast_eq : @permute = @permuteFast := by
+@[csimp] theorem permute_eq_permuteFast : @permute = @permuteFast := by
   funext α _ s x σ out hout
-  exact (Rep.pullFlat_eq_pull _ _ (fun o => Fin.ext (weightedIndex_permute σ out hout o))
+  exact (Tensor.pullFlat_eq_pull _ _ (fun o => Fin.ext (weightedIndex_permute σ out hout o))
     x).symm
 
 /-! ## Reshaping -/
 
-/-- An output coordinate of `reshape` reads `x` at the coordinate with the same row-major index. -/
-@[simp] theorem reshape_apply (x : Tensor α s) (t : Shape) (h : s.size = t.size) (c : t.Coord) :
-    reshape x t h c = x (Coord.unlinearize (Fin.cast h.symm (Coord.linearize c))) :=
-  Rep.reshape_apply _ x c
+/-- A reshape reads the coordinate with the same row-major index. -/
+theorem reshape_apply_of_val {t : Shape} (y : Tensor α s) (h : s.size = t.size)
+    (i : t.Coord) (c : s.Coord)
+    (hv : (Coord.linearize i).val = (Coord.linearize c).val) :
+    reshape y t h i = y c := by
+  rw [reshape_apply]
+  congr 1
+  apply Coord.linearize_injective
+  rw [Coord.linearize_unlinearize]
+  exact Fin.ext (by simp [hv])
 
 /-! ## Slicing -/
 
 /-- Slice `x` along the axes `dims` at once: along `dims[k]` keep the indices
 `starts[k], starts[k] + steps[k], ...` below `stops[k]`, as in `x[a:b:c]`. The other axes are
 kept whole. Torch 2.8.0 clamps a stop past the end, so `torch.arange(5)[1:9]` has 4 entries, and
-`SliceValid` refuses that stop here. -/
+`SliceValid` rejects that stop here. -/
 def slice (x : Tensor α s) (dims : List (Fin s.rank)) (starts stops steps : List Nat)
     (h : Shape.SliceValid s dims starts stops steps) :
     Tensor α (s.slice dims starts stops steps) :=
-  Rep.pull (fun c => Shape.Coord.ofFun fun d =>
+  Tensor.pull (fun c => Shape.Coord.ofFun fun d =>
     ⟨Shape.valueAt dims starts 0 d + Shape.valueAt dims steps 1 d *
         (Shape.Coord.get c (d.cast (s.rank_slice dims starts stops steps).symm)).val,
       h.add_mul_lt d _⟩) x
@@ -625,13 +660,13 @@ unlisted axis. -/
       ⟨Shape.valueAt dims starts 0 d + Shape.valueAt dims steps 1 d *
           (Shape.Coord.get c (d.cast (s.rank_slice dims starts stops steps).symm)).val,
         h.add_mul_lt d _⟩) :=
-  Rep.pull_apply _ x c
+  Tensor.pull_apply _ x c
 
 /-- The pullback of `slice x dims starts stops steps` at `g`: an entry read by the slice receives
 the upstream entry that read it, and every other entry zero. -/
 def sliceBackward [Zero α] (dims : List (Fin s.rank)) (starts stops steps : List Nat)
     (g : Tensor α (s.slice dims starts stops steps)) : Tensor α s :=
-  Rep.ofFn fun c =>
+  Tensor.ofCoordFn fun c =>
     if hc : ∀ d : Fin (s.slice dims starts stops steps).rank,
         let e := d.cast (s.rank_slice dims starts stops steps)
         Shape.valueAt dims starts 0 e ≤ (Shape.Coord.get c e).val ∧
@@ -653,7 +688,7 @@ def sliceBackward [Zero α] (dims : List (Fin s.rank)) (starts stops steps : Lis
 is `slice`). -/
 def pad (x : Tensor α s) (low high interior : Fin s.rank → Nat) (value : α) :
     Tensor α (s.pad low high interior) :=
-  Rep.ofFn fun c =>
+  Tensor.ofCoordFn fun c =>
     if h : ∀ d, low d ≤ (Shape.Coord.get c (d.cast (s.rank_pad low high interior).symm)).val ∧
         ((Shape.Coord.get c (d.cast (s.rank_pad low high interior).symm)).val - low d) %
           (interior d + 1) = 0 ∧
@@ -678,7 +713,7 @@ theorem pad_apply (x : Tensor α s) (low high interior : Fin s.rank → Nat) (va
           ⟨((Shape.Coord.get c (d.cast (s.rank_pad low high interior).symm)).val - low d) /
             (interior d + 1), (h d).2.2⟩)
       else value :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 /-- An input index `i` of an axis of extent `n` lands at `low + (interior + 1) * i`, inside the
 padded extent. -/
@@ -733,13 +768,13 @@ theorem pad_padPosition (x : Tensor α s) (low high interior : Fin s.rank → Na
 placed the input entry (`padPosition`). -/
 def padBackward (low high interior : Fin s.rank → Nat) (g : Tensor α (s.pad low high interior)) :
     Tensor α s :=
-  Rep.ofFn fun c => g (padPosition low high interior c)
+  Tensor.ofCoordFn fun c => g (padPosition low high interior c)
 
 /-- Entry `c` of `padBackward low high interior g` is `g` at `padPosition low high interior c`. -/
 @[simp] theorem padBackward_apply (low high interior : Fin s.rank → Nat)
     (g : Tensor α (s.pad low high interior)) (c : s.Coord) :
     padBackward low high interior g c = g (padPosition low high interior c) :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 /-! ## Indices through the coordinate equivalences -/
 
@@ -755,8 +790,15 @@ private theorem ite_add_one (k a : Nat) :
     (if k + 1 < a + 1 then k + 1 else k + 1 + 1) = (if k < a then k else k + 1) + 1 := by
   split_ifs <;> omega
 
+end TorchLean.Tensor
+
+namespace TorchLean.Shape.Coord
+open TorchLean.Tensor
+open TorchLean.Shape (Coord)
+variable {α : Type u} [Storage α] {s : Shape}
+
 /-- The index along `axis` is the first component of `Shape.Coord.setEquiv`. -/
-theorem _root_.TorchLean.Shape.Coord.val_setEquiv_fst : (axis : Nat) → {shape : Shape} →
+theorem val_setEquiv_fst : (axis : Nat) → {shape : Shape} →
     [_h : Shape.AxisInBounds axis shape] → (count : Nat) →
     (c : Shape.Coord (shape.set axis count)) →
     (Coord.setEquiv axis (shape := shape) count c).1.val =
@@ -769,7 +811,7 @@ theorem _root_.TorchLean.Shape.Coord.val_setEquiv_fst : (axis : Nat) → {shape 
 
 /-- The other indices, in order, are the second component of
 `Shape.Coord.setEquiv`. -/
-theorem _root_.TorchLean.Shape.Coord.index_setEquiv_snd : (axis : Nat) → {shape : Shape} →
+theorem index_setEquiv_snd : (axis : Nat) → {shape : Shape} →
     [_h : Shape.AxisInBounds axis shape] → (count : Nat) →
     (c : Shape.Coord (shape.set axis count)) → (k : Nat) →
     Shape.Coord.index (Coord.setEquiv axis (shape := shape) count c).2 k =
@@ -788,7 +830,7 @@ theorem _root_.TorchLean.Shape.Coord.index_setEquiv_snd : (axis : Nat) → {shap
 
 /-- The coordinate `(Shape.Coord.setEquiv axis count).symm (j, r)` has index `j`
 along `axis` and the indices of `r` along the other axes, in order. -/
-theorem _root_.TorchLean.Shape.Coord.index_setEquiv_symm (axis : Nat) {shape : Shape}
+theorem index_setEquiv_symm (axis : Nat) {shape : Shape}
     [Shape.AxisInBounds axis shape] (count : Nat) (j : Fin count)
     (r : Shape.Coord (shape.eraseIdx axis)) (k : Nat) :
     Shape.Coord.index ((Coord.setEquiv axis (shape := shape) count).symm
@@ -807,7 +849,7 @@ theorem _root_.TorchLean.Shape.Coord.index_setEquiv_symm (axis : Nat) {shape : S
   · rw [hr (k - 1), ite_eq_right (by omega), Nat.sub_add_cancel (by omega)]
 
 /-- The leading part of `Shape.Coord.appendEquiv` keeps the leading indices. -/
-theorem _root_.TorchLean.Shape.Coord.index_appendEquiv_fst :
+theorem index_appendEquiv_fst :
       (l t : Shape) → (c : (l ++ t).Coord) → (k : Nat) →
     k < l.length →
     Shape.Coord.index (Coord.appendEquiv l t c).1 k = Shape.Coord.index c k
@@ -819,7 +861,7 @@ theorem _root_.TorchLean.Shape.Coord.index_appendEquiv_fst :
           exact index_appendEquiv_fst l t c.2 k (by simp only [List.length_cons] at h; omega)
 
 /-- The trailing part of `Shape.Coord.appendEquiv` keeps the trailing indices, shifted. -/
-theorem _root_.TorchLean.Shape.Coord.index_appendEquiv_snd :
+theorem index_appendEquiv_snd :
       (l t : Shape) → (c : (l ++ t).Coord) → (k : Nat) →
     Shape.Coord.index (Coord.appendEquiv l t c).2 k =
       Shape.Coord.index c (k + l.length)
@@ -830,7 +872,7 @@ theorem _root_.TorchLean.Shape.Coord.index_appendEquiv_snd :
 
 /-- The coordinate `(Shape.Coord.appendEquiv l t).symm (cl, ct)` has the indices of `cl` and
 then those of `ct`. -/
-theorem _root_.TorchLean.Shape.Coord.index_appendEquiv_symm (l t : Shape) (cl : l.Coord)
+theorem index_appendEquiv_symm (l t : Shape) (cl : l.Coord)
     (ct : t.Coord) (k : Nat) :
     Shape.Coord.index ((Coord.appendEquiv l t).symm (cl, ct)) k =
       if k < l.length then Shape.Coord.index cl k else Shape.Coord.index ct (k - l.length) := by
@@ -845,7 +887,7 @@ theorem _root_.TorchLean.Shape.Coord.index_appendEquiv_symm (l t : Shape) (cl : 
     exact this.symm
 
 /-- The other indices, in order, are the second component of `Shape.Coord.axisEquiv`. -/
-theorem _root_.TorchLean.Shape.Coord.index_axisEquiv_snd : (axis : Nat) → {shape : Shape} →
+theorem index_axisEquiv_snd : (axis : Nat) → {shape : Shape} →
     [_h : Shape.AxisInBounds axis shape] → (c : shape.Coord) → (k : Nat) →
     Shape.Coord.index (Coord.axisEquiv axis (shape := shape) c).2 k =
       Shape.Coord.index c (if k < axis then k else k + 1)
@@ -861,17 +903,83 @@ theorem _root_.TorchLean.Shape.Coord.index_axisEquiv_snd : (axis : Nat) → {sha
           rw [ite_add_one]
           exact index_axisEquiv_snd axis (shape := inner) c.2 k
 
+end TorchLean.Shape.Coord
+
+namespace TorchLean.Tensor
+open Shape (Coord)
+variable {α : Type u} [Storage α] {s : Shape}
+
+/-! ## Narrowing -/
+
+/--
+Keep the `length` entries of axis `dim` from index `start`, as
+`torch.narrow(input, dim, start, length)` does for a nonnegative `start`.
+
+The bound is a proof obligation, so slicing past the end of an axis cannot compile. The default
+`simp` call unfolds `Shape.extent` and closes the goal when the shape, `dim`, `start` and
+`length` are literals. A caller with a symbolic shape passes its own proof, as the image crop
+`TorchLean.Data.Image.cropTopLeft` does.
+
+Example:
+```lean
+-- Keep the first two rows. The default proof discharges `0 + 2 ≤ 4` at the call site.
+def firstRows (tensor : Tensor Float [4, 3]) : Tensor Float [2, 3] :=
+  Tensor.narrow tensor ⟨0, by decide⟩ 0 2
+```
+-/
+def narrow (x : Tensor α s) (dim : Fin s.rank) (start length : Nat)
+    (h : start + length ≤ s.extent dim := by simp [Shape.extent]) :
+    Tensor α (s.set dim length) :=
+  Tensor.pull (fun c =>
+    let split := Coord.setEquiv dim.val (shape := s) length c
+    Coord.reindexEq (s.set_axisSize dim)
+      ((Coord.setEquiv dim.val (shape := s) (s.axisSize dim)).symm
+        (⟨start + split.1.val, by rw [Shape.axisSize_eq_extent]; omega⟩, split.2))) x
+
+/-- An output coordinate of `narrow` reads `x` with index `start + i` along `dim`, where `i` is its
+own index there, and the same indices along the other axes. -/
+theorem narrow_apply (x : Tensor α s) (dim : Fin s.rank) (start length : Nat)
+    (h : start + length ≤ s.extent dim) (c : Coord (s.set dim length)) :
+    narrow x dim start length h c =
+      x (Coord.reindexEq (s.set_axisSize dim)
+        ((Coord.setEquiv dim.val (shape := s) (s.axisSize dim)).symm
+          (⟨start + (Coord.setEquiv dim.val (shape := s) length c).1.val,
+              by rw [Shape.axisSize_eq_extent]; omega⟩,
+            (Coord.setEquiv dim.val (shape := s) length c).2))) :=
+  Tensor.pull_apply _ x c
+
+/-! ## Resizing an axis -/
+
+/-- Fit the axis of length `m` that `source` splits off the coordinates of `x` to the length `n` of
+the axis that `target` splits off: the output at index `i` and other coordinates `r` reads `x` at
+`i` and `r` while `i < m` and is zero past the input. A shorter `n` trims the end of the axis and a
+longer one pads it with zeros, as `torch.fft.rfft` and `torch.fft.irfft` (PyTorch 2.8) fit their
+input to the length `n`. Fitting back, `resizeAlong target source`, is its adjoint. -/
+def resizeAlong [Zero α] {t : Shape} {m n : Nat} {R : Type} (source : s.Coord ≃ Fin m × R)
+    (target : t.Coord ≃ Fin n × R) (x : Tensor α s) : Tensor α t :=
+  Tensor.ofCoordFn fun c =>
+    if h : (target c).1.val < m then x (source.symm (⟨(target c).1.val, h⟩, (target c).2)) else 0
+
+/-- An output coordinate `c` of `resizeAlong source target x` reads `x` at the index of `c` along
+the axis and its other coordinates while that index is below `m`, and is zero past it. -/
+theorem resizeAlong_apply [Zero α] {t : Shape} {m n : Nat} {R : Type} (source : s.Coord ≃ Fin m × R)
+    (target : t.Coord ≃ Fin n × R) (x : Tensor α s) (c : t.Coord) :
+    resizeAlong source target x c =
+      if h : (target c).1.val < m then x (source.symm (⟨(target c).1.val, h⟩, (target c).2))
+      else 0 :=
+  Tensor.get_ofCoordFn _ c
+
 /-! ## Concatenation -/
 
-/-- An entry of `Rep.concatenateAxes` whose index along the joined axis falls `o` past the
+/-- An entry of `Tensor.concatAxis` whose index along the joined axis falls `o` past the
 start of block `j` reads block `j` at offset `o`. -/
-private theorem concatenateAxes_apply_of_index (leading trailing : Shape) (lengths : List Nat)
+private theorem concatAxis_apply_of_index (leading trailing : Shape) (lengths : List Nat)
     (xs : (j : Fin lengths.length) → Tensor α (leading ++ lengths.get j :: trailing))
     (c : (leading ++ lengths.sum :: trailing).Coord) (j : Fin lengths.length)
     (o : Fin (lengths.get j))
     (h : Shape.Coord.index c leading.length =
       ∑ i : Fin j.val, lengths.get (Fin.castLE j.isLt.le i) + o) :
-    Rep.concatenateAxes leading trailing lengths xs c =
+    Tensor.concatAxis leading trailing lengths xs c =
       let parts := Coord.appendEquiv leading (lengths.sum :: trailing) c
       xs j ((Coord.appendEquiv leading (lengths.get j :: trailing)).symm
         (parts.1, (o, parts.2.2))) := by
@@ -888,7 +996,7 @@ private theorem concatenateAxes_apply_of_index (leading trailing : Shape) (lengt
           (lengths.get ((Coord.segmentEquiv lengths).symm parts.2.1).1 :: trailing)).symm
           (parts.1, ((Coord.segmentEquiv lengths).symm parts.2.1).2, parts.2.2)⟩ :=
     rfl
-  rw [Rep.concatenateAxes, Rep.get_ofFn]
+  rw [Tensor.concatAxis, Tensor.get_ofCoordFn]
   dsimp only
   rw [hseg]
   generalize (Coord.segmentEquiv lengths).symm parts.2.1 = q at hj ⊢
@@ -896,13 +1004,13 @@ private theorem concatenateAxes_apply_of_index (leading trailing : Shape) (lengt
   rfl
 
 /-- Concatenate the tensors `xs i` along `dim`, in the order of `i`, into the shape `out`, by
-`Rep.concatenateAxes` with the axes of `s` before `dim` leading and those after it
+`Tensor.concatAxis` with the axes of `s` before `dim` leading and those after it
 trailing. Tensor `xs i` has extent `sizes i` along `dim` and the extents of `s` elsewhere, so the
 extent of `s` along `dim` is ignored. -/
 def cat {k : Nat} (dim : Fin s.rank) (sizes : Fin k → Nat)
     (xs : (i : Fin k) → Tensor α (s.set dim (sizes i))) (out : Shape)
     (hout : out = s.set dim (∑ i, sizes i) := by tensor_shape) : Tensor α out :=
-  castShape (Rep.concatenateAxes (s.take dim) (s.drop (dim + 1)) (List.ofFn sizes)
+  castShape (Tensor.concatAxis (s.take dim) (s.drop (dim + 1)) (List.ofFn sizes)
       fun i => castShape (xs (i.cast List.length_ofFn)) (by
         rw [List.get_ofFn]
         exact List.set_eq_take_cons_drop _ (dim.isLt.trans_eq s.rank_eq_length)))
@@ -929,7 +1037,7 @@ theorem cat_apply {k : Nat} (dim : Fin s.rank) (sizes : Fin k → Nat)
     have e := congrArg (fun p => (finSigmaFinEquiv p).val) hp
     simp only [Equiv.apply_symm_apply, finSigmaFinEquiv_apply] at e
     rw [← e, Coord.val_setEquiv_fst, Shape.Coord.index_reindexEq]
-  rw [cat, castShape_apply_reindex, concatenateAxes_apply_of_index _ _ _ _ _
+  rw [cat, castShape_apply_reindex, concatAxis_apply_of_index _ _ _ _ _
     (j.cast List.length_ofFn.symm) (o.cast (by simp)) (by
       rw [Shape.Coord.index_reindexEq, hlead, hidx]
       simp only [List.get_ofFn]
@@ -967,7 +1075,7 @@ attribute [tensor_shape_simps] Fin.sum_univ_two Matrix.cons_val_zero Matrix.cons
 /-- Reverse `x` along every axis in `dims`. An axis listed more than once is reversed once. Torch
 2.8.0's `torch.flip(x, (0, 0))` raises "dim 0 appears multiple times in the list of dims". -/
 def flip (x : Tensor α s) (dims : List (Fin s.rank)) : Tensor α s :=
-  Rep.pull (fun c => Shape.Coord.ofFun fun d =>
+  Tensor.pull (fun c => Shape.Coord.ofFun fun d =>
     if d ∈ dims then (Shape.Coord.get c d).rev else Shape.Coord.get c d) x
 
 /-- An output coordinate of `flip` reads `x` with index `n - 1 - i` along each listed axis of
@@ -975,18 +1083,18 @@ extent `n` and the same index elsewhere. -/
 @[simp] theorem flip_apply (x : Tensor α s) (dims : List (Fin s.rank)) (c : s.Coord) :
     flip x dims c = x (Shape.Coord.ofFun fun d =>
       if d ∈ dims then (Shape.Coord.get c d).rev else Shape.Coord.get c d) :=
-  Rep.pull_apply _ x c
+  Tensor.pull_apply _ x c
 
 /-! ## Coordinates -/
 
 /-- The tensor of shape `s` holding at each coordinate its index along `dim` (JAX's `iota`). -/
-def indices (s : Shape) (dim : Fin s.rank) : Tensor (Fin (s.extent dim)) s :=
-  Rep.ofFn fun c => Shape.Coord.get c dim
+def broadcastedIota (s : Shape) (dim : Fin s.rank) : Tensor (Fin (s.extent dim)) s :=
+  Tensor.ofCoordFn fun c => Shape.Coord.get c dim
 
-/-- `indices s dim` holds at `c` the index of `c` along `dim`. -/
-@[simp] theorem indices_apply (s : Shape) (dim : Fin s.rank) (c : s.Coord) :
-    indices s dim c = Shape.Coord.get c dim :=
-  Rep.get_ofFn _ c
+/-- `broadcastedIota s dim` holds at `c` the index of `c` along `dim`. -/
+@[simp] theorem broadcastedIota_apply (s : Shape) (dim : Fin s.rank) (c : s.Coord) :
+    broadcastedIota s dim c = Shape.Coord.get c dim :=
+  Tensor.get_ofCoordFn _ c
 
 /-! ## Gathering -/
 
@@ -1002,7 +1110,7 @@ def gather (x : Tensor α s) (dims : List (Fin s.rank)) {t : Shape}
     (h : Shape.GatherValid s t dims batchDims)
     (hout : out = t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst) := by tensor_shape) :
     Tensor α out :=
-  Rep.pull (fun c =>
+  Tensor.pull (fun c =>
     let parts := Coord.appendEquiv t (s.eraseAxes (dims ++ batchDims.map Prod.fst))
       (Shape.Coord.reindexEq hout c)
     h.source (indices parts.1) parts.1 parts.2) x
@@ -1018,14 +1126,14 @@ indexed axes, at `ct` along the batch axes and at `cr` along the remaining axes.
       let parts := Coord.appendEquiv t (s.eraseAxes (dims ++ batchDims.map Prod.fst))
         (Shape.Coord.reindexEq hout c)
       x (h.source (indices parts.1) parts.1 parts.2) :=
-  Rep.pull_apply _ x c
+  Tensor.pull_apply _ x c
 
 /-- The index tensor of an index selection along `dim`: each output coordinate holds the entry of
 `indices` at its index along `dim`. -/
 def selectIndices (dim : Fin s.rank) {count : Nat}
     (indices : Tensor (Fin (s.axisSize dim)) [count]) :
     Tensor (Einops.AxisTuple s.extent (s.selectDims dim)) (s.set dim count) :=
-  Rep.ofFn fun c i =>
+  Tensor.ofCoordFn fun c i =>
     Fin.cast ((Shape.axisSize_eq_extent s dim).trans
         (congrArg s.extent (s.get_selectDims dim i).symm))
       (indices.getScalar (Coord.setEquiv dim (shape := s) count c).1)
@@ -1036,7 +1144,7 @@ indices along the other axes. -/
 def selectSources (dim : Fin s.rank) {count : Nat}
     (indices : Tensor (Fin (s.axisSize dim)) [count]) :
     Tensor (Einops.AxisTuple s.extent (List.finRange s.rank)) (s.set dim count) :=
-  Rep.ofFn fun u k =>
+  Tensor.ofCoordFn fun u k =>
     Shape.Coord.get ((Coord.axisEquiv dim (shape := s)).symm
       (indices.getScalar (Coord.setEquiv dim (shape := s) count u).1,
         (Coord.setEquiv dim (shape := s) count u).2))

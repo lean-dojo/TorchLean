@@ -10,12 +10,13 @@ public import TorchLean.NN.Json
 public import TorchLean.NN.Arithmetic
 public import TorchLeanExamples.Verification.ODE.Parse
 public import TorchLean.NN.CLI.Parser
-public import TorchLean.Verify.CROWN.Op.Imported
+public import TorchLean.NN.IR.Lowering
+public import TorchLean.Verify.CROWN.Op.ExecCROWN
 public import TorchLeanExamples.Verification.PINN.PyTorch.Model
 public import TorchLean.NN.IR.Tangent
 
 /-!
-# Verify
+# ODE Enclosure Verification
 
 ODE enclosure verification with neural-network sub- and super-solutions, an executable checking
 loop inspired by arXiv:2601.19818. Candidate functions `u₋` and `u₊` that satisfy
@@ -33,7 +34,7 @@ u_+'(t)\geq f(t,u_+(t)),
 $$
 
 enclose a solution in $[u_-,u_+]$ by the classical comparison theorem. The real theorem in
-`TorchLeanExamples.Verification.ODE.Enclosure` assumes clamped dynamics together with continuity
+`TorchLean.ODE` assumes clamped dynamics together with continuity
 and derivative hypotheses. This executable checker tests the corresponding interval inequalities
 on outward-rounded endpoints, with each network's tangent graph in place of its time derivative. No
 theorem connects these computations to the real theorem: that needs interval soundness, agreement
@@ -59,10 +60,15 @@ section
 open FloatLib.Floats (ExecFloat Binary32)
 open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
-namespace TorchLean.Examples.ODE
+namespace TorchLeanExamples.Verification.ODE.Verify
+open TorchLean
+open TorchLeanExamples.Verification.ODE.AST
+open TorchLeanExamples.Verification.PINN.PyTorch.Load
+open TorchLeanExamples.Verification.ODE.Parse
+open TorchLeanExamples.Verification.PINN.Architecture
 
 open CROWN
-open PINN
+open PINN Architecture PyTorch.Load
 open TorchLean.Tensor
 open Lean
 open Lean.Json
@@ -123,7 +129,7 @@ private def CorridorModel.ofGraph {α : Type} [Storage α] [Context α] (G : IR.
   unless G.outputs.size = 1 do
     throw <| IO.userError s!"ODE corridor graph: expected one output, got {G.outputs.size}"
   let (b, P, one) :=
-    (⟨G.nodes⟩ : IR.Graph.Builder).constant P ⟨.value [inDim], Tensor.full [inDim] 1⟩
+    (⟨G.nodes⟩ : IR.Graph.Builder).constValue P ⟨.value [inDim], Tensor.full [inDim] 1⟩
   let G₀ : IR.Graph := { G with nodes := b.nodes }
   let seed (j : Nat) : Option IR.Ref :=
     match G₀.nodes[j]? with
@@ -137,9 +143,9 @@ private def CorridorModel.ofGraph {α : Type} [Storage α] [Context α] (G : IR.
 center/radius round trip. -/
 private def timeBox {α : Type} [Storage α] [Context α] [FromFloat α]
     (I : FloatLib.Numerics.Interval Float) : FlatBox α :=
-  { dim := 1
-    lo := Tensor.full [1] (ofFloat I.lo (mode := .down))
-    hi := Tensor.full [1] (ofFloat I.hi (mode := .up)) }
+  ⟨1,
+    Tensor.full [1] (ofFloat I.lo (mode := .down)),
+    Tensor.full [1] (ofFloat I.hi (mode := .up))⟩
 
 /--
 Bounds on `u(t)` and `du/dt` over the time interval `I`, from IBP on the corridor model's graph
@@ -152,45 +158,45 @@ private def boundsOn {α : Type} [Storage α] [Context α] [BoundOps α]
     throw <| IO.userError s!"ODE verifier expects inputDim=1, got {m.inDim}"
   let ibp := Op.runIBP m.graph m.payload (Op.inputSeeds m.graph [timeBox (α := α) I])
   let outB ←
-    match Op.outputBox? m.graph ibp 0 with
+    match BoundRun.outputBox m.graph ibp 0 with
     | .ok outB => pure outB
     | .error msg => throw <| IO.userError s!"IBP failed at output: {msg}"
-  let uLo := Tensor.sum outB.lo
-  let uHi := Tensor.sum outB.hi
+  let uLo := Tensor.sum outB.box.lo
+  let uHi := Tensor.sum outB.box.hi
   let dB ←
-    match Op.outputBox? m.graph ibp 1 with
+    match BoundRun.outputBox m.graph ibp 1 with
     | .ok dB => pure dB
     | .error msg => throw <| IO.userError s!"IBP failed at derivative output: {msg}"
-  let duLo := Tensor.sum dB.lo
-  let duHi := Tensor.sum dB.hi
+  let duLo := Tensor.sum dB.box.lo
+  let duHi := Tensor.sum dB.box.hi
   pure { u := (uLo, uHi), du := (duLo, duHi) }
 
 /-- How to load the corridor network weights. -/
-public inductive ModelBackend where
+public inductive ModelImport where
   /-- Build the graph with the PyTorch-import graph builder. -/
-  | direct
+  | graph
   /-- Rebuild the network as a TorchLean program and lower it with TorchLean's lowering. -/
-  | torchlean
+  | program
   deriving DecidableEq, Repr
 
 /-- Pretty-print the backend choice for CLI logs. -/
-instance : ToString ModelBackend :=
-  ⟨fun b => match b with | .direct => "direct" | .torchlean => "torchlean"⟩
+instance : ToString ModelImport :=
+  ⟨fun b => match b with | .graph => "direct" | .program => "torchlean"⟩
 
 /-- Parse the model backend name used by CLI flags and certificate settings. -/
-private def ModelBackend.parse? (s : String) : Option ModelBackend :=
-  if s = "torchlean" then some .torchlean
-  else if s = "direct" then some .direct
+private def ModelImport.parse? (s : String) : Option ModelImport :=
+  if s = "torchlean" then some .program
+  else if s = "direct" then some .graph
   else none
 
 /-- Parse a model backend name and report a CLI-friendly error on failure. -/
-private def ModelBackend.parse (s : String) : Except String ModelBackend :=
+private def ModelImport.parse (s : String) : Except String ModelImport :=
   match parse? s with
   | some backend => pure backend
   | none => throw s!"--model: expected direct or torchlean; got `{s}`"
 
 /-- Load PINN weights exported from PyTorch (JSON state dict). -/
-private def loadCheckpoint (path : String) : IO PINN.Checkpoint := do
+private def loadCheckpoint (path : String) : IO PyTorch.Load.Checkpoint := do
   let j ← Json.readFile path
   match Checkpoint.ofJson? j with
   | none => throw <| IO.userError s!"Could not load MLP weights from {path}"
@@ -198,85 +204,58 @@ private def loadCheckpoint (path : String) : IO PINN.Checkpoint := do
 
 /--
 Load a corridor model with the direct graph builder: build the checkpoint's graph with
-`Checkpoint.model`, then append its tangent graph with `CorridorModel.ofGraph`. The network must
+`Checkpoint.toGraph`, then append its tangent graph with `CorridorModel.ofGraph`. The network must
 have one output.
 -/
 private def loadModelDirectWith {α : Type} [Storage α] [Context α] (ofFloat : Float → α)
     (path : String) : IO (CorridorModel α) := do
   let sd ← loadCheckpoint path
-  if sd.arch.outputDim ≠ 1 then
+  if sd.outputDim ≠ 1 then
     throw <| IO.userError
-      s!"ODE verifier expects scalar outputDim=1, got {sd.arch.outputDim} in {path}"
-  let (g, P) ← IO.ofExcept (Checkpoint.model ofFloat sd)
-  CorridorModel.ofGraph g P sd.arch.inputDim
+      s!"ODE verifier expects scalar outputDim=1, got {sd.outputDim} in {path}"
+  let (g, P) ← IO.ofExcept (Checkpoint.toGraph ofFloat sd)
+  CorridorModel.ofGraph g P sd.inputDim
 
 /--
-An MLP as a chain of linear layers, indexed by its input and output dimensions.
-
-`loadModelTorchLean` rebuilds imported PINN weights in this form before lowering them.
--/
-private inductive LayerChain : Nat → Nat → Type where
-  | last {inDim outDim : Nat} : Linear Float inDim outDim → LayerChain inDim outDim
-  | cons {inDim hidDim outDim : Nat} : Linear Float inDim hidDim → LayerChain hidDim outDim →
-    LayerChain inDim outDim
-
-/-- Build a `LayerChain` from an array of linear layers, rejecting an empty array or a dimension
-mismatch. -/
-private def chainOfLayers (layers : Array (SomeLinear Float)) :
-    Except String (Σ inDim outDim, LayerChain inDim outDim) :=
-  match layers.back? with
-  | none => .error "empty MLP (no layers)"
-  | some lastLayer =>
-    layers.pop.foldrM (init := ⟨lastLayer.inDim, lastLayer.outDim, .last lastLayer.spec⟩)
-      fun (l : SomeLinear Float) ⟨inTail, outTail, tail⟩ =>
-        if h : l.outDim = inTail then
-          let tail' : LayerChain l.outDim outTail := by
-            cases h
-            simpa using tail
-          .ok ⟨l.inDim, outTail, .cons l.spec tail'⟩
-        else
-          .error s!"layer dim mismatch: {l.outDim} ≠ {inTail}"
-
-/--
-The imported layer chain as an execution-polymorphic TorchLean program: alternate linear layers
+A layer chain of any scalar as an execution-polymorphic TorchLean program: alternate linear layers
 with the given hidden activation. The activation is chosen once per program, so every hidden layer
-uses the same nonlinearity, matching `Architecture`.
+uses the same nonlinearity, as in `Checkpoint.toGraph`.
 -/
-private def layerChainProgram {inDim outDim : Nat} (activation : HiddenActivation)
-    (chain : LayerChain inDim outDim) :
-    Program Float [Shape.dim inDim .scalar] (Shape.dim outDim .scalar) :=
-  fun {m} [Monad m] [Ops (m := m) (α := Float)] =>
+private def layerChainProgram {α : Type} [Storage α] [Context α] {inDim outDim : Nat}
+    (activation : HiddenActivation) (chain : PyTorch.LinearChain α inDim outDim) :
+    Program α [Shape.dim inDim .scalar] (Shape.dim outDim .scalar) :=
+  fun {m} [Monad m] [Ops (m := m) (α := α)] =>
     fun x =>
       let rec evalChain
           {inD outD : Nat}
-          (ch : LayerChain inD outD)
-          (x : Ops.Ref (m := m) (α := Float) (.dim inD .scalar)) :
-          m (Ops.Ref (m := m) (α := Float) (.dim outD .scalar)) := do
+          (ch : PyTorch.LinearChain α inD outD)
+          (x : Ops.Ref (m := m) (α := α) (.dim inD .scalar)) :
+          m (Ops.Ref (m := m) (α := α) (.dim outD .scalar)) := do
         match ch with
         | .last l =>
-          let wR ← Ops.const (m := m) (α := Float)
-            (s := .dim outD (.dim inD .scalar)) l.weights
-          let bR ← Ops.const (m := m) (α := Float)
+          let wR ← Ops.const (m := m) (α := α)
+            (s := .dim outD (.dim inD .scalar)) l.weight
+          let bR ← Ops.const (m := m) (α := α)
             (s := .dim outD .scalar) l.bias
-          Ops.apply (m := m) (α := Float)
+          Ops.apply (m := m) (α := α)
               (.linear (lead := []) (inDim := inD) (outDim := outD)) (wR, bR, x, ())
         | .cons l tail =>
-          let wR ← Ops.const (m := m) (α := Float)
-            (s := .dim _ (.dim _ .scalar)) l.weights
-          let bR ← Ops.const (m := m) (α := Float)
+          let wR ← Ops.const (m := m) (α := α)
+            (s := .dim _ (.dim _ .scalar)) l.weight
+          let bR ← Ops.const (m := m) (α := α)
             (s := .dim _ .scalar) l.bias
-          let z ← Ops.apply (m := m) (α := Float)
+          let z ← Ops.apply (m := m) (α := α)
               (.linear (lead := []) (inDim := inD) (outDim := _)) (wR, bR, x, ())
           let a ←
             match activation with
             | .tanh =>
-              Ops.apply (m := m) (α := Float)
+              Ops.apply (m := m) (α := α)
                 (.tanh (s := .dim _ .scalar)) (z, ())
             | .relu =>
-              Ops.apply (m := m) (α := Float)
+              Ops.apply (m := m) (α := α)
                 (.relu (s := .dim _ .scalar)) (z, ())
             | .sin =>
-              Ops.apply (m := m) (α := Float)
+              Ops.apply (m := m) (α := α)
                 (.sin (s := .dim _ .scalar)) (z, ())
           evalChain tail a
       evalChain chain x
@@ -284,45 +263,41 @@ private def layerChainProgram {inDim outDim : Nat} (activation : HiddenActivatio
 /--
 Load a corridor model through the TorchLean lowering pipeline.
 
-The imported weights are rebuilt as a small TorchLean program, lowered to the verifier IR and
-imported as a graph of registered operators, and `CorridorModel.ofGraph` appends the tangent graph.
-It accepts only ReLU and tanh networks, so `sin` networks need the `direct` backend.
+The checkpoint's layer chain, the one `loadModelDirectWith` builds a graph of, is written as a
+small TorchLean program, lowered to the verifier IR and imported as a graph of registered
+operators, and `CorridorModel.ofGraph` appends the tangent graph. It accepts only ReLU and tanh
+networks, so `sin` networks need the `direct` backend.
 -/
 private def loadModelTorchLean (path : String) : IO (CorridorModel Float) := do
   let sd ← loadCheckpoint path
-  match chainOfLayers sd.layers with
-  | .error e => throw <| IO.userError s!"Bad layer chain in {path}: {e}"
-  | .ok ⟨inDim, outDim, chain⟩ =>
-    if outDim ≠ 1 then
-      throw <| IO.userError s!"ODE verifier expects scalar outputDim=1, got {outDim} in {path}"
-    if sd.arch.activation = .sin then
-      throw <| IO.userError
-        ("ODE verifier: --model=torchlean accepts ReLU/Tanh activations; " ++
-          "use --model=direct for sin.")
-    let xShape : Shape := .dim inDim .scalar
-    let yShape : Shape := .dim outDim .scalar
-    let lowered ←
-      match IR.lowerForward
-            (α := Float) (paramShapes := []) (inShape := xShape) (outShape := yShape)
-            (layerChainProgram sd.arch.activation chain) (.nil) with
-      | .ok c => pure c
-      | .error e => throw <| IO.userError e
-    let imported := lowered.toImported
-    CorridorModel.ofGraph imported.graph imported.payload inDim
+  if sd.outputDim ≠ 1 then
+    throw <| IO.userError s!"ODE verifier expects scalar outputDim=1, got {sd.outputDim} in {path}"
+  if sd.activation = .sin then
+    throw <| IO.userError
+      ("ODE verifier: --model=torchlean accepts ReLU/Tanh activations; " ++
+        "use --model=direct for sin.")
+  let lowered ←
+    match IR.lowerForward
+          (α := Float) (paramShapes := []) (inShape := .dim sd.inputDim .scalar)
+          (outShape := .dim sd.outputDim .scalar)
+          (layerChainProgram sd.activation sd.layers) (.nil) with
+    | .ok c => pure c
+    | .error e => throw <| IO.userError e
+  CorridorModel.ofGraph lowered.graph lowered.payload sd.inputDim
 
 /-- Load a corridor model in the default native arithmetic (`Float`), choosing the backend path. -/
-public def loadModelFloat (backend : ModelBackend) (path : String) :
+public def loadModelFloat (backend : ModelImport) (path : String) :
     IO (CorridorModel Float) := do
   match backend with
-  | .direct => loadModelDirectWith (α := Float) (fun x => x) path
-  | .torchlean => loadModelTorchLean path
+  | .graph => loadModelDirectWith (α := Float) (fun x => x) path
+  | .program => loadModelTorchLean path
 
 /-- Load a corridor model in a non-`Float` arithmetic, which only the `direct` backend supports. -/
 private def loadModelNonFloat {α : Type} [Storage α] [Context α] (ofFloat : Float → α)
-    (backend : ModelBackend) (path : String) : IO (CorridorModel α) := do
+    (backend : ModelImport) (path : String) : IO (CorridorModel α) := do
   match backend with
-  | .direct => loadModelDirectWith (α := α) ofFloat path
-  | .torchlean =>
+  | .graph => loadModelDirectWith (α := α) ofFloat path
+  | .program =>
     throw <| IO.userError
       "ODE verifier: --model=torchlean is only supported with --arithmetic=native"
 
@@ -369,7 +344,7 @@ structure Settings where
   /-- Print intermediate bounds and decisions for debugging. -/
   verbose : Bool := false
   /-- How to import the corridor networks. -/
-  modelBackend : ModelBackend := .direct
+  modelBackend : ModelImport := .graph
   /-- Which arithmetic semantics to use for the checks. -/
   arithmetic : Arithmetic := .native
   deriving Repr
@@ -429,8 +404,8 @@ make comparisons non-finite. -/
 /-- Parse an interval object `{ lo: ..., hi: ... }` from JSON. -/
 private def parseIntervalObj (j : Json) : Except String (FloatLib.Numerics.Interval Float) := do
   let o ← Json.object "interval" j
-  let lo ← Json.parseFiniteFloat "interval.lo" (← Json.field "interval" "lo" o)
-  let hi ← Json.parseFiniteFloat "interval.hi" (← Json.field "interval" "hi" o)
+  let lo ← Json.finiteFloat "interval.lo" (← Json.field "interval" "lo" o)
+  let hi ← Json.finiteFloat "interval.hi" (← Json.field "interval" "hi" o)
   if hi < lo then throw "interval: hi < lo" else
   pure { lo := lo, hi := hi }
 
@@ -442,15 +417,16 @@ private def parseSettings (j : Json) : Except String Settings := do
   | .obj o =>
     let maxDepth ←
       match o.get? "maxDepth" with
-      | some value => Json.expectNat "settings.maxDepth" value
+      | some value =>
+          Json.nat "settings.maxDepth" value { decimalPlaces := false, digitString := true }
       | none => pure defaults.maxDepth
     let minWidth ←
       match o.get? "minWidth" with
-      | some value => Json.parseFiniteFloat "settings.minWidth" value
+      | some value => Json.finiteFloat "settings.minWidth" value
       | none => pure defaults.minWidth
     let slack ←
       match o.get? "slack" with
-      | some value => Json.parseFiniteFloat "settings.slack" value
+      | some value => Json.finiteFloat "settings.slack" value
       | none => pure defaults.slack
     let verbose ←
       match o.get? "verbose" with
@@ -460,7 +436,7 @@ private def parseSettings (j : Json) : Except String Settings := do
     let modelBackend ←
       match o.get? "modelBackend" with
       | some (.str name) =>
-          match ModelBackend.parse? name with
+          match ModelImport.parse? name with
           | some backend => pure backend
           | none => throw s!"settings.modelBackend: expected direct or torchlean; got `{name}`"
       | some _ => throw "settings.modelBackend: expected string"
@@ -488,8 +464,8 @@ private def parseSettings (j : Json) : Except String Settings := do
 /-- Parse a single segment object from the certificate JSON. -/
 private def parseSegment (j : Json) : Except String Segment := do
   let o ← Json.object "segment" j
-  let t0 ← Json.parseFiniteFloat "segment.t0" (← Json.field "segment" "t0" o)
-  let t1 ← Json.parseFiniteFloat "segment.t1" (← Json.field "segment" "t1" o)
+  let t0 ← Json.finiteFloat "segment.t0" (← Json.field "segment" "t0" o)
+  let t1 ← Json.finiteFloat "segment.t1" (← Json.field "segment" "t1" o)
   let initJ ← Json.field "segment" "init" o
   let init ←
     match initJ with
@@ -497,7 +473,7 @@ private def parseSegment (j : Json) : Except String Segment := do
         let I ← parseIntervalObj initJ
         pure (I.lo, I.hi)
     | .num _ =>
-        let x ← Json.parseFiniteFloat "segment.init" initJ
+        let x ← Json.finiteFloat "segment.init" initJ
         pure (x, x)
     | _ => throw "segment.init must be number or {lo,hi}"
   let lw ← Json.string "segment.lowerWeights"
@@ -510,7 +486,7 @@ private def parseSegment (j : Json) : Except String Segment := do
   pure seg
 
 /--
-Parse the top-level certificate JSON object into an `Certificate`.
+Parse the top-level certificate JSON object into a `Certificate`.
 
 Parsing fails closed on an empty segment array, non-finite or unordered interval data, negative or
 non-finite numerical settings, and unrecognized model-backend or arithmetic tags.
@@ -538,30 +514,33 @@ private def showInterval (I : FloatLib.Numerics.Interval Float) : String :=
   s!"[{I.lo},{I.hi}]"
 
 /--
-Subsolution check: whether the upper bound `du.2` on `du/dt` is at most the lower bound `f.1` on
-`f(t, u)` plus `slack`, with the sum rounded down by `BoundOps.addDown`.
+Subsolution check: whether `du.2 ≤ f.1 + slack` with both sides finite (`Ival.finite?`), the sum
+rounded down by `BoundOps.addDown`. Here `du.2` is the upper bound on `du/dt` and `f.1` the lower
+bound on `f(t, u)`.
 -/
-def checkSub {α : Type} [Storage α] [Context α] [BoundOps α] (du : α × α) (f : α × α)
+def checkSubsolution {α : Type} [Storage α] [Context α] [BoundOps α] (du : α × α) (f : α × α)
     (slack : α) : Bool :=
   let duHi := du.2
   let fLo := f.1
-  Ival.leBool duHi (BoundOps.addDown fLo slack)
+  (Ival.finite? ⟨duHi, BoundOps.addDown fLo slack⟩).isSome
 
 /--
-Supersolution check: whether the upper bound `f.2` on `f(t, u)` is at most the lower bound `du.1`
-on `du/dt` plus `slack`, with the sum rounded down by `BoundOps.addDown`.
+Supersolution check: whether `f.2 ≤ du.1 + slack` with both sides finite (`Ival.finite?`), the sum
+rounded down by `BoundOps.addDown`. Here `f.2` is the upper bound on `f(t, u)` and `du.1` the lower
+bound on `du/dt`.
 -/
-def checkSuper {α : Type} [Storage α] [Context α] [BoundOps α] (du : α × α) (f : α × α)
+def checkSupersolution {α : Type} [Storage α] [Context α] [BoundOps α] (du : α × α) (f : α × α)
     (slack : α) : Bool :=
   let duLo := du.1
   let fHi := f.2
-  Ival.leBool fHi (BoundOps.addDown duLo slack)
+  (Ival.finite? ⟨fHi, BoundOps.addDown duLo slack⟩).isSome
 
-/-- Order check: whether the upper bound `uL.2` on `u₋` is at most the lower bound `uU.1` on `u₊`
-plus `slack`, with the sum rounded down by `BoundOps.addDown`. -/
+/-- Order check: whether `uL.2 ≤ uU.1 + slack` with both sides finite (`Ival.finite?`), the sum
+rounded down by `BoundOps.addDown`. Here `uL.2` is the upper bound on `u₋` and `uU.1` the lower
+bound on `u₊`. -/
 def checkOrder {α : Type} [Storage α] [Context α] [BoundOps α] (uL uU : α × α)
     (slack : α := 0) : Bool :=
-  Ival.leBool uL.2 (BoundOps.addDown uU.1 slack)
+  (Ival.finite? ⟨uL.2, BoundOps.addDown uU.1 slack⟩).isSome
 
 /--
 Verify a single time interval by bounding `u₋, u₊, du₋, du₊` and checking the corridor inequalities.
@@ -570,7 +549,7 @@ Returns `(ok, msg)` where `msg` is a short debug string explaining the first fai
 -/
 private def verifyInterval {α : Type} [Storage α] [Context α] [BoundOps α] [ToString α]
     [FromFloat α] [NonlinearBoundOps α]
-    (rhs : Expr) (mL mU : CorridorModel α)
+    (rhs : AST.Expr) (mL mU : CorridorModel α)
     (I : FloatLib.Numerics.Interval Float)
     (config : Settings) : IO (Bool × String) := do
   let bL ← boundsOn (α := α) mL I
@@ -581,16 +560,16 @@ private def verifyInterval {α : Type} [Storage α] [Context α] [BoundOps α] [
       s!"order failed on {showInterval I}: uL∈{showPair bL.u} not ≤ uU∈{showPair bU.u}")
   let tBox := (ofFloat (α := α) I.lo (mode := .down),
     ofFloat (α := α) I.hi (mode := .up))
-  let envL : ODE.Env α := { t := tBox, u := bL.u }
-  let envU : ODE.Env α := { t := tBox, u := bU.u }
-  let some fL := ODE.Expr.eval (α := α) envL rhs
+  let envL : AST.Env α := { t := tBox, u := bL.u }
+  let envU : AST.Env α := { t := tBox, u := bU.u }
+  let some fL := rhs.eval (α := α) AST.isRhsOp envL.get?
     | return (false, s!"RHS eval failed on {showInterval I} (sub)")
-  let some fU := ODE.Expr.eval (α := α) envU rhs
+  let some fU := rhs.eval (α := α) AST.isRhsOp envU.get?
     | return (false, s!"RHS eval failed on {showInterval I} (super)")
-  if ¬checkSub (α := α) bL.du fL slackA then
+  if ¬checkSubsolution (α := α) bL.du fL slackA then
     return (false, s!"sub inequality failed on {showInterval I}: duL∈{showPair bL.du}, " ++
       s!"f(t,uL)∈{showPair fL}")
-  if ¬checkSuper (α := α) bU.du fU slackA then
+  if ¬checkSupersolution (α := α) bU.du fU slackA then
     return (false, s!"super inequality failed on {showInterval I}: duU∈{showPair bU.du}, " ++
       s!"f(t,uU)∈{showPair fU}")
   return (true, "")
@@ -604,7 +583,7 @@ representable split point strictly inside it.
 -/
 private def verifySegmentRecursive {α : Type} [Storage α] [Context α] [BoundOps α]
     [ToString α] [FromFloat α] [NonlinearBoundOps α]
-    (rhs : Expr) (mL mU : CorridorModel α)
+    (rhs : AST.Expr) (mL mU : CorridorModel α)
     (I : FloatLib.Numerics.Interval Float)
     (config : Settings) (depth : Nat) : IO Bool := do
   let (ok, msg) ← verifyInterval (α := α) rhs mL mU I config
@@ -637,8 +616,8 @@ lies between the corridors at `t0 = seg.t.lo` and that they are ordered there, t
 -/
 private def verifySegmentWith {α : Type} [Storage α] [Context α] [BoundOps α]
     [ToString α] [FromFloat α] [NonlinearBoundOps α]
-    (loadModel : ModelBackend → String → IO (CorridorModel α))
-    (rhs : Expr) (seg : Segment) (config : Settings) : IO Bool := do
+    (loadModel : ModelImport → String → IO (CorridorModel α))
+    (rhs : AST.Expr) (seg : Segment) (config : Settings) : IO Bool := do
   if config.verbose then
     IO.println <|
       s!"[ODE] loading models ({config.modelBackend}, arithmetic={config.arithmetic}): " ++
@@ -652,10 +631,10 @@ private def verifySegmentWith {α : Type} [Storage α] [Context α] [BoundOps α
   let (iLoF, iHiF) := seg.init
   let iLo : α := ofFloat iLoF (mode := .down)
   let iHi : α := ofFloat iHiF (mode := .up)
-  if !Ival.leBool bL0.u.2 iLo then
+  if (Ival.finite? ⟨bL0.u.2, iLo⟩).isNone then
     IO.eprintln s!"[ODE] FAIL initial: uL(t0)∈{showPair bL0.u} not ≤ init.lo={iLoF}"
     return false
-  if !Ival.leBool iHi bU0.u.1 then
+  if (Ival.finite? ⟨iHi, bU0.u.1⟩).isNone then
     IO.eprintln s!"[ODE] FAIL initial: uU(t0)∈{showPair bU0.u} not ≥ init.hi={iHiF}"
     return false
   if ¬checkOrder (α := α) bL0.u bU0.u slackA then
@@ -672,7 +651,7 @@ private def toBinary32 (x : Float) : Binary32 :=
 
 /-- Verify every segment under the configured arithmetic, returning whether all succeed. A failing
 segment does not stop the loop, so every failure gets reported. -/
-private def verifySegments (rhs : Expr) (segments : Array Segment)
+private def verifySegments (rhs : AST.Expr) (segments : Array Segment)
     (config : Settings) : IO Bool := do
   let mut allOk := true
   for seg in segments do
@@ -691,7 +670,7 @@ Read, validate and verify the certificate file at `path`, as run by
 `scripts/lake.sh exe verify -- ode --cert=...`. A backend or arithmetic given on the command line
 replaces the certificate's setting, and a failed verification throws an `IO.userError`.
 -/
-def runCertificate (path : String) (backendOverride : Option ModelBackend)
+def runCertificate (path : String) (backendOverride : Option ModelImport)
     (arithmeticOverride : Option Arithmetic) : IO Unit := do
   let j ← Json.readFile path
   let cert ←
@@ -735,7 +714,7 @@ def runArgs (args : List String) : IO Unit := do
     match backendName? with
     | none => pure none
     | some name =>
-        match ModelBackend.parse name with
+        match ModelImport.parse name with
         | .ok backend => pure (some backend)
         | .error message => throw <| IO.userError message
   let (arithmeticName?, args) ← IO.ofExcept <|
@@ -828,4 +807,4 @@ public def main (args : List String) : IO Unit := do
   else
     runArgs args
 
-end TorchLean.Examples.ODE
+end TorchLeanExamples.Verification.ODE.Verify

@@ -20,9 +20,9 @@ The example has three parts:
 - `fit`, the *closed-form* 1D ridge-regression estimator over any scalar `Context α`, with a
   deterministic **replace-one uniform stability** bound over the reals for the squared loss under
   bounded inputs,
-- `Ridge.toReal_fit`, which relates the fit in any configured binary format to rounding
+- `RidgeRegression1D.toReal_fit`, which relates the fit in any configured binary format to rounding
   after each operation, and
-- `Ridge.Sample`, a two-point binary32 dataset for `#eval`.
+- `RidgeRegression1D.Sample`, a two-point binary32 dataset for `#eval`.
 
 ## Proof outline (informal)
 
@@ -60,7 +60,7 @@ $n+1$.
 ## Datasets as tensors
 
 In `TorchLean.NN.LearningTheory.Stability`, a dataset `Dataset N Z` is a tensor of shape `[N]`
-(`TorchLean.Tensor Z [N]`). `Dataset.toFn S i` is the `i`-th example.
+(`TorchLean.Tensor Z [N]`). `S.getScalar i` is the `i`-th example.
 
 ## Stability statement (informal)
 
@@ -79,12 +79,13 @@ uniform $O(1/(\lambda N))$ estimate as $\lambda$ tends to zero.
 
 `fit` adds with `Fin.foldl`, so the summation order is fixed, and in a floating-point format
 every multiplication, addition and division rounds in that format.
-`Ridge.eval_fitExpr` shows that the expression `Ridge.fitExpr` evaluates to the fit in any
-configured binary format, and `Ridge.toReal_fit` shows that, in an IEEE
+`RidgeRegression1D.eval_fitExpr` shows that the expression `RidgeRegression1D.fitExpr` evaluates to
+the fit in any configured binary format, and `RidgeRegression1D.toReal_fit` shows that, in an IEEE
 format and when the evaluation stays finite, the real value of the fit equals the
-round-after-each-operation semantics of `Ridge.fitExpr`. The example dataset runs in binary32.
-`abs_toReal_ridgeFit_sub_ridgeFit_le` bounds the distance from the real value of the fit to the
-real fit of the decoded data by the forward error bound `IEEE754.errorBound` of `Ridge.fitExpr`.
+round-after-each-operation semantics of `RidgeRegression1D.fitExpr`. The example dataset runs in
+binary32. `abs_toReal_fit_sub_fit_le` bounds the distance from the real value of the fit to the
+real fit of the decoded data by the forward error bound `IEEE754.Expr.errorBound` of
+`RidgeRegression1D.fitExpr`.
 
 ## References / citations (informal pointers)
 
@@ -105,7 +106,8 @@ noncomputable section
 
 open scoped BigOperators
 
-namespace TorchLean.Examples.Ridge
+namespace TorchLeanExamples.DeepDives.Stability.RidgeRegression1D
+open TorchLean
 
 variable {n : Nat}
 
@@ -123,11 +125,11 @@ variable {α : Type} [Context α]
 
 /-- The sum of the products `x * x` over the pairs `(x, y)` of `S`, added from left to right. -/
 def sumXX (S : Dataset (n + 1) (α × α)) : α :=
-  Fin.foldl (n + 1) (fun acc i => acc + (Dataset.toFn S i).1 * (Dataset.toFn S i).1) 0
+  Fin.foldl (n + 1) (fun acc i => acc + (S.getScalar i).1 * (S.getScalar i).1) 0
 
 /-- The sum of the products `x * y` over the pairs `(x, y)` of `S`, added from left to right. -/
 def sumXY (S : Dataset (n + 1) (α × α)) : α :=
-  Fin.foldl (n + 1) (fun acc i => acc + (Dataset.toFn S i).1 * (Dataset.toFn S i).2) 0
+  Fin.foldl (n + 1) (fun acc i => acc + (S.getScalar i).1 * (S.getScalar i).2) 0
 
 /--
 The closed-form 1D ridge fit $\operatorname{ridgeFit}(\lambda,S)
@@ -165,7 +167,7 @@ theorem abs_x_le (z : BoundedExample X Y) : |z.x| ≤ X := z.2.1
 theorem abs_y_le (z : BoundedExample X Y) : |z.y| ≤ Y := z.2.2
 
 /-- The declared bound `X` is nonnegative because $|x|\le X$. -/
-theorem X_nonneg (z : BoundedExample X Y) : 0 ≤ X :=
+theorem xBound_nonneg (z : BoundedExample X Y) : 0 ≤ X :=
   le_trans (abs_nonneg z.x) z.abs_x_le
 
 /-- The declared bound `Y` is nonnegative because $|y|\le Y$. -/
@@ -175,7 +177,7 @@ theorem Y_nonneg (z : BoundedExample X Y) : 0 ≤ Y :=
 /-- The cross term of a bounded example satisfies $|xy|\le XY$. -/
 theorem abs_x_mul_y_le (z : BoundedExample X Y) : |z.x * z.y| ≤ X * Y := by
   rw [abs_mul]
-  exact mul_le_mul z.abs_x_le z.abs_y_le (abs_nonneg _) z.X_nonneg
+  exact mul_le_mul z.abs_x_le z.abs_y_le (abs_nonneg _) z.xBound_nonneg
 
 /-- The squared input of a bounded example satisfies $x^2\le X^2$. -/
 theorem sq_x_le (z : BoundedExample X Y) : z.x ^ 2 ≤ X ^ 2 := by
@@ -188,14 +190,14 @@ end BoundedExample
 
 /-- Over `ℝ`, `sumXX S` is the `Finset` sum of the squared inputs. -/
 theorem sumXX_eq_sum (S : Dataset (n + 1) (ℝ × ℝ)) :
-    sumXX S = ∑ i, (Dataset.toFn S i).1 ^ 2 := by
+    sumXX S = ∑ i, (S.getScalar i).1 ^ 2 := by
   simp only [sq]
   rw [sumXX, Fin.foldl_eq_finRange_foldl]
   exact ((Fin.sum_univ_def _).trans (List.sum_eq_foldl.trans List.foldl_map)).symm
 
 /-- Over `ℝ`, `sumXY S` is the `Finset` sum of the products `x * y`. -/
 theorem sumXY_eq_sum (S : Dataset (n + 1) (ℝ × ℝ)) :
-    sumXY S = ∑ i, (Dataset.toFn S i).1 * (Dataset.toFn S i).2 := by
+    sumXY S = ∑ i, (S.getScalar i).1 * (S.getScalar i).2 := by
   rw [sumXY, Fin.foldl_eq_finRange_foldl]
   exact ((Fin.sum_univ_def _).trans (List.sum_eq_foldl.trans List.foldl_map)).symm
 
@@ -205,12 +207,12 @@ variable {X Y : ℝ}
 
 /-- The `(x, y)` pairs of a dataset of bounded examples. -/
 def pairs {m : Nat} (S : Dataset m (BoundedExample X Y)) : Dataset m (ℝ × ℝ) :=
-  Dataset.ofFn fun i => (Dataset.toFn S i).1
+  Tensor.ofFn fun i => (S.getScalar i).1
 
 /-- The `i`-th pair of `pairs S` is the pair of the `i`-th example of `S`. -/
-theorem toFn_pairs {m : Nat} (S : Dataset m (BoundedExample X Y)) (i : Fin m) :
-    Dataset.toFn (pairs S) i = (Dataset.toFn S i).1 := by
-  rw [pairs, Dataset.toFn_ofFn_apply]
+theorem getScalar_pairs {m : Nat} (S : Dataset m (BoundedExample X Y)) (i : Fin m) :
+    (pairs S).getScalar i = (S.getScalar i).1 := by
+  rw [pairs, Tensor.getScalar_ofFn]
 
 /-- The ridge fit `fit` over `ℝ` of the pairs of a dataset of bounded examples. -/
 def estimator (lam : ℝ) (S : Dataset (n + 1) (BoundedExample X Y)) : ℝ :=
@@ -219,10 +221,10 @@ def estimator (lam : ℝ) (S : Dataset (n + 1) (BoundedExample X Y)) : ℝ :=
 /-- `estimator lam S` is the ratio $\frac{\sum_i x_i y_i}{\sum_i x_i^2+\lambda N}$ of `Finset`
 sums, with $N=n+1$. -/
 theorem estimator_eq (lam : ℝ) (S : Dataset (n + 1) (BoundedExample X Y)) :
-    estimator lam S = (∑ i, (Dataset.toFn S i).x * (Dataset.toFn S i).y) /
-      (∑ i, (Dataset.toFn S i).x ^ 2 + lam * ((n + 1 : Nat) : ℝ)) := by
+    estimator lam S = (∑ i, (S.getScalar i).x * (S.getScalar i).y) /
+      (∑ i, (S.getScalar i).x ^ 2 + lam * ((n + 1 : Nat) : ℝ)) := by
   show sumXY (pairs S) / (sumXX (pairs S) + lam * ((n + 1 : Nat) : ℝ)) = _
-  simp only [sumXY_eq_sum, sumXX_eq_sum, toFn_pairs, BoundedExample.x, BoundedExample.y]
+  simp only [sumXY_eq_sum, sumXX_eq_sum, getScalar_pairs, BoundedExample.x, BoundedExample.y]
 
 /-- Squared loss $\ell(w,(x,y))=(wx-y)^2$. -/
 def sqLoss (w : ℝ) (z : BoundedExample X Y) : ℝ :=
@@ -243,14 +245,14 @@ The finite-sum perturbation identity is the combinatorial input needed to contro
 -/
 private theorem sum_replaceAt_sub {Z : Type} (φ : Z → ℝ)
     (S : Dataset (n + 1) Z) (i : Fin (n + 1)) (z' : Z) :
-    (∑ j ∈ (Finset.univ : Finset (Fin (n + 1))), φ (Dataset.toFn S j)) -
-        (∑ j ∈ (Finset.univ : Finset (Fin (n + 1))), φ (Dataset.toFn (replaceAt S i z') j)) =
-      φ (Dataset.toFn S i) - φ z' := by
-  -- Only the summand at `i` survives the difference, since `toFn_replaceAt` is the identity
+    (∑ j ∈ (Finset.univ : Finset (Fin (n + 1))), φ (S.getScalar j)) -
+        (∑ j ∈ (Finset.univ : Finset (Fin (n + 1))), φ ((replaceAt S i z').getScalar j)) =
+      φ (S.getScalar i) - φ z' := by
+  -- Only the summand at `i` survives the difference, since `getScalar_replaceAt` is the identity
   -- elsewhere.
   rw [← Finset.sum_sub_distrib, Finset.sum_eq_single i
-    (fun j _ hj => by rw [toFn_replaceAt, ite_eq_right hj, sub_self]) (by simp)]
-  rw [toFn_replaceAt, ite_eq_left rfl]
+    (fun j _ hj => by rw [getScalar_replaceAt, ite_eq_right hj, sub_self]) (by simp)]
+  rw [getScalar_replaceAt, ite_eq_left rfl]
 
 end
 
@@ -305,13 +307,13 @@ private theorem abs_sumXY_le (S : Dataset (n + 1) (BoundedExample X Y)) :
   calc
     |sumXY (pairs S)|
         ≤ ∑ i ∈ (Finset.univ : Finset (Fin (n + 1))),
-            |(Dataset.toFn S i).x * (Dataset.toFn S i).y| :=
+            |(S.getScalar i).x * (S.getScalar i).y| :=
           by
-            simp only [sumXY_eq_sum, toFn_pairs]
+            simp only [sumXY_eq_sum, getScalar_pairs]
             exact Finset.abs_sum_le_sum_abs (s := (Finset.univ : Finset (Fin (n + 1))))
-              (f := fun i => (Dataset.toFn S i).x * (Dataset.toFn S i).y)
+              (f := fun i => (S.getScalar i).x * (S.getScalar i).y)
     _ ≤ ∑ _i ∈ (Finset.univ : Finset (Fin (n + 1))), (X * Y) :=
-          Finset.sum_le_sum fun i _ => (Dataset.toFn S i).abs_x_mul_y_le
+          Finset.sum_le_sum fun i _ => (S.getScalar i).abs_x_mul_y_le
     _ = ((n + 1 : Nat) : ℝ) * (X * Y) := by
           simp [Finset.sum_const, Finset.card_univ, nsmul_eq_mul]
     _ = sampleSize (n := n) * X * Y := by
@@ -328,14 +330,14 @@ private theorem abs_sumXY_sub_replaceAt_le (S : Dataset (n + 1) (BoundedExample 
   classical
   have hdiff :
       sumXY (pairs S) - sumXY (pairs (replaceAt S i z')) =
-        (Dataset.toFn S i).x * (Dataset.toFn S i).y - z'.x * z'.y := by
-    simp only [sumXY_eq_sum, toFn_pairs]
+        (S.getScalar i).x * (S.getScalar i).y - z'.x * z'.y := by
+    simp only [sumXY_eq_sum, getScalar_pairs]
     exact sum_replaceAt_sub (φ := fun z : BoundedExample X Y => z.x * z.y) S i z'
   calc
     |sumXY (pairs S) - sumXY (pairs (replaceAt S i z'))|
-        = |(Dataset.toFn S i).x * (Dataset.toFn S i).y - z'.x * z'.y| := by rw [hdiff]
-    _ ≤ |(Dataset.toFn S i).x * (Dataset.toFn S i).y| + |z'.x * z'.y| := abs_sub _ _
-    _ ≤ X * Y + X * Y := add_le_add (Dataset.toFn S i).abs_x_mul_y_le z'.abs_x_mul_y_le
+        = |(S.getScalar i).x * (S.getScalar i).y - z'.x * z'.y| := by rw [hdiff]
+    _ ≤ |(S.getScalar i).x * (S.getScalar i).y| + |z'.x * z'.y| := abs_sub _ _
+    _ ≤ X * Y + X * Y := add_le_add (S.getScalar i).abs_x_mul_y_le z'.abs_x_mul_y_le
     _ = 2 * X * Y := by ring
 
 /--
@@ -348,15 +350,15 @@ private theorem abs_sumXX_sub_replaceAt_le (S : Dataset (n + 1) (BoundedExample 
   classical
   have hdiff :
       sumXX (pairs S) - sumXX (pairs (replaceAt S i z')) =
-        (Dataset.toFn S i).x ^ 2 - z'.x ^ 2 := by
-    simp only [sumXX_eq_sum, toFn_pairs]
+        (S.getScalar i).x ^ 2 - z'.x ^ 2 := by
+    simp only [sumXX_eq_sum, getScalar_pairs]
     exact sum_replaceAt_sub (φ := fun z : BoundedExample X Y => z.x ^ 2) S i z'
   calc
     |sumXX (pairs S) - sumXX (pairs (replaceAt S i z'))|
-        = |(Dataset.toFn S i).x ^ 2 - z'.x ^ 2| := by rw [hdiff]
-    _ ≤ |(Dataset.toFn S i).x ^ 2| + |z'.x ^ 2| := abs_sub _ _
-    _ = (Dataset.toFn S i).x ^ 2 + z'.x ^ 2 := by simp
-    _ ≤ X ^ 2 + X ^ 2 := add_le_add (Dataset.toFn S i).sq_x_le z'.sq_x_le
+        = |(S.getScalar i).x ^ 2 - z'.x ^ 2| := by rw [hdiff]
+    _ ≤ |(S.getScalar i).x ^ 2| + |z'.x ^ 2| := abs_sub _ _
+    _ = (S.getScalar i).x ^ 2 + z'.x ^ 2 := by simp
+    _ ≤ X ^ 2 + X ^ 2 := add_le_add (S.getScalar i).sq_x_le z'.sq_x_le
     _ = 2 * X ^ 2 := by ring
 
 /--
@@ -405,7 +407,7 @@ private theorem abs_residual_le (hlam : 0 < lam) (S : Dataset (n + 1) (BoundedEx
   have hw : |estimator (n := n) (X := X) (Y := Y) lam S| ≤ (X * Y) / lam :=
     abs_w_le (n := n) (X := X) (Y := Y) (lam := lam) hlam S
   have hXYlam_nonneg : 0 ≤ (X * Y) / lam :=
-    div_nonneg (mul_nonneg z.X_nonneg z.Y_nonneg) (le_of_lt hlam)
+    div_nonneg (mul_nonneg z.xBound_nonneg z.Y_nonneg) (le_of_lt hlam)
   calc
     |estimator (n := n) (X := X) (Y := Y) lam S * z.x - z.y|
         ≤ |estimator (n := n) (X := X) (Y := Y) lam S * z.x| + |z.y| := abs_sub _ _
@@ -521,7 +523,7 @@ theorem uniformStableReplace_estimator (hlam : 0 < lam) :
           ≤ (2 * X ^ 3 * Y) / (lam ^ 2 * sampleSize (n := n)) := by
       have hN0 : 0 ≤ sampleSize (n := n) := le_of_lt (sampleSize_pos (n := n))
       have hB0 : 0 ≤ sampleSize (n := n) * X * Y :=
-        mul_nonneg (mul_nonneg hN0 z.X_nonneg) z.Y_nonneg
+        mul_nonneg (mul_nonneg hN0 z.xBound_nonneg) z.Y_nonneg
       have hMul :
           |sumXY (pairs S')| * |(1 / D) - (1 / D')|
             ≤ (sampleSize (n := n) * X * Y) *
@@ -619,7 +621,7 @@ theorem uniformStableReplace_estimator (hlam : 0 < lam) :
     |sqLoss (X := X) (Y := Y) w z - sqLoss (X := X) (Y := Y) w' z|
         = |e - e'| * |e + e'| := hloss
     _ ≤ (X * |w - w'|) * (2 * (Y * (lam + X ^ 2) / lam)) := by
-          have hBw0 : 0 ≤ X * |w - w'| := mul_nonneg z.X_nonneg (abs_nonneg _)
+          have hBw0 : 0 ≤ X * |w - w'| := mul_nonneg z.xBound_nonneg (abs_nonneg _)
           exact mul_le_mul he_diff he_sum (abs_nonneg _) hBw0
     _ ≤ (X * ((2 * X * Y * (lam + X ^ 2)) / (lam ^ 2 * sampleSize (n := n))))
           * (2 * (Y * (lam + X ^ 2) / lam)) := by
@@ -628,21 +630,22 @@ theorem uniformStableReplace_estimator (hlam : 0 < lam) :
                 div_nonneg (mul_nonneg z.Y_nonneg (add_nonneg hlam.le (sq_nonneg X)))
                   (le_of_lt hlam)
               nlinarith
-            exact mul_le_mul_of_nonneg_right (mul_le_mul_of_nonneg_left hw_diff z.X_nonneg) hC0
+            exact mul_le_mul_of_nonneg_right (mul_le_mul_of_nonneg_left hw_diff z.xBound_nonneg) hC0
     _ = 4 * X ^ 2 * Y ^ 2 * (lam + X ^ 2) ^ 2 / (lam ^ 3 * sampleSize (n := n)) := by
           have hNne : (sampleSize (n := n)) ≠ 0 := ne_of_gt (sampleSize_pos (n := n))
           field_simp [hNne, (ne_of_gt hlam)]
           ring_nf
 
-end TorchLean.Examples.Ridge
+end TorchLeanExamples.DeepDives.Stability.RidgeRegression1D
 
 end
 
 open FloatLib.Floats (ExecFloat Binary32)
 
-namespace TorchLean.Examples.Ridge
+namespace TorchLeanExamples.DeepDives.Stability.RidgeRegression1D
+open TorchLean
 
-open IEEE754
+open IEEE754 Expr
 
 variable {n : Nat}
 
@@ -676,8 +679,8 @@ the `(x, y)` pairs that `fit` reads.
 def fitVec (lam : Binary32) (S : Dataset (n + 1) VectorExample) :
   Binary32 :=
   fit lam <|
-    Dataset.ofFn (n := n + 1) (Z := Binary32 × Binary32) (fun i =>
-      let zi := Dataset.toFn S i
+    Tensor.ofFn (n := n + 1) (α := Binary32 × Binary32) (fun i =>
+      let zi := S.getScalar i
       (VectorExample.x zi, zi.y))
 
 /-! ## The expression bridge in any configured binary format -/
@@ -691,75 +694,78 @@ variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : T
 
 local notation "Value" => ExecFloat (Configured.Family format code plan)
 
-/-- The expression adding the products `x * x` of the pairs of `S` from left to right. -/
-def sumXXExpr (S : Dataset (n + 1) (Value × Value)) : IEEE754.Expr Value :=
+/-- The expression adding the products `x * right (x, y)` of the pairs `(x, y)` of `S` from left
+to right: with `Prod.fst` the sum of `sumXX`, with `Prod.snd` that of `sumXY`. -/
+def sumProductsExpr (S : Dataset (n + 1) (Value × Value)) (right : Value × Value → Value) :
+    IEEE754.Expr Value :=
   Fin.foldl (n + 1) (fun acc i =>
-    .add acc (.mul (.const (Dataset.toFn S i).1) (.const (Dataset.toFn S i).1))) (.const 0)
-
-/-- The expression adding the products `x * y` of the pairs of `S` from left to right. -/
-def sumXYExpr (S : Dataset (n + 1) (Value × Value)) : IEEE754.Expr Value :=
-  Fin.foldl (n + 1) (fun acc i =>
-    .add acc (.mul (.const (Dataset.toFn S i).1) (.const (Dataset.toFn S i).2))) (.const 0)
+    .add acc (.mul (.const (S.getScalar i).1) (.const (right (S.getScalar i))))) (.const 0)
 
 /-- The expression of the ridge fit `fit lam S`, with its operations in the same order. -/
 def fitExpr (lam : Value) (S : Dataset (n + 1) (Value × Value)) : IEEE754.Expr Value :=
-  .div (sumXYExpr S)
-    (.add (sumXXExpr S) (.mul (.const lam) (.const ((n + 1 : Nat) : Value))))
+  .div (sumProductsExpr S Prod.snd)
+    (.add (sumProductsExpr S Prod.fst) (.mul (.const lam) (.const ((n + 1 : Nat) : Value))))
 
-private theorem eval_sum (env : Nat → Value) (m : Nat) (terms : Fin m → IEEE754.Expr Value)
-    (initial : IEEE754.Expr Value) :
-    Expr.eval env (Fin.foldl m (fun acc i => .add acc (terms i)) initial) =
-      Fin.foldl m (fun acc i => acc + Expr.eval env (terms i))
-        (Expr.eval env initial) := by
+omit [ExecFloat.ModelCodec plan (Model format) code] in
+/-- An evaluation `eval` that maps `.add` to `+` maps the expression adding `terms` to `initial`
+from left to right to the sum of their values in the same order: with `Expr.eval` in `Value`, and
+with `IEEE754.Expr.evalExact` in `ℝ`. -/
+private theorem eval_foldl_add {β : Type} [Add β] (eval : IEEE754.Expr Value → β)
+    (heval : ∀ a b, eval (.add a b) = eval a + eval b) (m : Nat)
+    (terms : Fin m → IEEE754.Expr Value) (initial : IEEE754.Expr Value) :
+    eval (Fin.foldl m (fun acc i => .add acc (terms i)) initial) =
+      Fin.foldl m (fun acc i => acc + eval (terms i)) (eval initial) := by
   induction m generalizing initial with
   | zero => simp
   | succ m ih =>
     simp only [Fin.foldl_succ]
-    exact ih (fun i => terms i.succ) (.add initial (terms 0))
+    rw [ih (fun i => terms i.succ) (.add initial (terms 0)), heval]
+
+private theorem eval_sum (env : Nat → Value) (m : Nat) (terms : Fin m → IEEE754.Expr Value)
+    (initial : IEEE754.Expr Value) :
+    Expr.eval env (Fin.foldl m (fun acc i => .add acc (terms i)) initial) =
+      Fin.foldl m (fun acc i => acc + Expr.eval env (terms i)) (Expr.eval env initial) :=
+  eval_foldl_add (Expr.eval env) (fun _ _ => rfl) m terms initial
 
 /-- The expression `fitExpr lam S` evaluates to the fit `fit lam S`. -/
 theorem eval_fitExpr (lam : Value) (S : Dataset (n + 1) (Value × Value)) :
     Expr.eval (fun _ => 0) (fitExpr lam S) = fit lam S := by
-  simp only [fitExpr, Expr.eval, sumXXExpr, sumXYExpr, eval_sum, fit, sumXX,
-    sumXY, ExecFloat.add, ExecFloat.mul, ExecFloat.div]
+  simp only [fitExpr, Expr.eval, sumProductsExpr, eval_sum, fit, sumXX, sumXY, ExecFloat.add,
+    ExecFloat.mul, ExecFloat.div]
   rfl
 
 /-- The real value of `fitExpr lam S` when each operation computes in `ℝ` and rounds to the
-format of `Value` (`Expr.evalReal`). -/
-noncomputable def fitReal (lam : Value) (S : Dataset (n + 1) (Value × Value)) : ℝ :=
-  Expr.evalReal (fun _ => (ExecFloat.Binary.toModel (0 : Value)).toReal) (fitExpr lam S)
+format of `Value` (`Expr.evalRounded`). -/
+noncomputable def fitEvalReal (lam : Value) (S : Dataset (n + 1) (Value × Value)) : ℝ :=
+  Expr.evalRounded (fun _ => (ExecFloat.Binary.toModel (0 : Value)).toReal) (fitExpr lam S)
 
-/-- In an IEEE format, the real value of the fit `fit lam S` is `fitReal lam S` when
+/-- In an IEEE format, the real value of the fit `fit lam S` is `fitEvalReal lam S` when
 every intermediate result of `fitExpr lam S` is finite and its divisor is nonzero (`hfin`). -/
 theorem toReal_fit (lam : Value) (S : Dataset (n + 1) (Value × Value))
     {d : FloatLib.Numerics.Dyadic}
-    (hfin : IEEE754.FiniteEval (fun _ => 0) (fitExpr lam S) d)
+    (hfin : Expr.FiniteEval (fun _ => 0) (fitExpr lam S) d)
     (hformat : format.isIEEE = true := by ieee_format) :
-    (ExecFloat.Binary.toModel (fit lam S)).toReal = fitReal lam S := by
+    (ExecFloat.Binary.toModel (fit lam S)).toReal = fitEvalReal lam S := by
   have h := Expr.toReal_eval (env := fun _ => (0 : Value))
     (e := fitExpr lam S) (d := d) hfin hformat
   rw [eval_fitExpr] at h
-  rw [fitReal]
+  rw [fitEvalReal]
   exact h
 
 /-! ## The distance to the real fit -/
 
 private theorem evalExact_sum (env : Nat → ℝ) (m : Nat) (terms : Fin m → IEEE754.Expr Value)
     (initial : IEEE754.Expr Value) :
-    IEEE754.evalExact env (Fin.foldl m (fun acc i => .add acc (terms i)) initial) =
-      Fin.foldl m (fun acc i => acc + IEEE754.evalExact env (terms i))
-        (IEEE754.evalExact env initial) := by
-  induction m generalizing initial with
-  | zero => simp
-  | succ m ih =>
-    simp only [Fin.foldl_succ]
-    exact ih (fun i => terms i.succ) (.add initial (terms 0))
+    Expr.evalExact env (Fin.foldl m (fun acc i => .add acc (terms i)) initial) =
+      Fin.foldl m (fun acc i => acc + Expr.evalExact env (terms i))
+        (Expr.evalExact env initial) :=
+  eval_foldl_add (Expr.evalExact env) (fun _ _ => rfl) m terms initial
 
 private theorem divisorsExceedError_sum (env : Nat → ℝ) (m : Nat)
     (terms : Fin m → IEEE754.Expr Value) (initial : IEEE754.Expr Value)
-    (hterms : ∀ i, IEEE754.DivisorsExceedError env (terms i))
-    (hinitial : IEEE754.DivisorsExceedError env initial) :
-    IEEE754.DivisorsExceedError env (Fin.foldl m (fun acc i => .add acc (terms i)) initial) := by
+    (hterms : ∀ i, Expr.DivisorsExceedError env (terms i))
+    (hinitial : Expr.DivisorsExceedError env initial) :
+    Expr.DivisorsExceedError env (Fin.foldl m (fun acc i => .add acc (terms i)) initial) := by
   induction m generalizing initial with
   | zero => simpa only [Fin.foldl_zero] using hinitial
   | succ m ih =>
@@ -787,12 +793,12 @@ private theorem add_step_le {u η T t E e S c q : ℝ} (hu : 0 < u) (hT : |T| �
 
 private theorem errorBound_sum_le (env : Nat → ℝ) (m : Nat)
     (terms : Fin m → IEEE754.Expr Value) (c : Fin m → ℝ)
-    (hc : ∀ i, |IEEE754.evalExact env (terms i)| ≤ c i)
-    (he : ∀ i, IEEE754.errorBound env (terms i) ≤
+    (hc : ∀ i, |Expr.evalExact env (terms i)| ≤ c i)
+    (he : ∀ i, Expr.errorBound env (terms i) ≤
       Model.unitRoundoffAt format * c i + Model.underflowErrorAt format) :
-    |IEEE754.evalExact env (Fin.foldl m (fun acc i => .add acc (terms i)) (.const 0))| ≤
+    |Expr.evalExact env (Fin.foldl m (fun acc i => .add acc (terms i)) (.const 0))| ≤
         ∑ i, c i ∧
-      IEEE754.errorBound env (Fin.foldl m (fun acc i => .add acc (terms i)) (.const 0)) ≤
+      Expr.errorBound env (Fin.foldl m (fun acc i => .add acc (terms i)) (.const 0)) ≤
         ((1 + Model.unitRoundoffAt format) ^ (m + 1) - 1) * ∑ i, c i +
           (2 + Model.unitRoundoffAt format) * ((1 + Model.unitRoundoffAt format) ^ m - 1) /
             Model.unitRoundoffAt format * Model.underflowErrorAt format := by
@@ -800,14 +806,14 @@ private theorem errorBound_sum_le (env : Nat → ℝ) (m : Nat)
   induction m with
   | zero =>
     have h0 : (ExecFloat.Binary.toModel (0 : Value)).toReal = 0 := ExecFloat.Binary.toReal_zero
-    simp only [Fin.foldl_zero, IEEE754.evalExact, IEEE754.errorBound, h0, abs_zero,
+    simp only [Fin.foldl_zero, Expr.evalExact, Expr.errorBound, h0, abs_zero,
       Fin.sum_univ_zero, mul_zero, pow_zero, sub_self, zero_div, zero_mul, add_zero, le_refl,
       and_self]
   | succ m ih =>
     obtain ⟨ih1, ih2⟩ := ih (fun i => terms i.castSucc) (fun i => c i.castSucc)
       (fun i => hc i.castSucc) (fun i => he i.castSucc)
-    simp only [Fin.foldl_succ_last, Fin.sum_univ_castSucc, IEEE754.evalExact,
-      IEEE754.errorBound]
+    simp only [Fin.foldl_succ_last, Fin.sum_univ_castSucc, Expr.evalExact,
+      Expr.errorBound]
     have hl := hc (Fin.last m)
     have hcl : 0 ≤ c (Fin.last m) := (abs_nonneg _).trans hl
     refine ⟨(abs_add_le _ _).trans (add_le_add ih1 hl), ?_⟩
@@ -824,28 +830,28 @@ private theorem errorBound_sum_le (env : Nat → ℝ) (m : Nat)
       (mul_self_nonneg (1 + Model.unitRoundoffAt format))) hcl]
 
 private theorem errorBound_div_le (env : Nat → ℝ) (a b : IEEE754.Expr Value) {A EA D ED : ℝ}
-    (ha : |IEEE754.evalExact env a| ≤ A) (hea : IEEE754.errorBound env a ≤ EA)
-    (hb : IEEE754.evalExact env b = D) (heb : IEEE754.errorBound env b ≤ ED)
+    (ha : |Expr.evalExact env a| ≤ A) (hea : Expr.errorBound env a ≤ EA)
+    (hb : Expr.evalExact env b = D) (heb : Expr.errorBound env b ≤ ED)
     (hED : 0 ≤ ED) (hlt : ED < |D|) (hEA : 0 ≤ EA) :
-    IEEE754.errorBound env (.div a b) ≤
+    Expr.errorBound env (.div a b) ≤
       Model.unitRoundoffAt format * (A / |D|) +
         ((1 + Model.unitRoundoffAt format) * ((EA + A / |D| * ED) / (|D| - ED)) +
           Model.underflowErrorAt format) := by
   have hu := Model.unitRoundoffAt_pos format
   have hD : 0 < |D| := hED.trans_lt hlt
   have hA : 0 ≤ A := (abs_nonneg _).trans ha
-  simp only [IEEE754.errorBound]
+  simp only [Expr.errorBound]
   rw [hb]
-  have hq : |IEEE754.evalExact env a / D| ≤ A / |D| := by
+  have hq : |Expr.evalExact env a / D| ≤ A / |D| := by
     rw [abs_div]
     exact div_le_div_of_nonneg_right ha hD.le
-  have hnum : IEEE754.errorBound env a +
-      |IEEE754.evalExact env a / D| * IEEE754.errorBound env b ≤ EA + A / |D| * ED :=
+  have hnum : Expr.errorBound env a +
+      |Expr.evalExact env a / D| * Expr.errorBound env b ≤ EA + A / |D| * ED :=
     add_le_add hea ((mul_le_mul_of_nonneg_left heb (abs_nonneg _)).trans
       (mul_le_mul_of_nonneg_right hq hED))
-  have hfrac : (IEEE754.errorBound env a +
-      |IEEE754.evalExact env a / D| * IEEE754.errorBound env b) /
-        (|D| - IEEE754.errorBound env b) ≤ (EA + A / |D| * ED) / (|D| - ED) :=
+  have hfrac : (Expr.errorBound env a +
+      |Expr.evalExact env a / D| * Expr.errorBound env b) /
+        (|D| - Expr.errorBound env b) ≤ (EA + A / |D| * ED) / (|D| - ED) :=
     (div_le_div_of_nonneg_right hnum (by linarith)).trans
       (div_le_div_of_nonneg_left (add_nonneg hEA (mul_nonneg (div_nonneg hA hD.le) hED))
         (by linarith) (by linarith))
@@ -854,80 +860,83 @@ private theorem errorBound_div_le (env : Nat → ℝ) (a b : IEEE754.Expr Value)
     (by linarith : (0 : ℝ) ≤ 1 + Model.unitRoundoffAt format)
   linarith
 
-private theorem evalExact_sumXXExpr (S : Dataset (n + 1) (Value × Value)) :
-    IEEE754.evalExact (fun _ => 0) (sumXXExpr S) =
-      sumXX (Dataset.ofFn fun i => ((ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal,
-        (ExecFloat.Binary.toModel (Dataset.toFn S i).2).toReal)) := by
+private theorem evalExact_sumProductsExpr_fst (S : Dataset (n + 1) (Value × Value)) :
+    Expr.evalExact (fun _ => 0) (sumProductsExpr S Prod.fst) =
+      sumXX (Tensor.ofFn fun i => ((ExecFloat.Binary.toModel (S.getScalar i).1).toReal,
+        (ExecFloat.Binary.toModel (S.getScalar i).2).toReal)) := by
   have h0 : (ExecFloat.Binary.toModel (0 : Value)).toReal = 0 := ExecFloat.Binary.toReal_zero
-  simp only [sumXXExpr, evalExact_sum, IEEE754.evalExact, h0, sumXX, Dataset.toFn_ofFn_apply]
+  simp only [sumProductsExpr, evalExact_sum, Expr.evalExact, h0, sumXX,
+    Tensor.getScalar_ofFn]
 
-private theorem evalExact_sumXYExpr (S : Dataset (n + 1) (Value × Value)) :
-    IEEE754.evalExact (fun _ => 0) (sumXYExpr S) =
-      sumXY (Dataset.ofFn fun i => ((ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal,
-        (ExecFloat.Binary.toModel (Dataset.toFn S i).2).toReal)) := by
+private theorem evalExact_sumProductsExpr_snd (S : Dataset (n + 1) (Value × Value)) :
+    Expr.evalExact (fun _ => 0) (sumProductsExpr S Prod.snd) =
+      sumXY (Tensor.ofFn fun i => ((ExecFloat.Binary.toModel (S.getScalar i).1).toReal,
+        (ExecFloat.Binary.toModel (S.getScalar i).2).toReal)) := by
   have h0 : (ExecFloat.Binary.toModel (0 : Value)).toReal = 0 := ExecFloat.Binary.toReal_zero
-  simp only [sumXYExpr, evalExact_sum, IEEE754.evalExact, h0, sumXY, Dataset.toFn_ofFn_apply]
+  simp only [sumProductsExpr, evalExact_sum, Expr.evalExact, h0, sumXY,
+    Tensor.getScalar_ofFn]
 
 private theorem evalExact_ridgeExpr (lam : Value) (S : Dataset (n + 1) (Value × Value))
     (hN : (ExecFloat.Binary.toModel ((n + 1 : Nat) : Value)).toReal = ((n + 1 : Nat) : ℝ)) :
-    IEEE754.evalExact (fun _ => 0) (fitExpr lam S) =
+    Expr.evalExact (fun _ => 0) (fitExpr lam S) =
       fit (ExecFloat.Binary.toModel lam).toReal
-        (Dataset.ofFn fun i => ((ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal,
-          (ExecFloat.Binary.toModel (Dataset.toFn S i).2).toReal)) := by
-  simp only [fitExpr, IEEE754.evalExact, evalExact_sumXXExpr, evalExact_sumXYExpr, hN]
+        (Tensor.ofFn fun i => ((ExecFloat.Binary.toModel (S.getScalar i).1).toReal,
+          (ExecFloat.Binary.toModel (S.getScalar i).2).toReal)) := by
+  simp only [fitExpr, Expr.evalExact, evalExact_sumProductsExpr_fst,
+    evalExact_sumProductsExpr_snd, hN]
   rfl
 
 /-- In an IEEE format, when `fitExpr lam S` evaluates finitely (`hfin`), every divisor exceeds
 its error bound (`hdiv`) and the count `n + 1` converts exactly (`hN`), the real value of the fit
-`fit lam S` is within `IEEE754.errorBound (fun _ => 0) (fitExpr lam S)` of `fit`
+`fit lam S` is within `IEEE754.Expr.errorBound (fun _ => 0) (fitExpr lam S)` of `fit`
 over `ℝ` at the real values of `lam` and of the pairs of `S`.
 `ExecFloat.Binary.toReal_ofRat_natCast_of_le` gives `hN` when the conversion of `n + 1` is finite
 and `n + 1 ≤ 2 ^ (format.fracWidth + 1)`. -/
-theorem abs_toReal_ridgeFit_sub_ridgeFit_le (lam : Value) (S : Dataset (n + 1) (Value × Value))
+theorem abs_toReal_fit_sub_fit_le (lam : Value) (S : Dataset (n + 1) (Value × Value))
     {d : FloatLib.Numerics.Dyadic}
-    (hfin : IEEE754.FiniteEval (fun _ => 0) (fitExpr lam S) d)
-    (hdiv : IEEE754.DivisorsExceedError (fun _ => 0) (fitExpr lam S))
+    (hfin : Expr.FiniteEval (fun _ => 0) (fitExpr lam S) d)
+    (hdiv : Expr.DivisorsExceedError (fun _ => 0) (fitExpr lam S))
     (hN : (ExecFloat.Binary.toModel ((n + 1 : Nat) : Value)).toReal = ((n + 1 : Nat) : ℝ))
     (hformat : format.isIEEE = true := by ieee_format) :
     |(ExecFloat.Binary.toModel (fit lam S)).toReal -
         fit (ExecFloat.Binary.toModel lam).toReal
-          (Dataset.ofFn fun i => ((ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal,
-            (ExecFloat.Binary.toModel (Dataset.toFn S i).2).toReal))| ≤
-      IEEE754.errorBound (fun _ => 0) (fitExpr lam S) := by
+          (Tensor.ofFn fun i => ((ExecFloat.Binary.toModel (S.getScalar i).1).toReal,
+            (ExecFloat.Binary.toModel (S.getScalar i).2).toReal))| ≤
+      Expr.errorBound (fun _ => 0) (fitExpr lam S) := by
   have h0 : (ExecFloat.Binary.toModel (0 : Value)).toReal = 0 := ExecFloat.Binary.toReal_zero
-  have h := IEEE754.abs_toReal_eval_sub_evalExact_le (fun _ => (0 : Value)) hfin
+  have h := Expr.abs_toReal_eval_sub_evalExact_le (fun _ => (0 : Value)) hfin
     (by simpa only [h0] using hdiv) hformat
   simp only [h0, eval_fitExpr] at h
   rwa [evalExact_ridgeExpr lam S hN] at h
 
 private theorem errorBound_den_le (lam : Value) (S : Dataset (n + 1) (Value × Value))
     (hN : (ExecFloat.Binary.toModel ((n + 1 : Nat) : Value)).toReal = ((n + 1 : Nat) : ℝ)) :
-    IEEE754.evalExact (fun _ => 0)
-        (.add (sumXXExpr S) (.mul (.const lam) (.const ((n + 1 : Nat) : Value)))) =
-      ∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+    Expr.evalExact (fun _ => 0)
+        (.add (sumProductsExpr S Prod.fst) (.mul (.const lam) (.const ((n + 1 : Nat) : Value)))) =
+      ∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
         (ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ) ∧
-    IEEE754.errorBound (fun _ => 0)
-        (.add (sumXXExpr S) (.mul (.const lam) (.const ((n + 1 : Nat) : Value)))) ≤
+    Expr.errorBound (fun _ => 0)
+        (.add (sumProductsExpr S Prod.fst) (.mul (.const lam) (.const ((n + 1 : Nat) : Value)))) ≤
       ((1 + Model.unitRoundoffAt format) ^ (n + 3) - 1) *
-          ∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+          ∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
         ((1 + Model.unitRoundoffAt format) ^ 2 - 1) *
           |(ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)| +
         (2 + Model.unitRoundoffAt format) * ((1 + Model.unitRoundoffAt format) ^ (n + 2) - 1) /
           Model.unitRoundoffAt format * Model.underflowErrorAt format := by
   have hu := Model.unitRoundoffAt_pos format
   have hsum := errorBound_sum_le (fun _ => 0) (n + 1)
-    (fun i => .mul (.const (Dataset.toFn S i).1) (.const (Dataset.toFn S i).1))
-    (fun i => (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2)
-    (fun i => le_of_eq (by simp only [IEEE754.evalExact]; rw [abs_mul_self, sq]))
+    (fun i => .mul (.const (S.getScalar i).1) (.const (S.getScalar i).1))
+    (fun i => (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2)
+    (fun i => le_of_eq (by simp only [Expr.evalExact]; rw [abs_mul_self, sq]))
     (fun i => le_of_eq (by
-      simp only [IEEE754.errorBound, IEEE754.evalExact, mul_zero, add_zero, zero_add]
+      simp only [Expr.errorBound, Expr.evalExact, mul_zero, add_zero, zero_add]
       rw [abs_mul_self, sq]))
-  have hB : IEEE754.evalExact (fun _ => 0) (sumXXExpr S) =
-      ∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 := by
-    rw [evalExact_sumXXExpr, sumXX_eq_sum]
-    simp only [Dataset.toFn_ofFn_apply]
-  refine ⟨by simp only [IEEE754.evalExact, hB, hN], ?_⟩
-  simp only [IEEE754.errorBound, IEEE754.evalExact, mul_zero, add_zero, zero_add, hN]
+  have hB : Expr.evalExact (fun _ => 0) (sumProductsExpr S Prod.fst) =
+      ∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 := by
+    rw [evalExact_sumProductsExpr_fst, sumXX_eq_sum]
+    simp only [Tensor.getScalar_ofFn]
+  refine ⟨by simp only [Expr.evalExact, hB, hN], ?_⟩
+  simp only [Expr.errorBound, Expr.evalExact, mul_zero, add_zero, zero_add, hN]
   refine (add_step_le (q := (1 + Model.unitRoundoffAt format) ^ (n + 1)) hu hsum.1 le_rfl
     (hsum.2.trans_eq (by ring)) le_rfl).trans_eq ?_
   ring
@@ -938,18 +947,18 @@ left of `h`, every divisor of `fitExpr lam S` exceeds its error bound. -/
 theorem divisorsExceedError_ridgeExpr (lam : Value) (S : Dataset (n + 1) (Value × Value))
     (hN : (ExecFloat.Binary.toModel ((n + 1 : Nat) : Value)).toReal = ((n + 1 : Nat) : ℝ))
     (h : ((1 + Model.unitRoundoffAt format) ^ (n + 3) - 1) *
-          ∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+          ∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
         ((1 + Model.unitRoundoffAt format) ^ 2 - 1) *
           |(ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)| +
         (2 + Model.unitRoundoffAt format) * ((1 + Model.unitRoundoffAt format) ^ (n + 2) - 1) /
           Model.unitRoundoffAt format * Model.underflowErrorAt format <
-      |∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+      |∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
         (ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)|) :
-    IEEE754.DivisorsExceedError (fun _ => 0) (fitExpr lam S) := by
+    Expr.DivisorsExceedError (fun _ => 0) (fitExpr lam S) := by
   obtain ⟨hD, hED⟩ := errorBound_den_le lam S hN
-  have hXX : IEEE754.DivisorsExceedError (fun _ => 0) (sumXXExpr S) :=
+  have hXX : Expr.DivisorsExceedError (fun _ => 0) (sumProductsExpr S Prod.fst) :=
     divisorsExceedError_sum _ _ _ _ (fun _ => ⟨trivial, trivial⟩) trivial
-  have hXY : IEEE754.DivisorsExceedError (fun _ => 0) (sumXYExpr S) :=
+  have hXY : Expr.DivisorsExceedError (fun _ => 0) (sumProductsExpr S Prod.snd) :=
     divisorsExceedError_sum _ _ _ _ (fun _ => ⟨trivial, trivial⟩) trivial
   refine ⟨hXY, ⟨hXX, trivial, trivial⟩, ?_⟩
   rw [hD]
@@ -962,39 +971,39 @@ denominator, `ED` the left side of `h`,
 `EA = ((1 + u) ^ (n + 2) - 1) * C + (2 + u) * ((1 + u) ^ (n + 1) - 1) / u * η` bounds the
 numerator's error, `u = Model.unitRoundoffAt format` and `η = Model.underflowErrorAt format`. -/
 theorem errorBound_ridgeExpr_le (lam : Value) (S : Dataset (n + 1) (Value × Value)) {C : ℝ}
-    (hC : ∑ i, |(ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal *
-      (ExecFloat.Binary.toModel (Dataset.toFn S i).2).toReal| ≤ C)
+    (hC : ∑ i, |(ExecFloat.Binary.toModel (S.getScalar i).1).toReal *
+      (ExecFloat.Binary.toModel (S.getScalar i).2).toReal| ≤ C)
     (hN : (ExecFloat.Binary.toModel ((n + 1 : Nat) : Value)).toReal = ((n + 1 : Nat) : ℝ))
     (h : ((1 + Model.unitRoundoffAt format) ^ (n + 3) - 1) *
-          ∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+          ∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
         ((1 + Model.unitRoundoffAt format) ^ 2 - 1) *
           |(ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)| +
         (2 + Model.unitRoundoffAt format) * ((1 + Model.unitRoundoffAt format) ^ (n + 2) - 1) /
           Model.unitRoundoffAt format * Model.underflowErrorAt format <
-      |∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+      |∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
         (ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)|) :
-    IEEE754.errorBound (fun _ => 0) (fitExpr lam S) ≤
+    Expr.errorBound (fun _ => 0) (fitExpr lam S) ≤
       Model.unitRoundoffAt format *
-          (C / |∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+          (C / |∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
             (ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)|) +
         ((1 + Model.unitRoundoffAt format) *
             ((((1 + Model.unitRoundoffAt format) ^ (n + 2) - 1) * C +
                 (2 + Model.unitRoundoffAt format) *
                     ((1 + Model.unitRoundoffAt format) ^ (n + 1) - 1) /
                   Model.unitRoundoffAt format * Model.underflowErrorAt format +
-              C / |∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+              C / |∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
                   (ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)| *
                 (((1 + Model.unitRoundoffAt format) ^ (n + 3) - 1) *
-                    ∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+                    ∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
                   ((1 + Model.unitRoundoffAt format) ^ 2 - 1) *
                     |(ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)| +
                   (2 + Model.unitRoundoffAt format) *
                       ((1 + Model.unitRoundoffAt format) ^ (n + 2) - 1) /
                     Model.unitRoundoffAt format * Model.underflowErrorAt format)) /
-              (|∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+              (|∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
                   (ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)| -
                 (((1 + Model.unitRoundoffAt format) ^ (n + 3) - 1) *
-                    ∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 +
+                    ∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 +
                   ((1 + Model.unitRoundoffAt format) ^ 2 - 1) *
                     |(ExecFloat.Binary.toModel lam).toReal * ((n + 1 : Nat) : ℝ)| +
                   (2 + Model.unitRoundoffAt format) *
@@ -1005,12 +1014,12 @@ theorem errorBound_ridgeExpr_le (lam : Value) (S : Dataset (n + 1) (Value × Val
   have hη := Model.underflowErrorAt_pos format
   obtain ⟨hD, hED⟩ := errorBound_den_le lam S hN
   have hsum := errorBound_sum_le (fun _ => 0) (n + 1)
-    (fun i => .mul (.const (Dataset.toFn S i).1) (.const (Dataset.toFn S i).2))
-    (fun i => |(ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal *
-      (ExecFloat.Binary.toModel (Dataset.toFn S i).2).toReal|)
-    (fun i => le_of_eq (by simp only [IEEE754.evalExact]))
+    (fun i => .mul (.const (S.getScalar i).1) (.const (S.getScalar i).2))
+    (fun i => |(ExecFloat.Binary.toModel (S.getScalar i).1).toReal *
+      (ExecFloat.Binary.toModel (S.getScalar i).2).toReal|)
+    (fun i => le_of_eq (by simp only [Expr.evalExact]))
     (fun i => le_of_eq (by
-      simp only [IEEE754.errorBound, IEEE754.evalExact, mul_zero, add_zero, zero_add]))
+      simp only [Expr.errorBound, Expr.evalExact, mul_zero, add_zero, zero_add]))
   have hq : ∀ k : ℕ, 0 ≤ (1 + Model.unitRoundoffAt format) ^ k - 1 :=
     fun k => sub_nonneg.2 (one_le_pow₀ (by linarith))
   have hK : ∀ k : ℕ, 0 ≤ (2 + Model.unitRoundoffAt format) *
@@ -1018,7 +1027,7 @@ theorem errorBound_ridgeExpr_le (lam : Value) (S : Dataset (n + 1) (Value × Val
         Model.underflowErrorAt format :=
     fun k => mul_nonneg (div_nonneg (mul_nonneg (by linarith) (hq k)) hu.le) hη.le
   have hC0 : 0 ≤ C := (Finset.sum_nonneg fun i _ => abs_nonneg _).trans hC
-  have hB0 : 0 ≤ ∑ i, (ExecFloat.Binary.toModel (Dataset.toFn S i).1).toReal ^ 2 :=
+  have hB0 : 0 ≤ ∑ i, (ExecFloat.Binary.toModel (S.getScalar i).1).toReal ^ 2 :=
     Finset.sum_nonneg fun i _ => sq_nonneg _
   rw [fitExpr]
   exact errorBound_div_le _ _ _ (hsum.1.trans hC)
@@ -1034,12 +1043,12 @@ namespace Sample
 
 /-- Pack a scalar `x` into a length-1 vector tensor (shape `xShape`). -/
 def mkVec1 (x : Binary32) : Tensor Binary32 xShape :=
-  Tensor.dim (fun _ : Fin 1 => Tensor.scalar x)
+  Tensor.stackLeading (fun _ : Fin 1 => Tensor.scalar x)
 
 /-- The two examples $(x, y) = (1, 2)$ and $(3, 4)$, so $N=2$ (and $n=1$ in the $N=n+1$
 convention). -/
 def dataset : Dataset 2 VectorExample :=
-  Dataset.ofFn (n := 2) (Z := VectorExample) (fun i =>
+  Tensor.ofFn (n := 2) (α := VectorExample) (fun i =>
     Fin.cases
       (mkVec1 (1 : Binary32), (2 : Binary32))
       (fun _ => (mkVec1 (3 : Binary32), (4 : Binary32)))
@@ -1055,4 +1064,4 @@ def wHat : Binary32 :=
 
 end Sample
 
-end TorchLean.Examples.Ridge
+end TorchLeanExamples.DeepDives.Stability.RidgeRegression1D

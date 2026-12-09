@@ -35,11 +35,12 @@ open Native (CertifiedFlatPart OrderedFlatPartition)
 Choose an arbitrary positive output-task count from static work.
 
 The estimate counts source contraction terms because it is available for every
-scalar type and lowering strategy. Measurements show that task overhead still
-dominates a 512-by-512 contraction, while four output chunks substantially
-improve a 1024-by-1024 contraction. Once parallel execution is worthwhile, the
-count grows logarithmically with work and is bounded by the outer axis, so
-every generated chunk is nonempty.
+scalar type and lowering strategy. Task overhead dominates a 512-by-512
+contraction, `512 * 512 = 262144` terms, while four output chunks speed up a
+1024-by-1024 contraction, `1048576` terms, so the threshold `1_000_000` lies
+between the two and parallel work starts at four chunks. Past it the count
+grows logarithmically with work and is bounded by the outer axis, so every
+generated chunk is nonempty.
 
 The initial parallel width is a scheduling policy, not a correctness boundary:
 the executor and its proof accept every list length.

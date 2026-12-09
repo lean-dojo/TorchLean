@@ -25,11 +25,15 @@ import TorchLeanBlueprint.Guide.Ch2_Frontend.PyTorchRoundtrip
 import TorchLeanBlueprint.Guide.Ch3_Backend.GraphsAndIR
 import TorchLeanBlueprint.Guide.Ch3_Backend.SpecLayer
 import TorchLeanBlueprint.Guide.Ch3_Backend.Operators
+import TorchLeanBlueprint.Guide.Ch3_Backend.OperatorSemantics
 import TorchLeanBlueprint.Guide.Ch3_Backend.Sequential
+import TorchLeanBlueprint.Guide.Ch3_Backend.IRAndCompilers
+import TorchLeanBlueprint.Guide.Ch3_Backend.StableHLO
 import TorchLeanBlueprint.Guide.Ch3_Backend.Floats
 import TorchLeanBlueprint.Guide.Ch3_Backend.FloatingPointLiterature
 import TorchLeanBlueprint.Guide.Ch3_Backend.GPUAndCUDA
 import TorchLeanBlueprint.Guide.Ch3_Backend.ExternalToolsAndFFI
+import TorchLeanBlueprint.Guide.Profiling
 import TorchLeanBlueprint.Guide.Ch4_Verification.Verification
 import TorchLeanBlueprint.Guide.Ch4_Verification.ProofSystems
 import TorchLeanBlueprint.Guide.Ch4_Verification.AutogradProofs
@@ -54,6 +58,7 @@ import TorchLeanBlueprint.Guide.Ch5_Applications.Widgets
 import TorchLeanBlueprint.Guide.Ch5_Applications.BugZooCatalog
 import TorchLeanBlueprint.Guide.Ch5_Applications.Examples
 import TorchLeanBlueprint.Guide.Ch5_Applications.CLI
+import TorchLeanBlueprint.Guide.Ch6_Conclusion.RelatedWork
 import TorchLeanBlueprint.Guide.Ch6_Conclusion.Conclusion
 
 open Verso.Genre Manual
@@ -67,30 +72,51 @@ shortTitle := "TorchLean"
 tag := "torchlean"
 %%%
 
-Suppose a model gives you a surprising prediction. Was it the weights, the input normalization,
-the attention mask, or the way a reduction rounded on the GPU? A graph with the right shapes can
-still compute the wrong function. This guide is about following the calculation far enough to
-tell which claim you can actually make about it.
+TorchLean is a framework for tensor programming, machine learning and scientific computing in
+Lean 4. We use it to write mathematical specifications, executable implementations and formal
+proofs of ML algorithms in one language, from tensor algebra and automatic differentiation to
+numerical analysis, GPU execution and neural network verification. A model is a Lean definition,
+so the same definition can be evaluated, differentiated, lowered to a graph and stated in theorems.
 
-The guide begins with a two-layer network small enough to calculate by hand: run it, train it, and
-inspect the tensors that change. That leads to harder questions. Which inputs can affect one
-output? Does a property hold over a whole region, rather than the few points we tested? How much
-can the answer move when arithmetic rounds? The tensor program and those questions can live
-together in Lean. Models that start in Python can enter through the supported
-[JAX or PyTorch capture path](https://lean-dojo.github.io/TorchLean/examples/verify/), after which
-their graphs can be inspected here.
+Models don't have to be written in Lean to be studied with TorchLean. Computations captured from
+PyTorch, JAX and StableHLO enter a common typed intermediate representation whose operators carry
+mathematical semantics, shape rules, derivative rules and, where they are established,
+floating-point error bounds. Each importer accepts a specified fragment of its source language, and
+reasoning about an imported program applies to that fragment. Real-number semantics and executable
+semantics are kept apart throughout: FloatLib supplies the IEEE 754 formats and rounding, so a
+numerical result states which arithmetic it assumes. Kernels generated from Lean definitions run on
+NVIDIA and AMD GPUs, and a proof about a generated expression covers that expression, not the GPU
+compiler or the hardware.
+
+The guide has fourteen chapters. Chapters 1 to 4 cover the library as an ML framework: tensors,
+models, training and automatic differentiation. Chapters 5 to 9 treat the semantics of operators,
+the intermediate representation and its importers, floating-point arithmetic, and GPU execution
+with its profiling.
+Chapters 10 and 11 develop verification and the mathematical foundations of machine learning, and
+chapters 12 to 14 cover software bugs, applications and related work. The Formalization Map at the
+end connects the main definitions and theorems to their Lean declarations.
 
 All commands are run from the repository root. Readers new to Lean may also use
 [*Functional Programming in Lean*](https://lean-lang.org/functional_programming_in_lean/),
 [*Theorem Proving in Lean 4*](https://lean-lang.org/theorem_proving_in_lean4/), and
 [*The Lean Language Reference*](https://lean-lang.org/doc/reference/latest/).
 
-# Introduction
+# Introduction and Motivation
+%%%
+file := "Introduction-and-Motivation"
+tag := "ch-introduction"
+%%%
 
-What does it mean to verify a *trained* network? Before training, we know its layers and tensor
-shapes. After training, we also have particular weights. The layer shapes tell us which operations
-fit together; an output bound depends on the weights we actually saved. The first network remains
-small enough to see both kinds of information on the page.
+This chapter introduces TorchLean's architecture and main abstractions and the reasons for
+verifying ML software: implementations compute in finite precision, through compiler
+transformations, approximate operators and hardware-specific kernels, while most of the
+mathematical analysis of neural networks assumes exact arithmetic. It then gives a short tour of
+the API, explains why models are pure functions with explicit state, and introduces enough Lean to
+read the rest of the guide.
+
+The last two pages compare TorchLean with PyTorch (APIs, semantics, state, typing and
+differentiation) and develop a small regression model as a self-contained tutorial. Later chapters
+use that model as an introductory example where it helps.
 
 {include 2 TorchLeanBlueprint.Guide.Ch1_Introduction.Overview}
 
@@ -107,66 +133,39 @@ small enough to see both kinds of information on the page.
 {include 2 TorchLeanBlueprint.Guide.Ch1_Introduction.RunningExample}
 
 
-# Building Models
+# Tensor Programming
+%%%
+file := "Tensor-Programming"
+tag := "ch-tensor-programming"
+%%%
 
-At the held-out input $`(0.25,-0.75)`, the network in our {ref "running-example"}[running example]
-initially predicts `-0.047640` for a target of `0.2`. After 200 Adam updates, we compare the
-trained prediction with the same target. Throughout, the model keeps two linear layers, eight
-hidden units, and a ReLU between them. What changed was the set of numbers inside its four
-parameter tensors. Understanding how those numbers determine a function (and how a training program
-changes them) gives us a way to read more than the final loss in a log.
+A TorchLean tensor `Tensor α s` has a scalar type `α` and a shape `s : Shape`. The `Storage`
+typeclass abstracts how the elements of `α` are stored, so the same tensor operations work over
+`Float`, the real numbers, FloatLib formats and other scalar types. Because the shape is part of
+the type, the shape constraints of tensor operations are checked during elaboration.
 
-Write the parameters as $`\theta=(W_1,b_1,W_2,b_2)`. For an input $`x`, the network computes
-
-$$`
-\begin{aligned}
-h &= \operatorname{ReLU}(W_1x+b_1),\\
-f_\theta(x) &= W_2h+b_2.
-\end{aligned}
-`
-
-Each of the eight hidden units takes a weighted sum of the two input coordinates, adds a bias, and
-replaces a negative result with zero. Over the input plane, a nonzero weight row and its bias
-define a line where that unit switches on. Changing the weight row can rotate the line, while
-changing the bias shifts it. Each unit's output weight controls its contribution on the active
-side. That's how a small ReLU network can represent a surface with several slopes. Our regression
-target has precisely this structure: its slope changes along $`x_1+x_2=0` and $`x_2-x_1=0`. From
-the training data we get sampled values of that surface, and the optimizer uses the errors at those
-samples to adjust the network.
-
-This calculation determines the parameter layout. $`W_1` has shape `[8, 2]`, $`b_1` has shape
-`[8]`, $`W_2` has shape `[1, 8]`, and $`b_2` has shape `[1]`: 33 scalar parameters in all. In Lean
-these dimensions appear in the tensor types: the first layer produces eight values, ReLU preserves
-that shape, and the second layer consumes eight values. Connecting those eight values to a layer
-that expects seven is a type error at the model definition. Once those dimensions agree, we can
-change the parameter values throughout training and keep the same interfaces between layers.
-
-Our data has a corresponding structure. In the quickstart, 25 input pairs sit in a tensor of shape
-`[25, 2]` and their targets in a tensor of shape `[25, 1]`, and each training item is one input of
-shape `[2]` paired with one target of shape `[1]`. That leading `25` counts the available examples,
-but it doesn't mean that every update uses all of them. Our recorded run takes one example per
-update (a batched version carries a batch dimension through the model as well). Keeping that
-distinction visible matters when we compare a per-step loss with a mean over the whole dataset, or
-compare runs that process different numbers of examples.
-
-For one input and target, mean squared error reduces to the squared difference between the
-network's single output and the target. That scalar connects a prediction to every parameter that
-contributed to it. Reverse mode propagates the loss sensitivity through the output layer, the ReLU,
-and the input layer, producing four gradient tensors with the same shapes as the parameters. Adam
-uses those gradients together with its running first and second moments to compute an update. We
-evaluate the next example with the updated parameter values, so even a repeated input can produce a
-different prediction.
-
-The model definition specifies the layer composition and parameter layout. Initialization supplies
-a starting state, the dataset supplies examples, and the objective and optimizer specify how
-learning proceeds.
-`Trainer.create` brings these choices together, and `trainer.train` returns a result whose learned
-parameters we can inspect, save, and use for prediction. That separation pays off as soon as we
-change an experiment: trying another optimizer can keep the model and initialization, while loading
-a checkpoint supplies a particular parameter state for evaluation. We write those relationships out
-as code in the tensor and model definitions below.
+This chapter covers the tensor type and its storage, indexing, broadcasting, reshaping and the
+tensor algebra, and then the API built on them: functional operations, layers, losses and classical
+models written directly as tensor programs.
 
 {include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.TensorsAndShapes}
+
+{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.TorchLeanAPI}
+
+
+# Machine Learning and Training
+%%%
+file := "Machine-Learning-and-Training"
+tag := "ch-machine-learning"
+%%%
+
+A TorchLean model is built from layers whose parameters are typed tensors, and training is a
+function from one training state, the parameters together with the optimizer's state, to the next.
+Keeping that state explicit lets us state what an optimizer step changes and what it leaves fixed.
+
+This chapter covers the layer abstraction, model builders and parameter representation, datasets,
+batching and preprocessing with their shape invariants, the training API and its optimizers, and
+the run configuration: defaults, precision and execution backends.
 
 {include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.BuildingModels}
 
@@ -174,118 +173,199 @@ as code in the tensor and model definitions below.
 
 {include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.TrainingFromScratch}
 
-{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.TorchLeanAPI}
-
-
-# Runtime, Autograd, and Interop
-
-Take a ReLU that received `-2` on the forward pass. Its backward rule needs that value: the
-gradient through this unit is zero. The tape remembers it. Adam remembers different things, such
-as its running moments, between training steps. Losing either piece of state changes the next
-calculation.
-
-The same calculation can run on a CPU or GPU, use a custom tensor function, or load weights from
-PyTorch. The next pages follow where each value and operation goes.
-
 {include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.RunConfiguration}
 
-{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.CustomComputations}
 
-{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.BackendSelection}
+# Automatic Differentiation
+%%%
+file := "Automatic-Differentiation"
+tag := "ch-automatic-differentiation"
+%%%
+
+Automatic differentiation in TorchLean computes Jacobian-vector products in forward mode and
+vector-Jacobian products in reverse mode. Reverse mode records the computation on a tape, saves the
+values each backward rule needs, and accumulates VJPs from the output back to the inputs.
+
+This chapter defines both products, explains how TorchLean represents and composes them, and how the
+runtime evaluates them on its tape. It then turns to the proofs: correctness of local derivative
+rules, their composition, adjointness of the two modes and correctness at the level of whole graphs.
+The last page applies the same machinery to differentiable scientific models.
 
 {include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.AutogradWalkthrough}
 
-{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.ScientificForwardModels}
-
 {include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.RuntimeAndAutograd}
 
-{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.PyTorchRoundtrip}
+{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.AutogradProofs}
+
+{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.ScientificForwardModels}
 
 
-# Semantics and Graphs
+# Mathematical Semantics of ML Operators
+%%%
+file := "Mathematical-Semantics-of-ML-Operators"
+tag := "ch-operator-semantics"
+%%%
 
-On paper, a linear layer computes a dot product and adds a bias. In a graph, we must also say which
-earlier node supplies each input. Swapping the weight and bias references, or dropping the bias,
-can leave a graph that still passes a shape check. How do we know which function that graph means?
+TorchLean's operators are the constructors of one type, `TorchLean.Op`, indexed by the typed ports
+of their inputs and outputs. Around each constructor the library collects its mathematical
+specification, its shape and type rules, its executable semantics, its derivative rules, its
+floating-point behavior and error bounds where they are established, its backend kernels and its
+verification rules.
 
-The formula, operator rules, and graph trace describe the same layer at three levels.
-`IR.lowerForward_eq_ok` connects the lowered graph to the typed graph that produced it. A captured
-Python model brings another question: did capture preserve the Python calculation?
+This chapter presents the specification layer, the operator table and the semantics of the
+operators family by family. Its tables are generated from the library while the guide is built, so
+every entry reports what the implementation provides.
 
 {include 2 TorchLeanBlueprint.Guide.Ch3_Backend.SpecLayer}
 
 {include 2 TorchLeanBlueprint.Guide.Ch3_Backend.Operators}
 
-{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.Sequential}
+{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.OperatorSemantics}
+
+
+# Intermediate Representations and Compilers
+%%%
+file := "Intermediate-Representations-and-Compilers"
+tag := "ch-ir-and-compilers"
+%%%
+
+TorchLean's graph IR is a list of nodes in evaluation order over the registered operators, with
+typed ports, a checker that accepts exactly the well-formed graphs, and an evaluator. A model
+written in Lean is lowered into it by recording a run, and `IR.lowerForward_eq_ok` states that the
+lowered graph returns the recorded typed graph's value on every input.
+
+This chapter describes the forward IR and how it differs from the typed differentiation graph and
+the tape, the lowering of sequential models, and the typed programs, casts and control flow that
+imported computations use. The IR is where framework-independent reasoning about ML computations
+happens: a graph is analyzed the same way whether it was built in Lean or imported.
 
 {include 2 TorchLeanBlueprint.Guide.Ch3_Backend.GraphsAndIR}
 
+{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.Sequential}
 
-# Floating Point and Native Boundaries
+{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.IRAndCompilers}
 
-Try adding `2²⁵ + 1 - 2²⁵` in binary32. If you add from left to right, the `1` disappears when
-it meets `2²⁵`. The result is zero, although the real-number sum is one. A GPU reduction can
-change where additions happen, so an error bound has to account for its arithmetic order.
 
-Small FloatLib calculations expose the scalar rounding results before the same tensor operations
-reach the CUDA path. Dtype, layout, and reduction order enter at different
-points, and we need to know which one a numerical claim uses.
+# PyTorch, JAX and StableHLO
+%%%
+file := "PyTorch-JAX-and-StableHLO"
+tag := "ch-pytorch-jax-stablehlo"
+%%%
+
+Computations from existing frameworks enter TorchLean through importers into the common IR:
+PyTorch programs through FX and ATen capture, JAX programs through their jaxprs, and StableHLO
+modules as MLIR text or bytecode. Once imported, a computation can be evaluated with TorchLean's
+reference semantics, compared against the framework's own execution, and analyzed with the same
+theorems as a graph built in Lean.
+
+This chapter covers computation capture from PyTorch and JAX, PyTorch state import and code export,
+the StableHLO importer with its operator coverage and the places where it follows the StableHLO
+specification rather than a framework, and the external tools and foreign-function boundaries whose
+results Lean either checks or trusts.
+
+{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.PyTorchRoundtrip}
+
+{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.StableHLO}
+
+{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.ExternalToolsAndFFI}
+
+
+# Floating-Point Arithmetic and Numerical Analysis
+%%%
+file := "Floating-Point-Arithmetic-and-Numerical-Analysis"
+tag := "ch-floating-point"
+%%%
+
+Most analyses of neural networks assume exact real arithmetic, while implementations round after
+every operation and add in an order chosen by the kernel. In binary32, $`(2^{25} + 1) - 2^{25}`
+evaluated from left to right is `0`, so an error bound for a reduction depends on its order of
+accumulation as well as on its format.
+
+This chapter keeps the mathematical and the executable semantics apart. It covers IEEE formats and
+rounding as FloatLib defines them, configurable precision, accumulation and reduction orders, the
+propagation of rounding error through a network, approximation relations between a real-number
+specification and its floating-point runtime, roundoff bounds for attention, and the exact scope
+of the Float32 soundness results.
 
 {include 2 TorchLeanBlueprint.Guide.Ch3_Backend.Floats}
 
 {include 2 TorchLeanBlueprint.Guide.Ch3_Backend.FloatingPointLiterature}
 
-{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.GPUAndCUDA}
+{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.RuntimeApproximation}
 
-{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.ExternalToolsAndFFI}
+{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.AttentionRoundoff}
 
 {include 2 TorchLeanBlueprint.Guide.Ch4_Verification.FP32Soundness}
 
 
-# Verification and Certificates
+# GPU Execution and Kernel Generation
+%%%
+file := "GPU-Execution-and-Kernel-Generation"
+tag := "ch-gpu-and-kernels"
+%%%
 
-Training tells us how a model behaves on the examples it sees. A verification claim can ask
-about every input in a region, including points never evaluated during training. For a
-classifier, a useful first property is that the predicted label stays fixed when each input
-coordinate changes by at most a stated amount. We can express this through the output scores:
-the chosen class must remain above every competitor.
+TorchLean generates GPU kernels from Lean definitions of scalar computations and compiles them at
+run time, with NVRTC on NVIDIA GPUs and hipRTC on AMD GPUs, while LibTorch owns tensor storage and
+its own native operations. A proof about a generated kernel expression relates it to its scalar
+specification; the GPU compiler, the driver and the hardware remain outside the proof.
 
-For a graph $`g`, parameter payload $`\theta`, and input region $`B`, a verification claim has the
-form
+This chapter covers kernel generation and the relation between kernels and their specifications,
+custom tensor computations and their GPU variants, and the backend planner that decides where each
+operation runs, which operations a backend does not support, and how execution falls back. The
+last page covers TorchLean's profiler. It records the steps, phases, operators and backward nodes
+of a run on the CPU or on CUDA as spans, with device time from timed events on torch's stream, the
+counts of native work and the static cost of each operator. The durations are measurements; the
+way the profiler aggregates them into rows, shares and schedules is proved.
 
-$$`\forall x\in B,\qquad P(\operatorname{denote}(g,\theta,x))`.
+{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.GPUAndCUDA}
 
-Here $`\operatorname{denote}` is the chosen graph semantics and $`P` is the property required of
-each output. Interval and affine bounds establish such properties over whole input regions, while
-lowering proofs and numerical error bounds justify transferring a claim between representations or
-arithmetic models. Derivatives and optimizer updates raise the same need to state what is
-preserved.
+{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.CustomComputations}
 
-What makes the claim demanding is the quantifier `∀ x ∈ B`. Sampling the box gives examples of
-behavior, while an enclosure gives a bound that applies throughout it under the enclosure theorem's
-hypotheses. If the chosen score has lower bound `L` and its competitor has upper bound `U`, then
-`L > U` settles that comparison. But a loose enclosure may fail to separate the scores even when
-the classifier is stable, which is why the choice of interval or affine propagation affects what
-can be established.
+{include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.BackendSelection}
 
-A certificate records evidence used in such an argument, and its contents determine what a checker
-can justify: a collection of claimed margins, a replayable trace of intermediate bounds, and a Lean
-value carrying enclosure proofs support different conclusions. We develop the score comparison
-first in the classifier chapter, then read the relevant theorem signatures in terms of that
-example. After that, the certificate chapters examine the exported data and the precise conditions
-needed to turn local bounds into a claim about the whole region. For attention, one chapter proves
-that FlashAttention's online softmax computes the two-pass value over the reals, bounds its
-rounding error in every IEEE format, and bounds the error of a transformer block.
+{include 2 TorchLeanBlueprint.Guide.Profiling}
+
+
+# Formal Verification and Certificates
+%%%
+file := "Formal-Verification-and-Certificates"
+tag := "ch-verification"
+%%%
+
+Neural network verification establishes a property of a network's outputs at every input of a
+region, not only at sampled inputs. Interval bound propagation and linear relaxations such as CROWN
+bound the outputs over the whole region; a bound that separates the scores proves the property,
+while a bound that is too loose proves nothing about it.
+
+This chapter states the verification problem and covers these algorithms and the theorems behind
+them, the proof systems and certificate representations TorchLean checks, the soundness of the
+certificate checkers, two-stage workflows in which an external tool computes a certificate and Lean
+checks it independently, and residual bounds for scientific ML models.
 
 {include 2 TorchLeanBlueprint.Guide.Ch4_Verification.Verification}
 
 {include 2 TorchLeanBlueprint.Guide.Ch4_Verification.ProofSystems}
 
-{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.AutogradProofs}
+{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.Certificates}
 
-{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.RuntimeApproximation}
+{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.TwoStageWorkflows}
 
-{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.AttentionRoundoff}
+{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.ScientificMLVerification}
+
+
+# Mathematical Foundations of Machine Learning
+%%%
+file := "Mathematical-Foundations-of-Machine-Learning"
+tag := "ch-ml-foundations"
+%%%
+
+Besides properties of particular models, TorchLean formalizes mathematical results about learning
+algorithms, stated for the same tensors and models the rest of the library runs. This chapter is
+organized by area: differential privacy, robustness and algorithmic stability; first-order
+optimizers, gradient descent as a contraction, smoothness and strong convexity; self-supervised
+objectives; approximation by ReLU networks over the reals and in binary32; Hopfield dynamics, exact
+ReLU network algebra and causality of state-space models; probabilistic identities for diffusion
+noising and layer gradients; and the Cholesky and QR factorizations.
 
 {include 2 TorchLeanBlueprint.Guide.Ch4_Verification.LearningTheory}
 
@@ -299,25 +379,40 @@ rounding error in every IEEE format, and bounds the error of a transformer block
 
 {include 2 TorchLeanBlueprint.Guide.Ch4_Verification.ProbabilityAndGradients}
 
-{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.ScientificMLVerification}
-
 {include 2 TorchLeanBlueprint.Guide.Ch4_Verification.FactorizationsCholeskyQR}
 
-{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.Certificates}
 
-{include 2 TorchLeanBlueprint.Guide.Ch4_Verification.TwoStageWorkflows}
+# Software Bugs and Case Studies
+%%%
+file := "Software-Bugs-and-Case-Studies"
+tag := "ch-software-bugs"
+%%%
+
+Formalizing an operator states its intended behavior precisely enough that a discrepancy with an
+implementation becomes a concrete counterexample. Comparing frameworks against TorchLean's
+reference semantics, we have found bugs across major libraries such as NVIDIA's, PyTorch, AWS,
+tinygrad, JAX and Python itself.
+
+The BugZoo catalog in this chapter is organized by class of ML software bug. Each entry gives the
+expected mathematical behavior, an executable reproducer and the Lean result, with the scope of its
+guarantee, and the catalog marks which entries follow a public report and which are synthetic
+examples of their class.
+
+{include 2 TorchLeanBlueprint.Guide.Ch5_Applications.BugZooCatalog}
 
 
-# Examples and Applications
+# Modern Architectures and Applications
+%%%
+file := "Modern-Architectures-and-Applications"
+tag := "ch-applications"
+%%%
 
-In a language model, token five should not read token six when predicting token six. An attention
-mask enforces that rule, and one wrong comparison in the mask can leak the future while every
-tensor still has the expected shape. Similar details matter in a diffusion sampler's time step
-and a Fourier model's frequency layout.
-
-These examples keep the model code close to the question. Each pairs a training or application run
-with a calculation small enough to check by hand, such as which attention entries a mask zeros or
-what a sampler does with an exact noise prediction.
+This chapter applies the library to complete models: the main architecture families (residual
+networks, vision and causal transformers, recurrent and state-space models, and Fourier neural
+operators), end-to-end case studies, generative models (diffusion, autoencoders, VAEs, discrete
+codes, GANs and masked autoencoding), and reinforcement learning with policies, value functions,
+generalized advantage estimation and PPO. It also documents the interactive widgets, a reference of
+worked calculations and the command-line interface.
 
 {include 2 TorchLeanBlueprint.Guide.Ch5_Applications.ModernModels}
 
@@ -329,24 +424,37 @@ what a sampler does with an exact noise prediction.
 
 {include 2 TorchLeanBlueprint.Guide.Ch5_Applications.Widgets}
 
-{include 2 TorchLeanBlueprint.Guide.Ch5_Applications.BugZooCatalog}
-
 {include 2 TorchLeanBlueprint.Guide.Ch5_Applications.Examples}
 
 {include 2 TorchLeanBlueprint.Guide.Ch5_Applications.CLI}
+
+
+# Conclusion and Research Directions
+%%%
+file := "Conclusion-and-Research-Directions"
+tag := "ch-conclusion"
+%%%
+
+The last chapter compares TorchLean with existing work on ML compiler infrastructure, verified
+compilers, formal semantics of tensor languages, verified automatic differentiation, floating-point
+verification, neural network verification and differential testing of ML systems. It then
+summarizes what TorchLean supports, the limits of its current verification coverage and the
+research directions we find most interesting.
+
+{include 2 TorchLeanBlueprint.Guide.Ch6_Conclusion.RelatedWork}
 
 {include 2 TorchLeanBlueprint.Guide.Ch6_Conclusion.Conclusion}
 
 
 # Formalization Map
+%%%
+number := false
+%%%
 
-An enclosure for a graph depends on smaller results. A matrix product has its own
-interval rule, and a ReLU has another. Follow those two rules to the theorem that combines
-them for the whole graph.
-
-The map follows links at the level of Lean declarations: move from a theorem to the statements it
-uses, then open their source. For the imports between
-whole Lean files, use the site's Graphs tab.
+The Formalization Map lists the main definitions and theorems of TorchLean by area. Each entry has
+a Blueprint label, its Lean declaration and the statements it uses, with a link to its source. The
+dependency graph after the map shows these dependencies between declarations; the imports between
+whole Lean files are on the site's Graphs tab.
 
 {include 2 TorchLeanBlueprint.FormalizationMap.Foundations}
 

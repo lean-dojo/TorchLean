@@ -42,7 +42,7 @@ smallest at $\eta=\mu/L^2=1/4$, where $q=3/4$.
 @[expose] public section
 
 namespace TorchLean
-namespace GD
+namespace optim.GD
 
 open scoped RealInnerProductSpace
 
@@ -118,5 +118,5 @@ theorem step_norm_sq_le (η μ : ℝ) (hη : 0 ≤ η) {L : NNReal} (g : E → E
           linarith [hstep, hInnerBound, hLastBound]
     _ = (1 - 2 * η * μ + (η ^ 2) * (L : ℝ) ^ 2) * ‖x - y‖ ^ 2 := by ring
 
-end GD
+end optim.GD
 end TorchLean

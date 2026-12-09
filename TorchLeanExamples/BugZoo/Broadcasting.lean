@@ -6,23 +6,18 @@ Authors: TorchLean Team
 
 module
 
-public meta import TorchLean.Tensor.Einops.Elab.Einsum
-public meta import TorchLean.Tensor.Einops.Elab.Pack
-public meta import TorchLean.Tensor.Literal
-public meta import TorchLean.Tensor.Einops.Elab.Transform
-public meta import TorchLean.Tensor.Tactic.Einops.Report
 public import TorchLean.Tensor.Literal
-public import TorchLean.Tensor.Operations
 public import TorchLean.Tensor.Tactic.Init
+public import TorchLean.Tensor.Movement
 
 /-!
 # BugZoo: shape and broadcasting boundaries
 
-Tensor shape mistakes are a very common bug class. Usually they surface only at runtime, and the
-worse ones broadcast silently into the wrong expression.
+Shape mistakes are among the most common tensor bugs. They usually surface only at runtime, and
+some broadcast silently into the wrong expression.
 
-The empirical motivation is concrete. Wu, Shen, and Chen build SFData, a corpus of 146 crashing
-tensor-shape bugs, and use missing batch dimensions as a representative pattern:
+Wu, Shen, and Chen build SFData, a corpus of 146 crashing tensor-shape bugs, and use missing
+batch dimensions as a representative pattern:
 
 - Wu, Shen, and Chen, “Detecting Tensor Shape Faults in Deep Learning Systems”, ISSTA 2022.
   https://doi.org/10.1145/3533767.3534383
@@ -36,10 +31,10 @@ wrong loss:
 
 In TorchLean, ordinary elementwise ops require equal shapes, and broadcasting requires
 `Shape.CanBroadcastTo` evidence. The examples follow the intended workflow. A missing batch
-dimension gets a written singleton batch insertion, and a reduced vector that has to become a matrix
-again carries its broadcast proof.
+dimension gets an explicit singleton batch insertion, and a reduced vector that has to become a
+matrix again carries its broadcast proof.
 
-Bug-shaped PyTorch sketch:
+The PyTorch patterns:
 
 ```python
 # Crashes or silently changes later code depending on where it appears:
@@ -61,19 +56,19 @@ def explicit : Tensor Float [2, 3] :=
   Tensor.broadcast row [2, 3] row_broadcast.dims row_broadcast.broadcastDims
 ```
 
-What matters is that the shape change and the broadcast are named terms with types and proof
-evidence.
+The shape change and the broadcast are named terms with types and proof evidence.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Examples.BugZoo.Broadcasting
+namespace TorchLeanExamples.BugZoo.Broadcasting
+open TorchLean
 
 /--
 Evidence that a length-3 vector broadcasts across the outer dimension of a `2 × 3` matrix.
 
-TorchLean wants users and proof scripts to write this piece down: after a reduction drops a
-dimension, any later expansion is a named broadcast with a proof attached.
+In the module example, the sum over dimension 0 drops the outer dimension, and the expansion of
+the resulting row back to `[2, 3]` is a named broadcast that carries this proof.
 -/
 theorem row_broadcast : Shape.CanBroadcastTo [3] [2, 3] :=
   Shape.CanBroadcastTo.expand_dims
@@ -83,7 +78,7 @@ theorem row_broadcast : Shape.CanBroadcastTo [3] [2, 3] :=
 theorem unstack_broadcast_row {α : Type} [Storage α] {n m : Nat} (x : Tensor α [m])
     (h : Shape.CanBroadcastTo [m] [n, m]) (i : Fin n) :
     Tensor.unstack (Tensor.broadcast x [n, m] h.dims h.broadcastDims) i = x := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro c
   simp only [Tensor.unstack_apply]
   rw [Tensor.broadcast_apply]
@@ -134,4 +129,4 @@ theorem broadcast_square_rows {α : Type} [Storage α] [Inhabited α]
   ⟨unstack_broadcast_row x square_broadcast ⟨0, by decide⟩,
     unstack_broadcast_row x square_broadcast ⟨1, by decide⟩⟩
 
-end TorchLean.Examples.BugZoo.Broadcasting
+end TorchLeanExamples.BugZoo.Broadcasting

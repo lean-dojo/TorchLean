@@ -24,11 +24,11 @@ encoding and the folds only use this interface, so their theorems hold for every
 
 @[expose] public section
 
-namespace TorchLean.Kernel
+namespace TorchLean.Tree
 
 /-- The kind of a constructor field over `n` sorts: a scalar, an index, one child of a sort or a
 list of children of a sort. -/
-inductive Field (n : Nat) where
+inductive FieldKind (n : Nat) where
   | scalar
   | index
   | child (sort : Fin n)
@@ -40,7 +40,7 @@ structure Ctor (n : Nat) where
   /-- The sort of the values the constructor builds. -/
   sort : Fin n
   /-- The kinds of the constructor's fields, in declaration order. -/
-  fields : List (Field n)
+  fields : List (FieldKind n)
   deriving DecidableEq, Repr
 
 /-- A signature: the number of sorts and the constructors. Constructors are stored by number in
@@ -54,35 +54,35 @@ structure Sig where
   ctors_lt : ctors.length < UInt64.size := by decide
 
 /-- The value of a field: a scalar, an index, one child or a list of children. -/
-abbrev Field.Value {n : Nat} (α : Type) (T : Fin n → Type) : Field n → Type
+abbrev FieldKind.Value {n : Nat} (α : Type) (T : Fin n → Type) : FieldKind n → Type
   | .scalar => α
   | .index => UInt64
   | .child s => T s
   | .list s => List (T s)
 
 /-- The values of a list of fields, as a tuple nested to the right and ending in `Unit`. -/
-abbrev Field.Args {n : Nat} (α : Type) (T : Fin n → Type) : List (Field n) → Type
+abbrev FieldKind.Args {n : Nat} (α : Type) (T : Fin n → Type) : List (FieldKind n) → Type
   | [] => Unit
-  | f :: fs => f.Value α T × Field.Args α T fs
+  | f :: fs => f.Value α T × FieldKind.Args α T fs
 
 /-- Index slots of a field: none for a scalar, one for an index or a child, and two for a list
 (its first row and its length). -/
-def Field.indexSlots {n : Nat} : Field n → Nat
+def FieldKind.indexSlots {n : Nat} : FieldKind n → Nat
   | .scalar => 0
   | .index => 1
   | .child _ => 1
   | .list _ => 2
 
 /-- Scalar slots of a field: one for a scalar and none otherwise. -/
-def Field.scalarSlots {n : Nat} : Field n → Nat
+def FieldKind.scalarSlots {n : Nat} : FieldKind n → Nat
   | .scalar => 1
   | _ => 0
 
-/-- Index slots of a constructor, one or two per field as `Field.indexSlots` says. -/
-def Ctor.indexSlots {n : Nat} (c : Ctor n) : Nat := (c.fields.map Field.indexSlots).sum
+/-- Index slots of a constructor, one or two per field as `FieldKind.indexSlots` says. -/
+def Ctor.indexSlots {n : Nat} (c : Ctor n) : Nat := (c.fields.map FieldKind.indexSlots).sum
 
 /-- Scalar slots of a constructor, one per scalar field. -/
-def Ctor.scalarSlots {n : Nat} (c : Ctor n) : Nat := (c.fields.map Field.scalarSlots).sum
+def Ctor.scalarSlots {n : Nat} (c : Ctor n) : Nat := (c.fields.map FieldKind.scalarSlots).sum
 
 /-- The number of index columns of a signature: the most index slots of any constructor. -/
 def Sig.indexSlots (σ : Sig) : Nat := (σ.ctors.map Ctor.indexSlots).foldr max 0
@@ -124,12 +124,12 @@ theorem Sig.ctorOf?_eq_some {σ : Sig} {tag : UInt64} {c : Fin σ.ctors.length} 
   · rintro rfl
     exact σ.ctorOf?_toUInt64 c
 
-namespace Field.Args
+namespace FieldKind.Args
 
 variable {n : Nat} {α : Type} {T : Fin n → Type}
 
 /-- The children among field values, in field order, each with its sort. -/
-def children : {fs : List (Field n)} → Field.Args α T fs → List (Σ s, T s)
+def children : {fs : List (FieldKind n)} → FieldKind.Args α T fs → List (Σ s, T s)
   | [], _ => []
   | .scalar :: _, (_, rest) => children rest
   | .index :: _, (_, rest) => children rest
@@ -138,46 +138,48 @@ def children : {fs : List (Field n)} → Field.Args α T fs → List (Σ s, T s)
 
 /-- The index slots of field values when their children start at row `first` of the next level:
 an index field stores itself, a child its row, and a list its first row and its length. -/
-def indexSlots : {fs : List (Field n)} → Field.Args α T fs → Nat → Array UInt64
+def indices : {fs : List (FieldKind n)} → FieldKind.Args α T fs → Nat → Array UInt64
   | [], _, _ => #[]
-  | .scalar :: _, (_, rest), first => indexSlots rest first
-  | .index :: _, (x, rest), first => #[x] ++ indexSlots rest first
-  | .child _ :: _, (_, rest), first => #[first.toUInt64] ++ indexSlots rest (first + 1)
+  | .scalar :: _, (_, rest), first => indices rest first
+  | .index :: _, (x, rest), first => #[x] ++ indices rest first
+  | .child _ :: _, (_, rest), first => #[first.toUInt64] ++ indices rest (first + 1)
   | .list _ :: _, (cs, rest), first =>
-    #[first.toUInt64, cs.length.toUInt64] ++ indexSlots rest (first + cs.length)
+    #[first.toUInt64, cs.length.toUInt64] ++ indices rest (first + cs.length)
 
 /-- The scalar fields among field values, in field order. -/
-def scalarSlots : {fs : List (Field n)} → Field.Args α T fs → List α
+def scalars : {fs : List (FieldKind n)} → FieldKind.Args α T fs → List α
   | [], _ => []
-  | .scalar :: _, (x, rest) => x :: scalarSlots rest
-  | .index :: _, (_, rest) => scalarSlots rest
-  | .child _ :: _, (_, rest) => scalarSlots rest
-  | .list _ :: _, (_, rest) => scalarSlots rest
+  | .scalar :: _, (x, rest) => x :: scalars rest
+  | .index :: _, (_, rest) => scalars rest
+  | .child _ :: _, (_, rest) => scalars rest
+  | .list _ :: _, (_, rest) => scalars rest
 
-/-- The index slots of field values number `Field.indexSlots` per field. -/
-theorem size_indexSlots : {fs : List (Field n)} → (args : Field.Args α T fs) → (first : Nat) →
-    (indexSlots args first).size = (fs.map Field.indexSlots).sum
+/-- The index slots of field values number `FieldKind.indexSlots` per field. -/
+theorem size_indices :
+    {fs : List (FieldKind n)} → (args : FieldKind.Args α T fs) → (first : Nat) →
+    (indices args first).size = (fs.map FieldKind.indexSlots).sum
   | [], _, _ => rfl
   | .scalar :: _, (_, rest), first => by
-    simp [indexSlots, Field.indexSlots, size_indexSlots rest first]
+    simp [indices, FieldKind.indexSlots, size_indices rest first]
   | .index :: _, (_, rest), first => by
-    simp [indexSlots, Field.indexSlots, size_indexSlots rest first]
+    simp [indices, FieldKind.indexSlots, size_indices rest first]
   | .child _ :: _, (_, rest), first => by
-    simp [indexSlots, Field.indexSlots, size_indexSlots rest]
+    simp [indices, FieldKind.indexSlots, size_indices rest]
   | .list _ :: _, (_, rest), first => by
-    simp [indexSlots, Field.indexSlots, size_indexSlots rest]
+    simp [indices, FieldKind.indexSlots, size_indices rest]
 
-/-- The scalar slots of field values number `Field.scalarSlots` per field. -/
-theorem length_scalarSlots : {fs : List (Field n)} → (args : Field.Args α T fs) →
-    (scalarSlots args).length = (fs.map Field.scalarSlots).sum
+/-- The scalar slots of field values number `FieldKind.scalarSlots` per field. -/
+theorem length_scalars : {fs : List (FieldKind n)} → (args : FieldKind.Args α T fs) →
+    (scalars args).length = (fs.map FieldKind.scalarSlots).sum
   | [], _ => rfl
   | .scalar :: _, (_, rest) => by
-    simp [scalarSlots, Field.scalarSlots, length_scalarSlots rest]; omega
-  | .index :: _, (_, rest) => by simp [scalarSlots, Field.scalarSlots, length_scalarSlots rest]
-  | .child _ :: _, (_, rest) => by simp [scalarSlots, Field.scalarSlots, length_scalarSlots rest]
-  | .list _ :: _, (_, rest) => by simp [scalarSlots, Field.scalarSlots, length_scalarSlots rest]
+    simp [scalars, FieldKind.scalarSlots, length_scalars rest]; omega
+  | .index :: _, (_, rest) => by simp [scalars, FieldKind.scalarSlots, length_scalars rest]
+  | .child _ :: _, (_, rest) => by
+      simp [scalars, FieldKind.scalarSlots, length_scalars rest]
+  | .list _ :: _, (_, rest) => by simp [scalars, FieldKind.scalarSlots, length_scalars rest]
 
-end Field.Args
+end FieldKind.Args
 
 /-- One layer of a value of sort `s`: a constructor of that sort and the values of its fields,
 whose children are values of the family `T`. -/
@@ -187,7 +189,7 @@ structure Layer (σ : Sig) (α : Type) (T : Fin σ.sorts → Type) (s : Fin σ.s
   /-- The constructor builds values of sort `s`. -/
   sort_eq : σ.ctors[ctor].sort = s
   /-- The values of the constructor's fields. -/
-  args : Field.Args α T σ.ctors[ctor].fields
+  args : FieldKind.Args α T σ.ctors[ctor].fields
 
 /-- The children of a layer, in field order, each with its sort. -/
 def Layer.children {σ : Sig} {α : Type} {T : Fin σ.sorts → Type} {s : Fin σ.sorts}
@@ -209,4 +211,4 @@ class Sig.Inductive (σ : Sig) (α : outParam Type) (T : Fin σ.sorts → Type) 
   /-- The children of a value are smaller in total than the value. -/
   size_lt {s : Fin σ.sorts} (t : T s) : ((view t).children.map fun c => size c.2).sum < size t
 
-end TorchLean.Kernel
+end TorchLean.Tree

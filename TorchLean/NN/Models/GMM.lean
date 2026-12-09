@@ -6,11 +6,13 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.NN.Autograd.Program
+public import TorchLean.NN.Layer.Recurrent
 public import TorchLean.Tensor.Layers.Activation
 public import TorchLean.Tensor.LinearAlgebra.Algorithms
 public import TorchLean.Tensor.Movement
 public import TorchLean.Tensor.Layers.Softmax
-public import TorchLean.Tensor.Contract
+public import TorchLean.NN.Ops.Pure
 
 /-!
 # Gaussian Mixture Model (GMM) (spec model)
@@ -33,19 +35,23 @@ PyTorch analogies:
 - `torch.distributions.MixtureSameFamily` for mixture distributions,
 - `torch.softmax` for turning per-component log-probabilities into responsibilities.
 
-Every function that evaluates the model first runs `paramsValid` and returns `none` when
-it fails. The weights must be positive with a compensated total within `Context.defaultEpsilon` of
-one, and each covariance must pass `GMM.isPositiveDefinite`: symmetry under backend
-equality and a positive computed determinant for every leading principal submatrix. Over exact
-reals that is Sylvester's criterion, but on a rounded backend a pass does not certify positive
-definiteness over the reals. The scores use the stored weights as they are, so the sum of their
-exponentials is a probability density in $x$ when the weights sum to one. The default tolerance
-applies on exact backends too, and callers who need a stricter gate can run
-`GMM.weightsValid` with tolerance zero.
+Every function that evaluates the model first runs `isValid` and returns `none` when
+it fails. The weights must be positive with a compensated total within `Algebraic.defaultEpsilon` of
+one, and each covariance must pass `GMM.isPositiveDefinite`: symmetry under backend equality and a
+positive computed pivot at every step of `Factorization.eliminate`, Gaussian elimination without
+pivoting. Over exact reals that is Sylvester's criterion, but on a rounded backend a pass does not
+certify positive definiteness over the reals. The scores use the stored weights without
+renormalizing them, so the sum of their exponentials is a probability density in $x$ only when the
+weights sum to one.
+The default tolerance applies on exact backends too, and callers who need a stricter gate can run
+`GMM.isValidWeightVector` with tolerance zero.
 
-Determinants and inverses come from `TorchLean.Tensor.LinearAlgebra.Algorithms`, where the
-determinant is a cofactor expansion. Its cost grows factorially with `nFeatures`, so these specs
-suit small feature counts and reference use.
+The scores are written once, in `GMM.scores`, with registered operators: their gradients come
+from the tape and their values from the pure interpreter `Ops Id α`, which `GMM.forward` evaluates.
+No backward pass is written by hand. The quadratic form and the log-determinant come from
+`Factorization.eliminate` on the tape (`GMM.entryOps`), which the domain check runs with the
+scalar's own arithmetic, one scalar entry at a time: about `nFeatures³` scalar operations per
+component, so these specs suit small feature counts and reference use.
 
 References (background, not required to read the code):
 
@@ -61,8 +67,11 @@ References (background, not required to read the code):
 
 ## Implementation status
 
-No API builder implements this model. The module holds definitions only, with no theorems about
-EM convergence or the derivative formulas.
+No API builder implements this model, and no theorem is proved about it.
+`TorchLeanTest/Models/GMM.lean` checks the scores, responsibilities, likelihoods and one EM step
+against scikit-learn's `GaussianMixture`, the tape gradients against PyTorch and central
+differences, and EM on two clusters, and `TorchLeanTest/CUDA/GMM.lean` runs the scores and their
+gradients on CUDA.
 -/
 
 public section
@@ -82,7 +91,7 @@ variable {α : Type} [Storage α] [Context α]
 structure GMM (α : Type) [Storage α]
     (nComponents nFeatures : Nat) where
   /-- Mixing weights $\pi_k$. Model operations require every weight to be strictly positive
-  and their compensated total to be within `Context.defaultEpsilon` of one. -/
+  and their compensated total to be within `Algebraic.defaultEpsilon` of one. -/
   weights : Tensor α [nComponents]
   /-- Component means $\mu_k$. -/
   means : Tensor α [nComponents, nFeatures]
@@ -90,13 +99,28 @@ structure GMM (α : Type) [Storage α]
   `isPositiveDefinite`. -/
   covariances : Tensor α [nComponents, nFeatures, nFeatures]
 
-/-- The leading `k × k` principal submatrix of a square matrix. -/
-private def GMM.leadingPrincipalSubmatrix {n : Nat}
-    (matrix : Tensor α [n, n]) (k : Nat) (hk : k ≤ n) :
-    Tensor α [k, k] :=
-  Tensor.dim (fun i =>
-    Tensor.dim (fun j =>
-      Tensor.scalar (get2 matrix (i.castLE hk) (j.castLE hk))))
+/-! ## Scalar operations on the tape -/
+
+namespace GMM
+section Entries
+open Ops
+variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+
+/-- The scalar operations of the `Factorization` programs as registered operators on scalar
+references: `.add`, `.sub`, `.mul`, `.div .none` and `.neg`, and the constants zero and one.
+`GMM.scores` runs `Factorization.eliminate` and `Factorization.backSubstitute` with them, so their
+gradients come from the operators' rules. -/
+def entryOps : Factorization.ScalarOps m (Ref (m := m) (α := α) .scalar) where
+  zero := Ops.const (m := m) (α := α) (Tensor.scalar 0)
+  one := Ops.const (m := m) (α := α) (Tensor.scalar 1)
+  add x y := Ops.apply (m := m) (α := α) .add (x, y, ())
+  sub x y := Ops.apply (m := m) (α := α) .sub (x, y, ())
+  mul x y := Ops.apply (m := m) (α := α) .mul (x, y, ())
+  div x y := Ops.apply (m := m) (α := α) (.div .none) (x, y, ())
+  neg x := Ops.apply (m := m) (α := α) .neg (x, ())
+
+end Entries
+end GMM
 
 /-- Whether a matrix is symmetric under the scalar backend's equality operation. -/
 def GMM.isSymmetric {n : Nat}
@@ -106,19 +130,23 @@ def GMM.isSymmetric {n : Nat}
 
 /--
 Sylvester's criterion as a Boolean test: the matrix compares symmetric under backend equality, and
-the determinant of every leading `k × k` submatrix with `1 ≤ k ≤ n` compares positive.
+every pivot of `Factorization.eliminate` on it, with the scalar's own arithmetic, compares positive.
 
-Over exact real arithmetic a pass means the matrix is positive definite. A rounded backend computes
-rounded determinants, so there a pass does not certify positive definiteness over the reals.
+The pivot of step `k` of elimination without pivoting is the ratio of the leading principal minors
+of orders `k + 1` and `k`, the one of order zero being one. Over exact real arithmetic a pass
+therefore means that every leading minor is positive, and the matrix is positive definite. A
+rounded backend computes rounded pivots, so there a pass does not certify positive definiteness
+over the reals, but it makes positive every pivot whose logarithm `GMM.scores` takes, which runs
+the same elimination on the tape. The pivots keep the scale of the entries where the minors, their
+products, leave the range of the backend: over binary64 the determinant of `2^600 I`
+overflows and that of `2^-540 I` underflows to zero, while each pivot is a diagonal entry.
 -/
 def GMM.isPositiveDefinite {n : Nat}
     (matrix : Tensor α [n, n]) : Bool :=
+  let reduced := Id.run (Factorization.eliminate .pure n 0
+    ((List.finRange n).toArray.map fun i => (List.finRange n).toArray.map (get2 matrix i)))
   isSymmetric matrix &&
-    (List.finRange n).all (fun i =>
-      let k := i.val + 1
-      have hk : k ≤ n := Nat.succ_le_iff.mpr i.isLt
-      let leading := leadingPrincipalSubmatrix matrix k hk
-      Context.gtBool (Tensor.item (determinant leading)) 0)
+    (List.range n).all fun k => Context.isGreater ((reduced.getD k #[]).getD k 0) 0
 
 /--
 Kahan (compensated) sum of the mixture weights: the rounding error of each addition is subtracted
@@ -141,35 +169,157 @@ of one in absolute error. A `tolerance` outside `[0, 1)` fails the check.
 In binary floating point `1 / n` is exact only when `n` is a power of two, so a test against
 exactly one could reject `init` before its first forward pass. The compensated total keeps
 the reduction error small, and the tolerance absorbs the rounding in the weights themselves. The
-default `Context.defaultEpsilon` is the backend's configured numerical safeguard and applies to
+default `Algebraic.defaultEpsilon` is the backend's configured numerical safeguard and applies to
 exact scalar backends as well. A zero tolerance demands a computed total of exactly one. Model
 operations use the default, so callers who want that stricter gate run this check themselves.
 -/
-def GMM.weightsValid {n : Nat} (weights : Tensor α [n])
-    (tolerance : α := Context.defaultEpsilon) : Bool :=
-  let toleranceValid := (tolerance == 0 || Context.gtBool tolerance 0) &&
-    Context.gtBool 1 tolerance
+def GMM.isValidWeightVector {n : Nat} (weights : Tensor α [n])
+    (tolerance : α := Algebraic.defaultEpsilon) : Bool :=
+  let toleranceValid := (tolerance == 0 || Context.isGreater tolerance 0) &&
+    Context.isGreater 1 tolerance
   let positive :=
-    (List.finRange n).all (fun i => Context.gtBool (weights.getScalar i) 0)
-  let discrepancy := MathFunctions.abs (mixtureWeightTotal weights - 1)
+    (List.finRange n).all (fun i => Context.isGreater (weights.getScalar i) 0)
+  let discrepancy := Algebraic.abs (mixtureWeightTotal weights - 1)
   toleranceValid && positive &&
-    (discrepancy == tolerance || Context.gtBool tolerance discrepancy)
+    (discrepancy == tolerance || Context.isGreater tolerance discrepancy)
 
 /--
 Domain check for GMM parameters: at least one component and one feature, weights that pass
-`GMM.weightsValid` at its default tolerance, and covariances that all pass
+`GMM.isValidWeightVector` at its default tolerance, and covariances that all pass
 `isPositiveDefinite`.
 
 Accepted weights are used as stored, without rescaling them to sum to one.
 -/
-def GMM.paramsValid {nComponents nFeatures : Nat}
+def GMM.isValid {nComponents nFeatures : Nat}
     (m : GMM α nComponents nFeatures) : Bool :=
   nComponents != 0 && nFeatures != 0 &&
-    weightsValid m.weights &&
+    isValidWeightVector m.weights &&
     (List.finRange nComponents).all (fun k =>
       isPositiveDefinite (Tensor.unstack m.covariances k))
 
-/-- Per-component log scores for a single input.
+/-!
+## The scores on the tape
+
+`GMM.scores` writes the component log scores with registered operators. There is no solve or
+determinant operator: `Factorization.eliminate` reduces `Σ_k` with `v = x - μ_k` as one more
+column, `Factorization.backSubstitute` solves for `u = Σ_k⁻¹ v`, the quadratic form is `vᵀ u`,
+and `log det Σ_k` is the sum of the logarithms of the pivots. At a diagonal `Σ_k` the multipliers
+are zero and the pivots are the diagonal entries. A determinant, its reciprocal or an adjugate can
+leave the range of the backend where the score is finite: over binary64 the determinant of
+`2^600 I` overflows, and so does the reciprocal of the determinant of `2^-520 I`. Elimination
+gives `Σ_k⁻¹ v` and pivots whose product is `det Σ_k` for every `Σ_k` whose leading minors are
+nonzero, symmetric or not, so the tape treats the entries of `Σ_k` as independent, as PyTorch's
+`torch.linalg.solve` and `torch.logdet` do, and does not symmetrize the covariance gradient, which
+is `(Σ⁻ᵀ v vᵀ Σ⁻ᵀ - Σ⁻ᵀ) / 2` for component `k` at a unit upstream.
+
+The divisions of `Factorization.eliminate` and `Factorization.backSubstitute` are the registered
+`.div` (`GMM.entryOps`), whose pullback of a quotient `x / y` to `y` is
+`-(Context.mulDivSquare g x 1 y)`, formed without `x / y`: it divides by `y` twice, choosing the
+factors of each quotient to keep it in range. PyTorch's `-(g · ((x / y) / y))` underflows or
+overflows where `(x / y) / y` does, though the exact gradient is finite. Over binary64, with one
+component of weight `1`, mean zero and unit upstream, at one feature, covariance `2^800` and
+`v = 2^500` it forms `u / p = 2^-1100`, which underflows to zero, and leaves the covariance gradient
+the log term `-2^-801` alone, where the exact one is `2^-601 - 2^-801`; at covariance `2^-800` and
+`v = 2^-500` the quotient is `2^1100` and the gradient `+∞` for `-2^799`. A multiplier `b / p` of
+the elimination does the same at zero centered input and the covariance `[[p, b], [b, 2 b² / p]]`
+with `p = 2^-800` and `b = 2^-200`: the score is `200 log 2 - log (2π)`, and PyTorch's pullback
+makes entry `(0, 0)` of the covariance gradient `-∞` for `-2^800`. At these inputs the tape's
+gradients equal the correctly rounded exact gradients, which `checkScales` in
+`TorchLeanTest/Models/GMM.lean` tests entry by entry.
+
+The scores are vector-valued, and the tape's VJP at an upstream `g` sums `g_k` times the gradient
+of score `k`. The gradient of the log-likelihood, the `logsumexp` of the scores, with respect to
+the scores is the vector of responsibilities, so the VJP at the responsibilities is the gradient of
+the log-likelihood.
+-/
+
+namespace GMM
+section Programs
+open Ops
+variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+
+/-- The `n` entries of a vector, each by an `.indexAt`. -/
+def vectorEntries {n : Nat} (v : Ref (m := m) (α := α) [n]) :
+    m (Array (Ref (m := m) (α := α) .scalar)) :=
+  (List.finRange n).toArray.mapM fun i =>
+    Ops.apply (m := m) (α := α) (.indexAt (s := [n]) ⟨0, Shape.AxisInBounds.proof⟩ i) (v, ())
+
+/-- The `rows` rows of `cols` entries of a matrix, each entry by two `.indexAt`. -/
+def matrixEntries {rows cols : Nat} (a : Ref (m := m) (α := α) [rows, cols]) :
+    m (Array (Array (Ref (m := m) (α := α) .scalar))) :=
+  (List.finRange rows).toArray.mapM fun i => do
+    vectorEntries (m := m) (α := α) (← Ops.apply (m := m) (α := α)
+      (.indexAt (s := [rows, cols]) ⟨0, Shape.AxisInBounds.proof⟩ i) (a, ()))
+
+/-- The log score of one component at `input`,
+
+$$
+\log w-\frac12\left((x-\mu)^\mathsf{T}\Sigma^{-1}(x-\mu)+\log\det\Sigma+d\log(2\pi)\right),
+$$
+
+computed as `(log w - vᵀ u / 2) - (d / 2 · log 2π + (Σ_k log U_kk) / 2)` with `v = x - μ`, the
+pivots `U_kk` from `Factorization.eliminate` on `Σ` with the column `v`, `u = Σ⁻¹ v` from
+`Factorization.backSubstitute`, both on the tape (`entryOps`), and
+each sum taken from zero, left to right. -/
+def componentScore {d : Nat} (weight : Ref (m := m) (α := α) .scalar)
+    (mean : Ref (m := m) (α := α) [d]) (covariance : Ref (m := m) (α := α) [d, d])
+    (input : Ref (m := m) (α := α) [d]) : m (Ref (m := m) (α := α) .scalar) := do
+  let centered ← vectorEntries (m := m) (α := α)
+    (← Ops.apply (m := m) (α := α) .sub (input, mean, ()))
+  let entries ← matrixEntries (m := m) (α := α) covariance
+  let zero ← Ops.const (m := m) (α := α) (Tensor.scalar 0)
+  let reduced ← Factorization.eliminate (entryOps (m := m) (α := α)) d zero
+    ((entries.zip centered).map fun (row, value) => row.push value)
+  let solution ← Factorization.backSubstitute (entryOps (m := m) (α := α)) d zero reduced
+  let quadratic ← (List.range d).foldlM (init := zero) fun total i => do
+    let term ← Ops.apply (m := m) (α := α) .mul (centered.getD i zero, solution.getD i zero, ())
+    Ops.apply (m := m) (α := α) .add (total, term, ())
+  let logDeterminant ← (List.range d).foldlM (init := zero) fun total k => do
+    let logPivot ← Ops.apply (m := m) (α := α) .log ((reduced.getD k #[]).getD k zero, ())
+    Ops.apply (m := m) (α := α) .add (total, logPivot, ())
+  let half := Ops.dataConst (m := m) (α := α) (Tensor.scalar ((1 : α) / 2))
+  let logWeight ← Ops.apply (m := m) (α := α) .log (weight, ())
+  let halfQuadratic ← Ops.apply (m := m) (α := α) .scale (quadratic, .data half, ())
+  let halfLogDeterminant ← Ops.apply (m := m) (α := α) .scale (logDeterminant, .data half, ())
+  let constant ← Ops.const (m := m) (α := α)
+    (Tensor.scalar ((d : α) / 2 * MathFunctions.log (2 * MathFunctions.pi)))
+  let normalization ← Ops.apply (m := m) (α := α) .add (constant, halfLogDeterminant, ())
+  Ops.apply (m := m) (α := α) .sub
+    (← Ops.apply (m := m) (α := α) .sub (logWeight, halfQuadratic, ()), normalization, ())
+
+/-- The log scores of the components at `input`, one `componentScore` per component on the
+entries of the parameters at that component, stacked by `nn.Layer.scanRows`. -/
+def scores {nComponents nFeatures : Nat} (weights : Ref (m := m) (α := α) [nComponents])
+    (means : Ref (m := m) (α := α) [nComponents, nFeatures])
+    (covariances : Ref (m := m) (α := α) [nComponents, nFeatures, nFeatures])
+    (input : Ref (m := m) (α := α) [nFeatures]) : m (Ref (m := m) (α := α) [nComponents]) :=
+  Prod.fst <$> nn.Layer.scanRows (m := m) (α := α) () fun k (state : Unit) => do
+    let weight ← Ops.apply (m := m) (α := α)
+      (.indexAt (s := [nComponents]) ⟨0, Shape.AxisInBounds.proof⟩ k) (weights, ())
+    let mean ← Ops.apply (m := m) (α := α)
+      (.indexAt (s := [nComponents, nFeatures]) ⟨0, Shape.AxisInBounds.proof⟩ k) (means, ())
+    let covariance ← Ops.apply (m := m) (α := α)
+      (.indexAt (s := [nComponents, nFeatures, nFeatures]) ⟨0, Shape.AxisInBounds.proof⟩ k)
+      (covariances, ())
+    pure (state, ← componentScore (m := m) (α := α) weight mean covariance input)
+
+end Programs
+
+/-- The shapes of the parameters `[weights, means, covariances]` of `scoresProgram`. -/
+abbrev parameterShapes (nComponents nFeatures : Nat) : List Shape :=
+  [[nComponents], [nComponents, nFeatures], [nComponents, nFeatures, nFeatures]]
+
+/-- `scores` as a program over the weights, the means and the covariances followed by the input,
+the argument order of `autograd.Program.grad`. -/
+def scoresProgram (nComponents nFeatures : Nat) :
+    ∀ {β : Type}, [Storage β] → [Context β] →
+      Program β (parameterShapes nComponents nFeatures ++ [[nFeatures]]) [nComponents] :=
+  fun {β} _ _ {m} _ _ => fun weights means covariances input =>
+    scores (α := β) (m := m) weights means covariances input
+
+end GMM
+
+/-- Per-component log scores for a single input, `GMM.scores` in the pure interpreter.
 
 Given $x \in \mathbb{R}^d$, each component contributes
 
@@ -180,9 +330,9 @@ $$
 \right).
 $$
 
-The result is `none` when the parameters fail `GMM.paramsValid`. The scores are the logits
-of the responsibilities, and `expectation` takes their softmax to get the posterior
-$P(z=k\mid x)$.
+The result is `none` when the parameters fail `GMM.isValid`, which also makes positive every
+pivot whose logarithm the score takes. The scores are the logits of the responsibilities, and
+`responsibilities` takes their softmax to get the posterior $P(z=k\mid x)$.
 
 PyTorch analogy: the vector that `MixtureSameFamily.log_prob` passes to its final `logsumexp`
 (component log-probabilities plus log mixing weights).
@@ -191,21 +341,8 @@ def GMM.forward {nComponents nFeatures : Nat}
   (m : GMM α nComponents nFeatures)
   (input : Tensor α [nFeatures]) :
   Option (Tensor α [nComponents]) :=
-  if paramsValid m then
-    sequenceFin (fun k => do
-      let mean := Tensor.unstack m.means k
-      let covariance := Tensor.unstack m.covariances k
-      let diff := input - mean
-      let covInv ← inverse? covariance
-      let det := Tensor.item (determinant covariance)
-      let w := m.weights.getScalar k
-      let quadraticForm := dot diff (Tensor.contract covInv diff _ _ [nFeatures] .matVec)
-      let log2pi := MathFunctions.log (2 * MathFunctions.pi)
-      let normalization : α :=
-        (nFeatures : α) / 2 * log2pi +
-          (1 / 2) * MathFunctions.log det
-      some (Tensor.scalar
-        (MathFunctions.log w + (-1 / 2) * quadraticForm - normalization)))
+  if isValid m then
+    some (Id.run (scores (m := Id) (α := α) m.weights m.means m.covariances input))
   else
     none
 
@@ -224,176 +361,12 @@ $$
 PyTorch analogy: `torch.softmax(component_log_probs, dim=-1)` where the logits are the
 per-component log-probabilities.
 -/
-def GMM.expectation {nComponents nFeatures : Nat}
+def GMM.responsibilities {nComponents nFeatures : Nat}
   (m : GMM α nComponents nFeatures)
   (input : Tensor α [nFeatures]) :
   Option (Tensor α [nComponents]) := do
   let componentLogProbs ← forward m input
   pure (Tensor.softmax (α := α) componentLogProbs ⟨0, Nat.one_pos⟩)
-
-/-!
-## Backward/VJP (for `GMM.forward`)
-
-`GMM.forward` is vector-valued, with one log score per component, and the gradients below are
-vector-Jacobian products (VJPs) of that map for an upstream gradient $g$. Responsibilities
-$\gamma=\operatorname{softmax}(\text{component log scores})$ do not appear in them.
-
-Responsibilities enter through a scalar objective that combines the components, such as the
-mixture log-likelihood $\operatorname{logsumexp}(\text{component log scores})$. Its gradient with
-respect to the scores is $\gamma$, and passing that vector to `GMM.backward` as `gradOutput`
-gives the gradient of the log-likelihood.
--/
-
-/-- VJP of `forward` with respect to the mixing weights $\pi$.
-
-Entry $k$ is $g_k/\pi_k$, because $y_k=\log\pi_k+\cdots$ has
-$\partial y_k/\partial\pi_k=1/\pi_k$.
--/
-def GMM.weightsDeriv {nComponents nFeatures : Nat}
-  (m : GMM α nComponents nFeatures)
-  (gradOutput : Tensor α [nComponents]) :
-  Option (Tensor α [nComponents]) :=
-  if paramsValid m then
-    some (gradOutput / m.weights)
-  else
-    none
-
-/-- Mean gradient: the VJP of `forward` with respect to $\mu$, whose row $k$ is $g_k$
-times the gradient of component $k$. For a single component:
-
-$$
-\frac{\partial}{\partial\mu}\log\mathcal{N}(x\mid\mu,\Sigma)
-=\frac12\left(\Sigma^{-1}+\Sigma^{-\mathsf{T}}\right)(x-\mu).
-$$
-
-For a symmetric covariance this reduces to the familiar $\Sigma^{-1}(x-\mu)$.
--/
-def GMM.meansDeriv {nComponents nFeatures : Nat}
-  (m : GMM α nComponents nFeatures)
-  (input : Tensor α [nFeatures])
-  (gradOutput : Tensor α [nComponents]) :
-  Option (Tensor α [nComponents, nFeatures]) :=
-  if paramsValid m then
-    sequenceFin (fun k => do
-      let mean_k := Tensor.unstack m.means k
-      let covariance_k := Tensor.unstack m.covariances k
-      let grad_k := Tensor.unstack gradOutput k
-      let diff := input - mean_k
-      let covInv ← inverse? covariance_k
-      let covInvT := Tensor.permute covInv
-          (Shape.adjacentSwap [nFeatures, nFeatures] 0) [nFeatures, nFeatures]
-      let weightedDiff := Tensor.scale
-        (Tensor.contract covInv diff _ _ [nFeatures] .matVec +
-            Tensor.contract covInvT diff _ _ [nFeatures] .matVec)
-        (1 / 2)
-      pure (Tensor.scale weightedDiff grad_k.item))
-  else
-    none
-
-/-- Input gradient: the VJP of `forward` with respect to $x$. For one component:
-
-$$
-\frac{\partial}{\partial x}\log\mathcal{N}(x\mid\mu,\Sigma)
-=-\frac12\left(\Sigma^{-1}+\Sigma^{-\mathsf{T}}\right)(x-\mu).
-$$
-
-The result sums these vectors over the components, weighted by the upstream gradient $g_k$.
--/
-def GMM.inputDeriv {nComponents nFeatures : Nat}
-  (m : GMM α nComponents nFeatures)
-  (input : Tensor α [nFeatures])
-  (gradOutput : Tensor α [nComponents]) :
-  Option (Tensor α [nFeatures]) :=
-  if paramsValid m then do
-    let perComponent ← sequenceFin (fun k => do
-        let mean_k := Tensor.unstack m.means k
-        let covariance_k := Tensor.unstack m.covariances k
-        let gk := Tensor.unstack gradOutput k
-        let diff := input - mean_k
-        let covInv ← inverse? covariance_k
-        let covInvT := Tensor.permute covInv
-            (Shape.adjacentSwap [nFeatures, nFeatures] 0) [nFeatures, nFeatures]
-        let v := Tensor.scale
-          (Tensor.contract covInv diff _ _ [nFeatures] .matVec +
-              Tensor.contract covInvT diff _ _ [nFeatures] .matVec)
-          (1 / 2)
-        pure (Tensor.scale v ((-1) * gk.item)))
-    pure (castShape (reduce .sum perComponent [⟨0, by simp⟩] false)
-        (Shape.reduce_singleton _ _))
-  else
-    none
-
-/-- Covariance gradient: the VJP of `forward` with respect to $\Sigma$, whose slice $k$ is
-$g_k$ times the gradient of component $k$. For one component:
-
-$$
-\frac{\partial}{\partial\Sigma}\log\mathcal{N}(x\mid\mu,\Sigma)
-=\frac12\left(
-  \Sigma^{-\mathsf{T}}(x-\mu)(x-\mu)^\mathsf{T}\Sigma^{-\mathsf{T}}
-  -\Sigma^{-\mathsf{T}}
-\right).
-$$
-
-The formula treats the entries of $\Sigma$ as independent and does not symmetrize the result.
--/
-def GMM.covariancesDeriv {nComponents nFeatures : Nat}
-  (m : GMM α nComponents nFeatures)
-  (input : Tensor α [nFeatures])
-  (gradOutput : Tensor α [nComponents]) :
-  Option (Tensor α [nComponents, nFeatures, nFeatures]) :=
-  if paramsValid m then
-    sequenceFin (fun k => do
-      let mean_k := Tensor.unstack m.means k
-      let covariance_k := Tensor.unstack m.covariances k
-      let grad_k := Tensor.unstack gradOutput k
-      let diff := input - mean_k
-      let outerProduct := Tensor.zipWith (· * ·)
-          (Tensor.broadcast diff _ _
-            (Shape.broadcastDims_axis [nFeatures, nFeatures] ⟨0, Nat.succ_pos _⟩))
-          (Tensor.broadcast diff _ _
-            (Shape.broadcastDims_axis [nFeatures, nFeatures] ⟨1, Nat.one_lt_two⟩))
-      let covInv ← inverse? covariance_k
-      let covInvT := Tensor.permute covInv
-          (Shape.adjacentSwap [nFeatures, nFeatures] 0) [nFeatures, nFeatures]
-      let temp1 := Tensor.matmul covInvT outerProduct
-      let temp2 := Tensor.matmul temp1 covInvT
-      let gradSigma := temp2 - covInvT
-      pure (Tensor.scale gradSigma ((1 / 2) * grad_k.item)))
-  else
-    none
-
-/-- Gradients returned by `GMM.backward`: one field per parameter tensor of `GMM` and one
-for the input. -/
-structure GMM.Grads (α : Type) [Storage α] (nComponents nFeatures : Nat) where
-  /-- Gradient with respect to the mixture weights. -/
-  weightsGradient : Tensor α [nComponents]
-  /-- Gradient with respect to the component means. -/
-  meansGradient : Tensor α [nComponents, nFeatures]
-  /-- Gradient with respect to the component covariance matrices. -/
-  covariancesGradient : Tensor α [nComponents, nFeatures, nFeatures]
-  /-- Gradient with respect to the observed point. -/
-  inputGradient : Tensor α [nFeatures]
-
-/-- Backward/VJP for `forward`, with all four gradients in one record.
-
-The mean, covariance and input gradients use $\Sigma_k^{-1}$, which a singular covariance does not
-have, so the record is optional. It is `none` when the parameters fail `GMM.paramsValid` or
-a covariance inverse cannot be computed.
--/
-def GMM.backward {nComponents nFeatures : Nat}
-  (m : GMM α nComponents nFeatures)
-  (input : Tensor α [nFeatures])
-  (gradOutput : Tensor α [nComponents]) :
-  Option (Grads α nComponents nFeatures) := do
-  let dWeights ← weightsDeriv m gradOutput
-  let dMeans ← meansDeriv m input gradOutput
-  let dCovariances ← covariancesDeriv m input gradOutput
-  let dInput ← inputDeriv m input gradOutput
-  pure
-    { weightsGradient := dWeights
-      meansGradient := dMeans
-      covariancesGradient := dCovariances
-      inputGradient := dInput }
 
 /-- Deterministic default parameters: uniform weights `1 / nComponents`, zero means and identity
 covariances.
@@ -403,10 +376,10 @@ from these parameters needs distinct initial means to separate clusters.
 -/
 def GMM.init {nComponents nFeatures : Nat} :
   GMM α nComponents nFeatures :=
-  let weights : Tensor α [nComponents] := Tensor.full [nComponents] (Context.divNat 1 nComponents)
+  let weights : Tensor α [nComponents] := Tensor.full [nComponents] (Algebraic.divNat 1 nComponents)
   let means : Tensor α [nComponents, nFeatures] := Tensor.zeros [nComponents, nFeatures]
   let covariances : Tensor α [nComponents, nFeatures, nFeatures] :=
-    Tensor.dim (fun _ => Tensor.identity nFeatures)
+    Tensor.stackLeading (fun _ => Tensor.eye nFeatures)
   {
     weights := weights,
     means := means,
@@ -424,9 +397,9 @@ $$
 $$
 
 This is the log of a normalized mixture density when the stored weights sum to one.
-The default domain check allows `Context.defaultEpsilon` error in that sum. Accepted weights
+The default domain check allows `Algebraic.defaultEpsilon` error in that sum. Accepted weights
 are used directly without renormalization. The sum is `Tensor.logsumexp` over the components. A
-mixture without components fails `paramsValid`, so the result is `none`.
+mixture without components fails `isValid`, so the result is `none`.
 -/
 def GMM.logLikelihood {nComponents nFeatures : Nat}
   (m : GMM α nComponents nFeatures)
@@ -445,7 +418,7 @@ GMMs are usually trained with the Expectation–Maximization (EM) algorithm:
 - **E-step**: compute responsibilities $r_{ik}=P(z=k\mid x_i)$ for each sample/component.
 - **M-step**: update $\pi$, $\mu$, and $\Sigma$ from the weighted sufficient statistics.
 
-`GMM.responsibilitiesBatch` applies `GMM.expectation` to every sample, and `GMM.emStep`
+`GMM.batchResponsibilities` applies `GMM.responsibilities` to every sample, and `GMM.emStep`
 builds one deterministic EM update on those responsibilities.
 
 Bishop's Section 9.2.2 has the EM updates for Gaussian mixtures, and `GMM.emStep` is our
@@ -461,38 +434,58 @@ Numerical notes:
   falls back to uniform weights if their total does not compare positive. There is no near-zero
   cutoff.
 - For a positive total, the covariance update adds diagonal jitter
-  $\mathtt{Context.defaultEpsilon}\,I$. Under rounding the updated covariance can fail
+  $\mathtt{Algebraic.defaultEpsilon}\,I$. Under rounding the updated covariance can fail
   `isPositiveDefinite` despite the jitter, and the next EM step then returns `none`.
+- The means and covariances weight sample `i` by $w_{ik} = r_{ik}/N_k$, so the common factor
+  $N_k$ never reaches a product. A weight is at most one, so a weighted deviation is at most the
+  deviation in magnitude. A mean is $x_r + \sum_i (w_{ik} x_i - w_{ik} x_r)$, with $x_r$ the first
+  sample of the largest responsibility $r_{ik}$, rather than $\sum_i w_{ik} x_i$, so that equal
+  samples give their value exactly: in binary64, six samples $2^{600}$ of one component sum
+  $\tfrac16 \cdot 2^{600}$ six times to $2^{600} - 2^{547}$, whose deviations from the samples make
+  the covariance overflow and the step return `none`. Each component takes its own reference, since
+  a sample of another component can cancel against the mean: in binary64, at the means $2^{60}$ and
+  $1$, unit variances and the rows $2^{60}$ and $1$, each row has responsibility $1$ for its own
+  component and $0$ for the other, and the first row as the reference of the second component gives
+  $2^{60} + (1 - 2^{60})$, which rounds to $0$ instead of $1$. A term is the difference of two
+  weighted values rather than $w_{ik}(x_i - x_r)$, since that deviation overflows where two samples
+  differ by more than the largest finite value.
+  Each covariance term multiplies the weight by the deviation of larger magnitude first and by the
+  other deviation last. An off-diagonal term is then at most the larger of the two diagonal terms
+  of its features. A weight times a deviation underflows only where the weight or the whole term
+  lies below the least normal number, and a weight loses precision only where it lies below that
+  number. In binary64 the rows `±2^511` of one feature give the variance `2^1022`. A step whose
+  updated means or covariances have an infinite or NaN entry returns `none`.
 -/
 
 /--
-Batched responsibilities: apply `expectation` to each sample.
+Batched responsibilities: apply `responsibilities` to each sample.
 
 Invalid model parameters return `none`, including for an empty dataset.
 -/
-def GMM.responsibilitiesBatch {nSamples nComponents nFeatures : Nat}
+def GMM.batchResponsibilities {nSamples nComponents nFeatures : Nat}
   (m : GMM α nComponents nFeatures)
   (data : Tensor α [nSamples, nFeatures]) :
   Option (Tensor α [nSamples, nComponents]) :=
-  if paramsValid m then
-    sequenceFin (fun i => expectation (α := α) (nComponents := nComponents)
-      (nFeatures := nFeatures) m (Tensor.unstack data i))
+  if isValid m then
+    Tensor.stackLeadingM fun i => responsibilities (α := α) (nComponents := nComponents)
+      (nFeatures := nFeatures) m (Tensor.unstack data i)
   else
     none
 
 /--
 One EM step for a batched dataset.
 
-An empty dataset returns a valid model unchanged, and invalid parameters give `none`.
+An empty dataset returns a valid model unchanged, and invalid parameters give `none`, as does an
+updated mean or covariance with an infinite or NaN entry.
 -/
 def GMM.emStep {nSamples nComponents nFeatures : Nat}
   (m : GMM α nComponents nFeatures)
   (data : Tensor α [nSamples, nFeatures]) :
   Option (GMM α nComponents nFeatures) :=
   if _hN : nSamples = 0 then
-    if paramsValid m then some m else none
+    if isValid m then some m else none
   else do
-    let resp ← responsibilitiesBatch (α := α) (nSamples := nSamples)
+    let resp ← batchResponsibilities (α := α) (nSamples := nSamples)
       (nComponents := nComponents) (nFeatures := nFeatures) m data
 
     -- N_k = Σ_i r_{ik}
@@ -505,66 +498,76 @@ def GMM.emStep {nSamples nComponents nFeatures : Nat}
     -- π_k = N_k / N
     let weights : Tensor α [nComponents] :=
       let wRaw : Tensor α [nComponents] :=
-        Tensor.dim (fun k =>
+        Tensor.stackLeading (fun k =>
           let nk := Nk.getScalar k
           let w := m.weights.getScalar k
-          if nk > 0 then Tensor.scalar (Context.divNat nk nSamples) else Tensor.scalar w)
+          if nk > 0 then Tensor.scalar (Algebraic.divNat nk nSamples) else Tensor.scalar w)
       -- Use the same compensated total as validation. A long rounded sum here would
       -- rescale every weight by an inaccurate denominator and invalidate the next EM step.
       let s := mixtureWeightTotal wRaw
       if s > 0 then Tensor.scale wRaw (1 / s)
-      else Tensor.full [nComponents] (Context.divNat 1 nComponents)
+      else Tensor.full [nComponents] (Algebraic.divNat 1 nComponents)
 
-    -- μ_k = (1/N_k) Σ_i r_{ik} x_i
+    -- w_{ik} = r_{ik} / N_k, at most one in magnitude
+    let share (i : Fin nSamples) (k : Fin nComponents) : α := get2 resp i k / Nk.getScalar k
+
+    -- μ_k = x_r + Σ_i (w_{ik} x_i - w_{ik} x_r), with x_r the first sample of the largest
+    -- responsibility for component k, so that equal samples give their value exactly.
     let means : Tensor α [nComponents, nFeatures] :=
-      Tensor.dim (fun k =>
-        let nk := Nk.getScalar k
-        if nk > 0 then
-          Tensor.dim (fun f =>
-            Tensor.scalar (
+      Tensor.stackLeading (fun k =>
+        if Nk.getScalar k > 0 then
+          let nearest := Tensor.unstack data <|
+            (List.finRange nSamples).foldl (fun best i =>
+              if get2 resp i k > get2 resp best k then i else best) ⟨0, Nat.pos_of_ne_zero _hN⟩
+          Tensor.stackLeading (fun f =>
+            let reference := Tensor.getScalar nearest f
+            Tensor.scalar (reference +
               (List.finRange nSamples).foldl (fun acc i =>
-                let rik := get2 resp i k
-                let xi := Tensor.unstack data i
-                acc + rik * Tensor.getScalar xi f
-              ) 0 / nk))
+                acc + (share i k * Tensor.getScalar (Tensor.unstack data i) f -
+                  share i k * reference)) 0))
         else
           Tensor.unstack m.means k)
 
-    -- Σ_k = (1/N_k) Σ_i r_{ik} (x_i-μ_k)(x_i-μ_k)ᵀ + εI
+    -- Σ_k = Σ_i w_{ik} (x_i-μ_k)(x_i-μ_k)ᵀ + εI. Each term multiplies the weight by the deviation
+    -- of larger magnitude first.
     let covariances : Tensor α [nComponents, nFeatures, nFeatures] :=
-      Tensor.dim (fun k =>
-        let nk := Nk.getScalar k
+      Tensor.stackLeading (fun k =>
         let μ := Tensor.unstack means k
-        if nk > 0 then
+        if Nk.getScalar k > 0 then
+          let deviation (i : Fin nSamples) (f : Fin nFeatures) : α :=
+            Tensor.getScalar (Tensor.unstack data i) f - Tensor.getScalar μ f
           let base :=
-            Tensor.matrix (m := nFeatures) (n := nFeatures) (fun row column =>
+            Tensor.ofCoordFn (s := [nFeatures, nFeatures]) fun (row, column, _) =>
               -- Both entries of a symmetric pair use the same ordered product and reduction.
               -- Computing the two triangles separately can round them differently, causing the
               -- covariance-domain check to reject the next EM step.
               let (a, b) := if row.val ≤ column.val then (row, column) else (column, row)
               (List.finRange nSamples).foldl (fun acc i =>
-                let rik := get2 resp i k
-                let xi := Tensor.unstack data i
-                let da := Tensor.getScalar xi a - Tensor.getScalar μ a
-                let db := Tensor.getScalar xi b - Tensor.getScalar μ b
-                acc + rik * da * db
-              ) 0 / nk)
-          let jitter := Tensor.scale (Tensor.identity nFeatures) Context.defaultEpsilon
+                let da := deviation i a
+                let db := deviation i b
+                if MathFunctions.abs db > MathFunctions.abs da then acc + share i k * db * da
+                else acc + share i k * da * db) 0
+          let jitter := Tensor.scale (Tensor.eye nFeatures) Algebraic.defaultEpsilon
           base + jitter
         else
           Tensor.unstack m.covariances k)
 
-    pure { weights := weights, means := means, covariances := covariances }
+    let finite {s : Shape} (t : Tensor α s) : Bool :=
+      t.foldl (fun ok x => ok && !Algebraic.isNaN x && !Algebraic.isInf x) true
+    if finite means && finite covariances then
+      pure { weights := weights, means := means, covariances := covariances }
+    else
+      none
 
 /--
 Sum of negative `logLikelihood` scores over the dataset.
 
 A valid model scores zero on an empty dataset, and invalid parameters give `none`.
 -/
-def GMM.negLogLikelihoodBatch {nSamples nComponents nFeatures : Nat}
+def GMM.batchNegLogLikelihood {nSamples nComponents nFeatures : Nat}
   (m : GMM α nComponents nFeatures)
   (data : Tensor α [nSamples, nFeatures]) : Option α :=
-  if paramsValid m then
+  if isValid m then
     (List.finRange nSamples).foldlM (init := 0) (fun acc i => do
       let xi := Tensor.unstack data i
       let ll ← logLikelihood (α := α) (nComponents := nComponents)
@@ -583,7 +586,7 @@ def GMM.emTrain {nSamples nComponents nFeatures : Nat}
   (m : GMM α nComponents nFeatures)
   (data : Tensor α [nSamples, nFeatures]) :
   Option (GMM α nComponents nFeatures) :=
-  if paramsValid m then
+  if isValid m then
     (List.finRange epochs).foldlM (init := m) (fun cur _ =>
       emStep (α := α) cur data)
   else

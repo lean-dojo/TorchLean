@@ -21,6 +21,12 @@ We wrote `train` by hand as the outer loop of Algorithm 1 in Schulman et al. (20
 Policy Optimization Algorithms", arXiv:1707.06347. Each update collects one rollout, so their $N$
 is 1, and each of the $K$ = `config.epochs` passes hands `updateBatch` the whole batch. With
 `ActorCritic.bind` as `updateBatch`, their minibatch size $M$ is the horizon $T$.
+
+The same loop runs the synchronous advantage actor-critic (A2C), Algorithm S3 of Mnih et al. (2016),
+"Asynchronous Methods for Deep Reinforcement Learning", arXiv:1602.01783, with one worker: one
+epoch, `lam = 1`, so that the critic targets are the bootstrapped $n$-step returns
+(`RL.returnsFromAdvantages_gae_one`), `normalizeAdvantages := false`, and the unclipped surrogate of
+`PPO.Autograd.LossConfig` with `clipEps := none` in `updateBatch`.
 -/
 
 @[expose] public section
@@ -37,9 +43,14 @@ structure TrainConfig where
   evaluationEvery : Nat
   /-- Seed of the first rollout. -/
   seed : Nat
+  /-- Whether each batch z-scores its advantages (`Rollout.trainingBatch`): PPO's default, and
+  `false` for A2C. -/
+  normalizeAdvantages : Bool := true
 
-/-- Run `config.updates` PPO updates and append evaluation points to `initialCurve`. Each update
-collects a rollout, builds its `TrainingBatch` and passes it to `updateBatch` `config.epochs` times.
+/-- Run `config.updates` PPO updates and append evaluation points to `history`, a history of one
+series (`metric` by default). Each update
+collects a rollout, builds its `TrainingBatch`, with advantages z-scored when
+`config.normalizeAdvantages`, and passes it to `updateBatch` `config.epochs` times.
 
 `collect` receives the zero-based update index, seed, and random counter. `evaluate` receives the
 completed update count and returns a metric plus an early-stop flag. A stop occurs after recording
@@ -51,20 +62,20 @@ def train {α : Type} [Storage α] [Context α] {observation : Shape} {actions h
     (collect : Nat → Nat → Nat → IO (Rollout α observation actions horizon × Nat))
     (updateBatch : TrainingBatch α observation actions horizon → IO Unit)
     (evaluate : Nat → IO (Float × Bool))
-    (initialCurve : Training.Curve := {}) : IO Training.Curve := do
+    (history : Trainer.MetricHistory := .single "metric") : IO Trainer.MetricHistory := do
   let mut seed := config.seed
   let mut counter := 0
-  let mut curve := initialCurve
+  let mut curve := history
   for update in [0:config.updates] do
     let (rollout, nextCounter) ← collect update seed counter
     counter := nextCounter
-    let batch ← rollout.trainingBatch gamma lam
+    let batch ← rollout.trainingBatch gamma lam config.normalizeAdvantages
     for _ in [0:config.epochs] do
       updateBatch batch
     let completed := update + 1
     if config.evaluationEvery != 0 && completed % config.evaluationEvery == 0 then
       let (metric, stop) ← evaluate completed
-      curve := curve.push completed metric
+      curve := curve.push completed #[metric]
       if stop then break
     seed := Random.nextSeed seed completed
   pure curve

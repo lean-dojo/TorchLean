@@ -29,13 +29,12 @@ namespace TorchLean.Einops
 
 open Lean Elab Tactic Meta
 open ProofWidgets
-open Tensor (Rep)
 
 /--
 Split a recognized lowering from the arguments applied to its tensor result.
 
 Tensors coerce to functions, so a term such as `(expand tensor "...") index`
-has one more application argument than `repeatTensor` itself. Checked
+has one more application argument than `Lowering.expand` itself. Checked
 certificates are skipped, while runtime tensor inputs are followed to find
 nested lowerings such as `unpack (pack ...)`.
 -/
@@ -43,7 +42,7 @@ private def reportedApplication? (head : Expr) (headName? : Option Name)
     (arguments : Array Expr) :
     Option (Expr × Array Expr × Array Expr) := do
   let headName ← headName?
-  let entry ← Lowering.reported.find? fun entry =>
+  let entry ← reportedLowerings.find? fun entry =>
     headName == entry.head && arguments.size >= entry.arity
   some (mkAppN head (arguments.extract 0 entry.arity),
     entry.tensorArguments.map fun index => arguments[index]!,
@@ -75,8 +74,8 @@ Traverse a target for distinct recognized lowerings and visible constants,
 following runtime tensor inputs while skipping certificate internals.
 -/
 private partial def collectTargetReportData (expression : Expr)
-    (found : Array String × Array Name := (#[], #[])) :
-    MetaM (Array String × Array Name) := do
+    (found : Array (Report.Status × String) × Array Name := (#[], #[])) :
+    MetaM (Array (Report.Status × String) × Array Name) := do
   let expression := expression.consumeMData
   let head := expression.getAppFn
   let headName? :=
@@ -90,12 +89,12 @@ private partial def collectTargetReportData (expression : Expr)
         if found.2.contains name then found
         else (found.1, found.2.push name)
     | none => found
-  if headName? == some Lowering.nativeTensorKernel.head &&
-      arguments.size >= Lowering.nativeTensorKernel.arity then
+  if headName? == some LoweringEntry.nativeTensorKernel.head &&
+      arguments.size >= LoweringEntry.nativeTensorKernel.arity then
     let mut found := found
-    for index in Lowering.nativeTensorKernel.tensorArguments do
+    for index in LoweringEntry.nativeTensorKernel.tensorArguments do
       found ← collectTargetReportData arguments[index]! found
-    for argument in arguments.extract Lowering.nativeTensorKernel.arity arguments.size do
+    for argument in arguments.extract LoweringEntry.nativeTensorKernel.arity arguments.size do
       found ← collectTargetReportData argument found
     return found
   match reportedApplication? head headName? arguments with
@@ -103,7 +102,7 @@ private partial def collectTargetReportData (expression : Expr)
       -- Render before leaving the local context of any enclosing binder.
       let report ← Report.renderApplication application
       let mut found :=
-        if found.1.contains report then found
+        if found.1.any (·.2 == report.2) then found
         else (found.1.push report, found.2)
       for tensorInput in tensorInputs do
         found ← collectTargetReportData tensorInput found
@@ -180,17 +179,6 @@ private def compactShapeSummary (report : String) : List String :=
         line.startsWith "  Expanded positions:" ||
         line.startsWith "  Concrete shapes, axes, and lengths remain symbolic"
   (relevantLines.take 1).map fun line => (line.drop 2).toString
-
-/-- One-line status saying what the checks established, for executable and metadata reports. -/
-private def compactVerificationSummary (operation : String) : String :=
-  if operation = "parse_shape (rejected metadata check)" then
-    "Rejected: the metadata checker returned an error."
-  else if operation = "parse_shape (unverified metadata check)" then
-    "Unverified: success of the metadata checker has not been established."
-  else if operation.startsWith "parse_shape" then
-    "Verified: grammar, rank, dimensions, and returned metadata."
-  else
-    "Verified: checked plan, native lowering, and semantic correctness."
 
 /-- Section headings emitted by the report analyzer, in display order. -/
 private def reportSectionTitles : List String :=
@@ -273,12 +261,10 @@ private def reportSectionHtml (report reportTitle displayTitle : String)
     ]
 
 /-- Render one operation as a compact summary followed by focused audit sections. -/
-private def transformationReportEntryHtml (report : String) : ProofWidgets.Html :=
+private def transformationReportEntryHtml (entry : Report.Status × String) : ProofWidgets.Html :=
+  let (reportStatus, report) := entry
   let operation := reportOperation report
-  let status :=
-    if operation = "parse_shape (rejected metadata check)" then "Rejected"
-    else if operation = "parse_shape (unverified metadata check)" then "Unverified"
-    else "Verified"
+  let status := reportStatus.label
   let statusColor :=
     if status = "Verified" then "var(--vscode-testing-iconPassed, #3aa675)"
     else "var(--vscode-editorWarning-foreground, #cca700)"
@@ -346,11 +332,12 @@ private def transformationReportEntryHtml (report : String) : ProofWidgets.Html 
         "line-height": "1.4",
         "margin": "0.3em 0 0.45em 0"
       })
-    ] #[Html.text (compactVerificationSummary operation)]
+    ] #[Html.text reportStatus.summary]
   ] ++ sections
 
 /-- Present all discovered operations in one layered InfoView panel. -/
-private def transformationReportHtml (reports : Array String) : ProofWidgets.Html :=
+private def transformationReportHtml (reports : Array (Report.Status × String)) :
+    ProofWidgets.Html :=
   Html.element "div" #[("className", json% "mv2")] <| #[
     Html.element "strong" #[] #[Html.text "Einops analysis"]
   ] ++ reports.map transformationReportEntryHtml
@@ -364,14 +351,15 @@ The tactic leaves the target and the local context unchanged. It reduces reflect
 without running tensor kernels or benchmarks, and symbolic certificates keep their dimensions
 symbolic. Its optimization descriptions are planner estimates.
 -/
-elab (name := einopsSuggestionTactic) token:"einops?" : tactic =>
+elab (name := einopsSuggestStx) token:"einops?" : tactic =>
     withMainContext do
       let target ← instantiateMVars (← getMainTarget)
       let (reports, visibleConstants) :=
         ← collectTargetReportData target
       unless reports.isEmpty do
         let operations :=
-          String.intercalate ", " <| reports.toList.map reportOperation
+          String.intercalate ", " <| reports.toList.map fun (status, report) =>
+            s!"{reportOperation report} ({status.label})"
         logInfoAt token
           s!"Einops analysis: {operations}.\n\
             Open the InfoView panel for checked types, proof stages, cost, \
@@ -387,7 +375,7 @@ elab (name := einopsSuggestionTactic) token:"einops?" : tactic =>
       let containsAny (names : List Name) : Bool :=
         names.any visibleConstants.contains
       let mut families : List String := []
-      for entry in Lowering.reported do
+      for entry in reportedLowerings do
         if let some family := entry.family? then
           if !families.contains family &&
               (visibleConstants.contains entry.head ||
@@ -396,17 +384,17 @@ elab (name := einopsSuggestionTactic) token:"einops?" : tactic =>
             families := families.concat family
 
       let primitiveCandidates : List (String × List Name) := [
-        ("reshape", [``Rep.reshape]),
-        ("reindex", [``Rep.reindex]),
-        ("broadcast", [``Rep.broadcast]),
-        ("segment concatenation", [``Rep.concatenateAxes]),
-        ("axis splitting", [``Rep.splitAxis]),
-        ("pull", [``Rep.pull]),
-        ("fiber push", [``Rep.push]),
-        ("fiber reduction", [``Rep.reduce, ``Rep.reduceNonempty]),
+        ("reshape", [``Tensor.reshape]),
+        ("reindex", [``Tensor.reindex]),
+        ("broadcast", [`TorchLean.Tensor.broadcast]),
+        ("segment concatenation", [``Tensor.concatAxis]),
+        ("axis splitting", [``Tensor.splitAxis]),
+        ("pull", [``Tensor.pull]),
+        ("fiber push", [``Tensor.push]),
+        ("fiber reduction", [``Tensor.reduceFibers, ``Tensor.reduceFibersNonempty]),
         ("pointwise map", [``TorchLean.Tensor.map]),
         ("pointwise binary operator", [``TorchLean.Tensor.zipWith]),
-        ("finite tensor pairing", [``Rep.dot])]
+        ("finite tensor pairing", [``Tensor.dotProduct])]
       let primitives :=
         primitiveCandidates.filterMap fun (label, names) =>
           if containsAny names then some label else none
@@ -432,5 +420,8 @@ elab (name := einopsSuggestionTactic) token:"einops?" : tactic =>
           (header :=
             s!"Detected einops families: {String.intercalate ", " families}.\
               {primitiveMessage}\n\nTry this:")
+
+-- `einops?` only reports, so it never changes the goal.
+allow_unused_tactic TorchLean.Einops.einopsSuggestStx
 
 end TorchLean.Einops

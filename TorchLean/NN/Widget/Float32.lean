@@ -14,7 +14,7 @@ public import TorchLean.NN.Widget.Tensor
 import ProofWidgets.Component.HtmlDisplay
 
 /-!
-# Float32
+# Float32 views
 
 HTML views of a configured binary value `x : ExecFloat (Configured.Family format code plan)` with a
 `ModelCodec plan (Model format) code` instance, such as any `ExecFloat.Binary` value.
@@ -106,7 +106,7 @@ def displayFloat (x : Value) : Float :=
 
 /-- The label of the IEEE class `ExecFloat.Binary.classify x`: `sNaN`, `qNaN`, `-Inf`, `+Inf`,
 `-0`, `+0`, and `subnormal` or `normal` for either sign. -/
-def classify (x : Value) : String :=
+def classLabel (x : Value) : String :=
   match ExecFloat.Binary.classify x with
   | .signalingNaN => "sNaN"
   | .quietNaN => "qNaN"
@@ -129,7 +129,7 @@ def html (x : Value) : ProofWidgets.Html :=
   let s := ExecFloat.Binary.signBit x
   let e := m.expField
   let f := m.fracField
-  let cls := classify x
+  let cls := classLabel x
   let f64 := displayFloat x
   let dyadic? := m.toDyadic?
   let signBits := if s then "1" else "0"
@@ -187,7 +187,7 @@ def html (x : Value) : ProofWidgets.Html :=
 interchange word and that value in a tooltip. -/
 instance : TensorElemView Value :=
   ⟨fun x =>
-    let cls := classify x
+    let cls := classLabel x
     let v := displayFloat x
     let bits := hex (ExecFloat.Binary.toModel x).toBits
     let title := s!"class={cls}\nbits={bits}\ndisplay(binary64)={toString v}";

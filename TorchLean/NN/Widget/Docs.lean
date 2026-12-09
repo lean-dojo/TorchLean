@@ -106,10 +106,10 @@ end
 -/
 
 /-- `#tl_doc f` prints the type and docstring of the head constant of `f` as an info message. -/
-syntax (name := tlDocCmd) "#tl_doc " term : command
+syntax (name := tlDocStx) "#tl_doc " term : command
 
 /-- `#tl_doc_view f` shows the type and docstring of the head constant of `f` as a card. -/
-syntax (name := tlDocViewCmd) "#tl_doc_view " term : command
+syntax (name := tlDocViewStx) "#tl_doc_view " term : command
 
 elab_rules : command
   | `(#tl_doc $t) => do

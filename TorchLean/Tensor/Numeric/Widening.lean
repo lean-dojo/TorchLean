@@ -36,8 +36,8 @@ Lean's `Float.ofBits` turns both words into the same quiet NaN at run time.
 The bit path covers the formats with `fracWidth ≤ 52`, `exponentBias + fracWidth ≤ 1075`, and
 `maxFiniteExpField ≤ exponentBias + 1023`, in all four encodings. In FloatLib's catalog these are
 the formats of at most 64 bits: binary16, bfloat16, binary32, tf32, the eight-bit and smaller
-formats, and binary64, which crosses as its word. `widensToWord64` decides these conditions with
-word operations, because `Nat.pow` in `maxFiniteExpField` costs more than the widening itself.
+formats, and binary64, which crosses as its word. `isWidenableToWord64` decides these conditions
+with word operations, because `Nat.pow` in `maxFiniteExpField` costs more than the widening itself.
 `toFloat_eq_widenToFloat` is a `csimp` lemma, so it rewrites `toFloat` only in code compiled in
 modules that import this one.
 
@@ -45,7 +45,7 @@ modules that import this one.
 
 * `widenToWord64`: the binary64 word of a source interchange word, by bit arithmetic.
 * `toWord64_eq_widenToWord64`: `widenToWord64` agrees with FloatLib's cast into binary64.
-* `widensToWord64`, `widensToWord64_iff`: the conditions of the bit path as a `Bool`.
+* `isWidenableToWord64`, `isWidenableToWord64_iff`: the conditions of the bit path as a `Bool`.
 * `widenToFloat`: `toFloat` with the bit path.
 * `toFloat_eq_widenToFloat`: the `csimp` equality of `toFloat` and `widenToFloat`.
 -/
@@ -819,20 +819,20 @@ theorem toWord64_eq_widenToWord64 {fmt : FloatFormat} (hfrac : fmt.fracWidth ≤
 
 /--
 `true` exactly when `fmt` meets the conditions of `toWord64_eq_widenToWord64`
-(`widensToWord64_iff`). After the test `expWidth ≤ 11` it computes `2 ^ expWidth` as a `UInt64`
+(`isWidenableToWord64_iff`). After the test `expWidth ≤ 11` it computes `2 ^ expWidth` as a `UInt64`
 shift.
 -/
-@[inline] def widensToWord64 (fmt : FloatFormat) : Bool :=
+@[inline] def isWidenableToWord64 (fmt : FloatFormat) : Bool :=
   fmt.expWidth ≤ 11 && fmt.fracWidth ≤ 52 && fmt.exponentBias + fmt.fracWidth ≤ 1075 &&
     ((1 : UInt64) <<< UInt64.ofNat fmt.expWidth).toNat - (if fmt.encoding = .ieee then 2 else 1) ≤
       fmt.exponentBias + 1023
 
 /--
-`widensToWord64 fmt` holds exactly when `fmt` meets the conditions of
+`isWidenableToWord64 fmt` holds exactly when `fmt` meets the conditions of
 `toWord64_eq_widenToWord64`.
 -/
-theorem widensToWord64_iff {fmt : FloatFormat} :
-    widensToWord64 fmt = true ↔ fmt.fracWidth ≤ 52 ∧ fmt.exponentBias + fmt.fracWidth ≤ 1075 ∧
+theorem isWidenableToWord64_iff {fmt : FloatFormat} :
+    isWidenableToWord64 fmt = true ↔ fmt.fracWidth ≤ 52 ∧ fmt.exponentBias + fmt.fracWidth ≤ 1075 ∧
       fmt.maxFiniteExpField ≤ fmt.exponentBias + 1023 := by
   have hpow : fmt.expWidth ≤ 11 →
       ((1 : UInt64) <<< UInt64.ofNat fmt.expWidth).toNat -
@@ -846,7 +846,7 @@ theorem widensToWord64_iff {fmt : FloatFormat} :
     unfold FloatFormat.maxFiniteExpField FloatFormat.Encoding.maxFiniteExponent
     generalize fmt.encoding = enc
     cases enc <;> rfl
-  unfold widensToWord64
+  unfold isWidenableToWord64
   simp only [Bool.and_eq_true, decide_eq_true_eq]
   constructor
   · rintro ⟨⟨⟨h11, hf⟩, hb⟩, hm⟩
@@ -870,20 +870,20 @@ local notation "Value" =>
 
 /--
 `ExecFloat.Binary.toFloat` with the bit path: a binary64 value in a `word64` plan crosses as its
-word, any other value whose format passes `widensToWord64` crosses as `Float.ofBits` of its
+word, any other value whose format passes `isWidenableToWord64` crosses as `Float.ofBits` of its
 `widenToWord64` word, and the remaining values take FloatLib's cast. The `word64` plan tests
 `FloatFormat.IsBinary64` first, which compares four fields, so the compiler folds the test away
-wherever it knows the format.
+wherever the format is known at compile time.
 -/
 @[inline] def widenToFloat (value : Value) (mode : Model.IEEERoundingMode := .nearest) :
     Float :=
   match plan, value with
   | .word64 _, value =>
       if FloatFormat.IsBinary64 format then Float.ofBits value.raw.1
-      else if widensToWord64 format then Float.ofBits (widenToWord64 format value.raw.1)
+      else if isWidenableToWord64 format then Float.ofBits (widenToWord64 format value.raw.1)
       else Float.ofBits (Internal.Native.toWord64 (toModel value) mode)
   | plan, value =>
-      if widensToWord64 format then
+      if isWidenableToWord64 format then
         match plan, value with
         | .byte _, value => Float.ofBits (widenToWord64 format value.raw.1.toUInt64)
         | .word16 _, value => Float.ofBits (widenToWord64 format value.raw.1.toUInt64)
@@ -911,7 +911,7 @@ and rounding mode. As a `csimp` lemma it makes compiled code in importing module
         rw [ite_eq_right hb, ite_eq_right h64]
         split
         next hcov =>
-          obtain ⟨hf, hmin, hmax⟩ := widensToWord64_iff.1 hcov
+          obtain ⟨hf, hmin, hmax⟩ := isWidenableToWord64_iff.1 hcov
           rw [toWord64_eq_widenToWord64 hf hmin hmax, hbits, UInt64.ofNat_toNat]
         next => rfl
   | byte h =>
@@ -919,7 +919,7 @@ and rounding mode. As a `csimp` lemma it makes compiled code in importing module
       dsimp only
       split
       next hcov =>
-        obtain ⟨hf, hmin, hmax⟩ := widensToWord64_iff.1 hcov
+        obtain ⟨hf, hmin, hmax⟩ := isWidenableToWord64_iff.1 hcov
         rw [toWord64_eq_widenToWord64 hf hmin hmax, hbits, Nat.mod_eq_of_lt value.raw.2,
           UInt64.ofNat_uInt8ToNat]
       next => rfl
@@ -928,7 +928,7 @@ and rounding mode. As a `csimp` lemma it makes compiled code in importing module
       dsimp only
       split
       next hcov =>
-        obtain ⟨hf, hmin, hmax⟩ := widensToWord64_iff.1 hcov
+        obtain ⟨hf, hmin, hmax⟩ := isWidenableToWord64_iff.1 hcov
         rw [toWord64_eq_widenToWord64 hf hmin hmax, hbits, UInt64.ofNat_uInt16ToNat]
       next => rfl
   | word32 h =>
@@ -936,14 +936,14 @@ and rounding mode. As a `csimp` lemma it makes compiled code in importing module
       dsimp only
       split
       next hcov =>
-        obtain ⟨hf, hmin, hmax⟩ := widensToWord64_iff.1 hcov
+        obtain ⟨hf, hmin, hmax⟩ := isWidenableToWord64_iff.1 hcov
         rw [toWord64_eq_widenToWord64 hf hmin hmax, hbits, UInt64.ofNat_uInt32ToNat]
       next => rfl
   | pair h₁ h₂ | wide | limbs h =>
       dsimp only
       split
       next hcov =>
-        obtain ⟨hf, hmin, hmax⟩ := widensToWord64_iff.1 hcov
+        obtain ⟨hf, hmin, hmax⟩ := isWidenableToWord64_iff.1 hcov
         exact congrArg Float.ofBits (toWord64_eq_widenToWord64 hf hmin hmax _ mode)
       next => rfl
 

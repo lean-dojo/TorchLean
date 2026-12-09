@@ -42,8 +42,8 @@ namespace Boundary
 open TorchLean.RL.Boundary
 
 /-- Count accepted and rejected transitions, keeping the rejection messages with their index. -/
-private def summarize {obsShape : Shape} {nActions : Nat}
-    (xs : Array (Except String (Transition obsShape nActions))) :
+private def summarize {observationShape : Shape} {nActions : Nat}
+    {c : Contract observationShape nActions} (xs : Array (Except String (CheckedTransition c))) :
     Nat × Nat × Array (Nat × String) :=
   Id.run do
     let mut okCount : Nat := 0
@@ -61,15 +61,15 @@ private def summarize {obsShape : Shape} {nActions : Nat}
 /-- Load the rollout at `path`, check each transition against `c` and render the report with at
 most `maxErrors` error messages. A file that fails to load gives an error panel with the
 exception text. -/
-def rolloutHtml {obsShape : Shape} {nActions : Nat}
+def rolloutHtml {observationShape : Shape} {nActions : Nat}
     (path : System.FilePath)
-    (c : Contract obsShape nActions)
+    (c : Contract observationShape nActions)
     (maxErrors : Nat := 8) :
     IO ProofWidgets.Html := do
   try
-    let xs ← TorchLean.RL.Boundary.loadRolloutAll (obsShape := obsShape) (nActions := nActions)
-      (path := path.toString) c
-    let (okCount, errCount, errs) := summarize (obsShape := obsShape) (nActions := nActions) xs
+    let xs ← TorchLean.RL.Boundary.loadRolloutAll (observationShape := observationShape)
+      (nActions := nActions) (path := path.toString) c
+    let (okCount, errCount, errs) := summarize xs
     let shown := errs.take maxErrors
     let more := errs.size - shown.size
 

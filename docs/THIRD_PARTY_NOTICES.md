@@ -17,16 +17,17 @@ their source and license files.
 | Component | Role in TorchLean | Notice |
 | --- | --- | --- |
 | Lean 4, Lake, and Std | Compiler, package manager, and standard library, selected by `lean-toolchain`. | Source project: `leanprover/lean4`. |
-| mimalloc 3.4.5 | Private allocator object for TorchLean's Linux native executables and shared libraries, with a narrow global purge-wakeup repair. TorchLean does not modify the allocator of the installed Lean toolchain. | Source project: `microsoft/mimalloc`, MIT licensed. `scripts/lean_allocator.py` pins and checks the source archive, which includes `LICENSE`, and the SDK header. |
+| mimalloc 3.4.5 | Private allocator object for TorchLean's Linux native executables and shared libraries, with one patch to the wakeup of its arena purge (`ARENA_PATCHES`). TorchLean does not modify the allocator of the installed Lean toolchain. | Source project: `microsoft/mimalloc`, MIT licensed. `scripts/lean_allocator.py` pins and checks the source archive, which includes `LICENSE`, and the toolchain's `lean/mimalloc.h`. |
 | Mathlib | Formal mathematics used by specifications, proofs, probability, real analysis, tensors, and optimization files. | Source project: `leanprover-community/mathlib4`, pinned to the Lean 4.36 line here. Mathlib is Apache-2.0 licensed. |
-| FloatLib | Configurable executable scalars, reference semantics, generic rounding theory, and arithmetic refinement proofs. | Source project: `lean-dojo/FloatLib`, pinned to the release tag `v4.1.0` in `lakefile.lean` and locked to its commit in `lake-manifest.json`. MIT licensed; its license and third-party notices are distributed with the dependency. |
+| FloatLib | Configurable executable scalars, reference semantics, generic rounding theory, and arithmetic refinement proofs. | Source project: `lean-dojo/FloatLib`, required at its `main` branch in `lakefile.lean` and locked in `lake-manifest.json` to the commit of FloatLib 4.3.0. MIT licensed; its license and third-party notices are included with the dependency. |
 | Batteries, Aesop, Qq, ProofWidgets, LeanSearchClient, importGraph, plausible, Cli, leansqlite, MD4Lean, BibtexQuery, UnicodeBasic, lean_vir, nerodia | Lean ecosystem packages pulled directly or transitively for proofs, tactics, widgets, documentation, dependency analysis, command-line tooling, and the optional Python binding (nerodia). | Their license files are fetched with the Lake package cache. |
 | doc-gen4 | Generates the API documentation built by `scripts/docs/build_site.sh`. | Source project: `leanprover/doc-gen4`, Apache-2.0 licensed. |
-| Verso, VersoBlueprint, verso-slides, SubVerso, Illuminate | Build the TorchLean guide/blueprint documentation. | Upstream Lean documentation tooling. The guide applies an Apache-2.0 compatibility [patch](../home_page/blueprint/verso-blueprint-4.36.patch) to its pinned VersoBlueprint release. |
+| Verso, VersoBlueprint, verso-slides, SubVerso, Illuminate | Build the TorchLean guide, including its Formalization Map. | Upstream Lean documentation tooling. `scripts/docs/build_site.sh` applies a Lean 4.36 compatibility [patch](../home_page/blueprint/verso-blueprint-4.36.patch), Apache-2.0 licensed, to the pinned VersoBlueprint commit. |
 | CUDA toolkit and NVIDIA runtime libraries | Dependencies of the selected CUDA-enabled LibTorch SDK when building with `scripts/lake.sh -Kcuda=true build`. | Users provide a compatible SDK and toolkit installation. |
-| LibTorch and ATen | CUDA tensor evaluation and local gradient operations, called by TorchLean's differentiation tape through the LibTorch Stable ABI of torch 2.13 or later. | External C++ SDK; its bundled dependencies and license notices accompany the selected distribution. |
-| PyTorch and ONNX tooling | Checkpoint exchange, graph capture, and IR import/export. | External systems; TorchLean checks imported JSON/IR artifacts and documents their trust boundaries separately. |
-| Jekyll and Ruby gems | Website build tooling for `home_page/`. | Used to build the public site. |
+| ROCm, the HIP runtime and hipRTC | The GPU runtime and the compiler of generated kernels when building with `scripts/lake.sh -Krocm=true build`. The bridge links the HIP runtime and hipRTC that the ROCm torch wheel bundles, and torch's CMake package reads the HIP packages and headers of the ROCm installation. | Users provide the ROCm installation and the ROCm build of torch, which carry their own license notices. |
+| LibTorch and ATen | GPU tensor evaluation, CUDA or ROCm, and local gradient operations, called by TorchLean's differentiation tape through the LibTorch Stable ABI of torch 2.13 or later. | External C++ SDK; its bundled dependencies and license notices accompany the selected distribution. |
+| PyTorch, JAX, ONNX and StableHLO tooling | Checkpoint exchange, graph capture, and IR import/export. The StableHLO import parses modules from JAX, TensorFlow, torch_xla or another producer with JAX's MLIR bindings. | External systems. TorchLean checks imported JSON/IR artifacts and documents their trust boundaries separately. |
+| Jekyll and Ruby gems | Website build tooling for `home_page/`. | `home_page/Gemfile.lock` pins them. |
 
 `csrc/runtime/allocator.cpp` adapts the allocation entry points and thread-local layout from
 Lean 4.35's `src/runtime/mimalloc.cpp` and `src/runtime/alloc_tls.h` (Julia M. Himmel,
@@ -36,12 +37,12 @@ allocator is the pinned MIT-licensed mimalloc source.
 ## Local Data Policy
 
 The root `data/` directory is a local workspace for downloaded datasets, Hugging Face caches,
-tokenizer files, training logs, plots, and other generated artifacts. `lake build` and CI do not
-download real datasets. Preparation commands are listed with their sources below. Install
-`numpy scipy pyarrow` for the dataset helpers: SciPy reads the `.mat` files and PyArrow the
-WikiText shards. `scripts/datasets/download_example_data.py --all` prepares five of its six
-datasets (CIFAR-10, household power, Auto MPG, Tiny Shakespeare and TinyStories). WikiText is
-prepared separately with `--wikitext`.
+tokenizer files, training logs, plots, and other generated artifacts. Preparation commands are
+listed with their sources below. Install `numpy scipy pyarrow` for the dataset helpers: SciPy reads
+the `.mat` files and PyArrow the WikiText parquet files.
+`scripts/datasets/download_example_data.py --all` prepares five of its six datasets (CIFAR-10,
+household power, Auto MPG, Tiny Shakespeare and TinyStories). WikiText is prepared separately with
+`--wikitext`.
 
 The CIFAR-10 default is 200 train images and 100 test images. Add
 `--cifar10-limit-train -1 --cifar10-limit-test -1` for the full 50,000/10,000 split.
@@ -71,24 +72,27 @@ These are the public data sources used by the runnable examples when a user choo
 | Tiny Shakespeare | `https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt` | `data/real/text/tiny_shakespeare.txt` | `python3 scripts/datasets/download_example_data.py --tiny-shakespeare` | Public text corpus popularized by the `char-rnn` examples. |
 | TinyStories validation split | `https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStories-valid.txt` | `data/real/text/tinystories_valid.txt` | `python3 scripts/datasets/download_example_data.py --tinystories-valid` | TinyStories is the Eldan/Li synthetic stories corpus on Hugging Face. |
 | WikiText | Hugging Face dataset `Salesforce/wikitext` via the Dataset Viewer API | `data/real/text/wikitext2_train.txt`, optional cache under `data/real/hf_cache/wikitext/` | `python3 scripts/datasets/download_example_data.py --wikitext --config wikitext-2-raw-v1 --split train --output data/real/text/wikitext2_train.txt` | The script records the upstream license note: WikiText is CC BY-SA 3.0 / GFDL (see the Hugging Face dataset card). |
-| GPT-2 tokenizer files | Hugging Face repository `openai-community/gpt2` | `data/real/gpt2/vocab.json`, `data/real/gpt2/merges.txt` | Use the `curl` commands in the Local Data Policy section. | Used by `TorchLean.NN.Text.Tokenizer` and `torchlean text_gpt2` for standard GPT-2 byte-pair encoding. |
+| GPT-2 tokenizer files | Hugging Face repository `openai-community/gpt2` | `data/real/gpt2/vocab.json`, `data/real/gpt2/merges.txt` | Use the `curl` commands in the Local Data Policy section. | Read by `TorchLean.NN.Text.GPT2BPE` and `torchlean text_gpt2` for standard GPT-2 byte-pair encoding. |
 | 1D Burgers FNO dataset | `https://huggingface.co/datasets/kks32/sciml-dataset/resolve/main/fno/burgers_data_R10.mat` | `data/real/fno/burgers_*.npy`, `data/real/fno/burgers_meta.json` | `python3 TorchLeanExamples/Data/prepare_fno1d_burgers.py --download --out-dir data/real/fno` | Public SciML/FNO Burgers operator-learning data. The script converts the `.mat` file to native NPY arrays used by `torchlean fno1d_burgers`. |
-| Viscous Burgers PINN reference data | `https://github.com/AdrianDario10/Burgers_Equation1D` (`burgers_shock.mat`) | User-selected path, commonly `/tmp/burgers_dataset.json` after conversion | `git clone --depth 1 https://github.com/AdrianDario10/Burgers_Equation1D.git /tmp/Burgers_Equation1D` then `python3 TorchLeanExamples/Verification/PINN/import_burgers_shock_mat.py --mat /tmp/Burgers_Equation1D/burgers_shock.mat --out /tmp/burgers_dataset.json` | Classic Raissi et al. viscous Burgers PINN reference dataset as distributed by the external repository. |
+| Viscous Burgers PINN reference data | `https://github.com/AdrianDario10/Burgers_Equation1D` (`burgers_shock.mat`) | User-selected path, for example `/tmp/burgers_dataset.json` after conversion | `git clone --depth 1 https://github.com/AdrianDario10/Burgers_Equation1D.git /tmp/Burgers_Equation1D` then `python3 TorchLeanExamples/Verification/PINN/import_burgers_shock_mat.py --mat /tmp/Burgers_Equation1D/burgers_shock.mat --out /tmp/burgers_dataset.json` | Classic Raissi et al. viscous Burgers PINN reference dataset as published by the external repository. |
 
 ## Example Artifacts
 
 `TorchLeanExamples/Data/generate_small_data.py` generates the small synthetic regression and image
-inputs locally under the repository MIT license. These CSV/NPY outputs
-are not checked in. The artifacts below are included for offline examples and checks:
+inputs locally under the repository MIT license. These CSV and NPY outputs are not checked in. The
+artifacts below are included for offline examples and checks:
 
 | Artifact | Path | Origin / notice |
 | --- | --- | --- |
 | IBP fixture | `TorchLeanExamples/Verification/IBPCert/mlp_cert.json` | From `export_cert.py`. |
-| Alpha-beta-CROWN-style leaf artifacts | `TorchLeanExamples/Verification/AbCROWN/*.json` | Compact raw/converted terminal-leaf artifacts for the TorchLean consistency checker. The external verifier/search remains a producer boundary. |
+| PyTorch weights | `TorchLeanExamples/Interop/PyTorch/{CNN,MLP,Transformer}/*.json` | Written by `train_cnn.py`, `train_mlp.py` and `export_transformer.py` beside them. |
+| Recorded IR captures | `TorchLeanTest/IR/*.json` | PyTorch and JAX programs with their inputs and the framework's outputs, captured by `torchlean`'s PyTorch and JAX imports. The docstrings of `PrimitiveImport.lean`, `TupleImport.lean` and `MoEImport.lean` describe each one. |
+| Recorded StableHLO modules | `scripts/checks/stablehlo/` | Small test functions written as StableHLO by JAX 0.12.1, TensorFlow 2.22.0 and PyTorch 2.8.0 with torch_xla 2.8.0. `records.json` gives the source, the arguments and the producer's outputs of each. |
+| Revealed summation orders | `TorchLeanExamples/Reveal/orders.tsv` | Records of `torchlean reveal_order` on the example kernels of `Order.lean` and `kernel.py`, on an NVIDIA A100 and an Intel Xeon CPU, at the counts 1 to 64 and 1024. |
+| Alpha-beta-CROWN-style leaf artifacts | `TorchLeanExamples/Verification/AbCROWN/*.json` | Compact raw/converted terminal-leaf artifacts for the TorchLean consistency checker. The external verifier and its search are producers outside the checks. |
 | ODE/PINN/spline/camera certificate fixtures | `TorchLeanExamples/Verification/{Geometry3D,ODE,PINN,Splines}/` | Small curated artifacts produced by local scripts or hand-written fixtures so verification commands run offline. Larger trained checkpoints stay outside git. |
 
-Bundled JSON fixtures should stay small enough to review. If an artifact depends on a large model,
-dataset, solver run, or external training process, keep the large output under `data/`, `_external/`,
-`/tmp`, or another ignored directory and document the regeneration command instead.
+The outputs of large models, datasets, solver runs and training stay under `data/`, `_external/`,
+`/tmp` or another ignored directory, and the repository keeps the command that regenerates them.
 
-Questions or corrections about provenance are welcome as issues or pull requests.
+If a source or license note here is wrong, please open an issue or a pull request.

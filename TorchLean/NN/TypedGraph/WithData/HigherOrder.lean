@@ -26,7 +26,7 @@ laws.
 
 @[expose] public section
 
-open TorchLean.TensorPack TorchLean.Tensor TorchLean.Tape.RealGraph
+open TorchLean.TensorPack TorchLean.Tensor
 open TorchLean.Shape (size)
 
 namespace TorchLean.Tape.Graph
@@ -44,7 +44,7 @@ theorem tangent_backprop_eq_fderiv
     (h : GraphData.PreservesPullbackJet E n graph.toData nested)
     (directions : Fin n → E) (x : E) (inputs : E → TensorPack ℝ Γ)
     (values : TensorPack (Dual.Nested ℝ n) Γ) (data : Δ)
-    (correct : FDerivCorrect graph.toData data)
+    (correct : Tape.GraphData.FDerivCorrect graph.toData data)
     (hinputs : TensorPack.JetRelated directions x inputs values)
     (seed : E → TensorPack ℝ (Γ ++ shapes))
     (seedValues : TensorPack (Dual.Nested ℝ n) (Γ ++ shapes))
@@ -71,25 +71,25 @@ theorem tangent_backprop_eq_fderiv
 
 end TorchLean.Tape.Graph
 
-namespace TorchLean.TypedGraph.WithData
+namespace TorchLean.TypedGraph
 
 /-- If the nested graph records the real graph's node shapes and output and its nodes preserve
 jets, `tangentTensor` of its output is the `n`-th iterated derivative of the real forward map
 along `directions`. -/
 theorem tangent_forward {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : Nat}
     {Δ : Type} {Γ : List Shape} {shape : Shape}
-    (real : WithData ℝ Δ Γ shape)
-    (nested : WithData (Dual.Nested ℝ n) Δ Γ shape)
+    (real : TypedGraph ℝ Γ shape Δ)
+    (nested : TypedGraph (Dual.Nested ℝ n) Γ shape Δ)
     (sameShapes : nested.nodeShapes = real.nodeShapes)
-    (hgraph : Tape.GraphData.PreservesJet E n real.data (sameShapes ▸ nested.data))
+    (hgraph : Tape.GraphData.PreservesJet E n real.nodes (sameShapes ▸ nested.nodes))
     (sameOutput : sameShapes ▸ nested.output = real.output)
     (directions : Fin n → E) (x : E) (inputs : E → TensorPack ℝ Γ)
     (values : TensorPack (Dual.Nested ℝ n) Γ) (data : Δ)
     (hinputs : TensorPack.JetRelated directions x inputs values) :
     Dual.Nested.tangentTensor (nested.forward values data) =
       iteratedFDeriv ℝ n (fun y => real.forward (inputs y) data) x directions := by
-  rcases real with ⟨rs, rg, ro, rb⟩
-  rcases nested with ⟨ns, ng, no, nb⟩
+  rcases real with ⟨rs, rg, ro⟩
+  rcases nested with ⟨ns, ng, no⟩
   dsimp only at sameShapes hgraph sameOutput ⊢
   cases sameShapes
   have ho : no = ro := sameOutput
@@ -103,15 +103,15 @@ private theorem decEq?_nested_eq_none (n : Nat) :
 /-- `tangentTensor` of each input gradient of the nested `vjp` is the `n`-th iterated derivative of
 the real typed graph's `vjp` along `directions`.
 
-The two runs must record the same node shapes and select the same output, and buffer observers do
-not enter this pure method. The seed can vary smoothly with the parameters being differentiated.
+The two runs must record the same node shapes and select the same output. The seed can vary
+smoothly with the parameters being differentiated.
 -/
 theorem tangent_vjp {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : Nat}
     {Δ : Type} {Γ : List Shape} {shape : Shape}
-    (real : WithData ℝ Δ Γ shape)
-    (nested : WithData (Dual.Nested ℝ n) Δ Γ shape)
+    (real : TypedGraph ℝ Γ shape Δ)
+    (nested : TypedGraph (Dual.Nested ℝ n) Γ shape Δ)
     (sameShapes : nested.nodeShapes = real.nodeShapes)
-    (hgraph : Tape.GraphData.PreservesPullbackJet E n real.data (sameShapes ▸ nested.data))
+    (hgraph : Tape.GraphData.PreservesPullbackJet E n real.nodes (sameShapes ▸ nested.nodes))
     (sameOutput : sameShapes ▸ nested.output = real.output)
     (directions : Fin n → E) (x : E) (inputs : E → TensorPack ℝ Γ)
     (values : TensorPack (Dual.Nested ℝ n) Γ) (data : Δ)
@@ -125,8 +125,8 @@ theorem tangent_vjp {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : 
   have realPullback (y : E) := vjp_eq_backpropCtx real (inputs y) data (seed y) (by rfl)
   simp_rw [vjp_eq_backpropCtx nested values data (DualTensor.jet directions seed x)
     (decEq?_nested_eq_none n), realPullback]
-  rcases real with ⟨rs, rg, ro, rb⟩
-  rcases nested with ⟨ns, ng, no, nb⟩
+  rcases real with ⟨rs, rg, ro⟩
+  rcases nested with ⟨ns, ng, no⟩
   dsimp only at sameShapes hgraph sameOutput ⊢
   cases sameShapes
   have ho : no = ro := sameOutput
@@ -143,10 +143,10 @@ Validation is required only at the nested input actually executed. Smoothness an
 interpretation come from the graph's separate jet certificate. -/
 theorem tangent_vjpChecked {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : Nat}
     {Δ : Type} {Γ : List Shape} {shape : Shape}
-    (real : WithData ℝ Δ Γ shape)
-    (nested : WithData (Dual.Nested ℝ n) Δ Γ shape)
+    (real : TypedGraph ℝ Γ shape Δ)
+    (nested : TypedGraph (Dual.Nested ℝ n) Γ shape Δ)
     (sameShapes : nested.nodeShapes = real.nodeShapes)
-    (hgraph : Tape.GraphData.PreservesPullbackJet E n real.data (sameShapes ▸ nested.data))
+    (hgraph : Tape.GraphData.PreservesPullbackJet E n real.nodes (sameShapes ▸ nested.nodes))
     (sameOutput : sameShapes ▸ nested.output = real.output)
     (directions : Fin n → E) (x : E) (inputs : E → TensorPack ℝ Γ)
     (values : TensorPack (Dual.Nested ℝ n) Γ) (data : Δ)
@@ -171,16 +171,17 @@ concerns only the nested execution that returned `result`.
 theorem tangent_vjpChecked_eq_fderiv
     {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : Nat}
     {Δ : Type} {Γ : List Shape} {shape : Shape}
-    (real : WithData ℝ Δ Γ shape)
-    (nested : WithData (Dual.Nested ℝ n) Δ Γ shape)
+    (real : TypedGraph ℝ Γ shape Δ)
+    (nested : TypedGraph (Dual.Nested ℝ n) Γ shape Δ)
     (sameShapes : nested.nodeShapes = real.nodeShapes)
-    (hgraph : Tape.GraphData.PreservesPullbackJet E n real.data (sameShapes ▸ nested.data))
+    (hgraph : Tape.GraphData.PreservesPullbackJet E n real.nodes (sameShapes ▸ nested.nodes))
     (sameOutput : sameShapes ▸ nested.output = real.output)
     (proofGraph : Tape.Graph (α := ℝ) Δ Γ real.nodeShapes)
-    (same : proofGraph.toData = real.data)
+    (same : proofGraph.toData = real.nodes)
     (directions : Fin n → E) (x : E) (inputs : E → TensorPack ℝ Γ)
     (values : TensorPack (Dual.Nested ℝ n) Γ) (data : Δ)
-    (correct : ∀ y, FDerivCorrectAt proofGraph.toData data (TensorPack.toVec (inputs y)))
+    (correct : ∀ y, Tape.GraphData.FDerivCorrectAt proofGraph.toData data
+        (TensorPack.toVec (inputs y)))
     (hinputs : TensorPack.JetRelated directions x inputs values)
     (seed : E → Tensor ℝ shape) (hseed : ContDiff ℝ n seed)
     (result : TensorPack (Dual.Nested ℝ n) Γ × Tensor (Dual.Nested ℝ n) shape)
@@ -212,17 +213,17 @@ The forward map must be `C^(n+1)` to interchange the reverse derivative with the
 -/
 theorem tangent_vjpChecked_iteratedFDeriv
     {n : Nat} {Δ : Type} {Γ : List Shape} {shape : Shape}
-    (real : WithData ℝ Δ Γ shape)
-    (nested : WithData (Dual.Nested ℝ n) Δ Γ shape)
+    (real : TypedGraph ℝ Γ shape Δ)
+    (nested : TypedGraph (Dual.Nested ℝ n) Γ shape Δ)
     (sameShapes : nested.nodeShapes = real.nodeShapes)
     (hgraph : Tape.GraphData.PreservesPullbackJet (CtxVec Γ) n
-      real.data (sameShapes ▸ nested.data))
+      real.nodes (sameShapes ▸ nested.nodes))
     (sameOutput : sameShapes ▸ nested.output = real.output)
     (proofGraph : Tape.Graph (α := ℝ) Δ Γ real.nodeShapes)
-    (same : proofGraph.toData = real.data)
+    (same : proofGraph.toData = real.nodes)
     (directions : Fin n → CtxVec Γ) (x : CtxVec Γ)
     (values : TensorPack (Dual.Nested ℝ n) Γ) (data : Δ)
-    (correct : ∀ y, FDerivCorrectAt proofGraph.toData data y)
+    (correct : ∀ y, Tape.GraphData.FDerivCorrectAt proofGraph.toData data y)
     (hinputs : TensorPack.JetRelated directions x TensorPack.ofVec values)
     (smooth : ContDiff ℝ (n + 1) (fun z => Tensor.toVec (real.forward (TensorPack.ofVec z) data)))
     (seed : Tensor ℝ shape)
@@ -255,4 +256,4 @@ theorem tangent_vjpChecked_iteratedFDeriv
     (fun y => (fderiv ℝ f y).adjoint (Tensor.toVec seed)) x directions) = _
   rw [iteratedFDeriv_adjoint_fderiv smooth]
 
-end TorchLean.TypedGraph.WithData
+end TorchLean.TypedGraph

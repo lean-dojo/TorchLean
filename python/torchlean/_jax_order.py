@@ -35,31 +35,31 @@ class OrderImport:
         docstring of ``lax.sort`` in JAX 0.11.1 states, and with ``is_stable`` entries whose keys
         compare equal keep their order. Its comparator (``_sort_lt_comparator`` and
         ``_operands_to_keys`` in ``jax/_src/lax/lax.py``) compares a floating key canonicalized,
-        ``-0`` as ``+0`` and every NaN as one NaN after ``+inf``
-        (``_canonicalize_float_for_sort``). That is the order of the IR's stable ``sort``, which
-        places a NaN after every other entry and neither of ``-0`` and ``+0``, or of two NaNs,
-        before the other (``Tensor.sort``). A complex key is two such keys, its real and then its
-        imaginary part, which is the order the docstring states for complex operands,
-        lexicographic over the parts with the real part primary. NumPy's order differs:
-        ``numpy.sort`` documents ``[R + Rj, R + nanj, nan + Rj, nan + nanj]``, every pair with a
-        NaN part after the pairs without one, so ``1 + 0i`` before ``0 + NaN i``, which this order
-        reverses. An integer or Boolean key is compared as it is.
+        ``-0`` as ``+0`` and every NaN as one NaN after ``+inf`` (``_canonicalize_float_for_sort``).
+        That is the order of the IR's stable ``sort``, which places a NaN after every other entry
+        and neither of ``-0`` and ``+0``, or of two NaNs, before the other (``Tensor.sort``). A
+        complex key is two such keys, its real and then its imaginary part, which is the order the
+        docstring states for complex operands, lexicographic over the parts with the real part
+        primary. NumPy's order differs: ``numpy.sort`` documents
+        ``[R + Rj, R + nanj, nan + Rj, nan + nanj]``, every pair with a NaN part after the pairs
+        without one, so ``1 + 0i`` before ``0 + NaN i``, which this order reverses. An integer or
+        Boolean key is compared by value.
 
-        One real operand is the IR's ``sort``. Otherwise a stable sort by each key in turn, from
-        the last to the first, each ordering the key as the passes before it left it, gives the
+        One real operand is the IR's ``sort``. Otherwise a stable sort by each key in turn, from the
+        last to the first, each ordering the key as the passes before it left it, gives the
         lexicographic order: two entries end in the order of the first key that tells them apart,
-        and in their input order where none does. ``Op.sort``'s second output, the
-        position each sorted entry came from, composes the passes into one permutation of each
-        fiber, at which every operand is read (``permuted``), a complex one part by part, its words
-        unchanged, so a payload of any type, such as the iota of ``jnp.argsort`` or of ``sort``'s
-        JVP, comes out as ``lax.sort`` gives it.
+        and in their input order where none does. ``Op.sort``'s second output, the position each
+        sorted entry came from, composes the passes into one permutation of each fiber, at which
+        every operand is read (``permuted``), a complex one part by part, its bits unchanged, so a
+        payload of any type, such as the iota of ``jnp.argsort`` or of ``sort``'s JVP, comes out as
+        ``lax.sort`` returns it.
 
         A float8 key is ordered in binary32, which holds each of its values and keeps their order,
         zero signs and NaNs, and the one operand's sorted values are converted back, exactly; with
-        more operands a float8 one is gathered word for word as any other. XLA's CPU code sorts
-        the NaN of a fnuz format first, and the five values 2^-15 to 2^-14 of each sign of
-        float8_e5m2fnuz as equal. An integer or Boolean key is sorted at its own words, by their
-        values, false below true (``Op.sort`` at ``Op.Element``). An unstable sort is refused:
+        more operands a float8 one is gathered bit for bit like any other. XLA's CPU code sorts the
+        NaN of a fnuz format first, and the five values 2^-15 to 2^-14 of each sign of
+        float8_e5m2fnuz as equal. An integer or Boolean key is sorted in its own type, by value,
+        false below true (``Op.sort`` at ``Op.Element``). An unstable sort is not supported:
         ``is_stable=False`` leaves the order of equal keys open."""
         from .jaxpr import Unsupported, _INT64
         if not params["is_stable"]:
@@ -112,23 +112,27 @@ class OrderImport:
         or UNSIGNED, the plain order, for integer and Boolean ones, as JAX 0.11.1 lowers them
         (``_compare_lower_hlo`` in jax/_src/lax/lax.py). JAX's sort and search comparators apply
         them to keys whose ``-0`` is made ``+0`` and whose NaNs are made one NaN
-        (``_sort_lt_comparator``), but the primitives take any word. StableHLO's spec ("compare")
-        says only that TOTALORDER "uses the combination of totalOrder and compareQuietEqual
-        operations from IEEE-754". The import takes the relation totalOrder of IEEE 754-2019
-        (section 5.10): ``le_to`` is totalOrder(x, y), ``lt_to`` is that without
-        totalOrder(y, x), and ``eq_to`` is both, the same word. totalOrder puts ``-0`` below
-        ``+0``, a NaN below every number if its sign is negative and above if positive, and among
-        NaNs of one sign a signaling NaN nearer the numbers than a quiet one. It leaves the rest
-        of the order among NaNs to the implementation. In a format of sign, exponent and
-        fraction fields (binary16 to binary64, bfloat16, float8_e5m2 and float8_e4m3fn) the
-        import takes the order of signed integers: the words read as integers of their width,
-        with the bits other than the sign flipped where the sign is set, which orders payloads by
-        their bits. XLA's CPU code agrees at every pair of words tested. A fnuz format has no
-        ``-0``, and its one NaN is the word that would be ``-0``, which IEEE 754 does not order.
-        That NaN is placed above every number, as the IR's ``sort`` places it and as JAX's
-        comparator states its order ("-infinity < ... < 0 < ... < infinity < NaN"); the numbers
-        are compared in binary32. XLA's CPU code places it below every number, as its ``sort``
-        puts it first."""
+        (``_sort_lt_comparator``), but the primitives accept any bit pattern.
+
+        StableHLO's spec ("compare") says only that TOTALORDER "uses the combination of totalOrder
+        and compareQuietEqual operations from IEEE-754". The import takes the relation totalOrder of
+        IEEE 754-2019 (section 5.10): ``le_to`` is totalOrder(x, y), ``lt_to`` is that without
+        totalOrder(y, x), and ``eq_to`` is both, that is, the same bit pattern. totalOrder puts
+        ``-0`` below ``+0``, a NaN below every number if its sign is negative and above if positive,
+        and among NaNs of one sign a signaling NaN nearer the numbers than a quiet one. It leaves
+        the rest of the order among NaNs to the implementation.
+
+        In a format of sign, exponent and fraction fields (binary16 to binary64, bfloat16,
+        float8_e5m2 and float8_e4m3fn) the import uses the order of signed integers: the bit
+        patterns read as integers of their width, with the bits other than the sign flipped where
+        the sign is set, which orders payloads by their bits. XLA's CPU code agrees at every pair of
+        bit patterns tested.
+
+        A fnuz format has no ``-0``, and its one NaN is the bit pattern that would be ``-0``, which
+        IEEE 754 does not order. That NaN is placed above every number, as the IR's ``sort`` places
+        it and as JAX's comparator states its order ("-infinity < ... < 0 < ... < infinity < NaN");
+        the numbers are compared in binary32. XLA's CPU code places it below every number, as its
+        ``sort`` puts it first."""
         from .jaxpr import Unsupported, _FLOATING, _is_integer
         dtype = self.nodes[parents[0]]["dtype"]
         kind = {"eq_to": "eq", "lt_to": "lt", "le_to": "le"}[name]
@@ -186,8 +190,8 @@ class OrderImport:
 
     def permuted(self, x: int, order: int, axis: int) -> int:
         """``x`` with each fiber along ``axis`` read at the int64 positions ``order``, of ``x``'s
-        shape: a registered gather of ``x``'s words, booked at ``x``'s floating format, float8
-        included."""
+        shape: a registered gather of ``x``'s bit representation, whose step runs at ``x``'s
+        floating format (float8 included), or at binary64 for an integer or Boolean ``x``."""
         from .jaxpr import Unsupported
         source, dtype = self.shape(x), self.nodes[x]["dtype"]
         element = _artifact._element(dtype, op_table(self.checker))
@@ -201,8 +205,8 @@ class OrderImport:
 
     def top_k(self, name: str, operand: int, params: dict[str, Any], shapes: list[list[int]],
               index: DType) -> list[int]:
-        """``lax.top_k`` and ``approx_top_k``: the IR's stable ``topk`` for the values and
-        ``Op.topk``'s second output for the indices, in the primitive's index dtype.
+        """``lax.top_k`` and ``approx_top_k``: one step of the IR's stable ``Op.topk``, whose
+        first output is the values and whose second the indices, in the primitive's index dtype.
 
         Equal entries keep their input order, which is the order ``lax.top_k`` documents for
         ``is_stable`` (``is_stable=False`` leaves it open). XLA's CPU code ranks in IEEE
@@ -275,17 +279,17 @@ class OrderImport:
             return [reversed_(self.slice(keys, starts, stop, steps)), indices]
         if k > 0:
             operand = self.decided(operand, axis, mixed_zeros=not approximate)
-        values = self.node("topk", [operand], shapes[0], dtype=scalar, dim=axis, k=k,
-                           largest=largest)
-        indices = self.registered("topk", [{"shape": source}, {"nat": axis}, {"nat": k},
-                                           {"bool": largest}], [operand], shapes[1], scalar,
-                                  output=1, dtype=index)
-        return [values, indices]
+        # One `Op.topk` step: the values are its result 0, and the indices its result 1 in the
+        # index dtype.
+        values = self.registered("topk", [{"shape": source}, {"nat": axis}, {"nat": k},
+                                          {"bool": largest}], [operand], shapes[0], scalar,
+                                 dtype=scalar)
+        return [values, self.node("result", [values], shapes[1], dtype=index, output=1)]
 
     def decided(self, x: int, axis: int, mixed_zeros: bool = True) -> int:
-        """``x``, or a read at index 1 of a one-entry tensor, whose range check fails at execution,
-        where a fiber along ``axis`` holds a NaN, or with ``mixed_zeros`` both a ``-0`` and a
-        ``+0``."""
+        """``x``, guarded so that execution fails where any fiber along ``axis`` holds a NaN, or,
+        with ``mixed_zeros``, both a ``-0`` and a ``+0``. The failure is a read at index 1 of a
+        one-entry tensor, whose range check fails (``refusing``)."""
         source, scalar = self.shape(x), self.nodes[x]["dtype"]
         dtype = jax.numpy.dtype(scalar)
         rest = [extent for a, extent in enumerate(source) if a != axis]

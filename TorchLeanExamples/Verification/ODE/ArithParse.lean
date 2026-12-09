@@ -12,8 +12,8 @@ public import TorchLeanExamples.Verification.ODE.TextCursor
 # Arithmetic expression parser
 
 ODE right-hand sides and PINN residuals are written in one small arithmetic language. This module
-parses it into any expression type: a `Grammar` gives the type's constructors, the atom each known
-identifier stands for and, when the language has them, division and named unary functions. The
+parses it into any expression type: a `Grammar` supplies the type's constructors, the value of
+each known identifier and, when the language has them, division and named unary functions. The
 parser is hand-written recursive descent, so the accepted syntax is all in this file.
 
 Grammar (informal):
@@ -28,22 +28,22 @@ Grammar (informal):
 number is a decimal literal read by `TextCursor.parseFloatBounds` as `Grammar.const lo hi`, with
 `lo` and `hi` its binary64 roundings toward $-\infty$ and $+\infty$. `x ^ n` expands into `n - 1`
 multiplications (`Grammar.pow`), so the expression grows with `n`, and `x ^ 0` is the literal `1`.
-`hasPowAbove` finds an exponent above a bound without parsing, so a caller can refuse such a text.
+`hasPowAbove` finds an exponent above a bound without parsing, so a caller can reject such a text.
 Powers bind more tightly than unary minus: `-u^2` is `-(u^2)`. Recursion is bounded by a fuel
 budget of 16 per byte of the source plus 48.
 
-The theorems about `Grammar.pow` give its expansion. In
+The theorems about `Grammar.pow` state its expansion. In
 `TorchLeanExamples.Verification.ODE.ArithParseLanguage` we prove four facts about `parse`: the fuel
-budget always suffices, the printed text of every well-formed `Ast` with a value parses back to that
-value, every value `parse` gives is the value of such a tree, and inserting whitespace at either end
-or between two characters that are not both letters, digits, `_` or `.` leaves the result unchanged.
+budget is never exhausted, round-trip correctness (the printed text of every well-formed
+`ArithParseLanguage.AST` with a value parses to that value), soundness (every successful result is
+the value of such a tree), and whitespace insensitivity (inserting whitespace at either end or
+between two characters that are not both letters, digits, `_` or `.` leaves the result unchanged).
 -/
 
 @[expose] public section
 
-namespace TorchLean.Examples.ArithParse
-
-open Examples (TextCursor)
+namespace TorchLeanExamples.Verification.ODE.ArithParse
+open TorchLean
 
 /-- The constructors and atoms of an expression type `E` that `parse` builds. -/
 structure Grammar (E : Type) where
@@ -93,7 +93,8 @@ variable {E : Type}
 
 mutual
   /-- `expr`: terms joined by `+` and `-`, with `fuel` bounding the recursion. -/
-  def exprFuel (g : Grammar E) (fuel : Nat) (st : TextCursor) : Except String (E × TextCursor) := do
+  def parseExpr (g : Grammar E) (fuel : Nat) (st : TextCursor) :
+      Except String (E × TextCursor) := do
     match fuel with
     | 0 => .error "parser: out of fuel"
     | Nat.succ fuel =>
@@ -172,7 +173,7 @@ mutual
       let st' := TextCursor.skipWs st
       match TextCursor.peek st' with
       | some '(' =>
-        let (e, st1) ← exprFuel g fuel (TextCursor.bump st')
+        let (e, st1) ← parseExpr g fuel (TextCursor.bump st')
         let st2 := TextCursor.skipWs st1
         match TextCursor.peek st2 with
         | some ')' => .ok (e, TextCursor.bump st2)
@@ -187,7 +188,7 @@ mutual
           let st1' := TextCursor.skipWs st1
           match g.call?, TextCursor.peek st1' with
           | some call, some '(' =>
-            let (arg, st2) ← exprFuel g fuel (TextCursor.bump st1')
+            let (arg, st2) ← parseExpr g fuel (TextCursor.bump st1')
             let st3 := TextCursor.skipWs st2
             match TextCursor.peek st3 with
             | some ')' =>
@@ -212,7 +213,7 @@ variable {E : Type}
 either end. Text left after the expression is an error. -/
 def parse (g : Grammar E) (source : String) : Except String E := do
   let st : TextCursor := { source := source }
-  let (e, st1) ← exprFuel g (16 * TextCursor.remainingFuel st + 32) st
+  let (e, st1) ← parseExpr g (16 * TextCursor.remainingFuel st + 32) st
   match TextCursor.peek (TextCursor.skipWs st1) with
   | none => .ok e
   | some c => .error s!"unexpected trailing input near '{c}'"
@@ -231,4 +232,4 @@ where
       n > maxPow || go rest
     | _ :: rest => go rest
 
-end TorchLean.Examples.ArithParse
+end TorchLeanExamples.Verification.ODE.ArithParse

@@ -38,7 +38,7 @@ following PyTorch's CPU kernels where the choice matters.
 So `clamp` gives `hi` when `lo > hi` with no NaN, and a NaN at a NaN bound. PyTorch's defaults for
 `nan_to_num` are `0` and the largest finite magnitudes of the format. `maximum`, `minimum`, `fmax`
 and `fmin` return the values of IEEE 754-2019 9.6's `maximum`, `minimum`, `maximumNumber` and
-`minimumNumber`: `+0` is above `-0`, and a NaN result is quiet (`TorchLean.Context.quietNaN`), the
+`minimumNumber`: `+0` is above `-0`, and a NaN result is quiet (`TorchLean.Algebraic.quietNaN`), the
 first operand's when both are NaNs. The scalar interface has no exception flags, so the invalid
 operation a signaling NaN signals, also where `maximumNumber` returns the other operand, is not
 represented. On equal zeros of opposite signs, PyTorch 2.13's CPU `maximum` and `minimum` return
@@ -53,10 +53,6 @@ ATen's `Lerp.h`. On our AVX-512 machine, PyTorch 2.8.0's binary32 `torch.maximum
 gives `-0` at each of 8 entries and
 `0` at the first 32 of 33. `torch.remainder` of `-4` by `2` is `-0`, and `torch.sign` maps a NaN
 and `-0` to `0`. Its `fmax` of `-0` and `0` is `-0` at 1, 16 and 33 entries, where ours is `0`.
-The capture tests `test_exact_roundings_match_eager_words` and
-`test_binary_functions_match_eager_words` in `scripts/checks/ir_capture_pytorch_operators.py`
-compare the roundings, `frac`, `copysign` and `fmod` with eager PyTorch, and `fmax` and `fmin`
-away from tied zeros. `test_remainder_is_python_modulus` compares `remainder` with Python's `%`.
 
 The integral roundings and remainders need a `Rounding` instance, `atan2`, `atan`, `asin` and
 `acos` an `InverseTrig` instance, which supplies each function, and `erf` an `Erf` instance. A
@@ -80,7 +76,11 @@ open FloatLib.Numerics (MathFunctions)
 
 namespace TorchLean.Context
 
-variable {α : Type} [Context α]
+open Algebraic
+
+section
+
+variable {α : Type} [Algebraic α]
 
 /-- Neither a NaN nor an infinity. -/
 def isFinite (x : α) : Bool := !isNaN x && !isInf x
@@ -112,7 +112,7 @@ theorem requireWithin_eq_ok_iff [DecidableLE α] [ToString α] {label : String} 
 
 /-- `1` above zero, `-1` below, and otherwise `x` itself without differentiation metadata: a zero
 keeps its sign and a NaN stays a NaN, as `jax.lax.sign` computes it. -/
-def sign (x : α) : α := if x > 0 then 1 else if 0 > x then -1 else stopGradient x
+def sign (x : α) : α := if x > 0 then 1 else if 0 > x then -1 else detach x
 
 /-- `1 / x`. -/
 def reciprocal (x : α) : α := 1 / x
@@ -136,27 +136,27 @@ def minimum (x y : α) : α :=
 
 /-- Whether `fmax x y` is `x` (its quiet form when both are NaNs): where `y` is a NaN, and where
 neither is a NaN and `x` is not below `y`, `+0` counting as above `-0`. -/
-def fmaxTakesFirst (x y : α) : Bool :=
-  if isNaN y then true else if isNaN x || gtBool y x then false else if gtBool x y then true
-  else !(gtBool 0 (copysign 1 x) && gtBool (copysign 1 y) 0)
+def isFmaxFirst (x y : α) : Bool :=
+  if isNaN y then true else if isNaN x || isGreater y x then false else if isGreater x y then true
+  else !(isGreater 0 (copysign 1 x) && isGreater (copysign 1 y) 0)
 
 /-- IEEE 754-2019 9.6 `maximumNumber`: the larger operand, `+0` above `-0` and `x` when neither is
 larger, the number against a NaN, or a quiet NaN, `x`'s, when both are NaNs. It returns the operand
-`fmaxTakesFirst` names, so that dual numbers carry that operand's tangent. -/
+`isFmaxFirst` names, so that dual numbers carry that operand's tangent. -/
 def fmax (x y : α) : α :=
-  if isNaN x && isNaN y then quietNaN x else if fmaxTakesFirst x y then x else y
+  if isNaN x && isNaN y then quietNaN x else if isFmaxFirst x y then x else y
 
 /-- Whether `fmin x y` is `x` (its quiet form when both are NaNs): where `y` is a NaN, and where
 neither is a NaN and `x` is not above `y`, `-0` counting as below `+0`. -/
-def fminTakesFirst (x y : α) : Bool :=
-  if isNaN y then true else if isNaN x || gtBool x y then false else if gtBool y x then true
-  else !(gtBool (copysign 1 x) 0 && gtBool 0 (copysign 1 y))
+def isFminFirst (x y : α) : Bool :=
+  if isNaN y then true else if isNaN x || isGreater x y then false else if isGreater y x then true
+  else !(isGreater (copysign 1 x) 0 && isGreater 0 (copysign 1 y))
 
 /-- IEEE 754-2019 9.6 `minimumNumber`: the smaller operand, `-0` below `+0` and `x` when neither is
 smaller, the number against a NaN, or a quiet NaN, `x`'s, when both are NaNs. It returns the operand
-`fminTakesFirst` names, so that dual numbers carry that operand's tangent. -/
+`isFminFirst` names, so that dual numbers carry that operand's tangent. -/
 def fmin (x y : α) : α :=
-  if isNaN x && isNaN y then quietNaN x else if fminTakesFirst x y then x else y
+  if isNaN x && isNaN y then quietNaN x else if isFminFirst x y then x else y
 
 /-- `x` limited to `[lo, hi]`: `minimum (maximum x lo) hi`. -/
 def clamp (x lo hi : α) : α := minimum (maximum x lo) hi
@@ -165,10 +165,16 @@ def clamp (x lo hi : α) : α := minimum (maximum x lo) hi
 def nanToNum (x nan posinf neginf : α) : α :=
   if isNaN x then nan else if isInf x then (if x > 0 then posinf else neginf) else x
 
+/-- `nanToNum` leaves a finite `x` unchanged. -/
+theorem nanToNum_of_isFinite {x : α} (hx : isFinite x = true) (nan posinf neginf : α) :
+    nanToNum x nan posinf neginf = x := by
+  simp only [isFinite, Bool.and_eq_true, Bool.not_eq_true'] at hx
+  simp [nanToNum, hx.1, hx.2]
+
 /-- ATen's linear interpolation: `a + w (b - a)` when `|w| < 1/2`, else `b - (b - a)(1 - w)`, with
 `b - a` rounded first, so finite endpoints whose difference overflows give an infinity or a NaN. -/
 def lerp (a b w : α) : α :=
-  if ((1 / 2 : Rat) : α) > MathFunctions.abs w then a + w * (b - a) else b - (b - a) * (1 - w)
+  if ((1 / 2 : Rat) : α) > Algebraic.abs w then a + w * (b - a) else b - (b - a) * (1 - w)
 
 /-- `x + value * a * b`, PyTorch's `addcmul`. -/
 def addcmul (x a b value : α) : α := x + value * a * b
@@ -178,18 +184,8 @@ def addcdiv (x a b value : α) : α := x + value * (a / b)
 
 /-- The tangent of `copysign x y` along `x`: zero at a zero `x`, else `dx` where `copysign 1 x`
 and `copysign 1 y` agree and `-dx` where they differ, also at an infinite or NaN `x`. -/
-def copysignTangent (x y dx : α) : α :=
+def copysignJVP (x y dx : α) : α :=
   if x == 0 then 0 else if copysign 1 x == copysign 1 y then dx else -dx
-
-/-- The exact GELU `x Φ(x)`, `x * ½ * (1 + erf (x * √½))` in PyTorch's order with `√½` the scalar's
-square root, for an error function with values in the monad `m`, `Id` for `Tensor.gelu`. At `±∞` it
-is the limit, `+∞` or `-0`, without reading `erf`, since at `-∞` that order would compute
-`-∞ · 0`, a NaN. -/
-def geluErf {m : Type → Type} [Monad m] (erf : α → m α) (x : α) : m α :=
-  if isInf x then pure (if x > 0 then x else -0) else do
-    let half : α := ((1 / 2 : Rat) : α)
-    let value ← erf (x * MathFunctions.sqrt half)
-    pure (x * half * (1 + value))
 
 /-- The truncation `n` of the exact quotient `x / y`, so that `fmod x y = x - n y`, computed as
 `round ((x - fmod x y) / y)` with the sign of `x / y`, and a NaN where `fmod x y` is one. In a
@@ -209,16 +205,30 @@ def remainderQuotient [Rounding α] (x y : α) : α :=
 
 /-- The negation of `x == y`. In IEEE formats it holds wherever an operand is a NaN and fails at
 `-0` against `+0`. -/
-def neBool (x y : α) : Bool := !(x == y)
+def isNotEqual (x y : α) : Bool := !(x == y)
 
 /-- `x < y` as a `Bool`. -/
-def ltBool (x y : α) : Bool := gtBool y x
+def isLess (x y : α) : Bool := isGreater y x
 
 /-- `x < y` or `x == y`, which is false at a NaN. -/
-def leBool (x y : α) : Bool := gtBool y x || x == y
+def isAtMost (x y : α) : Bool := isGreater y x || x == y
 
 /-- `x > y` or `x == y`, which is false at a NaN. -/
-def geBool (x y : α) : Bool := gtBool x y || x == y
+def isAtLeast (x y : α) : Bool := isGreater x y || x == y
+
+end
+
+variable {α : Type} [Context α]
+
+/-- The exact GELU `x Φ(x)`, `x * ½ * (1 + erf (x * √½))` in PyTorch's order with `√½` the scalar's
+square root, for an error function with values in the monad `m`, `Id` for `Tensor.gelu`. At `±∞` it
+is the limit, `+∞` or `-0`, without reading `erf`, since at `-∞` that order would compute
+`-∞ · 0`, a NaN. -/
+def geluErf {m : Type → Type} [Monad m] (erf : α → m α) (x : α) : m α :=
+  if isInf x then pure (if x > 0 then x else -0) else do
+    let half : α := ((1 / 2 : Rat) : α)
+    let value ← erf (x * MathFunctions.sqrt half)
+    pure (x * half * (1 + value))
 
 end TorchLean.Context
 
@@ -226,8 +236,9 @@ namespace TorchLean
 
 /-- On a linear order whose `Context` comparison is the order's `<`, with `isNaN` always `false`
 and `extremaTie x y r = r`, `maximum` is the order's `max`. -/
-theorem Context.maximum_eq_max {α : Type} [LinearOrder α] {C : Context α}
-    (hnan : ∀ x : α, isNaN x = false) (htie : ∀ x y r : α, extremaTie x y r = r)
+theorem Context.maximum_eq_max {α : Type} [LinearOrder α] {C : Algebraic α}
+    (hnan : ∀ x : α, Algebraic.isNaN x = false)
+    (htie : ∀ x y r : α, Algebraic.extremaTie x y r = r)
     (hlt : ∀ x y : α, @LT.lt α C.toLT x y ↔ @LT.lt α Preorder.toLT x y) (x y : α) :
     maximum x y = @Max.max α LinearOrder.toMax x y := by
   unfold maximum
@@ -242,8 +253,9 @@ theorem Context.maximum_eq_max {α : Type} [LinearOrder α] {C : Context α}
 
 /-- On a linear order whose `Context` comparison is the order's `<`, with `isNaN` always `false`
 and `extremaTie x y r = r`, `minimum` is the order's `min`. -/
-theorem Context.minimum_eq_min {α : Type} [LinearOrder α] {C : Context α}
-    (hnan : ∀ x : α, isNaN x = false) (htie : ∀ x y r : α, extremaTie x y r = r)
+theorem Context.minimum_eq_min {α : Type} [LinearOrder α] {C : Algebraic α}
+    (hnan : ∀ x : α, Algebraic.isNaN x = false)
+    (htie : ∀ x y r : α, Algebraic.extremaTie x y r = r)
     (hlt : ∀ x y : α, @LT.lt α C.toLT x y ↔ @LT.lt α Preorder.toLT x y) (x y : α) :
     minimum x y = @Min.min α LinearOrder.toMin x y := by
   unfold minimum
@@ -255,6 +267,71 @@ theorem Context.minimum_eq_min {α : Type} [LinearOrder α] {C : Context α}
     obtain rfl : x = y :=
       le_antisymm (not_lt.mp (mt (hlt y x).mpr h₁)) (not_lt.mp (mt (hlt x y).mpr h₂))
     exact (min_self x).symm
+
+/-- On a linear order whose `Context` comparison is the order's `<`, with `isNaN` always `false`,
+`fmax` is the order's `max`: the signs that `isFmaxFirst` reads decide only between equal
+operands. -/
+theorem Context.fmax_eq_max {α : Type} [LinearOrder α] {C : Algebraic α}
+    (hnan : ∀ x : α, Algebraic.isNaN x = false)
+    (hlt : ∀ x y : α, @LT.lt α C.toLT x y ↔ @LT.lt α Preorder.toLT x y) (x y : α) :
+    fmax x y = @Max.max α LinearOrder.toMax x y := by
+  rcases lt_trichotomy x y with h | rfl | h
+  · simp [fmax, isFmaxFirst, isGreater, hnan, (hlt x y).mpr h, max_eq_right h.le]
+  · simp [fmax, hnan]
+  · simp [fmax, isFmaxFirst, isGreater, hnan, (hlt y x).mpr h,
+      mt (hlt x y).mp (not_lt.mpr h.le), max_eq_left h.le]
+
+/-- On a linear order whose `Context` comparison is the order's `<`, with `isNaN` always `false`,
+`fmin` is the order's `min`: the signs that `isFminFirst` reads decide only between equal
+operands. -/
+theorem Context.fmin_eq_min {α : Type} [LinearOrder α] {C : Algebraic α}
+    (hnan : ∀ x : α, Algebraic.isNaN x = false)
+    (hlt : ∀ x y : α, @LT.lt α C.toLT x y ↔ @LT.lt α Preorder.toLT x y) (x y : α) :
+    fmin x y = @Min.min α LinearOrder.toMin x y := by
+  rcases lt_trichotomy x y with h | rfl | h
+  · simp [fmin, isFminFirst, isGreater, hnan, (hlt x y).mpr h,
+      mt (hlt y x).mp (not_lt.mpr h.le), min_eq_left h.le]
+  · simp [fmin, hnan]
+  · simp [fmin, isFminFirst, isGreater, hnan, (hlt y x).mpr h, min_eq_right h.le]
+
+/-- At a lawful `Algebraic` dictionary, `isAtMost x y` holds exactly when `x ≤ y` in the field
+order. -/
+theorem Context.isAtMost_iff {α : Type} [Field α] [LinearOrder α] [IsStrictOrderedRing α]
+    {C : Algebraic α} [@LawfulContext α C _ _ _] {x y : α} :
+    isAtMost x y = true ↔ @LE.le α Preorder.toLE x y := by
+  simp only [isAtMost, isGreater, Bool.or_eq_true, decide_eq_true_eq, gt_iff_lt,
+      LawfulContext.lt_iff,
+    LawfulContext.beq_iff, ← le_iff_lt_or_eq]
+
+/-- The scalar formula of GELU under the approximation `approximate`, the `approximate` argument of
+`torch.nn.functional.gelu`: its value at an input, and its pullback, which sends an input `x` and
+a cotangent `g` to the cotangent of `x`. The exact formula (`GELUApproximation.Formula.exact`) needs
+the scalar's `Erf`, and the tanh formula (`GELUApproximation.Formula.tanh`) only its `Context`.
+`Tensor.gelu`, `Tensor.geluBackward`, the rule of `Op.gelu` and `Activation.Kind.apply` all read
+GELU from here. -/
+class GELUApproximation.Formula (α : Type) (approximate : GELUApproximation) where
+  /-- GELU at an input. -/
+  value : α → α
+  /-- The cotangent of the input `x` from the cotangent `g` of `value x`. -/
+  pullback : α → α → α
+
+/-- The exact GELU, `Context.geluErf` with the scalar's error function, and its pullback
+`g * (cdf + x * pdf)`, where `cdf = ½ (1 + erf (x * √½))`, `pdf = β * exp ((x * x) * -½)` and
+`β = 2 / √π * √½ * ½`: the expression of PyTorch's decomposition (`torch._decomp`), with `β` and
+`√½` evaluated by the scalar instead of taken as precomputed constants, so it is not PyTorch's
+floating-point schedule (nor its fused CPU kernel). At `±∞` the slope is its limit, `1` or `-0`,
+where `x * pdf` is `±∞ · 0`. -/
+instance GELUApproximation.Formula.exact {α : Type} [Context α] [Erf α] :
+    GELUApproximation.Formula α .none where
+  value := Context.geluErf (m := Id) Erf.erf
+  pullback :=
+    let half : α := ((1 / 2 : Rat) : α)
+    let beta : α :=
+      (1 + 1) / MathFunctions.sqrt (MathFunctions.pi : α) * MathFunctions.sqrt half * half
+    fun x g =>
+      let cdf := half * (1 + Erf.erf (x * MathFunctions.sqrt half))
+      let pdf := beta * MathFunctions.exp ((x * x) * -half)
+      g * (if Algebraic.isInf x then (if x > 0 then 1 else -0) else cdf + x * pdf)
 
 namespace Tensor
 
@@ -320,27 +397,27 @@ def reciprocal (x : Tensor α s) : Tensor α s := map Context.reciprocal x
   Tensor.map_apply _ x i
 
 /-- The item of the reciprocal of a scalar tensor is `1 /` its item. -/
-@[simp] theorem toScalar_reciprocal (x : Tensor α .scalar) :
+@[simp] theorem item_reciprocal (x : Tensor α .scalar) :
     (reciprocal x).item = 1 / x.item := by
   simp [reciprocal, Context.reciprocal, Tensor.item]
 
 /-- What `sqrt` computes at each entry. -/
 inductive SqrtPolicy
   /-- `MathFunctions.sqrt x` (`torch.sqrt`): a NaN below zero in IEEE formats. -/
-  | raw
+  | unclamped
   /-- `MathFunctions.sqrt (Max.max x 0)`, with the scalar's `Max` deciding zeros and NaNs: zero at
   a negative number. -/
   | clampNegative
   deriving DecidableEq, Repr, Inhabited
 
 /-- The square root at every coordinate, by `policy`. -/
-def sqrt (x : Tensor α s) (policy : SqrtPolicy := .raw) : Tensor α s :=
+def sqrt (x : Tensor α s) (policy : SqrtPolicy := .unclamped) : Tensor α s :=
   match policy with
-  | .raw => map MathFunctions.sqrt x
+  | .unclamped => map MathFunctions.sqrt x
   | .clampNegative => map (fun x => MathFunctions.sqrt (Max.max x 0)) x
 
-/-- `sqrt` at `.raw` maps the scalar root. -/
-theorem sqrt_raw (x : Tensor α s) : sqrt x = map MathFunctions.sqrt x := rfl
+/-- `sqrt` at `.unclamped` maps the scalar root. -/
+theorem sqrt_unclamped (x : Tensor α s) : sqrt x = map MathFunctions.sqrt x := rfl
 
 /-- `sqrt` at `.clampNegative` maps the root of `max x 0`. -/
 theorem sqrt_clampNegative (x : Tensor α s) :
@@ -364,12 +441,39 @@ def rsqrt (x : Tensor α s) : Tensor α s := map Context.rsqrt x
 @[simp] theorem rsqrt_apply (x : Tensor α s) (i : s.Coord) : rsqrt x i = Context.rsqrt (x i) :=
   Tensor.map_apply _ x i
 
-/-- `rsqrt` with pullback `-(1/2) g y³` at the result `y`, with `y³` rounded before the seed scales
-it, so the pullback is infinite or a NaN where `y³` overflows and loses bits or is a zero where `y³`
-underflows. -/
+/-- `rsqrt` with pullback `-(1/2) g y / x` at the result `y`, which is `-(1/2) g y³` over ℝ, as
+`-(Algebraic.mulDiv g (y / 2) x)`. The halving is checked (`Numeric.QuotientArithmetic`). Where
+`y / 2` is subnormal or not finite, or rounds a nonzero `y` to zero, the exact `-(1/2) g y / x` at
+the rounded `y` is rounded once instead. In the format with exponent width 2 and fraction width 1,
+`x = 2` gives `y = 1/2`, whose half rounds to zero, and at `g = 3` the pullback is `-1/2`, the
+rounding of `-3/8`. A half below the least normal magnitude that rounds up to it raises no flag:
+at exponent width 3 and fraction width 1, `x = 8` gives `y = 3/8`, whose half `3/16` rounds to
+`1/4`, and at `g = 6` the pullback is `-1/4`, where `-9/64` rounds to `-1/8`. Elsewhere the halving
+is exact, so the pullback is within a few roundings of `-(1/2) g x^(-3/2)` where `g`, `x` and that
+value are normal and in range. A finite `x` gives `y` at least `1 / √M` for the largest finite value
+`M`, which in binary64, binary32, binary16, bfloat16, e4m3 and e5m2 is above twice the least normal
+magnitude, so those formats halve a finite `y` exactly. PyTorch's `-(1/2) g y³` rounds `y³` first,
+which in binary64 overflows for `x` below about `2^-682` and is subnormal for `x` above about
+`2^681`: at `x = 2^-1000` and `g = 2^-1000` it gives `-∞` for `-2^499`. -/
 def rsqrtBackward (x g : Tensor α s) : Tensor α s :=
   zipWith (fun x g =>
-    let y := Context.rsqrt x; -((1 / 2 : Rat) : α) * g * (y * y * y)) x g
+    let ops : Numeric.QuotientArithmetic α := inferInstance
+    let y := Context.rsqrt x
+    let (half, flags) := ops.mulWithFlags ((1 / 2 : Rat) : α) y
+    let ordinary := -Algebraic.mulDiv g half x
+    if flags == 0 then ordinary
+    else ops.recover flags ![g, y, x] (fun v => Numeric.Exact.ofRat (-1 / 2) * v 0 * v 1 / v 2)
+      ordinary) x g
+
+/-- `square`'s pullback and tangent `2 x g` as `Algebraic.mulDiv x g (1 / 2)`, which doubles the
+smaller of `|x|` and `|g|` and multiplies by the other. In an IEEE format the doubling is exact
+where it is normal and the product is rounded once. Where either is subnormal or not finite, or
+rounds a nonzero value to zero, `Numeric.mulDiv` rounds the exact `2 x g` once, so at finite `x`
+and `g` the result is `2 x g` rounded once, an infinity where that overflows. `(2 x) g` is
+`∞ · 0`, a NaN, at `|x|` above half the largest finite value and `g = 0`, and `x g + x g` rounds
+each product: in binary64 at `x = 1/2` and `g = 2^-1074` it gives `0` for `2^-1074`. -/
+def squareBackward (x g : Tensor α s) : Tensor α s :=
+  zipWith (fun x g => Algebraic.mulDiv x g ((1 / 2 : Rat) : α)) x g
 
 omit [Context α] in
 /-- The largest integer not above each entry (`torch.floor`). -/
@@ -417,7 +521,7 @@ of `a / b` over the reals (`TorchLean.divFloorSchedule_real`). In a binary forma
 `a` over an infinite `b` of the other sign gives `-1`, as Python's `//` does, and an infinite
 dividend over a finite divisor gives the infinite quotient. -/
 def floorDivide [Rounding α] (a b : Tensor α s) : Tensor α s :=
-  zipWith (divFloorSchedule Rounding.fmod Rounding.floor (Context.copysign 0)
+  zipWith (divFloorSchedule Rounding.fmod Rounding.floor (Algebraic.copysign 0)
     ((1 / 2 : Rat) : α)) a b
 
 /-- `x - trunc x` at every coordinate (`torch.frac`). -/
@@ -529,17 +633,17 @@ def atanhBackward (x g : Tensor α s) : Tensor α s :=
   zipWith Numeric.atanhBackward x g
 
 /-- Whether each entry is a NaN (`torch.isnan`). -/
-def isNaN (x : Tensor α s) : Tensor Bool s := map Context.isNaN x
+def isNaN (x : Tensor α s) : Tensor Bool s := map Algebraic.isNaN x
 
-/-- Entry `i` of `isNaN x` is `Context.isNaN (x i)`. -/
-@[simp] theorem isNaN_apply (x : Tensor α s) (i : s.Coord) : isNaN x i = Context.isNaN (x i) :=
+/-- Entry `i` of `isNaN x` is `Algebraic.isNaN (x i)`. -/
+@[simp] theorem isNaN_apply (x : Tensor α s) (i : s.Coord) : isNaN x i = Algebraic.isNaN (x i) :=
   Tensor.map_apply _ x i
 
 /-- Whether each entry is an infinity (`torch.isinf`). -/
-def isInf (x : Tensor α s) : Tensor Bool s := map Context.isInf x
+def isInf (x : Tensor α s) : Tensor Bool s := map Algebraic.isInf x
 
-/-- Entry `i` of `isInf x` is `Context.isInf (x i)`. -/
-@[simp] theorem isInf_apply (x : Tensor α s) (i : s.Coord) : isInf x i = Context.isInf (x i) :=
+/-- Entry `i` of `isInf x` is `Algebraic.isInf (x i)`. -/
+@[simp] theorem isInf_apply (x : Tensor α s) (i : s.Coord) : isInf x i = Algebraic.isInf (x i) :=
   Tensor.map_apply _ x i
 
 /-- Whether each entry is neither a NaN nor an infinity (`torch.isfinite`). -/
@@ -584,11 +688,11 @@ def fmax (x y : Tensor α s) : Tensor α s := zipWith Context.fmax x y
   zipWith_apply _ x y i
 
 /-- The NaN-ignoring maximum, whose gradient goes to the operand `fmax` returns: to `a` where
-`Context.fmaxTakesFirst a b`, else to `b`. PyTorch's goes to `a` where `a ≥ b` or `b` is a NaN,
+`Context.isFmaxFirst a b`, else to `b`. PyTorch's goes to `a` where `a ≥ b` or `b` is a NaN,
 which differs only at `(a, b) = (-0, +0)`. -/
 def fmaxBackward (a b g : Tensor α s) : Tensor α s × Tensor α s :=
-  (zipWith3 (fun a b g => if Context.fmaxTakesFirst a b then g else 0) a b g,
-    zipWith3 (fun a b g => if Context.fmaxTakesFirst a b then 0 else g) a b g)
+  (zipWith3 (fun a b g => if Context.isFmaxFirst a b then g else 0) a b g,
+    zipWith3 (fun a b g => if Context.isFmaxFirst a b then 0 else g) a b g)
 
 /-- The smaller entry at every coordinate, ignoring a NaN against a number and with `-0` below
 `+0` (`torch.fmin`, IEEE 754-2019 `minimumNumber`). -/
@@ -600,11 +704,11 @@ def fmin (x y : Tensor α s) : Tensor α s := zipWith Context.fmin x y
   zipWith_apply _ x y i
 
 /-- The NaN-ignoring minimum, whose gradient goes to the operand `fmin` returns: to `a` where
-`Context.fminTakesFirst a b`, else to `b`. PyTorch's goes to `a` where `a ≤ b` or `b` is a NaN,
+`Context.isFminFirst a b`, else to `b`. PyTorch's goes to `a` where `a ≤ b` or `b` is a NaN,
 which differs only at `(a, b) = (+0, -0)`. -/
 def fminBackward (a b g : Tensor α s) : Tensor α s × Tensor α s :=
-  (zipWith3 (fun a b g => if Context.fminTakesFirst a b then g else 0) a b g,
-    zipWith3 (fun a b g => if Context.fminTakesFirst a b then 0 else g) a b g)
+  (zipWith3 (fun a b g => if Context.isFminFirst a b then g else 0) a b g,
+    zipWith3 (fun a b g => if Context.isFminFirst a b then 0 else g) a b g)
 
 omit [Context α] in
 /-- C's `fmod` at every coordinate, with the sign of `x` (`torch.fmod`). -/
@@ -640,17 +744,17 @@ def remainderBackward [Rounding α] (a b g : Tensor α s) : Tensor α s × Tenso
   (g, zipWith3 (fun a b g => -(g * Context.remainderQuotient a b)) a b g)
 
 /-- The magnitude of `x` with the sign of `y` at every coordinate (`torch.copysign`). -/
-def copysign (x y : Tensor α s) : Tensor α s := zipWith Context.copysign x y
+def copysign (x y : Tensor α s) : Tensor α s := zipWith Algebraic.copysign x y
 
-/-- Entry `i` of `copysign x y` is `Context.copysign (x i) (y i)`. -/
+/-- Entry `i` of `copysign x y` is `Algebraic.copysign (x i) (y i)`. -/
 @[simp] theorem copysign_apply (x y : Tensor α s) (i : s.Coord) :
-    copysign x y i = Context.copysign (x i) (y i) :=
+    copysign x y i = Algebraic.copysign (x i) (y i) :=
   zipWith_apply _ x y i
 
-/-- `copysign`, whose pullback to `a` is `Context.copysignTangent a b g` (`±g`, zero at `a = 0`).
+/-- `copysign`, whose pullback to `a` is `Context.copysignJVP a b g` (`±g`, zero at `a = 0`).
 The pullback to `b` is zero, as in PyTorch. -/
 def copysignBackward (a b g : Tensor α s) : Tensor α s × Tensor α s :=
-  (zipWith3 Context.copysignTangent a b g, map (fun _ => (0 : α)) g)
+  (zipWith3 Context.copysignJVP a b g, map (fun _ => (0 : α)) g)
 
 /-- `√(x² + y²)` at every coordinate (`torch.hypot`). -/
 def hypot (x y : Tensor α s) : Tensor α s := zipWith Context.hypot x y
@@ -675,45 +779,45 @@ def eq (x y : Tensor α s) : Tensor Bool s := zipWith (· == ·) x y
     eq x y i = (x i == y i) :=
   zipWith_apply _ x y i
 
-/-- Whether the entries compare unequal, `Context.neBool` at every coordinate (`torch.ne`). In IEEE
-formats it holds where an entry is a NaN and fails at `-0` against `+0`. -/
-def ne (x y : Tensor α s) : Tensor Bool s := zipWith Context.neBool x y
+/-- Whether the entries compare unequal, `Context.isNotEqual` at every coordinate (`torch.ne`). In
+IEEE formats it holds where an entry is a NaN and fails at `-0` against `+0`. -/
+def ne (x y : Tensor α s) : Tensor Bool s := zipWith Context.isNotEqual x y
 
-/-- Entry `i` of `ne x y` is `Context.neBool (x i) (y i)`. -/
+/-- Entry `i` of `ne x y` is `Context.isNotEqual (x i) (y i)`. -/
 @[simp] theorem ne_apply (x y : Tensor α s) (i : s.Coord) :
-    ne x y i = Context.neBool (x i) (y i) :=
+    ne x y i = Context.isNotEqual (x i) (y i) :=
   zipWith_apply _ x y i
 
 /-- Whether `x < y` at every coordinate (`torch.lt`). -/
-def lt (x y : Tensor α s) : Tensor Bool s := zipWith Context.ltBool x y
+def lt (x y : Tensor α s) : Tensor Bool s := zipWith Context.isLess x y
 
-/-- Entry `i` of `lt x y` is `Context.ltBool (x i) (y i)`. -/
+/-- Entry `i` of `lt x y` is `Context.isLess (x i) (y i)`. -/
 @[simp] theorem lt_apply (x y : Tensor α s) (i : s.Coord) :
-    lt x y i = Context.ltBool (x i) (y i) :=
+    lt x y i = Context.isLess (x i) (y i) :=
   zipWith_apply _ x y i
 
 /-- Whether `x ≤ y` at every coordinate (`torch.le`). -/
-def le (x y : Tensor α s) : Tensor Bool s := zipWith Context.leBool x y
+def le (x y : Tensor α s) : Tensor Bool s := zipWith Context.isAtMost x y
 
-/-- Entry `i` of `le x y` is `Context.leBool (x i) (y i)`. -/
+/-- Entry `i` of `le x y` is `Context.isAtMost (x i) (y i)`. -/
 @[simp] theorem le_apply (x y : Tensor α s) (i : s.Coord) :
-    le x y i = Context.leBool (x i) (y i) :=
+    le x y i = Context.isAtMost (x i) (y i) :=
   zipWith_apply _ x y i
 
 /-- Whether `x > y` at every coordinate (`torch.gt`). -/
-def gt (x y : Tensor α s) : Tensor Bool s := zipWith Context.gtBool x y
+def gt (x y : Tensor α s) : Tensor Bool s := zipWith Context.isGreater x y
 
-/-- Entry `i` of `gt x y` is `Context.gtBool (x i) (y i)`. -/
+/-- Entry `i` of `gt x y` is `Context.isGreater (x i) (y i)`. -/
 @[simp] theorem gt_apply (x y : Tensor α s) (i : s.Coord) :
-    gt x y i = Context.gtBool (x i) (y i) :=
+    gt x y i = Context.isGreater (x i) (y i) :=
   zipWith_apply _ x y i
 
 /-- Whether `x ≥ y` at every coordinate (`torch.ge`). -/
-def ge (x y : Tensor α s) : Tensor Bool s := zipWith Context.geBool x y
+def ge (x y : Tensor α s) : Tensor Bool s := zipWith Context.isAtLeast x y
 
-/-- Entry `i` of `ge x y` is `Context.geBool (x i) (y i)`. -/
+/-- Entry `i` of `ge x y` is `Context.isAtLeast (x i) (y i)`. -/
 @[simp] theorem ge_apply (x y : Tensor α s) (i : s.Coord) :
-    ge x y i = Context.geBool (x i) (y i) :=
+    ge x y i = Context.isAtLeast (x i) (y i) :=
   zipWith_apply _ x y i
 
 /-- What `clamp` computes. -/
@@ -722,10 +826,14 @@ inductive ClampPolicy
   the formula `torch.clamp` documents. In IEEE formats it gives `+0` at `x = -0` against a lower
   bound `+0`, where eager PyTorch keeps `-0` for a scalar bound. -/
   | propagate
-  /-- The value of `Context.clamp`, with scalar tangents cleared (`Context.stopGradient`) wherever
+  /-- The value of `Context.clamp`, with scalar tangents cleared (`Context.detach`) wherever
   `lo < x < hi` fails, endpoints and NaNs included. Dual-number execution then has the zero
   coefficient that `clampDerivative` gives there: the tangent is cleared, where `0 * t` would be a
-  NaN for a nonfinite tangent `t`. -/
+  NaN for a nonfinite tangent `t`. No tangent of a bound passes, so the bounds are constants of the
+  derivative, as a guard such as the `epsilon` of `RL.PolicyGradient.guardedProbabilities` is:
+  where `epsilon` carries a tangent and wins, the entry's tangent is zero. `clampSelect … .interior`
+  passes the tangent of the bound it selects there, and with bounds that carry none, such as the
+  `[-1, 1]` of `Diffusion.ImageDDIM.stepFromEps`, it carries the same tangents as this policy. -/
   | interior
   deriving DecidableEq, Repr, Inhabited
 
@@ -736,7 +844,7 @@ def clamp (x lo hi : Tensor α s) (policy : ClampPolicy := .propagate) : Tensor 
   | .propagate => zipWith3 Context.clamp x lo hi
   | .interior => zipWith3 (fun v lo hi =>
       let clipped := Context.clamp v lo hi
-      if v > lo ∧ hi > v then clipped else Context.stopGradient clipped) x lo hi
+      if v > lo ∧ hi > v then clipped else Context.detach clipped) x lo hi
 
 /-- `clamp` at `.propagate` is `zipWith3 Context.clamp`. -/
 theorem clamp_propagate (x lo hi : Tensor α s) : clamp x lo hi = zipWith3 Context.clamp x lo hi :=
@@ -747,7 +855,7 @@ theorem clamp_propagate (x lo hi : Tensor α s) : clamp x lo hi = zipWith3 Conte
 theorem clamp_interior (x lo hi : Tensor α s) :
     clamp x lo hi .interior = zipWith3 (fun v lo hi =>
       let clipped := Context.clamp v lo hi
-      if v > lo ∧ hi > v then clipped else Context.stopGradient clipped) x lo hi := rfl
+      if v > lo ∧ hi > v then clipped else Context.detach clipped) x lo hi := rfl
 
 /-- Entry `i` of `clamp x lo hi` is `Context.clamp (x i) (lo i) (hi i)`. -/
 @[simp] theorem clamp_apply (x lo hi : Tensor α s) (i : s.Coord) :
@@ -755,23 +863,215 @@ theorem clamp_interior (x lo hi : Tensor α s) :
   zipWith3_apply _ x lo hi i
 
 /-- Entry `i` of `clamp x lo hi .interior` is the clamped value strictly between `lo i` and
-`hi i`, and its `Context.stopGradient` elsewhere. -/
+`hi i`, and its `Context.detach` elsewhere. -/
 @[simp] theorem clamp_interior_apply (x lo hi : Tensor α s) (i : s.Coord) :
     clamp x lo hi .interior i =
       let clipped := Context.clamp (x i) (lo i) (hi i)
-      if x i > lo i ∧ hi i > x i then clipped else Context.stopGradient clipped :=
+      if x i > lo i ∧ hi i > x i then clipped else Context.detach clipped :=
   zipWith3_apply _ x lo hi i
 
-/-- The derivative mask of `clamp x lo hi .interior`: one strictly inside `(lo, hi)`, zero
-elsewhere. -/
-def clampDerivative (x lo hi : Tensor α s) : Tensor α s :=
-  zipWith3 (fun v lo hi => if v > lo ∧ v < hi then 1 else 0) x lo hi
+/-- Where the pullback of a clamp sends the seed at a tie of the input with a bound. Tensor bounds
+receive the rest of the seed (`clampLowerDerivative`, `clampUpperDerivative`), so that over `ℝ`
+the input and the bounds receive weights that sum to one
+(`Tensor.clampDerivative_add_lower_add_upper_real`). The masks read only comparisons, which away
+from a NaN order binary values as their extended real values do, so the same case split gives one
+there; no theorem states that case. -/
+inductive ClampTies
+  /-- Strictly between the bounds only, as the pullback of `torch.nn.functional.hardtanh`
+  (`hardtanh_backward`) and the tangent of JAX's `lax.clamp`: at a bound the input receives
+  nothing, and a tensor bound it ties receives the seed. -/
+  | interior
+  /-- On the closed interval, as the pullback of `torch.clamp` (`clamp_backward`, which takes the
+  subgradient `1` at a bound): at a bound the input receives the seed. -/
+  | closed
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The tie rule of the other operand of an extremum: `.closed` for `.interior` and `.interior` for
+`.closed`. The bound of a one-bound clamp whose input has the tie rule `ties` has the mask of
+`ties.swap`, so that at a tie exactly one of the two receives the seed. -/
+abbrev ClampTies.swap : ClampTies → ClampTies
+  | .interior => .closed
+  | .closed => .interior
+
+/-- The derivative mask of `clamp x lo hi` in `x` by `ties`: one strictly inside `(lo, hi)` at
+`.interior` and on `[lo, hi]` (`Context.isAtLeast`, `Context.isAtMost`) at `.closed`, zero
+elsewhere, at a NaN too. -/
+def clampDerivative (x lo hi : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
+  match ties with
+  | .interior => zipWith3 (fun v lo hi => if v > lo ∧ v < hi then 1 else 0) x lo hi
+  | .closed => zipWith3 (fun v lo hi =>
+      if (Context.isAtLeast v lo && Context.isAtMost v hi) = true then 1 else 0) x lo hi
+
+/-- `clampDerivative` at `.interior` is one strictly inside `(lo, hi)`. -/
+theorem clampDerivative_interior (x lo hi : Tensor α s) :
+    clampDerivative x lo hi = zipWith3 (fun v lo hi => if v > lo ∧ v < hi then 1 else 0) x lo hi :=
+  rfl
+
+/-- `clampDerivative` at `.closed` is one on `[lo, hi]`. -/
+theorem clampDerivative_closed (x lo hi : Tensor α s) :
+    clampDerivative x lo hi .closed = zipWith3 (fun v lo hi =>
+      if (Context.isAtLeast v lo && Context.isAtMost v hi) = true then 1 else 0) x lo hi :=
+  rfl
 
 /-- Entry `i` of `clampDerivative x lo hi` is one when `x i` lies strictly between `lo i` and
 `hi i`, and zero elsewhere. -/
 @[simp] theorem clampDerivative_apply (x lo hi : Tensor α s) (i : s.Coord) :
-    clampDerivative x lo hi i = if x i > lo i ∧ x i < hi i then 1 else 0 :=
+    clampDerivative x lo hi .interior i = if x i > lo i ∧ x i < hi i then 1 else 0 :=
   zipWith3_apply _ x lo hi i
+
+/-- Entry `i` of `clampDerivative x lo hi .closed` is one when `x i` lies in `[lo i, hi i]`, and
+zero elsewhere. -/
+@[simp] theorem clampDerivative_closed_apply (x lo hi : Tensor α s) (i : s.Coord) :
+    clampDerivative x lo hi .closed i =
+      if (Context.isAtLeast (x i) (lo i) && Context.isAtMost (x i) (hi i)) = true then 1 else 0 :=
+  zipWith3_apply _ x lo hi i
+
+/-- The derivative mask of `maximum x lo`, a clamp from below, in `x` by `ties`: one where
+`x > lo` at `.interior` and where `x ≥ lo` (`Context.isAtLeast`) at `.closed`, zero elsewhere.
+`clampAboveDerivative x lo ties.swap` is the mask of the bound: over `ℝ` the two sum to one
+(`Tensor.clampBelowDerivative_add_real`), and away from a NaN as `ClampTies` says. -/
+def clampBelowDerivative (x lo : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
+  match ties with
+  | .interior => zipWith (fun v lo => if v > lo then 1 else 0) x lo
+  | .closed => zipWith (fun v lo => if Context.isAtLeast v lo = true then 1 else 0) x lo
+
+/-- `clampBelowDerivative` at `.interior` is one where `x > lo`. -/
+theorem clampBelowDerivative_interior (x lo : Tensor α s) :
+    clampBelowDerivative x lo = zipWith (fun v lo => if v > lo then 1 else 0) x lo := rfl
+
+/-- `clampBelowDerivative` at `.closed` is one where `x ≥ lo`. -/
+theorem clampBelowDerivative_closed (x lo : Tensor α s) :
+    clampBelowDerivative x lo .closed =
+      zipWith (fun v lo => if Context.isAtLeast v lo = true then 1 else 0) x lo := rfl
+
+/-- The derivative mask of `minimum x hi`, a clamp from above, in `x` by `ties`: one where
+`x < hi` at `.interior` and where `x ≤ hi` (`Context.isAtMost`) at `.closed`, zero elsewhere.
+`clampBelowDerivative x hi ties.swap` is the mask of the bound: over `ℝ` the two sum to one
+(`Tensor.clampAboveDerivative_add_real`), and away from a NaN as `ClampTies` says. -/
+def clampAboveDerivative (x hi : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
+  match ties with
+  | .interior => zipWith (fun v hi => if hi > v then 1 else 0) x hi
+  | .closed => zipWith (fun v hi => if Context.isAtMost v hi = true then 1 else 0) x hi
+
+/-- `clampAboveDerivative` at `.interior` is one where `x < hi`. -/
+theorem clampAboveDerivative_interior (x hi : Tensor α s) :
+    clampAboveDerivative x hi = zipWith (fun v hi => if hi > v then 1 else 0) x hi := rfl
+
+/-- `clampAboveDerivative` at `.closed` is one where `x ≤ hi`. -/
+theorem clampAboveDerivative_closed (x hi : Tensor α s) :
+    clampAboveDerivative x hi .closed =
+      zipWith (fun v hi => if Context.isAtMost v hi = true then 1 else 0) x hi := rfl
+
+/-- The derivative mask of `clamp x lo hi` in the lower bound by `ties`: the chain rule through
+`minimum (maximum x lo) hi` with the tie rule `ties` at both extrema, one where `lo` wins both and
+zero elsewhere, at a NaN too. At `.interior` that is where `x ≤ lo < hi`, and at `.closed` where
+`x < lo ≤ hi`. With `clampDerivative` and `clampUpperDerivative` it gives weights that sum to one
+over `ℝ` (`Tensor.clampDerivative_add_lower_add_upper_real`), also at `lo = hi`, where the clamp is
+`lo` whatever `x`. The masks of torch's `clamp_backward_min_max` are those of `.closed` away from
+NaNs, except at `x < lo = hi`, where torch's masks of both bounds are zero. -/
+def clampLowerDerivative (x lo hi : Tensor α s) (ties : ClampTies) : Tensor α s :=
+  match ties with
+  | .interior => zipWith3 (fun v lo hi =>
+      if Context.isAtMost v lo = true ∧ hi > lo then 1 else 0) x lo hi
+  | .closed => zipWith3 (fun v lo hi =>
+      if lo > v ∧ Context.isAtMost lo hi = true then 1 else 0) x lo hi
+
+/-- The derivative mask of `clamp x lo hi` in the upper bound by `ties`: the chain rule through
+`minimum (maximum x lo) hi` with the tie rule `ties` at both extrema, one where `hi` wins the
+`minimum` against the operand that wins the `maximum`, and zero elsewhere, at a NaN too. At
+`.interior` the `maximum` selects `x` where `lo < x` and `lo` where `x ≤ lo`, and `hi` wins where
+it is at most the selected operand. At `.closed` it selects `x` where `lo ≤ x` and `lo` where
+`x < lo`, and `hi` wins where it is below the selected operand, which is torch's mask of
+`clamp_backward_min_max` away from NaNs. -/
+def clampUpperDerivative (x lo hi : Tensor α s) (ties : ClampTies) : Tensor α s :=
+  match ties with
+  | .interior => zipWith3 (fun v lo hi =>
+      if v > lo then (if Context.isAtLeast v hi = true then 1 else 0)
+      else if Context.isAtMost v lo = true ∧ Context.isAtLeast lo hi = true then 1 else 0) x lo hi
+  | .closed => zipWith3 (fun v lo hi =>
+      if Context.isAtLeast v lo = true then (if v > hi then 1 else 0)
+      else if lo > v ∧ lo > hi then 1 else 0) x lo hi
+
+/-- `Context.clamp` at every coordinate with the differentiation metadata
+(`Context.straightThrough`) of the operand that receives the seed by `ties`: the input where
+`clampDerivative` is one, the lower bound where `clampLowerDerivative` is and the upper bound where
+`clampUpperDerivative` is, and none (`Context.detach`) where all three are zero, at a NaN. The
+selection branches as the chain rule does, first on the operand that wins the `maximum` and then on
+whether `hi` wins the `minimum`. The dual-number `Context.clamp` averages the tangents of tied
+operands (`Algebraic.extremaTie`): at `x = lo = 0` and `hi = 1` it carries half the tangent of `x`
+and half that of `lo`, where the masks give `x` the whole seed at `.closed` and `lo` at `.interior`.
+The selection tests the masks' comparisons in their order, so dual-number execution carries the
+tangent of the operand whose mask is one; that is read off the two definitions, and no theorem
+states it. The value is that of `Context.clamp`, its NaNs and signed zeros included. The selection
+is the metadata argument of `Context.straightThrough`, so over a scalar without differentiation
+metadata it is never read and `clampSelect` is `clamp` (`clampSelect_of_none`). A scalar bound is
+written as `Tensor.full`. -/
+def clampSelect (x lo hi : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
+  zipWith3 (fun v lo hi =>
+    let clipped := Context.clamp v lo hi
+    Context.straightThrough (match ties with
+      | .interior =>
+          if v > lo then
+            if v < hi then v else if Context.isAtLeast v hi = true then hi
+            else Context.detach clipped
+          else if Context.isAtMost v lo = true then
+            if hi > lo then lo else if Context.isAtLeast lo hi = true then hi
+            else Context.detach clipped
+          else Context.detach clipped
+      | .closed =>
+          if Context.isAtLeast v lo = true then
+            if Context.isAtMost v hi = true then v else if v > hi then hi
+            else Context.detach clipped
+          else if lo > v then
+            if Context.isAtMost lo hi = true then lo else if lo > hi then hi
+            else Context.detach clipped
+          else Context.detach clipped) clipped) x lo hi
+
+/-- `maximum x lo` with the differentiation metadata of the operand that receives the seed by
+`ties`: the input where `clampBelowDerivative x lo ties` is one, the bound where
+`clampAboveDerivative x lo ties.swap` is, and none (`Context.detach`) at a NaN, as in
+`clampSelect`. -/
+def clampBelowSelect (x lo : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
+  zipWith (fun v lo =>
+    let clipped := Context.maximum v lo
+    Context.straightThrough (match ties with
+      | .interior =>
+          if v > lo then v else if Context.isAtMost v lo = true then lo else Context.detach clipped
+      | .closed =>
+          if Context.isAtLeast v lo = true then v else if lo > v then lo
+          else Context.detach clipped) clipped) x lo
+
+/-- `minimum x hi` with the differentiation metadata of the operand that receives the seed by
+`ties`: the input where `clampAboveDerivative x hi ties` is one, the bound where
+`clampBelowDerivative x hi ties.swap` is, and none (`Context.detach`) at a NaN, as in
+`clampSelect`. -/
+def clampAboveSelect (x hi : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
+  zipWith (fun v hi =>
+    let clipped := Context.minimum v hi
+    Context.straightThrough (match ties with
+      | .interior =>
+          if hi > v then v else if Context.isAtLeast v hi = true then hi else Context.detach clipped
+      | .closed =>
+          if Context.isAtMost v hi = true then v else if v > hi then hi
+          else Context.detach clipped) clipped) x hi
+
+/-- Over a scalar without differentiation metadata, `clampSelect` is `clamp`. -/
+theorem clampSelect_of_none (hs : Algebraic.straightThrough? (α := α) = none)
+    (x lo hi : Tensor α s) (ties : ClampTies) : clampSelect x lo hi ties = clamp x lo hi :=
+  Tensor.ext fun i => by
+    simp only [clampSelect, clamp_apply, zipWith3_apply, Context.straightThrough, hs]
+
+/-- Over a scalar without differentiation metadata, `clampBelowSelect` is `maximum`. -/
+theorem clampBelowSelect_of_none (hs : Algebraic.straightThrough? (α := α) = none)
+    (x lo : Tensor α s) (ties : ClampTies) : clampBelowSelect x lo ties = maximum x lo :=
+  Tensor.ext fun i => by
+    simp only [clampBelowSelect, maximum_def, zipWith_apply, Context.straightThrough, hs]
+
+/-- Over a scalar without differentiation metadata, `clampAboveSelect` is `minimum`. -/
+theorem clampAboveSelect_of_none (hs : Algebraic.straightThrough? (α := α) = none)
+    (x hi : Tensor α s) (ties : ClampTies) : clampAboveSelect x hi ties = minimum x hi :=
+  Tensor.ext fun i => by
+    simp only [clampAboveSelect, minimum_def, zipWith_apply, Context.straightThrough, hs]
 
 /-- ATen's linear interpolation from `a` to `b` with weights `w` (`torch.lerp`). -/
 def lerp (a b w : Tensor α s) : Tensor α s := zipWith3 Context.lerp a b w
@@ -810,13 +1110,82 @@ def addcdiv (x a b : Tensor α s) (value : α) : Tensor α s :=
     addcdiv x a b value i = Context.addcdiv (x i) (a i) (b i) value :=
   zipWith3_apply _ x a b i
 
-/-- `addcdiv x a b value`, with pullbacks `g`, `g value / b` and `-g value a / b²`. The last is
-`div`'s pullback to its divisor at the seed `g value`, which overflows or underflows where
-`g value`, `a / b`, `(a / b) / b` or the result does. -/
+/-- `addcdiv x a b value`, with pullbacks `g`, `g value / b` and `-g value a / b²`. The second is
+`Algebraic.mulDiv g value b`: PyTorch's `g (value / b)` and the product first, `(g value) / b`, each
+over- or underflow at some normal operands with a normal result. The last is
+`-(Context.mulDivSquare g value a b)`, formed without the product `g value`, which overflows at
+`g = value = 2^600`, `b = 2^300` and `a = 1` in binary64, where the pullback is `-2^600`. -/
 def addcdivBackward (a b : Tensor α s) (value : α) (g : Tensor α s) :
     Tensor α s × Tensor α s × Tensor α s :=
-  (g, zipWith (fun b g => g * value / b) b g,
-    zipWith3 (fun a b g => -(g * value * ((a / b) / b))) a b g)
+  (g, zipWith (fun b g => Algebraic.mulDiv g value b) b g,
+    zipWith3 (fun a b g => -Context.mulDivSquare g value a b) a b g)
+
+/-- `Context.mulDivSquare` at every coordinate: `a b c / d²` as two `Algebraic.mulDiv`s, formed
+without the product of any two of `a`, `b` and `c`. -/
+def mulDivSquare (a b c d : Tensor α s) : Tensor α s :=
+  Tensor.ofFlatFn fun i =>
+    Context.mulDivSquare (a.getFlat i) (b.getFlat i) (c.getFlat i) (d.getFlat i)
+
+/-- Entry `i` of `mulDivSquare a b c d` is `Context.mulDivSquare (a i) (b i) (c i) (d i)`. -/
+@[simp] theorem mulDivSquare_apply (a b c d : Tensor α s) (i : s.Coord) :
+    mulDivSquare a b c d i = Context.mulDivSquare (a i) (b i) (c i) (d i) :=
+  Tensor.get_ofFlatFn _ i
+
+/-- `Context.mulDivTangent` at every coordinate: the tangent of `a b / c` along `da`, `db` and
+`dc`. -/
+def mulDivTangent (a b c da db dc : Tensor α s) : Tensor α s :=
+  Tensor.ofFlatFn fun i =>
+    Context.mulDivTangent (a.getFlat i) (b.getFlat i) (c.getFlat i) (da.getFlat i)
+      (db.getFlat i) (dc.getFlat i)
+
+/-- Entry `i` of `mulDivTangent a b c da db dc` is `Context.mulDivTangent` of the entries at
+`i`. -/
+@[simp] theorem mulDivTangent_apply (a b c da db dc : Tensor α s) (i : s.Coord) :
+    mulDivTangent a b c da db dc i =
+      Context.mulDivTangent (a i) (b i) (c i) (da i) (db i) (dc i) :=
+  Tensor.get_ofFlatFn _ i
+
+/-- `Context.mulDivTangentBackwardDivisor` at every coordinate: the pullback of `g` to `c` of
+`mulDivTangent a b c da db dc`. -/
+def mulDivTangentBackwardDivisor (g a b c da db dc : Tensor α s) : Tensor α s :=
+  Tensor.ofFlatFn fun i =>
+    Context.mulDivTangentBackwardDivisor (g.getFlat i) (a.getFlat i) (b.getFlat i) (c.getFlat i)
+      (da.getFlat i) (db.getFlat i) (dc.getFlat i)
+
+/-- Entry `i` of `mulDivTangentBackwardDivisor g a b c da db dc` is
+`Context.mulDivTangentBackwardDivisor` of the entries at `i`. -/
+@[simp] theorem mulDivTangentBackwardDivisor_apply (g a b c da db dc : Tensor α s)
+    (i : s.Coord) :
+    mulDivTangentBackwardDivisor g a b c da db dc i =
+      Context.mulDivTangentBackwardDivisor (g i) (a i) (b i) (c i) (da i) (db i) (dc i) :=
+  Tensor.get_ofFlatFn _ i
+
+/-- `Context.mulDivTangentJVP` at every coordinate: the tangent of `mulDivTangent a b c da db dc`
+along the tangents `ta`, ..., `tdc` of its inputs. -/
+def mulDivTangentJVP (a b c da db dc ta tb tc tda tdb tdc : Tensor α s) : Tensor α s :=
+  Tensor.ofFlatFn fun i =>
+    Context.mulDivTangentJVP (a.getFlat i) (b.getFlat i) (c.getFlat i) (da.getFlat i)
+      (db.getFlat i) (dc.getFlat i) (ta.getFlat i) (tb.getFlat i) (tc.getFlat i) (tda.getFlat i)
+      (tdb.getFlat i) (tdc.getFlat i)
+
+/-- Entry `i` of `mulDivTangentJVP a b c da db dc ta tb tc tda tdb tdc` is
+`Context.mulDivTangentJVP` of the entries at `i`. -/
+@[simp] theorem mulDivTangentJVP_apply (a b c da db dc ta tb tc tda tdb tdc : Tensor α s)
+    (i : s.Coord) :
+    mulDivTangentJVP a b c da db dc ta tb tc tda tdb tdc i =
+      Context.mulDivTangentJVP (a i) (b i) (c i) (da i) (db i) (dc i) (ta i) (tb i) (tc i)
+        (tda i) (tdb i) (tdc i) :=
+  Tensor.get_ofFlatFn _ i
+
+/-- `Context.mulDivJet k` at every coordinate: the mixed derivative of order `k` of `a b / c`, the
+coefficients of `a`, `b` and `c` the tensors `xs`. -/
+def mulDivJet (k : Nat) (xs : Fin (3 * 2 ^ k) → Tensor α s) : Tensor α s :=
+  Tensor.ofFlatFn fun i => Context.mulDivJet k fun j => (xs j).getFlat i
+
+/-- Entry `i` of `mulDivJet k xs` is `Context.mulDivJet k` of the entries at `i`. -/
+@[simp] theorem mulDivJet_apply (k : Nat) (xs : Fin (3 * 2 ^ k) → Tensor α s) (i : s.Coord) :
+    mulDivJet k xs i = Context.mulDivJet k fun j => xs j i :=
+  Tensor.get_ofFlatFn _ i
 
 /-- Each NaN replaced by `nan` and each infinity by `posinf` or `neginf` (`torch.nan_to_num`). -/
 def nanToNum (x : Tensor α s) (nan posinf neginf : α) : Tensor α s :=
@@ -847,11 +1216,11 @@ omit [Context α] in
 
 omit [InverseTrig α] in
 /-- `atan2 y x`, with pullbacks `g x / (y² + x²)` to `y` and `-g y / (y² + x²)` to `x`, both from
-`Numeric.angleTangent`, which gives zero slopes at the origin and at an infinite
+`Numeric.atan2JVP`, which gives zero slopes at the origin and at an infinite
 coordinate. -/
 def atan2Backward (y x g : Tensor α s) : Tensor α s × Tensor α s :=
-  (zipWith3 (fun y x g => Numeric.angleTangent x y 0 g) y x g,
-    zipWith3 (fun y x g => Numeric.angleTangent x y g 0) y x g)
+  (zipWith3 (fun y x g => Numeric.atan2JVP x y 0 g) y x g,
+    zipWith3 (fun y x g => Numeric.atan2JVP x y g 0) y x g)
 
 omit [Context α] in
 /-- The arctangent at every coordinate (`torch.atan`). -/
@@ -912,23 +1281,21 @@ def erfBackward (x g : Tensor α s) : Tensor α s :=
     (1 + 1) / MathFunctions.sqrt (MathFunctions.pi : α) * MathFunctions.exp (-(x * x)) * g)
     x g
 
-/-- The exact GELU at every coordinate (`torch.nn.functional.gelu` with its default
-`approximate='none'`): `Context.geluErf` with the scalar's error function. -/
-def gelu [Erf α] (x : Tensor α s) : Tensor α s := map (Context.geluErf (m := Id) Erf.erf) x
+omit [Context α] in
+/-- GELU at every coordinate, `torch.nn.functional.gelu(x, approximate)`: the formula
+`GELUApproximation.Formula α approximate`. The default is PyTorch's, the exact `x Φ(x)` of
+`approximate='none'` (`Context.geluErf` with the scalar's error function), and `.tanh` gives the
+tanh approximation `Activation.geluTanh`. -/
+def gelu (x : Tensor α s) (approximate : GELUApproximation := .none)
+    [formula : GELUApproximation.Formula α approximate] : Tensor α s :=
+  map formula.value x
 
-/-- `gelu` with pullback `g * (cdf + x * pdf)`, where `cdf = ½ (1 + erf (x * √½))`,
-`pdf = β * exp ((x * x) * -½)` and `β = 2 / √π * √½ * ½`: the tensor expression of PyTorch's
-decomposition (`torch._decomp`), with `β` and `√½` evaluated by the scalar instead of taken as
-precomputed constants, so it is not PyTorch's floating-point schedule (nor its fused CPU kernel).
-At `±∞` the slope is its limit, `1` or `-0`, where `x * pdf` is `±∞ · 0`. -/
-def geluBackward [Erf α] (x g : Tensor α s) : Tensor α s :=
-  let half : α := ((1 / 2 : Rat) : α)
-  let beta : α :=
-    (1 + 1) / MathFunctions.sqrt (MathFunctions.pi : α) * MathFunctions.sqrt half * half
-  zipWith (fun x g =>
-    let cdf := half * (1 + Erf.erf (x * MathFunctions.sqrt half))
-    let pdf := beta * MathFunctions.exp ((x * x) * -half)
-    g * (if Context.isInf x then (if x > 0 then 1 else -0) else cdf + x * pdf)) x g
+omit [Context α] in
+/-- The pullback of `gelu x approximate` at the cotangent `g`: the formula's `pullback` at every
+coordinate. -/
+def geluBackward (x g : Tensor α s) (approximate : GELUApproximation := .none)
+    [formula : GELUApproximation.Formula α approximate] : Tensor α s :=
+  zipWith formula.pullback x g
 
 end Tensor
 

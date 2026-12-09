@@ -7,16 +7,14 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Tape.RealGraph.FDeriv
-public import TorchLean.NN.FDeriv.Op
+public import TorchLean.NN.FDeriv
 public import TorchLean.Tensor.Contract
 
 /-!
 # Tape-node context primitives
 
 Low-level operations on vectorized contexts for the tape-node proof library: block projections,
-one-hot cotangent injections and the node constructor `LawfulNode.ofFn` for maps on `CtxVec`. The
-file also gives the `FDerivOp` witness for a linear layer, which `RealNode.unaryOp` in
-`TorchLean.NN.Tape.RealNode.Elementwise` turns into a tape node.
+one-hot cotangent injections and the node constructor `LawfulNode.ofFn` for maps on `CtxVec`.
 -/
 
 @[expose] public section
@@ -26,7 +24,7 @@ open TorchLean.Shape (size)
 namespace TorchLean
 
 open TorchLean.Tensor
-open Rep (dot)
+open Tensor (dotProduct)
 
 noncomputable section
 
@@ -34,7 +32,10 @@ noncomputable section
 
 Scalar tensors vectorize to `Vec 1`, and the lemma reduces the adjointness statement for a scalar
 node from a sum over `Finset.univ` to one ordinary product. -/
-@[simp] theorem Vec.inner_ofFun_scalar_left (a : ℝ) (δ : Vec (Shape.size Shape.scalar)) :
+-- Not a simpNF failure: the linter rewrites `Shape.size` inside the map's type, which simp on
+-- a goal does not do, so the lemma fires.
+@[simp, nolint simpNF]
+theorem Vec.inner_toLp_const_scalar_left (a : ℝ) (δ : Vec (Shape.size Shape.scalar)) :
     inner ℝ (WithLp.toLp 2 fun _ => a) δ = a * δ.ofLp ⟨0, by simp⟩ := by
   rw [inner_eq_sum_mul]
   simp only
@@ -60,15 +61,15 @@ the statically known shape `s`.
 -/
 def getBlock : {Γ : List Shape} → (i : Fin Γ.length) → CtxVec Γ → Vec (Shape.size (Γ.get i))
   | [], i, _ => nomatch i
-  | _ :: ss, ⟨0, _⟩, v => WithLp.toLp 2 fun j => v (Fin.castAdd (ctxSize ss) j)
+  | _ :: ss, ⟨0, _⟩, v => WithLp.toLp 2 fun j => v (Fin.castAdd (Tape.contextSize ss) j)
   | s :: ss, ⟨Nat.succ k, hk⟩, v =>
       getBlock (Γ := ss) ⟨k, Nat.lt_of_succ_lt_succ hk⟩
         (WithLp.toLp 2 fun j => v (Fin.natAdd (Shape.size s) j))
 
 /-- Project the block specified by `idx : Idx Γ s` out of a vectorized context. -/
 def get {Γ : List Shape} {s : Shape} (idx : Idx Γ s) (x : CtxVec Γ) : Vec (Shape.size s) :=
-  LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Shape.size idx.h))
-    (getBlock (Γ := Γ) idx.i x)
+  LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Shape.size idx.get_eq))
+    (getBlock (Γ := Γ) idx.pos x)
 
 /-- Selecting a block after vectorization agrees with selecting the original tensor. -/
 theorem getBlock_toVec {Γ : List Shape} (xs : TensorPack ℝ Γ) (i : Fin Γ.length) :
@@ -79,7 +80,6 @@ theorem getBlock_toVec {Γ : List Shape} (xs : TensorPack ℝ Γ) (i : Fin Γ.le
     obtain ⟨i, hi⟩ := i
     cases i with
     | zero =>
-      rw [Pack.get_cons_zero]
       apply PiLp.ext
       intro j
       simp [getBlock, TensorPack.toVec_cons]
@@ -109,7 +109,7 @@ def single {Γ : List Shape} {s : Shape} (idx : Idx Γ s) (v : Vec (Shape.size s
 theorem inner_get_single {Γ : List Shape} {s : Shape} (idx : Idx Γ s)
     (x : CtxVec Γ) (v : Vec (Shape.size s)) :
     inner ℝ x (single (Γ := Γ) (s := s) idx v) = inner ℝ (get (Γ := Γ) (s := s) idx x) v := by
-  rw [single, ← TensorPack.toVec_ofVec x, ← TensorPack.realDotList_eq_inner_toVec,
+  rw [single, ← TensorPack.toVec_ofVec x, ← TensorPack.dotList_eq_inner_toVec,
     TensorPack.dotList_single, dot_eq_inner_toVec, get_toVec,
     toVec_ofVec]
 
@@ -127,7 +127,10 @@ def getBlockCLM :
           (EuclideanSpace.finAddEquivProd (𝕜 := ℝ)).toContinuousLinearMap)
 
 /-- The bundled `getBlockCLM i` agrees with `getBlock i` on every vectorized context. -/
-@[simp] theorem getBlockCLM_apply {Γ : List Shape} (i : Fin Γ.length) (x : CtxVec Γ) :
+-- Not a simpNF failure: the linter rewrites `Shape.size` inside the map's type, which simp on
+-- a goal does not do, so the lemma fires.
+@[simp, nolint simpNF]
+theorem getBlockCLM_apply {Γ : List Shape} (i : Fin Γ.length) (x : CtxVec Γ) :
     getBlockCLM (Γ := Γ) i x = getBlock (Γ := Γ) i x := by
   induction Γ with
   | nil =>
@@ -139,25 +142,25 @@ def getBlockCLM :
           | zero =>
               rfl
           | succ k =>
-              -- We apply the induction hypothesis to the tail context.
+              -- The induction hypothesis on the tail context.
               exact ih (i := ⟨k, Nat.lt_of_succ_lt_succ isLt⟩)
                 (x := (EuclideanSpace.finAddEquivProd (𝕜 := ℝ) (n := Shape.size s)
-                  (m := ctxSize ss) x).2)
+                  (m := Tape.contextSize ss) x).2)
 
 /-- `get` packaged as a continuous linear map. -/
 def getCLM {Γ : List Shape} {s : Shape} (idx : Idx Γ s) : CtxVec Γ →L[ℝ] Vec (Shape.size s) :=
   ContinuousLinearMap.comp
     (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ
-      (finCongr (congrArg Shape.size idx.h))).toContinuousLinearEquiv.toContinuousLinearMap
-    (getBlockCLM (Γ := Γ) idx.i)
+      (finCongr (congrArg Shape.size idx.get_eq))).toContinuousLinearEquiv.toContinuousLinearMap
+    (getBlockCLM (Γ := Γ) idx.pos)
 
 /-- `getCLM` applied to a context agrees with `get`. -/
 @[simp] theorem getCLM_apply {Γ : List Shape} {s : Shape} (idx : Idx Γ s) (x : CtxVec Γ) :
     getCLM (Γ := Γ) (s := s) idx x = get (Γ := Γ) (s := s) idx x := by
-  -- We reduce to `getBlockCLM_apply` under the coordinate cast.
+  -- `getBlockCLM_apply` under the coordinate cast.
   exact congrArg
-    (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Shape.size idx.h)))
-    (getBlockCLM_apply (Γ := Γ) (i := idx.i) (x := x))
+    (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Shape.size idx.get_eq)))
+    (getBlockCLM_apply (Γ := Γ) (i := idx.pos) (x := x))
 
 /-- The adjoint of block projection is block injection. -/
 theorem adjoint_getCLM {Γ : List Shape} {s : Shape} (idx : Idx Γ s)
@@ -180,6 +183,29 @@ end CtxVec
 -- ---------------------------------------------------------------------------
 
 namespace Tape
+
+/-- `GraphData.backpropVec_output_eq_fderiv` for a map `f` that reads one block `idx` of the
+evaluated graph: seeded with `δ` on that block, `backpropVec` is the VJP of `f`. -/
+theorem GraphData.backpropVec_single_eq_fderiv {Δ : Type} {Γ ss : List Shape} {τ : Shape}
+    (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
+    (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
+    (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d) (idx : Idx (Γ ++ ss) τ)
+    {f : CtxVec Γ → Vec (Shape.size τ)} (hf : ∀ yV, f yV = CtxVec.get idx (g.evalVec d yV))
+    (δ : Vec (Shape.size τ)) :
+    g.backpropVec d xV (CtxVec.single idx δ) = (fderiv ℝ f xV).adjoint δ := by
+  rw [← CtxVec.adjoint_getCLM]
+  exact g.backpropVec_output_eq_fderiv d xV hg hadj _
+    (fun yV => (hf yV).trans (CtxVec.getCLM_apply idx _).symm) δ
+
+/-- `GraphData.backpropVec_single_eq_fderiv` for a `Tape.Graph`, whose adjoint laws hold
+everywhere. -/
+theorem Graph.backpropVec_single_eq_fderiv {Δ : Type} {Γ ss : List Shape} {τ : Shape}
+    (g : Graph (α := ℝ) Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
+    (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g.toData d xV) (idx : Idx (Γ ++ ss) τ)
+    {f : CtxVec Γ → Vec (Shape.size τ)}
+    (hf : ∀ yV, f yV = CtxVec.get idx (g.toData.evalVec d yV)) (δ : Vec (Shape.size τ)) :
+    g.toData.backpropVec d xV (CtxVec.single idx δ) = (fderiv ℝ f xV).adjoint δ :=
+  g.toData.backpropVec_single_eq_fderiv d xV hg (g.isAdjoint.at _ d) idx hf δ
 
 namespace LawfulNode
 
@@ -216,13 +242,13 @@ def ofFn {Δ : Type} {Γ : List Shape} {τ : Shape}
     let dxV : CtxVec Γ := TensorPack.toVec (Γ := Γ) dctx
     let δV : Vec (Shape.size τ) := toVec (t := δ)
     have hL :
-        Rep.dot (ofVec (s := τ) (jvp xV dxV)) δ = inner ℝ (jvp xV dxV) δV := by
+        Tensor.dotProduct (ofVec (s := τ) (jvp xV dxV)) δ = inner ℝ (jvp xV dxV) δV := by
       simpa [δV] using (dot_eq_inner_toVec (a := ofVec (s := τ) (jvp xV dxV)) (b := δ))
     have hR :
         TensorPack.dotList (ss := Γ) dctx (TensorPack.ofVec (Γ := Γ) (vjp xV δV)) =
           inner ℝ dxV (vjp xV δV) := by
       simpa [dxV] using
-        (TensorPack.realDotList_eq_inner_toVec (Γ := Γ) (x := dctx)
+        (TensorPack.dotList_eq_inner_toVec (Γ := Γ) (x := dctx)
           (y := TensorPack.ofVec (Γ := Γ) (vjp xV δV)))
     have hinner := correct_inner xV dxV δV
     simpa [xV, dxV, δV, hL, hR, toVec_ofVec, TensorPack.toVec_ofVec] using hinner
@@ -253,57 +279,6 @@ lemmas mean a caller never has to unfold `ofFn`, only supply the soundness argum
 end LawfulNode
 
 end Tape
-
--- ---------------------------------------------------------------------------
--- `FDerivOp` witness for a linear layer
--- ---------------------------------------------------------------------------
-
-namespace FDerivOp
-
-/--
-`FDerivOp` witness for a linear layer.
-
-It identifies the JVP of `Linear.forward` with its Fréchet derivative, the constant matrix
-multiplication by the weights. `Tape.RealNode.linear` and its certificate
-`Tape.RealNode.linearFDeriv` are built from it through `unaryOp` and `unaryOpFDeriv`.
-
-PyTorch analogue: the `torch.nn.Linear` forward map is affine, so its derivative is constant.
-https://pytorch.org/docs/stable/generated/torch.nn.Linear.html
--/
-def linear {inDim outDim : Nat} (m : Linear ℝ inDim outDim) :
-    FDerivOp inDim outDim :=
-{ toAdjointOp := Tape.AdjointOp.linear (inDim := inDim) (outDim := outDim) m
-  deriv := fun _xV =>
-    (Matrix.toEuclideanLin (Rep.matrixEquiv ℝ _ _ m.weights)).toContinuousLinearMap
-  hasFDerivAt := by
-    intro xV
-    -- The forward map is an affine function on Euclidean vectors.
-    have hAffine :
-        (fun xV : Vec inDim =>
-            getScalarE
-              ((Tape.AdjointOp.linear (inDim := inDim) (outDim := outDim) m).op.forward
-                (ofFnE xV)))
-          =
-        Vec.affine (inDim := inDim) (outDim := outDim)
-          (Rep.matrixEquiv ℝ outDim inDim m.weights) (getScalarE m.bias) := by
-      funext xV
-      simpa [Tape.AdjointOp.linear] using
-        (Linear.getScalarE_forward (inDim := inDim) (outDim := outDim) m (x := ofFnE xV))
-    have h :=
-      Vec.hasFDerivAt_affine (inDim := inDim) (outDim := outDim)
-        (W := Rep.matrixEquiv ℝ outDim inDim m.weights) (b := getScalarE m.bias)
-        (x := xV)
-    -- rewrite the goal function from `affine` to the `VJPOp` forward
-    exact (hAffine.symm ▸ h)
-  jvp_eq := by
-    intro xV dxV
-    -- The JVP is the linear part of `Linear.forward` (bias drops out), so this is just
-    -- `Matrix.toEuclideanLin` of the weights applied to `dxV`.
-    simpa [Tape.AdjointOp.linear, Tape.AdjointOp.jvp, getScalarE_ofFnE] using
-      (getScalarE_contract_matVec (m := outDim) (n := inDim) m.weights (ofFnE dxV))
-}
-
-end FDerivOp
 
 end
 

@@ -25,7 +25,7 @@ UInt8 < Nat < Int < Rat < Float32 < Float
 Converting an exact value to an IEEE type rounds to nearest with ties to even.
 A rational rounds as its exact quotient, so a numerator or denominator beyond
 the float range does not overflow first. A natural reaches `Float` or `Float32`
-through its `NatCast` and a rational through `QuotientArithmetic.round`.
+through its `NatCast` and a rational through `HostFloat.ofRat`.
 User-defined element types join in by providing `ElementCast` and
 `ElementPromotion` instances.
 -/
@@ -103,6 +103,9 @@ instance : ElementCast Nat Rat where
   cast value := value
 
 /-- Convert a natural to a host float with its `NatCast`. -/
+-- `HostFloat` restricts the instance to the host floats, so that it does not overlap the exact
+-- casts of other number types; the cast has no use for it.
+@[nolint unusedArguments]
 instance {β : Type} [Numeric.HostFloat β] [NatCast β] : ElementCast Nat β where
   cast := Nat.cast
 
@@ -118,9 +121,9 @@ instance : ElementCast Int Float32 where
 instance : ElementCast Int Float where
   cast := Float.ofInt
 
-/-- Convert an exact rational to a host float with `QuotientArithmetic.round`. -/
+/-- Convert an exact rational to a host float with `HostFloat.ofRat`. -/
 instance {β : Type} [Numeric.HostFloat β] [NatCast β] [Neg β] [Div β] : ElementCast Rat β where
-  cast := Numeric.QuotientArithmetic.round
+  cast := Numeric.HostFloat.ofRat
 
 /-- `Float32` widens exactly to `Float`. -/
 instance : ElementCast Float32 Float where
@@ -134,125 +137,32 @@ instance : ElementCast Float Float32 where
 instance {α : Type} : ElementPromotion α α α :=
   ElementPromotion.ofCasts α α α
 
-/-- `UInt8` and `Nat` operands promote to `Nat`. -/
-instance : ElementPromotion UInt8 Nat Nat :=
-  ElementPromotion.ofCasts UInt8 Nat Nat
+/-- `promotion_join α β γ` gives the promotions of `α` and `β` operands to `γ` in both operand
+orders, each through the casts of both into `γ` (`ElementPromotion.ofCasts`), so that the two orders
+cannot disagree. -/
+local macro "promotion_join " α:ident β:ident γ:ident : command => do
+  let leftFirst ←
+    `(command| instance : ElementPromotion $α $β $γ := ElementPromotion.ofCasts $α $β $γ)
+  let rightFirst ←
+    `(command| instance : ElementPromotion $β $α $γ := ElementPromotion.ofCasts $β $α $γ)
+  return ⟨Lean.mkNullNode #[leftFirst, rightFirst]⟩
 
-/-- `Nat` and `UInt8` operands promote to `Nat`. -/
-instance : ElementPromotion Nat UInt8 Nat :=
-  ElementPromotion.ofCasts Nat UInt8 Nat
-
-/-- `UInt8` and `Int` operands promote to `Int`. -/
-instance : ElementPromotion UInt8 Int Int :=
-  ElementPromotion.ofCasts UInt8 Int Int
-
-/-- `Int` and `UInt8` operands promote to `Int`. -/
-instance : ElementPromotion Int UInt8 Int :=
-  ElementPromotion.ofCasts Int UInt8 Int
-
-/-- `UInt8` and `Rat` operands promote to `Rat`. -/
-instance : ElementPromotion UInt8 Rat Rat :=
-  ElementPromotion.ofCasts UInt8 Rat Rat
-
-/-- `Rat` and `UInt8` operands promote to `Rat`. -/
-instance : ElementPromotion Rat UInt8 Rat :=
-  ElementPromotion.ofCasts Rat UInt8 Rat
-
-/-- `UInt8` and `Float32` operands promote to `Float32`. -/
-instance : ElementPromotion UInt8 Float32 Float32 :=
-  ElementPromotion.ofCasts UInt8 Float32 Float32
-
-/-- `Float32` and `UInt8` operands promote to `Float32`. -/
-instance : ElementPromotion Float32 UInt8 Float32 :=
-  ElementPromotion.ofCasts Float32 UInt8 Float32
-
-/-- `UInt8` and `Float` operands promote to `Float`. -/
-instance : ElementPromotion UInt8 Float Float :=
-  ElementPromotion.ofCasts UInt8 Float Float
-
-/-- `Float` and `UInt8` operands promote to `Float`. -/
-instance : ElementPromotion Float UInt8 Float :=
-  ElementPromotion.ofCasts Float UInt8 Float
-
-/-- `Nat` and `Int` operands promote to `Int`. -/
-instance : ElementPromotion Nat Int Int :=
-  ElementPromotion.ofCasts Nat Int Int
-
-/-- `Int` and `Nat` operands promote to `Int`. -/
-instance : ElementPromotion Int Nat Int :=
-  ElementPromotion.ofCasts Int Nat Int
-
-/-- `Nat` and `Rat` operands promote to `Rat`. -/
-instance : ElementPromotion Nat Rat Rat :=
-  ElementPromotion.ofCasts Nat Rat Rat
-
-/-- `Rat` and `Nat` operands promote to `Rat`. -/
-instance : ElementPromotion Rat Nat Rat :=
-  ElementPromotion.ofCasts Rat Nat Rat
-
-/-- `Nat` and `Float32` operands promote to `Float32`. -/
-instance : ElementPromotion Nat Float32 Float32 :=
-  ElementPromotion.ofCasts Nat Float32 Float32
-
-/-- `Float32` and `Nat` operands promote to `Float32`. -/
-instance : ElementPromotion Float32 Nat Float32 :=
-  ElementPromotion.ofCasts Float32 Nat Float32
-
-/-- `Nat` and `Float` operands promote to `Float`. -/
-instance : ElementPromotion Nat Float Float :=
-  ElementPromotion.ofCasts Nat Float Float
-
-/-- `Float` and `Nat` operands promote to `Float`. -/
-instance : ElementPromotion Float Nat Float :=
-  ElementPromotion.ofCasts Float Nat Float
-
-/-- `Int` and `Rat` operands promote to `Rat`. -/
-instance : ElementPromotion Int Rat Rat :=
-  ElementPromotion.ofCasts Int Rat Rat
-
-/-- `Rat` and `Int` operands promote to `Rat`. -/
-instance : ElementPromotion Rat Int Rat :=
-  ElementPromotion.ofCasts Rat Int Rat
-
-/-- `Int` and `Float32` operands promote to `Float32`. -/
-instance : ElementPromotion Int Float32 Float32 :=
-  ElementPromotion.ofCasts Int Float32 Float32
-
-/-- `Float32` and `Int` operands promote to `Float32`. -/
-instance : ElementPromotion Float32 Int Float32 :=
-  ElementPromotion.ofCasts Float32 Int Float32
-
-/-- `Int` and `Float` operands promote to `Float`. -/
-instance : ElementPromotion Int Float Float :=
-  ElementPromotion.ofCasts Int Float Float
-
-/-- `Float` and `Int` operands promote to `Float`. -/
-instance : ElementPromotion Float Int Float :=
-  ElementPromotion.ofCasts Float Int Float
-
-/-- `Rat` and `Float32` operands promote to `Float32`. -/
-instance : ElementPromotion Rat Float32 Float32 :=
-  ElementPromotion.ofCasts Rat Float32 Float32
-
-/-- `Float32` and `Rat` operands promote to `Float32`. -/
-instance : ElementPromotion Float32 Rat Float32 :=
-  ElementPromotion.ofCasts Float32 Rat Float32
-
-/-- `Rat` and `Float` operands promote to `Float`. -/
-instance : ElementPromotion Rat Float Float :=
-  ElementPromotion.ofCasts Rat Float Float
-
-/-- `Float` and `Rat` operands promote to `Float`. -/
-instance : ElementPromotion Float Rat Float :=
-  ElementPromotion.ofCasts Float Rat Float
-
-/-- `Float32` and `Float` operands promote to `Float`. -/
-instance : ElementPromotion Float32 Float Float :=
-  ElementPromotion.ofCasts Float32 Float Float
-
-/-- `Float` and `Float32` operands promote to `Float`. -/
-instance : ElementPromotion Float Float32 Float :=
-  ElementPromotion.ofCasts Float Float32 Float
+-- The 15 joins of the six built-in element types: every pair promotes to the wider type.
+promotion_join UInt8 Nat Nat
+promotion_join UInt8 Int Int
+promotion_join UInt8 Rat Rat
+promotion_join UInt8 Float32 Float32
+promotion_join UInt8 Float Float
+promotion_join Nat Int Int
+promotion_join Nat Rat Rat
+promotion_join Nat Float32 Float32
+promotion_join Nat Float Float
+promotion_join Int Rat Rat
+promotion_join Int Float32 Float32
+promotion_join Int Float Float
+promotion_join Rat Float32 Float32
+promotion_join Rat Float Float
+promotion_join Float32 Float Float
 
 namespace Tensor
 
@@ -271,17 +181,15 @@ class Pointwise (op : BinaryOp) (α β : Type) (γ : outParam Type)
   scalar : α → β → γ
   /-- Build the pointwise result. -/
   apply {shape : Shape} :
-    Rep α shape → Rep β shape → Rep γ shape
+    Tensor α shape → Tensor β shape → Tensor γ shape
   /-- The tensor implementation agrees with its scalar operation. -/
   apply_at {shape : Shape}
-    (left : Rep α shape) (right : Rep β shape)
+    (left : Tensor α shape) (right : Tensor β shape)
     (coordinate : Coord shape) :
     apply left right coordinate =
       scalar (left coordinate) (right coordinate)
 
 attribute [simp, grind =] Pointwise.apply_at
-
-namespace Rep
 
 /-- Generic one-pass fallback for every supported scalar promotion. -/
 instance (priority := low) {op : BinaryOp} {α β γ : Type}
@@ -326,7 +234,7 @@ Convert every entry to the element type `target` through `ElementCast`, keeping 
 The `Storage target` instance chooses the physical buffer of the result, so a cast to `Float`
 writes a `FloatArray` and a cast to `UInt8` writes a `ByteArray`.
 -/
-def _root_.TorchLean.Tensor.cast {α : Type u} [Storage α] {shape : Shape}
+protected def cast {α : Type u} [Storage α] {shape : Shape}
     (tensor : Tensor α shape) (target : Type v) [Storage target]
     [ElementCast α target] : Tensor target shape :=
   tensor.map (β := target) (ElementCast.cast (β := target))
@@ -334,36 +242,35 @@ def _root_.TorchLean.Tensor.cast {α : Type u} [Storage α] {shape : Shape}
 /-- Reading a cast tensor converts the element at the same coordinate. -/
 @[simp, grind =] theorem cast_apply
     {α : Type u} [Storage α] {shape : Shape}
-    (tensor : Rep α shape) (target : Type v) [Storage target]
+    (tensor : Tensor α shape) (target : Type v) [Storage target]
     [ElementCast α target] (coordinate : Coord shape) :
-    cast tensor target coordinate = ElementCast.cast (tensor coordinate) := by
-  simp [cast]
+    Tensor.cast tensor target coordinate = ElementCast.cast (tensor coordinate) := by
+  simp [Tensor.cast]
 
 /-- Tensor addition automatically selects the common element type. -/
 instance (priority := low) {α β γ : Type} [Storage α] [Storage β] [Storage γ]
     [Pointwise .add α β γ] {shape : Shape} :
-    HAdd (Rep α shape) (Rep β shape) (Rep γ shape) where
+    HAdd (Tensor α shape) (Tensor β shape) (Tensor γ shape) where
   hAdd := Pointwise.apply (op := .add)
 
 /-- Tensor subtraction automatically selects the common element type. -/
 instance (priority := low) {α β γ : Type} [Storage α] [Storage β] [Storage γ]
     [Pointwise .sub α β γ] {shape : Shape} :
-    HSub (Rep α shape) (Rep β shape) (Rep γ shape) where
+    HSub (Tensor α shape) (Tensor β shape) (Tensor γ shape) where
   hSub := Pointwise.apply (op := .sub)
 
 /-- Tensor multiplication automatically selects the common element type. -/
 instance (priority := low) {α β γ : Type} [Storage α] [Storage β] [Storage γ]
     [Pointwise .mul α β γ] {shape : Shape} :
-    HMul (Rep α shape) (Rep β shape) (Rep γ shape) where
+    HMul (Tensor α shape) (Tensor β shape) (Tensor γ shape) where
   hMul := Pointwise.apply (op := .mul)
 
 /-- Tensor division automatically selects the common element type. -/
 instance (priority := low) {α β γ : Type} [Storage α] [Storage β] [Storage γ]
     [Pointwise .div α β γ] {shape : Shape} :
-    HDiv (Rep α shape) (Rep β shape) (Rep γ shape) where
+    HDiv (Tensor α shape) (Tensor β shape) (Tensor γ shape) where
   hDiv := Pointwise.apply (op := .div)
 
-end Rep
 end Tensor
 
 end TorchLean

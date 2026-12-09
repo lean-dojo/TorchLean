@@ -6,21 +6,20 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.PPO
 public import TorchLean.NN.RL.CLI
-public import TorchLean.NN.RL.PPO.ActorCritic
+public import TorchLean.NN.RL.PPO.Build
 public import TorchLeanExamples.Models.Training
-public import TorchLeanExamples.Models.RL.PPOAgent
-public import TorchLean.NN.Data.Source
+public import TorchLeanExamples.Models.RL.CartPole
 
 /-!
-# PPO on Gymnasium CartPole (Executable Example)
+# PPO on CartPole (Executable Example)
 
 A small but complete PPO run:
 
-- **Environment**: external Python Gymnasium, started as a subprocess.
+- **Environment**: external Python Gymnasium, started as a subprocess, or with `--lean-env` the
+  Lean CartPole of `TorchLeanExamples.Models.RL.CartPole`, which has Gymnasium's dynamics.
 - **Trust boundary**: every step is checked against a Lean-side contract
-  (`TorchLean.RL.Boundary.Contract`) before it becomes training data.
+  (`CartPole.contract`) before it becomes training data.
 - **Algorithm**: PPO with GAE. The update math is Lean definitions, and the PPO loss is a TorchLean
   autograd program.
 
@@ -35,9 +34,11 @@ More concretely:
 ## CLI flags
 
 - `--device cuda`: run the Torch backend on CUDA (requires building with `-Kcuda=true`).
-- `--seed <n>`: deterministic seed for TorchLean RNG streams. Gymnasium resets do not depend on
+- `--lean-env`: train and evaluate on the Lean CartPole instead of Gymnasium; no Python needed.
+- `--seed <n>`: deterministic seed for TorchLean RNG streams. Environment resets do not depend on
   it: the rollout of update `u` (counted from `0`) resets with seed `u`, and evaluation episode `k`
-  after `n` completed updates resets with seed `1000 + n + k`.
+  after `n` completed updates resets with seed `1000 + n + k`. Gymnasium sends the later resets
+  of a rollout unseeded, while the Lean CartPole restarts them from the start of seed `u`.
 - `--updates <n>`: limit the number of PPO rollout/update cycles (default 1000).
 - `--eval-every <n>`, `--eval-episodes <n>`, `--eval-max-steps <n>`: evaluation cadence, episode
   count and episode length (defaults 50, 5 and 500).
@@ -57,13 +58,15 @@ Artifacts:
   `data/rl/ppo_cartpole_trainlog.json` (override with `--log <path>`).
 - `#train_log_file_view` displays it, and this directory's README has artifact examples.
 
-## What this run does (and does not) guarantee
+## Guarantees and limitations
 
 - The PPO/GAE math and the autograd loss program are Lean definitions, so they are suitable targets
   for formal reasoning.
 - When Gymnasium is external, TorchLean cannot prove the environment satisfies Markov/measurability
   assumptions. The boundary contract of this command checks that observations and rewards are
   finite. It leaves their ranges unrestricted and permits both done flags to be true.
+- `TorchLeanTest.RL.CartPole` checks the Lean CartPole against Gymnasium step by step through the
+  bridge, and checks that `train` on it raises the greedy return.
 - The run favors readability, typed boundaries, and widget inspection over benchmark-specific PPO
   tuning.
 
@@ -83,7 +86,8 @@ References (primary):
 
 open TorchLean.RL
 
-namespace TorchLean.Examples.PPOCartPole
+namespace TorchLeanExamples.Models.RL.PPOCartPole
+open TorchLean
 
 /-- Name of this executable target (used in CLI error messages and banners). -/
 def exeName : String := "ppo_cartpole"
@@ -136,7 +140,7 @@ Default cap on PPO updates (`--updates`). Training stops early once the solved c
 def maxUpdates : Nat := 1000
 
 /-- Default number of PPO updates between greedy-policy evaluations (`--eval-every`). -/
-def defaultEvaluationInterval : Nat := 50
+def defaultEvaluationEvery : Nat := 50
 
 /-- Default number of evaluation episodes per checkpoint (`--eval-episodes`). -/
 def defaultEvaluationEpisodes : Nat := 5
@@ -153,9 +157,6 @@ instance : NeZero actionCount := ⟨by decide⟩
 /-- Shape of one CartPole observation, `[observationWidth]`. -/
 def observation : Shape := [observationWidth]
 
-/-- Action logits at a single timestep. -/
-def actionLogits : Shape := [actionCount]
-
 /-!
 ## Model (Actor + Critic)
 
@@ -171,14 +172,74 @@ abbrev modelConfig : nn.PPO.Config :=
     hiddenWidth := hiddenWidth
     actionCount := actionCount }
 
-/-!
-## Gymnasium Bridge
+/-- The PPO runtime of `modelConfig`'s actor and critic on rollouts of `horizon` steps. -/
+abbrev Agent : Type :=
+  PPO.ActorCritic Float (modelConfig.actorStateShapes ++ modelConfig.criticStateShapes)
+    (PPO.stateBatchShape horizon observation) horizon actionCount
 
-The executable talks to a small Python service (`scripts/rl/gymnasium_server.py`) through the
-reusable runtime bridge `RL.Gymnasium.*`. The Lean-side trust-boundary contract
-(`Boundary.Contract`)
-checks every step.
+/-- Action logits and values of one observation under a state of an `Agent`. -/
+abbrev Views : Type :=
+  PPO.ActorCritic.Views Float (modelConfig.actorStateShapes ++ modelConfig.criticStateShapes)
+    observation actionCount
+
+/-- Build the runtime from the global seed stream on `runtime`. -/
+def buildAgent (runtime : Session.Config) : IO Agent :=
+  PPO.ActorCritic.build (nn.PPO.actor modelConfig ·) (nn.PPO.critic modelConfig ·) horizon runtime
+
+/-- Lower the single-observation actor and critic of `modelConfig`. -/
+def lowerViews : IO Views :=
+  PPO.ActorCritic.views (nn.PPO.actor modelConfig ·) (nn.PPO.critic modelConfig ·)
+
+/-!
+## Training
+
+`train` is the loop of both environments: `sessionAt seed resetOnDone` is a checked session that
+starts from seed `seed`, on Gymnasium (`CheckedSession.ofGymnasium`, through the bridge
+`scripts/rl/gymnasium_server.py`) or on the Lean CartPole (`CartPole.session`).
 -/
+
+/-- The mean greedy return of `agent`'s current state over `episodes` episodes of at most
+`maxSteps` steps, episode `k` on `sessionAt (1000 + completed + k) false`. -/
+def greedyReturn (agent : Agent) (views : Views)
+    (sessionAt : Nat → Bool → CheckedSession observation actionCount)
+    (completed episodes maxSteps : Nat) : IO Float := do
+  let state ← agent.state
+  Eval.meanReward (fun seed => sessionAt seed false) (views.policy state)
+    (baseSeed := 1000 + completed) (episodes := episodes) (maxSteps := maxSteps)
+
+/-- Run up to `updates` PPO updates of `agent` with `optimizer`, bound to `agent` here, the
+rollout of update `u` on `sessionAt u true`, evaluating the greedy policy with `greedyReturn`
+before training and every `evaluationEvery` updates. Training stops at the first evaluation that
+reaches `target`, by default `solvedAverageReturn`. The curve starts with the point of update `0`.
+With `verbose` each evaluation is printed. -/
+def train (agent : Agent)
+    (sessionAt : Nat → Bool → CheckedSession observation actionCount)
+    (seed updates evaluationEvery episodes maxSteps : Nat)
+    (optimizer : optim.Config := optim.adam { lr := lr })
+    (target : Float := solvedAverageReturn) (verbose : Bool := true) :
+    IO Trainer.MetricHistory := do
+  let views ← lowerViews
+  let updateBatch ← agent.bind optimizer
+  let initial ← greedyReturn agent views sessionAt 0 episodes maxSteps
+  if verbose then
+    IO.println s!"  eval(step=0) avg_return={initial}"
+  PPO.train discountFactor gaeLambda
+    { updates, epochs := updateEpochs, evaluationEvery, seed }
+    (fun update rngSeed rngCounter => do
+      let state ← agent.state
+      PPO.collect (horizon := horizon) (sessionAt update true)
+        (castObservation := id) (castReward := id) (views.policy state) (views.value state)
+        (rngSeed := rngSeed) (rngCounter := rngCounter))
+    updateBatch
+    (fun completed => do
+      let average ← greedyReturn agent views sessionAt completed episodes maxSteps
+      let solved := average ≥ target
+      if verbose then
+        IO.println s!"  update={completed} avg_return={average}"
+        if solved then
+          IO.println s!"{exeName}: solved (avg_return ≥ {target})"
+      pure (average, solved))
+    ((Trainer.MetricHistory.single "avg_return").push 0 #[initial])
 
 /-!
 ## Main Training Loop
@@ -187,131 +248,68 @@ checks every step.
 /-- Entry point for `scripts/lake.sh exe torchlean ppo_cartpole`.
 
 The command:
-- launches a Python Gymnasium subprocess for `CartPole-v1`,
-- collects checked rollouts under `Boundary.Contract`,
+- launches a Python Gymnasium subprocess for `CartPole-v1`, or with `--lean-env` uses the Lean
+  CartPole,
+- collects checked rollouts under `CartPole.contract`,
 - performs PPO updates on the selected Torch backend device,
 - writes a widget-friendly training curve JSON (default: `data/rl/ppo_cartpole_trainlog.json`).
 -/
 def main (args : List String) : IO UInt32 := do
-  Module.Command.run
+  CLI.Command.run
     (config := {
-      banner? := some <| Training.banner
-        exeName
-        s!"PPO on {envId} (horizon={horizon})"
-        (details := some
-          "  env: Python Gymnasium subprocess (JSON-lines bridge) + Lean boundary contract")
-      usage? := some <| CLI.Options.usage exeName
-      printSuccess := true })
+      banner? := some <| Training.banner exeName s!"PPO on {envId} (horizon={horizon})"
+      usage? := some <| CLI.Options.usage exeName #[
+        "",
+        "Environment:",
+        "  --lean-env         train on the Lean CartPole instead of Gymnasium"
+      ]
+      printSuccess := true
+      precision := .binary64 })
     exeName args
     (fun runtime rest => do
+      let (leanEnv, rest) ← CLI.orThrow exeName <| CLI.takeBoolFlag rest "lean-env"
       let (ppo, rest) ← CLI.orThrow exeName <|
         CLI.Options.parse
           exeName rest (Training.artifactPath "ppo_cartpole" (dir := "rl"))
-          (defaultUpdateCount := maxUpdates)
-          (defaultEvaluationInterval := defaultEvaluationInterval)
+          (defaultUpdates := maxUpdates)
+          (defaultEvaluationEvery := defaultEvaluationEvery)
           (defaultEvaluationEpisodes := defaultEvaluationEpisodes)
           (defaultMaximumEvaluationSteps := 500)
       CLI.orThrow exeName <| CLI.checkNoArgs rest
-      let contract : Boundary.Contract observation actionCount :=
-        { checkObsFinite := true
-          checkRewardFinite := true
-          obsRange? := none
-          rewardRange? := none
-          requireExclusiveDoneFlags := false }
-
-      let gym ←
-        Gymnasium.Client.spawn
-          (obsShape := observation) (nActions := actionCount) gymServerScript envId contract
-      try
-        let agent : PPOAgent observation actionCount horizon ←
-          PPOAgent.create modelConfig horizon runtime (optim.adam { lr := lr })
-
-        -- Training curve: the greedy-policy evaluation return before training and at each
-        -- evaluation checkpoint. It is a compact `Curve` of arrays because it only feeds the JSON
-        -- log and the widget, while the learning data lives in typed tensors.
-        let mut curve : Training.Curve := {}
-
-        let evaluationSessionAt :
-            Nat → Session.Checked observation actionCount :=
-          fun seed =>
-            Session.Checked.gymnasium
-              (obsShape := observation) (nActions := actionCount) gym
-              (seed? := some seed) (resetOnDone := false)
-
-        -- Evaluate the untrained policy once (step=0).
-        do
-          let psAll0 ← agent.state
-          let policyLogits0 :
-              Tensor Float observation → Tensor Float actionLogits :=
-            agent.policy psAll0
-          let avg0 ←
-            Eval.meanReward
-              (obsShape := observation) (nActions := actionCount)
-              evaluationSessionAt policyLogits0 (baseSeed := 1000)
-              (episodes := ppo.evaluationEpisodes)
-              (maxSteps := ppo.maximumEvaluationSteps)
-          curve := curve.push 0 avg0
-          IO.println s!"  eval(step=0) avg_return={avg0}"
-
-        curve ← PPO.train discountFactor gaeLambda
-          { updates := ppo.updateCount, epochs := updateEpochs,
-            evaluationEvery := ppo.evaluationInterval, seed := runtime.seed }
-          (fun update rngSeed rngCounter => do
-              let psAll ← agent.state
-              let predictLogits :
-                  Tensor Float observation → Tensor Float actionLogits :=
-                agent.policy psAll
-              let predictValue : Tensor Float observation → Float :=
-                agent.value psAll
-              let (rollout, rngCounter') ←
-                PPO.collect
-                  (α := Float) (obsShape := observation) (nActions := actionCount)
-                  (horizon := horizon)
-                  (Session.Checked.gymnasium (obsShape := observation) (nActions := actionCount) gym
-                    (seed? := some update) (resetOnDone := true))
-                  (castObservation := id) (castReward := id) predictLogits predictValue
-                  (rngSeed := rngSeed) (rngCounter := rngCounter)
-              pure (rollout, rngCounter'))
-          agent.updateBatch
-          (fun completedUpdates => do
-              let psAll' ← agent.state
-              let policyLogits :
-                  Tensor Float observation → Tensor Float actionLogits :=
-                agent.policy psAll'
-              let avg ←
-                Eval.meanReward
-                  (obsShape := observation) (nActions := actionCount)
-                  evaluationSessionAt policyLogits (baseSeed := 1000 + completedUpdates)
-                    (episodes := ppo.evaluationEpisodes)
-                  (maxSteps := ppo.maximumEvaluationSteps)
-              IO.println s!"  update={completedUpdates} avg_return={avg}"
-              if avg ≥ solvedAverageReturn then
-                IO.println s!"{exeName}: solved (avg_return ≥ {solvedAverageReturn})"
-                return (avg, true)
-
-              pure (avg, false))
-          curve
-
-        Training.Curve.writeLog curve
+      let environment :=
+        if leanEnv then "Lean CartPole (TorchLeanExamples.Models.RL.CartPole)"
+        else "Python Gymnasium subprocess (JSON-lines bridge)"
+      IO.println s!"  env: {environment} + Lean boundary contract"
+      let agent ← buildAgent runtime
+      let run (sessionAt : Nat → Bool → CheckedSession observation actionCount) : IO Unit := do
+        let curve ← train agent sessionAt runtime.seed ppo.updates ppo.evaluationEvery
+          ppo.evaluationEpisodes ppo.maximumEvaluationSteps
+        curve.writeLog
           ppo.logDestination
           s!"PPO {envId} (TorchLean)"
-          "avg_return"
-          (color := "#4e79a7")
           #[
             s!"env_id={envId}",
+            s!"env={if leanEnv then "lean" else "gymnasium"}",
             s!"horizon={horizon}",
             s!"gamma={discountFactor}",
             s!"lambda={gaeLambda}",
             s!"lr={lr}",
-            s!"updates={ppo.updateCount}",
-            s!"eval_every={ppo.evaluationInterval}",
+            s!"updates={ppo.updates}",
+            s!"eval_every={ppo.evaluationEvery}",
             s!"eval_episodes={ppo.evaluationEpisodes}",
             s!"eval_max_steps={ppo.maximumEvaluationSteps}",
             Training.deviceNote runtime
           ]
-        IO.println s!"{exeName}: done"
-      finally
-        gym.close
+      if leanEnv then
+        run CartPole.session
+      else
+        let gym ← Gymnasium.Client.spawn gymServerScript envId CartPole.contract
+        try
+          run fun seed resetOnDone =>
+            CheckedSession.ofGymnasium gym (seed? := some seed) (resetOnDone := resetOnDone)
+        finally
+          gym.close
+      IO.println s!"{exeName}: done"
     )
 
-end TorchLean.Examples.PPOCartPole
+end TorchLeanExamples.Models.RL.PPOCartPole

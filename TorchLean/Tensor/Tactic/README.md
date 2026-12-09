@@ -1,60 +1,18 @@
-# Proof tactics
+# `TorchLean/Tensor/Tactic`
 
-This directory holds TorchLean's tensor proof tactics: `verify` for properties backed by a checker's
-soundness theorem, `einops` for tensor identities, `tensor_shape` for the output-shape equation of a
-general tensor operator and `except_cases` for successful `Except` computations. Import the module
-that defines the tactic you use, such as `TorchLean.Tensor.Tactic.Verify` or
-`TorchLean.Tensor.Tactic.TensorShape`. `Init.lean` declares the Aesop rule set `Verify` that
-`verify` uses and `instantiateOuterLets`, the expression helper of the einops tactics.
+The proof tactics of the tensor layer:
 
-`autograd` for derivatives and `converges` for limits and error bounds of iterations live in
+- `verify` proves a property from a checker's result and the checker's soundness theorem.
+- `einops` proves tensor identities.
+- `tensor_shape` proves the output-shape equation of an operator that takes its output shape as
+  an argument, such as `contract`, `cat`, `gather` and `permute`.
+- `except_cases` splits a successful `Except` computation.
+- `reduce_order` proves the coverage and the depth bound of a reduction order.
+
+The `autograd`, `op_deriv` and `converges` tactics are in
 [`TorchLean/NN/Tactic`](../../NN/Tactic/README.md).
 
-## Where metaprogramming belongs
-
-Not every syntax extension is a proof tactic:
-
-| Form | What it does | Implementation |
-| --- | --- | --- |
-| `autograd`, `converges` | Construct or simplify proofs. | `TorchLean/NN/Tactic/` |
-| `verify`, `einops`, `except_cases` | Construct or simplify proofs. | `TorchLean/Tensor/Tactic/` |
-| `einsum`, `rearrange`, tensor literals | Elaborate into tensor programs. | `TorchLean/Tensor/` |
-| `nn.Sequential!`, `nn.compose!` | Expand into ordinary composition. | `TorchLean/NN/Sequential/` |
-| `#tensor_view` and other widget commands | Display data in the editor. | `TorchLean/NN/Widget/` |
-
-`einops?` (`TorchLean/Tensor/Tactic/Einops/Report.lean`) is an inspection tactic: it explains a
-tensor transformation without closing the goal. `einsum` is a term elaborator: it checks the pattern
-and shapes and emits the tensor computation.
-
-Reusable proof tactics belong here. File-local helpers can stay beside the lemmas they use, since
-moving them would split a proof across files without making them more reusable.
-
-## Verification
-
-`verify` looks for a soundness theorem for the requested property and proves its remaining
-conditions. For a CROWN query:
-
-```lean
-import TorchLean.Verify.Certificate.CROWNQuery
-
-example {n m : Nat} (q : TorchLean.Certificate.CROWNQuery.Query n m)
-    (checked : q.check = true) : q.Safe := by
-  verify
-```
-
-For a small concrete query, `verify` can also establish the check by kernel reduction. The
-conclusion quantifies over all real inputs in the query's box, so it is not a finite sample test.
-The same tactic consumes checked Muon backend evidence to prove an update certificate. Such a
-certificate states the direction and update equations, not convergence or improved loss.
-
-Register another checker's proved soundness theorem with `@[verify]`. `verify?` shows the rules
-and checks used. The tactic runs no external solver, trusts no success flag without a soundness
-theorem, and fails if an obligation is unresolved. It does not optimize or mutate the program.
-
-### Lowering a program
-
-Import `TorchLean.Tensor.Tactic.Verify.Lowering` to use `verify` for a checked einsum plan. The
-registered theorems relate the executable plan to an independent tensor denotation:
+## An example
 
 ```lean
 import TorchLean.Tensor.Tactic.Verify.Lowering
@@ -67,50 +25,33 @@ example {R : Type} [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
   verify
 ```
 
-The theorem proves that the two Lean semantics agree on every input. It does not show that an einsum
-string expresses the operation its author intended, or verify native code and GPU kernels.
+`Verify/Lowering.lean` registers `Lowering.einsum_eq_denoteEinsum` for `verify`, so the statement
+holds for every checked einsum plan and every input: the executable lowering equals the tensor
+semantics `Semantics.denoteEinsum`.
 
-## Comparing implementations
+## Building and using it
 
-For executable code, compare against an independent reference in a temporary `#eval` or native
-executable. Decide up front between numerical equality, bit identity and a tolerance. Use
-reproducible inputs and reset shared state before each implementation runs. Such checks produce
-no proofs.
+`scripts/lake.sh build TorchLean.Tensor` builds the tactics. A proof imports the module of the
+tactic it uses:
 
-Use temporary scratch files for development sweeps and remove them after validation. Keep a
-permanent runtime check only when it covers a gap that the proofs and the tests leave.
+- `Verify.lean`: `verify`, `verify?`, which shows the rules and checks used, and the `@[verify]`
+  attribute that registers a checker's soundness theorem. `Verify/Lowering.lean` registers the
+  theorems for checked einsum plans.
+- `Einops.lean` and `Einops/`: `einops`. `Einops/Report.lean` adds `einops?`, which explains a
+  tensor transformation without closing the goal.
+- `TensorShape.lean`: `tensor_shape` and the `@[tensor_shape_simps]` attribute.
+- `Except.lean`: `except_cases`.
+- `ReduceOrder.lean`: `reduce_order`, which proves `order.Covers n` and `(order.tree n).depth ≤ k`
+  for a composition of `ReduceOrder`s, and the command `#reduce_order order n`, which shows the
+  tree, its depth, its coverage and the error factor `(1 + u)^d - 1` for binary16, bfloat16,
+  binary32 and binary64.
+- `Init.lean`: the Aesop rule set `Verify` used by `verify`, and `instantiateOuterLets`, an
+  expression helper for the einops tactics.
 
-Independent proof validation is a different task. A tool such as Lean Comparator can check a
-software-correctness theorem against a separately fixed specification, just as it can check a
-mathematical theorem. It cannot establish that the specification matches the intended software
-merely by accepting a proof. Executable comparisons do not replace that proof checker.
+The tactics call no external solver. `verify` fails unless the registered theorems and checked
+evidence close every goal.
 
-## Tensor identities
+## Documentation
 
-The `einops` and `einops?` tactics are in `TorchLean/Tensor/Tactic/Einops.lean` and
-`TorchLean/Tensor/Tactic/Einops/`. Import `TorchLean.Tensor.Tactic.Einops.Report` for both, or
-`TorchLean.Tensor.Tactic.Einops` for the proof automation without the report renderer. `einops`
-works on the first unsolved goal, and its initial normalization may leave the goal unchanged or
-close it. `einops?` inspects the current target. The tensor compiler, semantics and lowering laws
-are in the tensor library.
-
-`contract`, `cat`, `gather` and `permute` take their output shape as an argument, with a proof that
-it equals the shape they compute. `tensor_shape` (`TorchLean/Tensor/Tactic/TensorShape.lean`) is the
-default proof: `rfl` when both sides compute to the same shape, then
-`simp only [tensor_shape_simps]`, then `decide`. A lemma tagged `@[tensor_shape_simps]` rewrites a
-computed shape to its normal form.
-
-## Successful validation
-
-`TorchLean.Tensor.Tactic.Except` provides `except_cases`. Given a successful computation, it
-extracts a successful intermediate step and eliminates the error branch:
-
-```lean
-example {ε α β : Type} (step : Except ε α) (next : α → Except ε β) (result : β)
-    (success : (step >>= next) = .ok result) : ∃ value, step = .ok value := by
-  except_cases h : step using success with value =>
-    exact ⟨value, rfl⟩
-```
-
-If needed, unfold the enclosing computation in the success hypothesis first. RL validation and
-checked autograd execution use `except_cases`, and it works with any error type.
+The [tactics section of docs/TENSOR.md](../../../docs/TENSOR.md#tactics) documents each tactic
+with examples, including a CROWN query proved safe by `verify`.

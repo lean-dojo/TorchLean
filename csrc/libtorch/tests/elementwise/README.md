@@ -1,13 +1,11 @@
 # Elementwise C ABI regression
 
-The C++ executable `torchlean_elementwise_regression`, built from `regression.cpp`, links the
-production backend, ATen and the Lean runtime, and checks the backend's elementwise C ABI against
-the Lean binary32 reference and against host arithmetic. It needs a Linux host and a CUDA device.
-The harness computes its oracles with ATen's C++ API, so it is built against the torch package or
-SDK it runs with. The backend can be a library built against an earlier release (see
-[Torch versions](../../README.md#torch-versions)), but its allocator calls fail on a runtime other
-than torch 2.13, 2.14 and 2.15. The backend and harness exchange an `AtenTensorHandle`, which both
-read as the same ATen tensor.
+The C++ executable `torchlean_elementwise_regression`, built from `regression.cpp`, checks the
+production backend's elementwise C ABI against the Lean binary32 reference and against host
+arithmetic. It links the production backend, ATen and the Lean runtime, and needs a Linux host and
+a CUDA device.
+
+## An example
 
 From the source root, after building the production LibTorch backend:
 
@@ -25,28 +23,20 @@ the CPU Lake profile and can move `.lake/build`. It then builds `native_float32_
 CMake project in this directory and runs the C ABI checks on the reference cases. `--keep` keeps the
 build and reference directory and prints its path, and `--skip-build` reuses the Lean reference
 executable (the C++ harness is built either way). The default sweep adds 200000 random cases to the
-curated ones. Start with `--sweep 1024` to time a short run. Every case is checked: each FMA case
-through one scalar AXPY call, and add, mul, div and sqrt in batches. The reference file must contain
-all five primitives. To run the backend with a release other than the one it is built against,
-set `TORCHLEAN_LIBTORCH_HOME` to that release and put its `torch/lib` and NVIDIA libraries first in
-`LD_LIBRARY_PATH`.
+curated ones. Start with `--sweep 1024` to time a short run.
 
-After building `nn_tests_suite` with the native LibTorch configuration, run the isolated Lean
-memory probes against that executable:
+## Building and using it
 
-```bash
-for probe in accounting attention-buffers oom-recovery; do
-  TORCHLEAN_REQUIRE_CUDA=1 TORCHLEAN_LIBTORCH_MEMORY_PROBE="$probe" \
-    scripts/lake.sh -Kcuda=true env .lake/build/bin/nn_tests_suite
-done
-```
+The harness computes its oracles with ATen's C++ API, so it is built against the torch package or
+SDK it runs with. The backend can be a library built against an earlier release (see
+[Torch versions](../../README.md#torch-versions)), but its allocator calls fail on a runtime other
+than torch 2.13, 2.14 and 2.15. The backend and harness exchange an `AtenTensorHandle`, which both
+read as the same ATen tensor. To run the backend with a release other than the one it is built
+against, set `TORCHLEAN_LIBTORCH_HOME` to that release and put its `torch/lib` and NVIDIA libraries
+first in `LD_LIBRARY_PATH`.
 
-`Stress.run` launches the same three probes as fresh subprocesses. They check real readback,
-logical ownership against the native allocated, reserved and peak counters, live tensors across
-`emptyCache`, saved attention inputs across release and backward, buffer finalization, and
-recovery from `resourceExhausted` under a temporary allocator memory fraction. No assertion pins
-an SDK cache block size or the number of bytes returned to the driver. A build without LibTorch
-checks that the native counters are zero and skips the probes.
+Every case is checked: each FMA case through one scalar AXPY call, and add, mul, div and sqrt in
+batches. The reference file must contain all five primitives.
 
 ## Coverage
 
@@ -73,9 +63,15 @@ checks that the native counters are zero and skips the probes.
   correction denominators are inverted on the host before rounding, and the other coefficients are
   rounded as given. The cancellation residual `2^-46` detects changes that a `1e-6` tolerance would
   accept.
+- The host optimizer steps (`torchlean_host_axpy`, `torchlean_host_adam_step`) are called from
+  each rounding mode, with MXCSR's FTZ and DAZ bits clear and set, and must compute as with rounding
+  to nearest even and subnormals kept: `axpy` on binary64, binary32 and binary16 entries that tie,
+  round up, or have a subnormal input or result, and the Adam step, which must give the CUDA step's
+  words on 256 binary32 entries, every eighth with subnormal moments. The caller's x87 rounding and
+  MXCSR must come back.
 - The Lean reference file validates production add, mul, div and scalar AXPY, and upstream tensor
-  `addcmul` and raw sqrt. `Buffer.sqrtClampNegative` runs against the same file with its specified
-  `x <= 0 → +0` selection applied.
+  `addcmul` and raw sqrt. `Buffer.sqrt x .clampNegative` runs against the same file with its
+  specified `x <= 0 → +0` selection applied.
 - FMA cases cover cancellation, overflow cancellation, subnormal and underflow results, signed
   zeros, NaNs, and zero times infinity. The scalar coefficient is checked as a CPU zero-dimensional
   tensor, as a CUDA zero-dimensional tensor and through the production C ABI, and tensor operands
@@ -83,7 +79,7 @@ checks that the native counters are zero and skips the probes.
 - A split float32 multiply and add must return zero on the cancellation discriminator, and a float64
   multiply and add must return the **wrong** upper float32 neighbor on the double-rounding
   discriminator. The two negative controls show that the fixtures reject both replacements.
-- The test lists 37 buffer exports, and each runs under both ambient `GradMode` settings. An ATen
+- The test lists 44 buffer exports, and each runs under both ambient `GradMode` settings. An ATen
   `RecordFunction` callback checks that their operations execute with `GradMode` disabled inside the
   export, and that the results have no `grad_fn` or `requires_grad`. The observer is calibrated
   against an ordinary graph-recording ATen multiplication, so no-grad inputs cannot make the test
@@ -113,14 +109,15 @@ checks that the native counters are zero and skips the probes.
   the strict loser `+0` at every `g`, and a tie, opposite zeros or a NaN operand half of `g` each.
 - A Lean external object of another class is rejected before its payload is read as a tensor.
 
-A finite sweep tests the cases it draws. Run the selected-gradient, tape traversal, deterministic
-reduction, GELU and end-to-end Lean suites as well.
+A finite sweep tests the cases it draws. The CUDA checks of `nn_tests_suite`, in
+`TorchLeanTest/CUDA`, test the same operations through Lean.
 
 ## Fused multiply-add
 
 Production AXPY (`Buffer.axpy`) does not use an ATen operator. A kernel the backend generates
 computes `fma(b, c, a)` with `fmaf` or `fma`, after rounding the coefficient `c` to the operands'
-format, and NVRTC compiles it with `--fmad=false`. Each entry rounds once with any torch runtime.
+format, and the runtime compiler compiles it with no contraction (NVRTC's `--fmad=false`, hipRTC's
+`-ffp-contract=off`). Each entry rounds once with any torch runtime.
 
 The harness also checks ATen's `addcmul` with `value` one on every FMA case, as an oracle
 independent of the backend: with the coefficient as a CPU 0-dim tensor and as a CUDA 0-dim tensor
@@ -140,3 +137,9 @@ result rounds to the upper, even neighbor.
 
 The executable prints the version of the LibTorch headers it is built against. Keep it with the
 results, with the backend's `TorchLean.LibTorch.version` and build manifest.
+
+## Documentation
+
+[`../../README.md`](../../README.md#cuda-tests) describes the other CUDA tests, and
+`TorchLean/Verify/LibTorch/Contract.lean` states the relation `EqUpToNaN` that the comparisons
+follow.

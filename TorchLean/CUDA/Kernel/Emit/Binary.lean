@@ -20,13 +20,14 @@ with the native bridge, and it is trusted: no FloatLib proof covers it.
 
 @[expose] public section
 
-namespace TorchLean.CUDA
+namespace TorchLean.Kernel.CUDA
 
 open FloatLib.Floats.Formats.BinaryInterchange
 open Kernel
 
 /-- The dialect of a configured binary format: literals as exact little-endian bytes and the four
-operations as the template's round-to-nearest-even arithmetic. -/
+operations as the template's round-to-nearest-even arithmetic. The template has no fused
+multiply-add, so `fused` is an error. -/
 @[no_expose] def Dialect.configured {α : Type} (format : FloatFormat) (encode : α → Nat) :
     Dialect α :=
   let bytes := (format.bitWidth + 7) / 8
@@ -39,12 +40,14 @@ operations as the template's round-to-nearest-even arithmetic. -/
         toString byte.toNat
       return "scalar{{" ++ String.intercalate ", " digits ++ "}}"
     binary := fun op => match op with
-      | .add => "tl_add" | .sub => "tl_sub" | .mul => "tl_mul" | .div => "tl_div" }
+      | .add => "tl_add" | .sub => "tl_sub" | .mul => "tl_mul" | .div => "tl_div"
+    fma := throw "custom computation: configured binary formats have no GPU fused \
+      multiply-add; use CPU" }
 
 /-- The include, the template instance and the four operations that precede a kernel of a
 configured binary format. Formats over 30 exponent bits or 4096 fraction bits are rejected. -/
 @[no_expose] def binaryPrelude (format : FloatFormat) : Except String String := do
-  unless (Precision.binary format).supportsGPU do
+  unless (ScalarFormat.binary format).isSupportedOnGPU do
     throw "custom computation: GPU software arithmetic supports at most 30 exponent bits and \
       4096 fraction bits; use CPU for larger formats"
   let encoding := match format.encoding with
@@ -64,7 +67,7 @@ rejects the formats the template does not support, then the body in the dialect 
     (expr : Expr α [.index] .scalar) : Except String String := do
   let prelude ← binaryPrelude format
   let ((statement, result), _) := (lower Names.output (Target.lower expr)).run 0
-  let body ← Statement.renderWith (Dialect.configured format encode) inputs statement
+  let body ← Statement.render (Dialect.configured format encode) inputs statement
   return prelude ++ entrypoint "scalar" inputs body result
 
-end TorchLean.CUDA
+end TorchLean.Kernel.CUDA

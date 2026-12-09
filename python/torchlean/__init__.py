@@ -6,10 +6,9 @@ execution and automatic differentiation are preserved. ``.torchlean`` provides
 the captured IR and the check reports.
 
 ``verify(model, example)`` checks the captured graph's declared structure and
-types. Add ``checks=("structure", "types", "compare")`` to compare CPU reference
-IR execution with the frontend on that example, or ``compare_bitwise`` to compare
-NaN words too. Neither result is a proof of frontend equivalence or correctness on
-every input.
+types. Add ``checks=("types", "compare")`` to compare CPU reference IR execution
+with the frontend on that example, and ``bitwise=True`` to compare NaN words too.
+Neither result is a proof of frontend equivalence or correctness on every input.
 
 Capture and translation happen automatically. ``export="Model.lean"`` optionally
 keeps that same artifact in a self-contained Lean module for further proofs, and
@@ -97,7 +96,7 @@ def _check_static(leaves: Sequence[Any], dynamic: Sequence[bool], framework: str
 
 def _copy(value: Any, what: str) -> Any:
     """A deep copy of ``value``, the JAX capture's ``what``. An object that cannot be copied (one
-    holding a lock, say) is refused."""
+    holding a lock, say) is rejected."""
     try:
         return copy.deepcopy(value)
     except Exception as error:
@@ -157,7 +156,7 @@ def _lower_pytorch_graph(model: Any, graph: Any, input_names: Sequence[str], *,
     with _capture_state(signature, checker):
         _DIALECT[0] = dialect
         _fx._TENSOR_VALUES.update(tensor_values or {})
-        # Mode regions may own submodules outside the model; refuse them before reading attrs.
+        # Mode regions may own submodules outside the model; reject them before reading attributes.
         mode_refusal = _mode_refusal(graph)
         if mode_refusal is not None:
             raise NotImplementedError(mode_refusal)
@@ -175,7 +174,7 @@ def _capture(model: Any, examples: tuple[Any, ...], frontend: str, checks: Seque
     Container structure and scalar leaves are specialized to this call. The input tensors (unused
     ones included) remain dynamic IR inputs, and the records follow the op table of ``checker``.
     """
-    compare = "compare" in checks or "compare_bitwise" in checks
+    compare = "compare" in checks
     execute = compare or "execute" in checks
     kwargs = dict(kwargs or {})
     frontend = _detect_frontend(model, examples, kwargs, frontend)
@@ -253,7 +252,7 @@ def _capture(model: Any, examples: tuple[Any, ...], frontend: str, checks: Seque
         if len(names) != len(tensors):
             raise NotImplementedError(
                 "exported tensor input order does not match the example pytree")
-        # A buffer update is an output after the program's own. Other mutations are refused.
+        # A buffer update is an output after the program's own. Other mutations are rejected.
         document, updated = _lower_pytorch_graph(model, exported.graph, names,
                                                  tensor_values=tensor_values,
                                                  signature=exported.graph_signature,
@@ -313,10 +312,22 @@ def _lean_json(value: Any, indent: int = 2) -> str:
     return opening + "\n" + padding + (",\n" + padding).join(entries) + "\n" + " " * indent + "]"
 
 
+def _json_values(value: Any) -> int:
+    """The number of JSON values in `value`, itself included."""
+    if isinstance(value, list):
+        return 1 + sum(map(_json_values, value))
+    if isinstance(value, dict):
+        return 1 + sum(map(_json_values, value.values()))
+    return 1
+
+
 def _capture_module(document: Mapping[str, Any], name: str) -> str:
     # Json.parse is partial and cannot reduce in the kernel. Quote its data
     # constructors, decoding decimal literals without another float conversion.
     literal = _lean_json(document)
+    # The compiler's recursion through the literal grows with the document:
+    # 6000 is too shallow for a capture of 4422 values, 12000 enough.
+    depth = max(512, 16 * _json_values(document))
     if "flow" not in document.get("artifact", {}):
         kind = "Artifact"
         decoded = "The typed program and constant words of the document's artifact."
@@ -356,9 +367,13 @@ theorem programs_checked :
   cases h : a.program.check .reference with
   | error message => simp [h, Except.toBool] at holds
   | ok value => rfl'''
+    # The kernel unfolds only definitions whose bodies the module imports, and
+    # the proofs reduce the importer and the checker: `import all` brings the
+    # bodies of the core modules they reach.
     return f'''module
 
 public import TorchLean.NN.IR.Loaded
+import all Init.Data.Array.Basic
 import all Lean.Data.Json.Basic
 import all Lean.Data.Name
 import all Init.Data.Ord.String
@@ -373,6 +388,11 @@ This module embeds the capture document written by `torchlean.verify`, whose art
 {paragraph}
 Further properties can use the tensor semantics, with constants decoded by `artifact.load`.
 -/
+
+-- The compiler's recursion through `document`, and the time the proofs take to decode it, grow
+-- with the size of the capture.
+set_option maxRecDepth {depth}
+set_option maxHeartbeats 0
 
 @[expose] public section
 
@@ -420,7 +440,7 @@ def _not_run(checks: Sequence[str], status: str, message: str) -> dict[str, Any]
 
 
 def verify(model: Any, example: Any = _NO_EXAMPLE, *examples: Any, frontend: str = "auto",
-           checks: Sequence[str] = ("structure", "types"),
+           checks: Sequence[str] = ("types",), bitwise: bool = False,
            checker: str | Path | Sequence[str] | None = None,
            export: str | Path | None = None,
            example_kwargs: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -431,9 +451,10 @@ def verify(model: Any, example: Any = _NO_EXAMPLE, *examples: Any, frontend: str
     pytrees, as in ``verify(function, x, y)`` or
     ``verify(function, {"x": x}, example_kwargs={"y": y})``. Scalar arguments (None, bool, int,
     float and str) specialize the capture to their supplied values. ``checks`` may request
-    ``structure``, ``types``, ``execute``, ``compare`` or ``compare_bitwise``. ``compare`` lets
-    two NaN results agree whatever their sign and payload, and ``compare_bitwise`` compares their
-    words. Unknown requests produce unsupported entries, not a pass.
+    ``types``, the check of the typed program's dependencies, shapes, types and casts,
+    ``execute`` and ``compare``. ``compare`` lets two NaN results agree whatever their sign and
+    payload, and with ``bitwise=True`` compares their words too. Unknown requests produce
+    unsupported entries, not a pass.
 
     Capture and translation are automatic. Optional ``export="model.json"`` saves the JSON
     document sent to Lean, and ``export="Model.lean"`` embeds it in a Lean module exposing
@@ -457,7 +478,7 @@ def verify(model: Any, example: Any = _NO_EXAMPLE, *examples: Any, frontend: str
     the same checker, unless ``TORCHLEAN_OP_TABLE`` names the table's file.
 
     The returned ``ok`` covers only the requested checks. Inspect ``checks`` for
-    their scope. PyTorch sample comparison copies the inputs and refuses inspection of a
+    their scope. PyTorch sample comparison copies the inputs and rejects inspection of a
     non-leaf input's backward graph. A sample comparison is not an all-input theorem,
     and a mismatch may reflect different reduction or transcendental
     implementations rather than a frontend bug. PyTorch's tanh GELU depends on the
@@ -483,6 +504,8 @@ def verify(model: Any, example: Any = _NO_EXAMPLE, *examples: Any, frontend: str
         raise TypeError("checks must be a sequence of names, not a single string")
     if not checks:
         raise ValueError("request at least one check")
+    if not isinstance(bitwise, bool):
+        raise TypeError("bitwise must be True or False")
     if example_kwargs is not None and (
             not isinstance(example_kwargs, Mapping)
             or not all(isinstance(key, str) for key in example_kwargs)):
@@ -520,7 +543,7 @@ def verify(model: Any, example: Any = _NO_EXAMPLE, *examples: Any, frontend: str
             return _not_run(checks, "failed", f"The document has no UTF-8 JSON text: {error}")
         if destination is not None:
             _export(source, destination)
-        return runner.check(source, checks, directory)
+        return runner.check(source, checks, directory, bitwise=bitwise)
 
 
 from ._compiler import compile

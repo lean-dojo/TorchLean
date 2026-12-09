@@ -48,7 +48,8 @@ instance {σ τ : Shape} :
 
 /--
 Build a trainer from a sequential model or from a seedable model builder, which `config.seed`
-initializes.
+initializes. Its target is `config.target`, a tensor of the output's shape unless the configuration
+names class indices.
 
 Example:
 ```lean
@@ -58,19 +59,24 @@ def model : nn.Builder (nn.Sequential [2] [1]) :=
 
 def trainer : TorchLean.Trainer [2] [1] :=
   Trainer.create model
-    { objective := mse
+    { objective := .mse
       optimizer := optim.adam { lr := 0.03 }
       seed := 7 }
 
--- An already-built model is accepted too, and then the seed has nothing left to decide.
+-- An already-built model is accepted too; its weights are fixed, so `seed` does not set them.
 def fromBuiltModel : TorchLean.Trainer [2] [1] :=
   Trainer.create (nn.build 7 model)
+
+-- A classifier of four samples a step, trained against class indices, which are data.
+def classifier : TorchLean.Trainer [4, 2] [4, 3] (.labels [4] [] 3) :=
+  Trainer.create (nn.linear 2 3 (batchShape := [4]))
+    { target := .labels [4] [] 3, objective := .crossEntropy 1 }
 ```
 -/
 def create {Model : Type u} {σ τ : Shape}
     [ToModel Model σ τ] (model : Model)
     (config : Config σ τ := {}) :
-    TorchLean.Trainer σ τ :=
+    TorchLean.Trainer σ τ config.target :=
   let builtModel := ToModel.build config.seed model
   { model := builtModel
     objective := config.objective

@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.ConfiguredBinary.Elementary
+public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Verify.RuntimeApprox.InverseTrigonometric
 public import FloatLib.Numerics.Exact.Hyperbolic.Proof
 public import FloatLib.Numerics.Exact.RationalPower.Proof
@@ -15,21 +15,22 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Transcendentals.Correctl
 /-!
 # Rounding of the elementary functions of binary values
 
-For an IEEE descriptor and a finite input in the domain, a finite result of `Elementary.tan`,
-`exp2`, `logb`, `asinh`, `acosh` and `atanh` is the nearest-even rounding of the real function
-(`toReal_tan`, `toReal_exp2`, `toReal_logb`, `toReal_asinh`, `toReal_acosh`, `toReal_atanh`).
-`asinh` and `acosh` of a finite input are always finite (`isFinite_asinh`, `isFinite_acosh`):
-`arsinh |a| ≤ |a|` and `arcosh a ≤ a`. In every format `exp2` overflows at large enough finite
-inputs (at `128` and above in binary32), and `logb` at a positive input other than one once the
-base is close enough to one. `tan` and `atanh` can overflow where the format's range is small for
-its precision. In the domain, `tan`, `exp2`, `logb` and `atanh` are finite when the real function
-is below the overflow threshold in magnitude (`isFinite_tan`, `isFinite_exp2`, `isFinite_logb`,
-`isFinite_atanh`). A finite `logb`, `acosh` or `atanh` of a finite input has its input in the
-domain (`toReal_pos_of_isFinite_logb`, `one_le_toReal_of_isFinite_acosh`,
+For an IEEE descriptor and a finite input in the domain, a finite result of
+`ConfiguredBinary.Elementary.tan`, `exp2`, `logb`, `asinh`, `acosh` and `atanh` is the nearest-even
+rounding of the real function (`toReal_tan`, `toReal_exp2`, `toReal_logb`, `toReal_asinh`,
+`toReal_acosh`, `toReal_atanh`). `asinh` and `acosh` of a finite input are always finite
+(`isFinite_asinh`, `isFinite_acosh`): `arsinh |a| ≤ |a|` and `arcosh a ≤ a`. In every format `exp2`
+overflows at large enough finite inputs (at `128` and above in binary32), and `logb` at a positive
+input other than one once the base is close enough to one. `tan` and `atanh` can overflow where the
+format's range is small for its precision. In the domain, `tan`, `exp2`, `logb` and `atanh` are
+finite when the real function is below the overflow threshold in magnitude (`isFinite_tan`,
+`isFinite_exp2`, `isFinite_logb`, `isFinite_atanh`). A finite `logb`, `acosh` or `atanh` of a finite
+input has its input in the domain (`toReal_pos_of_isFinite_logb`, `one_le_toReal_of_isFinite_acosh`,
 `abs_toReal_lt_one_of_isFinite_atanh`): outside it the result is an infinity or the invalid result.
 The special values: a NaN is quieted, and `tan`, `asinh` and `atanh` keep a zero with its sign,
 as equations of values. The `ConfiguredBinary` theorems state the rounding on configured binary
-values.
+values: of `Context.tan`, `exp2`, `asinh`, `acosh` and `atanh`, and of `logb` at any base above one
+lifted through the codec, which `Context.log2` and `Context.log10` are at the bases `2` and `10`.
 -/
 
 @[expose] public section
@@ -40,11 +41,12 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 open FloatLib.Floats.Formats.BinaryInterchange.Model
 open FloatLib.Numerics
 
-namespace Elementary
+namespace ConfiguredBinary.Elementary
 
 variable {fmt : FloatFormat}
 
-open InverseTrigonometric (levels roundAt_signed_odd round_cmp_zero)
+open TorchLean.ConfiguredBinary.InverseTrigonometric
+    (enclosureDepth roundAt_signed_odd round_cmp_zero)
 
 /-- The inverse hyperbolic tangent is odd. -/
 private theorem artanh_neg (x : ℝ) : Real.artanh (-x) = -Real.artanh x := by
@@ -65,11 +67,11 @@ private theorem artanh_abs (x : ℝ) : Real.artanh |x| = |Real.artanh x| := by
 sign of `tan a`. -/
 theorem tan_eq_round {x : Model fmt} {a : ℚ} (hx : isFinite x = true)
     (hzero : ¬isZero x = true) (hdecode : toRat? x = some a) :
-    tan x = if (TrigonometricComparison.prepareTan a levels).compare 0 = .lt then
+    tan x = if (TrigonometricComparison.prepareTan a enclosureDepth).compare 0 = .lt then
         AlgebraicRounding.round fmt true
-          fun b => ((TrigonometricComparison.prepareTan a levels).compare (-b)).swap
+          fun b => ((TrigonometricComparison.prepareTan a enclosureDepth).compare (-b)).swap
       else AlgebraicRounding.round fmt false
-        (TrigonometricComparison.prepareTan a levels).compare := by
+        (TrigonometricComparison.prepareTan a enclosureDepth).compare := by
   simp [tan, roundSigned, isNaN_eq_false_of_isFinite_eq_true x hx, hzero, hdecode]
 
 /-- At a finite input, `tan` is finite when the tangent is below the overflow threshold in
@@ -81,7 +83,7 @@ theorem isFinite_tan (hfmt : fmt.isIEEE = true) {x : Model fmt} (hx : isFinite x
   · rw [show tan x = x by simp [tan, isNaN_eq_false_of_isFinite_eq_true x hx, hzero]]
     exact hx
   · obtain ⟨a, hdecode, hreal⟩ := Algebraic.exists_toRat?_of_isFinite hx
-    have hcompare := TrigonometricComparison.prepareTan_eq_real a levels
+    have hcompare := TrigonometricComparison.prepareTan_eq_real a enclosureDepth
     rw [hreal, Transcendentals.CorrectlyRounded.cast_overflowThreshold] at hrange
     rw [tan_eq_round hx hzero hdecode]
     split
@@ -99,10 +101,10 @@ theorem toReal_tan (hfmt : fmt.isIEEE = true) {x : Model fmt} (hx : isFinite x =
   · have heq : tan x = x := by simp [tan, isNaN_eq_false_of_isFinite_eq_true x hx, hzero]
     rw [heq, toReal_eq_zero_of_isZero x hzero, Real.tan_zero, roundAt_zero]
   · obtain ⟨a, hdecode, hreal⟩ := Algebraic.exists_toRat?_of_isFinite hx
-    have hcompare := TrigonometricComparison.prepareTan_eq_real a levels
+    have hcompare := TrigonometricComparison.prepareTan_eq_real a enclosureDepth
     rw [tan_eq_round hx hzero hdecode] at hfinite ⊢
     rw [hreal]
-    by_cases hnegative : (TrigonometricComparison.prepareTan a levels).compare 0 = .lt
+    by_cases hnegative : (TrigonometricComparison.prepareTan a enclosureDepth).compare 0 = .lt
     · rw [ite_eq_left hnegative] at hfinite ⊢
       rw [hcompare, cmp_eq_lt_iff, Rat.cast_zero] at hnegative
       rw [AlgebraicRounding.toReal_round_eq_roundAt fmt hfmt _ _ (-Real.tan (a : ℝ))
@@ -178,7 +180,7 @@ private theorem logb_eq_round {base : ℚ} (hbase : 1 < base) {x : Model fmt}
   have hsign : (a : ℝ) < 1 ↔ a < 1 := by norm_cast
   refine ⟨fun b => (RationalPower.compare base b (max a a⁻¹)).swap, ?_, fun b => ?_⟩
   · rw [hreal]
-    simp [logb, isNaN_eq_false_of_isFinite_eq_true x hx, hzero, hdecode, ha, hsign]
+    simp [logb, isNaN_eq_false_of_isFinite_eq_true x hx, hzero, hdecode, ha, hbase, hsign]
   · show (RationalPower.compare base b (max a a⁻¹)).swap = _
     rw [RationalPower.compare_eq_real base b _ (by linarith), cmp_swap, hreal, ← habs]
     simp only [cmp, cmpUsing, Real.logb_lt_iff_lt_rpow hbaseReal hm,
@@ -224,7 +226,7 @@ with the sign of `x`. -/
 theorem asinh_eq_round {x : Model fmt} {a : ℚ} (hx : isFinite x = true)
     (hdecode : toRat? x = some a) :
     asinh x = AlgebraicRounding.round fmt (signBit x)
-      (HyperbolicComparison.prepareArsinh |a| levels).compare := by
+      (HyperbolicComparison.prepareArsinh |a| enclosureDepth).compare := by
   simp [asinh, isNaN_eq_false_of_isFinite_eq_true x hx, hdecode]
 
 /-- `asinh` of a finite input is finite, since `arsinh |a| ≤ |a|`. -/
@@ -254,7 +256,7 @@ theorem toReal_asinh (hfmt : fmt.isIEEE = true) {x : Model fmt} (hx : isFinite x
 theorem acosh_eq_round {x : Model fmt} {a : ℚ} (hx : isFinite x = true)
     (hdecode : toRat? x = some a) (ha : 1 ≤ a) :
     acosh x = AlgebraicRounding.round fmt false
-      (HyperbolicComparison.prepareArcosh a levels).compare := by
+      (HyperbolicComparison.prepareArcosh a enclosureDepth).compare := by
   simp [acosh, isNaN_eq_false_of_isFinite_eq_true x hx, hdecode, not_lt.mpr ha]
 
 /-- `acosh` of a finite input at least one is finite, since `arcosh a ≤ a`. -/
@@ -271,7 +273,7 @@ theorem isFinite_acosh (hfmt : fmt.isIEEE = true) {x : Model fmt} (hx : isFinite
           (Real.arcosh_le_arcosh (by linarith) (Real.cosh_pos _)).mpr hcosh
       _ = a := Real.arcosh_cosh (by linarith)
   exact AlgebraicRounding.isFinite_round_of_lt_overflow fmt hfmt _ _ (Real.arcosh (a : ℝ))
-    (fun b => HyperbolicComparison.prepareArcosh_eq_real a levels b ha)
+    (fun b => HyperbolicComparison.prepareArcosh_eq_real a enclosureDepth b ha)
     (lt_of_le_of_lt (hle.trans (le_abs_self _)) (hreal ▸ abs_toReal_lt_overflow hfmt hx))
 
 /-- At a finite input at least one, `acosh` is the inverse hyperbolic cosine rounded once. -/
@@ -284,7 +286,7 @@ theorem toReal_acosh (hfmt : fmt.isIEEE = true) {x : Model fmt} (hx : isFinite x
   rw [acosh_eq_round hx hdecode ha] at hfinite ⊢
   rw [AlgebraicRounding.toReal_round_eq_roundAt fmt hfmt _ _ (Real.arcosh (a : ℝ))
     (Real.arcosh_nonneg (by exact_mod_cast ha))
-    (fun b => HyperbolicComparison.prepareArcosh_eq_real a levels b ha) hfinite, hreal]
+    (fun b => HyperbolicComparison.prepareArcosh_eq_real a enclosureDepth b ha) hfinite, hreal]
   simp
 
 /-- At a finite input in `(-1, 1)`, `atanh` is comparator rounding of `artanh |a|` with the
@@ -292,7 +294,8 @@ sign of `x`. -/
 theorem atanh_eq_round {x : Model fmt} {a : ℚ} (hx : isFinite x = true)
     (hdecode : toRat? x = some a) (ha : |a| < 1) :
     atanh x = AlgebraicRounding.round fmt (signBit x)
-      (HyperbolicComparison.prepareArtanh |a| levels (by linarith [abs_nonneg a]) ha).compare := by
+      (HyperbolicComparison.prepareArtanh |a| enclosureDepth
+          (by linarith [abs_nonneg a]) ha).compare := by
   simp [atanh, isNaN_eq_false_of_isFinite_eq_true x hx, hdecode, ha]
 
 /-- At a finite input in `(-1, 1)`, `atanh` is finite when the inverse hyperbolic tangent is
@@ -322,8 +325,8 @@ theorem toReal_atanh (hfmt : fmt.isIEEE = true) {x : Model fmt} (hx : isFinite x
     (fun b => by rw [HyperbolicComparison.prepareArtanh_eq_real]; simp) hfinite]
   exact roundAt_signed_odd Real.artanh artanh_neg hreal
 
-/-- A finite `logb base` of a finite input has a positive input: at a zero it is an infinity and
-below zero the invalid result. -/
+/-- At every base, a finite `logb base` of a finite input has a positive input: at a zero it is an
+infinity and below zero the invalid result. -/
 theorem toReal_pos_of_isFinite_logb (hfmt : fmt.isIEEE = true) {base : ℚ} {x : Model fmt}
     (hx : isFinite x = true) (hfinite : isFinite (logb base x) = true) : 0 < toReal x := by
   obtain ⟨a, hdecode, hreal⟩ := Algebraic.exists_toRat?_of_isFinite hx
@@ -371,7 +374,7 @@ theorem tan_of_isNaN {x : Model fmt} (h : isNaN x = true) : tan x = quietNaN x :
 theorem exp2_of_isNaN {x : Model fmt} (h : isNaN x = true) : exp2 x = quietNaN x := by
   simp [exp2, h]
 
-/-- `logb` quiets a NaN. -/
+/-- `logb` quiets a NaN at every base. -/
 theorem logb_of_isNaN (base : ℚ) {x : Model fmt} (h : isNaN x = true) :
     logb base x = quietNaN x := by
   simp [logb, h]
@@ -399,7 +402,7 @@ theorem asinh_of_toReal_eq_zero {x : Model fmt} (hx : isFinite x = true)
   obtain ⟨a, hdecode, hreal⟩ := Algebraic.exists_toRat?_of_isFinite hx
   have ha : a = 0 := by exact_mod_cast hreal.symm.trans hzero
   subst ha
-  have hcompare : (HyperbolicComparison.prepareArsinh |(0 : ℚ)| levels).compare =
+  have hcompare : (HyperbolicComparison.prepareArsinh |(0 : ℚ)| enclosureDepth).compare =
       fun boundary : ℚ => cmp (0 : ℝ) (boundary : ℝ) := by
     funext boundary
     simp [HyperbolicComparison.prepareArsinh_eq_real]
@@ -413,7 +416,7 @@ theorem atanh_of_toReal_eq_zero {x : Model fmt} (hx : isFinite x = true)
   obtain ⟨a, hdecode, hreal⟩ := Algebraic.exists_toRat?_of_isFinite hx
   have ha : a = 0 := by exact_mod_cast hreal.symm.trans hzero
   subst ha
-  have hcompare : ∀ h₁ h₂, (HyperbolicComparison.prepareArtanh 0 levels h₁ h₂).compare =
+  have hcompare : ∀ h₁ h₂, (HyperbolicComparison.prepareArtanh 0 enclosureDepth h₁ h₂).compare =
       fun boundary : ℚ => cmp (0 : ℝ) (boundary : ℝ) := by
     intro h₁ h₂
     funext boundary
@@ -423,7 +426,7 @@ theorem atanh_of_toReal_eq_zero {x : Model fmt} (hx : isFinite x = true)
   rw [hcompare]
   exact round_cmp_zero (signBit x)
 
-end Elementary
+end ConfiguredBinary.Elementary
 
 namespace ConfiguredBinary
 
@@ -432,100 +435,108 @@ variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : T
 
 local notation "Value" => ExecFloat (Configured.Family format code plan)
 
+/-- `ConfiguredBinary.Elementary.logb base` lifted to configured binary values through the codec,
+as `Context.log2` and `Context.log10` are at the bases `2` and `10`. -/
+local notation "liftedLogb" base:max x:max =>
+  ExecFloat.ModelCodec.liftUnary (Model := Model format) (plan := plan)
+    (ConfiguredBinary.Elementary.logb base ·) x
+
 /-- At a finite input, a finite `tan` is the tangent rounded once. -/
 theorem toReal_tan {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
-    (hfinite : ExecFloat.Binary.isFinite (tan x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (Context.tan x) = true)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (tan x) = roundAt format (Real.tan (ExecFloat.Binary.toReal x)) := by
+    ExecFloat.Binary.toReal (Context.tan x) =
+      roundAt format (Real.tan (ExecFloat.Binary.toReal x)) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [tan, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [Context.tan, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.toReal_tan hformat hx hfinite
+  exact ConfiguredBinary.Elementary.toReal_tan hformat hx hfinite
 
 /-- At a finite input, a finite `exp2` is `2 ^ x` rounded once. -/
 theorem toReal_exp2 {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
-    (hfinite : ExecFloat.Binary.isFinite (exp2 x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (Context.exp2 x) = true)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (exp2 x) = roundAt format ((2 : ℝ) ^ ExecFloat.Binary.toReal x) := by
+    ExecFloat.Binary.toReal (Context.exp2 x) =
+      roundAt format ((2 : ℝ) ^ ExecFloat.Binary.toReal x) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [exp2, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [Context.exp2, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.toReal_exp2 hformat hx hfinite
+  exact ConfiguredBinary.Elementary.toReal_exp2 hformat hx hfinite
 
 /-- At a positive finite input, a finite `logb base` for a base above one is the logarithm to
 that base rounded once. -/
 theorem toReal_logb {base : ℚ} (hbase : 1 < base) {x : Value}
     (hx : ExecFloat.Binary.isFinite x = true) (hpositive : 0 < ExecFloat.Binary.toReal x)
-    (hfinite : ExecFloat.Binary.isFinite (logb base x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (liftedLogb base x) = true)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (logb base x) =
+    ExecFloat.Binary.toReal (liftedLogb base x) =
       roundAt format (Real.logb base (ExecFloat.Binary.toReal x)) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [logb, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.toReal_logb hformat hbase hx hpositive hfinite
+  exact ConfiguredBinary.Elementary.toReal_logb hformat hbase hx hpositive hfinite
 
 /-- At a finite input, `asinh` is the inverse hyperbolic sine rounded once. -/
 theorem toReal_asinh {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (asinh x) =
+    ExecFloat.Binary.toReal (Context.asinh x) =
       roundAt format (Real.arsinh (ExecFloat.Binary.toReal x)) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [asinh, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [Context.asinh, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.toReal_asinh hformat hx
+  exact ConfiguredBinary.Elementary.toReal_asinh hformat hx
 
 /-- At a finite input at least one, `acosh` is the inverse hyperbolic cosine rounded once. -/
 theorem toReal_acosh {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
     (hdomain : 1 ≤ ExecFloat.Binary.toReal x)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (acosh x) =
+    ExecFloat.Binary.toReal (Context.acosh x) =
       roundAt format (Real.arcosh (ExecFloat.Binary.toReal x)) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [acosh, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [Context.acosh, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.toReal_acosh hformat hx hdomain
+  exact ConfiguredBinary.Elementary.toReal_acosh hformat hx hdomain
 
 /-- At a finite input in `(-1, 1)`, a finite `atanh` is the inverse hyperbolic tangent rounded
 once. -/
 theorem toReal_atanh {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
     (hdomain : |ExecFloat.Binary.toReal x| < 1)
-    (hfinite : ExecFloat.Binary.isFinite (atanh x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (Context.atanh x) = true)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (atanh x) =
+    ExecFloat.Binary.toReal (Context.atanh x) =
       roundAt format (Real.artanh (ExecFloat.Binary.toReal x)) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [atanh, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [Context.atanh, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.toReal_atanh hformat hx hdomain hfinite
+  exact ConfiguredBinary.Elementary.toReal_atanh hformat hx hdomain hfinite
 
-/-- A finite `logb base` of a finite input has a positive input. -/
+/-- At every base, a finite `logb base` of a finite input has a positive input. -/
 theorem toReal_pos_of_isFinite_logb {base : ℚ} {x : Value}
     (hx : ExecFloat.Binary.isFinite x = true)
-    (hfinite : ExecFloat.Binary.isFinite (logb base x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (liftedLogb base x) = true)
     (hformat : format.isIEEE = true := by ieee_format) : 0 < ExecFloat.Binary.toReal x := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [logb, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.toReal_pos_of_isFinite_logb hformat hx hfinite
+  exact ConfiguredBinary.Elementary.toReal_pos_of_isFinite_logb hformat hx hfinite
 
 /-- A finite `acosh` of a finite input has an input at least one. -/
 theorem one_le_toReal_of_isFinite_acosh {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
-    (hfinite : ExecFloat.Binary.isFinite (acosh x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (Context.acosh x) = true)
     (hformat : format.isIEEE = true := by ieee_format) : 1 ≤ ExecFloat.Binary.toReal x := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [acosh, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [Context.acosh, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.one_le_toReal_of_isFinite_acosh hformat hx hfinite
+  exact ConfiguredBinary.Elementary.one_le_toReal_of_isFinite_acosh hformat hx hfinite
 
 /-- A finite `atanh` of a finite input has an input in `(-1, 1)`. -/
 theorem abs_toReal_lt_one_of_isFinite_atanh {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
-    (hfinite : ExecFloat.Binary.isFinite (atanh x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (Context.atanh x) = true)
     (hformat : format.isIEEE = true := by ieee_format) : |ExecFloat.Binary.toReal x| < 1 := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [atanh, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [Context.atanh, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact Elementary.abs_toReal_lt_one_of_isFinite_atanh hformat hx hfinite
+  exact ConfiguredBinary.Elementary.abs_toReal_lt_one_of_isFinite_atanh hformat hx hfinite
 
 end ConfiguredBinary
 

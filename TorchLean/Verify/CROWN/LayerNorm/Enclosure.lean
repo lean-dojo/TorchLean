@@ -15,7 +15,7 @@ public import TorchLean.NN.Norm.MatrixEntries
 # Enclosure by the directed LayerNorm sequence
 
 A successful executable row transfer encloses the matching row of `Tensor.layerNorm` over the last
-axis (`layerNormRow?_encloses`). The proof follows the transfer's directed sum and count
+axis (`row?_encloses`). The proof follows the transfer's directed sum and count
 folds, both centering stages, the variance, the square root, the division and the stored affine
 parameters. Each step uses a scalar operation contract, and the real side is read through the
 entrywise formula `get2_layerNorm`. A normalized entry has magnitude at most the square root of the
@@ -28,6 +28,7 @@ namespace TorchLean.CROWN.Graph
 
 open TorchLean.Tensor
 open BoundOps
+open FloatLib.Numerics (Interval)
 open LawfulBoundOps (toReal_maximum)
 open Normalization
 open scoped BigOperators
@@ -67,12 +68,36 @@ theorem layerNorm_abs_le_sqrt {m n : Nat} (hn : 0 < n)
 
 variable {α : Type} [Context α]
 
-/-- When a scalar transfer followed by `finiteBounds?` succeeds, the transfer alone returned
+end
+end TorchLean.CROWN.Graph
+
+namespace TorchLean.CROWN.Interval
+noncomputable section
+open TorchLean.CROWN.BoundOps
+open FloatLib.Numerics (Interval)
+open TorchLean.CROWN.LawfulBoundOps (toReal_maximum)
+open scoped BigOperators
+variable {α : Type} [Context α]
+
+/-- When a scalar transfer followed by `ofFiniteEndpoints?` succeeds, the transfer alone returned
 the same bounds. -/
-theorem finiteBounds?_bind_eq_some {action : Option (α × α)} {output : α × α}
-    (h : (action >>= finiteBounds?) = some output) : action = some output := by
+theorem ofFiniteEndpoints?_bind_eq_some {action : Option (Interval α)} {output : Interval α}
+    (h : (action >>= Interval.ofFiniteEndpoints?) = some output) : action = some output := by
   obtain ⟨result, hresult, hcheck⟩ := Option.bind_eq_some_iff.mp h
-  exact hresult.trans (congrArg some (finiteBounds?_eq_of_eq_some hcheck))
+  exact hresult.trans (congrArg some (Interval.ofFiniteEndpoints?_eq_of_eq_some hcheck))
+
+end
+end TorchLean.CROWN.Interval
+
+namespace TorchLean.CROWN.Graph
+open TorchLean.Tensor
+open BoundOps
+open FloatLib.Numerics (Interval)
+open LawfulBoundOps (toReal_maximum)
+open Normalization
+open scoped BigOperators
+noncomputable section
+variable {α : Type} [Context α]
 
 variable [Storage α] [BoundOps α] [LawfulBoundOps α]
 
@@ -81,13 +106,12 @@ local notation "value" => LawfulBoundOps.toReal (α := α)
 /-- If the accumulators enclose `sum` and `count`, the executable four-accumulator fold over
 `indices` encloses `sum` plus every `f i` and `count` plus the number of indices. -/
 theorem sum_count_fold_encloses {ι : Type}
-    (bounds : ι → α × α) (f : ι → ℝ)
-    (hb : ∀ i, value (bounds i).1 ≤ f i ∧ f i ≤ value (bounds i).2)
+    (bounds : ι → Interval α) (f : ι → ℝ) (hb : ∀ i, LawfulBoundOps.Contains (bounds i) (f i))
     (indices : List ι) (acc : α × α × α × α) (sum count : ℝ)
     (hacc : value acc.1 ≤ sum ∧ sum ≤ value acc.2.1 ∧
       value acc.2.2.1 ≤ count ∧ count ≤ value acc.2.2.2) :
     let result := indices.foldl (fun (lo, hi, countLo, countHi) i =>
-      (addDown lo (bounds i).1, addUp hi (bounds i).2,
+      (addDown lo (bounds i).lo, addUp hi (bounds i).hi,
        addDown countLo 1, addUp countHi 1)) acc
     value result.1 ≤ indices.foldl (fun s i => s + f i) sum ∧
       indices.foldl (fun s i => s + f i) sum ≤ value result.2.1 ∧
@@ -109,25 +133,53 @@ theorem sum_count_fold_encloses {ι : Type}
         _ = value acc.2.2.2 + value (1 : α) := by rw [(LawfulBoundOps.toReal_one (α := α))]
         _ ≤ value (addUp acc.2.2.2 1) := LawfulBoundOps.le_addUp _ _
 
-/-- For a nonempty row whose bounds enclose `f`, a successful `rowMean?` encloses the mean
+end
+end TorchLean.CROWN.Graph
+
+namespace TorchLean.CROWN.Interval
+noncomputable section
+open TorchLean.CROWN.Graph
+open TorchLean.CROWN.BoundOps
+open FloatLib.Numerics (Interval)
+open TorchLean.CROWN.LawfulBoundOps (toReal_maximum)
+open scoped BigOperators
+variable {α : Type} [Context α]
+variable [Storage α] [BoundOps α] [LawfulBoundOps α]
+local notation "value" => LawfulBoundOps.toReal (α := α)
+
+/-- For a nonempty row whose bounds enclose `f`, a successful `Interval.mean?` encloses the mean
 `(∑ i, f i) / n`. The real mean divides by the exact count `n`, which the directed fold of ones
 encloses. -/
-theorem rowMean?_encloses [NonlinearBoundOps α] [LawfulNonlinearBoundOps α]
+theorem mean?_encloses [NonlinearBoundOps α] [LawfulNonlinearBoundOps α]
     {n : Nat}
-    (hn : 0 < n) (bounds : Fin n → α × α) (f : Fin n → ℝ)
-    (hb : ∀ i, value (bounds i).1 ≤ f i ∧ f i ≤ value (bounds i).2)
-    {outLo outHi : α} (hout : rowMean? bounds = some (outLo, outHi)) :
-    value outLo ≤ (∑ i, f i) / n ∧ (∑ i, f i) / n ≤ value outHi := by
+    (hn : 0 < n) (bounds : Fin n → Interval α) (f : Fin n → ℝ)
+    (hb : ∀ i, LawfulBoundOps.Contains (bounds i) (f i))
+    {out : Interval α} (hout : Interval.mean? bounds = some out) :
+    LawfulBoundOps.Contains out ((∑ i, f i) / n) := by
   have hfold := sum_count_fold_encloses bounds f hb (List.finRange n)
     (0, 0, 0, 0) 0 0 (by simp [(LawfulBoundOps.toReal_zero (α := α))])
-  simp only [List.finRange_foldl_add_eq_add_sum, zero_add, Finset.sum_const,
+  simp only [TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add, Finset.sum_const,
     Finset.card_univ, Fintype.card_fin, nsmul_eq_mul, mul_one] at hfold
-  simp only [rowMean?, hn.ne', ↓reduceIte] at hout
+  simp only [Interval.mean?, hn.ne', ↓reduceIte] at hout
   obtain ⟨_, _, hout⟩ := Option.bind_eq_some_iff.mp hout
   obtain ⟨_, _, hout⟩ := Option.bind_eq_some_iff.mp hout
-  exact LawfulNonlinearBoundOps.divBounds_enclosure
-    (finiteBounds?_bind_eq_some hout)
-    hfold.1 hfold.2.1 hfold.2.2.1 hfold.2.2.2
+  exact LawfulNonlinearBoundOps.encloses.div (Interval.ofFiniteEndpoints?_bind_eq_some hout)
+    ⟨hfold.1, hfold.2.1⟩ ⟨hfold.2.2.1, hfold.2.2.2⟩
+
+end
+end TorchLean.CROWN.Interval
+
+namespace TorchLean.CROWN.Graph
+open TorchLean.Tensor
+open BoundOps
+open FloatLib.Numerics (Interval)
+open LawfulBoundOps (toReal_maximum)
+open Normalization
+open scoped BigOperators
+noncomputable section
+variable {α : Type} [Context α]
+variable [Storage α] [BoundOps α] [LawfulBoundOps α]
+local notation "value" => LawfulBoundOps.toReal (α := α)
 
 /-- The lower endpoint `aLo - bHi` rounded down and the upper endpoint `aHi - bLo` rounded up
 enclose `a - b`. -/
@@ -145,15 +197,30 @@ theorem max_zero_encloses
   simpa only [toReal_maximum, (LawfulBoundOps.toReal_zero (α := α))] using
     And.intro (max_le_max h.1 le_rfl) (max_le_max h.2 le_rfl)
 
+end
+end TorchLean.CROWN.Graph
+
+namespace TorchLean.CROWN.LayerNorm
+noncomputable section
+open TorchLean.CROWN.Graph
+open TorchLean.Tensor
+open TorchLean.CROWN.BoundOps
+open TorchLean.Normalization
+open TorchLean.CROWN.LawfulBoundOps (toReal_maximum)
+open scoped BigOperators
+variable {α : Type} [Context α]
+variable [Storage α] [BoundOps α] [LawfulBoundOps α]
+local notation "value" => LawfulBoundOps.toReal (α := α)
+
 /--
 For a nonempty row whose bounds `lo` and `hi` enclose row `row` of `x`, a successful
-`layerNormRow?` encloses that row of the real `Tensor.layerNorm` over the last axis.
+`row?` encloses that row of the real `Tensor.layerNorm` over the last axis.
 
 The real side reads `gamma`, `beta` and `epsilon` through `LawfulBoundOps.toReal`, and the
 `LawfulBoundOps` laws supply the exact interpretation of zero and one. The statement assumes only
 the input enclosure and the scalar operation laws.
 -/
-theorem layerNormRow?_encloses [NonlinearBoundOps α]
+theorem row?_encloses [NonlinearBoundOps α]
     [LawfulNonlinearBoundOps α]
     {m n : Nat} (hn : 0 < n)
     (lo hi gamma beta : Tensor α [n]) (epsilon : α)
@@ -161,13 +228,13 @@ theorem layerNormRow?_encloses [NonlinearBoundOps α]
     (hx : ∀ j, value (lo.getScalar j) ≤ Tensor.get2 x row j ∧
       Tensor.get2 x row j ≤ value (hi.getScalar j))
     {outLo outHi : Tensor α [n]}
-    (hout : layerNormRow? lo hi gamma beta epsilon = some (outLo, outHi)) :
+    (hout : LayerNorm.row? lo hi gamma beta epsilon = some (outLo, outHi)) :
     ∀ j,
       let y := Tensor.get2 (Tensor.layerNorm x [⟨1, Nat.one_lt_two⟩]
         (Tensor.ofFn fun k : Fin n => value (gamma.getScalar k))
         (Tensor.ofFn fun k : Fin n => value (beta.getScalar k)) (value epsilon)) row j
       value (outLo.getScalar j) ≤ y ∧ y ≤ value (outHi.getScalar j) := by
-  unfold layerNormRow? at hout
+  unfold LayerNorm.row? at hout
   obtain ⟨_, _, hout⟩ := Option.bind_eq_some_iff.mp hout
   split at hout
   · contradiction
@@ -175,7 +242,7 @@ theorem layerNormRow?_encloses [NonlinearBoundOps α]
     obtain ⟨⟨meanLo, meanHi⟩, hmean, hout⟩ := Option.bind_eq_some_iff.mp hout
     have hE (f : Fin n → ℝ) : (∑ k, f k) / n = 𝔼 k, f k := by
       rw [Fintype.expect_eq_sum_div_card, Fintype.card_fin]
-    have hmeanBounds := rowMean?_encloses hn _ _ hx hmean
+    have hmeanBounds := Interval.mean?_encloses hn _ _ hx hmean
     rw [hE] at hmeanBounds
     dsimp only at hout
     -- Subtracting the mean bounds encloses the centered row.
@@ -189,7 +256,7 @@ theorem layerNormRow?_encloses [NonlinearBoundOps α]
     obtain ⟨_, _, hout⟩ := Option.bind_eq_some_iff.mp hout
     obtain ⟨⟨centerMeanLo, centerMeanHi⟩, hcenterMean, hout⟩ :=
       Option.bind_eq_some_iff.mp hout
-    have hcenterMeanBounds := rowMean?_encloses hn _ _ hcentered hcenterMean
+    have hcenterMeanBounds := Interval.mean?_encloses hn _ _ hcentered hcenterMean
     -- The centered row has mean zero, so subtracting its mean bounds again still encloses it.
     have h0 : ∑ j, (Tensor.get2 x row j - 𝔼 k, Tensor.get2 x row k) = 0 :=
       Fintype.sum_balance (Tensor.get2 x row)
@@ -209,9 +276,9 @@ theorem layerNormRow?_encloses [NonlinearBoundOps α]
       Option.bind_eq_some_iff.mp hout
     -- The mean of the squared bounds encloses the variance, then clamp at zero and add `epsilon`.
     have hsquared (j : Fin n) :=
-      square_encloses (hrecentered j).1 (hrecentered j).2
-    have hvarianceBounds := rowMean?_encloses hn _ _
-      (fun j => by simpa only [Tensor.getScalar_ofFn, squareBounds] using hsquared j) hvariance
+      Interval.square_encloses (hrecentered j).1 (hrecentered j).2
+    have hvarianceBounds := Interval.mean?_encloses hn _ _
+      (fun j => by simpa only [Tensor.getScalar_ofFn, Interval.square] using hsquared j) hvariance
     rw [hE] at hvarianceBounds
     change value varianceLo ≤ TorchLean.var (Tensor.get2 x row) ∧
       TorchLean.var (Tensor.get2 x row) ≤ value varianceHi at hvarianceBounds
@@ -219,14 +286,14 @@ theorem layerNormRow?_encloses [NonlinearBoundOps α]
     rw [max_eq_left (var_nonneg (Tensor.get2 x row))] at hclamped
     have hstabilized := shift_encloses (bias := epsilon) hclamped.1 hclamped.2
     obtain ⟨stabilized, hstabilizedCheck, hout⟩ := Option.bind_eq_some_iff.mp hout
-    have hstabilizedEq := finiteBounds?_eq_of_eq_some hstabilizedCheck
+    have hstabilizedEq := Interval.ofFiniteEndpoints?_eq_of_eq_some hstabilizedCheck
     subst stabilized
     obtain ⟨⟨denominatorLo, denominatorHi⟩, hdenominator, hout⟩ :=
       Option.bind_eq_some_iff.mp hout
     -- The square root of the bounds clamped at zero encloses the real root of the sum.
     have hsqrtInput := max_zero_encloses hstabilized
-    have hdenominatorBounds := LawfulNonlinearBoundOps.sqrtBounds_enclosure
-      (finiteBounds?_bind_eq_some hdenominator) hsqrtInput.1 hsqrtInput.2
+    have hdenominatorBounds := LawfulNonlinearBoundOps.encloses.sqrt
+      (Interval.ofFiniteEndpoints?_bind_eq_some hdenominator) hsqrtInput
     rw [sqrt_max_zero] at hdenominatorBounds
     split at hout
     · contradiction
@@ -246,18 +313,16 @@ theorem layerNormRow?_encloses [NonlinearBoundOps α]
       simp only [Tensor.getScalar_ofFn]
       have hj := hpoint j
       obtain ⟨⟨lower, upper⟩, hdivide, hj⟩ := Option.bind_eq_some_iff.mp hj
-      have hquotient := LawfulNonlinearBoundOps.divBounds_enclosure
-        (finiteBounds?_bind_eq_some hdivide)
-        (hcentered j).1 (hcentered j).2 hdenominatorBounds.1 hdenominatorBounds.2
+      have hquotient := LawfulNonlinearBoundOps.encloses.div
+        (Interval.ofFiniteEndpoints?_bind_eq_some hdivide) (hcentered j) hdenominatorBounds
       have hscaled := scale_encloses (scale := gamma.getScalar j)
         hquotient.1 hquotient.2
       obtain ⟨scaled, hscaledCheck, hj⟩ := Option.bind_eq_some_iff.mp hj
-      have hscaledEq := finiteBounds?_eq_of_eq_some hscaledCheck
+      have hscaledEq := Interval.ofFiniteEndpoints?_eq_of_eq_some hscaledCheck
       subst scaled
       have hshifted := shift_encloses (bias := beta.getScalar j) hscaled.1 hscaled.2
-      have hfinal := finiteBounds?_eq_of_eq_some hj
+      have hfinal := Interval.ofFiniteEndpoints?_eq_of_eq_some hj
       simpa only [← hfinal] using hshifted
 
 end
-
-end TorchLean.CROWN.Graph
+end TorchLean.CROWN.LayerNorm

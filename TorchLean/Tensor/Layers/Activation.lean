@@ -25,19 +25,24 @@ torch parameters with defaults are plain arguments here, with none: the slope of
 (torch's `negative_slope=0.01`) and the `alpha` of `elu` (torch's `1.0`). Over ℝ `softplus` is
 torch's `log (1 + exp x)` at `beta=1`. For `x > 0` we evaluate `x + log1p (exp (-x))`, and the two
 can round differently: with glibc's `exp` and `log1p` they differ in the last place at `x = 0.01` in
-binary64. We keep no `threshold`. Above `x = 20` torch returns `x`, so in binary64 `softplus 25` is
-`25.000000000013888` where torch gives `25`. In binary32 the tail is under half an ulp of every
-`x > 20`, and the two agree. Softmax is eq. (1.4) of Blanchard, Higham and Higham with the shift
-`a = max x`. Log-softmax subtracts their log-sum-exp (4.1), which takes `log1p` of the shifted
+binary64. `softplus` keeps no `threshold`: above `x = 20` torch returns `x`, so in binary64
+`softplus 25` is `25.000000000013888` where torch gives `25`. In binary32 the tail is under half an
+ulp of every `x > 20`, and the two agree. `softplusWith x beta` is `softplus (x * beta) / beta`
+over ℝ, computed as `x + log1p (exp (-(x * beta))) / beta` where `x * beta > 0`, so a product that
+overflows leaves a finite result, and its slope is `0` at `beta = 0`, where torch's is `1 / 2`.
+`softplusThreshold x beta threshold` is torch's `softplus(x, beta, threshold)`, `x` where
+`x * beta` is above the threshold. Softmax is eq. (1.4) of Blanchard, Higham and Higham with the
+shift `a = max x`. Log-softmax subtracts their log-sum-exp (4.1), which takes `log1p` of the shifted
 exponentials with the maximum left out. Barron, Gnanapragasam and Tschannen's eq. (5) also leaves
 the maximum out but applies a softplus to the log-sum-exp of the others, which matches ours over ℝ
 at a finite maximum.
 
 Two checks in `TorchLeanTest/Interop/IRPyTorch.lean` run the module that `TorchLean.PyTorch.emit`
-writes. In binary64, `torch.nn.functional.gelu` with `approximate='tanh'` gives the words of
-`geluTanh` at `±0`, a NaN at a NaN, and values within a relative `1e-12` of ours at `±1` and `±30`.
-In binary64 and binary32, `torch.relu` gives our words at `+0`, `±1` and `±∞` and a NaN at a NaN.
-At `-0` it keeps the sign, so the emitted module adds `+0.0` to reach the `+0` of `relu`.
+writes. In binary64, `torch.nn.functional.gelu` with `approximate='tanh'` returns the bit
+representation of `geluTanh` at `±0`, a NaN at a NaN, and values within a relative `1e-12` of ours
+at `±1` and `±30`. In binary64 and binary32, `torch.relu` returns our bits at `+0`, `±1` and `±∞`
+and a NaN at a NaN. At `-0` it keeps the sign, so the emitted module adds `+0.0` to reach the `+0`
+of `relu`.
 
 The formulas and conventions follow these references:
 
@@ -68,7 +73,7 @@ open FloatLib.Numerics (MathFunctions)
 
 namespace TorchLean.Activation
 
-/-- Activation functions with a parameter-free pointwise interpretation.
+/-- Pointwise activation functions, the last three with rational parameters.
 
 Model specifications and the public model builders share this type. Keeping the choice in the
 specification layer stops a configuration string from silently selecting the wrong semantics.
@@ -85,6 +90,14 @@ inductive Kind where
   | tanh
   /-- Logistic sigmoid. -/
   | sigmoid
+  /-- Each entry clamped to `[minVal, maxVal]`, PyTorch's `nn.Hardtanh(minVal, maxVal)`;
+  `hardtanh 0 6` is `nn.ReLU6()`, MobileNetV2's `min(max(x, 0), 6)`. -/
+  | hardtanh (minVal maxVal : Rat)
+  /-- `leakyReLU` with slope `negativeSlope` below zero, PyTorch's `nn.LeakyReLU(negativeSlope)`
+  (its default slope is `0.01`). -/
+  | leakyReLU (negativeSlope : Rat)
+  /-- `elu x alpha 1 1`, PyTorch's `nn.ELU(alpha)` (its default `alpha` is `1`). -/
+  | elu (alpha : Rat)
 deriving Repr, DecidableEq
 
 variable {α : Type} [Storage α] [Context α]
@@ -107,7 +120,7 @@ def relu {α : Type} [Zero α] [Max α] [BEq α] (x : α) : α :=
   if x == 0 then 0 else Max.max x 0
 
 /-- The zero branch of `relu` agrees with `max x 0` on a linearly ordered scalar. -/
-@[simp] theorem relu_zero_branch_eq_max {α : Type} [LinearOrder α] [Zero α] (x : α) :
+theorem relu_zero_branch_eq_max {α : Type} [LinearOrder α] [Zero α] (x : α) :
     (if x == 0 then (0 : α) else max x 0) = max x 0 := by
   by_cases hx : x = 0 <;> simp [hx]
 
@@ -183,7 +196,8 @@ def geluKappa {α : Type} [RatCast α] : α :=
 `0.5 x (1 + tanh (β (x + κ x³)))` with `β = geluBeta` and `κ = geluKappa`, one operation after
 another in the order of PyTorch's CPU kernel at capability level `DEFAULT`.
 
-PyTorch's default `nn.GELU()` is the exact erf form, `Tensor.gelu`. Over the reals this is the tanh
+PyTorch's default `nn.GELU()` is the exact erf form, `Tensor.gelu x`, and this formula is
+`Tensor.gelu x .tanh` (`GELUApproximation.Formula.tanh`). Over the reals this is the tanh
 approximation of Hendrycks and Gimpel with its constants `√(2 / π)` and `0.044715`
 (`TorchLean.Activation.geluTanh_real`). PyTorch rounds `√(2 / π)` once to binary64 and then to the
 computation type. Once `tanh` rounds to `-1`, a finite negative input gives `-0`, as PyTorch's
@@ -191,7 +205,7 @@ order does. At `±∞` the result is the limit, `+∞` or `-0`. At `-∞` PyTorc
 `-∞ · 0`, a NaN.
 -/
 def geluTanh {α : Type} [Context α] (x : α) : α :=
-  if Context.isInf x then (if x > 0 then x else -0) else
+  if Algebraic.isInf x then (if x > 0 then x else -0) else
   let inner := geluBeta * (x + geluKappa * (x * x * x))
   (Rat.cast (1 / 2) : α) * x * (1 + MathFunctions.tanh inner)
 
@@ -200,7 +214,7 @@ def geluTanh {α : Type} [Context α] (x : α) : α :=
 is dropped where `TorchLean.Numeric.tanhDeriv u` is zero. At `±∞` it is the limit, `1` or
 `-0`, which the slope approaches from below at `-∞`. -/
 def geluTanhDeriv {α : Type} [Context α] (x : α) : α :=
-  if Context.isInf x then (if x > 0 then 1 else -0) else
+  if Algebraic.isInf x then (if x > 0 then 1 else -0) else
   let two : α := (1 : α) + (1 : α)
   let three : α := (1 : α) + (1 : α) + (1 : α)
   let inner := geluBeta * (x + geluKappa * (x * x * x))
@@ -221,7 +235,7 @@ sigmoid, underflows. At `±∞` the result is the limit, `+∞` or `-0`. At `-�
 would compute `-∞ · 0`, a NaN.
 -/
 def silu (x : α) : α :=
-  if Context.isInf x then (if x > 0 then x else -0) else
+  if Algebraic.isInf x then (if x > 0 then x else -0) else
   if x > 0 then x * Context.sigmoid x
   else
     let r := MathFunctions.exp (x / 2)
@@ -235,7 +249,7 @@ because forming sigmoid and its slope separately could underflow both before the
 infinity its branch would compute `∞ · 0`, a NaN.
 -/
 def siluDeriv (x : α) : α :=
-  if Context.isInf x then (if x > 0 then 1 else -0) else
+  if Algebraic.isInf x then (if x > 0 then 1 else -0) else
   if x > 0 then Context.sigmoid x + x * Numeric.sigmoidDeriv x
   else
     let r := MathFunctions.exp (x / 2)
@@ -247,16 +261,51 @@ def siluDeriv (x : α) : α :=
 $\operatorname{softplus}(x)=\log(1+\exp(x))$.
 
 The positive branch uses the equivalent expression $x+\log(1+\exp(-x))$, which keeps a finite
-floating-point input finite when `exp(x)` would overflow. TorchLean uses this one-argument,
-unit-scale softplus throughout.
+floating-point input finite when `exp(x)` would overflow. `softplusWith` scales it by `beta`
+and `softplusThreshold` adds torch's linear tail.
 
-PyTorch analogy: `torch.nn.functional.softplus`.
+PyTorch analogy: `torch.nn.functional.softplus` at `beta = 1` without the threshold.
 -/
 def softplus (x : α) : α :=
   if x > 0 then
     x + Context.log1p (MathFunctions.exp (-x))
   else
     Context.log1p (MathFunctions.exp x)
+
+/-- Softplus at the scale `beta`: over ℝ `softplus (x * beta) / beta`, that is
+`log (1 + exp (x * beta)) / beta` (`softplusWith_eq_div`), and `0` at `beta = 0`. It is computed
+with the branches of `softplus` at `u = x * beta`: `x + log (1 + exp (-u)) / beta` where `u > 0`
+and `log (1 + exp u) / beta` elsewhere. The positive branch adds `x` itself, so a product `u` that
+overflows leaves a representable result: in binary64 at `x = 2^1023` and `beta = 2` it is `x`,
+where the rounded `softplus (x * beta) / beta` is `+∞`. At an infinite `beta` it is the limit as
+`|beta|` grows wherever `x * beta` is not a NaN: `1` at `x = 1` and `beta = +∞`, where the rounded
+`softplus (x * beta) / beta` is the NaN `∞ / ∞`, and `+0` at `x = -1`.
+
+PyTorch analogy: `torch.nn.functional.softplus(x, beta)` without its threshold.
+-/
+def softplusWith (x beta : α) : α :=
+  let u := x * beta
+  if u > 0 then x + Context.log1p (MathFunctions.exp (-u)) / beta
+  else Context.log1p (MathFunctions.exp u) / beta
+
+/-- Derivative of `softplusWith` in `x`: `Context.sigmoid (x * beta)`, and `0` at `beta = 0`, where
+the forward is the constant `0` over ℝ and the infinity `log 2 / beta` at a finite `x` in IEEE
+formats. PyTorch gives the slope `1 / 2` there. -/
+def softplusWithDeriv (x beta : α) : α :=
+  if Algebraic.isZero beta then 0 else Context.sigmoid (x * beta)
+
+/-- Softplus at the scale `beta` with a linear tail: `x` where `x * beta` is above `threshold`, and
+`softplusWith x beta` elsewhere, a NaN `x * beta` included.
+
+PyTorch analogy: `torch.nn.functional.softplus(x, beta, threshold)`.
+-/
+def softplusThreshold (x beta threshold : α) : α :=
+  if x * beta > threshold then x else softplusWith x beta
+
+/-- Derivative of `softplusThreshold` in `x` where `x * beta` is not at the threshold: `1` above the
+threshold and `softplusWithDeriv x beta` elsewhere. -/
+def softplusThresholdDeriv (x beta threshold : α) : α :=
+  if x * beta > threshold then 1 else softplusWithDeriv x beta
 
 /-- A smooth log surrogate:
 
@@ -265,11 +314,11 @@ $\operatorname{safe\_log}(x;\varepsilon)=\log(\operatorname{softplus}(x)+\vareps
 For `ε > 0` the argument of the logarithm is positive at every `x`, so a log-like term needs no
 side condition that its input be strictly positive.
 -/
-def safeLog (x : α) (ε : α := Context.defaultEpsilon) : α :=
+def safeLogSoftplus (x : α) (ε : α := Algebraic.defaultEpsilon) : α :=
   MathFunctions.log (softplus x + ε)
 
-/-- Derivative of `safeLog`. -/
-def safeLogDeriv (x : α) (ε : α := Context.defaultEpsilon) : α :=
+/-- Derivative of `safeLogSoftplus`. -/
+def safeLogSoftplusDeriv (x : α) (ε : α := Algebraic.defaultEpsilon) : α :=
   Context.sigmoid x / (softplus x + ε)
 
 /-- A smooth absolute value surrogate:
@@ -279,8 +328,8 @@ $\operatorname{smooth\_abs}(x;\varepsilon)=\sqrt{x^2+\varepsilon}$.
 For `ε > 0` it has the shape of `abs` and is differentiable at `0`. We factor out the scale
 `max |x| (sqrt |ε|)` before squaring, so a large finite `x` does not overflow `x * x`.
 -/
-def smoothAbs (x : α) (ε : α := Context.defaultEpsilon) : α :=
-  let scale := max (MathFunctions.abs x) (MathFunctions.sqrt (MathFunctions.abs ε))
+def smoothAbs (x : α) (ε : α := Algebraic.defaultEpsilon) : α :=
+  let scale := max (Algebraic.abs x) (MathFunctions.sqrt (Algebraic.abs ε))
   if scale == 0 || !(scale / scale == scale / scale) then
     MathFunctions.sqrt (x * x + ε)
   else
@@ -288,10 +337,20 @@ def smoothAbs (x : α) (ε : α := Context.defaultEpsilon) : α :=
     scale * MathFunctions.sqrt (normalized * normalized + (ε / scale) / scale)
 
 /-- Derivative of `smoothAbs`. -/
-def smoothAbsDeriv (x : α) (ε : α := Context.defaultEpsilon) : α :=
+def smoothAbsDeriv (x : α) (ε : α := Algebraic.defaultEpsilon) : α :=
   x / smoothAbs x ε
 
 end TorchLean.Activation
+
+namespace TorchLean.GELUApproximation.Formula
+
+/-- The tanh formula of GELU, `Activation.geluTanh`, with the pullback
+`Activation.geluTanhDeriv x * g`. -/
+instance tanh {α : Type} [Context α] : Formula α .tanh where
+  value := Activation.geluTanh
+  pullback x g := Activation.geluTanhDeriv x * g
+
+end TorchLean.GELUApproximation.Formula
 
 namespace TorchLean.Tensor
 
@@ -326,71 +385,164 @@ at `x` times the incoming gradient `seed`, with intermediate range loss repaired
 def Tensor.tanhBackward {s : Shape} (x seed : Tensor α s) : Tensor α s :=
   zipWith Numeric.tanhBackward x seed
 
-/-- Apply a parameter-free pointwise activation to a tensor. -/
+/-- Apply a pointwise activation to a tensor: the forward of its registered operator
+(`Activation.Kind.forward`), for hardtanh `Tensor.clampSelect` at `.interior`. The parameters of
+hardtanh, leaky ReLU and ELU are held constant (`Context.detach`), as the operator reads its frozen
+inputs. A cast constant has no tangent at the library's scalars, but `Context` states no law that
+`Context.detach` keeps a cast, so the detach is written here and the agreement with the operator
+holds at every scalar. -/
 def Activation.Kind.apply {s : Shape} : Kind → Tensor α s → Tensor α s
   | .relu => Tensor.relu
-  | .geluTanh => Tensor.map Activation.geluTanh
+  | .geluTanh => (Tensor.gelu · .tanh)
   | .silu => Tensor.map Activation.silu
   | .tanh => Tensor.tanh
   | .sigmoid => Tensor.sigmoid
-
-/-- Apply the derivative selected by a parameter-free pointwise activation. -/
-def Activation.Kind.deriv {s : Shape} : Kind → Tensor α s → Tensor α s
-  | .relu => Tensor.map reluDeriv
-  | .geluTanh => Tensor.map geluTanhDeriv
-  | .silu => Tensor.map siluDeriv
-  | .tanh => Tensor.map Numeric.tanhDeriv
-  | .sigmoid => Tensor.map Numeric.sigmoidDeriv
+  | .hardtanh minVal maxVal => fun x =>
+      Tensor.clampSelect x (Tensor.full _ (Context.detach (minVal : α)))
+        (Tensor.full _ (Context.detach (maxVal : α)))
+  | .leakyReLU negativeSlope => Tensor.map fun x =>
+      Activation.leakyReLU x (Context.detach (negativeSlope : α))
+  | .elu alpha => Tensor.map fun x =>
+      Activation.elu x (Context.detach (alpha : α)) (Context.detach 1) (Context.detach 1)
 
 /-!
 ## Softmax on tensors
 
 These are the kernels behind `TorchLean.Tensor.softmax` and `TorchLean.Tensor.logSoftmax`
 (`TorchLean.Tensor.Layers.Softmax`): the vector kernels act on one fiber, and the last-axis
-kernels recurse over the outer dimensions and apply them to every row.
+kernels recurse over the outer dimensions and apply them to every row. The last-axis log-softmax
+`LogSoftmax.innermost` takes a normalizer and is in `TorchLean.Tensor.Layers.Softmax`, beside the
+two-level one.
 -/
 
-/-- The index of the first strict maximum of a vector: log-softmax and `logsumexp` shift by its
-entry, and the softmax VJP and the log-softmax JVP and VJP single out its coordinate. One left fold
-from index `0` moves to a strictly larger entry, so a NaN at index `0` is kept and a later NaN is
-passed over. On a vector whose entries equal themselves it is `Tensor.argmax`
-(`Softmax.pivot_eq_argmax`). -/
+/-- The maximum of a nonempty vector as a scalar tensor: the fold of the IEEE `Context.maximum`
+from the first coordinate through the others, which is `reduce .max` over the one axis
+(`Softmax.maxVec_eq_reduce`). Softmax, log-softmax and `logsumexp` shift by the entry at `pivot`
+instead, which is this maximum on a vector without NaN. -/
+def Softmax.maxVec {n : Nat} (t : Tensor α [Nat.succ n]) : Tensor α .scalar :=
+  let first : α := t.getScalar ⟨0, Nat.succ_pos n⟩
+  let maximum : α :=
+    (List.finRange n).foldl (fun acc i => Context.maximum acc (t.getScalar i.succ)) first
+  Tensor.scalar maximum
+
+/-- `Softmax.maxVec` is the maximum over the one axis of a vector, from its first entry. -/
+theorem Softmax.maxVec_eq_reduce {n : Nat} (t : Tensor α [n + 1]) :
+    maxVec t =
+      castShape (reduce .max t [⟨0, by simp [Shape.rank_eq_length]⟩] false
+        (fun _ d hd => by
+          rw [List.mem_singleton] at hd
+          subst hd
+          exact Nat.succ_pos n))
+        ((Shape.eraseAxes_singleton _ _).trans rfl) := by
+  apply eq_castShape_of_index
+  intro c c' _
+  obtain ⟨⟩ := c
+  rw [maxVec, reduce_max_apply]
+  simp only [getScalar_eq_apply]
+  refine (scalar_apply _).trans (Option.some_injective _ ?_)
+  have hpos : ∀ d ∈ [(⟨0, by simp [Shape.rank_eq_length]⟩ : Fin (Shape.rank [n + 1]))],
+      0 < Shape.extent [n + 1] d := fun d hd => by
+    rw [List.mem_singleton] at hd
+    subst hd
+    exact Nat.succ_pos n
+  refine (ReduceOrder.fold_leftFold_merge (Nat.succ_pos n) Context.maximum
+    fun i => t (i, PUnit.unit)).symm.trans (Eq.trans ?_
+      (ReduceOrder.fold_leftFold_merge (Shape.size_selectAxes_pos hpos) Context.maximum
+        fun i => t (Shape.reduceSource [n + 1] [⟨0, by simp [Shape.rank_eq_length]⟩] false c'
+          (Shape.Coord.unlinearize i))))
+  rw [ReduceOrder.fold_leftFold, ReduceOrder.fold_leftFold]
+  refine (foldl_finRange_size_singleton (n + 1) _ _).trans ?_
+  refine foldl_finRange_congr (t := [n + 1])
+    (Shape.selectAxes_singleton [n + 1] ⟨0, by simp [Shape.rank_eq_length]⟩).symm
+    (fun acc (r : Shape.Coord [n + 1]) =>
+      Option.merge Context.maximum acc (some (t (r.1, PUnit.unit))))
+    (fun acc r => Option.merge Context.maximum acc
+      (some (t (Shape.reduceSource [n + 1] [⟨0, by simp [Shape.rank_eq_length]⟩] false c' r))))
+    ?_ none
+  intro acc r r' hrr
+  refine congrArg (fun v => Option.merge Context.maximum acc (some v)) ?_
+  show t _ = t _
+  congr 1
+  refine Shape.Coord.ext_index (s := [n + 1]) ?_
+  intro k hk
+  match k, hk with
+  | 0, hk =>
+    rw [Shape.index_reduceSource, dite_eq_left hk, ite_eq_left (List.mem_singleton_self _),
+      Shape.sortedAxes_singleton, List.idxOf_cons_self]
+    exact hrr 0
+  | k + 1, hk =>
+    exact absurd hk (by
+      simp only [Shape.rank_eq_length, List.length_cons, List.length_nil]
+      omega)
+
+/-- Whether an optional softmax mask allows the coordinate `j`; without a mask every coordinate is
+allowed. -/
+def Softmax.allowed {n : Nat} (mask : Option (Tensor Bool [n])) (j : Fin n) : Bool :=
+  mask.all (·.getScalar j)
+
+/-- The first strict maximum among the coordinates of `t` that `mask` allows, or `none` when it
+allows none. One left fold from the first allowed coordinate moves to a strictly larger allowed
+entry, so a NaN there is kept and a later NaN is passed over. -/
+def Softmax.pivot? {n : Nat} (t : Tensor α [n]) (mask : Option (Tensor Bool [n]) := none) :
+    Option (Fin n) :=
+  (List.finRange n).foldl (fun best i =>
+    if allowed mask i then
+      match best with
+      | none => some i
+      | some current => some (if t.getScalar i > t.getScalar current then i else current)
+    else
+      best) none
+
+/-- Without a mask, the pivot of a nonempty vector is the left fold from index `0` that moves to a
+strictly larger entry. -/
+private theorem Softmax.pivot?_none_eq_foldl {n : Nat} (t : Tensor α [n]) (h : 0 < n) :
+    pivot? t none = some ((List.finRange n).foldl
+      (fun best j => if t.getScalar j > t.getScalar best then j else best) ⟨0, h⟩) := by
+  obtain ⟨m, rfl⟩ : ∃ m, n = m + 1 := ⟨n - 1, by omega⟩
+  have hstep : ∀ (best : Fin (m + 1)) (i : Fin (m + 1)),
+      (if allowed none i then
+        match some best with
+        | none => some i
+        | some current => some (if t.getScalar i > t.getScalar current then i else current)
+      else some best) = some (if t.getScalar i > t.getScalar best then i else best) :=
+    fun _ _ => rfl
+  have hfirst : (if t.getScalar 0 > t.getScalar ⟨0, h⟩ then (0 : Fin (m + 1)) else ⟨0, h⟩) =
+      (0 : Fin (m + 1)) := by
+    split <;> rfl
+  unfold pivot?
+  rw [List.finRange_succ, List.foldl_cons, List.foldl_cons, hfirst]
+  exact List.foldl_hom some hstep
+
+/-- The index of the first strict maximum of a vector, the pivot `Softmax.pivot?` without a mask,
+which a nonempty vector has (`Softmax.pivot?_none`): log-softmax and `logsumexp` shift by its
+entry, and the softmax VJP and the log-softmax JVP and VJP single out its coordinate. A NaN at
+index `0` is kept and a later NaN is passed over. On a vector whose entries equal themselves it is
+`Tensor.argmax` (`Softmax.pivot_eq_argmax`). -/
 def Softmax.pivot {n : Nat} (t : Tensor α [n]) (h : 0 < n := by simp) : Fin n :=
-  (List.finRange n).foldl (fun best j => if t.getScalar j > t.getScalar best then j else best)
-    ⟨0, h⟩
+  (pivot? t).getD ⟨0, h⟩
+
+/-- Without a mask, the pivot of a nonempty vector is `Softmax.pivot`. -/
+theorem Softmax.pivot?_none {n : Nat} (t : Tensor α [n]) (h : 0 < n) :
+    pivot? t none = some (pivot t h) := by
+  rw [pivot, pivot?_none_eq_foldl t h, Option.getD_some]
 
 /-- On a vector whose entries equal themselves, `Softmax.pivot` is `Tensor.argmax`. -/
 theorem Softmax.pivot_eq_argmax {n : Nat} (t : Tensor α [n]) (h : 0 < n)
     (hself : ∀ j, (t.getScalar j == t.getScalar j) = true) :
     Softmax.pivot t h = (Tensor.argmax t ⟨0, Nat.one_pos⟩ false h).item := by
-  rw [Tensor.item_argmax_vector, Softmax.pivot]
+  refine Eq.symm ((Tensor.item_argExtremum_vector _ t h).trans ?_)
   simp only [hself, Bool.not_true, Bool.false_or, Bool.true_and, decide_eq_true_eq]
-
-/-- The maximum of a nonempty vector as a scalar tensor: the fold of the IEEE `Context.maximum`
-seeded by the first coordinate, which is `reduce .max` over the one axis
-(`Softmax.maxVec_eq_reduce`). The stable softmax kernel `vec` shifts by it,
-while log-softmax and `logsumexp` shift by the entry at `pivot`. -/
-def Softmax.maxVec {n : Nat} (t : Tensor α [Nat.succ n]) : Tensor α .scalar :=
-  let first : α := t.getScalar ⟨0, Nat.succ_pos n⟩
-  let maximum : α :=
-    (List.finRange (Nat.succ n)).foldl
-      (fun acc i => Context.maximum acc (t.getScalar i))
-      first
-  Tensor.scalar maximum
-
-/-- The exponentials of a vector shifted by its maximum `maxVec`, the weights that the stable
-softmax kernel `vec` normalizes. -/
-def Softmax.maxShiftedExpVec {n : Nat}
-    (t : Tensor α [Nat.succ n]) : Tensor α [Nat.succ n] :=
-  Tensor.exp (t - Tensor.full _ (maxVec t).item)
+  rw [pivot, pivot?_none_eq_foldl t h, Option.getD_some]
 
 /-- Normalize finite weights without requiring their sum to fit in the output format.
 
 We keep the ordinary left fold unless it loses range or swallows a nonzero term. In that case the
 whole sum and the quotients are replayed over finite rational coefficient trees before each output
-is rounded, which also keeps the derivatives that nested scalars carry. Nonfinite inputs and
-carriers without coefficient conversion use the ordinary formula, and a sum that is exactly zero
-is not repaired. Information lost in forming the weights cannot be recovered here.
+is rounded, which also keeps the derivatives that nested scalars carry. At `Dual α` an output keeps
+its ordinary primal where only the tangent of the sum loses range
+(`Numeric.QuotientArithmetic.merge`). Nonfinite inputs and carriers without coefficient conversion
+use the ordinary formula, and a sum that is exactly zero is not repaired. Information lost in
+forming the weights cannot be recovered here.
 -/
 def Softmax.normalizeWeights {n : Nat} (values : Tensor α [n]) : Tensor α [n] :=
   let ops := (inferInstance : Numeric.QuotientArithmetic α)
@@ -409,7 +561,7 @@ def Softmax.normalizeWeights {n : Nat} (values : Tensor α [n]) : Tensor α [n] 
         let total ← Tensor.foldl (fun accumulated value => do
           let total ← accumulated
           let term ← ops.encode value
-          pure (Numeric.QuotientCoefficients.add total term)) (some zero) values
+          pure (Numeric.CoefficientTree.add total term)) (some zero) values
         if total.primal == 0 then none
         else
           pure (Tensor.ofFn fun i =>
@@ -417,54 +569,99 @@ def Softmax.normalizeWeights {n : Nat} (values : Tensor α [n]) : Tensor α [n] 
             match ops.encode (values.getScalar i) with
             | none => original
             | some value =>
-                let coefficients := Numeric.QuotientCoefficients.div value total
+                let coefficients := Numeric.CoefficientTree.div value total
                 let candidate := (ops.decode coefficients).getD original
-                if coefficients.primal == 0 && original == 0 then
-                  ops.copyPrimal original candidate
-                else candidate)
+                ops.merge (flags ||| (stalled || denominator == 0).toNat) original
+                  (if coefficients.primal == 0 && original == 0 then
+                    ops.copyPrimal original candidate
+                  else candidate))
       repaired.getD ordinary
 
-/-- Softmax of one fiber, a length-`n` vector: the kernel that `Tensor.softmax` applies along
-its axis.
+/-- The numerators that `Softmax.vec` normalizes: the exponential of every allowed entry shifted by
+the entry at `p`, and zero at a blocked entry, the `exp (-∞)` of PyTorch's
+`masked_fill(~mask, -inf)`. -/
+def Softmax.shiftedExp {n : Nat} (t : Tensor α [n]) (mask : Option (Tensor Bool [n])) (p : Fin n) :
+    Tensor α [n] :=
+  Tensor.ofFn fun j =>
+    if allowed mask j then MathFunctions.exp (t.getScalar j - t.getScalar p) else 0
+
+/-- Softmax of one fiber, a length-`n` vector, over the coordinates that `mask` allows: the kernel
+that `Tensor.softmax` applies along its axis, with or without a mask.
 
 Numerical stability:
 
 The definition is the standard stabilized form
-$\operatorname{softmax}(x)_i=\exp(x_i-m)/\sum_j\exp(x_j-m)$, where $m=\max_i x_i$. Subtracting the
-maximum bounds the exponentials by one, but in low precision their sum can overflow or stop growing.
-When finite coefficient conversion is available, the shared normalizer `Softmax.normalizeWeights`
-repairs that denominator too.
+$\operatorname{softmax}(x)_i=\exp(x_i-m)/\sum_j\exp(x_j-m)$, where $m$ is the largest allowed
+entry, read at `Softmax.pivot?`. Subtracting it bounds the exponentials by one, but in low precision
+their sum can overflow or stop growing. When finite coefficient conversion is available, the shared
+normalizer `Softmax.normalizeWeights` repairs that denominator too. In a binary format a NaN or a
+`+∞` among the allowed entries makes every output NaN, as the maximum fold of PyTorch does, and a
+`-∞` beside a finite allowed entry gets weight zero.
+
+A blocked entry has a zero numerator, so weight zero where the allowed entries are finite, and a
+vector without an allowed entry gives zeros, matching PyTorch SDPA and the LibTorch CUDA attention
+bridge (`TorchLean/NN/Backend/LibTorch.lean`).
 -/
-def Softmax.vec {n : Nat} (t : Tensor α [n]) : Tensor α [n] :=
-  match n with
-  | 0 => t
-  | Nat.succ _ =>
-      Softmax.normalizeWeights (maxShiftedExpVec t)
+def Softmax.vec {n : Nat} (t : Tensor α [n]) (mask : Option (Tensor Bool [n]) := none) :
+    Tensor α [n] :=
+  match pivot? t mask with
+  | none => Tensor.full _ 0
+  | some p => normalizeWeights (shiftedExp t mask p)
 
-/-- Softmax along the last axis (recurses over outer dimensions).
+/-- Softmax along the last axis (recurses over outer dimensions), over the coordinates that
+`mask` allows.
 
-PyTorch analogy: `torch.softmax(x, dim=-1)`.
+PyTorch analogy: `torch.softmax(x.masked_fill(~mask, -inf), dim=-1)`, with zeros on a row
+without an allowed entry.
 
-For `s = .scalar` we return `1` (there is only one coordinate). For higher-rank tensors we keep
-the outer structure and apply `Softmax.vec` at the last axis.
+For `s = .scalar` we return `1` (there is only one coordinate) where the mask allows it and `0`
+otherwise. For higher-rank tensors we keep the outer structure and apply `Softmax.vec` to every
+last-axis row and the row of the mask.
 -/
-def Softmax.innermost : {s : Shape} → Tensor α s → Tensor α s :=
-  Tensor.lastAxisMap 1 fun _ => Softmax.vec
+def Softmax.innermost :
+    {s : Shape} → Tensor α s → (mask : Option (Tensor Bool s) := none) → Tensor α s
+  | .scalar, _x, mask => Tensor.scalar (if mask.all Tensor.item then 1 else 0)
+  | .dim _ .scalar, x, mask => vec x mask
+  | .dim n inner, x, mask =>
+      Tensor.stackLeading fun i : Fin n =>
+        innermost (s := inner) (Tensor.unstack x i) (mask.map (Tensor.unstack · i))
 
-/-- Last-axis softmax at a coordinate: the softmax of the row through it, `1` on a scalar. -/
-theorem Softmax.innermost_apply {s : Shape} (x : Tensor α s) (p : s.Coord) :
-    Softmax.innermost x p =
-      if s = .scalar then 1
-      else (Softmax.vec (x.row p)).getScalar (Shape.Coord.getLast p) :=
-  Tensor.lastAxisMap_apply 1 (fun _ => Softmax.vec) x p
+/-- Last-axis softmax at a coordinate: the softmax of the row through it with the row of the mask,
+on a scalar `1` where the mask allows it and `0` otherwise. -/
+theorem Softmax.innermost_apply {s : Shape} (x : Tensor α s) (mask : Option (Tensor Bool s))
+    (p : s.Coord) :
+    innermost x mask p =
+      if s = .scalar then (if mask.all (· p) then 1 else 0)
+      else (vec (x.row p) (mask.map (·.row p))).getScalar (Shape.Coord.getLast p) := by
+  induction s with
+  | scalar => exact Tensor.scalar_apply _
+  | dim m s ih =>
+      rw [ite_eq_right (List.cons_ne_nil _ _)]
+      cases s with
+      | scalar =>
+          cases mask <;>
+            simp only [Option.map_none, Option.map_some, Tensor.row_vector,
+              Tensor.getScalar_eq_apply] <;>
+            rfl
+      | dim n s =>
+          cases m with
+          | zero => exact p.1.elim0
+          | succ m =>
+              obtain ⟨i, q⟩ := p
+              show (Tensor.stackLeading fun i => innermost (Tensor.unstack x i)
+                (mask.map (Tensor.unstack · i))) (i, q) = _
+              rw [Tensor.stackLeading_apply, ih _ _ _, ite_eq_right (List.cons_ne_nil _ _)]
+              cases mask <;> simp only [Option.map_none, Option.map_some] <;>
+                (repeat rw [Tensor.row_mk]) <;> rfl
 
 /-- Last-axis softmax on a matrix acts independently on each row. -/
 @[simp] theorem Softmax.unstack_innermost_matrix {rows columns : Nat}
-    (tensor : Tensor α [rows, columns]) (row : Fin rows) :
-    Tensor.unstack (innermost tensor) row =
-      vec (Tensor.unstack tensor row) := by
-  rw [show innermost tensor =
-    Tensor.dim (fun i => vec (Tensor.unstack tensor i)) by rfl]
+    (tensor : Tensor α [rows, columns]) (mask : Option (Tensor Bool [rows, columns]))
+    (row : Fin rows) :
+    Tensor.unstack (innermost tensor mask) row =
+      vec (Tensor.unstack tensor row) (mask.map (Tensor.unstack · row)) := by
+  rw [show innermost tensor mask = Tensor.stackLeading
+    (fun i => vec (Tensor.unstack tensor i) (mask.map (Tensor.unstack · i))) by rfl]
   simp
 
 /-- Form a centered softmax pullback from finite, unrounded gradient coefficients.
@@ -472,13 +669,13 @@ theorem Softmax.innermost_apply {s : Shape} (x : Tensor α s) (p : s.Coord) :
 Attention can pass the coefficients of its original contraction, so an overflowed tensor need not
 be encoded. If the original inputs cannot be encoded, the result is `none` and the caller keeps
 its ordinary result. -/
-@[noinline] def Softmax.pullbackCoefficients? {n : Nat}
+@[noinline] def Softmax.vecBackwardCoefficients? {n : Nat}
     (weights : Tensor α [n])
     (gradient : Fin n →
-      Option (Numeric.QuotientCoefficients (Numeric.QuotientArithmetic.depth α)))
-    (origin : Option (Numeric.QuotientCoefficients (Numeric.QuotientArithmetic.depth α))) :
+      Option (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α)))
+    (origin : Option (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α))) :
     Option (Fin n → Option
-      (Numeric.QuotientCoefficients (Numeric.QuotientArithmetic.depth α))) := do
+      (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α))) := do
   let ops := (inferInstance : Numeric.QuotientArithmetic α)
   let origin ← origin
   let zero ← ops.encode (0 : α)
@@ -486,33 +683,37 @@ its ordinary result. -/
     let total ← accumulated
     let weight ← ops.encode (weights.getScalar i)
     let upstream ← gradient i
-    pure (Numeric.QuotientCoefficients.add total
-      (Numeric.QuotientCoefficients.mul
-        (Numeric.QuotientCoefficients.sub upstream origin) weight))) (some zero)
+    pure (Numeric.CoefficientTree.add total
+      (Numeric.CoefficientTree.mul
+        (Numeric.CoefficientTree.sub upstream origin) weight))) (some zero)
   pure fun i => do
     let weight ← ops.encode (weights.getScalar i)
     let upstream ← gradient i
-    let difference := Numeric.QuotientCoefficients.sub
-      (Numeric.QuotientCoefficients.sub upstream origin) total
-    pure (Numeric.QuotientCoefficients.mul weight difference)
+    let difference := Numeric.CoefficientTree.sub
+      (Numeric.CoefficientTree.sub upstream origin) total
+    pure (Numeric.CoefficientTree.mul weight difference)
 
-/-- Decode a centered softmax pullback only after combining all finite coefficients. -/
-@[noinline] def Softmax.replayPullback? {n : Nat}
-    (weights ordinary : Tensor α [n])
+/-- Decode a centered softmax pullback only after combining all finite coefficients. `flags` are the
+conditions under which the caller replays, as range flags, so at `Dual α` the outputs keep the
+primals of `ordinary` where only the tangent arithmetic meets them
+(`Numeric.QuotientArithmetic.merge`). -/
+@[noinline] def Softmax.replayVecBackward? {n : Nat}
+    (weights ordinary : Tensor α [n]) (flags : Nat)
     (gradient : Fin n →
-      Option (Numeric.QuotientCoefficients (Numeric.QuotientArithmetic.depth α)))
-    (origin : Option (Numeric.QuotientCoefficients (Numeric.QuotientArithmetic.depth α))) :
+      Option (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α)))
+    (origin : Option (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α))) :
     Option (Tensor α [n]) := do
   let ops := (inferInstance : Numeric.QuotientArithmetic α)
-  let result ← Softmax.pullbackCoefficients? weights gradient origin
+  let result ← Softmax.vecBackwardCoefficients? weights gradient origin
   pure (Tensor.ofFn fun i =>
     match result i with
     | some coefficients =>
         let original := ordinary.getScalar i
         let candidate := (ops.decode coefficients).getD original
-        if coefficients.primal == 0 && original == 0 then
-          ops.copyPrimal original candidate
-        else candidate
+        ops.merge flags original
+          (if coefficients.primal == 0 && original == 0 then
+            ops.copyPrimal original candidate
+          else candidate)
     | none => ordinary.getScalar i)
 
 /-- The softmax pullback of one row, `weights ⊙ (c - ⟨c, weights⟩)` with the centered gradient
@@ -523,7 +724,7 @@ of two finite incoming gradients can overflow even when every final component fi
 the whole contraction avoids that intermediate as well as a spurious `0 * ∞` at a blocked weight.
 Nonfinite inputs and unsupported carriers use the ordinary formula.
 -/
-def Softmax.pullback {n : Nat} (weights gradient : Tensor α [n])
+def Softmax.vecBackward {n : Nat} (weights gradient : Tensor α [n])
     (anchor : α) : Tensor α [n] :=
   let centered := gradient - Tensor.full _ anchor
   let mean := Tensor.sum (centered * weights)
@@ -534,7 +735,10 @@ def Softmax.pullback {n : Nat} (weights gradient : Tensor α [n])
       let (_, flags) := ops.addWithFlags (ordinary.getScalar i) 0
       flags != 0) then ordinary
   else
-    (Softmax.replayPullback? weights ordinary
+    -- The range flags of the ordinary outputs are the conditions of the replay.
+    let flags := (List.finRange n).foldl
+      (fun flags i => flags ||| (ops.addWithFlags (ordinary.getScalar i) 0).2) 0
+    (Softmax.replayVecBackward? weights ordinary flags
       (fun i => ops.encode (gradient.getScalar i)) (ops.encode anchor)).getD ordinary
 
 /-- Backward/VJP for last-axis softmax.
@@ -550,32 +754,52 @@ $$
 \right).
 $$
 
-Before taking the weighted mean we subtract the upstream value at a maximal logit
-(`Softmax.pivot`) from every upstream coordinate. Over the reals the VJP is unchanged, because
+Before taking the weighted mean we subtract the upstream value at the largest allowed logit
+(`Softmax.pivot?`) from every upstream coordinate. Over the reals the VJP is unchanged, because
 the probabilities sum to one, and small derivatives survive when the dominant probability has
 rounded to one. No Jacobian is materialized, and a constant upstream vector becomes exactly zero
-before any multiplication or reduction.
+before any multiplication or reduction. A row without an allowed entry gives zeros, and a blocked
+entry, whose weight is zero, gives zero where the logits and the upstream gradient are finite.
 -/
-def Softmax.innermostBackward : {s : Shape} → Tensor α s → Tensor α s → Tensor α s
-  | .scalar, _x, _dY => Tensor.scalar 0
-  | .dim 0 .scalar, _x, dY => dY
-  | .dim (Nat.succ n) .scalar, x, dY =>
-      let pivot : Fin (Nat.succ n) := Softmax.pivot x
-      let y := Softmax.vec x
-      Softmax.pullback y dY (dY.getScalar pivot)
-  | .dim n inner, x, dY =>
-      Tensor.dim fun i : Fin n =>
+def Softmax.innermostBackward :
+    {s : Shape} → Tensor α s → Tensor α s → (mask : Option (Tensor Bool s) := none) → Tensor α s
+  | .scalar, _x, _dY, _mask => Tensor.scalar 0
+  | .dim _ .scalar, x, dY, mask =>
+      match pivot? x mask with
+      | none => Tensor.full _ 0
+      | some p => Softmax.vecBackward (vec x mask) dY (dY.getScalar p)
+  | .dim n inner, x, dY, mask =>
+      Tensor.stackLeading fun i : Fin n =>
         innermostBackward (s := inner)
-          (Tensor.unstack x i) (Tensor.unstack dY i)
+          (Tensor.unstack x i) (Tensor.unstack dY i) (mask.map (Tensor.unstack · i))
 
 /-- The last-axis softmax VJP at a coordinate: the VJP of the rows through it, `0` on a scalar. -/
 theorem Softmax.innermostBackward_apply {s : Shape} (x dY : Tensor α s)
-    (p : s.Coord) :
-    Softmax.innermostBackward x dY p =
+    (mask : Option (Tensor Bool s)) (p : s.Coord) :
+    innermostBackward x dY mask p =
       if s = .scalar then 0
-      else (Softmax.innermostBackward (x.row p) (dY.row p)).getScalar
-        (Shape.Coord.getLast p) :=
-  rowwise_apply Softmax.innermostBackward 0 (fun _ _ => rfl) (fun _ _ => rfl) x dY p
+      else (innermostBackward (x.row p) (dY.row p) (mask.map (·.row p))).getScalar
+        (Shape.Coord.getLast p) := by
+  induction s with
+  | scalar => exact Tensor.scalar_apply _
+  | dim m s ih =>
+      rw [ite_eq_right (List.cons_ne_nil _ _)]
+      cases s with
+      | scalar =>
+          cases mask <;>
+            simp only [Option.map_none, Option.map_some, Tensor.row_vector,
+              Tensor.getScalar_eq_apply] <;>
+            rfl
+      | dim n s =>
+          cases m with
+          | zero => exact p.1.elim0
+          | succ m =>
+              obtain ⟨i, q⟩ := p
+              show (Tensor.stackLeading fun i => innermostBackward (Tensor.unstack x i)
+                (Tensor.unstack dY i) (mask.map (Tensor.unstack · i))) (i, q) = _
+              rw [Tensor.stackLeading_apply, ih _ _ _ _, ite_eq_right (List.cons_ne_nil _ _)]
+              cases mask <;> simp only [Option.map_none, Option.map_some] <;>
+                (repeat rw [Tensor.row_mk]) <;> rfl
 
 /-
 ## Log-softmax (stable)
@@ -590,7 +814,7 @@ so an underflowing `exp` never leads to `log(0)`.
 -/
 
 /-- Log-softmax of one fiber, a length-`n` vector: the kernel that `Tensor.logSoftmax` applies
-along its axis.
+along its axis with its default normalizer `.oneLevel`.
 
 One maximal entry, the pivot, supplies the unit term of the normalizer. We sum the exponentials
 of the other shifted entries and apply `Context.log1p`, so a small tail is not lost in an addition
@@ -606,21 +830,9 @@ def LogSoftmax.vec {n : Nat} (t : Tensor α [n]) : Tensor α [n] :=
       let shifted := t - Tensor.full _ (t.getScalar pivot)
       let tail : Tensor α [Nat.succ n'] := Tensor.ofFn fun i =>
         if i = pivot then 0 else MathFunctions.exp (shifted.getScalar i)
-      let logDenom := if Context.isInf (t.getScalar pivot) then shifted.getScalar pivot
+      let logDenom := if Algebraic.isInf (t.getScalar pivot) then shifted.getScalar pivot
         else Context.log1p (Tensor.sum tail)
       shifted - Tensor.full _ logDenom
-
-/-- Log-softmax along the last axis (recurses over outer dimensions). -/
-def LogSoftmax.innermost : {s : Shape} → Tensor α s → Tensor α s :=
-  Tensor.lastAxisMap 0 fun _ => LogSoftmax.vec
-
-/-- Last-axis log-softmax at a coordinate: the log-softmax of the row through it, `0` on a
-scalar. -/
-theorem LogSoftmax.innermost_apply {s : Shape} (x : Tensor α s) (p : s.Coord) :
-    LogSoftmax.innermost x p =
-      if s = .scalar then 0
-      else (LogSoftmax.vec (x.row p)).getScalar (Shape.Coord.getLast p) :=
-  Tensor.lastAxisMap_apply 0 (fun _ => LogSoftmax.vec) x p
 
 /-- Forward-mode JVP for last-axis log-softmax.
 
@@ -645,7 +857,7 @@ def LogSoftmax.innermostJVP : {s : Shape} → Tensor α s → Tensor α s → Te
       (dx - Tensor.full _ anchor) -
         Tensor.full _ correction
   | .dim n inner, y, dx =>
-      Tensor.dim fun i : Fin n =>
+      Tensor.stackLeading fun i : Fin n =>
         innermostJVP (s := inner)
           (Tensor.unstack y i) (Tensor.unstack dx i)
 
@@ -701,7 +913,7 @@ def LogSoftmax.innermostBackward :
   | .scalar, _y, _dY => Tensor.scalar 0
   | .dim _n .scalar, y, dY => LogSoftmax.vecBackward y dY
   | .dim n inner, y, dY =>
-      Tensor.dim fun i : Fin n =>
+      Tensor.stackLeading fun i : Fin n =>
         innermostBackward (s := inner)
           (Tensor.unstack y i) (Tensor.unstack dY i)
 

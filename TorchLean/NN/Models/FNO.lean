@@ -53,7 +53,8 @@ structure FNO.Config (d : Nat) where
   layerCount : Nat
   /-- Activation applied after each spectral residual block. -/
   activation : Activation.Kind := .tanh
-  /-- Per-axis FFT execution or the dense full-grid reference, with the same parameters. -/
+  /-- The schedule of `nn.functional.fft`, `Op.rfft` or the dense matrices on every axis, with the
+  same parameters. -/
   spectralPath : functional.SpectralPath := .automatic
 
 namespace FNO.Config
@@ -100,13 +101,17 @@ theorem FNO.Config.size_outputShape {d : Nat} (config : FNO.Config d) :
 /--
 Build a multidimensional FNO model for any spatial rank, feature shape and batch shape.
 
-The pointwise lift and projection treat the feature axes as one flat channel vector, while the
-spectral blocks keep the spatial axes separate. An empty feature shape is a scalar field with the
-default parameter layout, and a feature shape with a zero extent is rejected before initialization.
+The pointwise lift and projection are `nn.Layer.linear` at the leading shape `[spatial.prod]`,
+with the weight drawn from `.uniform (-0.1) 0.1` and a zero bias, and treat the feature axes as
+one flat channel vector, while the spectral blocks keep the spatial axes separate. An empty
+feature shape is a scalar field with the default parameter layout, and a feature shape with a
+zero extent is rejected before initialization.
 
-`automatic` uses separable transforms, with cuFFT on supported eager CUDA interpreters and dense
-per-axis transforms otherwise. `denseReference` uses the full-grid DFT matrices. Both paths keep
-the full-spectrum parameterization, frequency mask, activation and checkpoint layout.
+Both paths transform one axis at a time through `nn.functional.fft`. `automatic` runs cuFFT in
+eager CUDA execution and the rules `Tensor.rfft` and `Tensor.irfft` on the other interpreters, and
+`denseReference` records products with the dense matrices `RealFFT.forwardMatrix` and
+`RealFFT.inverseMatrix`. Both keep the full-spectrum parameterization, frequency mask, activation
+and checkpoint layout.
 -/
 def fno {d : Nat} (config : FNO.Config d) (batchShape : Shape := []) :
     nn.Builder (nn.Sequential (config.inputShape batchShape) (config.outputShape batchShape)) :=
@@ -137,12 +142,10 @@ def fno {d : Nat} (config : FNO.Config d) (batchShape : Shape := []) :
       nn.withSeed fun liftWeightSeed => do
         let operators ← buildBlocks config.layerCount
         nn.withSeed fun projectWeightSeed =>
-          let lift :=
-            FNO.linear
-              grid config.inputFeatures.size config.width liftWeightSeed
-          let project :=
-            FNO.linear
-              grid config.width config.outputFeatures.size projectWeightSeed
+          let pointwise (inputs outputs seed : Nat) :=
+            Layer.linear inputs outputs [grid] { weightInit? := some (.uniform (-0.1) 0.1) } seed
+          let lift := pointwise config.inputFeatures.size config.width liftWeightSeed
+          let project := pointwise config.width config.outputFeatures.size projectWeightSeed
           let model :=
             Sequential.comp
               (nn.Sequential.fromLayer (Layer.op

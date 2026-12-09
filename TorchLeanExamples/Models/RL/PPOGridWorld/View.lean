@@ -46,14 +46,8 @@ References:
   (2015): https://arxiv.org/abs/1506.02438
 -/
 
-namespace TorchLean.Examples.Views.PPOGridWorld
-
-/-- A 4x4 GridWorld layout matching the executable example defaults. -/
-def defaultGridWorld : GridWorld 4 4 :=
-  { start := (⟨0, by decide⟩, ⟨0, by decide⟩)
-    goal := (⟨3, by decide⟩, ⟨3, by decide⟩)
-    -- Discount is not used by the widgets.
-    discount := 0 }
+namespace TorchLeanExamples.Models.RL.PPOGridWorld.View
+open TorchLean
 
 /-- Default training-log path written by `torchlean ppo_gridworld` (override with `--log`). -/
 def trainLogPath : System.FilePath :=
@@ -71,12 +65,12 @@ Default greedy-episode path snapshot written by `torchlean ppo_gridworld` (overr
 def episodePath : System.FilePath :=
   Training.artifactPath "ppo_gridworld" "path" "rl"
 
-#gridworld_view defaultGridWorld, defaultGridWorld.start
+#gridworld_view GridWorld.cornerToCorner, GridWorld.cornerToCorner.start
 
 #train_log_file_view trainLogPath
 
-#gridworld_policy_file_view defaultGridWorld, policyPath
+#gridworld_policy_file_view GridWorld.cornerToCorner, policyPath
 
-#gridworld_path_file_view defaultGridWorld, episodePath
+#gridworld_path_file_view GridWorld.cornerToCorner, episodePath
 
-end TorchLean.Examples.Views.PPOGridWorld
+end TorchLeanExamples.Models.RL.PPOGridWorld.View

@@ -1,7 +1,7 @@
-# TorchLean Julia producer: piecewise-linear “spline” certificate.
+# TorchLean Julia producer: piecewise-linear spline certificate.
 #
-# This script is dependency-free (Julia Base only). It “fits” a piecewise-linear
-# interpolant to a small in-script dataset, then prints a JSON certificate to stdout.
+# This script needs only Julia Base. It computes the piecewise-linear interpolant of a small
+# in-script dataset and prints its JSON certificate to stdout.
 #
 # The corresponding Lean checker lives at:
 #   `TorchLeanExamples/Verification/Splines/PiecewisePolyCert.lean`

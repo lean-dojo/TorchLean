@@ -24,9 +24,9 @@ pool and two convolutions at twice the channels. An up-convolution returns to `b
 result is concatenated with the skip, and two more convolutions and a final 1 × 1 convolution
 follow. The paper stacks more levels (23 convolutions in all), and its 3 × 3 convolutions are
 unpadded, so the skip is cropped before the concatenation. Ours are same-padded
-(`Window.samePadding`), which keeps the grid and leaves nothing to crop. The skip comes first in
-the concatenated channels, and the pool and up-convolution windows are configurable where the
-paper fixes 2 × 2.
+(`Shape.Window.samePadding`), which keeps the grid and leaves nothing to crop. The skip comes
+first in the concatenated channels, and the pool and up-convolution windows are configurable where
+the paper fixes 2 × 2.
 
 Reference: O. Ronneberger, P. Fischer, and T. Brox, "U-Net: Convolutional Networks for Biomedical
 Image Segmentation," MICCAI 2015, LNCS, pp. 234-241, doi:10.1007/978-3-319-24574-4_28,
@@ -41,23 +41,23 @@ namespace nn
 /-- Configuration for a one-level U-Net over `d` spatial axes. -/
 structure UNet.Config (d : Nat) where
   /-- Number of channels in each input sample. -/
-  inputChannels : Nat
+  inChannels : Nat
   /-- Width of the full-resolution feature map. -/
   baseChannels : Nat
   /-- Number of channels produced by the output projection. -/
-  outputChannels : Nat
+  outChannels : Nat
   /-- Size of each input axis. -/
   spatial : Tensor Nat [d]
   /-- Downsampling operation. -/
-  pooling : Window d
+  pooling : Shape.Window d
   /--
   Radius of the same-padding kernels used at both resolutions.
 
   A radius of `1` gives kernel size `3`, and each of these convolutions preserves its grid.
   -/
-  kernelRadius : Tensor Nat [d] := Tensor.ones [d]
+  kernelRadius : Fin d → Nat := fun _ => 1
   /-- Window of the transpose convolution that restores full resolution. -/
-  upsampling : Window d
+  upsampling : Shape.Window d
 
 namespace UNet.Config
 
@@ -67,18 +67,18 @@ def pooledSpatial {d : Nat} (config : UNet.Config d) : Tensor Nat [d] :=
 
 /-- Validate every channel width and downsample/upsample geometry before construction. -/
 def validate {d : Nat} (config : UNet.Config d) : Except String Unit := do
-  if config.inputChannels = 0 then
+  if config.inChannels = 0 then
     throw "UNet: input channel count must be positive"
   if config.baseChannels = 0 then
     throw "UNet: base channel count must be positive"
-  if config.outputChannels = 0 then
+  if config.outChannels = 0 then
     throw "UNet: output channel count must be positive"
   config.pooling.validatePool config.baseChannels config.spatial (kind := "UNet")
   let doubledChannels := config.baseChannels + config.baseChannels
   let upsampling := config.upsampling.convolution config.baseChannels
   -- The checks `nn.convTranspose` runs, on the transpose convolution's own output grid.
-  nn.validateConvolution doubledChannels upsampling.outChannels config.pooledSpatial
-    upsampling.kernelSize upsampling.stride
+  nn.validateConvolution doubledChannels upsampling.outChannels upsampling.groups
+    config.pooledSpatial upsampling.toWindow
     (upsampling.transposedOutputSpatial config.pooledSpatial)
     upsampling.weightInit "UNet"
   if upsampling.transposedOutputSpatial config.pooledSpatial != config.spatial then
@@ -89,12 +89,12 @@ def validate {d : Nat} (config : UNet.Config d) : Except String Unit := do
 /-- Input shape with arbitrary batch axes. -/
 abbrev inputShape {d : Nat} (config : UNet.Config d)
     (batchShape : Shape := []) : Shape :=
-  batchShape ++ (Shape.dim config.inputChannels (config.spatial.to Shape))
+  batchShape ++ (Shape.dim config.inChannels (config.spatial.to Shape))
 
 /-- Output shape with the same batch axes as the input. -/
 abbrev outputShape {d : Nat} (config : UNet.Config d)
     (batchShape : Shape := []) : Shape :=
-  batchShape ++ (Shape.dim config.outputChannels (config.spatial.to Shape))
+  batchShape ++ (Shape.dim config.outChannels (config.spatial.to Shape))
 
 end UNet.Config
 
@@ -114,24 +114,24 @@ def unet {d : Nat} (config : UNet.Config d) (batchShape : Shape := []) :
     if hRestores :
       config.upsampling.transposedOutputSpatial config.pooledSpatial = config.spatial then
       let doubledChannels := config.baseChannels + config.baseChannels
-      let convolution := Window.samePadding config.kernelRadius
+      let convolution := Shape.Window.samePadding config.kernelRadius
       have preservesSize : convolution.convOutputSpatial config.spatial = config.spatial :=
-        Window.convOutputSpatial_samePadding config.spatial config.kernelRadius
+        Shape.Window.convOutputSpatial_samePadding config.spatial config.kernelRadius
       have preservesPooled :
           convolution.convOutputSpatial config.pooledSpatial = config.pooledSpatial :=
-        Window.convOutputSpatial_samePadding config.pooledSpatial config.kernelRadius
+        Shape.Window.convOutputSpatial_samePadding config.pooledSpatial config.kernelRadius
       do
         -- Each layer is built with its computed output shape, and `simpa` restates that shape as
         -- the grid it preserves or restores.
         let builtFirstStemConvolution ←
           conv config.spatial (convolution.convolution config.baseChannels)
-            (inputChannels := config.inputChannels)
+            (inChannels := config.inChannels)
         let firstStemConvolution : Sequential (config.inputShape [])
             (Shape.dim config.baseChannels (config.spatial.to Shape)) := by
           simpa [UNet.Config.inputShape, preservesSize] using builtFirstStemConvolution
         let builtSecondStemConvolution ←
           conv config.spatial (convolution.convolution config.baseChannels)
-            (inputChannels := config.baseChannels)
+            (inChannels := config.baseChannels)
         let secondStemConvolution : Sequential
             (Shape.dim config.baseChannels (config.spatial.to Shape))
             (Shape.dim config.baseChannels (config.spatial.to Shape)) := by
@@ -147,14 +147,14 @@ def unet {d : Nat} (config : UNet.Config d) (batchShape : Shape := []) :
           maxPool config.spatial config.pooling (channels := config.baseChannels)
         let builtFirstBottleneckConvolution ←
           conv config.pooledSpatial (convolution.convolution doubledChannels)
-            (inputChannels := config.baseChannels)
+            (inChannels := config.baseChannels)
         let firstBottleneckConvolution : Sequential
             (Shape.dim config.baseChannels (config.pooledSpatial.to Shape))
             (Shape.dim doubledChannels (config.pooledSpatial.to Shape)) := by
           simpa [preservesPooled] using builtFirstBottleneckConvolution
         let builtSecondBottleneckConvolution ←
           conv config.pooledSpatial (convolution.convolution doubledChannels)
-            (inputChannels := doubledChannels)
+            (inChannels := doubledChannels)
         let secondBottleneckConvolution : Sequential
             (Shape.dim doubledChannels (config.pooledSpatial.to Shape))
             (Shape.dim doubledChannels (config.pooledSpatial.to Shape)) := by
@@ -168,7 +168,7 @@ def unet {d : Nat} (config : UNet.Config d) (batchShape : Shape := []) :
         let builtUpsampling ←
           convTranspose config.pooledSpatial
             (config.upsampling.convolution config.baseChannels)
-            (inputChannels := doubledChannels)
+            (inChannels := doubledChannels)
         let upsample : Sequential
             (Shape.dim doubledChannels (config.pooledSpatial.to Shape))
             (Shape.dim config.baseChannels (config.spatial.to Shape)) := by
@@ -178,25 +178,25 @@ def unet {d : Nat} (config : UNet.Config d) (batchShape : Shape := []) :
         let skip :=
           Sequential.id (Shape.dim config.baseChannels (config.spatial.to Shape))
         -- The stem's features beside the upsampled bottleneck: `doubledChannels` channels.
-        let merge := concatBranches skip deep
+        let merge := concatBranches (batchShape := []) skip deep
 
         let builtFirstDecoderConvolution ←
           conv config.spatial (convolution.convolution config.baseChannels)
-            (inputChannels := doubledChannels)
+            (inChannels := doubledChannels)
         let firstDecoderConvolution : Sequential
             (Shape.dim doubledChannels (config.spatial.to Shape))
             (Shape.dim config.baseChannels (config.spatial.to Shape)) := by
           simpa [preservesSize] using builtFirstDecoderConvolution
         let builtSecondDecoderConvolution ←
           conv config.spatial (convolution.convolution config.baseChannels)
-            (inputChannels := config.baseChannels)
+            (inChannels := config.baseChannels)
         let secondDecoderConvolution : Sequential
             (Shape.dim config.baseChannels (config.spatial.to Shape))
             (Shape.dim config.baseChannels (config.spatial.to Shape)) := by
           simpa [preservesSize] using builtSecondDecoderConvolution
         let outputProjection ←
-          pointwiseConv config.spatial config.outputChannels
-            (inputChannels := config.baseChannels)
+          conv config.spatial ((Shape.Window.unit _).convolution config.outChannels)
+            (inChannels := config.baseChannels) (outSpatial := config.spatial)
         let decoder :=
           nn.compose![firstDecoderConvolution, fullResolutionActivation,
             secondDecoderConvolution, fullResolutionActivation, outputProjection]

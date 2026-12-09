@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Shape
+public import TorchLean.Tensor.Constructors
 public import FloatLib.Floats.Formats.BinaryInterchange.Rounding.Mode
 public import Lean.Data.Json.FromToJson.Basic
 public import Lean.Data.Json.Parser
@@ -24,18 +24,20 @@ argument, the caller's prefix if any and the path of the value read, such as
 
 `nat`, `string`, `array`, `object`, `field`, `nats`, `shape`, `shapes` and the `...Field` forms
 read naturals, strings, arrays, objects, fields and shapes and name the JSON they rejected, and
-`exactObject` reads an object with exactly the given keys. The three readers of naturals differ.
-`nat` reads every JSON number whose value is a natural number (`3.0` too), `expectNat` a number
-without decimal places or a decimal string, and `parseNatStrict` the naturals that a conversion to
-binary64 and then to `UInt64` returns unchanged. `asFloat?` reads a float from a number or a
-numeric string, `parseFiniteFloat` and its array and matrix forms require it finite,
-`float` also reads the strings `NaN`, `Infinity` and `-Infinity`, and `floatField` reads a
-number field. `readFile` reads and parses a JSON file with Lean's `Json.parse`, which refuses an
-object that repeats a key. `rounding` reads the rounding direction of a conversion, every
-`IEEERoundingMode` constructor by its name in `ofRounding`.
+`exactObject` reads an object with exactly the given keys. A `NatPolicy` says which spellings of a
+natural number `nat` reads (`3.0`, `"3"`) and which values (below a bound, exact in binary64); the
+default reads every JSON number whose value is a natural number. `asFloat?` reads a float from a
+number or a numeric string, `finiteFloat` and its array and matrix forms require it finite, `float`
+also reads the strings `NaN`, `Infinity` and `-Infinity`, `floatNumber` reads only a number, and
+`floatField` reads a number field. `tensorOf` reads a tensor of a given shape from nested arrays,
+each scalar with a given reader, such as `floatNumber`.
+`readFile` reads and parses a JSON file with Lean's `Json.parse`, which rejects an object that
+repeats a key. `rounding` reads the rounding direction of a conversion, every `IEEERoundingMode`
+constructor by its name in `ofRounding`.
 
-`rounding_ofRounding` proves that `rounding` returns what `ofRounding` wrote, and `nat_toJson`,
-`nats_toJson` and `shape_toJson` prove the same for the Lean JSON of naturals and shapes. The round
+`rounding_ofRounding` proves that `rounding` returns what `ofRounding` wrote, and `nat_toJson`
+(under every policy that admits the natural), `nats_toJson` and `shape_toJson` prove the same for
+the Lean JSON of naturals and shapes. The round
 trips are stated for JSON values, not for their text.
 -/
 
@@ -50,9 +52,30 @@ open FloatLib.Floats.Formats.BinaryInterchange
 def typeError {α : Type} (ctx expected : String) (j : Json) : Except String α :=
   .error s!"JSON: {ctx}: expected {expected}, got {j}"
 
-/-- Read a JSON number whose value is a nonnegative integer, such as `3` or `3.0`, as a natural
-number. -/
-def nat (ctx : String) : Json → Except String Nat
+/-- Which JSON values `nat` reads as natural numbers. Every policy reads a number without decimal
+places whose value is a natural number, such as `3` or `1e3`, and rejects fractions and negative
+numbers. The fields add the other spellings and restrict the values. -/
+structure NatPolicy where
+  /-- Also read a number written with decimal places whose value is a natural number, such as `3.0`
+  (a nonzero `JsonNumber.exponent`). -/
+  decimalPlaces : Bool := true
+  /-- Also read a string that `String.toNat?` reads, such as `"3"`. -/
+  digitString : Bool := false
+  /-- Read only the naturals below this bound. -/
+  bound : Option Nat := none
+  /-- Read only the naturals that binary64 represents exactly (`binary64Exact`). -/
+  binary64 : Bool := false
+
+/-- Whether binary64 represents the natural number `value` exactly: `value` is below `2 ^ 1024`
+and holds at most 53 significant bits, so its bits below the top 53 are zero. -/
+def binary64Exact (value : Nat) : Bool :=
+  value < 2 ^ 1024 && value % 2 ^ (value.log2 - 52) == 0
+
+namespace NatPolicy
+
+/-- The natural number that `j` spells under `policy`, before its bound and representation are
+checked. -/
+def read? (policy : NatPolicy) : Json → Option Nat
   | .num n =>
       let rec
         /-- `some (value / 10 ^ k)` for the second argument `k` when `10 ^ k` divides `value`, and
@@ -63,10 +86,32 @@ def nat (ctx : String) : Json → Except String Nat
               if value = 0 then some 0
               else if value % 10 = 0 then integral (value / 10) places
               else none
-      match if n.mantissa < 0 then none else integral n.mantissa.toNat n.exponent with
-      | some value => .ok value
-      | none => .error s!"JSON: {ctx}: expected natural number, got {n}"
-  | j => typeError ctx "natural number" j
+      if n.mantissa < 0 || (!policy.decimalPlaces && n.exponent != 0) then none
+      else integral n.mantissa.toNat n.exponent
+  | .str text => if policy.digitString then text.toNat? else none
+  | _ => none
+
+/-- Whether `policy` reads the natural number `value` once spelled: below its bound, and exactly
+representable in binary64 when it asks so. -/
+def admits (policy : NatPolicy) (value : Nat) : Bool :=
+  policy.bound.all (value < ·) && (!policy.binary64 || binary64Exact value)
+
+/-- The default policy reads every natural number. -/
+@[simp] theorem admits_default (value : Nat) : ({} : NatPolicy).admits value = true := rfl
+
+/-- The values `policy` reads, as its errors name them. -/
+def describe (policy : NatPolicy) : String :=
+  "natural number" ++ (policy.bound.map fun bound => s!" below {bound}").getD "" ++
+    (if policy.binary64 then " that binary64 represents exactly" else "")
+
+end NatPolicy
+
+/-- Read a natural number from a JSON value under `policy`, by default from any JSON number whose
+value is a natural number, such as `3` or `3.0`. -/
+def nat (ctx : String) (j : Json) (policy : NatPolicy := {}) : Except String Nat :=
+  match (policy.read? j).filter policy.admits with
+  | some value => .ok value
+  | none => typeError ctx policy.describe j
 
 /-- Decode a JSON value as a string, reporting the importing context on mismatch. -/
 def string (ctx : String) : Json → Except String String
@@ -127,11 +172,15 @@ def natArrayField (ctx key : String) (o : Std.TreeMap.Raw String Json) :
     Except String (Array Nat) := do
   nats s!"{ctx}.{key}" (← field ctx key o)
 
-/-- Read a number field of an object as a `Float`. -/
+/-- Read a `Float` from a JSON number with `JsonNumber.toFloat`, so the read is not guaranteed to
+be bit-exact, and a negative zero (`-0.0` or `-0`) reads as `+0.0`. -/
+def floatNumber (ctx : String) : Json → Except String Float
+  | .num value => .ok value.toFloat
+  | j => typeError ctx "number" j
+
+/-- Read a number field of an object as a `Float` (`floatNumber`). -/
 def floatField (ctx key : String) (o : Std.TreeMap.Raw String Json) : Except String Float := do
-  match ← field ctx key o with
-  | .num value => pure value.toFloat
-  | bad => typeError s!"{ctx}.{key}" "number" bad
+  floatNumber s!"{ctx}.{key}" (← field ctx key o)
 
 /-- Parse a JSON array whose elements are shape arrays. -/
 def shapes (ctx : String) (j : Json) : Except String (Array Shape) := do
@@ -146,37 +195,6 @@ def exactObject (ctx : String) (keys : List String) (json : Json) :
     throw s!"IR import: {ctx}: expected exactly the keys {keys}, got {json.compress}"
   pure o
 
-/-- Read a natural number from a JSON number without decimal places (`Json.getNat?`) or from a
-decimal string (`String.toNat?`). -/
-def expectNat (ctx : String) (j : Json) : Except String Nat :=
-  match j.getNat?, j with
-  | .ok n, _ => .ok n
-  | _, .str text =>
-      match text.toNat? with
-      | some n => .ok n
-      | none => typeError ctx "natural number" j
-  | _, _ => typeError ctx "natural number" j
-
-/-- Read a natural number from a JSON number whose value a conversion to binary64 and then to
-`UInt64` returns unchanged: an integer below `2^64` that binary64 represents exactly, or
-`2^64 - 1`, to which the conversion to `UInt64` saturates. -/
-def parseNatStrict (ctx : String) (j : Json) : Except String Nat :=
-  match j with
-  | .num n =>
-      let f := n.toFloat
-      if f.isNaN || f.isInf then
-        .error s!"JSON: {ctx}: expected integer JSON number, got {n}"
-      else if f < 0 then
-        .error s!"JSON: {ctx}: expected nonnegative integer, got {n}"
-      else
-        let u := f.toUInt64
-        if (Float.ofNat u.toNat) == f &&
-            n.normalize == (JsonNumber.fromNat u.toNat).normalize then
-          .ok (u.toNat)
-        else
-          .error s!"JSON: {ctx}: expected integer JSON number, got {n}"
-  | _ => typeError ctx "JSON number" j
-
 /-- The `Float` of a JSON number, or of a string holding a JSON number. A negative zero reads as
 `+0.0` (`Lean.JsonNumber` stores an `Int` mantissa). -/
 def asFloat? : Json → Option Float
@@ -188,18 +206,18 @@ def asFloat? : Json → Option Float
   | _ => none
 
 /-- Read a finite `Float` from a JSON number or a string holding one (`asFloat?`). -/
-def parseFiniteFloat (ctx : String) (j : Json) : Except String Float :=
+def finiteFloat (ctx : String) (j : Json) : Except String Float :=
   match (asFloat? j).filter Float.isFinite with
   | some x => .ok x
   | none => .error s!"JSON: {ctx}: expected finite float"
 
-/-- Read an array of finite floats (`parseFiniteFloat`), naming each entry's index in errors. -/
-def parseFiniteFloatArray (ctx : String) (j : Json) : Except String (Array Float) := do
-  (← array ctx j).mapIdxM fun i x => parseFiniteFloat s!"{ctx}[{i}]" x
+/-- Read an array of finite floats (`finiteFloat`), naming each entry's index in errors. -/
+def finiteFloats (ctx : String) (j : Json) : Except String (Array Float) := do
+  (← array ctx j).mapIdxM fun i x => finiteFloat s!"{ctx}[{i}]" x
 
-/-- Read an array of rows of finite floats (`parseFiniteFloatArray`). -/
-def parseFiniteFloatMatrix (ctx : String) (j : Json) : Except String (Array (Array Float)) := do
-  (← array ctx j).mapIdxM fun i row => parseFiniteFloatArray s!"{ctx}[{i}]" row
+/-- Read an array of rows of finite floats (`finiteFloats`). -/
+def finiteFloatMatrix (ctx : String) (j : Json) : Except String (Array (Array Float)) := do
+  (← array ctx j).mapIdxM fun i row => finiteFloats s!"{ctx}[{i}]" row
 
 /-- Read a `Float` from a JSON number, a string holding a JSON number (`asFloat?`), or one of the
 strings `"NaN"`, `"Infinity"` and `"-Infinity"`. -/
@@ -210,6 +228,22 @@ def float (ctx : String) (j : Json) : Except String Float :=
   | .str "-Infinity", _ => .ok (-1.0 / 0.0)
   | _, some x => .ok x
   | _, none => typeError ctx "number" j
+
+/-- Read a tensor of shape `s` from nested JSON arrays, each scalar with `read`: a scalar is a
+value that `read` accepts, and `Shape.dim n s` an array of `n` entries that each encode `s`. An
+error names the index path of the value it rejects, such as `ctx[1][0]`, the context that `read`
+receives for that entry. `tensorOf floatNumber` reads a `Float` tensor from JSON numbers, and
+`tensorOf finiteFloat` a finite one from numbers or numeric strings. -/
+def tensorOf {α : Type} [Storage α] (read : String → Json → Except String α) (ctx : String) :
+    (s : Shape) → Json → Except String (Tensor α s)
+  | .scalar, j => Tensor.scalar <$> read ctx j
+  | .dim n s, .arr xs =>
+      if h : xs.size = n then
+        Tensor.stackLeadingM fun i : Fin n =>
+          tensorOf read s!"{ctx}[{i}]" s (xs[i.val]'(by simpa only [h] using i.isLt))
+      else
+        .error s!"JSON: {ctx}: expected an array of {n} entries, got {xs.size}"
+  | .dim n _, j => typeError ctx s!"array of {n} entries" j
 
 /-- Read and parse the JSON file at `path`. -/
 def readFile (path : System.FilePath) : IO Json := do
@@ -270,10 +304,13 @@ theorem exactObject_ofList {ctx : String} {l : List (String × Json)} {keys : Li
     simpa using hk
   simp [exactObject, object, hnodup, hsize, hall, bind, Except.bind, pure, Except.pure]
 
-/-- A natural number reads back from its JSON. -/
-theorem nat_toJson (ctx : String) (n : Nat) : nat ctx (toJson n) = .ok n := by
-  have h : ¬ ((n : Int) < 0) := by omega
-  simp [nat, toJson, JsonNumber.fromNat, nat.integral, h]
+/-- A natural number reads back from its JSON under every policy that admits it, the default one
+included. -/
+theorem nat_toJson (ctx : String) (n : Nat) (policy : NatPolicy := {})
+    (h : policy.admits n := by rfl) : nat ctx (toJson n) policy = .ok n := by
+  have hn : ¬ ((n : Int) < 0) := by omega
+  simp [nat, NatPolicy.read?, toJson, JsonNumber.fromNat, NatPolicy.read?.integral, Option.filter,
+    hn, h]
 
 /-- The JSON of a list is the array of its entries' JSON. -/
 theorem toJson_list {β : Type} [ToJson β] (l : List β) :

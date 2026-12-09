@@ -23,15 +23,11 @@ kernel launches as they are: nothing is fused.
 namespace TorchLean
 namespace Backend
 
-/-- One audit group: the ids of its source IR nodes, kept for diagnostics, and the wire record and
-capsule they share. -/
-structure KernelGroup where
+/-- One audit group: the planned kernel (wire record and capsule) that its source IR nodes share,
+and the ids of those nodes, kept for diagnostics. -/
+structure KernelGroup extends PlannedKernel where
   /-- Ids of the source IR nodes, kept for diagnostics. -/
   nodeIds : Array Nat
-  /-- Wire record the nodes share. -/
-  op : Op.Wire
-  /-- Capsule the nodes share. -/
-  capsule : KernelCapsule
   deriving Repr
 
 /-- A graph kernel plan whose adjacent identical kernels share groups, for the trust-boundary
@@ -43,19 +39,15 @@ structure GroupedKernelPlan where
 
 namespace KernelGroup
 
-/-- The group's wire record and capsule as a `PlannedKernel`. -/
-def toPlannedKernel (g : KernelGroup) : PlannedKernel :=
-  { op := g.op, capsule := g.capsule }
-
 /--
 Whether a planned node can join this audit group without losing contract evidence: it must have the
 group's wire record and the identical capsule.
 
-Capsule identity (`KernelCapsule.sameIdentity`) is too weak a test, because a caller can supply
+Capsule identity (`KernelCapsule.isSameIdentity`) is too weak a test, because a caller can supply
 capsules with the same name, operator, provider and device but different trust levels or numerical
 policies.
 -/
-def canAppend (g : KernelGroup) (k : PlannedNodeKernel) : Bool :=
+def isAppendAllowed (g : KernelGroup) (k : PlannedNodeKernel) : Bool :=
   g.op == k.op && decide (g.capsule = k.capsule)
 
 /-- Append the node's id to the group's source node ids. -/
@@ -84,24 +76,29 @@ namespace PlannedNodeKernel
 
 /-- Place one graph-planned node in its own group. -/
 def toSingletonGroup (k : PlannedNodeKernel) : KernelGroup :=
-  { nodeIds := #[k.nodeId], op := k.op, capsule := k.capsule }
+  { toPlannedKernel := k.toPlannedKernel, nodeIds := #[k.nodeId] }
 
 end PlannedNodeKernel
 
-namespace GraphKernelPlan
+namespace KernelGroup
 
-/-- Add a planned node to the last group when `KernelGroup.canAppend` allows it, and as a group of
-its own otherwise. -/
-def pushKernel (groups : Array KernelGroup) (k : PlannedNodeKernel) : Array KernelGroup :=
+/-- Add a planned node to the last group when `KernelGroup.isAppendAllowed` allows it, and as a
+group of its own otherwise. -/
+def coalesce (groups : Array KernelGroup) (k : PlannedNodeKernel) : Array KernelGroup :=
   match groups.back? with
   | some g =>
-      if g.canAppend k then groups.pop.push (g.appendNode k) else groups.push k.toSingletonGroup
+      if g.isAppendAllowed k then groups.pop.push (g.appendNode k) else
+          groups.push k.toSingletonGroup
   | none => #[k.toSingletonGroup]
 
-/-- Group the kernels of `p` from left to right with `pushKernel`, so adjacent nodes with the same
+end KernelGroup
+
+namespace GraphKernelPlan
+
+/-- Group the kernels of `p` from left to right with `coalesce`, so adjacent nodes with the same
 wire record and capsule share one audit group. -/
 def toCoalescedGroups (p : GraphKernelPlan) : GroupedKernelPlan :=
-  { groups := p.kernels.foldl pushKernel #[] }
+  { groups := p.kernels.foldl KernelGroup.coalesce #[] }
 
 end GraphKernelPlan
 

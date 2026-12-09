@@ -39,9 +39,8 @@ public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Tensor
 
 `TorchLean.Attention.scaledProducts` computes a scaled contraction in checked arithmetic and replays
 it exactly when an operation loses range. `roundoff` reads its ordinary loop beside its flags, and
-its replay rounds the exact scaled sum once, for one group of products and for the two of a
-product rule, on one matrix (`TorchLean.Attention.scaledProductsSlice`) and over any leading batch
-axes.
+its replay rounds the exact scaled sum once, for one group of products and for the two of a product
+rule, on one matrix (`TorchLean.Attention.scaledProductsSlice`) and over any leading batch axes.
 -/
 
 public section
@@ -56,21 +55,21 @@ variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : T
 local notation "Value" => ExecFloat (Configured.Family format code plan)
 
 /-- One group of scaled products at a coordinate, ordinary and replayed. -/
-roundoff theorem scaled_products_error :=
+roundoff theorem Attention.scaledProductsSlice_one_error :=
   fun [Storage Value] {m n p : Nat} (a : Tensor Value [m, n]) (b : Tensor Value [n, p])
       (scale : Value) (c : Shape.Coord [m, p]) (hformat : format.isIEEE = true) =>
     ExecFloat.Binary.toReal
       ((Attention.scaledProductsSlice (fun _ : Fin 1 => a) (fun _ => b) scale) c)
 
-/-- The mixed form of `scaled_products_error`. -/
-roundoff mixed theorem scaled_products_mixedError :=
+/-- The mixed form of `scaledProductsSlice_one_error`. -/
+roundoff mixed theorem Attention.scaledProductsSlice_one_mixedError :=
   fun [Storage Value] {m n p : Nat} (a : Tensor Value [m, n]) (b : Tensor Value [n, p])
       (scale : Value) (c : Shape.Coord [m, p]) (hformat : format.isIEEE = true) =>
     ExecFloat.Binary.toReal
       ((Attention.scaledProductsSlice (fun _ : Fin 1 => a) (fun _ => b) scale) c)
 
 /-- The two groups of products of a product rule, summed in one contraction. -/
-roundoff theorem joint_products_error :=
+roundoff theorem Attention.scaledProductsSlice_two_error :=
   fun [Storage Value] {m n p : Nat} (a da : Tensor Value [m, n]) (b db : Tensor Value [n, p])
       (scale : Value) (c : Shape.Coord [m, p]) (hformat : format.isIEEE = true) =>
     ExecFloat.Binary.toReal ((Attention.scaledProductsSlice
@@ -79,7 +78,7 @@ roundoff theorem joint_products_error :=
 
 /-- One group of scaled products over any leading batch axes at a coordinate, ordinary and
 replayed. -/
-roundoff theorem batched_products_error :=
+roundoff theorem Attention.scaledProducts_one_error :=
   fun [Storage Value] {batch : Shape} {m n p : Nat}
       (a : Tensor Value (batch ++ [m, n])) (b : Tensor Value (batch ++ [n, p]))
       (scale : Value) (c : Shape.Coord (batch ++ [m, p]))
@@ -87,8 +86,8 @@ roundoff theorem batched_products_error :=
     ExecFloat.Binary.toReal
       ((Attention.scaledProducts (fun _ : Fin 1 => a) (fun _ => b) scale) c)
 
-/-- The mixed form of `batched_products_error`. -/
-roundoff mixed theorem batched_products_mixedError :=
+/-- The mixed form of `scaledProducts_one_error`. -/
+roundoff mixed theorem Attention.scaledProducts_one_mixedError :=
   fun [Storage Value] {batch : Shape} {m n p : Nat}
       (a : Tensor Value (batch ++ [m, n])) (b : Tensor Value (batch ++ [n, p]))
       (scale : Value) (c : Shape.Coord (batch ++ [m, p]))
@@ -97,7 +96,7 @@ roundoff mixed theorem batched_products_mixedError :=
       ((Attention.scaledProducts (fun _ : Fin 1 => a) (fun _ => b) scale) c)
 
 /-- The two groups of a product rule over any leading batch axes, summed in one contraction. -/
-roundoff theorem batched_joint_products_error :=
+roundoff theorem Attention.scaledProducts_two_error :=
   fun [Storage Value] {batch : Shape} {m n p : Nat}
       (a da : Tensor Value (batch ++ [m, n])) (b db : Tensor Value (batch ++ [n, p]))
       (scale : Value) (c : Shape.Coord (batch ++ [m, p]))

@@ -11,9 +11,12 @@ public meta import TorchLean.Tensor.Einops.Elab.Pack
 public meta import TorchLean.Tensor.Literal
 public meta import TorchLean.Tensor.Einops.Elab.Transform
 public meta import TorchLean.Tensor.Tactic.Einops.Report
+public import TorchLean.Tensor.Bytes
+public meta import TorchLean.Tensor.Bytes
 public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.Reduce.Fold
 public import TorchLean.Tensor.Tactic.Init
+public import TorchLeanTest.Harness
 
 /-!
 # Tensor storage through the C kernels
@@ -22,20 +25,25 @@ These checks run the C kernels of `csrc/cpu/torchlean_tensor.c` and the core `Fl
 `ByteArray` primitives that compiled code calls. The packed `Float` arithmetic truncates unequal
 buffers, `torchlean_float_array_append_slice` keeps order under aliasing and clamps big-`Nat`
 bounds, byte slicing through `ByteArray.copySlice` clamps before it allocates, and mixed `UInt8`
-Compiled stacking runs `dimFast`, which `Rep.dimFast_eq` proves equal to `dim`. Its packed `Float`
-copies run native C code, so its values are compared with coordinate construction, including signed
-zeros, a NaN, and empty tensors.
-including signed zeros, NaN payloads, and empty tensors.
+and `Float` arithmetic promotes to `Float`.
+Compiled stacking runs `stackLeadingFast`, which `Tensor.stackLeading_eq_stackLeadingFast` proves
+equal to `dim`. Its packed `Float` copies run native C code, so its values are compared with
+coordinate construction, including signed zeros, a NaN, and empty tensors.
+
+The little-endian readers of `TorchLean.Bytes` zero-extend a word that runs past the end of the
+bytes: from no bytes `wordFromLE`, `uint64LE` and `uint32LE` read `0`, and from the bytes `[1, 2]`
+the words at offset `0` are `0x0201` and at offset `1` are `0x02`.
+
+The tensor API is universe-polymorphic in the scalar type: over `ULift.{1} Nat`, a type in `Type 1`
+with the low-priority `Array` storage, the scalar, item, indexing, reshape and callback
+constructors and `Tensor.map` back to `Nat` compute the expected entries.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Test.Storage
-
-/-- Fail with `label` unless `condition` holds. -/
-def expect (label : String) (condition : Bool) : IO Unit := do
-  unless condition do
-    throw <| IO.userError s!"tensor storage check failed: {label}"
+namespace TorchLeanTest.Tensor.Storage
+open TorchLean
+open TorchLeanTest.Harness (expect)
 
 /-- The `UInt8` vector `[1, 2, 3]`, left operand of the mixed `UInt8` and `Float` arithmetic. -/
 def bytes : Tensor UInt8 [3] :=
@@ -52,6 +60,16 @@ def floats : Tensor Float [3] :=
     | ⟨1, _⟩ => 1.5
     | _ => 2.5
 
+/-- The bytes `[1, 2]`, shorter than every word read from them below. -/
+def twoBytes : ByteArray := ByteArray.mk #[1, 2]
+
+#guard Bytes.wordFromLE .empty 0 1 == 0 && Bytes.uint64LE .empty 0 == 0 &&
+  Bytes.uint32LE .empty 0 == 0
+#guard Bytes.wordFromLE twoBytes 0 8 == 0x0201 && Bytes.uint64LE twoBytes 0 == 0x0201 &&
+  Bytes.uint32LE twoBytes 0 == 0x0201
+#guard Bytes.wordFromLE twoBytes 1 4 == 0x02 && Bytes.uint64LE twoBytes 1 == 0x02 &&
+  Bytes.uint32LE twoBytes 1 == 0x02
+
 /-- Native byte slicing must clamp before allocating, even for heap-allocated naturals. -/
 def checkByteSliceBounds : IO Unit := do
   let source := ByteArray.mk #[10, 20, 30, 40]
@@ -66,27 +84,27 @@ def checkByteSliceBounds : IO Unit := do
 /-- Compare compiled stacking with coordinate construction on packed and boxed storage. -/
 def checkStack : IO Unit := do
   let components : Fin 5 → Tensor Float [2, 3] := fun i =>
-    Tensor.generateFlat [2, 3] fun index =>
+    Tensor.ofFlatFn fun ⟨index, _⟩ =>
       if index % 3 = 0 then
         if index = 0 then -0.0 else Float.ofBits 0x7ff8000000000017
       else (i.val * 10 + index).toFloat
-  let actual := Tensor.dim components
+  let actual := Tensor.stackLeading components
   let expected : Tensor Float [5, 2, 3] :=
-    Tensor.Rep.ofFn fun coordinate => components coordinate.1 coordinate.2
+    Tensor.ofCoordFn fun coordinate => components coordinate.1 coordinate.2
   expect "Float stacking agrees bit for bit with coordinate construction"
     (Tensor.foldl (· && ·) true
       (Tensor.zipWith (fun x y => x.toBits == y.toBits) actual expected))
   let boxed : Fin 4 → Tensor Nat [3] := fun i =>
     Tensor.ofFn fun j => i.val * 100 + j.val
-  let boxedActual := Tensor.dim boxed
+  let boxedActual := Tensor.stackLeading boxed
   let boxedExpected : Tensor Nat [4, 3] :=
-    Tensor.Rep.ofFn fun coordinate => boxed coordinate.1 coordinate.2
+    Tensor.ofCoordFn fun coordinate => boxed coordinate.1 coordinate.2
   expect "boxed stacking agrees with coordinate construction"
     (Tensor.foldl (· && ·) true
       (Tensor.zipWith (· == ·) boxedActual boxedExpected))
-  let emptyTail := Tensor.dim
+  let emptyTail := Tensor.stackLeading
     (fun (_ : Fin 6) => Tensor.full [0] (0 : Float))
-  let emptyHead := Tensor.dim
+  let emptyHead := Tensor.stackLeading
     (fun (i : Fin 0) => (nomatch i : Tensor Float [3]))
   expect "stacking preserves empty outputs"
     (Tensor.foldl (fun count _ => count + 1) (0 : Nat) emptyTail == 0 &&
@@ -170,10 +188,6 @@ def run : IO Unit := do
   expect "ByteArray conversion preserves packed values"
     (byteRoundtrip.data == byteSource.data)
 
-  let promoted : Tensor Float [3] := Tensor.add bytes floats
-  expect "UInt8 + Float infers Float output"
-    (promoted.to (Array Float) == #[1.5, 3.5, 5.5])
-
   let multiplied : Tensor Float [3] := Tensor.mul bytes floats
   expect "UInt8 * Float infers Float output"
     (multiplied.to (Array Float) == #[0.5, 3.0, 7.5])
@@ -189,7 +203,7 @@ def run : IO Unit := do
   let floatCoordinate : Shape.Coord [3] :=
     (⟨1, by decide⟩, PUnit.unit)
   expect "typed coordinate lookup"
-    (floats.at floatCoordinate == 1.5)
+    (floats floatCoordinate == 1.5)
   let replaced := floats.set floatCoordinate 9.5
   expect "packed Float update"
     (replaced.to (Array Float) == #[0.5, 9.5, 2.5])
@@ -197,13 +211,35 @@ def run : IO Unit := do
   expect "packed Float modify"
     (modified.to (Array Float) == #[0.5, 10.0, 2.5])
   expect "runtime coordinate lookup"
-    (floats.at? #[2] == some 2.5)
+    (floats.get? [2] == some 2.5)
   expect "runtime coordinate validation rejects wrong rank"
-    (floats.at? #[0, 0] == none)
+    (floats.get? [0, 0] == none)
   expect "runtime coordinate replacement"
-    ((floats.set? #[0] 7.0).map (Tensor.to · (Array Float)) ==
+    ((floats.set? [0] 7.0).map (Tensor.to · (Array Float)) ==
       some #[7.0, 1.5, 2.5])
+  expect "runtime coordinate replacement and modification reject a wrong rank or bound"
+    ((floats.set? [0, 0] 7.0).isNone && (floats.modify? [3] (· + 0.5)).isNone)
+  expect "runtime lookup after a runtime modification reads the modified entry (get_modify_self)"
+    ((floats.modify? [1] (· + 0.5)).bind (·.get? [1]) == some 2.0)
 
   IO.println "  tensor storage and mixed-element promotion: passed"
 
-end TorchLean.Test.Storage
+/-! ## Scalars in a higher universe -/
+
+/-- A natural number lifted to `Type 1`. -/
+abbrev Lifted : Type 1 := ULift.{1} Nat
+
+/-- The vector `[0, 1, 2, 3, 4, 5]` over `Lifted`. -/
+def liftedVector : Tensor Lifted [6] := Tensor.ofFn fun index => ⟨index.val⟩
+
+#guard (Tensor.scalar (⟨7⟩ : Lifted)).item.down == 7
+#guard liftedVector[(4 : Fin 6)].down == 4
+#guard ((liftedVector.reshape [2, 3]).get (1, 2, PUnit.unit)).down == 5
+#guard ((Tensor.ofCoordFn (s := [2, 3]) fun c =>
+    (⟨(Shape.Coord.toList _ c).foldl (· * 10 + ·) 0⟩ : Lifted)).get
+  (1, 2, PUnit.unit)).down == 12
+#guard (Tensor.ofCoordFn (s := [2, 3]) fun (i, j, _) => (⟨3 * i.val + j.val⟩ : Lifted))[
+  ((1 : Fin 2), (2 : Fin 3))].down == 5
+#guard ((Tensor.map ULift.down liftedVector).to (Array Nat)) == #[0, 1, 2, 3, 4, 5]
+
+end TorchLeanTest.Tensor.Storage

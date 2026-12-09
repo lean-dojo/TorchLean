@@ -17,7 +17,8 @@ state recursion `TorchLean.Sequence.mapAccum` with its hidden vectors stacked, a
 `Tensor.zipEach` over the leading axis. A cell whose state is its hidden vector ends in its last
 hidden row, or in the initial state for an empty sequence. Each model is its Spec formula, built
 from the recurrent sequence specs of the cells, heads and embeddings on every row
-(`Tensor.mapLeading`), the time reversal `Tensor.flip`, and the row concatenation `Tensor.cat`. A
+(`Tensor.mapLeading`), the time reversal `Tensor.flip`, and the row concatenation `Tensor.cat`,
+except `decode`, about which no theorem is proved. A
 final section states the structural contracts of the models: empty sequences and stacks,
 per-layer states, the state count of `languageModel`, both LSTM state components, the row
 alignment of `bidirectional`, and the residual feature `residual` returns.
@@ -82,6 +83,7 @@ private theorem mapAccum_snd {S R : Type} [Storage R] {n : Nat} (s : S) (step : 
   have hres := mapAccumLoop_results step g h 0 (Nat.zero_le n) s #[] rfl
     (fun j hj => absurd hj (Nat.not_lt_zero j))
   unfold Sequence.mapAccum
+  rw [Bool.cond_false]
   rcases hr : Sequence.mapAccumLoop n step 0 (Nat.zero_le n) s #[] rfl with
     ⟨final, results⟩
   rw [hr] at hres
@@ -130,14 +132,14 @@ theorem run_eq {State : Type} {length inputWidth hiddenWidth : Nat}
       let result := Sequence.mapAccum length initial fun t state =>
         let next := cell.step (Tensor.unstack inputs t) state
         (next, (cell.hidden next : Tensor α [hiddenWidth]))
-      (Tensor.dim result.2.getScalar, result.1) :=
+      (Tensor.stackLeading result.2.getScalar, result.1) :=
   scan_eq_mapAccum (α := α) (σ := [inputWidth]) (τ := [hiddenWidth]) _ initial inputs
 
 /-- Under the pure interpreter `zipRows f` is `f` on every pair of rows. -/
 theorem zipRows_eq {length : Nat} {σ σ' τ : Shape} (f : Tensor α σ → Tensor α σ' → Tensor α τ)
     (left : Tensor α (Shape.dim length σ)) (right : Tensor α (Shape.dim length σ')) :
     zipRows (m := Id) (α := α) f left right =
-      Tensor.dim fun t => f (Tensor.unstack left t) (Tensor.unstack right t) := by
+      Tensor.stackLeading fun t => f (Tensor.unstack left t) (Tensor.unstack right t) := by
   unfold zipRows
   calc _ = Prod.fst <$> nn.Layer.scanRows (m := Id) (α := α) ()
         (fun t (u : Unit) => (u, f (Tensor.unstack left t) (Tensor.unstack right t))) := by
@@ -150,7 +152,7 @@ theorem zipRows_eq {length : Nat} {σ σ' τ : Shape} (f : Tensor α σ → Tens
     (fun t u => (u, f (Tensor.unstack left t) (Tensor.unstack right t)))]
   rw [mapAccum_snd () _ (fun t => f (Tensor.unstack left t) (Tensor.unstack right t))
     (fun _ _ => rfl)]
-  change Tensor.dim (Tensor.ofFn _).getScalar = _
+  change Tensor.stackLeading (Tensor.ofFn _).getScalar = _
   congr 1
   funext t
   exact Tensor.getScalar_ofFn _ t
@@ -176,7 +178,7 @@ theorem hidden_run_snd_eq_unstack {State : Type} {length inputWidth hiddenWidth 
     exact key
   · have hpos : 0 < length := Nat.pos_of_ne_zero hLength
     simp only [hpos, ↓reduceDIte] at key
-    simp only [hLength, ↓reduceDIte, Tensor.unstack_dim]
+    simp only [hLength, ↓reduceDIte, Tensor.unstack_stackLeading]
     rw [mapAccum_getScalar]
     exact key
 
@@ -199,31 +201,31 @@ state. -/
 theorem run_rnn {length inputWidth hiddenWidth : Nat}
     (cell : Linear α (inputWidth + hiddenWidth) hiddenWidth)
     (initial : Tensor α [hiddenWidth]) (inputs : Tensor α [length, inputWidth]) :
-    run (m := Id) (Cell.rnn (.cons cell.weights (.cons cell.bias .nil) : TensorPack α _))
+    run (m := Id) (Cell.rnn (.cons cell.weight (.cons cell.bias .nil) : TensorPack α _))
         initial inputs = RNN.sequence cell inputs initial :=
   scan_rnnCell cell inputs initial
 
-/-- Running the `.resetBefore` GRU cell is `GRU.sequence`: the hidden output stream and the
-final hidden state. -/
+/-- Running the `.resetBefore` GRU cell is `GRU.ResetBefore.sequence`: the hidden output stream
+and the final hidden state. -/
 theorem run_gru_resetBefore {length inputWidth hiddenWidth : Nat}
-    (cell : GRU α inputWidth hiddenWidth) (initial : Tensor α [hiddenWidth])
+    (cell : GRU.ResetBefore α inputWidth hiddenWidth) (initial : Tensor α [hiddenWidth])
     (inputs : Tensor α [length, inputWidth]) :
     run (m := Id) (Cell.gru .resetBefore
-        (.cons cell.reset.weights (.cons cell.reset.bias
-          (.cons cell.update.weights (.cons cell.update.bias (.cons cell.candidate.weights
+        (.cons cell.reset.weight (.cons cell.reset.bias
+          (.cons cell.update.weight (.cons cell.update.bias (.cons cell.candidate.weight
             (.cons cell.candidate.bias .nil))))) : TensorPack α _))
-        initial inputs = GRU.sequence cell inputs initial :=
+        initial inputs = GRU.ResetBefore.sequence cell inputs initial :=
   scan_gruCell_resetBefore cell inputs initial
 
-/-- Running the `.resetAfter` GRU cell is `GRU.ResetAfter.sequence`: the hidden output
+/-- Running the `.resetAfter` GRU cell is `GRU.sequence`: the hidden output
 stream and the final hidden state. -/
 theorem run_gru_resetAfter {length inputWidth hiddenWidth : Nat}
-    (cell : GRU.ResetAfter α inputWidth hiddenWidth) (initial : Tensor α [hiddenWidth])
+    (cell : GRU α inputWidth hiddenWidth) (initial : Tensor α [hiddenWidth])
     (inputs : Tensor α [length, inputWidth]) :
     run (m := Id) (Cell.gru .resetAfter
         (.cons cell.inputWeight (.cons cell.hiddenWeight (.cons cell.inputBias
           (.cons cell.hiddenBias .nil))) : TensorPack α _)) initial inputs =
-      GRU.ResetAfter.sequence cell inputs initial :=
+      GRU.sequence cell inputs initial :=
   scan_gruCell_resetAfter cell inputs initial
 
 /-- Running the LSTM cell is `LSTM.sequence`: the hidden output stream, and both final
@@ -231,9 +233,9 @@ state components. -/
 theorem run_lstm {length inputWidth hiddenWidth : Nat}
     (cell : LSTM α inputWidth hiddenWidth) (initial : LSTM.State α hiddenWidth)
     (inputs : Tensor α [length, inputWidth]) :
-    run (m := Id) (Cell.lstm (.cons cell.forget.weights (.cons cell.forget.bias
-        (.cons cell.input.weights (.cons cell.input.bias (.cons cell.candidate.weights
-          (.cons cell.candidate.bias (.cons cell.output.weights (.cons cell.output.bias
+    run (m := Id) (Cell.lstm (.cons cell.forgetGate.weight (.cons cell.forgetGate.bias
+        (.cons cell.inputGate.weight (.cons cell.inputGate.bias (.cons cell.candidate.weight
+          (.cons cell.candidate.bias (.cons cell.outputGate.weight (.cons cell.outputGate.bias
             .nil))))))) : TensorPack α _))
         (initial.hidden, initial.cell) inputs =
       let result := LSTM.sequence cell inputs initial
@@ -312,13 +314,12 @@ theorem bidirectional_eq {State' : Type}
   unfold bidirectional
   simp only [id_bind]
   erw [zipRows_eq (α := α) (σ := [hiddenWidth]) (σ' := [hiddenWidth'])]
-  show Tensor.dim _ = Tensor.dim _
+  simp only [Tensor.mapLeading_dim, Tensor.mapLeading_scalar]
   congr 1
   funext t
   erw [Ops.apply_cat_two]
   congr 1
-  simp only [Tensor.zipEach]
-  rw [Tensor.unstack_dim]
+  erw [Tensor.zipEach_dim (α := α) (β := α), Tensor.unstack_stackLeading]
   rfl
 
 /-- Under the pure interpreter `languageModel` is `stacked` over the cells of `layers` on the
@@ -342,7 +343,9 @@ theorem languageModel_eq {length tokenWidth width outputWidth : Nat}
       erw [mapBatch_eq (α := α) (σ := [tokenWidth]) embedding]
       rfl
 
-/-- Under the pure interpreter `encoderDecoder` runs `generator` from the encoder's final state. -/
+/-- Under the pure interpreter `encoderDecoder` runs `sequence` from the encoder's final state on
+the embedded target, after `selfAttention` when there is one. Without it the target part is
+`generator` (`generator_eq`). -/
 theorem encoderDecoder_eq {sourceLength targetLength sourceWidth targetWidth sourceInput
       targetInput hiddenWidth outputWidth : Nat}
     (sourceEmbedding : Tensor α [sourceWidth] → Tensor α [sourceInput])
@@ -351,17 +354,24 @@ theorem encoderDecoder_eq {sourceLength targetLength sourceWidth targetWidth sou
     (decoder : Cell Id α State targetInput hiddenWidth)
     (head : Tensor α [hiddenWidth] → Tensor α [outputWidth]) (initial : State)
     (source : Tensor α [sourceLength, sourceWidth])
-    (target : Tensor α [targetLength, targetWidth]) :
+    (target : Tensor α [targetLength, targetWidth])
+    (selfAttention : Option
+      (Tensor α [targetLength, targetInput] → Tensor α [targetLength, targetInput])) :
     encoderDecoder (m := Id) sourceEmbedding encoder targetEmbedding decoder head initial source
-        target =
+        target selfAttention =
       let encoded := (run (m := Id) encoder initial
         (Tensor.mapLeading [sourceLength] sourceEmbedding source)).2
-      let decoded := generator (m := Id) targetEmbedding decoder head encoded target
+      let embedded := Tensor.mapLeading [targetLength] targetEmbedding target
+      let decoderInputs := match selfAttention with
+        | some attention => attention embedded
+        | none => embedded
+      let decoded := sequence (m := Id) decoder head encoded decoderInputs
       (decoded.1, encoded, decoded.2) := by
   unfold encoderDecoder
   simp only [id_bind, id_pure]
-  erw [mapBatch_eq (α := α) (σ := [sourceWidth]) sourceEmbedding]
-  rfl
+  erw [mapBatch_eq (α := α) (σ := [sourceWidth]) sourceEmbedding,
+    mapBatch_eq (α := α) (σ := [targetWidth]) targetEmbedding]
+  cases selfAttention <;> rfl
 
 /-- Under the pure interpreter `residual` is `head` on the features `h_t + projection x_t` at
 every step, with the last feature (the hidden vector of `initial` for an empty sequence). -/
@@ -374,18 +384,18 @@ theorem residual_eq {length inputWidth hiddenWidth outputWidth : Nat}
       let feature := fun t : Fin length =>
         Tensor.unstack (run (m := Id) cell initial inputs).1 t +
           projection (Tensor.unstack inputs t)
-      (Tensor.dim fun t => head (feature t),
+      (Tensor.stackLeading fun t => head (feature t),
         if hLength : 0 < length then feature ⟨length - 1, Nat.sub_one_lt (Nat.ne_of_gt hLength)⟩
         else cell.hidden initial) := by
   unfold residual
   simp only [id_bind, id_pure]
   erw [zipRows_eq (α := α) (σ := [hiddenWidth]) (σ' := [inputWidth])]
   erw [mapBatch_eq (α := α) (σ := [hiddenWidth]) head]
-  simp only [Tensor.unstack_dim]
+  simp only [Tensor.unstack_stackLeading]
   by_cases hLength : 0 < length
   · simp only [hLength, ↓reduceDIte]
     erw [apply_indexAt_zero]
-    exact Prod.ext rfl (Tensor.unstack_dim (α := α) _ _)
+    exact Prod.ext rfl (Tensor.unstack_stackLeading (α := α) _ _)
   · simp only [hLength, ↓reduceDIte]
     rfl
 
@@ -402,7 +412,7 @@ theorem run_snd_of_length_zero {State : Type} {inputWidth hiddenWidth : Nat}
     (inputs : Tensor α [0, inputWidth]) : (run (m := Id) cell initial inputs).2 = initial := by
   rw [run_eq]
   unfold Sequence.mapAccum
-  rw [Sequence.mapAccumLoop.eq_1]
+  rw [Bool.cond_false, Sequence.mapAccumLoop.eq_1]
   simp
 
 /-- Under the pure interpreter `classifier` on an empty sequence is `head` on the hidden vector of
@@ -519,10 +529,10 @@ theorem sequence_lstm {length inputWidth hiddenWidth outputWidth : Nat}
     (cell : LSTM α inputWidth hiddenWidth)
     (head : Tensor α [hiddenWidth] → Tensor α [outputWidth])
     (initial : LSTM.State α hiddenWidth) (inputs : Tensor α [length, inputWidth]) :
-    sequence (m := Id) (Cell.lstm (.cons cell.forget.weights
-        (.cons cell.forget.bias (.cons cell.input.weights (.cons cell.input.bias
-          (.cons cell.candidate.weights (.cons cell.candidate.bias (.cons cell.output.weights
-            (.cons cell.output.bias .nil))))))) : TensorPack α _))
+    sequence (m := Id) (Cell.lstm (.cons cell.forgetGate.weight
+        (.cons cell.forgetGate.bias (.cons cell.inputGate.weight (.cons cell.inputGate.bias
+          (.cons cell.candidate.weight (.cons cell.candidate.bias (.cons cell.outputGate.weight
+            (.cons cell.outputGate.bias .nil))))))) : TensorPack α _))
         head (initial.hidden, initial.cell) inputs =
       let result := LSTM.sequence cell inputs initial
       (Tensor.mapLeading [length] head result.1, (result.2.hidden, result.2.cell)) := by
@@ -532,7 +542,7 @@ omit [Context α] in
 /-- Reversing the leading axis reads row `t` from row `n - 1 - t`. -/
 theorem unstack_flip_zero {n : Nat} {tail : Shape} (x : Tensor α (.dim n tail)) (t : Fin n) :
     Tensor.unstack (Tensor.flip x [⟨0, by simp⟩]) t = Tensor.unstack x t.rev := by
-  refine Rep.ext fun c => ?_
+  refine Tensor.ext fun c => ?_
   simp only [Tensor.unstack_apply, Tensor.flip_apply]
   congr 1
   refine Shape.Coord.ext fun d => ?_
@@ -557,7 +567,8 @@ theorem unstack_bidirectional {State State' : Type}
             (Tensor.flip inputs [⟨0, by simp⟩])).1 t.rev) finZeroElim))
         [hiddenWidth + hiddenWidth'] := by
   rw [bidirectional_eq]
-  simp only [Tensor.mapLeading, Tensor.zipEach, Tensor.unstack_dim]
+  simp only [Tensor.mapLeading_dim, Tensor.mapLeading_scalar, Tensor.unstack_stackLeading]
+  erw [Tensor.zipEach_dim (α := α) (β := α), Tensor.unstack_stackLeading]
   have h := unstack_flip_zero (α := α) (tail := [hiddenWidth'])
     (run (m := Id) backwardCell backwardInitial (Tensor.flip inputs [⟨0, by simp⟩])).1 t
   exact congrArg (fun b : Tensor α [hiddenWidth'] =>

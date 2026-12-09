@@ -14,14 +14,14 @@ public import TorchLean.NN.Attention.HardMask.FDeriv
 # The online softmax schedule over the reals
 
 `Softmax.onlineAverage` is FlashAttention's forward schedule for one query, the
-`Softmax.Schedule.online` schedule of `Tensor.attention`: a pass over blocks of keys keeping a
-running maximum `m`, a normalizer `l` and a weighted sum `o`, each block multiplying `l` and `o` by
-`exp (m - m')` when it raises the maximum to `m'`.
+`Softmax.Schedule.online` schedule of `Tensor.scaledDotProductAttention`: a pass over blocks of keys
+keeping a running maximum `m`, a normalizer `l` and a weighted sum `o`, each block multiplying `l`
+and `o` by `exp (m - m')` when it raises the maximum to `m'`.
 
 Over the reals the online schedule computes the two-pass value: `attentionOnline_apply_real` reads
 an entry of the online schedule on score matrices with any leading batch axes, a mask and a
-multiplier, as the softmax average of its allowed keys, and `attention_online_eq` and
-`softmax_online_eq` state that attention and softmax by the online schedule equal them by the
+multiplier, as the softmax average of its allowed keys, and `scaledDotProductAttention_online_eq`
+and `softmax_online_eq` state that attention and softmax by the online schedule equal them by the
 two-pass schedule, for every block size, mask and multiplier.
 
 The module also holds the real algebra behind the rounding bounds of
@@ -30,11 +30,10 @@ whose allowance is a sum of per-term relative allowances. A rounding adds `u` to
 exponent (`TermwiseError.round`), a scaling by an approximate factor adds the factor's exponent
 (`TermwiseError.scale`), and the shift error of the rescaling factor telescopes into the exponent of
 every term it scales. `step_residual_le` grows the underflow residual by `residualGrowth` per block
-and adds `blockResidual`. Gibbs' inequality `∑ w (M - s) ≤ S (log N - log S)`
-(`sum_exp_mul_sub_le`) turns the termwise budgets into closed forms (`closed_form_le`,
-`budget_closed_form`). `closed_form_le_of_bounds` and `stored_closed_form_le_of_bounds` evaluate
-these from upper bounds on their exponentials and powers, and `closed_form_le_of_interval` from
-`exp x ≤ 1 / (1 - x)`.
+and adds `blockResidual`. Gibbs' inequality `∑ w (M - s) ≤ S (log N - log S)` (`sum_exp_mul_sub_le`)
+turns the termwise budgets into closed forms (`closed_form_le`, `budget_closed_form`).
+`closed_form_le_of_bounds` and `stored_closed_form_le_of_bounds` evaluate these from upper bounds on
+their exponentials and powers, and `closed_form_le_of_interval` from `exp x ≤ 1 / (1 - x)`.
 -/
 
 @[expose] public section
@@ -59,7 +58,7 @@ theorem foldl_onlineStep_real :
       rw [List.foldl_cons, foldl_onlineStep_real blocks]
       obtain ⟨m, l, o⟩ := state
       simp only [onlineStep, id, List.flatten_cons, List.foldl_append, List.map_append,
-        List.sum_append, foldl_add_eq_add_sum, zero_add, Context.maximum_real]
+        List.sum_append, List.foldl_add_eq_add_sum_map, zero_add, Context.maximum_real]
       set m₁ := block.foldl (fun m e => max m e.1) m
       set M := blocks.flatten.foldl (fun m e => max m e.1) m₁
       have hscale (x : ℝ) : Real.exp (m₁ - M) * Real.exp (x - m₁) = Real.exp (x - M) := by
@@ -85,7 +84,7 @@ theorem onlineAverage_eq_div (start : ℝ) (blocks : List (List (ℝ × ℝ))) :
 
 end TorchLean.Softmax
 
-namespace TorchLean.OnlineSoftmax
+namespace TorchLean.Softmax.Online
 
 open Softmax (onlineStep onlineAverage)
 
@@ -103,8 +102,9 @@ theorem onlineAttend_real {n : Nat} (blocks : Softmax.BlockPartition) (score val
     Softmax.onlineAttend blocks score value allowed =
       (∑ j, if allowed j then Real.exp (score j) * value j else 0) /
         ∑ j, if allowed j then Real.exp (score j) else 0 := by
+  rw [Softmax.onlineAttend_eq_replay _ _ _ _ (Context.isFinite_real _)]
   simp only [Fin.sum_univ_def, List.sum_map_ite, Bool.decide_eq_true, List.sum_map_zero, add_zero]
-  unfold Softmax.onlineAttend Softmax.onlineKeys
+  unfold Softmax.onlineAttendReplay Softmax.onlineKeys
   split
   next h =>
     rw [List.map_eq_nil_iff] at h
@@ -113,7 +113,7 @@ theorem onlineAttend_real {n : Nat} (blocks : Softmax.BlockPartition) (score val
     rw [Softmax.onlineStart_of_isInf_eq_false first rest (Context.isInf_real _)]
     change onlineAverage Real.exp id id first.1
       (List.toChunks blocks.size (first :: rest)) = _
-    rw [Softmax.onlineAverage_eq_div, List.flatten_toChunks, ← h, List.map_map,
+    rw [Softmax.onlineAverage_eq_div, TorchLean.List.flatten_toChunks, ← h, List.map_map,
       List.map_map]
     rfl
 
@@ -141,7 +141,7 @@ theorem onlineWeight_real {n : Nat} (blocks : Softmax.BlockPartition) (score : F
           (onlineStep Real.exp id id) (first.1, 0, 0)).1) /
         ((List.toChunks blocks.size (first :: rest)).foldl
           (onlineStep Real.exp id id) (first.1, 0, 0)).2.1 else 0) = _
-    rw [Softmax.foldl_onlineStep_real, List.flatten_toChunks]
+    rw [Softmax.foldl_onlineStep_real, TorchLean.List.flatten_toChunks]
     simp only [mul_zero, zero_add]
     generalize (first :: rest).foldl (fun m e => max m e.1) first.1 = m
     rw [← h, List.map_map]
@@ -177,6 +177,7 @@ theorem attentionOnline_apply_real (blocks : Softmax.BlockPartition) {batch : Sh
           Real.exp (scores.batchSlice b (i, j, ())) else 0 := by
   rw [Tensor.batchSlice_apply, Attention.online_apply]
   simp only [Equiv.apply_symm_apply]
+  rw [Context.orFinite_eq_self _ (Context.isFinite_real _)]
   exact onlineAttend_real blocks _ _ _
 
 /-- Over the reals, an entry of the two-pass attention on score matrices with any leading batch
@@ -188,7 +189,7 @@ theorem attentionValues_apply_real {batch : Shape} {rows keys width : Nat}
     (value : Tensor ℝ (batch ++ [keys, width]))
     (multiplier : Option (Tensor ℝ (batch ++ [rows, keys])))
     (mask : Option (Tensor Bool [rows, keys])) (b : batch.Coord) (i : Fin rows) (d : Fin width) :
-    (Attention.values (Attention.weights scores mask) value
+    (Attention.weightedValues (Attention.weights scores mask) value
         multiplier).batchSlice b (i, d, ()) =
       (∑ j, if mask.elim true (fun mask => mask (i, j, ())) then
           Real.exp (scores.batchSlice b (i, j, ())) *
@@ -197,40 +198,35 @@ theorem attentionValues_apply_real {batch : Shape} {rows keys width : Nat}
         else 0) /
         ∑ j, if mask.elim true (fun mask => mask (i, j, ())) then
           Real.exp (scores.batchSlice b (i, j, ())) else 0 := by
-  rw [Tensor.batchSlice_apply, Attention.values_apply]
+  rw [Tensor.batchSlice_apply, Attention.weightedValues_apply]
   simp only [Equiv.apply_symm_apply]
-  rw [Attention.weights_batchSlice, Attention.weightsSlice_eq_hardMasked]
-  set fixed := mask.getD (Attention.allTrueMask rows keys)
+  rw [Attention.batchSlice_weights]
   have hread {β : Type} [Storage β] (t : Tensor β [rows, keys]) (j : Fin keys) :
       (t.unstack i).getScalar j = t (i, j, ()) :=
-    Tensor.get2_eq_apply t i j
-  have hallowed (j : Fin keys) :
-      (fixed.unstack i).getScalar j = mask.elim true (fun mask => mask (i, j, ())) := by
+    Tensor.unstack_apply t i (j, ())
+  have hallowed (j : Fin keys) : Softmax.allowed (mask.map (Tensor.unstack · i)) j =
+      mask.elim true (fun mask => mask (i, j, ())) := by
     cases mask with
-    | none => simp [fixed, Attention.allTrueMask]
+    | none => rfl
     | some mask => exact hread mask j
   have hweight (j : Fin keys) :
-      Tensor.get2 (Softmax.hardMasked (scores.batchSlice b) fixed) i j =
+      Tensor.get2 (Softmax.innermost (scores.batchSlice b) mask) i j =
         (if mask.elim true (fun mask => mask (i, j, ())) then
           Real.exp (scores.batchSlice b (i, j, ())) else 0) /
           ∑ k, if mask.elim true (fun mask => mask (i, k, ())) then
             Real.exp (scores.batchSlice b (i, k, ())) else 0 := by
-    rw [Tensor.get2_eq_getScalar_unstack,
-      Softmax.unstack_hardMasked,
-      Softmax.getScalar_hardMaskedVec]
-    simp only [HardMaskedSoftmax.numerator,
-      HardMaskedSoftmax.denominator, Tensor.getScalarE_ofLp,
-      hallowed, hread]
+    rw [Tensor.get2_eq_getScalar_unstack, Softmax.unstack_innermost_matrix, Softmax.getScalar_vec]
+    simp only [hallowed, hread]
   rw [← Tensor.get2_eq_apply, Tensor.get2_matmul_eq_sum, Finset.sum_div]
   refine Finset.sum_congr rfl fun j _ => ?_
   cases multiplier with
   | none =>
-    change Tensor.get2 (Softmax.hardMasked (scores.batchSlice b) fixed) i j *
+    change Tensor.get2 (Softmax.innermost (scores.batchSlice b) mask) i j *
       Tensor.get2 (value.batchSlice b) j d = _
     rw [hweight, Tensor.get2_eq_apply]
     split_ifs <;> simp [div_mul_eq_mul_div]
   | some multiplier =>
-    change Tensor.get2 (Softmax.hardMasked (scores.batchSlice b) fixed *
+    change Tensor.get2 (Softmax.innermost (scores.batchSlice b) mask *
       multiplier.batchSlice b) i j * Tensor.get2 (value.batchSlice b) j d = _
     rw [Tensor.get2_eq_apply (_ * _), Tensor.mul_def, Tensor.zipWith_apply,
       ← Tensor.get2_eq_apply, hweight]
@@ -244,9 +240,9 @@ theorem attentionOnline_eq_real (blocks : Softmax.BlockPartition) {batch : Shape
     (multiplier : Option (Tensor ℝ (batch ++ [rows, keys])))
     (mask : Option (Tensor Bool [rows, keys])) :
     Attention.online blocks scores value multiplier mask =
-      Attention.values (Attention.weights scores mask) value
+      Attention.weightedValues (Attention.weights scores mask) value
         multiplier := by
-  refine Tensor.Rep.ext fun c => ?_
+  refine Tensor.ext fun c => ?_
   obtain ⟨⟨b, i, d, ⟨⟩⟩, rfl⟩ : ∃ q, ((Shape.Coord.appendEquiv batch [rows,
       width]).symm q) = c :=
     ⟨Shape.Coord.appendEquiv batch [rows, width]
@@ -577,8 +573,8 @@ theorem closed_form_le {S O El Eo V al ao ρl ρo unit under : ℝ} (hS1 : 1 ≤
 scaled shift `unit * (M - s)` at most one, values bounded by `V` and `al + ρl < 1`, the budgets
 `El = ∑ w (exp (unit (M - s) + cl) - 1) + ρl` and `Eo = ∑ w |v| (exp (unit (M - s) + co) - 1) + ρo`
 satisfy `El < S`, the quotient range `(|O| + Eo) / (S - El)` is at most
-`(V + V ao + ρo) / (1 - al - ρl)`, and the bound of `div_error` is at most the closed form in
-`al = (exp cl - 1) + 2 unit exp cl log N` and `ao` alike. -/
+`(V + V ao + ρo) / (1 - al - ρl)`, and the bound of `ErrorLaws.div_error` is at most the closed
+form in `al = (exp cl - 1) + 2 unit exp cl log N` and `ao` alike. -/
 theorem budget_closed_form (L : List ι) (s v : ι → ℝ) {M V cl co ρl ρo unit under : ℝ}
     (hL : L ≠ []) (hu : 0 ≤ unit) (hcl : 0 ≤ cl) (hco : 0 ≤ co) (hρl : 0 ≤ ρl) (hρo : 0 ≤ ρo)
     (hV : 0 ≤ V) (hattained : ∃ e ∈ L, s e = M)
@@ -777,7 +773,7 @@ theorem closed_form_le_of_interval {u η V uL ηL cl co Lg Pw M mx b : ℝ} {N B
 
 /-- With one exponent `c` for every term, the termwise allowance is the sum of magnitudes times
 `exp c - 1`. -/
-theorem TermwiseError.abs_sub_le {x ρ c : ℝ} {P : List ι} {w g a : ι → ℝ}
+protected theorem TermwiseError.abs_sub_le {x ρ c : ℝ} {P : List ι} {w g a : ι → ℝ}
     (h : TermwiseError x P w g a ρ) (ha : ∀ e ∈ P, a e = c) :
     |x - (P.map fun e => w e * g e).sum| ≤
       (P.map fun e => w e * |g e|).sum * (Real.exp c - 1) + ρ := by
@@ -906,36 +902,28 @@ theorem stored_closed_form_le_of_bounds {u η V V' Ecl Eco Pt PB : ℝ} {N B T :
     div_le_div₀ (by linarith) (by linarith) hd hdb, ?_⟩
   linarith [mul_le_mul_of_nonneg_left hq (by linarith : (0 : ℝ) ≤ 1 + u)]
 
-end TorchLean.OnlineSoftmax
+end TorchLean.Softmax.Online
 
 namespace TorchLean.Tensor
 
 /-- Over the reals, attention by the online schedule is attention by the two-pass schedule, for
 every block size, mask and multiplier. -/
-theorem attention_online_eq {batch : Shape} {rows keys depth width : Nat}
+theorem scaledDotProductAttention_online_eq {batch : Shape} {rows keys depth width : Nat}
     (query : Tensor ℝ (batch ++ [rows, depth])) (key : Tensor ℝ (batch ++ [keys, depth]))
     (value : Tensor ℝ (batch ++ [keys, width])) (scale : ℝ)
     (mask : Option (Tensor Bool [rows, keys]))
     (weights : Option (Tensor ℝ (batch ++ [rows, keys]))) (blocks : Softmax.BlockPartition) :
-    attention query key value scale mask weights (.online blocks) =
-      attention query key value scale mask weights :=
-  OnlineSoftmax.attentionOnline_eq_real blocks _ value weights mask
+    scaledDotProductAttention query key value scale mask weights (.online blocks) =
+      scaledDotProductAttention query key value scale mask weights :=
+  Softmax.Online.attentionOnline_eq_real blocks _ value weights mask
 
 /-- Over the reals, softmax by the online schedule is softmax by the two-pass schedule, at every
 axis and rank, for every block size and mask. -/
 theorem softmax_online_eq {s : Shape} (x : Tensor ℝ s) (dim : Fin s.rank)
     (mask : Option (Tensor Bool s)) (blocks : Softmax.BlockPartition) :
     softmax x dim mask (.online blocks) = softmax x dim mask := by
-  refine Rep.ext fun c => ?_
-  rw [softmax_online_apply, OnlineSoftmax.onlineWeight_real]
-  cases mask with
-  | none =>
-    rw [softmax_apply, Softmax.getScalar_vec_eq_exp_div]
-    simp
-  | some mask =>
-    rw [softmax_mask_apply, Softmax.getScalar_hardMaskedVec]
-    simp only [HardMaskedSoftmax.numerator,
-      HardMaskedSoftmax.denominator, getScalarE_ofLp]
-    rfl
+  refine Tensor.ext fun c => ?_
+  rw [softmax_online_apply, Softmax.Online.onlineWeight_real, softmax_apply, Softmax.getScalar_vec]
+  cases mask <;> rfl
 
 end TorchLean.Tensor

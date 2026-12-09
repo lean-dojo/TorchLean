@@ -13,11 +13,11 @@ public import TorchLean.NN.RL.Gymnasium.Client
 
 Stepping an external Gymnasium environment yields only the *next* observation, while a full
 Gym-style transition needs `observation` before the action and `nextObservation` after it.
-`Session` stores the last observation, so `stepChecked` can return a fully observed,
-contract-checked transition (`TorchLean.RL.Boundary.Transition`).
+`Session` stores the last observation, so `stepChecked` can return a fully observed transition
+checked against the client's contract (`TorchLean.RL.Boundary.CheckedTransition`).
 
 Executable RL workflows step Gymnasium through this session, by itself or wrapped in
-`RL.Session.Checked.gymnasium`, so trust-boundary validation stays in one place.
+`RL.CheckedSession.ofGymnasium`, so trust-boundary validation stays in one place.
 
 We wrote the session by hand. With `resetOnDone` set it resets in the step that ends the episode,
 like the same-step autoreset of Gymnasium's vector environments. The two differ in where the
@@ -51,25 +51,25 @@ open TorchLean.Tensor
 Stateful Gymnasium session that stores the most recent observation, the state a step needs to emit
 a *fully observed* transition.
 -/
-structure Session (obsShape : Shape) (nActions : Nat) where
+structure Session (observationShape : Shape) (nActions : Nat) where
   /-- Subprocess client used to communicate with Python Gymnasium. -/
-  client : Client obsShape nActions
+  client : Client observationShape nActions
   /-- Current observation (the one to be used as `observation` on the next step). -/
-  observation : Tensor Float obsShape
+  observation : Tensor Float observationShape
 
 namespace Session
 
 /-- Create a session from one reset of the environment, seeded by `seed?` when given. -/
-def start {obsShape : Shape} {nActions : Nat}
-    (client : Client obsShape nActions) (seed? : Option Nat := none) :
-    IO (Session obsShape nActions) := do
+def start {observationShape : Shape} {nActions : Nat}
+    (client : Client observationShape nActions) (seed? : Option Nat := none) :
+    IO (Session observationShape nActions) := do
   let obs ← client.reset (seed? := seed?)
   pure { client := client, observation := obs }
 
 /-- Reset and replace the stored observation. -/
-def reset {obsShape : Shape} {nActions : Nat}
-    (s : Session obsShape nActions) (seed? : Option Nat := none) :
-    IO (Session obsShape nActions) := do
+def reset {observationShape : Shape} {nActions : Nat}
+    (s : Session observationShape nActions) (seed? : Option Nat := none) :
+    IO (Session observationShape nActions) := do
   let obs ← s.client.reset (seed? := seed?)
   pure { s with observation := obs }
 
@@ -80,19 +80,15 @@ Step once, validate the transition against the client's contract, and reset on `
 The reset sends no seed. `resetOnDone = true` suits fixed-horizon rollouts that keep collecting
 across episode boundaries.
 -/
-def stepChecked {obsShape : Shape} {nActions : Nat}
-    (s : Session obsShape nActions) (action : Fin nActions) (resetOnDone : Bool := true) :
-    IO (Boundary.Transition obsShape nActions × Session obsShape nActions) :=
-  Boundary.stepChecked (fun s : Session obsShape nActions => s.observation)
+def stepChecked {observationShape : Shape} {nActions : Nat}
+    (s : Session observationShape nActions) (action : Fin nActions) (resetOnDone : Bool := true) :
+    IO (Boundary.CheckedTransition s.client.contract × Session observationShape nActions) :=
+  Boundary.stepChecked s.client.contract
+    (fun s : Session observationShape nActions => s.observation)
     (fun s action => do
       let (obs', reward, terminated, truncated) ← Client.step s.client action.1
       pure (obs', reward, terminated, truncated, { s with observation := obs' }))
-    (fun s => reset s) (Boundary.checkTransitionFin s.client.contract) Boundary.Transition.done
-    resetOnDone s action
-
-/-- Close the underlying client/subprocess. -/
-def close {obsShape : Shape} {nActions : Nat} (s : Session obsShape nActions) : IO Unit :=
-  s.client.close
+    (fun s => reset s) resetOnDone s action
 
 end Session
 

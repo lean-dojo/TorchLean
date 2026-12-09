@@ -42,8 +42,9 @@ The arithmetic task is a controlled test of the CUDA GPT training loop:
 * synthetic data is generated in Lean,
 * the model is a GPT-style causal Transformer built from TorchLean layers,
 * training runs only on CUDA,
-* `--optim` picks one of six optimizers (AdamW by default), with minGPT's `beta2 = 0.95` for Adam
-  and AdamW and minGPT's weight decay `0.1` for AdamW, applied here to every trainable parameter,
+* `--optim` picks one of six optimizers (AdamW by default), with minGPT's `betas = (0.9, 0.95)` for
+  Adam and AdamW and minGPT's weight decay `0.1` for AdamW, applied here to every trainable
+  parameter,
 * evaluation greedily completes every one-digit addition problem.
 
 Training uses the eager CUDA runtime. Lean records a fresh autograd tape for each step and
@@ -58,9 +59,10 @@ Reference: <https://github.com/karpathy/minGPT/tree/master/projects/adder>.
 
 @[expose] public section
 
-open TorchLean.Backend.Device TorchLean.Trainer.Objective
+open TorchLean.Backend.Device
 
-namespace TorchLean.Examples.GPTAdder
+namespace TorchLeanExamples.Models.Sequence.GPTAdder
+open TorchLean
 
 /-- CLI subcommand label used by the shared model runner. -/
 def exeName : String := "gpt_adder"
@@ -161,11 +163,11 @@ abbrev modelConfig : nn.CausalTransformer.Config :=
 
 /-- Shape of the batched one-hot digit sequences, and of the model's digit logits, one row per
 position. -/
-abbrev input : Shape :=
+abbrev vocabularyShape : Shape :=
   [batchSize, contextLength, vocabularySize]
 
 /-- Compact GPT-style causal Transformer for digit addition. -/
-def model : nn.Builder (nn.Sequential input input) :=
+def model : nn.Builder (nn.Sequential vocabularyShape vocabularyShape) :=
   nn.CausalTransformer.oneHot modelConfig (batchShape := [batchSize])
 
 /--
@@ -178,11 +180,12 @@ following minGPT's `ignore_index`-style normalization, so the ignored prefix row
 toward the mean.
 -/
 def loss {α : Type} [Storage α] [Context α] :
-    Program α [input, input] ([] : Shape) :=
+    Program α [vocabularyShape, vocabularyShape] ([] : Shape) :=
   fun {m} _ _ logits targetOneHot =>
     show m (Ops.Ref (m := m) (α := α) ([] : Shape)) from do
-      let summed ← Loss.oneHotCrossEntropy
-        (m := m) (α := α) (s := input) 2 logits targetOneHot (reduction := Loss.Reduction.sum)
+      let summed ← Loss.crossEntropy
+        (m := m) (α := α) (s := vocabularyShape) 2 logits (.weights targetOneHot)
+            (reduction := Loss.Reduction.sum)
       Ops.apply (m := m) (α := α) (.scale (s := ([] : Shape)))
           (summed, .data
             (Ops.dataConst (m := m) (α := α)
@@ -239,12 +242,12 @@ def rowSample (a b : Nat) :
       (Sample.Supervised Float [contextLength, vocabularySize]
         [contextLength, vocabularySize]) := do
   let tokens ← Tensor.checkIndices vocabularySize (renderExample a b)
-  pure <| Sample.mapTarget maskTargets <|
+  pure <| Sample.Supervised.mapTarget maskTargets <|
     Data.CausalLM.oneHotSample (α := Float) [] contextLength vocabularySize tokens
 
 /-- Build one supervised next-digit sample from an addition problem. -/
 def additionSample (a b : Nat) :
-    Except String (Sample.Supervised Float input input) := do
+    Except String (Sample.Supervised Float vocabularyShape vocabularyShape) := do
   let row ← rowSample a b
   pure
     { input := Tensor.repeatAxis 0 batchSize row.input
@@ -293,14 +296,14 @@ def parseProbeArray (s : String) : Except String (Array (Nat × Nat)) := do
 
 /-- Build a batched supervised sample with one row per one-digit addition problem. -/
 def tableSample (trainSplit : Bool) :
-    Except String (Sample.Supervised Float input input) := do
+    Except String (Sample.Supervised Float vocabularyShape vocabularyShape) := do
   let windows : Tensor Nat [batchSize, contextLength + 1] := Tensor.stack 0 fun bi =>
     let (a, b) := trainPairAt trainSplit bi.val
     renderExample a b
   let tokens ← Tensor.checkIndices vocabularySize windows
   let sample := Data.CausalLM.oneHotSample
     (α := Float) [batchSize] contextLength vocabularySize tokens
-  pure <| Sample.mapTarget (fun targets =>
+  pure <| Sample.Supervised.mapTarget (fun targets =>
     Tensor.stack 0 fun bi => maskTargets (targets.unstack bi)) sample
 
 /-- Decode reversed generated result digits back into a natural number. -/
@@ -310,7 +313,7 @@ def decodeResult {count : Nat} (revDigits : Tensor Nat [count]) : Nat :=
 
 /-- Argmax token id at a sequence position for a chosen batch row. -/
 def argmax
-    (logits : Tensor Float input)
+    (logits : Tensor Float vocabularyShape)
     (bi : Fin batchSize)
     (pos : Fin contextLength) : Nat :=
   (Tensor.argmax ((logits.unstack bi).unstack pos) ⟨0, Nat.one_pos⟩ false (by decide)).item.val
@@ -320,24 +323,24 @@ Build a model input tensor from the current generated digit prefix. The prefix i
 cut to `contextLength` and repeated across the batch.
 -/
 def inputFromDigits {count : Nat} (digits : Tensor Nat [count]) :
-    Except String (Tensor Float input) := do
+    Except String (Tensor Float vocabularyShape) := do
   let window : Tensor Nat [contextLength] :=
     Tensor.window digits contextLength 0 0
   let tokens ← Tensor.checkIndices vocabularySize window
   pure <| Tensor.repeatAxis 0 batchSize <|
-    Tensor.oneHotIndices (α := Float) vocabularySize tokens
+    Tensor.oneHot (α := Float) vocabularySize tokens
 
 /-- Build a batched model input from one digit prefix per row. -/
 def inputFromRows {count : Nat} (rows : Tensor Nat [batchSize, count]) :
-    Except String (Tensor Float input) := do
+    Except String (Tensor Float vocabularyShape) := do
   let windows : Tensor Nat [batchSize, contextLength] :=
     Tensor.mapLeading [batchSize] (fun row => Tensor.window row contextLength 0 0) rows
   let tokens ← Tensor.checkIndices vocabularySize windows
-  pure <| Tensor.oneHotIndices (α := Float) vocabularySize tokens
+  pure <| Tensor.oneHot (α := Float) vocabularySize tokens
 
 /-- Fitted adder predictor returned by the public trainer. -/
 abbrev Predictor :=
-  Tensor Float input → IO (Tensor Float input)
+  Tensor Float vocabularyShape → IO (Tensor Float vocabularyShape)
 
 /--
 Greedily complete `operandDigits + 1` result digits from the operand digits.
@@ -379,7 +382,7 @@ the rest.
 def evaluate
     (predict : Predictor) :
     IO Score := do
-  let operandRows : Tensor Nat [batchSize, 2 * operandDigits] := Tensor.dim fun bi =>
+  let operandRows : Tensor Nat [batchSize, 2 * operandDigits] := Tensor.stackLeading fun bi =>
     let (a, b) := pairAt bi.val
     show Tensor Nat [2 * operandDigits] from by
       simpa only [Nat.two_mul] using
@@ -388,7 +391,7 @@ def evaluate
   let logits0 ← predict input0
   let firstDigit : Tensor Nat [batchSize] := Tensor.ofFn fun bi =>
     argmax logits0 bi ⟨2 * operandDigits - 1, by decide⟩
-  let withFirst : Tensor Nat [batchSize, 2 * operandDigits + 1] := Tensor.dim fun bi =>
+  let withFirst : Tensor Nat [batchSize, 2 * operandDigits + 1] := Tensor.stackLeading fun bi =>
     Tensor.concat operandRows[bi] (Tensor.full [1] firstDigit[bi])
   let input1 ← CLI.orThrow exeName <| inputFromRows withFirst
   let logits1 ← predict input1
@@ -418,11 +421,11 @@ structure Options where
   /--
   Optimizer selected by `--optim`, `adamw` by default.
 
-  `adamw` uses minGPT's adder settings `beta2 = 0.95` and weight decay `0.1`, but decays every
-  trainable parameter, where minGPT decays only the weights of its linear layers. The other
+  `adamw` uses minGPT's adder settings `betas = (0.9, 0.95)` and weight decay `0.1`, but decays
+  every trainable parameter, where minGPT decays only the weights of its linear layers. The other
   choices are useful for debugging and comparisons.
   -/
-  optim : optim.Optimizer
+  optim : optim.Config
   /-- Operand `a` used by the highlighted addition check. -/
   a : Nat
   /-- Operand `b` used by the highlighted addition check. -/
@@ -464,18 +467,19 @@ def defaultProbes : Array (Nat × Nat) :=
   #[(0, 0), (1, 2), (4, 5), (7, 8), (9, 9)]
 
 /--
-The optimizer named by `--optim` at learning rate `lr`. Adam and AdamW use minGPT's `beta2 = 0.95`
-and AdamW its weight decay `0.1`, which `optim.adamW` applies to every trainable parameter where
-minGPT decays only the weights of its linear layers. The other optimizers keep their defaults.
+The optimizer named by `--optim` at learning rate `lr`. Adam and AdamW use minGPT's
+`betas = (0.9, 0.95)` and AdamW its weight decay `0.1`, which `optim.adamW` applies to every
+trainable parameter where minGPT decays only the weights of its linear layers. The other optimizers
+keep their defaults.
 -/
-def parseOptimizer (lr : Float) (value : String) : Except String optim.Optimizer :=
+def parseOptimizer (lr : Float) (value : String) : Except String optim.Config :=
   match value with
   | "sgd" => pure (optim.sgd { lr })
-  | "adagrad" => pure (optim.adaGrad { lr })
-  | "rmsprop" => pure (optim.rmsProp { lr })
-  | "adam" => pure (optim.adam { lr, beta2 := 0.95 })
-  | "adamw" => pure (optim.adamW { lr, weightDecay := 0.1, beta2 := 0.95 })
-  | "adadelta" => pure (optim.adaDelta { lr })
+  | "adagrad" => pure (optim.adagrad { lr })
+  | "rmsprop" => pure (optim.rmsprop { lr })
+  | "adam" => pure (optim.adam { lr, betas := (0.9, 0.95) })
+  | "adamw" => pure (optim.adamW { lr, weightDecay := 0.1, betas := (0.9, 0.95) })
+  | "adadelta" => pure (optim.adadelta { lr })
   | _ =>
       throw s!"bad --optim {value}; expected sgd, adagrad, rmsprop, adam, adamw, or adadelta"
 
@@ -485,7 +489,7 @@ a full model batch. The defaults are 1000 steps at learning rate `5e-4` with Ada
 highlighted check is `7+8`.
 -/
 def parse (args : List String) : Except String (Options × List String) := do
-  if CLI.hasFlagValue args "batch-size" then
+  if CLI.isFlagPresent args "batch-size" then
     throw (s!"{exeName}: --batch-size is unavailable because each dataset item is already "
       ++ "the complete typed model batch")
   let (training, args) ←
@@ -554,14 +558,14 @@ def intro (mode : Curriculum) (config : Options) : String :=
 
 /-- Training sample corresponding to the selected curriculum. -/
 def sample (mode : Curriculum) (config : Options) :
-    Except String (Sample.Supervised Float input input) :=
+    Except String (Sample.Supervised Float vocabularyShape vocabularyShape) :=
   match mode with
   | .overfitPair => additionSample config.a config.b
   | .trainSplit => tableSample true
   | .fullTable => tableSample false
 
 /-- Final evaluation line for the selected curriculum, if any. -/
-def final?
+def finalScoreLine?
     (mode : Curriculum)
     (predict : Predictor) :
     IO (Option String) := do
@@ -612,7 +616,7 @@ def train (runtime : Session.Config) (options : Options) :
     Trainer.create model <|
       { runtime with
           optimizer := options.optim
-          objective := custom loss }
+          objective := .custom "gpt_adder" loss }
   IO.println (s!"  mode=adder operandDigits={operandDigits} vocabularySize={vocabularySize} "
     ++ s!"contextLength={contextLength} steps={options.training.steps}")
   trainer.printSummary
@@ -640,7 +644,7 @@ def train (runtime : Session.Config) (options : Options) :
       logTitle := "GPT adder training"
       logNotes := options.logNotes runtime }
   trained.printSummary
-  match (← Curriculum.final? curriculum trained.predict) with
+  match (← Curriculum.finalScoreLine? curriculum trained.predict) with
   | some line => IO.println line
   | none => pure ()
   printProbe trained.predict options.a options.b
@@ -656,16 +660,16 @@ CLI entrypoint for the CUDA GPT adder command. The command requires `--device cu
 when no device is given.
 -/
 def main (args : List String) : IO UInt32 := do
-  Module.Command.run
+  CLI.Command.run
     (config := {
       banner? := some <| Training.banner exeName "minGPT-style addition training"
       usage? := some Options.usage
       printSuccess := true
-      runtime := { device? := some cuda } })
+      requirements := { device? := some cuda } })
     exeName args
     (fun runtime rest => do
       let (options, rest) ← CLI.orThrow exeName <| Options.parse rest
       CLI.requireNoArgs exeName rest
       train runtime options)
 
-end TorchLean.Examples.GPTAdder
+end TorchLeanExamples.Models.Sequence.GPTAdder

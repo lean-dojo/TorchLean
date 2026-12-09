@@ -24,11 +24,13 @@ the two schedules can round differently. The scalar definitions below are kept c
 `TorchLean/NN/StateSpace/Scan.lean` can prove the algebra without depending on a particular
 runtime backend.
 
-`Tensor.selectiveScan dim`, the diagonal scan of the operator table and of the CUDA kernel
-contract, scans along any axis, with each coefficient shared over the steps or given one per step.
-Each of its fibers is a `scalarAffineScan` (`scanStates_eq_scalarAffineScan`).
+`Tensor.selectiveScan dim`, the diagonal scan of the operator table and of the CUDA kernel contract,
+scans along any axis, with each coefficient shared over the steps or given one per step. Each of its
+fibers is the `scalarAffineScan` of the fiber's transitions (`StateSpace.scanStates`).
 `Tensor.selectiveScanBackward` is its pullback by the adjoint recurrence and
-`Tensor.selectiveScanJVP` its tangent by the tangent recurrence.
+`Tensor.selectiveScanJVP` its tangent by the tangent recurrence. Each runs the recurrence of every
+fiber once (`Tensor.scanFibers`), and every entry of the fiber is read from it, so a fiber of `n`
+steps costs `n` steps rather than one scan per entry.
 
 On a fiber this is Mamba's eq. (2a), `h_t = Ā h_{t-1} + B̄ x_t`, with a diagonal `Ā`, so every
 state coordinate runs on its own with the scalar `a t` and the term `b t * x t`. We transcribed it
@@ -172,11 +174,10 @@ namespace TorchLean
 variable {α : Type} [Storage α] [Context α] {s : Shape}
 
 /-- The states of a diagonal affine scan of length `n`, `h t = a t * h (t - 1) + b t * x t` from
-`h (-1) = initial`, in order. -/
-def StateSpace.scanStates {n : Nat} (a b x : Fin n → α) (initial : α) : List α :=
-  ((List.finRange n).foldl (fun (acc : α × List α) t =>
-    let next := a t * acc.1 + b t * x t
-    (next, next :: acc.2)) (initial, [])).2.reverse
+`h (-1) = initial`, in order: the `scalarAffineScan` of the transitions `h ↦ a t * h + b t * x t`.
+-/
+def StateSpace.scanStates {n : Nat} (a b x : Fin n → α) (initial : α) : Array α :=
+  scalarAffineScan initial (Array.ofFn fun t => ⟨a t, b t * x t⟩)
 
 /-- The adjoint states of the scan at the upstream gradients `g`,
 `λ t = g t + λ (t + 1) * a (t + 1)` from the last step, in order. -/
@@ -198,86 +199,131 @@ def StateSpace.scanTangents {n : Nat} (a b x da db dx : Fin n → α) (initial d
 
 /-- The shape of a coefficient of a scan of `s` along `dim`: shared over the steps, or one per
 step. -/
-abbrev Tensor.scanCoefficients (s : Shape) (dim : Fin s.rank) (shared : Bool) : Shape :=
+abbrev Tensor.scanCoefficientShape (s : Shape) (dim : Fin s.rank) (shared : Bool) : Shape :=
   bif shared then s.eraseIdx dim.val else s
 
 /-- A coefficient of a scan along `dim` at step `t` and the other indices `rest`. -/
 def Tensor.scanCoefficient (dim : Fin (Shape.rank s)) :
-    (shared : Bool) → Tensor α (scanCoefficients s dim shared) →
+    (shared : Bool) → Tensor α (scanCoefficientShape s dim shared) →
       Fin (Shape.axisSize s dim.val) → Shape.Coord (s.eraseIdx dim.val) → α
   | true, a, _, rest => a rest
   | false, a, t, rest => a ((Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, rest))
 
 /-- A coefficient gradient of a scan along `dim`: `f t rest` at each step, or for a shared
 coefficient its sum over the steps, added from zero in increasing `t`. -/
-def Tensor.scanCoefficientGrad (dim : Fin (Shape.rank s)) :
+def Tensor.scanCoefficientBackward (dim : Fin (Shape.rank s)) :
     (shared : Bool) → (Fin (Shape.axisSize s dim.val) →
       Shape.Coord (s.eraseIdx dim.val) → α) →
-      Tensor α (scanCoefficients s dim shared)
-  | true, f => Rep.ofFn fun rest =>
+      Tensor α (scanCoefficientShape s dim shared)
+  | true, f => Tensor.ofCoordFn fun rest =>
       (List.finRange (Shape.axisSize s dim.val)).foldl (fun acc t => acc + f t rest) 0
-  | false, f => Rep.ofFn fun c =>
+  | false, f => Tensor.ofCoordFn fun c =>
       let split := Shape.Coord.axisEquiv dim.val (shape := s) c
       f split.1 split.2
+
+/-- The arrays `f rest` of the fibers `rest` of a scan along `dim`, each computed once at the
+row-major position of `rest`, for `scanFibers.get` to read. -/
+def Tensor.scanFibers (dim : Fin s.rank) (f : Shape.Coord (s.eraseIdx dim.val) → Array α) :
+    Array (Array α) :=
+  Array.ofFn fun r => f (Shape.Coord.unlinearize r)
+
+/-- Entry `t` of the fiber `rest` of a table of `scanFibers`, `0` past its end. -/
+def Tensor.scanFibers.get {r : Shape} (fibers : Array (Array α)) (rest : Shape.Coord r) (t : Nat) :
+    α :=
+  (fibers.getD (Shape.Coord.linearize rest).val #[]).getD t 0
+
+omit [Storage α] in
+/-- Entry `t` of the fiber `rest` of `scanFibers dim f` is entry `t` of `f rest`. -/
+theorem Tensor.scanFibers_get (dim : Fin s.rank) (f : Shape.Coord (s.eraseIdx dim.val) → Array α)
+    (rest : Shape.Coord (s.eraseIdx dim.val)) (t : Nat) :
+    scanFibers.get (scanFibers dim f) rest t = (f rest).getD t 0 := by
+  simp [scanFibers, scanFibers.get]
+
+omit [Storage α] in
+/-- Entry `t` of the array of a list, `0` past its end, is entry `t` of the list. -/
+theorem StateSpace.getD_toArray (l : List α) (t : Nat) : l.toArray.getD t 0 = l.getD t 0 := by
+  simp
 
 /-- The diagonal selective scan of `x` along `dim`: the state after each step,
 `h t = a t * h (t - 1) + b t * x t` from `h (-1) = initial`, each coefficient shared over the
 steps or one per step. -/
 def Tensor.selectiveScan (dim : Fin s.rank) (sharedA sharedB : Bool)
-    (a : Tensor α (scanCoefficients s dim sharedA)) (b : Tensor α (scanCoefficients s dim sharedB))
+    (a : Tensor α (scanCoefficientShape s dim sharedA))
+    (b : Tensor α (scanCoefficientShape s dim sharedB))
     (x : Tensor α s) (initial : Tensor α (s.eraseIdx dim.val)) : Tensor α s :=
-  Rep.ofFn fun c =>
+  let states := scanFibers dim fun rest =>
+    StateSpace.scanStates (scanCoefficient dim sharedA a · rest)
+      (scanCoefficient dim sharedB b · rest)
+      (fun t => x ((Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, rest))) (initial rest)
+  Tensor.ofCoordFn fun c =>
     let split := Shape.Coord.axisEquiv dim.val (shape := s) c
-    let along := fun (t : Fin (s.axisSize dim.val)) =>
-      (Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, split.2)
-    (StateSpace.scanStates (scanCoefficient dim sharedA a · split.2)
-      (scanCoefficient dim sharedB b · split.2) (fun t => x (along t))
-      (initial split.2)).getD split.1.val 0
+    scanFibers.get states split.2 split.1.val
+
+/-- An entry of `selectiveScan dim sharedA sharedB a b x initial` is the state of its fiber along
+`dim` after its own step. -/
+theorem Tensor.selectiveScan_get (dim : Fin s.rank) (sharedA sharedB : Bool)
+    (a : Tensor α (scanCoefficientShape s dim sharedA))
+    (b : Tensor α (scanCoefficientShape s dim sharedB))
+    (x : Tensor α s) (initial : Tensor α (s.eraseIdx dim.val)) (c : s.Coord) :
+    selectiveScan dim sharedA sharedB a b x initial c =
+      (StateSpace.scanStates
+        (scanCoefficient dim sharedA a · (Shape.Coord.axisEquiv dim.val (shape := s) c).2)
+        (scanCoefficient dim sharedB b · (Shape.Coord.axisEquiv dim.val (shape := s) c).2)
+        (fun t => x ((Shape.Coord.axisEquiv dim.val (shape := s)).symm
+          (t, (Shape.Coord.axisEquiv dim.val (shape := s) c).2)))
+        (initial (Shape.Coord.axisEquiv dim.val (shape := s) c).2)).getD
+        (Shape.Coord.axisEquiv dim.val (shape := s) c).1.val 0 := by
+  simp only [selectiveScan, Tensor.get_ofCoordFn, scanFibers_get]
 
 /-- The pullback of `selectiveScan dim sharedA sharedB a b x initial` at `g`: with the adjoint
 states `λ t = g t + λ (t + 1) * a (t + 1)` of each fiber, the gradients `λ t * h (t - 1)` of `a`
 and `λ t * x t` of `b` (each summed over the steps when shared), `λ t * b t` of `x`, and
 `λ 0 * a 0` of `initial`, zero for an empty scan. -/
 def Tensor.selectiveScanBackward (dim : Fin s.rank) (sharedA sharedB : Bool)
-    (a : Tensor α (scanCoefficients s dim sharedA)) (b : Tensor α (scanCoefficients s dim sharedB))
+    (a : Tensor α (scanCoefficientShape s dim sharedA))
+    (b : Tensor α (scanCoefficientShape s dim sharedB))
     (x : Tensor α s) (initial : Tensor α (s.eraseIdx dim.val)) (g : Tensor α s) :
-    Tensor α (scanCoefficients s dim sharedA) × Tensor α (scanCoefficients s dim sharedB) ×
+    Tensor α (scanCoefficientShape s dim sharedA) × Tensor α (scanCoefficientShape s dim sharedB) ×
       Tensor α s × Tensor α (s.eraseIdx dim.val) :=
   let along := fun (t : Fin (s.axisSize dim.val)) (rest : Shape.Coord (s.eraseIdx dim.val)) =>
     (Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, rest)
   let aAt := fun t rest => scanCoefficient dim sharedA a t rest
   let bAt := fun t rest => scanCoefficient dim sharedB b t rest
-  let states := fun rest =>
+  let states := scanFibers dim fun rest =>
     StateSpace.scanStates (aAt · rest) (bAt · rest) (fun t => x (along t rest)) (initial rest)
-  let adjoints := fun rest => StateSpace.scanAdjoints (aAt · rest) (fun t => g (along t rest))
+  let adjoints := scanFibers dim fun rest =>
+    (StateSpace.scanAdjoints (aAt · rest) (fun t => g (along t rest))).toArray
   let previous := fun (t : Fin (s.axisSize dim.val)) rest =>
-    if t.val = 0 then initial rest else (states rest).getD (t.val - 1) 0
-  let adjoint := fun (t : Fin (s.axisSize dim.val)) rest => (adjoints rest).getD t.val 0
-  (scanCoefficientGrad dim sharedA fun t rest => adjoint t rest * previous t rest,
-    scanCoefficientGrad dim sharedB fun t rest => adjoint t rest * x (along t rest),
-    Rep.ofFn (fun c =>
+    if t.val = 0 then initial rest else scanFibers.get states rest (t.val - 1)
+  let adjoint := fun (t : Fin (s.axisSize dim.val)) rest => scanFibers.get adjoints rest t.val
+  (scanCoefficientBackward dim sharedA fun t rest => adjoint t rest * previous t rest,
+    scanCoefficientBackward dim sharedB fun t rest => adjoint t rest * x (along t rest),
+    Tensor.ofCoordFn (fun c =>
       let split := Shape.Coord.axisEquiv dim.val (shape := s) c
       adjoint split.1 split.2 * bAt split.1 split.2),
-    Rep.ofFn fun rest =>
+    Tensor.ofCoordFn fun rest =>
       if h : 0 < s.axisSize dim.val then adjoint ⟨0, h⟩ rest * aAt ⟨0, h⟩ rest else 0)
 
 /-- The tangent of `selectiveScan dim sharedA sharedB a b x initial` along `da`, `db`, `dx` and
 `dinitial`: on each fiber the tangent recurrence of `StateSpace.scanTangents`, each coefficient's
 tangent shared over the steps or one per step as the coefficient is. -/
 def Tensor.selectiveScanJVP (dim : Fin s.rank) (sharedA sharedB : Bool)
-    (a : Tensor α (scanCoefficients s dim sharedA)) (b : Tensor α (scanCoefficients s dim sharedB))
+    (a : Tensor α (scanCoefficientShape s dim sharedA))
+    (b : Tensor α (scanCoefficientShape s dim sharedB))
     (x : Tensor α s) (initial : Tensor α (s.eraseIdx dim.val))
-    (da : Tensor α (scanCoefficients s dim sharedA))
-    (db : Tensor α (scanCoefficients s dim sharedB)) (dx : Tensor α s)
+    (da : Tensor α (scanCoefficientShape s dim sharedA))
+    (db : Tensor α (scanCoefficientShape s dim sharedB)) (dx : Tensor α s)
     (dinitial : Tensor α (s.eraseIdx dim.val)) : Tensor α s :=
-  Rep.ofFn fun c =>
-    let split := Shape.Coord.axisEquiv dim.val (shape := s) c
+  let tangents := scanFibers dim fun rest =>
     let along := fun (t : Fin (s.axisSize dim.val)) =>
-      (Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, split.2)
-    (StateSpace.scanTangents (scanCoefficient dim sharedA a · split.2)
-      (scanCoefficient dim sharedB b · split.2) (fun t => x (along t))
-      (scanCoefficient dim sharedA da · split.2)
-      (scanCoefficient dim sharedB db · split.2) (fun t => dx (along t))
-      (initial split.2) (dinitial split.2)).getD split.1.val 0
+      (Shape.Coord.axisEquiv dim.val (shape := s)).symm (t, rest)
+    (StateSpace.scanTangents (scanCoefficient dim sharedA a · rest)
+      (scanCoefficient dim sharedB b · rest) (fun t => x (along t))
+      (scanCoefficient dim sharedA da · rest)
+      (scanCoefficient dim sharedB db · rest) (fun t => dx (along t))
+      (initial rest) (dinitial rest)).toArray
+  Tensor.ofCoordFn fun c =>
+    let split := Shape.Coord.axisEquiv dim.val (shape := s) c
+    scanFibers.get tangents split.2 split.1.val
 
 end TorchLean

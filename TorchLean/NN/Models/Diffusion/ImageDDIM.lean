@@ -13,10 +13,11 @@ public import TorchLean.Tensor.Elementwise
 /-!
 # Image DDIM
 
-The image API stores one cumulative coefficient per noisy state. Its index zero is the first
-noisy state, while `VPSchedule` reserves state zero for the clean sample. Sampling reads the
-stored coefficients as they are, so a loaded schedule keeps every value, a zero coefficient
-included, and no per-step beta has to be recovered by division.
+The image API samples from a table of one cumulative coefficient per noisy state, as
+`VPSchedule.noisyAlphaBars` computes it, and reads state `index` of the spec, zero the clean
+sample, with `stateAlphaBar`. Sampling uses the stored coefficients directly, so a loaded
+schedule keeps every value, a zero coefficient included, and no per-step beta has to be recovered
+by division.
 
 Image sampling floors the reconstruction denominator, then applies a shape-preserving
 postprocessor. The default clips the reconstructed sample to `[-1, 1]`.
@@ -40,46 +41,7 @@ namespace TorchLean.Diffusion
 variable {α : Type} [Storage α] [Context α]
 variable {T : Nat} {s : Shape}
 
-namespace VPSchedule
-
-/-- The cumulative coefficients of the noisy states, excluding the initial clean coefficient. -/
-def noisyAlphaBars (schedule : VPSchedule α T) : Tensor α [T] :=
-  Tensor.ofFn fun index => schedule.alphaBar index.succ
-
-/-- Entry `index` describes spec state `index + 1`. -/
-@[simp] theorem getScalar_noisyAlphaBars (schedule : VPSchedule α T) (index : Fin T) :
-    Tensor.getScalar schedule.noisyAlphaBars index = schedule.alphaBar index.succ := by
-  simp [noisyAlphaBars]
-
-end VPSchedule
-
 namespace ImageDDIM
-
-/--
-Read a noisy-state coefficient table using the spec's clean-state indexing.
-
-State zero has coefficient one and state `index + 1` reads table entry `index`, which also gives
-an empty schedule its single coefficient without indexing the empty table.
--/
-def alphaBar (coefficients : Tensor α [T]) (state : Fin (T + 1)) : α :=
-  Fin.cases 1 (fun index => Tensor.getScalar coefficients index) state
-
-/-- State zero, the clean state, has coefficient one whatever the stored table holds. -/
-@[simp] theorem alphaBar_zero (coefficients : Tensor α [T]) :
-    alphaBar coefficients 0 = 1 := by
-  rfl
-
-/-- Noisy state `index + 1` uses table entry `index`. -/
-@[simp] theorem alphaBar_succ (coefficients : Tensor α [T]) (index : Fin T) :
-    alphaBar coefficients index.succ = Tensor.getScalar coefficients index := by
-  rfl
-
-/-- Dropping and restoring the clean coefficient preserves every VP schedule state. -/
-theorem alphaBar_noisyAlphaBars (schedule : VPSchedule α T) (state : Fin (T + 1)) :
-    alphaBar schedule.noisyAlphaBars state = schedule.alphaBar state := by
-  refine Fin.cases ?_ (fun index => ?_) state
-  · rfl
-  · simp
 
 /--
 Time conditioning used by the image API: noisy state `index` has time `index / (T - 1)`,
@@ -127,7 +89,7 @@ def step {m : Type → Type} [Monad m] (denominatorFloor : α) (coefficients : T
           1) .interior) : m (Tensor α s) := do
   let epsilon ← predict index sample
   pure <| stepFromEps denominatorFloor
-    (alphaBar coefficients (Fin.castSucc index)) (alphaBar coefficients index.succ)
+    (stateAlphaBar coefficients (Fin.castSucc index)) (stateAlphaBar coefficients index.succ)
     sample epsilon postprocess
 
 /-- One update calls `predict` once and passes the same prediction to the reconstruction and to
@@ -137,8 +99,8 @@ theorem step_eq {m : Type → Type} [Monad m] (denominatorFloor : α) (coefficie
     (postprocess : Tensor α s → Tensor α s) :
     step denominatorFloor coefficients predict index sample postprocess =
       predict index sample >>= fun epsilon =>
-        pure (stepFromEps denominatorFloor (alphaBar coefficients (Fin.castSucc index))
-          (alphaBar coefficients index.succ) sample epsilon postprocess) := by
+        pure (stepFromEps denominatorFloor (stateAlphaBar coefficients (Fin.castSucc index))
+          (stateAlphaBar coefficients index.succ) sample epsilon postprocess) := by
   rfl
 
 /--

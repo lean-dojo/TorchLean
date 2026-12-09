@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Data.Synthetic
+public import TorchLean.Tensor.Operations
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
 public import TorchLean.NN.CLI.Trainer
@@ -32,9 +32,9 @@ Flags: `--steps N`, `--seed S`, `--arithmetic`, `--device`, and `--show-backend`
 
 @[expose] public section
 
-namespace TorchLean.Examples.Quickstart.MLP
+namespace TorchLeanExamples.Quickstart.MLP
+open TorchLean
 
-open Trainer.Objective
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
 def exeName : String := "quickstart_mlp"
@@ -53,8 +53,9 @@ def target (x : Tensor Float [2]) : Tensor Float [1] :=
   [0.8 * features[0] - 0.4 * features[1] + 0.2]
 
 /-- Twenty-five grid points in `[-1, 1]²` with their targets. -/
-def data : Trainer.Dataset [2] [1] :=
-  let inputs := Data.Synthetic.squareGrid (-1.0) 1.0 5
+def dataset : Data.Dataset [2] [1] :=
+  let axis : Tensor Float [5] := Tensor.linspace (-1.0) 1.0 5
+  let inputs := Tensor.cartesianProd [5, 5] (axis, axis, ())
   Data.fromTensors inputs (Tensor.mapLeading [5 * 5] target inputs)
 
 /-- Command-line help for the simple MLP quickstart. -/
@@ -75,7 +76,7 @@ The default of 200 steps lets the printed loss fall visibly while keeping the de
 -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
   let (seed, args) ← CLI.orThrow exeName <| CLI.takeSeed args
@@ -85,7 +86,7 @@ def main (args : List String) : IO Unit := do
 
   let trainer := Trainer.create model
     { runtime with
-        objective := mse
+        objective := .mse
         optimizer := optim.adam { lr := 0.03 }
         seed := seed }
 
@@ -95,8 +96,8 @@ def main (args : List String) : IO Unit := do
   let untrained ← trainer.predict heldout
   IO.println s!"untrained(heldout) = {reprStr untrained}"
 
-  let trained ← trainer.train data { steps := steps, logEvery := 25 }
+  let trained ← trainer.train dataset { steps := steps, logEvery := 25 }
   trained.printSummary
   trained.printPrediction "trained(heldout)" heldout
 
-end TorchLean.Examples.Quickstart.MLP
+end TorchLeanExamples.Quickstart.MLP

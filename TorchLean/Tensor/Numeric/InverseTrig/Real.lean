@@ -30,6 +30,6 @@ namespace TorchLean
 
 /-- The real polar angle and inverse trigonometric functions. -/
 noncomputable instance : InverseTrig ℝ :=
-  ⟨fun y x => _root_.Complex.arg ⟨x, y⟩, Real.arctan, Real.arcsin, Real.arccos⟩
+  ⟨fun y x => Complex.arg ⟨x, y⟩, Real.arctan, Real.arcsin, Real.arccos⟩
 
 end TorchLean

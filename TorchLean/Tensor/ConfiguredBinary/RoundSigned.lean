@@ -13,15 +13,15 @@ public import FloatLib.Numerics.Exact.Elementary.Runtime
 /-!
 # Signed rounding from a comparator
 
-`Elementary.roundSigned fmt c` rounds a real number `y` once, given a comparator `c` of `y` with
-rationals: `c q = cmp y q` for every rational `q`. The sign bit comes from `c 0`, and
-`Model.AlgebraicRounding.round` rounds the magnitude through `c` or through its reflection
+`ConfiguredBinary.Elementary.roundSigned fmt c` rounds a real number `y` once, given a comparator
+`c` of `y` with rationals: `c q = cmp y q` for every rational `q`. The sign bit comes from `c 0`,
+and `Model.AlgebraicRounding.round` rounds the magnitude through `c` or through its reflection
 `b ↦ (c (-b)).swap`, which compares `-y`. No floating-point approximation enters: the rounding
-reads `c` and nothing else. A zero target gives `+0`.
+uses `c` and nothing else. A zero target gives `+0`.
 
-`Elementary.once c fmt x` lifts that rounding to `n` inputs: when every input is finite, `c` maps
-the rationals they decode to (`rats`) to a comparator, and otherwise the result is the invalid
-value.
+`ConfiguredBinary.Elementary.roundOnce c fmt x` lifts that rounding to `n` inputs: when every input
+is finite, `c` maps the rationals they decode to (`rats`) to a comparator, and otherwise the result
+is the invalid value.
 
 Comparators come from comparators of simpler reals. Given a comparator `E` of a real `e`,
 `linCompare E c c₀` compares `c * e + c₀` with zero, and `ratioCompare E α β γ δ` compares the
@@ -30,8 +30,8 @@ ratio `(α * e + β) / (γ * e + δ)` with rationals, for rational coefficients.
 ratio once. It covers the logistic function, the exponential and `exp r - 1 - r`.
 
 `TorchLean.Verify.RuntimeApprox.RoundSigned` proves that in an IEEE format `roundSigned` is the
-nearest-even rounding of `y` when `|y|` is below the overflow threshold and the infinity of the
-sign of `y` otherwise, and that the comparators compare what they name for every real `e`.
+nearest-even rounding of `y` when `|y|` is below the overflow threshold and the infinity of the sign
+of `y` otherwise, and that each comparator compares the real it is built for, for every real `e`.
 -/
 
 @[expose] public section
@@ -41,7 +41,7 @@ namespace TorchLean
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 open FloatLib.Floats.Formats.BinaryInterchange.Model
 
-namespace Elementary
+namespace ConfiguredBinary.Elementary
 
 /-- The comparison rounding of the real number `y` that `c` compares with rationals: the sign bit
 is set when `c 0 = .lt`, and the magnitude is rounded through `c` or its reflection. In an IEEE
@@ -71,7 +71,7 @@ def rats {fmt : FloatFormat} {n : ℕ} (x : Fin n → Model fmt) (i : Fin n) : �
 
 /-- `roundSigned` of the comparator `c` at the decoded inputs when every input is finite, and the
 invalid result otherwise. -/
-def once {n : ℕ} (c : (Fin n → ℚ) → ℚ → Ordering) (fmt : FloatFormat) (x : Fin n → Model fmt) :
+def roundOnce {n : ℕ} (c : (Fin n → ℚ) → ℚ → Ordering) (fmt : FloatFormat) (x : Fin n → Model fmt) :
     Model fmt :=
   if ∀ i, isFinite (x i) = true then roundSigned fmt (c (rats x)) else invalidResult fmt
 
@@ -80,6 +80,6 @@ builds from the comparator of `exp r`. -/
 def expRatioCompare (α β γ δ r : ℚ) : ℚ → Ordering :=
   ratioCompare (FloatLib.Numerics.ElementaryComparison.prepareExp r 16).compare α β γ δ
 
-end Elementary
+end ConfiguredBinary.Elementary
 
 end TorchLean

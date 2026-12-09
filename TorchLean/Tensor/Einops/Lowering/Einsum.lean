@@ -6,6 +6,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Einops.Semantics.Einsum
+public import TorchLean.Tensor.Reduce.ReduceOrder
 
 /-!
 # Fused native lowering for einsum
@@ -29,8 +30,11 @@ The executable loops need only addition, multiplication, and the scalar
 literals zero and one. Their row-major order is part of the program, which
 makes the same kernel available to IEEE floating-point types without
 installing false algebraic instances. Stronger correctness theorems recover
-the order-independent `Rep.push` fiber sum whenever addition forms a
-commutative monoid. Operand products retain their source order.
+the order-independent `Tensor.push` fiber sum whenever addition forms a
+commutative monoid. Operand products retain their source order. `einsum` takes
+a reduction order (`Tensor.ReduceOrder`) as its last argument, the left fold by
+default; another order adds the products of an output entry with that order's
+tree (`einsum.contraction`).
 
 ## References
 
@@ -45,16 +49,20 @@ namespace TorchLean.Einops
 
 universe u
 
-namespace Lowering
-
+namespace Einsum
 open scoped BigOperators
-open Shape (Coord)
-open Tensor (Rep)
+open TorchLean.Shape (Coord)
 
 /-- Contracted axes inherit duplicate-freedom from the checked global axis list. -/
-theorem _root_.TorchLean.Einops.Einsum.contractedAxes_nodup (checked : Einsum) :
+theorem contractedAxes_nodup (checked : Einsum) :
     checked.contractedAxes.Nodup :=
-  checked.global_axes_nodup.filter _
+  checked.globalAxes_nodup.filter _
+
+end Einsum
+
+namespace Lowering
+open scoped BigOperators
+open Shape (Coord)
 
 /-- No contracted axis occurs in the output. -/
 private theorem contractedAxes_disjoint_output
@@ -205,10 +213,10 @@ private theorem evalPlan_eq_broadcastIndex
       intro inputShape coordinates hCoordinates
       rcases coordinates with ⟨headCoordinate, tailCoordinate⟩
       cases inputShape with
-      | nil =>
+      | scalar =>
           simp [indexPlan, evalPlan,
             broadcastIndex]
-      | cons physicalLength inputShape =>
+      | dim physicalLength inputShape =>
           have hHead :
               plannedCoord outputAxes contractedAxes length
                   outputCoordinate contractionCoordinate axis =
@@ -254,9 +262,8 @@ private theorem broadcastIndex_eq_linearize
         physicalShape logicalShape)
     (coordinates : Coord logicalShape) :
     broadcastIndex physicalShape logicalShape coordinates =
-      (Coord.linearize
-        (Coord.broadcast physicalShape logicalShape hShape
-          coordinates)).val := by
+      (Coord.linearize (Tensor.broadcastSource _ (Shape.BroadcastDims.sameRank hShape)
+        coordinates)).val := by
   induction hShape with
   | nil =>
       cases coordinates
@@ -264,19 +271,11 @@ private theorem broadcastIndex_eq_linearize
   | @cons physicalLength logicalLength physicalShape logicalShape
       hLength hTail inductionHypothesis =>
       rcases coordinates with ⟨headCoordinate, tailCoordinate⟩
-      have hInduction := inductionHypothesis tailCoordinate
+      rw [Tensor.broadcastSource_sameRank_cons (.cons hLength hTail)]
       by_cases hSingleton : physicalLength = 1
       · subst physicalLength
-        by_cases hLogicalOne : logicalLength = 1
-        · subst logicalLength
-          simp [broadcastIndex, Coord.broadcast, hInduction]
-        · have hNotEqual : ¬(1 = logicalLength) := by
-            exact fun h => hLogicalOne h.symm
-          simp [broadcastIndex, Coord.broadcast, hNotEqual, hInduction]
-      · have hEqual : physicalLength = logicalLength :=
-          hLength.resolve_right hSingleton
-        subst logicalLength
-        simp [broadcastIndex, Coord.broadcast, hSingleton, hInduction]
+        simp [broadcastIndex, inductionHypothesis tailCoordinate]
+      · simp [broadcastIndex, hSingleton, inductionHypothesis tailCoordinate]
 
 /-- An axis found in the left list reads its value from the left appended tuple. -/
 private theorem append_idxOf_left_val {ι : Type*} [BEq ι] [LawfulBEq ι]
@@ -445,11 +444,11 @@ private theorem plannedCoord_eq_select_append
 private theorem evalPlan_indexPlan
     (checked : Einsum)
     (operand : Fin checked.inputShapes.length)
-    (outputCoordinate : Coord checked.output)
+    (outputCoordinate : Coord checked.outputShape)
     (contractionCoordinate :
       Coord (checked.contractedAxes.map checked.axisLength)) :
     evalPlan
-        checked.output
+        checked.outputShape
         (checked.contractedAxes.map checked.axisLength)
         outputCoordinate contractionCoordinate
         (indexPlan checked.outputAxes
@@ -473,7 +472,7 @@ private theorem evalPlan_indexPlan
         axis ∈ checked.outputAxes ++ checked.contractedAxes := by
     intro axis hAxis
     exact AxisTuple.mem_append_filter axis <|
-      checked.input_axis_mem_global operand hAxis
+      checked.operandAxes_subset_globalAxes operand hAxis
   let selectedOperandCoordinate :=
     AxisTuple.select hOperandCanonical canonicalCoordinate
   let logicalOperandCoordinate :=
@@ -498,7 +497,7 @@ private theorem evalPlan_indexPlan
     exact plannedCoord_eq_select_append
       checked.outputAxes checked.contractedAxes
       (checked.operandAxes operand)
-      checked.output_axes_nodup
+      checked.outputAxes_nodup
       (Einsum.contractedAxes_nodup checked)
       (fun axis hOutput hContracted =>
         contractedAxes_disjoint_output checked hContracted hOutput)
@@ -506,7 +505,7 @@ private theorem evalPlan_indexPlan
   -- The plan computes the broadcast index, which is the linearized operand coordinate.
   calc
     evalPlan
-          checked.output
+          checked.outputShape
           (checked.contractedAxes.map checked.axisLength)
           outputCoordinate contractionCoordinate
           (indexPlan checked.outputAxes
@@ -525,10 +524,8 @@ private theorem evalPlan_indexPlan
         logicalOperandCoordinate hPlannedCoordinates
     _ =
         (Coord.linearize
-          (Coord.broadcast
-            (checked.inputShapes.get operand)
-            ((checked.operandAxes operand).map checked.axisLength)
-            (checked.operand_shape_broadcastable operand)
+          (Tensor.broadcastSource _
+            (Shape.BroadcastDims.sameRank (checked.operand_shape_broadcastable operand))
             logicalOperandCoordinate)).val :=
       broadcastIndex_eq_linearize
         (checked.inputShapes.get operand)
@@ -559,13 +556,13 @@ arithmetic. The bound proof is erased from executable code.
 @[inline] def einsumInputFlatIndex
     (checked : Einsum)
     (operand : Fin checked.inputShapes.length)
-    (outputCoordinate : Coord checked.output)
+    (outputCoordinate : Coord checked.outputShape)
     (contractionCoordinate :
       Coord (checked.contractedAxes.map checked.axisLength)) :
     Fin (Shape.size (checked.inputShapes.get operand)) :=
   let inputIndexValue :=
     evalPlan
-      checked.output
+      checked.outputShape
       (checked.contractedAxes.map checked.axisLength)
       outputCoordinate contractionCoordinate
       (indexPlan checked.outputAxes
@@ -600,8 +597,16 @@ private theorem fin_foldl_mul_eq_foldl {R : Type u} [Mul R] [OfNat R 1]
   rw [Fin.foldl_eq_foldl_finRange, ← List.foldl_map,
     ← List.ofFn_eq_map]
 
+end Lowering
+end TorchLean.Einops
+
+namespace TorchLean.Shape.Coord
+universe u
+open scoped BigOperators
+open TorchLean.Shape (Coord)
+
 /-- Pointwise-equal scalar kernels have equal multidimensional coordinate sums. -/
-theorem _root_.TorchLean.Einops.Semantics.coordinateSum_congr {R : Type u} [Add R]
+theorem foldl_add_congr {R : Type u} [Add R]
     (shape : Shape) (left right : Coord shape → R) (initial : R)
     (h : ∀ coordinate, left coordinate = right coordinate) :
     Coord.foldl shape (fun total coordinate => total + left coordinate) initial =
@@ -611,8 +616,17 @@ theorem _root_.TorchLean.Einops.Semantics.coordinateSum_congr {R : Type u} [Add 
   funext coordinate
   exact h coordinate
 
+end TorchLean.Shape.Coord
+
+namespace TorchLean.Einops
+universe u
+
+namespace Semantics
+open scoped BigOperators
+open TorchLean.Shape (Coord)
+
 /-- Pointwise-equal scalar kernels have equal contractions. -/
-theorem _root_.TorchLean.Einops.Semantics.contraction_congr {R : Type u} [Add R] [OfNat R 0]
+theorem contraction_congr {R : Type u} [Add R] [OfNat R 0]
     (shape : Shape) (left right : Coord shape → R)
     (h : ∀ coordinate, left coordinate = right coordinate) :
     Semantics.contraction shape left =
@@ -624,12 +638,18 @@ Every scalar kernel has the same contraction over an empty coordinate space. Ein
 uses this certificate when a pattern contracts a zero-length axis, since the scalar kernels are
 then never evaluated.
 -/
-theorem _root_.TorchLean.Einops.Semantics.contraction_congr_of_isEmpty {R : Type u}
+theorem contraction_congr_of_isEmpty {R : Type u}
     [Add R] [OfNat R 0] (shape : Shape) [IsEmpty (Coord shape)]
     (left right : Coord shape → R) :
     Semantics.contraction shape left =
       Semantics.contraction shape right :=
   Semantics.contraction_congr shape left right isEmptyElim
+
+end Semantics
+
+namespace Lowering
+open scoped BigOperators
+open Shape (Coord)
 
 /--
 Split an ordered multiplicative fold into three contiguous operand ranges.
@@ -644,13 +664,19 @@ theorem foldl_mul_split_three {R : Type u} [Monoid R]
       ((left ++ middle) ++ right).foldl (· * ·) 1 := by
   simp only [← List.prod_eq_foldl, List.prod_append]
 
+end Lowering
+
+namespace Semantics
+open scoped BigOperators
+open TorchLean.Shape (Coord)
+
 /--
 Move contraction-invariant factors from both ends of a contraction.
 
 Multiplication order is unchanged, so this law applies to noncommutative
 semirings as well as ordinary numeric scalar types.
 -/
-theorem _root_.TorchLean.Einops.Semantics.mul_contraction_mul {R : Type u} [Semiring R]
+theorem mul_contraction_mul {R : Type u} [Semiring R]
     (shape : Shape) (left right : R) (values : Coord shape → R) :
     left * Semantics.contraction shape values * right =
       Semantics.contraction shape
@@ -658,6 +684,12 @@ theorem _root_.TorchLean.Einops.Semantics.mul_contraction_mul {R : Type u} [Semi
   rw [Semantics.contraction_eq_sum,
     Semantics.contraction_eq_sum]
   rw [Finset.mul_sum, Finset.sum_mul]
+
+end Semantics
+
+namespace Lowering
+open scoped BigOperators
+open Shape (Coord)
 
 /--
 The generic scalar product used by `einsum`.
@@ -669,7 +701,7 @@ bridge.
 -/
 def einsumInputProduct {R : Type u} [Storage R] [Mul R] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R) :
-    Coord checked.output →
+    Coord checked.outputShape →
       Coord (checked.contractedAxes.map checked.axisLength) → R :=
   let contractedAxes := checked.contractedAxes
   let contractedShape := contractedAxes.map checked.axisLength
@@ -684,7 +716,7 @@ def einsumInputProduct {R : Type u} [Storage R] [Mul R] [OfNat R 1]
           inputFlatIndexPlans[operand.val]'(by
             simp [inputFlatIndexPlans])
         let inputIndexValue :=
-          evalPlan checked.output contractedShape
+          evalPlan checked.outputShape contractedShape
             outputCoordinate contractionCoordinate operandPlan
         let certifiedInputIndex :=
           einsumInputFlatIndex checked operand outputCoordinate
@@ -711,7 +743,7 @@ module.
 theorem einsumInputProduct_eq_foldl {R : Type u}
     [Storage R] [Mul R] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R)
-    (outputCoordinate : Coord checked.output)
+    (outputCoordinate : Coord checked.outputShape)
     (contractionCoordinate :
       Coord (checked.contractedAxes.map checked.axisLength)) :
     einsumInputProduct checked inputTensors outputCoordinate
@@ -739,25 +771,38 @@ order unless additional algebraic laws justify a change.
 def einsumOutput {R : Type u}
     [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R) :
-    Fin (Shape.size checked.output) → R :=
+    Fin (Shape.size checked.outputShape) → R :=
   fun outputIndex =>
     Semantics.contraction
       (checked.contractedAxes.map checked.axisLength)
       (einsumInputProduct checked inputTensors
         (Coord.unlinearize outputIndex))
 
+/-- `Semantics.contraction` in the order `order`, the contraction of `einsum` in that order: with
+no axis the single value, otherwise the order's fold from zero over the flat coordinates. -/
+def einsum.contraction {R : Type u} [Add R] [OfNat R 0] (order : Tensor.ReduceOrder) :
+    (shape : Shape) → (Coord shape → R) → R
+  | [], values => values PUnit.unit
+  | length :: shape, values =>
+    order.fold (Shape.size (length :: shape)) (· + ·) 0 fun i => values (Coord.unlinearize i)
+
 /--
 Execute a checked einsum using the general verified output function.
 
 For each output entry, the executor enumerates only contracted-axis coordinates, reads the
 corresponding values from every operand, keeps source order during multiplication, and
-accumulates the products. With no contracted axis it stores each product unchanged.
+accumulates the products, in row-major order in the left fold, the default, and with
+`einsum.contraction` in another order. With no contracted axis it stores each product unchanged.
 -/
 @[inline] def einsum {R : Type u}
     [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
-    (checked : Einsum) (inputTensors : checked.InputTensors R) :
+    (checked : Einsum) (inputTensors : checked.InputTensors R)
+    (order : Tensor.ReduceOrder := .leftFold) :
     checked.OutputTensor R :=
-  Rep.ofFlatFn (einsumOutput checked inputTensors)
+  match order with
+  | .leftFold => Tensor.ofFlatFn (einsumOutput checked inputTensors)
+  | order => Tensor.ofFlatFn fun o =>
+      einsum.contraction order _ (einsumInputProduct checked inputTensors (Coord.unlinearize o))
 
 /--
 Accept a compiler-generated einsum result through an explicit proof boundary.
@@ -771,14 +816,14 @@ terms.
 @[inline] def einsumKernel {R : Type u}
     [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R)
-    (outputValues : Fin (Shape.size checked.output) → R)
+    (outputValues : Fin (Shape.size checked.outputShape) → R)
     (_hOutputValues :
       ∀ outputIndex,
         outputValues outputIndex =
           einsumOutput checked inputTensors outputIndex)
     (outputTensor : checked.OutputTensor R)
     (_hOutputTensor :
-      outputTensor = Rep.ofFlatFn outputValues) :
+      outputTensor = Tensor.ofFlatFn outputValues) :
     checked.OutputTensor R :=
   outputTensor
 
@@ -789,25 +834,25 @@ denotation for every checked pattern.
 No algebraic laws are required: the theorem compares the exact source-ordered
 operand fold and row-major contraction fold executed by both sides.
 -/
-@[grind =, einops =, einops_simps] theorem einsumKernel_correct {R : Type u}
+@[grind =, einops =, einops_simps] theorem einsumKernel_eq_denoteEinsum {R : Type u}
     [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R)
-    (outputValues : Fin (Shape.size checked.output) → R)
+    (outputValues : Fin (Shape.size checked.outputShape) → R)
     (hOutputValues :
       ∀ outputIndex,
         outputValues outputIndex =
           einsumOutput checked inputTensors outputIndex)
     (outputTensor : checked.OutputTensor R)
-    (hOutputTensor : outputTensor = Rep.ofFlatFn outputValues) :
+    (hOutputTensor : outputTensor = Tensor.ofFlatFn outputValues) :
     einsumKernel checked inputTensors outputValues hOutputValues
         outputTensor hOutputTensor =
       Semantics.denoteEinsum checked inputTensors := by
   rw [einsumKernel, hOutputTensor]
   ext outputCoordinate
-  simp only [Rep.get_ofFlatFn]
+  simp only [Tensor.get_ofFlatFn]
   rw [hOutputValues]
   simp only [einsumOutput, Coord.unlinearize_linearize,
-    Semantics.denoteEinsum, Rep.get_ofFn]
+    Semantics.denoteEinsum, Tensor.get_ofCoordFn]
   apply congrArg
     (Semantics.contraction
       (checked.contractedAxes.map checked.axisLength))
@@ -829,15 +874,15 @@ operand fold and row-major contraction fold executed by both sides.
 /--
 The general einsum executor equals the independent contraction denotation.
 -/
-@[grind =, einops =, einops_simps] theorem einsum_correct {R : Type u}
+@[grind =, einops =, einops_simps] theorem einsum_eq_denoteEinsum {R : Type u}
     [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R) :
     einsum checked inputTensors =
       Semantics.denoteEinsum checked inputTensors := by
   simpa only [einsum, einsumKernel] using
-    einsumKernel_correct checked inputTensors
+    einsumKernel_eq_denoteEinsum checked inputTensors
       (einsumOutput checked inputTensors) (fun _ => rfl)
-      (Rep.ofFlatFn (einsumOutput checked inputTensors)) rfl
+      (Tensor.ofFlatFn (einsumOutput checked inputTensors)) rfl
 
 end Lowering
 

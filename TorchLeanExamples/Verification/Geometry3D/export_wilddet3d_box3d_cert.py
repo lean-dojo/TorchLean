@@ -31,6 +31,7 @@ import torch
 from huggingface_hub import hf_hub_download, snapshot_download
 from PIL import Image
 
+from camera_projection import project_corners
 from safe_image_io import load_local_rgb_image, load_remote_rgb_image
 
 
@@ -181,23 +182,6 @@ def corners_from_wilddet3d_box(box3d: torch.Tensor) -> list[float]:
     return corners.reshape(-1).tolist()
 
 
-def project_corners(camera_p: list[float], corners3d: list[float]) -> list[tuple[float, float, float]]:
-    """Project flat eight-corner camera-frame coordinates with the exported `3x4` camera matrix.
-
-    The Lean checker repeats this computation on the exported artifact. Here the result feeds only
-    the metadata and, when requested, a projected-footprint bbox, so Lean's accept/reject result
-    never relies on trusting this helper.
-    """
-    projected: list[tuple[float, float, float]] = []
-    for i in range(0, len(corners3d), 3):
-        x, y, z = corners3d[i:i + 3]
-        u_num = camera_p[0] * x + camera_p[1] * y + camera_p[2] * z + camera_p[3]
-        v_num = camera_p[4] * x + camera_p[5] * y + camera_p[6] * z + camera_p[7]
-        w = camera_p[8] * x + camera_p[9] * y + camera_p[10] * z + camera_p[11]
-        projected.append((float(u_num / w), float(v_num / w), float(w)))
-    return projected
-
-
 def projected_envelope_bbox(
     projected: list[tuple[float, float, float]],
     width: float,
@@ -291,7 +275,7 @@ def export_cert(args: argparse.Namespace) -> dict[str, Any]:
     width, height = image.size
     label = prompts[class_id] if 0 <= class_id < len(prompts) else str(class_id)
     corners3d = corners_from_wilddet3d_box(box3d)
-    projected = project_corners(camera_p, corners3d)
+    projected, _diagnostics = project_corners(camera_p, corners3d, strict=True)
     model_bbox2d = [float(x) for x in box2d.tolist()]
     footprint_bbox2d = projected_envelope_bbox(
         projected,

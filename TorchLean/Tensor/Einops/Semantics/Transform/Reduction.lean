@@ -28,7 +28,6 @@ universe u v w
 
 namespace Semantics
 
-open Tensor (Rep)
 open Shape (Coord)
 
 /--
@@ -41,12 +40,11 @@ allows the output scalar type to differ from the input scalar type.
 def denoteReduce {α : Type u} {β : Type v}
     [Storage α] [Storage β]
     (aggregate : Multiset α → β)
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor α) : checked.OutputTensor β :=
-  Rep.reduce aggregate
+  Tensor.reduceFibers aggregate
     (checked.outputOfInput <|
-      checked.valid.normalization.output_subset_of_reduce hKind)
+      checked.output_subset_of_reduce)
     inputTensor
 
 /--
@@ -58,14 +56,13 @@ application receives at least one value.
 def denoteReduceNonempty {α : Type u} {β : Type v}
     [Storage α] [Storage β]
     (aggregate : (values : Multiset α) → values ≠ 0 → β)
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (hNonempty : 0 < checked.reductionFiberSize)
     (inputTensor : checked.InputTensor α) : checked.OutputTensor β :=
-  Rep.reduceNonempty aggregate
+  Tensor.reduceFibersNonempty aggregate
     (checked.outputOfInput <|
-      checked.valid.normalization.output_subset_of_reduce hKind)
-    (checked.reduce_fiber_card_pos hKind hNonempty)
+      checked.output_subset_of_reduce)
+    (checked.reduce_fiber_card_pos hNonempty)
     inputTensor
 
 /--
@@ -76,36 +73,33 @@ while `List.ofFn` fixes an order that remains meaningful for IEEE floating
 point operations and other nonassociative scalar functions.
 -/
 noncomputable def orderedReductionValues {α : Type u} [Storage α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor α)
-    (outputCoordinate : Coord checked.value.output) : List α :=
+    (outputCoordinate : Coord checked.plan.outputShape) : List α :=
   List.ofFn fun flatIndex : Fin (Shape.size checked.reductionShape) =>
     inputTensor <|
-      ((checked.reductionFiberEquiv hKind outputCoordinate).symm <|
-        AxisTuple.coordEquiv checked.value.axisLength checked.reducedAxes <|
+      ((checked.reductionFiberEquiv outputCoordinate).symm <|
+        AxisTuple.coordEquiv checked.plan.axisLength checked.reducedAxes <|
           Coord.unlinearize flatIndex).1
 
 /-- The ordered fiber list has the checked reduction-fiber cardinality. -/
 @[simp] theorem orderedReductionValues_length {α : Type u}
     [Storage α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor α)
-    (outputCoordinate : Coord checked.value.output) :
-    (orderedReductionValues checked hKind inputTensor outputCoordinate).length =
+    (outputCoordinate : Coord checked.plan.outputShape) :
+    (orderedReductionValues checked inputTensor outputCoordinate).length =
       checked.reductionFiberSize := by
   simp [orderedReductionValues]
 
 /-- A positive checked fiber size makes every ordered fiber list nonempty. -/
 theorem orderedReductionValues_ne_nil {α : Type u}
     [Storage α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (hPositive : 0 < checked.reductionFiberSize)
     (inputTensor : checked.InputTensor α)
-    (outputCoordinate : Coord checked.value.output) :
-    orderedReductionValues checked hKind inputTensor outputCoordinate ≠ [] :=
+    (outputCoordinate : Coord checked.plan.outputShape) :
+    orderedReductionValues checked inputTensor outputCoordinate ≠ [] :=
   List.ne_nil_of_length_pos <| by
     rw [orderedReductionValues_length]
     exact hPositive
@@ -121,12 +115,11 @@ noncomputable def denoteOrderedReduce
     {α : Type u} {β : Type v} {γ : Type w}
     [Storage α] [Storage γ]
     (step : β → α → β) (initial : β) (finish : β → Nat → γ)
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor α) : checked.OutputTensor γ :=
-  Rep.ofFn fun outputCoordinate =>
+  Tensor.ofCoordFn fun outputCoordinate =>
     finish
-      ((orderedReductionValues checked hKind inputTensor outputCoordinate).foldl
+      ((orderedReductionValues checked inputTensor outputCoordinate).foldl
         step initial)
       checked.reductionFiberSize
 
@@ -142,16 +135,15 @@ operation.
 noncomputable def denoteOrderedReduceNonempty {α : Type u}
     [Storage α]
     (step : α → α → α)
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (hPositive : 0 < checked.reductionFiberSize)
     (inputTensor : checked.InputTensor α) : checked.OutputTensor α :=
-  Rep.ofFn fun outputCoordinate =>
+  Tensor.ofCoordFn fun outputCoordinate =>
     let values :=
-      orderedReductionValues checked hKind inputTensor outputCoordinate
+      orderedReductionValues checked inputTensor outputCoordinate
     values.tail.foldl step <|
       values.head <|
-        orderedReductionValues_ne_nil checked hKind hPositive inputTensor
+        orderedReductionValues_ne_nil checked hPositive inputTensor
           outputCoordinate
 
 /--
@@ -163,58 +155,56 @@ The premises state exactly that the reconstruction stays in the requested output
 -/
 theorem denoteReduce_sum_apply {α : Type u}
     [Storage α] [AddCommMonoid α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor α)
-    (outputCoordinate : Coord checked.value.output)
+    (outputCoordinate : Coord checked.plan.outputShape)
     (inputCoordinate :
-      AxisTuple checked.value.axisLength
-          (checked.value.normalized.inputAxes.filter fun axis =>
-            !checked.value.normalized.outputAxes.contains axis) →
-        Coord checked.value.normalized.input)
+      AxisTuple checked.plan.axisLength
+          (checked.plan.normalized.inputAxes.filter fun axis =>
+            !checked.plan.normalized.outputAxes.contains axis) →
+        Coord checked.plan.normalized.inputShape)
     (retainsOutput :
       ∀ reducedCoordinate,
         checked.outputOfInput
-            (checked.valid.normalization.output_subset_of_reduce
-              hKind)
+            checked.output_subset_of_reduce
             (inputCoordinate reducedCoordinate) =
           outputCoordinate)
     (recoversReduction :
       ∀ reducedCoordinate,
-        AxisTuple.select checked.reduction_axis_mem_input
+        AxisTuple.select checked.reducedAxes_subset_inputAxes
             (checked.inputCoordEquiv
               (inputCoordinate reducedCoordinate)) =
           reducedCoordinate) :
-    denoteReduce Multiset.sum checked hKind inputTensor outputCoordinate =
+    denoteReduce Multiset.sum checked inputTensor outputCoordinate =
       ∑ reducedCoordinate, inputTensor (inputCoordinate reducedCoordinate) := by
-  simp only [denoteReduce, Rep.reduce, Rep.get_ofFn]
+  simp only [denoteReduce, Tensor.reduceFibers, Tensor.get_ofCoordFn]
   change
     (∑ inputCoordinate :
-        Fiber
+        Tensor.Fiber
           (checked.outputOfInput <|
-            checked.valid.normalization.output_subset_of_reduce hKind)
+            checked.output_subset_of_reduce)
           outputCoordinate,
       inputTensor inputCoordinate.1) =
       ∑ reducedCoordinate, inputTensor (inputCoordinate reducedCoordinate)
   refine Fintype.sum_equiv
-    (checked.reductionFiberEquiv hKind outputCoordinate) _ _ ?_
+    (checked.reductionFiberEquiv outputCoordinate) _ _ ?_
   intro fiberCoordinate
   let reducedCoordinate :=
-    checked.reductionFiberEquiv hKind outputCoordinate fiberCoordinate
+    checked.reductionFiberEquiv outputCoordinate fiberCoordinate
   let candidate :
-      Fiber
+      Tensor.Fiber
         (checked.outputOfInput <|
-          checked.valid.normalization.output_subset_of_reduce hKind)
+          checked.output_subset_of_reduce)
         outputCoordinate :=
     ⟨inputCoordinate reducedCoordinate, retainsOutput reducedCoordinate⟩
   have candidateReduction :
-      checked.reductionFiberEquiv hKind outputCoordinate candidate =
+      checked.reductionFiberEquiv outputCoordinate candidate =
         reducedCoordinate := by
-    rw [checked.reductionFiberEquiv_apply hKind outputCoordinate]
+    rw [checked.reductionFiberEquiv_apply outputCoordinate]
     simpa only [candidate] using recoversReduction reducedCoordinate
   have candidate_eq_fiberCoordinate : candidate = fiberCoordinate := by
     apply
-      (checked.reductionFiberEquiv hKind outputCoordinate).injective
+      (checked.reductionFiberEquiv outputCoordinate).injective
     rw [candidateReduction]
   simpa only [candidate, reducedCoordinate] using
     congrArg (fun coordinate => inputTensor coordinate.1)
@@ -228,15 +218,14 @@ when that space is empty.
 -/
 @[grind =, einops =, einops_simps] theorem sum_denoteReduce_sum {α : Type u} [Storage α]
     [AddCommMonoid α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor α) :
     (∑ outputCoordinate,
-        denoteReduce Multiset.sum checked hKind inputTensor outputCoordinate) =
+        denoteReduce Multiset.sum checked inputTensor outputCoordinate) =
       ∑ inputCoordinate, inputTensor inputCoordinate :=
-  Rep.sum_push
+  Tensor.sum_push
     (checked.outputOfInput <|
-      checked.valid.normalization.output_subset_of_reduce hKind)
+      checked.output_subset_of_reduce)
     inputTensor
 
 /--
@@ -249,20 +238,19 @@ sum-reduction VJP.
 -/
 @[grind =, einops =, einops_simps] theorem dot_denoteReduce_sum {R : Type u} [Storage R]
     [NonUnitalNonAssocSemiring R]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor : checked.InputTensor R)
     (outputTensor : checked.OutputTensor R) :
-    Rep.dot
-        (denoteReduce Multiset.sum checked hKind inputTensor) outputTensor =
-      Rep.dot inputTensor
-        (Rep.pull
+    Tensor.dotProduct
+        (denoteReduce Multiset.sum checked inputTensor) outputTensor =
+      Tensor.dotProduct inputTensor
+        (Tensor.pull
           (checked.outputOfInput <|
-            checked.valid.normalization.output_subset_of_reduce hKind)
+            checked.output_subset_of_reduce)
           outputTensor) :=
-  Rep.dot_push_eq_dot_pull
+  Tensor.dotProduct_push_eq_dotProduct_pull
     (checked.outputOfInput <|
-      checked.valid.normalization.output_subset_of_reduce hKind)
+      checked.output_subset_of_reduce)
     inputTensor outputTensor
 
 /--
@@ -272,34 +260,31 @@ positive fiber size sum to one in every fiber.
 `Reduction.min_mem` and `Reduction.max_mem` supply this premise, so `n` coordinates tied at the
 minimum or maximum each receive weight `1 / n`.
 -/
-theorem sum_equalShareTieWeight
+theorem sum_tieWeight_eq_one
     {R : Type u} [Storage R] [DivisionRing R] [CharZero R] [DecidableEq R]
     (aggregate : (values : Multiset R) → values ≠ 0 → R)
     (aggregate_mem :
       ∀ (values : Multiset R) (hValues : values ≠ 0),
         aggregate values hValues ∈ values)
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (hPositive : 0 < checked.reductionFiberSize)
     (inputTensor : checked.InputTensor R)
-    (outputCoordinate : Coord checked.value.output) :
+    (outputCoordinate : Coord checked.plan.outputShape) :
     (∑ inputCoordinate :
-        Fiber
+        Tensor.Fiber
           (checked.outputOfInput <|
-            checked.valid.normalization.output_subset_of_reduce
-              hKind)
+            checked.output_subset_of_reduce)
           outputCoordinate,
-      Rep.Tie.weight aggregate
+      Tensor.Tie.weight aggregate
         (checked.outputOfInput <|
-          checked.valid.normalization.output_subset_of_reduce
-            hKind)
-        (checked.reduce_fiber_card_pos hKind hPositive)
+          checked.output_subset_of_reduce)
+        (checked.reduce_fiber_card_pos hPositive)
         inputTensor outputCoordinate inputCoordinate) =
       1 :=
-  Rep.Tie.sum_weight aggregate aggregate_mem
+  Tensor.Tie.sum_weight aggregate aggregate_mem
     (checked.outputOfInput <|
-      checked.valid.normalization.output_subset_of_reduce hKind)
-    (checked.reduce_fiber_card_pos hKind hPositive)
+      checked.output_subset_of_reduce)
+    (checked.reduce_fiber_card_pos hPositive)
     inputTensor outputCoordinate
 
 /--
@@ -310,44 +295,42 @@ The denominator is the product of the removed axis lengths certified by the
 checked pattern. Positivity rules out an empty mean, and `CharZero` keeps this
 positive natural number nonzero in the scalar division ring.
 -/
-@[einops_simps] theorem dot_denoteMeanReduce {R : Type u} [Storage R]
+@[einops_simps] theorem dot_denoteReduceNonempty_mean {R : Type u} [Storage R]
     [DivisionRing R] [CharZero R]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (hNonempty : 0 < checked.reductionFiberSize)
     (inputTangent : checked.InputTensor R)
     (outputCotangent : checked.OutputTensor R) :
-    Rep.dot
-        (denoteReduceNonempty Reduction.mean checked hKind hNonempty
+    Tensor.dotProduct
+        (denoteReduceNonempty Reduction.mean checked hNonempty
           inputTangent)
         outputCotangent =
-      Rep.dot inputTangent
+      Tensor.dotProduct inputTangent
         (Tensor.map
           (fun value =>
             (checked.reductionFiberSize : R)⁻¹ * value)
-          (Rep.pull
+          (Tensor.pull
             (checked.outputOfInput <|
-              checked.valid.normalization.output_subset_of_reduce
-                hKind)
+              checked.output_subset_of_reduce)
             outputCotangent)) := by
   let reductionProjection :=
     checked.outputOfInput <|
-      checked.valid.normalization.output_subset_of_reduce hKind
+      checked.output_subset_of_reduce
   let fiberNonempty :
       ∀ outputCoordinate,
-        0 < Fintype.card (Fiber reductionProjection outputCoordinate) :=
-    checked.reduce_fiber_card_pos hKind hNonempty
+        0 < Fintype.card (Tensor.Fiber reductionProjection outputCoordinate) :=
+    checked.reduce_fiber_card_pos hNonempty
   rw [show
-    denoteReduceNonempty Reduction.mean checked hKind hNonempty inputTangent =
-      Rep.reduceNonempty Reduction.mean reductionProjection
+    denoteReduceNonempty Reduction.mean checked hNonempty inputTangent =
+      Tensor.reduceFibersNonempty Reduction.mean reductionProjection
         fiberNonempty inputTangent by
     rfl]
-  rw [Rep.Mean.dot_reduceNonempty_eq_dot_vjp]
+  rw [Tensor.Mean.dotProduct_reduceFibersNonempty_eq_dotProduct_vjp]
   congr 1
   ext inputCoordinate
-  simp only [Rep.Mean.vjp, Rep.get_ofFn, Tensor.map_apply,
-    Rep.pull_apply]
-  rw [checked.reduce_fiber_card hKind (reductionProjection inputCoordinate)]
+  simp only [Tensor.Mean.backward, Tensor.get_ofCoordFn, Tensor.map_apply,
+    Tensor.pull_apply]
+  rw [checked.reduce_fiber_card (reductionProjection inputCoordinate)]
 
 end Semantics
 

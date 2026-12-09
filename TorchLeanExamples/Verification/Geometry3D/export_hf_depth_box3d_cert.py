@@ -219,7 +219,8 @@ def export_cert(
 ) -> dict[str, Any]:
     """Run the models and return one certificate dictionary without writing it to disk.
 
-    The dictionary has the schema that `NN.Verification.Geometry3D.Box3D` reads. Every
+    The dictionary has the schema that `TorchLeanExamples.Verification.Geometry3D.Box3D.parseJsonCert`
+    (`TorchLeanExamples/Verification/Geometry3D/Box3D.lean`) reads. Every
     model-dependent choice lives here: detection selection, the relative-depth interval, default
     camera intrinsics and frustum corners. None of them is trusted, since together they form the
     candidate artifact that Lean checks.

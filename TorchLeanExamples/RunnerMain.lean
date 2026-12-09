@@ -21,4 +21,4 @@ importing a competing declaration named `main`.
 /-- Run the selected example. An uncaught error is printed as `error: ...` on stderr and gives
 exit status 1. -/
 def main (args : List String) : IO UInt32 :=
-  TorchLean.CLI.exitOnError (TorchLean.Examples.Runner.main args)
+  TorchLean.CLI.exitOnError (TorchLeanExamples.Runner.main args)

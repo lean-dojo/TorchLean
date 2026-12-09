@@ -79,11 +79,6 @@ def CtxVec.getTensorCLM {Γ : List Shape} {shape : Shape} (input : Idx Γ shape)
   exact (congrArg (get input) (TensorPack.toVec_ofVec x)).symm.trans
     (get_toVec input (TensorPack.ofVec x))
 
-/-- The entries of the vectorization of a tensor are its entries in row-major order. -/
-theorem toVec_apply {s : Shape} (t : Tensor ℝ s) (i : Fin (Shape.size s)) :
-    toVec t i = t ((Shape.Coord.equivFin s).symm i) :=
-  (getScalarE_ofLp _ i).trans (getScalar_reshape_equivFin t i)
-
 /-- Vectorizing the tensor read from a flattened context gives the block read from it. -/
 theorem CtxVec.toVec_getTensorCLM {Γ : List Shape} {s : Shape} (idx : Idx Γ s)
     (x : CtxVec Γ) : toVec (CtxVec.getTensorCLM idx x) = CtxVec.get idx x :=
@@ -95,7 +90,7 @@ theorem CtxVec.forall_getTensorCLM_iff {Γ : List Shape} {s : Shape} {idx : Idx 
     {x : CtxVec Γ} {P : ℝ → Prop} :
     (∀ c, P (CtxVec.getTensorCLM idx x c)) ↔ ∀ i, P (CtxVec.get idx x i) := by
   rw [(Shape.Coord.equivFin s).forall_congr_left]
-  simp only [← toVec_apply, CtxVec.toVec_getTensorCLM]
+  simp only [← Tensor.toVec_apply, CtxVec.toVec_getTensorCLM]
 
 /-- Reading a tensor from an unflattened context is reading its block and unvectorizing it. -/
 theorem CtxVec.getIdx_unflattenCtx {Γ : List Shape} {s : Shape} (idx : Idx Γ s) (x : CtxVec Γ) :

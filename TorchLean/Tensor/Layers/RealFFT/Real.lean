@@ -45,7 +45,7 @@ theorem cos_sin_reduced_angle (n time frequency : Nat) :
 
 /-- Over the reals the forward matrix is the one of the angle `2π t f / n`. -/
 theorem forwardMatrix_real (n : Nat) :
-    forwardMatrix (α := ℝ) n = Tensor.dim fun time => Tensor.dim fun packed =>
+    forwardMatrix (α := ℝ) n = Tensor.stackLeading fun time => Tensor.stackLeading fun packed =>
       let frequency := packed.val / 2
       let angle := 2 * Real.pi * (time.val : ℝ) * (frequency : ℝ) / (n : ℝ)
       Tensor.scalar <|
@@ -59,10 +59,10 @@ theorem forwardMatrix_real (n : Nat) :
 
 /-- Over the reals the inverse matrix is the one of the angle `2π t f / n`. -/
 theorem inverseMatrix_real (n : Nat) :
-    inverseMatrix (α := ℝ) n = Tensor.dim fun packed => Tensor.dim fun time =>
+    inverseMatrix (α := ℝ) n = Tensor.stackLeading fun packed => Tensor.stackLeading fun time =>
       let frequency := packed.val / 2
       let angle := 2 * Real.pi * (time.val : ℝ) * (frequency : ℝ) / (n : ℝ)
-      let weight := (multiplicity n frequency : ℝ) / n
+      let weight := (binMultiplicity n frequency : ℝ) / n
       Tensor.scalar <|
         if packed.val % 2 == 0 then weight * Real.cos angle
         else if isEndpoint n frequency then 0

@@ -19,8 +19,8 @@ toolchain:
 numeric_dependency:
   name: FloatLib
   repository: "https://github.com/lean-dojo/FloatLib"
-  version: "4.1.0"
-  revision: "fc2fad1f9c7de970f0a10a44c58cdf2909a867b4"
+  version: "4.3.0"
+  revision: "cae852a3ad458573386ec4574c0a46960fb5ac30"
   description: >
     Shared floating-point formats, executable software arithmetic, rounding
     theory, interval semantics, and native logical-model bridges. TorchLean

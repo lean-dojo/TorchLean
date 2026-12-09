@@ -15,26 +15,31 @@ public import TorchLean.Tensor.Movement.SpecialForms
 
 `reduce` and its read laws are in `TorchLean.Tensor.Reduce`. A sum over one
 axis is cast to the shape without that axis (`Shape.reduce_singleton`), where an entry is the fold
-of the vector along the axis through it. `castShape_reduce_sum_singleton_apply` reads an entry so
-at an axis `dim : Fin s.rank`, and `castShape_reduce_sum_singleton_mk_apply` and
+of the vector along the axis through it. `castShape_reduce_sum_singleton_apply` states this for
+an axis `dim : Fin s.rank`, and `castShape_reduce_sum_singleton_mk_apply` and
 `castShape_reduce_sum_singleton_apply_of_lt` at a natural axis whose bound is an instance or a
 hypothesis. `castShape_reduce_sum_singleton` and `castShape_reduce_sum_singleton_mk` state the cast
 sum as the tensor of the sums along the axis. Over the outer axis,
-`castShape_reduce_sum_zero_apply` and `castShape_reduce_sum_zero` read the entries along the axis at
-plain coordinate pairs. The proofs read the rebuilt coordinates through
+`castShape_reduce_sum_zero_apply` and `castShape_reduce_sum_zero` state the entries along the axis
+at plain coordinate pairs. The proofs compute the rebuilt coordinates through
 `Coord.index_axisEquiv_symm` of `TorchLean.Tensor.Movement.SpecialForms`.
-`broadcast_eraseIdx_apply` reads the broadcast back along the same axis at the other indices, and
-`ofFun_broadcast_eraseIdx` rewrites the coordinate that `broadcast_apply` gives to that form.
+`broadcast_eraseIdx_apply` computes the broadcast back along the same axis at the other indices, and
+`ofFun_broadcast_eraseIdx` rewrites the coordinate produced by `broadcast_apply` into that form.
 
 The output of a reduction over `dims` broadcasts back to its input along `Shape.reduceAxes`
 (`Shape.reduce_broadcastDims`). `reduceBackward` and `meanBackward` are the pullbacks of `reduce`
 and `mean` that the operator table registers. A sum sends each input entry the upstream gradient of
-the output entry it is added into, and a product sends that gradient times the product of the other
-entries of its fiber (a fold that skips the entry, so a zero needs no division). A maximum or
-minimum sends each entry equal to the extremum that gradient divided by the number of such entries,
-and the others zero. Equal means equal by the scalar's `==` or both NaN. A mean sends that gradient
-divided once by the fiber's size, or by one for an empty fiber. `reduceJVP` is the tangent of
-`reduce`, the transpose of `reduceBackward`.
+the output entry it is added into, and a product sends that gradient multiplied in turn by the
+other entries of its fiber. This fold starts from the gradient and skips the entry, so a zero needs
+no division, and the product of the other entries, which can leave the range where the result does
+not, is never formed alone. A step of the fold can still overflow where the result is finite: in
+binary64, from the gradient `2^1000` the other entries `2^100` and `2^-200` give the step `2^1100`,
+so the fold gives infinity where the derivative is `2^900`. A maximum or minimum sends each entry
+equal to the extremum that gradient divided by the number of such entries, and the others zero.
+Equal means equal by the scalar's `==` or both NaN. A mean sends that gradient divided once by the
+fiber's size, or by one for an empty fiber. `reduceJVP` is the tangent of `reduce`, the transpose of
+`reduceBackward`, and multiplies each tangent in turn by the other entries of its fiber in the same
+way.
 
 We derived these pullbacks by hand. On a product torch 2.8.0 agrees at the zeros we tried, with
 `[6, 0, 0]` for `[0, 2, 3]` and zeros for `[0, 0, 3]`. At `[NaN, 1, 2]` it sends a NaN to every
@@ -95,25 +100,25 @@ theorem castShape_reduce_sum_singleton_apply_of_lt [Add α] [Zero α] (x : Tenso
           x ((Shape.Coord.axisEquiv axis (shape := s) (_h := ⟨hd⟩)).symm (i, c))) := by
   have : Shape.AxisInBounds axis s := ⟨hd⟩
   have hindex : ∀ {t u : Shape} (e : t = u) (c : u.Coord) (k : Nat),
-      Shape.Coord.index (_root_.cast (congrArg Shape.Coord e.symm) c) k =
+      Shape.Coord.index (cast (congrArg Shape.Coord e.symm) c) k =
         Shape.Coord.index c k := by
     intro t u e c k
     subst e
     rfl
-  rw [castShape_apply, reduce_sum_apply, Rep.foldl_eq_fin_foldl,
+  rw [castShape_apply, reduce_sum_apply, Tensor.foldl_eq_fin_foldl,
     Fin.foldl_eq_finRange_foldl]
-  simp only [Rep.getFlat_eq_get, Tensor.ofFn, Rep.get_ofFn]
+  simp only [Tensor.getFlat_eq_get, Tensor.ofFn, Tensor.get_ofCoordFn]
   refine (foldl_finRange_congr
     (by rw [Shape.selectAxes_singleton, ← Shape.axisSize_eq_extent])
     (fun a (r : Shape.Coord [Shape.axisSize s axis]) =>
       a + x ((Shape.Coord.axisEquiv axis (shape := s)).symm (r.1, c)))
     (fun a (r : Shape.Coord (s.selectAxes [⟨axis, hd⟩])) =>
       a + x (s.reduceSource [⟨axis, hd⟩] false
-        (_root_.cast (congrArg Shape.Coord q.symm) c) r)) ?_ 0).symm
+        (cast (congrArg Shape.Coord q.symm) c) r)) ?_ 0).symm
   intro a r r' hrr
   show a + x _ = a + x _
   have hsrc : (Shape.Coord.axisEquiv axis (shape := s)).symm (r.1, c) =
-      s.reduceSource [⟨axis, hd⟩] false (_root_.cast (congrArg Shape.Coord q.symm) c) r' := by
+      s.reduceSource [⟨axis, hd⟩] false (cast (congrArg Shape.Coord q.symm) c) r' := by
     apply Shape.Coord.ext_index
     intro k hk
     rw [Shape.index_reduceSource, dite_eq_left hk, Shape.Coord.index_axisEquiv_symm]
@@ -151,11 +156,11 @@ theorem castShape_reduce_sum_singleton_mk [Add α] [Zero α] (x : Tensor α s) (
       ∀ d ∈ [(⟨axis, hb.proof⟩ : Fin s.rank)], 0 < s.extent d)
     (q : s.reduce [⟨axis, hb.proof⟩] false = s.eraseIdx axis) :
     castShape (reduce .sum x [⟨axis, hb.proof⟩] false h) q =
-      Rep.ofFn fun c : Shape.Coord (s.eraseIdx axis) =>
+      Tensor.ofCoordFn fun c : Shape.Coord (s.eraseIdx axis) =>
         sum (Tensor.ofFn fun i : Fin (s.axisSize axis) =>
           x ((Shape.Coord.axisEquiv axis (shape := s)).symm (i, c))) :=
-  Rep.ext fun c => by
-    rw [castShape_reduce_sum_singleton_mk_apply, Rep.get_ofFn, sum_eq_foldl]
+  Tensor.ext fun c => by
+    rw [castShape_reduce_sum_singleton_mk_apply, Tensor.get_ofCoordFn, sum_eq_foldl]
 
 /-- An entry of a sum over the axis `dim`, read through a cast to the shape without it, adds the
 entries along `dim` to zero in increasing order. -/
@@ -174,7 +179,7 @@ theorem castShape_reduce_sum_singleton [Add α] [Zero α] (x : Tensor α s) (dim
     (h : (ReduceOp.Scalar.seed (op := .sum) (α := α)).isNone → ∀ d ∈ [dim], 0 < s.extent d)
     (q : s.reduce [dim] false = s.eraseIdx dim) :
     castShape (reduce .sum x [dim] false h) q =
-      Rep.ofFn fun c : Shape.Coord (s.eraseIdx dim) =>
+      Tensor.ofCoordFn fun c : Shape.Coord (s.eraseIdx dim) =>
         sum (Tensor.ofFn fun i : Fin (s.axisSize dim) =>
           x ((Shape.Coord.axisEquiv dim (shape := s)).symm (i, c))) :=
   castShape_reduce_sum_singleton_mk x dim h q
@@ -203,7 +208,7 @@ theorem castShape_reduce_sum_zero [Add α] [Zero α] {n : Nat} {inner : Shape}
     (q : (Shape.dim n inner).reduce [⟨0, Shape.AxisInBounds.proof⟩] false =
       (Shape.dim n inner).eraseIdx 0) :
     castShape (reduce .sum x [⟨0, Shape.AxisInBounds.proof⟩] false h) q =
-      Rep.ofFn fun c : inner.Coord => sum (Tensor.ofFn fun i : Fin n => x (i, c)) :=
+      Tensor.ofCoordFn fun c : inner.Coord => sum (Tensor.ofFn fun i : Fin n => x (i, c)) :=
   castShape_reduce_sum_singleton_mk x 0 h q
 
 /-- Broadcasting a tensor without axis `axis` back to `s`, placing its axes around `axis`, reads
@@ -248,16 +253,16 @@ theorem castShape_reduce_sum_vector [Add α] [Zero α] {n : Nat} (x : Tensor α 
   have hd : d = ⟨0, Nat.zero_lt_one⟩ := Fin.ext
       (by have := d.isLt; simp at this; omega)
   subst hd
-  apply Rep.ext
+  apply Tensor.ext
   intro c
   have : Shape.AxisInBounds 0 [n] := inferInstance
   erw [castShape_reduce_sum_singleton_mk_apply x 0 _ q c]
   rw [scalar_apply, sum_eq_foldl]
   congr 1
-  apply Rep.ext
+  apply Tensor.ext
   rintro ⟨i, u⟩
   cases u
-  simp only [Tensor.ofFn, Rep.get_ofFn]
+  simp only [Tensor.ofFn, Tensor.get_ofCoordFn]
   rfl
 
 /-! ## Pullbacks of reductions -/
@@ -275,9 +280,9 @@ theorem broadcast_castShape {s' t : Shape} (g : Tensor α s) (h : s = s')
   rfl
 
 /-- The pullback of `reduce op x dims keepdim` at `g`. A sum sends each entry the upstream gradient
-of the output entry it is added into. A product sends that gradient times the product of the other
-entries of its fiber, in row-major order. A maximum or minimum sends it divided by the number of
-entries of the fiber equal to the extremum to each of them and zero to the others. Equal is the
+of the output entry it is added into. A product sends that gradient multiplied in turn by the
+other entries of its fiber, in row-major order. A maximum or minimum sends it divided by the number
+of entries of the fiber equal to the extremum to each of them and zero to the others. Equal is the
 scalar's `==`, with a NaN equal to a NaN extremum, as in PyTorch's even split of the gradient of a
 full `max` or `min`. The `torch.amax` page (PyTorch 2.8 docs) says `amax` splits this way too, but
 at `[NaN, 1, NaN]` torch 2.8.0's `amax` gives three NaNs, where we and `max` give `[0.5, 0, 0.5]`.
@@ -295,54 +300,54 @@ def reduceBackward [Context α] (op : ReduceOp) (x : Tensor α s) (dims : List (
         (Shape.Coord.unlinearize i)
   match op, h with
   | .sum, _ => spread
-  | .prod, _ => Rep.ofFn fun c =>
-      spread c * (fiber c).foldl (fun acc source => if source = c then acc else acc * x source) 1
+  | .prod, _ => Tensor.ofCoordFn fun c =>
+      (fiber c).foldl (fun acc source => if source = c then acc else acc * x source) (spread c)
   | .max, h =>
       let y := broadcast (Tensor.reduce .max x dims keepdim fun _ => h (Or.inl rfl)) s
         (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim)
-      Rep.ofFn fun c =>
-        if extremumTie (x c) (y c) then
-          Context.divNat (spread c)
-            ((fiber c).countP fun source => extremumTie (x source) (y c))
+      Tensor.ofCoordFn fun c =>
+        if isExtremumTie (x c) (y c) then
+          Algebraic.divNat (spread c)
+            ((fiber c).countP fun source => isExtremumTie (x source) (y c))
         else 0
   | .min, h =>
       let y := broadcast (Tensor.reduce .min x dims keepdim fun _ => h (Or.inr rfl)) s
         (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim)
-      Rep.ofFn fun c =>
-        if extremumTie (x c) (y c) then
-          Context.divNat (spread c)
-            ((fiber c).countP fun source => extremumTie (x source) (y c))
+      Tensor.ofCoordFn fun c =>
+        if isExtremumTie (x c) (y c) then
+          Algebraic.divNat (spread c)
+            ((fiber c).countP fun source => isExtremumTie (x source) (y c))
         else 0
 
 /-- The tangent of `reduce op x dims keepdim` along `dx`, the transpose of `reduceBackward`. A sum
-adds the tangents of each fiber. A product adds to zero, in row-major order, each tangent times the
-product of the other entries of its fiber. A maximum or minimum adds to zero the tangents of the
-entries equal to the extremum (`extremumTie`) and divides that sum once by their number. -/
+adds the tangents of each fiber. A product adds to zero, in row-major order, each tangent multiplied
+in turn by the other entries of its fiber. A maximum or minimum adds to zero the tangents of the
+entries equal to the extremum (`isExtremumTie`) and divides that sum once by their number. -/
 def reduceJVP [Context α] (op : ReduceOp) (x : Tensor α s) (dims : List (Fin s.rank))
     (keepdim : Bool) (h : op = .max ∨ op = .min → ∀ d ∈ dims, 0 < s.extent d)
     (dx : Tensor α s) : Tensor α (s.reduce dims keepdim) :=
   let fiber := fun o : (s.reduce dims keepdim).Coord =>
     (List.finRange (Shape.size (s.selectAxes dims))).map fun i =>
       s.reduceSource dims keepdim o (Shape.Coord.unlinearize i)
-  let average := fun y : Tensor α (s.reduce dims keepdim) => Rep.ofFn fun o =>
-    let tie := fun c => extremumTie (x c) (y o)
-    Context.divNat ((fiber o).foldl (fun acc c => if tie c then acc + dx c else acc) 0)
+  let average := fun y : Tensor α (s.reduce dims keepdim) => Tensor.ofCoordFn fun o =>
+    let tie := fun c => isExtremumTie (x c) (y o)
+    Algebraic.divNat ((fiber o).foldl (fun acc c => if tie c then acc + dx c else acc) 0)
       ((fiber o).countP tie)
   match op, h with
   | .sum, _ => Tensor.reduce .sum dx dims keepdim
-  | .prod, _ => Rep.ofFn fun o =>
+  | .prod, _ => Tensor.ofCoordFn fun o =>
       (fiber o).foldl (fun acc c => acc +
-        (fiber o).foldl (fun p source => if source = c then p else p * x source) 1 * dx c) 0
+        (fiber o).foldl (fun p source => if source = c then p else p * x source) (dx c)) 0
   | .max, h => average (Tensor.reduce .max x dims keepdim fun _ => h (Or.inl rfl))
   | .min, h => average (Tensor.reduce .min x dims keepdim fun _ => h (Or.inr rfl))
 
 /-- The pullback of `mean x dims keepdim` at `g`: the upstream gradient of the output entry each
-entry contributes to, divided once (`Context.divNat`) by the number of entries of its fiber, or by
+entry contributes to, divided once (`Algebraic.divNat`) by the number of entries of its fiber, or by
 one for an empty fiber. -/
 def meanBackward [Context α] (dims : List (Fin s.rank)) (keepdim : Bool)
     (g : Tensor α (s.reduce dims keepdim)) : Tensor α s :=
   let count := Shape.size (s.selectAxes dims)
-  map (Context.divNat · (if count = 0 then 1 else count))
+  map (Algebraic.divNat · (if count = 0 then 1 else count))
     (broadcast g s (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim))
 
 end TorchLean.Tensor

@@ -7,25 +7,32 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
+public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.NativeMaxAbs -- shake: keep
 public import TorchLean.Tensor.Op.Table.Rule
 
 /-!
 # Roundoff coverage of the regression losses of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. `Op.huberLoss` is registered again with `mean := true`, the mean reduction
-losses default to, as routes of their own. The theorems are declared in the namespace
-`TorchLean.Coverage.Losses`, which every module under
-`TorchLean/Verify/Coverage/Losses/` shares.
+`TorchLean.Op.rule?`. `Op.mseLoss`, `Op.l1Loss`, `Op.huberLoss` and `Op.logCoshLoss` have their
+routes once at `.mean` and once at `.sum`, since the command takes their reduction through the
+constructors of `Loss.Reduction`. Each theorem is named
+`TorchLean.Roundoff.<declaration>.<route>_<kind>` after the declaration it bounds.
+
+It imports the rule of the native largest magnitude (`Roundoff/Rules/NativeMaxAbs.lean`), which
+reads the scale of the native `Op.cosineLoss`, and with it the rules of the native absolute value
+(`Roundoff/Rules/NativeAbs.lean`), which read the native `Op.l1Loss` and `Op.huberLoss`, and opens
+their scope `TorchLean.Roundoff.NativeMagnitude`.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Losses
+namespace TorchLean
+
+open scoped TorchLean.Roundoff.NativeMagnitude
 
 #roundoff_coverage
   losses :=
-    Op.mseLoss, Op.maeLoss, Op.huberLoss, Op.huberLoss (mean := true), Op.logCoshLoss,
-    Op.cosineLoss
+    Op.mseLoss, Op.l1Loss, Op.huberLoss, Op.logCoshLoss, Op.cosineLoss
 
-end TorchLean.Coverage.Losses
+end TorchLean

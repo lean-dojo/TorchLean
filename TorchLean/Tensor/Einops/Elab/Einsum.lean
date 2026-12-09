@@ -18,9 +18,10 @@ public import TorchLean.Tensor.Einops.Elab.Transform.View
 # Elaboration of einsum
 
 `einsum` contracts any positive number of operands, and their shapes may differ.
-Concrete shapes go through the executable checker. Symbolic shapes keep their original
-`Nat` expressions while the elaborator proves the repeated-label, broadcasting,
-source-occurrence and output-shape invariants.
+Concrete shapes go through the executable checker, whose result is rebuilt over the operands'
+dimension expressions with decided invariants. Symbolic shapes keep their original `Nat`
+expressions while the elaborator proves the repeated-label, broadcasting, source-occurrence and
+output-shape invariants.
 -/
 
 public meta section
@@ -36,9 +37,9 @@ open Lean.Meta
 /--
 Elaborate positive-arity einsum syntax to a specialized output with certificates relating it to
 the general executor. Empty concrete output uses that executor directly. Concrete checks give
-source diagnostics. Symbolic certificates preserve dimension expressions in either path.
+source diagnostics. Both routes' certificates keep the operands' dimension expressions.
 -/
-@[term_elab TorchLean.Tensor.einsumStx]
+@[term_elab TorchLean.Einops.einsumStx]
 def elabEinsum : TermElab := fun stx expectedType? => withRef stx do
   let `(einsum $tensorSyntax:term,* $sourceSyntax:str) := stx
     | throwUnsupportedSyntax
@@ -76,8 +77,8 @@ def elabEinsum : TermElab := fun stx expectedType? => withRef stx do
                   diagnostic.message diagnostic.span
             | .ok checked => pure checked
           let (checked, _, compactOutputShape, outputShapeAgreement) ←
-            symbolicCheckedEinsumExpr source parsedPattern inputShapes
-              expectedType?
+            checkedEinsumExpr source parsedPattern inputShapes
+              expectedType? (some checkedValue)
           let kernelInputShapes :=
             concreteInputShapes.map fun shape =>
               shape.map Lean.toExpr
@@ -90,8 +91,8 @@ def elabEinsum : TermElab := fun stx expectedType? => withRef stx do
       | none =>
           let (checked, axisExpressions, compactOutputShape,
               outputShapeAgreement) ←
-            symbolicCheckedEinsumExpr source parsedPattern inputShapes
-              expectedType?
+            checkedEinsumExpr source parsedPattern inputShapes
+              expectedType? none
           pure
             (checked, compactOutputShape, outputShapeAgreement,
               inputShapes, axisExpressions)
@@ -99,7 +100,7 @@ def elabEinsum : TermElab := fun stx expectedType? => withRef stx do
       if scalarLevel == .zero then
         publicTensorType scalarType compactOutputShape storage
       else
-        pure <| mkAppN (mkConst ``Rep [scalarLevel]) #[
+        pure <| mkAppN (mkConst ``Tensor [scalarLevel]) #[
           scalarType, compactOutputShape, storage]
     if let some expectedType := expectedType? then
       unless ←
@@ -124,7 +125,7 @@ def elabEinsum : TermElab := fun stx expectedType? => withRef stx do
     let kernelContractedLengths ←
       axisLengths "contracted" contractedAxes kernelAxisExpressions
     let checkedOutputShape :=
-      mkApp (mkConst ``Einsum.output) checked
+      mkApp (mkConst ``Einsum.outputShape) checked
     let finishResult (result : Expr) : TermElabM Expr := do
       let result ← mkAppM ``TorchLean.Tensor.castShape #[result, outputShapeAgreement]
       synthesizeSyntheticMVarsNoPostponing
@@ -136,7 +137,8 @@ def elabEinsum : TermElab := fun stx expectedType? => withRef stx do
       -- Empty output has no scalar reads to certify and no output axes to traverse.
       let shapes ← inputShapes.mapM fun dimensions => shapeExpr dimensions
       let inputs ← buildTensorFamily scalarType storage shapes inputTensors
-      return ← finishResult (← mkAppM ``Lowering.einsum #[checked, inputs])
+      return ← finishResult (← mkAppM ``Lowering.einsum
+        #[checked, inputs, mkConst ``Tensor.ReduceOrder.leftFold])
     let contractionPlan? ←
       planContraction? checked scalarType kernelInputShapes inputAxes
         contractedAxes kernelContractedLengths
@@ -159,7 +161,7 @@ def elabEinsum : TermElab := fun stx expectedType? => withRef stx do
         | none => pure none
         | some (_, inputFlatMap, _, sourceTensor, hTensor, _, _) => do
             let hRead ←
-              mkAppM ``Rep.getFlat_eq_of_eq_pullFlat #[
+              mkAppM ``Tensor.getFlat_eq_of_eq_pullFlat #[
                 tensor, sourceTensor, inputFlatMap, hTensor]
             pure <| some (sourceTensor, inputFlatMap, hRead)
     let inputs ←
@@ -233,9 +235,9 @@ def elabEinsum : TermElab := fun stx expectedType? => withRef stx do
       mkAppM ``Storage.size_eq_of_toArray_eq_ofFn #[
         outputArray, outputValues, hOutputArray]
     let outputTensor ←
-      mkAppM ``Rep.mk #[outputArray, hOutputArraySize]
+      mkAppM ``Tensor.mk #[outputArray, hOutputArraySize]
     let hOutputTensor ←
-      mkAppM ``Rep.mk_eq_ofFlatFn #[
+      mkAppM ``Tensor.mk_eq_ofFlatFn #[
         outputValues, outputArray, hOutputArraySize, hOutputArray]
     -- Output generation has already normalized the whole native loop nest and sealed its
     -- array-level certificate. Wrapping that array as it is avoids a second normalization

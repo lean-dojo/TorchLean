@@ -10,7 +10,7 @@ public import TorchLean.Tensor.ShapeErasure
 public import TorchLean.NN.Tape.Backward
 
 /-!
-# Runtime Gradient Accumulation Link
+# Runtime gradient accumulation
 
 Gradients on the runtime tape accumulate in a dense array of shape-erased tensors, and the proved
 autograd algebra adds typed contexts with `TorchLean.TensorPack.add`. Folding the runtime updates
@@ -61,7 +61,7 @@ theorem foldlM_addGradAll_eraseIndexed {α : Type}
   induction ss generalizing pref with
   | nil =>
       cases seed; cases contrib
-      simp [TensorPack.eraseIndexed, TensorPack.erase,
+      simp [TensorPack.eraseIndexed_nil, TensorPack.erase,
         TensorPack.add]
       rfl
   | cons s ss ih =>
@@ -155,7 +155,7 @@ theorem foldlM_addGradAll_eraseIndexed {α : Type}
                 cases hshapeG
 
                 simp only [GradValue.shape_someTensor, GradValue.retag_someTensor,
-                    GradValue.check_someTensor, GradValue.add_someTensor, GradValue.drop_someTensor,
+                    GradValue.check_someTensor, GradValue.add_someTensor,
                     Tape.addGradAll, hnode0', hreq0, Bool.true_eq_false, ite_false,
                     Bind.bind, Except.bind, Pure.pure, Except.pure]
                 rw [dite_eq_left (show contribHeadValue.shape = node0.value.shape from rfl)]
@@ -217,14 +217,14 @@ theorem foldlM_addGradAll_eraseIndexed {α : Type}
                     (Pack.cons seedHead seedTail))[i + 1]'hiFull).shape =
                     ((TensorPack.erase (α := α) (ss := ss)
                       seedTail)[i]'hiTail).shape := by
-                simpa using congrArg SomeTensor.shape hidx
+                simpa using congrArg SomeTensorOf.shape hidx
               simpa [hshape'] using hshape
 
           have htail :=
             ih (pref := pref.push newHeadValue) (seed := seedTail) (contrib := contribTail)
               hnodesTail
 
-          simp only [TensorPack.eraseIndexed, Array.toList_append]
+          simp only [TensorPack.eraseIndexed_cons, Array.toList_append]
           rw [List.singleton_append, List.foldlM_cons]
           simp only [Bind.bind, Except.bind]
           rw [hadd0]
@@ -243,7 +243,7 @@ theorem addGradAll_ok_size {α : Type}
     (h : Tape.addGradAll (t := t) grads id g = .ok grads') :
     grads'.size = grads.size := by
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      GradValue.add_someTensor, GradValue.drop_someTensor, Tape.addGradAll,
+      GradValue.add_someTensor, Tape.addGradAll,
       Pure.pure, Except.pure, Bind.bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
   repeat' split at h
   all_goals simp_all
@@ -286,7 +286,7 @@ theorem backwardDenseFromStep_ok_size {α : Type}
             exact htail.trans (addGradAll_ok_size (t := t) hstep)
 
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      Tape.backwardDenseFromStep, Pure.pure, Except.pure, Bind.bind, Except.bind,
+      Tape.backwardDenseFromStep_eq, Pure.pure, Except.pure, Bind.bind, Except.bind,
       throw, throwThe, MonadExceptOf.throw] at h
   repeat' split at h
   all_goals simp_all

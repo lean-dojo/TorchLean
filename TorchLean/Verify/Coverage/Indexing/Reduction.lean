@@ -13,9 +13,8 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the reductions and the contraction of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. The theorems are declared in the namespace
-`TorchLean.Coverage.Indexing`, which every module under
-`TorchLean/Verify/Coverage/Indexing/` shares.
+`TorchLean.Op.rule?`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 
 Each operator is also covered in the orders `pairwise`, `blocked ?width` and `ofTree ?tree`
 (`Tensor.ReduceOrder`), the width and the tree variables of their routes. A sum in such an order
@@ -27,7 +26,7 @@ the left fold, whose bound applies.
 
 public section
 
-namespace TorchLean.Coverage.Indexing
+namespace TorchLean
 
 #roundoff_coverage
   indexing := Op.reduce, Op.mean, Op.contract,
@@ -37,4 +36,4 @@ namespace TorchLean.Coverage.Indexing
     Op.contract (order := .pairwise), Op.contract (order := .blocked ?width),
     Op.contract (order := .ofTree ?tree)
 
-end TorchLean.Coverage.Indexing
+end TorchLean

@@ -46,7 +46,7 @@ Add `key` to `seen`. A second ellipsis always fails, and a repeated name fails u
 `config.allowDuplicates` holds or the name is `_` with `config.allowUnderscore` set.
 -/
 def Syntax.registerKey (config : ExpressionConfig) (key : AxisKey)
-    (span : Span) (seen : List AxisKey) : Result (List AxisKey) :=
+    (span : Span) (seen : List AxisKey) : ParseResult (List AxisKey) :=
   let repeatedUnderscore :=
     config.allowUnderscore && key == .named "_"
   if key == .ellipsis && key ∈ seen then
@@ -74,7 +74,7 @@ theorem Syntax.registerKey_eq_ok_at_span (config : ExpressionConfig)
 Whether `name` breaks the einops underscore rule by starting or ending with `_`. The name `_`
 itself passes when `config.allowUnderscore` is set.
 -/
-def Syntax.hasForbiddenUnderscore (config : ExpressionConfig) (name : String) : Bool :=
+def Syntax.isUnderscoreForbidden (config : ExpressionConfig) (name : String) : Bool :=
   if config.allowUnderscore && name == "_" then
     false
   else
@@ -89,7 +89,7 @@ and is registered for duplicate detection.
 -/
 def Syntax.decodeWord (policy : IdentifierPolicy) (config : ExpressionConfig)
     (token : Token) (state : ExpressionState) :
-    Result (Located Axis × ExpressionState) := do
+    ParseResult (Located Axis × ExpressionState) := do
   let .word text := token.value
     | .error
         { code := .unexpectedToken
@@ -111,7 +111,7 @@ def Syntax.decodeWord (policy : IdentifierPolicy) (config : ExpressionConfig)
     else
       let axis := Axis.anonymous value token.span.offset
       .ok (⟨axis, token.span⟩, state)
-  else if !policy.isIdentifier text || hasForbiddenUnderscore config text then
+  else if !policy.isIdentifier text || isUnderscoreForbidden config text then
     .error
       { code := .invalidIdentifier
         message := "invalid axis identifier"
@@ -122,7 +122,7 @@ def Syntax.decodeWord (policy : IdentifierPolicy) (config : ExpressionConfig)
 
 /-- Decode and register a bare ellipsis token. -/
 def Syntax.decodeEllipsis (config : ExpressionConfig) (token : Token)
-    (state : ExpressionState) : Result (Located Axis × ExpressionState) := do
+    (state : ExpressionState) : ParseResult (Located Axis × ExpressionState) := do
   let seen ← registerKey config .ellipsis token.span state.seen
   .ok (⟨.ellipsis, token.span⟩, { state with seen })
 

@@ -6,6 +6,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Einops.Check.Einsum
+public import TorchLean.Tensor.Axes
 public import TorchLean.Tensor.Rep.Traversal
 public import Mathlib.Algebra.BigOperators.Fin
 public import TorchLean.Tensor.Rep.Fiber.Mean -- shake: keep
@@ -31,7 +32,7 @@ row-major order from zero. Without a contracted axis each output is its product,
 These ordered semantics need only `Mul`, `Add` and the scalars zero and one, so the same
 denotation applies to IEEE floating-point values without asserting associativity or commutativity
 instances that floats do not satisfy. When scalar addition forms a commutative monoid,
-`denoteEinsum_eq_push` identifies the ordered denotation with the `Rep.push` fiber sum of ordered
+`denoteEinsum_eq_push` identifies the ordered denotation with the `Tensor.push` fiber sum of ordered
 products. Distributivity enters only in the multilinearity theorems, and commutative
 multiplication only in the selected-operand adjoint.
 
@@ -45,7 +46,6 @@ right-aligned ellipses.
 namespace TorchLean.Einops
 
 open scoped BigOperators
-open Tensor (Rep)
 open Shape (Coord)
 
 universe u
@@ -56,28 +56,28 @@ namespace Einsum
 abbrev InputTensors (checked : Einsum) (R : Type u)
     [Storage R] :=
   (operand : Fin checked.inputShapes.length) →
-    Rep R (checked.inputShapes.get operand)
+    Tensor R (checked.inputShapes.get operand)
 
 /-- The output tensor type inferred by a checked einsum. -/
 abbrev OutputTensor (checked : Einsum) (R : Type u)
     [Storage R] :=
-  Rep R checked.output
+  Tensor R checked.outputShape
 
 /-- Expanded operand-axis lists and input shapes have the same count. -/
-theorem input_axes_length (checked : Einsum) :
+theorem inputAxes_length (checked : Einsum) :
     checked.inputAxes.length = checked.inputShapes.length := by
-  simp [inputAxes, EinsumPattern.inputAxes, checked.input_count]
+  simp [inputAxes, EinsumPattern.inputAxes, checked.inputs_length]
 
 /-- Expanded logical labels used by one input operand. -/
 def operandAxes (checked : Einsum)
     (operand : Fin checked.inputShapes.length) : List EinsumAxis :=
   checked.inputAxes.get
     ⟨operand.val, by
-      rw [checked.input_axes_length]
+      rw [checked.inputAxes_length]
       exact operand.isLt⟩
 
 /-- Every logical label used by an operand belongs to the global assignment. -/
-theorem input_axis_mem_global (checked : Einsum)
+theorem operandAxes_subset_globalAxes (checked : Einsum)
     (operand : Fin checked.inputShapes.length) :
     ∀ ⦃axis⦄, axis ∈ checked.operandAxes operand →
       axis ∈ checked.globalAxes := by
@@ -86,7 +86,7 @@ theorem input_axis_mem_global (checked : Einsum)
       checked.operandAxes operand ∈ checked.inputAxes :=
     List.get_mem checked.inputAxes
       ⟨operand.val, by
-        rw [checked.input_axes_length]
+        rw [checked.inputAxes_length]
         exact operand.isLt⟩
   have hFlattened : axis ∈ checked.inputAxes.flatten :=
     List.mem_flatten.mpr ⟨checked.operandAxes operand, hOperand, hAxis⟩
@@ -106,7 +106,7 @@ theorem operand_shape_broadcastable (checked : Einsum)
       (checked.inputShapes.get operand)
       ((checked.operandAxes operand).map checked.axisLength) := by
   have hAxesBound : operand.val < checked.inputAxes.length := by
-    rw [checked.input_axes_length]
+    rw [checked.inputAxes_length]
     exact operand.isLt
   have hDimensions :
       List.Forall₂
@@ -115,7 +115,7 @@ theorem operand_shape_broadcastable (checked : Einsum)
         (checked.inputShapes.get operand)
         (checked.operandAxes operand) := by
     simpa [operandAxes, inputAxes, axisLength] using
-      checked.input_dimensions.get operand.isLt hAxesBound
+      checked.inputDimensions.get operand.isLt hAxesBound
   rw [List.forall₂_map_right_iff]
   exact hDimensions
 
@@ -127,7 +127,7 @@ def globalCoordEquiv (checked : Einsum) :
 
 /-- Convert an output tensor coordinate to its named logical coordinates. -/
 def outputCoordEquiv (checked : Einsum) :
-    Coord checked.output ≃
+    Coord checked.outputShape ≃
       AxisTuple checked.axisLength checked.outputAxes :=
   AxisTuple.coordEquiv checked.axisLength checked.outputAxes
 
@@ -136,37 +136,36 @@ Retain the requested output labels from a complete logical-axis assignment.
 -/
 def outputOfGlobal (checked : Einsum) :
     Coord (checked.globalAxes.map checked.axisLength) →
-      Coord checked.output :=
+      Coord checked.outputShape :=
   fun globalCoordinate =>
     checked.outputCoordEquiv.symm <|
-      AxisTuple.select checked.output_axis_mem_global <|
+      AxisTuple.select checked.outputAxes_subset_globalAxes <|
         checked.globalCoordEquiv globalCoordinate
 
 /--
 Read one operand coordinate from a complete logical-axis assignment.
 
-Repeated labels select one shared coordinate before singleton broadcasting,
-so this single map covers ordinary indexing, diagonals, and broadcasting.
+Repeated labels select one shared coordinate before singleton broadcasting, the read of
+`Tensor.broadcastSource` at the same-rank placement `Shape.BroadcastDims.sameRank`, so this single
+map covers ordinary indexing, diagonals, and broadcasting.
 -/
 def inputOfGlobal (checked : Einsum)
     (operand : Fin checked.inputShapes.length) :
     Coord (checked.globalAxes.map checked.axisLength) →
       Coord (checked.inputShapes.get operand) :=
   fun globalCoordinate =>
-    Coord.broadcast
-      (checked.inputShapes.get operand)
-      ((checked.operandAxes operand).map checked.axisLength)
-      (checked.operand_shape_broadcastable operand) <|
+    Tensor.broadcastSource _
+      (Shape.BroadcastDims.sameRank (checked.operand_shape_broadcastable operand)) <|
         (AxisTuple.coordEquiv
           checked.axisLength (checked.operandAxes operand)).symm <|
-          AxisTuple.select (checked.input_axis_mem_global operand) <|
+          AxisTuple.select (checked.operandAxes_subset_globalAxes operand) <|
             checked.globalCoordEquiv globalCoordinate
 
 /--
 Every contracted logical axis belongs to the complete global-axis
 assignment.
 -/
-theorem contraction_axis_mem_global (checked : Einsum) :
+theorem contractedAxes_subset_globalAxes (checked : Einsum) :
     ∀ ⦃axis⦄,
       axis ∈ checked.contractedAxes →
         axis ∈ checked.globalAxes :=
@@ -180,12 +179,12 @@ The equivalence holds whatever the operand count, tensor ranks, label repetition
 axis lengths.
 -/
 noncomputable def contractionFiberEquiv (checked : Einsum)
-    (outputCoordinate : Coord checked.output) :
-    Fiber checked.outputOfGlobal outputCoordinate ≃
+    (outputCoordinate : Coord checked.outputShape) :
+    Tensor.Fiber checked.outputOfGlobal outputCoordinate ≃
       AxisTuple checked.axisLength checked.contractedAxes :=
   AxisTuple.coordFiberEquiv checked.outputCoordEquiv checked.globalCoordEquiv
-    checked.output_axes_nodup checked.global_axes_nodup
-    checked.output_axis_mem_global outputCoordinate
+    checked.outputAxes_nodup checked.globalAxes_nodup
+    checked.outputAxes_subset_globalAxes outputCoordinate
 
 /--
 The contraction-fiber equivalence reads the contracted axes from the complete
@@ -193,11 +192,11 @@ global logical-axis assignment.
 -/
 @[simp] theorem contractionFiberEquiv_apply
     (checked : Einsum)
-    (outputCoordinate : Coord checked.output)
+    (outputCoordinate : Coord checked.outputShape)
     (globalCoordinate :
-      Fiber checked.outputOfGlobal outputCoordinate) :
+      Tensor.Fiber checked.outputOfGlobal outputCoordinate) :
     checked.contractionFiberEquiv outputCoordinate globalCoordinate =
-      AxisTuple.select checked.contraction_axis_mem_global
+      AxisTuple.select checked.contractedAxes_subset_globalAxes
         (checked.globalCoordEquiv globalCoordinate.1) :=
   rfl
 
@@ -207,15 +206,15 @@ axes, so its fiber cardinality is the product of the contracted lengths. The for
 scalar outputs, contractions of no axes, and empty fibers caused by a zero-length contracted axis.
 -/
 theorem contraction_fiber_card (checked : Einsum)
-    (outputCoordinate : Coord checked.output) :
+    (outputCoordinate : Coord checked.outputShape) :
     Fintype.card
-        (Fiber checked.outputOfGlobal outputCoordinate) =
+        (Tensor.Fiber checked.outputOfGlobal outputCoordinate) =
       (checked.contractedAxes.map checked.axisLength).prod := by
   classical
   let contractedAxes := checked.contractedAxes
   calc
     Fintype.card
-          (Fiber checked.outputOfGlobal outputCoordinate) =
+          (Tensor.Fiber checked.outputOfGlobal outputCoordinate) =
         Fintype.card
           (AxisTuple checked.axisLength contractedAxes) :=
       Fintype.card_congr
@@ -239,7 +238,7 @@ the checked global-axis order before converting back to a tensor coordinate.
 -/
 def globalCoord
     (checked : Einsum)
-    (outputCoordinate : Coord checked.output)
+    (outputCoordinate : Coord checked.outputShape)
     (contractionCoordinate :
       AxisTuple checked.axisLength checked.contractedAxes) :
     Coord (checked.globalAxes.map checked.axisLength) :=
@@ -250,7 +249,7 @@ def globalCoord
 /-- Reconstructing a global coordinate preserves its supplied output coordinate. -/
 @[simp] theorem outputOfGlobal_globalCoord
     (checked : Einsum)
-    (outputCoordinate : Coord checked.output)
+    (outputCoordinate : Coord checked.outputShape)
     (contractionCoordinate :
       AxisTuple checked.axisLength checked.contractedAxes) :
     checked.outputOfGlobal
@@ -261,30 +260,35 @@ def globalCoord
   simp only [outputOfGlobal, globalCoord,
     Equiv.apply_symm_apply]
   exact AxisTuple.select_merge_left
-    checked.output_axes_nodup checked.output_axis_mem_global
+    checked.outputAxes_nodup checked.outputAxes_subset_globalAxes
     (checked.outputCoordEquiv outputCoordinate)
     contractionCoordinate
 
 /-- Selecting contracted axes from a reconstructed coordinate recovers their values. -/
 @[simp] theorem select_globalCoord
     (checked : Einsum)
-    (outputCoordinate : Coord checked.output)
+    (outputCoordinate : Coord checked.outputShape)
     (contractionCoordinate :
       AxisTuple checked.axisLength checked.contractedAxes) :
-    AxisTuple.select checked.contraction_axis_mem_global
+    AxisTuple.select checked.contractedAxes_subset_globalAxes
         (checked.globalCoordEquiv
           (checked.globalCoord outputCoordinate
             contractionCoordinate)) =
       contractionCoordinate := by
   simp only [globalCoord, Equiv.apply_symm_apply]
   exact AxisTuple.select_merge_right
-    checked.global_axes_nodup
+    checked.globalAxes_nodup
     (checked.outputCoordEquiv outputCoordinate)
     contractionCoordinate
 
 end Einsum
 
-namespace Semantics
+end TorchLean.Einops
+
+namespace TorchLean.Shape.Coord
+open scoped BigOperators
+open TorchLean.Shape (Coord)
+universe u
 
 /--
 For lawful addition, nested row-major coordinate addition from `initial` is `initial` plus the
@@ -293,12 +297,12 @@ finite sum.
 It is the one place where the ordered loop becomes a big operator, and the lowering module
 reuses it.
 -/
-theorem coordinateSum_eq_add_sum {R : Type u} [AddCommMonoid R]
+theorem foldl_add_eq_add_sum {R : Type u} [AddCommMonoid R]
     (shape : Shape) (values : Coord shape → R) (initial : R) :
     Coord.foldl shape (fun total coordinate => total + values coordinate) initial =
       initial + ∑ coordinate, values coordinate := by
   induction shape generalizing initial with
-  | nil =>
+  | scalar =>
       simp only [Coord.foldl]
       let unique : Unique (Coord []) := {
         default := PUnit.unit
@@ -306,7 +310,7 @@ theorem coordinateSum_eq_add_sum {R : Type u} [AddCommMonoid R]
           cases coordinate
           rfl }
       rw [@Fintype.sum_unique R (Coord []) _ _ unique]
-  | cons length shape inductionHypothesis =>
+  | dim length shape inductionHypothesis =>
       simp only [Coord.foldl]
       simp_rw [inductionHypothesis]
       calc
@@ -333,6 +337,14 @@ theorem coordinateSum_eq_add_sum {R : Type u} [AddCommMonoid R]
         _ = initial + ∑ coordinate, values coordinate := by
           exact congrArg (initial + ·) (Fintype.sum_prod_type values).symm
 
+end TorchLean.Shape.Coord
+
+namespace TorchLean.Einops
+open scoped BigOperators
+open Shape (Coord)
+universe u
+namespace Semantics
+
 /--
 Contract values over every coordinate of a shape: with no axis the single value itself, and
 otherwise their row-major `Coord.foldl` sum seeded with `0`, as `Tensor.contract` sums.
@@ -351,7 +363,7 @@ theorem contraction_eq_sum {R : Type u} [AddCommMonoid R]
     (shape : Shape) (values : Coord shape → R) :
     contraction shape values = ∑ coordinate, values coordinate := by
   cases shape with
-  | nil =>
+  | scalar =>
       let unique : Unique (Coord []) := {
         default := PUnit.unit
         uniq := fun coordinate => by
@@ -359,8 +371,8 @@ theorem contraction_eq_sum {R : Type u} [AddCommMonoid R]
           rfl }
       rw [@Fintype.sum_unique R (Coord []) _ _ unique]
       rfl
-  | cons length shape =>
-      rw [contraction, coordinateSum_eq_add_sum, zero_add]
+  | dim length shape =>
+      rw [contraction, Shape.Coord.foldl_add_eq_add_sum, zero_add]
 
 /--
 In a commutative monoid, the product with one factor replaced by `replacement` is `replacement`
@@ -386,8 +398,8 @@ exact multiplication order without assuming monoid laws.
 -/
 def einsumProduct {R : Type u} [Storage R] [Mul R] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R) :
-    Rep R (checked.globalAxes.map checked.axisLength) :=
-  Rep.ofFn fun globalCoordinate =>
+    Tensor R (checked.globalAxes.map checked.axisLength) :=
+  Tensor.ofCoordFn fun globalCoordinate =>
     (List.ofFn (fun operand =>
       inputTensors operand <|
         checked.inputOfGlobal operand globalCoordinate)).foldl
@@ -405,7 +417,7 @@ theorem einsumProduct_get_ordered {R : Type u}
         inputTensors operand <|
           checked.inputOfGlobal operand globalCoordinate)).foldl
         (· * ·) 1 :=
-  Rep.get_ofFn _ _
+  Tensor.get_ofCoordFn _ _
 
 /--
 For a lawful monoid, the source-ordered fold is the usual list product.
@@ -434,7 +446,7 @@ neighbors, so any semiring suffices, commutative or not.
     (inputTensors : checked.InputTensors R)
     (operand : Fin checked.inputShapes.length)
     (leftTensor rightTensor :
-      Rep R (checked.inputShapes.get operand)) :
+      Tensor R (checked.inputShapes.get operand)) :
     einsumProduct checked
         (Function.update inputTensors operand (leftTensor + rightTensor)) =
       einsumProduct checked
@@ -445,7 +457,7 @@ neighbors, so any semiring suffices, commutative or not.
   let inputCoordinate :=
     checked.inputOfGlobal operand globalCoordinate
   have sampled_update (replacement :
-      Rep R (checked.inputShapes.get operand)) :
+      Tensor R (checked.inputShapes.get operand)) :
       (fun currentOperand =>
           Function.update inputTensors operand replacement currentOperand
             (checked.inputOfGlobal currentOperand globalCoordinate)) =
@@ -483,7 +495,7 @@ def denoteEinsum {R : Type u}
     [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R) :
     checked.OutputTensor R :=
-  Rep.ofFn fun outputCoordinate =>
+  Tensor.ofCoordFn fun outputCoordinate =>
     contraction
       (checked.contractedAxes.map checked.axisLength)
       (fun contractionCoordinate =>
@@ -505,7 +517,7 @@ theorem denoteEinsum_apply {R : Type u}
     [Storage R] [AddCommMonoid R] [Mul R] [OfNat R 1]
     (checked : Einsum)
     (inputTensors : checked.InputTensors R)
-    (outputCoordinate : Coord checked.output)
+    (outputCoordinate : Coord checked.outputShape)
     (globalCoordinate :
       AxisTuple checked.axisLength checked.contractedAxes →
         Coord (checked.globalAxes.map checked.axisLength))
@@ -516,7 +528,7 @@ theorem denoteEinsum_apply {R : Type u}
           outputCoordinate)
     (recoversContraction :
       ∀ contractionCoordinate,
-        AxisTuple.select checked.contraction_axis_mem_global
+        AxisTuple.select checked.contractedAxes_subset_globalAxes
             (checked.globalCoordEquiv
               (globalCoordinate contractionCoordinate)) =
           contractionCoordinate) :
@@ -524,7 +536,7 @@ theorem denoteEinsum_apply {R : Type u}
       ∑ contractionCoordinate,
         einsumProduct checked inputTensors
           (globalCoordinate contractionCoordinate) := by
-  simp only [denoteEinsum, Rep.get_ofFn]
+  simp only [denoteEinsum, Tensor.get_ofCoordFn]
   rw [contraction_eq_sum]
   let contractionCoordinateEquiv :
       Coord (checked.contractedAxes.map checked.axisLength) ≃
@@ -536,13 +548,13 @@ theorem denoteEinsum_apply {R : Type u}
   let contractionCoordinate :=
     contractionCoordinateEquiv coordinate
   let reconstructedFiber :
-      Fiber checked.outputOfGlobal outputCoordinate :=
+      Tensor.Fiber checked.outputOfGlobal outputCoordinate :=
     ⟨checked.globalCoord outputCoordinate
         contractionCoordinate,
       checked.outputOfGlobal_globalCoord
         outputCoordinate contractionCoordinate⟩
   let candidate :
-      Fiber checked.outputOfGlobal outputCoordinate :=
+      Tensor.Fiber checked.outputOfGlobal outputCoordinate :=
     ⟨globalCoordinate contractionCoordinate,
       retainsOutput contractionCoordinate⟩
   have reconstructedContraction :
@@ -575,7 +587,7 @@ theorem denoteEinsum_eq_push {R : Type u}
     [Storage R] [AddCommMonoid R] [Mul R] [OfNat R 1]
     (checked : Einsum) (inputTensors : checked.InputTensors R) :
     denoteEinsum checked inputTensors =
-      Rep.push checked.outputOfGlobal
+      Tensor.push checked.outputOfGlobal
         (einsumProduct checked inputTensors) := by
   ext outputCoordinate
   let fiberEquiv :=
@@ -591,7 +603,7 @@ theorem denoteEinsum_eq_push {R : Type u}
             contractionCoordinate) =
         contractionCoordinate
       exact Equiv.apply_symm_apply _ _)]
-  rw [Rep.push_apply]
+  rw [Tensor.push_apply]
   symm
   refine Fintype.sum_equiv fiberEquiv _ _ ?_
   intro fiberCoordinate
@@ -614,14 +626,14 @@ partial derivative with respect to one operand depends only on the other operand
 multiplication is required to express the result through the standard tensor pairing with the
 selected tangent as its left factor.
 -/
-def einsumOperandVJP {R : Type u} [Storage R] [CommSemiring R]
+def einsumBackward {R : Type u} [Storage R] [CommSemiring R]
     (checked : Einsum)
     (inputTensors : checked.InputTensors R)
     (operand : Fin checked.inputShapes.length)
     (outputCotangent : checked.OutputTensor R) :
-    Rep R (checked.inputShapes.get operand) :=
-  Rep.push (checked.inputOfGlobal operand) <|
-    Rep.ofFn fun globalCoordinate =>
+    Tensor R (checked.inputShapes.get operand) :=
+  Tensor.push (checked.inputOfGlobal operand) <|
+    Tensor.ofCoordFn fun globalCoordinate =>
       (List.ofFn
         (Function.update
           (fun currentOperand =>
@@ -645,7 +657,7 @@ sum over every contraction fiber.
     (inputTensors : checked.InputTensors R)
     (operand : Fin checked.inputShapes.length)
     (leftTensor rightTensor :
-      Rep R (checked.inputShapes.get operand)) :
+      Tensor R (checked.inputShapes.get operand)) :
     denoteEinsum checked
         (Function.update inputTensors operand (leftTensor + rightTensor)) =
       denoteEinsum checked
@@ -655,7 +667,7 @@ sum over every contraction fiber.
   ext outputCoordinate
   rw [denoteEinsum_eq_push, denoteEinsum_eq_push, denoteEinsum_eq_push,
     einsumProduct_update_add]
-  simp only [Rep.push_apply, Tensor.add_apply,
+  simp only [Tensor.push_apply, Tensor.add_apply,
     Finset.sum_add_distrib]
 
 /--
@@ -667,50 +679,50 @@ shape. It therefore covers any operand count, heterogeneous ranks, repeated-labe
 right-aligned ellipses, singleton broadcasting, scalar outputs, and zero-length axes without
 operation-specific cases.
 
-The pairing is the bilinear `Rep.dot` over a commutative semiring, so the identity is algebraic,
-with no conjugation and no analytic derivative.
+The pairing is the bilinear `Tensor.dotProduct` over a commutative semiring, so the identity is
+algebraic, with no conjugation and no analytic derivative.
 -/
 @[grind =, einops =, einops_simps] theorem dot_denoteEinsum_update
     {R : Type u} [Storage R] [CommSemiring R]
     (checked : Einsum)
     (inputTensors : checked.InputTensors R)
     (operand : Fin checked.inputShapes.length)
-    (inputTangent : Rep R (checked.inputShapes.get operand))
+    (inputTangent : Tensor R (checked.inputShapes.get operand))
     (outputCotangent : checked.OutputTensor R) :
-    Rep.dot
+    Tensor.dotProduct
         (denoteEinsum checked
           (Function.update inputTensors operand inputTangent))
         outputCotangent =
-      Rep.dot inputTangent
-        (einsumOperandVJP checked inputTensors operand outputCotangent) := by
-  have dot_comm {shape : Shape} (leftTensor rightTensor : Rep R shape) :
-      Rep.dot leftTensor rightTensor =
-        Rep.dot rightTensor leftTensor :=
+      Tensor.dotProduct inputTangent
+        (einsumBackward checked inputTensors operand outputCotangent) := by
+  have dot_comm {shape : Shape} (leftTensor rightTensor : Tensor R shape) :
+      Tensor.dotProduct leftTensor rightTensor =
+        Tensor.dotProduct rightTensor leftTensor :=
     dotProduct_comm (fun coordinate => leftTensor coordinate)
       (fun coordinate => rightTensor coordinate)
   -- Move the output's push onto the cotangent as a pull.
   calc
-    Rep.dot
+    Tensor.dotProduct
           (denoteEinsum checked
             (Function.update inputTensors operand inputTangent))
           outputCotangent =
-      Rep.dot
+      Tensor.dotProduct
           (einsumProduct checked
             (Function.update inputTensors operand inputTangent))
-          (Rep.pull checked.outputOfGlobal outputCotangent) := by
+          (Tensor.pull checked.outputOfGlobal outputCotangent) := by
       rw [denoteEinsum_eq_push]
       exact
-        Rep.dot_push_eq_dot_pull checked.outputOfGlobal
+        Tensor.dotProduct_push_eq_dotProduct_pull checked.outputOfGlobal
           (einsumProduct checked
             (Function.update inputTensors operand inputTangent))
           outputCotangent
     -- Factor the tangent out of each product: what is left is the product of the other
     -- operands, `1` standing at `operand`.
     _ =
-        Rep.dot
-          (Rep.pull
+        Tensor.dotProduct
+          (Tensor.pull
             (checked.inputOfGlobal operand) inputTangent)
-          (Rep.ofFn fun globalCoordinate =>
+          (Tensor.ofCoordFn fun globalCoordinate =>
             (List.ofFn
               (Function.update
                 (fun currentOperand =>
@@ -721,11 +733,11 @@ with no conjugation and no analytic derivative.
               outputCotangent
                 (checked.outputOfGlobal globalCoordinate)) := by
       classical
-      unfold Rep.dot
+      unfold Tensor.dotProduct
       simp only [einsumProduct_get]
       apply Finset.sum_congr rfl
       intro globalCoordinate _
-      simp only [Rep.pull_apply, Rep.get_ofFn]
+      simp only [Tensor.pull_apply, Tensor.get_ofCoordFn]
       have sampled_update :
           (fun currentOperand =>
               Function.update inputTensors operand inputTangent currentOperand
@@ -746,8 +758,8 @@ with no conjugation and no analytic derivative.
         · simp only [Function.update_of_ne hOperand]
       rw [sampled_update, prod_ofFn_update_eq_mul, mul_assoc]
     _ =
-        Rep.dot
-          (Rep.ofFn fun globalCoordinate =>
+        Tensor.dotProduct
+          (Tensor.ofCoordFn fun globalCoordinate =>
             (List.ofFn
               (Function.update
                 (fun currentOperand =>
@@ -757,15 +769,15 @@ with no conjugation and no analytic derivative.
                 operand 1)).prod *
               outputCotangent
                 (checked.outputOfGlobal globalCoordinate))
-          (Rep.pull
+          (Tensor.pull
             (checked.inputOfGlobal operand) inputTangent) :=
       dot_comm _ _
     -- Move the tangent's pull onto the other side as a push, which is the VJP.
     _ =
-        Rep.dot
-          (Rep.push
+        Tensor.dotProduct
+          (Tensor.push
             (checked.inputOfGlobal operand)
-            (Rep.ofFn fun globalCoordinate =>
+            (Tensor.ofCoordFn fun globalCoordinate =>
               (List.ofFn
                 (Function.update
                   (fun currentOperand =>
@@ -777,9 +789,9 @@ with no conjugation and no analytic derivative.
                   (checked.outputOfGlobal globalCoordinate)))
           inputTangent := by
       exact
-        (Rep.dot_push_eq_dot_pull
+        (Tensor.dotProduct_push_eq_dotProduct_pull
           (checked.inputOfGlobal operand)
-          (Rep.ofFn fun globalCoordinate =>
+          (Tensor.ofCoordFn fun globalCoordinate =>
             (List.ofFn
               (Function.update
                 (fun currentOperand =>
@@ -791,14 +803,14 @@ with no conjugation and no analytic derivative.
                 (checked.outputOfGlobal globalCoordinate))
           inputTangent).symm
     _ =
-        Rep.dot inputTangent
-          (einsumOperandVJP checked inputTensors operand
+        Tensor.dotProduct inputTangent
+          (einsumBackward checked inputTensors operand
             outputCotangent) := by
-      simpa only [einsumOperandVJP] using
+      simpa only [einsumBackward] using
         dot_comm
-          (Rep.push
+          (Tensor.push
             (checked.inputOfGlobal operand)
-            (Rep.ofFn fun globalCoordinate =>
+            (Tensor.ofCoordFn fun globalCoordinate =>
               (List.ofFn
                 (Function.update
                   (fun currentOperand =>
@@ -821,7 +833,7 @@ so summing the output recovers the sum of all ordered operand products.
       ∑ globalCoordinate,
         einsumProduct checked inputTensors globalCoordinate := by
   rw [denoteEinsum_eq_push]
-  exact Rep.sum_push checked.outputOfGlobal
+  exact Tensor.sum_push checked.outputOfGlobal
     (einsumProduct checked inputTensors)
 
 end Semantics

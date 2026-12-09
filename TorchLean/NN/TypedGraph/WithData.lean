@@ -32,7 +32,7 @@ open TensorPack (getIdx)
 /-!
 `TypedGraph` is a persistent value whose inputs are supplied at evaluation time. It stores
 `GraphData`: shape-indexed forward, JVP, and VJP functions that callers can reuse with new inputs.
-`TorchLean.Tape.NodeData.Correct` is the local adjoint law that pairs a node's JVP with
+`TorchLean.Tape.NodeData.IsAdjoint` is the local adjoint law that pairs a node's JVP with
 its VJP, and `Tape.Graph` stores graph data with a proof of that law at every node.
 
 Checked compilation evaluates the forward operations and saves their local reverse programs. Those
@@ -40,48 +40,45 @@ programs belong to the forward evaluation that created them, so each new set of 
 compiled execution and the recorded graph is the object that gets reused.
 
 The pure entry points below assume each node's runtime preconditions. The IO autodiff calls use
-`TypedGraph.compileChecked`, `TypedGraph.jvpChecked` or, in `autograd.model.derivative`,
+`TypedGraph.compileChecked`, `TypedGraph.jvpChecked` or, in `autograd.Model.derivative`,
 `TypedGraph.lowerToTapeChecked`, which report `NodeData.validate` failures before evaluating a
 node. The semantic and proof layers use the pure graph functions.
 -/
 
 /--
-Typed graph with differentiable tensor inputs `Γ`, non-differentiable runtime data `Δ`, and output
-of shape `τ`.
+Typed graph with differentiable tensor inputs `Γ`, output of shape `τ` and non-differentiable
+runtime data `Δ`, none by default (`Unit`, evaluated with the data `()`).
 
 `Δ` is reserved for non-differentiable data such as token ids, labels, gather indices, and masks.
 It affects evaluation but does not appear in the returned input gradients.
 -/
-structure TypedGraph.WithData (α : Type) (Δ : Type) [Storage α]
-    (Γ : List Shape) (τ : Shape) where
+structure TypedGraph (α : Type) [Storage α] (Γ : List Shape) (τ : Shape) (Δ : Type := Unit) where
   /-- Shapes of the recorded SSA nodes. -/
   nodeShapes : List Shape
   /-- Executable data for all recorded nodes. -/
-  data : Tape.GraphData α Δ Γ nodeShapes
+  nodes : Tape.GraphData α Δ Γ nodeShapes
   /-- Typed reference to the graph output, which may be an input or any recorded node. -/
   output : Idx (Γ ++ nodeShapes) τ
-  /-- Runtime buffer observers, which pure evaluation and differentiation leave unapplied. -/
-  bufferUpdates : Array (TypedGraph.GraphM.BufferUpdate α) := #[]
 
-namespace TypedGraph.WithData
+namespace TypedGraph
 
 /-- Evaluate the output tensor for leaf values `x` and auxiliary input `d`. -/
 def forward {α Δ : Type} [Storage α] {Γ : List Shape} {τ : Shape}
-    (c : WithData α Δ Γ τ) (x : TensorPack α Γ) (d : Δ) : Tensor α τ :=
-  getIdx (GraphData.eval (g := c.data) x d) c.output
+    (c : TypedGraph α Γ τ Δ) (x : TensorPack α Γ) (d : Δ) : Tensor α τ :=
+  getIdx (GraphData.eval (g := c.nodes) x d) c.output
 
 /-- Forward-mode Jacobian-vector product at `x`, with `d` held fixed. -/
 def jvp {α Δ : Type} [Storage α] {Γ : List Shape} {τ : Shape}
-    (c : WithData α Δ Γ τ) (x dx : TensorPack α Γ) (d : Δ) : Tensor α τ :=
-  getIdx (GraphData.jvpCtx (g := c.data) x dx d) c.output
+    (c : TypedGraph α Γ τ Δ) (x dx : TensorPack α Γ) (d : Δ) : Tensor α τ :=
+  getIdx (GraphData.jvpCtx (g := c.nodes) x dx d) c.output
 
 /-- Pull `seedOut` back from the selected output to the inputs. With storage equality and certified
 compact support, stored VJPs unrelated to the output stay unevaluated. Opaque VJPs conservatively
 visit the full prefix, and carriers without storage equality use the dense reference. -/
 def vjp {α Δ : Type} [Storage α] [Add α] [Zero α]
-    {Γ : List Shape} {τ : Shape} (c : WithData α Δ Γ τ)
+    {Γ : List Shape} {τ : Shape} (c : TypedGraph α Γ τ Δ)
     (x : TensorPack α Γ) (d : Δ) (seedOut : Tensor α τ) : TensorPack α Γ :=
-  let saved := (SavedGraph.ofGraph c.data x d).1
+  let saved := (SavedGraph.ofGraph c.nodes x d).1
   ((saved.backpropFrom c.output seedOut).toPack.split (ss₁ := Γ) (ss₂ := c.nodeShapes)).1
 
 /--
@@ -94,35 +91,38 @@ so avoids unrelated singular VJPs. Opaque VJPs and carriers without storage equa
 conservative traversal of `vjp`.
 -/
 def vjpChecked {α Δ : Type} [Storage α] [Add α] [Zero α]
-    {Γ : List Shape} {τ : Shape} (graph : WithData α Δ Γ τ)
+    {Γ : List Shape} {τ : Shape} (graph : TypedGraph α Γ τ Δ)
     (inputs : TensorPack α Γ) (data : Δ) (seed : Tensor α τ) :
     Result (TensorPack α Γ × Tensor α τ) := do
-  let compiled ← TypedGraph.compileChecked graph.data inputs data
+  let compiled ← TypedGraph.compileChecked graph.nodes inputs data
   let gradients := ((compiled.saved.backpropFrom graph.output seed).toPack.split
     (ss₁ := Γ) (ss₂ := graph.nodeShapes)).1
   pure (gradients, compiled.context.lookup.read graph.output)
 
-end TypedGraph.WithData
-
-/-- Typed graph with no auxiliary, non-differentiable runtime inputs. The `TypedGraph.WithData`
-operations evaluate it with the data `()`. -/
-abbrev TypedGraph (α : Type) [Storage α] (Γ : List Shape) (τ : Shape) : Type :=
-  TypedGraph.WithData α Unit Γ τ
-
-/-- Lower a graph builder with non-differentiable runtime data (`Unit` for a `GraphM.M` builder)
-into a reusable typed graph. The output may be an input or any recorded node, and lowering checks
-its index and shape. -/
-def TypedGraph.WithData.lower {α Δ : Type} [Storage α]
+/-- Lower a graph builder with non-differentiable runtime data (`Unit` for a `TypedGraph.GraphM`
+builder) into a reusable typed graph. The output may be an input or any recorded node, and lowering
+checks its index and shape. -/
+def lower {α Δ : Type} [Storage α]
     {Γ : List Shape} {τ : Shape}
-    (build : TypedGraph.GraphM.MWith α Δ Γ
-      (TypedGraph.GraphM.Var τ)) :
-    Result (WithData α Δ Γ τ) := do
+    (build : GraphM.WithData α Δ Γ (GraphM.Var τ)) :
+    Result (TypedGraph α Γ τ Δ) := do
   let (outVar, st) ← TypedGraph.GraphM.run build
-  let output ← TypedGraph.GraphM.mkIdx
+  let output ← TypedGraph.GraphM.Var.toIdx
     (Γ := Γ) st.nodeShapes outVar
   pure
     { nodeShapes := st.nodeShapes
-      data := st.data
-      output := output
-      bufferUpdates := st.bufferUpdates }
+      nodes := st.data
+      output := output }
+
+end TypedGraph
+
+/-- The typed graph that selects the value `output` of the graph data `nodes`. The checked
+theorems of `TypedGraph` apply to it with the certificates of `nodes` (for a `Tape.Graph` `g`,
+`g.toData.toTypedGraph output` and `same := rfl`). -/
+def Tape.GraphData.toTypedGraph {α Δ : Type} [Storage α] {Γ ss : List Shape} {τ : Shape}
+    (nodes : GraphData α Δ Γ ss) (output : Idx (Γ ++ ss) τ) : TypedGraph α Γ τ Δ where
+  nodeShapes := ss
+  nodes := nodes
+  output := output
+
 end TorchLean

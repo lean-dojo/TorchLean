@@ -17,8 +17,8 @@ Initial parameters, optimizer settings and data loaded from files reach the runt
 the element type `α`, in a chosen rounding mode. `ofFloat` rounds to nearest-even by
 default. The class also gives the binary64 value of a constant rounded to nearest in `α`, so
 optimizer and scheduler settings can be checked in the precision they run in. Instances cover
-`Float`, `Float32` and every configured FloatLib binary format, and lift to `TorchLean.Complex α`
-when `α` has an instance and a `Zero`.
+`Float`, `Float32` and every configured FloatLib binary format, and lift to
+`TorchLean.ComplexScalar α` when `α` has an instance and a `Zero`.
 -/
 
 @[expose] public section
@@ -70,8 +70,8 @@ instance : FromFloat Float where
 /-- Round binary64 values to Lean's native binary32 representation: the native conversion to
 nearest, FloatLib's binary32 cast in the other modes. The native one is the C cast `(float)a` of
 `lean_float_to_float32` in Lean 4.36.0's `lean.h`, which C99 F.3 (WG14 N1256) makes IEC 60559's
-conversion between precisions. `TorchLean.Test.DirectedConversion.run` checks that `0.1` lands on
-`0x3DCCCCCD`. -/
+conversion between precisions. `TorchLeanTest.Floats.DirectedConversion.run` checks that `0.1` lands
+on `0x3DCCCCCD`. -/
 instance : FromFloat Float32 where
   ofFloat x mode := match mode with
     | .nearest => x.toFloat32
@@ -108,7 +108,7 @@ instance (priority := 100) configuredBinaryFromFloat
           FloatLib.Floats.Binary64) }
 
 /-- Inject binary64 literals into TorchLean's complex representation with zero imaginary part. -/
-instance {α : Type} [FromFloat α] [Zero α] : FromFloat (TorchLean.Complex α) where
+instance {α : Type} [FromFloat α] [Zero α] : FromFloat (TorchLean.ComplexScalar α) where
   ofFloat x mode := ⟨ofFloat (α := α) x mode, 0⟩
   roundForValidation := FromFloat.roundForValidation (α := α)
 

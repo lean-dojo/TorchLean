@@ -28,9 +28,11 @@ negative discriminant. Here every real square matrix has one.
 
 @[expose] public section
 
-namespace TorchLean.Factorization
-
+-- Before `namespace TorchLean`, where `Matrix` would name `TorchLean.Matrix`.
 open Matrix
+open TorchLean.Matrix
+
+namespace TorchLean.Factorization
 
 variable {n : ℕ}
 
@@ -102,19 +104,19 @@ theorem exists_isRealSchur_of_blocks {k l : ℕ} (h : k + l = n) {A Q₁ : Matri
     simp only [Matrix.mul_assoc]
   -- The band and block conditions hold block by block: the upper left from `C`, the lower right
   -- from `T₂`, and the lower left is zero.
-  refine ⟨Q₁ * P, Pᵀ * B * P, hQ, upperBand_one_iff.mp fun i j hij => ?_,
+  refine ⟨Q₁ * P, Pᵀ * B * P, hQ, upperBand_one_iff_isUpperHessenberg.mp fun i j hij => ?_,
     fun i j hij hne => ?_, ?_⟩
   · obtain ⟨x, rfl⟩ := e.surjective i
     obtain ⟨y, rfl⟩ := e.surjective j
     rcases x with a | a <;> rcases y with b | b
     · rw [h11]
-      exact upperBand_one_iff.mpr hCH a b (by rwa [hel, hel] at hij)
+      exact upperBand_one_iff_isUpperHessenberg.mpr hCH a b (by rwa [hel, hel] at hij)
     · have := a.isLt
       rw [hel, her] at hij
       omega
     · exact h21 a b
     · rw [h22]
-      exact upperBand_one_iff.mpr hH₂ a b (by rw [her, her] at hij; omega)
+      exact upperBand_one_iff_isUpperHessenberg.mpr hH₂ a b (by rw [her, her] at hij; omega)
   · obtain ⟨x, rfl⟩ := e.surjective i
     obtain ⟨y, rfl⟩ := e.surjective j
     rcases x with a | a <;> rcases y with b | b
@@ -158,7 +160,8 @@ theorem exists_isRealSchur (A : Matrix (Fin n) (Fin n) ℝ) : ∃ Q T, IsRealSch
   induction n using Nat.strong_induction_on with
   | _ n ih =>
   rcases Nat.eq_zero_or_pos n with rfl | hn
-  · exact ⟨1, A, by simp, upperBand_one_iff.mp fun i => i.elim0, fun i => i.elim0, by simp⟩
+  · exact ⟨1, A, by
+      simp, upperBand_one_iff_isUpperHessenberg.mp fun i => i.elim0, fun i => i.elim0, by simp⟩
   -- A real eigenvector, scaled to unit norm, is the first column of `Q₁`, and `k = 1`.
   by_cases hv : ∃ (v : Fin n → ℝ) (μ : ℝ), v ≠ 0 ∧ A *ᵥ v = μ • v
   · obtain ⟨v, μ, hv0, hAv⟩ := hv
@@ -174,7 +177,8 @@ theorem exists_isRealSchur (A : Matrix (Fin n) (Fin n) ℝ) : ∃ Q T, IsRealSch
       simp only [Pi.smul_apply, smul_eq_mul]
       ring
     refine exists_isRealSchur_of_blocks (k := 1) (l := n - 1) (by omega) hQ₁ (fun i j hi hj => ?_)
-      ⟨by simp, upperBand_one_iff.mp fun i j h => absurd h (by have := i.isLt; omega),
+      ⟨by simp, upperBand_one_iff_isUpperHessenberg.mp fun i j h =>
+          absurd h (by have := i.isLt; omega),
         fun i j h => absurd h (by have := i.isLt; omega), by simp⟩ (ih (n - 1) (by omega))
     obtain rfl : j = ⟨0, hn⟩ := Fin.ext (by simp; omega)
     have h2 : (Q₁ᵀ * A * Q₁) i ⟨0, hn⟩ = μ * (Q₁ᵀ * Q₁) i ⟨0, hn⟩ := by

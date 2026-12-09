@@ -1,131 +1,93 @@
-# Sequence Examples
+# Sequence examples
 
-Here are the runnable sequence models: recurrent networks, Transformer blocks, causal language
-models, a Mamba-style model, and a small arithmetic curriculum. They are the model examples that
-handle tokenization, sequence length, causal masking, recurrent state, cache-like behavior, and
-generation options.
+These are the runnable sequence models: recurrent networks, causal Transformers and GPT-style
+language models, Mamba, a LLaMA-style decoder, BERT pretraining and word2vec. They show
+tokenization, context length, causal masking, recurrent state and generation options.
 
-## Main Entry Points
-
-- `Recurrent.lean` (`scripts/lake.sh exe torchlean rnn ...` and `torchlean lstm ...`): byte-window
-  text training with a vanilla RNN or an LSTM cell and a time-distributed head.
-- `Transformer.lean` (`scripts/lake.sh exe torchlean transformer ...`): a compact causal Transformer
-  trained on shifted, bucketed byte windows.
-- `CharGPT.lean` (`scripts/lake.sh exe torchlean chargpt ...`): character-level GPT training with a
-  two-update smoke preset and a full Tiny Shakespeare lecture preset.
-- `GPT2.lean` (`scripts/lake.sh exe torchlean gpt2 ...`): a compact byte-level GPT-2-style causal
-  Transformer with save/reload support.
-- `GPT2Saved.lean` (`scripts/lake.sh exe torchlean gpt2_saved ...`): load weights saved by `gpt2`
-  and sample.
-- `TextGPT2.lean` (`scripts/lake.sh exe torchlean text_gpt2 ...`): CUDA corpus trainer with
-  byte-level tokens or GPT-2 BPE.
-- `GPTAdder.lean` (`scripts/lake.sh exe torchlean gpt_adder ...`): a synthetic addition curriculum
-  for next-token models.
-- `Mamba.lean` (`scripts/lake.sh exe torchlean mamba ...`): compact text training for the
-  Mamba-style state model.
-
-## Bounds
-
-- `GPT2BlockBound.lean`: a theorem file, not a runnable command. It evaluates the transformer
-  block bound of `TorchLean/Verify/RuntimeApprox/TransformerBlock.lean` under the nearest rounding
-  of `TorchLean/Verify/RuntimeApprox/TransformerBlock/Nearest.lean` at GPT-2 small in `binary32`.
-  The bound covers that file's own rounding schedule of the block, not the op table's block.
-
-## Why There Are Several GPT Paths
-
-They test different pieces of the stack.
-
-- `chargpt` is the smallest path, a single file that shows the data flow and keeps a fast
-  sequence-model check in the runner.
-- `gpt2` is the compact byte-level causal Transformer, with save and reload through `gpt2_saved`.
-- `text_gpt2` trains on larger corpora with raw byte tokens or GPT-2 BPE tokenizer files and is
-  meant for CUDA runs.
-- `gpt_adder` checks sequence models, optimizers, and generation plumbing on a tiny arithmetic
-  next-token curriculum.
-
-## Token And Artifact Boundaries
-
-Sequence models depend on conventions that are easy to hide. The docs and command output should
-make these visible:
-
-- tokenizer choice: byte tokens, character tokens, or GPT-2 BPE files
-- sequence length and batch shape
-- causal mask semantics
-- shifted target construction for next-token prediction
-- generation settings such as temperature, top-k, repeat penalty, and seed
-- saved parameter paths for reloadable runs
-
-The generating byte models (`gpt2`, `text_gpt2`, and `mamba`) keep all 256 UTF-8 byte ids. The
-BPE path loads GPT-2's `vocab.json` and `merges.txt` from `--bpe-vocab` and `--bpe-merges`, then
-uses the shared `Text.VocabularyProjection` to keep the first observed ids in its 512-entry output
-vocabulary. Local id zero is the unknown-token slot. Saved parameters are shape-checked before
-sampling, so their tensor dimensions must agree with the model's vocabulary and configuration.
-
-`chargpt` uses `nn.CausalTransformer.indexed`, and its batches hold bounded
-`Tensor (Fin vocab) [batch, seqLen]` token IDs. A tokenizer may first produce
-`Tensor Nat [batch, seqLen]`, and `Tensor.checkIndices` validates that boundary before the model
-runs. The embedding layer gathers table rows, and repeated IDs scatter-add into the same
-weight-gradient row, so no one-hot token vectors are allocated. The `transformer`, `gpt2`,
-`text_gpt2`, and `gpt_adder` commands use `nn.CausalTransformer.oneHot` with
-floating-point one-hot inputs.
-
-The training-only bucketed demonstrations and generating models use these conventions:
-
-| Command | Context length | Byte-token convention |
-| --- | --- | --- |
-| `rnn`, `lstm` | 4 | byte modulo 8 |
-| `transformer` | 4 | byte modulo 4 |
-| `gpt2`, `text_gpt2` byte mode | 4 | all 256 byte ids |
-| `mamba` | 4 | all 256 byte ids |
-
-The RNN, LSTM, and Transformer buckets demonstrate training on shifted windows. Character GPT
-derives its alphabet from the corpus. The generating examples share one tensor sampling loop for
-context cropping, padding, repetition penalties, and token selection, and tokenizer arrays appear
-only at the text serialization boundary. Corpus schedules are indexed streams, so training never
-allocates one-hot tensors for all future updates in advance.
-
-`GPT2.samplesFromCorpus` encodes the corpus once and keeps its token tensor in the sample stream.
-Each request selects a window from that tensor and builds its one-hot input and shifted target.
-Tokenization happens once per stream, and window selection, padding, and target construction
-happen for each requested sample.
-
-Useful commands:
+## An example
 
 ```bash
-scripts/lake.sh exe torchlean rnn --device cpu --steps 1
-scripts/lake.sh -Kcuda=true exe torchlean transformer --device cuda --tiny-shakespeare --steps 1
-scripts/lake.sh -Kcuda=true exe torchlean gpt2 --device cuda --steps 10 --generate 0
-scripts/lake.sh -Kcuda=true exe torchlean text_gpt2 --device cuda \
-  --data-file data/real/text/tinystories_valid.txt --allow-small-data --steps 1 --generate 0
-scripts/lake.sh -Kcuda=true exe torchlean mamba --device cuda \
-  --tiny-shakespeare --steps 1 --windows 1 --generate 0
+scripts/lake.sh exe torchlean word2vec --device cpu
 ```
 
-For a save/reload check:
+```text
+word2vec (device=cpu): 1024 pairs, 200 steps, negative-sampling loss 0.693154 -> 0.344652, 14 of 16 words score a ring neighbour or themselves highest
+```
+
+`word2vec` trains `nn.skipGram` with `Loss.binaryCrossEntropyWithLogits` on a corpus that walks
+around a ring of 16 words. The loss starts at `log 2 ≈ 0.693` with all scores zero. Scoring each
+pair by the log-odds that the walk and its noise draws give it has an expected loss of about
+`0.333`, a population value: the fixed training pairs can be fitted below it. The count at the end
+is of the center words whose highest-scored context is the word itself or one step away on the
+ring.
+
+## Building and using them
+
+| File | Commands | What it trains |
+| --- | --- | --- |
+| `Recurrent.lean` | `rnn`, `lstm` | a vanilla RNN or an LSTM cell and a time-distributed head on byte windows |
+| `Transformer.lean` | `transformer` | a small causal Transformer on next-byte windows |
+| `CharGPT.lean` | `chargpt` | a character-level GPT after Karpathy's lecture, with the presets `smoke` (two updates) and `karpathy` (the lecture's final model) |
+| `GPT2.lean`, `GPT2Saved.lean` | `gpt2`, `gpt2_saved` | a byte-level GPT-2-style model that saves a checkpoint, and sampling from that checkpoint |
+| `TextGPT2.lean` | `text_gpt2` | a GPT-2-style model on a corpus through GPT-2's BPE tokenizer, on a GPU only |
+| `GPTAdder.lean` | `gpt_adder` | minGPT's addition task, on a GPU only |
+| `Mamba.lean` | `mamba` | the byte-level `nn.Mamba.languageModel` |
+| `BERT.lean` | `bert` | `nn.bert` with masked-LM and next-sentence prediction on sentence pairs of consecutive tokens |
+| `Word2Vec.lean` | `word2vec` | skip-gram with negative sampling on a random walk around a ring |
+| `LLaMA.lean` | `llama` | a decoder with RMSNorm, RoPE, SwiGLU and grouped-query attention on arithmetic progressions |
+
+`bert`, `word2vec`, `llama` and `gpt_adder` generate their data in Lean, and the first three take
+only the runtime flags. The text training commands `rnn`, `lstm`, `transformer`, `chargpt`, `gpt2`
+and `mamba` read Tiny Shakespeare with `--tiny-shakespeare` or any UTF-8 file with
+`--data-file PATH`, and `gpt2` also the TinyStories validation file with `--tinystories-valid`.
+`text_gpt2` reads its corpus from `--data-file PATH` and, given `--finetune-file PATH`, a second
+corpus that it fine-tunes on; `gpt2_saved` reads a checkpoint and no corpus. The `--help` of every
+command but `bert`, `word2vec` and `llama` lists its flags:
 
 ```bash
+python3 scripts/datasets/download_example_data.py --tiny-shakespeare
+scripts/lake.sh exe torchlean rnn --device cpu --tiny-shakespeare --steps 1
+scripts/lake.sh -Kcuda=true exe torchlean chargpt --device cuda --tiny-shakespeare --preset smoke
 scripts/lake.sh -Kcuda=true exe torchlean gpt2 --device cuda --tiny-shakespeare \
   --steps 1 --windows 1 --generate 0 --save-checkpoint /tmp/gpt2.state
-
 scripts/lake.sh -Kcuda=true exe torchlean gpt2_saved --device cuda \
   --checkpoint /tmp/gpt2.state --prompt "ROMEO:" --generate 16
+scripts/lake.sh -Kcuda=true exe torchlean text_gpt2 --device cuda \
+  --data-file data/real/text/tiny_shakespeare.txt --bpe-vocab data/real/gpt2/vocab.json \
+  --bpe-merges data/real/gpt2/merges.txt --allow-small-data --steps 1 --generate 0
 ```
 
-## What To Inspect
+The byte models keep contexts of four tokens: `rnn` and `lstm` read each byte as `b % 8`,
+`transformer` as `b % 4`, and `gpt2` and `mamba` keep all 256 byte ids. `chargpt` builds its
+alphabet from the corpus. `text_gpt2` loads GPT-2's `vocab.json` and `merges.txt` from the paths
+`--bpe-vocab` and `--bpe-merges` give, which the download script does not fetch, and projects the
+observed ids into a local vocabulary of 512 entries with `Text.VocabularyProjection`; ids outside
+it map to entry zero. Saved parameters are shape-checked before sampling, so their dimensions must
+agree with the model's vocabulary and configuration.
 
-| Artifact | Why it matters |
-| --- | --- |
-| Training log JSON | Shows loss over steps and records run metadata. |
-| State checkpoint | Tests the shape-indexed parameter boundary used by reload/sampling workflows. |
-| Generated text | Qualitative preview of the runtime path. |
-| Tokenizer files | Define the vocabulary boundary for BPE models. |
-| Lean source shapes | Show batch, sequence, vocabulary, and logits dimensions at the type level. |
+`chargpt` uses `nn.CausalTransformer.indexed`, whose batches hold `Tensor (Fin vocab)` token ids.
+`Tensor.checkIndices` checks a `Tensor Nat` from a tokenizer against the vocabulary before the
+model runs, and the embedding gathers table rows, so no one-hot vectors are allocated. The
+`transformer`, `gpt2`, `text_gpt2`, `gpt_adder` and `llama` commands use
+`nn.CausalTransformer.oneHot` with floating-point one-hot inputs. `GPT2.samplesFromCorpus`
+tokenizes the corpus once and builds each window's one-hot input and shifted target when a batch
+asks for it. The generating commands share the sampling loop of `TorchLean.NN.Text.Generation`.
 
-Sequence models also raise verification questions: causal masks, KV-cache position contracts,
-tokenizer boundaries, and batch invariance. Those contracts live in the spec and proof layers and
-in `TorchLeanExamples/BugZoo`. The commands here are runtime producers and regression examples, so
-cite theorem statements from the files that own the contracts.
+`GPT2BlockBound.lean` is a theorem file, not a command. `sqrt_sum_sq_block_sub_le` evaluates the
+Transformer block rounding bound of `TorchLean/Verify/RuntimeApprox/TransformerBlock.lean` at the
+sizes of GPT-2 small, under the nearest rounding of
+`TorchLean/Verify/RuntimeApprox/TransformerBlock/Nearest.lean` in `binary32` and `binary64`. By
+`nearest_block_eq_forward` it covers the op-table block run at `Rounded format`.
 
-Time-series forecasting with an LSTM layer lives in
-`TorchLeanExamples/Models/Supervised/LSTMRegression.lean`, because its task is supervised
-forecasting from windows.
+The text training commands, `text_gpt2` and `gpt_adder` write a `TrainLog` JSON with
+`--log PATH`. `gpt2_saved` takes no `--log` and prints its samples, and `bert`, `word2vec` and
+`llama` print their results. Generated text is a preview.
+The commands prove nothing about the models they train. Time-series forecasting with an LSTM is
+`../Supervised/LSTMRegression.lean`, a supervised task.
+
+## Documentation
+
+The module docstring of each file gives its model, data and references, and
+[`../README.md`](../README.md) lists the other model families. The causal-mask, KV-cache and
+tokenizer contracts are stated in `TorchLean/` and in
+[`TorchLeanExamples/BugZoo`](../../BugZoo/README.md).

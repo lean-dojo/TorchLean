@@ -57,7 +57,7 @@ namespace VJPMode
 def label : VJPMode → String
   | .none => "none"
   | .torchLeanTape => "torchlean-tape"
-  | .backendVJP => "backend-vjp"
+  | .backend => "backend-vjp"
 
 end VJPMode
 
@@ -65,7 +65,7 @@ namespace TensorLayout
 
 /-- Short stable spelling for a tensor-layout contract. -/
 def label : TensorLayout → String
-  | .canonicalTensor => "canonical-tensor"
+  | .canonical => "canonical-tensor"
   | .libTorchCUDAView => "libtorch-cuda-view"
 
 end TensorLayout
@@ -181,7 +181,7 @@ def planReport (p : Profile) (ops : Array (Σ ins outs, Op ins outs)) :
     Except String String := do
   let plan ← p.planOps ops
   let boundary :=
-    if plan.hasTrustedExternal then
+    if plan.isUsingTrustedExternal then
       "trusted-external capsules: " ++ String.intercalate ", " plan.trustedExternalOps.toList
     else
       "trusted-external capsules: none"

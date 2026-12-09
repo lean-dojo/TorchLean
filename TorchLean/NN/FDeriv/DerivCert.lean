@@ -19,7 +19,7 @@ of those inputs, `δ` a cotangent of its value outputs and `v` the operator's pu
 other inputs fixed (`TorchLean.Tensor.Op.Cert`).
 
 When the inputs of an operator are a mapped list `l.map g`, as for `Op.cat`, the point is the
-family of the inputs by position (`TProd.parts`), in the L2 product of their tangent spaces.
+family of the inputs by position (`List.TProd.parts`), in the L2 product of their tangent spaces.
 -/
 
 @[expose] public section

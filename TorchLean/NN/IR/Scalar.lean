@@ -91,12 +91,12 @@ abbrev Carrier : DType → Type
 
 /-- Whether `dtype` is valid and the reference runtime represents it: a binary format, the
 Booleans or an integer type of fixed width. -/
-def supported (dtype : DType) : Bool :=
-  dtype.valid && match dtype with
+def isSupported (dtype : DType) : Bool :=
+  dtype.isValid && match dtype with
     | .binary _ | .bool | .integer _ (some _) => true
     | _ => false
 
-/-- Decode one element word. A word with more bits than the element type has is refused. -/
+/-- Decode one element word. A word with more bits than the element type has is rejected. -/
 def read : (dtype : DType) → Nat → Except String (Carrier dtype)
   | .binary format, word =>
       if word < 2 ^ format.bitWidth then pure (ExecFloat.Binary.ofNatBits word)
@@ -132,52 +132,30 @@ def integerToBinary (target : FloatFormat) (rounding : Model.IEEERoundingMode) (
       underflow := status.underflow
       invalid := status.invalid })
 
-/-- The element of the integer type of `width` bits whose value is `n`, or `none` when `n` does
-not fit. Nothing is reduced modulo `2 ^ width`: at a positive width the element's value is `n`
-(`toInteger_ofInteger`). -/
+/-- The element of the integer type of `width` bits whose value is `n`, or `none` when `n` does not
+fit. Nothing is reduced modulo `2 ^ width`: the element's value is `n` (`toInteger_ofInteger`). -/
 def ofInteger (signed : Bool) (width : Nat) (n : Int) : Option (BitVec width) :=
-  if Word.fits signed width n then some (BitVec.ofInt width n) else none
+  if Word.isRepresentable signed width n then some (BitVec.ofInt width n) else none
 
 /-- `ofInteger` fails exactly where `n` does not fit. -/
 theorem ofInteger_eq_none_iff {signed : Bool} {width : Nat} {n : Int} :
-    ofInteger signed width n = none ↔ Word.fits signed width n = false := by
+    ofInteger signed width n = none ↔ Word.isRepresentable signed width n = false := by
   unfold ofInteger
   split <;> simp_all
 
-/-- The element `ofInteger` returns has the value `n`, at every positive width. -/
+/-- The element `ofInteger` returns has the value `n`, at every width. -/
 theorem toInteger_ofInteger {signed : Bool} {width : Nat} {n : Int} {value : BitVec width}
-    (hwidth : 0 < width) (h : ofInteger signed width n = some value) :
-    Word.toInteger signed value = n := by
+    (h : ofInteger signed width n = some value) : Word.toInteger signed value = n := by
   unfold ofInteger at h
   split at h
-  · rename_i hfits
-    cases h
-    cases signed
-    · simp only [Word.fits, decide_eq_true_eq, Bool.false_eq_true, ↓reduceIte] at hfits
-      simp only [Word.toInteger, Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofInt]
-      rw [Int.emod_eq_of_lt hfits.1 (by exact_mod_cast hfits.2)]
-      exact Int.toNat_of_nonneg hfits.1
-    · simp only [Word.fits, decide_eq_true_eq, ↓reduceIte] at hfits
-      simp only [Word.toInteger, ↓reduceIte, BitVec.toInt_ofInt]
-      have hpow : ((2 ^ width : Nat) : Int) = 2 * 2 ^ (width - 1) := by
-        rw [Nat.cast_pow, Nat.cast_ofNat, ← pow_succ']
-        congr 1
-        omega
-      exact Int.bmod_eq_of_le_mul_two (by omega) (by omega)
+  · cases h
+    exact Word.toInteger_ofInt_of_isRepresentable ‹_›
   · cases h
 
 /-- Every element is the element of its value, at every width. -/
 theorem ofInteger_toInteger {signed : Bool} {width : Nat} (value : BitVec width) :
     ofInteger signed width (Word.toInteger signed value) = some value := by
-  cases signed
-  · have hfits : Word.fits false width (value.toNat : Int) = true := by
-      simp only [Word.fits, Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq]
-      exact ⟨by omega, by exact_mod_cast value.isLt⟩
-    simp [ofInteger, Word.toInteger, hfits]
-  · have hfits : Word.fits true width value.toInt = true := by
-      simp only [Word.fits, ↓reduceIte, decide_eq_true_eq]
-      exact ⟨by exact_mod_cast BitVec.le_toInt value, by exact_mod_cast BitVec.toInt_lt⟩
-    simp [ofInteger, Word.toInteger, hfits]
+  simp [ofInteger, Word.isRepresentable_toInteger]
 
 /-- A binary value as an element of an integer type: its exact value rounded to an integer in the
 direction `rounding` (`Model.roundDyadicToInt`), with the inexact flag where the value is no
@@ -223,13 +201,13 @@ def cast (source target : DType) (rounding : Model.IEEERoundingMode)
       (DType.integer signed (some width)).check
       (DType.integer signed' (some width')).check
       let n := Word.toInteger signed value
-      pure (BitVec.ofInt width' n, { wrapped := !Word.fits signed' width' n })
+      pure (BitVec.ofInt width' n, { wrapped := !Word.isRepresentable signed' width' n })
   | .integer signed (some width), .bool => do
       (DType.integer signed (some width)).check
       pure (value != 0, {})
   | .binary _, .bool => pure (Model.toRat? (ExecFloat.Binary.toModel value) != some 0, {})
   | source, target =>
-      if supported source && supported target then
+      if isSupported source && isSupported target then
         if h : source = target then by
           cases h
           exact .ok (value, {})
@@ -269,12 +247,12 @@ theorem read_write (dtype : DType) (word : Nat) (value : Carrier dtype)
               · cases h
   | context | rational | real | decimal _ | posit _ | complex _ | named _ _ => cases value
 
-/-- A successful conversion of a binary value to an integer type of positive width returns the
-element whose value is the binary value's exact dyadic value rounded to an integer in the cast's
-direction (`Model.roundDyadicToInt`). -/
+/-- A successful conversion of a binary value to an integer type returns the element whose value
+is the binary value's exact dyadic value rounded to an integer in the cast's direction
+(`Model.roundDyadicToInt`). -/
 theorem toInteger_cast_binary {format : FloatFormat} {signed : Bool} {width : Nat}
     {rounding : Model.IEEERoundingMode} {value : Binary.Scalar format} {word : BitVec width}
-    {flags : ExecFloat.ConversionStatus} (hwidth : 0 < width)
+    {flags : ExecFloat.ConversionStatus}
     (h : cast (.binary format) (.integer signed (some width)) rounding value = .ok (word, flags)) :
     ∃ d, Model.toDyadic? (ExecFloat.Binary.toModel value) = some d ∧
       Word.toInteger signed word = Model.roundDyadicToInt rounding d := by
@@ -296,7 +274,7 @@ theorem toInteger_cast_binary {format : FloatFormat} {signed : Bool} {width : Na
           | some w =>
               simp only [ho, Except.ok.injEq, Prod.mk.injEq] at h
               obtain ⟨rfl, -⟩ := h
-              exact ⟨d, rfl, toInteger_ofInteger hwidth ho⟩
+              exact ⟨d, rfl, toInteger_ofInteger ho⟩
 
 /-- The binary part of reference conversion satisfies the same FloatLib specification. -/
 theorem cast_binary_value (source target : FloatFormat) (rounding : Model.IEEERoundingMode)

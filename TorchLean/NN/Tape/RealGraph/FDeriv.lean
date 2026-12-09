@@ -20,15 +20,21 @@ against the tensor dot product.
 
 This file proves the analytic statements at a fixed environment `d : Δ`. The proofs flatten every
 context into one Euclidean vector and assume that each node's JVP is the Fréchet derivative of its
-forward map at the point where the node runs (`RealGraph.FDerivCorrectAt`). They derive
+forward map at the point where the node runs (`GraphData.FDerivCorrectAt`). They derive
 `jvp = fderiv` for an executable graph `Tape.GraphData ℝ Δ Γ ss`, and from it
-`backprop = (fderiv eval)†` for a proof-carrying graph `Tape.Graph (α := ℝ) Δ Γ ss`.
+`backprop = (fderiv eval)†` (`GraphData.backpropVec_eq_fderiv`) where, in addition, each node's
+VJP is the adjoint of its JVP at that point (`GraphData.IsAdjointAt`). A proof-carrying graph
+`Tape.Graph (α := ℝ) Δ Γ ss` satisfies the second hypothesis everywhere
+(`Graph.backpropVec_eq_fderiv`). The certificates of a graph give those of the graph over its
+inputs followed by a block that its nodes do not read (`GraphData.FDerivCorrect.weakenMiddle`),
+each node's derivative composed with the projection that forgets the block
+(`CtxVec.dropMiddleCLM`).
 
 ## PyTorch correspondence / citations
 - `backpropVec` corresponds to PyTorch's VJP accumulation pass over a dynamic tape, and
-  `Tape.Graph.backpropVec_eq_fderiv` proves that this reverse pass is the adjoint of
-  the derivative of the forward map.
-  https://pytorch.org/docs/stable/autograd.html
+  `Tape.Graph.backpropVec_eq_fderiv` proves that over `ℝ`, where each node's JVP is the Fréchet
+  derivative of its forward map at the point where it runs, this reverse pass is the adjoint of the
+  derivative of the forward map. https://pytorch.org/docs/stable/autograd.html
 - PyTorch's functional API offers the same Jacobian, VJP and JVP views of a function.
   https://pytorch.org/docs/stable/autograd.html#functional-higher-level-api
 -/
@@ -40,7 +46,7 @@ open TorchLean.Shape (size)
 namespace TorchLean
 
 open TorchLean.Tensor
-open Rep (dot)
+open Tensor (dotProduct)
 
 open scoped BigOperators
 
@@ -49,77 +55,23 @@ noncomputable section
 open Vec (inner_eq_sum_mul)
 
 -- ---------------------------------------------------------------------------
--- Tensor vectorization (`Tensor ℝ s` ↔ `Vec (Shape.size s)`)
--- ---------------------------------------------------------------------------
-
-/-- Vectorize a tensor by flattening it (spec flattening order) and then using the Euclidean
-  equivalence. -/
-def Tensor.toVec {s : Shape} (t : Tensor ℝ s) : Vec (Shape.size s) :=
-  getScalarE (n := Shape.size s) (Tensor.reshape (α := ℝ) t [_] (Shape.size_vector _).symm)
-
-/-- The sole coordinate obtained by vectorizing a scalar tensor is the scalar itself. -/
-@[simp] theorem Tensor.toVec_scalar (x : ℝ) (i : Fin (Shape.size Shape.scalar)) :
-    toVec (t := (Tensor.scalar x : Tensor ℝ .scalar)) i = x := by
-  change (getScalarE (Tensor.reshape (Tensor.scalar x) [_] (Shape.size_vector _).symm)).ofLp i = x
-  rw [getScalarE_ofLp]
-  cases i with
-  | mk value hvalue =>
-      have hzero : value = 0 := Nat.eq_zero_of_le_zero (Nat.le_of_lt_succ hvalue)
-      subst value
-      rfl
-
-/-- Inverse of `toVec`: interpret a vector as a tensor of shape `s`. -/
-def Tensor.ofVec {s : Shape} (v : Vec (Shape.size s)) : Tensor ℝ s :=
-  Tensor.reshape (α := ℝ) (ofFnE (n := Shape.size s) v) s (Shape.size_vector _)
-
-/-- Vectorizing a tensor built from a vector gives the vector back. -/
-@[simp] theorem Tensor.toVec_ofVec {s : Shape} (v : Vec (Shape.size s)) :
-    toVec (t := ofVec (s := s) v) = v := by
-  have hunf :
-      Tensor.reshape (α := ℝ) (Tensor.reshape (α := ℝ) (ofFnE (n := Shape.size s) v) s
-          (Shape.size_vector _)) [_] (Shape.size_vector _).symm
-        =
-      ofFnE (n := Shape.size s) v :=
-    reshape_reshape_self (ofFnE (n := Shape.size s) v) _ _
-  have := congrArg (getScalarE (n := Shape.size s)) hunf
-  exact this.trans (getScalarE_ofFnE (n := Shape.size s) v)
-
-/-- `ofVec` undoes `toVec`, so the two maps are mutually inverse.
-
-With both round trips as `simp` lemmas, the calculus below can work in `EuclideanSpace` and state
-its conclusions about tensors. -/
-@[simp] theorem Tensor.ofVec_toVec {s : Shape} (t : Tensor ℝ s) :
-    ofVec (s := s) (toVec (t := t)) = t := by
-  have hround :
-      ofFnE (n := Shape.size s) (getScalarE (n := Shape.size s) (Tensor.reshape (α := ℝ) t
-          [_] (Shape.size_vector _).symm))
-        =
-      Tensor.reshape (α := ℝ) t [_] (Shape.size_vector _).symm := by
-    simp
-  change Tensor.reshape (α := ℝ) (ofFnE (n := Shape.size s)
-        (getScalarE (n := Shape.size s) (Tensor.reshape (α := ℝ) t [_]
-            (Shape.size_vector _).symm))) s (Shape.size_vector _) = t
-  rw [hround]
-  exact reshape_reshape_self t _ _
-
--- ---------------------------------------------------------------------------
--- Context vectorization (`TorchLean.TensorPack ℝ Γ` ↔ `Vec (ctxSize Γ)`)
+-- Context vectorization (`TorchLean.TensorPack ℝ Γ` ↔ `Vec (contextSize Γ)`)
 -- ---------------------------------------------------------------------------
 
 /-- Total number of scalar coordinates in a heterogeneous context shape list. -/
-def ctxSize : List Shape → Nat
+def Tape.contextSize : List Shape → Nat
   | [] => 0
-  | s :: ss => Shape.size s + ctxSize ss
+  | s :: ss => Shape.size s + Tape.contextSize ss
 
 /-- A vectorized context containing every entry of a `TorchLean.TensorPack ℝ Γ`. -/
-abbrev CtxVec (Γ : List Shape) := Vec (ctxSize Γ)
+abbrev CtxVec (Γ : List Shape) := Vec (Tape.contextSize Γ)
 
 /--
 Flatten a typed context `TorchLean.TensorPack ℝ Γ` into one Euclidean vector, entry by entry in
 context order.
 
 PyTorch keeps saved tensors in a dynamically typed array. Here the shapes live in `Γ`, so the split
-points follow from `ctxSize` by definition and flattening is a typed isomorphism.
+points follow from `contextSize` by definition and flattening is a typed isomorphism.
 -/
 def TensorPack.toVec : {Γ : List Shape} → TensorPack ℝ Γ → CtxVec Γ
   | [], .nil => 0
@@ -131,8 +83,8 @@ def TensorPack.ofVec : {Γ : List Shape} → CtxVec Γ → TensorPack ℝ Γ
   | [], _ => .nil
   | s :: ss, v =>
       let head : Vec (Shape.size s) :=
-        WithLp.toLp 2 fun i => v (Fin.castAdd (ctxSize ss) i)
-      let tail : Vec (ctxSize ss) :=
+        WithLp.toLp 2 fun i => v (Fin.castAdd (Tape.contextSize ss) i)
+      let tail : Vec (Tape.contextSize ss) :=
         WithLp.toLp 2 fun i => v (Fin.natAdd (Shape.size s) i)
       .cons (Tensor.ofVec (s := s) head) (ofVec (Γ := ss) tail)
 
@@ -159,7 +111,7 @@ theorem Vec.append_ofLp_natAdd {m n : Nat} (a : Vec m) (b : Vec n) (i : Fin n) :
       | cons x xs =>
           have hhead :
               WithLp.toLp 2 (fun i =>
-                (toVec (Γ := s :: ss) (.cons x xs)) (Fin.castAdd (ctxSize ss) i)) =
+                (toVec (Γ := s :: ss) (.cons x xs)) (Fin.castAdd (Tape.contextSize ss) i)) =
                 Tensor.toVec x := by
             ext i
             exact (PiLp.toLp_apply _ _ _ i).trans (Vec.append_ofLp_castAdd _ _ i)
@@ -174,7 +126,7 @@ theorem Vec.append_ofLp_natAdd {m n : Nat} (a : Vec m) (b : Vec n) (i : Fin n) :
           rw [hhead, Tensor.ofVec_toVec, htail, ih]
 
 /-- Flattening an unflattened vector gives it back, so a context and one flat vector carry the same
-data. The whole graph can therefore be differentiated as a single map `Vec (ctxSize Γ) → Vec n`,
+data. The whole graph can therefore be differentiated as a single map `Vec (contextSize Γ) → Vec n`,
 with the result read back per parameter. -/
 @[simp] theorem TensorPack.toVec_ofVec {Γ : List Shape} (v : CtxVec Γ) :
     toVec (Γ := Γ) (ofVec (Γ := Γ) v) = v := by
@@ -184,8 +136,8 @@ with the result read back per parameter. -/
       exact i.elim0
   | cons s ss ih =>
       let head : Vec (Shape.size s) :=
-        WithLp.toLp 2 fun i => v (Fin.castAdd (ctxSize ss) i)
-      let tail : Vec (ctxSize ss) :=
+        WithLp.toLp 2 fun i => v (Fin.castAdd (Tape.contextSize ss) i)
+      let tail : Vec (Tape.contextSize ss) :=
         WithLp.toLp 2 fun i => v (Fin.natAdd (Shape.size s) i)
       rw [show ofVec (Γ := s :: ss) v =
         .cons (Tensor.ofVec head) (ofVec tail) by rfl]
@@ -208,129 +160,10 @@ Coordinates of `toVec` on a tensor `.dim n s`, in the product order of `finProdF
 No positivity hypothesis on `Shape.size s` is needed: the coordinate
 `p.2 : Fin (Shape.size s)` already witnesses it.
 -/
-theorem Tensor.toVec_dim_apply {n : Nat} {s : Shape}
+theorem Tensor.toVec_stackLeading_apply {n : Nat} {s : Shape}
     (f : Fin n → Tensor ℝ s) (p : Fin n × Fin (Shape.size s)) :
-    toVec (t := Tensor.dim f) (finProdFinEquiv p) = toVec (t := f p.1) p.2 := by
-  calc
-    toVec (t := Tensor.dim f) (finProdFinEquiv p) =
-        Tensor.getScalar (Tensor.reshape (Tensor.dim f) [_] (Shape.size_vector _).symm)
-            (finProdFinEquiv p) :=
-      getScalarE_ofLp _ _
-    _ = Tensor.getScalar (Tensor.reshape (f p.1) [_] (Shape.size_vector _).symm) p.2 := by
-      have hidx :
-          p.1.val * Shape.size s + p.2.val < n * Shape.size s := by
-        simpa [finProdFinEquiv, Nat.mul_comm, Nat.add_comm] using
-          (finProdFinEquiv p).isLt
-      have hflat :
-          finProdFinEquiv p =
-            (⟨p.1.val * Shape.size s + p.2.val, hidx⟩ :
-              Fin (n * Shape.size s)) := by
-        apply Fin.ext
-        simp [finProdFinEquiv, Nat.mul_comm, Nat.add_comm]
-      exact (congrArg (Tensor.getScalar
-          (Tensor.reshape (Tensor.dim f) [_] (Shape.size_vector _).symm)) hflat).trans
-        (Tensor.getScalar_reshape_dim
-          (values := f) (outer := p.1) (inner := p.2) hidx)
-    _ = toVec (t := f p.1) p.2 := (getScalarE_ofLp _ _).symm
-
-/-- `toVec` turns dot products on `.dim n s` into sums of Euclidean inner products over
-slices. -/
-theorem Tensor.inner_toVec_dim {n : Nat} {s : Shape} (a b : Fin n → Tensor ℝ s) :
-    inner ℝ (toVec (t := Tensor.dim a)) (toVec (t := Tensor.dim b))
-      =
-    ∑ i : Fin n, inner ℝ (toVec (t := a i)) (toVec (t := b i)) := by
-  classical
-  -- Reindex the flat coordinate sum by `finProdFinEquiv`, then split it into outer and inner sums.
-  calc
-    inner ℝ (toVec (t := Tensor.dim a)) (toVec (t := Tensor.dim b))
-        =
-      ∑ i : Fin (n * Shape.size s),
-        toVec (t := Tensor.dim a) i * toVec (t := Tensor.dim b) i := by
-          rw [inner_eq_sum_mul]
-          rfl
-    _ =
-      ∑ p : Fin n × Fin (Shape.size s),
-        toVec (t := Tensor.dim a) (finProdFinEquiv p) *
-          toVec (t := Tensor.dim b) (finProdFinEquiv p) := by
-        exact
-          (Equiv.sum_comp (e := finProdFinEquiv)
-            (g := fun i : Fin (n * Shape.size s) =>
-              toVec (t := Tensor.dim a) i * toVec (t := Tensor.dim b) i)).symm
-    _ =
-      ∑ p : Fin n × Fin (Shape.size s),
-        toVec (t := a p.1) p.2 * toVec (t := b p.1) p.2 := by
-        refine Finset.sum_congr rfl ?_
-        intro p _
-        simp [toVec_dim_apply]
-    _ =
-      ∑ i : Fin n, ∑ j : Fin (Shape.size s),
-        toVec (t := a i) j * toVec (t := b i) j := by
-        simp [Fintype.sum_prod_type]
-    _ =
-      ∑ i : Fin n, inner ℝ (toVec (t := a i)) (toVec (t := b i)) := by
-        refine Finset.sum_congr rfl ?_
-        intro i _
-        simpa using
-          (inner_eq_sum_mul (x := toVec (t := a i)) (y := toVec (t := b i))).symm
-
-/--
-The pairing `dot` of two real tensors is the Euclidean inner product of their vectorizations.
-This carries the tape adjointness laws, stated with `dot`, to the `inner` statements here.
--/
-theorem Tensor.dot_eq_inner_toVec {s : Shape} (a b : Tensor ℝ s) :
-    Rep.dot a b = inner ℝ (toVec (t := a)) (toVec (t := b)) := by
-  classical
-  induction s with
-  | scalar =>
-      rw [← Tensor.scalar_item a, ← Tensor.scalar_item b]
-      let vx : Vec 1 := toVec (t := Tensor.scalar a.item)
-      let vy : Vec 1 := toVec (t := Tensor.scalar b.item)
-      have hinner : inner ℝ vx vy = ∑ i : Fin 1, vx i * vy i :=
-        inner_eq_sum_mul (x := vx) (y := vy)
-      have hvx0 : vx.ofLp 0 = a.item := by
-        change ((PiLp.continuousLinearEquiv 2 ℝ (fun _ : Fin 1 => ℝ)).symm
-          (fun _ : Fin 1 => a.item)).ofLp 0 = a.item
-        rfl
-      have hvy0 : vy.ofLp 0 = b.item := by
-        change ((PiLp.continuousLinearEquiv 2 ℝ (fun _ : Fin 1 => ℝ)).symm
-          (fun _ : Fin 1 => b.item)).ofLp 0 = b.item
-        rfl
-      calc
-        Rep.dot (Tensor.scalar a.item) (Tensor.scalar b.item) = a.item * b.item := by
-          simp only [dot_scalar, Tensor.item_scalar]
-        _ = vx.ofLp 0 * vy.ofLp 0 := by simp [hvx0, hvy0]
-        _ = inner ℝ vx vy := by
-          simpa using hinner.symm
-  | dim n s ih =>
-      rw [← Tensor.dim_unstack a, ← Tensor.dim_unstack b]
-      have hdot :
-          Rep.dot (Tensor.dim (Tensor.unstack a)) (Tensor.dim (Tensor.unstack b)) =
-            ∑ i : Fin n, Rep.dot (Tensor.unstack a i) (Tensor.unstack b i) := by
-        rw [dot_eq_sum_unstack]
-        simp only [Tensor.unstack_dim]
-      have hinter :
-          inner ℝ
-              (toVec (t := Tensor.dim (Tensor.unstack a)))
-              (toVec (t := Tensor.dim (Tensor.unstack b))) =
-            ∑ i : Fin n,
-              inner ℝ
-                (toVec (t := Tensor.unstack a i))
-                (toVec (t := Tensor.unstack b i)) :=
-        inner_toVec_dim (a := Tensor.unstack a) (b := Tensor.unstack b)
-      calc
-        Rep.dot (Tensor.dim (Tensor.unstack a)) (Tensor.dim (Tensor.unstack b)) =
-            ∑ i : Fin n,
-              inner ℝ
-                (toVec (t := Tensor.unstack a i))
-                (toVec (t := Tensor.unstack b i)) := by
-          refine hdot.trans ?_
-          refine Finset.sum_congr rfl ?_
-          intro i _
-          simpa using
-            (ih (a := Tensor.unstack a i) (b := Tensor.unstack b i))
-        _ = inner ℝ
-            (toVec (t := Tensor.dim (Tensor.unstack a)))
-            (toVec (t := Tensor.dim (Tensor.unstack b))) := hinter.symm
+    toVec (t := Tensor.stackLeading f) (finProdFinEquiv p) = toVec (t := f p.1) p.2 :=
+  getFlat_stack_product f p.1 p.2
 
 /-- The empty context flattens to the zero vector of the zero-dimensional space. -/
 @[simp] theorem TensorPack.toVec_nil :
@@ -393,7 +226,7 @@ theorem Vec.inner_append {m n : Nat} (a c : Vec m) (b d : Vec n) :
 The context pairing `TensorPack.dotList` at `ℝ` is the Euclidean inner product of the
 `toVec` vectorizations.
 -/
-theorem TensorPack.realDotList_eq_inner_toVec {Γ : List Shape}
+theorem TensorPack.dotList_eq_inner_toVec {Γ : List Shape}
     (x y : TensorPack ℝ Γ) :
     TensorPack.dotList (ss := Γ) x y =
       inner ℝ (toVec (Γ := Γ) x) (toVec (Γ := Γ) y) := by
@@ -418,13 +251,13 @@ theorem TensorPack.realDotList_eq_inner_toVec {Γ : List Shape}
                     + inner ℝ (toVec (Γ := ss) xt) (toVec (Γ := ss) yt) := by
                 rw [toVec_cons, toVec_cons]
                 exact
-                  Vec.inner_append (m := Shape.size s) (n := ctxSize ss)
+                  Vec.inner_append (m := Shape.size s) (n := Tape.contextSize ss)
                     (a := Tensor.toVec (t := xh)) (c := Tensor.toVec (t := yh))
                     (b := toVec (Γ := ss) xt) (d := toVec (Γ := ss) yt)
               calc
                 TensorPack.dotList (ss := s :: ss) (Pack.cons xh xt)
                     (Pack.cons yh yt)
-                    = Rep.dot xh yh + TensorPack.dotList (ss := ss) xt yt := by
+                    = Tensor.dotProduct xh yh + TensorPack.dotList (ss := ss) xt yt := by
                         simp [TensorPack.dotList]
                 _ = inner ℝ (Tensor.toVec (t := xh)) (Tensor.toVec (t := yh))
                       + inner ℝ (toVec (Γ := ss) xt) (toVec (Γ := ss) yt) := by
@@ -439,7 +272,7 @@ theorem TensorPack.realDotList_eq_inner_toVec {Γ : List Shape}
 
 /-- Cast a vectorized context along an equality of shape lists (reindexing coordinates). -/
 def CtxVec.cast {Γ₁ Γ₂ : List Shape} (h : Γ₁ = Γ₂) : CtxVec Γ₁ → CtxVec Γ₂ :=
-  LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg ctxSize h))
+  LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Tape.contextSize h))
 
 /-- Casting a vectorized context along `rfl` is the identity. -/
 @[simp] theorem CtxVec.cast_rfl {Γ : List Shape} (v : CtxVec Γ) :
@@ -460,22 +293,23 @@ Bookkeeping for splitting and concatenating vectorized contexts. Each fact follo
 structure of `Γ`, and naming it spares the calculus proofs below from redoing shape arithmetic.
 -/
 
-/-- `ctxSize` respects list append (sizes add). -/
-theorem ctxSize_append (Γ ss : List Shape) : ctxSize (Γ ++ ss) = ctxSize Γ + ctxSize ss := by
+/-- `contextSize` respects list append (sizes add). -/
+theorem Tape.contextSize_append (Γ ss : List Shape) :
+    Tape.contextSize (Γ ++ ss) = Tape.contextSize Γ + Tape.contextSize ss := by
   induction Γ with
-  | nil => simp [ctxSize]
-  | cons s Γ ih => simp [ctxSize, ih, Nat.add_assoc]
+  | nil => simp [Tape.contextSize]
+  | cons s Γ ih => simp [Tape.contextSize, ih, Nat.add_assoc]
 
-/-- Specialized `ctxSize_append` for snoc (`Γ ++ [τ]`). -/
-theorem ctxSize_snoc (ss : List Shape) (τ : Shape) :
-    ctxSize (ss ++ [τ]) = ctxSize ss + Shape.size τ := by
-  -- `ctxSize [τ] = Shape.size τ`.
-  simp [ctxSize, ctxSize_append]
+/-- Specialized `contextSize_append` for snoc (`Γ ++ [τ]`). -/
+theorem Tape.contextSize_snoc (ss : List Shape) (τ : Shape) :
+    Tape.contextSize (ss ++ [τ]) = Tape.contextSize ss + Shape.size τ := by
+  -- `contextSize [τ] = Shape.size τ`.
+  simp [Tape.contextSize, Tape.contextSize_append]
 
 /-- Append one tensor-vector block to a vectorized context. -/
 def CtxVec.snoc {Γ : List Shape} {τ : Shape} (ctx : CtxVec Γ) (t : Vec (Shape.size τ)) :
     CtxVec (Γ ++ [τ]) :=
-  LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (ctxSize_snoc Γ τ).symm)
+  LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (Tape.contextSize_snoc Γ τ).symm)
     ((EuclideanSpace.finAddEquivProd (𝕜 := ℝ)).symm (ctx, t))
 
 /-- Prefixing a context vector commutes with appending its final tensor block. -/
@@ -491,13 +325,13 @@ theorem Vec.append_snoc {s : Shape} {Γ : List Shape} {τ : Shape}
 def CtxVec.unsnoc {Γ : List Shape} {τ : Shape} (ctx : CtxVec (Γ ++ [τ])) :
     CtxVec Γ × Vec (Shape.size τ) :=
   EuclideanSpace.finAddEquivProd (𝕜 := ℝ)
-    (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (ctxSize_snoc Γ τ)) ctx)
+    (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (Tape.contextSize_snoc Γ τ)) ctx)
 
 /-- `unsnoc (snoc ctx t) = (ctx, t)`. -/
 theorem CtxVec.unsnoc_snoc {Γ : List Shape} {τ : Shape} (ctx : CtxVec Γ)
     (t : Vec (Shape.size τ)) :
     unsnoc (Γ := Γ) (τ := τ) (snoc (Γ := Γ) (τ := τ) ctx t) = (ctx, t) := by
-  rw [unsnoc, snoc, ← finCongr_symm (ctxSize_snoc Γ τ),
+  rw [unsnoc, snoc, ← finCongr_symm (Tape.contextSize_snoc Γ τ),
     ← LinearIsometryEquiv.piLpCongrLeft_symm, LinearIsometryEquiv.apply_symm_apply,
     ContinuousLinearEquiv.apply_symm_apply]
 
@@ -543,13 +377,14 @@ theorem jvpVec_vjpVec_adjoint {Δ : Type} {Γ : List Shape} {τ : Shape}
   let δ := ofVec (s := τ) δV
   have hdot := node.jvp_vjp_adjoint ctx dctx d δ
   -- Convert `dot`/`dotList` to inner products.
-  have hleft : Rep.dot (node.jvp ctx dctx d) δ = inner ℝ (node.jvpVec d ctxV dctxV) δV := by
+  have hleft :
+      Tensor.dotProduct (node.jvp ctx dctx d) δ = inner ℝ (node.jvpVec d ctxV dctxV) δV := by
     simp [NodeData.jvpVec, ctx, dctx, δ, dot_eq_inner_toVec]
   have hright :
       TensorPack.dotList (ss := Γ) dctx (node.vjp ctx d δ) =
         inner ℝ dctxV (node.vjpVec d ctxV δV) := by
     simpa [NodeData.vjpVec, ctx, dctx, δ] using
-      (TensorPack.realDotList_eq_inner_toVec (Γ := Γ) (x := dctx) (y := node.vjp ctx d δ))
+      (TensorPack.dotList_eq_inner_toVec (Γ := Γ) (x := dctx) (y := node.vjp ctx d δ))
   simpa [hleft, hright] using hdot
 
 end LawfulNode
@@ -646,8 +481,8 @@ theorem TensorPack.toVec_add {Γ : List Shape} (u v : TensorPack ℝ Γ) :
   intro w
   have hw : w = toVec (ofVec (Γ := Γ) w) :=
     (toVec_ofVec (Γ := Γ) w).symm
-  rw [hw, ← realDotList_eq_inner_toVec, inner_add_right, ← realDotList_eq_inner_toVec,
-    ← realDotList_eq_inner_toVec]
+  rw [hw, ← dotList_eq_inner_toVec, inner_add_right, ← dotList_eq_inner_toVec,
+    ← dotList_eq_inner_toVec]
   exact dotList_add_right _ u v
 
 /-- `toVec` maps `TorchLean.Pack.snoc` to `CtxVec.snoc`. -/
@@ -660,7 +495,8 @@ theorem TensorPack.toVec_snoc {Γ : List Shape} {τ : Shape} (xs : TensorPack �
     cases xs
     change toVec (Pack.cons y Pack.nil) = _
     rw [toVec_cons, toVec_nil]
-    have h : ctxSize [] + τ.size = τ.size + ctxSize [] := by simp [ctxSize]
+    have h : Tape.contextSize [] + τ.size = τ.size + Tape.contextSize [] := by
+        simp [Tape.contextSize]
     change _ = LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr h) _
     apply PiLp.ext
     intro i
@@ -669,10 +505,11 @@ theorem TensorPack.toVec_snoc {Γ : List Shape} {τ : Shape} (xs : TensorPack �
       rw [Vec.append_ofLp_castAdd, LinearIsometryEquiv.piLpCongrLeft_apply,
         Equiv.piCongrLeft'_apply, finCongr_symm_apply]
       have hidx :
-          Fin.cast h.symm (Fin.castAdd (ctxSize []) i) = Fin.natAdd (ctxSize []) i := by
+          Fin.cast h.symm (Fin.castAdd (Tape.contextSize []) i) =
+              Fin.natAdd (Tape.contextSize []) i := by
         apply Fin.ext
-        simpa only [ctxSize, Fin.val_natAdd, Nat.zero_add, Fin.val_castAdd] using
-          Fin.val_cast h.symm (Fin.castAdd (ctxSize []) i)
+        simpa only [Tape.contextSize, Fin.val_natAdd, Nat.zero_add, Fin.val_castAdd] using
+          Fin.val_cast h.symm (Fin.castAdd (Tape.contextSize []) i)
       rw [hidx, Vec.append_ofLp_natAdd]
     | right i => exact i.elim0
   | cons s Γ ih =>
@@ -750,7 +587,7 @@ theorem backpropVec_flattenCtx {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d
       = TensorPack.toVec (backpropCtx (Γ := Γ) (ss := ss) g x d seed) := by
   induction g with
   | nil =>
-    simp [backpropVec, backpropCtx, TensorPack.toVec_cast]
+    simp [backpropVec, backpropCtx_nil, TensorPack.toVec_cast]
   | snoc g node ih =>
     rename_i ss τ
     simp only [backpropVec]
@@ -758,26 +595,33 @@ theorem backpropVec_flattenCtx {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d
       NodeData.vjpVec_flattenCtx, ← TensorPack.toVec_add]
     exact ih _
 
+/-- Vectorized tape soundness at one run: where every node satisfies its adjoint law at the
+context that reaches it from `TensorPack.ofVec xV`, `⟪jvp, seed⟫ = ⟪dx, backprop seed⟫` at `xV`.
+It is `GraphData.jvpCtx_backpropCtx_adjoint` read through `TensorPack.toVec`, a bijection carrying
+`dotList` to the Euclidean inner product. -/
+theorem jvpVec_backpropVec_adjoint {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
+    (xV : CtxVec Γ) (hg : g.IsAdjointAt (TensorPack.ofVec xV) d) :
+    ∀ dxV seedV, inner ℝ (g.jvpVec d xV dxV) seedV = inner ℝ dxV (g.backpropVec d xV seedV) := by
+  intro dxV seedV
+  obtain ⟨dx, rfl⟩ : ∃ dx, TensorPack.toVec dx = dxV := ⟨_, TensorPack.toVec_ofVec dxV⟩
+  obtain ⟨seed, rfl⟩ : ∃ seed, TensorPack.toVec seed = seedV := ⟨_, TensorPack.toVec_ofVec seedV⟩
+  rw [← TensorPack.toVec_ofVec xV, GraphData.jvpVec_flattenCtx, GraphData.backpropVec_flattenCtx,
+    ← TensorPack.dotList_eq_inner_toVec, ← TensorPack.dotList_eq_inner_toVec]
+  exact g.jvpCtx_backpropCtx_adjoint _ d hg dx seed
+
 end GraphData
 
 namespace Graph
 
 variable {Δ : Type} {Γ : List Shape}
 
-/-- Vectorized tape soundness at the environment `d`: `⟪jvp, seed⟫ = ⟪dx, backprop seed⟫`. It is
-`jvpCtx_backpropCtx_adjoint` read through `TensorPack.toVec`, a bijection carrying `dotList` to the
-Euclidean inner product. -/
+/-- Vectorized tape soundness at the environment `d`: `⟪jvp, seed⟫ = ⟪dx, backprop seed⟫`, the
+case of `GraphData.jvpVec_backpropVec_adjoint` where the local laws hold everywhere. -/
 theorem jvpVec_backpropVec_adjoint {ss : List Shape} (g : Graph (α := ℝ) Δ Γ ss) (d : Δ) :
     ∀ xV dxV seedV,
       inner ℝ (g.toData.jvpVec d xV dxV) seedV =
-        inner ℝ dxV (g.toData.backpropVec d xV seedV) := by
-  intro xV dxV seedV
-  obtain ⟨x, rfl⟩ : ∃ x, TensorPack.toVec x = xV := ⟨_, TensorPack.toVec_ofVec xV⟩
-  obtain ⟨dx, rfl⟩ : ∃ dx, TensorPack.toVec dx = dxV := ⟨_, TensorPack.toVec_ofVec dxV⟩
-  obtain ⟨seed, rfl⟩ : ∃ seed, TensorPack.toVec seed = seedV := ⟨_, TensorPack.toVec_ofVec seedV⟩
-  rw [GraphData.jvpVec_flattenCtx, GraphData.backpropVec_flattenCtx,
-    ← TensorPack.realDotList_eq_inner_toVec, ← TensorPack.realDotList_eq_inner_toVec]
-  exact jvpCtx_backpropCtx_adjoint g x dx d seed
+        inner ℝ dxV (g.toData.backpropVec d xV seedV) :=
+  fun xV => g.toData.jvpVec_backpropVec_adjoint d xV (g.isAdjoint.at _ d)
 
 end Graph
 
@@ -792,7 +636,7 @@ Per-node analytic correctness assumption at the environment `d`: the node's JVP 
 derivative of its forward map at every point. With it, the dot-product soundness theorem becomes
 an `fderiv` statement.
 -/
-structure Tape.RealNode.FDerivCorrect {Δ : Type} {Γ : List Shape} {τ : Shape}
+structure Tape.NodeData.FDerivCorrect {Δ : Type} {Γ : List Shape} {τ : Shape}
     (node : NodeData ℝ Δ Γ τ) (d : Δ) where
   /-- The derivative packaged as a continuous linear map. -/
   deriv : CtxVec Γ → (CtxVec Γ →L[ℝ] Vec (Shape.size τ))
@@ -801,11 +645,11 @@ structure Tape.RealNode.FDerivCorrect {Δ : Type} {Γ : List Shape} {τ : Shape}
   /-- The node's JVP function agrees with the packaged derivative. -/
   jvp_eq : ∀ xV dxV, node.jvpVec (Γ := Γ) (τ := τ) d xV dxV = (deriv xV) dxV
 
-/-- A `RealNode.FDerivCorrect` for every node of the graph, at the environment `d`. -/
-def Tape.RealGraph.FDerivCorrect {Δ : Type} {Γ : List Shape} :
+/-- A `NodeData.FDerivCorrect` for every node of the graph, at the environment `d`. -/
+def Tape.GraphData.FDerivCorrect {Δ : Type} {Γ : List Shape} :
     ∀ {ss : List Shape}, GraphData ℝ Δ Γ ss → Δ → Type
   | _, .nil => fun _ => PUnit
-  | _, .snoc g node => fun d => FDerivCorrect g d × RealNode.FDerivCorrect node d
+  | _, .snoc g node => fun d => Tape.GraphData.FDerivCorrect g d × NodeData.FDerivCorrect node d
 
 -- ---------------------------------------------------------------------------
 -- Pointwise analytic correctness: allow per-node assumptions (ReLU kinks, log domain, …)
@@ -815,7 +659,7 @@ def Tape.RealGraph.FDerivCorrect {Δ : Type} {Γ : List Shape} :
 Per-node analytic correctness at one basepoint `xV`, for nodes that are differentiable only under
 side conditions there (`inv`, `sqrt`, `log`, piecewise ops).
 -/
-structure Tape.RealNode.FDerivCorrectAt {Δ : Type} {Γ : List Shape} {τ : Shape}
+structure Tape.NodeData.FDerivCorrectAt {Δ : Type} {Γ : List Shape} {τ : Shape}
     (node : NodeData ℝ Δ Γ τ) (d : Δ) (xV : CtxVec Γ) where
   /-- The Fréchet derivative at `xV`, as a continuous linear map on the flattened context. -/
   deriv : CtxVec Γ →L[ℝ] Vec (Shape.size τ)
@@ -827,49 +671,124 @@ structure Tape.RealNode.FDerivCorrectAt {Δ : Type} {Γ : List Shape} {τ : Shap
 
 /--
 Specialize a global `FDerivCorrect` proof to the basepoint `xV`, for assembling
-`RealGraph.FDerivCorrectAt` proofs from everywhere-differentiable nodes.
+`GraphData.FDerivCorrectAt` proofs from everywhere-differentiable nodes.
 -/
-def Tape.RealNode.FDerivCorrect.at {Δ : Type} {Γ : List Shape} {τ : Shape}
+def Tape.NodeData.FDerivCorrect.at {Δ : Type} {Γ : List Shape} {τ : Shape}
     {node : NodeData ℝ Δ Γ τ} {d : Δ}
-    (hn : FDerivCorrect node d) (xV : CtxVec Γ) : FDerivCorrectAt node d xV :=
+    (hn : Tape.NodeData.FDerivCorrect node d) (xV : CtxVec Γ) :
+    Tape.NodeData.FDerivCorrectAt node d xV :=
   ⟨hn.deriv xV, hn.hasFDerivAt xV, fun dxV => hn.jvp_eq xV dxV⟩
 
 /--
-A `Tape.RealNode.FDerivCorrectAt` for every node of the graph, at the intermediate value that
+A `Tape.NodeData.FDerivCorrectAt` for every node of the graph, at the intermediate value that
 reaches it from `xV`. The recursion computes each node's basepoint with `Tape.GraphData.evalVec`.
 -/
-def Tape.RealGraph.FDerivCorrectAt {Δ : Type} {Γ : List Shape} :
+def Tape.GraphData.FDerivCorrectAt {Δ : Type} {Γ : List Shape} :
     ∀ {ss : List Shape}, GraphData ℝ Δ Γ ss → Δ → CtxVec Γ → Type
   | _, .nil => fun _ _ => PUnit
   | _, .snoc g node => fun d xV =>
-      FDerivCorrectAt g d xV ×
-        RealNode.FDerivCorrectAt node d (GraphData.evalVec (Γ := Γ) g d xV)
+      Tape.GraphData.FDerivCorrectAt g d xV ×
+        NodeData.FDerivCorrectAt node d (GraphData.evalVec (Γ := Γ) g d xV)
 
 /--
 Specialize an everywhere-correct graph proof to a pointwise graph proof, the graph-level analogue
-of `RealNode.FDerivCorrect.at`.
+of `NodeData.FDerivCorrect.at`.
 
 Each node certificate is read at the intermediate value that `Tape.GraphData.evalVec` produces
 there. A globally smooth block can then feed a pointwise block such as LayerNorm, and a global
 proof `hg` enters the pointwise `fderiv` theorems below as `hg.at xV`.
 -/
-def Tape.RealGraph.FDerivCorrect.at {Δ : Type} {Γ : List Shape} {ss : List Shape}
+def Tape.GraphData.FDerivCorrect.at {Δ : Type} {Γ : List Shape} {ss : List Shape}
     {g : GraphData ℝ Δ Γ ss} {d : Δ}
-    (hg : FDerivCorrect (Γ := Γ) g d) (xV : CtxVec Γ) :
-    FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV := by
+    (hg : Tape.GraphData.FDerivCorrect (Γ := Γ) g d) (xV : CtxVec Γ) :
+    Tape.GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV := by
   induction g with
   | nil =>
       exact PUnit.unit
   | @snoc ss τ g node ih =>
       rcases hg with ⟨hgPrefix, hn⟩
       exact ⟨ih hgPrefix,
-        RealNode.FDerivCorrect.at hn (GraphData.evalVec (Γ := Γ) (ss := ss) g d xV)⟩
+        NodeData.FDerivCorrect.at hn (GraphData.evalVec (Γ := Γ) (ss := ss) g d xV)⟩
+
+/-- On flattened contexts, `TensorPack.dropMiddle` is adjoint to `TensorPack.insertMiddle`. -/
+theorem TensorPack.inner_toVec_dropMiddle {Γ extra ss : List Shape}
+    (v : CtxVec ((Γ ++ extra) ++ ss)) (w : CtxVec (Γ ++ ss)) :
+    inner ℝ (toVec (dropMiddle (ofVec v))) w =
+      inner ℝ v (toVec (insertMiddle extra (ofVec w))) := by
+  have h := dotList_insertMiddle (ofVec v) (ofVec w)
+  rw [dotList_eq_inner_toVec, dotList_eq_inner_toVec, toVec_ofVec, toVec_ofVec] at h
+  exact h.symm
+
+/-- `TensorPack.dropMiddle` on flattened contexts: the continuous linear projection that forgets
+the block `extra`. -/
+def CtxVec.dropMiddleCLM (Γ extra ss : List Shape) :
+    CtxVec ((Γ ++ extra) ++ ss) →L[ℝ] CtxVec (Γ ++ ss) :=
+  LinearMap.toContinuousLinearMap
+    { toFun := fun v => TensorPack.toVec (TensorPack.dropMiddle (TensorPack.ofVec v))
+      map_add' := fun u v => ext_inner_right ℝ fun w => by
+        simp only [TensorPack.inner_toVec_dropMiddle, inner_add_left]
+      map_smul' := fun r v => ext_inner_right ℝ fun w => by
+        simp only [TensorPack.inner_toVec_dropMiddle, real_inner_smul_left, RingHom.id_apply] }
+
+/-- The projection `CtxVec.dropMiddleCLM` is `TensorPack.dropMiddle` read through the
+flattening. -/
+theorem CtxVec.dropMiddleCLM_apply {Γ extra ss : List Shape} (v : CtxVec ((Γ ++ extra) ++ ss)) :
+    CtxVec.dropMiddleCLM Γ extra ss v =
+      TensorPack.toVec (TensorPack.dropMiddle (TensorPack.ofVec v)) :=
+  rfl
+
+/-- The forward map of a node in a context with the block `extra` is the node's forward map after
+the projection that forgets the block. -/
+theorem Tape.NodeData.forwardVec_weakenMiddle {Δ : Type} {Γ ss : List Shape} (extra : List Shape)
+    {τ : Shape} (node : NodeData ℝ Δ (Γ ++ ss) τ) (d : Δ) :
+    (node.weakenMiddle extra).forwardVec d =
+      node.forwardVec d ∘ CtxVec.dropMiddleCLM Γ extra ss := by
+  funext xV
+  simp only [NodeData.forwardVec, NodeData.weakenMiddle, Function.comp_apply,
+    CtxVec.dropMiddleCLM_apply, TensorPack.ofVec_toVec]
+
+/-- The JVP of a node in a context with the block `extra` is the node's JVP at the projected point
+and tangent. -/
+theorem Tape.NodeData.jvpVec_weakenMiddle {Δ : Type} {Γ ss : List Shape} (extra : List Shape)
+    {τ : Shape} (node : NodeData ℝ Δ (Γ ++ ss) τ) (d : Δ) (xV dxV : CtxVec ((Γ ++ extra) ++ ss)) :
+    (node.weakenMiddle extra).jvpVec d xV dxV =
+      node.jvpVec d (CtxVec.dropMiddleCLM Γ extra ss xV) (CtxVec.dropMiddleCLM Γ extra ss dxV) := by
+  simp only [NodeData.jvpVec, NodeData.weakenMiddle, CtxVec.dropMiddleCLM_apply,
+    TensorPack.ofVec_toVec]
+
+/-- A node's derivative certificate gives one for the node in a context with the block `extra`
+(`NodeData.weakenMiddle`): its derivative at `xV` is the node's at the projection of `xV`, after
+the projection `CtxVec.dropMiddleCLM`. -/
+def Tape.NodeData.FDerivCorrect.weakenMiddle {Δ : Type} {Γ ss : List Shape} (extra : List Shape)
+    {τ : Shape} {node : NodeData ℝ Δ (Γ ++ ss) τ} {d : Δ} (hn : node.FDerivCorrect d) :
+    (node.weakenMiddle extra).FDerivCorrect d where
+  deriv xV := (hn.deriv (CtxVec.dropMiddleCLM Γ extra ss xV)).comp (CtxVec.dropMiddleCLM Γ extra ss)
+  hasFDerivAt xV := by
+    rw [NodeData.forwardVec_weakenMiddle]
+    exact (hn.hasFDerivAt _).comp xV (CtxVec.dropMiddleCLM Γ extra ss).hasFDerivAt
+  jvp_eq xV dxV := by
+    rw [NodeData.jvpVec_weakenMiddle]
+    exact hn.jvp_eq _ _
+
+/-- A graph's derivative certificates give those of the graph over its inputs followed by the
+block `extra` (`GraphData.weakenMiddle`), node by node (`NodeData.FDerivCorrect.weakenMiddle`). -/
+def Tape.GraphData.FDerivCorrect.weakenMiddle {Δ : Type} {Γ : List Shape} (extra : List Shape)
+    {ss : List Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ}
+    (hg : Tape.GraphData.FDerivCorrect (Γ := Γ) g d) :
+    Tape.GraphData.FDerivCorrect (Γ := Γ ++ extra) (g.weakenMiddle extra) d := by
+  induction g with
+  | nil =>
+      exact PUnit.unit
+  | snoc g node ih =>
+      rcases hg with ⟨hgPrefix, hn⟩
+      exact ⟨ih hgPrefix, hn.weakenMiddle extra⟩
 
 /-- Continuous linear map version of `CtxVec.snoc` (concatenation + cast). -/
-def snocCLM {Γ : List Shape} {τ : Shape} :
+def CtxVec.snocCLM {Γ : List Shape} {τ : Shape} :
     (CtxVec Γ × Vec (Shape.size τ)) →L[ℝ] CtxVec (Γ ++ [τ]) :=
   (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ
-      (finCongr (ctxSize_snoc Γ τ).symm)).toContinuousLinearEquiv.toContinuousLinearMap.comp
+      (finCongr
+          (Tape.contextSize_snoc Γ τ).symm)).toContinuousLinearEquiv.toContinuousLinearMap.comp
     (EuclideanSpace.finAddEquivProd (𝕜 := ℝ)).symm.toContinuousLinearMap
 
 namespace Tape
@@ -883,7 +802,7 @@ variable {Δ : Type} {Γ : List Shape}
 -- ---------------------------------------------------------------------------
 
 /--
-Main induction: under `RealGraph.FDerivCorrectAt`, `evalVec` has a derivative at `xV` that agrees
+Main induction: under `GraphData.FDerivCorrectAt`, `evalVec` has a derivative at `xV` that agrees
 with `jvpVec`.
 
 The `jvp = fderiv` theorem rests on it, and stating it pointwise means that graphs with non-smooth
@@ -892,7 +811,7 @@ or partial primitives need differentiability only at the values met during execu
 theorem hasFDerivAt_evalVec_and_jvp
     {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) :
     ∀ xV : CtxVec Γ,
-      RealGraph.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV →
+      GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV →
         ∃ D : CtxVec Γ →L[ℝ] CtxVec (Γ ++ ss),
           HasFDerivAt (evalVec (Γ := Γ) (ss := ss) g d) D xV
             ∧
@@ -901,7 +820,8 @@ theorem hasFDerivAt_evalVec_and_jvp
   induction g with
   | nil =>
       intro xV _hg
-      let h : ctxSize Γ = ctxSize (Γ ++ []) := congrArg ctxSize (List.append_nil Γ).symm
+      let h : Tape.contextSize Γ = Tape.contextSize (Γ ++ []) :=
+          congrArg Tape.contextSize (List.append_nil Γ).symm
       let D : CtxVec Γ →L[ℝ] CtxVec (Γ ++ []) :=
         (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ
           (finCongr h)).toContinuousLinearEquiv.toContinuousLinearMap
@@ -929,24 +849,25 @@ theorem hasFDerivAt_evalVec_and_jvp
             (Dg.prod (Dn.comp Dg)) xV :=
         hDg.prodMk (hy.comp xV hDg)
       let assoc := List.append_assoc Γ ss [τ]
-      let hAssoc : ctxSize ((Γ ++ ss) ++ [τ]) = ctxSize (Γ ++ (ss ++ [τ])) := congrArg ctxSize assoc
+      let hAssoc : Tape.contextSize ((Γ ++ ss) ++ [τ]) = Tape.contextSize (Γ ++ (ss ++ [τ])) :=
+          congrArg Tape.contextSize assoc
       let Dcast : CtxVec ((Γ ++ ss) ++ [τ]) →L[ℝ] CtxVec (Γ ++ (ss ++ [τ])) :=
         (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ
           (finCongr hAssoc)).toContinuousLinearEquiv.toContinuousLinearMap
       let D : CtxVec Γ →L[ℝ] CtxVec (Γ ++ (ss ++ [τ])) :=
-        (Dcast.comp (snocCLM (Γ := Γ ++ ss) (τ := τ))).comp (Dg.prod (Dn.comp Dg))
+        (Dcast.comp (CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ))).comp (Dg.prod (Dn.comp Dg))
       refine ⟨D, ?_, ?_⟩
       · have hsnoc :
             HasFDerivAt
               (fun p : CtxVec (Γ ++ ss) × Vec (Shape.size τ) =>
                 CtxVec.snoc (Γ := Γ ++ ss) (τ := τ) p.1 p.2)
-              (snocCLM (Γ := Γ ++ ss) (τ := τ))
+              (CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ))
               (ctxV, node.forwardVec (Γ := Γ ++ ss) (τ := τ) d ctxV) := by
           change HasFDerivAt
-            (snocCLM (Γ := Γ ++ ss) (τ := τ))
-            (snocCLM (Γ := Γ ++ ss) (τ := τ))
+            (CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ))
+            (CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ))
             (ctxV, node.forwardVec (Γ := Γ ++ ss) (τ := τ) d ctxV)
-          exact (snocCLM (Γ := Γ ++ ss) (τ := τ)).hasFDerivAt
+          exact (CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ)).hasFDerivAt
         have hcomp1 := Dcast.hasFDerivAt.comp xV (hsnoc.comp xV hpair)
         change HasFDerivAt
           (Dcast ∘
@@ -956,7 +877,8 @@ theorem hasFDerivAt_evalVec_and_jvp
               (evalVec (Γ := Γ) (ss := ss) g d xV,
                 node.forwardVec (Γ := Γ ++ ss) (τ := τ) d (evalVec (Γ := Γ) (ss := ss) g d xV)))
           D xV
-        rw [show D = Dcast.comp ((snocCLM (Γ := Γ ++ ss) (τ := τ)).comp (Dg.prod (Dn.comp Dg))) from
+        rw [show D = Dcast.comp
+            ((CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ)).comp (Dg.prod (Dn.comp Dg))) from
           ContinuousLinearMap.comp_assoc _ _ _]
         exact hcomp1
       · intro dxV
@@ -973,16 +895,15 @@ theorem hasFDerivAt_evalVec_and_jvp
 Pointwise corollaries of `hasFDerivAt_evalVec_and_jvp`. The identity `jvpVec = fderiv` is immediate,
 and the chain rule composes `evalVec` with any map that is differentiable at the point. For a
 proof-carrying graph, `backpropVec = (fderiv evalVec)†` comes from the inner-product
-characterization of the adjoint and the vectorized soundness law
-`Graph.jvpVec_backpropVec_adjoint`.
+characterization of the adjoint and the vectorized soundness law `Graph.jvpVec_backpropVec_adjoint`.
 -/
 
-/-- Under `RealGraph.FDerivCorrectAt`, the graph JVP at `xV` equals the Fréchet derivative of
+/-- Under `GraphData.FDerivCorrectAt`, the graph JVP at `xV` equals the Fréchet derivative of
 `evalVec` at `xV`. -/
 theorem jvpVec_eq_fderiv
     {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) :
     ∀ xV dxV,
-      RealGraph.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV →
+      GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV →
         jvpVec (Γ := Γ) (ss := ss) g d xV dxV
           =
         (fderiv ℝ (evalVec (Γ := Γ) (ss := ss) g d) xV) dxV := by
@@ -997,12 +918,55 @@ at `f x`, then `evalVec g d ∘ f` has derivative `(fderiv ℝ (evalVec g d) (f 
 theorem hasFDerivAt_evalVec_comp {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E]
     {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) {f : E → CtxVec Γ}
     {Df : E →L[ℝ] CtxVec Γ} (x : E)
-    (hg : RealGraph.FDerivCorrectAt (Γ := Γ) (ss := ss) g d (f x)) (hf : HasFDerivAt f Df x) :
+    (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d (f x)) (hf : HasFDerivAt f Df x) :
     HasFDerivAt (evalVec (Γ := Γ) (ss := ss) g d ∘ f)
       ((fderiv ℝ (evalVec (Γ := Γ) (ss := ss) g d) (f x)).comp Df) x := by
   obtain ⟨D, hD, -⟩ := hasFDerivAt_evalVec_and_jvp (Γ := Γ) (ss := ss) g d (f x) hg
   rw [hD.fderiv]
   exact hD.comp x hf
+
+/-- Main analytic theorem: where every node has its derivative (`GraphData.FDerivCorrectAt`) and
+satisfies its adjoint law (`GraphData.IsAdjointAt`) at the value that reaches it from `xV`,
+`backpropVec` at `xV` is the adjoint of the derivative of `evalVec` at `xV`. Both hypotheses are
+about the points where the graph runs only. -/
+theorem backpropVec_eq_fderiv {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
+    (xV : CtxVec Γ) (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
+    (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d) (seedV : CtxVec (Γ ++ ss)) :
+    g.backpropVec d xV seedV = (fderiv ℝ (g.evalVec d) xV).adjoint seedV := by
+  obtain ⟨D, hD, hJ⟩ := hasFDerivAt_evalVec_and_jvp g d xV hg
+  rw [hD.fderiv]
+  -- Both sides have the same inner product against every tangent `dxV`: the adjoint by
+  -- definition, `backpropVec` by tape soundness once `jvpVec` is identified with `D`.
+  refine ext_inner_left ℝ fun dxV => ?_
+  rw [ContinuousLinearMap.adjoint_inner_right, ← hJ dxV]
+  exact (jvpVec_backpropVec_adjoint g d xV hadj dxV seedV).symm
+
+/-- A map `f` that reads the evaluated graph through a continuous linear map `P` (the output block
+of a model, say) has derivative `P ∘ fderiv evalVec` at `xV` under the graph's certificate there. -/
+theorem hasFDerivAt_output {F : Type*} [NormedAddCommGroup F] [NormedSpace ℝ F]
+    {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
+    (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
+    (P : CtxVec (Γ ++ ss) →L[ℝ] F) {f : CtxVec Γ → F} (hf : ∀ yV, f yV = P (g.evalVec d yV)) :
+    HasFDerivAt f (P.comp (fderiv ℝ (g.evalVec d) xV)) xV := by
+  obtain ⟨D, hD, -⟩ := hasFDerivAt_evalVec_and_jvp g d xV hg
+  rw [show f = fun yV => P (g.evalVec d yV) from funext hf, hD.fderiv]
+  exact P.hasFDerivAt.comp xV hD
+
+/-- The VJP of a map `f` that reads the evaluated graph through `P`: seeded with `P† δ`,
+`backpropVec` at `xV` is `(fderiv f xV)† δ`, under the hypotheses of `backpropVec_eq_fderiv`.
+Every model theorem of the form "backprop seeded on the output block is the VJP of the model" is
+this with `P` the projection on the output block, whose adjoint injects the seed into that block
+(`backpropVec_single_eq_fderiv` in `TorchLean.NN.Tape.RealNode.Context`). -/
+theorem backpropVec_output_eq_fderiv {F : Type*} [NormedAddCommGroup F] [InnerProductSpace ℝ F]
+    [CompleteSpace F] {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
+    (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
+    (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d)
+    (P : CtxVec (Γ ++ ss) →L[ℝ] F) {f : CtxVec Γ → F} (hf : ∀ yV, f yV = P (g.evalVec d yV))
+    (δ : F) :
+    g.backpropVec d xV (P.adjoint δ) = (fderiv ℝ f xV).adjoint δ := by
+  rw [(hasFDerivAt_output g d xV hg P hf).fderiv, ContinuousLinearMap.adjoint_comp,
+    ContinuousLinearMap.comp_apply]
+  exact backpropVec_eq_fderiv g d xV hg hadj _
 
 end GraphData
 
@@ -1010,23 +974,17 @@ namespace Graph
 
 variable {Δ : Type} {Γ : List Shape}
 
-/-- Main analytic theorem: under `RealGraph.FDerivCorrectAt`, `backpropVec` at `xV` is the adjoint
-of the derivative of `evalVec` at `xV`. -/
+/-- Under `GraphData.FDerivCorrectAt`, `backpropVec` of a `Tape.Graph` at `xV` is the adjoint of
+the derivative of `evalVec` at `xV`: the case of `GraphData.backpropVec_eq_fderiv` where the local
+adjoint laws hold everywhere. -/
 theorem backpropVec_eq_fderiv
     {ss : List Shape} (g : Graph (α := ℝ) Δ Γ ss) (d : Δ) :
     ∀ (xV : CtxVec Γ) (seedV : CtxVec (Γ ++ ss)),
-      RealGraph.FDerivCorrectAt (Γ := Γ) (ss := ss) g.toData d xV →
+      GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g.toData d xV →
         g.toData.backpropVec d xV seedV
           =
-        (fderiv ℝ (g.toData.evalVec d) xV).adjoint seedV := by
-  intro xV seedV hg
-  obtain ⟨D, hD, hJ⟩ := GraphData.hasFDerivAt_evalVec_and_jvp g.toData d xV hg
-  rw [hD.fderiv]
-  -- Both sides have the same inner product against every tangent `dxV`: the adjoint by
-  -- definition, `backpropVec` by tape soundness once `jvpVec` is identified with `D`.
-  refine ext_inner_left ℝ fun dxV => ?_
-  rw [ContinuousLinearMap.adjoint_inner_right, ← hJ dxV]
-  exact (Graph.jvpVec_backpropVec_adjoint (Γ := Γ) (ss := ss) g d xV dxV seedV).symm
+        (fderiv ℝ (g.toData.evalVec d) xV).adjoint seedV :=
+  fun xV seedV hg => g.toData.backpropVec_eq_fderiv d xV hg (g.isAdjoint.at _ d) seedV
 
 end Graph
 

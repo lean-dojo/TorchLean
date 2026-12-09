@@ -43,8 +43,8 @@ the next. A single entry is converted to a `Sequential` model with
 
 Example:
 ```lean
--- As close to `torch.nn.Sequential(...)` as a shape-indexed model can get: the entries are
--- builders, they run in order, and the shapes have to line up or the model does not compile.
+-- The counterpart of `torch.nn.Sequential(...)`: the entries are builders, they run in order,
+-- and adjacent shapes must agree or the model does not elaborate.
 def model : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
@@ -53,7 +53,7 @@ def model : nn.Builder (nn.Sequential [2] [1]) :=
   ]
 ```
 -/
-scoped syntax (name := nnSequentialBangLit) "nn.Sequential!" "[" term,+ "]" : term
+scoped syntax (name := nnSequentialBangStx) "nn.Sequential!" "[" term,+ "]" : term
 
 /--
 `nn.compose![a, b, c]` composes already-built layers and sequential models without a monad.
@@ -63,13 +63,13 @@ every entry must match the input shape of the next. A single entry is returned u
 
 Example:
 ```lean
--- The same list spelling for models that are already built, with no monad in the way.
+-- The same list syntax for models that are already built, without a builder monad.
 def stack (first : nn.Sequential [4] [8]) (second : nn.Sequential [8] [2]) :
     nn.Sequential [4] [2] :=
   nn.compose![first, second]
 ```
 -/
-scoped syntax (name := nnComposeBangLit) "nn.compose!" "[" term,+ "]" : term
+scoped syntax (name := nnComposeBangStx) "nn.compose!" "[" term,+ "]" : term
 
 meta section
 
@@ -156,14 +156,14 @@ private partial def expandCompose (entries : List Term) (index : Nat)
 namespace nn
 
 /-- Elaborator for `nn.Sequential![...]`, which reports a shape mismatch by entry position. -/
-@[term_elab TorchLean.nnSequentialBangLit]
+@[term_elab TorchLean.nnSequentialBangStx]
 def elabSequentialLiteral : TermElab := fun stx expectedType? => do
   let `(nn.Sequential![$entries:term,*]) := stx | throwUnsupportedSyntax
   expandSequential entries.getElems.toList 1 fun expanded =>
     withMacroExpansion stx expanded <| elabTerm expanded expectedType?
 
 /-- Elaborator for `nn.compose![...]`, which reports a shape mismatch by entry position. -/
-@[term_elab TorchLean.nnComposeBangLit]
+@[term_elab TorchLean.nnComposeBangStx]
 def elabComposeLiteral : TermElab := fun stx expectedType? => do
   let `(nn.compose![$entries:term,*]) := stx | throwUnsupportedSyntax
   expandCompose entries.getElems.toList 1 fun expanded =>

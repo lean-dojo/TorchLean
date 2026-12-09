@@ -4,130 +4,161 @@ title: Bug Zoo
 
 # Bug Zoo
 
-A loss can round to zero while the true loss is positive. An attention mask can leak a small
-weight onto a future token. We put these failures in Lean so we can pin down the calculation
-and try a formula or representation that avoids it.
+Many failures in ML software don't crash. The program returns a tensor, a loss or a token sequence,
+and it computes something other than the intended function. The Bug Zoo collects small case studies
+of such failures. Each one states the intended behavior as a Lean specification, shows how an
+implementation departs from it, proves a property of the specification, and names the runtime
+assumptions that remain outside the proof.
+
+The material comes in two kinds. The files in
+[`TorchLeanExamples/BugZoo`](https://github.com/lean-dojo/TorchLean/tree/main/TorchLeanExamples/BugZoo)
+are case studies of documented failure classes (attention masks, key/value caches, positions,
+tokenizers, normalization, losses, autograd domains and broadcasting), drawn from published bug
+studies and framework reports. The floating-point files transcribe specific formulas from existing
+libraries and give, for each, an input on which the kernel checks that the formula fails in an IEEE
+format.
+
+Formalizing operators and comparing frameworks against TorchLean's reference semantics, we have
+found bugs across major libraries such as NVIDIA's, PyTorch, AWS, tinygrad, JAX and Python itself.
+The guide's
+[BugZoo Catalog]({{ '/blueprint/Software-Bugs-and-Case-Studies/BugZoo-Catalog/' | relative_url }})
+goes through each entry of this page in more detail.
 
 ## Attention and Autoregressive Decoding
 
-Let's start with causal attention, where we want the mask to exclude future keys exactly. Replacing
-$-\infty$ with a large finite negative number only approximates that behavior, and it can fail when
-logits leave the expected range.
+A causal mask should give every future key exactly zero attention weight. Implementations get this
+wrong in two common ways. A flipped mask polarity allows the future keys instead of blocking them.
+A finite sentinel $c$ in place of $-\infty$ gives each blocked key the weight $e^{c}/Z$ over the
+reals, which is positive, so the weight is zero only after floating-point underflow, and it is far
+from zero when the allowed logits are themselves close to $c$.
 [`AttentionMask.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/BugZoo/AttentionMask.lean)
 uses hard-mask semantics and proves that every strict-future attention weight is zero.
 
-Incremental decoding has a different problem: a key/value cache must contain the same keys and
-values that full-sequence attention would have seen, in the same positions.
+Incremental decoding has a different invariant: a key/value cache must hold the same keys and
+values that full-sequence attention would see, at the same positions.
 [`KVCache.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/BugZoo/KVCache.lean)
-checks the append operation, while
+proves that an append places the new key and value last and leaves every earlier entry unchanged,
+and
 [`RoPEPosition.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/BugZoo/RoPEPosition.lean)
-records the position assigned to the new token, so we can check the cache update and the token
-position separately from the generation loop.
+proves that appending a token puts the supplied position, by default the next one, in the last
+slot. The cache update and the position schedule are stated separately from the generation loop.
 
-## Data, Batches, and Normalization State
+## Data, Batches, and Normalization
 
-Before a token reaches our model, we need to check how it was encoded: a checkpoint may expect one
-vocabulary or special-token convention while the data loader supplies another.
+A checkpoint may expect one vocabulary or special-token convention while the data loader supplies
+another.
 [`Tokenizer.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/BugZoo/Tokenizer.lean)
-requires imported token ids to inhabit `Fin vocabularySize` (which makes the vocabulary bound part
-of the object passed to the network). Tokenizer identity and special-token meanings still need
-their own agreement checks.
+types imported token ids as `Fin vocabularySize`, so the vocabulary bound is part of the object
+passed to the network. Tokenizer identity and the meaning of special tokens still need their own
+agreement checks.
 
-Batching should normally change throughput, not the prediction for an individual sample.
+Batching should change throughput, not the prediction for an individual sample.
 [`Tensor.unstack_mapLeading`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Tensor/Operations.lean)
 states that selecting a row from a batched reference run agrees with evaluating that row alone.
-That theorem concerns independent row-wise evaluation, and connecting a batching kernel to that
-reference remains a separate obligation.
+The theorem concerns independent row-wise evaluation. Relating a batching kernel to that reference
+is a separate obligation.
 
-Normalization has its own hidden state. Batch normalization uses learned affine parameters and
-running statistics at inference time, and layer normalization has a degenerate one-feature case
-that is easy to mishandle. Our normalization examples spell out the axes, epsilon placement,
-running state, and zero-gradient corner cases. These exact normalization identities hold over the
-reals (floating kernels can have nonzero residuals). Our BatchNorm theorem chooses one scale and
-bias from fixed inference statistics and proves the same affine map works for every input.
+Normalization layers carry state and have degenerate cases. Batch normalization uses learned affine
+parameters and running statistics at inference time, and the placement of $\varepsilon$ matters:
+with $x = 1$, zero mean and variance, unit scale and $\varepsilon = 4$, the formula
+$(x - \mu)/(\sqrt{\sigma^2} + \varepsilon)$ gives $1/4$ where the intended
+$(x - \mu)/\sqrt{\sigma^2 + \varepsilon}$ gives $1/2$, and `BatchNorm.lean` proves the two differ.
+With fixed inference statistics, the same file proves that batch normalization is one affine map
+$x \mapsto x \cdot \mathrm{scale} + \mathrm{bias}$ for every input. Layer normalization over a
+one-feature axis has mean $x$ and variance zero, so its output is the bias and its scale and input
+gradients are zero. These identities hold over the reals, and floating-point kernels can leave
+nonzero residuals.
 
-## Losses, Floating Point, and Compilation
+## Losses and Floating-Point Formulas
 
-Familiar formulas can also fail when we evaluate them numerically. Masking a quotient after
-division doesn't repair a division by zero, and a direct implementation of a logit loss can
-overflow even when its stable form is finite. `AutogradDomain.lean` and `StableLoss.lean` expose
-the denominator policy and stable formula before reverse mode is considered. Adding epsilon shifts
-a denominator, but it doesn't make every input safe (a denominator of `-epsilon` still becomes
-zero).
+Some failures come from the domain of a formula. Masking a quotient after the division doesn't
+remove a division by zero from the backward graph, and a direct implementation of a logit loss can
+overflow where its stable form is finite. `AutogradDomain.lean` and `StableLoss.lean` make the
+denominator policy and the stable formula explicit before reverse mode is considered. Adding
+$\varepsilon$ shifts a denominator but doesn't make every input safe: a denominator of
+$-\varepsilon$ still becomes zero.
 
-Real-number proofs do not automatically describe a binary32 run.
-FloatLib's native import/export, finite-input addition/subtraction, and square-root theorems
-relate the two directly. External compiler and native-kernel conformance remain separate
-obligations.
-
-Some formulas fail from rounding alone.
+Other formulas fail from rounding alone.
 [`RoundingBugs.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/DeepDives/Floats/RoundingBugs.lean)
-takes standard formulas such as softmax cross-entropy at the logits `[9, -9, -9]` in binary32, the
-cosine loss, and the probability clamp at `1 - epsilon`. For each one, the kernel checks an input
-on which it fails, and a theorem covers the stable formula TorchLean computes.
-[`LibraryBugs.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/DeepDives/Floats/LibraryBugs.lean),
+takes standard formulas, such as max-shifted softmax cross-entropy, the cosine loss and the
+probability clamp at $1 - \varepsilon$. At the logits $[9, -9, -9]$ with target $0$, the
+max-shifted formula rounds $1 + 2e^{-18}$ to one in binary32, so the loss and the target gradient
+come out zero. For each formula, the kernel checks an input on which it fails, and a theorem covers
+the stable formula TorchLean computes.
+[`LibraryBugs.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/DeepDives/Floats/LibraryBugs.lean)
+and its two continuations,
 [`SurvivalComplement.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/DeepDives/Floats/ProbBugs/SurvivalComplement.lean)
-and [`FocalPower.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/DeepDives/Floats/LossBugs/FocalPower.lean)
-do the same for formulas from PyTorch, JAX, Hugging Face Transformers,
-TRL, Stable-Baselines3, diffusers, PyTorch Geometric, TensorFlow Probability, torchvision and
-xLSTM, each beside a formula with the same real value that doesn't fail there. These files check
-the formulas as written in Lean, but they don't establish that an installed library executes
-exactly these operations.
+and
+[`FocalPower.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/DeepDives/Floats/LossBugs/FocalPower.lean),
+do the same for formulas from PyTorch, JAX, Hugging Face Transformers, TRL, Stable-Baselines3,
+diffusers, PyTorch Geometric, TensorFlow Probability, torchvision and xLSTM. Each failing formula
+sits beside a formula with the same real value that doesn't fail there. These files check the
+formulas as written in Lean. They don't establish that an installed library executes exactly these
+operations.
 
-Last comes the geometry case, which starts from tensors exported by a detector. Lean recomputes
-camera projection and positive depth, then checks that the reported two-dimensional box (expanded
-by its stated tolerance) encloses every projected corner. That's a check of the exported geometry,
-not of the detector's ability to identify the right object.
+Real-number proofs don't automatically describe a binary32 run. FloatLib's theorems for native
+import and export, finite-input addition and subtraction, and square root relate the two directly
+(see [Two Theorems in Detail](#two-theorems-in-detail)). Conformance of external compilers and
+native kernels remains a separate obligation.
 
-## Run the Examples
+## Camera Geometry
 
-We can check all the Lean examples by building the collection:
+The geometry case starts from tensors exported by a 3D detector. Lean recomputes the camera
+projection and the projected depth, then checks that the reported two-dimensional box, expanded by
+its stated tolerance, encloses every projected corner. That is a check of the exported geometry,
+not of the detector's ability to identify the right object. The
+[3D vision example]({{ '/examples/3d-vision/' | relative_url }}) describes the certificate.
+
+## Building the Examples
+
+Building the collection checks every Lean example:
 
 ```bash
 scripts/lake.sh build TorchLeanExamples
 ```
 
-For the geometry case, run its registered certificate checker:
+The geometry case also has a registered certificate checker:
 
 ```bash
 scripts/lake.sh exe verify -- camera-box3d-cert
 ```
 
-You inspect the other entries through their checked Lean definitions and theorems. A separate
-command, `scripts/lake.sh exe verify -- all`, runs the bundled checks opted in through
-`includeInAll` and leaves out external, interactive, and longer workflows (`verify -- list` shows
+The other entries are read through their checked Lean definitions and theorems. A separate
+command, `scripts/lake.sh exe verify -- all`, runs the five bundled checks opted in through
+`includeInAll` and leaves out external, interactive and longer workflows (`verify -- list` shows
 the complete registry).
 
-Here are the source files and the contracts they expose.
+## Catalog
 
-| Source file | Bug family | Contract exposed |
+| Source file | Failure class | Formal statement |
 | --- | --- | --- |
-| `AttentionMask.lean` | Causal masks, mask polarity, finite sentinels standing in for $-\infty$ | Future positions receive exactly zero attention weight under hard-mask semantics. |
-| `KVCache.lean` | Shifted or malformed key/value caches in autoregressive decoding | The appended key/value vector is exactly the final cache entry. |
-| `RoPEPosition.lean` | Off-by-one or mismatched rotary/absolute positions | Appending a token assigns the next sequence position. |
-| `Tokenizer.lean` | Vocabulary-size and special-token mismatches | Imported token ids inhabit `Fin vocabularySize`. |
-| `BatchNorm.lean` | BatchNorm formula/state mistakes | Epsilon placement and eval-time running statistics are explicit objects. |
-| `LayerNormAxis.lean` | One-feature LayerNorm corner cases | Over the reals, one-feature LayerNorm outputs the bias, and its backward rule returns zero scale and input gradients. |
-| `ConstantSlice.lean` | Cancellation in normalization kernels on constant slices | Over the reals, `Tensor.batchNorm` of the constant tensor `x` with running mean `x` and running variance zero returns the bias, and a scalar identity gives a zero scale-gradient term. |
-| `IgnoredLabel.lean` | All-ignored cross-entropy reductions | Ignored labels and the empty-reduction policy are named. |
-| `AutogradDomain.lean` | Masking after undefined division | The reference expression shifts the denominator by epsilon before masking. |
-| `StableLoss.lean` | Numerically unstable losses and domain-sensitive ops | Logit losses use the stable log-softmax path. |
-| `Broadcasting.lean` | Missing axes and silent broadcasts | Dimension changes are explicit terms with shape evidence. |
+| `AttentionMask.lean` | Causal masks, mask polarity, finite sentinels standing in for $-\infty$ | Future positions receive exactly zero attention weight under hard-mask semantics (`exp_causalScore`, `Softmax.innermost_causalMask_eq_zero`). |
+| `KVCache.lean` | Shifted or malformed key/value caches in autoregressive decoding | The appended key and value are the last cache entries, and earlier entries are unchanged (`append_last_key`, `append_last_value`, `append_past`). |
+| `RoPEPosition.lean` | Off-by-one or mismatched rotary/absolute positions | Appending a token puts its position, by default the next one, in the last slot (`append_last`). |
+| `Tokenizer.lean` | Vocabulary-size and special-token mismatches | Imported token ids inhabit `Fin vocabularySize` (`Tokenizer.token_lt_vocabulary`). |
+| `BatchNorm.lean` | BatchNorm formula and state mistakes | Epsilon outside the square root differs from the intended formula (`outsideSqrt_ne_insideSqrt`), and inference-time BatchNorm is one affine map (`RunningStats.batchNorm_affine`). |
+| `LayerNormAxis.lean` | One-feature LayerNorm corner cases | Over the reals, one-feature LayerNorm outputs the bias, and its backward rule returns zero scale and input gradients (`affine_eq_bias`, `scaleGrad_eq_zero`, `inputGrad_eq_zero`). |
+| `ConstantSlice.lean` | Cancellation in normalization kernels on constant slices | Over the reals, `Tensor.batchNorm` of the constant tensor `x` with running mean `x` and running variance zero returns the bias, and a scalar identity gives a zero scale-gradient term (`normalize_const`, `scaleGrad_eq_zero`). |
+| `IgnoredLabel.lean` | All-ignored cross-entropy reductions | Ignored labels contribute zero (`contribution_false`), and the empty-reduction policy is a named definition, `mean`. |
+| `AutogradDomain.lean` | Masking after undefined division | The reference expression shifts the denominator by epsilon before masking (`maskAfterSafeDiv_eq`). |
+| `StableLoss.lean` | Numerically unstable losses and domain-sensitive operations | Logit losses use the stable log-softmax path, and the probability clamp computes $\log(1 - \varepsilon)$ as `log1p (-ε)` (`crossEntropy_probabilities`). |
+| `Broadcasting.lean` | Missing axes and silent broadcasts | Dimension changes are explicit terms with shape evidence (`unstack_broadcast_row`). |
 
-## Two Checked Statements
+## Two Theorems in Detail
 
-Let's look more closely at two of the statements. For hard-masked attention, we prove that every
-strict-future key receives exactly zero weight:
+For hard-masked attention, every key past the mask's diagonal, `i + diagonal < j`, receives
+exactly zero weight. With `diagonal = 0` that is every strict-future key, the usual causal mask:
 
 ```text
-theorem TorchLean.Softmax.hardMasked_causalMask_eq_zero
-    {n : Nat} (scores : TorchLean.Tensor ℝ [n, n])
-    (i j : Fin n) (hij : i.val < j.val) :
-    TorchLean.Tensor.get2 (TorchLean.Softmax.hardMasked scores (TorchLean.Attention.causalMask n)) i j = 0
+theorem TorchLean.Softmax.innermost_causalMask_eq_zero
+    {nQ nK diagonal : Nat} (scores : TorchLean.Tensor ℝ [nQ, nK])
+    (i : Fin nQ) (j : Fin nK) (hij : i.val + diagonal < j.val) :
+    TorchLean.Tensor.get2 (TorchLean.Softmax.innermost scores
+      (some (TorchLean.Attention.causalMask nQ nK diagonal))) i j = 0
 ```
 
-Lean defines core `Float32` operations through `Float32.Model`. FloatLib supplies the scalar
-connection, and we can use its theorem to prove addition agreement for finite operands:
+Lean defines the core `Float32` operations through `Float32.Model`. FloatLib relates them to its
+binary32 semantics, and its theorem gives addition agreement for finite operands:
 
 ```lean
 import FloatLib.Floats.Formats.IEEE754
@@ -140,7 +171,8 @@ example (a b : Float32) (ha : a.isFinite = true) (hb : b.isFinite = true) :
 ```
 
 Signed zeros and subnormals count as finite inputs, and no premise requires the result to be
-finite, so overflow is included. A NaN or infinite input lies outside this addition theorem. Square
-root has its own export theorem, which covers every configured input and canonicalizes NaNs at the
-native boundary because Lean stores one NaN representation. These logical equalities don't certify
-compiled CPU instructions, CUDA kernels, or a library's reduction order.
+finite, so overflow is covered. A NaN or infinite input lies outside this theorem. Square root has
+its own export theorem, which covers every configured input and canonicalizes NaNs at the native
+boundary because Lean stores one NaN representation. These equalities are about Lean's model of
+`Float32`. They don't certify compiled CPU instructions, CUDA kernels or a library's reduction
+order.

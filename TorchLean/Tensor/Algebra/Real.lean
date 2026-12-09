@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Reduce.Real
+public import TorchLean.Tensor.Reduce.Sum
 public import TorchLean.Tensor.Contract
 
 /-!
@@ -25,30 +25,30 @@ namespace TorchLean.Tensor
 open scoped BigOperators
 
 /-- Linearity of matrix-vector multiplication in the vector argument (addition). -/
-theorem contract_matVec_add {m n : Nat} (W : Tensor ℝ [m, n]) (x y : Tensor ℝ [n]) :
-    Tensor.contract W (x + y) _ _ [m] .matVec = Tensor.contract W x _ _ [m] .matVec +
-        Tensor.contract W y _ _ [m] .matVec := by
+theorem contract_matvec_add {m n : Nat} (W : Tensor ℝ [m, n]) (x y : Tensor ℝ [n]) :
+    Tensor.contract W (x + y) _ _ [m] .matvec = Tensor.contract W x _ _ [m] .matvec +
+        Tensor.contract W y _ _ [m] .matvec := by
   apply Tensor.ext_vector
   intro i
-  simp only [getScalar_contract_matVec_eq_sum, getScalar_add, mul_add,
+  simp only [getScalar_contract_matvec_eq_sum, getScalar_add, mul_add,
     Finset.sum_add_distrib]
 
 /-- Linearity of matrix-vector multiplication in the vector argument (scaling). -/
-theorem contract_matVec_scale {m n : Nat} (W : Tensor ℝ [m, n]) (x : Tensor ℝ [n]) (c : ℝ) :
-    Tensor.contract W (Tensor.scale x c) _ _ [m] .matVec = Tensor.scale
-        (Tensor.contract W x _ _ [m] .matVec) c := by
+theorem contract_matvec_scale {m n : Nat} (W : Tensor ℝ [m, n]) (x : Tensor ℝ [n]) (c : ℝ) :
+    Tensor.contract W (Tensor.scale x c) _ _ [m] .matvec = Tensor.scale
+        (Tensor.contract W x _ _ [m] .matvec) c := by
   apply Tensor.ext_vector
   intro i
-  simp only [getScalar_contract_matVec_eq_sum, getScalar_scale,
+  simp only [getScalar_contract_matvec_eq_sum, getScalar_scale,
     Finset.sum_mul, mul_assoc]
 
 /-- Full linearity of matrix-vector multiplication in the vector argument. -/
-theorem contract_matVec_combination {m n : Nat} (W : Tensor ℝ [m, n]) (x y : Tensor ℝ [n])
+theorem contract_matvec_combination {m n : Nat} (W : Tensor ℝ [m, n]) (x y : Tensor ℝ [n])
     (a b : ℝ) :
-    Tensor.contract W (Tensor.scale x a + Tensor.scale y b) _ _ [m] .matVec =
-      Tensor.scale (Tensor.contract W x _ _ [m] .matVec) a + (Tensor.scale
-          (Tensor.contract W y _ _ [m] .matVec) b) := by
-  rw [contract_matVec_add, contract_matVec_scale, contract_matVec_scale]
+    Tensor.contract W (Tensor.scale x a + Tensor.scale y b) _ _ [m] .matvec =
+      Tensor.scale (Tensor.contract W x _ _ [m] .matvec) a + (Tensor.scale
+          (Tensor.contract W y _ _ [m] .matvec) b) := by
+  rw [contract_matvec_add, contract_matvec_scale, contract_matvec_scale]
 
 /-- Over any scalar type with an addition, adding scalar tensors in a left fold agrees with
 folding their scalar values. -/

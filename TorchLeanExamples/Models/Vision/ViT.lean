@@ -33,7 +33,9 @@ The command is a small runtime check. Larger image-token runs belong to runtime 
 
 open TorchLean.nn.ViT.Pooling
 
-namespace TorchLean.Examples.ViT
+namespace TorchLeanExamples.Models.Vision.ViT
+open TorchLean
+open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and parser errors. -/
 def exeName : String := "vit"
@@ -65,10 +67,10 @@ def patchHeight : Nat := 2
 def patchWidth : Nat := 2
 
 /-- Patch stride, equal to the patch size here so that patches do not overlap. -/
-def stride : Nat := 2
+def patchStride : Nat := 2
 
 /-- No zero-padding for the patch embedding. -/
-def padding : Nat := 0
+def patchPadding : Nat := 0
 
 /--
 Transformer feature width. The `4×4` crop yields four `2×2` image patches, plus the learned class
@@ -93,13 +95,13 @@ def transformerLayers : Nat := 2
 
 /-- ViT configuration with class-token pooling, read by the shapes and by `nn.vit`. -/
 abbrev modelConfig : nn.ViT.Config 2 :=
-  { inputChannels := inputChannels
+  { inChannels := inputChannels
     spatial := [cropHeight, cropWidth]
     patchEmbedding :=
       { outChannels := modelWidth
-        kernelSize := [patchHeight, patchWidth]
-        stride := [stride, stride]
-        padding := [padding, padding] }
+        kernel := ![patchHeight, patchWidth]
+        stride := ![patchStride, patchStride]
+        padLow := ![patchPadding, patchPadding] }
     classCount := classCount
     headCount := attentionHeads
     headWidth := attentionHeadWidth
@@ -108,13 +110,13 @@ abbrev modelConfig : nn.ViT.Config 2 :=
     pooling := cls }
 
 /-- Batch shape used by this training example. -/
-abbrev batch : Shape := [batchSize]
+abbrev batchShape : Shape := [batchSize]
 
 /-- Batched image shape derived from `modelConfig`. -/
-abbrev input : Shape := modelConfig.inputShape batch
+abbrev inputShape : Shape := modelConfig.inputShape batchShape
 
 /-- Batched classifier output derived from `modelConfig`. -/
-abbrev output : Shape := modelConfig.outputShape batch
+abbrev outputShape : Shape := modelConfig.outputShape batchShape
 
 /--
 Compact ViT-style classifier from the public model API.
@@ -122,21 +124,21 @@ Compact ViT-style classifier from the public model API.
 The constructor builds patch embedding, token reshape, positional embeddings, the configured
 encoder stack, token pooling, and the classifier head.
 -/
-def model : nn.Builder (nn.Sequential input output) :=
-  nn.vit modelConfig batch
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
+  nn.vit modelConfig batchShape
 
 /-- Train the ViT with Adam on one-hot cross-entropy over shuffled, cropped CIFAR minibatches. -/
-def train (runtime : Session.Config) (flags : Training.Options NPY.Options) :
+def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
     IO Trainer.Report :=
-  RealData.trainCifarClassifier batchSize cropHeight cropWidth exeName
+  RealData.trainCIFARClassifier batchSize cropHeight cropWidth exeName
     "ViT CIFAR training" model runtime flags
 
 /-- CIFAR ViT entrypoint for the selected device, by default one step at learning rate `1e-3`. -/
 def main (args : List String) : IO UInt32 :=
   NPY.train exeName args
-    (fun rest => Training.Options.parse exeName rest defaultLogPath 1 1e-3
-      (parseData := RealData.parseCifar))
+    (fun rest => Options.Training.parse exeName rest defaultLogPath 1 1e-3
+      (parseData := RealData.parseCIFAR))
     (Training.banner exeName "ViT CIFAR training")
     train (fun result => result.printSummary) (target := "class-label")
 
-end TorchLean.Examples.ViT
+end TorchLeanExamples.Models.Vision.ViT

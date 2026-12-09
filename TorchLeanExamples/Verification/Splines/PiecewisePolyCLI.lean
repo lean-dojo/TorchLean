@@ -18,8 +18,8 @@ The workflow follows the “external producer, Lean checker” pattern:
 - Julia acts as an *untrusted producer* that emits a small JSON certificate describing a
   piecewise-polynomial interpolant of a small dataset, piecewise linear in the bundled example.
 - Lean parses and checks the certificate exactly over `Rat` using
-  `TorchLean.Examples.Splines`, and with `--arithmetic=ieee` it also replays the
-  endpoint equalities under binary32 arithmetic.
+  `TorchLeanExamples.Verification.Splines.PiecewisePolyCert`, and with `--arithmetic=ieee` it also
+  replays the endpoint equalities under binary32 arithmetic.
 
 The workflow is dependency-free:
 - the Julia script uses only Julia Base (no packages),
@@ -38,7 +38,9 @@ Run via the unified verification CLI:
 
 @[expose] public section
 
-namespace TorchLean.Examples.Splines
+namespace TorchLeanExamples.Verification.Splines.PiecewisePolyCLI
+open TorchLean
+open TorchLeanExamples.Verification.Splines.Julia
 
 open Lean
 open Lean.Json
@@ -46,9 +48,10 @@ open Lean.Json
 /-- Arithmetic of the check: `exact` checks over `Rat` alone, and `ieee` adds the binary32
 replay. -/
 inductive Arithmetic where
-  /-- `Splines.checkJson`, over `Rat` alone. -/
+  /-- `PiecewisePolyCert.checkJson`, over `Rat` alone. -/
   | exact
-  /-- `Splines.checkJsonBinary32`, over `Rat` and then with the binary32 replay. -/
+  /-- `PiecewisePolyCert.checkJson (binary32 := true)`, over `Rat` and then with the binary32
+  replay. -/
   | ieee
   deriving DecidableEq, Repr
 
@@ -91,7 +94,7 @@ stdout.
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
 
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
 
@@ -105,10 +108,7 @@ def main (args : List String) : IO Unit := do
     CLI.takeFlagValue args "script" (default := defaultJuliaScript)
   let (certPath, args) ← orUsage <| CLI.takePositional args (default := defaultCertPath)
   orUsage <| CLI.checkNoArgs args
-  let check :=
-    match arithmetic with
-    | .exact => Splines.checkJson
-    | .ieee => Splines.checkJsonBinary32
+  let check (j : Json) := PiecewisePolyCert.checkJson j (binary32 := arithmetic == .ieee)
 
   let j ←
     if regen then
@@ -121,4 +121,4 @@ def main (args : List String) : IO Unit := do
       Json.readFile certPath
   check j
 
-end TorchLean.Examples.Splines
+end TorchLeanExamples.Verification.Splines.PiecewisePolyCLI

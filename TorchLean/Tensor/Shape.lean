@@ -88,7 +88,7 @@ end Shape
 
 /-!
 Model code writes shapes as dimension lists. `Tensor Float [4, 2]` is a four-by-two tensor of Lean
-`Float` values, and `Trainer.Dataset [2] [1]` describes supervised samples with two input values
+`Float` values, and `Data.Dataset [2] [1]` describes supervised samples with two input values
 and one target value. Since `Shape` abbreviates `List Nat`, these brackets are ordinary list
 notation.
 
@@ -110,7 +110,7 @@ dilated kernel extent $e$ (`dilatedKernelExtent`). An empty kernel, a zero strid
 input shorter than $e$ gives length zero, so saturated subtraction and division by zero cannot
 create a phantom output element.
 -/
-def slidingWindowOutDimDilated
+def windowCount
     (input kernel stride dilation paddingBefore paddingAfter : Nat) : Nat :=
   let effective := dilatedKernelExtent kernel dilation
   let padded := input + paddingBefore + paddingAfter
@@ -123,16 +123,13 @@ def slidingWindowOutDimDilated
 -- instance on the same type would shadow them for every list of naturals.
 
 /-- Swap the dimensions at depths `depth` and `depth + 1`, counted from zero at the outermost axis.
-A depth without such a pair leaves the shape unchanged. -/
+A depth without such a pair leaves the shape unchanged. At rank two, depth zero transposes the
+shape: `swapAdjacentAtDepth [m, n] 0` is `[n, m]` by definition. -/
 @[reducible] def swapAdjacentAtDepth (s : Shape) (depth : Nat) : Shape :=
   match depth, s with
   | 0, .dim m (.dim n rest) => .dim n (.dim m rest)
   | d+1, .dim m rest => .dim m (swapAdjacentAtDepth rest d)
   | _, _ => s  -- invalid depth, return unchanged
-
-/-- At rank two, swapping at depth zero is the ordinary matrix transpose of the shape. -/
-theorem swapAdjacentAtDepth_pair_zero (m n : Nat) :
-    swapAdjacentAtDepth [m, n] 0 = [n, m] := rfl
 
 /-- Swapping adjacent dims at depth `depth` twice returns the original shape. -/
 @[simp] theorem swapAdjacentAtDepth_involutive (s : Shape) (depth : Nat) :
@@ -159,30 +156,35 @@ theorem size_append_singleton (s : Shape) (n : Nat) : Shape.size (s ++ [n]) = Sh
 flatten `x`. -/
 theorem size_vector (n : Nat) : Shape.size [n] = n := Nat.mul_one n
 
+/-- A shape of `n` entries has as many entries as the vector of length `n`, which lets
+`reshape x [n] (size_eq_vector hn)` flatten `x`. -/
+theorem size_eq_vector {s : Shape} {n : Nat} (hn : n = s.size) : s.size = Shape.size [n] :=
+  ((size_vector n).trans hn).symm
+
 /-- Flattening the axes after `leading` keeps the number of entries:
 `reshape x (leading ++ [suffix.size]) (size_append_eq_size_append_singleton ..)` flattens them. -/
 theorem size_append_eq_size_append_singleton (leading suffix : Shape) :
     Shape.size (leading ++ suffix) = Shape.size (leading ++ [suffix.size]) := by
   rw [Shape.size_append, size_append_singleton]
 
-/-- A shape given as the axes `lead` followed by an axis of `n` entries has as many entries as the
-matrix of `m = lead.size` rows and `n` columns. -/
-theorem size_eq_of_append {x lead : Shape} {m n : Nat} (hm : m = lead.size)
-    (hx : x = lead ++ [n]) : x.size = Shape.size [m, n] := by
-  subst hx hm
+/-- A shape given as the axes `lead` followed by the axes `normalized` has as many entries as the
+matrix of `m = lead.size` rows and `n = normalized.size` columns. -/
+theorem size_eq_of_append {x lead normalized : Shape} {m n : Nat} (hm : m = lead.size)
+    (hn : n = normalized.size) (hx : x = lead ++ normalized) : x.size = Shape.size [m, n] := by
+  subst hx hm hn
   rw [Shape.size_append]
-  rfl
+  exact congrArg (lead.size * ·) (Nat.mul_one _).symm
 
 -- Let `grind` rewrite the size of a shape with an appended axis (`size_append_singleton`).
 attribute [grind =] size_append_singleton
 
 /-!
-### Typeclass-friendly broadcasting (`BroadcastTo`)
+### Broadcasting by instance search (`BroadcastTo`)
 
-`BroadcastTo` lets instance search find a broadcast proof, which suits layer and model specs where
-the broadcasting details are not the point. The rules follow PyTorch, which aligns shapes from the
-trailing dimensions by prepending `1`s to the shorter shape. On an outermost-first `Shape` that
-step is the rule `expand_dims`, which lets the target carry outer dimensions the source lacks, and
+`BroadcastTo` lets instance search find a broadcast proof, so layer and model specifications need
+not state one by hand. The rules follow PyTorch, which aligns shapes from the trailing dimensions
+by prepending `1`s to the shorter shape. On an outermost-first `Shape` that step is the rule
+`expand_dims`, which lets the target carry outer dimensions the source lacks, and
 `dim_one` is PyTorch's rule that a dimension of extent `1` expands to any `n`.
 
 We took these rules by hand from the "Broadcasting semantics" note of the PyTorch 2.8 docs. Its
@@ -432,7 +434,7 @@ inductive EndsWith.Witness (extent : Nat) : Shape → Type
 /-- Typeclass evidence that a shape's final axis has extent `extent`. -/
 class EndsWith (extent : Nat) (shape : Shape) where
   /-- Structural evidence consumed by final-axis operations. -/
-  proof : EndsWith.Witness extent shape
+  witness : EndsWith.Witness extent shape
 
 /-- The axes before the final one, read from structural evidence. -/
 def EndsWith.Witness.leadingShape {extent : Nat} {shape : Shape} :
@@ -467,7 +469,7 @@ instance endsWithLast (extent : Nat) : EndsWith extent (.dim extent .scalar) :=
 /-- Adding a leading axis preserves the final extent. -/
 instance endsWithLeading {extent n : Nat} {rest : Shape} [EndsWith extent rest] :
     EndsWith extent (.dim n rest) :=
-  ⟨.leading (EndsWith.proof (extent := extent) (shape := rest))⟩
+  ⟨.leading (EndsWith.witness (extent := extent) (shape := rest))⟩
 
 /-- Erasing an in-bounds axis decreases the rank by one. -/
 theorem rank_eraseIdx {s : Shape} {axis : Nat} (h : axis < s.rank) :
@@ -483,7 +485,7 @@ theorem rank_set {s : Shape} {axis extent : Nat} :
 ## Axis evidence
 
 Axes are zero-based natural numbers here. `AxisInBounds axis s` says that the axis exists, and
-`HasNonemptyAxis axis s` adds that its extent is positive. Graph builders and frontends that take a
+`NonemptyAxis axis s` adds that its extent is positive. Graph builders and frontends that take a
 `Nat` axis carry this evidence, while the specification operators take their axes as `Fin s.rank`,
 such as `⟨axis, AxisInBounds.proof⟩`.
 
@@ -509,6 +511,11 @@ instance axisInBoundsSucc {n s axis} [h : AxisInBounds axis s] :
     AxisInBounds (axis + 1) (.dim n s) :=
   ⟨Nat.add_lt_add_right h.proof 1⟩
 
+/-- Axis `axis + 1` of `.dim n s` is axis `axis` of `s`: the converse of `axisInBoundsSucc`. -/
+theorem AxisInBounds.of_succ {n s axis} (h : AxisInBounds (axis + 1) (.dim n s)) :
+    AxisInBounds axis s :=
+  ⟨by have hRank := h.proof; rw [rank_cons] at hRank; omega⟩
+
 /-- The extent of the leading axis is its outer dimension. -/
 @[simp] theorem axisSize_zero (n : Nat) (s : Shape) : axisSize (.dim n s) 0 = n := by
   rfl
@@ -533,6 +540,10 @@ theorem axisSize_eq_getElem (s : Shape) (axis : Nat) [h : AxisInBounds axis s] :
 def axisInBounds? (axis : Nat) (s : Shape) : Option (PLift (AxisInBounds axis s)) :=
   if h : axis < Shape.rank s then some ⟨⟨h⟩⟩ else none
 
+/-- An axis of type `Fin s.rank` is in bounds. -/
+instance axisInBoundsVal {s : Shape} (axis : Fin s.rank) : AxisInBounds axis.val s :=
+  ⟨axis.isLt⟩
+
 /-- The decision procedure succeeds at every axis of `s`. -/
 theorem axisInBounds?_isSome {s : Shape} (dim : Fin s.rank) : (axisInBounds? dim.val s).isSome := by
   simp [axisInBounds?, dim.isLt]
@@ -541,9 +552,11 @@ theorem axisInBounds?_isSome {s : Shape} (dim : Fin s.rank) : (axisInBounds? dim
 `NonemptyAxis axis s` says that `axis` selects a positive-length dimension of `s`.
 
 The constructors follow the recursive representation of `Shape`, so reduction definitions can
-eliminate this evidence while recursing through outer dimensions.
+eliminate this evidence while recursing through outer dimensions. It is a class, so the evidence
+is inferred on a literal shape (`nonemptyAxisZero`, `nonemptyAxisSucc`) and can be supplied
+locally.
 -/
-inductive NonemptyAxis : Nat → Shape → Prop
+class inductive NonemptyAxis : Nat → Shape → Prop
   /-- Axis zero of a shape whose outer extent is positive. -/
   | zero {n : Nat} {s : Shape} : NonemptyAxis 0 (.dim (n + 1) s)
   /-- Axis `axis + 1` of `.dim n s`, when axis `axis` of `s` is nonempty. -/
@@ -573,29 +586,24 @@ def nonemptyAxis? (axis : Nat) : (s : Shape) → Option (PLift (NonemptyAxis axi
           (nonemptyAxis? inner rest).map (fun h =>
             ⟨NonemptyAxis.succ (n := n) (s := rest) (axis := inner) h.down⟩)
 
-/-- Typeclass wrapper used when nonempty-axis evidence can be inferred statically. -/
-class HasNonemptyAxis (axis : Nat) (s : Shape) : Prop where
-  /-- The selected dimension has positive extent. -/
-  proof : NonemptyAxis axis s
-
 /-- A positive-length axis is a valid axis, without requiring positivity of the other axes. -/
-instance axisInBoundsOfHasNonemptyAxis {axis : Nat} {shape : Shape}
-    [h : HasNonemptyAxis axis shape] : AxisInBounds axis shape :=
-  h.proof.axisInBounds
+instance axisInBoundsOfNonemptyAxis {axis : Nat} {shape : Shape}
+    [h : NonemptyAxis axis shape] : AxisInBounds axis shape :=
+  h.axisInBounds
 
 /-- Axis `0` is nonempty under a positive outer dimension. -/
-instance hasNonemptyAxisZero {n s} : HasNonemptyAxis 0 (.dim (n + 1) s) :=
-  ⟨NonemptyAxis.zero⟩
+instance nonemptyAxisZero {n s} : NonemptyAxis 0 (.dim (n + 1) s) :=
+  .zero
 
-/-- Package a proof that the outer dimension is nonzero as axis evidence. -/
-theorem hasNonemptyAxis_zero_of_ne {n s} (h : n ≠ 0) : HasNonemptyAxis 0 (.dim n s) :=
-  let ⟨m, hm⟩ := Nat.exists_eq_succ_of_ne_zero h
-  ⟨by rw [hm]; exact .zero⟩
+/-- Axis `0` is nonempty when the outer dimension is not zero. -/
+theorem nonemptyAxis_zero_of_ne {n s} (h : n ≠ 0) : NonemptyAxis 0 (.dim n s) := by
+  obtain ⟨m, rfl⟩ := Nat.exists_eq_succ_of_ne_zero h
+  exact .zero
 
 /-- Nonemptiness of an inner axis is unchanged by an outer dimension. -/
-instance hasNonemptyAxisSucc {n s axis} [h : HasNonemptyAxis axis s] :
-    HasNonemptyAxis (axis + 1) (.dim n s) :=
-  ⟨NonemptyAxis.succ h.proof⟩
+instance nonemptyAxisSucc {n s axis} [h : NonemptyAxis axis s] :
+    NonemptyAxis (axis + 1) (.dim n s) :=
+  .succ h
 
 
 /-!
@@ -649,33 +657,28 @@ theorem nonemptyAxis_of_positive {s : Shape} (hw : s.Positive) {axis : Nat}
           simp only [Shape.rank_cons] at hAxis
           grind
 
-/-- Package a valid axis of a well-formed shape as inferred reduction-axis evidence. -/
-theorem hasNonemptyAxis_of_positive {s : Shape} (hw : s.Positive) {axis : Nat}
-    (hAxis : axis < s.rank) : HasNonemptyAxis axis s :=
-  ⟨nonemptyAxis_of_positive hw hAxis⟩
-
 /--
 Typeclass wrapper for `Shape.Positive`.
 
 Like the library's other side conditions it is a class, so call sites stay clean and a proof can be
-supplied locally when needed (`letI : Shape.WellFormed s := ...`).
+supplied locally when needed (`letI : Shape.IsPositive s := ...`).
 -/
-class WellFormed (s : Shape) : Prop where
+class IsPositive (s : Shape) : Prop where
   /-- Every extent of `s` is positive. -/
   proof : s.Positive
 
 /-- Scalars are always well-formed. -/
-instance : WellFormed .scalar where
+instance : IsPositive .scalar where
   proof := trivial
 
 /-- Adding a nonzero dimension preserves well-formedness. -/
-instance {n s} [Shape.WellFormed s] [NeZero n] : Shape.WellFormed (.dim n s) :=
-  ⟨⟨Nat.pos_of_ne_zero (NeZero.ne n), Shape.WellFormed.proof⟩⟩
+instance {n s} [Shape.IsPositive s] [NeZero n] : Shape.IsPositive (.dim n s) :=
+  ⟨⟨Nat.pos_of_ne_zero (NeZero.ne n), Shape.IsPositive.proof⟩⟩
 
-/-- Infer nonemptiness of any valid axis from `WellFormed s`. -/
-theorem hasNonemptyAxis_of_lt_rank {s : Shape} [hw : WellFormed s] {axis : Nat}
-    (hAxis : axis < s.rank) : HasNonemptyAxis axis s :=
-  hasNonemptyAxis_of_positive hw.proof hAxis
+/-- Every valid axis of a shape with positive extents is nonempty. -/
+theorem nonemptyAxis_of_lt_rank {s : Shape} [hw : IsPositive s] {axis : Nat}
+    (hAxis : axis < s.rank) : NonemptyAxis axis s :=
+  nonemptyAxis_of_positive hw.proof hAxis
 
 /-!
 `padLeft n s` prepends `n` singleton dimensions to a shape, as `unsqueeze(0)` applied `n` times

@@ -12,15 +12,15 @@ import threading
 
 import torch
 
-from . import _hop
+from . import _dynamic, _hop, _pullback
 from ._bind import bind_arguments
 from ._emit import _UnsupportedOperator, _lower_kind
 from ._fx import (_CHECKER, _CONVERSIONS, _TENSOR_VALUES, _is_getitem, _is_op, _node_dtype,
                   _target_name, _top_k_mask, _tuple_shapes_of_node, _zeros_like)
 from ._pointwise import _reflected_division
-from ._structure import (_DROPOUT_MASKS, _FOLDED, _UninitializedRead, _complex_dtype, _complex_reader,
-                         _complex_value, _component_producer, _project_results, _projection,
-                         _read_signature)
+from ._structure import (_DROPOUT_MASKS, _FOLDED, _RESULTS, _UninitializedRead, _complex_dtype,
+                         _complex_reader, _complex_value, _component_producer, _project_results,
+                         _projection, _read_signature)
 
 
 def _routing_helpers(graph):
@@ -63,7 +63,8 @@ def _composite(node):
     # under FX. torch.einsum is one (aten/src/ATen/native/Linear.cpp): it contracts in pairs with
     # bmm in the order of its `path`, opt_einsum's from three operands on when opt_einsum is
     # available, else left to right (the PyTorch 2.13 docstring of torch.einsum). Only a
-    # composite of a tensor result is read: `item` has one too, of a number, and stays refused.
+    # composite with a tensor result is expanded: `item` has one too, returning a number, and
+    # stays rejected.
     # FX can keep these composites under their public Python names.
     if _is_op(node, (), (torch.functional.einsum, torch.take_along_dim, torch.square),
               ('take_along_dim', 'square')):
@@ -85,7 +86,7 @@ def _inline_composite(graph, node):
     # Replace the composite `node` (_composite) by the ATen operators eager PyTorch runs for it,
     # traced at fake CPU tensors of its operands' shapes and dtypes with its other arguments, which
     # the capture then reads one by one. A composite that reads a tensor constant or returns other
-    # than one tensor is refused.
+    # than one tensor is rejected.
     from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.fx.experimental.proxy_tensor import make_fx
     from torch.utils import _pytree
@@ -123,16 +124,46 @@ def _inline_composite(graph, node):
     graph.erase_node(node)
 
 
+def _lowered(node, model):
+    # Whether the capture lowers `node` directly, as the operator it is. A tuple-valued operator
+    # counts when it is read through its components, and `zeros_like` lowers to a broadcast zero
+    # (one with a `dtype` keyword is rejected later). Any other node counts unless `_lower_kind`
+    # reports the operator as unsupported; a `NotImplementedError` about one particular use
+    # still counts, so that use is rejected later with its own reason.
+    #
+    # `_pullback.rewrite` uses this predicate: an operator that is not lowered directly may be
+    # ATen's backward operator for one that is, and is then replaced by that operator's pullback.
+    # Derivative formulas create zeros with `zeros_like` (the formula for `bernoulli` is
+    # `zeros_like(grad)`), so `zeros_like` always counts as lowered and is never replaced.
+    if _component_producer(node) or _is_op(node, ('aten.zeros_like.default',)):
+        return True
+    if _tuple_shapes_of_node(node):
+        return False
+    try:
+        _lower_kind(node, model)
+    except _UnsupportedOperator:
+        return False
+    except NotImplementedError:
+        pass
+    return True
+
+
 def _check_graph_operators(graph, model):
-    # The one binding of the graph's keywords (`torch.cumsum(x, axis=0)` is `dim=0`): every
-    # capture runs this check before it lowers, and the lowerings read canonical keywords only.
-    # A composite operator without a lowering of its own becomes the operators of its composite,
-    # and the check runs again on the graph that holds them. The graphs of a control-flow
-    # operator that may run (`_hop.selected`) are checked in turn, each with its operands.
+    # Validate and normalize `graph` in place; every capture runs this before lowering. Keyword
+    # arguments are first renamed to their canonical names (`torch.cumsum(x, axis=0)` becomes
+    # `dim=0`), since the lowerings read canonical keywords only. Backward operators that the
+    # capture does not lower directly are replaced by pullbacks (`_pullback.rewrite`), and sizes
+    # or numbers that torch.export reads from the data at run time are made static
+    # (`_dynamic.rewrite`). A composite operator without a lowering of its own is expanded into
+    # the operators of its decomposition, and the check runs again on the expanded graph. The
+    # subgraphs of a control-flow operator that may run (`_hop.selected`) are checked
+    # recursively, each with its operands.
     mode_refusal = _mode_refusal(graph)
     if mode_refusal is not None:
         raise NotImplementedError(mode_refusal)
     bind_arguments(graph)
+    _pullback.rewrite(graph, lambda node: _lowered(node, model))
+    _dynamic.rewrite(graph)
     helpers = _routing_helpers(graph)
     composites = []
     for node in graph.nodes:
@@ -287,14 +318,17 @@ _DIALECT = [None]
 
 
 def _reset(signature=None, checker=None):
-    # Empty the capture's module state (the lifted tensors, the folded index constants and the
-    # dropout masks), read the buffers of the exported signature `signature` (None for FX) and
-    # record `checker`. The capture's records follow its op table.
+    # Empty the capture's module state (the lifted tensors, the folded index constants, the
+    # dropout masks, the nodes of tuple-valued operators and the count of the branches of run-time
+    # sizes), read the buffers of the exported signature `signature` (None for FX) and record
+    # `checker`. The capture's records follow its op table.
     _CHECKER[0] = checker
+    _dynamic._MADE[0] = 0
     _DIALECT[0] = None
     _TENSOR_VALUES.clear()
     _FOLDED.clear()
     _DROPOUT_MASKS.clear()
+    _RESULTS.clear()
     _read_signature(signature)
 
 
@@ -311,9 +345,9 @@ def _capture_state(signature=None, checker=None):
 
 def _capture(model, example, require_torch_export=False, prefer_torch_export=True):
     # The graph of `model` at `example` and its user input names: torch.export's graph when
-    # `prefer_torch_export` holds and the graph lowers, else FX's symbolic trace, which
-    # `require_torch_export` refuses, as does a graph with an unsupported execution mode. The
-    # caller holds _LOCK until it has read the state.
+    # `prefer_torch_export` holds and the graph lowers, else FX's symbolic trace. There is no
+    # fallback to FX when `require_torch_export` is set or the graph has an unsupported execution
+    # mode. The caller holds _LOCK until it has read the state.
     if require_torch_export and not prefer_torch_export:
         raise ValueError('require_torch_export needs prefer_torch_export')
     examples = (example,) if isinstance(example, torch.Tensor) else example

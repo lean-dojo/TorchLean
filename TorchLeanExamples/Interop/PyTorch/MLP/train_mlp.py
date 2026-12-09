@@ -2,9 +2,10 @@
 Train the MLP reference example and write its state dict for TorchLean.
 
 The training run uses a fixed input/target pair. `torchlean.state` then writes the float64 copy of
-`TestMLP.state_dict()` to `mlp.json`, the words of `fc1.weight`, `fc1.bias`, `fc2.weight` and
-`fc2.bias`. `TorchLeanExamples/Interop/PyTorch/Roundtrip.lean` reads them by these names into the
-state of the same MLP.
+`TestMLP.state_dict()` to `mlp.json`: the entries `fc1.weight`, `fc1.bias`, `fc2.weight` and
+`fc2.bias`, each value stored as its float64 bit pattern.
+`TorchLeanExamples/Interop/PyTorch/Roundtrip.lean` reads them by these names into the state of the
+same MLP.
 
 Run from the repo root:
 

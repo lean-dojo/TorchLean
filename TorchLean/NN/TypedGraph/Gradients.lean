@@ -17,9 +17,11 @@ version of the shared `Deferred.History` it has seen. A uniform contribution onl
 history, and a gradient replays the updates since its version when it is read
 (`GradientContext.lookup`), so every scalar addition keeps the order of the dense pass.
 
-Repeated updates stop early at a checked fixed point (`Deferred.repeatStable`), using decidable
-equality and no additive identity. Repetition counts are `Nat.iterate` (`step^[count]`), which
-applies the updates in chronological order.
+`Deferred.applyRecent` applies each run of equal updates with an iteration it takes as an
+argument: `Nat.iterate` (`step^[count]`) by default, or `Deferred.repeatStable`, which stops early
+at a checked fixed point using decidable equality and no additive identity. Every iteration that
+agrees with `Nat.iterate` gives the same result (`Deferred.applyRecent_iterate`), and the updates
+are applied in chronological order.
 
 ## Main declarations
 
@@ -65,12 +67,16 @@ def push {α : Type} [DecidableEq α] (history : History α) (value : α) : Hist
       if previous = value then (previous, count + 1) :: rest
       else (value, 1) :: history
 
-/-- Apply the most recent `count` updates, in their original chronological order. -/
-def applyRecent {α β : Type} (step : α → β → β) :
-    History α → Nat → β → β
-  | [], _, value => value
-  | (uniform, runLength) :: rest, count, value =>
-      (step uniform)^[min count runLength] (applyRecent step rest (count - runLength) value)
+/-- Apply the most recent `count` updates of `history` to `value`, in their original chronological
+order, each run of `runLength` equal updates `u` as `iterate (step u) runLength` (`Nat.iterate` by
+default). -/
+def applyRecent {α β : Type} (step : α → β → β) (history : History α) (count : Nat) (value : β)
+    (iterate : (β → β) → Nat → β → β := Nat.iterate) : β :=
+  match history with
+  | [] => value
+  | (uniform, runLength) :: rest =>
+      iterate (step uniform) (min count runLength)
+        (applyRecent step rest (count - runLength) value iterate)
 
 /-- Applying the zero most recent updates of a history leaves the value unchanged. -/
 @[simp] theorem applyRecent_zero {α β : Type} (step : α → β → β)
@@ -100,23 +106,22 @@ theorem applyRecent_push {α β : Type} [DecidableEq α] (step : α → β → �
         simp only [applyRecent, Nat.add_sub_cancel, Nat.min_eq_right (by omega : 1 ≤ count + 1),
           Function.iterate_one]
 
-/-- Execute a deferred history with checked fixed-point compression in each run. -/
-def applyRecentStable {α β : Type} [DecidableEq β] (step : α → β → β) :
-    History α → Nat → β → β
-  | [], _, value => value
-  | (uniform, runLength) :: rest, count, value =>
-      repeatStable (step uniform) (min count runLength)
-        (applyRecentStable step rest (count - runLength) value)
-
-/-- Compressed history execution preserves the complete uncompressed update sequence. -/
-theorem applyRecentStable_eq {α β : Type} [DecidableEq β] (step : α → β → β)
+/-- An iteration that agrees with `Nat.iterate` applies a history as `Nat.iterate` does. -/
+theorem applyRecent_iterate {α β : Type} (step : α → β → β) {iterate : (β → β) → Nat → β → β}
+    (agrees : ∀ f count value, iterate f count value = f^[count] value)
     (history : History α) (count : Nat) (value : β) :
-    applyRecentStable step history count value = applyRecent step history count value := by
+    applyRecent step history count value iterate = applyRecent step history count value := by
   induction history generalizing count with
   | nil => rfl
   | cons entry rest ih =>
       rcases entry with ⟨uniform, runLength⟩
-      simp only [applyRecentStable, applyRecent, ih, repeatStable_eq]
+      simp only [applyRecent, ih, agrees]
+
+/-- Fixed-point compression in each run preserves the complete uncompressed update sequence. -/
+theorem applyRecent_repeatStable {α β : Type} [DecidableEq β] (step : α → β → β)
+    (history : History α) (count : Nat) (value : β) :
+    applyRecent step history count value repeatStable = applyRecent step history count value :=
+  applyRecent_iterate step repeatStable_eq history count value
 
 end Deferred
 
@@ -136,7 +141,7 @@ def materializePack (history : History α) (clock : Nat) (epochs : Array Nat) :
       TensorPack α shapes
   | [], .nil, _ => .nil
   | _ :: _, .cons value rest, offset =>
-      .cons (applyRecentStable addUniform history (clock - epochs[offset]?.getD 0) value)
+      .cons (applyRecent addUniform history (clock - epochs[offset]?.getD 0) value repeatStable)
         (materializePack history clock epochs rest (offset + 1))
 
 /-- The entry of `materializePack` at an index replays the updates issued since the epoch stored at
@@ -145,8 +150,8 @@ theorem getIdx_materializePack (history : History α) (clock : Nat) (epochs : Ar
     {shapes : List Shape} (xs : TensorPack α shapes) (offset : Nat)
     {shape : Shape} (idx : Idx shapes shape) :
     getIdx (materializePack history clock epochs xs offset) idx =
-      applyRecentStable addUniform history (clock - epochs[offset + idx.i.val]?.getD 0)
-        (getIdx xs idx) := by
+      applyRecent addUniform history (clock - epochs[offset + idx.pos.val]?.getD 0)
+        (getIdx xs idx) repeatStable := by
   obtain ⟨i, rfl⟩ := idx
   induction shapes generalizing offset with
   | nil => exact Fin.elim0 i
@@ -167,8 +172,8 @@ theorem materializePack_snoc (history : History α) (clock : Nat) (epochs : Arra
     {shape : Shape} (value : Tensor α shape) :
     materializePack history clock epochs (xs.snoc value) offset =
       (materializePack history clock epochs xs offset).snoc
-        (applyRecentStable addUniform history (clock - epochs[offset + shapes.length]?.getD 0)
-          value) := by
+        (applyRecent addUniform history (clock - epochs[offset + shapes.length]?.getD 0)
+          value repeatStable) := by
   induction shapes generalizing offset with
   | nil => cases xs; simp [materializePack, Pack.snoc]
   | cons head shapes ih =>
@@ -176,7 +181,7 @@ theorem materializePack_snoc (history : History α) (clock : Nat) (epochs : Arra
       | cons value rest =>
           simpa [materializePack, Pack.snoc, Nat.add_assoc, Nat.add_comm,
             Nat.add_left_comm] using congrArg (Pack.cons
-              (applyRecentStable addUniform history (clock - epochs[offset]?.getD 0) value))
+              (applyRecent addUniform history (clock - epochs[offset]?.getD 0) value repeatStable))
                 (ih rest (offset + 1))
 
 end Deferred
@@ -214,8 +219,9 @@ variable [Add α] [DecidableEq α]
 
 /-- Read one gradient, replaying precisely the updates since its saved version. -/
 def lookup (ctx : GradientContext α shapes) : TensorLookup α shapes :=
-  ⟨fun idx => Deferred.applyRecentStable Deferred.addUniform ctx.history
-    (ctx.clock - ctx.epochs[idx.i.val]?.getD 0) (ctx.stored.lookup.read idx)⟩
+  ⟨fun idx => Deferred.applyRecent Deferred.addUniform ctx.history
+    (ctx.clock - ctx.epochs[idx.pos.val]?.getD 0) (ctx.stored.lookup.read idx)
+    Deferred.repeatStable⟩
 
 /-- Materialize only when crossing back into the public typed pack interface. -/
 def toPack (ctx : GradientContext α shapes) : TensorPack α shapes :=
@@ -235,7 +241,7 @@ def toPack (ctx : GradientContext α shapes) : TensorPack α shapes :=
     (ofPack seed).lookup = TensorLookup.ofPack seed := by
   apply TensorLookup.ext
   funext shape idx
-  simp only [lookup, ofPack, Deferred.applyRecentStable, TensorContext.lookup_ofPack]
+  simp only [lookup, ofPack, Deferred.applyRecent, TensorContext.lookup_ofPack]
 
 /-- Materializing the gradient context of a seed pack gives the seed. -/
 @[simp] theorem toPack_ofPack (seed : TensorPack α shapes) :
@@ -258,23 +264,24 @@ theorem lookup_addUniform (ctx : GradientContext α shapes) (uniform : α)
     {shape : Shape} (idx : Idx shapes shape) :
     (ctx.addUniform uniform).lookup.read idx =
       Deferred.addUniform uniform (ctx.lookup.read idx) := by
-  have bound : idx.i.val < ctx.epochs.size :=
-    Nat.lt_of_lt_of_le (by rw [TensorContext.size_values]; exact idx.i.isLt) ctx.covered
-  have version : ctx.epochs[idx.i.val]?.getD 0 ≤ ctx.clock := by
+  have bound : idx.pos.val < ctx.epochs.size :=
+    Nat.lt_of_lt_of_le (by rw [TensorContext.size_values]; exact idx.pos.isLt) ctx.covered
+  have version : ctx.epochs[idx.pos.val]?.getD 0 ≤ ctx.clock := by
     simpa only [Array.getElem?_eq_getElem bound, Option.getD_some] using ctx.bounded _ bound
-  have count : ctx.clock + 1 - ctx.epochs[idx.i.val]?.getD 0 =
-      (ctx.clock - ctx.epochs[idx.i.val]?.getD 0) + 1 := by omega
-  simp only [lookup, addUniform, Deferred.applyRecentStable_eq, count, Deferred.applyRecent_push]
+  have count : ctx.clock + 1 - ctx.epochs[idx.pos.val]?.getD 0 =
+      (ctx.clock - ctx.epochs[idx.pos.val]?.getD 0) + 1 := by omega
+  simp only [lookup, addUniform, Deferred.applyRecent_repeatStable, count,
+    Deferred.applyRecent_push]
 
 /-- Save an already materialized gradient and its current history version. -/
 def set (ctx : GradientContext α shapes) {shape : Shape} (idx : Idx shapes shape)
     (value : Tensor α shape) : GradientContext α shapes :=
   -- `bound` discharges the in-bounds auto-parameter of `epochs.set` below.
-  have bound : idx.i.val < ctx.epochs.size :=
-    Nat.lt_of_lt_of_le (by rw [TensorContext.size_values]; exact idx.i.isLt) ctx.covered
+  have bound : idx.pos.val < ctx.epochs.size :=
+    Nat.lt_of_lt_of_le (by rw [TensorContext.size_values]; exact idx.pos.isLt) ctx.covered
   { ctx with
     stored := ctx.stored.set idx value
-    epochs := ctx.epochs.set idx.i.val ctx.clock
+    epochs := ctx.epochs.set idx.pos.val ctx.clock
     covered := by simpa only [TensorContext.set, Array.size_set] using ctx.covered
     bounded := by
       intro i within
@@ -289,9 +296,9 @@ def set (ctx : GradientContext α shapes) {shape : Shape} (idx : Idx shapes shap
     (ctx.set idx value).lookup = ctx.lookup.set idx value := by
   apply TensorLookup.ext
   funext otherShape other
-  have bound : other.i.val < ctx.epochs.size :=
-    Nat.lt_of_lt_of_le (by rw [TensorContext.size_values]; exact other.i.isLt) ctx.covered
-  by_cases same : idx.i.val = other.i.val
+  have bound : other.pos.val < ctx.epochs.size :=
+    Nat.lt_of_lt_of_le (by rw [TensorContext.size_values]; exact other.pos.isLt) ctx.covered
+  by_cases same : idx.pos.val = other.pos.val
   · have shapes := TensorLookup.shape_eq_of_index_eq idx other same
     cases shapes
     have positions : idx = other := by
@@ -300,7 +307,7 @@ def set (ctx : GradientContext α shapes) {shape : Shape} (idx : Idx shapes shap
       simp only [Idx.mk.injEq]
       exact Fin.ext same
     subst other
-    simp [lookup, set, Deferred.applyRecentStable_eq]
+    simp [lookup, set, Deferred.applyRecent_repeatStable]
   · simp only [lookup, set, TensorContext.lookup_set, TensorLookup.read_set_other _ _ _ _ same,
       Array.getElem?_set, same, ite_false]
 
@@ -324,7 +331,7 @@ theorem lookup_setMany_snapshot (ctx : GradientContext α shapes)
     (indices : List (SomeIdx shapes)) (source : TensorLookup α shapes)
     {shape : Shape} (other : Idx shapes shape) :
     (ctx.setMany (snapshot indices source)).lookup.read other =
-      if other.i.val ∈ indices.map (fun entry => entry.2.i.val)
+      if other.pos.val ∈ indices.map (fun entry => entry.2.pos.val)
       then source.read other else ctx.lookup.read other := by
   induction indices generalizing ctx with
   | nil => simp [snapshot, setMany]
@@ -332,12 +339,12 @@ theorem lookup_setMany_snapshot (ctx : GradientContext α shapes)
       obtain ⟨entryShape, idx⟩ := entry
       change ((ctx.set idx (source.read idx)).setMany (snapshot indices source)).lookup.read
           other =
-        if other.i.val ∈ idx.i.val :: indices.map (fun entry => entry.2.i.val)
+        if other.pos.val ∈ idx.pos.val :: indices.map (fun entry => entry.2.pos.val)
         then source.read other else ctx.lookup.read other
       rw [ih, lookup_set, TensorLookup.read_set_from]
       simp only [List.mem_cons]
-      by_cases head : other.i.val = idx.i.val <;>
-        by_cases tail : other.i.val ∈ indices.map (fun entry => entry.2.i.val) <;>
+      by_cases head : other.pos.val = idx.pos.val <;>
+        by_cases tail : other.pos.val ∈ indices.map (fun entry => entry.2.pos.val) <;>
           simp only [head, tail] <;> simp
 
 /-- Accumulate a node's complete local contribution, preserving each dense addition. -/
@@ -416,8 +423,8 @@ def pop {shape : Shape} (ctx : GradientContext α (shapes ++ [shape])) :
        simp only [List.length_append, List.length_singleton] at covered
        omega
      bounded := ctx.bounded },
-   Deferred.applyRecentStable Deferred.addUniform ctx.history
-     (ctx.clock - ctx.epochs[parts.1.values.size]?.getD 0) parts.2)
+   Deferred.applyRecent Deferred.addUniform ctx.history
+     (ctx.clock - ctx.epochs[parts.1.values.size]?.getD 0) parts.2 Deferred.repeatStable)
 
 /-- Removing a deferred gradient context agrees with removing the fully materialized pack. -/
 theorem toPack_pop {shape : Shape} (ctx : GradientContext α (shapes ++ [shape])) :

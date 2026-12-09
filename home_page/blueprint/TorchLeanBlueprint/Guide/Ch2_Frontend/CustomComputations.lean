@@ -1,6 +1,6 @@
 import VersoManual
 import TorchLean.NN.Kernel.Function
-import TorchLean.NN.Kernel.Graph
+import TorchLean.NN.LibTorch.Graph
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.Trainer.Session
 import TorchLean.NN.Autograd.Function
@@ -11,6 +11,9 @@ import TorchLeanBlueprint.Roles
 import TorchLean.NN.Session.Random
 import TorchLean.CUDA.Tree.Elab
 import TorchLean.CUDA.Tree.Run
+import TorchLean.NN.CustomOp
+import TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp
+import Mathlib.Analysis.Calculus.Deriv.Mul
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
@@ -29,12 +32,22 @@ file := "Custom-Tensor-Computations"
 namespace Tutorial.CustomComputations
 ```
 
-The first calculation squares the tensor `[1, 2, 3]` elementwise. It is small enough to inspect in
-Lean's Infoview, run on CPU or CUDA, and differentiate without a second definition.
+The custom computation interface turns ordinary Lean functions into tensor computations that run
+on the CPU or a GPU and that the tape can differentiate. It covers the cases the registered
+operators don't: a modified activation, several elementwise steps fused into one kernel, or reads
+from a small neighborhood of a tensor. There are five forms. A scalar function becomes an
+elementwise operation, a function of a whole tensor becomes a recorded tape program, an indexed
+`Kernel.Program` reads several tensors at computed positions, a recursive function over an
+inductive type becomes a fold over a leveled arena, and `custom_op` declares a new operator with
+its derivative, layer, GPU kernel, IR operator and roundoff bound.
 
-Named LibTorch operations do not cover every scalar formula. A model may need a modified
-activation, several fused elementwise steps, or reads from a small tensor neighborhood. The custom
-computation interface expresses those calculations in Lean without a separate CUDA source file.
+For the GPU, the frontend recognizes the supported scalar arithmetic during elaboration and builds
+a typed kernel expression together with a proof that the expression evaluates to the function as
+written. At run time the native bridge renders CUDA or HIP source from it and compiles it with
+NVRTC on NVIDIA GPUs or hipRTC on AMD GPUs, so no separate kernel source file is written by hand.
+The proofs end at the emitted source: the runtime compiler and the device are outside them.
+
+The simplest case squares the entries of `[1, 2, 3]`:
 
 ```lean (name := customSquare)
 def square := fun (x : Float32) => x * x
@@ -49,12 +62,12 @@ def input : Tensor Float32 [3] :=
 [1.000000, 4.000000, 9.000000]
 ```
 
-CPU is the default. The result is a `Tensor Float32 [3]`, like the input, and `#eval` prints it
-directly. No list conversion or native-buffer unpacking is needed.
+The CPU is the default device. The result is a `Tensor Float32 [3]`, like the input, so `#eval`
+prints it with no list conversion or native-buffer unpacking.
 
-# Choosing A Device
+# Devices
 
-Pass the device when you run the function:
+The device is an argument of `run`:
 
 ```lean
 def onCpu : IO (Tensor Float32 [3]) :=
@@ -64,28 +77,23 @@ def onGpu : IO (Tensor Float32 [3]) :=
   square.run input (device := cuda)
 ```
 
-These definitions are checked when we build the guide, but we evaluate only the CPU example here,
-because running `onGpu` needs a CUDA-enabled LibTorch build and a visible GPU, as described in
-{ref "gpu-and-cuda"}[GPU and CUDA]. A CPU-only scalar type or format uses CPU with a diagnostic,
-without converting its values to a narrower type, but an unavailable GPU (or an unsupported
-function for a GPU-capable type) produces an IO error.
+Both definitions elaborate when the guide builds, but only CPU examples are evaluated here: running
+`onGpu` needs a CUDA or ROCm build of LibTorch and a visible GPU, as {ref "gpu-and-cuda"}[GPU
+Execution] describes. A scalar type or format that only the CPU supports runs on the CPU with a
+diagnostic, without converting its values to a narrower type. An unavailable GPU, or a function
+the GPU frontend doesn't support at a GPU-capable type, is an IO error.
 
-CPU applies the original Lean function to each entry. For GPU, the frontend recognizes supported
-scalar arithmetic, comparisons, local bindings and conditionals during elaboration, and it builds a
-typed expression with a proof that its evaluation agrees with the function we wrote. At runtime the
-native bridge renders CUDA, compiles it with NVRTC (NVIDIA's runtime CUDA compiler) and executes
-it.
+On the CPU, `run` applies the original Lean function to each entry. On the GPU, the frontend
+accepts scalar arithmetic, comparisons, local bindings and conditionals. Ordinary model operations
+such as matrix multiplication keep using LibTorch's ATen primitives on the GPU and the
+corresponding Lean runtime operations on the CPU. Supported arithmetic can be recorded for
+differentiation at the call site, as in the next section, but an arbitrary indexed body gets no
+backward rule from source equivalence alone.
 
-On GPU, ordinary model operations such as matrix multiplication keep using LibTorch's ATen
-primitives, while the portable CPU path evaluates the corresponding Lean runtime operations. This
-API lets us supply our own scalar calculation without writing a separate CUDA source file. For
-differentiation, we can record supported arithmetic at the call site (as in the next example), but
-arbitrary indexed custom bodies don't acquire backward rules from source equivalence.
+# Recording Gradients
 
-# Keeping The Calculation On The Tape
-
-Running `square` with `grad := true` records each multiplication. Backward uses an all-ones output
-seed by default, so this call differentiates the sum of the three squared entries:
+With `grad := true`, `run` records each multiplication of `square` on the tape. Backward uses an
+all-ones output seed by default, so this call differentiates the sum of the three squared entries:
 
 ```lean (name := customAutograd)
 #eval do
@@ -99,8 +107,8 @@ seed by default, so this call differentiates the sum of the three squared entrie
 [2.000000, 4.000000, 6.000000]
 ```
 
-The recorder also accepts a function of the complete tensor. `energy` sums the same three squared
-entries before running backward:
+The recorder also accepts a function of the whole tensor. `energy` sums the three squared
+entries:
 
 ```lean (name := customEnergy)
 def energy (x : Tensor Float32 [3]) : Float32 :=
@@ -117,8 +125,8 @@ def energy (x : Tensor Float32 [3]) : Float32 :=
 [2.000000, 4.000000, 6.000000]
 ```
 
-Concrete element types supply storage automatically. Generic definitions state their element
-requirements, but calls infer them from the input:
+A concrete element type supplies its storage instance automatically. A generic definition states
+its requirements on the element type, and the call infers them from the input:
 
 ```lean (name := customTensorSquare)
 def tensorSquare {α : Type} [Storage α] [Mul α]
@@ -131,34 +139,36 @@ def tensorSquare {α : Type} [Storage α] [Mul α]
 [1.000000, 4.000000, 9.000000]
 ```
 
-Recording uses the existing arithmetic, tensor sums, square, ReLU, sigmoid, tanh and rank-two
-matrix products, along with their VJP rules (a VJP takes an output gradient and propagates it back
-to the inputs). For each recording the frontend adds a kernel-checked theorem: the recorded
-program, run by the pure interpreter, computes our function. Each operation is recorded only when
-it computes what the recorded operator computes in the element type's context, instance included,
-so an `x * y` whose `Mul` instance means something else is an error rather than a wrong gradient.
-The theorem covers the pure interpreter, not the eager tape or a GPU kernel. When a scalar function
-doesn't record at its input's shape, `run` records it at shape `[]` and lifts it to every entry, and
-no theorem covers that lift. There's no separate custom-gradient tape. Captured tensors are
-constants, and backward differentiates the supplied input. Division and direct negation use that
-same interface. Scalar input-dependent conditionals record only the chosen branch, while
-fixed-parameter scalar recurrences record each step (and the count must be independent of
-differentiable inputs).
+The recorder uses the existing arithmetic, tensor sums, square, ReLU, sigmoid, tanh and rank-two
+matrix products, with their VJP rules (a VJP maps an output gradient to gradients of the inputs).
+Division and direct negation go through the same interface. For each recording, the frontend adds a
+kernel-checked theorem that the recorded program, run by the pure interpreter, computes the
+function. An operation is recorded only when it computes what the recorded operator computes in the
+element type's context, instance included, so an `x * y` whose `Mul` instance means something else
+is an error rather than a wrong gradient. The theorem covers the pure interpreter, not the eager
+tape or a GPU kernel. When a scalar function doesn't record at its input's shape, `run` records it
+at shape `[]` and lifts it to every entry, and no theorem covers that lift.
 
-Backward consumes the recording, even on failure. Its default seed is all ones, which gives the
-derivative of the sum of output entries. Pass `result.backward seed` to supply different output
-gradients, or call `result.close` when backward isn't needed. A function that can't be recorded is
-an elaboration error when we write `grad := true`, and an IO error when `grad` is known only at run
-time. CPU forward-only calls evaluate the original function.
+There is no separate custom-gradient tape. Captured tensors are constants, and backward
+differentiates with respect to the supplied input. A conditional on a scalar that depends on the
+input records only the chosen branch. A scalar recurrence with fixed parameters records each step,
+and its step count must not depend on differentiable inputs.
 
-With recording, the element type can be a parameter too. On GPU, the tape retains binary32 for
-`Float32`, binary64 for `Float`, and complete words for configured binary arithmetic (including
-binary128). Configured recording supports addition, subtraction, multiplication, division, negation
-and the structural operations used by scalar traversal, while other native model operations and
-native optimizer checkpoints remain limited to their native dtypes. An unsupported operation asks
-us to use CPU.
+Backward consumes the recording, even when it fails. The default all-ones seed gives the
+derivative of the sum of the output entries; `result.backward seed` supplies other output
+gradients, and `result.close` releases a recording whose backward isn't needed. A function that
+can't be recorded is an elaboration error when `grad := true` is written in the source, and an IO
+error when `grad` is known only at run time. Forward-only calls on the CPU evaluate the original
+function.
 
-We can also check the underlying real derivative with the existing proof tactic:
+The element type of a recording can be a parameter too. On the GPU, the tape keeps binary32 for
+`Float32`, binary64 for `Float`, and complete words for configured binary formats, binary128
+included. Recording in a configured format supports addition, subtraction, multiplication,
+division, negation and the structural operations of scalar traversal. Other native model operations
+and native optimizer checkpoints are limited to their native dtypes, and an unsupported operation
+fails with a message to use the CPU.
+
+The real derivative can be checked separately with the `autograd` proof tactic:
 
 ```lean
 example (x : ℝ) :
@@ -166,12 +176,12 @@ example (x : ℝ) :
   autograd
 ```
 
-This is a mathematical derivative statement, not a claim that finite-precision arithmetic is a
-smooth real function or that foreign GPU instructions have been verified by Lean.
+This is a statement about the real function. It says nothing about finite-precision arithmetic
+or about the GPU instructions that execute it.
 
-# A Conditional Activation
+# Conditionals
 
-The next activation discards negative entries and squares the others:
+This activation maps negative entries to zero and squares the others:
 
 ```lean (name := customPositiveSquare)
 def positiveSquare := fun (x : Float32) =>
@@ -186,8 +196,8 @@ def signedInput : Tensor Float32 [3] := [-2, 1, 3]
 [0.000000, 1.000000, 9.000000]
 ```
 
-Here the conditional is part of our function, not a separate tensor operation we have to name, and
-the GPU frontend supports this form too:
+The conditional is part of the scalar function rather than a separate tensor operation, and the
+GPU frontend accepts it:
 
 ```lean
 def activationOnGpu : IO (Tensor Float32 [3]) :=
@@ -195,9 +205,9 @@ def activationOnGpu : IO (Tensor Float32 [3]) :=
 ```
 
 Only the chosen branch is evaluated, which matters when the other branch contains a division or
-another operation we don't want to execute for that input.
+another operation that shouldn't run for that input.
 
-Recording the same conditional returns the selected branch's gradient without rewriting it:
+Recording the same conditional gives the gradient of the selected branch:
 
 ```lean (name := customBranchGradient)
 #eval do
@@ -215,15 +225,16 @@ def activationGradientOnGpu :=
 [0.000000, 2.000000, 6.000000]
 ```
 
-On GPU, scalar branch decisions synchronize the current value back to Lean, while the chosen
-branch's arithmetic and backward operations stay on GPU. Recording a branch this way is more
-expensive than the forward-only compiled conditional, especially for a large tensor. The gradient
-follows the selected path, so at a branch boundary it need not be a mathematical derivative.
+On the GPU, each scalar branch decision copies the current value back to Lean, while the chosen
+branch's arithmetic and backward operations stay on the device. Recording a branch is therefore
+more expensive than the forward-only compiled conditional, especially for a large tensor. The
+gradient follows the selected path, so at a branch boundary it need not be a mathematical
+derivative.
 
-# Parameters And Two Inputs
+# Parameters and Binary Functions
 
-Treat the negative activation slope as a runtime parameter instead of defining a new function for
-every slope:
+A runtime parameter, here the slope for negative entries, avoids defining a new function for every
+value:
 
 ```lean (name := customParameter)
 def activate (slope : Float32) (xs : Tensor Float32 [3])
@@ -239,20 +250,20 @@ def activate (slope : Float32) (xs : Tensor Float32 [3])
 [-0.500000, 1.000000, 3.000000]
 ```
 
-The slope is supplied at runtime, and the same call accepts `device := cuda`. Captured scalars,
-unsigned indices and Boolean switches are shared by every output entry: we evaluate them on CPU and
-embed them in the GPU source. Changing one can require recompiling with NVRTC (identical source
-reuses the native cache), so for frequently changing parameters an indexed program can read values
-from input tensors instead.
+The same call accepts `device := cuda`. Captured scalars, unsigned indices and Boolean switches
+are shared by every output entry, so they are evaluated on the CPU and embedded in the GPU source.
+Changing one can require a recompilation by the runtime compiler (identical source reuses the native
+cache). For parameters that change often, an indexed program can read them from input tensors
+instead.
 
-For a function of two scalar values, `zip` combines corresponding entries of two tensors:
+For a function of two scalars, `zipWith` combines corresponding entries of two tensors:
 
 ```lean (name := customZip)
 def blend (weight : Float32)
     (left right : Tensor Float32 [3])
     (device : Backend.Device := cpu) :
     IO (Tensor Float32 [3]) :=
-  (fun x y => weight * x + (1 - weight) * y).zip
+  (fun x y => weight * x + (1 - weight) * y).zipWith
     left right (device := device)
 
 #eval blend 0.25 input signedInput
@@ -262,26 +273,26 @@ def blend (weight : Float32)
 [-1.250000, 1.250000, 3.000000]
 ```
 
-The inputs and result share one shape, so a mismatch is a type error (there's no silent
-broadcasting or truncation). CPU accepts the same scalar formats as `run`, and GPU also accepts
-configured binary arithmetic, with automatic native/software selection. Indexed programs below let
-us read different positions and tensors with different shapes.
+The inputs and the result share one shape, so a mismatch is a type error, with no implicit
+broadcasting or truncation. On the CPU, `zipWith` accepts the same scalar formats as `run`, and on
+the GPU it also accepts configured binary formats, choosing native or software arithmetic
+automatically. Indexed programs, below, read other positions and tensors of different shapes.
 
 # Precision
 
-Our annotation `Float32` selects binary32, and changing it to `Float` selects binary64 (the GPU
-frontend supports both). Configured FloatLib binary types use compatible native operations where
-available, and otherwise we represent each number with integer words and do the arithmetic on the
-GPU, without narrowing wide values through binary64. Standard IEEE binary32/binary64 use native
-arithmetic, and binary16/bfloat16 addition, subtraction and multiplication use native instructions
-on compatible devices, while half/bfloat16 division and custom formats retain software arithmetic
-(the full format, including its bias and encoding, determines the choice). NaN payload rules and
-separate rounding of products and sums are preserved (these are foreign execution checks, not Lean
-proofs). The software backend supports up to 30 exponent bits and 4096 fraction bits, and the
-descriptor selects IEEE, finite-with-NaN, unsigned-zero or fully finite conventions. Decimal and
-posit formats remain CPU-only.
+The scalar annotation selects the format: `Float32` is binary32 and `Float` is binary64, and the GPU
+frontend supports both. A configured FloatLib binary format uses compatible native operations where
+they exist. Otherwise each number is represented by integer words and the arithmetic runs in
+software on the GPU, without narrowing wide values through binary64. Binary32 and binary64 use
+native arithmetic. Binary16 and bfloat16 addition, subtraction and multiplication use native
+instructions on compatible devices, while their division and all custom formats use software
+arithmetic; the full format, bias and encoding included, determines the choice. NaN payload rules
+and the separate rounding of products and sums are preserved; runtime regressions check this on the
+device, and no Lean proof covers it. The software arithmetic supports up to 30 exponent bits and
+4096 fraction bits, and the format descriptor selects IEEE, finite-with-NaN, unsigned-zero or fully
+finite conventions. Decimal and posit formats run on the CPU only.
 
-Binary128 runs the same squaring operation with 15 exponent bits and 112 fraction bits:
+Binary128 has 15 exponent bits and 112 fraction bits:
 
 ```lean (name := customWide)
 abbrev Wide := FloatLib.Floats.ExecFloat.Binary 15 112
@@ -302,14 +313,14 @@ def wideOnGpu : IO (Tensor Wide [2]) :=
 (some 9, some 25)
 ```
 
-The two format parameters choose that binary128 layout. We inspect the finite
-results as exact rationals instead of converting them through a narrower native float (the tensor
-itself stores `Wide` values). The checked output comes from a CPU run, and `wideOnGpu` runs
-software binary128 arithmetic on CUDA. Binary16, bfloat16, FP8 and custom widths use the same API,
-with native operations selected only where compatible. This precision support applies to custom
-computations, while the LibTorch model runner retains native binary32 or binary64 buffers.
+The finite results are read as exact rationals rather than converted through a narrower native
+float; the tensor itself stores `Wide` values. The printed output comes from a CPU run, and
+`wideOnGpu` runs software binary128 arithmetic on the GPU. Binary16, bfloat16, FP8 and custom
+widths use the same API, with native operations only where compatible. This precision support
+applies to custom computations. The LibTorch model runner keeps native binary32, binary64, binary16
+or bfloat16 buffers.
 
-Recording uses the same API and retains those complete words for gradients:
+Recording works the same way and keeps the complete words for the gradients:
 
 ```lean (name := customWideGradient)
 def wideGradientOnGpu :=
@@ -326,11 +337,11 @@ def wideGradientOnGpu :=
 (some 6, some 10)
 ```
 
-# Reading Several Tensors
+# Indexed Programs
 
-For indexed calculations, we supply a `Program` and put our input tensors in a `TensorPack`,
-keeping each one's shape. Here we read the same flat index from two tensors and add the
-entries:
+An indexed computation is a `Kernel.Program`, a function from a reader and an output index to a
+scalar, and its inputs travel in a `TensorPack` that keeps each tensor's shape. This program reads
+the same flat index from two tensors and adds the entries:
 
 ```lean (name := customIndexed)
 open Kernel
@@ -351,16 +362,15 @@ def inputs : TensorPack Float32 [[3], [3]] :=
 [2.000000, 4.000000, 6.000000]
 ```
 
-In each read, the operand number identifies an input tensor, and the index addresses its entries in
-row-major order (the last axis changes fastest). Reads check both bounds and return an error if
-either is invalid. We asked for the output shape `[3]`, and passing `device := cuda` uses the same
-program on GPU. Bounded folds are supported too, and they preserve the written sequential
-accumulation order.
+In each read, the operand number selects an input tensor, and the index addresses its entries in
+row-major order (the last axis varies fastest). Reads check both bounds and return an error if
+either is out of range. The second argument of `run` is the output shape, here `[3]`, and
+`device := cuda` runs the same program on the GPU.
 
-# Summing Rows
+# Sequential Folds
 
-An elementwise function only sees its own entry, so summing a row requires several indexed reads.
-The input is a two-row, three-column tensor:
+An elementwise function sees only its own entry, so a row sum needs several indexed reads. The
+input has two rows and three columns:
 
 ```lean (name := customRowSum)
 def matrix : Tensor Float32 [2, 3] := [[1, 2, 3], [4, 5, 6]]
@@ -378,10 +388,10 @@ def rowSum (width : UInt64) : Kernel.Program Float32 :=
 [6.000000, 15.000000]
 ```
 
-`row * width + column` locates an entry in the flattened input. `iterate` takes a step function,
-the number of steps, the starting index and the initial accumulator. Here it visits columns 0, 1
-and 2, starting with a sum of zero, and the output shape `[2]` gives us one result per row. We pass
-the width once and use it for both the stride and the number of steps.
+`row * width + column` locates an entry of the flattened input. `iterate` takes a step function,
+the number of steps, the starting index and the initial accumulator; here it visits columns 0, 1
+and 2 from a sum of zero, and the output shape `[2]` gives one result per row. The width is
+both the stride and the number of steps.
 
 ```lean
 def rowsOnGpu : IO (Tensor Float32 [2]) :=
@@ -389,17 +399,16 @@ def rowsOnGpu : IO (Tensor Float32 [2]) :=
     (device := cuda)
 ```
 
-Different output rows can run independently, but additions within a row retain the order we wrote.
-Floating-point addition isn't associative, so replacing that loop with a different reduction tree
-could change its result. This API doesn't make that replacement.
+Output rows can run independently, but the additions within a row keep the written order.
+Floating-point addition isn't associative, so replacing the loop with a different reduction tree
+could change the result, and this API never makes that replacement. For ordinary tensor reductions,
+the tensor API is the better choice: the model runtime then uses its CPU implementation or LibTorch
+on the GPU.
 
-This example explains indexed reads and folds. For ordinary tensor reductions we'd normally use the
-existing tensor API, and the model runtime can then use its CPU implementation or LibTorch on GPU.
+# Bounded Loops
 
-# Repeated Updates
-
-A bounded loop can evolve each tensor entry independently. The following program applies the
-logistic update `x ↦ rate * x * (1 - x)` with runtime rate and step count:
+A bounded loop can evolve each entry independently. This program applies the logistic update
+`x ↦ rate * x * (1 - x)` with a runtime rate and step count:
 
 ```lean (name := customEvolution)
 def evolve (rate : Float32) (steps : UInt64) :
@@ -419,14 +428,13 @@ def starts : Tensor Float32 [2] := [0.5, 0.25]
 [0.500000, 0.468750]
 ```
 
-On GPU, output entries run independently, while the updates for each entry remain sequential. With
-zero steps we recover the starting value. We can also write a numerical recurrence with Lean's
-ordinary recursive syntax.
+On the GPU, output entries run independently, and the updates of each entry stay sequential. With
+zero steps the result is the starting value.
 
-# Recursive Source
+# Recursion on Natural Numbers
 
-The same bounded recurrence can be written as ordinary recursion: `power` multiplies by its input
-once per step while keeping the scalar type generic.
+A bounded recurrence can also be written as ordinary structural recursion. `power` multiplies by
+its input once per step and is generic in the scalar type:
 
 ```lean (name := customRecursivePower)
 def power {α : Type} [One α] [Mul α] (x : α) : Nat → α
@@ -446,7 +454,7 @@ def powers (depth : UInt64) (input : Tensor Float32 [3])
 [1.000000, 8.000000, 27.000000]
 ```
 
-GPU uses the same definition:
+The GPU runs the same definition:
 
 ```lean
 def powersOnGpu : IO (Tensor Float32 [3]) :=
@@ -457,13 +465,13 @@ def widePowersOnGpu : IO (Tensor Wide [2]) :=
     (device := cuda)
 ```
 
-The frontend uses Lean's generated zero and successor equations to derive a loop and prove
-agreement with the recursive function, so increasing the depth doesn't unroll a larger program.
-Each output entry has its own sequential recurrence. For the depth we can use a literal below
-`2^64`, a captured `UInt64.toNat`, or an unsigned calculation involving the output index. As
-before, the scalar annotation selects precision, including configured binary arithmetic.
+The frontend derives a loop from Lean's generated zero and successor equations and proves that it
+agrees with the recursive function, so a larger depth doesn't unroll a larger program. Each output
+entry has its own sequential recurrence. The depth can be a literal below `2^64`, a captured
+`UInt64.toNat`, or an unsigned expression in the output index. The scalar annotation selects the
+precision, configured binary formats included.
 
-We can record that recurrence on the existing tape:
+The recurrence can be recorded on the tape:
 
 ```lean (name := customRecursiveGradient)
 #eval do
@@ -478,14 +486,13 @@ We can record that recurrence on the existing tape:
 [3.000000, 12.000000, 27.000000]
 ```
 
-Each step adds ordinary tape operations. Backward visits them in reverse, keeping the scalar format
-and accumulation schedule. Recording retains intermediate values and launches operations per step
-(it doesn't fuse the whole recurrence into the forward-only GPU loop). The recurrence's count must
-be independent of the input we're differentiating. Shape-polymorphic tensor recurrences can use the
-same recorder too, retaining the input's shape and scalar type through the forward values and
-gradients.
+Each step adds ordinary tape operations, and backward visits them in reverse with the same scalar
+format and accumulation schedule. Recording keeps the intermediate values and launches operations
+step by step; it doesn't fuse the recurrence into the forward-only GPU loop. The step count must not
+depend on the input being differentiated. Shape-polymorphic tensor recurrences use the same
+recorder, which keeps the input's shape and scalar type through the forward values and gradients.
 
-We can write the row sum recursively too:
+The row sum can be written recursively as well:
 
 ```lean (name := customRecursiveRead)
 def sumPrefix (read : Reader Float32) (start : UInt64) :
@@ -515,25 +522,27 @@ def recursiveRowsOnGpu : IO (Tensor Float32 [2]) :=
     (device := cuda)
 ```
 
-At depth zero there are no reads, and a failed read stops the recurrence just as it does in the
-original definition. `iterate_eq_recurrence` proves this bridge without scalar algebraic laws (the
-multiplication and addition schedules aren't reassociated).
+At depth zero there are no reads, and a failed read stops the recurrence as it does in the
+original definition. `iterate_eq_recurrence` proves the correspondence without any algebraic law
+of the scalars, since the multiplications and additions are not reassociated.
 
-This path requires fixed parameters and calls on the predecessor of the final natural-number
-argument, and although supported step bodies can contain branches, reads and nested recurrences, it
-isn't general tree recursion or recursion over dynamically allocated structures (the next section
-folds trees). `Program.tangent` and `Program.gradient` derive the tangent and gradient programs of
-an indexed `Program`, which run like the program itself (the scalar recorder above is a separate
-route through the existing tape). Unsupported GPU source is rejected, not silently run on CPU. For
-nested recurrences, pass the inner bounds as `UInt64` parameters too, because hard-coded inner
-counts can exceed Lean's normal proof-elaboration budget.
+This form requires fixed parameters and recursive calls on the predecessor of the last
+natural-number argument. Step bodies can contain branches, reads and nested recurrences, but this
+is not general tree recursion or recursion over dynamically allocated structures; the next section
+handles trees. `Program.tangent` and `Program.gradient` derive the tangent and gradient programs of
+an indexed `Program`, and they run like the program itself (the scalar recorder above is a separate
+route through the tape). Unsupported GPU source is rejected rather than run on the CPU. For nested
+recurrences, pass the inner bounds as `UInt64` parameters too, because hard-coded inner counts can
+exceed Lean's default elaboration budget for the proofs.
 
-# Recursion Over Trees
+# Recursion over Inductive Types
 
-The recurrences above follow a natural number. For a recursive function over an inductive type of
-our own, we derive `Sig.Inductive` for the type and pass the function to `Fold.of`:
+For a recursive function over a user-defined inductive type, derive `Sig.Inductive` for the type
+and pass the function to `Fold.of`:
 
 ```lean (name := customTreeSum)
+open Tree
+
 inductive BTree where
   | leaf
   | node (l : BTree) (x : Float) (r : BTree)
@@ -559,10 +568,10 @@ def small : BTree :=
 Except.ok 6.000000
 ```
 
-`Arena.encode` stores the tree by levels, with the children of level `r` on level `r + 1`. The fold
-computes the levels from the deepest up with one row kernel, and Lean's kernel checks the
-certificate that `Fold.of` builds. `Fold.eval_encode` then gives the Lean function on every tree
-with fewer than `2^64` nodes:
+`Arena.encode` stores the tree by levels, with the children of level `r` on level `r + 1`. The
+fold computes the levels from the deepest up with one row kernel, and Lean's kernel checks the
+certificate that `Fold.of` builds. `Fold.eval_encode` then shows that the fold computes the Lean
+function on every tree with fewer than `2^64` nodes:
 
 ```lean (name := customTreeProof)
 theorem sumFold_eval (t : BTree)
@@ -580,8 +589,8 @@ theorem sumFold_eval (t : BTree)
   [propext, Classical.choice, Quot.sound]
 ```
 
-`Arena.upload` puts the arena in device memory, and `Fold.run` launches the row kernel once per
-level there:
+`Arena.upload` copies the arena to device memory, and `Fold.run` launches the row kernel once per
+level:
 
 ```lean
 def sumOnGpu : IO (Array (Except Error Float)) := do
@@ -590,54 +599,155 @@ def sumOnGpu : IO (Array (Except Error Float)) := do
 ```
 
 `Fold.of` accepts functions of the forms `T → α`, `T → Except Error α` and
-`Reader α → T → Except Error α`, for a type of one sort whose scalars are `Float`, `Float32` or a
-configured binary format. It rejects a function it can't compile with a message that names the term.
-Hylomorphisms expand the calls of a recursion that doesn't follow a value, such as Fibonacci or a
-sum by halves, level by level on the GPU. Unfolds build the arena of a tree in device memory, where
-folds run over it. The proofs cover the level schedule and the CUDA text of a row kernel for the
-native formats, and NVRTC and the device run stay outside them.
+`Reader α → T → Except Error α`, for a single-sorted type whose scalars are `Float`, `Float32` or a
+configured binary format, and it rejects a function it can't compile with a message naming the
+term. Hylomorphisms expand, level by level on the GPU, the calls of a recursion that doesn't follow
+a value, such as Fibonacci or a sum by halves. Unfolds build the arena of a tree in device memory,
+where folds then run over it. The proofs cover the level schedule and the CUDA text of a row kernel
+for the native formats; the runtime compiler and the execution on the device stay outside them.
 
-# Checking The Calculation
+# Custom Operators
 
-The function and theorems about it share one Lean definition.
+`custom_op` declares an operator from its formula on one scalar. The formula becomes a function at
+every scalar type with a `Context`, exact at `ℝ` and bit for bit in the FloatLib formats, and the
+command adds its tape recording, a layer, its GPU kernel, an IR operator and, with
+`TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp` imported, its roundoff bound:
+
+```lean (name := customOpRun)
+custom_op softsign (x : α) : α := x / (1 + Algebraic.abs x)
+
+#eval softsign.run signedInput
+```
+
+```leanOutput customOpRun (whitespace := lax)
+[-0.666667, 0.500000, 0.750000]
+```
+
+Derivatives after `where` give the gradient the tape sends to each argument. The value is still
+the formula's, bit for bit, and nothing checks the supplied derivatives against it:
+
+```lean (name := customOpGate)
+custom_op gate (x y : α) : α := x * y + x
+where
+  derivative x := y + 1
+  derivative y := x
+
+#eval gate.zipWith input signedInput
+```
+
+```leanOutput customOpGate (whitespace := lax)
+[-1.000000, 4.000000, 12.000000]
+```
+
+Without supplied derivatives, the gradient is the chain rule over the operators the body
+records:
+
+```lean (name := customOpGradient)
+#eval do
+  let result ← softsign.run signedInput (grad := true)
+  IO.println (← result.backward)
+```
+
+```leanOutput customOpGradient (whitespace := lax)
+[0.111111, 0.250000, 0.062500]
+```
+
+The generated layers compose with the other layers of a model:
+
+```lean
+def customOpModel :
+    nn.Builder (nn.Sequential [2] [1]) :=
+  nn.Sequential![
+    gate.layer (nn.linear 2 8) (nn.linear 2 8),
+    softsign.layer,
+    nn.linear 8 1]
+```
+
+For an operator of one argument, a proof that the supplied derivative is the real derivative
+adds `cube.hasDerivAt` and `cube.adjoint`, the tape certificate whose tangent is
+`dx ↦ cube.derivative x * dx`:
+
+```lean (name := customOpCube)
+custom_op cube (x : α) : α := x * x * x
+where
+  derivative x := 3 * x * x
+  hasDerivAt := fun x =>
+    have h := hasDerivAt_id' x
+    ((h.fun_mul h).fun_mul h).congr_deriv
+      (by show _ = 3 * x * x; ring)
+
+#eval do
+  let result ← cube.run signedInput (grad := true)
+  IO.println (← result.backward)
+```
+
+```leanOutput customOpCube (whitespace := lax)
+[12.000000, 3.000000, 27.000000]
+```
+
+The kernel language has `+`, `-`, `*`, `/`, negation, `fma`, comparisons and `if`. A formula
+that uses `abs`, `exp` or `sigmoid` has no kernel, and its `kernel` field holds the reason:
+
+```lean (name := customOpKernels)
+custom_op swish (x : α) : α := x * Context.sigmoid x
+
+#eval [(gate.kernel Float32).isOk,
+  (swish.kernel Float32).isOk]
+```
+
+```leanOutput customOpKernels (whitespace := lax)
+[true, false]
+```
+
+The roundoff bound states that, for finite inputs and no overflow, the result is finite and
+within the formula's mixed error of its real value, in every IEEE format:
+
+```lean
+#check @softsign.mixedError
+```
+
+{src "TorchLean/NN/CustomOp.lean"}[`CustomOp.lean`] lists every declaration and option.
+
+# Proofs and Trust Boundaries
+
+A custom computation and the theorems about it share one Lean definition.
 [Mathlib](https://leanprover-community.github.io/mathlib-overview.html) supplies the calculus and
-linear-algebra results, and Lean's
+linear-algebra results, Lean's
 [tactics](https://lean-lang.org/doc/reference/latest/Tactic-Proofs/Tactic-Reference/) construct
-proof terms that its kernel checks. FloatLib supplies executable arithmetic together with laws and
-error bounds for that arithmetic. These components do not make every Lean program fast or every
-calculation proved; they make the definitions available to both execution and proof.
+proof terms that its kernel checks, and FloatLib supplies executable arithmetic with laws and error
+bounds for it. This doesn't make every Lean program fast or every computation proved; it makes the
+same definitions available to execution and to proof.
 
-We take inspiration from functional array languages such as
-[Accelerate](https://www.acceleratehs.org/), [Futhark](https://futhark-lang.org/) and
-[Dex](https://arxiv.org/abs/2104.05372), as well as
-[Bend](https://github.com/bendlang/bend). Our scope is narrower than a general GPU language:
-we compile these tensor calculations, not arbitrary Lean programs.
+The proved chain has three links. `Program.eval_eq_reference` proves that tensor evaluation agrees
+with the source computation, failed reads included. The lowering theorems preserve branches,
+indexed reads and sequential folds. The emitted-source theorem `denotes_emit` shows that the CUDA
+text denotes the Lean expression for any scalar arithmetic, given input buffers whose reads are
+bounds-checked loads. Configured formats reuse that renderer, but their bundled GPU arithmetic is
+checked against FloatLib only by the runtime regressions and has no Lean proof. None of these
+proofs covers the runtime compiler, the GPU or foreign memory accesses.
 
-Bend also supports laws and checked proofs, but its [implementation
-notes](https://github.com/bendlang/bend/blob/main/WONTFIX.txt) describe F32 operations as axioms,
-without bit-level definitions. FloatLib gives us a different starting point for reasoning about
-rounded arithmetic, though on GPU we have to state the contracts connecting our arithmetic model to
-native execution.
+Functional array languages such as [Accelerate](https://www.acceleratehs.org/),
+[Futhark](https://futhark-lang.org/) and [Dex](https://arxiv.org/abs/2104.05372), and
+[Bend](https://github.com/bendlang/bend), also compile functional programs for GPUs. Our scope is
+narrower than a general GPU language: we compile these tensor computations, not arbitrary Lean
+programs. Bend has laws and checked proofs too, but its [implementation
+notes](https://github.com/bendlang/bend/blob/main/WONTFIX.txt) describe its F32 operations as
+axioms, with bit-level definitions planned. FloatLib gives us bit-level definitions of rounded
+arithmetic to reason about, although on the GPU we still have to state the contracts that connect
+that arithmetic model to native execution.
 
-`Program.eval_eq_reference` proves that tensor evaluation agrees with the source calculation,
-including failed reads, and the lowering theorems preserve branches, indexed reads and sequential
-folds. Our emitted-source interpretation theorem covers native FP32/FP64 under contracts for scalar
-arithmetic and input buffers. Configured-format CUDA arithmetic is checked against FloatLib by the
-runtime regressions, not kernel-verified. These proofs don't verify NVRTC, the GPU or foreign
-memory accesses.
+The graph IR can store these programs as custom nodes beside the registered operators. A
+custom node is the operator `Op.custom` with the program's name and signature. The graph's payload
+holds the program, and `Op.customRule` builds the node's rule from it, with a supplied pullback that
+claims no derivative. In the IR, the shape checker validates the input and output signature. The
+resident forward runner `IR.Graph.runBuffers` runs each registered operator through its entry in
+`LibTorch.OpKernel.ofOp` and each custom program through the runtime compiler. It works on buffers
+of the payload's scalar type, stored as the autograd tape stores them, and requires the input
+buffers and custom programs to be in that format. Source equivalence alone supplies neither a real
+interval enclosure nor a derivative, so IBP and CROWN reject unsupported custom transfers, and
+PyTorch export rejects arbitrary custom bodies.
 
-Canonical IR can store these programs as custom nodes alongside registered operators. A custom node
-is the operator `Op.custom` with the program's name and signature. The graph's payload holds the
-program, and `Op.customRule` builds the node's rule from it, with a supplied pullback that claims
-no derivative. In the IR, the shape checker validates the input and output signature. The resident
-forward runner (`IR.Graph.runBuffers`, for graphs of registered operators) runs each operator
-through its entry in `LibTorch.Kernel.ofOp` and each custom program through NVRTC, and requires
-binary32 input buffers, `Float32` payloads and native binary32 custom programs, even though
-standalone custom computations and the autograd tape support other precisions. Source equivalence
-alone doesn't supply a real interval enclosure or a derivative, so IBP and CROWN reject unsupported
-custom transfers, and PyTorch export rejects arbitrary custom bodies.
-
-We document the API and its proof boundaries in
+The API and its proof boundaries are documented in
 {src "TorchLean/NN/Kernel/Function.lean"}[`Function.lean`],
 {src "TorchLean/NN/Kernel/Tensor.lean"}[`Tensor.lean`] and
 {src "TorchLean/CUDA/Kernel/Emit/Source.lean"}[`Emit/Source.lean`].

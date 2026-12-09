@@ -6,14 +6,14 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.RL.StochasticMDP
+public import TorchLean.NN.RL.MDP
 
 /-!
 # GridWorld (Lean-native finite RL environment)
 
-A small deterministic **GridWorld** environment in TorchLean's *spec* layer, with three views: a
-`RL.Env` whose observations are the latent states, a deterministic finite-state discounted MDP
-`TorchLean.RL.FiniteMDP`, and a `TorchLean.RL.StochasticMDP` whose transition rows are **one-hot**.
+A small deterministic **GridWorld** environment in TorchLean's *spec* layer, with two views: a
+`RL.Env` whose observations are the latent states, and a deterministic discounted `RL.MDP` on the
+flattened finite state space `Fin (height * width)`.
 
 The grid is a Lean-native testbed for RL algorithm development and proofs. It is small enough that
 proofs about its transitions stay short, and its views have the shape of the objects in standard
@@ -29,8 +29,8 @@ References (high-level context only):
 
 @[expose] public section
 
-namespace TorchLean
-namespace Examples
+namespace TorchLeanExamples.Models.RL
+open TorchLean
 
 open TorchLean.Tensor
 
@@ -40,25 +40,27 @@ open TorchLean.Tensor
 Dynamics are deterministic and border-clamped: a move that would leave the grid keeps that
 coordinate unchanged.
 
-Reward and termination:
-- At the goal, a step stays at the goal with `terminated = true` and reward `0`.
-- Elsewhere, a step yields reward `0` if the successor is the goal and `-1` otherwise, and
-  `terminated` holds iff the successor is the goal.
+Reward and termination, under `Rewards` that are sparse by default:
+- At the goal, a step stays at the goal with `terminated = true` and reward `0`, under every
+  `Rewards`.
+- Elsewhere, a step yields reward `toGoal` (`0` for the sparse rewards) if the successor is the
+  goal and `move state next` (`-1`) otherwise, and `terminated` holds iff the successor is the goal.
 - `truncated` is always `false`, since the environment has no time limit.
 -/
 
-/-- A small deterministic GridWorld with a start cell, goal cell, and discount factor. -/
-structure GridWorld (width height : Nat) where
+/-- A small deterministic GridWorld with a start cell, goal cell, and discount factor, with rewards
+and discount in the scalar type `α`: `ℝ` for proofs, `Float` to run. -/
+structure GridWorld (α : Type) (width height : Nat) where
   /-- Initial state returned by `reset`. -/
   start : Fin height × Fin width
   /-- Terminal goal cell. -/
   goal : Fin height × Fin width
   /-- Discount factor $\gamma$ used by induced MDP views. -/
-  discount : ℝ
+  discount : α
 
 namespace GridWorld
 
-variable {width height : Nat}
+variable {α : Type} {width height : Nat}
 
 /-- A GridWorld state, represented by its row and column. -/
 abbrev State (width height : Nat) : Type := Fin height × Fin width
@@ -115,9 +117,35 @@ def nextState (state : State width height) (action : Action) : State width heigh
   else
     (state.1, colRight (width := width) state.2)
 
-/-- One deterministic step, returning reward and termination flags. -/
-def step (gw : GridWorld width height) (state : State width height) (action : Action) :
-    RL.StepResult (State width height) ℝ :=
+/-- The rewards of the steps that start off the goal: `toGoal` for a step onto the goal and
+`move state next` for a step from `state` to a successor `next` off the goal. A step at the goal
+pays `0` under every `Rewards`. -/
+structure Rewards (α : Type) (width height : Nat) where
+  /-- Reward of a step onto the goal. -/
+  toGoal : α
+  /-- Reward of a step from a state to its successor, neither of them the goal. -/
+  move : State width height → State width height → α
+
+/-- The sparse rewards of the spec: `0` for a step onto the goal and `-1` for any other step. -/
+def Rewards.sparse [Zero α] [One α] [Neg α] : Rewards α width height :=
+  { toGoal := 0
+    move := fun _ _ => -1 }
+
+/-- A step onto the goal pays `0` under the sparse rewards. -/
+@[simp] theorem Rewards.sparse_toGoal [Zero α] [One α] [Neg α] :
+    (Rewards.sparse : Rewards α width height).toGoal = 0 :=
+  rfl
+
+/-- A step off the goal pays `-1` under the sparse rewards. -/
+@[simp] theorem Rewards.sparse_move [Zero α] [One α] [Neg α] (state next : State width height) :
+    (Rewards.sparse : Rewards α width height).move state next = -1 :=
+  rfl
+
+/-- One deterministic step under `rewards`, the sparse rewards by default, returning reward and
+termination flags. -/
+def step [Zero α] [One α] [Neg α] (gw : GridWorld α width height) (state : State width height)
+    (action : Action) (rewards : Rewards α width height := .sparse) :
+    RL.StepResult (State width height) α :=
   if _hGoal : state = gw.goal then
     { state := state
       reward := 0
@@ -127,26 +155,27 @@ def step (gw : GridWorld width height) (state : State width height) (action : Ac
     let next := nextState (width := width) (height := height) state action
     if _hNextGoal : next = gw.goal then
       { state := next
-        reward := 0
+        reward := rewards.toGoal
         terminated := true
         truncated := false }
     else
       { state := next
-        reward := -1
+        reward := rewards.move state next
         terminated := false
         truncated := false }
 
-/-- `RL.Env` view of GridWorld with observations equal to latent states. -/
-def toEnv (gw : GridWorld width height) :
-    RL.Env (State width height) Action (State width height) ℝ :=
+/-- `RL.Env` view of GridWorld under `rewards`, with observations equal to latent states. -/
+def toEnv [Zero α] [One α] [Neg α] (gw : GridWorld α width height)
+    (rewards : Rewards α width height := .sparse) :
+    RL.Env (State width height) Action (State width height) α :=
   { initialState := gw.start
     observe := id
-    step := gw.step }
+    step := fun state action => gw.step state action rewards }
 
 /-!
-## Finite-state MDP Views
+## Finite-state MDP View
 
-The finite discounted MDP views flatten the coordinate state through the equivalence
+The discounted MDP view flattens the coordinate state through the equivalence
 `Fin height × Fin width ≃ Fin (height * width)`. It is mathlib's row-major `finProdFinEquiv`, which
 sends `(row, col)` to `col + width * row`.
 -/
@@ -159,29 +188,27 @@ def encode (pos : State width height) : Fin (height * width) :=
 def decode (i : Fin (height * width)) : State width height :=
   (finProdFinEquiv (m := height) (n := width)).symm i
 
-/-- Deterministic finite-state discounted MDP view of GridWorld. -/
-def toFiniteMDP (gw : GridWorld width height) : RL.FiniteMDP ℝ (height * width) 4 :=
-  { initialState := encode (width := width) (height := height) gw.start
-    step := fun state action =>
-      let out := gw.step (decode (width := width) (height := height) state) action
-      { state := encode (width := width) (height := height) out.state
-        reward := out.reward
-        terminated := out.terminated
-        truncated := out.truncated }
-    discount := gw.discount }
+/-- The 4×4 layout the widget examples draw, from the start `(0, 0)` to the goal `(3, 3)`. The
+widgets do not read the discount, so it is `0`. -/
+def cornerToCorner : GridWorld ℝ 4 4 :=
+  { start := (⟨0, by decide⟩, ⟨0, by decide⟩)
+    goal := (⟨3, by decide⟩, ⟨3, by decide⟩)
+    discount := 0 }
 
-/-- Finite-stochastic MDP view of GridWorld where $P(\mathord{\cdot}\mid s,a)$ is a one-hot row. -/
-def toStochasticMDP (gw : GridWorld width height) : RL.StochasticMDP (height * width) 4 :=
-  { initialState := (toFiniteMDP (width := width) (height := height) gw).initialState
-    transitionProb := fun state action =>
-      let out := (toFiniteMDP (width := width) (height := height) gw).step state action
-      Tensor.oneHot (height * width) out.state
+/-- Deterministic discounted MDP view of GridWorld under `rewards` on the flattened states: the
+transition is the successor of `step`. -/
+def toMDP [Zero α] [One α] [Neg α] (gw : GridWorld α width height)
+    (rewards : Rewards α width height := .sparse) :
+    RL.MDP α (Fin (height * width)) Action (Fin (height * width)) :=
+  { initialState := encode (width := width) (height := height) gw.start
+    transition := fun state action =>
+      encode (width := width) (height := height)
+        (gw.step (decode (width := width) (height := height) state) action rewards).state
     reward := fun state action =>
-      ((toFiniteMDP (width := width) (height := height) gw).step state action).reward
+      (gw.step (decode (width := width) (height := height) state) action rewards).reward
     terminated := fun state action =>
-      ((toFiniteMDP (width := width) (height := height) gw).step state action).terminated
+      (gw.step (decode (width := width) (height := height) state) action rewards).terminated
     discount := gw.discount }
 
 end GridWorld
-end Examples
-end TorchLean
+end TorchLeanExamples.Models.RL

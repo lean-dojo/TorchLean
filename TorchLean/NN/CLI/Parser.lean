@@ -16,16 +16,16 @@ The definitions live directly under `TorchLean.CLI`. The `take` and `require` pa
 their result together with the arguments they did not consume, in their original order.
 
 * String flags: `takeFlagValue?`, `takeFlagValue`, `requireFlagValue`, `takeParsedFlag` and
-  `hasFlagValue`.
+  `isFlagPresent`.
 * Number and path flags: `takeNatFlag`, `takePositiveNatFlag`, `takeFloatFlag`,
   `requireFloatFlag`, `takePositiveFloatFlag`, `takeNonnegativeFloatFlag`, `takeSeed`,
-  `takePathFlag`, `requirePathFlag` and `takePairedPathFlags`.
+  `takePathFlag` and `requirePathFlag`.
 * Boolean flags: `takeBoolFlag`, `takeBoolValueFlag` and `takeSwitch`.
 * Positional arguments and the rest of the command line: `takePositional`,
-  `normalizePathFlag`, `dropDashDash`, `hasHelp` and `checkNoArgs`.
+  `normalizePathFlag`, `dropDashDash`, `isHelpRequested` and `checkNoArgs`.
 
 The module depends on no tensor or runtime modules, so lightweight artifact checkers can reuse
-the CLI surface without importing the full public API.
+the CLI parsers without importing the full public API.
 -/
 
 @[expose] public section
@@ -146,7 +146,7 @@ opaque takeParsedFlag
 
 /-- Return true when `arguments` contains `--key` or an argument that starts with `--key=`, the two
 spellings of a string-valued flag. Whether a value follows `--key` is not checked. -/
-def hasFlagValue (arguments : List String) (key : String) : Bool :=
+def isFlagPresent (arguments : List String) (key : String) : Bool :=
   let eqPrefix := s!"--{key}="
   let keyTok := s!"--{key}"
   arguments.any (fun a => a == keyTok || a.startsWith eqPrefix)
@@ -177,7 +177,7 @@ def dropDashDash (arguments : List String) : List String :=
   | xs => xs
 
 /-- Return true when the argument list contains `--help` or `-h`. -/
-def hasHelp (arguments : List String) : Bool :=
+def isHelpRequested (arguments : List String) : Bool :=
   arguments.contains "--help" || arguments.contains "-h"
 
 /-- Fail with `unexpected arguments: …` if any CLI arguments remain unconsumed. -/
@@ -225,7 +225,7 @@ def normalizePathFlag
     (key default : String) :
     List String :=
   let arguments := dropDashDash arguments
-  if hasFlagValue arguments key then
+  if isFlagPresent arguments key then
     arguments
   else
     match arguments with
@@ -446,23 +446,6 @@ opaque requirePathFlag
   requireParsed
     (takePathFlag? arguments key)
     s!"{messagePrefix}missing required --{key} <path>"
-
-/--
-Parse two optional path flags that must appear together if either one is present.
-
-It suits paired artifacts such as a tokenizer's vocabulary and merge files, where one path alone
-is not meaningful.
--/
-def takePairedPathFlags
-    (arguments : List String)
-    (firstKey secondKey : String) :
-    Except String ((Option System.FilePath × Option System.FilePath) × List String) := do
-  let (firstPath?, arguments) ← takePathFlag? arguments firstKey
-  let (secondPath?, arguments) ← takePathFlag? arguments secondKey
-  match firstPath?, secondPath? with
-  | some _, none => throw s!"--{firstKey} requires --{secondKey}"
-  | none, some _ => throw s!"--{secondKey} requires --{firstKey}"
-  | _, _ => pure ((firstPath?, secondPath?), arguments)
 
 /-- Parse an optional `--seed` flag, falling back to `default` when it is absent. -/
 def takeSeed (arguments : List String) (default : Nat := 0) :

@@ -13,19 +13,23 @@ public import TorchLean.CUDA.Kernel.Program
 /-!
 # Graphs of registered operators
 
-A node of `TorchLean.IR.Graph` is a graph input at a port, a constant of the payload at a port, or a
-registered operator (`TorchLean.Op`, with its ports forgotten in the type: `Operator`) with one
-reference per input port. A reference (`Ref`) names a node and one of its outputs, so an operator
-with several outputs (`sort`, `topk`) is one node, and index and Boolean values flow between nodes
-at their ports. A node's id is its position in `nodes`. The payload (`Payload`) holds, by node id,
-the constant of each constant node (a value, index or Boolean tensor at its port: parameters,
-masks, index tensors) and the checked program of each `Op.custom` node. The ports a node produces
-are derived from it (`Node.outs`), so there is no declared shape to check against the operator.
-Equality of operators is decided through their wire records (`Op.instDecidableEqErased`), and
-operators print as their records.
+A node of `TorchLean.IR.Graph` (a graph of `Node`s, the default of its step type) is a graph input
+at a port, a constant of the payload at a port, or a registered operator (`TorchLean.Op`, with its
+ports forgotten in the type: `Operator`) with one reference per input port. A reference (`Ref`)
+names a node and one of its outputs, so an operator with several outputs (`sort`, `topk`) is one
+node, and index and Boolean values flow between nodes at their ports. A node's id is its position in
+`nodes`. The payload (`Payload`) holds, by node id, the constant of each constant node (a value,
+index or Boolean tensor at its port: parameters, masks, index tensors) and the checked program of
+each `Op.custom` node. The ports a node produces are derived from it (`Node.outs`), so there is no
+declared shape to check against the operator. Equality of operators is decided through their wire
+records (`Op.instDecidableEqErased`), and operators print as their records. The step type is a
+parameter: a typed program (`IR.Program`) is a graph of its own steps, and the references,
+`portBefore`, the in-order run (`runFrom`) and the edge check (`Graph.checkWith`) are stated once
+for both.
 
-Evaluation is in `TorchLean.NN.IR.Eval` and typed programs (graph nodes, conversions and
-registered calls with one scalar per step) in `TorchLean.NN.IR.Program`. Their JSON artifact,
+Evaluation is in `TorchLean.NN.IR.Eval` and typed programs (graph nodes, conversions, calls,
+platform indices, pullbacks and assertions, each step with its scalar) in
+`TorchLean.NN.IR.Program`. Their JSON artifact,
 the format `torchlean.ir`, is in `TorchLean.NN.IR.Artifact`.
 -/
 
@@ -54,14 +58,16 @@ inductive Node where
   | input (index : Nat) (port : Port)
   /-- The payload's constant at the node's id, read at `port`. -/
   | const (port : Port)
-  /-- Operator `op` on the outputs `inputs` name. -/
+  /-- Operator `op` applied to the outputs that `inputs` refer to. -/
   | op (op : Operator) (inputs : Array Ref)
   deriving DecidableEq, Repr
 
-/-- A graph: its nodes in evaluation order, a node's id being its position, and its outputs. -/
-structure Graph where
-  /-- The nodes. -/
-  nodes : Array Node
+/-- A graph of steps `S`: its steps in evaluation order, a step's id being its position, and its
+outputs. `Graph` alone is a graph of nodes; a typed program (`IR.Program`) is a graph of its own
+steps. -/
+structure Graph (S : Type := Node) where
+  /-- The steps. -/
+  nodes : Array S
   /-- The outputs. -/
   outputs : Array Ref
   deriving DecidableEq, Repr
@@ -69,7 +75,7 @@ structure Graph where
 /-- The constants and custom programs of a graph, by node id. -/
 structure Payload (α : Type) [Storage α] where
   /-- The constant of a constant node. -/
-  const? : Nat → Option (Op.Value α) := fun _ => none
+  const? : Nat → Option (ErasedValue α) := fun _ => none
   /-- The checked program of a custom node. -/
   custom? : Nat → Option (Kernel.Program α) := fun _ => none
 
@@ -77,5 +83,12 @@ structure Payload (α : Type) [Storage α] where
 def Node.outs : Node → List Port
   | .input _ p | .const p => [p]
   | .op ⟨_, outs, _⟩ _ => outs
+
+/-- The ports each step of a graph produces, the targets of its references. -/
+class Ports (S : Type) where
+  /-- The ports of a step. -/
+  outs : S → List Port
+
+instance : Ports Node := ⟨Node.outs⟩
 
 end TorchLean.IR

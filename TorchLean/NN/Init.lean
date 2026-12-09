@@ -10,13 +10,13 @@ public import TorchLean.NN.Init.Scheme
 public import TorchLean.NN.ScalarTrainer.ParamList
 
 /-!
-# Runtime Initialization
+# Initialization plans
 
-Runtime initializers and shape-indexed initialization plans for executable modules. Applying a
-plan fills parameter storage with host tensors on CPU and with device buffers on CUDA. For a seeded
-scheme, a host tensor holds the parameter cast of each `TorchLean.Init.sampleAt` sample and a CUDA
-buffer holds each sample rounded once to nearest in its dtype, which for `Float32` and `Float`
-parameters is the host value.
+The initial state of a model is one shape-indexed plan, a seeded scheme or a supplied tensor for
+each parameter and buffer (`Init.Plan`). Its `Float` tensors are `Init.Plan.value`, and
+`ParamList.ofPlan` allocates the parameters on every runtime from that one value: the host holds
+its cast, and a CUDA run of binary32 or binary64 fills `zeros` and `ones` on the device and
+uploads every other value when the device first uses it, each entry rounded once to the dtype.
 -/
 
 @[expose] public section
@@ -30,17 +30,16 @@ namespace TorchLean
 
 open TorchLean.Tensor
 
-/-! ## Runtime Float Initializers -/
+/-! ## Initializers -/
 
 namespace Init
 
 /--
-Runtime initializer for a Float parameter.
-
-The usual `ObjectiveDef.initState` path stores initializers as typed Lean tensors. That is the
-right representation when the initial value itself is part of the Lean object being inspected.
-A large Float run is better served by runtime storage allocated from a compact initialization
-scheme. On CUDA the host tensor is then synchronized only when parameters are read back.
+The initializer of one parameter or buffer of shape `s`: a seeded scheme or a supplied tensor. Its
+`value` is the `Float` tensor the slot starts from, and every runtime allocates the slot from it
+(`Source.toParam`): the host holds the cast of `value`, and a CUDA run of binary32 or binary64
+uploads `value` when the device first uses it, or fills the buffer on the device for `zeros` and
+`ones`.
 
 The design mirrors the storage-first APIs used by mainstream runtimes:
 
@@ -50,165 +49,125 @@ The design mirrors the storage-first APIs used by mainstream runtimes:
 - PyTorch's meta-device / `to_empty` path separates "module structure exists" from "real storage is
   materialized", after which users initialize the parameters themselves:
   `https://docs.pytorch.org/docs/main/meta.html`.
-
-TorchLean keeps the semantic parameter type (`Tensor Float s`) available, and this runtime path
-lets CPU and CUDA execution fill real storage from the initializer.
 -/
-inductive Source where
-  /-- Flat index `i` of the seeded scheme `sch` receives the `Float`
-  `TorchLean.Init.sampleAt sch seed i` that `TorchLean.Init.tensor (α := Float) sch seed` stores
-  there, converted by the parameter cast on the host and rounded once to the dtype in a CUDA
-  buffer. PyTorch analogues: `torch.nn.init.zeros_`, `ones_`, `uniform_`, `normal_`,
-  `xavier_uniform_`, `kaiming_uniform_`. -/
+inductive Source (s : Shape) where
+  /-- Flat index `i` holds the `Float` `TorchLean.Init.sampleAt sch seed i`, as
+  `TorchLean.Init.tensor (α := Float) sch seed` stores it. PyTorch analogues:
+  `torch.nn.init.zeros_`, `ones_`, `uniform_`, `normal_`, `xavier_uniform_`,
+  `kaiming_uniform_`. -/
   | scheme (sch : Init.Scheme) (seed : Nat := 0)
-  /-- Exact row-major payload. Used for imported checkpoints or generated tensors. -/
-  | flat (values : FloatArray)
+  /-- A supplied tensor, such as an imported checkpoint or a generated table. -/
+  | tensor (value : Tensor Float s)
 
-/-- Validate one runtime initializer before it allocates or mutates parameter storage. -/
-def Source.validate (expectedSize : Nat) : Source → Except String Unit
+/-- Validate one initializer before it allocates parameter storage: the domain of a scheme. -/
+def Source.validate {s : Shape} : Source s → Except String Unit
   | .scheme sch _ => sch.validate
-  | .flat values =>
-      if values.size = expectedSize then
-        pure ()
-      else
-        throw s!"torch.runtimeInit: flat initializer length mismatch \
-          (expected {expectedSize}, got {values.size})"
+  | .tensor _ => pure ()
 
-/-- One runtime initializer for each parameter shape, in order. A plan selects how the Float
-runtime fills the parameter tensors on CPU or CUDA, and proofs concern only the tensors. -/
-abbrev Plan : List Shape → Type := Pack fun _ : Shape => Source
+/-- The `Float` tensor an initializer denotes: the samples of a scheme, or the supplied tensor. -/
+def Source.value {s : Shape} : Source s → Tensor Float s
+  | .scheme sch seed => Init.tensor sch seed
+  | .tensor value => value
+
+/-- One initializer for each parameter shape, in order: the initial state of a model. Its `Float`
+tensors are `Plan.value`, and `ParamList.ofPlan` allocates it on every runtime. -/
+abbrev Plan : List Shape → Type := Pack Source
 
 namespace Plan
 
-/-- Validate every initializer against its parameter shape before applying the plan. -/
+/-- Validate every initializer before applying the plan. -/
 def validate : {ss : List Shape} → Plan ss → Except String Unit
   | .nil, .nil => pure ()
-  | .cons shape shapes, .cons init rest => do
-      init.validate (Shape.size shape)
+  | .cons _ shapes, .cons init rest => do
+      init.validate
       validate (ss := shapes) rest
+
+/-- The initial state a plan denotes, as `Float` tensors. -/
+def value {ss : List Shape} (plan : Plan ss) : TensorPack Float ss :=
+  Pack.map Source.value plan
+
+/-- The plan that starts from the supplied tensors. -/
+def ofTensors {ss : List Shape} (values : TensorPack Float ss) : Plan ss :=
+  Pack.map Source.tensor values
+
+@[simp] theorem value_ofTensors {ss : List Shape} (values : TensorPack Float ss) :
+    (ofTensors values).value = values := by
+  induction values with
+  | nil => rfl
+  | cons x _ ih => exact congrArg (Pack.cons x) ih
+
+/-- The plan of a concatenation denotes the concatenation of the two plans' values. -/
+theorem value_append {ss ts : List Shape} (xs : Plan ss) (ys : Plan ts) :
+    value (Pack.append xs ys) = xs.value.append ys.value := by
+  induction xs with
+  | nil => rfl
+  | cons x _ ih => exact congrArg (Pack.cons x.value) ih
 
 end Plan
 
-/-- Host `Float` generated by a `Source` at a row-major flat index, before conversion to the
-parameter type. A scheme samples through `TorchLean.Init.sampleAt`, the values that
-`TorchLean.Init.tensor (α := Float)` stores. A flat payload fails, without a panic, at every index
-`idx ≥ values.size`. -/
-def sampleFloatAt : Source → Nat → Except String Float
-  | .scheme sch seed, idx => .ok (Init.sampleAt sch seed idx)
-  | .flat values, idx =>
-      match values[idx]? with
-      | some value => .ok value
-      | none =>
-          .error s!"torch.runtimeInit: flat initializer index {idx} is outside its \
-            {values.size} values"
-
 /--
-Materialize an initializer as a host `FloatArray` of `n` values, once `Source.validate n` accepts
-it: the payload of a flat initializer, or the `sampleFloatAt` values of a scheme.
-
-CPU execution uses this path, and `cudaBufferOf` uploads its result for every initializer other
-than `zeros` and `ones`. A flat payload must hold `n` values, and any other size throws.
+Allocate a CUDA buffer of dtype `dtype` filled on the device with `0` or `1`, the value of
+`.scheme .zeros` or `.scheme .ones`, or `none` for any other initializer.
 -/
-def floatArrayOf (n : Nat) (init : Source) : IO FloatArray := do
-  IO.ofExcept (init.validate n)
-  match init with
-  | .flat values => pure values
-  | _ =>
-      let mut out : Array Float := Array.mkEmpty n
-      for i in [0:n] do
-        let value ← IO.ofExcept (sampleFloatAt init i)
-        out := out.push value
-      pure (FloatArray.mk out)
-
-/--
-Allocate a CUDA buffer of `n` elements for a `Source`.
-
-`zeros` and `ones` are filled on the device. Any other initializer uploads `floatArrayOf n init`,
-so each element is that host sample rounded once to `dtype`.
--/
-def cudaBufferOf (n : Nat) (init : Source)
-    (dtype : LibTorch.Dtype := .float32) :
-    IO LibTorch.Buffer := do
-  let some n32 := Bytes.toUInt32? n
+def Source.cudaFill? {s : Shape} (init : Source s)
+    (dtype : LibTorch.DType) : IO (Option LibTorch.Buffer) := do
+  let some n := Bytes.toUInt32? (Shape.size s)
     | throw <| IO.userError
-        s!"torch.runtimeInit: tensor too large for CUDA buffer API ({n} elements)"
+        s!"torch.init: tensor too large for CUDA buffer API ({Shape.size s} elements)"
   match init with
-  | .scheme .zeros _ => LibTorch.Buffer.zerosIO n32 dtype
-  | .scheme .ones _ => LibTorch.Buffer.fullIO n32 1.0 dtype
-  -- Sampling on the device would round intermediates in `dtype` and call the device's `log` and
-  -- `cos`, so the host samples are uploaded and each is rounded once.
-  | _ => LibTorch.Buffer.ofFloatArrayIO (← floatArrayOf n init) dtype
-
-/-- Materialize a runtime initializer as a normal host tensor. Used for CPU execution. -/
-def hostTensorOf {α : Type} [Storage α]
-    (cast : Float → α) {s : Shape} (init : Source) :
-    IO (Tensor α s) := do
-  let n := Shape.size s
-  let values ← floatArrayOf n init
-  let some tensor := (Tensor.from values).reshape? s
-    | throw <| IO.userError
-        s!"torch.runtimeInit: initializer length mismatch (expected {n}, got {values.size})"
-  pure <| Tensor.map cast tensor
-
-/-- Apply a plan after the public entrypoint has validated every initializer. -/
-def applyPlanUnchecked {α : Type} [Storage α] [TensorTransfer α]
-    (cast : Float → α) (options : Session.Config) :
-    {ss : List Shape} → ParamList α ss → Plan ss → IO Unit
-  | .nil, .nil, .nil => pure ()
-  | .cons s ss, .cons p ps, .cons init rest => do
-      if options.usesCUDA then
-        let dtype ← TensorTransfer.dtype (α := α)
-        let buf ← cudaBufferOf (Shape.size s) init dtype
-        Param.setCUDAValue (α := α) (sh := s) p
-          { s := s, buf := buf }
-      else
-        let t ← hostTensorOf cast (s := s) init
-        Param.setHostValue (α := α) (sh := s) p t
-      applyPlanUnchecked (α := α) cast (options := options) (ss := ss) ps rest
+  | .scheme .zeros _ => some <$> LibTorch.Buffer.zerosIO n dtype
+  | .scheme .ones _ => some <$> LibTorch.Buffer.fullIO n 1.0 dtype
+  | _ => pure none
 
 /--
-Apply a shape-indexed initialization plan to an already-created parameter list.
+Allocate one parameter that holds `Tensor.map cast init.value`, with `cast` the supplied `cast?` or
+`ofFloat`.
 
-The shape list appears on both sides of the type:
-
-```lean
-TorchLean.ParamList α ss → Init.Plan ss → IO Unit
-```
-
-The complete plan is validated before any parameter is mutated, so an invalid later initializer
-cannot leave the module partially initialized.
+The host holds that tensor, with one exception: a trainable parameter in a CUDA run, with no
+`cast?` and a scalar whose transfer supports deferred initialization
+(`TensorTransfer.deferredInitial`: binary32 and binary64), starts on the device. `zeros` and
+`ones` are filled there, and any other value stays unconverted (`Param.createDeferred`) until the
+device first uses it, when its binary64 entries are uploaded and each is rounded once to the dtype,
+as `ofFloat` rounds it, or until the host reads it. No host copy of such a model's weights is
+built. Before a fill on the device the runtime is validated as `Session.create` validates it
+(`Session.Config.validateForSession`), so a run with no usable device fails with the error that
+creating the session would raise. Such a scalar has a native transfer, for which
+`Session.Config.forScalar` returns the options unchanged, so both checks validate the same options.
+A state tensor that is not trainable, a frozen parameter or a buffer such as a normalization's
+running statistics, is converted on the host, so that buffer updates read its current host copy.
 -/
-def applyPlan {α : Type} [Storage α] [TensorTransfer α]
-    (cast : Float → α) (options : Session.Config) {ss : List Shape}
-    (parameters : ParamList α ss) (plan : Plan ss) : IO Unit := do
-  IO.ofExcept plan.validate
-  applyPlanUnchecked (α := α) cast options parameters plan
+def Source.toParam {α : Type} [Storage α] [FromFloat α] [TensorTransfer α] {s : Shape}
+    (init : Source s) (requiresGrad : Bool) (runtime : Session.Config)
+    (cast? : Option (Float → α) := none) : IO (Param α s) := do
+  if requiresGrad && cast?.isNone && runtime.isCUDA &&
+      TensorTransfer.deferredInitial (α := α) then
+    if init matches .scheme .zeros _ | .scheme .ones _ then
+      runtime.validateForSession (TensorTransfer.dtype? (α := α))
+    match ← init.cudaFill? (← TensorTransfer.dtype (α := α)) with
+    | some buffer =>
+        let parameter ← Param.createDeferred (α := α) none
+        Param.setCUDAValue parameter { shape := s, buffer }
+        pure parameter
+    | none => Param.createDeferred (some init.value)
+  else
+    Param.create (Tensor.map (cast?.getD (ofFloat (α := α))) init.value)
+      (requiresGrad := requiresGrad)
 
 end Init
 
-/-- Check a model's static contract in order: one `requiresGrad` flag per state shape (the error
-names `kind`), the configuration verdict `config`, and `Init.Plan.validate` on `plan` when it
-is given. The first failing check's error is returned. -/
-def validateStatic (kind : String) {stateShapes : List Shape} (requiresGrad : Array Bool)
-    (config : Except String Unit) (plan : Option (Init.Plan stateShapes)) :
-    Except String Unit := do
-  unless requiresGrad.size = stateShapes.length do
-    throw s!"{kind}: expected {stateShapes.length} requiresGrad flags, got {requiresGrad.size}"
-  config
-  match plan with
-  | some plan => plan.validate
-  | none => pure ()
-
-/-- `validateStatic` succeeds exactly when there is one `requiresGrad` flag per state shape,
-`config` succeeds and `plan`, when given, validates. -/
-theorem validateStatic_eq_ok {kind : String} {stateShapes : List Shape} {requiresGrad : Array Bool}
-    {config : Except String Unit} {plan : Option (Init.Plan stateShapes)} :
-    validateStatic kind requiresGrad config plan = .ok () ↔
-      requiresGrad.size = stateShapes.length ∧ config = .ok () ∧
-        ∀ p, plan = some p → p.validate = .ok () := by
-  unfold validateStatic
-  by_cases h : requiresGrad.size = stateShapes.length <;>
-    rcases config with e | ⟨⟩ <;> rcases plan with _ | p <;>
-    simp [h, bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw]
+/--
+Allocate parameters from an initialization plan and the roles of the state tensors
+(`ParamList.ofPack`): each holds `Tensor.map cast` of its initializer's value, with `cast` the
+supplied `cast?` or `ofFloat`, allocated on `runtime` by `Init.Source.toParam`, trainable exactly
+when its role is. The complete plan is validated before any parameter is allocated, and the
+runtime before each fill on the device, so that a plan that fills nothing there, such as an empty
+or a frozen plan or one with a supplied `cast?`, needs no CUDA runtime.
+-/
+def ParamList.ofPlan {α : Type} [Storage α] [FromFloat α] [TensorTransfer α] {ss : List Shape}
+    (plan : Init.Plan ss) (roles : StateRoles ss := .all .trainable)
+    (runtime : Session.Config := {}) (cast? : Option (Float → α) := none) :
+    IO (ParamList α ss) := do
+  IO.ofExcept plan.validate
+  ParamList.ofPack plan roles (make := fun init flag => init.toParam flag runtime cast?)
 
 end TorchLean

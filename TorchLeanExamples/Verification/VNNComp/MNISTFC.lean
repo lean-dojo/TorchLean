@@ -32,7 +32,8 @@ Run (Lean):
 
 open TorchLean.Tensor
 
-namespace TorchLean.Examples.VNNComp
+namespace TorchLeanExamples.Verification.VNNComp.MNISTFC
+open TorchLean
 
 open Lean
 open CROWN
@@ -88,7 +89,7 @@ structure Options where
   /-- Path to exported instance suite (`suite.json`). -/
   suite   : String := defaultSuitePath
   /-- Check at most this many instances, taken from the start of the suite. -/
-  max     : Nat := 30
+  maxInstances     : Nat := 30
   /--
   Bound propagation mode:
   - `ibp`: IBP only (fast, loose)
@@ -117,14 +118,14 @@ def usage : String :=
 /-- Parse CLI flags into `Options`. -/
 def parseArgs (args : List String) : Except String Options := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     throw usage
   let (weights, args) ← CLI.takeFlagValue args "weights" (default := defaultWeightsPath)
   let (suite, args) ← CLI.takeFlagValue args "suite" (default := defaultSuitePath)
   let (max, args) ← CLI.takeNatFlag args "max" (default := 30)
   let (mode, args) ← CLI.takeParsedFlag args "mode" (default := "ibp") Mode.parse
   CLI.checkNoArgs args
-  pure { weights := weights, suite := suite, max := max, mode := mode }
+  pure { weights := weights, suite := suite, maxInstances := max, mode := mode }
 
 /--
 Fail early when an external artifact is missing, with the full `usage` text appended, since a
@@ -141,15 +142,14 @@ def requireArtifact (label path : String) : IO Unit := do
 /--
 Load an exported MNIST-FC model from JSON weights.
 
-Every key `layers.<i>.weight` gives one layer, taken in increasing order of `i` and paired with
-`layers.<i>.bias`. Each weight matrix must be rectangular with finite entries, its bias must have
-one entry per row, and each layer's output dimension must equal the next layer's input dimension.
+Every key `layers.<i>.weight` defines one layer, taken in increasing order of `i` and paired
+with `layers.<i>.bias`. Each weight matrix must be rectangular with finite entries, its bias must
+have one entry per row, and each layer's output dimension must equal the next layer's input
+dimension.
 -/
 def loadWeights (path : String) : IO (Array (SomeLinear Float)) := do
   let j ← Json.readFile path
-  let _ ← IO.ofExcept <| Json.object "top-level" j
-  let some sd := PyTorch.loadWeights? j
-    | throw <| IO.userError "Weights JSON must be an object"
+  let sd ← IO.ofExcept <| Json.object "top-level" j
   IO.ofExcept (PyTorch.linearLayers sd)
 
 /--
@@ -158,7 +158,7 @@ feeds the first layer, each layer is `Op.linear` on its weight and bias constant
 follows every layer but the last, whose output is the graph's one output. Returns the graph, its
 payload and the input and output dimensions.
 -/
-def model (layers : Array (SomeLinear Float)) :
+def mlpGraph (layers : Array (SomeLinear Float)) :
     IO (IR.Graph × IR.Payload Float × Nat × Nat) := do
   let some first := layers[0]?
     | throw <| IO.userError "Empty layer array"
@@ -172,7 +172,7 @@ def model (layers : Array (SomeLinear Float)) :
 loose). -/
 def outputBoxIBP (G : IR.Graph) (P : IR.Payload Float) (xB : FlatBox Float) :
     IO (FlatBox Float) :=
-  IO.ofExcept <| (Op.outputBox? G (Op.runIBP G P (Op.inputSeeds G [xB])) 0).mapError
+  IO.ofExcept <| (BoundRun.outputBox G (Op.runIBP G P (Op.inputSeeds G [xB])) 0).mapError
     fun msg => s!"IBP produced no output box: {msg}"
 
 /-- Compute an output interval box by CROWN on the graph of registered operators: interval
@@ -189,68 +189,51 @@ def outputBoxCROWN (G : IR.Graph) (P : IR.Payload Float) (xB : FlatBox Float)
 Compute the per-node interval boxes for the backward objective pass.
 
 These are the IBP boxes, and when the input dimension is at most 64 we narrow every node's box by
-full CROWN (`Op.crownBoxes`: each node's box met with its backward affine bounds on the input box).
-In that case the box must have the `inDim` entries of graph input `0`.
+full CROWN (`Op.IntervalTable.crown`: each node's box met with its backward affine bounds on the
+input box). In that case the box must have the `inDim` entries of graph input `0`.
 -/
 def boxesForObjective (G : IR.Graph) (P : IR.Payload Float) (xB : FlatBox Float)
-    (inDim : Nat) : IO (Array (Option (FlatBox Float))) := do
-  let seeds := Op.inputSeeds G [xB]
-  let ibp0 := Op.runIBP G P seeds
+    (inDim : Nat) : IO (Op.IntervalTable G P xB) := do
+  let ibp0 := Op.IntervalTable.ibp G P xB
   -- Full CROWN on every node is too slow for large inputs in this compact checker, so those
   -- keep the IBP boxes.
   if inDim > 64 then
     return ibp0
   IO.ofExcept (ε := String) do
     unless xB.dim = inDim do throw "expected the box of graph input 0"
-    let some inputId := Op.inputId? G 0 | throw "the graph has no input 0"
-    pure (Op.crownBoxes G P { inputId, inputDim := xB.dim } seeds ibp0 xB)
+    ibp0.crown
 
 /--
-Try to refute one spec row `rowᵀ y <= rhs` with a backward CROWN objective bound.
-
-The objective is $\mathrm{obj}=\mathrm{row}$, and we lower-bound $\mathrm{row}^{\mathsf{T}}y$ over
-the input box. A lower bound strictly greater than `rhs` shows that no output reachable from the
-box satisfies the row.
--/
-def refutesRowByCROWNObjective
-    (G : IR.Graph) (P : IR.Payload Float) (xB : FlatBox Float)
-    (ibp : Array (Option (FlatBox Float))) (inDim outDim : Nat) (row : Tensor Float [outDim])
-    (rhs : Float) : IO Bool := do
-  let obj : FlatTensor Float := { n := outDim, v := row }
-  let outB ← IO.ofExcept do
-    unless xB.dim = inDim do throw "expected the box of graph input 0"
-    Op.backwardObjectiveBox? G P ibp xB 0 obj
-  let lo := getAtOrZero outB.lo [0]
-  pure (lo > rhs)
-
-/--
-Try to refute a VNNLIB disjunction-of-conjunctions spec with a CROWN objective bound for each row.
-The spec is refuted when every term has a row that `refutesRowByCROWNObjective` refutes, and a term
-whose width differs from the network output makes the result `false`.
+Row bounds by backward CROWN objective passes: each row of the network's output width `outDim` is
+lower-bounded over the input box `xB` by `Op.backwardObjectiveBox?` with the objective
+$\mathrm{obj}=\mathrm{row}$ over the table `T` built from `xB`. Rows of another width are not
+bounded, so a term of another width is not refuted.
 
 Bounding each row on its own keeps correlations between outputs that an output interval box loses.
 `Op.backwardObjectiveBox?` also meets each row bound with the row over the output's interval box,
 so it is never looser than that box bound.
 -/
+def objectiveRowBound {G : IR.Graph} {P : IR.Payload Float} {xB : FlatBox Float}
+    (T : Op.IntervalTable G P xB) (inDim outDim : Nat) :
+    TorchLean.VNNLib.RowBound IO Float := fun cols =>
+  if h : cols = outDim then
+    some fun row => do
+      let obj : FlatTensor Float := ⟨outDim, h ▸ row⟩
+      let outB ← IO.ofExcept do
+        unless xB.dim = inDim do throw "expected the box of graph input 0"
+        Op.backwardObjectiveBox? T obj
+      pure (getAtOrZero outB.box.lo [0])
+  else none
+
+/--
+Try to refute a VNNLIB disjunction-of-conjunctions spec with a CROWN objective bound for each row
+(`objectiveRowBound`), over the table of `boxesForObjective`.
+-/
 def refutedByCROWNObjectives
     (G : IR.Graph) (P : IR.Payload Float) (xB : FlatBox Float)
-    (inDim outDim : Nat) (spec : VNNComp.Property) : IO Bool := do
-  let ibp ← boxesForObjective G P xB inDim
-  for term in spec do
-    if hCols : term.cols = outDim then
-      let mut termRefuted := false
-      for i in List.finRange term.rows do
-        let row : Tensor Float [outDim] := hCols ▸ term.mat.unstack i
-        let rhsVal := term.rhs.getScalar i
-        let ok ← refutesRowByCROWNObjective G P xB ibp inDim outDim row rhsVal
-        if ok then
-          termRefuted := true
-          break
-      if !termRefuted then
-        return false
-    else
-      return false
-  return true
+    (inDim outDim : Nat) (spec : TorchLean.VNNLib.Property Float) : IO Bool := do
+  let table ← boxesForObjective G P xB inDim
+  spec.refutedBy (objectiveRowBound table inDim outDim)
 
 /--
 CLI entry point for `scripts/lake.sh exe verify -- vnncomp-mnistfc`. It checks the first `max`
@@ -259,7 +242,7 @@ instances.
 -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
   let options ← IO.ofExcept (parseArgs args)
@@ -267,18 +250,18 @@ def main (args : List String) : IO Unit := do
   requireArtifact "suite JSON" options.suite
   IO.println "== TorchLean VNN-COMP mini-suite: MNIST-FC (vnncomp2022) =="
   let layers ← loadWeights options.weights
-  let instances0 ← VNNComp.loadSuite options.suite
-  let instances := instances0.take options.max
-  let (g, P, inDim, outDim) ← model layers
+  let instances0 ← VNNLib.loadSuite options.suite
+  let instances := instances0.take options.maxInstances
+  let (g, P, inDim, outDim) ← mlpGraph layers
   IO.println s!"[mnist_fc] layers={layers.size} nodes={g.nodes.size} inDim={inDim} outDim={outDim}"
   IO.println s!"[mnist_fc] instances={instances.size} mode={options.mode}"
 
   let mut numericallyRefuted : Nat := 0
   let mut unknown : Nat := 0
   for inst in instances do
-    if inst.input.dim != inDim then
+    if inst.inputBox.dim != inDim then
       throw <| IO.userError s!"Instance {inst.id}: input dim mismatch"
-    let xB := inst.input
+    let xB := inst.inputBox
     let isRefuted ←
       if options.mode = .crownObj then
         refutedByCROWNObjectives g P xB inDim outDim inst.property
@@ -288,7 +271,7 @@ def main (args : List String) : IO Unit := do
             outputBoxCROWN g P xB inDim
           else
             outputBoxIBP g P xB
-        pure (VNNComp.refutedByOutputBox box inst.property)
+        pure (inst.property.refutedBy (TorchLean.VNNLib.RowBound.ofBox box)).run
     if isRefuted then
       numericallyRefuted := numericallyRefuted + 1
     else
@@ -298,4 +281,4 @@ def main (args : List String) : IO Unit := do
     (s!"[mnist_fc] numerically_refuted={numericallyRefuted} unknown={unknown} " ++
       s!"(mode={options.mode}; outward-rounded host Float; not a Lean safety theorem)")
 
-end TorchLean.Examples.VNNComp
+end TorchLeanExamples.Verification.VNNComp.MNISTFC

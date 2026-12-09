@@ -34,7 +34,7 @@ def forward {σ τ : Shape} {α : Type} [TorchLean.Storage α]
     (model : TypedGraphModel stateShapes σ τ α)
     (state : TensorPack α stateShapes)
     (input : Tensor α σ) : Tensor α τ :=
-  TypedGraph.WithData.forward model (d := ()) <|
+  TypedGraph.forward model (d := ()) <|
     Pack.append (ss₁ := stateShapes) (ss₂ := [σ])
       state (Pack.singleton input)
 
@@ -46,7 +46,7 @@ def jvp {σ τ : Shape} {α : Type} [TorchLean.Storage α]
     (model : TypedGraphModel stateShapes σ τ α)
     (state stateTangent : TensorPack α stateShapes)
     (input inputTangent : Tensor α σ) : Tensor α τ :=
-  TypedGraph.WithData.jvp model (d := ())
+  TypedGraph.jvp model (d := ())
     (Pack.append (ss₁ := stateShapes) (ss₂ := [σ])
       state (Pack.singleton input))
     (Pack.append (ss₁ := stateShapes) (ss₂ := [σ])
@@ -63,7 +63,7 @@ def vjp {σ τ : Shape} {α : Type} [TorchLean.Storage α] [Add α] [Zero α]
     (state : TensorPack α stateShapes)
     (input : Tensor α σ) (outputGradient : Tensor α τ) :
     TensorPack α stateShapes × Tensor α σ :=
-  let gradients := TypedGraph.WithData.vjp model (d := ())
+  let gradients := TypedGraph.vjp model (d := ())
     (Pack.append (ss₁ := stateShapes) (ss₂ := [σ])
       state (Pack.singleton input))
     outputGradient

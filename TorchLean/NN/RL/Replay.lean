@@ -8,16 +8,17 @@ module
 
 public import TorchLean.NN.RL.Transition
 public import TorchLean.Tensor.Random
-public import TorchLean.NN.RL.Environment
 
 /-!
 # Experience Replay Buffers
 
-A small typed replay buffer for off-policy value learning (DQN, Double DQN, DDPG, TD3 and SAC).
-Transitions are `TorchLean.RL.Transition` values, so one buffer cannot mix observation shapes
-or action spaces. The buffer is a bounded FIFO array, which is enough for examples, tests and
-simple training loops. Sampling is a pure function of `(seed, counter)`, so a run draws the same
-minibatches each time it is replayed inside Lean.
+A small typed replay buffer for off-policy learning (DQN, Double DQN, DDPG, TD3, SAC and
+AlphaZero). A buffer holds items of one type: `TorchLean.RL.Transition` values for the value
+learners, with `Fin n` for discrete actions and `Tensor α [d]` for continuous ones, and the
+self-play positions of `RL.Search.AlphaZero`. The buffer is a bounded FIFO array, which is enough
+for examples, tests and simple training loops. Sampling is a
+pure function of `(seed, counter)`, so a run draws the same minibatches each time it is replayed
+inside Lean.
 
 Prioritized replay needs a priority tree and importance-sampling weights, and is not implemented
 here.
@@ -27,7 +28,7 @@ last $N$ transitions and samples uniformly from them. `push` drops the oldest tr
 capacity, and `sampleRandom` draws with replacement. A draw reduces a 64-bit SplitMix64 word
 modulo the size, so over all $2^{64}$ words each index has probability within $2^{-64}$ of
 $1/\mathrm{size}$. The FIFO facts are proved in `TorchLean.NN.RL.Replay.Capacity`
-(`Buffer.push_size_of_full`, `Buffer.push_contents_of_full` and the rest). Sampling has no
+(`Buffer.size_items_push_of_full`, `Buffer.toList_items_push_of_full` and the rest). Sampling has no
 theorem or test.
 
 References:
@@ -44,88 +45,68 @@ References:
 
 namespace TorchLean
 namespace RL
+
 namespace Replay
-
 open TorchLean.Tensor
-
-variable {α : Type} [Storage α] [Context α]
-variable {obsShape : Shape} {nActions : Nat}
+variable {Item : Type}
 
 /--
-Replay transition from a Gym-style observed step, with `done` set from `terminated` alone.
-
-A step cut off by a time limit has a successor state whose value the TD target should bootstrap
-from, so it is stored with `done = false`. The PPO rollout makes the same split between its
-bootstrap and continuation masks. A validated `TorchLean.RL.Boundary.Transition` is an
-`ObservedTransition` over `Float`, so it converts as is.
--/
-def ofObservedTransition
-    (t : RL.ObservedTransition (Tensor α obsShape) (Fin nActions) α) :
-    Transition α obsShape nActions :=
-  { state := t.observation
-    action := t.action
-    reward := t.reward
-    nextState := t.nextObservation
-    done := t.terminated }
-
-/--
-Bounded FIFO replay buffer.
+Bounded FIFO replay buffer: at most `capacity` items, oldest first. `empty` and `push` are its
+only constructions, so no buffer holds more items than its capacity.
 
 A buffer with `capacity = 0` is disabled: every push leaves it empty.
 -/
-structure Buffer (α : Type) [Storage α]
-    (obsShape : Shape) (nActions : Nat) where
-  /-- Maximum number of transitions retained. -/
+structure Buffer (Item : Type) where
+  /-- Maximum number of items retained. -/
   capacity : Nat
-  /-- Stored transitions, oldest first. -/
-  items : Array (Transition α obsShape nActions)
-  deriving Inhabited
+  /-- Stored items, oldest first. -/
+  items : Array Item
+  /-- The buffer holds at most `capacity` items. -/
+  size_le : items.size ≤ capacity
 
 namespace Buffer
 
 /-- Create an empty replay buffer with the requested capacity. -/
-def empty (capacity : Nat) : Buffer α obsShape nActions :=
-  { capacity := capacity, items := #[] }
+def empty (capacity : Nat) : Buffer Item :=
+  { capacity := capacity, items := #[], size_le := Nat.zero_le _ }
 
-/-- Current number of stored transitions. -/
-def size (b : Buffer α obsShape nActions) : Nat :=
+instance : Inhabited (Buffer Item) := ⟨empty 0⟩
+
+/-- Current number of stored items. -/
+def size (b : Buffer Item) : Nat :=
   b.items.size
 
-/-- `true` iff the buffer contains no transitions. -/
-def isEmpty (b : Buffer α obsShape nActions) : Bool :=
-  b.items.isEmpty
+/-- Dropping the oldest item after a push leaves at most `capacity` items. -/
+theorem size_extract_push_le (b : Buffer Item) (t : Item) :
+    ((b.items.push t).extract 1 (b.items.push t).size).size ≤ b.capacity := by
+  have := b.size_le
+  simp only [Array.size_extract, Array.size_push, Nat.min_self]
+  omega
 
-/-- `true` iff the buffer has reached its configured capacity. -/
-def isFull (b : Buffer α obsShape nActions) : Bool :=
-  b.capacity != 0 && b.items.size ≥ b.capacity
-
-/--
-Append one transition, dropping the oldest one when the buffer is full. A buffer that satisfies
-`items.size ≤ capacity` before the push satisfies it after.
--/
-def push (b : Buffer α obsShape nActions) (t : Transition α obsShape nActions) :
-    Buffer α obsShape nActions :=
+/-- Append one item, dropping the oldest one when the buffer is full. -/
+def push (b : Buffer Item) (t : Item) :
+    Buffer Item :=
   if b.capacity = 0 then
-    { b with items := #[] }
+    { b with items := #[], size_le := Nat.zero_le _ }
   else
     let withNew := b.items.push t
-    if withNew.size ≤ b.capacity then
-      { b with items := withNew }
+    if hRoom : withNew.size ≤ b.capacity then
+      { b with items := withNew, size_le := hRoom }
     else
-      { b with items := withNew.extract 1 withNew.size }
+      { b with items := withNew.extract 1 withNew.size, size_le := size_extract_push_le b t }
 
-/-- Push a batch of transitions in order. -/
-def pushMany (b : Buffer α obsShape nActions) (ts : Array (Transition α obsShape nActions)) :
-    Buffer α obsShape nActions :=
+/-- Push a batch of items in order. -/
+def pushMany (b : Buffer Item)
+    (ts : Array Item) : Buffer Item :=
   ts.foldl (fun acc t => acc.push t) b
 
 /--
-`batchSize` transitions read in order from index `start`, wrapping around the end of the buffer
+`batchSize` items read in order from index `start`, wrapping around the end of the buffer
 (entry `k` is `items[(start + k) % size]`). Tests and simple off-policy examples use it where
 reproducibility matters more than random sampling. An empty buffer gives an empty batch.
 -/
-def sampleContiguous (b : Buffer α obsShape nActions) (start batchSize : Nat) :
-    Array (Transition α obsShape nActions) :=
+def sampleContiguous (b : Buffer Item) (start batchSize : Nat) :
+    Array Item :=
   if h : b.items.size = 0 then
     #[]
   else
@@ -136,7 +117,7 @@ def sampleContiguous (b : Buffer α obsShape nActions) (start batchSize : Nat) :
       return out
 
 /--
-Pseudo-random sample of `batchSize` transitions, drawn with replacement and determined by
+Pseudo-random sample of `batchSize` items, drawn with replacement and determined by
 `(seed, counter)`. Draw `k` reads index
 `Random.sampleNat (Random.keyOf seed (counter + k)) 0 size`, an integer computation
 with no rounding.
@@ -144,8 +125,8 @@ with no rounding.
 The result pairs the batch with the next counter, `counter + batchSize`, which the caller passes
 to the following call. An empty buffer gives an empty batch and the counter unchanged.
 -/
-def sampleRandom (b : Buffer α obsShape nActions) (seed counter batchSize : Nat) :
-    Nat × Array (Transition α obsShape nActions) :=
+def sampleRandom (b : Buffer Item) (seed counter batchSize : Nat) :
+    Nat × Array Item :=
   if h : b.items.size = 0 then
     (counter, #[])
   else

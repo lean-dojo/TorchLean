@@ -66,6 +66,18 @@ jobs:
           sudo apt-get clean
           rm -rf ~/.cache/mathlib
           df -h
+          # Lake runs thousands of jobs, each with a reserved thread stack, and starts `git` and
+          # DocGen by forking. With the runner's default limits that fork fails with "not enough
+          # memory" while memory is free, so allow overcommit and more memory mappings, and add
+          # swap for a real memory peak on the runner's 16 GB.
+          sysctl vm.overcommit_memory vm.max_map_count
+          sudo sysctl -w vm.overcommit_memory=1 vm.max_map_count=1048576
+          sudo swapoff -a
+          sudo fallocate -l 16G /mnt/torchlean-swap
+          sudo chmod 600 /mnt/torchlean-swap
+          sudo mkswap /mnt/torchlean-swap
+          sudo swapon /mnt/torchlean-swap
+          free -h
 
       - name: Install elan
         if: inputs.rebuild_lean_docs

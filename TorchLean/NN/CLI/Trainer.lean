@@ -14,10 +14,11 @@ public import TorchLean.NN.Trainer.Run
 # Trainer Runtime Flags
 
 Command-line parsing for `Trainer.RunConfig`, for applications that accept training runtime
-settings. `Trainer.RunConfig.parse` reads the flags `--arithmetic`, `--device` and `--show-backend`
-and returns every other argument to the caller. `Trainer.RunConfig.parseCommandLine` parses a whole
-command line, and `CLI.Training.RunOptions.trainOptions` builds the options that `Trainer.train`
-takes.
+settings. `Trainer.RunConfig.parse` reads the flags `--arithmetic`, `--precision`, `--mixed`,
+`--device` and `--show-backend` and returns every other argument to the caller; `--mixed bfloat16`
+or `--mixed binary16` selects the compute format of mixed precision (`RunConfig.mixed`).
+`Trainer.RunConfig.parseCommandLine` parses a whole command line, and
+`CLI.Training.RunOptions.toTrainOptions` builds the options that `Trainer.train` takes.
 -/
 
 @[expose] public section
@@ -27,25 +28,29 @@ namespace TorchLean.Trainer.RunConfig
 /-- Parse the runtime flags in `arguments` over `base` and return the configuration together with
 the unused arguments. A setting without a flag keeps its value from `base`.
 
-A `--device` flag also clears the backend profile of `base`, so that profile cannot override the
-device chosen on the command line. Complex arithmetic is rejected.
+A `--device` flag selects the maintained profile of that device in place of `base`'s backend.
+Complex arithmetic is rejected.
 -/
 def parse (arguments : List String) (base : Trainer.RunConfig := {}) :
     Except String (Trainer.RunConfig × List String) := do
   let (selection, remainingArguments) ←
-    Module.RuntimeFlags.parse arguments base.arithmetic
+    CLI.RuntimeFlags.parse arguments base.arithmetic base.precision
+  let (mixedText?, remainingArguments) ← CLI.takeFlagValue? remainingArguments "mixed"
+  let mixed ← match mixedText? with
+    | some text => some <$> Precision.parse text
+    | none => pure base.mixed
   if selection.arithmetic == .complex then
     throw <|
       "TorchLean.Trainer: supervised training supports native or IEEE arithmetic; " ++
         "complex arithmetic requires an explicit complex-valued training API"
-  let hasDevice := CLI.hasFlagValue arguments "device"
-  let device := if hasDevice then selection.device else base.device
-  let backendProfile? := if hasDevice then none else base.backendProfile?
+  let backend : Backend.Selection :=
+    if CLI.isFlagPresent arguments "device" then .maintained selection.device else base.backend
   pure
     ({ base with
         arithmetic := selection.arithmetic
-        device
-        backendProfile?
+        precision := selection.precision
+        mixed
+        backend
         showBackend := selection.showBackend || base.showBackend },
       remainingArguments)
 
@@ -65,7 +70,7 @@ namespace TorchLean.CLI.Training.RunOptions
 /-- Build the `Trainer.TrainOptions` that `Trainer.train` takes from parsed run options. The step
 count, batch size, log destination and CUDA memory sampling interval come from `runOptions`.
 `enableLog := false` disables the log, and `logEvery`, `logTitle` and `logNotes` pass through. -/
-def trainOptions
+def toTrainOptions
     (runOptions : CLI.Training.RunOptions)
     (enableLog : Bool := true)
     (logEvery : Nat := 0)

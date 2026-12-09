@@ -15,7 +15,8 @@ public import TorchLean.NN.Backend.Registry
 A `Backend.Profile` bundles the choices that move together: build availability, the
 kernel-selection policy and the ordered implementation tables. Downstream APIs pass one profile
 around, which keeps device availability, provider preference and the permission to accept
-trusted-boundary evidence in step.
+trusted-boundary evidence in step. A run's `Backend.Selection` is the maintained profile of a device
+or a profile the caller supplies, and its device is that profile's.
 -/
 
 @[expose] public section
@@ -50,12 +51,13 @@ def withImplementations (p : Profile) (impls : Array Implementation) : Profile :
     implementations :=
       impls ++ p.implementations.filter (fun old => !names.contains old.name) }
 
-/-- Select capsules for registered operators with the profile's implementations, availability and
-kernel policy, after `Registry.validate` has checked the implementation names. -/
+/-- Select capsules for registered operators under the profile's kernel policy from those of its
+implementations that its availability admits, after `Registry.validate` has checked the
+implementation names. -/
 def planOps (p : Profile) (ops : Array (Σ ins outs, Op ins outs)) :
     Except String KernelPlan := do
   Registry.validate p.implementations
-  Backend.planOpsAvailable p.policy p.availability p.implementations ops
+  Backend.planOps p.policy (p.availability.filter p.implementations) ops
 
 /-- The maintained CPU profile `checked_cpu`, which runs the reference table under the `checked`
 assurance policy and records VJPs on the TorchLean tape. -/
@@ -97,15 +99,42 @@ def libTorchCUDA : Profile :=
 
 /-- The maintained execution profile of a device: `checkedCPU` for the CPU and `libTorchCUDA` for
 CUDA. -/
-def maintainedForDevice? : Device → Option Profile
-  | .cpu => some checkedCPU
-  | .cuda => some libTorchCUDA
+def maintainedForDevice : Device → Profile
+  | .cpu => checkedCPU
+  | .cuda => libTorchCUDA
 
 /-- Whether this profile registers an implementation table for its selected device. -/
-def hasDeviceImplementation (profile : Profile) : Bool :=
+def isDeviceImplemented (profile : Profile) : Bool :=
   profile.implementations.any fun impl => impl.device == profile.policy.device
 
 end Profile
+
+/-- The backend a run executes on: the maintained profile of a device, or a complete profile the
+caller supplies. Either way the run's device is the one its profile's policy names. -/
+inductive Selection where
+  /-- The maintained profile of `device` (`Profile.maintainedForDevice`). -/
+  | maintained (device : Device)
+  /-- A profile that chooses its device, provider preference, assurance policy, VJP ownership,
+  target availability and implementation tables together. -/
+  | supplied (profile : Profile)
+  deriving Repr
+
+namespace Selection
+
+/-- The profile a selection runs. -/
+def profile : Selection → Profile
+  | .maintained device => Profile.maintainedForDevice device
+  | .supplied profile => profile
+
+/-- The device a selection runs on, its profile's. -/
+def device (selection : Selection) : Device :=
+  selection.profile.policy.device
+
+/-- The maintained profile of a device runs on that device. -/
+@[simp] theorem device_maintained (device : Device) : (maintained device).device = device := by
+  cases device <;> rfl
+
+end Selection
 
 end Backend
 end TorchLean

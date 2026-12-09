@@ -5,7 +5,7 @@ defaultTargets = ["TorchLeanPython"]
 [[require]]
 name = "TorchLean"
 path = "../.."
-options = { cuda = "false", sharedRuntime = "true" }
+options = { cuda = "false", sharedRuntime = "true", torchleanBuildDir = ".lake/build-cpu" }
 
 [[require]]
 name = "nerodia"

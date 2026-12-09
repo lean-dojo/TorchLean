@@ -21,9 +21,12 @@ open Informal
 
 #doc (Manual) "Tensors and Graphs" =>
 
-A layer whose input is `[d]` composes with a preceding layer only when that layer produces `[d]`.
-The tensor definition and its coordinate laws state those dimensions; the registered operator
-table and graph carry them through the computation.
+This part covers the scalar contexts, the tensor type `Tensor α s`, the registered operators, the
+sequential model syntax and the operator-graph IR. Shapes appear in the types of tensors and of
+operator ports, so most shape agreement is checked during elaboration. The theorems state what
+the types alone don't give: reshaping laws, the Euclidean structure on real tensors, adjointness of
+the linear contraction, agreement of sequential models with their specifications, and shape
+soundness of IR execution.
 
 :::group "tensor_foundations"
 Scalar operations, tensor shapes, and the algebra used by model specifications.
@@ -42,29 +45,28 @@ natural and rational casts as the field. It also identifies Boolean equality wit
 requires a positive default epsilon. We prove the instance for `ℝ`. Transcendental constants and
 the total power operation stay unconstrained.
 
-This separation lets executable scalar types provide operations without claiming field laws that
-rounded arithmetic can't satisfy. A theorem using `LawfulContext` can transfer the listed
-operations to Mathlib's field structure, but it has to state any further hypotheses about
-logarithms, exponentials, or powers itself, because the class doesn't supply those analytic facts.
+Executable scalar types can therefore provide the operations without claiming field laws that
+rounded arithmetic doesn't satisfy. A theorem with a `LawfulContext` hypothesis can transfer the
+listed operations to Mathlib's field structure, but it must state any hypotheses about logarithms,
+exponentials or powers itself.
 :::
 
 :::definition "shape_indexed_tensors" (parent := "tensor_foundations") (lean := "TorchLean.Tensor")
 `TorchLean.Shape` is `List Nat` (dimensions outermost first), and it indexes `TorchLean.Tensor α s`,
-so tensor dimensions are present in the type. Each value stores one row-major buffer with a proof
-that its length equals the shape's element count. `Storage α` selects packed `FloatArray` storage
-for `Float`, `ByteArray` for `UInt8`, and ordinary arrays for other scalars. The first two store
-unboxed entries, but a general array may contain boxed values, so a flat tensor doesn't imply a
-contiguous block of unboxed scalars for every element type. Proofs observe this same value through
-coordinate lookup, while the storage invariant doesn't prove the correctness of native C or CUDA
-implementations.
+so tensor dimensions are part of the type. A tensor is one row-major buffer together with the field
+`size_eq`, which states that the buffer's length equals the shape's element count. `Storage α`
+selects packed `FloatArray` storage for `Float`, `ByteArray` for `UInt8`, and ordinary arrays for
+other scalars. The first two store unboxed entries; a general array may hold boxed values. Proofs
+read the buffer through coordinate lookup, and the storage invariant says nothing about the
+correctness of native C or CUDA implementations.
 :::
 
 :::definition "shape_well_formedness" (parent := "tensor_foundations") (lean := "TorchLean.Shape.Positive")
-A shape is well formed when every one of its dimensions is positive.
+`Shape.Positive s` holds when every dimension of `s` is positive.
 
-An empty list of dimensions satisfies this condition (it describes one scalar coordinate), whereas
-a shape with a zero axis has no elements and fails it. That's why positivity of total size is a
-useful hypothesis for a mean or a normalization denominator.
+The empty shape satisfies it (it has one scalar coordinate), and a shape with a zero axis, which
+has no elements, does not. Positivity is the usual hypothesis for a mean or a normalization
+denominator.
 :::
 
 :::definition "broadcast_compatibility" (parent := "tensor_foundations") (lean := "TorchLean.Shape.CanBroadcastTo")
@@ -72,60 +74,72 @@ useful hypothesis for a mean or a normalization denominator.
 :::
 
 :::theorem "well_formed_shape_has_elements" (parent := "tensor_foundations") (lean := "TorchLean.Shape.size_pos_of_positive")
-A {uses "shape_well_formedness"}[well-formed shape] has positive total size.
+`Shape.size_pos_of_positive`: if `s.Positive`, that is, if `s` is a
+{uses "shape_well_formedness"}[well-formed shape], then $`0 < \mathtt{Shape.size}\ s`.
 :::
 
 :::proof "well_formed_shape_has_elements"
-We recurse over the {uses "shape_well_formedness"}[list of axes], using positivity of every
-dimension.
+Induction over the {uses "shape_well_formedness"}[list of dimensions]; the size of `n :: s` is
+$`n \cdot \mathtt{Shape.size}\ s`, a product of positive factors.
 :::
 
 :::theorem "flatten_round_trip" (parent := "tensor_foundations") (lean := "TorchLean.Tensor.reshape_reshape_self")
-Rebuilding a flattened {uses "shape_indexed_tensors"}[shape-indexed tensor] at its original shape
-returns that tensor.
+`Tensor.reshape_reshape_self`: for a {uses "shape_indexed_tensors"}[tensor] `x : Tensor α s` and a
+shape `t` with `s.size = t.size`, reshaping `x` to `t` and then back to `s` returns `x`. Flattening
+is the case `t = [s.size]`.
 :::
 
 :::proof "flatten_round_trip"
-Flattening and rebuilding preserve the same certified row-major scalar sequence. We reduce the
-proof to the inverse laws for the tensor representation's zero-copy reshape.
+Two reshapes compose to one (`Tensor.reshape_reshape`), and reshaping to the original shape is the
+identity (`Tensor.reshape_rfl`). Both laws hold by `rfl`, because `Tensor.reshape` keeps the buffer
+and changes only the shape index.
 :::
 
 :::definition "tensor_euclidean_structure" (parent := "tensor_foundations") (lean := "TorchLean.Tensor.toEuclidean")
-`toEuclidean` is a linear equivalence between the real tensor representation at a shape and the
-Euclidean space indexed by its coordinates. We induce the `NormedAddCommGroup` and
-`InnerProductSpace ℝ` instances on real {uses "shape_indexed_tensors"}[tensors] along it, so a real
-tensor is a finite-dimensional inner-product space without a second representation.
+`toEuclidean s` is a linear equivalence between `Tensor ℝ s` and `EuclideanSpace ℝ (Shape.Coord s)`,
+the Euclidean space indexed by the coordinates of `s`. The `NormedAddCommGroup` and
+`InnerProductSpace ℝ` instances on real {uses "shape_indexed_tensors"}[tensors] are induced along
+it, so a real tensor is a finite-dimensional inner-product space without a second representation.
 
-Coordinates give the connection: each tensor entry becomes the corresponding coordinate of the
-Euclidean vector, and the inverse reconstructs those entries. So the induced norm is about the same
-values that tensor operations use, and analytic statements can use Mathlib's normed-space API
-without introducing a separate tensor conversion into every theorem.
+Each tensor entry is the corresponding coordinate of the Euclidean vector (`toEuclidean_apply`), and
+the inverse rebuilds the entries from the coordinates. The induced norm is therefore a norm on the
+values that tensor operations compute, and analytic statements use Mathlib's normed-space API
+directly.
 :::
 
 :::theorem "tensor_inner_product_formula" (parent := "tensor_foundations") (lean := "TorchLean.Tensor.inner_eq_sum")
-Under the {uses "tensor_euclidean_structure"}[induced structure], the inner product of two real
-tensors is the sum of their coordinatewise products, and the tensor library's norm lemmas follow
-from this formula.
+`Tensor.inner_eq_sum`: under the {uses "tensor_euclidean_structure"}[induced structure], for real
+tensors `x y : Tensor ℝ s`,
+
+$$`\langle x, y\rangle = \sum_{i} x_i\, y_i,`
+
+the sum over all coordinates `i` of `s`. The pullback lemmas of `TorchLean.NN.FDeriv` compute
+inner products through this formula.
 :::
 
 :::proof "tensor_inner_product_formula"
-We transport the inner product along {uses "tensor_euclidean_structure"}[`toEuclidean`], where it's
-the Euclidean sum.
+The inner product is the Euclidean one transported along
+{uses "tensor_euclidean_structure"}[`toEuclidean`] (`inner_eq_inner_toEuclidean`), and
+`PiLp.inner_apply` expands it as a coordinate sum.
 :::
 
-:::theorem "tensor_linear_adjointness" (parent := "tensor_foundations") (lean := "TorchLean.Tensor.dot_contract_matVec")
-Matrix-vector multiplication satisfies the dot-product adjoint identity used by the linear-layer
-gradient rule for {uses "shape_indexed_tensors"}[typed tensors] over a commutative semiring.
+:::theorem "tensor_linear_adjointness" (parent := "tensor_foundations") (lean := "TorchLean.Tensor.dot_contract_matvec")
+`Tensor.dot_contract_matvec`: over a commutative semiring, for
+{uses "shape_indexed_tensors"}[typed tensors] `W : Tensor α [m, n]`, `dLdy : Tensor α [m]` and
+`dx : Tensor α [n]`,
+
+$$`\langle dLdy,\ W\,dx\rangle = \langle dLdy^{\top} W,\ dx\rangle,`
+
+where the left contraction is the matrix-vector product and the right one the vector-matrix
+product. This is the identity behind the input cotangent of the linear layer.
 :::
 
 :::proof "tensor_linear_adjointness"
-We expand {uses "shape_indexed_tensors"}[the typed tensor operations] into finite sums and
-rearrange those sums.
+We expand {uses "shape_indexed_tensors"}[the typed tensor operations] into finite double sums and
+exchange the order of summation.
 
-For an input perturbation `dx` and output cotangent `dLdy`, this moves the linear map from one side
-of the dot product to the other (the resulting input cotangent has the input width). The semiring
-hypotheses justify rearranging exact sums, but this identity alone doesn't bound rounded
-reductions.
+The semiring laws justify rearranging exact sums. The identity says nothing about rounded
+reductions, whose result depends on the summation order.
 :::
 
 :::definition "registered_operators" (parent := "tensor_foundations") (lean := "TorchLean.Op")
@@ -140,7 +154,7 @@ of integer words.
 with a {uses "scalar_context"}[scalar context]: the forward map on
 {uses "shape_indexed_tensors"}[typed tensors], the dense pullback, and the node a recorder
 prepares from the runtime flags of its inputs. An operator whose scalar lacks a capability it
-needs has no rule there.
+needs has no rule at that scalar.
 :::
 
 :::group "graph_representations"
@@ -153,11 +167,15 @@ its parameters and buffers as `stateShapes`. Models are built from the identity 
 followed by a model, and each layer carries one forward program over the operation interface.
 :::
 
-:::definition "sequential_pure_semantics" (parent := "graph_representations") (lean := "TorchLean.nn.Sequential.eval")
-Pure interpretation runs the forward program of {uses "sequential_syntax"}[a sequential model]
-under the pure interpreter, on {uses "shape_indexed_tensors"}[typed parameter and input tensors]
-passed in as arguments, using {uses "scalar_context"}[scalar-polymorphic operations]. It returns
-zeros where an operator has no rule.
+:::definition "sequential_pure_semantics" (parent := "graph_representations") (lean := "TorchLean.nn.Sequential.functionalCall")
+`functionalCall` checks {uses "sequential_syntax"}[a sequential model] and runs its forward program
+under the pure interpreter, in a given mode (evaluation by default), on
+{uses "shape_indexed_tensors"}[typed parameter and input tensors] passed as arguments, using
+{uses "scalar_context"}[scalar-polymorphic operations]. A model that fails its checks returns their
+error. For a model that passes, the forward runs under the checked pure interpreter, which fails at
+an operator with no rule and at an argument outside an operator's domain. Where every operation
+succeeds, the result is the model's meaning `forwardState` under the total pure interpreter, which
+returns zeros where an operator has no rule.
 :::
 
 :::definition "sequential_runtime_translation" (parent := "graph_representations") (lean := "TorchLean.nn.Sequential.forward")
@@ -165,56 +183,70 @@ For {uses "sequential_syntax"}[a sequential model], the forward program is an ex
 TorchLean program over {uses "scalar_context"}[the same scalar operations]. Eager execution runs
 it, and `nn.Sequential.lowerToTypedGraph` records it as a typed graph.
 
-Values shared inside a layer are bound once in its program and read by later operations, so model
-syntax has no separate sharing construct. Typed graphs and the IR below keep their own references
-between nodes.
+A value used twice inside a layer is bound once in its program and read by later operations, so
+the model syntax needs no separate sharing construct. Typed graphs and the IR below keep explicit
+references between nodes.
 :::
 
-:::definition "sequential_mlp_model" (parent := "graph_representations") (lean := "TorchLean.Examples.Sequential.MLP.model")
-This {uses "sequential_syntax"}[sequential] MLP composes two linear layers with an intervening
-ReLU, and its parameter shapes fix the order and shapes of both weights and biases.
+:::definition "sequential_mlp_model" (parent := "graph_representations") (lean := "TorchLean.MLP.sequential")
+`MLP.sequential inDim hidDim outDim activation` is the {uses "sequential_syntax"}[sequential] MLP
+made of a linear layer `inDim → hidDim` (weight seed `0`), the activation (ReLU by default) and a
+linear layer `hidDim → outDim` (weight seed `1`). Its state shapes fix the order and shapes of both
+weights and biases.
 :::
 
-:::theorem "sequential_mlp_spec_alignment" (parent := "graph_representations") (lean := "TorchLean.Examples.Sequential.MLP.eval_model")
-Evaluating the {uses "sequential_mlp_model"}[sequential MLP] on the weights and biases of two
-linear layers gives the same tensor as the hand-written two-layer MLP specification.
+:::theorem "sequential_mlp_spec_alignment" (parent := "graph_representations") (lean := "TorchLean.MLP.forwardState_sequential")
+`MLP.forwardState_sequential`: at every scalar with `Storage` and `Context`, for every activation
+kind `act`, linear layers `l1 : Linear α inDim hidDim` and `l2 : Linear α hidDim outDim`, and input
+`x`, the meaning of the {uses "sequential_mlp_model"}[sequential MLP] in evaluation mode on the
+state `W₁, b₁, W₂, b₂` of `l1` and `l2` is
 
-Both sides receive the same parameter tensors and input. This result identifies two descriptions of
-that forward computation, but it doesn't compare separately trained models or establish that an
-optimizer reaches particular weights. Initialization alignment below addresses the distinct
-question of how the initial parameter pack is assembled.
+$$`\mathtt{Linear.forward}\ l_2\ (\mathit{act}\ (\mathtt{Linear.forward}\ l_1\ x)).`
+
+At ReLU this is the hand-written two-layer MLP specification.
+
+Both sides receive the same parameter tensors and input, so the theorem identifies two
+descriptions of one forward computation. It says nothing about training. Initialization is the
+separate theorem below.
 :::
 
 :::proof "sequential_mlp_spec_alignment"
 Under {uses "sequential_pure_semantics"}[the pure interpretation] the linear operator's rule is the
-linear specification and the ReLU operator's rule is the tensor ReLU, so both sides for
-{uses "sequential_mlp_model"}[the MLP] reduce to the same two linear layers with an intervening
-ReLU.
+linear specification and an activation operator's rule is `Activation.Kind.apply` of its kind, so
+the meaning of {uses "sequential_mlp_model"}[the MLP] unfolds to the two linear layers with the
+activation between them (`Activation.Kind.forward_id`).
 :::
 
-:::theorem "sequential_mlp_initialization_alignment" (parent := "graph_representations") (lean := "TorchLean.Examples.Sequential.MLP.initState_model")
-For the {uses "sequential_mlp_model"}[sequential MLP], the initial state is that of a linear layer
-with weight seed `0` followed by that of a linear layer with weight seed `1`.
+:::theorem "sequential_mlp_initialization_alignment" (parent := "graph_representations") (lean := "TorchLeanExamples.DeepDives.Sequential.MLP.initState_mlp")
+`initState_mlp`: for all dimensions, the initial state of the
+{uses "sequential_mlp_model"}[sequential MLP] at ReLU is the initial state of the linear layer
+`inDim → hidDim` with weight seed `0` followed by that of the linear layer `hidDim → outDim` with
+weight seed `1`.
 :::
 
 :::proof "sequential_mlp_initialization_alignment"
-A composed model's initial state appends its layers' initial states in order (ReLU has none). Both
-biases are initialized to zero.
+By `rfl`: a composed model's initial state appends its layers' initial states in order, and the
+activation layer has none. Both linear layers use the default `Linear.Config`, whose bias scheme is
+`.zeros`.
 :::
 
-:::theorem "sequential_classifier_alignment" (parent := "graph_representations") (lean := "TorchLean.nn.Sequential.eval_classifier")
-For every {uses "sequential_syntax"}[sequential feature model], evaluating the classifier built on
-it, with the feature model's state followed by the head's weights and bias, gives the linear
-specification of the head applied to the flattened feature output.
+:::theorem "sequential_classifier_alignment" (parent := "graph_representations") (lean := "TorchLean.nn.Sequential.forwardState_classifier")
+`nn.Sequential.forwardState_classifier`: at every scalar with `Storage` and `Context`, for every
+{uses "sequential_syntax"}[sequential feature model] `features : nn.Sequential σ φ`, feature state,
+head `head : Linear α φ.size outputSize` and input `x`, the classifier built on `features`, run in
+evaluation mode on the feature state followed by the head's weight and bias, returns
+`Linear.forward head` applied to the feature output reshaped to a vector.
 :::
 
 :::proof "sequential_classifier_alignment"
 Evaluation of a composed model is evaluation of its parts in sequence
-(`TorchLean.nn.Sequential.eval_comp`). Flattening is a reshape, and the head's forward program is
-the linear specification under {uses "sequential_pure_semantics"}[the pure interpretation].
+(`TorchLean.nn.Sequential.forwardState_comp`). The head is a reshape followed by one affine layer,
+and under {uses "sequential_pure_semantics"}[the pure interpretation] it is the batched linear
+specification at every leading shape (`TorchLean.nn.Sequential.forwardState_classifierHead`), here
+at the empty one.
 :::
 
-:::definition "ir_shape_validation" (parent := "graph_representations") (lean := "TorchLean.Port.accepts")
+:::definition "ir_shape_validation" (parent := "graph_representations") (lean := "TorchLean.Port.isCompatibleWithSource")
 A port is an element sort and a shape, and each registered operator is typed by its input and
 output ports, so a graph of registered operators stores no output shape to infer. Shape validation
 compares ports: an output can feed an input at the same port, and an output of the model's scalar
@@ -222,44 +254,45 @@ can feed an input of the same shape that holds it without a gradient (frozen or 
 :::
 
 :::definition "ir_structural_predicate" (parent := "graph_representations") (lean := "TorchLean.IR.Graph.WellFormed")
-A graph of registered operators is well formed when every operator node has one reference per input
-port (in port order), each naming an existing output of an earlier node at a port its input
-{uses "ir_shape_validation"}[accepts], and passes its operator's check, and every graph output
-names an existing output. Graph inputs and constants are well formed.
+`Graph.WellFormed g` holds when every operator node has one reference per input port (in port
+order), each naming an existing output of an earlier node at a port its input
+{uses "ir_shape_validation"}[accepts], every operator node passes its operator's check, and every
+graph output names an existing output. Graph inputs and constants are always well formed.
 :::
 
 :::definition "ir_structural_validation" (parent := "graph_representations") (lean := "TorchLean.IR.Graph.check")
-This diagnostic checker tests the conditions of the {bpref "ir_structural_predicate"}[structural
-predicate] node by node and returns the first one that fails as an error message.
-`TorchLean.IR.Graph.check_ok_iff` proves that the checker succeeds exactly on the well-formed
-graphs.
+`Graph.check` tests the conditions of the {bpref "ir_structural_predicate"}[structural predicate]
+node by node and returns the first failure as an error message.
+`TorchLean.IR.Graph.check_ok_iff` proves `g.check = .ok () ↔ g.WellFormed`.
 :::
 
 :::definition "ir_denotation" (parent := "graph_representations") (lean := "TorchLean.IR.Graph.run")
-IR execution evaluates the nodes in order into a table of each node's outputs at their ports
-({uses "shape_indexed_tensors"}[shape-tagged tensor values]): a graph input or a constant from the
+`Graph.run` evaluates the nodes in order into a table of each node's outputs at their ports
+({uses "shape_indexed_tensors"}[shape-tagged tensor values]). A graph input or a constant from the
 supplied payload is read at its port, and an operator is applied to the outputs its references
-name using {uses "scalar_context"}[scalar-polymorphic operations]. The first error stops the run.
+name, using {uses "scalar_context"}[scalar-polymorphic operations]. The first error stops the run.
 :::
 
 :::theorem "ir_shape_soundness" (parent := "graph_representations") (lean := "TorchLean.IR.Graph.run_ports")
-Whenever {uses "ir_denotation"}[a run] succeeds, entry `j` of its table is a list of values at
-exactly the ports of node `j`: every value has its node's declared element sort and shape. No check
-is needed first: an operator's output ports are part of its type, and reading a graph input or a
-constant at its port fails unless the value has that port's shape.
+`IR.Graph.run_ports`: if {uses "ir_denotation"}[a run] succeeds,
+`g.run payload inputs = .ok values`, and node `j` is `n` with table entry `values[j]? = some vs`,
+then `vs.map Sigma.fst = n.outs`:
+every value in entry `j` has the element sort and shape that node `j` declares. No prior call of
+`Graph.check` is needed, because an operator's output ports are part of its type and reading a
+graph input or a constant at a port fails unless the value has that port's shape.
 
-This theorem is about the runs that succeed. It doesn't say that a run succeeds for every payload
-or input.
+The theorem is about successful runs. It doesn't say that a run succeeds for every payload or
+input.
 :::
 
 :::proof "ir_shape_soundness"
 Each node's evaluation returns values at the ports the node declares
-(`TorchLean.IR.Node.eval_ports`), and an induction over the nodes follows the run as it appends
-them.
+(`TorchLean.IR.Node.eval_ports`), and induction over the nodes follows the run as it appends them.
 :::
 
 :::theorem "ir_denotation_shape" (parent := "graph_representations") (lean := "TorchLean.IR.Graph.run_size")
-Whenever {uses "ir_denotation"}[a run] succeeds, its table has one entry per node.
+`IR.Graph.run_size`: if {uses "ir_denotation"}[a run] succeeds,
+`g.run payload inputs = .ok values`, then `values.size = g.nodes.size`.
 :::
 
 :::definition "operator_graph" (parent := "graph_representations") (lean := "TorchLean.IR.Graph")

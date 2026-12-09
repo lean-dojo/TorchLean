@@ -32,11 +32,11 @@ attribute [converges]
   ContractingWith.tendsto_iterate_fixedPoint
   ContractingWith.apriori_dist_iterate_fixedPoint_le
   ContractingWith.aposteriori_dist_iterate_fixedPoint_le
-  GD.tendsto_iterate_of_q_lt_one
-  GD.dist_sq_iterate_le_of_q_nonneg
-  GD.q_nonneg_of_le
-  GD.q_lt_one_of_mul_sq_lt
-  GD.q_lt_one_of_lt_div
+  optim.GD.tendsto_iterate_of_contractionFactor_lt_one
+  optim.GD.dist_sq_iterate_le_of_contractionFactor_nonneg
+  optim.GD.contractionFactor_nonneg_of_le
+  optim.GD.contractionFactor_lt_one_of_mul_sq_lt
+  optim.GD.contractionFactor_lt_one_of_lt_div
 
 add_aesop_rules safe tactic (rule_sets := [Converges]) (by positivity)
 add_aesop_rules safe tactic (rule_sets := [Converges]) (by linarith)

@@ -58,7 +58,7 @@ deriving DecidableEq, Repr
 /-- Configuration for a Transformer encoder over patches from a `d`-dimensional spatial domain. -/
 structure ViT.EncoderConfig (d : Nat) where
   /-- Number of channels in each input sample. -/
-  inputChannels : Nat
+  inChannels : Nat
   /-- Extent of each spatial axis. -/
   spatial : Tensor Nat [d]
   /-- Convolution that extracts and embeds patches. -/
@@ -89,8 +89,8 @@ structure ViT.Config (d : Nat) extends ViT.EncoderConfig d where
 
 namespace ViT.EncoderConfig
 
-/-- Transformer block settings shared by encoder validation and construction. -/
-def block {d : Nat} (config : ViT.EncoderConfig d) : TransformerBlock.Config :=
+/-- Encoder-layer settings shared by encoder validation and construction. -/
+def layer {d : Nat} (config : ViT.EncoderConfig d) : TransformerEncoderLayer.Config :=
   { headCount := config.headCount
     headWidth := config.headWidth
     feedForwardWidth := config.feedForwardWidth
@@ -105,14 +105,14 @@ def block {d : Nat} (config : ViT.EncoderConfig d) : TransformerBlock.Config :=
 /-- Validate patch extraction and the complete Transformer template before allocating parameters. -/
 def validate {d : Nat} (config : ViT.EncoderConfig d)
     (kind : String := "ViT") : Except String Unit := do
-  if config.inputChannels = 0 then
+  if config.inChannels = 0 then
     throw s!"{kind}: input channel count must be positive"
   if config.spatial.prod = 0 then
     throw s!"{kind}: input spatial dimensions must be positive"
-  config.patchEmbedding.validate config.inputChannels config.spatial (kind := kind)
+  config.patchEmbedding.validate config.inChannels config.spatial (kind := kind)
   if (config.patchEmbedding.convOutputSpatial config.spatial).prod = 0 then
     throw s!"{kind}: patch embedding must produce at least one patch"
-  config.block.validate (kind := kind)
+  config.layer.validate (kind := kind)
 
 end ViT.EncoderConfig
 
@@ -151,7 +151,7 @@ def ViT.EncoderConfig.flattenedWidth {d : Nat} (config : ViT.EncoderConfig d) : 
 /-- Input shape for any caller-supplied batch shape. -/
 abbrev ViT.EncoderConfig.inputShape {d : Nat} (config : ViT.EncoderConfig d)
     (batchShape : Shape := []) : Shape :=
-  batchShape ++ (Shape.dim config.inputChannels (config.spatial.to Shape))
+  batchShape ++ (Shape.dim config.inChannels (config.spatial.to Shape))
 
 /-- Patch tensor produced by the embedding convolution. -/
 abbrev ViT.EncoderConfig.patchShape {d : Nat} (config : ViT.EncoderConfig d)
@@ -185,8 +185,7 @@ def patchesToTokens {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape
     Layer (config.patchShape batchShape) (config.patchTokenShape batchShape) :=
   { kind := "ViT.PatchesToTokens"
     stateShapes := []
-    initState := .nil
-    requiresGrad := #[]
+    init := .nil
     forward := fun _ {α} _ _ =>
       fun {m} _ _ =>
         fun x => (show m (Ops.Ref
@@ -215,17 +214,13 @@ def prependClassToken {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Sha
       (config.patchTokenShape batchShape)
       (batchShape ++ [1 + config.patchCount, config.patchEmbedding.outChannels]) :=
   let tokenShape : Shape := [1, config.patchEmbedding.outChannels]
-  let initialToken : Tensor Float tokenShape :=
-    Tensor.zeros (α := Float) tokenShape
   let core : Sequential
       [config.patchCount, config.patchEmbedding.outChannels]
       [1 + config.patchCount, config.patchEmbedding.outChannels] :=
     nn.Sequential.fromLayer
       { kind := "ViT.ClassToken"
         stateShapes := [tokenShape]
-        initState := TorchLean.Pack.singleton initialToken
-        runtimeInit := some (.cons (.scheme .zeros) .nil)
-        requiresGrad := #[true]
+        init := .cons (.scheme .zeros) .nil
         forward := fun _ {α} _ _ =>
           fun {m} _ _ =>
             fun classToken x =>
@@ -247,8 +242,7 @@ def tokensToChannels {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shap
   nn.Sequential.fromLayer
     { kind := "ViT.TokensToChannels"
       stateShapes := []
-      initState := .nil
-      requiresGrad := #[]
+      init := .nil
       forward := fun _ {α} _ _ =>
         fun {m} _ _ =>
           fun x =>
@@ -297,8 +291,7 @@ def firstToken {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := [
       nn.Sequential.fromLayer
         { kind := "ViT.FirstToken"
           stateShapes := []
-          initState := .nil
-          requiresGrad := #[]
+          init := .nil
           forward := fun _ {α} _ _ =>
             fun {m} _ _ =>
             fun x =>
@@ -339,7 +332,7 @@ def vitEncoder {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := [
   | .ok () => do
       let patchEmbedding ←
         conv config.spatial config.patchEmbedding
-          (batchShape := batchShape) (inputChannels := config.inputChannels)
+          (batchShape := batchShape) (inChannels := config.inChannels)
       let tokenPrefix :
           Sequential (config.patchTokenShape batchShape) (config.outputShape batchShape) :=
         match hPooling : config.pooling with
@@ -354,18 +347,18 @@ def vitEncoder {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := [
       let positions ← learnedPositionalEmbedding batchShape
         (sequenceLength := config.sequenceLength)
         (embeddingWidth := config.patchEmbedding.outChannels)
-      let builtEncoder ← transformerStack
+      let builtEncoder ← transformerEncoder
         (sequenceLength := config.sequenceLength)
         (modelWidth := config.patchEmbedding.outChannels)
         { layerCount := config.layerCount
-          block := config.block }
+          layer := config.layer }
         (batchShape := batchShape)
       let encoder : Sequential
           (config.outputShape batchShape) (config.outputShape batchShape) := by
         simpa only [ViT.EncoderConfig.outputShape] using builtEncoder
       let builtNormalization ←
         layerNorm (batchShape ++ [config.sequenceLength])
-          (width := config.patchEmbedding.outChannels)
+          (normalized := [config.patchEmbedding.outChannels])
       let normalization : Sequential
           (config.outputShape batchShape) (config.outputShape batchShape) := by
         simpa [ViT.EncoderConfig.outputShape] using

@@ -22,10 +22,11 @@ Over a semiring, prefix summaries denote the same state as the left-to-right rec
 Floating-point addition is not associative, so a float scan evaluated in another order may round
 differently, and native kernels are outside these statements. The stateful scan and
 prefix-causality results keep the sequential step order and need no semiring laws, so they hold at
-every scalar type. `scanStates_eq_scalarAffineScan` makes each fiber of `Tensor.selectiveScan` a
-`scalarAffineScan`, so these results describe the operator itself, and
+every scalar type. Each fiber of `Tensor.selectiveScan` is the `scalarAffineScan` of its
+transitions (`StateSpace.scanStates`), so these results describe the operator itself, and
 `DiagonalSSM.scan_eq_selectiveScan` proves the array scan of a diagonal SSM equal to the operator's
-rows.
+rows, and `DiagonalSSM.projectedRun_eq_scan` expresses the projected runs of S4 and the diagonal
+Mamba block through that scan.
 -/
 
 @[expose] public section
@@ -70,12 +71,18 @@ variable {α : Type}
   cases t₃
   simp [ScalarAffineTransition.compose, mul_add, mul_assoc, add_assoc]
 
+end ScalarAffineTransition
+
+section
+open TorchLean.StateSpace.ScalarAffineTransition
+variable {α : Type}
+
 /-- Zero is a fixed point of a homogeneous scalar transition. -/
-@[simp] theorem _root_.TorchLean.StateSpace.homogeneous_apply_zero [Semiring α] (a : α) :
+@[simp] theorem homogeneous_apply_zero [Semiring α] (a : α) :
     (ScalarAffineTransition.apply { a := a, b := 0 } 0) = 0 := by
   simp [ScalarAffineTransition.apply]
 
-end ScalarAffineTransition
+end
 
 /-- Seeding a scan with existing output preserves its state evolution and prepends that output. -/
 theorem scanArrayFrom_eq {State Input Output : Type}
@@ -233,39 +240,17 @@ theorem scalarAffineScan_append {α : Type} [Mul α] [Add α] (h0 : α)
         let nextState := transition.apply state
         (nextState, nextState)) h0 xs ys)
 
-/-- Each fiber of `Tensor.selectiveScan` is a scalar affine scan: the states of the transitions
-`h ↦ a t * h + b t * x t` from `initial`, in order, at every scalar. -/
-theorem scanStates_eq_scalarAffineScan {α : Type} [Context α] {n : Nat}
-    (a b x : Fin n → α) (initial : α) :
-    scanStates a b x initial =
-      (scalarAffineScan initial
-        (Array.ofFn fun t => (⟨a t, b t * x t⟩ : ScalarAffineTransition α))).toList := by
-  let tr : Fin n → ScalarAffineTransition α := fun t => ⟨a t, b t * x t⟩
-  let advance : α × Array α → ScalarAffineTransition α → α × Array α :=
-    fun result transition =>
-      (transition.apply result.1, result.2.push (transition.apply result.1))
-  let cons : α × List α → Fin n → α × List α := fun acc t =>
-    (a t * acc.1 + b t * x t, (a t * acc.1 + b t * x t) :: acc.2)
-  have harray : scalarAffineScan initial (Array.ofFn tr) =
-      ((List.finRange n).foldl (fun acc t => advance acc (tr t)) (initial, #[])).2 := by
-    change ((Array.ofFn tr).foldl advance (initial, #[])).2 = _
-    rw [← Array.foldl_toList, Array.toList_ofFn, List.ofFn_eq_map, List.foldl_map]
-  -- The list fold keeps the states newest first, so reversing it gives the array scan's order.
-  have hlist := List.foldl_hom (l := List.finRange n) (init := ((initial, #[]) : α × Array α))
-    (fun acc : α × Array α => (acc.1, acc.2.toList.reverse))
-    (g₁ := fun acc t => advance acc (tr t)) (g₂ := cons)
-    (fun acc t => by simp [cons, advance, tr, ScalarAffineTransition.apply])
-  change ((List.finRange n).foldl cons (initial, [])).2.reverse =
-    (scalarAffineScan initial (Array.ofFn tr)).toList
-  rw [harray]
-  simpa using congrArg (fun acc : α × List α => acc.2.reverse) hlist
+end StateSpace
+
+namespace Tensor
+open TorchLean.StateSpace
 
 /-- The entry of `Tensor.selectiveScan dim` at step `t` and the other indices `rest` is the state
 after step `t` of the scalar affine scan of that fiber. -/
-theorem _root_.TorchLean.Tensor.selectiveScan_apply {α : Type} [Storage α] [Context α] {s : Shape}
+theorem selectiveScan_apply {α : Type} [Storage α] [Context α] {s : Shape}
     (dim : Fin s.rank) (sharedA sharedB : Bool)
-    (a : Tensor α (Tensor.scanCoefficients s dim sharedA))
-    (b : Tensor α (Tensor.scanCoefficients s dim sharedB))
+    (a : Tensor α (Tensor.scanCoefficientShape s dim sharedA))
+    (b : Tensor α (Tensor.scanCoefficientShape s dim sharedB))
     (x : Tensor α s) (initial : Tensor α (s.eraseIdx dim.val))
     (t : Fin (s.axisSize dim.val)) (rest : Shape.Coord (s.eraseIdx dim.val)) :
     Tensor.selectiveScan dim sharedA sharedB a b x initial
@@ -275,10 +260,12 @@ theorem _root_.TorchLean.Tensor.selectiveScan_apply {α : Type} [Storage α] [Co
           Tensor.scanCoefficient dim sharedB b t' rest *
             x ((Shape.Coord.axisEquiv dim.val (shape := s)).symm
               (t', rest))⟩ :
-          ScalarAffineTransition α))).toList.getD t.val 0 := by
-  rw [← scanStates_eq_scalarAffineScan]
-  simp only [Tensor.selectiveScan, Tensor.Rep.get_ofFn,
-    Equiv.apply_symm_apply]
+          ScalarAffineTransition α))).getD t.val 0 := by
+  simp only [Tensor.selectiveScan_get, Equiv.apply_symm_apply, StateSpace.scanStates]
+
+end Tensor
+
+namespace StateSpace
 
 /-- Splitting the steps of a fiber: the states of the first `n` steps, then those of the last `k`
 steps from the state the first `n` reach. -/
@@ -294,14 +281,16 @@ theorem scanStates_append {α : Type} [Context α] {n k : Nat}
             (⟨a (t.castLE (Nat.le_add_right n k)),
               b (t.castLE (Nat.le_add_right n k)) * x (t.castLE (Nat.le_add_right n k))⟩ :
               ScalarAffineTransition α))) := by
-  rw [scanStates_eq_scalarAffineScan, scanStates_eq_scalarAffineScan,
-    scanStates_eq_scalarAffineScan, Array.ofFn_add, scalarAffineScan_append, Array.toList_append]
+  rw [scanStates, scanStates, scanStates, Array.ofFn_add, scalarAffineScan_append]
 
-namespace DiagonalSSM
+end StateSpace
+
+namespace Dynamics.DiagonalSSM
+open TorchLean.StateSpace
 
 /-- The scan of appended inputs is the scan of the prefix, then the scan of the suffix from the
 state the prefix reaches. -/
-theorem _root_.TorchLean.Dynamics.DiagonalSSM.scan_append {α : Type} [Storage α] [Add α]
+theorem scan_append {α : Type} [Storage α] [Add α]
     [Mul α] {dim : Nat} (m : Dynamics.DiagonalSSM α dim) (h0 : Tensor α [dim])
     (xs ys : Array (Tensor α [dim])) :
     m.scan h0 (xs ++ ys) = m.scan h0 xs ++ m.scan (xs.foldl m.step h0) ys := by
@@ -313,7 +302,7 @@ theorem _root_.TorchLean.Dynamics.DiagonalSSM.scan_append {α : Type} [Storage �
 
 /-- Channel `c` of the scan of a diagonal SSM is the scalar affine scan of the transitions
 `h ↦ A c * h + B c * x c` from `h0 c`. -/
-theorem _root_.TorchLean.Dynamics.DiagonalSSM.scan_map_apply {α : Type} [Storage α] [Add α]
+theorem scan_map_apply {α : Type} [Storage α] [Add α]
     [Mul α] {dim : Nat} (m : Dynamics.DiagonalSSM α dim) (h0 : Tensor α [dim])
     (xs : Array (Tensor α [dim])) (c : Shape.Coord [dim]) :
     (m.scan h0 xs).map (fun h => h c) = scalarAffineScan (h0 c)
@@ -339,32 +328,30 @@ theorem _root_.TorchLean.Dynamics.DiagonalSSM.scan_map_apply {α : Type} [Storag
 
 /-- The scan of a diagonal SSM is `Tensor.selectiveScan` of the stacked inputs along the step
 axis, with `A` and `B` shared over the steps, read row by row. -/
-theorem _root_.TorchLean.Dynamics.DiagonalSSM.scan_eq_selectiveScan {α : Type} [Storage α]
+theorem scan_eq_selectiveScan {α : Type} [Storage α]
     [Context α] {dim : Nat} (m : Dynamics.DiagonalSSM α dim) (h0 : Tensor α [dim])
     (xs : Array (Tensor α [dim])) :
     m.scan h0 xs = Array.ofFn (Tensor.unstack
       (Tensor.selectiveScan (s := [xs.size, dim]) ⟨0, Nat.zero_lt_two⟩ true true
-        m.A m.B (Tensor.dim fun t => xs[t]) h0)) := by
+        m.A m.B (Tensor.stackLeading fun t => xs[t]) h0)) := by
   apply Array.ext
   · simp
   · intro t hscan _
-    apply Tensor.Rep.ext
+    apply Tensor.ext
     intro c
     have hxs : t < xs.size := by simpa using hscan
     -- Channel `c` of row `t` on the left is entry `t` of the channel's scalar affine scan.
     have hleft : (m.scan h0 xs)[t] c = (scalarAffineScan (h0 c)
-        (xs.map fun x => (⟨m.A c, m.B c * x c⟩ : ScalarAffineTransition α))).toList.getD
-          t 0 := by
+        (xs.map fun x => (⟨m.A c, m.B c * x c⟩ : ScalarAffineTransition α))).getD t 0 := by
       rw [← Dynamics.DiagonalSSM.scan_map_apply m h0 xs c]
       simp [hxs]
     -- On the right it is the same entry, through the fiber of the operator along axis 0.
     have hright : Tensor.selectiveScan (s := [xs.size, dim]) ⟨0, Nat.zero_lt_two⟩ true
-        true m.A m.B (Tensor.dim fun t => xs[t]) h0 (⟨t, hxs⟩, c) =
+        true m.A m.B (Tensor.stackLeading fun t => xs[t]) h0 (⟨t, hxs⟩, c) =
         (scalarAffineScan (h0 c) (Array.ofFn fun t' : Fin xs.size =>
-          (⟨m.A c, m.B c * xs[t'] c⟩ : ScalarAffineTransition α))).toList.getD t 0 := by
-      rw [← scanStates_eq_scalarAffineScan]
-      simp only [Tensor.selectiveScan, Tensor.Rep.get_ofFn,
-        Tensor.dim_apply]
+          (⟨m.A c, m.B c * xs[t'] c⟩ : ScalarAffineTransition α))).getD t 0 := by
+      simp only [Tensor.selectiveScan, Tensor.get_ofCoordFn, Tensor.scanFibers_get,
+        Tensor.stackLeading_apply, StateSpace.scanStates]
       rfl
     have hmap : (xs.map fun x => (⟨m.A c, m.B c * x c⟩ : ScalarAffineTransition α)) =
         Array.ofFn fun t' : Fin xs.size =>
@@ -373,7 +360,41 @@ theorem _root_.TorchLean.Dynamics.DiagonalSSM.scan_eq_selectiveScan {α : Type} 
     rw [hleft, hmap, ← hright, Array.getElem_ofFn]
     simp only [Tensor.unstack_apply]
 
-end DiagonalSSM
+section Projected
+
+variable {α : Type} [Storage α] [Add α] [Mul α] [Zero α] {inputDim dim outputDim : Nat}
+
+/-- A projected run is the scan of the projected tokens: its final state is `step` folded over
+them and its outputs are the readouts of the scan's states, gated when `gate` is given, times
+`outProj`. -/
+theorem projectedRun_eq_scan (m : DiagonalSSM α dim) (inProj : Tensor α [dim, inputDim])
+    (outProj : Tensor α [outputDim, dim])
+    (gate : Option (Tensor α [inputDim] → Tensor α [dim])) (h0 : Tensor α [dim])
+    (xs : Array (Tensor α [inputDim])) :
+    m.projectedRun inProj outProj gate h0 xs =
+      ((xs.map (project inProj)).foldl m.step h0,
+        Array.zipWith (fun h x => m.projectedOutput outProj gate h x (project inProj x))
+          (m.scan h0 (xs.map (project inProj))) xs) := by
+  rcases xs with ⟨l⟩
+  unfold projectedRun
+  induction l generalizing h0 with
+  | nil => simp [DiagonalSSM.scan]
+  | cons x l ih =>
+    have split : (⟨x :: l⟩ : Array (Tensor α [inputDim])) = #[x] ++ ⟨l⟩ :=
+      Array.ext' (by simp)
+    rw [split, scanArray_append, Array.map_append, Array.foldl_append,
+      Dynamics.DiagonalSSM.scan_append, Array.zipWith_append (by simp)]
+    simp only
+    rw [show scanArray (m.projectedStep inProj outProj gate) h0 #[x] =
+      (m.step h0 (project inProj x), #[m.projectedOutput outProj gate
+        (m.step h0 (project inProj x)) x (project inProj x)]) from rfl, ih]
+    simp [DiagonalSSM.scan, scanArray, scanArrayFrom]
+
+end Projected
+
+end Dynamics.DiagonalSSM
+
+namespace StateSpace
 
 /--
 If $|a|\leq\rho$, the homogeneous transition $h\mapsto ah$ over $\mathbb{R}$ satisfies

@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Elementwise
+public import FloatLib.Numerics.Enclosure.Interval.Basic
 
 /-!
 # Directed-rounding primitives for interval propagation
@@ -21,13 +22,15 @@ the exact real operation.
 Two interfaces carry this:
 
 - `BoundOps` for directed elementary arithmetic, and
-- `NonlinearBoundOps` for interval transfers that a backend may not offer.
+- `NonlinearBoundOps` for interval transfers that a backend may not offer. A transfer takes and
+  returns a FloatLib `Interval α`, and `none` when the backend declines.
 
 `BoundOps` has no generic fallback on purpose: ordinary finite-precision arithmetic does not round
 in a fixed direction and must not slip into a sound bound-propagation path. `NonlinearBoundOps`
 has a conservative fallback for the bounded operations, but operations with unbounded ranges
 return `none` unless the scalar backend supplies an implementation. Soundness is a separate
-obligation, recorded by `LawfulNonlinearBoundOps`.
+obligation, recorded by `LawfulNonlinearBoundOps`. Neither interface promises exact algebra: a
+pass that reassociates scalar arithmetic asks for the evidence `LawfulContext α`.
 
 ## Where the operations are used
 
@@ -39,7 +42,7 @@ propagates bounds (IBP, affine, CROWN) also requires `[BoundOps α]` and uses
   - `TorchLean.Linear.evalOnBox`: the min/max over products and the accumulation use `BoundOps`.
   - `IBP.linear`: interval propagation through a linear layer uses `BoundOps`.
 - `TorchLean/Verify/CROWN/FlatBox/Transfer.lean`
-  - `boxAdd`, `boxSub`, `boxMulElem`: endpoint propagation uses `BoundOps`.
+  - `Box.add`, `Box.sub`, `Box.mul`: endpoint propagation uses `BoundOps`.
 
 Executable certificate replay relies on this separation. A backend may have directed binary
 arithmetic but no correctly rounded `exp` or `log`, and then the graph checker leaves the
@@ -48,7 +51,7 @@ corresponding node unresolved instead of treating an ordinary library call as an
 
 @[expose] public section
 
-open FloatLib.Numerics (MathFunctions)
+open FloatLib.Numerics (Interval MathFunctions)
 
 namespace TorchLean.CROWN
 
@@ -61,8 +64,8 @@ variable {α : Type} [Storage α] [Context α]
 affine and linear layers and for basic arithmetic nodes. A quantized backend joins bound
 propagation by providing a `BoundOps` instance for its scalar type.
 -/
-/-- Directed endpoint arithmetic, plus one capability flag, for computing interval and affine
-bounds. Soundness needs the separate laws of `LawfulBoundOps` for the chosen scalar. -/
+/-- Directed endpoint arithmetic for computing interval and affine bounds. Soundness needs the
+separate laws of `LawfulBoundOps` for the chosen scalar. -/
 class BoundOps (α : Type) [Storage α] [Context α] where
   /-- Addition directed downward, for lower endpoints. -/
   addDown : α → α → α
@@ -76,14 +79,13 @@ class BoundOps (α : Type) [Storage α] [Context α] where
   mulDown : α → α → α
   /-- Multiplication directed upward, for upper endpoints. -/
   mulUp   : α → α → α
-  /-- Whether ordinary scalar algebra may be reassociated without a rounding error. -/
-  exactReassociation : Bool := false
 
 namespace BoundOps
 
 /-- Endpoint arithmetic that does not round, for exact scalars such as `ℝ` and `ℚ` only: both
-directions are the scalar's own `+`, `-` and `*`, and affine reassociation is allowed. It is a
-definition and never an instance, so no rounded backend picks it up by accident. -/
+directions are the scalar's own `+`, `-` and `*`. It is a definition and never an instance, so no
+rounded backend picks it up by accident, and it promises no exact algebra: that is the evidence
+`LawfulContext α`. -/
 abbrev exact (α : Type) [Storage α] [Context α] : BoundOps α where
   addDown := (· + ·)
   addUp := (· + ·)
@@ -91,49 +93,52 @@ abbrev exact (α : Type) [Storage α] [Context α] : BoundOps α where
   subUp := (· - ·)
   mulDown := (· * ·)
   mulUp := (· * ·)
-  exactReassociation := true
 
 end BoundOps
 
 /-!
 ## Nonlinear enclosure operations
 
-`NonlinearBoundOps` is operational, like `BoundOps`: its methods compute endpoint pairs, and what
-those pairs mean is stated separately by `LawfulNonlinearBoundOps`. The proof layer establishes
+`NonlinearBoundOps` is operational, like `BoundOps`: its methods compute intervals, and what
+those intervals mean is stated separately by `LawfulNonlinearBoundOps`. The proof layer establishes
 those laws for the concrete implementations that checked workflows use. An external instance
 without a lawful instance stays inside the backend's trust boundary.
 -/
 
 /-- Interval enclosures for the nonlinear scalar operations a bound-propagation pass needs.
 
-Each method takes the endpoints of the input interval (division takes both operands' endpoints) and
-returns the endpoints of an enclosure of the image, or `none` when the backend declines to bound
-that input, for example a logarithm on an interval reaching zero. -/
+Each method takes the input interval (division takes both operands' intervals) and returns an
+enclosure of the image, or `none` when the backend declines to bound that input, for example a
+logarithm on an interval reaching zero. -/
 class NonlinearBoundOps (α : Type) [Storage α] [Context α] where
-  /-- Enclose `x / y` from the endpoints of `x` and then of `y`. -/
-  divBounds : α → α → α → α → Option (α × α)
-  /-- Enclose `exp x` on `[l, u]`. -/
-  expBounds : α → α → Option (α × α)
-  /-- Enclose `log x` on `[l, u]`. -/
-  logBounds : α → α → Option (α × α)
-  /-- Enclose `sqrt x` on `[l, u]`. -/
-  sqrtBounds : α → α → Option (α × α)
-  /-- Enclose `sigmoid x` on `[l, u]`. -/
-  sigmoidBounds : α → α → Option (α × α)
-  /-- Enclose `tanh x` on `[l, u]`. -/
-  tanhBounds : α → α → Option (α × α)
-  /-- Enclose `sin x` on `[l, u]`. -/
-  sinBounds : α → α → Option (α × α)
-  /-- Enclose `cos x` on `[l, u]`. -/
-  cosBounds : α → α → Option (α × α)
+  /-- Enclose `x / y` from the intervals of `x` and then of `y`. -/
+  divBounds : Interval α → Interval α → Option (Interval α)
+  /-- Enclose `exp x`. -/
+  expBounds : Interval α → Option (Interval α)
+  /-- Enclose `log x`. -/
+  logBounds : Interval α → Option (Interval α)
+  /-- Enclose `sqrt x`. -/
+  sqrtBounds : Interval α → Option (Interval α)
+  /-- Enclose `sigmoid x`. -/
+  sigmoidBounds : Interval α → Option (Interval α)
+  /-- Enclose `tanh x`. -/
+  tanhBounds : Interval α → Option (Interval α)
+  /-- Enclose `sin x`. -/
+  sinBounds : Interval α → Option (Interval α)
+  /-- Enclose `cos x`. -/
+  cosBounds : Interval α → Option (Interval α)
   /-- Uniform absolute bound for one last-axis layer-normalization row. -/
   layerNormAbsBound : Nat → Option α
 
-namespace NonlinearBoundOps
+namespace Interval
 
-/-- Whether the denominator interval `[lo, hi]` avoids zero: `0 < lo` or `hi < 0`. -/
-@[inline] def denominatorAvoidsZero (lo hi : α) : Bool :=
-  decide (lo > 0) || decide (0 > hi)
+/-- Whether the denominator interval `I` avoids zero: `0 < I.lo` or `I.hi < 0`. -/
+@[inline] def isSeparatedFromZero (I : Interval α) : Bool :=
+  decide (I.lo > 0) || decide (0 > I.hi)
+
+end Interval
+
+namespace NonlinearBoundOps
 
 /-- A coarse softplus enclosure that avoids evaluating an exponential.
 
@@ -144,27 +149,27 @@ endpoint can still overflow during directed addition. The graph checker can use 
 constant affine bound on every backend that supplies directed arithmetic. We derived the envelope
 by hand. `Activation.softplus_envelope_real` proves it over `ℝ`, and
 `Directed.softplusBounds_enclosure` proves the directed interval at every lawful backend. -/
-def softplusBounds [BoundOps α] (lo hi : α) : Option (α × α) :=
-  some (Context.maximum lo 0, BoundOps.addUp (Context.maximum hi 0) 1)
+def softplusBounds [BoundOps α] (I : Interval α) : Option (Interval α) :=
+  some ⟨Context.maximum I.lo 0, BoundOps.addUp (Context.maximum I.hi 0) 1⟩
 
-/-- Enclose safeLog using the complete input and epsilon intervals.
+/-- Enclose `safeLogSoftplus` using the complete input and epsilon intervals.
 
 The lower endpoint of `softplus(x) + epsilon` must be positive, and the check uses the supplied
 epsilon, including values smaller than the context default. A backend's logarithm transfer gives
 the first choice of bounds. If it is unavailable, `1 - 1/z ≤ log z ≤ z - 1` supplies a coarser
 enclosure using directed reciprocal and subtraction. Neither route evaluates an unbounded
-exponential. `Directed.safeLogBounds_enclosure` proves both routes. -/
-def safeLogBounds [BoundOps α] [NonlinearBoundOps α]
-    (lo hi epsilonLo epsilonHi : α) : Option (α × α) := do
-  let (softLo, softHi) ← softplusBounds lo hi
-  let sumLo := BoundOps.addDown softLo epsilonLo
-  let sumHi := BoundOps.addUp softHi epsilonHi
-  if sumLo > 0 then
-    match logBounds sumLo sumHi with
+exponential. `Directed.safeLogSoftplusBounds_enclosure` proves both routes. -/
+def safeLogSoftplusBounds [BoundOps α] [NonlinearBoundOps α]
+    (I epsilon : Interval α) : Option (Interval α) := do
+  let soft ← softplusBounds I
+  let sum : Interval α :=
+    ⟨BoundOps.addDown soft.lo epsilon.lo, BoundOps.addUp soft.hi epsilon.hi⟩
+  if sum.lo > 0 then
+    match logBounds sum with
     | some bounds => pure bounds
     | none => do
-        let (_, reciprocalHi) ← divBounds 1 1 sumLo sumHi
-        pure (BoundOps.subDown 1 reciprocalHi, BoundOps.subUp sumHi 1)
+        let reciprocal ← divBounds (.point 1) sum
+        pure ⟨BoundOps.subDown 1 reciprocal.hi, BoundOps.subUp sum.hi 1⟩
   else
     none
 
@@ -178,15 +183,17 @@ layer normalization return `none`, and a concrete backend with directed implemen
 them.
 -/
 instance (priority := 100) NonlinearBoundOps.conservative : NonlinearBoundOps α where
-  divBounds := fun _ _ _ _ => none
-  expBounds := fun _ _ => none
-  logBounds := fun _ _ => none
-  sqrtBounds := fun _ _ => none
-  sigmoidBounds := fun _ _ => some (0, 1)
-  tanhBounds := fun _ _ => some ((-1), 1)
-  sinBounds := fun _ _ => some ((-1), 1)
-  cosBounds := fun _ _ => some ((-1), 1)
+  divBounds := fun _ _ => none
+  expBounds := fun _ => none
+  logBounds := fun _ => none
+  sqrtBounds := fun _ => none
+  sigmoidBounds := fun _ => some ⟨0, 1⟩
+  tanhBounds := fun _ => some ⟨-1, 1⟩
+  sinBounds := fun _ => some ⟨-1, 1⟩
+  cosBounds := fun _ => some ⟨-1, 1⟩
   layerNormAbsBound := fun _ => none
+
+end TorchLean.CROWN
 
 /-!
 ## Host binary endpoints
@@ -205,42 +212,45 @@ the correct side of `x`. Neither `Float` nor `Float32` has a `LawfulBoundOps` in
 theorem states this bracket.
 -/
 
-namespace HostFloat
-
+namespace TorchLean.Numeric.HostFloat
+variable {α : Type} [Storage α] [Context α]
 open TorchLean.Numeric (Word)
-
 variable [Numeric.HostFloat α]
 
 omit [Storage α] in
 /-- IEEE 754-2019 `nextUp x`: the least host value above `x`, and `x` itself at `+∞` and at a
 NaN. -/
 @[inline] def nextUp (x : α) : α :=
-  if Context.isNaN x || x == Numeric.HostFloat.posInf then x
+  if Algebraic.isNaN x || x == Numeric.HostFloat.posInf then x
   else if x == 0 then Word.ofBits 1
-  else if Context.gtBool 0 x then Word.pred x
+  else if Context.isGreater 0 x then Word.pred x
   else Word.succ x
 
 omit [Storage α] in
 /-- IEEE 754-2019 `nextDown x`: the greatest host value below `x`, and `x` itself at `-∞` and at
 a NaN. -/
 @[inline] def nextDown (x : α) : α :=
-  if Context.isNaN x || x == Numeric.HostFloat.negInf then x
+  if Algebraic.isNaN x || x == Numeric.HostFloat.negInf then x
   else if x == 0 then -Word.ofBits 1
-  else if Context.gtBool 0 x then Word.succ x
+  else if Context.isGreater 0 x then Word.succ x
   else Word.pred x
 
-end HostFloat
+end TorchLean.Numeric.HostFloat
+
+namespace TorchLean.CROWN
+variable {α : Type} [Storage α] [Context α]
 
 /-- Endpoint arithmetic for a host binary format: each nearest-rounded `+`, `-` and `*` widened by
-one adjacent value, down with `HostFloat.nextDown` and up with `HostFloat.nextUp`. -/
+one adjacent value, down with `Numeric.HostFloat.nextDown` and up with `Numeric.HostFloat.nextUp`.
+-/
 abbrev BoundOps.host (α : Type) [Storage α] [Context α]
     [Numeric.HostFloat α] : BoundOps α where
-  addDown a b := HostFloat.nextDown (a + b)
-  addUp a b := HostFloat.nextUp (a + b)
-  subDown a b := HostFloat.nextDown (a - b)
-  subUp a b := HostFloat.nextUp (a - b)
-  mulDown a b := HostFloat.nextDown (a * b)
-  mulUp a b := HostFloat.nextUp (a * b)
+  addDown a b := Numeric.HostFloat.nextDown (a + b)
+  addUp a b := Numeric.HostFloat.nextUp (a + b)
+  subDown a b := Numeric.HostFloat.nextDown (a - b)
+  subUp a b := Numeric.HostFloat.nextUp (a - b)
+  mulDown a b := Numeric.HostFloat.nextDown (a * b)
+  mulUp a b := Numeric.HostFloat.nextUp (a * b)
 
 /-- Nonlinear enclosures for a host binary format of precision `p`: host division of a finite
 interval by a finite interval avoiding zero and square root widened by one adjacent value, and the
@@ -248,38 +258,38 @@ bounds `[0, 1]` of sigmoid and `[-1, 1]` of tanh, sine and cosine. A row of `n �
 `√n` widened up as its layer-normalization bound, and the host `exp` and `log` give no enclosure. -/
 abbrev NonlinearBoundOps.host (α : Type) [Storage α] [Context α]
     [Numeric.HostFloat α] : NonlinearBoundOps α where
-  divBounds aLo aHi bLo bHi :=
+  divBounds a b :=
     -- Every endpoint must be finite, since a quotient such as `∞ / ∞` is a NaN.
-    let finite (x : α) : Bool := !Context.isNaN x && !Context.isInf x
-    if finite aLo && finite aHi && finite bLo && finite bHi &&
-        NonlinearBoundOps.denominatorAvoidsZero bLo bHi then
-      let p1 := aLo / bLo
-      let p2 := aLo / bHi
-      let p3 := aHi / bLo
-      let p4 := aHi / bHi
+    let finite (x : α) : Bool := !Algebraic.isNaN x && !Algebraic.isInf x
+    if finite a.lo && finite a.hi && finite b.lo && finite b.hi &&
+        Interval.isSeparatedFromZero b then
+      let p1 := a.lo / b.lo
+      let p2 := a.lo / b.hi
+      let p3 := a.hi / b.lo
+      let p4 := a.hi / b.hi
       let lo := Context.minimum (Context.minimum p1 p2) (Context.minimum p3 p4)
       let hi := Context.maximum (Context.maximum p1 p2) (Context.maximum p3 p4)
-      some (HostFloat.nextDown lo, HostFloat.nextUp hi)
+      some ⟨Numeric.HostFloat.nextDown lo, Numeric.HostFloat.nextUp hi⟩
     else
       none
-  expBounds _ _ := none
-  logBounds _ _ := none
-  sqrtBounds lo hi :=
-    if Context.gtBool 0 hi then
+  expBounds _ := none
+  logBounds _ := none
+  sqrtBounds I :=
+    if Context.isGreater 0 I.hi then
       none
     else
       -- Clip to the domain of the root with IEEE 754-2019 `maximum lo 0`, which keeps a NaN `lo`.
-      let lo' := if Context.isNaN lo || Context.gtBool lo 0 then lo else 0
-      some (HostFloat.nextDown (MathFunctions.sqrt lo'),
-        HostFloat.nextUp (MathFunctions.sqrt hi))
-  sigmoidBounds _ _ := some (0, 1)
-  tanhBounds _ _ := some (-1, 1)
-  sinBounds _ _ := some (-1, 1)
-  cosBounds _ _ := some (-1, 1)
+      let lo' := if Algebraic.isNaN I.lo || Context.isGreater I.lo 0 then I.lo else 0
+      some ⟨Numeric.HostFloat.nextDown (MathFunctions.sqrt lo'),
+        Numeric.HostFloat.nextUp (MathFunctions.sqrt I.hi)⟩
+  sigmoidBounds _ := some ⟨0, 1⟩
+  tanhBounds _ := some ⟨-1, 1⟩
+  sinBounds _ := some ⟨-1, 1⟩
+  cosBounds _ := some ⟨-1, 1⟩
   -- Every count up to `2 ^ p` is a host value, so its cast is exact.
   layerNormAbsBound n :=
     if n ≤ 2 ^ ((Numeric.HostFloat.format α).fracWidth + 1) then
-      some (HostFloat.nextUp (MathFunctions.sqrt (n : α)))
+      some (Numeric.HostFloat.nextUp (MathFunctions.sqrt (n : α)))
     else
       none
 
@@ -297,8 +307,8 @@ instance instNonlinearBoundOpsFloat : NonlinearBoundOps Float := .host Float
 none. -/
 instance instNonlinearBoundOpsFloat32 : NonlinearBoundOps Float32 :=
   { NonlinearBoundOps.host Float32 with
-    sigmoidBounds := fun _ _ => none
-    tanhBounds := fun _ _ => none
+    sigmoidBounds := fun _ => none
+    tanhBounds := fun _ => none
     layerNormAbsBound := fun _ => none }
 
 end TorchLean.CROWN

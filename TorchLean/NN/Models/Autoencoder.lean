@@ -7,34 +7,36 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Layers.Activation
--- The encoder and decoder halves are linear layers, so their gradients are
--- `TorchLean.Linear` records.
 public import TorchLean.Tensor.Layers.Linear
 
 /-!
 # Autoencoder (spec model)
 
-A small **fully-connected autoencoder**:
+A small fully connected autoencoder, two linear layers with an activation between them:
 
-- encoder: `h = act(W_enc x + b_enc)`
-- decoder: `x̂ = W_dec h + b_dec`
+- encoder: `h = act(W_enc x + b_enc)`, `act ∘ Linear.forward encoder`
+- decoder: `x̂ = W_dec h + b_dec`, `Linear.forward decoder`
 
 PyTorch analogue: `nn.Sequential(nn.Linear(inputDim, hiddenDim), act, nn.Linear(hiddenDim,
   inputDim))`
 applied to a single vector (no batch dimension).
 
-The model is spec-level reference code, written for auditability and differentiation and meant
-to be instantiated over several scalar backends (`Float`, the configured binary formats,
-proof-level reals, ...).
+The model is spec-level reference code, written for auditability and meant to be instantiated
+over several scalar backends (`Float`, the configured binary formats, proof-level reals, ...).
 
 The activation is an `Activation.Kind`, so a misspelled configuration cannot silently turn the
 model into one with an identity activation.
 
 ## Implementation status
 
+Its architecture as an executable `nn.Sequential` is the two-layer chain
+`MLP.sequential inputDim hiddenDim inputDim m.activation`, and
+`Autoencoder.forwardState_sequential` (`TorchLean/NN/Models/Autoencoder/Sequential.lean`) proves
+that it evaluates at `MLP.state m.encoder m.decoder` to `m.forward`, for every scalar type and
+activation kind.
 `nn.Generative.autoencoder` (`TorchLean/NN/Models/Generative.lean`) builds a different
-architecture, `x -> hidden -> latent -> hidden -> reconstruction`, and is not derived from this
-record. No theorem relates either to the other.
+architecture, `x -> hidden -> latent -> hidden -> reconstruction`, with ReLU after the decoder's
+hidden layer as well.
 -/
 
 @[expose] public section
@@ -46,26 +48,13 @@ open TorchLean.Tensor
 
 variable {α : Type} [Storage α] [Context α]
 
-/-!
-## Parameters
-
-The record keeps the weight and bias of each half as separate fields, with these shapes:
-
-- `encoderWeight : (hiddenDim × inputDim)`
-- `decoderWeight : (inputDim × hiddenDim)`
-- `encoderBias   : (hiddenDim)`
-- `decoderBias   : (inputDim)`
--/
-/-- Parameters for a 1-hidden-layer fully-connected autoencoder. -/
+/-- Parameters for a 1-hidden-layer fully-connected autoencoder: the encoder and decoder layers,
+with weights of shapes `(hiddenDim × inputDim)` and `(inputDim × hiddenDim)`. -/
 structure Autoencoder (α : Type) [Storage α] (inputDim hiddenDim : Nat) where
-  /-- Encoder weights with shape `(hiddenDim × inputDim)`. -/
-  encoderWeight : Tensor α [hiddenDim, inputDim]
-  /-- Encoder bias with shape `(hiddenDim)`. -/
-  encoderBias : Tensor α [hiddenDim]
-  /-- Decoder weights with shape `(inputDim × hiddenDim)`. -/
-  decoderWeight : Tensor α [inputDim, hiddenDim]
-  /-- Decoder bias with shape `(inputDim)`. -/
-  decoderBias : Tensor α [inputDim]
+  /-- The encoder, `Linear(inputDim → hiddenDim)`. -/
+  encoder : Linear α inputDim hiddenDim
+  /-- The decoder, `Linear(hiddenDim → inputDim)`. -/
+  decoder : Linear α hiddenDim inputDim
   /-- Pointwise activation between the encoder and decoder. -/
   activation : Activation.Kind := .relu
 
@@ -83,8 +72,7 @@ def Autoencoder.encode {inputDim hiddenDim : Nat}
   (m : Autoencoder α inputDim hiddenDim)
   (input : Tensor α [inputDim]) :
   Tensor α [hiddenDim] :=
-  let linearOut := Tensor.contract m.encoderWeight input _ _ [hiddenDim] .matVec + m.encoderBias
-  m.activation.apply linearOut
+  m.activation.apply (Linear.forward m.encoder input)
 
 /-- Decode a hidden representation back to input space:
 
@@ -96,7 +84,7 @@ def Autoencoder.decode {inputDim hiddenDim : Nat}
   (m : Autoencoder α inputDim hiddenDim)
   (hidden : Tensor α [hiddenDim]) :
   Tensor α [inputDim] :=
-  Tensor.contract m.decoderWeight hidden _ _ [inputDim] .matVec + m.decoderBias
+  Linear.forward m.decoder hidden
 
 /-- Full autoencoder forward pass: `decode(encode(x))`. -/
 def Autoencoder.forward {inputDim hiddenDim : Nat}
@@ -106,57 +94,12 @@ def Autoencoder.forward {inputDim hiddenDim : Nat}
   let hidden := encode m input
   decode m hidden
 
-/-!
-## Backward (manual VJP)
-
-The autoencoder's backward pass, written by hand: what PyTorch autograd computes, spelled out as
-pure functions. It rests on two identities:
-
-- If `y = W x + b`, then `dW = dY ⊗ x`, `db = dY`, and `dX = Wᵀ dY`.
-- If `h = act(z)`, then `dZ = dH ⊙ act'(z)`.
-
-With the default ReLU the slope at `z = 0` is `0`, since `reluDeriv` tests `z > 0`. No theorem
-ties `Autoencoder.backward` to a derivative, and no test runs it against torch.
--/
-
-/-- Autoencoder gradients: one linear-parameter bundle per half, plus the input gradient. -/
-structure Autoencoder.Grads (α : Type) [Storage α] (inputDim hiddenDim : Nat) where
-  /-- Gradients for the encoder `inputDim -> hiddenDim`. -/
-  encoder : Linear α inputDim hiddenDim
-  /-- Gradients for the decoder `hiddenDim -> inputDim`. -/
-  decoder : Linear α hiddenDim inputDim
-  /-- Gradient with respect to the encoder input. -/
-  inputGradient : Tensor α [inputDim]
-
-/-- Complete backward pass, sharing the hidden gradient across encoder and input derivatives. -/
-def Autoencoder.backward {inputDim hiddenDim : Nat}
-  (m : Autoencoder α inputDim hiddenDim)
-  (input : Tensor α [inputDim])
-  (gradOutput : Tensor α [inputDim]) :
-  Grads α inputDim hiddenDim :=
-  let gradHidden :=
-      Tensor.contract
-        (Tensor.permute m.decoderWeight (Shape.adjacentSwap [inputDim, hiddenDim] 0)
-          [hiddenDim, inputDim]) gradOutput _ _ [hiddenDim] .matVec
-  let linearOut := Tensor.contract m.encoderWeight input _ _ [hiddenDim] .matVec + m.encoderBias
-  let gradLinear := gradHidden * m.activation.deriv linearOut
-  { encoder :=
-      { weights := Linear.weightsDeriv input gradLinear
-        bias := gradLinear }
-    decoder :=
-      { weights := Linear.weightsDeriv (encode m input) gradOutput
-        bias := gradOutput }
-    inputGradient :=
-        Tensor.contract
-          (Tensor.permute m.encoderWeight (Shape.adjacentSwap [hiddenDim, inputDim] 0)
-            [inputDim, hiddenDim]) gradLinear _ _ [inputDim] .matVec }
-
-/-- The mean-squared reconstruction error of one example, `Tensor.meanSquaredError` of the
+/-- The mean-squared reconstruction error of one example, `Tensor.mseLoss` of the
 reconstruction against the input (PyTorch's `F.mse_loss(x_hat, x)`). -/
 def Autoencoder.reconstructionError {inputDim hiddenDim : Nat}
   (m : Autoencoder α inputDim hiddenDim)
   (input : Tensor α [inputDim]) :
   α :=
-  Tensor.meanSquaredError (forward m input) input
+  Tensor.mseLoss (forward m input) input
 
 end TorchLean

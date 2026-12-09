@@ -20,33 +20,50 @@ soft actor-critic policy term and PPO's clipped surrogate, plus a seeded categor
 helpers take logits and are pure functions, so eager runtime code and proof-oriented spec code
 can share them.
 
-Selected log-probabilities come in two forms. `logProbability` clamps the softmax probability
-into `[epsilon, 1 - epsilon]` before taking the logarithm, and REINFORCE and actor-critic use it.
-`logProb` is the unclamped log-softmax that PPO caches and recomputes.
+The losses that training differentiates are the tape programs of
+`TorchLean.NN.RL.PolicyGradient.Autograd`, one each: `Autograd.reinforceLoss` (REINFORCE, eq. (13.8)
+of Sutton and Barto, with a baseline their (13.11)), and `PPO.Autograd.loss` for PPO and, with
+`clipEps := none`, for the advantage actor-critic of Mnih et al. (2016). `logProb` is
+`Autograd.logProb` run by the pure interpreter, so the value `PPO.collect` caches is the one the
+tape recomputes.
 
-We wrote each objective by hand from its paper. `reinforceLoss` is the REINFORCE step (13.8) of
+The losses here, `reinforceLoss`, `actorCriticLoss` and `PPO.loss`, are single-sample forms of
+the same programs: `logProb`, `entropy`, `reinforceLoss` and `PPO.loss` run `Autograd.logProb`,
+`Autograd.entropy`, `Autograd.reinforceLoss` and `PPO.Autograd.loss` through the pure interpreter
+on a batch of one, so they compute the policy's log-probabilities as the tape does, with the
+`LogPolicy` they are given (unclamped by default), and `PPO.loss` takes the configuration
+`PPO.Autograd.LossConfig` with the tape's defaults. `.clampProbability epsilon` is an optional
+guard: the softmax probability clamped into `[epsilon, 1 - epsilon]` before the logarithm, which
+at `epsilon = 1e-6` reads a probability of `1e-10` as $\log 10^{-6} \approx -13.8$, where the
+unclamped value is $-23.0$, and logits `[0, -1000]` at action `1` as $\log 10^{-6}$, where it is
+`-1000`.
+
+We wrote each of them by hand from its paper. `reinforceLoss` is the REINFORCE step (13.8) of
 Sutton and Barto read as a loss, and an advantage passed for the return gives their baseline form
 (13.11). Their boxed algorithm also scales the step by $\gamma^t$, which we leave to the caller's
 `returnOrAdvantage`. `actorCriticLoss` follows Section 4 of Mnih et al. (2016): the advantage
-term, the squared error $(R - V)^2$ of their Algorithm S3, and an entropy bonus whose weight their
-Atari runs set to 0.01 and our default sets to 0. The guard in `logProbability` moves small
-probabilities. At the default `epsilon = 1e-6` a probability of `1e-10` reads as
-$\log 10^{-6} \approx -13.8$, where `logProb` gives $-23.0$.
+term $-A \log \pi$, the squared error $(R - V)^2$ of their Algorithm S3, and an entropy bonus whose
+weight their Atari runs set to 0.01 and our default sets to 0. The tape's A2C has the unclipped
+surrogate $-r A$ in place of $-A \log \pi$: with the unclamped logarithm the two have the same
+policy gradient at the parameters that collected the batch, where $r = 1$, and differ elsewhere.
+Under `.clampProbability epsilon`, `actorCriticLoss` has that gradient there only while the
+selected probability lies strictly inside `[epsilon, 1 - epsilon]`; where the clamp saturates, its
+policy term has derivative zero.
 
-From PPO come `ratio` (eq. (6)), `PPO.objective` (eq. (7)), `klLoss` (eq. (8), negated) and
-`PPO.loss` (eq. (9), negated). `kl` puts the policy that sampled the batch first, as their eqs. (4)
-and (8) do. The defaults of `PPO.loss` take $c_1 = 1$ from their Table 5 and leave out the entropy
-bonus, as their MuJoCo runs in Section 6.1 do. `sacActorLoss` is eq. (12) of Christodoulou, which
-computes the expectation over actions in eq. (7) of Haarnoja et al. as a sum. `kl` and
-`klFromLogits` compute the divergence with `klTilted`, the form of Section 4.1 of Amos (2026),
-which does not subtract the nearly equal logarithms of the textbook sum, centered at the largest
-log-ratio instead of the mean, and with the old policy given by its logarithms. Their values over
-ℝ are in `TorchLean.NN.RL.PolicyGradient.Real`. In floating point nothing is proved:
-`klFromLogits`'s docstring states the logit range, the inputs that `TorchLeanTest.RL.PolicyKL`
-checks and two limits of the rounding.
-`RL.PolicyGradient.toReal_ratio_self` proves that `ratio x x` decodes to 1 for a finite `x` at
-IEEE formats. `TorchLeanTest.RL.PolicyKL` checks `kl` and `klFromLogits` against mpmath, and no
-TorchLeanTest test runs the other objectives.
+From PPO come `importanceRatio` (eq. (6)), `PPO.objective` (eq. (7)), `klLoss` (eq. (8),
+negated) and `PPO.loss` (eq. (9), negated). `kl` puts the policy that sampled the batch first, as
+their eqs. (4) and (8) do. `PPO.Autograd.LossConfig` gives the defaults of `PPO.loss`.
+`sacActorLoss` is eq. (12) of Christodoulou, which computes the expectation
+over actions in eq. (7) of Haarnoja et al. as a sum. `kl` and `klFromLogits` compute the
+divergence with `klTilted`, the form of Section 4.1 of Amos (2026), which does not subtract the
+nearly equal logarithms of the textbook sum, centered at the largest log-ratio instead of the
+mean, and with the old policy given by its logarithms. Their values over ℝ are in
+`TorchLean.NN.RL.PolicyGradient.Real`. In floating point nothing is proved: `klFromLogits`'s
+docstring states the logit range, the inputs that `TorchLeanTest.RL.PolicyKL` checks and two
+limits of the rounding.
+`RL.PolicyGradient.toReal_importanceRatio_self` proves that `importanceRatio x x` decodes to 1 for
+a finite `x` at IEEE formats. `TorchLeanTest.RL.PolicyKL` tests `kl` and `klFromLogits` against
+100-digit mpmath values at fixed inputs.
 
 Primary references:
 
@@ -88,51 +105,44 @@ def probabilities {nActions : Nat} (logits : Tensor α [nActions]) :
     Tensor α [nActions] :=
   Tensor.softmax (α := α) logits ⟨0, Nat.one_pos⟩
 
-/-- Guarded selected softmax probability `Context.clamp p epsilon (1 - epsilon)`: a NaN `p`
-stays NaN, and `1 - epsilon` wins when `epsilon > 1 - epsilon`.
-
-`epsilon` is used as supplied, without validation of the guard bounds. -/
-def probability {nActions : Nat} (logits : Tensor α [nActions])
-    (action : Fin nActions) (epsilon : α := Context.defaultEpsilon) : α :=
-  let probs := probabilities (α := α) logits
-  let p := Tensor.getScalar probs action
-  Context.clamp p epsilon ((1 : α) - epsilon)
-
-/-- Logarithm of the guarded selected probability from `probability`. -/
-def logProbability {nActions : Nat} (logits : Tensor α [nActions])
-    (action : Fin nActions) (epsilon : α := Context.defaultEpsilon) : α :=
-  MathFunctions.log (probability (α := α) logits action epsilon)
-
-/-- Selected log-probability `log_softmax(logits)[action]`, unclamped: `Autograd.logProbability`
-run by the pure interpreter on a batch of one. `PPO.collect` caches this value and
-`PPO.objectiveFromLogits` recomputes it. `PPO.Autograd.objective` records the same program, and
-its docstring states when its interpreter reproduces the value bit for bit. -/
+/-- Selected log factor of `action` under `policy` (`LogPolicy`), by default the log-probability
+`log_softmax(logits)[action]`, unclamped: `Autograd.logProb` run by the pure interpreter on a batch
+of one. `PPO.collect` caches the unclamped value and `PPO.objectiveFromLogits` recomputes it.
+`PPO.Autograd.objective` records the same program, and its docstring states when its interpreter
+reproduces the value bit for bit. `.clampProbability epsilon` is `log (clamp p epsilon
+(1 - epsilon))` of the selected probability `p`, where a NaN `p` stays NaN and `1 - epsilon` wins
+when `epsilon > 1 - epsilon`. -/
 def logProb {nActions : Nat} [NeZero nActions] (logits : Tensor α [nActions])
-    (action : Fin nActions) : α :=
+    (action : Fin nActions) (policy : LogPolicy α := .unclamped) : α :=
   let batched : Tensor α [1, nActions] := logits.reshape [1, nActions] (by simp)
   let actions : Tensor (Fin nActions) [1] := Tensor.ofFn fun _ => action
   let selected : Tensor α [1] :=
-    Autograd.logProbability (m := Id) (α := α) (batch := 1) batched actions
+    Autograd.logProb (m := Id) (α := α) (batch := 1) batched actions policy
   Tensor.getScalar selected ⟨0, Nat.one_pos⟩
 
-/-- Guarded entropy bonus `-Σ q(a) log q(a)`, where `p = softmax logits` and
-`q = clamp p epsilon (1 - epsilon)`.
+/-- Entropy bonus `-Σ_a w(a) ℓ(a)` of the policy `softmax logits` under `policy` (`LogPolicy`):
+`Autograd.entropy` run by the pure interpreter on a batch of one. Unclamped, the default, it is the
+Shannon entropy with `0 log 0 = 0`; `.clampProbability epsilon` weighs and takes the logarithm of
+the clamped probabilities, not renormalized, so for positive `epsilon` the result can differ from
+the Shannon entropy. -/
+def entropy {nActions : Nat} [NeZero nActions] (logits : Tensor α [nActions])
+    (policy : LogPolicy α := .unclamped) : α :=
+  let batched : Tensor α [1, nActions] := logits.reshape [1, nActions] (by simp)
+  let value : Tensor α Shape.scalar :=
+    Autograd.entropy (m := Id) (α := α) (batch := 1) batched policy
+  value.item
 
-The clamped probabilities serve as both the weights and the logarithm inputs and are not
-renormalized, so for positive `epsilon` the result can differ from the Shannon entropy of `p`. -/
-def entropy {nActions : Nat} (logits : Tensor α [nActions])
-    (epsilon : α := Context.defaultEpsilon) : α :=
-  let probs := probabilities (α := α) logits
-  let clamped := Tensor.clamp probs (Tensor.full _ epsilon) (Tensor.full _ ((1 : α) -
-      epsilon)) .interior
-  let entropy := Tensor.sum (clamped * Tensor.log clamped)
-  Neg.neg entropy
-
-/-- REINFORCE loss `-G_t * log π(a_t | s_t)` for one sampled action, with the guarded
-`logProbability` and `returnOrAdvantage` as `G_t` (or an advantage, for a baseline). -/
-def reinforceLoss {nActions : Nat} (logits : Tensor α [nActions])
-    (action : Fin nActions) (returnOrAdvantage : α) (epsilon : α := Context.defaultEpsilon) : α :=
-  Neg.neg (returnOrAdvantage * logProbability (α := α) logits action epsilon)
+/-- REINFORCE loss `-G_t * ℓ(a_t)` for one sampled action, with the log factor `ℓ` of `policy`
+(`logProb`) and `returnOrAdvantage` as `G_t` (or an advantage, for a baseline):
+`Autograd.reinforceLoss` run by the pure interpreter on a batch of one. -/
+def reinforceLoss {nActions : Nat} [NeZero nActions] (logits : Tensor α [nActions])
+    (action : Fin nActions) (returnOrAdvantage : α) (policy : LogPolicy α := .unclamped) : α :=
+  let batched : Tensor α [1, nActions] := logits.reshape [1, nActions] (by simp)
+  let actions : Tensor (Fin nActions) [1] := Tensor.ofFn fun _ => action
+  let returns : Tensor α [1] := Tensor.ofFn fun _ => returnOrAdvantage
+  let value : Tensor α Shape.scalar :=
+    Autograd.reinforceLoss (m := Id) (α := α) (batch := 1) batched actions returns policy
+  value.item
 
 /-- Value-regression loss `valueCoef * (valuePrediction - valueTarget)²` of actor-critic and PPO
 critics. -/
@@ -140,17 +150,16 @@ def criticLoss (valuePrediction valueTarget : α) (valueCoef : α := 1) : α :=
   valueCoef * squaredError (α := α) valuePrediction valueTarget
 
 /-- Advantage actor-critic loss: the REINFORCE term with the advantage, plus `criticLoss`, minus
-`entropyCoef` times the guarded `entropy`. -/
-def actorCriticLoss {nActions : Nat} (logits : Tensor α [nActions])
+`entropyCoef` times the `entropy`, both under `policy`. -/
+def actorCriticLoss {nActions : Nat} [NeZero nActions] (logits : Tensor α [nActions])
     (action : Fin nActions) (advantage valuePrediction valueTarget : α)
-    (valueCoef : α := 1) (entropyCoef : α := 0)
-    (epsilon : α := Context.defaultEpsilon) : α :=
-  reinforceLoss (α := α) logits action advantage epsilon
+    (valueCoef : α := 1) (entropyCoef : α := 0) (policy : LogPolicy α := .unclamped) : α :=
+  reinforceLoss (α := α) logits action advantage policy
     + criticLoss (α := α) valuePrediction valueTarget valueCoef
-    - entropyCoef * entropy (α := α) logits epsilon
+    - entropyCoef * entropy (α := α) logits policy
 
 /-- Importance ratio `π_new(a|s) / π_old(a|s)`, computed as `exp (newLogProb - oldLogProb)`. -/
-def ratio (newLogProb oldLogProb : α) : α :=
+def importanceRatio (newLogProb oldLogProb : α) : α :=
   MathFunctions.exp (newLogProb - oldLogProb)
 
 /-- `exp l * (exp s - 1 - s)`, a term of `klTilted` whose weight is given by its logarithm `l`,
@@ -187,16 +196,16 @@ def logWeightedMass {nActions : Nat} (gap : α) (e : Tensor α [nActions]) (h : 
 
 /-- A vector less its entry at `Softmax.pivot`, its first strict maximum, so that every entry is
 at most `0`. -/
-def centered {nActions : Nat} (t : Tensor α [nActions]) (h : 0 < nActions) :
+def maxShifted {nActions : Nat} (t : Tensor α [nActions]) (h : 0 < nActions) :
     Tensor α [nActions] :=
   t - Tensor.full _ (t.getScalar (Softmax.pivot t h))
 
 /-- A quarter of `t`, `centered`: `t / 4` less its largest entry. Its entries lie between minus half
 the largest finite value and `0`, so the difference of two of them is finite, and so is that
 difference `centered` again. -/
-def quarterCentered {nActions : Nat} (t : Tensor α [nActions]) (h : 0 < nActions) :
+def quarterMaxShifted {nActions : Nat} (t : Tensor α [nActions]) (h : 0 < nActions) :
     Tensor α [nActions] :=
-  centered (t / Tensor.full _ (4 : α)) h
+  maxShifted (t / Tensor.full _ (4 : α)) h
 
 /--
 The relative entropy `KL(p || q) = Σ_a p(a) * (log p(a) - log q(a))` of the tilted distribution
@@ -236,7 +245,7 @@ the last place of those values is lost; `klFromLogits` gives two such inputs.
 -/
 def klTilted {nActions : Nat} (logWeights a b : Tensor α [nActions]) : α :=
   if h : 0 < nActions then
-    let quarter := centered (quarterCentered a h - quarterCentered b h) h
+    let quarter := maxShifted (quarterMaxShifted a h - quarterMaxShifted b h) h
     let d := (quarter + quarter) + (quarter + quarter)
     let gap := Tensor.sum (Tensor.exp logWeights * Tensor.expm1 d)
     let w := d + logWeights
@@ -272,7 +281,7 @@ unchanged. An empty action vector gives `0`.
 -/
 def kl {nActions : Nat}
     (oldProbs newProbs : Tensor α [nActions])
-    (epsilon : α := Context.defaultEpsilon) : α :=
+    (epsilon : α := Algebraic.defaultEpsilon) : α :=
   let oldLog := Tensor.log (guardedProbabilities oldProbs epsilon)
   let newLog := Tensor.log (guardedProbabilities newProbs epsilon)
   klTilted oldLog (newLog - oldLog) (Tensor.full _ 0)
@@ -330,40 +339,49 @@ def klLoss (ratio advantage kl penaltyCoef : α) : α :=
 Finite-action SAC actor objective, minimized over actor logits:
 `∑ a, π(a|s) * (temperature * log π(a|s) - Q(s,a))`.
 
-The weights `π(a|s)` come from max-shifted exponentials, and `π(a|s) * log π(a|s)` is computed
-from the logit `z` as `p * ((z - max) - log Σ)`. No zero probability reaches a logarithm, and
+The weights `π(a|s)` are the exponentials shifted by a largest logit `max`, the one at
+`Softmax.pivot` that `Softmax.vec` shifts by, and `π(a|s) * log π(a|s)` is computed from the logit
+`z` as `p * ((z - max) - log Σ)`. No zero probability reaches a logarithm, and
 the gradient flows through the weights and the normalizer. When `z < 0 < max`, where `z - max`
 could overflow, `z` and `max` are each multiplied by `p` before the subtraction. An action whose
-probability `p` is zero (`Context.isZero p`) contributes the entropy term `0`, the limit of
+probability `p` is zero (`Algebraic.isZero p`) contributes the entropy term `0`, the limit of
 `p log p` as `p` tends to zero.
 
 For an actor-only gradient, hold `qValues` and `temperature` constant with respect to the actor
 parameters. With two critics, pass their pointwise minimum as `qValues`. The sum runs over the
-actions of one state, with no average across states.
+actions of one state, with no average across states, and with no actions it is empty and the loss
+is `0`. The action count is split by a term `match`, as in `ValueLearning.maximum`: a `cases`
+would leave an `Eq.ndrec` in the value, at which `roundoff` stops.
 -/
-def sacActorLoss {nActions : Nat} [NeZero nActions]
-    (logits qValues : Tensor α [nActions]) (temperature : α) : α := by
-  cases nActions with
-  | zero => exact False.elim (NeZero.ne 0 rfl)
-  | succ n =>
-      exact
-        let maximum := (Softmax.maxVec logits).item
-        let weights := Softmax.maxShiftedExpVec logits
-        let normalizer := Tensor.sum weights
-        let logNormalizer := MathFunctions.log normalizer
-        Tensor.sum <|
-          Tensor.dim fun action : Fin (Nat.succ n) =>
-            let z := Tensor.getScalar logits action
-            let p := Tensor.getScalar weights action / normalizer
-            -- A zero weight meets an infinite log-probability, and `p log p` tends to zero.
-            let entropyTerm :=
-              if Context.isZero p then 0
-              else if (0 : α) > z ∧ maximum > (0 : α) then
-                (p * z - p * maximum) - p * logNormalizer
-              else
-                p * ((z - maximum) - logNormalizer)
-            Tensor.scalar <|
-              temperature * entropyTerm - p * Tensor.getScalar qValues action
+def sacActorLoss {nActions : Nat}
+    (logits qValues : Tensor α [nActions]) (temperature : α) : α :=
+  match nActions, logits, qValues with
+  | 0, _, _ => 0
+  | n + 1, logits, qValues =>
+      let pivot := Softmax.pivot logits
+      let maximum := Tensor.getScalar logits pivot
+      let weights := Softmax.shiftedExp logits none pivot
+      let normalizer := Tensor.sum weights
+      let logNormalizer := MathFunctions.log normalizer
+      Tensor.sum <|
+        Tensor.stackLeading fun action : Fin (n + 1) =>
+          let z := Tensor.getScalar logits action
+          let p := Tensor.getScalar weights action / normalizer
+          -- A zero weight meets an infinite log-probability, and `p log p` tends to zero.
+          let entropyTerm :=
+            if Algebraic.isZero p then 0
+            else if (0 : α) > z ∧ maximum > (0 : α) then
+              (p * z - p * maximum) - p * logNormalizer
+            else
+              p * ((z - maximum) - logNormalizer)
+          Tensor.scalar <|
+            temperature * entropyTerm - p * Tensor.getScalar qValues action
+
+end PolicyGradient
+
+namespace PPO
+open TorchLean.RL.PolicyGradient
+variable {α : Type} [Storage α] [Context α]
 
 /--
 PPO clipped surrogate `min(ratio * A, clip(ratio, 1-ε, 1+ε) * A)` from a precomputed importance
@@ -374,7 +392,7 @@ recomputing the ratio from logits. The clip and the minimum are `Context.clamp` 
 `Context.minimum` (IEEE 754-2019 9.6), so `-0` orders below `+0`. A NaN argument gives NaN, as
 does a NaN `ratio * advantage` from an infinite ratio and a zero advantage.
 -/
-def _root_.TorchLean.RL.PPO.objective (ratio advantage clipEps : α) : α :=
+def objective (ratio advantage clipEps : α) : α :=
   let clippedRatio := Context.clamp ratio ((1 : α) - clipEps) ((1 : α) + clipEps)
   let unclipped := ratio * advantage
   let clipped := clippedRatio * advantage
@@ -385,52 +403,53 @@ def _root_.TorchLean.RL.PPO.objective (ratio advantage clipEps : α) : α :=
 
 The new log-probability comes from `logProb`, the value `PPO.collect` caches.
 -/
-def _root_.TorchLean.RL.PPO.objectiveFromLogits {nActions : Nat} [NeZero nActions]
+def objectiveFromLogits {nActions : Nat} [NeZero nActions]
     (newLogits : Tensor α [nActions])
     (action : Fin nActions) (oldLogProb advantage clipEps : α) : α :=
   let newLogProb := logProb (α := α) newLogits action
-  let ratio := ratio (α := α) newLogProb oldLogProb
+  let ratio := importanceRatio (α := α) newLogProb oldLogProb
   PPO.objective (α := α) ratio advantage clipEps
 
-/-- PPO loss to minimize, `-L_clip + c_v * value_loss - c_e * entropy newLogits epsilon`, where
-`epsilon` guards only the entropy term and the defaults are `c_v = 1`, `c_e = 0`.
-`PPO.Autograd.loss` differs: it uses `Autograd.entropy` and the defaults `1/2` and `1/100`. -/
-def _root_.TorchLean.RL.PPO.loss {nActions : Nat} [NeZero nActions]
+/-- PPO loss to minimize for one sample, `-L_clip + c_v (v - v_target)² - c_e H` at `config`
+(`PPO.Autograd.LossConfig`): `PPO.Autograd.loss` run by the pure interpreter on a batch of one, so
+its defaults, `ε = 1/5`, `c_v = 1/2`, `c_e = 1/100` and the unclamped entropy, are the tape's, and
+`clipEps := none` gives A2C's surrogate `r A`. The ratio reads the unclamped `logProb`. -/
+def loss {nActions : Nat} [NeZero nActions]
     (newLogits : Tensor α [nActions])
-    (action : Fin nActions) (oldLogProb advantage valuePrediction valueTarget clipEps : α)
-    (valueCoef : α := 1) (entropyCoef : α := 0)
-    (epsilon : α := Context.defaultEpsilon) : α :=
-  Neg.neg (PPO.objectiveFromLogits (α := α) newLogits action oldLogProb advantage clipEps)
-    + criticLoss (α := α) valuePrediction valueTarget valueCoef
-    - entropyCoef * entropy (α := α) newLogits epsilon
+    (action : Fin nActions) (oldLogProb advantage valuePrediction valueTarget : α)
+    (config : Autograd.LossConfig := {}) : α :=
+  let batched : Tensor α [1, nActions] := newLogits.reshape [1, nActions] (by simp)
+  let actions : Tensor (Fin nActions) [1] := Tensor.ofFn fun _ => action
+  let entry (x : α) : Tensor α [1] := Tensor.ofFn fun _ => x
+  let value : Tensor α Shape.scalar :=
+    Autograd.loss (m := Id) (α := α) (batch := 1) batched actions (entry oldLogProb)
+      (entry advantage) (Tensor.full [1, 1] valuePrediction) (Tensor.full [1, 1] valueTarget)
+      config
+  value.item
+
+end PPO
+
+namespace PolicyGradient
+open TorchLean.Tensor
+variable {α : Type} [Storage α] [Context α]
 
 /--
 Sample a categorical action from probability weights, or from logits (`logits := true`), and
 return it with the next counter `counter + 1`.
 
 The draw `u` is the scalar `Random.uniform` keyed by `(seed, counter)`. It lies in `[0, 1]`,
-because rounding can return the endpoint `1`. The result is the first action whose cumulative
-weight exceeds `u`, and the last action when none does. The weights are used as given, without
-validation or normalization.
+because rounding can return the endpoint `1`. The result is `Random.sampleIndex` of the weights at
+`u`: the first action whose cumulative weight exceeds `u`, and when none does, as at `u = 1`, the
+last action of positive weight, so an action of weight zero is drawn only when no weight is
+positive. The weights are used as given, without validation or normalization.
 -/
 def sample {nActions : Nat} [NeZero nActions]
     (seed counter : Nat) (values : Tensor α [nActions]) (logits : Bool := false) :
     Nat × Fin nActions :=
   let probs := if logits then probabilities (α := α) values else values
-  let key := Random.keyOf seed counter
   let u : α :=
-    Tensor.item (Random.uniform (α := α) key (s := Shape.scalar))
-  let default : Fin nActions :=
-    ⟨nActions - 1, Nat.pred_lt (NeZero.ne nActions)⟩
-  Id.run do
-    let mut cum : α := 0
-    for h : k in [:nActions] do
-      let action : Fin nActions := ⟨k, h.2.1⟩
-      let pk : α := Tensor.item (Tensor.unstack probs action)
-      cum := cum + pk
-      if Context.gtBool cum u then
-        return (counter + 1, action)
-    return (counter + 1, default)
+    Tensor.item (Random.uniform (α := α) (Random.keyOf seed counter) (s := Shape.scalar))
+  (counter + 1, Random.sampleIndex (Nat.pos_of_ne_zero (NeZero.ne nActions)) probs.getScalar u)
 
 end PolicyGradient
 end RL

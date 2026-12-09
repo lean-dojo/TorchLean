@@ -71,7 +71,7 @@ Quotes and backslashes get their usual escapes, newline, carriage return and tab
 `\r` and `\t`, and every other ASCII control character (DEL included) prints as `\xNN`, so
 byte-token predictions cannot turn a log into a binary file.
 -/
-def escape (fragment : String) : String :=
+def quote (fragment : String) : String :=
   let hexDigit := fun n =>
     (#['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']).getD
       (n % 16) '0'
@@ -193,14 +193,14 @@ length, temperature, top-k, sampling seed, repetition penalty and window, the AS
 when given, the generated text.
 
 Model commands prepend dataset or architecture notes through `extraNotes`. The notes only make
-sense inside `Log.writeGeneration`, which pairs them with the matching loss comparison.
+sense inside `Text.writeGenerationLog`, which pairs them with the matching loss comparison.
 -/
 def GenerationOptions.notes
     (options : GenerationOptions)
     (generated? : Option String := none)
     (extraNotes : Array String := #[]) : Array String :=
   extraNotes ++
-    #[s!"prompt={escape options.prompt}",
+    #[s!"prompt={quote options.prompt}",
       s!"generate={options.continuationLength}",
       s!"temperature={options.temperature}",
       s!"top_k={options.topK}",
@@ -219,22 +219,18 @@ def GenerationOptions.notes
 namespace keeps the writer out of `text.` completion.
 -/
 
-namespace Log
-
 /-- Write a before/after loss log for a generation-capable text training command. -/
-def writeGeneration
-    (destination : Training.LogDestination)
+def writeGenerationLog
+    (destination : Trainer.LogDestination)
     (title : String)
     (trainingSteps : Nat)
     (lossBefore lossAfter : Float)
     (options : GenerationOptions)
     (generated? : Option String := none)
     (extraNotes : Array String := #[]) : IO Unit :=
-  TorchLean.Training.writeLossComparison
+  TorchLean.Trainer.writeLossComparison
     destination title trainingSteps lossBefore lossAfter
     (GenerationOptions.notes options generated? extraNotes)
-
-end Log
 
 /-! ## Text Training Option Combinators -/
 

@@ -17,26 +17,24 @@ satisfies the scalar identity.
 
 @[expose] public section
 
-namespace TorchLean.Tensor.Rep
+namespace TorchLean.Tensor
 
 open scoped BigOperators
 
 universe u v
 section
 
-open Einops (Fiber)
 open Shape (Coord)
 
 /--
-Fiber aggregation is adjoint to pullback for the standard finite dot
-product.
+Fiber aggregation is adjoint to pullback for the standard finite dot product.
 -/
-@[grind =, einops_simps] theorem dot_push_eq_dot_pull {R : Type u} [Storage R]
+@[grind =, einops_simps] theorem dotProduct_push_eq_dotProduct_pull {R : Type u} [Storage R]
     [NonUnitalNonAssocSemiring R] {s t : Shape}
-    (f : Coord s → Coord t) (x : Rep R s) (y : Rep R t) :
-    dot (push f x) y = dot x (pull f y) := by
+    (f : Coord s → Coord t) (x : Tensor R s) (y : Tensor R t) :
+    Tensor.dotProduct (push f x) y = Tensor.dotProduct x (pull f y) := by
   classical
-  simp only [dot, push_apply, pull_apply, Finset.sum_mul]
+  simp only [Tensor.dotProduct, push_apply, pull_apply, Finset.sum_mul]
   calc
     (∑ j, ∑ i : Fiber f j, x i.1 * y j) =
         ∑ j, ∑ i : Fiber f j, x i.1 * y (f i.1) := by
@@ -52,16 +50,15 @@ product.
 A differential/VJP adjunction on every reduction fiber lifts to the tensor-level adjunction.
 
 Both operators are plain dependent functions. `fiberDifferential` receives the primal and tangent
-values of one output fiber, and `fiberVjp` receives the same primal values with one output
-cotangent and returns a cotangent for every input in the fiber. `fiber_adjoint` is the whole local
-proof obligation. Both functions act on the finite fiber itself, so no permutation order is
-chosen.
+values of one output fiber, and `fiberVjp` receives the same primal values with one output cotangent
+and returns a cotangent for every input in the fiber. `fiber_adjoint` is the whole local proof
+obligation. Both functions act on the finite fiber itself, so no permutation order is chosen.
 
 That `fiberDifferential` is the derivative of a particular aggregate is a separate fact. A custom
 reducer proves it with the derivative notion suited to its scalar domain, then uses this theorem
 to obtain the global VJP law.
 -/
-theorem dot_fiberwise_eq_dot_vjp
+theorem dotProduct_fiberwise_eq_dotProduct_vjp
     {R : Type u} [Storage R] [AddCommMonoid R] [Mul R] {s t : Shape}
     (f : Coord s → Coord t)
     (fiberDifferential :
@@ -82,24 +79,24 @@ theorem dot_fiberwise_eq_dot_vjp
             fiberTangent inputCoordinate *
               fiberVjp outputCoordinate fiberInput outputCotangent
                 inputCoordinate)
-    (inputTensor inputTangent : Rep R s)
-    (outputCotangent : Rep R t) :
-    dot
-        (Rep.ofFn fun outputCoordinate =>
+    (inputTensor inputTangent : Tensor R s)
+    (outputCotangent : Tensor R t) :
+    Tensor.dotProduct
+        (Tensor.ofCoordFn fun outputCoordinate =>
           fiberDifferential outputCoordinate
             (fun inputCoordinate => inputTensor inputCoordinate.1)
             (fun inputCoordinate => inputTangent inputCoordinate.1))
         outputCotangent =
-      dot inputTangent
-        (Rep.ofFn fun inputCoordinate =>
+      Tensor.dotProduct inputTangent
+        (Tensor.ofCoordFn fun inputCoordinate =>
           fiberVjp (f inputCoordinate)
             (fun fiberCoordinate : Fiber f (f inputCoordinate) =>
               inputTensor fiberCoordinate.1)
             (outputCotangent (f inputCoordinate))
             ⟨inputCoordinate, rfl⟩) := by
   classical
-  unfold dot
-  simp only [get_ofFn]
+  unfold Tensor.dotProduct
+  simp only [get_ofCoordFn]
   calc
     (∑ outputCoordinate,
         fiberDifferential outputCoordinate
@@ -132,4 +129,4 @@ theorem dot_fiberwise_eq_dot_vjp
 
 end
 
-end TorchLean.Tensor.Rep
+end TorchLean.Tensor

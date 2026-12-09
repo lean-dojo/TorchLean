@@ -18,7 +18,10 @@ read them take `--data-dir` through the shared CLI parser to point at another di
 
 namespace TorchLean
 namespace Examples
-namespace SampleData
+end Examples
+end TorchLean
+
+namespace TorchLeanExamples.Data.SamplePaths
 
 /--
 Default relative directory containing generated tutorial datasets.
@@ -49,6 +52,4 @@ def cifar10LikeX (dataDir : System.FilePath := defaultDataDir) : System.FilePath
 def cifar10LikeY (dataDir : System.FilePath := defaultDataDir) : System.FilePath :=
   dataDir / "small_cifar10like_y.npy"
 
-end SampleData
-end Examples
-end TorchLean
+end TorchLeanExamples.Data.SamplePaths

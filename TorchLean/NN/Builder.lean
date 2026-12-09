@@ -10,9 +10,9 @@ module -- shake: keep-downstream
 
 public import TorchLean.NN.Random -- shake: keep
 public import TorchLean.NN.Builder.Sequential -- shake: keep
-public import TorchLean.NN.Functional.SelectiveScan
 public import TorchLean.NN.Functional.Spectral
 public import TorchLean.NN.Functional.Fourier.Transform
+public import TorchLean.NN.Models.Classifier
 
 @[expose] public section
 
@@ -38,7 +38,7 @@ model purely. `nn.buildIO` returns the drawn seed in a `Built` value that `IO` c
 
 namespace nn
 
-universe u
+universe u v
 
 
 -- Recurrent builders and runtime layer constructors use the same dimension checks. Calling the
@@ -53,7 +53,8 @@ Example:
 def model : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 1]
 
--- Same seed, same weights, on every machine and every run.
+-- A fixed seed gives the same weights on every run. The default Xavier-uniform initialization uses
+-- only correctly rounded binary64 operations, so they also agree across machines.
 def built : nn.Sequential [2] [1] := nn.build 7 model
 ```
 -/
@@ -68,6 +69,17 @@ def withSeed {α : Type u} (continuation : Nat → Builder α) : Builder α :=
     continuation seed nextState
 
 /--
+The builder that runs `builder` and applies `f` to the value it builds, drawing the same seeds.
+Unlike `Functor.map`, `f` may change universe: a builder of `nn.Sequential` models (`Type 1`)
+applies `Embedding.toSequential` to the table that `nn.embedding` builds (`Type`), which a `do`
+block, whose binds stay in one universe, cannot bind.
+-/
+def Builder.map {α : Type u} {β : Type v} (f : α → β) (builder : Builder α) : Builder β :=
+  fun stream =>
+    let built := builder stream
+    (f built.1, built.2)
+
+/--
 Draw a seed for `continuation` unless `initialization` is `.zeros` or `.ones`, which need none.
 In those two cases `continuation` receives 0 and the stream does not advance.
 -/
@@ -78,25 +90,16 @@ def withInitializationSeed {α : Type u}
   | _ => withSeed continuation
 
 /--
-Draw a seed for `continuation` unless `probability` is 0 or 1, the two values whose training mask
-is not random. In those two cases `continuation` receives 0 and the stream does not advance.
+Draw a seed for `continuation` if the dropout site needs one. An absent site (`none`) and the
+probabilities 0 and 1, whose training masks are not random, draw none: `continuation` receives 0 and
+the stream does not advance.
 -/
 def withDropoutSeed {α : Type u}
-    (probability : Float) (continuation : Nat → Builder α) : Builder α :=
-  if probability == 0.0 || probability == 1.0 then
-    continuation 0
-  else
-    withSeed continuation
-
-/--
-Draw a dropout seed for an optional site, as `withDropoutSeed` does. An absent site (`none`) draws
-no seed and passes 0, as a probability of 0 or 1 does.
--/
-def withOptionalDropoutSeed {α : Type u}
-    (probability? : Option Float) (continuation : Nat → Builder α) : Builder α :=
-  match probability? with
+    (probability : Option Float) (continuation : Nat → Builder α) : Builder α :=
+  match probability with
+  | some probability =>
+      if probability == 0.0 || probability == 1.0 then continuation 0 else withSeed continuation
   | none => continuation 0
-  | some probability => withDropoutSeed probability continuation
 
 /-!
 ## Layer constructors
@@ -115,8 +118,7 @@ seed. PyTorch analogue, for two spatial axes: `torch.nn.AdaptiveAvgPool2d(1)` fo
 
 Example:
 ```lean
--- Average every `8 x 8` map down to one number per channel, the usual last step before a
--- classifier head.
+-- Averages each `8 x 8` map to one value per channel, as is common before a classifier head.
 def model : nn.Builder (nn.Sequential [3, 8, 8] [3]) :=
   nn.globalAvgPool [8, 8] (channels := 3)
 ```
@@ -133,7 +135,6 @@ Build the parameter-free layer `Layer.op o` of one registered operator without c
 
 Example:
 ```lean
--- ReLU between two linear layers, then a softmax over the one axis of the output.
 def model : nn.Builder (nn.Sequential [2] [3]) :=
   nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 3, nn.op (.softmax ⟨0, by decide⟩)]
 ```
@@ -142,20 +143,31 @@ def op {σ τ : Shape} {rest : List Port} (o : Op [.value σ] (.value τ :: rest
     (h : o.need = .none := by rfl) : Builder (Sequential σ τ) :=
   pure (Sequential.fromLayer (Layer.op o h))
 
-/-- Build a reduction that sums every tensor entry to a scalar (PyTorch: `torch.sum`). -/
-def sum {shape : Shape} : Builder (Sequential shape []) :=
-  pure (nn.Sequential.sum (s := shape))
+/-- Build the parameter-free layer of the activation `k` (`Layer.activation`) without consuming a
+seed. PyTorch analogues: `torch.nn.ReLU()`, `nn.ReLU6()`, `nn.Hardtanh(-1, 1)`, `nn.LeakyReLU(0.2)`
+and `nn.ELU()`, written `activation .relu`, `activation (.hardtanh 0 6)`,
+`activation (.hardtanh (-1) 1)`, `activation (.leakyReLU (1 / 5))` and `activation (.elu 1)`. -/
+def activation {s : Shape} (k : Activation.Kind) : Builder (Sequential s s) :=
+  pure (Sequential.fromLayer (Layer.activation k))
+
+/-- Build a reduction that sums the axes `dims`, every axis when `dims` is `none`, to a scalar at
+the defaults (`Sequential.sum`; PyTorch: `torch.sum`). -/
+def sum {shape : Shape} (dims : Option (List (Fin shape.rank)) := none) (keepdim : Bool := false)
+    (order : Tensor.ReduceOrder := .leftFold) :
+    Builder (Sequential shape (functional.reductionShape shape dims keepdim)) :=
+  pure (nn.Sequential.sum (s := shape) dims keepdim order)
 
 /--
-Build max pooling over arbitrary spatial rank with the pooling window `config`. PyTorch analogue:
-`torch.nn.MaxPool2d` for two spatial axes, and `MaxPool1d` or `MaxPool3d` for one or three.
+Build max pooling over arbitrary spatial rank with the pooling window `config`, in ceil mode when
+`ceilMode` holds. PyTorch analogue: `torch.nn.MaxPool2d` for two spatial axes, and `MaxPool1d` or
+`MaxPool3d` for one or three.
 
 Example:
 ```lean
 def spatial : Tensor Nat [2] := [8, 8]
 
-def pooling : TorchLean.Window 2 :=
-  { kernelSize := [2, 2], stride := [2, 2] }
+def pooling : Shape.Window 2 :=
+  { kernel := ![2, 2], stride := ![2, 2] }
 
 -- Non-overlapping `2 x 2` windows halve both spatial axes and leave the channel count alone.
 def model : nn.Builder (nn.Sequential [3, 8, 8] [3, 4, 4]) :=
@@ -163,78 +175,81 @@ def model : nn.Builder (nn.Sequential [3, 8, 8] [3, 4, 4]) :=
 ```
 -/
 def maxPool {d channels : Nat} (spatial : Tensor Nat [d])
-    (config : Window d) (batchShape : Shape := []) :
+    (config : Shape.Window d) (batchShape : Shape := []) (ceilMode : Bool := false) :
     Builder (Sequential
       (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (batchShape ++
-        (Shape.dim channels ((config.poolOutputSpatial spatial).to Shape)))) :=
-  match config.validatePool channels spatial (kind := "MaxPool") with
+        (Shape.dim channels ((config.poolOutputSpatial spatial ceilMode).to Shape)))) :=
+  match config.validatePool channels spatial ceilMode (kind := "MaxPool") with
   | .error message =>
       pure <| nn.Sequential.invalid
         (batchShape ++ (Shape.dim channels (spatial.to Shape)))
         (batchShape ++
-          (Shape.dim channels ((config.poolOutputSpatial spatial).to Shape)))
+          (Shape.dim channels ((config.poolOutputSpatial spatial ceilMode).to Shape)))
         "MaxPool" message
   | .ok () =>
-      pure (nn.Sequential.maxPool batchShape (channels := channels) spatial config)
+      pure (nn.Sequential.maxPool batchShape (channels := channels) spatial config ceilMode)
 
 /--
-Build average pooling over arbitrary spatial rank with the pooling window `config`. PyTorch
-analogue: `torch.nn.AvgPool2d` for two spatial axes, and `AvgPool1d` or `AvgPool3d` for one or
-three.
+Build average pooling over arbitrary spatial rank with the pooling window `config`, in ceil mode
+when `ceilMode` holds, each average counting the padding cells of its window when
+`countIncludePad` holds. PyTorch analogue: `torch.nn.AvgPool2d` for two spatial axes, and
+`AvgPool1d` or `AvgPool3d` for one or three.
 -/
 def avgPool {d channels : Nat} (spatial : Tensor Nat [d])
-    (config : Window d) (batchShape : Shape := []) :
+    (config : Shape.Window d) (batchShape : Shape := []) (ceilMode : Bool := false)
+    (countIncludePad : Bool := true) :
     Builder (Sequential
       (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (batchShape ++
-        (Shape.dim channels ((config.poolOutputSpatial spatial).to Shape)))) :=
-  match config.validatePool channels spatial (kind := "AvgPool") with
+        (Shape.dim channels ((config.poolOutputSpatial spatial ceilMode).to Shape)))) :=
+  match config.validatePool channels spatial ceilMode (kind := "AvgPool") with
   | .error message =>
       pure <| nn.Sequential.invalid
         (batchShape ++ (Shape.dim channels (spatial.to Shape)))
         (batchShape ++
-          (Shape.dim channels ((config.poolOutputSpatial spatial).to Shape)))
+          (Shape.dim channels ((config.poolOutputSpatial spatial ceilMode).to Shape)))
         "AvgPool" message
   | .ok () =>
-      pure (nn.Sequential.avgPool batchShape (channels := channels) spatial config)
+      pure (nn.Sequential.avgPool batchShape (channels := channels) spatial config ceilMode
+        countIncludePad)
 
 /--
-Build a transpose convolution over arbitrary spatial rank, seeding its kernel when initialization
-is stochastic. `validateConvolution` checks the configuration on the transposed output grid
-`config.transposedOutputSpatial spatial`. PyTorch analogue: `torch.nn.ConvTranspose2d` for two
-spatial axes, and `ConvTranspose1d` or `ConvTranspose3d` for one or three.
+Build a transpose convolution over arbitrary spatial rank with `outputPadding` more cells after
+each spatial axis, seeding its kernel when initialization is stochastic, with a bias when
+`config.bias` holds. `validateConvTranspose` checks the configuration on the transposed output
+grid `config.transposedOutputSpatial spatial outputPadding`, as the layer's check does. PyTorch
+analogue: `torch.nn.ConvTranspose2d` for two spatial axes, and `ConvTranspose1d` or
+`ConvTranspose3d` for one or three.
 -/
-def convTranspose {d : Nat} {inputChannels : Nat}
+def convTranspose {d : Nat} {inChannels : Nat}
     (spatial : Tensor Nat [d]) (config : Conv.Config d)
-    (batchShape : Shape := []) :
+    (batchShape : Shape := []) (outputPadding : Fin d → Nat := fun _ => 0) :
     Builder (Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
-      (batchShape ++
-        (Shape.dim config.outChannels ((config.transposedOutputSpatial spatial).to Shape)))) :=
-  match nn.validateConvolution inputChannels config.outChannels spatial
-      config.kernelSize config.stride (config.transposedOutputSpatial spatial)
-      config.weightInit "ConvTranspose" with
+      (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim config.outChannels
+        ((config.transposedOutputSpatial spatial outputPadding).to Shape)))) :=
+  match nn.validateConvTranspose inChannels config.outChannels config.groups spatial
+      config.toWindow outputPadding config.weightInit with
   | .error message =>
       pure <| nn.Sequential.invalid
-        (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
-        (batchShape ++
-          (Shape.dim config.outChannels ((config.transposedOutputSpatial spatial).to Shape)))
+        (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
+        (batchShape ++ (Shape.dim config.outChannels
+          ((config.transposedOutputSpatial spatial outputPadding).to Shape)))
         "ConvTranspose" message
   | .ok () =>
       withInitializationSeed config.weightInit fun kernelSeed =>
-        pure <| nn.Sequential.convTranspose batchShape spatial config kernelSeed
+        pure <| nn.Sequential.convTranspose batchShape spatial config kernelSeed outputPadding
 
 /--
 Build an affine layer, consuming seeds only for stochastic initializers.
 
-PyTorch analogue: `torch.nn.Linear`. On an input of shape `[..., inputWidth]` the leading
-dimensions are flattened to `(numel(prefix), inputWidth)`, multiplied by the transposed weight,
-the bias is broadcast and added, and the result is reshaped back to `[..., outputWidth]`.
+The layer is `nn.Layer.linear`, one `Op.linear` at the leading shape `batchShape`, and the
+weight's seed is drawn before the bias's. PyTorch analogue: `torch.nn.Linear` on an input of shape
+`[..., inFeatures]`.
 
 Example:
 ```lean
--- Two affine layers around a ReLU: `2 -> 8 -> 1`.
 def model : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
@@ -242,86 +257,35 @@ def model : nn.Builder (nn.Sequential [2] [1]) :=
     nn.linear 8 1
   ]
 
--- With a batch axis in front, the same call reads `[16, 2] -> [16, 8]`.
+-- With a leading batch axis, the same layer maps `[16, 2]` to `[16, 8]`.
 def batched : nn.Builder (nn.Sequential [16, 2] [16, 8]) :=
   nn.linear 2 8 (batchShape := [16])
 ```
 -/
-def linear (inputWidth outputWidth : Nat) (batchShape : Shape := [])
+def linear (inFeatures outFeatures : Nat) (batchShape : Shape := [])
     (config : Linear.Config := {}) :
     Builder (Sequential
-      (batchShape ++ [inputWidth])
-      (batchShape ++ [outputWidth])) :=
-  match config.validate inputWidth outputWidth with
+      (batchShape ++ [inFeatures])
+      (batchShape ++ [outFeatures])) :=
+  match config.validate inFeatures outFeatures with
   | .error message =>
       pure <| nn.Sequential.invalid
-        (batchShape ++ [inputWidth])
-        (batchShape ++ [outputWidth])
+        (batchShape ++ [inFeatures])
+        (batchShape ++ [outFeatures])
         "Linear" message
   | .ok () =>
       let weightInitialization :=
-        config.weightInit?.getD (.xavierUniform inputWidth outputWidth)
-      let weightShape : Shape := [outputWidth, inputWidth]
-      let biasShape : Shape := [outputWidth]
-      let batch : Nat := batchShape.size
+        config.weightInit?.getD (.xavierUniform inFeatures outFeatures)
       withInitializationSeed weightInitialization fun weightSeed =>
         withInitializationSeed config.biasInit fun biasSeed =>
-          let initialWeight : Tensor Float weightShape := Init.tensor
-            (shape := weightShape) (scheme := weightInitialization) (seed := weightSeed)
-          let initialBias : Tensor Float biasShape := Init.tensor
-            (shape := biasShape) (scheme := config.biasInit) (seed := biasSeed)
           pure <| Sequential.fromLayer
-            { kind := s!"Linear({inputWidth}, {outputWidth})"
-              stateShapes := [weightShape, biasShape]
-              initState := TorchLean.Pack.pair initialWeight initialBias
-              runtimeInit := some (.cons
-                (Init.Source.scheme
-                  weightInitialization weightSeed)
-                (.cons
-                  (Init.Source.scheme
-                    config.biasInit biasSeed)
-                  .nil))
-              requiresGrad := #[true, true]
-              validateConfig := config.validate inputWidth outputWidth
-              forward := fun _ {α} _ _ =>
-                fun {m} _ _ =>
-                  fun w b x =>
-                    let sIn := batchShape ++ [inputWidth]
-                    let sOut := (batchShape ++ [outputWidth])
-                    ((do
-                      let flatInput ←
-                        Ops.apply (m := m) (α := α)
-                          (.reshape (s := sIn) (t := [batch, inputWidth]) (by
-                            rw [Shape.size_append_singleton]
-                            simp [batch])) (x, ())
-                      let wT ←
-                        Ops.apply (m := m) (α := α)
-                          (.permute (s := [outputWidth, inputWidth])
-                            (Shape.adjacentSwap [outputWidth, inputWidth] 0)
-                            (Shape.swapAdjacentAtDepth [outputWidth, inputWidth] 0)
-                            (by tensor_shape))
-                          (w, ())
-                      let y : Ops.Ref (m := m) (α := α) [batch, outputWidth] ←
-                        Ops.apply (m := m) (α := α)
-                          (.matmul (batchA := []) (batchB := []) (batch := []) (m := batch)
-                            (n := inputWidth) (p := outputWidth) false false
-                            (fun h => nomatch h) (fun h => nomatch h)
-                            Shape.BroadcastTo.proof Shape.BroadcastTo.proof)
-                          (flatInput, wT, ())
-                      let flatOutput ←
-                        functional.addB (m := m) (α := α)
-                          (t := [batch, outputWidth]) y b
-                      Ops.apply (m := m) (α := α)
-                        (.reshape (s := [batch, outputWidth]) (t := sOut) (by
-                          rw [Shape.size_append_singleton]
-                          simp [batch])) (flatOutput, ())
-                    ) : m (Ops.Ref (m := m) (α := α) sOut))
-            }
+            (Layer.linear inFeatures outFeatures batchShape config weightSeed biasSeed)
 
 /--
-Build a classification head: flatten the feature suffix and apply a seeded `nn.linear` with
-`classCount` outputs. The feature size and `classCount` must be positive. PyTorch analogue:
-`torch.nn.Flatten()` followed by `torch.nn.Linear(featureShape.size, classCount)`.
+Build the classification head `nn.Sequential.classifierHead`: flatten the feature suffix and apply
+an affine layer with `classCount` outputs, whose seeds are drawn as `nn.linear` draws them. The
+feature size and `classCount` must be positive. PyTorch analogue: `torch.nn.Flatten()` followed by
+`torch.nn.Linear(featureShape.size, classCount)`.
 -/
 def classifierHead {featureShape : Shape} (classCount : Nat)
     (batchShape : Shape := []) :
@@ -337,10 +301,10 @@ def classifierHead {featureShape : Shape} (classCount : Nat)
     pure <| nn.Sequential.invalid input output "Classifier"
       "Classifier: class count must be positive"
   else
-    (fun head => nn.compose![
-        Sequential.fromLayer (Layer.op
-          (.reshape (Shape.size_append_eq_size_append_singleton batchShape featureShape))),
-        head]) <$> linear featureShape.size classCount (batchShape := batchShape)
+    withInitializationSeed (.xavierUniform featureShape.size classCount) fun weightSeed =>
+      withInitializationSeed ({} : Linear.Config).biasInit fun biasSeed =>
+        pure <| Sequential.classifierHead batchShape featureShape classCount
+          (weightSeed := weightSeed) (biasSeed := biasSeed)
 
 
 /--
@@ -348,59 +312,53 @@ Build a seeded recurrent neural network over a fixed sequence length.
 
 The recurrent computation acts independently over every index in `batchShape`, and its parameters
 are shared across those indices. The default `batchShape := []` is a single sequence, and `[batch]`
-gives the usual batched model. PyTorch analogue: `torch.nn.RNN(inputWidth, hiddenWidth)` with its
+gives the usual batched model. PyTorch analogue: `torch.nn.RNN(inputSize, hiddenSize)` with its
 default tanh, and with `batch_first=True` when `batchShape` is `[batch]`.
 -/
-def rnn (sequenceLength inputWidth hiddenWidth : Nat) (batchShape : Shape := []) :
+def rnn (sequenceLength inputSize hiddenSize : Nat) (batchShape : Shape := []) :
     Builder (Sequential
-      (batchShape ++ [sequenceLength] ++ [inputWidth])
-      (batchShape ++ [sequenceLength] ++ [hiddenWidth])) :=
-  let input := batchShape ++ [sequenceLength] ++ [inputWidth]
-  let output := batchShape ++ [sequenceLength] ++ [hiddenWidth]
+      (batchShape ++ [sequenceLength] ++ [inputSize])
+      (batchShape ++ [sequenceLength] ++ [hiddenSize])) :=
+  let input := batchShape ++ [sequenceLength] ++ [inputSize]
+  let output := batchShape ++ [sequenceLength] ++ [hiddenSize]
   match validateRecurrent
-      "RNN" sequenceLength inputWidth hiddenWidth with
+      "RNN" sequenceLength inputSize hiddenSize with
   | .error message =>
       pure <| nn.Sequential.invalid input output "RNN" message
   | .ok () =>
       withSeed fun weightSeed =>
-        pure <| nn.Sequential.batchedRecurrent batchShape
-          (nn.Sequential.rnn sequenceLength inputWidth hiddenWidth weightSeed)
+        pure <| nn.Sequential.batchRecurrent batchShape
+          (nn.Sequential.rnn sequenceLength inputSize hiddenSize weightSeed)
 
 /--
 Build a seeded GRU, shared over every index in `batchShape`.
 
-The default convention `resetBefore` resets the previous hidden state before multiplying it by the
-recurrent matrix, and draws one seed for each of its reset, update and candidate weight matrices.
-Choose `resetAfter` for the recurrence of `torch.nn.GRU` and its four packed parameter tensors.
-That version draws one seed for each of its input and recurrent weight matrices and keeps both
-biases independent.
+The default convention `resetAfter` is the recurrence of `torch.nn.GRU` with its four packed
+parameter tensors; it draws one seed for each of its input and recurrent weight matrices and keeps
+both biases independent. Choose `resetBefore` for Cho et al.'s cell, which resets the previous
+hidden state before the recurrent matrix and draws one seed for each of its reset, update and
+candidate matrices.
 -/
-def gru (sequenceLength inputWidth hiddenWidth : Nat) (batchShape : Shape := [])
-    (convention : GRU.Convention := .resetBefore) :
+def gru (sequenceLength inputSize hiddenSize : Nat) (batchShape : Shape := [])
+    (convention : GRU.Convention := .resetAfter) :
     Builder (Sequential
-      (batchShape ++ [sequenceLength] ++ [inputWidth])
-      (batchShape ++ [sequenceLength] ++ [hiddenWidth])) :=
-  let input := batchShape ++ [sequenceLength] ++ [inputWidth]
-  let output := batchShape ++ [sequenceLength] ++ [hiddenWidth]
+      (batchShape ++ [sequenceLength] ++ [inputSize])
+      (batchShape ++ [sequenceLength] ++ [hiddenSize])) :=
+  let input := batchShape ++ [sequenceLength] ++ [inputSize]
+  let output := batchShape ++ [sequenceLength] ++ [hiddenSize]
   match validateRecurrent
-      "GRU" sequenceLength inputWidth hiddenWidth with
+      "GRU" sequenceLength inputSize hiddenSize with
   | .error message =>
       pure <| nn.Sequential.invalid input output "GRU" message
   | .ok () =>
-      match convention with
-      | .resetBefore =>
-          withSeed fun resetWeightSeed =>
-            withSeed fun updateWeightSeed =>
-              withSeed fun candidateWeightSeed =>
-                pure <| nn.Sequential.batchedRecurrent batchShape
-                  (nn.Sequential.gru sequenceLength inputWidth hiddenWidth
-                    resetWeightSeed updateWeightSeed candidateWeightSeed)
-      | .resetAfter =>
-          withSeed fun inputWeightSeed =>
-            withSeed fun hiddenWeightSeed =>
-              pure <| nn.Sequential.batchedRecurrent batchShape
-                (Sequential.fromLayer <| Layer.gruResetAfter
-                  sequenceLength inputWidth hiddenWidth inputWeightSeed hiddenWeightSeed)
+      let layer (weightSeeds : Array Nat) : Builder (Sequential input output) :=
+        pure <| nn.Sequential.batchRecurrent batchShape
+          (nn.Sequential.gru sequenceLength inputSize hiddenSize convention weightSeeds)
+      withSeed fun first =>
+        withSeed fun second =>
+          match convention with
+          | .resetAfter => layer #[first, second]
+          | .resetBefore => withSeed fun third => layer #[first, second, third]
 
 /-- Build a seeded selective Mamba layer, shared over every index in `batchShape`. -/
 def mamba (sequenceLength inputWidth hiddenWidth : Nat) (batchShape : Shape := [])
@@ -419,13 +377,13 @@ def mamba (sequenceLength inputWidth hiddenWidth : Nat) (batchShape : Shape := [
       withSeed fun inputWeightSeed =>
         withSeed fun stateWeightSeed =>
           withSeed fun gateWeightSeed =>
-            pure <| nn.Sequential.batchedRecurrent batchShape
+            pure <| nn.Sequential.batchRecurrent batchShape
               (nn.Sequential.mamba sequenceLength inputWidth hiddenWidth
                  inputWeightSeed stateWeightSeed gateWeightSeed (options := options))
 
 /--
 Build a seeded long short-term memory layer, shared over every index in `batchShape`. PyTorch
-analogue: `torch.nn.LSTM(inputWidth, hiddenWidth)`, with `batch_first=True` when `batchShape` is
+analogue: `torch.nn.LSTM(inputSize, hiddenSize)`, with `batch_first=True` when `batchShape` is
 `[batch]`.
 
 Example:
@@ -435,14 +393,14 @@ def model : nn.Builder (nn.Sequential [16, 8] [16, 32]) :=
   nn.lstm 16 8 32
 ```
 -/
-def lstm (sequenceLength inputWidth hiddenWidth : Nat) (batchShape : Shape := []) :
+def lstm (sequenceLength inputSize hiddenSize : Nat) (batchShape : Shape := []) :
     Builder (Sequential
-      (batchShape ++ [sequenceLength] ++ [inputWidth])
-      (batchShape ++ [sequenceLength] ++ [hiddenWidth])) :=
-  let input := batchShape ++ [sequenceLength] ++ [inputWidth]
-  let output := batchShape ++ [sequenceLength] ++ [hiddenWidth]
+      (batchShape ++ [sequenceLength] ++ [inputSize])
+      (batchShape ++ [sequenceLength] ++ [hiddenSize])) :=
+  let input := batchShape ++ [sequenceLength] ++ [inputSize]
+  let output := batchShape ++ [sequenceLength] ++ [hiddenSize]
   match validateRecurrent
-      "LSTM" sequenceLength inputWidth hiddenWidth with
+      "LSTM" sequenceLength inputSize hiddenSize with
   | .error message =>
       pure <| nn.Sequential.invalid input output "LSTM" message
   | .ok () =>
@@ -450,69 +408,57 @@ def lstm (sequenceLength inputWidth hiddenWidth : Nat) (batchShape : Shape := []
         withSeed fun inputWeightSeed =>
           withSeed fun candidateWeightSeed =>
             withSeed fun outputWeightSeed =>
-              pure <| nn.Sequential.batchedRecurrent batchShape
-                (nn.Sequential.lstm sequenceLength inputWidth hiddenWidth
+              pure <| nn.Sequential.batchRecurrent batchShape
+                (nn.Sequential.lstm sequenceLength inputSize hiddenSize
                   forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed)
 
 /--
-Build an arbitrary-rank convolution, seeding its kernel when initialization is stochastic.
-PyTorch analogue: `torch.nn.Conv2d` for two spatial axes, and `Conv1d` or `Conv3d` for one or
-three.
+Build an arbitrary-rank convolution, seeding its kernel when initialization is stochastic, with a
+bias when `config.bias` holds. PyTorch analogue: `torch.nn.Conv2d` for two spatial axes, and
+`Conv1d` or `Conv3d` for one or three.
+
+The output grid is `config.convOutputSpatial spatial`, or `outSpatial` with the proof `hOut` that it
+is that grid. `hOut` is found by `rfl` for the default and by `Shape.Window.convOutputSpatial_unit`
+for a pointwise convolution, whose window is `Shape.Window.unit`.
 
 Example:
 ```lean
 def spatial : Tensor Nat [2] := [8, 8]
 
 def convolution : nn.Conv.Config 2 :=
-  { outChannels := 4, kernelSize := [3, 3] }
+  { outChannels := 4, kernel := ![3, 3] }
 
--- One `8 x 8` channel in, four `6 x 6` feature maps out: no padding, so the kernel eats a
--- one-pixel border on each side.
+-- One `8 x 8` channel in, four `6 x 6` feature maps out: without padding, the `3 x 3` kernel
+-- removes a one-pixel border on each side.
 def model : nn.Builder (nn.Sequential [1, 8, 8] [4, 6, 6]) :=
-  nn.conv spatial convolution (inputChannels := 1)
+  nn.conv spatial convolution (inChannels := 1)
+
+-- A pointwise convolution from four channels to two keeps the `8 x 8` grid of any input.
+def projection : nn.Builder (nn.Sequential [4, 8, 8] [2, 8, 8]) :=
+  nn.conv spatial ((Shape.Window.unit _).convolution 2) (inChannels := 4) (outSpatial := spatial)
 ```
 -/
-def conv {d : Nat} {inputChannels : Nat} (spatial : Tensor Nat [d])
-    (config : Conv.Config d) (batchShape : Shape := []) :
+def conv {d : Nat} {inChannels : Nat} (spatial : Tensor Nat [d])
+    (config : Conv.Config d) (batchShape : Shape := [])
+    (outSpatial : Tensor Nat [d] := config.convOutputSpatial spatial)
+    (hOut : config.convOutputSpatial spatial = outSpatial := by
+      first
+        | with_reducible rfl
+        | exact Shape.Window.convOutputSpatial_unit _) :
     Builder (Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
-      (batchShape ++
-        (Shape.dim config.outChannels ((config.convOutputSpatial spatial).to Shape)))) :=
-  match config.validate inputChannels spatial (kind := "Conv") with
+      (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim config.outChannels (outSpatial.to Shape)))) :=
+  hOut ▸ match config.validate inChannels spatial (kind := "Conv") with
   | .error message =>
       pure <| nn.Sequential.invalid
-        (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
+        (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
         (batchShape ++
           (Shape.dim config.outChannels ((config.convOutputSpatial spatial).to Shape)))
         "Conv" message
   | .ok () =>
       withInitializationSeed config.weightInit fun kernelSeed =>
-        pure <| nn.Sequential.conv batchShape (inputChannels := inputChannels) spatial config
+        pure <| nn.Sequential.conv batchShape (inChannels := inChannels) spatial config
           kernelSeed
-
-/--
-Build a pointwise convolution over any spatial rank.
-
-The unit kernel, unit stride and zero padding preserve every spatial axis, and residual, diffusion
-and encoder-decoder models use it as their channel projection. PyTorch analogue:
-`torch.nn.Conv2d(inputChannels, outputChannels, kernel_size=1)` for two spatial axes.
--/
-def pointwiseConv {d : Nat} {inputChannels : Nat}
-    (spatial : Tensor Nat [d]) (outputChannels : Nat) (batchShape : Shape := []) :
-    Builder (Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
-      (batchShape ++ (Shape.dim outputChannels (spatial.to Shape)))) := by
-  let config : Conv.Config d :=
-    { outChannels := outputChannels
-      kernelSize := Tensor.ones [d]
-      stride := Tensor.ones [d]
-      padding := Tensor.zeros [d] }
-  have hOut : config.convOutputSpatial spatial = spatial :=
-    Window.convOutputSpatial_unit spatial
-  let result :=
-    conv spatial config (batchShape := batchShape) (inputChannels := inputChannels)
-  rw [hOut] at result
-  exact result
 
 /--
 Build batch normalization with learned scale and bias and stored running statistics.
@@ -526,8 +472,8 @@ variance start at one, while bias and running mean start at zero. PyTorch analog
 
 Example:
 ```lean
--- Shape in equals shape out. What changes is the running mean and variance this layer keeps as
--- persistent buffers, updated in training mode and only read in eval mode.
+-- The output shape equals the input shape. The running mean and variance are persistent
+-- buffers, updated in training mode and only read in eval mode.
 def model : nn.Builder (nn.Sequential [3, 8, 8] [3, 8, 8]) :=
   nn.batchNorm [8, 8] (momentum := 0.1) (channels := 3)
 ```
@@ -539,24 +485,6 @@ def batchNorm {d channels : Nat}
       (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (batchShape ++ (Shape.dim channels (spatial.to Shape)))) :=
   pure <| nn.Sequential.batchNorm batchShape spatial (momentum := momentum) (eps := eps)
-
-/--
-Build instance normalization using each sample and channel's spatial mean and variance.
-
-The layer uses current input statistics in both training and evaluation. Scale and bias each
-have one entry per channel and start at one and zero. Both are enabled by default. `bias := false`
-keeps only the scale, and `affine := false` removes both. `eps` is added to the variance before
-taking its square root. PyTorch analogue: `torch.nn.InstanceNorm2d(channels, affine=True)` for
-two spatial axes.
--/
-def instanceNorm {d channels : Nat}
-    (spatial : Tensor Nat [d]) (batchShape : Shape := [])
-    (eps : Rat := 1e-5) (affine bias : Bool := true) :
-    Builder (Sequential
-      (batchShape ++ (Shape.dim channels (spatial.to Shape)))
-      (batchShape ++ (Shape.dim channels (spatial.to Shape)))) :=
-  pure <| nn.Sequential.instanceNorm batchShape spatial (eps := eps) (affine := affine)
-    (bias := bias)
 
 /--
 Build group normalization with equal, contiguous groups of channels.
@@ -577,31 +505,29 @@ def groupNorm {d channels : Nat}
     (bias := bias)
 
 /--
-Build an embedding layer whose input is a dense vector of vocabulary weights.
+Build instance normalization using each sample and channel's spatial mean and variance: the group
+normalization of `groupNorm` with one group per channel, so the layer and its configuration errors
+are GroupNorm's.
 
-A one-hot input selects a table row, and any other input forms a weighted combination of rows.
-For token indices, `embedding` does the lookup without one-hot tensors.
+The layer uses current input statistics in both training and evaluation. Scale and bias each
+have one entry per channel and start at one and zero. Both are enabled by default. `bias := false`
+keeps only the scale, and `affine := false` removes both. `eps` is added to the variance before
+taking its square root. PyTorch analogue: `torch.nn.InstanceNorm2d(channels, affine=True)` for
+two spatial axes.
 -/
-def oneHotEmbedding (vocabularySize embeddingWidth : Nat)
-    (config : Embedding.Config := {})
-    (batchShape : Shape := []) :
+def instanceNorm {d channels : Nat}
+    (spatial : Tensor Nat [d]) (batchShape : Shape := [])
+    (eps : Rat := 1e-5) (affine bias : Bool := true) :
     Builder (Sequential
-      (batchShape ++ [vocabularySize])
-      (batchShape ++ [embeddingWidth])) :=
-  match config.validate vocabularySize embeddingWidth with
-  | .error message =>
-      pure <| nn.Sequential.invalid
-        (batchShape ++ [vocabularySize])
-        (batchShape ++ [embeddingWidth])
-        "OneHotEmbedding" message
-  | .ok () =>
-      withInitializationSeed config.weightInit fun seed =>
-        pure <| nn.Sequential.oneHotEmbedding vocabularySize embeddingWidth config seed
-          (batchShape := batchShape)
+      (batchShape ++ (Shape.dim channels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim channels (spatial.to Shape)))) :=
+  groupNorm spatial channels batchShape (eps := eps) (affine := affine) (bias := bias)
 
 /--
-Build a lookup table for bounded token indices of type `Fin vocabularySize`. PyTorch analogue:
-`torch.nn.Embedding(vocabularySize, embeddingWidth)`.
+Build an embedding table of `numEmbeddings` rows of width `embeddingDim`. PyTorch analogue:
+`torch.nn.Embedding(numEmbeddings, embeddingDim)`. `Embedding.toIndexedModel` looks rows up at
+bounded token indices of type `Fin numEmbeddings`, and `Embedding.toSequential` multiplies dense
+coefficients over the vocabulary, such as one-hot or soft token distributions, by the table.
 
 Example:
 ```lean
@@ -609,19 +535,27 @@ Example:
 def table : nn.Embedding 256 32 :=
   nn.build 0 (nn.embedding 256 32)
 
--- `table.model` fixes the index shape: a length-16 token window becomes `[16, 32]`.
+-- `table.toIndexedModel` fixes the index shape: a length-16 token window becomes `[16, 32]`.
 def model : nn.IndexedModel [16] [16, 32] (Fin 256) :=
-  table.model [16]
+  table.toIndexedModel [16]
+
+-- The same table on 16 rows of dense coefficients over the 256 tokens.
+def dense : nn.Sequential [16, 256] [16, 32] :=
+  table.toSequential [16]
+
+-- Inside a builder, `nn.Builder.map` applies `toSequential` to the table it builds.
+def denseLayer : nn.Builder (nn.Sequential [16, 256] [16, 32]) :=
+  (nn.embedding 256 32).map (·.toSequential [16])
 ```
 -/
-def embedding (vocabularySize embeddingWidth : Nat) (config : Embedding.Config := {}) :
-    Builder (Embedding vocabularySize embeddingWidth) :=
-  match config.validate vocabularySize embeddingWidth with
+def embedding (numEmbeddings embeddingDim : Nat) (config : Embedding.Config := {}) :
+    Builder (Embedding numEmbeddings embeddingDim) :=
+  match config.validate numEmbeddings embeddingDim with
   | .error message =>
-      pure <| Embedding.invalid vocabularySize embeddingWidth message
+      pure <| Embedding.invalid numEmbeddings embeddingDim message
   | .ok () =>
       withInitializationSeed config.weightInit fun seed =>
-        pure <| nn.Embedding.fromSeed vocabularySize embeddingWidth config seed
+        pure <| nn.Embedding.fromSeed numEmbeddings embeddingDim config seed
 
 /-- Build deterministic sinusoidal positional encoding over a sequence suffix. -/
 def sinusoidalPositionalEncoding (batchShape : Shape := [])
@@ -641,7 +575,7 @@ def sinusoidalPositionalEncoding (batchShape : Shape := [])
 
 /-- Build deterministic rotary positional encoding for multi-head sequence features. -/
 def rope (batchShape : Shape := []) {sequenceLength headWidth : Nat}
-    (config : RotaryEmbedding.Config := {}) :
+    (config : RoPE.Config := {}) :
     Builder (Sequential
       (batchShape ++ [sequenceLength, headWidth])
       (batchShape ++ [sequenceLength, headWidth])) :=
@@ -672,12 +606,13 @@ def learnedPositionalEmbedding (batchShape : Shape := [])
           config (positionSeed := positionSeed)
 
 /--
-Build layer normalization over the final axis.
+Build layer normalization over the trailing axes `normalized`.
 
-Each row uses its own mean and variance. Scale and bias have shape `[width]` and are shared across
-the leading axes, starting at one and zero. `eps` is added to the variance before taking its square
-root. Setting `bias := false` keeps only the scale, and setting `affine := false` removes both
-parameters. PyTorch analogue: `torch.nn.LayerNorm(width)`, whose `elementwise_affine` is `affine`.
+Each block over `normalized` uses its own mean and variance. Scale and bias have shape
+`normalized` and are shared across the leading axes, starting at one and zero. `eps` is added to
+the variance before taking its square root. Setting `bias := false` keeps only the scale, and
+setting `affine := false` removes both parameters. PyTorch analogue:
+`torch.nn.LayerNorm(normalized)`, whose `elementwise_affine` is `affine`.
 
 The rational `eps` must remain positive and finite after conversion to the execution scalar.
 The default can round to zero in tiny formats, producing NaNs on constant rows in a typed graph.
@@ -686,32 +621,37 @@ For three exponent bits and two fraction bits, `(eps := (1 / 16 : Rat))` is such
 
 Example:
 ```lean
--- Normalizes across the final axis of each `[16, 64]` row, the Transformer convention.
+-- Normalizes each of the 16 rows over its 64 features, the Transformer convention.
 def model : nn.Builder (nn.Sequential [16, 64] [16, 64]) :=
-  nn.layerNorm [16] (width := 64)
+  nn.layerNorm [16] (normalized := [64])
+
+-- Normalizes each `[16, 64]` sample as a whole, with `[16, 64]` scales and biases.
+def wholeSample : nn.Builder (nn.Sequential [8, 16, 64] [8, 16, 64]) :=
+  nn.layerNorm [8] (normalized := [16, 64])
 ```
 -/
-def layerNorm (batchShape : Shape := []) {width : Nat}
+def layerNorm (batchShape : Shape := []) {normalized : Shape}
     (eps : Rat := 1e-5) (affine bias : Bool := true) :
-    Builder (Sequential (batchShape ++ [width]) (batchShape ++ [width])) :=
-  pure <| nn.Sequential.layerNorm batchShape (width := width) (eps := eps) (affine := affine)
-    (bias := bias)
+    Builder (Sequential (batchShape ++ normalized) (batchShape ++ normalized)) :=
+  pure <| nn.Sequential.layerNorm batchShape (normalized := normalized) (eps := eps)
+    (affine := affine) (bias := bias)
 
 /--
-Build RMS normalization over the final axis.
+Build RMS normalization over the trailing axes `normalized`.
 
-Each row is divided by `sqrt(mean(x * x) + eps)`, then multiplied by a scale of shape `[width]`.
-There is no mean subtraction or bias. The scale starts at one, and `affine := false` removes it
-from model state. The default `eps` is `1e-5` for every scalar type. PyTorch analogue:
-`torch.nn.RMSNorm(width, eps=1e-5)`.
+Each block over `normalized` is divided by `sqrt(mean(x * x) + eps)`, then multiplied by a scale
+of shape `normalized`. There is no mean subtraction or bias. The scale starts at one, and
+`affine := false` removes it from model state. The default `eps` is `1e-5` for every scalar type.
+PyTorch analogue: `torch.nn.RMSNorm(normalized, eps=1e-5)`.
 
 The converted epsilon must remain positive and finite. If it rounds to zero in a tiny format,
 zero input can produce NaNs, so pass a representable positive `eps` before lowering the model.
 -/
-def rmsNorm (batchShape : Shape := []) {width : Nat}
+def rmsNorm (batchShape : Shape := []) {normalized : Shape}
     (eps : Rat := 1e-5) (affine : Bool := true) :
-    Builder (Sequential (batchShape ++ [width]) (batchShape ++ [width])) :=
-  pure <| nn.Sequential.rmsNorm batchShape (width := width) (eps := eps) (affine := affine)
+    Builder (Sequential (batchShape ++ normalized) (batchShape ++ normalized)) :=
+  pure <| nn.Sequential.rmsNorm batchShape (normalized := normalized) (eps := eps)
+    (affine := affine)
 
 /--
 Build seeded multi-head self-attention with an optional fixed attention mask.
@@ -726,18 +666,18 @@ Example:
 -- Two heads of width 4 give an internal attention width of 8, which here matches the model
 -- width. The two are independent, so `headCount * headWidth` may differ from it.
 def model : nn.Builder (nn.Sequential [4, 8] [4, 8]) :=
-  nn.attention { headCount := 2, headWidth := 4 }
+  nn.multiheadAttention { headCount := 2, headWidth := 4 }
     (sequenceLength := 4) (modelWidth := 8)
 
 -- The causal mask is an argument of its own: its type carries the sequence length, which
--- `Attention.Options` does not.
+-- `MultiheadAttention.Config` does not.
 def causal : nn.Builder (nn.Sequential [4, 8] [4, 8]) :=
-  nn.attention { headCount := 2, headWidth := 4 }
+  nn.multiheadAttention { headCount := 2, headWidth := 4 }
     (mask := some (TorchLean.Attention.causalMask 4)) (sequenceLength := 4) (modelWidth := 8)
 ```
 -/
-def attention {sequenceLength modelWidth : Nat}
-    (config : Attention.Options)
+def multiheadAttention {sequenceLength modelWidth : Nat}
+    (config : MultiheadAttention.Config)
     (mask : Option (Tensor Bool [sequenceLength, sequenceLength]) := none)
     (batchShape : Shape := []) :
     Builder (Sequential
@@ -750,14 +690,14 @@ def attention {sequenceLength modelWidth : Nat}
   | .ok () =>
       let projectionWidth := config.headCount * config.headWidth
       let (projectionInitialization, outputInitialization) :=
-        Layer.Attention.initializations modelWidth projectionWidth config.weightInit?
+        Layer.MultiheadAttention.initializations modelWidth projectionWidth config.weightInit?
           config.outputWeightInit?
       withInitializationSeed projectionInitialization fun queryWeightSeed =>
         withInitializationSeed projectionInitialization fun keyWeightSeed =>
           withInitializationSeed projectionInitialization fun valueWeightSeed =>
             withInitializationSeed outputInitialization fun outputWeightSeed =>
-              withOptionalDropoutSeed config.dropout? fun dropoutSeed =>
-                pure <| nn.Sequential.attention batchShape
+              withDropoutSeed config.dropout? fun dropoutSeed =>
+                pure <| nn.Sequential.multiheadAttention batchShape
                   (sequenceLength := sequenceLength) (modelWidth := modelWidth)
                   config
                   (queryWeightSeed := queryWeightSeed)
@@ -767,7 +707,15 @@ def attention {sequenceLength modelWidth : Nat}
                   (mask := mask) (dropoutSeed := dropoutSeed)
 
 /--
-Build one seeded transformer encoder block, optionally applying a fixed attention mask.
+Build one seeded Transformer encoder layer, optionally applying a fixed attention mask: one layer
+whose forward pass is `Transformer.EncoderLayer.forward` (`TorchLean.NN.Models.Transformer`) of
+the parameters in its state, the program of the specification and of `Transformer.forward`.
+
+The seeds are drawn in this order: the query, key, value and output weights of the attention, the
+weights of the first and second affine maps of the feed-forward network, then with
+`config.gatedFeedForward` the gate's weight. The dropout keys follow: the attention output and the
+feed-forward output, then the attention probabilities and the hidden feed-forward units. Biases
+start at zero and draw no seed.
 
 PyTorch analogue: `torch.nn.TransformerEncoderLayer(modelWidth, headCount, feedForwardWidth)` with
 `batch_first=True`, `norm_first=normalizeFirst`, `dropout=0.0` and
@@ -775,12 +723,16 @@ PyTorch analogue: `torch.nn.TransformerEncoderLayer(modelWidth, headCount, feedF
 tanh approximation, no dropout and no attention biases, where PyTorch's are ReLU, dropout `0.1`
 and attention biases.
 
+The layer is built for every configuration. Its check `config.validateFor sequenceLength
+modelWidth` runs in `Sequential.validate` and before the runtime allocates state, so an invalid
+configuration fails with that check's message.
+
 Example:
 ```lean
--- Pre-norm block, GELU feed-forward, no dropout: attention and feed-forward each sit inside their
--- own residual connection, so shapes in and out agree.
+-- Pre-norm block, GELU feed-forward, no dropout: attention and feed-forward are each wrapped in
+-- a residual connection, so the input and output shapes agree.
 def model : nn.Builder (nn.Sequential [16, 64] [16, 64]) :=
-  nn.transformerBlock
+  nn.transformerEncoderLayer
     { headCount := 4
       headWidth := 16
       feedForwardWidth := 256
@@ -788,96 +740,73 @@ def model : nn.Builder (nn.Sequential [16, 64] [16, 64]) :=
     (sequenceLength := 16) (modelWidth := 64)
 ```
 -/
-def transformerBlock {sequenceLength modelWidth : Nat}
-    (config : TransformerBlock.Config)
+def transformerEncoderLayer {sequenceLength modelWidth : Nat}
+    (config : TransformerEncoderLayer.Config)
     (mask : Option (Tensor Bool [sequenceLength, sequenceLength]) := none)
     (batchShape : Shape := []) :
     Builder (Sequential
       (batchShape ++ [sequenceLength, modelWidth])
       (batchShape ++ [sequenceLength, modelWidth])) :=
-  let shape := batchShape ++ [sequenceLength, modelWidth]
-  let invalid (message : String) : Builder (Sequential shape shape) :=
-    pure <| nn.Sequential.invalid shape shape "TransformerEncoder" message
-  if sequenceLength = 0 then
-    invalid "TransformerEncoder: sequence length must be positive"
-  else if modelWidth = 0 then
-    invalid "TransformerEncoder: model width must be positive"
-  else match config.validate with
-  | .error message => invalid message
-  | .ok () =>
-      let projectionWidth := config.headCount * config.headWidth
-      let (projectionInitialization, outputInitialization) :=
-        Layer.Attention.initializations modelWidth projectionWidth config.weightInit?
-          config.residualInit?
-      withInitializationSeed projectionInitialization fun queryWeightSeed =>
-        withInitializationSeed projectionInitialization fun keyWeightSeed =>
-          withInitializationSeed projectionInitialization fun valueWeightSeed =>
-            withInitializationSeed outputInitialization fun outputWeightSeed => do
-              -- The feed-forward layers draw their weight seeds right after the attention ones.
-              let firstFeedForward ← linear modelWidth config.feedForwardWidth
-                (batchShape := batchShape ++ [sequenceLength])
-                (config := { weightInit? := config.weightInit? })
-              let secondFeedForward ← linear config.feedForwardWidth modelWidth
-                (batchShape := batchShape ++ [sequenceLength])
-                (config := {
-                  weightInit? :=
-                    config.residualInit?.orElse
-                      (fun _ => config.weightInit?) })
-              -- Dropout keys: residual attention and residual feed-forward first, then attention
-              -- probabilities and the hidden feed-forward layer.
-              withOptionalDropoutSeed config.dropout? fun attentionDropoutSeed =>
-                withOptionalDropoutSeed config.dropout? fun feedForwardDropoutSeed =>
-                  withOptionalDropoutSeed config.attentionDropout?
-                      fun attentionProbabilityDropoutSeed =>
-                    withOptionalDropoutSeed config.feedForwardDropout?
-                        fun feedForwardHiddenDropoutSeed =>
-                      pure <| nn.Sequential.transformerBlock batchShape
-                        (sequenceLength := sequenceLength) (modelWidth := modelWidth)
-                        config
-                        (queryWeightSeed := queryWeightSeed)
-                        (keyWeightSeed := keyWeightSeed)
-                        (valueWeightSeed := valueWeightSeed)
-                        (outputWeightSeed := outputWeightSeed)
-                        (firstFeedForward := firstFeedForward)
-                        (secondFeedForward := secondFeedForward)
-                        (attentionDropoutSeed := attentionDropoutSeed)
-                        (feedForwardDropoutSeed := feedForwardDropoutSeed)
-                        (mask := mask)
-                        (attentionProbabilityDropoutSeed := attentionProbabilityDropoutSeed)
-                        (feedForwardHiddenDropoutSeed := feedForwardHiddenDropoutSeed)
+  let (projectionInitialization, outputInitialization) :=
+    Layer.MultiheadAttention.initializations modelWidth (config.headCount * config.headWidth)
+      config.weightInit? config.residualInit?
+  let firstInitialization :=
+    config.weightInit?.getD (.xavierUniform modelWidth config.feedForwardWidth)
+  let secondInitialization :=
+    (config.residualInit?.orElse fun _ => config.weightInit?).getD
+      (.xavierUniform config.feedForwardWidth modelWidth)
+  withInitializationSeed projectionInitialization fun queryWeightSeed =>
+    withInitializationSeed projectionInitialization fun keyWeightSeed =>
+      withInitializationSeed projectionInitialization fun valueWeightSeed =>
+        withInitializationSeed outputInitialization fun outputWeightSeed =>
+          withInitializationSeed firstInitialization fun firstWeightSeed =>
+            withInitializationSeed secondInitialization fun secondWeightSeed =>
+              -- The gate draws a seed only when there is one; `.zeros` draws none.
+              withInitializationSeed
+                  (if config.gatedFeedForward then firstInitialization else .zeros)
+                  fun gateWeightSeed =>
+                withDropoutSeed config.dropout? fun attentionDropoutSeed =>
+                  withDropoutSeed config.dropout? fun feedForwardDropoutSeed =>
+                    withDropoutSeed config.attentionDropout?
+                        fun attentionProbabilityDropoutSeed =>
+                      withDropoutSeed config.feedForwardDropout?
+                          fun feedForwardHiddenDropoutSeed =>
+                        pure <| nn.Sequential.transformerEncoderLayer batchShape
+                          (sequenceLength := sequenceLength) (modelWidth := modelWidth) config
+                          queryWeightSeed keyWeightSeed valueWeightSeed outputWeightSeed
+                          firstWeightSeed secondWeightSeed gateWeightSeed
+                          attentionDropoutSeed feedForwardDropoutSeed mask
+                          attentionProbabilityDropoutSeed feedForwardHiddenDropoutSeed
 
 /--
-Build a stack of `config.layerCount` transformer encoder blocks with an optional attention mask.
-Each block draws its own seeds, and zero layers give the identity. PyTorch analogue:
+Build a stack of `config.layerCount` Transformer encoder layers (`nn.transformerEncoderLayer`) with
+an optional attention mask. Each layer draws its own seeds, and zero layers give the identity. The
+stack is built for every configuration and carries the check
+`config.layer.validateFor sequenceLength modelWidth`, so an empty stack rejects the settings its
+layers would reject. PyTorch analogue:
 `torch.nn.TransformerEncoder(layer, num_layers=config.layerCount)`.
 -/
-def transformerStack {sequenceLength modelWidth : Nat}
-    (config : TransformerStack.Config)
+def transformerEncoder {sequenceLength modelWidth : Nat}
+    (config : TransformerEncoder.Config)
     (mask : Option (Tensor Bool [sequenceLength, sequenceLength]) := none)
     (batchShape : Shape := []) :
     Builder (Sequential
       (batchShape ++ [sequenceLength, modelWidth])
       (batchShape ++ [sequenceLength, modelWidth])) :=
   let shape := batchShape ++ [sequenceLength, modelWidth]
-  let invalid (message : String) : Builder (Sequential shape shape) :=
-    pure <| nn.Sequential.invalid shape shape "TransformerEncoder" message
   let rec
     /-- A stack of the given number of transformer blocks, the identity for `0`. -/
     buildLayers : Nat → Builder (Sequential shape shape)
       | 0 => pure <| Sequential.id shape
       | remaining + 1 => do
-          let current ← transformerBlock config.block (mask := mask)
+          let current ← transformerEncoderLayer config.layer (mask := mask)
             (batchShape := batchShape)
             (sequenceLength := sequenceLength) (modelWidth := modelWidth)
           let rest ← buildLayers remaining
           pure <| compose current rest
-  if sequenceLength = 0 then
-    invalid "TransformerEncoder: sequence length must be positive"
-  else if modelWidth = 0 then
-    invalid "TransformerEncoder: model width must be positive"
-  else match config.block.validate with
-  | .error message => invalid message
-  | .ok () => buildLayers config.layerCount
+  do
+    let layers ← buildLayers config.layerCount
+    pure <| Sequential.withValidation (config.layer.validateFor sequenceLength modelWidth) layers
 
 /--
 Build dropout with probability `p`, which must be finite and in $[0, 1]$. A seed is drawn only
@@ -885,65 +814,85 @@ for $0 < p < 1$, the values whose training mask is random. PyTorch analogue: `to
 
 Example:
 ```lean
--- Active in training mode and the identity in eval mode, which the trainer selects for you.
+-- Dropout is applied in training mode and is the identity in eval mode; the trainer sets the
+-- mode.
 def model : nn.Builder (nn.Sequential [64] [64]) :=
   nn.dropout 0.1
 ```
 -/
 def dropout {shape : Shape} (p : Float) : Builder (Sequential shape shape) :=
-  if functional.inUnitInterval p then
-    withDropoutSeed p fun seed =>
+  if functional.isInUnitInterval p then
+    withDropoutSeed (some p) fun seed =>
       pure <| nn.Sequential.dropout (s := shape) p (seed := seed)
   else
     pure <| nn.Sequential.invalid shape shape "Dropout"
       s!"Dropout: probability must be finite and in [0, 1], got {p}"
 
 /-- Build a seeded convolution, activation, and optional dropout block. -/
-def convBlock {d : Nat} {inputChannels : Nat}
+def convBlock {d : Nat} {inChannels : Nat}
     (spatial : Tensor Nat [d]) (config : ConvBlock.Config d)
     (batchShape : Shape := []) :
     Builder (Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
       (batchShape ++
         (Shape.dim config.convolution.outChannels
           ((config.convolution.convOutputSpatial spatial).to Shape)))) :=
-  match config.validate inputChannels spatial (kind := "ConvBlock") with
+  match config.validate inChannels spatial (kind := "ConvBlock") with
   | .error message =>
       pure <| nn.Sequential.invalid
-        (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
+        (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
         (batchShape ++
           (Shape.dim config.convolution.outChannels
             ((config.convolution.convOutputSpatial spatial).to Shape)))
         "ConvBlock" message
   | .ok () =>
       withInitializationSeed config.convolution.weightInit fun kernelSeed =>
-        withOptionalDropoutSeed config.dropout? fun dropoutSeed =>
+        withDropoutSeed config.dropout? fun dropoutSeed =>
           pure <| nn.Sequential.convBlock batchShape spatial config kernelSeed dropoutSeed
 
-/-- Build a seeded convolution/activation block followed by max pooling. -/
-def convPoolBlock {d : Nat} {inputChannels : Nat}
+/-- Build the seeded convolution blocks `config.leading` and `config.block`, followed by max or
+average pooling as `config.poolKind` selects. -/
+def convPoolBlock {d : Nat} {inChannels : Nat}
     (spatial : Tensor Nat [d]) (config : ConvPoolBlock.Config d)
     (batchShape : Shape := []) :
     Builder (Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
       (batchShape ++
         (Shape.dim config.block.convolution.outChannels
-          ((config.pooling.poolOutputSpatial
-            (config.block.convolution.convOutputSpatial spatial)).to Shape)))) :=
-  match config.validate inputChannels spatial (kind := "ConvPoolBlock") with
+          ((config.outputSpatial spatial).to Shape)))) :=
+  let rec
+    /-- The blocks `leading` on `channels` channels of extents `spatial`, then `config.block`. -/
+    convolutions (channels : Nat) (spatial : Tensor Nat [d]) (leading : List (ConvBlock.Config d)) :
+        Builder (Sequential
+          (batchShape ++ (Shape.dim channels (spatial.to Shape)))
+          (batchShape ++
+            (Shape.dim config.block.convolution.outChannels
+              ((config.block.convolution.convOutputSpatial
+                (leading.foldl (fun spatial block => block.convolution.convOutputSpatial spatial)
+                  spatial)).to Shape)))) :=
+      match leading with
+      | [] => convBlock spatial config.block batchShape
+      | block :: remaining => do
+          let first ← convBlock (inChannels := channels) spatial block batchShape
+          let rest ← convolutions block.convolution.outChannels
+            (block.convolution.convOutputSpatial spatial) remaining
+          pure <| compose first rest
+  match config.validate inChannels spatial (kind := "ConvPoolBlock") with
   | .error message =>
       pure <| nn.Sequential.invalid
-        (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
+        (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
         (batchShape ++
           (Shape.dim config.block.convolution.outChannels
-            ((config.pooling.poolOutputSpatial
-              (config.block.convolution.convOutputSpatial spatial)).to Shape)))
+            ((config.outputSpatial spatial).to Shape)))
         "ConvPoolBlock" message
   | .ok () => do
-      let block ← convBlock spatial config.block batchShape
-      let pool ← maxPool (config.block.convolution.convOutputSpatial spatial) config.pooling
-        batchShape
-      pure <| compose block pool
+      let blocks ← convolutions inChannels spatial config.leading
+      let pool ← match config.poolKind with
+        | .avg countIncludePad =>
+            avgPool (config.convSpatial spatial) config.pooling batchShape
+              (countIncludePad := countIncludePad)
+        | _ => maxPool (config.convSpatial spatial) config.pooling batchShape
+      pure <| compose blocks pool
 
 /--
 Build a multilayer perceptron over any `batchShape`.
@@ -979,7 +928,7 @@ def mlp (inputWidth outputWidth : Nat) (config : MLP.Config := {})
           let hiddenShape := batchShape ++ [hiddenWidth]
           let activated : Sequential hiddenShape hiddenShape :=
             Sequential.fromLayer
-              (Layer.op config.activation.op config.activation.need_op)
+              (Layer.activation config.activation)
           let stage : Sequential
               (batchShape ++ [currentWidth]) hiddenShape :=
             compose affine activated

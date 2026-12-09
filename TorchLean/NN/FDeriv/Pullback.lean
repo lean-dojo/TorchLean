@@ -27,7 +27,7 @@ composition, sums, differences, negation, constant multiples, finite sums, and t
 and pairing of an L2 product, so `fun_prop` assembles them for a composite of registered maps by
 unification. `HasPullbackAt.cert` turns the result into the statement shape of the operator
 certificates, the derivative at `x` and a stored pullback equal to its adjoint, and
-`HasPullbackAt.differentiableAt_and` into `DerivCert`, the statement `op_cert` checks.
+`HasPullbackAt.derivCert` into `DerivCert`, the statement `op_cert` checks.
 `DerivCert.comp` precomposes a certificate with a map that has a pullback.
 
 Real-valued maps have the product, quotient and constant-multiple rules, a varying real scalar
@@ -35,7 +35,9 @@ times a map has the rule `HasPullbackAt.smul`, and `HasPullbackAt.of_hasDerivAt`
 derivative `HasDerivAt φ φ' a` of a function `ℝ → ℝ` into its pullback `δ ↦ φ' * δ`.
 
 Rules for further maps come from `HasPullbackAt.clm` (a continuous linear map and its transpose)
-and `HasPullbackAt.bilin` (a continuous bilinear map and its two transposes).
+and `HasPullbackAt.bilin` (a continuous bilinear map and its two transposes). A transpose of any
+map is linear, and `linearOfTranspose` gives it as a linear map, so the laws of a stored pullback
+in the cotangent follow from its transpose identity.
 -/
 
 @[expose] public section
@@ -60,10 +62,36 @@ structure HasPullbackAt (f : E → F) (D : E →L[ℝ] F) (b : F → E) (x : E) 
   /-- `b` pairs with `D`: `⟪D u, δ⟫ = ⟪u, b δ⟫`. -/
   inner_eq : ∀ u δ, ⟪D u, δ⟫ = ⟪u, b δ⟫
 
+/-- A transpose `T` of a map `L` (`⟪L u, δ⟫ = ⟪u, T δ⟫`), as a linear map. The laws of a stored
+pullback in the cotangent are those of this map at its transpose identity, for example
+`HasPullbackAt.inner_eq`. -/
+def linearOfTranspose (L : E → F) (T : F → E) (h : ∀ u δ, ⟪L u, δ⟫ = ⟪u, T δ⟫) : F →ₗ[ℝ] E where
+  toFun := T
+  map_add' δ δ' := ext_inner_left ℝ fun u => by
+    rw [inner_add_right, ← h, ← h, ← h, inner_add_right]
+  map_smul' k δ := ext_inner_left ℝ fun u => by
+    rw [RingHom.id_apply, real_inner_smul_right, ← h, ← h, real_inner_smul_right]
+
+/-- `linearOfTranspose L T h` applied to `δ` is `T δ`. -/
+@[simp] theorem linearOfTranspose_apply (L : E → F) (T : F → E)
+    (h : ∀ u δ, ⟪L u, δ⟫ = ⟪u, T δ⟫) (δ : F) : linearOfTranspose L T h δ = T δ :=
+  rfl
+
 /-- Two points of an L2 product with equal components are equal. -/
 theorem withLp_prod_ext {α β : Type*} {x y : WithLp 2 (α × β)} (h₁ : x.fst = y.fst)
     (h₂ : x.snd = y.snd) : x = y :=
   WithLp.ofLp_injective 2 (Prod.ext h₁ h₂)
+
+/-- The identity map is its own derivative and its own pullback. -/
+@[fun_prop]
+theorem hasPullbackAt_id (x : E) :
+    HasPullbackAt (fun y => y) (ContinuousLinearMap.id ℝ E) (fun δ => δ) x :=
+  ⟨hasFDerivAt_id x, fun _ _ => rfl⟩
+
+/-- A constant map has derivative zero and pullback zero. -/
+@[fun_prop]
+theorem hasPullbackAt_const (c : F) (x : E) : HasPullbackAt (fun _ : E => c) 0 (fun _ => 0) x :=
+  ⟨hasFDerivAt_const c x, fun _ _ => by simp⟩
 
 namespace HasPullbackAt
 
@@ -97,7 +125,7 @@ theorem cert_of_eq (h : HasPullbackAt f D' b x) (hD : D' = D) (hv : v = b δ) :
 /-- The certificate shape that leaves the derivative implicit, `DerivCert f x δ v`: `f` is
 differentiable at `x`, and a value equal to `b δ` is the adjoint of its derivative applied to
 `δ`. -/
-theorem differentiableAt_and (h : HasPullbackAt f D b x) (hv : v = b δ) : DerivCert f x δ v :=
+theorem derivCert (h : HasPullbackAt f D b x) (hv : v = b δ) : DerivCert f x δ v :=
   ⟨h.hasFDerivAt.differentiableAt, (h.cert hv).2⟩
 
 /-- A value equal to `b δ` is the adjoint of the derivative of `f` at `x` applied to `δ`. -/
@@ -119,16 +147,6 @@ theorem congr_deriv {D' : E →L[ℝ] F} {b' : F → E} (h : HasPullbackAt f D b
     (hb : ∀ δ, b δ = b' δ) : HasPullbackAt f D' b' x :=
   ⟨hD ▸ h.hasFDerivAt, fun u δ => by rw [← hD, ← hb, h.inner_eq]⟩
 
-/-- The identity map is its own derivative and its own pullback. -/
-@[fun_prop]
-theorem id (x : E) : HasPullbackAt (fun y => y) (ContinuousLinearMap.id ℝ E) (fun δ => δ) x :=
-  ⟨hasFDerivAt_id x, fun _ _ => rfl⟩
-
-/-- A constant map has derivative zero and pullback zero. -/
-@[fun_prop]
-theorem const (c : F) (x : E) : HasPullbackAt (fun _ : E => c) 0 (fun _ => 0) x :=
-  ⟨hasFDerivAt_const c x, fun _ _ => by simp⟩
-
 /-- Chain rule: the derivatives compose, and the pullbacks compose in the reverse order. -/
 @[fun_prop]
 theorem comp {g : F → G} {f : E → F} {Dg : F →L[ℝ] G} {Df : E →L[ℝ] F} {bg : G → F}
@@ -142,14 +160,14 @@ theorem comp {g : F → G} {f : E → F} {Dg : F →L[ℝ] G} {Df : E →L[ℝ] 
 theorem add (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => f y + g y) (Df + Dg) (fun δ => bf δ + bg δ) x :=
   ⟨hf.hasFDerivAt.add hg.hasFDerivAt, fun u δ => by
-    rw [_root_.add_apply, inner_add_left, inner_add_right, hf.inner_eq, hg.inner_eq]⟩
+    rw [IsAddApply.add_apply, inner_add_left, inner_add_right, hf.inner_eq, hg.inner_eq]⟩
 
 /-- The pullback of a difference is the difference of the pullbacks. -/
 @[fun_prop]
 theorem sub (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => f y - g y) (Df - Dg) (fun δ => bf δ - bg δ) x :=
   ⟨hf.hasFDerivAt.sub hg.hasFDerivAt, fun u δ => by
-    rw [_root_.sub_apply, inner_sub_left, inner_sub_right, hf.inner_eq, hg.inner_eq]⟩
+    rw [IsSubApply.sub_apply, inner_sub_left, inner_sub_right, hf.inner_eq, hg.inner_eq]⟩
 
 /-- The pullback of a negation is the negated pullback. -/
 @[fun_prop]
@@ -163,7 +181,7 @@ theorem neg (hf : HasPullbackAt f Df bf x) :
 theorem const_smul (c : ℝ) (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => c • f y) (c • Df) (fun δ => c • bf δ) x :=
   ⟨hf.hasFDerivAt.const_smul c, fun u δ => by
-    rw [_root_.smul_apply, real_inner_smul_left, real_inner_smul_right,
+    rw [IsSMulApply.smul_apply, real_inner_smul_left, real_inner_smul_right,
       hf.inner_eq]⟩
 
 /-- The pullback of a finite sum over `s` is the sum of the pullbacks of its terms. -/
@@ -172,7 +190,7 @@ theorem sum {ι : Type*} (s : Finset ι) {f : ι → E → F} {D : ι → E →L
     (h : ∀ i ∈ s, HasPullbackAt (f i) (D i) (b i) x) :
     HasPullbackAt (fun y => ∑ i ∈ s, f i y) (∑ i ∈ s, D i) (fun δ => ∑ i ∈ s, b i δ) x :=
   ⟨HasFDerivAt.fun_sum fun i hi => (h i hi).hasFDerivAt, fun u δ => by
-    rw [_root_.sum_apply, sum_inner, inner_sum]
+    rw [sum_apply, sum_inner, inner_sum]
     exact Finset.sum_congr rfl fun i hi => (h i hi).inner_eq u δ⟩
 
 /-- A continuous linear map `L` with transpose `T` (`⟪L u, δ⟫ = ⟪u, T δ⟫`) applied after `f`:
@@ -195,7 +213,7 @@ theorem bilin {f : E → F} {g : E → G} {Df : E →L[ℝ] F} {Dg : E →L[ℝ]
     fun u δ => ?_⟩
   · ext u
     simp [add_comm]
-  · rw [_root_.add_apply, inner_add_left, inner_add_right, ContinuousLinearMap.comp_apply,
+  · rw [IsAddApply.add_apply, inner_add_left, inner_add_right, ContinuousLinearMap.comp_apply,
       ContinuousLinearMap.comp_apply, ContinuousLinearMap.flip_apply, hL, hf.inner_eq, hR,
       hg.inner_eq]
 
@@ -211,10 +229,10 @@ theorem of_hasDerivAt {φ : ℝ → ℝ} {φ' a : ℝ} {D : ℝ →L[ℝ] ℝ} {
     (hb : b = fun δ => φ' * δ) : HasPullbackAt φ D b a := by
   subst hD hb
   exact ⟨hφ.hasFDerivAt.congr_fderiv (ContinuousLinearMap.ext fun u => by
-      simp only [ContinuousLinearMap.toSpanSingleton_apply, _root_.smul_apply,
+      simp only [ContinuousLinearMap.toSpanSingleton_apply, IsSMulApply.smul_apply,
         ContinuousLinearMap.id_apply, smul_eq_mul, mul_comm]),
     fun u δ => by
-      simp only [_root_.smul_apply, ContinuousLinearMap.id_apply, smul_eq_mul,
+      simp only [IsSMulApply.smul_apply, ContinuousLinearMap.id_apply, smul_eq_mul,
         Real.inner_apply]
       ring⟩
 
@@ -226,7 +244,7 @@ theorem mul_real (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
       (fun δ => bf (δ * g x) + bg (δ * f x)) x :=
   ⟨hf.hasFDerivAt.fun_mul hg.hasFDerivAt, fun u δ => by
     rw [inner_add_right, ← hf.inner_eq, ← hg.inner_eq]
-    simp only [_root_.add_apply, _root_.smul_apply, smul_eq_mul, Real.inner_apply]
+    simp only [IsAddApply.add_apply, IsSMulApply.smul_apply, smul_eq_mul, Real.inner_apply]
     ring⟩
 
 /-- A real constant `c` times a real-valued map: the cotangent `δ` pulls back as `bf (c * δ)`. -/
@@ -235,7 +253,7 @@ theorem const_mul (c : ℝ) (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => c * f y) (c • Df) (fun δ => bf (c * δ)) x :=
   ⟨hf.hasFDerivAt.const_mul c, fun u δ => by
     rw [← hf.inner_eq]
-    simp only [_root_.smul_apply, smul_eq_mul, Real.inner_apply]
+    simp only [IsSMulApply.smul_apply, smul_eq_mul, Real.inner_apply]
     ring⟩
 
 /-- A real-valued map divided by a real constant `c`: the cotangent `δ` pulls back as
@@ -256,7 +274,7 @@ theorem div_real (hg0 : g x ≠ 0) (hf : HasPullbackAt f Df bf x) (hg : HasPullb
   refine ((hf.mul_real hinv).congr_deriv ?_ fun δ => ?_).congr_of_eventuallyEq
     (Eventually.of_forall fun y => div_eq_mul_inv (f y) (g y))
   · refine ContinuousLinearMap.ext fun u => ?_
-    simp only [_root_.add_apply, _root_.sub_apply, _root_.smul_apply,
+    simp only [IsAddApply.add_apply, IsSubApply.sub_apply, IsSMulApply.smul_apply,
       ContinuousLinearMap.comp_apply, ContinuousLinearMap.id_apply, smul_eq_mul]
     field_simp
     ring
@@ -270,8 +288,8 @@ theorem smul {f : E → ℝ} {g : E → F} {Df : E →L[ℝ] ℝ} {Dg : E →L[�
     HasPullbackAt (fun y => f y • g y) (f x • Dg + Df.smulRight (g x))
       (fun δ => bf ⟪g x, δ⟫ + bg (f x • δ)) x :=
   ⟨hf.hasFDerivAt.fun_smul hg.hasFDerivAt, fun u δ => by
-    rw [inner_add_right, ← hf.inner_eq, ← hg.inner_eq, _root_.add_apply, inner_add_left,
-      _root_.smul_apply, ContinuousLinearMap.smulRight_apply, real_inner_smul_left,
+    rw [inner_add_right, ← hf.inner_eq, ← hg.inner_eq, IsAddApply.add_apply, inner_add_left,
+      IsSMulApply.smul_apply, ContinuousLinearMap.smulRight_apply, real_inner_smul_left,
       real_inner_smul_left, real_inner_smul_right, Real.inner_apply]
     ring⟩
 

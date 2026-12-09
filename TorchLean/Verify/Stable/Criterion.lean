@@ -20,7 +20,8 @@ A mixed bound `(r, a)` around a real `y` is informative when its radius `r * |y|
 zero (`informative_iff_excludes_zero`), and iff every such value has the sign of `y`
 (`informative_iff_excludes_sign`). `Tight κ y r a` bounds the radius by `κ * |y|`. With `κ < 1`
 and `y ≠ 0` a tight bound is informative (`Tight.informative`), and a value within it has relative
-error at most `κ` (`Tight.abs_sub_le`) and logarithmic error at most `-log (1 - κ)` (`Tight.rp`).
+error at most `κ` (`Tight.abs_sub_le`) and logarithmic error at most `-log (1 - κ)`
+(`Tight.abs_log_div_le`).
 
 In a binary format `fmt` with unit roundoff `u = unitRoundoffAt fmt`, underflow error
 `η = underflowErrorAt fmt` (half the least subnormal), largest finite value `Ω` and overflow
@@ -28,14 +29,13 @@ threshold `Θ`:
 * No finite value is closer to `y` than `|y|` when `|y| ≤ η` (`no_informative_below`).
 * Every finite value is at least `|y| - Ω` away from `y` (`overflow_floor`).
 * The nearest-even rounding `roundAt fmt x` of `x` to the format's grid, which has no largest
-  value, has the mixed bound `(u, max 0 (η - u * |x|))` (`once_mixedError`), whose radius is
-  `max (u * |x|) η`, and that bound is informative iff `η < |x|` (`once_informative_iff`). In an
-  IEEE format the executable rounding `Elementary.roundSigned` agrees with `roundAt` when
-  `|x| < Θ` (`Elementary.roundSigned_eq_roundAt`) and is infinite when `Θ ≤ |x|`
-  (`Elementary.once_above`).
-* In an IEEE format the largest finite value `Ω` is below `Θ`
-  (`posMaxFinite_lt_overflowThreshold`), and some finite value is closer to `y` than `|y|` iff
-  `η < |y|` (`exists_informative_iff`).
+  value, has the mixed bound `(u, max 0 (η - u * |x|))` (`roundAt_mixedError`), whose radius is
+  `max (u * |x|) η`, and that bound is informative iff `η < |x|` (`roundAt_informative_iff`). In an
+  IEEE format the executable rounding `ConfiguredBinary.Elementary.roundSigned` agrees with
+  `roundAt` when `|x| < Θ` (`ConfiguredBinary.Elementary.roundSigned_eq_roundAt`) and is infinite
+  when `Θ ≤ |x|` (`ConfiguredBinary.Elementary.roundSigned_eq_nativeOverflow`).
+* In an IEEE format the largest finite value `Ω` is below `Θ` (`posMaxFinite_lt_overflowThreshold`),
+  and some finite value is closer to `y` than `|y|` iff `η < |y|` (`exists_informative_iff`).
 * In an IEEE format and for `|y| < Θ`, `roundSigned` of a comparator of `y` is closer to `y` than
   `|y|` whenever some finite value is (`optimal`).
 
@@ -106,12 +106,14 @@ theorem Tight.informative (h : Tight κ y r a) (hκ : κ < 1) (hy : y ≠ 0) : I
   lt_of_le_of_lt h (lt_of_lt_of_eq (mul_lt_mul_of_pos_right hκ (abs_pos.mpr hy)) (one_mul _))
 
 /-- A value within a tight bound has relative error at most the grade. -/
-theorem Tight.abs_sub_le (h : Tight κ y r a) (hv : MixedError v y r a) : |v - y| ≤ κ * |y| :=
+protected theorem Tight.abs_sub_le (h : Tight κ y r a)
+    (hv : MixedError v y r a) : |v - y| ≤ κ * |y| :=
   hv.bound.trans h
 
 /-- A value within a bound tight at a grade `κ < 1` around a nonzero `y` has logarithmic error at
 most `-log (1 - κ)`. -/
-theorem Tight.rp (h : Tight κ y r a) (hv : MixedError v y r a) (hκ : κ < 1) (hy : y ≠ 0) :
+theorem Tight.abs_log_div_le (h : Tight κ y r a) (hv : MixedError v y r a)
+    (hκ : κ < 1) (hy : y ≠ 0) :
     |Real.log (v / y)| ≤ -Real.log (1 - κ) := by
   have hd := h.abs_sub_le hv
   have hya : 0 < |y| := abs_pos.mpr hy
@@ -125,7 +127,7 @@ theorem Tight.rp (h : Tight κ y r a) (hv : MixedError v y r a) (hκ : κ < 1) (
   have hinv : 1 + κ ≤ (1 - κ)⁻¹ := by
     rw [inv_eq_one_div, le_div_iff₀ h1]
     nlinarith
-  rw [abs_le, _root_.neg_neg, ← Real.log_inv]
+  rw [abs_le, InvolutiveNeg.neg_neg, ← Real.log_inv]
   exact ⟨Real.log_le_log h1 (by linarith), Real.log_le_log hpos (by linarith)⟩
 
 variable {fmt : FloatFormat}
@@ -151,7 +153,7 @@ theorem overflow_floor (x : Model fmt) (hx : isFinite x = true) :
 
 /-- The nearest-even rounding `roundAt fmt x` to the format's grid, which has no largest value,
 has the mixed bound `(u, max 0 (η - u * |x|))`, whose radius is `max (u * |x|) η`. -/
-theorem once_mixedError (fmt : FloatFormat) (x : ℝ) :
+theorem roundAt_mixedError (fmt : FloatFormat) (x : ℝ) :
     MixedError (roundAt fmt x) x (unitRoundoffAt fmt)
       (max 0 (underflowErrorAt fmt - unitRoundoffAt fmt * |x|)) := by
   obtain ⟨δ, e, hround, hδ, he, hprod⟩ := roundAt_standardModel fmt x
@@ -166,8 +168,8 @@ theorem once_mixedError (fmt : FloatFormat) (x : ℝ) :
     have := mul_le_mul_of_nonneg_right hδ (abs_nonneg x)
     linarith
 
-/-- The bound of `once_mixedError` is informative iff `|x|` is above `η`. -/
-theorem once_informative_iff {fmt : FloatFormat} {x : ℝ} :
+/-- The bound of `roundAt_mixedError` is informative iff `|x|` is above `η`. -/
+theorem roundAt_informative_iff {fmt : FloatFormat} {x : ℝ} :
     Informative x (unitRoundoffAt fmt)
         (max 0 (underflowErrorAt fmt - unitRoundoffAt fmt * |x|)) ↔
       underflowErrorAt fmt < |x| := by
@@ -203,11 +205,11 @@ theorem exists_informative_iff (hfmt : fmt.isIEEE = true) :
     exact absurd (no_informative_below (not_lt.mp hle) x hx) (not_le.mpr hlt)
   · intro hy
     by_cases hΘ : |y| < Transcendentals.Certified.overflowThreshold fmt
-    · obtain ⟨hfin, hval⟩ := Elementary.roundSigned_eq_roundAt hfmt
+    · obtain ⟨hfin, hval⟩ := ConfiguredBinary.Elementary.roundSigned_eq_roundAt hfmt
         (c := fun q : ℚ => cmp y (q : ℝ)) (fun _ => rfl) hΘ
       refine ⟨_, hfin, ?_⟩
       rw [hval]
-      exact lt_of_le_of_lt (once_mixedError fmt y).bound (once_informative_iff.mpr hy)
+      exact lt_of_le_of_lt (roundAt_mixedError fmt y).bound (roundAt_informative_iff.mpr hy)
     · have hΩ := toReal_posMaxFinite_pos fmt
       have hΩy : toReal (posMaxFinite fmt) < |y| :=
         lt_of_lt_of_le (posMaxFinite_lt_overflowThreshold hfmt) (not_lt.mp hΘ)
@@ -224,15 +226,16 @@ theorem exists_informative_iff (hfmt : fmt.isIEEE = true) :
 
 /-- In an IEEE format and for `|y|` below the overflow threshold, `roundSigned` of a comparator of
 `y` is finite, and it is closer to `y` than `|y|` iff some finite value is. -/
-theorem optimal (hfmt : fmt.isIEEE = true) {c : ℚ → Ordering} (hc : ∀ q : ℚ, c q = cmp y q)
+theorem roundSigned_optimal (hfmt : fmt.isIEEE = true) {c : ℚ → Ordering}
+    (hc : ∀ q : ℚ, c q = cmp y q)
     (hy : |y| < Transcendentals.Certified.overflowThreshold fmt) :
-    isFinite (Elementary.roundSigned fmt c) = true ∧
-      (|toReal (Elementary.roundSigned fmt c) - y| < |y| ↔
+    isFinite (ConfiguredBinary.Elementary.roundSigned fmt c) = true ∧
+      (|toReal (ConfiguredBinary.Elementary.roundSigned fmt c) - y| < |y| ↔
         ∃ x : Model fmt, isFinite x = true ∧ |toReal x - y| < |y|) := by
-  obtain ⟨hfin, hval⟩ := Elementary.roundSigned_eq_roundAt hfmt hc hy
+  obtain ⟨hfin, hval⟩ := ConfiguredBinary.Elementary.roundSigned_eq_roundAt hfmt hc hy
   refine ⟨hfin, fun h => ⟨_, hfin, h⟩, fun h => ?_⟩
   rw [hval]
-  exact lt_of_le_of_lt (once_mixedError fmt y).bound
-    (once_informative_iff.mpr ((exists_informative_iff hfmt).mp h))
+  exact lt_of_le_of_lt (roundAt_mixedError fmt y).bound
+    (roundAt_informative_iff.mpr ((exists_informative_iff hfmt).mp h))
 
 end TorchLean.Stable

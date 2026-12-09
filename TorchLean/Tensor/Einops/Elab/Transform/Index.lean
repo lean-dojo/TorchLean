@@ -14,7 +14,7 @@ import TorchLean.Tensor.Einops.Elab.Index
 /-!
 # Certified transform index compilation
 
-The flat-index function of a checked rearrangement or repeat is compiled while the surrounding
+The flat-index function of a checked rearrangement or expand is compiled while the surrounding
 expression elaborates. Only the resulting row-major arithmetic reaches the generated program,
 and parser data, axis lookup and checked-plan interpretation stay in erased correctness proofs.
 
@@ -73,8 +73,9 @@ Estimate the arithmetic cost of a generated flat-index map.
 Addition, subtraction and composition cost 1, multiplication 2, and quotient and remainder 6.
 Dependent bounds, types and correctness proofs cost nothing because they are erased before
 execution, and so does any unrecognized expression, which limits the estimate to generated
-row-major arithmetic. Running out of `fuel` gives 1024. The estimate decides between composing
-a shape-only chain and materializing its certified native result.
+row-major arithmetic. Running out of `fuel` gives 1024, far above the fusion limit
+`Einops.Elab.maxFusedFlatIndexCost`, so a map too deep to read is materialized. The estimate
+decides between composing a shape-only chain and materializing its certified native result.
 -/
 def flatIndexProgramCost (map : Expr) (fuel : Nat := 1024) : Nat :=
   match fuel with
@@ -149,7 +150,7 @@ source bound back to the generated arithmetic expression.
 -/
 private def compileTransformIndex
     (checked outputIndex : Expr) : MetaM (Expr × Expr) := do
-  let value ← mkAppM ``Transform.value #[checked]
+  let value ← mkAppM ``Transform.plan #[checked]
   let normalized ← mkAppM ``TransformPlan.normalized #[value]
   let axisLength ← mkAppM ``TransformPlan.axisLength #[value]
   let inputAxes ←
@@ -172,12 +173,12 @@ plan's proof fields.
 -/
 def checkedFlatProjection (checked hAxes : Expr) :
     MetaM (Expr × Expr) := do
-  let value ← mkAppM ``Transform.value #[checked]
+  let value ← mkAppM ``Transform.plan #[checked]
   let normalized ← mkAppM ``TransformPlan.normalized #[value]
   let inputShape ←
-    mkAppM ``NormalForm.input #[normalized]
+    mkAppM ``NormalForm.inputShape #[normalized]
   let outputShape ←
-    mkAppM ``TransformPlan.output #[value]
+    mkAppM ``TransformPlan.outputShape #[value]
   let inputSize ← mkAppM ``Shape.size #[inputShape]
   let outputSize ← mkAppM ``Shape.size #[outputShape]
   let outputIndexType ← mkAppM ``Fin #[outputSize]

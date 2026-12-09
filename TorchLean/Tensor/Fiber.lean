@@ -13,6 +13,8 @@ public import Mathlib.GroupTheory.Perm.Fin
 
 @[expose] public section
 
+universe u v w x
+
 open TorchLean.Shape
 open Coord (linearize unlinearize)
 open TorchLean.Shape (rank rank_cons)
@@ -23,19 +25,23 @@ open TorchLean.Shape (rank_eq_length)
 # Fibers along an axis and slices at a batch coordinate
 
 The fiber of a tensor along an axis through a coordinate holds the entries whose coordinates
-differ from it only at that axis. `Tensor.alongAxis` moves an axis last with one `Tensor.permute`
-by the cycle `Fin.cycleIcc dim (rank - 1)` (`TorchLean.Shape.permute_cycleIcc` gives the moved
-shape), applies a map acting on last-axis rows and moves the axis back, as softmax along a dimension
-does. It is read at a coordinate as that map on the fibers through it (`Tensor.alongAxis_apply`, and
-`Tensor.alongAxis₂_apply` for maps of two tensors). The proof compares coordinates through their
-indices.
+differ from it only at that axis. `Tensor.alongAxisEach` moves an axis last in every tensor of a
+family, whose element types depend on the member, with one `Tensor.permute` by the cycle
+`Fin.cycleIcc dim (rank - 1)` (`TorchLean.Shape.permute_cycleIcc` gives the moved shape), applies a
+map acting on last-axis rows and moves the axis back, as softmax along a dimension does;
+`Tensor.alongAxis` and `Tensor.alongAxis₂` are its cases for one and two tensors. At each
+coordinate it equals that map applied to the fibers through the coordinate
+(`Tensor.alongAxisEach_apply`, with the cases `Tensor.alongAxis_apply` and
+`Tensor.alongAxis₂_apply` for one and two tensors). The proof compares coordinates
+through their indices.
 
 The slice of a tensor of shape `batch ++ s` at a coordinate of `batch` is a tensor of shape
 `s`. A map defined by recursion on a batch prefix that acts on the outer slices separately, as the
-batched attention products do, is read at a coordinate as the map without batch on the slices at
-its batch coordinate (`Tensor.batchwise_apply`). `Tensor.mapLeading_apply` and
-`Tensor.zipEach_apply` are two instances, and `Tensor.mapLeading_eq_reshape` flattens a leading
-shape into one batch axis.
+batched attention products do, equals at each coordinate the map without batch applied to the
+slices at that coordinate's batch index (`Tensor.batchwise_apply`). `Tensor.mapEach_apply` is an
+instance, with the cases `Tensor.mapLeading_apply` and `Tensor.zipEach_apply` for one and two
+tensors, and
+`Tensor.mapLeading_eq_reshape` flattens a leading shape into one batch axis.
 -/
 
 namespace TorchLean.Shape
@@ -160,7 +166,7 @@ end TorchLean.Shape
 
 namespace TorchLean.Tensor
 
-variable {α : Type} [Storage α]
+variable {α : Type u} [Storage α]
 
 /-- The fiber of `tensor` along `dim` through `c`: its entries at the coordinates that differ
 from `c` only at `dim`, in index order. -/
@@ -176,50 +182,67 @@ theorem fiber_apply {s : Shape} (tensor : Tensor α s) (dim : Fin s.rank)
       (j.1, (Coord.axisEquiv dim (shape := s) c).2)) :=
   ofFn_apply _ j
 
-/-- A shape-polymorphic map of two vectors reads equal entries from inputs that agree after a
-cast of their length. -/
-private theorem getScalar_cast {β : Type} [Storage β]
-    (map : ∀ {s : Shape}, Tensor α s → Tensor β s → Tensor α s)
-    {m n : Nat} (h : m = n) {first : Tensor α [m]} {second : Tensor β [m]} {first' : Tensor α [n]}
-    {second' : Tensor β [n]}
-    (hfirst : ∀ i, first.getScalar i = first'.getScalar (Fin.cast h i))
-    (hsecond : ∀ i, second.getScalar i = second'.getScalar (Fin.cast h i)) (i : Fin m) :
-    (map first second).getScalar i = (map first' second').getScalar (Fin.cast h i) := by
+/-- A shape-polymorphic map of a family of vectors reads equal entries from families that agree
+after a cast of their length. -/
+private theorem getScalar_cast {ι : Type} {γ : ι → Type v} [∀ i, Storage (γ i)]
+    (map : ∀ {s : Shape}, ((i : ι) → Tensor (γ i) s) → Tensor α s)
+    {m n : Nat} (h : m = n) {xs : (i : ι) → Tensor (γ i) [m]} {xs' : (i : ι) → Tensor (γ i) [n]}
+    (hxs : ∀ i j, (xs i).getScalar j = (xs' i).getScalar (Fin.cast h j)) (j : Fin m) :
+    (map xs).getScalar j = (map xs').getScalar (Fin.cast h j) := by
   subst h
-  have ext {γ : Type} [Storage γ] (t t' : Tensor γ [m])
-      (ht : ∀ i, t.getScalar i = t'.getScalar (Fin.cast rfl i)) : t = t' :=
-    Rep.ext fun c => by simpa only [getScalar_eq_apply, Fin.cast_eq_self] using ht c.1
-  rw [ext first first' hfirst, ext second second' hsecond, Fin.cast_eq_self]
+  have hx : xs = xs' := funext fun i => Tensor.ext fun c => by
+    simpa only [getScalar_eq_apply, Fin.cast_eq_self] using hxs i c.1
+  rw [hx, Fin.cast_eq_self]
 
-/-- `kernel` applied along `dim`: one `permute` by `Fin.cycleIcc dim (s.rank - 1)` moves `dim`
-last, `kernel` acts on the last-axis rows and a second `permute` moves the axis back. -/
-def alongAxis {s : Shape} (dim : Fin s.rank) (kernel : ∀ {t : Shape}, Tensor α t → Tensor α t)
-    (x : Tensor α s) : Tensor α s :=
-  if dim.val + 1 = s.rank then kernel x else
+/-- `kernel` of a family of tensors, whose element types depend on the member, applied along
+`dim`: one `permute` by `Fin.cycleIcc dim (s.rank - 1)` moves `dim` last in every member, `kernel`
+acts on the last-axis rows and a second `permute` moves the axis back. -/
+def alongAxisEach {ι : Type} {γ : ι → Type v} [storage : ∀ i, Storage (γ i)] {s : Shape}
+    (dim : Fin s.rank)
+    (kernel : ∀ {t : Shape}, ((i : ι) → Tensor (γ i) t) → Tensor α t)
+    (xs : (i : ι) → Tensor (γ i) s) : Tensor α s :=
+  if dim.val + 1 = s.rank then kernel xs else
     let σ := Fin.cycleIcc dim ⟨s.rank - 1, Nat.sub_one_lt_of_lt dim.isLt⟩
-    permute (kernel (permute x σ (s.permute σ) rfl)) (s.unpermute σ rfl) s
+    permute (kernel fun i => permute (xs i) σ (s.permute σ) rfl) (s.unpermute σ rfl) s
       (s.permute_unpermute σ rfl).symm
 
-/-- `kernel` of two tensors applied along `dim`, moving `dim` last in both as `alongAxis` does. -/
-def alongAxis₂ {β : Type} [Storage β] {s : Shape} (dim : Fin s.rank)
+/-- `kernel` applied along `dim`, the `alongAxisEach` of one tensor. -/
+def alongAxis {s : Shape} (dim : Fin s.rank) (kernel : ∀ {t : Shape}, Tensor α t → Tensor α t)
+    (x : Tensor α s) : Tensor α s :=
+  alongAxisEach (ι := Unit) (γ := fun _ => α) dim (fun xs => kernel (xs ())) fun _ => x
+
+/-- The storages of the element types `cond b α β` of the members of a pair of tensors. -/
+@[instance_reducible] def condStorage (β : Type u) [Storage β] : (b : Bool) → Storage (cond b α β)
+  | true => ‹Storage α›
+  | false => ‹Storage β›
+
+/-- `kernel` of two tensors applied along `dim`, the `alongAxisEach` of a pair. -/
+def alongAxis₂ {β : Type u} [Storage β] {s : Shape} (dim : Fin s.rank)
     (kernel : ∀ {t : Shape}, Tensor α t → Tensor β t → Tensor α t) (x : Tensor α s)
     (y : Tensor β s) : Tensor α s :=
-  if dim.val + 1 = s.rank then kernel x y else
-    let σ := Fin.cycleIcc dim ⟨s.rank - 1, Nat.sub_one_lt_of_lt dim.isLt⟩
-    permute (kernel (permute x σ (s.permute σ) rfl) (permute y σ (s.permute σ) rfl))
-      (s.unpermute σ rfl) s (s.permute_unpermute σ rfl).symm
+  alongAxisEach (ι := Bool) (γ := fun b => cond b α β) (storage := condStorage β) dim
+    (fun xs => kernel (xs true) (xs false)) fun b => match b with | true => x | false => y
+
+/-- Along the last axis, `alongAxisEach` applies the kernel to the family itself. -/
+theorem alongAxisEach_of_last {ι : Type} {γ : ι → Type v} [storage : ∀ i, Storage (γ i)]
+    {s : Shape}
+    (dim : Fin s.rank) (kernel : ∀ {t : Shape}, ((i : ι) → Tensor (γ i) t) → Tensor α t)
+    (xs : (i : ι) → Tensor (γ i) s) (h : dim.val + 1 = s.rank) :
+    alongAxisEach dim kernel xs = kernel xs :=
+  ite_eq_left h
 
 /-- Along the last axis, `alongAxis` applies the kernel to the tensor itself. -/
 theorem alongAxis_of_last {s : Shape} (dim : Fin s.rank)
     (kernel : ∀ {t : Shape}, Tensor α t → Tensor α t) (x : Tensor α s)
     (h : dim.val + 1 = s.rank) : alongAxis dim kernel x = kernel x :=
-  ite_eq_left h
+  alongAxisEach_of_last (γ := fun _ => α) dim (fun xs => kernel (xs ())) _ h
 
 /-- Along the last axis, `alongAxis₂` applies the kernel to the two tensors themselves. -/
-theorem alongAxis₂_of_last {β : Type} [Storage β] {s : Shape} (dim : Fin s.rank)
+theorem alongAxis₂_of_last {β : Type u} [Storage β] {s : Shape} (dim : Fin s.rank)
     (kernel : ∀ {t : Shape}, Tensor α t → Tensor β t → Tensor α t) (x : Tensor α s)
     (y : Tensor β s) (h : dim.val + 1 = s.rank) : alongAxis₂ dim kernel x y = kernel x y :=
-  ite_eq_left h
+  alongAxisEach_of_last (γ := fun b => cond b α β) (storage := condStorage β) dim
+    (fun xs => kernel (xs true) (xs false)) _ h
 
 /-- A coordinate with index `j` along `dim` and the indices of `c` along the other axes is
 rebuilt by `Coord.axisEquiv` from `j` and the other indices of `c`. -/
@@ -240,23 +263,21 @@ private theorem eq_axisCoordinateEquiv_symm {s : Shape} (dim : Fin s.rank) {p c 
     · exact hother k (by omega) (by omega)
     · exact hother (k + 1) (by omega) (by omega)
 
-/-- Suppose `pull` sends the row through `q` to the fiber through `c` along `dim`. Then a map acting
-on last-axis rows, read at `q` of the tensors whose entries are those of `first` and `second` at
+/-- Suppose `pull` sends the row through `q` to the fiber through `c` along `dim`. Then a map of a
+family acting on last-axis rows, read at `q` of the family whose entries are those of `xs` at
 `pull`, is its value on the fibers through `c`. -/
-private theorem rowwise_fiber {β : Type} [Storage β]
-    (map : ∀ {s : Shape}, Tensor α s → Tensor β s → Tensor α s)
-    (outer : ∀ {m n : Nat} {s : Shape} (first : Tensor α (.dim (m + 1) (.dim n s)))
-      (second : Tensor β (.dim (m + 1) (.dim n s))),
-      map first second = Tensor.dim fun i => map (first.unstack i) (second.unstack i))
+private theorem rowwise_fiber {ι : Type} {γ : ι → Type v} [∀ i, Storage (γ i)]
+    (map : ∀ {s : Shape}, ((i : ι) → Tensor (γ i) s) → Tensor α s)
+    (outer : ∀ {m n : Nat} {s : Shape} (xs : (i : ι) → Tensor (γ i) (.dim (m + 1) (.dim n s))),
+      map xs = Tensor.stackLeading fun j => map fun i => (xs i).unstack j)
     {s t : Shape} (dim : Fin s.rank) (hne : t ≠ .scalar) (hw : t.rowWidth = s.axisSize dim)
-    {first : Tensor α s} {second : Tensor β s} {first' : Tensor α t} {second' : Tensor β t}
-    (pull : t.Coord → s.Coord) (hfirst : ∀ p, first' p = first (pull p))
-    (hsecond : ∀ p, second' p = second (pull p)) (q : t.Coord) (c : s.Coord)
+    {xs : (i : ι) → Tensor (γ i) s} {xs' : (i : ι) → Tensor (γ i) t}
+    (pull : t.Coord → s.Coord) (hxs : ∀ i p, xs' i p = xs i (pull p)) (q : t.Coord) (c : s.Coord)
     (hdim : ∀ j, Shape.Coord.index (pull (Shape.Coord.updateLast q j)) dim = j.val)
     (hother : ∀ j, ∀ k < s.rank, k ≠ dim.val →
       Shape.Coord.index (pull (Shape.Coord.updateLast q j)) k = Shape.Coord.index c k)
     (hlast : (Shape.Coord.getLast q).val = Shape.Coord.index c dim) :
-    map first' second' q = (map (first.fiber dim c) (second.fiber dim c)).getScalar
+    map xs' q = (map fun i => (xs i).fiber dim c).getScalar
       (Coord.axisEquiv dim (shape := s) c).1 := by
   have hc : Fin.cast hw (Shape.Coord.getLast q) =
       (Coord.axisEquiv dim (shape := s) c).1 :=
@@ -269,22 +290,18 @@ private theorem rowwise_fiber {β : Type} [Storage β]
         (Fin.cast hw i, (Coord.axisEquiv dim (shape := s) c).2) :=
     eq_axisCoordinateEquiv_symm dim (hdim i) (hother i)
   rw [rowwise_apply_of_ne map outer hne, ← hc]
-  refine getScalar_cast map hw (fun i => ?_) (fun i => ?_) _
-  · rw [getScalar_eq_apply, getScalar_eq_apply, row_apply, hfirst, hrow, fiber_apply]
-  · rw [getScalar_eq_apply, getScalar_eq_apply, row_apply, hsecond, hrow, fiber_apply]
+  refine getScalar_cast map hw (fun i j => ?_) _
+  rw [getScalar_eq_apply, getScalar_eq_apply, row_apply, hxs, hrow, fiber_apply]
 
-/-- A shape-polymorphic map acting on last-axis rows (`rowwise_apply_of_ne`), applied along `dim`
-by `alongAxis₂`, is read at `c` as its value on the fibers through `c`. -/
-theorem alongAxis₂_apply {β : Type} [Storage β]
-    (map : ∀ {s : Shape}, Tensor α s → Tensor β s → Tensor α s)
-    (outer : ∀ {m n : Nat} {s : Shape} (first : Tensor α (.dim (m + 1) (.dim n s)))
-      (second : Tensor β (.dim (m + 1) (.dim n s))),
-      map first second = Tensor.dim fun i => map (first.unstack i) (second.unstack i))
-    {s : Shape} (dim : Fin s.rank) (first : Tensor α s) (second : Tensor β s)
-    (c : s.Coord) :
-    alongAxis₂ dim map first second c =
-      (map (first.fiber dim c) (second.fiber dim c)).getScalar
-        (Coord.axisEquiv dim (shape := s) c).1 := by
+/-- A shape-polymorphic map of a family acting on last-axis rows (`rowwise_apply_of_ne`), applied
+along `dim` by `alongAxisEach`, is read at `c` as its value on the fibers through `c`. -/
+theorem alongAxisEach_apply {ι : Type} {γ : ι → Type v} [storage : ∀ i, Storage (γ i)]
+    (map : ∀ {s : Shape}, ((i : ι) → Tensor (γ i) s) → Tensor α s)
+    (outer : ∀ {m n : Nat} {s : Shape} (xs : (i : ι) → Tensor (γ i) (.dim (m + 1) (.dim n s))),
+      map xs = Tensor.stackLeading fun j => map fun i => (xs i).unstack j)
+    {s : Shape} (dim : Fin s.rank) (xs : (i : ι) → Tensor (γ i) s) (c : s.Coord) :
+    alongAxisEach dim map xs c =
+      (map fun i => (xs i).fiber dim c).getScalar (Coord.axisEquiv dim (shape := s) c).1 := by
   have : NeZero s.rank := NeZero.of_pos (Nat.zero_lt_of_lt dim.isLt)
   have hd := dim.isLt
   have hle : dim ≤ ⟨s.rank - 1, Nat.sub_one_lt_of_lt dim.isLt⟩ :=
@@ -295,18 +312,18 @@ theorem alongAxis₂_apply {β : Type} [Storage β]
       rw [← hshape, show (⟨s.rank - 1, Nat.sub_one_lt_of_lt dim.isLt⟩ : Fin s.rank) = dim from
         Fin.ext (by simp only; omega), Fin.cycleIcc_eq]
       exact (Shape.permute_refl s).symm
-    rw [alongAxis₂, ite_eq_left hlast]
+    rw [alongAxisEach, ite_eq_left hlast]
     refine rowwise_fiber map outer dim (t := s) (fun h => ?_)
       ((congrArg Shape.rowWidth hs).trans
         (by rw [Shape.rowWidth_append_singleton, Shape.axisSize_eq_extent]))
-      id (fun _ => rfl) (fun _ => rfl) c c (fun j => ?_) (fun j k hk hkd => ?_) ?_
+      id (fun _ _ => rfl) c c (fun j => ?_) (fun j k hk hkd => ?_) ?_
     · subst h
       exact dim.elim0
     · rw [id, Shape.Coord.index_updateLast, ite_eq_left hlast]
     · rw [id, Shape.Coord.index_updateLast, ite_eq_right (by omega)]
     · rw [Shape.Coord.val_getLast]
       exact congrArg (Shape.Coord.index c) (by omega)
-  · simp only [alongAxis₂, ite_eq_right hlast]
+  · simp only [alongAxisEach, ite_eq_right hlast]
     rw [permute_apply]
     set σ := Fin.cycleIcc dim ⟨s.rank - 1, Nat.sub_one_lt_of_lt dim.isLt⟩ with hσdef
     have hσ : σ.symm dim = ⟨s.rank - 1, Nat.sub_one_lt_of_lt dim.isLt⟩ :=
@@ -316,8 +333,8 @@ theorem alongAxis₂_apply {β : Type} [Storage β]
       exact List.concat_ne_nil _ _
     have hw : (s.permute σ).rowWidth = s.axisSize dim := by
       rw [hshape, Shape.rowWidth_append_singleton, Shape.axisSize_eq_extent]
-    refine rowwise_fiber map outer dim hne hw _ (fun p => permute_apply first σ _ rfl p)
-      (fun p => permute_apply second σ _ rfl p) _ c (fun j => ?_) (fun j k hk hkd => ?_) ?_
+    refine rowwise_fiber map outer dim hne hw _ (fun i p => permute_apply (xs i) σ _ rfl p) _ c
+      (fun j => ?_) (fun j k hk hkd => ?_) ?_
     · simp only [Shape.Coord.index_ofFun, dite_eq_left dim.isLt, Fin.val_cast, Shape.Coord.val_get,
         Shape.Coord.index_reindexEq, Shape.Coord.index_updateLast, Fin.eta, hσ,
         Shape.rank_permute]
@@ -339,44 +356,66 @@ theorem alongAxis₂_apply {β : Type} [Storage β]
       exact congrArg (fun x : Fin s.rank => Shape.Coord.index c x.val)
         ((congrArg σ hk).trans (Fin.cycleIcc_of_last hle))
 
+/-- A shape-polymorphic map of two tensors acting on last-axis rows, applied along `dim` by
+`alongAxis₂`, is read at `c` as its value on the fibers through `c`. -/
+theorem alongAxis₂_apply {β : Type u} [Storage β]
+    (map : ∀ {s : Shape}, Tensor α s → Tensor β s → Tensor α s)
+    (outer : ∀ {m n : Nat} {s : Shape} (first : Tensor α (.dim (m + 1) (.dim n s)))
+      (second : Tensor β (.dim (m + 1) (.dim n s))),
+      map first second = Tensor.stackLeading fun i => map (first.unstack i) (second.unstack i))
+    {s : Shape} (dim : Fin s.rank) (first : Tensor α s) (second : Tensor β s)
+    (c : s.Coord) :
+    alongAxis₂ dim map first second c =
+      (map (first.fiber dim c) (second.fiber dim c)).getScalar
+        (Coord.axisEquiv dim (shape := s) c).1 :=
+  alongAxisEach_apply (γ := fun b => cond b α β) (storage := condStorage β)
+    (fun xs => map (xs true) (xs false)) (fun xs => outer (xs true) (xs false)) dim
+    (fun b => match b with | true => first | false => second) c
+
 /-- A shape-polymorphic map acting on last-axis rows, applied along `dim` by `alongAxis`, is read
 at `c` as its value on the fiber through `c`. -/
 theorem alongAxis_apply (kernel : ∀ {s : Shape}, Tensor α s → Tensor α s)
     (outer : ∀ {m n : Nat} {s : Shape} (x : Tensor α (.dim (m + 1) (.dim n s))),
-      kernel x = Tensor.dim fun i => kernel (x.unstack i))
+      kernel x = Tensor.stackLeading fun i => kernel (x.unstack i))
     {s : Shape} (dim : Fin s.rank) (x : Tensor α s) (c : s.Coord) :
     alongAxis dim kernel x c =
       (kernel (x.fiber dim c)).getScalar (Coord.axisEquiv dim (shape := s) c).1 :=
-  alongAxis₂_apply (fun x _ => kernel x) (fun first _ => outer first) dim x x c
+  alongAxisEach_apply (γ := fun _ => α) (fun xs => kernel (xs ())) (fun xs => outer (xs ())) dim
+    (fun _ => x) c
 
 /-- The slice of `tensor` at the batch coordinate `b`. -/
 def batchSlice {batch s : Shape} (tensor : Tensor α (batch ++ s)) (b : batch.Coord) :
     Tensor α s :=
-  Rep.ofFn fun q => tensor ((Coord.appendEquiv batch s).symm (b, q))
+  Tensor.ofCoordFn fun q => tensor ((Coord.appendEquiv batch s).symm (b, q))
 
 /-- Reading a batch slice reads the tensor at the batch coordinate followed by the coordinate. -/
 theorem batchSlice_apply {batch s : Shape} (tensor : Tensor α (batch ++ s)) (b : batch.Coord)
     (q : s.Coord) :
     tensor.batchSlice b q = tensor ((Coord.appendEquiv batch s).symm (b, q)) :=
-  Rep.get_ofFn _ q
+  Tensor.get_ofCoordFn _ q
+
+/-- Without batch axes the slice is the tensor. -/
+theorem batchSlice_unit {s : Shape} (tensor : Tensor α s) (b : Shape.Coord []) :
+    tensor.batchSlice b = tensor :=
+  Tensor.ext fun q => Tensor.get_ofCoordFn _ q
 
 /-- The slice at `(i, b)` is the slice at `b` of the outer slice `i`. -/
 theorem batchSlice_mk {n : Nat} {batch s : Shape}
     (tensor : Tensor α ((Shape.dim n batch) ++ s)) (i : Fin n) (b : batch.Coord) :
     tensor.batchSlice (i, b) = (tensor.unstack i).batchSlice b :=
-  Rep.ext fun q => by
+  Tensor.ext fun q => by
     rw [batchSlice_apply, batchSlice_apply, Tensor.unstack_apply]
     rfl
 
 /-- A map of tensors with a shared batch prefix that acts separately on the slices of the
-outermost batch axis is read at a coordinate as the map without batch on the slices at its batch
-coordinate. -/
-theorem batchwise_apply {ι : Type} {shapes : ι → Shape} {t : Shape}
+outermost batch axis equals, at each coordinate, the map without batch applied to the slices at
+that coordinate's batch index. -/
+theorem batchwise_apply {ι : Type} {β : Type v} [Storage β] {shapes : ι → Shape} {t : Shape}
     (map : ∀ {batch : Shape}, ((i : ι) → Tensor α (batch ++ (shapes i))) →
-      Tensor α (batch ++ t))
+      Tensor β (batch ++ t))
     (outer : ∀ {n : Nat} {batch : Shape}
       (inputs : (i : ι) → Tensor α ((Shape.dim n batch) ++ (shapes i))),
-      map inputs = Tensor.dim fun j => map fun i => (inputs i).unstack j)
+      map inputs = Tensor.stackLeading fun j => map fun i => (inputs i).unstack j)
     {batch : Shape} (inputs : (i : ι) → Tensor α (batch ++ (shapes i)))
     (c : (batch ++ t).Coord) :
     map inputs c =
@@ -386,45 +425,56 @@ theorem batchwise_apply {ι : Type} {shapes : ι → Shape} {t : Shape}
   induction batch with
   | scalar =>
       have h : (fun i => (inputs i).batchSlice PUnit.unit) = inputs :=
-        funext fun i => Rep.ext fun q => Rep.get_ofFn _ q
+        funext fun i => Tensor.ext fun q => Tensor.get_ofCoordFn _ q
       exact congrArg (fun inputs => map (batch := .scalar) inputs c) h.symm
   | dim n batch ih =>
-      rw [outer, Tensor.dim_apply, ih]
+      rw [outer, Tensor.stackLeading_apply, ih]
       exact congrArg (fun inputs => map (batch := .scalar) inputs _)
         (funext fun i => (batchSlice_mk (inputs i) c.1 _).symm)
 
+/-- Reading `mapEach` reads the map on the slices of the family at the leading part of the
+coordinate. -/
+theorem mapEach_apply {ι : Type} {β : Type v} [Storage β] (leading : Shape) {shapes : ι → Shape}
+    {outShape : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β outShape)
+    (xs : (i : ι) → Tensor α (leading ++ shapes i)) (c : (leading ++ outShape).Coord) :
+    mapEach leading f xs c =
+      let split := Coord.appendEquiv leading outShape
+        c
+      f (fun i => (xs i).batchSlice split.1) split.2 :=
+  batchwise_apply (fun {batch} inputs => mapEach batch f inputs) (fun _ => rfl) xs c
+
 /-- Reading `mapLeading` reads the map on the slice at the leading part of the coordinate. -/
-theorem mapLeading_apply (leading : Shape) {inShape outShape : Shape}
-    (f : Tensor α inShape → Tensor α outShape) (x : Tensor α (leading ++ inShape))
+theorem mapLeading_apply {β : Type v} [Storage β] (leading : Shape) {inShape outShape : Shape}
+    (f : Tensor α inShape → Tensor β outShape) (x : Tensor α (leading ++ inShape))
     (c : (leading ++ outShape).Coord) :
     mapLeading leading f x c =
       let split := Coord.appendEquiv leading outShape
         c
       f (x.batchSlice split.1) split.2 :=
-  batchwise_apply (ι := Unit) (shapes := fun _ => inShape) (t := outShape)
-    (fun {batch} inputs => mapLeading batch f (inputs ())) (fun _ => rfl) (fun _ => x) c
+  mapEach_apply (ι := Unit) (shapes := fun _ => inShape) leading (fun xs => f (xs ()))
+    (fun _ => x) c
 
 /-- Reading `zipEach` reads the map on the slices of both operands at the leading part of the
 coordinate. -/
-theorem zipEach_apply (leading : Shape) {leftShape rightShape : Shape} (outShape : Shape)
-    (f : Tensor α leftShape → Tensor α rightShape → Tensor α outShape)
+theorem zipEach_apply {β : Type v} [Storage β] (leading : Shape) {leftShape rightShape : Shape}
+    (outShape : Shape) (f : Tensor α leftShape → Tensor α rightShape → Tensor β outShape)
     (left : Tensor α (leading ++ leftShape)) (right : Tensor α (leading ++ rightShape))
     (c : (leading ++ outShape).Coord) :
     zipEach leading outShape f left right c =
       let split := Coord.appendEquiv leading outShape
         c
       f (left.batchSlice split.1) (right.batchSlice split.1) split.2 :=
-  batchwise_apply (ι := Bool) (shapes := fun b => if b then leftShape else rightShape)
-    (t := outShape) (fun {batch} inputs => zipEach batch outShape f (inputs true) (inputs false))
-    (fun _ => rfl) (fun b => match b with | true => left | false => right) c
+  mapEach_apply (ι := Bool) (shapes := fun b => cond b leftShape rightShape) leading
+    (fun xs => f (xs true) (xs false)) (fun b => match b with | true => left | false => right) c
 
 /-- Mapping over the leading shape `L` is mapping over one batch axis of `L.size` slices, between
 the row-major views of the input and of the result, for any map `f`. -/
-theorem mapLeading_eq_reshape (L : Shape) {s t : Shape} (f : Tensor α s → Tensor α t)
+theorem mapLeading_eq_reshape {β : Type v} [Storage β] (L : Shape) {s t : Shape}
+    (f : Tensor α s → Tensor β t)
     (x : Tensor α (L ++ s)) (h₁ : (L ++ s).size = Shape.size (L.size :: s))
     (h₂ : Shape.size (L.size :: t) = (L ++ t).size) :
     mapLeading L f x = reshape (mapLeading [L.size] f (reshape x _ h₁)) _ h₂ := by
-  apply Rep.ext
+  apply Tensor.ext
   intro c
   obtain ⟨⟨b, d⟩, hc⟩ := (Coord.appendEquiv L t).symm.surjective
     c
@@ -447,7 +497,7 @@ theorem mapLeading_eq_reshape (L : Shape) {s t : Shape} (f : Tensor α s → Ten
   rw [reshape_apply, hout, mapLeading_apply, mapLeading_apply]
   simp only [Equiv.apply_symm_apply]
   have hslice : x.batchSlice b = (reshape x ([L.size] ++ s) h₁).batchSlice b₀ := by
-    apply Rep.ext
+    apply Tensor.ext
     intro q
     rw [batchSlice_apply, batchSlice_apply, reshape_apply]
     congr 1

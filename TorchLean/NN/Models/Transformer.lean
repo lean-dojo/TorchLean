@@ -6,56 +6,80 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Layers.Attention
-public import TorchLean.Tensor.Layers.Normalization.LayerNorm
-public import TorchLean.Tensor.Sequence
-public import TorchLean.Tensor.Reduce.Fold
-public import TorchLean.Tensor.Layers.Normalization
+public import TorchLean.NN.Layer.Activation
+public import TorchLean.NN.Layer.Attention
+public import TorchLean.NN.Norm
 
 /-!
-# Transformer (spec model)
+# Transformer
 
-The spec Transformer follows the structure of the usual PyTorch modules. An encoder layer wraps
-self-attention and a feedforward network (FFN) each in a residual add and LayerNorm. A decoder
-layer does the same for self-attention, cross-attention and an FFN, with an optional mask on each
-attention, and `Transformer` joins an encoder stack to a decoder stack. Backward passes cover the
-FFN, the encoder layer and the encoder stack, and each returns its parameter gradients in the
-block's own parameter record (`Transformer.FeedForward`, `Transformer.EncoderLayer`).
+An encoder layer runs two sublayers on the source stream, each inside a residual connection with
+a normalization: self-attention over the source and a position-wise feed-forward network (FFN). A
+decoder layer runs three on the target stream: self-attention over the target, cross-attention
+from the target to the encoder output (the memory), and an FFN. `Transformer.Encoder.forward` and
+`Transformer.Decoder.forward` stack layers, every decoder layer reading the same memory and masks,
+and `Transformer.forward` joins an encoder stack to a decoder stack.
 
-Sinusoidal positional encodings are `Tensor.sinusoidalPositionalEncoding` in
-`TorchLean.Tensor.Layers.PositionalEncoding`, and causal masks are `TorchLean.Attention.causalMask`
-in `TorchLean.Tensor.Layers.Attention`.
+Each layer is written once, from registered operations over any `Ops` interpreter, on a record of
+parameters `EncoderLayer T …` or `DecoderLayer T …` whose fields are `T`s of their shapes. With
+`T := Ops.Ref` the eager tape differentiates and trains it on the CPU and on CUDA, and under the
+pure interpreter `Ops Id α` it is the layer on tensors at every scalar type. The builder
+`nn.transformerEncoderLayer` is one layer whose forward pass is `EncoderLayer.forward` of the
+record in its state, so the specification, `Transformer.forward`, the trained encoder and T5
+(`TorchLean.NN.Models.T5`) run the same program. An `nn.Sequential` has one input, and a decoder
+also reads the memory, so the decoder is a function of its parameters and its two inputs rather
+than a builder.
 
-Sequence tensors have shape `(seqLen × embedDim)`, and attention takes its softmax over the last
-axis, the key axis.
+Sequence tensors have shape `(batch × length × modelWidth)`, and attention takes its softmax over
+the last axis, the key axis. The source, the target and the memory may differ in length. In every
+mask `true` allows an attention edge, so a mask is the negation of a Boolean `src_mask`,
+`tgt_mask` or `memory_mask` of PyTorch. Causal masks are `TorchLean.Attention.causalMask` in
+`TorchLean.Tensor.Layers.Attention`, and sinusoidal positional encodings are
+`Tensor.sinusoidalPositionalEncoding` in `TorchLean.Tensor.Layers.PositionalEncoding`.
 
-We wrote the forward passes by hand from Vaswani et al. Each sublayer ends in
+We wrote the forward passes from Vaswani et al. With the defaults each sublayer ends in
 `LayerNorm(x + Sublayer(x))`, the post-norm of their Section 3.1, and the FFN is their eq. (2)
-with ReLU. Those are the defaults of `torch.nn.TransformerEncoderLayer` in PyTorch 2.8
-(`norm_first=False`, `activation=relu`), and our LayerNorm `epsilon` of `1e-5` is its
-`layer_norm_eps`. Attention is where we differ from torch. `MultiHeadAttention` holds four
-bias-free matrices, while `torch.nn.MultiheadAttention` defaults to `bias=True` on its input and
-output projections. There's also no positional encoding (Section 3.5) and no `√d_model` embedding
-factor (Section 3.4). The backward passes are chain rules written by hand that recompute the forward
-intermediates. No theorem relates them to a derivative, and no test runs them against torch.
-`TorchLean.Test.PyTorchRoundtrip.run` compares a one-token encoder block of width 2 with PyTorch
-in float64, but it builds the block with `nn.transformerBlock` and never calls
-`Transformer.EncoderLayer.forward`.
+with ReLU. Those are the defaults of `torch.nn.TransformerEncoderLayer` and
+`torch.nn.TransformerDecoderLayer` in PyTorch 2.8 (`norm_first=False`, `activation=relu`), and the
+default normalization epsilon `eps := normalizationEpsilon = 1e-5` is their `layer_norm_eps`.
+The options:
+
+- `normalizeFirst := true` is their `norm_first=True`, `x + Sublayer(Norm(x))`;
+- `rmsNorm := true` normalizes with RMSNorm (Zhang and Sennrich 2019), which subtracts no mean,
+  and a record without norm biases has none;
+- `activation` replaces the ReLU by any `Ops` function, and the FFN's `gateWeight` gates it
+  (Shazeer 2020): `W₂ (activation(W₁ x) ⊙ W₃ x)`;
+- every projection bias is optional, `none` for no bias;
+- the encoder layer drops out, in training, the attention probabilities, the hidden FFN units and
+  the two sublayer outputs before their residual additions, the four sites of PyTorch's layer;
+- `rope` rotates the queries and keys (RoPE), `positionBias` is added to the attention scores and
+  `scale` replaces the score scale `1 / sqrt headWidth`, which T5 needs.
+
+Where we differ from torch: the attention projections have no bias unless the record has them,
+where `torch.nn.MultiheadAttention` defaults to `bias=True`, the head width is independent of the
+model width, `Encoder.forward` and `Decoder.forward` apply no final normalization, and
+`Transformer.forward` adds linear source and target embeddings and an output projection, which
+`torch.nn.Transformer` leaves to the caller. The decoder has no dropout.
 
 PyTorch analogy:
-- `Transformer.EncoderLayer.forward` corresponds to the core of `torch.nn.TransformerEncoderLayer`,
-  ignoring dropout and some configuration options,
-- `Transformer.EncoderStack.forward` corresponds to `torch.nn.TransformerEncoder`,
-- `Transformer.DecoderLayer.forward` corresponds to the core of `torch.nn.TransformerDecoderLayer`,
-- `Transformer.DecoderStack.forward` corresponds to `torch.nn.TransformerDecoder`,
-- `Transformer.forward` is a simplified `torch.nn.Transformer`.
+- `Transformer.EncoderLayer.forward` corresponds to `torch.nn.TransformerEncoderLayer`,
+- `Transformer.Encoder.forward` corresponds to `torch.nn.TransformerEncoder` with `norm=None` in
+  evaluation mode,
+- `Transformer.DecoderLayer.forward` corresponds to `torch.nn.TransformerDecoderLayer` in
+  evaluation mode,
+- `Transformer.Decoder.forward` corresponds to `torch.nn.TransformerDecoder` with `norm=None`,
+- `Transformer.forward` is `torch.nn.Transformer` between linear embeddings and an output
+  projection, without the final LayerNorms.
 
 References:
 - Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez,
   Łukasz Kaiser, and Illia Polosukhin (2017), "Attention Is All You Need", NIPS 2017,
-  arXiv:1706.03762, Section 3.1 and eq. (2).
+  arXiv:1706.03762, Sections 3.1 and 3.2.3, eq. (2).
 - Jimmy Lei Ba, Jamie Ryan Kiros, and Geoffrey E. Hinton (2016), "Layer Normalization",
   arXiv:1607.06450, Section 3, eq. (3).
+- Biao Zhang and Rico Sennrich (2019), "Root Mean Square Layer Normalization", NeurIPS 2019,
+  arXiv:1910.07467.
+- Noam Shazeer (2020), "GLU Variants Improve Transformer", arXiv:2002.05202.
 - Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun (2016), "Deep Residual Learning for Image
   Recognition", CVPR 2016, arXiv:1512.03385, for the residual/skip-connection pattern.
 
@@ -69,441 +93,427 @@ PyTorch 2.8 docs:
 - `torch.nn.TransformerDecoder`:
   https://docs.pytorch.org/docs/2.8/generated/torch.nn.TransformerDecoder.html
 - `torch.nn.Transformer`: https://docs.pytorch.org/docs/2.8/generated/torch.nn.Transformer.html
-- `torch.nn.MultiheadAttention`:
-  https://docs.pytorch.org/docs/2.8/generated/torch.nn.MultiheadAttention.html
 -/
 
 @[expose] public section
 
+namespace TorchLean.Transformer
 
-namespace TorchLean
-open TorchLean.Tensor
+open TorchLean.Tensor Ops
+
+/--
+Parameters of the position-wise feed-forward network of a Transformer layer, each a `T` of its
+shape: the weight `(out × in)` and optional bias of the first affine map, of the optional gate and
+of the second affine map. `gateBias` is read only with a `gateWeight`.
+
+PyTorch analogue: the `linear1` and `linear2` submodules of `torch.nn.TransformerEncoderLayer`;
+the gate is the `wi_1` of T5 v1.1 and the `w3` of LLaMA.
+-/
+structure FeedForward (T : Shape → Type) (modelWidth feedForwardWidth : Nat) where
+  /-- Weight of the first affine map (`modelWidth -> feedForwardWidth`). -/
+  linear1Weight : T [feedForwardWidth, modelWidth]
+  /-- Bias of the first affine map. -/
+  linear1Bias : Option (T [feedForwardWidth]) := none
+  /-- Weight of the gate (`modelWidth -> feedForwardWidth`), `none` for an ungated network. -/
+  gateWeight : Option (T [feedForwardWidth, modelWidth]) := none
+  /-- Bias of the gate. -/
+  gateBias : Option (T [feedForwardWidth]) := none
+  /-- Weight of the second affine map (`feedForwardWidth -> modelWidth`). -/
+  linear2Weight : T [modelWidth, feedForwardWidth]
+  /-- Bias of the second affine map. -/
+  linear2Bias : Option (T [modelWidth]) := none
+
+/--
+Parameters of one Transformer encoder layer, each a `T` of its shape: the self-attention over the
+source, the feed-forward network, and the scale and optional bias of the normalization of each of
+the two sublayers.
+
+PyTorch analogue: the `self_attn`, `linear1`, `linear2`, `norm1` and `norm2` submodules of
+`torch.nn.TransformerEncoderLayer`.
+-/
+structure EncoderLayer (T : Shape → Type) (headCount modelWidth headWidth feedForwardWidth : Nat)
+    where
+  /-- Self-attention over the source stream. -/
+  selfAttention : nn.Layer.MultiheadAttention.Parameters T modelWidth headCount headWidth
+  /-- Feed-forward network. -/
+  feedForward : FeedForward T modelWidth feedForwardWidth
+  /-- Scale of the normalization of the self-attention sublayer. -/
+  norm1Scale : T [modelWidth]
+  /-- Bias of the normalization of the self-attention sublayer. -/
+  norm1Bias : Option (T [modelWidth]) := none
+  /-- Scale of the normalization of the feed-forward sublayer. -/
+  norm2Scale : T [modelWidth]
+  /-- Bias of the normalization of the feed-forward sublayer. -/
+  norm2Bias : Option (T [modelWidth]) := none
+
+/--
+Parameters of one Transformer decoder layer, each a `T` of its shape: the self-attention over the
+target, the cross-attention to the memory (whose query projection reads the target stream and
+whose key and value projections read the memory), the feed-forward network, and the scale and
+optional bias of the normalization of each of the three sublayers.
+
+PyTorch analogue: the `self_attn`, `multihead_attn`, `linear1`, `linear2`, `norm1`, `norm2` and
+`norm3` submodules of `torch.nn.TransformerDecoderLayer`.
+-/
+structure DecoderLayer (T : Shape → Type) (headCount modelWidth headWidth feedForwardWidth : Nat)
+    where
+  /-- Self-attention over the target stream. -/
+  selfAttention : nn.Layer.MultiheadAttention.Parameters T modelWidth headCount headWidth
+  /-- Cross-attention from the target stream to the memory. -/
+  crossAttention : nn.Layer.MultiheadAttention.Parameters T modelWidth headCount headWidth
+  /-- Feed-forward network. -/
+  feedForward : FeedForward T modelWidth feedForwardWidth
+  /-- Scale of the normalization of the self-attention sublayer. -/
+  norm1Scale : T [modelWidth]
+  /-- Bias of the normalization of the self-attention sublayer. -/
+  norm1Bias : Option (T [modelWidth]) := none
+  /-- Scale of the normalization of the cross-attention sublayer. -/
+  norm2Scale : T [modelWidth]
+  /-- Bias of the normalization of the cross-attention sublayer. -/
+  norm2Bias : Option (T [modelWidth]) := none
+  /-- Scale of the normalization of the feed-forward sublayer. -/
+  norm3Scale : T [modelWidth]
+  /-- Bias of the normalization of the feed-forward sublayer. -/
+  norm3Bias : Option (T [modelWidth]) := none
+
+/-- The shapes of the parameters of a decoder layer with every bias and without a gate: the
+query, key, value and output weights of the self-attention and of the cross-attention, the weight
+and bias of the two affine maps of the feed-forward network, and the scale and bias of the three
+normalizations. -/
+abbrev DecoderLayer.shapes (headCount modelWidth headWidth feedForwardWidth : Nat) : List Shape :=
+  [[headCount * headWidth, modelWidth], [headCount * headWidth, modelWidth],
+    [headCount * headWidth, modelWidth], [modelWidth, headCount * headWidth],
+    [headCount * headWidth, modelWidth], [headCount * headWidth, modelWidth],
+    [headCount * headWidth, modelWidth], [modelWidth, headCount * headWidth],
+    [feedForwardWidth, modelWidth], [feedForwardWidth], [modelWidth, feedForwardWidth],
+    [modelWidth], [modelWidth], [modelWidth], [modelWidth], [modelWidth], [modelWidth],
+    [modelWidth]]
+
+variable {headCount modelWidth headWidth feedForwardWidth : Nat}
+
+/-- The decoder layer with the parameters `ps`, in the order of `DecoderLayer.shapes`. -/
+def DecoderLayer.ofPack {T : Shape → Type}
+    (ps : Pack T (DecoderLayer.shapes headCount modelWidth headWidth feedForwardWidth)) :
+    DecoderLayer T headCount modelWidth headWidth feedForwardWidth :=
+  match ps with
+  | .cons sq (.cons sk (.cons sv (.cons so (.cons cq (.cons ck (.cons cv (.cons co
+      (.cons w1 (.cons b1 (.cons w2 (.cons b2
+        (.cons s1 (.cons c1 (.cons s2 (.cons c2 (.cons s3 (.cons c3 .nil))))))))))))))))) =>
+      { selfAttention :=
+          { queryWeight := sq, keyWeight := sk, valueWeight := sv, outputWeight := so }
+        crossAttention :=
+          { queryWeight := cq, keyWeight := ck, valueWeight := cv, outputWeight := co }
+        feedForward :=
+          { linear1Weight := w1, linear1Bias := some b1, linear2Weight := w2,
+            linear2Bias := some b2 }
+        norm1Scale := s1, norm1Bias := some c1, norm2Scale := s2, norm2Bias := some c2
+        norm3Scale := s3, norm3Bias := some c3 }
 
 variable {α : Type} [Storage α] [Context α]
-  [DecidableRel ((· > ·) : α → α → Prop)]
+variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
 
 /--
-Two-layer position-wise feedforward network of a Transformer layer: each token `x` maps to
-`relu(x W1 + b1) W2 + b2`.
-
-PyTorch analogue: the `linear1` and `linear2` submodules of `torch.nn.TransformerEncoderLayer`
-with its default ReLU activation.
+The normalization of a Transformer sublayer over the last axis of `x`: LayerNorm with `scale` and
+`bias`, zero when it is `none`, or with `rmsNorm` RMSNorm with `scale` and then `bias` when there
+is one. Both add the epsilon `eps`, by default `normalizationEpsilon = 1e-5`, PyTorch's
+`layer_norm_eps`.
 -/
-structure Transformer.FeedForward (embedDim hiddenDim : Nat) (α : Type)
-    [Storage α] where
-  /-- First linear layer weights (`embedDim -> hiddenDim`). -/
-  inputWeight : Tensor α [embedDim, hiddenDim]
-  /-- Second linear layer weights (`hiddenDim -> embedDim`). -/
-  outputWeight : Tensor α [hiddenDim, embedDim]
-  /-- First layer bias (length `hiddenDim`). -/
-  inputBias : Tensor α [hiddenDim]
-  /-- Second layer bias (length `embedDim`). -/
-  outputBias : Tensor α [embedDim]
+def norm {batch length : Nat} (rmsNorm : Bool)
+    (scale : Ref (m := m) (α := α) [modelWidth])
+    (bias : Option (Ref (m := m) (α := α) [modelWidth]))
+    (x : Ref (m := m) (α := α) [batch, length, modelWidth]) (eps : α := normalizationEpsilon) :
+    m (Ref (m := m) (α := α) [batch, length, modelWidth]) := do
+  if rmsNorm then
+    let y : Ref (m := m) (α := α) [batch, length, modelWidth] ←
+      nn.functional.rmsNorm (m := m) (α := α) (leading := [batch, length])
+        (normalized := [modelWidth]) x scale eps
+    match bias with
+    | none => pure y
+    | some bias => nn.functional.add (m := m) (α := α) y bias
+  else
+    let bias ← match bias with
+      | none => Ops.const (m := m) (α := α) (Tensor.zeros [modelWidth])
+      | some bias => pure bias
+    nn.functional.layerNorm (m := m) (α := α) (leading := [batch, length]) x scale bias eps
 
 /--
-Forward pass of `FeedForward` on a `(seqLen × embedDim)` sequence, applied to each position
-independently.
+Forward pass of the feed-forward network on the rows of `x`: `W₂ h + b₂` of the hidden units
+`h = activation(W₁ x + b₁)`, or with a gate `h = activation(W₁ x + b₁) ⊙ (W₃ x + b₃)`. With
+`dropout? = some p` in `training` the hidden units are dropped out under `seed`
+(`nn.functional.dropout`) before the second map.
+
+Each affine map is one `Op.linear` at the leading shape `[rows]` (`nn.functional.linear`, the op
+of `nn.linear`): `W x + b` on every row, with the weight in the layout `[outputWidth, inputWidth]`
+and a zero bias for a map without one.
 -/
-def Transformer.FeedForward.forward {embedDim hiddenDim seqLen : Nat}
-  (ffn : FeedForward embedDim hiddenDim α)
-  (x : Tensor α [seqLen, embedDim])
-  : Tensor α [seqLen, embedDim] :=
-  let preact := Tensor.matmul x ffn.inputWeight
-  let bc_b1 : Shape.CanBroadcastTo (.dim hiddenDim .scalar) (.dim seqLen (.dim hiddenDim .scalar))
-    := by
-    apply Shape.CanBroadcastTo.expand_dims
-    apply Shape.CanBroadcastTo.dim_eq
-    exact Shape.CanBroadcastTo.scalar
+def FeedForward.forward {rows : Nat}
+    (feedForward : FeedForward (Ref (m := m) (α := α)) modelWidth feedForwardWidth)
+    (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s))
+    (x : Ref (m := m) (α := α) [rows, modelWidth])
+    (dropout? : Option Float := none) (seed : Nat := 0) (training : Bool := false) :
+    m (Ref (m := m) (α := α) [rows, modelWidth]) := do
+  let affine {inputWidth outputWidth : Nat}
+      (weight : Ref (m := m) (α := α) [outputWidth, inputWidth])
+      (bias : Option (Ref (m := m) (α := α) [outputWidth]))
+      (x : Ref (m := m) (α := α) [rows, inputWidth]) :
+      m (Ref (m := m) (α := α) [rows, outputWidth]) :=
+    nn.functional.linear (m := m) (α := α) (leadingShape := [rows]) x weight bias
+  let hidden ← activation (← affine feedForward.linear1Weight feedForward.linear1Bias x)
+  let hidden ← match feedForward.gateWeight with
+    | none => pure hidden
+    | some gateWeight => do
+        let gate ← affine gateWeight feedForward.gateBias x
+        Ops.apply (m := m) (α := α) (.mul (s := [rows, feedForwardWidth])) (hidden, gate, ())
+  let hidden ← match dropout? with
+    | none => pure hidden
+    | some p => nn.functional.dropout (m := m) (α := α) hidden p seed training
+  affine feedForward.linear2Weight feedForward.linear2Bias hidden
 
-  let preact_reshaped := Tensor.broadcast ffn.inputBias _ bc_b1.dims bc_b1.broadcastDims
-  let preact_added := preact + preact_reshaped
-  let hidden := Tensor.relu preact_added
-
-  let bc_b2 : Shape.CanBroadcastTo (.dim embedDim .scalar) (.dim seqLen (.dim embedDim .scalar)) :=
-    by
-    apply Shape.CanBroadcastTo.expand_dims
-    apply Shape.CanBroadcastTo.dim_eq
-    exact Shape.CanBroadcastTo.scalar
-  let hidden_reshaped := Tensor.broadcast ffn.outputBias _ bc_b2.dims bc_b2.broadcastDims
-  Tensor.matmul hidden ffn.outputWeight + hidden_reshaped
+/-- `FeedForward.forward` on every position of a `(batch × length × modelWidth)` stream, whose
+positions are the rows. -/
+def FeedForward.forwardPositions {batch length : Nat}
+    (feedForward : FeedForward (Ref (m := m) (α := α)) modelWidth feedForwardWidth)
+    (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s))
+    (x : Ref (m := m) (α := α) [batch, length, modelWidth])
+    (dropout? : Option Float := none) (seed : Nat := 0) (training : Bool := false) :
+    m (Ref (m := m) (α := α) [batch, length, modelWidth]) := do
+  let rows ← Ops.apply (m := m) (α := α)
+    (.reshape (s := [batch, length, modelWidth]) (t := [batch * length, modelWidth])
+      (by simp [Nat.mul_assoc])) (x, ())
+  let y ← feedForward.forward activation rows dropout? seed training
+  Ops.apply (m := m) (α := α)
+    (.reshape (s := [batch * length, modelWidth]) (t := [batch, length, modelWidth])
+      (by simp [Nat.mul_assoc])) (y, ())
 
 /--
-Post-norm Transformer encoder layer: self-attention and then the feedforward block, each followed
-by a residual add and LayerNorm ("Add & Norm").
+Forward pass of an encoder layer on the source `source : (batch × length × modelWidth)`, of any
+length.
 
-PyTorch analogue: `torch.nn.TransformerEncoderLayer` with `norm_first=False`, ignoring dropout and
-other configuration options.
+`mask` masks self-attention, and `none` leaves it unmasked. With the default
+`normalizeFirst := false` each sublayer is `Norm(x + Sublayer(x))`, and with `true` it is
+`x + Sublayer(Norm(x))`; `Norm` is LayerNorm, or with `rmsNorm` RMSNorm (`Transformer.norm`).
+`activation` acts between the two affine maps of the feed-forward network, ReLU by default. Under
+`Ops Id α` every tensor function `f` that keeps shapes is the activation `fun x => pure (f x)`, and
+the builder passes `Activation.Kind.forward` of its configuration.
+
+In `training` the layer drops out, each under its own seed and in this order of random draws: the
+attention probabilities with `attentionDropout?`, the attention output with `dropout?`, the hidden
+feed-forward units with `feedForwardDropout?` and the feed-forward output with `dropout?`. Out of
+training, and with `none`, there is no dropout.
+
+`rope` holds the RoPE cosine and sine tables of the positions, `positionBias` is added to the
+attention scores of every head and batch row, and `scale` replaces the score scale
+`1 / sqrt headWidth` (`MultiheadAttention.selfAttention`). `eps` is the epsilon of both
+normalizations.
 -/
-structure Transformer.EncoderLayer (headCount embedDim hiddenDim : Nat) (α : Type)
-  [Storage α] where
-  /-- Multi-head self-attention block. -/
-  mha : MultiHeadAttention α headCount embedDim (embedDim / headCount)
-  /-- Position-wise feedforward block. -/
-  ffn : FeedForward embedDim hiddenDim α
-
-  /-- LayerNorm 1 gamma (attention "Add & Norm"). -/
-  norm1Scale : Tensor α [embedDim]
-  /-- LayerNorm 1 beta (attention "Add & Norm"). -/
-  norm1Bias : Tensor α [embedDim]
-
-  /-- LayerNorm 2 gamma (FFN "Add & Norm"). -/
-  norm2Scale : Tensor α [embedDim]
-  /-- LayerNorm 2 beta (FFN "Add & Norm"). -/
-  norm2Bias : Tensor α [embedDim]
+def EncoderLayer.forward {batch length : Nat}
+    (layer : EncoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth)
+    (source : Ref (m := m) (α := α) [batch, length, modelWidth])
+    (mask : Option (Tensor Bool [length, length]) := none)
+    (normalizeFirst : Bool := false) (rmsNorm : Bool := false)
+    (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s) :=
+      fun {s} x => Ops.apply (m := m) (α := α) (.relu (s := s)) (x, ()))
+    (training : Bool := false)
+    (dropout? attentionDropout? feedForwardDropout? : Option Float := none)
+    (attentionDropoutSeed feedForwardDropoutSeed attentionProbabilityDropoutSeed
+      feedForwardHiddenDropoutSeed : Nat := 0)
+    (rope : Option (Ref (m := m) (α := α) [length, headWidth] ×
+      Ref (m := m) (α := α) [length, headWidth]) := none)
+    (positionBias : Option (Ref (m := m) (α := α) [headCount, length, length]) := none)
+    (scale : Option α := none) (eps : α := normalizationEpsilon) :
+    m (Ref (m := m) (α := α) [batch, length, modelWidth]) := do
+  let add (x y : Ref (m := m) (α := α) [batch, length, modelWidth]) :=
+    Ops.apply (m := m) (α := α) (.add (s := [batch, length, modelWidth])) (x, y, ())
+  let outputDropout (seed : Nat) (y : Ref (m := m) (α := α) [batch, length, modelWidth]) :=
+    match dropout? with
+    | none => pure y
+    | some p => nn.functional.dropout (m := m) (α := α) y p seed training
+  let selfAttention (x : Ref (m := m) (α := α) [batch, length, modelWidth]) := do
+    outputDropout attentionDropoutSeed (← nn.Layer.MultiheadAttention.selfAttention (m := m)
+      (α := α) layer.selfAttention attentionDropout? x mask attentionProbabilityDropoutSeed training
+      (rope := rope) (scoreBias := positionBias) (scale := scale))
+  let feedForward (x : Ref (m := m) (α := α) [batch, length, modelWidth]) := do
+    outputDropout feedForwardDropoutSeed (← layer.feedForward.forwardPositions activation x
+      feedForwardDropout? feedForwardHiddenDropoutSeed training)
+  if normalizeFirst then
+    let x ← add source
+      (← selfAttention (← norm rmsNorm layer.norm1Scale layer.norm1Bias source eps))
+    add x (← feedForward (← norm rmsNorm layer.norm2Scale layer.norm2Bias x eps))
+  else
+    let x ← norm rmsNorm layer.norm1Scale layer.norm1Bias
+      (← add source (← selfAttention source)) eps
+    norm rmsNorm layer.norm2Scale layer.norm2Bias (← add x (← feedForward x)) eps
 
 /--
-Forward pass of a post-norm `EncoderLayer` on a `(seqLen × embedDim)` sequence, with
-unmasked self-attention. `h1` makes the attention sequence nonempty.
+Transformer encoder: `EncoderLayer.forward` of the `layers` in order, a left fold, in evaluation
+mode. Every layer receives the same mask, options, RoPE tables, position bias and `eps`. No layers
+return the source.
+
+PyTorch analogue: `torch.nn.TransformerEncoder` with `norm=None`.
 -/
-def Transformer.EncoderLayer.forward
-  {headCount embedDim hiddenDim seqLen : Nat}
-  (layer : EncoderLayer headCount embedDim hiddenDim α)
-  (x : Tensor α [seqLen, embedDim]) (h1 : seqLen > 0)
-  : Tensor α [seqLen, embedDim] :=
-  have h3 : seqLen ≠ 0 := Nat.ne_of_gt h1
-  let attnOut := MultiHeadAttention.forward h3 h3 layer.mha x x none
-  let attnAdded := x + attnOut
-  let normAttn := Tensor.layerNorm attnAdded [⟨1, Nat.one_lt_two⟩] layer.norm1Scale layer.norm1Bias
-  let ffnOut := FeedForward.forward layer.ffn normAttn
-  let ffnAdded := normAttn + ffnOut
-  Tensor.layerNorm ffnAdded [⟨1, Nat.one_lt_two⟩] layer.norm2Scale layer.norm2Bias
+def Encoder.forward {batch length : Nat}
+    (layers : List
+      (EncoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth))
+    (source : Ref (m := m) (α := α) [batch, length, modelWidth])
+    (mask : Option (Tensor Bool [length, length]) := none)
+    (normalizeFirst : Bool := false) (rmsNorm : Bool := false)
+    (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s) :=
+      fun {s} x => Ops.apply (m := m) (α := α) (.relu (s := s)) (x, ()))
+    (rope : Option (Ref (m := m) (α := α) [length, headWidth] ×
+      Ref (m := m) (α := α) [length, headWidth]) := none)
+    (positionBias : Option (Ref (m := m) (α := α) [headCount, length, length]) := none)
+    (scale : Option α := none) (eps : α := normalizationEpsilon) :
+    m (Ref (m := m) (α := α) [batch, length, modelWidth]) :=
+  layers.foldlM (fun x layer =>
+    layer.forward x mask normalizeFirst rmsNorm activation (rope := rope)
+      (positionBias := positionBias) (scale := scale) (eps := eps)) source
 
 /--
-Transformer encoder: a stack of `EncoderLayer`s.
+Forward pass of a decoder layer on the target `target : (batch × targetLength × modelWidth)` with
+the memory `memory : (batch × memoryLength × modelWidth)`.
 
-PyTorch analogue: `torch.nn.TransformerEncoder` (a list of layers composed sequentially).
+`targetMask` masks self-attention and `memoryMask` masks cross-attention, and `none` leaves an
+attention unmasked. With `targetMask := some (causalMask targetLength)`, position `i` reads only
+target positions `0, ..., i`, as autoregressive decoding needs, while cross-attention reads the
+whole memory unless `memoryMask` restricts it. With the default `normalizeFirst := false` each
+sublayer is `Norm(x + Sublayer(x))`, and with `true` it is `x + Sublayer(Norm(x))`; `Norm` is
+LayerNorm, or with `rmsNorm` RMSNorm. `activation` acts between the two affine maps of the
+feed-forward network, ReLU by default. `positionBias` is added to the self-attention scores,
+`scale` replaces the score scale of both attentions, and `eps` is the epsilon of the three
+normalizations.
 -/
-structure Transformer.EncoderStack (numLayers headCount embedDim hiddenDim : Nat) (α : Type)
-  [Storage α] where
-  /-- Encoder layers, with the stack depth recorded in the type. -/
-  layers : Tensor (EncoderLayer headCount embedDim hiddenDim α)
-    [numLayers]
+def DecoderLayer.forward {batch targetLength memoryLength : Nat}
+    (layer : DecoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth)
+    (target : Ref (m := m) (α := α) [batch, targetLength, modelWidth])
+    (memory : Ref (m := m) (α := α) [batch, memoryLength, modelWidth])
+    (targetMask : Option (Tensor Bool [targetLength, targetLength]) := none)
+    (memoryMask : Option (Tensor Bool [targetLength, memoryLength]) := none)
+    (normalizeFirst : Bool := false) (rmsNorm : Bool := false)
+    (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s) :=
+      fun {s} x => Ops.apply (m := m) (α := α) (.relu (s := s)) (x, ()))
+    (positionBias : Option (Ref (m := m) (α := α) [headCount, targetLength, targetLength]) := none)
+    (scale : Option α := none) (eps : α := normalizationEpsilon) :
+    m (Ref (m := m) (α := α) [batch, targetLength, modelWidth]) := do
+  let norm (scale : Ref (m := m) (α := α) [modelWidth])
+      (bias : Option (Ref (m := m) (α := α) [modelWidth]))
+      (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
+    norm (m := m) (α := α) rmsNorm scale bias x eps
+  let add (x y : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
+    Ops.apply (m := m) (α := α) (.add (s := [batch, targetLength, modelWidth])) (x, y, ())
+  let selfAttention (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
+    nn.Layer.MultiheadAttention.selfAttention (m := m) (α := α) layer.selfAttention none x
+      targetMask 0 false (scoreBias := positionBias) (scale := scale)
+  let crossAttention (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
+    let p := layer.crossAttention
+    nn.Layer.MultiheadAttention.forward (m := m) (α := α) p.queryWeight p.keyWeight p.valueWeight
+      p.outputWeight p.queryBias p.keyBias p.valueBias p.outputBias none x memory memoryMask 0
+      false (scale := scale)
+  let feedForward (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
+    layer.feedForward.forwardPositions activation x
+  if normalizeFirst then
+    let x ← add target (← selfAttention (← norm layer.norm1Scale layer.norm1Bias target))
+    let x ← add x (← crossAttention (← norm layer.norm2Scale layer.norm2Bias x))
+    add x (← feedForward (← norm layer.norm3Scale layer.norm3Bias x))
+  else
+    let x ← norm layer.norm1Scale layer.norm1Bias (← add target (← selfAttention target))
+    let x ← norm layer.norm2Scale layer.norm2Bias (← add x (← crossAttention x))
+    norm layer.norm3Scale layer.norm3Bias (← add x (← feedForward x))
 
 /--
-Forward pass for `EncoderStack` (left-fold over layers).
+Transformer decoder: `DecoderLayer.forward` of the `layers` in order, a left fold.
 
-Input/output shape: `(seqLen × embedDim)`.
+Every layer reads the same memory and receives the same masks, options, position bias and `eps`. A
+causal target mask must reach the whole stack: unmasked self-attention in any layer would let
+later target positions enter the earlier residual streams. No layers return the target.
+
+PyTorch analogue: `torch.nn.TransformerDecoder` with `norm=None`.
 -/
-def Transformer.EncoderStack.forward {numLayers headCount embedDim hiddenDim seqLen : Nat}
-  (encoder : EncoderStack numLayers headCount embedDim hiddenDim α)
-  (x : Tensor α [seqLen, embedDim]) (h1 : seqLen > 0)
-  : Tensor α [seqLen, embedDim] :=
-  Tensor.foldl (fun acc layer => EncoderLayer.forward layer acc h1) x encoder.layers
+def Decoder.forward {batch targetLength memoryLength : Nat}
+    (layers : List
+      (DecoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth))
+    (target : Ref (m := m) (α := α) [batch, targetLength, modelWidth])
+    (memory : Ref (m := m) (α := α) [batch, memoryLength, modelWidth])
+    (targetMask : Option (Tensor Bool [targetLength, targetLength]) := none)
+    (memoryMask : Option (Tensor Bool [targetLength, memoryLength]) := none)
+    (normalizeFirst : Bool := false) (rmsNorm : Bool := false)
+    (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s) :=
+      fun {s} x => Ops.apply (m := m) (α := α) (.relu (s := s)) (x, ()))
+    (positionBias : Option (Ref (m := m) (α := α) [headCount, targetLength, targetLength]) := none)
+    (scale : Option α := none) (eps : α := normalizationEpsilon) :
+    m (Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
+  layers.foldlM (fun x layer =>
+    layer.forward x memory targetMask memoryMask normalizeFirst rmsNorm activation
+      positionBias scale eps) target
 
-/-!
-## Decoder notes
+end TorchLean.Transformer
 
-The decoder layer has the blocks of the encoder layer, with cross-attention inserted between
-self-attention and the feedforward block. Its queries come from the decoder stream and its keys and
-values from the encoder output. Both attentions call `MultiHeadAttention.forward`, which takes the
-query rows and the key and value rows as separate inputs.
--/
+namespace TorchLean
+
+open TorchLean.Tensor Ops
 
 /--
-Post-norm Transformer decoder layer: self-attention over the decoder stream, cross-attention to the
-encoder output and the feedforward block, each followed by a residual add and LayerNorm.
+Encoder-decoder Transformer, each parameter a `T` of its shape: the encoder and decoder layers,
+the linear embeddings of the source and the target, and a linear output projection.
 
-PyTorch analogue: `torch.nn.TransformerDecoderLayer` with `norm_first=False`, ignoring dropout and
-a few configuration options.
+PyTorch analogue: `torch.nn.Transformer` with `num_encoder_layers := encoder.length` and
+`num_decoder_layers := decoder.length`, without its final LayerNorms, between embeddings and an
+output projection that the caller of `torch.nn.Transformer` supplies.
 -/
-structure Transformer.DecoderLayer (headCount embedDim hiddenDim : Nat) (α : Type)
-  [Storage α] where
-  /-- Self-attention block over the decoder sequence. -/
-  selfAttn : MultiHeadAttention α headCount embedDim (embedDim / headCount)
-  /-- Cross-attention block (decoder queries, encoder keys/values). -/
-  crossAttn : MultiHeadAttention α headCount embedDim (embedDim / headCount)
-  /-- Position-wise feedforward block. -/
-  ffn : FeedForward embedDim hiddenDim α
-  /-- Scale of the layer normalization after self-attention. -/
-  norm1Scale : Tensor α [embedDim]
-  /-- Bias of the layer normalization after self-attention. -/
-  norm1Bias : Tensor α [embedDim]
+structure Transformer (T : Shape → Type) (headCount modelWidth headWidth feedForwardWidth : Nat)
+    where
+  /-- Encoder layers. -/
+  encoder : List (Transformer.EncoderLayer T headCount modelWidth headWidth feedForwardWidth)
+  /-- Decoder layers. -/
+  decoder : List (Transformer.DecoderLayer T headCount modelWidth headWidth feedForwardWidth)
+  /-- Embedding of the source features, `x W`. -/
+  inputEmbedding : T [modelWidth, modelWidth]
+  /-- Embedding of the target features, `x W`. -/
+  outputEmbedding : T [modelWidth, modelWidth]
+  /-- Projection of the decoder output, `x W`. -/
+  outputProjection : T [modelWidth, modelWidth]
 
-  /-- Scale of the layer normalization after cross-attention. -/
-  norm2Scale : Tensor α [embedDim]
-  /-- Bias of the layer normalization after cross-attention. -/
-  norm2Bias : Tensor α [embedDim]
-
-  /-- Scale of the layer normalization after the feed-forward block. -/
-  norm3Scale : Tensor α [embedDim]
-  /-- Bias of the layer normalization after the feed-forward block. -/
-  norm3Bias : Tensor α [embedDim]
+variable {α : Type} [Storage α] [Context α]
+variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+variable {headCount modelWidth headWidth feedForwardWidth : Nat}
 
 /--
-Forward pass of a post-norm `DecoderLayer`. The decoder stream `x` and the encoder
-output share the shape `(seqLen × embedDim)`, so cross-attention has `nQ = nK = seqLen`.
+Forward pass of `Transformer`: embed the source and run the encoder stack with `sourceMask`
+(`Transformer.Encoder.forward`), embed the target and run the decoder stack
+(`Transformer.Decoder.forward`) with cross-attention to the encoder output, then apply
+`outputProjection`.
 
-`targetMask` masks decoder self-attention and `memoryMask` masks attention to the encoder output.
-In both, `true` allows an attention edge and `false` blocks it. With `some (causalMask seqLen)` as
-`targetMask`, position `i` uses only target positions `0, ..., i`, as autoregressive decoding
-needs, while cross-attention sees the whole source unless `memoryMask` restricts it. Both masks
-default to `none`, which leaves attention unmasked.
+Every decoder layer receives `targetMask` and `memoryMask`, and every layer of both stacks the
+same `normalizeFirst`, `rmsNorm`, `activation` and normalization epsilon `eps`. With
+`sourceMask := none` source encoding is bidirectional. For next-token prediction, supply shifted
+target inputs and `targetMask := some (causalMask targetLength)`, which lets each position attend
+to its own input token and blocks the later ones.
 -/
-def Transformer.DecoderLayer.forward
-  {headCount embedDim hiddenDim seqLen : Nat}
-  (layer : DecoderLayer headCount embedDim hiddenDim α)
-  (x : Tensor α [seqLen, embedDim])
-  (encoderOutput : Tensor α [seqLen, embedDim])
-  (h1 : seqLen > 0)
-  (targetMask : Option (Tensor Bool [seqLen, seqLen]) := none)
-  (memoryMask : Option (Tensor Bool [seqLen, seqLen]) := none) :
-  Tensor α [seqLen, embedDim] :=
-  have h3 : seqLen ≠ 0 := Nat.ne_of_gt h1
-  -- Self-attention with residual connection
-  let selfAttnOut := MultiHeadAttention.forward h3 h3 layer.selfAttn x x targetMask
-  let selfAttnAdded := x + selfAttnOut
-  let normSelfAttn :=
-    Tensor.layerNorm selfAttnAdded [⟨1, Nat.one_lt_two⟩] layer.norm1Scale layer.norm1Bias
-
-  let crossAttnOut :=
-    MultiHeadAttention.forward h3 h3 layer.crossAttn normSelfAttn encoderOutput memoryMask
-  let crossAttnAdded := normSelfAttn + crossAttnOut
-  let normCrossAttn :=
-    Tensor.layerNorm crossAttnAdded [⟨1, Nat.one_lt_two⟩] layer.norm2Scale layer.norm2Bias
-
-  let ffnOut := FeedForward.forward layer.ffn normCrossAttn
-  let ffnAdded := normCrossAttn + ffnOut
-  Tensor.layerNorm ffnAdded [⟨1, Nat.one_lt_two⟩] layer.norm3Scale layer.norm3Bias
-
-/--
-Transformer decoder: a stack of `DecoderLayer`s.
-
-PyTorch analogue: `torch.nn.TransformerDecoder` (a list of decoder layers composed sequentially).
--/
-structure Transformer.DecoderStack (numLayers headCount embedDim hiddenDim : Nat) (α : Type)
-  [Storage α] where
-  /-- Decoder layers, with the stack depth recorded in the type. -/
-  layers : Tensor (DecoderLayer headCount embedDim hiddenDim α)
-    [numLayers]
-
-/--
-Forward pass for `DecoderStack` (left-fold over layers).
-
-Input/output shape: `(seqLen × embedDim)`. Every layer receives the same target and memory masks.
-A causal target mask must reach the whole stack: unmasked attention in any layer would let future
-target positions enter the earlier residual streams.
--/
-def Transformer.DecoderStack.forward {numLayers headCount embedDim hiddenDim seqLen : Nat}
-  (decoder : DecoderStack numLayers headCount embedDim hiddenDim α)
-  (x : Tensor α [seqLen, embedDim])
-  (encoderOutput : Tensor α [seqLen, embedDim])
-  (h1 : seqLen > 0)
-  (targetMask : Option (Tensor Bool [seqLen, seqLen]) := none)
-  (memoryMask : Option (Tensor Bool [seqLen, seqLen]) := none) :
-  Tensor α [seqLen, embedDim] :=
-  Tensor.foldl
-    (fun acc layer =>
-      DecoderLayer.forward layer acc encoderOutput h1 targetMask memoryMask)
-    x decoder.layers
-
-/--
-End-to-end encoder-decoder Transformer built from the encoder and decoder stacks.
-
-It models the core tensor algebra of `torch.nn.Transformer` with some simplifications. The source
-and target embeddings are `embedDim × embedDim` linear projections, both streams share the
-sequence length `seqLen`, and dropout, caching, the final LayerNorm after each stack and most
-configuration options are left out. Every activation, the output included, has shape
-`(seqLen × embedDim)`, so `outputProjection` maps `embedDim` to `embedDim` where a full model would
-map to a vocabulary.
--/
-structure Transformer (numLayers headCount embedDim hiddenDim : Nat) (α : Type)
-  [Storage α] where
-  /-- Encoder stack. -/
-  encoder : Transformer.EncoderStack numLayers headCount embedDim hiddenDim α
-  /-- Decoder stack. -/
-  decoder : Transformer.DecoderStack numLayers headCount embedDim hiddenDim α
-  /-- Source/input embedding projection matrix. -/
-  inputEmbedding : Tensor α [embedDim, embedDim]
-  /-- Target embedding projection matrix. -/
-  outputEmbedding : Tensor α [embedDim, embedDim]
-  /-- Final output projection matrix (here `embedDim -> embedDim`). -/
-  outputProjection : Tensor α [embedDim, embedDim]
-
-/--
-Forward pass of `Transformer`: project the source and run the encoder stack, project the target and
-run the decoder stack with cross-attention to the encoder output, then apply `outputProjection`.
-
-Every decoder layer receives `targetMask` and `memoryMask`, while the encoder runs unmasked, so
-source encoding is bidirectional. For next-token prediction, supply shifted target inputs and
-`targetMask := some (causalMask seqLen)`, which lets each position attend to its own input token
-and blocks the later ones.
--/
-def Transformer.forward {numLayers headCount embedDim hiddenDim seqLen : Nat}
-  (transformer : Transformer numLayers headCount embedDim hiddenDim α)
-  (input : Tensor α [seqLen, embedDim])
-  (target : Tensor α [seqLen, embedDim])
-  (h1 : seqLen > 0)
-  (targetMask : Option (Tensor Bool [seqLen, seqLen]) := none)
-  (memoryMask : Option (Tensor Bool [seqLen, seqLen]) := none) :
-  Tensor α [seqLen, embedDim] :=
-  let embeddedInput := Tensor.matmul input transformer.inputEmbedding
-
-  let encoderOutput := EncoderStack.forward transformer.encoder embeddedInput h1
-
-  let embeddedTarget := Tensor.matmul target transformer.outputEmbedding
-
-  let decoderOutput := DecoderStack.forward transformer.decoder embeddedTarget encoderOutput
-    h1 targetMask memoryMask
-
-  Tensor.matmul decoderOutput transformer.outputProjection
-
-
-/--
-Backward pass of `FeedForward.forward` at input `x` and upstream gradient `outputGrad`, returning
-the parameter gradients as a `FeedForward`, each field the gradient of that field, and the gradient
-with respect to `x`. The pre-activation and the ReLU mask are recomputed from `x`, so the pass
-needs no tape.
--/
-def Transformer.FeedForward.backward {embedDim hiddenDim seqLen : Nat}
-  (ffn : FeedForward embedDim hiddenDim α)
-  (x : Tensor α [seqLen, embedDim])
-  (outputGrad : Tensor α [seqLen, embedDim]) :
-  (FeedForward embedDim hiddenDim α ×
-   Tensor α [seqLen, embedDim]) :=
-
-  let preact := Tensor.matmul x ffn.inputWeight
-  let h1 : Shape.CanBroadcastTo (.dim hiddenDim .scalar) (.dim seqLen (.dim hiddenDim .scalar)) :=
-    by
-    apply Shape.CanBroadcastTo.expand_dims
-    apply Shape.CanBroadcastTo.dim_eq
-    exact Shape.CanBroadcastTo.scalar
-
-  let z1 := preact + Tensor.broadcast ffn.inputBias _ h1.dims h1.broadcastDims
-  let a1 := Tensor.relu z1
-
-  let dz2 := outputGrad
-
-  -- dW2 = a1^T ⋅ dz2
-  let outputWeight := Tensor.matmul (Tensor.permute a1
-      (Shape.adjacentSwap [seqLen, hiddenDim] 0) [hiddenDim, seqLen]) dz2
-
-  -- db2 = sum across seqLen
-  let outputBias := castShape (reduce .sum dz2 [⟨0, by simp⟩] false)
-      (Shape.reduce_singleton _ _)
-
-  -- da1 = dz2 ⋅ W2^T
-  let da1 := Tensor.matmul dz2 (Tensor.permute ffn.outputWeight
-      (Shape.adjacentSwap [hiddenDim, embedDim] 0) [embedDim, hiddenDim])
-
-  -- dz1 = da1 ⊙ ReLU'(z1)
-  let drelu := da1 * Tensor.map Activation.reluDeriv z1
-
-  -- dW1 = x^T ⋅ dz1
-  let inputWeight := Tensor.matmul (Tensor.permute x
-      (Shape.adjacentSwap [seqLen, embedDim] 0) [embedDim, seqLen]) drelu
-
-  -- db1 = sum across seqLen
-  let inputBias := castShape (reduce .sum drelu [⟨0, by simp⟩] false)
-      (Shape.reduce_singleton _ _)
-
-  -- dInput = dz1 ⋅ W1^T
-  let dInput := Tensor.matmul drelu (Tensor.permute ffn.inputWeight
-      (Shape.adjacentSwap [embedDim, hiddenDim] 0) [hiddenDim, embedDim])
-
-  ({ inputWeight, outputWeight, inputBias, outputBias }, dInput)
-
-
-/--
-Backward pass of `EncoderLayer.forward` at the layer input `x : (seqLen × embedDim)` and
-the upstream gradient `outputGrad`, returning the parameter gradients as an `EncoderLayer` and the
-gradient with respect to `x`.
-
-It recomputes the forward intermediates and runs `LayerNorm.backward`,
-`Transformer.FeedForward.backward` and `MultiHeadAttention.backward` back through the two residual
-blocks. `h1` and `h2` make the sequence and the embedding nonempty, as `LayerNorm.backward`
-requires.
--/
-def Transformer.EncoderLayer.backward
-  {headCount embedDim hiddenDim seqLen : Nat}
-  (layer : EncoderLayer headCount embedDim hiddenDim α)
-  (x : Tensor α [seqLen, embedDim])
-  (outputGrad : Tensor α [seqLen, embedDim])
-  (h1 : seqLen > 0) (h2 : embedDim > 0) :
-  (EncoderLayer headCount embedDim hiddenDim α ×
-   Tensor α [seqLen, embedDim]) :=
-
-  let h3 : seqLen ≠ 0 := Nat.ne_of_gt h1
-
-  -- Reconstruct forward intermediates locally for this backward spec.
-  let mhaOut := MultiHeadAttention.forward h3 h3 layer.mha x x none
-  let res1 := x + mhaOut
-  let norm1 := Tensor.layerNorm res1 [⟨1, Nat.one_lt_two⟩] layer.norm1Scale layer.norm1Bias
-  let ffnOut := FeedForward.forward layer.ffn norm1
-  let res2 := norm1 + ffnOut
-
-  -- Backprop through final LayerNorm.
-  let norm2Gradients :=
-    LayerNorm.backward h1 h2 res2 layer.norm2Scale outputGrad
-  let dRes2 := norm2Gradients.inputGradient
-  let dGamma2 := norm2Gradients.scaleGradient
-  let dBeta2 := norm2Gradients.biasGradient
-
-  -- `res2 = norm1 + ffnOut` passes `dRes2` unchanged to both summands.
-  let dNorm1_from_residual := dRes2
-  let dFfnOut := dRes2
-
-  -- `norm1` reaches `res2` directly and through the FFN, so its gradient sums both paths.
-  let (dFfnParams, dNorm1_from_ffn) := FeedForward.backward layer.ffn norm1 dFfnOut
-  let dNorm1 := dNorm1_from_residual + dNorm1_from_ffn
-
-  -- Backprop through first LayerNorm.
-  let norm1Gradients :=
-    LayerNorm.backward h1 h2 res1 layer.norm1Scale dNorm1
-  let dRes1 := norm1Gradients.inputGradient
-  let dGamma1 := norm1Gradients.scaleGradient
-  let dBeta1 := norm1Gradients.biasGradient
-
-  -- `res1 = x + mhaOut` passes `dRes1` to both summands, so `dX` adds the attention input
-  -- gradient to the residual one.
-  let dX_from_residual := dRes1
-  let dMhaOut := dRes1
-
-  let mhaGradients :=
-    MultiHeadAttention.backward (α := α) (n := seqLen) (dModel := embedDim)
-      (numHeads := headCount) (headDim := (embedDim / headCount))
-      h3 layer.mha x none dMhaOut
-
-  let dX := dX_from_residual + mhaGradients.input
-
-  let grads : EncoderLayer headCount embedDim hiddenDim α :=
-    { mha := mhaGradients.parameters
-      ffn := dFfnParams
-      norm1Scale := dGamma1
-      norm1Bias := dBeta1
-      norm2Scale := dGamma2
-      norm2Bias := dBeta2 }
-
-  (grads, dX)
-
-/-!
-## Backward pass for an encoder stack
-
-The encoder applies a fixed-length vector of layers in sequence. Its backward pass re-runs the
-forward pass to collect each layer's input, then walks the layers in reverse with
-`Transformer.EncoderLayer.backward`, returning the per-layer parameter gradients and the gradient
-with respect to the encoder input. A pure specification has no mutable cache, and recomputation is
-the simplest way to recover the layer inputs.
--/
-
-/--
-Backward pass of `EncoderStack.forward`, returning one parameter-gradient record per layer,
-in the order of `encoder.layers`, and the gradient with respect to the encoder input `x`.
--/
-def Transformer.EncoderStack.backward {numLayers headCount embedDim hiddenDim seqLen : Nat}
-  (encoder : EncoderStack numLayers headCount embedDim hiddenDim α)
-  (x : Tensor α [seqLen, embedDim])
-  (outputGrad : Tensor α [seqLen, embedDim])
-  (h1 : seqLen > 0) (h2 : embedDim > 0) :
-  (Tensor (EncoderLayer headCount embedDim hiddenDim α)
-      [numLayers] ×
-   Tensor α [seqLen, embedDim]) :=
-  let (_, inputs) := Sequence.mapAccum numLayers x fun i current =>
-    let next := EncoderLayer.forward (encoder.layers.getScalar i) current h1
-    (next, current)
-  let (inputGrad, layerGrads) := Sequence.mapAccumRight numLayers outputGrad fun i grad =>
-    let (paramsGrad, previousGrad) :=
-      EncoderLayer.backward (encoder.layers.getScalar i) (inputs.getScalar i) grad h1 h2
-    (previousGrad, paramsGrad)
-  (layerGrads, inputGrad)
+def Transformer.forward {batch sourceLength targetLength : Nat}
+    (transformer :
+      Transformer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth)
+    (source : Ref (m := m) (α := α) [batch, sourceLength, modelWidth])
+    (target : Ref (m := m) (α := α) [batch, targetLength, modelWidth])
+    (sourceMask : Option (Tensor Bool [sourceLength, sourceLength]) := none)
+    (targetMask : Option (Tensor Bool [targetLength, targetLength]) := none)
+    (memoryMask : Option (Tensor Bool [targetLength, sourceLength]) := none)
+    (normalizeFirst : Bool := false) (rmsNorm : Bool := false)
+    (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s) :=
+      fun {s} x => Ops.apply (m := m) (α := α) (.relu (s := s)) (x, ()))
+    (eps : α := normalizationEpsilon) :
+    m (Ref (m := m) (α := α) [batch, targetLength, modelWidth]) := do
+  let project {length : Nat} (x : Ref (m := m) (α := α) [batch, length, modelWidth])
+      (weight : Ref (m := m) (α := α) [modelWidth, modelWidth]) :
+      m (Ref (m := m) (α := α) [batch, length, modelWidth]) :=
+    Ops.apply (m := m) (α := α)
+      (.matmul (batchA := [batch]) (batchB := []) (batch := [batch]) (m := length)
+        (n := modelWidth) (p := modelWidth) false false (fun h => nomatch h) (fun h => nomatch h)
+        Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (x, weight, ())
+  let memory ← Transformer.Encoder.forward transformer.encoder
+    (← project source transformer.inputEmbedding) sourceMask normalizeFirst rmsNorm activation
+    (eps := eps)
+  let decoded ← Transformer.Decoder.forward transformer.decoder
+    (← project target transformer.outputEmbedding) memory targetMask memoryMask normalizeFirst
+    rmsNorm activation (eps := eps)
+  project decoded transformer.outputProjection
 
 end TorchLean

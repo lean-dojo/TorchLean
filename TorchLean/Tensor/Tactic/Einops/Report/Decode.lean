@@ -35,7 +35,7 @@ generated outer lets and metadata.
 -/
 def constructorFields? (expression : Expr)
     (constructorName : Name) (fieldCount : Nat) : Option (Array Expr) :=
-  let expression := (instantiateOuterLets expression).consumeMData
+  let expression := (Tactic.instantiateOuterLets expression).consumeMData
   if expression.isAppOfArity constructorName fieldCount then
     some expression.getAppArgs
   else
@@ -79,16 +79,16 @@ def decodeNatList (expression : Expr) :
 def decodeTransformAxis (expression : Expr) :
     MetaM (Option (Expr × String)) := do
   let expression ← whnfAll expression
-  if expression.isAppOfArity ``AxisId.named 1 then
-    let some name ← decodeStringLiteral expression.getAppArgs[0]!
+  if expression.isAppOfArity ``AxisLabel.named 2 then
+    let some name ← decodeStringLiteral expression.getAppArgs[1]!
       | return none
     return some (expression, name)
-  else if expression.isAppOfArity ``AxisId.anonymous 2 then
+  else if expression.isAppOfArity ``AxisLabel.anonymous 2 then
     let some value ← decodeNatLiteral expression.getAppArgs[0]!
       | return none
     return some (expression, s!"literal {value}")
-  else if expression.isAppOfArity ``AxisId.ellipsis 1 then
-    let some index ← decodeNatLiteral expression.getAppArgs[0]!
+  else if expression.isAppOfArity ``AxisLabel.ellipsis 2 then
+    let some index ← decodeNatLiteral expression.getAppArgs[1]!
       | return none
     return some (expression, s!"ellipsis[{index}]")
   else
@@ -98,12 +98,12 @@ def decodeTransformAxis (expression : Expr) :
 def decodeEinsumAxisValue (expression : Expr) :
     MetaM (Option EinsumAxis) := do
   let expression ← whnfAll expression
-  if expression.isAppOfArity ``EinsumAxis.named 1 then
-    let some name ← decodeStringLiteral expression.getAppArgs[0]!
+  if expression.isAppOfArity ``AxisLabel.named 2 then
+    let some name ← decodeStringLiteral expression.getAppArgs[1]!
       | return none
     return some (.named name)
-  else if expression.isAppOfArity ``EinsumAxis.ellipsis 1 then
-    let some index ← decodeNatLiteral expression.getAppArgs[0]!
+  else if expression.isAppOfArity ``AxisLabel.ellipsis 2 then
+    let some index ← decodeNatLiteral expression.getAppArgs[1]!
       | return none
     return some (.ellipsis index)
   else
@@ -132,7 +132,7 @@ def inferredType (expression : Expr) : MetaM String := do
 /-- Pretty-print one concrete tensor type without evaluating a tensor value. -/
 def concreteTensorType (scalarType : Expr)
     (shape : List Nat) : MetaM String := do
-  formatType (← mkAppM ``Tensor.Rep #[scalarType, Lean.toExpr shape])
+  formatType (← mkAppM ``Tensor #[scalarType, Lean.toExpr shape])
 
 /-- Format one uniformly indented report section. -/
 def formatSection (title : String) (lines : List String) :

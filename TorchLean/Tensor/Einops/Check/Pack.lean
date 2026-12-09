@@ -44,15 +44,38 @@ namespace TorchLean.Einops
 @[expose] def PackPattern.explicitRank (pattern : PackPattern) : Nat :=
   pattern.before.length + pattern.after.length
 
+/-!
+The regions of a component's dimensions are stated once over any type `δ` of dimensions. The
+checkers read them at `Nat`, and the pack elaborator reads them at the symbolic dimension
+expressions of the component types.
+-/
+
+/-- The fixed dimensions written before `*`: the first `pattern.before.length` dimensions. -/
+@[expose] def PackPattern.leadingRegion {δ : Type} (pattern : PackPattern)
+    (dimensions : List δ) : List δ :=
+  dimensions.take pattern.before.length
+
+/-- The fixed dimensions written after `*` in one component: its last `pattern.after.length`
+dimensions. -/
+@[expose] def PackPattern.trailingRegion {δ : Type} (pattern : PackPattern)
+    (dimensions : List δ) : List δ :=
+  dimensions.drop (dimensions.length - pattern.after.length)
+
+/-- The fixed dimensions after the packed axis of a packed tensor. -/
+@[expose] def PackPattern.packedTrailingRegion {δ : Type} (pattern : PackPattern)
+    (dimensions : List δ) : List δ :=
+  dimensions.drop (pattern.before.length + 1)
+
 /--
 The middle shape captured by `*` in one component.
 
 Checked components have enough dimensions for both fixed regions, so the
 subtraction removes exactly those regions.
 -/
-@[expose] def PackPattern.starShape (pattern : PackPattern) (inputShape : Shape) : Shape :=
-  (inputShape.drop pattern.before.length).take
-    (inputShape.length - explicitRank pattern)
+@[expose] def PackPattern.starShape {δ : Type} (pattern : PackPattern)
+    (dimensions : List δ) : List δ :=
+  (dimensions.drop pattern.before.length).take
+    (dimensions.length - explicitRank pattern)
 
 /--
 A pack/unpack shape plan carrying the invariants that the semantics uses.
@@ -72,11 +95,11 @@ structure Pack where
   /-- Fixed dimensions following every component's star region. -/
   trailingShape : Shape
   /-- The stored leading shape has the rank written before `*`. -/
-  leading_rank : leadingShape.length = pattern.before.length
+  leadingShape_length : leadingShape.length = pattern.before.length
   /-- The stored trailing shape has the rank written after `*`. -/
-  trailing_rank : trailingShape.length = pattern.after.length
+  trailingShape_length : trailingShape.length = pattern.after.length
   /-- Every component decomposes into the shared prefix, its star region, and suffix. -/
-  input_shapes :
+  inputShapes_get :
     ∀ component : Fin inputShapes.length,
       inputShapes.get component =
         leadingShape ++
@@ -91,25 +114,25 @@ namespace Pack
   PackPattern.starShape checked.pattern (checked.inputShapes.get component)
 
 /-- Pack metadata in component order. -/
-@[expose] def metadata (checked : Pack) : List Shape :=
+@[expose] def starShapes (checked : Pack) : List Shape :=
   checked.inputShapes.map (PackPattern.starShape checked.pattern)
 
 /-- Flattened lengths of all packed middle regions. -/
 @[expose] def segmentLengths (checked : Pack) : List Nat :=
-  checked.metadata.map Shape.size
+  checked.starShapes.map Shape.size
 
 /-- The length of the concatenated packed axis. -/
 @[expose] def packedAxisLength (checked : Pack) : Nat :=
   checked.segmentLengths.sum
 
 /-- Shape of the packed tensor. -/
-@[expose] def output (checked : Pack) : Shape :=
+@[expose] def packedShape (checked : Pack) : Shape :=
   checked.leadingShape ++ checked.packedAxisLength :: checked.trailingShape
 
 /-- Pack metadata has one entry for every input component. -/
-@[simp] theorem metadata_length (checked : Pack) :
-    checked.metadata.length = checked.inputShapes.length := by
-  simp [metadata]
+@[simp] theorem starShapes_length (checked : Pack) :
+    checked.starShapes.length = checked.inputShapes.length := by
+  simp [starShapes]
 
 /-- Segment lengths have one entry for every input component. -/
 @[simp] theorem segmentLengths_length (checked : Pack) :
@@ -137,12 +160,12 @@ component list.
   rfl
 
 /-- Metadata at a component index is its checked star shape. -/
-@[simp] theorem metadata_get (checked : Pack)
-    (component : Fin checked.metadata.length) :
-    checked.metadata[component.val] =
+@[simp] theorem starShapes_get (checked : Pack)
+    (component : Fin checked.starShapes.length) :
+    checked.starShapes[component.val] =
       checked.starShape
-        (Fin.cast checked.metadata_length component) := by
-  simp [metadata, starShape]
+        (Fin.cast checked.starShapes_length component) := by
+  simp [starShapes, starShape]
   rfl
 
 /-- A segment length is the row-major size of its metadata shape. -/
@@ -152,14 +175,14 @@ component list.
       Shape.size
         (checked.starShape
           (Fin.cast checked.segmentLengths_length segment)) := by
-  simp [segmentLengths, metadata, starShape]
+  simp [segmentLengths, starShapes, starShape]
   rfl
 
 /--
 The segment selected by an input component has the row-major size of that
 component's star region.
 -/
-@[simp] theorem segmentLength_eq_star_size (checked : Pack)
+@[simp] theorem getElem_segmentLengths (checked : Pack)
     (component : Fin checked.inputShapes.length) :
     checked.segmentLengths[component.val] =
       Shape.size (checked.starShape component) := by
@@ -185,11 +208,11 @@ Pack metadata is exactly the checked star-shape family in input order.
 This extensional form is useful when clients consume metadata through finite
 component indices rather than list lookup.
 -/
-theorem metadata_eq_ofFn (checked : Pack) :
-    checked.metadata =
+theorem starShapes_eq_ofFn (checked : Pack) :
+    checked.starShapes =
       List.ofFn fun component : Fin checked.inputShapes.length =>
         checked.starShape component := by
-  rw [metadata, ← List.ofFn_getElem_eq_map]
+  rw [starShapes, ← List.ofFn_getElem_eq_map]
   rfl
 
 /--
@@ -203,7 +226,7 @@ theorem input_size_eq_flattened (checked : Pack)
         (checked.leadingShape ++
           Shape.size (checked.starShape component) ::
           checked.trailingShape) := by
-  rw [checked.input_shapes component]
+  rw [checked.inputShapes_get component]
   simp [starShape, Shape.size_append]
 
 /--
@@ -226,29 +249,40 @@ end Pack
 namespace PackPattern
 
 /--
-Validate rank and fixed-prefix/suffix agreement for every component in a pack
-family.
+A component with both fixed regions, whose first and last dimensions are `leadingShape` and
+`trailingShape`, is its star shape between them.
+-/
+theorem eq_append_starShape (pattern : PackPattern) {leadingShape trailingShape inputShape : Shape}
+    (hRank : explicitRank pattern ≤ inputShape.length)
+    (hLeading : pattern.leadingRegion inputShape = leadingShape)
+    (hTrailing : pattern.trailingRegion inputShape = trailingShape) :
+    inputShape = leadingShape ++ starShape pattern inputShape ++ trailingShape := by
+  subst hLeading hTrailing
+  unfold leadingRegion trailingRegion starShape explicitRank at *
+  rw [← List.take_add,
+    show pattern.before.length +
+        (inputShape.length - (pattern.before.length + pattern.after.length)) =
+      inputShape.length - pattern.after.length by omega,
+    List.take_append_drop]
+
+/--
+Validate rank and fixed-prefix/suffix agreement for every component in a pack family. Success
+gives each component as its star shape between `leadingShape` and `trailingShape`.
 -/
 @[expose] def checkComponents (pattern : PackPattern)
     (leadingShape trailingShape : Shape) :
-    List Shape → Nat → Result Unit
-  | [], _ => .ok ()
+    (inputShapes : List Shape) → Nat →
+      CheckResult (PLift (∀ inputShape ∈ inputShapes,
+        inputShape = leadingShape ++ starShape pattern inputShape ++ trailingShape))
+  | [], _ => .ok ⟨by simp⟩
   | inputShape :: inputShapes, component => do
-      if explicitRank pattern ≤ inputShape.length then
-        if inputShape.take pattern.before.length = leadingShape then
-          if inputShape.drop (inputShape.length - pattern.after.length) =
-              trailingShape then
-            let starShape := PackPattern.starShape pattern inputShape
-            if inputShape = leadingShape ++ starShape ++ trailingShape then
-              checkComponents pattern leadingShape trailingShape
-                inputShapes (component + 1)
-            else
-              .error
-                { code := .invariantFailed
-                  message :=
-                    s!"pack component {component} did not decompose after " ++
-                      "its fixed dimensions were validated"
-                  span := pattern.span }
+      if hRank : explicitRank pattern ≤ inputShape.length then
+        if hLeading : pattern.leadingRegion inputShape = leadingShape then
+          if hTrailing : pattern.trailingRegion inputShape = trailingShape then
+            let ⟨rest⟩ ←
+              checkComponents pattern leadingShape trailingShape inputShapes (component + 1)
+            return ⟨List.forall_mem_cons.mpr
+              ⟨eq_append_starShape pattern hRank hLeading hTrailing, rest⟩⟩
           else
             .error
               { code := .packDimensionMismatch
@@ -278,44 +312,24 @@ family.
             span := pattern.span }
 
 /--
-Bundle validated component decompositions into the dependent `Pack`
-certificate consumed by semantics and lowering.
+Check the components against fixed regions of the pattern's ranks and bundle the decompositions
+that `checkComponents` returns into the dependent `Pack` certificate consumed by semantics and
+lowering.
 -/
 @[expose] def certifyComponents (pattern : PackPattern)
-    (inputShapes : List Shape) (leadingShape trailingShape : Shape) :
-    Result Pack := do
-  checkComponents pattern leadingShape trailingShape inputShapes 0
-  if hLeading : leadingShape.length = pattern.before.length then
-    if hTrailing : trailingShape.length = pattern.after.length then
-      if hInputs :
-          ∀ component : Fin inputShapes.length,
-            inputShapes.get component =
-              leadingShape ++
-                starShape pattern (inputShapes.get component) ++
-                trailingShape then
-        .ok
-          { pattern
-            inputShapes
-            leadingShape
-            trailingShape
-            leading_rank := hLeading
-            trailing_rank := hTrailing
-            input_shapes := hInputs }
-      else
-        .error
-          { code := .invariantFailed
-            message := "validated pack components lack a certified decomposition"
-            span := pattern.span }
-    else
-      .error
-        { code := .invariantFailed
-          message := "the checked trailing pack shape has the wrong rank"
-          span := pattern.span }
-  else
-    .error
-        { code := .invariantFailed
-          message := "the checked leading pack shape has the wrong rank"
-          span := pattern.span }
+    (inputShapes : List Shape) (leadingShape trailingShape : Shape)
+    (hLeading : leadingShape.length = pattern.before.length)
+    (hTrailing : trailingShape.length = pattern.after.length) :
+    CheckResult Pack := do
+  let ⟨hInputs⟩ ← checkComponents pattern leadingShape trailingShape inputShapes 0
+  pure
+    { pattern
+      inputShapes
+      leadingShape
+      trailingShape
+      leadingShape_length := hLeading
+      trailingShape_length := hTrailing
+      inputShapes_get := fun component => hInputs _ (List.get_mem inputShapes component) }
 
 end PackPattern
 
@@ -327,7 +341,7 @@ other component must agree at those positions, while its star region may have
 any finite shape, including an empty shape or zero dimensions.
 -/
 @[expose] def PackPattern.check (pattern : PackPattern)
-    (inputShapes : List Shape) : Result Pack := do
+    (inputShapes : List Shape) : CheckResult Pack := do
   match inputShapes with
   | [] =>
       .error
@@ -335,12 +349,17 @@ any finite shape, including an empty shape or zero dimensions.
           message := "pack requires at least one input tensor"
           span := pattern.packed }
   | firstShape :: _ =>
-      if explicitRank pattern ≤ firstShape.length then
-        let leadingShape := firstShape.take pattern.before.length
-        let trailingShape :=
-          firstShape.drop (firstShape.length - pattern.after.length)
+      if hRank : explicitRank pattern ≤ firstShape.length then
+        let leadingShape := pattern.leadingRegion firstShape
+        let trailingShape := pattern.trailingRegion firstShape
         certifyComponents
           pattern inputShapes leadingShape trailingShape
+          (by
+            simp only [leadingShape, leadingRegion, List.length_take]
+            unfold explicitRank at hRank; omega)
+          (by
+            simp only [trailingShape, trailingRegion, List.length_drop]
+            unfold explicitRank at hRank; omega)
       else
         .error
           { code := .packRankMismatch
@@ -349,161 +368,193 @@ any finite shape, including an empty shape or zero dimensions.
                 s!"but the pattern requires at least {explicitRank pattern} fixed axes"
             span := pattern.span }
 
-/-- Integer star shapes accepted by the public unpack checker. -/
+/--
+Integer star shapes accepted by the public unpack checker, written as in Python: nonnegative
+extents, and `-1` for at most one dimension inferred from the packed axis.
+-/
 abbrev RequestedShapes := List (List Int)
 
-namespace RequestedShapes
+/-- One requested unpack dimension: a known extent, zero included, or the inferred one. -/
+inductive RequestedDimension where
+  /-- A dimension of the given extent. -/
+  | known (extent : Nat)
+  /-- The dimension written `-1`, inferred from the packed-axis length. -/
+  | inferred
+deriving Repr
 
-/-- Compute one fully specified requested star-shape size. -/
-@[expose] def shapeProduct (requestedShape : List Int) : Nat :=
-  (requestedShape.map Int.toNat).prod
+/--
+A decoded unpack request: star shapes whose extents are all known, or star shapes with one
+inferred dimension.
+-/
+inductive UnpackRequest where
+  /-- Every extent is known. -/
+  | known (shapes : List Shape)
+  /-- The star shapes `before`, then `left`, the inferred dimension and `right`, then `after`. -/
+  | inferred (before : List Shape) (left right : Shape) (after : List Shape)
+deriving Repr
 
-/-- Multiply the known factors of a requested shape, treating `-1` as unknown. -/
-@[expose] def knownFactor (requestedShape : List Int) : Nat :=
-  (requestedShape.map fun dimension =>
-    if dimension = -1 then 1 else dimension.toNat).prod
+namespace RequestedDimension
 
-/-- Count inferred `-1` dimensions across the complete unpack request. -/
-@[expose] def inferredCount (requestedShapes : RequestedShapes) : Nat :=
-  requestedShapes.flatten.count (-1)
+/-- The extents of a decoded star shape, or `none` if one is inferred. -/
+@[expose] def knownShape? : List RequestedDimension → Option Shape
+  | [] => some []
+  | .known extent :: dimensions => (knownShape? dimensions).map (extent :: ·)
+  | .inferred :: _ => none
 
-/-- Replace the unique inferred dimension by its resolved natural-number value. -/
-@[expose] def resolveWith
-    (inferred : Nat) (requestedShapes : RequestedShapes) : List Shape :=
-  requestedShapes.map fun requestedShape =>
-    requestedShape.map fun dimension =>
-      if dimension = -1 then inferred else dimension.toNat
+/--
+Split a decoded star shape at its inferred dimension: `.inl` its extents when all are known,
+`.inr (left, right)` the extents around its one inferred dimension, and `none` for two.
+-/
+@[expose] def split : List RequestedDimension → Option (Shape ⊕ Shape × Shape)
+  | [] => some (.inl [])
+  | .known extent :: dimensions =>
+      (split dimensions).map fun
+        | .inl shape => .inl (extent :: shape)
+        | .inr (left, right) => .inr (extent :: left, right)
+  | .inferred :: dimensions => (knownShape? dimensions).map fun right => .inr ([], right)
 
-/-- Find the first unpack dimension smaller than the permitted sentinel `-1`. -/
-@[expose] def firstInvalid? (requestedShapes : RequestedShapes) : Option Int :=
-  requestedShapes.findSome? fun requestedShape =>
-    requestedShape.find? fun dimension => dimension < -1
+end RequestedDimension
 
-end RequestedShapes
+/--
+Decode the integers of a request, reporting the first below `-1` in component order. An explicit
+zero is a known extent.
+-/
+@[expose] def RequestedShapes.decode (span : Span) (requestedShapes : RequestedShapes) :
+    CheckResult (List (List RequestedDimension)) :=
+  requestedShapes.mapM fun requestedShape =>
+    requestedShape.mapM fun
+      | .ofNat extent => .ok (.known extent)
+      | .negSucc 0 => .ok .inferred
+      | .negSucc (lower + 1) =>
+          .error
+            { code := .invalidPackedShape
+              message :=
+                s!"unpack dimensions must be nonnegative or -1, not {Int.negSucc (lower + 1)}"
+              span }
+
+/-- Group decoded star shapes into a request, rejecting a second inferred dimension. -/
+@[expose] def UnpackRequest.ofDecoded (span : Span) :
+    List (List RequestedDimension) → CheckResult UnpackRequest
+  | [] => .ok (.known [])
+  | shape :: shapes => do
+      match RequestedDimension.split shape, ← ofDecoded span shapes with
+      | some (.inl shape), .known rest => .ok (.known (shape :: rest))
+      | some (.inl shape), .inferred before left right after =>
+          .ok (.inferred (shape :: before) left right after)
+      | some (.inr (left, right)), .known after => .ok (.inferred [] left right after)
+      | _, _ =>
+          .error
+            { code := .multipleInferredDimensions
+              message := "unpack metadata may contain at most one inferred -1 dimension"
+              span }
 
 /--
 Resolve requested unpack metadata against one concrete packed-axis length.
 
-The result contains only natural-number shapes. Success guarantees
-computationally that their products sum to the packed-axis length. The
-subsequent checked plan turns that equality into the segment partition used
-by semantics.
+The result contains only natural-number shapes, whose sizes sum to the packed-axis length. The
+checked plan turns that equality into the segment partition used by semantics.
 -/
 @[expose] def RequestedShapes.resolve (span : Span) (packedAxisLength : Nat)
-    (requestedShapes : RequestedShapes) : Result (List Shape) := do
-  match firstInvalid? requestedShapes with
-  | some invalid =>
-      .error
-        { code := .invalidPackedShape
-          message :=
-            s!"unpack dimensions must be nonnegative or -1, not {invalid}"
-          span }
-  | none =>
-      let inferredCount := RequestedShapes.inferredCount requestedShapes
-      if inferredCount > 1 then
+    (requestedShapes : RequestedShapes) :
+    CheckResult {shapes : List Shape // (shapes.map Shape.size).sum = packedAxisLength} := do
+  match ← UnpackRequest.ofDecoded span (← decode span requestedShapes) with
+  | .known shapes =>
+      if hPartition : (shapes.map Shape.size).sum = packedAxisLength then
+        .ok ⟨shapes, hPartition⟩
+      else
         .error
-          { code := .multipleInferredDimensions
-            message := "unpack metadata may contain at most one inferred -1 dimension"
+          { code := .packedAxisMismatch
+            message :=
+              s!"requested segment lengths sum to " ++
+                s!"{(shapes.map Shape.size).sum}, but the packed axis has " ++
+                s!"length {packedAxisLength}"
             span }
-      else if inferredCount = 0 then
-        let resolved :=
-          resolveWith 0 requestedShapes
-        if (resolved.map Shape.size).sum = packedAxisLength then
-          .ok resolved
+  | .inferred before left right after =>
+      -- The other shapes take `knownTotal`, and the inferred dimension is what remains divided
+      -- by the product of the known dimensions of its shape.
+      let knownTotal := (before.map Shape.size).sum + (after.map Shape.size).sum
+      if hKnown : knownTotal ≤ packedAxisLength then
+        let residual := packedAxisLength - knownTotal
+        let knownFactor := left.size * right.size
+        if knownFactor = 0 then
+          .error
+            { code := .cannotInferPackedDimension
+              message :=
+                if residual = 0 then
+                  "an inferred unpack dimension is underdetermined by a zero product"
+                else
+                  "a nonzero packed segment cannot have a zero known product"
+              span }
+        else if hDivisible : residual % knownFactor = 0 then
+          .ok ⟨before ++ (left ++ residual / knownFactor :: right) :: after, by
+            have hResidual : residual / knownFactor * (left.size * right.size) = residual :=
+              Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hDivisible)
+            simp only [List.map_append, List.map_cons, List.sum_append, List.sum_cons,
+              Shape.size_append, Shape.size_cons]
+            rw [Nat.mul_left_comm, hResidual]
+            simp only [residual, knownTotal] at hKnown ⊢
+            omega⟩
         else
           .error
-            { code := .packedAxisMismatch
+            { code := .cannotInferPackedDimension
               message :=
-                s!"requested segment lengths sum to " ++
-                  s!"{(resolved.map Shape.size).sum}, but the packed axis has " ++
-                  s!"length {packedAxisLength}"
+                s!"remaining packed length {residual} is not divisible by " ++
+                  s!"the known factor {knownFactor}"
               span }
       else
-        -- One `-1`: the other shapes take `knownTotal`, and the `-1` is what remains divided by
-        -- the product of the known dimensions of its shape.
-        let knownTotal :=
-          (requestedShapes.map fun requestedShape =>
-            if requestedShape.contains (-1) then
-              0
-            else
-              shapeProduct requestedShape).sum
-        if knownTotal ≤ packedAxisLength then
-          let residual := packedAxisLength - knownTotal
-          let some inferredShape :=
-              requestedShapes.find? fun requestedShape =>
-                requestedShape.contains (-1)
-            | .error
-                { code := .invariantFailed
-                  message := "unpack inference count has no inferred shape"
-                  span }
-          let knownFactor :=
-            RequestedShapes.knownFactor inferredShape
-          if knownFactor = 0 then
-            .error
-              { code := .cannotInferPackedDimension
-                message :=
-                  if residual = 0 then
-                    "an inferred unpack dimension is underdetermined by a zero product"
-                  else
-                    "a nonzero packed segment cannot have a zero known product"
-                span }
-          else if residual % knownFactor = 0 then
-            let inferred := residual / knownFactor
-            let resolved :=
-              resolveWith
-                inferred requestedShapes
-            if (resolved.map Shape.size).sum = packedAxisLength then
-              .ok resolved
-            else
-              .error
-                { code := .invariantFailed
-                  message := "resolved unpack segments do not partition the packed axis"
-                  span }
-          else
-            .error
-              { code := .cannotInferPackedDimension
-                message :=
-                  s!"remaining packed length {residual} is not divisible by " ++
-                    s!"the known factor {knownFactor}"
-                span }
-        else
-          .error
-            { code := .packedAxisMismatch
-              message :=
-                s!"known unpack segments require length {knownTotal}, " ++
-                  s!"larger than packed-axis length {packedAxisLength}"
-              span }
+        .error
+          { code := .packedAxisMismatch
+            message :=
+              s!"known unpack segments require length {knownTotal}, " ++
+                s!"larger than packed-axis length {packedAxisLength}"
+            span }
+
+/-- A star shape between fixed regions of the pattern's ranks is the star shape of the result. -/
+theorem PackPattern.starShape_append (pattern : PackPattern) {leadingShape trailingShape : Shape}
+    (hLeading : leadingShape.length = pattern.before.length)
+    (hTrailing : trailingShape.length = pattern.after.length) (starShape : Shape) :
+    pattern.starShape (leadingShape ++ starShape ++ trailingShape) = starShape := by
+  unfold PackPattern.starShape explicitRank
+  rw [List.append_assoc, List.drop_append_of_le_length (by omega), ← hLeading, List.drop_length,
+    List.nil_append, List.length_append, List.length_append, hLeading, hTrailing,
+    show pattern.before.length + (starShape.length + pattern.after.length) -
+        (pattern.before.length + pattern.after.length) = starShape.length by omega,
+    List.take_left]
 
 /--
 Check strict unpack metadata against a concrete packed tensor shape.
 
 Every segment bound and reshape size is validated before tensor execution. The
-reference implementation leaves these failures to the tensor backend.
+reference implementation leaves these failures to the tensor backend. The components are the
+resolved star shapes between the packed tensor's fixed dimensions, whose sizes partition its
+packed axis (`packedShape_of_checkUnpack`).
 -/
 @[expose] def PackPattern.checkUnpack (pattern : PackPattern) (packedShape : Shape)
-    (requestedShapes : RequestedShapes) : Result Pack := do
+    (requestedShapes : RequestedShapes) : CheckResult Pack := do
   let expectedRank := pattern.before.length + 1 + pattern.after.length
   if hRank : packedShape.length = expectedRank then
     let packedAxis : Fin packedShape.length :=
       ⟨pattern.before.length, by omega⟩
     let packedAxisLength := packedShape.get packedAxis
-    let resolvedStarShapes ←
+    let ⟨resolvedStarShapes, _⟩ ←
       RequestedShapes.resolve pattern.packed packedAxisLength requestedShapes
-    let leadingShape := packedShape.take pattern.before.length
-    let trailingShape := packedShape.drop (pattern.before.length + 1)
-    let inputShapes :=
-      resolvedStarShapes.map fun starShape =>
-        leadingShape ++ starShape ++ trailingShape
-    let checked ←
-      certifyComponents
-        pattern inputShapes leadingShape trailingShape
-    if checked.output = packedShape then
-      .ok checked
-    else
-      .error
-        { code := .invariantFailed
-          message := "resolved unpack metadata reconstructed a different packed shape"
-          span := pattern.span }
+    let leadingShape := pattern.leadingRegion packedShape
+    let trailingShape := pattern.packedTrailingRegion packedShape
+    have hLeading : leadingShape.length = pattern.before.length := by
+      simp only [leadingShape, leadingRegion, List.length_take]; omega
+    have hTrailing : trailingShape.length = pattern.after.length := by
+      simp only [trailingShape, packedTrailingRegion, List.length_drop]; omega
+    pure
+      { pattern
+        inputShapes :=
+          resolvedStarShapes.map fun starShape => leadingShape ++ starShape ++ trailingShape
+        leadingShape
+        trailingShape
+        leadingShape_length := hLeading
+        trailingShape_length := hTrailing
+        inputShapes_get := fun component => by
+          simp only [List.get_eq_getElem, List.getElem_map,
+            starShape_append pattern hLeading hTrailing] }
   else
     .error
       { code := .unpackRankMismatch
@@ -511,5 +562,30 @@ reference implementation leaves these failures to the tensor backend.
           s!"unpack input has rank {packedShape.length}, " ++
             s!"but the pattern requires rank {expectedRank}"
         span := pattern.span }
+
+/-- An unpack plan packs back to the shape it was checked against. -/
+theorem PackPattern.packedShape_of_checkUnpack {pattern : PackPattern} {packedShape : Shape}
+    {requestedShapes : RequestedShapes} {checked : Pack}
+    (hChecked : pattern.checkUnpack packedShape requestedShapes = .ok checked) :
+    checked.packedShape = packedShape := by
+  unfold checkUnpack at hChecked
+  dsimp only at hChecked
+  split at hChecked
+  · rename_i hRank
+    generalize RequestedShapes.resolve _ _ requestedShapes = resolved at hChecked
+    rcases resolved with _ | ⟨shapes, hPartition⟩
+    · cases hChecked
+    · cases hChecked
+      have hLeading : (pattern.leadingRegion packedShape).length = pattern.before.length := by
+        simp only [leadingRegion, List.length_take]; omega
+      have hTrailing :
+          (pattern.packedTrailingRegion packedShape).length = pattern.after.length := by
+        simp only [packedTrailingRegion, List.length_drop]; omega
+      simp only [Pack.packedShape, Pack.packedAxisLength, Pack.segmentLengths, Pack.starShapes,
+        List.map_map, Function.comp_def, starShape_append pattern hLeading hTrailing, List.map_id',
+        hPartition, List.get_eq_getElem]
+      unfold leadingRegion packedTrailingRegion
+      rw [← List.drop_eq_getElem_cons, List.take_append_drop]
+  · cases hChecked
 
 end TorchLean.Einops

@@ -59,7 +59,7 @@ Inputs:
 - `eps`: noise tensor (meant as a draw from `N(0,I)`).
 
 The output is the noisy sample $x_t$, which is `qSampleAt` at the schedule's $\bar\alpha_t$. The
-function is **pure** and total, and the runtime samples `eps`. Its probabilistic reading is the
+function is pure and total, and the runtime samples `eps`. Its probabilistic reading is the
 Gaussian law `forwardNoising` of `TorchLean.NN.Models.Diffusion.ForwardProcess.Gaussian`, which
 no theorem relates to `qSample`.
 -/

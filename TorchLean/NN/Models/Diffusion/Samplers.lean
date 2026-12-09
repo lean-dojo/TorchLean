@@ -15,16 +15,15 @@ public import TorchLean.NN.Models.Diffusion.ReverseDDPM
 # Diffusion sampler theorems
 
 The theorems here sit between TorchLean's executable diffusion specs and its stability and
-verification APIs. They cover the schedule's boundary value, the zero-step behavior of the DDPM,
-DDIM and probability-flow samplers, the L2 stability of one explicit Euler probability-flow step,
-and Lipschitz and contraction bounds carried through the `Dynamics.System` adapters.
+verification APIs. They cover the zero-step behavior of the DDPM, DDIM and probability-flow
+samplers, the L2 stability of one explicit Euler probability-flow step, and Lipschitz and
+contraction bounds carried through the `Dynamics.System` adapters.
 
 We separate sampler mechanics from measure-level claims. ELBO optimality, reverse-SDE/PF-ODE
 marginal equivalence, and consistency distillation need more probability and regularity
 assumptions. The theorems here prove the sampler-side facts that downstream proofs and verifiers
 can reuse:
 
-- schedule boundary values,
 - zero-step sampler behavior, and
 - L2 stability of explicit Euler probability-flow updates.
 
@@ -52,20 +51,16 @@ References:
 
 namespace TorchLean.Diffusion
 
-open _root_.TorchLean.Tensor
+open TorchLean.Tensor
 
 variable {α : Type} [Storage α] [Context α]
 variable {T : Nat} {s : Shape}
 
-/-- The VP schedule convention is $\bar{\alpha}_0 = 1$. -/
-@[simp] theorem VPSchedule.alphaBar_zero (sched : VPSchedule α T) : sched.alphaBar 0 = 1 := by
-  rfl
-
 /-- With no reverse steps, DDPM returns its initial terminal-noise state. -/
-@[simp] theorem ddpmSample_zero_steps (sched : VPSchedule α 0) (model : EpsModel α s)
+@[simp] theorem DDPM.sample_zero_steps (sched : VPSchedule α 0) (model : EpsModel α s)
     (x_T : Tensor α s) (noise : Fin 0 → Tensor α s) :
-    ddpmSample (α := α) (T := 0) (s := s) sched model x_T noise = x_T := by
-  simp [ddpmSample]
+    DDPM.sample (α := α) (T := 0) (s := s) sched model x_T noise = x_T := by
+  simp [DDPM.sample]
 
 /-- With an empty coefficient table, `ImageDDIM.sample` returns `pure initial` from every
 start. -/
@@ -79,9 +74,9 @@ start. -/
   | some index => exact index.elim0
 
 /-- With zero Euler steps, the probability-flow sampler returns the initial state. -/
-@[simp] theorem pfODESampleEuler_zero_steps (sch : VPLinearSchedule α) (model : EpsModel α s)
+@[simp] theorem PFODE.sampleEuler_zero_steps (sch : VPLinearSchedule α) (model : EpsModel α s)
     (x1 : Tensor α s) :
-    pfODESampleEuler (α := α) (s := s) sch model 0 x1 = x1 := by
+    PFODE.sampleEuler (α := α) (s := s) sch model 0 x1 = x1 := by
   rfl
 
 /-! ## Quantitative Euler stability for probability-flow samplers -/
@@ -99,7 +94,7 @@ private because callers want the norm and Lipschitz bounds.
 private theorem sub_add_scaled_eq {s : Shape} (x y fx fy : Tensor ℝ s) (dt : ℝ) :
     (x + Tensor.scale fx dt) - (y + Tensor.scale fy dt) =
       (x - y) + Tensor.scale (fx - fy) dt := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
   simp [sub_def, add_def, Tensor.scale]
   ring_nf
@@ -116,8 +111,9 @@ $$
 $$
 
 The proof is the Euler-difference identity above followed by the triangle inequality `norm_add_le`
-and `norm_smul` for the Euclidean norm `‖·‖` on real tensors. It is the bridge from the executable
-PF-ODE sampler to quantitative stability/verification arguments.
+and `norm_smul` for the Euclidean norm `‖·‖` on real tensors. It connects the PF-ODE sampler's
+`eulerStep`, evaluated over `ℝ`, to quantitative stability and verification arguments; the rounding
+of an executed step is not covered.
 
 Reference: this is the elementary one-step stability estimate underlying explicit Euler analyses, as
 in Hairer, Nørsett, and Wanner, *Solving Ordinary Differential Equations I*.
@@ -146,8 +142,8 @@ theorem eulerStep_l2_distance_le
 If the ODE right-hand side is $L$-Lipschitz in L2 at a fixed time, then one Euler step is
 $(1+|\Delta t|L)$-Lipschitz in L2.
 
-A Lipschitz bound for the neural vector field, proved or imported, thus becomes a certified bound
-on the update the sampler runs.
+A Lipschitz bound for the neural vector field over `ℝ`, proved or imported, thus becomes a bound on
+the sampler's Euler update over `ℝ`; a floating-point run needs a separate rounding bound.
 -/
 theorem eulerStep_l2_lipschitz
     (f : Tensor ℝ s → ℝ → Tensor ℝ s) (t dt L : ℝ)
@@ -187,24 +183,24 @@ theorem eulerStep_l2_lipschitz
           ring
 
 /--
-If the PF-ODE vector field `pfODERhs sch model` is $L$-Lipschitz in L2 at time $t$, then the step
-of `pfODEEulerSystem sch model t dt` is $(1+|\Delta t|L)$-Lipschitz in L2.
+If the PF-ODE vector field `PFODE.rhs sch model` is $L$-Lipschitz in L2 at time $t$, then the step
+of `eulerSystem sch model t dt` is $(1+|\Delta t|L)$-Lipschitz in L2.
 
 A downstream PF-ODE certificate should target this theorem first.
 -/
-theorem pfODEEulerSystem_l2_lipschitz
+theorem PFODE.eulerSystem_l2_lipschitz
     (sch : VPLinearSchedule ℝ) (model : EpsModel ℝ s) (t dt L : ℝ)
     (h : Robustness.IsLipschitzContinuous (α := ℝ)
-      (fun x : Tensor ℝ s => pfODERhs (α := ℝ) (s := s) sch model x t)
+      (fun x : Tensor ℝ s => PFODE.rhs (α := ℝ) (s := s) sch model x t)
       (‖·‖)
       (‖·‖) L) :
     Robustness.IsLipschitzContinuous (α := ℝ)
-      (pfODEEulerSystem (s := s) sch model t dt).step
+      (PFODE.eulerSystem (s := s) sch model t dt).step
       (‖·‖)
       (‖·‖) (1 + |dt| * L) := by
-  simpa [pfODEEulerSystem] using
+  simpa [PFODE.eulerSystem] using
     (eulerStep_l2_lipschitz
-      (s := s) (f := pfODERhs (α := ℝ) (s := s) sch model) (t := t) (dt := dt) (L := L) h)
+      (s := s) (f := PFODE.rhs (α := ℝ) (s := s) sch model) (t := t) (dt := dt) (L := L) h)
 
 /-! ## Lipschitz and contraction transport through sampler adapters -/
 
@@ -230,7 +226,7 @@ step of `ImageDDIM.stepSystem` at `index`. -/
 theorem ImageDDIM.stepSystem_lipschitz_of_step_lipschitz (denominatorFloor : ℝ)
     (coefficients : Tensor ℝ [T]) (predict : Fin T → Tensor ℝ s → Tensor ℝ s)
     (index : Fin T) (postprocess : Tensor ℝ s → Tensor ℝ s)
-    (norm : ∀ {s : Shape}, Tensor ℝ s → ℝ) (L : ℝ)
+    (norm : Tensor ℝ s → ℝ) (L : ℝ)
     (h : Robustness.IsLipschitzContinuous
       (fun x : Tensor ℝ s =>
         ImageDDIM.step (m := Id) denominatorFloor coefficients predict index x postprocess)
@@ -242,29 +238,29 @@ theorem ImageDDIM.stepSystem_lipschitz_of_step_lipschitz (denominatorFloor : ℝ
 
 /--
 If the probability-flow Euler update is `L`-Lipschitz for `norm`, so is the step of its
-`Dynamics.System` adapter `pfODEEulerSystem sch model t dt`.
+`Dynamics.System` adapter `eulerSystem sch model t dt`.
 
 For quantitative PF-ODE certification, this is the bridge from an ODE-step bound (for example via
 IBP/CROWN on the vector field) to the iterates `step^[n]` of the `Dynamics` system.
 -/
-theorem pfODEEulerSystem_lipschitz
+theorem PFODE.eulerSystem_lipschitz
     (sch : VPLinearSchedule ℝ) (model : EpsModel ℝ s) (t dt : ℝ)
-    (norm : ∀ {s : Shape}, Tensor ℝ s → ℝ) (L : ℝ)
+    (norm : Tensor ℝ s → ℝ) (L : ℝ)
     (h : Robustness.IsLipschitzContinuous
       (fun x : Tensor ℝ s =>
         eulerStep (α := ℝ) (s := s)
-          (pfODERhs (α := ℝ) (s := s) sch model) x t dt)
+          (PFODE.rhs (α := ℝ) (s := s) sch model) x t dt)
       norm norm L) :
     Robustness.IsLipschitzContinuous
-      (pfODEEulerSystem (s := s) sch model t dt).step norm norm L := by
-  simpa [pfODEEulerSystem]
+      (PFODE.eulerSystem (s := s) sch model t dt).step norm norm L := by
+  simpa [PFODE.eulerSystem]
 
 /-- If the image DDIM update at `index` contracts by `factor` under `norm`, then
 `ImageDDIM.stepSystem` at `index` is contractive with that factor. -/
 theorem ImageDDIM.stepSystem_contracts_of_step_contracts (denominatorFloor : ℝ)
     (coefficients : Tensor ℝ [T]) (predict : Fin T → Tensor ℝ s → Tensor ℝ s)
     (index : Fin T) (postprocess : Tensor ℝ s → Tensor ℝ s)
-    (norm : ∀ {s : Shape}, Tensor ℝ s → ℝ) (factor : ℝ)
+    (norm : Tensor ℝ s → ℝ) (factor : ℝ)
     (h : Robustness.IsContractive (α := ℝ)
       (fun x : Tensor ℝ s =>
         ImageDDIM.step (m := Id) denominatorFloor coefficients predict index x postprocess)
@@ -276,21 +272,21 @@ theorem ImageDDIM.stepSystem_contracts_of_step_contracts (denominatorFloor : ℝ
 
 /--
 If the PF-ODE Euler update contracts by `factor` for `norm`, so does the step of its
-`Dynamics.System` adapter `pfODEEulerSystem sch model t dt`.
+`Dynamics.System` adapter `eulerSystem sch model t dt`.
 
 To bound iterated sampler trajectories, prove that the Euler map contracts under the chosen norm
 and continue with the dynamics API.
 -/
-theorem pfODEEulerSystem_contracts
+theorem PFODE.eulerSystem_contracts
     (sch : VPLinearSchedule ℝ) (model : EpsModel ℝ s) (t dt : ℝ)
-    (norm : ∀ {s : Shape}, Tensor ℝ s → ℝ) (factor : ℝ)
+    (norm : Tensor ℝ s → ℝ) (factor : ℝ)
     (h : Robustness.IsContractive (α := ℝ)
       (fun x : Tensor ℝ s =>
         eulerStep (α := ℝ) (s := s)
-          (pfODERhs (α := ℝ) (s := s) sch model) x t dt)
+          (PFODE.rhs (α := ℝ) (s := s) sch model) x t dt)
       norm factor) :
-    Robustness.IsContractive (α := ℝ) (pfODEEulerSystem (s := s) sch model t dt).step
+    Robustness.IsContractive (α := ℝ) (PFODE.eulerSystem (s := s) sch model t dt).step
       norm factor := by
-  simpa [pfODEEulerSystem]
+  simpa [PFODE.eulerSystem]
 
 end TorchLean.Diffusion

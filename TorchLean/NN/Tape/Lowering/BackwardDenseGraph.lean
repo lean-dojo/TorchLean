@@ -44,7 +44,7 @@ neither `Float` rounding nor the CUDA path.
 namespace TorchLean
 
 open TorchLean.Tensor
-open Rep (dot)
+open Tensor (dotProduct)
 
 section
 
@@ -57,7 +57,7 @@ variable {α : Type} [Storage α]
 /-- A tensor whose pairing with every tensor vanishes is the zero tensor. -/
 theorem Tensor.eq_full_zero_of_forall_dot_eq_zero [CommSemiring α] :
     ∀ {s : Shape} (v : Tensor α s),
-      (∀ a : Tensor α s, Rep.dot a v = 0) → v = Tensor.full s 0
+      (∀ a : Tensor α s, Tensor.dotProduct a v = 0) → v = Tensor.full s 0
   | .scalar, v, h => by
       apply Tensor.ext_scalar
       have h1 := h (Tensor.scalar 1)
@@ -68,12 +68,12 @@ theorem Tensor.eq_full_zero_of_forall_dot_eq_zero [CommSemiring α] :
         intro i
         apply eq_full_zero_of_forall_dot_eq_zero
         intro b
-        have hb := h (Tensor.dim fun j => if j = i then b else Tensor.full inner 0)
+        have hb := h (Tensor.stackLeading fun j => if j = i then b else Tensor.full inner 0)
         rw [dot_eq_sum_unstack] at hb
-        simp only [Tensor.unstack_dim] at hb
+        simp only [Tensor.unstack_stackLeading] at hb
         have hterm : ∀ j : Fin n,
-            Rep.dot (if j = i then b else Tensor.full inner 0) (v.unstack j) =
-              if j = i then Rep.dot b (v.unstack i) else 0 := by
+            Tensor.dotProduct (if j = i then b else Tensor.full inner 0) (v.unstack j) =
+              if j = i then Tensor.dotProduct b (v.unstack i) else 0 := by
           intro j
           by_cases hj : j = i
           · subst hj
@@ -83,14 +83,14 @@ theorem Tensor.eq_full_zero_of_forall_dot_eq_zero [CommSemiring α] :
         simpa using hb
       have hfill :
           Tensor.full (.dim n inner) (0 : α) =
-            Tensor.dim fun _ => Tensor.full inner (0 : α) := by
-        rw [← Tensor.dim_unstack (Tensor.full (.dim n inner) (0 : α))]
+            Tensor.stackLeading fun _ => Tensor.full inner (0 : α) := by
+        rw [← Tensor.stackLeading_unstack (Tensor.full (.dim n inner) (0 : α))]
         congr 1
         funext i
-        apply Tensor.Rep.ext
+        apply Tensor.ext
         intro c
         simp
-      rw [← Tensor.dim_unstack v, hfill]
+      rw [← Tensor.stackLeading_unstack v, hfill]
       congr 1
       funext i
       exact hslice i
@@ -98,25 +98,25 @@ theorem Tensor.eq_full_zero_of_forall_dot_eq_zero [CommSemiring α] :
 /-- `dotList` with the all-zero context on the left is `0`. -/
 theorem TensorPack.dotList_zero_left [CommSemiring α] :
     ∀ {ss : List Shape} (v : TensorPack α ss),
-      TensorPack.dotList (α := α) (TensorPack.zero (α := α) (ss := ss)) v = 0
-  | [], .nil => by simp [TensorPack.dotList, TensorPack.zero]
+      TensorPack.dotList (α := α) (TensorPack.fill (0 : α) (ss := ss)) v = 0
+  | [], .nil => by simp [TensorPack.dotList, TensorPack.fill]
   | _ :: ss, .cons vh vt => by
-      simpa [TensorPack.dotList, TensorPack.zero, Tensor.dot_full_zero_left] using
+      simpa [TensorPack.dotList, TensorPack.fill, Tensor.dot_full_zero_left] using
         dotList_zero_left vt
 
 /-- A context whose pairing with every context vanishes is the zero context. -/
 theorem TensorPack.eq_zero_of_forall_dotList_eq_zero [CommSemiring α] :
     ∀ {ss : List Shape} (v : TensorPack α ss),
       (∀ dx : TensorPack α ss, TensorPack.dotList (α := α) dx v = 0) →
-        v = TensorPack.zero
+        v = TensorPack.fill 0
   | [], .nil, _ => rfl
   | s :: ss, .cons vh vt, h => by
       have hh : vh = Tensor.full s 0 := by
         apply eq_full_zero_of_forall_dot_eq_zero
         intro a
         simpa [TensorPack.dotList, dotList_zero_left] using
-          h (.cons a TensorPack.zero)
-      have ht : vt = TensorPack.zero := by
+          h (.cons a (TensorPack.fill 0))
+      have ht : vt = TensorPack.fill 0 := by
         apply eq_zero_of_forall_dotList_eq_zero
         intro dx
         simpa [TensorPack.dotList, Tensor.dot_full_zero_left] using
@@ -130,7 +130,7 @@ alone gives it: `dotList dx (vjp x d 0) = dot (jvp x dx d) 0 = 0` for every `dx`
 -/
 theorem Tape.LawfulNode.vjp_full_zero [CommSemiring α] {Δ : Type} {Γ : List Shape} {τ : Shape}
     (node : Tape.LawfulNode (α := α) Δ Γ τ) (x : TensorPack α Γ) (d : Δ) :
-    node.vjp x d (Tensor.full τ 0) = TensorPack.zero := by
+    node.vjp x d (Tensor.full τ 0) = TensorPack.fill 0 := by
   apply TensorPack.eq_zero_of_forall_dotList_eq_zero
   intro dx
   rw [← node.jvp_vjp_adjoint x dx d (Tensor.full τ 0)]
@@ -142,31 +142,28 @@ theorem Tape.LawfulNode.vjp_full_zero [CommSemiring α] {Δ : Type} {Γ : List S
 theorem TensorPack.getElem?_erase_zero [Zero α] :
     ∀ {ss : List Shape} (j : Nat),
       (TensorPack.erase (α := α) (ss := ss)
-        (TensorPack.zero (α := α) (ss := ss)))[j]? =
+        (TensorPack.fill (0 : α) (ss := ss)))[j]? =
         (ss[j]?).map fun s => SomeTensor.ofTensor (Tensor.full s (0 : α))
   | [], j => by
-      simp [TensorPack.erase, TensorPack.zero]
+      simp [TensorPack.erase, TensorPack.fill]
   | _ :: _, 0 => by
-      simp [TensorPack.erase, TensorPack.zero,
-        -SomeTensor.ofTensor]
+      simp [TensorPack.erase, TensorPack.fill, -SomeTensor.ofTensor]
   | _ :: ss, j + 1 => by
-      simpa [TensorPack.erase, TensorPack.zero,
-        Array.getElem?_append, -SomeTensor.ofTensor] using
+      simpa [TensorPack.erase, TensorPack.fill, Array.getElem?_append, -SomeTensor.ofTensor] using
         getElem?_erase_zero (ss := ss) j
 
 /-- Every indexed contribution of the zero context is a zero tensor at a valid position. -/
 theorem TensorPack.mem_eraseIndexed_zero [Zero α] :
     ∀ {ss : List Shape} (start : Nat) {pid : Nat} {pg : SomeTensor α},
       (pid, pg) ∈ TensorPack.eraseIndexed (α := α) (ss := ss)
-        (TensorPack.zero (α := α) (ss := ss)) start →
+        (TensorPack.fill (0 : α) (ss := ss)) start →
       ∃ (i : Nat) (hi : i < ss.length),
         pid = start + i ∧ pg = SomeTensor.ofTensor (Tensor.full (ss[i]'hi) (0 : α))
   | [], start, pid, pg, hmem => by
-      simp [TensorPack.eraseIndexed,
-        TensorPack.zero] at hmem
+      simp [TensorPack.eraseIndexed_nil, TensorPack.fill] at hmem
   | s :: ss, start, pid, pg, hmem => by
-      simp only [TensorPack.eraseIndexed,
-        TensorPack.zero, TensorPack.fill, Pack.fill,
+      simp only [TensorPack.eraseIndexed_cons,
+        TensorPack.fill, Pack.fill,
         Array.mem_append, Array.mem_singleton, Prod.mk.injEq] at hmem
       rcases hmem with ⟨hpid, hpg⟩ | hmem
       · exact ⟨0, by simp, by simp [hpid], hpg⟩
@@ -178,7 +175,7 @@ theorem TensorPack.mem_eraseIndexed_zero [Zero α] :
 theorem TensorPack.shape_getElem?_erase :
     ∀ {ss : List Shape} (xs : TensorPack α ss) (j : Nat),
       ((TensorPack.erase (α := α) (ss := ss) xs)[j]?).map
-          SomeTensor.shape = ss[j]?
+          SomeTensorOf.shape = ss[j]?
   | [], .nil, j => by simp [TensorPack.erase]
   | _ :: _, .cons _ _, 0 => by simp [TensorPack.erase]
   | _ :: ss, .cons _ xs, j + 1 => by
@@ -190,7 +187,7 @@ theorem TensorPack.getElem?_erase_single [Zero α] :
     ∀ {Γ : List Shape} {s : Shape} (idx : Idx Γ s) (v : Tensor α s) (j : Nat),
       (TensorPack.erase (α := α) (ss := Γ)
         (TensorPack.single idx v))[j]? =
-        if j = idx.i.1 then some (SomeTensor.ofTensor v)
+        if j = idx.pos.1 then some (SomeTensor.ofTensor v)
         else (Γ[j]?).map fun sh => SomeTensor.ofTensor (Tensor.full sh (0 : α))
   | [], _, ⟨i, _⟩, _, _ => (Nat.not_lt_zero _ i.2).elim
   | _ :: _, _, ⟨⟨0, _⟩, _⟩, v, 0 => by
@@ -216,7 +213,7 @@ theorem Tape.Graph.toTape_getElem?_value_shape {Δ : Type} {Γ ss : List Shape}
     (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d0 : Δ) (j : Nat) :
     ((GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d0).1.nodes[j]?).map
         (fun node => node.value.shape) = (Γ ++ ss)[j]? := by
-  have hmap := congrArg (fun arr : Array (SomeTensor α) => (arr[j]?).map SomeTensor.shape)
+  have hmap := congrArg (fun arr : Array (SomeTensor α) => (arr[j]?).map SomeTensorOf.shape)
     (GraphData.toTape_values_eq (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d0)
   simpa [Array.getElem?_map, Option.map_map, Function.comp_def,
     TensorPack.shape_getElem?_erase] using hmap
@@ -243,7 +240,7 @@ theorem Tape.Graph.zeroPreserving_toTape [CommSemiring α] {Δ : Type} {Γ ss : 
     | some v =>
       rw [hx, Option.map_some, Option.some.injEq] at hn'
       subst hn'
-      exact ⟨#[], rfl, fun pid pg hmem => by simp at hmem⟩
+      exact ⟨#[], Node.contributions_leaf .., fun pid pg hmem => by simp at hmem⟩
   | snoc g node ih =>
     rename_i ssPrev τ
     obtain ⟨hg, hnode⟩ := hg
@@ -273,7 +270,10 @@ theorem Tape.Graph.zeroPreserving_toTape [CommSemiring α] {Δ : Type} {Γ ss : 
       subst hnEq
       have hτ : (zeroCotangent runtimeNode).shape = τ := by
         simp [runtimeNode, zeroCotangent, NodeData.toNode]
-      refine ⟨_, NodeData.toNode_backward_of_shape _ _ _ _ _ hτ, fun pid pg hmem => ?_⟩
+      have hback := (NodeData.toNode_contributions (some "typed-graph") node ctxPrev d0
+        (zeroCotangent runtimeNode)).trans (NodeData.toNode_backward_of_shape _ _ _ _ _ hτ)
+      rw [← hsizePrev] at hback
+      refine ⟨_, hback, fun pid pg hmem => ?_⟩
       have hcast : (zeroCotangent runtimeNode).cast hτ = Tensor.full τ (0 : α) := rfl
       rw [hcast, LawfulNode.vjp_full_zero ⟨node, hnode⟩ ctxPrev d0] at hmem
       obtain ⟨i, hi, hpid, hpg⟩ := TensorPack.mem_eraseIndexed_zero (ss := Γ ++ ssPrev) 0 hmem
@@ -312,7 +312,7 @@ theorem Tape.Graph.zeroPreserving_toTape [CommSemiring α] {Δ : Type} {Γ ss : 
 theorem Tape.Graph.oneHotGrads_toTape_eq_single [Zero α] {Δ : Type} {Γ ss : List Shape}
     (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d0 : Δ) {τ : Shape}
     (output : Idx (Γ ++ ss) τ) (seed : Tensor α τ) :
-    oneHotGrads (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d0).1 output.i.1
+    oneHotGrads (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d0).1 output.pos.1
         (SomeTensor.ofTensor seed) =
       TensorPack.erase (α := α) (ss := Γ ++ ss)
         (TensorPack.single output seed) := by
@@ -320,21 +320,25 @@ theorem Tape.Graph.oneHotGrads_toTape_eq_single [Zero α] {Δ : Type} {Γ ss : L
   intro j
   rw [getElem?_oneHotGrads, TensorPack.getElem?_erase_single]
   have hshape := toTape_getElem?_value_shape (α := α) g x d0 j
-  have hlt : output.i.1 < (Γ ++ ss).length := output.i.2
+  have hlt : output.pos.1 < (Γ ++ ss).length := output.pos.2
   simp only [Tape.getNode?]
   cases hnode : (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d0).1.nodes[j]? with
   | none =>
     rw [hnode, Option.map_none] at hshape
-    have hj : j ≠ output.i.1 := by
+    have hj : j ≠ output.pos.1 := by
       intro hj
       rw [hj, List.getElem?_eq_getElem hlt] at hshape
       simp at hshape
     simp [hj, ← hshape]
   | some node =>
     rw [hnode, Option.map_some] at hshape
-    by_cases hj : j = output.i.1
-    · simp [hj]
-    · simp only [Option.map_some, ite_eq_right hj, ← hshape, zeroCotangent]
+    have hreq : node.requiresGrad = true := by
+      obtain ⟨hjlt, hget⟩ := Array.getElem?_eq_some_iff.1 hnode
+      rw [← hget]
+      exact GraphData.requiresGrad_toTape g x d0 j hjlt
+    by_cases hj : j = output.pos.1
+    · simp [hj, hreq]
+    · simp only [Option.map_some, hj, false_and, ↓reduceIte, ← hshape, zeroCotangent]
 
 /-! ### Corollaries for `Tape.backwardDenseAll` on lowered tapes -/
 
@@ -352,20 +356,20 @@ theorem Tape.Graph.backwardDenseAll_toTape [CommSemiring α] {Δ : Type}
     {τ : Shape} (output : Idx (Γ ++ ss) τ) (seed : Tensor α τ) :
     Tape.backwardDenseAll
         (t := (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g.toData x d0).1)
-        output.i.1 (SomeTensor.ofTensor seed) =
+        output.pos.1 (SomeTensor.ofTensor seed) =
       .ok (TensorPack.erase (α := α) (ss := Γ ++ ss)
         (g.toData.backpropAllCtx x d0 (TensorPack.single output seed))) := by
-  have hlt : output.i.1 <
+  have hlt : output.pos.1 <
       (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g.toData x d0).1.nodes.size := by
     rw [GraphData.toTape_nodes_size]
-    simpa [List.length_append] using output.i.2
+    simpa [List.length_append] using output.pos.2
   obtain ⟨outNode, hout⟩ := getNode?_of_lt_size hlt
   have hseed : (SomeTensor.ofTensor seed).shape = outNode.value.shape := by
-    have hshape := toTape_getElem?_value_shape (α := α) g.toData x d0 output.i.1
+    have hshape := toTape_getElem?_value_shape (α := α) g.toData x d0 output.pos.1
     have hout' : (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g.toData x
-        d0).1.nodes[output.i.1]? = some outNode := hout
-    rw [hout', Option.map_some, List.getElem?_eq_getElem output.i.2, Option.some.injEq] at hshape
-    have hτ := output.h
+        d0).1.nodes[output.pos.1]? = some outNode := hout
+    rw [hout', Option.map_some, List.getElem?_eq_getElem output.pos.2, Option.some.injEq] at hshape
+    have hτ := output.get_eq
     rw [List.get_eq_getElem] at hτ
     rw [SomeTensor.shape_ofTensor, hshape]
     exact hτ.symm
@@ -385,10 +389,10 @@ at `x` and the values it reaches. The proof composes `backwardDenseAll_toTape` w
 theorem Tape.Graph.backwardDenseAll_eq_fderiv {Δ : Type} {Γ ss : List Shape}
     (g : Graph (α := ℝ) (Δ := Δ) (Γ := Γ) ss) (x : TensorPack ℝ Γ) (d0 : Δ)
     {τ : Shape} (output : Idx (Γ ++ ss) τ) (seed : Tensor ℝ τ)
-    (hg : RealGraph.FDerivCorrectAt (Γ := Γ) g.toData d0 (TensorPack.toVec x)) :
+    (hg : GraphData.FDerivCorrectAt (Γ := Γ) g.toData d0 (TensorPack.toVec x)) :
     Tape.backwardDenseAll
         (t := (GraphData.toTape (α := ℝ) (Δ := Δ) (Γ := Γ) (ss := ss) g.toData x d0).1)
-        output.i.1 (SomeTensor.ofTensor seed) =
+        output.pos.1 (SomeTensor.ofTensor seed) =
       .ok (TensorPack.erase (α := ℝ) (ss := Γ ++ ss)
         (g.toData.backpropAllCtx x d0 (TensorPack.single output seed)))
     ∧ TensorPack.toVec (Pack.split (ss₁ := Γ)

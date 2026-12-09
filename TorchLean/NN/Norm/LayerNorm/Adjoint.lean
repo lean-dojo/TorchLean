@@ -20,7 +20,7 @@ adjoint of that derivative.
 The pairing itself is algebraic and holds for every real epsilon.
 
 The proof is entrywise. Both spec functions are rewritten to matrix forms (over the reals the rows
-scaled by `Tensor.normalizationScale` are the centered rows divided by `lnStd`), every entry is
+scaled by `Tensor.normalizationScale` are the centered rows divided by `rowStd`), every entry is
 rewritten as a real expression, and the per-row identity `row_adjoint` finishes with `ring`.
 -/
 
@@ -30,7 +30,7 @@ namespace TorchLean
 namespace LayerNorm
 
 open Tensor Normalization
-open Rep (dot)
+open Tensor (dotProduct)
 
 open scoped BigOperators
 
@@ -42,15 +42,15 @@ variable {m n : Nat}
 
 /-- `1 / std`, as computed by the spec. -/
 def invStd (x : Tensor ℝ [m, n]) (ε : ℝ) : Tensor ℝ [m] :=
-  Tensor.full (.dim m .scalar) 1 / lnStd x ε
+  Tensor.full (.dim m .scalar) 1 / rowStd x ε
 
 /-- `jvp` with its axis, broadcast, and cast evidence spelled out. -/
 def jvpMat (x tangent : Tensor ℝ [m, n]) (gamma dgamma dbeta : Tensor ℝ [n])
     (ε : ℝ) : Tensor ℝ [m, n] :=
   let inv_std_b : Tensor ℝ [m, n] := rowBroadcast (invStd x ε)
-  let norm := lnCentered x * inv_std_b
-  let mean_tangent := Tensor.map (Context.divNat · n) (rowSum tangent)
-  let mean_tangent_norm := Tensor.map (Context.divNat · n) (rowSum (tangent * norm))
+  let norm := rowCentered x * inv_std_b
+  let mean_tangent := Tensor.map (Algebraic.divNat · n) (rowSum tangent)
+  let mean_tangent_norm := Tensor.map (Algebraic.divNat · n) (rowSum (tangent * norm))
   let dnorm :=
     inv_std_b *
       ((tangent - rowBroadcast mean_tangent) -
@@ -68,23 +68,23 @@ def jvpMat (x tangent : Tensor ℝ [m, n]) (gamma dgamma dbeta : Tensor ℝ [n])
 def backwardMat (x : Tensor ℝ [m, n]) (gamma : Tensor ℝ [n]) (grad : Tensor ℝ [m, n])
     (ε : ℝ) :
     Gradients ℝ [m, n] [n] :=
-  let norm := lnCentered x / rowBroadcast (lnStd x ε)
+  let norm := rowCentered x / rowBroadcast (rowStd x ε)
   let biasGradient := colSum grad
   let scaleGradient := colSum (grad * norm)
   let dy_gamma := grad * (Tensor.broadcast gamma _ (canBroadcastTo_col (m := m) (n := n)).dims
       (canBroadcastTo_col (m := m) (n := n)).broadcastDims)
-  let mean_dy_gamma := Tensor.map (Context.divNat · n) (rowSum dy_gamma)
-  let mean_dy_gamma_xhat := Tensor.map (Context.divNat · n) (rowSum (dy_gamma * norm))
+  let mean_dy_gamma := Tensor.map (Algebraic.divNat · n) (rowSum dy_gamma)
+  let mean_dy_gamma_xhat := Tensor.map (Algebraic.divNat · n) (rowSum (dy_gamma * norm))
   let inputGradient :=
     rowBroadcast (invStd x ε) *
       ((dy_gamma - rowBroadcast mean_dy_gamma) -
         (norm * rowBroadcast mean_dy_gamma_xhat))
-  { inputGradient, scaleGradient, biasGradient }
+  { input := inputGradient, scale := scaleGradient, bias := biasGradient }
 
 /-- For `0 < n`, the spec's normalized rows `(Normalization.normalizedRows x ε true).1` are, over
 the reals, the centered rows times `invStd`. -/
 theorem normalizedRows_fst_eq_mul (hn : 0 < n) (x : Tensor ℝ [m, n]) (ε : ℝ) :
-    (Normalization.normalizedRows x ε true).1 = lnCentered x * rowBroadcast (invStd x ε) := by
+    (Normalization.normalizedRows x ε true).1 = rowCentered x * rowBroadcast (invStd x ε) := by
   rw [normalizedRows_fst hn]
   exact Tensor.ext_get2 fun i j => by
     rw [get2_div, get2_mul, get2_rowBroadcast, get2_rowBroadcast, invStd, getScalar_div,
@@ -93,19 +93,19 @@ theorem normalizedRows_fst_eq_mul (hn : 0 < n) (x : Tensor ℝ [m, n]) (ε : ℝ
 
 /-- `jvp` is `jvpMat`: over the reals its normalized rows are the
 centered rows times `invStd`. -/
-theorem jvp_eq_jvpMat (hm : 0 < m) (hn : 0 < n) (x tangent : Tensor ℝ [m, n])
+theorem jvp_eq_jvpMat (hn : 0 < n) (x tangent : Tensor ℝ [m, n])
     (gamma dgamma beta dbeta : Tensor ℝ [n]) (ε : ℝ) :
-    jvp hm hn x tangent gamma dgamma beta dbeta ε =
+    jvp x tangent gamma dgamma beta dbeta ε =
       jvpMat x tangent gamma dgamma dbeta ε := by
   simp only [jvp]
   rw [normalizedRows_fst_eq_mul hn, normalizedRows_snd hn]
   rfl
 
 /-- `backward` is `backwardMat`: over the reals its normalized rows are
-the centered rows divided by `lnStd`. -/
-theorem backward_eq_backwardMat (hm : 0 < m) (hn : 0 < n) (x : Tensor ℝ [m, n])
+the centered rows divided by `rowStd`. -/
+theorem backward_eq_backwardMat (hn : 0 < n) (x : Tensor ℝ [m, n])
     (gamma : Tensor ℝ [n]) (grad : Tensor ℝ [m, n]) (ε : ℝ) :
-    backward hm hn x gamma grad ε =
+    backward x gamma grad ε =
       backwardMat x gamma grad ε := by
   simp only [backward]
   rw [normalizedRows_fst hn, normalizedRows_snd hn]
@@ -177,53 +177,53 @@ theorem get2_jvpMat (x tangent : Tensor ℝ [m, n]) (gamma dgamma dbeta : Tensor
     Tensor.get2 (jvpMat x tangent gamma dgamma dbeta ε) i j =
       (getScalar (invStd x ε) i *
             (Tensor.get2 tangent i j - (∑ k : Fin n, Tensor.get2 tangent i k) / n -
-              (Tensor.get2 (lnCentered x) i j * getScalar (invStd x ε) i) *
+              (Tensor.get2 (rowCentered x) i j * getScalar (invStd x ε) i) *
                 ((∑ k : Fin n,
                   Tensor.get2 tangent i k *
-                    (Tensor.get2 (lnCentered x) i k * getScalar (invStd x ε) i)) / n)) *
+                    (Tensor.get2 (rowCentered x) i k * getScalar (invStd x ε) i)) / n)) *
             getScalar gamma j +
-          Tensor.get2 (lnCentered x) i j * getScalar (invStd x ε) i * getScalar dgamma j) +
+          Tensor.get2 (rowCentered x) i j * getScalar (invStd x ε) i * getScalar dgamma j) +
         getScalar dbeta j := by
   simp only [jvpMat, get2_add, get2_mul, get2_sub,
     get2_rowBroadcast, get2_broadcast_col, getScalar_map, Context.divNat_real,
     getScalar_rowSum]
 
 /-- Entries of the backward input gradient. -/
-theorem get2_inputGradient (x : Tensor ℝ [m, n]) (gamma : Tensor ℝ [n]) (grad : Tensor ℝ [m, n])
+theorem get2_backwardMat_input (x : Tensor ℝ [m, n]) (gamma : Tensor ℝ [n]) (grad : Tensor ℝ [m, n])
     (ε : ℝ) (i : Fin m) (j : Fin n) :
-    Tensor.get2 (backwardMat x gamma grad ε).inputGradient i j =
+    Tensor.get2 (backwardMat x gamma grad ε).input i j =
       getScalar (invStd x ε) i *
         (Tensor.get2 grad i j * getScalar gamma j -
           (∑ k : Fin n, Tensor.get2 grad i k * getScalar gamma k) / n -
-          Tensor.get2 (lnCentered x) i j / getScalar (lnStd x ε) i *
+          Tensor.get2 (rowCentered x) i j / getScalar (rowStd x ε) i *
             ((∑ k : Fin n,
               Tensor.get2 grad i k * getScalar gamma k *
-                (Tensor.get2 (lnCentered x) i k / getScalar (lnStd x ε) i)) / n)) := by
+                (Tensor.get2 (rowCentered x) i k / getScalar (rowStd x ε) i)) / n)) := by
   simp only [backwardMat, get2_mul, get2_sub, get2_div,
     get2_rowBroadcast, get2_broadcast_col, getScalar_map, Context.divNat_real,
     getScalar_rowSum]
 
 /-- Entries of the backward scale gradient. -/
-theorem getScalar_scaleGradient (x : Tensor ℝ [m, n]) (gamma : Tensor ℝ [n])
+theorem getScalar_backwardMat_scale (x : Tensor ℝ [m, n]) (gamma : Tensor ℝ [n])
     (grad : Tensor ℝ [m, n]) (ε : ℝ) (j : Fin n) :
-    getScalar (backwardMat x gamma grad ε).scaleGradient j =
+    getScalar (backwardMat x gamma grad ε).scale j =
       ∑ i : Fin m,
-        Tensor.get2 grad i j * (Tensor.get2 (lnCentered x) i j / getScalar (lnStd x ε) i) := by
+        Tensor.get2 grad i j * (Tensor.get2 (rowCentered x) i j / getScalar (rowStd x ε) i) := by
   simp only [backwardMat, getScalar_colSum, get2_mul, get2_div,
     get2_rowBroadcast]
 
 /-- Entries of the backward bias gradient. -/
-theorem getScalar_biasGradient (x : Tensor ℝ [m, n]) (gamma : Tensor ℝ [n])
+theorem getScalar_backwardMat_bias (x : Tensor ℝ [m, n]) (gamma : Tensor ℝ [n])
     (grad : Tensor ℝ [m, n]) (ε : ℝ) (j : Fin n) :
-    getScalar (backwardMat x gamma grad ε).biasGradient j =
+    getScalar (backwardMat x gamma grad ε).bias j =
       ∑ i : Fin m, Tensor.get2 grad i j := by
   simp only [backwardMat, getScalar_colSum]
 
 /-- `1 / std` times `centered` is `centered / std`. -/
 theorem centered_mul_invStd (x : Tensor ℝ [m, n])
     (ε : ℝ) (i : Fin m) (j : Fin n) :
-    Tensor.get2 (lnCentered x) i j * getScalar (invStd x ε) i =
-      Tensor.get2 (lnCentered x) i j / getScalar (lnStd x ε) i := by
+    Tensor.get2 (rowCentered x) i j * getScalar (invStd x ε) i =
+      Tensor.get2 (rowCentered x) i j / getScalar (rowStd x ε) i := by
   rw [invStd, getScalar_div, getScalar_full]
   ring
 
@@ -233,16 +233,16 @@ The LayerNorm reverse rule is adjoint to its forward differential, for every `ε
 Pairing the JVP of the input and parameter tangents with `gradOutput` gives the sum of the three
 outputs of `backward`, each paired with its tangent.
 -/
-theorem jvp_backward_adjoint (hm : 0 < m) (hn : 0 < n)
+theorem jvp_backward_adjoint (hn : 0 < n)
     (x tangent gradOutput : Tensor ℝ [m, n]) (gamma dgamma beta dbeta : Tensor ℝ [n]) (ε : ℝ) :
-    Rep.dot (jvp hm hn x tangent gamma dgamma beta dbeta ε) gradOutput =
-      Rep.dot tangent (backward hm hn x gamma gradOutput ε).inputGradient +
-        Rep.dot dgamma (backward hm hn x gamma gradOutput ε).scaleGradient +
-        Rep.dot dbeta (backward hm hn x gamma gradOutput ε).biasGradient := by
-  rw [jvp_eq_jvpMat, backward_eq_backwardMat, dot_mat_eq_sum, dot_mat_eq_sum,
-    Tensor.dot_vec_eq_sum, Tensor.dot_vec_eq_sum]
-  simp only [get2_jvpMat, get2_inputGradient, getScalar_scaleGradient,
-    getScalar_biasGradient, centered_mul_invStd]
+    Tensor.dotProduct (jvp x tangent gamma dgamma beta dbeta ε) gradOutput =
+      Tensor.dotProduct tangent (backward x gamma gradOutput ε).input +
+        Tensor.dotProduct dgamma (backward x gamma gradOutput ε).scale +
+        Tensor.dotProduct dbeta (backward x gamma gradOutput ε).bias := by
+  rw [jvp_eq_jvpMat hn, backward_eq_backwardMat hn, dot_mat_eq_sum, dot_mat_eq_sum,
+    Tensor.dot_vector_eq_sum, Tensor.dot_vector_eq_sum]
+  simp only [get2_jvpMat, get2_backwardMat_input, getScalar_backwardMat_scale,
+    getScalar_backwardMat_bias, centered_mul_invStd]
   simp only [Finset.mul_sum]
   rw [Finset.sum_comm (f := fun j i => getScalar dgamma j * _),
     Finset.sum_comm (f := fun j i => getScalar dbeta j * _), ← Finset.sum_add_distrib,
@@ -250,8 +250,8 @@ theorem jvp_backward_adjoint (hm : 0 < m) (hn : 0 < n)
   apply Finset.sum_congr rfl
   intro i _
   exact row_adjoint (fun j => Tensor.get2 tangent i j) (fun j => Tensor.get2 gradOutput i j)
-    (fun j => Tensor.get2 (lnCentered x) i j /
-      getScalar (lnStd x ε) i)
+    (fun j => Tensor.get2 (rowCentered x) i j /
+      getScalar (rowStd x ε) i)
     (fun j => getScalar gamma j) (fun j => getScalar dgamma j) (fun j => getScalar dbeta j)
     (getScalar (invStd x ε) i)
 

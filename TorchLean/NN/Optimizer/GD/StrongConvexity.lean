@@ -30,7 +30,8 @@ Main results:
 * `FirstOrderStrongConvex.of_strongConvexOn`: with differentiability everywhere, the same
   hypothesis gives the global first-order premise `FirstOrderStrongConvex μ f`.
 * `FirstOrderStrongConvex.strongMonotone_gradient`: the first-order inequality makes `∇ f`
-  $\mu$-strongly monotone, which is the strong-monotonicity hypothesis of `GD.step_norm_sq_le`.
+  $\mu$-strongly monotone, which is the strong-monotonicity hypothesis of
+  `optim.GD.step_norm_sq_le`.
 * `FirstOrderStrongConvex.dist_sq_iterate_le` and `dist_sq_iterate_le_of_strongConvexOn`:
   linear convergence of gradient descent to a critical point, assuming in addition that `∇ f` is
   Lipschitz.
@@ -43,7 +44,7 @@ hypothesis.
 @[expose] public section
 
 namespace TorchLean
-namespace GD
+namespace optim.GD
 
 open scoped RealInnerProductSpace Gradient
 
@@ -193,7 +194,7 @@ theorem FirstOrderStrongConvex.of_strongConvexOn (μ : ℝ) {f : E → ℝ}
 /--
 `FirstOrderStrongConvex` implies the gradient is $\mu$-strongly monotone.
 
-It supplies the strong-monotonicity hypothesis of `GD.step_norm_sq_le` for $g=\nabla f$.
+It supplies the strong-monotonicity hypothesis of `optim.GD.step_norm_sq_le` for $g=\nabla f$.
 -/
 theorem FirstOrderStrongConvex.strongMonotone_gradient (μ : ℝ) {f : E → ℝ}
     (h : FirstOrderStrongConvex (μ := μ) f) :
@@ -235,15 +236,17 @@ Linear convergence of gradient descent on a first-order strongly convex objectiv
 is assumed `L`-Lipschitz.
 
 With `0 ≤ μ ≤ L`, `0 < η`, `η * L ^ 2 < 2 * μ`, and a critical point `xStar` of `f`, the iterates
-of `step η (∇ f)` satisfy the geometric bound with factor `q η μ L < 1`. The Lipschitz hypothesis
-on `∇ f` is not derived from smoothness of `f` in this repository, so the caller must supply it.
+of `step η (∇ f)` satisfy the geometric bound with factor `contractionFactor η μ L < 1`. The
+Lipschitz hypothesis on `∇ f` is not derived from smoothness of `f` in this repository, so the
+caller must supply it.
 -/
 theorem FirstOrderStrongConvex.dist_sq_iterate_le (η μ : ℝ) {L : NNReal} {f : E → ℝ}
     (hsc : FirstOrderStrongConvex (μ := μ) f) (hlip : LipschitzWith L (fun x => (∇ f) x))
     {xStar x : E} (hxStar : (∇ f) xStar = 0)
     (hμ : 0 ≤ μ) (hμL : μ ≤ (L : ℝ)) (hη : 0 < η) (hstep : η * (L : ℝ) ^ 2 < 2 * μ) (k : Nat) :
-    ‖(step η (fun x => (∇ f) x))^[k] x - xStar‖ ^ 2 ≤ (q η μ L) ^ k * ‖x - xStar‖ ^ 2 ∧
-      q η μ L < 1 :=
+    ‖(step η (fun x => (∇ f) x))^[k] x - xStar‖ ^ 2 ≤ (contractionFactor η μ L) ^
+        k * ‖x - xStar‖ ^ 2 ∧
+      contractionFactor η μ L < 1 :=
   dist_sq_iterate_le_of_step_size (E := E) η μ (fun x => (∇ f) x)
     (strongMonotone_gradient (E := E) μ hsc) hlip hxStar hμ hμL hη
     hstep k
@@ -258,11 +261,12 @@ theorem dist_sq_iterate_le_of_strongConvexOn (η μ : ℝ) {L : NNReal} {f : E �
     (hlip : LipschitzWith L (fun x => (∇ f) x))
     {xStar x : E} (hxStar : (∇ f) xStar = 0)
     (hμ : 0 ≤ μ) (hμL : μ ≤ (L : ℝ)) (hη : 0 < η) (hstep : η * (L : ℝ) ^ 2 < 2 * μ) (k : Nat) :
-    ‖(step η (fun x => (∇ f) x))^[k] x - xStar‖ ^ 2 ≤ (q η μ L) ^ k * ‖x - xStar‖ ^ 2 ∧
-      q η μ L < 1 :=
+    ‖(step η (fun x => (∇ f) x))^[k] x - xStar‖ ^ 2 ≤ (contractionFactor η μ L) ^
+        k * ‖x - xStar‖ ^ 2 ∧
+      contractionFactor η μ L < 1 :=
   FirstOrderStrongConvex.dist_sq_iterate_le (E := E) η μ
     (FirstOrderStrongConvex.of_strongConvexOn (E := E) μ hsc hd) hlip hxStar hμ hμL hη
     hstep k
 
-end GD
+end optim.GD
 end TorchLean

@@ -11,11 +11,11 @@ public import TorchLean.NN.Module.Objective
 /-!
 # Module Instantiation
 
-`ObjectiveDef.instantiate` turns a scalar-objective definition into a live `Objective`. The initial
-state is a supplied tensor pack or the definition's `Float` initializers cast to the runtime
-scalar. A storage-first initialization plan in the definition is only validated here.
-`Init.applyPlan` fills parameter storage from such a plan.
-`TorchLean.Module.RuntimeState.instantiate` applies it when no initial state is supplied.
+`nn.ObjectiveModule.instantiate` turns a scalar-objective definition into a live
+`nn.ObjectiveModule`. The initial state is a supplied tensor pack or the definition's
+initialization plan, allocated by `ParamList.ofPlan` from the plan's `Float` values, converted to
+the runtime scalar by a supplied cast or by `ofFloat`. `nn.Module` allocates its state from the
+same plan the same way.
 -/
 
 @[expose] public section
@@ -25,38 +25,43 @@ namespace TorchLean
 
 open TorchLean.Tensor
 
-namespace ObjectiveDef
+namespace nn.ObjectiveModule
 
 /--
-Instantiate an `ObjectiveDef` under a runtime scalar and configuration.
+Instantiate an `ObjectiveDef` under the runtime scalar `α` and the configuration `runtime`, whose
+default uses the standard runtime settings.
 
-The definition must carry one `requiresGrad` flag per state shape and pass `d.validate`. Its
-runtime initialization plan, when present, is validated and not applied. A supplied
-`initialState?` is the initial state as given, with no `Float` intermediate. Otherwise `cast`
-converts the stored `Float` initializers of `d`.
+The definition must pass `definition.validate` and the validation of its plan. A supplied
+`initialState?` is the initial state as given, with no `Float` intermediate. Otherwise
+`ParamList.ofPlan` allocates the plan's values, converted by `cast?` or, without it, by the runtime
+arithmetic's standard `Float` conversion, `ofFloat` to nearest. With that standard conversion a CUDA
+run of binary32 or binary64 builds no host copy of the model's trainable weights
+(`Init.Source.toParam`). Each state tensor is trainable exactly when its role in
+`definition.roles` is.
 
-`runtime` selects the device and arithmetic policy. Its default uses the standard
-runtime settings.
+Custom losses and multi-input programs use this low-level constructor, while the higher-level
+`nn.Module` and `Trainer` APIs suit ordinary sequential models better. On CUDA, `step` runs each
+batch step (`ScalarTrainer.BatchStep`).
 -/
-def instantiate {α β : Type} [Storage α] [Storage β]
-    [Context α]
-    [TensorTransfer α]
+def instantiate {β : Type} [Storage β]
     {stateShapes inputShapes dataInputShapes : List Shape}
-    (d : ObjectiveDef β stateShapes inputShapes dataInputShapes)
-    (cast : Float → α) (runtime : Session.Config := {})
-    (initialState? : Option (TensorPack α stateShapes) := none) :
-    IO (Objective α β stateShapes inputShapes dataInputShapes) := do
-  IO.ofExcept (validateStatic "objective" d.requiresGrad d.validate d.runtimeInit)
-  let initState : TensorPack α stateShapes :=
-    match initialState? with
-    | some state => state
-    | none => Pack.map (fun tensor => Tensor.map cast tensor) d.initState
-  Objective.create (α := α) (stateShapes := stateShapes) (inputShapes := inputShapes)
-    (dataInputShapes := dataInputShapes)
-    (runtime := runtime) (requiresGrad := d.requiresGrad)
-    (validateDataInputs := d.validateDataInputs)
-    (loss := d.loss (α := α)) initState
+    (definition : ObjectiveDef β stateShapes inputShapes dataInputShapes)
+    (runtime : Session.Config := {})
+    (α : Type := Float32) [Storage α] [Context α] [FromFloat α] [TensorTransfer α]
+    (cast? : Option (Float → α) := none)
+    (initialState? : Option (TensorPack α stateShapes) := none)
+    (step : ScalarTrainer.BatchStep := .standard) :
+    IO (nn.ObjectiveModule α β stateShapes inputShapes dataInputShapes) := do
+  IO.ofExcept definition.validate
+  IO.ofExcept definition.init.validate
+  let parameters ← match initialState? with
+    | some values => ParamList.ofPack values definition.roles
+    | none => ParamList.ofPlan definition.init definition.roles runtime cast?
+  ScalarTrainer.eager (paramShapes := stateShapes) (inputShapes := inputShapes)
+    (dataInputShapes := dataInputShapes) runtime parameters
+    (fun inputs => IO.ofExcept (definition.validateDataInputs inputs)) (definition.loss (α := α))
+    step
 
-end ObjectiveDef
+end nn.ObjectiveModule
 
 end TorchLean

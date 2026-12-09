@@ -30,10 +30,6 @@ open scoped BigOperators
 
 variable {n : Nat}
 
-/-- One full cyclic sweep, updating the units of `Fin n` one at a time in increasing order. -/
-noncomputable def cycleUpdate (p : Params ℝ n) (s : State n) : State n :=
-  (List.finRange n).foldl (fun s u => updateAt (α := ℝ) p s u) s
-
 section
 
 variable (p : Params ℝ n)

@@ -26,13 +26,6 @@ PyTorch also has *graph capture* / *serialization* mechanisms such as ONNX expor
 TorchLean exporters built on these helpers emit auditable Python source for parity checks and
 round-trip tests.
 
-The public helpers are organized as follows:
-
-- `imports` is the shared Python prelude.
-- `base` is a class skeleton whose `__init__` calls the `_initialize_layers` hook.
-- `checkpoints` emits Python state-dictionary save/load helpers. `python/torchlean/state.py`
-  writes a state dictionary as the document that `TorchLean.PyTorch.state` reads.
-
 ## References
 
 - PyTorch ONNX export: https://pytorch.org/docs/stable/onnx.html
@@ -57,36 +50,10 @@ def indent (n : Nat) (s : String) : String :=
   String.replicate n ' ' ++ s
 
 /-!
-## Common boilerplate fragments
+## Literals
 
-Many exporters emit the same small pieces of Python. The example exporters share the
-`get_model_info` method of `metadata`, and they and the general IR exporter share the shape, float
-and tensor literals.
+The general IR exporter writes shapes, floats and tensors as Python literals.
 -/
-
-/--
-Emit a standard `get_model_info` method used by most TorchLean PyTorch example modules.
-
-`extraFields` are inserted after the `"model_name"` entry. Each element is `(key, valueExpr)` where
-`valueExpr` is emitted verbatim as Python code (e.g. `"self.input_shape"` or `"self.hidden_dim"`).
-The helper only formats the entries and does not check Python syntax.
--/
-def metadata (modelName : String)
-    (extraFields : Array (String × String) := #[]) : Array String :=
-  let items :=
-    #[("model_name", s!"\"{modelName}\"")] ++ extraFields ++
-      #[ ("input_shape", "self.input_shape")
-       , ("output_shape", "self.output_shape")
-       , ("layer_count", "self.layer_count")
-       , ("operation_types", "self.operation_types")
-       ]
-  let rendered := items.mapIdx fun i (k, v) =>
-    let comma := if i + 1 < items.size then "," else ""
-    indent 6 s!"\"{k}\": {v}{comma}"
-  #[ indent 2 "def get_model_info(self) -> dict:"
-  , indent 4 "return {"
-  ] ++ rendered ++
-  #[indent 4 "}"]
 
 /--
 Render a `Shape` as a Python tuple literal.
@@ -108,7 +75,8 @@ def shapeLiteral (s : Shape) : String :=
 A decimal string of at most 24 characters is kept when it parses back to the original bits.
 Otherwise the expression uses Python's built-in `float.fromhex` with the exact integer significand
 and binary exponent. Infinities and NaN use the constructors `float('inf')`, `float('-inf')` and
-`float('nan')`, so a NaN loses its sign and payload bits.
+`float('nan')`. Lean's float model has one NaN, the word `0x7ff8000000000000` (`Float.ofBits`
+canonicalizes every NaN), and `float('nan')` is that word.
 -/
 def floatLiteral (value : Float) : String :=
   let bits := value.toBits
@@ -148,83 +116,6 @@ def tensorLiteral {s : Shape} (t : Tensor Float s) : String :=
       let elems := (List.finRange n).map (fun i =>
         tensorLiteral (Tensor.unstack t i))
       s!"[" ++ String.intercalate ", " elems ++ "]"
-
-/-- Standard imports used by the generated Python snippets. -/
-def imports : String :=
-  joinLines #[
-    "import torch",
-    "import torch.nn as nn",
-    "import torch.nn.functional as F",
-    "import numpy as np",
-    "from typing import Optional, Tuple, List"
-  ]
-
-/--
-Generate a generic base `nn.Module` class skeleton.
-
-Its `__init__` calls the `_initialize_layers` hook, and the hook, `forward` and the properties
-`input_shape`, `output_shape`, `layer_count` and `operation_types` raise `NotImplementedError`
-until a subclass overrides them. The class also gets the `get_model_info` method of `metadata`.
--/
-def base (className : String) (docstring : String) : String :=
-  joinLines <|
-    #[ s!"class {className}(nn.Module):"
-    , indent 2 s!"\"\"\"{docstring}\"\"\""
-    , indent 2 ""
-    , indent 2 "def __init__(self):"
-    , indent 4 "super().__init__()"
-    , indent 4 "self._initialize_layers()"
-    , indent 4 ""
-    , indent 2 "def _initialize_layers(self):"
-    , indent 4 "raise NotImplementedError(\"Subclasses must implement _initialize_layers\")"
-    , indent 4 ""
-    , indent 2 "def forward(self, x):"
-    , indent 4 "raise NotImplementedError(\"Subclasses must implement forward\")"
-    , indent 4 ""
-    ] ++
-      metadata className ++
-      #[ indent 4 ""
-      , indent 2 "@property"
-      , indent 2 "def input_shape(self):"
-      , indent 4 "raise NotImplementedError(\"Subclasses must implement input_shape\")"
-      , indent 4 ""
-      , indent 2 "@property"
-      , indent 2 "def output_shape(self):"
-      , indent 4 "raise NotImplementedError(\"Subclasses must implement output_shape\")"
-      , indent 4 ""
-      , indent 2 "@property"
-      , indent 2 "def layer_count(self):"
-      , indent 4 "raise NotImplementedError(\"Subclasses must implement layer_count\")"
-      , indent 4 ""
-      , indent 2 "@property"
-      , indent 2 "def operation_types(self):"
-      , indent 4 "raise NotImplementedError(\"Subclasses must implement operation_types\")"
-      ]
-
-/-- Emit Python helpers for saving/loading state-dict checkpoints. -/
-def checkpoints : String :=
-  joinLines #[
-    "def load_weights_from_dict(model: nn.Module, state_dict: dict):",
-    indent 2 "\"\"\"Load weights from a state dictionary into the model.\"\"\"",
-    indent 2 "model.load_state_dict(state_dict)",
-    indent 2 "return model",
-    "",
-    "def save_weights_to_dict(model: nn.Module) -> dict:",
-    indent 2 "\"\"\"Save model weights to a state dictionary.\"\"\"",
-    indent 2 "return model.state_dict()",
-    "",
-    "def save_model_to_file(model: nn.Module, filepath: str):",
-    indent 2 "\"\"\"Save model weights to a file as a state_dict checkpoint.\"\"\"",
-    indent 2 "torch.save(model.state_dict(), filepath)",
-    "",
-    "def load_model_from_file(filepath: str, model: Optional[nn.Module] = None):",
-    indent 2 "\"\"\"Load a state_dict checkpoint; optionally materialize it into `model`.\"\"\"",
-    indent 2 "state_dict = torch.load(filepath, weights_only=True)",
-    indent 2 "if model is None:",
-    indent 2 "    return state_dict",
-    indent 2 "model.load_state_dict(state_dict)",
-    indent 2 "return model"
-  ]
 
 end PyTorch
 end TorchLean

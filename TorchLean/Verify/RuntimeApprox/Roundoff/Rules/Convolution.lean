@@ -28,9 +28,8 @@ public section
 namespace TorchLean.Roundoff
 
 /-- The cast count of a pool window that includes padding is positive. -/
-theorem cast_poolCount_true_pos {s : Shape} {dims : List (Fin s.rank)}
-    {kernel stride padLow padHigh dilation : List Nat} {ceilMode : Bool}
-    (o : (s.pool dims kernel stride padLow padHigh dilation ceilMode).Coord) :
+theorem cast_poolCount_true_pos {s : Shape} {window : Shape.Window s.rank} {ceilMode : Bool}
+    (o : (s.pool window ceilMode).Coord) :
     (0 : ℝ) < (Tensor.poolCount true o : ℕ) :=
   Nat.cast_pos.mpr (Tensor.poolCount_true_pos o)
 
@@ -39,8 +38,9 @@ end TorchLean.Roundoff
 attribute [roundoff_rule]
   TorchLean.Conv.foldlIndices_eq_foldl
   TorchLean.Conv.outSpatialDilated_apply
-  TorchLean.ConvTranspose.outSpatial_apply
-  TorchLean.Pool.outSpatial_apply
+  TorchLean.Shape.Window.convOutputSpatial_apply
+  TorchLean.Shape.Window.transposedOutputSpatial_apply
+  TorchLean.Shape.Window.poolOutputSpatial_apply
   TorchLean.Roundoff.cast_poolCount_true_pos
 
 attribute [roundoff_rule]
@@ -48,7 +48,7 @@ attribute [roundoff_rule]
   TorchLean.Tensor.convInput_eq_convSource
   TorchLean.Tensor.convTranspose_apply
   TorchLean.Tensor.convTransposeInput_eq_convTransposeSource
-  TorchLean.Tensor.getOrZero_eq_ofIndices?
+  TorchLean.Tensor.getPositionsOrZero_eq_ofIndices?
   TorchLean.Tensor.convBackwardInput_apply
   TorchLean.Tensor.convBackwardWeight_apply
   TorchLean.Tensor.convTransposeBackwardInput_apply
@@ -68,7 +68,7 @@ attribute [roundoff_rule]
   TorchLean.Tensor.smoothMaxPoolSum_def
   TorchLean.Tensor.smoothMaxPoolJVP_apply
   TorchLean.Tensor.smoothMaxPoolBackward_apply
-  TorchLean.Tensor.adaptiveInput_def
+  TorchLean.Tensor.adaptivePoolInput_def
   TorchLean.Tensor.adaptivePool_sum_apply
   TorchLean.Tensor.adaptivePool_avg_apply
   TorchLean.Tensor.adaptivePool_max_apply

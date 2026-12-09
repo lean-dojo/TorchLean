@@ -6,18 +6,19 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.CROWN.Conv.Affine
+public import TorchLean.Verify.CROWN.Conv
 public import TorchLean.Verify.CROWN.BoundOps.Lawful
 
 /-!
 # Real box facts for the convolution enclosure
 
 A real box contains a tensor exactly when it bounds every coordinate (`Box.contains_iff_apply`),
-and exactly when its flattening contains the flattened tensor (`Box.contains_flattenBox_iff`).
-`contains_getAtOrZero` reads the bounds at a list index, and `foldlIndices_rel` carries a relation
-through the spatial iterator `foldlIndices`. They are the steps of `ibpConv_sound`, the enclosure
-of the grouped convolution by the directed convolution transfer `ibpConv` at a lawful scalar, and
-of its flat-box form `Directed.convBox?_encloses`.
+and exactly when its flattening contains the flattened tensor (`Box.contains_flatten_iff`).
+`Contains.getAtOrZero` reads the bounds at a list index, and `foldlIndices_rel` carries a relation
+through the spatial iterator `foldlIndices`. They are the steps of `IBP.conv_sound_forwardWith`, the
+enclosure of `Tensor.convWith` with left-fold entries plus the broadcast bias by the directed
+convolution transfer `IBP.conv` at a lawful scalar and any geometry, and of its flat-box form
+`FlatBox.conv?_encloses_forwardWith`.
 -/
 
 public section
@@ -55,21 +56,21 @@ theorem Box.contains_iff_apply {s : Shape} {box : Box ℝ s} {input : Tensor ℝ
         simpa only [Tensor.unstack_apply] using h (head, tail)
 
 /-- Flattening preserves and reflects every component inequality of a real tensor box. -/
-theorem Box.contains_flattenBox_iff {s : Shape} {box : Box ℝ s} {input : Tensor ℝ s} :
-    Box.Contains (flattenBox box) (Tensor.reshape input [_]
+theorem Box.contains_flatten_iff {s : Shape} {box : Box ℝ s} {input : Tensor ℝ s} :
+    Box.Contains (Box.flatten box) (Tensor.reshape input [_]
         (Shape.size_vector _).symm) ↔ Box.Contains box input := by
   rw [contains_iff_apply, contains_iff_apply]
   constructor
   · intro h coordinate
     have hc := h ((Shape.Coord.reshapeEquiv (size_toList_flatten s)).symm coordinate)
-    simpa only [flattenBox, Tensor.reshape, Rep.reshape_apply_reshapeEquiv,
+    simpa only [Box.flatten, Tensor.reshape_apply_reshapeEquiv,
       Equiv.apply_symm_apply] using hc
   · intro h coordinate
-    simpa only [flattenBox, Tensor.reshape, Rep.reshape_apply_reshapeEquiv] using
+    simpa only [Box.flatten, Tensor.reshape_apply_reshapeEquiv] using
       h (Shape.Coord.reshapeEquiv (size_toList_flatten s) coordinate)
 
 /-- A tensor in a box lies between the bounds at every index list, as `getAtOrZero` reads them. -/
-theorem contains_getAtOrZero {dims : List Nat}
+theorem Box.Contains.getAtOrZero {dims : List Nat}
     {box : Box ℝ dims} {input : Tensor ℝ dims}
     (h : Box.Contains box input) (indices : List Nat) :
     getAtOrZero box.lo indices ≤ getAtOrZero input indices ∧
@@ -84,9 +85,9 @@ theorem contains_getAtOrZero {dims : List Nat}
       | nil => simp
       | cons head tail =>
           by_cases hhead : head < n
-          · simpa only [getAtOrZero_dim_cons, dite_eq_left hhead] using
+          · simpa only [getAtOrZero_stackLeading_cons, dite_eq_left hhead] using
               ih (h ⟨head, hhead⟩) tail
-          · simp only [getAtOrZero_dim_cons, dite_eq_right hhead, le_refl, and_self]
+          · simp only [getAtOrZero_stackLeading_cons, dite_eq_right hhead, le_refl, and_self]
 
 /-- The spatial iterator preserves a binary relation independently of rank and empty extents. -/
 theorem foldlIndices_rel {A B : Type} (relation : A → B → Prop) (dims : List Nat)

@@ -77,6 +77,6 @@ inductive CheckError where
 deriving Repr, DecidableEq, BEq
 
 /-- The result type used by concrete checkers. -/
-abbrev Result (α : Type u) := Except (Diagnostic CheckError) α
+abbrev CheckResult (α : Type u) := Except (Diagnostic CheckError) α
 
 end TorchLean.Einops

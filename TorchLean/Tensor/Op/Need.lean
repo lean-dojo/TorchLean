@@ -13,30 +13,32 @@ public import TorchLean.Tensor.Op.Table.Rule
 /-!
 # The capability an operator needs, and random keys
 
-`Op.need op` is the optional capability of the scalar (`Op.Capabilities`) that `Op.rule?` reads for
+`Op.need op` is the optional capability of the scalar (`Op.Capabilities`) that `Op.rule?` uses for
 `op`: `Rounding` for the roundings and for the rounded divisions, `fmod` and `remainder` at the
 scalar, `Erf` for `erf` and the exact GELU, `InverseTrig` for the inverse trigonometric functions
 and `atan2`, `Cbrt` for `cbrt`, `NextAfter` for `nextafter`, `Bits` of the operator's width for a
-`bitcast` with a scalar side, `Special` for `special`, `Frexp` for `frexp`, `Fma` for `fma`,
-`ComplexFunctions` for `complex` and `complexPow`, and none for every other operator. An instance of
-`Op.Need.Supplied α n` is a capability record that holds `n`, found from `Rounding α`, `Erf α`,
-`InverseTrig α`, `Cbrt α`, `NextAfter α`, `Bits α`, `Special α`, `Frexp α`, `Fma α` or
-`ComplexFunctions α`, so `Op.Supported α op` is
-synthesized at a call site that names the operator when the scalar has an instance of what it
-needs. A scalar can have a capability only under a condition, as a configured format has `Frexp`
-(`configuredBinaryFrexpCapability`): a call site then passes the record `Op.Capabilities α` with
-`decide`'s proof that it holds the capability. The eager CPU tape and the typed graph run
-`Op.rule?` with that record, the eager CUDA tape runs the operator's LibTorch entry, and
-the verifier recorder reads no record: it lowers only operators whose lowering reads no optional
-capability.
-`Op.isSome_rule?_iff` states that the classification agrees with the whole table: for every
-operator with `Op.hasRule` (all but `custom`, a `decodeIndex` with a zero bound and entries, an
-integer true division and a Boolean scatter other than a replacement), `Op.rule?` has a rule at a
-capability record exactly when the record holds the capability the operator needs.
+`bitcast` with a scalar side, `SpecialFunctions` for `special`, `Frexp` for `frexp`, `FMA` for
+`fma`, `ComplexFunctions` for `complexUnary` and `complexPow`, and none for every other operator. An
+instance of `Op.Need.Supplied α n` is a capability record that holds `n`, found from `Rounding α`,
+`Erf α`, `InverseTrig α`, `Cbrt α`, `NextAfter α`, `Bits α`, `SpecialFunctions α`, `Frexp α`,
+`FMA α` or `ComplexFunctions α`, so `Op.Supported α op` is synthesized at a call site that names the
+operator when the scalar has an instance of what it needs. A scalar can have a capability only under
+a condition, as a configured format has `Frexp` (`configuredBinaryFrexpCapability`): a call site
+then passes the record `Op.Capabilities α` with `decide`'s proof that it holds the capability. The
+eager CPU tape and the typed graph run `Op.rule?` with that record, the eager CUDA tape runs the
+operator's LibTorch entry, and the verifier recorder reads no record: it lowers only operators whose
+lowering reads no optional capability. `Op.isSome_rule?_iff` states that the classification agrees
+with the whole table: `Op.rule?` has a rule at a capability record exactly when the operator has one
+in the table (`Op.isRuleAdmissible`: all but `custom`, an integer true division and a Boolean
+scatter other than a replacement) and the record holds the capability the operator needs. These are
+three different conditions on a call: `Op.Supported` supplies the capability, `Op.isRuleAdmissible`
+admits the operator with its attributes, and the rule's value-domain check (`Op.isValueChecked`)
+accepts its inputs or not.
 
-`Op.withKey? op` replaces the key of a random operator (`randUniform`, `randn`, `bernoulliMask`)
-and is `none` for every other operator. The replacement keeps the capability the operator needs
-(`Op.need_withKey`) and its wire tag (`Op.encode_withKey_tag`).
+`Op.Random ins outs` is a random operator of the table without its key (`rand`, `randn`,
+`bernoulli`), and `r.at key` is the operator at `key`. It needs no capability (`Op.Random.need_at`),
+so `Op.Random.supported` supplies it at every key, and its wire tag is the same at every key
+(`Op.Random.encode_at_tag`).
 -/
 
 @[expose] public section
@@ -59,11 +61,11 @@ inductive Op.Need where
   | nextafter
   /-- The interchange word of `width` bits: `Bits α` with `Numeric.Word.width α = width`. -/
   | bits (width : Nat)
-  /-- The special functions, `Special`. -/
+  /-- The special functions, `SpecialFunctions`. -/
   | special
   /-- C's `frexp` and `ldexp`, `Frexp`. -/
   | frexp
-  /-- The fused multiply-add, `Fma`. -/
+  /-- The fused multiply-add, `FMA`. -/
   | fma
   /-- The complex functions, `ComplexFunctions`. -/
   | complex
@@ -81,7 +83,7 @@ inductive Op.Need where
   | _, _, .special _ _ => .special
   | _, _, .frexp => .frexp
   | _, _, .fma => .fma
-  | _, _, .complex _ | _, _, .complexPow => .complex
+  | _, _, .complexUnary _ | _, _, .complexPow => .complex
   | _, _, .bitcast width .scalar _ | _, _, .bitcast width _ .scalar => .bits width
   | _, _, _ => .none
 
@@ -134,7 +136,7 @@ macro_rules
     return Lean.mkNullNode commands
 
 supplied_instances (rounding : Rounding) (erf : Erf) (inverseTrig : InverseTrig) (cbrt : Cbrt)
-  (nextafter : NextAfter) (special : Special) (frexp : Frexp) (fma : Fma)
+  (nextafter : NextAfter) (special : SpecialFunctions) (frexp : Frexp) (fma : FMA)
   (complex : ComplexFunctions)
 
 /-- The record holding the scalar's `Bits`, for the width of its words. -/
@@ -147,49 +149,72 @@ abbrev Op.Supported (α : Type) {ins outs : List Port} (op : Op ins outs) :=
   Op.Need.Supplied α op.need
 
 /-- Whether `Op.rule?` can give `op` a rule: not for a custom node, whose rule is the checked
-program of its node, nor for a `decodeIndex` with a zero bound and entries, whose output has no
-value, nor for an integer true division or a Boolean scatter other than a replacement, which have no
-meaning. -/
-def Op.hasRule : {ins outs : List Port} → Op ins outs → Bool
+program of its node, nor for an integer true division or a Boolean scatter other than a replacement,
+which have no meaning. -/
+def Op.isRuleAdmissible : {ins outs : List Port} → Op ins outs → Bool
   | _, _, .custom .. => false
-  | _, _, @Op.decodeIndex s bounds _ _ => decide ((∀ b ∈ bounds, 0 < b) ∨ s.size = 0)
   | _, _, .div .none (.integer ..) => false
   | _, _, .scatter rule _ _ .bool => decide (rule = .replace)
   | _, _, _ => true
 
-/-- The operator with its random key replaced, for `randUniform`, `randn` and `bernoulliMask`, and
-`none` for an operator without a key. -/
-def Op.withKey? : {ins outs : List Port} → Op ins outs → Option (UInt64 → Op ins outs)
-  | _, _, .randUniform _ => some fun key => .randUniform key
-  | _, _, .randn _ => some fun key => .randn key
-  | _, _, .bernoulliMask _ => some fun key => .bernoulliMask key
-  | _, _, _ => Option.none
+/-- A random operator of the table without its key. -/
+inductive Op.Random : List Port → List Port → Type
+  /-- `Op.rand`. -/
+  | rand {s : Shape} : Op.Random [] [.value s]
+  /-- `Op.randn`. -/
+  | randn {s : Shape} : Op.Random [] [.value s]
+  /-- `Op.bernoulli`. -/
+  | bernoulli {s : Shape} : Op.Random [.frozen []] [.value s]
+
+/-- The random operator `r` at the key `key`. -/
+def Op.Random.at : {ins outs : List Port} → Op.Random ins outs → UInt64 → Op ins outs
+  | _, _, .rand, key => .rand key
+  | _, _, .randn, key => .randn key
+  | _, _, .bernoulli, key => .bernoulli key
+
+/-- A random operator needs no capability at any key. -/
+theorem Op.Random.need_at {ins outs : List Port} (r : Op.Random ins outs) (key : UInt64) :
+    (r.at key).need = .none := by
+  cases r <;> rfl
+
+/-- A random operator has one wire tag at every key, so a session can name the operator by its tag
+at one key and run it at another. -/
+theorem Op.Random.encode_at_tag {ins outs : List Port} (r : Op.Random ins outs)
+    (key key' : UInt64) :
+    (Op.encode ⟨ins, outs, r.at key⟩).tag = (Op.encode ⟨ins, outs, r.at key'⟩).tag := by
+  cases r <;> rfl
+
+/-- The record without capabilities supplies a random operator at every key. -/
+instance Op.Random.supported {α : Type} {ins outs : List Port} (r : Op.Random ins outs)
+    (key : UInt64) : Op.Supported α (r.at key) :=
+  ⟨Op.Need.Supplied.empty.caps, by rw [Op.Random.need_at]; trivial⟩
 
 namespace Op
 
 variable {α : Type} [Storage α] [Context α]
 
-/-- The capability classification agrees with the table: for every operator with
-`op.hasRule = true`, `Op.rule?` at the capability record `caps` has a rule exactly when `caps` holds
-what the operator needs. -/
-theorem isSome_rule?_iff (caps : Op.Capabilities α) {ins outs : List Port} (op : Op ins outs)
-    (h : op.hasRule = true) :
+/-- An operator for which `Op.isRuleAdmissible` holds has a rule at the capability record `caps`
+exactly when `caps` holds what it needs. -/
+private theorem isSome_rule?_iff_of_isRuleAdmissible (caps : Op.Capabilities α)
+    {ins outs : List Port} (op : Op ins outs) (h : op.isRuleAdmissible = true) :
     (@Op.rule? α _ _ caps ins outs op).isSome = true ↔ op.need.Available caps := by
   obtain ⟨rounding, erf, inverseTrig, cbrt, nextafter, bits, special, frexp, fma, complex⟩ := caps
   cases op
   case div mode e => cases mode <;> cases e <;> first
     | exact iff_of_true rfl trivial
     | cases rounding <;> rfl
-    | simp [Op.hasRule] at h
+    | simp [Op.isRuleAdmissible] at h
   case gelu mode => cases mode <;> first | exact iff_of_true rfl trivial | cases erf <;> rfl
   case linear lead _ _ => exact iff_of_true (by cases lead <;> rfl) trivial
   case cast source => exact iff_of_true (by cases source <;> rfl) trivial
   case sqrt policy => exact iff_of_true (by cases policy <;> rfl) trivial
+  case softplus tail => exact iff_of_true (by cases tail <;> rfl) trivial
+  case clamp bounds bound _ =>
+    exact iff_of_true (by cases bounds <;> cases bound <;> rfl) trivial
   case custom => cases h
-  case decodeIndex => exact iff_of_true (Option.isSome_dite.2 (of_decide_eq_true h)) trivial
-  case scatter r _ _ e => cases e <;> cases r <;> first
+  case scatter r _ _ e => cases e <;> (try cases ‹Op.NumericElement›) <;> cases r <;> first
     | exact iff_of_true rfl trivial
-    | simp [Op.hasRule] at h
+    | simp [Op.isRuleAdmissible] at h
   case bitcast width source target =>
     cases source <;> cases target <;> first
       | exact iff_of_true rfl trivial
@@ -197,7 +222,8 @@ theorem isSome_rule?_iff (caps : Op.Capabilities α) {ins outs : List Port} (op 
         | none => rfl
         | some b => exact Option.isSome_dite.trans decide_eq_true_iff.symm
   all_goals (try cases ‹Op.Element›) <;> (try cases ‹Op.NumericElement›) <;>
-    (try cases ‹Tensor.ReduceOrder›) <;> first
+    (try cases ‹Tensor.ReduceOrder›) <;> (try cases ‹Op.PowExponent›) <;>
+    (try cases ‹Op.CrossEntropyInput›) <;> first
     | exact iff_of_true rfl trivial
     | cases rounding <;> rfl
     | cases erf <;> rfl
@@ -209,16 +235,27 @@ theorem isSome_rule?_iff (caps : Op.Capabilities α) {ins outs : List Port} (op 
     | cases fma <;> rfl
     | cases complex <;> rfl
 
-/-- Replacing the key of a random operator keeps the capability it needs. -/
-theorem need_withKey {ins outs : List Port} {op : Op ins outs} {f : UInt64 → Op ins outs}
-    (h : op.withKey? = some f) (key : UInt64) : (f key).need = op.need := by
-  cases op <;> cases h <;> rfl
+/-- An operator for which `Op.isRuleAdmissible` fails has no rule at any capability record. -/
+theorem rule?_eq_none_of_isRuleAdmissible_eq_false (caps : Op.Capabilities α) {ins outs : List Port}
+    (op : Op ins outs) (h : op.isRuleAdmissible = false) :
+    @Op.rule? α _ _ caps ins outs op = none := by
+  cases op
+  case custom => rfl
+  case div mode e => cases mode <;> cases e <;> first | rfl | cases h
+  case scatter r _ _ e => cases e <;> (try cases ‹Op.NumericElement›) <;> cases r <;> first
+    | rfl
+    | cases h
+  all_goals cases h
 
-/-- Replacing the key of a random operator keeps its wire tag. -/
-theorem encode_withKey_tag {ins outs : List Port} {op : Op ins outs} {f : UInt64 → Op ins outs}
-    (h : op.withKey? = some f) (key : UInt64) :
-    (Op.encode ⟨ins, outs, f key⟩).tag = (Op.encode ⟨ins, outs, op⟩).tag := by
-  cases op <;> cases h <;> rfl
+/-- The capability classification agrees with the table: `Op.rule?` at the capability record
+`caps` has a rule exactly when the operator has one in the table (`Op.isRuleAdmissible`) and `caps`
+holds what it needs. -/
+theorem isSome_rule?_iff (caps : Op.Capabilities α) {ins outs : List Port} (op : Op ins outs) :
+    (@Op.rule? α _ _ caps ins outs op).isSome = true ↔
+      op.isRuleAdmissible = true ∧ op.need.Available caps := by
+  cases h : op.isRuleAdmissible
+  · simp [rule?_eq_none_of_isRuleAdmissible_eq_false caps op h]
+  · simpa using isSome_rule?_iff_of_isRuleAdmissible caps op h
 
 end Op
 

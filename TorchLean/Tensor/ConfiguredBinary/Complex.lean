@@ -21,7 +21,7 @@ A configured format applies FloatLib's `ExecComplex` functions to the pair of pa
 `cos`, `tan`, `sinh`, `cosh`, `tanh`, `asin`, `acos`, `atan`, `asinh`, `acosh` and `atanh`, the
 functions of C23 7.3 and Annex G, rounded to nearest even. FloatLib proves that in an IEEE format,
 at a finite argument, each part of the result is the part of an exact result rounded once
-(`ExecComplex.exp_eq` to `ExecComplex.atanh_eq`), and that the exact result is `ComplexFn.value`
+(`ExecComplex.exp_eq` to `ExecComplex.atanh_eq`), and that the exact result is `ComplexFn.eval`
 of the argument (`ExecComplex.expExact_value` and the others, in
 `FloatLib.Floats.Formats.BinaryInterchange.Complex.Elementary.ValueProof`):
 
@@ -31,16 +31,17 @@ of the argument (`ExecComplex.expExact_value` and the others, in
   With that bit set the result is the mirror image, the limit from the other side (C23 7.3.3);
 * `asinh` where both sign bits are clear (`ExecComplex.asinhExact_value`). FloatLib extends it to
   the other quadrants by oddness and conjugation, and the principal expression is odd and commutes
-  with conjugation off `{i y : 1 < |y|}` (`ComplexFn.value_asinh_neg`,
-  `ComplexFn.value_asinh_conj`), so `asinh` is the value where the sign bits agree or off that
-  cut, and `asin`, which is `-i asinh (i z)` (`ComplexFn.value_asin`), where they differ or off
+  with conjugation off `{i y : 1 < |y|}` (`ComplexFn.eval_asinh_neg`,
+  `ComplexFn.eval_asinh_conj`), so `asinh` is the value where the sign bits agree or off that
+  cut, and `asin`, which is `-i asinh (i z)` (`ComplexFn.eval_asin`), where they differ or off
   `{x : 1 < |x|}`;
 * `acosh`: where the imaginary sign bit is clear (`ExecComplex.acoshExact_value`), and where it is
-  set off `(-∞, 1)`, by conjugation (`ComplexFn.value_acosh_conj`);
+  set off `(-∞, 1)`, by conjugation (`ComplexFn.eval_acosh_conj`);
 * `acos`: where the imaginary sign bit is clear `-i` times the expression of `acosh`
-  (`ExecComplex.acosExact_value`), which is `π / 2 - asin` off `(1, ∞)` (`ComplexFn.value_acos`),
+  (`ExecComplex.acosExact_value`), which is `π / 2 - asin` off `(1, ∞)` (`ComplexFn.eval_acos`),
   and where it is set the conjugate of that at `conj z`, which is `π / 2 - asin` off `(-∞, -1)`
-  (`ComplexFn.value_acos_lower`). On `(1, ∞)` the principal expression is the limit from below.
+  (`ComplexFn.eval_acos_of_im_nonpos`). On `(1, ∞)` the principal expression is the limit from
+  below.
 
 The power is FloatLib's `ExecComplex.pow`, C23's `cpow` (7.3.8.2, G.6.5.1), `exp (w log z)` with
 the cut of `log` on the negative real axis of the base. FloatLib proves that in an IEEE format, at

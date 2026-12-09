@@ -29,7 +29,7 @@ noncomputable section
 
 open scoped BigOperators
 
-namespace Tape.RealNode
+namespace Tape.LawfulNode
 
 /--
 Fixed affine node over arbitrary tensor shapes.
@@ -57,7 +57,8 @@ def affine {Γ : List Shape} {sIn sOut : Shape}
 def affineFDeriv {Γ : List Shape} {sIn sOut : Shape}
     (idx : Idx Γ sIn) (A : Vec (Shape.size sIn) →L[ℝ] Vec (Shape.size sOut))
     (b : Vec (Shape.size sOut)) :
-    FDerivCorrect (affine (Γ := Γ) (sIn := sIn) (sOut := sOut) idx A b).toNodeData () :=
+    Tape.NodeData.FDerivCorrect
+        (affine (Γ := Γ) (sIn := sIn) (sOut := sOut) idx A b).toNodeData () :=
   { deriv := fun _x => A.comp (CtxVec.getCLM (Γ := Γ) (s := sIn) idx)
     hasFDerivAt := by
       intro xV
@@ -72,7 +73,7 @@ def affineFDeriv {Γ : List Shape} {sIn sOut : Shape}
       intro xV dxV
       simp [affine, LawfulNode.jvpVec_ofFn, ContinuousLinearMap.comp_apply, CtxVec.getCLM_apply] }
 
-end Tape.RealNode
+end Tape.LawfulNode
 
 end
 

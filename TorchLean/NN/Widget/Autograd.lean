@@ -15,7 +15,7 @@ public import TorchLean.NN.Widget.Tensor
 import ProofWidgets.Component.HtmlDisplay
 
 /-!
-# Autograd
+# Autograd panels
 
 Infoview panels for the tapes and gradients of TorchLean's eager-mode autograd:
 
@@ -40,47 +40,30 @@ namespace TorchLean.Widget
 open Tape
 open UI
 
-/-- Build an uncolored DOT view of the tape graph. -/
-private def tapeDot {α : Type} [Storage α] (t : Tape (SomeTensor α)) : String :=
-  let header := "digraph Tape {\n  rankdir=LR;\n  node [shape=box,fontname=\"monospace\"];\n"
+/-- The DOT view of the tape graph. With `coloring := some (outId, hasGrad)` the nodes are filled:
+light red for the output node `outId`, light green for nodes where `hasGrad` holds, light yellow
+for other nodes that require a gradient, and light gray for the rest. -/
+private def tapeDot {α : Type} [Storage α] (t : Tape (SomeTensor α))
+    (coloring : Option (Nat × (Nat → Bool)) := none) : String :=
+  let style := if coloring.isSome then ",style=filled,fillcolor=\"#f7f7f7\"" else ""
+  let header :=
+    s!"digraph Tape \{\n  rankdir=LR;\n  node [shape=box,fontname=\"monospace\"{style}];\n"
   let pairs : List (Nat × Node (SomeTensor α)) := List.zip
       (List.range t.nodes.size) t.nodes.toList
   let nodes : List String :=
     pairs.map (fun (i, n) =>
       let name := n.name.getD ""
       let label := IR.dotEscape (if name = "" then s!"{i}" else s!"{i}: {name}")
-      s!"  n{i} [label=\"{label}\"];")
-  let edges : List String :=
-    pairs.flatMap (fun (i, n) => (n.parents.map (fun p => s!"  n{p} -> n{i};")).toList)
-  header ++ String.intercalate "\n" (nodes ++ edges) ++ "\n}\n"
-
-/-- The DOT view of the tape graph with fill colors: light red for the output node `outId`, light
-green for nodes where `hasGrad` holds, light yellow for other nodes that require a gradient, and
-light gray for the rest. -/
-private def tapeDotColored {α : Type} [Storage α] (t : Tape (SomeTensor α)) (outId
-    : Nat)
-    (hasGrad : Nat → Bool) : String :=
-  let header :=
-    "digraph Tape {\n" ++
-    "  rankdir=LR;\n" ++
-    "  node [shape=box,fontname=\"monospace\",style=filled,fillcolor=\"#f7f7f7\"];\n"
-  let pairs : List (Nat × Node (SomeTensor α)) := List.zip
-      (List.range t.nodes.size) t.nodes.toList
-  let nodes : List String :=
-    pairs.map (fun (i, n) =>
-      let name := n.name.getD ""
-      let labelBase := if name = "" then s!"{i}" else s!"{i}: {name}"
-      let label := IR.dotEscape labelBase
-      let fill :=
-        if i = outId then
-          "#ffdddd"
-        else if hasGrad i then
-          "#ddffea"
-        else if n.requiresGrad then
-          "#fff3cc"
-        else
-          "#f7f7f7"
-      s!"  n{i} [label=\"{label}\", fillcolor=\"{fill}\"];")
+      let fill := match coloring with
+        | none => ""
+        | some (outId, hasGrad) =>
+          let color :=
+            if i = outId then "#ffdddd"
+            else if hasGrad i then "#ddffea"
+            else if n.requiresGrad then "#fff3cc"
+            else "#f7f7f7"
+          s!", fillcolor=\"{color}\""
+      s!"  n{i} [label=\"{label}\"{fill}];")
   let edges : List String :=
     pairs.flatMap (fun (i, n) => (n.parents.map (fun p => s!"  n{p} -> n{i};")).toList)
   header ++ String.intercalate "\n" (nodes ++ edges) ++ "\n}\n"
@@ -96,7 +79,7 @@ private def nodeHtml {α : Type} [Storage α] [ToString α]
       {pill s!"shape={n.value.shape}"}
     </summary>
     <div style={json% {"margin-top": "8px", "padding-left": "10px"}}>
-      {packedTensorHtml (α := α) n.value}
+      {someTensorHtml (α := α) n.value}
     </div>
   </details>}
 
@@ -159,7 +142,7 @@ private def gradsTableHtml {α : Type} [Storage α] [ToString α] (t : Tape
               | some n => okBadge (n.name.getD "(unnamed)")}
           </summary>
           <div style={json% {"margin-top": "8px", "padding-left": "10px"}}>
-            {packedTensorHtml (α := α) g}
+            {someTensorHtml (α := α) g}
           </div>
         </details>})}
     </div>
@@ -207,10 +190,10 @@ show the tape, the gradient coverage, a DOT graph colored by coverage and every 
 When the backward pass fails, the panel shows the tape and the error message. -/
 def tapeGradsHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
     (t : Tape (SomeTensor α)) (outId : Nat) : ProofWidgets.Html :=
-  match Tape.backwardScalar (α := α) (t := t) outId with
+  match Tape.backward t outId with
   | .ok grads =>
       let hasGrad (i : Nat) : Bool := (grads.get? i).isSome
-      let dot := tapeDotColored (α := α) t outId hasGrad
+      let dot := tapeDot (α := α) t (some (outId, hasGrad))
       let dotPreview :=
         if dot.length <= 6000 then
           dot
@@ -241,7 +224,7 @@ def tapeGradsHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
         {tapeHtml (α := α) t}
         <div style={json% {"padding": "10px", "border":
           "1px solid var(--vscode-panel-border, #e5e5e5)", "border-radius": "10px"}}>
-          {errBadge "backwardScalar failed"} {monospace msg}
+          {errBadge "backward failed"} {monospace msg}
         </div>
       </div>}
 
@@ -302,7 +285,7 @@ def tapeTraceHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
                 <div>
                   {pill "forward value"}
                   <div style={json% {"margin-top": "6px"}}>
-                    {packedTensorHtml (α := α) node.value}
+                    {someTensorHtml (α := α) node.value}
                   </div>
                 </div>
                 {match g? with
@@ -310,14 +293,14 @@ def tapeTraceHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
                   | some g =>
                       jsx%{<div>
                         {pill "upstream dL/dy"}
-                        <div style={json% {"margin-top": "6px"}}>{packedTensorHtml (α := α) g}</div>
+                        <div style={json% {"margin-top": "6px"}}>{someTensorHtml (α := α) g}</div>
                       </div>}}
                 {match (if node.requiresGrad then g? else none) with
                   | none =>
                       if node.requiresGrad then ProofWidgets.Html.text ""
                       else jsx%{<div>{pill "VJP skipped (requiresGrad=false)"}</div>}
                   | some g =>
-                      match node.backward g with
+                      match node.contributions id g with
                       | .error msg =>
                           jsx%{<div>{errBadge "VJP failed"} <span style={json% {"margin-left":
                             "8px"}}>{monospace msg}</span></div>}
@@ -328,7 +311,7 @@ def tapeTraceHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
                                 <summary>{monospace s!"parent {pid}"} {pill
                                   s!"shape={pg.shape}"}</summary>
                                 <div style={json% {"margin-top": "6px", "padding-left": "10px"}}>
-                                  {packedTensorHtml (α := α) pg}
+                                  {someTensorHtml (α := α) pg}
                                 </div>
                               </details>})
                           ;

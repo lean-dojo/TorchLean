@@ -4,21 +4,24 @@ The data examples run both sides of TorchLean's data boundary. Python downloads 
 ecosystem formats. Lean loads `.npy`, numeric CSV, or text, checks the declared shape, and
 produces typed datasets.
 
-For the API design and source types, read `TorchLean/NN/Data/README.md`.
+`Loaders/` holds the three loader commands, `SamplePaths.lean` and `RealPaths.lean` the default
+paths of the local fixtures and of the downloaded datasets, and `prepare_fno1d_burgers.py` and
+`plot_fno1d_burgers.py` prepare the data of the FNO Burgers example and plot its predictions.
 
-## A Small Local Run
+## An example
 
-To see both sides of the data boundary without downloading a dataset, generate the local fixtures
-and run the three loader commands:
+To see both sides of the boundary without downloading a dataset, generate the local fixtures and
+run the loaders:
 
 ```bash
 python3 TorchLeanExamples/Data/generate_small_data.py
 scripts/lake.sh exe torchlean data_csv
 scripts/lake.sh exe torchlean data_npy
-scripts/lake.sh exe torchlean data_cifar10 --check-only --epochs 1 --batch 4 --train-size 8 --n-total 20
+scripts/lake.sh exe torchlean data_cifar10 --check-only \
+  --epochs 1 --batch 4 --train-size 8 --n-total 20
 ```
 
-The generator writes these git-ignored fixtures:
+The generator writes these git-ignored fixtures next to itself:
 
 | Task | Files | Shape |
 | --- | --- | --- |
@@ -26,26 +29,23 @@ The generator writes these git-ignored fixtures:
 | tensor regression | `small_regression_{X,y}.npy` | `(25, 2)`, `(25, 1)` |
 | image classification | `small_cifar10like_{X,y}.npy` | `(200, 3, 32, 32)`, `(200,)` |
 
-## Real Example Data
+`data_csv` and `data_npy` train a small regression on them, and `data_cifar10 --check-only` checks
+the paths, the tensor shapes and the split without training.
+
+## Building and using them
+
+The download script fills `data/real/` for the MLP, vision, sequence, and forecasting examples:
 
 ```bash
 python3 scripts/datasets/download_example_data.py --auto-mpg --cifar10 --tiny-shakespeare
 python3 scripts/datasets/download_example_data.py --household-power --household-power-windows 512
 ```
 
-The download script fills `data/real/` for the MLP, vision, sequence, and forecasting examples. Each
-model command's `--help` lists its data flags, and a missing file stops the command with a
-preparation hint.
+Each model command that reads these files lists its data flags in its `--help`, and a missing file
+stops the command with a preparation hint.
 
-## Convert Other Formats
-
-Use the converter for `.pt`, `.npz`, `.mat`, image folders, and other Python-side sources:
-
-```bash
-python3 scripts/datasets/torchlean_data_convert.py --help
-```
-
-A typical paired export is:
+The converter handles `.pt`, `.npz`, `.mat`, image folders, and other Python-side sources
+(`python3 scripts/datasets/torchlean_data_convert.py --help`). A paired export is:
 
 ```bash
 python3 scripts/datasets/torchlean_data_convert.py tensor \
@@ -58,19 +58,8 @@ With `--manifest`, the converter writes a JSON sidecar next to each array (`X.np
 that records the source file, the key, the shape, and the dtype. Lean checks each array's shape
 against the shape declared in the Lean code before it builds a dataset.
 
-## Lean Side
-
-Application code imports:
-
-```lean
-import TorchLean.NN.Data.CausalLM
-open TorchLean
-```
-
-`TorchLean.NN.Data.Dataset` provides every source below except text, which needs
-`TorchLean.NN.Data.CausalLM`.
-
-Use the source that matches the boundary:
+In Lean, `TorchLean.NN.Data.Dataset` provides every source below except text, which needs
+`TorchLean.NN.Data.CausalLM`:
 
 | Boundary | Source |
 | --- | --- |
@@ -82,13 +71,13 @@ Use the source that matches the boundary:
 | text | `Data.CausalLM.byteSamples`, `Data.CausalLM.tokenBatch` |
 
 Class labels are numeric ids, each checked against the class count (`Fin classes`) before
-one-hot conversion. The resulting sample shape is part of `Trainer.Dataset input target`.
+one-hot conversion. The resulting sample shape is part of `Data.Dataset input target`.
 
-## Boundary Rule
+## Documentation
 
-Training data may be shuffled and summarized by logs. Verification fixtures should be small and
-reproducible, and they should state their ordering and tolerances. When an exported prediction
-becomes a verification input, document the command that produced it and the checker that
-consumes it.
+[`TorchLean/NN/Data`](../../TorchLean/NN/Data/README.md) describes the data API and its source
+types, and the guide's [data page][data] walks from files to typed minibatches. Public datasets
+and third-party artifacts are listed in
+[docs/THIRD_PARTY_NOTICES.md](../../docs/THIRD_PARTY_NOTICES.md).
 
-List every public dataset and third-party artifact in `docs/THIRD_PARTY_NOTICES.md`.
+[data]: https://lean-dojo.github.io/TorchLean/blueprint/Machine-Learning-and-Training/Data-and-Loaders/

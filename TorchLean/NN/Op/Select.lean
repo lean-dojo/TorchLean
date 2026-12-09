@@ -65,7 +65,7 @@ def sliceSource (h : Shape.SliceValid s dims starts stops steps)
 
 /-- A slice is the pullback of its input along `sliceSource`. -/
 theorem slice_eq_pull (h : Shape.SliceValid s dims starts stops steps) (x : Tensor ℝ s) :
-    slice x dims starts stops steps h = Rep.pull (sliceSource h) x :=
+    slice x dims starts stops steps h = Tensor.pull (sliceSource h) x :=
   rfl
 
 /-- The index of `sliceSource h c` along `e` is the start plus the step times the index of `c`. -/
@@ -112,7 +112,7 @@ theorem sum_ite_sliceSource_eq (h : Shape.SliceValid s dims starts stops steps)
 noncomputable def sliceCLM (dims : List (Fin s.rank)) (starts stops steps : List Nat)
     (h : Shape.SliceValid s dims starts stops steps) :
     Tensor ℝ s →L[ℝ] Tensor ℝ (s.slice dims starts stops steps) :=
-  Rep.pullCLM (sliceSource h)
+  Tensor.pullCLM (sliceSource h)
 
 /-- `sliceCLM dims starts stops steps h` applied to `y` is the slice of `y`. -/
 @[simp] theorem sliceCLM_apply (h : Shape.SliceValid s dims starts stops steps) (y : Tensor ℝ s) :
@@ -123,13 +123,13 @@ noncomputable def sliceCLM (dims : List (Fin s.rank)) (starts stops steps : List
 it is the fiber sum along `sliceSource`. -/
 theorem sliceBackward_eq_sumFibers (h : Shape.SliceValid s dims starts stops steps)
     (δ : Tensor ℝ (s.slice dims starts stops steps)) :
-    sliceBackward dims starts stops steps δ = Rep.sumFibers (sliceSource h) δ := by
+    sliceBackward dims starts stops steps δ = Tensor.sumFibers (sliceSource h) δ := by
   have hr := s.rank_slice dims starts stops steps
   have key : ∀ a b m : Nat, 0 < b → a ≤ m → (m - a) % b = 0 → a + b * ((m - a) / b) = m :=
     fun a b m _ ham hmod => by
       rw [Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hmod), Nat.add_sub_cancel' ham]
-  refine Rep.ext fun c => ?_
-  rw [sliceBackward, Rep.sumFibers, Rep.get_ofFn, Rep.get_ofFn]
+  refine Tensor.ext fun c => ?_
+  rw [sliceBackward, Tensor.sumFibers, Tensor.get_ofCoordFn, Tensor.get_ofCoordFn]
   split_ifs with hc
   · refine (sum_ite_sliceSource_eq h δ ?_).symm
     apply Shape.Coord.ext_index
@@ -154,7 +154,7 @@ theorem inner_slice (h : Shape.SliceValid s dims starts stops steps) (u : Tensor
     (δ : Tensor ℝ (s.slice dims starts stops steps)) :
     ⟪slice u dims starts stops steps h, δ⟫ = ⟪u, sliceBackward dims starts stops steps δ⟫ := by
   rw [slice_eq_pull, sliceBackward_eq_sumFibers h]
-  exact Rep.inner_pull_sumFibers _ u δ
+  exact Tensor.inner_pull_sumFibers _ u δ
 
 end Slice
 
@@ -164,14 +164,14 @@ end Slice
 map: the slope map that scales a kept entry by `(1 - p)⁻¹` and a dropped entry by zero, and every
 entry by zero when `p ≥ 1`. -/
 noncomputable def maskedCLM (p : ℝ) (mask : Tensor Bool s) : Tensor ℝ s →L[ℝ] Tensor ℝ s :=
-  Op.slopeCLM fun c => if Context.geBool p 1 then 0 else if mask c then (1 - p)⁻¹ else 0
+  Tensor.slopeCLM fun c => if Context.isAtLeast p 1 then 0 else if mask c then (1 - p)⁻¹ else 0
 
 /-- `maskedCLM p mask` applied to `y` is `Dropout.masked p mask y`. -/
 @[simp] theorem maskedCLM_apply (p : ℝ) (mask : Tensor Bool s) (y : Tensor ℝ s) :
     maskedCLM p mask y = Dropout.masked p mask y := by
-  refine Rep.ext fun c => ?_
+  refine Tensor.ext fun c => ?_
   rw [maskedCLM, Op.slopeCLM_apply, Dropout.masked]
-  by_cases hp : Context.geBool p 1
+  by_cases hp : Context.isAtLeast p 1
   · rw [ite_eq_left hp, ite_eq_left hp, zero_mul, full_apply]
   · rw [ite_eq_right hp, ite_eq_right hp, zipWith_apply]
     by_cases hm : mask c
@@ -196,16 +196,6 @@ def embeddingSource (indices : Tensor (Fin num) t) (c : (t ++ [dim]).Coord) :
     Shape.Coord [num, dim] :=
   (indices (Shape.Coord.appendEquiv t [dim] c).1, (Shape.Coord.appendEquiv t [dim] c).2)
 
-/-- Splitting a coordinate reindexed along `t ++ e = t ++ e'` gives the same leading part. -/
-private theorem appendEquiv_reindexEq_fst {t e e' : Shape} (h : t ++ e = t ++ e')
-    (c : (t ++ e).Coord) :
-    (Shape.Coord.appendEquiv t e' (Shape.Coord.reindexEq h c)).1 =
-      (Shape.Coord.appendEquiv t e c).1 := by
-  refine Shape.Coord.ext_index fun k hk => ?_
-  rw [Shape.Coord.index_appendEquiv_fst _ _ _ k (by rwa [← Shape.rank_eq_length]),
-    Shape.Coord.index_reindexEq,
-    Shape.Coord.index_appendEquiv_fst _ _ _ k (by rwa [← Shape.rank_eq_length])]
-
 /-- Splitting a coordinate reindexed along `t ++ e = t ++ e'` gives a trailing part with the same
 indices. -/
 private theorem index_appendEquiv_reindexEq_snd {t e e' : Shape} (h : t ++ e = t ++ e')
@@ -219,15 +209,16 @@ private theorem index_appendEquiv_reindexEq_snd {t e e' : Shape} (h : t ++ e = t
 theorem embedding_apply {α : Type} [Storage α] (w : Tensor α [num, dim])
     (indices : Tensor (Fin num) t) (c : (t ++ [dim]).Coord) :
     embedding w indices c = w (embeddingSource indices c) := by
-  simp only [embedding, gather, Rep.pull_apply]
-  refine congrArg (Rep.get w) (Shape.Coord.ext_index fun k hk => ?_)
+  simp only [embedding, gather, Tensor.pull_apply]
+  refine congrArg (Tensor.get w) (Shape.Coord.ext_index fun k hk => ?_)
   rw [Shape.GatherValid.source, Shape.Coord.index_ofFun, dite_eq_left hk]
   match k, hk with
   | 0, hk =>
     split
     · erw [Fin.val_cast, Tensor.map_apply]
       rw [Fin.val_cast]
-      exact congrArg (fun u => (Rep.get indices u).val) (appendEquiv_reindexEq_fst _ c)
+      exact congrArg (fun u => (Tensor.get indices u).val)
+        (Shape.Coord.appendEquiv_reindexEq_fst _ c)
     · rename_i ha
       exact absurd (List.mem_singleton_self _) ha
   | 1, hk =>
@@ -244,8 +235,8 @@ theorem embedding_apply {α : Type} [Storage α] (w : Tensor α [num, dim])
 /-- An embedding reads its table through `embeddingSource`. -/
 theorem embedding_eq_pull {α : Type} [Storage α] (w : Tensor α [num, dim])
     (indices : Tensor (Fin num) t) :
-    embedding w indices = Rep.pull (embeddingSource indices) w :=
-  Rep.ext fun c => by rw [embedding_apply, Rep.pull_apply]
+    embedding w indices = Tensor.pull (embeddingSource indices) w :=
+  Tensor.ext fun c => by rw [embedding_apply, Tensor.pull_apply]
 
 /-- A left fold from zero that adds `f i` at each `i` is the sum of `f`. -/
 private theorem foldl_add_eq_sum {β : Type} [AddCommMonoid β] {n : Nat} (step : β → Fin n → β)
@@ -259,10 +250,10 @@ private theorem foldl_add_eq_sum {β : Type} [AddCommMonoid β] {n : Nat} (step 
 `embeddingSource`. -/
 theorem embeddingBackward_eq_sumFibers (indices : Tensor (Fin num) t)
     (δ : Tensor ℝ (t ++ [dim])) :
-    embeddingBackward indices δ = Rep.sumFibers (embeddingSource indices) δ := by
-  refine Rep.ext fun c => ?_
+    embeddingBackward indices δ = Tensor.sumFibers (embeddingSource indices) δ := by
+  refine Tensor.ext fun c => ?_
   obtain ⟨a, b, ⟨⟩⟩ := c
-  simp only [embeddingBackward, scatter, Rep.sumFibers, Rep.get_ofFn]
+  simp only [embeddingBackward, scatter, Tensor.sumFibers, Tensor.get_ofCoordFn]
   erw [full_apply]
   refine (foldl_add_eq_sum _ (fun i => if indices (Shape.Coord.unlinearize i) = a then
       δ ((Shape.Coord.appendEquiv t [dim]).symm (Shape.Coord.unlinearize i, (b, PUnit.unit)))
@@ -294,7 +285,7 @@ theorem embeddingBackward_eq_sumFibers (indices : Tensor (Fin num) t)
 /-- The real embedding with fixed indices, as a continuous linear map of the table. -/
 noncomputable def embeddingCLM (indices : Tensor (Fin num) t) :
     Tensor ℝ [num, dim] →L[ℝ] Tensor ℝ (t ++ [dim]) :=
-  Rep.pullCLM (embeddingSource indices)
+  Tensor.pullCLM (embeddingSource indices)
 
 /-- `embeddingCLM indices` applied to `w` is `embedding w indices`. -/
 @[simp] theorem embeddingCLM_apply (indices : Tensor (Fin num) t) (w : Tensor ℝ [num, dim]) :
@@ -306,7 +297,7 @@ theorem inner_embedding (indices : Tensor (Fin num) t) (w : Tensor ℝ [num, dim
     (δ : Tensor ℝ (t ++ [dim])) :
     ⟪embedding w indices, δ⟫ = ⟪w, embeddingBackward indices δ⟫ := by
   rw [embedding_eq_pull, embeddingBackward_eq_sumFibers]
-  exact Rep.inner_pull_sumFibers _ w δ
+  exact Tensor.inner_pull_sumFibers _ w δ
 
 end Embedding
 
@@ -330,9 +321,9 @@ theorem gather_eq_pull {α : Type} [Storage α] (x : Tensor α s)
     (h : Shape.GatherValid s t dims batchDims) (tuples : Tensor (Einops.AxisTuple s.extent dims) t)
     (hout : t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst) =
       t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst)) :
-    gather x dims batchDims tuples _ h hout = Rep.pull (gatherSource h tuples) x :=
-  Rep.ext fun c => by
-    simp only [gather_apply, Rep.pull_apply, Shape.Coord.reindexEq_self, gatherSource]
+    gather x dims batchDims tuples _ h hout = Tensor.pull (gatherSource h tuples) x :=
+  Tensor.ext fun c => by
+    simp only [gather_apply, Tensor.pull_apply, Shape.Coord.reindexEq_self, gatherSource]
 
 /-- Along a remaining axis, the coordinate `h.source p ct cr` holds the index of `cr` there. -/
 private theorem get_source_otherAxes (h : Shape.GatherValid s t dims batchDims)
@@ -371,7 +362,7 @@ private theorem gatherSources_apply_eq_source (h : Shape.GatherValid s t dims ba
     Op.gatherSources h tuples u = some fun k =>
       Shape.Coord.get (h.source (tuples u) u cr) ((dims ++ batchDims.map Prod.fst).get k) := by
   obtain ⟨hdims, hfst, hdisj⟩ := List.nodup_append.mp h.nodup
-  rw [Op.gatherSources, Rep.get_ofFn]
+  rw [Op.gatherSources, Tensor.get_ofCoordFn]
   refine congrArg some (funext fun k => Fin.ext ?_)
   rw [Shape.GatherValid.source, Shape.Coord.get_ofFun]
   by_cases hk : k.val < dims.length
@@ -443,10 +434,11 @@ the tuples of `Op.gatherSources`, is the sum over the fibers of `gatherSource`. 
 theorem scatter_gatherSources_eq_sumFibers (h : Shape.GatherValid s t dims batchDims)
     (tuples : Tensor (Einops.AxisTuple s.extent dims) t)
     (δ : Tensor ℝ (t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst))) :
-    scatter .sum (full s 0) (dims ++ batchDims.map Prod.fst) (Op.gatherSources h tuples) δ =
-      Rep.sumFibers (gatherSource h tuples) δ := by
-  refine Rep.ext fun c => ?_
-  simp only [scatter, Rep.sumFibers, Rep.get_ofFn]
+    scatter (.reduce .sum) (full s 0) (dims ++ batchDims.map Prod.fst) (Op.gatherSources h tuples)
+        δ =
+      Tensor.sumFibers (gatherSource h tuples) δ := by
+  refine Tensor.ext fun c => ?_
+  simp only [scatter, Tensor.sumFibers, Tensor.get_ofCoordFn]
   erw [full_apply]
   refine (foldl_add_eq_sum _ (fun i =>
       if Op.gatherSources h tuples (Shape.Coord.unlinearize i) =
@@ -488,7 +480,7 @@ theorem scatter_gatherSources_eq_sumFibers (h : Shape.GatherValid s t dims batch
 noncomputable def gatherCLM (h : Shape.GatherValid s t dims batchDims)
     (tuples : Tensor (Einops.AxisTuple s.extent dims) t) :
     Tensor ℝ s →L[ℝ] Tensor ℝ (t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst)) :=
-  Rep.pullCLM (gatherSource h tuples)
+  Tensor.pullCLM (gatherSource h tuples)
 
 /-- `gatherCLM h tuples` applied to `y` is the gather of `y` at `tuples`. -/
 @[simp] theorem gatherCLM_apply (h : Shape.GatherValid s t dims batchDims)
@@ -503,10 +495,10 @@ theorem inner_gather (h : Shape.GatherValid s t dims batchDims)
     (tuples : Tensor (Einops.AxisTuple s.extent dims) t) (u : Tensor ℝ s)
     (δ : Tensor ℝ (t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst))) :
     ⟪gather u dims batchDims tuples (t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst)) h, δ⟫ =
-      ⟪u, scatter .sum (full s 0) (dims ++ batchDims.map Prod.fst)
+      ⟪u, scatter (.reduce .sum) (full s 0) (dims ++ batchDims.map Prod.fst)
         (Op.gatherSources h tuples) δ⟫ := by
   rw [gather_eq_pull, scatter_gatherSources_eq_sumFibers]
-  exact Rep.inner_pull_sumFibers _ u δ
+  exact Tensor.inner_pull_sumFibers _ u δ
 
 end Gather
 
@@ -532,7 +524,7 @@ theorem slice (dims : List (Fin s.rank)) (starts stops steps : List Nat)
 
 /-- The masked input of dropout with a fixed probability and mask, pulled back by itself. -/
 @[fun_prop]
-theorem masked (p : ℝ) (mask : Tensor Bool s) (hf : HasPullbackAt f Df bf x) :
+theorem dropoutMasked (p : ℝ) (mask : Tensor Bool s) (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => Dropout.masked p mask (f y)) ((maskedCLM p mask).comp Df)
       (fun δ => bf (Dropout.masked p mask δ)) x := by
   simpa only [maskedCLM_apply] using
@@ -560,11 +552,11 @@ theorem gather {t : Shape} (dims : List (Fin s.rank)) (batchDims : List (Fin s.r
       (fun y => Tensor.gather (f y) dims batchDims tuples
         (t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst)) h)
       ((gatherCLM h tuples).comp Df)
-      (fun δ => bf (Tensor.scatter .sum (Tensor.full s 0) (dims ++ batchDims.map Prod.fst)
+      (fun δ => bf (Tensor.scatter (.reduce .sum) (Tensor.full s 0) (dims ++ batchDims.map Prod.fst)
         (Op.gatherSources h tuples) δ)) x := by
   simpa only [gatherCLM_apply] using
     clm (gatherCLM h tuples)
-      (Tensor.scatter .sum (Tensor.full s 0) (dims ++ batchDims.map Prod.fst)
+      (Tensor.scatter (.reduce .sum) (Tensor.full s 0) (dims ++ batchDims.map Prod.fst)
         (Op.gatherSources h tuples))
       (fun u δ => by rw [gatherCLM_apply, inner_gather]) hf
 
@@ -575,15 +567,15 @@ pullback sends the two parts of `selectBackward` to `bf` and `bg`. -/
 theorem select (cond : Tensor Bool s) {g : E → Tensor ℝ s} {Dg : E →L[ℝ] Tensor ℝ s}
     {bg : Tensor ℝ s → E} (hf : HasPullbackAt f Df bf x) (hg : HasPullbackAt g Dg bg x) :
     HasPullbackAt (fun y => Tensor.select cond (f y) (g y))
-      ((Op.slopeCLM fun c => if cond c then 1 else 0).comp Df +
-        (Op.slopeCLM fun c => if cond c then 0 else 1).comp Dg)
+      ((Tensor.slopeCLM fun c => if cond c then 1 else 0).comp Df +
+        (Tensor.slopeCLM fun c => if cond c then 0 else 1).comp Dg)
       (fun δ => bf (Tensor.selectBackward cond δ).1 + bg (Tensor.selectBackward cond δ).2) x := by
-  have h₀ : ∀ δ, Op.slopeCLM (fun c => if cond c then 1 else 0) δ =
+  have h₀ : ∀ δ, Tensor.slopeCLM (fun c => if cond c then 1 else 0) δ =
       (Tensor.selectBackward cond δ).1 := fun δ =>
-    Rep.ext fun c => by cases hc : cond c <;> simp [Tensor.selectBackward, Tensor.map, hc]
-  have h₁ : ∀ δ, Op.slopeCLM (fun c => if cond c then 0 else 1) δ =
+    Tensor.ext fun c => by cases hc : cond c <;> simp [Tensor.selectBackward, Tensor.map, hc]
+  have h₁ : ∀ δ, Tensor.slopeCLM (fun c => if cond c then 0 else 1) δ =
       (Tensor.selectBackward cond δ).2 := fun δ =>
-    Rep.ext fun c => by cases hc : cond c <;> simp [Tensor.selectBackward, Tensor.map, hc]
+    Tensor.ext fun c => by cases hc : cond c <;> simp [Tensor.selectBackward, Tensor.map, hc]
   refine (pointwise₂ (d₀ := fun c => if cond c then 1 else 0)
     (d₁ := fun c => if cond c then 0 else 1) (Tensor.select cond)
     (fun c p => if cond c then p.1 else p.2) (fun y z c => Tensor.select_apply cond y z c)
@@ -593,6 +585,8 @@ theorem select (cond : Tensor Bool s) {g : E → Tensor ℝ s} {Dg : E →L[ℝ]
   · simpa [hc] using hasFDerivAt_fst
 
 end HasPullbackAt
+
+namespace Op
 
 /-! ## Certificates -/
 
@@ -701,5 +695,7 @@ theorem select_prod_backward_eq_adjoint {s : Shape} (cond : Tensor Bool s) (x y 
           (cond, p.fst, p.snd, ())).1)
         (WithLp.toLp 2 (x, y))).adjoint δ := by
   op_deriv
+
+end Op
 
 end TorchLean

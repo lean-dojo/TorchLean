@@ -33,10 +33,11 @@ original image.
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 open TorchLean.Shape (size)
 
-namespace TorchLean.Examples.MAE
+namespace TorchLeanExamples.Models.Generative.MAE
+open TorchLean
+open TorchLeanExamples.Models.TrainCommand
 
 /-- Command name used in error messages and CLI output. -/
 def exeName : String := "mae"
@@ -63,10 +64,10 @@ def patchHeight : Nat := 2
 def patchWidth : Nat := 2
 
 /-- Patch stride, equal to the patch size so that patches do not overlap. -/
-def stride : Nat := 2
+def patchStride : Nat := 2
 
 /-- Zero padding around the image before patch extraction. -/
-def padding : Nat := 0
+def patchPadding : Nat := 0
 
 /-- Width of each patch token after projection into the encoder stream. -/
 def modelWidth : Nat := 4
@@ -95,13 +96,13 @@ masking and attention to act across patches.
 -/
 abbrev modelConfig : nn.MaskedPatchReconstructor.Config 2 :=
   { encoder :=
-      { inputChannels := inputChannels
+      { inChannels := inputChannels
         spatial := [cropHeight, cropWidth]
         patchEmbedding :=
           { outChannels := modelWidth
-            kernelSize := [patchHeight, patchWidth]
-            stride := [stride, stride]
-            padding := [padding, padding] }
+            kernel := ![patchHeight, patchWidth]
+            stride := ![patchStride, patchStride]
+            padLow := ![patchPadding, patchPadding] }
         headCount := attentionHeads
         headWidth := attentionHeadWidth
         feedForwardWidth := feedForwardWidth }
@@ -129,21 +130,21 @@ def maskBlocks : Tensor (Option Nat) [3] :=
   [none, some patchHeight, some patchWidth]
 
 /-- Batch shape used by this training example. -/
-abbrev batch : Shape := [batchSize]
+abbrev batchShape : Shape := [batchSize]
 
 /-- Input shape: a batch of cropped CIFAR images. -/
-abbrev input := modelConfig.encoder.inputShape batch
+abbrev inputShape := modelConfig.encoder.inputShape batchShape
 
 /-- Output shape: flattened image reconstruction. -/
-abbrev output := modelConfig.outputShape batch
+abbrev outputShape := modelConfig.outputShape batchShape
 
 /--
 Construct the trainable model from the public self-supervised model API.
 
 The example only picks the configuration, loads the data and trains it.
 -/
-def model : nn.Builder (nn.Sequential input output) :=
-  nn.maskedPatchReconstructor modelConfig batch
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
+  nn.maskedPatchReconstructor modelConfig batchShape
 
 /--
 Turn a cropped CIFAR batch into an MAE training sample.
@@ -153,17 +154,17 @@ flattened to a vector because the decoder head predicts a batched matrix.
 -/
 def sample
     (b : Sample.Supervised Float
-      [batchSize, modelConfig.encoder.inputChannels, cropHeight, cropWidth]
+      [batchSize, modelConfig.encoder.inChannels, cropHeight, cropWidth]
       [batchSize, RealData.cifarClasses]) :
-    Except String (Sample.Supervised Float input output) := do
+    Except String (Sample.Supervised Float inputShape outputShape) := do
   let sample ←
     SelfSupervised.BlockMAE.sample [batchSize]
-      (dataShape := [modelConfig.encoder.inputChannels, cropHeight, cropWidth])
+      (dataShape := [modelConfig.encoder.inChannels, cropHeight, cropWidth])
       modelConfig.outputWidth maskBlocks maskPeriod maskOffset b.input
   pure <| by
-    simpa [input, output,
+    simpa [inputShape, outputShape,
       nn.MaskedPatchReconstructor.Config.outputShape,
-      nn.ViT.EncoderConfig.inputShape, batch, modelConfig] using sample
+      nn.ViT.EncoderConfig.inputShape, batchShape, modelConfig] using sample
 
 /--
 Reconstruction weights `1/k` on the `k` hidden coordinates of a sample and zero elsewhere,
@@ -173,7 +174,7 @@ Here `k = 12` (one `2×2` patch in three channels), and with the singleton batch
 to one.
 -/
 def lossWeights {α : Type} [Storage α] [Zero α] [RatCast α] :
-    Tensor α output :=
+    Tensor α outputShape :=
   Tensor.repeatAxis 0 batchSize <|
     SelfSupervised.BlockMAE.reconstructionWeights
       (dataShape := [inputChannels, cropHeight, cropWidth]) maskBlocks maskPeriod maskOffset
@@ -181,28 +182,27 @@ def lossWeights {α : Type} [Storage α] [Zero α] [RatCast α] :
 /-- Mean squared reconstruction error over hidden coordinates only. -/
 def loss {α : Type}
     [Storage α] [Context α] :
-    Program α [output, output] ([] : Shape) :=
+    Program α [outputShape, outputShape] ([] : Shape) :=
   fun {m} _ _ prediction target =>
     show m (Ops.Ref (m := m) (α := α) ([] : Shape)) from do
       let weights ← Ops.const
-        (m := m) (α := α) (s := output) (lossWeights (α := α))
-      Loss.mseWeighted (m := m) (α := α) (s := output) prediction target weights
+        (m := m) (α := α) (s := outputShape) (lossWeights (α := α))
+      Loss.mse (m := m) (α := α) (s := outputShape) prediction target (reduction := .sum)
+        (weight := some weights)
 
 /--
 One-sample dataset for masked-image reconstruction, built from the first CIFAR batch.
 
-The batch is read as `Float`, cropped and masked, and `Data.defer` casts it to the runtime's scalar
-type when the trainer materializes the dataset.
+The batch is read as `Float`, cropped and masked, and `Data.fromSampleIO` casts it to the runtime's
+scalar type when the trainer materializes the dataset.
 -/
-def data (flags : Training.Options NPY.Options) (seed : Nat) :
-    Trainer.Dataset input output :=
-  Data.defer do
-    let sampleBatch ←
-      RealData.loadCifarBatch exeName batchSize flags.data.nRows seed
-        flags.data.xPath flags.data.yPath
+def dataset (flags : Options.Training Options.NPY) (seed : Nat) :
+    Data.Dataset inputShape outputShape :=
+  Data.fromSampleIO do
+    let loader ← RealData.cifar10.loader exeName batchSize seed flags.data
+    let sampleBatch ← CLI.orThrow exeName <| Data.Loader.firstBatch exeName loader
     let cropped ← CLI.orThrow exeName <|
-      RealData.cropCifarBatch
-        batchSize cropHeight cropWidth sampleBatch
+      Data.Image.cropSample? cropHeight cropWidth sampleBatch
     CLI.orThrow exeName (sample cropped)
 
 /--
@@ -210,24 +210,21 @@ Train the compact MAE model with the public `Trainer` and Adam.
 
 Before training it rejects a mask that hides no coordinate and checks that both CIFAR files exist.
 -/
-def train (runtime : Session.Config) (flags : Training.Options NPY.Options) :
-    IO (Trainer.Result input output) := do
+def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
+    IO (Trainer.TrainedModel inputShape outputShape) := do
   let mask := SelfSupervised.BlockMAE.hiddenMask
     (dataShape := [inputChannels, cropHeight, cropWidth]) maskBlocks maskPeriod maskOffset
   if (mask.map fun hidden => if hidden then (1 : Nat) else 0).sum == 0 then
     throw <| IO.userError s!"{exeName}: the configured mask hides no reconstruction coordinates"
-  Data.requirePairedFiles exeName
-    "CIFAR-10 images" flags.data.xPath
-    "CIFAR-10 labels" flags.data.yPath
-    RealData.missingCifarHint
+  RealData.cifar10.requireFiles exeName flags.data
   let trainer :=
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := custom loss }
+          objective := .custom "mae" loss }
   trainer.train
-    (data flags runtime.seed)
-    (flags.training.trainOptions
+    (dataset flags runtime.seed)
+    (flags.training.toTrainOptions
       (logTitle := "MAE CIFAR masked reconstruction")
       (logNotes := RealData.trainingNotes "cifar10" batchSize flags
         #[s!"maskPeriod={maskPeriod}", s!"maskOffset={maskOffset}"]))
@@ -243,9 +240,9 @@ Useful flags:
 -/
 def main (args : List String) : IO UInt32 :=
   NPY.train exeName args
-    (fun rest => Training.Options.parse exeName rest defaultLogPath 10 1e-3
-      (parseData := RealData.parseCifar))
+    (fun rest => Options.Training.parse exeName rest defaultLogPath 10 1e-3
+      (parseData := RealData.parseCIFAR))
     (Training.banner exeName "CIFAR masked reconstruction")
     train (fun result => result.printSummary)
 
-end TorchLean.Examples.MAE
+end TorchLeanExamples.Models.Generative.MAE

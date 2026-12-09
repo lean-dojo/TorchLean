@@ -431,7 +431,7 @@ private def compileInputProductAtOutput
                       viewArray[operandIndex]!
                   let certifiedInputValue ←
                     withTransparency .all <|
-                      mkAppM ``Tensor.Rep.getFlat #[
+                      mkAppM ``Tensor.getFlat #[
                         tensorArray[operandIndex]!, certifiedInputIndex]
                   inputReadBindings :=
                     inputReadBindings.concat

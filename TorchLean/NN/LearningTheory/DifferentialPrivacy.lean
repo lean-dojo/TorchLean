@@ -11,9 +11,9 @@ public import Mathlib.MeasureTheory.Measure.ProbabilityMeasure
 /-!
 # Differential privacy (learning theory)
 
-*Differential privacy* (DP) for TorchLean’s learning-theory layer is defined here in its event-wise
-form, with the closure properties a larger construction needs when it composes DP facts:
-monotonicity in `δ` and in `ε`, and post-processing (a measurable map of the outputs preserves DP).
+This module defines *differential privacy* (DP) in its event-wise form and proves three closure
+properties: monotonicity in `δ` and in `ε`, and post-processing (a measurable map of the outputs
+preserves DP).
 
 The definition is general in two parameters:
 
@@ -36,12 +36,12 @@ measurability enters as a hypothesis where it is needed (`MeasurableSet S` for a
 ## Typical instantiations
 
 - `α` is a dataset type, `Adj` means “replace/remove one example”.
-- `β` is some model or statistic released to the outside world.
+- `β` is a released model or statistic.
 - `M` is a randomized training procedure / query mechanism.
 
 The stability development in `TorchLean.NN.LearningTheory.Stability` uses datasets
-`Tensor Z [n]`, with a `Fin n → Z` view, for a fixed sample size `n`. For DP, `Adj` can then be
-defined as replacing one coordinate.
+`Tensor Z [n]`, read with `Tensor.getScalar`, for a fixed sample size `n`. For DP, `Adj` can then
+be defined as replacing one coordinate.
 
 ## References
 
@@ -85,18 +85,14 @@ $$
 
 Probabilities are the measures `(M a : Measure β) S`, so the inequality lives in `ENNReal`. The
 predicate imposes no symmetry on `Adj`, no nonnegativity condition on `ε` and no upper bound on
-`δ`, and callers add the adjacency and budget restrictions their application needs.
+`δ`, and callers add the adjacency and budget restrictions their application needs. At `δ = 0` it
+is pure differential privacy.
 -/
 def DifferentialPrivacy (Adj : α → α → Prop) [MeasurableSpace β]
     (M : Mechanism α β) (ε : ℝ) (δ : ENNReal) : Prop :=
   ∀ a a', Adj a a' →
     ∀ S : Set β, MeasurableSet S →
       (M a : Measure β) S ≤ (ENNReal.ofReal (Real.exp ε)) * (M a' : Measure β) S + δ
-
-/-- A common special case: $\delta=0$ (“pure DP”). -/
-abbrev PureDP (Adj : α → α → Prop) [MeasurableSpace β]
-    (M : Mechanism α β) (ε : ℝ) : Prop :=
-  DifferentialPrivacy (α := α) (β := β) Adj M ε 0
 
 /--
 $\delta$-monotonicity: if a mechanism is $(\varepsilon,\delta_1)$-DP and

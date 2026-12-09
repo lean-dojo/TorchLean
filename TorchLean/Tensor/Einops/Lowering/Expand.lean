@@ -9,16 +9,16 @@ public import TorchLean.Tensor.Einops.Semantics.Transform.RearrangeExpand -- sha
 public import TorchLean.Tensor.Einops.Semantics.Transform.Reduction -- shake: keep
 
 /-!
-# Fused lowering for repeat
+# Fused lowering for expand
 
-A checked repeat is executed by one row-major output fill. For each output
+A checked expand is executed by one row-major output fill. For each output
 flat index, the checked axis projection computes the corresponding input
 coordinate after forgetting every introduced axis. The kernel then reads that
 entry from the input tensor's storage.
 
 The kernel allocates no singleton reshape, broadcast tensor, or permutation tensor. Its
 correctness theorem compares the flat-index kernel with the independent coordinate denotation
-for every scalar type, rank, and checked repeat pattern.
+for every scalar type, rank, and checked expand pattern.
 -/
 
 @[expose] public section
@@ -30,30 +30,28 @@ universe u
 namespace Lowering
 
 /--
-Repeat a tensor by filling one native output buffer from the certified
+Expand a tensor by filling one native output buffer from the certified
 output-to-input coordinate map.
 -/
 def expand {α : Type u} [Storage α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .expand)
+    (checked : Transform .expand)
     (inputTensor : checked.InputTensor α) : checked.OutputTensor α :=
-  Tensor.Rep.ofFlatFn fun outputFlatIndex =>
+  Tensor.ofFlatFn fun outputFlatIndex =>
     inputTensor <|
       checked.inputOfOutput
-        (checked.valid.normalization.input_subset_of_expand hKind)
+        checked.input_subset_of_expand
         (Shape.Coord.unlinearize outputFlatIndex)
 
 /--
-The fused row-major repeat kernel equals the independent coordinate
+The fused row-major expand kernel equals the independent coordinate
 denotation.
 -/
-@[grind =, einops =, einops_simps] theorem expand_correct {α : Type u}
+@[grind =, einops =, einops_simps] theorem expand_eq_denoteExpand {α : Type u}
     [Storage α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .expand)
+    (checked : Transform .expand)
     (inputTensor : checked.InputTensor α) :
-    expand checked hKind inputTensor =
-      Semantics.denoteExpand checked hKind inputTensor := by
+    expand checked inputTensor =
+      Semantics.denoteExpand checked inputTensor := by
   ext outputCoordinate
   simp [expand, Semantics.denoteExpand_apply]
 

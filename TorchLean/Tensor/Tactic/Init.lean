@@ -20,14 +20,13 @@ declare_aesop_rule_sets [Verify]
 
 public meta section
 
-namespace TorchLean.Einops
-
+namespace TorchLean.Tactic
 open Lean
 
 /-- Substitute the outer `let` and `have` bindings of an expression. -/
 partial def instantiateOuterLets : Expr → Expr
   | .letE _ _ value body _ =>
-      instantiateOuterLets (body.instantiate1 value)
+      Tactic.instantiateOuterLets (body.instantiate1 value)
   | expression => expression
 
-end TorchLean.Einops
+end TorchLean.Tactic

@@ -28,7 +28,7 @@ private theorem seed_get {shapes : List Shape} {shape : Shape} {n : Nat}
     getIdx ((state.map (Tensor.map (Dual.Nested.ofPrimal n))).append
       (Pack.singleton (Dual.Nested.seedTensor directions input))) index =
       Dual.Nested.seedTensor (fun k => getIdx
-        ((TensorPack.zero (ss := shapes)).append (Pack.singleton (directions k))) index)
+        ((TensorPack.fill 0 (ss := shapes)).append (Pack.singleton (directions k))) index)
         (getIdx (state.append (Pack.singleton input)) index) := by
   induction state with
   | nil =>
@@ -53,7 +53,7 @@ theorem const_append_seed {shapes : List Shape} {shape : Shape} {n : Nat}
     (state : TensorPack ℝ shapes) (input : Tensor ℝ shape)
     (directions : Fin n → Tensor ℝ shape) :
     JetRelated
-      (fun k => toVec ((TensorPack.zero (ss := shapes)).append
+      (fun k => toVec ((TensorPack.fill 0 (ss := shapes)).append
         (Pack.singleton (directions k))))
       (toVec (state.append (Pack.singleton input))) ofVec
       ((state.map (Tensor.map (Dual.Nested.ofPrimal n))).append
@@ -67,7 +67,7 @@ theorem const_append_seed {shapes : List Shape} {shape : Shape} {n : Nat}
   · rw [seed_get, ← hread]
     simpa only [CtxVec.getTensorCLM_apply, ofVec_toVec] using
       (DualTensor.jet_linear
-        (fun k => toVec ((TensorPack.zero (ss := shapes)).append
+        (fun k => toVec ((TensorPack.fill 0 (ss := shapes)).append
           (Pack.singleton (directions k)))) (CtxVec.getTensorCLM index)
         (toVec (state.append (Pack.singleton input)))).symm
 

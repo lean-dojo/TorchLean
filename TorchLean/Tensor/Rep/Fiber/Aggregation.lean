@@ -13,15 +13,15 @@ public import Mathlib.Algebra.BigOperators.Ring.Finset -- shake: keep
 /-!
 # Tensor Fiber Aggregation
 
-`Rep.push`, `Rep.reduce` and `Rep.reduceNonempty` combine, for each output coordinate, every
-source entry whose coordinate maps to it. `push` sums the fiber, and the other two hand the fiber's
-multiset of values to a reducer. The laws hold for every coordinate map between shapes, whether or
-not an einops pattern produced it.
+`Tensor.push`, `Tensor.reduceFibers` and `Tensor.reduceFibersNonempty` combine, for each output
+coordinate, every source entry whose coordinate maps to it. `push` sums the fiber, and the other
+two hand the fiber's multiset of values to a reducer. The laws hold for every coordinate map
+between shapes, whether or not an einops pattern produced it.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Tensor.Rep
+namespace TorchLean.Tensor
 
 open scoped BigOperators
 
@@ -29,7 +29,6 @@ universe u v
 section
 
 open Shape (Coord)
-open Einops (Fiber)
 
 /-- A dependent aggregate agrees on equal nonempty multisets, whatever the nonemptiness proofs. -/
 theorem nonemptyAggregate_congr {α : Type u} {β : Type v}
@@ -49,8 +48,8 @@ The output at `j` is the sum of all input values whose coordinates map to
 `j`. Empty fibers contribute the additive identity.
 -/
 def push {α : Type u} [Storage α] [AddCommMonoid α] {s t : Shape}
-    (f : Coord s → Coord t) (x : Rep α s) : Rep α t :=
-  Rep.ofFn fun j => Fiber.sum f j x
+    (f : Coord s → Coord t) (x : Tensor α s) : Tensor α t :=
+  Tensor.ofCoordFn fun j => Fiber.sum f j x
 
 /--
 Reduce every coordinate fiber with a function of the fiber's multiset of values, so the result
@@ -60,11 +59,11 @@ The input and output scalar types may differ. A total reducer gives a value for 
 multiset. A partial operation can return an `Option`, or go through `reduceNonempty` with a proof
 that every fiber is nonempty.
 -/
-def reduce {α : Type u} {β : Type v}
+def reduceFibers {α : Type u} {β : Type v}
     [Storage α] [Storage β] {s t : Shape}
     (aggregate : Multiset α → β)
-    (f : Coord s → Coord t) (input : Rep α s) : Rep β t :=
-  Rep.ofFn fun outputCoordinate =>
+    (f : Coord s → Coord t) (input : Tensor α s) : Tensor β t :=
+  Tensor.ofCoordFn fun outputCoordinate =>
     aggregate (Fiber.values f outputCoordinate input)
 
 /--
@@ -74,14 +73,14 @@ The premise `fiberNonempty` depends only on the coordinate map. A checked einops
 satisfies it when the product of its removed-axis lengths is positive, and it holds vacuously when
 the output coordinate space is empty, even if that product is zero.
 -/
-def reduceNonempty {α : Type u} {β : Type v}
+def reduceFibersNonempty {α : Type u} {β : Type v}
     [Storage α] [Storage β] {s t : Shape}
     (aggregate : (values : Multiset α) → values ≠ 0 → β)
     (f : Coord s → Coord t)
     (fiberNonempty :
       ∀ outputCoordinate, 0 < Fintype.card (Fiber f outputCoordinate))
-    (input : Rep α s) : Rep β t :=
-  Rep.ofFn fun outputCoordinate =>
+    (input : Tensor α s) : Tensor β t :=
+  Tensor.ofCoordFn fun outputCoordinate =>
     aggregate (Fiber.values f outputCoordinate input) <|
       Multiset.card_pos.mp <| by
         rw [Fiber.values_card]
@@ -93,15 +92,15 @@ Reduction commutes with reindexing its input coordinate space.
 The coordinate equivalence merely renames elements of each fiber, so the
 multiset seen by the reducer is unchanged.
 -/
-@[grind =, einops =] theorem reduce_reindex_input {α : Type u} {β : Type v}
+@[grind =, einops =] theorem reduceFibers_reindex_input {α : Type u} {β : Type v}
     [Storage α] [Storage β]
     {r s t : Shape} (aggregate : Multiset α → β)
     (e : Coord r ≃ Coord s) (f : Coord r → Coord t)
-    (input : Rep α s) :
-    reduce aggregate f (reindex e input) =
-      reduce aggregate (f ∘ e.symm) input := by
+    (input : Tensor α s) :
+    reduceFibers aggregate f (reindex e input) =
+      reduceFibers aggregate (f ∘ e.symm) input := by
   ext outputCoordinate
-  simp only [reduce, get_ofFn]
+  simp only [reduceFibers, get_ofCoordFn]
   have hReindex : (reindex e input).get = input.get ∘ e := by
     funext coordinate
     exact reindex_apply e input coordinate
@@ -112,15 +111,15 @@ multiset seen by the reducer is unchanged.
 /--
 Reindexing the output of a reduction by `e` is the reduction along the fiber map `e.symm ∘ f`.
 -/
-@[grind =, einops =] theorem reindex_reduce {α : Type u} {β : Type v}
+@[grind =, einops =] theorem reindex_reduceFibers {α : Type u} {β : Type v}
     [Storage α] [Storage β]
     {r s t : Shape} (aggregate : Multiset α → β)
     (e : Coord t ≃ Coord s) (f : Coord r → Coord s)
-    (input : Rep α r) :
-    reindex e (reduce aggregate f input) =
-      reduce aggregate (e.symm ∘ f) input := by
+    (input : Tensor α r) :
+    reindex e (reduceFibers aggregate f input) =
+      reduceFibers aggregate (e.symm ∘ f) input := by
   ext outputCoordinate
-  simp only [reindex_apply, reduce, get_ofFn]
+  simp only [reindex_apply, reduceFibers, get_ofCoordFn]
   exact congrArg aggregate
     (Fiber.values_target_equiv e.symm f outputCoordinate input)
 
@@ -128,7 +127,7 @@ Reindexing the output of a reduction by `e` is the reduction along the fiber map
 Nonempty reduction commutes with input reindexing. The two nonemptiness proofs may be built
 independently, and proof irrelevance makes the choice immaterial.
 -/
-@[grind =, einops =] theorem reduceNonempty_reindex_input {α : Type u} {β : Type v}
+@[grind =, einops =] theorem reduceFibersNonempty_reindex_input {α : Type u} {β : Type v}
     [Storage α] [Storage β]
     {r s t : Shape}
     (aggregate : (values : Multiset α) → values ≠ 0 → β)
@@ -138,12 +137,12 @@ independently, and proof irrelevance makes the choice immaterial.
     (reindexedFiberNonempty :
       ∀ outputCoordinate,
         0 < Fintype.card (Fiber (f ∘ e.symm) outputCoordinate))
-    (input : Rep α s) :
-    reduceNonempty aggregate f fiberNonempty (reindex e input) =
-      reduceNonempty aggregate (f ∘ e.symm)
+    (input : Tensor α s) :
+    reduceFibersNonempty aggregate f fiberNonempty (reindex e input) =
+      reduceFibersNonempty aggregate (f ∘ e.symm)
         reindexedFiberNonempty input := by
   ext outputCoordinate
-  simp only [reduceNonempty, get_ofFn]
+  simp only [reduceFibersNonempty, get_ofCoordFn]
   have hReindex : (reindex e input).get = input.get ∘ e := by
     funext coordinate
     exact reindex_apply e input coordinate
@@ -152,10 +151,9 @@ independently, and proof irrelevance makes the choice immaterial.
   exact Fiber.values_comp_equiv e f outputCoordinate input
 
 /--
-Reindexing the output of a nonempty reduction by `e` is the nonempty reduction along
-`e.symm ∘ f`.
+Reindexing the output of a nonempty reduction by `e` is the nonempty reduction along `e.symm ∘ f`.
 -/
-@[grind =, einops =] theorem reindex_reduceNonempty {α : Type u} {β : Type v}
+@[grind =, einops =] theorem reindex_reduceFibersNonempty {α : Type u} {β : Type v}
     [Storage α] [Storage β]
     {r s t : Shape}
     (aggregate : (values : Multiset α) → values ≠ 0 → β)
@@ -165,26 +163,26 @@ Reindexing the output of a nonempty reduction by `e` is the nonempty reduction a
     (reindexedFiberNonempty :
       ∀ outputCoordinate,
         0 < Fintype.card (Fiber (e.symm ∘ f) outputCoordinate))
-    (input : Rep α r) :
-    reindex e (reduceNonempty aggregate f fiberNonempty input) =
-      reduceNonempty aggregate (e.symm ∘ f)
+    (input : Tensor α r) :
+    reindex e (reduceFibersNonempty aggregate f fiberNonempty input) =
+      reduceFibersNonempty aggregate (e.symm ∘ f)
         reindexedFiberNonempty input := by
   ext outputCoordinate
-  simp only [reindex_apply, reduceNonempty, get_ofFn]
+  simp only [reindex_apply, reduceFibersNonempty, get_ofCoordFn]
   apply nonemptyAggregate_congr aggregate
   exact Fiber.values_target_equiv e.symm f outputCoordinate input
 
 /-- A pushed tensor at `j` is the sum of the source entries in the fiber over `j`. -/
 @[simp, grind =] theorem push_apply {α : Type u} [Storage α]
     [AddCommMonoid α] {s t : Shape}
-    (f : Coord s → Coord t) (x : Rep α s) (j : Coord t) :
+    (f : Coord s → Coord t) (x : Tensor α s) (j : Coord t) :
     push f x j = ∑ i : Fiber f j, x i.1 := by
   simp [push, Fiber.sum]
 
 /-- Pushing along a coordinate equivalence is reindexing by its inverse. -/
 @[grind =, einops_simps] theorem push_equiv {α : Type u} [Storage α]
     [AddCommMonoid α] {s t : Shape}
-    (e : Coord s ≃ Coord t) (x : Rep α s) :
+    (e : Coord s ≃ Coord t) (x : Tensor α s) :
     push e x = reindex e.symm x := by
   ext j
   simp only [push_apply, reindex_apply]
@@ -194,7 +192,7 @@ Reindexing the output of a nonempty reduction by `e` is the nonempty reduction a
 /-- Pushing along the identity coordinate map does nothing. -/
 @[simp, grind =, einops_simps] theorem push_id {α : Type u} [Storage α]
     [AddCommMonoid α] {s : Shape}
-    (x : Rep α s) : push id x = x := by
+    (x : Tensor α s) : push id x = x := by
   simpa [reindex] using push_equiv (Equiv.refl (Coord s)) x
 
 /--
@@ -207,7 +205,7 @@ the order of the two finite sums immaterial.
 @[einops_simps] theorem push_comp {α : Type u} [Storage α] [AddCommMonoid α]
     {r s t : Shape}
     (f : Coord r → Coord s) (g : Coord s → Coord t)
-    (x : Rep α r) :
+    (x : Tensor α r) :
     push g (push f x) = push (g ∘ f) x := by
   classical
   ext outputCoordinate
@@ -234,7 +232,7 @@ the order of the two finite sums immaterial.
 /-- Fiber aggregation preserves the total sum over all coordinates. -/
 @[grind =, einops_simps] theorem sum_push {α : Type u} [Storage α]
     [AddCommMonoid α] {s t : Shape}
-    (f : Coord s → Coord t) (x : Rep α s) :
+    (f : Coord s → Coord t) (x : Tensor α s) :
     (∑ j, push f x j) = ∑ i, x i := by
   simpa only [push_apply] using Fintype.sum_fiberwise f x
 
@@ -244,7 +242,7 @@ equivalence neither drops nor duplicates coordinates.
 -/
 @[grind =, einops_simps] theorem sum_reindex {α : Type u} [Storage α]
     [AddCommMonoid α] {s t : Shape}
-    (e : Coord t ≃ Coord s) (x : Rep α s) :
+    (e : Coord t ≃ Coord s) (x : Tensor α s) :
     (∑ outputCoordinate, reindex e x outputCoordinate) =
       ∑ inputCoordinate, x inputCoordinate := by
   simpa only [reindex_apply] using e.sum_comp x
@@ -252,4 +250,4 @@ equivalence neither drops nor duplicates coordinates.
 
 end
 
-end TorchLean.Tensor.Rep
+end TorchLean.Tensor

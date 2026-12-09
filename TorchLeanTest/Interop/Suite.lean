@@ -6,6 +6,7 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLeanTest.Harness
 public import TorchLeanTest.Verification.CertificatePreconditions
 public import TorchLeanTest.Floats.DirectedConversion
 public import TorchLeanTest.Interop.IRPyTorch
@@ -13,29 +14,40 @@ public import TorchLeanTest.Interop.PyTorchRoundtrip
 public import TorchLeanTest.Interop.RL
 public import TorchLeanTest.CUDA.SessionRefIdentity
 public import TorchLeanTest.Interop.ONNX
+public import TorchLeanTest.Floats.HalfPrecision
 
 /-!
 # Float runtime suite
 
 `run` calls the float runtime checks against outside references: the readers of certificate JSON,
-the native binary32 conversion, IR and round-trip parity with PyTorch, strict JSON integers at the
-RL boundary, session references on CUDA and the ONNX bridge.
+the native binary32 conversion, the modules `PyTorch.emit` writes run in PyTorch, binary16 and
+bfloat16 against FloatLib, the PyTorch state dicts against PyTorch's recorded outputs, the JSON
+naturals of artifacts, certificates and rollouts, session references and the ONNX bridge. They run
+on the host, and `run` gives the session-reference checks that `CUDA.SessionRefIdentity.run` gives
+as its CUDA checks: those on CUDA, and with LibTorch the host one as well.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Test
-namespace Floats
+namespace TorchLeanTest
+open TorchLean
+open TorchLeanTest.Verification
+open TorchLeanTest.Floats
+namespace Interop.Suite
+open TorchLeanTest.Harness (timed)
 
-/-- Unified Float test entrypoint (called by `TorchLeanTest/Suite.lean`). -/
-def run : IO Unit := do
-  CertificatePreconditions.run
-  DirectedConversion.run
-  IRPyTorch.run
-  PyTorchRoundtrip.run
-  RL.run
-  SessionRefIdentity.run
-  ONNX.run
+/-- Run the float runtime checks on the host and give the session-reference checks of
+`CUDA.SessionRefIdentity.run`. -/
+def run : IO (List (IO Unit)) := do
+  timed "CertificatePreconditions.run" CertificatePreconditions.run
+  timed "Floats.DirectedConversion.run" Floats.DirectedConversion.run
+  timed "IRPyTorch.run" IRPyTorch.run
+  timed "HalfPrecision.run" HalfPrecision.run
+  timed "PyTorchRoundtrip.run" PyTorchRoundtrip.run
+  timed "RL.run" RL.run
+  let onCUDA ← timed "CUDA.SessionRefIdentity.run" CUDA.SessionRefIdentity.run
+  timed "ONNX.run" ONNX.run
+  pure onCUDA
 
-end Floats
-end TorchLean.Test
+end Interop.Suite
+end TorchLeanTest

@@ -13,10 +13,11 @@ public import TorchLean.NN.Optimizer.Update
 # Numerical Contracts for Optimizer Steps
 
 An optimizer proof has two kinds of state, the mathematical recurrence and the rounded runtime
-state, and `OptimizerContract` records their relation once. A concrete optimizer supplies its exact
+state, and `optim.Contract` records their relation once. A concrete optimizer supplies its exact
 and runtime update equations, a transformer for the state and parameter error bounds, and a proof
-that one step preserves the relation. `runApprox_of_stepStreamApprox` then composes that local proof
-over any finite gradient stream.
+that one step preserves the relation (`update_sound`; its parameter half is `parameters_sound`,
+which proves the step's assumptions by `trivial` where they are `True`).
+`runApprox_of_stepStreamApprox` then composes that local proof over any finite gradient stream.
 
 The contract is independent of SGD, Adam and the scalar backend, so the induction over a run is
 proved once for all optimizers. Its conclusion is the numerical refinement claim that training
@@ -29,7 +30,7 @@ algorithm, see N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2
 
 @[expose] public section
 
-namespace TorchLean.OptimizerContract
+namespace TorchLean.optim.Contract
 
 noncomputable section
 
@@ -40,13 +41,20 @@ structure StepError (StateError : Shape → Type) (shape : Shape) where
   /-- Infinity-norm error budget for the parameter tensor after the step. -/
   parameterError : ℝ
 
+end
+end TorchLean.optim.Contract
+
+namespace TorchLean.optim
+noncomputable section
+open TorchLean.optim.Contract
+
 /-- A numerical refinement contract for one shape-polymorphic optimizer update.
 
 `StepAssumptions` carries numerical information required only for the current update. It is `Unit`
 for unconditional rules such as SGD, while adaptive optimizers use it for denominator margins and
 rounded scalar-expression bounds, so one finite-run theorem covers both cases.
 -/
-structure _root_.TorchLean.OptimizerContract (R : Type) (toSpec : R → ℝ) where
+structure Contract (R : Type) (toSpec : R → ℝ) where
   /-- Stable optimizer name used in numerical reports. -/
   name : String
   /-- Mathematical optimizer state. -/
@@ -68,11 +76,11 @@ structure _root_.TorchLean.OptimizerContract (R : Type) (toSpec : R → ℝ) whe
   /-- One exact-real optimizer update. -/
   updateExact : {shape : Shape} →
     ExactState shape → Tensor ℝ shape → Tensor ℝ shape →
-      OptimizerStep ℝ shape (ExactState shape)
+      optim.Step ℝ shape (ExactState shape)
   /-- One rounded runtime optimizer update. -/
   updateRuntime : {shape : Shape} →
     RuntimeState shape → Tensor R shape → Tensor R shape →
-      OptimizerStep R shape (RuntimeState shape)
+      optim.Step R shape (RuntimeState shape)
   /-- Compute the next state/parameter bounds from current errors and runtime values. -/
   nextError : {shape : Shape} → StateError shape → ℝ → ℝ →
     RuntimeState shape → Tensor R shape → Tensor R shape → StepAssumptions shape →
@@ -86,12 +94,12 @@ structure _root_.TorchLean.OptimizerContract (R : Type) (toSpec : R → ℝ) whe
   step's assumptions hold, the updated state and parameters are within the bounds that
   `nextError` computes. -/
   update_sound : ∀ {shape : Shape}
-      (exactState : ExactState shape) (runtimeState : RuntimeState shape)
-      (stateError : StateError shape)
-      (exactParameters : Tensor ℝ shape) (runtimeParameters : Tensor R shape)
-      (parameterError : ℝ)
-      (exactGradients : Tensor ℝ shape) (runtimeGradients : Tensor R shape)
-      (gradientError : ℝ)
+      {exactState : ExactState shape} {runtimeState : RuntimeState shape}
+      {stateError : StateError shape}
+      {exactParameters : Tensor ℝ shape} {runtimeParameters : Tensor R shape}
+      {parameterError : ℝ}
+      {exactGradients : Tensor ℝ shape} {runtimeGradients : Tensor R shape}
+      {gradientError : ℝ}
       (assumptions : StepAssumptions shape),
     stateApprox exactState runtimeState stateError →
     ApproxTensor (α := R) (toSpec := toSpec)
@@ -104,18 +112,48 @@ structure _root_.TorchLean.OptimizerContract (R : Type) (toSpec : R → ℝ) whe
       let error := nextError stateError parameterError gradientError
         runtimeState runtimeParameters runtimeGradients assumptions
       stateApprox
-          (updateExact exactState exactParameters exactGradients).optimizerState
-          (updateRuntime runtimeState runtimeParameters runtimeGradients).optimizerState
+          (updateExact exactState exactParameters exactGradients).state
+          (updateRuntime runtimeState runtimeParameters runtimeGradients).state
           error.optimizerStateError ∧
         ApproxTensor (α := R) (toSpec := toSpec)
           (updateExact exactState exactParameters exactGradients).parameters
           (updateRuntime runtimeState runtimeParameters runtimeGradients).parameters
           error.parameterError
 
+end
+end TorchLean.optim
+
+namespace TorchLean.optim.Contract
+noncomputable section
+
 variable {R : Type} {toSpec : R → ℝ}
 
+/-- The parameter half of `update_sound`: if the state, parameters and gradients are within their
+bounds and the step's assumptions hold, by `trivial` where they are `True`, the updated parameters
+are within the parameter bound that `nextError` computes. -/
+theorem parameters_sound (contract : optim.Contract R toSpec) {shape : Shape}
+    {exactState : contract.ExactState shape} {runtimeState : contract.RuntimeState shape}
+    {stateError : contract.StateError shape}
+    {exactParameters : Tensor ℝ shape} {runtimeParameters : Tensor R shape} {parameterError : ℝ}
+    {exactGradients : Tensor ℝ shape} {runtimeGradients : Tensor R shape} {gradientError : ℝ}
+    (assumptions : contract.StepAssumptions shape)
+    (hstate : contract.stateApprox exactState runtimeState stateError)
+    (hparameters : ApproxTensor (α := R) (toSpec := toSpec)
+      exactParameters runtimeParameters parameterError)
+    (hgradients : ApproxTensor (α := R) (toSpec := toSpec)
+      exactGradients runtimeGradients gradientError)
+    (hassumptions : contract.assumptionsHold exactState runtimeState stateError
+      exactParameters runtimeParameters parameterError
+      exactGradients runtimeGradients gradientError assumptions := by trivial) :
+    ApproxTensor (α := R) (toSpec := toSpec)
+      (contract.updateExact exactState exactParameters exactGradients).parameters
+      (contract.updateRuntime runtimeState runtimeParameters runtimeGradients).parameters
+      (contract.nextError stateError parameterError gradientError
+        runtimeState runtimeParameters runtimeGradients assumptions).parameterError :=
+  (contract.update_sound assumptions hstate hparameters hgradients hassumptions).2
+
 /-- Exact, rounded, and error information for one optimizer update. -/
-structure StepInput (contract : OptimizerContract R toSpec) (shape : Shape) where
+structure StepInput (contract : optim.Contract R toSpec) (shape : Shape) where
   /-- Exact-real gradient. -/
   exactGradient : Tensor ℝ shape
   /-- Rounded runtime gradient. -/
@@ -126,59 +164,46 @@ structure StepInput (contract : OptimizerContract R toSpec) (shape : Shape) wher
   assumptions : contract.StepAssumptions shape
 
 /-- Fold a finite step stream using the exact-real recurrence. -/
-def runExact (contract : OptimizerContract R toSpec) {shape : Shape}
-    (initial : OptimizerStep ℝ shape (contract.ExactState shape))
+def runExact (contract : optim.Contract R toSpec) {shape : Shape}
+    (initial : optim.Step ℝ shape (contract.ExactState shape))
     (steps : Array (StepInput contract shape)) :
-    OptimizerStep ℝ shape (contract.ExactState shape) :=
+    optim.Step ℝ shape (contract.ExactState shape) :=
   steps.foldl
     (fun current step =>
-      contract.updateExact current.optimizerState current.parameters step.exactGradient)
+      contract.updateExact current.state current.parameters step.exactGradient)
     initial
 
-/-- Fold the same finite step stream using the rounded recurrence. -/
-def runRuntime (contract : OptimizerContract R toSpec) {shape : Shape}
-    (initial : OptimizerStep R shape (contract.RuntimeState shape))
-    (steps : Array (StepInput contract shape)) :
-    OptimizerStep R shape (contract.RuntimeState shape) :=
-  steps.foldl
-    (fun current step =>
-      contract.updateRuntime current.optimizerState current.parameters step.runtimeGradient)
-    initial
+/-- One transition of the rounded run: the runtime update and the bounds that `nextError`
+computes at the state before it. -/
+def certifiedStep (contract : optim.Contract R toSpec) {shape : Shape}
+    (current : optim.Step R shape (contract.RuntimeState shape) ×
+      StepError contract.StateError shape)
+    (step : StepInput contract shape) :
+    optim.Step R shape (contract.RuntimeState shape) × StepError contract.StateError shape :=
+  (contract.updateRuntime current.1.state current.1.parameters step.runtimeGradient,
+    contract.nextError current.2.optimizerStateError current.2.parameterError step.gradientError
+      current.1.state current.1.parameters step.runtimeGradient step.assumptions)
 
-/-- Propagate the state and parameter error bounds along a step stream, threading the runtime state
-that `nextError` reads. -/
-def runErrors (contract : OptimizerContract R toSpec) {shape : Shape}
+/-- Fold the same finite step stream with the rounded recurrence, propagating the state and
+parameter error bounds with it: the final runtime step and its bounds, one runtime update per
+step. -/
+def runCertified (contract : optim.Contract R toSpec) {shape : Shape}
+    (initial : optim.Step R shape (contract.RuntimeState shape))
     (initialError : StepError contract.StateError shape)
-    (initialRuntime : OptimizerStep R shape (contract.RuntimeState shape))
-    (steps : Array (StepInput contract shape)) : StepError contract.StateError shape :=
-  match steps.foldl
-    (fun (currentError, currentRuntime) step =>
-      let nextError := contract.nextError
-        currentError.optimizerStateError
-        currentError.parameterError
-        step.gradientError
-        currentRuntime.optimizerState
-        currentRuntime.parameters
-        step.runtimeGradient
-        step.assumptions
-      let nextRuntime := contract.updateRuntime
-        currentRuntime.optimizerState
-        currentRuntime.parameters
-        step.runtimeGradient
-      (nextError, nextRuntime))
-    (initialError, initialRuntime) with
-  | (finalError, _) => finalError
+    (steps : Array (StepInput contract shape)) :
+    optim.Step R shape (contract.RuntimeState shape) × StepError contract.StateError shape :=
+  steps.foldl contract.certifiedStep (initial, initialError)
 
 /-- Approximation and side-condition evidence for a complete optimizer run.
 
 The indices thread exact state, runtime state and error bounds through the same recurrence as
-`runExact`, `runRuntime` and `runErrors`. Each step needs its gradient bound and a proof of
+`runExact` and `runCertified`. Each step needs its gradient bound and a proof of
 `assumptionsHold` (for an adaptive optimizer, the domain margins) at the states the run reaches.
 These conditions are proved, and nothing checks them at run time.
 -/
-inductive StepStreamApprox (contract : OptimizerContract R toSpec) {shape : Shape} :
-    OptimizerStep ℝ shape (contract.ExactState shape) →
-    OptimizerStep R shape (contract.RuntimeState shape) →
+inductive StepStreamApprox (contract : optim.Contract R toSpec) {shape : Shape} :
+    optim.Step ℝ shape (contract.ExactState shape) →
+    optim.Step R shape (contract.RuntimeState shape) →
     StepError contract.StateError shape →
     Array (StepInput contract shape) → Prop
   /-- The empty run. -/
@@ -189,8 +214,8 @@ inductive StepStreamApprox (contract : OptimizerContract R toSpec) {shape : Shap
       ApproxTensor (α := R) (toSpec := toSpec)
         step.exactGradient step.runtimeGradient step.gradientError →
       contract.assumptionsHold
-        exact.optimizerState
-        runtime.optimizerState
+        exact.state
+        runtime.state
         error.optimizerStateError
         exact.parameters
         runtime.parameters
@@ -201,14 +226,14 @@ inductive StepStreamApprox (contract : OptimizerContract R toSpec) {shape : Shap
         step.assumptions →
       StepStreamApprox contract
         (contract.updateExact
-          exact.optimizerState exact.parameters step.exactGradient)
+          exact.state exact.parameters step.exactGradient)
         (contract.updateRuntime
-          runtime.optimizerState runtime.parameters step.runtimeGradient)
+          runtime.state runtime.parameters step.runtimeGradient)
         (contract.nextError
           error.optimizerStateError
           error.parameterError
           step.gradientError
-          runtime.optimizerState
+          runtime.state
           runtime.parameters
           step.runtimeGradient
           step.assumptions)
@@ -217,68 +242,53 @@ inductive StepStreamApprox (contract : OptimizerContract R toSpec) {shape : Shap
         (#[step] ++ steps)
 
 /-- Soundness at the end of a finite run: the final exact and runtime states satisfy `stateApprox`
-at the bound that `runErrors` computes, and the final parameters are within its parameter bound. -/
-def RunApprox (contract : OptimizerContract R toSpec) {shape : Shape}
-    (exact : OptimizerStep ℝ shape (contract.ExactState shape))
-    (runtime : OptimizerStep R shape (contract.RuntimeState shape))
+at the bound that `runCertified` computes with the runtime state, and the final parameters are
+within its parameter bound. -/
+def RunApprox (contract : optim.Contract R toSpec) {shape : Shape}
+    (exact : optim.Step ℝ shape (contract.ExactState shape))
+    (runtime : optim.Step R shape (contract.RuntimeState shape))
     (error : StepError contract.StateError shape)
     (steps : Array (StepInput contract shape)) : Prop :=
-  contract.stateApprox
-      (contract.runExact exact steps).optimizerState
-      (contract.runRuntime runtime steps).optimizerState
-      (contract.runErrors error runtime steps).optimizerStateError ∧
+  let final := contract.runCertified runtime error steps
+  contract.stateApprox (contract.runExact exact steps).state final.1.state
+      final.2.optimizerStateError ∧
     ApproxTensor (α := R) (toSpec := toSpec)
-      (contract.runExact exact steps).parameters
-      (contract.runRuntime runtime steps).parameters
-      (contract.runErrors error runtime steps).parameterError
+      (contract.runExact exact steps).parameters final.1.parameters final.2.parameterError
 
 /-- A one-step contract composes over a finite run: if the initial states satisfy `stateApprox`
 and the initial parameters are within their bound, a `StepStreamApprox` proof gives `RunApprox`. -/
-theorem runApprox_of_stepStreamApprox (contract : OptimizerContract R toSpec) {shape : Shape}
-    {exact : OptimizerStep ℝ shape (contract.ExactState shape)}
-    {runtime : OptimizerStep R shape (contract.RuntimeState shape)}
+theorem runApprox_of_stepStreamApprox (contract : optim.Contract R toSpec) {shape : Shape}
+    {exact : optim.Step ℝ shape (contract.ExactState shape)}
+    {runtime : optim.Step R shape (contract.RuntimeState shape)}
     {error : StepError contract.StateError shape}
     {steps : Array (StepInput contract shape)}
     (stepsApprox : StepStreamApprox contract exact runtime error steps) :
     contract.stateApprox
-      exact.optimizerState runtime.optimizerState error.optimizerStateError →
+      exact.state runtime.state error.optimizerStateError →
     ApproxTensor (α := R) (toSpec := toSpec)
       exact.parameters runtime.parameters error.parameterError →
     RunApprox contract exact runtime error steps := by
   cases stepsApprox with
   | empty =>
       intro stateApprox parametersApprox
-      simpa [RunApprox, runExact, runRuntime, runErrors] using
+      simpa [RunApprox, runExact, runCertified] using
         And.intro stateApprox parametersApprox
   | @cons exact runtime error step steps gradientApprox assumptionsHold tail =>
       intro stateApprox parametersApprox
-      have stepApprox := contract.update_sound
-        exact.optimizerState
-        runtime.optimizerState
-        error.optimizerStateError
-        exact.parameters
-        runtime.parameters
-        error.parameterError
-        step.exactGradient
-        step.runtimeGradient
-        step.gradientError
-        step.assumptions
-        stateApprox
-        parametersApprox
-        gradientApprox
-        assumptionsHold
+      have stepApprox := contract.update_sound step.assumptions
+        stateApprox parametersApprox gradientApprox assumptionsHold
       rcases stepApprox with ⟨nextStateApprox, nextParametersApprox⟩
-      simpa [RunApprox, runExact, runRuntime, runErrors]
+      simpa [RunApprox, runExact, runCertified, certifiedStep]
         using runApprox_of_stepStreamApprox contract
         (exact := contract.updateExact
-          exact.optimizerState exact.parameters step.exactGradient)
+          exact.state exact.parameters step.exactGradient)
         (runtime := contract.updateRuntime
-          runtime.optimizerState runtime.parameters step.runtimeGradient)
+          runtime.state runtime.parameters step.runtimeGradient)
         (error := contract.nextError
           error.optimizerStateError
           error.parameterError
           step.gradientError
-          runtime.optimizerState
+          runtime.state
           runtime.parameters
           step.runtimeGradient
           step.assumptions)
@@ -288,4 +298,4 @@ termination_by steps.size
 decreasing_by simp
 
 end
-end TorchLean.OptimizerContract
+end TorchLean.optim.Contract

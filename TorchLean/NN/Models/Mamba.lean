@@ -21,14 +21,14 @@ operations that CPU and CUDA execution share.
 
 We stack the layers by hand. Gu and Dao repeat the Mamba block "interleaved with standard
 normalization and residual connections" (Section 3.4), and `languageModel` composes the blocks with
-neither, so each layer reads the previous layer's output as it is. A one-hot token times the first
-layer's `xProj` or `zProj` is one row of that matrix, so the two double as the token embedding.
+neither, so each layer reads the previous layer's output directly. The first layer's `xProj` or
+`zProj` applied to a one-hot token is one column of that matrix, so the two double as the token
+embedding.
 `expansion := 2` is their fixed `E = 2` (Section 3.4), `stateWidth := 16` is the `N = 16` of
 Section 4.5, and `kernelWidth := 4` is `d_conv = 4` in the authors' `mamba_simple.py`. The layer
 starts its rates at `1, ..., stateWidth`, which puts the paper's `A` at the S4D-Real `−(n + 1)` of
 Section 3.6. Its time-step bias starts at `softplus⁻¹(0.01) ≈ −4.6`, where Section 3.6 takes
-`softplus⁻¹` of a draw from `Uniform([0.001, 0.1])`. No theorem or TorchLeanTest test covers
-`languageModel`.
+`softplus⁻¹` of a draw from `Uniform([0.001, 0.1])`. No theorem covers `languageModel`.
 
 References:
 - Albert Gu and Tri Dao (2024), "Mamba: Linear-Time Sequence Modeling with Selective State
@@ -104,7 +104,7 @@ Every sequence starts with zero hidden state and empty convolution history. Each
 its own recurrence while sharing the eleven tensors per Mamba layer and the vocabulary projection.
 With no Mamba layers, the projection accepts empty sequences and ignores the unused core options.
 
-The time-step projection is a dense matrix, matching `TorchLean.Mamba.SelectiveBlock`. The usual
+The time-step projection is a dense matrix, `dtProj` of `TorchLean.Mamba.Parameters`. The usual
 Mamba checkpoint stores two low-rank factors, and over the reals their product gives the same
 forward map here, but training a dense matrix is a different parameterization. `TorchLean.Mamba.run`
 takes and returns the state and convolution history for streaming computations.

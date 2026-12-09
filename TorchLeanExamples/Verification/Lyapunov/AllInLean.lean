@@ -14,8 +14,8 @@ public import TorchLean.NN.Module.Instantiation
 
 The pipeline of **Figure 7 (iii)** in the TorchLean paper (`arXiv:2602.22631`) runs everything
 *inside Lean*:
-- Stage 1 samples training points in a box and trains the parameters (SGD) under exact
-  `ExecFloat.Binary 8 23`.
+- Stage 1 samples training points in a box and trains the parameters (SGD) in `Binary32`
+  (`ExecFloat.Binary 8 23`), FloatLib's bit-exact model of IEEE binary32.
 - Stage 2 runs, in each round, a small PGD loop on the input `x` to find counterexample
   candidates, then trains on them (CEGIS style).
 - At the end the same TorchLean loss program is lowered to the shared verifier IR, and in-repo
@@ -40,28 +40,39 @@ open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
 open TorchLean.Tensor
 
-namespace TorchLean.Examples.Lyapunov.AllInLean
+namespace TorchLeanExamples.Verification.Lyapunov.AllInLean.CEGIS
+open TorchLean
+open TorchLeanExamples.Verification.Lyapunov.Sampling
+open TorchLeanExamples.Verification.Lyapunov.LossAnalysis
 
 
 
 local notation "Scalar" => FloatLib.Floats.Binary32
 
 
+end TorchLeanExamples.Verification.Lyapunov.AllInLean.CEGIS
+
+namespace TorchLeanExamples.Verification.Lyapunov.AllInLean
+open TorchLean
+open TorchLeanExamples.Verification.Lyapunov.Sampling
+open TorchLeanExamples.Verification.Lyapunov.LossAnalysis
+local notation "Scalar" => FloatLib.Floats.Binary32
+
 /-- Initial parameters: Xavier-uniform weights and zero biases, with a fixed seed per tensor.
 
 The seeds are hard-coded so a pipeline run is reproducible from the source alone, which matters
 because the verification result at the end is reported for this particular network. -/
-def initialState (width : Nat) : TensorPack Float (paramShapes width) :=
+def initialParams (width : Nat) : TensorPack Float (paramShapes width) :=
   let wC : Tensor Float [uDim, xDim] :=
-    Init.xavierUniform (outputWidth := uDim) (inputWidth := xDim) (seed := 0)
+    Init.tensor (.xavierUniform xDim uDim) (seed := 0)
   let bC : Tensor Float [uDim] :=
     Init.tensor (shape := [uDim]) (scheme := .zeros) (seed := 1)
   let w1 : Tensor Float [width, xDim] :=
-    Init.xavierUniform (outputWidth := width) (inputWidth := xDim) (seed := 2)
+    Init.tensor (.xavierUniform xDim width) (seed := 2)
   let b1 : Tensor Float [width] :=
     Init.tensor (shape := [width]) (scheme := .zeros) (seed := 3)
   let w2 : Tensor Float [1, width] :=
-    Init.xavierUniform (outputWidth := 1) (inputWidth := width) (seed := 4)
+    Init.tensor (.xavierUniform width 1) (seed := 4)
   let b2 : Tensor Float [1] :=
     Init.tensor (shape := [1]) (scheme := .zeros) (seed := 5)
   Pack.nil
@@ -72,11 +83,19 @@ def initialState (width : Nat) : TensorPack Float (paramShapes width) :=
     |>.snoc w2
     |>.snoc b2
 
+end TorchLeanExamples.Verification.Lyapunov.AllInLean
+
+namespace TorchLeanExamples.Verification.Lyapunov.AllInLean.CEGIS
+open TorchLean
+open TorchLeanExamples.Verification.Lyapunov.Sampling
+open TorchLeanExamples.Verification.Lyapunov.LossAnalysis
+local notation "Scalar" => FloatLib.Floats.Binary32
+
 /-- Packages the initial state and the loss program into the objective the optimizer loops over. -/
 def objective (width : Nat) :
     ObjectiveDef Unit (paramShapes width) [xShape]
   :=
-  { initState := initialState width
+  { init := .ofTensors (initialParams width)
     loss := lossProgram width }
 
 /-- Main entry point of the all-in-Lean pipeline at width `width` (the CLI uses `defaultWidth`). -/
@@ -93,53 +112,59 @@ def run (width : Nat) (args : List String) : IO Unit := do
   IO.println
     s!"width={width} stage1Steps={stage1Steps} stage2Rounds={stage2Rounds} pgdSteps={pgdSteps}"
 
-  let mod ← ObjectiveDef.instantiate (α := Scalar)
-    (objective width) (fun x => (ExecFloat.Binary.ofModel (Model.cast FloatFormat.binary64
+  let mod ← nn.ObjectiveModule.instantiate (objective width) (α := Scalar)
+    (cast? := some fun x => (ExecFloat.Binary.ofModel (Model.cast FloatFormat.binary64
       FloatFormat.binary32 (ExecFloat.Binary.toModel
         (ExecFloat.Binary.ofFloat x : FloatLib.Floats.Binary64))) :
       Binary32))
-  let tr := mod.trainer
-  let sgd ← Objective.bindOptimizer mod
-    (Optimizer.sgd defaultLr)
-  let cLoss ← Autodiff.lowerToTypedGraph
+  let sgd ← mod.bindOptimizer
+    (optim.Optimizer.sgd { lr := defaultLearningRate })
+  let cLoss ← Program.lowerToTypedGraph
     (α := Scalar) (paramShapes := Lyapunov.paramShapes width) (inputShapes := [xShape])
       (lossProgram width)
 
   -- Stage 1: initialization pass on random x in [-rad, rad]^2
   let mut seed : UInt64 := 1
   for i in [0:stage1Steps] do
-    let (seed', x) := sampleStateTensor seed defaultRad
+    let (seed', x) := sampleStateTensor seed defaultRadius
     seed := seed'
     let xs := Pack.singleton x
-    let currentLoss := (←
-      ScalarTrainer.loss tr xs .nil).item
+    let currentLoss := (← mod.loss xs .nil).item
     sgd.step xs .nil
     if i % 5 = 0 then
       IO.println s!"[stage1] step {i}: loss={currentLoss}"
 
   -- Stage 2: PGD on x to find violations, then train on them
   for round in [0:stage2Rounds] do
-    let (seed', x0) := sampleStateTensor seed defaultRad
+    let (seed', x0) := sampleStateTensor seed defaultRadius
     seed := seed'
-    let params ← tr.getState
+    let params ← mod.state
     let mut x := x0
     for _k in [0:pgdSteps] do
       x := projectedGradientAscentStep
-        width cLoss params x defaultPgdStepSize defaultRad
+        width cLoss params x defaultPGDStepSize defaultRadius
     let xs := Pack.singleton x
-    let lossFound := (←
-      ScalarTrainer.loss tr xs .nil).item
+    let lossFound := (← mod.loss xs .nil).item
     sgd.step xs .nil
     IO.println s!"[stage2] round {round}: loss={lossFound}"
 
-  let params ← tr.getState
+  let params ← mod.state
   reportLossBox width params defaultEpsCheck
 
 /-- Default hidden width used by the Pipeline III all-in-Lean workflow. -/
 def defaultWidth : Nat := 100
 
+end TorchLeanExamples.Verification.Lyapunov.AllInLean.CEGIS
+
+namespace TorchLeanExamples.Verification.Lyapunov.AllInLean
+open CEGIS
+open TorchLean
+open TorchLeanExamples.Verification.Lyapunov.Sampling
+open TorchLeanExamples.Verification.Lyapunov.LossAnalysis
+local notation "Scalar" => FloatLib.Floats.Binary32
+
 /-- CLI entrypoint (all-in-Lean pipeline, default width). -/
 def main (args : List String) : IO Unit :=
   run (width := defaultWidth) args
 
-end TorchLean.Examples.Lyapunov.AllInLean
+end TorchLeanExamples.Verification.Lyapunov.AllInLean

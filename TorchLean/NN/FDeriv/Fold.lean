@@ -28,6 +28,16 @@ variable {𝕜 E F G ι : Type*} [NontriviallyNormedField 𝕜]
   [NormedAddCommGroup F] [NormedSpace 𝕜 F]
   [NormedAddCommGroup G] [NormedSpace 𝕜 G] {n : ℕ∞ω}
 
+end List
+
+section
+open List
+namespace TorchLean.List
+variable {𝕜 E F G ι : Type*} [NontriviallyNormedField 𝕜]
+  [NormedAddCommGroup E] [NormedSpace 𝕜 E]
+  [NormedAddCommGroup F] [NormedSpace 𝕜 F]
+  [NormedAddCommGroup G] [NormedSpace 𝕜 G] {n : ℕ∞ω}
+
 /-- A smooth update rule preserves local smoothness along a fixed traversal.
 Only the visited entries and initial accumulator need to be smooth near the input. -/
 @[fun_prop] theorem contDiffAt_foldl (indices : List ι) {step : F → G → F}
@@ -53,4 +63,5 @@ Only entries visited by the list need to be smooth, and the list may repeat indi
   contDiff_iff_contDiffAt.2 fun _ => contDiffAt_foldl indices hstep hinit.contDiffAt
     (fun i hi => (hterm i hi).contDiffAt)
 
-end List
+end TorchLean.List
+end

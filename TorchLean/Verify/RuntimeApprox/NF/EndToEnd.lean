@@ -11,20 +11,17 @@ public import TorchLean.Verify.RuntimeApprox.NF.Backprop
 public import TorchLean.Verify.RuntimeApprox.OptimizerContract
 
 /-!
-# NF End-To-End GraphData Bridge
+# NF end-to-end bounds of executable graphs
 
-End-to-end runtime→spec bridge for NF graphs executed as `GraphData`.
+The bounds of `NF` executions of `TorchLean.Tape.GraphData`, the executable form of recorded
+programs. An approximation graph `g` (a `SnocGraph` of `RevNode`s) that runs as the executable
+graphs `gR` at `ℝ` and `gA` at `NF` (`RuntimeApprox.GraphRuns`) bounds their passes:
+`RuntimeApprox.GraphRuns.eval_approx` the forward pass at any runtime scalar, and
+`backprop_approx_graphData` the reverse pass at `NF`, whose accumulation `ctxAddBound` bounds. The
+theorems below take one gradient from it and apply an optimizer contract.
 
-The modules under `TorchLean/Verify/RuntimeApprox/NF/` provide per-op NF approximation lemmas and
-compose them over `RevGraph` via `RevGraph.eval_approx` and `NF.backprop_approx`. The
-theorems here carry those results to `TorchLean.Tape.GraphData`, the executable SSA/DAG
-form used by typed graph execution. A `GraphData` stores forward, JVP, and VJP functions but none of
-the derivative laws required by the proof-carrying `Graph` type.
-
-The bridge covers forward evaluation and reverse accumulation. The erased JVP field repeats the
-forward map, so forward-mode differentiation is outside its scope. These NF definitions are
-mathematical computations over real-valued rounding models, and native CPU/GPU execution and
-serialization need their own guarantees.
+These are mathematical computations over real-valued rounding models; native CPU and GPU execution
+needs its own correspondence with them.
 -/
 
 @[expose] public section
@@ -46,105 +43,62 @@ variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
 
 local notation "R" => NF β fexp rnd
 
-omit [ValidExp fexp] [ValidRndToNearest rnd] in
-/--
-Executable forward-pass soundness for an NF `RevGraph` erased to `GraphData`.
-
-The `GraphData` forward interpreter computes the same runtime context as `RevGraph.evalRuntime`,
-so the bound of `RevGraph.eval_approx` carries over to the executable representation.
--/
-theorem eval_approx_graphData {Γ : List Shape} {ss : List Shape}
-    (g : RevGraph (α := R) (toSpec := NF.toReal) Γ ss) :
-    ∀ (xS : TensorPack ℝ Γ) (xR : TensorPack R Γ) (epsIn : EList Γ),
-      ApproxCtx (α := R) (toSpec := NF.toReal) xS xR epsIn →
-      ApproxCtx (α := R) (toSpec := NF.toReal)
-        (RevGraph.evalReal g xS)
-        (GraphData.eval (α := R) (Δ := Unit) (Γ := Γ) (ss := ss)
-          (g := RevGraph.toGraphData (α := R)
-            (toSpec := NF.toReal) (Γ := Γ) (ss := ss) g)
-          xR ())
-        (RevGraph.evalBounds g epsIn xR) := by
-  intro xS xR epsIn hx
-  have h := RevGraph.eval_approx (α := R) (toSpec := NF.toReal)
-      (Γ := Γ) (ss := ss) g xS xR epsIn hx
-  have hEq :
-      GraphData.eval (α := R) (Δ := Unit) (Γ := Γ) (ss := ss)
-            (g := RevGraph.toGraphData (α := R)
-              (toSpec := NF.toReal) (Γ := Γ) (ss := ss) g)
-            xR ()
-        =
-      RevGraph.evalRuntime (α := R) (toSpec := NF.toReal) (Γ := Γ)
-        (ss := ss) g xR :=
-    RevGraph.eval_toGraphData (α := R)
-      (toSpec := NF.toReal) (Γ := Γ) (ss := ss) g xR
-  simpa [hEq] using h
+variable {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA}
 
 /--
-Executable backward-pass soundness for an NF `RevGraph` erased to `GraphData`.
-
-Given approximate inputs and approximate seed cotangents, executable `GraphData.backpropCtx`
-approximates the real-spec reverse-mode result with the bound computed by the NF backend.
+Reverse-pass bound of executable `NF` graphs: if the approximation graph `g` runs as `gR` at `dR`
+and `gA` at `dA`, the inputs and seeds are approximated and the premises of the node bounds hold,
+`GraphData.backpropCtx` of `gA` approximates that of `gR` within the bounds of `g`, with the
+accumulation bounded by `ctxAddBound`.
 -/
 theorem backprop_approx_graphData {Γ : List Shape} {ss : List Shape}
-    (g : RevGraph (α := R) (toSpec := NF.toReal) Γ ss) :
-    ∀ (xS : TensorPack ℝ Γ) (xR : TensorPack R Γ) (epsIn : EList Γ)
+    {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData R ΔA Γ ss}
+    {g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss}
+    (h : RuntimeApprox.GraphRuns (RuntimeApprox.RevNode.Runs dR dA) gR gA g) :
+    ∀ (xS : TensorPack ℝ Γ) (xR : TensorPack R Γ) (epsIn : RuntimeApprox.ErrorBounds Γ)
       (seedS : TensorPack ℝ (Γ ++ ss))
-      (seedR : TensorPack R (Γ ++ ss)) (epsSeed : EList (Γ ++ ss)),
-      ApproxCtx (α := R) (toSpec := NF.toReal) xS xR epsIn →
-      ApproxCtx (α := R) (toSpec := NF.toReal) seedS seedR epsSeed
-        →
-        ApproxCtx (α := R) (toSpec := NF.toReal)
-          (RevGraph.backpropReal g xS seedS)
-          (GraphData.backpropCtx (α := R) (Δ := Unit) (Γ := Γ) (ss := ss)
-            (g := RevGraph.toGraphData (α := R)
-              (toSpec := NF.toReal) (Γ := Γ) (ss := ss) g)
-            xR () seedR)
-          (RevGraph.backpropBounds g epsIn xR epsSeed seedR (ctxAddBound (β := β) (fexp := fexp)
-            (rnd := rnd))) := by
-  intro xS xR epsIn seedS seedR epsSeed hx hseed
-  have h := backprop_approx (β := β) (fexp := fexp) (rnd := rnd) (Γ := Γ) (ss := ss) g
-      xS xR epsIn seedS seedR epsSeed hx hseed
-  have hEq :
-      GraphData.backpropCtx (α := R) (Δ := Unit) (Γ := Γ) (ss := ss)
-            (g := RevGraph.toGraphData (α := R)
-              (toSpec := NF.toReal) (Γ := Γ) (ss := ss) g)
-            xR () seedR
-        =
-      RevGraph.backpropRuntime (α := R) (toSpec := NF.toReal) (Γ
-        := Γ) (ss := ss) g xR seedR :=
-    RevGraph.backpropCtx_toGraphData (α := R)
-      (toSpec := NF.toReal) (Γ := Γ) (ss := ss) g xR seedR
-  simpa [hEq] using h
+      (seedR : TensorPack R (Γ ++ ss)) (epsSeed : RuntimeApprox.ErrorBounds (Γ ++ ss)),
+      RuntimeApprox.ApproxCtx (α := R) (toSpec := NF.toReal) xS xR epsIn →
+      RuntimeApprox.ApproxCtx (α := R) (toSpec := NF.toReal) seedS seedR epsSeed →
+      RuntimeApprox.evalPremises (g.map RuntimeApprox.RevNode.toFwdNode) epsIn xR →
+      RuntimeApprox.backpropPremises epsIn xR
+          (ctxAddBound (β := β) (fexp := fexp) (rnd := rnd)) g epsSeed seedR →
+        RuntimeApprox.ApproxCtx (α := R) (toSpec := NF.toReal)
+          (gR.backpropCtx xS dR seedS) (gA.backpropCtx xR dA seedR)
+          (RuntimeApprox.backpropBounds g epsIn xR epsSeed seedR
+            (ctxAddBound (β := β) (fexp := fexp) (rnd := rnd))) := by
+  intro xS xR epsIn seedS seedR epsSeed hx hseed hforward hreverse
+  obtain ⟨rfl, rfl⟩ := h.toFwd.eq
+  exact backprop_approx g xS xR epsIn seedS seedR epsSeed hx hseed hforward hreverse
 
 /-- Extract one typed gradient and its numerical error from executable reverse mode.
 
 The optimizer theorem below takes its gradient bound from this projection, which shows that entry
 `i` of an approximated heterogeneous context is itself approximated. -/
 theorem gradient_approx_graphData {Γ : List Shape} {ss : List Shape}
-    (g : RevGraph (α := R)
-      (toSpec := NF.toReal) Γ ss)
+    {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData R ΔA Γ ss}
+    {g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss}
+    (h : RuntimeApprox.GraphRuns (RuntimeApprox.RevNode.Runs dR dA) gR gA g)
     (i : Fin Γ.length)
-    (xS : TensorPack ℝ Γ) (xR : TensorPack R Γ) (epsIn : EList Γ)
+    (xS : TensorPack ℝ Γ) (xR : TensorPack R Γ) (epsIn : RuntimeApprox.ErrorBounds Γ)
     (seedS : TensorPack ℝ (Γ ++ ss)) (seedR : TensorPack R (Γ ++ ss))
-    (epsSeed : EList (Γ ++ ss))
-    (hx : ApproxCtx (α := R)
+    (epsSeed : RuntimeApprox.ErrorBounds (Γ ++ ss))
+    (hx : RuntimeApprox.ApproxCtx (α := R)
       (toSpec := NF.toReal) xS xR epsIn)
-    (hseed : ApproxCtx (α := R)
-      (toSpec := NF.toReal) seedS seedR epsSeed) :
+    (hseed : RuntimeApprox.ApproxCtx (α := R)
+      (toSpec := NF.toReal) seedS seedR epsSeed)
+    (hforward : RuntimeApprox.evalPremises (g.map RuntimeApprox.RevNode.toFwdNode) epsIn xR)
+    (hreverse : RuntimeApprox.backpropPremises epsIn xR
+      (ctxAddBound (β := β) (fexp := fexp) (rnd := rnd)) g epsSeed seedR) :
     ApproxTensor (α := R) (toSpec := NF.toReal)
-      (Pack.get (RevGraph.backpropReal g xS seedS) i)
+      (Pack.get (gR.backpropCtx xS dR seedS) i) (Pack.get (gA.backpropCtx xR dA seedR) i)
       (Pack.get
-        (GraphData.backpropCtx (α := R) (Δ := Unit) (Γ := Γ) (ss := ss)
-          (g := RevGraph.toGraphData (α := R)
-            (toSpec := NF.toReal)
-            (Γ := Γ) (ss := ss) g) xR () seedR) i)
-      (Pack.get
-        (RevGraph.backpropBounds g epsIn xR epsSeed seedR
+        (RuntimeApprox.backpropBounds g epsIn xR epsSeed seedR
           (ctxAddBound (β := β) (fexp := fexp) (rnd := rnd))) i) :=
-  ApproxCtx.get
+  RuntimeApprox.ApproxCtx.get
     (α := R) (toSpec := NF.toReal)
     (backprop_approx_graphData (β := β) (fexp := fexp) (rnd := rnd)
-      g xS xR epsIn seedS seedR epsSeed hx hseed) i
+      h xS xR epsIn seedS seedR epsSeed hx hseed hforward hreverse) i
 
 /-!
 ## A typed backward-and-update step
@@ -156,63 +110,65 @@ update at the differentiated parameter proves that identification. Models with s
 tensors apply the theorem once per index.
 -/
 
-/-- Executable reverse mode followed by any numerical optimizer contract is sound: the updated
-parameters and optimizer state lie within the contract's `nextError` budgets.
+/-- One optimizer step after executable reverse mode stays within the contract's budgets. Under the
+hypotheses of `backprop_approx_graphData`, parameters and optimizer state within `paramsError` and
+`stateError`, and the contract's step assumptions, the `NF` update with the `NF` gradient at entry
+`i` is within `nextError` of the exact-real update with the exact-real reverse-pass gradient of
+`gR`, for both the parameters and the optimizer state. That this exact-real gradient is the
+derivative of the loss is a separate statement about `gR`, not proved here.
 
 The theorem is polymorphic in the shape and the optimizer, so no optimizer needs its own graph
 theorem. `assumptionsHold` is trivial for globally sound updates such as SGD and records domain
 conditions for updates such as AdamW, whose square root and division must stay away from
 singularities. -/
 theorem update_approx_graphData {Γ : List Shape} {ss : List Shape}
-    (g : RevGraph (α := R)
-      (toSpec := NF.toReal) Γ ss)
+    {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData R ΔA Γ ss}
+    {g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss}
+    (h : RuntimeApprox.GraphRuns (RuntimeApprox.RevNode.Runs dR dA) gR gA g)
     (i : Fin Γ.length)
-    (contract : OptimizerContract R
+    (contract : optim.Contract R
       (NF.toReal))
-    (xS : TensorPack ℝ Γ) (xR : TensorPack R Γ) (epsIn : EList Γ)
+    (xS : TensorPack ℝ Γ) (xR : TensorPack R Γ) (epsIn : RuntimeApprox.ErrorBounds Γ)
     (seedS : TensorPack ℝ (Γ ++ ss)) (seedR : TensorPack R (Γ ++ ss))
-    (epsSeed : EList (Γ ++ ss))
+    (epsSeed : RuntimeApprox.ErrorBounds (Γ ++ ss))
     (paramsS : Tensor ℝ (Γ.get i)) (paramsR : Tensor R (Γ.get i)) (paramsError : ℝ)
     (stateS : contract.ExactState (Γ.get i))
     (stateR : contract.RuntimeState (Γ.get i))
     (stateError : contract.StateError (Γ.get i))
     (assumptions : contract.StepAssumptions (Γ.get i))
-    (hx : ApproxCtx (α := R)
+    (hx : RuntimeApprox.ApproxCtx (α := R)
       (toSpec := NF.toReal) xS xR epsIn)
-    (hseed : ApproxCtx (α := R)
+    (hseed : RuntimeApprox.ApproxCtx (α := R)
       (toSpec := NF.toReal) seedS seedR epsSeed)
+    (hforward : RuntimeApprox.evalPremises (g.map RuntimeApprox.RevNode.toFwdNode) epsIn xR)
+    (hreverse : RuntimeApprox.backpropPremises epsIn xR
+      (ctxAddBound (β := β) (fexp := fexp) (rnd := rnd)) g epsSeed seedR)
     (hparams : ApproxTensor (α := R)
       (toSpec := NF.toReal)
       paramsS paramsR paramsError)
     (hstate : contract.stateApprox stateS stateR stateError)
     (hAssumptions :
-      let exactGradients := RevGraph.backpropReal g xS seedS
-      let runtimeGradients := GraphData.backpropCtx (α := R) (Δ := Unit) (Γ := Γ) (ss := ss)
-        (g := RevGraph.toGraphData (α := R)
-          (toSpec := NF.toReal)
-          (Γ := Γ) (ss := ss) g) xR () seedR
+      let exactGradients := gR.backpropCtx xS dR seedS
+      let runtimeGradients := gA.backpropCtx xR dA seedR
       let gradientError := Pack.get
-        (RevGraph.backpropBounds g epsIn xR epsSeed seedR
+        (RuntimeApprox.backpropBounds g epsIn xR epsSeed seedR
           (ctxAddBound (β := β) (fexp := fexp) (rnd := rnd))) i
       contract.assumptionsHold stateS stateR stateError paramsS paramsR paramsError
         (Pack.get exactGradients i)
         (Pack.get runtimeGradients i)
         gradientError assumptions) :
-    let exactGradients := RevGraph.backpropReal g xS seedS
-    let runtimeGradients := GraphData.backpropCtx (α := R) (Δ := Unit) (Γ := Γ) (ss := ss)
-      (g := RevGraph.toGraphData (α := R)
-        (toSpec := NF.toReal)
-        (Γ := Γ) (ss := ss) g) xR () seedR
+    let exactGradients := gR.backpropCtx xS dR seedS
+    let runtimeGradients := gA.backpropCtx xR dA seedR
     let gradientError := Pack.get
-      (RevGraph.backpropBounds g epsIn xR epsSeed seedR
+      (RuntimeApprox.backpropBounds g epsIn xR epsSeed seedR
         (ctxAddBound (β := β) (fexp := fexp) (rnd := rnd))) i
     let nextError := contract.nextError stateError paramsError gradientError
       stateR paramsR (Pack.get runtimeGradients i) assumptions
     contract.stateApprox
         (contract.updateExact
-          stateS paramsS (Pack.get exactGradients i)).optimizerState
+          stateS paramsS (Pack.get exactGradients i)).state
         (contract.updateRuntime
-          stateR paramsR (Pack.get runtimeGradients i)).optimizerState
+          stateR paramsR (Pack.get runtimeGradients i)).state
         nextError.optimizerStateError ∧
       ApproxTensor (α := R) (toSpec := NF.toReal)
         (contract.updateExact
@@ -221,10 +177,9 @@ theorem update_approx_graphData {Γ : List Shape} {ss : List Shape}
           stateR paramsR (Pack.get runtimeGradients i)).parameters
         nextError.parameterError := by
   dsimp only
-  exact contract.update_sound stateS stateR stateError paramsS paramsR paramsError _ _ _ assumptions
-    hstate hparams
+  exact contract.update_sound assumptions hstate hparams
     (gradient_approx_graphData (β := β) (fexp := fexp) (rnd := rnd)
-      g i xS xR epsIn seedS seedR epsSeed hx hseed) hAssumptions
+      h i xS xR epsIn seedS seedR epsSeed hx hseed hforward hreverse) hAssumptions
 
 /-! ## Architecture-independent reporting -/
 
@@ -253,31 +208,27 @@ structure TrainingStepTrace where
 
 /-- Assemble a mathematical report of the propagated error budgets.
 
-The report carries no proofs. The theorems above give its fields their meaning, and
-`update_approx_graphData` covers the update when the input, seed, parameter,
-optimizer-state, and step assumptions hold. The real-valued fields and NF calculations are
-noncomputable, so showing the numbers in a CLI or a serialized artifact needs a separate
-executable representation.
+The report carries no proofs. Its gradient is that of the runtime executable graph of `g`. The
+theorems above give its fields their meaning, and `update_approx_graphData` covers the update when
+the input, seed, parameter, optimizer-state, and step assumptions hold. The real-valued fields and
+NF calculations are noncomputable, so showing the numbers in a CLI or a serialized artifact needs a
+separate executable representation.
 -/
 def traceTrainingStep {Γ : List Shape} {ss : List Shape}
-    (g : RevGraph (α := R)
-      (toSpec := NF.toReal) Γ ss)
-    (i : Fin Γ.length)
-    (contract : OptimizerContract R
+    (g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss) (i : Fin Γ.length)
+    (contract : optim.Contract R
       (NF.toReal))
-    (xR : TensorPack R Γ) (epsIn : EList Γ)
-    (seedR : TensorPack R (Γ ++ ss)) (epsSeed : EList (Γ ++ ss))
+    (xR : TensorPack R Γ) (epsIn : RuntimeApprox.ErrorBounds Γ)
+    (seedR : TensorPack R (Γ ++ ss)) (epsSeed : RuntimeApprox.ErrorBounds (Γ ++ ss))
     (paramsR : Tensor R (Γ.get i)) (paramsError : ℝ)
     (stateR : contract.RuntimeState (Γ.get i))
     (stateError : contract.StateError (Γ.get i))
     (assumptions : contract.StepAssumptions (Γ.get i)) : TrainingStepTrace :=
-  let forwardErrors := RevGraph.evalBounds g epsIn xR
-  let backwardErrors := RevGraph.backpropBounds g epsIn xR epsSeed seedR
+  let forwardErrors := RuntimeApprox.evalBounds (g.map RuntimeApprox.RevNode.toFwdNode) epsIn xR
+  let backwardErrors := RuntimeApprox.backpropBounds g epsIn xR epsSeed seedR
     (ctxAddBound (β := β) (fexp := fexp) (rnd := rnd))
-  let runtimeGradients := GraphData.backpropCtx (α := R) (Δ := Unit) (Γ := Γ) (ss := ss)
-    (g := RevGraph.toGraphData (α := R)
-      (toSpec := NF.toReal)
-      (Γ := Γ) (ss := ss) g) xR () seedR
+  let runtimeGradients := GraphData.backpropCtx
+    ((g.map RuntimeApprox.RevNode.toFwdNode).map RuntimeApprox.FwdNode.runtime) xR dA seedR
   let gradientError := Pack.get backwardErrors i
   let nextError := contract.nextError stateError paramsError gradientError
     stateR paramsR (Pack.get runtimeGradients i) assumptions

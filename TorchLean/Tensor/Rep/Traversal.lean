@@ -14,7 +14,7 @@ Laws that turn a fold over a tensor's physical buffer into a `Fin.foldl` over it
 indices, or into a fold over its coordinates. Reductions execute on the specialized storage, and
 proofs reason about the ordinary finite traversal, which visits the entries in the same order.
 The coordinate fold `Shape.Coord.foldl` visits the coordinates of a shape in the same row-major
-order, as `Tensor.Rep.foldl_coordinates_eq_foldl` proves.
+order, as `Tensor.foldl_coordinates_eq_foldl` proves.
 -/
 
 @[expose] public section
@@ -99,23 +99,23 @@ def Shape.Coord.foldl {α : Type u} :
             value)
         initial
 
-namespace Tensor.Rep
+namespace Tensor
 
 open Shape (Coord)
 
 /-- A packed fold is the finite fold over the tensor's flat row-major indices. -/
 theorem foldl_eq_fin_foldl {α β : Type u} [Storage α] {s : Shape}
-    (step : β → α → β) (initial : β) (x : Rep α s) :
+    (step : β → α → β) (initial : β) (x : Tensor α s) :
     foldl step initial x =
       Fin.foldl (Shape.size s)
         (fun value index => step value (x.getFlat index)) initial := by
-  rw [foldl_eq_data_foldl, ← Array.foldl_toList]
-  have hData : x.data = Array.ofFn x.getFlat := by
+  rw [foldl_eq_toArray_foldl, ← Array.foldl_toList]
+  have hData : x.toArray = Array.ofFn x.getFlat := by
     apply Array.ext
     · simp
     · intro index hLeft hRight
       let flatIndex : Fin (Shape.size s) := ⟨index, by simpa using hLeft⟩
-      simpa [flatIndex] using x.data_getFlat flatIndex
+      simpa [flatIndex] using x.toArray_getFlat flatIndex
   rw [hData, Array.toList_ofFn, List.ofFn_eq_map, List.foldl_map,
     ← Fin.foldl_eq_foldl_finRange]
 
@@ -123,7 +123,7 @@ theorem foldl_eq_fin_foldl {α β : Type u} [Storage α] {s : Shape}
 `input` into the fold of `input.map element`. Both folds visit the entries in the same order, and
 the state and element types may differ between the two sides. -/
 theorem map_foldl {α β γ δ : Type u} [Storage α] [Storage β] {s : Shape}
-    (input : Rep α s) (step : γ → α → γ) (initial : γ)
+    (input : Tensor α s) (step : γ → α → γ) (initial : γ)
     (element : α → β) (state : γ → δ) (step' : δ → β → δ)
     (hstep : ∀ accumulator value,
       state (step accumulator value) = step' (state accumulator) (element value)) :
@@ -137,7 +137,7 @@ theorem map_foldl {α β γ δ : Type u} [Storage α] [Storage β] {s : Shape}
 /-- Folding a mapped tensor is folding the original tensor with the map fused into the step, in the
 same order. -/
 theorem foldl_map {α β γ : Type u} [Storage α] [Storage β] {s : Shape}
-    (f : α → β) (input : Rep α s) (step : γ → β → γ) (initial : γ) :
+    (f : α → β) (input : Tensor α s) (step : γ → β → γ) (initial : γ) :
     foldl step initial (map f input) =
       foldl (fun state value => step state (f value)) initial input := by
   simpa using (map_foldl input (fun state value => step state (f value)) initial
@@ -145,11 +145,11 @@ theorem foldl_map {α β γ : Type u} [Storage α] [Storage β] {s : Shape}
 
 /-- The tensor that stores each coordinate of `shape` at that coordinate. Folding it visits the
 coordinates in the row-major order of a tensor reduction. -/
-def coordinates (shape : Shape) : Tensor (Coord shape) shape := ofFn id
+def coordinates (shape : Shape) : Tensor (Coord shape) shape := ofCoordFn id
 
 /-- Flat and structured coordinates observe the same stored entry. -/
 theorem getFlat_eq_get {α : Type u} [Storage α] {shape : Shape}
-    (input : Rep α shape) (index : Fin (Shape.size shape)) :
+    (input : Tensor α shape) (index : Fin (Shape.size shape)) :
     input.getFlat index = input.get (Coord.unlinearize index) := by
   simp only [get, Coord.linearize_unlinearize]
 
@@ -157,28 +157,28 @@ theorem getFlat_eq_get {α : Type u} [Storage α] {shape : Shape}
 exposes the scalar computation of whatever produced the tensor, without treating that output as an
 opaque source tensor. -/
 theorem foldl_eq_coordinates {α β : Type} [Storage α] {shape : Shape}
-    (step : β → α → β) (initial : β) (input : Rep α shape) :
+    (step : β → α → β) (initial : β) (input : Tensor α shape) :
     foldl step initial input =
       (coordinates shape).foldl
         (fun state coordinate => step state (input coordinate)) initial := by
-  simp only [foldl_eq_fin_foldl, coordinates, ofFn, getFlat_ofFlatFn, id_eq,
+  simp only [foldl_eq_fin_foldl, coordinates, ofCoordFn, getFlat_ofFlatFn, id_eq,
     get, Coord.linearize_unlinearize]
 
 /-- A generated tensor is its generator mapped over the coordinates tensor. Rewriting with it
 exposes the generator's arithmetic without evaluating or unrolling any entry. -/
-theorem ofFn_eq_map_coordinates {α : Type} [Storage α] {shape : Shape}
+theorem ofCoordFn_eq_map_coordinates {α : Type} [Storage α] {shape : Shape}
     (values : Coord shape → α) :
-    ofFn values = (coordinates shape).map values := by
-  apply Rep.ext
+    ofCoordFn values = (coordinates shape).map values := by
+  apply Tensor.ext
   intro coordinate
   simp [coordinates]
 
 /-- A `zipWith` is one map over the coordinates tensor that reads both inputs at each coordinate,
 even when the two inputs use different storage. -/
 theorem zipWith_eq_map_coordinates {α β γ : Type} [Storage α] [Storage β] [Storage γ]
-    {shape : Shape} (f : α → β → γ) (left : Rep α shape) (right : Rep β shape) :
+    {shape : Shape} (f : α → β → γ) (left : Tensor α shape) (right : Tensor β shape) :
     zipWith f left right = (coordinates shape).map (fun i => f (left i) (right i)) := by
-  apply Rep.ext
+  apply Tensor.ext
   intro coordinate
   simp [coordinates]
 
@@ -186,7 +186,7 @@ theorem zipWith_eq_map_coordinates {α β γ : Type} [Storage α] [Storage β] [
 preserves it, then it holds between the two folds. The relation can carry an error budget or
 range information. -/
 theorem foldl_rel {α β γ δ : Type u} [Storage α] [Storage β] {s : Shape}
-    (input : Rep α s) (input' : Rep β s) (step : γ → α → γ) (step' : δ → β → δ)
+    (input : Tensor α s) (input' : Tensor β s) (step : γ → α → γ) (step' : δ → β → δ)
     (relation : γ → δ → Prop) (initial : γ) (initial' : δ)
     (hinit : relation initial initial')
     (hstep : ∀ (index : Coord s) accumulator accumulator',
@@ -201,9 +201,9 @@ theorem foldl_rel {α β γ δ : Type u} [Storage α] [Storage β] {s : Shape}
 
 /-- Flat lookup into a stack selects the corresponding row and inner flat index. -/
 theorem getFlat_stack_product {α : Type u} [Storage α] {n : Nat} {s : Shape}
-    (components : Fin n → Rep α s) (outer : Fin n)
+    (components : Fin n → Tensor α s) (outer : Fin n)
     (inner : Fin (Shape.size s)) :
-    (dim components).getFlat
+    (stackLeading components).getFlat
         (Fin.cast (Shape.size_cons n s).symm (finProdFinEquiv (outer, inner))) =
       (components outer).getFlat inner := by
   let index : Fin (Shape.size (n :: s)) :=
@@ -217,13 +217,13 @@ theorem getFlat_stack_product {α : Type u} [Storage α] {n : Nat} {s : Shape}
     apply Fin.ext
     simp [index]
   calc
-    (dim components).getFlat index =
-        (dim components) (Coord.unlinearize (s := n :: s) index) := by
-      change _ = (dim components).getFlat
+    (stackLeading components).getFlat index =
+        (stackLeading components) (Coord.unlinearize (s := n :: s) index) := by
+      change _ = (stackLeading components).getFlat
         (Coord.linearize (Coord.unlinearize index))
       rw [Coord.linearize_unlinearize]
     _ = (components outer) (Coord.unlinearize inner) := by
-      rw [hCoordinate, dim_apply]
+      rw [hCoordinate, stackLeading_apply]
     _ = (components outer).getFlat inner := by
       change (components outer).getFlat (Coord.linearize (Coord.unlinearize inner)) = _
       rw [Coord.linearize_unlinearize]
@@ -231,8 +231,8 @@ theorem getFlat_stack_product {α : Type u} [Storage α] {n : Nat} {s : Shape}
 /-- Folding a stack is folding each row in leading-axis order. -/
 theorem foldl_stack {α β : Type u} [Storage α] {n : Nat} {s : Shape}
     (step : β → α → β) (initial : β)
-    (components : Fin n → Rep α s) :
-    (dim components).foldl step initial =
+    (components : Fin n → Tensor α s) :
+    (stackLeading components).foldl step initial =
       Fin.foldl n
         (fun value component => foldl step value (components component))
         initial := by
@@ -267,9 +267,9 @@ theorem foldl_coordinates_eq_foldl {β : Type} :
       rfl
   | n :: s, step, initial => by
       have stacked : coordinates (n :: s) =
-          dim fun index => (coordinates s).map fun coordinate =>
+          stackLeading fun index => (coordinates s).map fun coordinate =>
             ((index, coordinate) : Coord (n :: s)) := by
-        apply Rep.ext
+        apply Tensor.ext
         rintro ⟨index, coordinate⟩
         simp [coordinates]
       rw [stacked, foldl_stack, Coord.foldl]
@@ -294,6 +294,6 @@ theorem foldl_coordinates_cons {β : Type} (n : Nat) (s : Shape)
   rw [foldl_coordinates_eq_foldl, Coord.foldl, Fin.foldl_eq_foldl_finRange]
   simp only [foldl_coordinates_eq_foldl]
 
-end Tensor.Rep
+end Tensor
 
 end TorchLean

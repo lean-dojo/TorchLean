@@ -62,7 +62,6 @@ scoped instance instMathFunctionsRat : MathFunctions ℚ where
 
 /-- Full opt-in `Context` dictionary for exact rational algebraic fragments. -/
 scoped instance instContextRat : Context ℚ where
-  defaultEpsilon := 1 / 1000000
   decidableGT := inferInstance
 
 /-- The rational dictionary uses Mathlib's field operations and has strictly positive tolerance. -/

@@ -15,26 +15,26 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Complex.Elementary.Value
 # The complex functions and the complex power rounded once
 
 In an IEEE configured format, at each entry whose complex number `z` is finite and none of the
-points `complexRegular` leaves out (`0` for `expm1`, `log` and `rsqrt`, `0` and `-1` for `log1p`,
-`±1` for `atanh` and `±i` for `atan`), each part of the result of `Op.complex f` is the part of
-FloatLib's exact result `complexExact f z` rounded once to nearest even (`complex_forward_round`,
-from `ExecComplex.exp_eq` to `ExecComplex.atanh_eq`). The exact result is `ComplexFn.value f z`
-where `complexPrincipal` holds (`complexExact_value`): at every `z` for `exp`, `expm1`, `sin`,
-`cos`, `tan`, `sinh`, `cosh` and `tanh`, and for the others off the branch cut. On the cut the
-principal expression is the limit from one side, and FloatLib's result is that limit where the
-sign bits select that side: where the imaginary sign bit is clear for `sqrt`, `rsqrt`, `log`,
-`log1p`, `atanh` and `acosh`, where the real one is clear for `atan`, where the two agree for
-`asinh`, and where they differ for `asin` and `acos`.
+points `ComplexRegular` leaves out (`0` for `expm1`, `log` and `rsqrt`, `0` and `-1` for `log1p`,
+`±1` for `atanh` and `±i` for `atan`), each part of the result of `Op.complexUnary f` is the part of
+FloatLib's exact result `complexExact f z` rounded once to nearest even
+(`complexUnary_forward_round`, from `ExecComplex.exp_eq` to `ExecComplex.atanh_eq`). The exact
+result is `ComplexFn.eval f z` where `ComplexPrincipal` holds (`complexExact_value`): at every `z`
+for `exp`, `expm1`, `sin`, `cos`, `tan`, `sinh`, `cosh` and `tanh`, and for the others off the
+branch cut. On the cut the principal expression is the limit from one side, and FloatLib's result is
+that limit where the sign bits select that side: where the imaginary sign bit is clear for `sqrt`,
+`rsqrt`, `log`, `log1p`, `atanh` and `acosh`, where the real one is clear for `atan`, where the two
+agree for `asinh`, and where they differ for `asin` and `acos`.
 
 FloatLib extends `asinh` from the closed first quadrant by `asinh (-z) = -asinh z` and
 conjugation, and `acosh` and `acos` from the closed upper half-plane by conjugation. The principal
-expressions are odd (`ComplexFn.value_asinh_neg`) and commute with conjugation off their cuts
-(`ComplexFn.value_asinh_conj`, `ComplexFn.value_acosh_conj` and `ComplexFn.value_acos_conj`),
-and `asin z` is `-i asinh (i z)` (`ComplexFn.value_asin`). Where the imaginary sign bit is clear,
+expressions are odd (`ComplexFn.eval_asinh_neg`) and commute with conjugation off their cuts
+(`ComplexFn.eval_asinh_conj`, `ComplexFn.eval_acosh_conj` and `ComplexFn.eval_acos_conj`),
+and `asin z` is `-i asinh (i z)` (`ComplexFn.eval_asin`). Where the imaginary sign bit is clear,
 FloatLib's `acos` is `-i` times the expression of `acosh`, which is `π / 2 - asin z` off `(1, ∞)`
-(`ComplexFn.value_acos`); where it is set, it is the conjugate of that at `conj z`, which is
-`π / 2 - asin z` off `(-∞, -1)` (`ComplexFn.value_acos_lower`). Where both premises hold, each
-part of the result is the part of `ComplexFn.value f z` rounded once (`complex_forward_value`).
+(`ComplexFn.eval_acos`); where it is set, it is the conjugate of that at `conj z`, which is
+`π / 2 - asin z` off `(-∞, -1)` (`ComplexFn.eval_acos_of_im_nonpos`). Where both premises hold, each
+part of the result is the part of `ComplexFn.eval f z` rounded once (`complexUnary_forward_value`).
 
 At each entry with a finite base `z` other than zero and a finite exponent `w` where FloatLib
 certifies the power (`ExecComplex.powCertified`), each part of the result of `Op.complexPow` is the
@@ -63,8 +63,8 @@ open Complex (I)
 
 /-- Off `(-∞, 1)`, the principal expression of `acosh` at `conj w` is the conjugate of its value
 at `w`. -/
-theorem value_acosh_conj {w : ℂ} (hcut : ¬(w.im = 0 ∧ w.re < 1)) :
-    value .acosh (starRingEnd ℂ w) = starRingEnd ℂ (value .acosh w) := by
+theorem eval_acosh_conj {w : ℂ} (hcut : ¬(w.im = 0 ∧ w.re < 1)) :
+    eval .acosh (starRingEnd ℂ w) = starRingEnd ℂ (eval .acosh w) := by
   have hroot : ∀ x : ℂ, x.arg ≠ Real.pi →
       starRingEnd ℂ x ^ (2⁻¹ : ℂ) = starRingEnd ℂ (x ^ (2⁻¹ : ℂ)) := fun x hx => by
     rw [Complex.conj_cpow _ _ hx, map_inv₀, map_ofNat]
@@ -88,13 +88,13 @@ theorem value_acosh_conj {w : ℂ} (hcut : ¬(w.im = 0 ∧ w.re < 1)) :
     rw [map_div₀, map_add, map_one, map_ofNat]
   have hc2 : (starRingEnd ℂ w - 1) / 2 = starRingEnd ℂ ((w - 1) / 2) := by
     rw [map_div₀, map_sub, map_one, map_ofNat]
-  simp only [value]
+  simp only [eval]
   rw [hc1, hc2, hroot _ h1, hroot _ h2, ← map_add, Complex.log_conj _ hsum, map_mul, map_ofNat]
 
 /-- In the closed upper half-plane off `(1, ∞)`, `π / 2 - asin w` is `-i` times the principal
 expression `2 log (√((w + 1) / 2) + √((w - 1) / 2))` of `acosh w`. -/
-theorem value_acos {w : ℂ} (him : 0 ≤ w.im) (hcut : ¬(w.im = 0 ∧ 1 < w.re)) :
-    value .acos w = -I * (2 * Complex.log
+theorem eval_acos {w : ℂ} (him : 0 ≤ w.im) (hcut : ¬(w.im = 0 ∧ 1 < w.re)) :
+    eval .acos w = -I * (2 * Complex.log
       (((w + 1) / 2) ^ (2⁻¹ : ℂ) + ((w - 1) / 2) ^ (2⁻¹ : ℂ))) := by
   show (Real.pi : ℂ) / 2 + I * Complex.log (I * w + (1 - w ^ 2) ^ (2⁻¹ : ℂ)) = _
   have hu2 : (((w + 1) / 2) ^ (2⁻¹ : ℂ)) ^ 2 = (w + 1) / 2 := by
@@ -211,14 +211,14 @@ theorem arg_asinh_ne_pi (w : ℂ) : (w + (1 + w ^ 2) ^ (2⁻¹ : ℂ)).arg ≠ R
   linarith
 
 /-- The principal expression of `asinh` is odd. -/
-theorem value_asinh_neg (w : ℂ) : value .asinh (-w) = -value .asinh w := by
-  simp only [value]
+theorem eval_asinh_neg (w : ℂ) : eval .asinh (-w) = -eval .asinh w := by
+  simp only [eval]
   rw [neg_sq, ← inv_eq_of_mul_eq_one_right (asinh_mul w), Complex.log_inv _ (arg_asinh_ne_pi w)]
 
 /-- Off `{i y : 1 < |y|}`, the principal expression of `asinh` at `conj w` is the conjugate of its
 value at `w`. -/
-theorem value_asinh_conj {w : ℂ} (hcut : ¬(w.re = 0 ∧ 1 < |w.im|)) :
-    value .asinh (starRingEnd ℂ w) = starRingEnd ℂ (value .asinh w) := by
+theorem eval_asinh_conj {w : ℂ} (hcut : ¬(w.re = 0 ∧ 1 < |w.im|)) :
+    eval .asinh (starRingEnd ℂ w) = starRingEnd ℂ (eval .asinh w) := by
   have harg : (1 + w ^ 2).arg ≠ Real.pi := by
     rw [Ne, Complex.arg_eq_pi_iff]
     rintro ⟨hre, him⟩
@@ -233,41 +233,41 @@ theorem value_asinh_conj {w : ℂ} (hcut : ¬(w.re = 0 ∧ 1 < |w.im|)) :
     exact hcut ⟨h0, (one_lt_sq_iff_one_lt_abs _).mp (by nlinarith)⟩
   have hc : 1 + starRingEnd ℂ w ^ 2 = starRingEnd ℂ (1 + w ^ 2) := by
     rw [map_add, map_one, map_pow]
-  simp only [value]
+  simp only [eval]
   rw [hc, Complex.conj_cpow _ _ harg, map_inv₀, map_ofNat, ← map_add,
     Complex.log_conj _ (arg_asinh_ne_pi w)]
 
 /-- `asin w` is `-i asinh (i w)`. -/
-theorem value_asin (w : ℂ) : value .asin w = -I * value .asinh (I * w) := by
-  simp only [value]
+theorem eval_asin (w : ℂ) : eval .asin w = -I * eval .asinh (I * w) := by
+  simp only [eval]
   rw [show 1 + (I * w) ^ 2 = 1 - w ^ 2 by
     rw [mul_pow, Complex.I_sq]
     ring]
 
 /-- Off `{x : 1 < |x|}`, `π / 2 - asin` at `conj w` is the conjugate of its value at `w`. -/
-theorem value_acos_conj {w : ℂ} (hcut : ¬(w.im = 0 ∧ 1 < |w.re|)) :
-    value .acos (starRingEnd ℂ w) = starRingEnd ℂ (value .acos w) := by
-  have hacos : ∀ v, value .acos v = Real.pi / 2 - value .asin v := fun v => by
-    simp only [value]
+theorem eval_acos_conj {w : ℂ} (hcut : ¬(w.im = 0 ∧ 1 < |w.re|)) :
+    eval .acos (starRingEnd ℂ w) = starRingEnd ℂ (eval .acos w) := by
+  have hacos : ∀ v, eval .acos v = Real.pi / 2 - eval .asin v := fun v => by
+    simp only [eval]
     ring
   have hcut' : ¬((I * w).re = 0 ∧ 1 < |(I * w).im|) := by
     rwa [Complex.I_mul_re, Complex.I_mul_im, neg_eq_zero]
-  rw [hacos, hacos, value_asin, value_asin, show I * starRingEnd ℂ w = -starRingEnd ℂ (I * w) by
+  rw [hacos, hacos, eval_asin, eval_asin, show I * starRingEnd ℂ w = -starRingEnd ℂ (I * w) by
       rw [map_mul, Complex.conj_I]
       ring,
-    value_asinh_neg, value_asinh_conj hcut', map_sub, map_div₀, Complex.conj_ofReal, map_ofNat,
+    eval_asinh_neg, eval_asinh_conj hcut', map_sub, map_div₀, Complex.conj_ofReal, map_ofNat,
     map_mul, map_neg, Complex.conj_I]
   ring
 
 /-- In the closed lower half-plane off `(-∞, -1)`, `π / 2 - asin w` is the conjugate of
 `-i acosh (conj w)`. On `(1, ∞)` this is the limit from below the cut, `i acosh w`. -/
-theorem value_acos_lower {w : ℂ} (him : w.im ≤ 0) (hcut : ¬(w.im = 0 ∧ w.re < -1)) :
-    value .acos w = starRingEnd ℂ (-I * value .acosh (starRingEnd ℂ w)) := by
+theorem eval_acos_of_im_nonpos {w : ℂ} (him : w.im ≤ 0) (hcut : ¬(w.im = 0 ∧ w.re < -1)) :
+    eval .acos w = starRingEnd ℂ (-I * eval .acosh (starRingEnd ℂ w)) := by
   by_cases hw : w.im = 0 ∧ 1 < |w.re|
   · have h1 : 1 < w.re := (lt_abs.mp hw.2).resolve_right fun h => hcut ⟨hw.1, by linarith⟩
     have hc : starRingEnd ℂ w = w := Complex.conj_eq_iff_im.mpr hw.1
     rw [hc, map_mul, map_neg, Complex.conj_I, neg_neg,
-      ← value_acosh_conj fun h => by linarith [h.2], hc]
+      ← eval_acosh_conj fun h => by linarith [h.2], hc]
     -- On `(1, ∞)`: `√(1 - x²) = 2 i a b` with `a = √((x + 1) / 2)` and `b = √((x - 1) / 2)`, and
     -- `i x + 2 i a b = i (a + b) ^ 2`.
     obtain ⟨x, rfl⟩ : ∃ x : ℝ, w = x := ⟨w.re, Complex.ext rfl (by simpa using hw.1)⟩
@@ -284,7 +284,7 @@ theorem value_acos_lower {w : ℂ} (him : w.im ≤ 0) (hcut : ¬(w.im = 0 ∧ w.
     have hsum : I * x + 2 * I * (a * b) = ((a + b) ^ 2 : ℝ) * I := by
       push_cast
       linear_combination I * ha2' + I * hb2'
-    simp only [value]
+    simp only [eval]
     rw [ha2', hb2', hsq, ExecComplex.sq_cpow_inv_two (by simp) (Or.inr (by simp; positivity)),
       ExecComplex.sq_cpow_inv_two (by simpa using ha.le) (Or.inr (by simp)),
       ExecComplex.sq_cpow_inv_two (by simpa using hb.le) (Or.inr (by simp)), hsum,
@@ -298,8 +298,8 @@ theorem value_acos_lower {w : ℂ} (him : w.im ≤ 0) (hcut : ¬(w.im = 0 ∧ w.
     have hcut' : ¬((starRingEnd ℂ w).im = 0 ∧ 1 < (starRingEnd ℂ w).re) := by
       rw [Complex.conj_im, Complex.conj_re, neg_eq_zero]
       exact fun h => hw ⟨h.1, h.2.trans_le (le_abs_self _)⟩
-    rw [show -I * value .acosh (starRingEnd ℂ w) = value .acos (starRingEnd ℂ w) from
-      (value_acos him' hcut').symm, value_acos_conj hw, Complex.conj_conj]
+    rw [show -I * eval .acosh (starRingEnd ℂ w) = eval .acos (starRingEnd ℂ w) from
+      (eval_acos him' hcut').symm, eval_acos_conj hw, Complex.conj_conj]
 
 end ComplexFn
 
@@ -333,7 +333,7 @@ noncomputable def complexExact : ComplexFn → ExecComplex format → ExecComple
 
 /-- The argument is none of the points that FloatLib's proof of rounding once leaves out: `0` for
 `expm1`, `log` and `rsqrt`, `0` and `-1` for `log1p`, `±1` for `atanh` and `±i` for `atan`. -/
-def complexRegular (f : ComplexFn) (z : ExecComplex format) : Prop :=
+def ComplexRegular (f : ComplexFn) (z : ExecComplex format) : Prop :=
   match f with
   | .expm1 | .log | .rsqrt => ExecComplex.toComplex z ≠ 0
   | .log1p => ExecComplex.toComplex z ≠ 0 ∧ 1 + ExecComplex.toComplex z ≠ 0
@@ -341,12 +341,12 @@ def complexRegular (f : ComplexFn) (z : ExecComplex format) : Prop :=
   | .atan => ExecComplex.toComplex z ≠ Complex.I ∧ ExecComplex.toComplex z ≠ -Complex.I
   | _ => True
 
-/-- Where FloatLib proves that the exact result of `f` is `ComplexFn.value f`: everywhere for
+/-- Where FloatLib proves that the exact result of `f` is `ComplexFn.eval f`: everywhere for
 `exp`, `expm1`, `sin`, `cos`, `tan`, `sinh`, `cosh` and `tanh`, and off the branch cut for the
 others. On the cut it is where the imaginary sign bit is clear for `sqrt`, `rsqrt`, `log`,
 `log1p`, `atanh` and `acosh`, where the real one is clear for `atan`, where the two agree for
 `asinh`, and where they differ for `asin` and `acos`. -/
-def complexPrincipal (f : ComplexFn) (z : ExecComplex format) : Prop :=
+def ComplexPrincipal (f : ComplexFn) (z : ExecComplex format) : Prop :=
   match f with
   | .sqrt | .rsqrt | .log => Model.signBit z.im = false ∨ (ExecComplex.toComplex z).arg ≠ Real.pi
   | .log1p => Model.signBit z.im = false ∨ (1 + ExecComplex.toComplex z).arg ≠ Real.pi
@@ -366,12 +366,12 @@ def complexPrincipal (f : ComplexFn) (z : ExecComplex format) : Prop :=
 `{i y : 1 < |y|}`, FloatLib's exact `asinh` is the principal expression. -/
 theorem complexExact_asinh (hfmt : format.isIEEE = true) {z : ExecComplex format}
     (hz : ExecComplex.isFinite z = true)
-    (hv : complexPrincipal .asinh z) :
-    (ExecComplex.asinhExact z).value = ComplexFn.value .asinh (ExecComplex.toComplex z) := by
+    (hv : ComplexPrincipal .asinh z) :
+    (ExecComplex.asinhExact z).value = ComplexFn.eval .asinh (ExecComplex.toComplex z) := by
   have hcore : ∀ ζ : ExecComplex format, Model.signBit ζ.re = false →
       Model.signBit ζ.im = false →
       ExecComplex.asinhValue (ExecComplex.toComplex ζ) =
-        ComplexFn.value .asinh (ExecComplex.toComplex ζ) := fun ζ hr hi => by
+        ComplexFn.eval .asinh (ExecComplex.toComplex ζ) := fun ζ hr hi => by
     have hx : 0 ≤ (ExecComplex.toComplex ζ).re := Model.toReal_nonneg_of_signBit_eq_false hr
     have hy : 0 ≤ (ExecComplex.toComplex ζ).im := Model.toReal_nonneg_of_signBit_eq_false hi
     exact ExecComplex.asinhValue_eq_log hx fun h => by linarith [h.2]
@@ -386,13 +386,13 @@ theorem complexExact_asinh (hfmt : format.isIEEE = true) {z : ExecComplex format
       ExecComplex.Exact.ofUpperHalf, hi, hcr, Bool.false_eq_true, ↓reduceIte,
       ExecComplex.Exact.conj]
     rw [hcore _ hcr (hci hi), ExecComplex.toComplex_conj z hz,
-      ComplexFn.value_asinh_conj (hv.resolve_left (by simp [hr, hi])), Complex.conj_conj]
+      ComplexFn.eval_asinh_conj (hv.resolve_left (by simp [hr, hi])), Complex.conj_conj]
   · simp only [ExecComplex.asinhExact, ExecComplex.Exact.ofQuadrant,
       ExecComplex.Exact.ofUpperHalf, hi, hr, Bool.false_eq_true, ↓reduceIte]
     rw [hcore ⟨Model.neg z.re, z.im⟩ (hneg _ hr) hi, ExecComplex.toComplex_neg_re hz,
       show (⟨-(ExecComplex.toComplex z).re, (ExecComplex.toComplex z).im⟩ : ℂ) =
         -starRingEnd ℂ (ExecComplex.toComplex z) from Complex.ext (by simp) (by simp),
-      ComplexFn.value_asinh_neg, ComplexFn.value_asinh_conj (hv.resolve_left (by simp [hr, hi]))]
+      ComplexFn.eval_asinh_neg, ComplexFn.eval_asinh_conj (hv.resolve_left (by simp [hr, hi]))]
     apply Complex.ext <;> simp
   · have hcr : Model.signBit (ExecComplex.conj z).re = true := hr
     simp only [ExecComplex.asinhExact, ExecComplex.Exact.ofQuadrant,
@@ -403,14 +403,14 @@ theorem complexExact_asinh (hfmt : format.isIEEE = true) {z : ExecComplex format
       show (⟨-(starRingEnd ℂ (ExecComplex.toComplex z)).re,
         (starRingEnd ℂ (ExecComplex.toComplex z)).im⟩ : ℂ) = -ExecComplex.toComplex z from
         Complex.ext (by simp) (by simp),
-      ComplexFn.value_asinh_neg]
+      ComplexFn.eval_asinh_neg]
     apply Complex.ext <;> simp
 
-/-- In an IEEE format, at a finite argument that `complexRegular f` allows, each part of
+/-- In an IEEE format, at a finite argument that `ComplexRegular f` allows, each part of
 `complexApply f z` is the part of the exact result `complexExact f z` rounded once to nearest
 even. -/
 theorem complexApply_eq_round (hfmt : format.isIEEE = true) {f : ComplexFn}
-    {z : ExecComplex format} (hz : ExecComplex.isFinite z = true) (h : complexRegular f z) :
+    {z : ExecComplex format} (hz : ExecComplex.isFinite z = true) (h : ComplexRegular f z) :
     complexApply f z = (complexExact f z).round format .nearest := by
   cases f
   case exp => exact ExecComplex.exp_eq hfmt hz
@@ -432,11 +432,11 @@ theorem complexApply_eq_round (hfmt : format.isIEEE = true) {f : ComplexFn}
   case acosh => exact ExecComplex.acosh_eq hfmt hz
   case atanh => exact ExecComplex.atanh_eq hfmt hz h.1 h.2
 
-/-- In an IEEE format, at a finite argument that `complexRegular f` and `complexPrincipal f`
-allow, the exact result of `f` is `ComplexFn.value f` of the argument. -/
+/-- In an IEEE format, at a finite argument that `ComplexRegular f` and `ComplexPrincipal f`
+allow, the exact result of `f` is `ComplexFn.eval f` of the argument. -/
 theorem complexExact_value (hfmt : format.isIEEE = true) {f : ComplexFn}
-    {z : ExecComplex format} (hz : ExecComplex.isFinite z = true) (h : complexRegular f z)
-    (hv : complexPrincipal f z) : (complexExact f z).value = f.value (ExecComplex.toComplex z) := by
+    {z : ExecComplex format} (hz : ExecComplex.isFinite z = true) (h : ComplexRegular f z)
+    (hv : ComplexPrincipal f z) : (complexExact f z).value = f.eval (ExecComplex.toComplex z) := by
   cases f
   case exp => exact ExecComplex.expExact_value hz
   case expm1 => exact ExecComplex.expm1Exact_value hz
@@ -463,12 +463,12 @@ theorem complexExact_value (hfmt : format.isIEEE = true) {f : ComplexFn}
       cases Model.signBit z.re <;> cases Model.signBit z.im <;> decide)
     rw [ExecComplex.toComplex_mulI hz] at h
     simp only [ExecComplex.asinExact, ExecComplex.Exact.mulNegI]
-    rw [h, ComplexFn.value_asin]
+    rw [h, ComplexFn.eval_asin]
   case acos =>
     change (ExecComplex.acosExact z).value = _
     cases hi : Model.signBit z.im
     · refine (ExecComplex.acosExact_value hi).trans
-        (ComplexFn.value_acos (Model.toReal_nonneg_of_signBit_eq_false hi) ?_).symm
+        (ComplexFn.eval_acos (Model.toReal_nonneg_of_signBit_eq_false hi) ?_).symm
       rintro ⟨h0, h1⟩
       rcases hv with hr | hcut
       · have hr' : Model.signBit z.re = true := by simpa [hi] using hr
@@ -496,7 +496,7 @@ theorem complexExact_value (hfmt : format.isIEEE = true) {f : ComplexFn}
       simp only [ExecComplex.acosExact, ExecComplex.Exact.ofUpperHalf, hc, hi, Bool.false_eq_true,
         ↓reduceIte, ExecComplex.Exact.conj] at hconj ⊢
       rw [hconj, ExecComplex.toComplex_conj z hz]
-      exact (ComplexFn.value_acos_lower him hcut).symm
+      exact (ComplexFn.eval_acos_of_im_nonpos him hcut).symm
   case atan => exact ExecComplex.atanExact_value hz hv h.2
   case asinh => exact complexExact_asinh hfmt hz hv
   case acosh =>
@@ -509,8 +509,8 @@ theorem complexExact_value (hfmt : format.isIEEE = true) {f : ComplexFn}
       simp only [ExecComplex.acoshExact, ExecComplex.Exact.ofUpperHalf, hc, hs,
         Bool.false_eq_true, ↓reduceIte, ExecComplex.Exact.conj] at hconj ⊢
       rw [hconj, ExecComplex.toComplex_conj z hz]
-      change starRingEnd ℂ (ComplexFn.value .acosh (starRingEnd ℂ (ExecComplex.toComplex z))) = _
-      rw [ComplexFn.value_acosh_conj (hv.resolve_left (by simp [hs])), Complex.conj_conj]
+      change starRingEnd ℂ (ComplexFn.eval .acosh (starRingEnd ℂ (ExecComplex.toComplex z))) = _
+      rw [ComplexFn.eval_acosh_conj (hv.resolve_left (by simp [hs])), Complex.conj_conj]
   case atanh => exact ExecComplex.atanhExact_value hz hv h.1
 
 /-- At a finite base whose imaginary sign bit is clear or which is off the negative real axis,
@@ -534,13 +534,13 @@ namespace Op
 open ConfiguredBinary
 
 /-- In an IEEE configured format, at each entry `c` whose complex number is finite and allowed by
-`complexRegular f`, each part of the result of `Op.complex f` is the part of FloatLib's exact
+`ComplexRegular f`, each part of the result of `Op.complexUnary f` is the part of FloatLib's exact
 result `complexExact f` rounded once to nearest even. -/
-theorem complex_forward_round (hfmt : format.isIEEE = true) (f : ComplexFn) {s : Shape}
+theorem complexUnary_forward_round (hfmt : format.isIEEE = true) (f : ComplexFn) {s : Shape}
     (x : Tensor Value (s ++ [2])) (c : s.Coord)
     (hz : ExecComplex.isFinite (toExecComplex (x.pairAt c)) = true)
-    (h : complexRegular f (toExecComplex (x.pairAt c))) :
-    ∃ rule, (Op.complex f (s := s)).rule? (α := Value) = some rule ∧
+    (h : ComplexRegular f (toExecComplex (x.pairAt c))) :
+    ∃ rule, (Op.complexUnary f (s := s)).rule? (α := Value) = some rule ∧
       toExecComplex ((rule.forward (x, ())).1.pairAt c) =
         (complexExact f (toExecComplex (x.pairAt c))).round format .nearest := by
   refine ⟨_, rfl, ?_⟩
@@ -552,18 +552,18 @@ theorem complex_forward_round (hfmt : format.isIEEE = true) (f : ComplexFn) {s :
   exact complexApply_eq_round hfmt hz h
 
 /-- In an IEEE configured format, at each entry `c` whose complex number `z` is finite and allowed
-by `complexRegular f` and `complexPrincipal f`, each part of the result of `Op.complex f` is the
-part of `ComplexFn.value f z` rounded once to nearest even, with the signs of zero parts of
+by `ComplexRegular f` and `ComplexPrincipal f`, each part of the result of `Op.complexUnary f` is
+the part of `ComplexFn.eval f z` rounded once to nearest even, with the signs of zero parts of
 FloatLib's exact result. -/
-theorem complex_forward_value (hfmt : format.isIEEE = true) (f : ComplexFn) {s : Shape}
+theorem complexUnary_forward_value (hfmt : format.isIEEE = true) (f : ComplexFn) {s : Shape}
     (x : Tensor Value (s ++ [2])) (c : s.Coord)
     (hz : ExecComplex.isFinite (toExecComplex (x.pairAt c)) = true)
-    (h : complexRegular f (toExecComplex (x.pairAt c)))
-    (hv : complexPrincipal f (toExecComplex (x.pairAt c))) :
-    ∃ rule, (Op.complex f (s := s)).rule? (α := Value) = some rule ∧ ∃ e : ExecComplex.Exact,
-      e.value = f.value (ExecComplex.toComplex (toExecComplex (x.pairAt c))) ∧
+    (h : ComplexRegular f (toExecComplex (x.pairAt c)))
+    (hv : ComplexPrincipal f (toExecComplex (x.pairAt c))) :
+    ∃ rule, (Op.complexUnary f (s := s)).rule? (α := Value) = some rule ∧ ∃ e : ExecComplex.Exact,
+      e.value = f.eval (ExecComplex.toComplex (toExecComplex (x.pairAt c))) ∧
         toExecComplex ((rule.forward (x, ())).1.pairAt c) = e.round format .nearest := by
-  obtain ⟨rule, hrule, hround⟩ := complex_forward_round hfmt f x c hz h
+  obtain ⟨rule, hrule, hround⟩ := complexUnary_forward_round hfmt f x c hz h
   exact ⟨rule, hrule, _, complexExact_value hfmt hz h hv, hround⟩
 
 /-- In an IEEE configured format, at each entry `c` with a finite base other than zero and a finite

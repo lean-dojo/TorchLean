@@ -8,22 +8,25 @@ module
 
 public import TorchLean.NN.BatchInput
 public import TorchLean.NN.RL.ValueLearning
+public import TorchLean.Tensor.TensorPack
 
 /-!
 # DQN Minibatch Helpers
 
 `loss` is the DQN or Double-DQN loss of one transition or the mean loss of a replay minibatch, at
-the bootstrap targets of `ValueLearning`. `updateTarget` is the weighted target-network update.
-The online and target Q-functions are functions on tensors, so a caller passes any model closure.
+the bootstrap targets of `ValueLearning`. `updateTarget` is the weighted target-network update
+and `polyakUpdate` applies it to every parameter of a network. The online and target Q-functions
+are functions on tensors, so a caller passes any model closure.
 
 We wrote `loss` by hand from Algorithm 1 of Mnih et al.: a transition contributes
 `error (Q(s, a)) y`, and a minibatch takes the mean. Their Methods clip the error term to
-$[-1, 1]$, which is the gradient of `TorchLean.Huber.term` at its default `delta = 1`, so passing
-that as `error` matches the paper. `updateTarget` is the soft update
+$[-1, 1]$, which is the gradient of `TorchLean.Loss.Huber.term` at its default `delta = 1`, so
+passing that as `error` matches the paper. `updateTarget` is the soft update
 $\theta' \leftarrow \tau\theta + (1-\tau)\theta'$ from Section 3 of Lillicrap et al., who take
 $\tau = 0.001$ in their Section 7. The hard copy of Mnih et al. is `tau = 1` once every $C$
 updates. `DQN.updateTarget_one` and `DQN.updateTarget_sub_target` prove the copy and the gap
-identity over `ℝ`. No test checks `loss`.
+identity over `ℝ`, and `DQN.min_le_updateTarget` and `DQN.updateTarget_le_max` that for
+`0 ≤ tau ≤ 1` the update stays between the two values.
 
 References:
 - Mnih et al., "Human-level control through deep reinforcement learning" (2015), Nature
@@ -49,36 +52,34 @@ variable {α : Type} [Storage α] [Context α]
 
 /-- `ValueLearning.loss` of the online Q-values at the DQN target of one transition, or its mean
 over a replay batch (`batch := true`): `Tensor.sum` divided by `Tensor.meanDenominator`, which is
-1 for an empty batch.
+1 for an empty batch, by `Algebraic.divNat`, which does not cast the count to the scalar: in
+binary16 the count of 65536 transitions casts to `∞`, and a finite sum divided by `∞` is `0`.
 
 `double := true` takes the Double-DQN target, which selects the next action with the online network
 and evaluates it with the target network. `error` is squared error unless given, such as
-`TorchLean.Huber.term`.
+`TorchLean.Loss.Huber.term`. The input is cast along `BatchInput.type_eq`: a `subst` would leave
+an `Eq.ndrec` in the value, at which `roundoff` stops.
 -/
-def loss {obsShape : Shape} {nActions : Nat}
+def loss {observationShape : Shape} {nActions : Nat}
     {Input : Type}
-    (onlineQ targetQ : Tensor α obsShape → Tensor α [nActions]) (gamma : α)
+    (onlineQ targetQ : Tensor α observationShape → Tensor α [nActions]) (gamma : α)
     (input : Input) (batch : Bool := false)
     (double : Bool := false)
     (error : α → α → α := squaredError)
-    [BatchInput (Transition α obsShape nActions)
-      (Array (Transition α obsShape nActions)) batch Input] : α := by
-  have inputType := BatchInput.type_eq
-    (single := Transition α obsShape nActions)
-    (many := Array (Transition α obsShape nActions)) (batch := batch)
-  subst Input
-  let evaluate := fun tr : Transition α obsShape nActions =>
-    let target := if double then
-        ValueLearning.doubleDQNTarget tr.reward gamma tr.done
-          (onlineQ tr.nextState) (targetQ tr.nextState)
-      else ValueLearning.dqnTarget tr.reward gamma tr.done (targetQ tr.nextState)
+    [batchInput : BatchInput (Transition α observationShape (Fin nActions))
+      (Array (Transition α observationShape (Fin nActions))) batch Input] : α :=
+  let evaluate := fun tr : Transition α observationShape (Fin nActions) =>
+    let target := ValueLearning.dqnTarget tr.reward gamma tr.terminated (targetQ tr.nextState)
+      (online := if double then some (onlineQ tr.nextState) else none)
     ValueLearning.loss (onlineQ tr.state) tr.action target error
-  cases batch with
-  | false => exact evaluate input
-  | true =>
-      let inputs : Array (Transition α obsShape nActions) := input
-      exact Tensor.sum (Tensor.ofFn fun index : Fin inputs.size => evaluate inputs[index]) /
-        (Tensor.meanDenominator [inputs.size] : α)
+  match batch, batchInput with
+  | false, batchInput => evaluate (cast batchInput.type_eq input)
+  | true, batchInput =>
+      let inputs : Array (Transition α observationShape (Fin nActions)) :=
+        cast batchInput.type_eq input
+      Algebraic.divNat
+        (Tensor.sum (Tensor.ofFn fun index : Fin inputs.size => evaluate inputs[index]))
+        (Tensor.meanDenominator [inputs.size])
 
 /--
 Weighted target-network update `tau * online + (1 - tau) * target`, for elementwise use on the
@@ -88,6 +89,13 @@ supplied, without validation: algebraically equal rearrangements can round diffe
 def updateTarget {α : Type*} [One α] [Add α] [Sub α] [Mul α]
     (tau online target : α) : α :=
   tau * online + ((1 : α) - tau) * target
+
+/-- `updateTarget` at every entry of every tensor of a parameter pack: the target network of
+DQN, DDPG, TD3 and SAC after a soft update, Stable-Baselines3's `polyak_update`. -/
+def polyakUpdate {α : Type} [Storage α] [One α] [Add α] [Sub α] [Mul α] {ss : List Shape}
+    (tau : α) (online target : TensorPack α ss) : TensorPack α ss :=
+  Pack.zipWith (fun online target => Tensor.zipWith (updateTarget tau) online target) online
+    target
 
 end DQN
 end RL

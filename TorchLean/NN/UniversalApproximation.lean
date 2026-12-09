@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Models.MLP
-public import TorchLean.Tensor.Reduce.Real
+public import TorchLean.Tensor.Reduce.Sum
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Contract
 
@@ -25,9 +25,11 @@ The proof is the classic construction:
 - package the hinge representation as TorchLean's spec-level 2-layer MLP
   (`TorchLean.NN.Models.MLP`).
 
-## Main result
+## Main results
 
 - `relu_Icc`: existence of a 2-layer ReLU MLP approximator on `Set.Icc a b`.
+- `relu_mlp_exact_on_grid`: a 2-layer ReLU MLP takes arbitrary values at the points of a uniform
+  grid.
 
 ## References
 
@@ -41,7 +43,7 @@ The proof is the classic construction:
 
 namespace TorchLean.UniversalApproximation
 
-open _root_.TorchLean.Tensor
+open TorchLean.Tensor
 open Activation (relu)
 
 /-- If the knot $t$ is to the left of $x$, then $\operatorname{ReLU}(x-t)=x-t$. -/
@@ -58,16 +60,23 @@ theorem relu_sub_eq_zero_of_le {x t : ℝ} (h : x ≤ t) : Activation.relu (x - 
 def extractScalarOutput {α : Type} [Storage α] (t : Tensor α [1]) : α :=
   t.getScalar ⟨0, by norm_num⟩
 
-/-- Evaluate a 2-layer ReLU MLP on a scalar input. -/
-def mlpEvalScalar {α : Type} [Storage α] [Context α] (hidDim : ℕ)
-    (l1 : Linear α 1 hidDim) (l2 : Linear α hidDim 1) (x : α) : α :=
-  extractScalarOutput (MLP.forward l1 l2 (Tensor.singleton x))
+/-- Evaluate a single-hidden-layer ReLU MLP on a tensor input and return the scalar output. A scalar
+input `x` is `Tensor.singleton x`. -/
+def mlpEval {α : Type} [Storage α] [Context α] {n hidDim : Nat}
+    (l1 : Linear α n hidDim) (l2 : Linear α hidDim 1)
+    (x : Tensor α [n]) : α :=
+  extractScalarOutput (MLP.forward l1 l2 x)
+
+end TorchLean.UniversalApproximation
+
+namespace TorchLean.MLP
+open TorchLean.Activation (relu)
 
 /--
 TorchLean's MLP forward pass is definitionally
 $\operatorname{linear}\circ\operatorname{ReLU}\circ\operatorname{linear}$.
 -/
-theorem _root_.TorchLean.MLP.forward_def {n hidDim : ℕ}
+theorem forward_def {n hidDim : ℕ}
     (l1 : Linear ℝ n hidDim) (l2 : Linear ℝ hidDim 1) (x : Tensor ℝ [n]) :
     MLP.forward l1 l2 x =
       let z1 := Linear.forward (α := ℝ) l1 x
@@ -75,14 +84,20 @@ theorem _root_.TorchLean.MLP.forward_def {n hidDim : ℕ}
       Linear.forward (α := ℝ) l2 a1 := by
   rfl
 
+end TorchLean.MLP
+
+namespace TorchLean.UniversalApproximation
+open TorchLean.Tensor
+open Activation (relu)
+
 /-- First real hinge layer: hidden unit $i$ computes $x-t_i$ before ReLU. -/
 noncomputable def hingeLayer1 (n : ℕ) (t : Fin n → ℝ) : Linear ℝ 1 n :=
-  { weights := Tensor.matrix (m := n) (n := 1) (fun _ _ => (1 : ℝ))
+  { weight := Tensor.full [n, 1] (1 : ℝ)
     bias := Tensor.ofFn (n := n) (fun i => -t i) }
 
 /-- Second real hinge layer: sum hidden activations with coefficients $c_i$ and bias $b$. -/
 noncomputable def hingeLayer2 (n : ℕ) (c : Fin n → ℝ) (b : ℝ) : Linear ℝ n 1 :=
-  { weights := Tensor.matrix (m := 1) (n := n) (fun _ j => c j)
+  { weight := Tensor.ofCoordFn fun (_, j, _) => c j
     bias := Tensor.ofFn (n := 1) (fun _ => b) }
 
 /-- The hinge term $c_i\operatorname{ReLU}(x-t_i)$. -/
@@ -113,26 +128,25 @@ theorem hingeFun_eq_add_sum {n : ℕ} (t c : Fin n → ℝ) (b x : ℝ) :
   rw [hingeFun, hingeSum_eq_sum, add_comm]
 
 /-- A one-row matrix times a vector is the finite dot product $\sum_j c_j v_j$. -/
-theorem contract_matVec_matrix_row (n : ℕ) (c v : Fin n → ℝ) :
-    Tensor.contract (Tensor.matrix (m := 1) (n := n) (fun _ j => c j))
-        (Tensor.dim (fun j => Tensor.scalar (v j))) _ _ [1] .matVec =
-      Tensor.dim (fun _ => Tensor.scalar (∑ j : Fin n, c j * v j)) := by
+theorem contract_matvec_matrix_row (n : ℕ) (c v : Fin n → ℝ) :
+    Tensor.contract (Tensor.ofCoordFn (s := [1, n]) fun (_, j, _) => c j)
+        (Tensor.stackLeading (fun j => Tensor.scalar (v j))) _ _ [1] .matvec =
+      Tensor.stackLeading (fun _ => Tensor.scalar (∑ j : Fin n, c j * v j)) := by
   classical
   apply Tensor.ext_vector
   intro i
   fin_cases i
-  simp [Tensor.getScalar_contract_matVec_eq_sum, Tensor.matrix, Tensor.get2]
+  simp [Tensor.getScalar_contract_matvec_eq_sum]
 
 /-- The all-ones column times a length-1 input copies the scalar `x` into every hidden unit. -/
-theorem contract_matVec_ones (n : ℕ) (x : ℝ) :
-    Tensor.contract (Tensor.matrix (m := n) (n := 1) (fun _ _ => (1 : ℝ)))
-        (Tensor.singleton x) _ _ [n] .matVec =
-      Tensor.dim (fun _ : Fin n => Tensor.scalar x) := by
+theorem contract_matvec_ones (n : ℕ) (x : ℝ) :
+    Tensor.contract (Tensor.full [n, 1] (1 : ℝ))
+        (Tensor.singleton x) _ _ [n] .matvec =
+      Tensor.stackLeading (fun _ : Fin n => Tensor.scalar x) := by
   classical
   apply Tensor.ext_vector
   intro i
-  simp [Tensor.getScalar_contract_matVec_eq_sum, Tensor.matrix, Tensor.get2,
-    Tensor.singleton]
+  simp [Tensor.getScalar_contract_matvec_eq_sum, Tensor.singleton]
 
 /--
 The two-layer network built from `hingeLayer1` and `hingeLayer2` computes `hingeFun`.
@@ -140,11 +154,11 @@ The two-layer network built from `hingeLayer1` and `hingeLayer2` computes `hinge
 The approximation argument runs on hinge sums, and this equation carries its result over to
 TorchLean's spec-level MLP model.
 -/
-theorem mlpEvalScalar_hinge (n : ℕ) (t : Fin n → ℝ) (c : Fin n → ℝ) (b x : ℝ) :
-    mlpEvalScalar n (hingeLayer1 n t) (hingeLayer2 n c b) x = hingeFun t c b x := by
+theorem mlpEval_hinge (n : ℕ) (t : Fin n → ℝ) (c : Fin n → ℝ) (b x : ℝ) :
+    mlpEval (hingeLayer1 n t) (hingeLayer2 n c b) (Tensor.singleton x) = hingeFun t c b x := by
   classical
   rw [hingeFun_eq_add_sum]
-  unfold mlpEvalScalar extractScalarOutput
+  unfold mlpEval extractScalarOutput
   -- `simp` unfolds too much under matchers here, so rewrite `MLP.forward` with the lemma.
   rw [MLP.forward_def (l1 := hingeLayer1 n t) (l2 := hingeLayer2 n c b)
     (x := Tensor.singleton x)]
@@ -153,10 +167,10 @@ theorem mlpEvalScalar_hinge (n : ℕ) (t : Fin n → ℝ) (c : Fin n → ℝ) (b
   -- Compute the first linear layer: `x ↦ (x - t i)`.
   have hz1 :
       Linear.forward (α := ℝ) (hingeLayer1 n t) (Tensor.singleton x) =
-        Tensor.dim (fun i : Fin n => Tensor.scalar (x - t i)) := by
+        Tensor.stackLeading (fun i : Fin n => Tensor.scalar (x - t i)) := by
     unfold hingeLayer1 Linear.forward
     -- The contraction gives the constant vector `x`, and the bias adds `-t`.
-    rw [contract_matVec_ones]
+    rw [contract_matvec_ones]
     apply Tensor.ext_vector
     intro i
     rw [congrFun (Tensor.getScalar_add _ _) i]
@@ -165,26 +179,27 @@ theorem mlpEvalScalar_hinge (n : ℕ) (t : Fin n → ℝ) (c : Fin n → ℝ) (b
   have ha1 :
       Tensor.relu (α := ℝ) (s := .dim n .scalar)
           (Linear.forward (α := ℝ) (hingeLayer1 n t) (Tensor.singleton x)) =
-        Tensor.dim (fun i : Fin n => Tensor.scalar (Activation.relu (x - t i))) := by
+        Tensor.stackLeading (fun i : Fin n => Tensor.scalar (Activation.relu (x - t i))) := by
     simp [hz1, Tensor.relu]
   -- Compute the second linear layer as a sum of hinges.
   have hy :
       Linear.forward (α := ℝ) (hingeLayer2 n c b)
           (Tensor.relu (α := ℝ) (s := .dim n .scalar)
             (Linear.forward (α := ℝ) (hingeLayer1 n t) (Tensor.singleton x))) =
-        Tensor.dim (fun _ : Fin 1 =>
+        Tensor.stackLeading (fun _ : Fin 1 =>
           Tensor.scalar ((∑ i : Fin n, c i * Activation.relu (x - t i)) + b)) := by
     -- Rewrite the activation output first, so unfolding `Linear.forward` doesn't unfold the inner
     -- layer.
     rw [ha1]
     unfold hingeLayer2 Linear.forward
-    -- `contract_matVec_matrix_row` gives the dot product as a `Finset.univ` sum.
+    -- `contract_matvec_matrix_row` gives the dot product as a `Finset.univ` sum.
     have hmv :
-        Tensor.contract (Tensor.matrix (m := 1) (n := n) (fun _ j => c j))
-            (Tensor.dim (fun j => Tensor.scalar (Activation.relu (x - t j)))) _ _ [1] .matVec =
-          Tensor.dim (fun _ : Fin 1 => Tensor.scalar
+        Tensor.contract (Tensor.ofCoordFn (s := [1, n]) fun (_, j, _) => c j)
+            (Tensor.stackLeading (fun j => Tensor.scalar (Activation.relu (x - t j)))) _ _
+                [1] .matvec =
+          Tensor.stackLeading (fun _ : Fin 1 => Tensor.scalar
             (∑ j : Fin n, c j * Activation.relu (x - t j))) := by
-      simpa using contract_matVec_matrix_row n c (fun j => Activation.relu (x - t j))
+      simpa using contract_matvec_matrix_row n c (fun j => Activation.relu (x - t j))
     rw [hmv]
     apply Tensor.ext_vector
     intro i
@@ -415,7 +430,7 @@ theorem relu_Icc_hinge_of_mesh {f : ℝ → ℝ} {a b L ε : ℝ} {N : ℕ}
           have hs : f (grid k) - g x = -(mNat k * (x - grid k)) := by
             simp [hgx]
           have : |f (grid k) - g x| = |-(mNat k * (x - grid k))| := by
-            simpa using congrArg _root_.abs hs
+            simpa using congrArg (fun t => |t|) hs
           simpa [abs_neg] using this
         -- `|x - grid k| ≤ δ` bounds the slope term by `|mNat k| * δ`.
         have hmul_le : |mNat k * (x - grid k)| ≤ |mNat k| * δ := by
@@ -512,7 +527,7 @@ theorem relu_Icc {f : ℝ → ℝ} {a b L : ℝ}
     (h_ab : a < b) (hL : 0 < L)
     (h_lip : ∀ x ∈ Set.Icc a b, ∀ y ∈ Set.Icc a b, |f x - f y| ≤ L * |x - y|) :
     ∀ ε > 0, ∃ (hidDim : ℕ) (l1 : Linear ℝ 1 hidDim) (l2 : Linear ℝ hidDim 1),
-      ∀ x ∈ Set.Icc a b, |f x - mlpEvalScalar hidDim l1 l2 x| < ε := by
+      ∀ x ∈ Set.Icc a b, |f x - mlpEval l1 l2 (Tensor.singleton x)| < ε := by
   intro ε hε
   classical
   rcases
@@ -522,9 +537,46 @@ theorem relu_Icc {f : ℝ → ℝ} {a b L : ℝ}
   refine ⟨hidDim, hingeLayer1 hidDim t, hingeLayer2 hidDim c (f a), ?_⟩
   intro x hx
   have hnet :
-      mlpEvalScalar hidDim (hingeLayer1 hidDim t) (hingeLayer2 hidDim c (f a)) x =
+      mlpEval (hingeLayer1 hidDim t) (hingeLayer2 hidDim c (f a)) (Tensor.singleton x) =
         hingeFun t c (f a) x := by
-    simpa using (mlpEvalScalar_hinge hidDim t c (f a) x)
+    simpa using (mlpEval_hinge hidDim t c (f a) x)
   simpa [hnet] using happx x hx
+
+/--
+Exact interpolation on a uniform grid by a two-layer ReLU MLP over $\mathbb{R}$ semantics.
+
+Given arbitrary target values $y_0,\ldots,y_N$ at the uniform grid points
+$\operatorname{grid}(k)=a+k(b-a)/N$, some width-$N$ hinge network takes the value $y_k$ at
+$\operatorname{grid}(k)$ for every $k$.
+-/
+theorem relu_mlp_exact_on_grid {a b : ℝ} (h_ab : a < b) :
+    ∀ {N : ℕ}, 0 < N → ∀ y : Fin (N + 1) → ℝ,
+      ∃ (l1 : Linear ℝ 1 N) (l2 : Linear ℝ N 1),
+        ∀ k : Fin (N + 1),
+          mlpEval l1 l2 (Tensor.singleton (a + (k.1 : ℝ) * ((b - a) / (N : ℝ)))) = y k := by
+  intro N hN y
+  classical
+  have hba : 0 < b - a := sub_pos.mpr h_ab
+  have hNpos : 0 < (N : ℝ) := by exact_mod_cast hN
+  let δ : ℝ := (b - a) / (N : ℝ)
+  have hδpos : 0 < δ := by
+    dsimp [δ]
+    exact div_pos hba hNpos
+  let yAt : ℕ → ℝ := fun k =>
+    if hk : k ≤ N then y ⟨k, Nat.lt_succ_of_le hk⟩ else 0
+  let t : Fin N → ℝ := fun i => grid a δ i.1
+  let c : Fin N → ℝ := fun i => hingeCoeff δ yAt i.1
+  refine ⟨hingeLayer1 N t, hingeLayer2 N c (yAt 0), ?_⟩
+  intro k
+  have hk_leN : k.1 ≤ N := Nat.le_of_lt_succ k.2
+  calc
+    mlpEval (hingeLayer1 N t) (hingeLayer2 N c (yAt 0))
+        (Tensor.singleton (a + (k.1 : ℝ) * δ)) = hingeFun t c (yAt 0) (a + (k.1 : ℝ) * δ) :=
+      mlpEval_hinge N t c (yAt 0) _
+    _ = interpolant N a δ yAt
+        (grid a δ k.1) :=
+      hingeFun_eq_interpolant N a δ yAt _
+    _ = yAt k.1 := interpolant_grid a yAt hδpos k.1 hk_leN
+    _ = y k := by simp [yAt, hk_leN]
 
 end TorchLean.UniversalApproximation

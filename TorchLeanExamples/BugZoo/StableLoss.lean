@@ -32,22 +32,22 @@ failures: invalid domains for `log`, `sqrt`, division, `exp`, and related math A
 - Wang et al., “An Empirical Study on Numerical Bugs in Deep Learning Programs”, ASE NIER 2022.
   https://doi.org/10.1145/3551349.3559561
 
-TorchLean cannot repair an arbitrary hand-written unstable loss after the fact. What it does is give
-stable primitives and domain-aware variants a named place in the spec. For logits, users should
-reach for `crossEntropy .logits`. Its log-probabilities come from `CrossEntropy.vectorLogProbs`: by
-default the one-level log-softmax `LogSoftmax.vec` behind `Tensor.logSoftmax`, and the two-level
-normalizer when `CrossEntropy.twoLevelAt` holds: another class exists, neither the largest logit
-nor the runner-up is infinite, the computed sum of the exponentials of the classes other than the
-largest is zero, and the computed exponential of the log-sum-exp of those classes and every entry
-of the two-level result are finite. When an unweighted log-probability overflows it rebuilds the
-weighted term from the original logits. That avoids the fragile `softmax` followed by `log`, and the
+TorchLean cannot repair an arbitrary hand-written unstable loss. It provides stable primitives and
+domain-aware variants as named spec definitions. For logits, use `crossEntropy .logits`. Its
+log-probabilities come from `Tensor.logSoftmax x dim .twoLevel`: by default the one-level
+log-softmax `LogSoftmax.vec` of `Tensor.logSoftmax`, and the two-level normalizer when
+`LogSoftmax.isTwoLevelCandidate` holds: another class exists, neither the largest logit nor the
+runner-up is infinite, the computed sum of the exponentials of the classes other than the largest is
+zero, and the computed exponential of the log-sum-exp of those classes and every entry of the
+two-level result are finite. When an unweighted log-probability overflows it rebuilds the weighted
+term from the original logits. That avoids the fragile `softmax` followed by `log`, and the
 zero-times-infinity of an overflowing logit difference. Its real formula and both derivatives are
 proved in `TorchLean.NN.Softmax.Correctness`. Those are identities over `ℝ`, and two floating-point
 schedules of the same formula can differ in their bits. In the same way, `safeDiv` (the registered
 operator `TorchLean.Op.safeDiv`) puts epsilon-protected division into the graph as a node of its
 own.
 
-Bug-shaped PyTorch sketches:
+The PyTorch patterns:
 
 ```python
 # Unstable: softmax can round to 0, then log(0) gives -inf and the loss can become NaN.
@@ -74,26 +74,31 @@ y = x / denom
 TorchLean makes the protected variant visible:
 
 ```lean
-TorchLean.Tensor.safeDiv x denom
+TorchLean.Tensor.div x denom (eps := some Algebraic.defaultEpsilon)
 ```
 
-`safeDiv_eq_zipWith` shows the shifted denominator. Adding epsilon does not prevent division by
-zero when `denom = -epsilon` and does not guarantee finite floating-point results, so callers must
-establish the domain conditions for their inputs.
+`Tensor.div` with `eps := some e` (`TorchLean/Tensor/Operations.lean`) divides by the shifted
+denominator `denom + e`. Adding epsilon does not prevent division by zero when
+`denom = -epsilon` and does not guarantee finite floating-point results, so callers must establish
+the domain conditions for their inputs.
 -/
 
 @[expose] public section
 
 open FloatLib.Numerics (MathFunctions)
 
-namespace TorchLean.Examples.BugZoo.StableLoss
+namespace TorchLeanExamples.BugZoo.StableLoss
+open TorchLean
 
 open TorchLean.Tensor
 
 /--
 Probability-space cross entropy clamps each predicted probability into `[epsilon, 1 - epsilon]`
-before the logarithm. At the upper clamp it computes `log (1 - epsilon)` as `log1p (-epsilon)`, so
-the term, about `-epsilon`, survives even where `1 - epsilon` rounds to one.
+before the logarithm. It tests the upper clamp as `1 - x > epsilon` and computes
+`log (1 - epsilon)` there as `log1p (-epsilon)`, so neither rounds `1 - epsilon`: the term, about
+`-epsilon`, survives even where `1 - epsilon` rounds to one. A zero target weight
+drops its term (`Loss.weightedLog`), so a correct one-hot prediction has loss zero even at
+`epsilon = 0`, where the other logarithms are `-∞`.
 
 Logits go to `crossEntropy .logits`, and this form is for probabilities.
 -/
@@ -103,20 +108,10 @@ theorem crossEntropy_probabilities {s : Shape} (dim : Fin s.rank)
     Tensor.crossEntropy (.probabilities epsilon) predicted target dim =
       let logClamped := fun x : α =>
         let x := if x > epsilon then x else epsilon
-        if x < (1 : α) - epsilon then MathFunctions.log x else Context.log1p (-epsilon)
+        if (1 : α) - x > epsilon then MathFunctions.log x else Context.log1p (-epsilon)
       let logq := Tensor.map logClamped predicted
-      let total := Tensor.sum (target * logq)
-      Tensor.meanOverAxisSlices (s := s) dim (-total) := by
-  simp [Tensor.crossEntropy]
-
-/--
-`Tensor.safeDiv x y` is a named operation of its own: it divides each entry of `x` by the matching
-entry of `y` plus `Context.defaultEpsilon`.
--/
-theorem safeDiv_eq_zipWith {s : Shape}
-    {α : Type} [Storage α] [Context α] (x y : Tensor α s) :
-    Tensor.safeDiv x y =
-      Tensor.zipWith (fun a b => a / (b + Context.defaultEpsilon)) x y := by
+      let total := Tensor.sum (Tensor.zipWith Loss.weightedLog target logq)
+      Tensor.meanOverAxisSlices (s := s) dim (-total) :=
   rfl
 
-end TorchLean.Examples.BugZoo.StableLoss
+end TorchLeanExamples.BugZoo.StableLoss

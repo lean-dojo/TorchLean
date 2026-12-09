@@ -24,17 +24,24 @@
 #include <string>
 #include <vector>
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
+
 extern "C" void lean_initialize_runtime_module();
 extern "C" lean_obj_res torchlean_libtorch_get_setting(uint32_t);
 extern "C" lean_obj_res torchlean_libtorch_set_setting(uint32_t, uint32_t);
 extern "C" lean_obj_res torchlean_libtorch_get_memory_fraction(void);
+extern "C" uint32_t torchlean_cuda_buffer_size(b_lean_obj_arg);
+extern "C" lean_obj_res torchlean_cuda_buffer_copy(b_lean_obj_arg);
+extern "C" lean_obj_res torchlean_cuda_buffer_duplicate(b_lean_obj_arg);
 
 #define DECLARE_UNARY(name) \
   extern "C" lean_obj_res torchlean_cuda_buffer_##name(b_lean_obj_arg);
 #define DECLARE_BINARY(name) \
   extern "C" lean_obj_res torchlean_cuda_buffer_##name(b_lean_obj_arg, b_lean_obj_arg);
 DECLARE_UNARY(abs)
-DECLARE_UNARY(sqrt)
+DECLARE_UNARY(sqrt_clamp_negative)
 DECLARE_UNARY(exp)
 DECLARE_UNARY(sin)
 DECLARE_UNARY(cos)
@@ -46,17 +53,23 @@ DECLARE_UNARY(sigmoid)
 DECLARE_UNARY(tanh)
 DECLARE_UNARY(gelu)
 DECLARE_UNARY(silu)
-DECLARE_UNARY(copy_and_release)
 DECLARE_UNARY(reduce_sum)
 DECLARE_UNARY(reduce_mean)
 DECLARE_BINARY(max)
 DECLARE_BINARY(min)
+DECLARE_BINARY(fmax)
+DECLARE_BINARY(fmin)
+DECLARE_BINARY(pow)
+DECLARE_BINARY(lt)
+DECLARE_BINARY(le)
+DECLARE_BINARY(gt)
+DECLARE_BINARY(ge)
 DECLARE_BINARY(div)
 DECLARE_BINARY(add)
 DECLARE_BINARY(sub)
 DECLARE_BINARY(mul)
 DECLARE_BINARY(abs_bwd)
-DECLARE_BINARY(sqrt_bwd)
+DECLARE_BINARY(sqrt_clamp_negative_bwd)
 DECLARE_BINARY(relu_bwd)
 DECLARE_BINARY(sigmoid_bwd)
 DECLARE_BINARY(tanh_bwd)
@@ -72,6 +85,7 @@ extern "C" lean_obj_res torchlean_cuda_buffer_scaled_prod_exp(
 extern "C" lean_obj_res torchlean_cuda_buffer_huber_terms(
     b_lean_obj_arg, b_lean_obj_arg, double);
 extern "C" lean_obj_res torchlean_cuda_buffer_huber_slope(b_lean_obj_arg, double);
+extern "C" lean_obj_res torchlean_cuda_buffer_mean_updates(b_lean_obj_arg, b_lean_obj_arg, double);
 extern "C" lean_obj_res torchlean_cuda_buffer_clamp(b_lean_obj_arg, double, double);
 extern "C" lean_obj_res torchlean_cuda_buffer_clamp_bwd(
     b_lean_obj_arg, b_lean_obj_arg, double, double);
@@ -82,6 +96,14 @@ extern "C" lean_obj_res torchlean_cuda_buffer_min_bwd(
 extern "C" lean_obj_res torchlean_cuda_buffer_adam_step(
     b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg,
     double, double, double, double, double, double, double, b_lean_obj_arg, double);
+extern "C" lean_obj_res torchlean_host_axpy(b_lean_obj_arg, b_lean_obj_arg, uint8_t, double);
+extern "C" lean_obj_res torchlean_host_adam_step(
+    b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg, uint8_t,
+    double, double, double, double, double, double, double, b_lean_obj_arg, double);
+extern "C" lean_obj_res torchlean_cuda_buffer_reduce_sum_axis(
+    b_lean_obj_arg, b_lean_obj_arg, uint32_t);
+extern "C" lean_obj_res torchlean_cuda_buffer_scatter_add_rows(
+    b_lean_obj_arg, b_lean_obj_arg, uint32_t, uint32_t, b_lean_obj_arg, uint32_t);
 
 namespace {
 
@@ -226,7 +248,7 @@ void activation_limit_regressions() {
   equal_tensor(silu_bwd.tensor(), slope, "silu VJP at the infinities");
 }
 
-// Setting IDs are the current LibTorch control ABI, shared with LibTorch.
+// Setting IDs of the LibTorch control ABI, shared with `LibTorch.Controls`.
 constexpr uint32_t kDeterministic = 2;
 constexpr uint32_t kCuDNNBenchmark = 3;
 
@@ -246,10 +268,23 @@ void set_setting(uint32_t setting, uint32_t value) {
   check(get_setting(setting) == value, "LibTorch setting readback disagrees with request");
 }
 
+bool read_setting_ok(uint32_t setting) {
+  const Object result(torchlean_libtorch_get_setting(setting));
+  return lean_io_result_is_ok(result);
+}
+
 void control_getter_regressions() {
   const auto deterministic = get_setting(kDeterministic);
-  const Object invalid(torchlean_libtorch_get_setting(9));
-  check(!lean_io_result_is_ok(invalid), "unknown LibTorch setting must return an IO error");
+  // The settings are the IDs below a count. The count is read from the backend, so a new
+  // setting moves the first unknown ID with it.
+  uint32_t count = 0;
+  while (count < 1024 && read_setting_ok(count)) {
+    (void)get_setting(count);
+    ++count;
+  }
+  check(count > kCuDNNBenchmark && count < 1024, "LibTorch settings are not the IDs below a count");
+  check(!read_setting_ok(count), "unknown LibTorch setting must return an IO error");
+  check(!read_setting_ok(std::numeric_limits<uint32_t>::max()), "the largest setting ID must return an IO error");
   check(get_setting(kDeterministic) == deterministic,
         "failed LibTorch setting read changed determinism");
   const Object memory_fraction(torchlean_libtorch_get_memory_fraction());
@@ -519,6 +554,193 @@ void adam_regressions() {
   }
 }
 
+// The bytes of host words, as a Lean `ByteArray`, and back.
+template <typename Word>
+lean_object* byte_array(const std::vector<Word>& words) {
+  const size_t size = words.size() * sizeof(Word);
+  lean_object* bytes = lean_alloc_sarray(1, size, size);
+  if (size != 0) std::memcpy(lean_sarray_cptr(bytes), words.data(), size);
+  return bytes;
+}
+
+template <typename Word>
+std::vector<Word> words_of(b_lean_obj_arg bytes, const std::string& label) {
+  const size_t size = lean_sarray_size(bytes);
+  check(size % sizeof(Word) == 0, label + ": not whole words");
+  std::vector<Word> words(size / sizeof(Word));
+  if (size != 0) std::memcpy(words.data(), lean_sarray_cptr(bytes), size);
+  return words;
+}
+
+// The calling thread's floating-point controls: the rounding `fegetround` reads (the x87 unit's
+// on x86) and, on x86, MXCSR without its exception flags, which the arithmetic sets.
+std::pair<int, unsigned> float_controls() {
+#if defined(__x86_64__) || defined(__i386__)
+  return {std::fegetround(), _mm_getcsr() & ~0x3fu};
+#else
+  return {std::fegetround(), 0u};
+#endif
+}
+
+// Sets the rounding of the x87 unit and of MXCSR and, on x86, MXCSR's FTZ and DAZ bits.
+void set_float_environment(int rounding, bool flush) {
+  check(std::fesetround(rounding) == 0, "cannot set the host rounding");
+#if defined(__x86_64__) || defined(__i386__)
+  _mm_setcsr((_mm_getcsr() & ~0x8040u) | (flush ? 0x8040u : 0u));
+#else
+  check(!flush, "no flush bits to set");
+#endif
+}
+
+// Runs a host step with the caller's environment set as given, checks that the step gives the
+// caller's controls back, and returns the step's value, with the harness's environment (rounding
+// to nearest, subnormals kept) restored.
+lean_object* from_environment(int rounding, bool flush, const std::string& label,
+                              const std::function<lean_obj_res()>& step) {
+  set_float_environment(rounding, flush);
+  const auto before = float_controls();
+  const Object result(step());
+  const auto after = float_controls();
+  set_float_environment(FE_TONEAREST, false);
+  check(after == before, label + ": the caller's floating-point environment was not restored");
+  check(lean_io_result_is_ok(result), label + ": the host step failed");
+  lean_object* value = lean_io_result_get_value(result);
+  lean_inc(value);
+  return value;
+}
+
+template <typename Word>
+void equal_words(const std::vector<Word>& actual, const std::vector<Word>& expected,
+                 const std::string& label) {
+  check(actual.size() == expected.size(), label + ": wrong length");
+  for (size_t i = 0; i < actual.size(); ++i) {
+    ++comparisons;
+    if (actual[i] == expected[i]) continue;
+    std::ostringstream out;
+    out << label << "[" << i << "]: got 0x" << std::hex << uint64_t{actual[i]} << ", expected 0x"
+        << uint64_t{expected[i]};
+    throw std::runtime_error(out.str());
+  }
+}
+
+// The host steps (`torchlean_host_axpy`, `torchlean_host_adam_step`) compute in their own
+// environment, rounding to nearest even with subnormals kept, whatever the caller's, and give the
+// caller's back. From each rounding mode, with MXCSR's FTZ and DAZ bits clear and set, `axpy`
+// gives the words of rounding to nearest with subnormals kept, in binary64, binary32 and binary16,
+// at entries where another rounding, a flushed input or a flushed result gives another word (in
+// binary16 through the coefficient, rounded to the dtype first), and the Adam step on 256 binary32
+// entries gives the CUDA step's words, the moments of every eighth entry subnormal.
+void host_step_environment_regressions() {
+  struct AxpyCase {
+    const char* label;
+    uint8_t dtype;
+    double c;
+    std::function<lean_obj_res()> step;
+    std::function<void(b_lean_obj_arg, const std::string&)> expect;
+  };
+  const auto axpy_case = [](const char* label, uint8_t dtype, double c, auto a, auto b,
+                            auto expected) {
+    using Word = typename decltype(a)::value_type;
+    return AxpyCase{label, dtype, c,
+        [=] {
+          const Object x(byte_array(a)), y(byte_array(b));
+          return torchlean_host_axpy(x, y, dtype, c);
+        },
+        [=](b_lean_obj_arg bytes, const std::string& name) {
+          equal_words(words_of<Word>(bytes, name), expected, name);
+        }};
+  };
+  // 1 + 2^-53 and -1 - 2^-53 are ties, 1 + 3 2^-54 rounds up, 2^-1074 is a subnormal input and
+  // 2^-1023 + 2^-1075 a subnormal result that ties.
+  const std::vector<AxpyCase> axpy_cases = {
+      axpy_case("binary64 axpy", 1, 0.5,
+                std::vector<uint64_t>{0x3ff0000000000000, 0xbff0000000000000, 0x3ff0000000000000,
+                                      0x0000000000000001, 0},
+                std::vector<uint64_t>{0x3cb0000000000000, 0xbcb0000000000000, 0x3cb8000000000000,
+                                      0, 0x0010000000000001},
+                std::vector<uint64_t>{0x3ff0000000000000, 0xbff0000000000000, 0x3ff0000000000001,
+                                      0x0000000000000001, 0x0008000000000000}),
+      // c = 1 + 2^-30 rounds to one; 1 + 3 2^-25 rounds up.
+      axpy_case("binary32 axpy", 0, 1 + 0x1p-30,
+                std::vector<uint32_t>{0, 0x00000001, 0x3f800000},
+                std::vector<uint32_t>{0x3f800000, 0, 0x33c00000},
+                std::vector<uint32_t>{0x3f800000, 0x00000001, 0x3f800001}),
+      // c = 1 + 2^-12 rounds to one in binary16, upward to 1 + 2^-10; 1 + 3 2^-12 rounds up.
+      axpy_case("binary16 axpy", 3, 1 + 0x1p-12,
+                std::vector<uint16_t>{0, 0x3c00}, std::vector<uint16_t>{0x3c00, 0x1200},
+                std::vector<uint16_t>{0x3c00, 0x3c01}),
+  };
+
+  constexpr size_t count = 256;
+  std::array<std::vector<uint32_t>, 4> input;
+  uint32_t random = 0x5bd1e995;
+  for (size_t i = 0; i < count; ++i) {
+    for (size_t j = 0; j < 4; ++j) {
+      random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+      const uint32_t sign = j == 3 ? 0u : (random & 0x80000000u);
+      if (i % 8 != 0) {
+        input[j].push_back(0x3f000000u | (random & 0x007fffffu) | sign);
+      } else {
+        // No gradient, so that each moment is its subnormal input scaled.
+        input[j].push_back(j == 1 ? 0u : ((random & 0x007fffffu) | 0x1u | sign));
+      }
+    }
+  }
+  const AdamScalars ordinary{0.9, 0.1, 0.999, 0.001, 1.25, 1.5, 1e-8, -0.01, -0.001};
+  std::array<std::vector<uint32_t>, 3> device;
+  {
+    const Object p(on_device(input[0])), g(on_device(input[1]));
+    const Object m(on_device(input[2])), v(on_device(input[3]));
+    const Object result(adam(p, g, m, v, ordinary));
+    const auto fields = triple_fields(result);
+    for (size_t j = 0; j < 3; ++j) device[j] = tensor_bits(tensor_of(fields[j]));
+  }
+  const auto host_adam = [&] {
+    const Object p(byte_array(input[0])), g(byte_array(input[1]));
+    const Object m(byte_array(input[2])), v(byte_array(input[3]));
+    lean_object* decay = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(decay, 0, lean_box_float(ordinary[7]));
+    const Object owned(decay);
+    return torchlean_host_adam_step(p, g, m, v, 0, ordinary[0], ordinary[1], ordinary[2],
+                                    ordinary[3], ordinary[4], ordinary[5], ordinary[6], owned,
+                                    ordinary[8]);
+  };
+
+  const std::vector<std::pair<int, const char*>> roundings = {
+      {FE_TONEAREST, "to nearest"}, {FE_UPWARD, "upward"}, {FE_DOWNWARD, "downward"},
+      {FE_TOWARDZERO, "toward zero"}};
+#if defined(__x86_64__) || defined(__i386__)
+  const std::vector<bool> flushes = {false, true};
+#else
+  const std::vector<bool> flushes = {false};
+#endif
+  size_t environments = 0;
+  for (const auto& [rounding, name] : roundings) {
+    for (const bool flush : flushes) {
+      ++environments;
+      const auto environment =
+          std::string(" from rounding ") + name + (flush ? " with FTZ and DAZ" : "");
+      for (const auto& test : axpy_cases) {
+        const auto label = test.label + environment;
+        const Object value(from_environment(rounding, flush, label, test.step));
+        test.expect(value, label);
+      }
+      const auto label = "host Adam step" + environment;
+      const Object value(from_environment(rounding, flush, label, host_adam));
+      const auto fields = triple_fields(value);
+      for (size_t j = 0; j < 3; ++j) {
+        const auto words = words_of<uint32_t>(fields[j], label);
+        check(words.size() == count, label + ": wrong length");
+        for (size_t i = 0; i < count; ++i)
+          equal_bits(words[i], device[j][i],
+                     label + " output " + std::to_string(j) + "[" + std::to_string(i) + "]");
+      }
+    }
+  }
+  std::cout << "host steps: axpy words in 3 dtypes and Adam's against CUDA from " << environments
+            << " caller environments, each given back\n";
+}
+
 void deterministic_reduction_regressions() {
   const auto old_deterministic = get_setting(kDeterministic);
   const auto old_benchmark = get_setting(kCuDNNBenchmark);
@@ -596,6 +818,208 @@ void deterministic_reduction_regressions() {
   std::cout << "deterministic reductions: exact tree/grid-cap and mean stages\n";
 }
 
+lean_object* nat_array(const std::vector<uint32_t>& values) {
+  auto* array = lean_mk_empty_array();
+  for (const auto value : values) array = lean_array_push(array, lean_box(value));
+  return array;
+}
+
+// Deterministic sums along an axis and row scatters are left folds in index order, from +0 and
+// from the base row (after -0) respectively. Each is checked against the host's left fold, on
+// columns whose rounding tells that order from a tree, for one row (the fold is `0 + x`) and more.
+void ordered_reduction_regressions() {
+  const auto old_deterministic = get_setting(kDeterministic);
+  const auto old_benchmark = get_setting(kCuDNNBenchmark);
+  const auto restore_settings = [&] {
+    set_setting(kDeterministic, old_deterministic);
+    set_setting(kCuDNNBenchmark, old_benchmark);
+  };
+  constexpr uint32_t large = 0x4cbebc20, negative = 0xccbebc20, one = 0x3f800000;
+  const auto fold = [](float start, const std::vector<uint32_t>& terms) {
+    for (const auto term : terms) start = rounded_add(start, from_bits(term));
+    return to_bits(start);
+  };
+  try {
+    set_setting(kDeterministic, 1);
+    const auto axis_case = [&](const std::vector<std::vector<uint32_t>>& rows,
+                               const std::string& label) {
+      const auto cols = rows.front().size();
+      std::vector<uint32_t> input, expected;
+      for (const auto& row : rows) input.insert(input.end(), row.begin(), row.end());
+      for (size_t j = 0; j < cols; ++j) {
+        std::vector<uint32_t> column;
+        for (const auto& row : rows) column.push_back(row[j]);
+        expected.push_back(fold(0.0f, column));
+      }
+      const Object x(on_device(input));
+      const Object dims(nat_array({static_cast<uint32_t>(rows.size()),
+                                   static_cast<uint32_t>(cols)}));
+      const Object sum(torchlean_cuda_buffer_reduce_sum_axis(x, dims, 0));
+      equal_tensor(sum.tensor(), expected, label);
+    };
+    axis_case({{0x80000000, 0x00000001, 0x7f800000, 0xbf800000, 0x7fc00123}}, "one-row axis sum");
+    axis_case({{large, 0x80000000}, {one, 0x80000000}, {negative, 0x80000000}, {one, 0x00000001}},
+              "axis sum folds rows in order");
+    // Row 0: -0 plus -0 stays -0. Row 1 folds its base, then updates 0, 1 and 3 in that order.
+    // Row 2 is untouched.
+    const Object base(on_device({0x80000000, large, one}));
+    const Object values(on_device({one, negative, 0x80000000, one}));
+    const Object indices(nat_array({1, 1, 0, 1}));
+    const Object scattered(torchlean_cuda_buffer_scatter_add_rows(base, values, 3, 1, indices, 4));
+    equal_tensor(scattered.tensor(),
+                 {fold(-0.0f, {0x80000000, 0x80000000}),
+                  fold(-0.0f, {large, one, negative, one}), one},
+                 "row scatter folds the base first, then updates in order");
+  } catch (...) {
+    restore_settings();
+    throw;
+  }
+  restore_settings();
+  std::cout << "ordered reductions: axis sums of one row and more, base-first row scatter\n";
+}
+
+at::Tensor of_words(at::ScalarType dtype, const std::vector<uint64_t>& words) {
+  auto cpu = at::empty({static_cast<int64_t>(words.size())},
+                       at::TensorOptions().dtype(dtype).device(at::kCPU));
+  auto* bytes = static_cast<unsigned char*>(cpu.data_ptr());
+  for (size_t i = 0; i < words.size(); ++i)  // The low bytes of each word, on a little-endian host.
+    std::memcpy(bytes + i * cpu.element_size(), &words[i], cpu.element_size());
+  return cpu.to(at::kCUDA);
+}
+
+std::vector<unsigned char> bytes_of(const at::Tensor& value) {
+  const auto cpu = value.to(at::kCPU).contiguous();
+  std::vector<unsigned char> bytes(cpu.nbytes());
+  if (!bytes.empty()) std::memcpy(bytes.data(), cpu.data_ptr(), bytes.size());
+  return bytes;
+}
+
+// copy and duplicate keep the source's bytes, NaN payloads included; strict
+// bytes, not AgreeUpToNaN. Each dtype has a signaling NaN, a quiet NaN with a payload, a negative
+// zero, the least subnormal and one. A buffer that spans its storage is shared, and part of a
+// larger allocation, at its start or past it, is copied; duplicate shares one copy between its two
+// results. Each result is its own handle: releasing the others and dropping every other owner of
+// the storage leaves it intact.
+void sharing_regressions() {
+  const std::vector<std::pair<at::ScalarType, std::vector<uint64_t>>> cases = {
+      {at::kFloat, {0x7f800001, 0x7fc00123, 0x80000000, 0x00000001, 0x3f800000}},
+      {at::kDouble,
+       {0x7ff0000000000001, 0x7ff8000000000123, 0x8000000000000000, 1, 0x3ff0000000000000}},
+      {at::kHalf, {0x7c01, 0x7e23, 0x8000, 0x0001, 0x3c00}},
+      {at::kBFloat16, {0x7f81, 0x7fc3, 0x8000, 0x0001, 0x3f80}}};
+  for (const auto& [dtype, words] : cases) {
+    const auto label = std::string("sharing ") + c10::toString(dtype);
+    const auto expected = bytes_of(of_words(dtype, words));
+    const auto n = static_cast<int64_t>(words.size());
+    lean_object* survivor = nullptr;
+    {
+      const auto whole = of_words(dtype, words);
+      const Object source(whole);
+      const Object copied(torchlean_cuda_buffer_copy(source));
+      const Object pair(torchlean_cuda_buffer_duplicate(copied));
+      for (auto* handle : {copied.value, lean_ctor_get(pair, 0), lean_ctor_get(pair, 1)})
+        check(tensor_of(handle).data_ptr() == whole.data_ptr(),
+              label + ": a whole buffer was copied");
+      for (const bool release_first : {true, false}) {
+        const Object twins(torchlean_cuda_buffer_duplicate(copied));
+        auto* gone = lean_ctor_get(twins, release_first ? 0 : 1);
+        auto* kept = lean_ctor_get(twins, release_first ? 1 : 0);
+        check(torchlean_cuda_buffer_release(gone) == 1 && torchlean_cuda_buffer_size(gone) == 0,
+              label + ": duplicate did not release one handle");
+        check(bytes_of(tensor_of(kept)) == expected && bytes_of(copied.tensor()) == expected,
+              label + ": releasing one duplicate changed the other");
+      }
+      survivor = lean_ctor_get(pair, 1);
+      lean_inc(survivor);
+      check(torchlean_cuda_buffer_release(lean_ctor_get(pair, 0)) == 1 &&
+            torchlean_cuda_buffer_release(copied) == 1 &&
+            torchlean_cuda_buffer_release(source) == 1,
+            label + ": a shared handle was not released");
+    }
+    {
+      const Object last(survivor);
+      const auto options = at::TensorOptions().dtype(dtype).device(at::kCUDA);
+      for (int i = 0; i < 4; ++i) (void)at::zeros({n}, options);
+      check(bytes_of(last.tensor()) == expected, label + ": the last handle lost its bytes");
+    }
+    const auto wide = at::cat({of_words(dtype, words), of_words(dtype, words)});
+    for (const int64_t start : {int64_t{0}, n}) {
+      const auto part_label = label + " part at " + std::to_string(start);
+      const Object part(wide.narrow(0, start, n));
+      const Object copied(torchlean_cuda_buffer_copy(part));
+      const Object pair(torchlean_cuda_buffer_duplicate(part));
+      for (auto* handle : {copied.value, lean_ctor_get(pair, 0), lean_ctor_get(pair, 1)}) {
+        const auto& run = tensor_of(handle);
+        check(run.storage_offset() == 0 && run.nbytes() == run.storage().nbytes() &&
+              !run.is_alias_of(wide), part_label + ": part of an allocation was shared");
+        check(bytes_of(run) == expected, part_label + ": the bytes changed");
+      }
+      check(tensor_of(lean_ctor_get(pair, 0)).data_ptr() ==
+            tensor_of(lean_ctor_get(pair, 1)).data_ptr(),
+            part_label + ": duplicate copied twice");
+    }
+  }
+  std::cout << "sharing: exact bytes in 4 dtypes, whole buffers shared, parts copied\n";
+}
+
+// Words that cover a dtype's classes: every encoding of a 16-bit dtype; for float32 and float64
+// both signs of zero, the subnormal and normal boundaries, one, the largest finite value,
+// infinity, signaling and quiet NaNs with payloads, and pseudo-random words.
+std::vector<uint64_t> class_words(at::ScalarType dtype) {
+  std::vector<uint64_t> words;
+  if (dtype == at::kHalf || dtype == at::kBFloat16) {
+    for (uint64_t word = 0; word <= 0xffff; ++word) words.push_back(word);
+    return words;
+  }
+  const bool wide = dtype == at::kDouble;
+  const uint64_t sign = wide ? 0x8000000000000000 : 0x80000000;
+  const uint64_t infinity = wide ? 0x7ff0000000000000 : 0x7f800000;
+  const uint64_t quiet = wide ? 0x0008000000000000 : 0x00400000;
+  const uint64_t one = wide ? 0x3ff0000000000000 : 0x3f800000;
+  const uint64_t mantissa = 2 * quiet - 1;
+  for (const uint64_t magnitude : {uint64_t{0}, uint64_t{1}, mantissa, mantissa + 1, one,
+                                   infinity - 1, infinity, infinity + 1, infinity + quiet - 1,
+                                   infinity + quiet, infinity + quiet + 0x123, infinity + mantissa})
+    for (const uint64_t s : {uint64_t{0}, sign}) words.push_back(s | magnitude);
+  uint64_t state = 0x9e3779b97f4a7c15;
+  for (int i = 0; i < 4096; ++i) {
+    state = state * 6364136223846793005u + 1442695040888963407u;
+    words.push_back(wide ? state : state >> 32);
+  }
+  return words;
+}
+
+// The bridge's magnitude mask `torchlean::finite` of an ATen tensor, crossing as handles.
+at::Tensor finite_mask(const at::Tensor& x) {
+  const torchlean::Tensor input(torch::aot_inductor::new_tensor_handle(at::Tensor(x)));
+  const auto mask = torchlean::finite(input);
+  return *torch::aot_inductor::tensor_handle_to_tensor_pointer(mask.get());
+}
+
+// The one-kernel selections against the expressions they replaced, in strict bytes: relu and
+// sqrt's clamp (`threshold` for `where(x <= 0, 0, x)`), the scalar zero of `where` for a zero
+// tensor, and the magnitude mask `finite` for `isfinite`.
+void threshold_regressions() {
+  for (const auto dtype : {at::kFloat, at::kDouble, at::kHalf, at::kBFloat16}) {
+    const auto label = std::string("selection ") + c10::toString(dtype);
+    const auto x = of_words(dtype, class_words(dtype));
+    const auto clamped = at::where(at::le(x, 0.0f), 0.0f, x);
+    const Object input(x);
+    const Object relu(torchlean_cuda_buffer_relu(input));
+    const Object root(torchlean_cuda_buffer_sqrt_clamp_negative(input));
+    check(bytes_of(relu.tensor()) == bytes_of(clamped), label + ": relu changed bytes");
+    check(bytes_of(root.tensor()) == bytes_of(at::sqrt(clamped)), label + ": sqrt changed bytes");
+    const auto mask = finite_mask(x);
+    check(at::equal(mask, at::isfinite(x)), label + ": the magnitude mask is not isfinite");
+    for (const auto& selected : {mask, at::logical_not(mask)})
+      check(bytes_of(at::where(selected, x, 0.0)) ==
+            bytes_of(at::where(selected, x, at::zeros_like(x))),
+            label + ": the scalar zero changed bytes");
+  }
+  std::cout << "selection: threshold, the scalar zero and the magnitude mask keep every byte "
+            << "in 4 dtypes\n";
+}
+
 // Observe GradMode *inside* ATen dispatch: merely checking detached outputs could conceal a
 // graph that was constructed and then detached by the runtime's boxing helper.
 thread_local bool observing_export = false;
@@ -648,6 +1072,87 @@ void running_mean_regressions() {
   }
 }
 
+// mean_updates against mean_update of each pair alone, in strict bytes, with the number of ATen
+// calls of the batch. Returns the results.
+std::pair<std::vector<at::Tensor>, size_t> mean_updates(const std::string& label,
+                                                        const std::vector<at::Tensor>& means,
+                                                        const std::vector<at::Tensor>& samples,
+                                                        double weight) {
+  const size_t n = means.size();
+  lean_object* mean_array = lean_alloc_array(n, n);
+  lean_object* sample_array = lean_alloc_array(n, n);
+  for (size_t i = 0; i < n; ++i) {
+    lean_array_set_core(mean_array, i, buffer_of(means[i]));
+    lean_array_set_core(sample_array, i, buffer_of(samples[i]));
+  }
+  observed_ops = 0;
+  observing_export = true;
+  const Object results(torchlean_cuda_buffer_mean_updates(mean_array, sample_array, weight));
+  observing_export = false;
+  lean_dec(mean_array);
+  lean_dec(sample_array);
+  check(lean_array_size(results) == n, label + ": wrong count");
+  std::vector<at::Tensor> updated;
+  for (size_t i = 0; i < n; ++i) {
+    const Object mean(means[i]), sample(samples[i]);
+    const Object alone(torchlean_cuda_buffer_mean_update(mean, sample, weight));
+    updated.push_back(tensor_of(lean_array_get_core(results, i)));
+    check(bytes_of(updated.back()) == bytes_of(alone.tensor()),
+          label + ": pair " + std::to_string(i) + " differs from its own update");
+  }
+  return {updated, observed_ops};
+}
+
+// In the four dtypes, the class words of a dtype against the same words reversed, cut into buffers
+// of several lengths, updated together from buffers of their own, from the parts of the last
+// result in its order (read where they are, with fewer ATen calls) and from those parts in the
+// reverse order. Then groups at the 2^24-byte cap, a buffer over it, an empty buffer, two dtypes
+// in one call, no buffers at all, and a lazily negated view of a part, which is not read in place.
+void mean_updates_regressions() {
+  Observer observer;
+  for (const auto dtype : {at::kFloat, at::kDouble, at::kHalf, at::kBFloat16}) {
+    const auto label = std::string("mean_updates ") + c10::toString(dtype);
+    auto words = class_words(dtype);
+    const auto x = of_words(dtype, words);
+    std::reverse(words.begin(), words.end());
+    const auto y = of_words(dtype, words);
+    std::vector<at::Tensor> means, samples;
+    int64_t start = 0;
+    for (const int64_t length : {int64_t{1}, int64_t{3}, int64_t{200}, int64_t{129},
+                                 x.numel() - 333}) {
+      means.push_back(x.narrow(0, start, length).clone());
+      samples.push_back(y.narrow(0, start, length).clone());
+      start += length;
+    }
+    const auto [cold, cold_ops] = mean_updates(label, means, samples, 1.0 / 3.0);
+    const auto [warm, warm_ops] = mean_updates(label, cold, samples, 0.25);
+    check(warm_ops < cold_ops, label + ": the parts of the last result were copied");
+    (void)mean_updates(label, std::vector<at::Tensor>(warm.rbegin(), warm.rend()),
+                       std::vector<at::Tensor>(samples.rbegin(), samples.rend()), 0.2);
+  }
+  const auto f32 = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA);
+  const auto f64 = at::TensorOptions().dtype(at::kDouble).device(at::kCUDA);
+  std::vector<at::Tensor> means, samples;
+  // The first group fills the cap exactly; the buffer of one f32 after it starts another.
+  const std::vector<std::pair<int64_t, at::TensorOptions>> sizes = {
+      {3 << 20, f32}, {7, f64}, {0, f32}, {1 << 20, f32}, {1, f32}, {5 << 20, f32}, {1, f64}};
+  for (const auto& [n, options] : sizes) {
+    means.push_back(at::randn({n}, options));
+    samples.push_back(at::randn({n}, options));
+  }
+  const auto [cold, cold_ops] = mean_updates("mean_updates groups", means, samples, 1.0 / 3.0);
+  const auto [warm, warm_ops] = mean_updates("mean_updates groups", cold, samples, 0.25);
+  check(warm_ops < cold_ops, "mean_updates groups: the parts of the last result were copied");
+  (void)mean_updates("mean_updates of none", {}, {}, 0.5);
+  const auto ones = at::ones({256}, f32);
+  (void)mean_updates("mean_updates negated view",
+                     {ones.narrow(0, 0, 1), at::_neg_view(ones.narrow(0, 128, 1))},
+                     {at::zeros({1}, f32), at::zeros({1}, f32)}, 0.5);
+  std::cout << "mean_updates: exact bytes in 4 dtypes, from buffers of their own, from the parts "
+            << "of the last result in place and in another order, at the cap, past it, of two "
+            << "dtypes, and of a negated view\n";
+}
+
 void no_graph(lean_object* object, const std::string& label) {
   const auto& value = tensor_of(object);
   check(!value.requires_grad(), label + ": result requires gradients");
@@ -684,13 +1189,14 @@ void no_autograd_regressions() {
 
     size_t export_count = 0;
     auto run = [&](const std::string& name, const std::function<lean_object*()>& call,
-                   size_t fields = 1) {
+                   size_t fields = 1, bool computes = true) {
       observed_ops = observed_grad_enabled = 0;
       observing_export = true;
       const Object result(call());
       observing_export = false;
       check(at::GradMode::is_enabled() == ambient_grad, name + ": ambient GradMode changed");
-      check(observed_ops > 0, name + ": observer saw no ATen operations");
+      check((observed_ops > 0) == computes,
+            name + (computes ? ": observer saw no ATen operations" : ": ATen operations ran"));
       check(observed_grad_enabled == 0, name + ": ATen executed with gradients enabled");
       if (fields == 1) no_graph(result, name);
       if (fields == 2) {
@@ -703,7 +1209,7 @@ void no_autograd_regressions() {
     };
 #define CHECK_UNARY(name) run(#name, [&] { return torchlean_cuda_buffer_##name(x); });
     CHECK_UNARY(abs)
-    CHECK_UNARY(sqrt)
+    CHECK_UNARY(sqrt_clamp_negative)
     CHECK_UNARY(exp)
     CHECK_UNARY(sin)
     CHECK_UNARY(cos)
@@ -719,6 +1225,13 @@ void no_autograd_regressions() {
 #define CHECK_BINARY(name) run(#name, [&] { return torchlean_cuda_buffer_##name(x, y); });
     CHECK_BINARY(max)
     CHECK_BINARY(min)
+    CHECK_BINARY(fmax)
+    CHECK_BINARY(fmin)
+    CHECK_BINARY(pow)
+    CHECK_BINARY(lt)
+    CHECK_BINARY(le)
+    CHECK_BINARY(gt)
+    CHECK_BINARY(ge)
     CHECK_BINARY(div)
     CHECK_BINARY(add)
     CHECK_BINARY(sub)
@@ -726,7 +1239,7 @@ void no_autograd_regressions() {
 #undef CHECK_BINARY
 #define CHECK_VJP(name) run(#name "_bwd", [&] { return torchlean_cuda_buffer_##name##_bwd(x, g); });
     CHECK_VJP(abs)
-    CHECK_VJP(sqrt)
+    CHECK_VJP(sqrt_clamp_negative)
     CHECK_VJP(relu)
     CHECK_VJP(sigmoid)
     CHECK_VJP(tanh)
@@ -743,9 +1256,10 @@ void no_autograd_regressions() {
     run("max_bwd", [&] { return torchlean_cuda_buffer_max_bwd(x, y, g); }, 2);
     run("min_bwd", [&] { return torchlean_cuda_buffer_min_bwd(x, y, g); }, 2);
     run("adam_step", [&] { return adam(x, g, x, y, {1, 0, 1, 0, 1, 1, 0, 0, 1}); }, 3);
+    // A whole buffer is shared, with no ATen operation to observe.
     const Object copied(on_device({0x3f800000}));
-    run("copy_and_release", [&] { return torchlean_cuda_buffer_copy_and_release(copied); });
-    check(export_count == 37, "noAutograd export coverage changed");
+    run("copy", [&] { return torchlean_cuda_buffer_copy(copied); }, 1, false);
+    check(export_count == 44, "noAutograd export coverage changed");
     check(!x.tensor().requires_grad() && !y.tensor().requires_grad() && !g.tensor().requires_grad(),
           "export mutated an input's requires_grad flag");
     const auto old_deterministic = get_setting(kDeterministic);
@@ -812,8 +1326,8 @@ void lean_primitive_parity(const char* path) {
                          op == "div" ? rounded_div(x, y) :
                          op == "sqrt" ? rounded_sqrt(x) : std::fma(x, y, z);
       equal_bits(to_bits(host), c.expected, "host oracle against Lean " + op);
-      // torchlean_cuda_buffer_sqrt (Buffer.sqrtClampNegative) is selected_sqrt, whereas .sqrt in
-      // TorchLean.LibTorch.Contract.Agreement names raw IEEE sqrt.
+      // torchlean_cuda_buffer_sqrt_clamp_negative (Buffer.sqrt .clampNegative) is selected_sqrt,
+      // whereas .sqrt in TorchLean.LibTorch.Contract.Agreement names raw IEEE sqrt.
       selected.push_back(op == "sqrt" && x <= 0.0f ? 0 : c.expected);
     }
     const Object x(on_device(xs)), y(on_device(ys)), z(on_device(zs));
@@ -839,8 +1353,8 @@ void lean_primitive_parity(const char* path) {
       }
     } else if (op == "sqrt") {
       equal_tensor(at::sqrt(x.tensor()), expected, "Lean raw IEEE sqrt / ATen");
-      const Object result(torchlean_cuda_buffer_sqrt(x));
-      equal_tensor(result.tensor(), selected, "Lean sqrt / selected Buffer.sqrt");
+      const Object result(torchlean_cuda_buffer_sqrt_clamp_negative(x));
+      equal_tensor(result.tensor(), selected, "Lean sqrt / Buffer.sqrt .clampNegative");
     } else {
       const Object result(op == "add" ? torchlean_cuda_buffer_add(x, y) :
                           op == "mul" ? torchlean_cuda_buffer_mul(x, y) :
@@ -873,8 +1387,13 @@ int main(int argc, char** argv) {
       activation_regressions();
       activation_limit_regressions();
       adam_regressions();
+      host_step_environment_regressions();
       deterministic_reduction_regressions();
+      ordered_reduction_regressions();
       running_mean_regressions();
+      mean_updates_regressions();
+      sharing_regressions();
+      threshold_regressions();
       lean_primitive_parity(reference_path);
     }
     no_autograd_regressions();

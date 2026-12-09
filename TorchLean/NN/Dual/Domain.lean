@@ -22,15 +22,30 @@ follows the runtime's arithmetic safeguards. All of these theorems are about exa
 coefficients, so native floating-point execution needs its own rounding argument.
 
 The principal angle is the imaginary part of the complex logarithm. Its dual tangent agrees with
-the classical derivative on the slit plane, away from the origin and the negative real axis.
-Constant powers skip the logarithm term and use the polynomial rule, which also holds at a zero
-base when the exponent permits a derivative there.
+the classical derivative on the slit plane, away from the origin and the negative real axis
+(`Dual.hasDerivAt_atan2`). Constant powers skip the logarithm term and use the polynomial rule,
+which also holds at a zero base when the exponent permits a derivative there
+(`Dual.hasDerivAt_pow_const`, beside `Dual.hasDerivAt_pow` for a varying exponent).
 -/
 
 public section
 
 open scoped ContDiff Topology
 open FloatLib.Numerics (MathFunctions)
+
+/-- Off the branch cut, the argument of a differentiable planar curve `t ↦ ⟨g t, f t⟩` has
+derivative the imaginary part of `⟨dg, df⟩ / ⟨g t, f t⟩`. -/
+theorem HasDerivAt.arg_mk {f g : ℝ → ℝ} {df dg point : ℝ}
+    (hf : HasDerivAt f df point) (hg : HasDerivAt g dg point)
+    (h : (⟨g point, f point⟩ : ℂ) ∈ Complex.slitPlane) :
+    HasDerivAt (fun t => Complex.arg ⟨g t, f t⟩)
+      ((⟨dg, df⟩ : ℂ) / ⟨g point, f point⟩).im point := by
+  have hcurve : HasDerivAt (fun t => (⟨g t, f t⟩ : ℂ)) ⟨dg, df⟩ point := by
+    simpa only [Complex.mk_eq_add_mul_I] using!
+      hg.ofReal_comp.add (hf.ofReal_comp.mul_const Complex.I)
+  have him := Complex.imCLM.hasFDerivAt.comp_hasDerivAt point (hcurve.clog_real h)
+  change HasDerivAt (fun t => (Complex.log ⟨g t, f t⟩).im) _ point at him
+  simpa only [Complex.imCLM_apply, Complex.log_im] using him
 
 namespace TorchLean.Dual
 
@@ -140,14 +155,14 @@ therefore cover zero and negative bases without passing through a logarithm. -/
 theorem hasDerivAt_pow_const {f : ℝ → ℝ} {df point exponent : ℝ}
     (hf : HasDerivAt f df point) (h : exponent = 0 ∨ f point ≠ 0 ∨ 1 ≤ exponent) :
     HasDerivAt (fun t => (f t) ^ exponent)
-      (((⟨f point, df⟩ : Dual ℝ) ^ (⟨exponent, 0⟩ : Dual ℝ)).du) point := by
-  change HasDerivAt _ ((if Context.isZero (0 : ℝ) then
-    (if Context.isZero exponent then 0 else exponent * f point ^ (exponent - 1)) * df
+      (((⟨f point, df⟩ : Dual ℝ) ^ (⟨exponent, 0⟩ : Dual ℝ)).tangent) point := by
+  change HasDerivAt _ ((if Algebraic.isZero (0 : ℝ) then
+    (if Algebraic.isZero exponent then 0 else exponent * f point ^ (exponent - 1)) * df
     else _)) point
   by_cases he : exponent = 0
   · subst exponent
-    simpa [Context.isZero] using (hasDerivAt_const point (1 : ℝ))
-  · simpa [Context.isZero, he, mul_comm, mul_left_comm, mul_assoc] using
+    simpa [Algebraic.isZero] using (hasDerivAt_const point (1 : ℝ))
+  · simpa [Algebraic.isZero, he, mul_comm, mul_left_comm, mul_assoc] using
       hf.rpow_const (h.resolve_left he)
 
 /-- For a positive base `f point`, the dual power rule gives the derivative of
@@ -159,16 +174,16 @@ rule selects the constant-exponent branch, which gives the same derivative.
 theorem hasDerivAt_pow {f g : ℝ → ℝ} {df dg point : ℝ}
     (hf : HasDerivAt f df point) (hg : HasDerivAt g dg point) (h : 0 < f point) :
     HasDerivAt (fun t => (f t) ^ (g t))
-      (((⟨f point, df⟩ : Dual ℝ) ^ (⟨g point, dg⟩ : Dual ℝ)).du) point := by
+      (((⟨f point, df⟩ : Dual ℝ) ^ (⟨g point, dg⟩ : Dual ℝ)).tangent) point := by
   have hmath := hf.rpow hg h
-  change HasDerivAt _ (if Context.isZero dg then
-    (if Context.isZero (g point) then 0 else g point * f point ^ (g point - 1)) * df
+  change HasDerivAt _ (if Algebraic.isZero dg then
+    (if Algebraic.isZero (g point) then 0 else g point * f point ^ (g point - 1)) * df
     else f point ^ g point * (dg * Real.log (f point) + g point * (df / f point))) point
   by_cases hdy : dg = 0
   · subst dg
     by_cases he : g point = 0
-    · simpa [Context.isZero, he] using hmath
-    · simpa [Context.isZero, he, mul_comm, mul_left_comm, mul_assoc] using hmath
+    · simpa [Algebraic.isZero, he] using hmath
+    · simpa [Algebraic.isZero, he, mul_comm, mul_left_comm, mul_assoc] using hmath
   · have hformula :
         f point ^ g point * (dg * Real.log (f point) + g point * (df / f point)) =
           df * g point * f point ^ (g point - 1) +
@@ -176,18 +191,18 @@ theorem hasDerivAt_pow {f g : ℝ → ℝ} {df dg point : ℝ}
       rw [Real.rpow_sub_one h.ne']
       ring
     rw [← hformula] at hmath
-    simpa [Context.isZero, hdy] using hmath
+    simpa [Algebraic.isZero, hdy] using hmath
 
-private theorem angleTangent_eq_of_ne_zero (x y dx dy : ℝ) (h : (⟨x, y⟩ : ℂ) ≠ 0) :
-    Numeric.angleTangent x y dx dy =
+private theorem atan2JVP_eq_of_ne_zero (x y dx dy : ℝ) (h : (⟨x, y⟩ : ℂ) ≠ 0) :
+    Numeric.atan2JVP x y dx dy =
       (x * dy - y * dx) / (x * x + y * y) := by
   have hs : max |x| |y| ≠ 0 := by
     intro hs
     have hx : x = 0 := abs_nonpos_iff.mp (by simpa [hs] using le_max_left |x| |y|)
     have hy : y = 0 := abs_nonpos_iff.mp (by simpa [hs] using le_max_right |x| |y|)
-    exact h (_root_.Complex.ext hx hy)
-  have horigin : ¬(x = 0 ∧ y = 0) := fun ⟨hx, hy⟩ => h (_root_.Complex.ext hx hy)
-  simp only [Numeric.angleTangent,
+    exact h (Complex.ext hx hy)
+  have horigin : ¬(x = 0 ∧ y = 0) := fun ⟨hx, hy⟩ => h (Complex.ext hx hy)
+  simp only [Numeric.atan2JVP,
     Numeric.QuotientArithmetic.supported_real, Bool.not_false, ↓reduceIte]
   rw [ite_eq_right (by simp [horigin])]
   simp only [div_mul_div_comm, ← sub_div, ← add_div]
@@ -199,23 +214,16 @@ private theorem angleTangent_eq_of_ne_zero (x y dx dy : ℝ) (h : (⟨x, y⟩ : 
 The slit-plane hypothesis on `⟨g point, f point⟩` excludes the origin and the negative real axis. -/
 theorem hasDerivAt_atan2 {f g : ℝ → ℝ} {df dg point : ℝ}
     (hf : HasDerivAt f df point) (hg : HasDerivAt g dg point)
-    (h : (⟨g point, f point⟩ : ℂ) ∈ _root_.Complex.slitPlane) :
+    (h : (⟨g point, f point⟩ : ℂ) ∈ Complex.slitPlane) :
     HasDerivAt (fun t => InverseTrig.atan2 (f t) (g t))
-      (InverseTrig.atan2 (⟨f point, df⟩ : Dual ℝ) ⟨g point, dg⟩).du point := by
-  have hcurve : HasDerivAt (fun t => (⟨g t, f t⟩ : ℂ)) ⟨dg, df⟩ point := by
-    simpa only [_root_.Complex.mk_eq_add_mul_I] using!
-      hg.ofReal_comp.add (hf.ofReal_comp.mul_const _root_.Complex.I)
-  have hlog := hcurve.clog_real h
-  have him := _root_.Complex.imCLM.hasFDerivAt.comp_hasDerivAt point hlog
+      (InverseTrig.atan2 (⟨f point, df⟩ : Dual ℝ) ⟨g point, dg⟩).tangent point := by
   have hcoefficient :
-      (InverseTrig.atan2 (⟨f point, df⟩ : Dual ℝ) ⟨g point, dg⟩).du =
+      (InverseTrig.atan2 (⟨f point, df⟩ : Dual ℝ) ⟨g point, dg⟩).tangent =
         ((⟨dg, df⟩ : ℂ) / ⟨g point, f point⟩).im := by
-    change Numeric.angleTangent (g point) (f point) dg df = _
-    rw [angleTangent_eq_of_ne_zero _ _ _ _ (_root_.Complex.slitPlane_ne_zero h)]
-    simp [_root_.Complex.div_im, _root_.Complex.normSq_apply, mul_comm, sub_div]
+    change Numeric.atan2JVP (g point) (f point) dg df = _
+    rw [atan2JVP_eq_of_ne_zero _ _ _ _ (Complex.slitPlane_ne_zero h)]
+    simp [Complex.div_im, Complex.normSq_apply, mul_comm, sub_div]
   rw [hcoefficient]
-  change HasDerivAt (fun t => _root_.Complex.arg ⟨g t, f t⟩) _ point
-  change HasDerivAt (fun t => (_root_.Complex.log ⟨g t, f t⟩).im) _ point at him
-  simpa only [_root_.Complex.imCLM_apply, _root_.Complex.log_im] using him
+  exact hf.arg_mk hg h
 
 end TorchLean.Dual

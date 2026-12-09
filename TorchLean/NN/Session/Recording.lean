@@ -14,7 +14,9 @@ public import TorchLean.NN.Session.References
 
 Record input, constant and parameter leaves, and read tensor values back. A CUDA parameter leaf
 reuses the parameter's persistent mirror, so the host tensor is uploaded only when the cache is
-empty.
+empty. With mixed precision (`Session.Config.computeDType?`) inputs upload in the compute dtype and
+a parameter leaf is the mirror rounded once to it. Readbacks convert to the session's scalar,
+which is exact because the compute format is narrower than the session's format.
 -/
 
 public section
@@ -27,13 +29,15 @@ namespace Session
 Read back the concrete tensor value stored at a `TensorRef`.
 
 Foreign or stale handles, missing ids and mismatched shapes are rejected. On a CUDA session the
-value is downloaded.
+value is downloaded. In a session with overrides, `x` is first resolved to a tape node with
+`Overrides.node?`.
 -/
 def getValue {α : Type} [Storage α] [TensorTransfer α]
     (s : Session α) {sh : Shape}
   (x : TensorRef α sh) : IO (Tensor α sh) := do
   s.validateTensorRef x
-  if s.options.usesCUDA then
+  let x ← s.node x
+  if s.options.isCUDA then
     let tape ← s.cudaTape
     let stored ← match tape.getValue? x.id with
       | some v => pure v
@@ -68,8 +72,9 @@ def input {α : Type} [Storage α] [TensorTransfer α]
   (v : Tensor α sh) (name : Option String := none) (requiresGrad : Bool := false) :
   IO (TensorRef α sh) := do
   let requiresGrad := s.gradEnabled && requiresGrad
-  if s.options.usesCUDA then
+  if s.options.isCUDA then
     let buffer ← TensorTransfer.toSomeBuffer (α := α) (s := sh) v
+      (dtype? := s.options.computeDType?)
     let id ← s.recordCUDAPure fun tape =>
       Tape.leaf (t := tape) (value := buffer)
         (name := name) (requiresGrad := requiresGrad)
@@ -93,14 +98,26 @@ Every call registers a separate leaf, including calls after the parameter change
 holds the mirror observed at that call, so replacing the parameter leaves an earlier leaf valid,
 and a CPU leaf holds the host value, synchronized first if it is stale. The registration is kept
 when gradients are disabled too, because tape cleanup must spare these shared snapshots.
+
+In a mixed-precision session the leaf is the mirror rounded once to the compute dtype, and its
+gradient is in that dtype. `compute := false` records the mirror itself, as an optimizer
+update that reads the leaves next to master-format gradients needs. The leaf's value is
+`Param.getCUDAValue p (dtype? := if compute then s.options.computeDType? else none)`.
+
+A session with overrides (`Session.operators?`) asks `Overrides.use?` first. A `some` answer is
+returned as the result, and nothing else is recorded or registered here.
 -/
 def use {α : Type} [Storage α] [TensorTransfer α]
     (s : Session α) {sh : Shape}
-  (p : Param α sh) : IO (TensorRef α sh) := do
+  (p : Param α sh) (compute : Bool := true) : IO (TensorRef α sh) := do
+  if let some operators := s.operators? then
+    if let some ref ← operators.use? s.toState p compute then
+      return ref
   let requiresGrad := s.gradEnabled && p.requiresGrad
   let id ←
-    if s.options.usesCUDA then
+    if s.options.isCUDA then
       let buffer ← Param.getCUDAValue p
+        (dtype? := if compute then s.options.computeDType? else none)
       s.recordCUDAPure fun tape =>
         tape.addNode
           { name := p.name
@@ -111,17 +128,11 @@ def use {α : Type} [Storage α] [TensorTransfer α]
             backward := fun _ => .ok #[] }
     else
       Param.syncToHost (α := α) (sh := sh) p
-      let v ← p.value.get
+      let v ← Param.getHostValue p
       s.recordCPUPure fun tape =>
         Tape.leaf (t := tape)
           (value := .ofTensor v) (name := p.name) (requiresGrad := requiresGrad)
   s.paramsByLeaf.modify (fun m => m.insert id (SomeParam.ofParam p))
-  s.parameterStorageByLeaf.modify fun m =>
-    m.insert id
-      { shape := sh
-        value := p.value
-        cudaValue := p.cudaValue
-        hostSynced := p.hostSynced }
   s.makeTensorRef id
 
 end Session

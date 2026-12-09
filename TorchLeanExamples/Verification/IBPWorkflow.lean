@@ -7,7 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.PPO.ActorCritic
-public import TorchLean.Verify.Lowering
+public import TorchLean.NN.Sequential.Execution
+public import TorchLean.Verify.CROWN.Arithmetic
 public import TorchLeanExamples.Verification.BoundArithmetic
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
@@ -17,7 +18,7 @@ public import TorchLean.NN.Training.Reporting
 # TorchLean IBP Workflow
 
 A small end-to-end workflow: the TorchLean forward model is lowered to a graph of registered
-operators, imported with its payload (`IR.LoweredModel.toImported`) and bounded by Lean IBP
+operators with its payload (`IR.LoweredGraph`) and bounded by Lean IBP
 (`TorchLean.CROWN.Op.runIBP`).
 
 Run:
@@ -28,7 +29,8 @@ Run:
 @[expose] public section
 
 
-namespace TorchLean.Examples.IBPWorkflow
+namespace TorchLeanExamples.Verification.IBPWorkflow
+open TorchLean
 
 open Tensor
 
@@ -47,7 +49,7 @@ def xShape : Shape := [inDim]
 def yShape : Shape := [outDim]
 
 /-- The workflow's model: `Linear(2 → 3)`, ReLU, `Linear(3 → 1)`. -/
-def mkModel : nn.Builder (nn.Sequential xShape yShape) :=
+def mlp : nn.Builder (nn.Sequential xShape yShape) :=
   nn.Sequential![
     nn.linear inDim hidDim,
     nn.op .relu,
@@ -56,7 +58,7 @@ def mkModel : nn.Builder (nn.Sequential xShape yShape) :=
 
 /-- Deterministically instantiate `mkModel` from initialization seed zero. -/
 def model : nn.Sequential xShape yShape :=
-  nn.build 0 mkModel
+  nn.build 0 mlp
 
 /-- Parameter shapes for `model`. -/
 def paramShapes : List Shape := nn.Sequential.stateShapes model
@@ -82,28 +84,27 @@ def run {α : Type} [Storage α] [Context α] [ToString α]
         (Tensor.map cast <|
           (Tensor.from (#[0.4] : Array Float)).reshape [1] (by dsimp; decide))
 
-  let lowered ← IO.ofExcept (Verification.lowerForwardToIR (α := α) model params)
+  let lowered ← IO.ofExcept <| IR.lowerForward (nn.Sequential.forward model (α := α)) params
 
   IO.println s!"lowered IR nodes: {lowered.graph.nodes.size}"
-  let imported := lowered.toImported
 
   let x0 : Tensor α xShape :=
     Tensor.map cast
       ((Tensor.from (#[0.5, 0.8] : Array Float)).reshape [2] (by dsimp; decide))
   let eps : α := ofFloat 0.1
-  let xB : FlatBox α := FlatBox.lInfBall (α := α) x0 eps
+  let xB : FlatBox α := FlatBox.linfBox (α := α) x0 (Tensor.full xShape eps)
 
-  let boxes := imported.runIBP xB
-  let outB ← IO.ofExcept (imported.outputBox? boxes)
-  IO.println s!"output box lo: {pretty outB.lo}"
-  IO.println s!"output box hi: {pretty outB.hi}"
+  let table := Op.IntervalTable.ibp lowered.graph lowered.payload xB
+  let outB ← IO.ofExcept (BoundRun.outputBox lowered.graph table.boxes)
+  IO.println s!"output box lo: {pretty outB.box.lo}"
+  IO.println s!"output box hi: {pretty outB.box.hi}"
 
 /--
 CLI entry point of `lake exe verify -- torchlean-ibp`. Its one flag, `--arithmetic`, picks
 `Float32` (`native`, the default) or `ExecFloat.Binary 8 23` (`ieee`).
 -/
 def main (args : List String) : IO Unit := do
-  BoundArithmetic.run "TorchLean → IR → IBP (small MLP)" args
+  BoundArithmetic.runWorkflow "TorchLean → IR → IBP (small MLP)" args
     (@run)
 
-end TorchLean.Examples.IBPWorkflow
+end TorchLeanExamples.Verification.IBPWorkflow

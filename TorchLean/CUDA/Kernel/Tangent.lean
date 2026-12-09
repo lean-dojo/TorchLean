@@ -19,11 +19,12 @@ A tangent expression lives in the scope `dualScope Γ`, where every scalar varia
 two adjacent variables, its tangent and then its primal. `Expr.primal` recomputes a value in that
 scope. A `let` binds the tangent of its value next to the primal, a conditional keeps the primal
 predicate, and the tangent of a product or a quotient is the product or quotient rule in kernel
-arithmetic. A fold carries the tangent accumulator. When the tangent of the fold body reads the
-primal accumulator, as for a product or for a `let` of a value computed from the accumulator, each
-step recomputes the primal accumulator with a fold over the earlier steps, so the tangent fold
-takes time quadratic in the count. A fold whose body adds a term to its accumulator, as
-`acc + x * y` for a dot product, keeps its linear cost.
+arithmetic. The tangent of a fused multiply-add `x * y + z` is `x' * y + (x * y' + z')`, computed
+by two fused multiply-adds. A fold carries the tangent accumulator. When the tangent of the fold
+body reads the primal accumulator, as for a product or for a `let` of a value computed from the
+accumulator, each step recomputes the primal accumulator with a fold over the earlier steps, so the
+tangent fold takes time quadratic in the count. A fold whose body adds a term to its accumulator,
+as `acc + x * y` for a dot product, keeps its linear cost.
 
 `Expr.eval_primal` shows that the primal translation computes the value of the expression, for any
 arithmetic, wherever the evaluation of the expression succeeds. The theorem that the tangent
@@ -61,11 +62,11 @@ def tangent : {Γ : List Ty} → Var Γ .scalar → Var (dualScope Γ) .scalar
   | .predicate :: _, .succ v => .succ v.tangent
 
 /-- Whether two variables of a scope, possibly of different types, are at the same position. -/
-def same : {Γ : List Ty} → {s t : Ty} → Var Γ s → Var Γ t → Bool
+def isSamePosition : {Γ : List Ty} → {s t : Ty} → Var Γ s → Var Γ t → Bool
   | _, _, _, .zero, .zero => true
   | _, _, _, .zero, .succ _ => false
   | _, _, _, .succ _, .zero => false
-  | _, _, _, .succ v, .succ w => same v w
+  | _, _, _, .succ v, .succ w => isSamePosition v w
 
 end Var
 
@@ -74,21 +75,22 @@ namespace Expr
 variable {α : Type}
 
 /-- Whether the expression reads the variable `v`. -/
-def reads : {Γ : List Ty} → {s t : Ty} → Var Γ s → Expr α Γ t → Bool
+def isVariableRead : {Γ : List Ty} → {s t : Ty} → Var Γ s → Expr α Γ t → Bool
   | _, _, _, _, .scalar _ => false
   | _, _, _, _, .index _ => false
   | _, _, _, _, .predicate _ => false
-  | _, _, _, v, .var w => v.same w
-  | _, _, _, v, .load _ i => reads v i
-  | _, _, _, v, .binary _ x y => reads v x || reads v y
-  | _, _, _, v, .neg x => reads v x
-  | _, _, _, v, .indexBinary _ x y => reads v x || reads v y
-  | _, _, _, v, .compare _ x y => reads v x || reads v y
-  | _, _, _, v, .indexCompare _ x y => reads v x || reads v y
-  | _, _, _, v, .cond p yes no => reads v p || reads v yes || reads v no
-  | _, _, _, v, .letIn value body => reads v value || reads v.succ body
+  | _, _, _, v, .var w => v.isSamePosition w
+  | _, _, _, v, .load _ i => isVariableRead v i
+  | _, _, _, v, .binary _ x y => isVariableRead v x || isVariableRead v y
+  | _, _, _, v, .neg x => isVariableRead v x
+  | _, _, _, v, .fma x y z => isVariableRead v x || isVariableRead v y || isVariableRead v z
+  | _, _, _, v, .indexBinary _ x y => isVariableRead v x || isVariableRead v y
+  | _, _, _, v, .compare _ x y => isVariableRead v x || isVariableRead v y
+  | _, _, _, v, .indexCompare _ x y => isVariableRead v x || isVariableRead v y
+  | _, _, _, v, .cond p yes no => isVariableRead v p || isVariableRead v yes || isVariableRead v no
+  | _, _, _, v, .letIn value body => isVariableRead v value || isVariableRead v.succ body
   | _, _, _, v, .fold count initial body =>
-      reads v count || reads v initial || reads v.succ.succ body
+      isVariableRead v count || isVariableRead v initial || isVariableRead v.succ.succ body
 
 /-- Bind a value in a dual scope: a scalar `value` together with its `tangent` on top, a value of
 another type alone. -/
@@ -107,6 +109,7 @@ def primal : {Γ : List Ty} → {t : Ty} → Expr α Γ t → Expr α (dualScope
   | _, _, .load j i => .load j i.primal
   | _, _, .binary op x y => .binary op x.primal y.primal
   | _, _, .neg x => .neg x.primal
+  | _, _, .fma x y z => .fma x.primal y.primal z.primal
   | _, _, .indexBinary op x y => .indexBinary op x.primal y.primal
   | _, _, .compare op x y => .compare op x.primal y.primal
   | _, _, .indexCompare op x y => .indexCompare op x.primal y.primal
@@ -123,7 +126,7 @@ def foldTangent {Γ : List Ty} (initial : Expr α (dualScope Γ) .scalar)
     (body : Expr α (.scalar :: .scalar :: .index :: dualScope Γ) .scalar)
     (body' : Expr α (.scalar :: .scalar :: .index :: dualScope Γ) .scalar) :
     Expr α (.scalar :: .index :: dualScope Γ) .scalar :=
-  if body'.reads (Var.succ (s := .scalar) (Var.zero (t := .scalar))) then
+  if body'.isVariableRead (Var.succ (s := .scalar) (Var.zero (t := .scalar))) then
     .letIn
       (.fold (.var (.succ .zero)) (initial.rename fun v => .succ (.succ v))
         (.letIn (.var .zero) (body.rename
@@ -153,6 +156,7 @@ def tangent (k : Nat) : {Γ : List Ty} → {t : Ty} → Expr α Γ t → Expr α
         (.binary .sub (x.tangent k) (.binary .mul (.binary .div x.primal y.primal) (y.tangent k)))
         y.primal
   | _, _, .neg x => .neg (x.tangent k)
+  | _, _, .fma x y z => .fma (x.tangent k) y.primal (.fma x.primal (y.tangent k) (z.tangent k))
   | _, _, .indexBinary op x y => .indexBinary op x.primal y.primal
   | _, _, .compare op x y => .compare op x.primal y.primal
   | _, _, .indexCompare op x y => .indexCompare op x.primal y.primal
@@ -171,11 +175,9 @@ each output entry, and has the evaluation of the tangent expression as its refer
 `k` is not checked, and it must exceed every operand that the program loads. -/
 def Program.tangent {α : Type} [OfNat α 0] (program : Program α) (k : Nat) : Program α where
   scalar := program.scalar
-  arithmetic := program.arithmetic
-  reference := evaluate program.arithmetic (program.expression.tangent k)
+  reference := Expr.evalAt program.scalar.arithmetic (program.expression.tangent k)
   expression := program.expression.tangent k
-  correct _ _ := rfl
-  native := program.native
+  evalAt_eq_reference _ _ := rfl
 
 /-! ## The primal translation -/
 
@@ -229,6 +231,13 @@ theorem eval_primal (arithmetic : Arithmetic α) {read dread : Reader α}
       simp only [eval, primal] at h ⊢
       obtain ⟨a, ha, h⟩ := except_bind_eq_ok.mp h
       rw [hx henv ha]
+      exact h
+  | fma x y z hx hy hz =>
+      simp only [eval, primal] at h ⊢
+      obtain ⟨a, ha, h⟩ := except_bind_eq_ok.mp h
+      obtain ⟨b, hb, h⟩ := except_bind_eq_ok.mp h
+      obtain ⟨c, hc, h⟩ := except_bind_eq_ok.mp h
+      rw [hx henv ha, hy henv hb, hz henv hc]
       exact h
   | indexBinary op x y hx hy =>
       simp only [eval, primal] at h ⊢

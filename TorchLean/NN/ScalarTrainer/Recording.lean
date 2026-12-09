@@ -38,22 +38,24 @@ def RefList.grads {α : Type} [Storage α] {ss : List Shape}
     IO (TensorPack α ss) :=
   read (fun {s} ref => Session.grad (α := α) (sh := s) gradients ref) refs
 
-/-- Record parameter leaves in pack order, preserving each parameter's gradient setting. -/
+/-- Record parameter leaves in pack order, preserving each parameter's gradient setting.
+`compute := false` keeps the master values in a mixed-precision session (`Session.use`). -/
 def ParamList.use {α : Type} [Storage α] [TensorTransfer α] :
-    {ss : List Shape} → ParamList α ss → SessionM α (Pack (TensorRef α) ss)
-  | .nil, .nil => pure .nil
-  | s :: ss, .cons parameter parameters => fun session => do
-      let ref ← Session.use (α := α) (sh := s) session parameter
-      let refs ← use (α := α) (ss := ss) parameters session
+    {ss : List Shape} → ParamList α ss → (compute : Bool := true) →
+      SessionM α (Pack (TensorRef α) ss)
+  | .nil, .nil, _ => pure .nil
+  | s :: ss, .cons parameter parameters, compute => fun session => do
+      let ref ← Session.use (α := α) (sh := s) session parameter compute
+      let refs ← use (α := α) (ss := ss) parameters compute session
       pure (.cons ref refs)
 
 /-- Record input tensors as tape leaves in pack order. -/
-def Session.useInputs {α : Type} [Storage α] [TensorTransfer α] :
+def Session.inputPack {α : Type} [Storage α] [TensorTransfer α] :
     {ss : List Shape} → TensorPack α ss → SessionM α (Pack (TensorRef α) ss)
   | .nil, .nil => pure .nil
   | s :: ss, .cons input inputs => fun session => do
       let ref ← Session.input (α := α) (sh := s) session input
-      let refs ← useInputs (α := α) (ss := ss) inputs session
+      let refs ← inputPack (α := α) (ss := ss) inputs session
       pure (.cons ref refs)
 
 end TorchLean

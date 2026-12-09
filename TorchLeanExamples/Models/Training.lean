@@ -17,7 +17,8 @@ Artifact paths, runtime metadata and banners used by the runnable model examples
 
 @[expose] public section
 
-namespace TorchLean.Examples.Training
+namespace TorchLeanExamples.Models.Training
+open TorchLean
 
 /-- Training-log note recording the selected CUDA allocator-reporting cadence. -/
 def cudaMemoryNote (runtime : Session.Config) (steps requested : Nat) : String :=
@@ -52,4 +53,4 @@ def banner (exeName description : String) (details : Option String := none)
   | none => headline
   | some line => headline ++ "\n" ++ line
 
-end TorchLean.Examples.Training
+end TorchLeanExamples.Models.Training

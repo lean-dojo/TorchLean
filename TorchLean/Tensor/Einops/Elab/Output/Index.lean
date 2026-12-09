@@ -25,7 +25,6 @@ open Lean
 open Lean.Elab
 open Lean.Elab.Term
 open Lean.Meta
-open Tensor (Rep)
 
 /--
 Build the focused simplifier contexts used before and after output-coordinate
@@ -123,7 +122,7 @@ dependent bounds along the same equality.
 -/
 private def simpTensorRead (context : Simp.Context)
     (value : Expr) : SimpM Simp.Step := do
-  unless value.isAppOfArity ``Rep.getFlatUSize 6 do
+  unless value.isAppOfArity ``Tensor.getFlatUSize 6 do
     return .continue
   let arguments := value.getAppArgs
   let index := arguments[4]!
@@ -148,7 +147,7 @@ private def simpTensorRead (context : Simp.Context)
   let simplifiedRead :=
     mkAppN value.getAppFn simplifiedArguments
   let hRead ←
-    mkAppM ``Rep.getFlatUSize_congr #[
+    mkAppM ``Tensor.getFlatUSize_congr #[
       arguments[3]!, hIndex, arguments[5]!, simplifiedBound]
   let hRead ←
     withTransparency .all <|

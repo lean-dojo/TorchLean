@@ -6,32 +6,18 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Arithmetic
-
 /-!
 # Heterogeneous Packs
 
 `TorchLean.Pack F ss` holds one `F s` for every index `s` in the list `ss`. Tensor packs, runtime
 references, graph variables, error bounds, optimizer states, mutable parameters and initialization
 plans are packs over their own families, so they share `append`, `split`, `snoc`, `unsnoc`, `cast`,
-`map`, `get`, `set` and the lemmas about them.
-
-`TorchLean.TensorPack α shapes` is `Pack (fun s => Tensor α s) shapes`: one tensor for every
-shape in `shapes`. Unlike a tensor, whose entries all have one element type and one rectangular
-shape, a tensor pack may contain tensors of different ranks and extents, each with a statically
-known shape. The `TensorPack` namespace holds the operations that need tensors: `fill`, `zero`,
-`add`, `stackLeading` and printing. Lean prints a `Pack` operation on a tensor pack in prefix form,
-as in `Pack.append xs ys`.
-
-Tensor packs are the common representation for model parameters, gradients and typed graph
-contexts. Ordinary supervised data uses the named `Sample.Supervised` record and becomes a pack only
-at the graph-runtime boundary. This module holds the datatypes and their representation-independent
-operations, so those layers do not depend on autograd proofs or a particular runtime.
+`map`, `get`, `set` and the lemmas about them. The family is a parameter and no operation here
+reads an entry's type, so this module imports no tensor module; tensor packs and the operations
+that need tensors are in `TorchLean.Tensor.TensorPack`.
 -/
 
 @[expose] public section
-
-open TorchLean.Shape (size_append)
 
 namespace TorchLean
 
@@ -65,7 +51,7 @@ def tail {s : ι} {ss : List ι} (xs : Pack F (s :: ss)) : Pack F ss :=
   | .cons _ rest => rest
 
 /-- A family of nonempty packs is determined by its heads and tails. -/
-theorem eta_cons {κ : Type*} {s : ι} {ss : List ι} (f : κ → Pack F (s :: ss)) :
+theorem eta_cons {κ : Type _} {s : ι} {ss : List ι} (f : κ → Pack F (s :: ss)) :
     f = fun y => .cons (f y).head (f y).tail := by
   funext y
   cases f y
@@ -78,9 +64,8 @@ def get : {ss : List ι} → Pack F ss → (i : Fin ss.length) → F (ss.get i)
   | _ :: _, .cons _ xs, ⟨Nat.succ i, hi⟩ => get xs ⟨i, Nat.lt_of_succ_lt_succ hi⟩
 
 /-- Reading position zero of a `cons` gives its head. -/
-@[simp] theorem get_cons_zero {s : ι} {ss : List ι} (x : F s) (xs : Pack F ss)
-    (h : 0 < (s :: ss).length) :
-    get (.cons x xs) ⟨0, h⟩ = x := by
+@[simp] theorem get_cons_zero {s : ι} {ss : List ι} (x : F s) (xs : Pack F ss) :
+    get (.cons x xs) 0 = x := by
   rfl
 
 /-- Reading a later position of a `cons` reads its tail one position earlier. -/
@@ -89,8 +74,8 @@ def get : {ss : List ι} → Pack F ss → (i : Fin ss.length) → F (ss.get i)
     get (.cons x xs) ⟨Nat.succ i, h⟩ = get xs ⟨i, Nat.lt_of_succ_lt_succ h⟩ := by
   rfl
 
-/-- Replace the entry at position `i` with `value`, whose index is the one the pack's index list
-gives at that position. -/
+/-- Replace the entry at position `i` with `value`, whose index is entry `i` of the pack's index
+list. -/
 def set : {ss : List ι} → Pack F ss → (i : Fin ss.length) → F (ss.get i) → Pack F ss
   | [], .nil, i, _ => nomatch i
   | _ :: _, .cons _ xs, ⟨0, _⟩, value => .cons value xs
@@ -354,77 +339,23 @@ private theorem transport_snd_of_eq {ss : List ι} (result : (indices : List ι)
   rfl
 
 /-- An implementation of `snoc` that shares index-list suffixes, with the same result type. -/
-@[no_expose] def snocLinear {τ : ι} {ss : List ι} (xs : Pack F ss) (last : F τ) :
+@[no_expose] def snocFast {τ : ι} {ss : List ι} (xs : Pack F ss) (last : F τ) :
     Pack F (ss ++ [τ]) :=
   let result := snocWithIndices xs last
   have indices_eq : result.1 = ss ++ [τ] :=
     congrArg Sigma.fst (snocWithIndices_eq xs last)
   Eq.mp (congrArg (Pack F) indices_eq) result.2
 
-private theorem snocLinear_eq_snoc {ss : List ι} {τ : ι} (xs : Pack F ss) (last : F τ) :
-    snocLinear xs last = snoc xs last := by
-  unfold snocLinear
+private theorem snocFast_eq_snoc {ss : List ι} {τ : ι} (xs : Pack F ss) (last : F τ) :
+    snocFast xs last = snoc xs last := by
+  unfold snocFast
   exact transport_snd_of_eq _ _ (snocWithIndices_eq xs last)
 
 /-- Compile `snoc` with shared index-list suffixes while keeping its logical definition. -/
-@[csimp] theorem snocLinear_eq : @snoc = @snocLinear := by
+@[csimp] theorem snoc_eq_snocFast : @snoc = @snocFast := by
   funext ι F τ ss xs last
-  exact (snocLinear_eq_snoc xs last).symm
+  exact (snocFast_eq_snoc xs last).symm
 
 end Pack
 
-/-- A pack holding one tensor for every shape in its shape list. -/
-abbrev TensorPack (α : Type) [TorchLean.Storage α] : List Shape → Type :=
-  Pack (fun s => TorchLean.Tensor α s)
-
-namespace TensorPack
-
-variable {α : Type} [TorchLean.Storage α]
-
-/-- Stack a family of packs, giving every parameter tensor the same leading axes. -/
-def stackLeading (leading : Shape) :
-    {shapes : List Shape} → (Fin leading.size → TensorPack α shapes) →
-      TensorPack α (shapes.map (leading ++ ·))
-  | [], _ => .nil
-  | shape :: shapes, rows =>
-      let first : Tensor α (Shape.dim leading.size shape) :=
-        Tensor.dim fun index => (rows index).head
-      .cons (Tensor.Rep.reshape
-        (s := Shape.dim leading.size shape) (t := leading ++ shape)
-        (Shape.size_append leading shape).symm first)
-        (stackLeading leading (shapes := shapes) fun index => (rows index).tail)
-
-/-- Evaluate a family of packs in row-major order and stack every parameter tensor. -/
-def stackLeadingM {m : Type → Type} [Monad m] (leading : Shape) {shapes : List Shape}
-    (f : Fin leading.size → m (TensorPack α shapes)) :
-    m (TensorPack α (shapes.map (leading ++ ·))) := do
-  let rows ← Tensor.sequenceFinM f
-  pure (stackLeading leading rows)
-
-/-- Construct a tensor pack whose every entry contains `value`. -/
-@[simp] def fill (value : α) {ss : List Shape} : TensorPack α ss :=
-  Pack.fill fun s => TorchLean.Tensor.full s value
-
-/-- Construct the all-zero tensor pack. -/
-def zero [Zero α] {ss : List Shape} : TensorPack α ss :=
-  fill 0
-
-/-- Print every tensor in a pack in state order, with its statically known shape. -/
-instance [Repr α] {shapes : List Shape} : Repr (TensorPack α shapes) where
-  reprPrec tensors _ :=
-    let rec entries : {ss : List Shape} → TensorPack α ss → List Std.Format
-      | [], .nil => []
-      | shape :: _, .cons tensor rest =>
-          (Std.Format.text (toString shape) ++ ":" ++ Std.Format.line ++ repr tensor) ::
-            entries rest
-    Std.Format.bracket "["
-      (Std.Format.joinSep (entries tensors) ("," ++ Std.Format.line))
-      "]"
-
-/-- Add two tensor packs pointwise. -/
-def add [Add α] {ss : List Shape}
-    (xs ys : TensorPack α ss) : TensorPack α ss :=
-  Pack.zipWith (· + ·) xs ys
-
-end TensorPack
 end TorchLean

@@ -89,24 +89,24 @@ def castTensor {s : Shape} (t : Tensor Float s) :
   Tensor.mapM ofFloat t
 
 /--
-The cast of a validated boundary transition, failing when the cast of an entry of either
-observation or of the reward is not finite. The action and both episode flags are copied.
+The cast of a host transition, failing when the cast of an entry of either observation or of the
+reward is not finite. The action and both episode flags are copied. A checked transition casts its
+`toObservedTransition`.
 -/
-def castTransition {obsShape : Shape} {nActions : Nat}
-    (t : Boundary.Transition obsShape nActions) :
+def castTransition {observationShape : Shape} {nActions : Nat}
+    (t : RL.ObservedTransition (Tensor Float observationShape) (Fin nActions) Float) :
     Except String
       (RL.ObservedTransition
-        (Tensor Value obsShape) (Fin nActions) Value) := do
-  let obs ← castTensor (s := obsShape) t.observation
-  let nextObs ← castTensor (s := obsShape) t.nextObservation
+        (Tensor Value observationShape) (Fin nActions) Value) := do
+  let obs ← castTensor (s := observationShape) t.observation
+  let nextObs ← castTensor (s := observationShape) t.nextObservation
   let r ← ofFloat t.reward
   pure
     { observation := obs
       action := t.action
       reward := r
       nextObservation := nextObs
-      terminated := t.terminated
-      truncated := t.truncated }
+      toEpisodeBoundary := t.toEpisodeBoundary }
 
 
 end Checked

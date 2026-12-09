@@ -67,7 +67,7 @@ theorem rule?_lt [Op.Capabilities α] {s : Shape} :
 /-- The rule of `Op.lt` at integer words, in the type's order. -/
 theorem rule?_lt_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
     (Op.lt (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (Word.lt signed) xs.1 xs.2.1, ())
+      { forward := fun xs => (Tensor.zipWith (Word.isLess signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
@@ -81,7 +81,7 @@ theorem rule?_le [Op.Capabilities α] {s : Shape} :
 /-- The rule of `Op.le` at integer words, in the type's order. -/
 theorem rule?_le_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
     (Op.le (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (Word.le signed) xs.1 xs.2.1, ())
+      { forward := fun xs => (Tensor.zipWith (Word.isAtMost signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
@@ -95,7 +95,7 @@ theorem rule?_gt [Op.Capabilities α] {s : Shape} :
 /-- The rule of `Op.gt` at integer words, in the type's order. -/
 theorem rule?_gt_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
     (Op.gt (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (fun x y => Word.lt signed y x) xs.1 xs.2.1, ())
+      { forward := fun xs => (Tensor.zipWith (fun x y => Word.isLess signed y x) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
@@ -109,7 +109,7 @@ theorem rule?_ge [Op.Capabilities α] {s : Shape} :
 /-- The rule of `Op.ge` at integer words, in the type's order. -/
 theorem rule?_ge_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
     (Op.ge (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (fun x y => Word.le signed y x) xs.1 xs.2.1, ())
+      { forward := fun xs => (Tensor.zipWith (fun x y => Word.isAtMost signed y x) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 

@@ -28,7 +28,7 @@ namespace TorchLean
 namespace Backend
 
 /-- One contract obligation of one selected backend kernel. -/
-structure ObligationReport where
+structure KernelObligation where
   /-- Wire record of the kernel's operator. -/
   op : Op.Wire
   /-- Name of the selected capsule. -/
@@ -44,13 +44,13 @@ structure ObligationReport where
 /-- Result of checking a kernel plan against an assurance policy. -/
 inductive Contract.Check where
   | accepted
-  | rejected (reports : Array ObligationReport)
+  | rejected (reports : Array KernelObligation)
   deriving Repr
 
 namespace PlannedKernel
 
 /-- All contract obligations of a selected kernel. -/
-def obligationReports (k : PlannedKernel) : Array ObligationReport :=
+def obligations (k : PlannedKernel) : Array KernelObligation :=
   k.contracts.map fun (obligation, descriptor) =>
     { op := k.op
       capsuleName := k.capsule.name
@@ -63,27 +63,19 @@ end PlannedKernel
 namespace KernelPlan
 
 /-- All contract obligations of all selected kernels. -/
-def obligationReports (p : KernelPlan) : Array ObligationReport :=
-  p.kernels.flatMap PlannedKernel.obligationReports
+def obligations (p : KernelPlan) : Array KernelObligation :=
+  p.kernels.flatMap PlannedKernel.obligations
 
 /-- Obligations whose evidence the policy does not accept. -/
-def rejectedReports (policy : AssurancePolicy) (p : KernelPlan) : Array ObligationReport :=
-  p.obligationReports.filter fun r => !policy.acceptsEvidence r.claim r.evidence
+def rejectedObligations (policy : AssurancePolicy) (p : KernelPlan) : Array KernelObligation :=
+  p.obligations.filter fun r => !policy.isEvidenceAccepted r.claim r.evidence
 
 /-- Check every obligation of a selected plan against an assurance policy. -/
 def checkContracts (policy : AssurancePolicy) (p : KernelPlan) : Contract.Check :=
-  let rejected := p.rejectedReports policy
+  let rejected := p.rejectedObligations policy
   if rejected.isEmpty then .accepted else .rejected rejected
 
 end KernelPlan
-
-namespace GroupedKernelPlan
-
-/-- Check every obligation of a grouped graph plan against an assurance policy. -/
-def checkContracts (policy : AssurancePolicy) (p : GroupedKernelPlan) : Contract.Check :=
-  p.toKernelPlan.checkContracts policy
-
-end GroupedKernelPlan
 
 /-- One reason a planned kernel cannot cross the execution boundary. -/
 inductive AcceptanceFailure where
@@ -104,16 +96,16 @@ inductive AcceptanceFailure where
   | vjpMismatch (op : Op.Wire) (capsuleName : String)
       (requested actual : VJPMode)
   /-- One contract descriptor rests on evidence rejected by the assurance policy. -/
-  | evidenceRejected (report : ObligationReport)
+  | evidenceRejected (report : KernelObligation)
   deriving Repr
 
 namespace PlannedKernel
 
 /-- Whether a planned kernel passes the complete policy and evidence gate: its operator is the
 capsule's, the capsule is admissible, and every contract rests on evidence the policy accepts. -/
-def acceptable (policy : KernelPolicy) (kernel : PlannedKernel) : Bool :=
+def isAcceptable (policy : KernelPolicy) (kernel : PlannedKernel) : Bool :=
   kernel.op == kernel.capsule.op &&
-    kernel.capsule.admissible policy &&
+    kernel.capsule.isAdmissible policy &&
     match ({ kernels := #[kernel] } : KernelPlan).checkContracts policy.assurance with
     | .accepted => true
     | .rejected _ => false
@@ -126,22 +118,22 @@ def acceptanceFailures (policy : KernelPolicy) (kernel : PlannedKernel) :
     failures := failures.push (.operationMismatch kernel.op kernel.capsule.op)
   unless kernel.capsule.supportsForward do
     failures := failures.push (.forwardUnsupported kernel.op kernel.capsule.name)
-  unless kernel.capsule.contractsAligned do
+  unless kernel.capsule.isContractAligned do
     failures := failures.push (.contractsMisaligned kernel.op kernel.capsule.name)
-  unless kernel.capsule.allowedBy policy do
+  unless kernel.capsule.isTrustCompatible policy do
     failures := failures.push
       (.trustRejected kernel.op kernel.capsule.name kernel.capsule.trustLevel)
-  unless kernel.capsule.matchesPreference policy do
+  unless kernel.capsule.isPreferenceCompatible policy do
     failures := failures.push
       (.providerRejected kernel.op kernel.capsule.name kernel.capsule.provider)
-  unless kernel.capsule.matchesDevice policy do
+  unless kernel.capsule.isDeviceCompatible policy do
     failures := failures.push
       (.deviceMismatch kernel.op kernel.capsule.name policy.device kernel.capsule.device)
-  unless kernel.capsule.matchesVJP policy do
+  unless kernel.capsule.isVJPCompatible policy do
     failures := failures.push
       (.vjpMismatch kernel.op kernel.capsule.name policy.vjpMode kernel.capsule.vjpMode)
   for report in
-      ({ kernels := #[kernel] } : KernelPlan).rejectedReports policy.assurance do
+      ({ kernels := #[kernel] } : KernelPlan).rejectedObligations policy.assurance do
     failures := failures.push (.evidenceRejected report)
   return failures
 
@@ -155,21 +147,17 @@ def acceptanceFailures (policy : KernelPolicy) (plan : GroupedKernelPlan) :
   plan.toKernelPlan.kernels.flatMap (PlannedKernel.acceptanceFailures policy)
 
 /-- Whether every grouped kernel satisfies the complete policy and evidence gate. -/
-def acceptable (policy : KernelPolicy) (plan : GroupedKernelPlan) : Bool :=
-  plan.toKernelPlan.kernels.all (PlannedKernel.acceptable policy)
+def isAcceptable (policy : KernelPolicy) (plan : GroupedKernelPlan) : Bool :=
+  plan.toKernelPlan.kernels.all (PlannedKernel.isAcceptable policy)
 
 end GroupedKernelPlan
 
 /-- One planned operation whose capsule has passed the complete policy and evidence gate. -/
-structure AcceptedKernel where
-  /-- The operator the kernel implements, attributes included. -/
-  op : Op.Wire
-  /-- The capsule that carries the kernel's contract claims and evidence. -/
-  capsule : KernelCapsule
+structure AcceptedKernel extends PlannedKernel where
   /-- The policy the gate checked the capsule against. -/
   policy : KernelPolicy
   /-- Evidence that the complete policy and evidence gate accepted this kernel. -/
-  accepted : ({ op, capsule } : PlannedKernel).acceptable policy = true
+  accepted : toPlannedKernel.isAcceptable policy = true
 
 instance : Repr AcceptedKernel where
   reprPrec k _ := Std.Format.text s!"AcceptedKernel({k.op.tag}, {k.capsule.name})"
@@ -177,17 +165,17 @@ instance : Repr AcceptedKernel where
 /-- Check a planned kernel, returning an `AcceptedKernel` or every failure of the gate. -/
 def PlannedKernel.accept (policy : KernelPolicy) (kernel : PlannedKernel) :
     Except (Array AcceptanceFailure) AcceptedKernel :=
-  if h : kernel.acceptable policy then
-    .ok ⟨kernel.op, kernel.capsule, policy, h⟩
+  if h : kernel.isAcceptable policy then
+    .ok ⟨kernel, policy, h⟩
   else
     .error (kernel.acceptanceFailures policy)
 
-/-- `kernel.accept policy = .ok k` exactly when `kernel.acceptable policy = true` and `k` has
+/-- `kernel.accept policy = .ok k` exactly when `kernel.isAcceptable policy = true` and `k` has
 `kernel`'s operator and capsule and the policy `policy`. -/
 theorem PlannedKernel.accept_eq_ok_iff {policy : KernelPolicy} {kernel : PlannedKernel}
     {k : AcceptedKernel} :
     kernel.accept policy = .ok k ↔
-      kernel.acceptable policy = true ∧ k.op = kernel.op ∧ k.capsule = kernel.capsule ∧
+      kernel.isAcceptable policy = true ∧ k.op = kernel.op ∧ k.capsule = kernel.capsule ∧
         k.policy = policy := by
   unfold PlannedKernel.accept
   split
@@ -197,7 +185,8 @@ theorem PlannedKernel.accept_eq_ok_iff {policy : KernelPolicy} {kernel : Planned
       cases hk
       exact ⟨h, rfl, rfl, rfl⟩
     · rintro ⟨-, hop, hcapsule, hpolicy⟩
-      cases k
+      obtain ⟨⟨op, capsule⟩, policy', accepted⟩ := k
+      dsimp only at hop hcapsule hpolicy
       subst hop hcapsule hpolicy
       rfl
   · next h =>
@@ -215,13 +204,13 @@ structure AcceptedGraphKernelPlan where
   /-- The policy applied to every audit group. -/
   policy : KernelPolicy
   /-- Every group passes the complete policy and evidence gate. -/
-  accepted : groupedPlan.acceptable policy = true
+  accepted : groupedPlan.isAcceptable policy = true
 
 namespace AcceptedGraphKernelPlan
 
 /-- Construct an accepted graph plan after every grouped kernel passes the execution gate. -/
 @[no_expose] def create (graphPlan : GraphKernelPlan) (policy : KernelPolicy)
-    (accepted : graphPlan.toCoalescedGroups.acceptable policy = true) :
+    (accepted : graphPlan.toCoalescedGroups.isAcceptable policy = true) :
     AcceptedGraphKernelPlan :=
   ⟨graphPlan, graphPlan.toCoalescedGroups, rfl, policy, accepted⟩
 
@@ -231,10 +220,6 @@ instance : Repr AcceptedGraphKernelPlan where
   reprPrec p _ := Std.Format.text s!"AcceptedGraphKernelPlan({repr p.groupedPlan})"
 
 namespace AcceptedGraphKernelPlan
-
-/-- Source IR node ids covered by the accepted grouped plan. -/
-def nodeIds (p : AcceptedGraphKernelPlan) : Array Nat :=
-  p.groupedPlan.nodeIds
 
 /-- Selected capsule names in accepted group order. -/
 def capsuleNames (p : AcceptedGraphKernelPlan) : Array String :=
@@ -260,18 +245,18 @@ Deriving the groups here keeps the accepted audit tied to the exact graph plan t
 def GraphKernelPlan.accept (graphPlan : GraphKernelPlan)
     (policy : KernelPolicy) : GraphKernelPlanResult :=
   let groupedPlan := graphPlan.toCoalescedGroups
-  if h : groupedPlan.acceptable policy then
+  if h : groupedPlan.isAcceptable policy then
     .accepted (AcceptedGraphKernelPlan.create graphPlan policy h)
   else
     .rejected groupedPlan (groupedPlan.acceptanceFailures policy)
 
 /-- `GraphKernelPlan.accept graphPlan policy = .accepted p` exactly when
-`graphPlan.toCoalescedGroups.acceptable policy = true` and `p` has the graph plan `graphPlan` and
+`graphPlan.toCoalescedGroups.isAcceptable policy = true` and `p` has the graph plan `graphPlan` and
 the policy `policy`. -/
 theorem GraphKernelPlan.accept_eq_accepted_iff {graphPlan : GraphKernelPlan}
     {policy : KernelPolicy} {p : AcceptedGraphKernelPlan} :
     GraphKernelPlan.accept graphPlan policy = .accepted p ↔
-      graphPlan.toCoalescedGroups.acceptable policy = true ∧ p.graphPlan = graphPlan ∧
+      graphPlan.toCoalescedGroups.isAcceptable policy = true ∧ p.graphPlan = graphPlan ∧
         p.policy = policy := by
   unfold GraphKernelPlan.accept
   dsimp only

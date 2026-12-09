@@ -8,13 +8,14 @@ module
 
 public import FloatLib.Floats.Formats.BinaryInterchange
 public import TorchLeanExamples.Verification.Lyapunov
+public import TorchLean.Tensor.ConfiguredBinary
 
 /-!
 # Executable TwoStage Support
 
 Executable support for the all-in-Lean pipeline (`AllInLean.lean`).
 
-The pipeline executes “inside Lean” using `α = ExecFloat.Binary 8 23` (FloatLib's executable
+The pipeline executes inside Lean using `α = ExecFloat.Binary 8 23` (FloatLib's executable
 IEEE-754 binary32). To keep the workflow reproducible, we provide:
 - a deterministic sampler `UInt64 → (x ∈ [-rad, rad]^2)` that does not use `Float` anywhere, and
 - a simple clamp routine for keeping PGD samples inside the training box.
@@ -31,18 +32,19 @@ open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
 open TorchLean.Tensor
 
-namespace TorchLean.Examples.Lyapunov
+namespace TorchLeanExamples.Verification.Lyapunov.Sampling
+open TorchLean
 
 local notation "Scalar" => FloatLib.Floats.Binary32
 
 /-- Default learning rate used by the TwoStage workflow (`0.05`). -/
-def defaultLr : Scalar := 1 / 20
+def defaultLearningRate : Scalar := 1 / 20
 
 /-- Default PGD step size used by the TwoStage workflow (`0.05`). -/
-def defaultPgdStepSize : Scalar := 1 / 20
+def defaultPGDStepSize : Scalar := 1 / 20
 
 /-- Default sampling/clamp radius used by the TwoStage workflow (`2.0`). -/
-def defaultRad : Scalar := 2
+def defaultRadius : Scalar := 2
 
 /-- Default check-box half-width used by the TwoStage workflow (`0.1`). -/
 def defaultEpsCheck : Scalar := 1 / 10
@@ -66,7 +68,7 @@ def unitIntervalSample (u : Nat) : Scalar :=
 
 /-- Build a state vector for the two-dimensional Lyapunov example. -/
 def stateTensor (x1 x2 : Scalar) : Tensor Scalar xShape :=
-  Tensor.dim (n := xDim) (fun i =>
+  Tensor.stackLeading (n := xDim) (fun i =>
     Tensor.scalar <|
       match i.val with
       | 0 => x1
@@ -85,4 +87,4 @@ def sampleStateTensor (seed : UInt64) (rad : Scalar) : UInt64 × Tensor Scalar x
   let x2 := (two * secondUniform - one) * rad
   (Random.splitmix64 seed, stateTensor x1 x2)
 
-end TorchLean.Examples.Lyapunov
+end TorchLeanExamples.Verification.Lyapunov.Sampling

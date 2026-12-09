@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build_and_test:
+    name: CPU build and checks
+    runs-on: ubuntu-24.04
+    env:
+      TORCHLEAN_BUILD_PROFILE: cpu
+      TORCHLEAN_REQUIRE_CUDA: "0"
+    # A running push to main finishes and saves its build; a newer push replaces a waiting run.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install elan
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # The dependencies' sources and builds, with the C objects of Mathlib that the executables
+      # link, which the Mathlib cache does not hold.
+      - name: Restore dependencies
+        id: packages
+        uses: actions/cache/restore@v4
+        with:
+          path: .lake/packages
+          key: lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+
+      # TorchLean's own build, which `scripts/lake.sh` keeps outside the checkout.
+      - name: Restore TorchLean build
+        id: build
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/torchlean/build
+          key: torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+
+      - name: Mark the restored builds
+        run: touch "$RUNNER_TEMP/restored"
+
+      - name: Get Mathlib cache
+        run: |
+          scripts/lake.sh exe cache get || true
+          rm -f ~/.cache/mathlib/*.ltar || true
+
+      - name: Build the libraries
+        run: scripts/lake.sh build
+
+      - name: Run the test suite
+        run: scripts/lake.sh test
+
+      - name: Run the lint
+        run: scripts/lake.sh lint
+
+      # Runs on main save the builds, also after a failed step, and pull requests start from them.
+      # The dependencies are saved only when this run built some of them.
+      - name: Check for new dependency builds
+        id: packages_built
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        run: |
+          if find .lake/packages -newer "$RUNNER_TEMP/restored" \
+              \( -name '*.olean' -o -name '*.c.o.*export' \) -print -quit | grep -q .; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save dependencies
+        if: ${{ !cancelled() && steps.packages_built.outputs.built == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .lake/packages
+          key: ${{ steps.packages.outputs.cache-primary-key }}
+
+      - name: Save TorchLean build
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/torchlean/build
+          key: ${{ steps.build.outputs.cache-primary-key }}

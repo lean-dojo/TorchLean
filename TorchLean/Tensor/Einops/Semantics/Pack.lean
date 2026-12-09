@@ -36,7 +36,6 @@ intermediate reshape or concatenation tensors.
 namespace TorchLean.Einops
 
 open scoped BigOperators
-open Tensor (Rep)
 open Shape (Coord)
 
 universe u
@@ -47,12 +46,12 @@ namespace Pack
 abbrev InputTensors (checked : Einops.Pack) (α : Type u)
     [Storage α] :=
   (component : Fin checked.inputShapes.length) →
-    Rep α (checked.inputShapes.get component)
+    Tensor α (checked.inputShapes.get component)
 
 /-- The packed tensor type determined by a checked pack plan. -/
 abbrev OutputTensor (checked : Einops.Pack) (α : Type u)
     [Storage α] :=
-  Rep α checked.output
+  Tensor α checked.packedShape
 
 /--
 Reshape every component coordinate into the corresponding segment coordinate.
@@ -83,7 +82,7 @@ of the packed axis, and the leading and trailing coordinates are unchanged.
 def packedCoordEquiv (checked : Einops.Pack) :
     ((component : Fin checked.inputShapes.length) ×
       Coord (checked.inputShapes.get component)) ≃
-      Coord checked.output :=
+      Coord checked.packedShape :=
   checked.componentCoordEquiv.trans <|
     Coord.concatEquiv checked.leadingShape
       checked.trailingShape checked.segmentLengths
@@ -98,7 +97,7 @@ by each packed output coordinate.
 -/
 def denotePack {α : Type u} [Storage α] (checked : Pack)
     (inputTensors : checked.InputTensors α) : checked.OutputTensor α :=
-  Rep.ofFn fun outputCoordinate =>
+  Tensor.ofCoordFn fun outputCoordinate =>
     let inputCoordinate := checked.packedCoordEquiv.symm outputCoordinate
     inputTensors inputCoordinate.1 inputCoordinate.2
 
@@ -109,14 +108,14 @@ checked segment of the packed axis.
 def denoteUnpack {α : Type u} [Storage α] (checked : Pack)
     (packedTensor : checked.OutputTensor α) : checked.InputTensors α :=
   fun component =>
-    Rep.ofFn fun inputCoordinate =>
+    Tensor.ofCoordFn fun inputCoordinate =>
       packedTensor (checked.packedCoordEquiv ⟨component, inputCoordinate⟩)
 
 /-- Pack reads the component and coordinate selected by the packed coordinate. -/
 @[simp, grind =] theorem denotePack_apply {α : Type u} [Storage α]
     (checked : Pack)
     (inputTensors : checked.InputTensors α)
-    (outputCoordinate : Coord checked.output) :
+    (outputCoordinate : Coord checked.packedShape) :
     denotePack checked inputTensors outputCoordinate =
       inputTensors
         (checked.packedCoordEquiv.symm outputCoordinate).1
@@ -177,12 +176,12 @@ identity holds for any multiplication on an additive commutative monoid.
     [Storage R] [AddCommMonoid R] [Mul R]
     (checked : Pack)
     (leftTensors rightTensors : checked.InputTensors R) :
-    Rep.dot
+    Tensor.dotProduct
         (denotePack checked leftTensors)
         (denotePack checked rightTensors) =
       ∑ component,
-        Rep.dot (leftTensors component) (rightTensors component) := by
-  simp only [Rep.dot, denotePack_apply]
+        Tensor.dotProduct (leftTensors component) (rightTensors component) := by
+  simp only [Tensor.dotProduct, denotePack_apply]
   rw [← Fintype.sum_sigma']
   refine Fintype.sum_equiv checked.packedCoordEquiv.symm _ _ ?_
   intro outputCoordinate
@@ -191,3 +190,41 @@ identity holds for any multiplication on an additive commutative monoid.
 end Semantics
 
 end TorchLean.Einops
+
+namespace TorchLean.Tensor
+
+/--
+A tensor produced by `pack`, indexed by its shape and by the star shape of every source tensor.
+
+The indices are a packing: `partition` is a checked plan with exactly these star shapes that packs
+them into `shape`, so the component shapes partition the packed axis and no value claims, say, a
+length-4 component of a length-3 axis. Use `unpack packed pattern` to recover the source tensors;
+it checks the pattern it is given against the indices. The packed tensor is `packed.tensor`, and
+`packed.shapes` returns the component shapes.
+-/
+structure Packed (α : Type) (shape : Shape)
+    (componentShapes : List Shape) [Storage α] where
+  /-- Row-major tensor containing every packed component. -/
+  tensor : Tensor α shape
+  /-- A checked plan has these star shapes and packs them into `shape`. -/
+  partition : ∃ checked : Einops.Pack,
+    checked.starShapes = componentShapes ∧ checked.packedShape = shape
+
+namespace Packed
+
+/-- Return the star shapes recorded in the component-shape index. -/
+def shapes {α : Type} {shape : Shape}
+    {componentShapes : List Shape} [Storage α]
+    (_ : Packed α shape componentShapes) : List Shape :=
+  componentShapes
+
+/-- The packed tensor of a checked plan, at a shape and component shapes equal to the plan's. -/
+def ofChecked {α : Type} [Storage α] (checked : Einops.Pack) {shape : Shape}
+    {componentShapes : List Shape} (hShapes : checked.starShapes = componentShapes)
+    (hShape : checked.packedShape = shape) (tensor : Tensor α shape) :
+    Packed α shape componentShapes :=
+  ⟨tensor, checked, hShapes, hShape⟩
+
+end Packed
+
+end TorchLean.Tensor

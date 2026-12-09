@@ -7,9 +7,9 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Promotion
-public import TorchLean.NN.Data.Source
-public import TorchLean.NN.Builder
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.CLI.Command
+public import TorchLean.Tensor.Constructors
+public import TorchLean.Tensor.Literal
 
 /-!
 # Quickstart: Tensor Basics
@@ -27,7 +27,8 @@ Run:
 
 @[expose] public section
 
-namespace TorchLean.Examples.Quickstart.Tensors
+namespace TorchLeanExamples.Quickstart.Tensors
+open TorchLean
 
 /-- Command-line help for the tensor-basics quickstart. -/
 def usage : String :=
@@ -43,7 +44,7 @@ def usage : String :=
 /-- Entry point. There is nothing to configure, so the only accepted flags are `--help` and `-h`. -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
   CLI.requireNoArgs "quickstart_tensors" args
@@ -78,4 +79,4 @@ def main (args : List String) : IO Unit := do
   let matrix : Tensor Float [2, 2] := floatTensor.reshape [2, 2]
   IO.println s!"Reshaped matrix: {reprStr matrix}"
 
-end TorchLean.Examples.Quickstart.Tensors
+end TorchLeanExamples.Quickstart.Tensors

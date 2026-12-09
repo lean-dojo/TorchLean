@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Dynamics
+public import TorchLean.Tensor.Contract
 public import TorchLean.Tensor.Layers.StateSpace
 
 /-!
@@ -26,16 +27,23 @@ The definitions here cover the diagonal (channelwise) version, which is:
 - enough to express the formal affine-scan algebra,
 - and a useful educational baseline for examples.
 
-`DiagonalSSM.drivenSystem` views a model over `ℝ` as a `DrivenSystem` from
+`DiagonalSSM.toDrivenSystem` views a model over `ℝ` as a `DrivenSystem` from
 `TorchLean/NN/Dynamics.lean`, so `DrivenSystem.iterate` runs it on an input stream, and after
 `DrivenSystem.freeze` Mathlib's iterate `step^[n]`, `Function.IsFixedPt` and
 `Robustness.IsContractive` of the step apply.
 
-We wrote `DiagonalSSM` by hand in discrete time. `A` is the transition itself, with no step size
-and no discretization rule, where S4 builds its transition from a continuous one by the bilinear
-method and Mamba by the zero-order hold. `readout` takes whichever state it's given, and
-`TorchLean.S4.step` passes the updated one, so there `y_t` reads `h_{t+1}`. With `A i = 0.9` and
-`B i = 1`, a unit impulse has decayed to `0.9 ^ 10 ≈ 0.35` ten steps later.
+We wrote `DiagonalSSM` by hand in discrete time. `A` is the transition itself, with no step size and
+no discretization rule, where S4 builds its transition from a continuous one by the bilinear method
+and Mamba by the zero-order hold. `readout` takes whichever state it's given, and
+`DiagonalSSM.projectedStep` passes the updated one, so there `y_t` depends on `h_{t+1}`. With
+`A i = 0.9` and `B i = 1`, a unit impulse has decayed to `0.9 ^ 10 ≈ 0.35` ten steps later.
+
+`DiagonalSSM.projectedRun` is the recurrence of S4 and of the diagonal Mamba block: each token is
+projected into the state channels by `inProj`, the core steps and reads out, the readout is
+multiplied by an optional gate of the token, and `outProj` maps it to the output width. The
+projections are `[out, in]` matrices applied to the token as `inProj x`, the layout of `Linear`. The
+run of the parameters of an `S4` layer `m` is `m.ssm.projectedRun m.inProj m.outProj none`, and that
+of a `Mamba.DiagonalBlock` passes the gate `sigmoid(gateProj x)` (`Mamba.DiagonalBlock.gate`).
 
 References:
 - Albert Gu, Karan Goel, and Christopher Ré (2022), "Efficiently Modeling Long Sequences with
@@ -54,8 +62,8 @@ open StateSpace
 /--
 A diagonal state-space model with elementwise input, state, and output channels.
 
-It is the smallest useful SSM shape: it has the recurrent memory path of Mamba/S4 and is easy to
-verify. Richer models can wrap this core with linear projections and gates.
+It is the minimal SSM form with the recurrent memory path of Mamba/S4. Richer models can wrap this
+core with linear projections and gates.
 -/
 structure DiagonalSSM (α : Type) [Storage α] (dim : Nat) where
   /-- Elementwise recurrent multiplier. Stability usually requires $\lvert A_i\rvert<1$. -/
@@ -109,6 +117,67 @@ def scan (m : DiagonalSSM α dim)
     (m.scan h0 xs).size = xs.size :=
   scanArray_outputs_size _ h0 xs
 
+/-! ### Projected runs
+
+S4 and the diagonal Mamba block share one recurrence around the core: project the token into the
+state channels, step, read out, multiply by a gate of the token when one is given, and project to
+the output width. The gate is an explicit option, so the ungated run multiplies by nothing.
+-/
+
+section Projected
+
+variable [Zero α] {inputDim outputDim : Nat}
+
+/-- The token `x` projected into the state channels, `inProj x`. -/
+def project (inProj : Tensor α [dim, inputDim]) (x : Tensor α [inputDim]) : Tensor α [dim] :=
+  Tensor.contract inProj x _ _ [dim] .matvec
+
+/-- The output at the state `h` for the token `x` and its projection `u`: the readout
+`C ⊙ h + D ⊙ u`, times `gate x` when a gate is given, then mapped by `outProj`. -/
+def projectedOutput (m : DiagonalSSM α dim) (outProj : Tensor α [outputDim, dim])
+    (gate : Option (Tensor α [inputDim] → Tensor α [dim])) (h : Tensor α [dim])
+    (x : Tensor α [inputDim]) (u : Tensor α [dim]) : Tensor α [outputDim] :=
+  let y := m.readout h u
+  let gated := match gate with
+    | some g => y * g x
+    | none => y
+  Tensor.contract outProj gated _ _ [outputDim] .matvec
+
+/-- One projected token step, returning `(new_state, output)`: the output reads the updated
+state. -/
+def projectedStep (m : DiagonalSSM α dim) (inProj : Tensor α [dim, inputDim])
+    (outProj : Tensor α [outputDim, dim])
+    (gate : Option (Tensor α [inputDim] → Tensor α [dim])) (h : Tensor α [dim])
+    (x : Tensor α [inputDim]) : Tensor α [dim] × Tensor α [outputDim] :=
+  let u := project inProj x
+  let h' := m.step h u
+  (h', m.projectedOutput outProj gate h' x u)
+
+/-- Run an array of tokens through the projected recurrence from `h0`: the final state and one
+output per token. -/
+def projectedRun (m : DiagonalSSM α dim) (inProj : Tensor α [dim, inputDim])
+    (outProj : Tensor α [outputDim, dim])
+    (gate : Option (Tensor α [inputDim] → Tensor α [dim])) (h0 : Tensor α [dim])
+    (xs : Array (Tensor α [inputDim])) : Tensor α [dim] × Array (Tensor α [outputDim]) :=
+  scanArray (m.projectedStep inProj outProj gate) h0 xs
+
+/-- An empty token sequence leaves the state untouched and emits nothing. -/
+@[simp] theorem projectedRun_empty (m : DiagonalSSM α dim) (inProj : Tensor α [dim, inputDim])
+    (outProj : Tensor α [outputDim, dim])
+    (gate : Option (Tensor α [inputDim] → Tensor α [dim])) (h0 : Tensor α [dim]) :
+    m.projectedRun inProj outProj gate h0 #[] = (h0, #[]) :=
+  rfl
+
+/-- A projected run emits one output per token. -/
+@[simp] theorem projectedRun_outputs_size (m : DiagonalSSM α dim)
+    (inProj : Tensor α [dim, inputDim]) (outProj : Tensor α [outputDim, dim])
+    (gate : Option (Tensor α [inputDim] → Tensor α [dim])) (h0 : Tensor α [dim])
+    (xs : Array (Tensor α [inputDim])) :
+    (m.projectedRun inProj outProj gate h0 xs).2.size = xs.size :=
+  scanArray_outputs_size _ h0 xs
+
+end Projected
+
 end DiagonalSSM
 
 /--
@@ -117,7 +186,7 @@ View a diagonal SSM over `ℝ` as a `DrivenSystem`, the bridge to the dynamics A
 `DrivenSystem` is stated over TorchLean's default `ℝ`, while the SSM record above is
 polymorphic over scalar backends.
 -/
-def DiagonalSSM.drivenSystem {dim : Nat}
+def DiagonalSSM.toDrivenSystem {dim : Nat}
     (m : DiagonalSSM ℝ dim) : DrivenSystem (.dim dim .scalar) (.dim dim .scalar) where
   step := fun h x => m.step h x
 
@@ -125,10 +194,10 @@ def DiagonalSSM.drivenSystem {dim : Nat}
 
 The wrapper exists so the dynamics theorems apply to the layer, and the proof is `rfl`: the wrapper
 carries no extra content, so a bound proved about the system holds of the layer. -/
-@[simp] theorem DiagonalSSM.drivenSystem_step {dim : Nat}
+@[simp] theorem DiagonalSSM.toDrivenSystem_step {dim : Nat}
     (m : DiagonalSSM ℝ dim)
     (h x : Tensor ℝ [dim]) :
-    (m.drivenSystem).step h x = m.step h x := by
+    (m.toDrivenSystem).step h x = m.step h x := by
   rfl
 
 end TorchLean.Dynamics

@@ -12,9 +12,9 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Equation lemmas of the data movements and indexing
 
 Each lemma here states one arm of `Op.rule?` for a data movement (`reshape`, `permute`, `broadcast`,
-`flip`, `slice`, `pad`, `indexAt`, `cat`, `indices`) or an indexing operator (`gather`, `scatter`,
-`embedding`, `fullLike`). Where an operator takes an element (`Op.Element`), its Boolean and integer
-forms have lemmas of their own (`Op.rule?_reshape_bool`, `Op.rule?_reshape_integer`).
+`flip`, `slice`, `pad`, `indexAt`, `cat`, `broadcastedIota`) or an indexing operator (`gather`,
+`scatter`, `embedding`, `fullLike`). Where an operator takes an element (`Op.Element`), its Boolean
+and integer forms have lemmas of their own (`Op.rule?_reshape_bool`, `Op.rule?_reshape_integer`).
 -/
 
 @[expose] public section
@@ -35,12 +35,15 @@ theorem rule?_gather [Op.Capabilities α] {s t : Shape} (dims : List (Fin s.rank
     (batchDims : List (Fin s.rank × Fin t.rank)) (h : Shape.GatherValid s t dims batchDims) :
     (Op.gather dims batchDims h).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.gather xs.1 dims batchDims (Tensor.map (Op.axisTuples _ dims) xs.2.1) _ h, ())
+          (Tensor.gather xs.1 dims batchDims
+              (Tensor.map (Port.IndexTuple.toAxisTuple _ dims) xs.2.1) _ h, ())
         backward := fun xs g =>
-          (Tensor.scatter .sum (Tensor.full _ 0) (dims ++ batchDims.map Prod.fst)
-            (Op.gatherSources h (Tensor.map (Op.axisTuples _ dims) xs.2.1)) g.1, (), ())
+          (Tensor.scatter (.reduce .sum) (Tensor.full _ 0) (dims ++ batchDims.map Prod.fst)
+            (Op.gatherSources h (Tensor.map (Port.IndexTuple.toAxisTuple _ dims) xs.2.1)) g.1, (),
+                ())
         jvp? := some fun xs dxs =>
-          (Tensor.gather dxs.1 dims batchDims (Tensor.map (Op.axisTuples _ dims) xs.2.1) _ h,
+          (Tensor.gather dxs.1 dims batchDims
+              (Tensor.map (Port.IndexTuple.toAxisTuple _ dims) xs.2.1) _ h,
             ()) } :=
   rfl
 
@@ -49,7 +52,8 @@ theorem rule?_gather_bool [Op.Capabilities α] {s t : Shape} (dims : List (Fin s
     (batchDims : List (Fin s.rank × Fin t.rank)) (h : Shape.GatherValid s t dims batchDims) :
     (Op.gather dims batchDims h .bool).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.gather xs.1 dims batchDims (Tensor.map (Op.axisTuples _ dims) xs.2.1) _ h, ())
+          (Tensor.gather xs.1 dims batchDims
+              (Tensor.map (Port.IndexTuple.toAxisTuple _ dims) xs.2.1) _ h, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
@@ -59,7 +63,8 @@ theorem rule?_gather_integer [Op.Capabilities α] {s t : Shape} (dims : List (Fi
     {signed : Bool} {width : Nat} :
     (Op.gather dims batchDims h (.integer signed width)).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.gather xs.1 dims batchDims (Tensor.map (Op.axisTuples _ dims) xs.2.1) _ h, ())
+          (Tensor.gather xs.1 dims batchDims
+              (Tensor.map (Port.IndexTuple.toAxisTuple _ dims) xs.2.1) _ h, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
@@ -117,7 +122,7 @@ theorem rule?_broadcast [Op.Capabilities α] {s t : Shape} (dims : Fin s.rank �
     (h : Shape.BroadcastDims s t dims) :
     (Op.broadcast dims h).rule? (α := α) = some
       { forward := fun xs => (Tensor.broadcast xs.1 _ dims h, ())
-        backward := fun _ g => (Tensor.reduceBroadcast dims h g.1, ())
+        backward := fun _ g => (Tensor.broadcastBackward dims h g.1, ())
         jvp? := some fun _ dxs => (Tensor.broadcast dxs.1 _ dims h, ()) } :=
   rfl
 
@@ -176,10 +181,10 @@ theorem rule?_flip_integer [Op.Capabilities α] {s : Shape} (dims : List (Fin s.
         backward := fun _ _ => ((), ()) } :=
   rfl
 
-/-- The rule of `Op.indices`. -/
-theorem rule?_indices [Op.Capabilities α] (s : Shape) (dim : Fin s.rank) :
-    (Op.indices s dim).rule? (α := α) = some
-      { forward := fun _ => (Tensor.indices s dim, ())
+/-- The rule of `Op.broadcastedIota`. -/
+theorem rule?_broadcastedIota [Op.Capabilities α] (s : Shape) (dim : Fin s.rank) :
+    (Op.broadcastedIota s dim).rule? (α := α) = some
+      { forward := fun _ => (Tensor.broadcastedIota s dim, ())
         backward := fun _ _ => () } :=
   rfl
 
@@ -243,33 +248,33 @@ theorem rule?_indexAt [Op.Capabilities α] {s : Shape} (dim : Fin s.rank)
       { forward := fun xs => (Tensor.reshape
             (Tensor.slice xs.1 [dim] [index.val] [index.val + 1] [1]
               (Shape.sliceValid_singleton _ dim index.val 1 index.isLt)) _
-            (by rw [Shape.slice_singleton]; exact Tensor.size_shapeAfterSumKeepDim _ dim), ())
+            (by rw [Shape.slice_singleton]; exact Shape.size_keepAxis _ dim), ())
         backward := fun _ g => (Tensor.sliceBackward [dim] [index.val] [index.val + 1] [1]
             (Tensor.reshape g.1 _ (by
               rw [Shape.slice_singleton]
-              exact (Tensor.size_shapeAfterSumKeepDim _ dim).symm)), ())
+              exact (Shape.size_keepAxis _ dim).symm)), ())
         jvp? := some fun _ dxs => (Tensor.reshape
             (Tensor.slice dxs.1 [dim] [index.val] [index.val + 1] [1]
               (Shape.sliceValid_singleton _ dim index.val 1 index.isLt)) _
-            (by rw [Shape.slice_singleton]; exact Tensor.size_shapeAfterSumKeepDim _ dim), ()) } :=
+            (by rw [Shape.slice_singleton]; exact Shape.size_keepAxis _ dim), ()) } :=
   rfl
 
 /-- The rule of `Op.cat`. -/
 theorem rule?_cat [Op.Capabilities α] {s : Shape} (dim : Fin s.rank) (sizes : List Nat) :
     (Op.cat dim sizes).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.cat dim sizes.get (Op.catElementParts dim sizes xs) _ (by simp), ())
+          (Tensor.cat dim sizes.get (List.TProd.parts _ sizes xs) _ (by simp), ())
         backward := fun _ g => Op.catGrads dim g.1 0 sizes (by simp)
         jvp? := some fun _ dxs =>
-          (Tensor.cat dim sizes.get (Op.catTangentParts dim sizes dxs) _ (by simp), ()) } :=
+          (Tensor.cat dim sizes.get (List.TProd.parts _ sizes dxs) _ (by simp), ()) } :=
   rfl
 
 /-- The rule of `Op.cat` at Booleans. -/
 theorem rule?_cat_bool [Op.Capabilities α] {s : Shape} (dim : Fin s.rank) (sizes : List Nat) :
     (Op.cat dim sizes .bool).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.cat dim sizes.get (Op.catElementParts dim sizes xs) _ (by simp), ())
-        backward := fun _ _ => Op.catUnits dim (fun _ => ()) sizes } :=
+          (Tensor.cat dim sizes.get (List.TProd.parts _ sizes xs) _ (by simp), ())
+        backward := fun _ _ => List.TProd.ofParts _ sizes fun _ => () } :=
   rfl
 
 /-- The rule of `Op.cat` at integer words. -/
@@ -277,44 +282,48 @@ theorem rule?_cat_integer [Op.Capabilities α] {s : Shape} (dim : Fin s.rank) (s
     {signed : Bool} {width : Nat} :
     (Op.cat dim sizes (.integer signed width)).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.cat dim sizes.get (Op.catElementParts dim sizes xs) _ (by simp), ())
-        backward := fun _ _ => Op.catUnits dim (fun _ => ()) sizes } :=
+          (Tensor.cat dim sizes.get (List.TProd.parts _ sizes xs) _ (by simp), ())
+        backward := fun _ _ => List.TProd.ofParts _ sizes fun _ => () } :=
   rfl
 
 /-- The rule of `Op.scatter`. -/
-theorem rule?_scatter [Op.Capabilities α] {s t : Shape} (rule : Tensor.ScatterReduce)
+theorem rule?_scatter [Op.Capabilities α] {s t : Shape} (reduce : Tensor.ScatterOp)
     (dims : List (Fin s.rank)) (h : dims.Nodup) :
-    (Op.scatter (t := t) rule dims h).rule? (α := α) = some
-      { forward := fun xs => (Op.scatterForward rule dims xs.1 xs.2.1 xs.2.2.1, ())
+    (Op.scatter (t := t) reduce dims h).rule? (α := α) = some
+      { forward := fun xs => (Op.scatterForward reduce dims xs.1 xs.2.1 xs.2.2.1, ())
         backward := fun xs g =>
-          let positions := Tensor.map (fun i => some (Op.axisTuples _ dims i)) xs.2.1
-          match rule with
-          | .sum => (g.1, (),
-              Tensor.scatterUpdatesBackward .sum dims h (Tensor.map (Op.axisTuples _ dims) xs.2.1)
-                g.1, ())
+          let positions := Tensor.map (fun i => some (Port.IndexTuple.toAxisTuple _ dims i)) xs.2.1
+          match reduce with
+          | .reduce .sum includeSelf =>
+              (if includeSelf then g.1 else Tensor.scatter .replace g.1 dims positions
+                  (Tensor.full _ 0), (),
+                Tensor.scatterBackwardUpdates (.reduce .sum) dims h positions g.1, ())
           | .replace => (Tensor.scatter .replace g.1 dims positions (Tensor.full _ 0), (),
-              Tensor.scatterUpdatesBackward .replace dims h
-                (Tensor.map (Op.axisTuples _ dims) xs.2.1) g.1, ())
-          | .prod =>
-              let gradients := Tensor.scatterProdBackward xs.1 dims h
-                (Tensor.map (Op.axisTuples _ dims) xs.2.1) xs.2.2.1 g.1
+              Tensor.scatterBackwardUpdates .replace dims h positions g.1, ())
+          | .reduce .prod includeSelf =>
+              let gradients := Tensor.scatterProdBackward
+                (if includeSelf then xs.1 else Tensor.scatter .replace xs.1 dims positions
+                  (Tensor.full _ 1)) dims h positions xs.2.2.1 g.1
+              (if includeSelf then gradients.1 else Tensor.scatter .replace gradients.1 dims
+                  positions (Tensor.full _ 0), (), gradients.2, ())
+          | .reduce .max includeSelf =>
+              let gradients := Tensor.scatterExtremumBackward includeSelf
+                (Tensor.scatter (.reduce .max includeSelf) xs.1 dims positions xs.2.2.1) xs.1 dims
+                h positions xs.2.2.1 g.1
               (gradients.1, (), gradients.2, ())
-          | .max =>
-              let gradients := Tensor.scatterExtremumBackward
-                (Tensor.scatter .max xs.1 dims positions xs.2.2.1) xs.1 dims h
-                (Tensor.map (Op.axisTuples _ dims) xs.2.1) xs.2.2.1 g.1
+          | .reduce .min includeSelf =>
+              let gradients := Tensor.scatterExtremumBackward includeSelf
+                (Tensor.scatter (.reduce .min includeSelf) xs.1 dims positions xs.2.2.1) xs.1 dims
+                h positions xs.2.2.1 g.1
               (gradients.1, (), gradients.2, ())
-          | .min =>
-              let gradients := Tensor.scatterExtremumBackward
-                (Tensor.scatter .min xs.1 dims positions xs.2.2.1) xs.1 dims h
-                (Tensor.map (Op.axisTuples _ dims) xs.2.1) xs.2.2.1 g.1
-              (gradients.1, (), gradients.2, ())
-        jvp? := match rule with
-          | .sum => some fun xs dxs =>
-              let positions := Tensor.map (fun i => some (Op.axisTuples _ dims i)) xs.2.1
-              (Tensor.scatter .sum dxs.1 dims positions dxs.2.2.1, ())
+        jvp? := match reduce with
+          | .reduce .sum includeSelf => some fun xs dxs =>
+              let positions := Tensor.map
+                  (fun i => some (Port.IndexTuple.toAxisTuple _ dims i)) xs.2.1
+              (Tensor.scatter (.reduce .sum includeSelf) dxs.1 dims positions dxs.2.2.1, ())
           | .replace => some fun xs dxs =>
-              let positions := Tensor.map (fun i => some (Op.axisTuples _ dims i)) xs.2.1
+              let positions := Tensor.map
+                  (fun i => some (Port.IndexTuple.toAxisTuple _ dims i)) xs.2.1
               (Tensor.scatter .replace dxs.1 dims positions dxs.2.2.1, ())
           | _ => none } :=
   rfl
@@ -324,23 +333,25 @@ theorem rule?_scatter_bool [Op.Capabilities α] {s t : Shape} (dims : List (Fin 
     (h : dims.Nodup) :
     (Op.scatter (t := t) .replace dims h .bool).rule? (α := α) = some
       { forward := fun xs => (Tensor.scatter .replace xs.1 dims
-          (Tensor.map (fun i => some (Op.axisTuples _ dims i)) xs.2.1) xs.2.2.1, ())
+          (Tensor.map (fun i => some (Port.IndexTuple.toAxisTuple _ dims i)) xs.2.1) xs.2.2.1, ())
         backward := fun _ _ => ((), (), (), ()) } :=
   rfl
 
-/-- A Boolean `Op.scatter` that does not replace has no rule. -/
-theorem rule?_scatter_bool_eq_none [Op.Capabilities α] {s t : Shape} (rule : Tensor.ScatterReduce)
-    (dims : List (Fin s.rank)) (h : dims.Nodup) (hrule : rule ≠ .replace) :
-    (Op.scatter (t := t) rule dims h .bool).rule? (α := α) = none := by
-  cases rule <;> first | rfl | exact absurd rfl hrule
+/-- A Boolean `Op.scatter` by a reduction has no rule. -/
+theorem rule?_scatter_bool_eq_none [Op.Capabilities α] {s t : Shape} (op : Tensor.ReduceOp)
+    (includeSelf : Bool) (dims : List (Fin s.rank)) (h : dims.Nodup) :
+    (Op.scatter (t := t) (.reduce op includeSelf) dims h .bool).rule? (α := α) = none :=
+  rfl
 
 /-- The rule of `Op.scatter` at integer words: wrapping sums and products, and the maximum and
 minimum in the type's order. -/
-theorem rule?_scatter_integer [Op.Capabilities α] {s t : Shape} (rule : Tensor.ScatterReduce)
+theorem rule?_scatter_integer [Op.Capabilities α] {s t : Shape} (reduce : Tensor.ScatterOp)
     (dims : List (Fin s.rank)) (h : dims.Nodup) {signed : Bool} {width : Nat} :
-    (Op.scatter (t := t) rule dims h (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Op.scatterForward (maxStep := ⟨Word.maximum signed⟩)
-          (minStep := ⟨Word.minimum signed⟩) rule dims xs.1 xs.2.1 xs.2.2.1, ())
+    (Op.scatter (t := t) reduce dims h (.integer signed width)).rule? (α := α) = some
+      { forward := fun xs => (Op.scatterForward
+          (maxStep := fun _ => ⟨Word.maximum signed, fun update => update⟩)
+          (minStep := fun _ => ⟨Word.minimum signed, fun update => update⟩) reduce dims xs.1 xs.2.1
+          xs.2.2.1, ())
         backward := fun _ _ => ((), (), (), ()) } :=
   rfl
 

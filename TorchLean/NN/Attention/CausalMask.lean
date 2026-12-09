@@ -6,16 +6,15 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Context.Real
-public import TorchLean.Tensor.Layers.Attention
+public import TorchLean.NN.Softmax
 
 /-!
 # Causal attention mask laws
 
-Under `causalMask n` query `i` may attend to key `j` when `j ≤ i`, and under `futureMask n` when
-`i < j`. The theorems here prove these readings, the blocking laws that follow from them and their
-consequence for attention: `Softmax.hardMasked` gives a blocked entry a zero softmax
-numerator and so zero weight.
+Under `causalMask nQ nK diagonal` query `i` may attend to key `j` when `j ≤ i + diagonal`, and the
+future mask, its complement, holds when `i + diagonal < j`. The theorems here prove these readings,
+the blocking laws that follow from them and their consequence for attention: `Softmax.innermost`
+with the mask gives a blocked entry a zero softmax numerator and so zero weight.
 
 Real numbers have no negative infinity, and the zero numerator is what a `-∞` logit would
 contribute through `exp`. The laws are about the specification and do not cover native attention
@@ -36,93 +35,71 @@ open TorchLean.Tensor
 /-!
 ## Pointwise access
 
-The causal mask is lower triangular and the future mask strictly upper triangular, each a Boolean
-tensor built entry by entry, so the access lemmas are definitional. As `[simp]` lemmas they let
-larger attention proofs read a mask entry without unfolding the tensor constructors.
+The causal mask is lower triangular, a Boolean tensor built entry by entry, so its access lemma
+is definitional. As a `[simp]` lemma it lets larger attention proofs read a mask entry without
+unfolding the tensor constructors. The future mask, strictly upper triangular, is the negation of
+each entry.
 -/
 
-/-- Reading `causalMask n` at row `i`, column `j` returns exactly `j ≤ i`. -/
-@[simp] theorem Attention.get2_causalMask {n : Nat} (i j : Fin n) :
-    Tensor.get2 (causalMask n) i j = decide (j.val ≤ i.val) := by
+/-- Reading `causalMask nQ nK diagonal` at row `i`, column `j` returns exactly
+`j ≤ i + diagonal`. -/
+@[simp] theorem Attention.get2_causalMask {nQ nK diagonal : Nat} (i : Fin nQ) (j : Fin nK) :
+    Tensor.get2 (causalMask nQ nK diagonal) i j = decide (j.val ≤ i.val + diagonal) := by
   simp [causalMask, Tensor.get2]
 
-/-- Reading `futureMask n` at row `i`, column `j` returns exactly `i < j`. -/
-@[simp] theorem Attention.get2_futureMask {n : Nat} (i j : Fin n) :
-    Tensor.get2 (futureMask n) i j = decide (i.val < j.val) := by
-  simp [futureMask, Tensor.get2]
+/-- The future mask, the complement of the causal mask, holds at row `i`, column `j` exactly when
+`i + diagonal < j`. -/
+theorem Attention.not_get2_causalMask {nQ nK diagonal : Nat} (i : Fin nQ) (j : Fin nK) :
+    (!Tensor.get2 (causalMask nQ nK diagonal) i j) = decide (i.val + diagonal < j.val) := by
+  rw [get2_causalMask, ← decide_not]
+  exact decide_eq_decide.mpr Nat.not_le
 
 /-!
 ## Causal blocking and past visibility
 
-The causal mask blocks every strict future column and allows every past or present one, and the
-future mask does the reverse.
+The causal mask blocks every key past the diagonal and allows every other one.
 -/
 
-/-- A causal mask rejects every strict future key position. -/
-theorem Attention.get2_causalMask_eq_false_of_lt {n : Nat} (i j : Fin n) (hij : i.val < j.val) :
-    Tensor.get2 (causalMask n) i j = false := by
+/-- A causal mask rejects every key position past the diagonal. -/
+theorem Attention.get2_causalMask_eq_false_of_lt {nQ nK diagonal : Nat} (i : Fin nQ)
+    (j : Fin nK) (hij : i.val + diagonal < j.val) :
+    Tensor.get2 (causalMask nQ nK diagonal) i j = false := by
   simp [Nat.not_le_of_gt hij]
 
-/-- A causal mask admits every past or current key position. -/
-theorem Attention.get2_causalMask_eq_true_of_le {n : Nat} (i j : Fin n) (hji : j.val ≤ i.val) :
-    Tensor.get2 (causalMask n) i j = true := by
+/-- A causal mask admits every key position up to the diagonal. -/
+theorem Attention.get2_causalMask_eq_true_of_le {nQ nK diagonal : Nat} (i : Fin nQ)
+    (j : Fin nK) (hji : j.val ≤ i.val + diagonal) :
+    Tensor.get2 (causalMask nQ nK diagonal) i j = true := by
   simp [hji]
-
-/-- A future mask marks every strict future key position `true`. -/
-theorem Attention.get2_futureMask_eq_true_of_lt {n : Nat} (i j : Fin n) (hij : i.val < j.val) :
-    Tensor.get2 (futureMask n) i j = true := by
-  simp [hij]
-
-/-- A future mask rejects every past or current key position. -/
-theorem Attention.get2_futureMask_eq_false_of_le {n : Nat} (i j : Fin n) (hji : j.val ≤ i.val) :
-    Tensor.get2 (futureMask n) i j = false := by
-  simp [Nat.not_lt_of_ge hji]
 
 /-!
 ## Exact hard-mask attention weights
 
-Hard masking gives a blocked entry a zero softmax numerator by definition, so over `ℝ` its weight
+The masked softmax gives a blocked entry a zero numerator by definition, so over `ℝ` its weight
 is zero. A causal non-interference argument for a model takes these zero weights as its
 attention-level step.
 -/
 
-/-- Any blocked coordinate of a hard-masked softmax vector has exactly zero weight. -/
-theorem Softmax.hardMaskedVec_blocked_eq_zero
-    {n : Nat}
-    (scores : Tensor ℝ [n])
-    (mask : Tensor Bool [n])
-    (j : Fin n)
-    (hblocked : Tensor.getScalar mask j = false) :
-    Tensor.getScalar (hardMaskedVec scores mask) j = 0 := by
-  have hblocked' : mask (j, PUnit.unit) = false := by
-    simpa [Tensor.getScalar_eq_apply] using hblocked
-  unfold hardMaskedVec
-  split
-  · simp
-  · change Tensor.getScalar (_ / _) j = 0
-    simp [Tensor.getScalar_eq_apply, div_def, hblocked']
+/-- Any blocked coordinate of a masked softmax vector has exactly zero weight. -/
+theorem Softmax.vec_blocked_eq_zero {n : Nat} (scores : Tensor ℝ [n]) (mask : Tensor Bool [n])
+    (j : Fin n) (hblocked : Tensor.getScalar mask j = false) :
+    Tensor.getScalar (vec scores (some mask)) j = 0 := by
+  rw [getScalar_vec]
+  simp [hblocked]
 
-/-- Any blocked coordinate of a row-wise hard-masked softmax matrix has exactly zero weight. -/
-theorem Softmax.hardMasked_blocked_eq_zero
-    {nQ nK : Nat}
-    (scores : Tensor ℝ [nQ, nK])
-    (mask : Tensor Bool [nQ, nK])
-    (i : Fin nQ) (j : Fin nK)
+/-- Any blocked coordinate of a row-wise masked softmax matrix has exactly zero weight. -/
+theorem Softmax.innermost_blocked_eq_zero {nQ nK : Nat} (scores : Tensor ℝ [nQ, nK])
+    (mask : Tensor Bool [nQ, nK]) (i : Fin nQ) (j : Fin nK)
     (hblocked : Tensor.get2 mask i j = false) :
-    Tensor.get2 (hardMasked scores mask) i j = 0 := by
-  rw [Tensor.get2_eq_getScalar_unstack]
-  simp only [hardMasked, Tensor.unstack_dim]
-  apply hardMaskedVec_blocked_eq_zero
-  exact hblocked
+    Tensor.get2 (innermost scores (some mask)) i j = 0 := by
+  rw [Tensor.get2_eq_getScalar_unstack, unstack_innermost_matrix]
+  exact vec_blocked_eq_zero _ _ j (by rwa [← Tensor.get2_eq_getScalar_unstack])
 
-/-- Under the causal mask, hard-masked softmax over `ℝ` gives query `i` zero weight on every key
-`j` with `i < j`. -/
-theorem Softmax.hardMasked_causalMask_eq_zero
-    {n : Nat}
-    (scores : Tensor ℝ [n, n])
-    (i j : Fin n) (hij : i.val < j.val) :
-    Tensor.get2 (hardMasked scores (Attention.causalMask n)) i j = 0 := by
-  exact hardMasked_blocked_eq_zero
-    scores (Attention.causalMask n) i j (Attention.get2_causalMask_eq_false_of_lt i j hij)
+/-- Under the causal mask, row-wise softmax over `ℝ` gives query `i` zero weight on every key
+`j` with `i + diagonal < j`. -/
+theorem Softmax.innermost_causalMask_eq_zero {nQ nK diagonal : Nat} (scores : Tensor ℝ [nQ, nK])
+    (i : Fin nQ) (j : Fin nK) (hij : i.val + diagonal < j.val) :
+    Tensor.get2 (innermost scores (some (Attention.causalMask nQ nK diagonal))) i j = 0 :=
+  innermost_blocked_eq_zero scores _ i j (Attention.get2_causalMask_eq_false_of_lt i j hij)
 
 end TorchLean

@@ -38,9 +38,9 @@ Run:
 @[expose] public section
 
 
-namespace TorchLean.Examples.MLPTrainVerifyWorkflow
+namespace TorchLeanExamples.Verification.MLPTrainVerifyWorkflow
+open TorchLean
 
-open Trainer.Objective
 
 /-- Eight two-dimensional training inputs, separated by the sign of the first coordinate. -/
 def inputs : Tensor Float [8, 2] :=
@@ -81,7 +81,7 @@ def run {α : Type} [Storage α] [Context α] [ToString α]
   let trainer := Trainer.create model <|
     { options with
         optimizer := optim.sgd { lr := 0.1 }
-        objective := oneHotCrossEntropy 0
+        objective := .crossEntropy 0
         seed := 0 }
   IO.println "== Train and verify classifier (2 → 8 → 2) =="
   IO.println
@@ -91,9 +91,10 @@ def run {α : Type} [Storage α] [Context α] [ToString α]
   let center : Tensor Float [2] := [1.5, 0.0]
   let prediction ← trained.predict center
   IO.println s!"prediction at center={Tensor.pretty prediction}"
-  IO.println "Checking class 0 throughout ||x - center||_∞ ≤ 0.10"
+  let radius := 0.10
+  IO.println s!"Checking class 0 throughout ||x - center||_∞ ≤ {radius}"
   let report ← trained.verify center
-    (radius := 0.10)
+    (radius := radius)
     (property := .topLabel 0)
   report.printSummary
 
@@ -103,10 +104,10 @@ runtime flags and rejects `--device cuda`, because the verifier lowers parameter
 tensors.
 -/
 def main (args : List String) : IO Unit := do
-  Module.withSelectedRuntime args
+  CLI.withSelectedRuntime args
     (fun {α} _ _ _ _ _cast options rest => do
       CLI.requireNoArgs "torchlean-mlp-workflow" rest
-      if options.usesCUDA then
+      if options.isCUDA then
         throw <| IO.userError
           ("torchlean-mlp-workflow: CUDA eager training is not used here; this workflow keeps " ++
             "trained parameters as Lean tensors so the verifier can lower and check them. " ++
@@ -114,4 +115,4 @@ def main (args : List String) : IO Unit := do
             "workflow without --device cuda.")
       run (α := α) options)
 
-end TorchLean.Examples.MLPTrainVerifyWorkflow
+end TorchLeanExamples.Verification.MLPTrainVerifyWorkflow

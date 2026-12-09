@@ -36,12 +36,6 @@ namespace TorchLean.UniversalApproximation
 open MLP
 open Activation (relu)
 
-/-- Evaluate a single-hidden-layer ReLU MLP on a tensor input and return the scalar output. -/
-def mlpEval {α : Type} [Storage α] [Context α] {n hidDim : Nat}
-    (l1 : Linear α n hidDim) (l2 : Linear α hidDim 1)
-    (x : Tensor α [n]) : α :=
-  extractScalarOutput (MLP.forward l1 l2 x)
-
 /--
 The identity $\operatorname{ReLU}(u)-\operatorname{ReLU}(-u)=u$, used to represent affine maps
 exactly with ReLU.
@@ -55,7 +49,7 @@ First layer of the affine representation: for $u(x)=w\mathbin{\cdot}x+b$ it outp
 $[u(x),-u(x)]$.
 -/
 noncomputable def affineIdLayer1 {n : Nat} (w : Fin n → ℝ) (b : ℝ) : Linear ℝ n 2 :=
-  { weights := Tensor.matrix (m := 2) (n := n) (fun i j => if i.1 = 0 then w j else -w j)
+  { weight := Tensor.ofCoordFn fun (i, j, _) => if i.1 = 0 then w j else -w j
     bias := Tensor.ofFn (n := 2) (fun i => if i.1 = 0 then b else -b) }
 
 /--
@@ -64,8 +58,7 @@ $[\operatorname{ReLU}(u),\operatorname{ReLU}(-u)]$ it returns
 $\operatorname{ReLU}(u)-\operatorname{ReLU}(-u)=u$.
 -/
 noncomputable def affineIdLayer2 : Linear ℝ 2 1 :=
-  { weights := Tensor.matrix (m := 1) (n := 2)
-      (fun _ j => if j.1 = 0 then (1 : ℝ) else (-1 : ℝ))
+  { weight := Tensor.ofCoordFn fun (_, j, _) => if j.1 = 0 then (1 : ℝ) else (-1 : ℝ)
     bias := Tensor.ofFn (n := 1) (fun _ => (0 : ℝ)) }
 
 /--
@@ -85,21 +78,21 @@ theorem mlpEval_affineIdLayer {n : Nat} (w : Fin n → ℝ) (b : ℝ) (x : Tenso
   -- Compute the first linear layer output: `[u, -u]` where `u = w ⬝ᵥ x.getScalar + b`.
   have hz1 :
       Linear.forward (α := ℝ) (affineIdLayer1 (n := n) w b) x =
-        Tensor.dim (fun i : Fin 2 =>
+        Tensor.stackLeading (fun i : Fin 2 =>
           Tensor.scalar
             (if i.1 = 0 then (w ⬝ᵥ x.getScalar + b) else -(w ⬝ᵥ x.getScalar + b))) := by
     unfold Linear.forward affineIdLayer1
     apply Tensor.ext_vector
     intro i
     rw [congrFun (Tensor.getScalar_add _ _) i]
-    rw [Tensor.getScalar_contract_matVec_eq_sum]
+    rw [Tensor.getScalar_contract_matvec_eq_sum]
     fin_cases i <;>
-      simp [Tensor.matrix, Tensor.get2, Tensor.ofFn, dotProduct, add_comm]
+      simp [Tensor.ofFn, dotProduct, add_comm]
   -- After ReLU the hidden layer holds `relu u` and `relu (-u)`.
   have ha1 :
       Tensor.relu (α := ℝ) (s := .dim 2 .scalar)
           (Linear.forward (α := ℝ) (affineIdLayer1 (n := n) w b) x) =
-        Tensor.dim (fun i : Fin 2 =>
+        Tensor.stackLeading (fun i : Fin 2 =>
           Tensor.scalar (if i.1 = 0 then relu (w ⬝ᵥ x.getScalar + b)
             else relu (-b + -(w ⬝ᵥ x.getScalar)))) := by
     rw [hz1]
@@ -112,16 +105,16 @@ theorem mlpEval_affineIdLayer {n : Nat} (w : Fin n → ℝ) (b : ℝ) (x : Tenso
       Linear.forward (α := ℝ) affineIdLayer2
           (Tensor.relu (α := ℝ) (s := .dim 2 .scalar)
             (Linear.forward (α := ℝ) (affineIdLayer1 (n := n) w b) x)) =
-        Tensor.dim (fun _ : Fin 1 => Tensor.scalar (w ⬝ᵥ x.getScalar + b)) := by
+        Tensor.stackLeading (fun _ : Fin 1 => Tensor.scalar (w ⬝ᵥ x.getScalar + b)) := by
     rw [ha1]
     dsimp only [Linear.forward, affineIdLayer2]
     apply Tensor.ext_vector
     intro i
     rw [congrFun (Tensor.getScalar_add _ _) i]
-    rw [Tensor.getScalar_contract_matVec_eq_sum]
+    rw [Tensor.getScalar_contract_matvec_eq_sum]
     fin_cases i
     have h := relu_sub_relu_neg (u := w ⬝ᵥ x.getScalar + b)
-    simpa [Tensor.matrix, Tensor.get2, Tensor.ofFn, sub_eq_add_neg, neg_add, add_assoc,
+    simpa [Tensor.ofFn, sub_eq_add_neg, neg_add, add_assoc,
       add_comm, add_left_comm, mul_assoc] using h
   -- Finish: `extractScalarOutput` picks the unique element of `Fin 1`.
   simp [extractScalarOutput, hy]
@@ -151,10 +144,9 @@ $u=w\mathbin{\cdot}x+c$.
 -/
 noncomputable def liftScalarLayer1
     {n hidDim : Nat} (l1 : Linear ℝ 1 hidDim) (w : Fin n → ℝ) (c : ℝ) : Linear ℝ n hidDim :=
-  { weights := Tensor.matrix (m := hidDim) (n := n)
-      (fun i j => Tensor.get2 l1.weights i 0 * w j)
+  { weight := Tensor.ofCoordFn fun (i, j, _) => Tensor.get2 l1.weight i 0 * w j
     bias := Tensor.ofFn (n := hidDim)
-      (fun i => Tensor.get2 l1.weights i 0 * c + Tensor.getScalar l1.bias i) }
+      (fun i => Tensor.get2 l1.weight i 0 * c + Tensor.getScalar l1.bias i) }
 
 /--
 Lifting lemma: the lifted tensor-input MLP agrees with the scalar-input MLP evaluated at
@@ -164,10 +156,10 @@ theorem mlpEval_liftScalarLayer
     {n hidDim : Nat} (l1 : Linear ℝ 1 hidDim) (l2 : Linear ℝ hidDim 1)
     (w : Fin n → ℝ) (c : ℝ) (x : Tensor ℝ [n]) :
     mlpEval (n := n) (hidDim := hidDim) (liftScalarLayer1 (n := n) l1 w c) l2 x =
-      mlpEvalScalar hidDim l1 l2 (w ⬝ᵥ x.getScalar + c) := by
+      mlpEval l1 l2 (Tensor.singleton (w ⬝ᵥ x.getScalar + c)) := by
   classical
   -- Expand both sides to `forward`, then use the `linear ∘ relu ∘ linear` form.
-  unfold mlpEval mlpEvalScalar
+  unfold mlpEval
   rw [forward_def (n := n) (hidDim := hidDim)
         (l1 := liftScalarLayer1 (n := n) l1 w c) (l2 := l2) (x := x)]
   rw [MLP.forward_def (hidDim := hidDim)
@@ -180,9 +172,10 @@ theorem mlpEval_liftScalarLayer
     apply Tensor.ext_vector
     intro i
     repeat' rw [congrFun (Tensor.getScalar_add _ _) i]
-    repeat' rw [Tensor.getScalar_contract_matVec_eq_sum]
-    simp [Tensor.matrix, Tensor.get2, Tensor.singleton, Tensor.ofFn, dotProduct,
-      Finset.mul_sum, mul_add, mul_assoc, mul_left_comm, mul_comm, add_assoc, add_comm]
+    repeat' rw [Tensor.getScalar_contract_matvec_eq_sum]
+    simp [Tensor.singleton, Tensor.ofFn, dotProduct,
+      Finset.mul_sum, mul_add, mul_assoc, mul_left_comm, mul_comm, add_assoc, add_comm,
+      add_left_comm]
   -- Once the first layers agree (`hz1`), the rest of the network matches by unfolding.
   simp [hz1, extractScalarOutput, Tensor.relu]
 

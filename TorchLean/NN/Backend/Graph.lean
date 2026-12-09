@@ -36,7 +36,7 @@ def Node.plan? (policy : KernelPolicy) (impls : Array Implementation) (id : Nat)
   | .op ⟨_, _, o⟩ _ =>
       if o matches .detach then pure none else do
         let k ← planOp policy impls o
-        pure (some { nodeId := id, op := k.op, capsule := k.capsule })
+        pure (some { toPlannedKernel := k, nodeId := id })
 
 /-- The kernel plan of `g`: once `Graph.check` passes, every node is planned in order against the
 implementations `availability` admits. `IR.Graph.plan_sound` states what each planned kernel

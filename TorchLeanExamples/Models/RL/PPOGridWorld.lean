@@ -7,12 +7,10 @@ Authors: TorchLean Team
 module
 
 public import Mathlib.Data.Nat.Dist
-public import TorchLean.NN.Models.PPO
 public import TorchLean.NN.RL.CLI
-public import TorchLean.NN.RL.PPO.ActorCritic
+public import TorchLean.NN.RL.PPO.Build
 public import TorchLeanExamples.Models.Training
 public import TorchLeanExamples.Models.RL.GridWorld.Artifacts
-public import TorchLeanExamples.Models.RL.PPOAgent
 public import TorchLeanExamples.Models.RL.GridWorld.Properties
 public import TorchLean.NN.Data.Source
 
@@ -31,14 +29,13 @@ Lean-native environment or from an external sampler.
 
 ## Formal hooks
 
-1. `realGridWorld` has an induced finite stochastic MDP (`TorchLean.RL.StochasticMDP`) and a
-   proof that it is well-formed (row-stochastic transition rows, $0\le\gamma<1$). That model keeps
-   the sparse rewards of the specification, while the training environment below uses shaped
-   rewards.
-2. The boundary checker can be turned into a Prop-level hypothesis via
-   `TorchLean.RL.Boundary.checkTransitionFin_sound`
-   (see `TorchLean/NN/RL/Boundary/Soundness.lean`), or `TorchLean.RL.Boundary.stepChecked` can take
-   `TorchLean.RL.Boundary.checkTransitionFinWithProof` as its checker for external environments.
+1. `gridWorld ℝ` has an induced discounted MDP (`TorchLean.RL.MDP`) and a proof that it is
+   valid (`realGridWorld_valid`: $0\le\gamma<1$, measurable reward and successor), so the Bellman
+   theorems of `TorchLean.NN.RL.MDP.Bellman` apply to it. That model keeps the sparse rewards of the
+   specification, while the training environment below runs the same grid under shaped rewards.
+2. Every transition of the checked session is a `TorchLean.RL.Boundary.CheckedTransition` of
+   `contract`, whose `holds` is the Prop-level contract (`TorchLean.RL.Boundary.ContractHolds`) for
+   it; transitions of external environments carry the same proof.
 
 ## CLI flags
 
@@ -65,7 +62,7 @@ Artifacts:
 - The runtime cost is set by `--updates`, `--eval-every`, `--eval-episodes` and `--eval-max-steps`.
 - `TorchLeanExamples/Models/RL/PPOGridWorld/View.lean` displays the snapshots in the editor.
 
-## What this example does (and does not) guarantee
+## Guarantees and limitations
 
 - The environment dynamics are Lean code, so properties such as determinism, the Markov property
   in the grid state and bounded rewards can be proved in Lean.
@@ -91,7 +88,8 @@ References (primary):
 
 open TorchLean.RL TorchLean.Tensor
 
-namespace TorchLean.Examples.PPOGridWorld
+namespace TorchLeanExamples.Models.RL.PPOGridWorld
+open TorchLean
 
 /-- Name of this executable target (used in CLI error messages and banners). -/
 def exeName : String := "ppo_gridworld"
@@ -137,7 +135,7 @@ performs all of them.
 def maxUpdates : Nat := 2000
 
 /-- Default number of PPO updates between greedy-policy evaluations (`--eval-every`). -/
-def defaultEvaluationInterval : Nat := 50
+def defaultEvaluationEvery : Nat := 50
 
 /-- Default number of evaluation episodes per checkpoint (`--eval-episodes`). -/
 def defaultEvaluationEpisodes : Nat := 20
@@ -146,17 +144,18 @@ def defaultEvaluationEpisodes : Nat := 20
 instance : NeZero actionCount := ⟨by decide⟩
 
 /-- Shape of one GridWorld observation, a one-hot vector of length `stateCount`. -/
-def observation : Shape := [stateCount]
+def observationShape : Shape := [stateCount]
 
 /-!
 ## Formal GridWorld model (spec/proof layer)
 
-We define a real-valued GridWorld model and record the proof that its stochastic-MDP view is valid.
+We define the GridWorld over any scalar and record the proof that the MDP view of its real
+instance is valid.
 
-The specification pays reward `-1` for each step that does not reach the goal and `0` on arrival,
-while the executable's `stepState` below uses progress rewards and a goal reward of `1`. The
-theorem concerns `realGridWorld` alone and establishes no equivalence with the shaped-reward
-training environment.
+The sparse rewards of the specification pay `-1` for each step that does not reach the goal and
+`0` on arrival, while the executable trains on `shapedRewards` below, progress rewards and a goal
+reward of `1`. The theorem concerns the sparse rewards alone and establishes no equivalence with
+the shaped-reward training environment.
 -/
 
 /-- Start position (top-left cell). -/
@@ -167,49 +166,32 @@ def startPos : GridWorld.State width height :=
 def goalPos : GridWorld.State width height :=
   (⟨height - 1, by decide⟩, ⟨width - 1, by decide⟩)
 
-noncomputable section
-
-/-- A discount factor in `[0,1)` at the proof layer (`ℝ`) for the MDP instance. -/
-def realDiscountFactor : ℝ := (99 : ℝ) / 100
-
-/-- Proof-layer GridWorld instance over `ℝ` rewards/discounts. -/
-def realGridWorld : GridWorld width height :=
+/-- The GridWorld from `startPos` to `goalPos` with discount `99/100` in the scalar `α`: `ℝ` for
+the proof layer, `Float` for the training environment. -/
+def gridWorld (α : Type) [RatCast α] : GridWorld α width height :=
   { start := startPos
     goal := goalPos
-    discount := realDiscountFactor }
+    discount := ((99 / 100 : ℚ) : α) }
 
-/-- The induced finite stochastic MDP for `realGridWorld` is well-formed
-($0\le\gamma<1$, with row-stochastic transitions). -/
+/-- The induced discounted MDP of `gridWorld ℝ` under the sparse rewards is valid
+($0\le\gamma<1$). -/
 theorem realGridWorld_valid :
-    RL.StochasticMDP.Valid
-      (GridWorld.toStochasticMDP
-        (width := width) (height := height) realGridWorld) := by
-  have hγ₀ : 0 ≤ realGridWorld.discount := by
-    norm_num [realGridWorld, realDiscountFactor]
-  have hγ₁ : realGridWorld.discount < 1 := by
-    norm_num [realGridWorld, realDiscountFactor]
-  exact GridWorld.toStochasticMDP_valid
-    (width := width) (height := height) (gw := realGridWorld) hγ₀ hγ₁
-
-end
+    RL.MDP.Valid (GridWorld.toMDP (width := width) (height := height) (gridWorld ℝ)) :=
+  GridWorld.toMDP_valid (gridWorld ℝ) (by norm_num [gridWorld]) (by norm_num [gridWorld])
 
 /-!
 ## Lean-native runtime environment
 
-We implement a Gym-style environment (`RL.Env`) whose observations are **one-hot** vectors
-over the flattened finite state space `Fin stateCount`.
+The Gym-style environment (`RL.Env`) is the MDP view of `gridWorld Float` under `shapedRewards`,
+on the flattened finite state space `Fin stateCount`, with **one-hot** observations.
 
 As in the Gymnasium-backed example, the policy maps one observation vector, here of length
 `stateCount`, to logits over a finite action set.
 -/
 
-/-- Start state encoded as `Fin stateCount`. -/
-def startState : Fin stateCount :=
-  GridWorld.encode (width := width) (height := height) startPos
-
 /-- Encode a discrete state as a one-hot observation. -/
-def observationOfState (s : Fin stateCount) : Tensor Float observation :=
-  Tensor.oneHot (α := Float) stateCount s
+def observationOfState (s : Fin stateCount) : Tensor Float observationShape :=
+  Tensor.oneHot (α := Float) stateCount (.scalar s)
 
 /-- Manhattan distance to the goal. -/
 def goalDistance (pos : GridWorld.State width height) : Float :=
@@ -218,45 +200,21 @@ def goalDistance (pos : GridWorld.State width height) : Float :=
   Float.ofNat (Nat.dist x.val goalX.val) + Float.ofNat (Nat.dist y.val goalY.val)
 
 /--
-Deterministic GridWorld transition function with dense progress rewards.
-
-A move onto the goal earns `1`, and any other move earns the decrease in Manhattan distance to the
-goal minus `0.05`. The goal is absorbing with reward `0`. These shaped rewards differ from those of
-`realGridWorld`, and the file proves no policy equivalence between the two environments.
+Dense progress rewards: a move onto the goal earns `1`, and any other move earns the decrease in
+Manhattan distance to the goal minus `0.05`. The goal stays absorbing with reward `0`. These shaped
+rewards differ from the sparse rewards of `realGridWorld_valid`, and the file proves no policy
+equivalence between the two environments.
 -/
-def stepState (state : Fin stateCount) (action : Fin actionCount) :
-    RL.StepResult (Fin stateCount) Float :=
-  let pos :=
-    GridWorld.decode (width := width) (height := height) state
-  if _hGoal : pos = goalPos then
-    { state := state
-      reward := 0
-      terminated := true
-      truncated := false }
-  else
-    let nextPos :=
-      GridWorld.nextState (width := width) (height := height) pos action
-    let nextState :=
-      GridWorld.encode (width := width) (height := height) nextPos
-    if _hNextGoal : nextPos = goalPos then
-      { state := nextState
-        reward := 1
-        terminated := true
-        truncated := false }
-    else
-      let progress := goalDistance pos - goalDistance nextPos
-      { state := nextState
-        reward := progress - 0.05
-        terminated := false
-        truncated := false }
+def shapedRewards : GridWorld.Rewards Float width height :=
+  { toGoal := 1
+    move := fun pos next => goalDistance pos - goalDistance next - 0.05 }
 
-/-- Lean-native environment packaged as a `RL.Env` for reuse with the generic RL runtime. -/
+/-- Lean-native environment packaged as a `RL.Env` for reuse with the generic RL runtime: the MDP
+view of `gridWorld Float` under `shapedRewards`, observed through `observationOfState`. -/
 def env :
     RL.Env
-      (Fin stateCount) (Fin actionCount) (Tensor Float observation) Float :=
-  { initialState := startState
-    observe := observationOfState
-    step := stepState }
+      (Fin stateCount) (Fin actionCount) (Tensor Float observationShape) Float :=
+  { ((gridWorld Float).toMDP shapedRewards).toEnv with observe := observationOfState }
 
 /-!
 ## Trust boundary contract
@@ -269,10 +227,10 @@ $[-1.05,1]$, a range that covers every shaped reward, and it allows both done fl
 
 /-- The check on every transition: finite observations in `[0, 1]` and finite rewards in
 `[-1.05, 1]`, with both done flags allowed at once. -/
-def contract : Boundary.Contract observation actionCount :=
-  { checkObsFinite := true
+def contract : Boundary.Contract observationShape actionCount :=
+  { checkObservationFinite := true
     checkRewardFinite := true
-    obsRange? := some (0, 1)
+    observationRange? := some (0, 1)
     rewardRange? := some (-1.05, 1)
     requireExclusiveDoneFlags := false }
 
@@ -287,29 +245,43 @@ abbrev modelConfig : nn.PPO.Config :=
     hiddenWidth := hiddenWidth
     actionCount := actionCount }
 
+/-- The PPO runtime of `modelConfig`'s actor and critic on rollouts of `horizon` steps. -/
+abbrev Agent : Type :=
+  PPO.ActorCritic Float (modelConfig.actorStateShapes ++ modelConfig.criticStateShapes)
+    (PPO.stateBatchShape horizon observationShape) horizon actionCount
+
+/-- Action logits and values of one observation under a state of an `Agent`. -/
+abbrev Views : Type :=
+  PPO.ActorCritic.Views Float (modelConfig.actorStateShapes ++ modelConfig.criticStateShapes)
+    observationShape actionCount
+
+/-- Lower the single-observation actor and critic of `modelConfig`. -/
+def lowerViews : IO Views :=
+  PPO.ActorCritic.views (nn.PPO.actor modelConfig ·) (nn.PPO.critic modelConfig ·)
+
 /-!
 ## Rollout collection (Lean-native environment)
 -/
 
 /-- Collect a fixed-horizon PPO rollout from the Lean-native environment using a checked session.
 
-The session wraps `env` and `contract` as a `Session.Checked`, and `PPO.collect`
+The session wraps `env` and `contract` as a `RL.CheckedSession`, and `PPO.collect`
 drives it with the actor and critic prediction functions at observation shape. With `resetOnDone`
 set, an episode that ends restarts from the start state. The result pairs the rollout with the
 advanced random counter.
 -/
 def collectRollout
-    (predictLogits : Tensor Float observation → Tensor Float [actionCount])
-    (predictValue : Tensor Float observation → Float)
+    (predictLogits : Tensor Float observationShape → Tensor Float [actionCount])
+    (predictValue : Tensor Float observationShape → Float)
     (rngSeed rngCounter : Nat)
     (resetOnDone : Bool := true) :
-    IO (PPO.Rollout Float observation actionCount horizon × Nat) := do
-  let sess : Session.Checked observation actionCount :=
-    Session.Checked.ofEnv
-      (State := Fin stateCount) (obsShape := observation) (nActions := actionCount)
+    IO (PPO.Rollout Float observationShape actionCount horizon × Nat) := do
+  let sess : CheckedSession observationShape actionCount :=
+    CheckedSession.ofEnv
+      (State := Fin stateCount) (observationShape := observationShape) (nActions := actionCount)
       env contract (resetOnDone := resetOnDone)
   PPO.collect
-    (α := Float) (obsShape := observation) (nActions := actionCount)
+    (α := Float) (observationShape := observationShape) (nActions := actionCount)
     (horizon := horizon)
     sess (castObservation := id) (castReward := id)
       (predictLogits := predictLogits) (predictValue := predictValue)
@@ -318,6 +290,69 @@ def collectRollout
 /-!
 ## Main Training Loop
 -/
+
+/-- A checked session on `env` that does not reset when the episode ends. The seed is unused
+because the dynamics are deterministic. -/
+def evaluationSession (_seed : Nat) : CheckedSession observationShape actionCount :=
+  CheckedSession.ofEnv
+    (State := Fin stateCount) (observationShape := observationShape) (nActions := actionCount)
+    env contract (resetOnDone := false)
+
+/-- The mean return over `episodes` episodes of the greedy policy of `agent`'s current state. -/
+def greedyReturn (agent : Agent) (views : Views) (seed episodes : Nat) (maxSteps : Nat) :
+    IO Float := do
+  let state ← agent.state
+  Eval.meanReward (observationShape := observationShape) (nActions := actionCount)
+    evaluationSession (views.policy state) (baseSeed := seed) (episodes := episodes)
+    (maxSteps := maxSteps)
+
+/-- The options of the actor-critic runtime: the defaults are PPO's here, and `A2CGridWorld`
+sets the A2C ones. -/
+structure Variant where
+  /-- The loss weights and the clip (`none` for the unclipped surrogate). -/
+  lossConfig : PPO.Autograd.LossConfig := {}
+  /-- The optimizer. -/
+  optimizer : optim.Config := optim.adam { lr := lr }
+  /-- The passes over each rollout. -/
+  epochs : Nat := updateEpochs
+  /-- The GAE `λ`. -/
+  lam : Float := gaeLambda
+  /-- Whether the advantages of a batch are normalized. -/
+  normalizeAdvantages : Bool := true
+  /-- The color of the return series in the training log. -/
+  color : String := "#4e79a7"
+
+/-- Build the runtime of `variant`'s loss from the global seed stream on `runtime`. -/
+def Variant.agent (variant : Variant) (runtime : Session.Config) : IO Agent :=
+  PPO.ActorCritic.build (nn.PPO.actor modelConfig ·) (nn.PPO.critic modelConfig ·) horizon runtime
+    variant.lossConfig
+
+/-- Run `updates` updates of `variant` on `agent` with `variant.optimizer`, bound to `agent` here,
+evaluating the greedy policy over `episodes` episodes of at most `maxSteps` steps before training
+and every `evaluationEvery` updates. The curve starts with the point of update `0`. With `verbose`
+each evaluation is printed. -/
+def train (agent : Agent) (variant : Variant)
+    (seed updates evaluationEvery : Nat) (episodes : Nat := 1) (maxSteps : Nat := 64)
+    (verbose : Bool := true) : IO Trainer.MetricHistory := do
+  let views ← lowerViews
+  let updateBatch ← agent.bind variant.optimizer
+  let initial ← greedyReturn agent views seed episodes maxSteps
+  if verbose then
+    IO.println s!"  eval(step=0) avg_return={initial}"
+  PPO.train discountFactor variant.lam
+    { updates, epochs := variant.epochs, evaluationEvery, seed,
+      normalizeAdvantages := variant.normalizeAdvantages }
+    (fun _update rngSeed rngCounter => do
+      let state ← agent.state
+      collectRollout (views.policy state) (views.value state) (rngSeed := rngSeed)
+        (rngCounter := rngCounter))
+    updateBatch
+    (fun completed => do
+      let average ← greedyReturn agent views seed episodes maxSteps
+      if verbose then
+        IO.println s!"  update={completed} avg_return={average}"
+      pure (average, false))
+    ((Trainer.MetricHistory.single "avg_return" variant.color).push 0 #[initial])
 
 /-- Entry point for `scripts/lake.sh exe torchlean ppo_gridworld`.
 
@@ -329,7 +364,7 @@ The command:
   snapshots from before and after training.
 -/
 def main (args : List String) : IO UInt32 := do
-  Module.Command.run
+  CLI.Command.run
     (config := {
       banner? := some <| Training.banner
         exeName
@@ -342,7 +377,8 @@ def main (args : List String) : IO UInt32 := do
         "  --policy PATH      greedy-policy JSON output",
         "  --path PATH        greedy-path JSON output"
       ]
-      printSuccess := true })
+      printSuccess := true
+      precision := .binary64 })
     exeName args
     (fun runtime rest => do
       let (policyPath, rest) ← CLI.orThrow exeName <|
@@ -353,40 +389,19 @@ def main (args : List String) : IO UInt32 := do
       let (ppo, rest) ← CLI.orThrow exeName <|
         CLI.Options.parse
           exeName rest (Training.artifactPath "ppo_gridworld" (dir := "rl"))
-          (defaultUpdateCount := maxUpdates)
-          (defaultEvaluationInterval := defaultEvaluationInterval)
+          (defaultUpdates := maxUpdates)
+          (defaultEvaluationEvery := defaultEvaluationEvery)
           (defaultEvaluationEpisodes := defaultEvaluationEpisodes)
           (defaultMaximumEvaluationSteps := 128)
       CLI.orThrow exeName <| CLI.checkNoArgs rest
 
-      let agent : PPOAgent observation actionCount horizon ←
-        PPOAgent.create modelConfig horizon runtime (optim.adam { lr := lr })
+      let agent ← ({} : Variant).agent runtime
+      let views ← lowerViews
 
-      -- Training curve: greedy-policy return before training, then at each evaluation checkpoint.
-      -- It is a compact `Curve` of arrays because it only feeds the JSON log and the widget.
-      let mut curve : Training.Curve := {}
-
-      -- Each evaluation episode gets a fresh checked session that does not reset on done. The
-      -- seed is unused because the dynamics are deterministic.
-      let evaluationSessionAt :
-          Nat → Session.Checked observation actionCount :=
-        fun _seed =>
-          Session.Checked.ofEnv
-            (State := Fin stateCount) (obsShape := observation) (nActions := actionCount)
-            env contract (resetOnDone := false)
-
-      -- Evaluate + snapshot the untrained policy.
+      -- Snapshot the untrained policy.
       let psAll0 ← agent.state
-      let policyLogits0 : Tensor Float observation → Tensor Float [actionCount] :=
-        agent.policy psAll0
-      let avg0 ←
-        Eval.meanReward
-          (obsShape := observation) (nActions := actionCount)
-          evaluationSessionAt policyLogits0 (baseSeed := runtime.seed)
-          (episodes := ppo.evaluationEpisodes)
-          (maxSteps := ppo.maximumEvaluationSteps)
-      curve := curve.push 0 avg0
-      IO.println s!"  eval(step=0) avg_return={avg0}"
+      let policyLogits0 : Tensor Float observationShape → Tensor Float [actionCount] :=
+        views.policy psAll0
 
       let policyBefore : Tensor Nat [stateCount] :=
         Tensor.ofFn (fun (s : Fin stateCount) =>
@@ -395,8 +410,8 @@ def main (args : List String) : IO UInt32 := do
           (Eval.greedy
             (α := Float) (nActions := actionCount) logits).val)
       let pathBeforeStates ←
-        Eval.path (obsShape := observation) (nActions := actionCount)
-          (evaluationSessionAt runtime.seed) policyLogits0
+        Eval.path (observationShape := observationShape) (nActions := actionCount)
+          (evaluationSession runtime.seed) policyLogits0
           (maxSteps := ppo.maximumEvaluationSteps)
       let pathBefore : Array (Nat × Nat) :=
         pathBeforeStates.map (fun s =>
@@ -404,39 +419,14 @@ def main (args : List String) : IO UInt32 := do
             GridWorld.decode (width := width) (height := height) s
           (x.val, y.val))
 
-      curve ← PPO.train discountFactor gaeLambda
-        { updates := ppo.updateCount, epochs := updateEpochs,
-          evaluationEvery := ppo.evaluationInterval, seed := runtime.seed }
-        (fun _update rngSeed rngCounter => do
-            let psAll ← agent.state
-            let predictLogits : Tensor Float observation → Tensor Float [actionCount] :=
-              agent.policy psAll
-            let predictValue : Tensor Float observation → Float :=
-              agent.value psAll
-
-            let (rollout, rngCounter') ←
-              collectRollout predictLogits predictValue
-                (rngSeed := rngSeed) (rngCounter := rngCounter) (resetOnDone := true)
-            pure (rollout, rngCounter'))
-        agent.updateBatch
-        (fun completedUpdates => do
-            let psAll' ← agent.state
-            let policyLogits : Tensor Float observation → Tensor Float [actionCount] :=
-              agent.policy psAll'
-            let avg ←
-              Eval.meanReward
-                (obsShape := observation) (nActions := actionCount)
-                evaluationSessionAt policyLogits (baseSeed := runtime.seed)
-                (episodes := ppo.evaluationEpisodes)
-                (maxSteps := ppo.maximumEvaluationSteps)
-            IO.println s!"  update={completedUpdates} avg_return={avg}"
-            pure (avg, false))
-        curve
+      -- Training curve: greedy-policy return before training, then at each evaluation checkpoint.
+      let curve ← train agent {} runtime.seed ppo.updates ppo.evaluationEvery
+        ppo.evaluationEpisodes ppo.maximumEvaluationSteps
 
       -- Snapshot the final greedy policy and a single episode path.
       let psAllF ← agent.state
-      let policyLogitsF : Tensor Float observation → Tensor Float [actionCount] :=
-        agent.policy psAllF
+      let policyLogitsF : Tensor Float observationShape → Tensor Float [actionCount] :=
+        views.policy psAllF
       let policyAfter : Tensor Nat [stateCount] :=
         Tensor.ofFn (fun (s : Fin stateCount) =>
           let obs := observationOfState s
@@ -444,8 +434,8 @@ def main (args : List String) : IO UInt32 := do
           (Eval.greedy
             (α := Float) (nActions := actionCount) logits).val)
       let pathAfterStates ←
-        Eval.path (obsShape := observation) (nActions := actionCount)
-          (evaluationSessionAt runtime.seed) policyLogitsF
+        Eval.path (observationShape := observationShape) (nActions := actionCount)
+          (evaluationSession runtime.seed) policyLogitsF
           (maxSteps := ppo.maximumEvaluationSteps)
       let pathAfter : Array (Nat × Nat) :=
         pathAfterStates.map (fun s =>
@@ -453,11 +443,9 @@ def main (args : List String) : IO UInt32 := do
             GridWorld.decode (width := width) (height := height) s
           (x.val, y.val))
 
-      Training.Curve.writeLog curve
+      curve.writeLog
         ppo.logDestination
         s!"PPO GridWorld {width}x{height} (TorchLean)"
-        "avg_return"
-        (color := "#4e79a7")
         #[
           s!"width={width}",
           s!"height={height}",
@@ -465,27 +453,27 @@ def main (args : List String) : IO UInt32 := do
           s!"gamma={discountFactor}",
           s!"lambda={gaeLambda}",
           s!"lr={lr}",
-          s!"updates={ppo.updateCount}",
-          s!"eval_every={ppo.evaluationInterval}",
+          s!"updates={ppo.updates}",
+          s!"eval_every={ppo.evaluationEvery}",
           s!"eval_episodes={ppo.evaluationEpisodes}",
           s!"eval_max_steps={ppo.maximumEvaluationSteps}",
           Training.deviceNote runtime
         ]
 
-      let polDiff : GridWorld.Diff Nat :=
+      let polDiff : GridWorld.Artifacts.Diff Nat :=
         { width := width, height := height, before := policyBefore.to (Array Nat),
           after := policyAfter.to (Array Nat)
           notes := #["greedy policy (argmax over logits)"] }
-      GridWorld.Diff.writeJson .policy policyPath polDiff
+      GridWorld.Artifacts.Diff.writeJson .policy policyPath polDiff
       IO.println s!"{exeName}: wrote policy snapshot to {policyPath}"
 
-      let pathDiff : GridWorld.Diff (Nat × Nat) :=
+      let pathDiff : GridWorld.Artifacts.Diff (Nat × Nat) :=
         { width := width, height := height, before := pathBefore, after := pathAfter
           notes := #["greedy episode path (states decoded to (row,col))"] }
-      GridWorld.Diff.writeJson .path episodePath pathDiff
+      GridWorld.Artifacts.Diff.writeJson .path episodePath pathDiff
       IO.println s!"{exeName}: wrote path snapshot to {episodePath}"
 
       IO.println s!"{exeName}: done"
     )
 
-end TorchLean.Examples.PPOGridWorld
+end TorchLeanExamples.Models.RL.PPOGridWorld

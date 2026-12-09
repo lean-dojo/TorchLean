@@ -19,7 +19,7 @@ global stream.
 
 PyTorch mapping:
 - `torch.Generator` and seed management: `SeedStream` and `manualSeed`
-- `torch.rand` and Bernoulli dropout masks: `uniform` and `mask`
+- `torch.rand` and Bernoulli dropout masks: `uniform` and `bernoulli`
 -/
 
 @[expose] public section
@@ -88,15 +88,14 @@ def manualSeed (seed : Nat) : IO Unit := do
   globalSeedStream.set { seed := seed }
 
 /--
-Run an `nn.Builder` computation on the global seed stream and store the advanced stream. Successive
-calls build several models or layers in `IO` without passing seeds around, and after the same
-`manualSeed` they draw the same seeds in the same order.
+Run an `nn.Builder` computation on the global seed stream and store the advanced stream, as one
+atomic step of the reference (`IO.Ref.modifyGet`). Successive calls build several models or layers
+in `IO` without passing seeds around, and after the same `manualSeed` they draw the same seeds in
+the same order. Calls from concurrent tasks run one after another in some order, so no two of them
+read the same stream and every advance is kept.
 -/
-def runGlobal {α : Type} (computation : nn.Builder α) : IO α := do
-  let stream ← globalSeedStream.get
-  let (value, nextStream) := computation stream
-  globalSeedStream.set nextStream
-  pure value
+def runGlobal {α : Type} (computation : nn.Builder α) : IO α :=
+  globalSeedStream.modifyGet computation
 
 /-- Draw one fresh seed from the global seed stream. -/
 def nextSeedGlobal : IO Nat :=

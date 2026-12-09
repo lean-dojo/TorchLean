@@ -10,6 +10,8 @@ public import TorchLean.Tensor.OfFn
 
 @[expose] public section
 
+universe u v w x
+
 
 open TorchLean.Shape
 
@@ -17,11 +19,11 @@ open TorchLean.Shape
 # Last-axis rows
 
 Each coordinate of a tensor lies on one last-axis row, along which only its last index varies, and
-a scalar is a row with one entry. A shape-polymorphic map that acts on the slices of a nonempty
-outer axis separately is read at a coordinate of a nonscalar shape as its value on the row through
-that coordinate (`Tensor.rowwise_apply_of_ne`). `Tensor.rowwise_apply` covers scalars too, for a
-map that is a constant `value` on them such as the last-axis softmax, and `Tensor.lastAxisMap`
-applies a vector map to every row.
+a scalar is a row with one entry. A shape-polymorphic map of a family of tensors that acts on the
+slices of a nonempty outer axis separately equals, at each coordinate of a nonscalar shape, its
+value on the rows through that coordinate (`Tensor.rowwise_apply_of_ne`). `Tensor.rowwise_apply`
+covers scalars too, for a map of two tensors that is a constant `value` on them such as the
+last-axis softmax, and `Tensor.lastAxisMap` applies a vector map to every row.
 -/
 
 namespace TorchLean.Shape
@@ -78,7 +80,7 @@ end TorchLean.Shape
 
 namespace TorchLean.Tensor
 
-variable {α : Type} [Storage α]
+variable {α : Type u} [Storage α]
 
 /-- The last-axis row of `tensor` through the coordinate `p`. -/
 def row {s : Shape} (tensor : Tensor α s) (p : s.Coord) : Tensor α [s.rowWidth] :=
@@ -97,46 +99,47 @@ theorem row_apply {s : Shape} (tensor : Tensor α s) (p : s.Coord) (c : Shape.Co
 /-- The row of a vector is the vector. -/
 theorem row_vector {n : Nat} (tensor : Tensor α [n]) (p : Shape.Coord [n]) :
     tensor.row p = tensor :=
-  Rep.ext fun _ => ofFn_apply _ _
+  Tensor.ext fun _ => ofFn_apply _ _
 
 /-- The row of a tensor through `(i, p)` is the row of its slice `i` through `p`. -/
 theorem row_mk {m n : Nat} {s : Shape} (tensor : Tensor α (.dim m (.dim n s))) (i : Fin m)
     (p : Shape.Coord (.dim n s)) :
     tensor.row (i, p) = (tensor.unstack i).row p :=
-  Rep.ext fun j => by
+  Tensor.ext fun j => by
     simp only [row, ofFn_apply, Shape.Coord.updateLast, Tensor.unstack_apply]
 
-/-- A shape-polymorphic map of two tensors that acts on the slices of a nonempty outer axis
-separately is read at a coordinate of a nonscalar shape as its value on the last-axis rows through
-it. -/
-theorem rowwise_apply_of_ne {β : Type} [Storage β]
-    (map : ∀ {s : Shape}, Tensor α s → Tensor β s → Tensor α s)
-    (outer : ∀ {m n : Nat} {s : Shape} (first : Tensor α (.dim (m + 1) (.dim n s)))
-      (second : Tensor β (.dim (m + 1) (.dim n s))),
-      map first second = Tensor.dim fun i => map (first.unstack i) (second.unstack i))
-    {s : Shape} (hs : s ≠ .scalar) (first : Tensor α s) (second : Tensor β s) (p : s.Coord) :
-    map first second p = (map (first.row p) (second.row p)).getScalar (Shape.Coord.getLast p) := by
+/-- A shape-polymorphic map of a family of tensors, whose element types depend on the member, that
+acts on the slices of a nonempty outer axis separately is read at a coordinate of a nonscalar shape
+as its value on the last-axis rows through it. -/
+theorem rowwise_apply_of_ne {ι : Type} {γ : ι → Type v} [∀ i, Storage (γ i)]
+    (map : ∀ {s : Shape}, ((i : ι) → Tensor (γ i) s) → Tensor α s)
+    (outer : ∀ {m n : Nat} {s : Shape} (xs : (i : ι) → Tensor (γ i) (.dim (m + 1) (.dim n s))),
+      map xs = Tensor.stackLeading fun j => map fun i => (xs i).unstack j)
+    {s : Shape} (hs : s ≠ .scalar) (xs : (i : ι) → Tensor (γ i) s) (p : s.Coord) :
+    map xs p = (map fun i => (xs i).row p).getScalar (Shape.Coord.getLast p) := by
   induction s with
   | scalar => exact absurd rfl hs
   | dim m s ih =>
       cases s with
       | scalar =>
-          rw [row_vector, row_vector, getScalar_eq_apply]
+          have h : (fun i => (xs i).row p) = xs := funext fun i => row_vector (xs i) p
+          rw [h, getScalar_eq_apply]
           rfl
       | dim n s =>
           cases m with
           | zero => exact p.1.elim0
           | succ m =>
-              rw [outer, Tensor.dim_apply, ih (List.cons_ne_nil _ _), row_mk, row_mk]
-              rfl
+              rw [outer, Tensor.stackLeading_apply, ih (List.cons_ne_nil _ _)]
+              exact congrArg (fun ys => (map ys).getScalar (Shape.Coord.getLast p.2))
+                (funext fun i => (row_mk (xs i) p.1 p.2).symm)
 
 /-- A shape-polymorphic map of two tensors that is `value` on scalars and acts on the slices of a
-nonempty outer axis separately is read at a coordinate as its value on the last-axis rows through
-it. A map of one tensor is the case that ignores its second argument. -/
+nonempty outer axis separately equals, at each coordinate, its value on the last-axis rows through
+that coordinate. A map of one tensor is the case that ignores its second argument. -/
 theorem rowwise_apply (map : ∀ {s : Shape}, Tensor α s → Tensor α s → Tensor α s) (value : α)
     (scalar : ∀ first second : Tensor α .scalar, map first second = Tensor.scalar value)
     (outer : ∀ {m n : Nat} {s : Shape} (first second : Tensor α (.dim (m + 1) (.dim n s))),
-      map first second = Tensor.dim fun i => map (first.unstack i) (second.unstack i))
+      map first second = Tensor.stackLeading fun i => map (first.unstack i) (second.unstack i))
     {s : Shape} (first second : Tensor α s) (p : s.Coord) :
     map first second p =
       if s = .scalar then value
@@ -145,7 +148,8 @@ theorem rowwise_apply (map : ∀ {s : Shape}, Tensor α s → Tensor α s → Te
   · subst hs
     rw [scalar, scalar_apply, ite_eq_left rfl]
   · rw [ite_eq_right hs]
-    exact rowwise_apply_of_ne map outer hs first second p
+    exact rowwise_apply_of_ne (ι := Bool) (γ := fun _ => α) (fun xs => map (xs true) (xs false))
+      (fun xs => outer (xs true) (xs false)) hs (fun b => bif b then first else second) p
 
 /-- `f` on every last-axis row of a tensor, and `Tensor.scalar value` on a scalar tensor. -/
 def lastAxisMap (value : α) (f : (n : Nat) → Tensor α [n] → Tensor α [n]) :
@@ -153,7 +157,7 @@ def lastAxisMap (value : α) (f : (n : Nat) → Tensor α [n] → Tensor α [n])
   | .scalar, _ => Tensor.scalar value
   | .dim n .scalar, tensor => f n tensor
   | .dim _ inner, tensor =>
-      Tensor.dim fun i => lastAxisMap value f (s := inner) (Tensor.unstack tensor i)
+      Tensor.stackLeading fun i => lastAxisMap value f (s := inner) (Tensor.unstack tensor i)
 
 /-- An entry of `lastAxisMap value f x` is `value` on a scalar and otherwise the entry of `f` on
 the last-axis row through it. -/

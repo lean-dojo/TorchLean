@@ -32,9 +32,9 @@ scripts/lake.sh -Kcuda=true exe torchlean gpt2_saved --device cuda \
   --prompt "First Citizen:" --generate 0
 ```
 
-## What A Checkpoint Is Here
+## Checkpoint Format
 
-The example uses the simplest TorchLean checkpoint format:
+The example uses TorchLean's model state checkpoint (`TorchLean.NN.Checkpoint.State`):
 
 - a shape-indexed pack of model state tensors,
 - stored as 64-bit `Float.toBits` words in TorchLean's binary state format, and
@@ -44,17 +44,17 @@ Save and load are therefore model-agnostic. Given the model, TorchLean computes 
 shapes and rejects files with incompatible shapes. Matching shapes alone do not identify the
 architecture or the meaning of the parameters.
 
-## Why This Is A Separate Example
+## Inference-Only Workflow
 
-The inference-only workflow needs no training loop: it loads a checkpoint, converts it into runtime
-handles, and samples text.
+The inference-only workflow needs no training loop, so it has its own command: it loads a
+checkpoint, converts it into runtime handles, and samples text.
 -/
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.GPT2Saved
+namespace TorchLeanExamples.Models.Sequence.GPT2Saved
+open TorchLean
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "gpt2_saved"
@@ -107,26 +107,26 @@ before sampling starts.
 def sampleCheckpoint
     (load : Options) (runtime : Session.Config := {}) :
     IO String := do
-  let trainer := Trainer.create Examples.GPT2.model
-    { runtime with objective := mse }
+  let trainer := Trainer.create Sequence.GPT2.model
+    { runtime with objective := .mse }
   let session ← trainer.open
   session.load load.checkpointPath
-  let predict : Examples.GPT2.Predictor := session.predict
+  let predict : Sequence.GPT2.Predictor := session.predict
   let outIds ←
     GPT2.generate predict
       (Tensor.from (Text.Tokenizer.byte.encode load.generation.prompt)) load.generation
   let txt := Text.formatBytes outIds
   IO.println s!"  loaded={load.checkpointPath}"
-  IO.println s!"  prompt={Text.escape load.generation.prompt}"
+  IO.println s!"  prompt={Text.quote load.generation.prompt}"
   IO.println s!"  sampled={txt}"
   pure txt
 
 /-- CLI entrypoint for checkpoint sampling. -/
 def main (args : List String) : IO UInt32 := do
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return 0
-  Module.Command.run
+  CLI.Command.run
     (config := {
       banner? := some fun _ => s!"{exeName}: sample from a model checkpoint"
       printSuccess := true })
@@ -145,4 +145,4 @@ def main (args : List String) : IO UInt32 := do
       CLI.requireNoArgs exeName rest
       let _ ← sampleCheckpoint load runtime)
 
-end TorchLean.Examples.GPT2Saved
+end TorchLeanExamples.Models.Sequence.GPT2Saved

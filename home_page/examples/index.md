@@ -2,56 +2,86 @@
 title: Examples
 ---
 
-I use these examples to try TorchLean on complete calculations rather than isolated API calls.
-Pick a model to train, a computation to bring in from Python, or a numerical claim to check in
-Lean. Each walkthrough links back to the source and spells out what its checks establish.
+Each example below comes with its code and the commands to run it. Some are site pages and some
+are chapters of the [guide]({{ '/blueprint/' | relative_url }}).
 
-- [Custom Tensor Computations]({{ '/examples/custom-computations/' | relative_url }}) Let's square
-  a tensor with an ordinary Lean function, then choose CPU or GPU when we run it. Try the CPU
-  example in Lean's Infoview.
+## Tensor programs and training
 
-- [Graph IR and Bounds]({{ '/blueprint/Semantics-and-Graphs/The-Canonical-Graph-IR/' | relative_url }})
-  Follow a small model as it becomes a graph with named operations, then use that graph for shape checks, execution traces, and interval bounds.
+- [Custom Tensor Computations]({{ '/examples/custom-computations/' | relative_url }})
+  Write a tensor function as an ordinary Lean function and run it on the CPU or a GPU, with
+  conditionals, reductions, loops, structural recursion and folds over inductive types. With
+  `custom_op`, one declaration of a scalar formula gives an operator, a layer and its gradient,
+  plus a GPU kernel and a roundoff bound when the formula allows them.
 
-- [Autograd Basics]({{ '/blueprint/Runtime___-Autograd___-and-Interop/Differentiation-By-Example/' | relative_url }})
-  Compute gradients for small tensor functions and inspect the recorded operations and local gradient calculations.
+- [Supervised Training]({{ '/blueprint/Machine-Learning-and-Training/Training/' | relative_url }})
+  Build a model, load its training data from a CSV file and train it in Lean, reporting the loss
+  as training proceeds.
 
-- [Supervised Training]({{ '/blueprint/Building-Models/Training___-One-State-Transition-At-A-Time/' | relative_url }})
-  Build a model, load its training data, and train it in Lean. Save the loss curve to see how the run went.
+- [Autograd Basics]({{ '/blueprint/Automatic-Differentiation/Differentiation/' | relative_url }})
+  Compute gradients of small tensor functions and inspect the recorded operations and their local
+  derivative rules.
 
-- [Diffusion]({{ '/examples/diffusion/' | relative_url }})
-  Train a small denoiser, run deterministic DDIM sampling, and inspect both the generated images and the saved loss log.
+- [Graph IR and Bounds]({{ '/blueprint/Intermediate-Representations-and-Compilers/Graph-IR/' | relative_url }})
+  Lower a small model to the graph IR, then use the graph for shape checks, execution traces and
+  interval bounds.
+
+## Models
 
 - [GPT-Style Text]({{ '/examples/text-models/#gpt-2' | relative_url }})
-  Tokenize bytes, build next-token examples, train a small causal transformer, save a checkpoint, and sample continuations.
+  Tokenize bytes, build next-token examples, train a small causal transformer, save a checkpoint
+  and sample continuations. The same page trains a Mamba state-space model.
+
+- [Diffusion]({{ '/examples/diffusion/' | relative_url }})
+  Train a small denoiser, run deterministic DDIM sampling and inspect the generated images and the
+  saved loss log.
 
 - [Scientific ML]({{ '/examples/scientific-ml/' | relative_url }})
-  Train a Fourier neural operator on Burgers data or a PINN from an equation, then explore separate checks for PDE residuals and datasets.
+  Train a Fourier neural operator on Burgers data or a PINN from its equation, with separate checks
+  for PDE residuals and datasets.
 
-- [PyTorch Round Trip]({{ '/blueprint/Runtime___-Autograd___-and-Interop/PyTorch-Round-Trip/' | relative_url }})
-  Export PyTorch weights, load them into a TorchLean model, and check that their shapes match.
+- [Reinforcement Learning]({{ '/blueprint/Modern-Architectures-and-Applications/Reinforcement-Learning/' | relative_url }})
+  Run PPO on Lean-native and Gymnasium environments and inspect the rollout, reward and policy
+  artifacts that enter training.
+
+## PyTorch, JAX and StableHLO
 
 - [Checking a Captured Computation]({{ '/examples/verify/' | relative_url }})
-  Use `torchlean.verify` with a PyTorch or JAX function. Check the graph's types and shapes, then compare its mixed-precision outputs on an example.
+  Call `torchlean.verify` on a PyTorch or JAX function or a StableHLO module. It checks the
+  captured graph's types and shapes, runs the IR's CPU reference on given arguments and compares
+  its outputs bit for bit with a reference output for those arguments.
 
 - [JAX Computations and Lean Proofs]({{ '/examples/jaxpr/' | relative_url }})
-  Bring a JAX function into the same graph IR, compare its outputs, and prove that a sum of squares is unchanged by permuting its inputs.
+  Import a JAX function into the graph IR, compare its outputs and prove that the sum of squares
+  it computes is invariant under every permutation of its input. StableHLO modules from JAX,
+  TensorFlow and PyTorch are imported into the same IR.
 
-- [Floating-Point Formats and Proofs]({{ '/blueprint/Floating-Point-and-Native-Boundaries/Floating-Point-Semantics/' | relative_url }})
-  Choose a floating-point format with FloatLib, compare rounded calculations, and see how we prove their numerical properties.
+- [PyTorch Round Trip]({{ '/blueprint/PyTorch-JAX-and-StableHLO/PyTorch-and-JAX-Interoperability/' | relative_url }})
+  Export PyTorch weights, load them into a TorchLean model and check that their shapes match.
+
+## Floating point and numerical analysis
+
+- [Floating-Point Formats and Proofs]({{ '/blueprint/Floating-Point-Arithmetic-and-Numerical-Analysis/Floating-Point-Semantics/' | relative_url }})
+  Choose a floating-point format with FloatLib, compare rounded computations and prove their
+  numerical properties.
 
 - [Numerical Runtime Certificates]({{ '/examples/numerical-runtime/' | relative_url }})
-  Compute intervals for a small MLP, then replay its binary32 calculations and check each intermediate result.
+  Compute intervals for a small MLP and replay its binary32 computation, checking every
+  intermediate result. Prove a roundoff bound for a function of your own, specify the reduction
+  order of a sum, and recover the order that PyTorch, cuBLAS and NumPy use.
 
-- [Reinforcement Learning]({{ '/blueprint/Examples-and-Applications/Reinforcement-Learning/' | relative_url }})
-  Run PPO on Lean-native and Gymnasium environments, then inspect the rollout, reward, and policy artifacts that enter training.
-
-- [Bug Zoo]({{ '/examples/bug-zoo/' | relative_url }})
-  See how common ML bugs become small Lean contracts: causal masks, KV caches, token ids,
-  normalization state, batching, Float32 behavior, and formulas that fail from rounding.
-
-- [3D Vision Certificates]({{ '/examples/3d-vision/' | relative_url }})
-  Export camera and box tensors from a detector, recompute projection in Lean, and reject boxes that do not enclose projected corners.
+## Verification and bugs
 
 - [IBP and CROWN Verification]({{ '/examples/verification/' | relative_url }})
-  Bound a model's outputs over an input region using IBP or CROWN, and check certificates exported by other verification tools.
+  Bound a model's outputs over an input region with IBP or CROWN, and check certificates exported
+  by other verification tools.
+
+- [Bug Zoo]({{ '/examples/bug-zoo/' | relative_url }})
+  Common ML bugs stated as small Lean specifications: causal masks, KV caches, token ids,
+  normalization state, batching, Float32 behavior and formulas that fail under rounding.
+
+- [3D Vision Certificates]({{ '/examples/3d-vision/' | relative_url }})
+  Export camera and box tensors from a detector, recompute the projection in Lean and reject boxes
+  that do not enclose the projected corners.
+
+If you run one of these on a model of your own, or would like to see a computation covered here,
+please [open an issue](https://github.com/lean-dojo/TorchLean/issues).

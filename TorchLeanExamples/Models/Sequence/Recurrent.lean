@@ -46,9 +46,10 @@ scripts/lake.sh -Kcuda=true exe torchlean lstm --device cuda --tiny-shakespeare 
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.Recurrent
+namespace TorchLeanExamples.Models.Sequence.Recurrent
+open TorchLean
+open TorchLeanExamples.Models.RealData
 
 /-- The recurrent cell that a text command trains. -/
 inductive Cell where
@@ -104,21 +105,21 @@ abbrev modelConfig : nn.Recurrent.Config :=
     outputWidth := vocabularySize }
 
 /-- Input shape: one token vector per timestep. -/
-abbrev input :=
+abbrev inputShape :=
   modelConfig.inputShape
 
 /-- Output shape: one prediction row per timestep. -/
-abbrev output :=
+abbrev outputShape :=
   modelConfig.outputShape
 
 /-- The cell followed by a time-distributed linear output head. -/
-def model : Cell → nn.Builder (nn.Sequential input output)
+def model : Cell → nn.Builder (nn.Sequential inputShape outputShape)
   | .rnn => nn.Recurrent.rnn modelConfig
   | .lstm => nn.Recurrent.lstm modelConfig
 
 /-- Build a finite next-token dataset from evenly spaced corpus windows. -/
 def samples (corpus : String) (windows : Nat) :
-    Data.SampleStream (Sample.Supervised Float input output) :=
+    Data.SampleStream (Sample.Supervised Float inputShape outputShape) :=
   Data.CausalLM.byteSamples
     (α := Float) contextLength vocabularySize byteBucket windows corpus
 
@@ -130,18 +131,18 @@ def train (cell : Cell) (runtime : Session.Config) (data : Corpus.Options)
     Trainer.create (model cell) <|
       { runtime with
           optimizer := optim.sgd { lr := flags.lr }
-          objective := oneHotCrossEntropy 1 }
+          objective := .crossEntropy 1 }
   let trainData := Data.fromStream (samples corpus data.windows)
   let trained ← trainer.train
     trainData
-    (flags.trainOptions
+    (flags.toTrainOptions
       (logTitle := cell.logTitle)
       (logNotes := #[s!"corpus={data.corpus}", s!"windows={data.windows}"]))
   trained.printSummary
 
 /-- CLI entrypoint of the cell's text command. -/
 def main (cell : Cell) (args : List String) : IO UInt32 := do
-  CLI.Training.run
+  CLI.Training.Command.run
     { exeName := cell.exeName
       defaultLogPath := cell.defaultLogPath
       defaultSteps := 1
@@ -152,4 +153,4 @@ def main (cell : Cell) (args : List String) : IO UInt32 := do
       train := train cell }
     args
 
-end TorchLean.Examples.Recurrent
+end TorchLeanExamples.Models.Sequence.Recurrent

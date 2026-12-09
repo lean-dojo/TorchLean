@@ -90,7 +90,7 @@ compares this approach with TorchLean's smaller node array and explicit shape ch
 -/
 @[bib "mlir2021"]
 def mlir2021 : Citable := .inProceedings
-  { title := inlines!"MLIR: Scaling Compiler Infrastructure for the End of Moore's Law"
+  { title := inlines!"MLIR: Scaling Compiler Infrastructure for Domain Specific Computation"
     authors := #[inlines!"Chris Lattner", inlines!"Mehdi Amini", inlines!"Uday Bondhugula",
       inlines!"Albert Cohen", inlines!"Andy Davis", inlines!"Jacques Pienaar",
       inlines!"River Riddle", inlines!"Tatiana Shpeisman", inlines!"Nicolas Vasilache",
@@ -334,14 +334,16 @@ def tensorfuzz2019 : Citable := .inProceedings
 
 /-- NNSmith, which finds deep-learning compiler bugs by generating well-typed graphs. -/
 @[bib "nnsmith2023"]
-def nnsmith2023 : Citable := .arXiv
+def nnsmith2023 : Citable := .inProceedings
   { title :=
       inlines!"NNSmith: Generating Diverse and Valid Test Cases for Deep Learning Compilers"
     authors := #[inlines!"Jiawei Liu", inlines!"Jinkun Lin", inlines!"Fabian Ruffy",
       inlines!"Cheng Tan", inlines!"Jinyang Li", inlines!"Aurojit Panda",
       inlines!"Lingming Zhang"]
     year := 2023
-    id := "2207.13066" }
+    booktitle := inlines!"Architectural Support for Programming Languages and Operating " ++
+      inlines!"Systems (ASPLOS)"
+    url := some "https://doi.org/10.1145/3575693.3575707" }
 
 /-! ## Language semantics and generated proof certificates -/
 
@@ -786,25 +788,6 @@ def ijepa2023 : Citable := .arXiv
     year := 2023
     id := "2301.08243" }
 
-/-- VICReg, whose variance and covariance terms the self-supervised proofs bound. -/
-@[bib "vicreg2022"]
-def vicreg2022 : Citable := .arXiv
-  { title :=
-      inlines!"VICReg: Variance-Invariance-Covariance Regularization for \
-        Self-Supervised Learning"
-    authors := #[inlines!"Adrien Bardes", inlines!"Jean Ponce", inlines!"Yann LeCun"]
-    year := 2022
-    id := "2105.04906" }
-
-/-- Barlow Twins, the redundancy-reduction objective compared against VICReg. -/
-@[bib "barlowtwins2021"]
-def barlowtwins2021 : Citable := .arXiv
-  { title := inlines!"Barlow Twins: Self-Supervised Learning via Redundancy Reduction"
-    authors := #[inlines!"Jure Zbontar", inlines!"Li Jing", inlines!"Ishan Misra",
-      inlines!"Yann LeCun", inlines!"Stéphane Deny"]
-    year := 2021
-    id := "2103.03230" }
-
 /-! ## Reinforcement learning -/
 
 /-- Deep Q-networks, the value-based baseline in the reinforcement-learning chapter. -/
@@ -844,5 +827,528 @@ def ppo2017 : Citable := .arXiv
       inlines!"Prafulla Dhariwal", inlines!"Alec Radford", inlines!"Oleg Klimov"]
     year := 2017
     id := "1707.06347" }
+
+/-- Blackwell's monotonicity and discounting conditions, which `RL.MDP.LawfulTransition` states for
+the transition law. -/
+@[bib "blackwell1965"]
+def blackwell1965 : Citable := .article
+  { title := inlines!"Discounted Dynamic Programming"
+    authors := #[inlines!"David Blackwell"]
+    journal := inlines!"The Annals of Mathematical Statistics"
+    year := 1965
+    month := none
+    volume := inlines!"36"
+    number := inlines!"1"
+    pages := some (226, 235)
+    url := some "https://doi.org/10.1214/aoms/1177700285" }
+
+/-! ## ML compilers and verified compilation -/
+
+/-- TVM, an end-to-end optimizing compiler for deep learning. -/
+@[bib "tvm2018"]
+def tvm2018 : Citable := .inProceedings
+  { title := inlines!"TVM: An Automated End-to-End Optimizing Compiler for Deep Learning"
+    authors := #[inlines!"Tianqi Chen", inlines!"Thierry Moreau", inlines!"Ziheng Jiang",
+      inlines!"Lianmin Zheng", inlines!"Eddie Yan", inlines!"Haichen Shen", inlines!"Meghan Cowan",
+      inlines!"Leyuan Wang", inlines!"Yuwei Hu", inlines!"Luis Ceze", inlines!"Carlos Guestrin",
+      inlines!"Arvind Krishnamurthy"]
+    year := 2018
+    booktitle := inlines!"Operating Systems Design and Implementation (OSDI)"
+    url := some "https://www.usenix.org/conference/osdi18/presentation/chen" }
+
+/-- PyTorch 2: graph capture with TorchDynamo and compilation with TorchInductor. -/
+@[bib "pytorch2024"]
+def pytorch2024 : Citable := .inProceedings
+  { title :=
+      inlines!"PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode " ++
+      inlines!"Transformation and Graph Compilation"
+    authors := #[inlines!"Jason Ansel", inlines!"Edward Yang", inlines!"Horace He",
+      inlines!"Natalia Gimelshein", inlines!"Animesh Jain", inlines!"Michael Voznesensky",
+      inlines!"Bin Bao", inlines!"Peter Bell", inlines!"David Berard", inlines!"Evgeni Burovski",
+      inlines!"Geeta Chauhan", inlines!"Anjali Chourdia", inlines!"Will Constable",
+      inlines!"Alban Desmaison", inlines!"Zachary DeVito", inlines!"Elias Ellison",
+      inlines!"Will Feng", inlines!"Jiong Gong", inlines!"Michael Gschwind", inlines!"Brian Hirsh",
+      inlines!"Sherlock Huang", inlines!"Kshiteej Kalambarkar", inlines!"Laurent Kirsch",
+      inlines!"Michael Lazos", inlines!"Mario Lezcano", inlines!"Yanbo Liang",
+      inlines!"Jason Liang", inlines!"Yinghai Lu", inlines!"C. K. Luk", inlines!"Bert Maher",
+      inlines!"Yunjie Pan", inlines!"Christian Puhrsch", inlines!"Matthias Reso",
+      inlines!"Mark Saroufim", inlines!"Marcos Yukio Siraichi", inlines!"Helen Suk",
+      inlines!"Shunting Zhang", inlines!"Michael Suo", inlines!"Phil Tillet", inlines!"Xu Zhao",
+      inlines!"Eikan Wang", inlines!"Keren Zhou", inlines!"Richard Zou", inlines!"Xiaodong Wang",
+      inlines!"Ajit Mathews", inlines!"William Wen", inlines!"Gregory Chanan", inlines!"Peng Wu",
+      inlines!"Soumith Chintala"]
+    year := 2024
+    booktitle :=
+      inlines!"Architectural Support for Programming Languages and Operating Systems (ASPLOS)"
+    url := some "https://doi.org/10.1145/3620665.3640366" }
+
+/-- Triton, a language and compiler for tiled GPU kernels. -/
+@[bib "triton2019"]
+def triton2019 : Citable := .inProceedings
+  { title :=
+      inlines!"Triton: An Intermediate Language and Compiler for Tiled Neural Network " ++
+      inlines!"Computations"
+    authors := #[inlines!"Philippe Tillet", inlines!"H. T. Kung", inlines!"David Cox"]
+    year := 2019
+    booktitle := inlines!"Machine Learning and Programming Languages (MAPL)"
+    url := some "https://doi.org/10.1145/3315508.3329973" }
+
+/-- CompCert, a C compiler with a machine-checked proof of semantic preservation. -/
+@[bib "compcert2009"]
+def compcert2009 : Citable := .article
+  { title := inlines!"Formal Verification of a Realistic Compiler"
+    authors := #[inlines!"Xavier Leroy"]
+    journal := inlines!"Communications of the ACM"
+    year := 2009
+    month := none
+    volume := inlines!"52"
+    number := inlines!"7"
+    pages := some (107, 115)
+    url := some "https://doi.org/10.1145/1538788.1538814" }
+
+/-- CakeML, a verified implementation of ML. -/
+@[bib "cakeml2014"]
+def cakeml2014 : Citable := .inProceedings
+  { title := inlines!"CakeML: A Verified Implementation of ML"
+    authors := #[inlines!"Ramana Kumar", inlines!"Magnus O. Myreen", inlines!"Michael Norrish",
+      inlines!"Scott Owens"]
+    year := 2014
+    booktitle := inlines!"Principles of Programming Languages (POPL)"
+    url := some "https://doi.org/10.1145/2535838.2535841" }
+
+/-- Vellvm, a formal semantics of the LLVM IR for verified program transformations. -/
+@[bib "vellvm2012"]
+def vellvm2012 : Citable := .inProceedings
+  { title :=
+      inlines!"Formalizing the LLVM Intermediate Representation for Verified Program " ++
+      inlines!"Transformations"
+    authors := #[inlines!"Jianzhou Zhao", inlines!"Santosh Nagarakatte",
+      inlines!"Milo M. K. Martin", inlines!"Steve Zdancewic"]
+    year := 2012
+    booktitle := inlines!"Principles of Programming Languages (POPL)"
+    url := some "https://doi.org/10.1145/2103656.2103709" }
+
+/-- Translation validation: checking each run of a compiler instead of the compiler. -/
+@[bib "pnueli1998"]
+def pnueli1998 : Citable := .inProceedings
+  { title := inlines!"Translation Validation"
+    authors := #[inlines!"Amir Pnueli", inlines!"Michael Siegel", inlines!"Eli Singerman"]
+    year := 1998
+    booktitle := inlines!"Tools and Algorithms for the Construction and Analysis of Systems (TACAS)"
+    url := some "https://doi.org/10.1007/BFb0054170" }
+
+/-- Alive, automatic correctness proofs of LLVM peephole optimizations. -/
+@[bib "alive2015"]
+def alive2015 : Citable := .inProceedings
+  { title := inlines!"Provably Correct Peephole Optimizations with Alive"
+    authors := #[inlines!"Nuno P. Lopes", inlines!"David Menendez", inlines!"Santosh Nagarakatte",
+      inlines!"John Regehr"]
+    year := 2015
+    booktitle := inlines!"Programming Language Design and Implementation (PLDI)"
+    url := some "https://doi.org/10.1145/2737924.2737965" }
+
+/-! ## Tensor and array languages -/
+
+/-- ATL, a tensor language in Coq whose scheduling rewrites are verified. -/
+@[bib "atl2022"]
+def atl2022 : Citable := .article
+  { title := inlines!"Verified Tensor-Program Optimization Via High-Level Scheduling Rewrites"
+    authors := #[inlines!"Amanda Liu", inlines!"Gilbert Louis Bernstein", inlines!"Adam Chlipala",
+      inlines!"Jonathan Ragan-Kelley"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2022
+    month := none
+    volume := inlines!"6"
+    number := inlines!"POPL"
+    pages := some (1, 28)
+    url := some "https://doi.org/10.1145/3498717" }
+
+/-- Halide, which separates an image-processing algorithm from its schedule. -/
+@[bib "halide2013"]
+def halide2013 : Citable := .inProceedings
+  { title :=
+      inlines!"Halide: A Language and Compiler for Optimizing Parallelism, Locality, and " ++
+      inlines!"Recomputation in Image Processing Pipelines"
+    authors := #[inlines!"Jonathan Ragan-Kelley", inlines!"Connelly Barnes", inlines!"Andrew Adams",
+      inlines!"Sylvain Paris", inlines!"Frédo Durand", inlines!"Saman Amarasinghe"]
+    year := 2013
+    booktitle := inlines!"Programming Language Design and Implementation (PLDI)"
+    url := some "https://doi.org/10.1145/2491956.2462176" }
+
+/-- TACO, a compiler for sparse and dense tensor algebra expressions. -/
+@[bib "taco2017"]
+def taco2017 : Citable := .article
+  { title := inlines!"The Tensor Algebra Compiler"
+    authors := #[inlines!"Fredrik Kjolstad", inlines!"Shoaib Kamil", inlines!"Stephen Chou",
+      inlines!"David Lugato", inlines!"Saman Amarasinghe"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2017
+    month := none
+    volume := inlines!"1"
+    number := inlines!"OOPSLA"
+    pages := some (1, 29)
+    url := some "https://doi.org/10.1145/3133901" }
+
+/-- Dex, an array language with typed index sets and parallelism-preserving autodiff. -/
+@[bib "dex2021"]
+def dex2021 : Citable := .article
+  { title :=
+      inlines!"Getting to the Point: Index Sets and Parallelism-Preserving Autodiff for " ++
+      inlines!"Pointful Array Programming"
+    authors := #[inlines!"Adam Paszke", inlines!"Daniel D. Johnson", inlines!"David Duvenaud",
+      inlines!"Dimitrios Vytiniotis", inlines!"Alexey Radul", inlines!"Matthew J. Johnson",
+      inlines!"Jonathan Ragan-Kelley", inlines!"Dougal Maclaurin"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2021
+    month := none
+    volume := inlines!"5"
+    number := inlines!"ICFP"
+    pages := some (1, 29)
+    url := some "https://doi.org/10.1145/3473593" }
+
+/-- Futhark, a purely functional array language compiled to GPU code. -/
+@[bib "futhark2017"]
+def futhark2017 : Citable := .inProceedings
+  { title :=
+      inlines!"Futhark: Purely Functional GPU-Programming with Nested Parallelism and In-Place " ++
+      inlines!"Array Updates"
+    authors := #[inlines!"Troels Henriksen", inlines!"Niels G. W. Serup", inlines!"Martin Elsman",
+      inlines!"Fritz Henglein", inlines!"Cosmin E. Oancea"]
+    year := 2017
+    booktitle := inlines!"Programming Language Design and Implementation (PLDI)"
+    url := some "https://doi.org/10.1145/3062341.3062354" }
+
+/-- Remora, an array language whose types track array rank. -/
+@[bib "remora2014"]
+def remora2014 : Citable := .inProceedings
+  { title := inlines!"An Array-Oriented Language with Static Rank Polymorphism"
+    authors := #[inlines!"Justin Slepak", inlines!"Olin Shivers", inlines!"Panagiotis Manolios"]
+    year := 2014
+    booktitle := inlines!"European Symposium on Programming (ESOP)"
+    url := some "https://doi.org/10.1007/978-3-642-54833-8_3" }
+
+/-! ## Semantics and verification of automatic differentiation -/
+
+/-- Certigrad, stochastic computation graphs in Lean with verified gradient estimates. -/
+@[bib "certigrad2017"]
+def certigrad2017 : Citable := .inProceedings
+  { title := inlines!"Developing Bug-Free Machine Learning Systems With Formal Mathematics"
+    authors := #[inlines!"Daniel Selsam", inlines!"Percy Liang", inlines!"David L. Dill"]
+    year := 2017
+    booktitle := inlines!"International Conference on Machine Learning (ICML)"
+    url := some "https://proceedings.mlr.press/v70/selsam17a.html" }
+
+/-- A differentiable programming language with denotational and operational semantics. -/
+@[bib "abadiplotkin2020"]
+def abadiplotkin2020 : Citable := .article
+  { title := inlines!"A Simple Differentiable Programming Language"
+    authors := #[inlines!"Martín Abadi", inlines!"Gordon D. Plotkin"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2020
+    month := none
+    volume := inlines!"4"
+    number := inlines!"POPL"
+    pages := some (1, 28)
+    url := some "https://doi.org/10.1145/3371106" }
+
+/-- Backpropagation as a program transformation of the simply typed lambda-calculus. -/
+@[bib "brunelmazzapagani2020"]
+def brunelmazzapagani2020 : Citable := .article
+  { title := inlines!"Backpropagation in the Simply Typed Lambda-Calculus with Linear Negation"
+    authors := #[inlines!"Aloïs Brunel", inlines!"Damiano Mazza", inlines!"Michele Pagani"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2020
+    month := none
+    volume := inlines!"4"
+    number := inlines!"POPL"
+    pages := some (1, 27)
+    url := some "https://doi.org/10.1145/3371132" }
+
+/-- Correctness of automatic differentiation for a higher-order language, by categorical gluing. -/
+@[bib "huot2020"]
+def huot2020 : Citable := .inProceedings
+  { title :=
+      inlines!"Correctness of Automatic Differentiation via Diffeologies and Categorical Gluing"
+    authors := #[inlines!"Mathieu Huot", inlines!"Sam Staton", inlines!"Matthijs Vákár"]
+    year := 2020
+    booktitle := inlines!"Foundations of Software Science and Computation Structures (FoSSaCS)"
+    url := some "https://doi.org/10.1007/978-3-030-45231-5_17" }
+
+/-- A higher-order reverse mode proved correct and asymptotically efficient. -/
+@[bib "krawiec2022"]
+def krawiec2022 : Citable := .article
+  { title :=
+      inlines!"Provably Correct, Asymptotically Efficient, Higher-Order Reverse-Mode Automatic " ++
+      inlines!"Differentiation"
+    authors := #[inlines!"Faustyna Krawiec", inlines!"Simon Peyton Jones",
+      inlines!"Neel Krishnaswami", inlines!"Tom Ellis", inlines!"Richard A. Eisenberg",
+      inlines!"Andrew Fitzgibbon"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2022
+    month := none
+    volume := inlines!"6"
+    number := inlines!"POPL"
+    pages := some (1, 30)
+    url := some "https://doi.org/10.1145/3498710" }
+
+/-- Reverse mode as linearization followed by transposition. -/
+@[bib "radul2023"]
+def radul2023 : Citable := .article
+  { title := inlines!"You Only Linearize Once: Tangents Transpose to Gradients"
+    authors := #[inlines!"Alexey Radul", inlines!"Adam Paszke", inlines!"Roy Frostig",
+      inlines!"Matthew J. Johnson", inlines!"Dougal Maclaurin"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2023
+    month := none
+    volume := inlines!"7"
+    number := inlines!"POPL"
+    pages := some (1246, 1274)
+    url := some "https://doi.org/10.1145/3571236" }
+
+/-- Automatic differentiation derived from a categorical specification. -/
+@[bib "elliott2018"]
+def elliott2018 : Citable := .article
+  { title := inlines!"The Simple Essence of Automatic Differentiation"
+    authors := #[inlines!"Conal Elliott"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2018
+    month := none
+    volume := inlines!"2"
+    number := inlines!"ICFP"
+    pages := some (1, 29)
+    url := some "https://doi.org/10.1145/3236765" }
+
+/-- What automatic differentiation computes at points where a function is not differentiable. -/
+@[bib "lee2020"]
+def lee2020 : Citable := .inProceedings
+  { title := inlines!"On Correctness of Automatic Differentiation for Non-Differentiable Functions"
+    authors := #[inlines!"Wonyeol Lee", inlines!"Hangyeol Yu", inlines!"Xavier Rival",
+      inlines!"Hongseok Yang"]
+    year := 2020
+    booktitle := inlines!"Neural Information Processing Systems (NeurIPS)"
+    url := some "https://arxiv.org/abs/2006.06903" }
+
+/-! ## Floating-point error analysis -/
+
+/-- A machine-checked theory of IEEE floating-point arithmetic in HOL Light. -/
+@[bib "harrison1999"]
+def harrison1999 : Citable := .inProceedings
+  { title := inlines!"A Machine-Checked Theory of Floating Point Arithmetic"
+    authors := #[inlines!"John Harrison"]
+    year := 1999
+    booktitle := inlines!"Theorem Proving in Higher Order Logics (TPHOLs)"
+    url := some "https://doi.org/10.1007/3-540-48256-3_9" }
+
+/-- Gappa, certified bounds on expressions with rounded operators. -/
+@[bib "gappa2010"]
+def gappa2010 : Citable := .article
+  { title := inlines!"Certification of Bounds on Expressions Involving Rounded Operators"
+    authors := #[inlines!"Marc Daumas", inlines!"Guillaume Melquiond"]
+    journal := inlines!"ACM Transactions on Mathematical Software"
+    year := 2010
+    month := none
+    volume := inlines!"37"
+    number := inlines!"1"
+    pages := some (1, 20)
+    url := some "https://doi.org/10.1145/1644001.1644003" }
+
+/-- FPTaylor, roundoff bounds from symbolic Taylor expansions. -/
+@[bib "fptaylor2018"]
+def fptaylor2018 : Citable := .article
+  { title :=
+      inlines!"Rigorous Estimation of Floating-Point Round-Off Errors with Symbolic Taylor " ++
+      inlines!"Expansions"
+    authors := #[inlines!"Alexey Solovyev", inlines!"Marek S. Baranowski", inlines!"Ian Briggs",
+      inlines!"Charles Jacobsen", inlines!"Zvonimir Rakamarić", inlines!"Ganesh Gopalakrishnan"]
+    journal := inlines!"ACM Transactions on Programming Languages and Systems"
+    year := 2018
+    month := none
+    volume := inlines!"41"
+    number := inlines!"1"
+    pages := some (1, 39)
+    url := some "https://doi.org/10.1145/3230733" }
+
+/-- Daisy, a framework for analyzing and optimizing numerical programs. -/
+@[bib "daisy2018"]
+def daisy2018 : Citable := .inProceedings
+  { title :=
+      inlines!"Daisy - Framework for Analysis and Optimization of Numerical Programs (Tool " ++
+      inlines!"Paper)"
+    authors := #[inlines!"Eva Darulova", inlines!"Anastasiia Izycheva", inlines!"Fariha Nasir",
+      inlines!"Fabian Ritter", inlines!"Heiko Becker", inlines!"Robert Bastian"]
+    year := 2018
+    booktitle := inlines!"Tools and Algorithms for the Construction and Analysis of Systems (TACAS)"
+    url := some "https://doi.org/10.1007/978-3-319-89960-2_15" }
+
+/-- VCFloat2, floating-point error analysis inside Coq. -/
+@[bib "vcfloat2024"]
+def vcfloat2024 : Citable := .inProceedings
+  { title := inlines!"VCFloat2: Floating-Point Error Analysis in Coq"
+    authors := #[inlines!"Andrew Appel", inlines!"Ariel Kellison"]
+    year := 2024
+    booktitle := inlines!"Certified Programs and Proofs (CPP)"
+    url := some "https://doi.org/10.1145/3636501.3636953" }
+
+/-- LAProof, Coq proofs of accuracy and correctness for linear algebra programs. -/
+@[bib "laproof2023"]
+def laproof2023 : Citable := .inProceedings
+  { title :=
+      inlines!"LAProof: A Library of Formal Proofs of Accuracy and Correctness for Linear " ++
+      inlines!"Algebra Programs"
+    authors := #[inlines!"Ariel E. Kellison", inlines!"Andrew W. Appel", inlines!"Mohit Tekriwal",
+      inlines!"David Bindel"]
+    year := 2023
+    booktitle := inlines!"30th IEEE Symposium on Computer Arithmetic (ARITH)"
+    url := some "https://doi.org/10.1109/ARITH58626.2023.00021" }
+
+/-- NumFuzz, a type system that bounds rounding error. -/
+@[bib "numfuzz2024"]
+def numfuzz2024 : Citable := .article
+  { title := inlines!"Numerical Fuzz: A Type System for Rounding Error Analysis"
+    authors := #[inlines!"Ariel E. Kellison", inlines!"Justin Hsu"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2024
+    month := none
+    volume := inlines!"8"
+    number := inlines!"PLDI"
+    pages := some (1954, 1978)
+    url := some "https://doi.org/10.1145/3656456" }
+
+/-- Herbie, which rewrites floating-point expressions to improve their accuracy. -/
+@[bib "herbie2015"]
+def herbie2015 : Citable := .inProceedings
+  { title := inlines!"Automatically Improving Accuracy for Floating Point Expressions"
+    authors := #[inlines!"Pavel Panchekha", inlines!"Alex Sanchez-Stern", inlines!"James R. Wilcox",
+      inlines!"Zachary Tatlock"]
+    year := 2015
+    booktitle := inlines!"Programming Language Design and Implementation (PLDI)"
+    url := some "https://doi.org/10.1145/2737924.2737959" }
+
+/-! ## Neural network verifiers and checking their results -/
+
+/-- Reluplex, an SMT procedure for networks with ReLU activations. -/
+@[bib "reluplex2017"]
+def reluplex2017 : Citable := .inProceedings
+  { title := inlines!"Reluplex: An Efficient SMT Solver for Verifying Deep Neural Networks"
+    authors := #[inlines!"Guy Katz", inlines!"Clark Barrett", inlines!"David L. Dill",
+      inlines!"Kyle Julian", inlines!"Mykel J. Kochenderfer"]
+    year := 2017
+    booktitle := inlines!"Computer Aided Verification (CAV)"
+    url := some "https://doi.org/10.1007/978-3-319-63387-9_5" }
+
+/-- Marabou, the verifier that succeeded Reluplex. -/
+@[bib "marabou2019"]
+def marabou2019 : Citable := .inProceedings
+  { title := inlines!"The Marabou Framework for Verification and Analysis of Deep Neural Networks"
+    authors := #[inlines!"Guy Katz", inlines!"Derek A. Huang", inlines!"Duligur Ibeling",
+      inlines!"Kyle Julian", inlines!"Christopher Lazarus", inlines!"Rachel Lim",
+      inlines!"Parth Shah", inlines!"Shantanu Thakoor", inlines!"Haoze Wu",
+      inlines!"Aleksandar Zeljić", inlines!"David L. Dill", inlines!"Mykel J. Kochenderfer",
+      inlines!"Clark Barrett"]
+    year := 2019
+    booktitle := inlines!"Computer Aided Verification (CAV)"
+    url := some "https://doi.org/10.1007/978-3-030-25540-4_26" }
+
+/-- AI2, robustness certification of neural networks by abstract interpretation. -/
+@[bib "ai2018"]
+def ai2018 : Citable := .inProceedings
+  { title :=
+      inlines!"AI2: Safety and Robustness Certification of Neural Networks with Abstract " ++
+      inlines!"Interpretation"
+    authors := #[inlines!"Timon Gehr", inlines!"Matthew Mirman", inlines!"Dana Drachsler-Cohen",
+      inlines!"Petar Tsankov", inlines!"Swarat Chaudhuri", inlines!"Martin Vechev"]
+    year := 2018
+    booktitle := inlines!"IEEE Symposium on Security and Privacy (S&P)"
+    url := some "https://doi.org/10.1109/SP.2018.00058" }
+
+/-- DeepPoly, an abstract domain of polyhedra with one lower and one upper bound per neuron. -/
+@[bib "deeppoly2019"]
+def deeppoly2019 : Citable := .article
+  { title := inlines!"An Abstract Domain for Certifying Neural Networks"
+    authors := #[inlines!"Gagandeep Singh", inlines!"Timon Gehr", inlines!"Markus Püschel",
+      inlines!"Martin Vechev"]
+    journal := inlines!"Proceedings of the ACM on Programming Languages"
+    year := 2019
+    month := none
+    volume := inlines!"3"
+    number := inlines!"POPL"
+    pages := some (1, 30)
+    url := some "https://doi.org/10.1145/3290354" }
+
+/-- Proof production for Marabou: checkable witnesses of unsatisfiability. -/
+@[bib "isac2022"]
+def isac2022 : Citable := .inProceedings
+  { title := inlines!"Neural Network Verification with Proof Production"
+    authors := #[inlines!"Omri Isac", inlines!"Clark Barrett", inlines!"Min Zhang",
+      inlines!"Guy Katz"]
+    year := 2022
+    booktitle := inlines!"Formal Methods in Computer-Aided Design (FMCAD)"
+    url := some "https://arxiv.org/abs/2206.00512" }
+
+/-- A proof checker for neural network verification written and specified in Imandra. -/
+@[bib "desmartin2023"]
+def desmartin2023 : Citable := .inProceedings
+  { title := inlines!"Towards a Certified Proof Checker for Deep Neural Network Verification"
+    authors := #[inlines!"Remi Desmartin", inlines!"Omri Isac", inlines!"Grant Passmore",
+      inlines!"Kathrin Stark", inlines!"Ekaterina Komendantskaya", inlines!"Guy Katz"]
+    year := 2023
+    booktitle := inlines!"Logic-Based Program Synthesis and Transformation (LOPSTR)"
+    url := some "https://doi.org/10.1007/978-3-031-45784-5_13" }
+
+/-! ## Testing deep learning libraries -/
+
+/-- CRADLE, cross-backend differential testing of deep learning libraries. -/
+@[bib "cradle2019"]
+def cradle2019 : Citable := .inProceedings
+  { title :=
+      inlines!"CRADLE: Cross-Backend Validation to Detect and Localize Bugs in Deep Learning " ++
+      inlines!"Libraries"
+    authors := #[inlines!"Hung Viet Pham", inlines!"Thibaud Lutellier", inlines!"Weizhen Qi",
+      inlines!"Lin Tan"]
+    year := 2019
+    booktitle := inlines!"International Conference on Software Engineering (ICSE)"
+    url := some "https://doi.org/10.1109/ICSE.2019.00107" }
+
+/-- LEMON, deep learning library testing with generated models. -/
+@[bib "lemon2020"]
+def lemon2020 : Citable := .inProceedings
+  { title := inlines!"Deep Learning Library Testing via Effective Model Generation"
+    authors := #[inlines!"Zan Wang", inlines!"Ming Yan", inlines!"Junjie Chen",
+      inlines!"Shuang Liu", inlines!"Dongdi Zhang"]
+    year := 2020
+    booktitle :=
+      inlines!"European Software Engineering Conference and Symposium on the Foundations of " ++
+      inlines!"Software Engineering (ESEC/FSE)"
+    url := some "https://doi.org/10.1145/3368089.3409761" }
+
+/-- Audee, automated testing of deep learning frameworks. -/
+@[bib "audee2020"]
+def audee2020 : Citable := .inProceedings
+  { title := inlines!"Audee: Automated Testing for Deep Learning Frameworks"
+    authors := #[inlines!"Qianyu Guo", inlines!"Xiaofei Xie", inlines!"Yi Li",
+      inlines!"Xiaoyu Zhang", inlines!"Yang Liu", inlines!"Xiaohong Li", inlines!"Chao Shen"]
+    year := 2020
+    booktitle := inlines!"Automated Software Engineering (ASE)"
+    url := some "https://doi.org/10.1145/3324884.3416571" }
+
+/-- FreeFuzz, API-level fuzzing of deep learning libraries with inputs mined from open source. -/
+@[bib "freefuzz2022"]
+def freefuzz2022 : Citable := .inProceedings
+  { title := inlines!"Free Lunch for Testing: Fuzzing Deep-Learning Libraries from Open Source"
+    authors := #[inlines!"Anjiang Wei", inlines!"Yinlin Deng", inlines!"Chenyuan Yang",
+      inlines!"Lingming Zhang"]
+    year := 2022
+    booktitle := inlines!"International Conference on Software Engineering (ICSE)"
+    url := some "https://doi.org/10.1145/3510003.3510041" }
+
+/-! ## Machine learning in Lean -/
+
+/-- Hopfield networks and Boltzmann machines formalized in Lean 4 (LPAR-26). -/
+@[bib "hopfieldlean2025"]
+def hopfieldlean2025 : Citable := .arXiv
+  { title := inlines!"Formalized Hopfield Networks and Boltzmann Machines"
+    authors := #[inlines!"Matteo Cipollina", inlines!"Michail Karatarakis", inlines!"Freek Wiedijk"]
+    year := 2025
+    id := "2512.07766" }
 
 end TorchLeanBlueprint.Bib

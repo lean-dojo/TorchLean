@@ -28,7 +28,8 @@ so both report malformed JSON the same way.
 
 @[expose] public section
 
-namespace TorchLean.Examples.GridWorld
+namespace TorchLeanExamples.Models.RL.GridWorld
+open TorchLean
 
 open Lean
 open Lean.Json
@@ -38,23 +39,23 @@ open Lean.Json
 -/
 
 /-- Encode a GridWorld position `(row, col)` as JSON `[row, col]`. -/
-def posToJson (p : Nat × Nat) : Json :=
+def Artifacts.posToJson (p : Nat × Nat) : Json :=
   .arr #[ Json.num (JsonNumber.fromNat p.1), Json.num (JsonNumber.fromNat p.2) ]
 
 /-- Decode the JSON pair `[row, col]` of natural numbers into the position `(row, col)`. Error
 messages include `ctx`. -/
-def posOfJsonE (ctx : String) (j : Json) : Except String (Nat × Nat) := do
+def Artifacts.posOfJson (ctx : String) (j : Json) : Except String (Nat × Nat) := do
   match ← Json.nats ctx j with
   | #[r, c] => pure (r, c)
   | _ => Json.typeError ctx "a pair [row, col]" j
 
 /-- Encode an array of GridWorld positions as a JSON array of `[row, col]` pairs. -/
-def posArrayToJson (xs : Array (Nat × Nat)) : Json :=
+def Artifacts.posArrayToJson (xs : Array (Nat × Nat)) : Json :=
   .arr (xs.map posToJson)
 
 /-- Decode an array of GridWorld positions from JSON. Error messages include `ctx`. -/
-def posArrayOfJsonE (ctx : String) (j : Json) : Except String (Array (Nat × Nat)) := do
-  (← Json.array ctx j).mapM (posOfJsonE ctx)
+def Artifacts.posArrayOfJson (ctx : String) (j : Json) : Except String (Array (Nat × Nat)) := do
+  (← Json.array ctx j).mapM (posOfJson ctx)
 
 /-!
 ## Before/after snapshots
@@ -64,7 +65,7 @@ def posArrayOfJsonE (ctx : String) (j : Json) : Except String (Array (Nat × Nat
 Before/after snapshots for a fixed `width × height` GridWorld: greedy policies (`Diff Nat`, with
 `Codec.policy`) or rollout paths (`Diff (Nat × Nat)`, with `Codec.path`).
 -/
-structure Diff (β : Type) where
+structure Artifacts.Diff (β : Type) where
   /-- Number of grid columns. -/
   width : Nat
   /-- Number of grid rows. -/
@@ -81,7 +82,7 @@ structure Diff (β : Type) where
 The JSON format of one kind of `Diff`: the label of its error messages, the codec of one snapshot,
 and the check that readers and writers run.
 -/
-structure Codec (β : Type) where
+structure Artifacts.Codec (β : Type) where
   /-- The artifact kind in error messages (`GridWorld <label> artifact: ...`). -/
   label : String
   /-- Encode one snapshot. -/
@@ -94,7 +95,7 @@ structure Codec (β : Type) where
 variable {β : Type}
 
 /-- Encode `p` as a JSON object with fields `width`, `height`, `before`, `after` and `notes`. -/
-def Diff.toJson (codec : Codec β) (p : Diff β) : Json :=
+def Artifacts.Diff.toJson (codec : Codec β) (p : Diff β) : Json :=
   Json.mkObj
     [ ("width", Json.num (JsonNumber.fromNat p.width))
     , ("height", Json.num (JsonNumber.fromNat p.height))
@@ -107,7 +108,7 @@ def Diff.toJson (codec : Codec β) (p : Diff β) : Json :=
 Decode and validate a `Diff` from a JSON object. The fields `width`, `height`, `before` and `after`
 are required, and a missing `notes` field decodes as no notes but a malformed one is rejected.
 -/
-def Diff.ofJsonE (codec : Codec β) (j : Json) : Except String (Diff β) := do
+def Artifacts.Diff.ofJson (codec : Codec β) (j : Json) : Except String (Diff β) := do
   let ctx := s!"GridWorld {codec.label} artifact"
   let o ← Json.object ctx j
 
@@ -132,16 +133,17 @@ def Diff.ofJsonE (codec : Codec β) (j : Json) : Except String (Diff β) := do
 Validate `p` and write it as JSON to `path`, creating parent directories if needed. The file is
 pretty-printed unless `pretty := false`.
 -/
-def Diff.writeJson (codec : Codec β) (path : System.FilePath) (p : Diff β) (pretty : Bool := true) :
+def Artifacts.Diff.writeJson (codec : Codec β) (path : System.FilePath) (p : Diff β)
+    (pretty : Bool := true) :
     IO Unit := do
   IO.ofExcept (codec.validate p)
-  Training.JsonCodec.writeFile path (toJson codec) p pretty
+  Trainer.JsonCodec.writeFile path (toJson codec) p pretty
 
 /-- Read a `Diff` from the JSON file at `path` and validate it. -/
-def Diff.readJson (codec : Codec β) (path : System.FilePath) : IO (Diff β) := do
-  IO.ofExcept (ofJsonE codec (← Json.readFile path))
+def Artifacts.Diff.readJson (codec : Codec β) (path : System.FilePath) : IO (Diff β) := do
+  IO.ofExcept (ofJson codec (← Json.readFile path))
 
-namespace Codec
+namespace Artifacts.Codec
 
 /--
 Greedy policy snapshots: one action per cell in row-major order, cell `(row, col)` at index
@@ -170,7 +172,7 @@ Rollout path snapshots: arrays of positions `(row, col)`. The check requires `ro
 def path : Codec (Nat × Nat) where
   label := "path"
   encode := posArrayToJson
-  decode := posArrayOfJsonE
+  decode := posArrayOfJson
   validate p := do
     let inBounds (pos : Nat × Nat) : Bool :=
       pos.1 < p.height && pos.2 < p.width
@@ -179,6 +181,6 @@ def path : Codec (Nat × Nat) where
     if !(p.after.all inBounds) then
       throw "GridWorld path artifact: `after` contains an out-of-bounds position."
 
-end Codec
+end Artifacts.Codec
 
-end TorchLean.Examples.GridWorld
+end TorchLeanExamples.Models.RL.GridWorld

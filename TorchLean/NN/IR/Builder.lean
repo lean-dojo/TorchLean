@@ -15,15 +15,14 @@ public import TorchLean.NN.IR.Eval
 its position. `input`, `const` and `op` append a graph input, a constant (whose value is the
 payload's constant at the node's id) and a registered operator on a list of references. Each
 returns the reference of every declared output of the appended node, so later nodes can read every
-output of an operator with several outputs. `constant` appends a constant node and records its
+output of an operator with several outputs. `constValue` appends a constant node and records its
 value in a payload, so a graph and its payload are built together.
 
-Appending checks nothing. `build` returns the graph with its outputs only after the structural
-check `Graph.check` accepts it, and `check_build` states that a built graph passes the check.
-`Graph.mlp` builds a graph and its payload from a stack of linear layers, with an activation after
-every layer but the last, and `Graph.check_mlp` states that it passes the check.
-Nothing here checks the payload, the input numbering, or the runtime element types and buffer
-representations of the ports.
+Appending checks nothing. `build` returns the graph with its outputs only after the structural check
+`Graph.check` accepts it, and `check_build` states that a built graph passes the check. `Graph.mlp`
+builds a graph and its payload from a stack of linear layers, with an activation after every layer
+but the last, and `Graph.check_mlp` states that it passes the check. Nothing here checks the
+payload, the input numbering, or the runtime element types and buffer representations of the ports.
 -/
 
 @[expose] public section
@@ -52,7 +51,7 @@ def const (b : Builder) (p : Port) : Builder × Ref :=
 
 /-- Append a constant node holding `v` and return `P` extended by `v` at the node's id, with the
 node's reference. -/
-def constant {α : Type} [Storage α] (b : Builder) (P : Payload α) (v : Op.Value α) :
+def constValue {α : Type} [Storage α] (b : Builder) (P : Payload α) (v : ErasedValue α) :
     Builder × Payload α × Ref :=
   (⟨b.nodes.push (.const v.1)⟩,
     { P with const? := fun m => if m = b.nodes.size then some v else P.const? m },
@@ -98,20 +97,7 @@ formed. -/
 theorem build_ok {b : Builder} {outputs : Array Ref} {g : Graph}
     (hg : (⟨b.nodes, outputs⟩ : Graph) = g) (h : g.WellFormed) : b.build outputs = .ok g := by
   subst hg
-  exact bind_eq_ok.2 ⟨(), Graph.check_ok_iff.2 h, rfl⟩
-
-/-- The payload `constant` returns holds `v` at the appended node's id and agrees with `P` at every
-other id. -/
-theorem constant_const? {α : Type} [Storage α] (b : Builder) (P : Payload α)
-    (v : Op.Value α) (m : Nat) :
-    (b.constant P v).2.1.const? m = if m = b.nodes.size then some v else P.const? m :=
-  rfl
-
-/-- The references `op` returns name the outputs of the appended node, in order. -/
-theorem op_refs {ins outs : List Port} (b : Builder) (o : Op ins outs)
-    (refs : List Ref) :
-    (b.op o refs).2 = (List.range outs.length).map fun k => ⟨b.nodes.size, k⟩ :=
-  rfl
+  exact Except.bind_eq_ok_iff.2 ⟨(), Graph.check_ok_iff.2 h, rfl⟩
 
 end Graph.Builder
 
@@ -127,8 +113,8 @@ def Graph.mlp {α : Type} [Storage α] (activation : Nat → Operator)
   let (b, x) := ({} : Graph.Builder).input 0 (.value [first.inDim])
   let (b, P, y) := layers.zipIdx.foldl (init := (b, ({} : Payload α), x))
     fun (b, P, x) (l, i) =>
-      let (b, P, w) := b.constant P ⟨.value [l.outDim, l.inDim], l.spec.weights⟩
-      let (b, P, c) := b.constant P ⟨.value [l.outDim], l.spec.bias⟩
+      let (b, P, w) := b.constValue P ⟨.value [l.outDim, l.inDim], l.layer.weight⟩
+      let (b, P, c) := b.constValue P ⟨.value [l.outDim], l.layer.bias⟩
       let (b, ys) := b.op
         (Op.linear (lead := []) (inDim := l.inDim) (outDim := l.outDim)) [w, c, x]
       let y := ys.headD x
@@ -145,7 +131,7 @@ theorem Graph.check_mlp {α : Type} [Storage α] {activation : Nat → Operator}
   unfold Graph.mlp at h
   split at h
   · dsimp only at h
-    obtain ⟨g', hb, hg⟩ := bind_eq_ok.1 h
+    obtain ⟨g', hb, hg⟩ := Except.bind_eq_ok_iff.1 h
     simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hg
     exact hg.1 ▸ Graph.Builder.check_build hb
   · simp [throw, throwThe, MonadExceptOf.throw] at h

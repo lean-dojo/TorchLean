@@ -6,7 +6,10 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Op.Pointwise
+public import TorchLean.NN.Op.Pointwise.Everywhere
+public import TorchLean.NN.Op.Pointwise.Domain
+public import TorchLean.NN.Op.Pointwise.Binary
+public import TorchLean.NN.Op.Pointwise.ForwardMode
 public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Op.Table.Elementwise
@@ -50,7 +53,7 @@ pullback is the adjoint of the derivative. -/
 theorem frexp_backward_eq_adjoint (x δ : Tensor ℝ s)
     (hx : ∀ c, x c ≠ 0 ∧ ∀ k : ℤ, |x c| ≠ 2 ^ k) :
     HasFDerivAt (fun y => (((Op.frexp (s := s)).rule? (α := ℝ) |>.get rfl).forward (y, ())).1)
-        (slopeCLM fun c => 1 / 2 ^ frexpExponent (x c)) x ∧
+        (Tensor.slopeCLM fun c => 1 / 2 ^ frexpExponent (x c)) x ∧
       (((Op.frexp (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, (), ())).1 =
         (fderiv ℝ (fun y => (((Op.frexp (s := s)).rule? (α := ℝ) |>.get rfl).forward
           (y, ())).1) x).adjoint δ :=

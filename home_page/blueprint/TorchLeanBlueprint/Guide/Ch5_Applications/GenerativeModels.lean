@@ -5,7 +5,6 @@ import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
-import TorchLean.NN.Data.Synthetic
 import TorchLean.NN.Data.CausalLM
 import TorchLean.NN.Models.KAN
 import TorchLean.NN.Models.CNN
@@ -50,39 +49,54 @@ open TorchLean Backend.Device
 open Diffusion
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
-/-! Guide page: diffusion models, their noise schedules and samplers. -/
+/-! Guide page: diffusion, autoencoders, VAEs, VQ-VAEs, GANs and masked autoencoding. -/
 
 #doc (Manual) "Generative Models" =>
 %%%
 tag := "generative-models"
 %%%
 
-An exact noise prediction need not give an exact reconstruction. In the oracle-denoiser example
-below, the prediction loss is zero, but the sampler run with a denominator floor of `0.5` returns
-`0.467440` from an original value of `0.5`. Supplying the noise ourselves lets us isolate that
-arithmetic before asking what a learned denoiser can do.
+A generative model learns a distribution instead of a function from inputs to labels: given samples
+from a data distribution $`p_{\mathrm{data}}` on an observation space, it should produce new
+samples from (an approximation of) that distribution. The methods on this page differ in where the
+randomness enters and in what the network is trained to predict.
 
-A generative model is useful when the desired output is not a single label attached to an input. An
-image can have many plausible completions, and many images can belong to the same class. Diffusion
-moves between noise levels in observation space; latent models decode a smaller continuous or
-discrete representation. That choice determines what the network consumes, what its loss compares,
-and how a trained network produces a new observation.
+- *Diffusion models* {Informal.citep ddpm2020}[] fix a Markov chain that gradually adds Gaussian
+  noise to the data, $`q(x_t\mid x_{t-1})=\mathcal N(\sqrt{1-\beta_t}\,x_{t-1},\beta_tI)`, and
+  train a network to predict the added noise. Sampling runs the chain backwards from pure noise,
+  using the network at every step; DDIM {Informal.citep ddim2021}[] replaces the random reverse
+  steps by a deterministic sampler that uses the same trained network.
+- *Latent-variable models* encode an observation $`x` into a smaller representation $`z` and
+  decode it again. A variational autoencoder {Informal.citep vae2014}[] puts a prior $`p(z)` and an
+  approximate posterior $`q_\phi(z\mid x)` on a continuous latent and maximizes a lower bound on
+  the likelihood; a VQ-VAE {Informal.citep vqvae2017}[] uses a discrete latent drawn from a
+  learned codebook.
+- *Adversarial models* train a generator against a discriminator and never write down a
+  likelihood. TorchLean uses the least-squares objective of {Informal.citet lsgan2017}[].
+- *Masked autoencoding* {Informal.citep mae2022}[] hides part of each input and trains a model to
+  reconstruct it. It is a self-supervised objective rather than a sampler, and it appears here
+  because its loss is a reconstruction loss, like the autoencoders'.
 
-The latent-model examples keep their inputs small enough to calculate a KL term or codebook loss by
-hand. The command-line and PyTorch transcripts are separate runs and include the commands that
-produced them.
+For each method we give the objective, the TorchLean definitions that compute it, small
+evaluations that can be checked by hand, and the theorems we have: the recursion of the cumulative
+schedule, the Lipschitz bound for an Euler sampler step, nonnegativity of the VAE's KL term and its
+equality case, existence of a nearest code in a VQ-VAE codebook, and the discriminator loss at
+perfect scores. Every random quantity (diffusion noise, reparameterization noise, the choice of
+code) is an argument of the functions involved, so the arithmetic can be studied separately from
+the random number generator. The command-line and PyTorch transcripts are separate runs and show
+the commands that produced them.
 
 # Implementation Layers
 
-Three layers appear in these examples. Apart from the commands and `TorchLean/NN/Latent.lean`, their
-modules sit in `TorchLean/NN/Models`, and the table gives paths relative to it. The module, not the
-directory, distinguishes the code a command runs from the definitions a theorem concerns:
+The code is organized in three layers. Apart from the commands and `TorchLean/NN/Latent.lean`,
+their modules are in `TorchLean/NN/Models`, and the table gives paths relative to it. The module,
+not the directory, separates the code a command runs from the definitions a theorem is about:
 
 :::table +header
 *
   * Layer
   * Location
-  * What it gives you
+  * Contents
 *
   * runnable API
   * `Generative.lean`, `Diffusion/NoisePredictor.lean`, and `TorchLeanExamples/Models/Generative`
@@ -90,33 +104,40 @@ directory, distinguishes the code a command runs from the definitions a theorem 
 *
   * executable spec
   * `Diffusion.lean`, `Diffusion/Schedule.lean`, `Diffusion/ForwardProcess.lean`,
-    `Diffusion/ReverseDDPM.lean`, `Diffusion/ReverseDDIM.lean`, `Diffusion/PFODE.lean`,
-    `Diffusion/ImageDDIM.lean`, `Diffusion/Loss.lean`, `VAE.lean`, `VQVAE.lean`, `GAN.lean`, and
-    `TorchLean/NN/Latent.lean`
+    `Diffusion/ReverseDDPM.lean`, `Diffusion/PFODE.lean`, `Diffusion/ImageDDIM.lean`,
+    `Diffusion/Loss.lean`, `VAE.lean`, `VQVAE.lean`, `GAN.lean`, and `TorchLean/NN/Latent.lean`
   * scalar-parametric model definitions, total and side-effect free
 *
   * theory
-  * `Diffusion/Samplers.lean`, `Diffusion/ImageDDIM/Training.lean`, `VAE/Elbo.lean`,
-    `VQVAE/Loss.lean`, and `GAN/Loss.lean`
+  * `Diffusion/Samplers.lean`, `Diffusion/ImageDDIM/Training.lean`,
+    `Diffusion/ForwardProcess/Gaussian.lean`, `VAE/Elbo.lean`, `VQVAE/Loss.lean`, `GAN/Loss.lean`,
+    and `GAN/Sequential.lean`
   * theorems, in Mathlib's vocabulary, about the spec-layer or real-valued objects
 :::
 
 Spec-layer functions are executable, and most evaluations below call them at `Float`. Relating
-those values to a training run requires matching the definitions and scalar arithmetic, then
-accounting for any implementation refinement.
+those values to a training run requires matching the definitions and the scalar arithmetic, and
+then accounting for any implementation refinement.
 
 # Noise Schedules
 
-Diffusion needs a variance schedule before it needs a network. Let $`\beta_t` be the per-step
-variance, $`\alpha_t=1-\beta_t`, and
+A diffusion model is defined by its variance schedule before any network is involved. Let
+$`\beta_t` be the per-step variance, $`\alpha_t=1-\beta_t`, and
 
 $$`\bar\alpha_t=\prod_{s=0}^{t}\alpha_s.`
+
+The noisy state at step $`t` multiplies the clean signal by $`\sqrt{\bar\alpha_t}` and the noise by
+$`\sqrt{1-\bar\alpha_t}` (the closed form is in the forward-noising section below). The squares of
+the two multipliers add to one, so when the clean data and the independent noise both have unit
+variance, so does every noisy state; this is why such schedules are called variance-preserving.
+The statement is about variances, not about the magnitude of individual pixels or of a particular
+noise tensor. The decreasing coefficients $`\bar\alpha_t` measure how much of the signal is left.
 
 The runnable layer computes the cumulative coefficients in one pass:
 
 ```lean (name := genAlphaBars)
--- Five variances produce five noisy-state coefficients in
--- the runnable convention.
+-- Five variances give five noisy-state coefficients in the
+-- runnable convention.
 #eval (Schedule.linear 5 0.1 0.5).map
   (fun s => s.alphaBars)
 ```
@@ -124,13 +145,12 @@ The runnable layer computes the cumulative coefficients in one pass:
 Except.ok [0.900000, 0.720000, 0.504000, 0.302400, 0.151200]
 ```
 
-Here the betas are $`0.1,0.2,0.3,0.4,0.5`, so the coefficients are the running products $`0.9`,
-$`0.9\cdot 0.8`, $`0.9\cdot 0.8\cdot 0.7`, and so on. PyTorch spells the same computation with
-`cumprod` {Informal.citep pytorch2019}[]:
+The betas are $`0.1,0.2,0.3,0.4,0.5`, so the coefficients are the running products $`0.9`,
+$`0.9\cdot 0.8`, $`0.9\cdot 0.8\cdot 0.7`, and so on, down to a signal multiplier of
+$`\sqrt{0.1512}` at the last step. PyTorch writes the same computation with `cumprod`
+{Informal.citep pytorch2019}[]:
 
 ```
-# Keep the per-step schedule fixed while comparing
-# cumulative products.
 betas = torch.linspace(0.1, 0.5, 5)
 print(torch.cumprod(1.0 - betas, 0).tolist())
 ```
@@ -140,24 +160,22 @@ print(torch.cumprod(1.0 - betas, 0).tolist())
  0.30239999294281006, 0.15119999647140503]
 ```
 
-Both outputs agree to the precision each side prints: TorchLean evaluated in Lean's `Float`
-(binary64), and the transcript above is binary32.
+The two agree to the precision each side prints; the Lean values are computed in `Float`
+(binary64) and the PyTorch transcript in binary32.
 
-For this variance-preserving process, cumulative coefficients must stay in $`[0,1]` and must not
-increase. TorchLean's diffusion code guards square roots by applying `max x 0` first, in
-`sqrtNonneg` from {src "TorchLean/NN/Models/Diffusion.lean"}[the spec], which the
-runnable noising and DDIM steps call. A negative finite input to that guarded expression therefore
-becomes zero before the square root is taken (a property of the guard, not of native `Float.sqrt`).
-But clamping alone would conceal an invalid schedule, so the runnable constructor validates the
-coefficients:
+For a variance-preserving process the cumulative coefficients must lie in $`[0,1]` and must not
+increase. TorchLean's diffusion code guards its square roots with `sqrtNonneg` from
+{src "TorchLean/NN/Models/Diffusion.lean"}[the spec], which applies `max x 0` first and is called
+by the runnable noising and DDIM steps. A negative finite argument therefore becomes zero before
+the square root is taken (a property of the guard, not of native `Float.sqrt`). Clamping alone
+would hide an invalid schedule, so the runnable constructor also validates the coefficients:
 
 ```lean (name := genSchedErrors)
--- Reject invalid variances and coefficients that would
--- increase the retained signal.
+-- A negative variance, and coefficients that increase.
 #eval (Schedule.linear 5 (-0.5) 0.5).map
   (fun s => s.alphaBars)
 
-#eval (Schedule.from
+#eval (Schedule.create
     ([0.5, 0.9] : Tensor Float [2])).map
   (fun s => s.alphaBars)
 ```
@@ -168,17 +186,15 @@ Except.error "Diffusion.Schedule: beta start must be in [0, 1)"
 Except.error "Diffusion.Schedule: cumulative coefficients must be nonincreasing"
 ```
 
-`Schedule` has a private constructor, so its public constructors validate the coefficient tensor at
-the boundary. Downstream functions can use that validated schedule, but they keep their local
-numerical guards, including clamping square-root arguments and guarding division in DDIM.
+`Schedule` has a private constructor, so every value of the type has passed the validation of a
+public constructor. Downstream functions keep their local numerical guards anyway, including the
+clamped square-root arguments and the guarded division in DDIM.
 
-Two conveniences come with the validated schedule. Timesteps cycle, so a training loop can pass its
-own step counter without a modulus, and the normalized time that feeds the network's time channel
-is derived from the same index:
+Timesteps cycle, so a training loop can pass its own step counter without reducing it, and the
+normalized time fed to the network's time channel is derived from the same index:
 
 ```lean (name := genSchedUse)
--- The training counter cycles through the schedule, and
--- time is normalized after indexing.
+-- The training counter cycles through the schedule.
 #eval show IO Unit from do
   let sched ← IO.ofExcept
     (Schedule.linear 5 0.1 0.5)
@@ -195,31 +211,22 @@ index 7     = 2
 alphaBar 7  = 0.504000
 ```
 
-Step seven reuses timestep two because $`7 \bmod 5 = 2`. Cycling lets the loop treat "step" as a
-global counter, so a run with
-`--steps 1000` and `--T 20` is well defined.
-
-These decreasing coefficients describe how much of the original signal remains (before any weights
-have been trained). At the first printed coefficient, the multiplier on the signal is
-$`\sqrt{0.9}`. By the last it is $`\sqrt{0.1512}`. On the noise side, the complementary square root
-controls the multiplier. Their squares add to one, which explains the variance-preserving
-terminology when the clean data and independent noise each have unit variance. That terminology
-doesn't say that every individual pixel, or every realized noise tensor, has unit magnitude.
+Step seven reuses timestep two because $`7 \bmod 5 = 2`, so the step can be a global counter and a
+run with `--steps 1000` and `--T 20` is well defined.
 
 ## Schedule Indexing Conventions
 
-The spec layer uses a different index convention. Printing both the per-step variances and their
-cumulative coefficients makes the distinction visible:
+The spec layer indexes the schedule differently, which shows when the per-step variances and the
+cumulative coefficients are printed together:
 
 ```lean (name := genSpecSched)
--- Include the clean state at index zero when inspecting the
--- specification schedule.
+-- Index zero is the clean state.
 def genSched : VPSchedule Float 4 :=
   VPSchedule.linear 4 0.1 0.5
 
 #eval genSched.betas
 
-#eval genSched.alphaBarTensor
+#eval (List.finRange 5).map genSched.alphaBar
 ```
 ```leanOutput genSpecSched
 [0.100000, 0.233333, 0.366667, 0.500000]
@@ -228,39 +235,38 @@ def genSched : VPSchedule Float 4 :=
 [1.000000, 0.900000, 0.690000, 0.437000, 0.218500]
 ```
 
-Four betas give five cumulative coefficients, because the spec sets $`\bar\alpha_0=1` and defines
-$`\bar\alpha_{t+1}=\bar\alpha_t\alpha_t` (a product over $`s<t`). In the runnable layer,
-$`\bar\alpha_t` is the product over $`s\le t`, so its first entry is already $`1-\beta_0`. Both are
-standard, and both are self-consistent. That relationship is recorded in the image-sampling
-specification. In {src "TorchLean/NN/Models/Diffusion/ImageDDIM.lean"}[`ImageDDIM.lean`],
-`VPSchedule.noisyAlphaBars` drops the clean-state entry, and `ImageDDIM.alphaBar_noisyAlphaBars`
-proves that putting it back recovers the original cumulative coefficient at every state index. Then
-the API bridge's `schedule_alphaBar_eq` accounts for the runnable schedule's cyclic training index.
-The shift belongs in the correspondence, not in an informal convention a caller must remember.
+Four betas give five cumulative coefficients, because the spec sets $`\bar\alpha_0=1` for the
+clean state and $`\bar\alpha_{t+1}=\bar\alpha_t\alpha_t` (a product over $`s<t`). The runnable
+table holds only the noisy states, with entry $`t` the product over $`s\le t`, so its first entry
+is already $`1-\beta_0`. Both layers read the same table in the same way. In
+{src "TorchLean/NN/Models/Diffusion/Schedule.lean"}[`Schedule.lean`], `VPSchedule.noisyAlphaBars`
+computes the table with one `cumprod` of the $`\alpha_t`, and `stateAlphaBar` reads state $`t` of
+a table, with $`\bar\alpha_0=1` in front. `VPSchedule.alphaBar`, the image sampler and the
+runnable `Schedule.alphaBar` (at the noisy state of its cyclic training index) all read their
+coefficients through it, and `VPSchedule.alphaBar_succ` proves the recursion. The index shift is
+in that single lookup instead of being a convention every caller has to remember.
 
-This correspondence starts from matching coefficient tables. The runnable `Schedule.linear`
-builds its table from `VPSchedule.linear`: after validating the endpoints, it takes the running
-products of that schedule's $`\alpha_t` in one `cumprod` pass. A one-step schedule therefore has
-$`\beta_0=\beta_{\mathrm{start}}` in both layers. A schedule loaded with `Schedule.from` is related
-to a spec schedule only through its table.
+The correspondence between the layers starts from matching coefficient tables. The runnable
+`Schedule.linear` validates the endpoints and then stores the `noisyAlphaBars` of
+`VPSchedule.linear`, so a one-step schedule has $`\beta_0=\beta_{\mathrm{start}}` in both layers.
+A schedule loaded with `Schedule.create` is related to a spec schedule only through its table.
 
 # Forward Noising
 
-The DDPM forward process can jump to any timestep in one step
-{Informal.citep ddpm2020}[]:
+Composing the Gaussian transitions $`q(x_t\mid x_{t-1})` gives a closed form for the noisy state
+at any timestep, so the forward process can jump there in one step {Informal.citep ddpm2020}[]:
 
 $$`x_t
 =\sqrt{\bar\alpha_t}\,x_0
 +\sqrt{1-\bar\alpha_t}\,\epsilon,
 \qquad \epsilon\sim\mathcal N(0,I).`
 
-We use `Diffusion.sample` for both cases: give it a seed to draw reproducible noise, or pass
+We use `Diffusion.trainingSample` for both cases: give it a seed to draw reproducible noise, or pass
 `noise := ...` to use a tensor we already have. The training sample pairs the noised image (with
 its time channel attached) against the noise that produced it:
 
 ```lean (name := genForward)
--- A one-channel, two-pixel image makes both the noise and
--- added time channel visible.
+-- A one-channel image of two pixels.
 def genClean : Tensor Float [1, 1, 2] := [[[0.5, -0.25]]]
 def genNoise : Tensor Float [1, 1, 2] := [[[1.0, -1.0]]]
 
@@ -268,7 +274,7 @@ def genNoise : Tensor Float [1, 1, 2] := [[[1.0, -1.0]]]
   let sched ← IO.ofExcept
     (Schedule.linear 5 0.1 0.5)
   let sample :=
-    Diffusion.sample [1]
+    Diffusion.trainingSample [1]
       ([2] : Tensor Nat [1]) sched genClean 2
       (noise := genNoise)
   IO.println s!"input  = {sample.input}"
@@ -279,19 +285,18 @@ input  = [[[1.059237, -0.881755], [0.500000, 0.500000]]]
 target = [[[1.000000, -1.000000]]]
 ```
 
-Read the input as a one-image batch with two channels over a two-pixel row. Its first channel is
-$`x_2`, and the second is the constant $`0.5` (the normalized timestep broadcast across the
-pixels). The target is the unchanged noise: this is epsilon prediction, so the network's job
-is to recover $`\epsilon`, not the clean image.
+The input is a one-image batch with two channels over a row of two pixels. The first channel is
+$`x_2`, and the second is the constant $`0.5`, the normalized timestep broadcast across the pixels.
+The target is the noise itself: this is epsilon prediction, in which the network is trained to
+recover $`\epsilon` rather than the clean image.
 
-For the first pixel, $`\bar\alpha_2=0.504`. Its clean-image contribution is
-$`\sqrt{0.504}\cdot0.5\approx0.354965`, and its noise contribution is
-$`\sqrt{0.496}\cdot1\approx0.704273`. Their sum, before the terms are rounded for display, is
-approximately $`1.059237`. PyTorch agrees on both entries:
+For the first pixel, $`\bar\alpha_2=0.504`, the clean-image contribution is
+$`\sqrt{0.504}\cdot0.5\approx0.354965` and the noise contribution is
+$`\sqrt{0.496}\cdot1\approx0.704273`. Their sum, before rounding for display, is approximately
+$`1.059237`. PyTorch gives the same two entries:
 
 ```
-# Reconstruct the two pixel values before appending any
-# model-conditioning channel.
+# The two noisy pixel values, without the time channel.
 x0 = torch.tensor([0.5, -0.25])
 eps = torch.tensor([1.0, -1.0])
 a = torch.tensor(0.504)
@@ -302,12 +307,10 @@ print((a.sqrt() * x0 + (1 - a).sqrt() * eps).tolist())
 [1.0592373609542847, -0.8817553520202637]
 ```
 
-A separate reusable function adds the time channel, which is why the denoiser input has one channel
-more than the data:
+A separate function appends the time channel, which is why the denoiser input has one channel more
+than the data:
 
 ```lean (name := genTimeChannel)
--- Preserve the image channel and append a spatially
--- constant timestep channel.
 #eval Diffusion.appendTimeChannel [1]
   ([2] : Tensor Nat [1]) genClean 0.5
 ```
@@ -323,24 +326,23 @@ B\times C\times S.`
 
 The builders in
 {src "TorchLean/NN/Models/Diffusion/NoisePredictor.lean"}[
-`TorchLean/NN/Models/Diffusion/NoisePredictor.lean`] are
-indexed by the config, so `genConf.inputShape [1]` and `genConf.outputShape [1]` below compute this
-contract from the same configuration that builds the network.
+`TorchLean/NN/Models/Diffusion/NoisePredictor.lean`] are indexed by the configuration, so
+`genConf.inputShape [1]` and `genConf.outputShape [1]` below compute this contract from the same
+configuration that builds the network.
 
-With the time channel, the network gets information that the corrupted pixels can't reliably supply
-on their own. A given observed pixel value can arise from a clean dark pixel with little noise or
-from a brighter pixel with a larger negative perturbation. Conditioning on the scheduled noise
-level lets one network learn different corrections for those cases. Here time is repeated at every
-spatial position, so ordinary convolutions can access it alongside each image patch. Only the
-injected noise goes into the target, and the model isn't asked to reproduce its own time channel.
+The time channel carries information that the noisy pixels don't determine. The same observed value
+can come from a dark clean pixel with little noise or from a brighter pixel with a larger negative
+perturbation, and conditioning on the noise level lets one network learn different corrections
+for the two cases. Because the time is repeated at every spatial position, ordinary convolutions
+see it next to every image patch. The target contains only the injected noise, not the time
+channel.
 
 ## Seeded Noise Generation
 
 `normalNoise` takes a seed and a step as arguments:
 
 ```lean (name := genNoiseKey)
--- Hold the seed fixed and advance the step to select
--- another reproducible noise tensor.
+-- The same seed at two steps.
 #eval (Diffusion.normalNoise (shape := [4]) 2026 0 :
   Tensor Float [4])
 
@@ -354,23 +356,26 @@ injected noise goes into the target, and the model isn't asked to reproduce its 
 [-0.711314, -0.448065, 0.971581, 1.495110]
 ```
 
-Reusing a `(seed, step)` pair reproduces the same tensor. Its key is `Random.keyOf seed step`, which
-applies `splitmix64` to `seed + step * Random.counterStep` in `UInt64`. Two distinct seeds at most
-`10 ^ 5` apart give `splitmix64` the same input only at steps at least `87435955166711` apart.
-Above, the two step values give different tensors (although distinct keys aren't guaranteed to do
-so). Replaying a whole training run also requires its data, configuration, checkpoint state, and
-backend behavior.
+The same `(seed, step)` pair always gives the same tensor. Its key is `Random.keyOf seed step`,
+which applies `splitmix64` to `seed + step * Random.counterStep` in `UInt64`. Two distinct seeds at
+most `10 ^ 5` apart give `splitmix64` the same input only at steps at least `87435955166711`
+apart. The two steps above give different tensors, although distinct keys aren't guaranteed to.
+Replaying a whole training run also requires its data, configuration, checkpoint state and backend
+behavior.
 
-Supplying the noise to `Diffusion.sample` ourselves lets us study the noising formula independently
-of the generator. In {ref "probability-and-gradients"}[the probability chapter], the formal
-Gaussian law concerns measures. No proof connects that law to the generator's output bits.
+Because the noise can be passed to `Diffusion.trainingSample` directly, the noising formula can be
+studied without the generator. The formal Gaussian law of the forward transition, in
+`Diffusion/ForwardProcess/Gaussian.lean` and on the page on
+{ref "probability-and-gradients"}[probability and gradients], is a statement about measures; no
+proof connects that law to the bits the generator produces.
 
 # Reverse Sampling
 
-Deterministic DDIM sampling reads the forward formula backwards
-{Informal.citep ddim2021}[]. From $`x_t` and a predicted noise $`\widehat\epsilon_t`, estimate the
-clean image, apply a postprocessor $`P`, and remix it at the previous timestep. For coefficients
-in $`[0,1]`, the runnable step `ImageDDIM.stepFromEps` uses
+Deterministic DDIM sampling inverts the closed form of the forward process step by step
+{Informal.citep ddim2021}[]. From $`x_t` and a predicted noise $`\widehat\epsilon_t` it estimates
+the clean image, applies a postprocessor $`P`, and mixes the estimate with the same predicted noise
+at the previous timestep. For coefficients in $`[0,1]`, the runnable step `ImageDDIM.stepFromEps`
+computes
 
 $$`d_t=\begin{cases}
 \sqrt{\bar\alpha_t}&\text{if }\sqrt{\bar\alpha_t}>\delta,\\
@@ -385,21 +390,20 @@ $$`x_{t-1}
 =\sqrt{\bar\alpha_{t-1}}\,P(\widehat x_0)
 +\sqrt{1-\bar\alpha_{t-1}}\,\widehat\epsilon_t.`
 
-The runnable example passes $`\delta=10^{-12}`, and the default postprocessor is
-$`P(x)=\operatorname{clip}(x,-1,1)`. A custom postprocessor must return the same tensor shape.
-Postprocessing changes the reconstructed image before remixing, while the noise prediction in the
-second term stays the one supplied by the caller. `ImageDDIM.sample` passes the chosen
-postprocessor and floor to every step. Use `start := some index` to start from a particular
-schedule entry instead of the last one.
+Here $`\delta` is a floor on the denominator. The runnable example passes $`\delta=10^{-12}`, and
+the default postprocessor is $`P(x)=\operatorname{clip}(x,-1,1)`. A custom postprocessor must
+return a tensor of the same shape. Postprocessing changes the reconstructed image before the
+remixing, while the noise in the second term is the prediction supplied by the caller.
+`ImageDDIM.sample` passes the chosen postprocessor and floor to every step, and
+`start := some index` starts it from a given schedule entry instead of the last one.
 
-To test this formula, supply the noise that was used. Over real arithmetic, with a positive signal
-coefficient and an inactive denominator floor, $`\widehat x_0` is exactly $`x_0`. If clipping also
-leaves that value unchanged, one step from $`t` to a timestep with
-$`\bar\alpha_{t-1}=1` should return the original image:
+The formula can be tested by supplying the noise that was actually used. Over the reals, with a
+positive signal coefficient and an inactive floor, $`\widehat x_0` is exactly $`x_0`. If clipping
+also leaves it unchanged, one step from $`t` to a timestep with $`\bar\alpha_{t-1}=1` returns the
+original image:
 
 ```lean (name := genDdimPrev)
--- Compare an exact noise prediction with a deliberately
--- oversized prediction.
+-- The exact noise, then a prediction three times too large.
 #eval show IO Unit from do
   let sched ← IO.ofExcept
     (Schedule.linear 5 0.1 0.5)
@@ -418,20 +422,20 @@ recovered = [[[0.500000, -0.250000]]]
 bad eps   = [[[-1.000000, 1.000000]]]
 ```
 
-The middle line recovers the input to the printed precision. In the last line, a noise prediction
-three times too large drives $`\widehat x_0` outside the data range, so clipping returns the
-endpoints $`-1` and $`1`. Clamping bounds the image estimate without correcting the inaccurate
-noise prediction. This prevents large channel values from propagating through the reverse process,
-but a saturated output can still indicate a poor denoiser.
+The middle line recovers the input to the printed precision. In the last line the oversized noise
+prediction drives $`\widehat x_0` outside the data range, and clipping returns the endpoints $`-1`
+and $`1`. Clipping bounds the image estimate but doesn't correct the noise prediction: it keeps
+large values from propagating through the reverse process, and a saturated output can still be a
+sign of a poor denoiser.
 
-For this example, the destination coefficient is one. Its noise multiplier is therefore zero,
-so the printed result exposes the clipped clean estimate directly. At an intermediate destination,
-the same estimate would be mixed with a nonzero amount of predicted noise. This is why a
-one-step reconstruction and a full reverse trajectory answer different questions: the latter
-feeds each resulting sample back into a denoiser at another noise level.
+Since the destination coefficient here is one, its noise multiplier is zero and the result is the
+clipped clean estimate itself. At an intermediate destination the estimate would be mixed with a
+nonzero amount of predicted noise. A one-step reconstruction and a full reverse trajectory are
+therefore different tests, because the trajectory feeds each sample back into the denoiser at
+another noise level.
 
-For an image representation with a different range, we can supply another postprocessor. With
-identity postprocessing, a clean estimate of two remains two:
+For images with a different range, another postprocessor can be supplied. With the identity, a
+clean estimate of two stays two:
 
 ```lean (name := genDdimPostprocess)
 #eval ImageDDIM.stepFromEps 1e-8 1.0 1.0
@@ -442,24 +446,24 @@ identity postprocessing, a clean estimate of two remains two:
 [2.000000]
 ```
 
-The runnable sampler `ImageDDIM.sample` calls this `ImageDDIM.stepFromEps` at every step, so the
-evaluations above use the same `Float` operations, in the same order, as the example's sampler.
-The step places no positivity condition on the floor: choosing zero or a negative value gives no
-safe-division guarantee. The forward-noising theorem in
+The runnable sampler `ImageDDIM.sample` calls `ImageDDIM.stepFromEps` at every step, so these
+evaluations perform the same `Float` operations, in the same order, as the example's sampler. The
+step puts no positivity condition on the floor, and a zero or negative floor gives no safe-division
+guarantee. The forward-noising theorem in
 {src "TorchLean/NN/Models/Diffusion/ImageDDIM/Training.lean"}[the image-DDIM bridge] identifies
-the training input, including its appended time channel, when the coefficient tables agree. Neither
-the step nor that theorem asserts that floating-point cancellation exactly recovers every clean
-image.
+the training input, including its appended time channel, when the coefficient tables agree.
+Neither the step nor that theorem claims that floating-point cancellation recovers every clean
+image exactly.
 
 ## The Denominator Floor in the Reverse Loop
 
-`ImageDDIM.sample` runs the whole reverse loop, and its predictor is an argument. We can pass an
-oracle that returns the exact noise, run the four steps of `genSched`, and see whether the data
-comes back. The second run raises the floor $`\delta` from the runnable $`10^{-12}` to $`0.5`:
+An exact noise prediction doesn't by itself guarantee an exact reconstruction. `ImageDDIM.sample`
+runs the whole reverse loop and takes the predictor as an argument, so we can pass an oracle that
+returns the exact noise and run the four steps of `genSched`. The second run raises the floor
+$`\delta` from the runnable $`10^{-12}` to $`0.5`:
 
 ```lean (name := genOracle)
--- Fix the denoiser output so the reverse loop isolates the
--- sampler arithmetic.
+-- A fixed denoiser output isolates the sampler arithmetic.
 def genFlat : Tensor Float [3] := [0.5, -0.25, 0.0]
 
 def genEps : Tensor Float [3] := [1.0, -1.0, 2.0]
@@ -492,23 +496,24 @@ floor 0.5 = [0.467440, -0.233720, 0.000000]
 loss      = 0.000000
 ```
 
-In the last line, the epsilon-prediction loss is zero, as it must be for a perfect denoiser. At the
+The epsilon-prediction loss in the last line is zero, as it must be for a perfect denoiser. At the
 runnable floor the loop returns the data to the printed precision: every square root in this
-schedule exceeds $`10^{-12}`, so each step divides by $`\sqrt{\bar\alpha_t}` and the sole error is
+schedule exceeds $`10^{-12}`, so each step divides by $`\sqrt{\bar\alpha_t}` and the only error is
 rounding.
 
-The floor $`0.5` is active at the first step, where
+With the floor $`0.5`, the same zero-loss oracle returns $`0.467440` for the original value
+$`0.5`. The floor is active at the first step, where
 $`\sqrt{\bar\alpha_4}=\sqrt{0.2185}\approx0.467440`. There $`d_4=0.5`, which multiplies the clean
-estimate by $`0.467440/0.5\approx0.934880`. The three later square roots exceed the floor, so each
-later step reconstructs, from the exact noise, the scaled estimate it receives, and the shrinkage
-reaches the output unchanged. When $`0<\sqrt{\bar\alpha_t}\le\delta`, the floor multiplies that
-step's estimate, before the clip, by $`\sqrt{\bar\alpha_t}/\delta`.
+estimate by $`0.467440/0.5\approx0.934880`. The three later square roots exceed the floor, so
+each later step reconstructs, from the exact noise, the scaled estimate it receives, and the
+shrinkage reaches the output unchanged. In general, when $`0<\sqrt{\bar\alpha_t}\le\delta`, the
+floor multiplies that step's estimate, before the clip, by $`\sqrt{\bar\alpha_t}/\delta`.
 
 ## Sampler Stability Bounds
 
-That floor example compares two settings of one step, while the sampler bounds in
-{src "TorchLean/NN/Models/Diffusion/Samplers.lean"}[`Samplers.lean`] hold one step map fixed and
-ask how far apart it can send two inputs. For an Euler update at a fixed time $`t` and step size
+The floor example compares two settings of one step. The sampler bounds in
+{src "TorchLean/NN/Models/Diffusion/Samplers.lean"}[`Samplers.lean`] instead fix one step map and
+bound how far apart it can send two inputs. For an Euler update at a fixed time $`t` with step size
 $`\Delta t`, write $`E(x)=x+\Delta t\,f(x,t)`. If the vector field $`f` is $`L`-Lipschitz at that
 time, the triangle inequality gives
 
@@ -518,37 +523,37 @@ $$`\begin{aligned}
 &\le (1+|\Delta t|L)\|x-y\|_2.
 \end{aligned}`
 
-Thus inputs a distance $`\delta` apart emerge no farther than $`(1+|\Delta t|L)\delta` apart.
-`eulerStep_l2_lipschitz` proves this bound over the reals, with the Lipschitz
-bound on the vector field as its hypothesis.
+So two inputs at distance $`r` are mapped to points at most $`(1+|\Delta t|L)r` apart.
+`eulerStep_l2_lipschitz` proves this bound over the reals for every vector field, time and step
+size, with the Lipschitz bound on the vector field at that time as its hypothesis.
 
 For DDIM, `ImageDDIM.stepSystem_contracts_of_step_contracts` assumes a contraction bound for the
-image step at one index, with a pure predictor, and carries that bound into its `Dynamics.System`
-wrapper `ImageDDIM.stepSystem`. It does not prove that the step contracts or compose the changing
-timesteps of `ImageDDIM.sample`. Applying either result requires a bound for the particular model
-and step being used.
+image step at one index, with a pure predictor, and carries it over to the `Dynamics.System`
+wrapper `ImageDDIM.stepSystem`. It doesn't prove that the step contracts, and it doesn't compose
+the changing timesteps of `ImageDDIM.sample`. Applying either result requires a bound for the
+particular model and step.
 
-A useful stability estimate must also make its timestep dependence visible. Even if a model has a
-uniform Lipschitz bound, the coefficient multiplying its prediction can change strongly near a
-small cumulative signal coefficient. A bound for one comfortably conditioned timestep doesn't
-establish the same constant near the end of a schedule. In the oracle example, the prediction is
-fixed to study arithmetic, while a learned denoiser introduces input sensitivity as a separate
-quantity that these hypotheses must control.
+A useful stability estimate also has to show its dependence on the timestep. Even with a uniform
+Lipschitz bound on the model, the coefficient multiplying its prediction can grow quickly when the
+cumulative signal coefficient is small, so a constant for one well-conditioned timestep doesn't
+carry over to the end of a schedule. In the oracle example the prediction is fixed in order to
+study the arithmetic; a learned denoiser adds its own input sensitivity, which these hypotheses
+have to control.
 
 # Denoiser Architecture
 
-An ordinary TorchLean model predicts $`\widehat\epsilon`. Its architecture is described by a
-config, and the config computes the input and output shapes, so the extra time channel can't be
-forgotten:
+The denoiser is an ordinary TorchLean model that predicts $`\widehat\epsilon`. Its architecture is
+described by a configuration, which also computes the input and output shapes, including the extra
+time channel:
 
 ```lean (name := genConfShapes)
--- RGB data needs a fourth input channel for time, but still
--- predicts three noise channels.
+-- RGB data plus one time channel in, three noise channels
+-- out.
 def genConf : nn.NoisePredictor.Config 2 :=
   { dataChannels := 3
     spatial := [2, 2]
     hiddenChannels := 2
-    kernelRadius := [1, 1] }
+    kernelRadius := ![1, 1] }
 
 #eval (genConf.inputShape [1], genConf.outputShape [1])
 ```
@@ -561,12 +566,10 @@ channel for each of the three data channels. A kernel radius of one gives every 
 $`3\times3` same-padding kernel, which preserves the pixel grid through each residual branch.
 
 The reusable constructor is
-{src "TorchLean/NN/Models/Diffusion/NoisePredictor.lean"}[`nn.NoisePredictor.residual`].
-Building it gives a parameter list that exposes the six convolutions:
+{src "TorchLean/NN/Models/Diffusion/NoisePredictor.lean"}[`nn.NoisePredictor.residual`], and its
+parameter list shows six convolutions:
 
 ```lean (name := genDenoiserShapes)
--- Inspect convolution parameters separately from the image
--- and batch dimensions.
 abbrev genIn : Shape := genConf.inputShape [1]
 abbrev genOut : Shape := genConf.outputShape [1]
 
@@ -580,17 +583,15 @@ def genDenoiser : nn.Builder (nn.Sequential genIn genOut) :=
  [2, 2, 3, 3], [2], [2, 2, 3, 3], [2], [3, 2, 3, 3], [3]]
 ```
 
-Six convolutions with their biases: a stem taking four channels to two, four hidden convolutions
-inside two residual blocks, and an output convolution back to three channels. Nothing in that list
-depends on the image size, because a convolution's parameters don't. Running the denoiser once on a
-constant input confirms the output shape and measures the initial prediction:
+These are a stem from four channels to two, four hidden convolutions in two residual blocks and an
+output convolution back to three channels, each with its bias. None of the shapes depends on the
+image size, since a convolution's parameters don't. One forward pass on a constant input gives the
+output shape and the initial prediction:
 
 ```lean (name := genDenoiserRun)
--- Initialize once and run a constant input through the
--- complete denoiser.
 #eval do
   let m ← nn.Module.instantiate (nn.build 7 genDenoiser)
-    { device := cpu }
+    { backend := .maintained cpu }
   m.eval
   let out ← m.forward (Tensor.full genIn 0.25)
   IO.println s!"{out}"
@@ -601,28 +602,27 @@ constant input confirms the output shape and measures the initial prediction:
   [[-0.000220, -0.001236], [-0.001358, -0.000401]]]]
 ```
 
-For seed 7 and this constant input, every displayed prediction is near zero. That observation is
-specific to the initialized model and input: a residual skip connection alone wouldn't explain a
-near-zero output. Training updates the parameters through the same model interface used in
-{ref "modern-models"}[the architecture chapter].
+For seed 7 and this constant input every printed prediction is close to zero. That is a property
+of this initialization and input; the residual skip connections alone wouldn't explain it.
+Training updates the parameters through the same model interface as for the architectures on
+{ref "modern-models"}[Modern Models].
 
-Because the residual constructor is parameterized by spatial rank, a single definition serves one,
-two, or three spatial axes. It has no downsampling, upsampling, multi-scale skip concatenation,
-attention blocks, or learned timestep embeddings. The example also has no exponential moving
-average of the weights. Those choices limit comparisons with diffusion systems that use a
-multiscale U-Net and weight averaging.
+The constructor is parameterized by the spatial rank, so one definition serves one, two or three
+spatial axes. It has no downsampling, upsampling, multiscale skip concatenation, attention blocks
+or learned timestep embeddings, and the example keeps no exponential moving average of the
+weights. Comparisons with diffusion systems built on a multiscale U-Net with weight averaging are
+limited accordingly.
 
-# Diffusion Training And Sampling
+# Diffusion Training and Sampling
 
-We maintain a {src "TorchLeanExamples/Models/Generative/Diffusion.lean"}[`Diffusion` command] that
-supports prepared CIFAR-10 arrays and converted $`64\times64` image folders. Its CIFAR branch crops
-images to $`4\times4` for a fast check of `.npy` loading, typed minibatch construction,
-optimization, and artifact writing.
+The {src "TorchLeanExamples/Models/Generative/Diffusion.lean"}[`Diffusion` command] trains on
+prepared CIFAR-10 arrays or converted $`64\times64` image folders. Its CIFAR branch crops images to
+$`4\times4`, which makes it a fast check of `.npy` loading, typed minibatch construction,
+optimization and artifact writing.
 
 Prepare CIFAR and run one CPU update:
 
 ```terminal
-# Prepare the arrays consumed by this one-update CPU run.
 python3 scripts/datasets/download_example_data.py --cifar10
 
 scripts/lake.sh exe torchlean diffusion --device cpu \
@@ -649,18 +649,17 @@ steps=1 arithmetic=native scalar=Float32 loss=1.041324 -> 1.039106
 diffusion: ok
 ```
 
-Four of those lines end in `...` where the per-layer state shapes were trimmed to fit this page
-(they're the same shapes the `stateShapes` evaluation printed above). All other lines preserve that
-recorded run.
+Four of those lines end in `...` where the per-layer state shapes were trimmed to fit the page;
+they are the shapes printed by the `stateShapes` evaluation above. All other lines are as
+recorded.
 
-The banner connects the model configuration to this run. Here the input is `[1, 4, 4, 4]` and the
-output is `[1, 3, 4, 4]`: four channels in because of the time channel, three out because the target
-is the noise on three colour channels. At 283 parameters, the whole model keeps this CPU wiring
-check small. After one optimizer update on one image, the loss moved from `1.041324` to `1.039106`.
-This checks that training changes the objective, but it provides no evidence about sample quality.
+The input is `[1, 4, 4, 4]` and the output `[1, 3, 4, 4]`: four channels in because of the time
+channel, and three out because the target is the noise on the three color channels. The model has
+283 parameters. After one optimizer update on one image the loss went from `1.041324` to
+`1.039106`, which shows that training changes the objective and says nothing about sample quality.
 
-The JSON log records some settings alongside the curve. That's useful provenance, but it doesn't
-contain the dataset, complete model state, or every setting needed to reproduce a run:
+The JSON log records some settings next to the loss curve. It doesn't contain the dataset, the
+complete model state or every setting needed to reproduce the run:
 
 ```
 {"title": "Diffusion training",
@@ -684,22 +683,22 @@ contain the dataset, complete model state, or every setting needed to reproduce 
 ```
 
 The default $`\beta` range, $`10^{-4}` to $`0.12`, has a larger upper variance than the linear
-schedule of {Informal.citet ddpm2020}[] (which used $`10^{-4}` to $`0.02` over a thousand steps). A
-short schedule may need larger variances to make its terminal distribution resemble pure noise. In
-the two-step run above, that doesn't happen: its final cumulative coefficient is approximately
-0.88, so unconditional sampling isn't justified by terminal noising alone. That's why the variance
-range has to be considered together with the number of diffusion steps.
+schedule of {Informal.citet ddpm2020}[], which goes from $`10^{-4}` to $`0.02` over a thousand
+steps. A short schedule needs larger variances for its terminal distribution to resemble pure
+noise, and even these aren't enough in the two-step run above: its final cumulative coefficient is
+about 0.88, so terminal noising alone doesn't justify unconditional sampling. The variance range
+and the number of diffusion steps have to be chosen together.
 
-Increase `--T` while keeping `--steps 1`, and the optimizer still takes one update while the reverse
-artifact needs more model evaluations. Then keep `--T` fixed and raise `--hidden-c`: the schedule is
-unchanged while the network becomes wider. These changes separate the cost of repeated sampling
-steps from the cost of each network evaluation.
+Increasing `--T` with `--steps 1` keeps one optimizer update but needs more model evaluations for
+the reverse artifacts. Increasing `--hidden-c` with `--T` fixed keeps the schedule and widens the
+network. The two changes separate the cost of repeated sampling steps from the cost of each network
+evaluation.
 
-You can ask the command for four images, and they answer different questions:
+The command can write four images, each answering a different question:
 
-- `--reference-ppm` is the clean input, so you can see what the model was aiming at.
+- `--reference-ppm` is the clean input, the target of the reconstruction.
 - `--noisy-ppm` is that input after forward noising to the chosen timestep.
-- `--reconstruct-ppm` is DDIM denoising starting from the noisy image, which asks whether the model
+- `--reconstruct-ppm` is DDIM denoising starting from the noisy image, which shows whether the model
   improves on its input.
 - `--sample-ppm` is an unconditional sample from pure noise, which asks the much harder question of
   whether the model has learned the data distribution.
@@ -707,8 +706,6 @@ You can ask the command for four images, and they answer different questions:
 A short CUDA run that writes all four:
 
 ```terminal
-# Save all four image stages so a longer run can be
-# inspected beyond its scalar loss.
 scripts/lake.sh -R -K cuda=true exe torchlean diffusion --device cuda \
   --dataset cifar10 --n-total 8 \
   --steps 20 --hidden-c 4 --T 20 \
@@ -720,9 +717,9 @@ scripts/lake.sh -R -K cuda=true exe torchlean diffusion --device cuda \
 
 # Autoencoders
 
-A plain autoencoder maps an observation through a latent representation and trains the decoder to
-reconstruct it. This gives a reference point for the VAE, which samples its latent, and the VQ-VAE,
-which selects its latent from a finite codebook:
+A plain autoencoder maps an observation to a latent representation and trains the decoder to
+reconstruct the observation from it. It is the deterministic baseline for the VAE, which samples
+its latent, and for the VQ-VAE, which selects its latent from a finite codebook:
 
 $$`x
 \xrightarrow{\mathrm{encoder}}z
@@ -732,14 +729,13 @@ L_{\mathrm{recon}}=\|x-\widehat x\|_2^2.`
 The reusable backbone has widths
 `dataWidth -> hiddenWidth -> latentWidth -> hiddenWidth -> dataWidth`, with ReLU hidden activations
 and an unconstrained output. The runnable CIFAR example appends `nn.op .sigmoid` because its
-normalized targets lie in $`[0,1]`. A caller with a different data domain picks a different output
-activation, which is why the constructor does not choose one.
+normalized targets lie in $`[0,1]`; the constructor leaves the output activation to the caller,
+since it depends on the data domain.
 
-Its batch argument is a `Shape`, and the widths become part of the built model's type:
+The batch argument is a `Shape`, and the widths become part of the built model's type:
 
 ```lean (name := genAeShapes)
--- Use one width configuration for reconstruction, latent
--- input, and scalar scoring.
+-- Data, latent and score shapes of one configuration.
 def genAeConf : nn.Generative.Config :=
   { dataWidth := 16, hiddenWidth := 8, latentWidth := 4 }
 
@@ -755,8 +751,6 @@ The runnable
 trains this backbone on flattened CIFAR features, so the numbers below come from real `.npy` data:
 
 ```terminal
-# Train on four selected examples and retain the loss trace
-# as JSON.
 scripts/lake.sh exe torchlean autoencoder --device cpu \
   --steps 2 --n-total 4 --log /tmp/autoencoder-trainlog.json
 ```
@@ -773,22 +767,18 @@ steps=2 arithmetic=native scalar=Float32 loss=0.120622 -> 0.119943
 autoencoder: ok
 ```
 
-`dataset size = 1` counts minibatches, not images. This example uses a singleton dataset of one
-batch, and `--n-total` says how many rows to load before the batch is drawn from them. The printed
-loss is the mean reconstruction error for this data and initialization. Normalizing targets and
-constraining outputs to $`[0,1]` bounds each squared pixel error by one, but it doesn't determine
-how small the initial mean error will be. A comparison with another implementation must also match
-the selected pixels, initialization, and loss reduction.
+`dataset size = 1` counts minibatches, not images: the dataset is a single batch, drawn from the
+rows that `--n-total` loads. The printed loss is the mean reconstruction error for this data and
+initialization. With targets in $`[0,1]` and outputs constrained to $`[0,1]`, each squared pixel
+error is at most one, which bounds the initial mean error but doesn't determine it. A comparison
+with another implementation must match the selected pixels, the initialization and the loss
+reduction.
 
-This run checks data loading, flattening, reconstruction, and optimization. No probability law is
-attached to the latent vector.
-
-The bottleneck changes what the model has to preserve. Sixteen observed coordinates pass through
-four latent coordinates, so reconstruction rewards whatever information survives that compression.
-Merely evaluating the decoder on an arbitrary four-vector is possible, but the reconstruction
-objective hasn't specified which such vectors should be sampled. In a VAE, the posterior and prior
-address that missing distributional choice, while a discrete codebook restricts which latent
-vectors the decoder encounters.
+The run checks data loading, flattening, reconstruction and optimization. No probability law is
+attached to the latent vector. With sixteen observed coordinates and four latent ones,
+reconstruction rewards whatever information survives the compression. The decoder can be evaluated
+on any four-vector, but the objective doesn't say which latent vectors to sample. A VAE answers
+that with a prior and a posterior, and a VQ-VAE restricts the decoder's inputs to a codebook.
 
 # VAE Objective
 
@@ -810,13 +800,13 @@ $$`D_{\mathrm{KL}}
 =\frac12\sum_i
 \left(\mu_i^2+\sigma_i^2-\log\sigma_i^2-1\right)\ge0.`
 
-TorchLean has no runnable VAE command. Its executable spec pairs an encoder returning
-$`(\mu,\log\sigma^2)` with a decoder. As in the diffusion example, reparameterization noise is
-passed in as an argument:
+TorchLean has no runnable VAE command. The executable spec pairs an encoder returning
+$`(\mu,\log\sigma^2)` with a decoder, and the reparameterization noise is an argument, as in the
+diffusion functions:
 
 ```lean (name := genVaeRun)
--- An identity reconstruction at zero noise separates
--- sampling from decoder error.
+-- The decoder inverts the encoder mean, so zero noise gives
+-- an exact reconstruction.
 def genVae : VAE Float [2] [2] :=
   { encoder :=
       { mean := fun x => Tensor.scale x 0.5
@@ -841,15 +831,13 @@ decoded     = [1.000000, -0.500000]
 with noise  = [2.000000, 0.500000]
 ```
 
-With zero noise this model reconstructs its input exactly, because the decoder undoes the encoder.
-With noise the reconstruction moves, and how far it moves is set by $`\log\sigma^2`: here the
-log-variance is zero, so $`\sigma=1` and half a standard deviation of noise costs a full unit in
-the output. Separately, the KL term penalizes departure of the posterior from the standard normal
-prior. With zero supplied noise, the loss separates as follows:
+With zero noise the model reconstructs its input exactly, because the decoder inverts the encoder
+mean. With noise the reconstruction moves by an amount set by $`\log\sigma^2`: the log-variance is
+zero here, so $`\sigma=1`, and half a standard deviation of noise moves the output by a full unit.
+The KL term separately penalizes the distance of the posterior from the standard normal prior.
+With zero noise the loss splits as follows:
 
 ```lean (name := genVaeLoss)
--- Zero sampled noise removes reconstruction error while
--- leaving the posterior KL penalty.
 #eval show IO Unit from do
   let quiet : Tensor Float [2] := [0.0, 0.0]
   let rec' :=
@@ -867,19 +855,18 @@ kl             = 0.078125
 total          = 0.078125
 ```
 
-Even though reconstruction is exact, the nonzero total is informative. This encoder places the
-posterior mean away from zero, so the latent distribution differs from the standard-normal prior.
-Setting the sampled noise to zero chooses one point from the reparameterized expression, but it
-doesn't remove the posterior's declared variance or its KL cost. Conversely, the noisy forward
-example changes the sampled latent and decoded value while leaving the same posterior parameters in
-place.
+The reconstruction is exact and the total is still positive, because the encoder puts the
+posterior mean away from zero, so the posterior differs from the standard normal prior. Zero noise
+selects one point of the reparameterized expression; it doesn't remove the posterior's variance or
+its KL cost. In the other direction, the noisy forward pass above changes the sampled latent and
+the decoded value with the same posterior parameters.
 
 ## KL Loss Reduction
 
-PyTorch exposes both the per-coordinate KL values and their sum and mean for the same posterior:
+PyTorch gives the per-coordinate KL values for the same posterior, with their sum and mean:
 
 ```
-# Show both reductions; TorchLean averages these two
+# TorchLean's default reduction averages these two
 # coordinate contributions.
 mu = torch.tensor([0.5, -0.25])
 q = torch.distributions.Normal(mu, torch.ones(2))
@@ -893,51 +880,51 @@ print(per.tolist(), per.sum().item(), per.mean().item())
 ```
 
 Per coordinate the values are $`\mu^2/2`, namely $`0.125` and $`0.03125`. Their sum, $`0.15625`, is
-the KL of the joint diagonal Gaussian, which is the quantity in the displayed formula. TorchLean's
-executable `klLoss` returns their mean, $`0.078125`, using a mean over latent coordinates. Other
-objectives can use sums or weighted reductions. Check their definitions before comparing scales.
+the KL divergence of the joint diagonal Gaussian, the quantity in the formula above. TorchLean's
+executable `klLoss` returns their mean, $`0.078125`, at its default reduction `.mean`, and their
+sum at `.sum`. Other objectives can use weighted reductions, so their definitions have to be
+checked before scales are compared.
 
-For a fixed positive latent width, scaling the KL term alone preserves its own minimizers. In a
+For a fixed positive latent width, rescaling the KL term alone doesn't change its minimizers. In a
 reconstruction-plus-KL objective, however, replacing the sum by a mean changes its weight relative
-to reconstruction unless $`\beta` is adjusted. To compare the executable mean against a PyTorch
-implementation that sums coordinates, multiply by the latent width. Reparameterization also explains
-why noise is passed as a value. For fixed noise, $`z_i=\mu_i+\exp(\mathrm{logvar}_i/2)\epsilon_i` is
-a deterministic function of the encoder outputs. Over real arithmetic its derivatives with respect
-to those outputs are one and $`\tfrac12\exp(\mathrm{logvar}_i/2)\epsilon_i`, respectively. So the
-same supplied noise can be used when comparing two evaluations or tracing a derivative. Drawing
-fresh noise between them would change the function input as well as the posterior parameters. This
-pathwise calculation is separate from establishing the distribution of a generator that supplies the
-noise.
+to reconstruction unless $`\beta` is adjusted, and comparing the executable mean with a PyTorch
+implementation that sums coordinates requires multiplying by the latent width.
 
-The nonnegativity theorem below concerns the spec's KL term `VAE.meanKLToStandard` over
-$`\mathbb R`, the mean that `klLoss` returns:
+Reparameterization is also the reason the noise is passed as a value. For fixed noise,
+$`z_i=\mu_i+\exp(\mathrm{logvar}_i/2)\epsilon_i` is a deterministic function of the encoder
+outputs, with derivatives one and $`\tfrac12\exp(\mathrm{logvar}_i/2)\epsilon_i` with respect to
+them over the reals. The same supplied noise can therefore be used to compare two evaluations or to
+trace a derivative, whereas fresh noise would change the function's input as well as the posterior
+parameters. This pathwise calculation is separate from the distribution of whatever generator
+supplies the noise.
+
+The nonnegativity theorem is about the KL term `VAE.klToStandard`, the program that `klLoss` and
+the training objective run, in the pure interpreter over $`\mathbb R`, for all posterior parameters
+and either reduction:
 
 ```lean (name := genVaeKlType)
--- The theorem concerns the spec's KL mean over ℝ for
--- arbitrary posterior parameters.
-#check @VAE.meanKLToStandard_nonneg
+#check @VAE.klToStandard_nonneg
 ```
 ```leanOutput genVaeKlType (whitespace := lax)
-@VAE.meanKLToStandard_nonneg :
-  ∀ {latent : Shape} (mu logvar : Tensor ℝ latent),
-    0 ≤ VAE.meanKLToStandard mu logvar
+@VAE.klToStandard_nonneg :
+  ∀ {latent : Shape} (mu logvar : Tensor ℝ latent) (reduction : Loss.Reduction),
+    0 ≤ Tensor.item (VAE.klToStandard mu logvar reduction)
 ```
 
-Over $`\mathbb R` the stabilized small-variance branch and the final clamp of the spec agree with
-the closed form, so the theorem covers the definition that `klLoss` evaluates. Applying it to a
-`Float` evaluation needs an argument about rounding.
+The program evaluates a hyperbolic form at the log-variance clamped to $`[-1,1]` and adds
+correction terms for the part outside that interval. Over $`\mathbb R` these terms add up to the
+closed form (`VAE.klToStandard_eq_sum`), so the theorem covers the program that `klLoss`
+evaluates. Applying it to a `Float` evaluation needs a separate argument about rounding.
 
 The equality case identifies the posterior at which the regularizer vanishes:
 
 ```lean (name := genVaeKlZero)
--- Inspect both directions of the characterization of zero
--- KL.
-#check @VAE.meanKLToStandard_eq_zero_iff
+#check @VAE.klToStandard_eq_zero_iff
 ```
 ```leanOutput genVaeKlZero (whitespace := lax)
-@VAE.meanKLToStandard_eq_zero_iff :
-  ∀ {latent : Shape} {mu logvar : Tensor ℝ latent},
-    VAE.meanKLToStandard mu logvar = 0 ↔ mu = 0 ∧ logvar = 0
+@VAE.klToStandard_eq_zero_iff :
+  ∀ {latent : Shape} {mu logvar : Tensor ℝ latent} {reduction : Loss.Reduction},
+    Tensor.item (VAE.klToStandard mu logvar reduction) = 0 ↔ mu = 0 ∧ logvar = 0
 ```
 
 The KL term vanishes exactly when every coordinate is already standard normal. The proof is the
@@ -946,42 +933,38 @@ elementary inequality $`e^x\ge 1+x` applied coordinatewise, with equality only a
 # Discrete Codes
 
 A VQ-VAE replaces the continuous latent with a lookup into a finite codebook
-{Informal.citep vqvae2017}[]. Its encoder produces $`z_e(x)`, the nearest code $`e_k` replaces it,
-and the decoder sees only the code:
+{Informal.citep vqvae2017}[]. The encoder produces $`z_e(x)`, the nearest code $`e_k` replaces it,
+and the decoder sees only the code. The objective has three terms:
 
 $$`\mathcal L_{\mathrm{VQ}}
 =\underbrace{\|x-\mathrm{dec}(e_k)\|^2}_{\text{reconstruction}}
 +\underbrace{\|e_k-z_e(x)\|^2}_{\text{codebook}}
 +\beta\underbrace{\|z_e(x)-e_k\|^2}_{\text{commitment}}.`
 
-Of the three terms, the second and third have the same scalar value but train different parameters.
-The codebook term moves the selected embedding toward a fixed encoder output, while the commitment
-term moves the encoder output toward a fixed embedding. TorchLean keeps these scalar objectives in
-`VQVAE` and implements their distinct gradient paths in
-{src "TorchLean/NN/Models/VQVAE/Autograd.lean"}[`VQVAE.Autograd`]. Its
-`codebookLoss` detaches the encoder output, while `commitmentLoss` detaches the selected code.
+The second and third terms have the same value but train different parameters: the codebook term
+moves the selected embedding toward a fixed encoder output, and the commitment term moves the
+encoder output toward a fixed embedding. TorchLean keeps the scalar objectives in `VQVAE` and
+implements the two gradient paths in
+{src "TorchLean/NN/Models/VQVAE/Autograd.lean"}[`VQVAE.Autograd`], where `codebookLoss` detaches
+the encoder output and `commitmentLoss` detaches the selected code.
 
-Reconstruction needs a third choice. Here the decoder receives
-`detach(selected) + (encoded - detach(encoded))`, whose forward value over the reals is the
-selected code. Finite floating-point evaluation can change a signed zero, and nonfinite encoder
-values can produce NaN. The incoming decoder cotangent passes to the encoder, while the codebook
-receives no reconstruction gradient through this expression. This is the straight-through
-estimator, whose derivative rule is deliberately specified separately from hard nearest-code
-selection. There is no claim that a hard argmin has this classical derivative.
+Reconstruction needs a third rule. The decoder receives `Op.straightThrough` of the encoder output
+and the selected code, whose value is the selected code itself, bit for bit. The incoming decoder
+cotangent passes to the encoder, and the codebook receives no reconstruction gradient through this
+operator. This is the straight-through estimator, a derivative rule specified separately from the
+hard nearest-code selection; there is no claim that a hard argmin has this derivative in the
+classical sense.
 
-For a latent with $`n` coordinates and an incoming reconstruction cotangent $`g`, the specified
-encoder contribution is $`g + (2\beta/n)(z_e-e_k)`, and the selected code receives
-$`(2/n)(e_k-z_e)`. Unselected code rows receive zero from that assignment. In the spec,
-`straightThroughGrads` spells out these roles. The evaluations below inspect forward loss values,
-and those values alone can't distinguish a correctly detached implementation from one that sends
-both auxiliary gradients through both arguments.
+For a latent with $`n` coordinates and an incoming reconstruction cotangent $`g`, the encoder
+receives $`g + (2\beta/n)(z_e-e_k)` and the selected code receives $`(2/n)(e_k-z_e)`, while the
+unselected code rows receive zero. `straightThroughGradients` in the spec states these roles. The
+evaluations below look at forward loss values only, which can't distinguish a correctly detached
+implementation from one that sends both auxiliary gradients through both arguments.
 
-A three-entry codebook over a two-dimensional latent, with an identity encoder and decoder so the
-arithmetic stays visible:
+The example has a three-entry codebook over a two-dimensional latent, with an identity encoder and
+decoder:
 
 ```lean (name := genVqDist)
--- Three candidate codes and an identity decoder keep
--- selection and loss arithmetic explicit.
 def genBook : Codebook Float 3 [2] :=
   { embedding := fun i =>
       match i with
@@ -989,7 +972,7 @@ def genBook : Codebook Float 3 [2] :=
       | 1 => [1.0, 1.0]
       | 2 => [-1.0, 0.5] }
 
-def genVq : VQVAE Float [2] [2] 3 :=
+def genVq : VQVAE Float [2] [] [2] 3 :=
   { encoder := fun x => x
     codebook := genBook
     decoder := fun z => z }
@@ -1000,14 +983,14 @@ def genNearest {n : Nat} [NeZero n] {latent : Shape}
     (book : Codebook Float n latent)
     (z : Tensor Float latent) : Fin n :=
   let dist (i : Fin n) : Float :=
-    Tensor.meanSquaredError (book.embedding i) z
+    Tensor.mseLoss (book.embedding i) z
   (List.finRange n).foldl
     (fun best i => if dist i < dist best then i else best)
     ⟨0, Nat.pos_of_neZero n⟩
 
 #eval show IO Unit from do
   let dists := (List.finRange 3).map (fun i =>
-    Tensor.meanSquaredError (genBook.embedding i) genObs)
+    Tensor.mseLoss (genBook.embedding i) genObs)
   IO.println s!"distances = {dists}"
   IO.println s!"nearest   = {genNearest genBook genObs}"
 ```
@@ -1016,16 +999,14 @@ distances = [0.625000, 1.125000, 2.500000]
 nearest   = 0
 ```
 
-We write the argmin here instead of importing it, because the spec deliberately doesn't contain
-one. `VQVAE.quantized` takes the index as an argument, so the model file says nothing
-about how it was chosen. Taking the index as an argument separates code selection from decoding,
-just as the diffusion functions separate noise generation from noising.
+The argmin is written here because the spec deliberately has none. `VQVAE.quantized` takes the
+codes as an argument, one at each position of a batch (a single one here, at the empty batch), so
+the model says nothing about how they were chosen. Code selection is separated from decoding in
+the same way that the diffusion functions separate noise generation from noising.
 
-PyTorch computes the same three distances the same way:
+PyTorch computes the same three distances:
 
 ```
-# Compute the same mean distances before selecting the first
-# minimum.
 book = torch.tensor([[0., 0.], [1., 1.], [-1., 0.5]])
 z = torch.tensor([1.0, -0.5])
 d = ((book - z) ** 2).mean(dim=1)
@@ -1036,18 +1017,16 @@ print(d.tolist(), int(d.argmin()))
 [0.625, 1.125, 2.5] 0
 ```
 
-Feeding the winning index back gives the three loss terms:
+With the selected index, the three loss terms are:
 
 ```lean (name := genVqLoss)
--- Reuse the selected index in reconstruction and both
--- latent penalties.
 #eval show IO Unit from do
-  let idx := genNearest genBook genObs
-  let vq := VQVAE.quantized genVq idx
+  let codes := Tensor.scalar (genNearest genBook genObs)
+  let vq := VQVAE.quantized genVq codes
   let recon :=
-    VQVAE.reconstructionLoss genVq genObs idx
-  let cb := VQVAE.codebookLoss genVq genObs idx
-  let total := VQVAE.loss genVq 0.25 genObs idx
+    VQVAE.reconstructionLoss genVq genObs codes
+  let cb := VQVAE.codebookLoss genVq genObs codes
+  let total := VQVAE.loss genVq 0.25 genObs codes
   IO.println s!"z_q    = {vq}"
   IO.println s!"recon  = {recon}"
   IO.println s!"book   = {cb}"
@@ -1060,15 +1039,13 @@ book   = 0.625000
 total  = 1.406250
 ```
 
-All three terms coincide at $`0.625` because the encoder and decoder are identities here, so the
-total is $`(1+1+\beta)\cdot0.625` with $`\beta=0.25`. Selecting code one instead increases the loss
-in this example:
+All three terms equal $`0.625` because the encoder and decoder are identities, so the total is
+$`(1+1+\beta)\cdot0.625` with $`\beta=0.25`. Forcing code one instead gives a larger loss,
+$`2.25\cdot1.125`:
 
 ```lean (name := genVqWrong)
--- Force a different code to expose the effect of assignment
--- on the total value.
 #eval show IO Unit from do
-  let one : Fin 3 := 1
+  let one : Tensor (Fin 3) [] := Tensor.scalar 1
   let vq := VQVAE.quantized genVq one
   let total := VQVAE.loss genVq 0.25 genObs one
   IO.println s!"z_q   = {vq}"
@@ -1079,25 +1056,22 @@ z_q   = [1.000000, 1.000000]
 total = 2.531250
 ```
 
-With a learned nonlinear decoder, nearest latent distance need not select the smallest
+With a learned nonlinear decoder, the nearest code in latent distance need not give the smallest
 reconstruction error.
 
-Changing latent width affects the training scale even when nearest-code ordering is unchanged. A
+The latent width affects the training scale even when the nearest-code ordering doesn't change. A
 mean squared distance divides each coordinate's contribution by the number of latent coordinates,
-and the auxiliary gradient formulas above contain that same divisor. So keeping the commitment
-weight fixed while changing from a sum to a mean changes the update relative to reconstruction.
-Codebook and commitment losses share a scalar value, but that removes neither this scaling choice
-nor their different stop-gradient roles.
+and the gradient formulas above have the same divisor, so switching from a sum to a mean with a
+fixed commitment weight changes the update relative to reconstruction. That the codebook and
+commitment losses share a value changes neither this scaling nor their different stop-gradient
+roles.
 
 ## Nearest-Code Hypothesis
 
-The theory layer does not prove that any particular argmin is correct. It states the nearest-code
-predicate with the Euclidean distance and proves that a nonempty codebook always has a nearest
-code:
+The theory layer doesn't prove any particular argmin correct. It defines the nearest-code predicate
+with the Euclidean distance and proves that a nonempty codebook always has a nearest code:
 
 ```lean (name := genVqThm)
--- A nonempty codebook has a nearest code for every
--- encoder output.
 #check @VQVAE.exists_isNearestCode
 ```
 ```leanOutput genVqThm (whitespace := lax)
@@ -1107,33 +1081,33 @@ code:
 ```
 
 `IsNearestCode embedding z idx` says that no code is closer to `z` than code `idx`. A CUDA argmin
-kernel, a NumPy `argmin`, or the Lean fold above would need a separate argument that its result
-satisfies `IsNearestCode`. Tied nearest codes have the same
-quantization distance, but their embeddings can differ, so passing them through a decoder can
-produce different reconstructions and reconstruction losses.
+kernel, a NumPy `argmin` or the Lean fold above each needs a separate argument that its result
+satisfies `IsNearestCode`. Tied nearest codes have the same quantization distance, but their
+embeddings can differ, so the decoder can produce different reconstructions and reconstruction
+losses from them.
 
 `IsNearestCode` compares Euclidean distances, whereas the executable `codebookLoss` uses
-`Tensor.meanSquaredError` (the squared distance divided by the latent size). Over real arithmetic
-and a nonempty latent shape, both give the same nearest codes, since the mean squared error is the
-squared distance divided by a positive constant. Using `IsNearestCode` for the executable mean
-requires spelling out that relationship and the change of scalar arithmetic.
+`Tensor.mseLoss`, the squared distance divided by the latent size. Over the reals and for a
+nonempty latent shape both give the same nearest codes, since the mean squared error is the squared
+distance divided by a positive constant. Using `IsNearestCode` for the executable mean requires
+stating that relationship and accounting for the change of scalar arithmetic.
 
 # Adversarial Training
 
-A GAN replaces the explicit likelihood with a second network. TorchLean's spec uses the
-least-squares form {Informal.citep lsgan2017}[], which regresses scores onto targets instead of
-using a log-loss:
+A GAN replaces the explicit likelihood with a second network, the discriminator. TorchLean's spec
+uses the least-squares form {Informal.citep lsgan2017}[], which regresses the discriminator's
+scores onto targets instead of using a log-loss:
 
 $$`\mathcal L_D=(D(x)-1)^2+D(G(z))^2,
 \qquad
 \mathcal L_G=(D(G(z))-1)^2.`
 
-Both networks come from the same shape config as the autoencoder, since a generator is a decoder
-from latent space and a discriminator is an encoder onto a single score:
+Both networks are built from the same shape configuration as the autoencoder, since a generator is
+a decoder from the latent space and a discriminator is an encoder onto a single score:
 
 ```lean (name := genGanRun)
--- Keep generator and discriminator parameter initialization
--- separate.
+-- The generator and the discriminator are initialized with
+-- different seeds.
 def genGanConf : nn.Generative.Config :=
   { dataWidth := 4, hiddenWidth := 4, latentWidth := 2 }
 
@@ -1149,9 +1123,9 @@ def genD : nn.Builder (nn.Sequential genData genScore) :=
 
 #eval do
   let g ← nn.Module.instantiate (nn.build 1 genG)
-    { device := cpu }
+    { backend := .maintained cpu }
   let d ← nn.Module.instantiate (nn.build 2 genD)
-    { device := cpu }
+    { backend := .maintained cpu }
   g.eval
   d.eval
   let z : Tensor Float32 [1, 2] := [[0.5, -0.5]]
@@ -1159,8 +1133,8 @@ def genD : nn.Builder (nn.Sequential genData genScore) :=
   let fake ← g.forward z
   let scoreFake ← d.forward fake
   let scoreReal ← d.forward real
-  let sf := Tensor.at scoreFake (0, (0, ()))
-  let sr := Tensor.at scoreReal (0, (0, ()))
+  let sf := scoreFake (0, (0, ()))
+  let sr := scoreReal (0, (0, ()))
   IO.println s!"G z     = {fake}"
   IO.println s!"D (G z) = {scoreFake}"
   IO.println s!"D x     = {scoreReal}"
@@ -1177,15 +1151,14 @@ L_G     = 1.438119
 L_D     = 1.125867
 ```
 
-For this pair of inputs, the discriminator gives scores about $`-0.0422` and $`-0.1992`. From the
-fake score, the generator loss is $`(-0.1992-1)^2\approx1.4381`, and the discriminator loss adds
-$`(-0.0422-1)^2` and $`(-0.1992)^2`, giving approximately 1.1259. These are point evaluations, not
-measurements over either distribution. Scores 1 on the real input and 0 on the generated input
-instead give:
+On this pair of inputs the discriminator's scores are about $`-0.0422` for the real input and
+$`-0.1992` for the generated one. The generator loss is $`(-0.1992-1)^2\approx1.4381`, and the
+discriminator loss adds $`(-0.0422-1)^2` and $`(-0.1992)^2`, about 1.1259. These are evaluations
+at single points, not expectations over either distribution. Scores 1 on the real input and 0 on
+the generated input give instead:
 
 ```
-# Perfect discriminator targets need not minimize the
-# generator objective.
+# Perfect discriminator scores leave the generator loss at 1.
 d_real, d_fake = torch.tensor(1.0), torch.tensor(0.0)
 print(((d_real - 1) ** 2 + d_fake ** 2).item(), ((d_fake - 1) ** 2).item())
 ```
@@ -1194,18 +1167,16 @@ print(((d_real - 1) ** 2 + d_fake ** 2).item(), ((d_fake - 1) ** 2).item())
 0.0 1.0
 ```
 
-On this fixed pair, those scores minimize $`\mathcal L_D` at zero but leave $`\mathcal L_G=1`. The
-generator seeks to move its score toward 1, while the discriminator seeks to keep generated scores
-near 0. Changes to either network change the other network's objective. A single loss value doesn't
-establish sample quality.
+On this fixed pair these scores minimize $`\mathcal L_D` at zero and leave $`\mathcal L_G=1`. The
+generator tries to move the score of its output toward 1, while the discriminator tries to keep it
+near 0, so a change to either network changes the other's objective, and a single loss value says
+nothing about sample quality.
 
-This theorem from
-{src "TorchLean/NN/Models/GAN/Loss.lean"}[`TorchLean/NN/Models/GAN/Loss.lean`]
-states the discriminator loss at perfect scores:
+The following theorem from
+{src "TorchLean/NN/Models/GAN/Loss.lean"}[`TorchLean/NN/Models/GAN/Loss.lean`] states that the
+discriminator loss vanishes at perfect scores, for every model and every pair of inputs:
 
 ```lean (name := genGanThm)
--- Read the score hypotheses that make every discriminator
--- squared error vanish.
 #check @GAN.discriminatorLoss_eq_zero
 ```
 ```leanOutput genGanThm (whitespace := lax)
@@ -1218,34 +1189,43 @@ states the discriminator loss at perfect scores:
 ```
 
 Evaluating `D (G z)` checks the forward composition. Adversarial training also needs the
-generator's gradient to flow through the discriminator, alternating parameter updates, and control
-over which network receives gradients during each update. Here the API builders are two independent
-supervised models. As the spec docstring states, they aren't constructed from the GAN records, and
-no theorem relates the two. There's no runnable GAN training command.
+generator's gradient to flow through the discriminator, alternating parameter updates and control
+over which network receives gradients in each update. The spec writes each objective once, as
+`GAN.discriminatorObjective` and `GAN.generatorObjective` over any interpreter, and
+`GAN.discriminatorLoss` and `GAN.generatorLoss` run them in the pure interpreter.
+`GAN.discriminatorProgram` and `GAN.generatorProgram` run the same objectives on the tape over the
+states of two sequential models. The first takes the generated observation as an input, so its
+gradient reaches only the discriminator. The second takes the discriminator's state as an input, so
+a trainer that holds the generator's state updates only the generator, while the gradient still
+flows through the discriminator. `GAN.discriminatorProgram_eq` and `GAN.generatorProgram_eq` prove
+that both programs evaluate to the losses of `GAN.ofSequential`, the GAN record of the two models
+at their states. That record takes a scalar score, so `D` above would first reshape its one-entry
+score. There's no runnable GAN training command.
 
-Neither objective is a probability, and a negative initialized score is valid for this
-unconstrained scalar output. When comparing GAN runs, identify whose update produced a loss value.
+Neither objective is a probability, and a negative initial score is valid for this unconstrained
+scalar output. A comparison of GAN runs has to say which network's update produced each loss
+value.
 
 # Masked Autoencoding
 
 Masked autoencoding trains a reconstruction model on partially hidden inputs
-{Informal.citep mae2022}[]. Hide part of the image, reconstruct what was hidden, and score only the
-hidden coordinates:
+{Informal.citep mae2022}[]: part of the image is hidden, the model reconstructs it, and only the
+hidden coordinates are scored:
 
 $$`L_{\mathrm{MAE}}
 =\frac1{|M|}\sum_{i\in M}
 \left(\widehat x_i-x_i\right)^2,`
 
-where $`M` is the hidden coordinate set. Both the mask and the loss must use the same set $`M`. If
-the loss averages over all pixels, a model can score well by copying the visible ones.
+where $`M` is the set of hidden coordinates. The mask and the loss must use the same set $`M`; a
+loss averaged over all pixels can be made small by copying the visible ones.
 
-TorchLean makes the mask a first-class value. `SelfSupervised.BlockMask.apply` zeros whole blocks of
-a tensor according to a per-axis block policy, a period, and a phase. On a $`4\times4`
+In TorchLean the mask is an ordinary value. `SelfSupervised.BlockMask.apply` zeros whole blocks of
+a tensor according to a per-axis block policy, a period and a phase. On a $`4\times4`
 single-channel image with $`2\times2` blocks and period four, exactly one block is hidden:
 
 ```lean (name := genMask)
--- Mask spatial blocks together while preserving the channel
--- axis.
+-- Blocks over the two spatial axes; the channel axis is
+-- not blocked.
 def genMaeBlocks : Tensor (Option Nat) [3] :=
   [none, some 2, some 2]
 
@@ -1267,16 +1247,14 @@ def genImage : Tensor Float [1, 4, 4] :=
   [13.000000, 14.000000, 15.000000, 16.000000]]]
 ```
 
-Putting `none` on the channel axis excludes it from block indexing. A hidden spatial block
-therefore removes all color channels at those pixels. Hiding only one channel would leave the other
-channels at the same location visible and define a different reconstruction task.
+With `none` on the channel axis, that axis takes no part in block indexing, so a hidden spatial
+block removes all color channels at those pixels. Hiding a single channel would leave the others
+at the same location visible, which is a different reconstruction task.
 
-That same policy produces the loss support, and it's returned as flat indices so the loss can
-weight a flattened prediction:
+The same policy gives the support of the loss, as flat indices into a flattened prediction:
 
 ```lean (name := genMaskIdx)
--- Compare flattened support for one channel and for three
--- repeated channel planes.
+-- One channel, then three channel planes.
 #eval show IO Unit from do
   let small := SelfSupervised.BlockMAE.hiddenIndices
     (dataShape := [1, 4, 4]) genMaeBlocks 4 0
@@ -1292,16 +1270,16 @@ three chans  = #[0, 1, 4, 5, 16, 17, 20, 21, 32, 33, 36, 37]
 count        = 12 of 48
 ```
 
-Twelve of forty-eight coordinates (four per channel), offset by sixteen because each channel is a
-$`4\times4` plane. The runnable `mae` command builds its loss weights from these same indices,
-giving each hidden coordinate weight $`1/12` and every visible coordinate weight zero, so this
-command derives its masking and scoring support from one policy.
+That is twelve of forty-eight coordinates, four per channel, offset by sixteen because each channel
+is a $`4\times4` plane. The runnable `mae` command builds its loss weights from these indices,
+weight $`1/12` on each hidden coordinate and zero on every visible one, so its masking and its
+scoring come from one policy.
 
-`SelfSupervised.BlockMAE.sample` pairs the masked input with a target drawn from the original image:
+`SelfSupervised.BlockMAE.sample` pairs the masked input with a target taken from the original
+image:
 
 ```lean (name := genMaeSample)
--- The target is gathered from the original image, before
--- its input is masked.
+-- The target comes from the unmasked image.
 #eval show IO Unit from do
   let pair ← IO.ofExcept
     (SelfSupervised.BlockMAE.sample []
@@ -1314,22 +1292,22 @@ target = [1.000000, 2.000000, 3.000000, 4.000000, 5.000000,
   6.000000, 7.000000, 8.000000]
 ```
 
-Because the input is masked and the target is the original, coordinates 0, 1, 4 and 5 appear in the
-target with their true values 1, 2, 5 and 6 while the model sees zeros there. Since the width
-argument truncates the target to a flat prefix, it's validated: asking for more coordinates than
-the data holds returns an error, not a silently padded tensor.
+Coordinates 0, 1, 4 and 5 appear in the target with their true values 1, 2, 5 and 6, while the
+model's input has zeros there. The width argument truncates the target to a flat prefix and is
+validated: asking for more coordinates than the data holds returns an error instead of a padded
+tensor.
 
-The runnable command builds a compact ViT around this: $`2\times2` patches with stride two, a
-four-wide token stream, two attention heads, one encoder block, and a linear pixel decoder. In the
-published MAE the architecture is asymmetric: its encoder processes only visible patches, and a
-lightweight decoder reconstructs the image from encoded patches and mask tokens
-{Informal.citep mae2022}[]. Here the compact command instead feeds a zero-masked image through its
-ViT. It exercises patch extraction, token attention, and masked-only scoring, but doesn't reproduce
-the published encoder's omission of masked patches.
+The runnable command builds a compact ViT around this, with $`2\times2` patches of stride two, a
+token width of four, two attention heads, one encoder block and a linear pixel decoder. The
+published MAE is asymmetric: its encoder processes only the visible patches, and a lightweight
+decoder reconstructs the image from the encoded patches and mask tokens {Informal.citep mae2022}[].
+The compact command instead passes the zero-masked image through its ViT, which exercises patch
+extraction, token attention and masked-only scoring but not the encoder's omission of masked
+patches.
 
 ```terminal
-# Run one reconstruction update with the command’s default
-# masking configuration.
+# One reconstruction update with the default masking
+# configuration.
 scripts/lake.sh exe torchlean mae --device cpu --steps 1 --n-total 1 --log false
 ```
 
@@ -1347,13 +1325,13 @@ mae: ok
 A single optimizer update need not lower the loss, and this one raises the masked reconstruction
 error from `0.473153` to `0.497867`.
 
-The MAE and autoencoder losses have different architectures, normalization, and scoring support.
-Their differing magnitudes don't establish that masking is implemented correctly. The hidden-index
-calculation above is the relevant check that the mask and scoring support agree.
+The MAE and autoencoder losses differ in architecture, normalization and scoring support, so their
+magnitudes say nothing about whether the masking is implemented correctly. The hidden-index
+calculation above is the check that the mask and the scoring support agree.
 
-# What The Runs Establish
+# What the Results Cover
 
-Each result's source determines its scope:
+Each result covers what its source can establish:
 
 :::table +header
 *
@@ -1379,7 +1357,7 @@ Each result's source determines its scope:
 *
   * KL nonnegativity and its equality case
   * a proof over $`\mathbb R`
-  * the spec's KL term `VAE.meanKLToStandard`, which `klLoss` evaluates
+  * the KL term `VAE.klToStandard`, which `klLoss` evaluates
 *
   * existence of a nearest code
   * a proof over $`\mathbb R`
@@ -1390,26 +1368,25 @@ Each result's source determines its scope:
   * how one accelerated operation was provided
 :::
 
-# Remaining Proof Obligations
+# Limitations
 
-These examples expose three missing connections:
+Three connections are still missing:
 
-- The image-DDIM bridge relates the cyclic API index, the clean-state coefficient, and the time
-  channel. The runnable reverse step is `ImageDDIM.stepFromEps` itself. Comparing a loaded schedule
-  requires matching its coefficient table, and the sampler stability results take the step's
-  Lipschitz or contraction bound as a hypothesis.
-- Over $`\mathbb R`, the KL theorems are about the spec's `VAE.meanKLToStandard`, the mean that
-  `klLoss` returns. The evaluations above run at `Float`, and no theorem bounds the rounding between
+- The image-DDIM bridge relates the cyclic API index, the clean-state coefficient and the time
+  channel, and the runnable reverse step is `ImageDDIM.stepFromEps` itself. A loaded schedule is
+  related to the spec only through its coefficient table, and the sampler stability results take
+  the step's Lipschitz or contraction bound as a hypothesis.
+- Over $`\mathbb R`, the KL theorems are about `VAE.klToStandard`, the program that `klLoss`
+  evaluates. The evaluations above run at `Float`, and no theorem bounds the rounding between
   those values and the real-valued ones.
-- The API's generator and discriminator builders are two independent supervised models. The spec's
-  docstring records that they aren't built from its GAN records and have no correspondence theorem.
-  Adding an adversarial trainer requires implementing and testing the alternating updates and
-  stop-gradient paths.
+- `GAN.ofSequential` reads the API's generator and a discriminator with a scalar score as a GAN
+  record, and the two GAN programs over their states evaluate to its losses. An adversarial
+  trainer still requires implementing and testing the alternating updates.
 
 # Further Reading
 
-- {Informal.citet ddpm2020}[] is the paper the forward process and the training objective come
-  from, and its appendix contains the closed-form $`q(x_t\mid x_0)` used above.
+- {Informal.citet ddpm2020}[] is the source of the forward process and the training objective,
+  including the closed form of $`q(x_t\mid x_0)` used above (Section 2).
 - {Informal.citet ddim2021}[] introduces the deterministic sampler that `ImageDDIM.stepFromEps`
   implements.
 - {Informal.citet vae2014}[] is the source of the reparameterization trick, which is why the noise
@@ -1417,5 +1394,5 @@ These examples expose three missing connections:
 - {Informal.citet vqvae2017}[] introduces the codebook and the three-term objective.
 - {Informal.citet lsgan2017}[] is the least-squares adversarial objective the spec uses instead of
   the original log-loss.
-- {Informal.citet mae2022}[] is the masked-image objective the `mae` command is modelled on.
+- {Informal.citet mae2022}[] is the masked-image objective the `mae` command is modeled on.
 - {Informal.citet pytorch2019}[] documents the framework every comparison here was run against.

@@ -15,15 +15,17 @@ public import TorchLean.Tensor.ConfiguredBinary
 
 The hinge network `hingeFun` is evaluated at the values of a configured `FloatFormat`, storage
 plan and `ModelCodec`. With `format.isIEEE = true`, finite intermediates and a finite output, the
-evaluation read as reals is `hingeFun` in the rounded-real model of `Rounded`, in the
-same fold order. The error bounds combine real approximation, parameter quantization and
-arithmetic rounding error. On configured values `relu x` is IEEE `maximum x 0`
+evaluation read as reals is `hingeFun` in `Rounded format`, in the same fold order, at the rounded
+embeddings of the parameters and the input it reads; a value it does not read, such as the input of
+a network of width zero, need not be finite. The error bounds combine real approximation, parameter
+quantization and arithmetic rounding error. On configured values `relu x` is IEEE `maximum x 0`
 (`relu_eq_max_binary`).
 
-`HingeSumFinite` records the finite intermediates. `HingeSumBounds` gives sufficient bounds on
-the exact subtractions, products and partial sums, from which FloatLib's range theorems build
-that witness. The dyadic quantization bounds use the rounding of the selected format and its
-half-ulp bound.
+`HingeSumFinite` records the finite intermediates. `HingeSumBounds` gives sufficient bounds on the
+exact subtractions, products and partial sums, from which FloatLib's range theorems build that
+witness. `relu_Icc_binary_of_bounds` is the three-term error theorem with these bounds in place of
+its finiteness premise and with bounds on the parameter errors in place of its quantization premise.
+The dyadic quantization bounds use the rounding of the selected format and its half-ulp bound.
 -/
 
 @[expose] public section
@@ -39,7 +41,7 @@ namespace TorchLean.UniversalApproximation
 
 open FloatLib.Floats.Formats.BinaryInterchange
 
-open Rounded
+open UniversalApproximation.Rounded
 open Activation (relu)
 
 noncomputable section
@@ -48,7 +50,6 @@ variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : T
     [ExecFloat.ModelCodec plan (Model format) code]
 
 local notation "Value" => ExecFloat (Configured.Family format code plan)
-local notation "RoundedValue" => Rounded format
 
 open IEEE754
 
@@ -58,16 +59,11 @@ open IEEE754
 
 /-! ## Embedding configured binary values into the rounded-real model -/
 
-/-- Read an executable configured IEEE value as a point of the rounded-real model, through
-`Model.toReal` (which sends NaN and infinities to `0`). -/
-@[inline] def toRounded (x : Value) : RoundedValue := ⟨(toModel x).toReal⟩
-
-/-- The value of `toRounded x` is `(toModel x).toReal`. -/
-@[simp] theorem toRounded_val (x : Value) : (toRounded x).val = (toModel x).toReal := rfl
-
-/-- Pointwise embedding of a vector of `Value` values into the rounded-real model. -/
-@[inline] def toRoundedVec {n : ℕ} (v : Fin n → Value) : Fin n → RoundedValue := fun i =>
-  toRounded (v i)
+/-- Pointwise embedding of a vector of finite `Value` values into the rounded-real model, by
+`IEEE754.toRounded`. -/
+@[inline] def toRoundedVec {n : ℕ} (v : Fin n → Value) (finite : ∀ i, isFinite (v i) = true) :
+    Fin n → Rounded format := fun i =>
+  toRounded (v i) (finite i)
 
 /-! ## ReLU on configured binary values -/
 
@@ -81,38 +77,63 @@ theorem relu_eq_max_binary (x : Value) : relu x = max x 0 := by
     have hzero : Model.isZero (toModel x) = true :=
       (ExecFloat.Binary.isZero_eq_true_iff_toReal_eq_zero hfin).2 hreal
     apply ExecFloat.Binary.toModel_inj.1
-    rw [ExecFloat.Binary.toModel_max, Model.maximum_of_isZero hzero ExecFloat.Binary.isZero_zero]
-    have h0 : toModel (0 : Value) = Model.zero format false := by
-      change Configured.Family.toModel
-        (Configured.Family.ofModel (Model.ofRat format (0 : Rat))) = _
-      rw [Configured.Family.toModel_ofModel]
-      simp [Model.ofRat, Model.Internal.Directed.roundRat, Model.Internal.Directed.roundRatScaled]
-    rw [h0, Model.signBit_zero]
+    rw [ExecFloat.Binary.toModel_max, Model.maximum_of_isZero hzero ExecFloat.Binary.isZero_zero,
+      toModel_zero, Model.signBit_zero]
     simp
   · rfl
 
 /-! ## A finiteness witness for IEEE evaluation (no NaN/Inf intermediates) -/
 
+/-- Every step of the left fold of `step` from `acc` over `xs` satisfies `ok` at the accumulator
+it starts from, and the final accumulator satisfies `last`. -/
+def FoldlAll {σ ι : Type} (step : σ → ι → σ) (ok : σ → ι → Prop) (last : σ → Prop) :
+    σ → List ι → Prop
+  | acc, [] => last acc
+  | acc, i :: xs => ok acc i ∧ FoldlAll step ok last (step acc i) xs
+
+/-- `FoldlAll` is decided along the fold from decisions of its step and final conditions. -/
+instance FoldlAll.decidable {σ ι : Type} {step : σ → ι → σ} {ok : σ → ι → Prop}
+    {last : σ → Prop} [∀ a i, Decidable (ok a i)] [DecidablePred last] :
+    ∀ (acc : σ) (xs : List ι), Decidable (FoldlAll step ok last acc xs)
+  | acc, [] => inferInstanceAs (Decidable (last acc))
+  | acc, i :: xs =>
+      have := FoldlAll.decidable (step := step) (ok := ok) (last := last) (step acc i) xs
+      inferInstanceAs (Decidable (ok acc i ∧ FoldlAll step ok last (step acc i) xs))
+
+/-- An invariant `P` of the accumulator that turns each `ok` step into an `ok'` step kept by
+`step`, and `last` into `last'`, carries `FoldlAll` to the new conditions on the same fold. -/
+theorem FoldlAll.imp {σ ι : Type} {step : σ → ι → σ} {ok ok' : σ → ι → Prop}
+    {last last' : σ → Prop} (P : σ → Prop)
+    (hok : ∀ a i, P a → ok a i → ok' a i ∧ P (step a i))
+    (hlast : ∀ a, P a → last a → last' a) {acc : σ} {xs : List ι} (hP : P acc)
+    (h : FoldlAll step ok last acc xs) : FoldlAll step ok' last' acc xs := by
+  induction xs generalizing acc with
+  | nil => exact hlast acc hP h
+  | cons i xs ih =>
+      obtain ⟨hi, hrest⟩ := h
+      obtain ⟨hi', hP'⟩ := hok acc i hP hi
+      exact ⟨hi', ih hP' hrest⟩
+
+/-- The final accumulator of a `FoldlAll` fold satisfies `last`. -/
+theorem FoldlAll.last_foldl {σ ι : Type} {step : σ → ι → σ} {ok : σ → ι → Prop}
+    {last : σ → Prop} {acc : σ} {xs : List ι} (h : FoldlAll step ok last acc xs) :
+    last (xs.foldl step acc) := by
+  induction xs generalizing acc with
+  | nil => exact h
+  | cons i xs ih => exact ih h.2
+
 /--
 Every intermediate of the hinge fold is finite: no subtraction, ReLU, product, or partial sum
 overflows to an infinity or produces a NaN.
 
-The inductive form follows the fold one index at a time, which lets `instDecHingeSumFinite`
-decide it on concrete inputs.
+It is a `FoldlAll` whose conditions are finiteness tests, so `FoldlAll.decidable` decides it on
+concrete inputs.
 -/
-inductive HingeSumFinite {n : ℕ} (t c : Fin n → Value)
-    (x : Value) : Value → List (Fin n) → Prop where
-  /-- With no index left, the accumulator is finite. -/
-  | nil {acc : Value} (hacc : isFinite acc = true) :
-      HingeSumFinite t c x acc []
-  /-- At index `i`, the difference, the term and the next accumulator are finite, and so is the
-  rest of the fold. -/
-  | cons {acc : Value} {i : Fin n} {xs : List (Fin n)}
-      (hsub : isFinite (x - t i) = true)
-      (hmul : isFinite (hingeTerm c t x i) = true)
-      (hadd : isFinite (acc + hingeTerm c t x i) = true)
-      (hrest : HingeSumFinite t c x (acc + hingeTerm c t x i) xs) :
-      HingeSumFinite t c x acc (i :: xs)
+abbrev HingeSumFinite {n : ℕ} (t c : Fin n → Value) (x : Value) : Value → List (Fin n) → Prop :=
+  FoldlAll (fun acc i => acc + hingeTerm c t x i)
+    (fun acc i => isFinite (x - t i) = true ∧ isFinite (hingeTerm c t x i) = true ∧
+      isFinite (acc + hingeTerm c t x i) = true)
+    (fun acc => isFinite acc = true)
 
 /-!
 ### Discharging `HingeSumFinite` for *concrete* networks by computation
@@ -120,7 +141,7 @@ inductive HingeSumFinite {n : ℕ} (t c : Fin n → Value)
 In a typical verification workflow `t`, `c` and `x` are concrete configured binary constants from
 a lowered model artifact. Then the easiest way to satisfy a `HingeSumFinite …` hypothesis is to
 run the configured binary kernel and check finiteness at every intermediate.
-`instDecHingeSumFinite` walks the fold, so a true concrete instance closes by computation:
+`FoldlAll.decidable` walks the fold, so a true concrete instance closes by computation:
 
 ```lean
   have hSum : HingeSumFinite t c x (0 : Value) (List.finRange n) := by
@@ -131,84 +152,20 @@ A computation covers one input at a time. A proof for every `x` goes through `Hi
 and `hingeSumFinite_of_bounds`.
 -/
 
-/-- Decides `HingeSumFinite` by checking the subtraction, product and partial sum at each index
-in fold order, then the final accumulator. -/
-instance instDecHingeSumFinite {n : ℕ} (t c : Fin n → Value)
-    (x : Value) :
-    ∀ (acc : Value) (xs : List (Fin n)), Decidable (HingeSumFinite t c x acc xs)
-    | acc, [] =>
-        if hacc : isFinite acc = true then
-          isTrue (HingeSumFinite.nil (t := t) (c := c) (x := x) (acc := acc) hacc)
-        else
-          isFalse (by
-            intro h
-            cases h with
-            | nil hacc' =>
-                exact hacc hacc')
-    | acc, i :: xs =>
-        let sub := x - t i
-        let term := hingeTerm c t x i
-        let acc' := acc + term
-        if hsub : isFinite sub = true then
-          if hmul : isFinite term = true then
-            if hadd : isFinite acc' = true then
-              match instDecHingeSumFinite t c x acc' xs with
-              | isTrue hrest =>
-                  isTrue
-                    (HingeSumFinite.cons
-                      (t := t) (c := c) (x := x) (acc := acc) (i := i) (xs := xs)
-                      (hsub := by simpa [sub] using hsub)
-                      (hmul := by simpa [term] using hmul)
-                      (hadd := by simpa [acc', term] using hadd)
-                      (hrest := by simpa [acc', term] using hrest))
-              | isFalse hrest =>
-                  isFalse (by
-                    intro h
-                    cases h with
-                    | cons _ _ _ hrest' =>
-                        exact hrest (by simpa [acc', term] using hrest'))
-            else
-              isFalse (by
-                intro h
-                cases h with
-                | cons _ _ hadd' _ =>
-                    dsimp [acc', term] at hadd
-                    exact hadd hadd')
-          else
-            isFalse (by
-              intro h
-              cases h with
-              | cons _ hmul' _ _ =>
-                  dsimp [term] at hmul
-                  exact hmul hmul')
-        else
-          isFalse (by
-            intro h
-            cases h with
-            | cons hsub' _ _ _ =>
-                dsimp [sub] at hsub
-                exact hsub hsub')
-
 /-! ## Sufficient range bounds for finite intermediates -/
 
 /-- Range bounds along the executable fold: at each index the exact difference, product and sum
 of the executed operands are at most the largest finite value `Model.posMaxFinite format` in
-magnitude. -/
-inductive HingeSumBounds {n : ℕ} (t c : Fin n → Value) (x : Value) :
-    Value → List (Fin n) → Prop where
-  /-- With no index left, there is nothing to bound. -/
-  | nil {acc : Value} : HingeSumBounds t c x acc []
-  /-- At index `i`, the exact difference, product and sum are at most `Model.posMaxFinite format`
-  in magnitude, and the rest of the fold has range bounds. -/
-  | cons {acc : Value} {i : Fin n} {xs : List (Fin n)}
-      (hsub : |(toModel x).toReal - (toModel (t i)).toReal| ≤
+magnitude. With no index left there is nothing to bound. -/
+abbrev HingeSumBounds {n : ℕ} (t c : Fin n → Value) (x : Value) : Value → List (Fin n) → Prop :=
+  FoldlAll (fun acc i => acc + hingeTerm c t x i)
+    (fun acc i =>
+      |(toModel x).toReal - (toModel (t i)).toReal| ≤ (Model.posMaxFinite format).toReal ∧
+      |(toModel (c i)).toReal| * |(toModel (relu (x - t i))).toReal| ≤
+        (Model.posMaxFinite format).toReal ∧
+      |(toModel acc).toReal + (toModel (hingeTerm c t x i)).toReal| ≤
         (Model.posMaxFinite format).toReal)
-      (hmul : |(toModel (c i)).toReal| * |(toModel (relu (x - t i))).toReal| ≤
-          (Model.posMaxFinite format).toReal)
-      (hadd : |(toModel acc).toReal + (toModel (hingeTerm c t x i)).toReal| ≤
-        (Model.posMaxFinite format).toReal)
-      (hrest : HingeSumBounds t c x (acc + hingeTerm c t x i) xs) :
-      HingeSumBounds t c x acc (i :: xs)
+    (fun _ => True)
 
 /-- For an IEEE format, a finite input, finite knots and coefficients, and a finite starting
 accumulator, the range bounds of `HingeSumBounds` rule out every exceptional intermediate. -/
@@ -217,35 +174,25 @@ theorem hingeSumFinite_of_bounds (hformat : format.isIEEE = true) {n : ℕ}
     (hx : isFinite x = true) (ht : ∀ i, isFinite (t i) = true)
     (hc : ∀ i, isFinite (c i) = true) (hbound : HingeSumBounds t c x acc xs) :
     isFinite acc = true → HingeSumFinite t c x acc xs := by
-  induction hbound with
-  | nil => exact HingeSumFinite.nil
-  | @cons acc i xs hsub hmul hadd hrest ih =>
-      intro hacc
-      have hs : isFinite (x - t i) = true := by
-        change Model.isFinite (toModel (x - t i)) = true
-        rw [ExecFloat.Binary.toModel_hSub x (t i)]
-        exact Model.isFinite_sub_of_abs_toReal_sub_le_posMaxFinite
-          (toModel x) (toModel (t i)) hformat hx (ht i) hsub
-      have hr : isFinite (relu (x - t i)) = true := by
-        rw [relu_eq_max_binary]
-        exact ExecFloat.Binary.isFinite_max hs ExecFloat.Binary.isFinite_zero
-      have hm : isFinite (hingeTerm c t x i) = true := by
-        change Model.isFinite (toModel (c i * relu (x - t i))) = true
-        rw [ExecFloat.Binary.toModel_hMul (c i) (relu (x - t i))]
-        exact Model.isFinite_mul_of_abs_mul_le_posMaxFinite _ _ hformat (hc i) hr hmul
-      have ha : isFinite (acc + hingeTerm c t x i) = true := by
-        change Model.isFinite (toModel (acc + hingeTerm c t x i)) = true
-        rw [ExecFloat.Binary.toModel_hAdd acc (hingeTerm c t x i)]
-        exact Model.isFinite_add_of_abs_toReal_add_le_posMaxFinite _ _ hformat hacc hm hadd
-      exact HingeSumFinite.cons hs hm ha (ih ha)
-
-/-- A finite-fold witness guarantees that its final accumulator is finite. -/
-theorem HingeSumFinite.isFinite_fold {n : ℕ} {t c : Fin n → Value}
-    {x acc : Value} {xs : List (Fin n)} (h : HingeSumFinite t c x acc xs) :
-    isFinite (xs.foldl (fun acc i => acc + hingeTerm c t x i) acc) = true := by
-  induction h with
-  | nil hacc => exact hacc
-  | cons _ _ _ _ ih => exact ih
+  refine fun hacc => FoldlAll.imp (fun acc => isFinite acc = true) ?_ (fun _ h _ => h) hacc hbound
+  rintro acc i hacc ⟨hsub, hmul, hadd⟩
+  have hs : isFinite (x - t i) = true := by
+    change Model.isFinite (toModel (x - t i)) = true
+    rw [ExecFloat.Binary.toModel_hSub x (t i)]
+    exact Model.isFinite_sub_of_abs_toReal_sub_le_posMaxFinite
+      (toModel x) (toModel (t i)) hformat hx (ht i) hsub
+  have hr : isFinite (relu (x - t i)) = true := by
+    rw [relu_eq_max_binary]
+    exact ExecFloat.Binary.isFinite_max hs ExecFloat.Binary.isFinite_zero
+  have hm : isFinite (hingeTerm c t x i) = true := by
+    change Model.isFinite (toModel (c i * relu (x - t i))) = true
+    rw [ExecFloat.Binary.toModel_hMul (c i) (relu (x - t i))]
+    exact Model.isFinite_mul_of_abs_mul_le_posMaxFinite _ _ hformat (hc i) hr hmul
+  have ha : isFinite (acc + hingeTerm c t x i) = true := by
+    change Model.isFinite (toModel (acc + hingeTerm c t x i)) = true
+    rw [ExecFloat.Binary.toModel_hAdd acc (hingeTerm c t x i)]
+    exact Model.isFinite_add_of_abs_toReal_add_le_posMaxFinite _ _ hformat hacc hm hadd
+  exact ⟨⟨hs, hm, ha⟩, ha⟩
 
 /-- Range bounds on the fold and on the final bias addition give `HingeSumFinite` over the fold
 and a finite output `hingeFun t c b x`, for an IEEE format with finite input and parameters. -/
@@ -266,193 +213,120 @@ theorem isFinite_hingeFun_of_bounds (hformat : format.isIEEE = true) {n : ℕ}
   exact Model.isFinite_add_of_abs_toReal_add_le_posMaxFinite _ _ hformat
     (by
       change isFinite (hingeSum c t x) = true
-      simpa only [hingeSum, Fin.foldl_eq_foldl_finRange] using hsum.isFinite_fold) hb hout
+      simpa only [hingeSum, Fin.foldl_eq_foldl_finRange] using FoldlAll.last_foldl hsum) hb hout
 
 /-! ## Refinement to rounded-real execution -/
 
-/-- Addition in `UniversalApproximation.Rounded format` rounds the real sum with
-`Model.roundAt format`, the rounding that finite configured binary addition performs. -/
-private theorem rounded_add_val (a b : RoundedValue) :
-    (a + b).val = Model.roundAt format (a.val + b.val) := rfl
+/-- On a finite configured value `x`, `relu x` read as a rounded real is the ReLU of
+`toRounded x hx`: by `relu_eq_max_binary` it is IEEE `maximum x 0`, which is `max` on finite
+operands. -/
+private theorem toRounded_relu {x : Value} (hx : isFinite x = true)
+    (hrelu : isFinite (relu x) = true) :
+    toRounded (relu x) hrelu = relu (toRounded x hx) := by
+  rw [show toRounded (relu x) hrelu =
+      toRounded (max x 0) (ExecFloat.Binary.isFinite_max hx ExecFloat.Binary.isFinite_zero) from
+      congrArg (fun v : Value => (⟨(toModel v).toReal⟩ : Rounded format)) (relu_eq_max_binary x),
+    toRounded_max hx ExecFloat.Binary.isFinite_zero, toRounded_zero, Activation.relu_eq_max]
 
-/-- Subtraction in `UniversalApproximation.Rounded format` rounds the real difference with
-`Model.roundAt format`. -/
-private theorem rounded_sub_val (a b : RoundedValue) :
-    (a - b).val = Model.roundAt format (a.val - b.val) := rfl
-
-/-- Multiplication in `UniversalApproximation.Rounded format` rounds the real product with
-`Model.roundAt format`. -/
-private theorem rounded_mul_val (a b : RoundedValue) :
-    (a * b).val = Model.roundAt format (a.val * b.val) := rfl
-
-/-- Extensionality for the rounded-real wrapper. -/
-private theorem rounded_ext {u v : RoundedValue} (h : u.val = v.val) : u = v := by
-  cases u; cases v; cases h; rfl
-
-/-- On a finite configured value `x`, `relu x` read as a real is the real ReLU of `x`: by
-`relu_eq_max_binary` it is IEEE `maximum x 0`, which is the real `max` on finite operands. -/
-private theorem toReal_relu {x : Value}
-    (hx : isFinite x = true) :
-    (toModel (relu x)).toReal = relu ((toModel x).toReal) := by
-  have h0 : isFinite (0 : Value) = true := ExecFloat.Binary.isFinite_zero
-  have hmax :
-      (toModel (max x (0 : Value))).toReal =
-        max ((toModel x).toReal) ((toModel (0 : Value)).toReal) :=
-    toReal_maximum_eq_max (x := x)
-      (y := (0 : Value)) hx h0
-  -- `relu` is `max _ 0` on reals.
-  simpa only [relu_eq_max_binary, Activation.relu_eq_max, toModel_zero, Model.toReal_zero]
-    using hmax
-
-/--
-Refine one executable hinge term to the corresponding rounded-real hinge term.
-
-When the difference `x - tᵢ` and the product are finite, subtraction and multiplication each
-round once with `Model.roundAt format`, and ReLU of the finite difference is exact.
--/
-private theorem toReal_hingeTerm (hformat : format.isIEEE = true) {n : ℕ}
-    (t c : Fin n → Value) (x : Value) (i : Fin n)
-    (hsub : isFinite (x - t i) = true)
-    (hmul : isFinite (hingeTerm c t x i) = true) :
-    (toModel (hingeTerm c t x i)).toReal =
-      (hingeTerm (toRoundedVec c) (toRoundedVec t) (toRounded x) i).val := by
-  have hsubR :
-      (toModel (x - t i)).toReal =
-        Model.roundAt format ((toModel x).toReal - (toModel (t i)).toReal) :=
-    ExecFloat.Binary.toReal_sub_eq_roundAt (left := x) (right := t i) hsub hformat
-  -- ReLU is `maximum _ 0`, which is exact as `max` on reals for finite inputs.
-  have hreluR :
-      (toModel (relu (x - t i))).toReal = relu ((toModel (x - t i)).toReal) :=
-    toReal_relu hsub
-  have hmulR :
-      (toModel (c i * relu (x - t i))).toReal =
-        Model.roundAt format
-          ((toModel (c i)).toReal * (toModel (relu (x - t i))).toReal) :=
-    ExecFloat.Binary.toReal_mul_eq_roundAt (left := c i)
-      (right := relu (x - t i)) hmul hformat
-  -- The rounded-real hinge term is the same `Model.roundAt format` expression: `relu` is
-  -- exact on `.val`, and RoundedValue `-`/`*` round with the same operation.
-  have htermRounded :
-      (hingeTerm (toRoundedVec c) (toRoundedVec t) (toRounded x) i).val =
-        Model.roundAt format
-          ((toModel (c i)).toReal *
-            relu
-              (Model.roundAt format ((toModel x).toReal -
-                (toModel (t i)).toReal))) := by
-    simp only [hingeTerm, rounded_mul_val, relu_val, rounded_sub_val, toRoundedVec, toRounded]
-  calc
-    (toModel (hingeTerm c t x i)).toReal
-        = Model.roundAt format
-            ((toModel (c i)).toReal * (toModel (relu (x - t i))).toReal) :=
-          hmulR
-    _ = Model.roundAt format
-            ((toModel (c i)).toReal * relu ((toModel (x - t i)).toReal)) := by
-          rw [hreluR]
-    _ = Model.roundAt format
-            ((toModel (c i)).toReal *
-              relu
-                (Model.roundAt format ((toModel x).toReal -
-                  (toModel (t i)).toReal))) := by
-          rw [hsubR]
-    _ = (hingeTerm (toRoundedVec c) (toRoundedVec t) (toRounded x) i).val :=
-          htermRounded.symm
+/-- With a finite difference `x - tᵢ` and a finite product, one executable hinge term read as a
+rounded real is the rounded-real hinge term at the embeddings of the knot, the coefficient and the
+input it reads, which those two results make finite. -/
+private theorem toRounded_hingeTerm (hformat : format.isIEEE = true) {n : ℕ}
+    {t c : Fin n → Value} {x : Value} {i : Fin n} {tR cR : Fin n → Rounded format}
+    {xR : Rounded format} (hsub : isFinite (x - t i) = true)
+    (hmul : isFinite (hingeTerm c t x i) = true) (ht : ∀ h, tR i = toRounded (t i) h)
+    (hc : ∀ h, cR i = toRounded (c i) h) (hx : ∀ h, xR = toRounded x h) :
+    toRounded (hingeTerm c t x i) hmul = hingeTerm cR tR xR i := by
+  change toRounded (c i * relu (x - t i)) hmul = cR i * relu (xR - tR i)
+  rw [toRounded_mul hmul hformat,
+    toRounded_relu hsub (ExecFloat.Binary.isFinite_of_isFinite_mul hmul hformat).2,
+    toRounded_sub hsub hformat, ← ht, ← hc, ← hx]
 
 /--
 Refine an executable hinge-term fold to the rounded-real fold with the same order.
 
-Given a `HingeSumFinite` witness for the index list `xs` and start accumulator `acc`, the two
-folds agree after `toReal`. Floating-point addition is not associative, so the statement keeps
-the fold order of `xs` and never passes to an unordered finite sum.
+Given a `HingeSumFinite` witness for the index list `xs` and start accumulator `acc`, the fold read
+through `toReal` is the rounded-real fold from rounded knots `tR`, coefficients `cR`, input `xR` and
+start `accR` that are the embeddings `toRounded` of the executable ones wherever those are finite.
+Only the knots and coefficients at the indices of `xs` are constrained, and the input only for a
+nonempty `xs`, as the fold reads no others: an empty fold reads no input. The witness makes them and
+the start finite. Floating-point addition is not associative, so the statement keeps the fold order
+of `xs` and never passes to an unordered finite sum.
 -/
 theorem HingeSumFinite.toReal_fold (hformat : format.isIEEE = true) {n : ℕ}
-    (t c : Fin n → Value) (x : Value)
-    {acc : Value} {xs : List (Fin n)}
-    (hfin : HingeSumFinite t c x acc xs) :
+    (t c : Fin n → Value) (x : Value) {acc : Value} {xs : List (Fin n)}
+    (hfin : HingeSumFinite t c x acc xs) {tR cR : Fin n → Rounded format}
+    {xR accR : Rounded format} (ht : ∀ i ∈ xs, ∀ h, tR i = toRounded (t i) h)
+    (hc : ∀ i ∈ xs, ∀ h, cR i = toRounded (c i) h) (hx : xs ≠ [] → ∀ h, xR = toRounded x h)
+    (hacc : ∀ h, accR = toRounded acc h) :
     (toModel (xs.foldl (fun acc i => acc + hingeTerm c t x i) acc)).toReal =
-      (xs.foldl
-        (fun accRounded i => accRounded + hingeTerm (toRoundedVec c) (toRoundedVec t)
-          (toRounded x) i) (toRounded acc)).val := by
-  induction hfin with
-  | nil hacc =>
-      simp [List.foldl]
-  | cons hsub hmul hadd hrest ih =>
-      rename_i acc i xs
-      let termI : Value := hingeTerm c t x i
-      let termRounded : RoundedValue := hingeTerm (toRoundedVec c) (toRoundedVec t) (toRounded x) i
-      have hterm : (toModel termI).toReal = termRounded.val := by
-        simpa [termI, termRounded] using
-          (toReal_hingeTerm hformat t c x i hsub hmul)
-      have haddR :
-          (toModel (acc + termI)).toReal =
-            Model.roundAt format ((toModel acc).toReal + (toModel termI).toReal) :=
-        ExecFloat.Binary.toReal_add_eq_roundAt (left := acc) (right := termI) hadd hformat
-      have hroundedStep :
-          ((toRounded acc) + termRounded).val =
-            Model.roundAt format ((toModel acc).toReal + termRounded.val) :=
-        rounded_add_val (toRounded acc) termRounded
-      -- `toRounded` exposes `toReal`, and both additions round with the same operation.
-      have hstart : toRounded (acc + termI) = (toRounded acc) + termRounded :=
-        rounded_ext (by rw [toRounded_val, haddR, hroundedStep, hterm])
-      -- Unfold one fold step and apply the IH (whose start accumulator is
-      -- `toRounded (add acc termI)`), then rewrite that start accumulator to
-      -- `toRounded acc + termRounded`.
-      simpa [List.foldl, termI, termRounded, hstart] using ih
+      (xs.foldl (fun accRounded i => accRounded + hingeTerm cR tR xR i) accR).val := by
+  induction xs generalizing acc accR with
+  | nil => rw [hacc hfin]; rfl
+  | cons i xs ih =>
+      obtain ⟨⟨hsub, hmul, hadd⟩, hrest⟩ := hfin
+      simp only [List.foldl_cons]
+      refine ih hrest (fun j hj => ht j (List.mem_cons_of_mem i hj))
+        (fun j hj => hc j (List.mem_cons_of_mem i hj)) (fun _ => hx (List.cons_ne_nil i xs))
+        fun h => ?_
+      rw [toRounded_add h hformat, hacc (ExecFloat.Binary.isFinite_of_isFinite_add h hformat).1,
+        toRounded_hingeTerm hformat hsub hmul (ht i List.mem_cons_self) (hc i List.mem_cons_self)
+          (hx (List.cons_ne_nil i xs))]
 
 /--
 Refine the whole executable hinge network to the rounded-real network.
 
 With a `HingeSumFinite` witness for the fold and a finite output, the executable result read through
-`toReal` is the value of `hingeFun` in `UniversalApproximation.Rounded format` on the embedded
-parameters and input. The proof composes the fold refinement with the rounded bias addition.
+`toReal` is the value of `hingeFun` in `Rounded format` at rounded parameters `tR`, `cR`, `bR` and
+input `xR` that are the embeddings `toRounded` of the executable ones wherever those are finite,
+the input only for a network with a hinge: a network of width zero reads no input. The witness and
+the output make every knot, coefficient and the bias finite. With finiteness proofs,
+`toRoundedVec t ht`, `toRoundedVec c hc`, `toRounded b hb` and `toRounded x hx` are such parameters
+and input. The proof composes the fold refinement with the rounded bias addition.
 -/
 theorem toReal_hingeFun (hformat : format.isIEEE = true) {n : ℕ}
     (t c : Fin n → Value) (b x : Value)
     (hSum :
       HingeSumFinite t c x (0 : Value) (List.finRange n))
-    (hOut : isFinite (hingeFun t c b x) = true) :
-    (toModel (hingeFun t c b x)).toReal =
-      (hingeFun (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x)).val := by
-  -- First refine the hinge sum.
-  have hsum :
-      (toModel (hingeSum c t x)).toReal =
-      (hingeSum (toRoundedVec c) (toRoundedVec t) (toRounded x)).val := by
-    have hstart : toRounded (0 : Value) = (0 : RoundedValue) := rounded_ext (by simp [toRounded])
-    simpa only [hingeSum, Fin.foldl_eq_foldl_finRange, hstart] using
-      HingeSumFinite.toReal_fold hformat t c x hSum
-  -- Finally refine the last `+ b`.
-  have haddR :
-      (toModel (hingeSum c t x + b)).toReal =
-        Model.roundAt format ((toModel (hingeSum c t x)).toReal + (toModel b).toReal) :=
-    ExecFloat.Binary.toReal_add_eq_roundAt (left := hingeSum c t x) (right := b) hOut hformat
-  -- `hingeFun` is the hinge sum plus `b`, and `+` on `RoundedValue` rounds with
-  -- `Model.roundAt format`.
-  have hfp :
-      (hingeFun (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x)).val =
-        Model.roundAt format
-          ((hingeSum (toRoundedVec c) (toRoundedVec t) (toRounded x)).val + (toRounded b).val) := by
-    rw [hingeFun, rounded_add_val]
-  rw [hingeFun, haddR, hfp, hsum, toRounded_val]
+    (hOut : isFinite (hingeFun t c b x) = true) {tR cR : Fin n → Rounded format}
+    {bR xR : Rounded format} (ht : ∀ i h, tR i = toRounded (t i) h)
+    (hc : ∀ i h, cR i = toRounded (c i) h) (hb : ∀ h, bR = toRounded b h)
+    (hx : n ≠ 0 → ∀ h, xR = toRounded x h) :
+    (toModel (hingeFun t c b x)).toReal = (hingeFun tR cR bR xR).val := by
+  have hsum : (toModel (hingeSum c t x)).toReal = (hingeSum cR tR xR).val := by
+    simpa only [hingeSum, Fin.foldl_eq_foldl_finRange] using
+      hSum.toReal_fold hformat t c x (fun i _ => ht i) (fun i _ => hc i)
+        (fun hne => hx fun h0 => hne (by subst h0; exact List.finRange_zero))
+        (accR := 0) fun _ => toRounded_zero.symm
+  change (toRounded (hingeSum c t x + b) hOut).val = (hingeSum cR tR xR + bR).val
+  rw [toRounded_add hOut hformat, ← hb]
+  exact congrArg (fun v => Model.roundAt format (v + bR.val)) hsum
 
 /-! ## Configured binary error bound inherited from the rounded-real bound -/
 
 /--
 Lift the rounded-real hinge-network error bound to executable evaluation.
 
-Under the finiteness witnesses, `toReal_hingeFun` identifies the
-executable result with the rounded-real model, whose bound `hingeFunErrorBound format` against
-`hingeFunReal format` then applies unchanged.
+Under the finiteness witnesses, `toReal_hingeFun` identifies the executable result with the
+rounded-real model, whose bound `hingeFunErrorBound format` against `hingeFun` over `ℝ` at the
+`toReal` values of the parameters and the input then applies unchanged.
 -/
 theorem hingeFun_abs_error_binary (hformat : format.isIEEE = true) {n : ℕ}
-    (t c : Fin n → Value) (b x : Value)
+    (t c : Fin n → Value) (b x : Value) (ht : ∀ i, isFinite (t i) = true)
+    (hc : ∀ i, isFinite (c i) = true) (hb : isFinite b = true) (hx : isFinite x = true)
     (hSum :
       HingeSumFinite t c x (0 : Value) (List.finRange n))
     (hOut : isFinite (hingeFun t c b x) = true) :
     |(toModel (hingeFun t c b x)).toReal -
-        hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x)| ≤
-      hingeFunErrorBound format (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x) := by
-  rw [toReal_hingeFun hformat t c b x hSum hOut]
-  exact hingeFun_abs_error format (t := toRoundedVec t) (c := toRoundedVec c) (b := toRounded b)
-    (x := toRounded x)
+        hingeFun (fun i => (toModel (t i)).toReal) (fun i => (toModel (c i)).toReal)
+            (toModel b).toReal (toModel x).toReal| ≤
+      hingeFunErrorBound format (toRoundedVec t ht) (toRoundedVec c hc) (toRounded b hb)
+        (toRounded x hx) := by
+  rw [toReal_hingeFun hformat t c b x hSum hOut (tR := toRoundedVec t ht) (cR := toRoundedVec c hc)
+    (bR := toRounded b hb) (xR := toRounded x hx) (fun _ _ => rfl) (fun _ _ => rfl) (fun _ => rfl)
+    fun _ _ => rfl]
+  exact hingeFun_abs_error format (t := toRoundedVec t ht) (c := toRoundedVec c hc)
+    (b := toRounded b hb) (x := toRounded x hx)
 
 /-! ## “Approximation error + rounding error” (pointwise) -/
 
@@ -462,45 +336,43 @@ output is at most the real approximation error plus the IEEE rounding bound
 `hingeFunErrorBound format`.
 -/
 theorem abs_sub_hingeFun_le_binary (hformat : format.isIEEE = true) {n : ℕ} (f : ℝ → ℝ)
-    (t c : Fin n → Value) (b x : Value)
+    (t c : Fin n → Value) (b x : Value) (ht : ∀ i, isFinite (t i) = true)
+    (hc : ∀ i, isFinite (c i) = true) (hb : isFinite b = true) (hx : isFinite x = true)
     (hSum :
       HingeSumFinite t c x (0 : Value) (List.finRange n))
     (hOut : isFinite (hingeFun t c b x) = true) :
     |f ((toModel x).toReal) - (toModel (hingeFun t c b x)).toReal| ≤
-      |f ((toModel x).toReal) - hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b)
-          (toRounded x)| +
-        hingeFunErrorBound format (toRoundedVec t) (toRoundedVec c) (toRounded b)
-          (toRounded x) := by
+      |f ((toModel x).toReal) - hingeFun (fun i => (toModel (t i)).toReal)
+          (fun i => (toModel (c i)).toReal) (toModel b).toReal (toModel x).toReal| +
+        hingeFunErrorBound format (toRoundedVec t ht) (toRoundedVec c hc) (toRounded b hb)
+          (toRounded x hx) := by
   have hround :
-      |hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x) -
+      |hingeFun (fun i => (toModel (t i)).toReal) (fun i => (toModel (c i)).toReal)
+          (toModel b).toReal (toModel x).toReal -
           (toModel (hingeFun t c b x)).toReal| ≤
-        hingeFunErrorBound format (toRoundedVec t) (toRoundedVec c) (toRounded b)
-          (toRounded x) := by
+        hingeFunErrorBound format (toRoundedVec t ht) (toRoundedVec c hc) (toRounded b hb)
+          (toRounded x hx) := by
     rw [abs_sub_comm]
-    exact hingeFun_abs_error_binary hformat t c b x hSum hOut
-  have htri :
-      |f ((toModel x).toReal) - (toModel (hingeFun t c b x)).toReal| ≤
-        |f ((toModel x).toReal) -
-          hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x)| +
-          |hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x) -
-              (toModel (hingeFun t c b x)).toReal| :=
-    abs_sub_le _ _ _
-  exact le_trans htri (add_le_add_right hround _)
+    exact hingeFun_abs_error_binary hformat t c b x ht hc hb hx hSum hOut
+  exact le_trans (abs_sub_le _ _ _) (add_le_add_right hround _)
 
 /-- Strict version of `abs_sub_hingeFun_le_binary`: if the real network is less than `ε`
 from `f`, the executable output is less than `ε + hingeFunErrorBound format` from it. -/
 theorem abs_sub_hingeFun_lt_binary (hformat : format.isIEEE = true) {n : ℕ} (f : ℝ → ℝ)
-    (t c : Fin n → Value) (b x : Value)
+    (t c : Fin n → Value) (b x : Value) (ht : ∀ i, isFinite (t i) = true)
+    (hc : ∀ i, isFinite (c i) = true) (hb : isFinite b = true) (hx : isFinite x = true)
     (hSum :
       HingeSumFinite t c x (0 : Value) (List.finRange n))
     (hOut : isFinite (hingeFun t c b x) = true)
     {ε : ℝ}
     (hε :
       |f ((toModel x).toReal) -
-          hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x)| < ε) :
+          hingeFun (fun i => (toModel (t i)).toReal) (fun i => (toModel (c i)).toReal)
+              (toModel b).toReal (toModel x).toReal| < ε) :
     |f ((toModel x).toReal) - (toModel (hingeFun t c b x)).toReal| <
-      ε + hingeFunErrorBound format (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x) :=
-  lt_of_le_of_lt (abs_sub_hingeFun_le_binary hformat f t c b x hSum hOut)
+      ε + hingeFunErrorBound format (toRoundedVec t ht) (toRoundedVec c hc) (toRounded b hb)
+        (toRounded x hx) :=
+  lt_of_le_of_lt (abs_sub_hingeFun_le_binary hformat f t c b x ht hc hb hx hSum hOut)
     (add_lt_add_of_lt_of_le hε le_rfl)
 
 /-! ## Configured binary pointwise ReLU approximation packaging (1D) -/
@@ -508,17 +380,17 @@ theorem abs_sub_hingeFun_lt_binary (hformat : format.isIEEE = true) {n : ℕ} (f
 /--
 One-dimensional ReLU approximation over configured binary values.
 
-If some executable hinge parameters `(t, c, b0)` have finite intermediates and a finite output at
-every finite input in `[a, b]`, and their real network `hingeFunReal format` on the embedded
-values is less than `ε` from `f` there, then executable evaluation with those parameters is less
-than `ε + hingeFunErrorBound format` from `f` on the same inputs. Their existence is a
-hypothesis: the theorem repackages `abs_sub_hingeFun_lt_binary` and builds no IEEE
-weights from `f`.
+If some finite executable hinge parameters `(t, c, b0)` have finite intermediates and a finite
+output at every finite input in `[a, b]`, and `hingeFun` over `ℝ` at their `toReal` values is less
+than `ε` from `f` there, then executable evaluation with those parameters is less than
+`ε + hingeFunErrorBound format` from `f` on the same inputs. Their existence is a hypothesis: the
+theorem repackages `abs_sub_hingeFun_lt_binary` and builds no IEEE weights from `f`.
 -/
 theorem relu_Icc_binary_of_hinge (hformat : format.isIEEE = true)
     {f : ℝ → ℝ} {a b : ℝ} :
     ∀ ε : ℝ,
       (∃ (hidDim : ℕ) (t c : Fin hidDim → Value) (b0 : Value),
+          (∀ i, isFinite (t i) = true) ∧ (∀ i, isFinite (c i) = true) ∧ isFinite b0 = true ∧
           (∀ x : Value,
               isFinite x = true →
               (toModel x).toReal ∈ Set.Icc a b →
@@ -528,22 +400,23 @@ theorem relu_Icc_binary_of_hinge (hformat : format.isIEEE = true)
               isFinite x = true →
               (toModel x).toReal ∈ Set.Icc a b →
                 |f ((toModel x).toReal) -
-                    hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b0)
-                      (toRounded x)| < ε))
+                    hingeFun (fun i => (toModel (t i)).toReal) (fun i => (toModel (c i)).toReal)
+                        (toModel b0).toReal (toModel x).toReal| < ε))
       →
-      ∃ (hidDim : ℕ) (t c : Fin hidDim → Value) (b0 : Value),
-        ∀ x : Value,
-          isFinite x = true →
+      ∃ (hidDim : ℕ) (t c : Fin hidDim → Value) (b0 : Value)
+          (ht : ∀ i, isFinite (t i) = true) (hc : ∀ i, isFinite (c i) = true)
+          (hb0 : isFinite b0 = true),
+        ∀ (x : Value) (hx : isFinite x = true),
           (toModel x).toReal ∈ Set.Icc a b →
             |f ((toModel x).toReal) -
                 (toModel (hingeFun t c b0 x)).toReal| <
               ε +
-                hingeFunErrorBound format (toRoundedVec t) (toRoundedVec c) (toRounded b0)
-                  (toRounded x) := by
-  rintro ε ⟨hidDim, t, c, b0, hFinite, hApprox⟩
-  refine ⟨hidDim, t, c, b0, fun x hx hxIn => ?_⟩
+                hingeFunErrorBound format (toRoundedVec t ht) (toRoundedVec c hc)
+                  (toRounded b0 hb0) (toRounded x hx) := by
+  rintro ε ⟨hidDim, t, c, b0, ht, hc, hb0, hFinite, hApprox⟩
+  refine ⟨hidDim, t, c, b0, ht, hc, hb0, fun x hx hxIn => ?_⟩
   obtain ⟨hSum, hOut⟩ := hFinite x hx hxIn
-  exact abs_sub_hingeFun_lt_binary hformat f t c b0 x hSum hOut
+  exact abs_sub_hingeFun_lt_binary hformat f t c b0 x ht hc hb0 hx hSum hOut
     (hApprox x hx hxIn)
 
 /-! ## Real approximation + quantization + IEEE rounding (1D, pointwise) -/
@@ -556,18 +429,18 @@ three terms around a real reference network with caller-supplied bias `bR`:
    $|f(r)-\operatorname{hinge\_fun}(\ldots,r)|<\varepsilon_{\mathrm{approx}}$.
 2. **Quantization/reference error**:
    $|\operatorname{hinge\_fun}(\ldots,r)
-   -\operatorname{hinge\_fun}_{\mathbb R}(\operatorname{embed}(\text{IEEE parameters}),
-     \operatorname{embed}(r))|\leq\varepsilon_Q$.
+   -\operatorname{hinge\_fun}(\operatorname{toReal}(\text{IEEE parameters}),r)|
+   \leq\varepsilon_Q$.
 3. **IEEE rounding error** (proved): `hingeFunErrorBound format`.
 
-The caller supplies the executable parameters `(t, c, b0)` and proves the first two bounds and
-the finiteness witnesses (`HingeSumFinite` and a finite output) at every finite input in
-`[a, b]`.
+The caller supplies finite executable parameters `(t, c, b0)` and proves the first two bounds and
+the finiteness witnesses (`HingeSumFinite` and a finite output) at every finite input in `[a, b]`.
 -/
 theorem relu_Icc_binary_bias (hformat : format.isIEEE = true)
     {f : ℝ → ℝ} {a b : ℝ} {hidDim : ℕ}
     (bR : ℝ) (tR cR : Fin hidDim → ℝ)
-    (t c : Fin hidDim → Value) (b0 : Value) :
+    (t c : Fin hidDim → Value) (b0 : Value) (ht : ∀ i, isFinite (t i) = true)
+    (hc : ∀ i, isFinite (c i) = true) (hb0 : isFinite b0 = true) :
     ∀ εApprox εQ : ℝ,
       (∀ x : Value,
           isFinite x = true →
@@ -582,63 +455,27 @@ theorem relu_Icc_binary_bias (hformat : format.isIEEE = true)
           isFinite x = true →
           (toModel x).toReal ∈ Set.Icc a b →
             |hingeFun tR cR bR ((toModel x).toReal) -
-                hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b0)
-                    (toRounded x)| ≤
+                hingeFun (fun i => (toModel (t i)).toReal) (fun i => (toModel (c i)).toReal)
+                    (toModel b0).toReal (toModel x).toReal| ≤
                   εQ) →
-      ∀ x : Value,
-        isFinite x = true →
+      ∀ (x : Value) (hx : isFinite x = true),
         (toModel x).toReal ∈ Set.Icc a b →
           |f ((toModel x).toReal) -
               (toModel (hingeFun t c b0 x)).toReal| <
             (εApprox + εQ) +
-              hingeFunErrorBound format (toRoundedVec t) (toRoundedVec c) (toRounded b0)
-                (toRounded x) := by
+              hingeFunErrorBound format (toRoundedVec t ht) (toRoundedVec c hc)
+                (toRounded b0 hb0) (toRounded x hx) := by
   intro εApprox εQ hFinite hApprox hQ x hx hxIn
   obtain ⟨hSum, hOut⟩ := hFinite x hx hxIn
   -- Triangle inequality through the real hinge network with the reference bias `bR`.
   have hApproxEmbed :
       |f ((toModel x).toReal) -
-          hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b0) (toRounded x)| <
+          hingeFun (fun i => (toModel (t i)).toReal) (fun i => (toModel (c i)).toReal)
+              (toModel b0).toReal (toModel x).toReal| <
         εApprox + εQ :=
     lt_of_le_of_lt (abs_sub_le _ (hingeFun tR cR bR ((toModel x).toReal)) _)
       (add_lt_add_of_lt_of_le (hApprox x hx hxIn) (hQ x hx hxIn))
-  exact abs_sub_hingeFun_lt_binary hformat f t c b0 x hSum hOut hApproxEmbed
-
-/--
-Specialization of `relu_Icc_binary_bias` to the real bias `f a`, which is
-the bias the constructive one-dimensional interpolation theorem emits.
--/
-theorem relu_Icc_binary_three_term (hformat : format.isIEEE = true)
-    {f : ℝ → ℝ} {a b : ℝ} {hidDim : ℕ}
-    (tR cR : Fin hidDim → ℝ)
-    (t c : Fin hidDim → Value) (b0 : Value) :
-    ∀ εApprox εQ : ℝ,
-      (∀ x : Value,
-          isFinite x = true →
-          (toModel x).toReal ∈ Set.Icc a b →
-            HingeSumFinite t c x (0 : Value) (List.finRange hidDim) ∧
-            isFinite (hingeFun t c b0 x) = true) →
-      (∀ x : Value,
-          isFinite x = true →
-          (toModel x).toReal ∈ Set.Icc a b →
-            |f ((toModel x).toReal) - hingeFun tR cR (f a) ((toModel x).toReal)| <
-              εApprox) →
-      (∀ x : Value,
-          isFinite x = true →
-          (toModel x).toReal ∈ Set.Icc a b →
-            |hingeFun tR cR (f a) ((toModel x).toReal) -
-                hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b0)
-                    (toRounded x)| ≤
-                  εQ) →
-      ∀ x : Value,
-        isFinite x = true →
-        (toModel x).toReal ∈ Set.Icc a b →
-          |f ((toModel x).toReal) -
-              (toModel (hingeFun t c b0 x)).toReal| <
-            (εApprox + εQ) +
-              hingeFunErrorBound format (toRoundedVec t) (toRoundedVec c) (toRounded b0)
-                (toRounded x) :=
-  relu_Icc_binary_bias hformat (f a) tR cR t c b0
+  exact abs_sub_hingeFun_lt_binary hformat f t c b0 x ht hc hb0 hx hSum hOut hApproxEmbed
 
 
 /-! ## Dyadic quantization helpers -/
@@ -804,35 +641,10 @@ theorem abs_hingeFun_sub_le_uniform
 /-! ## Removing the quantization term when reals are exactly representable -/
 
 /--
-The real network `hingeFunReal format` on embedded executable values is the real hinge network
-`hingeFun` on the `toReal` values of the parameters and the input.
--/
-theorem hingeFunReal_toRounded {n : ℕ}
-    (t c : Fin n → Value) (b x : Value) :
-    hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b) (toRounded x) =
-      hingeFun
-        (fun i => (toModel (t i)).toReal)
-        (fun i => (toModel (c i)).toReal)
-        ((toModel b).toReal)
-        ((toModel x).toReal) := by
-  classical
-  -- `hingeSumReal format` is a sum of `hingeTermReal format`, and the embeddings expose the
-  -- `toReal` values.
-  have hsum :
-      hingeSumReal format (c := toRoundedVec c) (t := toRoundedVec t) (x := toRounded x) =
-        ∑ i : Fin n,
-          ((toModel (c i)).toReal) * relu ((toModel x).toReal - (toModel (t i)).toReal) := by
-    simpa [hingeTermReal, toRoundedVec, toRounded] using
-      (hingeSumReal_eq_sum format (c := toRoundedVec c) (t := toRoundedVec t) (x := toRounded x))
-  -- Commute the final `+ b`.
-  rw [hingeFunReal, hingeFun_eq_add_sum, hsum, toRounded_val, add_comm]
-
-/--
 Uniform bound on the quantization term `εQ` between a real reference network and executable
-parameters. For an input and reference knots in `[a, b]`, if every coefficient and knot error is
-at most `Δc` and `Δt` and every executable coefficient is at most `C` in magnitude, the two
-networks differ by at most `|bR - b0| + n * (Δc * |b-a| + C * Δt)`, with `b0` read through
-`toReal`.
+parameters. For an input and reference knots in `[a, b]`, if every coefficient and knot error is at
+most `Δc` and `Δt` and every executable coefficient is at most `C` in magnitude, the two networks
+differ by at most `|bR - b0| + n * (Δc * |b-a| + C * Δt)`, with `b0` read through `toReal`.
 -/
 theorem hingeFun_quantization_le
     {n : ℕ} {a b : ℝ}
@@ -846,14 +658,53 @@ theorem hingeFun_quantization_le
     (hC : ∀ i, abs ((toModel (c i)).toReal) ≤ C)
     (hΔt : ∀ i, abs (tR i - (toModel (t i)).toReal) ≤ Δt) :
     abs (hingeFun tR cR bR ((toModel x).toReal) -
-          hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b0) (toRounded x)) ≤
+          hingeFun (fun i => (toModel (t i)).toReal) (fun i => (toModel (c i)).toReal)
+              (toModel b0).toReal (toModel x).toReal) ≤
       abs (bR - (toModel b0).toReal) + (n : ℝ) * (Δc * abs (b - a) + C * Δt) := by
-  -- Rewrite the embedded reference as `hingeFun` on the `toReal` parameters, then apply the
-  -- uniform parameter-perturbation bound on `[a,b]`.
-  rw [hingeFunReal_toRounded]
   exact abs_hingeFun_sub_le_uniform (tR := tR) (cR := cR)
     (tI := fun i => (toModel (t i)).toReal) (cI := fun i => (toModel (c i)).toReal)
     (bR := bR) (bI := (toModel b0).toReal) hxIn htR hC0 hΔc hC hΔt
+
+/--
+`relu_Icc_binary_bias` at the bias `f a`, with its first premise from range bounds and its third
+from parameter bounds, in an IEEE format with finite executable parameters `(t, c, b0)`. Suppose
+that at every finite input in `[a, b]` the fold satisfies `HingeSumBounds` and the sum plus `b0` is
+at most the largest finite value in magnitude, which gives the finite intermediates and output
+(`isFinite_hingeFun_of_bounds`), and that the real network with knots `tR`, coefficients `cR` and
+bias `f a` is less than `εApprox` from `f` there. Suppose also that the knots `tR` lie in `[a, b]`,
+that the coefficient and knot errors are at most `Δc` and `Δt` and that every executable
+coefficient is at most `C ≥ 0` in magnitude, which bounds the quantization term by
+`εQ = |f a - b0| + hidDim * (Δc * |b - a| + C * Δt)`, with `b0` read as a real
+(`hingeFun_quantization_le`). Then at every finite input `x` in `[a, b]` the executable network is
+less than `εApprox + εQ + hingeFunErrorBound` at `x` from `f`.
+-/
+theorem relu_Icc_binary_of_bounds (hformat : format.isIEEE = true)
+    {f : ℝ → ℝ} {a b : ℝ} {hidDim : ℕ}
+    (tR cR : Fin hidDim → ℝ) (t c : Fin hidDim → Value) (b0 : Value)
+    (ht : ∀ i, isFinite (t i) = true) (hc : ∀ i, isFinite (c i) = true)
+    (hb0 : isFinite b0 = true)
+    (hbound : ∀ x : Value, isFinite x = true → (toModel x).toReal ∈ Set.Icc a b →
+      HingeSumBounds t c x (0 : Value) (List.finRange hidDim))
+    (hout : ∀ x : Value, isFinite x = true → (toModel x).toReal ∈ Set.Icc a b →
+      |(toModel (hingeSum c t x)).toReal + (toModel b0).toReal| ≤
+        (Model.posMaxFinite format).toReal)
+    (htR : ∀ i, tR i ∈ Set.Icc a b) {Δc C Δt : ℝ} (hC0 : 0 ≤ C)
+    (hΔc : ∀ i, |cR i - (toModel (c i)).toReal| ≤ Δc)
+    (hC : ∀ i, |(toModel (c i)).toReal| ≤ C)
+    (hΔt : ∀ i, |tR i - (toModel (t i)).toReal| ≤ Δt) (εApprox : ℝ)
+    (hApprox : ∀ x : Value, isFinite x = true → (toModel x).toReal ∈ Set.Icc a b →
+      |f ((toModel x).toReal) - hingeFun tR cR (f a) ((toModel x).toReal)| < εApprox)
+    (x : Value) (hx : isFinite x = true) (hxIn : (toModel x).toReal ∈ Set.Icc a b) :
+    |f ((toModel x).toReal) - (toModel (hingeFun t c b0 x)).toReal| <
+      (εApprox + (|f a - (toModel b0).toReal| + hidDim * (Δc * |b - a| + C * Δt))) +
+        hingeFunErrorBound format (toRoundedVec t ht) (toRoundedVec c hc) (toRounded b0 hb0)
+          (toRounded x hx) :=
+  relu_Icc_binary_bias hformat (f a) tR cR t c b0 ht hc hb0 εApprox _
+    (fun x hx hxIn => isFinite_hingeFun_of_bounds hformat hx ht hc hb0 (hbound x hx hxIn)
+      (hout x hx hxIn))
+    hApprox
+    (fun x _ hxIn => hingeFun_quantization_le tR cR (f a) t c b0 x hxIn htR hC0 hΔc hC hΔt)
+    x hx hxIn
 
 /-!
 ### Dyadic-to-configured binary quantization bound (`εQ`)
@@ -866,10 +717,10 @@ dyadic parameters as the real reference.
 /--
 Dyadic quantization error for a hinge network on `[a,b]`.
 
-The real reference uses the exact dyadic parameters and `hingeFunReal format` uses those dyadics
-rounded to configured binary values. Their gap is at most the bias rounding error plus, per
-neuron, the coefficient rounding error times `|b-a|` and the absolute rounded coefficient times
-the knot rounding error.
+The real reference uses the exact dyadic parameters and the second real network the `toReal`
+values of those dyadics rounded to configured binary values. Their gap is at most the bias
+rounding error plus, per neuron, the coefficient rounding error times `|b-a|` and the absolute
+rounded coefficient times the knot rounding error.
 -/
 theorem quantization_dyadic_le
     {n : ℕ} {a b : ℝ}
@@ -883,14 +734,11 @@ theorem quantization_dyadic_le
             (fun i => Dyadic.toReal (cD i))
             (Dyadic.toReal bD)
             ((toModel x).toReal) -
-          hingeFunReal format
-            (t := toRoundedVec (fun i =>
-              (ofModel (Model.roundDyadic format (tD i)) : Value)))
-            (c := toRoundedVec (fun i =>
-              (ofModel (Model.roundDyadic format (cD i)) : Value)))
-            (b := toRounded (ofModel (Model.roundDyadic format bD) :
-              Value))
-            (x := toRounded x)) ≤
+          hingeFun
+            (fun i => (toModel (ofModel (Model.roundDyadic format (tD i)) : Value)).toReal)
+            (fun i => (toModel (ofModel (Model.roundDyadic format (cD i)) : Value)).toReal)
+            (toModel (ofModel (Model.roundDyadic format bD) : Value)).toReal
+            ((toModel x).toReal)) ≤
       abs (Dyadic.toReal bD -
           (toModel (ofModel (Model.roundDyadic format bD) :
             Value)).toReal) +
@@ -905,9 +753,6 @@ theorem quantization_dyadic_le
                 (toModel (ofModel (Model.roundDyadic format (tD i)) :
                   Value)).toReal)) := by
   classical
-  -- Rewrite the `hingeFunReal format` reference as `hingeFun` over the embedded reals, then apply
-  -- the general parameter-sensitivity bound on `[a,b]`.
-  rw [hingeFunReal_toRounded]
   exact abs_hingeFun_sub_le
     (tR := fun i => Dyadic.toReal (tD i))
     (cR := fun i => Dyadic.toReal (cD i))
@@ -949,14 +794,11 @@ theorem quantization_half_ulp_le (hformat : format.isIEEE = true)
             (fun i => Dyadic.toReal (cD i))
             (Dyadic.toReal bD)
             ((toModel x).toReal) -
-          hingeFunReal format
-            (t := toRoundedVec (fun i =>
-              (ofModel (Model.roundDyadic format (tD i)) : Value)))
-            (c := toRoundedVec (fun i =>
-              (ofModel (Model.roundDyadic format (cD i)) : Value)))
-            (b := toRounded (ofModel (Model.roundDyadic format bD) :
-              Value))
-            (x := toRounded x)) ≤
+          hingeFun
+            (fun i => (toModel (ofModel (Model.roundDyadic format (tD i)) : Value)).toReal)
+            (fun i => (toModel (ofModel (Model.roundDyadic format (cD i)) : Value)).toReal)
+            (toModel (ofModel (Model.roundDyadic format bD) : Value)).toReal
+            ((toModel x).toReal)) ≤
       ulp binaryRadix (Model.fexpOf format) (Dyadic.toReal bD) / 2 +
         ∑ i : Fin n,
           (ulp binaryRadix (Model.fexpOf format) (Dyadic.toReal (cD i)) / 2
@@ -1077,8 +919,7 @@ theorem relu_Icc_binary_dyadic (hformat : format.isIEEE = true)
                   (fun i => Dyadic.toReal (cD i))
                   (Dyadic.toReal bD)
                   ((toModel x).toReal)| < εApprox) →
-      ∀ x : Value,
-        isFinite x = true →
+      ∀ (x : Value) (hx : isFinite x = true),
         (toModel x).toReal ∈ Set.Icc a b →
           |f ((toModel x).toReal) -
               (toModel (hingeFun
@@ -1104,13 +945,13 @@ theorem relu_Icc_binary_dyadic (hformat : format.isIEEE = true)
               hingeFunErrorBound format
                 (t := toRoundedVec (fun i =>
                   (ofModel (Model.roundDyadic format (tD i)) :
-                    Value)))
+                    Value)) htfin)
                 (c := toRoundedVec (fun i =>
                   (ofModel (Model.roundDyadic format (cD i)) :
-                    Value)))
+                    Value)) hcfin)
                 (b := toRounded (ofModel (Model.roundDyadic format bD) :
-                  Value))
-                (x := toRounded x) := by
+                  Value) hbfin)
+                (x := toRounded x hx) := by
   intro εApprox hFinite hApprox x hx hxIn
   -- The half-ulp quantization budget, playing the role of `εQ` in the bias-parametric theorem.
   let εQdy : ℝ :=
@@ -1132,7 +973,7 @@ theorem relu_Icc_binary_dyadic (hformat : format.isIEEE = true)
           (ofModel (Model.roundDyadic format (tD i)) : Value))
         (c := fun i =>
           (ofModel (Model.roundDyadic format (cD i)) : Value))
-        (b0 := (ofModel (Model.roundDyadic format bD) : Value)))
+        (b0 := (ofModel (Model.roundDyadic format bD) : Value)) htfin hcfin hbfin)
       εApprox εQdy
       hFinite
       hApprox
@@ -1142,52 +983,6 @@ theorem relu_Icc_binary_dyadic (hformat : format.isIEEE = true)
       x hx hxIn
   -- The conclusion matches, up to unfolding `εQdy` and reassociation.
   simpa [εQdy, add_assoc] using this
-
-/--
-Two-term one-dimensional ReLU approximation by an executable hinge network. If the real hinge
-network on the `toReal` values of the executable parameters is less than `εApprox` from `f` at
-every finite input in `[a,b]`, and the finiteness witnesses hold there, then IEEE execution is
-less than `εApprox + hingeFunErrorBound format` from `f`.
-
-It is the three-term bound with `εQ = 0`: `hingeFunReal_toRounded` identifies
-that real network with `hingeFunReal format` on the embedded parameters.
--/
-theorem relu_Icc_binary_two_term (hformat : format.isIEEE = true)
-    {f : ℝ → ℝ} {a b : ℝ} {hidDim : ℕ}
-    (t c : Fin hidDim → Value) (b0 : Value) :
-    ∀ εApprox : ℝ,
-      (∀ x : Value,
-          isFinite x = true →
-          (toModel x).toReal ∈ Set.Icc a b →
-            HingeSumFinite t c x (0 : Value) (List.finRange hidDim) ∧
-            isFinite (hingeFun t c b0 x) = true) →
-      (∀ x : Value,
-          isFinite x = true →
-          (toModel x).toReal ∈ Set.Icc a b →
-            |f ((toModel x).toReal) -
-                hingeFun
-                  (fun i => (toModel (t i)).toReal)
-                  (fun i => (toModel (c i)).toReal)
-                  ((toModel b0).toReal)
-                  ((toModel x).toReal)| < εApprox) →
-      ∀ x : Value,
-        isFinite x = true →
-        (toModel x).toReal ∈ Set.Icc a b →
-          |f ((toModel x).toReal) -
-              (toModel (hingeFun t c b0 x)).toReal| <
-            εApprox +
-              hingeFunErrorBound format (toRoundedVec t) (toRoundedVec c) (toRounded b0)
-                (toRounded x) := by
-  intro εApprox hFinite hApprox x hx hxIn
-  obtain ⟨hSum, hOut⟩ := hFinite x hx hxIn
-  -- Replace `hingeFunReal format` by `hingeFun` on the `toReal` parameters and input.
-  have hApproxEmbed :
-      |f ((toModel x).toReal) -
-          hingeFunReal format (toRoundedVec t) (toRoundedVec c) (toRounded b0) (toRounded x)| <
-        εApprox := by
-    rw [hingeFunReal_toRounded]
-    exact hApprox x hx hxIn
-  exact abs_sub_hingeFun_lt_binary hformat f t c b0 x hSum hOut hApproxEmbed
 
 end
 

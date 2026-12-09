@@ -20,7 +20,8 @@ readers:
 - string helpers for Python- and NumPy-style header fragments (`findField`, `parseQuotedValue`,
   `parseBoolValue`).
 
-`readUpTo` is the bounded byte reader shared by the NPY loader and the binary checkpoint readers.
+`readUpTo` is the bounded byte reader, and `readExact` the exact-length read over it, shared by
+the NPY loader and the binary checkpoint readers.
 
 The parsers are small on purpose, sized for TorchLean examples and regression tests.
 -/
@@ -119,17 +120,50 @@ def NPY.parseBoolValue (s : String) : Option Bool :=
       if isHeaderValueEnd rest then some false else none
   | _ => none
 
-/-- Find the substring after `key` in a header string, if present. -/
+/-- The header text after the colon of the first occurrence of `key` that a colon follows, with
+whitespace allowed before the colon, if there is one. An occurrence followed by anything else, such
+as a value spelled like the key, is skipped. -/
 def NPY.fieldAfter (hdr key : String) : Option String :=
-  match hdr.splitOn key with
-  | _ :: after :: _ => some after
-  | _ => none
+  go (hdr.splitOn key).tail
+where
+  /-- The text after the colon that follows the first of `pieces`, the header split at `key`, to
+  start with one. -/
+  go : List String → Option String
+    | [] => none
+    | after :: rest =>
+        match (after.trimAsciiStart).toString.toList with
+        | ':' :: value => some (key.intercalate (String.ofList value :: rest))
+        | _ => go rest
 
-/-- Find a header field value by key name (handles both `'key':` and `\"key\":` spellings). -/
+/-- The header text without its Python comments: a `#` outside a quoted string starts a comment,
+which ends before the next line break, a carriage return or a line feed. -/
+def NPY.findField.dropComments (hdr : String) : String :=
+  String.ofList (go none false hdr.toList)
+where
+  /-- The characters of `cs` without comments, inside the string opened by `quote` if there is
+  one, and inside a comment if `comment` holds. -/
+  go (quote : Option Char) (comment : Bool) : List Char → List Char
+    | [] => []
+    | c :: rest =>
+        if comment then
+          if c = '\r' || c = '\n' then c :: go none false rest else go none true rest
+        else
+          match quote with
+          | some q => c :: go (if c = q then none else some q) false rest
+          | none =>
+              if c = '#' then go none true rest
+              else c :: go (if c = '\'' || c = '"' then some c else none) false rest
+
+/-- Find a header field value by key name, quoted as `'key'` or `\"key\"`, with whitespace allowed
+between the key and its colon as in any Python dictionary literal, outside the header's comments.
+When the header lists the key more than once, in either quoting, the result is `none`: NumPy would
+read the last value, and the loader does not guess. -/
 def NPY.findField (hdr key : String) : Option String :=
-  match fieldAfter hdr s!"'{key}':" with
-  | some s => some s
-  | none => fieldAfter hdr s!"\"{key}\":"
+  let hdr := findField.dropComments hdr
+  let quoted := [s!"'{key}'", s!"\"{key}\""]
+  let given := quoted.flatMap fun k => (hdr.splitOn k).tail.filter fun after =>
+    (after.trimAsciiStart).toString.startsWith ":"
+  if given.length == 1 then quoted.findSome? (fieldAfter hdr) else none
 
 /--
 Parse an optional exponent suffix of the form `e±NNN` or `E±NNN`.
@@ -211,11 +245,11 @@ Read `count` bytes from `handle`, or fewer when the file ends first. Reads go in
 The result never holds more than `count` bytes (`readUpTo_size_le`). A chunk longer than the
 request is cut to the bytes still wanted, so the bound does not rest on `IO.FS.Handle.read`.
 -/
-def readUpTo (handle : _root_.IO.FS.Handle) (count : Nat) : _root_.IO ByteArray := do
+def readUpTo (handle : IO.FS.Handle) (count : Nat) : IO ByteArray := do
   let rec
     /-- Append up to `remaining` more bytes to `bytes`, requesting at most 65536 bytes per read and
     stopping at the end of the file. -/
-    loop (remaining : Nat) (bytes : ByteArray) : _root_.IO ByteArray := do
+    loop (remaining : Nat) (bytes : ByteArray) : IO ByteArray := do
       if _hDone : remaining = 0 then
         pure bytes
       else
@@ -231,7 +265,7 @@ def readUpTo (handle : _root_.IO.FS.Handle) (count : Nat) : _root_.IO ByteArray 
   loop count ByteArray.empty
 
 /-- Each run of the read loop adds at most `remaining` bytes to the bytes it started with. -/
-theorem readUpTo.loop_size_le (handle : _root_.IO.FS.Handle) (remaining : Nat) (bytes : ByteArray)
+theorem readUpTo.loop_size_le (handle : IO.FS.Handle) (remaining : Nat) (bytes : ByteArray)
     {result : ByteArray} (h : MonadAttach.CanReturn (readUpTo.loop handle remaining bytes) result) :
     result.size ≤ bytes.size + remaining := by
   induction remaining using Nat.strongRecOn generalizing bytes with
@@ -253,10 +287,31 @@ theorem readUpTo.loop_size_le (handle : _root_.IO.FS.Handle) (remaining : Nat) (
           omega
 
 /-- `readUpTo handle count` returns at most `count` bytes, whatever the handle supplies. -/
-theorem readUpTo_size_le {handle : _root_.IO.FS.Handle} {count : Nat} {bytes : ByteArray}
+theorem readUpTo_size_le {handle : IO.FS.Handle} {count : Nat} {bytes : ByteArray}
     (h : MonadAttach.CanReturn (readUpTo handle count) bytes) : bytes.size ≤ count := by
   have := readUpTo.loop_size_le handle count ByteArray.empty h
   simpa using this
+
+/--
+Read exactly `count` bytes from `handle` with `readUpTo`, or `short got` when the file ends after
+`got < count` bytes. Each format turns the short read into its own error.
+-/
+def readExact {ε : Type} (handle : IO.FS.Handle) (count : Nat) (short : Nat → ε) :
+    IO (Except ε ByteArray) := do
+  let bytes ← readUpTo handle count
+  if bytes.size < count then return .error (short bytes.size)
+  return .ok bytes
+
+/-- When `readExact handle count short` succeeds, it returns exactly `count` bytes. -/
+theorem readExact_size {ε : Type} {handle : IO.FS.Handle} {count : Nat} {short : Nat → ε}
+    {bytes : ByteArray} (h : MonadAttach.CanReturn (readExact handle count short) (.ok bytes)) :
+    bytes.size = count := by
+  obtain ⟨read, hRead, h⟩ := LawfulMonadAttach.canReturn_bind_imp' h
+  have hLe := readUpTo_size_le hRead
+  split at h
+  · cases LawfulMonadAttach.eq_of_canReturn_pure h
+  · cases LawfulMonadAttach.eq_of_canReturn_pure h
+    omega
 
 end Data
 end TorchLean

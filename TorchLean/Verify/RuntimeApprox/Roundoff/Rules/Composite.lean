@@ -11,10 +11,14 @@ public import TorchLean.Tensor.Layers.Loss.Axis
 public import TorchLean.Tensor.Layers.MoE
 public import TorchLean.Tensor.Layers.Normalization
 public import TorchLean.Tensor.Layers.Softmax
+public import TorchLean.Tensor.NF
+public import TorchLean.Verify.Floats.Rounded
 public meta import TorchLean.Verify.RuntimeApprox.Roundoff.Rules
 public import FloatLib.Tactic.Roundoff.Extension
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Elementwise
+public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Native
+public import FloatLib.Floats.Formats.IEEE754.Native.Roundoff
 import FloatLib.Floats.Formats.BinaryInterchange.Analysis.Rational
 import TorchLean.Tensor.List
 
@@ -24,12 +28,23 @@ import TorchLean.Tensor.List
 This module registers the read lemmas of the general composites. Softmax (with and without a mask),
 log-softmax along any axis, their JVP and VJPs, the log-probabilities of cross-entropy and the top-k
 routing mask are read as their vector kernels on the fiber through the coordinate, with
-`roundoff_read`, so they unfold where the shape is literal. Log-sum-exp, the cosine loss, the
-two-pass variance and the variance over any axes are read with `roundoff_rule` as their
-computations on the fiber of the output coordinate. `Context.rescale old x f` of a finite `old` is
+`roundoff_read`, so they unfold where the shape is literal. Log-sum-exp, the cosine loss and its
+gradient, the two-pass variance and the variance over any axes are read with `roundoff_rule` as
+their computations on the fiber of the output coordinate. An entry of an attention projection
+`MultiheadAttention.project` is read as the affine map on one row of its input
+(`TorchLean.MultiheadAttention.project_apply`), so a row of the reshaped heads is read by the
+reshape's law at the input's own shape. `Context.rescale old x f` of a finite `old` is
 `old` (`isFinite_rescale`, `abs_toReal_rescale_sub_le`, `mixedError_toReal_rescale`), so the
 variance and the inner sum of the two-level cross-entropy normalizer have the bounds of their
-unscaled values where those are finite.
+unscaled values where those are finite. An entry of `Tensor.orFinite x fallback` or of
+`Tensor.orFiniteWhere key x fallback` is read as `Context.orFinite` of the entries
+(`TorchLean.Tensor.orFinite_apply`, `TorchLean.Tensor.orFiniteWhere_apply`), which is its first
+value where that is finite (`isFinite_orFinite`, `abs_toReal_orFinite_sub_le`,
+`mixedError_toReal_orFinite`, and `toReal_ofFloat32_orFinite` and `isFinite_ofFloat32_orFinite`
+for native binary32), so layer, batch and group normalization have the bounds of their computation
+on the unscaled input where it is finite. A rounded real is always finite (`NF.isFinite_eq_true`),
+so over the rounded reals both are their first value (`val_rescale_rounded`,
+`val_orFinite_rounded`), as are the Poisson term and slope and cross-entropy.
 
 Layer and batch normalization unfold into broadcasts, sums and variances over their axes. Their
 detached scale `Tensor.normalizationScale` has rules of its own: the largest magnitude of finite
@@ -46,31 +61,33 @@ of layer and batch normalization). We register Mathlib's `Equiv.apply_symm_apply
 is read at `c`. The scale of `Normalization.normalizedRows` is cast to the shape of the rows, and we
 read it at the coordinate of the reduced shape with the same indices
 (`TorchLean.Tensor.castShape_normalizationScale_apply`, which `reducedStatistics` tries before the
-general cast read), where the scale rules apply. Group normalization is rewritten by
-`TorchLean.Tensor.groupNorm_def`, which types the statistics of its grouped view at the reduced
-shape, so the same reads apply. The largest magnitude in its scale is exact on finite entries
-(`toReal_maxAbs`).
+general cast read), where the scale rules apply. Group normalization is
+`Normalization.normalizedFibers` on its grouped view, as batch normalization is on its channels, so
+the same reads apply. The largest magnitude in the scale of RMS normalization is exact on finite
+entries (`toReal_maxAbs`) and on rounded reals (`val_maxAbs_rounded`).
 -/
 
 public section
 
 attribute [roundoff_read]
   TorchLean.Tensor.softmax_apply
-  TorchLean.Tensor.softmax_mask_apply
   TorchLean.Tensor.softmax_online_apply
-  TorchLean.MoE.topKMask_apply
+  TorchLean.MoE.topkMask_apply
   TorchLean.Tensor.softmaxBackward_apply
   TorchLean.Tensor.maskedSoftmaxBackward_apply
   TorchLean.Tensor.logSoftmax_apply
   TorchLean.Tensor.logSoftmaxJVP_apply
   TorchLean.Tensor.logSoftmaxBackward_apply
-  TorchLean.CrossEntropy.logProbs_apply
+  TorchLean.Tensor.orFinite_apply
+  TorchLean.Tensor.orFiniteWhere_apply
 
 attribute [roundoff_rule]
   TorchLean.Tensor.logsumexp_apply
   TorchLean.Tensor.cosineLoss_apply
-  TorchLean.Tensor.twoPassVar_apply
+  TorchLean.Tensor.cosineLossBackward_apply
+  TorchLean.Tensor.var_unscaled_apply
   TorchLean.Tensor.var_apply
+  TorchLean.MultiheadAttention.project_apply
 
 namespace TorchLean.Shape
 
@@ -107,7 +124,7 @@ at `c` the entry of `t`, at that shape, at the indices of `c` along those axes. 
 theorem broadcast_eraseAxes_apply (dims : List (Fin s.rank)) (t : Tensor α (s.reduce dims false))
     (c : s.Coord) :
     broadcast (s := s.eraseAxes dims) t s (s.keptAxis dims) (s.broadcastDims_eraseAxes dims) c =
-      Rep.get (s := s.reduce dims false) t
+      Tensor.get (s := s.reduce dims false) t
         (Shape.Coord.ofFun (s := s.reduce dims false) fun i =>
           Fin.cast (s.extent_keptAxis dims i).symm (Shape.Coord.get c (s.keptAxis dims i))) :=
   broadcast_apply_of_extent_eq t (s.keptAxis dims) (s.broadcastDims_eraseAxes dims)
@@ -121,38 +138,6 @@ theorem castShape_normalizationScale_apply [Context α] (centered : Tensor α s)
     castShape (normalizationScale centered dims regularizer) q c =
       normalizationScale centered dims regularizer (Shape.Coord.reindexEq q.symm c) :=
   castShape_apply_reindex _ q c
-
-/-- `groupNorm` is its definition with the statistics of the grouped view typed at the reduced
-shape `grouped.reduce [last] false`, where the reads of reductions and of broadcasts back apply. -/
-theorem groupNorm_def [Context α] (x : Tensor α s) (dim : Fin s.rank) (groups : Nat)
-    (gamma beta : Tensor α [s.extent dim]) (hGroups : groups ∣ s.extent dim) (epsilon : α) :
-    groupNorm x dim groups gamma beta hGroups epsilon =
-      let groupSize := s.extent dim / groups * Shape.size (s.drop (dim.val + 1))
-      let grouped : Shape := [Shape.size (s.take dim.val), groups, groupSize]
-      have hSize : s.size = grouped.size := by
-        rw [s.size_eq_take_extent_drop dim]
-        conv_lhs => rw [← Nat.div_mul_cancel hGroups]
-        simp only [grouped, groupSize, Shape.size_nil, Shape.size_cons, Nat.mul_one]
-        rw [Nat.mul_comm (s.extent dim / groups) groups, Nat.mul_assoc]
-      let last : Fin grouped.rank := ⟨2, by simp [grouped]⟩
-      let spread := fun t : Tensor α (grouped.eraseAxes [last]) =>
-        broadcast t grouped (grouped.keptAxis [last]) (grouped.broadcastDims_eraseAxes [last])
-      let input := reshape x grouped hSize
-      let mean := map (Context.divNat · groupSize) (reduce .sum input [last] false)
-      let centered := input - spread mean
-      let regularizer := full (grouped.reduce [last] false) epsilon
-      let largest : Tensor α (grouped.reduce [last] false) := Rep.ofFn fun o =>
-        maxAbs (ofFn fun i : Fin (Shape.size (grouped.selectAxes [last])) =>
-          centered (grouped.reduceSource [last] false o (Shape.Coord.unlinearize i)))
-      let scale := map Context.stopGradient (Tensor.maximum largest (Tensor.sqrt (abs regularizer)
-          .clampNegative))
-      let scaled := centered / spread scale
-      let meanSquared : Tensor α (grouped.reduce [last] false) :=
-        map (Context.divNat · groupSize) (reduce .sum (scaled * scaled) [last] false)
-      let std := Tensor.sqrt (meanSquared + ((regularizer / scale) / scale))
-      let channel := fun t : Tensor α [s.extent dim] => broadcast t s _ (s.broadcastDims_axis dim)
-      (reshape (scaled / spread std) s hSize.symm * channel gamma) + channel beta :=
-  rfl
 
 end TorchLean.Tensor
 
@@ -184,17 +169,6 @@ private theorem mixedError_foldl_max {ι : Type} {u v r a : ι → ℝ}
   | [], _, _, _, _, hx, _ => hx
   | i :: l, _, _, _, _, hx, hx₀ => mixedError_foldl_max h hv l _ _ _ _
       (hx.max_of_nonneg (h i) hx₀ (hv i)) (le_max_of_le_left hx₀)
-
-/-- A left fold of `max` over nonnegative reals that starts at one of its own entries equals the
-fold from `0`. -/
-private theorem foldl_max_start {ι : Type} (l : List ι) (g : ι → ℝ) (hg : ∀ i, 0 ≤ g i)
-    {j : ι} (hj : j ∈ l) :
-    l.foldl (fun m i => max m (g i)) (g j) = l.foldl (fun m i => max m (g i)) 0 := by
-  apply le_antisymm
-  · exact List.foldl_max_le_of_le l g (List.le_foldl_max_of_mem l g hj)
-      fun i hi => List.le_foldl_max_of_mem l g hi
-  · exact List.foldl_max_le_of_le l g ((hg j).trans (List.le_foldl_max_init l g (g j)))
-      fun i hi => List.le_foldl_max_of_mem l g hi
 
 section Scale
 
@@ -252,25 +226,24 @@ private theorem toReal_normalizationScale [Storage Value] {s : Shape}
     fun largest largestFinite largestValue =>
       ⟨isFinite_maximum largestFinite rootFinite,
         (toReal_maximum largestFinite rootFinite).trans (by rw [largestValue])⟩
-  have hstop : ∀ v : Value, Context.stopGradient v = v := fun _ => rfl
+  have hstop : ∀ v : Value, Context.detach v = v := fun _ => rfl
   by_cases hP : ∀ d ∈ dims, 0 < s.extent d
   · simp only [Tensor.normalizationScale, dite_eq_left hP, Tensor.detach_apply,
       Tensor.maximum_apply, hstop]
     have hfold := toReal_foldl_maximum
-      (fun i => Tensor.abs centered
-        (s.reduceSource dims false o (Shape.Coord.unlinearize i)))
+      (fun i : Fin (Shape.size (s.selectAxes dims) - 1) => Tensor.abs centered
+        (s.reduceSource dims false o
+          (Shape.Coord.unlinearize ⟨i + 1, Nat.add_lt_of_lt_sub i.2⟩)))
       (List.finRange _) _ (absFinite ⟨0, Shape.size_selectAxes_pos hP⟩)
-      fun i _ => absFinite i
+      fun _ _ => absFinite _
     refine combine _ ?_ ?_
     · rw [Tensor.reduce_max_apply]
       exact hfold.1
     · rw [Tensor.reduce_max_apply]
       refine hfold.2.trans ?_
       simp only [absValue]
-      exact foldl_max_start _
-        (fun i => |toReal (centered (s.reduceSource dims false o
-          (Shape.Coord.unlinearize i)))|)
-        (fun _ => abs_nonneg _) (List.mem_finRange _)
+      rw [TorchLean.List.foldl_finRange_of_pos (Shape.size_selectAxes_pos hP),
+        max_eq_right (abs_nonneg _)]
   · simp only [Tensor.normalizationScale, dite_eq_right hP, Tensor.detach_apply,
       Tensor.maximum_apply, hstop]
     have hsize : Shape.size (s.selectAxes dims) = 0 := by
@@ -285,8 +258,8 @@ private theorem toReal_normalizationScale [Storage Value] {s : Shape}
         (fun largest i => max largest
           |toReal (centered (s.reduceSource dims false o
             (Shape.Coord.unlinearize i)))|) (0 : ℝ) = 0 :=
-      le_antisymm (List.foldl_max_le_of_le _ _ le_rfl fun i _ => absurd i.isLt (by omega))
-        (List.le_foldl_max_init _ _ 0)
+      le_antisymm (TorchLean.List.foldl_max_le_of_le _ _ le_rfl fun i _ => absurd i.isLt (by omega))
+        (TorchLean.List.le_foldl_max_init _ _ 0)
     refine combine _ ?_ ?_
     · rw [Tensor.full_apply]
       exact ExecFloat.Binary.isFinite_zero
@@ -361,7 +334,8 @@ theorem mixedError_toReal_normalizationScale [Storage Value] {s : Shape}
         (fun largest i => max largest (absolute i)) 0) rootAbsolute) := by
   rw [(toReal_normalizationScale centered dims regularizer o signedZero finite rootFinite).2]
   exact (mixedError_foldl_max (fun i => (bound i).abs) (fun i => abs_nonneg _) _ 0 0 0 0
-    (MixedError.refl 0) le_rfl).max_of_nonneg rootBound (List.le_foldl_max_init _ _ 0) rootNonneg
+    (MixedError.refl 0) le_rfl).max_of_nonneg rootBound
+        (TorchLean.List.le_foldl_max_init _ _ 0) rootNonneg
 
 end Scale
 
@@ -395,7 +369,75 @@ theorem mixedError_toReal_rescale {n : Nat} {old : Value} {x : Fin n → Value}
   rw [Context.rescale_eq_self x f (context_isFinite_of_isFinite finite)]
   exact bound
 
+/-- `Context.orFinite a b` of a finite `a` is `a`, so it is finite. -/
+theorem isFinite_orFinite {a : Value} {b : Unit → Value} (finite : isFinite a = true) :
+    isFinite (Context.orFinite a b) = true := by
+  rw [Context.orFinite_eq_self b (context_isFinite_of_isFinite finite)]
+  exact finite
+
+/-- `Context.orFinite a b` of a finite `a` is `a`, so it has the absolute bound of `a`. -/
+theorem abs_toReal_orFinite_sub_le {a : Value} {b : Unit → Value} {reference error : ℝ}
+    (bound : |toReal a - reference| ≤ error) (finite : isFinite a = true) :
+    |toReal (Context.orFinite a b) - reference| ≤ error := by
+  rw [Context.orFinite_eq_self b (context_isFinite_of_isFinite finite)]
+  exact bound
+
+/-- `Context.orFinite a b` of a finite `a` is `a`, so it has the mixed bound of `a`. -/
+theorem mixedError_toReal_orFinite {a : Value} {b : Unit → Value}
+    {reference relative absolute : ℝ} (bound : MixedError (toReal a) reference relative absolute)
+    (finite : isFinite a = true) :
+    MixedError (toReal (Context.orFinite a b)) reference relative absolute := by
+  rw [Context.orFinite_eq_self b (context_isFinite_of_isFinite finite)]
+  exact bound
+
 end Rescale
+
+section Native
+
+open ExecFloat.Binary (ofFloat32)
+
+/-- The import of a native binary32 `Context.orFinite a b` of an `a` whose import is finite is the
+import of `a`. -/
+theorem ofFloat32_orFinite {a : Float32} {b : Unit → Float32}
+    (finite : isFinite (ofFloat32 a : Binary32) = true) :
+    (ofFloat32 (Context.orFinite a b) : Binary32) = ofFloat32 a := by
+  rw [Context.orFinite_eq_self b ((context_isFinite_float32 a).trans
+    ((ExecFloat.Binary.isFinite_ofFloat32 a).symm.trans finite))]
+
+/-- `ofFloat32_orFinite`, read by its real value. -/
+@[roundoff_rule]
+theorem toReal_ofFloat32_orFinite {a : Float32} {b : Unit → Float32}
+    (finite : isFinite (ofFloat32 a : Binary32) = true) :
+    toReal (ofFloat32 (Context.orFinite a b) : Binary32) = toReal (ofFloat32 a : Binary32) := by
+  rw [ofFloat32_orFinite finite]
+
+/-- `ofFloat32_orFinite`, read by its finiteness. -/
+@[roundoff_rule]
+theorem isFinite_ofFloat32_orFinite {a : Float32} {b : Unit → Float32}
+    (finite : isFinite (ofFloat32 a : Binary32) = true) :
+    isFinite (ofFloat32 (Context.orFinite a b) : Binary32) = true := by
+  rwa [ofFloat32_orFinite finite]
+
+end Native
+
+section Rounded
+
+/-- A rounded real is always finite (`NF.isFinite_eq_true`), so `Context.rescale old x f` of
+rounded reals is `old`. -/
+@[roundoff_rule]
+theorem val_rescale_rounded {format : FloatFormat} {n : Nat} (old : Rounded format)
+    (x : Fin n → Rounded format) (f : (Fin n → Rounded format) → Rounded format → Rounded format) :
+    (Context.rescale old x f).val = old.val := by
+  rw [Context.rescale_eq_self x f (NF.isFinite_eq_true old)]
+
+/-- A rounded real is always finite (`NF.isFinite_eq_true`), so `Context.orFinite a b` of rounded
+reals is `a`. -/
+@[roundoff_rule]
+theorem val_orFinite_rounded {format : FloatFormat} (a : Rounded format)
+    (b : Unit → Rounded format) : (Context.orFinite a b).val = a.val := by
+  rw [Context.orFinite_eq_self b (NF.isFinite_eq_true a)]
+
+end Rounded
 
 attribute [roundoff_rule]
   isFinite_normalizationScale
@@ -404,6 +446,9 @@ attribute [roundoff_rule]
   isFinite_rescale
   abs_toReal_rescale_sub_le
   mixedError_toReal_rescale
+  isFinite_orFinite
+  abs_toReal_orFinite_sub_le
+  mixedError_toReal_orFinite
 
 end TorchLean.Roundoff
 
@@ -416,11 +461,10 @@ open FloatLib.Floats.Formats.BinaryInterchange.Roundoff
 /-- The program rewrites that keep statistics at their reduced shape: the read of a broadcast back
 along the kept axes (`TorchLean.Tensor.broadcast_eraseAxes_apply`) ahead of the general broadcast
 read, the read of a cast normalization scale (`TorchLean.Tensor.castShape_normalizationScale_apply`)
-ahead of the general cast read, and `TorchLean.Tensor.groupNorm_def`. -/
+ahead of the general cast read. -/
 def reducedStatistics : Extension where
   programRewrites := #[(``TorchLean.Tensor.broadcast_eraseAxes_apply, eval_prio high),
-    (``TorchLean.Tensor.castShape_normalizationScale_apply, eval_prio high),
-    (``TorchLean.Tensor.groupNorm_def, eval_prio high)]
+    (``TorchLean.Tensor.castShape_normalizationScale_apply, eval_prio high)]
 
 attribute [roundoff_extension] reducedStatistics
 

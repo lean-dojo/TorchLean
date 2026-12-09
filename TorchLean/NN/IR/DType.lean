@@ -77,22 +77,22 @@ def float32 : DType := .binary FloatFormat.binary32
 def float64 : DType := .binary FloatFormat.binary64
 
 /-- Whether parameters not already validated by FloatLib form a usable descriptor. -/
-def valid : DType → Bool
+def isValid : DType → Bool
   | .integer _ (some width) => 0 < width
   | .posit bits => 2 ≤ bits
-  | .complex component => component.valid
+  | .complex component => component.isValid
   | .named name _ => !name.isAnonymous
   | _ => true
 
 /-- Check descriptor parameters before accepting a graph or registering an implementation. -/
 def check (dtype : DType) : Except String Unit :=
-  if dtype.valid then .ok ()
+  if dtype.isValid then .ok ()
   else .error s!"invalid IR element type: {repr dtype}"
 
 /-- Whether an element type can be the scalar of a step of a typed program: a valid descriptor
 other than a Boolean or an integer, which are port sorts there. -/
 def isScalar (d : DType) : Bool :=
-  d.valid && match d with
+  d.isValid && match d with
     | .bool | .integer .. => false
     | _ => true
 
@@ -123,20 +123,24 @@ def describe : DType → String
 instance : ToString DType where
   toString := describe
 
-section
+end DType
+end TorchLean.IR
 
+namespace TorchLean.Json
+open TorchLean.IR.DType
 open Lean
+open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat)
 
 /-- Encode a name as the array of its string and numeric components, so that every component,
-escaped or numeric, survives the round trip (`nameOfJson_nameJson`). -/
-def nameJson (name : Name) : Json :=
+escaped or numeric, survives the round trip (`leanName_ofLeanName`). -/
+def ofLeanName (name : Name) : Json :=
   .arr <| name.components.toArray.map fun part => match part with
     | .str _ text => toJson text
     | .num _ value => toJson value
     | .anonymous => .null
 
-/-- Decode a name from the component array that `nameJson` writes. -/
-def nameOfJson (value : Json) : Except String Name := do
+/-- Decode a name from the component array that `ofLeanName` writes. -/
+def leanName (value : Json) : Except String Name := do
   match value with
   | .arr parts =>
       parts.foldlM (init := Name.anonymous) fun parent part => do
@@ -148,28 +152,73 @@ def nameOfJson (value : Json) : Except String Name := do
 
 mutual
   /-- JSON nesting depth, computed without the partial printer or proof-only `SizeOf` code. -/
-  def jsonDepth : Json → Nat
-    | .arr ⟨values⟩ => jsonListDepth values + 1
-    | .obj ⟨⟨fields⟩⟩ => jsonTreeDepth fields + 1
+  def depth : Json → Nat
+    | .arr ⟨values⟩ => listDepth values + 1
+    | .obj ⟨⟨fields⟩⟩ => treeDepth fields + 1
     | _ => 1
   termination_by value => sizeOf value
 
   /-- Maximum nesting among an array's entries. -/
-  def jsonListDepth : List Json → Nat
+  def listDepth : List Json → Nat
     | [] => 0
-    | value :: values => max (jsonDepth value) (jsonListDepth values)
+    | value :: values => max (depth value) (listDepth values)
   termination_by values => sizeOf values
 
   /-- Maximum nesting among an object's values. Keys add no level of their own. -/
-  def jsonTreeDepth : Std.DTreeMap.Internal.Impl String (fun _ => Json) → Nat
+  def treeDepth : Std.DTreeMap.Internal.Impl String (fun _ => Json) → Nat
     | .leaf => 0
     | .inner _ _ value left right =>
-      max (jsonDepth value) (max (jsonTreeDepth left) (jsonTreeDepth right))
+      max (depth value) (max (treeDepth left) (treeDepth right))
   termination_by fields => sizeOf fields
 end
 
+/-- A value of an object is less deeply nested than the object. -/
+theorem depth_lt_of_get? {o : Std.TreeMap.Raw String Json compare} {k : String} {v : Json}
+    (h : o.get? k = some v) : depth v < depth (.obj o) := by
+  rcases o with ⟨⟨t⟩⟩
+  have key : ∀ t : Std.DTreeMap.Internal.Impl String (fun _ => Json),
+      Std.DTreeMap.Internal.Impl.Const.get? t k = some v → depth v ≤ treeDepth t := by
+    intro t
+    induction t with
+    | leaf => simp [Std.DTreeMap.Internal.Impl.Const.get?]
+    | inner _ k' v' l r ihl ihr =>
+        intro hget
+        simp only [Std.DTreeMap.Internal.Impl.Const.get?] at hget
+        rw [treeDepth]
+        split at hget
+        · have := ihl hget; omega
+        · have := ihr hget; omega
+        · cases hget; omega
+  have := key t h
+  rw [depth]
+  omega
+
+/-- `leanName` decodes the JSON written by `ofLeanName` to the same name. -/
+theorem leanName_ofLeanName (n : Name) : leanName (ofLeanName n) = .ok n := by
+  simp only [leanName, ofLeanName, List.map_toArray, List.foldlM_toArray]
+  induction n with
+  | anonymous => rfl
+  | str m s ih =>
+      simp only [Name.components, Name.componentsRev, List.reverse_cons, List.map_append,
+        List.foldlM_append] at ih ⊢
+      rw [ih]
+      rfl
+  | num m k ih =>
+      simp only [Name.components, Name.componentsRev, List.reverse_cons, List.map_append,
+        List.foldlM_append] at ih ⊢
+      rw [ih]
+      rfl
+
+end TorchLean.Json
+
+namespace TorchLean.IR
+namespace DType
+open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat)
+section
+open Lean
+
 /-- The number of keys of a descriptor object of `kind`. -/
-def keyCount : String → Nat
+def jsonKeyCount : String → Nat
   | "binary" => 5
   | "decimal" => 4
   | "integer" | "named" => 3
@@ -198,7 +247,7 @@ theorem binaryFormat_fields (format : FloatFormat) :
 
 /-- Decode a descriptor, nested components included, within fuel that callers derive from the
 JSON's depth. A descriptor object has exactly the keys its kind names. -/
-def read : Nat → Json → Except String DType
+def ofJsonFuel : Nat → Json → Except String DType
   | 0, _ => .error "IR element type: nesting exceeds the descriptor's structural depth"
   | fuel + 1, value => do
       match value with
@@ -212,8 +261,8 @@ def read : Nat → Json → Except String DType
       | .str "real" => pure .real
       | .obj fields =>
           let kind ← (← value.getObjVal? "kind").getStr?
-          if fields.size != keyCount kind then
-            throw s!"IR element type: a {kind} descriptor has exactly {keyCount kind} keys"
+          if fields.size != jsonKeyCount kind then
+            throw s!"IR element type: a {kind} descriptor has exactly {jsonKeyCount kind} keys"
           match kind with
           | "binary" =>
               let exponent ← (← value.getObjVal? "exponent_bits").getNat?
@@ -240,9 +289,9 @@ def read : Nat → Json → Except String DType
                 | width => pure (some (← width.getNat?))
               pure (.integer signed width)
           | "posit" => pure (.posit (← (← value.getObjVal? "bits").getNat?))
-          | "complex" => pure (.complex (← read fuel (← value.getObjVal? "component")))
+          | "complex" => pure (.complex (← ofJsonFuel fuel (← value.getObjVal? "component")))
           | "named" =>
-              let identifier ← nameOfJson (← value.getObjVal? "name")
+              let identifier ← Json.leanName (← value.getObjVal? "name")
               let parameters ← (← (← value.getObjVal? "parameters").getArr?).mapM Json.getNat?
               pure (.named identifier parameters)
           | other => throw s!"IR element type: unknown descriptor kind {other}"
@@ -273,53 +322,16 @@ def toJson : DType → Lean.Json
   | .complex component => Lean.Json.mkObj [
       ("kind", .str "complex"), ("component", component.toJson)]
   | .named name parameters => Lean.Json.mkObj [
-      ("kind", .str "named"), ("name", nameJson name),
+      ("kind", .str "named"), ("name", Json.ofLeanName name),
       ("parameters", Lean.toJson parameters)]
 
 section
 
 open Lean
 
-/-- A value of an object is less deeply nested than the object. -/
-theorem jsonDepth_lt_of_get? {o : Std.TreeMap.Raw String Json compare} {k : String} {v : Json}
-    (h : o.get? k = some v) : jsonDepth v < jsonDepth (.obj o) := by
-  rcases o with ⟨⟨t⟩⟩
-  have key : ∀ t : Std.DTreeMap.Internal.Impl String (fun _ => Json),
-      Std.DTreeMap.Internal.Impl.Const.get? t k = some v → jsonDepth v ≤ jsonTreeDepth t := by
-    intro t
-    induction t with
-    | leaf => simp [Std.DTreeMap.Internal.Impl.Const.get?]
-    | inner _ k' v' l r ihl ihr =>
-        intro hget
-        simp only [Std.DTreeMap.Internal.Impl.Const.get?] at hget
-        rw [jsonTreeDepth]
-        split at hget
-        · have := ihl hget; omega
-        · have := ihr hget; omega
-        · cases hget; omega
-  have := key t h
-  rw [jsonDepth]
-  omega
-
-/-- `nameOfJson` decodes the JSON written by `nameJson` to the same name. -/
-theorem nameOfJson_nameJson (n : Name) : nameOfJson (nameJson n) = .ok n := by
-  simp only [nameOfJson, nameJson, List.map_toArray, List.foldlM_toArray]
-  induction n with
-  | anonymous => rfl
-  | str m s ih =>
-      simp only [Name.components, Name.componentsRev, List.reverse_cons, List.map_append,
-        List.foldlM_append] at ih ⊢
-      rw [ih]
-      rfl
-  | num m k ih =>
-      simp only [Name.components, Name.componentsRev, List.reverse_cons, List.map_append,
-        List.foldlM_append] at ih ⊢
-      rw [ih]
-      rfl
-
 /-- The structural reader returns the descriptor of its JSON at any fuel above its depth. -/
-theorem read_toJson : (d : DType) → (fuel : Nat) → jsonDepth d.toJson ≤ fuel →
-    read (fuel + 1) d.toJson = .ok d
+theorem ofJsonFuel_toJson : (d : DType) → (fuel : Nat) → Json.depth d.toJson ≤ fuel →
+    ofJsonFuel (fuel + 1) d.toJson = .ok d
   | .context, _, _ => rfl
   | .bool, _, _ => rfl
   | .rational, _, _ => rfl
@@ -339,11 +351,11 @@ theorem read_toJson : (d : DType) → (fuel : Nat) → jsonDepth d.toJson ≤ fu
       simp only [h, ↓reduceDIte]
       rfl
   | .complex component, fuel, hdepth => by
-      have hlt : jsonDepth component.toJson < jsonDepth (DType.complex component).toJson :=
-        jsonDepth_lt_of_get? (k := "component") rfl
+      have hlt : Json.depth component.toJson < Json.depth (DType.complex component).toJson :=
+        Json.depth_lt_of_get? (k := "component") rfl
       obtain ⟨fuel, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
-      show (read (fuel + 1) component.toJson >>= fun x => pure (DType.complex x)) = _
-      rw [read_toJson component fuel (by omega)]
+      show (ofJsonFuel (fuel + 1) component.toJson >>= fun x => pure (DType.complex x)) = _
+      rw [ofJsonFuel_toJson component fuel (by omega)]
       rfl
   | .named identifier parameters, _, _ => by
       have key : ∀ l : List Nat, (l.map Lean.toJson).mapM Json.getNat? = .ok l := by
@@ -355,38 +367,38 @@ theorem read_toJson : (d : DType) → (fuel : Nat) → jsonDepth d.toJson ≤ fu
         rcases parameters with ⟨l⟩
         simp only [List.map_toArray, List.mapM_toArray, key]
         rfl
-      show (nameOfJson (nameJson identifier) >>= fun identifier =>
+      show (Json.leanName (Json.ofLeanName identifier) >>= fun identifier =>
         (parameters.map Lean.toJson).mapM Json.getNat? >>= fun parameters =>
           pure (DType.named identifier parameters)) = _
-      rw [nameOfJson_nameJson, hp]
+      rw [Json.leanName_ofLeanName, hp]
       rfl
 
 end
 
-/-- Decode a descriptor structurally, without validating it, refusing an object with a key its
+/-- Decode a descriptor structurally, without validating it, rejecting an object with a key its
 kind does not name. -/
-def parse (value : Lean.Json) : Except String DType :=
-  read (jsonDepth value + 1) value
+def ofJsonUnchecked (value : Lean.Json) : Except String DType :=
+  ofJsonFuel (Json.depth value + 1) value
 
 /-- Parsing the JSON of any descriptor returns it. -/
-theorem parse_toJson (d : DType) : parse d.toJson = .ok d :=
-  read_toJson d _ (Nat.le_refl _)
+theorem ofJsonUnchecked_toJson (d : DType) : ofJsonUnchecked d.toJson = .ok d :=
+  ofJsonFuel_toJson d _ (Nat.le_refl _)
 
 /-- Decode and validate a descriptor without selecting a numerical implementation. -/
-def fromJson (value : Lean.Json) : Except String DType := do
-  let dtype ← parse value
+def ofJson (value : Lean.Json) : Except String DType := do
+  let dtype ← ofJsonUnchecked value
   dtype.check
   pure dtype
 
 /-- Successful decoding cannot introduce invalid element-type parameters. -/
-theorem fromJson_valid {value : Lean.Json} {dtype : DType}
-    (h : fromJson value = .ok dtype) : dtype.valid = true := by
-  unfold fromJson at h
-  cases hRead : parse value with
+theorem isValid_of_ofJson {value : Lean.Json} {dtype : DType}
+    (h : ofJson value = .ok dtype) : dtype.isValid = true := by
+  unfold ofJson at h
+  cases hRead : ofJsonUnchecked value with
   | error message => simp [hRead, Bind.bind, Except.bind] at h
   | ok parsed =>
       simp only [hRead, Bind.bind, Except.bind] at h
-      cases hValid : parsed.valid with
+      cases hValid : parsed.isValid with
       | false => simp [check, hValid] at h
       | true =>
           have hParsed : parsed = dtype := by
@@ -395,7 +407,7 @@ theorem fromJson_valid {value : Lean.Json} {dtype : DType}
           exact hValid
 
 instance : Lean.ToJson DType := ⟨toJson⟩
-instance : Lean.FromJson DType := ⟨fromJson⟩
+instance : Lean.FromJson DType := ⟨ofJson⟩
 
 end DType
 

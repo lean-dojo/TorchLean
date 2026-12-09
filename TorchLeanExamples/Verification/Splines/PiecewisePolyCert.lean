@@ -18,7 +18,7 @@ A Lean checker for one-dimensional piecewise-polynomial certificates.
 An external tool fits a piecewise-polynomial surrogate and exports its knots and coefficients.
 The checker validates their algebraic consistency with exact `Rat` arithmetic and no tolerance.
 
-The optional *executable float32* cross-check `checkJsonBinary32` requires every rational
+The optional *executable float32* cross-check `checkJson (binary32 := true)` requires every rational
 in the certificate to be exactly representable as a finite IEEE-754 binary32
 (`Binary32`) and re-runs the endpoint equalities under `Binary32`
 arithmetic. The replay follows the Horner order of `evalPolyHorner`, so its verdict covers that
@@ -50,7 +50,8 @@ open FloatLib.Floats (ExecFloat Binary32)
 open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
 
-namespace TorchLean.Examples.Splines
+namespace TorchLeanExamples.Verification.Splines.PiecewisePolyCert
+open TorchLean
 
 open Lean
 open TorchLean.Json Lean.Json
@@ -105,11 +106,11 @@ structure Certificate where
   /-- Polynomial degree `d` (so each piece has `d+1` coefficients). -/
   degree : Nat
   /-- Number of knot points. -/
-  n : Nat
-  /-- Knot x-coordinates as a rank-one tensor of length `n`. -/
-  xs : Tensor Rat [n]
-  /-- Knot y-values as a rank-one tensor of length `n`. -/
-  ys : Tensor Rat [n]
+  knotCount : Nat
+  /-- Knot x-coordinates as a rank-one tensor of length `knotCount`. -/
+  xs : Tensor Rat [knotCount]
+  /-- Knot y-values as a rank-one tensor of length `knotCount`. -/
+  ys : Tensor Rat [knotCount]
   /-- One piece per interval $[\mathrm{xs}[i],\mathrm{xs}[i+1]]$. -/
   pieces : Array PolynomialPiece
 
@@ -167,7 +168,8 @@ def Certificate.parse (j : Json) : IO Certificate := do
     Json.field "top-level" "format" top >>= Json.string "top-level.format"
   IO.ofExcept <| expectFormat format "piecewise_poly_v0"
   let degree ← IO.ofExcept <|
-    Json.field "top-level" "degree" top >>= Json.expectNat "top-level.degree"
+    Json.field "top-level" "degree" top >>=
+      Json.nat "top-level.degree" (policy := { decimalPlaces := false, digitString := true })
 
   let xsArr ← parseRatArray (ctx := "top-level.xs")
     (← IO.ofExcept (Json.field "top-level" "xs" top))
@@ -192,7 +194,7 @@ def Certificate.parse (j : Json) : IO Certificate := do
     let xs : Tensor Rat [n] := Tensor.from xsArr
     let ys : Tensor Rat [n] := hYsSize ▸ Tensor.from ysArr
 
-    pure { degree, n, xs, ys, pieces }
+    pure { degree, knotCount := n, xs, ys, pieces }
   else
     throw <| IO.userError s!"ys length mismatch: ys.size={ysArr.size}, xs.size={n}"
 
@@ -204,7 +206,7 @@ def Certificate.parse (j : Json) : IO Certificate := do
 `xs`, one piece per knot interval with matching endpoints and `degree + 1` coefficients per piece.
 In-memory callers that skip `Certificate.parse` get the same validation. -/
 def Certificate.checkStructure (cert : Certificate) : IO Unit := do
-  let n := cert.n
+  let n := cert.knotCount
   let xs := Tensor.to cert.xs (Array Rat)
   if n < 2 then
     throw <| IO.userError "xs must have length ≥ 2"
@@ -233,40 +235,43 @@ def Certificate.checkStructure (cert : Certificate) : IO Unit := do
           s!"piece[{i}].coeffs length mismatch: {p.coeffs.size} ≠ degree+1={cert.degree + 1}"
 
 /--
-Check a piecewise-polynomial certificate **exactly** over `Rat`.
-
-The smallest checker core of the format validates the structure and evaluates every piece at both
-endpoints in exact rational arithmetic with no tolerance, so a passing check means the endpoint
-equalities hold exactly as stated.
+Check the endpoint equalities of every piece in the scalar `β`: each piece evaluated by
+`evalPolyHorner` at `0` and at the local coordinate `hi - lo`, a subtraction in `β`, equals the
+ordinates at its knots under `BEq β`, with no tolerance. `convert ctx q` reads each rational of the
+certificate as a `β` (`ctx` names it, for its error), and `display` prints the values of a
+mismatch, whose message starts with `label`. The structure is validated first (`checkStructure`).
 -/
-def Certificate.checkRat (cert : Certificate) : IO Unit := do
+def Certificate.checkEndpoints {β : Type} [Zero β] [Add β] [Sub β] [Mul β] [BEq β]
+    (cert : Certificate) (convert : String → Rat → IO β) (display : β → String)
+    (label : String := "") : IO Unit := do
   checkStructure cert
-  let xs := Tensor.to cert.xs (Array Rat)
-  let ys := Tensor.to cert.ys (Array Rat)
+  let xs ← (Tensor.to cert.xs (Array Rat)).mapIdxM fun i q => convert s!"xs[{i}]" q
+  let ys ← (Tensor.to cert.ys (Array Rat)).mapIdxM fun i q => convert s!"ys[{i}]" q
   for i in [0:cert.pieces.size] do
     let p ← requireArrayEntry "pieces" cert.pieces i
     let lo ← requireArrayEntry "xs" xs i
     let hi ← requireArrayEntry "xs" xs (i + 1)
     let yLo ← requireArrayEntry "ys" ys i
     let yHi ← requireArrayEntry "ys" ys (i + 1)
-    let tHi : Rat := hi - lo
-    let pLo := evalPolyHorner p.coeffs 0
-    let pHi := evalPolyHorner p.coeffs tHi
+    let coeffs ← p.coeffs.mapIdxM fun k q => convert s!"pieces[{i}].coeffs[{k}]" q
+    let pLo := evalPolyHorner coeffs 0
+    let pHi := evalPolyHorner coeffs (hi - lo)
     unless pLo == yLo do
-      throw <| IO.userError s!"endpoint mismatch at i={i}: p(lo)={pLo} ≠ y={yLo}"
+      throw <| IO.userError
+        s!"{label}endpoint mismatch at i={i}: p(lo)={display pLo} ≠ y={display yLo}"
     unless pHi == yHi do
-      throw <| IO.userError s!"endpoint mismatch at i={i}: p(hi)={pHi} ≠ yNext={yHi}"
+      throw <| IO.userError
+        s!"{label}endpoint mismatch at i={i}: p(hi)={display pHi} ≠ yNext={display yHi}"
 
 /--
-Check a `piecewise_poly_v0` certificate payload exactly over `Rat`.
+Check a piecewise-polynomial certificate **exactly** over `Rat`.
 
-The first parse error or mismatch raises `IO.userError`, and a passing check prints a short
-success message.
+The smallest checker core of the format validates the structure and evaluates every piece at both
+endpoints in exact rational arithmetic with no tolerance (`checkEndpoints` over `Rat`), so a
+passing check means the endpoint equalities hold exactly as stated.
 -/
-def checkJson (j : Json) : IO Unit := do
-  let cert ← Certificate.parse j
-  Certificate.checkRat cert
-  IO.println "Piecewise polynomial certificate accepted by the exact rational check."
+def Certificate.checkRat (cert : Certificate) : IO Unit :=
+  cert.checkEndpoints (fun _ q => pure q) toString
 
 /--
 Convert a rational to an *exact* finite `Binary32` value, raising an error otherwise.
@@ -294,60 +299,23 @@ def ratToBinary32 (ctx : String) (q : Rat) : IO Binary32 := do
   pure lo
 
 /--
-Check the endpoint equalities of `checkRat` under `Binary32` arithmetic.
+Check a `piecewise_poly_v0` certificate payload exactly over `Rat` (`Certificate.checkRat`) and,
+with `binary32`, then replay its endpoint equalities under `Binary32` arithmetic.
 
-The optional extra check reads the certificate data as binary32 values, runs the polynomial
-evaluation with executable IEEE-754 operations and tests whether the results hit the claimed
-endpoints. The local coordinate `hi - lo` comes from a binary32 subtraction, which can round.
-
-The check is deliberately strict:
-- the knot partition and polynomial metadata must be structurally valid,
-- every rational in the cert must be exactly representable as a finite `Binary32`,
-- comparisons use IEEE-style `BEq` (so `+0 == -0`, and NaNs never compare equal).
+The replay (`Certificate.checkEndpoints` over `Binary32`) is deliberately strict: every rational
+in the certificate must be exactly representable as a finite `Binary32` (`ratToBinary32`), the
+local coordinate `hi - lo` is a binary32 subtraction, which can round, and the comparisons use
+IEEE-style `BEq` (so `+0 == -0`, and NaNs never compare equal); a mismatch prints the bits of both
+values. The first parse error or mismatch raises `IO.userError`, and each passing check prints a
+short success message.
 -/
-def Certificate.checkBinary32 (cert : Certificate) : IO Unit := do
-  checkStructure cert
-  let xsQ := Tensor.to cert.xs (Array Rat)
-  let ysQ := Tensor.to cert.ys (Array Rat)
-
-  let xs ← xsQ.mapIdxM (fun i q => ratToBinary32 (ctx := s!"xs[{i}]") q)
-  let ys ← ysQ.mapIdxM (fun i q => ratToBinary32 (ctx := s!"ys[{i}]") q)
-
-  for i in [0:cert.pieces.size] do
-    let p ← requireArrayEntry "pieces" cert.pieces i
-    let lo32 ← requireArrayEntry "xs" xs i
-    let hi32 ← requireArrayEntry "xs" xs (i + 1)
-    let yLo32 ← requireArrayEntry "ys" ys i
-    let yHi32 ← requireArrayEntry "ys" ys (i + 1)
-
-    let coeffs32 ←
-      p.coeffs.mapIdxM (fun k q => ratToBinary32 (ctx := s!"pieces[{i}].coeffs[{k}]") q)
-
-    let tHi32 : Binary32 := hi32 - lo32
-    let pLo32 := evalPolyHorner coeffs32 0
-    let pHi32 := evalPolyHorner coeffs32 tHi32
-
-    unless pLo32 == yLo32 do
-      throw <|
-        IO.userError
-          (s!"binary32 endpoint mismatch at i={i}: p(lo)={pLo32} ≠ y={yLo32} " ++
-            s!"(bits {ExecFloat.Binary.toBits32 pLo32} vs " ++
-            s!"{ExecFloat.Binary.toBits32 yLo32})")
-    unless pHi32 == yHi32 do
-      throw <|
-        IO.userError
-          (s!"binary32 endpoint mismatch at i={i}: p(hi)={pHi32} ≠ yNext={yHi32} " ++
-            s!"(bits {ExecFloat.Binary.toBits32 pHi32} vs " ++
-            s!"{ExecFloat.Binary.toBits32 yHi32})")
-
-  IO.println "binary32 check passed: exact representability and endpoint equalities."
-
-/-- Check a piecewise-polynomial certificate stored as JSON exactly over `Rat`, then replay its
-endpoint equalities under `Binary32` arithmetic. -/
-def checkJsonBinary32 (j : Json) : IO Unit := do
+def checkJson (j : Json) (binary32 : Bool := false) : IO Unit := do
   let cert ← Certificate.parse j
-  Certificate.checkRat cert
+  cert.checkRat
   IO.println "Piecewise polynomial certificate accepted by the exact rational check."
-  Certificate.checkBinary32 cert
+  if binary32 then
+    cert.checkEndpoints ratToBinary32 (fun x => s!"{x} (bits {ExecFloat.Binary.toBits32 x})")
+      "binary32 "
+    IO.println "binary32 check passed: exact representability and endpoint equalities."
 
-end TorchLean.Examples.Splines
+end TorchLeanExamples.Verification.Splines.PiecewisePolyCert

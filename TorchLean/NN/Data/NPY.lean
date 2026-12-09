@@ -19,9 +19,9 @@ The `.npy` subset that TorchLean's native training examples use:
 - NumPy format versions 1.0 and 2.0,
 - little-endian `float32` and `float64` payloads (`<f4` and `<f8`),
 - C-order arrays, and Fortran-order arrays converted to C order when loaded whole,
-- decoding to one flat `FloatArray` in C order (`NPY.read`, `NPY.parse`), to the requested leading
-  rows (`readPrefix`, `parsePrefix`) or to one `FloatArray` per index along the leading axis
-  (`readBlocks`, `parseBlocks`).
+- decoding to one flat `FloatArray` in C order (`NPY.read`, `NPY.parse`), of the whole array or,
+  with the option `leadingPrefix`, of the requested leading rows only, or to one `FloatArray` per
+  index along the leading axis (`readBlocks`, `parseBlocks`).
 
 The loader is a runtime bridge for trusted experiment artifacts, narrow on purpose and outside the
 formal tensor semantics. Tensor construction happens in `TorchLean.NN.Data.Source`, which keeps
@@ -59,9 +59,9 @@ structure Contents where
 /--
 A `.npy` payload decoded as one `FloatArray` per index along the leading axis.
 
-`blocks.size` is the leading dimension and every block holds the product of the trailing
-dimensions, so `shape = #[d₀] ++ tail` gives `blocks.size = d₀` and
-`blocks[i]!.size = tail.foldl (· * ·) 1`.
+`values.size` is the leading dimension and every block holds the product of the trailing
+dimensions, so `shape = #[d₀] ++ tail` gives `values.size = d₀` and
+`values[i]!.size = tail.foldl (· * ·) 1`.
 -/
 structure Blocks where
   /-- Dtype string as stored in the header, for example `"<f4"` or `"<f8"`. -/
@@ -69,7 +69,7 @@ structure Blocks where
   /-- Logical array shape as stored in the header. -/
   shape : Array Nat
   /-- One decoded block per index along the leading axis, in order. -/
-  blocks : Array FloatArray
+  values : Array FloatArray
 
 /--
 Validated NPY metadata, without reading or allocating the numeric payload.
@@ -107,7 +107,7 @@ Convert a linear C-order index to the corresponding linear Fortran-order index.
 Both indices describe the same multi-dimensional coordinate. The difference is only how the
 coordinate is flattened into a one-dimensional payload.
 -/
-def idxFortranOfCIdx (shape : Array Nat) (idxC : Nat) : Nat := Id.run do
+def fortranIndex (shape : Array Nat) (idxC : Nat) : Nat := Id.run do
   -- The Fortran-order strides of `[d₀, d₁, d₂]` are `[1, d₀, d₀ * d₁]`.
   let strides : Array Nat := (shape.scanl (· * ·) 1).pop
   let mut idx := idxC
@@ -133,7 +133,7 @@ def reorderFortranToC
     throw <| formatError tag s!"shape requires {count} elements, got {raw.size}"
   let mut out := FloatArray.emptyWithCapacity count
   for i in [0:count] do
-    let idxF := idxFortranOfCIdx shape i
+    let idxF := fortranIndex shape i
     if idxF < raw.size then
       out := out.push (raw[idxF]!)
     else
@@ -163,8 +163,9 @@ def parseShapeValue (s : String) : Option (Array Nat) := do
 Parse the NumPy header dictionary into its `descr`, `fortran_order` and `shape` values.
 
 The header is a Python-literal dictionary padded to an alignment boundary. Each of the three fields
-is found by its key and parsed on its own, and the rest of the dictionary is ignored. A missing or
-malformed field fails the whole header.
+is found by its quoted key and the colon after it, with any whitespace between them, outside the
+header's Python comments, and parsed on its own, and the rest of the dictionary is ignored. A
+missing, repeated or malformed field fails the whole header.
 -/
 def parseHeader (tag : String) (hdr : String) :
   Except String (String × Bool × Array Nat) :=
@@ -208,14 +209,26 @@ def headerLayout (tag : String) (bs : ByteArray) : Except String (Nat × Nat) :=
           else
             .ok (8 + lengthBytes, headerLen)
 
+/-- The dtypes TorchLean's NPY loader supports, each with its element width in bytes and its
+reader of the element at byte offset `o`: `withDtypeLayout? descr k` is `k width read` for a
+supported `descr` and `none` otherwise. `elementBytes` and `rangeDecoder` read their dtype here.
+
+A `<f4` element is widened to the `Float` of the same value. The definition is substituted into
+its callers before compilation, so `k` is applied to constants in each branch. -/
+@[macro_inline] def withDtypeLayout? {β : Type} (descr : String)
+    (k : Nat → (ByteArray → Nat → Float) → β) : Option β :=
+  if descr = "<f8" then
+    some (k 8 fun bs o => Float.ofBits (Bytes.uint64LE bs o))
+  else if descr = "<f4" then
+    some (k 4 fun bs o => Float32.toFloat (Float32.ofBits (Bytes.uint32LE bs o)))
+  else
+    none
+
 /-- Byte width for the dtypes supported by TorchLean's NPY loader. -/
 def elementBytes (tag descr : String) : Except String Nat :=
-  if descr = "<f8" then
-    .ok 8
-  else if descr = "<f4" then
-    .ok 4
-  else
-    .error (formatError tag s!"unsupported dtype: {descr}")
+  match withDtypeLayout? descr fun width _ => width with
+  | some width => .ok width
+  | none => .error (formatError tag s!"unsupported dtype: {descr}")
 
 /-- Bound each dimension and the shape product before allocating a decoded payload. -/
 def elementCount (tag : String) (shape : Array Nat) : Except String Nat := do
@@ -232,7 +245,7 @@ def elementCount (tag : String) (shape : Array Nat) : Except String Nat := do
   return count
 
 /-- Parse and validate the metadata shared by in-memory and file-backed NPY readers. -/
-def parseHeaderMeta (tag : String) (bs : ByteArray) : Except String Header := do
+def Header.parse (tag : String) (bs : ByteArray) : Except String Header := do
   let (headerStart, headerLen) ← headerLayout tag bs
   let headerEnd := headerStart + headerLen
   if headerEnd > bs.size then
@@ -258,38 +271,35 @@ The functions below decode a payload whose byte range and dtype the caller has a
 The dtype is matched once per file rather than once per element, `Bytes.uint64LE` and
 `Bytes.uint32LE` read each word without an intermediate `Option`, and the result is unboxed.
 
-The decoders reinterpret stored bits, with the one exception the runtime imposes: `Float.ofBits`
-and `Float32.ofBits` return the canonical quiet NaN for every NaN pattern, so a NaN decodes as a
-NaN but without its sign or payload. Signed zeros, subnormals, infinities and every finite value
-decode to exactly their stored bits.
+The decoders read each element's stored value, with the one exception the runtime imposes:
+`Float.ofBits` and `Float32.ofBits` return the canonical quiet NaN for every NaN pattern, so a NaN
+decodes as a NaN but without its sign or payload. A `<f8` signed zero, subnormal, infinity or finite
+value decodes to exactly its stored bits. A `<f4` one widens to the binary64 `Float` of the same
+value and sign, whose bits differ: `1.0`, stored as `0x3f800000`, decodes to `0x3ff0000000000000`.
 -/
 
-/-- Decode the half-open element range `[lo, hi)` of a `<f8` payload. -/
-def decodeRangeF8 (bs : ByteArray) (dataStart lo hi : Nat) : FloatArray := Id.run do
+/-- Decode the half-open element range `[lo, hi)` of a payload of `width`-byte elements, reading
+the element at byte offset `o` as `read bs o`.
+
+The definition is inlined where `rangeDecoder` applies it to a dtype, so each dtype gets its own
+loop with a constant `width` and no closure call per element. -/
+@[inline] def decodeRange (width : Nat) (read : ByteArray → Nat → Float) (bs : ByteArray)
+    (dataStart lo hi : Nat) : FloatArray := Id.run do
   let mut out := FloatArray.emptyWithCapacity (hi - lo)
   for i in [lo:hi] do
-    out := out.push (Float.ofBits (Bytes.uint64LE bs (dataStart + i * 8)))
+    out := out.push (read bs (dataStart + i * width))
   pure out
 
-/-- Decode the half-open element range `[lo, hi)` of a `<f4` payload, widening to `Float`. -/
-def decodeRangeF4 (bs : ByteArray) (dataStart lo hi : Nat) : FloatArray := Id.run do
-  let mut out := FloatArray.emptyWithCapacity (hi - lo)
-  for i in [lo:hi] do
-    out := out.push (Float32.toFloat (Float32.ofBits (Bytes.uint32LE bs (dataStart + i * 4))))
-  pure out
-
-/-- The range decoder for a supported dtype, selected once per file.
+/-- The range decoder for a supported dtype, selected once per file. A `<f4` element is widened
+to the `Float` of the same value.
 
 Returning the decoder keeps the dtype test out of the element loop and lets one selection serve
 many ranges. -/
 def rangeDecoder (tag dtype : String) (bs : ByteArray) (dataStart : Nat) :
     Except String (Nat → Nat → FloatArray) :=
-  if dtype = "<f8" then
-    .ok (decodeRangeF8 bs dataStart)
-  else if dtype = "<f4" then
-    .ok (decodeRangeF4 bs dataStart)
-  else
-    .error (formatError tag s!"unsupported dtype: {dtype}")
+  match withDtypeLayout? dtype fun width read => decodeRange width read bs dataStart with
+  | some decode => .ok decode
+  | none => .error (formatError tag s!"unsupported dtype: {dtype}")
 
 /-- Element count below which spreading a decode across tasks does not pay.
 
@@ -405,33 +415,21 @@ def decodeBlocks (tag : String) (hdr : Header) (bs : ByteArray)
       -- Regrouping moves one pointer per block, so it carries none of the per-element cost that
       -- joining decoded payloads would.
       groups.foldl (fun acc g => acc ++ g.get) (Array.emptyWithCapacity d0)
-  return { dtype := hdr.dtype, shape := hdr.shape, blocks }
+  return { dtype := hdr.dtype, shape := hdr.shape, values := blocks }
 
 /--
-Read exactly the requested bytes using bounded allocations, rejecting an early end of file.
+Read exactly the requested bytes with `Data.readExact`, rejecting an early end of file. A
+successful read has exactly `count` bytes by `Data.readExact_size`.
 
 The buffer grows only with bytes actually read. An untrusted element count never becomes the
 capacity of a read buffer before the corresponding file contents have been observed.
 -/
-def readBytes (handle : _root_.IO.FS.Handle) (count : Nat) :
-    _root_.IO (Except String ByteArray) := do
-  let bytes ← readUpTo handle count
-  if bytes.size < count then return .error (formatError "npy" "NPY data truncated")
-  return .ok bytes
-
-/-- When `readBytes handle count` succeeds, it returns exactly `count` bytes. -/
-theorem readBytes_size {handle : _root_.IO.FS.Handle} {count : Nat} {bytes : ByteArray}
-    (h : MonadAttach.CanReturn (readBytes handle count) (.ok bytes)) : bytes.size = count := by
-  obtain ⟨read, hRead, h⟩ := LawfulMonadAttach.canReturn_bind_imp' h
-  have hLe := readUpTo_size_le hRead
-  split at h
-  · cases LawfulMonadAttach.eq_of_canReturn_pure h
-  · cases LawfulMonadAttach.eq_of_canReturn_pure h
-    omega
+def readBytes (handle : IO.FS.Handle) (count : Nat) : IO (Except String ByteArray) :=
+  readExact handle count fun _ => formatError "npy" "NPY data truncated"
 
 /-- Read only the bounded NPY preamble and header, leaving the handle at the numeric payload. -/
-def readHeaderFromHandle (handle : _root_.IO.FS.Handle) :
-    _root_.IO (Except String Header) := ExceptT.run do
+def readHeaderFromHandle (handle : IO.FS.Handle) :
+    IO (Except String Header) := ExceptT.run do
   let initial ← ExceptT.mk (readBytes handle 10)
   let preamble ←
     if initial[6]? == some 2 then
@@ -440,11 +438,11 @@ def readHeaderFromHandle (handle : _root_.IO.FS.Handle) :
     else pure initial
   let (_, headerLen) ← headerLayout "npy" preamble
   let header ← ExceptT.mk (readBytes handle headerLen)
-  return ← parseHeaderMeta "npy" (preamble ++ header)
+  return ← Header.parse "npy" (preamble ++ header)
 
 /-- Read and decode the validated payload at the handle's current position. -/
-def readPayload (handle : _root_.IO.FS.Handle) (hdr : Header) :
-    _root_.IO (Except String Contents) := ExceptT.run do
+def readPayload (handle : IO.FS.Handle) (hdr : Header) :
+    IO (Except String Contents) := ExceptT.run do
   let bytes ← ExceptT.mk (readBytes handle (hdr.elementCount * hdr.elementBytes))
   return ← decodePayload "npy" { hdr with dataStart := 0 } bytes
 
@@ -455,33 +453,24 @@ The parser rejects unsupported versions and dtypes, missing or malformed require
 oversized shapes and truncated payloads. Header parsing reads the three required fields alone, and
 a bad file fails at the trust boundary before it can become a tensor with the wrong shape or
 partial data.
+
+With `leadingPrefix := some expectedShape` only the requested leading rows are decoded, so large
+exported tensors can stay on disk while a run uses the first `n` rows, and a command that asks for
+a small leading slice of an image or sequence dataset never builds the full payload. The rank and
+trailing dimensions must match `expectedShape`, and the file's leading axis must be at least as
+long as the requested one. The requested range must be present, and unused trailing rows are not
+checked for truncation.
+
+A prefix requires C order, because the first `n` rows of a row-major file are physically
+contiguous, so the prefix is the first `n * trailingSize` elements. In a Fortran-order file the
+same logical prefix is interleaved across the payload, and reading it as a prefix would return
+wrong rows. A prefix of a Fortran-order array is therefore rejected, and callers convert the file
+to C order first.
 -/
-def parse (tag : String) (bs : ByteArray) : Except String Contents := do
-  let hdr ← parseHeaderMeta tag bs
-  decodePayload tag hdr bs
-
-/--
-Parse only the requested leading rows of a C-order `.npy` array.
-
-Large exported tensors can stay on disk while a run uses the first `n` rows. The rank and trailing
-dimensions must match `expectedShape`, and the file's leading axis must be at least as long as the
-requested one.
-
-Header and dtype parsing are shared with `parse`, and only the requested prefix is decoded, so a
-command that asks for a small leading slice of an image or sequence dataset never builds the full
-payload. The requested range must be present, and unused trailing rows are not checked for
-truncation.
-
-C order is required because the first `n` rows of a row-major file are physically contiguous, so
-the prefix is the first `n * trailingSize` elements. In a Fortran-order file the same logical
-prefix is interleaved across the payload, and reading it as a prefix would return wrong rows.
-Prefix loading therefore rejects Fortran-order arrays, and callers convert them to C order first.
--/
-def parsePrefix
-    (tag : String) (expectedShape : Array Nat) (bs : ByteArray) : Except String Contents := do
-  let hdr ← parseHeaderMeta tag bs
-  let selected ← prefixHeader tag hdr expectedShape
-  decodePayload tag selected bs
+def parse (tag : String) (bs : ByteArray) (leadingPrefix : Option (Array Nat) := none) :
+    Except String Contents := do
+  let hdr ← Header.parse tag bs
+  decodePayload tag (← leadingPrefix.elim (pure hdr) (prefixHeader tag hdr)) bs
 
 /--
 Parse a C-order `.npy` file into one `FloatArray` per index along the leading axis.
@@ -500,37 +489,34 @@ Fortran-order and scalar arrays are rejected, as `blocksLayout` explains.
 -/
 def parseBlocks (tag : String) (bs : ByteArray)
     (parallelism : Parallelism := .auto) : Except String Blocks := do
-  let hdr ← parseHeaderMeta tag bs
+  let hdr ← Header.parse tag bs
   decodeBlocks tag hdr bs parallelism
 
 /--
 Read validated metadata without reading the payload.
 
 Version 1.0 and 2.0 headers up to one MiB are supported. Dtype, storage-order syntax, dimensions
-and shape products are validated, and `read`, `readPrefix` and `readBlocks` check that
-the payload is complete.
+and shape products are validated, and `read` and `readBlocks` check that the payload, or the
+requested prefix of it, is complete.
 -/
 def readHeader (path : System.FilePath) : IO (Except String Header) :=
-  _root_.IO.FS.withFile path .read readHeaderFromHandle
-
-/-- Read the full declared NPY payload, rejecting truncation and converting Fortran to C order. -/
-def read (path : System.FilePath) : IO (Except String Contents) := do
-  _root_.IO.FS.withFile path .read fun handle => ExceptT.run do
-    let hdr ← ExceptT.mk (readHeaderFromHandle handle)
-    ExceptT.mk (readPayload handle hdr)
+  IO.FS.withFile path .read readHeaderFromHandle
 
 /--
-Read only the header and requested leading rows of a C-order `.npy` file.
+Read the full declared NPY payload, rejecting truncation and converting Fortran to C order.
 
-Unrequested rows are neither read nor decoded. The requested range must be complete, and rank and
-trailing dimensions must match exactly. Reads use bounded chunks so a malformed claimed size cannot
-trigger a correspondingly large allocation before any bytes have been read.
+With `leadingPrefix := some expectedShape`, read only the header and the requested leading rows of
+a C-order file, as `parse` describes: unrequested rows are neither read nor decoded, the requested
+range must be complete, and rank and trailing dimensions must match exactly. Reads use bounded
+chunks so a malformed claimed size cannot trigger a correspondingly large allocation before any
+bytes have been read.
 -/
-def readPrefix
-    (path : System.FilePath) (expectedShape : Array Nat) : IO (Except String Contents) := do
-  _root_.IO.FS.withFile path .read fun handle => ExceptT.run do
+def read (path : System.FilePath) (leadingPrefix : Option (Array Nat) := none) :
+    IO (Except String Contents) := do
+  IO.FS.withFile path .read fun handle => ExceptT.run do
     let hdr ← ExceptT.mk (readHeaderFromHandle handle)
-    let selected ← prefixHeader "npy" hdr expectedShape
+    let selected : Header ←
+      (leadingPrefix.elim (pure hdr) (prefixHeader "npy" hdr) : Except String Header)
     ExceptT.mk (readPayload handle selected)
 
 /--
@@ -542,7 +528,7 @@ chunks as `read`, and truncation is rejected.
 -/
 def readBlocks (path : System.FilePath)
     (parallelism : Parallelism := .auto) : IO (Except String Blocks) := do
-  _root_.IO.FS.withFile path .read fun handle => ExceptT.run do
+  IO.FS.withFile path .read fun handle => ExceptT.run do
     let hdr ← ExceptT.mk (readHeaderFromHandle handle)
     let _ ← blocksLayout "npy" hdr
     let bytes ← ExceptT.mk (readBytes handle (hdr.elementCount * hdr.elementBytes))

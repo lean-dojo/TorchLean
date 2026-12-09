@@ -44,6 +44,11 @@ theorem getScalar_sub {α : Type} [Storage α] [Sub α] {n : Nat} (x y : Tensor 
     (i : Fin n) : (x - y).getScalar i = x.getScalar i - y.getScalar i := by
   simp [getScalar_eq_apply, sub_def]
 
+/-- Coordinate `i` of a pointwise product of vectors is the product of the coordinates. -/
+theorem getScalar_mul {α : Type} [Storage α] [Mul α] {n : Nat} (a b : Tensor α [n]) (i : Fin n) :
+    getScalar (a * b) i = getScalar a i * getScalar b i := by
+  simp [getScalar_eq_apply, mul_def]
+
 /-- `getScalar` distributes over pointwise scaling (`Tensor.scale`). -/
 theorem getScalar_scale {α : Type} [Storage α] [Mul α] {n : Nat} (x : Tensor α [n]) (c : α) :
     getScalar (Tensor.scale x c) = fun i => getScalar x i * c := by
@@ -51,12 +56,11 @@ theorem getScalar_scale {α : Type} [Storage α] [Mul α] {n : Nat} (x : Tensor 
   simp [getScalar_eq_apply, Tensor.scale]
 
 /-- Reading a flattened tensor at the row-major position of a coordinate returns that entry. -/
-theorem getScalar_reshape_toFin {α : Type} [Storage α] {s : Shape} (x : Tensor α s)
+theorem getScalar_reshape_linearize {α : Type} [Storage α] {s : Shape} (x : Tensor α s)
     (c : s.Coord) :
     getScalar (x.reshape [_] (Shape.size_vector _).symm) (Coord.linearize c) = x c := by
   rw [getScalar_eq_apply]
-  unfold Tensor.reshape
-  rw [Tensor.Rep.reshape_apply_reshapeEquiv]
+  rw [Tensor.reshape_apply_reshapeEquiv]
   congr 1
   apply Coord.linearize_injective
   apply Fin.ext
@@ -64,12 +68,12 @@ theorem getScalar_reshape_toFin {α : Type} [Storage α] {s : Shape} (x : Tensor
 
 /-- A zero-padded read of a flattened tensor at the row-major position of a coordinate returns that
 entry. -/
-theorem getAtOrZero_reshape_toFin {α : Type} [Storage α] [Zero α] {s : Shape}
+theorem getAtOrZero_reshape_linearize {α : Type} [Storage α] [Zero α] {s : Shape}
     (x : Tensor α s) (c : s.Coord) :
     getAtOrZero (x.reshape [_] (Shape.size_vector _).symm) [(Coord.linearize c).val] =
       x c := by
   rw [getAtOrZero_eq_getScalar]
-  exact getScalar_reshape_toFin x c
+  exact getScalar_reshape_linearize x c
 
 /-- Entry `index` of the flattened tensor is the entry of `tensor` at the shaped coordinate whose
 row-major position is `index`. -/
@@ -79,15 +83,14 @@ theorem getScalar_reshape_equivFin {α : Type} [Storage α]
       tensor ((Coord.equivFin shape).symm index) := by
   obtain ⟨c, rfl⟩ := (Coord.equivFin shape).surjective index
   rw [Equiv.symm_apply_apply]
-  exact Tensor.getScalar_reshape_toFin tensor c
+  exact Tensor.getScalar_reshape_linearize tensor c
 
 /-- Reshaping the constant tensor `Tensor.full s a` to a shape `t` of the same size gives
 `Tensor.full t a`. -/
 theorem reshape_full {α : Type} [Storage α] {s t : Shape} (a : α) (h : s.size = t.size) :
     Tensor.reshape (Tensor.full s a) _ h = Tensor.full t a := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro c
-  simp only [Tensor.reshape, Tensor.Rep.reshape_apply_reshapeEquiv,
-    Tensor.full_apply]
+  simp only [Tensor.reshape_apply_reshapeEquiv, Tensor.full_apply]
 
 end TorchLean.Tensor

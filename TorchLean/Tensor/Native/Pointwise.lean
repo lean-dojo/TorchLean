@@ -76,7 +76,7 @@ end TorchLean.Tensor
 
 namespace TorchLean.Native
 
-open Tensor (Rep BinaryOp)
+open Tensor (BinaryOp)
 open Shape (Coord)
 
 /-- The `Float` operation of `op`, read from its `BinaryOp.Scalar` instance. -/
@@ -98,33 +98,33 @@ def floatBufferBinary (op : BinaryOp) (left right : @& FloatArray) : FloatArray 
 
 /-- Apply `op` to two packed `Float` tensors in one preallocated native loop. -/
 def binary (op : BinaryOp) {shape : Shape}
-    (left right : @Rep Float shape instFloatStorage) :
-    @Rep Float shape instFloatStorage where
+    (left right : @Tensor Float shape instStorageFloat) :
+    @Tensor Float shape instStorageFloat where
   buffer := floatBufferBinary op left.buffer right.buffer
   size_eq := by
-    rw [← instFloatStorage.toArray_size]
-    change (Array.zipWith (floatBinary op) left.data right.data).size = _
+    rw [← instStorageFloat.toArray_size]
+    change (Array.zipWith (floatBinary op) left.toArray right.toArray).size = _
     simp
 
 /-- The array of `binary op left right` is `Array.zipWith (floatBinary op)` of the inputs. -/
 @[simp] theorem binary_data (op : BinaryOp) {shape : Shape}
-    (left right : @Rep Float shape instFloatStorage) :
-    (binary op left right).data =
-      Array.zipWith (floatBinary op) left.data right.data := by
+    (left right : @Tensor Float shape instStorageFloat) :
+    (binary op left right).toArray =
+      Array.zipWith (floatBinary op) left.toArray right.toArray := by
   change (floatBufferBinary op left.buffer right.buffer).data =
     Array.zipWith (floatBinary op) left.buffer.data right.buffer.data
   rfl
 
 /-- Each coordinate of `binary op left right` is `floatBinary op` of the input coordinates. -/
 @[simp, grind =] theorem binary_apply (op : BinaryOp) {shape : Shape}
-    (left right : @Rep Float shape instFloatStorage) (coordinate : Coord shape) :
+    (left right : @Tensor Float shape instStorageFloat) (coordinate : Coord shape) :
     binary op left right coordinate =
       floatBinary op (left coordinate) (right coordinate) := by
   let index := Coord.linearize coordinate
   change (binary op left right).getFlat index =
     floatBinary op (left.getFlat index) (right.getFlat index)
-  rw [← Rep.data_getFlat (binary op left right) index,
-    ← Rep.data_getFlat left index, ← Rep.data_getFlat right index]
+  rw [← Tensor.toArray_getFlat (binary op left right) index,
+    ← Tensor.toArray_getFlat left index, ← Tensor.toArray_getFlat right index]
   simp
 
 /--
@@ -152,66 +152,68 @@ def floatByteBufferBinary (op : BinaryOp) (left : @& FloatArray) (right : @& Byt
 
 /-- Apply `op` to a byte tensor, converted to `Float`, and a packed `Float` tensor in one loop. -/
 def promoteLeft (op : BinaryOp) {shape : Shape}
-    (left : @Rep UInt8 shape instUInt8Storage) (right : @Rep Float shape instFloatStorage) :
-    @Rep Float shape instFloatStorage where
+    (left : @Tensor UInt8 shape instUInt8Storage) (right : @Tensor Float shape instStorageFloat) :
+    @Tensor Float shape instStorageFloat where
   buffer := byteFloatBufferBinary op left.buffer right.buffer
   size_eq := by
-    rw [← instFloatStorage.toArray_size]
-    change (Array.zipWith (fun x y => floatBinary op x.toFloat y) left.data right.data).size = _
+    rw [← instStorageFloat.toArray_size]
+    change (Array.zipWith (fun x y => floatBinary op x.toFloat y) left.toArray right.toArray).size =
+        _
     simp
 
 /-- Apply `op` to a packed `Float` tensor and a byte tensor, converted to `Float`, in one loop. -/
 def promoteRight (op : BinaryOp) {shape : Shape}
-    (left : @Rep Float shape instFloatStorage) (right : @Rep UInt8 shape instUInt8Storage) :
-    @Rep Float shape instFloatStorage where
+    (left : @Tensor Float shape instStorageFloat) (right : @Tensor UInt8 shape instUInt8Storage) :
+    @Tensor Float shape instStorageFloat where
   buffer := floatByteBufferBinary op left.buffer right.buffer
   size_eq := by
-    rw [← instFloatStorage.toArray_size]
-    change (Array.zipWith (fun x y => floatBinary op x y.toFloat) left.data right.data).size = _
+    rw [← instStorageFloat.toArray_size]
+    change (Array.zipWith (fun x y => floatBinary op x y.toFloat) left.toArray right.toArray).size =
+        _
     simp
 
 /-- The array of `promoteLeft op left right` is the `zipWith` of the converted bytes. -/
 @[simp] theorem promoteLeft_data (op : BinaryOp) {shape : Shape}
-    (left : @Rep UInt8 shape instUInt8Storage) (right : @Rep Float shape instFloatStorage) :
-    (promoteLeft op left right).data =
-      Array.zipWith (fun x y => floatBinary op x.toFloat y) left.data right.data := by
+    (left : @Tensor UInt8 shape instUInt8Storage) (right : @Tensor Float shape instStorageFloat) :
+    (promoteLeft op left right).toArray =
+      Array.zipWith (fun x y => floatBinary op x.toFloat y) left.toArray right.toArray := by
   change (byteFloatBufferBinary op left.buffer right.buffer).data =
     Array.zipWith (fun x y => floatBinary op x.toFloat y) left.buffer.data right.buffer.data
   rfl
 
 /-- The array of `promoteRight op left right` is the `zipWith` of the converted bytes. -/
 @[simp] theorem promoteRight_data (op : BinaryOp) {shape : Shape}
-    (left : @Rep Float shape instFloatStorage) (right : @Rep UInt8 shape instUInt8Storage) :
-    (promoteRight op left right).data =
-      Array.zipWith (fun x y => floatBinary op x y.toFloat) left.data right.data := by
+    (left : @Tensor Float shape instStorageFloat) (right : @Tensor UInt8 shape instUInt8Storage) :
+    (promoteRight op left right).toArray =
+      Array.zipWith (fun x y => floatBinary op x y.toFloat) left.toArray right.toArray := by
   change (floatByteBufferBinary op left.buffer right.buffer).data =
     Array.zipWith (fun x y => floatBinary op x y.toFloat) left.buffer.data right.buffer.data
   rfl
 
 /-- Each coordinate of `promoteLeft op left right` is `floatBinary op` after conversion. -/
 @[simp, grind =] theorem promoteLeft_apply (op : BinaryOp) {shape : Shape}
-    (left : @Rep UInt8 shape instUInt8Storage) (right : @Rep Float shape instFloatStorage)
+    (left : @Tensor UInt8 shape instUInt8Storage) (right : @Tensor Float shape instStorageFloat)
     (coordinate : Coord shape) :
     promoteLeft op left right coordinate =
       floatBinary op (left coordinate).toFloat (right coordinate) := by
   let index := Coord.linearize coordinate
   change (promoteLeft op left right).getFlat index =
     floatBinary op (left.getFlat index).toFloat (right.getFlat index)
-  rw [← Rep.data_getFlat (promoteLeft op left right) index,
-    ← Rep.data_getFlat left index, ← Rep.data_getFlat right index]
+  rw [← Tensor.toArray_getFlat (promoteLeft op left right) index,
+    ← Tensor.toArray_getFlat left index, ← Tensor.toArray_getFlat right index]
   simp
 
 /-- Each coordinate of `promoteRight op left right` is `floatBinary op` after conversion. -/
 @[simp, grind =] theorem promoteRight_apply (op : BinaryOp) {shape : Shape}
-    (left : @Rep Float shape instFloatStorage) (right : @Rep UInt8 shape instUInt8Storage)
+    (left : @Tensor Float shape instStorageFloat) (right : @Tensor UInt8 shape instUInt8Storage)
     (coordinate : Coord shape) :
     promoteRight op left right coordinate =
       floatBinary op (left coordinate) (right coordinate).toFloat := by
   let index := Coord.linearize coordinate
   change (promoteRight op left right).getFlat index =
     floatBinary op (left.getFlat index) (right.getFlat index).toFloat
-  rw [← Rep.data_getFlat (promoteRight op left right) index,
-    ← Rep.data_getFlat left index, ← Rep.data_getFlat right index]
+  rw [← Tensor.toArray_getFlat (promoteRight op left right) index,
+    ← Tensor.toArray_getFlat left index, ← Tensor.toArray_getFlat right index]
   simp
 
 end TorchLean.Native

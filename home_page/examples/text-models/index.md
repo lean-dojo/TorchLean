@@ -2,16 +2,35 @@
 title: Text Models Walkthrough
 ---
 
-Start with a text file. We'll cut it into windows, turn each window into a next-token
-prediction problem, and train a small transformer in Lean. Then we'll save its weights
-and sample text from a prompt. A second run swaps the attention block for a Mamba block.
+This walkthrough trains two sequence models on text with TorchLean: a small GPT-style causal
+Transformer and a selective state-space model in the style of Mamba. Both are language models over
+byte tokens (the GPT command can also use GPT-2 BPE), trained for next-token prediction with the
+same trainer, automatic differentiation and loss logs. The GPT example also saves a checkpoint,
+reloads it, and generates text from a prompt.
 
-Run the shell commands from the repository root. For the examples that use CUDA, follow
-the [installation guide]({{ '/installation/#nvidia-cuda' | relative_url }}) first.
+Given a token sequence $t_1, \ldots, t_{n+1}$, a causal language model produces logits $z_k$ at
+each position $k \le n$ that may depend only on $t_1, \ldots, t_k$. Training minimizes the
+cross-entropy of the next token,
 
-## Load the text
+$$
+  \mathcal{L} = -\frac{1}{n} \sum_{k=1}^{n} \log \operatorname{softmax}(z_k)_{t_{k+1}},
+$$
 
-Let's start with Tiny Shakespeare, stored as a single UTF-8 text file, which the download script
+averaged over the positions (and over the batch, when there is one). The two models differ in how
+$z_k$ depends on the prefix: attention over positions $1, \ldots, k$ in the Transformer, a
+recurrent state in Mamba.
+
+Run the shell commands from the repository root. The CUDA examples need a compatible LibTorch SDK
+and GPU, so follow the [installation guide]({{ '/installation/#nvidia-cuda' | relative_url }})
+first. On an AMD GPU, swap `-Kcuda=true` for `-Krocm=true` and use a ROCm build of torch
+([AMD ROCm]({{ '/installation/#amd-rocm' | relative_url }})). The commands keep `--device cuda`
+there too, since ROCm's torch shows the GPU as a `cuda` device. On AMD the run uses ROCm's
+cross-entropy kernel, and on an MI355X it returned zero for a loss that TorchLean computes as the
+least positive subnormal, so a training loss can differ in that tail.
+
+## The Corpus
+
+The examples use Tiny Shakespeare, stored as a single UTF-8 text file, which the download script
 puts under `data/real/text/`. Run this once before training (the Lean example reports an error if
 the file is missing):
 
@@ -19,22 +38,19 @@ the file is missing):
 python3 scripts/datasets/download_example_data.py --tiny-shakespeare
 ```
 
-To use your own text, pass `--data-file path/to/file.txt` instead of `--tiny-shakespeare`. Either
+To use another text, pass `--data-file path/to/file.txt` instead of `--tiny-shakespeare`. Either
 way, the GPT-2 example reads the text through `Text.Corpus.takeUTF8Input`.
 
-## Tokenization: Bytes First, BPE When Requested
+## Tokenization
 
-We'll use byte tokens first. `Text.Tokenizer.byte` maps every UTF-8 byte to one token id in
-`[0, 256)`, which gives us a fixed vocabulary of 256 entries without downloading a separate
-tokenizer.
+`Text.Tokenizer.byte` maps every UTF-8 byte to one token id in `[0, 256)`, a fixed vocabulary of
+256 entries that needs no separate tokenizer download. The runnable GPT example uses all 256 byte
+ids, so training and generation share the same vocabulary, and the byte tokenizer decodes generated
+ids without a lossy modulo mapping. The model width and context length keep the example small.
 
-Our runnable GPT example uses all 256 byte ids, so training and generation share the same
-vocabulary, and the byte tokenizer can decode generated ids without a lossy modulo mapping. The
-model width and context length keep the example small.
-
-The `text_gpt2` command can also use GPT-2 BPE files. Supply a matching `vocab.json` and
-`merges.txt` under `data/real/gpt2/` (the dataset downloader doesn't install tokenizer files). Here
-we reuse the Tiny Shakespeare corpus downloaded above:
+The `text_gpt2` command uses GPT-2 BPE files instead. Supply a matching `vocab.json` and
+`merges.txt` under `data/real/gpt2/` (the dataset downloader doesn't install tokenizer files). This
+command reuses the Tiny Shakespeare corpus downloaded above:
 
 ```bash
 scripts/lake.sh -Kcuda=true exe torchlean text_gpt2 --device cuda \
@@ -44,53 +60,54 @@ scripts/lake.sh -Kcuda=true exe torchlean text_gpt2 --device cuda \
   --allow-small-data --steps 1 --generate 0
 ```
 
-This command trains from randomly initialized weights. The BPE files define how text is split into
-tokens, and the Lean command maps the observed BPE ids into a compact local vocabulary of at most
-512 entries (token ids outside that vocabulary map to entry zero). It doesn't load pretrained GPT-2
+It trains from randomly initialized weights. The BPE files define how text is split into tokens,
+and the Lean command maps the observed BPE ids into a compact local vocabulary of at most 512
+entries (token ids outside that vocabulary map to entry zero). It doesn't load pretrained GPT-2
 weights or use the full GPT-2 output vocabulary.
 
-## Supervised Examples: Next-Token Prediction As Tensors
+## Next-Token Samples
 
-Now we need to pair each input with the tokens we want the model to predict. We'll store the
-input and target tensors together in a `Sample.Supervised` value.
-
-For GPT-2, the sample is a one-hot matrix for causal language modeling, and the model's output has
-the same shape, one row of vocabulary logits per token position:
+Each training sample pairs an input with the tokens the model should predict, stored together in a
+`Sample.Supervised` value. For GPT-2, the sample is a one-hot matrix for causal language modeling,
+and the model's output has the same shape, one row of vocabulary logits per token position:
 
 ```lean
-abbrev input : Shape :=
+abbrev windowShape : Shape :=
   [batchSize, contextLength, vocabularySize]
 ```
 
 `Data.CausalLM.oneHotSample` converts a token tensor whose final axis has length
-$\mathtt{seqLen}+1$ into $(x,y)$: input tokens and the same window shifted by one position as the
-target. Whether the sample is batched depends on the leading shape.
+$\mathtt{seqLen}+1$ into $(x,y)$: the input tokens, and the same window shifted by one position as
+the target. Whether the sample is batched depends on the leading shape.
 
-We construct a sample with:
+A sample is constructed with:
 
 ```lean
 def batchSampleFromTokenIds (idsByBatch : Tensor Nat [batchSize, contextLength + 1]) :
-    Sample.Supervised Float input input :=
+    Sample.Supervised Float windowShape windowShape :=
   Data.CausalLM.oneHotSample (α := Float) [batchSize] contextLength vocabularySize
     (idsByBatch.map byteIndex)
 ```
 
 `GPT2.samplesFromCorpus` byte-encodes the corpus once and retains the token tensor in the sample
 stream's closure. Each requested sample takes windows from that tensor, then constructs the one-hot
-inputs and shifted targets. So the stream doesn't re-encode the complete text for every sample,
+inputs and shifted targets. The stream doesn't re-encode the complete text for every sample,
 though its window offsets and space-byte padding determine which tokens each sample contains.
 
 <a id="gpt-2"></a>
 
-## GPT-2: A Small Causal Transformer
+## A GPT-Style Causal Transformer
 
-We'll build a small causal transformer with `nn.CausalTransformer.oneHot`. Our example uses
-the GPT-style architecture, not pretrained GPT-2 weights.
+`nn.CausalTransformer.oneHot` builds a GPT-style causal Transformer over one-hot tokens. The layout
+follows GPT-2: token embeddings, a stack of attention and feed-forward layers, a final LayerNorm and
+an affine vocabulary head. The example uses this architecture with randomly initialized weights, not
+pretrained GPT-2 weights. The same configuration also gives the LLaMA decoder through its options
+(RMSNorm, the SwiGLU feed-forward network, rotary positions and grouped-query attention).
 
-We can build the transformer with this Lean definition:
+The model is this Lean definition:
 
 ```lean
-def model : nn.Builder (nn.Sequential input input) :=
+def model : nn.Builder (nn.Sequential windowShape windowShape) :=
   nn.CausalTransformer.oneHot
     { sequenceLength := contextLength
       vocabularySize := vocabularySize
@@ -101,18 +118,19 @@ def model : nn.Builder (nn.Sequential input input) :=
     (batchShape := [batchSize])
 ```
 
-The configuration describes the Transformer itself. For this particular training run, `batchShape`
-supplies the leading batch shape, but the same constructor also accepts an unbatched sequence or
-several leading collection axes.
+The configuration describes the Transformer itself. For this training run, `batchShape` supplies
+the leading batch shape, and the same constructor also accepts an unbatched sequence or several
+leading collection axes. The example's constants are small: a context of 4 tokens, 2 heads of width
+2, a feed-forward width of 8 and one layer.
 
-With the model defined, we can train it using the same API as the quickstarts (these excerpts use
-the constants and options declared in the linked example source):
+Training uses the same API as the quickstarts (these excerpts use the constants and options
+declared in the linked example source):
 
 ```lean
 let trainer := Trainer.create model <|
   { runtime with
       optimizer := optim.adam { lr := options.training.lr }
-      objective := oneHotCrossEntropy 2 }
+      objective := .crossEntropy 2 }
 let trained ← trainer.train
   (Data.fromStream samples)
   { steps := options.training.steps
@@ -124,19 +142,23 @@ trained.printSummary
 ```
 
 Starting from the parsed `--device` and `--seed` flags, the record update adds the optimizer and
-the loss. `TrainOptions.steps` is required, `samplesPerStep` is the number of dataset items
-whose gradients are averaged before one update, and `cudaMemorySampleEvery` is the number of steps
-between samples of the CUDA allocator. In the surrounding code, we build a bank of token
-windows from the corpus, report before/after predictions, save checkpoints when requested, and
-sample text from the trained prediction closure.
+the loss. `.crossEntropy 2` is the cross-entropy above, along axis 2 of
+`[batchSize, contextLength, vocabularySize]`, the vocabulary axis. `TrainOptions.steps` is
+required, `samplesPerStep` is the number of dataset items whose gradients are averaged before one
+update, and `cudaMemorySampleEvery` is the number of steps between samples of the CUDA allocator.
+The surrounding code builds a bank of token windows from the corpus, reports predictions before and
+after training, saves checkpoints when requested, and samples text from the trained prediction
+closure.
 
-For generation, we pass the model's score callback to `Text.generate`, which keeps the context
-window, applies the repetition penalty, and appends the sampled tokens to the prompt. `Text.next`
+## Generation
+
+For generation, the model's score callback goes to `Text.generate`, which keeps the context window,
+applies the repetition penalty, and appends the sampled tokens to the prompt. `Text.nextToken`
 selects a single token using the same options. For lower-level experiments, `Text.greedy?`,
-`Text.topK`, and `Text.sample?` work on a tensor of scores (the `?` means selection can fail, for
+`Text.topk` and `Text.sample?` work on a tensor of scores (the `?` means selection can fail, for
 example if every allowed score is NaN).
 
-Try the short CUDA run:
+A short CUDA run trains and samples:
 
 ```bash
 scripts/lake.sh -Kcuda=true exe torchlean gpt2 --device cuda --tiny-shakespeare \
@@ -145,55 +167,60 @@ scripts/lake.sh -Kcuda=true exe torchlean gpt2 --device cuda --tiny-shakespeare 
   --sample-seed 11 --log data/examples/gpt2_trainlog.json
 ```
 
-For a tiny runtime check, keep the same CUDA path and shrink the workload:
+For a minimal runtime check, keep the same CUDA path and shrink the workload:
 
 ```bash
 scripts/lake.sh -Kcuda=true exe torchlean gpt2 --device cuda --tiny-shakespeare \
   --steps 1 --windows 1 --generate 0
 ```
 
-## Saving and Reloading A Model
+## Checkpoints
 
-Pass `--save-checkpoint` to save the state as JSON with the exact IEEE bit patterns.
-`gpt2_saved` loads those tensors, checks the file format and shapes, and samples
-without opening an optimizer. Use a checkpoint from the same architecture.
+TorchLean's checkpoint format stores the shape-indexed model state in a binary file and preserves
+the exact IEEE-754 bit patterns. With `--save-checkpoint`, the GPT-2 command writes a checkpoint.
+
+`gpt2_saved` loads a state pack, checks its checkpoint format and tensor shapes, and samples
+without opening an optimizer. If the shape list doesn't match the model, loading fails before the
+weights are used. These checks do not establish architecture identity.
 
 <a id="mamba"></a>
 
-## Mamba: State-Space Text In The Same Runtime
+## Mamba: A Selective State-Space Model
 
-Next, let's try a different sequence model. `TorchLeanExamples.Models.Sequence.Mamba` uses byte
-tokens with a compact state-space block in place of attention, and we can keep the same trainer,
-automatic differentiation, and JSON loss logs.
+`TorchLeanExamples.Models.Sequence.Mamba` replaces attention with a recurrent state. Each token
+updates the state instead of attending to every previous token, and the model reads next-token
+scores from those states. `nn.Mamba.languageModel` is a selective Mamba-1 language model over
+one-hot tokens. Each recurrent layer uses a causal depthwise convolution, input-dependent time steps
+and B/C vectors, learned negative state rates and a gated readout, all built from the
+differentiable operations that CPU and CUDA execution share. The layers are composed directly,
+without the normalization and residual connections of the original architecture. No theorem covers
+`languageModel`.
 
-Each token updates a recurrent state instead of attending to every previous token, and the model
-turns those states into next-token scores. We'll train it with the same cross-entropy loss and save
-the same kind of loss log as the transformer.
-
-We'll configure one block with width `modelWidth`:
+The example configures one block of width `modelWidth`:
 
 ```lean
 abbrev modelConfig : nn.Mamba.Config :=
   { vocabularySize := vocabularySize
     modelWidths := [modelWidth] }
 
-abbrev input : Shape := modelConfig.inputShape contextLength
-abbrev output : Shape := modelConfig.outputShape contextLength
+abbrev inputShape : Shape := modelConfig.inputShape contextLength
+abbrev outputShape : Shape := modelConfig.outputShape contextLength
 
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.Mamba.languageModel modelConfig contextLength
 ```
 
-Then we pass it to the trainer:
+The input and output shapes are `[contextLength, vocabularySize]`, so the objective is
+`.crossEntropy 1`, along the vocabulary axis, with the same trainer:
 
 ```lean
 let trainer := Trainer.create model <|
   { runtime with
       optimizer := optim.adam { lr := options.training.lr }
-      objective := oneHotCrossEntropy 1 }
+      objective := .crossEntropy 1 }
 let trained ← trainer.train
   (Data.fromStream samples)
-  (options.training.trainOptions
+  (options.training.toTrainOptions
     (enableLog := false)
     (logTitle := "Mamba text training")
     (logNotes := #[Training.deviceNote runtime, s!"windows={options.windows}",
@@ -209,19 +236,17 @@ scripts/lake.sh -Kcuda=true exe torchlean mamba --device cuda --tiny-shakespeare
   --steps 1 --windows 1 --generate 0
 ```
 
-## Inspecting Runs In The Lean Editor
+## Inspecting Runs in the Lean Editor
 
-For interactive inspection, open `TorchLeanExamples.Models.Sequence.GPT2` or
-`TorchLeanExamples.Models.Sequence.Mamba` in VS Code with the Lean Infoview enabled. The relevant
-widgets can display saved training logs, tensor summaries, inferred shapes, and debug traces next
-to the Lean source.
-
-A concrete starting point is the training-log widget, which renders a saved JSON loss log in the
-Infoview (it's documented near the top of `TorchLeanExamples.Models.Sequence.GPT2`).
+Opening `TorchLeanExamples.Models.Sequence.GPT2` or `TorchLeanExamples.Models.Sequence.Mamba` in
+VS Code with the Lean Infoview enabled gives interactive views of a run. The widgets display saved
+training logs, tensor summaries, inferred shapes and debug traces next to the Lean source. The
+training-log widget, documented near the top of `TorchLeanExamples.Models.Sequence.GPT2`, renders a
+saved JSON loss log in the Infoview.
 
 Source entry points:
 
 - [`TorchLeanExamples.Models.Sequence.GPT2`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Models/Sequence/GPT2.lean)
 - [`TorchLeanExamples.Models.Sequence.GPT2Saved`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Models/Sequence/GPT2Saved.lean)
 - [`TorchLeanExamples.Models.Sequence.Mamba`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Models/Sequence/Mamba.lean)
-- [Three End-to-End Case Studies]({{ '/blueprint/Examples-and-Applications/Three-End-to-End-Case-Studies/' | relative_url }})
+- [Case Studies]({{ '/blueprint/Modern-Architectures-and-Applications/Case-Studies/' | relative_url }})

@@ -6,28 +6,20 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Layers.Normalization
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Layers.Loss.Axis
-import TorchLean.Tensor.Reduce.Real
+import TorchLean.Tensor.Reduce.Sum
 
 /-!
-# Normalization analysis properties
+# Cosine loss properties
 
-Algebraic facts over `ℝ` about BatchNorm and the cosine loss, whose executable definitions live
-under `TorchLean/Tensor/Layers/` and in `TorchLean.Tensor.Layers.Loss`.
-
-Main results:
-- **BatchNorm inference is affine** in the input `x` when the running statistics are fixed.
-- For positive epsilon, the scaled cosine loss and its selected gradient equal the epsilon-clipped
-  real formulas. For every epsilon, the half squared distance that the loss computes between unit
-  normalized vectors is one minus their dot product (`fiberLoss_eq_one_sub_dot`).
-
-Because inference-time BatchNorm is affine, it can be folded into an adjacent affine layer for
-verification, bound propagation and simplification. Training-mode BatchNorm normalizes with batch
-statistics and is outside these theorems. Every identity here holds over the reals, so reordering
-the rounded division, multiplication and addition of a float execution needs its own rounding
-analysis.
+Algebraic facts over `ℝ` about the cosine loss, whose executable definition lives in
+`TorchLean.Tensor.Layers.Loss`. For positive epsilon, the scaled cosine loss and its selected
+gradient equal the epsilon-clipped real formulas. For every epsilon, the half squared distance
+that the loss computes between unit normalized vectors is one minus their dot product
+(`fiberLoss_eq_one_sub_dot`). These identities are stated over the reals only; a floating-point
+execution rounds each division, multiplication and addition, and any reordering of them needs its
+own rounding analysis.
 -/
 
 @[expose] public section
@@ -40,90 +32,15 @@ open Tensor
 
 noncomputable section
 
-/-!
-## BatchNorm inference is affine
-
-At inference time BatchNorm uses the fixed running mean and variance, so it is the affine map
-
-$y=x\odot\operatorname{scale}+\operatorname{bias}$.
--/
-
-/--
-Scalar algebra behind inference-time BatchNorm folding.
-
-For fixed mean $\mu$, scale $\gamma$, shift $\beta$, and standard deviation
-$\operatorname{std}$, the expression
-
-$\frac{x-\mu}{\operatorname{std}}\gamma+\beta$
-
-is affine in $x$, with multiplicative coefficient $\gamma/\operatorname{std}$ and bias
-$\beta-\mu\gamma/\operatorname{std}$.
--/
-private theorem Tensor.batchNorm_affine_scalar (x μ γ β std : ℝ) :
-    ((x - μ) / std) * γ + β = x * (γ / std) + (β - μ * (γ / std)) := by
-  ring
-
-/--
-Tensor form of `batchNorm_affine_scalar` for any shape, with the BatchNorm parameters
-already broadcast to the input shape. Coordinate extensionality reduces it to the scalar identity.
--/
-private theorem Tensor.batchNorm_affine {s : Shape}
-    (x mean gamma beta std : Tensor ℝ s) :
-    (((x - mean) / std) * gamma) + beta =
-      (x * (gamma / std)) +
-        (beta - (mean * (gamma / std))) := by
-  apply Tensor.Rep.ext
-  intro coordinate
-  simpa [Tensor.add_def, Tensor.sub_def, Tensor.mul_def, Tensor.div_def] using
-    batchNorm_affine_scalar
-      (x coordinate) (mean coordinate) (gamma coordinate) (beta coordinate) (std coordinate)
-
-/--
-Inference-time BatchNorm is affine in the input `x`.
-
-`Tensor.batchNorm x 0 gamma beta (.running runningMean runningVar) epsilon`
-
-equals the pointwise affine map
-
-$x\,\frac{\gamma}{\operatorname{std}}
-+\left(\beta-\mu\frac{\gamma}{\operatorname{std}}\right)$
-
-once the channel parameters are broadcast to the input shape. Here $\mu$ is the running mean and
-$\operatorname{std}=\sqrt{v+\varepsilon}$ for the running variance $v$.
--/
-theorem Tensor.batchNorm_running_eq_mul_add
-    {channels : Nat} {sSpatial : Shape}
-    (x : Tensor ℝ (.dim channels sSpatial))
-    (runningMean : Tensor ℝ [channels])
-    (runningVar : Tensor ℝ [channels])
-    (gamma : Tensor ℝ [channels])
-    (beta : Tensor ℝ [channels])
-    (epsilon : ℝ := normalizationEpsilon) :
-    Tensor.batchNorm x ⟨0, Nat.succ_pos _⟩ gamma beta (.running runningMean runningVar) epsilon
-      =
-    let s : Shape := .dim channels sSpatial
-    let spread := fun t : Tensor ℝ [channels] =>
-      Tensor.broadcast t s _ (s.broadcastDims_axis ⟨0, Nat.succ_pos _⟩)
-    let mean_b := spread runningMean
-    let var_b := spread runningVar
-    let gamma_b := spread gamma
-    let beta_b := spread beta
-    let std := Tensor.sqrt (var_b + Tensor.full s epsilon)
-    (x * (gamma_b / std)) +
-      (beta_b - (mean_b * (gamma_b / std))) := by
-  exact (batchNorm_running_eq x ⟨0, Nat.succ_pos _⟩ gamma beta runningMean runningVar
-    epsilon).trans (batchNorm_affine _ _ _ _ _)
-
 /-! ## Scaled cosine normalization -/
 
-private theorem CosineLoss.normFactors_eq {s : Shape} (x : Tensor ℝ s) (epsilon : ℝ)
+private theorem Loss.Cosine.normFactors_eq {s : Shape} (x : Tensor ℝ s) (epsilon : ℝ)
     (he : 0 < epsilon) :
-    CosineLoss.normFactors x epsilon =
-      let scale := max (Tensor.maxAbs x) |epsilon|
+    Loss.Cosine.normFactors x epsilon =
+      let scale := max (Tensor.maxAbs x) epsilon
       (scale, max (Real.sqrt (Tensor.sum (Tensor.square x))) epsilon / scale) := by
-  let scale := max (Tensor.maxAbs x) |epsilon|
-  have hs : 0 < scale := lt_of_lt_of_le (by simpa [abs_of_pos he] using he)
-    (le_max_right _ _)
+  let scale := max (Tensor.maxAbs x) epsilon
+  have hs : 0 < scale := lt_of_lt_of_le he (le_max_right _ _)
   have hsum : Tensor.sum (Tensor.map (fun value => (value / scale) * (value / scale)) x) =
       Tensor.sum (Tensor.square x) / scale ^ 2 := by
     rw [sum_eq_coord_sum, sum_eq_coord_sum, Finset.sum_div]
@@ -131,8 +48,7 @@ private theorem CosineLoss.normFactors_eq {s : Shape} (x : Tensor ℝ s) (epsilo
     intro i _
     simp only [Tensor.map_apply, Tensor.square]
     ring
-  simp only [CosineLoss.normFactors, Context.stopGradient, Context.stopGradient?,
-    MathFunctions.sqrt, MathFunctions.abs]
+  simp only [Loss.Cosine.normFactors, Context.detach, Algebraic.detach?, MathFunctions.sqrt]
   change (scale, if Real.sqrt (Tensor.sum (Tensor.map
     (fun value => (value / scale) * (value / scale)) x)) > epsilon / scale then
     Real.sqrt (Tensor.sum (Tensor.map (fun value => (value / scale) * (value / scale)) x))
@@ -143,22 +59,21 @@ private theorem CosineLoss.normFactors_eq {s : Shape} (x : Tensor ℝ s) (epsilo
   · rw [max_eq_left h.le]
   · rw [max_eq_right (le_of_not_gt h)]
 
-private theorem CosineLoss.normalized_eq {s : Shape} (x : Tensor ℝ s) (epsilon : ℝ)
+private theorem Loss.Cosine.normalized_eq {s : Shape} (x : Tensor ℝ s) (epsilon : ℝ)
     (he : 0 < epsilon) :
-    let f := CosineLoss.normFactors x epsilon
+    let f := Loss.Cosine.normFactors x epsilon
     Tensor.map (fun value => (value / f.1) / f.2) x =
       Tensor.map (fun value => value / max (Real.sqrt (Tensor.sum (Tensor.square x))) epsilon)
         x := by
   rw [normFactors_eq x epsilon he]
-  let scale := max (Tensor.maxAbs x) |epsilon|
-  have hs : 0 < scale := lt_of_lt_of_le (by simpa [abs_of_pos he] using he)
-    (le_max_right _ _)
-  apply Tensor.Rep.ext
+  let scale := max (Tensor.maxAbs x) epsilon
+  have hs : 0 < scale := lt_of_lt_of_le he (le_max_right _ _)
+  apply Tensor.ext
   intro coordinate
   simp only [Tensor.map_apply]
   exact div_div_div_cancel_right₀ hs.ne' _ _
 
-private theorem CosineLoss.dot_div {s : Shape} (x t : Tensor ℝ s) (a b : ℝ) :
+private theorem Loss.Cosine.dot_div {s : Shape} (x t : Tensor ℝ s) (a b : ℝ) :
     Tensor.sum (Tensor.map (fun value => value / a) x *
       Tensor.map (fun value => value / b) t) = Tensor.sum (x * t) / (a * b) := by
   conv_lhs => rw [sum_eq_coord_sum]
@@ -171,19 +86,19 @@ private theorem CosineLoss.dot_div {s : Shape} (x t : Tensor ℝ s) (a b : ℝ) 
 
 /-- With a positive norm above its floor, the normalized vector of the cosine loss has unit
 squared norm, for every epsilon. -/
-private theorem CosineLoss.normalized_dot_self {s : Shape} (x : Tensor ℝ s) (epsilon : ℝ)
-    (hpos : (CosineLoss.normFactors x epsilon).2 > 0)
-    (hfloor : (CosineLoss.normFactors x epsilon).2 >
-      epsilon / (CosineLoss.normFactors x epsilon).1) :
-    Tensor.sum ((Tensor.map (fun value => (value / (CosineLoss.normFactors x epsilon).1) /
-        (CosineLoss.normFactors x epsilon).2) x) *
-      (Tensor.map (fun value => (value / (CosineLoss.normFactors x epsilon).1) /
-        (CosineLoss.normFactors x epsilon).2) x)) = 1 := by
-  set scale := (CosineLoss.normFactors x epsilon).1
+private theorem Loss.Cosine.normalized_dot_self {s : Shape} (x : Tensor ℝ s) (epsilon : ℝ)
+    (hpos : (Loss.Cosine.normFactors x epsilon).2 > 0)
+    (hfloor : (Loss.Cosine.normFactors x epsilon).2 >
+      epsilon / (Loss.Cosine.normFactors x epsilon).1) :
+    Tensor.sum ((Tensor.map (fun value => (value / (Loss.Cosine.normFactors x epsilon).1) /
+        (Loss.Cosine.normFactors x epsilon).2) x) *
+      (Tensor.map (fun value => (value / (Loss.Cosine.normFactors x epsilon).1) /
+        (Loss.Cosine.normFactors x epsilon).2) x)) = 1 := by
+  set scale := (Loss.Cosine.normFactors x epsilon).1
   set squares := Tensor.sum (Tensor.map (fun value => (value / scale) * (value / scale)) x)
-  have hsnd : (CosineLoss.normFactors x epsilon).2 =
+  have hsnd : (Loss.Cosine.normFactors x epsilon).2 =
       if Real.sqrt squares > epsilon / scale then Real.sqrt squares else epsilon / scale := rfl
-  have hnorm : (CosineLoss.normFactors x epsilon).2 = Real.sqrt squares := by
+  have hnorm : (Loss.Cosine.normFactors x epsilon).2 = Real.sqrt squares := by
     rw [hsnd] at hfloor ⊢
     split_ifs at hfloor ⊢
     · rfl
@@ -210,7 +125,7 @@ private theorem CosineLoss.normalized_dot_self {s : Shape} (x : Tensor ℝ s) (e
   exact div_self (ne_of_gt (lt_of_lt_of_le (pow_pos hpos 2) hsq.le))
 
 /-- Half the squared distance of two unit vectors is one minus their dot product. -/
-private theorem CosineLoss.dot_sub_self_div_two {s : Shape} (a b : Tensor ℝ s)
+private theorem Loss.Cosine.dot_sub_self_div_two {s : Shape} (a b : Tensor ℝ s)
     (ha : Tensor.sum (a * a) = 1) (hb : Tensor.sum (b * b) = 1) :
     Tensor.sum ((a - b) * (a - b)) / 2 = 1 - Tensor.sum (a * b) := by
   rw [sum_eq_coord_sum] at ha hb ⊢
@@ -225,15 +140,15 @@ private theorem CosineLoss.dot_sub_self_div_two {s : Shape} (a b : Tensor ℝ s)
 
 /-- Over the reals the cosine loss of two tensors is one minus the dot product of the normalized
 tensors, in both of its branches and for every epsilon. -/
-theorem CosineLoss.fiberLoss_eq_one_sub_dot {s : Shape} (x t : Tensor ℝ s) (epsilon : ℝ) :
-    CosineLoss.fiberLoss x t epsilon =
-      1 - Tensor.sum ((Tensor.map (fun value => (value / (CosineLoss.normFactors x epsilon).1) /
-          (CosineLoss.normFactors x epsilon).2) x) *
-        (Tensor.map (fun value => (value / (CosineLoss.normFactors t epsilon).1) /
-          (CosineLoss.normFactors t epsilon).2) t)) := by
-  unfold CosineLoss.fiberLoss
-  set f := CosineLoss.normFactors x epsilon
-  set g := CosineLoss.normFactors t epsilon
+theorem Loss.Cosine.fiberLoss_eq_one_sub_dot {s : Shape} (x t : Tensor ℝ s) (epsilon : ℝ) :
+    Loss.Cosine.fiberLoss x t epsilon =
+      1 - Tensor.sum ((Tensor.map (fun value => (value / (Loss.Cosine.normFactors x epsilon).1) /
+          (Loss.Cosine.normFactors x epsilon).2) x) *
+        (Tensor.map (fun value => (value / (Loss.Cosine.normFactors t epsilon).1) /
+          (Loss.Cosine.normFactors t epsilon).2) t)) := by
+  unfold Loss.Cosine.fiberLoss
+  set f := Loss.Cosine.normFactors x epsilon
+  set g := Loss.Cosine.normFactors t epsilon
   set p := Tensor.map (fun value => (value / f.1) / f.2) x
   set q := Tensor.map (fun value => (value / g.1) / g.2) t
   change @ite ℝ (f.2 > 0 ∧ f.2 > epsilon / f.1 ∧ g.2 > 0 ∧ g.2 > epsilon / g.1) _
@@ -250,11 +165,11 @@ tensors, in both of its branches. -/
 theorem Tensor.cosineLoss_eq_one_sub_dot {s : Shape} (x t : Tensor ℝ s) (keepdim : Bool)
     (epsilon : ℝ) (o : (s.reduce (List.finRange s.rank) keepdim).Coord) :
     cosineLoss x t (List.finRange s.rank) keepdim epsilon o =
-      1 - Tensor.sum ((Tensor.map (fun value => (value / (CosineLoss.normFactors x epsilon).1) /
-          (CosineLoss.normFactors x epsilon).2) x) *
-        (Tensor.map (fun value => (value / (CosineLoss.normFactors t epsilon).1) /
-          (CosineLoss.normFactors t epsilon).2) t)) := by
-  rw [cosineLoss_finRange, CosineLoss.fiberLoss_eq_one_sub_dot]
+      1 - Tensor.sum ((Tensor.map (fun value => (value / (Loss.Cosine.normFactors x epsilon).1) /
+          (Loss.Cosine.normFactors x epsilon).2) x) *
+        (Tensor.map (fun value => (value / (Loss.Cosine.normFactors t epsilon).1) /
+          (Loss.Cosine.normFactors t epsilon).2) t)) := by
+  rw [cosineLoss_finRange, Loss.Cosine.fiberLoss_eq_one_sub_dot]
 
 /-- For positive `epsilon`, scaling before normalization leaves the real cosine loss at its
 epsilon-clipped formula. In floating point the scaled and unscaled schedules can round
@@ -265,14 +180,63 @@ theorem Tensor.cosineLoss_eq {s : Shape} (x t : Tensor ℝ s) (keepdim : Bool) (
       1 - Tensor.sum (x * t) /
         (max (Real.sqrt (Tensor.sum (Tensor.square x))) epsilon *
           max (Real.sqrt (Tensor.sum (Tensor.square t))) epsilon) := by
-  rw [cosineLoss_eq_one_sub_dot, CosineLoss.normalized_eq x epsilon he,
-    CosineLoss.normalized_eq t epsilon he, CosineLoss.dot_div]
+  rw [cosineLoss_eq_one_sub_dot, Loss.Cosine.normalized_eq x epsilon he,
+    Loss.Cosine.normalized_eq t epsilon he, Loss.Cosine.dot_div]
+
+/-- Over the reals, for every epsilon, the derivative of the cosine loss is
+`((p̂ · t̂) p̂ - t̂) / ‖p‖` from the normalized vectors, its radial term `(p̂ · t̂) p̂` zero where
+the predicted norm is at or below its floor. Where both norms are above their floors `p̂` is a
+unit vector, so `d = p̂ - t̂` less its component along `p̂` is `(p̂ · t̂) p̂ - t̂`, as is `d = -t̂`
+less its component along `p̂` elsewhere. -/
+theorem Loss.Cosine.fiberLossDeriv_eq_radial {s : Shape} (x t : Tensor ℝ s) (epsilon : ℝ) :
+    Loss.Cosine.fiberLossDeriv x t epsilon =
+      let f := Loss.Cosine.normFactors x epsilon
+      let g := Loss.Cosine.normFactors t epsilon
+      let p := Tensor.map (fun value => (value / f.1) / f.2) x
+      let q := Tensor.map (fun value => (value / g.1) / g.2) t
+      zipWith (fun u v =>
+        let radial := if f.2 > epsilon / f.1 then Tensor.sum (p * q) * u else 0
+        ((radial - v) / f.2) / f.1) p q := by
+  dsimp only
+  unfold Loss.Cosine.fiberLossDeriv
+  set f := Loss.Cosine.normFactors x epsilon
+  set g := Loss.Cosine.normFactors t epsilon
+  set p := Tensor.map (fun value => (value / f.1) / f.2) x
+  set q := Tensor.map (fun value => (value / g.1) / g.2) t
+  set d := zipWith (fun u v =>
+    (if f.2 > 0 ∧ f.2 > epsilon / f.1 ∧ g.2 > 0 ∧ g.2 > epsilon / g.1 then u else 0) - v) p q
+    with hd
+  have hc : (if f.2 > epsilon / f.1 then Tensor.sum (p * d) else 0) =
+      if f.2 > 0 ∧ f.2 > epsilon / f.1 ∧ g.2 > 0 ∧ g.2 > epsilon / g.1 then
+        1 - Tensor.sum (p * q)
+      else if f.2 > epsilon / f.1 then -Tensor.sum (p * q) else 0 := by
+    by_cases h : f.2 > 0 ∧ f.2 > epsilon / f.1 ∧ g.2 > 0 ∧ g.2 > epsilon / g.1
+    · rw [ite_eq_left h, ite_eq_left h.2.1, ← normalized_dot_self x epsilon h.1 h.2.1,
+        sum_eq_coord_sum, sum_eq_coord_sum, sum_eq_coord_sum, ← Finset.sum_sub_distrib]
+      exact Finset.sum_congr rfl fun c _ => by
+        simp only [hd, mul_def, Tensor.zipWith_apply, ite_eq_left h]
+        ring
+    · rw [ite_eq_right h, sum_eq_coord_sum, sum_eq_coord_sum, ← Finset.sum_neg_distrib]
+      congr 1
+      exact Finset.sum_congr rfl fun c _ => by
+        simp only [hd, mul_def, Tensor.zipWith_apply, ite_eq_right h]
+        ring
+  change zipWith (fun u v =>
+    ((v - (if f.2 > epsilon / f.1 then Tensor.sum (p * d) else 0) * u) / f.2) / f.1) p d = _
+  rw [hc]
+  refine Tensor.ext fun c => ?_
+  simp only [hd, Tensor.zipWith_apply]
+  by_cases h : f.2 > 0 ∧ f.2 > epsilon / f.1 ∧ g.2 > 0 ∧ g.2 > epsilon / g.1
+  · simp only [ite_eq_left h, ite_eq_left h.2.1]
+    ring
+  · simp only [ite_eq_right h]
+    split_ifs <;> ring
 
 /-- For positive `epsilon`, the scaled pullback equals the clipped real gradient, whose radial term
 is zero when the predicted norm is at or below `epsilon`. -/
-theorem CosineLoss.fiberLossDeriv_eq {s : Shape} (x t : Tensor ℝ s) (epsilon : ℝ)
+theorem Loss.Cosine.fiberLossDeriv_eq {s : Shape} (x t : Tensor ℝ s) (epsilon : ℝ)
     (he : 0 < epsilon) :
-    CosineLoss.fiberLossDeriv x t epsilon =
+    Loss.Cosine.fiberLossDeriv x t epsilon =
       let xn := Real.sqrt (Tensor.sum (Tensor.square x))
       let tn := Real.sqrt (Tensor.sum (Tensor.square t))
       let xd := max xn epsilon
@@ -280,20 +244,18 @@ theorem CosineLoss.fiberLossDeriv_eq {s : Shape} (x t : Tensor ℝ s) (epsilon :
       zipWith (fun p q =>
         (if xn > epsilon then Tensor.sum (x * t) / (xd ^ 3 * td) * p else 0) -
           q / (xd * td)) x t := by
-  let xs := max (Tensor.maxAbs x) |epsilon|
-  let ts := max (Tensor.maxAbs t) |epsilon|
+  let xs := max (Tensor.maxAbs x) epsilon
+  let ts := max (Tensor.maxAbs t) epsilon
   let xn := Real.sqrt (Tensor.sum (Tensor.square x))
   let tn := Real.sqrt (Tensor.sum (Tensor.square t))
   let xd := max xn epsilon
   let td := max tn epsilon
-  have hxs : 0 < xs := lt_of_lt_of_le (by simpa [abs_of_pos he] using he)
-    (le_max_right _ _)
-  have hts : 0 < ts := lt_of_lt_of_le (by simpa [abs_of_pos he] using he)
-    (le_max_right _ _)
+  have hxs : 0 < xs := lt_of_lt_of_le he (le_max_right _ _)
+  have hts : 0 < ts := lt_of_lt_of_le he (le_max_right _ _)
   have hxd : 0 < xd := lt_of_lt_of_le he (le_max_right _ _)
   have htd : 0 < td := lt_of_lt_of_le he (le_max_right _ _)
-  simp only [CosineLoss.fiberLossDeriv,
-    normFactors_eq x epsilon he, normFactors_eq t epsilon he]
+  rw [fiberLossDeriv_eq_radial]
+  simp only [normFactors_eq x epsilon he, normFactors_eq t epsilon he]
   dsimp only [xs] at hxs
   dsimp only [ts] at hts
   simp_rw [div_div_div_cancel_right₀ hxs.ne', div_div_div_cancel_right₀ hts.ne']
@@ -308,12 +270,29 @@ theorem CosineLoss.fiberLossDeriv_eq {s : Shape} (x t : Tensor ℝ s) (epsilon :
     rw [div_lt_div_iff_of_pos_right (show 0 < xs from hxs)]
     simp [xd, lt_max_iff]
   simp only [gt_iff_lt, hactive]
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
   simp only [Tensor.zipWith_apply,
     Tensor.map_apply]
   dsimp only [xs, xd, td, xn, tn] at *
   split_ifs <;> field_simp [hxs.ne', hxd.ne', htd.ne']
+  ring
+
+/-! ## The backward over chosen axes -/
+
+/-- Over ℝ, at every list of axes and either `keepdim`, `cosineLossBackward` is the adjoint of
+`cosineLossJvp` for the finite dot product. -/
+theorem Tensor.dotProduct_cosineLossJvp {s : Shape} (x t dx : Tensor ℝ s)
+    (dims : List (Fin s.rank)) (keepdim : Bool) (epsilon : ℝ)
+    (g : Tensor ℝ (s.reduce dims keepdim)) :
+    Tensor.dotProduct (cosineLossJvp x t dx dims keepdim epsilon) g =
+      Tensor.dotProduct dx (cosineLossBackward x t dims keepdim epsilon g) := by
+  rw [cosineLossBackward, dotProduct_ofFibers]
+  unfold Tensor.dotProduct
+  refine Finset.sum_congr rfl fun o _ => ?_
+  rw [cosineLossJvp_apply, Tensor.dot, Tensor.sum_eq_coord_sum, Finset.sum_mul]
+  refine Finset.sum_congr rfl fun r _ => ?_
+  simp only [Tensor.mul_apply, Tensor.scale, Tensor.map_apply]
   ring
 
 end

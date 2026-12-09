@@ -10,6 +10,7 @@ public import TorchLean.Tensor.Einops.Lowering.Pack
 public meta import TorchLean.Tensor.Einops.Elab.Pull
 public import TorchLean.Tensor.Einops.Elab
 public import TorchLean.Tensor.Einops.Elab.Pull
+public import TorchLean.Tensor.Einops.Elab.Pack.Layout
 import TorchLean.Tensor.Einops.Elab.Kernel.Index
 import TorchLean.Tensor.Einops.Elab.Index
 
@@ -31,7 +32,6 @@ open Lean
 open Lean.Elab
 open Lean.Elab.Term
 open Lean.Meta
-open Tensor (Rep)
 
 /--
 Compile one checked unpack component to a specialized flat-index map.
@@ -45,91 +45,37 @@ private def compileUnpackFlatMap
     (componentIndex componentCount : Nat) :
     TermElabM (Expr × Expr) := do
   let specializedChecked ← zetaReduce checked
-  -- The component's shapes, packed length and offset, as literals and as terms of the plan.
   let component ← finIndexExpr componentCount componentIndex
-  let inputShapeValue := checkedValue.inputShapes[componentIndex]!
-  let starShapeValue :=
-    PackPattern.starShape checkedValue.pattern inputShapeValue
-  let trailingShapeValue := checkedValue.trailingShape
-  let packedAxisLengthValue := checkedValue.segmentLengths.sum
-  let offsetValue :=
-    (checkedValue.segmentLengths.take componentIndex).sum
+  let layout ←
+    packComponentLayout specializedChecked component checkedValue componentIndex
   let inputShapes ←
     mkAppM ``Pack.inputShapes #[specializedChecked]
   let inputShape ← mkAppM ``List.get #[inputShapes, component]
   let outputShape ←
-    mkAppM ``Pack.output #[specializedChecked]
+    mkAppM ``Pack.packedShape #[specializedChecked]
   let inputSize ← mkAppM ``Shape.size #[inputShape]
   let outputSize ← mkAppM ``Shape.size #[outputShape]
   let inputIndexType ← mkAppM ``Fin #[inputSize]
   withLocalDeclD `inputIndex inputIndexType fun inputIndex => do
     let inputValue ← mkAppM ``Fin.val #[inputIndex]
-    let literalStarShape := Lean.toExpr starShapeValue
-    let literalTrailingShape := Lean.toExpr trailingShapeValue
-    let literalPackedAxisLength := mkNatLit packedAxisLengthValue
-    let literalOffset := mkNatLit offsetValue
-    let checkedStarShape ←
-      mkAppM ``Pack.starShape #[
-        specializedChecked, component]
-    let checkedTrailingShape ←
-      mkAppM ``Pack.trailingShape #[specializedChecked]
-    let checkedPackedAxisLength ←
-      mkAppM ``Pack.packedAxisLength #[specializedChecked]
-    let checkedOffset ←
-      mkAppM ``Pack.componentOffset #[
-        specializedChecked, component]
-    let componentValue ← mkAppM ``Fin.val #[component]
-    let checkedSegmentLengths ←
-      mkAppM ``Pack.segmentLengths #[specializedChecked]
-    let checkedPrefix ←
-      mkAppM ``List.take #[componentValue, checkedSegmentLengths]
-    let checkedPrefixSum ← mkAppM ``List.sum #[checkedPrefix]
-    -- `Pack.unpackDirect` on the literals; each literal is certified equal to its plan term.
+    -- `Pack.packedIndex` on the literal layout, moved to the plan's terms by its equalities.
     let literalDirectIndex ←
-      mkAppM ``Pack.unpackDirect #[
-        literalStarShape,
-        literalTrailingShape,
-        literalPackedAxisLength,
-        literalOffset,
-        inputValue]
-    let hStarShape ←
-      certifyGeneratedInvariant
-        "that the specialized unpack star shape matches the checked plan"
-        (← mkEq literalStarShape checkedStarShape)
-    let hTrailingShape ←
-      certifyGeneratedInvariant
-        "that the specialized unpack trailing shape matches the checked plan"
-        (← mkEq literalTrailingShape checkedTrailingShape)
-    let hPackedAxisLength ←
-      certifyGeneratedInvariant
-        "that the specialized unpack packed length matches the checked plan"
-        (← mkEq literalPackedAxisLength checkedPackedAxisLength)
-    let hLiteralPrefix ←
-      certifyGeneratedInvariant
-        "that the specialized unpack prefix matches the checked segment list"
-        (← mkEq literalOffset checkedPrefixSum)
-    let hCheckedPrefix ←
-      mkAppM ``Pack.componentOffset_eq_sum_take #[
-        specializedChecked, component]
-    let hOffset ←
-      mkAppM ``Eq.trans #[
-        hLiteralPrefix, ← mkAppM ``Eq.symm #[hCheckedPrefix]]
+      mkAppM ``Pack.packedIndex #[
+        layout.starShape, layout.trailingShape,
+        layout.packedAxisLength, layout.offset, inputValue]
     let hLiteralChecked ←
-      mkAppOptM ``Pack.unpackDirect_congr #[
-        some literalStarShape, some checkedStarShape,
-        some literalTrailingShape, some checkedTrailingShape,
-        some literalPackedAxisLength, some checkedPackedAxisLength,
-        some literalOffset, some checkedOffset, some inputValue,
-        some hStarShape, some hTrailingShape,
-        some hPackedAxisLength, some hOffset]
+      mkAppOptM ``Pack.packedIndex_congr #[
+        none, none, none, none, none, none, none, none, some inputValue,
+        some layout.hStarShape, some layout.hTrailingShape,
+        some layout.hPackedAxisLength, some layout.hOffset]
     -- Compile the literal index, then chain the equalities down to `Pack.unpackFlat`.
     let (compiledValue, hCompiledLiteral) ←
       compileRowMajorIndex literalDirectIndex #[
-        ``Pack.unpackDirect]
+        ``Pack.packedIndex]
     let hCompiledDirect ←
       mkAppM ``Eq.trans #[hCompiledLiteral, hLiteralChecked]
     let hDirectCompact ←
-      mkAppM ``Pack.unpackDirect_eq #[
+      mkAppM ``Pack.packedIndex_eq_unpackIndex #[
         specializedChecked, component, inputIndex]
     let hCompiledCompact ←
       mkAppM ``Eq.trans #[hCompiledDirect, hDirectCompact]
@@ -166,7 +112,7 @@ private def compileUnpackFlatMap
 Compile one unpack component to `compileNativeSlices?` with one contiguous block of the packed
 buffer per leading coordinate, starting at the component's segment offset in its packed row.
 
-`simp` and `omega` with the `Pack.unpackDirect` lemmas prove that each slice index is the
+`simp` and `omega` with the `Pack.packedIndex` lemmas prove that each slice index is the
 index the specialized flat map selects.
 -/
 private def compileNativeUnpackSlices?
@@ -190,8 +136,8 @@ private def compileNativeUnpackSlices?
           simp only [Equiv.toFun_as_coe, Fin.val_cast,
             finProdFinEquiv_apply_val] <;>
           simp_all (config := { zeta := true }) [
-            Pack.unpackDirect,
-            Pack.unpackDirect_row_column,
+            Pack.packedIndex,
+            Pack.packedIndex_row_column,
             Shape.size]
           <;> omega)
       certifyWithTactic
@@ -209,7 +155,7 @@ def compileNativeUnpack?
     (checkedValue : Pack) :
     TermElabM (Option Expr) := do
   let componentCount := checkedValue.inputShapes.length
-  let packedDimensions := checkedValue.output.map Lean.toExpr
+  let packedDimensions := checkedValue.packedShape.map Lean.toExpr
   let mut components : List Expr := []
   for componentIndex in [:componentCount] do
     let component ← finIndexExpr componentCount componentIndex
@@ -229,14 +175,14 @@ def compileNativeUnpack?
               (nativeSourceDimensions? := some packedDimensions)
       | return none
     let compiled ←
-      mkAppOptM ``Rep.pullFlat #[
+      mkAppOptM ``Tensor.pullFlat #[
         some scalarType, some storage, none, none,
         some flatMap, some packedTensor]
     let compactFlatMap ←
       mkAppM ``Pack.unpackFlat #[
         checked, component]
     let hCompiledCompact ←
-      mkAppOptM ``Rep.pullFlat_congr #[
+      mkAppOptM ``Tensor.pullFlat_congr #[
         some scalarType, some storage, none, none,
         some flatMap, some compactFlatMap, some hFlatMap,
         some packedTensor]
@@ -253,7 +199,7 @@ def compileNativeUnpack?
       mkAppM ``Eq.trans #[
         hCompiledCompact, ← mkAppM ``Eq.symm #[hReferenceCompact]]
     let hUnpackCorrect ←
-      mkAppOptM ``Lowering.unpack_correct #[
+      mkAppOptM ``Lowering.unpack_eq_denoteUnpack #[
         some scalarType, some storage, some checked, some packedTensor]
     let hReferenceSemantic ←
       mkAppM ``congrFun #[hUnpackCorrect, component]

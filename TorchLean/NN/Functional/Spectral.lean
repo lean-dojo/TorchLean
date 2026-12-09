@@ -18,8 +18,8 @@ coordinates.
 
 The dense path is a complete implementation of its own, so the two paths can be compared: changing
 `SpectralPath` changes the implementation and keeps the parameters and the real-valued spectral
-map. Floating-point results can differ, and a NaN or an infinity in a coordinate that the dense
-path multiplies by zero reaches the output as NaN.
+map. Floating-point results can differ on CUDA, and a NaN or an infinity in a coordinate that the
+dense path or the rule `Tensor.irfft` multiplies by zero reaches the output as NaN.
 -/
 
 @[expose] public section
@@ -52,8 +52,8 @@ Both weights have shape `[modes, width, width]`, and the four real matrix produc
 complex product with the weight unconjugated. Padding comes after the product, so discarded
 frequencies have no parameters. The arbitrary-rank full-DFT FNO has a different parameterization
 and cannot share these weights. `denseReference` and `automatic` share a checkpoint, because only
-the transforms select native primitives: the tape composes their packed-real adjoints with the
-channel maps and the indexing operations.
+the transforms depend on the path: the tape composes their packed-real adjoints with the channel
+maps and the indexing operations.
 -/
 def spectralConv {grid width modes : Nat} (_hgrid : 0 < grid)
     (_hwidth : 0 < width) (hmodes : modes ≤ grid / 2 + 1)

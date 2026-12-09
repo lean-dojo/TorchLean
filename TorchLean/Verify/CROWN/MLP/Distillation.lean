@@ -12,18 +12,22 @@ public import TorchLean.Verify.CROWN.MLP
 # Distillation certificates for two-layer MLPs
 
 A student network matches a teacher network up to `eps` on an input box `xB` when
-`|T(x)ᵢ - S(x)ᵢ| ≤ eps` for every `x` in `xB` and every output coordinate `i`. We check this over
-`ℝ` by bounding both networks with `boundIBP`, subtracting the output boxes with `Graph.boxSub` and
-testing that the difference box lies in `[-eps, eps]`. Soundness follows from
-`TwoLayerMLP.boundIBP_sound` and `Directed.boxSub_encloses`.
+`|T(x)ᵢ - S(x)ᵢ| ≤ eps` for every `x` in `xB` and every output coordinate `i`, where `T` and `S`
+are `MLP.forward` of their layers. We check this over `ℝ` by bounding both networks with
+`MLP.boundIBP`, subtracting the output boxes with `Box.sub` and testing that the difference box
+lies in `[-eps, eps]`. Soundness follows from `MLP.boundIBP_sound` and `Box.sub_encloses`.
 
 We wrote the check by hand, and it is coarse. The two output boxes come from separate IBP runs, so
-the subtraction forgets that both networks read the same `x`. If the student is the teacher and an
-output box is `[0, 1]`, the difference box is `[-1, 1]` and the check needs `eps ≥ 1`, where the
-true gap is `0`.
+the subtraction treats the two outputs as independent although both networks read the same `x`.
+If the student is the teacher and an output box is `[0, 1]`, the difference box is `[-1, 1]` and
+the check needs `eps ≥ 1`, where the true gap is `0`.
 
-Main declarations: `BoxWithinAbs`, `checkBoxWithinAbs`, `checkEquivalence`,
-`checkEquivalence_sound`.
+The teacher and the student share their input and output widths and may have different hidden
+widths. The containment step, `abs_sub_le_of_boxWithinAbs_sub`, takes any two enclosures of the
+same width, so another pair of sound bound producers reuses it.
+
+Main declarations: `WithinAbs`, `isWithinAbs`, `abs_sub_le_of_boxWithinAbs_sub`,
+`isWithinTolerance`, `isWithinTolerance_sound`.
 -/
 
 @[expose] public section
@@ -31,79 +35,117 @@ Main declarations: `BoxWithinAbs`, `checkBoxWithinAbs`, `checkEquivalence`,
 namespace TorchLean.CROWN.Distillation
 
 open Tensor
-open TwoLayerMLP
 
 /-! ## Boxes within `[-eps, eps]` -/
 
+end TorchLean.CROWN.Distillation
+
+namespace TorchLean.CROWN.Box
+
 /-- Every coordinate of the box `B` lies in `[-eps, eps]`: `-eps ≤ B.loᵢ` and `B.hiᵢ ≤ eps`. -/
-def BoxWithinAbs {n : Nat} (B : Box ℝ (.dim n .scalar)) (eps : ℝ) : Prop :=
+def WithinAbs {n : Nat} (B : Box ℝ (.dim n .scalar)) (eps : ℝ) : Prop :=
   ∀ i : Fin n, (-eps ≤ B.lo.getScalar i) ∧ (B.hi.getScalar i ≤ eps)
 
-/-- Classical `Bool` decision of `BoxWithinAbs B eps`. It is noncomputable because the carrier is
-`ℝ`, and it serves as the reference checker that soundness statements refer to. -/
-noncomputable def checkBoxWithinAbs {n : Nat} (B : Box ℝ (.dim n .scalar)) (eps : ℝ) : Bool := by
+/-- Classical `Bool` decision of `WithinAbs B eps`. It is noncomputable because the carrier is
+`ℝ`, and it is the reference checker that soundness statements refer to. -/
+noncomputable def isWithinAbs {n : Nat} (B : Box ℝ (.dim n .scalar)) (eps : ℝ) : Bool := by
   classical
-  exact decide (BoxWithinAbs (n := n) B eps)
+  exact decide (Box.WithinAbs (n := n) B eps)
 
-/-- `checkBoxWithinAbs B eps` returns `true` exactly when `BoxWithinAbs B eps` holds. -/
-theorem checkBoxWithinAbs_spec {n : Nat} {B : Box ℝ (.dim n .scalar)} {eps : ℝ} :
-    checkBoxWithinAbs (n := n) B eps = true ↔ BoxWithinAbs (n := n) B eps := by
+/-- `isWithinAbs B eps` returns `true` exactly when `WithinAbs B eps` holds. -/
+theorem isWithinAbs_iff {n : Nat} {B : Box ℝ (.dim n .scalar)} {eps : ℝ} :
+    Box.isWithinAbs (n := n) B eps = true ↔ Box.WithinAbs (n := n) B eps := by
   classical
-  simp [checkBoxWithinAbs, decide_eq_true_eq]
+  simp [Box.isWithinAbs, decide_eq_true_eq]
+
+end TorchLean.CROWN.Box
+
+namespace TorchLean.CROWN.Distillation
+open Tensor
+
+/-- A box of width `n` inside `[-eps, eps]` bounds every value it encloses: `|f i| ≤ eps` for every
+`i < n`. -/
+theorem abs_le_of_boxWithinAbs {n : Nat} {B : FlatBox ℝ} {f : Nat → ℝ} {eps : ℝ}
+    (hB : Directed.RowEncloses B n f) (hW : Box.WithinAbs B.box eps) (i : Fin n) :
+    |f i.val| ≤ eps := by
+  obtain ⟨d, lo, hi⟩ := B
+  obtain ⟨hd, hf⟩ := hB
+  obtain rfl : d = n := hd
+  have hfi := hf i
+  have hWi := hW i
+  simp only [Tensor.getAtOrZero_eq_getScalar, LawfulBoundOps.toReal, id_eq]
+    at hfi hWi
+  exact abs_le.mpr ⟨hWi.1.trans hfi.1, hfi.2.trans hWi.2⟩
+
+/-- If the vector box `tB` encloses the first `n` values of `f`, the box `sB` those of `g`, and the
+difference box `tB.sub sB` lies in `[-eps, eps]`, then `|f i - g i| ≤ eps` for every `i < n`. It
+applies to any two enclosures of the same width, whatever produced them. -/
+theorem abs_sub_le_of_boxWithinAbs_sub {n : Nat} {tB sB : Box ℝ (.dim n .scalar)} {f g : Nat → ℝ}
+    {eps : ℝ} (ht : Directed.RowEncloses ⟨n, tB⟩ n f) (hs : Directed.RowEncloses ⟨n, sB⟩ n g)
+    (hW : Box.isWithinAbs (tB.sub sB) eps = true) (i : Fin n) :
+    |f i.val - g i.val| ≤ eps :=
+  abs_le_of_boxWithinAbs (Box.sub_encloses ht hs) (Box.isWithinAbs_iff.mp hW) i
 
 /-! ## Distillation certificate for two-layer MLPs -/
 
-/-- Real-valued reference checker: it returns `true` exactly when the IBP output boxes of `teacher`
-and `student` on `xB`, subtracted with `Graph.boxSub`, lie in `[-eps, eps]` in every coordinate. -/
-noncomputable def checkEquivalence {inDim hidDim outDim : Nat}
-    (teacher student : CROWN.TwoLayerMLP ℝ inDim hidDim outDim)
+end TorchLean.CROWN.Distillation
+
+namespace TorchLean.CROWN.MLP
+
+open Tensor
+
+/-- The IBP output box of a two-layer MLP encloses its output coordinates. -/
+theorem rowEncloses_boundIBP {inDim hidDim outDim : Nat}
+    (l1 : Linear ℝ inDim hidDim) (l2 : Linear ℝ hidDim outDim) {xB : Box ℝ (.dim inDim .scalar)}
+    {x : Tensor ℝ [inDim]} (hx : Box.Contains (α := ℝ) xB x) :
+    Directed.RowEncloses ⟨outDim, boundIBP (α := ℝ) l1 l2 xB⟩
+      outDim fun j => getAtOrZero (TorchLean.MLP.forward (α := ℝ) l1 l2 x) [j] := by
+  have hc : ∀ j : Fin outDim,
+      getScalar (boundIBP (α := ℝ) l1 l2 xB).lo j ≤
+          getScalar (TorchLean.MLP.forward (α := ℝ) l1 l2 x) j ∧
+        getScalar (TorchLean.MLP.forward (α := ℝ) l1 l2 x) j ≤
+          getScalar (boundIBP (α := ℝ) l1 l2 xB).hi j :=
+    boundIBP_sound l1 l2 xB x hx
+  refine ⟨rfl, fun j => ?_⟩
+  simpa only [Tensor.getAtOrZero_eq_getScalar, LawfulBoundOps.toReal,
+    instLawfulBoundOpsReal, id_eq] using hc j
+
+end TorchLean.CROWN.MLP
+
+namespace TorchLean.CROWN.Distillation
+
+open Tensor
+
+/-- Real-valued reference checker: it returns `true` exactly when the IBP output boxes of the
+teacher `t1, t2` and the student `s1, s2` on `xB`, subtracted with `Box.sub`, lie in `[-eps, eps]`
+in every coordinate. The two networks share their input and output widths, and each has its own
+hidden width. -/
+noncomputable def isWithinTolerance {inDim teacherHidden studentHidden outDim : Nat}
+    (t1 : Linear ℝ inDim teacherHidden) (t2 : Linear ℝ teacherHidden outDim)
+    (s1 : Linear ℝ inDim studentHidden) (s2 : Linear ℝ studentHidden outDim)
     (xB : Box ℝ (.dim inDim .scalar))
     (eps : ℝ) : Bool :=
-  let tB := Graph.toFlatBox outDim (CROWN.TwoLayerMLP.boundIBP (α := ℝ) teacher xB)
-  let sB := Graph.toFlatBox outDim (CROWN.TwoLayerMLP.boundIBP (α := ℝ) student xB)
-  checkBoxWithinAbs (Graph.ofFlatBox (Graph.boxSub (α := ℝ) tB sB)) eps
+  let tB := MLP.boundIBP (α := ℝ) t1 t2 xB
+  let sB := MLP.boundIBP (α := ℝ) s1 s2 xB
+  Box.isWithinAbs (tB.sub sB) eps
 
-/-- If `checkEquivalence teacher student xB eps = true`, then every `x` in `xB` and every
-output coordinate `i` satisfy `|T(x)ᵢ - S(x)ᵢ| ≤ eps`, where `T` and `S` are the two `forward` maps.
--/
-theorem checkEquivalence_sound {inDim hidDim outDim : Nat}
-    (teacher student : CROWN.TwoLayerMLP ℝ inDim hidDim outDim)
+/-- If `isWithinTolerance t1 t2 s1 s2 xB eps = true`, then every `x` in `xB` and every output
+coordinate `i` satisfy `|T(x)ᵢ - S(x)ᵢ| ≤ eps`, where `T` and `S` are `MLP.forward` of the
+teacher's and the student's layers. -/
+theorem isWithinTolerance_sound {inDim teacherHidden studentHidden outDim : Nat}
+    (t1 : Linear ℝ inDim teacherHidden) (t2 : Linear ℝ teacherHidden outDim)
+    (s1 : Linear ℝ inDim studentHidden) (s2 : Linear ℝ studentHidden outDim)
     (xB : Box ℝ (.dim inDim .scalar))
     (eps : ℝ)
-    (hcheck : checkEquivalence (inDim := inDim) (hidDim := hidDim) (outDim := outDim)
-      teacher student xB eps = true) :
+    (hcheck : isWithinTolerance t1 t2 s1 s2 xB eps = true) :
     ∀ x : Tensor ℝ [inDim],
       Box.Contains (α := ℝ) xB x →
       ∀ i : Fin outDim,
-        |getScalar (CROWN.TwoLayerMLP.forward (α := ℝ) teacher x -
-          CROWN.TwoLayerMLP.forward (α := ℝ) student x) i| ≤ eps := by
+        |getScalar (TorchLean.MLP.forward (α := ℝ) t1 t2 x -
+          TorchLean.MLP.forward (α := ℝ) s1 s2 x) i| ≤ eps := by
   intro x hx i
-  have hwithin := checkBoxWithinAbs_spec.mp hcheck
-  have ht := TwoLayerMLP.boundIBP_sound (net := teacher) (xB := xB) (x := x) hx
-  have hs := TwoLayerMLP.boundIBP_sound (net := student) (xB := xB) (x := x) hx
-  -- The output boxes enclose the coordinates of the two outputs.
-  have hrow : ∀ net : CROWN.TwoLayerMLP ℝ inDim hidDim outDim,
-      Box.Contains (α := ℝ) (boundIBP (α := ℝ) net xB) (forward (α := ℝ) net x) →
-      Directed.RowEncloses (Graph.toFlatBox outDim (boundIBP (α := ℝ) net xB))
-        outDim fun j => getAtOrZero (forward (α := ℝ) net x) [j] := fun net h => by
-    have hc : ∀ j : Fin outDim,
-        getScalar (boundIBP (α := ℝ) net xB).lo j ≤ getScalar (forward (α := ℝ) net x) j ∧
-          getScalar (forward (α := ℝ) net x) j ≤ getScalar (boundIBP (α := ℝ) net xB).hi j := h
-    refine ⟨rfl, fun j => ?_⟩
-    simpa only [Graph.toFlatBox, Tensor.getAtOrZero_eq_getScalar, LawfulBoundOps.toReal,
-      instLawfulBoundOpsReal, id_eq] using hc j
-  -- A box of width `outDim` inside `[-eps, eps]` bounds every coordinate it encloses.
-  have hbound : ∀ (B : FlatBox ℝ) (f : Nat → ℝ), Directed.RowEncloses B outDim f →
-      BoxWithinAbs (Graph.ofFlatBox B) eps → |f i.val| ≤ eps := by
-    rintro ⟨d, lo, hi⟩ f ⟨hd, hf⟩ hW
-    obtain rfl : d = outDim := hd
-    have hfi := hf i
-    have hWi := hW i
-    simp only [Graph.ofFlatBox, Tensor.getAtOrZero_eq_getScalar, LawfulBoundOps.toReal, id_eq]
-      at hfi hWi
-    exact abs_le.mpr ⟨hWi.1.trans hfi.1, hfi.2.trans hWi.2⟩
-  -- The difference box encloses the difference of the two outputs.
   simpa only [Tensor.getAtOrZero_eq_getScalar, getScalar_sub] using
-    hbound _ _ (Directed.boxSub_encloses (hrow teacher ht) (hrow student hs)) hwithin
+    abs_sub_le_of_boxWithinAbs_sub (MLP.rowEncloses_boundIBP t1 t2 hx)
+      (MLP.rowEncloses_boundIBP s1 s2 hx) hcheck i
 
 end TorchLean.CROWN.Distillation

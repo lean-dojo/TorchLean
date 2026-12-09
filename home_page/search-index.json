@@ -18,13 +18,13 @@ layout: null
     "title": "Getting Started",
     "url": "{{ '/start/' | relative_url }}",
     "section": "Getting started",
-    "text": "install start introduction Lean models tensors examples first workflow"
+    "text": "install start introduction Lean models tensors examples first workflow GPU custom operators"
   },
   {
     "title": "Installation",
     "url": "{{ '/installation/' | relative_url }}",
     "section": "Getting started",
-    "text": "install CPU Linux macOS Windows WSL NVIDIA CUDA LibTorch SDK build platform requirements"
+    "text": "install CPU Linux macOS Windows WSL NVIDIA CUDA AMD ROCm LibTorch SDK build platform requirements Python pip"
   },
   {
     "title": "Custom Tensor Computations",
@@ -52,49 +52,55 @@ layout: null
   },
   {
     "title": "Graph IR",
-    "url": "{{ '/blueprint/Semantics-and-Graphs/The-Canonical-Graph-IR/' | relative_url }}",
+    "url": "{{ '/blueprint/Intermediate-Representations-and-Compilers/Graph-IR/' | relative_url }}",
     "section": "Guide",
     "text": "graph IR lowering shapes payloads semantics execution traces bounds"
   },
   {
     "title": "Registered Operators",
-    "url": "{{ '/blueprint/Semantics-and-Graphs/The-Operator-Table/' | relative_url }}",
+    "url": "{{ '/blueprint/Mathematical-Semantics-of-ML-Operators/Registered-Operators/' | relative_url }}",
     "section": "Guide",
     "text": "operator table TorchLean.Op ports rules Op.rule? pullback capabilities certificates op_cert wire codec Op.encode import coverage ATen jax.lax"
   },
   {
     "title": "Rounding Error In Attention",
-    "url": "{{ '/blueprint/Verification-and-Certificates/Rounding-Error-In-Attention/' | relative_url }}",
+    "url": "{{ '/blueprint/Floating-Point-Arithmetic-and-Numerical-Analysis/Rounding-Error-In-Attention/' | relative_url }}",
     "section": "Guide",
     "text": "FlashAttention online softmax two-pass rounding error IEEE formats bfloat16 weights normalizer transformer block GPT-2"
   },
   {
     "title": "Differentiation",
-    "url": "{{ '/blueprint/Runtime___-Autograd___-and-Interop/Differentiation-By-Example/' | relative_url }}",
+    "url": "{{ '/blueprint/Automatic-Differentiation/Differentiation/' | relative_url }}",
     "section": "Guide",
     "text": "autograd reverse mode tape gradients VJP training runtime"
   },
   {
-    "title": "GPU and CUDA",
-    "url": "{{ '/blueprint/Floating-Point-and-Native-Boundaries/From-A-Tensor-Operation-To-A-GPU-Kernel/' | relative_url }}",
+    "title": "GPU Execution",
+    "url": "{{ '/blueprint/GPU-Execution-and-Kernel-Generation/GPU-Execution/' | relative_url }}",
     "section": "Guide",
-    "text": "CUDA GPU LibTorch ATen numerical primitives Lean attention native runtime trust boundary memcheck device buffers"
+    "text": "CUDA ROCm NVIDIA AMD GPU LibTorch ATen kernel generation NVRTC hipRTC numerical primitives Lean attention native runtime trust boundary memcheck device buffers"
   },
   {
-    "title": "Choosing How A Model Runs",
-    "url": "{{ '/blueprint/Runtime___-Autograd___-and-Interop/Choosing-How-A-Model-Runs/' | relative_url }}",
+    "title": "Profiling",
+    "url": "{{ '/blueprint/GPU-Execution-and-Kernel-Generation/Profiling-TorchLean-Programs/' | relative_url }}",
+    "section": "Guide",
+    "text": "profiler profiling spans self time trace Perfetto summary profile compare schedule device time CUDA events FLOPs bytes overhead torch.profiler Nsight"
+  },
+  {
+    "title": "Run Configuration",
+    "url": "{{ '/blueprint/Machine-Learning-and-Training/Run-Configuration/' | relative_url }}",
     "section": "Guide",
     "text": "runtime configuration CPU GPU arithmetic native IEEE seed training evaluation mode CUDA LibTorch providers backend contracts autograd tape"
   },
   {
     "title": "Floating-Point Semantics",
-    "url": "{{ '/blueprint/Floating-Point-and-Native-Boundaries/Floating-Point-Semantics/' | relative_url }}",
+    "url": "{{ '/blueprint/Floating-Point-Arithmetic-and-Numerical-Analysis/Floating-Point-Semantics/' | relative_url }}",
     "section": "Guide",
     "text": "FloatLib FP32 binary32 binary128 configurable IEEE floating point formats real semantics rounding runtime approximation"
   },
   {
     "title": "Optimization Theory",
-    "url": "{{ '/blueprint/Verification-and-Certificates/Optimization-Theory/' | relative_url }}",
+    "url": "{{ '/blueprint/Mathematical-Foundations-of-Machine-Learning/Optimization-Theory/' | relative_url }}",
     "section": "Guide",
     "text": "optimization theory optimizer laws TensorOptimizer StepSpec Muon orthogonalization GaLore projected SGD convergence strong convexity gradient descent"
   },
@@ -141,10 +147,10 @@ layout: null
     "text": "3D vision certificates camera boxes projection geometry detector Lean check"
   },
   {
-    "title": "CUDA",
+    "title": "GPUs",
     "url": "{{ '/cuda/' | relative_url }}",
     "section": "Runtime",
-    "text": "CUDA LibTorch ATen build flags native backend tests sanitizer deterministic execution"
+    "text": "GPU CUDA NVIDIA AMD ROCm HIP hipRTC NVRTC LibTorch ATen toolkits build flags native backend tests sanitizer deterministic execution reproducible matrix product custom operators"
   },
   {
     "title": "Graphs",
@@ -165,15 +171,9 @@ layout: null
     "text": "theorem proof statement dependency graph declarations verification numerics autograd backend models Blueprint"
   },
   {
-    "title": "Tools",
-    "url": "{{ '/tools/' | relative_url }}",
-    "section": "Tools",
-    "text": "LeanProfiler profiling performance trace Perfetto benchmark regression verified TorchLean examples batch invariance transformer checkpoint certificates"
-  },
-  {
     "title": "Updates",
     "url": "{{ '/updates/' | relative_url }}",
     "section": "News",
-    "text": "updates Lean 4.35 autograd tape mixture experts MoE topKMask phased CROWN numerical fixes custom tensor computations LibTorch FloatLib precision"
+    "text": "updates release AMD ROCm StableHLO custom_op custom operators reduction orders Reveal roundoff CUDA Lean 4.36 Lean 4.35 autograd tape mixture experts MoE topkMask phased CROWN numerical fixes custom tensor computations LibTorch FloatLib precision"
   }
 ]

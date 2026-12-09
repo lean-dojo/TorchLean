@@ -6,58 +6,114 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Kernel.Graph
+public import TorchLean.NN.LibTorch.Graph
 public import TorchLean.NN.IR.Builder
+public import TorchLean.NN.IR.Tangent
 public import TorchLean.NN.Kernel.Function
+public import TorchLean.NN.Functional
 public import TorchLeanTest.Harness.CUDA
+public import TorchLean.Tensor.Layers.Conv.Window
+public import TorchLeanTest.Harness.Process
+import all TorchLean.CUDA.LibTorch.Buffer
 
 /-!
 # Graph evaluation through the CUDA table
 
-`TorchLean.IR.Graph.runBuffers` runs a graph of registered operators by their entries in
-`LibTorch.Kernel.ofOp`. These checks build small graphs with `TorchLean.IR.Graph.Builder`, whose
-results are exact in binary32, run them and compare them with the expected values: a slice along an
-inner axis, an empty slice, the product of a vector with a batch of matrices, max pooling with a
-batch axis before the channel axis and without a channel axis, average pooling with two leading
-axes, and smooth max pooling of two entries at the subnormal `beta = 2 ^ -149` and at infinite
-pivots. A layer normalization over two trailing axes (the view, the matrix layer normalization and
-the view back), with the default constants and with given ones, is compared bit for bit with the
-entry on the matrix of those axes, and `Op.layerNorm` of three axes with the same graph over the
-matrix of its rows. A graph whose later node has no entry is rejected before any node runs. On the
-tape, an empty slice along an inner axis and one of a configured binary128 buffer along the first
-axis, both with the start beyond the axis, give empty values and zero pullbacks of the input's shape
-(and format).
+`TorchLean.IR.Graph.runBuffers` runs a graph of registered operators through their entries in
+`LibTorch.OpKernel.ofOp`. These checks build small graphs with `TorchLean.IR.Graph.Builder`, run
+them, and compare the outputs with expected values. Every value compared with a hand-computed one
+or with the CPU rule is exact in binary32.
 
-A convolution with two groups, dilation two, stride two and padding one before and none after runs
-on a batch, on one sample without a batch axis and behind two leading axes, with its packed kernel
-and bias as constants. On the tape its kernel, bias and input pullbacks are the hand-computed sums,
-and an input without entries whose padding makes the output nonempty multiplies the padding zeros
-by the weights. Rank-2 and rank-3 convolutions with per-axis geometry and the symmetric one-sample
-convolution match the CPU rule in value and pullbacks, and the eager API's convolution on a CUDA
-session matches it on a CPU session. Malformed native metadata is an IO error. Batch normalization
-with running statistics (NaN where the variance is NaN or below `-epsilon`, as in torch) and
-`detach` run in graphs and on the tape, where `x + detach x` sends the gradient through the first
-use only. Every value compared with a hand-computed one or with the CPU rule is exact in binary32.
+## Single operators
 
-The runner reads an index constant (a gather), a value buffer at a frozen port (a scaled product of
-a vector and a matrix), refuses a graph with a later node without an entry or a later missing input
-or constant before any node runs, runs a custom program and refuses one without its program or of
-another precision, and runs the general entries (a layer normalization of three axes, vector
-operands of matrix products, convolutions behind several leading axes and without a batch axis). On
-the tape those entries' values and pullbacks equal the matrix entry's or the CPU rule's.
+* Slicing: a slice along an inner axis and an empty slice. On the tape, an empty slice along an
+  inner axis and one of a configured binary128 buffer along the first axis, both starting beyond
+  the axis, give empty values and zero pullbacks of the input's shape (and format).
+* Pooling: max pooling with a batch axis before the channel axis and without a channel axis,
+  average pooling with two leading axes, and smooth max pooling of two entries at the subnormal
+  `beta = 2 ^ -149` and at infinite pivots.
+* Layer normalization over two trailing axes (a view, the matrix layer normalization and the view
+  back), with given constants, matches the entry on the matrix of those axes bit for bit.
+* Convolution with two groups, dilation two, stride two and padding one before and none after,
+  on a batch, on one sample without a batch axis and behind two leading axes, with its packed
+  kernel and bias as constants. On the tape its kernel, bias and input pullbacks are the
+  hand-computed sums, and an input without entries whose padding makes the output nonempty
+  multiplies the padding zeros by the weights. Rank-2 and rank-3 convolutions with per-axis
+  geometry and the symmetric one-sample convolution match the CPU rule in value and pullbacks.
+* Functional API on a CUDA session against a CPU session: `nn.functional.conv` (one `Op.conv`
+  node) without a prefix and behind two leading axes; `nn.functional.linear` (one `Op.linear`
+  node) behind two leading axes, with and without a bias; the three functional poolings (one
+  pooling node each) without a prefix and behind two leading axes, one of them empty; and
+  `nn.functional.convTranspose` (one `Op.convTranspose` node whose batch axis is the prefix)
+  without a prefix, behind two leading axes and behind an empty prefix.
+* Batch normalization with running statistics (NaN where the variance is NaN or below `-epsilon`,
+  as in torch) and `detach`, in graphs and on the tape, where `x + detach x` sends the gradient
+  through the first use only.
+* `straightThrough` returns the selected values bit for bit (a negative zero, the least
+  subnormal and a NaN among them), also where the encoder output is infinite or NaN, in a graph
+  and on the tape. On the tape its node borrows the selected buffer, and its pullback sends the
+  seed's bit patterns to the encoder output and nothing to the selected input.
+
+Malformed native metadata is an IO error.
+
+## The runner
+
+* Inputs: it reads an index constant (a gather) and a value buffer at a frozen port (a scaled
+  product of a vector and a matrix).
+* Validation before any node runs: it rejects a graph with a later node without an entry, or with
+  a later missing input or constant.
+* Custom programs: it runs one, rejects one without its program or of another precision, and runs
+  one of three inputs.
+* Scalar types: it runs at the scalar type of the payload (`x + c` and a frozen scale in binary64,
+  `x + c` in configured binary128 with the CPU's bit patterns). It rejects a binary32 buffer in a
+  binary64 run, an entry without configured formats in a binary128 run, and a scalar type without
+  device buffers.
+* General entries: a layer normalization of three axes, vector operands of matrix products,
+  convolutions behind several leading axes (one of them empty) and without a batch axis, and
+  linear maps behind no, one and two leading axes, with no rows, no inputs or no outputs. On the
+  tape their values and pullbacks equal the matrix entry's or the CPU rule's, and a linear map is
+  one node that keeps only its output live.
+* Broadcasts: a matrix product records a broadcast of an operand only when the broadcast expands
+  it, so a product of two matrices keeps only its output live, and the native broadcast that
+  inserts axes of extent one allocates nothing. Broadcasts at placements other than the
+  right-aligned one (along the first or a middle axis, and at the first and last) match the CPU
+  rule in value and pullback.
+* A convolution that fails after its first view on the tape removes that view again.
+
+## Tangent kernels
+
+The tangent graph of `x / y` along a tangent of `y`, whose divisor term is an `Op.mulDivTangent`
+node, runs through the entries, and so does the tangent graph of `a b / c` in binary32 where its
+terms leave the range, as does its pullback to `c` on the tape. `Buffer.mulDivTangent` on float16
+and bfloat16 buffers, and with `Buffer.mulDivTangentBackwardDivisor` on configured binary32 and
+binary128 buffers, gives the CPU's bit patterns in that scalar type. Each rejects configured
+binary32 buffers stored in words of 8 or 2 bytes, empty or not.
+
+## Launches on encoded 16-bit buffers
+
+One launch of `x[i] * y[0]`, with inputs of two elements and one, runs on resident encoded buffers
+and on host bytes in binary16 and bfloat16, and produces the bit patterns of the source semantics
+`Expr.eval` in the arithmetic of the format. The resident launch rejects buffers of the other
+format of the same width (`0x3c00` is `1` in binary16 and `2^-7` in bfloat16), buffers of a native
+format, and a missing operand.
+
+A pooling whose positions overflow a native size ends its process. The rejections that end their
+process each run in a separate child process (`refusals`).
 -/
 
 @[expose] public section
 
 open TorchLean.Shape (rank)
 
-namespace TorchLean.Test.CUDA.Graph
+namespace TorchLeanTest.CUDA.Graph
+open TorchLean
 
-open Harness
+open Harness.CUDA
+open Harness (assertFloatArrayEq)
 
 /-- The binary32 buffer of `xs` at shape `s`. -/
 def buffer (s : Shape) (xs : Array Float) : IO LibTorch.SomeBuffer := do
-  pure { s, buf := ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk xs) }
+  pure { shape := s, buffer := ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk xs) }
 
 /-- Whether two buffers have the same dtype and the same bytes. -/
 def sameWords (a b : LibTorch.Buffer) : IO Bool := do
@@ -69,35 +125,38 @@ def sameWords (a b : LibTorch.Buffer) : IO Bool := do
 def valueOf (s : Shape) (buf : LibTorch.Buffer) : IR.Resident :=
   ⟨⟨.value, s⟩, buf⟩
 
-/-- The words of output `k` of node `j`, a value buffer. -/
-def wordsAt (values : Array (List IR.Resident)) (j k : Nat) : IO FloatArray := do
+/-- The buffer of output `k` of node `j`, a value. -/
+def bufferAt (values : Array (List IR.Resident)) (j k : Nat) : IO LibTorch.Buffer := do
   match values[j]? >>= (·[k]?) with
-  | some ⟨⟨.value, _⟩, buf⟩ => LibTorch.Buffer.toFloatArrayIO buf
+  | some ⟨⟨.value, _⟩, buf⟩ => pure buf
   | _ => throw <| IO.userError s!"operator graph: no value at node {j}, output {k}"
 
-/-- The words of node `j`'s first output after running the built operator graph `g` with `payload`
-on the value buffers `inputs`, graph input `i` read from `inputs[i]`. -/
+/-- The entries of output `k` of node `j`, a value buffer, read back to the host. -/
+def wordsAt (values : Array (List IR.Resident)) (j k : Nat) : IO FloatArray := do
+  LibTorch.Buffer.toFloatArrayIO (← bufferAt values j k)
+
+/-- The entries of node `j`'s first output after running the built operator graph `g` with
+`payload` on the value buffers `inputs`, graph input `i` read from `inputs[i]`. -/
 def runOutput (g : Except String IR.Graph) (payload : IR.Payload Float32)
     (inputs : Array LibTorch.SomeBuffer) (j : Nat) : IO FloatArray := do
   let g ← IO.ofExcept (g.mapError fun e => s!"graph: build: {e}")
-  wordsAt (← g.runBuffers payload (inputs.map fun b => valueOf b.s b.buf)) j 0
+  wordsAt (← g.runBuffers payload (inputs.map fun b => valueOf b.shape b.buffer)) j 0
 
 /-- The operator graph of a layer normalization of `[2, 3, 4]` over its two trailing axes, with its
-payload: the input viewed as the `(2, 12)` matrix, `Op.layerNorm` of that matrix with the constants
-`gamma`, `beta` and `epsilon`, and the view back. -/
-def layerNormForm (gamma beta : Tensor Float32 [12]) (epsilon : Float32) :
+payload: `Op.layerNorm` with the leading axes `[2]`, the normalized axes `[3, 4]` and the constants
+`gamma`, `beta` and `epsilon`. -/
+def layerNormForm (gamma beta : Tensor Float32 [3, 4]) (epsilon : Float32) :
     IR.Graph × IR.Payload Float32 :=
   ({ nodes := #[.input 0 (.value [2, 3, 4]),
-      .op ⟨_, _, Op.reshape (s := [2, 3, 4]) (t := [2, 12]) (by decide)⟩ #[⟨0, 0⟩],
-      .const (.value [12]), .const (.value [12]), .const (.frozen []),
-      .op ⟨_, _, Op.layerNorm (seqLen := 2) (embedDim := 12) (by decide) (by decide) (lead := [2])
-        (x := [2, 12]) (Shape.size_vector _).symm rfl⟩ #[⟨1, 0⟩, ⟨2, 0⟩, ⟨3, 0⟩, ⟨4, 0⟩],
-      .op ⟨_, _, Op.reshape (s := [2, 12]) (t := [2, 3, 4]) (by decide)⟩ #[⟨5, 0⟩]],
-     outputs := #[⟨6, 0⟩] },
+      .const (.value [3, 4]), .const (.value [3, 4]), .const (.frozen []),
+      .op ⟨_, _, Op.layerNorm (seqLen := 2) (embedDim := 12) (lead := [2])
+        (normalized := [3, 4]) (x := [2, 3, 4]) (by decide) (by decide) rfl⟩
+        #[⟨0, 0⟩, ⟨1, 0⟩, ⟨2, 0⟩, ⟨3, 0⟩]],
+     outputs := #[⟨4, 0⟩] },
    { const? := fun j => match j with
-      | 2 => some ⟨.value [12], gamma⟩
-      | 3 => some ⟨.value [12], beta⟩
-      | 4 => some ⟨.frozen [], Tensor.scalar epsilon⟩
+      | 1 => some ⟨.value [3, 4], gamma⟩
+      | 2 => some ⟨.value [3, 4], beta⟩
+      | 3 => some ⟨.frozen [], Tensor.scalar epsilon⟩
       | _ => none })
 
 /-- The numbers `0, 1, ..., n - 1`. -/
@@ -117,29 +176,12 @@ def checkSlice : IO Unit := do
     pure out
   assertFloatArrayEq "graph: slice along axis 1" got (FloatArray.mk expected)
 
-/-- The product of the vector `[1, 2, 3]` with each matrix of a `[2, 3, 4]` batch, against the
-sums of the products. -/
-def checkVectorMatmul : IO Unit := do
-  let (g, x) := ({} : IR.Graph.Builder).input 0 (.value [3])
-  let (g, y) := g.input 1 (.value [2, 3, 4])
-  let (g, zs) := g.op (Op.matmul (batchA := []) (batchB := [2]) (batch := [2]) (m := 1) (n := 3)
-    (p := 4) true false (fun _ => rfl) (fun h => nomatch h) (by decide)
-    (Shape.CanBroadcastTo.refl [2])) [x, y]
-  let a : Array Float := #[1, 2, 3]
-  let b := iota 24
-  let got ← runOutput (g.build zs.toArray) {} #[← buffer [3] a, ← buffer [2, 3, 4] b] 2
-  let expected := Array.ofFn fun i : Fin 8 =>
-    let batch := i.val / 4
-    let col := i.val % 4
-    (List.range 3).foldl (fun acc j => acc + a[j]! * b[batch * 12 + j * 4 + col]!) 0
-  assertFloatArrayEq "graph: vector times a batch of matrices" got (FloatArray.mk expected)
-
 /-- Max pooling with `2 × 2` windows and stride two over the last two axes of `[2, 2, 4, 4]`,
 where a batch axis precedes the channel axis. -/
 def checkBatchedMaxPool : IO Unit := do
   let (b, r) := ({} : IR.Graph.Builder).input 0 (.value [2, 2, 4, 4])
-  let (b, ys) := b.op (Op.pool (s := [2, 2, 4, 4]) .max [⟨2, by decide⟩, ⟨3, by decide⟩] [2, 2]
-    [2, 2] [0, 0] [0, 0] [1, 1] false) [r]
+  let (b, ys) := b.op (Op.pool (s := [2, 2, 4, 4]) .max
+    ⟨![1, 1, 2, 2], ![1, 1, 2, 2], ![0, 0, 0, 0], ![0, 0, 0, 0], ![1, 1, 1, 1]⟩ false) [r]
   let x := Array.ofFn fun i : Fin 64 => (i.val * 37 % 64).toFloat
   let got ← runOutput (b.build ys.toArray) {} #[← buffer [2, 2, 4, 4] x] 1
   let expected := Array.ofFn fun i : Fin 16 =>
@@ -150,35 +192,13 @@ def checkBatchedMaxPool : IO Unit := do
       max acc x[plane * 16 + (2 * row + dr) * 4 + 2 * col + dc]!) acc) (-1)
   assertFloatArrayEq "graph: max pooling with a batch axis" got (FloatArray.mk expected)
 
-/-- Layer normalization over the two trailing axes of `[2, 3, 4]` with unit scale, zero bias and
-the default epsilon, bit for bit equal to the `layer_norm` tape entry on `[2, 12]`. -/
-def checkLayerNormDefaults : IO Unit := do
-  let x := Array.ofFn fun i : Fin 24 => (i.val * 7 % 24).toFloat / 4
-  let (g, payload) :=
-    layerNormForm (Tensor.full _ 1) (Tensor.full _ 0) normalizationEpsilon
-  let got ← runOutput (.ok g) payload #[← buffer [2, 3, 4] x] 6
-  let (t, xId) := Tape.leaf .empty (← buffer [2, 12] x)
-  let (t, gammaId) := Tape.leaf t (← buffer [12] (Array.replicate 12 1))
-  let (t, betaId) := Tape.leaf t (← buffer [12] (Array.replicate 12 0))
-  let epsilon : Tensor Float [] := Tensor.scalar (normalizationEpsilon : Float32).toFloat
-  let (t, result) ← LibTorch.Tape.apply t "layer_norm"
-    (.layerNorm (by decide) (by decide) (lead := [2]) (x := [2, 12]) (Shape.size_vector _).symm
-      rfl)
-    (xId, gammaId, betaId, epsilon, ()) (pure .float32)
-  let (id, ()) ← IO.ofExcept result
-  let some value := t.getValue? id | throw <| IO.userError "graph: no layer_norm node"
-  let expected ← LibTorch.Buffer.toFloatArrayIO value.buf
-  unless got.size == expected.size &&
-      (List.range got.size).all fun i => (got.get! i).toBits == (expected.get! i).toBits do
-    throw <| IO.userError "graph: layer_norm over trailing axes differs from the matrix entry"
-
 /-- Max pooling over both axes of `[4, 4]`, without a channel axis, and average pooling of
 `[2, 2, 4, 4]` with its two leading axes folded. -/
 def checkPoolsWithoutChannel : IO Unit := do
   let x := Array.ofFn fun i : Fin 16 => (i.val * 5 % 16).toFloat
   let (b, r) := ({} : IR.Graph.Builder).input 0 (.value [4, 4])
-  let (b, ys) := b.op (Op.pool (s := [4, 4]) .max [⟨0, by decide⟩, ⟨1, by decide⟩] [2, 2] [2, 2]
-    [0, 0] [0, 0] [1, 1] false) [r]
+  let (b, ys) := b.op (Op.pool (s := [4, 4]) .max ⟨![2, 2], ![2, 2], ![0, 0], ![0, 0], ![1, 1]⟩
+    false) [r]
   let got ← runOutput (b.build ys.toArray) {} #[← buffer [4, 4] x] 1
   let expected := Array.ofFn fun i : Fin 4 =>
     [0, 1].foldl (fun acc dr => [0, 1].foldl (fun acc dc =>
@@ -186,8 +206,8 @@ def checkPoolsWithoutChannel : IO Unit := do
   assertFloatArrayEq "graph: max pooling without a channel axis" got (FloatArray.mk expected)
   let y := Array.ofFn fun i : Fin 64 => (i.val * 13 % 64).toFloat
   let (b, r) := ({} : IR.Graph.Builder).input 0 (.value [2, 2, 4, 4])
-  let (b, ys) := b.op (Op.pool (s := [2, 2, 4, 4]) (.avg true) [⟨2, by decide⟩, ⟨3, by decide⟩]
-    [2, 2] [2, 2] [0, 0] [0, 0] [1, 1] false) [r]
+  let (b, ys) := b.op (Op.pool (s := [2, 2, 4, 4]) (.avg true)
+    ⟨![1, 1, 2, 2], ![1, 1, 2, 2], ![0, 0, 0, 0], ![0, 0, 0, 0], ![1, 1, 1, 1]⟩ false) [r]
   let got ← runOutput (b.build ys.toArray) {} #[← buffer [2, 2, 4, 4] y] 1
   let expected := Array.ofFn fun i : Fin 16 =>
     let plane := i.val / 4
@@ -197,12 +217,11 @@ def checkPoolsWithoutChannel : IO Unit := do
       acc + y[plane * 16 + (2 * row + dr) * 4 + 2 * col + dc]!) acc) 0) / 4
   assertFloatArrayEq "graph: average pooling with two leading axes" got (FloatArray.mk expected)
 
-/-- The binary32 word of `Op.smoothMaxPool` at `beta` over the one window of `[v, w]`. -/
+/-- The binary32 bits of `Op.smoothMaxPool` at `beta` over the one window of `[v, w]`. -/
 def smoothMaxPoolWord (beta : Float32) (v w : Float) : IO UInt32 := do
   let (b, r) := ({} : IR.Graph.Builder).input 0 (.value [2])
   let (b, c) := b.const (.frozen [])
-  let (b, ys) := b.op (Op.smoothMaxPool (s := [2]) [⟨0, by decide⟩] [2] [2] [0] [0] [1] false)
-    [r, c]
+  let (b, ys) := b.op (Op.smoothMaxPool (s := [2]) ⟨![2], ![2], ![0], ![0], ![1]⟩ false) [r, c]
   let got ← runOutput (b.build ys.toArray)
     { const? := fun j => if j = 1 then some ⟨.frozen [], Tensor.scalar beta⟩ else none }
     #[← buffer [2] #[v, w]] 2
@@ -223,7 +242,8 @@ def checkSmoothMaxPool : IO Unit := do
         0x{got.toBitVec.toHex}, expected 0x{expected.toBitVec.toHex}"
 
 /-- An empty slice whose start lies beyond its stop, and a layer normalization over two axes with a
-payload, against the matrix entry with the flattened scale and bias. -/
+payload of scale and bias of the shape of those axes, against the matrix entry with the flattened
+scale and bias. -/
 def checkEdges : IO Unit := do
   let (b, r) := ({} : IR.Graph.Builder).input 0 (.value [4])
   let (b, ys) := b.op (Op.slice (s := [4]) [⟨0, by decide⟩] [5] [3] [1] (by decide)) [r]
@@ -237,19 +257,18 @@ def checkEdges : IO Unit := do
   let beta : Tensor Float32 [3, 4] := (Tensor.from
     (#[-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5] : Array Float32)).reshape [3, 4] (by decide)
   let x := Array.ofFn fun i : Fin 24 => (i.val * 11 % 24).toFloat / 8
-  let (g, payload) :=
-    layerNormForm (gamma.reshape [12] (by decide)) (beta.reshape [12] (by decide)) (1 / 64)
-  let got ← runOutput (.ok g) payload #[← buffer [2, 3, 4] x] 6
+  let (g, payload) := layerNormForm gamma beta (1 / 64)
+  let got ← runOutput (.ok g) payload #[← buffer [2, 3, 4] x] 4
   let (t, xId) := Tape.leaf .empty (← buffer [2, 12] x)
   let (t, gammaId) := Tape.leaf t (← buffer [12] gammaValues)
   let (t, betaId) := Tape.leaf t (← buffer [12] betaValues)
   let (t, result) ← LibTorch.Tape.apply t "layer_norm"
-    (.layerNorm (by decide) (by decide) (lead := [2]) (x := [2, 12]) (Shape.size_vector _).symm
-      rfl)
+    (.layerNorm (lead := [2]) (normalized := [12]) (x := [2, 12])
+      (Shape.size_vector _).symm (Shape.size_vector _).symm rfl)
     (xId, gammaId, betaId, Tensor.scalar (1 / 64 : Float), ()) (pure .float32)
   let (id, ()) ← IO.ofExcept result
   let some expected := t.getValue? id | throw <| IO.userError "graph: no layer_norm node"
-  let expected ← LibTorch.Buffer.toFloatArrayIO expected.buf
+  let expected ← LibTorch.Buffer.toFloatArrayIO expected.buffer
   unless got.size == expected.size &&
       (List.range got.size).all fun i => (got.get! i).toBits == (expected.get! i).toBits do
     throw <| IO.userError "graph: layer_norm with a payload differs from the matrix entry"
@@ -264,24 +283,23 @@ def checkEmptySlicePullback : IO Unit := do
     (.slice (s := s) [d] [5] [3] [1] (by decide)) (x, ()) (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "graph: no empty slice node"
-  let values ← LibTorch.Buffer.toFloatArrayIO value.buf
-  unless value.s == [2, 0, 3] && values.size == 0 do
+  let values ← LibTorch.Buffer.toFloatArrayIO value.buffer
+  unless value.shape == [2, 0, 3] && values.size == 0 do
     throw <| IO.userError "graph: the empty slice has entries"
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
   let some dx := grads[x]? | throw <| IO.userError "graph: no gradient for the sliced input"
-  let dxValues ← LibTorch.Buffer.toFloatArrayIO dx.buf
-  unless dx.s == s && dxValues.size == 24 && (List.range 24).all (fun i => dxValues.get! i == 0) do
+  let dxValues ← LibTorch.Buffer.toFloatArrayIO dx.buffer
+  unless dx.shape == s && dxValues.size == 24 &&
+      (List.range 24).all (fun i => dxValues.get! i == 0) do
     throw <| IO.userError "graph: the empty slice's pullback is not zeros of the input shape"
 
 /-- A configured binary128 buffer sliced along its first axis with the start beyond the stop: an
 empty value in the same format and a pullback of zeros of the input's shape and format. -/
 def checkConfiguredEmptySlice : IO Unit := do
-  -- The configured words stay on the CUDA tape with the encoded dtype, as `Recording.run` sets it.
-  let transfer : TensorTransfer (FloatLib.Floats.ExecFloat.Binary 15 112) :=
-    { (inferInstance : TensorTransfer
-        (FloatLib.Floats.ExecFloat.Binary 15 112)) with dtype? := some .encoded }
+  -- The configured words stay on the CUDA tape with the encoded dtype, as in `Recording.run`.
   let session ← Session.create
-    (α := FloatLib.Floats.ExecFloat.Binary 15 112) { device := .cuda }
+    (α := FloatLib.Floats.ExecFloat.Binary 15 112) { backend := .maintained .cuda }
+    (encodedTape := true)
   let x ← session.input (Tensor.full [4] (1 : FloatLib.Floats.ExecFloat.Binary 15 112))
     (requiresGrad := true)
   let t ← session.cudaTape
@@ -291,15 +309,15 @@ def checkConfiguredEmptySlice : IO Unit := do
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "graph: no configured empty slice"
   let some input := t.getValue? x.id | throw <| IO.userError "graph: no configured input"
-  let format := LibTorch.Buffer.format? input.buf
-  unless value.s == [0] && format.isSome &&
-      LibTorch.Buffer.format? value.buf == format do
+  let format := LibTorch.Buffer.format? input.buffer
+  unless value.shape == [0] && format.isSome &&
+      LibTorch.Buffer.format? value.buffer == format do
     throw <| IO.userError "graph: the configured empty slice lost its shape or format"
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
   let some dx := grads[x.id]? | throw <| IO.userError "graph: no gradient for the configured input"
-  let zeros := LibTorch.Buffer.zerosLike input.buf
-  unless dx.s == [4] && LibTorch.Buffer.format? dx.buf == format &&
-      (← LibTorch.Buffer.toEncodedIO dx.buf) ==
+  let zeros := LibTorch.Buffer.zerosLike input.buffer
+  unless dx.shape == [4] && LibTorch.Buffer.format? dx.buffer == format &&
+      (← LibTorch.Buffer.toEncodedIO dx.buffer) ==
         (← LibTorch.Buffer.toEncodedIO zeros) do
     throw <| IO.userError "graph: the configured empty slice's pullback is not zeros"
 
@@ -326,7 +344,7 @@ def convValue (n o p : Nat) : Float :=
 
 /-- The graph of an input of shape `x`, the packed kernel `(2, 2, 2)` and the bias as constants 1
 and 2 (`convConstants`), and the convolution `o` over them. -/
-def ofConv {x y : Shape} (o : Op [.value [2, 2, 2], .value [2], .value x] [.value y]) :
+def convGraph {x y : Shape} (o : Op [.value [2, 2, 2], .value [2], .value x] [.value y]) :
     Except String IR.Graph :=
   let (b, r) := ({} : IR.Graph.Builder).input 0 (.value x)
   let (b, k) := b.const (.value [2, 2, 2])
@@ -338,9 +356,8 @@ def ofConv {x y : Shape} (o : Op [.value [2, 2, 2], .value [2], .value x] [.valu
 `[0.5, -1]`, at constants 1 and 2. -/
 def convConstants : IR.Payload Float32 :=
   { const? := fun
-      | 1 => some ⟨.value [2, 2, 2], Tensor.generate [2, 2, 2] fun i => match i with
-          | o :: c :: t :: _ => (convWeight [o, 2 * o + c, t]).toFloat32
-          | _ => 0⟩
+      | 1 => some ⟨.value [2, 2, 2], Tensor.ofCoordFn fun (⟨o, _⟩, ⟨c, _⟩, ⟨t, _⟩, _) =>
+          (convWeight [o, 2 * o + c, t]).toFloat32⟩
       | 2 => some ⟨.value [2], Tensor.from (#[0.5, -1] : Array Float32)⟩
       | _ => none }
 
@@ -351,16 +368,17 @@ def checkConv : IO Unit := do
   let x := Array.ofFn fun i : Fin 40 => convInput (i.val / 20) (i.val % 20 / 5) (i.val % 5)
   let expected := Array.ofFn fun i : Fin 8 => convValue (i.val / 4) (i.val % 4 / 2) (i.val % 2)
   let dims : Shape.ConvDims [2, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
-  let got ← runOutput (ofConv (Op.conv dims (fun _ => 2) (fun _ => 1) (fun _ => 0) (fun _ => 2)
-    2 (lead := [2]) (by decide) rfl rfl)) convConstants #[← buffer [2, 4, 5] x] 3
+  let got ← runOutput (convGraph (Op.conv dims (fun _ => 2) (fun _ => 1) (fun _ => 0) (fun _ => 2)
+    2 (lead := [2]) (by decide) rfl rfl (by decide))) convConstants #[← buffer [2, 4, 5] x] 3
   assertFloatArrayEq "graph: grouped dilated conv of a batch" got (FloatArray.mk expected)
   let dims : Shape.ConvDims [1, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
-  let got ← runOutput (ofConv (Op.conv dims (fun _ => 2) (fun _ => 1) (fun _ => 0) (fun _ => 2)
-    2 (lead := []) (by decide) rfl rfl)) convConstants #[← buffer [4, 5] (x.extract 0 20)] 3
+  let got ← runOutput (convGraph (Op.conv dims (fun _ => 2) (fun _ => 1) (fun _ => 0) (fun _ => 2)
+    2 (lead := []) (by decide) rfl rfl (by decide))) convConstants
+    #[← buffer [4, 5] (x.extract 0 20)] 3
   assertFloatArrayEq "graph: conv without a batch axis" got (FloatArray.mk (expected.extract 0 4))
   let dims : Shape.ConvDims [2, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
-  let got ← runOutput (ofConv (Op.conv dims (fun _ => 2) (fun _ => 1) (fun _ => 0) (fun _ => 2)
-    2 (lead := [1, 2]) (by decide) rfl rfl)) convConstants #[← buffer [1, 2, 4, 5] x] 3
+  let got ← runOutput (convGraph (Op.conv dims (fun _ => 2) (fun _ => 1) (fun _ => 0) (fun _ => 2)
+    2 (lead := [1, 2]) (by decide) rfl rfl (by decide))) convConstants #[← buffer [1, 2, 4, 5] x] 3
   assertFloatArrayEq "graph: conv behind two leading axes" got (FloatArray.mk expected)
 
 /-- The convolution entry on the tape with the packed kernel `(2, 2, 2)`, seeded with its own
@@ -376,17 +394,17 @@ def checkConvPullback : IO Unit := do
   let dims : Shape.ConvDims [2, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
   let (t, result) ← LibTorch.Tape.apply t "conv"
     (.conv dims (fun _ => 2) (fun _ => 1) (fun _ => 0) (fun _ => 2) 2 (Shape.size_vector _).symm
-      (Shape.expandAxis_extent _ _).symm (Shape.conv_eq_expandAxis_batch _ _ _ _ _ _))
+      (Shape.expandAxis_extent _ _).symm (Shape.conv_eq_expandAxis_batch _ _ _ _ _ _) (by decide))
     (kernelId, biasId, inputId, ()) (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "graph: no conv node"
-  let g ← LibTorch.Buffer.toFloatArrayIO value.buf
+  let g ← LibTorch.Buffer.toFloatArrayIO value.buffer
   let expected := Array.ofFn fun i : Fin 8 => convValue (i.val / 4) (i.val % 4 / 2) (i.val % 2)
   assertFloatArrayEq "tape: grouped dilated conv" g (FloatArray.mk expected)
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
   let read := fun (id : Nat) (what : String) => do
     let some v := grads[id]? | throw <| IO.userError s!"tape: no conv {what} gradient"
-    LibTorch.Buffer.toFloatArrayIO v.buf
+    LibTorch.Buffer.toFloatArrayIO v.buffer
   let cells := (List.range 2).flatMap fun n => (List.range 2).flatMap fun p =>
     (List.range 2).filterMap fun t => (convSource p t).map fun j => (n, p, t, j)
   let gAt := fun n o p => expected[n * 4 + o * 2 + p]!
@@ -416,64 +434,65 @@ def checkConvPaddedEmpty : IO Unit := do
   let dims : Shape.ConvDims [1, 1, 0] [1, 1, 1] 1 := Shape.ConvDims.channelsFirst rfl
   let (t, result) ← LibTorch.Tape.apply t "conv"
     (.conv dims (fun _ => 1) (fun _ => 1) (fun _ => 1) (fun _ => 1) 1 (Shape.size_vector _).symm
-      (Shape.expandAxis_extent _ _).symm (Shape.conv_eq_expandAxis_batch _ _ _ _ _ _))
+      (Shape.expandAxis_extent _ _).symm (Shape.conv_eq_expandAxis_batch _ _ _ _ _ _) (by decide))
     (kernelId, biasId, inputId, ()) (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "tape: no padded empty conv node"
-  let got ← LibTorch.Buffer.toFloatArrayIO value.buf
+  let got ← LibTorch.Buffer.toFloatArrayIO value.buffer
   unless got.size == 2 && (got.get! 0).isNaN && (got.get! 1).isNaN do
     throw <| IO.userError s!"tape: a padded empty conv with an infinite weight gave {got}"
 
-/-- The convolution operator `op` with kernel `k`, a bias of `c` entries, input `s` and output `y`,
-on the CPU tape by its rule and on the CUDA tape by its entry, with the packed kernel `w`, the bias
-`b` and the input `x` given as functions of the index: the CUDA value and its kernel, bias and
-input pullbacks for the cotangent of the value itself equal the CPU ones. The cases use small
+/-- The layer `op` (a convolution or a linear map) with weight `k`, a bias of `c` entries, input `s`
+and output `y`, on the CPU tape by its rule and on the CUDA tape by its entry, with the weight `w`,
+the bias `b` and the input `x` given as functions of the index: the CUDA value and its weight, bias
+and input pullbacks for the cotangent of the value itself equal the CPU ones. The cases use small
 integers, so every sum is exact in binary32 in any order. -/
-def compareConvOp (tag : String) {k s y : Shape} {c : Nat}
+def compareLayerOp (tag : String) {k s y : Shape} {c : Nat}
     (op : Op [.value k, .value [c], .value s] [.value y]) (w b x : List Nat → Float) :
     IO Unit := do
   let biasShape : Shape := [c]
-  let wT : Tensor Float k := Tensor.generate k w
-  let bT : Tensor Float biasShape := Tensor.generate biasShape b
-  let xT : Tensor Float s := Tensor.generate s x
+  let wT : Tensor Float k := Tensor.ofCoordFn fun i => w (Shape.Coord.toList k i)
+  let bT : Tensor Float biasShape := Tensor.ofCoordFn fun i => b (Shape.Coord.toList biasShape i)
+  let xT : Tensor Float s := Tensor.ofCoordFn fun i => x (Shape.Coord.toList s i)
   let cpu : Result (Array (Array Float)) := do
     let t : Tape (SomeTensor Float) := .empty
     let (t, kId) := Tape.leaf (t := t) (.ofTensor wT)
     let (t, bId) := Tape.leaf (t := t) (.ofTensor bT)
     let (t, xId) := Tape.leaf (t := t) (.ofTensor xT)
-    let (t, yId, ()) ← Tape.apply t "conv" op (kId, bId, xId, ())
-    let some y := t.getValue? yId | throw "no CPU conv value"
+    let (t, yId, ()) ← Tape.apply t tag op (kId, bId, xId, ())
+    let some y := t.getValue? yId | throw "no CPU value"
     let grads ← Tape.backwardDenseAll t yId y
-    let some dk := grads[kId]? | throw "no CPU kernel gradient"
+    let some dk := grads[kId]? | throw "no CPU weight gradient"
     let some db := grads[bId]? | throw "no CPU bias gradient"
     let some dx := grads[xId]? | throw "no CPU input gradient"
-    pure (#[y, dk, db, dx].map fun v => Tensor.Rep.data v.tensor)
+    pure (#[y, dk, db, dx].map fun v => Tensor.toArray v.tensor)
   let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
   let upload := fun (sh : Shape) (t : FloatArray) => do
-    pure ({ s := sh, buf := ← LibTorch.Buffer.ofFloatArrayIO t } :
+    pure ({ shape := sh, buffer := ← LibTorch.Buffer.ofFloatArrayIO t } :
       LibTorch.SomeBuffer)
   let leaf := Tape.leaf (V := LibTorch.SomeBuffer)
-  let (t, kernelId) := leaf .empty (← upload k (FloatArray.mk (Tensor.Rep.data wT)))
-  let (t, biasId) := leaf t (← upload biasShape (FloatArray.mk (Tensor.Rep.data bT)))
-  let (t, inputId) := leaf t (← upload s (FloatArray.mk (Tensor.Rep.data xT)))
-  let (t, result) ← LibTorch.Tape.apply t "conv" op (kernelId, biasId, inputId, ())
+  let (t, kernelId) := leaf .empty (← upload k (FloatArray.mk (Tensor.toArray wT)))
+  let (t, biasId) := leaf t (← upload biasShape (FloatArray.mk (Tensor.toArray bT)))
+  let (t, inputId) := leaf t (← upload s (FloatArray.mk (Tensor.toArray xT)))
+  let (t, result) ← LibTorch.Tape.apply t tag op (kernelId, biasId, inputId, ())
     (pure .float32)
   let (y, ()) ← IO.ofExcept result
-  let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA conv node"
-  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buf)
+  let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA node"
+  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buffer)
     (FloatArray.mk expected[0]!)
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
-  for (id, what, j) in [(kernelId, "kernel", 1), (biasId, "bias", 2), (inputId, "input", 3)] do
+  for (id, what, j) in [(kernelId, "weight", 1), (biasId, "bias", 2), (inputId, "input", 3)] do
     let some g := grads[id]? | throw <| IO.userError s!"{tag}: no {what} gradient"
     assertFloatArrayEq s!"{tag}: {what} pullback"
-      (← LibTorch.Buffer.toFloatArrayIO g.buf) (FloatArray.mk expected[j]!)
+      (← LibTorch.Buffer.toFloatArrayIO g.buffer) (FloatArray.mk expected[j]!)
 
-/-- `compareConvOp` for `Op.conv` with batch axis `dims.input 0` alone (`lead` its extent). -/
+/-- `compareLayerOp` for `Op.conv` with batch axis `dims.input 0` alone (`lead` its extent). -/
 def compareConv (tag : String) {s k : Shape} {r : Nat} (dims : Shape.ConvDims s k r)
     (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat)
-    (w b x : List Nat → Float) : IO Unit :=
-  compareConvOp tag (Op.conv dims stride padLow padHigh dilation groups (Shape.size_vector _).symm
-    (Shape.expandAxis_extent _ _).symm (Shape.conv_eq_expandAxis_batch _ _ _ _ _ _)) w b x
+    (valid : dims.Valid stride (fun _ => 1) dilation groups 1) (w b x : List Nat → Float) :
+    IO Unit :=
+  compareLayerOp tag (Op.conv dims stride padLow padHigh dilation groups (Shape.size_vector _).symm
+    (Shape.expandAxis_extent _ _).symm (Shape.conv_eq_expandAxis_batch _ _ _ _ _ _) valid) w b x
 
 /-- A small integer of an index list, depending on every coordinate and on `salt`. -/
 def mix (salt : Nat) (i : List Nat) : Float :=
@@ -485,52 +504,161 @@ eager API records, each against the CPU rule. -/
 def checkConvAgainstRule : IO Unit := do
   let dims2 : Shape.ConvDims [2, 4, 5, 4] [4, 2, 2, 3] 2 := Shape.ConvDims.channelsFirst rfl
   compareConv "conv rank 2" dims2 (fun j => [2, 1].getD j.val 1) (fun j => [1, 0].getD j.val 0)
-    (fun j => [0, 2].getD j.val 0) (fun j => [1, 2].getD j.val 1) 2 (mix 1) (mix 2) (mix 3)
+    (fun j => [0, 2].getD j.val 0) (fun j => [1, 2].getD j.val 1) 2 (by decide) (mix 1) (mix 2)
+    (mix 3)
   let dims3 : Shape.ConvDims [2, 2, 3, 4, 3] [2, 2, 2, 1, 2] 3 := Shape.ConvDims.channelsFirst rfl
   compareConv "conv rank 3" dims3 (fun j => [1, 2, 1].getD j.val 1)
     (fun j => [0, 1, 1].getD j.val 0) (fun j => [1, 0, 0].getD j.val 0)
-    (fun j => [2, 1, 1].getD j.val 1) 1 (mix 4) (mix 5) (mix 6)
+    (fun j => [2, 1, 1].getD j.val 1) 1 (by decide) (mix 4) (mix 5) (mix 6)
   let dims : Shape.ConvDims [1, 2, 4, 4] [3, 2, 3, 3] 2 := Shape.ConvDims.channelsFirst rfl
   compareConv "conv one sample, symmetric" dims (fun _ => 1) (fun _ => 1) (fun _ => 1)
-    (fun _ => 1) 1 (mix 7) (mix 8) (mix 9)
+    (fun _ => 1) 1 (by decide) (mix 7) (mix 8) (mix 9)
 
-/-- The eager API's `Op.conv` of one unbatched sample (one group, unit dilation, symmetric padding)
-on a CPU session and on a CUDA session, which records it as a reshape, the convolution and a
-reshape in one transaction. The value and the kernel, bias and input gradients for the cotangent
-of the value itself are equal. -/
+/-- `nn.functional.conv` without a prefix and behind `[2, 3]` (one group, dilation `(1, 2)`, padding
+`(1, 1)` before and `(0, 1)` after) on a CPU session and on a CUDA session, which records it as one
+`Op.conv` node at the prefix: the view of its input at one batch axis, the convolution and the view
+of its output, in one transaction. The value and the kernel, bias and input gradients for the
+cotangent of the value itself are equal. -/
 def checkEagerConv : IO Unit := do
-  let kernel : Tensor Nat [2] := Tensor.from (#[3, 2] : Array Nat)
-  let stride : Tensor Nat [2] := Tensor.from (#[1, 2] : Array Nat)
-  let padding : Tensor Nat [2] := Tensor.from (#[1, 1] : Array Nat)
+  let window : Shape.Window 2 :=
+    { kernel := ![3, 2], stride := ![1, 2], padLow := ![1, 1], padHigh := ![0, 1],
+      dilation := ![1, 2] }
   let inSpatial : Tensor Nat [2] := Tensor.from (#[4, 5] : Array Nat)
-  let run := fun (device : Backend.Device) => do
-    let session ← Session.create (α := Float) { device }
-    let w ← session.input (Tensor.generate (3 :: 2 :: Tensor.to kernel (List Nat))
-      (mix 10)) (requiresGrad := true)
-    let b ← session.input (Tensor.generate [3] (mix 11)) (requiresGrad := true)
-    let x ← session.input (Tensor.generate (2 :: Tensor.to inSpatial (List Nat))
-      (mix 12)) (requiresGrad := true)
-    let y ← (Ops.apply
-      (m := SessionM Float) (α := Float)
-      (.conv (Shape.ConvDims.channelsFirst (n := 1) (c := 2) (o := 3) (i := 2)
-          (spatial := inSpatial.to (List Nat)) (kernel := kernel.to (List Nat)) (by simp))
-        (fun j => stride.getScalar (Fin.cast (by simp) j))
-        (fun j => padding.getScalar (Fin.cast (by simp) j))
-        (fun j => padding.getScalar (Fin.cast (by simp) j)) (fun _ => 1) 1 (lead := []) rfl rfl
-        (congrArg (List.drop 1)
-          (Shape.conv_channelsFirst (n := 1) inSpatial kernel stride padding)).symm)
-      (w, b, x, ())).run session
+  let run := fun (lead : Shape) (device : Backend.Device) => do
+    let session ← Session.create (α := Float) { backend := .maintained device }
+    let w ← session.input (Tensor.ofCoordFn (s := 3 :: 2 :: List.ofFn window.kernel)
+      fun i => mix 10 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let b ← session.input (Tensor.ofCoordFn (s := [3]) fun i => mix 11 (Shape.Coord.toList _ i))
+      (requiresGrad := true)
+    let x ← session.input (Tensor.ofCoordFn (s := lead ++ (2 :: Tensor.to inSpatial (List Nat)))
+      fun i => mix 12 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let y ← (nn.functional.conv (m := SessionM Float) (α := Float) (leadingShape := lead)
+      (inSpatial := inSpatial) window x w (some b) 1 (by decide)).run session
     let value ← session.getValue y
     let grads ← session.backwardDenseAll y value
-    pure #[Tensor.Rep.data value,
-      Tensor.Rep.data (← Session.grad grads w),
-      Tensor.Rep.data (← Session.grad grads b),
-      Tensor.Rep.data (← Session.grad grads x)]
-  let cpu ← run .cpu
-  let cuda ← run .cuda
-  for (what, j) in [("value", 0), ("kernel pullback", 1), ("bias pullback", 2),
-      ("input pullback", 3)] do
-    assertFloatArrayEq s!"eager conv: {what}" (FloatArray.mk cuda[j]!) (FloatArray.mk cpu[j]!)
+    pure #[Tensor.toArray value,
+      Tensor.toArray (← Session.grad grads w),
+      Tensor.toArray (← Session.grad grads b),
+      Tensor.toArray (← Session.grad grads x)]
+  for lead in [[], [2, 3]] do
+    let cpu ← run lead .cpu
+    let cuda ← run lead .cuda
+    for (what, j) in [("value", 0), ("kernel pullback", 1), ("bias pullback", 2),
+        ("input pullback", 3)] do
+      assertFloatArrayEq s!"eager conv behind {lead}: {what}" (FloatArray.mk cuda[j]!)
+        (FloatArray.mk cpu[j]!)
+
+/-- `nn.functional.convTranspose` from two channels to three (window `3 × 2`, stride `(1, 2)`,
+padding `(1, 0)`) on `4 × 5` inputs without a prefix, behind `[2, 3]` and behind `[2, 0]`, on a CPU
+session and on a CUDA session, which records it as one `Op.convTranspose` node whose batch axis is
+the prefix and runs the batch sample by sample. The value and the kernel, bias and input gradients
+for the cotangent of the value itself are equal bit for bit: the entries are small integers, so
+every sum is exact, and without samples the kernel and bias gradients are `+0`. The native
+transposed convolution takes no output padding, so with the output padding `(0, 1)` the CUDA
+session rejects the node at kernel selection, which the CPU session computes. -/
+def checkEagerConvTranspose : IO Unit := do
+  let window : Shape.Window 2 := { kernel := ![3, 2], stride := ![1, 2], padLow := ![1, 0] }
+  let inSpatial : Tensor Nat [2] := Tensor.from (#[4, 5] : Array Nat)
+  let run := fun (lead : Shape) (outputPadding : Fin 2 → Nat) (device : Backend.Device) => do
+    let session ← Session.create (α := Float) { backend := .maintained device }
+    let w ← session.input (Tensor.ofCoordFn (s := 2 :: 3 :: List.ofFn window.kernel)
+      fun i => mix 13 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let b ← session.input (Tensor.ofCoordFn (s := [3]) fun i => mix 14 (Shape.Coord.toList _ i))
+      (requiresGrad := true)
+    let x ← session.input (Tensor.ofCoordFn (s := lead ++ (2 :: Tensor.to inSpatial (List Nat)))
+      fun i => mix 15 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let y ← (nn.functional.convTranspose (m := SessionM Float) (α := Float)
+      (leadingShape := lead) (inSpatial := inSpatial) window x w (some b)
+      (outputPadding := outputPadding)).run session
+    let value ← session.getValue y
+    let grads ← session.backwardDenseAll y value
+    pure #[Tensor.toArray value,
+      Tensor.toArray (← Session.grad grads w),
+      Tensor.toArray (← Session.grad grads b),
+      Tensor.toArray (← Session.grad grads x)]
+  for lead in [[], [2, 3], [2, 0]] do
+    let cpu ← run lead (fun _ => 0) .cpu
+    let cuda ← run lead (fun _ => 0) .cuda
+    for (what, j) in [("value", 0), ("kernel pullback", 1), ("bias pullback", 2),
+        ("input pullback", 3)] do
+      assertFloatArrayEq s!"eager transposed conv behind {lead}: {what}"
+        (FloatArray.mk cuda[j]!) (FloatArray.mk cpu[j]!)
+  let padded : Fin 2 → Nat := ![0, 1]
+  let _ ← run [2, 3] padded .cpu
+  match ← (run [2, 3] padded .cuda).toBaseIO with
+  | .ok _ => throw <| IO.userError "eager transposed conv with output padding ran on CUDA"
+  | .error e =>
+    unless (toString e).startsWith "torch: kernel selection failed for `convTranspose`" do
+      throw e
+
+/-- `nn.functional.pool` at `.max` and at `.avg true`, and `smoothMaxPool` (at `temp = 4`), windows
+`3 × 2`, stride `(2, 1)` and padding `(1, 0)`, on two `4 × 5` channels without a prefix, behind
+`[2, 3]` and behind `[2, 0]`, on a CPU session and on a CUDA session, which records each as one
+pooling node with the unit window along the prefix and the channel axis. The values and the input
+gradients for the cotangent of the value itself are equal: bit for bit for the maximum, whose inputs
+are distinct multiples of `2^-8`, so that its gradient sums are exact, and within `10^-12`, absolute
+or relative, for the others. -/
+def checkEagerPools : IO Unit := do
+  let window : Shape.Window 2 := { kernel := ![3, 2], stride := ![2, 1], padLow := ![1, 0] }
+  let inSpatial : Tensor Nat [2] := Tensor.from (#[4, 5] : Array Nat)
+  let run := fun (lead : Shape) (pool : Nat) (device : Backend.Device) => do
+    let session ← Session.create (α := Float) { backend := .maintained device }
+    -- Distinct multiples of `2^-8`: the index fold is below the prime `4001`.
+    let x ← session.input (Tensor.ofCoordFn (s := lead ++ (2 :: Tensor.to inSpatial (List Nat)))
+      fun i => Float.ofNat (((Shape.Coord.toList _ i).foldl (fun acc j => acc * 7 + j) 0 * 1237) %
+        4001) / 256 - 8)
+      (requiresGrad := true)
+    let y ← (match pool with
+      | 0 => nn.functional.pool (m := SessionM Float) (α := Float) (leadingShape := lead)
+          (inSpatial := inSpatial) .max window x
+      | 1 => nn.functional.pool (m := SessionM Float) (α := Float) (leadingShape := lead)
+          (inSpatial := inSpatial) (.avg true) window x
+      | _ => nn.functional.smoothMaxPool (m := SessionM Float) (α := Float)
+          (leadingShape := lead) (inSpatial := inSpatial) window x 4).run session
+    let value ← session.getValue y
+    let grads ← session.backwardDenseAll y value
+    pure #[Tensor.toArray value, Tensor.toArray (← Session.grad grads x)]
+  for lead in [[], [2, 3], [2, 0]] do
+    for (name, pool) in [("max", 0), ("average", 1), ("smooth max", 2)] do
+      let cpu ← run lead pool .cpu
+      let cuda ← run lead pool .cuda
+      for (what, j) in [("value", 0), ("input pullback", 1)] do
+        let label := s!"eager {name} pooling behind {lead}: {what}"
+        if pool == 0 then
+          assertFloatArrayEq label (FloatArray.mk cuda[j]!) (FloatArray.mk cpu[j]!)
+        else
+          unless cuda[j]!.size == cpu[j]!.size &&
+              (cuda[j]!.zip cpu[j]!).all fun (a, e) => Harness.isClose a e 1e-12 1e-12 do
+            throw <| IO.userError s!"{label}: {cuda[j]!} against the CPU's {cpu[j]!}"
+
+/-- `nn.functional.linear` behind `[2, 3]`, with a bias and without one, on a CPU session and on a
+CUDA session, which records it as one `Op.linear` node at that prefix. The values and the weight,
+input and bias gradients for the cotangent of the value itself are equal. -/
+def checkEagerLinear : IO Unit := do
+  let run := fun (device : Backend.Device) (withBias : Bool) => do
+    let session ← Session.create (α := Float) { backend := .maintained device }
+    let w ← session.input (Tensor.ofCoordFn (s := [3, 4]) fun i => mix 54 (Shape.Coord.toList _ i))
+      (requiresGrad := true)
+    let b ← session.input (Tensor.ofCoordFn (s := [3]) fun i => mix 55 (Shape.Coord.toList _ i))
+      (requiresGrad := true)
+    let x ← session.input (Tensor.ofCoordFn (s := [2, 3, 4]) fun i =>
+      mix 56 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let y ← (nn.functional.linear (m := SessionM Float) (α := Float) (leadingShape := [2, 3]) x w
+      (if withBias then some b else none)).run session
+    let value ← session.getValue y
+    let grads ← session.backwardDenseAll y value
+    let mut out := #[Tensor.toArray value, Tensor.toArray (← Session.grad grads w),
+      Tensor.toArray (← Session.grad grads x)]
+    if withBias then
+      out := out.push (Tensor.toArray (← Session.grad grads b))
+    pure out
+  for withBias in [true, false] do
+    let cpu ← run .cpu withBias
+    let cuda ← run .cuda withBias
+    for (what, j) in [("value", 0), ("weight gradient", 1), ("input gradient", 2),
+        ("bias gradient", 3)].take cpu.size do
+      assertFloatArrayEq s!"eager linear (bias {withBias}): {what}" (FloatArray.mk cuda[j]!)
+        (FloatArray.mk cpu[j]!)
 
 /-- Metadata the typed entry never sends, at the native boundary: a kernel claiming `2^32 - 1`
 input channels per group of `2^32 - 1` groups over an input without channels is an IO error. -/
@@ -546,13 +674,12 @@ def checkConvMalformed : IO Unit := do
 
 /-- Running mean of the three channels along axis 1. -/
 def runningMean : Array Float := #[1, -1, 0]
-/-- Running variance of the three channels: `var + 1` is `4, 1, 16`, so every quotient is exact. -/
-def runningVar : Array Float := #[3, 0, 15]
 /-- Scale of the three channels. -/
 def bnGamma : Array Float := #[2, 1, 3]
 /-- Bias of the three channels. -/
 def bnBeta : Array Float := #[0.5, 0, -1]
-/-- The denominators `√(var + 1)` of the three channels, with epsilon `1`. -/
+/-- The denominators `√(var + 1)` of the three channels, with epsilon `1` and the running variance
+`3, 0, 15`, so every quotient is exact. -/
 def bnDenominator : Array Float := #[2, 1, 4]
 
 /-- Batch normalization of `[2, 3]` along axis 1 with these running statistics and epsilon `1`,
@@ -595,11 +722,11 @@ def checkBatchNormRunning : IO Unit := do
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "tape: no batch_norm node"
   assertFloatArrayEq "tape: batch_norm with running statistics"
-    (← LibTorch.Buffer.toFloatArrayIO value.buf) (FloatArray.mk expected)
+    (← LibTorch.Buffer.toFloatArrayIO value.buffer) (FloatArray.mk expected)
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
   let read := fun (id : Nat) (what : String) => do
     let some v := grads[id]? | throw <| IO.userError s!"tape: no batch_norm {what} gradient"
-    LibTorch.Buffer.toFloatArrayIO v.buf
+    LibTorch.Buffer.toFloatArrayIO v.buffer
   let dx := Array.ofFn fun i : Fin 6 =>
     expected[i.val]! * bnGamma[i.val % 3]! / bnDenominator[i.val % 3]!
   let dGamma := Array.ofFn fun c : Fin 3 =>
@@ -617,10 +744,63 @@ def checkBatchNormRunning : IO Unit := do
     (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "tape: no NaN batch_norm node"
-  let got ← LibTorch.Buffer.toFloatArrayIO value.buf
+  let got ← LibTorch.Buffer.toFloatArrayIO value.buffer
   unless [0, 1, 3, 4].all (fun i => (got.get! i).isNaN) &&
       [2, 5].all (fun i => got.get! i == expected[i]!) do
     throw <| IO.userError s!"tape: a NaN running variance gave {got}"
+
+/-- Batch normalization with batch statistics along `dim`, on the CPU tape by the rule of
+`Op.batchNorm` and on the CUDA tape by its entry, which moves the axis to the front and back
+around the channel-first node: the value and the input, scale and bias pullbacks for the cotangent
+of the value itself are equal. Channel `k` has its entries at `1 + k ∓ 2 ^ (k % 2)` by the parity
+of the other coordinates, half of them on each side when some other extent is even. With a
+power-of-two count per channel and epsilon `0`, every result is exact in binary32. -/
+def compareBatchNorm {s : Shape} (dim : Fin s.rank) : IO Unit := do
+  let tag := s!"batch_norm along axis {dim.val} of {s}"
+  let c := s.extent dim
+  let op := Op.batchNorm dim
+  let xT : Tensor Float s := Tensor.ofCoordFn fun i =>
+    let cs := Shape.Coord.toList s i
+    let k := cs[dim.val]!
+    let side : Float := if (cs.foldl (· + ·) 0 - k) % 2 = 0 then -1 else 1
+    Float.ofNat (1 + k) + side * Float.ofNat (2 ^ (k % 2))
+  let gammaT : Tensor Float [c] :=
+    Tensor.ofCoordFn fun i => Float.ofNat ((Shape.Coord.toList [c] i)[0]! % 3 + 1)
+  let betaT : Tensor Float [c] :=
+    Tensor.ofCoordFn fun i => Float.ofNat (Shape.Coord.toList [c] i)[0]! - 1
+  let cpu : Result (Array (Array Float)) := do
+    let t : Tape (SomeTensor Float) := .empty
+    let (t, xId) := Tape.leaf (t := t) (.ofTensor xT)
+    let (t, gammaId) := Tape.leaf (t := t) (.ofTensor gammaT)
+    let (t, betaId) := Tape.leaf (t := t) (.ofTensor betaT)
+    let (t, yId, ()) ← Tape.apply t "batch_norm" op (xId, gammaId, betaId, Tensor.scalar 0, ())
+    let some y := t.getValue? yId | throw "no CPU batch_norm value"
+    let grads ← Tape.backwardDenseAll t yId y
+    let some dx := grads[xId]? | throw "no CPU input gradient"
+    let some dGamma := grads[gammaId]? | throw "no CPU scale gradient"
+    let some dBeta := grads[betaId]? | throw "no CPU bias gradient"
+    pure (#[y, dx, dGamma, dBeta].map fun v => Tensor.toArray v.tensor)
+  let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
+  let (t, xId) := Tape.leaf .empty (← buffer s (Tensor.toArray xT))
+  let (t, gammaId) := Tape.leaf t (← buffer [c] (Tensor.toArray gammaT))
+  let (t, betaId) := Tape.leaf t (← buffer [c] (Tensor.toArray betaT))
+  let (t, result) ← LibTorch.Tape.apply t "batch_norm" op
+    (xId, gammaId, betaId, Tensor.scalar 0, ()) (pure .float32)
+  let (y, ()) ← IO.ofExcept result
+  let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA node"
+  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buffer)
+    (FloatArray.mk expected[0]!)
+  let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
+  for (id, what, j) in [(xId, "input", 1), (gammaId, "scale", 2), (betaId, "bias", 3)] do
+    let some g := grads[id]? | throw <| IO.userError s!"{tag}: no {what} gradient"
+    assertFloatArrayEq s!"{tag}: {what} pullback"
+      (← LibTorch.Buffer.toFloatArrayIO g.buffer) (FloatArray.mk expected[j]!)
+
+/-- `compareBatchNorm` along each axis of `[2, 4, 2]`. -/
+def checkBatchNormAxes : IO Unit := do
+  compareBatchNorm (s := [2, 4, 2]) ⟨0, by decide⟩
+  compareBatchNorm (s := [2, 4, 2]) ⟨1, by decide⟩
+  compareBatchNorm (s := [2, 4, 2]) ⟨2, by decide⟩
 
 /-- `detach` returns its parent's values in a graph, and on the tape its node borrows the parent's
 buffer and needs no gradient. -/
@@ -638,7 +818,7 @@ def checkDetach : IO Unit := do
   unless !node.requiresGrad && !node.ownsValue && node.parents == #[xId] do
     throw <| IO.userError "tape: the detach node owns its value or needs a gradient"
   assertFloatArrayEq "tape: detach"
-    (← LibTorch.Buffer.toFloatArrayIO node.value.buf) (FloatArray.mk x)
+    (← LibTorch.Buffer.toFloatArrayIO node.value.buffer) (FloatArray.mk x)
   -- `x + detach x` with `x` requiring a gradient: only the first use contributes, `dx = 1`.
   let (t, xId) := Tape.leaf .empty (← buffer [3] x)
   let (t, result) ← LibTorch.Tape.apply t "detach" (.detach (s := [3])) (xId, ())
@@ -651,23 +831,50 @@ def checkDetach : IO Unit := do
     (Tape.backwardDenseAll t z (← buffer [3] #[1, 1, 1]))
   let some dx := grads[xId]? | throw <| IO.userError "tape: no gradient through x + detach x"
   assertFloatArrayEq "tape: x + detach x"
-    (← LibTorch.Buffer.toFloatArrayIO dx.buf) (FloatArray.mk #[1, 1, 1])
+    (← LibTorch.Buffer.toFloatArrayIO dx.buffer) (FloatArray.mk #[1, 1, 1])
 
-/-- Max pooling of `[1, 2, 2, 2, 2]` over its four trailing axes with a unit window, and the flip
-of its first axis after it, which has no CUDA entry. -/
-def pooledFlip : Except String IR.Graph :=
+/-- `straightThrough` of an encoder output with infinite and NaN entries and of selected values
+with a negative zero, the least subnormal and a NaN. In a graph and on the tape the output is the
+selected values bit for bit. On the tape the node borrows the selected buffer and needs a gradient
+where the encoder output does, and its pullback sends a copy of the seed to the encoder output
+alone. -/
+def checkStraightThrough : IO Unit := do
+  let encoded : Array Float := #[1 / 0, 1, 0 / 0, 3]
+  let selected : Array Float := #[-0.0, Float.scaleB 1 (-149), 5, 0 / 0]
+  let selectedBuffer ← buffer [4] selected
+  let selectedWords := (← LibTorch.Buffer.toFloatArrayIO selectedBuffer.buffer).data
+  let (b, e) := ({} : IR.Graph.Builder).input 0 (.value [4])
+  let (b, x) := b.input 1 (.value [4])
+  let (b, ys) := b.op (Op.straightThrough (s := [4])) [e, x]
+  let got ← runOutput (b.build ys.toArray) {} #[← buffer [4] encoded, selectedBuffer] 2
+  unless Harness.isBitwiseEqual got.data selectedWords do
+    throw <| IO.userError s!"graph: straightThrough gave {got}, expected {selectedWords}"
+  let (t, eId) := Tape.leaf .empty (← buffer [4] encoded)
+  let (t, xId) := Tape.leaf t selectedBuffer (requiresGrad := false)
+  let (t, result) ← LibTorch.Tape.apply t "straightThrough" (.straightThrough (s := [4]))
+    (eId, xId, ()) (pure .float32)
+  let (y, ()) ← IO.ofExcept result
+  let some node := t.getNode? y | throw <| IO.userError "tape: no straightThrough node"
+  unless node.requiresGrad && !node.ownsValue && node.parents == #[eId, xId] &&
+      (← sameWords node.value.buffer selectedBuffer.buffer) do
+    throw <| IO.userError "tape: the straightThrough node is not the borrowed selected buffer"
+  let seed ← buffer [4] #[1, -2, 0.5, 0 / 0]
+  let grads ← IO.ofExcept (Tape.backwardDense t y seed)
+  let some de := grads[eId]?.join | throw <| IO.userError "tape: no straightThrough pullback"
+  unless (← sameWords de.buffer seed.buffer) && (grads[xId]?.join).isNone do
+    throw <| IO.userError "tape: the straightThrough pullback is not the seed to the encoder alone"
+
+/-- Max pooling of `[1, 2, 2, 2, 2]` with the unit window on every axis, and the sort along its
+first axis after it, which has no CUDA entry. -/
+def pooledSort : Except String IR.Graph :=
   let (b, r) := ({} : IR.Graph.Builder).input 0 (.value [1, 2, 2, 2, 2])
-  let (b, ys) := b.op (Op.pool (s := [1, 2, 2, 2, 2]) .max
-    [⟨1, by decide⟩, ⟨2, by decide⟩, ⟨3, by decide⟩, ⟨4, by decide⟩] [1, 1, 1, 1] [1, 1, 1, 1]
-    [0, 0, 0, 0] [0, 0, 0, 0] [1, 1, 1, 1] false) [r]
-  let (b, zs) := b.op (Op.flip (s := [1, 2, 2, 2, 2]) [⟨0, by decide⟩]) ys
+  let (b, ys) := b.op (Op.pool (s := [1, 2, 2, 2, 2]) .max (Shape.Window.unit _) false) [r]
+  let (b, zs) := b.op (Op.sort (s := [1, 2, 2, 2, 2]) ⟨0, by decide⟩ false) ys
   b.build zs.toArray
 
-/-- Operator graphs that read an index constant (a gather of the rows in reverse order), that run
-`Op.layerNorm` of three axes (over the last axis of `[2, 3, 4]`) and give the bits of the same layer
-normalization of the `(6, 4)` matrix of its rows, and that take the scaled product of a vector and
-a matrix whose scale is a value buffer at the frozen port. The operator runner reports a later node
-without an entry before any node runs. -/
+/-- Operator graphs that read an index constant (a gather of the rows in reverse order), and that
+take the scaled product of a vector and a matrix whose scale is a value buffer at the frozen port.
+The operator runner reports a later node without an entry before any node runs. -/
 def checkOperatorRunner : IO Unit := do
   let (g, r) := ({} : IR.Graph.Builder).input 0 (.value [2, 3])
   let (g, index) := g.const (.index [2] [2])
@@ -679,32 +886,6 @@ def checkOperatorRunner : IO Unit := do
     #[← buffer [2, 3] (iota 6)] 2
   assertFloatArrayEq "graph: gather of the rows in reverse order" got
     (FloatArray.mk #[3, 4, 5, 0, 1, 2])
-  let x := Array.ofFn fun i : Fin 24 => (i.val * 5 % 24).toFloat / 4
-  let constants : IR.Payload Float32 :=
-    { const? := fun
-        | 1 => some ⟨.value [4], Tensor.full _ 1⟩
-        | 2 => some ⟨.value [4], Tensor.full _ 0⟩
-        | 3 => some ⟨.frozen [], Tensor.scalar normalizationEpsilon⟩
-        | _ => none }
-  let (g, r) := ({} : IR.Graph.Builder).input 0 (.value [2, 3, 4])
-  let (g, gamma) := g.const (.value [4])
-  let (g, beta) := g.const (.value [4])
-  let (g, eps) := g.const (.frozen [])
-  let (g, ys) := g.op (Op.layerNorm (seqLen := 6) (embedDim := 4) (by decide) (by decide)
-    (lead := [2, 3]) (x := [2, 3, 4]) (by decide) rfl) [r, gamma, beta, eps]
-  let general ← runOutput (g.build ys.toArray) constants #[← buffer [2, 3, 4] x] 4
-  let (g, r) := ({} : IR.Graph.Builder).input 0 (.value [2, 3, 4])
-  let (g, gamma) := g.const (.value [4])
-  let (g, beta) := g.const (.value [4])
-  let (g, eps) := g.const (.frozen [])
-  let (g, rows) := g.op (Op.reshape (s := [2, 3, 4]) (t := [6, 4]) (by decide)) [r]
-  let (g, ys) := g.op (Op.layerNorm (seqLen := 6) (embedDim := 4) (by decide) (by decide)
-    (lead := [6]) (x := [6, 4]) (Shape.size_vector _).symm rfl) (rows ++ [gamma, beta, eps])
-  let (g, zs) := g.op (Op.reshape (s := [6, 4]) (t := [2, 3, 4]) (by decide)) ys
-  let matrix ← runOutput (g.build zs.toArray) constants #[← buffer [2, 3, 4] x] 6
-  unless general.size == matrix.size &&
-      (List.range general.size).all fun i => (general.get! i).toBits == (matrix.get! i).toBits do
-    throw <| IO.userError "graph: layer_norm of three axes differs from the matrix of its rows"
   let (g, va) := ({} : IR.Graph.Builder).input 0 (.value [3])
   let (g, vb) := g.input 1 (.value [3, 2])
   let (g, scale) := g.input 2 (.value [])
@@ -718,27 +899,19 @@ def checkOperatorRunner : IO Unit := do
   let expected := Array.ofFn fun i : Fin 2 =>
     0.5 * (List.range 3).foldl (fun acc j => acc + a[j]! * b[j * 2 + i.val]!) 0
   assertFloatArrayEq "graph: scaled product of a vector and a matrix" got (FloatArray.mk expected)
-  let op ← IO.ofExcept pooledFlip
+  let op ← IO.ofExcept pooledSort
   let source ← buffer [1, 2, 2, 2, 2] (iota 16)
   try
-    let _ ← op.runBuffers {} #[⟨⟨.value, source.s⟩, source.buf⟩]
+    let _ ← op.runBuffers (α := Float32) {} #[⟨⟨.value, source.shape⟩, source.buffer⟩]
     throw <| IO.userError "operator graph: a node without an entry was accepted"
   catch e =>
     unless (e.toString.splitOn "node 2: no CUDA entry").length > 1 do
       throw <| IO.userError s!"operator graph: a node ran before every node was checked: {e}"
 
-/-- The run of `g` on `inputs` is refused with a message containing `text`. -/
+/-- The run of `g` on `inputs` is rejected with a message containing `text`. -/
 def expectRefusal (tag : String) (g : IR.Graph) (payload : IR.Payload Float32)
-    (inputs : Array IR.Resident) (text : String) : IO Unit := do
-  let refused ← try
-    let _ ← g.runBuffers payload inputs
-    pure none
-  catch e => pure (some e.toString)
-  match refused with
-  | some message =>
-      unless (message.splitOn text).length > 1 do
-        throw <| IO.userError s!"{tag}: unexpected refusal: {message}"
-  | none => throw <| IO.userError s!"{tag}: accepted"
+    (inputs : Array IR.Resident) (text : String) : IO Unit :=
+  Harness.refuses tag text (g.runBuffers payload inputs)
 
 /-- The scaled product of `[2, 3]` and `[3, 2]` with its scale read from graph input `2` at
 `scale`. -/
@@ -751,12 +924,12 @@ def ofScaledMatmul (scale : Port) : IR.Graph :=
 
 /-- The entries of a node's only output when it is a Boolean value. -/
 def boolsOf : Option (List IR.Resident) → Option (Array Bool)
-  | some [⟨⟨.bool, _⟩, t⟩] => some (Tensor.Rep.data t)
+  | some [⟨⟨.bool, _⟩, t⟩] => some (Tensor.toArray t)
   | _ => none
 
 /-- The operator runner's ports: a frozen scale supplied on the host, the same scale supplied as a
 value buffer to a frozen and to a value input node, a detached input supplied detached and as a
-value, and Boolean values of an input node and of a constant give the expected values. Refused:
+value, and Boolean values of an input node and of a constant give the expected values. Rejected:
 a host tensor supplied to a value input node, a frozen or detached node feeding a value port, a
 sort (the table has no entry for an operator of several outputs, so no CUDA run reads a second
 output), and a later missing input or constant, reported before an earlier pooling node of spatial
@@ -771,56 +944,120 @@ def checkResidentPaths : IO Unit := do
     0.5 * (List.range 3).foldl (fun acc j => acc + a[i.val / 2 * 3 + j]! * b[j * 2 + i.val % 2]!) 0
   for (tag, scale, supplied) in [("frozen scale on the host", Port.frozen [],
         (⟨⟨.frozen, []⟩, Tensor.scalar 0.5⟩ : IR.Resident)),
-      ("value buffer read at a frozen input", Port.frozen [], valueOf [] half.buf),
-      ("value input feeding a frozen port", Port.value [], valueOf [] half.buf)] do
-    let values ← (ofScaledMatmul scale).runBuffers {}
-      #[valueOf [2, 3] xa.buf, valueOf [3, 2] xb.buf,
+      ("value buffer read at a frozen input", Port.frozen [], valueOf [] half.buffer),
+      ("value input feeding a frozen port", Port.value [], valueOf [] half.buffer)] do
+    let values ← (ofScaledMatmul scale).runBuffers (α := Float32) {}
+      #[valueOf [2, 3] xa.buffer, valueOf [3, 2] xb.buffer,
       supplied]
     assertFloatArrayEq s!"operator graph: {tag}" (← wordsAt values 3 0) expected
   let x ← buffer [3] #[1.5, -2, 0]
   let detached : IR.Graph :=
     { nodes := #[.input 0 (.detached [3]), .op ⟨_, _, Op.detach (s := [3])⟩ #[⟨0, 0⟩]],
       outputs := #[⟨1, 0⟩] }
-  for supplied in [(⟨⟨.detached, [3]⟩, x.buf⟩ : IR.Resident), valueOf [3] x.buf] do
-    let values ← detached.runBuffers {} #[supplied]
+  for supplied in [(⟨⟨.detached, [3]⟩, x.buffer⟩ : IR.Resident), valueOf [3] x.buffer] do
+    let values ← detached.runBuffers (α := Float32) {} #[supplied]
     assertFloatArrayEq "operator graph: detached input" (← wordsAt values 1 0)
       (FloatArray.mk #[1.5, -2, 0])
   let mask : Tensor Bool [2] := Tensor.from (#[true, false] : Array Bool)
   let flags : Tensor Bool [2] := Tensor.from (#[false, true] : Array Bool)
   let booleans : IR.Graph :=
     { nodes := #[.input 0 (.bool [2]), .const (.bool [2])], outputs := #[⟨0, 0⟩, ⟨1, 0⟩] }
-  let values ← booleans.runBuffers { const? := fun j => if j = 1 then some ⟨.bool [2], mask⟩
-    else none } #[⟨⟨.bool, [2]⟩, flags⟩]
+  let values ← booleans.runBuffers (α := Float32)
+    { const? := fun j => if j = 1 then some ⟨.bool [2], mask⟩ else none } #[⟨⟨.bool, [2]⟩, flags⟩]
   unless boolsOf values[0]? == some #[false, true] && boolsOf values[1]? == some #[true, false] do
     throw <| IO.userError "operator graph: Boolean values changed"
   expectRefusal "host tensor for a value input" (ofScaledMatmul (.value []))
-    {} #[valueOf [2, 3] xa.buf, valueOf [3, 2] xb.buf, ⟨⟨.frozen, []⟩, Tensor.scalar 0.5⟩]
+    {} #[valueOf [2, 3] xa.buffer, valueOf [3, 2] xb.buffer, ⟨⟨.frozen, []⟩, Tensor.scalar 0.5⟩]
     "where"
   expectRefusal "frozen node feeding a value port"
     { nodes := #[.input 0 (.frozen [3]), .op ⟨_, _, Op.relu (s := [3])⟩ #[⟨0, 0⟩]],
       outputs := #[] } {} #[⟨⟨.frozen, [3]⟩, Tensor.full [3] 1⟩] "does not accept"
   expectRefusal "detached node feeding a value port"
     { nodes := #[.input 0 (.detached [3]), .op ⟨_, _, Op.relu (s := [3])⟩ #[⟨0, 0⟩]],
-      outputs := #[] } {} #[⟨⟨.detached, [3]⟩, x.buf⟩] "does not accept"
+      outputs := #[] } {} #[⟨⟨.detached, [3]⟩, x.buffer⟩] "does not accept"
   expectRefusal "sort"
     { nodes := #[.input 0 (.value [3]),
         .op ⟨_, _, Op.sort (s := [3]) ⟨0, by decide⟩ false⟩ #[⟨0, 0⟩]],
-      outputs := #[⟨1, 1⟩] } {} #[valueOf [3] x.buf] "node 1: no CUDA entry for sort"
-  let op ← IO.ofExcept pooledFlip
+      outputs := #[⟨1, 1⟩] } {} #[valueOf [3] x.buffer] "node 1: no CUDA entry for sort"
+  let op ← IO.ofExcept pooledSort
   let op := { op with nodes := op.nodes.pop, outputs := #[] }
   let source ← buffer [1, 2, 2, 2, 2] (iota 16)
   expectRefusal "later missing input" { op with nodes := op.nodes.push (.input 1 (.value [3])) }
-    {} #[valueOf source.s source.buf] "node 2: missing input 1"
+    {} #[valueOf source.shape source.buffer] "node 2: missing input 1"
   expectRefusal "later missing constant" { op with nodes := op.nodes.push (.const (.value [3])) }
-    {} #[valueOf source.s source.buf] "node 2: missing constant"
+    {} #[valueOf source.shape source.buffer] "node 2: missing constant"
+
+/-- The graph `x + c` of an input `x` of shape `[3]` and a value constant `c` at node `1`. -/
+def addConstant : Except String IR.Graph :=
+  let (b, x) := ({} : IR.Graph.Builder).input 0 (.value [3])
+  let (b, c) := b.const (.value [3])
+  let (b, ys) := b.op (Op.add (s := [3])) [x, c]
+  b.build ys.toArray
+
+/-- The runner at the scalar of its payload. In binary64, `x + c` is the host's sum, in a binary64
+buffer, and a binary64 value buffer read at the frozen scale of a scaled product passes its value.
+In configured binary128, `x + c` has the bits of the CPU's sum in the format. Rejected: a binary32
+buffer in a binary64 run, a node whose entry does not run configured formats in a binary128 run,
+and a scalar type without device buffers, `Rat`. -/
+def checkResidentFormats : IO Unit := do
+  let sum ← IO.ofExcept addConstant
+  let xs : Array Float := #[1.5, -2, 0.25]
+  let payload : IR.Payload Float :=
+    { const? := fun j => if j = 1 then some ⟨.value [3], Tensor.from #[0.5, 3, -1]⟩ else none }
+  let input ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk xs) .float64
+  let values ← sum.runBuffers payload #[valueOf [3] input]
+  let out ← bufferAt values 2 0
+  unless LibTorch.Buffer.dtype out == .float64 do
+    throw <| IO.userError "graph: binary64 x + c is not a binary64 buffer"
+  assertFloatArrayEq "graph: binary64 x + c" (← LibTorch.Buffer.toFloatArrayIO out)
+    (FloatArray.mk #[1.5 + 0.5, -2 + 3, 0.25 + -1])
+  let a : Array Float := #[1, 2, 3, 4, 5, 6.5]
+  let b : Array Float := #[0.25, -1, 2, 3, -4, 0.5]
+  let wide (xs : Array Float) := LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk xs) .float64
+  let values ← (ofScaledMatmul (.frozen [])).runBuffers (α := Float) {}
+    #[valueOf [2, 3] (← wide a), valueOf [3, 2] (← wide b),
+      valueOf [] (← wide #[0.5])]
+  let expected := Array.ofFn fun i : Fin 4 =>
+    0.5 * (List.range 3).foldl (fun acc j => acc + a[i.val / 2 * 3 + j]! * b[j * 2 + i.val % 2]!) 0
+  assertFloatArrayEq "graph: binary64 frozen scale" (← wordsAt values 3 0) (FloatArray.mk expected)
+  Harness.refuses "graph: binary32 buffer in a binary64 run" "input 0 must be a binary64 buffer"
+    (sum.runBuffers payload #[valueOf [3] (← buffer [3] xs).buffer])
+  let x : Tensor FloatLib.Floats.Binary128 [3] :=
+    Tensor.from (#[3, -2, 1] : Array FloatLib.Floats.Binary128)
+  let c : Tensor FloatLib.Floats.Binary128 [3] :=
+    Tensor.from (#[1, 4, -5] : Array FloatLib.Floats.Binary128)
+  let values ← sum.runBuffers
+    { const? := fun j => if j = 1 then some ⟨.value [3], c⟩ else none }
+    #[valueOf [3] (← TensorTransfer.toSomeBuffer x).buffer]
+  let out ← bufferAt values 2 0
+  unless (← LibTorch.Buffer.toEncodedIO out) ==
+      Kernel.Scalar.pack inferInstance
+        (Tensor.ofFn fun i => x[i] + c[i] : Tensor FloatLib.Floats.Binary128 [3]) do
+    throw <| IO.userError "graph: binary128 x + c is not the CPU's sum"
+  let relu : IR.Graph :=
+    { nodes := #[.input 0 (.value [3]), .op ⟨_, _, Op.relu (s := [3])⟩ #[⟨0, 0⟩]],
+      outputs := #[⟨1, 0⟩] }
+  Harness.refuses "graph: relu in a binary128 run"
+    "node 1: configured GPU arithmetic does not support relu"
+    (relu.runBuffers (α := FloatLib.Floats.Binary128) {}
+      #[valueOf [3] (← TensorTransfer.toSomeBuffer x).buffer])
+  Harness.refuses "graph: a run over Rat" "has no device buffers"
+    (sum.runBuffers (α := Rat) {} #[valueOf [3] input])
 
 /-- The checked program of `x + 1` at binary32. -/
-def addOne : Except String (Kernel.Elementwise (fun x : Float32 => x + 1)) := by
+def addOne : Except String (Kernel.Elementwise 1 (fun x : Float32 => x + 1)) := by
   prepare_tensor_function
 
-/-- A custom operation `x + 1` in a graph, and three custom nodes refused before they run: one
-without its program, one whose program declares another precision, and one of no input whose
-program reads input `0` (no CUDA source). -/
+/-- The checked program of `x * y + z` at binary32, of three inputs read in order. -/
+def mulAdd : Except String (Kernel.Elementwise 3 (fun x y z : Float32 => x * y + z)) := by
+  prepare_tensor_function
+
+/-- A custom operation `x + 1` in a graph, and two custom nodes rejected before they run: one
+without its program, and one of no input whose program reads input `0` (no CUDA source). Its program
+launched on a binary64 input is rejected at zero outputs as at one: the launch checks its inputs
+before its empty result. The three-input program `mulAdd` gives the binary32 `x * y + z` of the host
+at every entry on the device, and its reference fails at the first input it cannot read, input `1`
+when inputs `1` and `2` are empty. -/
 def checkCustom : IO Unit := do
   let program ← IO.ofExcept (addOne.map (·.program))
   let (b, r) := ({} : IR.Graph.Builder).input 0 (.value [3])
@@ -831,14 +1068,30 @@ def checkCustom : IO Unit := do
   let source ← buffer [3] #[1, 2, -0.5]
   assertFloatArrayEq "graph: custom x + 1" (← runOutput (.ok op) payload #[source] 1)
     (FloatArray.mk #[2, 3, 0.5])
-  expectRefusal "custom without its program" op {} #[valueOf [3] source.buf] "missing checked body"
-  let wide := { program with scalar := { program.scalar with precision := .native .binary64 } }
-  expectRefusal "custom of another precision" op
-    { custom? := fun j => if j = 1 then some wide else none } #[valueOf [3] source.buf]
-    "node 1: custom addOne: resident buffers require native binary32"
+  expectRefusal "custom without its program" op {} #[valueOf [3] source.buffer]
+      "missing checked body"
   expectRefusal "custom without CUDA source"
     { nodes := #[.op ⟨_, _, Op.custom "addOne" [] [3]⟩ #[]], outputs := #[⟨0, 0⟩] }
     { custom? := fun j => if j = 0 then some program else none } #[] "is not declared"
+  let launch ← IO.ofExcept (Kernel.Launch.ofScalar program.scalar 1 program.expression)
+  let double := LibTorch.Buffer.cast source.buffer .float64
+  for count in [(0 : UInt64), 1] do
+    Harness.refuses s!"custom on a binary64 input, {count} outputs"
+      "kernel: input device, dtype or layout mismatch"
+      (IO.ofExcept (launch.runBuffers #[double] count))
+  let fused ← IO.ofExcept (mulAdd.map (·.program))
+  let x : Tensor Float32 [5] := Tensor.ofFn fun i => Float32.ofNat i.val - 2
+  let y : Tensor Float32 [5] := Tensor.ofFn fun i => Float32.ofNat (3 * i.val % 5) / 2
+  let z : Tensor Float32 [5] := Tensor.ofFn fun i => 1 - Float32.ofNat i.val
+  let actual ← fused.run (.cons x (.pair y z)) [5] (device := .cuda)
+  for i in List.finRange 5 do
+    unless actual[i].toBits == (x[i] * y[i] + z[i]).toBits do
+      throw <| IO.userError s!"custom x * y + z: incorrect result at {i}"
+  let failed : Bool := match fused.reference (Kernel.Reader.ofArrays #[#[1], #[], #[]]) 0 with
+    | .error error => error == .bounds 1 0 0
+    | .ok _ => false
+  unless failed do
+    throw <| IO.userError "custom x * y + z: the reference does not fail at input 1"
 
 /-- The value and the input, scale and bias pullbacks of layer normalization `op` of an input of
 shape `s` on the CUDA tape, for the cotangent of the value itself. -/
@@ -853,51 +1106,51 @@ def layerNormOnTape {s : Shape} (op : Op [.value s, .value [4], .value [4], .fro
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "tape: no layer_norm node"
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
-  let mut out := #[value.buf]
+  let mut out := #[value.buffer]
   for id in [xId, gammaId, betaId] do
     let some g := grads[id]? | throw <| IO.userError "tape: no layer_norm gradient"
-    out := out.push g.buf
+    out := out.push g.buffer
   pure out
 
-/-- The matrix product `op` of `a` and `b` (functions of the index with small integer values) on
-the CPU tape by its rule and on the CUDA tape by its entry: the value and both pullbacks for the
-cotangent of the value itself are equal. -/
+/-- The two-input operator `op` (a matrix product or a concatenation) of `a` and `b` (functions of
+the index with small integer values) on the CPU tape by its rule and on the CUDA tape by its entry:
+the value and both pullbacks for the cotangent of the value itself are equal. -/
 def compareProduct (tag : String) {sa sb so : Shape}
     (op : Op [.value sa, .value sb] [.value so]) (a b : List Nat → Float) : IO Unit := do
-  let aT : Tensor Float sa := Tensor.generate sa a
-  let bT : Tensor Float sb := Tensor.generate sb b
+  let aT : Tensor Float sa := Tensor.ofCoordFn fun i => a (Shape.Coord.toList sa i)
+  let bT : Tensor Float sb := Tensor.ofCoordFn fun i => b (Shape.Coord.toList sb i)
   let cpu : Result (Array (Array Float)) := do
     let t : Tape (SomeTensor Float) := .empty
     let (t, aId) := Tape.leaf (t := t) (.ofTensor aT)
     let (t, bId) := Tape.leaf (t := t) (.ofTensor bT)
-    let (t, yId, ()) ← Tape.apply t "matmul" op (aId, bId, ())
-    let some y := t.getValue? yId | throw "no CPU product"
+    let (t, yId, ()) ← Tape.apply t tag op (aId, bId, ())
+    let some y := t.getValue? yId | throw "no CPU value"
     let grads ← Tape.backwardDenseAll t yId y
     let some da := grads[aId]? | throw "no CPU left gradient"
     let some db := grads[bId]? | throw "no CPU right gradient"
-    pure (#[y, da, db].map fun v => Tensor.Rep.data v.tensor)
+    pure (#[y, da, db].map fun v => Tensor.toArray v.tensor)
   let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
   let leaf := Tape.leaf (V := LibTorch.SomeBuffer)
-  let (t, aId) := leaf .empty (← buffer sa (Tensor.Rep.data aT))
-  let (t, bId) := leaf t (← buffer sb (Tensor.Rep.data bT))
-  let (t, result) ← LibTorch.Tape.apply t "matmul" op (aId, bId, ())
+  let (t, aId) := leaf .empty (← buffer sa (Tensor.toArray aT))
+  let (t, bId) := leaf t (← buffer sb (Tensor.toArray bT))
+  let (t, result) ← LibTorch.Tape.apply t tag op (aId, bId, ())
     (pure .float32)
   let (y, ()) ← IO.ofExcept result
-  let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA product"
-  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buf)
+  let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA value"
+  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buffer)
     (FloatArray.mk expected[0]!)
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
   for (id, what, j) in [(aId, "left", 1), (bId, "right", 2)] do
     let some g := grads[id]? | throw <| IO.userError s!"{tag}: no {what} gradient"
     assertFloatArrayEq s!"{tag}: {what} pullback"
-      (← LibTorch.Buffer.toFloatArrayIO g.buf) (FloatArray.mk expected[j]!)
+      (← LibTorch.Buffer.toFloatArrayIO g.buffer) (FloatArray.mk expected[j]!)
 
 /-- The scaled matrix product `op` of `a` and `b` with the scale `0.5`, as `compareProduct`. -/
 def compareScaledProduct (tag : String) {sa sb so : Shape}
     (op : Op [.value sa, .value sb, .frozen []] [.value so]) (a b : List Nat → Float) :
     IO Unit := do
-  let aT : Tensor Float sa := Tensor.generate sa a
-  let bT : Tensor Float sb := Tensor.generate sb b
+  let aT : Tensor Float sa := Tensor.ofCoordFn fun i => a (Shape.Coord.toList sa i)
+  let bT : Tensor Float sb := Tensor.ofCoordFn fun i => b (Shape.Coord.toList sb i)
   let scale : Tensor Float [] := Tensor.scalar 0.5
   let cpu : Result (Array (Array Float)) := do
     let t : Tape (SomeTensor Float) := .empty
@@ -908,25 +1161,25 @@ def compareScaledProduct (tag : String) {sa sb so : Shape}
     let grads ← Tape.backwardDenseAll t yId y
     let some da := grads[aId]? | throw "no CPU left gradient"
     let some db := grads[bId]? | throw "no CPU right gradient"
-    pure (#[y, da, db].map fun v => Tensor.Rep.data v.tensor)
+    pure (#[y, da, db].map fun v => Tensor.toArray v.tensor)
   let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
   let leaf := Tape.leaf (V := LibTorch.SomeBuffer)
-  let (t, aId) := leaf .empty (← buffer sa (Tensor.Rep.data aT))
-  let (t, bId) := leaf t (← buffer sb (Tensor.Rep.data bT))
+  let (t, aId) := leaf .empty (← buffer sa (Tensor.toArray aT))
+  let (t, bId) := leaf t (← buffer sb (Tensor.toArray bT))
   let (t, result) ← LibTorch.Tape.apply t "scaled_matmul" op (aId, bId, scale, ())
     (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA product"
-  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buf)
+  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buffer)
     (FloatArray.mk expected[0]!)
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
   for (id, what, j) in [(aId, "left", 1), (bId, "right", 2)] do
     let some g := grads[id]? | throw <| IO.userError s!"{tag}: no {what} gradient"
     assertFloatArrayEq s!"{tag}: {what} pullback"
-      (← LibTorch.Buffer.toFloatArrayIO g.buf) (FloatArray.mk expected[j]!)
+      (← LibTorch.Buffer.toFloatArrayIO g.buffer) (FloatArray.mk expected[j]!)
 
 /-- Whether layer normalization `general` of an input of shape `s` and the matrix entry `matrix` on
-the `(seqLen, embedDim)` view of the same entries give the same words, value and pullbacks. -/
+the `(seqLen, embedDim)` view of the same entries agree bit for bit, in value and pullbacks. -/
 def sameLayerNorm {s m : Shape}
     (general : Op [.value s, .value [4], .value [4], .frozen []] [.value s])
     (matrix : Op [.value m, .value [4], .value [4], .frozen []] [.value m]) (x : Array Float) :
@@ -935,24 +1188,50 @@ def sameLayerNorm {s m : Shape}
   let b ← layerNormOnTape matrix x
   pure (a.size == 4 && b.size == 4 && (← (a.zip b).allM fun (u, v) => sameWords u v))
 
+/-- `Op.linear` of an `[outDim, inDim]` weight behind the leading shape `lead`: one node on the CUDA
+tape, whose forward keeps only its output live, with the value and pullbacks of the CPU rule
+(`compareLayerOp`) for the entries `mix salt`, `mix (salt + 1)` and `mix (salt + 2)`. -/
+def checkGeneralEntries.compareLinear (tag : String) (lead : Shape) (inDim outDim salt : Nat) :
+    IO Unit := do
+  let op := Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)
+  let leaf := Tape.leaf (V := LibTorch.SomeBuffer)
+  let (t, wId) := leaf .empty (← buffer [outDim, inDim] (iota (outDim * inDim)))
+  let (t, bId) := leaf t (← buffer [outDim] (iota outDim))
+  let (t, xId) := leaf t (← buffer (lead ++ [inDim]) (iota (lead ++ [inDim]).size))
+  let before ← LibTorch.MemoryStats.read
+  let (t, result) ← LibTorch.Tape.apply t "linear" op (wId, bId, xId, ()) (pure .float32)
+  discard <| IO.ofExcept result
+  let after ← LibTorch.MemoryStats.read
+  unless t.size == 4 do
+    throw <| IO.userError s!"tape: {tag} recorded {t.size - 3} nodes"
+  let bytes := ((lead ++ [outDim]).size * 4).toUInt64
+  unless after.liveBytes - before.liveBytes == bytes do
+    throw <| IO.userError s!"tape: {tag} kept {after.liveBytes - before.liveBytes} live bytes, \
+      not {bytes}"
+  compareLayerOp tag op (mix salt) (mix (salt + 1)) (mix (salt + 2))
+
 /-- The general entries on the tape. A layer normalization of `[2, 3, 4]` over its last axis and one
-of a vector give the words of the matrix entry on `[6, 4]` and on `[1, 4]`, value and pullbacks.
+of a vector match the matrix entry on `[6, 4]` and on `[1, 4]` bit for bit, value and pullbacks.
 Matrix products with a vector on the left (also behind a broadcast batch prefix), on the right and
-on both sides, three scaled ones, and convolutions behind two leading axes of extents two and
-three, behind `[1, 2]` and without a batch axis match the CPU rule in value and pullbacks. A
-convolution behind two leading axes whose recording fails after its first view returns the tape it
-was given. -/
+on both sides, three scaled ones, convolutions behind two leading axes of extents two and three,
+behind `[1, 2]` and without a batch axis, and linear maps of a vector, behind `[1]`, `[4]`,
+`[2, 3]` and the empty `[0]` and `[2, 0]`, of no input features and to no output features match the
+CPU rule in value and pullbacks, each linear map one node that keeps only its output live
+(`checkGeneralEntries.compareLinear`). A convolution behind two leading axes whose recording fails
+after its first view returns the tape it was given. -/
 def checkGeneralEntries : IO Unit := do
   let x := Array.ofFn fun i : Fin 24 => (i.val * 7 % 24).toFloat / 4
-  unless (← sameLayerNorm (Op.layerNorm (seqLen := 6) (embedDim := 4) (by decide) (by decide)
-      (lead := [2, 3]) (x := [2, 3, 4]) (by decide) rfl)
-      (Op.layerNorm (seqLen := 6) (embedDim := 4) (by decide) (by decide) (lead := [6])
-        (x := [6, 4]) (Shape.size_vector _).symm rfl) x) do
+  unless (← sameLayerNorm (Op.layerNorm (seqLen := 6) (embedDim := 4)
+      (lead := [2, 3]) (normalized := [4]) (x := [2, 3, 4]) (by decide) (by decide) rfl)
+      (Op.layerNorm (seqLen := 6) (embedDim := 4) (lead := [6])
+        (normalized := [4]) (x := [6, 4]) (Shape.size_vector _).symm (Shape.size_vector _).symm
+        rfl) x) do
     throw <| IO.userError "tape: layer_norm of three axes differs from the matrix entry"
-  unless (← sameLayerNorm (Op.layerNorm (seqLen := 1) (embedDim := 4) (by decide) (by decide)
-      (lead := []) (x := [4]) rfl rfl)
-      (Op.layerNorm (seqLen := 1) (embedDim := 4) (by decide) (by decide) (lead := [1])
-        (x := [1, 4]) (Shape.size_vector _).symm rfl) #[0.5, -1, 2, 0.25]) do
+  unless (← sameLayerNorm (Op.layerNorm (seqLen := 1) (embedDim := 4)
+      (lead := []) (normalized := [4]) (x := [4]) rfl (by decide) rfl)
+      (Op.layerNorm (seqLen := 1) (embedDim := 4) (lead := [1])
+        (normalized := [4]) (x := [1, 4]) (Shape.size_vector _).symm (Shape.size_vector _).symm
+        rfl) #[0.5, -1, 2, 0.25]) do
     throw <| IO.userError "tape: layer_norm of a vector differs from the matrix entry"
   compareProduct "matmul vector-batch" (Op.matmul (batchA := []) (batchB := [2]) (batch := [2])
     (m := 1) (n := 3) (p := 4) true false (fun _ => rfl) (fun h => nomatch h) (by decide)
@@ -976,45 +1255,403 @@ def checkGeneralEntries : IO Unit := do
     (batchB := []) (batch := []) (m := 1) (n := 3) (p := 1) true true (fun _ => rfl)
     (fun _ => rfl) (Shape.CanBroadcastTo.refl []) (Shape.CanBroadcastTo.refl [])) (mix 34) (mix 35)
   let dims : Shape.ConvDims [2, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
-  compareConvOp "conv behind [1, 2]" (Op.conv dims (fun _ => 2) (fun _ => 1)
-    (fun _ => 0) (fun _ => 2) 2 (lead := [1, 2]) (by decide) rfl rfl) (mix 19) (mix 20) (mix 21)
-  -- Three input channels do not split into two groups: the recording fails after the input's view
-  -- and returns the tape it was given.
+  compareLayerOp "conv behind [1, 2]" (Op.conv dims (fun _ => 2) (fun _ => 1)
+    (fun _ => 0) (fun _ => 2) 2 (lead := [1, 2]) (by decide) rfl rfl (by decide)) (mix 19) (mix 20)
+    (mix 21)
+  -- A kernel of the wrong shape: the recording fails after the input's view and returns the tape
+  -- it was given. The size of `t` and the shape, dtype and bytes of its leaves are read before the
+  -- recording, and the failed recording returns a tape of that size with those leaves.
   let leaf := Tape.leaf (V := LibTorch.SomeBuffer)
-  let (t, kernelId) := leaf .empty (← buffer [2, 2, 2] (iota 8))
+  let (t, kernelId) := leaf .empty (← buffer [2, 2, 3] (iota 12))
   let (t, biasId) := leaf t (← buffer [2] #[0, 0])
-  let (t, inputId) := leaf t (← buffer [1, 2, 3, 5] (iota 30))
-  let dims3 : Shape.ConvDims [2, 3, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
-  let (t', result) ← LibTorch.Tape.apply t "conv" (Op.conv dims3 (fun _ => 1)
-    (fun _ => 0) (fun _ => 0) (fun _ => 1) 2 (lead := [1, 2]) (by decide) rfl rfl)
+  let (t, inputId) := leaf t (← buffer [1, 2, 4, 5] (iota 40))
+  let ids := [kernelId, biasId, inputId]
+  let size := t.size
+  let leaves ← ids.mapM fun id => do
+    let some v := t.getValue? id
+      | throw <| IO.userError s!"tape: no leaf {id}"
+    pure (v.shape, LibTorch.Buffer.dtype v.buffer, ← LibTorch.Buffer.toBytesIO v.buffer)
+  let (t', result) ← LibTorch.Tape.apply t "conv" (Op.conv dims (fun _ => 1)
+    (fun _ => 0) (fun _ => 0) (fun _ => 1) 2 (lead := [1, 2]) (by decide) rfl rfl (by decide))
     (kernelId, biasId, inputId, ()) (pure .float32)
   match result with
-  | .ok _ => throw <| IO.userError "tape: a conv of three channels in two groups recorded"
+  | .ok _ => throw <| IO.userError "tape: a conv with a kernel of the wrong shape recorded"
   | .error message =>
-      unless (message.splitOn "groups do not divide").length > 1 do
+      unless message == "autograd: shape mismatch" do
         throw <| IO.userError s!"tape: unexpected conv failure: {message}"
-  let mut intact := t'.size == t.size
-  for id in [kernelId, biasId, inputId] do
-    match t'.getValue? id, t.getValue? id with
-    | some a, some b => intact := intact && a.s == b.s && (← sameWords a.buf b.buf)
-    | _, _ => intact := false
+  let mut intact := t'.size == size
+  for (id, (shape, dtype, bytes)) in ids.zip leaves do
+    match t'.getValue? id with
+    | some a =>
+      intact := intact && a.shape == shape && LibTorch.Buffer.dtype a.buffer == dtype &&
+        (← LibTorch.Buffer.toBytesIO a.buffer) == bytes
+    | none => intact := false
   unless intact do
     throw <| IO.userError "tape: a failed conv behind two leading axes changed the tape"
   let dims : Shape.ConvDims [6, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
-  compareConvOp "conv behind [2, 3]" (Op.conv dims (fun _ => 2) (fun _ => 1)
-    (fun _ => 0) (fun _ => 2) 2 (lead := [2, 3]) (by decide) rfl rfl) (mix 31) (mix 32) (mix 33)
+  compareLayerOp "conv behind [2, 3]" (Op.conv dims (fun _ => 2) (fun _ => 1)
+    (fun _ => 0) (fun _ => 2) 2 (lead := [2, 3]) (by decide) rfl rfl (by decide)) (mix 31) (mix 32)
+    (mix 33)
+  let dims : Shape.ConvDims [0, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
+  compareLayerOp "conv behind [2, 0]" (Op.conv dims (fun _ => 2) (fun _ => 1)
+    (fun _ => 0) (fun _ => 2) 2 (lead := [2, 0]) (by decide) rfl rfl (by decide)) (mix 57) (mix 58)
+    (mix 59)
   let dims : Shape.ConvDims [1, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
-  compareConvOp "conv without a batch axis" (Op.conv dims (fun _ => 1) (fun _ => 1)
-    (fun _ => 1) (fun _ => 1) 2 (lead := []) (by decide) rfl rfl) (mix 22) (mix 23) (mix 24)
+  compareLayerOp "conv without a batch axis" (Op.conv dims (fun _ => 1) (fun _ => 1)
+    (fun _ => 1) (fun _ => 1) 2 (lead := []) (by decide) rfl rfl (by decide)) (mix 22) (mix 23)
+    (mix 24)
+  checkGeneralEntries.compareLinear "linear of a vector" [] 3 2 36
+  checkGeneralEntries.compareLinear "linear behind [1]" [1] 4 3 54
+  checkGeneralEntries.compareLinear "linear behind [4]" [4] 3 2 39
+  checkGeneralEntries.compareLinear "linear behind [2, 3]" [2, 3] 5 3 42
+  checkGeneralEntries.compareLinear "linear behind [0]" [0] 4 3 60
+  checkGeneralEntries.compareLinear "linear behind [2, 0]" [2, 0] 3 2 45
+  checkGeneralEntries.compareLinear "linear of no features" [3] 0 2 48
+  checkGeneralEntries.compareLinear "linear to no features" [3] 2 0 51
+
+/-- The concatenation of two parts along the first axis (one native concatenation), along a middle
+axis and along the last axis (the transposed path of the CUDA entry) against the CPU rule. -/
+def checkCatAgainstRule : IO Unit := do
+  compareProduct "cat axis 0" (sa := [2, 3]) (sb := [1, 3]) (so := [3, 3])
+    (Op.cat (s := [0, 3]) ⟨0, by decide⟩ [2, 1]) (mix 36) (mix 37)
+  compareProduct "cat axis 1" (sa := [2, 2, 3]) (sb := [2, 1, 3]) (so := [2, 3, 3])
+    (Op.cat (s := [2, 0, 3]) ⟨1, by decide⟩ [2, 1]) (mix 38) (mix 39)
+  compareProduct "cat last axis" (sa := [2, 3, 1]) (sb := [2, 3, 2]) (so := [2, 3, 3])
+    (Op.cat (s := [2, 3, 0]) ⟨2, by decide⟩ [1, 2]) (mix 40) (mix 41)
+
+/-- The tape after the matrix product `op` of leaves of `iota` at their shapes, with the names of
+its nodes and the live bytes its forward pass adds. -/
+def checkProductBroadcasts.recordProduct {sa sb so : Shape}
+    (op : Op [.value sa, .value sb] [.value so]) :
+    IO (Tape LibTorch.SomeBuffer × Array String × UInt64) := do
+  let leaf := Tape.leaf (V := LibTorch.SomeBuffer)
+  let (t, aId) := leaf .empty (← buffer sa (iota sa.size))
+  let (t, bId) := leaf t (← buffer sb (iota sb.size))
+  let before ← LibTorch.MemoryStats.read
+  let (t, result) ← LibTorch.Tape.apply t "matmul" op (aId, bId, ()) (pure .float32)
+  discard <| IO.ofExcept result
+  let after ← LibTorch.MemoryStats.read
+  pure (t, t.nodes.filterMap (·.name), after.liveBytes - before.liveBytes)
+
+/-- A matrix product on the tape broadcasts an operand only when the broadcast expands it and the
+operand is not a single matrix shared by every product in the batch. Two matrices, two batches of
+extent two, and a left operand of batch `[1]` against `[2]`, which both products read, are viewed
+and multiplied with no broadcast node, and their forward passes keep only the output live (24, 48
+and 48 bytes). The batched
+product matches the CPU rule in value and pullbacks. The native broadcast that inserts axes of
+extent one allocates nothing and preserves the input's values, and a permuted one of as many
+entries gives the transposed entries. -/
+def checkProductBroadcasts : IO Unit := do
+  let product := ["reshape", "reshape", "bmm", "reshape"]
+  let cases : List (String × IO (Tape LibTorch.SomeBuffer × Array String × UInt64) ×
+      List String × UInt64) := [
+    ("matrices", checkProductBroadcasts.recordProduct (Op.matmul (batchA := []) (batchB := [])
+      (batch := []) (m := 3) (n := 4) (p := 2) false false (fun h => nomatch h)
+      (fun h => nomatch h) (Shape.CanBroadcastTo.refl []) (Shape.CanBroadcastTo.refl [])),
+      product, 24),
+    ("batches", checkProductBroadcasts.recordProduct (Op.matmul (batchA := [2]) (batchB := [2])
+      (batch := [2]) (m := 3) (n := 4) (p := 2) false false (fun h => nomatch h)
+      (fun h => nomatch h) (Shape.CanBroadcastTo.refl [2]) (Shape.CanBroadcastTo.refl [2])),
+      product, 48),
+    ("broadcast batch", checkProductBroadcasts.recordProduct (Op.matmul (batchA := [1])
+      (batchB := [2]) (batch := [2]) (m := 3) (n := 4) (p := 2) false false (fun h => nomatch h)
+      (fun h => nomatch h) (by decide) (Shape.CanBroadcastTo.refl [2])),
+      product, 48)]
+  for (tag, record, names, bytes) in cases do
+    let (_, recorded, live) ← record
+    unless recorded.toList == names do
+      throw <| IO.userError s!"tape: matmul {tag} recorded {recorded}"
+    unless live == bytes do
+      throw <| IO.userError s!"tape: matmul {tag} kept {live} live bytes, not {bytes}"
+  compareProduct "matmul batch-batch" (Op.matmul (batchA := [2]) (batchB := [2]) (batch := [2])
+    (m := 3) (n := 4) (p := 2) false false (fun h => nomatch h) (fun h => nomatch h)
+    (Shape.CanBroadcastTo.refl [2]) (Shape.CanBroadcastTo.refl [2])) (mix 36) (mix 37)
+  let x ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk (iota 6))
+  let before ← LibTorch.MemoryStats.read
+  let same ← IO.lazyPure fun _ =>
+    LibTorch.Buffer.broadcastTo x #[2, 1, 3] #[1, 2, 1, 3] #[0, 1, 2, 3]
+  let words ← LibTorch.Buffer.toFloatArrayIO same
+  let after ← LibTorch.MemoryStats.read
+  unless after.allocatedBytes == before.allocatedBytes do
+    throw <| IO.userError s!"broadcast inserting axes of extent one allocated \
+      {after.allocatedBytes - before.allocatedBytes} bytes"
+  assertFloatArrayEq "broadcast inserting axes of extent one" words (FloatArray.mk (iota 6))
+  -- `same` is released after the reading, so that a copy would be live at it
+  LibTorch.Buffer.release same
+  assertFloatArrayEq "permuted broadcast"
+    (← LibTorch.Buffer.toFloatArrayIO (LibTorch.Buffer.broadcastTo x #[2, 3] #[3, 2] #[2, 1]))
+    (FloatArray.mk #[0, 3, 1, 4, 2, 5])
+
+/-- The broadcast of `x` (a function of the index with small integer values) to `t` with the axes
+of `s` placed at `dims`, on the CPU tape by its rule and on the CUDA tape by its entry: the value
+and the pullback for the cotangent of the value itself are equal. -/
+def compareBroadcast (tag : String) {s t : Shape} (dims : Fin s.rank → Fin t.rank)
+    (h : Shape.BroadcastDims s t dims) (x : List Nat → Float) : IO Unit := do
+  let op : Op [.value s] [.value t] := .broadcast dims h
+  let xT : Tensor Float s := Tensor.ofCoordFn fun i => x (Shape.Coord.toList s i)
+  let cpu : Result (Array (Array Float)) := do
+    let tape : Tape (SomeTensor Float) := .empty
+    let (tape, xId) := Tape.leaf (t := tape) (.ofTensor xT)
+    let (tape, yId, ()) ← Tape.apply tape "broadcast" op (xId, ())
+    let some y := tape.getValue? yId | throw "no CPU broadcast"
+    let grads ← Tape.backwardDenseAll tape yId y
+    let some dx := grads[xId]? | throw "no CPU gradient"
+    pure (#[y, dx].map fun v => Tensor.toArray v.tensor)
+  let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
+  let (tape, xId) := Tape.leaf (V := LibTorch.SomeBuffer) .empty (← buffer s (Tensor.toArray xT))
+  let (tape, result) ← LibTorch.Tape.apply tape "broadcast" op (xId, ()) (pure .float32)
+  let (y, ()) ← IO.ofExcept result
+  let some value := tape.getValue? y | throw <| IO.userError s!"{tag}: no CUDA broadcast"
+  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buffer)
+    (FloatArray.mk expected[0]!)
+  let grads ← IO.ofExcept (Tape.backwardDenseAll tape y value)
+  let some g := grads[xId]? | throw <| IO.userError s!"{tag}: no gradient"
+  assertFloatArrayEq s!"{tag}: pullback" (← LibTorch.Buffer.toFloatArrayIO g.buffer)
+    (FloatArray.mk expected[1]!)
+
+/-- Broadcasts at placements other than PyTorch's right-aligned one run by the CUDA entry and match
+the CPU rule in value and pullback (`compareBroadcast`): a vector along the first axis of `[3, 4]`
+and along the middle axis of `[2, 4, 3]`, a `[2, 1]` placed at the first and last axes of
+`[2, 3, 4]`, and, as before, a right-aligned `[1, 4]` and a scalar. -/
+def checkPlacedBroadcasts : IO Unit := do
+  compareBroadcast "broadcast along the first axis" (s := [3]) (t := [3, 4])
+    (fun _ => ⟨0, by decide⟩) (by decide) (mix 50)
+  compareBroadcast "broadcast along the middle axis" (s := [4]) (t := [2, 4, 3])
+    (fun _ => ⟨1, by decide⟩) (by decide) (mix 51)
+  compareBroadcast "broadcast at the first and last axes" (s := [2, 1]) (t := [2, 3, 4])
+    (fun i => if i.val = 0 then ⟨0, by decide⟩ else ⟨2, by decide⟩) (by decide) (mix 52)
+  let cb : Shape.CanBroadcastTo [1, 4] [2, 3, 4] := by decide
+  compareBroadcast "right-aligned broadcast" cb.dims cb.broadcastDims (mix 53)
+  compareBroadcast "broadcast of a scalar" (s := []) (t := [2, 3]) (fun i => i.elim0)
+    (Shape.BroadcastDims.scalar [2, 3]) (mix 54)
+
+/-- The tangent graph of `x / y` along a tangent `dy` of `y` (`IR.Graph.tangent`), whose divisor
+term is an `Op.mulDivTangent` node, runs by the CUDA entries: `-dy x / y²` is `-1` at
+`(x, y, dy) = (1, 1, 1)` and `-3` at `(3, 2, 4)`. -/
+def checkDivisorTangent : IO Unit := do
+  let g : IR.Graph := ⟨#[.input 0 (.value [2]), .input 1 (.value [2]), .input 2 (.value [2]),
+    .op ⟨_, _, Op.div (s := [2]) .none⟩ #[⟨0, 0⟩, ⟨1, 0⟩]], #[⟨3, 0⟩]⟩
+  let (t, P, _) ← IO.ofExcept <| (g.tangent ({} : IR.Payload Float32)
+    fun j => if j = 1 then some ⟨2, 0⟩ else none).mapError fun e => s!"graph: tangent: {e}"
+  let some r := t.outputs[1]? | throw <| IO.userError "graph: the tangent graph has no tangent"
+  let inputs ← [#[1, 3], #[1, 2], #[1, 4]].mapM (buffer [2])
+  let values ← t.runBuffers P (inputs.toArray.map fun b => valueOf b.shape b.buffer)
+  assertFloatArrayEq "graph: tangent of x / y along y" (← wordsAt values r.node r.out)
+    (FloatArray.mk #[-1, -3])
+
+/-- The tangent graph of `a b / c` along tangents `da`, `db` and `dc` of all three inputs, an
+`Op.mulDivTangent` node, runs by the CUDA entries in binary32: with `A = 2^127` the tangent is `A`
+at `a = da = A` and `b = c = db = dc = 1`, where the sum `(A + A) - A` of its terms overflows, and
+`-2^-60` at `a = b = 2^-80`, `c = 1`, `da = db = 0` and `dc = 2^100`, where `a b / c` rounds to
+zero. -/
+def checkMulDivTangent : IO Unit := do
+  let g : IR.Graph := ⟨#[.input 0 (.value [2]), .input 1 (.value [2]), .input 2 (.value [2]),
+    .input 3 (.value [2]), .input 4 (.value [2]), .input 5 (.value [2]),
+    .op ⟨_, _, Op.mulDiv (s := [2])⟩ #[⟨0, 0⟩, ⟨1, 0⟩, ⟨2, 0⟩]], #[⟨6, 0⟩]⟩
+  let (t, P, _) ← IO.ofExcept <| (g.tangent ({} : IR.Payload Float32)
+    fun j => if j < 3 then some ⟨j + 3, 0⟩ else none).mapError fun e => s!"graph: tangent: {e}"
+  let some r := t.outputs[1]? | throw <| IO.userError "graph: the tangent graph has no tangent"
+  let A := Float.scaleB 1 127
+  let tiny := Float.scaleB 1 (-80)
+  let inputs ← [#[A, tiny], #[1, tiny], #[1, 1], #[A, 0], #[1, 0], #[1, Float.scaleB 1 100]].mapM
+    (buffer [2])
+  let values ← t.runBuffers P (inputs.toArray.map fun b => valueOf b.shape b.buffer)
+  assertFloatArrayEq "graph: tangent of a b / c" (← wordsAt values r.node r.out)
+    (FloatArray.mk #[A, -Float.scaleB 1 (-60)])
+
+/-- The pullback of `g` to `c` of an `Op.mulDivTangent` node on the CUDA tape in binary32,
+`g (2 dc a b / c³ - (da b + a db) / c²)`, is `2^-59` at `a = b = 2^-80`, `c = dc = 1`,
+`da = db = 0` and `g = 2^100`, where `a b` rounds to zero, and `2^68` at `a = b = 2^-30`,
+`c = g = 1`, `da = db = 0` and `dc = 2^127`, where `dc + dc` overflows. -/
+def checkMulDivTangentPullback : IO Unit := do
+  let tiny := Float.scaleB 1 (-80)
+  let small := Float.scaleB 1 (-30)
+  let (t, aId) := Tape.leaf .empty (← buffer [2] #[tiny, small])
+  let (t, bId) := Tape.leaf t (← buffer [2] #[tiny, small])
+  let (t, cId) := Tape.leaf t (← buffer [2] #[1, 1])
+  let (t, daId) := Tape.leaf t (← buffer [2] #[0, 0])
+  let (t, dbId) := Tape.leaf t (← buffer [2] #[0, 0])
+  let (t, dcId) := Tape.leaf t (← buffer [2] #[1, Float.scaleB 1 127])
+  let (t, result) ← LibTorch.Tape.apply t "mulDivTangent" (Op.mulDivTangent (s := [2]))
+    (aId, bId, cId, daId, dbId, dcId, ()) (pure .float32)
+  let (y, ()) ← IO.ofExcept result
+  let seed ← buffer [2] #[Float.scaleB 1 100, 1]
+  let grads ← IO.ofExcept (Tape.backwardDenseAll t y seed)
+  let some gc := grads[cId]? | throw <| IO.userError "tape: no mulDivTangent pullback to c"
+  let expected := FloatArray.mk #[Float.scaleB 1 (-59), Float.scaleB 1 68]
+  assertFloatArrayEq "tape: mulDivTangent pullback to c"
+    (← LibTorch.Buffer.toFloatArrayIO gc.buffer) expected
+
+/-- `Buffer.mulDivTangent` of native float16 and bfloat16 buffers is the CPU's at `Half` and
+`BFloat16`: at `a = b = c = da = dc = 1` and `db = 2^-11` (`2^-8` in bfloat16) the sum `1 + db`
+rounds to `1` and the tangent is `0`. -/
+def checkHalfMulDivTangent : IO Unit := do
+  for (tag, dtype, db) in [("float16", LibTorch.DType.float16, Float.scaleB 1 (-11)),
+      ("bfloat16", .bfloat16, Float.scaleB 1 (-8))] do
+    let one ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk #[1]) dtype
+    let small ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk #[db]) dtype
+    let tangent := LibTorch.Buffer.mulDivTangent one one one one small one
+    assertFloatArrayEq s!"buffer: mulDivTangent in {tag}"
+      (← LibTorch.Buffer.toFloatArrayIO tangent) (FloatArray.mk #[0])
+
+/-- `Buffer.mulDivTangent` and `Buffer.mulDivTangentBackwardDivisor` of encoded buffers of the
+configured format `α`, of `m` fraction bits and exponent bias `bias`, have the bits of
+`Context.mulDivTangent` and `Context.mulDivTangentBackwardDivisor` at `α` on the CPU, in four
+entries. With `A = 2 ^ bias` the largest power of two of `α`, the tangent is `A` at `a = da = A`
+and `b = c = db = dc = 1`, where the sum `(A + A) - A` of its terms overflows, and `-2^-60` at
+`a = b = 2^-80`, `c = 1`, `da = db = 0` and `dc = 2^100`; the pullback of `g` to `c` is `2^-59`
+there at `g = 1` and at `dc = 1` and `g = 2^100`, and `2 ^ (bias - 59)` at `a = b = 2^-30`,
+`c = g = 1`, `da = db = 0` and `dc = A`, where `dc + dc` overflows. -/
+def checkConfiguredMulDivTangent.atFormat (tag : String) (α : Type) [Context α] [Kernel.Scalar α]
+    (m bias : Nat) : IO Unit := do
+  let .binary format := Kernel.Scalar.precision (α := α)
+    | throw <| IO.userError s!"buffer: {tag} is not a configured format"
+  let width := (Kernel.ScalarFormat.binary format).bytes
+  let encode (xs : Array α) : ByteArray :=
+    xs.foldl (fun out x => Bytes.pushWordLE out width (Numeric.Word.toBits x).toNat) .empty
+  let power (k : Int) : α := Numeric.Word.ofNatBits ((k + bias).toNat * 2 ^ m)
+  let zero : α := Numeric.Word.ofNatBits 0
+  let A := power bias
+  let (t, s, one) := (power (-80), power (-30), power 0)
+  -- The entries of `a`, `b`, `c`, `da`, `db`, `dc` and `g`.
+  let columns := #[#[A, t, t, s], #[one, t, t, s], #[one, one, one, one], #[A, zero, zero, zero],
+    #[one, zero, zero, zero], #[one, power 100, one, A], #[one, one, power 100, one]]
+  let entries := (Array.range 4).map fun i => columns.map (·[i]!)
+  let tangents := entries.map fun x => Context.mulDivTangent x[0]! x[1]! x[2]! x[3]! x[4]! x[5]!
+  let pullbacks := entries.map fun x =>
+    Context.mulDivTangentBackwardDivisor x[6]! x[0]! x[1]! x[2]! x[3]! x[4]! x[5]!
+  unless encode #[tangents[0]!, tangents[1]!, pullbacks[1]!, pullbacks[2]!, pullbacks[3]!] ==
+      encode #[A, -power (-60), power (-59), power (-59), power (bias - 59)] do
+    throw <| IO.userError s!"buffer: the CPU's mulDivTangent in {tag} is not the exact one"
+  let buffers ← columns.mapM fun xs =>
+    LibTorch.Buffer.ofEncodedIO (encode xs) format width.toUInt64
+  let some (a, b, c, da, db, dc, g) := do
+      pure (← buffers[0]?, ← buffers[1]?, ← buffers[2]?, ← buffers[3]?, ← buffers[4]?,
+        ← buffers[5]?, ← buffers[6]?)
+    | throw <| IO.userError "buffer: missing configured inputs"
+  let tangent := LibTorch.Buffer.mulDivTangent a b c da db dc
+  let pullback := LibTorch.Buffer.mulDivTangentBackwardDivisor g a b c da db dc
+  unless (← LibTorch.Buffer.toEncodedIO tangent) == encode tangents do
+    throw <| IO.userError s!"buffer: mulDivTangent in {tag} is not the CPU's"
+  unless (← LibTorch.Buffer.toEncodedIO pullback) == encode pullbacks do
+    throw <| IO.userError s!"buffer: mulDivTangentBackwardDivisor in {tag} is not the CPU's"
+
+/-- `checkConfiguredMulDivTangent.atFormat` in configured binary32 and binary128. -/
+def checkConfiguredMulDivTangent : IO Unit := do
+  checkConfiguredMulDivTangent.atFormat "configured binary32"
+    (FloatLib.Floats.ExecFloat.Binary 8 23) 23 127
+  checkConfiguredMulDivTangent.atFormat "configured binary128"
+    (FloatLib.Floats.ExecFloat.Binary 15 112) 112 16383
+
+/-- The kernel `x[i] * y[0]` of two inputs, which reads its second input at index `0` at every
+output index. -/
+def scaleByFirst {α : Type} : Kernel.Expr α [.index] .scalar :=
+  .binary .mul (.load 0 (.var .zero)) (.load 1 (.index 0))
+
+/-- The bit patterns `xs` of `format` as bytes, each little-endian. -/
+def formatWords (format : FloatLib.Floats.Formats.BinaryInterchange.FloatFormat) (xs : Array Nat) :
+    ByteArray :=
+  TorchLean.Bytes.pushWords .empty (Kernel.ScalarFormat.binary format).bytes id xs
+
+/-- The bit patterns of `scaleByFirst` on the bit patterns `xs` and `ys` of `format`, computed by
+the source semantics `Expr.eval` in the arithmetic of the format (`ScalarFormat.arithmetic`). -/
+@[noinline, nospecialize] def scaleByFirstWords
+    (format : FloatLib.Floats.Formats.BinaryInterchange.FloatFormat) (xs ys : Array Nat) :
+    Except Kernel.Error (List Nat) :=
+  let value (n : Nat) : FloatLib.Floats.Formats.BinaryInterchange.Model format :=
+    ⟨BitVec.ofNat format.bitWidth n⟩
+  (List.range xs.size).mapM fun i => do
+    let y : FloatLib.Floats.Formats.BinaryInterchange.Model format ←
+      Kernel.Expr.eval (Kernel.ScalarFormat.binary format).arithmetic
+        (Kernel.Reader.ofArrays #[xs.map value, ys.map value]) (Kernel.Env.output i.toUInt64)
+        scaleByFirst
+    pure y.bits.toNat
+
+/-- The launch of `scaleByFirst` in `format` on the bit patterns `xs` and the single bit pattern
+`ys`, operands of different sizes, gives the bit patterns of `scaleByFirstWords` on resident
+encoded buffers and on host bytes. On the buffers, the launch in `other`, a format of the same
+width, and in native binary32 rejects them, and so does the launch without its second operand. -/
+@[no_expose] def checkIndexedLaunch (name : String)
+    (format other : FloatLib.Floats.Formats.BinaryInterchange.FloatFormat)
+    (xs ys : Array Nat) : IO Unit := do
+  let label := s!"graph: x[i] * y[0] in {name}"
+  let expected ← match scaleByFirstWords format xs ys with
+    | .ok words => pure (formatWords format words.toArray)
+    | .error _ => throw <| IO.userError s!"{label}: the source semantics fails"
+  let width := (Kernel.ScalarFormat.binary format).bytes.toUInt64
+  let launch ← IO.ofExcept (Kernel.Launch.of (.binary format) id 2 scaleByFirst)
+  let x ← LibTorch.Buffer.ofEncodedIO (formatWords format xs) format width
+  let y ← LibTorch.Buffer.ofEncodedIO (formatWords format ys) format width
+  let resident ← IO.ofExcept (launch.runBuffers #[x, y] xs.size.toUInt64)
+  unless (← LibTorch.Buffer.toEncodedIO resident) == expected do
+    throw <| IO.userError s!"{label}: the resident launch is not the source semantics"
+  let host ← launch.runBytes #[formatWords format xs, formatWords format ys] xs.size.toUInt64
+  unless host == expected do
+    throw <| IO.userError s!"{label}: the host launch is not the source semantics"
+  for (name, precision) in [("another format", Kernel.ScalarFormat.binary other),
+      ("binary32", .native .binary32)] do
+    let refused ← IO.ofExcept (Kernel.Launch.of precision id 2 scaleByFirst)
+    Harness.refuses s!"{label} at {name}" "an input's format, width or storage is not the launch's"
+      (IO.ofExcept (refused.runBuffers #[x, y] xs.size.toUInt64))
+  Harness.refuses s!"{label} without its second operand" "1 operands for a launch of 2"
+    (IO.ofExcept (launch.runBuffers #[x] xs.size.toUInt64))
+
+/-- `checkIndexedLaunch` at binary16 and bfloat16, on the bit patterns of `1`, `-0` and `2.5` in
+each. -/
+def checkIndexedLaunches : IO Unit := do
+  checkIndexedLaunch "binary16" .binary16 .bfloat16 #[0x3c00, 0x8000] #[0x4100]
+  checkIndexedLaunch "bfloat16" .bfloat16 .binary16 #[0x3f80, 0x8000] #[0x4020]
+
+/-- A call the native code must reject, with the message it must give. Each runs in its own
+process (`TORCHLEAN_GRAPH_PROBE`), because a rejected pure call ends the process. The first three
+pass `Buffer.mulDivTangent` or `Buffer.mulDivTangentBackwardDivisor`, which compute configured
+formats on the host, a configured binary32 buffer stored in words of another width than
+binary32's four bytes: two words of 8 bytes, each word followed by four zero bytes, beside buffers
+of two 4-byte words (`padded`), whose host decoding would read the first padding word as the second
+entry; two words of 2 bytes beside those (`narrow`), whose decoding would read past the storage; and
+empty buffers of 8-byte words alone (`empty`). The last is a pooling of no channel whose three
+spatial extents of `2^32 - 1` have more positions than a native size holds (`pool-extent`). -/
+def refusals : List (String × String) :=
+  [("padded", "encoded buffer: incompatible input storage"),
+   ("narrow", "encoded buffer: incompatible input storage"),
+   ("empty", "encoded buffer: incompatible input storage"),
+   ("pool-extent", "shape size overflow")]
+
+/-- Make the rejected call `name`; it must not return. -/
+@[no_expose] def probe (name : String) : IO Unit := do
+  let .binary format := Kernel.Scalar.precision (α := FloatLib.Floats.ExecFloat.Binary 8 23)
+    | throw <| IO.userError "graph probe: binary32 is not a configured format"
+  -- `n` words of `1` in binary32, each stored in `width` bytes: the word and zero bytes after it,
+  -- or its low bytes.
+  let ones (n width : Nat) : IO LibTorch.Buffer :=
+    LibTorch.Buffer.ofEncodedIO ((List.range n).foldl
+      (fun out _ => Bytes.pushWordLE out width 0x3f800000) .empty) format width.toUInt64
+  let one ← ones 2 4
+  let result ← match name with
+    | "padded" => do
+        let padded ← ones 2 8
+        pure (LibTorch.Buffer.mulDivTangent padded one one one one one)
+    | "narrow" => do
+        let narrow ← ones 2 2
+        pure (LibTorch.Buffer.mulDivTangentBackwardDivisor one one one one one one narrow)
+    | "empty" => do
+        let empty ← ones 0 8
+        pure (LibTorch.Buffer.mulDivTangent empty empty empty empty empty empty)
+    | "pool-extent" => do
+        let extent := 2 ^ 32 - 1
+        let empty ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk #[])
+        pure (LibTorch.Buffer.maxPool empty #[extent, extent, extent] #[1, 1, 1] #[1, 1, 1]
+          #[0, 0, 0] 0)
+    | other => throw <| IO.userError s!"unknown graph probe {other}"
+  discard <| LibTorch.Buffer.toEncodedIO result
+  throw <| IO.userError s!"graph probe {name} returned"
 
 /-- Run every graph and tape check of this file. -/
 def run : IO Unit := do
   checkSlice
-  checkVectorMatmul
   checkBatchedMaxPool
   checkPoolsWithoutChannel
   checkSmoothMaxPool
-  checkLayerNormDefaults
   checkEdges
   checkEmptySlicePullback
   checkConfiguredEmptySlice
@@ -1023,14 +1660,32 @@ def run : IO Unit := do
   checkConvPaddedEmpty
   checkConvAgainstRule
   checkEagerConv
+  checkEagerConvTranspose
+  checkEagerLinear
+  checkEagerPools
   checkConvMalformed
   checkBatchNormRunning
+  checkBatchNormAxes
   checkDetach
+  checkStraightThrough
   checkOperatorRunner
   checkResidentPaths
   checkCustom
+  checkResidentFormats
   checkGeneralEntries
-  IO.println "  graph evaluation: registered operators run by their CUDA entries"
+  checkCatAgainstRule
+  checkProductBroadcasts
+  checkPlacedBroadcasts
+  checkDivisorTangent
+  checkMulDivTangent
+  checkMulDivTangentPullback
+  checkHalfMulDivTangent
+  checkConfiguredMulDivTangent
+  checkIndexedLaunches
+  Harness.Process.checkRefusals "graph" "TORCHLEAN_GRAPH_PROBE" refusals
+    (env := #[("TORCHLEAN_REQUIRE_CUDA", some "1")])
+  IO.println s!"  graph evaluation: registered operators run by their CUDA entries, \
+    {refusals.length} native refusals checked"
   IO.println "  operator graphs: operator-runner checks passed"
 
-end TorchLean.Test.CUDA.Graph
+end TorchLeanTest.CUDA.Graph

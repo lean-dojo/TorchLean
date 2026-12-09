@@ -15,11 +15,12 @@ import all Lean.Data.Json.Printer
 /-!
 # Reading rendered JSON back
 
-We prove that `parse` reads `Value.render v` back as `v` (`parse_render`) for every value `v`
-with `Value.Canonical v`: the keys of each object are pairwise distinct and a decimal with
-significand `0` has the exponent of the text that `Decimal.render` writes for it. Every string and
-key goes through `Lean.Json.renderString`, and we prove from the bodies of `Lean.Json.escape`, its
-`needEscape` byte table and `Lean.Json.Parser.escapedChar` that `strCore` reads each one back.
+We prove that `parse` reads `Value.render v` back as `v` (`parse_render`) for every value `v` with
+`Value.Canonical v`: the keys of each object are pairwise distinct, each decimal has an exponent of
+at most `100000`, the largest that `parse` reads, and a decimal with significand `0` has the
+exponent of the text that `Decimal.render` writes for it. Every string and key goes through
+`Lean.Json.renderString`, and we prove from the bodies of `Lean.Json.escape`, its `needEscape` byte
+table and `Lean.Json.Parser.escapedChar` that `strCore` reads each one back.
 -/
 
 public section
@@ -30,18 +31,18 @@ open Std.Internal.Parsec Std.Internal.Parsec.String
 open FloatLib.Numerics.DecimalText (Decimal)
 open DecimalJson.Parser (nextIs)
 
-/-- The values covered by `parse_render`: the keys of each object are pairwise distinct and a
-decimal with significand `0` has exponent `-1` when negative and `0` otherwise (the texts `-0.0`
-and `0` that `Decimal.render` writes). -/
+/-- The values covered by `parse_render`: the keys of each object are pairwise distinct, each
+decimal has an exponent of at most `100000`, and a decimal with significand `0` has exponent `-1`
+when negative and `0` otherwise (the texts `-0.0` and `0` that `Decimal.render` writes). -/
 inductive Value.Canonical : Value → Prop
   /-- `null` is canonical. -/
   | null : Value.Canonical .null
   /-- Every Boolean is canonical. -/
   | bool (b : Bool) : Value.Canonical (.bool b)
-  /-- A decimal is canonical when a zero significand comes with exponent `-1` if negative and
-  `0` otherwise. -/
-  | num (d : Decimal) (h : d.significand = 0 → d.exponent = if d.negative then -1 else 0) :
-      Value.Canonical (.num d)
+  /-- A decimal is canonical when its exponent is at most `100000` and a zero significand comes
+  with exponent `-1` if negative and `0` otherwise. -/
+  | num (d : Decimal) (h : d.significand = 0 → d.exponent = if d.negative then -1 else 0)
+      (hle : d.exponent ≤ 100000) : Value.Canonical (.num d)
   /-- Every string is canonical. -/
   | str (s : String) : Value.Canonical (.str s)
   /-- An array of canonical values is canonical. -/
@@ -189,47 +190,6 @@ private theorem digit_sub {c : Char} (hc : c.isDigit = true) :
   have h0 : '0'.val ≤ c.val := UInt32.le_iff_toNat_le.2 (Char.isDigit_iff_toNat.1 hc).1
   rw [UInt32.toNat_sub_of_le _ _ h0]
   rfl
-
-private theorem natCore_end {acc : Nat} {s : String} {p : s.Pos} {t₁ t₂ : String}
-    (h : p.Splits t₁ t₂) (ht : ∀ c ∈ t₂.toList.head?, c.isDigit = false) :
-    natCore acc ⟨s, p⟩ = .success ⟨s, p⟩ acc := by
-  rw [natCore.eq_def]
-  by_cases hp : p = s.endPos
-  · rw [dite_eq_left hp]
-  · rw [dite_eq_right hp]
-    obtain ⟨t, ht'⟩ := h.exists_eq_singleton_append hp
-    have hc : (p.get hp).isDigit = false := ht _ (by simp [ht'])
-    simp only [digit_cond, hc, Bool.false_eq_true, ↓reduceIte]
-
-private theorem natCore_cons {acc : Nat} {s : String} {p : s.Pos} {t₁ t₂ : String} {c : Char}
-    (h : p.Splits t₁ (String.singleton c ++ t₂)) (hc : c.isDigit = true) :
-    natCore acc ⟨s, p⟩ =
-      natCore (10 * acc + (c.val - '0'.val).toNat) ⟨s, p.next h.ne_endPos_of_singleton⟩ := by
-  have hget : p.get h.ne_endPos_of_singleton = c := h.next.get_eq_of_singleton
-  rw [natCore.eq_def, dite_eq_right h.ne_endPos_of_singleton]
-  simp only [hget, digit_cond, hc, ↓reduceIte]
-
-private theorem natCore_eq (ds : List Char) (hds : ∀ c ∈ ds, c.isDigit = true) :
-    ∀ (acc : Nat) {s : String} {p : s.Pos} {t₁ t₂ : String},
-      p.Splits t₁ (String.ofList ds ++ t₂) → (∀ c ∈ t₂.toList.head?, c.isDigit = false) →
-      ∃ q : s.Pos, q.Splits (t₁ ++ String.ofList ds) t₂ ∧
-        natCore acc ⟨s, p⟩ = .success ⟨s, q⟩ (Nat.ofDigitChars 10 ds acc) := by
-  induction ds with
-  | nil =>
-    intro acc s p t₁ t₂ h ht
-    have h' : p.Splits t₁ t₂ := by simpa using h
-    refine ⟨p, by simpa using h', ?_⟩
-    rw [Nat.ofDigitChars_nil]
-    exact natCore_end h' ht
-  | cons d ds ih =>
-    intro acc s p t₁ t₂ h ht
-    have hd : d.isDigit = true := hds d (by simp)
-    have h' : p.Splits t₁ (String.singleton d ++ (String.ofList ds ++ t₂)) := by
-      rwa [String.ofList_cons, String.append_assoc] at h
-    obtain ⟨q, hq, hrun⟩ :=
-      ih (fun c hc => hds c (by simp [hc])) (10 * acc + (d.val - '0'.val).toNat) h'.next ht
-    refine ⟨q, by rw [String.ofList_cons, ← String.append_assoc]; exact hq, ?_⟩
-    rw [natCore_cons h' hd, hrun, Nat.ofDigitChars_cons, digit_sub hd]
 
 private theorem natCoreNumDigits_end {acc k : Nat} {s : String} {p : s.Pos} {t₁ t₂ : String}
     (h : p.Splits t₁ t₂) (ht : ∀ c ∈ t₂.toList.head?, c.isDigit = false) :
@@ -466,7 +426,7 @@ private theorem decimal_exp_zero {neg : Bool} {m : Nat} (hm : m ≠ 0) {s : Stri
   have hq1' : q1.Splits (t₁ ++ (if neg = true then "-" else ""))
       (String.ofList (Nat.toDigits 10 m) ++ t₂) := splits_of_toList hq1 rfl (by simp [hds])
   obtain ⟨q2, hq2, hnat⟩ :=
-    natCore_eq _ hdig 0 hq1' (ht.head (by decide) (by decide) (by decide))
+    natCoreNumDigits_eq _ hdig 0 0 hq1' (ht.head (by decide) (by decide) (by decide))
   rw [Nat.ofDigitChars_ten_toDigits] at hnat
   refine ⟨q2, splits_of_toList hq2 (by simp) rfl, ?_⟩
   simp only [decimal,
@@ -474,7 +434,7 @@ private theorem decimal_exp_zero {neg : Bool} {m : Nat} (hm : m ≠ 0) {s : Stri
     bind_of_success (peek!_eq hq1), beq_eq_false_iff_ne.2 hc,
     bind_of_success (lookahead_eq (fun c => (decide ('1' ≤ c) && decide (c ≤ '9')) = true)
       "1-9" hq1 (leading_digit hcd hc)),
-    bind_of_success hnat,
+    bind_of_success hnat, pure_bind_apply,
     bind_of_success (nextIs_false (· == '.') hq2 (ht.head (by decide) (by decide) (by decide))),
     bind_of_success (nextIs_false (fun c => c == 'e' || c == 'E') hq2
       (ht.head (by decide) (by decide) (by decide))),
@@ -482,7 +442,7 @@ private theorem decimal_exp_zero {neg : Bool} {m : Nat} (hm : m ≠ 0) {s : Stri
     Nat.pow_zero, Nat.mul_one, Nat.add_zero, Int.ofNat_zero, Int.sub_zero]
 
 private theorem decimal_exp {neg : Bool} {m : Nat} {e : Int} (hm : m ≠ 0) (he : e ≠ 0)
-    {s : String} {p : s.Pos} {t₁ t₂ : String}
+    (hle : e ≤ 100000) {s : String} {p : s.Pos} {t₁ t₂ : String}
     (h : p.Splits t₁ (Decimal.render ⟨neg, m, e⟩ ++ t₂)) (ht : Follows t₂) :
     ∃ q : s.Pos, q.Splits (t₁ ++ Decimal.render ⟨neg, m, e⟩) t₂ ∧
       decimal ⟨s, p⟩ = .success ⟨s, q⟩ ⟨neg, m, e⟩ := by
@@ -506,7 +466,8 @@ private theorem decimal_exp {neg : Bool} {m : Nat} {e : Int} (hm : m ≠ 0) (he 
         ((if decide (e < 0) = true then "-" else "") ++
           (String.ofList (Nat.toDigits 10 e.natAbs) ++ t₂)))) :=
     splits_of_toList hq1 rfl (by simp [hds])
-  obtain ⟨q2, hq2, hnat⟩ := natCore_eq _ hdig 0 hq1' (head_singleton_append (by decide))
+  obtain ⟨q2, hq2, hnat⟩ :=
+    natCoreNumDigits_eq _ hdig 0 0 hq1' (head_singleton_append (by decide))
   rw [Nat.ofDigitChars_ten_toDigits] at hnat
   have hq3 := hq2.next
   have hq3' := splits_of_toList hq3 rfl
@@ -519,7 +480,7 @@ private theorem decimal_exp {neg : Bool} {m : Nat} {e : Int} (hm : m ≠ 0) (he 
     (by simp [hds'] : (String.singleton c' ++ (String.ofList cs' ++ t₂)).toList =
       (String.ofList (Nat.toDigits 10 e.natAbs) ++ t₂).toList)
   obtain ⟨q5, hq5, hnat'⟩ :=
-    natCore_eq _ hdig' 0 hq4' (ht.head (by decide) (by decide) (by decide))
+    natCoreNumDigits_eq _ hdig' 0 0 hq4' (ht.head (by decide) (by decide) (by decide))
   rw [Nat.ofDigitChars_ten_toDigits] at hnat'
   refine ⟨q5, splits_of_toList hq5 (by simp) rfl, ?_⟩
   simp only [decimal,
@@ -527,7 +488,8 @@ private theorem decimal_exp {neg : Bool} {m : Nat} {e : Int} (hm : m ≠ 0) (he 
     bind_of_success (peek!_eq hq1), beq_eq_false_iff_ne.2 hc,
     bind_of_success (lookahead_eq (fun c => (decide ('1' ≤ c) && decide (c ≤ '9')) = true)
       "1-9" hq1 (leading_digit hcd hc)),
-    bind_of_success hnat, bind_of_success (nextIs_cons _ hq2), bind_of_success (skip_eq hq2),
+    bind_of_success hnat, pure_bind_apply, bind_of_success (nextIs_cons _ hq2),
+    bind_of_success (skip_eq hq2),
     bind_of_success (nextIs_sign (· == '-') (decide (e < 0)) (beq_of_isDigit hcd' (by decide))
       hq3'),
     bind_of_success (nextIs_sign (· == '+') (decide (e < 0)) (beq_of_isDigit hcd' (by decide))
@@ -537,13 +499,13 @@ private theorem decimal_exp {neg : Bool} {m : Nat} {e : Int} (hm : m ≠ 0) (he 
       "0-9" hq4 ((digit_cond c').trans hcd')),
     bind_of_success hnat',
     pure_apply, ↓reduceIte, Bool.false_eq_true, Char.reduceBEq, Bool.and_true, Bool.and_false,
-    Bool.or_false, exp_natAbs, Nat.pow_zero, Nat.mul_one, Nat.add_zero,
-    Int.ofNat_zero, Int.sub_zero]
+    Bool.or_false, exp_natAbs, Int.not_lt.mpr hle, pure_bind_apply, Nat.pow_zero, Nat.mul_one,
+    Nat.add_zero, Int.ofNat_zero, Int.sub_zero]
 
 private theorem decimal_render {d : Decimal}
     (hd : d.significand = 0 → d.exponent = if d.negative then -1 else 0)
-    {s : String} {p : s.Pos} {t₁ t₂ : String} (h : p.Splits t₁ (Decimal.render d ++ t₂))
-    (ht : Follows t₂) :
+    (hle : d.exponent ≤ 100000) {s : String} {p : s.Pos} {t₁ t₂ : String}
+    (h : p.Splits t₁ (Decimal.render d ++ t₂)) (ht : Follows t₂) :
     ∃ q : s.Pos, q.Splits (t₁ ++ Decimal.render d) t₂ ∧ decimal ⟨s, p⟩ = .success ⟨s, q⟩ d := by
   obtain ⟨neg, m, e⟩ := d
   by_cases hm : m = 0
@@ -556,7 +518,7 @@ private theorem decimal_render {d : Decimal}
   · by_cases he : e = 0
     · subst he
       exact decimal_exp_zero hm h ht
-    · exact decimal_exp hm he h ht
+    · exact decimal_exp hm he hle h ht
 
 end Number
 
@@ -1000,7 +962,7 @@ private theorem render_head {v : Value} (hv : v.Canonical) :
     cases b
     · exact ⟨'f', by rw [render_bool]; simp, by decide⟩
     · exact ⟨'t', by rw [render_bool]; simp, by decide⟩
-  | num d _ =>
+  | num d _ _ =>
     obtain ⟨c, hc, h⟩ := render_num_head d
     refine ⟨c, by rw [Value.render]; exact hc, ?_⟩
     rcases h with h | h
@@ -1246,10 +1208,10 @@ private theorem readsBack (n : Nat) : ReadsBack n := by
       simp only [bind_of_success (peek!_eq h1), Char.reduceBEq, Bool.false_eq_true, ↓reduceIte,
         bind_of_success (skipString_eq h),
         bind_of_success (ws_eq (splits_nextn h) (not_ws_follows ht)), pure_apply]
-  | num d hd =>
+  | num d hd hle =>
     rw [Value.render] at h ⊢
     obtain ⟨c, hc1, hc2⟩ := render_num_head d
-    obtain ⟨q, hq, hrun⟩ := decimal_render hd h ht
+    obtain ⟨q, hq, hrun⟩ := decimal_render hd hle h ht
     refine ⟨q, hq, ?_⟩
     have h1 := splits_head hc1 h
     have hb : (c == '[') = false ∧ (c == '{') = false ∧ (c == '"') = false ∧
@@ -1358,8 +1320,8 @@ private theorem readsBack (n : Nat) : ReadsBack n := by
 end Values
 
 /-- `parse v.render = .ok v` for every value `v` with `Value.Canonical v`: the keys of each object
-are pairwise distinct and each decimal with significand `0` has exponent `-1` when negative and
-`0` otherwise. -/
+are pairwise distinct, each decimal has an exponent of at most `100000`, and each decimal with
+significand `0` has exponent `-1` when negative and `0` otherwise. -/
 theorem parse_render {v : Value} (hv : v.Canonical) : parse v.render = .ok v := by
   have h0 : v.render.startPos.Splits "" (v.render ++ "") :=
     (String.splits_startPos v.render).of_eq rfl (by simp)

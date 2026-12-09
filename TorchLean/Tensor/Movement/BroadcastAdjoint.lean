@@ -16,19 +16,19 @@ public import Mathlib.Analysis.InnerProductSpace.Adjoint
 # The adjoint of broadcasting
 
 `Tensor.broadcast x t dims h` reads `x` at the coordinate `broadcastSource dims h d` of `s` for
-each coordinate `d` of `t`, so it is `Rep.pull` along `broadcastSource dims h`
-(`broadcast_eq_pull`). Over a commutative additive monoid, `Tensor.reduceBroadcast dims h` sums its
-argument over each fiber of that map (`reduceBroadcast_apply`), so it is
-`Rep.push` along it (`reduceBroadcast_eq_push`). Hence `reduceBroadcast` is the adjoint of
-`broadcast` for the finite dot product `Rep.dot` over a non-unital non-associative
-semiring (`dot_reduceBroadcast`), and for the Euclidean inner product over the
+each coordinate `d` of `t`, so it is `Tensor.pull` along `broadcastSource dims h`
+(`broadcast_eq_pull`). Over a commutative additive monoid, `Tensor.broadcastBackward dims h` sums
+its argument over each fiber of that map (`broadcastBackward_apply`), so it is
+`Tensor.push` along it (`broadcastBackward_eq_push`). Hence `broadcastBackward` is the adjoint of
+`broadcast` for the finite dot product `Tensor.dotProduct` over a non-unital non-associative
+semiring (`dot_broadcastBackward`), and for the Euclidean inner product over the
 reals (`inner_broadcast`). These hold at every placement and shape, including scalar
 shapes, zero extents and empty fibers.
 
 Over the reals, the sum over every axis but `dim` is the adjoint of broadcasting along `dim`
-(`inner_broadcast_axis`), so it is `reduceBroadcast` at that placement
-(`reduce_otherAxes_eq_reduceBroadcast`). `broadcastCLM` is broadcasting as a
-continuous linear map on real tensors, with `reduceBroadcast` as its adjoint.
+(`inner_broadcast_axis`), so it is `broadcastBackward` at that placement
+(`reduce_otherAxes_eq_broadcastBackward`). `broadcastCLM` is broadcasting as a
+continuous linear map on real tensors, with `broadcastBackward` as its adjoint.
 -/
 
 @[expose] public section
@@ -38,28 +38,11 @@ open TorchLean.Shape (rank_cons)
 
 namespace TorchLean.Tensor
 
-/-- The coordinate of `s` that `broadcast _ t dims h` reads at the coordinate `d` of `t`. -/
-def broadcastSource {s t : Shape} (dims : Fin s.rank → Fin t.rank)
-    (h : Shape.BroadcastDims s t dims) (d : t.Coord) : s.Coord :=
-  Shape.Coord.ofFun fun i =>
-    if hi : s.extent i = 1 then ⟨0, by omega⟩
-    else Fin.cast ((h.extent_eq i).resolve_left hi).symm (Shape.Coord.get d (dims i))
-
-/-- Broadcasting is the pullback `Rep.pull` along `broadcastSource dims h`. -/
+/-- Broadcasting is the pullback `Tensor.pull` along `broadcastSource dims h`. -/
 theorem broadcast_eq_pull {α : Type} [Storage α] {s : Shape} (x : Tensor α s) (t : Shape)
     (dims : Fin s.rank → Fin t.rank) (h : Shape.BroadcastDims s t dims) :
-    broadcast x t dims h = Rep.pull (broadcastSource dims h) x :=
+    broadcast x t dims h = Tensor.pull (broadcastSource dims h) x :=
   rfl
-
-/-- The indices of the coordinate that broadcasting reads. -/
-theorem index_broadcastSource {s t : Shape} (dims : Fin s.rank → Fin t.rank)
-    (h : Shape.BroadcastDims s t dims) (d : t.Coord) {k : Nat} (hk : k < s.rank) :
-    Shape.Coord.index (broadcastSource dims h d) k =
-      if s.extent ⟨k, hk⟩ = 1 then 0 else Shape.Coord.index d (dims ⟨k, hk⟩).val := by
-  rw [broadcastSource, Shape.Coord.index_ofFun, dite_eq_left hk]
-  split_ifs with hi
-  · rfl
-  · rw [Fin.val_cast, Shape.Coord.val_get]
 
 private theorem index_cons_of_ne_zero {n : Nat} {t : Shape} (i : Fin n) (d : t.Coord) {v : Nat}
     (hv : v ≠ 0) : Shape.Coord.index (s := .dim n t) (i, d) v = Shape.Coord.index d (v - 1) := by
@@ -124,9 +107,9 @@ private theorem reduce_sum_zero_apply_eq_sum {α : Type} [Storage α] [AddCommMo
       ∑ i : Fin n, g (i, d) := by
   have e : castShape (target := t) (reduce .sum g [⟨0, Nat.succ_pos _⟩] false)
         (Shape.reduce_singleton _ _) =
-      Rep.ofFn fun c : t.Coord => sum (Tensor.ofFn fun i : Fin n => g (i, c)) :=
+      Tensor.ofCoordFn fun c : t.Coord => sum (Tensor.ofFn fun i : Fin n => g (i, c)) :=
     castShape_reduce_sum_zero g _ _
-  rw [e, Rep.get_ofFn, sum_eq_coord_sum]
+  rw [e, Tensor.get_ofCoordFn, sum_eq_coord_sum]
   show ∑ c : Fin n × PUnit, _ = _
   rw [Fintype.sum_prod_type]
   simp only [ofFn_apply, Finset.univ_unique, Finset.sum_singleton]
@@ -147,23 +130,23 @@ private theorem sum_ite_cons {α : Type} [Storage α] [AddCommMonoid α] {β : T
   rw [reduce_sum_zero_apply_eq_sum]
   split_ifs <;> simp
 
-private theorem reduceBroadcast_apply_eq_sum_ite {α : Type} [Storage α] [AddCommMonoid α]
+private theorem broadcastBackward_apply_eq_sum_ite {α : Type} [Storage α] [AddCommMonoid α]
     {s t : Shape} (dims : Fin s.rank → Fin t.rank) (h : Shape.BroadcastDims s t dims)
     (g : Tensor α t) (c : s.Coord) :
-    reduceBroadcast dims h g c =
+    broadcastBackward dims h g c =
       ∑ d : t.Coord, if broadcastSource dims h d = c then g d else 0 := by
-  induction dims, h, g using reduceBroadcast.induct with
+  induction dims, h, g using broadcastBackward.induct with
   | case1 g dims h =>
-      rw [reduceBroadcast]
+      rw [broadcastBackward]
       show g c = ∑ d : PUnit, _
       simp only [Finset.univ_unique, Finset.sum_singleton, ite_true]
   | case2 _ _ _ dims => exact (dims ⟨0, Nat.succ_pos _⟩).elim0
   | case3 n t g dims h ih =>
-      rw [reduceBroadcast, ih, ← sum_ite_cons g _ c]
+      rw [broadcastBackward, ih, ← sum_ite_cons g _ c]
   | case4 s n t g dims h placed ih =>
       obtain ⟨j, c⟩ := c
-      rw [reduceBroadcast, dite_eq_left placed, dite_eq_left rfl]
-      simp only [Tensor.dim_apply]
+      rw [broadcastBackward, dite_eq_left placed, dite_eq_left rfl]
+      simp only [Tensor.stackLeading_apply]
       rw [ih j c, Fin.cast_eq_self]
       symm
       show (∑ d : Fin n × t.Coord, _) = _
@@ -192,8 +175,8 @@ private theorem reduceBroadcast_apply_eq_sum_ite {α : Type} [Storage α] [AddCo
         · exact e
         · rw [show dims ⟨0, Nat.succ_pos _⟩ = ⟨0, Nat.succ_pos _⟩ from Fin.ext placed] at e
           exact (hExtent e).elim
-      rw [reduceBroadcast, dite_eq_left placed, dite_eq_right hExtent]
-      simp only [Tensor.dim_apply]
+      rw [broadcastBackward, dite_eq_left placed, dite_eq_right hExtent]
+      simp only [Tensor.stackLeading_apply]
       rw [ih c, ← sum_ite_cons g _ c]
       apply Finset.sum_congr rfl
       intro ⟨i, d⟩ _
@@ -203,45 +186,46 @@ private theorem reduceBroadcast_apply_eq_sum_ite {α : Type} [Storage α] [AddCo
         omega
       simp only [broadcastSource_cons_eq_iff placed, hj, true_and]
   | case6 m s n t g dims h unplaced ih =>
-      rw [reduceBroadcast, dite_eq_right unplaced, ih, ← sum_ite_cons g _ c]
+      rw [broadcastBackward, dite_eq_right unplaced, ih, ← sum_ite_cons g _ c]
       apply Finset.sum_congr rfl
       intro d _
       rw [show d = (d.1, d.2) from rfl,
         broadcastSource_cons_of_avoids dims h (h.avoids_of_head unplaced)]
 
-/-- Over a commutative additive monoid, an entry of `reduceBroadcast dims h g` is the sum of `g`
+/-- Over a commutative additive monoid, an entry of `broadcastBackward dims h g` is the sum of `g`
 over the coordinates of `t` at which `broadcast _ t dims h` reads that entry. -/
-theorem reduceBroadcast_apply {α : Type} [Storage α] [AddCommMonoid α]
+theorem broadcastBackward_apply {α : Type} [Storage α] [AddCommMonoid α]
     {s t : Shape} (dims : Fin s.rank → Fin t.rank) (h : Shape.BroadcastDims s t dims)
     (g : Tensor α t) (c : s.Coord) :
-    reduceBroadcast dims h g c = ∑ d : {d : t.Coord // broadcastSource dims h d = c}, g d.1 := by
-  rw [reduceBroadcast_apply_eq_sum_ite, ← Finset.sum_filter,
+    broadcastBackward dims h g c = ∑ d : {d : t.Coord // broadcastSource dims h d = c}, g d.1 := by
+  rw [broadcastBackward_apply_eq_sum_ite, ← Finset.sum_filter,
     Finset.sum_subtype (p := fun d => broadcastSource dims h d = c) _ (fun d => by simp)]
 
-/-- Over a commutative additive monoid, `reduceBroadcast dims h` is the fiber sum
-`Rep.push` along `broadcastSource dims h`. -/
-theorem reduceBroadcast_eq_push {α : Type} [Storage α] [AddCommMonoid α] {s t : Shape}
+/-- Over a commutative additive monoid, `broadcastBackward dims h` is the fiber sum
+`Tensor.push` along `broadcastSource dims h`. -/
+theorem broadcastBackward_eq_push {α : Type} [Storage α] [AddCommMonoid α] {s t : Shape}
     (dims : Fin s.rank → Fin t.rank) (h : Shape.BroadcastDims s t dims) (g : Tensor α t) :
-    reduceBroadcast dims h g = Rep.push (broadcastSource dims h) g := by
-  apply Rep.ext
+    broadcastBackward dims h g = Tensor.push (broadcastSource dims h) g := by
+  apply Tensor.ext
   intro c
-  rw [reduceBroadcast_apply, Rep.push_apply]
+  rw [broadcastBackward_apply, Tensor.push_apply]
 
-/-- Over a `NonUnitalNonAssocSemiring`, `reduceBroadcast dims h` is the adjoint of
-`broadcast _ t dims h` for the finite dot product `Rep.dot`. -/
-theorem dot_reduceBroadcast {α : Type} [Storage α]
+/-- Over a `NonUnitalNonAssocSemiring`, `broadcastBackward dims h` is the adjoint of
+`broadcast _ t dims h` for the finite dot product `Tensor.dotProduct`. -/
+theorem dot_broadcastBackward {α : Type} [Storage α]
     [NonUnitalNonAssocSemiring α] {s t : Shape} (dims : Fin s.rank → Fin t.rank)
     (h : Shape.BroadcastDims s t dims) (g : Tensor α t) (x : Tensor α s) :
-    Rep.dot (reduceBroadcast dims h g) x = Rep.dot g (broadcast x t dims h) := by
-  rw [reduceBroadcast_eq_push, broadcast_eq_pull, Rep.dot_push_eq_dot_pull]
+    Tensor.dotProduct (broadcastBackward dims h g) x =
+      Tensor.dotProduct g (broadcast x t dims h) := by
+  rw [broadcastBackward_eq_push, broadcast_eq_pull, Tensor.dotProduct_push_eq_dotProduct_pull]
 
-/-- Over the reals, `reduceBroadcast dims h` is the adjoint of `broadcast _ t dims h` for the
+/-- Over the reals, `broadcastBackward dims h` is the adjoint of `broadcast _ t dims h` for the
 Euclidean inner product. -/
 theorem inner_broadcast {s t : Shape} (dims : Fin s.rank → Fin t.rank)
     (h : Shape.BroadcastDims s t dims) (x : Tensor ℝ s) (g : Tensor ℝ t) :
-    ⟪broadcast x t dims h, g⟫ = ⟪x, reduceBroadcast dims h g⟫ := by
-  rw [real_inner_comm g, real_inner_comm (reduceBroadcast dims h g), inner_eq_sum, inner_eq_sum]
-  exact (dot_reduceBroadcast dims h g x).symm
+    ⟪broadcast x t dims h, g⟫ = ⟪x, broadcastBackward dims h g⟫ := by
+  rw [real_inner_comm g, real_inner_comm (broadcastBackward dims h g), inner_eq_sum, inner_eq_sum]
+  exact (dot_broadcastBackward dims h g x).symm
 
 
 /-- Over the reals, broadcasting along `dim` and summing over every other axis are adjoint for the
@@ -264,11 +248,11 @@ theorem inner_broadcast_axis {s : Shape} (dim : Fin s.rank)
 
 /-- Over the reals, the sum over every axis but `dim` is the pullback of broadcasting along
 `dim`. -/
-theorem reduce_otherAxes_eq_reduceBroadcast {s : Shape} (dim : Fin s.rank)
+theorem reduce_otherAxes_eq_broadcastBackward {s : Shape} (dim : Fin s.rank)
     (w : Tensor ℝ s) :
     castShape (Tensor.reduce .sum w (s.otherAxes [dim]) false)
         (Shape.eraseAxes_otherAxes_singleton s dim) =
-      reduceBroadcast (fun _ => dim) (s.broadcastDims_axis dim) w := by
+      broadcastBackward (fun _ => dim) (s.broadcastDims_axis dim) w := by
   apply ext_inner_left ℝ
   intro v
   rw [← inner_broadcast_axis, inner_broadcast]
@@ -278,10 +262,10 @@ noncomputable def broadcastCLM {s : Shape} (t : Shape) (dims : Fin s.rank → Fi
     (h : Shape.BroadcastDims s t dims) : Tensor ℝ s →L[ℝ] Tensor ℝ t :=
   LinearMap.toContinuousLinearMap
     { toFun := fun x => broadcast x t dims h
-      map_add' := fun x y => Rep.ext fun c => by
+      map_add' := fun x y => Tensor.ext fun c => by
         simp only [broadcast_apply, Tensor.add_apply]
-      map_smul' := fun a x => Rep.ext fun c => by
-        simp only [broadcast_apply, Rep.smul_apply, RingHom.id_apply] }
+      map_smul' := fun a x => Tensor.ext fun c => by
+        simp only [broadcast_apply, Tensor.smul_apply, RingHom.id_apply] }
 
 /-- `broadcastCLM t dims h` applied to `x` is `broadcast x t dims h`. -/
 @[simp] theorem broadcastCLM_apply {s : Shape} (t : Shape) (dims : Fin s.rank → Fin t.rank)
@@ -289,10 +273,10 @@ noncomputable def broadcastCLM {s : Shape} (t : Shape) (dims : Fin s.rank → Fi
     broadcastCLM t dims h x = broadcast x t dims h :=
   rfl
 
-/-- The adjoint of the broadcasting map is `reduceBroadcast`. -/
+/-- The adjoint of the broadcasting map is `broadcastBackward`. -/
 theorem broadcastCLM_adjoint_apply {s : Shape} (t : Shape) (dims : Fin s.rank → Fin t.rank)
     (h : Shape.BroadcastDims s t dims) (g : Tensor ℝ t) :
-    (broadcastCLM t dims h).adjoint g = reduceBroadcast dims h g := by
+    (broadcastCLM t dims h).adjoint g = broadcastBackward dims h g := by
   apply ext_inner_left ℝ
   intro x
   rw [ContinuousLinearMap.adjoint_inner_right, broadcastCLM_apply,

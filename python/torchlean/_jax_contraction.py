@@ -22,26 +22,34 @@ class ContractionImport:
     """The contraction primitives of ``torchlean.jaxpr``'s builder."""
 
     def dot(self, left: int, right: int, params: dict[str, Any], shape: list[int]) -> int:
-        """One contraction over the paired axes, keeping JAX's output order: batch axes, then
-        the free axes of the left and of the right operand. JAX leaves the accumulation type of
-        a contraction without ``preferred_element_type`` to the backend; binary16 and bfloat16
-        operands are contracted in binary32 and the result rounded once, as XLA's CPU backend
-        does (``widened``), not at each step in the operands' format, and float8 operands of a
-        float8 result in binary32 rounded once to the format, where XLA's CPU code rounds through
-        binary16 first. Operands of another type than the result are converted to it first
-        (``promoted``). Integer and Boolean operands are contracted as StableHLO defines
-        ``dot_general`` (its spec, "dot_general"): each result entry reduces the products of the
-        slices' entries with ``add`` from 0, and for Booleans ``add`` and ``multiply`` are logical
-        or and and (its "add" and "multiply"). StableHLO leaves integer overflow
-        implementation-defined (its "Errors" section), so wrapping modulo ``2 ^ width``, as in
-        ``wrapping``, is the importer's choice. The operands are moved to batch, left free, right
-        free and contracted axes, broadcast to that joint shape and multiplied there, and the
-        contracted axes summed by ``wrapping``'s tree or ``reduce_or``."""
+        """One contraction over the paired axes, keeping JAX's output order: batch axes, then the
+        free axes of the left and of the right operand. JAX leaves the accumulation type of a
+        contraction without ``preferred_element_type`` to the backend; binary16 and bfloat16
+        operands are contracted in binary32 and the result rounded once, as XLA's CPU backend does
+        (``widened``), not at each step in the operands' format, and float8 operands of a float8
+        result in binary32 rounded once to the format, where XLA's CPU code rounds through binary16
+        first. Operands of a type other than the result's are converted to it first (``promoted``).
+
+        Integer and Boolean operands are contracted as StableHLO defines ``dot_general`` (its spec,
+        "dot_general"): each result entry reduces the products of the slices' entries with ``add``
+        from 0, and for Booleans ``add`` and ``multiply`` are logical or and and (its "add" and
+        "multiply"). StableHLO leaves integer overflow implementation-defined (its "Errors"
+        section), so wrapping modulo ``2 ^ width``, as in ``wrapping``, is the importer's choice.
+        The operands are moved to batch, left free, right free and contracted axes, broadcast to
+        that joint shape and multiplied there, and the contracted axes summed by ``wrapping``'s tree
+        or ``reduce_or``.
+
+        An explicit precision is rejected, except ``HIGHEST`` on binary32 or binary64 operands of
+        the result's type: it requests their own format, in which the IR contracts (JAX's own linear
+        algebra, such as ``jnp.linalg.pinv`` and ``lstsq``, requests it)."""
         from .jaxpr import Unsupported, _is_integer
         precision = params.get("precision")
         defaults = (None, (jax.lax.Precision.DEFAULT, jax.lax.Precision.DEFAULT),
                     jax.lax.DotAlgorithmPreset.DEFAULT)
-        if precision not in defaults:
+        highest = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+        exact = precision == highest and self.current_dtype in ("float32", "float64") and all(
+            self.nodes[i]["dtype"] == self.current_dtype for i in (left, right))
+        if precision not in defaults and not exact:
             raise Unsupported("dot_general: an explicit precision or dot algorithm needs an "
                               "operand/accumulator arithmetic rule; the IR contraction does not "
                               f"implement {precision}")
@@ -114,30 +122,35 @@ class ContractionImport:
                    dtype: Any, sizes: Any) -> int:
         """``ragged_dot_general`` in its three modes, with the groups of ``group_bounds``. JAX
         documents only the shapes of the three modes, so the meaning of each is TorchLean's reading,
-        compared below with JAX's reference implementation (``_ragged_dot_general_impl``). With a
-        ragged free axis of the left operand, the form ``lax.ragged_dot`` binds, the result at
-        position ``i`` is the contraction with group ``j`` of the right operand: one contraction
+        compared below with JAX's reference implementation (``_ragged_dot_general_impl``).
+
+        With a ragged free axis of the left operand, the form ``lax.ragged_dot`` binds, the result
+        at position ``i`` is the contraction with group ``j`` of the right operand: one contraction
         with every group, and one selection per group. A position in no group is ``+0``, and one in
         several (a negative size makes groups overlap) takes the first. JAX's reference
         implementation, which XLA's CPU backend runs, instead contracts with every group, the left
         operand masked to zero outside it, so an infinity or a NaN in one group of the right operand
         makes that column NaN in every group, and overlapping groups add: the import differs from it
-        there, by TorchLean's choice of the selection, and refuses neither case. With a ragged
-        contracting axis, entry ``j`` of the new leading axis is the contraction with both operands
-        set to zero outside group ``j``, as in JAX's reference implementation, so a position adds to
-        each group that holds it. With a ragged batch axis the result is ``dot_general``'s and the
-        sizes are not read, as in JAX's reference implementation. Group sizes of shape ``p + [g]``
-        give each position of the prefix axes their own groups, as JAX's reference implementation
-        does: the batch axes, then the left operand's free axes before the ragged one (its
-        contracting axes before it, in the order of the contracting dimension numbers, for a ragged
-        contracting axis). Sizes of shape ``[g]`` are the same at every position. A group offset is
-        refused: JAX 0.11.1 cannot bind an array as that parameter, which must be hashable, and its
-        reference implementation raises ``NotImplementedError`` for one. A float8 result is that of
-        the operands converted exactly to binary32, contracted, selected and set to zero there, and
-        rounded once to the format, as ``widened`` rounds a float8 ``dot_general``. XLA's CPU code
-        rounds it twice, through binary16, in each mode, as it rounds a float8 ``dot_general``
-        (scripts/checks/ir_capture_jax_contraction.py,
-        test_float8_contractions_convert_their_operands)."""
+        there, by TorchLean's choice of the selection, and rejects neither case.
+
+        With a ragged contracting axis, entry ``j`` of the new leading axis is the contraction with
+        both operands set to zero outside group ``j``, as in JAX's reference implementation, so a
+        position adds to each group that holds it. With a ragged batch axis the result is
+        ``dot_general``'s and the sizes are not read, as in JAX's reference implementation.
+
+        Group sizes of shape ``p + [g]`` give each position of the prefix axes their own groups, as
+        JAX's reference implementation does: the batch axes, then the left operand's free axes
+        before the ragged one (its contracting axes before it, in the order of the contracting
+        dimension numbers, for a ragged contracting axis). Sizes of shape ``[g]`` are the same at
+        every position.
+
+        A group offset is not supported: JAX 0.11.1 cannot bind an array as that parameter, which
+        must be hashable, and its reference implementation raises ``NotImplementedError`` for one.
+
+        A float8 result is that of the operands converted exactly to binary32, contracted, selected
+        and set to zero there, and rounded once to the format, as ``widened`` rounds a float8
+        ``dot_general``. XLA's CPU code rounds it twice, through binary16, in each mode, as it
+        rounds a float8 ``dot_general``."""
         from .jaxpr import Unsupported, _is_integer
         numbers = params["ragged_dot_dimension_numbers"]
         (lc, rc), (lb, rb) = numbers.dot_dimension_numbers
@@ -236,26 +249,34 @@ class ContractionImport:
     def convolution(self, parents: list[int], params: dict[str, Any], shape: list[int]) -> int:
         """An IR convolution, batch and feature axes leading.
 
-        The IR node keeps a kernel known at capture (``fixed``) as its payload and takes any
-        other kernel as its second operand. Binary16 and bfloat16 operands are convolved in
-        binary32 and the result rounded once, as XLA's CPU backend does (``widened``), and float8
-        operands of a float8 result in binary32 rounded once to the format, where XLA's CPU code
-        rounds through binary16 first. Operands of another type than the result are converted to
-        it first, the input and a kernel operand by ``promoted`` and a payload's words exactly,
-        as XLA's CPU code converts them, a float8 kernel's too. A padding cell is a zero
-        multiplied by its kernel entry, as StableHLO pads the input before its dot products
-        (spec.md:2410-2411), so an infinite or NaN entry over padding gives NaN; XLA's CPU code
-        skips the padding at some shapes (``TorchLean/NN/IR/README.md``). Other layouts, input
-        dilation and batch groups need the general convolution."""
+        The IR node keeps a kernel known at capture (``fixed``) as its payload and takes any other
+        kernel as its second operand. Binary16 and bfloat16 operands are convolved in binary32 and
+        the result rounded once, as XLA's CPU backend does (``widened``), and float8 operands of a
+        float8 result in binary32 rounded once to the format, where XLA's CPU code rounds through
+        binary16 first. Operands of a type other than the result's are converted to it first, the
+        input and a kernel operand by ``promoted`` and a payload's values exactly, as
+        XLA's CPU code converts them, a float8 kernel's too. A padding cell is a zero multiplied by
+        its kernel entry, as StableHLO pads the input before its dot products (spec.md:2410-2411),
+        so an infinite or NaN entry over padding gives NaN; XLA's CPU code skips the padding at some
+        shapes (``docs/IR.md``). The operands of other layouts are permuted to these, and the result
+        back. Input dilation and batch groups need the general convolution."""
         from .jaxpr import Unsupported, _REDUCED_FLOATS, _binary, _holds
         source, kernel = parents
         numbers = params["dimension_numbers"]
         rank = len(self.shape(source)) - 2
         identity = tuple(range(rank + 2))
-        if (tuple(numbers.lhs_spec), tuple(numbers.rhs_spec), tuple(numbers.out_spec)) != \
-                (identity, identity, identity):
-            raise Unsupported("conv_general_dilated: only the NC..., OI... and NC... layouts "
-                              "are imported")
+        lhs, rhs, out = ([int(d) for d in spec] for spec in numbers)
+        if (tuple(lhs), tuple(rhs), tuple(out)) != (identity, identity, identity):
+            value = self.fixed(kernel)
+            if value is None:
+                kernel = self.permute(kernel, rhs)
+            else:
+                value = np.transpose(value, rhs)
+                kernel = self.constant(value, jax.core.ShapedArray(value.shape, value.dtype))
+            leading = {**params, "dimension_numbers": type(numbers)(identity, identity, identity)}
+            result = self.convolution([self.permute(source, lhs), kernel], leading,
+                                      [shape[d] for d in out])
+            return self.permute(result, [int(d) for d in np.argsort(out)])
         if (any(int(d) != 1 for d in params["lhs_dilation"])
                 or int(params["batch_group_count"]) != 1):
             raise Unsupported("conv_general_dilated: input dilation and batch groups need the "

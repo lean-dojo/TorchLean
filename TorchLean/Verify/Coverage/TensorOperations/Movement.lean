@@ -12,21 +12,20 @@ public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
 
 `#roundoff_coverage` runs `roundoff` on the value of each general data-movement operator, at a
 coordinate of the result. Shapes, axes and every other parameter are variables, so each theorem
-holds at every axis and rank. Each route is analyzed for the configured scalar of an
-arbitrary format, for native `Float32` and for the rounded reals `FP32`. The theorems are declared
-in the namespace `TorchLean.Coverage.TensorOperations`, which every module under
-`TorchLean/Verify/Coverage/TensorOperations/` shares.
+holds at every axis and rank. Each route is analyzed for the configured scalar of an arbitrary
+format, for native `Float32` and for the rounded reals `Rounded .binary32`. Each theorem is named
+`TorchLean.Roundoff.<declaration>.<route>_<kind>` after the declaration it bounds.
 -/
 
 public section
 
-namespace TorchLean.Coverage.TensorOperations
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
 #roundoff_coverage
   movement :=
     Tensor.broadcast, Tensor.reshape, Tensor.permute, Tensor.slice, Tensor.pad, Tensor.cat,
-    Tensor.flip, Tensor.indices, Tensor.gather
+    Tensor.flip, Tensor.broadcastedIota, Tensor.gather
 
-end TorchLean.Coverage.TensorOperations
+end TorchLean

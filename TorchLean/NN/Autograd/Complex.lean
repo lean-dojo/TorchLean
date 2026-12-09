@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Pack
+public import TorchLean.Tensor.TensorPack
 public import TorchLean.Tensor.Constructors
 public import TorchLean.NN.Dual
 
@@ -20,39 +20,50 @@ and squared magnitude. No complex-linear reverse rule is assumed. The gradient i
 on the two coordinates. In the convention with a factor of one half in Wirtinger derivatives,
 this is twice the conjugate Wirtinger derivative.
 
-`autograd.complex.jvp` computes one directional derivative, and `autograd.complex.grad` evaluates
+`autograd.Complex.jvp` computes one directional derivative, and `autograd.Complex.grad` evaluates
 two directional passes per complex parameter entry. It is a reference algorithm, suited to small
-models and to checking specialized backward implementations. Objectives must be deterministic
-across those evaluations, and at nonsmooth points and on complex branch cuts the scalar branch
-conventions apply.
+models and to checking specialized backward implementations. Work with effects, such as reading
+data or validating a model, runs once before, and the objective closes over its results. At
+nonsmooth points and on complex branch cuts the scalar branch conventions apply.
+
+An objective is evaluated at two scalar types: at `α` for its value and at `Dual α` for each
+tangent. The tangent is a derivative of the value only when the objective at `Dual α` lifts the
+objective at `α`, computing the same function on the primals through scalar operations whose dual
+forms carry their derivatives. This is a hypothesis on the objective, which neither its purity nor
+these definitions provide: an objective that branches on a hook whose answer differs between the
+two types, such as `Algebraic.detach?`, or that tests a seeded value with `Algebraic.isZero`, can
+differentiate one function while `grad` returns another. `grad_value` states only that the value
+`grad` returns is the objective at the state.
 -/
 
 @[expose] public section
 
-namespace TorchLean.autograd.complex
+namespace TorchLean.autograd.Complex
 
 open TorchLean (Dual)
 
-/-- A deterministic, real-valued objective on shape-indexed complex model state. -/
+/-- A real-valued objective on shape-indexed complex model state, defined at every scalar type.
+`jvp` and `grad` read it at `Dual α` as the dual lifting of its value at `α` (module doc). -/
 abbrev Objective (shapes : List Shape) :=
   ∀ {α : Type}, [Storage α] → [Context α] → [InverseTrig α] →
-    TensorPack (Complex α) shapes → IO α
+    TensorPack (ComplexScalar α) shapes → α
 
 /--
 Evaluate a real objective and its directional derivative in one forward-mode pass.
 
-Both coordinates of `direction` are seeded independently, and the tangent is the real scalar
-pairing `sum (dL/dre * direction.re + dL/dim * direction.im)`. The result is the pair
-`(value, tangent)`, as from PyTorch's `torch.func.jvp`.
+Both coordinates of `direction` are seeded independently, and the result is the primal and the
+tangent of the objective at the seeded state, as from PyTorch's `torch.func.jvp`. Where the
+objective at `Dual α` lifts the one at `α` (module doc), they are the value at `state` and the real
+pairing `sum (dL/dre * direction.re + dL/dim * direction.im)`.
 -/
 def jvp {shapes : List Shape} (objective : Objective shapes)
     {α : Type} [Context α] [InverseTrig α]
-    (state direction : TensorPack (Complex α) shapes) : IO (α × α) := do
-  let seeded : TensorPack (Complex (Dual α)) shapes :=
+    (state direction : TensorPack (ComplexScalar α) shapes) : α × α :=
+  let seeded : TensorPack (ComplexScalar (Dual α)) shapes :=
     state.zipWith (fun parameter tangent =>
       Tensor.zipWith (fun z dz => ⟨⟨z.re, dz.re⟩, ⟨z.im, dz.im⟩⟩) parameter tangent) direction
-  let result ← objective seeded
-  pure (result.re, result.du)
+  let result := objective seeded
+  (result.primal, result.tangent)
 
 /--
 Differentiate a real objective with respect to every complex parameter coordinate.
@@ -64,25 +75,30 @@ value form evaluates the objective even when there are no parameters.
 -/
 def grad {shapes : List Shape} (objective : Objective shapes)
     {α : Type} [Storage α] [Context α] [InverseTrig α]
-    (state : TensorPack (Complex α) shapes) (value : Bool := false) :
-    IO (if value then TensorPack (Complex α) shapes × α else TensorPack (Complex α) shapes) := do
-  let mut gradient : TensorPack (Complex α) shapes := .zero
-  for tensorIndex in Array.finRange shapes.length do
-    let shape := shapes.get tensorIndex
-    let entries ← Tensor.generateFlatM shape fun index => do
-      let basis : Tensor α shape :=
-        (Tensor.oneHot (α := α) shape.size index).reshape shape (by simp)
-      let realDirection : TensorPack (Complex α) shapes :=
-        TensorPack.zero.set tensorIndex (basis.map Complex.ofReal)
-      let imagDirection : TensorPack (Complex α) shapes :=
-        TensorPack.zero.set tensorIndex (basis.map fun x => ⟨0, x⟩)
-      let (_, realDerivative) ← jvp objective state realDirection
-      let (_, imagDerivative) ← jvp objective state imagDirection
-      pure (⟨realDerivative, imagDerivative⟩ : Complex α)
-    gradient := gradient.set tensorIndex entries
-  if h : value then
-    pure (by simpa [h] using (gradient, ← objective state))
-  else
-    pure (by simpa [h] using gradient)
+    (state : TensorPack (ComplexScalar α) shapes) (value : Bool := false) :
+    if value then TensorPack (ComplexScalar α) shapes × α else
+      TensorPack (ComplexScalar α) shapes :=
+  let gradient := (Array.finRange shapes.length).foldl (init := TensorPack.fill 0)
+    fun (gradient : TensorPack (ComplexScalar α) shapes) tensorIndex =>
+      let shape := shapes.get tensorIndex
+      gradient.set tensorIndex <| Tensor.ofFlatFn (s := shape) fun index =>
+        let basis : Tensor α shape :=
+          (Tensor.oneHot (α := α) shape.size (.scalar index)).reshape shape (by simp)
+        let realDirection : TensorPack (ComplexScalar α) shapes :=
+          (TensorPack.fill 0).set tensorIndex (basis.map ComplexScalar.ofReal)
+        let imagDirection : TensorPack (ComplexScalar α) shapes :=
+          (TensorPack.fill 0).set tensorIndex (basis.map fun x => ⟨0, x⟩)
+        ⟨(jvp objective state realDirection).2, (jvp objective state imagDirection).2⟩
+  match value with
+  | true => (gradient, objective state)
+  | false => gradient
 
-end TorchLean.autograd.complex
+/-- The value form of `grad` returns the gradient and the objective at the same state. The
+gradient is the derivative of that value only under the lifting hypothesis of the module doc. -/
+theorem grad_value {shapes : List Shape} (objective : Objective shapes)
+    {α : Type} [Storage α] [Context α] [InverseTrig α]
+    (state : TensorPack (ComplexScalar α) shapes) :
+    grad objective state (value := true) = (grad objective state, objective state) :=
+  rfl
+
+end TorchLean.autograd.Complex

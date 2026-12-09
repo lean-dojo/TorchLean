@@ -31,7 +31,7 @@ read, the names after it (reversed) and every name seen so far, for duplicate de
 -/
 def parseTokens (policy : IdentifierPolicy) (whole : Span) :
     List Token → List (Located String) → Option Span →
-      List (Located String) → List String → Result PackPattern
+      List (Located String) → List String → ParseResult PackPattern
   | [], _, none, _, _ =>
       .error
         { code := .missingPackAxis
@@ -80,7 +80,7 @@ def parseTokens (policy : IdentifierPolicy) (whole : Span) :
 
 /-- Lex and parse a `pack` or `unpack` pattern. -/
 def parse (source : String)
-    (policy := IdentifierPolicy.python) : Result PackPattern := do
+    (policy := IdentifierPolicy.python) : ParseResult PackPattern := do
   let whole := sourceSpan source
   let tokens ← lex source policy .pack
   parseTokens policy whole tokens [] none [] []

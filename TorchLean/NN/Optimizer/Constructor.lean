@@ -17,16 +17,15 @@ public import TorchLean.Tensor.FromFloat
 
 The `optim` namespace holds optimizer configurations for the trainer and constructors for runtime
 optimizers. The configuration records come from `TorchLean.NN.Optimizer.Config`, which this module
-passes on to its importers. They cover SGD, momentum SGD, AdaGrad, RMSProp, Adam, AdamW and
-Adadelta, each with a self-contained update rule (PyTorch: `torch.optim.SGD`, `torch.optim.Adam` and
-the rest), and `Optimizer.validateFor` checks one against the runtime scalar.
+passes on to its importers. They cover SGD, momentum SGD, AdaGrad, RMSProp, Adam, AdamW, Adadelta,
+Muon and SOAP, each with a self-contained update rule (PyTorch: `torch.optim.SGD`,
+`torch.optim.Adam` and the rest), and `Config.validateFor` checks one against the runtime
+scalar.
 
-Two runtime-only constructors take a backend from the caller:
-
-- `optim.muon` takes an orthogonalization backend and defaults to the identity, which
-  serves proofs and runs without a matrix backend.
-- `optim.galore.sgd` wraps SGD in GaLore-style gradient projection. Its name says which update
-  rule owns the optimizer state.
+Two runtime optimizers take a backend from the caller. `optim.Optimizer.muon` takes an
+orthogonalization backend in place of Muon's Newton-Schulz (`(orthogonalizer := .custom backend)`),
+and `optim.Optimizer.galoreSGD` wraps SGD in GaLore-style gradient projection with the caller's
+projector; its name says which update rule owns the optimizer state.
 -/
 
 @[expose] public section
@@ -44,76 +43,35 @@ round to zero and averaging coefficients that round to one. `Float` keeps the bi
 A custom scalar can supply `FromFloat.roundForValidation`, and without it only the
 binary64 checks apply. `scalarName` labels the conversion errors.
 -/
-def Optimizer.validateFor {α : Type} [FromFloat α]
-    (optimizer : Optimizer) (scalarName : String := "the runtime scalar") : Except String Unit := do
+def Config.validateFor {α : Type} [FromFloat α]
+    (optimizer : Config) (scalarName : String := "the runtime scalar") : Except String Unit := do
   optimizer.validate
-  let converted := Optimizer.mapScalars
-    (FromFloat.roundForValidation (α := α)) optimizer
+  let converted :=
+    Config.create ((Config.toView optimizer).map (FromFloat.roundForValidation (α := α)))
   match converted.validate with
   | .ok () => pure ()
   | .error message => throw s!"{message} after conversion to {scalarName}"
 
-/--
-Muon-style momentum for module-level training: each step updates the momentum buffer, passes it
-through `orthogonalizer` and subtracts the result times `lr`, so the default identity backend gives
-momentum SGD. Full Muon needs a matrix-shaped orthogonalizer, such as a Newton-Schulz iteration,
-which is why this constructor builds a runtime optimizer and has no trainer configuration.
--/
-def muon {α : Type} [TorchLean.Storage α] [Context α]
-    (lr momentum : α)
-    (orthogonalizer : {s : Shape} → Muon.Orthogonalizer α s :=
-      fun {s} => Muon.identityOrthogonalizer (α := α) (s := s))
-    {paramShapes : List Shape} :
-    TorchLean.Optimizer α paramShapes :=
-  { State := Pack (Muon.State α) paramShapes
-    init := fun ps =>
-      TorchLean.Optimizer.initStateList (α := α) (State := Muon.State)
-        (initOne := fun {s} t =>
-          Muon.init
-            (α := α) (s := s) lr momentum
-            (orthogonalizer (s := s)) t) ps
-    step := fun st ps grads =>
-      TorchLean.Optimizer.stepStateList (α := α) (State := Muon.State)
-        (updateOne := fun {s} stOne params g =>
-          Muon.update (α := α) (s := s) stOne params g)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-  }
-
-namespace galore
+namespace Optimizer
 
 /--
-Projected SGD in the style of GaLore: each parameter steps to `p - lift (project g) * lr`, with
-one same-shape `projector` per parameter shape, fixed at construction and never refreshed. A
-rank-`r` projection `project g = U (Uᵀ g)` with `lift = id` fits that type, and the identity
-default gives plain SGD, which `GaLore.update_params_eq_sgd` proves for each tensor by `rfl`.
-Nothing else about this update is proved.
+Projected SGD in the style of GaLore (`optim.TensorOptimizer.galoreSGD`): each parameter steps to
+`p - lift (project g) * lr`, with the caller's projected shape and projector for each parameter
+shape, fixed at construction and never refreshed. A rank-`r` projection of an `[m, n]` parameter
+steps in `[r, n]`, with `project g = Uᵀ g` and `lift u = U u` for `U : [m, r]`, and the identity
+default gives plain SGD, which `optim.GaLore.update_parameters_eq_sgd` proves for each tensor by
+`rfl`. Nothing else about this update is proved.
 -/
-def sgd {α : Type} [TorchLean.Storage α] [Context α]
+def galoreSGD {α : Type} [TorchLean.Storage α] [Context α]
     (lr : α)
-    (projector : {s : Shape} → GaLore.Projector α s s :=
-      fun {s} => GaLore.identityProjector (α := α) (s := s))
+    (projector : (s : Shape) → (low : Shape) × optim.GaLore.Projector α s low :=
+      fun s => ⟨s, optim.GaLore.Projector.id⟩)
     {paramShapes : List Shape} :
-    TorchLean.Optimizer α paramShapes :=
-  { State := Pack (fun s => GaLore.SGDState α s s) paramShapes
-    init := fun ps =>
-      TorchLean.Optimizer.initStateList (α := α)
-        (State := fun α _ s => GaLore.SGDState α s s)
-        (initOne := fun {s} _t =>
-          { lr := lr, projector := projector (s := s) }) ps
-    step := fun st ps grads =>
-      TorchLean.Optimizer.stepStateList (α := α)
-        (State := fun α _ s => GaLore.SGDState α s s)
-        (updateOne := fun {s} stOne parameters gradients =>
-          GaLore.update
-            (α := α) (full := s) (low := s) stOne parameters gradients)
-        ps st grads
-    setLr := fun rate st =>
-      st.map fun stOne => { stOne with lr := rate }
-  }
+    TorchLean.optim.Optimizer α paramShapes :=
+  ofTensorOptimizer (optim.TensorOptimizer.galoreSGD lr projector)
+    fun rate state => { state with lr := rate }
 
-end galore
+end Optimizer
 
 end optim
 

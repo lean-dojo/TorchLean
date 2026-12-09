@@ -27,7 +27,7 @@ constructors do by default. We cache `PolicyGradient.logProb` of the sampled act
 the sampling policy's probability in the denominator of their eq. (6), and read the critic at
 `nextObservation` before any reset, so a truncated step can bootstrap from it.
 
-The unified session interface is `Session.Checked` in `TorchLean.NN.RL.Session`, and
+The unified session interface is `RL.CheckedSession` in `TorchLean.NN.RL.Session`, and
 the Gymnasium subprocess protocol under it is implemented in
 `TorchLean.NN.RL.Gymnasium.Client`.
 
@@ -50,7 +50,7 @@ open TorchLean.Tensor
 variable {α : Type} [Storage α] [Context α]
 
 /-!
-## Rollout collection (ergonomic core API)
+## Rollout collection
 -/
 
 /--
@@ -70,23 +70,23 @@ parameters. Each stored log-probability is `PolicyGradient.logProb` of the `pred
 output, the program that `PPO.Autograd.objective` records, and that docstring states when the
 ratio at the collection's parameters is exactly one.
 -/
-def collect {obsShape : Shape} {nActions horizon : Nat} [NeZero nActions]
-    (session : Session.Checked obsShape nActions)
+def collect {observationShape : Shape} {nActions horizon : Nat} [NeZero nActions]
+    (session : CheckedSession observationShape nActions)
     (castObservation : Float → α)
     (castReward : Float → α)
-    (predictLogits : Tensor α obsShape → Tensor α [nActions])
-    (predictValue : Tensor α obsShape → α)
+    (predictLogits : Tensor α observationShape → Tensor α [nActions])
+    (predictValue : Tensor α observationShape → α)
     (rngSeed rngCounter : Nat) :
-    IO (Rollout α obsShape nActions horizon × Nat) := do
+    IO (Rollout α observationShape nActions horizon × Nat) := do
 
   let mut state ← session.start
 
-  let mut steps : Array (Step α obsShape nActions) := #[]
+  let mut steps : Array (Step α observationShape nActions) := #[]
   let mut counter := rngCounter
 
   for _t in [0:horizon] do
     let obsF := session.observe state
-    let obs : Tensor α obsShape := Tensor.map castObservation obsF
+    let obs : Tensor α observationShape := Tensor.map castObservation obsF
 
     let logits : Tensor α [nActions] := predictLogits obs
     let (counter', a) :=
@@ -101,8 +101,7 @@ def collect {obsShape : Shape} {nActions horizon : Nat} [NeZero nActions]
     let (tr, nextState) ← session.step state a
     state := nextState
 
-    let done : Bool := tr.terminated || tr.truncated
-    let nextObs : Tensor α obsShape := Tensor.map castObservation tr.nextObservation
+    let nextObs : Tensor α observationShape := Tensor.map castObservation tr.nextObservation
     let nv : α := predictValue nextObs
 
     steps := steps.push
@@ -110,10 +109,9 @@ def collect {obsShape : Shape} {nActions horizon : Nat} [NeZero nActions]
         action := tr.action
         oldLogProb := lp
         reward := castReward tr.reward
-        done := done
         value := v
         nextValue := nv
-        terminated := tr.terminated }
+        toEpisodeBoundary := tr.toEpisodeBoundary }
 
   if h : steps.size = horizon then
     pure ({ steps := steps, steps_size_eq_horizon := h }, counter)

@@ -43,13 +43,14 @@ scripts/lake.sh exe torchlean ppo_gridworld --updates 1 --eval-every 1 \
 ## Main definitions
 
 - `html`: base grid renderer with start/goal/current position highlights.
-- `policyHtml`: policy overlay using direction arrows.
-- `pathHtml`: path renderer using first-visit indices.
-- `policyDiffHtml` / `pathDiffHtml`: before/after artifact comparison panels.
+- `policyHTML`: policy overlay using direction arrows.
+- `pathHTML`: path renderer using first-visit indices.
+- `policyDiffHTML` / `pathDiffHTML`: before/after artifact comparison panels.
 - `#gridworld_*_view`: command entry points for interactive use.
 -/
 
-namespace TorchLean.Examples.GridWorld
+namespace TorchLeanExamples.Models.RL.GridWorld
+open TorchLean
 
 public meta section
 
@@ -90,7 +91,7 @@ private def posString {width height : Nat} (p : GridWorld.State width height) : 
   s!"({p.1.val},{p.2.val})"
 
 /-- Lay cells out in a `width`-column CSS grid, which is what makes the rows line up. -/
-private def gridHtml {width : Nat}
+private def gridHTML {width : Nat}
     (cells : Array ProofWidgets.Html) : ProofWidgets.Html :=
   let cols : String := s!"repeat({width}, 34px)";
   jsx%{<div style={styleObj [
@@ -107,8 +108,8 @@ private def gridHtml {width : Nat}
 
 /-- Render the grid with the current position `pos` marked `A`, the start `S` and the goal `G`,
 under badges that give the grid size and the three positions. -/
-def html {width height : Nat}
-    (gw : GridWorld width height) (pos : GridWorld.State width height) : ProofWidgets.Html :=
+def html {α : Type} {width height : Nat}
+    (gw : GridWorld α width height) (pos : GridWorld.State width height) : ProofWidgets.Html :=
   let rows : List (Fin height) := List.finRange height
   let cols : List (Fin width) := List.finRange width
   let positions : List (GridWorld.State width height) :=
@@ -133,7 +134,7 @@ def html {width height : Nat}
       {pill s!"GridWorld {width}x{height}"} {pill s!"pos={posString pos}"}
       {pill s!"start={posString gw.start}"} {pill s!"goal={posString gw.goal}"}
     </div>
-    {gridHtml (width := width) cells}
+    {gridHTML (width := width) cells}
   </div>}
 
 /-- ASCII arrow for an action index, in the `up, down, left, right` order `GridWorld` uses. -/
@@ -141,8 +142,8 @@ private def arrowOfAction {nActions : Nat} (a : Fin nActions) : String :=
   if a.1 = 0 then "^" else if a.1 = 1 then "v" else if a.1 = 2 then "<" else ">"
 
 /-- Render a policy `π` as an arrow in every cell except the goal, which is marked `G`. -/
-def policyHtml {width height : Nat}
-    (gw : GridWorld width height) (π : GridWorld.State width height → GridWorld.Action) :
+def policyHTML {α : Type} {width height : Nat}
+    (gw : GridWorld α width height) (π : GridWorld.State width height → GridWorld.Action) :
     ProofWidgets.Html :=
   let rows : List (Fin height) := List.finRange height
   let cols : List (Fin width) := List.finRange width
@@ -164,7 +165,7 @@ def policyHtml {width height : Nat}
       {pill s!"GridWorld policy {width}x{height}"} {pill s!"start={posString gw.start}"}
       {pill s!"goal={posString gw.goal}"}
     </div>
-    {gridHtml (width := width) cells}
+    {gridHTML (width := width) cells}
   </div>}
 
 /-
@@ -210,9 +211,9 @@ private def twoUp (a b : ProofWidgets.Html) : ProofWidgets.Html :=
 /-- Render a before/after policy snapshot (loaded from disk) as two GridWorld policy panels.
 Warning badges flag a width or height that differs from the grid's, an action array whose length
 is not `width * height` and action ids outside `0..3`. -/
-def policyDiffHtml {width height : Nat}
-    (gw : GridWorld width height)
-    (diff : GridWorld.Diff Nat) :
+def policyDiffHTML {α : Type} {width height : Nat}
+    (gw : GridWorld α width height)
+    (diff : Artifacts.Diff Nat) :
     ProofWidgets.Html :=
   let expected : Nat := width * height
   let warns0 : Array String := #[]
@@ -260,14 +261,14 @@ def policyDiffHtml {width height : Nat}
       {pill "GridWorld policy snapshot"} {pill s!"expected={expected}"} {... warns.map warnBadge}
     </div>
     {twoUp
-      (jsx%{<div>{pill "before"}{policyHtml gw beforePol}</div>})
-      (jsx%{<div>{pill "after"}{policyHtml gw afterPol}</div>})}
+      (jsx%{<div>{pill "before"}{policyHTML gw beforePol}</div>})
+      (jsx%{<div>{pill "after"}{policyHTML gw afterPol}</div>})}
   </div>}
 
 /-- Render a rollout path on the grid. Each visited cell shows the index of its first visit, and an
 unvisited start or goal shows `S` or `G`. -/
-def pathHtml {width height : Nat}
-    (gw : GridWorld width height) (path : Array (GridWorld.State width height)) :
+def pathHTML {α : Type} {width height : Nat}
+    (gw : GridWorld α width height) (path : Array (GridWorld.State width height)) :
     ProofWidgets.Html :=
   let rows : List (Fin height) := List.finRange height
   let cols : List (Fin width) := List.finRange width
@@ -294,15 +295,15 @@ def pathHtml {width height : Nat}
       {pill s!"GridWorld path {width}x{height}"} {pill s!"len={path.size}"}
       {pill s!"start={posString gw.start}"} {pill s!"goal={posString gw.goal}"}
     </div>
-    {gridHtml (width := width) cells}
+    {gridHTML (width := width) cells}
   </div>}
 
 /-- Render a before/after episode path snapshot (loaded from disk) as two GridWorld path panels.
 Positions outside the grid are dropped before the visit indices are counted, and warning badges
 report the drop and any width or height that differs from the grid's. -/
-def pathDiffHtml {width height : Nat}
-    (gw : GridWorld width height)
-    (diff : GridWorld.Diff (Nat × Nat)) :
+def pathDiffHTML {α : Type} {width height : Nat}
+    (gw : GridWorld α width height)
+    (diff : Artifacts.Diff (Nat × Nat)) :
     ProofWidgets.Html :=
   let warns0 : Array String := #[]
   let warns1 :=
@@ -338,8 +339,8 @@ def pathDiffHtml {width height : Nat}
       {pill "GridWorld episode path"} {... warns.map warnBadge}
     </div>
     {twoUp
-      (jsx%{<div>{pill "before"}{pathHtml gw beforePath}</div>})
-      (jsx%{<div>{pill "after"}{pathHtml gw afterPath}</div>})}
+      (jsx%{<div>{pill "before"}{pathHTML gw beforePath}</div>})
+      (jsx%{<div>{pill "after"}{pathHTML gw afterPath}</div>})}
   </div>}
 
 /-!
@@ -362,7 +363,7 @@ Usage: `#gridworld_policy_view gw, policy`, where
 Saved row-major action arrays are decoded by `#gridworld_policy_file_view`.
 -/
 macro "#gridworld_policy_view " gw:term ", " pol:term : command =>
-  UI.canonicalCommand <$> `(#html (policyHtml $gw $pol))
+  UI.canonicalCommand <$> `(#html (policyHTML $gw $pol))
 
 /--
 Render a single episode path on the grid in the infoview, each visited cell showing the index of
@@ -371,20 +372,20 @@ its first visit.
 Usage: `#gridworld_path_view gw, path`, where `path` is an array of `(row, col)` positions.
 -/
 macro "#gridworld_path_view " gw:term ", " path:term : command =>
-  UI.canonicalCommand <$> `(#html (pathHtml $gw $path))
+  UI.canonicalCommand <$> `(#html (pathHTML $gw $path))
 
 /--
 Read a saved GridWorld greedy-policy snapshot (`before` vs `after`) from JSON and render it.
 
-The JSON schema is that of `GridWorld.Codec.policy`, and the PPO command
+The JSON schema is that of `Artifacts.Codec.policy`, and the PPO command
 shown in the module documentation writes such a file.
 -/
 macro "#gridworld_policy_file_view " gw:term ", " path:term : command =>
   UI.canonicalCommand <$> `(#html (do
     let p : System.FilePath := $path
     try
-      let diff ← GridWorld.Diff.readJson .policy p
-      pure (policyDiffHtml $gw diff)
+      let diff ← GridWorld.Artifacts.Diff.readJson .policy p
+      pure (policyDiffHTML $gw diff)
     catch e =>
       pure <|
         jsx%{<div style={json% {"padding": "10px"}}>
@@ -404,15 +405,15 @@ macro "#gridworld_policy_file_view " gw:term ", " path:term : command =>
 /--
 Read a saved GridWorld episode path snapshot (`before` vs `after`) from JSON and render it.
 
-The JSON schema matches `GridWorld.Codec.path`, and the PPO command in
+The JSON schema matches `Artifacts.Codec.path`, and the PPO command in
 the module documentation produces this file.
 -/
 macro "#gridworld_path_file_view " gw:term ", " path:term : command =>
   UI.canonicalCommand <$> `(#html (do
     let p : System.FilePath := $path
     try
-      let diff ← GridWorld.Diff.readJson .path p
-      pure (pathDiffHtml $gw diff)
+      let diff ← GridWorld.Artifacts.Diff.readJson .path p
+      pure (pathDiffHTML $gw diff)
     catch e =>
       pure <|
         jsx%{<div style={json% {"padding": "10px"}}>
@@ -432,4 +433,4 @@ macro "#gridworld_path_file_view " gw:term ", " path:term : command =>
 end
 
 end
-end TorchLean.Examples.GridWorld
+end TorchLeanExamples.Models.RL.GridWorld

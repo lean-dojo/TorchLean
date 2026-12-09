@@ -27,11 +27,12 @@ References:
 @[expose] public section
 
 namespace TorchLean
-namespace RL
+
+namespace Finset
 
 /-- If `f` and `g` differ by at most `c` everywhere on `s`, so do their suprema. -/
 theorem abs_sup'_sub_sup'_le
-    {ι : Type}
+    {ι : Type*}
     (s : Finset ι) (hs : s.Nonempty)
     (f g : ι → ℝ) (c : ℝ)
     (hfg : ∀ i ∈ s, |f i - g i| ≤ c) :
@@ -42,5 +43,6 @@ theorem abs_sup'_sub_sup'_le
   · refine (Finset.sup'_mono_fun fun i hi => ?_).trans_eq (Finset.sup'_add s f c hs).symm
     exact sub_le_iff_le_add'.mp (abs_sub_le_iff.mp (hfg i hi)).2
 
-end RL
+end Finset
+
 end TorchLean

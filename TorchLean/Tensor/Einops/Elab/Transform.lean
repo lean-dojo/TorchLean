@@ -19,8 +19,10 @@ public import TorchLean.Tensor.Einops.Elab.Transform.View
 
 The elaborators for `rearrange`, `expand`, `reduce` and `parse_shape` each take one of two
 paths. With concrete dimensions the executable checker runs and reports source-located
-diagnostics. Symbolic dimensions produce the same checked transformation type, with every shape
-equation proved in the caller's Lean context.
+diagnostics; an expected output type of literal dimensions joins its shape equations when the input
+alone leaves an axis unknown. Symbolic dimensions produce the same checked transformation type from
+the same equations (`NormalForm.shapeEquations`), with every one used proved in the caller's Lean
+context.
 
 Built-in reductions fold each fiber from left to right in row-major order. `sum`, `prod`,
 `min`, and `max` fold with the step and seed of the `ReduceOp` of `Tensor.reduce`, read from its
@@ -28,11 +30,11 @@ Built-in reductions fold each fiber from left to right in row-major order. `sum`
 scalar with a `Context`. A scalar without that instance (such as `Nat` for `min` and `max`, or a
 type above `Type`) uses its own `+`, `*`, `Min`, or `Max`. `mean` divides the `sum` fold by the
 fiber size: by the cast size at a division ring of characteristic zero, and with
-`TorchLean.Context.divNat`, as `Tensor.mean` does, at every other scalar with a `Context`. A scalar
-with neither is rejected. `Lowering.reduceFold_mean` rewrites the first form to `Reduction.mean`.
-`Lowering.reduceFold_ordered_correct` rewrites the second to an ordered reduction, which
-`TorchLean.Tensor.Einops.Lowering.Reduce.Mean` proves equal to `Reduction.mean` under
-`LawfulContext` and to `Tensor.mean` when every axis is reduced.
+`TorchLean.Algebraic.divNat`, as `Tensor.mean` does, at every other scalar with a `Context`. A
+scalar with neither is rejected. `Lowering.reduceFold_mean` rewrites the first form to
+`Reduction.mean`. `Lowering.reduceFold_eq_denoteOrderedReduce` rewrites the second to an ordered
+reduction, which `TorchLean.Tensor.Einops.Lowering.Reduce.Mean` proves equal to `Reduction.mean`
+under `LawfulContext` and to `Tensor.mean` when every axis is reduced.
 A fold without a seed, such as the library's `min` and `max`, starts from the first entry of each
 fiber, so it and `mean` require nonempty fibers. Custom reducers consume a `Multiset` and may
 return a different scalar type, so they expose no accumulation order.
@@ -47,7 +49,7 @@ open Lean
 open Lean.Elab
 open Lean.Elab.Term
 open Lean.Meta
-open AxisId Native
+open Native
 
 /--
 Parse a transformation pattern and report failures against the original
@@ -85,22 +87,17 @@ private def validateSymbolicSupplementary (operation source : String)
         pattern.span
 
 /--
-Seed symbolic axis lengths from the numeric axes of the pattern and the user's `with`
-assignments.
+Seed symbolic axis lengths, in pattern order, from the numeric axes of the pattern and the user's
+`with` assignments, all of which name pattern axes: the `AxisId.seedLength` the checker seeds with.
 -/
 private def seedSymbolicAssignments
     (normalized : NormalForm)
     (supplementary : List (String × Expr)) :
     List (AxisId × Expr) :=
-  let literalAssignments :=
-    (normalized.inputAxes ++ normalized.outputAxes).foldl
-      (init := []) fun assignments axis =>
-        match axis with
-        | .anonymous value _ =>
-            appendAxisExpression assignments axis (mkNatLit value)
-        | _ => assignments
-  supplementary.foldl (init := literalAssignments) fun assignments item =>
-    appendAxisExpression assignments (.named item.1) item.2
+  (normalized.inputAxes ++ normalized.outputAxes).foldl (init := []) fun assignments axis =>
+    match AxisId.seedLength mkNatLit supplementary axis with
+    | some length => appendAxisExpression assignments axis length
+    | none => assignments
 
 /--
 Recover the one unknown factor of a grouped physical dimension. When the dimension is written as a
@@ -127,32 +124,30 @@ private def inferredAxisExpression (dimension : Expr)
   mkAppM ``Nat.div #[dimension, knownProduct]
 
 /--
-Solve the finite system of shape equations induced by the pattern.
-
-Each constraint equates one physical dimension with the product of a logical
-axis group. Repeated passes matter: an expected output type can determine one
-axis, which can then make a grouped input equation uniquely solvable. The
-algorithm assigns an axis only when every other factor in one equation is
-known, so it never invents a decomposition for an underdetermined product.
+Solve the shape equations of the pattern (`NormalForm.shapeEquations`) over `Nat` expressions, in
+passes as `TransformPattern.check` solves them over `Nat`: an expected output type can determine one
+axis, which can then make a grouped input equation uniquely solvable. The algorithm assigns an axis
+only when every other factor in one equation is known, so it never invents a decomposition for an
+underdetermined product, and the certificates of the plan prove every equation it uses.
 -/
 private def resolveSymbolicConstraints
     (initial : List (AxisId × Expr))
-    (constraints : List (List AxisId × Expr)) :
+    (equations : List (ShapeEquation Expr)) :
     TermElabM (List (AxisId × Expr)) := do
   let mut assignments := initial
   let mut changed := true
   while changed do
     changed := false
-    for (group, dimension) in constraints do
+    for equation in equations do
       let unknownAxes :=
-        group.filter fun axis => (assignments.lookup axis).isNone
+        equation.group.filter fun axis => (assignments.lookup axis).isNone
       match unknownAxes with
       | [unknown] =>
-          let knownAxes := group.filter fun axis => axis != unknown
+          let knownAxes := equation.group.filter fun axis => axis != unknown
           let knownLengths ← axisExpressions assignments knownAxes
           let inferred? : Option Expr ←
             try
-              pure (some (← inferredAxisExpression dimension knownLengths))
+              pure (some (← inferredAxisExpression equation.dimension knownLengths))
             catch _ =>
               pure none
           if let some inferred := inferred? then
@@ -186,8 +181,8 @@ rebuild its structural validity certificate.
 -/
 private def reifySymbolicNormalization
     (normalization : CheckedNormalization) (inputShape : Expr) :
-    MetaM (Expr × Expr) := do
-  let normalized := normalization.value
+    MetaM Expr := do
+  let normalized := normalization.normalForm
   let normalizedExpr ←
     mkAppM ``NormalForm.mk #[
       Lean.toExpr normalized.kind,
@@ -200,10 +195,8 @@ private def reifySymbolicNormalization
   let normalizedValid ←
     buildCertificate ``NormalForm.Valid.mk
       #[normalizedExpr] #[] 13
-  let checkedNormalization ←
-    mkAppM ``CheckedNormalization.mk #[
-      normalizedExpr, normalizedValid]
-  return (checkedNormalization, normalizedValid)
+  mkAppM ``CheckedNormalization.mk #[
+    normalizedExpr, normalizedValid]
 
 /--
 Construct a checked transformation whose dimensions may contain arbitrary
@@ -226,26 +219,26 @@ private def symbolicCheckedTransformExpr (operation source : String)
     | .error diagnostic =>
         throwPatternDiagnostic operation "shape" source
           diagnostic.message diagnostic.span
-    | .ok normalization => pure normalization
-  let normalized := normalization.value
+    | .ok ⟨normalization, _⟩ => pure normalization
+  let normalized := normalization.normalForm
   validateSymbolicSupplementary operation source pattern normalized supplementary
   let inputShape ← shapeExpr dimensions
-  let mut constraints := normalized.inputGroups.zip dimensions
+  let mut outputDimensions : List Expr := []
   let mut expectedOutputShape? : Option Expr := none
   if let some expectedShape ← expectedTensorShape? expectedType? then
     if let some expectedDimensions ← staticListElements? expectedShape then
       if expectedDimensions.length = normalized.outputGroups.length then
-        constraints := constraints ++
-          normalized.outputGroups.zip expectedDimensions
+        outputDimensions := expectedDimensions
         expectedOutputShape? := some expectedShape
   let assignments ←
     resolveSymbolicConstraints
-      (seedSymbolicAssignments normalized supplementary) constraints
+      (seedSymbolicAssignments normalized supplementary)
+      (normalized.shapeEquations dimensions outputDimensions)
   let unresolved :=
     (normalized.inputAxes ++ normalized.outputAxes).eraseDups.filter fun axis =>
       (assignments.lookup axis).isNone
   unless unresolved.isEmpty do
-    let axes := String.intercalate ", " (unresolved.map description)
+    let axes := String.intercalate ", " (unresolved.map AxisLabel.description)
     throwPatternDiagnostic operation "shape" source
       s!"could not determine {axes}; supply an axis length or an expected \
         output tensor type that determines it"
@@ -256,13 +249,13 @@ private def symbolicCheckedTransformExpr (operation source : String)
       axisProductExpr assignments group
   let inferredOutputShape ← shapeExpr inferredOutputDimensions
   let outputShape := expectedOutputShape?.getD inferredOutputShape
-  let (checkedNormalization, normalizedValid) ←
+  let checkedNormalization ←
     reifySymbolicNormalization normalization inputShape
   let plan ←
     mkAppM ``TransformPlan.mk #[
       checkedNormalization, axisLength, outputShape]
   let literalAxes ←
-    mkAppM ``TransformPlan.literalAxesAgree #[plan]
+    mkAppM ``TransformPlan.isLiteralAxisAssignmentValid #[plan]
   let hLiteralAxes ←
     certifyGeneratedInvariant "that anonymous axes retain their literal lengths"
       (← mkEq literalAxes (mkConst ``Bool.true))
@@ -280,8 +273,10 @@ private def symbolicCheckedTransformExpr (operation source : String)
       (← mkEq outputShape planInferredOutputShape)
   let planValid ←
     buildCertificate ``TransformPlan.Valid.mk #[plan]
-      #[normalizedValid, hLiteralAxes, hInputShape, hOutputShape] 0
-  let checked ← mkAppM ``Transform.mk #[plan, planValid]
+      #[hLiteralAxes, hInputShape, hOutputShape] 0
+  let kindExpr := Lean.toExpr kind
+  let checked ← mkAppOptM ``Transform.mk
+    #[some kindExpr, some plan, some planValid, some (← mkEqRefl kindExpr)]
   return (checked, outputShape)
 
 /--
@@ -290,9 +285,9 @@ Rebuild a concrete checker result with kernel-checked validity proofs.
 The elaborator has already run the checker, so the rebuilt term records its normalization,
 axis lengths and output shape, then decides the normalization and plan invariants.
 -/
-private def reifyCheckedTransform (checked : Transform) :
+private def reifyCheckedTransform {kind : TransformKind} (checked : Transform kind) :
     TermElabM Expr := do
-  let normalized := checked.value.normalization.value
+  let normalized := checked.plan.normalization.normalForm
   let normalizedExpr := Lean.toExpr normalized
   let normalizedValid ←
     buildCertificate ``NormalForm.Valid.mk
@@ -304,12 +299,12 @@ private def reifyCheckedTransform (checked : Transform) :
   let mut partialAxisLengths ←
     mkAppM ``PartialAxisLengths.seed #[
       Lean.toExpr ([] : SupplementaryLengths)]
-  for axis in checked.value.allAxes.eraseDups do
+  for axis in checked.plan.allAxes.eraseDups do
     partialAxisLengths ←
       mkAppM ``PartialAxisLengths.set #[
         partialAxisLengths,
         Lean.toExpr axis,
-        Lean.toExpr (checked.value.axisLength axis)]
+        Lean.toExpr (checked.plan.axisLength axis)]
   let axisLength ←
     withLocalDeclD `axis (mkConst ``AxisId) fun axis => do
       let assignedLength ← mkAppM' partialAxisLengths #[axis]
@@ -320,11 +315,13 @@ private def reifyCheckedTransform (checked : Transform) :
     mkAppM ``TransformPlan.mk #[
       normalization,
       axisLength,
-      Lean.toExpr checked.value.output]
+      Lean.toExpr checked.plan.outputShape]
   let planValid ←
     buildCertificate ``TransformPlan.Valid.mk
-      #[plan] #[normalizedValid] 3
-  mkAppM ``Transform.mk #[plan, planValid]
+      #[plan] #[] 3
+  let kindExpr := Lean.toExpr kind
+  mkAppOptM ``Transform.mk
+    #[some kindExpr, some plan, some planValid, some (← mkEqRefl kindExpr)]
 
 /--
 Construct kernel-checked evidence that a reflected reduction plan has
@@ -350,7 +347,7 @@ private def parseShapeDummyDimension :
       | [item] =>
           match item.value with
           | .anonymous value _ => value
-          | .named _ | .unit | .ellipsis => 1
+          | _ => 1
       | _ => 1
 
 /--
@@ -379,7 +376,7 @@ private def parseShapeBindingsExpr
 
 /--
 Elaborate the input, supplementary lengths, parser, checker, and reflected
-certificate shared by rearrange, repeat, and reduce.
+certificate shared by rearrange, expand, and reduce.
 
 Returning ordinary values in a tuple keeps the metaprogramming path shared
 without adding another public plan representation.
@@ -390,7 +387,7 @@ private def elaborateTransform (operation : String)
     (lengthSyntax : Array (TSyntax `einopsAxisLength))
     (expectedType? : Option Expr) :
     TermElabM
-      (Expr × Expr × Option Transform × Expr × Expr) := do
+      (Expr × Expr × Option (Transform kind) × Expr × Expr) := do
   let (tensor, scalarType, _, dimensions) ← elaborateTensor tensorSyntax
   let supplementary ← supplementaryExpr lengthSyntax
   let source := sourceSyntax.getString
@@ -399,15 +396,26 @@ private def elaborateTransform (operation : String)
   let concreteSupplementary? ← concreteSupplementary? supplementary
   match concreteShape?, concreteSupplementary? with
   | some concreteShape, some concreteSupplementary =>
+      let concrete (checked : Transform kind) :
+          TermElabM (Expr × Expr × Option (Transform kind) × Expr × Expr) := do
+        let checkedExpr ← reifyCheckedTransform checked
+        let outputShape := Lean.toExpr checked.plan.outputShape
+        return (tensor, scalarType, some checked, checkedExpr, outputShape)
       match TransformPattern.check kind pattern concreteShape concreteSupplementary with
-      | .ok checked =>
-          let checkedExpr ← reifyCheckedTransform checked
-          let outputShape := Lean.toExpr checked.value.output
-          return (tensor, scalarType, some checked, checkedExpr, outputShape)
+      | .ok checked => concrete checked
       | .error diagnostic =>
           if diagnostic.code = .cannotInferAxis ||
               diagnostic.code = .missingAxisLength then
-            if (← expectedTensorShape? expectedType?).isSome then
+            if let some expectedShape ← expectedTensorShape? expectedType? then
+              -- An expected output of literal dimensions joins the checker's shape equations.
+              if let some expectedDimensions ← staticListElements? expectedShape then
+                if let some expectedOutput ← concreteNatExpressions? expectedDimensions then
+                  match TransformPattern.check kind pattern concreteShape concreteSupplementary
+                      expectedOutput with
+                  | .ok checked => return ← concrete checked
+                  | .error _ =>
+                      throwPatternDiagnostic operation "shape" source
+                        diagnostic.message diagnostic.span
               try
                 let (checked, outputShape) ←
                   symbolicCheckedTransformExpr operation source kind pattern
@@ -449,7 +457,7 @@ private def withTransformSource
       withLocalDeclD `inputCoordinate coordinateType fun inputCoordinate =>
         mkLambdaFVars #[inputCoordinate] inputCoordinate
     let (inputFlatMap, hInputMap) ←
-      directFlatProjection inputShape inputMap
+      flatProjectionOfCoordinateMap inputShape inputMap
     compile inputMap inputFlatMap hInputMap sourceTensor none false
   if let some
       (inputMap, inputFlatMap, hInputMap, sourceTensor, _, logicalTensor,
@@ -476,23 +484,23 @@ that same lowering applied to the preceding logical tensor, which keeps the
 implementation-oriented flat pullback out of tactics and reports.
 -/
 private def transformSemanticReference
-    (semantic checked hKind hAxes inputMap inputFlatMap hInputMap
+    (semantic checked hAxes inputMap inputFlatMap hInputMap
       sourceTensor : Expr)
     (logicalInput? : Option (Expr × Expr)) (isFused : Bool)
     (publicTransform directCorrect fusedCorrect : Name) :
     TermElabM (Expr × Expr) := do
   if !isFused then
     let reference ←
-      mkAppM publicTransform #[checked, hKind, sourceTensor]
+      mkAppM publicTransform #[checked, sourceTensor]
     let hSemanticReference ←
       mkAppM ``Eq.symm #[
-        ← mkAppM directCorrect #[checked, hKind, sourceTensor]]
+        ← mkAppM directCorrect #[checked, sourceTensor]]
     return (reference, hSemanticReference)
   let some (logicalTensor, hLogicalTensor) := logicalInput?
     | throwError
         "internal error: a fused transform has no logical input certificate"
   let reference ←
-    mkAppM publicTransform #[checked, hKind, logicalTensor]
+    mkAppM publicTransform #[checked, logicalTensor]
   let fused ←
     mkAppM ``Lowering.transformFused #[
       checked, hAxes, inputMap, inputFlatMap, hInputMap, sourceTensor]
@@ -502,9 +510,9 @@ private def transformSemanticReference
         (← mkEq semantic fused)
   let hFusedPublic ←
     mkAppM fusedCorrect #[
-      checked, hKind, inputMap, inputFlatMap, hInputMap, sourceTensor]
+      checked, inputMap, inputFlatMap, hInputMap, sourceTensor]
   let hFlatPull ←
-    mkAppM ``Rep.pullFlat_eq_pull #[
+    mkAppM ``Tensor.pullFlat_eq_pull #[
       inputFlatMap, inputMap, hInputMap, sourceTensor]
   let hLogicalPull ←
     mkAppM ``Eq.trans #[hLogicalTensor, hFlatPull]
@@ -512,7 +520,7 @@ private def transformSemanticReference
   let transform ←
     withLocalDeclD `logicalInput logicalTensorType fun logicalInput => do
       let body ←
-        mkAppM publicTransform #[checked, hKind, logicalInput]
+        mkAppM publicTransform #[checked, logicalInput]
       mkLambdaFVars #[logicalInput] body
   let hPublicInputs ←
     mkAppM ``congrArg #[transform, hLogicalPull]
@@ -527,7 +535,7 @@ private def transformSemanticReference
 Elaborate `parse_shape`, returning named symbolic dimensions only after the
 pattern's rank, literals, ellipsis, and wildcard obligations are proved.
 -/
-@[term_elab TorchLean.Tensor.parseShapeStx]
+@[term_elab TorchLean.Einops.parse_shapeStx]
 def elabParseShape : TermElab := fun stx expectedType? => withRef stx do
   let `(parse_shape $tensorSyntax:term $sourceSyntax:str) := stx
     | throwUnsupportedSyntax
@@ -540,7 +548,7 @@ def elabParseShape : TermElab := fun stx expectedType? => withRef stx do
           diagnostic.message diagnostic.span
     | .ok expression => pure expression
   let expanded :=
-    ParseShape.expandAxes parsedExpression dimensions.length
+    ParseShape.expandEllipsis parsedExpression dimensions.length
   let dummyShape :=
     if expanded.length == dimensions.length then expanded.map parseShapeDummyDimension
     else List.replicate dimensions.length 1
@@ -578,7 +586,7 @@ def elabParseShape : TermElab := fun stx expectedType? => withRef stx do
   ensureHasType expectedType? result
 
 /--
-Elaborate a rearrangement or repeat as the flat pullback certified by its checked plan of kind
+Elaborate a rearrangement or expand as the flat pullback certified by its checked plan of kind
 `kind`. `publicTransform` is the public lowering of that kind, and `directCorrect` and
 `fusedCorrect` relate it to the direct and fused flat pullbacks.
 -/
@@ -589,11 +597,10 @@ private def elabPullTransform (operation : String) (kind : TransformKind)
   let (tensor, _, concreteChecked?, checked, outputShape) ←
     elaborateTransform operation kind tensorSyntax sourceSyntax lengthSyntax
       expectedType?
-  let hKind ← mkAppM ``Eq.refl #[Lean.toExpr kind]
   let checkedType ← inferType checked
   let result ← withLetDecl `checkedTransform checkedType checked fun checkedVar => do
     let (inputShape, _) ← checkedTransformShapes checkedVar
-    let hAxes ← inputAxesSubsetProof kind checkedVar hKind
+    let hAxes ← inputAxesSubsetProof kind checkedVar
     let body ← withTransformSource inputShape tensor fun
         inputMap inputFlatMap hInputMap sourceTensor logicalInput?
         isFused => do
@@ -606,10 +613,10 @@ private def elabPullTransform (operation : String) (kind : TransformKind)
         else
           pure checkedFlatMap
       let semantic ←
-        mkAppM ``Rep.pullFlat #[semanticFlatMap, sourceTensor]
+        mkAppM ``Tensor.pullFlat #[semanticFlatMap, sourceTensor]
       let (reference, hSemanticReference) ←
         transformSemanticReference
-          semantic checkedVar hKind hAxes inputMap inputFlatMap hInputMap
+          semantic checkedVar hAxes inputMap inputFlatMap hInputMap
           sourceTensor logicalInput? isFused
           publicTransform directCorrect fusedCorrect
       match ← compileNativeTransform? checkedVar hAxes inputFlatMap
@@ -624,7 +631,7 @@ private def elabPullTransform (operation : String) (kind : TransformKind)
 Elaborate rearrangement syntax to the coordinate equivalence certified by its
 symbolic or concrete transformation plan.
 -/
-@[term_elab TorchLean.Tensor.rearrangeStx]
+@[term_elab TorchLean.Einops.rearrangeStx]
 def elabRearrange : TermElab := fun stx expectedType? => withRef stx do
   let `(rearrange $tensorSyntax:term $sourceSyntax:str
       $[with $lengthSyntax:einopsAxisLength,*]?) := stx
@@ -641,7 +648,7 @@ def elabRearrange : TermElab := fun stx expectedType? => withRef stx do
 Elaborate expand syntax to the generic pullback along its checked coordinate
 projection, including symbolic new-axis lengths.
 -/
-@[term_elab TorchLean.Tensor.expandStx]
+@[term_elab TorchLean.Einops.expandStx]
 def elabExpand : TermElab := fun stx expectedType? => withRef stx do
   let `(expand $tensorSyntax:term $sourceSyntax:str
       $[with $lengthSyntax:einopsAxisLength,*]?) := stx
@@ -658,7 +665,7 @@ def elabExpand : TermElab := fun stx expectedType? => withRef stx do
 Elaborate built-in or user-supplied reduction syntax to the generic finite
 fiber reduction, proving nonemptiness for reducers without an empty case.
 -/
-@[term_elab TorchLean.Tensor.reduceStx]
+@[term_elab TorchLean.Einops.reduceStx]
 def elabReduce : TermElab := fun stx expectedType? => withRef stx do
   let `(reduce $tensorSyntax:term $sourceSyntax:str
       by $reduction:einopsReduction
@@ -676,28 +683,26 @@ def elabReduce : TermElab := fun stx expectedType? => withRef stx do
     elaborateTransform "reduce" .reduce tensorSyntax sourceSyntax lengthSyntax
       expectedType?
   let scalarType ← whnf (← instantiateMVars scalarType)
-  let hKind ←
-    mkAppM ``Eq.refl #[mkConst ``TransformKind.reduce]
   let (inputShape, _) ← checkedTransformShapes checked
   let fusedInput? ← fusedTransformInput? inputShape tensor
+  let inputSize ← mkAppM ``Shape.size #[inputShape]
   let flatReader? ←
     match fusedInput? with
     | none => pure none
     | some (_, inputFlatMap, _, sourceTensor, hTensor, logicalTensor,
         hLogicalTensor) => do
-        let inputSize ← mkAppM ``Shape.size #[inputShape]
         let inputIndexType ← mkAppM ``Fin #[inputSize]
         let read ←
           withLocalDeclD `inputIndex inputIndexType fun inputIndex => do
             let sourceIndex := mkApp inputFlatMap inputIndex
             let value ←
-              mkAppM ``Rep.getFlat #[sourceTensor, sourceIndex]
+              mkAppM ``Tensor.getFlat #[sourceTensor, sourceIndex]
             mkLambdaFVars #[inputIndex] value
         let hRead ←
-          mkAppM ``Rep.getFlat_eq_of_eq_pullFlat #[
+          mkAppM ``Tensor.getFlat_eq_of_eq_pullFlat #[
             tensor, sourceTensor, inputFlatMap, hTensor]
         let hLogicalRead ←
-          mkAppM ``Rep.getFlat_eq_of_eq_pullFlat #[
+          mkAppM ``Tensor.getFlat_eq_of_eq_pullFlat #[
             logicalTensor, sourceTensor, inputFlatMap, hLogicalTensor]
         let hLogicalSemantic ←
           mkAppM ``Eq.trans #[
@@ -705,29 +710,29 @@ def elabReduce : TermElab := fun stx expectedType? => withRef stx do
         pure <| some
           (read, hRead, hLogicalRead, sourceTensor, inputFlatMap,
             logicalTensor, hLogicalSemantic)
+  -- A reduction of `tensor`, applied to its arguments before `read`, with its reader and the
+  -- reader's certificate: through the fused transform's source map, or by default through
+  -- `tensor`'s own storage.
+  let readerOf (reduction : Expr) : MetaM (Expr × Expr) :=
+    match flatReader? with
+    | some (read, hRead, _, _, _, _, _) => pure (read, hRead)
+    | none => storageReader reduction
+  let applyReader (reduction : Expr) : MetaM Expr := do
+    let (read, hRead) ← readerOf reduction
+    pure (mkApp2 reduction read hRead)
   let nativeReaderData ←
     match flatReader? with
-    | some (read, _, hLogicalRead, sourceTensor, inputFlatMap,
+    | some (_, _, hLogicalRead, sourceTensor, inputFlatMap,
         logicalTensor, hLogicalSemantic) =>
         pure
-          (read, hLogicalRead, sourceTensor, inputFlatMap, logicalTensor,
+          (some hLogicalRead, sourceTensor, inputFlatMap, logicalTensor,
             hLogicalSemantic)
     | none => do
-        let inputSize ← mkAppM ``Shape.size #[inputShape]
         let inputIndexType ← mkAppM ``Fin #[inputSize]
         let inputFlatMap ←
           withLocalDeclD `inputIndex inputIndexType fun inputIndex =>
             mkLambdaFVars #[inputIndex] inputIndex
-        let read ←
-          withLocalDeclD `inputIndex inputIndexType fun inputIndex => do
-            let value ← mkAppM ``Rep.getFlat #[tensor, inputIndex]
-            mkLambdaFVars #[inputIndex] value
-        let hRead ←
-          withLocalDeclD `inputIndex inputIndexType fun inputIndex => do
-            let value := mkApp read inputIndex
-            mkLambdaFVars #[inputIndex] (← mkEqRefl value)
-        pure
-          (read, hRead, tensor, inputFlatMap, tensor, ← mkEqRefl tensor)
+        pure (none, tensor, inputFlatMap, tensor, ← mkEqRefl tensor)
   let scalarInstance (className : Name) : TermElabM Expr := do
     let instanceType ← mkAppM className #[scalarType]
     withRef reduction <| synthInstance instanceType
@@ -745,8 +750,7 @@ def elabReduce : TermElab := fun stx expectedType? => withRef stx do
   -- `ReduceOp.Scalar` instance so that einops and `Tensor.reduce` use one step and seed. A
   -- scalar without the instance (such as one above `Type`) steps with its own `operation` from
   -- the numeral `fallbackSeed`. Without a seed the fold starts from a fiber's first entry and
-  -- steps the others, where `Tensor.reduce` also steps the first with itself, so a one-entry
-  -- fiber of a signaling NaN stays signaling here.
+  -- steps the others, as `Tensor.reduce` does.
   let builtinFold (reduceOp className operation : Name) (fallbackSeed : Option Nat) :
       TermElabM (Expr × Option Expr) := do
     let level ← instantiateLevelMVars (← getDecLevel scalarType)
@@ -780,10 +784,10 @@ def elabReduce : TermElab := fun stx expectedType? => withRef stx do
         mkLambdaFVars #[total, cardinality] total
   -- At a division ring of characteristic zero the finalizer divides by the count cast to the
   -- scalar, the form that `Lowering.reduceFold_mean` rewrites to `Reduction.mean`. Every
-  -- other scalar with a `Context` divides with `Context.divNat`, as `Tensor.mean` does. Under
-  -- `LawfulContext`, `Lowering.reduceFold_ordered_correct` and then
+  -- other scalar with a `Context` divides with `Algebraic.divNat`, as `Tensor.mean` does. Under
+  -- `LawfulContext`, `Lowering.reduceFold_eq_denoteOrderedReduce` and then
   -- `Semantics.denoteOrderedReduce_divNat_eq_mean` rewrite that form to `Reduction.mean`. In a
-  -- binary format `Context.divNat` rounds the exact quotient once, where dividing by the count
+  -- binary format `Algebraic.divNat` rounds the exact quotient once, where dividing by the count
   -- rounded to the format rounds twice at a count above `2 ^ 24` (binary32) or `2 ^ 53`
   -- (binary64) that the format does not represent.
   let scalarContext? : TermElabM (Option Expr) := do
@@ -794,30 +798,27 @@ def elabReduce : TermElab := fun stx expectedType? => withRef stx do
         let result ←
           match context? with
           | some context =>
-              pure <| mkApp4 (mkConst ``Context.divNat) scalarType context total cardinality
+              pure <| mkApp4 (mkConst ``Algebraic.divNat) scalarType
+                (mkApp2 (mkConst ``Context.toAlgebraic) scalarType context) total cardinality
           | none => mkAppM ``HDiv.hDiv #[total, ← mkCoe scalarType cardinality]
         mkLambdaFVars #[total, cardinality] result
   let elaborateFoldReduction
       (step initial finish : Expr) : TermElabM Expr := do
-    let (read, hRead, sourceTensor, inputFlatMap, logicalTensor,
+    let (hLogicalRead?, sourceTensor, inputFlatMap, logicalTensor,
       hLogicalSemantic) := nativeReaderData
+    let reduction ←
+      mkAppM ``Lowering.reduceFold #[step, initial, finish, checked, tensor]
+    let (read, hRead) ← readerOf reduction
     let nativeResult? ←
       match concreteChecked? with
       | some _ =>
           compileNativeReduceFold? step initial finish checked
-            hKind logicalTensor tensor hLogicalSemantic read hRead
-            sourceTensor inputFlatMap
+            logicalTensor tensor hLogicalSemantic read
+            (hLogicalRead?.getD hRead) sourceTensor inputFlatMap
       | none => pure none
     match nativeResult? with
     | some nativeResult => pure nativeResult
-    | none =>
-        match flatReader? with
-        | none =>
-            mkAppM ``Lowering.reduceFold #[
-              step, initial, finish, checked, hKind, tensor]
-        | some (read, hRead, _, _, _, _, _) =>
-            mkAppM ``Lowering.reduceFoldView #[
-              step, initial, finish, checked, hKind, tensor, read, hRead]
+    | none => pure (mkApp2 reduction read hRead)
   let rejectEmptyFibers (reductionName : Name) : TermElabM Unit := do
     if let some checkedValue := concreteChecked? then
       if checkedValue.reductionFiberSize = 0 then
@@ -832,13 +833,8 @@ def elabReduce : TermElab := fun stx expectedType? => withRef stx do
     | none =>
         rejectEmptyFibers reductionName
         let hPositiveFiber ← certifyPositiveReductionFiber checked
-        match flatReader? with
-        | none =>
-            mkAppM ``Lowering.reduceNonemptyFold #[
-              step, checked, hKind, hPositiveFiber, tensor]
-        | some (read, hRead, _, _) =>
-            mkAppM ``Lowering.reduceNonemptyFoldView #[
-              step, checked, hKind, hPositiveFiber, tensor, read, hRead]
+        applyReader (← mkAppM ``Lowering.reduceNonemptyFold #[
+          step, checked, hPositiveFiber, tensor])
   let elaborateCustomReduction : TermElabM Expr := do
     let aggregateSyntax :=
       match reduction with
@@ -853,13 +849,7 @@ def elabReduce : TermElab := fun stx expectedType? => withRef stx do
         elabTerm aggregateSyntax (some aggregateType)
     synthesizeSyntheticMVarsNoPostponing
     let aggregate ← instantiateMVars aggregate
-    match flatReader? with
-    | none =>
-        mkAppM ``Lowering.reduce #[
-          aggregate, checked, hKind, tensor]
-    | some (read, hRead, _, _, _, _, _) =>
-        mkAppM ``Lowering.reduceView #[
-          aggregate, checked, hKind, tensor, read, hRead]
+    applyReader (← mkAppM ``Lowering.reduce #[aggregate, checked, tensor])
   let result ←
     match reductionName? with
     | some `any =>

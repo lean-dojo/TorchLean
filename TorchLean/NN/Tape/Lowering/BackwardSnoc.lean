@@ -28,8 +28,9 @@ The proof is organised in three groups of lemmas.
 - `NodeData.backwardDenseFrom_toNode`, which assembles the two.
 
 Everything is stated for an arbitrary prefix tape characterised by its size, its `requiresGrad`
-flags, its stored values and the `BackwardPidsLt` invariant. Neither the graph representation
-that produced the prefix nor the debug `name` of the appended node enters the proofs.
+flags and its stored values: a node's contributions go to ids before it (`Node.mem_contributions`),
+so those of a prefix node stay in the prefix. Neither the graph representation that produced the
+prefix nor the debug `name` of the appended node enters the proofs.
 -/
 
 @[expose] public section
@@ -70,7 +71,7 @@ theorem addGradAll_addNode_push (t : Tape (SomeTensor α)) (nd : Node
   have hgetPrev : acc[pid]? = some (acc[pid]'hpidAcc) := Array.getElem?_eq_getElem hpidAcc
   have hgetNext : (acc.push v)[pid]? = some (acc[pid]'hpidAcc) := Array.getElem?_push_lt hpidAcc
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      GradValue.add_someTensor, GradValue.drop_someTensor, Tape.addGradAll, hnodePrev, hnodeNext,
+      GradValue.add_someTensor, Tape.addGradAll, hnodePrev, hnodeNext,
       Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw]
   by_cases hreq : nodeAt.requiresGrad = false
   · simp [hreq, Except.map]
@@ -144,14 +145,12 @@ theorem foldlM_addGradAll_addNode_push (t : Tape (SomeTensor α)) (nd : Node
           exact foldlM_addGradAll_addNode_push t nd v tl acc1 hsize1 hpids_tl
 
 /--
-`backwardDenseFromStep` commutes with pushing an unused last slot for ids in the prefix range.
-
-The `BackwardPidsLt` invariant guarantees that all contributions emitted by the visited node also
-stay in the prefix range.
+`backwardDenseFromStep` commutes with pushing an unused last slot for ids in the prefix range,
+since the visited node's contributions go to ids before it.
 -/
 theorem backwardDenseFromStep_addNode_push (t : Tape (SomeTensor α)) (nd
     : Node (SomeTensor α))
-    (v : SomeTensor α) (hpids : BackwardPidsLt t) {id : Nat} (hid : id < t.nodes.size)
+    (v : SomeTensor α) {id : Nat} (hid : id < t.nodes.size)
     (acc : Array (SomeTensor α)) (hacc : acc.size = t.nodes.size) :
     Tape.backwardDenseFromStep (t := (t.addNode nd).1) (acc.push v) id =
       Except.map (fun a => a.push v) (Tape.backwardDenseFromStep (t := t) acc id) := by
@@ -165,36 +164,36 @@ theorem backwardDenseFromStep_addNode_push (t : Tape (SomeTensor α)) (nd
   have hgetAccPush : (acc.push v)[id]? = some (acc[id]'hidAcc) := Array.getElem?_push_lt hidAcc
   cases hreq : nodeAt.requiresGrad with
   | false =>
-      simp [Tape.backwardDenseFromStep, hnodePrev, hnodeNext, hreq, Result.pure_eq_ok,
+      simp [Tape.backwardDenseFromStep_eq, hnodePrev, hnodeNext, hreq, Result.pure_eq_ok,
         Result.bind_ok, Except.map]
   | true =>
       by_cases hshape : (acc[id]'hidAcc).shape = nodeAt.value.shape
-      · cases hback : nodeAt.backward (SomeTensor.ofTensor ((acc[id]'hidAcc).cast hshape)) with
+      · cases hback : nodeAt.contributions id
+            (SomeTensor.ofTensor ((acc[id]'hidAcc).cast hshape)) with
         | error e =>
             simp only [GradValue.shape_someTensor, GradValue.retag_someTensor,
-                GradValue.check_someTensor, Tape.backwardDenseFromStep, hnodePrev, hnodeNext, hreq,
-                hgetAcc, hgetAccPush, hshape, hback, Result.pure_eq_ok, Result.bind_ok,
+                GradValue.check_someTensor, Tape.backwardDenseFromStep_eq, hnodePrev, hnodeNext,
+                hreq, hgetAcc, hgetAccPush, hshape, hback, Result.pure_eq_ok, Result.bind_ok,
                 Result.bind_error, Except.map, dite_true, Bool.true_eq_false, ite_false]
         | ok contribs =>
             have hpids_list : ∀ {pid : Nat} {pg : SomeTensor α},
                 (pid, pg) ∈ contribs.toList → pid < t.nodes.size := by
               intro pid pg hmem
-              exact Nat.lt_trans
-                (hpids id nodeAt hnodePrev _ contribs hback (by simpa using hmem)) hid
+              exact Nat.lt_trans (Node.mem_contributions hback (by simpa using hmem)).1 hid
             have hfold := foldlM_addGradAll_addNode_push t nd v contribs.toList acc hacc hpids_list
             simp only [Array.foldlM_toList] at hfold
             simp only [GradValue.shape_someTensor, GradValue.retag_someTensor,
-                GradValue.check_someTensor, Tape.backwardDenseFromStep, hnodePrev, hnodeNext, hreq,
-                hgetAcc, hgetAccPush, hshape, hback, Result.pure_eq_ok, Result.bind_ok, dite_true,
-                Bool.true_eq_false, ite_false]
+                GradValue.check_someTensor, Tape.backwardDenseFromStep_eq, hnodePrev, hnodeNext,
+                hreq, hgetAcc, hgetAccPush, hshape, hback, Result.pure_eq_ok, Result.bind_ok,
+                dite_true, Bool.true_eq_false, ite_false]
             exact hfold
-      · simp [Tape.backwardDenseFromStep, hnodePrev, hnodeNext, hreq, hgetAcc, hgetAccPush,
+      · simp [Tape.backwardDenseFromStep_eq, hnodePrev, hnodeNext, hreq, hgetAcc, hgetAccPush,
           hshape, Except.map, Result.throw_eq_error]
 
 /-- `backwardDenseFromLoop` over the prefix range commutes with pushing an unused last slot. -/
 theorem backwardDenseFromLoop_addNode_push (t : Tape (SomeTensor α)) (nd
     : Node (SomeTensor α))
-    (v : SomeTensor α) (hpids : BackwardPidsLt t) :
+    (v : SomeTensor α) :
     ∀ (m : Nat), m ≤ t.nodes.size → ∀ (acc : Array (SomeTensor α)),
       acc.size = t.nodes.size →
       Tape.backwardDenseFromLoop (t := (t.addNode nd).1) m (acc.push v) =
@@ -202,19 +201,19 @@ theorem backwardDenseFromLoop_addNode_push (t : Tape (SomeTensor α)) (nd
   | 0, _, _, _ => rfl
   | m + 1, hm, acc, hacc => by
       have hmid : m < t.nodes.size := hm
-      have hstep := backwardDenseFromStep_addNode_push t nd v hpids hmid acc hacc
+      have hstep := backwardDenseFromStep_addNode_push t nd v hmid acc hacc
       cases hret : Tape.backwardDenseFromStep (t := t) acc m with
       | error e =>
           rw [hret] at hstep
           simp only [Except.map] at hstep
-          simp [Tape.backwardDenseFromLoop, hret, hstep, Result.bind_error, Except.map]
+          simp [Tape.backwardDenseFromLoop_succ, hret, hstep, Result.bind_error, Except.map]
       | ok acc1 =>
           rw [hret] at hstep
           simp only [Except.map] at hstep
           have hsize1 : acc1.size = t.nodes.size :=
             (backwardDenseFromStep_ok_size (t := t) hret).trans hacc
-          simp only [Tape.backwardDenseFromLoop, hret, hstep, Result.bind_ok]
-          exact backwardDenseFromLoop_addNode_push t nd v hpids m (Nat.le_of_lt hmid) acc1 hsize1
+          simp only [Tape.backwardDenseFromLoop_succ, hret, hstep, Result.bind_ok]
+          exact backwardDenseFromLoop_addNode_push t nd v m (Nat.le_of_lt hmid) acc1 hsize1
 
 omit [Add α] in
 /--
@@ -288,10 +287,10 @@ theorem NodeData.backwardDenseFromStep_toNode {Δ : Type} {ss : List Shape} {τ 
   have hshapeNode : outValue.shape = nd.value.shape := by
     rw [← hnd, ← hout]
     rfl
-  have hbackLast : nd.backward outValue =
+  have hbackLast : nd.contributions t.nodes.size outValue =
       .ok (TensorPack.eraseIndexed (α := α) (ss := ss)
         (node.vjp ctx d seedOut) 0) := by
-    rw [← hnd, ← hout, toNode_backward_of_shape name node ctx d _ rfl]
+    rw [← hnd, ← hout, hsize, toNode_contributions, toNode_backward_of_shape name node ctx d _ rfl]
     rfl
   have hfoldLast :
       (TensorPack.eraseIndexed (α := α) (ss := ss)
@@ -311,7 +310,7 @@ theorem NodeData.backwardDenseFromStep_toNode {Δ : Type} {ss : List Shape} {τ 
     simpa [Array.append_assoc, Array.append_empty, Array.empty_append, Array.append_singleton]
       using hfold
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      Tape.backwardDenseFromStep, hnodeLast, haccLast, hreqNd, Result.pure_eq_ok, Result.bind_ok,
+      Tape.backwardDenseFromStep_eq, hnodeLast, haccLast, hreqNd, Result.pure_eq_ok, Result.bind_ok,
       Bool.true_eq_false, ite_false]
   rw [dite_eq_left hshapeNode, SomeTensor.ofTensor_cast, hbackLast, Result.bind_ok]
   exact hfoldLast
@@ -319,12 +318,12 @@ theorem NodeData.backwardDenseFromStep_toNode {Δ : Type} {ss : List Shape} {τ 
 /--
 **Inductive step of the backward link.** Let `t` be a tape whose dense reverse loop agrees with the
 reverse program `bp` on every seed (after shape erasure), and whose size, `requiresGrad` flags,
-stored values and backward-pointing invariant are those of a lowered prefix over the context `ss`.
+and stored values are those of a lowered prefix over the context `ss`.
 Appending the lowered node `node` yields a tape whose dense reverse loop, seeded by
 `snoc seedPrev seedOut`, returns `snoc (bp (seedPrev + node.vjp ctx d seedOut)) seedOut`.
 
-It is the `snoc` case of `GraphData.backwardDenseFrom_toTape`: the `snoc`
-cases of `backpropAllCtx` unfold to exactly this shape.
+It is the `snoc` case of `GraphData.backwardDenseFrom_toTape`: the equation
+`GraphData.backpropAllCtx_snoc` has exactly this shape.
 -/
 theorem NodeData.backwardDenseFrom_toNode {Δ : Type} {ss : List Shape} {τ : Shape}
     (t : Tape (SomeTensor α)) (name : Option String) (node : NodeData α Δ ss τ)
@@ -334,7 +333,6 @@ theorem NodeData.backwardDenseFrom_toNode {Δ : Type} {ss : List Shape} {τ : Sh
     (hreq : ∀ i (hi : i < t.nodes.size), (t.nodes[i]'hi).requiresGrad = true)
     (hvals : t.nodes.map (fun n => n.value) =
       TensorPack.erase (α := α) (ss := ss) ctx)
-    (hpids : BackwardPidsLt t)
     (hbp : ∀ s : TensorPack α ss,
       Tape.backwardDenseFrom (t := t) (TensorPack.erase (α := α) s) =
         .ok (TensorPack.erase (α := α) (bp s)))
@@ -378,12 +376,12 @@ theorem NodeData.backwardDenseFrom_toNode {Δ : Type} {ss : List Shape} {τ : Sh
             (SomeTensor.ofTensor seedOut)) =
         .ok ((TensorPack.erase (α := α) (ss := ss)
           (bp seedPrev')).push (SomeTensor.ofTensor seedOut)) := by
-    rw [backwardDenseFromLoop_addNode_push t nd (SomeTensor.ofTensor seedOut) hpids
+    rw [backwardDenseFromLoop_addNode_push t nd (SomeTensor.ofTensor seedOut)
       t.nodes.size le_rfl _ hsizePrev', hloopPrev]
     rfl
   unfold Tape.backwardDenseFrom
   rw [ite_eq_left hsizeCheck, htNextSize, TensorPack.erase_snoc,
-    Tape.backwardDenseFromLoop, hstepLast, Result.bind_ok, hloopFinal,
+    Tape.backwardDenseFromLoop_succ, hstepLast, Result.bind_ok, hloopFinal,
     TensorPack.erase_snoc]
 
 end Tape

@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.PolicyGradient
+public import TorchLeanTest.Harness
 
 /-!
 # Policy KL divergences against mpmath
@@ -20,15 +21,12 @@ of the rounding, which `checkNormalizerAndLimits` checks.
 
 @[expose] public section
 
-namespace TorchLean.Test.PolicyKL
+namespace TorchLeanTest.RL.PolicyKL
+open TorchLean
 
 open FloatLib.Floats
 open TorchLean.RL.PolicyGradient
-
-/-- Fail with `label` unless `condition` holds. -/
-def expect (label : String) (condition : Bool) : IO Unit := do
-  unless condition do
-    throw <| IO.userError s!"policy KL: {label}"
+open TorchLeanTest.Harness (expect)
 
 /-- `|value - expected| / expected`, for a positive `expected`. -/
 def relativeError (value expected : Float) : Float :=
@@ -54,7 +52,7 @@ def checkExpm1x : IO Unit := do
 logits are `[0.5, -1.25, 2, 0]` and the new ones add `2 ^ (-13) * [1, -2, 0.5, 3]`, all exact in
 binary32. The binary32 value is within one unit in the last place of the divergence, `2 ^ (-51)`
 at this magnitude. -/
-def checkKlFromLogits : IO Unit := do
+def checkKLFromLogits : IO Unit := do
   let expected : Float := 5.62472991606012020293808598126e-9
   let old : Tensor Float [4] := [0.5, -1.25, 2, 0]
   let new : Tensor Float [4] :=
@@ -72,7 +70,7 @@ def checkKlFromLogits : IO Unit := do
 /-- `kl` of `p = [1/4, 1/4, 1/2]` and `q = p + 2 ^ (-14) * [1, 1, -2]`, a divergence near `3e-8`,
 on `Float32`. The binary32 logarithms of `p` and `q` round by about `1e-7`, a relative error near
 `4e-4` in the log-ratios, so the bound is `1e-2`. -/
-def checkKl : IO Unit := do
+def checkKL : IO Unit := do
   let expected : Float := 2.980232327587376749316627899e-8
   let p : Tensor Float32 [3] := [0.25, 0.25, 0.5]
   let q : Tensor Float32 [3] := [0.25006103515625, 0.25006103515625, 0.4998779296875]
@@ -96,18 +94,18 @@ def checkFarApart : IO Unit := do
   expect s!"Float32 klFromLogits [0, -95] [0, 0] {valueTiny} is within 1e-6 of {expectedTiny}"
     (relativeError valueTiny expectedTiny < 1e-6)
 
-/-- The binary32 cases of the release reviews of b67c4f73, with `A = 2^127` and `M` the largest
-finite binary32 value. `klFromLogits` centers a quarter of each logit vector at its own largest
-entry before the difference and takes the old weights from the log-softmax:
+/-- Binary32 cases, with `A = 2^127` and `M` the largest finite binary32 value. `klFromLogits`
+centers a quarter of each logit vector at its own largest entry before the difference and takes the
+old weights from the log-softmax:
 - `[A, A]` against `[-A, -A]`: both policies are uniform and the divergence is `0`; the
-  difference of the uncentered logits overflowed and gave NaN;
+  difference of the uncentered logits overflows, and a divergence taken from it is NaN;
 - `[1, 1]` against `[0, 2^(-26)]`: the divergence `log cosh (2^(-27))` rounds to `2^(-55)`; both
-  uncentered differences rounded to `-1` and gave `0`;
+  uncentered differences round to `-1`, and a divergence taken from them is `0`;
 - `[0, -110]` against `[0, 0]`: the old probability `exp (-110)` underflows to `0`, and the
-  divergence is `log 2` within `1e-6`; the rounded probability gave `0`;
+  divergence is `log 2` within `1e-6`; a divergence taken from the rounded probability is `0`;
 - `[0, 0]` against `[-A/4, A/4]`: the divergence `A/4 - log 2` rounds to `A/4`;
-- `[0, 0]` against `[-A, A]`: the divergence `A - log 2` rounds to `A`; the centered new logit
-  `-2A` overflowed and gave `+∞`;
+- `[0, 0]` against `[-A, A]`: the divergence `A - log 2` rounds to `A`; the new logit centered
+  at the old one, `-2A`, overflows, and a divergence taken from it is `+∞`;
 - `[0, 0]` against `[-M, M]`: the divergence `M - log 2` rounds to `M`, while `d` in
   `klTilted` has the entry `-2M`, which overflows to `-∞`;
 - `[-A, A]` against `[0, 0]`: the old logits are more than `M` apart, their log-softmax has the
@@ -146,10 +144,10 @@ def checkReleaseCases : IO Unit := do
   let valueOldFar := (klFromLogits far ([0, 0] : Tensor Float32 [2])).toFloat
   expect s!"Float32 klFromLogits [-A, A] [0, 0] {valueOldFar} is NaN" valueOldFar.isNaN
 
-/-- The binary32 cases of the release review of 0a6008a7, with `A = 2^127`:
+/-- Binary32 cases, with `A = 2^127`:
 - `[0, -2^27]` and `[0, -A]` against `[0, 0]`: the divergence is `log 2`. The log-sum-exp branch
-  of `logWeightedMass` has the parts `-2^27` and `log 2`, whose rounded sum is `-2^27`, and
-  `klTilted` gave `1` when it subtracted that sum;
+  of `logWeightedMass` has the parts `-2^27` and `log 2`, whose rounded sum is `-2^27`, and a
+  `klTilted` that subtracted that sum would give `1`;
 - the two limits that `klFromLogits`'s docstring names. `[0, 1]` against `[2^(-26), 1]` gives `0`,
   where the divergence is about `2.18e-17`, since `2^(-28) - 1/4` rounds to `-1/4`.
   Against `[0, 5]`, where the divergence is about `5.0067`, `[0, -2^24]` gives `log (1 + e^4)`,
@@ -187,12 +185,11 @@ def checkNormalizerAndLimits : IO Unit := do
   expect s!"Float32 klFromLogits [0, -2^100] [0, 5] {valueWide} is within 1e-6 of {expected}"
     (relativeError valueWide expected < 1e-6)
 
-/-- The binary32 case of the release review of 91de1165, with `E = 2^32`: `[0, -384, -2E]` against
-`[0, 2E, E]`, where the divergence `2E - 384 e^(-384)` rounds to `2E`. In `klTilted`, `d` is
-`[-3E, -E + 512, 0]`, and rounding `d + l` absorbs the old log-probability `-384`, so the largest
-entry `t` of `d + l` is `-E`. The term's exponent formed as `(d - t) + l - r` was `128`, and the
-result `+∞`. Now `e = (d - t) + l` is `[-2E, 128, -E]`, and the exponents subtract its largest
-entry `128`. -/
+/-- A binary32 case, with `E = 2^32`: `[0, -384, -2E]` against `[0, 2E, E]`, where the divergence
+`2E - 384 e^(-384)` rounds to `2E`. In `klTilted`, `d` is `[-3E, -E + 512, 0]`, and rounding `d + l`
+absorbs the old log-probability `-384`, so the largest entry `t` of `d + l` is `-E`. Forming the
+term's exponent as `(d - t) + l - r` gives `128` and the result `+∞`; `klTilted` forms
+`e = (d - t) + l`, here `[-2E, 128, -E]`, and subtracts its largest entry from the exponents. -/
 def checkTermExponent : IO Unit := do
   let e : Float32 := 4294967296
   let old : Tensor Float32 [3] := [0, -384, -(e + e)]
@@ -221,7 +218,7 @@ def checkExponentOrder : IO Unit := do
 /-- Binary16 `kl [1, 0] [0, 1]` with the default `epsilon`, binary16's nearest value to `1e-6`,
 `17 * 2 ^ (-24)`. The guarded old probability `epsilon` is far below binary16's rounding unit, and
 `exp` of its log-ratio, about `13.8`, overflows binary16. The divergence of the guarded vectors is
-about `13.8023`, the word `0x4ae7`; the check allows the words `0x4ae3` to `0x4aea`, within `0.2%`.
+about `13.8023`, bit pattern `0x4ae7`; the check allows `0x4ae3` to `0x4aea`, within `0.2%`.
 -/
 def checkBinary16DefaultEpsilon : IO Unit := do
   let value : Binary16 := kl ([1, 0] : Tensor Binary16 [2]) [0, 1]
@@ -232,8 +229,8 @@ def checkBinary16DefaultEpsilon : IO Unit := do
 /-- Run the policy KL checks. -/
 def run : IO Unit := do
   checkExpm1x
-  checkKlFromLogits
-  checkKl
+  checkKLFromLogits
+  checkKL
   checkFarApart
   checkReleaseCases
   checkNormalizerAndLimits
@@ -242,4 +239,4 @@ def run : IO Unit := do
   checkBinary16DefaultEpsilon
   IO.println "  policy KL divergences: passed"
 
-end TorchLean.Test.PolicyKL
+end TorchLeanTest.RL.PolicyKL

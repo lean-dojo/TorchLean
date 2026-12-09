@@ -1,36 +1,19 @@
-# Recursion over trees on the GPU
+# `TorchLean/CUDA/Tree`
 
-This directory runs recursive functions over inductive types as data-parallel passes over the
-levels of a tree, on the GPU through LibTorch or on the host. Its declarations are in the
-namespace `TorchLean.Kernel`.
+Recursive functions over inductive types, evaluated as parallel passes over the levels of a tree,
+on the GPU through LibTorch or on the host. The declarations are in the namespace `TorchLean.Tree`,
+and the kernel expressions, readers and errors they use are in `TorchLean.Kernel`.
 
-- `Sig.lean`: signatures of inductive families, whose fields are scalars, `UInt64` indices,
-  children and lists of children, and the class `Sig.Inductive`.
-- `Derive.lean`: the deriving handler of `Sig.Inductive`, for one type or a mutual block.
-- `Arena.lean`: leveled arenas, in which level `r + 1` holds the children of the rows of level
-  `r`, with `Arena.encode`, `Arena.decode` and `Arena.decode_encode`.
-- `Device.lean`: arenas in device memory, with `Arena.upload` and `Arena.Device.download`.
-- `Word.lean`: `FloatBits` and `Float32Bits`, binary64 and binary32 scalars held as their
-  encodings, so that arenas keep NaN payloads.
-- `Fold.lean`: folds, which compute the levels from the deepest up, with the certificate
-  `Fold.correct` and `Fold.eval_encode`.
-- `Elab.lean`: `Fold.of`, which builds a fold and its certificate from a Lean function.
-- `Row.lean`: row kernels, the CUDA source that computes one expression for every row.
-- `Run.lean`: the runs of folds on the device, `Step.runDevice` and `Fold.run`.
-- `Expand.lean`: expansions of calls, one level per depth, placed by prefix sums.
-- `Hylo.lean`: hylomorphisms, recursive functions whose calls need not follow a value.
-- `Unfold.lean`: unfolds, which build the arena of a tree from seeds, in device memory as well.
+## An example
 
-## Folding a tree
-
-With `TorchLean.Kernel` open, `deriving Sig.Inductive` gives `BTree` its signature `BTree.sig`, and
+With `TorchLean.Tree` open, `deriving Sig.Inductive` gives `BTree` its signature `BTree.sig`, and
 `Fold.of` turns a structurally recursive function into a fold whose certificate Lean's kernel
 checks:
 
 ```lean
 import TorchLean.CUDA.Tree.Elab
 import TorchLean.CUDA.Tree.Run
-open TorchLean.Kernel
+open TorchLean.Tree TorchLean.Kernel
 
 inductive BTree where
   | leaf
@@ -59,44 +42,70 @@ def sumOnGpu : IO (Array (Except Error Float)) := do
   sumFold.run (← Arena.upload BTree.sig small.arena) #[]
 ```
 
-`Fold.of` accepts the forms `T → α`, `T → Except Error α` and `Reader α → T → Except Error α`,
-for a type of one sort whose scalars are `Float`, `Float32` or a configured binary format. It
-rejects a function it cannot compile with a message that names the term. Types with list fields
-and mutual blocks get their folds by hand, with `Fold.select` and `Fold.correct_select`, as in
-`TorchLeanExamples/Tree/Folds.lean`.
+`sumFold_eval` holds for every tree with fewer than `2 ^ 64` nodes.
 
-`Fold.run` folds an arena in device memory and computes on the host from the downloaded arena
-when a read fails there. `Hylo.run` and `Unfold.run` use the device when LibTorch and a device
-are present, and the host otherwise. `Unfold.buildDevice` leaves the arena it builds in device
-memory, where `Fold.run` folds it. In builds without LibTorch, uploads fail with an `IO` error.
-Tables of correctly rounded functions inside kernels are in
-[`Kernel/Table.lean`](../Kernel/README.md#tables).
+## Building and using it
+
+`scripts/lake.sh build TorchLean.CUDA` builds the modules, and `scripts/lake.sh -Kcuda=true build`
+(or `-Krocm=true` against a ROCm torch) links the device runs. In builds without LibTorch, uploads
+fail with an `IO` error.
+
+`Fold.of` accepts functions of the forms `T → α`, `T → Except Error α` and
+`Reader α → T → Except Error α`, for a type `T` of one sort whose scalars are `Float`, `Float32`
+or a configured binary format. It rejects a function it cannot compile with a message that names
+the term. Folds over types with list fields and over mutual blocks are written by hand with
+`Fold.select` and `Fold.eval_select_eq_reference`, as in `TorchLeanExamples/Tree/Folds.lean`.
+
+`Fold.run` folds an arena in device memory, and falls back to the host on the downloaded arena
+when a read fails on the device. `Hylo.run` and `Unfold.run` use the device when LibTorch and a
+device are present, and the host otherwise. Each takes a `Scalar` instance whose arithmetic is
+that of the fold, hylomorphism or unfold (the premise `native`, proved by `rfl` for the folds of
+`Fold.of`). `Unfold.buildDevice` leaves the arena it builds in device memory, where `Fold.run`
+can fold it. Tables of correctly rounded functions inside kernels are described in
+[docs/KERNEL.md](../../../docs/KERNEL.md#tables).
+
+- `Sig.lean`: signatures of inductive families, whose fields are scalars, `UInt64` indices,
+  children and lists of children, and the class `Sig.Inductive`.
+- `Derive.lean`: the deriving handler of `Sig.Inductive`, for one type or a mutual block.
+- `Arena.lean`: leveled arenas, in which level `r + 1` holds the children of the rows of level
+  `r`, with `Arena.encode`, `Arena.decode` and `Arena.decode_encode`.
+- `Device.lean`: arenas in device memory, with `Arena.upload` and `Tree.DeviceArena.download`.
+- `Fold.lean`: folds, which compute the levels from the deepest up, with the per-layer certificate
+  `Fold.eval_eq_reference` and `Fold.eval_encode`.
+- `Elab.lean`: `Fold.of`, which builds a fold and its certificate from a Lean function.
+- `Row.lean`: row kernels, the CUDA source that computes one expression for every row.
+- `Run.lean`: device runs of folds, `Step.runDevice` and `Fold.run`.
+- `Expand.lean`: expansions of calls, one level per depth, placed by prefix sums.
+- `Hylo.lean`: hylomorphisms, recursive functions whose calls need not follow the structure of a
+  value.
+- `Unfold.lean`: unfolds, which build the arena of a tree from seeds, also in device memory.
 
 ## What is proved
 
 - `Arena.decode_encode`: every value with fewer than `2 ^ 64` nodes decodes from its arena, and
   `Arena.decode_ofBlocks_encode` states the same through the byte blocks of the device.
-- `Fold.eval_encode` and `Step.schedule_eq`: the level schedule of a fold gives its Lean function,
-  read failures included.
-- `denotes_emitRow` and `Step.denotes_source`: the CUDA text of a row kernel computes its
+- `Fold.eval_encode` and `Step.schedule_eq`: the level schedule of a fold computes its Lean
+  function, read failures included, in the arithmetic of its step, which may be any
+  `Kernel.Arithmetic`. The same holds for the theorems below.
+- `Row.denotes_emit` and `Step.denotes_source`: the CUDA text of a row kernel computes its
   expression for the native formats.
 - `Hylo.results_eq` and `Unfold.results_eq` for every capacity, `Unfold.build_eq` for the arena
   that an unfold builds, and `Unfold.results_fold` for a fold over it. These certificates give
-  partial correctness: they do not show that an expansion finishes, and a run past its capacity
+  partial correctness: they do not show that an expansion terminates, and a run past its capacity
   computes on the host.
 
 ## What is trusted
 
-The device run is trusted: NVRTC, the launches of `csrc/libtorch/tree.cpp` and their contract, the
-bytes, and the agreement of the device arithmetic with `Scalar.arithmetic`, which the class
-`Scalar` does not state. The CUDA text of the configured formats (`emitRowBinary`) is tested and
-has no proof. The tests compare every device result with the Lean function bit for bit.
+The device run is trusted: the runtime compiler (NVRTC, or hipRTC in a ROCm build), the launches
+in `csrc/libtorch/tree.cpp` and their contract, the bytes transferred, and that the device
+computes the arithmetic of the format, `ScalarFormat.arithmetic`. The class `Scalar` relates that
+arithmetic to the arithmetic of the run, `Scalar.arithmetic` (`Scalar.isHom_arithmetic`). The CUDA
+text for the configured binary formats (`Row.emitBinary`) is tested, not proved.
 
 ## Tests and benchmarks
 
-`scripts/lake.sh exe tree_tests` runs the host checks of `TorchLeanTest/Tree`, then the device
-checks in a `-Kcuda=true` build with a usable device. With `TORCHLEAN_REQUIRE_CUDA=1` a missing
-device is an error. `scripts/lake.sh test` runs the host checks too.
+`scripts/lake.sh -Kcuda=true exe tree_tests` runs the device checks of `TorchLeanTest/Tree` when a
+device is available. With `TORCHLEAN_REQUIRE_CUDA=1` a missing device is an error.
 `scripts/lake.sh exe torchlean tree_bench [--log2 K,...] [--device auto|cpu|cuda]` times the
 stages of an arena and the folds, hylomorphisms, unfolds and tables of `TorchLeanExamples/Tree`,
 on the host by default.

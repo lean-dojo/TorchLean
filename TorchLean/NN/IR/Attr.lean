@@ -16,8 +16,8 @@ The per-axis window of pooling (`WindowConfig`) and the shape metadata of convol
 `TorchLean.NN.IR.OpContracts`, and the recording of registered operators (`TorchLean.NN.IR.Record`)
 builds the windows of its pooling and convolution steps.
 
-`Values.get` reads output `k` of a list of values. The typed graphs of `TorchLean.NN.IR.OpGraph`
-read each argument of a step with it.
+`Port.Values.get` reads output `k` of a list of values. The typed graphs of
+`TorchLean.NN.IR.OpGraph` read each argument of a step with it.
 -/
 
 @[expose] public section
@@ -49,7 +49,7 @@ Axes before `channelAxis` are preserved and mapped independently. The channel ax
 structure IR.ConvConfig extends WindowConfig where
   /-- Spacing between kernel elements along each spatial axis. -/
   dilation : Tensor Nat [spatialRank] :=
-    Tensor.dim fun _ => Tensor.scalar 1
+    Tensor.stackLeading fun _ => Tensor.scalar 1
   /-- Zero padding after the input along each spatial axis.
 
   The inherited `padding` field is the padding before the input. Storing both sides lets one
@@ -66,9 +66,10 @@ structure IR.ConvConfig extends WindowConfig where
   deriving Repr, DecidableEq
 
 /-- The output `k` of a list of values. -/
-def Values.get {α : Type} [Storage α] : {ps : List Port} → Values α ps → (k : Fin ps.length) →
+def Port.Values.get {α : Type} [Storage α] :
+    {ps : List Port} → Port.Values α ps → (k : Fin ps.length) →
     (ps.get k).Carrier α
   | _ :: _, (x, _), ⟨0, _⟩ => x
-  | _ :: _, (_, xs), ⟨k + 1, h⟩ => Values.get xs ⟨k, Nat.lt_of_succ_lt_succ h⟩
+  | _ :: _, (_, xs), ⟨k + 1, h⟩ => Port.Values.get xs ⟨k, Nat.lt_of_succ_lt_succ h⟩
 
 end TorchLean

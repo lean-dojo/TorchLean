@@ -8,7 +8,6 @@ import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.Image
-import TorchLean.NN.Data.Synthetic
 import TorchLean.NN.Data.CausalLM
 import TorchLean.NN.Models.CNN
 import TorchLean.NN.Models.CausalTransformer.LanguageModel
@@ -30,7 +29,10 @@ import TorchLean.NN.Text.Generation
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
-import TorchLean.NN.Op.Pointwise
+import TorchLean.NN.Op.Pointwise.Everywhere
+import TorchLean.NN.Op.Pointwise.Domain
+import TorchLean.NN.Op.Pointwise.Binary
+import TorchLean.NN.Op.Pointwise.ForwardMode
 import TorchLean.NN.Loss
 import TorchLean.NN.Session.Random
 import TorchLean.Verify.Trainer
@@ -41,38 +43,41 @@ open TorchLean
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 open FloatLib.Numerics (MathFunctions)
 
-/-! Guide page: differentiable scientific models and an inverse problem. -/
+/-! Guide page: differentiable forward models, inverse problems and PDE residuals. -/
 
 #doc (Manual) "Differentiable Scientific Models" =>
 %%%
 tag := "scientific-forward-models"
 %%%
 
-An exponential attenuation model gives us a gradient we can derive independently of autograd.
-That makes it a useful starting point for an inverse problem: we can check the update direction
-before asking an optimizer to fit observations. Varying one input isolates the chain rule; treating
-both factors in the exponent as unknown then exposes why correct derivatives alone cannot identify
-them.
+Many scientific computations are forward models: maps from physical parameters and coordinates to
+predicted observations. Fitting a forward model to measurements, an inverse problem, needs
+derivatives with respect to its parameters. A physics-informed residual needs derivatives with
+respect to the input coordinates. In TorchLean both are `autograd.TensorFunction`s differentiated
+by the same transforms as a neural network. The type is polymorphic in its scalar, so one
+definition can be run at host `Float` or `Float32` and read at `ℝ`, where the derivative theorems
+of the operator table apply.
 
-We evaluate the gradients, Jacobians, Hessians, and float counterexamples in named Lean blocks
-during the build. Closed-form calculations and separate PyTorch snippets provide comparison points.
+The running model here is an exponential attenuation law whose derivatives can be computed by hand.
+Every gradient, Jacobian, Hessian and floating-point counterexample below is evaluated in a named
+Lean block during the guide build, and closed-form calculations and PyTorch transcripts give
+independent values to compare against.
 
-# Vegetation Attenuation Model
+# An Exponential Attenuation Model
 
-Consider a simplified vegetation-attenuation law: an exponential term represents transmission, and
-an additive offset represents a surface contribution. This illustrative model fixes its
-coefficients so that each derivative can be worked out by hand:
+Consider a simplified vegetation-attenuation law with an exponential transmission term and an
+additive surface offset. The model is illustrative, and its coefficients are fixed so that each
+derivative can be computed by hand:
 
 $$`f(x)=\tfrac12 e^{-2x}+\tfrac1{10}.`
 
-Here $`x` is the attenuation variable. For nonnegative $`x`, increasing it reduces the exponential
-contribution toward the offset $`\tfrac1{10}`. Both the input and the output are rank-zero tensors,
-representing individual scalars:
+Here $`x` is the attenuation variable. For nonnegative $`x`, increasing it moves the prediction
+down toward the offset $`\tfrac1{10}`. Input and output are rank-zero tensors, that is, scalars:
 
 ```lean (name := sfmModel)
 -- Keep the attenuation scale, exponential, and surface
 -- offset explicit.
-def sfmAttenuation : autograd.Function [] [] :=
+def sfmAttenuation : autograd.TensorFunction [] [] :=
   fun x => do
     let u ← Ops.apply .scale
         (x, .data (Ops.dataConst
@@ -81,15 +86,15 @@ def sfmAttenuation : autograd.Function [] [] :=
     nn.functional.affine e (1 / 2) (1 / 10)
 ```
 
-The three lines correspond one to one with the three stages of the formula:
+The three lines are the three stages of the formula,
 
 $$`
 u=-2x,\qquad
 v=e^u,\qquad
-f=\tfrac12 v+\tfrac1{10}.
+f=\tfrac12 v+\tfrac1{10},
 `
 
-By the chain rule, differentiating from the outside in,
+and the chain rule gives
 
 $$`
 f'(x)
@@ -97,13 +102,11 @@ f'(x)
 =-e^{-2x},
 `
 
-so $`f'(0.5)=-e^{-1}\approx-0.367879`. The negative sign agrees with the attenuation interpretation.
-The inner scaling contributes $`-2`, which cancels the outer factor of $`\tfrac12` in magnitude.
-Autograd must propagate both factors through the three operations.
+so $`f'(0.5)=-e^{-1}\approx-0.367879`. The factor $`-2` from the inner scaling cancels the outer
+$`\tfrac12` in magnitude, and autograd has to propagate both through the three operations.
 
-`autograd.grad` differentiates the program. Passing `value := true` returns the gradient and the
-forward value from a single evaluation (the same convenience PyTorch spells
-`torch.func.grad_and_value`):
+`autograd.grad` differentiates the program. With `value := true` it returns the gradient and the
+forward value from a single evaluation, like PyTorch's `torch.func.grad_and_value`:
 
 ```lean (name := sfmGrad)
 -- Return the primal and its input gradient from the same
@@ -124,17 +127,17 @@ f'(0.5) = -0.367879
 -e^-1   = -0.367879
 ```
 
-The last line is the closed form evaluated independently (in host Float, with no autograd
-involved). It agrees to every printed digit.
+The last line is the closed form evaluated directly in host `Float`, without autograd, and it
+agrees to every printed digit.
 
-Second derivatives come from the same program. For this model,
+Second derivatives come from the same program. Here
 
 $$`
 f''(x)=2e^{-2x},\qquad
 f''(0.5)=2e^{-1}\approx0.735759,
 `
 
-and the forward-mode Jacobian should reproduce the first derivative we already have:
+and the forward-mode Jacobian should reproduce the first derivative:
 
 ```lean (name := sfmSecond)
 -- Compare forward differentiation and curvature with
@@ -158,15 +161,14 @@ hessian = 0.735759
 2e^-1   = 0.735759
 ```
 
-At this input, forward and reverse mode agree at the printed precision, and the Hessian matches
-$`2e^{-2x}`. For a scalar input and output, either Jacobian mode needs one directional pass (though
-their overhead differs). More generally, forward mode takes one pass per input direction and
-reverse mode one per output direction. A PDE residual may need derivatives with respect to only a
-few coordinates, while a scalar training loss may depend on millions of parameters. Those
-dimensions guide the choice of mode, as surveyed by {Informal.citet baydin2018}[].
+Forward and reverse mode agree at the printed precision, and the Hessian matches $`2e^{-2x}`. For a
+scalar input and output, either mode needs one directional pass, though their overheads differ. In
+general forward mode takes one pass per input direction and reverse mode one per output direction.
+A PDE residual may need derivatives with respect to only a few coordinates, while a scalar training
+loss may depend on millions of parameters, and those dimensions determine which mode is cheaper
+{Informal.citep baydin2018}[].
 
-In PyTorch the corresponding program uses float64, and its recorded transcript gives the same
-displayed values:
+The same program in PyTorch, in float64, prints the same values:
 
 ```
 # Use float64 to compare the same scalar formula and
@@ -192,31 +194,29 @@ jacfwd  = -0.367879
 hessian = 0.735759
 ```
 
-What differs is how the programs expose their structure: `f` above is a Python function traced by
-the differentiation transform, while `sfmAttenuation` has a type that says it maps a rank-zero
-tensor to a rank-zero tensor and works for every supported scalar type.
+The difference is in how the two programs expose their structure. `f` is a Python function traced
+by the differentiation transform, while `sfmAttenuation` has a type that says it maps a rank-zero
+tensor to a rank-zero tensor, for every supported scalar type.
 
-Each of the three attenuation outputs describes a different aspect of the same local behavior. At
-`0.5`, the prediction `0.283940` sits above the limiting offset `0.1`, and its negative slope says
-that increasing attenuation reduces the prediction. Its positive second derivative says that this
-negative slope becomes less steep as attenuation increases. That doesn't mean the prediction is
-increasing. Read together, the forward value, slope, and curvature express a decreasing curve that
-flattens toward its offset.
+Together, the three values describe the local shape of the curve. At `0.5` the prediction
+`0.283940` lies above the limiting offset `0.1`, the negative slope says that the prediction
+decreases as attenuation increases, and the positive second derivative says that this decrease
+flattens out. The curve is decreasing and convex, approaching its offset.
 
-Here the exponential's argument is dimensionless. In a physical model, the units or normalization
-of the attenuation variable and its coefficient must make that true (the scalar tensor type doesn't
-track units). With its fixed coefficients, the example is a simplified forward law and not a
-complete retrieval model. Connecting it to observations would also require the measurement model,
-parameter ranges, and noise assumptions that the derivative calculation leaves open.
+The argument of the exponential is dimensionless. In a physical model, the units or normalization
+of the attenuation variable and its coefficient have to make that true; the scalar tensor type
+doesn't track units. With fixed coefficients, the example is a simplified forward law, not a
+retrieval model. Connecting it to observations also requires a measurement model, parameter ranges
+and noise assumptions, which the derivative calculation leaves open.
 
-# Scalar Constants In Differentiable Programs
+# Constants In Scalar-Polymorphic Programs
 
-Decimal literal notation requires an instance that `autograd.Function` does not assume:
+A decimal literal needs an instance that `autograd.TensorFunction` doesn't assume:
 
 ```lean +error (name := sfmLiteral)
 -- A scalar-polymorphic function cannot assume
 -- decimal-literal support.
-example : autograd.Function [] [] :=
+example : autograd.TensorFunction [] [] :=
   fun x => TorchLean.Ops.apply .scale
       (x, .data (TorchLean.Ops.dataConst
         (Tensor.scalar 0.8)), ())
@@ -230,16 +230,16 @@ Hint: Type class instance resolution failures can be inspected
 with the `set_option trace.Meta.synthInstance true` command.
 ```
 
-The missing instance follows from the scalar-polymorphic type:
+The definition of the type shows why:
 
 ```lean (name := sfmFunctionType)
 -- Inspect the scalar and operation interfaces available
 -- inside the function body.
-#print TorchLean.autograd.Function
+#print TorchLean.autograd.TensorFunction
 ```
 
 ```leanOutput sfmFunctionType (whitespace := lax)
-@[reducible] def TorchLean.autograd.Function : Shape → Shape → Type 1 :=
+@[reducible] def TorchLean.autograd.TensorFunction : Shape → Shape → Type 1 :=
 fun σ τ =>
   {α : Type} →
     [inst : Storage α] →
@@ -251,54 +251,49 @@ fun σ τ =>
               m (Ops.Ref m α τ)
 ```
 
-Inside the body, `α` is an abstract scalar type constrained only by `Storage` and `Context`.
-There's no `OfScientific α`, because `0.8` isn't meaningful for every scalar a tensor can hold.
-Integer constants and arithmetic expressions come from the standard `Zero`, `One`, `NatCast`,
-`Div`, and `Neg` interfaces, and `Context.defaultEpsilon` supplies a backend-selected numerical
-safeguard:
+Inside the body, `α` is an abstract scalar type constrained only by `Storage` and `Context`. There
+is no `OfScientific α`, because `0.8` isn't meaningful for every scalar a tensor can hold. Integer
+constants and arithmetic expressions come from the standard `Zero`, `One`, `NatCast`, `Div` and
+`Neg` interfaces, and `Algebraic.defaultEpsilon` supplies a backend-selected numerical safeguard.
+At host `Float` they evaluate to:
 
 ```lean (name := sfmNumbers)
 -- These values instantiate the generic constants and
 -- safeguard at host Float.
 #eval ( ((1 / 2) : Float)
       , ((1 / 10) : Float)
-      , (Context.defaultEpsilon : Float) )
+      , (Algebraic.defaultEpsilon : Float) )
 ```
 
 ```leanOutput sfmNumbers (whitespace := lax)
 (0.500000, 0.100000, 0.000001)
 ```
 
-The missing literal instance doesn't prohibit other fixed coefficients. Use ordinary integer
-constants and scalar operations (four fifths, for example, can be written as `(2 * 2) / 5`). That
-expression's value follows the chosen scalar arithmetic, so the real instance is exact while a
-floating instance rounds. A learned coefficient whose gradient you need should be an input or
-parameter instead.
+Other fixed coefficients are written with integer constants and scalar operations: four fifths,
+for example, is `(2 * 2) / 5`. The value of such an expression follows the chosen scalar
+arithmetic, so it is exact over `ℝ` and rounded in a floating-point instance. A coefficient that
+should be learned, and so needs a gradient, belongs among the inputs or parameters instead.
 
-You can instantiate the same `sfmAttenuation` at host `Float`, at `Float32`, or at `ℝ` for a
-proof-facing interpretation. Sharing source keeps the formula aligned, but numerical refinement
-needs separate evidence.
+The same `sfmAttenuation` can be instantiated at host `Float`, at `Float32`, or at `ℝ` for a
+proof-facing interpretation. Sharing the source keeps the formula aligned across them, but
+numerical refinement between them needs separate evidence. In particular, the tuple above doesn't
+say that every backend represents one tenth exactly or uses the same epsilon. In a scientific
+objective, changing epsilon changes the regularized function, so its selected value is part of the
+computation being differentiated.
 
-Host `Float` interprets those expressions and the default epsilon as
-`(0.500000, 0.100000, 0.000001)`, and that tuple isn't a declaration that every backend represents
-one tenth exactly or uses the same epsilon. In a scientific objective, changing epsilon changes a
-regularized function, so retaining its selected value is part of describing the computation being
-differentiated.
-
-# Functional Primitives: `scale`, `shift`, And `affine`
+# Composing Functional Primitives
 
 The attenuation model uses the same `nn.functional` operations as a neural network's forward pass,
-and we can compose them and differentiate the result with the same transforms.
+and their compositions are differentiated by the same transforms.
 
-`scale x c` is $`c\,x`, `shift x k` is $`x+k`, and `affine x c k` is $`c\,x+k`. Keeping `affine` as
-a named helper makes the formula readable. Its implementation composes `scale` and `shift`, so it
-isn't a fused primitive or a guarantee of one memory pass. The following program combines several
-primitives in one scalar objective:
+`scale x c` is $`c\,x`, `shift x k` is $`x+k`, and `affine x c k` is $`c\,x+k`. `affine` is a named
+helper that composes `scale` and `shift`; it isn't a fused primitive and doesn't promise a single
+memory pass. The following scalar objective combines several primitives:
 
 ```lean (name := sfmMixed)
 -- The mean contributes a factor of one third to each input
 -- derivative.
-def sfmMixed : autograd.Function [3] [] :=
+def sfmMixed : autograd.TensorFunction [3] [] :=
   fun xs => do
     let sq ← nn.functional.square xs
     let up ← nn.functional.shift sq 1
@@ -308,7 +303,7 @@ def sfmMixed : autograd.Function [3] [] :=
     nn.functional.mean sc
 ```
 
-Written out, the composite is $`g(x)=\frac1{3}\sum_i \tfrac12(x_i^2+1)`, so
+The composite is $`g(x)=\frac1{3}\sum_i \tfrac12(x_i^2+1)`, so
 $`\partial g/\partial x_i=\tfrac13 x_i`:
 
 ```lean (name := sfmMixedGrad)
@@ -324,20 +319,19 @@ $`\partial g/\partial x_i=\tfrac13 x_i`:
 grad = [0.333333, 0.666667, 1.000000]
 ```
 
-`detach` preserves the forward value while cutting its derivative contribution. In
+`detach` keeps the forward value and removes the derivative contribution. In
 $`h(x)=x\cdot\operatorname{detach}(x)` the forward value is $`x^2`, but the second factor is a
-constant as far as differentiation is concerned, so the transform returns
-$`\operatorname{detach}(x)`, which is $`3` at $`x=3` instead of $`6`. That's a stop-gradient rule,
-not the classical derivative of the forward function $`x^2`:
+constant for differentiation, so the transform returns $`\operatorname{detach}(x)`, which is $`3`
+at $`x=3` instead of $`6`. This is the stop-gradient rule, not the classical derivative of
+$`x^2`:
 
 ```lean (name := sfmDetach)
 -- Only the first factor contributes a derivative path
 -- through this product.
-def sfmDetached : autograd.Function [] [] :=
+def sfmDetached : autograd.TensorFunction [] [] :=
   fun x => do
     let c ← Ops.apply .detach (x, ())
-    nn.functional.mulB (s₁ := []) (s₂ := [])
-      (t := []) x c
+    nn.functional.mul (s₁ := []) (s₂ := []) x c
 
 #eval do
   let x : Tensor Float [] := Tensor.full [] 3.0
@@ -351,25 +345,22 @@ def sfmDetached : autograd.Function [] [] :=
 h(3) = 9, stop-gradient result = 3.000000
 ```
 
-Self-supervised objectives use this stop-gradient mechanism, and so do detached targets in
-temporal-difference learning.
+In that output, `h(3) = 9` is literal text in the format string; only the gradient is computed.
+Self-supervised objectives and the detached targets of temporal-difference learning use the same
+stop-gradient mechanism.
 
-In the detach block, `h(3) = 9` is printed as literal explanatory text, while the gradient is what
-the transform computes. Only one product-rule contribution remains, because the second factor is
-detached.
+# Changing The Inner Coefficient
 
-# Inner Scaling And Derivatives
-
-If I change the attenuation coefficient from `-2` to `-3`, how should the derivative
-with respect to the input change? The exponential changes value, and the chain rule
-contributes the new coefficient too. We can check both parts with the same function.
-{src "TorchLeanExamples/Transcendentals.lean"}[`exponential`]
+Changing the coefficient in the exponent changes the derivative in two ways: the exponential takes
+a different value, and the chain rule contributes the new coefficient. The scaled exponential
+{src "TorchLeanExamples/Transcendentals.lean"}[`exponential`] computes $`x\mapsto e^{cx}` for an
+integer $`c`, and at $`c=-3` its derivative at $`0.5` is $`-3e^{-1.5}`:
 
 ```lean (name := sfmThree)
 -- Update the closed form when the inner coefficient
 -- changes.
-def sfmSteeper : autograd.Function [] [] :=
-  Examples.Transcendentals.exponential
+def sfmSteeper : autograd.TensorFunction [] [] :=
+  TorchLeanExamples.Transcendentals.exponential
     (scale := -3)
 
 #eval do
@@ -387,21 +378,20 @@ autograd       = -0.669390
 stale -2e^-1   = -0.735759
 ```
 
-With the steeper scale, autograd returns $`-3e^{-1.5}`, matching the edited forward program. The
-stale closed form ($`-2e^{-1}`) remains a distinct reference that autograd doesn't match.
-Maintaining that calculation independently lets a test detect when the implementation and intended
-formula diverge.
+Autograd returns $`-3e^{-1.5}`, the derivative of the program as edited. The closed form for
+$`c=-2`, namely $`-2e^{-1}`, is printed as a stale reference that autograd doesn't match. Keeping an
+independent closed form lets a test detect when the implementation and the intended formula
+diverge.
 
-Changing the scale also illustrates why the size of a coefficient doesn't by itself predict the
-size of a derivative. At `x = 0.5`, replacing `-2` with `-3` increases the chain-rule factor's
-magnitude but decreases the exponential from `exp(-1)` to `exp(-1.5)`. Their product has magnitude
-`0.669390`, smaller than the `0.735759` of the unedited control. Reading both effects keeps you
-from taking a smaller gradient as evidence that the inner scale was ignored.
+The example also shows that the size of a coefficient doesn't by itself predict the size of the
+derivative. At `x = 0.5`, going from `-2` to `-3` increases the chain-rule factor but decreases the
+exponential from `exp(-1)` to `exp(-1.5)`. The product has magnitude `0.669390`, smaller than the
+`0.735759` for $`c=-2`, so a smaller gradient here isn't evidence that the inner scale was ignored.
 
-# Numerical Checks And Real-Valued Derivatives
+# The Real-Valued Derivative Theorem
 
-Our derivative example above uses host `Float` at the input `0.5`, while over the reals the
-derivative of `exp` is a theorem about the operator table's `exp` arm, at every shape:
+The computations above run in host `Float` at the input `0.5`. Over the reals, the derivative of
+`exp` is a theorem about the `exp` arm of the operator table, at every shape:
 
 ```lean (name := sfmAdjoint)
 -- The theorem covers every real input and cotangent of
@@ -412,16 +402,17 @@ derivative of `exp` is a theorem about the operator table's `exp` arm, at every 
 ```leanOutput sfmAdjoint (whitespace := lax)
 @Op.exp_backward_eq_adjoint : ∀ {s : Shape} (x δ : Tensor ℝ s),
   HasFDerivAt (fun y => ((Op.exp.rule?.get ⋯).forward (y, ())).1)
-      (Op.slopeCLM fun c => Real.exp (Tensor.Rep.get x c)) x ∧
+      (Tensor.slopeCLM fun c => Real.exp (x.get c)) x ∧
     ((Op.exp.rule?.get ⋯).backward (x, ()) (δ, ())).1 =
       (ContinuousLinearMap.adjoint
         (fderiv ℝ (fun y => ((Op.exp.rule?.get ⋯).forward (y, ())).1) x)) δ
 ```
 
-In words, the theorem says two things: the map that multiplies each entry of a tangent by
-`Real.exp` of the input entry is the Fréchet derivative of the arm's forward map at `x`, and the
-arm's backward rule is the adjoint of that derivative for the Euclidean inner product of the
-tensors. Its axiom audit is:
+The theorem says two things. The map that multiplies each entry of a tangent by `Real.exp` of the
+corresponding input entry is the Fréchet derivative of the arm's forward map at `x`, and the arm's
+backward rule is the adjoint of that derivative for the Euclidean inner product of tensors. The
+shape `s` is arbitrary, so the rank-zero shape of the examples is included, and the cotangent `δ` is
+arbitrary, while `grad` uses only the unit seed. Its axioms are:
 
 ```lean (name := sfmAxioms)
 -- Inspect the theorem dependencies separately from
@@ -435,25 +426,20 @@ tensors. Its axiom audit is:
  Quot.sound]
 ```
 
-The audit lists the three standard Lean axioms, with no `sorryAx` or TorchLean-specific axiom.
+These are the three standard Lean axioms, with no `sorryAx` and no TorchLean-specific axiom.
 
-That theorem is about the real-valued proof-layer operation. Connecting it to host Float, CUDA, or
-LibTorch requires the runtime refinement boundary (developed in {ref "runtime-approximation"}[the
-runtime approximation chapter] and applied to the differentiation rules in
-{ref "autograd-proofs"}[the autograd proofs chapter]).
-
-The theorem uses shape `[1]` over `ℝ`, not the executable example's rank-zero `Float` interface.
-Its cotangent `δ` is arbitrary, while `grad` uses only the unit seed.
+The theorem is about the real-valued operation. Relating it to host `Float`, CUDA or LibTorch needs
+the runtime refinement results of {ref "runtime-approximation"}[Runtime Approximation], which
+{ref "autograd-proofs"}[Autograd Proofs] connects to the differentiation rules.
 
 # The Domain Of `log`
 
-In the intended scientific reading, the logarithm is defined for positive arguments, and its
-derivative
+The real logarithm is defined for positive arguments, and its derivative
 
 $$`\frac{d}{dx}\log x=\frac1x`
 
-carries the same hypothesis. Floating-point hardware has no such hypothesis. It has NaN and
-infinity:
+carries the same hypothesis. Floating-point arithmetic has no such hypothesis; it has NaN and
+infinity instead:
 
 ```lean (name := sfmFloatLog)
 -- Direct host arithmetic exposes exceptional values without
@@ -466,14 +452,14 @@ infinity:
 ```
 
 Host floating-point operations and the differentiation transforms follow IEEE 754 on these inputs,
-as PyTorch does, but total real-valued denotations handle them differently.
+as PyTorch does, while total real-valued denotations treat them differently.
 
 At the positive input $`2`, the transform returns the expected value and derivative:
 
 ```lean (name := sfmLogGood)
 -- At a positive argument the value and the derivative
 -- are those of the real logarithm.
-def sfmLog : autograd.Function [] [] :=
+def sfmLog : autograd.TensorFunction [] [] :=
   fun x => Ops.apply .log (x, ())
 
 #eval do
@@ -508,7 +494,7 @@ log -1.000000 = NaN, grad = -1.000000
 log 0.000000 = -inf, grad = inf
 ```
 
-PyTorch applies the same registered $`1/x` backward formula on these inputs:
+PyTorch applies the same $`1/x` backward formula on these inputs:
 
 ```
 >>> # Inspect the registered backward formula at inputs
@@ -521,50 +507,49 @@ PyTorch applies the same registered $`1/x` backward formula on these inputs:
 (tensor(inf, dtype=torch.float64),)
 ```
 
-The value $`-1` is consistent with the registered formula, but it isn't a derivative of the real
-logarithm on its positive domain. Updating parameters from it can hide an invalid forward loss (the
-NaN value is the signal). The real-valued theorems about `log` keep the hypothesis $`x>0`, which
-the runtime doesn't check.
+The value $`-1` is what the formula gives, but it isn't a derivative of the real logarithm, whose
+domain excludes $`-1`. A parameter update computed from it can hide an invalid forward loss; the NaN
+value is the signal. The real-valued theorems about `log` keep the hypothesis $`x>0`, which the
+runtime doesn't check.
 
-A common attempted fix is to write $`\log(x+\epsilon)`. For arbitrary negative $`x` this doesn't
-help, because adding a small positive $`\varepsilon` doesn't make a negative number positive. The
-alternatives that actually work are:
+Writing $`\log(x+\epsilon)` doesn't fix this for arbitrary negative $`x`, because adding a small
+positive $`\varepsilon` doesn't make a negative number positive. The options that work are:
 
 - prove the precondition $`x>0` where the model guarantees it
 - construct a positive quantity (for instance $`\operatorname{softplus}(x)+\varepsilon`) and
   document that you changed the model
 - call a deliberately total operation and state its semantics.
 
-TorchLean provides `safeLog` for models that need the third option. `safeLog` uses a positive real
-argument when its epsilon is positive, and its specification is a definition, not a comment:
+TorchLean provides `safeLogSoftplus` for models that need the third option. Its argument is
+positive whenever its epsilon is, and its specification is a definition:
 
 ```lean (name := sfmSafeLogSpec)
--- Read the transformed argument: safeLog changes the model
--- even at positive inputs.
-#print Activation.safeLog
+-- Read the transformed argument: safeLogSoftplus changes
+-- the model even at positive inputs.
+#print Activation.safeLogSoftplus
 ```
 
 ```leanOutput sfmSafeLogSpec (whitespace := lax)
-def TorchLean.Activation.safeLog : {α : Type} → [inst : Context α] → α →
-  optParam α Context.defaultEpsilon → α :=
+def TorchLean.Activation.safeLogSoftplus : {α : Type} → [inst : Context α] → α →
+  optParam α Algebraic.defaultEpsilon → α :=
 fun {α} [Context α] x ε =>
   MathFunctions.log (Activation.softplus x + ε)
 ```
 
-So $`\operatorname{safelog}(x;\varepsilon)=\log(\operatorname{softplus}(x)+\varepsilon)`, whose
-derivative is $`\operatorname{softplus}'(x)/(\operatorname{softplus}(x)+\varepsilon)`, and both are
-defined for every real $`x` when $`\varepsilon>0`. An arbitrary `Context` or invalid epsilon
-doesn't supply that mathematical guarantee. Here are the runtime operation and the specification
-side by side, at the inputs where raw `log` returns NaN and $`-\infty`:
+So $`\operatorname{safelog}(x;\varepsilon)=\log(\operatorname{softplus}(x)+\varepsilon)`, with
+derivative $`\operatorname{softplus}'(x)/(\operatorname{softplus}(x)+\varepsilon)`, and both are
+defined for every real $`x` when $`\varepsilon>0`. An arbitrary `Context` or an invalid epsilon
+doesn't provide that guarantee. The runtime operation and the specification, side by side at the
+inputs where raw `log` returns NaN and $`-\infty`:
 
 ```lean (name := sfmSafeLog)
 -- Compare the selected runtime rule with the
 -- softplus-plus-epsilon specification.
-def sfmSafeLog : autograd.Function [] [] :=
+def sfmSafeLog : autograd.TensorFunction [] [] :=
   fun x =>
-    Ops.apply .safeLog
+    Ops.apply .safeLogSoftplus
         (x, .data (Ops.dataConst
-          (Tensor.scalar Context.defaultEpsilon)), ())
+          (Tensor.scalar Algebraic.defaultEpsilon)), ())
 
 #eval do
   for x0 in [2.0, -1.0, 0.0] do
@@ -572,7 +557,7 @@ def sfmSafeLog : autograd.Function [] [] :=
     let (g, y) ←
       autograd.grad (σ := []) (α := Float)
         sfmSafeLog x (value := true)
-    let spec := Activation.safeLog x0
+    let spec := Activation.safeLogSoftplus x0
     IO.println s!"x = {x0}"
     IO.println s!"  runtime {y.item}, spec {spec}"
     IO.println s!"  grad {g.item}"
@@ -590,8 +575,8 @@ x = 0.000000
   grad 0.721346
 ```
 
-The runtime and the specification agree to every printed digit, as does the PyTorch
-transcription with the same $`\varepsilon=10^{-6}`:
+The runtime and the specification agree to every printed digit, as does the PyTorch computation
+with the same $`\varepsilon=10^{-6}`:
 
 ```
 # Match the transformed logarithm and epsilon used by the
@@ -611,42 +596,40 @@ safelog(-1.0) = -1.160713  grad = 0.858517
 safelog(0.0) = -0.366511  grad = 0.721346
 ```
 
-The positive-input row also shows that `safeLog` changes the function even where raw logarithm is
-defined: $`\operatorname{safelog}(2)=0.754679`, while $`\log 2=0.693147`. So its softplus
-transformation and epsilon belong in the model definition and in any theorem about it.
+The first row shows that `safeLogSoftplus` changes the function even where the raw logarithm is
+defined: $`\operatorname{safelog}(2)=0.754679`, while $`\log 2=0.693147`. Its softplus
+transformation and epsilon therefore belong in the model definition and in any theorem about it.
 
-One specification distinction is easy to miss here. Mathlib's real `log` and `sqrt` are total
+The specifications have a subtlety of their own. Mathlib's real `log` and `sqrt` are total
 functions: `Real.log 0 = 0`, `Real.log (-x) = Real.log x`, and `Real.sqrt x = 0` for `x ≤ 0`. The
-rounded-real `NF` and `FP32` operations that {ref "runtime-approximation"}[the runtime
-approximation chapter] builds inherit that totalization. They never produce NaN or infinity. So a
-theorem proved about the rounded-real layer says nothing at all about the `NaN` printed above
-unless it states the positivity hypothesis. Executable IEEE behavior lives in FloatLib binary32 and
-in {ref "floats"}[the floats chapter], while real-valued theorems should carry the domain
+rounded-real `NF` and `Rounded format` operations built in {ref "runtime-approximation"}[Runtime
+Approximation] inherit that totalization and never produce NaN or infinity. A theorem about the
+rounded-real layer therefore says nothing about the `NaN` printed above unless it states the
+positivity hypothesis. Executable IEEE behavior is modeled by FloatLib binary32 and described in
+{ref "floats"}[Floating-Point Semantics], and real-valued theorems should carry the domain
 hypotheses they mean.
 
 An inverse-problem loop can test the objective with `Float.isFinite` and reject the proposed
-parameter state instead of updating from an invalid objective.
+parameter state instead of updating from an invalid objective. A finite objective isn't
+necessarily a useful one, though: a very large positive argument, an upstream overflow or later
+arithmetic may need further checks. The real statement that softplus plus a positive epsilon is
+positive is separate from finite-range and accuracy claims about its floating-point
+implementation.
 
-But a finite objective is narrower than a useful one: a very large positive argument, upstream
-overflow, or subsequent arithmetic may need additional checks. So the real statement that softplus
-plus a positive epsilon is positive should be kept separate from finite-range and accuracy claims
-about its floating-point implementation.
+# Several Inputs
 
-# Multiple Inputs
-
-Scientific equations mix parameters with observations. Take the two-argument form of the same
-decay,
+Scientific equations mix parameters with observations. The two-argument form of the same decay,
 
 $$`g(b,x)=e^{-bx},`
 
-whose partial derivatives are $`\partial_b g=-x\,e^{-bx}` and $`\partial_x g=-b\,e^{-bx}`. Packing
-both arguments into one input tensor means `indexAt` pulls out each coordinate along a given axis,
-with the index bounded by the shape:
+has partial derivatives $`\partial_b g=-x\,e^{-bx}` and $`\partial_x g=-b\,e^{-bx}`. With both
+arguments packed into one input tensor, `indexAt` reads each coordinate along a given axis, with
+the index bounded by the shape:
 
 ```lean (name := sfmPair)
 -- Coordinate zero is b and coordinate one is x in this
 -- input interface.
-def sfmDecay : autograd.Function [2] [] :=
+def sfmDecay : autograd.TensorFunction [2] [] :=
   fun input => do
     let b ← Ops.apply
         (.indexAt (s := [2]) ⟨0, by decide⟩ ⟨0, by decide⟩)
@@ -654,8 +637,8 @@ def sfmDecay : autograd.Function [2] [] :=
     let x ← Ops.apply
         (.indexAt (s := [2]) ⟨0, by decide⟩ ⟨1, by decide⟩)
         (input, ())
-    let bx ← nn.functional.mulB (s₁ := [])
-      (s₂ := []) (t := []) b x
+    let bx ← nn.functional.mul (s₁ := [])
+      (s₂ := []) b x
     let u ← Ops.apply .scale
         (bx, .data (Ops.dataConst
           (Tensor.scalar (-1))), ())
@@ -677,7 +660,8 @@ grad (b, x) = [-0.183940, -0.735759]
 -b e^-bx    = -0.735759
 ```
 
-PyTorch agrees, taking the gradient with respect to two leaf tensors instead of two coordinates:
+PyTorch agrees, with the gradient taken with respect to two leaf tensors instead of two
+coordinates:
 
 ```
 >>> # Keep parameter and coordinate as separate leaves to
@@ -688,22 +672,21 @@ PyTorch agrees, taking the gradient with respect to two leaf tensors instead of 
 (tensor(-0.1839, dtype=torch.float64), tensor(-0.7358, dtype=torch.float64))
 ```
 
-Both the `⟨0, by decide⟩` and `⟨1, by decide⟩` arguments have type `Fin` bounded by the axis size,
-so the proof that the coordinate exists is discharged at elaboration time and an out-of-range read
-isn't expressible. What the type doesn't fix is the meaning of the coordinates: shape `[2]` doesn't
-say that position zero is the attenuation parameter and position one the observation. When the
-arguments have different shapes or different physical meaning, a typed input pack is usually the
-clearer choice (and an index selection (`Op.gather` along one axis, with indices from
-`Tensor.selectIndices`) gathers several positions at once when a subset of features is wanted).
-Either way, the feature order should be part of the input interface and its documentation.
+The arguments `⟨0, by decide⟩` and `⟨1, by decide⟩` have a `Fin` type bounded by the axis size, so
+the proof that the coordinate exists is discharged during elaboration and an out-of-range read
+can't be written. The type doesn't fix what the coordinates mean: shape `[2]` doesn't say that
+position zero is the attenuation parameter and position one the observation. When the arguments
+have different shapes or physical meanings, a typed input pack is usually clearer, and
+`Op.gather` along one axis, with indices from `Tensor.selectIndices`, reads several positions at
+once when a subset of features is wanted. Either way, the feature order belongs to the input
+interface and its documentation.
 
-Both partial derivatives are negative, but their meanings differ. The first measures a change in
-the attenuation coefficient with the observation coordinate fixed, while the second changes the
-coordinate with the coefficient fixed. At `[2, 0.5]` their magnitude ratio is four, because the
-corresponding chain-rule factors are `0.5` and `2`. A gradient descent update would also need a
-choice of parameter scaling and units before these two coordinates could be treated as comparable
-step sizes. Their order is fixed by the packed tensor, while the model interpretation fixes which
-coordinates are actually unknowns.
+Both partial derivatives are negative, but they measure different things. The first changes the
+attenuation coefficient with the observation coordinate fixed, and the second changes the
+coordinate with the coefficient fixed. At `[2, 0.5]` their magnitudes differ by a factor of four,
+because the chain-rule factors are `0.5` and `2`. Before a gradient descent step can treat these
+coordinates as comparable, it also needs a choice of parameter scaling and units. The packed tensor
+fixes the order of the coordinates, and the model fixes which of them are unknowns.
 
 # Inverse Problems
 
@@ -720,16 +703,16 @@ L(\theta)=
 \left(f_\theta(x_i)-y_i\right)^2.
 `
 
-In that objective, the factor $`1/N` scales the gradient of every term. We can isolate the effect
-of this reduction by averaging the attenuation values themselves (before introducing residuals or
-unknown parameters), so the next block differentiates a mean output with respect to its three input
-coordinates. Since $`\frac{\partial}{\partial x_i}\frac1N\sum_j f(x_j)=\frac1N f'(x_i)` and
-$`f'(x)=-e^{-2x}`, each coordinate should get $`-e^{-2x_i}/3`:
+The factor $`1/N` scales the gradient of every term. To isolate this reduction before introducing
+residuals or unknown parameters, the next block averages the attenuation values themselves and
+differentiates the mean with respect to its three input coordinates. Since
+$`\frac{\partial}{\partial x_i}\frac1N\sum_j f(x_j)=\frac1N f'(x_i)` and $`f'(x)=-e^{-2x}`, each
+coordinate should get $`-e^{-2x_i}/3`:
 
 ```lean (name := sfmMean)
 -- Isolate mean reduction before adding residual weights
 -- from a fitting objective.
-def sfmBatchMean : autograd.Function [3] [] :=
+def sfmBatchMean : autograd.TensorFunction [3] [] :=
   fun xs => do
     let u ← Ops.apply .scale
         (xs, .data (Ops.dataConst
@@ -756,26 +739,24 @@ grad     = [-0.333333, -0.122626, -0.045112]
 -e^-2x/3 = [-0.333333, -0.122626, -0.045112]
 ```
 
-The offset $`\tfrac1{10}` contributes nothing to any partial derivative, which is the arithmetic
-statement that an additive bias in a forward model is invisible to the gradient with respect to
-inputs. If that offset were the unknown, it would have to be a parameter.
+The offset $`\tfrac1{10}` contributes nothing to any partial derivative: an additive bias in a
+forward model doesn't appear in the gradient with respect to its inputs. If the offset were the
+unknown, it would have to be a parameter.
 
-To fit $`f_\theta`, the optimizer needs derivatives with respect to its parameter pack, as in
-{ref "training-from-scratch"}[the training chapter]. The
-{ref "backend-selection"}[backend planner chapter] explains how the selected runtime records its
-implementation and evidence. Neither choice resolves an ambiguity in the model: if both $`b` and
-$`x` are unknown and observations depend only on their product, different parameter pairs can fit
+This is the derivative of a mean output, not a least-squares parameter gradient. A least-squares
+gradient also includes each residual and a factor of two, and residuals of different signs can
+change its direction. To fit $`f_\theta`, the optimizer needs derivatives with respect to its
+parameter pack, as in {ref "training-from-scratch"}[Training], and
+{ref "backend-selection"}[Backend Selection] explains how the selected runtime records its
+implementation and evidence. Neither resolves an ambiguity in the model itself: if both $`b` and
+$`x` are unknown and the observations depend only on their product, different parameter pairs fit
 equally well.
-
-Our mean block gives a mean-output derivative, not a least-squares parameter gradient. A
-least-squares gradient also includes each residual and a factor of two, and residuals of different
-signs can change its direction.
 
 ## Identifiability And A Flat Direction
 
-Treat both inputs to `sfmDecay` as unknown parameters of a single observation. Its value depends
-on them only through the product $`bx`, so every parameter pair on the hyperbola $`bx=1`
-predicts the same value:
+Treat both inputs of `sfmDecay` as unknown parameters of a single observation. Its value depends on
+them only through the product $`bx`, so every parameter pair on the hyperbola $`bx=1` predicts the
+same value:
 
 ```lean (name := sfmFlat)
 #eval do
@@ -802,33 +783,32 @@ b=4.000000 x=0.250000 g=0.367879 grad=[-0.091970, -1.471518]
 grad . (2, -0.5) = 0.000000
 ```
 
-For any fixed observed target, these three parameter vectors give the same residual and hence the
-same least-squares loss. The last line is the local version of the same fact: the gradient is
+For any observed target, these three parameter vectors give the same residual and hence the same
+least-squares loss. The last line is the local form of the same fact: the gradient is
 $`-e^{-bx}(x,b)`, the tangent to the level curve at $`(b,x)` is $`(b,-x)`, and their inner product
-is $`-e^{-bx}(xb-bx)`. That inner product is zero on paper, and in Float it's zero here as well,
-because the two products cancel with matching finite power-of-two scalings in this example.
+is $`-e^{-bx}(xb-bx)=0`. In `Float` it is zero here as well, because the two products cancel with
+matching power-of-two scalings in this example.
 
-Additional information is needed. If a nonzero $`x` is known, one noiseless observation
-$`y=e^{-bx}>0` already determines $`b=-\log(y)/x`. If both coordinates remain unknown, more
+The three rows share the product `bx` and differ in the individual coordinates. Their gradients
+differ because the level curve has a different tangent at each point, while the predicted
+observation stays `0.367879`. A nonzero gradient therefore doesn't rule out non-identifiability: it
+can point across a level curve while giving no information along it.
+
+Resolving the ambiguity needs more information. If a nonzero $`x` is known, one noiseless
+observation $`y=e^{-bx}>0` determines $`b=-\log(y)/x`. If both coordinates remain unknown, more
 measurements must constrain them independently. In a larger model, the smallest eigenvalue of the
-Gauss-Newton matrix $`J^\top J` can reveal directions to which the predictions are locally
-insensitive (here $`J` is the Jacobian of the observations with respect to the unknown parameters).
-For a single observation, that matrix is an outer product of one vector with itself, hence rank at
-most one and singular for every $`(b,x)`. At $`(0,0)` its rank is zero. A floating-point spectrum
-is evidence about a particular matrix, and a small eigenvalue alone doesn't prove
-non-identifiability. When the model is simple enough to allow one, the proof is the algebraic
-statement that the map $`(b,x)\mapsto f_{b,x}` is not injective, which the printed collision above
-witnesses at one point.
-
-Each row of the collision table has the same product `bx` and different individual coordinates.
-Their gradients differ because the level curve has different tangents at those points, even though
-the predicted observation remains `0.367879`. So a nonzero gradient doesn't rule out
-non-identifiability: it can point across a level curve while giving no information along it.
+Gauss-Newton matrix $`J^\top J`, where $`J` is the Jacobian of the observations with respect to
+the unknown parameters, can reveal directions in which the predictions are locally insensitive.
+For a single observation, that matrix is the outer product of one vector with itself, so it has
+rank at most one and is singular at every $`(b,x)`; at $`(0,0)` its rank is zero. A floating-point
+spectrum is evidence about one particular matrix, and a small eigenvalue alone doesn't prove
+non-identifiability. When the model is simple enough, the proof is the algebraic statement that
+$`(b,x)\mapsto f_{b,x}` is not injective, which the collision above witnesses at one point.
 
 The vanishing directional derivative is local. Moving a finite distance along the straight tangent
-need not stay on the hyperbola, though moving along the hyperbola does. In this example the product
-identity supplies the global ambiguity. A small numerical directional derivative in a larger model,
-without such an identity, would supply only local evidence of weak sensitivity.
+line leaves the hyperbola, while moving along the hyperbola doesn't. Here the product identity
+gives the global ambiguity. In a larger model without such an identity, a small numerical
+directional derivative is only local evidence of weak sensitivity.
 
 # PINN Residuals
 
@@ -836,8 +816,8 @@ For a PDE with differential operator $`\mathcal N`, written as
 
 $$`\mathcal N[u]=0,`
 
-a physics-informed neural network represents the solution by a neural field $`u_\theta(x,t)` and
-minimizes the residual at sampled collocation points,
+a physics-informed neural network {Informal.citep pinn2019}[] represents the solution by a neural
+field $`u_\theta(x,t)` and minimizes the residual at sampled collocation points,
 
 $$`
 L_{\mathrm{PDE}}(\theta)
@@ -846,21 +826,20 @@ L_{\mathrm{PDE}}(\theta)
 \left|\mathcal N[u_\theta](x_i,t_i)\right|^2,
 `
 
-following {Informal.citet pinn2019}[]. Here $`N` is the number of collocation points. Computing
-the objective and optimizing it require derivatives with respect to different variables:
+where $`N` is the number of collocation points. Computing this objective and optimizing it need
+derivatives with respect to different variables:
 
 - derivatives with respect to *input coordinates* build the PDE terms $`u_t`, $`u_x`, $`u_{xx}`
 - derivatives with respect to *parameters* drive the optimizer.
 
-The input-coordinate part is a function transform on a small map, which is what `jacfwd` and
-`hessian` compute. The transport equation gives a residual that can be checked by hand:
-$`u_t+2u_x=0` has the travelling-wave solution $`u(x,t)=e^{x-2t}`, so the real input derivatives
-cancel exactly:
+The input-coordinate part is a function transform of a small map, which is what `jacfwd` and
+`hessian` compute. The transport equation $`u_t+2u_x=0` has the travelling-wave solution
+$`u(x,t)=e^{x-2t}`, so its real input derivatives cancel exactly:
 
 ```lean (name := sfmPinn)
 -- Read spatial and temporal coordinates in the same order
 -- used by the residual.
-def sfmField : autograd.Function [2] [] :=
+def sfmField : autograd.TensorFunction [2] [] :=
   fun input => do
     let x ← Ops.apply
         (.indexAt (s := [2]) ⟨0, by decide⟩ ⟨0, by decide⟩)
@@ -871,8 +850,8 @@ def sfmField : autograd.Function [2] [] :=
     let drift ← Ops.apply .scale
         (t, .data (Ops.dataConst
           (Tensor.scalar (-2))), ())
-    let arg ← nn.functional.addB (s₁ := [])
-      (s₂ := []) (t := []) x drift
+    let arg ← nn.functional.add (s₁ := [])
+      (s₂ := []) x drift
     Ops.apply .exp (arg, ())
 
 #eval do
@@ -887,13 +866,13 @@ def sfmField : autograd.Function [2] [] :=
 ```
 
 Here $`u_x=e^{0.1}=1.105171` and $`u_t=-2e^{0.1}=-2.210342`, so the residual $`u_t+2u_x` is zero,
-and in this case exactly zero in Float as well because the two values differ by a power of two.
-PyTorch's `torch.func.jacfwd` on the same function returns `[1.105171, -2.210342]` and a residual
-of `0.000000`.
+and exactly zero in `Float` as well because the two values differ by a power of two. PyTorch's
+`torch.func.jacfwd` on the same function returns `[1.105171, -2.210342]` and a residual of
+`0.000000`.
 
-Zero residual is a statement about one equation, though, and it's easy to read it as a statement
-about the field. That same $`u` isn't a solution of the diffusion equation $`u_t=u_{xx}`, and the
-second input derivatives say by how much:
+A zero residual is a statement about one equation, not about the field. The same $`u` doesn't solve
+the diffusion equation $`u_t=u_{xx}`, and the second input derivatives give the size of the
+violation:
 
 ```lean (name := sfmHeat)
 -- Use the spatial Hessian entry to test a different
@@ -921,49 +900,48 @@ u_t - u_xx  = -3.315513
 ```
 
 `hessian` returns a `Tensor Float [2, 2]` with rows $`(u_{xx},u_{xt})` and $`(u_{tx},u_{tt})`,
-indexed by the two input coordinates. For this field those are $`u`, $`-2u`, $`-2u`, and $`4u`, the
-powers of the drift coefficient appearing where differentiating $`e^{x-2t}` twice puts them. With a
-zero transport residual and a diffusion residual of $`-3u`, the same field satisfies the transport
-equation but fails the diffusion equation, so the residual must include the intended differential
-operator. That Hessian costs one Hessian-vector product per input coordinate, which is why
-input-coordinate derivatives stay cheap for a two-dimensional domain while parameter-space second
-derivatives don't.
+indexed by the two input coordinates. For this field the entries are $`u`, $`-2u`, $`-2u` and
+$`4u`, the powers of the drift coefficient that differentiating $`e^{x-2t}` twice produces. The
+transport residual is zero and the diffusion residual is $`-3u`, so the field satisfies one equation
+and not the other, and the residual has to encode the intended differential operator. The Hessian
+costs one Hessian-vector product per input coordinate, which is why input-coordinate derivatives
+are cheap on a two-dimensional domain while second derivatives in parameter space aren't.
 
-Its off-diagonal entries agree because both mixed derivatives of this smooth exponential equal
+The off-diagonal entries agree because both mixed derivatives of this smooth exponential equal
 `-2u`. Selecting `[0][0]` extracts `u_xx`, and selecting another entry would define a different
-residual even though all entries have the same scalar type. So the coordinate ordering established
-when the input is unpacked must remain consistent when the differential operator is assembled.
+residual although every entry has the same scalar type. The coordinate order fixed when the input
+is unpacked must therefore be the one used when the differential operator is assembled.
 
-A residual that vanishes at sampled points leaves the behavior between those points unestablished,
-and a PDE solution also has to meet its initial and boundary conditions.
-{ref "scientific-ml-verification"}[The scientific ML verification chapter] explains how a finite
-residual artifact becomes a checked claim and what remains to be established over the domain.
+A residual that vanishes at sampled points says nothing about the field between them, and a PDE
+solution also has to meet its initial and boundary conditions.
+{ref "scientific-ml-verification"}[Scientific ML Verification] explains how a finite residual
+artifact becomes a checked claim and what remains to be established over the domain.
 
-There are no learned parameters in the field example. It checks the coordinate derivatives needed
-to assemble a residual, using a closed-form field whose answers are known. Training a neural field
-adds a separate derivative through that residual with respect to its parameter state. So the
-displayed Hessian is a coordinate Hessian, not the Hessian of a training objective.
+The field above has no learned parameters. It checks the coordinate derivatives needed to assemble
+a residual, using a closed-form field with known answers, and the Hessian shown is a coordinate
+Hessian, not the Hessian of a training objective. Training a neural field adds a derivative of the
+residual with respect to the parameter state.
 
-For that training step, `autograd.model.derivative` evaluates repeated input-directional
-derivatives of a sequential model, and `autograd.model.derivativeVJP` pulls a residual cotangent
-back to the model parameters. A direction tensor with rows `[dx, dx]` selects the second derivative
-in direction `dx`, and rows `[dx, dt]` select a mixed derivative (each row has the input shape). We
-implement them by nesting dual scalars around the existing evaluator and reverse pass, keeping the
-directions and supplied cotangent constant.
+For that step, `autograd.Model.derivative` evaluates repeated input-directional derivatives of a
+sequential model, and `autograd.Model.derivativeBackward` pulls a residual cotangent back to the
+model parameters. A direction tensor with rows `[dx, dx]` selects the second derivative in
+direction `dx`, and rows `[dx, dt]` select a mixed derivative; each row has the input shape. We
+implement both by nesting dual scalars around the existing evaluator and reverse pass, with the
+directions and the supplied cotangent held constant.
 
-Our runnable example trains a tanh MLP on $`u''=-2` over $`[-1,1]`, with zero values at both
-boundaries, and it receives no solution labels:
+The runnable example trains a tanh MLP on $`u''=-2` over $`[-1,1]`, with zero values at both
+boundaries and no solution labels:
 
 ```terminal
 scripts/lake.sh exe torchlean pinn
 ```
 
-In the PINN example, the loss is half the mean squared equation residual plus half the mean squared
-boundary residual. For each equation term, the pullback seed is the residual divided by the
-collocation count. We add the returned parameter gradients to the boundary gradients and pass them
-to `nn.sgdStep`. In the recorded 1,500-step CPU run, this loss fell from `2.244093` to `0.006179`.
-The exact solution $`1-x^2` appears only in the final comparison (it doesn't supply training data).
-As before, these sampled residuals don't establish a uniform PDE guarantee.
+Its loss is half the mean squared equation residual plus half the mean squared boundary residual.
+For each equation term, the pullback seed is the residual divided by the number of collocation
+points. The returned parameter gradients are added to the boundary gradients and passed to
+`nn.sgdStep`. In a 1,500-step CPU run, the objective fell from `2.324871` to `0.008627`. The exact
+solution $`1-x^2` appears only in the final comparison and supplies no training data. As before,
+sampled residuals don't establish a uniform guarantee over the domain.
 
 # Floating-Point Transcendentals
 
@@ -972,7 +950,7 @@ Over the reals,
 $$`e^{a+b}=e^ae^b.`
 
 In floating point the two sides are different programs. Each `exp` call rounds, the product rounds
-again, and the two roundings don't have to land on the same representable number:
+again, and the two roundings needn't land on the same representable number:
 
 ```lean (name := sfmExpIdentity)
 -- Scale the discrepancy for display without changing either
@@ -988,27 +966,27 @@ again, and the two roundings don't have to land on the same representable number
 (888.178420, -888.178420)
 ```
 
-Both differences are one unit in the last place of $`e^2\approx7.389` (scaled by $`10^{18}` so
-they're visible in the output). Their opposite signs show that neither evaluation consistently
-exceeds the other in these two examples. PyTorch reproduces the first one exactly
-(`888.1784197001252` in float64), which is a useful parity observation, though it doesn't establish
-that both dispatched to the same transcendental implementation. A theorem about the real identity
-doesn't specify either floating-point evaluation order, so a proof obligation stated over $`ℝ`
-needs a rounding or refinement step before it says anything about the numbers a run produced.
+Both differences are one unit in the last place of $`e^2\approx7.389`, scaled by $`10^{18}` to make
+them visible. Their opposite signs show that neither evaluation is consistently larger. PyTorch in
+float64 gives the same two values (`888.1784197001252` and `-888.1784197001252`), which is a parity
+observation; it doesn't establish that both dispatch to the same implementation of `exp`. A theorem
+about the real identity specifies neither floating-point evaluation, so a proof obligation stated
+over $`ℝ` needs a rounding or refinement step before it says anything about the numbers a run
+produces.
 
 {Informal.citet goldberg1991}[] explains rounding and evaluation-order effects.
-{Informal.citet flocq2011}[] separates formats from rounding operators in Coq, a
-separation also used in TorchLean's float layer. {Informal.citet boldo2015}[] connects
-rounded-arithmetic proofs to emitted code in CompCert. {ref "floating-point-literature"}[The
-floating-point literature chapter] discusses how TorchLean's layer relates to each of them.
+{Informal.citet flocq2011}[] separates formats from rounding operators in Coq, a separation that
+TorchLean's float layer also uses. {Informal.citet boldo2015}[] connects rounded-arithmetic proofs
+to emitted code in CompCert. {ref "floating-point-literature"}[Rounding Error Analysis] discusses
+how TorchLean's layer relates to each of them.
 
 FloatLib's executable transcendental approximations are deterministic definitions, and
-{ref "fp32-soundness"}[the FP32 soundness chapter] states what has been proved about them. What
-hasn't been proved is a universal correctly-rounded contract. A passing derivative check at
-$`\exp(-2x)` supports that input on that code path, but it doesn't establish accuracy for `exp`,
-`log`, `sin`, or `cos` over all finite bit patterns.
+{ref "fp32-soundness"}[Float32 Soundness] states what has been proved about them. A universal
+correctly-rounded contract hasn't been proved. A passing derivative check at $`\exp(-2x)` supports
+that input on that code path, but it doesn't establish accuracy for `exp`, `log`, `sin` or `cos`
+over all finite bit patterns.
 
-# Parameterization, Reduction, And Arithmetic
+# Variations And Further Reading
 
 Three variations isolate different parts of the model:
 
@@ -1019,8 +997,8 @@ Three variations isolate different parts of the model:
 3. Evaluating the same finite input through FloatLib binary32 and host Float compares different
    arithmetic interpretations of the formula.
 
-Change one choice at a time and update the independent derivative calculation with it, just as
-the inner-scaling example changed both the exponential argument and its chain-rule factor.
+Change one choice at a time and update the independent derivative calculation with it, as the
+inner-coefficient example changed both the exponential argument and its chain-rule factor.
 
 Sources and further reading:
 
@@ -1029,7 +1007,7 @@ Sources and further reading:
 - {src "TorchLean/NN/Functional.lean"}[`TorchLean/NN/Functional.lean`], the
   `nn.functional` primitives
 - {src "TorchLean/Tensor/Layers/Activation.lean"}[`Activation.lean`], the `softplus` and
-  `safeLog` specifications
+  `safeLogSoftplus` specifications
 - {Informal.citet baydin2018}[] on automatic differentiation, and {Informal.citep pytorch2019}[]
   for the framework the comparisons above use
 - {Informal.citet pinn2019}[] for the residual objective

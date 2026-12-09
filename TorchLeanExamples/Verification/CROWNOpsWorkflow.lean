@@ -7,7 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.PPO.ActorCritic
-public import TorchLean.Verify.Lowering
+public import TorchLean.NN.Sequential.Execution
+public import TorchLean.Verify.CROWN.Arithmetic
 public import TorchLeanExamples.Verification.BoundArithmetic
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
@@ -18,8 +19,8 @@ public import TorchLean.NN.Training.Reporting
 
 Running CROWN end-to-end on small TorchLean graphs.
 
-We lower each TorchLean program to a graph of registered operators, import it with its payload
-(`IR.LoweredModel.toImported`) and run:
+We lower each TorchLean program to a graph of registered operators with its payload
+(`IR.LoweredGraph`) and run:
 - IBP on the operator graph (`TorchLean.CROWN.Op.runIBP`)
 - CROWN output bounds on the operator graph (`TorchLean.CROWN.Op.outputBoxCROWN?`)
 - objective-dependent backward CROWN on the operator graph
@@ -44,14 +45,15 @@ Run:
 @[expose] public section
 
 
-namespace TorchLean.Examples.CROWNOpsWorkflow
+namespace TorchLeanExamples.Verification.CROWNOpsWorkflow
+open TorchLean
 
 open Tensor nn
 
 open CROWN.Graph
 open CROWN
 
-namespace Softmax
+namespace LinearSoftmax
 
 /-- TorchLean model: `Linear -> Softmax`. -/
 def model : nn.Sequential [2] [3] :=
@@ -63,11 +65,11 @@ def model : nn.Sequential [2] [3] :=
 
 /-- Print the softmax probability bounds of `box` under `tag`, with the margin lower bound
 `lo(p₀) - hi(p₁)` rounded down. Fails unless `box` has dimension 3, the softmax output size. -/
-def print {α : Type} [Storage α] [Context α] [ToString α]
+def printBounds {α : Type} [Storage α] [Context α] [ToString α]
     [BoundOps α] (tag : String) (box : FlatBox α) : IO Unit := do
   if hDim : box.dim = 3 then
-    let loY : Tensor α [3] := box.loAsDim hDim
-    let hiY : Tensor α [3] := box.hiAsDim hDim
+    let loY : Tensor α [3] := (box.cast hDim).lo
+    let hiY : Tensor α [3] := (box.cast hDim).hi
     IO.println s!"[{tag}] p lo = {pretty loY}"
     IO.println s!"[{tag}] p hi = {pretty hiY}"
     let margin := BoundOps.subDown
@@ -75,6 +77,10 @@ def print {α : Type} [Storage α] [Context α] [ToString α]
     IO.println s!"[{tag}] margin(p0 - p1) = {margin}"
   else
     throw <| IO.userError s!"[{tag}] unexpected output dim {box.dim} (expected 3)"
+
+end LinearSoftmax
+
+namespace Softmax
 
 /--
 Run the softmax workflow under the scalar backend `α`: lower `model` with fixed weights to verifier
@@ -86,7 +92,7 @@ def run {α : Type} [Storage α] [Context α] [ToString α]
   IO.println "== Workflow 1: linear -> softmax (vector) =="
   let cast : Float → α := ofFloat
 
-  let params : TensorPack α (nn.Sequential.stateShapes model) :=
+  let params : TensorPack α (nn.Sequential.stateShapes LinearSoftmax.model) :=
     Pack.nil
       |>.snoc
         (Tensor.map cast ([[1.0, -0.5], [0.2, 0.7], [-0.3, 0.1]] : Tensor Float [3, 2]))
@@ -94,58 +100,61 @@ def run {α : Type} [Storage α] [Context α] [ToString α]
         (Tensor.map cast ([0.1, -0.2, 0.0] : Tensor Float [3]))
 
   let lowered ← IO.ofExcept <|
-    IR.lowerForward (α := α) (nn.Sequential.forward model (α := α)) params
+    IR.lowerForward (α := α) (nn.Sequential.forward LinearSoftmax.model (α := α)) params
 
   IO.println s!"lowered IR nodes: {lowered.graph.nodes.size}"
-  let imported := lowered.toImported
 
   let x0 : Tensor α [2] := Tensor.map cast ([0.2, -0.1] : Tensor Float [2])
   let eps : α := ofFloat 0.05
-  let xB : FlatBox α := FlatBox.lInfBall (α := α) x0 eps
+  let xB : FlatBox α := FlatBox.linfBox (α := α) x0 (Tensor.full [2] eps)
 
   -- IBP
-  let boxes := imported.runIBP xB
-  let outB ← IO.ofExcept (imported.outputBox? boxes)
-  print "IBP" outB
+  let table := Op.IntervalTable.ibp lowered.graph lowered.payload xB
+  let outB ← IO.ofExcept (BoundRun.outputBox lowered.graph table.boxes)
+  LinearSoftmax.printBounds "IBP" outB
 
   -- CROWN output bounds.
-  let outC ← IO.ofExcept (imported.outputBoxCROWN? xB)
-  print "CROWN" outC
+  let outC ← IO.ofExcept (Op.outputBoxCROWN? lowered.graph lowered.payload xB)
+  LinearSoftmax.printBounds "CROWN" outC
 
   -- Backward/dual CROWN for the margin objective: p0 - p1.
   let objV : Tensor α [3] := Tensor.map cast ([1.0, -1.0, 0.0] : Tensor Float [3])
-  let obj : FlatTensor α := { n := 3, v := objV }
+  let obj : FlatTensor α := ⟨3, objV⟩
   let outObjective ←
-    match imported.backwardObjectiveBox? boxes xB obj with
+    match Op.backwardObjectiveBox? table obj with
     | .ok result => pure result
     | .error msg => throw <| IO.userError s!"[CROWN-backward] {msg}"
   if outObjective.dim != 1 then
     throw <| IO.userError
       s!"[CROWN-backward] unexpected output dim {outObjective.dim} (expected 1)"
-  let loM : α := getAtOrZero outObjective.lo [0]
-  let hiM : α := getAtOrZero outObjective.hi [0]
+  let loM : α := getAtOrZero outObjective.box.lo [0]
+  let hiM : α := getAtOrZero outObjective.box.hi [0]
   IO.println s!"[CROWN-backward] margin lo = {loM}"
   IO.println s!"[CROWN-backward] margin hi = {hiM}"
 
 end Softmax
 
-namespace Loss
+namespace LinearMSE
 
 /-- TorchLean forward program computing
 $\widehat{y}=\operatorname{linear}(x)$ and
 $\operatorname{mse\_loss}(\widehat{y},\mathrm{target})$, returning a scalar. Its inputs are the
 weight, the bias, the target and `x`, in that order. -/
-def model {α : Type} [Storage α] [Context α] :
+def program {α : Type} [Storage α] [Context α] :
     Program α [[2, 2], [2], [2], [2]] [] :=
   fun {m} _ _ =>
     fun w b target x =>
       (do
         let yhat ← functional.linear
           (m := m) (α := α)
-          (leadingShape := []) (inDim := 2) (outDim := 2) w b x
-        Ops.apply (m := m) (α := α) (.mseLoss (s := [2]))
+          (leadingShape := []) (inDim := 2) (outDim := 2) x w (some b)
+        Ops.apply (m := m) (α := α) (.mseLoss (s := [2]) .mean)
           (yhat, target, ())
         : m (Ops.Ref (m := m) (α := α) []))
+
+end LinearMSE
+
+namespace Loss
 
 /--
 Run the MSE-loss workflow under the scalar backend `α`: lower `model` with fixed weights and target
@@ -167,41 +176,40 @@ def run {α : Type} [Storage α] [Context α] [ToString α]
         (Tensor.map cast ([0.0, 1.0] : Tensor Float [2]))
 
   let lowered ← IO.ofExcept <|
-    IR.lowerForward (α := α) (model (α := α)) params
+    IR.lowerForward (α := α) (LinearMSE.program (α := α)) params
 
   IO.println s!"lowered IR nodes: {lowered.graph.nodes.size}"
-  let imported := lowered.toImported
 
   let x0 : Tensor α [2] := Tensor.map cast ([0.3, -0.4] : Tensor Float [2])
   let eps : α := ofFloat 0.05
-  let xB : FlatBox α := FlatBox.lInfBall (α := α) x0 eps
+  let xB : FlatBox α := FlatBox.linfBox (α := α) x0 (Tensor.full [2] eps)
 
   -- IBP
-  let boxes := imported.runIBP xB
-  let outB ← IO.ofExcept (imported.outputBox? boxes)
+  let table := Op.IntervalTable.ibp lowered.graph lowered.payload xB
+  let outB ← IO.ofExcept (BoundRun.outputBox lowered.graph table.boxes)
   if outB.dim != 1 then
     throw <| IO.userError s!"[IBP] unexpected output dim {outB.dim} (expected 1)"
-  IO.println s!"[IBP] loss lo = {pretty outB.lo}"
-  IO.println s!"[IBP] loss hi = {pretty outB.hi}"
+  IO.println s!"[IBP] loss lo = {pretty outB.box.lo}"
+  IO.println s!"[IBP] loss hi = {pretty outB.box.hi}"
 
   -- CROWN output bounds on the scalar loss.
-  let outC ← IO.ofExcept (imported.outputBoxCROWN? xB)
+  let outC ← IO.ofExcept (Op.outputBoxCROWN? lowered.graph lowered.payload xB)
   if outC.dim != 1 then
     throw <| IO.userError s!"[CROWN] unexpected output dim {outC.dim} (expected 1)"
-  IO.println s!"[CROWN] loss lo = {pretty outC.lo}"
-  IO.println s!"[CROWN] loss hi = {pretty outC.hi}"
+  IO.println s!"[CROWN] loss lo = {pretty outC.box.lo}"
+  IO.println s!"[CROWN] loss hi = {pretty outC.box.hi}"
 
   -- Backward/dual CROWN for the loss objective itself (obj = 1).
-  let obj : FlatTensor α := { n := 1, v := Tensor.full [1] 1 }
+  let obj : FlatTensor α := ⟨1, Tensor.full [1] 1⟩
   let outObjective ←
-    match imported.backwardObjectiveBox? boxes xB obj with
+    match Op.backwardObjectiveBox? table obj with
     | .ok result => pure result
     | .error msg => throw <| IO.userError s!"[CROWN-backward] {msg}"
   if outObjective.dim != 1 then
     throw <| IO.userError
       s!"[CROWN-backward] unexpected output dim {outObjective.dim} (expected 1)"
-  IO.println s!"[CROWN-backward] loss lo = {pretty outObjective.lo}"
-  IO.println s!"[CROWN-backward] loss hi = {pretty outObjective.hi}"
+  IO.println s!"[CROWN-backward] loss lo = {pretty outObjective.box.lo}"
+  IO.println s!"[CROWN-backward] loss hi = {pretty outObjective.box.hi}"
 
 end Loss
 
@@ -218,8 +226,8 @@ CLI entry point of `scripts/lake.sh exe verify -- torchlean-crown-ops`. Its one 
 Missing bounds or unexpected output dimensions fail the command.
 -/
 def main (args : List String) : IO Unit :=
-  BoundArithmetic.run
+  BoundArithmetic.runWorkflow
     "TorchLean → IR → IBP + CROWN (ops: softmax/mse_loss)" args
     (@run)
 
-end TorchLean.Examples.CROWNOpsWorkflow
+end TorchLeanExamples.Verification.CROWNOpsWorkflow

@@ -46,9 +46,9 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 
 /--
 The importance ratio `exp(newLogProb - oldLogProb)` with the difference and the exponential
-checked, the checked form of `TorchLean.RL.PolicyGradient.ratio`. In binary32 it fails once the
-log-ratio passes about 88.72, where the exponential overflows, while a log-ratio of -104 rounds to
-0 and passes.
+checked, the checked form of `TorchLean.RL.PolicyGradient.importanceRatio`. In binary32 it fails
+once the log-ratio passes about 88.72, where the exponential overflows, while a log-ratio of -104
+rounds to 0 and passes.
 -/
 def importanceRatio
     [ExecFloat.Backend.PolicyFor (Configured.Family format code plan)]
@@ -80,11 +80,11 @@ def ppoClippedObjective
   let one : Value := (1 : Value)
   let lo ← sub "ppoClip/sub(1,eps)" one clipEps
   let hi ← add "ppoClip/add(1,eps)" one clipEps
-  let clippedLo ← max "ppoClip/max(lo,ratio)" lo ratio
-  let clippedRatio ← min "ppoClip/min(hi,clippedLo)" hi clippedLo
+  let clippedLo ← Checked.max "ppoClip/max(lo,ratio)" lo ratio
+  let clippedRatio ← Checked.min "ppoClip/min(hi,clippedLo)" hi clippedLo
   let unclipped ← mul "ppoClip/mul(ratio,advantage)" ratio advantage
   let clipped ← mul "ppoClip/mul(clippedRatio,advantage)" clippedRatio advantage
-  min "ppoClip/min(unclipped,clipped)" unclipped clipped
+  Checked.min "ppoClip/min(unclipped,clipped)" unclipped clipped
 
 
 end Checked

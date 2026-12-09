@@ -31,7 +31,7 @@ theorem Node.plan?_eq_some {policy : KernelPolicy} {impls : Array Implementation
     {n : Node} {k : PlannedNodeKernel} (h : n.plan? policy impls id = .ok (some k)) :
     ∃ (ins outs : List Port) (o : Op ins outs) (refs : Array Ref) (pk : PlannedKernel),
       n = .op ⟨ins, outs, o⟩ refs ∧ planOp policy impls o = .ok pk ∧
-      k = { nodeId := id, op := pk.op, capsule := pk.capsule } := by
+      k = { toPlannedKernel := pk, nodeId := id } := by
   unfold Node.plan? at h
   split at h
   · simp [pure, Except.pure] at h
@@ -87,7 +87,7 @@ theorem Graph.plan_sound {g : Graph} {policy : KernelPolicy} {availability : Ava
     ∃ (ins outs : List Port) (o : Op ins outs) (refs : Array Ref),
       g.nodes[k.nodeId]? = some (.op ⟨ins, outs, o⟩ refs) ∧ k.op = Op.encode ⟨ins, outs, o⟩ ∧
       Implementation.Offers (availability.filter impls) o k.capsule ∧ k.capsule.op = k.op ∧
-      k.capsule.admissible policy = true := by
+      k.capsule.isAdmissible policy = true := by
   unfold Graph.plan at h
   cases hc : g.check with
   | error e => simp [hc, bind, Except.bind] at h

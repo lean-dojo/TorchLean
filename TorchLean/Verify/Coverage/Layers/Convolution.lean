@@ -13,15 +13,15 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the convolutions of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. The theorems are declared in the namespace `TorchLean.Coverage.Layers`,
-which every module under `TorchLean/Verify/Coverage/Layers/` shares.
+`TorchLean.Op.rule?`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Layers
+namespace TorchLean
 
 #roundoff_coverage
   layers := Op.conv, Op.convTranspose
 
-end TorchLean.Coverage.Layers
+end TorchLean

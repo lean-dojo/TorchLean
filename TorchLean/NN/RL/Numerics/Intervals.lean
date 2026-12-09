@@ -13,23 +13,25 @@ public import TorchLean.NN.RL.Numerics.Types
 
 This module evaluates the return, TD residual, GAE and PPO formulas of the checked RL numerics in
 FloatLib's outward-rounded intervals over a configured binary format. The intervals are
-executable diagnostics. They don't replace the exact RL specs, but they flag overflow, invalid
+executable diagnostics. They do not replace the RL specs, but they flag overflow, invalid
 endpoints and unstable recurrences.
 
-We wrote each interval form by hand from its checked counterpart, branch for branch, with point
-intervals for the scalars and FloatLib's outward-rounded operations for the arithmetic. The PPO
-form is the one that departs. `Checked.ppoClippedObjective` takes the `min` of the two products,
-and `ppoClippedObjectiveInterval` returns the hull of their enclosures, which covers the larger
-product too. At a ratio of 1.5, an advantage of 1 and `clipEps` 0.2 the objective is 1.2, and the
-hull runs from about 1.2 to 1.5.
+The return, TD residual and GAE forms are the `RL.LabelledArithmetic` programs that also define
+their `RL` specs and checked forms, run in `intervalArithmetic`: point intervals for the inputs and
+FloatLib's outward-rounded operations for the arithmetic, branch for branch. The PPO form is
+written by hand and is the one that departs. `Checked.ppoClippedObjective` takes the `min` of the
+two products, and `ppoClippedObjectiveInterval` returns the hull of their enclosures, which covers
+the larger product too. At a ratio of 1.5, an advantage of 1 and `clipEps` 0.2 the objective is
+1.2, and the hull runs from about 1.2 to 1.5.
 
 ## Main declarations
 
+* `intervalArithmetic`: the interval arithmetic of the recurrences.
 * `discountedBackupInterval`, `tdResidualInterval` and `ppoClippedObjectiveInterval`:
   the interval forms of the scalar formulas.
 * `discountedReturnsIntervals` and `gaeIntervals`: the interval forms
   of the recurrences.
-* `returnsWithinIntervals`: the executable check that computed returns lie in their intervals.
+* `isReturnVectorEnclosed`: the executable check that computed returns lie in their intervals.
 
 References:
 - IEEE Std 1788-2015, "IEEE Standard for Interval Arithmetic", for interval arithmetic semantics:
@@ -67,11 +69,22 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 -/
 
 /--
-Outward-rounded interval for the one-step discounted backup: the reward's point interval at a
-terminal step, otherwise the interval sum of the reward and `gamma * bootstrap`.
+The outward-rounded interval arithmetic of the RL recurrences: an input is its point interval and
+each operation is FloatLib's outward-rounded interval operation. It checks nothing and ignores the
+labels, so it always returns an interval, where the checked arithmetic can fail.
+-/
+def intervalArithmetic : RL.LabelledArithmetic.WithSub Id Value (Interval Value) where
+  lift := Binary.Interval.point
+  check _ _ x := pure x
+  add _ _ x y := pure (Binary.Interval.add x y)
+  mul _ _ x y := pure (Binary.Interval.mul x y)
+  sub _ _ x y := pure (Binary.Interval.sub x y)
 
-As in `Checked.discountedBackup`, a terminal step does not read `gamma` or `bootstrap`. The interval
-form always returns an interval, where the checked form can fail.
+/--
+Outward-rounded interval for the one-step discounted backup, `RL.discountedBackup` in
+`intervalArithmetic`: the reward's point interval at a terminal step, otherwise the interval sum of
+the reward and `gamma * bootstrap`. As in `Checked.discountedBackup`, a terminal step does not read
+`gamma` or `bootstrap`.
 
 Reference:
 - Sutton and Barto, *Reinforcement Learning: An Introduction* (2nd ed., 2018), eq. (3.9), the
@@ -79,19 +92,12 @@ Reference:
 -/
 def discountedBackupInterval
     (reward gamma bootstrap : Value) (done : Bool) : Interval Value :=
-  if done then
-    Binary.Interval.point reward
-  else
-    let r : Interval Value := Binary.Interval.point reward
-    let prod : Interval Value :=
-      Binary.Interval.mul
-        (Binary.Interval.point gamma)
-        (Binary.Interval.point bootstrap)
-    Binary.Interval.add r prod
+  intervalArithmetic.discountedBackup "discountedBackup" reward gamma
+    (Binary.Interval.point bootstrap) done
 
 /--
-Outward-rounded interval for the TD residual: `discountedBackupInterval` minus the value's point
-interval, the interval form of `Checked.tdResidual`.
+Outward-rounded interval for the TD residual, `RL.tdResidual` in `intervalArithmetic`: the interval
+backup of the next value minus the value's point interval.
 
 Reference:
 - Sutton and Barto, *Reinforcement Learning: An Introduction* (2nd ed., 2018), eq. (6.5), the TD
@@ -99,9 +105,7 @@ Reference:
 -/
 def tdResidualInterval
     (value reward gamma nextValue : Value) (done : Bool) : Interval Value :=
-  let target : Interval Value := discountedBackupInterval reward gamma nextValue done
-  Binary.Interval.sub target
-    (Binary.Interval.point value)
+  intervalArithmetic.tdResidual "tdResidual" value reward gamma nextValue done
 
 /--
 The hull of the outward-rounded enclosures of `ratio * A` and `clip ratio * A`, which contains the
@@ -130,15 +134,18 @@ def ppoClippedObjectiveInterval
   Binary.Interval.hull unclipped clipped
 
 /--
-Outward-rounded intervals for fixed-horizon discounted returns, built from the point intervals of
-`gamma`, the rewards and `bootstrap`.
+Outward-rounded intervals for fixed-horizon discounted returns, `RL.discountedReturns` in
+`intervalArithmetic`, built from the point intervals of `gamma`, the rewards and `bootstrap`. With
+`dones := some d` a step `i` where `d[i]` holds is terminal and gets its reward's point interval,
+as `discountedBackupInterval` branches.
 
 FloatLib's interval soundness lemmas (`add_sound` and `mul_sound` in
 `FloatLib.Floats.Formats.BinaryInterchange.Configured.Interval.Proof`) take valid operands with
 finite endpoints, so the entries enclose the real return recursion when every leaf is finite and
-every interval of the scan is valid. No theorem about the whole recursion is proved here. A
-non-finite leaf gives an infinite or invalid endpoint, which this executable diagnostic exposes
-when run alongside `Checked.discountedReturns`.
+every interval of the scan is valid, as `realMem_discountedReturnsIntervals` in
+`TorchLean.Verify.RuntimeApprox.RL.Intervals` proves. A non-finite leaf gives an infinite or
+invalid endpoint, which this executable diagnostic exposes when run alongside
+`Checked.discountedReturns`.
 
 Reference:
 - Sutton and Barto, *Reinforcement Learning: An Introduction* (2nd ed., 2018), eqs. (3.8) and
@@ -146,23 +153,18 @@ Reference:
 -/
 def discountedReturnsIntervals {n : Nat}
     (gamma : Value) (rewards : Tensor Value [n])
-    (bootstrap : Value := (0 : Value)) :
+    (bootstrap : Value := (0 : Value)) (dones : Option (Tensor Bool [n]) := none) :
     Tensor (Interval Value) [n] :=
-  let gammaInterval := Binary.Interval.point gamma
-  Tensor.scanr (fun reward future =>
-    Binary.Interval.add
-      (Binary.Interval.point reward)
-      (Binary.Interval.mul gammaInterval future))
-    (Binary.Interval.point bootstrap) rewards
+  intervalArithmetic.discountedReturns gamma rewards bootstrap dones
 
 /--
 Outward-rounded intervals for fixed-horizon $\operatorname{GAE}(\lambda)$ with separate
-termination and boundary masks, branching as `Checked.gae` does: a
+termination and boundary masks, `RL.gae` in `intervalArithmetic`, branching as `Checked.gae` does: a
 terminated step drops the bootstrap value and a boundary stops the recursion, so no unused interval
 is multiplied by zero.
 
 It is a numerical diagnostic for the checked GAE and encloses the real recursion under the same
-conditions as `discountedReturnsIntervals`.
+conditions as `discountedReturnsIntervals` (`realMem_gaeIntervals`).
 
 Reference:
 - Schulman et al., "High-Dimensional Continuous Control Using Generalized Advantage Estimation"
@@ -173,21 +175,14 @@ def gaeIntervals {n : Nat}
     (rewards values nextValues : Tensor Value [n])
     (terminated boundaries : Tensor Bool [n]) :
     Tensor (Interval Value) [n] :=
-  let indices : Tensor (Fin n) [n] := Tensor.ofFn id
-  let discount := Binary.Interval.mul (Binary.Interval.point gamma) (Binary.Interval.point lam)
-  Tensor.scanr (fun idx advNext =>
-    let delta := tdResidualInterval values[idx] rewards[idx] gamma nextValues[idx]
-      terminated[idx]
-    if boundaries[idx] then delta
-    else Binary.Interval.add delta (Binary.Interval.mul discount advNext))
-    (Binary.Interval.point 0) indices
+  intervalArithmetic.gae gamma lam rewards values nextValues terminated boundaries
 
 /--
 Executable check that every `returns[i]` lies inside `intervals[i]` in the configured scalar
 order, used as a regression check in examples and tests. The interval soundness lemmas are
 FloatLib's (`FloatLib.Floats.Formats.BinaryInterchange.Configured.Interval.Proof`).
 -/
-def returnsWithinIntervals {n : Nat}
+def isReturnVectorEnclosed {n : Nat}
     (returns : Tensor Value [n])
     (intervals : Tensor (Interval Value) [n]) : Bool :=
   (List.finRange n).all fun i =>

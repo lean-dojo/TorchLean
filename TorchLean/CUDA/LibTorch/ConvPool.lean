@@ -31,14 +31,13 @@ public import TorchLean.CUDA.LibTorch.Trusted
 
 Foreign-function declarations for TorchLean's transposed convolution and pooling over float32 or
 float64 buffers, forward and backward, implemented in `csrc/libtorch/conv_pool.cpp`. Inputs and
-outputs are unbatched channels-first row-major tensors in `LibTorch.Buffer` values, and every
-result has the dtype of its input. Spatial extents, kernel extents, strides and padding cross the
-FFI boundary as `Array Nat` values of one common length from one to three, with positive kernel
-extents and strides. The grouped convolution over a batch is `Buffer.conv` with
-`Buffer.convBackward`.
+outputs are unbatched channels-first row-major tensors in `LibTorch.Buffer` values, and every result
+has the dtype of its input. Spatial extents, kernel extents, strides and padding cross the FFI
+boundary as `Array Nat` values of one common length from one to three, with positive kernel extents
+and strides. The grouped convolution over a batch is `Buffer.conv` with `Buffer.convBackward`.
 
-Each pooling output axis has the extent that `Pool.outSpatial` gives it: the floor-mode
-window count, or zero for an empty input axis or for padding above half the kernel.
+Each pooling output axis has the extent that `Shape.Window.poolOutputSpatial` gives it: the
+floor-mode window count, or zero for an empty input axis or for padding above half the kernel.
 -/
 
 @[expose] public section

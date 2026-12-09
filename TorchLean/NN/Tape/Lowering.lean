@@ -21,26 +21,25 @@ pairs such a graph with the proof that every node satisfies the local adjointnes
 global backpropagation theorem. The lowering `Tape.GraphData.toTape` of `TorchLean.NN.TypedGraph`
 places the stored VJP into each runtime node's `backward` closure.
 
-## What is proved here
+## Main results
 
 - Forward-pass correspondence: `Tape.GraphData.toTape` produces the same values as
   `Tape.GraphData.eval`. Its `ctx_eq_eval` and `values_eq` lemmas show that the returned context
   and runtime tape store those values in the same order.
-- Backward-pass correspondence: `GraphData.backpropAllCtx` of
-  `TorchLean.NN.TypedGraph.Data` is the graph's full reverse program, and
-  `BackwardGraph` proves that the runtime dense reverse loop `Tape.backwardDenseFrom` computes it
-  on a lowered tape (`GraphData.backwardDenseFrom_toTape`). This is an implementation-equivalence
-  result. For a proof-carrying graph `g` it combines with `Tape.Graph.jvpCtx_backpropCtx_adjoint`,
-  stated on `g.toData`, to give derivative correctness.
+- Backward-pass correspondence: `GraphData.backpropAllCtx` of `TorchLean.NN.TypedGraph.Data` is the
+  graph's full reverse program, and `BackwardGraph` proves that the runtime dense reverse loop
+  `Tape.backwardDenseFrom` computes it on a lowered tape (`GraphData.backwardDenseFrom_toTape`).
+  This is an implementation-equivalence result, valid at any carrier with `Add`. For a
+  proof-carrying graph `g` it combines with `Tape.Graph.jvpCtx_backpropCtx_adjoint`, stated on
+  `g.toData`, and over `ℝ`, where every node's JVP is the Fréchet derivative of its forward map,
+  it gives the adjoint of the derivative (`TorchLean.NN.Tape.Lowering.FDeriv`).
 
-Lowered nodes emit contributions only to earlier node ids (`pid < id`, recorded as
-`BackwardPidsLt`), so a reverse sweep in decreasing id order has collected every contribution to a
-node before it visits that node.
+A lowered node's parents are the ids of its input context, the nodes before it, and at its own
+id it sends the contributions of its `backward` to them unchanged (`NodeData.toNode_contributions`).
 
 ## PyTorch correspondence / citations
-PyTorch's eager autograd engine builds the same structure internally: an executable tape whose
-nodes carry backward closures.
-https://pytorch.org/docs/stable/autograd.html
+PyTorch's eager autograd engine builds the same structure internally: an executable tape whose nodes
+carry backward closures. https://pytorch.org/docs/stable/autograd.html
 -/
 
 @[expose] public section
@@ -72,29 +71,13 @@ theorem Result.pure_eq_ok {β : Type} (a : β) : (pure a : Result β) = Except.o
 theorem Result.throw_eq_error {β : Type} (e : String) :
     (throw e : Result β) = Except.error e := rfl
 
-/--
-Backward closures of `t` only point backwards: every contribution that the node stored at `id`
-emits on a successful `backward` call targets a node id strictly smaller than `id`.
-
-A reverse sweep in decreasing id order has therefore received every contribution to a node by the
-time it visits that node. The proofs use the invariant to keep the contributions of prefix nodes
-inside the prefix (`Tape.backwardDenseFromStep_addNode_push`).
-`GraphData.backwardPidsLt_toTape` establishes it for lowered tapes, including those of
-proved graphs, which lower through `Graph.toData`.
--/
-def Tape.BackwardPidsLt {α : Type} [Storage α] (t : Tape (SomeTensor α)) : Prop :=
-  ∀ id (n : Node (SomeTensor α)), t.getNode? id = some n →
-    ∀ (d : SomeTensor α) (contribs : Array (Nat × SomeTensor α)),
-      n.backward d = .ok contribs →
-        ∀ {pid : Nat} {pg : SomeTensor α}, (pid, pg) ∈ contribs → pid < id
-
 /-- Each entry of `TensorPack.erase` carries the shape recorded at its position of `ss`. -/
 theorem TensorPack.shape_getElem_erase {α : Type} [Storage α] {ss : List Shape}
     (xs : TensorPack α ss) {i : Nat} (hi : i < ss.length) :
     ((TensorPack.erase (α := α) (ss := ss) xs)[i]'(by
         simpa [TensorPack.size_erase] using hi)).shape =
       ss.get ⟨i, hi⟩ := by
-  simpa [SomeTensor.ofTensor] using congrArg SomeTensor.shape
+  simpa [SomeTensor.ofTensor] using congrArg SomeTensorOf.shape
     (TensorPack.get_erase (α := α) (ss := ss) xs ⟨i, hi⟩)
 
 /-- `addLeaves` grows the tape by exactly `Γ.length` nodes. -/
@@ -163,6 +146,20 @@ theorem Tape.NodeData.toNode_backward_of_ne {α : Type} {Δ : Type} [Storage α]
     (toNode (α := α) name node ctx d).backward v =
       .error "autograd: upstream gradient shape mismatch" := by
   simp only [toNode, h, dite_false]
+
+/-- At the id after its context's, `Γ.length`, the lowered node sends the contributions of its
+`backward` to the context's ids unchanged. -/
+theorem Tape.NodeData.toNode_contributions {α : Type} {Δ : Type} [Storage α] {Γ : List Shape}
+    {τ : Shape} (name : Option String) (node : NodeData α Δ Γ τ)
+    (ctx : TensorPack α Γ) (d : Δ) (v : SomeTensor α) :
+    (toNode (α := α) name node ctx d).contributions Γ.length v =
+      (toNode (α := α) name node ctx d).backward v := by
+  unfold Node.contributions
+  by_cases h : v.shape = τ
+  · rw [toNode_backward_of_shape name node ctx d v h, Result.bind_ok]
+    exact Node.resolve_of_parents_eq_range rfl le_rfl fun c hc => by
+      simpa using TensorPack.mem_eraseIndexed_lt (ss := Γ) _ 0 (pid := c.1) (pg := c.2) hc
+  · rw [toNode_backward_of_ne name node ctx d v h, Result.bind_error]
 
 /-!
 ### Forward-pass correspondence

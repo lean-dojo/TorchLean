@@ -88,11 +88,17 @@ theorem bufferOfFn_size
   · intro index hIndex
     simp only [semanticValues, USize.ofNatLT_toNat]
 
+end TorchLean.Native
+
+namespace TorchLean.Storage
+open TorchLean.Native
+universe u
+
 /--
 The storage gather observes as `Array.ofFn` when every copied source entry
 agrees with the semantic finite-index function.
 -/
-theorem _root_.TorchLean.Storage.toArray_gather
+theorem toArray_gather
     {α : Type u} [storage : Storage α]
     (source : storage.Buffer)
     (length : Nat) (bound : USize)
@@ -133,7 +139,7 @@ theorem _root_.TorchLean.Storage.toArray_gather
     exact hValues index hIndex
 
 /-- The storage gather creates the requested scalar count. -/
-theorem _root_.TorchLean.Storage.size_gather
+theorem size_gather
     {α : Type u} [storage : Storage α]
     (source : storage.Buffer)
     (length : Nat) (bound : USize)
@@ -162,6 +168,11 @@ theorem _root_.TorchLean.Storage.size_gather
   · exact Array.size_ofFn
   · intro index hIndex
     simp only [values, USize.ofNatLT_toNat]
+
+end TorchLean.Storage
+
+namespace TorchLean.Native
+universe u
 
 /--
 Fill a physical buffer with an executable update callback.

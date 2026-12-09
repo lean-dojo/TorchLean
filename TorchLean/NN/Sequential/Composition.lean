@@ -15,9 +15,12 @@ public import TorchLean.NN.Sequential
 Sequential composition preserves the order of model state, forward calls, and buffer updates.
 The `forwardState` equations keep the execution monad and scalar backend abstract, so they apply to
 graph recording as well as eager execution without expanding either backend's operation instance.
-`eval_id`, `eval_comp` and `eval_fromLayer` are their specializations to the pure interpreter at
-`Id`, the denotation `nn.Sequential.eval`. `eval_fromLayer_op` evaluates a one-operator layer
-`Layer.op` by the rule of its operator.
+At `m := Id` they are the equations of the meaning of a model, and at `m := Except String` those
+of the pure call `nn.Sequential.functionalCall`, which is the checked run on a model that passes
+`validate` (`functionalCall_of_validate`) and returns the validation error on one that does not
+(`functionalCall_of_validate_error`). `forwardState_fromLayer_op` evaluates a one-operator layer
+`Layer.op` by the rule of its operator, and `forwardState_fromLayer_op_checked` shows that the
+checked run returns the same value where the operator's checks pass.
 -/
 
 public section
@@ -43,9 +46,11 @@ theorem forward_apply {α : Type} [Storage α] [Context α]
     CurriedRef.uncurry (forward model mode (α := α) (m := m))
       (state.append (.cons x .nil)) = forwardState model mode state x := by
   simp only [forward]
-  rw [CurriedRef.uncurry_curry, ← Pack.snoc_eq_append, Pack.unsnoc_snoc]
+  -- The program's type ends in the empty data telescope, which reduces only by unfolding.
+  erw [CurriedRef.uncurry_curry]
+  rw [← Pack.snoc_eq_append, Pack.unsnoc_snoc]
 
-/-- A single-layer model in evaluation mode runs that layer without a buffer-update callback. -/
+/-- A single-layer model in evaluation mode runs that layer without its buffer effect. -/
 theorem forwardState_fromLayer_eval {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [LawfulMonad m] [Ops m α] {σ τ : Shape}
     (layer : Layer σ τ) (state : Pack (Ref (m := m) (α := α)) layer.stateShapes)
@@ -70,11 +75,7 @@ private theorem forwardState_cons {α : Type} [Storage α] [Context α]
   simp only [bind_assoc]
   congr 1
   funext y
-  split
-  · split
-    · split <;> simp
-    · simp
-  · simp
+  simp
 
 private theorem append_assoc_cast {Ref : Shape → Type} {a b c d : List Shape}
     (h : b ++ c = d) (xs : Pack Ref a) (ys : Pack Ref b) (zs : Pack Ref c) :
@@ -85,7 +86,7 @@ private theorem append_assoc_cast {Ref : Shape → Type} {a b c d : List Shape}
 
 /-- Composed model execution is monadic composition, with the original state and effect order.
 
-In training mode this includes buffer-update callbacks after each layer. The proof uses only
+In training mode this includes each layer's buffer effect after its forward. The proof uses only
 monad laws and neither commutes effects nor assumes algebraic laws on numerical operations.
 -/
 theorem forwardState_comp {α : Type} [Storage α] [Context α]
@@ -120,40 +121,66 @@ theorem forwardState_comp {α : Type} [Storage α] [Context α]
       funext y
       exact ih second restState secondState y
 
-/-- The identity model evaluates to its input. -/
-@[simp] theorem eval_id {α : Type} [Storage α] [Context α] {σ : Shape} (x : Tensor α σ) :
-    eval (Sequential.id σ) .nil x = x := rfl
-
-/-- Evaluating a composed model evaluates the second model on the first model's output. -/
-theorem eval_comp {α : Type} [Storage α] [Context α] {σ τ υ : Shape}
-    (first : Sequential σ τ) (second : Sequential τ υ)
-    (firstParams : TensorPack α (stateShapes first))
-    (secondParams : TensorPack α (stateShapes second)) (x : Tensor α σ) :
-    eval (comp first second) ((stateShapes_comp first second).symm ▸
-        firstParams.append secondParams) x =
-      eval second secondParams (eval first firstParams x) := by
-  simp only [eval]
-  exact forwardState_comp (m := Id) first second .eval firstParams secondParams x
-
-/-- Evaluating a single-layer model runs that layer's forward program under the pure
+/-- The pure call of a model that passes `validate` is its forward under the checked pure
 interpreter. -/
-theorem eval_fromLayer {α : Type} [Storage α] [Context α] {σ τ : Shape} (layer : Layer σ τ)
-    (params : TensorPack α layer.stateShapes) (x : Tensor α σ) :
-    eval (fromLayer layer) (params.append .nil) x =
-      layer.forwardRef (m := Id) .eval params x := by
-  simp only [eval]
-  exact forwardState_fromLayer_eval (m := Id) layer params x
+theorem functionalCall_of_validate {α : Type} [Storage α] [Context α] {σ τ : Shape}
+    {model : Sequential σ τ} (h : validate model = .ok ())
+    (params : TensorPack α (stateShapes model)) (x : Tensor α σ) (mode : Mode) :
+    functionalCall model params x mode = forwardState (m := Except String) model mode params x := by
+  unfold functionalCall
+  rw [h]
+  rfl
+
+/-- The pure call of a model that fails `validate` returns the validation error. -/
+theorem functionalCall_of_validate_error {α : Type} [Storage α] [Context α] {σ τ : Shape}
+    {model : Sequential σ τ} {message : String} (h : validate model = .error message)
+    (params : TensorPack α (stateShapes model)) (x : Tensor α σ) (mode : Mode) :
+    functionalCall model params x mode = .error message := by
+  unfold functionalCall
+  rw [h]
+  rfl
 
 /-- A one-operator layer evaluates to the first output of the operator's rule at the empty
 capability record, or to zeros when the table has no rule for it. -/
-theorem eval_fromLayer_op {α : Type} [Storage α] [Context α] {σ τ : Shape} {rest : List Port}
+theorem forwardState_fromLayer_op {α : Type} [Storage α] [Context α]
+    {σ τ : Shape} {rest : List Port}
     (o : Op [.value σ] (.value τ :: rest)) (h : o.need = .none) (x : Tensor α σ) :
-    eval (fromLayer (Layer.op o h)) .nil x =
+    forwardState (m := Id) (fromLayer (Layer.op o h)) .eval .nil x =
       match @Op.rule? α _ _ Op.Need.Supplied.empty.caps _ _ o with
       | some rule => (rule.forward (x, ())).1
       | none => Tensor.full τ 0 := by
-  change Ops.pureApply o Op.Need.Supplied.empty.caps (x, ()) = _
-  unfold Ops.pureApply
-  cases @Op.rule? α _ _ Op.Need.Supplied.empty.caps _ _ o <;> rfl
+  let supported : Op.Supported α o := ⟨Op.Need.Supplied.empty.caps, by rw [h]; trivial⟩
+  change (Ops.pureApplyAll (supported := supported) o (x, ())).1 = _
+  cases hr : @Op.rule? α _ _ Op.Need.Supplied.empty.caps _ _ o with
+  | some rule =>
+    exact congrArg Prod.fst (Ops.pureApplyAll_of_rule?_eq_some (supported := supported) o _ hr)
+  | none =>
+    exact congrArg Prod.fst (Ops.pureApplyAll_of_rule?_eq_none (supported := supported) o _ hr)
+
+/-- Under the checked pure interpreter, a one-operator layer whose attributes pass `Op.check`, whose
+operator has the rule `rule` at the empty capability record and whose input passes that rule's
+value-domain check evaluates to the first output of the rule, its value under `Ops Id`
+(`forwardState_fromLayer_op`). -/
+theorem forwardState_fromLayer_op_checked {α : Type} [Storage α] [Context α]
+    {σ τ : Shape} {rest : List Port}
+    (o : Op [.value σ] (.value τ :: rest)) (h : o.need = .none) (x : Tensor α σ)
+    {rule : Op.Rule α [.value σ] (.value τ :: rest)} (hc : o.check = .ok ())
+    (hr : @Op.rule? α _ _ Op.Need.Supplied.empty.caps _ _ o = some rule)
+    (hv : rule.validate (x, ()) = .ok ()) :
+    forwardState (m := Except String) (fromLayer (Layer.op o h)) .eval .nil x =
+      .ok (rule.forward (x, ())).1 := by
+  let supported : Op.Supported α o := ⟨Op.Need.Supplied.empty.caps, by rw [h]; trivial⟩
+  have hok : Ops.checkedApplyAll (supported := supported) o (x, ()) =
+      .ok (rule.forward (x, ())) := by
+    unfold Ops.checkedApplyAll
+    rw [@Op.checkedRule_of_rule?_eq_some α _ _ supported.caps _ _ _ _ _ hc hr]
+    show (rule.validate (x, ()) >>= fun _ => pure (rule.forward (x, ()))) = _
+    rw [hv]
+    rfl
+  show ((fun outs => outs.1) <$> (Port.Values.outs _ <$>
+    Ops.checkedApplyAll (supported := supported) o (x, ())) >>= fun y =>
+      (pure () : Except String Unit) >>= fun _ => pure y) = _
+  rw [hok]
+  rfl
 
 end TorchLean.nn.Sequential

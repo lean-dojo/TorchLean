@@ -24,9 +24,9 @@ and flattened dimensions of every node and small previews of its vectors and mat
 
 ## Main definitions
 
-- `crownPropHtml`: interactive per-node viewer of IBP boxes and CROWN affine bounds.
+- `crownHtml`: interactive per-node viewer of IBP boxes and CROWN affine bounds.
 - `boundsTightnessHtml`: interval-width diagnostic panel ($\mathrm{hi}-\mathrm{lo}$) per node.
-- `#crown_view g, boxes, affine` (or `g, boxes`): command form for `crownPropHtml`.
+- `#crown_view g, boxes, affine` (or `g, boxes`): command form for `crownHtml`.
 - `#bounds_tightness_view g, boxes`: command form for `boundsTightnessHtml`.
 -/
 
@@ -42,7 +42,7 @@ open IR
 open UI
 
 /-- Show a flat interval box as its two endpoint vectors side by side. -/
-private def flatBoxHtml {α : Type} [Storage α] [Context α] [ToString α] (b : FlatBox α) :
+private def flatBoxHtml {α : Type} [Storage α] [ToString α] (b : FlatBox α) :
     ProofWidgets.Html :=
   jsx%{<div style={json% {
     "display": "grid",
@@ -52,13 +52,13 @@ private def flatBoxHtml {α : Type} [Storage α] [Context α] [ToString α] (b :
   }}>
     <div>
       <div style={json% {"margin-bottom": "6px"}}>{pill "lo"}</div>
-      {tensorHtml (α := α) (s := .dim b.dim .scalar) b.lo (maxRows := 12) (maxCols := 16) (maxElems
-        := 64)}
+      {tensorHtml (α := α) (s := .dim b.dim .scalar) b.box.lo (maxRows := 12) (maxCols := 16)
+        (maxElems := 64)}
     </div>
     <div>
       <div style={json% {"margin-bottom": "6px"}}>{pill "hi"}</div>
-      {tensorHtml (α := α) (s := .dim b.dim .scalar) b.hi (maxRows := 12) (maxCols := 16) (maxElems
-        := 64)}
+      {tensorHtml (α := α) (s := .dim b.dim .scalar) b.box.hi (maxRows := 12) (maxCols := 16)
+        (maxElems := 64)}
     </div>
   </div>}
 
@@ -73,7 +73,7 @@ private def affineVecHtml {α : Type} [Storage α] [ToString α] {inDim outDim :
         {pill s!"A : {outDim}×{inDim}"} {pill "coeffs"}
       </summary>
       <div style={json% {"margin-top": "8px"}}>
-        {tensorHtml (α := α) (s := .dim outDim (.dim inDim .scalar)) aff.weights (maxRows := 10)
+        {tensorHtml (α := α) (s := .dim outDim (.dim inDim .scalar)) aff.weight (maxRows := 10)
           (maxCols := 12) (maxElems := 64)}
       </div>
     </details>
@@ -90,7 +90,7 @@ private def affineVecHtml {α : Type} [Storage α] [ToString α] {inDim outDim :
 
 /-- One collapsible entry of the per-node list: the node's line with IBP and affine status badges,
 then its output shapes, its box and its lower and upper affine bounds when they exist. -/
-private def nodeStateHtml {α : Type} [Storage α] [Context α] [ToString α]
+private def nodeStateHtml {α : Type} [Storage α] [ToString α]
     (nid : Nat) (n? : Option Node) (box? : Option (FlatBox α))
     (aff? : Option (FlatAffineBounds α)) : ProofWidgets.Html :=
   let summaryLine : String :=
@@ -142,9 +142,9 @@ private def nodeStateHtml {α : Type} [Storage α] [Context α] [ToString α]
                     jsx%{<details style={json% {"margin-top": "10px"}} open={false}>
                       <summary>{pill s!"Affine bounds (in={a.inDim}, out={a.outDim})"}</summary>
                       <div style={json% {"margin-top": "8px"}}>{pill "lower"}</div>
-                      {affineVecHtml (α := α) (inDim := a.inDim) (outDim := a.outDim) a.loAff}
+                      {affineVecHtml (α := α) (inDim := a.inDim) (outDim := a.outDim) a.affine.lo}
                       <div style={json% {"margin-top": "8px"}}>{pill "upper"}</div>
-                      {affineVecHtml (α := α) (inDim := a.inDim) (outDim := a.outDim) a.hiAff}
+                      {affineVecHtml (α := α) (inDim := a.inDim) (outDim := a.outDim) a.affine.hi}
                     </details>}}
             </div>}}
     </div>
@@ -152,18 +152,18 @@ private def nodeStateHtml {α : Type} [Storage α] [Context α] [ToString α]
 
 /-- One-line preview `lo=[...], hi=[...]` of a box: the first `maxElems` entries of each endpoint,
 read without converting the full buffers, followed by `...` when the box has more. -/
-private def flatBoxPreview {α : Type} [Storage α] [Context α] [ToString α]
+private def flatBoxPreview {α : Type} [Storage α] [ToString α]
     (b : FlatBox α) (maxElems : Nat := 4) : String :=
   let preview (t : Tensor α (.dim b.dim .scalar)) : String :=
     let entries := (prefixEntries t maxElems).toList.map toString
     let entries := if b.dim > maxElems then entries ++ ["..."] else entries
     "[" ++ String.intercalate ", " entries ++ "]"
-  s!"lo={preview b.lo}, hi={preview b.hi}"
+  s!"lo={preview b.box.lo}, hi={preview b.box.hi}"
 
-/-- GraphViz DOT of the graph (`Graph.toDot`). A node's fill colour tells whether it has a box,
+/-- GraphViz DOT of the graph (`Graph.toDot`). A node's fill colour shows whether it has a box,
 affine bounds, both or neither, and the label of a node with a box ends with a three-entry preview
 of it. -/
-private def crownDot {α : Type} [Storage α] [Context α] [ToString α] (g : Graph)
+private def crownDot {α : Type} [Storage α] [ToString α] (g : Graph)
     (boxes : Array (Option (FlatBox α))) (affine : Array (Option (FlatAffineBounds α))) :
     String :=
   let label (nid : Nat) (n : Node) : String :=
@@ -182,7 +182,7 @@ private def crownDot {α : Type} [Storage α] [Context α] [ToString α] (g : Gr
 
 /-- A table with one row per node id, up to `maxNodes`: the operation, the output shapes, whether a
 box and affine bounds exist, and a three-entry box preview. -/
-private def compactTableHtml {α : Type} [Storage α] [Context α] [ToString α]
+private def compactTableHtml {α : Type} [Storage α] [ToString α]
     (g : Graph) (boxes : Array (Option (FlatBox α))) (affine : Array (Option (FlatAffineBounds α)))
     (maxNodes : Nat := 200) : ProofWidgets.Html :=
   let n := max g.nodes.size (max boxes.size affine.size)
@@ -240,7 +240,7 @@ private def compactTableHtml {α : Type} [Storage α] [Context α] [ToString α]
 `TorchLean.CROWN.Op.runCROWN` over a graph of registered operators as an HTML panel. It holds
 the array sizes, a summary table, the DOT source (cut at 6000 characters) and an entry for each of
 the first `maxNodes` node ids. -/
-def crownPropHtml {α : Type} [Storage α] [Context α] [ToString α] (g : Graph)
+def crownHtml {α : Type} [Storage α] [ToString α] (g : Graph)
     (boxes : Array (Option (FlatBox α))) (affine : Array (Option (FlatAffineBounds α)) := #[])
     (maxNodes : Nat := 200) : ProofWidgets.Html :=
   let nG := g.nodes.size
@@ -315,21 +315,10 @@ tightness panel lists the largest and the mean width of each node's box, with th
 collapsed panel, and flags the nodes without a box.
 -/
 
-/-- `(min, max, mean)` of an array, or `none` when it is empty. -/
-private def arrayStats {α : Type} [Context α] (xs : Array α) :
-    Option (α × α × α) :=
-  xs[0]?.map fun x =>
-    let rest := xs.extract 1 xs.size
-    let mn := rest.foldl (fun acc y => min acc y) x
-    let mx := rest.foldl (fun acc y => max acc y) x
-    let sum := rest.foldl (fun acc y => acc + y) x
-    let mean := sum / (↑xs.size : α)
-    (mn, mx, mean)
-
 /-- Coordinatewise width `hi - lo` of a box, which the tightness panel summarizes per node. -/
 private def flatBoxWidthTensor {α : Type} [Storage α] [Context α] (b : FlatBox α) :
     Tensor α [b.dim] :=
-  b.hi - b.lo
+  b.box.hi - b.box.lo
 
 /-- Render the tightness panel of `boxes` over `g`: one row per node id up to `maxNodes` with the
 box dimension and the largest and mean width $\mathrm{hi}-\mathrm{lo}$, or a flag when the node has
@@ -427,7 +416,7 @@ def boundsTightnessHtml {α : Type} [Storage α] [Context α] [ToString α]
                 | some b =>
                     let wT := flatBoxWidthTensor (α := α) b
                     let ws : Array α := Tensor.to wT (Array α)
-                    let stats := arrayStats (α := α) ws
+                    let stats := entryStats (α := α) ws
                     let mxS := match stats with | none => "?" | some s => toString s.2.1
                     let meanS := match stats with | none => "?" | some s => toString s.2.2
                     ;
@@ -465,16 +454,16 @@ def boundsTightnessHtml {α : Type} [Storage α] [Context α] [ToString α]
 ## Commands
 -/
 
-/-- `#crown_view g, boxes` shows `crownPropHtml g boxes` in the infoview: the boxes `boxes`
+/-- `#crown_view g, boxes` shows `crownHtml g boxes` in the infoview: the boxes `boxes`
 over `g`, with no affine bounds. -/
 -- The `, ` delimiter keeps the first term from parsing as an application of the second.
 macro "#crown_view " g:term ", " boxes:term : command =>
-  UI.canonicalCommand <$> `(#html (crownPropHtml $g $boxes))
+  UI.canonicalCommand <$> `(#html (crownHtml $g $boxes))
 
-/-- `#crown_view g, boxes, affine` shows `crownPropHtml g boxes affine` in the infoview:
+/-- `#crown_view g, boxes, affine` shows `crownHtml g boxes affine` in the infoview:
 the boxes `boxes` and the affine bounds `affine` over `g`. -/
 macro "#crown_view " g:term ", " boxes:term ", " affine:term : command =>
-  UI.canonicalCommand <$> `(#html (crownPropHtml $g $boxes $affine))
+  UI.canonicalCommand <$> `(#html (crownHtml $g $boxes $affine))
 
 /-- `#bounds_tightness_view g, boxes` shows `boundsTightnessHtml g boxes` in the infoview:
 the widths of the boxes `boxes` over `g`. -/

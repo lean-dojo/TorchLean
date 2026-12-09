@@ -16,7 +16,8 @@ bit-pattern literals, unsigned constants keep their width and decimal spelling, 
 keep their typed addresses. `Unsigned.Denotes` and `Primitive.Denotes` give meaning to the emitted
 scalar intrinsics, comparisons, unsigned arithmetic and lazy guards. `Assignment.Denotes` covers
 declaration and checked-load text, with its local writes and bounds errors, under the buffer
-contract given by `size` and `load`. `Statement.Denotes` extends these results to sequences,
+contract given by `size` and `load`, and direct-read text, where a read outside its input is
+undefined behavior. `Statement.Denotes` extends these results to sequences,
 branches and unsigned loops, and `Source.Denotes` to the emitted entry point.
 
 The grammar covers the emitter's own output only. Atomic error recording, physical memory and
@@ -25,7 +26,7 @@ NVIDIA's compiler are external boundaries.
 
 @[expose] public section
 
-namespace TorchLean.CUDA
+namespace TorchLean.Kernel.CUDA
 
 open Kernel
 
@@ -53,7 +54,7 @@ def Atom.parse (format : Format) : (t : Ty) → String → Option (Atom format.V
           if text = "true" then some (.predicate true)
           else if text = "false" then some (.predicate false) else none
 
-private theorem name_parse_unsigned (number : UInt64) :
+private theorem name_parse_indexLiteral (number : UInt64) :
     Name.parse .index (Nat.repr number.toNat ++ "ULL") = none := by
   cases hparse : Name.parse .index (Nat.repr number.toNat ++ "ULL") with
   | none => rfl
@@ -73,12 +74,12 @@ private theorem name_parse_unsigned (number : UInt64) :
       have := hdigit 'i' hmem
       contradiction
     | temporary n =>
-      have hmem : 'v' ∈ (Nat.repr number.toNat).toList := by
-        have : 'v' ∈ (Nat.repr number.toNat ++ "ULL").toList := by
+      have hmem : 'u' ∈ (Nat.repr number.toNat).toList := by
+        have : 'u' ∈ (Nat.repr number.toNat ++ "ULL").toList := by
           rw [← htext]
-          simp [Name.render, toString, String.toList_append]
+          simp [Name.render, Name.letter, String.toList_append]
         simpa using this
-      have := hdigit 'v' hmem
+      have := hdigit 'u' hmem
       contradiction
 
 /-- Every operand the native emitter renders decodes back to the same value or typed variable.
@@ -88,7 +89,7 @@ Lean's float model, where NaN payloads are canonical. The statement concerns tex
 nothing about NVIDIA's intrinsics.
 -/
 theorem Atom.parse_render (format : Format) {t : Ty} (value : Atom format.Value Name t) :
-    (render format (fun x => (Literal.ofValue format x).bits) value).toOption.bind
+    (render (.native format (fun x => (Literal.ofValue format x).bits)) value).toOption.bind
       (Atom.parse format t) = some value := by
   cases value with
   | var name =>
@@ -100,13 +101,13 @@ theorem Atom.parse_render (format : Format) {t : Ty} (value : Atom format.Value 
           some (Nat.repr number.toNat) := by
         simpa using unframe_append "" "ULL" (Nat.repr number.toNat)
       change Atom.parse format .index (Nat.repr number.toNat ++ "ULL") = some (.index number)
-      simp [Atom.parse, name_parse_unsigned, hframe, Nat.toNat?_repr, hwidth]
+      simp [Atom.parse, name_parse_indexLiteral, hframe, Nat.toNat?_repr, hwidth]
   | predicate value =>
       change Atom.parse format .predicate (if value then "true" else "false") =
         some (.predicate value)
-      cases value <;> simp [Atom.parse, Name.parse, unframe, List.dropPrefix?]
+      cases value <;> simp [Atom.parse, Name.parse, Name.letter, unframe, List.dropPrefix?]
   | scalar value =>
-      simp only [render, renderWith]
+      simp only [render]
       rw [Literal.ofBits_ofValue]
       change Atom.parse format .scalar (Literal.ofValue format value).render = some (.scalar value)
       have hname : Name.parse .scalar (Literal.ofValue format value).render = none := by
@@ -118,7 +119,7 @@ theorem Atom.parse_render (format : Format) {t : Ty} (value : Atom format.Value 
           | temporary number =>
             have hfirst := congrArg (fun text : String => text.toList.head?) htext
             cases format <;>
-              simp [Name.render, Literal.ofValue, Literal.render, toString,
+              simp [Name.render, Name.letter, Literal.ofValue, Literal.render, toString,
                 String.toList_append] at hfirst
       simp [Atom.parse, hname, Literal.parse_render, Literal.value_ofValue]
 
@@ -170,8 +171,8 @@ division by zero and the lazy zero guards. -/
 theorem denotes_render (format : Format)
     (values : {t : Ty} → Name t → t.Value format.Value)
     (expression : Unsigned (Atom format.Value Name .index)) {text : String}
-    (h : expression.render (Atom.render format (fun x => (Literal.ofValue format x).bits)) =
-      Except.ok text) :
+    (h : expression.render
+      (Atom.render (.native format (fun x => (Literal.ofValue format x).bits))) = Except.ok text) :
     Denotes (fun name => values name) text
       (expression.eval (fun value => value.eval values)) := by
   induction expression generalizing text with
@@ -180,7 +181,8 @@ theorem denotes_render (format : Format)
       cases h
       exact Denotes.literal value
   | var value =>
-      change Atom.render format (fun x => (Literal.ofValue format x).bits) value = .ok text at h
+      change Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) value =
+        .ok text at h
       cases value with
       | index value =>
           change Except.ok s!"{value.toNat}ULL" = Except.ok text at h
@@ -191,13 +193,15 @@ theorem denotes_render (format : Format)
           cases h
           exact Denotes.var name
   | binary op x y ihx ihy =>
-      cases hx : x.render (Atom.render format (fun x => (Literal.ofValue format x).bits)) with
+      cases hx : x.render
+          (Atom.render (.native format (fun x => (Literal.ofValue format x).bits))) with
       | error error =>
           simp only [Unsigned.render, hx] at h
           change Except.error error = Except.ok text at h
           contradiction
       | ok xt =>
-        cases hy : y.render (Atom.render format (fun x => (Literal.ofValue format x).bits)) with
+        cases hy : y.render
+            (Atom.render (.native format (fun x => (Literal.ofValue format x).bits))) with
         | error error =>
             simp only [Unsigned.render, hx, hy] at h
             change Except.error error = Except.ok text at h
@@ -222,20 +226,22 @@ theorem denotes_render (format : Format)
           · simpa [Unsigned.eval, IndexOp.eval, toString, String.append_assoc]
               using Denotes.mod hdx hdy
   | ifZero test yes no iht ihy ihn =>
-      cases ht : test.render (Atom.render format (fun x => (Literal.ofValue format x).bits)) with
+      cases ht : test.render
+          (Atom.render (.native format (fun x => (Literal.ofValue format x).bits))) with
       | error error =>
           simp only [Unsigned.render, ht] at h
           change Except.error error = Except.ok text at h
           contradiction
       | ok tt =>
-        cases hy : yes.render (Atom.render format (fun x => (Literal.ofValue format x).bits)) with
+        cases hy : yes.render
+            (Atom.render (.native format (fun x => (Literal.ofValue format x).bits))) with
         | error error =>
             simp only [Unsigned.render, ht, hy] at h
             change Except.error error = Except.ok text at h
             contradiction
         | ok yt =>
           cases hn : no.render
-              (Atom.render format (fun x => (Literal.ofValue format x).bits)) with
+              (Atom.render (.native format (fun x => (Literal.ofValue format x).bits))) with
           | error error =>
               simp only [Unsigned.render, ht, hy, hn] at h
               change Except.error error = Except.ok text at h
@@ -254,14 +260,14 @@ theorem denotes_lower (format : Format)
     (values : {t : Ty} → Name t → t.Value format.Value) (op : IndexOp)
     (x y : Atom format.Value Name .index) {text : String}
     (h : (Unsigned.lower op x y).render
-      (Atom.render format (fun x => (Literal.ofValue format x).bits)) = Except.ok text) :
+      (Atom.render (.native format (fun x => (Literal.ofValue format x).bits))) = Except.ok text) :
     Denotes (fun name => values name) text (some (op.eval (x.eval values) (y.eval values))) := by
   simpa only [Unsigned.eval_lower] using denotes_render format values (Unsigned.lower op x y) h
 
 end Unsigned
 
 /-- Decode the round-to-nearest intrinsic names used by the native scalar formats. -/
-def Format.scalarOp? : Format → String → Option ScalarOp
+def Format.parseIntrinsic : Format → String → Option ScalarOp
   | .binary32, "__fadd_rn" => some .add
   | .binary32, "__fsub_rn" => some .sub
   | .binary32, "__fmul_rn" => some .mul
@@ -272,27 +278,57 @@ def Format.scalarOp? : Format → String → Option ScalarOp
   | .binary64, "__ddiv_rn" => some .div
   | _, _ => none
 
+/-- Decode the round-to-nearest fused multiply-add intrinsic of each native format. -/
+def Format.isFMA : Format → String → Bool
+  | .binary32, "__fmaf_rn" => true
+  | .binary64, "__fma_rn" => true
+  | _, _ => false
+
+end TorchLean.Kernel.CUDA
+
+namespace TorchLean.Kernel.Compare
+open TorchLean.Kernel
+
 /-- Decode the comparison tokens `==`, `<` and `<=`. Assignments and reversed inequalities are
 rejected. -/
-def compare? : String → Option Compare
+def parse : String → Option Compare
   | "==" => some .eq
   | "<" => some .lt
   | "<=" => some .le
   | _ => none
 
-/-- `Format.scalarOp?` decodes the intrinsic name `Format.binary format op` to `op`. -/
-theorem Format.scalarOp_binary (format : Format) (op : ScalarOp) :
-    scalarOp? format (Format.binary format op) = some op := by
+end TorchLean.Kernel.Compare
+
+namespace TorchLean.Kernel.CUDA
+open Kernel
+
+/-- `Format.parseIntrinsic` decodes the intrinsic name `Format.intrinsic format op` to `op`. -/
+theorem Format.parseIntrinsic_intrinsic (format : Format) (op : ScalarOp) :
+    parseIntrinsic format (Format.intrinsic format op) = some op := by
   cases format <;> cases op <;> rfl
 
-/-- `compare?` decodes the symbol `comparison op` to `op`. -/
-theorem compare_comparison (op : Compare) : compare? (comparison op) = some op := by
+/-- `Format.isFMA` decodes the intrinsic name `Format.fma format`. -/
+theorem Format.isFMA_fma (format : Format) : isFMA format (Format.fma format) = true := by
+  cases format <;> rfl
+
+end TorchLean.Kernel.CUDA
+
+namespace TorchLean.Kernel.Compare
+open TorchLean.Kernel
+
+/-- `Compare.parse` decodes the symbol `comparison op` to `op`. -/
+theorem parse_render (op : Compare) : Compare.parse (Compare.render op) = some op := by
   cases op <;> rfl
+
+end TorchLean.Kernel.Compare
+
+namespace TorchLean.Kernel.CUDA
+open Kernel
 
 /-- Semantics of the emitted primitive-expression fragment.
 
 Operands are decoded at their declared types, and intrinsic names and comparison symbols are
-decoded independently of the emitter. `arithmetic` stands for what each scalar intrinsic computes,
+decoded independently of the emitter. `arithmetic` models the result of each scalar intrinsic,
 and agreement with NVIDIA's implementation is a separate assumption. Checked loads belong to the
 statement grammar, because a bare pointer expression cannot report a read error.
 -/
@@ -306,7 +342,7 @@ inductive Primitive.Denotes (format : Format) (arithmetic : Arithmetic format.Va
   /-- `name(x, y)` denotes the scalar intrinsic that `name` decodes to, at two scalar atoms. -/
   | binary {name xtext ytext : String} (op : ScalarOp)
       (x y : Atom format.Value Name .scalar)
-      (hn : Format.scalarOp? format name = some op)
+      (hn : Format.parseIntrinsic format name = some op)
       (hx : Atom.parse format .scalar xtext = some x)
       (hy : Atom.parse format .scalar ytext = some y) :
       Primitive.Denotes format arithmetic locals .scalar s!"{name}({xtext}, {ytext})"
@@ -316,6 +352,15 @@ inductive Primitive.Denotes (format : Format) (arithmetic : Arithmetic format.Va
       (hx : Atom.parse format .scalar text = some x) :
       Primitive.Denotes format arithmetic locals .scalar s!"(-{text})"
         (some (.ok (arithmetic.neg (x.eval locals.get))))
+  /-- `name(x, y, z)` denotes the single-rounding fused multiply-add that `name` decodes to, at
+  three scalar atoms. -/
+  | fma {name xtext ytext ztext : String} (x y z : Atom format.Value Name .scalar)
+      (hn : Format.isFMA format name = true)
+      (hx : Atom.parse format .scalar xtext = some x)
+      (hy : Atom.parse format .scalar ytext = some y)
+      (hz : Atom.parse format .scalar ztext = some z) :
+      Primitive.Denotes format arithmetic locals .scalar s!"{name}({xtext}, {ytext}, {ztext})"
+        (some (.ok (arithmetic.fma (x.eval locals.get) (y.eval locals.get) (z.eval locals.get))))
   /-- Index text denotes its `Unsigned.Denotes` value, with names read from the locals. -/
   | unsigned {text : String} {result : Option UInt64}
       (h : Unsigned.Denotes (fun name => locals.get name) text result) :
@@ -323,7 +368,7 @@ inductive Primitive.Denotes (format : Format) (arithmetic : Arithmetic format.Va
   /-- `(x symbol y)` denotes the comparison that `symbol` decodes to, at two scalar atoms. -/
   | compare {symbol xtext ytext : String} (op : Compare)
       (x y : Atom format.Value Name .scalar)
-      (hs : compare? symbol = some op)
+      (hs : Compare.parse symbol = some op)
       (hx : Atom.parse format .scalar xtext = some x)
       (hy : Atom.parse format .scalar ytext = some y) :
       Primitive.Denotes format arithmetic locals .predicate s!"({xtext} {symbol} {ytext})"
@@ -331,15 +376,15 @@ inductive Primitive.Denotes (format : Format) (arithmetic : Arithmetic format.Va
   /-- `(x symbol y)` denotes the comparison that `symbol` decodes to, at two index atoms. -/
   | indexCompare {symbol xtext ytext : String} (op : Compare)
       (x y : Atom format.Value Name .index)
-      (hs : compare? symbol = some op)
+      (hs : Compare.parse symbol = some op)
       (hx : Atom.parse format .index xtext = some x)
       (hy : Atom.parse format .index ytext = some y) :
       Primitive.Denotes format arithmetic locals .predicate s!"({xtext} {symbol} {ytext})"
-        (some (.ok (op.index (x.eval locals.get) (y.eval locals.get))))
+        (some (.ok (op.isTrueForIndices (x.eval locals.get) (y.eval locals.get))))
 
 private theorem Atom.parse_of_render (format : Format) {t : Ty}
     (value : Atom format.Value Name t) {text : String}
-    (h : render format (fun x => (Literal.ofValue format x).bits) value = .ok text) :
+    (h : render (.native format (fun x => (Literal.ofValue format x).bits)) value = .ok text) :
     Atom.parse format t text = some value := by
   have hp := Atom.parse_render format value
   simpa only [h, Except.toOption, Option.bind_some] using hp
@@ -347,13 +392,13 @@ private theorem Atom.parse_of_render (format : Format) {t : Ty}
 /-- Every successfully rendered primitive expression denotes its typed result in the text grammar.
 
 The theorem keeps the supplied scalar contract and evaluation order and assumes nothing about
-NVIDIA's implementation. Loads never reach it, because the expression renderer rejects them and
-they are emitted only as checked statements.
+NVIDIA's implementation. Loads never reach it, because the expression renderer rejects them: a
+load is an assignment of its own, checked or direct (`Assignment.denotes_render`).
 -/
 theorem Primitive.denotes_render (format : Format) (arithmetic : Arithmetic format.Value)
     (read : Reader format.Value) (locals : Locals format.Value) {t : Ty}
     (operation : Primitive format.Value Name t) {text : String}
-    (h : render format (fun x => (Literal.ofValue format x).bits) operation =
+    (h : render (.native format (fun x => (Literal.ofValue format x).bits)) operation =
       Except.ok text) :
     Primitive.Denotes format arithmetic locals t text
       (operation.eval arithmetic read locals.get) := by
@@ -361,80 +406,107 @@ theorem Primitive.denotes_render (format : Format) (arithmetic : Arithmetic form
   | copy value =>
       exact Primitive.Denotes.copy value (Atom.parse_of_render format value h)
   | load operand index =>
-      simp [render, renderWith] at h
+      simp [render] at h
   | binary op x y =>
-      cases hx : Atom.render format (fun x => (Literal.ofValue format x).bits) x with
+      cases hx : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) x with
       | error error =>
-          simp only [render, renderWith, hx] at h
+          simp only [render, hx] at h
           change Except.error error = Except.ok text at h
           contradiction
       | ok xt =>
-        cases hy : Atom.render format (fun x => (Literal.ofValue format x).bits) y with
+        cases hy : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) y with
         | error error =>
-            simp only [render, renderWith, hx, hy] at h
+            simp only [render, hx, hy] at h
             change Except.error error = Except.ok text at h
             contradiction
         | ok yt =>
-          simp only [render, renderWith, hx, hy] at h
+          simp only [render, hx, hy] at h
           dsimp only [bind, Functor.map, Except.instMonad, Except.bind, Except.map,
             Except.pure] at h
           injection h with htext
           subst text
-          exact Primitive.Denotes.binary op x y (Format.scalarOp_binary format op)
+          exact Primitive.Denotes.binary op x y (Format.parseIntrinsic_intrinsic format op)
             (Atom.parse_of_render format x hx) (Atom.parse_of_render format y hy)
   | neg x =>
-      cases hx : Atom.render format (fun x => (Literal.ofValue format x).bits) x with
+      cases hx : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) x with
       | error error =>
-          simp only [render, renderWith, hx] at h
+          simp only [render, hx] at h
           change Except.error error = Except.ok text at h
           contradiction
       | ok xt =>
-          simp only [render, renderWith, hx] at h
+          simp only [render, hx] at h
           change Except.ok s!"(-{xt})" = Except.ok text at h
           injection h with htext
           subst text
           exact Primitive.Denotes.neg x (Atom.parse_of_render format x hx)
+  | fma x y z =>
+      cases hx : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) x with
+      | error error =>
+          simp only [Primitive.render, hx] at h
+          change Except.error error = Except.ok text at h
+          contradiction
+      | ok xt =>
+        cases hy : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) y with
+        | error error =>
+            simp only [Primitive.render, hx, hy] at h
+            change Except.error error = Except.ok text at h
+            contradiction
+        | ok yt =>
+          cases hz : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) z with
+          | error error =>
+              simp only [Primitive.render, hx, hy, hz] at h
+              change Except.error error = Except.ok text at h
+              contradiction
+          | ok zt =>
+            simp only [Primitive.render, hx, hy, hz] at h
+            dsimp only [bind, Functor.map, Except.instMonad, Except.bind, Except.map,
+              Except.pure] at h
+            injection h with htext
+            subst text
+            exact Primitive.Denotes.fma x y z (Format.isFMA_fma format)
+              (Atom.parse_of_render format x hx) (Atom.parse_of_render format y hy)
+              (Atom.parse_of_render format z hz)
   | unsigned expression =>
       exact Primitive.Denotes.unsigned (Unsigned.denotes_render format locals.get expression h)
   | compare op x y =>
-      cases hx : Atom.render format (fun x => (Literal.ofValue format x).bits) x with
+      cases hx : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) x with
       | error error =>
-          simp only [render, renderWith, hx] at h
+          simp only [render, hx] at h
           change Except.error error = Except.ok text at h
           contradiction
       | ok xt =>
-        cases hy : Atom.render format (fun x => (Literal.ofValue format x).bits) y with
+        cases hy : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) y with
         | error error =>
-            simp only [render, renderWith, hx, hy] at h
+            simp only [render, hx, hy] at h
             change Except.error error = Except.ok text at h
             contradiction
         | ok yt =>
-          simp only [render, renderWith, hx, hy] at h
+          simp only [render, hx, hy] at h
           dsimp only [bind, Functor.map, Except.instMonad, Except.bind, Except.map,
             Except.pure] at h
           injection h with htext
           subst text
-          exact Primitive.Denotes.compare op x y (compare_comparison op)
+          exact Primitive.Denotes.compare op x y (Compare.parse_render op)
             (Atom.parse_of_render format x hx) (Atom.parse_of_render format y hy)
   | indexCompare op x y =>
-      cases hx : Atom.render format (fun x => (Literal.ofValue format x).bits) x with
+      cases hx : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) x with
       | error error =>
-          simp only [render, renderWith, hx] at h
+          simp only [render, hx] at h
           change Except.error error = Except.ok text at h
           contradiction
       | ok xt =>
-        cases hy : Atom.render format (fun x => (Literal.ofValue format x).bits) y with
+        cases hy : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) y with
         | error error =>
-            simp only [render, renderWith, hx, hy] at h
+            simp only [render, hx, hy] at h
             change Except.error error = Except.ok text at h
             contradiction
         | ok yt =>
-          simp only [render, renderWith, hx, hy] at h
+          simp only [render, hx, hy] at h
           dsimp only [bind, Functor.map, Except.instMonad, Except.bind, Except.map,
             Except.pure] at h
           injection h with htext
           subst text
-          exact Primitive.Denotes.indexCompare op x y (compare_comparison op)
+          exact Primitive.Denotes.indexCompare op x y (Compare.parse_render op)
             (Atom.parse_of_render format x hx) (Atom.parse_of_render format y hy)
 
 /-- The emitted expression of a lowered target primitive retains its source result under a
@@ -445,7 +517,7 @@ theorem Primitive.denotes_lower (format : Format) (arithmetic : Arithmetic forma
     (env : Env format.Value Γ)
     (hScope : ∀ {s : Ty} (v : Var Γ s), locals.get (names v) = env.get v)
     (operation : Target.Primitive format.Value Γ t) {text : String}
-    (h : render format (fun x => (Literal.ofValue format x).bits)
+    (h : render (.native format (fun x => (Literal.ofValue format x).bits))
       (Primitive.lower names operation) = Except.ok text) :
     Primitive.Denotes format arithmetic locals t text
       (some (operation.eval arithmetic read env)) := by
@@ -454,17 +526,17 @@ theorem Primitive.denotes_lower (format : Format) (arithmetic : Arithmetic forma
 
 /-- Decode a declaration type: the format's own scalar type, `unsigned long long` or `bool`. Other
 scalar widths and signed indices are rejected. -/
-def Format.type? : Format → String → Option Ty
+def Format.parseType : Format → String → Option Ty
   | .binary32, "float" => some .scalar
   | .binary64, "double" => some .scalar
   | _, "unsigned long long" => some .index
   | _, "bool" => some .predicate
   | _, _ => none
 
-/-- `Format.type?` decodes the declaration type `(Dialect.native format bits).typeName t` to
+/-- `Format.parseType` decodes the declaration type `(Dialect.native format bits).typeName t` to
 `t`. -/
-theorem Format.type_typeName {α : Type} (format : Format) (bits : α → UInt64) (t : Ty) :
-    type? format ((Dialect.native format bits).typeName t) = some t := by
+theorem Format.parseType_typeName {α : Type} (format : Format) (bits : α → UInt64) (t : Ty) :
+    parseType format ((Dialect.native format bits).typeName t) = some t := by
   cases format <;> cases t <;> rfl
 
 /-- Semantics of declaration and checked-load statement text for one output thread.
@@ -482,7 +554,7 @@ inductive Assignment.Denotes (format : Format) (arithmetic : Arithmetic format.V
   an undefined `rhs` through. -/
   | declaration {t : Ty} {typeText nameText rhs : String}
       {result : Option (Except Error (t.Value format.Value))} (name : Name t)
-      (ht : Format.type? format typeText = some t)
+      (ht : Format.parseType format typeText = some t)
       (hn : Name.parse t nameText = some name)
       (hr : Primitive.Denotes format arithmetic locals t rhs result) :
       Assignment.Denotes format arithmetic inputs size load locals
@@ -493,7 +565,7 @@ inductive Assignment.Denotes (format : Format) (arithmetic : Arithmetic format.V
   | checkedLoad {typeText nameText indexText : String} (operand : Nat)
       (name : Name .scalar) (index : Atom format.Value Name .index)
       (hOperand : operand < inputs)
-      (ht : Format.type? format typeText = some .scalar)
+      (ht : Format.parseType format typeText = some .scalar)
       (hn : Name.parse .scalar nameText = some name)
       (hi : Atom.parse format .index indexText = some index) :
       Assignment.Denotes format arithmetic inputs size load locals
@@ -505,92 +577,150 @@ inductive Assignment.Denotes (format : Format) (arithmetic : Arithmetic format.V
         (some ((show Except Error format.Value from if index.eval locals.get ≥ size operand then
             .error (.bounds operand (index.eval locals.get) (size operand).toNat)
           else .ok (load operand (index.eval locals.get))).map fun value => locals.set name value))
+  /-- A direct read has no check: outside its input it is undefined behavior. -/
+  | directLoad {typeText nameText indexText : String} (operand : Nat)
+      (name : Name .scalar) (index : Atom format.Value Name .index)
+      (hOperand : operand < inputs)
+      (ht : Format.parseType format typeText = some .scalar)
+      (hn : Name.parse .scalar nameText = some name)
+      (hi : Atom.parse format .index indexText = some index) :
+      Assignment.Denotes format arithmetic inputs size load locals
+        (s!"{typeText} {nameText} = " ++ s!"input{operand}[{indexText}]" ++ ";\n")
+        (if index.eval locals.get ≥ size operand then none
+          else some (.ok (locals.set name (load operand (index.eval locals.get)))))
+
+/-- A primitive with an expression form is not a read, so it never fails a check and both read
+modes observe its execution unchanged. -/
+theorem Loads.observe_eval_of_render {α : Type} (format : Format) (bits : α → UInt64)
+    (arithmetic : Arithmetic α) (read : Reader α) (loads : Loads) (locals : Locals α) {t : Ty}
+    (name : Name t) (operation : Primitive α Name t) {rhs : String}
+    (h : Primitive.render (.native format bits) operation = Except.ok rhs) :
+    loads.observe ((Assignment.mk name operation).eval arithmetic read locals) =
+      (Assignment.mk name operation).eval arithmetic read locals := by
+  cases operation with
+  | load operand index => simp [Primitive.render] at h
+  | unsigned value =>
+      simp only [Assignment.eval, Primitive.eval]
+      cases value.eval (fun x => x.eval locals.get) <;> simp [Except.map]
+  | _ => simp [Assignment.eval, Primitive.eval, Except.map]
 
 private theorem denotes_declaration (format : Format) (arithmetic : Arithmetic format.Value)
-    (read : Reader format.Value) (inputs : Nat) (size : Nat → UInt64)
+    (read : Reader format.Value) (inputs : Nat) (loads : Loads) (size : Nat → UInt64)
     (load : Nat → UInt64 → format.Value) (locals : Locals format.Value) {t : Ty}
     (name : Name t) (operation : Primitive format.Value Name t) {text : String}
-    (hForm : Assignment.render format (fun x => (Literal.ofValue format x).bits) inputs
-        ⟨name, operation⟩ =
-      (Primitive.render format (fun x => (Literal.ofValue format x).bits) operation).map
+    (hForm : Assignment.render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+        ⟨name, operation⟩ loads =
+      (Primitive.render (.native format (fun x => (Literal.ofValue format x).bits)) operation).map
         (fun rhs =>
           s!"{(Dialect.native format fun x => (Literal.ofValue format x).bits).typeName t} \
             {name.render} = {rhs};\n"))
-    (h : Assignment.render format (fun x => (Literal.ofValue format x).bits) inputs
-        ⟨name, operation⟩ =
+    (h : Assignment.render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+        ⟨name, operation⟩ loads =
       Except.ok text) :
     Assignment.Denotes format arithmetic inputs size load locals text
-      ((Assignment.mk name operation).eval arithmetic read locals) := by
+      (loads.observe ((Assignment.mk name operation).eval arithmetic read locals)) := by
   rw [hForm] at h
-  cases he : Primitive.render format (fun x => (Literal.ofValue format x).bits) operation with
+  cases he : Primitive.render (.native format (fun x => (Literal.ofValue format x).bits))
+      operation with
   | error error => simp [he, Except.map] at h
   | ok rhs =>
       simp only [he, Except.map, Except.ok.injEq] at h
       subst text
+      rw [Loads.observe_eval_of_render format _ arithmetic read loads locals name operation he]
       exact Assignment.Denotes.declaration name
-        (Format.type_typeName format (fun x => (Literal.ofValue format x).bits) t)
+        (Format.parseType_typeName format (fun x => (Literal.ofValue format x).bits) t)
         (Name.parse_render name)
         (Primitive.denotes_render format arithmetic read locals operation he)
 
 /-- Emitted assignment text agrees with the named evaluator when the reader matches the declared
 buffers. The contract `hRead` fixes both the successful reads and the exact bounds errors. Source
-generation rejects an undeclared operand before any native pointer is used. -/
+generation rejects an undeclared operand before any native pointer is used. With direct reads
+(`Loads.direct`), a read outside its input is undefined behavior instead of an error. -/
 theorem Assignment.denotes_render (format : Format) (arithmetic : Arithmetic format.Value)
-    (read : Reader format.Value) (inputs : Nat) (size : Nat → UInt64)
+    (read : Reader format.Value) (inputs : Nat) (loads : Loads) (size : Nat → UInt64)
     (load : Nat → UInt64 → format.Value)
     (hRead : ∀ operand, operand < inputs → ∀ index,
       read operand index = if index ≥ size operand then
         .error (.bounds operand index (size operand).toNat) else .ok (load operand index))
     (locals : Locals format.Value) {t : Ty} (statement : Assignment format.Value t)
     {text : String}
-    (h : render format (fun x => (Literal.ofValue format x).bits) inputs statement =
+    (h : render (.native format (fun x => (Literal.ofValue format x).bits)) inputs statement loads =
       Except.ok text) :
     Assignment.Denotes format arithmetic inputs size load locals text
-      (statement.eval arithmetic read locals) := by
+      (loads.observe (statement.eval arithmetic read locals)) := by
   rcases statement with ⟨name, operation⟩
   cases operation with
   | load operand index =>
       by_cases hOperand : operand ≥ inputs
-      · simp only [render, renderWith, hOperand, ↓reduceIte] at h
+      · simp only [render, hOperand, ↓reduceIte] at h
         change Except.error s!"kernel: input {operand} is not declared" = Except.ok text at h
         contradiction
       · have hDeclared : operand < inputs := Nat.lt_of_not_ge hOperand
-        cases hi : Atom.render format (fun x => (Literal.ofValue format x).bits) index with
+        cases hi : Atom.render (.native format (fun x => (Literal.ofValue format x).bits))
+            index with
         | error error =>
-            simp only [render, renderWith, hOperand, ↓reduceIte, hi] at h
+            simp only [render, hOperand, ↓reduceIte, hi] at h
             change Except.error error = Except.ok text at h
             contradiction
         | ok it =>
-            simp only [render, renderWith, hOperand, ↓reduceIte, hi] at h
-            dsimp only [bind, Functor.map, Except.instMonad, Except.bind, Except.map,
-              Except.pure] at h
-            injection h with htext
-            subst text
-            simpa [Assignment.eval, Primitive.eval, hRead operand hDeclared,
-              toString, String.append_assoc, Dialect.typeName, Dialect.native] using
-              Assignment.Denotes.checkedLoad (format := format) (arithmetic := arithmetic)
-                (size := size) (load := load) (locals := locals) operand name index hDeclared
-                (Format.type_typeName format (fun x => (Literal.ofValue format x).bits) .scalar)
-                (Name.parse_render name)
-                (Atom.parse_of_render format index hi)
+            cases loads with
+            | checked =>
+                simp only [Assignment.render, hOperand, ↓reduceIte,
+                  hi] at h
+                dsimp only [bind, Functor.map, Except.instMonad, Except.bind, Except.map,
+                  Except.pure] at h
+                injection h with htext
+                subst text
+                simpa [Assignment.eval, Primitive.eval, hRead operand hDeclared,
+                  toString, String.append_assoc, Dialect.typeName, Dialect.native] using
+                  Assignment.Denotes.checkedLoad (format := format) (arithmetic := arithmetic)
+                    (size := size) (load := load) (locals := locals) operand name index hDeclared
+                    (Format.parseType_typeName format
+                        (fun x => (Literal.ofValue format x).bits) .scalar)
+                    (Name.parse_render name) (Atom.parse_of_render format index hi)
+            | direct =>
+                simp only [Assignment.render, hOperand, ↓reduceIte,
+                  hi] at h
+                dsimp only [bind, Functor.map, Except.instMonad, Except.bind, Except.map,
+                  Except.pure] at h
+                injection h with htext
+                subst text
+                have hD := Assignment.Denotes.directLoad (format := format)
+                  (arithmetic := arithmetic) (size := size) (load := load) (locals := locals)
+                  operand name index hDeclared
+                  (Format.parseType_typeName format
+                      (fun x => (Literal.ofValue format x).bits) .scalar)
+                  (Name.parse_render name) (Atom.parse_of_render format index hi)
+                have hObserve : Loads.direct.observe
+                    ((Assignment.mk name (Primitive.load operand index)).eval arithmetic read
+                      locals) =
+                    if index.eval locals.get ≥ size operand then none
+                    else some (.ok (locals.set name (load operand (index.eval locals.get)))) := by
+                  simp only [Assignment.eval, Primitive.eval, hRead operand hDeclared]
+                  split <;> rfl
+                rw [hObserve]
+                simpa [toString, String.append_assoc, Dialect.typeName, Dialect.native] using hD
   | copy value =>
-      apply denotes_declaration format arithmetic read inputs size load locals
+      apply denotes_declaration format arithmetic read inputs loads size load locals
         name (.copy value) _ h
       cases t <;> rfl
   | binary op x y =>
-      exact denotes_declaration format arithmetic read inputs size load locals
+      exact denotes_declaration format arithmetic read inputs loads size load locals
         name (.binary op x y) rfl h
   | neg x =>
-      exact denotes_declaration format arithmetic read inputs size load locals
+      exact denotes_declaration format arithmetic read inputs loads size load locals
         name (.neg x) rfl h
+  | fma x y z =>
+      exact denotes_declaration format arithmetic read inputs loads size load locals
+        name (.fma x y z) rfl h
   | unsigned value =>
-      exact denotes_declaration format arithmetic read inputs size load locals
+      exact denotes_declaration format arithmetic read inputs loads size load locals
         name (.unsigned value) rfl h
   | compare op x y =>
-      exact denotes_declaration format arithmetic read inputs size load locals
+      exact denotes_declaration format arithmetic read inputs loads size load locals
         name (.compare op x y) rfl h
   | indexCompare op x y =>
-      exact denotes_declaration format arithmetic read inputs size load locals
+      exact denotes_declaration format arithmetic read inputs loads size load locals
         name (.indexCompare op x y) rfl h
 
-end TorchLean.CUDA
+end TorchLean.Kernel.CUDA

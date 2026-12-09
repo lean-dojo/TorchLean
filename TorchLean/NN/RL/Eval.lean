@@ -14,9 +14,9 @@ public import TorchLean.Tensor.ArgMax
 
 Non-differentiable helpers for evaluating a policy in executable RL code: the greedy action of a
 logits vector (`argmax`) and the undiscounted total reward of greedy episodes. They are written
-against `TorchLean.RL.Session.Checked`, so the same evaluation runs on an external Python
+against `TorchLean.RL.CheckedSession`, so the same evaluation runs on an external Python
 Gymnasium environment (`TorchLean.RL.Gymnasium`) and on a Lean-native `TorchLean.RL.Env` wrapped by
-`TorchLean.RL.Session.Checked.ofEnv`.
+`TorchLean.RL.CheckedSession.ofEnv`.
 
 We wrote these helpers by hand. `totalReward` adds the rewards as `Float`s in step order, starting
 from `0.0`, so 1000 steps of reward 0.1 come to 99.9999999999986.
@@ -25,7 +25,7 @@ from `0.0`, so 1000 steps of reward 0.1 come to 99.9999999999986.
 
 - An episode ends at the first transition with `terminated || truncated`, or after `maxSteps`
   steps. The flags follow Gymnasium's API: https://gymnasium.farama.org/
-- The metric is the **undiscounted** sum of rewards along the episode, the usual "episode return"
+- The metric is the undiscounted sum of rewards along the episode, the usual "episode return"
   of Gym-style benchmarks and the return $G_t$ of eq. (3.7) in Sutton and Barto, *Reinforcement
   Learning: An Introduction* (2nd ed., MIT Press, 2018), Section 3.3, whose (3.8) is the discounted
   form: http://incompleteideas.net/book/the-book-2nd.html
@@ -65,21 +65,21 @@ def greedy {α : Type} [Storage α]
 Total undiscounted reward of one greedy episode under `policyLogits`, run for at most `maxSteps`
 steps. The episode stops early at the first checked transition with `terminated || truncated`.
 -/
-def totalReward {obsShape : Shape} {nActions : Nat} [NeZero nActions]
-    (sess : Session.Checked obsShape nActions)
-    (policyLogits : Tensor Float obsShape → Tensor Float [nActions])
+def totalReward {observationShape : Shape} {nActions : Nat} [NeZero nActions]
+    (sess : CheckedSession observationShape nActions)
+    (policyLogits : Tensor Float observationShape → Tensor Float [nActions])
     (maxSteps : Nat := 1000) :
     IO Float := do
   let mut s ← sess.start
   let mut total : Float := 0.0
   for _t in [0:maxSteps] do
-    let obs : Tensor Float obsShape := sess.observe s
+    let obs : Tensor Float observationShape := sess.observe s
     let logits := policyLogits obs
     let a := greedy (α := Float) (nActions := nActions) logits
     let (tr, s') ← sess.step s a
     s := s'
     total := total + tr.reward
-    if Boundary.Transition.done (obsShape := obsShape) (nActions := nActions) tr then
+    if tr.isDone then
       break
   pure total
 
@@ -89,25 +89,25 @@ The session states of one greedy episode of at most `maxSteps` steps: the state 
 last entry is the state after that reset, so build evaluation sessions with
 `resetOnDone := false` to end the path on the episode's last state.
 
-For `Session.Checked.ofEnv` a state is the Lean-native environment's latent state. A
-Gymnasium-backed session's state is the session record (the client and the last observation),
-while the Python environment's own state stays in the subprocess.
+For `RL.CheckedSession.ofEnv` a state is the Lean-native environment's latent state. A
+Gymnasium-backed session's state is the last observation, while the Python environment's own state
+stays in the subprocess.
 -/
-def path {obsShape : Shape} {nActions : Nat} [NeZero nActions]
-    (sess : Session.Checked obsShape nActions)
-    (policyLogits : Tensor Float obsShape → Tensor Float [nActions])
+def path {observationShape : Shape} {nActions : Nat} [NeZero nActions]
+    (sess : CheckedSession observationShape nActions)
+    (policyLogits : Tensor Float observationShape → Tensor Float [nActions])
     (maxSteps : Nat := 1000) :
     IO (Array sess.State) := do
   let mut s ← sess.start
   let mut path : Array sess.State := #[s]
   for _t in [0:maxSteps] do
-    let obs : Tensor Float obsShape := sess.observe s
+    let obs : Tensor Float observationShape := sess.observe s
     let logits := policyLogits obs
     let a := greedy (α := Float) (nActions := nActions) logits
     let (tr, s') ← sess.step s a
     s := s'
     path := path.push s'
-    if Boundary.Transition.done (obsShape := obsShape) (nActions := nActions) tr then
+    if tr.isDone then
       break
   pure path
 
@@ -119,9 +119,9 @@ A Gymnasium-backed `mkSession` usually passes the seed to `reset`, and a Lean-na
 ignore it. The result is the mean return per episode. With `episodes = 0` it is `0`, and no
 session is created or started.
 -/
-def meanReward {obsShape : Shape} {nActions : Nat} [NeZero nActions]
-    (mkSession : Nat → Session.Checked obsShape nActions)
-    (policyLogits : Tensor Float obsShape → Tensor Float [nActions])
+def meanReward {observationShape : Shape} {nActions : Nat} [NeZero nActions]
+    (mkSession : Nat → CheckedSession observationShape nActions)
+    (policyLogits : Tensor Float observationShape → Tensor Float [nActions])
     (baseSeed : Nat) (episodes : Nat)
     (maxSteps : Nat := 1000) :
     IO Float := do
@@ -131,7 +131,7 @@ def meanReward {obsShape : Shape} {nActions : Nat} [NeZero nActions]
     let mut acc : Float := 0.0
     for k in [0:episodes] do
       let sess := mkSession (baseSeed + k)
-      acc := acc + (← totalReward (obsShape := obsShape) (nActions := nActions)
+      acc := acc + (← totalReward (observationShape := observationShape) (nActions := nActions)
         sess policyLogits (maxSteps := maxSteps))
     pure (acc / (episodes : Float))
 

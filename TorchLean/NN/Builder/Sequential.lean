@@ -11,6 +11,7 @@ public import TorchLean.NN.Sequential.Leading
 public import TorchLean.NN.Builder.Positional
 public import TorchLean.NN.Builder.Transformer
 public import TorchLean.NN.Layer.Mamba
+public import TorchLean.NN.Models.Transformer
 
 /-!
 # Layer Implementations
@@ -21,10 +22,11 @@ its initialization seeds as ordinary arguments. The public builders draw those s
 layers. Some model builders, FNO and `nn.moeMLP` among them, draw seeds with `nn.withSeed` and
 build their seeded layers themselves.
 
-The constructors cover leading dimensions (`adaptLeadingShape`, `batchedRecurrent`), the recurrent
-layers `rnn`, `gru`, `mamba` and `lstm`, `sum`, `dropout`, convolution and `convBlock`, pooling,
-normalization, `attention`, positional encodings, embeddings and `transformerBlock`. Their
-bodies stay exposed so that downstream proofs can unfold a built model through the public builders.
+The constructors cover leading dimensions (`adaptLeadingShape`, `batchRecurrent`), the recurrent
+layers `rnn`, `gru`, `mamba` and `lstm`, `sum`, `dropout`, convolution and
+`convBlock`, pooling, normalization, `multiheadAttention`, positional encodings, embeddings and
+`transformerEncoderLayer`. Their bodies stay exposed so that downstream proofs can unfold a built
+model through the public builders.
 -/
 
 @[expose] public section
@@ -43,21 +45,18 @@ Reshape arbitrary leading dimensions into the single outer dimension expected by
 
 For an input of shape `leading ++ σ`, the layer receives shape `leading.size :: σ`. Its output is
 reshaped from `leading.size :: τ` to `leading ++ τ`. The adapter reuses the layer's parameters and
-buffer-update function.
+buffer effect, whose update reads the input reshaped as the layer's.
 -/
 def Layer.adaptLeadingShape (leading : Shape) {σ τ : Shape}
     (layer : Layer (Shape.dim leading.size σ) (Shape.dim leading.size τ)) :
     Layer (leading ++ σ) (leading ++ τ) :=
   { kind := layer.kind
     stateShapes := layer.stateShapes
-    initState := layer.initState
-    runtimeInit := layer.runtimeInit
-    requiresGrad := layer.requiresGrad
+    init := layer.init
+    roles := layer.roles
     validateConfig := layer.validateConfig
-    updatesBuffersInForward := layer.updatesBuffersInForward
-    updateBuffers := layer.updateBuffers.map fun update mode {α} _ _ state input =>
-      update mode state <| input.reshape _ (by
-        simp [Shape.size_append])
+    bufferEffect := layer.bufferEffect.mapUpdate fun update {_α} _ _ state input =>
+      update state <| input.reshape _ (by simp [Shape.size_append])
     forward := fun mode {α} _ _ =>
       fun {m} _ _ =>
         CurriedRef.curry
@@ -81,7 +80,7 @@ def Layer.adaptLeadingShape (leading : Shape) {σ τ : Shape}
                   (by simp [Shape.size_append])) (flattenedOutput, ())) }
 
 /-- Share a single-sequence recurrent core over every index of `batchShape`. -/
-def Sequential.batchedRecurrent (batchShape : Shape) {sequenceLength inputWidth hiddenWidth : Nat}
+def Sequential.batchRecurrent (batchShape : Shape) {sequenceLength inputWidth hiddenWidth : Nat}
     (core : Sequential [sequenceLength, inputWidth] [sequenceLength, hiddenWidth]) :
     Sequential
       (batchShape ++ [sequenceLength] ++ [inputWidth])
@@ -116,22 +115,29 @@ def Sequential.rnn (sequenceLength inputWidth hiddenWidth : Nat)
       weightSeed)
 
 /--
-GRU layer (time-major sequence, no batch axis) with the Cho-style reset-before candidate.
+GRU layer (time-major sequence, no batch axis) under `convention`, by default `resetAfter`, the
+recurrence of `torch.nn.GRU`, which applies the reset gate after the recurrent product
+(`nn.Layer.gru`).
 
 The runtime layer unrolls `sequenceLength` steps into TorchLean operators, which run on both
-backends. PyTorch applies the reset gate after the recurrent product, so its GRU checkpoints do
-not load into this constructor, and `nn.gru` with `convention := .resetAfter` builds the PyTorch
-recurrence.
+backends. Under `resetAfter` its parameters are `weight_ih`, `weight_hh`, `bias_ih` and `bias_hh`
+in PyTorch's order and layout. `resetBefore` is Cho et al.'s cell, which resets the previous hidden
+state before the recurrent matrix, so PyTorch's GRU checkpoints do not load into it. The `i`-th
+weight in state order uses Xavier uniform initialization under the seed `weightSeeds.getD i 0`,
+and the biases start at zero.
+
+PyTorch analogy: `torch.nn.GRU(inputWidth, hiddenWidth)` with `batch_first=false`, specialized to
+a single batch element.
 -/
 def Sequential.gru (sequenceLength inputWidth hiddenWidth : Nat)
-    (resetWeightSeed updateWeightSeed candidateWeightSeed : Nat := 0) :
+    (convention : GRU.Convention := .resetAfter) (weightSeeds : Array Nat := #[]) :
     Sequential
       [sequenceLength, inputWidth]
       [sequenceLength, hiddenWidth] :=
   Sequential.fromLayer
     (Layer.gru
       (sequenceLength := sequenceLength) (inputWidth := inputWidth) (hiddenWidth := hiddenWidth)
-      resetWeightSeed updateWeightSeed candidateWeightSeed)
+      convention weightSeeds)
 
 /--
 Trainable selective Mamba layer.
@@ -176,9 +182,12 @@ def Sequential.lstm (sequenceLength inputWidth hiddenWidth : Nat)
 ## Sum and dropout layers
 -/
 
-/-- Reduce-sum to a scalar. PyTorch analogue: `torch.sum`. -/
-def Sequential.sum {s : Shape} : Sequential s [] :=
-  Sequential.fromLayer <| Layer.sum (s := s)
+/-- Reduce-sum the axes `dims`, every axis when `dims` is `none`, to a scalar at the defaults
+(`Layer.sum`). PyTorch analogue: `torch.sum`. -/
+def Sequential.sum {s : Shape} (dims : Option (List (Fin s.rank)) := none)
+    (keepdim : Bool := false) (order : Tensor.ReduceOrder := .leftFold) :
+    Sequential s (functional.reductionShape s dims keepdim) :=
+  Sequential.fromLayer <| Layer.sum (s := s) dims keepdim order
 
 /--
 Dropout layer (active in train mode, identity in eval mode).
@@ -195,91 +204,90 @@ def Sequential.dropout {s : Shape} (p : Float) (seed : Nat := 0) : Sequential s 
 /--
 Apply an arbitrary-dimensional convolution to the channel and spatial suffix of a tensor.
 
-The input suffix is `(inputChannels, spatial...)`. The axes of `batchShape` are flattened into one
-runtime batch for the convolution and restored afterwards.
+The input suffix is `(inChannels, spatial...)`, and the convolution reads the axes of `batchShape`
+as its batch (`Layer.conv`).
 -/
-def Sequential.conv (batchShape : Shape := []) {d : Nat} {inputChannels : Nat}
+def Sequential.conv (batchShape : Shape := []) {d : Nat} {inChannels : Nat}
     (spatial : Tensor Nat [d]) (config : Conv.Config d)
     (kernelSeed : Nat := 0) :
     Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
       (batchShape ++
         (Shape.dim config.outChannels ((config.convOutputSpatial spatial).to Shape))) :=
-  nn.Sequential.fromLayer <| Layer.adaptLeadingShape batchShape <|
-      Layer.conv
-        batchShape.size d
-        inputChannels config.outChannels
-        config.kernelSize config.stride config.padding spatial
-        kernelSeed config.weightInit
+  nn.Sequential.fromLayer <|
+    Layer.conv batchShape inChannels config.outChannels config.toWindow spatial kernelSeed
+      config.weightInit config.groups config.bias
 
 /--
-Apply an arbitrary-dimensional transpose convolution to the channel and spatial suffix.
+Apply an arbitrary-dimensional transpose convolution to the channel and spatial suffix, with
+`outputPadding` more cells after each spatial axis.
 
-The input suffix is `(inputChannels, spatial...)`. As in `nn.Sequential.conv`, the axes of
-`batchShape` are flattened into one runtime batch and restored after the operation.
+The input suffix is `(inChannels, spatial...)`, behind the axes of `batchShape`
+(`Layer.convTranspose`).
 -/
-def Sequential.convTranspose (batchShape : Shape := []) {d : Nat} {inputChannels : Nat}
+def Sequential.convTranspose (batchShape : Shape := []) {d : Nat} {inChannels : Nat}
     (spatial : Tensor Nat [d]) (config : Conv.Config d)
-    (kernelSeed : Nat := 0) :
+    (kernelSeed : Nat := 0) (outputPadding : Fin d → Nat := fun _ => 0) :
     Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
-      (batchShape ++
-        (Shape.dim config.outChannels ((config.transposedOutputSpatial spatial).to Shape))) :=
-  nn.Sequential.fromLayer <| Layer.adaptLeadingShape batchShape <|
-      Layer.convTranspose
-        batchShape.size d
-        inputChannels config.outChannels
-        config.kernelSize config.stride config.padding spatial
-        kernelSeed config.weightInit
+      (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim config.outChannels
+        ((config.transposedOutputSpatial spatial outputPadding).to Shape))) :=
+  nn.Sequential.fromLayer <|
+    Layer.convTranspose batchShape inChannels config.outChannels config.toWindow spatial
+      kernelSeed config.weightInit config.groups outputPadding config.bias
 
-/-- Apply max pooling to the channel and spatial suffix of a tensor. -/
+/-- Apply max pooling to the channel and spatial suffix of a tensor, in ceil mode when `ceilMode`
+holds (`Layer.maxPool`). -/
 def Sequential.maxPool (batchShape : Shape := []) {d channels : Nat} (spatial : Tensor Nat [d])
-    (config : Window d) :
+    (config : Shape.Window d) (ceilMode : Bool := false) :
     Sequential
       (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (batchShape ++
-        (Shape.dim channels ((config.poolOutputSpatial spatial).to Shape))) :=
-  nn.Sequential.fromLayer <| Layer.adaptLeadingShape batchShape <|
-      Layer.maxPool
-        batchShape.size d channels
-        config.kernelSize config.stride config.padding spatial
+        (Shape.dim channels ((config.poolOutputSpatial spatial ceilMode).to Shape))) :=
+  nn.Sequential.fromLayer <| Layer.maxPool batchShape channels config spatial ceilMode
 
-/-- Apply average pooling to the channel and spatial suffix of a tensor. -/
+/-- Apply average pooling to the channel and spatial suffix of a tensor, in ceil mode when
+`ceilMode` holds, counting the padding cells of each window when `countIncludePad` holds
+(`Layer.avgPool`). -/
 def Sequential.avgPool (batchShape : Shape := []) {d channels : Nat} (spatial : Tensor Nat [d])
-    (config : Window d) :
+    (config : Shape.Window d) (ceilMode : Bool := false) (countIncludePad : Bool := true) :
     Sequential
       (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (batchShape ++
-        (Shape.dim channels ((config.poolOutputSpatial spatial).to Shape))) :=
-  nn.Sequential.fromLayer <| Layer.adaptLeadingShape batchShape <|
-      Layer.avgPool
-        batchShape.size d channels
-        config.kernelSize config.stride config.padding spatial
+        (Shape.dim channels ((config.poolOutputSpatial spatial ceilMode).to Shape))) :=
+  nn.Sequential.fromLayer <|
+    Layer.avgPool batchShape channels config spatial ceilMode countIncludePad
 
-/-- Global average pooling over every spatial axis, preserving the batch axes and channels. -/
+/-- Global average pooling over every spatial axis, preserving the batch axes and channels, as
+one `Op.mean` over the last axis of the matrix with a row per channel of each sample and the
+flattened spatial positions as columns: each mean is that of the channel's positions alone. -/
 def Sequential.globalAvgPool (batchShape : Shape := []) {d channels : Nat}
     (spatial : Tensor Nat [d]) :
     Sequential
       (batchShape ++ (Shape.dim channels (spatial.to Shape)))
       (batchShape ++ [channels]) := by
   let spatialShape := spatial.to Shape
-  let meanSpatial : Layer spatialShape [] :=
+  let rows := (batchShape ++ [channels]).size
+  let meanRows : Layer (Shape.dim rows spatialShape) (Shape.dim rows .scalar) :=
     { kind := s!"GlobalAvgPool(rank={d})"
       stateShapes := []
-      initState := .nil
+      init := .nil
       validateConfig := do
         if channels = 0 then
           throw "GlobalAvgPool: channel count must be positive"
         if spatial.prod = 0 then
           throw "GlobalAvgPool: spatial dimensions must be positive"
-      requiresGrad := #[]
       forward := fun _ {α} _ _ =>
         fun {m} _ _ =>
-          fun x =>
-            functional.mean
-              (m := m) (α := α) (s := spatialShape) x }
+          fun x => show m (Ops.Ref (m := m) (α := α) [rows]) from do
+            let matrix ← Ops.apply (m := m) (α := α)
+              (.reshape (t := [rows, spatialShape.size]) (by simp)) (x, ())
+            Ops.Ref.cast (m := m) (α := α)
+                (show Shape.reduce [rows, spatialShape.size] [⟨1, by simp⟩] false = [rows] from
+                  Shape.reduce_singleton _ _) <$>
+              Ops.apply (m := m) (α := α) (.mean [⟨1, by simp⟩] false) (matrix, ()) }
   let pooled :=
-    mapLeading (batchShape ++ [channels]) (Sequential.fromLayer meanSpatial)
+    Sequential.fromLayer (Layer.adaptLeadingShape (batchShape ++ [channels]) meanRows)
   simpa [spatialShape, List.append_assoc] using pooled
 
 /-!
@@ -287,43 +295,34 @@ def Sequential.globalAvgPool (batchShape : Shape := []) {d channels : Nat}
 -/
 
 /--
-Layer normalization over the final axis of a tensor.
+Layer normalization over the trailing axes `normalized` of a tensor.
 
-Every index in `batchShape` selects one vector of length `width`. Its entries share a mean and
-variance, while scale and bias are shared across all leading indices. `batchShape := []` describes
-a single vector, and zero-sized leading axes are also allowed. Only `width` must be positive.
+Every index in `batchShape` selects one block of shape `normalized`. Its entries share a mean and
+variance, while scale and bias, of shape `normalized`, are shared across all leading indices.
+`batchShape := []` describes a single block. Every extent is allowed, an empty `normalized`
+included, and an empty input has an empty output.
 
 `eps` is added to the variance before the square root. Setting `bias := false` keeps only the
 learned scale, and `affine := false` removes both learned parameters.
 -/
-def Sequential.layerNorm (batchShape : Shape := []) {width : Nat}
+def Sequential.layerNorm (batchShape : Shape := []) {normalized : Shape}
     (eps : Rat := 1e-5) (affine bias : Bool := true) :
-    Sequential (batchShape ++ [width]) (batchShape ++ [width]) :=
-  if hWidth : width = 0 then
-    nn.Sequential.invalid
-      (batchShape ++ [width]) (batchShape ++ [width])
-      "LayerNorm" "LayerNorm: normalized width must be positive"
-  else
-    Sequential.fromLayer <| Layer.layerNorm
-      batchShape width (hWidth := Nat.pos_of_ne_zero hWidth)
-      (eps := eps) (affine := affine) (bias := bias)
+    Sequential (batchShape ++ normalized) (batchShape ++ normalized) :=
+  Sequential.fromLayer <| Layer.layerNorm batchShape normalized (eps := eps) (affine := affine)
+    (bias := bias)
 
 /--
-Divide each final-axis vector by `sqrt(mean(x * x) + eps)`, then apply a learned scale.
+Divide each block over the trailing axes `normalized` by `sqrt(mean(x * x) + eps)`, then apply a
+learned scale.
 
-The scale has shape `[width]` and is shared across all leading indices. Setting `affine := false`
-removes it from model state. The default `eps` is `1e-5`, independent of the scalar type.
+The scale has shape `normalized` and is shared across all leading indices. Setting
+`affine := false` removes it from model state. The default `eps` is `1e-5`, independent of the
+scalar type. Every extent is allowed, and an empty input has an empty output.
 -/
-def Sequential.rmsNorm (batchShape : Shape := []) {width : Nat}
+def Sequential.rmsNorm (batchShape : Shape := []) {normalized : Shape}
     (eps : Rat := 1e-5) (affine : Bool := true) :
-    Sequential (batchShape ++ [width]) (batchShape ++ [width]) :=
-  if hWidth : width = 0 then
-    nn.Sequential.invalid
-      (batchShape ++ [width]) (batchShape ++ [width])
-      "RMSNorm" "RMSNorm: normalized width must be positive"
-  else
-    Sequential.fromLayer <| Layer.rmsNorm
-      batchShape width (hWidth := Nat.pos_of_ne_zero hWidth) (eps := eps) (affine := affine)
+    Sequential (batchShape ++ normalized) (batchShape ++ normalized) :=
+  Sequential.fromLayer <| Layer.rmsNorm batchShape normalized (eps := eps) (affine := affine)
 
 /--
 Batch normalization over `(batchShape..., channels, spatial...)` for any spatial rank.
@@ -339,65 +338,19 @@ def Sequential.batchNorm (batchShape : Shape := []) {d channels : Nat}
       (batchShape ++ (Shape.dim channels (spatial.to Shape))) := by
   let shape :=
     batchShape ++ (Shape.dim channels (spatial.to Shape))
-  if hBatch : batchShape.size = 0 then
+  if batchShape.size = 0 then
     exact nn.Sequential.invalid shape shape "BatchNorm"
       "BatchNorm: batch shape must contain at least one element"
-  else if hChannels : channels = 0 then
+  else if channels = 0 then
     exact nn.Sequential.invalid shape shape "BatchNorm"
       "BatchNorm: channel count must be positive"
-  else if hSpatial : spatial.prod = 0 then
+  else if spatial.prod = 0 then
     exact nn.Sequential.invalid shape shape "BatchNorm"
       "BatchNorm: spatial shape must contain at least one element"
   else
-  let spatialShape := spatial.to Shape
-  let batch := batchShape.size
-  have hSpatialSize : spatialShape.size ≠ 0 := by
-    simpa only [spatialShape, Tensor.size_to_shape] using hSpatial
-  let hInput :
-      (Shape.dim batch (Shape.dim channels spatialShape)).Positive :=
-    ⟨Nat.pos_of_ne_zero (by simpa [batch] using hBatch),
-      Nat.pos_of_ne_zero hChannels,
-      Shape.positive_of_size_pos (Nat.pos_of_ne_zero hSpatialSize)⟩
   exact Sequential.fromLayer <| Layer.adaptLeadingShape batchShape <|
-    Layer.batchNorm batch channels spatialShape hInput
+    Layer.batchNorm batchShape.size channels (spatial.to Shape)
       (momentum := momentum) (eps := eps)
-
-/--
-Instance normalization over `(batchShape..., channels, spatial...)` for any spatial rank.
-
-Each sample and channel uses its own spatial mean and variance in both training and evaluation.
-Scale and bias are shared across samples. Setting `bias := false` keeps only the scale, while
-`affine := false` removes both parameters.
--/
-def Sequential.instanceNorm (batchShape : Shape := []) {d channels : Nat}
-    (spatial : Tensor Nat [d]) (eps : Rat := 1e-5) (affine bias : Bool := true) :
-    Sequential
-      (batchShape ++ (Shape.dim channels (spatial.to Shape)))
-      (batchShape ++ (Shape.dim channels (spatial.to Shape))) := by
-  let shape :=
-    batchShape ++ (Shape.dim channels (spatial.to Shape))
-  if hBatch : batchShape.size = 0 then
-    exact nn.Sequential.invalid shape shape "InstanceNorm"
-      "InstanceNorm: batch shape must contain at least one element"
-  else if hChannels : channels = 0 then
-    exact nn.Sequential.invalid shape shape "InstanceNorm"
-      "InstanceNorm: channel count must be positive"
-  else if hSpatial : spatial.prod = 0 then
-    exact nn.Sequential.invalid shape shape "InstanceNorm"
-      "InstanceNorm: spatial shape must contain at least one element"
-  else
-  let spatialShape := spatial.to Shape
-  let batch := batchShape.size
-  have hSpatialSize : spatialShape.size ≠ 0 := by
-    simpa only [spatialShape, Tensor.size_to_shape] using hSpatial
-  let hInput :
-      (Shape.dim batch (Shape.dim channels spatialShape)).Positive :=
-    ⟨Nat.pos_of_ne_zero (by simpa [batch] using hBatch),
-      Nat.pos_of_ne_zero hChannels,
-      Shape.positive_of_size_pos (Nat.pos_of_ne_zero hSpatialSize)⟩
-  exact Sequential.fromLayer <| Layer.adaptLeadingShape batchShape <|
-    Layer.instanceNorm batch channels spatialShape hInput
-      (eps := eps) (affine := affine) (bias := bias)
 
 /--
 Group normalization over `(batchShape..., channels, spatial...)` for any spatial rank.
@@ -415,32 +368,22 @@ def Sequential.groupNorm (batchShape : Shape := []) {d channels : Nat}
       (batchShape ++ (Shape.dim channels (spatial.to Shape))) := by
   let shape :=
     batchShape ++ (Shape.dim channels (spatial.to Shape))
-  if hBatch : batchShape.size = 0 then
+  if batchShape.size = 0 then
     exact nn.Sequential.invalid shape shape "GroupNorm"
       "GroupNorm: batch shape must contain at least one element"
-  else if hChannels : channels = 0 then
+  else if channels = 0 then
     exact nn.Sequential.invalid shape shape "GroupNorm"
       "GroupNorm: channel count must be positive"
-  else if hSpatial : spatial.prod = 0 then
+  else if spatial.prod = 0 then
     exact nn.Sequential.invalid shape shape "GroupNorm"
       "GroupNorm: spatial shape must contain at least one element"
-  else if hGroups : groups = 0 then
+  else if groups = 0 then
     exact nn.Sequential.invalid shape shape "GroupNorm"
       "GroupNorm: group count must be positive"
-  else if hGroupsLe : groups ≤ channels then
+  else if groups ≤ channels then
     if hDiv : channels % groups = 0 then
-      let spatialShape := spatial.to Shape
-      let batch := batchShape.size
-      have hSpatialSize : spatialShape.size ≠ 0 := by
-        simpa only [spatialShape, Tensor.size_to_shape] using hSpatial
-      let hInput :
-          (Shape.dim batch (Shape.dim channels spatialShape)).Positive :=
-        ⟨Nat.pos_of_ne_zero (by simpa [batch] using hBatch),
-          Nat.pos_of_ne_zero hChannels,
-          Shape.positive_of_size_pos (Nat.pos_of_ne_zero hSpatialSize)⟩
       exact Sequential.fromLayer <| Layer.adaptLeadingShape batchShape <|
-        Layer.groupNorm batch channels groups spatialShape
-          hInput (Nat.pos_of_ne_zero hGroups) hGroupsLe hDiv
+        Layer.groupNorm batchShape.size channels groups (spatial.to Shape) hDiv
           (eps := eps) (affine := affine) (bias := bias)
     else
       exact nn.Sequential.invalid shape shape "GroupNorm"
@@ -460,15 +403,15 @@ Multi-head self-attention over a trailing `(sequenceLength × modelWidth)` shape
 An optional boolean `mask` of shape `(sequenceLength × sequenceLength)` lets query `i` attend to key
 `j` where entry `[i, j]` is `true`. `Attention.causalMask` is the causal case, `true` for `j ≤ i`.
 -/
-def Sequential.attention (batchShape : Shape := []) {sequenceLength modelWidth : Nat}
-    (config : Attention.Options)
+def Sequential.multiheadAttention (batchShape : Shape := []) {sequenceLength modelWidth : Nat}
+    (config : MultiheadAttention.Config)
     (queryWeightSeed keyWeightSeed valueWeightSeed outputWeightSeed : Nat := 0)
     (mask : Option (Tensor Bool [sequenceLength, sequenceLength]) := none)
     (dropoutSeed : Nat := 0) :
     Sequential
       (batchShape ++ [sequenceLength, modelWidth])
       (batchShape ++ [sequenceLength, modelWidth]) :=
-  if hSequence : sequenceLength = 0 then
+  if sequenceLength = 0 then
     nn.Sequential.invalid
       (batchShape ++ [sequenceLength, modelWidth])
       (batchShape ++ [sequenceLength, modelWidth])
@@ -476,9 +419,8 @@ def Sequential.attention (batchShape : Shape := []) {sequenceLength modelWidth :
       "MultiHeadAttention: sequence length must be positive"
   else
     Sequential.fromLayer <| Layer.adaptLeadingShape batchShape <|
-      Layer.attention
+      Layer.multiheadAttention
         batchShape.size sequenceLength modelWidth config.headCount config.headWidth
-        (sequenceLengthNonzero := hSequence)
         (queryWeightSeed := queryWeightSeed)
         (keyWeightSeed := keyWeightSeed)
         (valueWeightSeed := valueWeightSeed)
@@ -487,6 +429,9 @@ def Sequential.attention (batchShape : Shape := []) {sequenceLength modelWidth :
         (outputWeightInitialization? := config.outputWeightInit?)
         (mask := mask) (inputBias := config.inputBias) (outputBias := config.outputBias)
         (dropout? := config.dropout?) (dropoutSeed := dropoutSeed)
+        (keyValueHeadCount := config.keyValueHeadCount?.getD config.headCount)
+        (ropeOffset? := config.rope?.map RoPE.Config.offset)
+        (ropeBase := (config.rope?.map RoPE.Config.base).getD 10000)
 
 /-!
 ## Positional encodings
@@ -505,37 +450,26 @@ def Sequential.learnedPositionalEmbedding (batchShape : Shape := [])
       (batchShape ++ [sequenceLength, embeddingWidth]) :=
   let posShape : Shape := [sequenceLength, embeddingWidth]
   let xShape := batchShape ++ posShape
-  let pos0 : Tensor Float posShape :=
-    TorchLean.Init.tensor
-      (shape := posShape) (scheme := config.init) (seed := positionSeed)
-  letI : Shape.BroadcastTo posShape xShape := by
-    exact ⟨Shape.canBroadcastTo_concat_right batchShape posShape⟩
-  letI : Shape.BroadcastTo xShape xShape :=
-    ⟨Shape.CanBroadcastTo.refl xShape⟩
+  letI : Shape.CommonBroadcast posShape xShape xShape :=
+    Shape.CommonBroadcast.ofCanBroadcastTo (Shape.canBroadcastTo_concat_right batchShape posShape)
   Sequential.fromLayer
     { kind := "LearnedPositionalEmbedding"
       stateShapes := [posShape]
-      initState := TorchLean.Pack.singleton pos0
-      runtimeInit := some (.cons
-        (Init.Source.scheme
-          config.init positionSeed) .nil)
-      requiresGrad := #[true]
+      init := .cons (.scheme config.init positionSeed) .nil
       validateConfig := config.validate sequenceLength embeddingWidth
       forward := fun _ {α} _ _ =>
         fun {m} _ _ =>
           fun pos x =>
             -- Broadcast the positional table across `batchShape`.
-            (functional.addB (m := m) (α := α)
-              (s₁ := posShape) (s₂ := xShape) (t := xShape) pos x)
+            (functional.add (m := m) (α := α) (s₁ := posShape) (s₂ := xShape) pos x)
     }
 
 /--
 Add sinusoidal positional encodings to the `(sequenceLength × embeddingWidth)` suffix of a tensor.
 
 The table `PE : (sequenceLength × embeddingWidth)` is `Tensor.sinusoidalPositionalEncoding` with
-positions offset by `config.offset`. It is computed at initialization and stored as a
-non-trainable buffer, and the forward pass broadcasts it across `batchShape` and adds it to the
-input.
+positions offset by `config.offset`. It is computed at initialization and stored as a non-trainable
+buffer, and the forward pass broadcasts it across `batchShape` and adds it to the input.
 -/
 def Sequential.sinusoidalPositionalEncoding (batchShape : Shape := [])
     {sequenceLength embeddingWidth : Nat}
@@ -548,23 +482,19 @@ def Sequential.sinusoidalPositionalEncoding (batchShape : Shape := [])
   let pe0 : Tensor Float peShape :=
     TorchLean.Tensor.sinusoidalPositionalEncoding peShape ⟨0, Nat.zero_lt_two⟩
       ⟨1, Nat.one_lt_two⟩ (Fin.ne_of_val_ne Nat.zero_ne_one) config.offset
-  letI : Shape.BroadcastTo peShape xShape := by
-    exact ⟨Shape.canBroadcastTo_concat_right batchShape peShape⟩
-  letI : Shape.BroadcastTo xShape xShape :=
-    ⟨Shape.CanBroadcastTo.refl xShape⟩
+  letI : Shape.CommonBroadcast peShape xShape xShape :=
+    Shape.CommonBroadcast.ofCanBroadcastTo (Shape.canBroadcastTo_concat_right batchShape peShape)
   Sequential.fromLayer
     { kind := "SinusoidalPositionalEncoding"
       stateShapes := [peShape]
-      initState := TorchLean.Pack.singleton pe0
-      runtimeInit := some (.cons (.flat (pe0.to FloatArray)) .nil)
-      requiresGrad := #[false]
+      init := .cons (.tensor pe0) .nil
+      roles := .cons .buffer .nil
       validateConfig := config.validate sequenceLength embeddingWidth
       forward := fun _ {α} _ _ =>
         fun {m} _ _ =>
           fun pe x =>
             -- Broadcast `PE : (sequenceLength × embeddingWidth)` across `batchShape`.
-            (functional.addB (m := m) (α := α)
-              (s₁ := peShape) (s₂ := xShape) (t := xShape) pe x)
+            (functional.add (m := m) (α := α) (s₁ := peShape) (s₂ := xShape) pe x)
     }
 
 /--
@@ -579,230 +509,55 @@ $$
 
 where `cos` and `sin` depend on the position, offset by `config.offset`, and on the feature
 pair, and broadcast across `batchShape`. Gradients flow through the rotation, but the layer has no
-trainable parameters: the precomputed `cos` and `sin` tables are non-trainable buffers. The pure
-spec version is `Tensor.rope` in `TorchLean.Tensor.Layers.PositionalEncoding`.
+trainable parameters: the precomputed `cos` and `sin` tables are non-trainable buffers. The
+rotation is `nn.Layer.RoPE.rotate`, which attention with RoPE applies to its queries and keys. The
+pure spec version is `Tensor.rope` in `TorchLean.Tensor.Layers.PositionalEncoding`.
 
 At an odd `headWidth` the rotation pairs the last feature with a zero, which the sign pattern makes
 `-0`, so with the factors `1` and `0` the feature comes out as `x * 1 + (-0) * 0 = x`, infinities
 and NaN included, as `Tensor.rope` returns it.
 -/
 def Sequential.rope (batchShape : Shape := []) {sequenceLength headWidth : Nat}
-    (config : RotaryEmbedding.Config := {}) :
+    (config : RoPE.Config := {}) :
     Sequential
       (batchShape ++ [sequenceLength, headWidth])
       (batchShape ++ [sequenceLength, headWidth]) :=
-  let xShape : Shape := batchShape ++ [sequenceLength, headWidth]
   let angleShape : Shape := [sequenceLength, headWidth]
-
   -- Precompute cos/sin tables from the sequence length, head width, and starting position.
-  let cosineValues : Tensor Float angleShape :=
-    TorchLean.Tensor.ropeCos angleShape ⟨0, Nat.zero_lt_two⟩ ⟨1, Nat.one_lt_two⟩
-      (Fin.ne_of_val_ne Nat.zero_ne_one) config.offset
-  let sineValues : Tensor Float angleShape :=
-    TorchLean.Tensor.ropeSin angleShape ⟨0, Nat.zero_lt_two⟩ ⟨1, Nat.one_lt_two⟩
-      (Fin.ne_of_val_ne Nat.zero_ne_one) config.offset
-
-  -- The row of each feature's partner in the features with a zero row appended: the pairwise
-  -- swap `(0↔1, 2↔3, ...)`, and the zero row `headWidth` for an unpaired last feature.
-  let pairIndices : Tensor (Fin (headWidth + 1)) [headWidth] :=
-    TorchLean.Tensor.ofFn (fun (j : Fin headWidth) =>
-      let idx := j.val
-      let out : Fin (headWidth + 1) :=
-        if h : idx % 2 = 0 ∧ idx + 1 < headWidth then
-          ⟨idx + 1, Nat.lt_succ_of_lt h.2⟩
-        else if idx % 2 = 0 then
-          Fin.last headWidth
-        else
-          ⟨idx - 1, Nat.lt_succ_of_lt (Nat.lt_of_le_of_lt (Nat.sub_le idx 1) j.isLt)⟩
-      out)
-
+  let cosineValues := Layer.RoPE.cosines sequenceLength headWidth config.offset config.base
+  let sineValues := Layer.RoPE.sines sequenceLength headWidth config.offset config.base
   Sequential.fromLayer
     { kind := "RoPE"
       stateShapes := [angleShape, angleShape]
-      initState := TorchLean.Pack.pair cosineValues sineValues
-      runtimeInit := some (.cons (.flat (cosineValues.to FloatArray))
-        (.cons (.flat (sineValues.to FloatArray)) .nil))
-      requiresGrad := #[false, false]
+      init := .cons (.tensor cosineValues) (.cons (.tensor sineValues) .nil)
+      roles := .cons .buffer <| .cons .buffer .nil
       validateConfig := config.validate sequenceLength headWidth
-      forward := fun _ {α} _ _ =>
-        fun {m} _ _ =>
-          fun cos sin x =>
-            ((do
-            -- Rotate adjacent feature pairs after flattening the batch and sequence axes.
-            let rowCount : Nat := batchShape.size * sequenceLength
-            let flatShape : Shape := [rowCount, headWidth]
-
-            let flatInput ←
-              Ops.apply (m := m) (α := α)
-                  (.reshape (s := xShape) (t := flatShape) (by
-                  simp [xShape, flatShape, rowCount, Shape.size_append, Nat.mul_assoc])) (x,
-                      ())
-
-            let transposedInput ←
-              Ops.apply (m := m) (α := α)
-                  (.permute (s := flatShape) (Shape.adjacentSwap flatShape 0)
-                    (Shape.swapAdjacentAtDepth flatShape 0) (by tensor_shape)) (flatInput, ())
-
-            -- A zero row after the features: the partner of an unpaired last feature.
-            let zeroRow ← Ops.const (m := m) (α := α) (s := [1, rowCount])
-              (TorchLean.Tensor.full [1, rowCount] (0 : α))
-            let paddedInput : Ops.Ref (m := m) (α := α)
-                [headWidth + 1, rowCount] ←
-              Ops.apply (m := m) (α := α)
-                  (.cat (s := .dim 0 [rowCount]) ⟨0, by simp⟩ [headWidth, 1])
-                  (transposedInput, zeroRow, ())
-
-            -- The rows of the padded input in the order `pairIndices`: a gather along axis 0.
-            let permutedInput : Ops.Ref (m := m) (α := α)
-                [headWidth, rowCount] ←
-              Ops.Ref.cast (m := m) (α := α)
-                  (by rw [Shape.eraseAxes_selectBatch, List.append_nil]; rfl) <$>
-                Ops.apply (m := m) (α := α)
-                  (.gather (Shape.selectDims [headWidth + 1, rowCount]
-                      ⟨0, Shape.AxisInBounds.proof⟩)
-                    (Shape.selectBatch [headWidth + 1, rowCount]
-                      ⟨0, Shape.AxisInBounds.proof⟩ headWidth)
-                    (.select [headWidth + 1, rowCount] ⟨0, Shape.AxisInBounds.proof⟩
-                      headWidth))
-                  (paddedInput, Ops.dataConst (m := m) (α := α)
-                    (TorchLean.Tensor.map (fun tuple => tuple ⟨0, Nat.one_pos⟩)
-                      (TorchLean.Tensor.selectIndices (s := [headWidth + 1, rowCount])
-                        ⟨0, Shape.AxisInBounds.proof⟩ pairIndices)), ())
-
-            let pairedInput ←
-              Ops.apply (m := m) (α := α)
-                  (.permute (s := [headWidth, rowCount])
-                    (Shape.adjacentSwap [headWidth, rowCount] 0)
-                    (Shape.swapAdjacentAtDepth [headWidth, rowCount] 0) (by tensor_shape))
-                  (permutedInput, ())
-
-            -- Sign pattern of the pair rotation: even outputs get a negation, which makes the zero
-            -- partner of an unpaired last feature `-0`.
-            let signValues : Tensor α [headWidth] :=
-              TorchLean.Tensor.ofFn (fun (j : Fin headWidth) =>
-                if j.val % 2 = 0 then (-1 : α) else (1 : α))
-            let sign ←
-              Ops.const (m := m) (α := α) (s := [headWidth]) signValues
-
-            let flatRotated ←
-              functional.mulB (m := m) (α := α)
-                (s₁ := flatShape) (s₂ := [headWidth]) (t := flatShape)
-                pairedInput sign
-
-            let rotatedInput ←
-              Ops.apply (m := m) (α := α)
-                  (.reshape (s := flatShape) (t := xShape) (by
-                  simp [xShape, flatShape, rowCount, Shape.size_append,
-                      Nat.mul_assoc])) (flatRotated, ())
-
-            -- Apply RoPE with cosine and sine tables broadcast over `batchShape`. The broadcast
-            -- proof is written out by hand because instance search for `BroadcastTo` cannot see
-            -- past the let-bound shapes in this closure.
-            let cosFull ←
-              Ops.apply (m := m) (α := α)
-                  (.broadcast (s := angleShape) (t := xShape)
-                    (Shape.canBroadcastTo_concat_right batchShape angleShape).dims
-                    (Shape.canBroadcastTo_concat_right batchShape angleShape).broadcastDims)
-                  (cos, ())
-            let sinFull ←
-              Ops.apply (m := m) (α := α)
-                  (.broadcast (s := angleShape) (t := xShape)
-                    (Shape.canBroadcastTo_concat_right batchShape angleShape).dims
-                    (Shape.canBroadcastTo_concat_right batchShape angleShape).broadcastDims)
-                  (sin, ())
-            let xCos ←
-              Ops.apply (m := m) (α := α) (.mul (s := xShape))
-                  (x, cosFull, ())
-            let rotSin ←
-              Ops.apply (m := m) (α := α) (.mul (s := xShape))
-                  (rotatedInput, sinFull, ())
-            Ops.apply (m := m) (α := α) (.add (s := xShape))
-                (xCos, rotSin, ())
-            ) : m (Ops.Ref (m := m) (α := α) xShape))
-    }
+      forward := fun _ {α} _ _ => fun {m} _ _ => fun cos sin x =>
+        Layer.RoPE.rotate (m := m) (α := α) batchShape cos sin x }
 
 /-!
 ## Embeddings
 -/
 
-/--
-Linear projection for one-hot or soft token-distribution inputs.
-
-Input shape: `[..., vocabularySize]`
-Output shape: `[..., embeddingWidth]`
-
-The layer multiplies the final input axis by a `[vocabularySize, embeddingWidth]` table, trainable
-unless `config.freeze` is set, and `Embedding.fromSeed` is the indexed form for bounded token ids.
--/
-def Sequential.oneHotEmbedding (vocabularySize embeddingWidth : Nat)
-    (config : Embedding.Config := {})
-    (seed : Nat := 0)
-    (batchShape : Shape := []) :
-    Sequential
-      (batchShape ++ [vocabularySize])
-      (batchShape ++ [embeddingWidth]) :=
-  let weightShape : Shape := [vocabularySize, embeddingWidth]
-  let initialWeight : Tensor Float weightShape :=
-    TorchLean.Init.tensor
-      (shape := weightShape) (scheme := config.weightInit) (seed := seed)
-  let batch : Nat := batchShape.size
-  Sequential.fromLayer
-    { kind := s!"OneHotEmbedding({vocabularySize}, {embeddingWidth})"
-      stateShapes := [weightShape]
-      initState := TorchLean.Pack.singleton initialWeight
-      runtimeInit := some (.cons
-        (Init.Source.scheme
-          config.weightInit seed) .nil)
-      requiresGrad := #[!config.freeze]
-      validateConfig := config.validate vocabularySize embeddingWidth
-      forward := fun _ {α} _ _ =>
-        fun {m} _ _ =>
-          fun w x =>
-            let sIn := batchShape ++ [vocabularySize]
-            let sOut := (batchShape ++ [embeddingWidth])
-            ((do
-              let flatInput ←
-                Ops.apply (m := m) (α := α)
-                    (.reshape (s := sIn) (t := [batch, vocabularySize]) (by
-                    simp [sIn, batch])) (x, ())
-              let y ←
-                Ops.apply (m := m) (α := α)
-                    (.matmul (batchA := []) (batchB := []) (batch := []) (m := batch)
-                      (n := vocabularySize) (p := embeddingWidth) false false (fun h => nomatch h)
-                      (fun h => nomatch h) Shape.BroadcastTo.proof
-                      Shape.BroadcastTo.proof)
-                    (flatInput, w, ())
-              Ops.apply (m := m) (α := α)
-                  (.reshape (s := [batch, embeddingWidth]) (t := sOut) (by
-                  simp [sOut, batch])) (y, ())
-            ) : m (Ops.Ref (m := m) (α := α) sOut))
-    }
-
-/-- Build an embedding table for bounded token ids, trainable unless `config.freeze` is set. -/
+/-- Build an embedding table, trainable unless `config.freeze` is set, for bounded token ids
+(`Embedding.toIndexedModel`) or dense coefficients (`Embedding.toSequential`). -/
 def Embedding.fromSeed (vocabularySize embeddingWidth : Nat) (config : Embedding.Config := {})
     (seed : Nat := 0) :
     Embedding vocabularySize embeddingWidth :=
-  let weightShape : Shape := [vocabularySize, embeddingWidth]
-  let initialWeight : Tensor Float weightShape :=
-    TorchLean.Init.tensor
-      (shape := weightShape) (scheme := config.weightInit) (seed := seed)
-  Embedding.create initialWeight
-    (.cons
-      (Init.Source.scheme
-        config.weightInit seed) .nil)
-    (trainable := !config.freeze)
-    (validation := config.validate vocabularySize embeddingWidth)
+  Embedding.create (.scheme config.weightInit seed)
+    (role := if config.freeze then .frozen else .trainable)
+    (validateConfig := config.validate vocabularySize embeddingWidth)
 
 /-!
 ## Blocks and heads
 -/
 
 /-- Convolution, then the activation and optional dropout of `config`, for any spatial rank. -/
-def Sequential.convBlock (batchShape : Shape := []) {d : Nat} {inputChannels : Nat}
+def Sequential.convBlock (batchShape : Shape := []) {d : Nat} {inChannels : Nat}
     (spatial : Tensor Nat [d]) (config : ConvBlock.Config d)
     (kernelSeed dropoutSeed : Nat := 0) :
     Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
       (batchShape ++
         (Shape.dim config.convolution.outChannels
           ((config.convolution.convOutputSpatial spatial).to Shape))) := by
@@ -811,9 +566,9 @@ def Sequential.convBlock (batchShape : Shape := []) {d : Nat} {inputChannels : N
       ((config.convolution.convOutputSpatial spatial).to Shape))
   let actLayer : Sequential output output :=
     Sequential.fromLayer
-      (Layer.op config.activation.op config.activation.need_op)
+      (Layer.activation config.activation)
   let core : Sequential
-      (batchShape ++ (Shape.dim inputChannels (spatial.to Shape)))
+      (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
       output := nn.compose![
     conv batchShape spatial config.convolution kernelSeed,
     actLayer]
@@ -824,99 +579,196 @@ def Sequential.convBlock (batchShape : Shape := []) {d : Nat} {inputChannels : N
         dropout (s := output) p (seed := dropoutSeed)
       nn.compose![core, dropoutLayer]
 
+namespace Sequential.transformerEncoderLayer
+
+/-- The state shapes of a normalization of `Sequential.transformerEncoderLayer`: the scale, then
+with `bias` the bias. -/
+def normShapes (modelWidth : Nat) (bias : Bool) : List Shape :=
+  [modelWidth] :: (Layer.optionalShapes bias [modelWidth] ++ [])
+
+/-- The state shapes of the feed-forward network of `Sequential.transformerEncoderLayer`: the weight
+and bias of the first map, with `gated` those of the gate, then those of the second map. -/
+def feedForwardShapes (modelWidth feedForwardWidth : Nat) (gated : Bool) : List Shape :=
+  [feedForwardWidth, modelWidth] :: [feedForwardWidth] ::
+    (Layer.optionalShapes gated [feedForwardWidth, modelWidth] ++
+    (Layer.optionalShapes gated [feedForwardWidth] ++
+    [[modelWidth, feedForwardWidth], [modelWidth]]))
+
+/-- The state shapes of the self-attention of `Sequential.transformerEncoderLayer`, those of its
+`Layer.multiheadAttention`. -/
+def attentionShapes (sequenceLength modelWidth : Nat) (config : TransformerEncoderLayer.Config) :
+    List Shape :=
+  Layer.MultiheadAttention.stateShapes sequenceLength modelWidth config.headCount config.headWidth
+    (config.keyValueHeadCount?.getD config.headCount) config.attentionInputBias
+    config.attentionOutputBias (config.rope?.map RoPE.Config.offset).isSome
+
+/-- The forward pass of `Sequential.transformerEncoderLayer` on the four parts of its state:
+`Transformer.EncoderLayer.forward` of the parameters they hold, with the options of `config`, and
+zeros when the key and value heads do not divide the heads, which the layer's check rejects. -/
+def forward (config : TransformerEncoderLayer.Config) {batch sequenceLength modelWidth : Nat}
+    (mask : Option (Tensor Bool [sequenceLength, sequenceLength]))
+    (attentionDropoutSeed feedForwardDropoutSeed attentionProbabilityDropoutSeed
+      feedForwardHiddenDropoutSeed : Nat)
+    (mode : Mode) {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    (attentionState : Pack (fun shape => Ops.Ref (m := m) (α := α) shape)
+      (attentionShapes sequenceLength modelWidth config))
+    (norm1 norm2 : Pack (fun shape => Ops.Ref (m := m) (α := α) shape)
+      (normShapes modelWidth !config.rmsNorm))
+    (feedForward : Pack (fun shape => Ops.Ref (m := m) (α := α) shape)
+      (feedForwardShapes modelWidth config.feedForwardWidth config.gatedFeedForward))
+    (input : Ops.Ref (m := m) (α := α) [batch, sequenceLength, modelWidth]) :
+    m (Ops.Ref (m := m) (α := α) [batch, sequenceLength, modelWidth]) := do
+  let zeros := Ops.const (m := m) (α := α) (Tensor.zeros [batch, sequenceLength, modelWidth])
+  match ← Layer.MultiheadAttention.parameters (m := m) (α := α) sequenceLength modelWidth
+      config.headCount config.headWidth (config.keyValueHeadCount?.getD config.headCount)
+      config.attentionInputBias config.attentionOutputBias
+      (config.rope?.map RoPE.Config.offset).isSome
+      attentionState with
+  | none => zeros
+  | some (selfAttention, rope) =>
+      let .cons norm1Scale norm1Rest := norm1
+      let (norm1Bias, _) :=
+        Layer.takeOptional (!config.rmsNorm) [modelWidth] norm1Rest
+      let .cons norm2Scale norm2Rest := norm2
+      let (norm2Bias, _) :=
+        Layer.takeOptional (!config.rmsNorm) [modelWidth] norm2Rest
+      let .cons linear1Weight (.cons linear1Bias rest) := feedForward
+      let (gateWeight, rest) := Layer.takeOptional config.gatedFeedForward
+        [config.feedForwardWidth, modelWidth] rest
+      let (gateBias, rest) := Layer.takeOptional config.gatedFeedForward
+        [config.feedForwardWidth] rest
+      let .cons linear2Weight (.cons linear2Bias .nil) := rest
+      let layer : Transformer.EncoderLayer (Ops.Ref (m := m) (α := α)) config.headCount
+          modelWidth config.headWidth config.feedForwardWidth :=
+        { selfAttention, norm1Scale, norm1Bias, norm2Scale, norm2Bias
+          feedForward :=
+            { linear1Weight, linear1Bias := some linear1Bias, gateWeight, gateBias,
+              linear2Weight, linear2Bias := some linear2Bias } }
+      layer.forward input mask config.normalizeFirst config.rmsNorm
+        (fun x => config.activation.forward (m := m) (α := α) x) (mode == .train)
+        (dropout? := config.dropout?) (attentionDropout? := config.attentionDropout?)
+        (feedForwardDropout? := config.feedForwardDropout?)
+        (attentionDropoutSeed := attentionDropoutSeed)
+        (feedForwardDropoutSeed := feedForwardDropoutSeed)
+        (attentionProbabilityDropoutSeed := attentionProbabilityDropoutSeed)
+        (feedForwardHiddenDropoutSeed := feedForwardHiddenDropoutSeed) (rope := rope)
+
+end Sequential.transformerEncoderLayer
+
 /--
-Transformer encoder block.
+Transformer encoder layer: one layer whose forward pass is `Transformer.EncoderLayer.forward` of
+the parameters in its state, with the options of `config`.
 
-With post-normalization (the default), this follows:
-`LayerNorm(x + MHA(x)) -> LayerNorm(x + FFN(x))`.
+Post-norm, the default, the state is the self-attention's (`Layer.multiheadAttention`), the first
+normalization, the feed-forward network and the second normalization; pre-norm
+(`config.normalizeFirst`) it is the first normalization, the self-attention, the second
+normalization and the feed-forward network. A LayerNorm holds its scale and bias, starting at one
+and zero, and an RMSNorm (`config.rmsNorm`) its scale. The feed-forward network holds the weight
+`(feedForwardWidth × modelWidth)` and bias of its first affine map, with `config.gatedFeedForward`
+the weight and bias of the gate, then the weight and bias of its second map. The first map and
+the gate draw their weights from `config.weightInit?` under `firstWeightSeed` and
+`gateWeightSeed`, the second from `config.residualInit?`, then `config.weightInit?`, under
+`secondWeightSeed`, each Xavier uniform by default, and the biases start at zero.
 
-With `normalizeFirst := true`, each branch is normalized before its learned transform:
-`x + MHA(LayerNorm(x)) -> x + FFN(LayerNorm(x))`.
+In training the layer drops out the attention probabilities with `config.attentionDropout?`, the
+attention output with `config.dropout?`, the hidden feed-forward units with
+`config.feedForwardDropout?` and the feed-forward output with `config.dropout?`, under
+`attentionProbabilityDropoutSeed`, `attentionDropoutSeed`, `feedForwardHiddenDropoutSeed` and
+`feedForwardDropoutSeed`. Its check is `config.validateFor sequenceLength modelWidth`, then the
+attention's checks and the activation's.
 
-The two affine layers of the feed-forward branch are arguments, so that `nn.transformerBlock`
-builds them with `nn.linear` and their seeds.
-
-PyTorch analogue:
-- `torch.nn.TransformerEncoderLayer`
-  (`https://pytorch.org/docs/stable/generated/torch.nn.TransformerEncoderLayer.html`)
+PyTorch analogue: `torch.nn.TransformerEncoderLayer` with `batch_first=True`.
 -/
-def Sequential.transformerBlock (batchShape : Shape := []) {sequenceLength modelWidth : Nat}
-    (config : TransformerBlock.Config)
+def Sequential.transformerEncoderLayer (batchShape : Shape := []) {sequenceLength modelWidth : Nat}
+    (config : TransformerEncoderLayer.Config)
     (queryWeightSeed keyWeightSeed valueWeightSeed outputWeightSeed : Nat := 0)
-    (firstFeedForward : Sequential
-      (batchShape ++ [sequenceLength] ++ [modelWidth])
-      (batchShape ++ [sequenceLength] ++ [config.feedForwardWidth]))
-    (secondFeedForward : Sequential
-      (batchShape ++ [sequenceLength] ++ [config.feedForwardWidth])
-      (batchShape ++ [sequenceLength] ++ [modelWidth]))
+    (firstWeightSeed secondWeightSeed gateWeightSeed : Nat := 0)
     (attentionDropoutSeed feedForwardDropoutSeed : Nat := 0)
     (mask : Option (Tensor Bool [sequenceLength, sequenceLength]) := none)
     (attentionProbabilityDropoutSeed feedForwardHiddenDropoutSeed : Nat := 0) :
     Sequential
       (batchShape ++ [sequenceLength, modelWidth])
-      (batchShape ++ [sequenceLength, modelWidth]) := by
-  let tokenBatchShape := batchShape ++ [sequenceLength]
-  let modelShape := tokenBatchShape ++ [modelWidth]
-  let attention : Sequential modelShape modelShape := by
-    simpa [modelShape, tokenBatchShape] using
-      (attention batchShape
-        (sequenceLength := sequenceLength) (modelWidth := modelWidth)
-        { headCount := config.headCount, headWidth := config.headWidth,
-          outputBias := config.attentionOutputBias,
-          inputBias := config.attentionInputBias,
-          dropout? := config.attentionDropout?,
-          weightInit? := config.weightInit?,
-          outputWeightInit? := config.residualInit? }
-        (queryWeightSeed := queryWeightSeed)
-        (keyWeightSeed := keyWeightSeed)
-        (valueWeightSeed := valueWeightSeed)
-        (outputWeightSeed := outputWeightSeed)
-        (mask := mask) (dropoutSeed := attentionProbabilityDropoutSeed))
-  let attentionBranch :=
-    match config.dropout? with
-    | none => attention
-    | some probability =>
-        nn.compose![attention,
-          dropout (s := modelShape) probability (seed := attentionDropoutSeed)]
-  let firstNormalization : Sequential modelShape modelShape :=
-    layerNorm tokenBatchShape (width := modelWidth)
-
-  let hiddenShape := tokenBatchShape ++ [config.feedForwardWidth]
-  let hiddenDropout : Sequential hiddenShape hiddenShape :=
-    match config.feedForwardDropout? with
-    | none => Sequential.id hiddenShape
-    | some probability =>
-        dropout (s := hiddenShape) probability (seed := feedForwardHiddenDropoutSeed)
-  let feedForward : Sequential modelShape modelShape :=
-    nn.compose![
-      firstFeedForward,
-      Sequential.fromLayer
-        (Layer.op
-          (config.activation.op (s := tokenBatchShape ++ [config.feedForwardWidth]))
-          config.activation.need_op),
-      hiddenDropout,
-      secondFeedForward]
-  let feedForwardBranch :=
-    match config.dropout? with
-    | none => feedForward
-    | some probability =>
-        nn.compose![feedForward,
-          dropout (s := modelShape) probability (seed := feedForwardDropoutSeed)]
-  let secondNormalization : Sequential modelShape modelShape :=
-    layerNorm tokenBatchShape (width := modelWidth)
-
-  let result : Sequential modelShape modelShape :=
+      (batchShape ++ [sequenceLength, modelWidth]) :=
+  let batch := batchShape.size
+  let feedForwardWidth := config.feedForwardWidth
+  let attention := Layer.multiheadAttention batch sequenceLength modelWidth config.headCount
+    config.headWidth queryWeightSeed keyWeightSeed valueWeightSeed outputWeightSeed
+    config.weightInit? config.residualInit? mask config.attentionInputBias
+    config.attentionOutputBias config.attentionDropout? attentionProbabilityDropoutSeed
+    (config.keyValueHeadCount?.getD config.headCount) (config.rope?.map RoPE.Config.offset)
+    ((config.rope?.map RoPE.Config.base).getD 10000)
+  let attentionShapes := transformerEncoderLayer.attentionShapes sequenceLength modelWidth config
+  let attentionInit : Init.Plan attentionShapes := attention.init
+  let attentionRoles : StateRoles attentionShapes := attention.roles
+  let normBias := !config.rmsNorm
+  let normShapes := transformerEncoderLayer.normShapes modelWidth normBias
+  let normInit : Init.Plan normShapes :=
+    .cons (.scheme .ones)
+      ((Layer.optionalInit normBias [modelWidth] (.scheme .zeros)).append .nil)
+  let gated := config.gatedFeedForward
+  let firstInitialization :=
+    config.weightInit?.getD (.xavierUniform modelWidth feedForwardWidth)
+  let secondInitialization :=
+    (config.residualInit?.orElse fun _ => config.weightInit?).getD
+      (.xavierUniform feedForwardWidth modelWidth)
+  let feedForwardShapes :=
+    transformerEncoderLayer.feedForwardShapes modelWidth feedForwardWidth gated
+  let feedForwardInit : Init.Plan feedForwardShapes :=
+    .cons (.scheme firstInitialization firstWeightSeed) <| .cons (.scheme .zeros) <|
+    (Layer.optionalInit gated [feedForwardWidth, modelWidth]
+      (.scheme firstInitialization gateWeightSeed)).append <|
+    (Layer.optionalInit gated [feedForwardWidth] (.scheme .zeros)).append <|
+    .cons (.scheme secondInitialization secondWeightSeed) <| .cons (.scheme .zeros) .nil
+  let validateConfig : Except String Unit := do
+    config.validateFor sequenceLength modelWidth
+    attention.validateConfig
+    config.activation.validate
+  let kind := s!"TransformerEncoderLayer(heads={config.headCount}, " ++
+    s!"headWidth={config.headWidth}, feedForwardWidth={feedForwardWidth}, " ++
+    s!"activation={config.activation.name}, normalizeFirst={config.normalizeFirst}, " ++
+    s!"rmsNorm={config.rmsNorm}, gated={gated})"
+  let layer : Layer [batch, sequenceLength, modelWidth] [batch, sequenceLength, modelWidth] :=
     if config.normalizeFirst then
-      nn.compose![
-        residual (nn.compose![firstNormalization, attentionBranch]),
-        residual (nn.compose![secondNormalization, feedForwardBranch])]
+      { kind, validateConfig
+        stateShapes := normShapes ++ (attentionShapes ++ (normShapes ++ feedForwardShapes))
+        init := normInit.append (attentionInit.append (normInit.append feedForwardInit))
+        roles := (StateRoles.all .trainable (ss := normShapes)).append
+          (attentionRoles.append (StateRoles.all .trainable))
+        forward := fun mode {α} _ _ => fun {m} _ _ =>
+          CurriedRef.curry
+            (Ref := fun shape => Ops.Ref (m := m) (α := α) shape)
+            (ss := (normShapes ++ (attentionShapes ++ (normShapes ++ feedForwardShapes))) ++
+              [[batch, sequenceLength, modelWidth]])
+            (β := m (Ops.Ref (m := m) (α := α) [batch, sequenceLength, modelWidth]))
+            fun arguments => do
+              let (state, input) := Pack.unsnoc arguments
+              let (norm1, state) := Pack.split (ss₁ := normShapes) state
+              let (attentionState, state) := Pack.split (ss₁ := attentionShapes) state
+              let (norm2, feedForward) := Pack.split (ss₁ := normShapes) state
+              transformerEncoderLayer.forward config mask attentionDropoutSeed
+                feedForwardDropoutSeed attentionProbabilityDropoutSeed
+                feedForwardHiddenDropoutSeed mode attentionState norm1 norm2 feedForward input }
     else
-      nn.compose![
-        residual attentionBranch,
-        firstNormalization,
-        residual feedForwardBranch,
-        secondNormalization]
-  simpa [modelShape, tokenBatchShape] using result
+      { kind, validateConfig
+        stateShapes := attentionShapes ++ (normShapes ++ (feedForwardShapes ++ normShapes))
+        init := attentionInit.append (normInit.append (feedForwardInit.append normInit))
+        roles := attentionRoles.append (StateRoles.all .trainable)
+        forward := fun mode {α} _ _ => fun {m} _ _ =>
+          CurriedRef.curry
+            (Ref := fun shape => Ops.Ref (m := m) (α := α) shape)
+            (ss := (attentionShapes ++ (normShapes ++ (feedForwardShapes ++ normShapes))) ++
+              [[batch, sequenceLength, modelWidth]])
+            (β := m (Ops.Ref (m := m) (α := α) [batch, sequenceLength, modelWidth]))
+            fun arguments => do
+              let (state, input) := Pack.unsnoc arguments
+              let (attentionState, state) := Pack.split (ss₁ := attentionShapes) state
+              let (norm1, state) := Pack.split (ss₁ := normShapes) state
+              let (feedForward, norm2) := Pack.split (ss₁ := feedForwardShapes) state
+              transformerEncoderLayer.forward config mask attentionDropoutSeed
+                feedForwardDropoutSeed attentionProbabilityDropoutSeed
+                feedForwardHiddenDropoutSeed mode attentionState norm1 norm2 feedForward input }
+  Sequential.fromLayer (Layer.adaptLeadingShape batchShape layer)
 
 end nn
 end TorchLean

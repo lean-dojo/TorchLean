@@ -25,7 +25,6 @@ open Lean
 open Lean.Elab
 open Lean.Elab.Term
 open Lean.Meta
-open Tensor (Rep)
 
 /--
 Decide whether an operand's multi-term output-coordinate stride products should
@@ -244,7 +243,7 @@ def compileInputRead
   let inputIndexType ← mkAppM ``Fin #[inputSize]
   let certifiedInputValue ←
     withTransparency .all <|
-      mkAppM ``Rep.getFlat #[tensor, certifiedInputIndex]
+      mkAppM ``Tensor.getFlat #[tensor, certifiedInputIndex]
   -- A read at an index whose value equals the certified index reads the certified entry.
   let readEquality
       (inputIndex hIndexValue : Expr) : MetaM Expr := do
@@ -254,7 +253,7 @@ def compileInputRead
       withLocalDeclD `inputIndex inputIndexType fun inputIndex => do
         let value ←
           withTransparency .all <|
-            mkAppM ``Rep.getFlat #[tensor, inputIndex]
+            mkAppM ``Tensor.getFlat #[tensor, inputIndex]
         mkLambdaFVars #[inputIndex] value
     mkAppM ``congrArg #[readInput, inputIndexEquality]
   let certifiedInputIndexBound ←
@@ -343,17 +342,17 @@ def compileInputRead
       mkAppOptM ``Fin.mk #[
         some inputSize, some nativeIndexNat, some nativeIndexBound]
     let nativeInputValue ←
-      mkAppM ``Rep.getFlatUSize #[
+      mkAppM ``Tensor.getFlatUSize #[
         tensor, nativeIndex, nativeIndexBound]
     let finInputValue ←
       withTransparency .all <|
-        mkAppM ``Rep.getFlat #[tensor, nativeInputIndex]
+        mkAppM ``Tensor.getFlat #[tensor, nativeInputIndex]
     let nativeReadEquality ←
       mkEq nativeInputValue finInputValue
     let hNativeRead ←
       withTransparency .all <|
         mkExpectedTypeHint
-          (← mkAppM ``Rep.getFlatUSize_eq_getFlat #[
+          (← mkAppM ``Tensor.getFlatUSize_eq_getFlat #[
             tensor, nativeIndex, nativeIndexBound])
           nativeReadEquality
     let hFinRead ←
@@ -366,7 +365,7 @@ def compileInputRead
     mkAppOptM ``Fin.mk #[
       some inputSize, some inputIndexValue, some inputIndexBound]
   let inputValue ←
-    mkAppM ``Rep.getFlat #[tensor, inputIndex]
+    mkAppM ``Tensor.getFlat #[tensor, inputIndex]
   let inputValueCorrect ←
     readEquality inputIndex hInputIndexValue
   let expectedInputValueEquality ←

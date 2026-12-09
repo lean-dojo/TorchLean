@@ -27,7 +27,7 @@ the first trainable slot with the same mutable storage.
 
 Frozen slots keep their place in the schema but never own optimizer moments. A frozen view that
 precedes a trainable view of the same storage is therefore not that parameter's representative.
-Storage is compared on all of its cells with `Param.Cells.same`, so separately allocated
+Storage is compared by its residency cell with `Param.Cells.ptrEq`, so separately allocated
 parameters with equal values are never aliases.
 -/
 def ParamList.checkpointSchema {α : Type} [Storage α] {shapes : List Shape}

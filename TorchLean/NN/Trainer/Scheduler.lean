@@ -11,8 +11,8 @@ public import TorchLean.Tensor.Elementwise
 /-!
 # Learning-Rate Schedules
 
-Pure learning-rate schedules used by TorchLean training loops and examples. A `Config` describes a
-schedule, `Config.validate` checks it and `Config.rate` evaluates it at an optimizer step.
+Pure learning-rate schedules used by TorchLean training loops and examples. A `Schedule` describes a
+schedule, `Schedule.validate` checks it and `Schedule.rate` evaluates it at an optimizer step.
 
 ## References
 
@@ -25,7 +25,7 @@ schedule, `Config.validate` checks it and `Config.rate` evaluates it at an optim
 
 namespace TorchLean
 namespace Trainer
-namespace Scheduler
+namespace Schedule
 
 /-- Interpolation between the endpoints of a one-cycle phase. -/
 inductive Annealing where
@@ -35,21 +35,25 @@ inductive Annealing where
   | cosine
   deriving Repr
 
+end Schedule
+
+open Schedule
+
 /--
-A learning-rate schedule, stored as data. `config.rate stepIndex` is the learning rate after
+A learning-rate schedule, stored as data. `schedule.rate stepIndex` is the learning rate after
 `stepIndex` completed optimizer updates, and every index in a schedule counts updates from zero.
 
 ### PyTorch mapping
 
-`Config.step` and `Config.exponential` correspond to the schedule math of:
+`Schedule.step` and `Schedule.exponential` correspond to the schedule math of:
 - `torch.optim.lr_scheduler.StepLR`
 - `torch.optim.lr_scheduler.ExponentialLR`
 
-`Config.warmupCosine` is the usual Transformer-pretraining schedule: a short linear warm-up, then
+`Schedule.warmupCosine` is the usual Transformer-pretraining schedule: a short linear warm-up, then
 cosine decay to the floor `minLr`. `oneCycle` takes integer phase lengths, so it does not reproduce
 PyTorch's fractional `pct_start * total_steps - 1` boundaries.
 -/
-inductive Config where
+inductive Schedule where
   | constant (lr : Float)
   | step (baseLr : Float) (stepSize : Nat) (decayFactor : Float := 0.1)
   | exponential (baseLr : Float) (decayFactor : Float)
@@ -74,32 +78,35 @@ inductive Config where
   Linearly warm up to `peakLr`, then follow a cosine curve down to `minLr`.
 
   `warmupSteps` counts optimizer updates. The first update uses `peakLr / warmupSteps`, rounded
-  once, a later warm-up update `k` uses `peakLr * ((k + 1) / warmupSteps)`, and the last one
-  reaches `peakLr`. Once
-  `totalSteps` updates have been scheduled, the learning rate remains at `minLr`.
-  A warm-up longer than the run is clamped to `totalSteps`. When `totalSteps = 0`, no update belongs
-  to the schedule and `Config.rate` returns `minLr`.
+  once, a later warm-up update `k` uses `peakLr * ((k + 1) / warmupSteps)`, and the last one reaches
+  `peakLr`. Once `totalSteps` updates have been scheduled, the learning rate remains at `minLr`. A
+  warm-up longer than the run is clamped to `totalSteps`. When `totalSteps = 0`, no update belongs
+  to the schedule and `Schedule.rate` returns `minLr`.
   -/
   | warmupCosine
       (peakLr minLr : Float) (warmupSteps totalSteps : Nat)
   deriving Repr
 
+namespace Schedule
+
 /-- Require finite, nonnegative interpolation endpoints with `lower <= upper`. -/
-def requireRange (lowerName upperName : String) (lower upper : Float) : Except String Unit := do
+def validateParameters.requireRange (lowerName upperName : String) (lower upper : Float) :
+    Except String Unit := do
   Context.requireWithin s!"scheduler: {lowerName}" (some 0) none lower
   Context.requireWithin s!"scheduler: {upperName}" (some 0) none upper
   unless lower <= upper do
     throw s!"scheduler: {lowerName} must not exceed {upperName}"
 
 /-- Reject a duration that would overflow the binary64 interpolation arithmetic. -/
-def requireDuration (name : String) (steps : Nat) : Except String Unit := do
+def validateParameters.requireDuration (name : String) (steps : Nat) : Except String Unit := do
   unless (Float.ofNat steps).isFinite do
     throw s!"scheduler: {name} is too large for schedule arithmetic"
 
 /-- Interpolate inside a phase, returning the endpoints exactly at its boundaries. Inner values are
 clamped between the endpoints, so roundoff, even near overflow, cannot leave the range that
-`Config.validate` checked. -/
-def interpolate (annealing : Annealing) (start finish : Float) (elapsed duration : Nat) : Float :=
+`Schedule.validate` checked. -/
+def rate.interpolate (annealing : Annealing) (start finish : Float)
+    (elapsed duration : Nat) : Float :=
   if duration = 0 || elapsed >= duration then finish
   else if elapsed = 0 then start
   else
@@ -111,14 +118,16 @@ def interpolate (annealing : Annealing) (start finish : Float) (elapsed duration
           finish + (start - finish) * factor
     min (max start finish) (max (min start finish) value)
 
+end Schedule
+
 /--
 Validate a learning-rate schedule before it is attached to optimizer state.
 
 The checks keep every scheduled rate finite and nonnegative. Step and exponential schedules need
 decay factors in `[0, 1]`, and a step schedule with step size zero is rejected, because
-`Config.rate` would silently hold it at the base rate.
+`Schedule.rate` would silently hold it at the base rate.
 -/
-def Config.validateParameters : Config → Except String Unit
+def Schedule.validateParameters : Schedule → Except String Unit
   | .constant lr =>
       Context.requireWithin "scheduler: learning rate" (some 0) none lr
   | .step baseLr stepSize decayFactor => do
@@ -130,29 +139,34 @@ def Config.validateParameters : Config → Except String Unit
       Context.requireWithin "scheduler: base learning rate" (some 0) none baseLr
       Context.requireWithin "scheduler: decay factor" (some 0) (some 1) decayFactor
   | .linearWarmup startLr peakLr warmupSteps => do
-      Scheduler.requireRange "starting learning rate" "peak learning rate" startLr peakLr
-      Scheduler.requireDuration "warm-up duration" warmupSteps
+      Schedule.validateParameters.requireRange "starting learning rate"
+          "peak learning rate" startLr peakLr
+      Schedule.validateParameters.requireDuration "warm-up duration" warmupSteps
   | .cosine baseLr minLr halfCycleSteps _ => do
-      Scheduler.requireRange "minimum learning rate" "base learning rate" minLr baseLr
-      Scheduler.requireDuration "cosine half-cycle" halfCycleSteps
+      Schedule.validateParameters.requireRange "minimum learning rate"
+          "base learning rate" minLr baseLr
+      Schedule.validateParameters.requireDuration "cosine half-cycle" halfCycleSteps
   | .cyclic baseLr peakLr halfCycleSteps cycleDecay => do
-      Scheduler.requireRange "base learning rate" "peak learning rate" baseLr peakLr
+      Schedule.validateParameters.requireRange "base learning rate"
+          "peak learning rate" baseLr peakLr
       unless halfCycleSteps > 0 do
         throw "scheduler: cyclic half-cycle must be positive"
-      Scheduler.requireDuration "cyclic half-cycle" halfCycleSteps
+      Schedule.validateParameters.requireDuration "cyclic half-cycle" halfCycleSteps
       Context.requireWithin "scheduler: cycle decay" (some 0) (some 1) cycleDecay
   | .oneCycle initialLr peakLr finalLr riseSteps totalSteps _ => do
-      Scheduler.requireRange "initial learning rate" "peak learning rate" initialLr peakLr
-      Scheduler.requireRange "final learning rate" "peak learning rate" finalLr peakLr
+      Schedule.validateParameters.requireRange "initial learning rate"
+          "peak learning rate" initialLr peakLr
+      Schedule.validateParameters.requireRange "final learning rate"
+          "peak learning rate" finalLr peakLr
       unless 0 < riseSteps && riseSteps < totalSteps do
         throw "scheduler: one-cycle rise steps must satisfy 0 < riseSteps < totalSteps"
-      Scheduler.requireDuration "one-cycle duration" totalSteps
+      Schedule.validateParameters.requireDuration "one-cycle duration" totalSteps
   | .warmupCosine peakLr minLr _ totalSteps => do
       Context.requireWithin "scheduler: peak learning rate" (some 0) none peakLr
       Context.requireWithin "scheduler: minimum learning rate" (some 0) none minLr
       unless minLr <= peakLr do
         throw "scheduler: minimum learning rate must not exceed peak learning rate"
-      Scheduler.requireDuration "warm-up/cosine duration" totalSteps
+      Schedule.validateParameters.requireDuration "warm-up/cosine duration" totalSteps
 
 /--
 Validate a schedule, then check its largest rate after the scalar conversion `round`.
@@ -161,7 +175,7 @@ Validate a schedule, then check its largest rate after the scalar conversion `ro
 and a runtime passes its own conversion to catch overflow before training. Schedule arithmetic
 stays in binary64, and each rate is converted when the optimizer state is updated.
 -/
-def Config.validate (config : Config) (round : Float → Float := id) :
+def Schedule.validate (config : Schedule) (round : Float → Float := id) :
     Except String Unit := do
   validateParameters config
   let maximumRate := match config with
@@ -177,7 +191,7 @@ def Config.validate (config : Config) (round : Float → Float := id) :
     (some 0) none (round maximumRate)
 
 /-- Learning rate after the given number of completed optimizer updates. -/
-def Config.rate : Config → Nat → Float
+def Schedule.rate : Schedule → Nat → Float
   | .constant lr, _ => lr
   | .step baseLr stepSize decayFactor, stepIndex =>
       if stepSize = 0 then
@@ -188,17 +202,17 @@ def Config.rate : Config → Nat → Float
   | .exponential baseLr decayFactor, stepIndex =>
       baseLr * (Float.pow decayFactor (Float.ofNat stepIndex))
   | .linearWarmup startLr peakLr warmupSteps, stepIndex =>
-      interpolate .linear startLr peakLr stepIndex warmupSteps
+      rate.interpolate .linear startLr peakLr stepIndex warmupSteps
   | .cosine baseLr minLr halfCycleSteps periodic, stepIndex =>
       if halfCycleSteps = 0 then minLr
       else if periodic then
         let phase := stepIndex % (2 * halfCycleSteps)
         if phase <= halfCycleSteps then
-          interpolate .cosine baseLr minLr phase halfCycleSteps
+          rate.interpolate .cosine baseLr minLr phase halfCycleSteps
         else
-          interpolate .cosine minLr baseLr (phase - halfCycleSteps) halfCycleSteps
+          rate.interpolate .cosine minLr baseLr (phase - halfCycleSteps) halfCycleSteps
       else
-        interpolate .cosine baseLr minLr stepIndex halfCycleSteps
+        rate.interpolate .cosine baseLr minLr stepIndex halfCycleSteps
   | .cyclic baseLr peakLr halfCycleSteps cycleDecay, stepIndex =>
       if halfCycleSteps = 0 then baseLr
       else
@@ -207,15 +221,15 @@ def Config.rate : Config → Nat → Float
         let peak := min peakLr (max baseLr (baseLr + (peakLr - baseLr) * scale))
         let phase := stepIndex % (2 * halfCycleSteps)
         if phase <= halfCycleSteps then
-          interpolate .linear baseLr peak phase halfCycleSteps
+          rate.interpolate .linear baseLr peak phase halfCycleSteps
         else
-          interpolate .linear peak baseLr (phase - halfCycleSteps) halfCycleSteps
+          rate.interpolate .linear peak baseLr (phase - halfCycleSteps) halfCycleSteps
   | .oneCycle initialLr peakLr finalLr riseSteps totalSteps annealing, stepIndex =>
       if stepIndex >= totalSteps then finalLr
       else if stepIndex <= riseSteps then
-        interpolate annealing initialLr peakLr stepIndex riseSteps
+        rate.interpolate annealing initialLr peakLr stepIndex riseSteps
       else
-        interpolate annealing peakLr finalLr (stepIndex - riseSteps)
+        rate.interpolate annealing peakLr finalLr (stepIndex - riseSteps)
           (totalSteps - riseSteps)
   | .warmupCosine peakLr minLr warmupSteps totalSteps, stepIndex =>
       if totalSteps = 0 then
@@ -233,8 +247,7 @@ def Config.rate : Config → Nat → Float
           if decaySteps = 0 then
             minLr
           else
-            interpolate .cosine peakLr minLr (stepIndex - warmupSteps) decaySteps
+            rate.interpolate .cosine peakLr minLr (stepIndex - warmupSteps) decaySteps
 
-end Scheduler
 end Trainer
 end TorchLean

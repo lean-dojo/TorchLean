@@ -21,7 +21,7 @@ topology from `TorchLean.Tensor.Euclidean`, and this module installs no topology
 The coordinate projections are read through the equivalence `Tensor.vectorEquiv` with `Fin n → ℝ`,
 which is continuous by `Tensor.continuous_vectorEquiv`.
 
-Networks enter in `UniversalApproximation`. It combines
+Networks enter in `TorchLean.NN.UniversalApproximation.CompactSet`, which combines
 `exists_coordSubalg_near` with a ReLU approximation of every coordinate polynomial to
 prove `relu_compact`, the 2-layer ReLU universal approximation theorem on
 compact sets in the line of Cybenko, Hornik, Leshno et al. and Pinkus.

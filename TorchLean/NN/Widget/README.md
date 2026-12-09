@@ -1,9 +1,23 @@
-# Widgets
+# `TorchLean/NN/Widget`
 
-Optional Lean infoview panels for inspecting library objects. They are not part of TorchLean's
-trusted semantics. A file imports the panel modules it uses, such as
-`TorchLean.NN.Widget.Tensor`. Rendering an object doesn't validate it, and a panel that runs a
-checker names it.
+Infoview panels for looking at tensors, graphs, tapes, training logs and floating-point values
+while we work in Lean. They are inspection tools: rendering an object does not validate it, a
+panel that runs a checker names it, and the runtime and proof modules do not import them.
+
+## An example
+
+```lean
+import TorchLean.NN.Widget.Tensor
+import TorchLean.Tensor.Literal
+open TorchLean
+
+-- Put the cursor on the command to see the panel in the infoview.
+#tensor_view ([[1.0, -2.0], [0.5, 3.0]] : Tensor Float [2, 2])
+```
+
+## Building and using it
+
+`scripts/lake.sh build TorchLean.NN` builds the panels. A file imports the panel modules it uses:
 
 | Files | Views |
 | --- | --- |
@@ -14,29 +28,20 @@ checker names it.
 | `RL/` | PPO rollouts, transition contracts |
 | `PyTorchTranslator.lean` | PyTorch constructor recognition and model sketches |
 
-The CROWN and IBP panels are in [`TorchLean/Verify/CROWN`](../../Verify/CROWN/README.md).
+`#train_log_file_view` opens the JSON log that a training command writes. For example,
+`scripts/lake.sh exe torchlean mlp --device cpu --steps 50`, after
+`python3 scripts/datasets/download_example_data.py --auto-mpg`, writes
+`data/examples/mlp_trainlog.json`. `--log PATH` picks another path and `--log off` writes none.
 
-Start with the [widget gallery](../../../TorchLeanExamples/DeepDives/WidgetGallery.lean).
-File-backed views show an error panel for missing or malformed artifacts.
+`#pytorch_translate_file "model.py"` matches the constructor lines of a PyTorch model and writes a
+starting sketch of a TorchLean model. It does not follow Python control flow, and nothing proves
+the sketch runs like the original. [The PyTorch capture](../PyTorch/README.md) is the route for
+checking a model.
 
-`#train_log_view` and `#train_log_file_view` show the logs of all training commands, text models
-included. A text model's log notes hold its prompt and generated text, and the panel keeps the line
-breaks of multiline notes. Training commands write a JSON log by default, and `--log PATH` picks
-another path (`--log off` disables it). For example, after
-`python3 scripts/datasets/download_example_data.py --auto-mpg`,
-`scripts/lake.sh exe torchlean mlp --device cpu --steps 50` writes
-`data/examples/mlp_trainlog.json`, which `#train_log_file_view` opens. Confusion-matrix clipping
-affects displayed cells only, and statistics include every class.
+## Documentation
 
-## PyTorch sketches
+The [widget gallery](../../../TorchLeanExamples/DeepDives/WidgetGallery.lean) shows the commands
+on small examples, and the guide's page [Widgets][guide] explains how to use them. The CROWN and
+IBP panels are in [`TorchLean/Verify/CROWN`](../../Verify/CROWN/README.md).
 
-```lean
-#pytorch_translate_file "TorchLeanExamples/Interop/PyTorch/MLP/train_mlp.py"
-```
-
-The analyzer recognizes constructor lines with literal scalar dimensions and common elementwise
-calls, and it reports unsupported options, symbolic sizes and tuple-valued kernels. The output is a
-starting sketch: the analyzer doesn't follow Python control flow, and nothing proves the sketch runs
-like the original. A convolution row becomes a comment in the sketch and gives no executable layer.
-Use the `torch.export` JSON bridge for model capture and structural validation.
-`#pytorch_translate_view text` takes a snippet already held in memory.
+[guide]: https://lean-dojo.github.io/TorchLean/blueprint/Modern-Architectures-and-Applications/Widgets/

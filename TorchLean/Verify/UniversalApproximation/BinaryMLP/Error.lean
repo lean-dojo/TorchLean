@@ -36,7 +36,7 @@ open FloatLib.Floats.Formats.BinaryInterchange
 
 namespace TorchLean.UniversalApproximation
 
-open _root_.TorchLean.Tensor
+open TorchLean.Tensor
 
 noncomputable section
 
@@ -96,7 +96,7 @@ theorem relu_mlp_binary_three_term
         xI)).toReal|
         ≤ εApprox + εQ + εR := by
   intro xI hxI
-  -- Name the three intermediate values so the final bound reads as a textbook triangle argument.
+  -- The three intermediate values of the triangle inequalities below.
   set xR : Tensor ℝ [n] := tensorToReal xI
   set yU : ℝ := mlpEval (n := n) (hidDim := hidDim) l1R l2R xR
   set yQ : ℝ := mlpEval (n := n) (hidDim := hidDim) (linearToReal l1I) (linearToReal

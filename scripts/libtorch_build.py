@@ -21,16 +21,22 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 
 
 SOURCES = (
-    "torchlean.cpp", "conv_pool.cpp", "tree.cpp", "kernels.cpp", "unstable.cpp",
-    "torchlean_libtorch.h", "operations.h", "binary.h", "stable.h", "schemas.h", "unstable.h",
+    "buffer.cpp", "controls.cpp", "kernels.cpp", "torchlean.cpp", "matmul.cpp", "losses.cpp",
+    "conv_pool.cpp", "tree.cpp", "replay.cpp", "replay_capture.cpp", "replay_launch.cpp",
+    "unstable.cpp", "nvrtc.cpp", "hiprtc.cpp", "torchlean_libtorch.h", "replay.h", "replay_log.h",
+    "abi.h", "operations.h", "binary.h", "stable.h", "schemas.h", "unstable.h", "gpu.h",
+    "compiler.h",
     "CMakeLists.txt",
 )
+# `PATH` is among them: CMake selects tools through it, `nvcc` for the CUDA toolkit among them, and
+# searches the prefixes above its directories for packages.
 BUILD_ENV = (
     "PATH", "CXX", "CC", "CXXFLAGS", "CFLAGS", "CPPFLAGS", "LDFLAGS",
     "CPATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH",
@@ -40,6 +46,8 @@ BUILD_ENV = (
     "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN",
     "TORCHLEAN_CMAKE", "TORCHLEAN_CXX", "TORCHLEAN_LIBTORCH_CMAKE_ARGS",
     "CMAKE_ARGS", "CMAKE_CXX_COMPILER_LAUNCHER", "CMAKE_CUDA_COMPILER_LAUNCHER",
+    # A ROCm torch's CMake configuration reads these (`-K rocm=true`).
+    "ROCM_PATH", "HIP_PATH", "HIP_CLANG_PATH", "HIP_PLATFORM", "PYTORCH_ROCM_ARCH",
 )
 
 
@@ -84,7 +92,7 @@ def resolve_home(package: Path, configured: str | None) -> Path:
         path = home / relative
         if not (path.is_file() if relative.endswith(".cmake") else path.is_dir()):
             raise ValueError(
-                f"cuda=true requires a LibTorch SDK; missing {home / relative}. "
+                f"cuda=true or rocm=true requires a LibTorch SDK; missing {home / relative}. "
                 "Pass -Klibtorch_home=/path/to/libtorch or set TORCHLEAN_LIBTORCH_HOME."
             )
     return home
@@ -175,10 +183,11 @@ def run(command: list[str], *, env: dict[str, str]) -> None:
     subprocess.run(command, check=True, env=env, stdout=sys.stderr)
 
 
-def check_abi(package: Path, home: Path, output: Path, build: str, env: dict[str, str]) -> None:
-    """Run the ABI check on `output`, the library of the build with digest `build`, unless it passed
-    with the same checker and TRUST file. The record is kept outside build.json, so a TRUST edit
-    reruns the check without changing the fingerprint Lake sees."""
+def check_abi(package: Path, home: Path, output: Path, build: str, rocm: bool,
+              env: dict[str, str]) -> None:
+    """Run the ABI check on `output`, the library of the build with digest `build`, for a ROCm build
+    if `rocm`, unless it passed with the same checker and TRUST file. The record is kept outside
+    build.json, so a TRUST edit reruns the check without changing the fingerprint Lake sees."""
     checker = package / "scripts/checks/libtorch_abi.py"
     record_file = output.parent / "abi_check.json"
     record = {"build": build, "checker": file_record(checker),
@@ -189,13 +198,95 @@ def check_abi(package: Path, home: Path, output: Path, build: str, env: dict[str
     except (FileNotFoundError, json.JSONDecodeError):
         pass
     record_file.unlink(missing_ok=True)
-    run([sys.executable, str(checker), "--torch", str(home), "--library", str(output)], env=env)
+    run([sys.executable, "-I", str(checker), "--torch", str(home), "--library", str(output)] +
+        (["--rocm"] if rocm else []), env=env)
     write_json(record_file, record)
+
+
+# ELF section types, and the dynamic tags whose value is a string.
+SHT_DYNAMIC, SHT_DYNSYM, SHT_GNU_VERDEF, SHT_GNU_VERNEED = 6, 11, 0x6FFFFFFD, 0x6FFFFFFE
+DT_NEEDED = 1
+DT_STRINGS = {DT_NEEDED, 14, 15, 29, 0x6FFFFEFA, 0x6FFFFEFB, 0x6FFFFEFC, 0x7FFFFFFD, 0x7FFFFFFF}
+
+
+def name_wheel_files(library: Path, links: Path) -> None:
+    """Rename each dependency of `library` that a link in `links` names (a soname of a ROCm wheel's
+    library, csrc/libtorch/CMakeLists.txt) to the name of the file the link reaches, in its
+    dependencies and in its version requirements. Each file name is its soname without the version,
+    so it is written over the soname in the string table. A linker stores equal strings once and may
+    store a string as the tail of a longer one, so the rename is refused when it would change a
+    string that another entry reads, such as a version name equal to the soname, a symbol name, the
+    runpath, or another dependency that begins within the soname or ends with it."""
+    data = bytearray(library.read_bytes())
+    if data[:6] != b"\x7fELF\x02\x01":
+        raise ValueError(f"{library} is not a 64-bit little-endian ELF file")
+    (section_offset,) = struct.unpack_from("<Q", data, 0x28)
+    entry_size, count = struct.unpack_from("<HH", data, 0x3A)
+    # (type, offset, size, link, info) of each section.
+    sections = [struct.unpack_from("<4xI16xQQII", data, section_offset + index * entry_size)
+                for index in range(count)]
+    dynamic = next(section for section in sections if section[0] == SHT_DYNAMIC)
+    strings = sections[dynamic[3]][1]
+    # Dependencies, which the rename may write, and the other strings, which keep their bytes, each
+    # with what reads it.
+    names: set[int] = set()
+    kept: dict[int, str] = {}
+    for index in range(dynamic[2] // 16):
+        tag, value = struct.unpack_from("<qQ", data, dynamic[1] + 16 * index)
+        if tag == DT_NEEDED:
+            names.add(value)
+        elif tag in DT_STRINGS:
+            kept.setdefault(value, "the dynamic entry")
+    for kind, offset, size, _, info in sections:
+        if kind == SHT_DYNSYM:
+            for index in range(size // 24):
+                (name,) = struct.unpack_from("<I", data, offset + 24 * index)
+                kept.setdefault(name, "the symbol")
+        elif kind == SHT_GNU_VERNEED:
+            for _ in range(info):
+                _, auxiliaries, file, auxiliary, following = struct.unpack_from(
+                    "<HHIII", data, offset)
+                names.add(file)
+                entry = offset + auxiliary
+                for _ in range(auxiliaries):
+                    _, _, _, version, step = struct.unpack_from("<IHHII", data, entry)
+                    kept.setdefault(version, "the version")
+                    entry += step
+                offset += following
+        elif kind == SHT_GNU_VERDEF:
+            raise ValueError(f"{library} defines symbol versions, which the rename does not read")
+    # The end of each string an entry reads, relative to the string table.
+    ends = {offset: data.index(0, strings + offset) - strings for offset in names | kept.keys()}
+    renamed = False
+    for offset in sorted(names):
+        start, end = strings + offset, strings + ends[offset]
+        soname = data[start:end].decode()
+        link = links / soname
+        if not link.is_symlink():
+            continue
+        file = link.resolve().name
+        if len(file.encode()) > end - start:
+            raise ValueError(f"{library}: cannot rename its dependency {soname} to {file}, "
+                             "a longer name")
+        readers = {**kept, **{other: "the dependency" for other in names - {offset}}}
+        shared = sorted(other for other in readers
+                        if other < ends[offset] and ends[other] > offset)
+        if shared:
+            other = data[strings + shared[0]:strings + ends[shared[0]]].decode()
+            raise ValueError(f"{library}: cannot rename its dependency {soname} to {file}: "
+                             f"{readers[shared[0]]} {other!r} shares its bytes")
+        data[start:end] = file.encode().ljust(end - start, b"\0")
+        renamed = True
+    if renamed:
+        temporary = library.with_name(library.name + ".renaming")
+        temporary.write_bytes(data)
+        temporary.chmod(library.stat().st_mode)
+        os.replace(temporary, library)
 
 
 def build(args: argparse.Namespace, package: Path, home: Path) -> str:
     if sys.platform != "linux":
-        raise ValueError("cuda=true requires a Linux LibTorch SDK")
+        raise ValueError("cuda=true or rocm=true requires a Linux LibTorch SDK")
     if not args.build_dir or not args.lean_include:
         raise ValueError("building requires --build-dir and --lean-include")
     source = package / "csrc/libtorch"
@@ -228,7 +319,7 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
         "helper": file_record(Path(__file__).resolve()),
         "cmakelists": file_record(source / "CMakeLists.txt"),
         "environment": {name: os.environ.get(name) for name in BUILD_ENV},
-        "cuda_home": args.cuda_home, "extra": extra,
+        "cuda_home": args.cuda_home, "rocm": args.rocm, "extra": extra,
         "sdk_cmake": tree_records(home / "share/cmake"),
         "sdk_metadata": [
             file_record(home / name) for name in ("version.py", "build-version", "build-hash")
@@ -257,6 +348,9 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
     with (build_root / "build.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         directory = build_root / "cmake"
+        # CMake links into `staging`, and the library replaces `output` once complete, so a process
+        # that loads `output` during a rebuild finds the previous library.
+        staging = directory / "output"
         output = build_root / "libtorchlean_libtorch.so"
         state_file = build_root / "build.json"
         try:
@@ -269,7 +363,7 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
                 and previous.get("discovered") == discovered
                 and output.is_file()
                 and previous.get("output_sha256") == file_hash(output)):
-            check_abi(package, home, output, digest(previous), env)
+            check_abi(package, home, output, digest(previous), args.rocm, env)
             return digest(previous)
 
         # A changed compiler, SDK, header or flag must not survive CMake's own timestamp cache,
@@ -283,23 +377,28 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
             str(cmake), "-S", str(source), "-B", str(directory), "-G", "Unix Makefiles",
             "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CXX_COMPILER={compiler}",
             f"-DTORCHLEAN_LIBTORCH_HOME={home}", f"-DTORCHLEAN_LEAN_INCLUDE={lean_include}",
-            f"-DTORCHLEAN_OUTPUT_DIR={build_root}",
+            f"-DTORCHLEAN_OUTPUT_DIR={staging}",
         ]
         if args.cuda_home:
             if args.cuda_home.startswith("-"):
                 raise ValueError("cuda_home must be a directory path, not an option")
             toolkit = str((package / args.cuda_home).resolve())
             command.extend([f"-DCUDAToolkit_ROOT={toolkit}", f"-DCUDA_TOOLKIT_ROOT_DIR={toolkit}"])
+        if args.rocm:
+            command.append("-DTORCHLEAN_ROCM=ON")
         command.extend(extra)
         run(command, env=env)
         jobs = os.environ.get("TORCHLEAN_LIBTORCH_JOBS", "2")
         if not jobs.isdigit() or int(jobs) < 1:
             raise ValueError("TORCHLEAN_LIBTORCH_JOBS must be a positive integer")
-        output.unlink(missing_ok=True)
         run([str(cmake), "--build", str(directory), "--target", "torchlean_libtorch",
              "--parallel", jobs], env=env)
-        if not output.is_file():
-            raise ValueError(f"CMake did not produce the LibTorch backend: {output}")
+        built = staging / output.name
+        if not built.is_file():
+            raise ValueError(f"CMake did not produce the LibTorch backend: {built}")
+        if args.rocm and (staging / "rocm-sonames").is_dir():
+            name_wheel_files(built, staging / "rocm-sonames")
+        os.replace(built, output)
         state = {
             "signature": signature, "inputs": inputs,
             "discovered": discovered_inputs(directory),
@@ -307,7 +406,7 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
             "output": str(output), "output_sha256": file_hash(output),
         }
         write_json(state_file, state)
-        check_abi(package, home, output, digest(state), env)
+        check_abi(package, home, output, digest(state), args.rocm, env)
         return digest(state)
 
 
@@ -318,6 +417,8 @@ def main() -> int:
     parser.add_argument("--build-dir")
     parser.add_argument("--lean-include")
     parser.add_argument("--cuda-home", default="")
+    parser.add_argument("--rocm", action="store_true",
+                        help="build for a ROCm torch, with the HIP runtime and hipRTC")
     parser.add_argument("--resolve-home", action="store_true")
     args = parser.parse_args()
     try:
@@ -326,9 +427,13 @@ def main() -> int:
         print(home if args.resolve_home else build(args, package, home))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f"error: LibTorch build: {error}", file=sys.stderr)
-        print("cuda=true requires a compatible LibTorch CUDA SDK. "
-              "SDK CMake discovery may require a matching CUDA development toolkit.",
-              file=sys.stderr)
+        if args.rocm:
+            print("rocm=true requires a compatible ROCm LibTorch SDK, and its CMake discovery "
+                  "a ROCm installation (ROCM_PATH) and PYTORCH_ROCM_ARCH.", file=sys.stderr)
+        else:
+            print("cuda=true requires a compatible LibTorch CUDA SDK. "
+                  "SDK CMake discovery may require a matching CUDA development toolkit.",
+                  file=sys.stderr)
         return 1
     return 0
 

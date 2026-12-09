@@ -12,21 +12,21 @@ public import TorchLean.Verify.CROWN.Op.Certify
 /-!
 # Interval bound propagation at ℝ and the certificate
 
-At `ℝ`, on a graph without tanh, sigmoid, sine and cosine (`NoBackendEnclosure`), the engine's
-table has every box of the certificate (`runIBP_of_certify`). The engine's rules for those four
-(`BackendEnclosure`) are the backend's enclosures, while the certificate rule `cert?` keeps
-endpoint min-max and clipped midpoints. For every other operator `cert?` is the shared rule
-`shared?` (`cert?_eq_shared?`), and `shared?` keeps each box it gives on every table that extends
-the one it read (`Extends`, and `shared?_mono`, in `TorchLean.Verify.CROWN.Op.Cert`). On a graph
-without those four, each box of the certificate is the engine's box at its node and encloses the
-node's flat value in every successful real run whose inputs the seed boxes enclose
+At `ℝ`, on a graph without tanh, sigmoid, sine and cosine (`NoBackendEnclosure`), the engine's table
+has every box of the certificate (`runIBP_of_certify`). The engine's rules for those four
+(`BackendEnclosure`) are the backend's enclosures, while the certificate rule `cert?` keeps endpoint
+min-max and clipped midpoints. For every other operator `cert?` is the shared rule `shared?`
+(`cert?_eq_shared?`), and `shared?` is monotone: a box it computes on a table is also computed on
+every extension of that table (`Extends`, and `shared?_mono`, in `TorchLean.Verify.CROWN.Op.Cert`).
+On a graph without those four, each box of the certificate is the engine's box at its node and
+encloses the node's flat value in every successful real run whose inputs the seed boxes enclose
 (`runIBP_encloses_of_run`).
 
-The engine's table is in general not a certificate (`CertLocalOK` is equality with the certificate
+The engine's table is in general not a certificate (`CertFixpoint` is equality with the certificate
 step at every node): it has boxes where the certificate has none, at reshape, softmax or layer
-norm and their consumers. On a graph whose every operator has kind `shared` or `none`
+norm and their consumers. On a graph whose every operator has kind `shared` or `unsupported`
 (`SharedOnly`), the two tables are equal (`runIBP_eq_certify`), so on a sorted such graph the
-engine's table is a certificate (`runIBP_localOK`). Nothing here is about a rounded scalar.
+engine's table is a certificate (`certFixpoint_runIBP`). Nothing here is about a rounded scalar.
 -/
 
 @[expose] public section
@@ -45,7 +45,7 @@ def NoBackendEnclosure (G : IR.Graph) : Prop :=
 def Extends {β : Type} (c c' : Array (Option β)) : Prop :=
   ∀ (j : Nat) (x : β), c[j]? = some (some x) → c'[j]? = some (some x)
 
-/-- An extension `c'` of `c` gives a reference `r` the box that `c` gives it. -/
+/-- An extension `c'` of `c` keeps the box `c` assigns to a reference `r`. -/
 theorem Extends.box?_eq_some {β : Type} {c c' : Array (Option β)} (h : Extends c c') {r : IR.Ref}
     {x : β} (hr : box? c r = some x) : box? c' r = some x := by
   unfold box? at hr ⊢
@@ -62,9 +62,8 @@ theorem Extends.box?_eq_some {β : Type} {c c' : Array (Option β)} (h : Extends
 
 variable {G : IR.Graph} {P : IR.Payload ℝ}
 
-/-- Wherever the certificate step gives node `id` a box, the engine's step at ℝ gives the same box
-on every table that extends the table the certificate step reads, on a graph without tanh,
-sigmoid, sine and cosine. -/
+/-- On a graph without tanh, sigmoid, sine and cosine: if the certificate step on table `c` gives
+node `id` the box `B`, the engine's step at ℝ gives `B` on every extension `c'` of `c`. -/
 theorem step?_ibp?_of_step?_cert? {seeds : Nat → Option (FlatBox ℝ)}
     (hG : NoBackendEnclosure G)
     {c c' : Array (Option (FlatBox ℝ))} (hc : Extends c c') {id : Nat} {B : FlatBox ℝ}
@@ -84,12 +83,13 @@ theorem step?_ibp?_of_step?_cert? {seeds : Nat → Option (FlatBox ℝ)}
       simp only at h ⊢
       split at h
       · rename_i hall
-        rw [cert?_eq_shared? (hG id o refs hn)] at h
-        simp only [hall, ↓reduceIte, ibp?, shared?_mono (fun _ _ _ => hc.box?_eq_some) h]
+        obtain ⟨hk, hs⟩ := shared?_of_cert? (hG id o refs hn) h
+        simp only [hall, ↓reduceIte, ibp?_eq_shared? hk,
+          shared?_mono (fun _ _ _ => hc.box?_eq_some) hs]
       · cases h
 
-/-- Tables computed node by node: when each step of `g` gives every box the step of `f` gives, on
-every table that extends the one `f` read, the table of `g` has every box of the table of `f`. -/
+/-- Tables computed node by node: if `g c' id` returns every box that `f c id` returns whenever
+`c'` extends `c`, then the table of `g` extends the table of `f`. -/
 theorem tabulate_extends {β : Type} {f g : Array (Option β) → Nat → Option β}
     (hstep : ∀ (c c' : Array (Option β)) (id : Nat) (x : β), Extends c c' → f c id = some x →
       g c' id = some x) :
@@ -121,7 +121,7 @@ theorem runIBP_of_certify (seeds : Nat → Option (FlatBox ℝ))
 the engine's box at its node. `B` encloses the node's flat value in every successful real run
 whose inputs the seed boxes enclose. -/
 theorem runIBP_encloses_of_run (seeds : Nat → Option (FlatBox ℝ))
-    (inputs : List (Op.Value ℝ)) (values : Array (List (Op.Value ℝ)))
+    (inputs : List (ErasedValue ℝ)) (values : Array (List (ErasedValue ℝ)))
     (hG : NoBackendEnclosure G)
     (hin : ∀ id k p, G.nodes[id]? = some (.input k p) → ∀ B, seeds id = some B →
       ∀ x y v, inputs[k]? = some x → p.read x = .ok y → flatOf ⟨p, y⟩ = some v →
@@ -129,7 +129,7 @@ theorem runIBP_encloses_of_run (seeds : Nat → Option (FlatBox ℝ))
     (hrun : G.run P inputs = .ok values) :
     ∀ id, id < G.nodes.size → ∀ (B : FlatBox ℝ), (certify G P seeds)[id]! = some B →
       (runIBP (α := ℝ) G P seeds)[id]! = some B ∧
-        ∀ v, runVal values id = some v → Directed.Encloses B v := by
+        ∀ v, runValue? values id = some v → Directed.Encloses B v := by
   intro id hid B hB
   have hc : (certify G P seeds)[id]? = some (some B) := by
     rw [Array.getElem?_eq_getElem (by simp [certify, size_tabulate, hid])]
@@ -141,56 +141,30 @@ theorem runIBP_encloses_of_run (seeds : Nat → Option (FlatBox ℝ))
     rw [Array.getElem?_eq_getElem (by simp [runIBP, size_tabulate, hid])] at he
     exact Option.some.inj he
   exact ⟨hB', fun v hv => Directed.encloses_of_step G P P cert?_encloses seeds inputs values
-    (Directed.realConsts_self P) hin hrun (certify G P seeds)
+    (Directed.realPayload_self P) hin hrun (certify G P seeds)
     (fun _ hj => by unfold certify; exact ⟨_, tabulate_getElem! hj⟩) id hid B v hB hv⟩
 
-/-- The operators of kind `shared` or `none` in `ruleKind`, at which the engine's rule is the
-certificate rule `cert?` (`ibp?_eq_cert?`). At kind `none` neither rule gives a box. -/
+/-- The operators of kind `shared` or `unsupported` in `intervalRule`, at which the engine's rule is
+the certificate rule `cert?` (`ibp?_eq_cert?`). At kind `unsupported` neither rule gives a box. -/
 def SharedRule (o : IR.Operator) : Prop :=
-  ruleKind o = .shared ∨ ruleKind o = .none
+  (intervalRule o).kind = .shared ∨ (intervalRule o).kind = .unsupported
 
 /-- At every operator node of the graph the engine's rule is the certificate rule (`SharedRule`). -/
 def SharedOnly (G : IR.Graph) : Prop :=
   ∀ (id : Nat) (o : IR.Operator) (refs : Array IR.Ref),
     G.nodes[id]? = some (.op o refs) → SharedRule o
 
-/-- Every table extends itself. -/
-theorem Extends.refl {β : Type} (c : Array (Option β)) : Extends c c := fun _ _ h => h
-
-/-- An operator of kind `shared` or `none` is not of kind `backend` (`BackendEnclosure`). -/
-theorem SharedRule.not_backendEnclosure {o : IR.Operator} (h : SharedRule o) :
-    ¬ BackendEnclosure o := by
-  rcases h with h | h <;> simp only [BackendEnclosure, h, reduceCtorEq, not_false_eq_true]
-
-/-- The engine's other rules give no box to an operator of kind `shared` or `none`. -/
-theorem directed?_of_sharedRule {c : Array (Option (FlatBox ℝ))} {o : IR.Operator}
-    (refs : List IR.Ref) (h : SharedRule o) : directed? (α := ℝ) G P c o refs = none := by
-  rcases h with h | h
-  · rcases o with ⟨_, _, op⟩
-    cases op <;> (try cases ‹Op.NumericElement›) <;> (try cases ‹Op.Element›) <;>
-      (try cases ‹Tensor.ReduceOrder›) <;>
-      simp only [ruleKind.eq_def, ite_eq_iff, reduceCtorEq, and_false, or_self] at h <;>
-      rcases refs with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, _⟩⟩⟩⟩ <;> rfl
-  · -- At kind `none` the engine gives no box, so neither does its directed rule.
-    have hn : ibp? (α := ℝ) G P c o refs = none :=
-      Option.eq_none_iff_forall_ne_some.mpr fun B hB => Directed.supported_of_ibp? hB h
-    unfold ibp? at hn
-    split at hn
-    · cases hn
-    · exact hn
-
-/-- At ℝ the engine's rule for an operator of kind `shared` or `none` is the certificate rule. -/
+/-- At ℝ the engine's rule for an operator of kind `shared` or `unsupported` is the certificate
+rule. -/
 theorem ibp?_eq_cert? {c : Array (Option (FlatBox ℝ))} {o : IR.Operator}
     {refs : List IR.Ref} (h : SharedRule o) :
     ibp? (α := ℝ) G P c o refs = cert? G P c o refs := by
-  rw [cert?_eq_shared? (SharedRule.not_backendEnclosure h)]
-  unfold ibp?
-  cases shared? (α := ℝ) G P c o refs with
-  | some B => rfl
-  | none => exact directed?_of_sharedRule refs h
+  rcases h with h | h
+  · rw [ibp?_eq_shared? h, cert?_eq_shared? h]
+  · simp only [ibp?, cert?, h, readBoxes_none]
 
-/-- On a graph whose every operator has kind `shared` or `none` (`SharedOnly`), the engine's step
-at ℝ is the certificate step. -/
+/-- On a graph whose every operator has kind `shared` or `unsupported` (`SharedOnly`), the engine's
+step at ℝ is the certificate step. -/
 theorem step?_ibp?_eq_step?_cert? {seeds : Nat → Option (FlatBox ℝ)} (hG : SharedOnly G)
     (c : Array (Option (FlatBox ℝ))) (id : Nat) :
     step? G P (ibp? (α := ℝ) G P) seeds c id = step? G P (cert? G P) seeds c id := by
@@ -208,8 +182,8 @@ theorem step?_ibp?_eq_step?_cert? {seeds : Nat → Option (FlatBox ℝ)} (hG : S
       · exact ibp?_eq_cert? (hG id o refs hn)
       · rfl
 
-/-- On a graph whose every operator has kind `shared` or `none` (`SharedOnly`), the engine's table
-at ℝ is the certificate. -/
+/-- On a graph whose every operator has kind `shared` or `unsupported` (`SharedOnly`), the engine's
+table at ℝ is the certificate. -/
 theorem runIBP_eq_certify (seeds : Nat → Option (FlatBox ℝ)) (hG : SharedOnly G) :
     runIBP (α := ℝ) G P seeds = certify G P seeds := by
   unfold runIBP certify
@@ -217,12 +191,13 @@ theorem runIBP_eq_certify (seeds : Nat → Option (FlatBox ℝ)) (hG : SharedOnl
   funext c id
   exact step?_ibp?_eq_step?_cert? hG c id
 
-/-- On a sorted graph whose every operator has kind `shared` or `none` (`SharedOnly`), the engine's
-table at ℝ is a certificate (`CertLocalOK`). -/
-theorem runIBP_localOK (seeds : Nat → Option (FlatBox ℝ)) (htopo : TopoSorted G)
-    (hG : SharedOnly G) : CertLocalOK G P seeds (runIBP (α := ℝ) G P seeds) := by
+/-- On a sorted graph whose every operator has kind `shared` or `unsupported` (`SharedOnly`), the
+engine's table at ℝ is a certificate (`CertFixpoint`). -/
+theorem certFixpoint_runIBP (seeds : Nat → Option (FlatBox ℝ))
+    (htopo : IR.Graph.TopologicallySorted G)
+    (hG : SharedOnly G) : CertFixpoint G P seeds (runIBP (α := ℝ) G P seeds) := by
   rw [runIBP_eq_certify seeds hG]
-  exact certify_localOK htopo
+  exact certFixpoint_certify htopo
 
 end
 

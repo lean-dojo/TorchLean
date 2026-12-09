@@ -50,7 +50,7 @@ open scoped ProofWidgets.Jsx
 
 open TorchLean.Tensor
 
-open Training
+open Trainer
 
 namespace RL
 namespace PPO
@@ -74,9 +74,9 @@ private def tensorToFloatArray {α : Type} [Storage α] [ElementCast α Float] {
 /-- Build a `TrainLog` with reward, return and advantage series for a fixed-horizon PPO rollout,
 with the GAE(λ) advantages computed from the discount `gamma` and the parameter `lam`. -/
 def rolloutTrainLog {α : Type} [Storage α] [Context α] [ElementCast α Float]
-    {obsShape : Shape} {nActions horizon : Nat}
+    {observationShape : Shape} {nActions horizon : Nat}
     (gamma lam : α)
-    (r : RL.PPO.Rollout α obsShape nActions horizon) :
+    (r : RL.PPO.Rollout α observationShape nActions horizon) :
     TrainLog :=
   let stepAt (index : Fin horizon) :=
     r.steps[index.val]'(by simp [r.steps_size_eq_horizon])
@@ -107,12 +107,12 @@ def rolloutTrainLog {α : Type} [Storage α] [Context α] [ElementCast α Float]
 /-- Render a PPO rollout in the training-log viewer: reward, return and advantage curves and a
 table of the last steps. -/
 def rolloutHtml {α : Type} [Storage α] [Context α] [ElementCast α Float]
-    {obsShape : Shape} {nActions horizon : Nat}
+    {observationShape : Shape} {nActions horizon : Nat}
     (gamma lam : α)
-    (r : RL.PPO.Rollout α obsShape nActions horizon) :
+    (r : RL.PPO.Rollout α observationShape nActions horizon) :
     ProofWidgets.Html :=
-  trainLogHtml (rolloutTrainLog (α := α) (obsShape := obsShape) (nActions := nActions)
-    (horizon := horizon) gamma lam r)
+  trainLogHtml (rolloutTrainLog (α := α) (observationShape := observationShape)
+    (nActions := nActions) (horizon := horizon) gamma lam r)
 
 /-!
 ## Commands

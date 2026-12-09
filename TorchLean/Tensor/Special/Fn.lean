@@ -26,12 +26,12 @@ its definition: the error-function family in `TorchLean.Tensor.Erf`, the gamma f
 regularized incomplete gamma and beta functions in `TorchLean.Tensor.Special.Gamma`, the Bessel
 functions in `TorchLean.Tensor.Special.Bessel`, the Hurwitz zeta function in
 `TorchLean.Tensor.Special.Zeta` and Mathlib's `Real.sinc` for the spherical Bessel function `j₀`.
-There are fourteen functions of one argument, three of two (`igamma`, `igammac` and `zeta`) and
-one of three (`betainc`). `Special α` is the optional scalar capability, as `Erf α` is for `erf`: a
-scalar type has it when it can evaluate every member and its partial derivatives of every order,
-`Special.deriv f k x`, of order `k i` in argument `i`. Order `0` is the function itself; dual
-numbers need the higher orders, because the slope of a dual number carries the next derivative in
-its tangent.
+There are fourteen functions of one argument, three of two (`igamma`, `igammac` and `zeta`) and one
+of three (`betainc`). `SpecialFunctions α` is the optional scalar capability, as `Erf α` is for
+`erf`: a scalar type has it when it can evaluate every member and its partial derivatives of every
+order, `SpecialFunctions.deriv f k x`, of order `k i` in argument `i`. Order `0` is the function
+itself; dual numbers need the higher orders, because the slope of a dual number carries the next
+derivative in its tangent.
 
 `ℝ` has an instance here. It takes the derivatives along the axes with Mathlib's `lineDeriv`, the
 last argument's first. `SpecialFn.hasFDerivAt_deriv` proves that wherever the function is smooth
@@ -180,7 +180,7 @@ end SpecialFn
 
 /-- The special functions and their partial derivatives of every order, for scalar types that
 have them. -/
-class Special (α : Type) where
+class SpecialFunctions (α : Type) where
   /-- The partial derivative of the special function `f` at `x` of order `k i` in argument `i`;
   order `0` is `f` itself. -/
   deriv {n : ℕ} : SpecialFn n → (Fin n → ℕ) → (Fin n → α) → α
@@ -188,14 +188,27 @@ class Special (α : Type) where
 /-- The sum of `t 0`, …, `t (n - 1)`, added from the left with no zero: `t 0` for one term,
 `(t 0 + t 1) + t 2` for three. The tangents of the special functions add their terms in this
 order, the order of the scalar's additions. -/
-def Special.leftSum {α : Type} [Add α] [Zero α] : {n : ℕ} → (Fin n → α) → α
+def SpecialFunctions.leftSum {α : Type} [Add α] [Zero α] : {n : ℕ} → (Fin n → α) → α
   | 0, _ => 0
   | 1, t => t 0
   | n + 2, t => leftSum (fun i : Fin (n + 1) => t i.castSucc) + t (Fin.last (n + 1))
 
+/-- Where the addition is commutative and associative, `leftSum` is `Finset.sum`. -/
+theorem SpecialFunctions.leftSum_eq_sum {α : Type} [AddCommMonoid α] {n : ℕ} (t : Fin n → α) :
+    SpecialFunctions.leftSum t = ∑ i, t i := by
+  induction n with
+  | zero => simp [SpecialFunctions.leftSum]
+  | succ n ih =>
+    cases n with
+    | zero => simp [SpecialFunctions.leftSum]
+    | succ n =>
+      show SpecialFunctions.leftSum (fun i : Fin (n + 1) => t i.castSucc) + t (Fin.last (n + 1)) = _
+      rw [ih]
+      exact (Fin.sum_univ_castSucc t).symm
+
 /-- The reals take the derivative of order `k i` along each axis `i` with Mathlib's `lineDeriv`,
 the last axis first, and evaluate it at `x`. At order `0` this is `SpecialFn.real`. -/
-instance : Special ℝ where
+instance : SpecialFunctions ℝ where
   deriv := fun {n} f k => (List.finRange n).foldr (fun i G =>
     (fun (H : (Fin n → ℝ) → ℝ) (q : Fin n → ℝ) => lineDeriv ℝ H q (Pi.single i 1))^[k i] G)
     f.real
@@ -229,9 +242,9 @@ private theorem hasFDerivAt_along {ι : Type} [Fintype ι] {G : V → ℝ} {p : 
     HasFDerivAt G (∑ i, along (e i) G p • π i) p := by
   refine h.hasFDerivAt.congr_fderiv (ContinuousLinearMap.ext fun v => ?_)
   conv_lhs => rw [← he v, map_sum]
-  rw [_root_.sum_apply]
+  rw [sum_apply]
   refine Finset.sum_congr rfl fun i _ => ?_
-  rw [map_smul, _root_.smul_apply, smul_eq_mul, smul_eq_mul, along_eq h, mul_comm]
+  rw [map_smul, IsSMulApply.smul_apply, smul_eq_mul, smul_eq_mul, along_eq h, mul_comm]
 
 private theorem along_congr {G H : V → ℝ} {p : V} (h : G =ᶠ[𝓝 p] H) (v : V) :
     along v G =ᶠ[𝓝 p] along v H :=
@@ -390,7 +403,7 @@ open Filter Topology
 
 /-- Over the reals, order `k` is the derivatives of order `k i` along the axes `i`. -/
 private theorem deriv_eq_alongAll {n : ℕ} (f : SpecialFn n) (k : Fin n → ℕ) :
-    Special.deriv f k =
+    SpecialFunctions.deriv f k =
       alongAll (fun i => (Pi.single i 1 : Fin n → ℝ)) k (List.finRange n) f.real :=
   rfl
 
@@ -401,7 +414,7 @@ arguments to commute, which is Schwarz's theorem (Mathlib's `ContDiffAt.isSymmSn
 derivative theorem of `Op.special`, `TorchLean.Op.special_backward_eq_adjoint`, rests on it. -/
 theorem hasFDerivAt_deriv {n : ℕ} (f : SpecialFn n) (k : Fin n → ℕ) {x : Fin n → ℝ}
     (h : ContDiffAt ℝ ∞ f.real x) :
-    HasFDerivAt (Special.deriv f k) (∑ i, Special.deriv f (k + Pi.single i 1) x •
+    HasFDerivAt (SpecialFunctions.deriv f k) (∑ i, SpecialFunctions.deriv f (k + Pi.single i 1) x •
       (ContinuousLinearMap.proj i : (Fin n → ℝ) →L[ℝ] ℝ)) x := by
   rw [deriv_eq_alongAll f k]
   refine (hasFDerivAt_along ((contDiffAt_alongAll h _ k _).differentiableAt (by simp)) _
@@ -414,7 +427,7 @@ theorem hasFDerivAt_deriv {n : ℕ} (f : SpecialFn n) (k : Fin n → ℕ) {x : F
 `hasFDerivAt_deriv` at order `0`, where differentiability is enough. -/
 theorem hasFDerivAt_real {n : ℕ} (f : SpecialFn n) {x : Fin n → ℝ}
     (h : DifferentiableAt ℝ f.real x) :
-    HasFDerivAt f.real (∑ i, Special.deriv f (Pi.single i 1) x •
+    HasFDerivAt f.real (∑ i, SpecialFunctions.deriv f (Pi.single i 1) x •
       (ContinuousLinearMap.proj i : (Fin n → ℝ) →L[ℝ] ℝ)) x := by
   refine (hasFDerivAt_along h _ (fun i => ContinuousLinearMap.proj i)
     fun v => (pi_eq_sum_univ' v).symm).congr_fderiv ?_
@@ -423,13 +436,13 @@ theorem hasFDerivAt_real {n : ℕ} (f : SpecialFn n) {x : Fin n → ℝ}
     (List.nodup_finRange n)) x).symm
 
 /-- Order `0` of a special function is the function. -/
-@[simp] theorem deriv_zero {n : ℕ} (f : SpecialFn n) : Special.deriv f 0 = f.real :=
+@[simp] theorem deriv_zero {n : ℕ} (f : SpecialFn n) : SpecialFunctions.deriv f 0 = f.real :=
   alongAll_zero _ f.real (List.finRange n)
 
 /-- Over the reals, order `k` of a special function of one argument is Mathlib's iterated
 derivative `deriv^[k 0]` of `real₁`. -/
 theorem deriv_eq_iterate (f : SpecialFn 1) (k : Fin 1 → ℕ) (x : Fin 1 → ℝ) :
-    Special.deriv f k x = deriv^[k 0] f.real₁ (x 0) := by
+    SpecialFunctions.deriv f k x = deriv^[k 0] f.real₁ (x 0) := by
   show (along (Pi.single 0 1 : Fin 1 → ℝ))^[k 0] f.real x = _
   exact iterate_along_apply _ f.real (k 0) fun t => congrArg f.real (funext fun j => by
     rw [Subsingleton.elim j 0]
@@ -439,8 +452,8 @@ theorem deriv_eq_iterate (f : SpecialFn 1) (k : Fin 1 → ℕ) (x : Fin 1 → �
 its derivative. -/
 theorem hasDerivAt_deriv (f : SpecialFn 1) {k : Fin 1 → ℕ} {t : ℝ}
     (h : DifferentiableAt ℝ (deriv^[k 0] f.real₁) t) :
-    HasDerivAt (fun t => Special.deriv f k fun _ => t)
-      (Special.deriv f (k + Pi.single 0 1) fun _ => t) t := by
+    HasDerivAt (fun t => SpecialFunctions.deriv f k fun _ => t)
+      (SpecialFunctions.deriv f (k + Pi.single 0 1) fun _ => t) t := by
   simp only [deriv_eq_iterate, Pi.add_apply, Pi.single_eq_same, Function.iterate_succ_apply']
   exact h.hasDerivAt
 
@@ -512,7 +525,7 @@ theorem contDiffAt_real₁ {f : SpecialFn 1} {t : ℝ} (ht : (fun _ => t) ∈ f.
 /-- Over the reals, order `k` of `digamma` is the polygamma function `ψ⁽ᵏ⁾`
 (`torch.special.polygamma k`, `lax.polygamma`). -/
 theorem deriv_digamma (k : Fin 1 → ℕ) (x : Fin 1 → ℝ) :
-    Special.deriv digamma k x = polygamma (k 0) (x 0) := by
+    SpecialFunctions.deriv digamma k x = polygamma (k 0) (x 0) := by
   rw [deriv_eq_iterate]
   show deriv^[k 0] TorchLean.digamma (x 0) = iteratedDeriv (k 0) TorchLean.digamma (x 0)
   rw [iteratedDeriv_eq_iterate]
@@ -520,7 +533,7 @@ theorem deriv_digamma (k : Fin 1 → ℕ) (x : Fin 1 → ℝ) :
 /-- Over the reals, order `(1, 0)` of `igamma` is its partial derivative in the shape `a`,
 `igammaGradA` (`lax.igamma_grad_a`). -/
 theorem deriv_igamma (x : Fin 2 → ℝ) :
-    Special.deriv igamma ![1, 0] x = igammaGradA (x 0) (x 1) := by
+    SpecialFunctions.deriv igamma ![1, 0] x = igammaGradA (x 0) (x 1) := by
   show (along (Pi.single 0 1 : Fin 2 → ℝ))^[1] igamma.real x =
     deriv^[1] (fun a => TorchLean.igamma a (x 1)) (x 0)
   exact iterate_along_apply _ _ 1 fun t => by simp [SpecialFn.real]
@@ -533,15 +546,17 @@ variable {α : Type} [Storage α] {s : Shape}
 
 /-- The partial derivative of order `k` of the special function `f` at the coordinates of the
 tensors `xs i` (`torch.special`, `SpecialFn.torchName f`, at order `0`). -/
-def special [Special α] {n : ℕ} (f : SpecialFn n) (k : Fin n → ℕ) (xs : Fin n → Tensor α s) :
+def special [SpecialFunctions α] {n : ℕ} (f : SpecialFn n) (k : Fin n → ℕ)
+    (xs : Fin n → Tensor α s) :
     Tensor α s :=
-  Rep.ofFn fun c => Special.deriv f k fun i => xs i c
+  Tensor.ofCoordFn fun c => SpecialFunctions.deriv f k fun i => xs i c
 
-/-- Entry `c` of `special f k xs` is `Special.deriv f k` at the entries `c` of the `xs i`. -/
-@[simp] theorem special_apply [Special α] {n : ℕ} (f : SpecialFn n) (k : Fin n → ℕ)
+/-- Entry `c` of `special f k xs` is `SpecialFunctions.deriv f k` at the entries `c` of the `xs i`.
+-/
+@[simp] theorem special_apply [SpecialFunctions α] {n : ℕ} (f : SpecialFn n) (k : Fin n → ℕ)
     (xs : Fin n → Tensor α s) (c : s.Coord) :
-    special f k xs c = Special.deriv f k fun i => xs i c :=
-  Rep.get_ofFn _ c
+    special f k xs c = SpecialFunctions.deriv f k fun i => xs i c :=
+  Tensor.get_ofCoordFn _ c
 
 end Tensor
 

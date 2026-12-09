@@ -6,22 +6,31 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Reduce
-public import TorchLean.Tensor.Layers.Loss
+public import TorchLean.NN.Models.LinearRegression
 
 /-!
 # Support Vector Machines (spec models)
 
-A small linear SVM baseline with hand-written gradients. In PyTorch terms the score is
-`score = X @ w + b` (an `nn.Linear(p, 1)` without activation), the loss is the hinge loss
-`loss_i = max(0, 1 - y_i * score_i)` on signed labels `y ∈ {−1, +1}`, and training is a small
-deterministic gradient-descent loop.
+A small linear SVM and a kernel SVM, both trained in the primal by subgradient descent. In PyTorch
+terms the linear score is `score = X @ w + b` (an `nn.Linear(p, 1)` without activation), the loss
+is the hinge loss `loss_i = relu(1 - y_i * score_i)` on signed labels `y ∈ {−1, +1}`, and training
+is a small deterministic gradient-descent loop.
 
-The file has two layers. `SVM.Linear` holds the mathematical model, its objective and the backward
-pass (VJP-style gradients). `SVM.fit` and `SVM.predict` wrap it into a small training and
-prediction interface. The kernels in `SVM.Kernel` stand alone, and `SVM.fit` trains the linear
-primal without calling them. They are scikit-learn's `polynomial_kernel` with `gamma = 1` and
-`coef0 = c`, and its `rbf_kernel`.
+`SVM.Linear` holds the hyperplane. Its objective `½λ‖w‖² + mean_i relu(1 - y_i (w·x_i + b))` is
+written once, in `SVM.Linear.objective`, with registered operators, so its subgradient comes from
+the tape (`autograd.Program.grad`'s typed graph, or an eager session on the CPU or CUDA) and its
+value from the pure interpreter `Ops Id α`. No backward pass is written by hand. At margin `1` the
+tape differentiates `relu` at zero, where its derivative is `0`: the subgradient of minimum norm,
+the rule PyTorch's autograd notes give for convex functions, and the one PyTorch's `relu` takes.
+`SVM.fit` and `SVM.predict` wrap it into a small training and prediction interface.
+
+`SVM.KernelMachine` is the kernel SVM in the primal of Chapelle (2007): by the representer theorem
+the decision function is `f(x) = Σ_j a_j k(x_j, x) + b` over the training rows `x_j`, and the
+objective `½λ aᵀ K a + mean_i relu(1 - y_i f(x_i))` has the Gram matrix `K_ij = k(x_i, x_j)` as an
+input. It is the linear objective with the rows of `K` as features and the penalty `aᵀ K a`, the
+squared norm of `f` in the kernel's feature space, in place of `‖w‖²`, and it shares the hinge and
+the penalty with `SVM.Linear.objective`. The kernels in `SVM.Kernel` are scikit-learn's
+`polynomial_kernel` with `gamma = 1` and `coef0 = c`, and its `rbf_kernel`.
 
 Classic SVM literature often puts a weight `C` on the hinge term. The objective here is the
 equivalent primal form with an L2 coefficient named `lambda`. Dividing scikit-learn's SVC primal
@@ -33,6 +42,8 @@ References:
   https://doi.org/10.1007/BF00994018
 - Vapnik (1995), "The Nature of Statistical Learning Theory", Springer.
   https://doi.org/10.1007/978-1-4757-2440-0
+- Chapelle (2007), "Training a Support Vector Machine in the Primal", Neural Computation 19(5),
+  1155-1178. https://doi.org/10.1162/neco.2007.19.5.1155
 - scikit-learn 1.9.1 user guide, Section 1.4.7.1 (SVC primal and dual), and the pairwise
   `polynomial_kernel` and `rbf_kernel` docs. https://scikit-learn.org/1.9/modules/svm.html
 - PyTorch 2.8 docs, Autograd mechanics, "Gradients for non-differentiable functions".
@@ -40,8 +51,11 @@ References:
 
 ## Implementation status
 
-No API builder implements this model, and no theorem is proved about it. It is a reference
-definition only.
+No API builder implements these models, and no theorem is proved about them.
+`TorchLeanTest/Models/SVM.lean` checks the objectives and their tape gradients against PyTorch and
+central differences, the kernels and their dual-number derivatives against scikit-learn and
+PyTorch, and both fits against scikit-learn's `SVC` optimum, and `TorchLeanTest/CUDA/SVM.lean`
+runs both trainings on CUDA.
 -/
 
 @[expose] public section
@@ -57,210 +71,213 @@ open FloatLib.Numerics.MathFunctions (abs exp)
 
 /-! ## Linear SVM (primal) -/
 
-/-- Linear SVM parameters: a weight vector `w` and a bias `b`.
+/-- Linear SVM parameters: the normal vector `w` and the bias `b` of the separating hyperplane, the
+affine pack `LinearRegression α p`, whose `forward` gives the decision values `w·x + b`. The name is
+the type of a linear SVM so that dot notation on it reaches `SVM.Linear`: `model.loss X y lambda` is
+the hinge objective `SVM.Linear.loss`, where on a `LinearRegression α p` it is the mean squared
+error with `lambda` as its lasso coefficient.
 
 Training hyperparameters such as the regularization strength and the learning rate belong to the
 optimizer, so the parameter record leaves them out.
 -/
-structure SVM.Linear (p : Nat) (α : Type) [Storage α] where
-  /-- Normal vector of the separating hyperplane. -/
-  w : Tensor α [p]
-  /-- Bias, or intercept, of the separating hyperplane. -/
-  b : α
+abbrev SVM.Linear (p : Nat) (α : Type) [Storage α] := LinearRegression α p
 
-/-- Decision function `f(x) = w·x + b`. -/
-def SVM.Linear.decision {p : Nat} (m : Linear p α) (x : Tensor α [p]) : α :=
-  Tensor.dot m.w x + m.b
+namespace SVM
 
-/-- Batch decision values for `X : (n×p)`. -/
-def SVM.Linear.decisionBatch {n p : Nat} (m : Linear p α) (X : Tensor α [n, p]) :
-  Tensor α [n] :=
-  Tensor.dim (fun i =>
-    Tensor.scalar (Linear.decision m (Tensor.unstack X i)))
+section Objective
 
-/-- L2-regularized SVM objective (primal, soft-margin style).
+open Ops
 
-It is the common objective $\frac12\lambda\lVert w\rVert^2+\operatorname{mean}(\text{hinge loss})$,
-where the hinge loss is `Tensor.hingeLoss` of the scores against the signed labels.
--/
-def SVM.Linear.objective {n p : Nat} (lambda : α) (m : Linear p α)
-  (X : Tensor α [n, p]) (y : Tensor α [n]) : α :=
-  let scores := Linear.decisionBatch (n := n) m X
-  let hinge := Tensor.hingeLoss scores y
-  -- Form each scaled square before summing: computing ‖w‖² first can overflow even when a
-  -- small regularization coefficient makes the objective representable. For |w| > 1, w is
-  -- halved before lambda is applied, and for |w| ≤ 1, lambda is applied first. Neither
-  -- branch halves lambda, which would lose precision when lambda is subnormal.
-  let penalty := (List.finRange p).foldl (fun total i =>
-    let weight := Tensor.getScalar m.w i
-    let term := if abs weight > (1 : α) then
-      (lambda * (weight / (2 : α))) * weight
-    else (lambda * weight) * (weight / (2 : α))
-    total + term) 0
-  penalty + hinge
+variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
 
-/-!
-### Backward pass
+/-- The penalty `λ Σ_i (u_i / 2) v_i`: `½ λ ‖w‖²` at `u = v = w`, and `½ λ aᵀ K a` at `u = a`,
+`v = K a`.
 
-For the objective
+It is half of `nn.functional.scaledSum` of `λ` over the summands `(k u_i) v_i` where that is finite,
+and otherwise `scaledSum` of `λ` over `(k (u_i / 2)) v_i`. A first run of the former, cut from the
+tape by `Op.detach`, decides, and the factors `1` and `1/2` it gives scale `u` and the sum of the
+one run on the tape, so the gradient is that of the form the value takes. Halving the sum keeps a
+penalty that a halved `u_i` loses: at `λ = 1`, `u = [2^-1074]` and `v = [2]` it is `2^-1074`, where
+`u_i / 2` rounds to zero. Halving `u` keeps a penalty whose double overflows: at `λ = 1` and
+`w = [2^512]` it is `2^1023`. `scaledSum` gives the others: a weight near `1e200` under
+`λ = 1e-300` gives the representable term `5e99`, where `w_i²` overflows; at `w = [1, 1]` and the
+least subnormal `λ` the penalty is `λ`, where `Σ_i (λ (w_i / 2)) w_i` is `0`; and at `λ = 2^1023`,
+`u = [8]` and `v = [1/8]` it is `2^1022`, where `λ u_i` overflows, and the cotangent `1/8` gives `v`
+the gradient `2^1022`. Where the sum is halved, the pullback halves the cotangent first, which in
+binary64 rounds a cotangent below `2^-1021`, twice the least normal number, whose last bit is set:
+at `λ = 1`, `u = v = w = [2]` and the least subnormal cotangent `g = 2^-1074` the gradient in `w`
+is `0`, rather than `λ w g = 2^-1073`. The halved cotangent also meets `λ` before either factor:
+at `λ = 2^-1074`, `u = v = w = [2]` and the cotangent `1`, the product `λ / 2` rounds to `0`, so the
+gradient in `w` is `0`, rather than `λ w = 2^-1073`. -/
+def penalty {k : Nat} (lambda : Ref (m := m) (α := α) .scalar)
+    (u v : Ref (m := m) (α := α) [k]) : m (Ref (m := m) (α := α) .scalar) := do
+  let constant (value : α) := Ops.dataConst (m := m) (α := α) (Tensor.scalar value)
+  let sum (u : Ref (m := m) (α := α) [k]) :=
+    nn.functional.scaledSum (m := m) (α := α) lambda fun c => do
+      let scaled ← nn.functional.mul (m := m) (α := α) c u
+      Loss.reduce (m := m) (α := α) (← Ops.apply (m := m) (α := α) .mul (scaled, v, ())) .sum
+  let probe ← Ops.apply (m := m) (α := α) (.detach (s := .scalar)) ((← sum u), ())
+  let zero ← Ops.apply (m := m) (α := α) (.sub (s := .scalar)) (probe, probe, ())
+  let factor (value fallback : α) := do
+    Ops.apply (m := m) (α := α) (.add (s := .scalar))
+      ((← Ops.const (m := m) (α := α) (Tensor.scalar value)),
+        (← Ops.apply (m := m) (α := α) (.nanToNum (s := .scalar))
+          (zero, .data (constant fallback), .data (constant 0), .data (constant 0), ())), ())
+  let outer ← factor (1 / 2) (1 / 2)
+  Ops.apply (m := m) (α := α) .mul
+    (outer, ← sum (← nn.functional.mul (m := m) (α := α) (← factor 1 (-1 / 2)) u), ())
 
-`L(w,b) = ½λ‖w‖² + (1/n) Σ max(0, 1 - y_i (w·x_i + b))`
+/-- The L2-regularized soft-margin objective
+`½ λ ‖w‖² + mean_i relu(1 - y_i (w·x_i + b))`, with the scores of
+`LinearRegression.predictions`. -/
+def Linear.objective {n p : Nat}
+    (weight : Ref (m := m) (α := α) [p]) (bias : Ref (m := m) (α := α) .scalar)
+    (input : Ref (m := m) (α := α) [n, p]) (target : Ref (m := m) (α := α) [n])
+    (lambda : Ref (m := m) (α := α) .scalar) :
+    m (Ref (m := m) (α := α) .scalar) := do
+  let scores ← LinearRegression.predictions (m := m) (α := α) weight bias input
+  Ops.apply (m := m) (α := α) .add
+    ((← penalty (m := m) (α := α) lambda weight weight),
+      (← Loss.hinge (m := m) (α := α) scores target), ())
 
-the chain rule through the scores `s_i = w·x_i + b` gives, with `g = ∂L/∂s` the subgradient
-`Tensor.hingeLossBackward` (`-y_i / n` where the margin is below one, zero elsewhere, a NaN at a NaN
-margin):
+/-- The kernel SVM objective `½ λ aᵀ K a + mean_i relu(1 - y_i ((K a)_i + b))` of the
+coefficients `a` and the bias `b`, with the Gram matrix `K` of the training rows as an input. -/
+def KernelMachine.objective {n : Nat}
+    (coefficients : Ref (m := m) (α := α) [n]) (bias : Ref (m := m) (α := α) .scalar)
+    (gram : Ref (m := m) (α := α) [n, n]) (target : Ref (m := m) (α := α) [n])
+    (lambda : Ref (m := m) (α := α) .scalar) :
+    m (Ref (m := m) (α := α) .scalar) := do
+  let product ← LinearRegression.product (m := m) (α := α) coefficients gram
+  let scores ← nn.functional.add (m := m) (α := α) product bias
+  Ops.apply (m := m) (α := α) .add
+    ((← penalty (m := m) (α := α) lambda coefficients product),
+      (← Loss.hinge (m := m) (α := α) scores target), ())
 
-- `∂L/∂w = λ w + Σ g_i x_i`
-- `∂L/∂b = Σ g_i`
+end Objective
 
-The result also includes `∂L/∂X`, whose row `i` is `g_i w`, because it is sometimes useful for
-sensitivity analysis.
-
-PyTorch analogy: autograd computes the same gradients for
-`0.5*λ*||w||^2 + mean(relu(1 - y*(X@w+b)))`, and here they are written out by hand. At margin `1`
-the hinge has a kink, and our `g_i = 0` there is the subgradient of minimum norm, the rule
-PyTorch's autograd notes give for convex functions.
--/
-
-/-- Backward pass of `Linear.objective`, returning `(∂L/∂w, ∂L/∂b, ∂L/∂X)`. -/
-def SVM.Linear.backward
-  {n p : Nat}
-  (lambda : α)
-  (m : Linear p α)
-  (X : Tensor α [n, p])
-  (y : Tensor α [n]) :
-  (Tensor α [p] × α × Tensor α [n, p]) :=
-  -- The subgradient of the mean hinge loss with respect to each score.
-  let dScore := Tensor.hingeLossBackward (Linear.decisionBatch m X) y
-  -- `X^T dScore`, folded over the dataset, and the regularization contribution `λ w`.
-  let dwHinge := (List.finRange n).foldl
-    (fun acc idx => acc + Tensor.scale (Tensor.unstack X idx) (Tensor.getScalar dScore idx))
-    (Tensor.full (.dim p .scalar) 0)
-  let dw := Tensor.scale m.w lambda + dwHinge
-  let db := Tensor.sum dScore
-  -- Per-example input gradients: row `i` is `dScore_i w`.
-  let dX : Tensor α [n, p] :=
-    Tensor.dim fun idx => Tensor.scale m.w (Tensor.getScalar dScore idx)
-  (dw, db, dX)
-
-/-!
-## A Small Training Wrapper (Gradient Descent)
-
-`SVM.fit` runs deterministic gradient descent with `SVM.Linear.backward` and packages the
-result as an `SVM` record: the weights, the bias and a heuristic support-vector index tensor.
-`SVM.predict` turns decision values into labels `±1`.
--/
-
-/--
-A linear SVM fitted by `SVM.fit`: the separating hyperplane and heuristic support-vector
-indices. The fit is a deterministic gradient-descent baseline for the spec layer, with no
-SMO-style solver.
--/
-structure SVM (p n : ℕ) (α : Type) [Storage α] where
-  /-- Normal vector `w` of the separating hyperplane. -/
-  weights : Tensor α [p]
-  /-- Bias/intercept term `b`. -/
-  bias : α
-  /--
-  One entry per training row: its index when the margin is near `1`, or the sentinel `n`
-  otherwise. Filter out `n` before using entries to index the training data.
-  -/
-  supportVectorIndices : Tensor Nat [n]
-
-/--
-Heuristic support-vector indices: row `i` counts as a support vector when its margin
-`y_i (w·x_i + b)` is within `1/10` of `1`.
-
-The output has one entry per training row, holding that row's index or the sentinel `n` for a
-non-support row, so its entries need filtering before they index the training data. The indices
-are for introspection, and the optimizer never reads them. scikit-learn's SVM guide calls the
-samples within the margin boundaries the support vectors, so a row at margin `0.5` counts there
-and not here, and a row at `1.05` counts here and not there.
--/
-def SVM.findSupportVectorIndices {n p : Nat}
-  (X : Tensor α [n, p])
-  (y : Tensor α [n])
-  (finalWeights : Tensor α [p])
-  (finalBias : α) :
-  Tensor Nat [n] :=
-
-  Tensor.dim (fun i =>
-    let x_i := Tensor.unstack X i
-    let y_i := item (Tensor.unstack y i)
-    let margin := y_i * (Tensor.dot finalWeights x_i + finalBias)
-    if abs (margin - (1 : α)) < ((1 / 10) : α) then
-      Tensor.scalar i.val
-    else
-      Tensor.scalar n      -- sentinel value, meaning "not a support vector"
-  )
-
-/-- A training label outside the signed encoding used by the hinge objective. -/
-inductive SVM.FitError where
+/-- The fit error of both trainers: a training label outside the signed encoding of the hinge
+objective. -/
+inductive FitError where
   /-- The zero-based row whose label is neither `-1` nor `1`. -/
   | invalidLabel (row : Nat)
   deriving Repr, BEq
 
-/-- Fit a linear SVM by `iterations` gradient-descent steps from zero weights and bias, after
-checking that every label is `-1` or `1`.
-
-The check uses the scalar context's equality and runs before any optimization step, even when
-`iterations = 0`, so binary `0`/`1` labels cannot silently change the hinge objective.
-`Linear.objective` and `Linear.backward` are plain formulas over a supplied parameter
-record and take the labels as given.
--/
-def SVM.fit {n p : ℕ} (X : Tensor α [n, p]) (y : Tensor α [n])
-    (lr : α) (lambda : α) (iterations : Nat) :
-    Except SVM.FitError (SVM p n α) := do
+/-- The first row whose label is neither `-1` nor `1` under the scalar context's equality, as a
+`FitError`. -/
+def checkLabels {n : Nat} (y : Tensor α [n]) : Except FitError Unit := do
   for i in List.finRange n do
     let label := Tensor.getScalar y i
     unless label == (-(1 : α)) || label == (1 : α) do
       throw (.invalidLabel i.val)
-  let initialWeights : Tensor α [p] := Tensor.full [p] (0 : α)
-  let initialBias := (0 : α)
 
-  -- Gradient descent by structural recursion on the step count, for a predictable runtime.
-  let rec
-    /-- `iter` gradient-descent steps with rate `lr` from `weights` and `bias`, with the gradients
-    of `Linear.backward`. -/
-    gradientDescent (iter : Nat) (weights : Tensor α [p]) (bias : α) :
-        (Tensor α [p] × α) :=
-      match iter with
-      | 0 => (weights, bias)
-      | Nat.succ k =>
-          let m : Linear p α := { w := weights, b := bias }
-          let (gradW, gradB, _dX) := Linear.backward (n := n) (p := p) (lambda := lambda) m X y
-          let newWeights := weights - Tensor.scale gradW lr
-          let newBias := bias - lr * gradB
-          gradientDescent k newWeights newBias
+namespace Linear
 
-  let (finalWeights, finalBias) := gradientDescent iterations initialWeights initialBias
+/-- The shapes of the inputs `[input, target, lambda]` of `objectiveProgram`. -/
+abbrev inputShapes (n p : Nat) : List Shape := [[n, p], [n], .scalar]
 
-  let supportVectorIndices := findSupportVectorIndices X y finalWeights finalBias
+/-- `objective` as a program over the weight and the bias followed by the input, the target and the
+regularization coefficient, the argument order of `autograd.Program.grad`. -/
+def objectiveProgram (n p : Nat) :
+    ∀ {β : Type}, [Storage β] → [Context β] →
+      Program β (LinearRegression.parameterShapes p ++ inputShapes n p) .scalar :=
+  fun {β} _ _ {m} _ _ => fun weight bias input target lambda =>
+    objective (α := β) (m := m) weight bias input target lambda
 
-  return {
-    weights := finalWeights
-    bias := finalBias
-    supportVectorIndices := supportVectorIndices }
+/-- The value of `objective` at `model`, in the pure interpreter. -/
+def loss {n p : Nat} (model : Linear p α) (X : Tensor α [n, p]) (y : Tensor α [n])
+    (lambda : α) : Tensor α .scalar :=
+  Id.run (objective (m := Id) (α := α) model.weight (Tensor.scalar model.bias) X y
+    (Tensor.scalar lambda))
 
-/-- Predict signed labels `±1` using the learned hyperplane.
+/-- The value of `objective` and its subgradient with respect to the weight and the bias,
+`LinearRegression.gradient` of `objectiveProgram`. -/
+def objectiveGrad {n p : Nat} (model : Linear p α) (X : Tensor α [n, p]) (y : Tensor α [n])
+    (lambda : α) : IO (Tensor α .scalar × Linear p α) :=
+  LinearRegression.gradient (objectiveProgram n p) model
+    (.cons X (.cons y (.cons (Tensor.scalar lambda) .nil)))
+
+/-- One subgradient step on `objective`: returns the objective at `model` and the model after
+`θ ← θ - lr * ∂θ`. -/
+def trainStep {n p : Nat} (model : Linear p α) (X : Tensor α [n, p]) (y : Tensor α [n])
+    (lr lambda : α) : IO (Tensor α .scalar × Linear p α) := do
+  let (value, gradient) ← objectiveGrad model X y lambda
+  pure (value, LinearRegression.descend model gradient lr)
+
+end Linear
+
+end SVM
+
+/-!
+## A Small Training Wrapper (Gradient Descent)
+
+`SVM.fit` runs deterministic subgradient descent with `SVM.Linear.trainStep` and packages the
+result as an `SVM` record: the fitted `SVM.Linear` and a heuristic support-vector mark per row.
+`SVM.predict` turns decision values into labels `±1`.
+-/
+
+/--
+A linear SVM fitted by `SVM.fit`: the separating hyperplane and the heuristic support vectors
+among its training rows. The fit is a deterministic gradient-descent baseline for the spec layer,
+with no SMO-style solver.
+-/
+structure SVM (p n : ℕ) (α : Type) [Storage α] where
+  /-- The separating hyperplane: the weights and bias of the fitted `SVM.Linear`. -/
+  hyperplane : SVM.Linear p α
+  /-- One entry per training row: whether `SVM.findSupportVectors` marks it a support vector.
+  `SVM.supportVectorIndices` lists the marked rows. -/
+  supportVectors : Tensor Bool [n]
+
+/--
+Heuristic support vectors: row `i` counts as a support vector when its margin `y_i (w·x_i + b)` is
+within `1/10` of `1`.
+
+The output has one entry per training row, `true` for a support vector. The marks are for
+introspection, and the optimizer never reads them. scikit-learn's SVM guide calls the
+samples within the margin boundaries the support vectors, so a row at margin `0.5` counts there
+and not here, and a row at `1.05` counts here and not there.
+-/
+def SVM.findSupportVectors {n p : Nat}
+  (X : Tensor α [n, p])
+  (y : Tensor α [n])
+  (model : SVM.Linear p α) :
+  Tensor Bool [n] :=
+  let scores : Tensor α [n] := LinearRegression.forward (batchShape := [n]) model X
+  Tensor.stackLeading fun i =>
+    let margin := Tensor.getScalar y i * Tensor.getScalar scores i
+    Tensor.scalar (decide (abs (margin - (1 : α)) < ((1 / 10) : α)))
+
+/-- The training rows that `model` marks as support vectors, in row order. -/
+def SVM.supportVectorIndices {n p : Nat} (model : SVM p n α) : Array (Fin n) :=
+  (Array.finRange n).filter (Tensor.getScalar model.supportVectors)
+
+/-- Fit a linear SVM by `iterations` full-batch `SVM.Linear.trainStep`s with rate `lr` from zero
+weights and bias, after checking that every label is `-1` or `1`.
+
+The check uses the scalar context's equality and runs before any optimization step, even when
+`iterations = 0`, so binary `0`/`1` labels cannot silently change the hinge objective.
+`Linear.objective` and `Linear.trainStep` take the labels as given.
+-/
+def SVM.fit {n p : ℕ} (X : Tensor α [n, p]) (y : Tensor α [n])
+    (lr : α) (lambda : α) (iterations : Nat) :
+    IO (Except SVM.FitError (SVM p n α)) := do
+  if let .error e := SVM.checkLabels y then
+    return .error e
+  let mut model : SVM.Linear p α := { weight := Tensor.full [p] 0, bias := 0 }
+  for _ in [0:iterations] do
+    model := (← SVM.Linear.trainStep model X y lr lambda).2
+  return .ok { hyperplane := model, supportVectors := findSupportVectors X y model }
+
+/-- Predict signed labels `±1` at the batch shape of `X` using the learned hyperplane.
 
 The training size `n` indexes the stored support-vector information. Prediction only needs the
-weights and bias, so the inference batch has an independent size. Zero, negative and NaN decision
+weights and bias, so the inference batch has an independent shape. Zero, negative and NaN decision
 values give label `-1`, and an empty batch gives an empty label tensor.
 -/
-def SVM.predict {n batch p : ℕ} (model : SVM p n α)
-  (X : Tensor α [batch, p]) : Tensor α [batch] :=
-  Tensor.dim (fun i =>
-    let decisionValue := Tensor.dot model.weights (Tensor.unstack X i) + model.bias
-    if decisionValue > (0 : α) then
-      Tensor.scalar (1 : α)
-    else
-      -- Ties at `0` go to `-1`, an arbitrary but fixed choice.
-      Tensor.scalar (-(1 : α)))
-
-/-- Predict a signed label for one feature vector using the batch predictor's arithmetic. -/
-def SVM.predictOne {n p : ℕ} (model : SVM p n α) (x : Tensor α [p]) : α :=
-  Tensor.getScalar (model.predict (Tensor.dim fun (_ : Fin 1) => x)) ⟨0, by decide⟩
+def SVM.predict {n p : ℕ} {batchShape : Shape} (model : SVM p n α)
+  (X : Tensor α (batchShape ++ [p])) : Tensor α batchShape :=
+  -- Ties at `0` go to `-1`, an arbitrary but fixed choice.
+  Tensor.map (fun decisionValue => if decisionValue > (0 : α) then (1 : α) else (-(1 : α)))
+    (LinearRegression.forward model.hyperplane X)
 
 namespace SVM.Kernel
 /-- Polynomial kernel: `k(x, y) = (x·y + c)^degree` (naive power for generic `α`). -/
@@ -311,6 +328,102 @@ def rbf {p : ℕ} (gamma : α) (x y : Tensor α [p]) : α :=
       -- propagation.
       exp (-gamma * distScalar)
 
+/-- The Gram matrix `K_ij = kernel(x_i, z_j)` of the rows of `X` against the rows of `Z`, as
+scikit-learn's pairwise kernels lay it out. -/
+def gram {r c p : ℕ} (kernel : Tensor α [p] → Tensor α [p] → α) (X : Tensor α [r, p])
+    (Z : Tensor α [c, p]) : Tensor α [r, c] :=
+  Tensor.stackLeading fun i => Tensor.stackLeading fun j =>
+    Tensor.scalar (kernel (Tensor.unstack X i) (Tensor.unstack Z j))
+
 end SVM.Kernel
+
+/-! ## Kernel SVM (primal) -/
+
+/-- A kernel SVM: the decision function `f(x) = Σ_j a_j k(x_j, x) + b` over the `n` training rows
+`x_j` stored as `support`. Every training row carries a coefficient; the rows with `a_j ≠ 0` are
+the support vectors. -/
+structure SVM.KernelMachine (n p : ℕ) (α : Type) [Storage α] where
+  /-- The kernel `k`. -/
+  kernel : Tensor α [p] → Tensor α [p] → α
+  /-- The training rows `x_j`. -/
+  support : Tensor α [n, p]
+  /-- The coefficients `a_j` of the kernel functions `k(x_j, ·)`. -/
+  coefficients : Tensor α [n]
+  /-- The bias `b`. -/
+  bias : α
+
+namespace SVM.KernelMachine
+
+/-- The shapes of the inputs `[gram, target, lambda]` of `objectiveProgram`. -/
+abbrev inputShapes (n : Nat) : List Shape := [[n, n], [n], .scalar]
+
+/-- `objective` as a program over the coefficients and the bias followed by the Gram matrix, the
+target and the regularization coefficient, the argument order of `autograd.Program.grad`. -/
+def objectiveProgram (n : Nat) :
+    ∀ {β : Type}, [Storage β] → [Context β] →
+      Program β (LinearRegression.parameterShapes n ++ inputShapes n) .scalar :=
+  fun {β} _ _ {m} _ _ => fun coefficients bias gram target lambda =>
+    objective (α := β) (m := m) coefficients bias gram target lambda
+
+/-- The Gram matrix of the training rows, the input of `objective`. -/
+def gram {n p : ℕ} (model : KernelMachine n p α) : Tensor α [n, n] :=
+  Kernel.gram model.kernel model.support model.support
+
+/-- The coefficients and the bias as the affine pack whose features are the kernel values
+`k(x_j, x)` at the training rows. -/
+def affine {n p : ℕ} (model : KernelMachine n p α) : LinearRegression α n :=
+  { weight := model.coefficients, bias := model.bias }
+
+/-- Decision values `f(x_i)` for the rows of `X`: `LinearRegression.forward` of `affine` on their
+Gram matrix against the training rows, in the pure interpreter. -/
+def decision {n batch p : ℕ} (model : KernelMachine n p α) (X : Tensor α [batch, p]) :
+    Tensor α [batch] :=
+  LinearRegression.forward (batchShape := [batch]) model.affine
+    (Kernel.gram model.kernel X model.support)
+
+/-- The value of `objective` at `model` on the training labels `y`, in the pure interpreter. -/
+def loss {n p : ℕ} (model : KernelMachine n p α) (y : Tensor α [n]) (lambda : α) :
+    Tensor α .scalar :=
+  Id.run (objective (m := Id) (α := α) model.coefficients (Tensor.scalar model.bias) model.gram y
+    (Tensor.scalar lambda))
+
+/-- The value of `objective` and its subgradient with respect to the coefficients and the bias, as
+the weight and the bias of an affine pack, `LinearRegression.gradient` of `objectiveProgram` at
+`affine` with the Gram matrix of `model.support`. -/
+def objectiveGrad {n p : ℕ} (model : KernelMachine n p α) (y : Tensor α [n]) (lambda : α) :
+    IO (Tensor α .scalar × LinearRegression α n) :=
+  LinearRegression.gradient (objectiveProgram n) model.affine
+    (.cons model.gram (.cons y (.cons (Tensor.scalar lambda) .nil)))
+
+/-- One subgradient step on `objective`: returns the objective at `model` and the model after
+`θ ← θ - lr * ∂θ` on the coefficients and the bias. -/
+def trainStep {n p : ℕ} (model : KernelMachine n p α) (y : Tensor α [n]) (lr lambda : α) :
+    IO (Tensor α .scalar × KernelMachine n p α) := do
+  let (value, gradient) ← objectiveGrad model y lambda
+  let next := LinearRegression.descend model.affine gradient lr
+  pure (value, { model with coefficients := next.weight, bias := next.bias })
+
+/-- Fit a kernel SVM by `iterations` full-batch `trainStep`s with rate `lr` from zero coefficients
+and bias on the training rows `X`, after checking that every label is `-1` or `1`, as `SVM.fit`
+does. -/
+def fit {n p : ℕ} (kernel : Tensor α [p] → Tensor α [p] → α) (X : Tensor α [n, p])
+    (y : Tensor α [n]) (lr lambda : α) (iterations : Nat) :
+    IO (Except FitError (KernelMachine n p α)) := do
+  if let .error e := checkLabels y then
+    return .error e
+  let mut model : KernelMachine n p α :=
+    { kernel, support := X, coefficients := Tensor.full [n] 0, bias := 0 }
+  for _ in [0:iterations] do
+    model := (← model.trainStep y lr lambda).2
+  return .ok model
+
+/-- Predict signed labels `±1` from the decision values, with `SVM.predict`'s rule: zero, negative
+and NaN decision values give `-1`. -/
+def predict {n batch p : ℕ} (model : KernelMachine n p α) (X : Tensor α [batch, p]) :
+    Tensor α [batch] :=
+  Tensor.map (fun decisionValue => if decisionValue > (0 : α) then (1 : α) else (-(1 : α)))
+    (model.decision X)
+
+end SVM.KernelMachine
 
 end TorchLean

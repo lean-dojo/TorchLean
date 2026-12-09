@@ -17,12 +17,13 @@ public import TorchLean.Tensor.List
 # Entrywise formulas for row-normalization tensors
 
 The normalization specs are written with sums and variances over one axis of an `[m, n]` matrix
-(`reduce .sum` and `twoPassVar` cast to the shape without that axis), broadcasts back along that
-axis, column broadcasts and pointwise tensor arithmetic. The lemmas here work out what each of those
+(`reduce .sum` and `var` at `rescale := false` cast to the shape without that axis), broadcasts
+back along that axis, column broadcasts and pointwise tensor arithmetic. The lemmas here work out
+what each of those
 operations does to a single entry `get2 t i j`, so that the LayerNorm and BatchNorm proofs can
 reason with plain real sums. Entries of filled tensors come from `TorchLean.Tensor.getScalar_full`
-and `TorchLean.Tensor.get2_full`, and `Matmul.toVec_idxMN` reads `toVec` of a matrix at
-`idxMN i j`.
+and `TorchLean.Tensor.get2_full`, and `Tape.LawfulNode.Matmul.toVec_idxMN` reads `toVec` of a matrix
+at `idxMN i j`.
 
 `normalizedRows` divides each centered row by its scale `Tensor.normalizationScale` before
 squaring it. Over the reals that scale cancels: for a matrix with `0 < n` columns, `get2_layerNorm`
@@ -51,12 +52,12 @@ variable {m n : Nat}
 /-- Two flattened matrices agree once they agree at every `idxMN i j`. -/
 theorem vec_ext_idxMN {u v : Vec (Shape.size [m, n])}
     (h : ∀ (i : Fin m) (j : Fin n),
-      u (Matmul.idxMN (m := m) (n := n) i j) =
-        v (Matmul.idxMN (m := m) (n := n) i j)) :
+      u (Tape.LawfulNode.Matmul.idxMN (m := m) (n := n) i j) =
+        v (Tape.LawfulNode.Matmul.idxMN (m := m) (n := n) i j)) :
     u = v := by
   apply PiLp.ext
   intro ip
-  rw [← RowNorm.idxMN_rowOf_colOf ip]
+  rw [← Tape.LawfulNode.Matmul.idxMN_rowOf_colOf ip]
   exact h _ _
 
 /-! ## Broadcasts and reductions along one axis -/
@@ -102,8 +103,8 @@ theorem getScalar_rowSum (x : Tensor ℝ [m, n]) (i : Fin m) :
     getScalar (rowSum x) i = ∑ j : Fin n, Tensor.get2 x i j := by
   rw [Tensor.getScalar_eq_apply]
   erw [castShape_reduce_sum_singleton_mk_apply x 1]
-  rw [← Tensor.sum_eq_foldl, sum_vec]
-  simp only [Tensor.getScalar_eq_apply, Tensor.ofFn, Rep.get_ofFn,
+  rw [← Tensor.sum_eq_foldl, sum_vector]
+  simp only [Tensor.getScalar_eq_apply, Tensor.ofFn, Tensor.get_ofCoordFn,
     Tensor.get2_eq_apply]
   rfl
 
@@ -112,81 +113,103 @@ theorem getScalar_colSum (x : Tensor ℝ [m, n]) (j : Fin n) :
     getScalar (colSum x) j = ∑ i : Fin m, Tensor.get2 x i j := by
   rw [Tensor.getScalar_eq_apply]
   erw [castShape_reduce_sum_singleton_mk_apply x 0]
-  rw [← Tensor.sum_eq_foldl, sum_vec]
-  simp only [Tensor.getScalar_eq_apply, Tensor.ofFn, Rep.get_ofFn,
+  rw [← Tensor.sum_eq_foldl, sum_vector]
+  simp only [Tensor.getScalar_eq_apply, Tensor.ofFn, Tensor.get_ofCoordFn,
     Tensor.get2_eq_apply]
   rfl
 
 /-- Entry `i` of the row mean is the sum of row `i` divided by `n`. -/
-theorem getScalar_rowMean (x : Tensor ℝ [m, n]) (i : Fin m) :
-    getScalar (Tensor.map (Context.divNat · n) (rowSum x)) i =
+theorem getScalar_map_divNat_rowSum (x : Tensor ℝ [m, n]) (i : Fin m) :
+    getScalar (Tensor.map (Algebraic.divNat · n) (rowSum x)) i =
       (∑ j : Fin n, Tensor.get2 x i j) / n := by
   rw [getScalar_map, getScalar_rowSum, Context.divNat_real]
 
-/-- For `0 < n`, entry `i` of `twoPassVar x` over the last axis is the population variance of row
-`i`. -/
+/-- For `0 < n`, entry `i` of the two-pass `var x` over the last axis at `correction := 0` is the
+population variance of row `i`. -/
 theorem getScalar_rowVar (hn : 0 < n) (x : Tensor ℝ [m, n]) (i : Fin m) :
-    getScalar (castShape (twoPassVar x [⟨1, Nat.one_lt_two⟩] false) (Shape.reduce_singleton _ _))
-      i =
+    getScalar (castShape
+      (var x [⟨1, Nat.one_lt_two⟩] false (correction := 0) (rescale := false))
+      (Shape.reduce_singleton _ _)) i =
       (∑ j : Fin n,
         (Tensor.get2 x i j - (∑ k : Fin n, Tensor.get2 x i k) / n) *
           (Tensor.get2 x i j - (∑ k : Fin n, Tensor.get2 x i k) / n)) / n := by
   rw [Tensor.getScalar_eq_apply]
-  erw [castShape_twoPassVar_singleton_apply x ⟨1, Nat.one_lt_two⟩]
+  erw [castShape_var_unscaled_singleton_apply x ⟨1, Nat.one_lt_two⟩]
   dsimp only
   have hcount : (if Shape.axisSize [m, n] 1 = 0 then 1 else Shape.axisSize [m, n] 1) = n := by
     rw [ite_eq_right (by simp; omega)]
     simp
   simp only [hcount, Context.divNat_real]
-  rw [sum_vec, sum_vec]
-  simp only [Tensor.getScalar_eq_apply, Tensor.ofFn, Rep.get_ofFn,
+  rw [sum_vector, sum_vector]
+  simp only [Tensor.getScalar_eq_apply, Tensor.ofFn, Tensor.get_ofCoordFn,
     Tensor.get2_eq_apply]
   rfl
 
 /-! ## Vectors -/
 
+end
+end Normalization
+
+namespace Tensor
+noncomputable section
+open TorchLean.Tensor
+open scoped BigOperators
+
 /-- `toVec` of a rank-one tensor reads the corresponding scalar entry. -/
-theorem _root_.TorchLean.Tensor.toVec_vec {k : Nat} (v : Tensor ℝ [k])
+theorem toVec_vector {k : Nat} (v : Tensor ℝ [k])
     (p : Fin (Shape.size (Shape.dim k .scalar))) :
-    toVec (t := v) p = getScalar v (Fin.cast (Shape.size_vector k) p) := by
-  have hp : p = finProdFinEquiv (Fin.cast (Shape.size_vector k) p,
-      (⟨0, by simp⟩ : Fin (Shape.size Shape.scalar))) := by
-    apply Fin.ext
-    rw [finProdFinEquiv_apply_val, Fin.val_cast]
-    -- simp leaves out `size_cons`. It would rewrite the size in the type of `Fin.cast` before
-    -- the cast lemma matches.
-    simp [-Shape.size_cons]
-  conv_lhs => rw [← Tensor.dim_unstack v, hp]
-  refine (toVec_dim_apply _ _).trans ?_
-  rw [← Tensor.scalar_item (Tensor.unstack v _), toVec_scalar]
+    toVec (t := v) p = getScalar v (Fin.cast (Shape.size_vector k) p) :=
+  vectorToVec_ofLp v (Fin.cast (Shape.size_vector k) p)
+
+/-- Entries of a rank-one tensor are coordinates of its vectorization. -/
+theorem getScalar_eq_toVec {k : Nat} (v : Tensor ℝ [k]) (i : Fin k) :
+    getScalar v i = toVec v (Fin.cast (Shape.size_vector k).symm i) := by
+  rw [toVec_vector]
   rfl
 
-/-! ## Pointwise operations on matrices and vectors -/
+end
+end Tensor
+
+namespace Tensor
+noncomputable section
+open TorchLean.Tensor
+open scoped BigOperators
+variable {m n : Nat}
 
 /-- Entries of a pointwise matrix product. -/
-theorem _root_.TorchLean.Tensor.get2_mul (a b : Tensor ℝ [m, n]) (i : Fin m) (j : Fin n) :
+theorem get2_mul (a b : Tensor ℝ [m, n]) (i : Fin m) (j : Fin n) :
     Tensor.get2 (a * b) i j = Tensor.get2 a i j * Tensor.get2 b i j := by
   simp [mul_def]
 
 /-- Entries of a pointwise matrix quotient. -/
-theorem _root_.TorchLean.Tensor.get2_div (a b : Tensor ℝ [m, n]) (i : Fin m) (j : Fin n) :
+theorem get2_div (a b : Tensor ℝ [m, n]) (i : Fin m) (j : Fin n) :
     Tensor.get2 (a / b) i j = Tensor.get2 a i j / Tensor.get2 b i j := by
   simp [div_def]
 
 /-- Entries of a vector sum. -/
-theorem _root_.TorchLean.Tensor.getScalar_add_apply {k : Nat} (a b : Tensor ℝ [k]) (i : Fin k) :
+theorem getScalar_add_apply {k : Nat} (a b : Tensor ℝ [k]) (i : Fin k) :
     getScalar (a + b) i = getScalar a i + getScalar b i := by
   simp [add_def]
 
 /-- Entries of a pointwise vector quotient. -/
-theorem _root_.TorchLean.Tensor.getScalar_div {k : Nat} (a b : Tensor ℝ [k]) (i : Fin k) :
+theorem getScalar_div {k : Nat} (a b : Tensor ℝ [k]) (i : Fin k) :
     getScalar (a / b) i = getScalar a i / getScalar b i := by
   simp [div_def]
 
 /-- Entries of the square root of a vector. -/
-theorem _root_.TorchLean.Tensor.getScalar_sqrt {k : Nat} (a : Tensor ℝ [k]) (i : Fin k) :
+theorem getScalar_sqrt {k : Nat} (a : Tensor ℝ [k]) (i : Fin k) :
     getScalar (Tensor.sqrt a) i = Real.sqrt (getScalar a i) :=
   getScalar_map MathFunctions.sqrt a i
+
+end
+end Tensor
+
+namespace Normalization
+open Tensor
+open Shape.Coord
+open scoped BigOperators
+noncomputable section
+variable {m n : Nat}
 
 /-! ## Layer normalization of a matrix entrywise -/
 
@@ -195,37 +218,77 @@ theorem canBroadcastTo_col : Shape.CanBroadcastTo (.dim n .scalar) (.dim m (.dim
   Shape.CanBroadcastTo.expand_dims (Shape.CanBroadcastTo.dim_eq Shape.CanBroadcastTo.scalar)
 
 /-- Row means of the LayerNorm input. -/
-def lnMean (x : Tensor ℝ [m, n]) : Tensor ℝ [m] :=
-  Tensor.map (Context.divNat · n) (rowSum x)
+def rowMean (x : Tensor ℝ [m, n]) : Tensor ℝ [m] :=
+  Tensor.map (Algebraic.divNat · n) (rowSum x)
 
 /-- Centered LayerNorm input. -/
-def lnCentered (x : Tensor ℝ [m, n]) : Tensor ℝ [m, n] :=
-  x - rowBroadcast (lnMean x)
+def rowCentered (x : Tensor ℝ [m, n]) : Tensor ℝ [m, n] :=
+  x - rowBroadcast (rowMean x)
 
 /-- LayerNorm standard deviation `sqrt (var + ε)`, where `var` is the mean square of the centered
 input after centering it a second time. -/
-def lnStd (x : Tensor ℝ [m, n]) (ε : ℝ) : Tensor ℝ [m] :=
-  let deviation := lnCentered x - rowBroadcast (lnMean (lnCentered x))
-  Tensor.sqrt (lnMean (deviation * deviation) + Tensor.full (.dim m .scalar) ε)
+def rowStd (x : Tensor ℝ [m, n]) (ε : ℝ) : Tensor ℝ [m] :=
+  let deviation := rowCentered x - rowBroadcast (rowMean (rowCentered x))
+  Tensor.sqrt (rowMean (deviation * deviation) + Tensor.full (.dim m .scalar) ε)
 
 /-- Entries of the LayerNorm row means. -/
-theorem getScalar_lnMean (x : Tensor ℝ [m, n]) (i : Fin m) :
-    getScalar (lnMean x) i = 𝔼 j, Tensor.get2 x i j := by
-  rw [lnMean, getScalar_rowMean, Fintype.expect_eq_sum_div_card, Fintype.card_fin]
+theorem getScalar_rowMean (x : Tensor ℝ [m, n]) (i : Fin m) :
+    getScalar (rowMean x) i = 𝔼 j, Tensor.get2 x i j := by
+  rw [rowMean, getScalar_map_divNat_rowSum, Fintype.expect_eq_sum_div_card, Fintype.card_fin]
+
+/-- Entries of the mean `Tensor.mean x [1] false` over the last axis, the forward map of the
+`Op.mean` arm on a matrix: entry `i` is the mean of row `i`. -/
+theorem getScalar_mean (x : Tensor ℝ [m, n]) (i : Fin m) :
+    getScalar (Tensor.mean x [⟨1, Nat.one_lt_two⟩] false : Tensor ℝ [m]) i =
+      𝔼 j, Tensor.get2 x i j := by
+  refine (getScalar_map (fun v => Algebraic.divNat v
+    (if Shape.size [n] = 0 then 1 else Shape.size [n])) (rowSum x) i).trans ?_
+  rw [getScalar_rowSum, Context.divNat_real, Shape.size_vector,
+    Fintype.expect_eq_sum_div_card, Fintype.card_fin]
+  split_ifs with hn
+  · subst hn
+    simp
+  · rfl
 
 /-- Entries of the centered LayerNorm input. -/
-theorem get2_lnCentered (x : Tensor ℝ [m, n]) (i : Fin m) (j : Fin n) :
-    Tensor.get2 (lnCentered x) i j = Tensor.get2 x i j - 𝔼 k, Tensor.get2 x i k := by
-  rw [lnCentered, get2_sub, get2_rowBroadcast, getScalar_lnMean]
+theorem get2_rowCentered (x : Tensor ℝ [m, n]) (i : Fin m) (j : Fin n) :
+    Tensor.get2 (rowCentered x) i j = Tensor.get2 x i j - 𝔼 k, Tensor.get2 x i k := by
+  rw [rowCentered, get2_sub, get2_rowBroadcast, getScalar_rowMean]
 
-/-- Entry `i` of `lnStd x ε` is `sqrt (TorchLean.var (get2 x i) + ε)`: the second centering
+/-- Entries of the row differential, the tangent and cotangent of a row normalization shared by
+LayerNorm and BatchNorm: over the reals entry `(i, j)` of `rowDifferential d xHat invStd` is
+`invStd i * (d i j - mean of row i of d - xHat i j * mean of row i of d ⊙ xHat)`. -/
+theorem get2_rowDifferential (d xHat : Tensor ℝ [m, n]) (invStd : Tensor ℝ [m]) (i : Fin m)
+    (j : Fin n) :
+    Tensor.get2 (rowDifferential d xHat invStd) i j =
+      getScalar invStd i *
+        (Tensor.get2 d i j - (∑ k : Fin n, Tensor.get2 d i k) / n -
+          Tensor.get2 xHat i j *
+            ((∑ k : Fin n, Tensor.get2 d i k * Tensor.get2 xHat i k) / n)) := by
+  have hb (v : Tensor ℝ [m]) :
+      Tensor.get2 (Tensor.broadcast (s := [m, n].eraseIdx 1) v [m, n] _
+          (Shape.eraseIdx_broadcastDims [m, n] 1)) i j = getScalar v i :=
+    get2_rowBroadcast v i j
+  have hb' (v : Tensor ℝ ([m, n].eraseIdx 1)) :
+      Tensor.get2 (Tensor.broadcast v [m, n] _ (Shape.eraseIdx_broadcastDims [m, n] 1)) i j =
+        getScalar (n := m) v i :=
+    get2_rowBroadcast v i j
+  have hm (x : Tensor ℝ [m, n]) :
+      getScalar (n := m) (Tensor.map (shape := [m, n].eraseIdx 1) (Algebraic.divNat · n)
+          (castShape (target := [m, n].eraseIdx 1) (reduce .sum x [⟨1, Nat.one_lt_two⟩] false)
+            (Shape.reduce_singleton _ _))) i =
+        (∑ k : Fin n, Tensor.get2 x i k) / n :=
+    getScalar_map_divNat_rowSum x i
+  simp only [rowDifferential, get2_mul, get2_sub, hb, hb', hm]
+
+/-- Entry `i` of `rowStd x ε` is `sqrt (TorchLean.var (get2 x i) + ε)`: the second centering
 changes nothing. -/
-theorem getScalar_lnStd (x : Tensor ℝ [m, n]) (ε : ℝ) (i : Fin m) :
-    getScalar (lnStd x ε) i = Real.sqrt (TorchLean.var (Tensor.get2 x i) + ε) := by
+theorem getScalar_rowStd (x : Tensor ℝ [m, n]) (ε : ℝ) (i : Fin m) :
+    getScalar (rowStd x ε) i = Real.sqrt (TorchLean.var (Tensor.get2 x i) + ε) := by
   have h0 : 𝔼 k, (Tensor.get2 x i k - 𝔼 j, Tensor.get2 x i j) = 0 :=
     Fintype.expect_balance (Tensor.get2 x i)
-  rw [lnStd, getScalar_sqrt, getScalar_add_apply, getScalar_full, getScalar_lnMean]
-  simp only [get2_mul, get2_sub, get2_rowBroadcast, getScalar_lnMean, get2_lnCentered, h0,
+  rw [rowStd, getScalar_sqrt, getScalar_add_apply, getScalar_full, getScalar_rowMean]
+  simp only [get2_mul, get2_sub, get2_rowBroadcast, getScalar_rowMean, get2_rowCentered, h0,
     sub_zero]
   rfl
 
@@ -276,118 +339,104 @@ theorem one_div_sqrt_div_scale {N : Nat} (c : Fin N → ℝ) {σ : ℝ} (ε : �
     simp [hck, hε0]
   · rw [one_div_div, div_div_cancel_left₀ hpos.ne', one_div]
 
-/-- `normalizedRows` computed with each row's scale taken from `scale`: the normalized rows,
-and the inverse standard deviations divided by `scale`. -/
-def rowsGiven (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m]) (ε : ℝ) (recenter : Bool) :
-    Tensor ℝ [m, n] × Tensor ℝ [m] :=
-  let scaled := lnCentered x / rowBroadcast scale
-  let deviation := if recenter then scaled - rowBroadcast (lnMean scaled) else scaled
-  let std := Tensor.sqrt (lnMean (deviation * deviation) + ((Tensor.full [m] ε / scale) / scale))
-  (scaled / rowBroadcast std, (Tensor.full [m] 1 / std) / scale)
+/-- Over the reals, `normalizedRowsWithScale` with the centered rows, the row broadcasts and the
+row means spelled as `rowCentered`, `rowBroadcast` and `rowMean`. -/
+theorem normalizedRowsWithScale_eq (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m]) (ε : ℝ)
+    (recenter : Bool) :
+    normalizedRowsWithScale x scale ε recenter =
+      let scaled := rowCentered x / rowBroadcast scale
+      let deviation := if recenter then scaled - rowBroadcast (rowMean scaled) else scaled
+      let std := Tensor.sqrt (rowMean (deviation * deviation) +
+        ((Tensor.full [m] ε / scale) / scale))
+      (scaled / rowBroadcast std, (Tensor.full [m] 1 / std) / scale) := rfl
 
-/-- The scale `Tensor.normalizationScale` of each centered row of `x`. -/
-def rowScale (x : Tensor ℝ [m, n]) (ε : ℝ) : Tensor ℝ [m] :=
-  castShape (Tensor.normalizationScale (lnCentered x) [⟨1, Nat.one_lt_two⟩]
-      (castShape (Tensor.full [m] ε) (Shape.reduce_singleton [m, n] ⟨1, Nat.one_lt_two⟩).symm))
-    (Shape.reduce_singleton [m, n] ⟨1, Nat.one_lt_two⟩)
+/-- Over the reals, `rowScale` is `Tensor.normalizationScale` of `rowCentered`. -/
+theorem rowScale_eq (x : Tensor ℝ [m, n]) (ε : ℝ) :
+    rowScale x ε =
+      castShape (Tensor.normalizationScale (rowCentered x) [⟨1, Nat.one_lt_two⟩]
+          (castShape (Tensor.full [m] ε)
+            (Shape.reduce_singleton [m, n] ⟨1, Nat.one_lt_two⟩).symm))
+        (Shape.reduce_singleton [m, n] ⟨1, Nat.one_lt_two⟩) := rfl
 
-/-- `normalizedRows` is `rowsGiven` at each row's own scale `rowScale`. -/
-theorem normalizedRows_eq_rowsGiven (x : Tensor ℝ [m, n]) (ε : ℝ) (recenter : Bool) :
-    normalizedRows x ε recenter = rowsGiven x (rowScale x ε) ε recenter := rfl
+/-- `normalizedRows` is `normalizedRowsWithScale` at each row's own scale `rowScale`. -/
+theorem normalizedRows_eq_normalizedRowsWithScale (x : Tensor ℝ [m, n]) (ε : ℝ) (recenter : Bool) :
+    normalizedRows x ε recenter = normalizedRowsWithScale x (rowScale x ε) ε recenter := by
+  show (Tensor.orFiniteWhere _ _ _, Tensor.orFiniteWhere _ _ _) = _
+  rw [Tensor.orFiniteWhere_eq_self _ _ _ fun _ => Context.isFinite_real _,
+    Tensor.orFiniteWhere_eq_self _ _ _ fun _ => Context.isFinite_real _]
 
-/-- The recentered rows of `rowsGiven`, with the deviation spelled out. -/
-theorem rowsGiven_fst_true (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m]) (ε : ℝ) :
-    (rowsGiven x scale ε true).1 =
-      let scaled := lnCentered x / rowBroadcast scale
-      let deviation := scaled - rowBroadcast (lnMean scaled)
-      scaled / rowBroadcast (Tensor.sqrt (lnMean (deviation * deviation) +
+/-- The recentered rows of `normalizedRowsWithScale`, with the deviation spelled out. -/
+theorem normalizedRows_fst_true (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m]) (ε : ℝ) :
+    (normalizedRowsWithScale x scale ε true).1 =
+      let scaled := rowCentered x / rowBroadcast scale
+      let deviation := scaled - rowBroadcast (rowMean scaled)
+      scaled / rowBroadcast (Tensor.sqrt (rowMean (deviation * deviation) +
         ((Tensor.full [m] ε / scale) / scale))) := rfl
 
 /-- The rows of the centered input divided by a scale have mean zero. -/
-theorem rowMeanE_lnCentered_div (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m]) (i : Fin m) :
-    𝔼 j, Tensor.get2 (lnCentered x / rowBroadcast scale) i j = 0 := by
+theorem expect_get2_rowCentered_div (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m]) (i : Fin m) :
+    𝔼 j, Tensor.get2 (rowCentered x / rowBroadcast scale) i j = 0 := by
   have h0 : 𝔼 j, (Tensor.get2 x i j - 𝔼 k, Tensor.get2 x i k) = 0 :=
     Fintype.expect_balance (Tensor.get2 x i)
-  simp only [get2_div, get2_rowBroadcast, get2_lnCentered]
+  simp only [get2_div, get2_rowBroadcast, get2_rowCentered]
   rw [← Finset.expect_div, h0, zero_div]
 
 /-- Recentering the scaled rows a second time changes no entry. -/
-theorem get2_rowsGiven_deviation (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m])
+theorem get2_normalizedRows_deviation (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m])
     (recenter : Bool) (i : Fin m) (j : Fin n) :
-    Tensor.get2 (if recenter then lnCentered x / rowBroadcast scale -
-          rowBroadcast (lnMean (lnCentered x / rowBroadcast scale))
-        else lnCentered x / rowBroadcast scale) i j =
+    Tensor.get2 (if recenter then rowCentered x / rowBroadcast scale -
+          rowBroadcast (rowMean (rowCentered x / rowBroadcast scale))
+        else rowCentered x / rowBroadcast scale) i j =
       (Tensor.get2 x i j - 𝔼 k, Tensor.get2 x i k) / getScalar scale i := by
   cases recenter
-  · rw [ite_eq_right Bool.false_ne_true, get2_div, get2_rowBroadcast, get2_lnCentered]
-  · rw [ite_eq_left rfl, get2_sub, get2_rowBroadcast, getScalar_lnMean, rowMeanE_lnCentered_div,
-      sub_zero, get2_div, get2_rowBroadcast, get2_lnCentered]
+  · rw [ite_eq_right Bool.false_ne_true, get2_div, get2_rowBroadcast, get2_rowCentered]
+  · rw [ite_eq_left rfl, get2_sub, get2_rowBroadcast, getScalar_rowMean,
+      expect_get2_rowCentered_div,
+      sub_zero, get2_div, get2_rowBroadcast, get2_rowCentered]
 
-/-- If row `i` of `x` reads `f`, entry `i` of `lnMean (x * x)` is the mean of `f j * f j`. -/
-theorem getScalar_lnMean_mul_self (x : Tensor ℝ [m, n]) {i : Fin m} {f : Fin n → ℝ}
+/-- If row `i` of `x` reads `f`, entry `i` of `rowMean (x * x)` is the mean of `f j * f j`. -/
+theorem getScalar_rowMean_mul_self (x : Tensor ℝ [m, n]) {i : Fin m} {f : Fin n → ℝ}
     (hf : ∀ j, Tensor.get2 x i j = f j) :
-    getScalar (lnMean (x * x)) i = (∑ j, f j * f j) / n := by
-  rw [lnMean, getScalar_rowMean]
+    getScalar (rowMean (x * x)) i = (∑ j, f j * f j) / n := by
+  rw [rowMean, getScalar_map_divNat_rowSum]
   simp only [get2_mul, hf]
 
-/-- Entries of the rows of `rowsGiven` when the scale bounds the centered row and `sqrt |ε|`: the
-scale cancels. -/
-theorem get2_rowsGiven_fst (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m]) (ε : ℝ)
+/-- Entries of the rows of `normalizedRowsWithScale` when the scale bounds the centered row and
+`sqrt |ε|`: the scale cancels. -/
+theorem get2_normalizedRows_fst (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m]) (ε : ℝ)
     (recenter : Bool) (i : Fin m)
     (hc : ∀ j, |Tensor.get2 x i j - 𝔼 k, Tensor.get2 x i k| ≤ getScalar scale i)
     (hε : Real.sqrt |ε| ≤ getScalar scale i) (j : Fin n) :
-    Tensor.get2 (rowsGiven x scale ε recenter).1 i j =
+    Tensor.get2 (normalizedRowsWithScale x scale ε recenter).1 i j =
       (Tensor.get2 x i j - 𝔼 k, Tensor.get2 x i k) /
         Real.sqrt (TorchLean.var (Tensor.get2 x i) + ε) := by
-  simp only [rowsGiven]
-  rw [get2_div, get2_div, get2_rowBroadcast, get2_rowBroadcast, get2_lnCentered,
+  simp only [normalizedRowsWithScale_eq]
+  rw [get2_div, get2_div, get2_rowBroadcast, get2_rowBroadcast, get2_rowCentered,
     getScalar_sqrt, getScalar_add_apply, getScalar_div, getScalar_div, getScalar_full,
-    getScalar_lnMean_mul_self _ (get2_rowsGiven_deviation x scale recenter i), TorchLean.var,
+    getScalar_rowMean_mul_self _
+        (get2_normalizedRows_deviation x scale recenter i), TorchLean.var,
     Fintype.expect_eq_sum_div_card fun k =>
       (Tensor.get2 x i k - 𝔼 l, Tensor.get2 x i l) * (Tensor.get2 x i k - 𝔼 l, Tensor.get2 x i l),
     Fintype.card_fin]
   exact div_scale_div_sqrt (fun k => Tensor.get2 x i k - 𝔼 l, Tensor.get2 x i l) ε hc hε j
 
-/-- Inverse standard deviations of `rowsGiven` when the scale bounds the centered row and
-`sqrt |ε|`: the scale cancels. -/
-theorem getScalar_rowsGiven_snd (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m])
+/-- Inverse standard deviations of `normalizedRowsWithScale` when the scale bounds the centered row
+and `sqrt |ε|`: the scale cancels. -/
+theorem getScalar_normalizedRows_snd (x : Tensor ℝ [m, n]) (scale : Tensor ℝ [m])
     (ε : ℝ) (recenter : Bool) (i : Fin m)
     (hc : ∀ j, |Tensor.get2 x i j - 𝔼 k, Tensor.get2 x i k| ≤ getScalar scale i)
     (hε : Real.sqrt |ε| ≤ getScalar scale i) :
-    getScalar (rowsGiven x scale ε recenter).2 i =
+    getScalar (normalizedRowsWithScale x scale ε recenter).2 i =
       1 / Real.sqrt (TorchLean.var (Tensor.get2 x i) + ε) := by
-  simp only [rowsGiven]
+  simp only [normalizedRowsWithScale_eq]
   rw [getScalar_div, getScalar_div, getScalar_full, getScalar_sqrt,
     getScalar_add_apply, getScalar_div, getScalar_div, getScalar_full,
-    getScalar_lnMean_mul_self _ (get2_rowsGiven_deviation x scale recenter i), TorchLean.var,
+    getScalar_rowMean_mul_self _
+        (get2_normalizedRows_deviation x scale recenter i), TorchLean.var,
     Fintype.expect_eq_sum_div_card fun k =>
       (Tensor.get2 x i k - 𝔼 l, Tensor.get2 x i l) * (Tensor.get2 x i k - 𝔼 l, Tensor.get2 x i l),
     Fintype.card_fin]
   exact one_div_sqrt_div_scale (fun k => Tensor.get2 x i k - 𝔼 l, Tensor.get2 x i l) ε hc hε
-
-/-- The reduction over the last axis of `[m, n]` at an output coordinate of row `i` reads the entry
-`(i, j)` at flat index `j`. -/
-theorem reduceSource_row (o : (Shape.reduce [m, n] [⟨1, Nat.one_lt_two⟩] false).Coord)
-    {i : Fin m} (ho : Shape.Coord.index o 0 = i.val) (j : Fin n)
-    (hj : j.val < Shape.size (Shape.selectAxes [m, n] [⟨1, Nat.one_lt_two⟩])) :
-    Shape.reduceSource [m, n] [⟨1, Nat.one_lt_two⟩] false o
-        (Shape.Coord.unlinearize ⟨j.val, hj⟩) = ((i, j, ()) : Shape.Coord [m, n]) := by
-  apply Shape.Coord.ext_index
-  intro k hk
-  rw [Shape.index_reduceSource, dite_eq_left hk]
-  match k, hk with
-  | 0, hk =>
-    have hne : (⟨0, hk⟩ : Fin (Shape.rank [m, n])) ≠ ⟨1, Nat.one_lt_two⟩ :=
-      Fin.ne_of_val_ne Nat.zero_ne_one
-    have hlt : (⟨0, hk⟩ : Fin (Shape.rank [m, n])) < ⟨1, Nat.one_lt_two⟩ := Nat.zero_lt_one
-    rw [ite_eq_right (mt List.mem_singleton.mp hne), Shape.keptIndex, Bool.cond_false,
-      Shape.idxOf_otherAxes_singleton _ hne, ite_eq_left hlt, ho]
-    rfl
-  | 1, hk =>
-    rw [ite_eq_left (List.mem_singleton_self _), Shape.sortedAxes_singleton, List.idxOf_cons_self,
-      index_unlinearize_congr (Shape.selectAxes_singleton [m, n] _)]
-    exact val_unlinearize_vector _
-  | k + 2, hk => exact absurd hk (by show ¬ (k + 2 < 2); omega)
 
 /-- The scale of each centered row of `x` bounds the row's magnitudes and `sqrt |ε|`. -/
 theorem le_getScalar_rowScale (hn : 0 < n) (x : Tensor ℝ [m, n]) (ε : ℝ) (i : Fin m) :
@@ -399,19 +448,19 @@ theorem le_getScalar_rowScale (hn : 0 < n) (x : Tensor ℝ [m, n]) (ε : ℝ) (i
     rw [List.mem_singleton.mp hd]
     exact hn
   have habs : ∀ {s : Shape} (t : Tensor ℝ s) (c : s.Coord), Tensor.abs t c = |t c| :=
-    fun t c => (Tensor.map_apply MathFunctions.abs t c).trans (LawfulContext.abs_eq (t c))
-  have hstop : ∀ v : ℝ, Context.stopGradient v = v := fun _ => rfl
+    fun t c => (Tensor.map_apply Algebraic.abs t c).trans (LawfulContext.abs_eq (t c))
+  have hstop : ∀ v : ℝ, Context.detach v = v := fun _ => rfl
   have hsize : n = Shape.size (Shape.selectAxes [m, n] [⟨1, Nat.one_lt_two⟩]) := by
     rw [Shape.selectAxes_singleton, Shape.size_eq_prod, List.prod_singleton]
     rfl
   obtain ⟨o, ho, hval⟩ : ∃ o : (Shape.reduce [m, n] [⟨1, Nat.one_lt_two⟩] false).Coord,
       Shape.Coord.index o 0 = i.val ∧
-        getScalar (rowScale x ε) i = Tensor.normalizationScale (lnCentered x)
+        getScalar (rowScale x ε) i = Tensor.normalizationScale (rowCentered x)
           [⟨1, Nat.one_lt_two⟩] (castShape (Tensor.full [m] ε)
             (Shape.reduce_singleton [m, n] ⟨1, Nat.one_lt_two⟩).symm) o :=
     ⟨_, (Shape.Coord.index_cast (Shape.reduce_singleton [m, n] ⟨1, Nat.one_lt_two⟩).symm
         ((i, ()) : Shape.Coord [m]) 0).trans rfl, by
-      rw [Tensor.getScalar_eq_apply]
+      rw [Tensor.getScalar_eq_apply, rowScale_eq]
       exact castShape_apply _ _ _⟩
   have hreg : Tensor.sqrt (Tensor.abs (castShape (Tensor.full [m] ε)
       (Shape.reduce_singleton [m, n] ⟨1, Nat.one_lt_two⟩).symm)) .clampNegative o =
@@ -422,26 +471,27 @@ theorem le_getScalar_rowScale (hn : 0 < n) (x : Tensor ℝ [m, n]) (ε : ℝ) (i
     exact congrArg Real.sqrt (max_eq_left (abs_nonneg ε))
   rw [hval]
   simp only [Tensor.normalizationScale]
-  rw [detach_apply, hstop, maximum_apply, dite_eq_left hpos, reduce_max_apply]
+  rw [detach_apply, hstop, maximum_apply, dite_eq_left hpos, reduce_max_apply_of_maximum_self
+    fun _ => by rw [Context.maximum_real, max_self]]
   simp only [Context.maximum_real]
   refine ⟨fun j => le_max_of_le_left ?_, le_max_of_le_right hreg.ge⟩
   have hj : j.val < Shape.size (Shape.selectAxes [m, n] [⟨1, Nat.one_lt_two⟩]) :=
     hsize ▸ j.isLt
   calc |Tensor.get2 x i j - 𝔼 k, Tensor.get2 x i k|
-      = Tensor.abs (lnCentered x) (Shape.reduceSource [m, n] [⟨1, Nat.one_lt_two⟩] false o
+      = Tensor.abs (rowCentered x) (Shape.reduceSource [m, n] [⟨1, Nat.one_lt_two⟩] false o
           (Shape.Coord.unlinearize ⟨j.val, hj⟩)) := by
-        rw [reduceSource_row o ho j hj, habs, ← Tensor.get2_eq_apply (lnCentered x) i j,
-          get2_lnCentered]
-    _ ≤ _ := List.le_foldl_max_of_mem _
-        (fun k => Tensor.abs (lnCentered x) (Shape.reduceSource [m, n] [⟨1, Nat.one_lt_two⟩]
+        rw [reduceSource_row o ho j hj, habs, ← Tensor.get2_eq_apply (rowCentered x) i j,
+          get2_rowCentered]
+    _ ≤ _ := TorchLean.List.le_foldl_max_of_mem _
+        (fun k => Tensor.abs (rowCentered x) (Shape.reduceSource [m, n] [⟨1, Nat.one_lt_two⟩]
           false o (Shape.Coord.unlinearize k))) (List.mem_finRange _)
 
-/-- Layer normalization over the last axis of a matrix is `rowsGiven` at the scale `rowScale`,
-scaled and shifted by the column parameters. -/
-theorem layerNorm_eq_rowsGiven (hn : 0 < n) (ε : ℝ) (x : Tensor ℝ [m, n])
+/-- Layer normalization over the last axis of a matrix is `normalizedRowsWithScale` at the scale
+`rowScale`, scaled and shifted by the column parameters. -/
+theorem layerNorm_eq_normalizedRows (hn : 0 < n) (ε : ℝ) (x : Tensor ℝ [m, n])
     (gamma beta : Tensor ℝ [n]) :
     Tensor.layerNorm x [⟨1, Nat.one_lt_two⟩] gamma beta ε =
-      ((rowsGiven x (rowScale x ε) ε true).1 *
+      ((normalizedRowsWithScale x (rowScale x ε) ε true).1 *
           Tensor.broadcast gamma _ (canBroadcastTo_col (m := m) (n := n)).dims
             (canBroadcastTo_col (m := m) (n := n)).broadcastDims) +
         Tensor.broadcast beta _ (canBroadcastTo_col (m := m) (n := n)).dims
@@ -453,9 +503,9 @@ theorem layerNorm_eq_rowsGiven (hn : 0 < n) (ε : ℝ) (x : Tensor ℝ [m, n])
     rw [Shape.selectAxes_singleton, Shape.size_eq_prod, List.prod_singleton]
     show (if n = 0 then 1 else n) = n
     rw [ite_eq_right (by omega)]
-  have hmean : Tensor.map (Context.divNat · n) (rowSum x) =
+  have hmean : Tensor.map (Algebraic.divNat · n) (rowSum x) =
       Tensor.map
-        (Context.divNat · (if Shape.size (Shape.selectAxes [m, n]
+        (Algebraic.divNat · (if Shape.size (Shape.selectAxes [m, n]
           [⟨1, Nat.one_lt_two⟩]) = 0 then 1 else Shape.size (Shape.selectAxes [m, n]
             [⟨1, Nat.one_lt_two⟩])))
         (Tensor.reduce .sum x [⟨1, Nat.one_lt_two⟩] false) := by
@@ -465,18 +515,19 @@ theorem layerNorm_eq_rowsGiven (hn : 0 < n) (ε : ℝ) (x : Tensor ℝ [m, n])
       rowBroadcast (n := n) t =
         t.broadcast [m, n] (Shape.keptAxis [m, n] [⟨1, Nat.one_lt_two⟩])
           (Shape.broadcastDims_eraseAxes [m, n] [⟨1, Nat.one_lt_two⟩]) := by
-    apply Tensor.Rep.ext
+    apply Tensor.ext
     rintro ⟨i, j, u⟩
     rw [rowBroadcast]
     erw [broadcast_eraseIdx_apply (s := [m, n]) 1]
   have hvar (c : Tensor ℝ [m, n]) :
-      lnMean ((c - rowBroadcast (lnMean c)) * (c - rowBroadcast (lnMean c))) =
-        castShape (twoPassVar c [⟨1, Nat.one_lt_two⟩] false) (Shape.reduce_singleton _ _) := by
+      rowMean ((c - rowBroadcast (rowMean c)) * (c - rowBroadcast (rowMean c))) =
+        castShape (var c [⟨1, Nat.one_lt_two⟩] false (correction := 0) (rescale := false))
+          (Shape.reduce_singleton _ _) := by
     apply Tensor.ext_vector
     intro i
     refine Eq.trans ?_ (getScalar_rowVar hn c i).symm
-    rw [lnMean, getScalar_rowMean]
-    simp only [get2_mul, get2_sub, get2_rowBroadcast, lnMean, getScalar_rowMean]
+    rw [rowMean, getScalar_map_divNat_rowSum]
+    simp only [get2_mul, get2_sub, get2_rowBroadcast, rowMean, getScalar_map_divNat_rowSum]
   have hscale (h5 : Shape.CanBroadcastTo [n] [m, n]) (g : Tensor ℝ [n]) :
       Tensor.broadcast g _ h5.dims h5.broadcastDims =
         g.broadcast [m, n] (Shape.listedAxis [m, n] [⟨1, Nat.one_lt_two⟩])
@@ -493,13 +544,16 @@ theorem layerNorm_eq_rowsGiven (hn : 0 < n) (ε : ℝ) (x : Tensor ℝ [m, n])
     fin_cases d
     rfl
   symm
-  rw [rowsGiven_fst_true]
-  simp only [rowScale, lnCentered]
+  rw [normalizedRows_fst_true]
+  simp only [rowScale_eq, rowCentered]
   rw [hvar]
-  simp only [lnMean]
+  simp only [rowMean]
   rw [hmean]
   erw [hspread, hspread, hspread]
   rw [hscale, hscale]
+  conv_rhs =>
+    simp only [Tensor.layerNorm, Normalization.normalizedFibers]
+    rw [Tensor.orFiniteWhere_eq_self _ _ _ fun _ => Context.isFinite_real _]
   rfl
 
 /-- Entries of layer normalization over the last axis of a matrix: each row is centered, divided
@@ -512,24 +566,27 @@ theorem get2_layerNorm (hn : 0 < n) (ε : ℝ) (x : Tensor ℝ [m, n])
           Real.sqrt (TorchLean.var (Tensor.get2 x i) + ε) * getScalar gamma j +
         getScalar beta j := by
   obtain ⟨hc, hε⟩ := le_getScalar_rowScale hn x ε i
-  rw [layerNorm_eq_rowsGiven hn, get2_add, get2_mul, get2_rowsGiven_fst x _ ε true i hc hε,
+  rw [layerNorm_eq_normalizedRows hn, get2_add, get2_mul,
+      get2_normalizedRows_fst x _ ε true i hc hε,
     get2_broadcast_col, get2_broadcast_col]
 
-/-- Over the reals the rows normalized by the spec are the centered rows divided by `lnStd`. -/
+/-- Over the reals the rows normalized by the spec are the centered rows divided by `rowStd`. -/
 theorem normalizedRows_fst (hn : 0 < n) (x : Tensor ℝ [m, n]) (ε : ℝ) (recenter : Bool) :
-    (normalizedRows x ε recenter).1 = lnCentered x / rowBroadcast (lnStd x ε) :=
+    (normalizedRows x ε recenter).1 = rowCentered x / rowBroadcast (rowStd x ε) :=
   Tensor.ext_get2 fun i j => by
     obtain ⟨hc, hε⟩ := le_getScalar_rowScale hn x ε i
-    rw [normalizedRows_eq_rowsGiven, get2_rowsGiven_fst x _ ε recenter i hc hε, get2_div,
-      get2_rowBroadcast, get2_lnCentered, getScalar_lnStd]
+    rw [normalizedRows_eq_normalizedRowsWithScale,
+        get2_normalizedRows_fst x _ ε recenter i hc hε, get2_div,
+      get2_rowBroadcast, get2_rowCentered, getScalar_rowStd]
 
-/-- Over the reals the inverse standard deviations of the spec rows are `1 / lnStd`. -/
+/-- Over the reals the inverse standard deviations of the spec rows are `1 / rowStd`. -/
 theorem normalizedRows_snd (hn : 0 < n) (x : Tensor ℝ [m, n]) (ε : ℝ) (recenter : Bool) :
-    (normalizedRows x ε recenter).2 = Tensor.full [m] 1 / lnStd x ε :=
+    (normalizedRows x ε recenter).2 = Tensor.full [m] 1 / rowStd x ε :=
   Tensor.ext_vector fun i => by
     obtain ⟨hc, hε⟩ := le_getScalar_rowScale hn x ε i
-    rw [normalizedRows_eq_rowsGiven, getScalar_rowsGiven_snd x _ ε recenter i hc hε,
-      getScalar_div, getScalar_full, getScalar_lnStd]
+    rw [normalizedRows_eq_normalizedRowsWithScale,
+        getScalar_normalizedRows_snd x _ ε recenter i hc hε,
+      getScalar_div, getScalar_full, getScalar_rowStd]
 
 end
 

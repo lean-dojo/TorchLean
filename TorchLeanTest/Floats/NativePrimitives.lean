@@ -22,8 +22,8 @@ assumption.
 
 Lean's native `Float32` calls host binary32 arithmetic for `add`, `mul`, `div` and `sqrt`, which
 the harness compares directly. Core's `Float32.fma`, C's `fmaf`, is not compared here (the module
-`TorchLeanTest.Tensor.Fma` checks it at six triples), so `fma` is checked on the CUDA side:
-`--emit-cases` prints the reference bits of all five operations, and
+`TorchLeanTest.Tensor.FMA` checks it at six triples), so `fma` is checked on the CUDA
+side: `--emit-cases` prints the reference bits of all five operations, and
 `scripts/checks/cuda.sh parity` compares host `std::fma`, ATen tensor operations and TorchLean's
 production C interface with them.
 
@@ -46,7 +46,8 @@ open FloatLib.Floats (ExecFloat)
 open FloatLib.Floats.ExecFloat (Binary)
 open FloatLib.Floats.ExecFloat.Binary (ofBits32)
 
-namespace TorchLean.Test.NativePrimitives
+namespace TorchLeanTest.Floats.NativePrimitives
+open TorchLean
 
 /-- Zero-padded lowercase hex, so that bit patterns line up in a column when printed. -/
 def hex (u : UInt32) : String :=
@@ -74,7 +75,7 @@ Cases at rounding boundaries, signed zeros, subnormal results, overflow and inva
 Each runs through all four primitives, and its label says what it exercises. For example
 `0x3F800000 + 0x33800000` is `1 + 2^-24`, halfway between `1` and the next float, and ties to even
 give `1`. The subnormal cases tell gradual underflow from flush-to-zero. The fused triples are in
-`curatedFmaCases`.
+`curatedFMACases`.
 -/
 def curatedCases : Array Case := #[
   { what := "tie to even rounds down", x := 0x3F800000, y := 0x33800000 },
@@ -98,7 +99,7 @@ def curatedCases : Array Case := #[
 Triples for the fused case. A true `fma` rounds once, so the interesting rows are those where the
 exact product needs more than 24 bits and the addend then cancels part of it.
 -/
-def curatedFmaCases : Array Case := #[
+def curatedFMACases : Array Case := #[
   { what := "ordinary fused product", x := 0x3F800000, y := 0x40000000, z := 0x3F800000 },
   { what := "exact product cancels", x := 0x3F800001, y := 0x3F800001, z := 0xBF800002 },
   { what := "product rounds away the addend", x := 0x4B800001, y := 0x4B800001, z := 0x3F800000 },
@@ -128,7 +129,7 @@ def modelSqrt (x : UInt32) : UInt32 :=
   Binary.toBits32 (Binary.sqrt (mode := .nearest) (ofBits32 x))
 
 @[inherit_doc modelAdd]
-def modelFma (x y z : UInt32) : UInt32 :=
+def modelFMA (x y z : UInt32) : UInt32 :=
   Binary.toBits32
     (Binary.fma (mode := .nearest) (ofBits32 x) (ofBits32 y) (ofBits32 z))
 
@@ -222,7 +223,7 @@ def Report.check (r : Report) (c : Case) : Report :=
         { op := "sqrt", operands := one, native := nativeSqrt c.x, model := modelSqrt c.x } }
 
 /-- Whether every comparison in the report agreed. -/
-def Report.clean (r : Report) : Bool :=
+def Report.isClean (r : Report) : Bool :=
   r.add.failed == 0 && r.mul.failed == 0 && r.div.failed == 0 && r.sqrt.failed == 0
 
 /-- The four tally lines, in contract order. -/
@@ -241,7 +242,7 @@ def runCases (cases : Array Case) : Report :=
 configured binary32 bit for bit on every curated case. -/
 public def run : IO Unit := private_decl% (do
   let curated := runCases curatedCases
-  unless curated.clean do
+  unless curated.isClean do
     throw <| IO.userError
       s!"native binary32 parity: curated cases disagree with configured binary32\n{curated.render}")
 
@@ -277,7 +278,7 @@ def emitCase (c : Case) : Array String := #[
   s!"mul {hex c.x} {hex c.y} {hex (modelMul c.x c.y)}",
   s!"div {hex c.x} {hex c.y} {hex (modelDiv c.x c.y)}",
   s!"sqrt {hex c.x} {hex (modelSqrt c.x)}",
-  s!"fma {hex c.x} {hex c.y} {hex c.z} {hex (modelFma c.x c.y c.z)}"]
+  s!"fma {hex c.x} {hex c.y} {hex c.z} {hex (modelFMA c.x c.y c.z)}"]
 
 /--
 Emit the curated cases, the curated fused triples, and up to `draws` random cases, each line
@@ -288,8 +289,8 @@ def emitLines (draws : Nat) (seed : UInt32) : Array String := Id.run do
   let mut out : Array String := #[]
   for c in curatedCases do
     out := out ++ emitCase { c with z := c.y }
-  for c in curatedFmaCases do
-    out := out.push s!"fma {hex c.x} {hex c.y} {hex c.z} {hex (modelFma c.x c.y c.z)}"
+  for c in curatedFMACases do
+    out := out.push s!"fma {hex c.x} {hex c.y} {hex c.z} {hex (modelFMA c.x c.y c.z)}"
   let mut s : UInt32 := if seed == 0 then 1 else seed
   for _ in [0:draws] do
     s := xorshift s
@@ -307,7 +308,7 @@ agree. `--emit-cases` prints the reference stream instead, and `--sweep N` adds 
 cases to that stream. -/
 public def main (args : List String) : IO Unit := private_decl% (do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
   let (emit, args) ← CLI.orThrow "native_float32_parity" (CLI.takeBoolFlag args "emit-cases")
@@ -322,4 +323,4 @@ public def main (args : List String) : IO Unit := private_decl% (do
   run
   IO.println s!"native binary32 parity: {curatedCases.size} curated cases agree")
 
-end TorchLean.Test.NativePrimitives
+end TorchLeanTest.Floats.NativePrimitives

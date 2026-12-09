@@ -6,7 +6,6 @@ import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
-import TorchLean.NN.Data.Synthetic
 import TorchLean.NN.Data.CausalLM
 import TorchLean.NN.Models.KAN
 import TorchLean.NN.Models.CNN
@@ -44,7 +43,7 @@ open nn
 open TorchLean (Ops)
 open Ops (Ref)
 open scoped TorchLean.nn.Sequential
-open Examples.Sequential
+open TorchLeanExamples.DeepDives.Sequential.MLP
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 /-! Guide page: sequential models, their parameter layout and their pure interpretation. -/
@@ -52,97 +51,103 @@ open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 #doc (Manual) "Sequential Models" =>
 %%%
 tag := "sequential"
-file := "Sequential-Models___-One-Architecture___-Several-Meanings"
+file := "Sequential-Models"
 %%%
 
-The two-layer MLP from {ref "spec-layer"}[the mathematical specification] has the pure formula:
+`nn.Sequential σ τ` is the type of layer-sequence models from input shape `σ` to output shape `τ`.
+It has two constructors: `Sequential.id s`, the empty sequence, and `Sequential.cons`, a layer
+followed by a model. A layer (`nn.Layer σ τ`) carries the ordered shapes of its parameters and
+buffers (`stateShapes`), an initialization plan, a role for each state tensor (trainable, frozen
+or buffer), and one forward program written against the operation interface `Ops`. Since the
+architecture is typed data, a model's input, output and parameter shapes can be read without
+running it, and connecting layers of incompatible shapes is a type error.
 
-$$`x\mapsto W_2\operatorname{ReLU}(W_1x+b_1)+b_2.`
-
-At widths $`2\to3\to1`, its two weight matrices and two biases contain thirteen trainable scalars.
-A plain function computes the formula but does not expose that inventory or the layer boundary at
-which ReLU could be replaced. `nn.Sequential` stores the architecture as typed layer data, so its
-input, output, and parameter shapes can be inspected without reading tensor elements or running the
-model. The same value has a pure meaning for theorems and a program that runtimes execute.
+The examples on this page use the library's two-layer MLP at widths $`2\to3\to1`.
 
 Lean elaborates every Lean block and checks each printed value during the guide build. Command
 transcripts are recorded runs, separate from elaboration.
 
-# Architecture Representation
+# Layers, Programs And Interpreters
 
-Initialization, forward evaluation, gradient extraction, and parameter loading all need the same
-layer connections. A sequential model is either the identity `Sequential.id σ` or a layer followed
-by a model (`Sequential.cons`). Each layer carries the ordered shapes of its parameters and buffers
-(`stateShapes`), their initial values, and one forward program written against the operation
-interface `Ops`. In the tagless-final style {Informal.citep kiselyov2012}[], each interpreter of
-that interface chooses what an operation does:
+A model has one forward program, and each interpreter of the `Ops` interface chooses what its
+operations do, in the tagless-final style {Informal.citep kiselyov2012}[]:
 
 ```
 -- One model has a pure meaning and one program that several
 -- interpreters run.
-                            ┌── Sequential.eval ──────> pure tensor function (Ops Id)
-Sequential σ τ (layers) ────┤
-                            └── Sequential.forward ───> TorchLean.Program
-                                                          │
-                                                          ├── eager execution (CPU or CUDA tape)
-                                                          ├── typed graph (lowerToTypedGraph)
-                                                          └── verification lowering
-                                                              ──> TorchLean.IR.Graph
+                          ┌── Sequential.functionalCall ─> checked pure call
+Sequential σ τ (layers) ──┤
+                          └── Sequential.forward ────────> TorchLean.Program
+                                                             │
+                                                             ├── eager execution (CPU or CUDA tape)
+                                                             ├── typed graph (lowerToTypedGraph)
+                                                             └── verification lowering
+                                                                 ──> TorchLean.IR.Graph
 ```
 
 The upper branch reads the model as a function on tensors with explicit parameters. It runs the
-same layer programs as the lower branch, under the pure interpreter `Ops Id`, so a layer has one
-definition of what it computes. The pure interpreter is a denotation, not a checked runtime: it
-skips the runtime's attribute and value-domain checks, updates no buffers, and returns zeros where
-an operator has no rule. A random operator draws with the first key under its seed
-(`Random.keyOf seed 0`) on every call, and a keyless operator runs unchanged. That convention
-fixes one draw and claims no correspondence with the runtimes' random streams. Agreement between
-the pure meaning and an executable interpreter is a separate claim for each interpreter and each
-operator it supports.
+same layer programs as the lower branch, so a layer has one definition of what it computes. The
+model's meaning is its forward under the pure interpreter `Ops Id`, a denotation, not a checked
+runtime: it skips the runtime's attribute and value-domain checks, updates no buffers, and returns
+zeros where an operator has no rule. The checked pure call runs the forward under the checked pure
+interpreter `Ops (Except String)`, which checks each operator's attributes, takes its rule at the
+scalar and checks the arguments against the rule's domain. It therefore fails where the denotation
+gives zeros, and returns the denotation's outputs at each operation that passes. A random operator
+draws with the first key under its seed (`Random.keyOf seed 0`) on every call, and a keyless
+operator runs unchanged. That convention fixes one draw and claims no correspondence with the
+runtimes' random streams. Agreement between the pure meaning and an executable interpreter is a
+separate claim for each interpreter and each operator it supports.
 
 On the lower branch, the verification lowering validates the IR it produces, and the lowered IR
 provably runs as the typed graph it records, but no theorem relates that graph to the source model.
 
-# MLP Definition
+# A Two-Layer MLP
 
-The running instance uses two input features, three hidden features, and one output. In
-{src "TorchLeanExamples/DeepDives/Sequential/MLP.lean"}[
-`TorchLeanExamples/DeepDives/Sequential/MLP.lean`], the library MLP composes two linear layers and
-a ReLU:
+The library's `MLP.sequential`, in
+{src "TorchLean/NN/Models/MLP/Sequential.lean"}[`TorchLean/NN/Models/MLP/Sequential.lean`], is two
+linear layers around an activation, ReLU by default. At ReLU its pure meaning is
+
+$$`x\mapsto W_2\operatorname{ReLU}(W_1x+b_1)+b_2.`
+
+The definition composes three single-layer models:
 
 ```
--- The definition composes three single-layer models.
-def model (inDim hidDim outDim : Nat) : nn.Sequential [inDim] [outDim] :=
-  (nn.Sequential.fromLayer (Layer.linear inDim hidDim 0)).comp
-    ((nn.Sequential.fromLayer (Layer.op .relu)).comp
-      (nn.Sequential.fromLayer (Layer.linear hidDim outDim 1)))
+-- The chain composes three single-layer models.
+def MLP.sequential (inDim hidDim outDim : Nat) (activation : Activation.Kind := .relu) :
+    nn.Sequential [inDim] [outDim] :=
+  (nn.Sequential.fromLayer (nn.Layer.linear inDim hidDim (weightSeed := 0))).comp
+    ((nn.Sequential.fromLayer (nn.Layer.activation activation)).comp
+      (nn.Sequential.fromLayer (nn.Layer.linear hidDim outDim (weightSeed := 1))))
 ```
 
-Its type states the input and output shapes for every choice of widths:
+Its type states the input and output shapes for every choice of widths and activation:
 
 ```lean (name := sqMlpType)
--- The hidden width does not appear in the type: it is
--- internal to the model.
-#check @MLP.model
+-- The hidden width and the activation do not appear in the
+-- type: they are internal to the model.
+#check @MLP.sequential
 ```
 
 ```leanOutput sqMlpType (whitespace := lax)
-MLP.model : (inDim : ℕ) → ℕ → (outDim : ℕ) → Sequential [inDim] [outDim]
+@MLP.sequential : (inDim : ℕ) →
+  ℕ → (outDim : ℕ) → optParam Activation.Kind Activation.Kind.relu → Sequential [inDim] [outDim]
 ```
 
 Parameter shapes are a function of the model (`stateShapes`), and they reduce to a literal list
-once the widths are known:
+once the widths are known. At widths $`2\to3\to1`:
 
 ```lean (name := sqShapes)
 -- The ordered parameter shapes of the 2 → 3 → 1 model.
-#eval nn.Sequential.stateShapes (MLP.model 2 3 1)
+#eval nn.Sequential.stateShapes
+  (MLP.sequential 2 3 1)
 ```
 
 ```leanOutput sqShapes (whitespace := lax)
 [[3, 2], [3], [1, 3], [1]]
 ```
 
-Read the list as the model's parameter ABI:
+This ordered list is the model's parameter ABI, the order in which every caller passes the
+parameters:
 
 - the model consumes one tensor of shape `[2]` and produces one of shape `[1]`
 - its parameter pack holds four tensors
@@ -171,7 +176,7 @@ Read the list as the model's parameter ABI:
   * 1
 :::
 
-Together, the four slots hold $`6+3+3+1=13` trainable scalars. A tool can compute this count from
+The four slots hold $`6+3+3+1=13` trainable scalars. A tool can compute this count from
 `stateShapes` without initializing tensors or interpreting parameter names.
 
 # Composition And The Parameter ABI
@@ -193,10 +198,10 @@ shape, and their parameter lists concatenate in construction order:
 
 In the MLP, the first linear layer contributes `[[3, 2], [3]]`, ReLU contributes no parameters, and
 the second linear layer contributes `[[1, 3], [1]]`. A layer can still misread two same-shaped
-slots, as `sqSwapRun` demonstrates.
+slots, as `sqSwapRun` below demonstrates.
 
-Change the hidden width of the first linear layer to five while leaving the second layer's input
-width at three:
+Changing the hidden width of the first linear layer to five, while the second layer's input width
+stays three, gives a model that does not elaborate:
 
 ```lean +error -keep (name := sqBroken)
 -- The hidden width disagrees at the connection, so
@@ -211,21 +216,21 @@ def sqBroken : nn.Sequential [2] [1] :=
 Application type mismatch: The argument
   Layer.linear 3 1
 has type
-  Layer [3] [1]
+  Layer ([] ++ [3]) ([] ++ [1])
 but is expected to have type
-  Layer [5] [1]
+  Layer ([] ++ [5]) [1]
 in the application
   Sequential.fromLayer (Layer.linear 3 1)
 ```
 
-The report names the two shapes that disagree. Each linear layer is valid on its own, but the first
+The report names the two shapes that disagree, each written as a linear layer's default leading
+shape `[]` followed by its feature axis. Each linear layer is valid on its own, but the first
 produces five hidden values while the last expects three. Lean rejects their composition while
 checking the model definition, and it rejects the same model written with `>>>` too.
 
-## Shape Mismatch In PyTorch
+## Comparison With PyTorch
 
-For comparison, here's the same architecture and the same typo in PyTorch
-{Informal.citep pytorch2019}[]:
+The same architecture and the same width error in PyTorch {Informal.citep pytorch2019}[]:
 
 ```
 # Compare construction-time module sizes with the shape
@@ -252,78 +257,104 @@ In the recorded run, PyTorch prints four lines and then raises. The traceback en
 RuntimeError: mat1 and mat2 shapes cannot be multiplied (1x5 and 3x1)
 ```
 
-PyTorch's correct model reports the same four parameter shapes and thirteen scalars as
-`stateShapes`. What differs is where the broken model gets caught.
-`nn.Sequential(nn.Linear(2, 5), nn.ReLU(), nn.Linear(3, 1))` is a perfectly good Python object. It
-constructs, it reports nineteen parameters, it can be moved to a device, it can be handed to an
-optimizer, and it can be saved. It fails on the first tensor that reaches it.
+The correct PyTorch model reports the same four parameter shapes and thirteen scalars as
+`stateShapes`. The difference is where the broken model is rejected.
+`nn.Sequential(nn.Linear(2, 5), nn.ReLU(), nn.Linear(3, 1))` is a valid Python object: it
+constructs, reports nineteen parameters, can be moved to a device, handed to an optimizer and
+saved, and fails on the first tensor that reaches it.
 
-This Python object checks the connection when data reaches the layers, and its `state_dict`
+The Python object checks the connection when data reaches the layers, and its `state_dict`
 identifies parameters by string keys. A Lean sequential model requires shapes that the elaborator
 can see. It rejects the incompatible connection while checking the definition and exposes the
 parameter shapes as a value computed from the model.
 
-# The Pure Interpretation
+# Pure Semantics
 
-`Sequential.eval` runs the model's forward program in evaluation mode under the pure interpreter,
-at any scalar type with `Storage` and `Context` instances, with every parameter passed in as an
-argument:
+`Sequential.functionalCall` checks the model and runs its forward program under the pure
+interpreter, in evaluation mode unless another mode is given, at any scalar type with `Storage`
+and `Context` instances, with every parameter passed in as an argument:
 
 ```lean (name := sqEval)
 -- The parameter pack is indexed by the model's own
 -- parameter shapes.
-#check @nn.Sequential.eval
+#check @nn.Sequential.functionalCall
 ```
 
 ```leanOutput sqEval (whitespace := lax)
-@Sequential.eval : {σ τ : Shape} →
+@Sequential.functionalCall : {σ τ : Shape} →
   (model : Sequential σ τ) →
     {α : Type} → [inst : Storage α] → [Context α] →
-      TensorPack α model.stateShapes → Tensor α σ → Tensor α τ
+      TensorPack α model.stateShapes → Tensor α σ → optParam nn.Mode Mode.eval →
+        Except String (Tensor α τ)
 ```
 
-All of the model's state (parameters and buffers) goes in the pack, in `stateShapes` order. Nothing
-is initialized, so a theorem about `Sequential.eval` holds for every parameter value. Composition
-is evaluation in sequence:
+All of the model's state (parameters and buffers) goes in the pack, in `stateShapes` order. The
+call first runs `Sequential.validate`, the value-level checks of every layer, and returns the first
+failure as its error. On a model that passes, it runs `forwardState` under the checked pure
+interpreter `Ops (Except String)`. That run returns as its error the first operator without a rule
+at the scalar, such as a `custom` node, or the first argument outside an operator's domain, and
+otherwise its value:
+
+```lean (name := sqEvalValid)
+-- On a model that passes its checks, the call is the
+-- checked run, under `Ops (Except String)`.
+#check @nn.Sequential.functionalCall_of_validate
+```
+
+```leanOutput sqEvalValid (whitespace := lax)
+@Sequential.functionalCall_of_validate : ∀ {α : Type} [inst : Storage α] [inst_1 : Context α]
+  {σ τ : Shape} {model : Sequential σ τ},
+  model.validate = Except.ok () →
+    ∀ (params : TensorPack α model.stateShapes) (x : Tensor α σ) (mode : nn.Mode),
+      model.functionalCall params x mode = model.forwardState mode params x
+```
+
+Theorems about a model are stated over its meaning, `forwardState` under `Ops Id`. Each operation
+of a call that succeeds returns the meaning's outputs (`Ops.checkedApplyAll_eq_ok`), and a
+one-operator layer that passes its checks has its rule's output under both
+(`Sequential.forwardState_fromLayer_op_checked`). For a whole model, no theorem says that the
+call's value is the meaning. Nothing is initialized, so the theorems hold for every parameter
+value. Composition is evaluation in sequence, in every mode and every lawful execution monad:
 
 ```lean (name := sqEvalComp)
 -- The cast moves the appended pack to the composed model's
 -- parameter shapes.
-#check @nn.Sequential.eval_comp
+#check @nn.Sequential.forwardState_comp
 ```
 
 ```leanOutput sqEvalComp (whitespace := lax)
-@Sequential.eval_comp : ∀ {α : Type} [inst : Storage α] [inst_1 : Context α]
-  {σ τ υ : Shape} (first : Sequential σ τ)
-  (second : Sequential τ υ) (firstParams : TensorPack α first.stateShapes)
-  (secondParams : TensorPack α second.stateShapes) (x : Tensor α σ),
-  (first >>> second).eval (⋯ ▸ Pack.append firstParams secondParams) x =
-    second.eval secondParams (first.eval firstParams x)
+@Sequential.forwardState_comp : ∀ {α : Type} [inst : Storage α] [inst_1 : Context α]
+  {m : Type → Type} [inst_2 : Monad m] [LawfulMonad m] [inst_4 : Ops m α] {σ τ υ : Shape}
+  (first : Sequential σ τ) (second : Sequential τ υ) (mode : nn.Mode)
+  (firstState : Pack (Ref m α) first.stateShapes) (secondState : Pack (Ref m α) second.stateShapes)
+  (x : Ref m α σ),
+  (first >>> second).forwardState mode (⋯ ▸ firstState.append secondState) x =
+    first.forwardState mode firstState x >>= second.forwardState mode secondState
 ```
 
-The equation is the pure specialization of `Sequential.forwardState_comp`, which holds for every
-lawful execution monad and preserves the order of forward calls and buffer updates.
+The proof uses only the monad laws, so the order of forward calls and buffer updates is preserved.
+Under the pure interpreter the monad is `Id` and the bind is function application.
 
 ## Parameter Order And Shape Checking
 
 Shape typing proves that each slot has the right shape, but two tensors of the same shape can still
-be exchanged. In the square MLP `MLP.model 3 3 3`, both biases are `[3]`, so a pack with the biases
-exchanged has the same type as the correct one. Feed it the zero input, identity weights, and two
-distinguishable biases, in both orders:
+be exchanged. In the square MLP `MLP.sequential 3 3 3`, both biases are `[3]`, so a pack with the
+biases exchanged has the same type as the correct one. The following block evaluates the zero input
+with identity weights and two distinguishable biases, in both orders:
 
 ```lean (name := sqSwapRun)
--- Hold the matrices fixed and swap only the bias roles to
--- isolate the ABI mistake.
+-- Hold the matrices fixed and swap only the two biases.
 #eval do
   let identity : Tensor Float [3, 3] :=
     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
   let first : Tensor Float [3] := [-1.0, 0.0, 0.0]
   let second : Tensor Float [3] := [1.0, 0.0, 0.0]
   let x : Tensor Float [3] := [0.0, 0.0, 0.0]
-  let inOrder := (MLP.model 3 3 3).eval
+  let model := MLP.sequential 3 3 3
+  let inOrder ← IO.ofExcept <| model.functionalCall
     (.cons identity (.cons first
       (.cons identity (.cons second .nil)))) x
-  let exchanged := (MLP.model 3 3 3).eval
+  let exchanged ← IO.ofExcept <| model.functionalCall
     (.cons identity (.cons second
       (.cons identity (.cons first .nil)))) x
   IO.println s!"in ABI order = {inOrder}"
@@ -366,58 +397,52 @@ load_state_dict result: <All keys matched successfully>
 after swapping the two biases: [0.0, 0.0, 0.0]
 ```
 
-`load_state_dict` reports that all keys matched, because they did: the names are present and the
-shapes agree. But the function changed anyway.
+`load_state_dict` reports that all keys matched, which is correct: the names are present and the
+shapes agree. The function has changed all the same.
 
 A sequential model fixes the number and shapes of parameter slots and computes their positional
-order through composition. As the example shows, one obligation remains: the tensors assigned to
-those slots must have the intended roles. `MLP.eval_model` relates that slot order to the MLP
-computation.
+order through composition. One obligation remains: the tensors assigned to those slots must have
+the intended roles. `MLP.forwardState_sequential` relates that slot order to the MLP computation.
 
 # The MLP Theorem
 
-Evaluating the MLP on the two linear layers' weights and biases, in ABI order, is the hand-written
-formula of the specification chapter:
+The meaning of the MLP on the two linear layers' weights and biases, in ABI order, is the formula
+of {ref "spec-layer"}[the mathematical specification]:
 
 ```lean (name := sqEquivThm)
--- The pack is built from the fields of two linear layers,
--- in the order W₁, b₁, W₂, b₂.
-#check @MLP.eval_model
+-- `MLP.state l1 l2` is the pack of the fields of two
+-- linear layers, in the order W₁, b₁, W₂, b₂.
+#check @MLP.forwardState_sequential
 ```
 
 ```leanOutput sqEquivThm (whitespace := lax)
-@MLP.eval_model : ∀ {α : Type} [inst : Storage α] [inst_1 : Context α] {inDim hidDim outDim : ℕ}
-  (l1 : Linear α inDim hidDim) (l2 : Linear α hidDim outDim)
-  (x : Tensor α [inDim]),
-  (MLP.model inDim hidDim outDim).eval
-      (Pack.cons l1.weights
-        (Pack.cons l1.bias (Pack.cons l2.weights
-          (Pack.cons l2.bias Pack.nil))))
-      x =
-    have z1 := l1.forward x;
-    have a1 := z1.relu;
-    l2.forward a1
+@MLP.forwardState_sequential : ∀ {α : Type} [inst : Storage α] [inst_1 : Context α]
+  {inDim hidDim outDim : ℕ} (activation : Activation.Kind) (l1 : Linear α inDim hidDim)
+  (l2 : Linear α hidDim outDim) (x : Tensor α [inDim]),
+  (MLP.sequential inDim hidDim outDim activation).forwardState Mode.eval (MLP.state l1 l2) x =
+    l2.forward (activation.apply (l1.forward x))
 ```
 
 The result is quantified over the scalar type with its `Storage` and `Context` instances, all three
-widths, both linear layers, and the input. Every pack of shapes
-`[[hidDim, inDim], [hidDim], [outDim, hidDim], [outDim]]` has this form, so the equality covers
-arbitrary well-shaped parameters, including the deterministic `initState` values.
-`MLP.forward` of the specification chapter is the same formula by definition.
+widths, the activation kind, both linear layers, and the input. Every pack of shapes
+`[[hidDim, inDim], [hidDim], [outDim, hidDim], [outDim]]` is `MLP.state` of two linear layers, so
+the equality covers arbitrary well-shaped parameters, including the deterministic `initState`
+values. At ReLU, the default activation, `activation.apply` is `Tensor.relu`, and `MLP.forward` of
+the specification is the same formula by definition.
 
 The proof in
-{src "TorchLeanExamples/DeepDives/Sequential/MLP.lean"}[`DeepDives/Sequential/MLP.lean`] is
-`rfl`: under the pure interpreter the linear operator's rule is `Linear.forward` and the ReLU
-operator's rule is `Tensor.relu`, so both sides reduce to the same expression. Its axiom report is:
+{src "TorchLean/NN/Models/MLP/Sequential.lean"}[`TorchLean/NN/Models/MLP/Sequential.lean`] holds
+for every activation kind: under the pure interpreter the linear operator's rule is
+`Linear.forward` and the operator of an activation kind is `Activation.Kind.apply`. Its axiom
+report is:
 
 ```lean (name := sqAxioms)
--- List the logical dependencies of this particular
--- evaluation theorem.
-#print axioms MLP.eval_model
+-- The axioms this theorem depends on.
+#print axioms MLP.forwardState_sequential
 ```
 
 ```leanOutput sqAxioms (whitespace := lax)
-'TorchLean.Examples.Sequential.MLP.eval_model' depends on axioms:
+'TorchLean.MLP.forwardState_sequential' depends on axioms:
 [propext, Classical.choice, Quot.sound]
 ```
 
@@ -427,37 +452,43 @@ no additional axiom or unproved placeholder.
 Since the theorem is about the pure meaning, runtime agreement requires separate evidence:
 conformance tests compare selected executions, and IR-level theorems establish the stated semantic
 equalities under their lowering and operator hypotheses. Neither extends this equality to arbitrary
-native kernels. {ref "verification"}[The verification chapter] explains the additional connections.
+native kernels. {ref "verification"}[Neural Network Verification] explains the additional
+connections.
 
-A classifier head on any feature model follows the same pattern. `Sequential.classifier features o`
-flattens the output of `features` and applies a linear layer with `o` outputs:
+A classifier head on any feature model follows the same pattern. `Sequential.classifierHead b f o`
+flattens the axes `f` after the leading shape `b` and applies one linear layer with `o` outputs at
+that leading shape (`nn.classifierHead` builds it with seeded weights), and
+`Sequential.classifier features o` is `features` followed by the head at `b = []`.
+`Sequential.forwardState_classifierHead` states the head at every leading shape as
+`Linear.batchForward`, and the classifier's theorem follows from it:
 
 ```lean (name := sqClassifierThm)
 -- The feature model is arbitrary. Its state comes first,
 -- then the head's weight and bias.
-#check @Sequential.eval_classifier
+#check @Sequential.forwardState_classifier
 ```
 
 ```leanOutput sqClassifierThm (whitespace := lax)
-@Sequential.eval_classifier : ∀ {α : Type} [inst : Storage α] [inst_1 : Context α]
+@Sequential.forwardState_classifier : ∀ {α : Type} [inst : Storage α] [inst_1 : Context α]
   {σ φ : Shape} {outputSize : ℕ}
   (weightSeed : ℕ) (features : Sequential σ φ) (state : TensorPack α features.stateShapes)
   (head : Linear α φ.size outputSize) (x : Tensor α σ),
-  (features.classifier outputSize weightSeed).eval
-      (⋯ ▸ Pack.append state (Pack.cons head.weights
+  (features.classifier outputSize weightSeed).forwardState Mode.eval
+      (⋯ ▸ Pack.append state (Pack.cons head.weight
         (Pack.cons head.bias Pack.nil))) x =
-    head.forward ((features.eval state x).reshape [φ.size] ⋯)
+    head.forward (Tensor.reshape (features.forwardState Mode.eval state x) [φ.size] ⋯)
 ```
 
 # Deterministic Initialization
 
-A model knows its parameter shapes and their order, but an architecture doesn't mathematically
-require one initializer. Each layer stores its own seeded initial values (deterministic here means
+A model determines its parameter shapes and their order, but an architecture does not determine an
+initializer. Each layer stores its own seeded initial values (deterministic here means
 reproducible from the layer's weight seed, with no global random state involved):
 
 ```lean (name := sqInit)
 -- Show the ordered parameter pack of the initial state.
-#eval nn.Sequential.initState (MLP.model 2 3 1)
+#eval nn.Sequential.initState
+  (MLP.sequential 2 3 1)
 ```
 
 ```leanOutput sqInit (whitespace := lax)
@@ -472,67 +503,31 @@ reproducible from the layer's weight seed, with no global random state involved)
  [0.000000]]
 ```
 
-Four tensors, in ABI order, with the two biases exactly zero. The initialization theorem identifies
-the two layers:
+There are four tensors, in ABI order, with the two biases exactly zero. The initialization theorem
+identifies the two layers:
 
 ```lean (name := sqInitThm)
 -- The theorem identifies the per-layer initializers,
 -- including their weight seeds.
-#check @MLP.initState_model
+#check @initState_mlp
 ```
 
 ```leanOutput sqInitThm (whitespace := lax)
-MLP.initState_model : ∀ (inDim hidDim outDim : ℕ),
-  (MLP.model inDim hidDim outDim).initState =
-    Pack.append (Layer.linear inDim hidDim).initState (Layer.linear hidDim outDim 1).initState
+initState_mlp : ∀ (inDim hidDim outDim : ℕ),
+  (MLP.sequential inDim hidDim outDim).initState =
+    Pack.append (Layer.linear inDim hidDim).initState
+      (Layer.linear hidDim outDim [] { } 1).initState
 ```
 
-Read the right-hand side as: whatever the linear layer produces with weight seed 0, appended to
-whatever it produces with weight seed 1. The first seed is implicit at its default value, and the
-second is the explicit `1`. ReLU has no state and contributes nothing. Initialization is total, so
-the equation needs no success case.
+The right-hand side is the initial state of the linear layer with weight seed 0, followed by that
+of the linear layer with weight seed 1. The first layer takes every optional argument at its
+default, which Lean omits. The second prints the default batch shape `[]` and configuration `{ }`
+because its weight seed `1` comes after them. ReLU has no state and contributes nothing.
+Initialization is total, so the equation needs no success case.
 
-That theorem establishes reproducibility and the parameter order, and it leaves initialization
-quality, scaling with depth, and the provenance of imported checkpoints as separate questions. When
-you compare two execution routes, keep the weight seeds fixed along with the architecture.
-
-# Pure, Runtime, And PyTorch Forward Evaluation
-
-Our tutorial command trains this MLP on a single sample (input `[0.5, 0.8]` and target `[1.0]`)
-with mean squared error. So the pure interpretation should predict the loss the runtime reports
-before any step is taken. Evaluate the model on its initial parameters:
-
-```lean (name := sqForward)
--- Use the initial parameter pack for a concrete pure
--- forward evaluation.
-#eval do
-  let x : Tensor Float [2] := [0.5, 0.8]
-  let model := MLP.model 2 3 1
-  IO.println s!"forward = {model.eval model.initState x}"
-```
-
-```leanOutput sqForward (whitespace := lax)
-forward = [-0.011884]
-```
-
-The `sequential` transcript reports `mean_loss(before training) = 1.023910`. With one sample and
-one output,
-mean squared error is $`(y-t)^2`, and
-
-$$`(-0.011884-1)^2\approx1.023910.`
-
-PyTorch, loaded with the same four tensors printed by `sqInit` and given the same input, agrees to
-the digits both sides print:
-
-```
-forward: -0.011884444393217564
-mse vs target 1.0: 1.0239101648330688
-```
-
-The pure call uses `Float` (binary64), but the `sequential` trainer transcript uses `Float32`. Our
-comparison with PyTorch agrees at the displayed digits, not at a shared precision or at the bit
-level. It checks the wiring of this example. The MLP theorem addresses a different scope: it
-relates the pure model to the formula for every parameter pack and input.
+The theorem establishes reproducibility and the parameter order. Initialization quality, scaling
+with depth, and the provenance of imported checkpoints are separate questions. Comparisons of two
+execution routes should fix the weight seeds along with the architecture.
 
 # Forward Programs And Lowering
 
@@ -550,8 +545,12 @@ input:
   (model : Sequential σ τ) →
     optParam nn.Mode Mode.eval →
       {α : Type} → [inst : Storage α] → [inst_1 : Context α] →
-        Program α (model.stateShapes ++ [σ]) τ
+        Program α (model.stateShapes ++ [σ]) τ [] Unit
 ```
+
+The trailing `[] Unit` says that the program takes no data tensors: a `Program` may also take
+non-differentiable tensors with their own element type, such as token indices, after its
+differentiable ones.
 
 The eager runtime runs this program and records a tape for reverse mode. Typed-graph lowering
 records it once as shape-indexed SSA data that can be evaluated and differentiated repeatedly:
@@ -570,7 +569,8 @@ records it once as shape-indexed SSA data that can be evaluated and differentiat
           IO (TypedGraph α (model.stateShapes ++ [σ]) τ)
 ```
 
-An executable tutorial in the repository trains the same $`2\to3\to1` MLP:
+An executable example in the repository trains the $`2\to3\to1` MLP on one sample (input
+`[0.5, 0.8]`, target `[1.0]`) with mean squared error:
 
 ```terminal
 # Run the sequential example on the CPU.
@@ -581,11 +581,11 @@ The recorded run prints:
 
 ```terminal +output
 == Sequential tutorial ==
-pure forward (nn.Sequential.eval, Float) = [-0.011884]
+pure forward (nn.Sequential.functionalCall, Float) = [-0.011884]
 model:
 Sequential: [2] -> [1], layers=3, params=13, state=13
   [0] Linear(2, 3): [2] -> [3] params=9, state=9 [[3, 2], [3]]
-  [1] relu: [3] -> [3] params=0, state=0 []
+  [1] ReLU: [3] -> [3] params=0, state=0 []
   [2] Linear(3, 1): [3] -> [1] params=4, state=4 [[1, 3], [1]]
 dataset size = 1
 mean_loss(before training) = 1.023910
@@ -593,18 +593,55 @@ mean_loss(after training) = 0.260259
 steps=3 arithmetic=native scalar=Float32 loss=1.023910 -> 0.260259
 ```
 
-The model summary reads the parameter ABI back at runtime: `params=13` is the thirteen scalars in
-the `MLP Definition` table. The per-layer `[[3, 2], [3]]` and `[[1, 3], [1]]` are the two halves
+The model summary reads the parameter ABI back at runtime: `params=13` is the thirteen scalars of
+the table in the MLP section. The per-layer `[[3, 2], [3]]` and `[[1, 3], [1]]` are the two halves
 of the parameter list that `>>>` concatenated. `params` and `state` are equal here because this
 model has no non-trainable state. A model with persistent BatchNorm statistics would show a gap.
 
 The command takes the standard runtime flags, `--arithmetic native|ieee`, `--device`, and
-`--show-backend` (see {ref "run-configuration"}[Choosing How A Model Runs] for what each target
+`--show-backend` (see {ref "run-configuration"}[Run Configuration] for what each target
 means). A three-step trajectory checks the optimizer and the tape as well as the initial forward
-value. Reasoning about arbitrary parameters and inputs instead uses `MLP.eval_model` and the
-separate evidence connecting the runtime to it.
+value. Reasoning about arbitrary parameters and inputs instead uses `MLP.forwardState_sequential`
+and the separate evidence connecting the runtime to it.
 
-# A Custom Layer
+# Agreement With The Runtime And PyTorch
+
+The pure interpretation should predict the loss the runtime reports before any training step.
+The following block evaluates the model on its initial parameters:
+
+```lean (name := sqForward)
+-- Evaluate the pure model on the initial parameter pack.
+#eval do
+  let x : Tensor Float [2] := [0.5, 0.8]
+  let model := MLP.sequential 2 3 1
+  let y ← IO.ofExcept
+    (model.functionalCall model.initState x)
+  IO.println s!"forward = {y}"
+```
+
+```leanOutput sqForward (whitespace := lax)
+forward = [-0.011884]
+```
+
+The `sequential` transcript reports `mean_loss(before training) = 1.023910`. With one sample and
+one output, mean squared error is $`(y-t)^2`, and
+
+$$`(-0.011884-1)^2\approx1.023910.`
+
+PyTorch, loaded with the same four tensors printed by `sqInit` and given the same input, agrees to
+the digits both sides print:
+
+```
+forward: -0.011884444393217564
+mse vs target 1.0: 1.0239101648330688
+```
+
+The pure call uses `Float` (binary64), but the `sequential` trainer transcript uses `Float32`. The
+comparison with PyTorch agrees at the displayed digits, not at a shared precision or at the bit
+level, and it checks the wiring of this one example. The MLP theorem has a different scope: it
+relates the pure model to the formula for every parameter pack and input.
+
+# Custom Layers
 
 A layer is its parameter shapes, their initial values, and one forward program. A layer that
 doubles its input needs no parameters:
@@ -616,7 +653,7 @@ doubles its input needs no parameters:
 def sqDouble (s : Shape) : nn.Layer s s :=
   { kind := "Double"
     stateShapes := []
-    initState := .nil
+    init := .nil
     forward := fun _ {α} _ _ => fun {m} _ _ => fun x =>
       Ops.apply (m := m) (α := α)
         (.add (s := s)) (x, x, ()) }
@@ -628,8 +665,9 @@ with its `Ops` instance. Under the pure interpretation, the layer runs immediate
 ```lean (name := sqDoubleRun)
 -- Run the pure interpretation with the empty parameter
 -- pack.
-#eval (nn.Sequential.fromLayer (sqDouble [3])).eval
-  (α := Float) .nil [1.0, -2.0, 3.5]
+#eval IO.ofExcept <|
+  (nn.Sequential.fromLayer (sqDouble [3])).functionalCall
+    (α := Float) .nil [1.0, -2.0, 3.5]
 ```
 
 ```leanOutput sqDoubleRun (whitespace := lax)
@@ -643,16 +681,18 @@ The layer's meaning at every scalar is the sum of the input with itself, by defi
 -- every input.
 example {α : Type} [Storage α] [Context α]
     (x : Tensor α [3]) :
-    (nn.Sequential.fromLayer (sqDouble [3])).eval .nil x =
+    (nn.Sequential.fromLayer (sqDouble [3])).forwardState
+        (m := Id) .eval .nil x =
       x + x := rfl
 ```
 
 There is no second field holding a separate mathematical meaning that could disagree with the
 program. Since the pure interpretation is the program read by the pure interpreter, a theorem about
-`Sequential.eval` is a theorem about the code the runtimes run, up to each runtime's own agreement
-with the operators' rules. Derivative correctness would need its own statement.
+the meaning `Sequential.forwardState` under `Ops Id` is a theorem about the code the runtimes run,
+up to each runtime's own agreement with the operators' rules. Derivative correctness needs its own
+statement.
 
-# Residual Blocks And Shared Values
+# Residual Connections And Shared Values
 
 A residual block uses its input twice:
 
@@ -671,7 +711,7 @@ to its output {Informal.citep resnet2016}[]:
 @nn.residual : {s : Shape} → Sequential s s → Sequential s s
 ```
 
-Run it on parameters chosen so the answer can be checked by hand: the swap matrix, a bias, and a
+The following parameters make the answer easy to check by hand: the swap matrix, a bias, and a
 small input.
 
 ```lean (name := sqResidualRun)
@@ -684,7 +724,8 @@ small input.
   let block : nn.Sequential [2] [2] :=
     nn.residual (.fromLayer (Layer.linear 2 2)) >>>
       .fromLayer (Layer.op .relu)
-  let y := block.eval (.cons w (.cons b .nil)) x
+  let y ← IO.ofExcept
+    (block.functionalCall (.cons w (.cons b .nil)) x)
   IO.println s!"residual = {y}"
 ```
 
@@ -693,7 +734,7 @@ residual = [0.000000, 3.500000]
 ```
 
 By hand: $`Wx=[2,1]`, then $`Wx+b=[-1,1.5]`, then adding the skip gives $`[0,3.5]`, and ReLU leaves
-it alone. We get exactly zero in the first coordinate because the skip cancelled the bias. A wrong
+it unchanged. The first coordinate is exactly zero because the skip cancels the bias. A wrong
 sharing pattern (for instance, one that added the output of the linear branch to itself) would give
 $`[-2,3]` before ReLU and $`[0,3]` afterwards.
 
@@ -753,30 +794,34 @@ shared-batch, pairwise-batched, and unbatched cases, and a vector operand is a f
 dimension (`lv` with `m = 1`, `rv` with `p = 1`), so no runtime branch guesses the case. The type
 determines the forward indexing. A reverse rule must also sum the contributions of a broadcast
 operand's repeated uses back into that operand: with matrix operands the operator's backward is
-`Tensor.matmulBackward` (`Op.rule?_matmul_matrix`), which reduces the common-batch gradients to
+`Tensor.batchMatmulBackward` (`Op.rule?_matmul_matrix`), which reduces the common-batch gradients to
 each operand's own batch shape.
 
 # Convolution And Pooling Shapes
 
-Dense layers aren't the whole vocabulary. Convolution and pooling layers take a batch size, a
-spatial rank, channel counts, and per-axis kernel, stride, and padding sizes, and their output
-shapes are computed in the type. Here are two spatial stages for a batch of one image, with their
-different channel widths:
+Convolution and pooling layers take the batch axes, channel counts, a `Shape.Window` (per-axis
+kernel, stride, padding before and after, and dilation) and the input grid, and their output
+shapes are computed in the type. Two spatial stages for a batch of one image, with different
+channel widths:
 
 ```lean (name := sqCnnFeatures)
 /-- Two spatial stages ending in three 2-by-2 maps. -/
 def sqCnnFeatures :
     nn.Sequential [1, 1, 8, 8] [1, 3, 2, 2] :=
   nn.Sequential.fromLayer
-    (Layer.conv 1 2 1 2 [3, 3] [1, 1] [1, 1] [8, 8]) >>>
+    (Layer.conv [1] (d := 2) 1 2
+      { kernel := ![3, 3], padLow := ![1, 1] } [8, 8]) >>>
   nn.Sequential.fromLayer (Layer.op .relu) >>>
   nn.Sequential.fromLayer
-    (Layer.maxPool 1 2 2 [2, 2] [2, 2] [0, 0] [8, 8]) >>>
+    (Layer.maxPool [1] (d := 2) 2
+      { kernel := ![2, 2], stride := ![2, 2] } [8, 8]) >>>
   nn.Sequential.fromLayer
-    (Layer.conv 1 2 2 3 [3, 3] [1, 1] [1, 1] [4, 4]) >>>
+    (Layer.conv [1] (d := 2) 2 3
+      { kernel := ![3, 3], padLow := ![1, 1] } [4, 4]) >>>
   nn.Sequential.fromLayer (Layer.op .relu) >>>
   nn.Sequential.fromLayer
-    (Layer.maxPool 1 2 3 [2, 2] [2, 2] [0, 0] [4, 4])
+    (Layer.maxPool [1] (d := 2) 3
+      { kernel := ![2, 2], stride := ![2, 2] } [4, 4])
 
 example : nn.Sequential [1, 1, 8, 8] [4] :=
   Sequential.classifier sqCnnFeatures 4
@@ -798,7 +843,7 @@ determines the head's weight shape, and the head's parameters follow the four fe
 ```
 
 Annotating `sqCnnFeatures` with its type asks Lean to check every intermediate shape, so an
-inconsistent annotation gives the same kind of compile error as the `sqBroken` width typo. An
+inconsistent annotation gives the same kind of compile error as the `sqBroken` width error. An
 identity feature model gives a classifier on the flattened input:
 
 ```lean (name := sqClassifierIdentity)
@@ -806,12 +851,12 @@ example : nn.Sequential [2, 3] [4] :=
   Sequential.classifier (nn.Sequential.id [2, 3]) 4
 ```
 
-`Sequential.eval_classifier` applies to both, since its feature model is arbitrary.
+`Sequential.forwardState_classifier` applies to both, since its feature model is arbitrary.
 
 # Checkpoint Import And Parameter Mapping
 
 A model's parameter ABI is a positional convention computed by `stateShapes`, while an imported
-checkpoint is a bag of named arrays produced by another program. Connecting the two needs an
+checkpoint is a collection of named arrays produced by another program. Connecting the two takes an
 argument the types can't supply on their own:
 
 1. parse the external names and arrays
@@ -819,59 +864,55 @@ argument the types can't supply on their own:
 3. map values into the model's ABI
 4. state or assume that this mapping matches the source framework's layout
 
-Steps one to three are code, and {ref "external-tools-and-ffi"}[the boundary chapter] shows the
-parser and its checks. Step four is a modeling assumption about someone else's file format, and the
-`sqSwapRun` swapped-bias experiment shows what it looks like when that assumption is wrong: all keys
-match, all shapes agree, the function is different. The import contract must record the mapping,
-because the architecture's shape constraints can't authenticate training provenance.
+Steps one to three are code, and {ref "external-tools-and-ffi"}[External Tools and FFI] shows the
+parser and its checks. Step four is a modeling assumption about another program's file format, and
+the `sqSwapRun` swapped-bias experiment shows the consequence when that assumption is wrong: all
+keys match, all shapes agree, and the function is different. The import contract must record the
+mapping, because the architecture's shape constraints can't authenticate training provenance.
 
 Distinct parameter values help test the mapping: filling both biases with zero would have hidden
-our swap. A passing sample still can't establish equality for all parameters. To apply the MLP
+the swap. A passing sample still can't establish equality for all parameters. To apply the MLP
 theorem to an imported model, the importer must connect its named tensors to the ordered parameter
 pack in that theorem.
 
-# Sequential Models And The Backend IR
+# Sequential Models And The Graph IR
 
-Sequential model syntax and the backend IR occupy the two ends of the lowering pipeline. Between
-them, the typed graph records one program for repeated evaluation and differentiation. The two
+Sequential model syntax and the graph IR are the two ends of the lowering pipeline. Between them,
+the typed graph records one program for repeated evaluation and differentiation. The two
 representations carry different information.
 
 A sequential model is typed layer syntax. A model that connects incompatible shapes does not
 elaborate, and each layer's program is both its pure meaning and what the runtimes execute.
 
-`IR.Graph` is a DAG of registered operators whose nodes serialize to JSON
-(`IR.Node.toJson`). A node is a graph input at a port, a constant at a port, or a registered
-operator with its attributes and the references of the outputs it reads. A node's id is its
-position, and constants and parameters live in a separate payload. That form lets importers
-construct candidate graphs for validation, transformation, verification, and kernel selection. An
-operator node declares no output shape, because its ports follow from its operator
-(`IR.Node.outs`), but a candidate operator node can still have the wrong number of
-references, or a reference that names no earlier output or one at a port its input doesn't accept,
-so a validator (`IR.Graph.check`) must check them.
+`IR.Graph`, the subject of {ref "graphs-and-ir"}[Graph IR], is a DAG of registered operators whose
+nodes serialize to JSON (`IR.Node.toJson`), with constants and parameters in a separate payload.
+Its references are ordinary data, so an importer can construct a candidate graph for validation,
+transformation, verification and kernel selection before Lean knows it is valid. The
+conditions a sequential model has by construction (each operator gets one reference per input
+port, each naming an earlier output at a port the input accepts) are checked there by
+`IR.Graph.check`.
 
 For the operators it supports, the verification lowering records a model's forward program as IR,
 and it refuses the others. Semantic theorems for selected paths state which meaning is preserved.
-{ref "graphs-and-ir"}[Graph IR] builds and inspects that lower-level representation
-directly.
 
-# Further Architecture Checks
+# Exercises
 
-Using the same models, these variations isolate shape composition, parameter order, scalar
+These variations on the models above isolate shape composition, parameter order, scalar
 interpretation, and semantic preservation.
 
-1. Change the hidden width of one linear layer in the definition of `MLP.model` and elaborate the
-   file. You'll get an error naming the two shapes that disagree, and it arrives before
+1. Change the hidden width of one linear layer in the definition of `MLP.sequential` and
+   elaborate the file. The error names the two shapes that disagree, and it arrives before
    initialization, data loading, or execution.
 2. Write a layer like `sqDouble` with a different program (for instance, one that subtracts the
    input from itself) and prove its pure meaning by `rfl`. Then evaluate it at `Float` and at `ℚ`.
-3. Evaluate `MLP.model 3 3 3` with the two weight matrices exchanged instead of the biases, and
-   predict the output before running it.
-4. Run the tutorial with `--arithmetic ieee` and compare the two losses against the `sequential`
-   transcript. A difference here is a floating-point story, and {ref "floats"}[the floating-point
-   chapter] is where that story is told.
+3. Evaluate `MLP.sequential 3 3 3` with the two weight matrices exchanged instead of the
+   biases, and predict the output before running it.
+4. Run the example with `--arithmetic ieee` and compare the two losses against the `sequential`
+   transcript. Any difference comes from floating-point rounding, which
+   {ref "floats"}[Floating-Point Semantics] analyzes.
 5. Change a pooling stride in `sqCnnFeatures` from `[2, 2]` to `[3, 3]` and update the following
    spatial annotations. Inspect the head's weight shape with `stateShapes` before annotating the
    classifier.
-6. Apply `Sequential.eval_comp` to two models of your own. Work out why it needs no premise about
-   the layers' programs, then state the additional agreement needed to transfer the pure equality
-   to execution on the eager tape.
+6. Apply `Sequential.forwardState_comp` to two models of your own. Work out why it needs no
+   premise about the layers' programs, then state the additional agreement needed to transfer the
+   pure equality to execution on the eager tape.

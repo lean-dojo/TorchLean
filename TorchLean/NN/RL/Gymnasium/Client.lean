@@ -19,7 +19,7 @@ its stdout. Received observations, rewards and done flags are checked against a 
 trust-boundary contract (`TorchLean.RL.Boundary.Contract`).
 
 Startup performs a `describe` handshake, checking that the external environment's declared spaces
-match the Lean-side expectations (`obsShape`, `nActions`).
+match the Lean-side expectations (`observationShape`, `nActions`).
 
 We wrote the client by hand against the protocol in the docstring of
 `scripts/rl/gymnasium_server.py`. The `describe` reply also carries `obs_dtype`, and the handshake
@@ -65,12 +65,12 @@ def stdio : IO.Process.StdioConfig :=
 Typed handle to a running Gymnasium subprocess environment, with the Lean-side `Boundary.Contract`
 that its observations, rewards and done flags are checked against.
 -/
-structure Client (obsShape : Shape) (nActions : Nat) where
+structure Client (observationShape : Shape) (nActions : Nat) where
   /-- The Python subprocess. -/
   child : IO.Process.Child stdio
   /-- Lean-side contract, checked by `reset` on each initial observation and by
 `Session.stepChecked` on every transition. -/
-  contract : Boundary.Contract obsShape nActions
+  contract : Boundary.Contract observationShape nActions
 
 namespace Client
 
@@ -82,8 +82,8 @@ The helper lives in `Gymnasium.Client`, which keeps the JSON protocol behind the
 boundary and out of the curated API. Public callers use `spawn`, `reset`, `close` or the
 higher-level `Session` API.
 -/
-def requestObj {obsShape : Shape} {nActions : Nat}
-    (g : Client obsShape nActions) (j : Json) :
+def requestObj {observationShape : Shape} {nActions : Nat}
+    (g : Client observationShape nActions) (j : Json) :
     IO (Std.TreeMap.Raw String Json compare) := do
   g.child.stdin.putStrLn (Json.compress j)
   g.child.stdin.flush
@@ -120,7 +120,7 @@ unset, and perform a small handshake (`describe`).
 
 The handshake checks that:
 - the external environment reports the expected `n_actions`, and
-- the external environment reports an `obs_shape` matching `obsShape`.
+- the external environment reports an `obs_shape` matching `observationShape`.
 
 If the handshake fails, the subprocess is terminated and the error is rethrown.
 
@@ -129,12 +129,12 @@ Python bridge as `--make-kwargs <json>`, which the server forwards to `gym.make(
 Environments with constructor options need it, for example Atari RAM observations with
 `makeKwargs := #[("obs_type", .str "ram")]`.
 -/
-def spawn {obsShape : Shape} {nActions : Nat}
+def spawn {observationShape : Shape} {nActions : Nat}
     (serverScript : String)
     (envId : String)
-    (contract : Boundary.Contract obsShape nActions)
+    (contract : Boundary.Contract observationShape nActions)
     (makeKwargs : Array (String × Json) := #[]) :
-    IO (Client obsShape nActions) := do
+    IO (Client observationShape nActions) := do
   let extraArgs : Array String :=
     if makeKwargs.isEmpty then
       #[]
@@ -147,30 +147,30 @@ def spawn {obsShape : Shape} {nActions : Nat}
       stdin := .piped
       stdout := .piped
       stderr := .inherit }
-  let g : Client obsShape nActions := { child := child, contract := contract }
+  let g : Client observationShape nActions := { child := child, contract := contract }
   try
-    -- Fail fast when the declared spaces differ from `obsShape` and `nActions`, so a protocol
-    -- mismatch surfaces before any rollout is collected.
+    -- Fail fast when the declared spaces differ from `observationShape` and `nActions`, so a
+    -- protocol mismatch surfaces before any rollout is collected.
     let o ← requestObj g (Json.mkObj [("cmd", "describe")])
     let nActionsJ ← IO.ofExcept <| Json.field "Gymnasium: response" "n_actions" o
-    let obsShapeJ ← IO.ofExcept <| Json.field "Gymnasium: response" "obs_shape" o
+    let observationShapeJson ← IO.ofExcept <| Json.field "Gymnasium: response" "obs_shape" o
 
     let nActions' ← IO.ofExcept <|
-      Json.parseNatStrict "Gymnasium: response.n_actions" nActionsJ
+      Json.nat "Gymnasium: response.n_actions" nActionsJ Boundary.naturalPolicy
     unless nActions' == nActions do
       throw <| IO.userError
         s!"Gymnasium: server reports n_actions={nActions'}, expected nActions={nActions}"
 
-    let obsShapeList ← IO.ofExcept do
-      (← Json.array "Gymnasium: response.obs_shape" obsShapeJ).toList.mapM
-        (Json.parseNatStrict "Gymnasium: response.obs_shape")
+    let observationShapeList ← IO.ofExcept do
+      (← Json.array "Gymnasium: response.obs_shape" observationShapeJson).toList.mapM
+        (Json.nat "Gymnasium: response.obs_shape" (policy := Boundary.naturalPolicy))
 
-    let expectedObs : List Nat := obsShape
-    unless obsShapeList == expectedObs do
+    let expectedObs : List Nat := observationShape
+    unless observationShapeList == expectedObs do
       throw <|
         IO.userError
-          (s!"Gymnasium: server reports obs_shape={obsShapeList}, "
-            ++ s!"expected obsShape={expectedObs} (i.e. {obsShape})")
+          (s!"Gymnasium: server reports obs_shape={observationShapeList}, "
+            ++ s!"expected observationShape={expectedObs} (i.e. {observationShape})")
 
     pure g
   catch e =>
@@ -182,25 +182,25 @@ def spawn {obsShape : Shape} {nActions : Nat}
 
 /-- Reset the environment, sending `seed?` as the `seed` field when given, and return the initial
 observation after `Boundary.checkObservation` accepts it. -/
-def reset {obsShape : Shape} {nActions : Nat}
-    (g : Client obsShape nActions) (seed? : Option Nat := none) :
-    IO (Tensor Float obsShape) := do
+def reset {observationShape : Shape} {nActions : Nat}
+    (g : Client observationShape nActions) (seed? : Option Nat := none) :
+    IO (Tensor Float observationShape) := do
   let fields : List (String × Json) :=
     match seed? with
     | none => [("cmd", "reset")]
     | some s => [("cmd", "reset"), ("seed", (s : Json))]
   let o ← requestObj g (Json.mkObj fields)
   let obsJ ← IO.ofExcept <| Json.field "Gymnasium: response" "obs" o
-  let obs ← IO.ofExcept (Boundary.parseTensorE (field := "obs") obsShape obsJ)
-  IO.ofExcept (Boundary.checkObservation (obsShape := obsShape) (nActions := nActions) g.contract
-    (obs := obs))
+  let obs ← IO.ofExcept (Boundary.tensorOfJson (field := "obs") observationShape obsJ)
+  IO.ofExcept (Boundary.checkObservation (observationShape := observationShape)
+    (nActions := nActions) g.contract (obs := obs))
   pure obs
 
 /-- Send one action through the JSON protocol and parse the resulting transition fields. The
 contract check runs in `Session.stepChecked`, which sees the whole transition. -/
-def step {obsShape : Shape} {nActions : Nat}
-    (g : Client obsShape nActions) (action : Nat) :
-    IO (Tensor Float obsShape × Float × Bool × Bool) := do
+def step {observationShape : Shape} {nActions : Nat}
+    (g : Client observationShape nActions) (action : Nat) :
+    IO (Tensor Float observationShape × Float × Bool × Bool) := do
   let o ← Client.requestObj g (Json.mkObj [("cmd", "step"), ("action", (action : Json))])
   let ctx := "Gymnasium: response"
   let obsJ ← IO.ofExcept <| Json.field ctx "obs" o
@@ -208,11 +208,12 @@ def step {obsShape : Shape} {nActions : Nat}
   let terminated ← IO.ofExcept <| Json.boolField ctx "terminated" o
   let truncated ← IO.ofExcept <| Json.boolField ctx "truncated" o
 
-  let obs ← IO.ofExcept (Boundary.parseTensorE (field := "obs") obsShape obsJ)
+  let obs ← IO.ofExcept (Boundary.tensorOfJson (field := "obs") observationShape obsJ)
   pure (obs, reward, terminated, truncated)
 
 /-- Send `close` to the subprocess, kill it if the request fails, and wait for it to exit. -/
-def close {obsShape : Shape} {nActions : Nat} (g : Client obsShape nActions) : IO Unit := do
+def close {observationShape : Shape} {nActions : Nat} (g : Client observationShape nActions) :
+    IO Unit := do
   try
     let _ ← requestObj g (Json.mkObj [("cmd", "close")])
     pure ()

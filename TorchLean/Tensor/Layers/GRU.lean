@@ -14,12 +14,12 @@ public import TorchLean.Tensor.Contract
 # GRU (spec layer)
 
 Gated recurrent unit cells and their unrolled sequences, in both conventions for the reset gate:
-the reset-before cell of Cho et al. (`GRU`, `cell`, `GRU.sequence`) and PyTorch's
-reset-after cell (`GRU.ResetAfter`, `ResetAfter.cell`, `ResetAfter.sequence`).
+PyTorch's reset-after cell (`GRU`, `GRU.cell`, `GRU.sequence`) and the reset-before cell of Cho
+et al. (`GRU.ResetBefore`, `ResetBefore.cell`, `ResetBefore.sequence`).
 Shapes are part of the parameter types, so a dimension mismatch is a type error.
 
-`GRU.cell` is Cho et al.'s eqs. (5) to (8) plus a bias per gate (`b_r`, `b_z`, `b_n`), which their
-equations don't have. We transcribed it by hand. `GRU.ResetAfter.cell` is the cell of
+`GRU.ResetBefore.cell` is Cho et al.'s eqs. (5) to (8) plus a bias per gate (`b_r`, `b_z`, `b_n`),
+which their equations don't have. We transcribed it by hand. `GRU.cell` is the cell of
 `torch.nn.GRUCell` and `torch.nn.GRU` (PyTorch 2.8 docs), blocks in their `r`, `z`, `n` order.
 Both cells keep the orientation of Cho et al.'s eq. (7) and torch's `h' = (1 - z) ⊙ n + z ⊙ h`,
 so an update gate near one keeps the previous state. Chung et al.'s eq. (5) swaps `z` and `1 - z`.
@@ -42,13 +42,13 @@ values under the pure interpreter. We found no PyTorch test for either cell.
 ## Notes on parameterization
 
 The GRU equations are often written with separate matrices $W_\bullet$ for the input and $U_\bullet$
-for the hidden state. `GRU` uses one `Linear` per gate applied to a concatenated vector
+for the hidden state. `GRU.ResetBefore` uses one `Linear` per gate applied to a concatenated vector
 $[x_t;h_{t-1}]$ (or $[x_t;r_t\odot h_{t-1}]$ for the candidate), whose weight holds $W_\bullet$ and
 $U_\bullet$ side by side, so the cell reuses `Linear.forward` from the spec layer.
 
-`GRU.ResetAfter` keeps PyTorch's two bias vectors, and PyTorch parameters load into it
-unchanged. The two candidate equations are different functions for general recurrent matrices, so
-no change of tensor layout converts one into the other.
+`GRU` keeps PyTorch's two bias vectors, and PyTorch parameters load into it unchanged. The two
+candidate equations are different functions for general recurrent matrices, so no change of tensor
+layout converts one into the other.
 
 Both conventions evaluate the complementary update gate $1 - z_t$ as `sigmoid (-updatePre)`, so the
 candidate term and its gradient can be nonzero after $z_t$ has rounded to one.
@@ -91,7 +91,7 @@ change how an optimizer updates even the reset and update gates.
 The four tensors describe one cell and are copied from PyTorch without transposing, merging biases
 or reordering gates. Picking the layer and direction out of a checkpoint is up to the caller.
 -/
-structure GRU.ResetAfter (α : Type) [Storage α]
+structure GRU (α : Type) [Storage α]
     (inputSize hiddenSize : Nat) where
   /-- PyTorch `weight_ih`, with reset, update, and candidate rows. -/
   inputWeight : Tensor α [3 * hiddenSize, inputSize]
@@ -110,14 +110,14 @@ We first compute both packed affine maps and then split their gate blocks, so th
 $b_{hn}$ sits inside the product `reset * gate hiddenGates 2`. That order is what makes copied
 PyTorch parameters describe the same recurrence.
 -/
-def GRU.ResetAfter.cell {inputSize hiddenSize : Nat}
-    (gru : ResetAfter α inputSize hiddenSize)
+def GRU.cell {inputSize hiddenSize : Nat}
+    (gru : GRU α inputSize hiddenSize)
     (input : Tensor α [inputSize]) (prevHidden : Tensor α [hiddenSize]) :
     Tensor α [hiddenSize] :=
   let inputGates := Tensor.contract gru.inputWeight input _ _ [3 *
-      hiddenSize] .matVec + gru.inputBias
+      hiddenSize] .matvec + gru.inputBias
   let hiddenGates := Tensor.contract gru.hiddenWeight prevHidden _ _ [3 *
-      hiddenSize] .matVec + gru.hiddenBias
+      hiddenSize] .matvec + gru.hiddenBias
   let gate := fun (values : Tensor α [3 * hiddenSize]) (index : Fin 3) =>
     let start := index.val * hiddenSize
     have hRange : start + hiddenSize ≤ 3 * hiddenSize := by
@@ -137,14 +137,13 @@ def GRU.ResetAfter.cell {inputSize hiddenSize : Nat}
 
 /-- Unroll the reset-after cell from the supplied initial state, returning every hidden state and
 the final one (`initialHidden` for an empty sequence). -/
-def GRU.ResetAfter.sequence {seqLen inputSize hiddenSize : Nat}
-    (gru : ResetAfter α inputSize hiddenSize)
+def GRU.sequence {seqLen inputSize hiddenSize : Nat}
+    (gru : GRU α inputSize hiddenSize)
     (inputs : Tensor α [seqLen, inputSize]) (initialHidden : Tensor α [hiddenSize]) :
     Tensor α [seqLen, hiddenSize] × Tensor α [hiddenSize] :=
-  let (finalHidden, outputs) := Sequence.mapAccum seqLen initialHidden fun i previous =>
-    let hidden := cell gru (Tensor.unstack inputs i) previous
-    (hidden, hidden)
-  (Tensor.dim outputs.getScalar, finalHidden)
+  Sequence.scan (fun input previous =>
+    let hidden := cell gru input previous
+    (hidden, hidden)) inputs initialHidden
 
 /--
 Parameters for a single reset-before GRU cell in concatenated form: one `Linear` per gate,
@@ -152,7 +151,7 @@ applied to $[x_t;h_{t-1}]$ (length `inputSize + hiddenSize`) for the reset and u
 $[x_t;r_t\odot h_{t-1}]$ for the candidate. Each gate weight is
 `[hiddenSize, inputSize + hiddenSize]` and each gate bias `[hiddenSize]`.
 -/
-structure GRU (α : Type) [Storage α]
+structure GRU.ResetBefore (α : Type) [Storage α]
     (inputSize hiddenSize : Nat) where
   /-- Reset gate, $r_t=\operatorname{sigmoid}(W_r[x_t;h_{t-1}]+b_r)$. -/
   reset : Linear α (inputSize + hiddenSize) hiddenSize
@@ -165,10 +164,10 @@ structure GRU (α : Type) [Storage α]
 One reset-before GRU step: the next hidden state $h_t$ from the input $x_t$ and the previous state
 $h_{t-1}$, with the reset gate applied to $h_{t-1}$ before the candidate's linear map.
 
-For PyTorch parameters use `GRU.ResetAfter.cell`.
+For PyTorch parameters use `GRU.cell`.
 -/
-def GRU.cell {inputSize hiddenSize : Nat}
-  (gru : GRU α inputSize hiddenSize)
+def GRU.ResetBefore.cell {inputSize hiddenSize : Nat}
+  (gru : GRU.ResetBefore α inputSize hiddenSize)
   (input : Tensor α [inputSize])
   (prevHidden : Tensor α [hiddenSize]) :
   Tensor α [hiddenSize] :=
@@ -204,14 +203,13 @@ Unroll a reset-before GRU over `seqLen` timesteps (time-major) from `initialHidd
 The result is the sequence of hidden states $[h_0,\ldots,h_{\mathtt{seqLen}-1}]$ and the final
 hidden state, which is `initialHidden` for an empty sequence.
 -/
-def GRU.sequence {seqLen inputSize hiddenSize : Nat}
-  (gru : GRU α inputSize hiddenSize)
+def GRU.ResetBefore.sequence {seqLen inputSize hiddenSize : Nat}
+  (gru : GRU.ResetBefore α inputSize hiddenSize)
   (inputs : Tensor α [seqLen, inputSize])
   (initialHidden : Tensor α [hiddenSize]) :
   Tensor α [seqLen, hiddenSize] × Tensor α [hiddenSize] :=
-  let (finalHidden, outputs) := Sequence.mapAccum seqLen initialHidden fun i previous =>
-    let hidden := cell gru (Tensor.unstack inputs i) previous
-    (hidden, hidden)
-  (Tensor.dim outputs.getScalar, finalHidden)
+  Sequence.scan (fun input previous =>
+    let hidden := cell gru input previous
+    (hidden, hidden)) inputs initialHidden
 
 end TorchLean

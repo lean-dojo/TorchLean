@@ -39,7 +39,7 @@ def compileReductionLogicalIndex
     (checked : Expr)
     (outputFin fiberFin outputValue fiberValue : Expr) :
     TermElabM (Expr × Expr × Expr) := do
-  let value ← mkAppM ``Transform.value #[checked]
+  let value ← mkAppM ``Transform.plan #[checked]
   let normalized ← mkAppM ``TransformPlan.normalized #[value]
   let axisLength ← mkAppM ``TransformPlan.axisLength #[value]
   let inputAxes ←

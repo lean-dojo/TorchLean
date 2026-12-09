@@ -260,21 +260,21 @@ theorem Shape.Coord.linearize_cast
   cases hShape
   rfl
 
-namespace Tensor.Rep
+namespace Tensor
 
 /-- Casting a tensor shape equals reindexing along the induced coordinate cast. -/
 theorem cast_eq_reindex {α : Type u} [Storage α]
     {sourceShape targetShape : Shape}
     (hShape : sourceShape = targetShape)
-    (tensor : Rep α sourceShape) :
-    cast (congrArg (fun shape => Rep α shape) hShape) tensor =
-      Rep.reindex
+    (tensor : Tensor α sourceShape) :
+    cast (congrArg (fun shape => Tensor α shape) hShape) tensor =
+      Tensor.reindex
         (Equiv.cast (congrArg Coord hShape.symm)) tensor := by
   cases hShape
   ext coordinate
   simp
 
-end Tensor.Rep
+end Tensor
 
 /--
 Linearizing a composed coordinate map is unchanged when function composition

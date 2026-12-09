@@ -36,7 +36,7 @@ def cliName : Device → String
   | .cuda => "cuda"
 
 /-- The device names `parse` accepts, separated by `|`, for help texts. -/
-def help : String := "cpu|gpu|cuda"
+def choices : String := "cpu|gpu|cuda"
 
 /-- Parse a backend device name, failing with a diagnostic that lists the names in `help`. `gpu`
 parses to `cuda` as well, and CLI layers resolve policy names such as `auto` before calling
@@ -45,7 +45,7 @@ def parse : String → Except String Device
   | "cpu" => pure .cpu
   | "cuda" => pure .cuda
   | "gpu" => pure .cuda
-  | value => throw s!"unknown device {value} (known devices: {help})"
+  | value => throw s!"unknown device {value} (known devices: {choices})"
 
 /-- `parse` reads back every `cliName`. -/
 theorem parse_cliName (d : Device) : parse d.cliName = .ok d := by
@@ -62,7 +62,7 @@ inductive Provider where
   deriving DecidableEq, Repr
 
 /--
-How much TorchLean knows about an implementation.
+The evidence TorchLean has for an implementation.
 
 `checked` records maintained runtime guards and regression evidence, wrappers around LibTorch
 included, which test an implementation without proving it. `trustedExternal` records a boundary
@@ -107,7 +107,7 @@ def external : AssurancePolicy :=
   { allowTrustedExternal := true }
 
 /-- Whether the policy admits a capsule with the given implementation trust level. -/
-def acceptsTrust (policy : AssurancePolicy) : TrustLevel → Bool
+def isTrustAccepted (policy : AssurancePolicy) : TrustLevel → Bool
   | .checked => true
   | .trustedExternal => policy.allowTrustedExternal
 
@@ -120,7 +120,7 @@ inductive VJPMode where
   /-- TorchLean composes the local VJP from runtime operations. -/
   | torchLeanTape
   /-- The native bridge supplies the selected local VJP, without recording an autograd graph. -/
-  | backendVJP
+  | backend
   deriving DecidableEq, Repr
 
 /-- Provider preference used when selecting an implementation for an operation. -/

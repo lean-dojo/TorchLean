@@ -1,12 +1,354 @@
 {
   "repository": "lean-dojo/TorchLean",
   "workflow": "blueprint.yml",
-  "generatedAt": "2026-11-21T02:46:54.062178+00:00",
+  "generatedAt": "2026-12-08T17:03:20.090735+00:00",
   "runs": [
     {
+      "id": 48069282263,
+      "event": "push",
+      "head_sha": "9231d5792134706d66f8837a0330413ef36b4d4f",
+      "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/48069282263",
+      "run_started_at": "2026-12-08T16:02:16Z",
+      "job": {
+        "started_at": "2026-12-08T16:02:23Z",
+        "completed_at": "2026-12-08T16:05:21Z",
+        "steps": [
+          {
+            "name": "Set up job",
+            "started_at": "2026-12-08T16:02:24Z",
+            "completed_at": "2026-12-08T16:02:26Z"
+          },
+          {
+            "name": "Checkout project",
+            "started_at": "2026-12-08T16:02:26Z",
+            "completed_at": "2026-12-08T16:02:28Z"
+          },
+          {
+            "name": "Reuse generated documentation",
+            "started_at": "2026-12-08T16:02:28Z",
+            "completed_at": "2026-12-08T16:02:31Z"
+          },
+          {
+            "name": "Bundle dependencies",
+            "started_at": "2026-12-08T16:02:31Z",
+            "completed_at": "2026-12-08T16:02:35Z"
+          },
+          {
+            "name": "Refresh build timing history",
+            "started_at": "2026-12-08T16:02:35Z",
+            "completed_at": "2026-12-08T16:02:41Z"
+          },
+          {
+            "name": "Build website using Jekyll",
+            "started_at": "2026-12-08T16:02:41Z",
+            "completed_at": "2026-12-08T16:02:46Z"
+          },
+          {
+            "name": "Check generated links and anchors",
+            "started_at": "2026-12-08T16:02:46Z",
+            "completed_at": "2026-12-08T16:05:04Z"
+          },
+          {
+            "name": "Keep generated documentation with the published site",
+            "started_at": "2026-12-08T16:05:04Z",
+            "completed_at": "2026-12-08T16:05:09Z"
+          },
+          {
+            "name": "Upload website (API documentation, blueprint and any home page)",
+            "started_at": "2026-12-08T16:05:09Z",
+            "completed_at": "2026-12-08T16:05:18Z"
+          },
+          {
+            "name": "Post Checkout project",
+            "started_at": "2026-12-08T16:05:18Z",
+            "completed_at": "2026-12-08T16:05:18Z"
+          },
+          {
+            "name": "Complete job",
+            "started_at": "2026-12-08T16:05:18Z",
+            "completed_at": "2026-12-08T16:05:18Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": 48069359831,
+      "event": "workflow_dispatch",
+      "head_sha": "9231d5792134706d66f8837a0330413ef36b4d4f",
+      "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/48069359831",
+      "run_started_at": "2026-12-08T13:22:02Z",
+      "job": {
+        "started_at": "2026-12-08T13:22:21Z",
+        "completed_at": "2026-12-08T15:40:26Z",
+        "steps": [
+          {
+            "name": "Set up job",
+            "started_at": "2026-12-08T13:22:22Z",
+            "completed_at": "2026-12-08T13:22:23Z"
+          },
+          {
+            "name": "Checkout project",
+            "started_at": "2026-12-08T13:22:23Z",
+            "completed_at": "2026-12-08T13:22:25Z"
+          },
+          {
+            "name": "Reuse generated documentation",
+            "started_at": "2026-12-08T13:22:25Z",
+            "completed_at": "2026-12-08T13:22:27Z"
+          },
+          {
+            "name": "Free runner disk space",
+            "started_at": "2026-12-08T13:22:27Z",
+            "completed_at": "2026-12-08T13:23:51Z"
+          },
+          {
+            "name": "Install elan",
+            "started_at": "2026-12-08T13:23:51Z",
+            "completed_at": "2026-12-08T13:23:52Z"
+          },
+          {
+            "name": "Get Mathlib cache",
+            "started_at": "2026-12-08T13:23:52Z",
+            "completed_at": "2026-12-08T13:25:32Z"
+          },
+          {
+            "name": "Build project API documentation",
+            "started_at": "2026-12-08T13:25:32Z",
+            "completed_at": "2026-12-08T15:27:10Z"
+          },
+          {
+            "name": "Build Verso guide from `home_page/blueprint`",
+            "started_at": "2026-12-08T15:27:10Z",
+            "completed_at": "2026-12-08T15:37:24Z"
+          },
+          {
+            "name": "Build dependency graphs",
+            "started_at": "2026-12-08T15:37:24Z",
+            "completed_at": "2026-12-08T15:38:19Z"
+          },
+          {
+            "name": "Bundle dependencies",
+            "started_at": "2026-12-08T15:38:19Z",
+            "completed_at": "2026-12-08T15:38:23Z"
+          },
+          {
+            "name": "Refresh build timing history",
+            "started_at": "2026-12-08T15:38:23Z",
+            "completed_at": "2026-12-08T15:38:29Z"
+          },
+          {
+            "name": "Build website using Jekyll",
+            "started_at": "2026-12-08T15:38:29Z",
+            "completed_at": "2026-12-08T15:38:33Z"
+          },
+          {
+            "name": "Check generated links and anchors",
+            "started_at": "2026-12-08T15:38:33Z",
+            "completed_at": "2026-12-08T15:40:13Z"
+          },
+          {
+            "name": "Save regenerated documentation",
+            "started_at": "2026-12-08T15:40:13Z",
+            "completed_at": "2026-12-08T15:40:14Z"
+          },
+          {
+            "name": "Keep generated documentation with the published site",
+            "started_at": "2026-12-08T15:40:14Z",
+            "completed_at": "2026-12-08T15:40:18Z"
+          },
+          {
+            "name": "Upload website (API documentation, blueprint and any home page)",
+            "started_at": "2026-12-08T15:40:18Z",
+            "completed_at": "2026-12-08T15:40:24Z"
+          },
+          {
+            "name": "Post Checkout project",
+            "started_at": "2026-12-08T15:40:24Z",
+            "completed_at": "2026-12-08T15:40:25Z"
+          },
+          {
+            "name": "Complete job",
+            "started_at": "2026-12-08T15:40:25Z",
+            "completed_at": "2026-12-08T15:40:25Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": 47863643905,
+      "event": "push",
+      "head_sha": "71f513f8868bc2e9529fa13a4692b9992d27f0db",
+      "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/47863643905",
+      "run_started_at": "2026-12-07T16:13:01Z",
+      "job": {
+        "started_at": "2026-12-07T16:13:03Z",
+        "completed_at": "2026-12-07T16:16:29Z",
+        "steps": [
+          {
+            "name": "Set up job",
+            "started_at": "2026-12-07T16:13:04Z",
+            "completed_at": "2026-12-07T16:13:06Z"
+          },
+          {
+            "name": "Checkout project",
+            "started_at": "2026-12-07T16:13:06Z",
+            "completed_at": "2026-12-07T16:13:09Z"
+          },
+          {
+            "name": "Reuse generated documentation",
+            "started_at": "2026-12-07T16:13:09Z",
+            "completed_at": "2026-12-07T16:13:10Z"
+          },
+          {
+            "name": "Bundle dependencies",
+            "started_at": "2026-12-07T16:13:10Z",
+            "completed_at": "2026-12-07T16:13:14Z"
+          },
+          {
+            "name": "Refresh build timing history",
+            "started_at": "2026-12-07T16:13:14Z",
+            "completed_at": "2026-12-07T16:13:19Z"
+          },
+          {
+            "name": "Build website using Jekyll",
+            "started_at": "2026-12-07T16:13:19Z",
+            "completed_at": "2026-12-07T16:13:23Z"
+          },
+          {
+            "name": "Check generated links and anchors",
+            "started_at": "2026-12-07T16:13:23Z",
+            "completed_at": "2026-12-07T16:16:13Z"
+          },
+          {
+            "name": "Keep generated documentation with the published site",
+            "started_at": "2026-12-07T16:16:13Z",
+            "completed_at": "2026-12-07T16:16:18Z"
+          },
+          {
+            "name": "Upload website (API documentation, blueprint and any home page)",
+            "started_at": "2026-12-07T16:16:18Z",
+            "completed_at": "2026-12-07T16:16:27Z"
+          },
+          {
+            "name": "Post Checkout project",
+            "started_at": "2026-12-07T16:16:27Z",
+            "completed_at": "2026-12-07T16:16:27Z"
+          },
+          {
+            "name": "Complete job",
+            "started_at": "2026-12-07T16:16:27Z",
+            "completed_at": "2026-12-07T16:16:27Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": 47811666609,
+      "event": "workflow_dispatch",
+      "head_sha": "d0e0c69ea982ed80fa172aaf196dc9d313dab985",
+      "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/47811666609",
+      "run_started_at": "2026-12-07T11:35:47Z",
+      "job": {
+        "started_at": "2026-12-07T11:35:51Z",
+        "completed_at": "2026-12-07T14:33:03Z",
+        "steps": [
+          {
+            "name": "Set up job",
+            "started_at": "2026-12-07T11:35:52Z",
+            "completed_at": "2026-12-07T11:35:53Z"
+          },
+          {
+            "name": "Checkout project",
+            "started_at": "2026-12-07T11:35:53Z",
+            "completed_at": "2026-12-07T11:35:56Z"
+          },
+          {
+            "name": "Reuse generated documentation",
+            "started_at": "2026-12-07T11:35:56Z",
+            "completed_at": "2026-12-07T11:35:57Z"
+          },
+          {
+            "name": "Free runner disk space",
+            "started_at": "2026-12-07T11:35:57Z",
+            "completed_at": "2026-12-07T11:37:31Z"
+          },
+          {
+            "name": "Install elan",
+            "started_at": "2026-12-07T11:37:31Z",
+            "completed_at": "2026-12-07T11:37:31Z"
+          },
+          {
+            "name": "Get Mathlib cache",
+            "started_at": "2026-12-07T11:37:31Z",
+            "completed_at": "2026-12-07T11:39:21Z"
+          },
+          {
+            "name": "Build project API documentation",
+            "started_at": "2026-12-07T11:39:21Z",
+            "completed_at": "2026-12-07T14:16:26Z"
+          },
+          {
+            "name": "Build Verso guide from `home_page/blueprint`",
+            "started_at": "2026-12-07T14:16:26Z",
+            "completed_at": "2026-12-07T14:28:58Z"
+          },
+          {
+            "name": "Build dependency graphs",
+            "started_at": "2026-12-07T14:28:58Z",
+            "completed_at": "2026-12-07T14:30:20Z"
+          },
+          {
+            "name": "Bundle dependencies",
+            "started_at": "2026-12-07T14:30:20Z",
+            "completed_at": "2026-12-07T14:30:26Z"
+          },
+          {
+            "name": "Refresh build timing history",
+            "started_at": "2026-12-07T14:30:26Z",
+            "completed_at": "2026-12-07T14:30:32Z"
+          },
+          {
+            "name": "Build website using Jekyll",
+            "started_at": "2026-12-07T14:30:32Z",
+            "completed_at": "2026-12-07T14:30:39Z"
+          },
+          {
+            "name": "Check generated links and anchors",
+            "started_at": "2026-12-07T14:30:39Z",
+            "completed_at": "2026-12-07T14:32:37Z"
+          },
+          {
+            "name": "Save regenerated documentation",
+            "started_at": "2026-12-07T14:32:37Z",
+            "completed_at": "2026-12-07T14:32:39Z"
+          },
+          {
+            "name": "Keep generated documentation with the published site",
+            "started_at": "2026-12-07T14:32:39Z",
+            "completed_at": "2026-12-07T14:32:44Z"
+          },
+          {
+            "name": "Upload website (API documentation, blueprint and any home page)",
+            "started_at": "2026-12-07T14:32:44Z",
+            "completed_at": "2026-12-07T14:32:57Z"
+          },
+          {
+            "name": "Post Checkout project",
+            "started_at": "2026-12-07T14:32:57Z",
+            "completed_at": "2026-12-07T14:32:57Z"
+          },
+          {
+            "name": "Complete job",
+            "started_at": "2026-12-07T14:32:57Z",
+            "completed_at": "2026-12-07T14:32:58Z"
+          }
+        ]
+      }
+    },
+    {
       "id": 43286750769,
+      "event": "push",
       "head_sha": "bb95db148ab63e3beb3e9c43813ad782bdddad67",
-      "display_title": "Publish website without automatic Lean rebuilds",
       "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/43286750769",
       "run_started_at": "2026-11-12T19:06:36Z",
       "job": {
@@ -73,8 +415,8 @@
     },
     {
       "id": 43175531864,
+      "event": "push",
       "head_sha": "31a8fc53733630c26aca2fbda3aa1f20f8bc8ff3",
-      "display_title": "Preserve CUDA cross-entropy tails after individual exponentials under\u2026",
       "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/43175531864",
       "run_started_at": "2026-11-12T07:28:36Z",
       "job": {
@@ -171,8 +513,8 @@
     },
     {
       "id": 43109277303,
+      "event": "push",
       "head_sha": "c52656d62412e11f732f4fdeb0b9d909705dd891",
-      "display_title": "Strengthen verification and migrate CUDA to the LibTorch Stable ABI",
       "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/43109277303",
       "run_started_at": "2026-11-11T22:09:00Z",
       "job": {
@@ -269,8 +611,8 @@
     },
     {
       "id": 42914733505,
+      "event": "push",
       "head_sha": "c2ff005b2fb2a36ca0f09c6218c7eeb9fd667751",
-      "display_title": "Finish the TorchLean unification review",
       "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/42914733505",
       "run_started_at": "2026-11-10T22:27:31Z",
       "job": {
@@ -361,538 +703,6 @@
             "name": "Complete job",
             "started_at": "2026-11-11T02:00:30Z",
             "completed_at": "2026-11-11T02:00:30Z"
-          }
-        ]
-      }
-    },
-    {
-      "id": 40447034541,
-      "head_sha": "f37cbc5aca8e79943b0ef0e3d3499ca9719d7c2b",
-      "display_title": "Improve numerical stability, autograd and numerical certificates",
-      "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/40447034541",
-      "run_started_at": "2026-10-27T03:57:23Z",
-      "job": {
-        "started_at": "2026-10-27T03:57:26Z",
-        "completed_at": "2026-10-27T06:24:23Z",
-        "steps": [
-          {
-            "name": "Set up job",
-            "started_at": "2026-10-27T03:57:27Z",
-            "completed_at": "2026-10-27T03:57:29Z"
-          },
-          {
-            "name": "Checkout project",
-            "started_at": "2026-10-27T03:57:29Z",
-            "completed_at": "2026-10-27T03:57:32Z"
-          },
-          {
-            "name": "Reuse generated documentation",
-            "started_at": "2026-10-27T03:57:32Z",
-            "completed_at": "2026-10-27T03:57:33Z"
-          },
-          {
-            "name": "Free runner disk space",
-            "started_at": "2026-10-27T03:57:33Z",
-            "completed_at": "2026-10-27T03:59:08Z"
-          },
-          {
-            "name": "Install elan",
-            "started_at": "2026-10-27T03:59:08Z",
-            "completed_at": "2026-10-27T03:59:09Z"
-          },
-          {
-            "name": "Get Mathlib cache",
-            "started_at": "2026-10-27T03:59:09Z",
-            "completed_at": "2026-10-27T04:00:50Z"
-          },
-          {
-            "name": "Cache API docs",
-            "started_at": "2026-10-27T04:00:50Z",
-            "completed_at": "2026-10-27T04:00:50Z"
-          },
-          {
-            "name": "Build project API documentation",
-            "started_at": "2026-10-27T04:00:50Z",
-            "completed_at": "2026-10-27T05:46:26Z"
-          },
-          {
-            "name": "Copy API documentation to `home_page/docs`",
-            "started_at": "2026-10-27T05:46:26Z",
-            "completed_at": "2026-10-27T05:47:21Z"
-          },
-          {
-            "name": "Build Verso guide from `home_page/blueprint`",
-            "started_at": "2026-10-27T05:47:21Z",
-            "completed_at": "2026-10-27T06:18:26Z"
-          },
-          {
-            "name": "Trim Lake build metadata from docs",
-            "started_at": "2026-10-27T06:18:26Z",
-            "completed_at": "2026-10-27T06:18:27Z"
-          },
-          {
-            "name": "Reset generated manual output",
-            "started_at": "2026-10-27T06:18:27Z",
-            "completed_at": "2026-10-27T06:18:27Z"
-          },
-          {
-            "name": "Build dependency graph audit",
-            "started_at": "2026-10-27T06:18:27Z",
-            "completed_at": "2026-10-27T06:18:36Z"
-          },
-          {
-            "name": "Build interactive import graph HTML",
-            "started_at": "2026-10-27T06:18:36Z",
-            "completed_at": "2026-10-27T06:22:08Z"
-          },
-          {
-            "name": "Check generated documentation is complete",
-            "started_at": "2026-10-27T06:22:08Z",
-            "completed_at": "2026-10-27T06:22:08Z"
-          },
-          {
-            "name": "Bundle dependencies",
-            "started_at": "2026-10-27T06:22:08Z",
-            "completed_at": "2026-10-27T06:22:13Z"
-          },
-          {
-            "name": "Refresh build timing history",
-            "started_at": "2026-10-27T06:22:13Z",
-            "completed_at": "2026-10-27T06:22:18Z"
-          },
-          {
-            "name": "Build website using Jekyll",
-            "started_at": "2026-10-27T06:22:18Z",
-            "completed_at": "2026-10-27T06:22:22Z"
-          },
-          {
-            "name": "Check generated links and anchors",
-            "started_at": "2026-10-27T06:22:22Z",
-            "completed_at": "2026-10-27T06:23:27Z"
-          },
-          {
-            "name": "Upload website (API documentation, blueprint and any home page)",
-            "started_at": "2026-10-27T06:23:27Z",
-            "completed_at": "2026-10-27T06:23:32Z"
-          },
-          {
-            "name": "Post Cache API docs",
-            "started_at": "2026-10-27T06:23:32Z",
-            "completed_at": "2026-10-27T06:23:37Z"
-          },
-          {
-            "name": "Post Reuse generated documentation",
-            "started_at": "2026-10-27T06:23:37Z",
-            "completed_at": "2026-10-27T06:24:20Z"
-          },
-          {
-            "name": "Post Checkout project",
-            "started_at": "2026-10-27T06:24:20Z",
-            "completed_at": "2026-10-27T06:24:20Z"
-          },
-          {
-            "name": "Complete job",
-            "started_at": "2026-10-27T06:24:20Z",
-            "completed_at": "2026-10-27T06:24:20Z"
-          }
-        ]
-      }
-    },
-    {
-      "id": 40052892970,
-      "head_sha": "a69861408e6f23c7dba8e915aad4a60ef39a4fc9",
-      "display_title": "Migrate arithmetic, proofs, and documentation to FloatLib 2",
-      "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/40052892970",
-      "run_started_at": "2026-10-24T02:08:10Z",
-      "job": {
-        "started_at": "2026-10-24T02:08:12Z",
-        "completed_at": "2026-10-24T04:35:39Z",
-        "steps": [
-          {
-            "name": "Set up job",
-            "started_at": "2026-10-24T02:08:13Z",
-            "completed_at": "2026-10-24T02:08:15Z"
-          },
-          {
-            "name": "Checkout project",
-            "started_at": "2026-10-24T02:08:15Z",
-            "completed_at": "2026-10-24T02:08:17Z"
-          },
-          {
-            "name": "Reuse generated documentation",
-            "started_at": "2026-10-24T02:08:17Z",
-            "completed_at": "2026-10-24T02:08:19Z"
-          },
-          {
-            "name": "Free runner disk space",
-            "started_at": "2026-10-24T02:08:19Z",
-            "completed_at": "2026-10-24T02:09:52Z"
-          },
-          {
-            "name": "Install elan",
-            "started_at": "2026-10-24T02:09:52Z",
-            "completed_at": "2026-10-24T02:09:53Z"
-          },
-          {
-            "name": "Get Mathlib cache",
-            "started_at": "2026-10-24T02:09:53Z",
-            "completed_at": "2026-10-24T02:11:47Z"
-          },
-          {
-            "name": "Cache API docs",
-            "started_at": "2026-10-24T02:11:47Z",
-            "completed_at": "2026-10-24T02:11:47Z"
-          },
-          {
-            "name": "Build project API documentation",
-            "started_at": "2026-10-24T02:11:47Z",
-            "completed_at": "2026-10-24T03:57:28Z"
-          },
-          {
-            "name": "Copy API documentation to `home_page/docs`",
-            "started_at": "2026-10-24T03:57:28Z",
-            "completed_at": "2026-10-24T03:58:21Z"
-          },
-          {
-            "name": "Build Verso guide from `home_page/blueprint`",
-            "started_at": "2026-10-24T03:58:21Z",
-            "completed_at": "2026-10-24T04:29:37Z"
-          },
-          {
-            "name": "Trim Lake build metadata from docs",
-            "started_at": "2026-10-24T04:29:37Z",
-            "completed_at": "2026-10-24T04:29:38Z"
-          },
-          {
-            "name": "Reset generated manual output",
-            "started_at": "2026-10-24T04:29:38Z",
-            "completed_at": "2026-10-24T04:29:38Z"
-          },
-          {
-            "name": "Build dependency graph audit",
-            "started_at": "2026-10-24T04:29:38Z",
-            "completed_at": "2026-10-24T04:29:47Z"
-          },
-          {
-            "name": "Build interactive import graph HTML",
-            "started_at": "2026-10-24T04:29:47Z",
-            "completed_at": "2026-10-24T04:33:27Z"
-          },
-          {
-            "name": "Check generated documentation is complete",
-            "started_at": "2026-10-24T04:33:27Z",
-            "completed_at": "2026-10-24T04:33:27Z"
-          },
-          {
-            "name": "Bundle dependencies",
-            "started_at": "2026-10-24T04:33:27Z",
-            "completed_at": "2026-10-24T04:33:32Z"
-          },
-          {
-            "name": "Refresh build timing history",
-            "started_at": "2026-10-24T04:33:32Z",
-            "completed_at": "2026-10-24T04:33:38Z"
-          },
-          {
-            "name": "Build website using Jekyll",
-            "started_at": "2026-10-24T04:33:38Z",
-            "completed_at": "2026-10-24T04:33:42Z"
-          },
-          {
-            "name": "Check generated links and anchors",
-            "started_at": "2026-10-24T04:33:42Z",
-            "completed_at": "2026-10-24T04:34:45Z"
-          },
-          {
-            "name": "Upload website (API documentation, blueprint and any home page)",
-            "started_at": "2026-10-24T04:34:45Z",
-            "completed_at": "2026-10-24T04:34:50Z"
-          },
-          {
-            "name": "Post Cache API docs",
-            "started_at": "2026-10-24T04:34:50Z",
-            "completed_at": "2026-10-24T04:34:54Z"
-          },
-          {
-            "name": "Post Reuse generated documentation",
-            "started_at": "2026-10-24T04:34:54Z",
-            "completed_at": "2026-10-24T04:35:37Z"
-          },
-          {
-            "name": "Post Checkout project",
-            "started_at": "2026-10-24T04:35:37Z",
-            "completed_at": "2026-10-24T04:35:37Z"
-          },
-          {
-            "name": "Complete job",
-            "started_at": "2026-10-24T04:35:37Z",
-            "completed_at": "2026-10-24T04:35:37Z"
-          }
-        ]
-      }
-    },
-    {
-      "id": 39993850995,
-      "head_sha": "12b613b075f9271f7075c1b197aa49a15cd3f816",
-      "display_title": "Merge PR #29: faster NPY loading with unboxed storage",
-      "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/39993850995",
-      "run_started_at": "2026-10-23T17:17:26Z",
-      "job": {
-        "started_at": "2026-10-23T17:17:28Z",
-        "completed_at": "2026-10-23T19:03:07Z",
-        "steps": [
-          {
-            "name": "Set up job",
-            "started_at": "2026-10-23T17:17:29Z",
-            "completed_at": "2026-10-23T17:17:31Z"
-          },
-          {
-            "name": "Checkout project",
-            "started_at": "2026-10-23T17:17:31Z",
-            "completed_at": "2026-10-23T17:17:33Z"
-          },
-          {
-            "name": "Reuse generated documentation",
-            "started_at": "2026-10-23T17:17:33Z",
-            "completed_at": "2026-10-23T17:17:33Z"
-          },
-          {
-            "name": "Free runner disk space",
-            "started_at": "2026-10-23T17:17:33Z",
-            "completed_at": "2026-10-23T17:19:23Z"
-          },
-          {
-            "name": "Install elan",
-            "started_at": "2026-10-23T17:19:23Z",
-            "completed_at": "2026-10-23T17:19:24Z"
-          },
-          {
-            "name": "Get Mathlib cache",
-            "started_at": "2026-10-23T17:19:24Z",
-            "completed_at": "2026-10-23T17:21:08Z"
-          },
-          {
-            "name": "Cache API docs",
-            "started_at": "2026-10-23T17:21:08Z",
-            "completed_at": "2026-10-23T17:21:11Z"
-          },
-          {
-            "name": "Build project API documentation",
-            "started_at": "2026-10-23T17:21:11Z",
-            "completed_at": "2026-10-23T18:37:31Z"
-          },
-          {
-            "name": "Copy API documentation to `home_page/docs`",
-            "started_at": "2026-10-23T18:37:31Z",
-            "completed_at": "2026-10-23T18:38:04Z"
-          },
-          {
-            "name": "Build Verso guide from `home_page/blueprint`",
-            "started_at": "2026-10-23T18:38:04Z",
-            "completed_at": "2026-10-23T18:58:59Z"
-          },
-          {
-            "name": "Trim Lake build metadata from docs",
-            "started_at": "2026-10-23T18:58:59Z",
-            "completed_at": "2026-10-23T18:58:59Z"
-          },
-          {
-            "name": "Reset generated manual output",
-            "started_at": "2026-10-23T18:58:59Z",
-            "completed_at": "2026-10-23T18:58:59Z"
-          },
-          {
-            "name": "Build dependency graph audit",
-            "started_at": "2026-10-23T18:58:59Z",
-            "completed_at": "2026-10-23T18:59:04Z"
-          },
-          {
-            "name": "Build interactive import graph HTML",
-            "started_at": "2026-10-23T18:59:04Z",
-            "completed_at": "2026-10-23T19:01:27Z"
-          },
-          {
-            "name": "Check generated documentation is complete",
-            "started_at": "2026-10-23T19:01:27Z",
-            "completed_at": "2026-10-23T19:01:27Z"
-          },
-          {
-            "name": "Bundle dependencies",
-            "started_at": "2026-10-23T19:01:27Z",
-            "completed_at": "2026-10-23T19:01:54Z"
-          },
-          {
-            "name": "Refresh build timing history",
-            "started_at": "2026-10-23T19:01:54Z",
-            "completed_at": "2026-10-23T19:01:59Z"
-          },
-          {
-            "name": "Build website using Jekyll",
-            "started_at": "2026-10-23T19:01:59Z",
-            "completed_at": "2026-10-23T19:02:03Z"
-          },
-          {
-            "name": "Check generated links and anchors",
-            "started_at": "2026-10-23T19:02:03Z",
-            "completed_at": "2026-10-23T19:02:40Z"
-          },
-          {
-            "name": "Upload website (API documentation, blueprint and any home page)",
-            "started_at": "2026-10-23T19:02:40Z",
-            "completed_at": "2026-10-23T19:02:43Z"
-          },
-          {
-            "name": "Post Cache API docs",
-            "started_at": "2026-10-23T19:02:43Z",
-            "completed_at": "2026-10-23T19:02:43Z"
-          },
-          {
-            "name": "Post Reuse generated documentation",
-            "started_at": "2026-10-23T19:02:43Z",
-            "completed_at": "2026-10-23T19:03:05Z"
-          },
-          {
-            "name": "Post Checkout project",
-            "started_at": "2026-10-23T19:03:05Z",
-            "completed_at": "2026-10-23T19:03:05Z"
-          },
-          {
-            "name": "Complete job",
-            "started_at": "2026-10-23T19:03:05Z",
-            "completed_at": "2026-10-23T19:03:05Z"
-          }
-        ]
-      }
-    },
-    {
-      "id": 39903830977,
-      "head_sha": "a207636b40f1076981994b4a28e272a9bdc71750",
-      "display_title": "Fix CUDA batch means and reject unsafe frontend imports",
-      "html_url": "https://github.com/lean-dojo/TorchLean/actions/runs/39903830977",
-      "run_started_at": "2026-10-23T05:05:26Z",
-      "job": {
-        "started_at": "2026-10-23T05:05:29Z",
-        "completed_at": "2026-10-23T07:07:11Z",
-        "steps": [
-          {
-            "name": "Set up job",
-            "started_at": "2026-10-23T05:05:30Z",
-            "completed_at": "2026-10-23T05:05:32Z"
-          },
-          {
-            "name": "Checkout project",
-            "started_at": "2026-10-23T05:05:32Z",
-            "completed_at": "2026-10-23T05:05:35Z"
-          },
-          {
-            "name": "Reuse generated documentation",
-            "started_at": "2026-10-23T05:05:35Z",
-            "completed_at": "2026-10-23T05:05:36Z"
-          },
-          {
-            "name": "Free runner disk space",
-            "started_at": "2026-10-23T05:05:36Z",
-            "completed_at": "2026-10-23T05:07:42Z"
-          },
-          {
-            "name": "Install elan",
-            "started_at": "2026-10-23T05:07:42Z",
-            "completed_at": "2026-10-23T05:07:43Z"
-          },
-          {
-            "name": "Get Mathlib cache",
-            "started_at": "2026-10-23T05:07:43Z",
-            "completed_at": "2026-10-23T05:09:46Z"
-          },
-          {
-            "name": "Cache API docs",
-            "started_at": "2026-10-23T05:09:46Z",
-            "completed_at": "2026-10-23T05:09:51Z"
-          },
-          {
-            "name": "Build project API documentation",
-            "started_at": "2026-10-23T05:09:51Z",
-            "completed_at": "2026-10-23T06:36:50Z"
-          },
-          {
-            "name": "Copy API documentation to `home_page/docs`",
-            "started_at": "2026-10-23T06:36:50Z",
-            "completed_at": "2026-10-23T06:37:29Z"
-          },
-          {
-            "name": "Build Verso guide from `home_page/blueprint`",
-            "started_at": "2026-10-23T06:37:29Z",
-            "completed_at": "2026-10-23T07:02:12Z"
-          },
-          {
-            "name": "Trim Lake build metadata from docs",
-            "started_at": "2026-10-23T07:02:12Z",
-            "completed_at": "2026-10-23T07:02:12Z"
-          },
-          {
-            "name": "Reset generated manual output",
-            "started_at": "2026-10-23T07:02:12Z",
-            "completed_at": "2026-10-23T07:02:12Z"
-          },
-          {
-            "name": "Build dependency graph audit",
-            "started_at": "2026-10-23T07:02:12Z",
-            "completed_at": "2026-10-23T07:02:22Z"
-          },
-          {
-            "name": "Build interactive import graph HTML",
-            "started_at": "2026-10-23T07:02:22Z",
-            "completed_at": "2026-10-23T07:05:29Z"
-          },
-          {
-            "name": "Check generated documentation is complete",
-            "started_at": "2026-10-23T07:05:29Z",
-            "completed_at": "2026-10-23T07:05:29Z"
-          },
-          {
-            "name": "Bundle dependencies",
-            "started_at": "2026-10-23T07:05:29Z",
-            "completed_at": "2026-10-23T07:05:38Z"
-          },
-          {
-            "name": "Refresh build timing history",
-            "started_at": "2026-10-23T07:05:38Z",
-            "completed_at": "2026-10-23T07:05:44Z"
-          },
-          {
-            "name": "Build website using Jekyll",
-            "started_at": "2026-10-23T07:05:44Z",
-            "completed_at": "2026-10-23T07:05:49Z"
-          },
-          {
-            "name": "Check generated links and anchors",
-            "started_at": "2026-10-23T07:05:49Z",
-            "completed_at": "2026-10-23T07:06:33Z"
-          },
-          {
-            "name": "Upload website (API documentation, blueprint and any home page)",
-            "started_at": "2026-10-23T07:06:33Z",
-            "completed_at": "2026-10-23T07:06:37Z"
-          },
-          {
-            "name": "Post Cache API docs",
-            "started_at": "2026-10-23T07:06:37Z",
-            "completed_at": "2026-10-23T07:06:37Z"
-          },
-          {
-            "name": "Post Reuse generated documentation",
-            "started_at": "2026-10-23T07:06:37Z",
-            "completed_at": "2026-10-23T07:07:08Z"
-          },
-          {
-            "name": "Post Checkout project",
-            "started_at": "2026-10-23T07:07:08Z",
-            "completed_at": "2026-10-23T07:07:08Z"
-          },
-          {
-            "name": "Complete job",
-            "started_at": "2026-10-23T07:07:08Z",
-            "completed_at": "2026-10-23T07:07:09Z"
           }
         ]
       }

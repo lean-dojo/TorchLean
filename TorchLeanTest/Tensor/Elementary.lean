@@ -6,39 +6,41 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.Tensor.Layers.Activation
+public import TorchLean.Tensor.Op.Table.Rule
 public import TorchLean.Tensor.Operations
+public import TorchLeanTest.Harness
 
 /-!
 # Elementary functions against mpmath, CPython and numpy
 
 The configured binary16, binary32 and binary64 formats round `tan`, `exp2`, `log2`, `log10`,
-`asinh`, `acosh` and `atanh` to the words of 400-digit mpmath, and `Float` and `Float32` keep the
-signed zeros and exact powers of their C library. The complex `sqrt` and `acosh` agree to the bit
-with C99's `csqrt` and `cacosh`, as CPython's `cmath` computes them, on both sides of the branch
-cut and at infinities. The binary32 GELU constant `√(2 / π)` is numpy's word.
+`asinh`, `acosh` and `atanh` correctly: the results match 400-digit mpmath rounded to nearest even,
+and `Float` and `Float32` keep the signed zeros and exact powers of their C library. The complex
+`sqrt` and `acosh` agree to the bit with C99's `csqrt` and `cacosh`, as CPython's `cmath` computes
+them, on both sides of the branch cut and at infinities. Both parts of the binary32 rule of
+`Op.complexPow` at `(1 + 2i) ^ (3 - i)` are mpmath's values correctly rounded. The binary32 GELU
+constant `√(2 / π)` has the same bits as numpy's.
 -/
 
 @[expose] public section
 
 open FloatLib.Numerics (MathFunctions)
 
-namespace TorchLean.Test.Elementary
+namespace TorchLeanTest.Tensor.Elementary
+open TorchLean
 
 open FloatLib.Floats
-
-/-- Fail with `label` unless `condition` holds. -/
-def expect (label : String) (condition : Bool) : IO Unit := do
-  unless condition do
-    throw <| IO.userError s!"elementary function: {label}"
+open TorchLeanTest.Harness (expect)
 
 /-- Configured formats round `tan`, `exp2`, `log2`, `log10`, `asinh`, `acosh` and `atanh` once,
-with the special values of C99 Annex F, while the host types call their C library. Each expected
-word is the nearest-even rounding of the real value, computed independently with 400-digit mpmath:
-binary16 `asinh 300` and `acosh 300` are `0x4666` (about 6.398) although `300 * 300` overflows
-binary16, binary32 `asinh 1e-8` is its input, binary16 `tan 355` is the subnormal `0x1fa`,
+with the special values of C99 Annex F, while the host types call their C library. Each expected bit
+pattern is the nearest-even rounding of the real value, computed independently with 400-digit
+mpmath: binary16 `asinh 300` and `acosh 300` are `0x4666` (about 6.398) although `300 * 300`
+overflows binary16, binary32 `asinh 1e-8` is its input, binary16 `tan 355` is the subnormal `0x1fa`,
 `exp2 (-25)` is half the least subnormal and ties to `+0`, and exponent width `2` cannot hold
 `tan 1.5` or `log2` of the least subnormal. -/
-def checkElementary : IO Unit := do
+def checkRealFunctions : IO Unit := do
   let w16 (x : Binary16) : Nat := ExecFloat.Binary.toNatBits x
   let w32 (x : Binary32) : Nat := ExecFloat.Binary.toNatBits x
   let w64 (x : Binary64) : Nat := ExecFloat.Binary.toNatBits x
@@ -124,7 +126,7 @@ def checkElementary : IO Unit := do
 
 /-- `√(2 / π)` computed in binary32, as numpy computes it, is the word `0x3f4c4229`, one below the
 nearest `0x3f4c422a`, in the configured format and in `Float32`. -/
-def checkGeluBeta : IO Unit := do
+def checkGELUBeta : IO Unit := do
   let configured : Binary32 := Activation.geluBeta
   let host : Float32 := Activation.geluBeta
   expect "binary32 and Float32 GELU beta are numpy's word"
@@ -136,8 +138,8 @@ also at `1 - 0i` and `0 - 0i`, and the real part of `acosh` is `+0` on `(-1, 1)`
 `Op.acosh` at `-2 + i` is the principal derivative `1 / (√(z - 1) √(z + 1)) = -0.402 - 0.249i`,
 within two ulps of `cmath`'s. -/
 def checkComplexAcosh : IO Unit := do
-  let acosh (re im : Float) : Complex Float := Context.acosh ⟨re, im⟩
-  let words (z : Complex Float) : UInt64 × UInt64 := (z.re.toBits, z.im.toBits)
+  let acosh (re im : Float) : ComplexScalar Float := Context.acosh ⟨re, im⟩
+  let words (z : ComplexScalar Float) : UInt64 × UInt64 := (z.re.toBits, z.im.toBits)
   expect "complex acosh at -2 + 0i is 1.317 + pi i"
     (words (acosh (-2) 0) == (0x3ff5124271980434, 0x400921fb54442d18))
   expect "complex acosh at -2 - 0i is 1.317 - pi i"
@@ -146,7 +148,7 @@ def checkComplexAcosh : IO Unit := do
     (words (acosh 2 (-0.0)) == (0x3ff5124271980434, 0x8000000000000000))
   expect "complex acosh at -0.5 + 0i is 0 + 2.094i"
     (words (acosh (-0.5) 0) == (0, 0x4000c152382d7365))
-  let sqrt (re im : Float) : Complex Float := MathFunctions.sqrt ⟨re, im⟩
+  let sqrt (re im : Float) : ComplexScalar Float := MathFunctions.sqrt ⟨re, im⟩
   expect "complex sqrt at 1 +- 0i, -2 +- 0i and 0 +- 0i keeps the sign of the zero"
     (words (sqrt 1 0) == (0x3ff0000000000000, 0) &&
       words (sqrt 1 (-0.0)) == (0x3ff0000000000000, 0x8000000000000000) &&
@@ -157,18 +159,31 @@ def checkComplexAcosh : IO Unit := do
     (words (acosh 1 0) == (0, 0) && words (acosh 1 (-0.0)) == (0, 0x8000000000000000) &&
       words (acosh 0 0) == (0, 0x3ff921fb54442d18) &&
       words (acosh 0 (-0.0)) == (0, 0xbff921fb54442d18))
-  let sqrt32 (re im : Float32) : Complex Float32 := MathFunctions.sqrt ⟨re, im⟩
-  let acosh32 (re im : Float32) : Complex Float32 := Context.acosh ⟨re, im⟩
-  let words32 (z : Complex Float32) : UInt32 × UInt32 := (z.re.toBits, z.im.toBits)
+  let sqrt32 (re im : Float32) : ComplexScalar Float32 := MathFunctions.sqrt ⟨re, im⟩
+  let acosh32 (re im : Float32) : ComplexScalar Float32 := Context.acosh ⟨re, im⟩
+  let words32 (z : ComplexScalar Float32) : UInt32 × UInt32 := (z.re.toBits, z.im.toBits)
   expect "binary32 complex sqrt and acosh at 1 - 0i, 0 - 0i and -2 - 0i"
     (words32 (sqrt32 1 (-0.0)) == (0x3f800000, 0x80000000) &&
       words32 (sqrt32 0 (-0.0)) == (0, 0x80000000) &&
       words32 (sqrt32 (-2) (-0.0)) == (0, 0xbfb504f3) &&
       words32 (acosh32 1 (-0.0)) == (0, 0x80000000) && words32 (acosh32 1 0) == (0, 0))
-  let z : Tensor (Complex Float) [1] := Tensor.ofFn fun _ => ⟨-2, 1⟩
+  let z : Tensor (ComplexScalar Float) [1] := Tensor.ofFn fun _ => ⟨-2, 1⟩
   expect "complex acosh pullback at -2 + i"
     (words (Tensor.acoshBackward z (Tensor.ofFn fun _ => 1) 0) ==
       (0xbfd9be6e1c4eec69, 0xbfcfd23839948190))
+
+/-- At `(1 + 2i) ^ (3 - i)` both parts of the rule of `Op.complexPow` in binary32 are mpmath's
+values correctly rounded: the parts at 400 digits, `-27.436381991606…` and `19.789310365010…`,
+round to the bit patterns `0xc1db7db6` and `0x419e5082`. -/
+def checkComplexPow : IO Unit := do
+  let b (w : Nat) : Binary32 := ExecFloat.Binary.ofNatBits w
+  let pair (re im : Nat) : Tensor Binary32 ([1] ++ [2]) := Tensor.ofPairs fun _ => (b re, b im)
+  let words := (Op.ruleAt? (α := Binary32) (Op.complexPow (s := [1]))).map fun rule =>
+    let z := (rule.forward (pair 0x3f800000 0x40000000, pair 0x40400000 0xbf800000, ())).1
+      |>.pairAt (0, ⟨⟩)
+    (ExecFloat.Binary.toNatBits z.1, ExecFloat.Binary.toNatBits z.2)
+  expect "binary32 complex power (1 + 2i) ^ (3 - i) has mpmath's words"
+    (words == some (0xc1db7db6, 0x419e5082))
 
 /-- At an infinite real part and a zero imaginary one the complex `sqrt` and `acosh` agree with
 C99's `csqrt` and `cacosh` (CPython's `cmath`, numpy's `complex64`) to the bit, the sign of the
@@ -176,9 +191,9 @@ zero selecting the side of the cut: `sqrt (∞ ± 0i) = ∞ ± 0i`, `sqrt (-∞ 
 `acosh (∞ ± 0i) = ∞ ± 0i` and `acosh (-∞ ± 0i) = ∞ ± πi`, in binary64 and binary32. At a NaN
 real part `acosh` is a NaN in both parts, as `cacosh` is. -/
 def checkComplexInfinities : IO Unit := do
-  let sqrt (re im : Float) : Complex Float := MathFunctions.sqrt ⟨re, im⟩
-  let acosh (re im : Float) : Complex Float := Context.acosh ⟨re, im⟩
-  let words (z : Complex Float) : UInt64 × UInt64 := (z.re.toBits, z.im.toBits)
+  let sqrt (re im : Float) : ComplexScalar Float := MathFunctions.sqrt ⟨re, im⟩
+  let acosh (re im : Float) : ComplexScalar Float := Context.acosh ⟨re, im⟩
+  let words (z : ComplexScalar Float) : UInt64 × UInt64 := (z.re.toBits, z.im.toBits)
   let inf : Float := 1 / 0
   expect "complex sqrt at +-inf +- 0i"
     (words (sqrt inf 0) == (0x7ff0000000000000, 0) &&
@@ -193,9 +208,9 @@ def checkComplexInfinities : IO Unit := do
   expect "complex acosh at NaN +- 0i is a NaN in both parts"
     ((#[0, -0.0] : Array Float).all fun im => (acosh (0 / 0) im).re.isNaN &&
       (acosh (0 / 0) im).im.isNaN)
-  let sqrt32 (re im : Float32) : Complex Float32 := MathFunctions.sqrt ⟨re, im⟩
-  let acosh32 (re im : Float32) : Complex Float32 := Context.acosh ⟨re, im⟩
-  let words32 (z : Complex Float32) : UInt32 × UInt32 := (z.re.toBits, z.im.toBits)
+  let sqrt32 (re im : Float32) : ComplexScalar Float32 := MathFunctions.sqrt ⟨re, im⟩
+  let acosh32 (re im : Float32) : ComplexScalar Float32 := Context.acosh ⟨re, im⟩
+  let words32 (z : ComplexScalar Float32) : UInt32 × UInt32 := (z.re.toBits, z.im.toBits)
   let inf32 : Float32 := 1 / 0
   expect "binary32 complex sqrt and acosh at +-inf +- 0i"
     (words32 (sqrt32 inf32 0) == (0x7f800000, 0) &&
@@ -210,12 +225,14 @@ def checkComplexInfinities : IO Unit := do
     ((#[0, -0.0] : Array Float32).all fun im => (acosh32 (0 / 0) im).re.isNaN &&
       (acosh32 (0 / 0) im).im.isNaN)
 
-/-- Run `checkElementary`, `checkGeluBeta`, `checkComplexAcosh` and `checkComplexInfinities`. -/
+/-- Run `checkRealFunctions`, `checkGELUBeta`, `checkComplexAcosh`, `checkComplexPow` and
+`checkComplexInfinities`. -/
 def run : IO Unit := do
-  checkElementary
-  checkGeluBeta
+  checkRealFunctions
+  checkGELUBeta
   checkComplexAcosh
+  checkComplexPow
   checkComplexInfinities
   IO.println "  elementary functions: passed"
 
-end TorchLean.Test.Elementary
+end TorchLeanTest.Tensor.Elementary

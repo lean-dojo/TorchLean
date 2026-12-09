@@ -20,16 +20,15 @@ public import TorchLean.Tensor.Einops.Elab.Einsum.Symbolic
 public import TorchLean.Tensor.Native.Tile
 public import TorchLean.Tensor.Einops.Equivalence.Lowering
 public import TorchLean.Tensor.Axes
-public import TorchLean.Tensor.LinearAlgebra.Real
+public import TorchLean.Tensor.LinearAlgebra.Matrix
 
 /-!
 # Mathlib matrix correspondence
 
-A rank-two tensor has coordinates
-`Fin rows × (Fin columns × PUnit)`, while a mathlib matrix is a curried
-function `Fin rows → Fin columns → α`. `Rep.matrixEquiv`, defined in
-`TorchLean.Tensor.LinearAlgebra.Real`, identifies these
-representations without changing entry order.
+A rank-two tensor has coordinates `Fin rows × (Fin columns × PUnit)`, while a mathlib matrix is a
+curried function `Fin rows → Fin columns → α`. `Tensor.matrixEquiv`, defined in
+`TorchLean.Tensor.LinearAlgebra.Matrix`, identifies these representations without changing entry
+order.
 
 The theorems connect symbolic einops expressions for transpose, matrix product, trace and row
 and column sums to the corresponding mathlib matrix operations. Their dimensions are arbitrary
@@ -38,7 +37,7 @@ natural numbers, including zero.
 
 @[expose] public section
 
-namespace TorchLean.Tensor.Rep
+namespace TorchLean.Tensor
 
 universe u
 
@@ -46,6 +45,7 @@ section
 
 open Shape (Coord)
 open Einops (AxisTuple)
+open scoped TorchLean.Einops
 
 variable {α : Type u} [Storage α] {rows columns : Nat}
 
@@ -53,7 +53,7 @@ variable {α : Type u} [Storage α] {rows columns : Nat}
 Swapping the two axes of a rank-two tensor with `rearrange` is mathlib's `Matrix.transpose`.
 -/
 theorem matrixEquiv_rearrange_transpose
-    (tensor : Rep α [rows, columns]) :
+    (tensor : Tensor α [rows, columns]) :
     matrixEquiv α columns rows
         (rearrange tensor "row column -> column row") =
       Matrix.transpose (matrixEquiv α rows columns tensor) := by
@@ -94,9 +94,9 @@ theorem matrixEquiv_rearrange_transpose
       tensor (row, column, PUnit.unit)
   apply Einops.Lowering.rearrange_apply_of_linearIndex
   simp (config := { zeta := true }) only [Einops.PartialAxisLengths.set,
-    Einops.PartialAxisLengths.seed, List.lookup_nil, Einops.NormalForm.inputAxes,
-    Einops.TransformPlan.normalized, List.flatten_cons, List.flatten_nil,
-    List.append_nil, List.cons_append, List.nil_append,
+    Einops.PartialAxisLengths.seed, Einops.AxisId.seedLength, List.lookup_nil,
+    Einops.NormalForm.inputAxes, Einops.TransformPlan.normalized, List.flatten_cons,
+    List.flatten_nil, List.append_nil, List.cons_append, List.nil_append,
     Einops.NormalForm.outputAxes, Shape.size_cons, Shape.size_nil]
   have outputLinearize :
       (Coord.linearize (s := [columns, rows])
@@ -121,32 +121,31 @@ The two-operand einsum contraction `row contracted, contracted column -> row col
 matrix multiplication, for arbitrary natural-number dimensions.
 -/
 theorem matrixEquiv_einsum_mul
-    (leftTensor : Rep R [rows, contracted])
-    (rightTensor : Rep R [contracted, columns]) :
+    (leftTensor : Tensor R [rows, contracted])
+    (rightTensor : Tensor R [contracted, columns]) :
     matrixEquiv R rows columns
         (einsum leftTensor, rightTensor
           "row contracted, contracted column -> row column") =
       matrixEquiv R rows contracted leftTensor *
         matrixEquiv R contracted columns rightTensor := by
-  rw [Einops.Lowering.einsumKernel_correct]
+  rw [Einops.Lowering.einsumKernel_eq_denoteEinsum]
   ext row column
   simp only [matrixEquiv_apply, Matrix.mul_apply]
   let contractedCoordinateEquiv :
       AxisTuple
-          (fun axis =>
-            if axis = Einops.EinsumAxis.named "row" then rows
-            else if axis = Einops.EinsumAxis.named "contracted" then contracted
-            else if axis = Einops.EinsumAxis.named "column" then columns
+          (fun axis : Einops.EinsumAxis =>
+            if axis = .named "row" then rows
+            else if axis = .named "contracted" then contracted
+            else if axis = .named "column" then columns
             else 1)
-          [Einops.EinsumAxis.named "contracted"] ≃
+          [.named "contracted"] ≃
         Fin contracted :=
     (Equiv.piCongrRight fun index : Fin 1 => by
       have hIndex : index = 0 := Subsingleton.elim _ _
       subst index
       apply finCongr
       simp [
-        show Einops.EinsumAxis.named "contracted" ≠
-            Einops.EinsumAxis.named "row" by decide]).trans <|
+        show (.named "contracted" : Einops.EinsumAxis) ≠ .named "row" by decide]).trans <|
       Equiv.piUnique (fun _ : Fin 1 => Fin contracted)
   refine (Einops.Semantics.denoteEinsum_apply _ _ _ ?_ ?_ ?_).trans ?_
   · intro contractedCoordinate
@@ -169,35 +168,35 @@ theorem matrixEquiv_einsum_mul
       · congr 1
         unfold Einops.Einsum.inputOfGlobal
         change
-          Coord.broadcast [rows, contracted] [rows, contracted] _ _ =
+          Tensor.broadcastSource (s := [rows, contracted]) (t := [rows, contracted]) _ _ _ =
             (row, contractedCoordinateEquiv contractedCoordinate,
               PUnit.unit)
-        grw (transparency := all) [Coord.broadcast_self]
+        grw (transparency := all) [Tensor.broadcastSource_self]
         rfl
       · congr 1
         unfold Einops.Einsum.inputOfGlobal
         change
-          Coord.broadcast [contracted, columns] [contracted, columns] _ _ =
+          Tensor.broadcastSource (s := [contracted, columns]) (t := [contracted, columns]) _ _ _ =
             (contractedCoordinateEquiv contractedCoordinate,
               column, PUnit.unit)
-        grw (transparency := all) [Coord.broadcast_self]
+        grw (transparency := all) [Tensor.broadcastSource_self]
         rfl
 
 /--
 Repeating and contracting one matrix label computes the mathlib trace.
 -/
 theorem einsum_diagonal_trace {dimension : Nat}
-    (matrixTensor : Rep R [dimension, dimension]) :
+    (matrixTensor : Tensor R [dimension, dimension]) :
     (einsum matrixTensor "diagonal diagonal ->") PUnit.unit =
       Matrix.trace (matrixEquiv R dimension dimension matrixTensor) := by
-  rw [Einops.Lowering.einsumKernel_correct]
+  rw [Einops.Lowering.einsumKernel_eq_denoteEinsum]
   simp only [Matrix.trace, Matrix.diag_apply]
   let diagonalCoordinateEquiv :
       AxisTuple
-          (fun axis =>
-            if axis = Einops.EinsumAxis.named "diagonal" then dimension
+          (fun axis : Einops.EinsumAxis =>
+            if axis = .named "diagonal" then dimension
             else 1)
-          [Einops.EinsumAxis.named "diagonal"] ≃
+          [.named "diagonal"] ≃
         Fin dimension :=
     (Equiv.piCongrRight fun index : Fin 1 => by
       have hIndex : index = 0 := Subsingleton.elim _ _
@@ -222,36 +221,35 @@ theorem einsum_diagonal_trace {dimension : Nat}
       congr 1
       unfold Einops.Einsum.inputOfGlobal
       change
-        Coord.broadcast [dimension, dimension] [dimension, dimension] _ _ =
+        Tensor.broadcastSource (s := [dimension, dimension]) (t := [dimension, dimension]) _ _ _ =
           (diagonalCoordinateEquiv diagonalCoordinate,
             diagonalCoordinateEquiv diagonalCoordinate, PUnit.unit)
-      grw (transparency := all) [Coord.broadcast_self]
+      grw (transparency := all) [Tensor.broadcastSource_self]
       rfl
 
 /--
 Omitting the column label produces the finite sum of each matrix row.
 -/
-theorem einsum_row_sums (matrixTensor : Rep R [rows, columns])
+theorem einsum_row_sums (matrixTensor : Tensor R [rows, columns])
     (row : Fin rows) :
     (einsum matrixTensor "row column -> row") (row, PUnit.unit) =
       ∑ column, matrixEquiv R rows columns matrixTensor row column := by
-  rw [Einops.Lowering.einsumKernel_correct]
+  rw [Einops.Lowering.einsumKernel_eq_denoteEinsum]
   simp only [matrixEquiv_apply]
   let columnCoordinateEquiv :
       AxisTuple
-          (fun axis =>
-            if axis = Einops.EinsumAxis.named "row" then rows
-            else if axis = Einops.EinsumAxis.named "column" then columns
+          (fun axis : Einops.EinsumAxis =>
+            if axis = .named "row" then rows
+            else if axis = .named "column" then columns
             else 1)
-          [Einops.EinsumAxis.named "column"] ≃
+          [.named "column"] ≃
         Fin columns :=
     (Equiv.piCongrRight fun index : Fin 1 => by
       have hIndex : index = 0 := Subsingleton.elim _ _
       subst index
       apply finCongr
       simp [
-        show Einops.EinsumAxis.named "column" ≠
-            Einops.EinsumAxis.named "row" by decide]).trans <|
+        show (.named "column" : Einops.EinsumAxis) ≠ .named "row" by decide]).trans <|
       Equiv.piUnique (fun _ : Fin 1 => Fin columns)
   refine (Einops.Semantics.denoteEinsum_apply _ _ _ ?_ ?_ ?_).trans ?_
   · intro columnCoordinate
@@ -270,27 +268,27 @@ theorem einsum_row_sums (matrixTensor : Rep R [rows, columns])
       congr 1
       unfold Einops.Einsum.inputOfGlobal
       change
-        Coord.broadcast [rows, columns] [rows, columns] _ _ =
+        Tensor.broadcastSource (s := [rows, columns]) (t := [rows, columns]) _ _ _ =
           (row, columnCoordinateEquiv columnCoordinate, PUnit.unit)
-      grw (transparency := all) [Coord.broadcast_self]
+      grw (transparency := all) [Tensor.broadcastSource_self]
       rfl
 
 /--
 Omitting the row label produces the finite sum of each matrix column.
 -/
-theorem einsum_column_sums (matrixTensor : Rep R [rows, columns])
+theorem einsum_column_sums (matrixTensor : Tensor R [rows, columns])
     (column : Fin columns) :
     (einsum matrixTensor "row column -> column") (column, PUnit.unit) =
       ∑ row, matrixEquiv R rows columns matrixTensor row column := by
-  rw [Einops.Lowering.einsumKernel_correct]
+  rw [Einops.Lowering.einsumKernel_eq_denoteEinsum]
   simp only [matrixEquiv_apply]
   let rowCoordinateEquiv :
       AxisTuple
-          (fun axis =>
-            if axis = Einops.EinsumAxis.named "row" then rows
-            else if axis = Einops.EinsumAxis.named "column" then columns
+          (fun axis : Einops.EinsumAxis =>
+            if axis = .named "row" then rows
+            else if axis = .named "column" then columns
             else 1)
-          [Einops.EinsumAxis.named "row"] ≃
+          [.named "row"] ≃
         Fin rows :=
     (Equiv.piCongrRight fun index : Fin 1 => by
       have hIndex : index = 0 := Subsingleton.elim _ _
@@ -315,11 +313,11 @@ theorem einsum_column_sums (matrixTensor : Rep R [rows, columns])
       congr 1
       unfold Einops.Einsum.inputOfGlobal
       change
-        Coord.broadcast [rows, columns] [rows, columns] _ _ =
+        Tensor.broadcastSource (s := [rows, columns]) (t := [rows, columns]) _ _ _ =
           (rowCoordinateEquiv rowCoordinate, column, PUnit.unit)
-      grw (transparency := all) [Coord.broadcast_self]
+      grw (transparency := all) [Tensor.broadcastSource_self]
       rfl
 
 end
 
-end TorchLean.Tensor.Rep
+end TorchLean.Tensor

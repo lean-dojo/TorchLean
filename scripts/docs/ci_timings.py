@@ -30,22 +30,29 @@ def request_json(url: str) -> dict:
         return json.load(response)
 
 
+# Runs that took the published documentation instead of building it time a download, not a build.
+RESTORED = "Restore published documentation if the cache expired"
+KEEP = 8
+
+
 def collect() -> dict:
-    data = request_json(
-        f"{API}/actions/workflows/{WORKFLOW}/runs?branch=main&event=push&status=success&per_page=8"
-    )
+    # Pushes build the website; a manual run with `rebuild_lean_docs` rebuilds the Lean documentation.
+    data = request_json(f"{API}/actions/workflows/{WORKFLOW}/runs?branch=main&status=success&per_page=40")
     runs = []
     for run in data["workflow_runs"]:
+        if run["event"] not in ("push", "workflow_dispatch") or len(runs) == KEEP:
+            continue
         jobs = request_json(f"{API}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
         job = next((job for job in jobs["jobs"]
                     if job["name"] == "Build project"
                     and job["conclusion"] == "success"), None)
-        if job is None:
+        if job is None or any(step["name"] == RESTORED and step["conclusion"] == "success"
+                              for step in job["steps"]):
             continue
         runs.append({
             "id": run["id"],
+            "event": run["event"],
             "head_sha": run["head_sha"],
-            "display_title": run["display_title"],
             "html_url": run["html_url"],
             "run_started_at": run["run_started_at"],
             "job": {
@@ -59,6 +66,7 @@ def collect() -> dict:
         })
     if not runs:
         raise ValueError("no successful website build jobs were found")
+    runs.sort(key=lambda run: run["run_started_at"], reverse=True)
     return {
         "repository": REPOSITORY,
         "workflow": WORKFLOW,

@@ -9,14 +9,15 @@ module
 public import TorchLeanExamples.Verification.ODE.AST
 
 /-!
-# PdeAst
+# PINN Residual Syntax
 
-A compact PDE mini-language and its interval evaluator. The expressions describe PDE residuals in
-terms of `u`, its first and second partial derivatives along the axes, and arithmetic combinators.
-The evaluator takes primitive bounds (`u`, `u_x`, `u_y`, `u_xx`, ...) and computes residual
-endpoints with the outward-widened host `Float` operations of `BoundOps`: `ODE.Ival.add` and
-`ODE.Ival.sub` for sums and differences, and `Graph.intervalMul` for products and scaling. It does
-not check that the primitive bounds are finite.
+The PINN residual language: `ODE.AST.Arith` over the solution `u` and its first and second partial
+derivatives along the axes, with no operation beyond sums, differences, products and negations
+(`isResidualOp`). Its interval evaluator is `Arith.eval` on the primitive bounds of a box
+(`PrimitiveBounds.get?`: `u`, `u_x`, `u_y`, `u_xx`, ...), in host `Float` with the outward-widened
+operations of `BoundOps`: `ODE.AST.Ival.add` and `ODE.AST.Ival.sub` for sums and differences, and
+`Interval.mul` for products. A missing primitive, an infinite or NaN endpoint and a lower
+endpoint above its upper one give `none`.
 
 The axes are `x` and `y` for 2D workflows, and 1D workflows ignore `y`.
 
@@ -29,11 +30,9 @@ References:
 @[expose] public section
 
 
-namespace TorchLean.Examples.PINN
-
-open CROWN.Graph
-
-open TorchLean.Tensor
+namespace TorchLeanExamples.Verification.PINN.PDEAST
+open TorchLean
+open TorchLeanExamples.Verification.ODE.AST (Arith Op)
 
 /-- Coordinate axis used by the PDE residual language. -/
 inductive Axis where
@@ -43,36 +42,26 @@ inductive Axis where
 | y
   deriving DecidableEq, Repr
 
-/--
-Expression language for scalar PDE residuals.
-
-The constructors refer to `u`, first partials, second partials, constants, and arithmetic
-combinators. Evaluation returns intervals, matching the bounds that the surrounding PINN checker
-works with.
--/
-inductive Expr where
-/-- A real constant known to lie between the binary64 values `lo` and `hi`. -/
-| const  (lo hi : Float)
+/-- The leaves of a PDE residual: the solution and its partial derivatives. -/
+inductive Primitive where
 /-- The solution value `u(x, y)`. -/
 | u
 /-- The first partial derivative of `u` along the axis `a`. -/
-| du    (a : Axis)
+| du (a : Axis)
 /-- The second partial derivative of `u` along the axis `a`. -/
-| d2u   (a : Axis)
-/-- The sum `e1 + e2`. -/
-| add   (e1 e2 : Expr)
-/-- The difference `e1 - e2`. -/
-| sub   (e1 e2 : Expr)
-/-- The product `e1 * e2`. -/
-| mul   (e1 e2 : Expr)
-/-- The product `c * e` of the constant `c` and `e`. -/
-| scale (c : Float) (e : Expr)
-/-- The negation `-e`. -/
-| neg   (e : Expr)
-  deriving Repr
+| d2u (a : Axis)
+  deriving DecidableEq, Repr
+
+/-- Expressions for scalar PDE residuals: `Arith` over the primitives. Evaluation returns
+intervals, matching the bounds that the surrounding PINN checker works with. -/
+abbrev Expr := Arith Primitive
+
+/-- Whether PDE residuals allow an operation of `Op`: they allow none, as they have only sums,
+differences, products and negations. -/
+def isResidualOp : Op → Bool := fun _ => false
 
 /-- Primitive interval bounds supplied to the PDE expression evaluator. -/
-structure Prims where
+structure PrimitiveBounds where
   /-- Enclosure for the solution value `u` itself. -/
   u    : Option (Float × Float)
   /-- Enclosure for `∂u/∂x`. -/
@@ -86,43 +75,12 @@ structure Prims where
   substituted. -/
   d2uY : Option (Float × Float)
 
+/-- The bound of a primitive, used as the leaf bounds of `Arith.eval`. -/
+def PrimitiveBounds.get? (p : PrimitiveBounds) : Primitive → Option (Float × Float)
+  | .u => p.u
+  | .du .x => p.duX
+  | .du .y => p.duY
+  | .d2u .x => p.d2uX
+  | .d2u .y => p.d2uY
 
-/-- Evaluate a PDE expression to an interval from primitive bounds, returning `none` when a needed
-primitive is missing or the expression is deeper than `fuel`. -/
-def Expr.evalWithFuel (fuel : Nat) (p : Prims) (e : Expr) : Option (Float × Float) :=
-  match fuel with
-  | 0 => none
-  | fuel+1 =>
-    match e with
-    | .const lo hi => some (lo, hi)
-    | .u => p.u
-    | .du .x => p.duX
-    | .du .y => p.duY
-    | .d2u .x => p.d2uX
-    | .d2u .y => p.d2uY
-    | .add e1 e2 =>
-      match evalWithFuel fuel p e1, evalWithFuel fuel p e2 with
-      | some a, some b => some (ODE.Ival.add a b)
-      | _, _ => none
-    | .sub e1 e2 =>
-      match evalWithFuel fuel p e1, evalWithFuel fuel p e2 with
-      | some a, some b => some (ODE.Ival.sub a b)
-      | _, _ => none
-    | .mul e1 e2 =>
-      match evalWithFuel fuel p e1, evalWithFuel fuel p e2 with
-      | some a, some b => some (intervalMul a.1 a.2 b.1 b.2)
-      | _, _ => none
-    | .scale c e =>
-      match evalWithFuel fuel p e with
-      | some a => some (intervalMul c c a.1 a.2)
-      | none => none
-    | .neg e =>
-      match evalWithFuel fuel p e with
-      | some a => some (ODE.Ival.neg a)
-      | none => none
-
-/-- Evaluate a PDE expression with the default recursion budget of 256. -/
-def Expr.eval (p : Prims) (e : Expr) : Option (Float × Float) :=
-  evalWithFuel 256 p e
-
-end TorchLean.Examples.PINN
+end TorchLeanExamples.Verification.PINN.PDEAST

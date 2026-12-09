@@ -6,31 +6,16 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.RuntimeApprox.Constants
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
-public import TorchLean.Verify.RuntimeApprox.NF.CROWN
-public import TorchLean.Verify.NumericalCertificate
-public import TorchLean.Verify.Floats.IEEE754.Expressions
-public import TorchLean.Verify.RuntimeApprox.NF.Attention
-public import TorchLean.Verify.RuntimeApprox.NF.Convolution
-public import TorchLean.Verify.RuntimeApprox.NF.EndToEnd
-public import TorchLean.Verify.RuntimeApprox.NF.Normalization
-public import TorchLean.Verify.RuntimeApprox.NF.Optimizers
-public import TorchLean.Verify.RuntimeApprox.NF.ReductionOps
-public import TorchLean.Verify.Floats.IEEE754.Reductions
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Autograd -- shake: keep
-public import TorchLean.Verify.RuntimeApprox.Roundoff.SoftmaxShift
-public import TorchLean.Verify.RuntimeApprox.TransformerBlock
 public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Layers.Activation
-public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Real
-public import FloatLib.Numerics.MixedError.Basic
 import TorchLean.NN.Gradients.Activation
 public import FloatLib.Tactic.Numerics.Attribute
 public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.Tactic.Init
 public import TorchLean.Verify.RuntimeApprox.Roundoff
+public import FloatLib.Numerics.ErrorBound.Loop
 
 /-!
 # Rounding bugs in other libraries' formulas
@@ -52,10 +37,10 @@ in every IEEE format for the computation in which the two differ.
   divergence is `2⁻²⁷`. Its one-dimensional `MultivariateNormal` formula is negative at a scale
   ratio of `1 + 2⁻¹³`. Computing `r - 1` from `sp - sq` and adding `t` last keeps the squared mean
   difference.
-* `GeluTanh`: the tanh approximation of GELU, `x (1 + tanh z) / 2`, is the default of
+* `GELUTanh`: the tanh approximation of GELU, `x (1 + tanh z) / 2`, is the default of
   `jax.nn.gelu` and is PyTorch's `gelu(approximate = "tanh")` and Transformers' `gelu_new`.
   Once `tanh z` rounds to `-1` it returns zero: at `x = -6` in binary32 and at `x = -4` in
-  bfloat16. `ActivationBugs.GeluTanh.gelu` computes `x * sigmoid (2 z)`, the same function.
+  bfloat16. `LibraryBugs.GELUTanh.gelu` computes `x * sigmoid (2 z)`, the same function.
   TorchLean's `TorchLean.Activation.geluTanh` keeps PyTorch's order of operations, and with it the
   zero.
 * `LogitClamp`: `torch.special.logit x eps` clamps into `[eps, 1 - eps]` with `1 - eps` rounded.
@@ -95,13 +80,14 @@ these operations.
 
 @[expose] public section
 
-namespace TorchLean.Examples
+namespace TorchLeanExamples.DeepDives.Floats.LibraryBugs
+open TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
 
 /-! ## The soft-margin loss -/
 
-namespace LossBugs.SoftMargin
+namespace SoftMargin
 
 section Formulas
 
@@ -221,7 +207,7 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 
 /-- PyTorch's loss is finite with a mixed bound under a generated condition that `exp (-y x)` stays
 below the overflow threshold. -/
-roundoff mixed theorem library_loss_error :=
+roundoff mixed theorem libraryLoss_error :=
   fun (x y : Value) (_hformat : format.isIEEE = true)
     (_hx : ExecFloat.Binary.isFinite x = true) (_hy : ExecFloat.Binary.isFinite y = true) =>
     ExecFloat.Binary.toReal (libraryLoss x y)
@@ -236,11 +222,11 @@ roundoff mixed theorem loss_error :=
 
 end Roundoff
 
-end LossBugs.SoftMargin
+end SoftMargin
 
 /-! ## The KL divergence of two normal distributions -/
 
-namespace ProbBugs.NormalKL
+namespace NormalKL
 
 section Formulas
 
@@ -275,9 +261,9 @@ noncomputable def exact (mp sp mq sq : ℝ) : ℝ :=
   Real.log (sq / sp) + (sp ^ 2 + (mp - mq) ^ 2) / (2 * sq ^ 2) - 1 / 2
 
 /-- Over the reals PyTorch's formula is the divergence. -/
-theorem library_real {mp sp mq sq : ℝ} (hp : 0 < sp) (hq : 0 < sq) :
+theorem libraryKL_real {mp sp mq sq : ℝ} (hp : 0 < sp) (hq : 0 < sq) :
     libraryKL mp sp mq sq = exact mp sp mq sq := by
-  simp only [libraryKL, exact, MathFunctions.log]
+  simp only [libraryKL, exact, MathFunctions.log, Context.log]
   rw [Real.log_mul (by positivity) (by positivity), Real.log_div hp.ne' hq.ne',
     Real.log_div hq.ne' hp.ne']
   field_simp
@@ -297,7 +283,7 @@ theorem kl_real {mp sp mq sq : ℝ} (hp : 0 < sp) (hq : 0 < sq) :
 /-- Over the reals PyTorch's multivariate formula is the divergence. -/
 theorem multivariate_real {mp sp mq sq : ℝ} (hp : 0 < sp) (hq : 0 < sq) :
     libraryMultivariateKL mp sp mq sq = exact mp sp mq sq := by
-  simp only [libraryMultivariateKL, exact, MathFunctions.log]
+  simp only [libraryMultivariateKL, exact, MathFunctions.log, Context.log]
   rw [Real.log_div hq.ne' hp.ne']
   field_simp
   ring
@@ -311,8 +297,8 @@ theorem exact_pos {mp sp mq sq : ℝ} (hp : 0 < sp) (hq : 0 < sq) (hne : sp ≠ 
     have hx : sp / sq = 1 := by nlinarith [div_pos hp hq]
     exact hne ((div_eq_one_iff_eq hq.ne').mp hx)
   have hlog := Real.log_lt_sub_one_of_pos hr hr₁
-  rw [← library_real hp hq]
-  simp only [libraryKL, MathFunctions.log]
+  rw [← libraryKL_real hp hq]
+  simp only [libraryKL, MathFunctions.log, Context.log]
   nlinarith [mul_self_nonneg ((mp - mq) / sq)]
 
 /-- A negative value is not within relative error `r ≤ 1` of a positive one. -/
@@ -326,7 +312,7 @@ private theorem not_mixedError_of_neg {x y r : ℝ} (hx : x < 0) (hy : 0 < y) (h
 
 /-- PyTorch's divergence of `N(0, 1)` from `N(2⁻¹³, 1)` decodes to zero in binary32, which is not
 within any relative error below one of the divergence `2⁻²⁷`. -/
-theorem binary32_library :
+theorem libraryKL_binary32_inaccurate :
     ExecFloat.Binary.toRat? (libraryKL (0 : Binary32) 1 (1 / 8192) 1) = some 0 ∧
       ∀ r < 1, ¬ MixedError (ExecFloat.Binary.toReal (libraryKL (0 : Binary32) 1 (1 / 8192) 1))
         (exact 0 1 (1 / 8192) 1) r 0 := by
@@ -337,7 +323,7 @@ theorem binary32_library :
   exact fun h => h.ne_zero_of_ne_zero hr (by norm_num [exact]) rfl
 
 /-- `kl` decodes to `2⁻²⁷`, the divergence itself. -/
-theorem binary32_stable :
+theorem kl_binary32_eq_exact :
     ExecFloat.Binary.toRat? (kl (0 : Binary32) 1 (1 / 8192) 1) = some (1 / 2 ^ 27) ∧
       ExecFloat.Binary.toReal (kl (0 : Binary32) 1 (1 / 8192) 1) = exact 0 1 (1 / 8192) 1 := by
   have hvalue : ExecFloat.Binary.toRat? (kl (0 : Binary32) 1 (1 / 8192) 1) = some (1 / 2 ^ 27) := by
@@ -358,7 +344,7 @@ theorem binary32Scale_toRat? : ExecFloat.Binary.toRat? binary32Scale = some (819
 /-- PyTorch's one-dimensional `MultivariateNormal` divergence of `N(0, 1)` from
 `N(0, (1 + 2⁻¹³)²)` decodes to `-2⁻²⁷` in binary32, of the wrong sign, while `kl` decodes to
 `2047 / 2³⁷`, near the divergence. -/
-theorem binary32_multivariate :
+theorem libraryMultivariateKL_binary32_neg :
     ExecFloat.Binary.toRat? (libraryMultivariateKL (0 : Binary32) 1 0 binary32Scale) =
         some (-1 / 2 ^ 27) ∧
       (∀ r ≤ 1, ¬ MixedError
@@ -401,11 +387,11 @@ roundoff mixed theorem kl_error :=
 
 end Roundoff
 
-end ProbBugs.NormalKL
+end NormalKL
 
 /-! ## The tanh approximation of GELU -/
 
-namespace ActivationBugs.GeluTanh
+namespace GELUTanh
 
 open Activation (geluKappa)
 
@@ -415,7 +401,7 @@ variable {α : Type} [Storage α] [Context α]
 
 /-- `jax.nn.gelu` with its default `approximate = True`: `x * (0.5 * (1 + tanh (c (x + k x³))))`
 with `k = 0.044715`, and `c = √(2 / π)` computed in the format. -/
-def libraryGelu (x : α) : α :=
+def libraryGELU (x : α) : α :=
   let c : α := MathFunctions.sqrt ((1 + 1) / MathFunctions.pi)
   x * ((1 / 2 : α) * (1 + MathFunctions.tanh (c * (x + geluKappa * (x * x * x)))))
 
@@ -442,7 +428,7 @@ private theorem sigmoid_two_mul (a : ℝ) :
   ring
 
 /-- Over the reals JAX's formula and `gelu` are the tanh approximation. -/
-theorem library_real (x : ℝ) : libraryGelu x = exact x ∧ gelu x = exact x := by
+theorem library_real (x : ℝ) : libraryGELU x = exact x ∧ gelu x = exact x := by
   have hpi : (MathFunctions.pi : ℝ) = Real.pi := rfl
   have hinner : Real.sqrt (2 / Real.pi) * (x + geluKappa * x ^ 3) =
       Real.sqrt (2 / Real.pi) * (x + geluKappa * x * x * x) := by ring
@@ -452,11 +438,11 @@ theorem library_real (x : ℝ) : libraryGelu x = exact x ∧ gelu x = exact x :=
     rw [Context.sigmoid_eq_inv_exp, exact, div_eq_mul_inv, two_mul]
   refine ⟨?_, ?_⟩
   · rw [hexact, sigmoid_two_mul]
-    simp only [libraryGelu, hpi, MathFunctions.tanh_real, MathFunctions.sqrt_real]
+    simp only [libraryGELU, hpi, MathFunctions.tanh_real, MathFunctions.sqrt_real]
     rw [show (1 + 1 : ℝ) = 2 by norm_num, show x * x * x = x ^ 3 by ring]
     ring
   · rw [hexact, hinner]
-    simp only [gelu, hpi, MathFunctions.sqrt]
+    simp only [gelu, hpi, MathFunctions.sqrt, Context.sqrt]
     norm_num
 
 /-- The tanh approximation is negative at every negative input. -/
@@ -468,14 +454,14 @@ theorem exact_neg {x : ℝ} (hx : x < 0) : exact x < 0 :=
 /-- JAX's formula decodes to zero at `x = -6` in binary32, which is not within any relative error
 below one of the negative exact value. `gelu` decodes to `-3040709 / 2⁵⁵`, and PyTorch's formula
 `Activation.geluTanh` to zero. -/
-theorem binary32 :
-    ExecFloat.Binary.toRat? (libraryGelu (-6 : Binary32)) = some 0 ∧
-      (∀ r < 1, ¬ MixedError (ExecFloat.Binary.toReal (libraryGelu (-6 : Binary32)))
+theorem binary32_libraryGELU :
+    ExecFloat.Binary.toRat? (libraryGELU (-6 : Binary32)) = some 0 ∧
+      (∀ r < 1, ¬ MixedError (ExecFloat.Binary.toReal (libraryGELU (-6 : Binary32)))
         (exact (-6)) r 0) ∧
       ExecFloat.Binary.toRat? (gelu (-6 : Binary32)) =
         some (-3040709 / 2 ^ 55) ∧
       ExecFloat.Binary.toRat? (Activation.geluTanh (-6 : Binary32)) = some 0 := by
-  have hvalue : ExecFloat.Binary.toRat? (libraryGelu (-6 : Binary32)) = some 0 := by
+  have hvalue : ExecFloat.Binary.toRat? (libraryGELU (-6 : Binary32)) = some 0 := by
     decide +kernel
   refine ⟨hvalue, fun r hr => ?_, by decide +kernel, by decide +kernel⟩
   rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hvalue, Rat.cast_zero]
@@ -483,13 +469,13 @@ theorem binary32 :
 
 /-- In bfloat16, rounding after every operation, JAX's formula decodes to zero at `x = -4`, while
 `gelu` decodes to `-149 / 2²¹`. -/
-theorem bfloat16 :
-    ExecFloat.Binary.toRat? (libraryGelu (-4 : BFloat16)) = some 0 ∧
-      (∀ r < 1, ¬ MixedError (ExecFloat.Binary.toReal (libraryGelu (-4 : BFloat16)))
+theorem bfloat16_libraryGELU :
+    ExecFloat.Binary.toRat? (libraryGELU (-4 : BFloat16)) = some 0 ∧
+      (∀ r < 1, ¬ MixedError (ExecFloat.Binary.toReal (libraryGELU (-4 : BFloat16)))
         (exact (-4)) r 0) ∧
       ExecFloat.Binary.toRat? (gelu (-4 : BFloat16)) =
         some (-149 / 2 ^ 21) := by
-  have hvalue : ExecFloat.Binary.toRat? (libraryGelu (-4 : BFloat16)) = some 0 := by
+  have hvalue : ExecFloat.Binary.toRat? (libraryGELU (-4 : BFloat16)) = some 0 := by
     decide +kernel
   refine ⟨hvalue, fun r hr => ?_, by decide +kernel⟩
   rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hvalue, Rat.cast_zero]
@@ -519,11 +505,11 @@ roundoff mixed theorem gate_error :=
 
 end Roundoff
 
-end ActivationBugs.GeluTanh
+end GELUTanh
 
 /-! ## The clamp of `torch.special.logit` -/
 
-namespace ActivationBugs.LogitClamp
+namespace LogitClamp
 
 section Formulas
 
@@ -549,7 +535,7 @@ theorem logit_real {x eps : ℝ} (h₀ : 0 < eps) (h₁ : eps < 1) :
     logit x eps = libraryLogit x eps := by
   have hlog : Context.log1p (-eps) = Real.log (1 - eps) := by
     rw [Context.log1p_eq_log_one_add, ← sub_eq_add_neg]
-  simp only [logit, libraryLogit, hlog, MathFunctions.log]
+  simp only [logit, libraryLogit, hlog, MathFunctions.log, Context.log]
   have hc : (0 : ℝ) < 1 - eps := by linarith
   by_cases ha : x < eps
   · simp only [ite_eq_left ha]
@@ -568,7 +554,7 @@ def binary32Epsilon : Binary32 := 1 / (10 ^ 8 : ℕ)
 
 /-- PyTorch's logit of `1` at `eps = 1e-8` is not finite in binary32, while `logit` decodes to
 `4828871 / 2¹⁸`, about `18.42`. -/
-theorem binary32 :
+theorem binary32_libraryLogit :
     ExecFloat.Binary.isFinite (libraryLogit (1 : Binary32) binary32Epsilon) = false ∧
       ExecFloat.Binary.toRat? (logit (1 : Binary32) binary32Epsilon) = some (4828871 / 2 ^ 18) := by
   constructor <;> decide +kernel
@@ -592,11 +578,11 @@ roundoff mixed theorem clamp_error :=
 
 end Roundoff
 
-end ActivationBugs.LogitClamp
+end LogitClamp
 
 /-! ## The k3 estimator of the KL penalty -/
 
-namespace LossBugs.KLEstimator
+namespace KLEstimator
 
 section Formulas
 
@@ -672,7 +658,7 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 
 /-- The library estimator: the absolute part of the bound contains the unit roundoff times
 `exp (lr - lp)`, about one, which does not shrink with the log-ratio. -/
-roundoff mixed theorem library_error :=
+roundoff mixed theorem libraryK3_error :=
   fun (lp lr : Value) (_hformat : format.isIEEE = true)
     (_h₁ : ExecFloat.Binary.isFinite lp = true) (_h₂ : ExecFloat.Binary.isFinite lr = true) =>
     ExecFloat.Binary.toReal (libraryK3 lp lr)
@@ -686,13 +672,11 @@ roundoff mixed theorem k3_error :=
 
 end Roundoff
 
-end LossBugs.KLEstimator
+end KLEstimator
 
 /-! ## The tanh-squashed Gaussian log-probability -/
 
-namespace ProbBugs.TanhSquash
-
-open LossBugs
+namespace TanhSquash
 
 section Formulas
 
@@ -717,8 +701,8 @@ noncomputable def exact (u : ℝ) : ℝ := Real.log (1 - Real.tanh u ^ 2)
 /-- Over the reals, Stable-Baselines3's term without its epsilon and `correction` are the
 change-of-variables term. -/
 theorem correction_real (u : ℝ) : libraryCorrection u 0 = exact u ∧ correction u = exact u := by
-  refine ⟨by simp only [libraryCorrection, exact, MathFunctions.tanh_real, MathFunctions.log,
-    add_zero, sq], ?_⟩
+  refine ⟨by simp only [libraryCorrection, exact, MathFunctions.tanh_real,
+    MathFunctions.log, Context.log, add_zero, sq], ?_⟩
   have hp := Real.exp_pos u
   have hn := Real.exp_pos (-u)
   have hs : 0 < Real.exp u + Real.exp (-u) := by positivity
@@ -730,7 +714,8 @@ theorem correction_real (u : ℝ) : libraryCorrection u 0 = exact u ∧ correcti
   have hsum : 1 + Real.exp (-(u + u)) = Real.exp (-u) * (Real.exp u + Real.exp (-u)) := by
     rw [mul_add, ← Real.exp_add, ← Real.exp_add, show -u + u = 0 by ring,
       show -u + -u = -(u + u) by ring, Real.exp_zero]
-  simp only [correction, exact, Activation.softplus_eq_log_one_add_exp, MathFunctions.log]
+  simp only [correction, exact, Activation.softplus_eq_log_one_add_exp, MathFunctions.log,
+    Context.log]
   rw [hsech, hsum, Real.log_mul hn.ne' hs.ne', Real.log_exp,
     Real.log_div (by norm_num) (by positivity), Real.log_pow, show (4 : ℝ) = 2 ^ 2 by norm_num,
     Real.log_pow]
@@ -746,7 +731,7 @@ def binary32Epsilon : Binary32 := 1 / (10 ^ 6 : ℕ)
 private theorem exact_ten_mem :
     exact 10 ∈ Set.Icc (2 * Real.log 2 - 20 - 2 * Real.exp (-20)) (2 * Real.log 2 - 20) := by
   rw [← (correction_real 10).2]
-  simp only [correction, Activation.softplus_eq_log_one_add_exp, MathFunctions.log]
+  simp only [correction, Activation.softplus_eq_log_one_add_exp, MathFunctions.log, Context.log]
   have hpos : 0 < Real.exp (-(10 + 10 : ℝ)) := Real.exp_pos _
   have hlog := Real.log_le_sub_one_of_pos (by positivity : (0 : ℝ) < 1 + Real.exp (-(10 + 10)))
   have hnn := Real.log_nonneg (by linarith : (1 : ℝ) ≤ 1 + Real.exp (-(10 + 10)))
@@ -811,11 +796,11 @@ roundoff mixed theorem correction_error :=
 
 end Roundoff
 
-end ProbBugs.TanhSquash
+end TanhSquash
 
 /-! ## The label-smoothing term of cross-entropy -/
 
-namespace LossBugs.LabelSmoothing
+namespace LabelSmoothing
 
 section Formulas
 
@@ -919,11 +904,11 @@ roundoff mixed theorem row_error :=
 
 end Roundoff
 
-end LossBugs.LabelSmoothing
+end LabelSmoothing
 
 /-! ## An exponential moving average that does not move -/
 
-namespace SumBugs.EMAStall
+namespace EMAStall
 
 section Formulas
 
@@ -1003,11 +988,11 @@ theorem binary32 :
       some (8389263 / 2 ^ 29) := by
   decide +kernel
 
-end SumBugs.EMAStall
+end EMAStall
 
 /-! ## The noise level of a diffusion schedule at small timesteps -/
 
-namespace SumBugs.NoiseLevel
+namespace NoiseLevel
 
 section Formulas
 
@@ -1105,6 +1090,6 @@ roundoff mixed theorem noiseScale_error :=
 
 end Roundoff
 
-end SumBugs.NoiseLevel
+end NoiseLevel
 
-end TorchLean.Examples
+end TorchLeanExamples.DeepDives.Floats.LibraryBugs

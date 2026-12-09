@@ -284,6 +284,13 @@ theorem fin_foldl_tiles
   simpa only [Fin.divNat_mkDivMod_modNat] using
     (Fin.foldl_add step initial).symm
 
+end TorchLean.Native
+
+namespace TorchLean.Shape.Coord
+open TorchLean.Native
+open TorchLean.Shape (Coord)
+universe u
+
 /--
 The recursive coordinate fold is exactly the standard flat finite fold.
 
@@ -291,7 +298,7 @@ This theorem supplies the arbitrary-rank certificate for generated output
 loops. In particular, the empty shape executes once and any zero-length axis
 executes no leaves.
 -/
-theorem _root_.TorchLean.Shape.Coord.foldl_eq_fin_foldl
+theorem foldl_eq_fin_foldl
     {α : Type u} (shape : Shape)
     (step : α → Coord shape → α) (initial : α) :
     Coord.foldl shape step initial =
@@ -313,7 +320,7 @@ theorem _root_.TorchLean.Shape.Coord.foldl_eq_fin_foldl
       rfl
 
 /-- A shape containing no coordinates leaves a fold accumulator unchanged. -/
-theorem _root_.TorchLean.Shape.Coord.foldl_eq_of_size_eq_zero
+theorem foldl_eq_of_size_eq_zero
     {α : Type u} (shape : Shape) (step : α → Coord shape → α) (initial : α)
     (hSize : Shape.size shape = 0) : Coord.foldl shape step initial = initial := by
   rw [Coord.foldl_eq_fin_foldl]
@@ -324,7 +331,7 @@ The coordinate-fold form of `Native.fin_foldl_project`: if every coordinate upda
 commutes with `project`, projecting a `Shape.Coord.foldl` result equals folding
 the projected state.
 -/
-theorem _root_.TorchLean.Shape.Coord.foldl_project
+theorem foldl_project
     {State Value : Type*} (shape : Shape)
     (project : State → Value)
     (stateStep : State → Coord shape → State)
@@ -345,7 +352,7 @@ theorem _root_.TorchLean.Shape.Coord.foldl_project
 Pushing entries through the row-major coordinate fold constructs the standard
 flat function array.
 -/
-theorem _root_.TorchLean.Shape.Coord.foldl_push_eq_ofFn
+theorem foldl_push_eq_ofFn
     {α : Type u} (shape : Shape)
     (values : Fin (Shape.size shape) → α) :
     Coord.foldl shape
@@ -361,7 +368,7 @@ theorem _root_.TorchLean.Shape.Coord.foldl_push_eq_ofFn
 Observing a physical-buffer coordinate fold gives the standard flat function
 array.
 -/
-theorem _root_.TorchLean.Shape.Coord.toArray_foldl_push_eq_ofFn
+theorem toArray_foldl_push_eq_ofFn
     {α : Type u} [storage : Storage α] (shape : Shape)
     (values : Fin (Shape.size shape) → α) :
     storage.toArray
@@ -380,6 +387,12 @@ theorem _root_.TorchLean.Shape.Coord.toArray_foldl_push_eq_ofFn
       Coord.foldl_push_eq_ofFn]
   · intro output coordinate
     exact (storage.toArray_push output _).symm
+
+end TorchLean.Shape.Coord
+
+namespace TorchLean.Native
+open Shape (Coord)
+universe u
 
 /--
 A one-axis output loop observes directly as its row-major function array.

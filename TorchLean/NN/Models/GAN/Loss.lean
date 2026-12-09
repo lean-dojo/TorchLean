@@ -18,14 +18,15 @@ generated samples toward `0`. The generator tries to make its own samples score 
 
 The theorems below (`generatorLoss_eq_zero`, `discriminatorLoss_eq_zero`) show that each LSGAN
 loss vanishes when the discriminator scores equal their regression targets. Both go through
-`Tensor.meanSquaredError_of_isFinite`, the finite branch of the MSE, which every real input takes.
-The `rfl`-level unfoldings of the spec (fake scores as
-discriminator-after-generator, and the two-term discriminator objective) are proved with the spec
-in `TorchLean.NN.Models.GAN`.
+`Tensor.mseLoss_of_isFinite`, the finite branch of the MSE, which every real input takes.
+The closed forms of the spec (fake scores as discriminator-after-generator, and each loss as its
+mean squared errors, `discriminatorLoss_eq` and `generatorLoss_eq`) are proved with the spec in
+`TorchLean.NN.Models.GAN`.
 
 The public spec uses the LSGAN square-loss objective rather than the minimax
-$\log D+\log(1-D)$ objective of Goodfellow et al., which keeps the executable Lean surface total
-over every supported scalar backend. The logarithmic objective is finite only where $0<D(x)<1$.
+$\log D+\log(1-D)$ objective of Goodfellow et al., so the executable losses put no domain
+condition on the scores, on any supported scalar backend. The logarithmic objective is finite
+only where $0<D(x)<1$.
 
 - Ian Goodfellow et al., "Generative Adversarial Nets", NIPS 2014, arXiv:1406.2661, eq. (1).
 - Xudong Mao et al., "Least Squares Generative Adversarial Networks", ICCV 2017, arXiv:1611.04076,
@@ -46,12 +47,12 @@ variable {latent obs : Shape}
 
 /-- Score-regression MSE is zero when the scalar prediction equals the scalar target. -/
 private theorem mse_scalar_self_zero (x : Tensor ℝ .scalar) :
-    Tensor.meanSquaredError (shape := .scalar) x x = 0 := by
+    Tensor.mseLoss (shape := .scalar) x x = 0 := by
   have hdiff : x - x = Tensor.scalar 0 := by
     apply Tensor.ext_scalar
     simp
-  rw [Tensor.meanSquaredError_of_isFinite x x
-    (by simp [Context.isFinite, Context.isNaN, Context.isInf]), hdiff]
+  rw [Tensor.mseLoss_of_isFinite x x
+    (by simp [Context.isFinite, Algebraic.isNaN, Algebraic.isInf]), hdiff]
   simp [Tensor.mul_def, Tensor.meanDenominator]
 
 /-- If generated samples receive the real target score, the LSGAN generator loss is zero. -/
@@ -59,7 +60,7 @@ theorem generatorLoss_eq_zero
     (model : GAN ℝ latent obs) (z : Tensor ℝ latent)
     (hfake : fakeScore model z = realTarget (α := ℝ)) :
     generatorLoss model z = 0 := by
-  rw [generatorLoss, ← hfake]
+  rw [generatorLoss_eq, ← hfake]
   exact mse_scalar_self_zero (fakeScore model z)
 
 /--
@@ -71,7 +72,7 @@ theorem discriminatorLoss_eq_zero
     (hreal : model.discriminator xReal = realTarget (α := ℝ))
     (hfake : fakeScore model z = fakeTarget (α := ℝ)) :
     discriminatorLoss model xReal z = 0 := by
-  rw [discriminatorLoss, hreal, ← hfake]
+  rw [discriminatorLoss_eq, hreal, ← hfake]
   simp [mse_scalar_self_zero]
 
 end TorchLean.GAN

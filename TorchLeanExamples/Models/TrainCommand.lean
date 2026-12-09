@@ -22,7 +22,8 @@ flags, the example's data flags, a banner, the caller's training callback and it
 
 @[expose] public section
 
-namespace TorchLean.Examples
+namespace TorchLeanExamples.Models.TrainCommand
+open TorchLean
 
 /-- Training command over a supervised CSV file (`--csv PATH`). The caller's `train` picks the
 objective, and `report` prints the result. -/
@@ -34,14 +35,14 @@ def CSV.train {Result : Type}
     (defaultSteps : Nat := 1)
     (defaultLr : Float := 1e-3)
     (banner : Session.Config → String)
-    (train : Session.Config → Training.Options Options →
+    (train : Session.Config → Options.Training Options.CSV →
       IO Result)
     (report : Result → IO Unit) :
     IO UInt32 :=
-  CLI.Training.runParsed exeName args
+  CLI.Training.runWithParser exeName args
     (fun rest =>
-      Training.Options.parse exeName rest defaultLogPath defaultSteps defaultLr
-        (parseData := fun args => Options.parse args defaultCsv))
+      Options.Training.parse exeName rest defaultLogPath defaultSteps defaultLr
+        (parseData := fun args => Options.CSV.parse args defaultCsv))
     banner train report
     (usage? := some <|
       CLI.Training.helpText exeName #["  --csv PATH         supervised CSV file"])
@@ -52,14 +53,14 @@ def NPY.train {Result : Type}
     (exeName : String)
     (args : List String)
     (parseFlags : List String →
-      Except String (Training.Options Options × List String))
+      Except String (Options.Training Options.NPY × List String))
     (banner : Session.Config → String)
-    (train : Session.Config → Training.Options Options →
+    (train : Session.Config → Options.Training Options.NPY →
       IO Result)
     (report : Result → IO Unit)
     (target : String := "target") :
     IO UInt32 :=
-  CLI.Training.runParsed exeName args parseFlags banner train report
+  CLI.Training.runWithParser exeName args parseFlags banner train report
     (usage? := some <| CLI.Training.helpText exeName #[
       "  --x PATH           feature/image NPY file",
       s!"  --y PATH           {target} NPY file",
@@ -73,13 +74,13 @@ def Forecast.train {Result : Type}
     (args : List String)
     (parseFlags :
       List String → Except String
-        (Training.Options Forecast.Options × List String))
+        (Options.Training Options.Forecast × List String))
     (banner : Session.Config → String)
-    (train : Session.Config → Training.Options Forecast.Options →
+    (train : Session.Config → Options.Training Options.Forecast →
       IO Result)
     (report : Result → IO Unit) :
     IO UInt32 :=
-  CLI.Training.runParsed exeName args parseFlags banner train report
+  CLI.Training.runWithParser exeName args parseFlags banner train report
     (usage? := some <| CLI.Training.helpText exeName #[
       "  --data-dir PATH    directory of the default --x and --y files",
       "  --x PATH           input-window NPY file",
@@ -89,4 +90,4 @@ def Forecast.train {Result : Type}
     ])
 
 
-end TorchLean.Examples
+end TorchLeanExamples.Models.TrainCommand

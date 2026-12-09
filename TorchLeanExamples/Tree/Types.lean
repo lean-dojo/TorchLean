@@ -19,16 +19,16 @@ and terms of a given number of nodes for the tests and the benchmarks.
 
 @[expose] public section
 
-namespace TorchLean.Examples.Tree
+namespace TorchLeanExamples.Tree.Types
+open TorchLean
 
-open Kernel
 open TorchLean.Random (splitmix64)
 
 /-- Binary trees with a scalar at each node. -/
 inductive BTree (α : Type) where
   | leaf
   | node (l : BTree α) (x : α) (r : BTree α)
-  deriving Repr, Inhabited, DecidableEq, Sig.Inductive
+  deriving Repr, Inhabited, DecidableEq, Tree.Sig.Inductive
 
 namespace BTree
 
@@ -38,11 +38,6 @@ variable {α β : Type}
 def map (f : α → β) : BTree α → BTree β
   | .leaf => .leaf
   | .node l x r => .node (l.map f) (f x) (r.map f)
-
-/-- The scalars of a tree, in order. -/
-def toList : BTree α → List α
-  | .leaf => []
-  | .node l x r => l.toList ++ x :: r.toList
 
 /-- The perfect tree of depth `d`, with `2 ^ d - 1` nodes whose scalars are `x`. -/
 def perfect (x : α) : Nat → BTree α
@@ -55,8 +50,10 @@ def caterpillar (x : α) : Nat → BTree α
   | 0 => .leaf
   | n + 1 => .node (caterpillar x n) x .leaf
 
-/-- A pseudorandom tree of `n` nodes from `seed`: the left subtree gets a uniform share of the
-other nodes, and node scalars are `scalar` of pseudorandom words. -/
+/-- A pseudorandom tree of `n` nodes from `seed`: the left subtree gets `splitmix64 seed % n` of
+the other `n - 1` nodes, and node scalars are `scalar` of pseudorandom words. As `splitmix64`
+permutes the words, under a uniform seed each of the `n` shares has a probability within `2⁻⁶⁴` of
+`1 / n`, not exactly `1 / n`: the `2 ^ 64` words fall into the residues as evenly as they can. -/
 def random (scalar : UInt64 → α) : (n : Nat) → (seed : UInt64) → BTree α
   | 0, _ => .leaf
   | n + 1, seed =>
@@ -73,7 +70,7 @@ end BTree
 /-- Rose trees: a scalar and a list of children at each node. -/
 inductive Rose (α : Type) where
   | node (x : α) (cs : List (Rose α))
-  deriving Repr, Inhabited, BEq, Sig.Inductive
+  deriving Repr, Inhabited, BEq, Tree.Sig.Inductive
 
 namespace Rose
 
@@ -104,25 +101,29 @@ def random (scalar : UInt64 → α) (n : Nat) (seed : UInt64) : Rose α :=
 end Rose
 
 /-- Arithmetic terms over scalars: literals, variables that name an element of an environment,
-sums and products. -/
+sums, products and negations. -/
 inductive Term (α : Type) where
   | lit (x : α)
   | var (v : UInt64)
   | add (a b : Term α)
   | mul (a b : Term α)
-  deriving Repr, Inhabited, BEq, Sig.Inductive
+  | neg (a : Term α)
+  deriving Repr, Inhabited, BEq, Tree.Sig.Inductive
 
 namespace Term
+open TorchLean
 
 variable {α : Type}
 
-/-- A pseudorandom term with `n` sums and products from `seed`: the left operand gets a uniform
-share of the other operations, and a leaf is a literal `scalar w` of a pseudorandom word `w` or a
-variable whose index is a pseudorandom word modulo `vars`, with even odds. -/
+/-- A pseudorandom term with `n` sums and products from `seed`: the left operand gets
+`splitmix64 seed % n` of the other `n - 1` operations, each share with a probability within `2⁻⁶⁴`
+of `1 / n` as in `BTree.random`, and a leaf is a literal `scalar w` of a pseudorandom word `w` or,
+with even odds, a variable whose index is a pseudorandom word modulo `vars`. With no variables
+(`vars = 0`) every leaf is a literal. -/
 def random (scalar : UInt64 → α) (vars : UInt64) : (n : Nat) → (seed : UInt64) → Term α
   | 0, seed =>
     let z := splitmix64 seed
-    if z % 2 = 0 then .lit (scalar (splitmix64 z)) else .var (splitmix64 z % vars)
+    if z % 2 = 0 || vars = 0 then .lit (scalar (splitmix64 z)) else .var (splitmix64 z % vars)
   | n + 1, seed =>
     let k := (splitmix64 seed).toNat % (n + 1)
     let a := random scalar vars k (splitmix64 (seed ^^^ 1))
@@ -135,4 +136,4 @@ decreasing_by
 
 end Term
 
-end TorchLean.Examples.Tree
+end TorchLeanExamples.Tree.Types

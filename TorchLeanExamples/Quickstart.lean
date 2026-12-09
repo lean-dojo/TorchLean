@@ -7,14 +7,11 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Tactic.Autograd
-public import TorchLean.NN.Tactic.Converges
-public meta import TorchLean.Tensor.Einops.Elab.Einsum
-public meta import TorchLean.Tensor.Einops.Elab.Pack
 public meta import TorchLean.Tensor.Literal
-public meta import TorchLean.Tensor.Einops.Elab.Transform
-public meta import TorchLean.Tensor.Tactic.Einops.Report
 public import TorchLean.Tensor.Literal
-public import TorchLean.Tensor.Operations
+public import TorchLean.Tensor.Tactic.Init
+public import TorchLean.Tensor.Layers.Activation
+public import TorchLean.Tensor.Context.Real
 
 /-!
 # Quickstart: Proving Small TorchLean Facts
@@ -31,7 +28,8 @@ The deeper proofs live next to the definitions they are about, in the `TorchLean
 
 @[expose] public section
 
-namespace TorchLean.Examples.Quickstart
+namespace TorchLeanExamples.Quickstart
+open TorchLean
 
 /-- A tensor's shape is part of its type. Lean checks that this literal has exactly two entries,
 and elaboration rejects the same literal at type `Tensor Float [3]` before anything runs. -/
@@ -71,4 +69,4 @@ noncomputable def smoothPenalty (x : ℝ) : ℝ := x * x + Real.exp x
   unfold smoothPenalty
   autograd
 
-end TorchLean.Examples.Quickstart
+end TorchLeanExamples.Quickstart

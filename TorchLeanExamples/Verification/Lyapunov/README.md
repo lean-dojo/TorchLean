@@ -1,24 +1,39 @@
-# All-in-Lean Lyapunov Pipeline
+# All-in-Lean Lyapunov pipeline
 
 This directory and `TorchLeanExamples/Verification/Lyapunov.lean` hold pipeline (iii) of the
 TorchLean paper (arXiv:2602.22631, Figure 7): a 2D closed-loop system with a learned controller and
-a learned Lyapunov candidate. Both training stages and the final IBP/CROWN bounds on the loss run in
-Lean under `Binary32`. Stage 1 trains on random states. Stage 2 searches for states of positive loss
-by projected gradient ascent and trains on the states it finds. The certificate type `Lyapunov.Cert`
-and its sign consequences live here too.
+a learned Lyapunov candidate. Both training stages and the final IBP and CROWN bounds on the loss
+run in Lean under `Binary32`.
 
-## Files
+## An example
 
-- `Certificate.lean`: `Lyapunov.Cert` (a box `region` and the bounds `vLower`, `vUpper`,
-  `derivativeLower` and `derivativeUpper`), `Lyapunov.Candidate` (the functions `value` and
-  `orbitalDerivative`) and `Cert.ValidFor`, the proposition that both functions stay within
-  those bounds at every point of the region. Parsing a certificate or checking the signs of its
-  endpoints can't construct `ValidFor`.
-- `SignConditions.lean`: `RealCert`, a certificate with real endpoints, and `RealCert.toCert`. In
-  `TorchLean.Examples.Lyapunov.Cert`, given `ValidFor` over `ℝ`, `value_pos` turns `0 < vLower`
-  into `V > 0` and `orbitalDerivative_neg` turns `derivativeUpper < 0` into `V̇ < 0` at every
-  point of the region, and `sign_conditions` gives both. These are sign facts, not a stability
-  theorem: `Lyapunov.Candidate` doesn't tie `V̇` to any dynamics.
+From the repository root:
+
+```bash
+scripts/lake.sh exe verify -- twostage-torchlean-cegis-van
+```
+
+```text
+== TwoStage TorchLean CEGIS workflow (Binary32) ==
+width=100 stage1Steps=1 stage2Rounds=1 pgdSteps=1
+[stage1] step 0: loss=0.5624076
+[stage2] round 0: loss=0.4209069
+Stage 2 report: IBP and CROWN bounds of the scalar loss over a small box
+lowered IR nodes: 64
+[IBP] loss lo = [0]
+[IBP] loss hi = [239.6935]
+[CROWN] loss lo = [0]
+[CROWN] loss hi = [239.6935]
+```
+
+Stage 1 trains on random states, and the `[stage1]` line gives the loss before that step's SGD
+update. Stage 2 searches for a state of positive loss by projected gradient ascent and trains on
+it, and the `[stage2]` line gives the loss at the state it found, before that update. The run ends
+with IBP and CROWN bounds of the loss over the box of half-width 1/10 around the origin, or the
+CROWN error message in place of the CROWN lines.
+
+## Building and using it
+
 - `TorchLeanExamples/Verification/Lyapunov.lean`: the shapes (a 2D state and one control input), the
   parameter shapes and `lossProgram`. The controller is `u = tanh(Wc x + bc)` and the candidate is
   `V = s(x)²` for a one-hidden-layer tanh network `s`. The dynamics are controlled van der Pol,
@@ -30,15 +45,9 @@ and its sign consequences live here too.
   1/20, PGD step size 1/20, sampling radius 2 and check-box half-width 1/10.
 - `LossAnalysis.lean`: `projectedGradientAscentStep`, which moves the state along the loss gradient
   with the parameters fixed and clamps it to `[-radius, radius]²`, and `reportLossBox`, which runs
-  IBP and CROWN on the loss over a box, prints the IBP and CROWN bounds and decides nothing.
-- `AllInLean.lean`: the run, with hidden width 100 and Xavier-uniform weights and zero
-  biases from the fixed seeds 0 to 5, cast from binary64 to binary32.
-
-## Running the pipeline
-
-```bash
-scripts/lake.sh exe verify -- twostage-torchlean-cegis-van
-```
+  IBP and CROWN on the loss over a box around the origin, prints the bounds and decides nothing.
+- `AllInLean.lean`: the run, with hidden width 100 and Xavier-uniform weights and zero biases from
+  the fixed seeds 0 to 5, cast from binary64 to binary32.
 
 The command is not part of `verify -- all`. Its flags set the length of each stage:
 
@@ -50,20 +59,25 @@ The command is not part of `verify -- all`. Its flags set the length of each sta
 | `--long` | 20 | 10 | 20 |
 
 `--long` takes precedence over `--paper`, and `--paper` over `--two`. Any other argument is
-ignored. The fixed seeds and a sampler key that starts at 1 make a run reproducible from the source.
+ignored. Stage 1 prints its loss at steps 0, 5, 10 and 15 when they occur, and stage 2 at every
+round. The fixed seeds and a sampler key that starts at 1 make a run reproducible from the source.
 
-A run prints a banner and `width=100 stage1Steps=<n> stage2Rounds=<n> pgdSteps=<n>`. Stage 1 prints
-`[stage1] step <i>: loss=<v>` at steps 0, 5, 10 and 15 when they occur, where `<v>` is the loss
-before that step's SGD update. Stage 2 prints `[stage2] round <r>: loss=<v>` for each round, where
-`<v>` is the loss at the state PGD found, before training on it. The run ends with `reportLossBox`
-on the box of half-width 1/10 around the origin. Its output is a header line, the number of lowered
-IR nodes, `[IBP] loss lo = <v>`, `[IBP] loss hi = <v>`, and either `[CROWN] loss lo = <v>` and
-`[CROWN] loss hi = <v>` or the CROWN error message.
+## Relation to `TorchLean.Lyapunov.Cert`
 
-## Relation to `Lyapunov.Cert`
+`TorchLean/Verify/Lyapunov.lean` holds `Cert` (a box `region` and the bounds `valueLower`,
+`valueUpper`, `derivativeLower` and `derivativeUpper`), `Candidate` (the functions `value` and
+`orbitalDerivative`) and `Cert.ValidFor`, the proposition that both functions stay within those
+bounds at every point of the region. Given `ValidFor`, `Cert.value_pos` turns `0 < valueLower` into
+`V > 0` and `Cert.orbitalDerivative_neg` turns `derivativeUpper < 0` into `V̇ < 0` at every point of
+the region, and `Cert.sign_conditions` gives both. These are sign facts, not a stability theorem:
+`Candidate` doesn't tie `V̇` to any dynamics.
 
-The pipeline does not construct `Cert.ValidFor`, and no theorem connects the bounds it
-prints to the certificate type. None of `TorchLeanExamples/Verification/Lyapunov.lean`,
-`Sampling.lean`, `LossAnalysis.lean` and `AllInLean.lean` imports `Certificate.lean` or
-`SignConditions.lean`. The IBP and CROWN intervals are computed in `Binary32` arithmetic for the
-final parameters on one box, and the run compares neither with zero.
+The pipeline does not construct `Cert.ValidFor`, and no theorem connects the bounds it prints to
+the certificate type: none of its modules imports `TorchLean.Verify.Lyapunov`. The IBP and CROWN
+intervals are computed in `Binary32` arithmetic for the final parameters on one box, and the run
+compares neither with zero.
+
+## Documentation
+
+The module docstrings of `AllInLean.lean` and `Lyapunov.lean` describe the pipeline and the loss,
+and [`../README.md`](../README.md) lists the other verification examples.

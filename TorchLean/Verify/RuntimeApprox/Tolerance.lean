@@ -13,8 +13,12 @@ public import Mathlib.Basic.NNReal.Defs
 
 An approximation tolerance `ApproxTol` combines an absolute tolerance in the units of the quantity,
 a dimensionless relative tolerance and a multiplier for the whole budget, all nonnegative. It is
-independent of any backend, IBP and FP32 included. `ApproxTol.bound` uses `max |x| |y|` as the
-relative scale, so the bound is symmetric in `x` and `y`.
+independent of any backend, IBP and the rounded reals included. `ApproxTol.bound` uses `max |x| |y|`
+as the relative scale, so the bound is symmetric in `x` and `y`.
+
+`ApproxScalar x y eps` is the scalar error predicate `|y - x| ≤ eps` at a real budget. A tolerance
+is the budget `t.bound x y`; a tensor tolerance is the budget at the two tensors' norms
+(`ApproxTensor`).
 -/
 
 @[expose] public section
@@ -49,22 +53,24 @@ end ApproxTol
 
 /-- The error budget `slack * (abs + rel * max |x| |y|)` of a tolerance at `x` and `y`. -/
 def ApproxTol.bound (t : ApproxTol) (x y : ℝ) : ℝ :=
-  (t.slack : ℝ) * ((t.abs : ℝ) + (t.rel : ℝ) * max (_root_.abs x) (_root_.abs y))
+  (t.slack : ℝ) * ((t.abs : ℝ) + (t.rel : ℝ) * max (|x|) (|y|))
 
-/-- `ApproxR x y t`: the error `|y - x|` is at most the budget `ApproxTol.bound t x y`. -/
-def ApproxR (x y : ℝ) (t : ApproxTol) : Prop :=
-  abs (y - x) ≤ ApproxTol.bound t x y
+/-- `ApproxScalar x y eps`: the computed value `y` is within absolute error `eps` of the exact
+value `x`. A tolerance `t` is the budget `t.bound x y`. -/
+def ApproxScalar (x y eps : ℝ) : Prop :=
+  abs (y - x) ≤ eps
 
 /-- The budget before the slack factor, `abs + rel * max |x| |y|`, is nonnegative.
 
 The fields are `NNReal`, so the proof is bookkeeping. `ApproxTol.bound_mono` peels off the slack
 factor first and needs this part on its own. -/
 theorem ApproxTol.bound_inner_nonneg (t : ApproxTol) (x y : ℝ) :
-    0 ≤ (t.abs : ℝ) + (t.rel : ℝ) * max (_root_.abs x) (_root_.abs y) :=
+    0 ≤ (t.abs : ℝ) + (t.rel : ℝ) * max (|x|) (|y|) :=
   add_nonneg t.abs.coe_nonneg
     (mul_nonneg t.rel.coe_nonneg ((abs_nonneg x).trans (le_max_left _ _)))
 
-/-- The error budget is nonnegative, so every value approximates itself (`approxR_refl`). -/
+/-- The error budget is nonnegative, so every value approximates itself within it
+(`ApproxScalar.refl`). -/
 theorem ApproxTol.bound_nonneg (t : ApproxTol) (x y : ℝ) : 0 ≤ bound t x y := by
   unfold bound
   exact mul_nonneg t.slack.coe_nonneg (bound_inner_nonneg t x y)
@@ -76,67 +82,87 @@ its sub-proofs produce. -/
 theorem ApproxTol.bound_mono {t₁ t₂ : ApproxTol} (habs : t₁.abs ≤ t₂.abs) (hrel : t₁.rel ≤ t₂.rel)
     (hslack : t₁.slack ≤ t₂.slack) (x y : ℝ) :
     bound t₁ x y ≤ bound t₂ x y := by
-  have hmax : 0 ≤ max (_root_.abs x) (_root_.abs y) := (abs_nonneg x).trans (le_max_left _ _)
-  have hinner : (t₁.abs : ℝ) + (t₁.rel : ℝ) * max (_root_.abs x) (_root_.abs y) ≤
-      (t₂.abs : ℝ) + (t₂.rel : ℝ) * max (_root_.abs x) (_root_.abs y) :=
+  have hmax : 0 ≤ max (|x|) (|y|) := (abs_nonneg x).trans (le_max_left _ _)
+  have hinner : (t₁.abs : ℝ) + (t₁.rel : ℝ) * max (|x|) (|y|) ≤
+      (t₂.abs : ℝ) + (t₂.rel : ℝ) * max (|x|) (|y|) :=
     add_le_add (by exact_mod_cast habs) (mul_le_mul_of_nonneg_right (by exact_mod_cast hrel) hmax)
   unfold bound
   refine (mul_le_mul_of_nonneg_right ?_ (bound_inner_nonneg t₁ x y)).trans
     (mul_le_mul_of_nonneg_left hinner t₂.slack.coe_nonneg)
   exact_mod_cast hslack
 
-/-- Approximation is preserved when the tolerance is weakened. -/
-theorem ApproxR.mono {x y : ℝ} {t₁ t₂ : ApproxTol} (habs : t₁.abs ≤ t₂.abs) (hrel : t₁.rel ≤ t₂.rel)
-    (hslack : t₁.slack ≤ t₂.slack) (h : ApproxR x y t₁) : ApproxR x y t₂ :=
-  le_trans h (ApproxTol.bound_mono (t₁ := t₁) (t₂ := t₂) habs hrel hslack x y)
+/-- The budget is symmetric in the compared values, since its scale is `max |x| |y|`.
+
+Scaling by one argument would make a tolerance relation asymmetric and force every proof to fix
+which side is the reference value. -/
+theorem ApproxTol.bound_comm (t : ApproxTol) (x y : ℝ) : bound t x y = bound t y x := by
+  simp [bound, max_comm]
 
 /-- An absolute-only budget is the constant `Real.toNNReal eps`, whatever the compared values. -/
 @[simp] theorem ApproxTol.bound_absOnly (eps x y : ℝ) :
     bound (ApproxTol.absOnly eps) x y = (Real.toNNReal eps : ℝ) := by
   simp [bound, ApproxTol.absOnly, ApproxTol.ofReal]
 
-/-- For a nonnegative `eps`, absolute-only approximation is plain `|y - x| ≤ eps`.
+/-- A plain budget `eps` is at most the absolute-only tolerance's budget.
+
+Clamping by `Real.toNNReal` can only raise the budget, so this direction needs no sign hypothesis
+on `eps`, while the equality `bound_absOnly_of_nonneg` needs `0 ≤ eps`. -/
+theorem ApproxTol.le_bound_absOnly (eps x y : ℝ) : eps ≤ bound (ApproxTol.absOnly eps) x y := by
+  rw [bound_absOnly]
+  exact Real.le_coe_toNNReal eps
+
+/-- For a nonnegative `eps`, the absolute-only budget is `eps`, so an absolute-only tolerance
+bound and the plain `eps` bound are the same statement.
 
 The hypothesis is needed because `ApproxTol.absOnly` stores `Real.toNNReal eps`, which clamps a
-negative `eps` to zero: then `ApproxR x x (ApproxTol.absOnly eps)` holds while `|x - x| ≤ eps`
-fails. -/
-theorem approxR_absOnly_iff {x y eps : ℝ} (heps : 0 ≤ eps) :
-    ApproxR x y (ApproxTol.absOnly eps) ↔ abs (y - x) ≤ eps := by
-  simp [ApproxR, ApproxTol.bound_absOnly, Real.coe_toNNReal eps heps]
+negative `eps` to zero: then `ApproxScalar x x ((ApproxTol.absOnly eps).bound x x)` holds while
+`ApproxScalar x x eps` fails. -/
+theorem ApproxTol.bound_absOnly_of_nonneg {eps : ℝ} (heps : 0 ≤ eps) (x y : ℝ) :
+    bound (ApproxTol.absOnly eps) x y = eps := by
+  rw [bound_absOnly, Real.coe_toNNReal eps heps]
 
-/-- For nonnegative `eps₁` and `eps₂`, absolute errors add along a chain, by the triangle
-inequality.
+/-- An approximation within `eps₁` is an approximation within any larger budget `eps₂`. A
+tolerance bound loosens with `ApproxTol.bound_mono`. -/
+theorem ApproxScalar.mono {x y eps₁ eps₂ : ℝ} (h : ApproxScalar x y eps₁) (hle : eps₁ ≤ eps₂) :
+    ApproxScalar x y eps₂ :=
+  le_trans h hle
+
+/-- Absolute errors add along a chain, by the triangle inequality.
 
 Composite runtime bounds have this shape: each layer contributes its own `eps`, and the network's
 error is the sum. The relative term has no rule this clean, so the composition lemmas are
 absolute-only. -/
-theorem ApproxR.absOnly_trans {x y z eps₁ eps₂ : ℝ} (h₁ : 0 ≤ eps₁) (h₂ : 0 ≤ eps₂)
-    (hxy : ApproxR x y (ApproxTol.absOnly eps₁)) (hyz : ApproxR y z (ApproxTol.absOnly eps₂)) :
-    ApproxR x z (ApproxTol.absOnly (eps₁ + eps₂)) := by
-  rw [approxR_absOnly_iff h₁] at hxy
-  rw [approxR_absOnly_iff h₂] at hyz
-  rw [approxR_absOnly_iff (add_nonneg h₁ h₂)]
+theorem ApproxScalar.trans {x y z eps₁ eps₂ : ℝ} (hxy : ApproxScalar x y eps₁)
+    (hyz : ApproxScalar y z eps₂) : ApproxScalar x z (eps₁ + eps₂) := by
+  unfold ApproxScalar at *
   linarith [abs_sub_le z y x]
 
-/-- Every value approximates itself, at any tolerance. -/
-@[simp] theorem approxR_refl (x : ℝ) (t : ApproxTol) : ApproxR x x t := by
-  simpa [ApproxR] using ApproxTol.bound_nonneg t x x
+/-- A product of approximations is within `|x| * eps₂ + |y| * eps₁ + eps₁ * eps₂` of the exact
+product, at the magnitudes of the exact values `x` and `y`. The relation is symmetric
+(`ApproxScalar.comm`), so the same bound holds at the magnitudes of the approximations.
 
-/-- The relation is symmetric because its scale `max |x| |y|` treats both arguments alike.
+The cross term `eps₁ * eps₂` is paid once: the identity
+`x' * y' - x * y = x * (y' - y) + y * (x' - x) + (x' - x) * (y' - y)` splits the error into the
+two propagated terms and their product. -/
+theorem ApproxScalar.mul {x y x' y' eps₁ eps₂ : ℝ} (hx : ApproxScalar x x' eps₁)
+    (hy : ApproxScalar y y' eps₂) :
+    ApproxScalar (x * y) (x' * y') (|x| * eps₂ + |y| * eps₁ + eps₁ * eps₂) := by
+  unfold ApproxScalar at *
+  rw [show x' * y' - x * y = x * (y' - y) + y * (x' - x) + (x' - x) * (y' - y) by ring]
+  refine (abs_add_three _ _ _).trans ?_
+  rw [abs_mul, abs_mul, abs_mul]
+  exact add_le_add (add_le_add (mul_le_mul_of_nonneg_left hy (abs_nonneg _))
+    (mul_le_mul_of_nonneg_left hx (abs_nonneg _)))
+    (mul_le_mul hx hy (abs_nonneg _) ((abs_nonneg _).trans hx))
 
-Scaling by one argument would make the relation asymmetric and force every proof to fix which side
-is the reference value. -/
-theorem approxR_comm {x y : ℝ} {t : ApproxTol} : ApproxR x y t ↔ ApproxR y x t := by
-  constructor <;> intro h <;> simpa [ApproxR, ApproxTol.bound, abs_sub_comm, max_comm] using h
+/-- Every value approximates itself at any nonnegative budget, a tolerance's budget
+`ApproxTol.bound_nonneg` included. -/
+theorem ApproxScalar.refl (x : ℝ) {eps : ℝ} (heps : 0 ≤ eps) : ApproxScalar x x eps := by
+  simpa [ApproxScalar] using heps
 
-/-! ## Notation
-
-Use `open scoped ApproxTol` to enable:
-
-`x ≈[t] y`  meaning: `ApproxR x y t`.
--/
-
-/-- `x ≈[t] y` is `ApproxR x y t`: `x` and `y` agree within the tolerance `t`. -/
-scoped[TorchLean.ApproxTol] notation:50 x " ≈[" t "] " y => ApproxR x y t
+/-- The relation is symmetric at a fixed budget; a tolerance's budget is symmetric too
+(`ApproxTol.bound_comm`). -/
+theorem ApproxScalar.comm {x y eps : ℝ} : ApproxScalar x y eps ↔ ApproxScalar y x eps := by
+  simp [ApproxScalar, abs_sub_comm]
 
 end TorchLean

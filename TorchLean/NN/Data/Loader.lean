@@ -13,7 +13,7 @@ public import TorchLean.NN.Data.Source -- shake: keep
 
 Minibatch collation for manual training loops, with the batch size in the type. `collate` stacks
 an array of samples, `collateStream` batches a stream lazily, and a `Loader` yields one epoch at a
-time. Most applications build a `Trainer.Dataset` and call `trainer.train`.
+time. Most applications build a `Data.Dataset` and call `trainer.train`.
 -/
 
 @[expose] public section
@@ -36,25 +36,33 @@ structure Loader (α : Type) [TorchLean.Storage α] (batch : Nat)
   /-- Seed threaded through deterministic epoch shuffles. -/
   seed : Nat := 0
 
-/-- Batches produced for one epoch together with the loader state for the next epoch. -/
+/-- The batches of one epoch together with the loader state for the next epoch. -/
 structure Epoch (Loader Batch : Type) where
   /-- Loader state to use for the next epoch. -/
   nextLoader : Loader
-  /-- Batches produced by this epoch. -/
-  batches : Array Batch
+  /-- Batches of this epoch, each read and collated when it is requested. -/
+  batches : SampleStream Batch
+
+end Data
+
+namespace Sample.Batch
 
 /-- Collate a statically bounded sample function without an intermediate array. -/
-def collateFn {α : Type} [TorchLean.Storage α]
+def ofFn {α γ : Type} [TorchLean.Storage α] [TorchLean.Storage γ]
     {σ τ : Shape} {n : Nat}
-    (sample : Fin n → TorchLean.Sample.Supervised α σ τ) :
-    TorchLean.Sample.Batch α n σ τ :=
-  { input := Tensor.dim fun i => (sample i).input
-    target := Tensor.dim fun i => (sample i).target }
+    (sample : Fin n → TorchLean.Sample.Supervised α σ τ γ) :
+    TorchLean.Sample.Batch α n σ τ γ :=
+  { input := Tensor.stackLeading fun i => (sample i).input
+    target := Tensor.stackLeading fun i => (sample i).target }
+
+end Sample.Batch
+
+namespace Data
 
 /--
 Collate `n` supervised samples into one sample with a leading batch axis. The array must hold
 exactly `n` samples, and for sample shapes `σ` and `τ` the result has
-`input : Tensor α (Shape.dim n σ)` and `target : Tensor α (Shape.dim n τ)`.
+`input : Tensor α (Shape.dim n σ)` and `target : Tensor γ (Shape.dim n τ)`.
 
 Example:
 ```lean
@@ -64,12 +72,12 @@ def batched (samples : Array (Sample.Supervised Float [2] [1])) :
   Data.collate 3 samples
 ```
 -/
-def collate {α : Type} [TorchLean.Storage α]
+def collate {α γ : Type} [TorchLean.Storage α] [TorchLean.Storage γ]
     {σ τ : Shape} (n : Nat)
-    (batch : Array (TorchLean.Sample.Supervised α σ τ)) :
-    Except String (TorchLean.Sample.Batch α n σ τ) := do
+    (batch : Array (TorchLean.Sample.Supervised α σ τ γ)) :
+    Except String (TorchLean.Sample.Batch α n σ τ γ) := do
   if h : batch.size = n then
-    pure <| collateFn fun i =>
+    pure <| Sample.Batch.ofFn fun i =>
       batch[i.val]'(by simp [h])
   else
     throw s!"collate: expected batch size {n}, got {batch.size}"
@@ -82,12 +90,12 @@ Batches follow stream order (shuffling is the loader's job), and the final parti
 dropped, as with PyTorch's `drop_last=True`. A batch's samples are read and collated only when
 that batch is requested. A zero `n` or an empty stream is an error.
 -/
-def collateStream {α : Type} [TorchLean.Storage α]
+def collateStream {α γ : Type} [TorchLean.Storage α] [TorchLean.Storage γ]
     {σ τ : Shape} (n : Nat)
     (stream : TorchLean.Data.SampleStream
-      (TorchLean.Sample.Supervised α σ τ)) :
+      (TorchLean.Sample.Supervised α σ τ γ)) :
     Except String (TorchLean.Data.SampleStream
-      (TorchLean.Sample.Batch α n σ τ)) := do
+      (TorchLean.Sample.Batch α n σ τ γ)) := do
   if n = 0 then
     throw "batch size must be > 0"
   if stream.isEmpty then
@@ -102,16 +110,18 @@ def collateStream {α : Type} [TorchLean.Storage α]
         simp only [Nat.add_mul, Nat.one_mul] at batchBound
         omega
       stream.get ⟨batchIndex.val * n + sampleIndex.val, bound⟩
-    collateFn fun i : Fin n =>
+    Sample.Batch.ofFn fun i : Fin n =>
       samples[i.val]'(by simp [samples])
 
 namespace Loader
 
 /--
-Return one epoch of full typed minibatches and the loader state for the next epoch.
+Return one epoch of full typed minibatches and the loader state for the next epoch. The batches
+are a lazy stream (`collateStream`): a consumer that reads one batch collates only that one, and
+`SampleStream.toArray` collects them all.
 
 An empty sample stream or a zero batch size is rejected whatever `requireBatch` is. A nonempty
-stream with fewer rows than the batch size gives an epoch with no minibatch: the default returns
+stream with fewer rows than the batch size yields an epoch with no minibatch: the default returns
 it, and `requireBatch := true` rejects it with a diagnostic that includes the batch size and row
 count.
 -/
@@ -126,21 +136,17 @@ def nextEpoch {α : Type} [TorchLean.Storage α]
   if requireBatch && batches.isEmpty then
     throw s!"{name}: no full minibatch available (batch={n}, rows={loader.samples.size})"
   -- The next loader keeps the unshuffled samples, so epochs never stack permutation closures.
-  pure { nextLoader := { loader with seed := shuffled.nextSeed }, batches := batches.toArray }
+  pure { nextLoader := { loader with seed := shuffled.nextSeed }, batches }
 
-/-- Return the first full typed minibatch without materializing the rest of the epoch. -/
+/-- The first full typed minibatch of `nextEpoch name loader (requireBatch := true)`, its errors
+included; the rest of the epoch is not collated. -/
 def firstBatch {α : Type} [TorchLean.Storage α]
     {n : Nat} {σ τ : Shape}
     (name : String) (loader : Loader α n σ τ) :
     Except String (TorchLean.Sample.Batch α n σ τ) := do
-  let samples :=
-    if loader.shuffle then SampleStream.shuffled loader.seed loader.samples
-    else loader.samples
-  let batches ← (collateStream n samples).mapError fun message => s!"{name}: {message}"
-  match batches.get? 0 with
-  | some b => pure b
-  | none =>
-      throw s!"{name}: no full minibatch available (batch={n}, rows={loader.samples.size})"
+  let epoch ← nextEpoch name loader (requireBatch := true)
+  if h : 0 < epoch.batches.size then pure (epoch.batches.get ⟨0, h⟩)
+  else throw s!"{name}: no full minibatch available (batch={n}, rows={loader.samples.size})"
 
 end Loader
 

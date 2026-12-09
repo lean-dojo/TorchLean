@@ -12,7 +12,7 @@ public import TorchLean.NN.Builder
 # PPO Actor-Critic Models
 
 `PPO.actor` and `PPO.critic` build the one-hidden-layer `tanh` MLPs of a PPO actor-critic pair
-from a shared `PPO.Config`.
+from a shared `PPO.Config`, as `nn.mlp` at the settings `PPO.Config.mlp`.
 
 Environment collection, trust-boundary checks, advantage computation and optimizer loops live in
 the example and runtime modules.
@@ -46,20 +46,20 @@ structure Config where
   actionCount : Nat
 deriving Repr
 
-/-- Validate dimensions used by both PPO networks. -/
-def validateNetwork (kind : String) (config : Config) : Except String Unit := do
-  if config.observationWidth = 0 then
-    throw s!"{kind}: observation width must be positive"
-  if config.hiddenWidth = 0 then
-    throw s!"{kind}: hidden width must be positive"
-
 namespace Config
 
 /-- Validate the complete actor-critic configuration. -/
 def validate (config : Config) : Except String Unit := do
-  validateNetwork "PPO" config
+  if config.observationWidth = 0 then
+    throw "PPO: observation width must be positive"
+  if config.hiddenWidth = 0 then
+    throw "PPO: hidden width must be positive"
   if config.actionCount = 0 then
     throw "PPO: action count must be positive"
+
+/-- The `nn.mlp` settings of both networks: one `tanh` hidden layer of `hiddenWidth` units. -/
+def mlp (config : Config) : MLP.Config :=
+  { hiddenWidths := [config.hiddenWidth], activation := .tanh }
 
 /-- Observation tensor shape with an arbitrary batch shape. -/
 abbrev inputShape (config : Config) (batchShape : Shape := []) : Shape :=
@@ -79,31 +79,13 @@ end Config
 def actor (config : Config) (batchShape : Shape := []) :
     nn.Builder (nn.Sequential
       (config.inputShape batchShape) (config.actorOutputShape batchShape)) :=
-  match config.validate with
-  | .error message =>
-      pure <| nn.Sequential.invalid
-        (config.inputShape batchShape) (config.actorOutputShape batchShape) "PPO.actor" message
-  | .ok () =>
-      nn.Sequential![
-        linear config.observationWidth config.hiddenWidth (batchShape := batchShape),
-        nn.op .tanh,
-        linear config.hiddenWidth config.actionCount (batchShape := batchShape)
-      ]
+  nn.mlp config.observationWidth config.actionCount config.mlp batchShape
 
 /-- Critic MLP mapping observations to a scalar value estimate. -/
 def critic (config : Config) (batchShape : Shape := []) :
     nn.Builder (nn.Sequential
       (config.inputShape batchShape) (config.criticOutputShape batchShape)) :=
-  match validateNetwork "PPO.critic" config with
-  | .error message =>
-      pure <| nn.Sequential.invalid
-        (config.inputShape batchShape) (config.criticOutputShape batchShape) "PPO.critic" message
-  | .ok () =>
-      nn.Sequential![
-        linear config.observationWidth config.hiddenWidth (batchShape := batchShape),
-        nn.op .tanh,
-        linear config.hiddenWidth 1 (batchShape := batchShape)
-      ]
+  nn.mlp config.observationWidth 1 config.mlp batchShape
 
 end PPO
 end nn

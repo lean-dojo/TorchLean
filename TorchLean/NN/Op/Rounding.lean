@@ -15,8 +15,9 @@ public import TorchLean.Tensor.Op.Pointwise.Real
 # Derivatives of `sign`, the integral roundings, `fmod`, `remainder` and the rounded divisions
 
 We prove that the stored backward of `Op.sign`, `Op.floor`, `Op.ceil`, `Op.round`, `Op.trunc`,
-`Op.frac`, `Op.fmod`, `Op.remainder` and `Op.div` at each rounding is the adjoint of the Fréchet
-derivative of the real forward, on the exact set where that forward is differentiable. At every
+`Op.frac`, `Op.fmod`, `Op.remainder` and `Op.div` at each rounding mode (`DivRounding`: true,
+truncating or flooring division) is the adjoint of the Fréchet derivative of the real forward, on
+the exact set where that forward is differentiable. At every
 input the stored backward is zero for `sign`, the four roundings and the rounded divisions, `δ` for
 `frac`, `(δ, -(δ * trunc (a / b)))` for `fmod`
 and `(δ, -(δ * ⌊a / b⌋))` for `remainder`, whose divisor pullback is `δ` at a zero divisor and a
@@ -35,7 +36,7 @@ certificates. The rule `TorchLean.HasPullbackAt.zipWith` lets `op_deriv` compose
 function of two tensors that vary with one input. The rounded quotients `⌊a / b⌋`
 (`TorchLean.Tensor.floorDivide_real`) and `trunc (a / b)`
 (`TorchLean.Tensor.copysign_floorDivide_abs_real`) are constant near a point with a nonzero divisor
-off their jumps, so one certificate of `Op.div` holds at every rounding, by
+off their jumps, so one certificate of `Op.div` holds at every rounding mode, by
 `TorchLean.Op.div_prod_backward_eq_adjoint` for true division. We restate the table arms of the
 roundings, of `fmod` and of `remainder` over `ℝ`, where `simp` can use them.
 -/
@@ -142,29 +143,29 @@ theorem hasFDerivAt_intCast_div_of_eventually_eq {r : ℝ → ℤ} {a b : ℝ} (
   · filter_upwards [ht.eventually h] with q hq
     rw [hq]
 
-/-- Where the divisor is nonzero and the quotient is zero or not an integer, `fmodReal` has
+/-- Where the divisor is nonzero and the quotient is zero or not an integer, `fmod` has
 derivative `1` in the dividend and `-trunc (a / b)` in the divisor. -/
-theorem hasFDerivAt_fmodReal {a b : ℝ} (hb : b ≠ 0) (h : a = 0 ∨ Int.fract (a / b) ≠ 0) :
-    HasFDerivAt (fun q : ℝ × ℝ => Context.fmodReal q.1 q.2)
+theorem hasFDerivAt_fmod {a b : ℝ} (hb : b ≠ 0) (h : a = 0 ∨ Int.fract (a / b) ≠ 0) :
+    HasFDerivAt (fun q : ℝ × ℝ => fmod q.1 q.2)
       ((1 : ℝ) • ContinuousLinearMap.fst ℝ ℝ ℝ +
         (-(truncRound (a / b) : ℝ)) • ContinuousLinearMap.snd ℝ ℝ ℝ) (a, b) := by
   have hq : a / b = 0 ∨ Int.fract (a / b) ≠ 0 := h.imp_left fun ha => by rw [ha, zero_div]
   have ht : Tendsto (fun q : ℝ × ℝ => q.1 / q.2) (𝓝 (a, b)) (𝓝 (a / b)) :=
     (continuousAt_fst.div₀ continuousAt_snd hb).tendsto
-  have hev : (fun q : ℝ × ℝ => Context.fmodReal q.1 q.2) =ᶠ[𝓝 (a, b)]
+  have hev : (fun q : ℝ × ℝ => fmod q.1 q.2) =ᶠ[𝓝 (a, b)]
       fun q => q.1 - q.2 * (truncRound (a / b) : ℝ) := by
     filter_upwards [ht.eventually (eventually_truncRound_eq hq)] with q hq'
-    simp only [Context.fmodReal, hq']
+    simp only [fmod, hq']
   refine ((hasFDerivAt_fst.sub (hasFDerivAt_snd.mul_const _)).congr_fderiv
     (ContinuousLinearMap.ext fun q => ?_)).congr_of_eventuallyEq hev
-  simp only [_root_.sub_apply, _root_.add_apply, _root_.smul_apply,
+  simp only [IsSubApply.sub_apply, IsAddApply.add_apply, IsSMulApply.smul_apply,
     ContinuousLinearMap.coe_fst', ContinuousLinearMap.coe_snd', smul_eq_mul]
   ring
 
 /-- Where the divisor is zero, the dividend is zero or the quotient is not an integer,
-`fmodReal` has derivative `1` in the dividend. -/
-theorem hasDerivAt_fmodReal_left {a b : ℝ} (h : b = 0 ∨ a = 0 ∨ Int.fract (a / b) ≠ 0) :
-    HasDerivAt (fun t => Context.fmodReal t b) 1 a := by
+`fmod` has derivative `1` in the dividend. -/
+theorem hasDerivAt_fmod_left {a b : ℝ} (h : b = 0 ∨ a = 0 ∨ Int.fract (a / b) ≠ 0) :
+    HasDerivAt (fun t => fmod t b) 1 a := by
   have hq : a / b = 0 ∨ Int.fract (a / b) ≠ 0 := by
     rcases h with hb | ha | hf
     · exact Or.inl (by rw [hb, div_zero])
@@ -172,29 +173,29 @@ theorem hasDerivAt_fmodReal_left {a b : ℝ} (h : b = 0 ∨ a = 0 ∨ Int.fract 
     · exact Or.inr hf
   have ht : Tendsto (fun t : ℝ => t / b) (𝓝 a) (𝓝 (a / b)) :=
     (continuous_id'.div_const b).tendsto a
-  have hev : (fun t => Context.fmodReal t b) =ᶠ[𝓝 a]
+  have hev : (fun t => fmod t b) =ᶠ[𝓝 a]
       fun t => t - b * (truncRound (a / b) : ℝ) := by
     filter_upwards [ht.eventually (eventually_truncRound_eq hq)] with t ht'
-    simp only [Context.fmodReal, ht']
+    simp only [fmod, ht']
   exact ((hasDerivAt_id' a).sub_const _).congr_of_eventuallyEq hev
 
 /-- Where the dividend is zero, or the divisor is nonzero and the quotient is not an integer,
-`fmodReal` has derivative `-trunc (a / b)` in the divisor. -/
-theorem hasDerivAt_fmodReal_right {a b : ℝ} (h : a = 0 ∨ (b ≠ 0 ∧ Int.fract (a / b) ≠ 0)) :
-    HasDerivAt (fun t => Context.fmodReal a t) (-(truncRound (a / b) : ℝ)) b := by
+`fmod` has derivative `-trunc (a / b)` in the divisor. -/
+theorem hasDerivAt_fmod_right {a b : ℝ} (h : a = 0 ∨ (b ≠ 0 ∧ Int.fract (a / b) ≠ 0)) :
+    HasDerivAt (fun t => fmod a t) (-(truncRound (a / b) : ℝ)) b := by
   rcases h with rfl | ⟨hb, hf⟩
-  · have h0 : ∀ t : ℝ, Context.fmodReal 0 t = 0 := fun t => by
-      rw [Context.fmodReal, zero_div, FloatLib.Floats.Formats.Flocq.ValidRnd.map_zero truncRound,
+  · have h0 : ∀ t : ℝ, fmod 0 t = 0 := fun t => by
+      rw [fmod, zero_div, FloatLib.Floats.Formats.Flocq.ValidRnd.map_zero truncRound,
         Int.cast_zero, mul_zero, sub_zero]
     rw [zero_div, FloatLib.Floats.Formats.Flocq.ValidRnd.map_zero truncRound, Int.cast_zero,
       neg_zero]
     exact (hasDerivAt_const b (0 : ℝ)).congr_of_eventuallyEq (Eventually.of_forall h0)
   · have ht : Tendsto (fun t : ℝ => a / t) (𝓝 b) (𝓝 (a / b)) :=
       (continuousAt_const.div₀ continuousAt_id hb).tendsto
-    have hev : (fun t => Context.fmodReal a t) =ᶠ[𝓝 b]
+    have hev : (fun t => fmod a t) =ᶠ[𝓝 b]
         fun t => a - t * (truncRound (a / b) : ℝ) := by
       filter_upwards [ht.eventually (eventually_truncRound_eq (Or.inr hf))] with t ht'
-      simp only [Context.fmodReal, ht']
+      simp only [fmod, ht']
     exact ((hasDerivAt_mul_const (truncRound (a / b) : ℝ)).const_sub a).congr_of_eventuallyEq hev
 
 end Scalar
@@ -205,7 +206,7 @@ namespace Context
 the truncated quotient `trunc (a / b)`, zero for a zero divisor. -/
 theorem fmodQuotient_real (a b : ℝ) : Context.fmodQuotient a b = (truncRound (a / b) : ℝ) := by
   have hq : (a - Rounding.fmod a b) / b = (truncRound (a / b) : ℝ) := by
-    rw [Context.fmod_real]
+    rw [Rounding.fmod_real]
     rcases eq_or_ne b 0 with rfl | hb
     · simp [truncRound]
     · rw [sub_sub_cancel, mul_comm, mul_div_assoc, div_self hb, mul_one]
@@ -223,7 +224,7 @@ theorem fmodQuotient_real (a b : ℝ) : Context.fmodQuotient a b = (truncRound (
   rw [hq]
   generalize truncRound (a / b) = t at hneg hnonneg ⊢
   have hr : Rounding.round (t : ℝ) = (t : ℝ) := by
-    rw [Context.round_real, FloatLib.Floats.Formats.Flocq.ValidRnd.id (rnd := nearestEven) t]
+    rw [Rounding.round_real, FloatLib.Floats.Formats.Flocq.ValidRnd.id (rnd := nearestEven) t]
   rw [hr]
   show (if 0 > a / b then -|(t : ℝ)| else |(t : ℝ)|) = (t : ℝ)
   split_ifs with h
@@ -239,48 +240,48 @@ variable {s : Shape}
 
 /-- Over the reals, `sign x` applies `Real.sign` at every entry. -/
 @[op_deriv_simps] theorem sign_real (x : Tensor ℝ s) : sign x = map Real.sign x :=
-  Rep.ext fun c => by simp only [sign_apply, Context.sign_real, Tensor.map_apply]
+  Tensor.ext fun c => by simp only [sign_apply, Context.sign_real, Tensor.map_apply]
 
 /-- Over the reals, `floor x` is `⌊x c⌋` at every entry. -/
 @[op_deriv_simps] theorem floor_real (x : Tensor ℝ s) :
     floor x = map (fun y => ((⌊y⌋ : ℤ) : ℝ)) x :=
-  Rep.ext fun c => by simp only [floor_apply, Context.floor_real, Tensor.map_apply]
+  Tensor.ext fun c => by simp only [floor_apply, Rounding.floor_real, Tensor.map_apply]
 
 /-- Over the reals, `ceil x` is `⌈x c⌉` at every entry. -/
 @[op_deriv_simps] theorem ceil_real (x : Tensor ℝ s) :
     ceil x = map (fun y => ((⌈y⌉ : ℤ) : ℝ)) x :=
-  Rep.ext fun c => by simp only [ceil_apply, Context.ceil_real, Tensor.map_apply]
+  Tensor.ext fun c => by simp only [ceil_apply, Rounding.ceil_real, Tensor.map_apply]
 
 /-- Over the reals, `round x` rounds every entry to the nearest integer, a tie to the even one. -/
 @[op_deriv_simps] theorem round_real (x : Tensor ℝ s) :
     round x = map (fun y => ((nearestEven y : ℤ) : ℝ)) x :=
-  Rep.ext fun c => by simp only [round_apply, Context.round_real, Tensor.map_apply]
+  Tensor.ext fun c => by simp only [round_apply, Rounding.round_real, Tensor.map_apply]
 
 /-- Over the reals, `trunc x` truncates every entry toward zero. -/
 @[op_deriv_simps] theorem trunc_real (x : Tensor ℝ s) :
     trunc x = map (fun y => ((truncRound y : ℤ) : ℝ)) x :=
-  Rep.ext fun c => by simp only [trunc_apply, Context.trunc_real, Tensor.map_apply]
+  Tensor.ext fun c => by simp only [trunc_apply, Rounding.trunc_real, Tensor.map_apply]
 
 /-- Over the reals, `frac x` is `x - trunc x`. -/
 @[op_deriv_simps] theorem frac_real (x : Tensor ℝ s) : frac x = x - trunc x :=
-  Rep.ext fun c => by
-    simp only [frac_apply, Context.frac_real, Rep.hSub_apply, trunc_apply, Context.trunc_real]
+  Tensor.ext fun c => by
+    simp only [frac_apply, Context.frac_real, sub_apply, trunc_apply, Rounding.trunc_real]
 
-/-- Over the reals, `fmod a b` applies `Context.fmodReal` at every coordinate. -/
+/-- Over the reals, `fmod a b` applies `TorchLean.fmod` at every coordinate. -/
 @[op_deriv_simps] theorem fmod_real (a b : Tensor ℝ s) :
-    fmod a b = zipWith Context.fmodReal a b :=
+    fmod a b = zipWith TorchLean.fmod a b :=
   rfl
 
 /-- Over the reals, `floorDivide a b` is the floor of `a / b` at every entry, and zero where `b` is
 zero, since Mathlib sets `a / 0 = 0`. -/
 @[op_deriv_simps] theorem floorDivide_real (a b : Tensor ℝ s) :
     floorDivide a b = floor (a / b) := by
-  have hZero : Context.copysign (0 : ℝ) = fun _ => 0 := by
+  have hZero : Algebraic.copysign (0 : ℝ) = fun _ => 0 := by
     funext y
     show (if 0 > y then -|(0 : ℝ)| else |(0 : ℝ)|) = 0
     simp
   have hHalf : ((1 / 2 : Rat) : ℝ) = 1 / 2 := by norm_num
-  refine Rep.ext fun c => ?_
+  refine Tensor.ext fun c => ?_
   simp only [floorDivide, zipWith_apply, floor_apply, Tensor.div_apply, hZero, hHalf]
   exact divFloorSchedule_real (a c) (b c)
 
@@ -370,9 +371,9 @@ and at a zero entry, where `sign` jumps on both sides, there is no one-sided der
 @[op_cert TorchLean.Op.sign convention]
 theorem sign_backward_eq (x δ : Tensor ℝ s) :
     (((Op.sign (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, ())).1 = 0 :=
-  Tensor.Rep.ext fun c => by
+  Tensor.ext fun c => by
     simp only [Op.rule?_sign, Option.get_some, Tensor.map_apply,
-      Tensor.Rep.zero_apply]
+      Tensor.zero_apply]
 
 /-! ## `floor` and `ceil` -/
 
@@ -396,9 +397,9 @@ derivative from the right, where `⌊t⌋` is `n` on `[n, n + 1)`, and from the 
 @[op_cert TorchLean.Op.floor convention]
 theorem floor_backward_eq (x δ : Tensor ℝ s) :
     (((Op.floor (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, ())).1 = 0 :=
-  Tensor.Rep.ext fun c => by
+  Tensor.ext fun c => by
     simp only [rule?_floor_real, Option.get_some, Tensor.map_apply,
-      Tensor.Rep.zero_apply]
+      Tensor.zero_apply]
 
 /-- Where no entry is an integer, the real forward of `Op.ceil` is differentiable and its stored
 backward, zero, is the adjoint of the derivative. This is the exact set: `⌈t⌉` jumps from `n` to
@@ -420,9 +421,9 @@ jumps. -/
 @[op_cert TorchLean.Op.ceil convention]
 theorem ceil_backward_eq (x δ : Tensor ℝ s) :
     (((Op.ceil (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, ())).1 = 0 :=
-  Tensor.Rep.ext fun c => by
+  Tensor.ext fun c => by
     simp only [rule?_ceil_real, Option.get_some, Tensor.map_apply,
-      Tensor.Rep.zero_apply]
+      Tensor.zero_apply]
 
 /-! ## `round` -/
 
@@ -446,9 +447,9 @@ on which rounding with ties to even keeps its value at the tie. -/
 @[op_cert TorchLean.Op.round convention]
 theorem round_backward_eq (x δ : Tensor ℝ s) :
     (((Op.round (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, ())).1 = 0 :=
-  Tensor.Rep.ext fun c => by
+  Tensor.ext fun c => by
     simp only [rule?_round_real, Option.get_some, Tensor.map_apply,
-      Tensor.Rep.zero_apply]
+      Tensor.zero_apply]
 
 /-! ## `trunc` and `frac` -/
 
@@ -473,9 +474,9 @@ the derivative on the side away from zero, from the right for `n > 0` and from t
 @[op_cert TorchLean.Op.trunc convention]
 theorem trunc_backward_eq (x δ : Tensor ℝ s) :
     (((Op.trunc (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, ())).1 = 0 :=
-  Tensor.Rep.ext fun c => by
+  Tensor.ext fun c => by
     simp only [rule?_trunc_real, Option.get_some, Tensor.map_apply,
-      Tensor.Rep.zero_apply]
+      Tensor.zero_apply]
 
 /-- Where every entry is zero or not an integer, the real forward of `Op.frac` is differentiable
 and its stored backward, `δ`, is the adjoint of the derivative. This is the exact set: for
@@ -522,9 +523,9 @@ theorem fmod_backward_eq_adjoint (a b δ : Tensor ℝ s)
         (((Op.fmod (s := s)).rule? (α := ℝ) |>.get rfl).forward (p.fst, p.snd, ())).1)
         (WithLp.toLp 2 (a, b))).adjoint δ := by
   apply And.imp_left HasFDerivAt.differentiableAt
-  refine pointwise₂_backward_eq_adjoint _ (fun _ q => Context.fmodReal q.1 q.2) (fun _ => 1)
+  refine pointwise₂_backward_eq_adjoint _ (fun _ q => TorchLean.fmod q.1 q.2) (fun _ => 1)
     (fun c => -(truncRound (a c / b c) : ℝ)) a b δ _ _ (fun p c => ?_)
-    (fun c => hasFDerivAt_fmodReal (h c).1 (h c).2) (fun c => ?_) (fun c => ?_)
+    (fun c => hasFDerivAt_fmod (h c).1 (h c).2) (fun c => ?_) (fun c => ?_)
   · exact Tensor.fmod_apply p.fst p.snd c
   · show δ c = 1 * δ c
     rw [one_mul]
@@ -538,15 +539,15 @@ dividend and its stored pullback `δ` is the adjoint of the derivative. This is 
 `s = [1]` and small `ε > 0`, `fmod (1 - ε) 1` is `1 - ε` and `fmod 1 1` is `0`, and the real
 `fmod t 0 = t` is an artefact of Lean's `t / 0 = 0`, where the float operator returns a NaN. -/
 @[op_cert TorchLean.Op.fmod derivative 0]
-theorem fmod_backward_eq_adjoint_dividend (a b δ : Tensor ℝ s)
+theorem fmod_dividend_backward_eq_adjoint (a b δ : Tensor ℝ s)
     (h : ∀ c, b c = 0 ∨ a c = 0 ∨ Int.fract (a c / b c) ≠ 0) :
     DifferentiableAt ℝ (fun z => (((Op.fmod (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (z, b, ())).1) a ∧
       (((Op.fmod (s := s)).rule? (α := ℝ) |>.get rfl).backward (a, b, ()) (δ, ())).1 =
         (fderiv ℝ (fun z => (((Op.fmod (s := s)).rule? (α := ℝ) |>.get rfl).forward
           (z, b, ())).1) a).adjoint δ := by
-  have hd : ∀ c, HasDerivAt (fun t => Context.fmodReal t (b c)) 1 (a c) := fun c =>
-    hasDerivAt_fmodReal_left (h c)
+  have hd : ∀ c, HasDerivAt (fun t => TorchLean.fmod t (b c)) 1 (a c) := fun c =>
+    hasDerivAt_fmod_left (h c)
   op_deriv [Tensor.fmodBackward]
 
 /-- With the dividend fixed, where every coordinate has a zero dividend entry, or a nonzero
@@ -556,15 +557,15 @@ derivative. This is the exact set: for `s = [1]` and small `ε > 0`, `fmod 1 (1 
 `fmod 1 1` is `0`, and the real `fmod 1 0 = 1`, an artefact of Lean's `1 / 0 = 0` where the float
 operator returns a NaN, differs from `fmod 1 t`, which lies below `|t|`. -/
 @[op_cert TorchLean.Op.fmod derivative 1]
-theorem fmod_backward_eq_adjoint_divisor (a b δ : Tensor ℝ s)
+theorem fmod_divisor_backward_eq_adjoint (a b δ : Tensor ℝ s)
     (h : ∀ c, a c = 0 ∨ (b c ≠ 0 ∧ Int.fract (a c / b c) ≠ 0)) :
     DifferentiableAt ℝ (fun z => (((Op.fmod (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (a, z, ())).1) b ∧
       (((Op.fmod (s := s)).rule? (α := ℝ) |>.get rfl).backward (a, b, ()) (δ, ())).2.1 =
         (fderiv ℝ (fun z => (((Op.fmod (s := s)).rule? (α := ℝ) |>.get rfl).forward
           (a, z, ())).1) b).adjoint δ := by
-  have hd : ∀ c, HasDerivAt (fun t => Context.fmodReal (a c) t)
-      (-(truncRound (a c / b c) : ℝ)) (b c) := fun c => hasDerivAt_fmodReal_right (h c)
+  have hd : ∀ c, HasDerivAt (fun t => TorchLean.fmod (a c) t)
+      (-(truncRound (a c / b c) : ℝ)) (b c) := fun c => hasDerivAt_fmod_right (h c)
   op_deriv [Tensor.fmodBackward, Context.fmodQuotient_real]
 
 /-- At every input, the stored pullbacks of `Op.fmod` are `δ` and `-(δ * trunc (a / b))`. Where
@@ -577,10 +578,10 @@ theorem fmod_backward_eq (a b δ : Tensor ℝ s) :
       (((Op.fmod (s := s)).rule? (α := ℝ) |>.get rfl).backward (a, b, ()) (δ, ())).2.1 =
         -(δ * Tensor.trunc (a / b)) := by
   refine ⟨by simp only [rule?_fmod_real, Option.get_some, Tensor.fmodBackward],
-    Tensor.Rep.ext fun c => ?_⟩
+    Tensor.ext fun c => ?_⟩
   simp only [rule?_fmod_real, Option.get_some, Tensor.fmodBackward, Tensor.zipWith3_apply,
-    Context.fmodQuotient_real, Tensor.Rep.neg_apply, Tensor.mul_apply, Tensor.trunc_apply,
-    Context.trunc_real, Tensor.div_apply]
+    Context.fmodQuotient_real, Tensor.neg_apply, Tensor.mul_apply, Tensor.trunc_apply,
+    Rounding.trunc_real, Tensor.div_apply]
 
 end Op
 
@@ -604,7 +605,7 @@ theorem hasFDerivAt_remainder {a b : ℝ} (hb : b ≠ 0) (h : Int.fract (a / b) 
     rw [Context.remainder_real, hq']
   refine ((hasFDerivAt_fst.sub (hasFDerivAt_snd.mul_const _)).congr_fderiv
     (ContinuousLinearMap.ext fun q => ?_)).congr_of_eventuallyEq hev
-  simp only [_root_.sub_apply, _root_.add_apply, _root_.smul_apply,
+  simp only [IsSubApply.sub_apply, IsAddApply.add_apply, IsSMulApply.smul_apply,
     ContinuousLinearMap.coe_fst', ContinuousLinearMap.coe_snd', smul_eq_mul]
   ring
 
@@ -647,13 +648,13 @@ namespace Context
 where it is `-1`. -/
 theorem remainderQuotient_real (a b : ℝ) :
     Context.remainderQuotient a b = if b = 0 ∧ a < 0 then -1 else (⌊a / b⌋ : ℝ) := by
-  simp only [Context.remainderQuotient, fmodQuotient_real, Context.fmod_real]
+  simp only [Context.remainderQuotient, fmodQuotient_real, Rounding.fmod_real]
   rcases eq_or_ne b 0 with rfl | hb
   · rcases lt_trichotomy a 0 with ha | rfl | ha
     · simp [truncRound, ha, ha.ne]
     · simp [truncRound]
     · simp [truncRound, not_lt.mpr ha.le]
-  have hFloor := Context.floor_eq_truncRound (a / b)
+  have hFloor := floor_eq_truncRound (a / b)
   obtain ⟨t, ht⟩ : ∃ t : ℤ, truncRound (a / b) = t := ⟨_, rfl⟩
   rw [ht] at hFloor
   have hRemainder : a - b * (t : ℝ) = b * (a / b - t) := by
@@ -732,7 +733,7 @@ pullback `δ` is the adjoint of the derivative. This is the exact set: for `s = 
 `remainder t 0 = t` is an artefact of Lean's `t / 0 = 0`, where the float operator returns a NaN.
 -/
 @[op_cert TorchLean.Op.remainder derivative 0]
-theorem remainder_backward_eq_adjoint_dividend (a b δ : Tensor ℝ s)
+theorem remainder_dividend_backward_eq_adjoint (a b δ : Tensor ℝ s)
     (h : ∀ c, b c = 0 ∨ Int.fract (a c / b c) ≠ 0) :
     DifferentiableAt ℝ (fun z => (((Op.remainder (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (z, b, ())).1) a ∧
@@ -751,7 +752,7 @@ and `remainder 1 1` is `0`, and the real `remainder 1 0 = 1`, an artefact of Lea
 where the float operator returns a NaN, differs from `remainder 1 t`, which lies between `0` and
 `t`. -/
 @[op_cert TorchLean.Op.remainder derivative 1]
-theorem remainder_backward_eq_adjoint_divisor (a b δ : Tensor ℝ s)
+theorem remainder_divisor_backward_eq_adjoint (a b δ : Tensor ℝ s)
     (h : ∀ c, a c = 0 ∨ (b c ≠ 0 ∧ Int.fract (a c / b c) ≠ 0)) :
     DifferentiableAt ℝ (fun z => (((Op.remainder (s := s)).rule? (α := ℝ) |>.get rfl).forward
         (a, z, ())).1) b ∧
@@ -783,7 +784,7 @@ theorem remainder_backward_eq (a b δ : Tensor ℝ s) :
     Tensor.zipWith3_apply, Context.remainderQuotient_real]
   split_ifs <;> ring
 
-/-! ## `div` at every rounding -/
+/-! ## `div` at every rounding mode -/
 
 /-- Where every divisor entry is nonzero, and the quotient `x c / y c` is not an integer under
 flooring division and is zero or not an integer under truncating division, the real forward of
@@ -850,9 +851,10 @@ theorem div_backward_eq (rounding : DivRounding) (x y δ : Tensor ℝ s) (c : s.
     constructor
     · show (δ / y) c = 0
       rw [Tensor.div_apply, hy, div_zero]
-    · show (Tensor.neg (δ * ((x / y) / y))) c = 0
-      simp only [Tensor.neg, Tensor.map_apply, Tensor.mul_apply,
-        Tensor.div_apply, hy, div_zero, mul_zero, neg_zero]
+    · show (Tensor.neg (Tensor.mulDivSquare δ x (Tensor.full s 1) y)) c = 0
+      simp only [Tensor.neg, Tensor.map_apply, Tensor.mulDivSquare_apply, Tensor.full_apply, hy,
+        Context.mulDivSquare_real, ne_eq, OfNat.ofNat_ne_zero, not_false_eq_true, zero_pow,
+        div_zero, neg_zero]
   all_goals
     constructor <;>
     · show (Tensor.map (fun _ => (0 : ℝ)) δ) c = 0

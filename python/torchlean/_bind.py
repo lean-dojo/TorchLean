@@ -9,7 +9,7 @@ overload that has the canonical parameter and no parameter of the alias's name. 
 `canonical` renames the keywords of one call by that rule. It binds the call to each overload's
 signature, with an integer-list vararg such as `x.permute(1, 0)` packed into one list as the parser
 packs it, and keeps the renaming of the overloads that bind. It raises `NotImplementedError`, naming
-the call and its arguments, when the call gives both spellings of one parameter or binds to no
+the call and its arguments, when the call passes both spellings of one parameter or binds to no
 overload. `bind_arguments(graph)` applies it to every call of an FX graph, once, before any lowering
 reads an argument, so the lowerings read canonical keywords only. Positional arguments stay where
 they are, and a lowering reads each one at its position in the signature.
@@ -91,9 +91,9 @@ def canonical(op, target, args, kwargs):
     name of the parameter it binds, in their order.
 
     An alias is renamed for an overload that has its canonical parameter and no parameter of its
-    own name. A call without a known signature keeps its keywords. `NotImplementedError` names the
-    call when it gives one parameter twice, binds to no overload, or binds to overloads that name
-    its keywords differently.
+    own name. A call without a known signature keeps its keywords. `NotImplementedError`, naming
+    the call, is raised when it passes one parameter twice, binds to no overload, or binds to
+    overloads that name its keywords differently.
     """
     kwargs = dict(kwargs)
     signatures, aliases = _signatures(op, target)

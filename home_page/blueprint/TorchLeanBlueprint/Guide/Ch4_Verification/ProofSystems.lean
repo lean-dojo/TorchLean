@@ -26,122 +26,105 @@ open IR
 -- `leanOutput` block is wrapped by hand and compared with whitespace collapsed.
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
-/-! Guide page: proof obligations beyond numerical bounds, such as lowering correctness. -/
+/-! Guide page: correctness relations between semantic objects, lowering correctness among them. -/
 
 #doc (Manual) "Proof Systems" =>
 %%%
 tag := "proof-systems-beyond-bounds"
-file := "Proof-Systems-Beyond-Bounds"
+file := "Proof-Systems"
 %%%
 
-Imagine that lowering accidentally drops the bias from a linear layer. The resulting forward graph
-may still be well shaped, execute without an exception, and even receive a convincing interval
-certificate. That certificate would then describe the wrong function. A lowering-correctness
-relation is what prevents that quiet change of subject.
+A verification result about a model rests on more than a bound algorithm. Between the source model
+and the computation that is bounded or executed there are several translations: a source layer
+becomes graph nodes, a parameter record becomes a payload, graph nodes become executable operations,
+and real arithmetic becomes rounded arithmetic. Each translation must preserve meaning, and each
+correctness argument has the same form. It names two objects, states the relation that should hold
+between them, and proves it. IBP and CROWN relate boxes or affine forms to graph values, autograd
+relates a reverse rule to the derivative of the forward map, runtime approximation relates rounded
+execution to real arithmetic, and lowering correctness relates a graph to the program it came from.
+These are different proof systems with a common shape, and their results compose without any one
+theorem covering the whole stack.
 
-For a two-input classifier, such an error would undermine the entire margin argument. A proof that
-output zero of the lowered graph stays above output one on an input square establishes label
-stability only when those graph outputs are the classifier's scores with its actual trained
-parameters. Equal tensor dimensions merely show that the scores can be compared; they do not show
-that the right function produced them.
-
-A sound verification argument therefore needs more than a bound algorithm. Every translation
-creates another place where meaning must be preserved: a source layer becomes graph nodes, a
-parameter record becomes a payload, and graph nodes become executable operations. A proof names
-the two interpretations at one such boundary and explains why they agree. That agreement can then
-be composed with other results without pretending that one theorem covers the whole stack.
-
-Differential testing has found silent wrong-answer bugs as well as crashes in deep learning
-compilers: NNSmith reported 72 new bugs across TVM, TensorRT, ONNXRuntime and PyTorch
-{Informal.citep nnsmith2023}[]. For verification, a wrong-answer bug can leave downstream checks
+The relations matter because a translation error can be silent. If lowering dropped the bias of a
+linear layer, the resulting graph would still be well shaped, would run without an exception, and
+could receive a valid interval certificate. The certificate would then describe a different
+function, and a margin proved for its outputs would say nothing about the trained classifier. Equal
+tensor dimensions show that two results can be compared, not that the right function produced them.
+Such bugs occur in practice. Differential testing of deep learning compilers has found silent wrong
+results as well as crashes: NNSmith reported 72 new bugs across TVM, TensorRT, ONNXRuntime and
+PyTorch {Informal.citep nnsmith2023}[]. A wrong-answer bug of this kind leaves downstream checks
 internally consistent while changing the function they describe.
 
-The same pattern reappears elsewhere. IBP and CROWN relate boxes or affine forms to graph values,
-autograd relates a reverse rule to the derivative of the forward map, and runtime approximation
-relates rounded execution to ideal arithmetic. These are different proof systems, but each begins
-by naming two objects and the relation that is supposed to connect them.
+# Correctness As A Relation
 
-For a five-node affine-ReLU graph, we can inspect the value table (including the pre-activation
-that ReLU partly erases). The lowering theorem then says that the graph a verifier bounds computes
-the typed graph that the recorder built, for every input, but no theorem says that the typed graph
-computes the source program.
-
-# Proof Obligations As Relations
-
-The common structure is relational. Let `S` be a semantic object, `A` an executable or imported
-artifact, and `R S A` the proposition that the artifact represents the semantics correctly. A
-lowering proof establishes `R` for the executable graph it produces. A certificate checker parses
-an untrusted artifact and returns evidence from which `R` follows. A backend contract records `R`
-as an assumption when the implementation remains outside the proved fragment.
+Let `S` be a semantic object, `A` an executable or imported artifact, and `R S A` the proposition
+that the artifact represents the semantics correctly. A lowering proof establishes `R` for the
+executable graph it produces. A certificate checker parses an untrusted artifact and returns
+evidence from which `R` follows. A backend contract records `R` as an assumption when the
+implementation is outside the proved fragment.
 
 For a checker
 
 $$`\operatorname{check}:A\to\operatorname{Except}(\mathrm{Error},W),`
 
-the soundness theorem must connect successful checking to the intended relation:
+the soundness theorem connects successful checking to the intended relation:
 
 $$`\operatorname{check}(a)=\operatorname{ok}(w)
 \quad\Longrightarrow\quad
 R(S,\operatorname{decode}(a),w).`
 
-This direction matters. Whether the producer is Python, CUDA, α,β-CROWN, or a remote solver, none
-of those programs must be trusted merely because the checker accepts their output. Trust moves to
-the Lean definition of `R`, the checker, and its soundness theorem. When no such theorem exists,
-the artifact is evidence or an explicit boundary, not a certificate by vocabulary alone.
+The direction is the point. Whether the producer is Python, CUDA, α,β-CROWN or a remote solver, none
+of those programs has to be trusted because the checker accepts their output. Trust moves to the
+Lean definition of `R`, the checker and its soundness theorem. Without such a theorem the artifact
+is evidence or an explicit boundary, not a certificate.
 
-`R` is where the intended meaning enters. For lowering, it may be equality of evaluated value
-tables. For intervals, it is containment of every semantic value in its box. For numerical
-approximation, it is an inequality bounding the distance between two results. These conclusions
-allow different substitutions. Equality lets us replace one value by another without loss. An error
-bound spends part of a margin. Containment may be sufficient to prove an inequality even when the
-exact value is unknown. Choosing the relation comes before choosing which proof or checker to run.
+`R` is where the intended meaning enters. For lowering it may be equality of evaluated value
+tables, for intervals containment of every semantic value in its box, and for numerical
+approximation an inequality bounding the distance between two results. These conclusions allow
+different substitutions. Equality lets us replace one value by another without loss. An error bound
+consumes part of a margin. Containment can prove an inequality even when the exact value is unknown.
+The relation has to be chosen before the proof or checker.
 
-The idea is old enough to have a name. Proof-carrying code {Informal.citep necula1997}[] made the
-same move for machine code: an untrusted producer ships a proof alongside the artifact, and the
-host runs a small trusted checker rather than trusting the compiler. For a tensor program, the
-semantic object includes shapes, axis conventions, and a scalar interpretation, and the relation
-must preserve those choices through each translation.
+Proof-carrying code {Informal.citep necula1997}[] introduced this arrangement for machine code: an
+untrusted producer ships a proof with the artifact, and the host runs a small trusted checker
+instead of trusting the compiler. For a tensor program the semantic object includes shapes, axis
+conventions and a scalar interpretation, and the relation must preserve those choices through each
+translation.
 
-# IR Lowering Correctness
+# Lowering Correctness
 
-Since the verifier bounds a graph of registered operators (`IR.Graph`), the translation it
-depends on is the lowering of a TorchLean program into that graph. `IR.lowerForward` takes two
-steps: it runs the program with a recording interpreter, which builds a typed graph of registered
-operators (`IR.OpGraph`), and it builds that typed graph's operator graph. Its second step has a
-theorem, {src "TorchLean/NN/IR/OpGraph.lean"}[`IR.OpGraph.eval_toOp`].
-
-In plain English:
+The verifier bounds a graph of registered operators (`IR.Graph`), so the translation it depends on
+is the lowering of a TorchLean program into that graph. `IR.lowerForward` takes two steps. It runs
+the program with a recording interpreter, which builds a typed graph of registered operators
+(`IR.OpGraph`), and it builds that typed graph's operator graph. The second step has a theorem,
+{src "TorchLean/NN/IR/OpGraph.lean"}[`IR.OpGraph.eval_toLoweredGraph`]:
 
 > Build the operator graph of a typed graph, with its constants, and run it on any input.
 > The run succeeds, and its results are the typed graph's values at the chosen outputs.
 
-This theorem has no premise, and `IR.lowerForward_eq_ok` applies it to the recorded graph. No
-theorem covers the first step: nothing proves that the recorded graph computes the source program,
-so a claim about a source model still needs its own argument for that step.
+The theorem has no premise, and `IR.lowerForward_eq_ok` applies it to the recorded graph. No theorem
+covers the first step: nothing proves that the recorded graph computes the source program, so a
+claim about a source model still needs its own argument for that step.
 
-We state the theorem for a scalar type `α`. The `Storage α` and `Context α` instances supply the
-tensor representation and scalar operations used on both sides, and `Op.Capabilities α` supplies
-the optional operations, such as `erf` and the integral roundings, that some registered operators
-read. This generality is useful: preservation of the program structure can be stated without
-choosing reals or floats. But the theorem doesn't compare different scalar types: instantiating it
-at `Float` compares two Lean interpretations using that same `Float` context, while a real-to-float
-approximation is a separate relation.
+The theorem is stated for a scalar type `α`. The `Storage α` and `Context α` instances supply the
+tensor representation and scalar operations on both sides, and `Op.Capabilities α` supplies the
+optional operations, such as `erf` and the integral roundings, that some registered operators read.
+Preservation of program structure is thus stated once, without choosing reals or floats. The theorem
+doesn't compare different scalar types, though. At `Float` it compares two Lean interpretations in
+the same `Float` context, and a real-to-float approximation is a separate relation.
 
-The *Affine-ReLU Example* makes the value table concrete, including a pre-activation that ReLU will
-partly erase.
+# Example: A Missing Bias
 
-# Affine-ReLU Example
-
-Return to the bias-dropping bug from the opening, and make it concrete. Take the graph
+Take the graph
 
 $$`y=\operatorname{ReLU}(Wx+b),\qquad
 W=\begin{pmatrix}1&2\\3&4\end{pmatrix},\qquad
 b=\begin{pmatrix}0\\-30\end{pmatrix}.`
 
-The bias is large and negative on purpose. It decides whether the second ReLU unit fires at all, so
-dropping it isn't a small numerical difference: it changes which unit is active.
+The bias is large and negative so that it decides whether the second ReLU unit is active. Dropping
+it changes which unit is active, not just a digit of the output.
 
-Five nodes, written out with the graph builder (`Graph.Builder`):
+The graph has five nodes, written with the graph builder (`Graph.Builder`):
 
 ```lean
 -- The affine node reads its weights and bias from the
@@ -161,9 +144,9 @@ A node's id is its position. Node `0` is the graph input, nodes `1` and `2` are 
 ports of the weight matrix and the bias, node `3` is the operator `linear` on the references to
 nodes `1`, `2` and `0`, and node `4` is `relu` on node `3`. A port is an element sort and a shape,
 so each operator's type fixes the shapes it reads and produces, and `build` returns the graph only
-after `Graph.check` accepts it. Weights live outside the graph: a constant node reads its value
-from a *payload* keyed by node id, which is what lets the same graph be reused at different scalar
-types and with different parameters without rebuilding the structure.
+after `Graph.check` accepts it. Weights live outside the graph: a constant node reads its value from
+a *payload* keyed by node id, so the same graph can be used at different scalar types and with
+different parameters without rebuilding its structure.
 
 ```lean
 -- Two payloads share the weight matrix and differ only in
@@ -183,8 +166,8 @@ def psX : Tensor Float [2] := [1, 1]
 
 `Graph.run` evaluates the nodes in order: node `0` reads the input list, nodes `1` and `2` read `W`
 and `b` from the payload, node `3` computes $`Wx+b`, and node `4` applies ReLU. `Graph.eval` runs
-the graph and reads its outputs, each a value with its port (`TorchLean.Op.Value`), and matching
-the port recovers a typed tensor:
+the graph and returns its outputs, each a value with its port (`TorchLean.ErasedValue`), and
+matching the port recovers a typed tensor:
 
 ```lean
 -- Evaluate the graph and read its one output as a
@@ -197,7 +180,7 @@ def psOut (b : Tensor Float [2]) :
   | _ => throw "expected one vector of length two"
 ```
 
-Run it with the bias and then with the bias dropped:
+With the bias and without it:
 
 ```lean (name := psRun)
 -- First the intended bias, then a payload without it.
@@ -213,22 +196,21 @@ Except.ok [3.000000, 0.000000]
 Except.ok [3.000000, 7.000000]
 ```
 
-Check the arithmetic by hand. $`Wx=(1+2,\;3+4)^\top=(3,7)^\top`. Adding the bias gives
-$`(3,-23)^\top`, and ReLU clamps the second coordinate to zero, so the answer is $`(3,0)^\top`.
-Dropping the bias leaves $`(3,7)^\top`, and ReLU changes nothing. The second unit went from dead to
-firing at $`7`.
+By hand, $`Wx=(1+2,\;3+4)^\top=(3,7)^\top`. Adding the bias gives $`(3,-23)^\top`, and ReLU clamps
+the second coordinate to zero, so the output is $`(3,0)^\top`. Without the bias the pre-activation
+is $`(3,7)^\top` and ReLU leaves it unchanged, so the second unit becomes active with value $`7`.
 
-A faulty lowering would produce the second payload from a source that has the first. Its result,
-$`(3,7)`, would still have the expected shape and finite entries, so shape and finiteness checks
-alone wouldn't reveal the change. But the lowering theorem rules it out for every input: what the
-graph computes is what the recorded typed graph computes. We changed the payload by hand here, so
-the example demonstrates the effect of a missing bias, not a bug in the lowering.
+A faulty lowering would produce the second payload from a source that has the first. Its result
+$`(3,7)` has the expected shape and finite entries, so shape and finiteness checks wouldn't detect
+the change. The lowering theorem rules it out for every input: the lowered graph computes what the
+recorded typed graph computes. Here we changed the payload by hand, so the example shows the effect
+of a missing bias, not a bug in the lowering.
 
 ## Value Tables
 
-The typed graph's theorem is proved by relating whole value tables, each typed value to the output
-its reference reads (`IR.OpGraph.run_builder`), and this graph shows why that is stronger than
-equating outputs. Ask for every node instead of the output node `4`:
+The theorem for typed graphs is proved by relating whole value tables, each typed value to the
+output its reference reads (`IR.OpGraph.run_builder`). This graph shows why that is stronger than
+equating outputs. We ask for every node instead of the output node `4`:
 
 ```lean
 -- Retain all node values so that a final ReLU cannot hide
@@ -256,12 +238,12 @@ Except.ok #[["[1.000000, 1.000000]"],
 ```
 
 Entry `3` is the pre-activation $`Wx+b=(3,-23)^\top`, and ReLU erases its negative second
-coordinate. A pre-activation of $`(3,-100)^\top` would produce the same final output at this input,
-so an output comparison here would miss the difference. Comparing the tables retains it. Entries
-`1` and `2` are the constants as the payload supplies them, so the table also records which bias
-the run used.
+coordinate. A pre-activation of $`(3,-100)^\top` would give the same final output at this input, so
+comparing outputs would miss the difference, while comparing tables retains it. Entries `1` and `2`
+are the constants as the payload supplies them, so the table also records which bias the run used.
 
-A recorded PyTorch comparison computes the same four numbers {Informal.citep pytorch2019}[]:
+A recorded PyTorch run {Informal.citep pytorch2019}[] computes the same two outputs in eager mode,
+and the output with the bias again under `torch.compile`:
 
 ```
 # Compare eager and compiled evaluation with the same
@@ -285,15 +267,17 @@ torch.compile       [3.0, 0.0]
 eager == compiled   True
 ```
 
-In that recorded comparison, `torch.compile` and eager execution agree on this input. For a
-recorded typed graph and its IR, the lowering theorem makes the corresponding claim for every
-input.
+In that run, `torch.compile` and eager execution agree on one input. For a recorded typed graph and
+its IR, the lowering theorem makes the corresponding claim for every input.
 
-Shapes are checked too. Here the structural check `Graph.check` accepts the graph: every operator
-has one reference per input port, each naming an earlier output at a port that input accepts
-(`TorchLean.Port.accepts`), every operator passes its attribute check (`TorchLean.Op.check`), and
-every graph output names an existing output. `build` returns a graph only after the check accepts
-it (`Graph.Builder.check_build`), so checking the built graph again gives the same answer:
+## Structural Checks
+
+The structural check `Graph.check` accepts this graph: every operator has one reference per input
+port, each naming an earlier output at a port that input accepts
+(`TorchLean.Port.isCompatibleWithSource`), every operator passes its attribute check
+(`TorchLean.Op.check`), and every graph output names an existing output. `build` returns a graph
+only after the check accepts it (`Graph.Builder.check_build`), so checking the built graph again
+gives the same answer:
 
 ```lean (name := psShapes)
 -- Check every reference against the ports of the node it
@@ -308,11 +292,16 @@ Except.ok ()
 `Graph.check_ok_iff` states that the check accepts exactly the well-formed graphs
 (`Graph.WellFormed`). The statement about evaluation needs no check: whenever `Graph.run` succeeds,
 entry `j` of its table is at the ports of node `j` (`Graph.run_ports`), so each computed value has
-the shape its node declares. It assumes the run succeeded but doesn't prove that it does.
+the shape its node declares. It assumes that the run succeeded and doesn't prove that it does.
 
-# Logarithm Domain
+The check refuses malformed graphs of registered operators, such as an operator with too few
+references, a node reading its own or a later output, or an output naming a missing node. It
+concerns the structure of a graph, not its evaluation.
 
-A graph with one raw logarithm shows what the operator `log` does outside the logarithm's domain:
+# The Logarithm Outside Its Domain
+
+A graph with one raw logarithm shows what the operator `log` computes outside the logarithm's
+domain:
 
 ```lean
 -- One raw logarithm after the input.
@@ -349,9 +338,9 @@ Except.ok [NaN, 0.693147]
 Except.ok [-inf, 0.693147]
 ```
 
-The operator `log` computes `Tensor.log` (`Op.rule?_log`), the scalar type's logarithm at
-every input, so over `Float` it returns the IEEE values (a NaN below zero and $`-\infty` at zero).
-PyTorch returns the same NaN:
+The operator `log` computes `Tensor.log` (`Op.rule?_log`), the scalar type's logarithm at every
+input, so over `Float` it returns the IEEE values: NaN below zero and $`-\infty` at zero. PyTorch
+returns the same NaN:
 
 ```
 # PyTorch returns a tensor containing NaN for the negative
@@ -363,58 +352,20 @@ print(torch.log(torch.tensor([-1., 2.])))
 tensor([nan, 0.6931])
 ```
 
-Over the reals the same graph evaluates Mathlib's totalized logarithm (with `Real.log 0 = 0` and
-`Real.log (-x) = Real.log x`), so neither the real nor the IEEE value is simply "the mathematical
-one", and the protected `Activation.safeLog` computes `log(softplus(x) + ε)`, a different,
-domain-protected function. Raw IR evaluation can still fail on other nodes (for example on a
-payload that doesn't match the node), and a caller can branch on an error where it can't on a
-tensor. The lowering theorem compares `Except` values exactly, and the lowered run of a recorded
-graph always succeeds.
+Over the reals the same graph evaluates Mathlib's totalized logarithm, with `Real.log 0 = 0` and
+`Real.log (-x) = Real.log x`. So neither the real nor the IEEE value is simply the mathematical one,
+and `Activation.safeLogSoftplus`, which computes `log(softplus(x) + ε)`, is a different,
+domain-protected function. Raw IR evaluation can still fail on other nodes (for example on a payload
+that doesn't match the node), and a caller can branch on an error where it can't on a tensor. The
+lowering theorem compares `Except` values exactly, and the lowered run of a recorded graph always
+succeeds.
 
-# Sequential Model And Runtime Example
+# Unsupported Operators
 
-The `sequential` example takes a different path: it evaluates the MLP of
-{ref "sequential"}[the sequential models chapter] under the pure interpreter and then trains it on
-the eager runtime. It does not lower to the IR or instantiate `IR.OpGraph.eval_toOp`.
-
-```terminal
-# Run the maintained example that evaluates and trains the
-# sequential MLP.
-./scripts/lake.sh exe torchlean sequential --device cpu
-```
-
-For the seeded example, the recorded run prints:
-
-```terminal +output
-== Sequential tutorial ==
-pure forward (nn.Sequential.eval, Float) = [-0.011884]
-model:
-Sequential: [2] -> [1], layers=3, params=13, state=13
-  [0] Linear(2, 3): [2] -> [3] params=9, state=9 [[3, 2], [3]]
-  [1] relu: [3] -> [3] params=0, state=0 []
-  [2] Linear(3, 1): [3] -> [1] params=4, state=4 [[1, 3], [1]]
-dataset size = 1
-mean_loss(before training) = 1.023910
-mean_loss(after training) = 0.260259
-steps=3 arithmetic=native scalar=Float32 loss=1.023910 -> 0.260259
-```
-
-The recorded run reports a completed execution and a loss decrease on that run. It is runtime
-evidence for the sequential model on the eager tape, not an application of the canonical-IR
-theorem. `TorchLean.Examples.Sequential.MLP.eval_model` covers the pure meaning of the same model.
-To connect this training run to a mathematical model, we need results about the same model,
-parameters, and runtime used here.
-
-In that log, the parameter counts help identify the model. Its first linear layer has nine
-parameters (six weights and three biases). ReLU adds none, and the last linear layer has four
-(three weights and one bias), so the model has thirteen parameters in total. The printed shapes
-describe the interfaces between those layers. They are useful checks that we're discussing the
-intended architecture before reading the two loss values, which then describe this run with its
-particular parameters and data.
-
-# Unsupported Operators And Shape Checks
-
-The axis-operator tutorial checks each graph of registered operators, then evaluates it:
+The semantic language can describe more programs than a particular lowering theorem or runtime path
+covers. An array of the expected shape doesn't establish correctness for an unsupported operation,
+so the lowering path must either justify the operation or reject it. The axis-operator tutorial
+checks each graph of registered operators and then evaluates it:
 
 ```terminal
 # Check and evaluate the axis-operation examples.
@@ -427,22 +378,51 @@ For concatenation on the middle axis, it prints the output shape and leading val
 [cat_middle_dim] output shape: [2, 8, 4]
 ```
 
-If the structural check or evaluation fails, the example reports the error.
+When the structural check or the evaluation fails, the example reports the error.
 
-This distinction matters: the semantic language can describe more programs than a particular
-lowering theorem or runtime path covers. Returning an array of the expected shape wouldn't
-establish correctness for an unsupported operation, so the lowering path must either justify that
-operation or reject it.
+# Runtime Evidence
 
-The structural check `Graph.check` refuses malformed graphs of registered operators: an operator
-with too few references, a node reading its own or a later output, and an output naming a missing
-node. It concerns the structure of a graph rather than its evaluation. The lowering result is
-`IR.lowerForward_eq_ok`.
+The `sequential` example takes a different path. It evaluates the MLP of
+{ref "sequential"}[the sequential models chapter] under the pure interpreter and then trains it on
+the eager runtime. It doesn't lower to the IR or instantiate `IR.OpGraph.eval_toLoweredGraph`.
 
-# Proof Composition For A Training Step
+```terminal
+# Run the maintained example that evaluates and trains the
+# sequential MLP.
+./scripts/lake.sh exe torchlean sequential --device cpu
+```
 
-Consider a claim about one training step on a Float32 backend. No single theorem should be expected
-to prove the entire statement. Instead, the proof is assembled from relations:
+For the seeded example, the recorded run prints:
+
+```terminal +output
+== Sequential tutorial ==
+pure forward (nn.Sequential.functionalCall, Float) = [-0.011884]
+model:
+Sequential: [2] -> [1], layers=3, params=13, state=13
+  [0] Linear(2, 3): [2] -> [3] params=9, state=9 [[3, 2], [3]]
+  [1] ReLU: [3] -> [3] params=0, state=0 []
+  [2] Linear(3, 1): [3] -> [1] params=4, state=4 [[1, 3], [1]]
+dataset size = 1
+mean_loss(before training) = 1.023910
+mean_loss(after training) = 0.260259
+steps=3 arithmetic=native scalar=Float32 loss=1.023910 -> 0.260259
+```
+
+The parameter counts identify the architecture. The first linear layer has nine parameters (six
+weights and three biases), ReLU has none, and the last linear layer has four (three weights and one
+bias), thirteen in total. The two loss values then describe this run with its particular parameters
+and data.
+
+The log records a completed execution and a loss decrease on one run. It is runtime evidence for
+the sequential model on the eager tape, not an application of the IR theorem.
+`TorchLean.MLP.forwardState_sequential` at ReLU covers the pure meaning of the same model.
+Connecting the training run to a mathematical model needs results about the same model, parameters
+and runtime.
+
+# Composing Relations
+
+A claim about one training step on a Float32 backend isn't proved by a single theorem. It is
+assembled from relations:
 
 $$`
 \begin{aligned}
@@ -456,7 +436,7 @@ $$`
 &= \theta-\eta g.
 \end{aligned}`
 
-Each line has its own hypotheses and failure modes:
+Each line has its own hypotheses:
 
 :::table +header
 *
@@ -476,22 +456,22 @@ Each line has its own hypotheses and failure modes:
   * optimizer state and update equation match the intended algorithm
 :::
 
-A theorem about the whole workflow composes these relations. A report about a workflow should say
-which rows are proved, which were checked for one artifact, and which cross a named backend
+A theorem about the whole workflow composes these relations, and a report about a workflow should
+say which rows are proved, which were checked for one artifact, and which cross a named backend
 boundary.
 
-The optimizer row deserves the same precision as the graph rows. Its equation
+The optimizer row needs the same precision as the graph rows. The equation
 $`\theta_{\mathrm{new}}=\theta-\eta g` describes a plain gradient step. Momentum and Adam carry
 additional state, so their update relation must include that state and its recurrence. Even for
-plain gradient descent, the symbol `g` must refer to the gradient of the stated loss at the stated
-parameters. An algebraically correct subtraction cannot compensate for a gradient computed using
-another reduction convention, parameter order, or forward function.
+plain gradient descent, `g` must be the gradient of the stated loss at the stated parameters. A
+correct subtraction can't compensate for a gradient computed with another reduction convention,
+parameter order or forward function.
 
-# Transitivity Of Semantic Relations
+## Transitivity
 
 Suppose source lowering relates a model `M` to an IR graph `G`, runtime lowering relates `G` to an
 executable graph `E`, and a numerical theorem bounds `E_float` against the real denotation of `E`.
-Then the end-to-end argument is ordinary transitivity, but each intermediate term must be the same
+The end-to-end argument is ordinary transitivity, provided each intermediate term is the same
 mathematical object:
 
 $$`\begin{aligned}
@@ -510,73 +490,68 @@ $$`\left\|\llbracket E\rrbracket_{\mathrm{float}}(x)
 -\llbracket M\rrbracket_{\mathbb R}(x)\right\|
 \le\varepsilon(x).`
 
-For the substitution to apply, the intermediate denotations must agree on parameters, masks, axes,
-and scalar interpretation. A theorem about a different payload or mask convention cannot supply the
-middle equality, even if its input and output tensor shapes match.
+For the substitution to apply, the intermediate denotations must agree on parameters, masks, axes
+and scalar interpretation. A theorem about a different payload or mask convention can't supply the
+middle equality, even when its input and output tensor shapes match.
 
-The `psGraph` bias example is the smallest instance of the failure. If source lowering drops `b`,
-then
-$`\llbracket M\rrbracket` and $`\llbracket G\rrbracket` are different functions, the first equation
-is false, and the chain still *looks* fine because every term in it has the right type. Only an
-equation between denotations catches it.
+The `psGraph` example is the smallest instance of the failure. If source lowering drops `b`, then
+$`\llbracket M\rrbracket` and $`\llbracket G\rrbracket` are different functions and the first
+equation is false, although every term in the chain has the right type. Only an equation between
+denotations detects it.
 
-An approximation claim also has a domain. If its error estimate holds only while intermediates
-remain finite or inputs stay in a box, those assumptions must survive the displayed substitutions.
-For
-a classifier, the resulting output-error bounds are charged against the verified score margin. For
-a regression model, they may be compared with a requested output tolerance. One lowering equality
-can support both uses, but the numerical budget and final property must be chosen for the
-application.
+An approximation claim also has a domain. If its error estimate holds only while intermediates stay
+finite or inputs stay in a box, those assumptions must survive the substitutions. For a classifier,
+the resulting output-error bounds are charged against the verified score margin. For a regression
+model, they may be compared with a requested output tolerance. One lowering equality can support
+both uses, but the numerical budget and the final property depend on the application.
 
-# Related Systems
+# Kinds Of Evidence
 
-Executable semantics, proof-producing tools, and differential testing address related parts of
-this verification problem.
+A single result may rest on several kinds of evidence. A runtime example shows that a path executes
+on one input, and a regression test guards selected inputs. A checker can validate every field of
+one finite artifact. A refinement theorem quantifies over all inputs satisfying its hypotheses, and
+a backend contract records the remaining assumption about code outside Lean.
 
-For programming languages, the K framework {Informal.citep kframework2010}[] takes the same
-starting point: write one executable semantics, then derive interpreters, verifiers and provers
-from it instead of maintaining several definitions that are supposed to agree. Matching logic
+These kinds don't substitute for one another. A CUDA parity test doesn't prove a vendor kernel. A
+CROWN theorem over real arithmetic doesn't by itself prove a binary32 margin. A correct local VJP
+doesn't prove a complete recurrent network until the composition theorem covers the unroll.
+
+Autograd correctness, runtime approximation, optimizer laws, learning theory, scientific
+certificates, reinforcement learning and generative models use different relations. In each case
+the question to ask of a theorem is which semantic object appears on each side.
+
+# Related Work
+
+Executable semantics, proof-producing tools and differential testing address related parts of
+this problem.
+
+For programming languages, the K framework {Informal.citep kframework2010}[] starts from the same
+idea: write one executable semantics and derive interpreters, verifiers and provers from it, instead
+of maintaining several definitions that are supposed to agree. Matching logic
 {Informal.citep matchinglogic2017}[] is the logic underneath that program, unifying the
 model-theoretic and proof-theoretic sides so that reachability claims about a program become
 derivations in a fixed proof system. In later work, K's provers emit proof objects checked by an
-external kernel {Informal.citep kproofgen2021}[], which is the proof-carrying-code discipline
-again: the prover is untrusted, the checker is small.
+external kernel {Informal.citep kproofgen2021}[], which is the proof-carrying-code arrangement
+again: the prover is untrusted and the checker is small.
 
-By analogy, TorchLean's IR denotation plays the role of the K semantics: the IR has one executable
-meaning, and the verifier's lowering into it is a compiler pass whose second step (from the
-recorded typed graph to its operator graph) `IR.OpGraph.eval_toOp` verifies. Deriving tools from
-a shared semantics can reduce duplicated definitions, but it doesn't remove the need to justify
-code generation and runtime execution.
+By analogy, TorchLean's IR denotation plays the role of the K semantics. The IR has one executable
+meaning, and the verifier's lowering into it is a compiler pass whose second step (from the recorded
+typed graph to its operator graph) `IR.OpGraph.eval_toLoweredGraph` verifies. Deriving tools from a
+shared semantics reduces duplicated definitions, but it doesn't remove the need to justify code
+generation and runtime execution.
 
-On the testing side, the relevant neighbors are differential and coverage-guided fuzzing
+On the testing side, the related work is differential and coverage-guided fuzzing
 {Informal.citep nnsmith2023}[] {Informal.citep tensorfuzz2019}[], and on the certificate side the
 LiRPA family of bound producers {Informal.citep crown2018}[] {Informal.citep autolirpa2020}[]
-{Informal.citep betacrown2021}[]. Neither family competes with the lowering theorem: they answer
-the other questions in the proof-composition table.
+{Informal.citep betacrown2021}[]. Neither replaces the lowering theorem. They address other rows of
+the composition table.
 
-# Kinds Of Verification Evidence
-
-A single result may have several kinds of evidence. A runtime example shows that a path executes on
-one input, and a regression test guards selected inputs. A checker can validate every field of one
-finite artifact. A refinement theorem instead quantifies over all inputs satisfying its hypotheses,
-while a backend contract records whatever assumption remains about code outside Lean.
-
-More evidence is welcome, but one kind does not silently become another. A CUDA parity test does
-not prove a vendor kernel. A real-arithmetic CROWN theorem does not by itself prove a binary32
-margin. A correct local VJP does not prove a complete recurrent network until the composition
-theorem covers the unroll.
-
-Autograd correctness, runtime approximation, optimizer laws, learning theory, scientific
-certificates, reinforcement learning, and generative models use different relations. In every case,
-though, the important question is the same: which semantic object appears on both sides of the
-theorem.
-
-Further reading on the runtime side of that question: the
+On the runtime side, the
 [PyTorch autograd mechanics](https://docs.pytorch.org/docs/stable/notes/autograd.html) notes and the
 [JAX automatic differentiation
 guide](https://docs.jax.dev/en/latest/automatic-differentiation.html) describe what the frameworks
 guarantee about reverse mode, while
 [α,β-CROWN](https://github.com/Verified-Intelligence/alpha-beta-CROWN),
 [auto LiRPA](https://github.com/Verified-Intelligence/auto%5FLiRPA) and
-[VNN-COMP](https://vnn-comp.github.io/) are where the bound-producing artifacts in the certificate
-row come from.
+[VNN-COMP](https://vnn-comp.github.io/) are the sources of the bound-producing artifacts that the
+certificate checkers consume.

@@ -26,7 +26,7 @@ $\mathtt{inputScale}=\mathtt{gridSize}-1$ to spread its knots across the data in
 
 ```lean
 let trainer := Trainer.create model
-  { objective := mse, optimizer := optim.adam { lr := 1e-3 } }
+  { objective := .mse, optimizer := optim.adam { lr := 1e-3 } }
 ```
 
 The edge basis is an ordinary config field. The example uses triangular piecewise-linear hats,
@@ -36,9 +36,10 @@ slot as a basis size plus a TorchLean model from `[inputWidth]` to `[inputWidth 
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.KAN
+namespace TorchLeanExamples.Models.Supervised.KAN
+open TorchLean
+open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "kan"
@@ -49,8 +50,8 @@ def defaultLogPath : System.FilePath := Training.artifactPath "kan"
 /-- Static minibatch size for the Auto MPG tabular loader. -/
 def batchSize : Nat := 5
 
-/-- Auto MPG has seven normalized numeric predictors after dropping the car name. -/
-def inputWidth : Nat := 7
+/-- The Auto MPG predictors, `RealData.autoMPGFeatures`. -/
+def inputWidth : Nat := RealData.autoMPGFeatures
 
 /-- Scalar regression target, the normalized miles per gallon. -/
 def outputWidth : Nat := 1
@@ -63,32 +64,26 @@ abbrev modelConfig : nn.KAN.Config :=
     edge := nn.PiecewiseLinear.edgeFamily { gridSize := 4, inputScale := 3 } }
 
 /-- Input shape for one batch, derived from the KAN config so the two cannot disagree. -/
-abbrev input := modelConfig.inputShape [batchSize]
+abbrev inputShape := modelConfig.inputShape [batchSize]
 /-- Output shape for one batch. -/
-abbrev output := modelConfig.outputShape [batchSize]
+abbrev outputShape := modelConfig.outputShape [batchSize]
 
 /-- The KAN model. The `Trainer` objective decides whether it does regression or classification. -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.kan modelConfig [batchSize]
 
-/-- The prepared Auto MPG CSV as shuffled batches of five rows, header skipped. -/
-def data (path : System.FilePath) (seed : Nat) : Trainer.Dataset input output :=
-  Data.fromCSV path batchSize inputWidth outputWidth
-    (csvOptions := { skipHeader := true })
-    (shuffle := true) (seed := seed)
-
 /-- Train the KAN with Adam on mean squared error. -/
-def train (runtime : Session.Config) (flags : Training.Options CSV.Options) :
-    IO (Trainer.Result input output) := do
+def train (runtime : Session.Config) (flags : Options.Training Options.CSV) :
+    IO (Trainer.TrainedModel inputShape outputShape) := do
   Data.requireFile exeName "CSV dataset" flags.data.path RealData.missingAutoMPGHint
   let trainer :=
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := mse }
+          objective := .mse }
   trainer.train
-    (data flags.data.path runtime.seed)
-    (flags.training.trainOptions
+    (RealData.autoMPG flags.data.path batchSize runtime.seed)
+    (flags.training.toTrainOptions
       (logTitle := "KAN Auto MPG regression")
       (logNotes := #[s!"data={flags.data.path}", s!"batch={batchSize}",
         s!"edge={modelConfig.edge.name}"]))
@@ -96,8 +91,8 @@ def train (runtime : Session.Config) (flags : Training.Options CSV.Options) :
 /-- CLI entry point for Auto MPG regression, defaulting to 20 steps at learning rate `1e-2`. -/
 def main (args : List String) : IO UInt32 :=
   CSV.train exeName args
-    Examples.RealData.autoMPGCsv defaultLogPath 20 1e-2
+    Data.RealPaths.autoMPGCSV defaultLogPath 20 1e-2
     (Training.banner exeName "Auto MPG KAN regression")
     train (fun result => result.printSummary)
 
-end TorchLean.Examples.KAN
+end TorchLeanExamples.Models.Supervised.KAN

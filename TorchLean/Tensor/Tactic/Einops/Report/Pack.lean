@@ -35,11 +35,11 @@ def concretePack (operation : String)
   let trailingShapeExpression ←
     mkAppM ``Pack.trailingShape #[checked]
   let metadataExpression ←
-    mkAppM ``Pack.metadata #[checked]
+    mkAppM ``Pack.starShapes #[checked]
   let segmentLengthsExpression ←
     mkAppM ``Pack.segmentLengths #[checked]
   let outputShapeExpression ←
-    mkAppM ``Pack.output #[checked]
+    mkAppM ``Pack.packedShape #[checked]
   let some inputShapes ←
       decodeExprList inputShapesExpression decodeNatList
     | return none
@@ -104,17 +104,17 @@ def concretePack (operation : String)
         {outputShape}."]
   let logicalStages :=
     if operation = "pack" then
-      [s!"Rep.reshape: flatten each star shape \
+      [s!"Tensor.reshape: flatten each star shape \
           {metadata} to segment lengths \
           {segmentLengths}, preserving fixed prefix \
           {leadingShape} and suffix \
           {trailingShape}.",
-       s!"Rep.concatenateAxes: concatenate those segments along the \
+       s!"Tensor.concatAxis: concatenate those segments along the \
           packed axis, producing {outputShape}."]
     else
-      [s!"Rep.splitAxis: split packed input {outputShape} at \
+      [s!"Tensor.splitAxis: split packed input {outputShape} at \
           segment lengths {segmentLengths}.",
-       s!"Rep.reshape: restore component star shapes \
+       s!"Tensor.reshape: restore component star shapes \
           {metadata}, producing component shapes \
           {inputShapes}."]
   let nativeExecution :=
@@ -126,11 +126,11 @@ def concretePack (operation : String)
         directly to its certified packed coordinate."
   let (correctnessTheorem, denotation) :=
     if operation = "pack" then
-      (Lowering.reportName Lowering.packTensor.correctness,
-        Lowering.reportName Lowering.packTensor.denotation)
+      (Report.relativeName LoweringEntry.pack.correctness,
+        Report.relativeName LoweringEntry.pack.denotation)
     else
-      (Lowering.reportName Lowering.unpackTensor.correctness,
-        Lowering.reportName Lowering.unpackTensor.denotation)
+      (Report.relativeName LoweringEntry.unpack.correctness,
+        Report.relativeName LoweringEntry.unpack.denotation)
   let shapeLine :=
     if operation = "pack" then
       s!"  Component shapes: {inputShapes}"

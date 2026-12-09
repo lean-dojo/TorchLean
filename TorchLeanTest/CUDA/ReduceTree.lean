@@ -9,6 +9,7 @@ module
 public import TorchLean.CUDA.LibTorch.Buffer
 public import TorchLean.CUDA.LibTorch.Controls
 public import TorchLean.Verify.LibTorch.TreeSum
+public import TorchLean.Verify.Reveal.Run
 
 /-!
 # The deterministic CUDA sum against its tree specification
@@ -19,15 +20,30 @@ left fold rounds away, lengths around one and two blocks, operand order across t
 tree, signed zeros, overflow, opposite infinities, subnormals and NaN. These are regression checks
 on fixtures, not a proof that the native sum agrees with `LibTorch.reduceSumTree` on every input.
 A NaN result is compared as a NaN only.
+
+The fixtures check values. `checkRevealedTree` checks the whole tree at a few counts: it reveals
+the tree of the native sum from its outputs on probe inputs (`TorchLean.Reveal.Kernel.reveal`) and
+compares it with the tree of `LibTorch.sumOrder`, which `TorchLeanExamples.Reveal.Sum` proves is
+the revealed tree of `LibTorch.reduceSumTree`. Its records hold on the probe inputs only.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Test
+namespace TorchLeanTest
+open TorchLean
 namespace CUDA
 namespace ReduceTree
 
 open LibTorch
+
+/-- The native binary32 sum of the entries of `a`, downloaded, with both buffers released. -/
+def nativeSum (a : FloatArray) : IO FloatArray := do
+  let input ← Buffer.ofFloatArrayIO a
+  try
+    let sum := Buffer.reduceSum input
+    try Buffer.toFloatArrayIO sum
+    finally discard <| Buffer.releaseIO sum
+  finally discard <| Buffer.releaseIO input
 
 /-- Checks that the native sum of `xs`, each entry rounded to binary32, has the bits of
 `reduceSumTree` on the same entries, or that both sums are NaN. -/
@@ -35,12 +51,7 @@ def checkFixture (label : String) (xs : Array Float) : IO Unit := do
   let inputBits := xs.map fun x => x.toFloat32.toBits
   let expected := FloatLib.Floats.ExecFloat.Binary.toBits32 <|
     LibTorch.reduceSumTree (inputBits.toList.map FloatLib.Floats.ExecFloat.Binary.ofBits32)
-  let input ← Buffer.ofFloatArrayIO <|
-    FloatArray.mk (inputBits.map fun b => (Float32.ofBits b).toFloat)
-  let sum := Buffer.reduceSum input
-  let host ← Buffer.toFloatArrayIO sum
-  discard <| Buffer.releaseIO sum
-  discard <| Buffer.releaseIO input
+  let host ← nativeSum <| FloatArray.mk (inputBits.map fun b => (Float32.ofBits b).toFloat)
   unless host.size == 1 do
     throw <| IO.userError s!"{label}: native sum returned {host.size} values"
   let native := host[0]!.toFloat32
@@ -48,6 +59,19 @@ def checkFixture (label : String) (xs : Array Float) : IO Unit := do
   unless native.toBits == expected || (native.isNaN && expectedValue.isNaN) do
     throw <| IO.userError
       s!"{label}: native sum bits {native.toBits} differ from the tree specification {expected}"
+
+/-- Checks that the tree the native binary32 sum reveals over each count is that of
+`LibTorch.sumOrder`: inside one block, at a block and one entry past it, and over several blocks.
+The sum is called once per probe (`Reveal.Kernel.ofCalls` at batch 1). -/
+def checkRevealedTree : IO Unit := do
+  let kernel := Reveal.Kernel.ofCalls
+    { implementation := "sum", library := "libtorch", version := "-", device := "cuda"
+      dtype := "binary32" }
+    (Reveal.float .binary32) 1
+    (fun n xs => FloatArray.mk (Array.ofFn (n := n) (xs.headD fun _ => 0))) nativeSum
+    fun host => [host[0]!]
+  for n in [1, 2, 3, 31, 32, 33, 255, 256, 257, 513] do
+    kernel.expect [n] (sumOrder n)
 
 /-- The fixtures, run with deterministic algorithms enabled and the previous setting restored. -/
 def run : IO Unit := do
@@ -73,10 +97,12 @@ def run : IO Unit := do
     checkFixture "subnormals" (Array.replicate 513 1.0e-45)
     checkFixture "opposite infinities" #[1.0 / 0.0, 1.0, -1.0 / 0.0]
     checkFixture "NaN input" #[1.0, 0.0 / 0.0, 2.0]
-    IO.println "  reduce tree: deterministic native sums match LibTorch.reduceSumTree"
+    checkRevealedTree
+    IO.println "  reduce tree: deterministic native sums match LibTorch.reduceSumTree, and their \
+      revealed trees that of LibTorch.sumOrder"
   finally
     setDeterministic previous
 
 end ReduceTree
 end CUDA
-end TorchLean.Test
+end TorchLeanTest

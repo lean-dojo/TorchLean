@@ -28,16 +28,22 @@ For `Op.matmul` and `Op.scaledMatmul` the transpose identities reduce to the mat
 `dot_matmul_right_adjoint` and `dot_matmul_left_adjoint` by induction on the batch prefix,
 and to `inner_broadcast` for the broadcast batch prefixes. For `Op.linear` we write the forward map
 over a leading shape as the matrix-vector product with the weights at every leading index plus the
-bias repeated at every leading index. The transpose in the input maps `inputDeriv` over the leading
-shape, the transpose in the weights flattens the leading shape to one axis and applies
-`dot_matmul_left_adjoint`, and the transpose of the repeated bias is `biasDerivLeading`. The
+bias repeated at every leading index. The transpose in the input maps `Linear.backwardInput` over
+the leading shape. The transpose in the weights is the outer product at the empty leading shape;
+at a leading shape of positive rank it flattens the leading shape to one axis and applies
+`dot_matmul_left_adjoint`. The transpose of the repeated bias is `Linear.batchBackwardBias`. The
 certificates follow from the composition rules: `op_deriv` proves those of `Op.matmul`,
-`Op.scaledMatmul` and `Op.contract`, and `fun_prop` each case of `Op.linear`.
+`Op.scaledMatmul` and `Op.contract`, and `fun_prop` that of `Op.linear` at every leading shape.
+The same transpose identities show that the forward-mode rule of `Op.linear` is adjoint to its
+three pullbacks at every leading shape (`Op.linear_jvp_adjoint`, `algebraic`).
 
 The same construction gives continuous bilinear maps and `fun_prop` rules for the common-batch
 product `matmulCommonBatch` and for the general contraction `Tensor.contract`, and the joint
 certificate of `Op.contract` in both operands. The `op_deriv_simps` lemmas state that
-`matmulBackward`, `Linear.inputDeriv` and `Linear.weightsDeriv` are linear in the cotangent.
+`batchMatmulBackward`, `Linear.backwardInput` and `Linear.batchBackwardWeight` are linear in
+the cotangent, each by the laws of `linearOfTranspose` at the transpose identity of its component.
+The two-dimensional copies, with the broadcast `Shape.CanBroadcastTo.refl .scalar`, are instances
+of the batched lemmas kept for `simp`, which does not unify `.scalar ++ [m, n]` with `[m, n]`.
 -/
 
 @[expose] public section
@@ -52,15 +58,10 @@ variable {F G H : Type*} [NormedAddCommGroup F] [InnerProductSpace ℝ F]
   [NormedAddCommGroup G] [InnerProductSpace ℝ G] [NormedAddCommGroup H] [InnerProductSpace ℝ H]
 
 /-- A map `L` with a transpose `T` (`⟪L u, δ⟫ = ⟪u, T δ⟫`) on a finite-dimensional space, as a
-continuous linear map. -/
+continuous linear map: `L` is the linear map `linearOfTranspose` of `T`, whose transpose it is. -/
 noncomputable def clmOfTranspose [FiniteDimensional ℝ F] (L : F → G) (T : G → F)
     (h : ∀ u δ, ⟪L u, δ⟫ = ⟪u, T δ⟫) : F →L[ℝ] G :=
-  let linear : F →ₗ[ℝ] G :=
-    { toFun := L
-      map_add' := fun u u' => ext_inner_right ℝ fun δ => by
-        rw [inner_add_left, h, h, h, inner_add_left]
-      map_smul' := fun c u => ext_inner_right ℝ fun δ => by
-        rw [RingHom.id_apply, real_inner_smul_left, h, h, real_inner_smul_left] }
+  let linear := linearOfTranspose T L fun δ u => by rw [real_inner_comm, ← h, real_inner_comm]
   ⟨linear, linear.continuous_of_finiteDimensional⟩
 
 /-- `clmOfTranspose L T h` applied to `u` is `L u`. -/
@@ -77,10 +78,10 @@ noncomputable def clm₂OfTranspose [FiniteDimensional ℝ F] [FiniteDimensional
   let linear : F →ₗ[ℝ] G →L[ℝ] H :=
     { toFun := fun u => clmOfTranspose (B u) (TR u) (hR u)
       map_add' := fun u u' => ContinuousLinearMap.ext fun v => ext_inner_right ℝ fun δ => by
-        rw [_root_.add_apply, clmOfTranspose_apply, clmOfTranspose_apply, clmOfTranspose_apply,
+        rw [IsAddApply.add_apply, clmOfTranspose_apply, clmOfTranspose_apply, clmOfTranspose_apply,
           inner_add_left, hL, hL, hL, inner_add_left]
       map_smul' := fun c u => ContinuousLinearMap.ext fun v => ext_inner_right ℝ fun δ => by
-        rw [RingHom.id_apply, _root_.smul_apply, clmOfTranspose_apply, clmOfTranspose_apply,
+        rw [RingHom.id_apply, IsSMulApply.smul_apply, clmOfTranspose_apply, clmOfTranspose_apply,
           real_inner_smul_left, hL, hL, real_inner_smul_left] }
   ⟨linear, linear.continuous_of_finiteDimensional⟩
 
@@ -111,7 +112,7 @@ theorem inner_matmulCommonBatch_left (A : Tensor ℝ (batch ++ [m, n]))
     simp only [matmulCommonBatch]
     rw [dot_eq_sum_unstack, dot_eq_sum_unstack]
     refine Finset.sum_congr rfl fun i _ => ?_
-    simp only [Tensor.unstack_dim]
+    simp only [Tensor.unstack_stackLeading]
     rw [unstack_permute_batch_transpose B _ i]
     exact ih (A.unstack i) (B.unstack i) (C.unstack i)
 
@@ -129,7 +130,7 @@ theorem inner_matmulCommonBatch_right (A : Tensor ℝ (batch ++ [m, n]))
     simp only [matmulCommonBatch]
     rw [dot_eq_sum_unstack, dot_eq_sum_unstack]
     refine Finset.sum_congr rfl fun i _ => ?_
-    simp only [Tensor.unstack_dim]
+    simp only [Tensor.unstack_stackLeading]
     rw [unstack_permute_batch_transpose A _ i]
     exact ih (A.unstack i) (B.unstack i) (C.unstack i)
 
@@ -152,22 +153,22 @@ noncomputable def matmulCommonBatchCLM :
 variable (broadcastA : Shape.CanBroadcastTo batchA batch)
   (broadcastB : Shape.CanBroadcastTo batchB batch)
 
-/-- The first component of `matmulBackward` is the transpose of `batchMatmul` in its left
+/-- The first component of `batchMatmulBackward` is the transpose of `batchMatmul` in its left
 operand: it reads the right operand only, so the left operand `a` it receives is arbitrary. -/
 theorem inner_batchMatmul_left (a u : Tensor ℝ (batchA ++ [m, n]))
     (v : Tensor ℝ (batchB ++ [n, p])) (δ : Tensor ℝ (batch ++ [m, p])) :
     ⟪batchMatmul broadcastA broadcastB u v, δ⟫ =
-      ⟪u, (matmulBackward broadcastA broadcastB a v δ).1⟫ := by
-  simp only [batchMatmul, matmulBackward]
+      ⟪u, (batchMatmulBackward broadcastA broadcastB a v δ).1⟫ := by
+  simp only [batchMatmul, batchMatmulBackward]
   rw [inner_matmulCommonBatch_left, inner_broadcast]
 
-/-- The second component of `matmulBackward` is the transpose of `batchMatmul` in its right
+/-- The second component of `batchMatmulBackward` is the transpose of `batchMatmul` in its right
 operand: it reads the left operand only, so the right operand `b` it receives is arbitrary. -/
 theorem inner_batchMatmul_right (u : Tensor ℝ (batchA ++ [m, n]))
     (b v : Tensor ℝ (batchB ++ [n, p])) (δ : Tensor ℝ (batch ++ [m, p])) :
     ⟪batchMatmul broadcastA broadcastB u v, δ⟫ =
-      ⟪v, (matmulBackward broadcastA broadcastB u b δ).2⟫ := by
-  simp only [batchMatmul, matmulBackward]
+      ⟪v, (batchMatmulBackward broadcastA broadcastB u b δ).2⟫ := by
+  simp only [batchMatmul, batchMatmulBackward]
   rw [inner_matmulCommonBatch_right, inner_broadcast]
 
 /-- The broadcast batched matrix product, as a continuous bilinear map. -/
@@ -175,8 +176,8 @@ noncomputable def batchMatmulCLM :
     Tensor ℝ (batchA ++ [m, n]) →L[ℝ] Tensor ℝ (batchB ++ [n, p]) →L[ℝ]
       Tensor ℝ (batch ++ [m, p]) :=
   clm₂OfTranspose (batchMatmul broadcastA broadcastB)
-    (fun v δ => (matmulBackward broadcastA broadcastB 0 v δ).1)
-    (fun u δ => (matmulBackward broadcastA broadcastB u 0 δ).2)
+    (fun v δ => (batchMatmulBackward broadcastA broadcastB 0 v δ).1)
+    (fun u δ => (batchMatmulBackward broadcastA broadcastB u 0 δ).2)
     (fun u v δ => inner_batchMatmul_left broadcastA broadcastB 0 u v δ)
     (fun u v δ => inner_batchMatmul_right broadcastA broadcastB u 0 v δ)
 
@@ -191,108 +192,109 @@ section Linearity
 variable (a : Tensor ℝ (batchA ++ [m, n])) (b : Tensor ℝ (batchB ++ [n, p]))
   (δ δ' : Tensor ℝ (batch ++ [m, p])) (k : ℝ)
 
-/-- The left component of `matmulBackward` maps a sum of cotangents to the sum of the
+/-- The left component of `batchMatmulBackward` maps a sum of cotangents to the sum of the
 components. -/
-@[op_deriv_simps] theorem matmulBackward_fst_add :
-    (matmulBackward broadcastA broadcastB a b (δ + δ')).1 =
-      (matmulBackward broadcastA broadcastB a b δ).1 +
-        (matmulBackward broadcastA broadcastB a b δ').1 :=
-  ext_inner_left ℝ fun u => by
-    simp only [inner_add_right, ← inner_batchMatmul_left broadcastA broadcastB a]
+@[op_deriv_simps] theorem batchMatmulBackward_fst_add :
+    (batchMatmulBackward broadcastA broadcastB a b (δ + δ')).1 =
+      (batchMatmulBackward broadcastA broadcastB a b δ).1 +
+        (batchMatmulBackward broadcastA broadcastB a b δ').1 :=
+  (linearOfTranspose _ _ (inner_batchMatmul_left broadcastA broadcastB a · b ·)).map_add δ δ'
 
-/-- The left component of `matmulBackward` commutes with multiplying the cotangent by `k`. -/
-@[op_deriv_simps] theorem matmulBackward_fst_smul :
-    (matmulBackward broadcastA broadcastB a b (k • δ)).1 =
-      k • (matmulBackward broadcastA broadcastB a b δ).1 :=
-  ext_inner_left ℝ fun u => by
-    simp only [real_inner_smul_right, ← inner_batchMatmul_left broadcastA broadcastB a]
+/-- The left component of `batchMatmulBackward` commutes with multiplying the cotangent by `k`. -/
+@[op_deriv_simps] theorem batchMatmulBackward_fst_smul :
+    (batchMatmulBackward broadcastA broadcastB a b (k • δ)).1 =
+      k • (batchMatmulBackward broadcastA broadcastB a b δ).1 :=
+  (linearOfTranspose _ _ (inner_batchMatmul_left broadcastA broadcastB a · b ·)).map_smul k δ
 
-/-- The left component of `matmulBackward` maps a negated cotangent to the negated component. -/
-@[op_deriv_simps] theorem matmulBackward_fst_neg :
-    (matmulBackward broadcastA broadcastB a b (-δ)).1 =
-      -(matmulBackward broadcastA broadcastB a b δ).1 :=
-  ext_inner_left ℝ fun u => by
-    simp only [inner_neg_right, ← inner_batchMatmul_left broadcastA broadcastB a]
+/-- The left component of `batchMatmulBackward` maps a negated cotangent to the negated component.
+-/
+@[op_deriv_simps] theorem batchMatmulBackward_fst_neg :
+    (batchMatmulBackward broadcastA broadcastB a b (-δ)).1 =
+      -(batchMatmulBackward broadcastA broadcastB a b δ).1 :=
+  (linearOfTranspose _ _ (inner_batchMatmul_left broadcastA broadcastB a · b ·)).map_neg δ
 
-/-- The left component of `matmulBackward` maps the zero cotangent to zero. -/
-@[op_deriv_simps] theorem matmulBackward_fst_zero :
-    (matmulBackward broadcastA broadcastB a b 0).1 = 0 :=
-  ext_inner_left ℝ fun u => by
-    simp only [inner_zero_right, ← inner_batchMatmul_left broadcastA broadcastB a]
+/-- The left component of `batchMatmulBackward` maps the zero cotangent to zero. -/
+@[op_deriv_simps] theorem batchMatmulBackward_fst_zero :
+    (batchMatmulBackward broadcastA broadcastB a b 0).1 = 0 :=
+  (linearOfTranspose _ _ (inner_batchMatmul_left broadcastA broadcastB a · b ·)).map_zero
 
-/-- The right component of `matmulBackward` maps a sum of cotangents to the sum of the
+/-- The right component of `batchMatmulBackward` maps a sum of cotangents to the sum of the
 components. -/
-@[op_deriv_simps] theorem matmulBackward_snd_add :
-    (matmulBackward broadcastA broadcastB a b (δ + δ')).2 =
-      (matmulBackward broadcastA broadcastB a b δ).2 +
-        (matmulBackward broadcastA broadcastB a b δ').2 :=
-  ext_inner_left ℝ fun v => by
-    simp only [inner_add_right, ← inner_batchMatmul_right broadcastA broadcastB a b]
+@[op_deriv_simps] theorem batchMatmulBackward_snd_add :
+    (batchMatmulBackward broadcastA broadcastB a b (δ + δ')).2 =
+      (batchMatmulBackward broadcastA broadcastB a b δ).2 +
+        (batchMatmulBackward broadcastA broadcastB a b δ').2 :=
+  (linearOfTranspose _ _ (inner_batchMatmul_right broadcastA broadcastB a b · ·)).map_add δ δ'
 
-/-- The right component of `matmulBackward` commutes with multiplying the cotangent by `k`. -/
-@[op_deriv_simps] theorem matmulBackward_snd_smul :
-    (matmulBackward broadcastA broadcastB a b (k • δ)).2 =
-      k • (matmulBackward broadcastA broadcastB a b δ).2 :=
-  ext_inner_left ℝ fun v => by
-    simp only [real_inner_smul_right, ← inner_batchMatmul_right broadcastA broadcastB a b]
+/-- The right component of `batchMatmulBackward` commutes with multiplying the cotangent by `k`. -/
+@[op_deriv_simps] theorem batchMatmulBackward_snd_smul :
+    (batchMatmulBackward broadcastA broadcastB a b (k • δ)).2 =
+      k • (batchMatmulBackward broadcastA broadcastB a b δ).2 :=
+  (linearOfTranspose _ _ (inner_batchMatmul_right broadcastA broadcastB a b · ·)).map_smul k δ
 
-/-- The right component of `matmulBackward` maps a negated cotangent to the negated
+/-- The right component of `batchMatmulBackward` maps a negated cotangent to the negated
 component. -/
-@[op_deriv_simps] theorem matmulBackward_snd_neg :
-    (matmulBackward broadcastA broadcastB a b (-δ)).2 =
-      -(matmulBackward broadcastA broadcastB a b δ).2 :=
-  ext_inner_left ℝ fun v => by
-    simp only [inner_neg_right, ← inner_batchMatmul_right broadcastA broadcastB a b]
+@[op_deriv_simps] theorem batchMatmulBackward_snd_neg :
+    (batchMatmulBackward broadcastA broadcastB a b (-δ)).2 =
+      -(batchMatmulBackward broadcastA broadcastB a b δ).2 :=
+  (linearOfTranspose _ _ (inner_batchMatmul_right broadcastA broadcastB a b · ·)).map_neg δ
 
-/-- The right component of `matmulBackward` maps the zero cotangent to zero. -/
-@[op_deriv_simps] theorem matmulBackward_snd_zero :
-    (matmulBackward broadcastA broadcastB a b 0).2 = 0 :=
-  ext_inner_left ℝ fun v => by
-    simp only [inner_zero_right, ← inner_batchMatmul_right broadcastA broadcastB a b]
+/-- The right component of `batchMatmulBackward` maps the zero cotangent to zero. -/
+@[op_deriv_simps] theorem batchMatmulBackward_snd_zero :
+    (batchMatmulBackward broadcastA broadcastB a b 0).2 = 0 :=
+  (linearOfTranspose _ _ (inner_batchMatmul_right broadcastA broadcastB a b · ·)).map_zero
 
-/-- The left component of the two-dimensional `matmulBackward` maps a sum of cotangents to the
+/-- The left component of the two-dimensional `batchMatmulBackward` maps a sum of cotangents to the
 sum of the components. -/
-@[op_deriv_simps] theorem matmulBackward_refl_fst_add (a : Tensor ℝ [m, n]) (b : Tensor ℝ [n, p])
+@[op_deriv_simps] theorem batchMatmulBackward_refl_fst_add (a : Tensor ℝ [m, n])
+    (b : Tensor ℝ [n, p])
     (δ δ' : Tensor ℝ [m, p]) :
-    (matmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
+    (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
         (δ + δ')).1 =
-      (matmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
+      (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar)
+          (Shape.CanBroadcastTo.refl .scalar) a b
           δ).1 +
-        (matmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar)
+        (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar)
           a b δ').1 :=
-  matmulBackward_fst_add (batchA := .scalar) (batchB := .scalar) (batch := .scalar) _ _ a b δ δ'
+  batchMatmulBackward_fst_add (batchA := .scalar) (batchB := .scalar)
+      (batch := .scalar) _ _ a b δ δ'
 
-/-- The left component of the two-dimensional `matmulBackward` commutes with multiplying the
+/-- The left component of the two-dimensional `batchMatmulBackward` commutes with multiplying the
 cotangent by `k`. -/
-@[op_deriv_simps] theorem matmulBackward_refl_fst_smul (a : Tensor ℝ [m, n])
+@[op_deriv_simps] theorem batchMatmulBackward_refl_fst_smul (a : Tensor ℝ [m, n])
     (b : Tensor ℝ [n, p]) (δ : Tensor ℝ [m, p]) (k : ℝ) :
-    (matmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
+    (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
         (k • δ)).1 =
-      k • (matmulBackward (Shape.CanBroadcastTo.refl .scalar)
+      k • (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar)
         (Shape.CanBroadcastTo.refl .scalar) a b δ).1 :=
-  matmulBackward_fst_smul (batchA := .scalar) (batchB := .scalar) (batch := .scalar) _ _ a b δ k
+  batchMatmulBackward_fst_smul (batchA := .scalar) (batchB := .scalar)
+      (batch := .scalar) _ _ a b δ k
 
-/-- The right component of the two-dimensional `matmulBackward` maps a sum of cotangents to the
+/-- The right component of the two-dimensional `batchMatmulBackward` maps a sum of cotangents to the
 sum of the components. -/
-@[op_deriv_simps] theorem matmulBackward_refl_snd_add (a : Tensor ℝ [m, n]) (b : Tensor ℝ [n, p])
+@[op_deriv_simps] theorem batchMatmulBackward_refl_snd_add (a : Tensor ℝ [m, n])
+    (b : Tensor ℝ [n, p])
     (δ δ' : Tensor ℝ [m, p]) :
-    (matmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
+    (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
         (δ + δ')).2 =
-      (matmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
+      (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar)
+          (Shape.CanBroadcastTo.refl .scalar) a b
           δ).2 +
-        (matmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar)
+        (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar)
           a b δ').2 :=
-  matmulBackward_snd_add (batchA := .scalar) (batchB := .scalar) (batch := .scalar) _ _ a b δ δ'
+  batchMatmulBackward_snd_add (batchA := .scalar) (batchB := .scalar)
+      (batch := .scalar) _ _ a b δ δ'
 
-/-- The right component of the two-dimensional `matmulBackward` commutes with multiplying the
+/-- The right component of the two-dimensional `batchMatmulBackward` commutes with multiplying the
 cotangent by `k`. -/
-@[op_deriv_simps] theorem matmulBackward_refl_snd_smul (a : Tensor ℝ [m, n])
+@[op_deriv_simps] theorem batchMatmulBackward_refl_snd_smul (a : Tensor ℝ [m, n])
     (b : Tensor ℝ [n, p]) (δ : Tensor ℝ [m, p]) (k : ℝ) :
-    (matmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
+    (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar) (Shape.CanBroadcastTo.refl .scalar) a b
         (k • δ)).2 =
-      k • (matmulBackward (Shape.CanBroadcastTo.refl .scalar)
+      k • (batchMatmulBackward (Shape.CanBroadcastTo.refl .scalar)
         (Shape.CanBroadcastTo.refl .scalar) a b δ).2 :=
-  matmulBackward_snd_smul (batchA := .scalar) (batchB := .scalar) (batch := .scalar) _ _ a b δ k
+  batchMatmulBackward_snd_smul (batchA := .scalar) (batchB := .scalar)
+      (batch := .scalar) _ _ a b δ k
 
 end Linearity
 
@@ -330,7 +332,7 @@ variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E] {x : E}
   {bf : Tensor ℝ (batchA ++ [m, n]) → E} {bg : Tensor ℝ (batchB ++ [n, p]) → E}
 
 /-- The broadcast batched matrix product of two maps, by the product rule, pulled back by the two
-components of `matmulBackward` at the operands `f x` and `g x`. -/
+components of `batchMatmulBackward` at the operands `f x` and `g x`. -/
 @[fun_prop]
 theorem batchMatmul (broadcastA : Shape.CanBroadcastTo batchA batch)
     (broadcastB : Shape.CanBroadcastTo batchB batch) (hf : HasPullbackAt f Df bf x)
@@ -338,12 +340,12 @@ theorem batchMatmul (broadcastA : Shape.CanBroadcastTo batchA batch)
     HasPullbackAt (fun y => Tensor.batchMatmul broadcastA broadcastB (f y) (g y))
       (((batchMatmulCLM broadcastA broadcastB).flip (g x)).comp Df +
         (batchMatmulCLM broadcastA broadcastB (f x)).comp Dg)
-      (fun δ => bf (matmulBackward broadcastA broadcastB (f x) (g x) δ).1 +
-        bg (matmulBackward broadcastA broadcastB (f x) (g x) δ).2) x := by
+      (fun δ => bf (batchMatmulBackward broadcastA broadcastB (f x) (g x) δ).1 +
+        bg (batchMatmulBackward broadcastA broadcastB (f x) (g x) δ).2) x := by
   simpa only [batchMatmulCLM_apply] using
     bilin (batchMatmulCLM broadcastA broadcastB)
-      (fun v δ => (matmulBackward broadcastA broadcastB (f x) v δ).1)
-      (fun u δ => (matmulBackward broadcastA broadcastB u (g x) δ).2)
+      (fun v δ => (batchMatmulBackward broadcastA broadcastB (f x) v δ).1)
+      (fun u δ => (batchMatmulBackward broadcastA broadcastB u (g x) δ).2)
       (fun u v δ => inner_batchMatmul_left broadcastA broadcastB (f x) u v δ)
       (fun u v δ => inner_batchMatmul_right broadcastA broadcastB u (g x) v δ) hf hg
 
@@ -400,14 +402,14 @@ theorem scaledProducts_one_eq_scale {batch : Shape} {m n p : Nat}
     (X : Tensor ℝ (batch ++ [m, n])) (Y : Tensor ℝ (batch ++ [n, p])) (c : ℝ) :
     scaledProducts (fun _ : Fin 1 => X) (fun _ => Y) c =
       Tensor.scale (matmulCommonBatch X Y) c := by
-  rw [scaledProductsFast_eq]
+  rw [scaledProducts_eq_scaledProductsFast]
   induction batch with
   | scalar =>
     simp only [scaledProductsFast, scaledProductsSlice_one
       Numeric.QuotientArithmetic.supported_real, Bool.false_eq_true, ↓reduceIte,
       matmulCommonBatch_scalar]
   | dim k batch ih =>
-    simp only [scaledProductsFast, ih, matmulCommonBatch, Tensor.scale, map_dim]
+    simp only [scaledProductsFast, ih, matmulCommonBatch, Tensor.scale, map_stackLeading]
 
 variable {batchA batchB batch : Shape} {m n p : Nat}
   (broadcastA : Shape.CanBroadcastTo batchA batch)
@@ -493,7 +495,7 @@ theorem inner_mapLeading {s t : Shape} (L : Shape) {f : Tensor ℝ s → Tensor 
   | dim k L ih =>
     refine (inner_eq_sum_unstack _ _).trans ((Finset.sum_congr rfl fun i _ => ?_).trans
       (inner_eq_sum_unstack _ _).symm)
-    simp only [mapLeading, unstack_dim]
+    simp only [mapLeading_dim, unstack_stackLeading]
     exact ih (x.unstack i) (δ.unstack i)
 
 end Tensor
@@ -504,163 +506,181 @@ open Tensor
 
 variable {inDim outDim : Nat}
 
-/-- `inputDeriv W` is the transpose of the matrix-vector product with `W` in the vector. -/
-theorem inner_matVec_inputDeriv (W : Tensor ℝ [outDim, inDim]) (v : Tensor ℝ [inDim])
+/-- `backwardInput W` is the transpose of the matrix-vector product with `W` in the vector. -/
+theorem inner_matvec_backwardInput (W : Tensor ℝ [outDim, inDim]) (v : Tensor ℝ [inDim])
     (δ : Tensor ℝ [outDim]) :
-    ⟪contract W v _ _ [outDim] .matVec, δ⟫ = ⟪v, inputDeriv W δ⟫ := by
-  rw [← dot_eq_inner, ← dot_eq_inner, dot_comm, dot_contract_matVec, dot_comm,
-    inputDeriv]
+    ⟪contract W v _ _ [outDim] .matvec, δ⟫ = ⟪v, backwardInput W δ⟫ := by
+  rw [← dot_eq_inner, ← dot_eq_inner, dot_comm, dot_contract_matvec, dot_comm,
+    backwardInput]
 
-/-- `weightsDeriv v` is the transpose of the matrix-vector product with `v` in the matrix. -/
-theorem inner_matVec_weightsDeriv (W : Tensor ℝ [outDim, inDim]) (v : Tensor ℝ [inDim])
+/-- `batchBackwardWeight [] v`, the outer product with `v`, is the transpose of the matrix-vector
+product with `v` in the matrix. -/
+theorem inner_matvec_batchBackwardWeight (W : Tensor ℝ [outDim, inDim]) (v : Tensor ℝ [inDim])
     (δ : Tensor ℝ [outDim]) :
-    ⟪contract W v _ _ [outDim] .matVec, δ⟫ = ⟪W, weightsDeriv v δ⟫ := by
-  rw [← dot_eq_inner, ← dot_eq_inner, dot_vec_eq_sum, dot_mat_eq_sum]
-  simp only [getScalar_contract_matVec_eq_sum, weightsDeriv_apply, Finset.sum_mul]
+    ⟪contract W v _ _ [outDim] .matvec, δ⟫ = ⟪W, batchBackwardWeight [] v δ⟫ := by
+  rw [← dot_eq_inner, ← dot_eq_inner, dot_vector_eq_sum, dot_mat_eq_sum]
+  simp only [getScalar_contract_matvec_eq_sum, batchBackwardWeight_scalar_apply, Finset.sum_mul]
   exact Finset.sum_congr rfl fun i _ => Finset.sum_congr rfl fun j _ => by ring
 
 /-- The matrix-vector product, as a continuous bilinear map in the matrix and the vector. -/
-noncomputable def matVecCLM :
+noncomputable def matvecCLM :
     Tensor ℝ [outDim, inDim] →L[ℝ] Tensor ℝ [inDim] →L[ℝ] Tensor ℝ [outDim] :=
-  clm₂OfTranspose (fun W v => contract W v _ _ [outDim] .matVec) (fun v δ => weightsDeriv v δ)
-    (fun W δ => inputDeriv W δ) inner_matVec_weightsDeriv inner_matVec_inputDeriv
+  clm₂OfTranspose (fun W v => contract W v _ _ [outDim] .matvec)
+    (fun v δ => batchBackwardWeight [] v δ) (fun W δ => backwardInput W δ)
+    inner_matvec_batchBackwardWeight inner_matvec_backwardInput
 
-/-- `matVecCLM` applied to `W` and `v` is the matrix-vector product of `W` and `v`. -/
-@[simp] theorem matVecCLM_apply (W : Tensor ℝ [outDim, inDim]) (v : Tensor ℝ [inDim]) :
-    matVecCLM W v = contract W v _ _ [outDim] .matVec :=
+/-- `matvecCLM` applied to `W` and `v` is the matrix-vector product of `W` and `v`. -/
+@[simp] theorem matvecCLM_apply (W : Tensor ℝ [outDim, inDim]) (v : Tensor ℝ [inDim]) :
+    matvecCLM W v = contract W v _ _ [outDim] .matvec :=
   rfl
 
-/-- Applying `inputDeriv W` to every row of `D` is the matrix product of `D` and `W`. -/
-theorem mapLeading_inputDeriv {n : Nat} (W : Tensor ℝ [outDim, inDim])
-    (D : Tensor ℝ [n, outDim]) : mapLeading [n] (inputDeriv W) D = matmul D W := by
+/-- Applying `backwardInput W` to every row of `D` is the matrix product of `D` and `W`. -/
+theorem mapLeading_backwardInput {n : Nat} (W : Tensor ℝ [outDim, inDim])
+    (D : Tensor ℝ [n, outDim]) : mapLeading [n] (backwardInput W) D = matmul D W := by
   refine ext_get2 fun k j => ?_
-  rw [get2_matmul_eq_sum, get2_eq_getScalar_unstack, unstack_mapLeading, inputDeriv,
-    getScalar_contract_vecMat_eq_sum]
+  rw [get2_matmul_eq_sum, get2_eq_getScalar_unstack, unstack_mapLeading, backwardInput,
+    getScalar_contract_vecmat_eq_sum]
   simp only [get2_eq_getScalar_unstack]
 
-/-- Over a leading shape `L`, `inputDerivLeading L W` is the transpose of the matrix-vector
+/-- Over a leading shape `L`, `batchBackwardInput L W` is the transpose of the matrix-vector
 product with `W` at every leading index, in the input. -/
-theorem inner_mapLeading_inputDerivLeading (L : Shape) (W : Tensor ℝ [outDim, inDim])
+theorem inner_mapLeading_batchBackwardInput (L : Shape) (W : Tensor ℝ [outDim, inDim])
     (x : Tensor ℝ (L ++ [inDim])) (δ : Tensor ℝ (L ++ [outDim])) :
-    ⟪mapLeading L (fun v => contract W v _ _ [outDim] .matVec) x, δ⟫ =
-      ⟪x, inputDerivLeading L W δ⟫ :=
-  inner_mapLeading L (inner_matVec_inputDeriv W) x δ
+    ⟪mapLeading L (fun v => contract W v _ _ [outDim] .matvec) x, δ⟫ =
+      ⟪x, batchBackwardInput L W δ⟫ :=
+  inner_mapLeading L (inner_matvec_backwardInput W) x δ
 
-/-- Over a leading shape `L`, `weightsDerivLeading L x` is the transpose of the matrix-vector
+/-- Over a leading shape `L`, `batchBackwardWeight L x` is the transpose of the matrix-vector
 product with the input `x` at every leading index, in the matrix. -/
-theorem inner_mapLeading_weightsDerivLeading (L : Shape) (W : Tensor ℝ [outDim, inDim])
+theorem inner_mapLeading_batchBackwardWeight (L : Shape) (W : Tensor ℝ [outDim, inDim])
     (x : Tensor ℝ (L ++ [inDim])) (δ : Tensor ℝ (L ++ [outDim])) :
-    ⟪mapLeading L (fun v => contract W v _ _ [outDim] .matVec) x, δ⟫ =
-      ⟪W, weightsDerivLeading L x δ⟫ := by
-  have hx : (L ++ [inDim]).size = Shape.size [L.size, inDim] := by simp [Shape.size_append]
-  have hδ : (L ++ [outDim]).size = Shape.size [L.size, outDim] := by simp [Shape.size_append]
-  rw [inner_mapLeading_inputDerivLeading, inputDerivLeading,
-    mapLeading_eq_reshape L _ δ hδ hx.symm, mapLeading_inputDeriv, real_inner_comm,
-    inner_reshape, ← dot_eq_inner, ← dot_eq_inner, dot_matmul_left_adjoint]
-  rfl
+    ⟪mapLeading L (fun v => contract W v _ _ [outDim] .matvec) x, δ⟫ =
+      ⟪W, batchBackwardWeight L x δ⟫ := by
+  cases L with
+  | scalar => exact inner_matvec_batchBackwardWeight W x δ
+  | dim n rest =>
+    have hx : (Shape.dim n rest ++ [inDim]).size = Shape.size [(Shape.dim n rest).size, inDim] := by
+      simp [Shape.size_append, Nat.mul_assoc]
+    have hδ : (Shape.dim n rest ++ [outDim]).size =
+        Shape.size [(Shape.dim n rest).size, outDim] := by
+      simp [Shape.size_append, Nat.mul_assoc]
+    rw [inner_mapLeading_batchBackwardInput, batchBackwardInput,
+      mapLeading_eq_reshape (.dim n rest) _ δ hδ hx.symm, mapLeading_backwardInput,
+      real_inner_comm, inner_reshape, ← dot_eq_inner, ← dot_eq_inner, dot_matmul_left_adjoint]
+    rfl
 
-/-- Over a leading shape `L`, `biasDerivLeading L` is the transpose of mapping the constant
+/-- Over a leading shape `L`, `batchBackwardBias L` is the transpose of mapping the constant
 function with value `b` over `L`, as a function of `b`. -/
-theorem inner_mapLeading_const_biasDerivLeading (L : Shape) {s : Shape} (z : Tensor ℝ (L ++ s))
+theorem inner_mapLeading_const_batchBackwardBias (L : Shape) {s : Shape} (z : Tensor ℝ (L ++ s))
     (b : Tensor ℝ [outDim]) (δ : Tensor ℝ (L ++ [outDim])) :
-    ⟪mapLeading L (fun _ => b) z, δ⟫ = ⟪b, biasDerivLeading L δ⟫ := by
-  have hz : (L ++ s).size = Shape.size (L.size :: s) := by simp [Shape.size_append]
-  have hδ : (L ++ [outDim]).size = Shape.size [L.size, outDim] := by simp [Shape.size_append]
-  rw [mapLeading_eq_reshape L _ z hz hδ.symm, inner_reshape, inner_eq_sum_unstack]
-  simp only [unstack_mapLeading, biasDerivLeading]
-  erw [castShape_reduce_sum_zero]
-  simp only [inner_eq_sum, Rep.get_ofFn, sum_eq_coord_sum, Tensor.unstack_apply,
-    Finset.mul_sum]
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun c _ => ?_
-  show _ = ∑ i : Fin L.size × PUnit, _
-  rw [Fintype.sum_prod_type]
-  simp only [ofFn_apply, Finset.univ_unique, Finset.sum_singleton]
-  rfl
+    ⟪mapLeading L (fun _ => b) z, δ⟫ = ⟪b, batchBackwardBias L δ⟫ := by
+  cases L with
+  | scalar => rfl
+  | dim n rest =>
+    have hz : (Shape.dim n rest ++ s).size = Shape.size ((Shape.dim n rest).size :: s) := by
+      simp [Shape.size_append, Nat.mul_assoc]
+    have hδ : (Shape.dim n rest ++ [outDim]).size =
+        Shape.size [(Shape.dim n rest).size, outDim] := by
+      simp [Shape.size_append, Nat.mul_assoc]
+    rw [mapLeading_eq_reshape (.dim n rest) _ z hz hδ.symm, inner_reshape, inner_eq_sum_unstack]
+    simp only [unstack_mapLeading, batchBackwardBias]
+    erw [castShape_reduce_sum_zero]
+    simp only [inner_eq_sum, Tensor.get_ofCoordFn, sum_eq_coord_sum, Tensor.unstack_apply,
+      Finset.mul_sum]
+    rw [Finset.sum_comm]
+    refine Finset.sum_congr rfl fun c _ => ?_
+    show _ = ∑ i : Fin (Shape.dim n rest).size × PUnit, _
+    rw [Fintype.sum_prod_type]
+    simp only [ofFn_apply, Finset.univ_unique, Finset.sum_singleton]
+    rfl
 
 /-- The matrix-vector product with one matrix at every index of the leading shape `L`, as a
 continuous bilinear map in the matrix and the input. -/
-noncomputable def matVecLeadingCLM (L : Shape) :
+noncomputable def batchMatvecCLM (L : Shape) :
     Tensor ℝ [outDim, inDim] →L[ℝ] Tensor ℝ (L ++ [inDim]) →L[ℝ] Tensor ℝ (L ++ [outDim]) :=
-  clm₂OfTranspose (fun W x => mapLeading L (fun v => contract W v _ _ [outDim] .matVec) x)
-    (fun x δ => weightsDerivLeading L x δ) (fun W δ => inputDerivLeading L W δ)
-    (inner_mapLeading_weightsDerivLeading L) (inner_mapLeading_inputDerivLeading L)
+  clm₂OfTranspose (fun W x => mapLeading L (fun v => contract W v _ _ [outDim] .matvec) x)
+    (fun x δ => batchBackwardWeight L x δ) (fun W δ => batchBackwardInput L W δ)
+    (inner_mapLeading_batchBackwardWeight L) (inner_mapLeading_batchBackwardInput L)
 
-/-- `matVecLeadingCLM L` applied to `W` and `x` is the matrix-vector product with `W` at every
+/-- `batchMatvecCLM L` applied to `W` and `x` is the matrix-vector product with `W` at every
 leading index of `x`. -/
-@[simp] theorem matVecLeadingCLM_apply (L : Shape) (W : Tensor ℝ [outDim, inDim])
+@[simp] theorem batchMatvecCLM_apply (L : Shape) (W : Tensor ℝ [outDim, inDim])
     (x : Tensor ℝ (L ++ [inDim])) :
-    matVecLeadingCLM L W x = mapLeading L (fun v => contract W v _ _ [outDim] .matVec) x :=
+    batchMatvecCLM L W x = mapLeading L (fun v => contract W v _ _ [outDim] .matvec) x :=
   rfl
 
 /-- The bias repeated at every index of the leading shape `L`, as a continuous linear map. -/
-noncomputable def biasLeadingCLM (L : Shape) :
+noncomputable def batchBiasCLM (L : Shape) :
     Tensor ℝ [outDim] →L[ℝ] Tensor ℝ (L ++ [outDim]) :=
-  clmOfTranspose (fun b => mapLeading L (fun _ : Tensor ℝ [] => b) 0) (biasDerivLeading L)
-    (inner_mapLeading_const_biasDerivLeading L 0)
+  clmOfTranspose (fun b => mapLeading L (fun _ : Tensor ℝ [] => b) 0) (batchBackwardBias L)
+    (inner_mapLeading_const_batchBackwardBias L 0)
 
-/-- `biasLeadingCLM L` applied to `b` is the constant function with value `b` mapped over the
+/-- `batchBiasCLM L` applied to `b` is the constant function with value `b` mapped over the
 leading shape `L` of the zero tensor. -/
-@[simp] theorem biasLeadingCLM_apply (L : Shape) (b : Tensor ℝ [outDim]) :
-    biasLeadingCLM L b = mapLeading L (fun _ : Tensor ℝ [] => b) 0 :=
+@[simp] theorem batchBiasCLM_apply (L : Shape) (b : Tensor ℝ [outDim]) :
+    batchBiasCLM L b = mapLeading L (fun _ : Tensor ℝ [] => b) 0 :=
   rfl
 
 /-- The linear layer is the matrix-vector product with the weights plus the bias. -/
 theorem forward_eq (W : Tensor ℝ [outDim, inDim]) (b : Tensor ℝ [outDim])
-    (v : Tensor ℝ [inDim]) : forward { weights := W, bias := b } v = matVecCLM W v + b := by
-  apply Rep.ext
+    (v : Tensor ℝ [inDim]) : forward { weight := W, bias := b } v = matvecCLM W v + b := by
+  apply Tensor.ext
   intro c
-  simp only [forward, matVecCLM_apply, Tensor.add_apply]
+  simp only [forward, matvecCLM_apply, Tensor.add_apply]
 
 /-- Over a leading shape `L`, the linear layer is the matrix-vector product with the weights at
 every leading index plus the bias repeated at every leading index. -/
-theorem forwardLeading_eq (L : Shape) (W : Tensor ℝ [outDim, inDim]) (b : Tensor ℝ [outDim])
+theorem batchForward_eq (L : Shape) (W : Tensor ℝ [outDim, inDim]) (b : Tensor ℝ [outDim])
     (x : Tensor ℝ (L ++ [inDim])) :
-    forwardLeading L { weights := W, bias := b } x =
-      matVecLeadingCLM L W x + biasLeadingCLM L b := by
-  apply Rep.ext
+    batchForward L { weight := W, bias := b } x =
+      batchMatvecCLM L W x + batchBiasCLM L b := by
+  apply Tensor.ext
   intro c
-  simp only [forwardLeading, forward, matVecLeadingCLM_apply, biasLeadingCLM_apply,
+  simp only [batchForward, forward, batchMatvecCLM_apply, batchBiasCLM_apply,
     mapLeading_apply, Tensor.add_apply]
 
 section Cotangent
 
 variable (W : Tensor ℝ [outDim, inDim]) (v : Tensor ℝ [inDim]) (δ δ' : Tensor ℝ [outDim]) (k : ℝ)
 
-/-- `inputDeriv W` maps a sum of cotangents to the sum of the input gradients. -/
-@[op_deriv_simps] theorem inputDeriv_add :
-    inputDeriv W (δ + δ') = inputDeriv W δ + inputDeriv W δ' :=
-  ext_inner_left ℝ fun u => by simp only [inner_add_right, ← inner_matVec_inputDeriv W]
+/-- `backwardInput W` maps a sum of cotangents to the sum of the input gradients. -/
+@[op_deriv_simps] theorem backwardInput_add :
+    backwardInput W (δ + δ') = backwardInput W δ + backwardInput W δ' :=
+  (linearOfTranspose _ _ (inner_matvec_backwardInput W)).map_add δ δ'
 
-/-- `inputDeriv W` commutes with multiplying the cotangent by `k`. -/
-@[op_deriv_simps] theorem inputDeriv_smul : inputDeriv W (k • δ) = k • inputDeriv W δ :=
-  ext_inner_left ℝ fun u => by simp only [real_inner_smul_right, ← inner_matVec_inputDeriv W]
+/-- `backwardInput W` commutes with multiplying the cotangent by `k`. -/
+@[op_deriv_simps] theorem backwardInput_smul : backwardInput W (k • δ) = k • backwardInput W δ :=
+  (linearOfTranspose _ _ (inner_matvec_backwardInput W)).map_smul k δ
 
-/-- `inputDeriv W` maps a negated cotangent to the negated input gradient. -/
-@[op_deriv_simps] theorem inputDeriv_neg : inputDeriv W (-δ) = -inputDeriv W δ :=
-  ext_inner_left ℝ fun u => by simp only [inner_neg_right, ← inner_matVec_inputDeriv W]
+/-- `backwardInput W` maps a negated cotangent to the negated input gradient. -/
+@[op_deriv_simps] theorem backwardInput_neg : backwardInput W (-δ) = -backwardInput W δ :=
+  (linearOfTranspose _ _ (inner_matvec_backwardInput W)).map_neg δ
 
-/-- `inputDeriv W` maps the zero cotangent to zero. -/
-@[op_deriv_simps] theorem inputDeriv_zero : inputDeriv W (0 : Tensor ℝ [outDim]) = 0 :=
-  ext_inner_left ℝ fun u => by simp only [inner_zero_right, ← inner_matVec_inputDeriv W]
+/-- `backwardInput W` maps the zero cotangent to zero. -/
+@[op_deriv_simps] theorem backwardInput_zero : backwardInput W (0 : Tensor ℝ [outDim]) = 0 :=
+  (linearOfTranspose _ _ (inner_matvec_backwardInput W)).map_zero
 
-/-- `weightsDeriv v` maps a sum of cotangents to the sum of the weight gradients. -/
-@[op_deriv_simps] theorem weightsDeriv_add :
-    weightsDeriv v (δ + δ') = weightsDeriv v δ + weightsDeriv v δ' :=
-  ext_inner_left ℝ fun U => by simp only [inner_add_right, ← inner_matVec_weightsDeriv U v]
+variable (L : Shape) (x : Tensor ℝ (L ++ [inDim])) (g g' : Tensor ℝ (L ++ [outDim]))
 
-/-- `weightsDeriv v` commutes with multiplying the cotangent by `k`. -/
-@[op_deriv_simps] theorem weightsDeriv_smul : weightsDeriv v (k • δ) = k • weightsDeriv v δ :=
-  ext_inner_left ℝ fun U => by
-    simp only [real_inner_smul_right, ← inner_matVec_weightsDeriv U v]
+/-- `batchBackwardWeight L x` maps a sum of cotangents to the sum of the weight gradients. -/
+@[op_deriv_simps] theorem batchBackwardWeight_add :
+    batchBackwardWeight L x (g + g') = batchBackwardWeight L x g + batchBackwardWeight L x g' :=
+  (linearOfTranspose _ _ (inner_mapLeading_batchBackwardWeight L · x)).map_add g g'
 
-/-- `weightsDeriv v` maps a negated cotangent to the negated weight gradient. -/
-@[op_deriv_simps] theorem weightsDeriv_neg : weightsDeriv v (-δ) = -weightsDeriv v δ :=
-  ext_inner_left ℝ fun U => by simp only [inner_neg_right, ← inner_matVec_weightsDeriv U v]
+/-- `batchBackwardWeight L x` commutes with multiplying the cotangent by `k`. -/
+@[op_deriv_simps] theorem batchBackwardWeight_smul :
+    batchBackwardWeight L x (k • g) = k • batchBackwardWeight L x g :=
+  (linearOfTranspose _ _ (inner_mapLeading_batchBackwardWeight L · x)).map_smul k g
 
-/-- `weightsDeriv v` maps the zero cotangent to zero. -/
-@[op_deriv_simps] theorem weightsDeriv_zero : weightsDeriv v (0 : Tensor ℝ [outDim]) = 0 :=
-  ext_inner_left ℝ fun U => by simp only [inner_zero_right, ← inner_matVec_weightsDeriv U v]
+/-- `batchBackwardWeight L x` maps a negated cotangent to the negated weight gradient. -/
+@[op_deriv_simps] theorem batchBackwardWeight_neg :
+    batchBackwardWeight L x (-g) = -batchBackwardWeight L x g :=
+  (linearOfTranspose _ _ (inner_mapLeading_batchBackwardWeight L · x)).map_neg g
+
+/-- `batchBackwardWeight L x` maps the zero cotangent to zero. -/
+@[op_deriv_simps] theorem batchBackwardWeight_zero :
+    batchBackwardWeight L x (0 : Tensor ℝ (L ++ [outDim])) = 0 :=
+  (linearOfTranspose _ _ (inner_mapLeading_batchBackwardWeight L · x)).map_zero
 
 end Cotangent
 
@@ -674,39 +694,40 @@ variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E] {x : E} {i
   {bW : Tensor ℝ [outDim, inDim] → E} {bb : Tensor ℝ [outDim] → E}
 
 /-- The linear layer applied to maps for its weights, bias and input, by the product rule, pulled
-back by `weightsDeriv` at the input `fx x`, by `inputDeriv` at the weights `fW x` and by the
-identity on the bias. -/
+back by the outer product `Linear.batchBackwardWeight []` with the input `fx x`, by
+`Linear.backwardInput` at the weights `fW x` and by the identity on the bias. -/
 @[fun_prop]
 theorem linearForward {fx : E → Tensor ℝ [inDim]} {Dx : E →L[ℝ] Tensor ℝ [inDim]}
     {bx : Tensor ℝ [inDim] → E} (hW : HasPullbackAt fW DW bW x) (hb : HasPullbackAt fb Db bb x)
     (hx : HasPullbackAt fx Dx bx x) :
-    HasPullbackAt (fun y => Linear.forward { weights := fW y, bias := fb y } (fx y))
-      ((Linear.matVecCLM.flip (fx x)).comp DW + (Linear.matVecCLM (fW x)).comp Dx + Db)
-      (fun δ => bW (Linear.weightsDeriv (fx x) δ) + bx (Linear.inputDeriv (fW x) δ) + bb δ) x :=
-  ((bilin Linear.matVecCLM (fun v δ => Linear.weightsDeriv v δ)
-    (fun W δ => Linear.inputDeriv W δ) Linear.inner_matVec_weightsDeriv
-    Linear.inner_matVec_inputDeriv hW hx).add hb).congr_of_eventuallyEq
+    HasPullbackAt (fun y => Linear.forward { weight := fW y, bias := fb y } (fx y))
+      ((Linear.matvecCLM.flip (fx x)).comp DW + (Linear.matvecCLM (fW x)).comp Dx + Db)
+      (fun δ => bW (Linear.batchBackwardWeight [] (fx x) δ) + bx (Linear.backwardInput (fW x) δ) +
+        bb δ) x :=
+  ((bilin Linear.matvecCLM (fun v δ => Linear.batchBackwardWeight [] v δ)
+    (fun W δ => Linear.backwardInput W δ) Linear.inner_matvec_batchBackwardWeight
+    Linear.inner_matvec_backwardInput hW hx).add hb).congr_of_eventuallyEq
     (Filter.Eventually.of_forall fun y => Linear.forward_eq (fW y) (fb y) (fx y))
 
 /-- The linear layer over a leading shape `L` applied to maps for its weights, bias and input, by
-the product rule, pulled back by `weightsDerivLeading` at the input `fx x`, by `inputDerivLeading`
-at the weights `fW x` and by `biasDerivLeading` on the bias. -/
+the product rule, pulled back by `Linear.batchBackwardWeight` at the input `fx x`, by
+`Linear.batchBackwardInput` at the weights `fW x` and by `Linear.batchBackwardBias` on the bias. -/
 @[fun_prop]
-theorem linearForwardLeading (L : Shape) {fx : E → Tensor ℝ (L ++ [inDim])}
+theorem linearBatchForward (L : Shape) {fx : E → Tensor ℝ (L ++ [inDim])}
     {Dx : E →L[ℝ] Tensor ℝ (L ++ [inDim])} {bx : Tensor ℝ (L ++ [inDim]) → E}
     (hW : HasPullbackAt fW DW bW x) (hb : HasPullbackAt fb Db bb x)
     (hx : HasPullbackAt fx Dx bx x) :
-    HasPullbackAt (fun y => Linear.forwardLeading L { weights := fW y, bias := fb y } (fx y))
-      (((Linear.matVecLeadingCLM L).flip (fx x)).comp DW +
-        (Linear.matVecLeadingCLM L (fW x)).comp Dx + (Linear.biasLeadingCLM L).comp Db)
-      (fun δ => bW (Linear.weightsDerivLeading L (fx x) δ) +
-        bx (Linear.inputDerivLeading L (fW x) δ) + bb (Linear.biasDerivLeading L δ)) x :=
-  ((bilin (Linear.matVecLeadingCLM L) (fun v δ => Linear.weightsDerivLeading L v δ)
-    (fun W δ => Linear.inputDerivLeading L W δ) (Linear.inner_mapLeading_weightsDerivLeading L)
-    (Linear.inner_mapLeading_inputDerivLeading L) hW hx).add
-    (clm (Linear.biasLeadingCLM L) (Linear.biasDerivLeading L)
-      (Linear.inner_mapLeading_const_biasDerivLeading L 0) hb)).congr_of_eventuallyEq
-    (Filter.Eventually.of_forall fun y => Linear.forwardLeading_eq L (fW y) (fb y) (fx y))
+    HasPullbackAt (fun y => Linear.batchForward L { weight := fW y, bias := fb y } (fx y))
+      (((Linear.batchMatvecCLM L).flip (fx x)).comp DW +
+        (Linear.batchMatvecCLM L (fW x)).comp Dx + (Linear.batchBiasCLM L).comp Db)
+      (fun δ => bW (Linear.batchBackwardWeight L (fx x) δ) +
+        bx (Linear.batchBackwardInput L (fW x) δ) + bb (Linear.batchBackwardBias L δ)) x :=
+  ((bilin (Linear.batchMatvecCLM L) (fun v δ => Linear.batchBackwardWeight L v δ)
+    (fun W δ => Linear.batchBackwardInput L W δ) (Linear.inner_mapLeading_batchBackwardWeight L)
+    (Linear.inner_mapLeading_batchBackwardInput L) hW hx).add
+    (clm (Linear.batchBiasCLM L) (Linear.batchBackwardBias L)
+      (Linear.inner_mapLeading_const_batchBackwardBias L 0) hb)).congr_of_eventuallyEq
+    (Filter.Eventually.of_forall fun y => Linear.batchForward_eq L (fW y) (fb y) (fx y))
 
 end HasPullbackAt
 
@@ -742,7 +763,7 @@ theorem matmul_prod_backward_eq_adjoint {batchA batchB batch : Shape} {m n p : N
           |>.get (by cases order <;> rfl)).forward
           (q.fst, q.snd, ())).1)
         (WithLp.toLp 2 (a, b))).adjoint δ := by
-  op_deriv [Tensor.batchMatmulIn_eq_batchMatmul _ _ _ _ hcov]
+  op_deriv [Tensor.batchMatmul_eq_leftFold _ _ _ _ hcov]
 
 /-- The forward map of `Op.scaledMatmul` with a frozen scale `s` is differentiable in both operands
 jointly, and its stored pullback is the adjoint of that derivative, for vector or matrix operands,
@@ -774,7 +795,7 @@ theorem scaledMatmul_prod_backward_eq_adjoint {batchA batchB batch : Shape} {m n
           |>.get (by cases order <;> rfl)).forward
           (q.fst, q.snd, s, ())).1)
         (WithLp.toLp 2 (a, b))).adjoint δ := by
-  op_deriv [Attention.scaledMatmulIn_real _ _ _ _ _ hcov]
+  op_deriv [Attention.scaledMatmul_eq_leftFold_real _ _ _ _ _ hcov]
 
 /-- The forward map of `Op.linear` is differentiable in the weights, the bias and the input
 jointly, and its stored pullback is the adjoint of that derivative, at every leading shape
@@ -801,17 +822,35 @@ theorem linear_prod_backward_eq_adjoint {lead : Shape} {inDim outDim : Nat}
         (((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ) |>.get
           rule?_linear_isSome).forward (q.fst, q.snd.fst, q.snd.snd, ())).1)
         (WithLp.toLp 2 (W, WithLp.toLp 2 (b, x)))).adjoint δ := by
-  cases lead with
-  | scalar =>
-    simp only [Op.rule?_linear, Option.get_some]
-    apply HasPullbackAt.differentiableAt_and
-    · fun_prop
-    · refine withLp_prod_ext ?_ (withLp_prod_ext ?_ ?_) <;> simp
-  | dim n rest =>
-    simp only [Op.rule?_linear_leading, Option.get_some]
-    apply HasPullbackAt.differentiableAt_and
-    · fun_prop
-    · refine withLp_prod_ext ?_ (withLp_prod_ext ?_ ?_) <;> simp
+  simp only [Op.rule?_linear, Option.get_some]
+  apply HasPullbackAt.derivCert
+  · fun_prop
+  · refine withLp_prod_ext ?_ (withLp_prod_ext ?_ ?_) <;> simp
+
+/-- The forward-mode rule of `linear` is adjoint to its three pullbacks, at every leading shape
+and every real input. -/
+@[op_cert TorchLean.Op.linear algebraic]
+theorem linear_jvp_adjoint {lead : Shape} {inDim outDim : Nat}
+    (W dW : Tensor ℝ [outDim, inDim]) (b db : Tensor ℝ [outDim])
+    (x dx : Tensor ℝ (lead ++ [inDim])) (δ : Tensor ℝ (lead ++ [outDim])) :
+    let rule := (Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ)
+      |>.get rule?_linear_isSome
+    Tensor.dotProduct ((rule.jvp?.get rfl) (W, b, x, ()) (dW, db, dx, ())).1 δ =
+      Tensor.dotProduct dW (rule.backward (W, b, x, ()) (δ, ())).1 +
+        Tensor.dotProduct db (rule.backward (W, b, x, ()) (δ, ())).2.1 +
+        Tensor.dotProduct dx (rule.backward (W, b, x, ()) (δ, ())).2.2.1 := by
+  intro rule
+  have h0 : Tensor.full [outDim] (0 : ℝ) = 0 := rfl
+  show Tensor.dotProduct (Linear.batchForward lead { weight := dW, bias := db } x +
+      Linear.batchForward lead { weight := W, bias := Tensor.full _ 0 } dx) δ =
+    Tensor.dotProduct dW (Linear.batchBackwardWeight lead x δ) +
+      Tensor.dotProduct db (Linear.batchBackwardBias lead δ) +
+      Tensor.dotProduct dx (Linear.batchBackwardInput lead W δ)
+  simp only [Tensor.dot_eq_inner, Linear.batchForward_eq, h0, map_zero, add_zero,
+    inner_add_left, Linear.batchMatvecCLM_apply, Linear.batchBiasCLM_apply]
+  rw [Linear.inner_mapLeading_batchBackwardWeight _ dW x δ,
+    Linear.inner_mapLeading_batchBackwardInput _ W dx δ,
+    Linear.inner_mapLeading_const_batchBackwardBias _ 0 db δ]
 
 /-- The forward map of `Op.contract` is differentiable in both operands jointly, and its stored
 pullback is the adjoint of that derivative, in every order that covers the contracted
@@ -838,7 +877,7 @@ theorem contract_prod_backward_eq_adjoint {s t : Shape}
         (((Op.contract dims batchDims h order).rule? (α := ℝ)
           |>.get (by cases order <;> rfl)).forward
           (q.fst, q.snd, ())).1) (WithLp.toLp 2 (x, y))).adjoint δ := by
-  op_deriv [Tensor.contractIn_real _ _ dims batchDims _ h _ hcov]
+  op_deriv [Tensor.contract_eq_leftFold _ _ dims batchDims _ h _ hcov]
 
 end Op
 

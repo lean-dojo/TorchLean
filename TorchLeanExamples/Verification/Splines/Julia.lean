@@ -25,11 +25,10 @@ References:
 @[expose] public section
 
 namespace TorchLean
-namespace Examples.Splines
+end TorchLean
 
-/-!
-## Availability checks
--/
+namespace TorchLeanExamples.Verification.Splines.Julia
+open TorchLean
 
 /--
 Resolve the Julia command, where `TORCHLEAN_JULIA` takes precedence over `juliaCmd`, and return it
@@ -39,9 +38,13 @@ def juliaCommand (juliaCmd : String) : IO String := do
   let cmd ← Subprocess.command "TORCHLEAN_JULIA" juliaCmd
   Subprocess.require "Julia" cmd #["--version"] (some "TORCHLEAN_JULIA")
 
-/-!
-## Running Julia
--/
+end TorchLeanExamples.Verification.Splines.Julia
+
+namespace TorchLean
+end TorchLean
+
+namespace TorchLeanExamples.Verification.Splines.Julia
+open TorchLean
 
 /--
 Run Julia with the given CLI arguments and return `stdout`.
@@ -56,5 +59,4 @@ def runJulia (args : Array String) (cwd : Option String := some ".")
   Subprocess.run (ctx := "Julia") (cmd := cmd) (args := args)
     (cwd := cwd)
 
-end Examples.Splines
-end TorchLean
+end TorchLeanExamples.Verification.Splines.Julia

@@ -29,14 +29,13 @@ public meta section
 namespace TorchLean.Einops.Elab
 
 open Lean
-open Tensor (Rep)
 
 /-- Count tensor element reads in a generated expression. -/
 def generatedScalarReadCount : Expr → Nat
   | expression@(.app function argument) =>
       let current :=
-        if expression.isAppOfArity ``Rep.getFlat 5 ||
-            expression.isAppOfArity ``Rep.getFlatUSize 6 then
+        if expression.isAppOfArity ``Tensor.getFlat 5 ||
+            expression.isAppOfArity ``Tensor.getFlatUSize 6 then
           1
         else
           0

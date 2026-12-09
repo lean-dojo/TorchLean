@@ -22,7 +22,19 @@ implementation. An `Implementation` offers at most one capsule per operator, and
 `Implementation.ofContracts` builds each from a `KernelContract`, which is a contract without its
 operator. The planner chooses among the capsules offered for the requested operator. At runtime, a
 selected capsule runs only with an implementation whose own capsule names the same operator,
-provider and device (`KernelCapsule.implements`).
+provider and device (`KernelCapsule.isImplementationOf`).
+
+A capsule has four contract fields, for shape safety, tensor layout, forward-value refinement and
+the VJP, and each is a `Contract.Descriptor`: a claim about the operator together with the evidence
+offered for it. There are five kinds of evidence (`Contract.Evidence`). The implementation may call
+the canonical Lean definitions directly (`sharedDefinition`), a named check in the runtime may
+enforce the claim (`runtimeGuard`), a named regression suite may test it (`testSuite`), the claim
+may be assumed for a recorded reason (`trustedBoundary`), or no evidence may be needed, which only
+the claim that there is no VJP allows (`notApplicable`). None of them is a proof that the
+implementation refines the operator's semantics. The assurance policy decides which kinds a plan
+may rely on (`AssurancePolicy.isEvidenceAccepted`): every policy accepts the first three, and a
+trusted boundary only under `allowTrustedExternal`. `KernelCapsule.isContractAligned` checks that
+each field states the claim it is for, so evidence for one claim cannot pass for another.
 -/
 
 @[expose] public section
@@ -33,16 +45,20 @@ namespace Backend
 /-- Concrete tensor-layout convention named by a backend contract. -/
 inductive TensorLayout where
   /-- TorchLean's ordinary typed tensor representation. -/
-  | canonicalTensor
+  | canonical
   /-- Contiguous CUDA tensor storage managed by LibTorch. -/
   | libTorchCUDAView
   deriving DecidableEq, Repr
 
 /-- The four contract fields carried by every kernel capsule. -/
 inductive Contract.Obligation where
+  /-- Shape safety. -/
   | shape
+  /-- Tensor-layout compatibility. -/
   | layout
+  /-- Refinement of the forward value. -/
   | value
+  /-- Refinement of the VJP, or its intended absence. -/
   | vjp
   deriving DecidableEq, Repr
 
@@ -70,9 +86,15 @@ inductive Contract.Evidence where
   code, not a separate floating-point accuracy guarantee. Contracts write each name as a
   double-backtick literal, so a name that does not resolve fails to elaborate. -/
   | sharedDefinition (names : List Lean.Name)
+  /-- A check in the runtime, named by `name`, enforces the claim at execution, such as the size and
+  rank checks at the Lean/native boundary. -/
   | runtimeGuard (name : String)
+  /-- The regression suite `name` tests the claim on its cases. -/
   | testSuite (name : String)
+  /-- The claim is assumed, for the recorded `reason`; only a policy with `allowTrustedExternal`
+  accepts it. -/
   | trustedBoundary (reason : String)
+  /-- No evidence, accepted only for the claim `vjpUnavailable`, which needs none. -/
   | notApplicable
   deriving DecidableEq
 
@@ -88,7 +110,7 @@ namespace AssurancePolicy
 
 /-- Whether the policy admits contract evidence of this kind for `claim`. Only a claim that needs
 no evidence, `vjpUnavailable`, may rest on `notApplicable`. -/
-def acceptsEvidence (policy : AssurancePolicy) (claim : Contract.Claim) :
+def isEvidenceAccepted (policy : AssurancePolicy) (claim : Contract.Claim) :
     Contract.Evidence → Bool
   | .trustedBoundary _ => policy.allowTrustedExternal
   | .sharedDefinition _ | .runtimeGuard _ | .testSuite _ => true
@@ -146,22 +168,33 @@ inductive ReductionPolicy where
   /-- The forward folds are in the given order unless its checked arithmetic selects exact
   replay. -/
   | fixedOrExact (order : Tensor.ReduceOrder)
+  /-- The order is the implementation's own and need not be any `Tensor.ReduceOrder`. -/
   | implementationDefined
+  /-- Neither the forward map nor the pullback adds terms, so no order applies. -/
   | notApplicable
   deriving DecidableEq, Repr
 
 namespace ReductionPolicy
 
-/-- Stable report label for reduction order. -/
+/-- Stable report label of a reduction order (`Tensor.ReduceOrder`): `left`, `pairwise`,
+`blocked-<width>`, `tree`, `halving`, `split-<width>(<inner>,<outer>)`,
+`stride-<lanes>(<inner>,<outer>)` and `reverse(<order>)`, so that `split 256 halving pairwise`
+reads `split-256(halving,pairwise)`. -/
+def orderLabel : Tensor.ReduceOrder → String
+  | .leftFold => "left"
+  | .pairwise => "pairwise"
+  | .blocked width => s!"blocked-{width}"
+  | .ofTree _ => "tree"
+  | .split width inner outer => s!"split-{width}({orderLabel inner},{orderLabel outer})"
+  | .stride lanes inner outer => s!"stride-{lanes}({orderLabel inner},{orderLabel outer})"
+  | .halving => "halving"
+  | .reverse order => s!"reverse({orderLabel order})"
+
+/-- Stable report label for reduction order: `fixed-` and the order's `orderLabel`, followed by
+`-or-exact` where checked arithmetic may select exact replay. -/
 def label : ReductionPolicy → String
-  | .fixed .leftFold => "fixed-left"
-  | .fixed .pairwise => "fixed-pairwise"
-  | .fixed (.blocked width) => s!"fixed-blocked-{width}"
-  | .fixed (.ofTree _) => "fixed-tree"
-  | .fixedOrExact .leftFold => "fixed-left-or-exact"
-  | .fixedOrExact .pairwise => "fixed-pairwise-or-exact"
-  | .fixedOrExact (.blocked width) => s!"fixed-blocked-{width}-or-exact"
-  | .fixedOrExact (.ofTree _) => "fixed-tree-or-exact"
+  | .fixed order => s!"fixed-{orderLabel order}"
+  | .fixedOrExact order => s!"fixed-{orderLabel order}-or-exact"
   | .implementationDefined => "implementation-defined"
   | .notApplicable => "n/a"
 
@@ -178,7 +211,7 @@ namespace Contract.Claim
 /-- Whether a claim has the kind and operation a capsule contract field expects. A VJP claim must
 also fit the capsule's `vjpMode`: `vjpRefinement` for that mode when it is not `none`, and
 `vjpUnavailable` when it is. -/
-def matchesObligation (op : Op.Wire) (vjpMode : VJPMode) :
+def isMatchForObligation (op : Op.Wire) (vjpMode : VJPMode) :
     Obligation → Claim → Bool
   | .shape, .shapeSafety claimOp => claimOp == op
   | .layout, .layoutCompatibility claimOp _ => claimOp == op
@@ -193,7 +226,7 @@ end Contract.Claim
 /-- Whether training through an operator with these inputs needs a local VJP: some input port
 carries values, which receive a gradient. Random sources, top-`k` routing and `detach` read no
 value port. -/
-def requiresVJP (ins : List Port) : Bool :=
+def isVJPRequired (ins : List Port) : Bool :=
   ins.any fun port => port.kind == .value
 
 end Backend
@@ -203,16 +236,16 @@ namespace TorchLean.Op.Wire
 
 /-- Whether training through the operator with this wire record needs a local VJP: the decoded
 operator has a value input. A record that does not decode needs one. -/
-def requiresVJP (w : Op.Wire) : Bool :=
+def isVJPRequired (w : Op.Wire) : Bool :=
   match Op.decode w with
-  | some ⟨ins, _, _⟩ => Backend.requiresVJP ins
+  | some ⟨ins, _, _⟩ => Backend.isVJPRequired ins
   | none => true
 
 /-- The wire record of a typed operator needs a local VJP exactly when the operator does: this links
-`Op.Wire.requiresVJP` to `Backend.requiresVJP`. -/
-theorem requiresVJP_encode {ins outs : List Port} (op : Op ins outs) :
-    (Op.encode ⟨ins, outs, op⟩).requiresVJP = Backend.requiresVJP ins := by
-  simp [requiresVJP, Op.decode_encode]
+`Op.Wire.isVJPRequired` to `Backend.isVJPRequired`. -/
+theorem isVJPRequired_encode {ins outs : List Port} (op : Op ins outs) :
+    (Op.encode ⟨ins, outs, op⟩).isVJPRequired = Backend.isVJPRequired ins := by
+  simp [isVJPRequired, Op.decode_encode]
 
 end TorchLean.Op.Wire
 
@@ -249,21 +282,25 @@ structure KernelCapsule where
 
 namespace KernelCapsule
 
-/-- Whether each descriptor states the obligation advertised by its field.
+/-- Whether each of the four descriptors states the claim of its field about the capsule's
+operator: shape safety, layout compatibility and value refinement in the first three, and in the
+VJP field VJP refinement in the capsule's `vjpMode` or, when that mode is `none`, `vjpUnavailable`
+(`Contract.Claim.isMatchForObligation`).
 
-Evidence counts only for the claim it supports, so the guard keeps, for example, a value-refinement
-test placed in the shape field from passing as shape evidence.
+The contract audit checks evidence field by field, so this guard is what keeps evidence for one
+claim from counting for another, for example a value-refinement test placed in the shape field
+from passing as shape evidence.
 -/
-def contractsAligned (c : KernelCapsule) : Bool :=
-  c.shapeContract.claim.matchesObligation c.op c.vjpMode .shape &&
-  c.layoutContract.claim.matchesObligation c.op c.vjpMode .layout &&
-  c.valueContract.claim.matchesObligation c.op c.vjpMode .value &&
-  c.vjpContract.claim.matchesObligation c.op c.vjpMode .vjp
+def isContractAligned (c : KernelCapsule) : Bool :=
+  c.shapeContract.claim.isMatchForObligation c.op c.vjpMode .shape &&
+  c.layoutContract.claim.isMatchForObligation c.op c.vjpMode .layout &&
+  c.valueContract.claim.isMatchForObligation c.op c.vjpMode .value &&
+  c.vjpContract.claim.isMatchForObligation c.op c.vjpMode .vjp
 
 /-- Compare registration identity only: name, operator, provider and device. Trust level, forward
 and VJP support, contracts and numerical policy are ignored, so grouping kernels or comparing
 assurance evidence needs full capsule equality. -/
-def sameIdentity (a b : KernelCapsule) : Bool :=
+def isSameIdentity (a b : KernelCapsule) : Bool :=
   a.name == b.name && a.op == b.op && a.provider == b.provider && a.device == b.device
 
 /-- Validate the common part of an eager executor request: the requested operator, attributes
@@ -283,22 +320,22 @@ def validateEagerRequest (c : KernelCapsule) (op : Op.Wire) (device : Device) :
 same operator with its attributes, provider and device. Eager execution checks it before a LibTorch
 CUDA entry runs. The check compares these labels alone, so it neither inspects the implementation
 nor strengthens the selected capsule's evidence. -/
-def implements (entry selected : KernelCapsule) : Bool :=
+def isImplementationOf (entry selected : KernelCapsule) : Bool :=
   entry.op == selected.op && entry.provider == selected.provider && entry.device == selected.device
 
 /-- Whether the assurance policy admits this capsule's trust level. -/
-def allowedBy (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
-  policy.assurance.acceptsTrust c.trustLevel
+def isTrustCompatible (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
+  policy.assurance.isTrustAccepted c.trustLevel
 
 /-- Whether the provider preference admits this capsule. -/
-def matchesPreference (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
+def isPreferenceCompatible (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
   match policy.provider with
   | .auto => true
   | .prefer _ => true
   | .only p => p = c.provider
 
 /-- Whether the capsule targets the policy's device. -/
-def matchesDevice (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
+def isDeviceCompatible (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
   policy.device = c.device
 
 /--
@@ -306,22 +343,23 @@ Whether the capsule's gradient support is compatible with the policy's `vjpMode`
 
 `none` is inference mode, where every capsule passes, including one that also advertises a VJP. In
 `torchLeanTape` mode TorchLean owns the global tape and backward traversal, and a capsule may
-implement its local VJP as TorchLean operations or as a named backend routine. `backendVJP`
+implement its local VJP as TorchLean operations or as a named backend routine. `backend`
 accepts only the backend routine. In both gradient modes an operator without a value input needs
 no VJP, so any capsule for it passes. The maintained LibTorch routines run with gradient recording
 disabled, and neither mode delegates a local or global graph to LibTorch autograd.
 -/
-def matchesVJP (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
+def isVJPCompatible (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
   match policy.vjpMode with
   | .none => true
   | .torchLeanTape =>
-      c.vjpMode == .torchLeanTape || c.vjpMode == .backendVJP || !c.op.requiresVJP
-  | .backendVJP => c.vjpMode == .backendVJP || !c.op.requiresVJP
+      c.vjpMode == .torchLeanTape || c.vjpMode == .backend || !c.op.isVJPRequired
+  | .backend => c.vjpMode == .backend || !c.op.isVJPRequired
 
 /-- Planner-side admissibility predicate for a single capsule. -/
-def admissible (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
-  c.supportsForward && c.contractsAligned && c.allowedBy policy && c.matchesPreference policy &&
-    c.matchesDevice policy && c.matchesVJP policy
+def isAdmissible (policy : KernelPolicy) (c : KernelCapsule) : Bool :=
+  c.supportsForward && c.isContractAligned && c.isTrustCompatible policy &&
+      c.isPreferenceCompatible policy &&
+    c.isDeviceCompatible policy && c.isVJPCompatible policy
 
 end KernelCapsule
 
@@ -352,13 +390,13 @@ structure KernelContract where
   /-- Tensor layout named by the layout claim. -/
   layout : TensorLayout
   /-- Explanation, evidence and qualification of the shape-safety claim. -/
-  shape : Contract.Note
+  shapeNote : Contract.Note
   /-- Explanation, evidence and qualification of the tensor-layout claim. -/
   layoutNote : Contract.Note
   /-- Explanation, evidence and qualification of the forward-value refinement claim. -/
-  value : Contract.Note
+  valueNote : Contract.Note
   /-- Explanation, evidence and qualification of the reverse-mode claim. -/
-  vjp : Contract.Note
+  vjpNote : Contract.Note
   /-- Floating-point behavior consumed by numerical certificates. -/
   numericalPolicy : NumericalPolicy
   deriving DecidableEq, Repr
@@ -377,20 +415,22 @@ def KernelContract.capsule (c : KernelContract) (provider : Provider) (device : 
     trustLevel := c.trustLevel
     supportsForward := c.supportsForward
     vjpMode := c.vjpMode
-    shapeContract := { claim := .shapeSafety w, summary := c.shape.summary,
-                       evidence := c.shape.evidence, qualification := c.shape.qualification }
+    shapeContract := { claim := .shapeSafety w, summary := c.shapeNote.summary,
+                       evidence := c.shapeNote.evidence, qualification :=
+                           c.shapeNote.qualification }
     layoutContract := { claim := .layoutCompatibility w c.layout,
                         summary := c.layoutNote.summary, evidence := c.layoutNote.evidence,
                         qualification := c.layoutNote.qualification }
-    valueContract := { claim := .valueRefinement w, summary := c.value.summary,
-                       evidence := c.value.evidence, qualification := c.value.qualification }
+    valueContract := { claim := .valueRefinement w, summary := c.valueNote.summary,
+                       evidence := c.valueNote.evidence, qualification :=
+                           c.valueNote.qualification }
     vjpContract :=
       { claim := match c.vjpMode with
           | .none => .vjpUnavailable w
           | mode => .vjpRefinement w mode
-        summary := c.vjp.summary
-        evidence := c.vjp.evidence
-        qualification := c.vjp.qualification }
+        summary := c.vjpNote.summary
+        evidence := c.vjpNote.evidence
+        qualification := c.vjpNote.qualification }
     numericalPolicy := c.numericalPolicy }
 
 /-- An implementation table as the planner sees it: the capsule it offers for each registered
@@ -492,7 +532,7 @@ preferred provider wins wherever it sits in the implementation order.
 def chooseCapsuleFor? (policy : KernelPolicy) {ins outs : List Port} (op : Op ins outs)
     (impls : Array Implementation) : Option KernelCapsule :=
   let capsules := Implementation.candidates impls op
-  let eligible := fun c => c.op == Op.encode ⟨ins, outs, op⟩ && c.admissible policy
+  let eligible := fun c => c.op == Op.encode ⟨ins, outs, op⟩ && c.isAdmissible policy
   match policy.provider with
   | .prefer provider =>
       (capsules.find? fun c => eligible c && c.provider == provider).orElse fun _ =>

@@ -28,8 +28,8 @@ variable {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : Nat}
 
 /-- Zero-initialized gradient buffers contain no nonzero derivative coefficients. -/
 theorem zero {shapes : List Shape} (directions : Fin n → E) (x : E) :
-    JetRelated directions x (fun _ => TensorPack.zero (ss := shapes))
-      (TensorPack.zero (α := Dual.Nested ℝ n)) := by
+    JetRelated directions x (fun _ => TensorPack.fill (0 : ℝ) (ss := shapes))
+      (TensorPack.fill (0 : Dual.Nested ℝ n)) := by
   induction shapes with
   | nil => trivial
   | cons shape shapes ih =>
@@ -69,7 +69,7 @@ theorem add {shapes : List Shape} {directions : Fin n → E} {x : E}
           refine ⟨⟨?_, ?_⟩, ih hf.2 hg.2⟩
           · exact Tensor.contDiff_zipWith (by fun_prop) hf.1.1 hg.1.1
           · rw [hf.1.2, hg.1.2]
-            apply Tensor.Rep.ext
+            apply Tensor.ext
             intro i
             simp only [DualTensor.jet_apply, TensorPack.add, Pack.zipWith, Pack.head,
               Tensor.add_def, Tensor.zipWith_apply]

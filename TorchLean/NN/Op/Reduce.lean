@@ -6,9 +6,13 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.Tensor.Reduce.Fibers
 public import TorchLean.NN.Tactic.OpDeriv
 public import TorchLean.NN.FDeriv.Reindex
-public import TorchLean.NN.Op.Pointwise
+public import TorchLean.NN.Op.Pointwise.Everywhere
+public import TorchLean.NN.Op.Pointwise.Domain
+public import TorchLean.NN.Op.Pointwise.Binary
+public import TorchLean.NN.Op.Pointwise.ForwardMode
 public import TorchLean.Tensor.Op.Cert
 
 /-!
@@ -18,8 +22,8 @@ We prove that the backward of `Op.cumsum`, `Op.reduce` and `Op.mean` is the adjo
 derivative of the forward in the value input. The reduction over `dims` reads the input at
 `Shape.reduceSource o r` for an output coordinate `o` and a reduced coordinate `r`, and this map is
 a bijection onto the input coordinates whose inverse sends `c` to the coordinate it broadcasts from
-and to its indices along the listed axes. A sum is therefore `reduceBroadcast` along
-`Shape.reduceAxes` (`reduce_sum_eq_reduceBroadcast`), whose adjoint is the broadcast that
+and to its indices along the listed axes. A sum is therefore `broadcastBackward` along
+`Shape.reduceAxes` (`reduce_sum_eq_broadcastBackward`), whose adjoint is the broadcast that
 `Tensor.reduceBackward` stores. A mean is a sum scaled by `meanDenominator`.
 
 A cumulative sum along `dim` adds the entries of a fiber up to an index, and its stored backward
@@ -29,11 +33,17 @@ other entries of the fiber, which is its partial derivative. A maximum is differ
 where every fiber has a unique largest entry (`differentiableAt_reduce_max_iff`). There it agrees
 near the input with the read of the largest entries, and the stored backward sends each gradient
 to that entry. At a tie we move one of the tied entries along a line, on which the forward is a
-translate of `max t 0`, and this function is not differentiable at zero. A minimum is the negated
+translate of `max t 0`, and this function is not differentiable at zero
+(`not_differentiableAt_reduce_max`, and `not_differentiableAt_reduce_min` at a tie of the smallest
+entries). A minimum is the negated
 maximum of the negated input (`reduce_min_eq_neg`), and its stored backward at `x` is that of the
 maximum at `-x` (`reduceBackward_min_eq_neg`), so each statement about the minimum follows from the
 one about the maximum. At every input, ties included, the stored backward splits the gradient at an
 output evenly over the entries of its fiber equal to the extremum (`Op.reduce_backward_eq`).
+
+The forward-mode rules of a sum and a mean are adjoint to their pullbacks at every input and in
+every order that covers the fiber, registered as `algebraic` certificates
+(`Op.reduce_sum_jvp_adjoint`, `Op.mean_jvp_adjoint`).
 -/
 
 @[expose] public section
@@ -52,124 +62,15 @@ section Fibers
 
 variable {dims : List (Fin s.rank)} {keepdim : Bool}
 
-/-- An output axis of a reduction placed at a listed axis has extent one. -/
-private theorem extent_reduce_of_mem (j : Fin (s.reduce dims keepdim).rank)
-    (hj : s.reduceAxes dims keepdim j ∈ dims) : (s.reduce dims keepdim).extent j = 1 := by
-  cases keepdim with
-  | false => exact absurd hj (Shape.mem_otherAxes.mp (List.getElem_mem _))
-  | true =>
-    simp only [Shape.extent, Shape.reduce, Bool.cond_true, Shape.keepAxes, List.getElem_ofFn]
-    exact ite_eq_left hj
-
-/-- The position of the axis an output axis of a reduction is placed at is that output axis. -/
-private theorem keptIndex_reduceAxes (j : Fin (s.reduce dims keepdim).rank) :
-    s.keptIndex dims keepdim (s.reduceAxes dims keepdim j) = j.val := by
-  cases keepdim with
-  | false => exact (s.nodup_otherAxes dims).idxOf_getElem _ _
-  | true => rfl
-
-/-- The position of an unlisted axis is an output axis of the reduction. -/
-private theorem keptIndex_lt {a : Fin s.rank} (ha : a ∉ dims) :
-    s.keptIndex dims keepdim a < (s.reduce dims keepdim).rank := by
-  cases keepdim with
-  | false =>
-    have h := List.idxOf_lt_length_iff.mpr (Shape.mem_otherAxes.mpr ha)
-    simpa [Shape.reduce, Shape.eraseAxes, Shape.rank_eq_length, Shape.keptIndex] using h
-  | true => simpa [Shape.reduce, Shape.keepAxes, Shape.rank_eq_length, Shape.keptIndex] using a.isLt
-
-/-- The output axis at the position of an unlisted axis is placed at that axis. -/
-private theorem reduceAxes_keptIndex {a : Fin s.rank} (ha : a ∉ dims) :
-    s.reduceAxes dims keepdim ⟨s.keptIndex dims keepdim a, keptIndex_lt ha⟩ = a := by
-  cases keepdim with
-  | false => exact List.getElem_idxOf _
-  | true => rfl
-
-/-- The output axis at the position of an unlisted axis has the extent of that axis. -/
-private theorem extent_reduce_keptIndex {a : Fin s.rank} (ha : a ∉ dims) :
-    (s.reduce dims keepdim).extent ⟨s.keptIndex dims keepdim a, keptIndex_lt ha⟩ =
-      s.extent a := by
-  cases keepdim with
-  | false =>
-    exact (s.extent_keptAxis dims _).trans (congrArg s.extent (List.getElem_idxOf _))
-  | true =>
-    show (s.keepAxes dims).extent ⟨a.val, _⟩ = s.extent a
-    simp only [Shape.extent, Shape.keepAxes, List.getElem_ofFn]
-    simp [ha]
-
-/-- A coordinate read by a reduction broadcasts from the output coordinate it is read for. -/
-private theorem broadcastSource_reduceSource (o : (s.reduce dims keepdim).Coord)
-    (r : (s.selectAxes dims).Coord) :
-    broadcastSource (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim)
-      (s.reduceSource dims keepdim o r) = o := by
-  apply Shape.Coord.ext_index
-  intro k hk
-  rw [index_broadcastSource _ _ _ hk]
-  split_ifs with h1
-  · have h2 := Shape.Coord.index_lt o hk
-    omega
-  · have hnot : s.reduceAxes dims keepdim ⟨k, hk⟩ ∉ dims := fun hm =>
-      h1 (extent_reduce_of_mem _ hm)
-    rw [Shape.index_reduceSource, dite_eq_left (Fin.isLt _)]
-    simp only [Fin.eta, hnot, ↓reduceIte, keptIndex_reduceAxes]
-
-/-- A coordinate is read by a reduction at the coordinate it broadcasts from and the reduced
-coordinate it lies over. -/
-private theorem reduceSource_broadcastSource_listedCoord (c : s.Coord) :
-    s.reduceSource dims keepdim
-      (broadcastSource (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c)
-      (listedCoord dims c) = c := by
-  apply Shape.Coord.ext_index
-  intro k hk
-  rw [Shape.index_reduceSource, dite_eq_left hk]
-  split_ifs with hd
-  · have hmem : (⟨k, hk⟩ : Fin s.rank) ∈ s.sortedAxes dims := Shape.mem_sortedAxes.mpr hd
-    have hlt : (s.sortedAxes dims).idxOf ⟨k, hk⟩ < (s.selectAxes dims).rank := by
-      simpa [Shape.selectAxes, Shape.rank_eq_length] using List.idxOf_lt_length_iff.mpr hmem
-    rw [index_listedCoord, dite_eq_left hlt]
-    simp only [Shape.listedAxis, List.getElem_idxOf]
-  · rw [index_broadcastSource _ _ _ (keptIndex_lt hd), reduceAxes_keptIndex hd,
-      extent_reduce_keptIndex hd]
-    split_ifs with h1
-    · have h2 := Shape.Coord.index_lt c hk
-      omega
-    · rfl
-
-/-- Over a commutative additive monoid, an entry of a sum over `dims` is the finite sum of the
-entries of its fiber. -/
-theorem reduce_sum_apply_eq_sum {α : Type} [Storage α] [AddCommMonoid α] (x : Tensor α s)
-    (dims : List (Fin s.rank)) (keepdim : Bool) (o : (s.reduce dims keepdim).Coord) :
-    (reduce .sum x dims keepdim) o = ∑ r, x (s.reduceSource dims keepdim o r) := by
-  have hfold : ∀ {n : Nat} (f : Fin n → α),
-      (List.finRange n).foldl (fun acc i => acc + f i) 0 = ∑ i, f i := fun f => by
-    rw [Fin.sum_univ_def, List.sum_eq_foldl, List.foldl_map]
-  rw [reduce_sum_apply, hfold]
-  exact (Shape.Coord.equivFin _).symm.sum_comp (fun r => x (s.reduceSource dims keepdim o r))
-
-/-- Over a commutative additive monoid, a sum over `dims` is `reduceBroadcast` along the axes the
-output broadcasts back to. -/
-theorem reduce_sum_eq_reduceBroadcast {α : Type} [Storage α] [AddCommMonoid α] (x : Tensor α s)
-    (dims : List (Fin s.rank)) (keepdim : Bool) :
-    reduce .sum x dims keepdim =
-      reduceBroadcast (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) x := by
-  refine Rep.ext fun o => ?_
-  rw [reduce_sum_apply_eq_sum, reduceBroadcast_apply]
-  refine Fintype.sum_equiv
-    { toFun := fun r => ⟨s.reduceSource dims keepdim o r, broadcastSource_reduceSource o r⟩
-      invFun := fun c => listedCoord dims c.1
-      left_inv := fun r => listedCoord_reduceSource o r
-      right_inv := fun c => Subtype.ext ?_ } _ _ fun r => rfl
-  have h3 := reduceSource_broadcastSource_listedCoord (dims := dims) (keepdim := keepdim) c.1
-  rw [c.2] at h3
-  exact h3
-
-/-- A left fold from one that multiplies by `g i` at each `i` outside `p` is the product of `g`
-over the indices outside `p`. -/
+/-- A left fold from `a` that multiplies by `g i` at each `i` outside `p` is `a` times the product
+of `g` over the indices outside `p`. -/
 private theorem foldl_mul_ite_eq_prod {β : Type} [CommMonoid β] {n : Nat} (p : Fin n → Prop)
-    [DecidablePred p] (g : Fin n → β) :
-    (List.finRange n).foldl (fun acc i => if p i then acc else acc * g i) 1 =
-      ∏ i, if p i then 1 else g i := by
-  rw [Fin.prod_univ_def, List.prod_eq_foldl, List.foldl_map]
-  exact congrArg (fun step => List.foldl step 1 (List.finRange n))
+    [DecidablePred p] (g : Fin n → β) (a : β) :
+    (List.finRange n).foldl (fun acc i => if p i then acc else acc * g i) a =
+      a * ∏ i, if p i then 1 else g i := by
+  rw [Fin.prod_univ_def, List.prod_eq_foldl, ← List.foldl_assoc (op := fun x y : β => x * y),
+    mul_one, List.foldl_map]
+  exact congrArg (fun step => List.foldl step a (List.finRange n))
     (funext fun acc => funext fun i => by rw [mul_ite, mul_one])
 
 /-- Over a commutative monoid, an entry of a product over `dims` is the finite product of the
@@ -208,10 +109,10 @@ variable (dims : List (Fin s.rank)) (keepdim : Bool)
 noncomputable def reduceSumCLM : Tensor ℝ s →L[ℝ] Tensor ℝ (s.reduce dims keepdim) :=
   LinearMap.toContinuousLinearMap
     { toFun := fun x => reduce .sum x dims keepdim
-      map_add' := fun x y => Rep.ext fun o => by
+      map_add' := fun x y => Tensor.ext fun o => by
         simp only [reduce_sum_apply_eq_sum, Tensor.add_apply, Finset.sum_add_distrib]
-      map_smul' := fun a x => Rep.ext fun o => by
-        simp only [reduce_sum_apply_eq_sum, Rep.smul_apply, RingHom.id_apply, smul_eq_mul,
+      map_smul' := fun a x => Tensor.ext fun o => by
+        simp only [reduce_sum_apply_eq_sum, Tensor.smul_apply, RingHom.id_apply, smul_eq_mul,
           Finset.mul_sum] }
 
 /-- `reduceSumCLM dims keepdim` applied to `x` is `reduce .sum x dims keepdim`. -/
@@ -224,7 +125,7 @@ noncomputable def reduceSumCLM : Tensor ℝ s →L[ℝ] Tensor ℝ (s.reduce dim
 theorem inner_reduce_sum (u : Tensor ℝ s) (δ : Tensor ℝ (s.reduce dims keepdim)) :
     ⟪reduce .sum u dims keepdim, δ⟫ =
       ⟪u, broadcast δ s (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim)⟫ := by
-  rw [reduce_sum_eq_reduceBroadcast, real_inner_comm, ← inner_broadcast]
+  rw [reduce_sum_eq_broadcastBackward, real_inner_comm, ← inner_broadcast]
   exact real_inner_comm _ _
 
 /-- Over the reals, a mean over `dims` is the sum over `dims` scaled by the inverse of
@@ -232,8 +133,8 @@ theorem inner_reduce_sum (u : Tensor ℝ s) (δ : Tensor ℝ (s.reduce dims keep
 theorem mean_eq_smul (x : Tensor ℝ s) :
     mean x dims keepdim =
       ((meanDenominator (s.selectAxes dims) : ℕ) : ℝ)⁻¹ • reduce .sum x dims keepdim := by
-  refine Rep.ext fun o => ?_
-  simp only [mean, Tensor.map_apply, Context.divNat_real, Rep.smul_apply, smul_eq_mul,
+  refine Tensor.ext fun o => ?_
+  simp only [mean, Tensor.map_apply, Context.divNat_real, Tensor.smul_apply, smul_eq_mul,
     meanDenominator]
   rw [div_eq_inv_mul]
 
@@ -243,8 +144,8 @@ theorem meanBackward_eq_smul (δ : Tensor ℝ (s.reduce dims keepdim)) :
     meanBackward dims keepdim δ =
       ((meanDenominator (s.selectAxes dims) : ℕ) : ℝ)⁻¹ •
         broadcast δ s (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) := by
-  refine Rep.ext fun c => ?_
-  simp only [meanBackward, Tensor.map_apply, Context.divNat_real, Rep.smul_apply,
+  refine Tensor.ext fun c => ?_
+  simp only [meanBackward, Tensor.map_apply, Context.divNat_real, Tensor.smul_apply,
     smul_eq_mul, meanDenominator]
   rw [div_eq_inv_mul]
 
@@ -266,8 +167,8 @@ theorem inner_mean (u : Tensor ℝ s) (δ : Tensor ℝ (s.reduce dims keepdim)) 
 the broadcast back entrywise by `w`. -/
 theorem inner_reduce_sum_slopeCLM (w : s.Coord → ℝ) (u : Tensor ℝ s)
     (δ : Tensor ℝ (s.reduce dims keepdim)) :
-    ⟪reduce .sum (Op.slopeCLM w u) dims keepdim, δ⟫ =
-      ⟪u, Op.slopeCLM w (broadcast δ s (s.reduceAxes dims keepdim)
+    ⟪reduce .sum (Tensor.slopeCLM w u) dims keepdim, δ⟫ =
+      ⟪u, Tensor.slopeCLM w (broadcast δ s (s.reduceAxes dims keepdim)
         (s.reduce_broadcastDims dims keepdim))⟫ := by
   rw [inner_reduce_sum]
   simp only [inner_eq_sum, Op.slopeCLM_apply]
@@ -298,21 +199,21 @@ theorem reduceProdSlope_reduceSource (x : Tensor ℝ s) (o : (s.reduce dims keep
 
 /-- The derivative of the real product over `dims` at `x`: the sum over `dims` of the tangent
 scaled entrywise by `reduceProdSlope`. -/
-noncomputable def reduceProdCLM (x : Tensor ℝ s) :
+noncomputable def reduceProdDerivCLM (x : Tensor ℝ s) :
     Tensor ℝ s →L[ℝ] Tensor ℝ (s.reduce dims keepdim) :=
-  (reduceSumCLM dims keepdim).comp (Op.slopeCLM (reduceProdSlope dims keepdim x))
+  (reduceSumCLM dims keepdim).comp (Tensor.slopeCLM (reduceProdSlope dims keepdim x))
 
-/-- `reduceProdCLM dims keepdim x` applied to `v` is the sum over `dims` of `v` scaled entrywise by
-`reduceProdSlope`. -/
-@[simp] theorem reduceProdCLM_apply (x v : Tensor ℝ s) :
-    reduceProdCLM dims keepdim x v =
-      reduce .sum (Op.slopeCLM (reduceProdSlope dims keepdim x) v) dims keepdim :=
+/-- `reduceProdDerivCLM dims keepdim x` applied to `v` is the sum over `dims` of `v` scaled
+entrywise by `reduceProdSlope`. -/
+@[simp] theorem reduceProdDerivCLM_apply (x v : Tensor ℝ s) :
+    reduceProdDerivCLM dims keepdim x v =
+      reduce .sum (Tensor.slopeCLM (reduceProdSlope dims keepdim x) v) dims keepdim :=
   rfl
 
-/-- The real product over `dims` has derivative `reduceProdCLM dims keepdim x` at every `x`. -/
+/-- The real product over `dims` has derivative `reduceProdDerivCLM dims keepdim x` at every `x`. -/
 theorem hasFDerivAt_reduce_prod (x : Tensor ℝ s) :
     HasFDerivAt (fun y : Tensor ℝ s => reduce .prod y dims keepdim)
-      (reduceProdCLM dims keepdim x) x := by
+      (reduceProdDerivCLM dims keepdim x) x := by
   have hc : ∀ o : (s.reduce dims keepdim).Coord,
       HasFDerivAt (fun y : Tensor ℝ s => (reduce .prod y dims keepdim) o)
         (∑ r, (∏ r' ∈ Finset.univ.erase r, x (s.reduceSource dims keepdim o r')) •
@@ -323,10 +224,10 @@ theorem hasFDerivAt_reduce_prod (x : Tensor ℝ s) :
     simpa only [reduce_prod_apply_eq_prod] using h
   refine (hasFDerivAt_of_coordinates (fun y : Tensor ℝ s => reduce .prod y dims keepdim) _ x
     hc).congr_fderiv ?_
-  refine ContinuousLinearMap.ext fun v => Rep.ext fun o => ?_
-  rw [assemble_apply, reduceProdCLM_apply, reduce_sum_apply_eq_sum, _root_.sum_apply]
+  refine ContinuousLinearMap.ext fun v => Tensor.ext fun o => ?_
+  rw [assemble_apply, reduceProdDerivCLM_apply, reduce_sum_apply_eq_sum, sum_apply]
   refine Finset.sum_congr rfl fun r _ => ?_
-  rw [_root_.smul_apply, coordinateCLM_apply, smul_eq_mul, Op.slopeCLM_apply,
+  rw [IsSMulApply.smul_apply, coordinateCLM_apply, smul_eq_mul, Op.slopeCLM_apply,
     reduceProdSlope_reduceSource]
 
 /-- Over the reals, the stored pullback of a product over `dims` at `x` scales the broadcast back
@@ -335,18 +236,12 @@ theorem reduceBackward_prod (x : Tensor ℝ s)
     (h : ReduceOp.prod = .max ∨ ReduceOp.prod = .min → ∀ d ∈ dims, 0 < s.extent d)
     (δ : Tensor ℝ (s.reduce dims keepdim)) :
     reduceBackward .prod x dims keepdim h δ =
-      Op.slopeCLM (reduceProdSlope dims keepdim x)
+      Tensor.slopeCLM (reduceProdSlope dims keepdim x)
         (broadcast δ s (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim)) := by
-  refine Rep.ext fun c => ?_
-  simp only [reduceBackward, Rep.get_ofFn, Op.slopeCLM_apply]
-  rw [mul_comm]
+  refine Tensor.ext fun c => ?_
+  simp only [reduceBackward, Tensor.get_ofCoordFn, Op.slopeCLM_apply]
+  rw [List.foldl_map, foldl_mul_ite_eq_prod, mul_comm]
   congr 1
-  have hfold := List.foldl_map (f := fun i => s.reduceSource dims keepdim
-      (broadcastSource (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c)
-      (Shape.Coord.unlinearize i))
-    (g := fun acc source => if source = c then acc else acc * x source)
-    (l := List.finRange (Shape.size (s.selectAxes dims))) (init := 1)
-  refine hfold.trans ((foldl_mul_ite_eq_prod _ _).trans ?_)
   refine ((Shape.Coord.equivFin _).symm.prod_comp (fun r =>
     if s.reduceSource dims keepdim (broadcastSource (s.reduceAxes dims keepdim)
       (s.reduce_broadcastDims dims keepdim) c) r = c then 1
@@ -354,15 +249,15 @@ theorem reduceBackward_prod (x : Tensor ℝ s)
       (s.reduce_broadcastDims dims keepdim) c) r))).trans ?_
   exact prod_fiber_ite_eq c _
 
-/-- Over the reals, a product over `dims` has at `x` the derivative `reduceProdCLM` and the stored
-pullback `reduceBackward .prod`. -/
+/-- Over the reals, a product over `dims` has at `x` the derivative `reduceProdDerivCLM` and the
+stored pullback `reduceBackward .prod`. -/
 theorem hasPullbackAt_reduce_prod (x : Tensor ℝ s) :
     HasPullbackAt (fun y : Tensor ℝ s => reduce .prod y dims keepdim)
-      (reduceProdCLM dims keepdim x) (fun δ => reduceBackward .prod x dims keepdim (by simp) δ)
+      (reduceProdDerivCLM dims keepdim x) (fun δ => reduceBackward .prod x dims keepdim (by simp) δ)
       x where
   hasFDerivAt := hasFDerivAt_reduce_prod dims keepdim x
   inner_eq u δ := by
-    rw [reduceProdCLM_apply, inner_reduce_sum_slopeCLM, reduceBackward_prod]
+    rw [reduceProdDerivCLM_apply, inner_reduce_sum_slopeCLM, reduceBackward_prod]
 
 end Prod
 
@@ -373,13 +268,13 @@ section Extremum
 variable (dims : List (Fin s.rank)) (keepdim : Bool)
 
 /-- Over the reals, an entry ties an extremum exactly when they are equal. -/
-private theorem extremumTie_real {a b : ℝ} : extremumTie a b = true ↔ a = b := by
-  simp [extremumTie]
+private theorem isExtremumTie_real {a b : ℝ} : isExtremumTie a b = true ↔ a = b := by
+  simp [isExtremumTie]
 
 /-- Over the reals, an entry ties a negated extremum exactly when its negation ties the
 extremum. -/
-private theorem extremumTie_neg (a b : ℝ) : extremumTie a (-b) = extremumTie (-a) b :=
-  Bool.eq_iff_iff.mpr (by rw [extremumTie_real, extremumTie_real]; exact neg_eq_iff_eq_neg.symm)
+private theorem isExtremumTie_neg (a b : ℝ) : isExtremumTie a (-b) = isExtremumTie (-a) b :=
+  Bool.eq_iff_iff.mpr (by rw [isExtremumTie_real, isExtremumTie_real]; exact neg_eq_iff_eq_neg.symm)
 
 /-- In a fiber whose entry read at `r` differs from all its other entries, exactly one entry ties
 the entry read at `r`. -/
@@ -389,16 +284,16 @@ private theorem countP_fiber_eq_one (x : Tensor ℝ s) (o : (s.reduce dims keepd
       x (s.reduceSource dims keepdim o r') ≠ x (s.reduceSource dims keepdim o r)) :
     ((List.finRange (Shape.size (s.selectAxes dims))).map fun i =>
         s.reduceSource dims keepdim o (Shape.Coord.unlinearize i)).countP
-      (fun source => extremumTie (x source) (x (s.reduceSource dims keepdim o r))) = 1 := by
+      (fun source => isExtremumTie (x source) (x (s.reduceSource dims keepdim o r))) = 1 := by
   have hunl : Shape.Coord.unlinearize (Shape.Coord.equivFin (s.selectAxes dims) r) = r :=
     (Shape.Coord.equivFin _).symm_apply_apply r
   rw [List.countP_map]
   refine (List.countP_congr fun i _ => ?_).trans (List.count_eq_one_of_mem
     (List.nodup_finRange _) (List.mem_finRange (Shape.Coord.equivFin (s.selectAxes dims) r)))
-  show extremumTie (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i)))
+  show isExtremumTie (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i)))
       (x (s.reduceSource dims keepdim o r)) = true ↔
     (i == Shape.Coord.equivFin (s.selectAxes dims) r) = true
-  rw [extremumTie_real, beq_iff_eq]
+  rw [isExtremumTie_real, beq_iff_eq]
   constructor
   · intro he
     by_contra hne
@@ -414,15 +309,15 @@ private theorem countP_fiber_eq_card (x : Tensor ℝ s) (o : (s.reduce dims keep
     (v : ℝ) :
     ((List.finRange (Shape.size (s.selectAxes dims))).map fun i =>
         s.reduceSource dims keepdim o (Shape.Coord.unlinearize i)).countP
-      (fun source => extremumTie (x source) v) =
+      (fun source => isExtremumTie (x source) v) =
       (Finset.univ.filter fun q => x (s.reduceSource dims keepdim o q) = v).card := by
   rw [List.countP_map]
   refine (List.countP_congr (q := fun i =>
     decide (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i)) = v))
     fun i _ => ?_).trans ?_
-  · show extremumTie (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))) v = true ↔
+  · show isExtremumTie (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))) v = true ↔
       decide (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i)) = v) = true
-    rw [extremumTie_real, decide_eq_true_iff]
+    rw [isExtremumTie_real, decide_eq_true_iff]
   · rw [← (List.nodup_finRange _).card_eq_countP (P := fun i =>
       x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i)) = v), List.toFinset_finRange]
     exact Finset.card_equiv (Shape.Coord.equivFin _).symm fun i => by
@@ -464,7 +359,7 @@ theorem reduce_max_apply_of_le (x : Tensor ℝ s) (hpos : ∀ d ∈ dims, 0 < s.
     fun i => by
       rw [hunl]
       exact hr _
-  rw [reduce_max_apply]
+  rw [reduce_max_apply_of_maximum_self fun _ => by rw [Context.maximum_real, max_self]]
   simp only [Context.maximum_real]
   rw [foldl_max_eq (fun i => x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))) _ hv
     _ _ (hv _) (Or.inl (List.mem_finRange _)), hunl]
@@ -486,9 +381,9 @@ derivative, the points of differentiability and the stored pullback of a minimum
 maximum at `-x`. -/
 theorem reduce_min_eq_neg (x : Tensor ℝ s) (hpos : ∀ d ∈ dims, 0 < s.extent d) :
     (reduce .min x dims keepdim fun _ => hpos) = -reduce .max (-x) dims keepdim fun _ => hpos := by
-  refine Rep.ext fun o => ?_
-  rw [Rep.neg_apply, reduce_min_apply, reduce_max_apply]
-  simp only [Context.minimum_real, Context.maximum_real, Rep.neg_apply]
+  refine Tensor.ext fun o => ?_
+  rw [Tensor.neg_apply, reduce_min_apply, reduce_max_apply]
+  simp only [Context.minimum_real, Context.maximum_real, Tensor.neg_apply]
   exact foldl_min_eq_neg _ _ _
 
 variable {dims keepdim} in
@@ -499,12 +394,12 @@ private theorem uniqueMin_iff {x : Tensor ℝ s} :
       x (s.reduceSource dims keepdim o r) < x (s.reduceSource dims keepdim o r')) ↔
     ∀ o, ∃ r, ∀ r', r' ≠ r →
       (-x) (s.reduceSource dims keepdim o r') < (-x) (s.reduceSource dims keepdim o r) := by
-  simp only [Rep.neg_apply, neg_lt_neg_iff]
+  simp only [Tensor.neg_apply, neg_lt_neg_iff]
 
-/-- The weight of the entry `c` in `reduceMaxCLM`, which is the derivative of a real maximum over
-`dims` at `x` when every fiber of `x` has a unique largest entry (`hasFDerivAt_reduce_max`): one if
-`x c` is larger than every other entry of the fiber of `c`, zero otherwise. At `-x` it weighs the
-unique smallest entries of `x`. -/
+/-- The weight of the entry `c` in `reduceMaxDerivCLM`, which is the derivative of a real maximum
+over `dims` at `x` when every fiber of `x` has a unique largest entry (`hasFDerivAt_reduce_max`):
+one if `x c` is larger than every other entry of the fiber of `c`, zero otherwise. At `-x` it weighs
+the unique smallest entries of `x`. -/
 noncomputable def reduceMaxSlope (x : Tensor ℝ s) (c : s.Coord) : ℝ :=
   if ∀ r, r ≠ listedCoord dims c → x (s.reduceSource dims keepdim
       (broadcastSource (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c) r) <
@@ -524,24 +419,24 @@ theorem reduceMaxSlope_reduceSource (x : Tensor ℝ s) (o : (s.reduce dims keepd
 derivative of the real maximum at inputs whose fibers have unique largest entries
 (`hasFDerivAt_reduce_max`). At `-x` it is the derivative of the real minimum at `x`
 (`hasFDerivAt_reduce_min`). -/
-noncomputable def reduceMaxCLM (x : Tensor ℝ s) :
+noncomputable def reduceMaxDerivCLM (x : Tensor ℝ s) :
     Tensor ℝ s →L[ℝ] Tensor ℝ (s.reduce dims keepdim) :=
-  (reduceSumCLM dims keepdim).comp (Op.slopeCLM (reduceMaxSlope dims keepdim x))
+  (reduceSumCLM dims keepdim).comp (Tensor.slopeCLM (reduceMaxSlope dims keepdim x))
 
-/-- `reduceMaxCLM dims keepdim x` applied to `v` is the sum over `dims` of `v` scaled entrywise by
-`reduceMaxSlope`. -/
-@[simp] theorem reduceMaxCLM_apply (x v : Tensor ℝ s) :
-    reduceMaxCLM dims keepdim x v =
-      reduce .sum (Op.slopeCLM (reduceMaxSlope dims keepdim x) v) dims keepdim :=
+/-- `reduceMaxDerivCLM dims keepdim x` applied to `v` is the sum over `dims` of `v` scaled entrywise
+by `reduceMaxSlope`. -/
+@[simp] theorem reduceMaxDerivCLM_apply (x v : Tensor ℝ s) :
+    reduceMaxDerivCLM dims keepdim x v =
+      reduce .sum (Tensor.slopeCLM (reduceMaxSlope dims keepdim x) v) dims keepdim :=
   rfl
 
 /-- At a real input each of whose fibers has an entry larger than all its other entries, the
-maximum over `dims` has derivative `reduceMaxCLM dims keepdim x`. -/
+maximum over `dims` has derivative `reduceMaxDerivCLM dims keepdim x`. -/
 theorem hasFDerivAt_reduce_max (x : Tensor ℝ s) (hpos : ∀ d ∈ dims, 0 < s.extent d)
     (hx : ∀ o, ∃ r, ∀ r', r' ≠ r →
       x (s.reduceSource dims keepdim o r') < x (s.reduceSource dims keepdim o r)) :
     HasFDerivAt (fun y : Tensor ℝ s => reduce .max y dims keepdim fun _ => hpos)
-      (reduceMaxCLM dims keepdim x) x := by
+      (reduceMaxDerivCLM dims keepdim x) x := by
   choose m hm using hx
   have hev : ∀ᶠ y in nhds x, ∀ o r, r ≠ m o →
       y (s.reduceSource dims keepdim o r) < y (s.reduceSource dims keepdim o (m o)) := by
@@ -551,30 +446,30 @@ theorem hasFDerivAt_reduce_max (x : Tensor ℝ s) (hpos : ∀ d ∈ dims, 0 < s.
     · exact ((coordinateCLM (s.reduceSource dims keepdim o r)).continuous.continuousAt.eventually_lt
         (coordinateCLM (s.reduceSource dims keepdim o (m o))).continuous.continuousAt
         (hm o r hr)).mono fun _ hy _ => hy
-  refine ((Rep.pullCLM fun o =>
+  refine ((Tensor.pullCLM fun o =>
     s.reduceSource dims keepdim o (m o)).hasFDerivAt.congr_of_eventuallyEq ?_).congr_fderiv ?_
   · filter_upwards [hev] with y hy
-    refine Rep.ext fun o => ?_
-    rw [Rep.pullCLM_apply, Rep.pull_apply]
+    refine Tensor.ext fun o => ?_
+    rw [Tensor.pullCLM_apply, Tensor.pull_apply]
     exact reduce_max_apply_of_lt dims keepdim y hpos o (m o) (hy o)
-  · refine ContinuousLinearMap.ext fun v => Rep.ext fun o => ?_
-    rw [Rep.pullCLM_apply, Rep.pull_apply, reduceMaxCLM_apply, reduce_sum_apply_eq_sum]
+  · refine ContinuousLinearMap.ext fun v => Tensor.ext fun o => ?_
+    rw [Tensor.pullCLM_apply, Tensor.pull_apply, reduceMaxDerivCLM_apply, reduce_sum_apply_eq_sum]
     refine Eq.trans ?_ (Fintype.sum_eq_single (m o) fun r hr => ?_).symm
     · rw [Op.slopeCLM_apply, reduceMaxSlope_reduceSource, ite_eq_left (hm o), one_mul]
     · rw [Op.slopeCLM_apply, reduceMaxSlope_reduceSource,
         ite_eq_right fun hall => lt_asymm (hm o r hr) (hall (m o) (Ne.symm hr)), zero_mul]
 
 /-- At a real input each of whose fibers has an entry smaller than all its other entries, the
-minimum over `dims` has derivative `reduceMaxCLM dims keepdim (-x)`. -/
+minimum over `dims` has derivative `reduceMaxDerivCLM dims keepdim (-x)`. -/
 theorem hasFDerivAt_reduce_min (x : Tensor ℝ s) (hpos : ∀ d ∈ dims, 0 < s.extent d)
     (hx : ∀ o, ∃ r, ∀ r', r' ≠ r →
       x (s.reduceSource dims keepdim o r) < x (s.reduceSource dims keepdim o r')) :
     HasFDerivAt (fun y : Tensor ℝ s => reduce .min y dims keepdim fun _ => hpos)
-      (reduceMaxCLM dims keepdim (-x)) x := by
+      (reduceMaxDerivCLM dims keepdim (-x)) x := by
   simp only [reduce_min_eq_neg dims keepdim _ hpos]
   refine ((hasFDerivAt_reduce_max dims keepdim (-x) hpos (uniqueMin_iff.mp
     hx)).comp x (hasFDerivAt_id x).neg).neg.congr_fderiv (ContinuousLinearMap.ext fun v => ?_)
-  simp only [_root_.neg_apply, ContinuousLinearMap.comp_apply, ContinuousLinearMap.id_apply,
+  simp only [IsNegApply.neg_apply, ContinuousLinearMap.comp_apply, ContinuousLinearMap.id_apply,
     map_neg, neg_neg]
 
 /-- Moving an input along the tensor that is one at the entry read at `o` and `r` and zero
@@ -632,7 +527,7 @@ theorem not_differentiableAt_reduce_max (x : Tensor ℝ s) (hpos : ∀ d ∈ dim
       (DifferentiableAt.fun_comp' (f := fun t : ℝ => x + t • e) (0 : ℝ) hd0
         hl)).congr_of_eventuallyEq (Filter.Eventually.of_forall fun t => (hline t).symm)
   refine not_differentiableAt_abs_zero ?_
-  have habs : (_root_.abs : ℝ → ℝ) = fun t =>
+  have habs : ((fun t => |t|) : ℝ → ℝ) = fun t =>
       2 * (x (s.reduceSource dims keepdim o r) + max t 0) -
         2 * x (s.reduceSource dims keepdim o r) - t := funext fun t => by
     rcases le_total 0 t with ht | ht
@@ -640,6 +535,7 @@ theorem not_differentiableAt_reduce_max (x : Tensor ℝ s) (hpos : ∀ d ∈ dim
       ring
     · rw [abs_of_nonpos ht, max_eq_right ht]
       ring
+  show DifferentiableAt ℝ (fun t : ℝ => |t|) 0
   rw [habs]
   exact ((hg.const_mul 2).sub_const _).sub differentiableAt_id
 
@@ -663,8 +559,8 @@ theorem not_differentiableAt_reduce_min (x : Tensor ℝ s) (hpos : ∀ d ∈ dim
     ¬ DifferentiableAt ℝ (fun y : Tensor ℝ s => reduce .min y dims keepdim fun _ => hpos) x := by
   rw [differentiableAt_reduce_min_iff_max]
   exact not_differentiableAt_reduce_max dims keepdim (-x) hpos o hne
-    (fun q => by simpa only [Rep.neg_apply, neg_le_neg_iff] using hle q)
-    (by simp only [Rep.neg_apply, heq])
+    (fun q => by simpa only [Tensor.neg_apply, neg_le_neg_iff] using hle q)
+    (by simp only [Tensor.neg_apply, heq])
 
 variable {dims keepdim} in
 /-- A real maximum over `dims` is differentiable at `x` exactly when every fiber of `x` has an
@@ -697,18 +593,18 @@ private theorem reduceBackward_max_apply (x : Tensor ℝ s)
     (h : ReduceOp.max = .max ∨ ReduceOp.max = .min → ∀ d ∈ dims, 0 < s.extent d)
     (δ : Tensor ℝ (s.reduce dims keepdim)) (c : s.Coord) :
     reduceBackward .max x dims keepdim h δ c =
-      if extremumTie (x c) (broadcast (reduce .max x dims keepdim fun _ => h (Or.inl rfl)) s
+      if isExtremumTie (x c) (broadcast (reduce .max x dims keepdim fun _ => h (Or.inl rfl)) s
           (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c) then
-        Context.divNat
+        Algebraic.divNat
           (broadcast δ s (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c)
           (((List.finRange (Shape.size (s.selectAxes dims))).map fun i =>
               s.reduceSource dims keepdim (broadcastSource (s.reduceAxes dims keepdim)
                 (s.reduce_broadcastDims dims keepdim) c) (Shape.Coord.unlinearize i)).countP
-            fun source => extremumTie (x source)
+            fun source => isExtremumTie (x source)
               (broadcast (reduce .max x dims keepdim fun _ => h (Or.inl rfl)) s
                 (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c))
       else 0 :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 /-- An entry of the stored pullback of a real minimum, with the fiber read through
 `broadcastSource`. -/
@@ -716,18 +612,18 @@ private theorem reduceBackward_min_apply (x : Tensor ℝ s)
     (h : ReduceOp.min = .max ∨ ReduceOp.min = .min → ∀ d ∈ dims, 0 < s.extent d)
     (δ : Tensor ℝ (s.reduce dims keepdim)) (c : s.Coord) :
     reduceBackward .min x dims keepdim h δ c =
-      if extremumTie (x c) (broadcast (reduce .min x dims keepdim fun _ => h (Or.inr rfl)) s
+      if isExtremumTie (x c) (broadcast (reduce .min x dims keepdim fun _ => h (Or.inr rfl)) s
           (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c) then
-        Context.divNat
+        Algebraic.divNat
           (broadcast δ s (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c)
           (((List.finRange (Shape.size (s.selectAxes dims))).map fun i =>
               s.reduceSource dims keepdim (broadcastSource (s.reduceAxes dims keepdim)
                 (s.reduce_broadcastDims dims keepdim) c) (Shape.Coord.unlinearize i)).countP
-            fun source => extremumTie (x source)
+            fun source => isExtremumTie (x source)
               (broadcast (reduce .min x dims keepdim fun _ => h (Or.inr rfl)) s
                 (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim) c))
       else 0 :=
-  Rep.get_ofFn _ c
+  Tensor.get_ofCoordFn _ c
 
 /-- Over the reals, the stored pullback of a minimum over `dims` at `x` is the stored pullback of
 the maximum at `-x`. -/
@@ -736,9 +632,9 @@ theorem reduceBackward_min_eq_neg (x : Tensor ℝ s)
     (δ : Tensor ℝ (s.reduce dims keepdim)) :
     reduceBackward .min x dims keepdim h δ =
       reduceBackward .max (-x) dims keepdim (fun _ => h (Or.inr rfl)) δ := by
-  refine Rep.ext fun c => ?_
+  refine Tensor.ext fun c => ?_
   rw [reduceBackward_min_apply, reduceBackward_max_apply, reduce_min_eq_neg]
-  simp only [broadcast_eq_pull, Rep.pull_apply, Rep.neg_apply, extremumTie_neg]
+  simp only [broadcast_eq_pull, Tensor.pull_apply, Tensor.neg_apply, isExtremumTie_neg]
 
 /-- At every real input, the stored pullback of a maximum over `dims` gives the entry read at `o`
 and `r` the gradient at `o` divided by the number of entries of the fiber of `o` equal to it when it
@@ -753,7 +649,7 @@ theorem reduceBackward_max_reduceSource (x : Tensor ℝ s)
           x (s.reduceSource dims keepdim o q) = x (s.reduceSource dims keepdim o r)).card
       else 0 := by
   rw [reduceBackward_max_apply]
-  simp only [broadcast_eq_pull, Rep.pull_apply, broadcastSource_reduceSource]
+  simp only [broadcast_eq_pull, Tensor.pull_apply, broadcastSource_reduceSource]
   obtain ⟨m, -, hm⟩ := Finset.exists_max_image Finset.univ
     (fun q => x (s.reduceSource dims keepdim o q))
     ⟨Shape.Coord.unlinearize ⟨0, Shape.size_selectAxes_pos (h (Or.inl rfl))⟩, Finset.mem_univ _⟩
@@ -763,10 +659,10 @@ theorem reduceBackward_max_reduceSource (x : Tensor ℝ s)
   by_cases hr : ∀ q, x (s.reduceSource dims keepdim o q) ≤ x (s.reduceSource dims keepdim o r)
   · have he : x (s.reduceSource dims keepdim o r) = x (s.reduceSource dims keepdim o m) :=
       le_antisymm (hm r (Finset.mem_univ _)) (hr m)
-    rw [ite_eq_left (extremumTie_real.mpr he), ite_eq_left hr, he]
-  · have hne : ¬extremumTie (x (s.reduceSource dims keepdim o r))
+    rw [ite_eq_left (isExtremumTie_real.mpr he), ite_eq_left hr, he]
+  · have hne : ¬isExtremumTie (x (s.reduceSource dims keepdim o r))
         (x (s.reduceSource dims keepdim o m)) = true := fun ht =>
-      hr fun q => (hm q (Finset.mem_univ _)).trans_eq (extremumTie_real.mp ht).symm
+      hr fun q => (hm q (Finset.mem_univ _)).trans_eq (isExtremumTie_real.mp ht).symm
     rw [ite_eq_right hne, ite_eq_right hr]
 
 /-- At every real input, the stored pullback of a minimum over `dims` gives the entry read at `o`
@@ -782,7 +678,7 @@ theorem reduceBackward_min_reduceSource (x : Tensor ℝ s)
           x (s.reduceSource dims keepdim o q) = x (s.reduceSource dims keepdim o r)).card
       else 0 := by
   rw [reduceBackward_min_eq_neg, reduceBackward_max_reduceSource]
-  simp only [Rep.neg_apply, neg_le_neg_iff, neg_inj]
+  simp only [Tensor.neg_apply, neg_le_neg_iff, neg_inj]
 
 /-- At a real input each of whose fibers has an entry larger than all its other entries, the
 stored pullback of a maximum over `dims` scales the broadcast back of the gradient entrywise by
@@ -793,49 +689,49 @@ theorem reduceBackward_max (x : Tensor ℝ s)
       x (s.reduceSource dims keepdim o r') < x (s.reduceSource dims keepdim o r))
     (δ : Tensor ℝ (s.reduce dims keepdim)) :
     reduceBackward .max x dims keepdim h δ =
-      Op.slopeCLM (reduceMaxSlope dims keepdim x)
+      Tensor.slopeCLM (reduceMaxSlope dims keepdim x)
         (broadcast δ s (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim)) := by
   choose m hm using hx
-  refine Rep.ext fun c => ?_
+  refine Tensor.ext fun c => ?_
   obtain ⟨o, r, rfl⟩ : ∃ o r, s.reduceSource dims keepdim o r = c :=
     ⟨_, _, reduceSource_broadcastSource_listedCoord c⟩
   rw [reduceBackward_max_apply, Op.slopeCLM_apply]
-  simp only [broadcast_eq_pull, Rep.pull_apply, broadcastSource_reduceSource]
+  simp only [broadcast_eq_pull, Tensor.pull_apply, broadcastSource_reduceSource]
   rw [reduce_max_apply_of_lt dims keepdim x (h (Or.inl rfl)) o (m o) (hm o),
     reduceMaxSlope_reduceSource]
   by_cases hr : r = m o
   · subst hr
-    rw [ite_eq_left (extremumTie_real.mpr rfl), ite_eq_left (hm o),
+    rw [ite_eq_left (isExtremumTie_real.mpr rfl), ite_eq_left (hm o),
       countP_fiber_eq_one dims keepdim x o (m o) fun r' hr' => (hm o r' hr').ne,
       Context.divNat_real, Nat.cast_one, div_one, one_mul]
-  · rw [ite_eq_right fun ht => (hm o r hr).ne (extremumTie_real.mp ht),
+  · rw [ite_eq_right fun ht => (hm o r hr).ne (isExtremumTie_real.mp ht),
       ite_eq_right fun hall => lt_asymm (hm o r hr) (hall (m o) (Ne.symm hr)), zero_mul]
 
 /-- Over the reals, a maximum over `dims` at an input each of whose fibers has an entry larger than
-all its other entries has the derivative `reduceMaxCLM` and the stored pullback
+all its other entries has the derivative `reduceMaxDerivCLM` and the stored pullback
 `reduceBackward .max`. -/
 theorem hasPullbackAt_reduce_max (x : Tensor ℝ s) (hpos : ∀ d ∈ dims, 0 < s.extent d)
     (hx : ∀ o, ∃ r, ∀ r', r' ≠ r →
       x (s.reduceSource dims keepdim o r') < x (s.reduceSource dims keepdim o r)) :
     HasPullbackAt (fun y : Tensor ℝ s => reduce .max y dims keepdim fun _ => hpos)
-      (reduceMaxCLM dims keepdim x)
+      (reduceMaxDerivCLM dims keepdim x)
       (fun δ => reduceBackward .max x dims keepdim (fun _ => hpos) δ) x where
   hasFDerivAt := hasFDerivAt_reduce_max dims keepdim x hpos hx
   inner_eq u δ := by
-    rw [reduceMaxCLM_apply, inner_reduce_sum_slopeCLM, reduceBackward_max dims keepdim x _ hx]
+    rw [reduceMaxDerivCLM_apply, inner_reduce_sum_slopeCLM, reduceBackward_max dims keepdim x _ hx]
 
 /-- Over the reals, a minimum over `dims` at an input each of whose fibers has an entry smaller
-than all its other entries has the derivative `reduceMaxCLM` at `-x` and the stored pullback
+than all its other entries has the derivative `reduceMaxDerivCLM` at `-x` and the stored pullback
 `reduceBackward .min`. -/
 theorem hasPullbackAt_reduce_min (x : Tensor ℝ s) (hpos : ∀ d ∈ dims, 0 < s.extent d)
     (hx : ∀ o, ∃ r, ∀ r', r' ≠ r →
       x (s.reduceSource dims keepdim o r) < x (s.reduceSource dims keepdim o r')) :
     HasPullbackAt (fun y : Tensor ℝ s => reduce .min y dims keepdim fun _ => hpos)
-      (reduceMaxCLM dims keepdim (-x))
+      (reduceMaxDerivCLM dims keepdim (-x))
       (fun δ => reduceBackward .min x dims keepdim (fun _ => hpos) δ) x where
   hasFDerivAt := hasFDerivAt_reduce_min dims keepdim x hpos hx
   inner_eq u δ := by
-    rw [reduceMaxCLM_apply, inner_reduce_sum_slopeCLM, reduceBackward_min_eq_neg,
+    rw [reduceMaxDerivCLM_apply, inner_reduce_sum_slopeCLM, reduceBackward_min_eq_neg,
       reduceBackward_max dims keepdim (-x) _ (uniqueMin_iff.mp hx)]
 
 end Extremum
@@ -849,7 +745,7 @@ variable {α : Type} [Storage α] [AddCommMonoid α]
 /-- Over a commutative additive monoid, an entry of `cumsum x dim` is the sum of the entries of
 its fiber along `dim` with index at most its own. -/
 theorem cumsum_apply_eq_sum (x : Tensor α s) (dim : Fin s.rank) (c : s.Coord) :
-    cumsum x dim c = ∑ i, if i ≤ Shape.Coord.get c dim then x (Shape.Coord.update c dim i)
+    (cumsum x dim) c = ∑ i, if i ≤ Shape.Coord.get c dim then x (Shape.Coord.update c dim i)
       else 0 := by
   have hfold : ∀ {n : Nat} (f : Fin n → α),
       (List.finRange n).foldl (fun acc i => acc + f i) 0 = ∑ i, f i := fun f => by
@@ -905,11 +801,11 @@ end Cumsum
 noncomputable def cumsumCLM (dim : Fin s.rank) : Tensor ℝ s →L[ℝ] Tensor ℝ s :=
   LinearMap.toContinuousLinearMap
     { toFun := fun x => cumsum x dim
-      map_add' := fun x y => Rep.ext fun c => by
+      map_add' := fun x y => Tensor.ext fun c => by
         simp only [cumsum_apply_eq_sum, Tensor.add_apply, ← Finset.sum_add_distrib, ite_add_ite,
           add_zero]
-      map_smul' := fun a x => Rep.ext fun c => by
-        simp only [cumsum_apply_eq_sum, Rep.smul_apply, RingHom.id_apply, smul_eq_mul,
+      map_smul' := fun a x => Tensor.ext fun c => by
+        simp only [cumsum_apply_eq_sum, Tensor.smul_apply, RingHom.id_apply, smul_eq_mul,
           Finset.mul_sum, mul_ite, mul_zero] }
 
 /-- `cumsumCLM dim` applied to `x` is `cumsum x dim`. -/
@@ -957,7 +853,7 @@ theorem reduce_sum (dims : List (Fin s.rank)) (keepdim : Bool) (hf : HasPullback
 @[fun_prop]
 theorem reduce_prod (dims : List (Fin s.rank)) (keepdim : Bool) (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => Tensor.reduce .prod (f y) dims keepdim)
-      ((reduceProdCLM dims keepdim (f x)).comp Df)
+      ((reduceProdDerivCLM dims keepdim (f x)).comp Df)
       (fun δ => bf (Tensor.reduceBackward .prod (f x) dims keepdim (by simp) δ)) x :=
   (hasPullbackAt_reduce_prod dims keepdim (f x)).comp hf
 
@@ -970,7 +866,7 @@ theorem reduce_max (dims : List (Fin s.rank)) (keepdim : Bool)
       f x (s.reduceSource dims keepdim o r') < f x (s.reduceSource dims keepdim o r))
     (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => Tensor.reduce .max (f y) dims keepdim fun _ => hpos)
-      ((reduceMaxCLM dims keepdim (f x)).comp Df)
+      ((reduceMaxDerivCLM dims keepdim (f x)).comp Df)
       (fun δ => bf (Tensor.reduceBackward .max (f x) dims keepdim (fun _ => hpos) δ)) x :=
   (hasPullbackAt_reduce_max dims keepdim (f x) hpos hx).comp hf
 
@@ -983,7 +879,7 @@ theorem reduce_min (dims : List (Fin s.rank)) (keepdim : Bool)
       f x (s.reduceSource dims keepdim o r) < f x (s.reduceSource dims keepdim o r'))
     (hf : HasPullbackAt f Df bf x) :
     HasPullbackAt (fun y => Tensor.reduce .min (f y) dims keepdim fun _ => hpos)
-      ((reduceMaxCLM dims keepdim (-f x)).comp Df)
+      ((reduceMaxDerivCLM dims keepdim (-f x)).comp Df)
       (fun δ => bf (Tensor.reduceBackward .min (f x) dims keepdim (fun _ => hpos) δ)) x :=
   (hasPullbackAt_reduce_min dims keepdim (f x) hpos hx).comp hf
 
@@ -1007,6 +903,8 @@ theorem cumsum (dim : Fin s.rank) (hf : HasPullbackAt f Df bf x) :
 
 end HasPullbackAt
 
+namespace Op
+
 /-! ## Certificates -/
 
 /-- The backward of `Op.cumsum dim order` is the adjoint of the derivative of its forward at every
@@ -1022,7 +920,7 @@ theorem cumsum_backward_eq_adjoint {s : Shape} (dim : Fin s.rank) (order : Tenso
       (fderiv ℝ (fun x' =>
         (((Op.cumsum dim order).rule? (α := ℝ)
           |>.get (by cases order <;> rfl)).forward (x', ())).1) x).adjoint δ := by
-  op_deriv [Tensor.scanIn_add_real _ dim hcov]
+  op_deriv [Tensor.cumsum_eq_leftFold_real _ dim hcov]
 
 /-- The backward of `Op.mean dims keepdim order` is the adjoint of the derivative of its forward
 at every input, in every order that covers the fiber. -/
@@ -1038,7 +936,7 @@ theorem mean_backward_eq_adjoint {s : Shape} (dims : List (Fin s.rank)) (keepdim
       (fderiv ℝ (fun x' =>
         (((Op.mean dims keepdim order).rule? (α := ℝ)
           |>.get (by cases order <;> rfl)).forward (x', ())).1) x).adjoint δ := by
-  op_deriv [Tensor.meanIn_real _ dims keepdim hcov]
+  op_deriv [Tensor.mean_eq_leftFold_real _ dims keepdim hcov]
 
 /-- The backward of `Op.reduce op dims keepdim h order` is the adjoint of the derivative of its
 forward at `x`, in every order that covers the fiber, for a sum or a product at every input. For a
@@ -1066,18 +964,18 @@ theorem reduce_backward_eq_adjoint {s : Shape} (op : Tensor.ReduceOp) (dims : Li
   simp only [Op.rule?_reduce, Option.get_some]
   cases op with
   | sum =>
-    simp only [Tensor.reduceIn_sum_real _ dims keepdim hcov]
-    apply HasPullbackAt.differentiableAt_and
+    simp only [Tensor.reduce_sum_eq_leftFold_real _ dims keepdim hcov]
+    apply HasPullbackAt.derivCert
     · fun_prop
     · rfl
-  | prod => op_deriv [Tensor.reduceIn_prod_real _ dims keepdim hcov]
+  | prod => op_deriv [Tensor.reduce_prod_eq_leftFold_real _ dims keepdim hcov]
   | max =>
-    simp only [Tensor.reduceIn_max_real _ dims keepdim (h (Or.inl rfl)) hcov]
-    exact HasPullbackAt.differentiableAt_and
+    simp only [Tensor.reduce_max_eq_leftFold_real _ dims keepdim (h (Or.inl rfl)) hcov]
+    exact HasPullbackAt.derivCert
       (Tensor.hasPullbackAt_reduce_max dims keepdim x (h (Or.inl rfl)) (hmax rfl)) rfl
   | min =>
-    simp only [Tensor.reduceIn_min_real _ dims keepdim (h (Or.inr rfl)) hcov]
-    exact HasPullbackAt.differentiableAt_and
+    simp only [Tensor.reduce_min_eq_leftFold_real _ dims keepdim (h (Or.inr rfl)) hcov]
+    exact HasPullbackAt.derivCert
       (Tensor.hasPullbackAt_reduce_min dims keepdim x (h (Or.inr rfl)) (hmin rfl)) rfl
 
 /-- At every real input, the stored backward of a maximum (a minimum) over `dims` gives the entry
@@ -1086,7 +984,7 @@ when it is a largest (smallest) entry of that fiber, and zero otherwise. At a ti
 thus split `δ o` evenly, so `x = (1, 1)` reduced over its one axis with `δ = 1` gets
 `(1 / 2, 1 / 2)`. -/
 @[op_cert TorchLean.Op.reduce convention]
-theorem Op.reduce_backward_eq {s : Shape} (op : Tensor.ReduceOp) (dims : List (Fin s.rank))
+theorem reduce_backward_eq {s : Shape} (op : Tensor.ReduceOp) (dims : List (Fin s.rank))
     (keepdim : Bool) (h : op = .max ∨ op = .min → ∀ d ∈ dims, 0 < s.extent d)
     (order : Tensor.ReduceOrder) (x : Tensor ℝ s)
     (δ : Tensor ℝ (s.reduce dims keepdim)) (o : (s.reduce dims keepdim).Coord)
@@ -1113,5 +1011,39 @@ theorem Op.reduce_backward_eq {s : Shape} (op : Tensor.ReduceOp) (dims : List (F
     exact Tensor.reduceBackward_max_reduceSource dims keepdim x h δ o r
   · rintro rfl
     exact Tensor.reduceBackward_min_reduceSource dims keepdim x h δ o r
+
+/-- The forward-mode rule of a sum over `dims` is adjoint to its pullback, in every order that
+covers the fiber. -/
+@[op_cert TorchLean.Op.reduce algebraic]
+theorem reduce_sum_jvp_adjoint {s : Shape} (dims : List (Fin s.rank)) (keepdim : Bool)
+    (order : Tensor.ReduceOrder) (hcov : order.Covers (Shape.size (s.selectAxes dims)))
+    (x dx : Tensor ℝ s) (δ : Tensor ℝ (s.reduce dims keepdim)) :
+    let rule := (Op.reduce .sum dims keepdim (fun h => absurd h (by decide)) order).rule? (α := ℝ)
+      |>.get (by cases order <;> rfl)
+    Tensor.dotProduct ((rule.jvp?.get rfl) (x, ()) (dx, ())).1 δ =
+      Tensor.dotProduct dx (rule.backward (x, ()) (δ, ())).1 := by
+  intro rule
+  show Tensor.dotProduct (Tensor.reduce .sum dx dims keepdim (order := order)) δ =
+    Tensor.dotProduct dx
+      (Tensor.broadcast δ s (s.reduceAxes dims keepdim) (s.reduce_broadcastDims dims keepdim))
+  rw [Tensor.reduce_sum_eq_leftFold_real _ dims keepdim hcov, Tensor.dot_eq_inner,
+    Tensor.dot_eq_inner, Tensor.inner_reduce_sum]
+
+/-- The forward-mode rule of a mean over `dims` is adjoint to its pullback, in every order that
+covers the fiber. -/
+@[op_cert TorchLean.Op.mean algebraic]
+theorem mean_jvp_adjoint {s : Shape} (dims : List (Fin s.rank)) (keepdim : Bool)
+    (order : Tensor.ReduceOrder) (hcov : order.Covers (Shape.size (s.selectAxes dims)))
+    (x dx : Tensor ℝ s) (δ : Tensor ℝ (s.reduce dims keepdim)) :
+    let rule := (Op.mean dims keepdim order).rule? (α := ℝ) |>.get (by cases order <;> rfl)
+    Tensor.dotProduct ((rule.jvp?.get rfl) (x, ()) (dx, ())).1 δ =
+      Tensor.dotProduct dx (rule.backward (x, ()) (δ, ())).1 := by
+  intro rule
+  show Tensor.dotProduct (Tensor.mean dx dims keepdim order) δ =
+    Tensor.dotProduct dx (Tensor.meanBackward dims keepdim δ)
+  rw [Tensor.mean_eq_leftFold_real _ dims keepdim hcov, Tensor.dot_eq_inner,
+    Tensor.dot_eq_inner, Tensor.inner_mean]
+
+end Op
 
 end TorchLean

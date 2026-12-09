@@ -26,7 +26,6 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Analysis.StandardModel
 public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Real
 public import FloatLib.Numerics.MixedError.Basic
 public import TorchLean.Verify.RuntimeApprox.Constants
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
 public import TorchLean.Verify.RuntimeApprox.NF.CROWN
 public import TorchLean.Verify.NumericalCertificate
 public import TorchLean.Verify.Floats.IEEE754.Expressions
@@ -37,14 +36,10 @@ public import TorchLean.Verify.RuntimeApprox.NF.Normalization
 public import TorchLean.Verify.RuntimeApprox.NF.Optimizers
 public import TorchLean.Verify.RuntimeApprox.NF.ReductionOps
 public import TorchLean.Verify.Floats.IEEE754.Reductions
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Autograd -- shake: keep
 public import TorchLean.Verify.RuntimeApprox.TransformerBlock
-public import TorchLean.Verify.RuntimeApprox.Roundoff.SoftmaxShift
 public import TorchLean.Tensor.Layers.Loss.Axis
 public import TorchLean.NN.Models.GradientBoostedTrees
 import FloatLib.Numerics.Enclosure.Elementary.Proof
-import TorchLean.NN.Softmax.Correctness
-import TorchLean.Verify.RuntimeApprox.Roundoff.CrossEntropy
 import TorchLean.NN.Loss.Clamp
 import TorchLean.NN.Loss.Cosine
 public import FloatLib.Tactic.Numerics.Attribute
@@ -64,9 +59,6 @@ in IEEE formats and theorems about the stable formulas TorchLean computes.
   log-probability, the loss and the target gradient come out zero. `SoftmaxCrossEntropy` runs
   TorchLean's operators on the example in native `Float32` as part of `lake test`, and
   `SoftmaxCollapse` proves the collapse.
-* `SoftmaxSign`: under conditions on the computed values, the stable cross-entropy gradient of a
-  one-hot target over two or more classes is negative at the target and nonnegative elsewhere, in
-  every IEEE format and at every length.
 * `Cancellation`: the cosine loss `1 - p̂ · t̂` and the Gini impurity `1 - Σ p²` cancel
   catastrophically, which the stable formulas avoid.
 * `Clamp`: at the upper clamp the standard cross-entropy of probabilities and binary
@@ -77,12 +69,18 @@ in IEEE formats and theorems about the stable formulas TorchLean computes.
   nonpositive epsilon, although the stable formula holds there. `cosineLoss` uses the stable
   formula whenever both norms are positive and above their floors.
 * `Variance`: in binary16 the two-pass variance of `[181, -1447/8]` overflows although the
-  variance is about `32738.4`. `Tensor.var` recomputes it from the halved entries.
+  population variance is about `32738.4`. `Tensor.var` recomputes it from the halved entries.
+
+`TorchLeanExamples.DeepDives.Floats.RoundingBugs.SoftmaxSign`, in its own module, proves that
+under conditions on the computed values the stable cross-entropy gradient of a one-hot target over
+two or more classes is negative at the target and nonnegative elsewhere, in every IEEE format and
+at every length.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Examples
+namespace TorchLeanExamples.DeepDives.Floats.RoundingBugs
+open TorchLean
 
 /-!
 ## Softmax and cross-entropy at large margins
@@ -106,7 +104,7 @@ section
 
 open Tensor
 open FloatLib.Floats FloatLib.Numerics
-open Softmax (maxShiftedExpVec maxVec)
+open Softmax (maxVec)
 
 /-- Fail with `label` unless `condition` holds. -/
 def SoftmaxCrossEntropy.expect (label : String) (condition : Bool) : IO Unit := do
@@ -115,14 +113,18 @@ def SoftmaxCrossEntropy.expect (label : String) (condition : Bool) : IO Unit := 
 
 /-! ## Standard formulas
 
-These formulas divide the max-shifted exponentials of `Softmax.maxShiftedExpVec` by their
-rounded sum and take the logarithm of that sum. -/
+These formulas divide the max-shifted exponentials `maxShiftedExpVec` by their rounded sum and
+take the logarithm of that sum. -/
 
 namespace StandardSoftmax
 
 section
 
 variable {α : Type} [Storage α] [Context α]
+
+/-- The exponentials of a vector shifted by its maximum `Softmax.maxVec`. -/
+def maxShiftedExpVec {n : Nat} (t : Tensor α [Nat.succ n]) : Tensor α [Nat.succ n] :=
+  Tensor.exp (t - Tensor.full _ (maxVec t).item)
 
 /-- Standard vector softmax: max-shifted exponentials divided by their rounded sum. -/
 def softmaxVec {n : Nat} (t : Tensor α [n]) : Tensor α [n] :=
@@ -137,27 +139,10 @@ def softmaxVec {n : Nat} (t : Tensor α [n]) : Tensor α [n] :=
 def softmaxInnermost : {s : Shape} → Tensor α s → Tensor α s :=
   Tensor.lastAxisMap 1 fun _ => softmaxVec
 
-/-- Standard last-axis softmax VJP, `y * (dY - <dY, y>)`, without centering the upstream. -/
-def softmaxInnermostBackward : {s : Shape} → Tensor α s → Tensor α s → Tensor α s
-  | .scalar, _x, _dY => Tensor.scalar 0
-  | .dim n .scalar, x, dY =>
-      let y := softmaxVec (α := α) (n := n) x
-      let s : α := Tensor.sum (dY * y)
-      y * (dY - Tensor.full _ s)
-  | .dim n inner, x, dY =>
-      Tensor.dim fun i : Fin n =>
-        softmaxInnermostBackward (s := inner)
-          (Tensor.unstack x i) (Tensor.unstack dY i)
-
 /-- Standard softmax along `axis`. -/
 def softmax {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s]
     (x : Tensor α s) : Tensor α s :=
   Tensor.alongAxis ⟨axis, Shape.AxisInBounds.proof⟩ (fun x => softmaxInnermost x) x
-
-/-- Standard softmax VJP along `axis`. -/
-def softmaxBackward {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s]
-    (x dY : Tensor α s) : Tensor α s :=
-  Tensor.alongAxis₂ ⟨axis, Shape.AxisInBounds.proof⟩ softmaxInnermostBackward x dY
 
 /-- Standard vector log-softmax: the shifted logits minus the logarithm of the rounded sum. -/
 def logSoftmaxVec {n : Nat} (t : Tensor α [n]) : Tensor α [n] :=
@@ -201,7 +186,7 @@ def crossEntropyLogitsDeriv {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s]
       (Shape.reduce_singleton _ _)
   let grad := (probs *
     Tensor.broadcast targetMass s _ (s.eraseIdx_broadcastDims axis)) - target
-  Tensor.scale grad (Context.divNat 1 (axisMeanDenom s ⟨axis, Shape.AxisInBounds.proof⟩))
+  Tensor.scale grad (Algebraic.divNat 1 (axisMeanDenominator s ⟨axis, Shape.AxisInBounds.proof⟩))
 
 end StandardSoftmax
 
@@ -294,7 +279,7 @@ def SoftmaxCrossEntropy.checkCollapse (precision : Precision α) : IO Unit := do
     (precision.near (Tensor.crossEntropy .logits z t ⟨0, Nat.one_pos⟩) normalizer)
   expect s!"{precision.name} cross-entropy keeps the target gradient"
     (precision.nearAll
-      (Tensor.scale (Tensor.crossEntropyBackward .logits z t ⟨0, Nat.one_pos⟩) 1) fun i =>
+      (Tensor.scale (Tensor.crossEntropyBackwardInput .logits z t ⟨0, Nat.one_pos⟩) 1) fun i =>
       if i = 0 then -2 * e / (1 + 2 * e) else e / (1 + 2 * e))
 
 end Collapse
@@ -331,8 +316,8 @@ end
 ## Softmax Collapse, checked by the kernel
 
 `SoftmaxCrossEntropy` runs the Softmax Collapse example of Barron, Gnanapragasam and Tschannen
-in native `Float32`. Here the same example in FloatLib binary32, and its bfloat16 and binary64
-counterparts, are theorems.
+in native `Float32`. This section states the same example in FloatLib binary32, and its bfloat16
+and binary64 counterparts, as theorems.
 
 At logits `[m, -m, -m]` with target `0`, the target gradient of the real cross-entropy is `-c`,
 where `c = 2 exp (-2 m) / (1 + 2 exp (-2 m))` (`gradient_real`). The standard formulas of
@@ -343,7 +328,7 @@ target log-probability, loss and target gradient decode to zero, and an absolute
 about one machine epsilon accepts the zero gradient. The mixed bound
 `MixedError · (-c) (32 u) (32 η)`, which adds 32 units of the format's underflow allowance `η` to
 the relative tolerance of `SoftmaxCrossEntropy`, rejects it and accepts the target gradient of
-`Tensor.crossEntropyBackward .logits`, which is finite and negative.
+`Tensor.crossEntropyBackwardInput .logits`, which is finite and negative.
 
 The kernel evaluates the floating-point formulas with the `MathFunctions` and `Context`
 instances of each format. In these IEEE formats `exp`, `log`, `log1p` and `expm1` are FloatLib's
@@ -377,9 +362,9 @@ def standardGradient (m : α) : α :=
   (StandardSoftmax.crossEntropyLogitsDeriv 0 (logits m)
     SoftmaxCrossEntropy.target).getScalar 0
 
-/-- The target entry of `Tensor.crossEntropyBackward .logits` at `logits m`. -/
+/-- The target entry of `Tensor.crossEntropyBackwardInput .logits` at `logits m`. -/
 def gradient (m : α) : α :=
-  (Tensor.crossEntropyBackward .logits (logits m) SoftmaxCrossEntropy.target ⟨0,
+  (Tensor.crossEntropyBackwardInput .logits (logits m) SoftmaxCrossEntropy.target ⟨0,
       by exact Nat.zero_lt_succ _⟩).getScalar 0
 
 end Formulas
@@ -392,12 +377,13 @@ noncomputable def tailMass (gap : ℝ) : ℝ :=
 /-- Over the reals, the target gradient at `logits m` is `-tailProbability (2 * m)`. -/
 theorem gradient_real (m : ℝ) : gradient m = -tailMass (2 * m) := by
   have connected := congrArg (fun value : Vec 3 => value 0)
-    (Tensor.getScalarE_logSoftmaxBackward (logits m)
+    (Tensor.vectorToVec_logSoftmaxBackward (logits m)
       (Tensor.map (fun x => -x) SoftmaxCrossEntropy.target))
   have coordinate : gradient m = -1 + Real.exp m / (Real.exp m + 2 * Real.exp (-m)) := by
-    have hdenom : axisMeanDenom [3] ⟨0, Shape.AxisInBounds.proof⟩ = 1 := rfl
-    simp only [gradient, Tensor.crossEntropyBackward, CrossEntropy.logProbs_real, reduceIte, hdenom]
-    simp [Vec.logSoftmaxVJP, Vec.softmax, Vec.sumExp,
+    have hdenom : axisMeanDenominator [3] ⟨0, Shape.AxisInBounds.proof⟩ = 1 := rfl
+    simp only [gradient, Tensor.crossEntropyBackwardInput,
+        Tensor.logSoftmax_real _ _ .twoLevel, hdenom]
+    simp [Vec.logSoftmaxBackward_apply, Vec.softmax_apply, Vec.sumExp,
       Fin.sum_univ_three, logits, SoftmaxCrossEntropy.target] at connected ⊢
     rw [connected]
     ring
@@ -458,6 +444,14 @@ private theorem not_mixedError_of_eq_zero {x : Value} {c lo hi : ℝ} (e : ℤ)
   rw [zero_sub, neg_neg, abs_neg, abs_of_pos hpositive] at h
   linarith
 
+/-- A value that decodes to zero is within `tol` of `-c`, for `0 < c < tol`. -/
+private theorem abs_sub_lt_of_eq_zero {x : Value} {c tol : ℝ}
+    (hx : ExecFloat.Binary.toRat? x = some 0) (hc : 0 < c) (htol : c < tol) :
+    |ExecFloat.Binary.toReal x - -c| < tol := by
+  rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hx, Rat.cast_zero, zero_sub, neg_neg,
+    abs_of_pos hc]
+  exact htol
+
 /-- A value that decodes to a negative `q` is finite, negative and within 32 units of roundoff
 and underflow of `-c`, for `c ∈ [lo, hi]`, when `-32 u lo ≤ q + lo` and `q + hi ≤ 32 u lo`. -/
 private theorem mixedError_of_eq_some {x : Value} {q : ℚ} {c lo hi : ℝ}
@@ -510,11 +504,10 @@ theorem binary32_tailMass_mem_Ioo :
 /-- An absolute tolerance of `1e-7` accepts the standard target gradient. -/
 theorem binary32_abs_sub_lt :
     |ExecFloat.Binary.toReal (standardGradient (9 : Binary32)) - -tailMass 18| <
-      1 / 10 ^ 7 := by
-  obtain ⟨lower, upper⟩ := binary32_tailMass_mem_Ioo
-  rw [ExecFloat.Binary.toReal_of_toRat?_eq_some binary32_standard_toRat?.2.2, Rat.cast_zero,
-    zero_sub, neg_neg, abs_of_pos (by linarith)]
-  linarith
+      1 / 10 ^ 7 :=
+  abs_sub_lt_of_eq_zero binary32_standard_toRat?.2.2
+    (lt_trans (by norm_num) binary32_tailMass_mem_Ioo.1)
+    (binary32_tailMass_mem_Ioo.2.trans (by norm_num))
 
 /-- The mixed bound with 32 units of binary32 roundoff and underflow rejects the standard target
 gradient. -/
@@ -566,11 +559,10 @@ theorem bfloat16_tailMass_mem_Ioo :
 /-- An absolute tolerance of `1e-2` accepts the standard target gradient. -/
 theorem bfloat16_abs_sub_lt :
     |ExecFloat.Binary.toReal (standardGradient (4 : BFloat16)) - -tailMass 8| <
-      1 / 10 ^ 2 := by
-  obtain ⟨lower, upper⟩ := bfloat16_tailMass_mem_Ioo
-  rw [ExecFloat.Binary.toReal_of_toRat?_eq_some bfloat16_standard_toRat?.2.2, Rat.cast_zero,
-    zero_sub, neg_neg, abs_of_pos (by linarith)]
-  linarith
+      1 / 10 ^ 2 :=
+  abs_sub_lt_of_eq_zero bfloat16_standard_toRat?.2.2
+    (lt_trans (by norm_num) bfloat16_tailMass_mem_Ioo.1)
+    (bfloat16_tailMass_mem_Ioo.2.trans (by norm_num))
 
 /-- The mixed bound with 32 units of bfloat16 roundoff and underflow rejects the standard target
 gradient. -/
@@ -624,11 +616,10 @@ theorem binary64_tailMass_mem_Ioo :
 /-- An absolute tolerance of `1e-16` accepts the standard target gradient. -/
 theorem binary64_abs_sub_lt :
     |ExecFloat.Binary.toReal (standardGradient (19 : Binary64)) - -tailMass 38| <
-      1 / 10 ^ 16 := by
-  obtain ⟨lower, upper⟩ := binary64_tailMass_mem_Ioo
-  rw [ExecFloat.Binary.toReal_of_toRat?_eq_some binary64_standard_toRat?.2.2, Rat.cast_zero,
-    zero_sub, neg_neg, abs_of_pos (by linarith)]
-  linarith
+      1 / 10 ^ 16 :=
+  abs_sub_lt_of_eq_zero binary64_standard_toRat?.2.2
+    (lt_trans (by norm_num) binary64_tailMass_mem_Ioo.1)
+    (binary64_tailMass_mem_Ioo.2.trans (by norm_num))
 
 /-- The mixed bound with 32 units of binary64 roundoff and underflow rejects the standard target
 gradient. -/
@@ -655,456 +646,6 @@ theorem binary64_mixedError :
 end SoftmaxCollapse
 
 /-!
-## The sign of the cross-entropy gradient
-
-With upstream `-e_t`, the log-softmax pullback `LogSoftmax.vecBackward`
-has a finite, negative entry at the target `t` and finite, nonnegative entries elsewhere, for
-every IEEE format and every length, with no condition on the length times the unit roundoff.
-Both sums of the upstream that the pullback forms are exact: the row sums to `-1`, and away from
-the pivot it sums to zero or to `-1`. So when `t` is the pivot its entry is the correctly rounded
-`expm1` of its log-probability, negative because that log-probability is, and the other entries
-are correctly rounded exponentials. When `t` is not the pivot its entry rounds `exp y_t - 1`
-once and is negative when the computed exponential is below one. `roundoff` proves both
-theorems.
-
-The cross-entropy gradient `Tensor.crossEntropyBackward .logits` of a one-hot target is this
-pullback at the computed log-probabilities `CrossEntropy.logProbs`. For finite logits with two or
-more classes they are negative wherever the forward computation is finite, provided that
-whenever the computed tail is zero, the computed exponential of the log-sum-exp of the other
-classes is finite and positive and every entry of the two-level result is finite: on the
-one-level branch the failed test `CrossEntropy.twoLevelAt` then makes the computed tail positive
-(`Roundoff.CrossEntropy.vectorLogProbs_neg`). So the summed gradient has these signs. Mean
-reduction divides each entry once by the slice count `m`: the entries stay finite, nonpositive at
-the target and nonnegative elsewhere, and the target entry stays negative when `η < |g_t| / m`.
-For a single class slice the division is exact.
-
-At the logits `[9, -9, -9]` the kernel decides every condition in binary32, bfloat16 and binary16,
-and in bfloat16 also for a batch of two rows. In binary32 the standard formulas of
-`SoftmaxCollapse` give the target gradient at these logits the value zero. In binary16 each
-computed `exp (-18)` of the tail is zero, so the one-level formula gives the target gradient the
-value zero, while the two-level normalizer keeps it at `-2⁻²⁴` (`binary16_toRat?`). The theorem
-also specializes to bfloat16 logits over a vocabulary of 50257 classes, where the length times the
-unit roundoff is about 196. In the IEEE format with exponent width 3 and fraction width 5, at the
-logits `[0, -6, …, -6]` of 18 classes, the computed sum of the sixteen exponentials of the other
-classes overflows. `CrossEntropy.log1pSum` takes its `log1p` from the halved exponentials, so the
-log-probability of class `0` is the two-level `-5/128` and not the one-level zero.
--/
-
-
-namespace SoftmaxSign
-
-open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
-open TorchLean.Roundoff
-
-/-! ## Rows of a batch -/
-
-section Rows
-
-variable {α : Type} [Storage α] [Context α]
-
-/-- Row `b` of the cross-entropy gradient of a batch of class rows is the summed cross-entropy
-gradient of that row, each entry divided once by the batch's slice count. -/
-theorem unstack_crossEntropyBackward {batch n : Nat}
-    (logits target : Tensor α [batch, n]) (b : Fin batch) (i : Fin n) :
-    (Tensor.unstack (Tensor.crossEntropyBackward .logits logits target ⟨1,
-        by exact Nat.one_lt_succ_succ _⟩) b).getScalar i =
-      (Tensor.map (Context.divNat · (Tensor.axisMeanDenom [batch, n] ⟨1, Shape.AxisInBounds.proof⟩))
-        (Tensor.crossEntropyBackward .logits (Tensor.unstack logits b) (Tensor.unstack target b)
-          ⟨0, by exact Nat.zero_lt_succ _⟩ false)).getScalar i := by
-  change (Tensor.unstack (Tensor.map (Context.divNat · _) (Tensor.dim fun b =>
-      LogSoftmax.vecBackward
-        (Tensor.unstack
-          (Tensor.dim fun b =>
-            CrossEntropy.logProbs (Tensor.unstack logits b) ⟨0, Nat.one_pos⟩) b)
-        (Tensor.unstack (Tensor.map (fun x => -x) target) b))) b).getScalar i = _
-  simp only [Tensor.unstack_map, Tensor.unstack_dim]
-  rfl
-
-end Rows
-
-section General
-
-variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : Type}
-  [ExecFloat.ModelCodec plan (Model format) code]
-
-local notation "Value" => ExecFloat (Configured.Family format code plan)
-
-/-! ## Division by the slice count -/
-
-/-- A finite value divided by the count one is finite and keeps its real value. -/
-private theorem divNat_one_of_isFinite {g : Value} (hformat : format.isIEEE = true)
-    (hg : ExecFloat.Binary.isFinite g = true) :
-    ExecFloat.Binary.isFinite (Context.divNat g 1) = true ∧
-      ExecFloat.Binary.toReal (Context.divNat g 1) = ExecFloat.Binary.toReal g := by
-  refine ⟨isFinite_divNat hformat (by norm_num) hg, ?_⟩
-  rw [toReal_divNat hformat (by norm_num) hg, Nat.cast_one, div_one]
-  exact Model.roundAt_toReal_eq _ hg
-
-/-! ## The log-softmax pullback of `-e_t` -/
-
-/-- For every IEEE format and every length: if the log-probabilities `y` are finite and
-nonpositive, `t` is the pivot the pullback chooses and `y t < 0`, then with upstream `-e_t` the
-pullback is finite and negative at `t` and finite and nonnegative elsewhere. -/
-theorem pullback_sign_of_pivot [Storage Value] {n : Nat}
-    (y : Tensor Value [n + 1]) (t : Fin (n + 1)) (hformat : format.isIEEE = true)
-    (hfinite : ∀ i, ExecFloat.Binary.isFinite (y.getScalar i) = true)
-    (hnonpos : ∀ i, ExecFloat.Binary.toReal (y.getScalar i) ≤ 0)
-    (hpivot : Softmax.pivot y = t)
-    (htarget : ExecFloat.Binary.toReal (y.getScalar t) < 0) :
-    let gradient := LogSoftmax.vecBackward y
-      (Tensor.map (fun x => -x) (Tensor.ofFn fun i => if i = t then 1 else 0))
-    (ExecFloat.Binary.isFinite (gradient.getScalar t) = true ∧
-        ExecFloat.Binary.toReal (gradient.getScalar t) < 0) ∧
-      ∀ i, i ≠ t → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-        0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) := by
-  roundoff
-
-/-- For every IEEE format and every length: if the log-probabilities `y` are finite and
-nonpositive, `t` is not the pivot the pullback chooses and the computed `exp y_t` is below one,
-then with upstream `-e_t` the pullback is finite and negative at `t` and finite and nonnegative
-elsewhere. -/
-theorem pullback_sign_of_exp_lt_one [Storage Value] {n : Nat}
-    (y : Tensor Value [n + 1]) (t : Fin (n + 1)) (hformat : format.isIEEE = true)
-    (hfinite : ∀ i, ExecFloat.Binary.isFinite (y.getScalar i) = true)
-    (hnonpos : ∀ i, ExecFloat.Binary.toReal (y.getScalar i) ≤ 0)
-    (hpivot : Softmax.pivot y ≠ t)
-    (hexp : ExecFloat.Binary.toReal
-      (MathFunctions.exp (self := Context.toMathFunctions) (y.getScalar t)) < 1) :
-    let gradient := LogSoftmax.vecBackward y
-      (Tensor.map (fun x => -x) (Tensor.ofFn fun i => if i = t then 1 else 0))
-    (ExecFloat.Binary.isFinite (gradient.getScalar t) = true ∧
-        ExecFloat.Binary.toReal (gradient.getScalar t) < 0) ∧
-      ∀ i, i ≠ t → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-        0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) := by
-  roundoff
-
-/-! ## The cross-entropy gradient -/
-
-/-- The summed cross-entropy gradient of a one-hot target `t`, for finite logits with two or more
-classes in an IEEE format: if the forward computation is finite, `t` is the pivot of the pullback
-or the pullback's computed `exp` at `t` is below one, and, whenever the computed tail is zero, the
-computed exponential `others` of the log-sum-exp of the other classes is finite and positive and
-every entry `(logits i - logits pivot) - log1p others` of the two-level result is finite, the
-gradient is finite and negative at `t` and finite and nonnegative elsewhere. -/
-theorem gradient_sign [Storage Value] {n : Nat}
-    (logits : Tensor Value [n + 1]) (t : Fin (n + 1)) (hformat : format.isIEEE = true)
-    (hfinite : ∀ i, ExecFloat.Binary.isFinite (logits.getScalar i) = true) (hn : n ≠ 0) :
-    let pivot : Fin (n + 1) := Softmax.pivot logits
-    let runner := CrossEntropy.runnerUp logits pivot
-    let shift := logits - Tensor.full _ (logits.getScalar pivot)
-    let tail : Tensor Value [n + 1] := Tensor.ofFn fun j => if j = pivot then 0
-      else MathFunctions.exp (shift.getScalar j)
-    let inner : Tensor Value [n + 1] := Tensor.ofFn fun j =>
-      if j = pivot ∨ j = runner then 0
-      else MathFunctions.exp (logits.getScalar j - logits.getScalar runner)
-    let others := MathFunctions.exp (shift.getScalar runner + CrossEntropy.log1pSum inner)
-    let twoLevel := shift - Tensor.full _ (Context.log1p others)
-    let logp := CrossEntropy.logProbs logits ⟨0, Nat.one_pos⟩
-    let gradient := Tensor.crossEntropyBackward .logits logits
-      (Tensor.ofFn fun i => if i = t then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩ false
-    (∀ i, ExecFloat.Binary.isFinite (shift.getScalar i) = true) →
-      ExecFloat.Binary.isFinite (Tensor.sum tail) = true →
-      (∀ i, ExecFloat.Binary.isFinite (logp.getScalar i) = true) →
-      (Softmax.pivot logp = t ∨ ExecFloat.Binary.toReal
-        (MathFunctions.exp (self := Context.toMathFunctions) (logp.getScalar t)) < 1) →
-      ((Tensor.sum tail == 0) = true →
-        ExecFloat.Binary.isFinite others = true ∧ 0 < ExecFloat.Binary.toReal others ∧
-          ∀ i, ExecFloat.Binary.isFinite (twoLevel.getScalar i) = true) →
-      (ExecFloat.Binary.isFinite (gradient.getScalar t) = true ∧
-          ExecFloat.Binary.toReal (gradient.getScalar t) < 0) ∧
-        ∀ i, i ≠ t → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-          0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) := by
-  intro pivot runner shift tail inner others twoLevel logp gradient hshift hsum hlogp hbackward
-    htwo
-  have hneg (i : Fin (n + 1)) :=
-    Roundoff.CrossEntropy.vectorLogProbs_neg logits hformat hfinite i hn (hshift i) hsum
-      (hlogp i) htwo
-  by_cases hpivot : Softmax.pivot logp = t
-  · exact pullback_sign_of_pivot logp t hformat hlogp (fun i => (hneg i).le) hpivot (hneg t)
-  · exact pullback_sign_of_exp_lt_one logp t hformat hlogp (fun i => (hneg i).le) hpivot
-      (hbackward.resolve_left hpivot)
-
-/-! ## Mean reduction -/
-
-/-- The mean cross-entropy gradient of a one-hot target `t` that is the pivot of the pullback,
-under the other conditions of `gradient_sign`: the division by a single class slice is exact, so
-the gradient is again finite and negative at `t` and finite and nonnegative elsewhere. -/
-theorem mean_sign_of_pivot [Storage Value] {n : Nat}
-    (logits : Tensor Value [n + 1]) (t : Fin (n + 1)) (hformat : format.isIEEE = true)
-    (hfinite : ∀ i, ExecFloat.Binary.isFinite (logits.getScalar i) = true) (hn : n ≠ 0) :
-    let pivot : Fin (n + 1) := Softmax.pivot logits
-    let runner := CrossEntropy.runnerUp logits pivot
-    let shift := logits - Tensor.full _ (logits.getScalar pivot)
-    let tail : Tensor Value [n + 1] := Tensor.ofFn fun j => if j = pivot then 0
-      else MathFunctions.exp (shift.getScalar j)
-    let inner : Tensor Value [n + 1] := Tensor.ofFn fun j =>
-      if j = pivot ∨ j = runner then 0
-      else MathFunctions.exp (logits.getScalar j - logits.getScalar runner)
-    let others := MathFunctions.exp (shift.getScalar runner + CrossEntropy.log1pSum inner)
-    let twoLevel := shift - Tensor.full _ (Context.log1p others)
-    let logp := CrossEntropy.logProbs logits ⟨0, Nat.one_pos⟩
-    let gradient := Tensor.crossEntropyBackward .logits logits
-      (Tensor.ofFn fun i => if i = t then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩
-    (∀ i, ExecFloat.Binary.isFinite (shift.getScalar i) = true) →
-      ExecFloat.Binary.isFinite (Tensor.sum tail) = true →
-      (∀ i, ExecFloat.Binary.isFinite (logp.getScalar i) = true) →
-      Softmax.pivot logp = t →
-      ((Tensor.sum tail == 0) = true →
-        ExecFloat.Binary.isFinite others = true ∧ 0 < ExecFloat.Binary.toReal others ∧
-          ∀ i, ExecFloat.Binary.isFinite (twoLevel.getScalar i) = true) →
-      (ExecFloat.Binary.isFinite (gradient.getScalar t) = true ∧
-          ExecFloat.Binary.toReal (gradient.getScalar t) < 0) ∧
-        ∀ i, i ≠ t → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-          0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) := by
-  intro pivot runner shift tail inner others twoLevel logp gradient hshift hsum hlogp hbackward
-    htwo
-  obtain ⟨⟨hfiniteTarget, htarget⟩, hothers⟩ := gradient_sign logits t hformat hfinite hn hshift
-    hsum hlogp (.inl hbackward) htwo
-  have hentry (i : Fin (n + 1)) : gradient.getScalar i =
-      Context.divNat ((Tensor.crossEntropyBackward .logits logits
-        (Tensor.ofFn fun i => if i = t then 1 else 0)
-        ⟨0, by exact Nat.zero_lt_succ _⟩ false).getScalar i)
-        (Tensor.axisMeanDenom [n + 1] ⟨0, Shape.AxisInBounds.proof⟩) := by
-    simp only [gradient, Tensor.crossEntropyBackward, Bool.false_eq_true, ↓reduceIte,
-      Tensor.getScalar_map]
-  have hcount : Tensor.axisMeanDenom [n + 1] ⟨0, Shape.AxisInBounds.proof⟩ = 1 := rfl
-  refine ⟨?_, fun i hi => ?_⟩
-  · obtain ⟨hvalue, hreal⟩ := divNat_one_of_isFinite hformat hfiniteTarget
-    rw [hentry, hcount]
-    exact ⟨hvalue, hreal ▸ htarget⟩
-  · obtain ⟨hfiniteOther, hother⟩ := hothers i hi
-    obtain ⟨hvalue, hreal⟩ := divNat_one_of_isFinite hformat hfiniteOther
-    rw [hentry, hcount]
-    exact ⟨hvalue, hreal ▸ hother⟩
-
-/-- Dividing a vector that is finite and negative at `t` and finite and nonnegative elsewhere
-entrywise by a count `1 ≤ m` gives a vector that is finite and nonpositive at `t` and finite and
-nonnegative elsewhere. It is negative at `t` when `η < |g_t| / m`. -/
-theorem divNat_sign [Storage Value] {n : Nat} (gradient : Tensor Value [n]) (t : Fin n) {m : ℕ}
-    (hformat : format.isIEEE = true) (hm : 1 ≤ m)
-    (hgradient : (ExecFloat.Binary.isFinite (gradient.getScalar t) = true ∧
-        ExecFloat.Binary.toReal (gradient.getScalar t) < 0) ∧
-      ∀ i, i ≠ t → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-        0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i)) :
-    ((ExecFloat.Binary.isFinite ((Tensor.map (Context.divNat · m) gradient).getScalar t) = true ∧
-        ExecFloat.Binary.toReal ((Tensor.map (Context.divNat · m) gradient).getScalar t) ≤ 0) ∧
-      ∀ i, i ≠ t →
-        ExecFloat.Binary.isFinite ((Tensor.map (Context.divNat · m) gradient).getScalar i) = true ∧
-          0 ≤ ExecFloat.Binary.toReal ((Tensor.map (Context.divNat · m) gradient).getScalar i)) ∧
-      (Model.underflowErrorAt format < |ExecFloat.Binary.toReal (gradient.getScalar t)| / m →
-        ExecFloat.Binary.toReal ((Tensor.map (Context.divNat · m) gradient).getScalar t) < 0) := by
-  obtain ⟨⟨hfiniteTarget, htarget⟩, hothers⟩ := hgradient
-  have hpos : (0 : ℝ) < m := by exact_mod_cast hm
-  simp only [Tensor.getScalar_map]
-  refine ⟨⟨⟨isFinite_divNat hformat hpos.ne' hfiniteTarget, ?_⟩, fun i hi => ?_⟩, fun hlarge => ?_⟩
-  · rw [toReal_divNat hformat hpos.ne' hfiniteTarget]
-    exact Model.roundAt_nonpos format (div_nonpos_of_nonpos_of_nonneg htarget.le hpos.le)
-  · obtain ⟨hfiniteOther, hother⟩ := hothers i hi
-    refine ⟨isFinite_divNat hformat hpos.ne' hfiniteOther, ?_⟩
-    rw [toReal_divNat hformat hpos.ne' hfiniteOther]
-    exact Model.roundAt_nonneg format (div_nonneg hother hpos.le)
-  · rw [toReal_divNat hformat hpos.ne' hfiniteTarget]
-    refine Model.roundAt_lt_zero format ?_
-    rw [abs_of_neg htarget, neg_div] at hlarge
-    linarith
-
-/-- Row `b` of the mean cross-entropy gradient of a batch with one-hot labels, under the
-conditions of `gradient_sign` on the row: it is finite and nonpositive at the label and finite and
-nonnegative elsewhere. For the slice count `m` it is negative at the label when `η < |g| / m`, for
-the row's summed gradient `g` at the label. -/
-theorem batch_sign [Storage Value] {batch n : Nat}
-    (logits : Tensor Value [batch, n + 1]) (labels : Fin batch → Fin (n + 1)) (b : Fin batch)
-    (hformat : format.isIEEE = true)
-    (hfinite : ∀ i, ExecFloat.Binary.isFinite ((Tensor.unstack logits b).getScalar i) = true)
-    (hn : n ≠ 0) :
-    let row := Tensor.unstack logits b
-    let pivot : Fin (n + 1) := Softmax.pivot row
-    let runner := CrossEntropy.runnerUp row pivot
-    let shift := row - Tensor.full _ (row.getScalar pivot)
-    let tail : Tensor Value [n + 1] := Tensor.ofFn fun j => if j = pivot then 0
-      else MathFunctions.exp (shift.getScalar j)
-    let inner : Tensor Value [n + 1] := Tensor.ofFn fun j =>
-      if j = pivot ∨ j = runner then 0
-      else MathFunctions.exp (row.getScalar j - row.getScalar runner)
-    let others := MathFunctions.exp (shift.getScalar runner + CrossEntropy.log1pSum inner)
-    let twoLevel := shift - Tensor.full _ (Context.log1p others)
-    let logp := CrossEntropy.logProbs row ⟨0, Nat.one_pos⟩
-    let summed := Tensor.crossEntropyBackward .logits row
-      (Tensor.ofFn fun i => if i = labels b then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩ false
-    let gradient := Tensor.crossEntropyBackward .logits logits
-      (Tensor.dim fun b => Tensor.ofFn fun i => if i = labels b then 1 else 0)
-      ⟨1, by exact Nat.one_lt_succ_succ _⟩
-    (∀ i, ExecFloat.Binary.isFinite (shift.getScalar i) = true) →
-      ExecFloat.Binary.isFinite (Tensor.sum tail) = true →
-      (∀ i, ExecFloat.Binary.isFinite (logp.getScalar i) = true) →
-      (Softmax.pivot logp = labels b ∨ ExecFloat.Binary.toReal
-        (MathFunctions.exp (self := Context.toMathFunctions) (logp.getScalar (labels b))) < 1) →
-      ((Tensor.sum tail == 0) = true →
-        ExecFloat.Binary.isFinite others = true ∧ 0 < ExecFloat.Binary.toReal others ∧
-          ∀ i, ExecFloat.Binary.isFinite (twoLevel.getScalar i) = true) →
-      ((ExecFloat.Binary.isFinite ((Tensor.unstack gradient b).getScalar (labels b)) = true ∧
-          ExecFloat.Binary.toReal ((Tensor.unstack gradient b).getScalar (labels b)) ≤ 0) ∧
-          ∀ i, i ≠ labels b →
-            ExecFloat.Binary.isFinite ((Tensor.unstack gradient b).getScalar i) = true ∧
-              0 ≤ ExecFloat.Binary.toReal ((Tensor.unstack gradient b).getScalar i)) ∧
-        (Model.underflowErrorAt format < |ExecFloat.Binary.toReal (summed.getScalar (labels b))| /
-            Tensor.axisMeanDenom [batch, n + 1] ⟨1, Shape.AxisInBounds.proof⟩ →
-          ExecFloat.Binary.toReal ((Tensor.unstack gradient b).getScalar (labels b)) < 0) := by
-  intro row pivot runner shift tail inner others twoLevel logp summed gradient hshift hsum hlogp
-    hbackward htwo
-  have hsign := divNat_sign summed (labels b)
-    (m := Tensor.axisMeanDenom [batch, n + 1] ⟨1, Shape.AxisInBounds.proof⟩) hformat
-    (Tensor.axisMeanDenom_pos _ _)
-    (gradient_sign row (labels b) hformat hfinite hn hshift hsum hlogp hbackward htwo)
-  simp only [gradient, unstack_crossEntropyBackward, Tensor.unstack_dim]
-  exact hsign
-
-end General
-
-/-! ## Instances
-
-At the logits `[9, -9, -9]` of Barron, Gnanapragasam and Tschannen, with target `0`, the
-conditions of `mean_sign_of_pivot` hold in binary32, bfloat16 and binary16, and those of
-`batch_sign` hold for two such rows in bfloat16. The kernel decides them. In binary32 and
-bfloat16 the computed tail is positive and the one-level branch is taken. In binary16 both
-computed exponentials `exp (-18)` of the tail are zero, the two-level branch is taken, and the
-computed exponential of the log-sum-exp of the other classes is `2⁻²⁴`. -/
-
-
-/-- The binary32 mean cross-entropy gradient at `[9, -9, -9]` is finite and negative at the
-target `0` and finite and nonnegative elsewhere. -/
-theorem gradient_sign_binary32 :
-    let gradient := Tensor.crossEntropyBackward .logits (SoftmaxCollapse.logits (9 : Binary32))
-      SoftmaxCrossEntropy.target ⟨0, by exact Nat.zero_lt_succ _⟩
-    (ExecFloat.Binary.isFinite (gradient.getScalar 0) = true ∧
-        ExecFloat.Binary.toReal (gradient.getScalar 0) < 0) ∧
-      ∀ i, i ≠ 0 → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-        0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) :=
-  mean_sign_of_pivot _ 0 (by decide) (by decide +kernel) (by decide) (by decide +kernel)
-    (by decide +kernel) (by decide +kernel) (by decide +kernel)
-    (fun h => absurd h (by decide +kernel))
-
-/-- The bfloat16 mean cross-entropy gradient at `[9, -9, -9]` is finite and negative at the
-target `0` and finite and nonnegative elsewhere. -/
-theorem gradient_sign_bfloat16 :
-    let gradient := Tensor.crossEntropyBackward .logits (SoftmaxCollapse.logits (9 : BFloat16))
-      SoftmaxCrossEntropy.target ⟨0, by exact Nat.zero_lt_succ _⟩
-    (ExecFloat.Binary.isFinite (gradient.getScalar 0) = true ∧
-        ExecFloat.Binary.toReal (gradient.getScalar 0) < 0) ∧
-      ∀ i, i ≠ 0 → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-        0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) :=
-  mean_sign_of_pivot _ 0 (by decide) (by decide +kernel) (by decide) (by decide +kernel)
-    (by decide +kernel) (by decide +kernel) (by decide +kernel)
-    (fun h => absurd h (by decide +kernel))
-
-/-- The binary16 mean cross-entropy gradient at `[9, -9, -9]` is finite and negative at the
-target `0` and finite and nonnegative elsewhere. The computed tail is zero there, and the
-two-level branch is taken. -/
-theorem gradient_sign_binary16 :
-    let gradient := Tensor.crossEntropyBackward .logits (SoftmaxCollapse.logits (9 : Binary16))
-      SoftmaxCrossEntropy.target ⟨0, by exact Nat.zero_lt_succ _⟩
-    (ExecFloat.Binary.isFinite (gradient.getScalar 0) = true ∧
-        ExecFloat.Binary.toReal (gradient.getScalar 0) < 0) ∧
-      ∀ i, i ≠ 0 → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-        0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) :=
-  mean_sign_of_pivot _ 0 (by decide) (by decide +kernel) (by decide) (by decide +kernel)
-    (by decide +kernel) (by decide +kernel) (by decide +kernel)
-    (fun _ => ⟨by decide +kernel, by
-      rw [ExecFloat.Binary.toReal_of_toRat?_eq_some (q := 1 / 2 ^ 24) (by decide +kernel)]
-      norm_num, by decide +kernel⟩)
-
-/-- In binary16 the target entry of the mean cross-entropy gradient at `[9, -9, -9]` decodes to
-`-2⁻²⁴`. The log-softmax VJP of the negated one-hot target at the one-level log-softmax
-`Tensor.logSoftmax`, whose computed tail is zero there, decodes to zero. -/
-theorem binary16_toRat? :
-    ExecFloat.Binary.toRat? ((Tensor.crossEntropyBackward .logits
-        (SoftmaxCollapse.logits (9 : Binary16)) SoftmaxCrossEntropy.target
-        ⟨0, by exact Nat.zero_lt_succ _⟩).getScalar 0) = some (-1 / 2 ^ 24) ∧
-      ExecFloat.Binary.toRat? ((Tensor.logSoftmaxBackward
-        (Tensor.logSoftmax (SoftmaxCollapse.logits (9 : Binary16)) ⟨0, Nat.one_pos⟩)
-        (Tensor.map (fun x => -x) SoftmaxCrossEntropy.target) ⟨0, Nat.one_pos⟩).getScalar 0) =
-        some 0 := by
-  decide +kernel
-
-/-- In the IEEE format with exponent width 3 and fraction width 5, whose largest finite value is
-`15.75`, at the logits `[0, -6, …, -6]` of 18 classes the computed tail is zero and the computed
-sum of the sixteen exponentials `exp 0` of the other classes overflows. `CrossEntropy.log1pSum`
-takes its `log1p` from the halved exponentials, so the log-probability of class `0` decodes to
-`-5/128`, while the one-level `LogSoftmax.vec` gives zero. The exact value is about `-0.0413`. -/
-example :
-    let logits : Tensor (ExecFloat.Binary 3 5) [18] := Tensor.ofFn fun i => if i = 0 then 0 else -6
-    ExecFloat.Binary.toRat? ((CrossEntropy.vectorLogProbs logits).getScalar 0) = some (-5 / 128) ∧
-      ExecFloat.Binary.toRat? ((LogSoftmax.vec logits).getScalar 0) = some 0 := by
-  decide +kernel
-
-/-- `gradient_sign` for bfloat16 logits over a vocabulary of 50257 classes, where the length times
-the unit roundoff is about 196. -/
-theorem gradient_sign_vocabulary (logits : Tensor BFloat16 [50257])
-    (t : Fin 50257) (hfinite : ∀ i, ExecFloat.Binary.isFinite (logits.getScalar i) = true) :
-    let pivot : Fin 50257 := Softmax.pivot logits
-    let runner := CrossEntropy.runnerUp logits pivot
-    let shift := logits - Tensor.full _ (logits.getScalar pivot)
-    let tail : Tensor BFloat16 [50257] := Tensor.ofFn fun j => if j = pivot then 0
-      else MathFunctions.exp (shift.getScalar j)
-    let inner : Tensor BFloat16 [50257] := Tensor.ofFn fun j =>
-      if j = pivot ∨ j = runner then 0
-      else MathFunctions.exp (logits.getScalar j - logits.getScalar runner)
-    let others := MathFunctions.exp (shift.getScalar runner + CrossEntropy.log1pSum inner)
-    let twoLevel := shift - Tensor.full _ (Context.log1p others)
-    let logp := CrossEntropy.logProbs logits ⟨0, Nat.one_pos⟩
-    let gradient := Tensor.crossEntropyBackward .logits logits
-      (Tensor.ofFn fun i => if i = t then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩ false
-    (∀ i, ExecFloat.Binary.isFinite (shift.getScalar i) = true) →
-      ExecFloat.Binary.isFinite (Tensor.sum tail) = true →
-      (∀ i, ExecFloat.Binary.isFinite (logp.getScalar i) = true) →
-      (Softmax.pivot logp = t ∨ ExecFloat.Binary.toReal
-        (MathFunctions.exp (self := Context.toMathFunctions) (logp.getScalar t)) < 1) →
-      ((Tensor.sum tail == 0) = true →
-        ExecFloat.Binary.isFinite others = true ∧ 0 < ExecFloat.Binary.toReal others ∧
-          ∀ i, ExecFloat.Binary.isFinite (twoLevel.getScalar i) = true) →
-      (ExecFloat.Binary.isFinite (gradient.getScalar t) = true ∧
-          ExecFloat.Binary.toReal (gradient.getScalar t) < 0) ∧
-        ∀ i, i ≠ t → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-          0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) :=
-  gradient_sign logits t (by decide) hfinite (by decide)
-
-/-- Row `0` of the bfloat16 mean cross-entropy gradient of two rows `[9, -9, -9]` with labels `0`
-is finite and negative at the label and finite and nonnegative elsewhere. Each entry is divided by
-the slice count `2`. -/
-theorem batch_sign_bfloat16 :
-    let gradient := Tensor.unstack (Tensor.crossEntropyBackward .logits
-      (Tensor.dim fun _ => SoftmaxCollapse.logits (9 : BFloat16) : Tensor BFloat16 [2, 3])
-      (Tensor.dim fun _ => Tensor.ofFn fun i => if i = 0 then 1 else 0)
-      ⟨1, by exact Nat.one_lt_succ_succ _⟩) 0
-    (ExecFloat.Binary.isFinite (gradient.getScalar 0) = true ∧
-        ExecFloat.Binary.toReal (gradient.getScalar 0) < 0) ∧
-      ∀ i, i ≠ 0 → ExecFloat.Binary.isFinite (gradient.getScalar i) = true ∧
-        0 ≤ ExecFloat.Binary.toReal (gradient.getScalar i) := by
-  obtain ⟨⟨⟨hfinite, -⟩, hothers⟩, hstrict⟩ := batch_sign
-    (Tensor.dim fun _ => SoftmaxCollapse.logits 9 : Tensor BFloat16 [2, 3]) (fun _ => 0) 0
-    (by decide) (by decide +kernel) (by decide) (by decide +kernel) (by decide +kernel)
-    (by decide +kernel) (.inl (by decide +kernel)) (fun h => absurd h (by decide +kernel))
-  refine ⟨⟨hfinite, hstrict ?_⟩, hothers⟩
-  have hcount : Tensor.axisMeanDenom [2, 3] ⟨1, Shape.AxisInBounds.proof⟩ = 2 := rfl
-  rw [hcount, ExecFloat.Binary.toReal_of_toRat?_eq_some (q := -131 / 2 ^ 32) (by decide +kernel)]
-  refine (Model.underflowErrorAt_le_zpow _ (e := -100) (by decide)).trans_lt ?_
-  norm_num
-
-/-! ## The standard formulas -/
-
-/-- The standard formulas give the binary32 target gradient at `[9, -9, -9]` a finite value that
-is not negative: it decodes to zero. -/
-theorem standard_not_neg_binary32 :
-    ExecFloat.Binary.isFinite (SoftmaxCollapse.standardGradient (9 : Binary32)) = true ∧
-      ¬ ExecFloat.Binary.toReal (SoftmaxCollapse.standardGradient (9 : Binary32)) < 0 := by
-  have hzero := SoftmaxCollapse.binary32_standard_toRat?.2.2
-  refine ⟨Model.Algebraic.isFinite_of_toRat?_eq_some hzero, ?_⟩
-  rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hzero]
-  simp
-
-end SoftmaxSign
-
-/-!
 ## Cancellation in the cosine loss and the Gini impurity, checked by the kernel
 
 For unit vectors `p̂` and `t̂` at a small angle `θ`, the cosine loss `1 - p̂ · t̂` is about
@@ -1124,9 +665,9 @@ The loss of `cosineLoss` decodes to `2.17e-3`, `9.19e-9` and `6.2e-33`. Each lie
 
 The Gini impurity `1 - Σ p²` of `n` labels of which one differs from the others is
 `2 (n - 1) / n²`. The direct formula subtracts the sum of the rounded squared frequencies from
-one. `DecisionTree.Classifier.gini` computes the impurity exactly from the counts, as
+one. `DecisionTree.gini` computes the impurity exactly from the counts, as
 a rational, and converts it with one rounding in binary32 (`gini_real` shows that over the reals
-it is the direct formula). At `n = 300` the direct binary32 impurity is more than 32 units of
+it is the direct formula). At `n = 90` the direct binary32 impurity is more than 32 units of
 roundoff off, and that of `gini` less than one.
 -/
 
@@ -1147,9 +688,9 @@ namespace Direct
 
 /-- Direct cosine loss: one minus the dot product of the normalized vectors. -/
 def cosineLoss {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (epsilon : α := Context.defaultEpsilon) : α :=
-  let (predScale, predNorm) := CosineLoss.normFactors predicted epsilon
-  let (targetScale, targetNorm) := CosineLoss.normFactors target epsilon
+    (epsilon : α := Algebraic.defaultEpsilon) : α :=
+  let (predScale, predNorm) := Loss.Cosine.normFactors predicted epsilon
+  let (targetScale, targetNorm) := Loss.Cosine.normFactors target epsilon
   let normalizedPred := Tensor.map (fun value => (value / predScale) / predNorm) predicted
   let normalizedTarget := Tensor.map (fun value => (value / targetScale) / targetNorm) target
   (1 : α) - Tensor.sum (normalizedPred * normalizedTarget)
@@ -1197,8 +738,8 @@ theorem cosineLoss_real {s : Shape} (p t : Tensor ℝ s) (keepdim : Bool) (epsil
 
 /-- Over the reals the Gini impurity is the direct one. -/
 theorem gini_real {β : Type} [DecidableEq β] (ys : Array β) :
-    (DecisionTree.Classifier.gini ys : ℝ) = Direct.gini ys := by
-  unfold DecisionTree.Classifier.gini Direct.gini
+    (DecisionTree.gini ys : ℝ) = Direct.gini ys := by
+  unfold DecisionTree.gini DecisionTree.squaredCounts Direct.gini
   split_ifs with hempty
   · rfl
   · have hn : (ys.size : ℝ) ≠ 0 := by
@@ -1290,7 +831,7 @@ def bfloat16DirectLoss : BFloat16 :=
 /-- The bfloat16 loss of `cosineLoss` over the one axis. -/
 def bfloat16StableLoss : BFloat16 :=
   cosineLoss (vector bfloat16Prediction) (vector bfloat16Target) (List.finRange _) false
-    Context.defaultEpsilon ()
+    Algebraic.defaultEpsilon ()
 
 /-- The bfloat16 inputs decode to their natural numbers, so `bfloat16ExactLoss` is the exact loss
 of the decoded inputs. -/
@@ -1308,7 +849,7 @@ theorem bfloat16ExactLoss_mem_Icc :
   apply oneSubCos_mem_Icc <;> norm_num [Fin.sum_univ_four]
 
 /-- The direct loss decodes to zero, which is not within `u √(2 L)` of the exact loss `L`. -/
-theorem bfloat16_direct :
+theorem bfloat16DirectLoss_inaccurate :
     ExecFloat.Binary.toRat? bfloat16DirectLoss = some 0 ∧
       Model.unitRoundoffAt FloatFormat.bfloat16 * Real.sqrt (2 * bfloat16ExactLoss) <
         |ExecFloat.Binary.toReal bfloat16DirectLoss - bfloat16ExactLoss| := by
@@ -1323,7 +864,7 @@ theorem bfloat16_direct :
 
 /-- The loss of `cosineLoss` decodes to `71 / 2¹⁵`, within `u √(2 L)` of the exact
 loss `L`. -/
-theorem bfloat16_stable :
+theorem bfloat16StableLoss_accurate :
     ExecFloat.Binary.toRat? bfloat16StableLoss = some (71 / 2 ^ 15) ∧
       |ExecFloat.Binary.toReal bfloat16StableLoss - bfloat16ExactLoss| ≤
         Model.unitRoundoffAt FloatFormat.bfloat16 * Real.sqrt (2 * bfloat16ExactLoss) := by
@@ -1356,7 +897,7 @@ def binary32DirectLoss : Binary32 :=
 /-- The binary32 loss of `cosineLoss` over the one axis. -/
 def binary32StableLoss : Binary32 :=
   cosineLoss (vector binary32Prediction) (vector binary32Target) (List.finRange _) false
-    Context.defaultEpsilon ()
+    Algebraic.defaultEpsilon ()
 
 /-- The binary32 inputs decode to their natural numbers, so `binary32ExactLoss` is the exact loss
 of the decoded inputs. -/
@@ -1424,7 +965,7 @@ def binary64DirectLoss : Binary64 :=
 /-- The binary64 loss of `cosineLoss` over the one axis. -/
 def binary64StableLoss : Binary64 :=
   cosineLoss (vector binary64Prediction) (vector binary64Target) (List.finRange _) false
-    Context.defaultEpsilon ()
+    Algebraic.defaultEpsilon ()
 
 /-- The binary64 inputs decode to their natural numbers, so `binary64ExactLoss` is the exact loss
 of the decoded inputs. -/
@@ -1484,36 +1025,36 @@ theorem binary64_stable :
 
 /-! ## Gini impurity in binary32
 
-`labels 300`: 299 labels `0` and one label `1`, with impurity `2 · 299 / 300² = 299 / 45000`. -/
+`labels 90`: 89 labels `0` and one label `1`, with impurity `2 · 89 / 90² = 89 / 4050`. -/
 
 /-- The direct impurity is more than 32 units of roundoff from the exact impurity. -/
-theorem binary32_direct_gini :
-    ExecFloat.Binary.toRat? (Direct.gini (labels 300) : Binary32) = some (27869 / 2 ^ 22) ∧
-      ¬ MixedError (ExecFloat.Binary.toReal (Direct.gini (labels 300) : Binary32)) (299 / 45000)
+theorem Direct.gini_binary32_inaccurate :
+    ExecFloat.Binary.toRat? (Direct.gini (labels 90) : Binary32) = some (184343 / 2 ^ 23) ∧
+      ¬ MixedError (ExecFloat.Binary.toReal (Direct.gini (labels 90) : Binary32)) (89 / 4050)
         (32 * Model.unitRoundoffAt FloatFormat.binary32) 0 := by
-  have hvalue : ExecFloat.Binary.toRat? (Direct.gini (labels 300) : Binary32) =
-      some (27869 / 2 ^ 22) := by
+  have hvalue : ExecFloat.Binary.toRat? (Direct.gini (labels 90) : Binary32) =
+      some (184343 / 2 ^ 23) := by
     decide +kernel
   refine ⟨hvalue, fun bound => ?_⟩
   have h := bound.bound
   rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hvalue,
-    abs_of_pos (by norm_num : (0 : ℝ) < ((27869 / 2 ^ 22 : ℚ) : ℝ) - 299 / 45000),
-    abs_of_pos (by norm_num : (0 : ℝ) < 299 / 45000)] at h
+    abs_of_pos (by norm_num : (0 : ℝ) < ((184343 / 2 ^ 23 : ℚ) : ℝ) - 89 / 4050),
+    abs_of_pos (by norm_num : (0 : ℝ) < 89 / 4050)] at h
   norm_num [Model.unitRoundoffAt_eq, FloatFormat.binary32] at h
 
 /-- The impurity of `gini` is within one unit of roundoff of the exact impurity. -/
 theorem binary32_gini :
-    ExecFloat.Binary.toRat? (DecisionTree.Classifier.gini (labels 300) : Binary32) =
-        some (3567209 / 2 ^ 29) ∧
-      MixedError (ExecFloat.Binary.toReal (DecisionTree.Classifier.gini (labels 300) :
-        Binary32)) (299 / 45000) (Model.unitRoundoffAt FloatFormat.binary32) 0 := by
-  have hvalue : ExecFloat.Binary.toRat? (DecisionTree.Classifier.gini (labels 300) :
-      Binary32) = some (3567209 / 2 ^ 29) := by
+    ExecFloat.Binary.toRat? (DecisionTree.gini (labels 90) : Binary32) =
+        some (737369 / 2 ^ 25) ∧
+      MixedError (ExecFloat.Binary.toReal (DecisionTree.gini (labels 90) :
+        Binary32)) (89 / 4050) (Model.unitRoundoffAt FloatFormat.binary32) 0 := by
+  have hvalue : ExecFloat.Binary.toRat? (DecisionTree.gini (labels 90) :
+      Binary32) = some (737369 / 2 ^ 25) := by
     decide +kernel
   refine ⟨hvalue, MixedError.of_abs_sub_le_mul (Model.unitRoundoffAt_pos _).le ?_⟩
   rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hvalue,
-    abs_of_pos (by norm_num : (0 : ℝ) < ((3567209 / 2 ^ 29 : ℚ) : ℝ) - 299 / 45000),
-    abs_of_pos (by norm_num : (0 : ℝ) < 299 / 45000)]
+    abs_of_pos (by norm_num : (0 : ℝ) < ((737369 / 2 ^ 25 : ℚ) : ℝ) - 89 / 4050),
+    abs_of_pos (by norm_num : (0 : ℝ) < 89 / 4050)]
   norm_num [Model.unitRoundoffAt_eq, FloatFormat.binary32]
 
 end Cancellation
@@ -1528,7 +1069,7 @@ Cross-entropy of probabilities and binary cross-entropy clamp a probability into
 take the logarithm of the rounded value. That rounding is an absolute error of up to half the unit
 roundoff `u`, which the logarithm passes on to a loss of about `epsilon`. Once `epsilon` is below
 `u / 2`, `1 - epsilon` rounds to one and the loss to zero.
-`Tensor.crossEntropy (.probabilities epsilon)` and `BinaryCrossEntropy.term` take that
+`Tensor.crossEntropy (.probabilities epsilon)` and `Loss.BinaryCrossEntropy.term` take that
 logarithm as `log1p (-epsilon)`, so no `1 - epsilon` is rounded before it. Over the reals both are
 the standard formulas (`crossEntropy_real`, `binaryCrossEntropy_real`).
 
@@ -1538,7 +1079,7 @@ binary64 at `epsilon = 1e-17` the standard loss decodes to zero, and in binary64
 tolerance of `1e-15` accepts it. In bfloat16 at the default epsilon both standard losses decode to
 zero, more than 32 units of roundoff from the exact loss. In binary32 at the default epsilon the
 standard loss is more than one percent off. In each case the loss of
-`Tensor.crossEntropy` and `BinaryCrossEntropy.term` is within one unit of roundoff.
+`Tensor.crossEntropy` and `Loss.BinaryCrossEntropy.term` is within one unit of roundoff.
 -/
 
 
@@ -1559,16 +1100,18 @@ namespace Standard
 /-- Standard cross-entropy of probabilities: the logarithm of each probability clamped into
 `[epsilon, 1 - epsilon]`, with `1 - epsilon` rounded. -/
 def crossEntropy {s : Shape} (epsilon : α) (x target : Tensor α s) (dim : Fin s.rank)
-    (mean : Bool := true) : α :=
+    (reduction : Loss.Reduction := .mean) : α :=
   let clamp := fun v : α =>
     let v := if v > epsilon then v else epsilon
     if v < (1 : α) - epsilon then v else (1 : α) - epsilon
   let total := Tensor.sum (target * Tensor.log (map clamp x))
-  if mean then meanOverAxisSlices (s := s) dim (-total) else -total
+  match reduction with
+  | .mean => meanOverAxisSlices (s := s) dim (-total)
+  | .sum => -total
 
 /-- Standard binary cross-entropy: at the upper clamp the probability is the rounded
 `1 - epsilon` and its complement `epsilon`. -/
-def binaryCrossEntropy (predicted target : α) (epsilon : α := Context.defaultEpsilon) : α :=
+def binaryCrossEntropy (predicted target : α) (epsilon : α := Algebraic.defaultEpsilon) : α :=
   let p := if predicted > epsilon then predicted else epsilon
   let (p, logComplement) :=
     if p < (1 : α) - epsilon then (p, Context.log1p (-p))
@@ -1580,16 +1123,33 @@ end Standard
 
 /-! ## Inputs -/
 
+end Formulas
+end Clamp
+
+namespace CrossEntropyClamp
+variable {α : Type} [Storage α] [Context α]
+
 /-- A one-class prediction of probability one. -/
-def certain : Tensor α [1] := Tensor.ofFn fun _ => 1
+def certainPrediction : Tensor α [1] := Tensor.ofFn fun _ => 1
+
+end CrossEntropyClamp
+
+namespace Clamp
+open Tensor
+open FloatLib.Floats FloatLib.Numerics
+open FloatLib.Floats.Formats.BinaryInterchange
+section Formulas
+variable {α : Type} [Storage α] [Context α]
 
 /-- The cross-entropy of `certain` against the target `certain`. -/
 def loss (epsilon : α) : α :=
-  Tensor.crossEntropy (.probabilities epsilon) certain certain ⟨0, by decide⟩
+  Tensor.crossEntropy (.probabilities epsilon) CrossEntropyClamp.certainPrediction
+      CrossEntropyClamp.certainPrediction ⟨0, by decide⟩
 
 /-- The standard cross-entropy of `certain` against the target `certain`. -/
 def standardLoss (epsilon : α) : α :=
-  Standard.crossEntropy epsilon certain certain ⟨0, by decide⟩
+  Standard.crossEntropy epsilon CrossEntropyClamp.certainPrediction
+      CrossEntropyClamp.certainPrediction ⟨0, by decide⟩
 
 end Formulas
 
@@ -1600,20 +1160,20 @@ noncomputable def exactLoss (x : ℝ) : ℝ := -Real.log (1 - x)
 
 /-- Over the reals the cross-entropy of probabilities is the standard one. -/
 theorem crossEntropy_real {s : Shape} (x target : Tensor ℝ s) (dim : Fin s.rank) (epsilon : ℝ)
-    (mean : Bool) :
-    Tensor.crossEntropy (.probabilities epsilon) x target dim mean =
-      Standard.crossEntropy epsilon x target dim mean :=
-  Tensor.crossEntropy_probabilities_eq x target dim epsilon mean
+    (reduction : Loss.Reduction) :
+    Tensor.crossEntropy (.probabilities epsilon) x target dim reduction =
+      Standard.crossEntropy epsilon x target dim reduction := by
+  cases reduction <;> exact Tensor.crossEntropy_probabilities_eq x target dim epsilon _
 
 /-- Over the reals binary cross-entropy is the standard one. -/
 theorem binaryCrossEntropy_real (predicted target epsilon : ℝ) :
-    BinaryCrossEntropy.term predicted target epsilon =
+    Loss.BinaryCrossEntropy.term predicted target epsilon =
       Standard.binaryCrossEntropy predicted target epsilon := by
   have hlog : Context.log1p (-epsilon) = MathFunctions.log (1 - epsilon) := by
     rw [sub_eq_add_neg]
     exact Context.log1p_eq_log_one_add (-epsilon)
-  simp only [BinaryCrossEntropy.term, Standard.binaryCrossEntropy]
-  split_ifs <;> simp [hlog]
+  simp only [Loss.BinaryCrossEntropy.term, Loss.weightedLog_real, Standard.binaryCrossEntropy]
+  split_ifs <;> first | (exfalso; linarith) | simp [hlog]
 
 /-! ## Accuracy -/
 
@@ -1710,16 +1270,17 @@ to one. Its rounding error moves the standard loss by more than one percent. -/
 
 /-- The binary32 default epsilon decodes to `8796093 / 2⁴³`. -/
 theorem binary32DefaultEpsilon_toRat? :
-    ExecFloat.Binary.toRat? (Context.defaultEpsilon : Binary32) = some (8796093 / 2 ^ 43) := by
+    ExecFloat.Binary.toRat? (Algebraic.defaultEpsilon : Binary32) = some (8796093 / 2 ^ 43) := by
   decide +kernel
 
 /-- The standard loss decodes to `8912901 / 2⁴³`, more than one percent from the exact loss. -/
 theorem binary32_default_standard :
-    ExecFloat.Binary.toRat? (standardLoss (Context.defaultEpsilon : Binary32)) =
+    ExecFloat.Binary.toRat? (standardLoss (Algebraic.defaultEpsilon : Binary32)) =
         some (8912901 / 2 ^ 43) ∧
-      ¬ MixedError (ExecFloat.Binary.toReal (standardLoss (Context.defaultEpsilon : Binary32)))
-        (exactLoss (ExecFloat.Binary.toReal (Context.defaultEpsilon : Binary32))) (1 / 100) 0 := by
-  have hvalue : ExecFloat.Binary.toRat? (standardLoss (Context.defaultEpsilon : Binary32)) =
+      ¬ MixedError (ExecFloat.Binary.toReal (standardLoss (Algebraic.defaultEpsilon : Binary32)))
+        (exactLoss (ExecFloat.Binary.toReal (Algebraic.defaultEpsilon : Binary32))) (1 / 100)
+          0 := by
+  have hvalue : ExecFloat.Binary.toRat? (standardLoss (Algebraic.defaultEpsilon : Binary32)) =
       some (8912901 / 2 ^ 43) := by
     decide +kernel
   refine ⟨hvalue, ?_⟩
@@ -1730,12 +1291,12 @@ theorem binary32_default_standard :
 
 /-- The loss decodes to `8796097 / 2⁴³`, within one unit of roundoff of the exact loss. -/
 theorem binary32_default_stable :
-    ExecFloat.Binary.toRat? (loss (Context.defaultEpsilon : Binary32)) =
+    ExecFloat.Binary.toRat? (loss (Algebraic.defaultEpsilon : Binary32)) =
         some (8796097 / 2 ^ 43) ∧
-      MixedError (ExecFloat.Binary.toReal (loss (Context.defaultEpsilon : Binary32)))
-        (exactLoss (ExecFloat.Binary.toReal (Context.defaultEpsilon : Binary32)))
+      MixedError (ExecFloat.Binary.toReal (loss (Algebraic.defaultEpsilon : Binary32)))
+        (exactLoss (ExecFloat.Binary.toReal (Algebraic.defaultEpsilon : Binary32)))
         (Model.unitRoundoffAt FloatFormat.binary32) 0 := by
-  have hvalue : ExecFloat.Binary.toRat? (loss (Context.defaultEpsilon : Binary32)) =
+  have hvalue : ExecFloat.Binary.toRat? (loss (Algebraic.defaultEpsilon : Binary32)) =
       some (8796097 / 2 ^ 43) := by
     decide +kernel
   refine ⟨hvalue, ?_⟩
@@ -1748,23 +1309,35 @@ theorem binary32_default_stable :
 
 /-! ## Bfloat16 at the default epsilon -/
 
+end Clamp
+
+namespace CrossEntropyClamp
+open FloatLib.Floats
+
 /-- The bfloat16 default epsilon decodes to `67 / 2²⁶`. -/
-theorem bfloat16Epsilon_toRat? :
-    ExecFloat.Binary.toRat? (Context.defaultEpsilon : BFloat16) = some (67 / 2 ^ 26) := by
+theorem bfloat16DefaultEpsilon_toRat? :
+    ExecFloat.Binary.toRat? (Algebraic.defaultEpsilon : BFloat16) = some (67 / 2 ^ 26) := by
   decide +kernel
+
+end CrossEntropyClamp
+
+namespace Clamp
+open Tensor
+open FloatLib.Floats FloatLib.Numerics
+open FloatLib.Floats.Formats.BinaryInterchange
 
 /-- The standard cross-entropy and binary cross-entropy decode to zero, which is not within 32
 units of roundoff of the exact loss. -/
 theorem bfloat16_standard :
-    ExecFloat.Binary.toRat? (standardLoss (Context.defaultEpsilon : BFloat16)) = some 0 ∧
+    ExecFloat.Binary.toRat? (standardLoss (Algebraic.defaultEpsilon : BFloat16)) = some 0 ∧
       ExecFloat.Binary.toRat? (Standard.binaryCrossEntropy (1 : BFloat16) 1) = some 0 ∧
-      ¬ MixedError (ExecFloat.Binary.toReal (standardLoss (Context.defaultEpsilon : BFloat16)))
-        (exactLoss (ExecFloat.Binary.toReal (Context.defaultEpsilon : BFloat16)))
+      ¬ MixedError (ExecFloat.Binary.toReal (standardLoss (Algebraic.defaultEpsilon : BFloat16)))
+        (exactLoss (ExecFloat.Binary.toReal (Algebraic.defaultEpsilon : BFloat16)))
         (32 * Model.unitRoundoffAt FloatFormat.bfloat16) 0 ∧
       ¬ MixedError (ExecFloat.Binary.toReal (Standard.binaryCrossEntropy (1 : BFloat16) 1))
-        (exactLoss (ExecFloat.Binary.toReal (Context.defaultEpsilon : BFloat16)))
+        (exactLoss (ExecFloat.Binary.toReal (Algebraic.defaultEpsilon : BFloat16)))
         (32 * Model.unitRoundoffAt FloatFormat.bfloat16) 0 := by
-  have hce : ExecFloat.Binary.toRat? (standardLoss (Context.defaultEpsilon : BFloat16)) =
+  have hce : ExecFloat.Binary.toRat? (standardLoss (Algebraic.defaultEpsilon : BFloat16)) =
       some 0 := by
     decide +kernel
   have hbce : ExecFloat.Binary.toRat? (Standard.binaryCrossEntropy (1 : BFloat16) 1) = some 0 := by
@@ -1776,27 +1349,27 @@ theorem bfloat16_standard :
       (Or.inl (by norm_num [Model.unitRoundoffAt_eq, FloatFormat.bfloat16]))
   refine ⟨hce, hbce, ?_, ?_⟩
   · rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hce, Rat.cast_zero,
-      ExecFloat.Binary.toReal_of_toRat?_eq_some bfloat16Epsilon_toRat?]
+      ExecFloat.Binary.toReal_of_toRat?_eq_some CrossEntropyClamp.bfloat16DefaultEpsilon_toRat?]
     exact hfar
   · rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hbce, Rat.cast_zero,
-      ExecFloat.Binary.toReal_of_toRat?_eq_some bfloat16Epsilon_toRat?]
+      ExecFloat.Binary.toReal_of_toRat?_eq_some CrossEntropyClamp.bfloat16DefaultEpsilon_toRat?]
     exact hfar
 
 /-- The cross-entropy and binary cross-entropy decode to `67 / 2²⁶`, the decoded epsilon, within
 one unit of roundoff of the exact loss. -/
 theorem bfloat16_stable :
-    ExecFloat.Binary.toRat? (loss (Context.defaultEpsilon : BFloat16)) = some (67 / 2 ^ 26) ∧
-      ExecFloat.Binary.toRat? (BinaryCrossEntropy.term (1 : BFloat16) 1) = some (67 / 2 ^ 26) ∧
-      MixedError (ExecFloat.Binary.toReal (loss (Context.defaultEpsilon : BFloat16)))
-        (exactLoss (ExecFloat.Binary.toReal (Context.defaultEpsilon : BFloat16)))
+    ExecFloat.Binary.toRat? (loss (Algebraic.defaultEpsilon : BFloat16)) = some (67 / 2 ^ 26) ∧
+      ExecFloat.Binary.toRat? (Loss.BinaryCrossEntropy.term (1 : BFloat16) 1) = some (67 / 2 ^ 26) ∧
+      MixedError (ExecFloat.Binary.toReal (loss (Algebraic.defaultEpsilon : BFloat16)))
+        (exactLoss (ExecFloat.Binary.toReal (Algebraic.defaultEpsilon : BFloat16)))
         (Model.unitRoundoffAt FloatFormat.bfloat16) 0 ∧
-      MixedError (ExecFloat.Binary.toReal (BinaryCrossEntropy.term (1 : BFloat16) 1))
-        (exactLoss (ExecFloat.Binary.toReal (Context.defaultEpsilon : BFloat16)))
+      MixedError (ExecFloat.Binary.toReal (Loss.BinaryCrossEntropy.term (1 : BFloat16) 1))
+        (exactLoss (ExecFloat.Binary.toReal (Algebraic.defaultEpsilon : BFloat16)))
         (Model.unitRoundoffAt FloatFormat.bfloat16) 0 := by
-  have hce : ExecFloat.Binary.toRat? (loss (Context.defaultEpsilon : BFloat16)) =
+  have hce : ExecFloat.Binary.toRat? (loss (Algebraic.defaultEpsilon : BFloat16)) =
       some (67 / 2 ^ 26) := by
     decide +kernel
-  have hbce : ExecFloat.Binary.toRat? (BinaryCrossEntropy.term (1 : BFloat16) 1) =
+  have hbce : ExecFloat.Binary.toRat? (Loss.BinaryCrossEntropy.term (1 : BFloat16) 1) =
       some (67 / 2 ^ 26) := by
     decide +kernel
   have hnear : MixedError ((67 / 2 ^ 26 : ℚ) : ℝ) (exactLoss ((67 / 2 ^ 26 : ℚ) : ℝ))
@@ -1807,10 +1380,10 @@ theorem bfloat16_stable :
       (by norm_num [Model.unitRoundoffAt_eq, FloatFormat.bfloat16])
   refine ⟨hce, hbce, ?_, ?_⟩
   · rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hce,
-      ExecFloat.Binary.toReal_of_toRat?_eq_some bfloat16Epsilon_toRat?]
+      ExecFloat.Binary.toReal_of_toRat?_eq_some CrossEntropyClamp.bfloat16DefaultEpsilon_toRat?]
     exact hnear
   · rw [ExecFloat.Binary.toReal_of_toRat?_eq_some hbce,
-      ExecFloat.Binary.toReal_of_toRat?_eq_some bfloat16Epsilon_toRat?]
+      ExecFloat.Binary.toReal_of_toRat?_eq_some CrossEntropyClamp.bfloat16DefaultEpsilon_toRat?]
     exact hnear
 
 /-! ## Binary64 at `epsilon = 1e-17` -/
@@ -1867,7 +1440,7 @@ end Clamp
 /-!
 ## The cosine loss at a nonpositive epsilon, checked by the kernel
 
-`CosineLoss.fiberLoss` computes the stable `‖p̂ - t̂‖² / 2` of `Cancellation` when both
+`Loss.Cosine.fiberLoss` computes the stable `‖p̂ - t̂‖² / 2` of `Cancellation` when both
 norms are positive and above their floors. `Standard.fiberLoss` requires a positive epsilon and
 norms above their floors. At `epsilon = 0`, or at any negative epsilon, it computes the direct
 `1 - p̂ · t̂` (`Standard.fiberLoss_of_not_pos`), although `p̂` and `t̂` are unit vectors over the
@@ -1902,9 +1475,9 @@ namespace Standard
 /-- Standard cosine fiber loss: `‖p̂ - t̂‖² / 2` at a positive epsilon with both norms above their
 floors, and `1 - p̂ · t̂` otherwise. -/
 def fiberLoss {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (epsilon : α := Context.defaultEpsilon) : α :=
-  let (predScale, predNorm) := CosineLoss.normFactors predicted epsilon
-  let (targetScale, targetNorm) := CosineLoss.normFactors target epsilon
+    (epsilon : α := Algebraic.defaultEpsilon) : α :=
+  let (predScale, predNorm) := Loss.Cosine.normFactors predicted epsilon
+  let (targetScale, targetNorm) := Loss.Cosine.normFactors target epsilon
   let normalizedPred := Tensor.map (fun value => (value / predScale) / predNorm) predicted
   let normalizedTarget := Tensor.map (fun value => (value / targetScale) / targetNorm) target
   if epsilon > 0 ∧ predNorm > epsilon / predScale ∧ targetNorm > epsilon / targetScale then
@@ -1929,11 +1502,11 @@ end Formulas
 
 /-- Over the reals the fiber loss is the standard one. -/
 theorem fiberLoss_real {s : Shape} (p t : Tensor ℝ s) (epsilon : ℝ) :
-    CosineLoss.fiberLoss p t epsilon = Standard.fiberLoss p t epsilon := by
-  rw [CosineLoss.fiberLoss_eq_one_sub_dot]
+    Loss.Cosine.fiberLoss p t epsilon = Standard.fiberLoss p t epsilon := by
+  rw [Loss.Cosine.fiberLoss_eq_one_sub_dot]
   unfold Standard.fiberLoss
-  set f := CosineLoss.normFactors p epsilon
-  set g := CosineLoss.normFactors t epsilon
+  set f := Loss.Cosine.normFactors p epsilon
+  set g := Loss.Cosine.normFactors t epsilon
   set P := Tensor.map (fun value => (value / f.1) / f.2) p
   set Q := Tensor.map (fun value => (value / g.1) / g.2) t
   change 1 - Tensor.sum (P * Q) =
@@ -1941,13 +1514,13 @@ theorem fiberLoss_real {s : Shape} (p t : Tensor ℝ s) (epsilon : ℝ) :
       (Tensor.sum ((P - Q) * (P - Q)) / 2) (1 - Tensor.sum (P * Q))
   split_ifs with h
   · obtain ⟨he, hp, ht⟩ := h
-    have hf : 0 < f.1 := lt_of_lt_of_le (abs_pos.2 he.ne') (le_max_right _ _)
-    have hg : 0 < g.1 := lt_of_lt_of_le (abs_pos.2 he.ne') (le_max_right _ _)
-    have hstable : CosineLoss.fiberLoss p t epsilon =
+    have hf : 0 < f.1 := lt_of_lt_of_le he (le_max_right _ _)
+    have hg : 0 < g.1 := lt_of_lt_of_le he (le_max_right _ _)
+    have hstable : Loss.Cosine.fiberLoss p t epsilon =
         Tensor.sum ((P - Q) * (P - Q)) / 2 := by
-      unfold CosineLoss.fiberLoss
+      unfold Loss.Cosine.fiberLoss
       exact ite_eq_left ⟨lt_trans (div_pos he hf) hp, hp, lt_trans (div_pos he hg) ht, ht⟩
-    rw [← hstable, CosineLoss.fiberLoss_eq_one_sub_dot]
+    rw [← hstable, Loss.Cosine.fiberLoss_eq_one_sub_dot]
   · rfl
 
 /-! ## Cosine loss in bfloat16 at `epsilon = 0` -/
@@ -2085,39 +1658,43 @@ end CosineGuard
 ## The two-pass variance near the overflow threshold
 
 In binary16 the deviations of `[181, -1447/8]` from its mean `1/16` round to `±181` and their
-squares to `32768`, whose sum `65536` overflows, so the two-pass variance `Tensor.twoPassVar` is
-`+∞` although the variance is about `32738.4`. `Tensor.var` recomputes it from the halved entries.
+squares to `32768`, whose sum `65536` overflows, so the two-pass variance, `Tensor.var` at
+`rescale := false`, is `+∞` although the population variance is about `32738.4`. `Tensor.var`
+recomputes it from the halved entries.
 -/
 
 namespace Variance
 
 open FloatLib.Floats
 
-/-- In binary16 the two-pass variance of `[181, -1447/8]` is `+∞`, and `Tensor.var` decodes to
-`32768`. -/
+/-- In binary16 the two-pass population variance of `[181, -1447/8]` is `+∞`, and `Tensor.var` at
+`correction := 0` decodes to `32768`. -/
 example :
     let x : Tensor Binary16 [2] := Tensor.ofFn fun i => if i = 0 then 181 else -1447 / 8
     let entry (v : Tensor Binary16 (Shape.reduce [2] [⟨0, by decide⟩] false)) :=
       Tensor.item (Tensor.castShape v (Shape.reduce_singleton _ _))
-    ExecFloat.Binary.isInfinite (entry (Tensor.twoPassVar x [⟨0, by decide⟩] false)) = true ∧
-      ExecFloat.Binary.toRat? (entry (Tensor.var x [⟨0, by decide⟩] false)) = some 32768 := by
+    ExecFloat.Binary.isInfinite
+        (entry (Tensor.var x [⟨0, by decide⟩] false (correction := 0) (rescale := false))) =
+          true ∧
+      ExecFloat.Binary.toRat? (entry (Tensor.var x [⟨0, by decide⟩] false (correction := 0))) =
+        some 32768 := by
   decide +kernel
 
 end Variance
 
-end TorchLean.Examples
+end TorchLeanExamples.DeepDives.Floats.RoundingBugs
 
 /-!
 ## The distillation gradient at the teacher logits
 
 At the teacher logits `SoftmaxCrossEntropy.teacher`, `[2, 1, 0]`, that
 `SoftmaxCrossEntropy.checkDistillZero` uses, the kernel decides the conditions of
-`TorchLean.Roundoff.distillLossBackward_self` in binary32 and
-bfloat16. It also evaluates the whole gradient in binary32, bfloat16 and binary64, where every
-coordinate decodes to zero.
+`TorchLean.Roundoff.distillLossBackward_self` in binary32 and bfloat16. It also evaluates the
+whole gradient in binary64, where every coordinate decodes to zero.
 -/
 
-namespace TorchLean.Examples.Distillation
+namespace TorchLeanExamples.DeepDives.Floats.RoundingBugs.Distillation
+open TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
 
@@ -2125,39 +1702,21 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
 conditions the kernel decides. -/
 theorem backward_self_binary32 (c : Shape.Coord [3]) :
     ExecFloat.Binary.toRat? (Tensor.distillLossBackward ⟨0, Shape.AxisInBounds.proof⟩
-      (SoftmaxCrossEntropy.teacher : Tensor Binary32 [3]) SoftmaxCrossEntropy.teacher c) =
+      (SoftmaxCrossEntropy.teacher : Tensor Binary32 [3]) SoftmaxCrossEntropy.teacher .mean c) =
       some 0 :=
-  Roundoff.distillLossBackward_self ⟨0, Shape.AxisInBounds.proof⟩ _ (by decide)
+  Roundoff.distillLossBackward_self ⟨0, Shape.AxisInBounds.proof⟩ _ .mean (by decide)
     (by decide +kernel) (by decide +kernel) c
 
 /-- The same in bfloat16. -/
 theorem backward_self_bfloat16 (c : Shape.Coord [3]) :
     ExecFloat.Binary.toRat? (Tensor.distillLossBackward ⟨0, Shape.AxisInBounds.proof⟩
-      (SoftmaxCrossEntropy.teacher : Tensor BFloat16 [3]) SoftmaxCrossEntropy.teacher c) =
+      (SoftmaxCrossEntropy.teacher : Tensor BFloat16 [3]) SoftmaxCrossEntropy.teacher .mean c) =
       some 0 :=
-  Roundoff.distillLossBackward_self ⟨0, Shape.AxisInBounds.proof⟩ _ (by decide)
+  Roundoff.distillLossBackward_self ⟨0, Shape.AxisInBounds.proof⟩ _ .mean (by decide)
     (by decide +kernel) (by decide +kernel) c
 
-/-- The check `SoftmaxCrossEntropy.checkDistillZero` in binary32: every coordinate of the
+/-- The check `SoftmaxCrossEntropy.checkDistillZero` in binary64: every coordinate of the
 gradient at equal logits decodes to zero. -/
-theorem backward_teacher_binary32 (i : Fin 3) :
-    ExecFloat.Binary.toRat?
-      ((Tensor.distillLossBackward ⟨0, Shape.AxisInBounds.proof⟩
-        (SoftmaxCrossEntropy.teacher : Tensor Binary32 [3])
-        SoftmaxCrossEntropy.teacher).getScalar i) = some 0 := by
-  revert i
-  decide +kernel
-
-/-- The same in bfloat16. -/
-theorem backward_teacher_bfloat16 (i : Fin 3) :
-    ExecFloat.Binary.toRat?
-      ((Tensor.distillLossBackward ⟨0, Shape.AxisInBounds.proof⟩
-        (SoftmaxCrossEntropy.teacher : Tensor BFloat16 [3])
-        SoftmaxCrossEntropy.teacher).getScalar i) = some 0 := by
-  revert i
-  decide +kernel
-
-/-- The same in binary64. -/
 theorem backward_teacher_binary64 (i : Fin 3) :
     ExecFloat.Binary.toRat?
       ((Tensor.distillLossBackward ⟨0, Shape.AxisInBounds.proof⟩
@@ -2166,4 +1725,4 @@ theorem backward_teacher_binary64 (i : Fin 3) :
   revert i
   decide +kernel
 
-end TorchLean.Examples.Distillation
+end TorchLeanExamples.DeepDives.Floats.RoundingBugs.Distillation

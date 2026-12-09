@@ -20,8 +20,6 @@ avoids recomputing a source index for every scalar. The helpers keep
 
 namespace TorchLean.Native
 
-open Tensor (Rep)
-
 universe u
 
 /--
@@ -228,7 +226,7 @@ four static index constants, and the native outer loop.
     (rowCount rowLength sourceStride sourceOffset : Nat)
     (hShapeSize : rowCount * rowLength = Shape.size shape)
     (rowBound : USize) (hRowBound : rowBound.toNat = rowCount)
-    (source : Rep α sourceShape)
+    (source : Tensor α sourceShape)
     (values : Fin (Shape.size shape) → α)
     (hRanges :
       ∀ row : Fin rowCount,
@@ -242,7 +240,7 @@ four static index constants, and the native outer loop.
               have hColumn := column.isLt
               omega⟩ =
           values (Fin.cast hShapeSize (finProdFinEquiv (row, column)))) :
-    Rep α shape :=
+    Tensor α shape :=
   let rectangularValues : Fin (rowCount * rowLength) → α :=
     fun index => values (Fin.cast hShapeSize index)
   let hBufferRanges :
@@ -262,7 +260,7 @@ four static index constants, and the native outer loop.
         rectangularValues (finProdFinEquiv (row, column)) :=
     fun row column => by
       exact hValues row column
-  Rep.mk
+  Tensor.mk
     (bufferOfSlices rowCount rowLength sourceStride sourceOffset
       rowBound hRowBound source.buffer)
     (by
@@ -275,13 +273,13 @@ four static index constants, and the native outer loop.
 /--
 The native tensor slice builder equals its ordinary finite-function tensor.
 -/
-theorem tensorOfSlices_correct
+theorem tensorOfSlices_eq_ofFlatFn
     {α : Type u} [storage : Storage α]
     {shape sourceShape : Shape}
     (rowCount rowLength sourceStride sourceOffset : Nat)
     (hShapeSize : rowCount * rowLength = Shape.size shape)
     (rowBound : USize) (hRowBound : rowBound.toNat = rowCount)
-    (source : Rep α sourceShape)
+    (source : Tensor α sourceShape)
     (values : Fin (Shape.size shape) → α)
     (hRanges :
       ∀ row : Fin rowCount,
@@ -297,8 +295,8 @@ theorem tensorOfSlices_correct
           values (Fin.cast hShapeSize (finProdFinEquiv (row, column)))) :
     tensorOfSlices rowCount rowLength sourceStride sourceOffset
         hShapeSize rowBound hRowBound source values hRanges hValues =
-      Rep.ofFlatFn values := by
-  apply Rep.mk_eq_ofFlatFn values
+      Tensor.ofFlatFn values := by
+  apply Tensor.mk_eq_ofFlatFn values
   let rectangularValues : Fin (rowCount * rowLength) → α :=
     fun index => values (Fin.cast hShapeSize index)
   let hBufferRanges :

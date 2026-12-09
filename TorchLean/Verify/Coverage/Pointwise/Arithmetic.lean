@@ -13,17 +13,16 @@ public import TorchLean.Tensor.Elementwise
 # Roundoff coverage of the arithmetic of core ATen and `jax.lax`
 
 `#roundoff_coverage` runs `roundoff` on the value of each arithmetic operator of
-`TorchLean.Tensor.Elementwise` at a coordinate of the result, for the configured scalar of
-an arbitrary format, for native `Float32` and for the rounded reals `FP32`. Shapes are
+`TorchLean.Tensor.Elementwise` at a coordinate of the result, for the configured scalar of an
+arbitrary format, for native `Float32` and for the rounded reals `Rounded .binary32`. Shapes are
 variables, so each theorem holds at every shape. `sqrt` has one route for each constructor of its
-policy argument `SqrtPolicy`. The theorems are declared in the namespace
-`TorchLean.Coverage.Pointwise`, which every module under
-`TorchLean/Verify/Coverage/Pointwise/` shares.
+policy argument `SqrtPolicy`. Each theorem is named
+`TorchLean.Roundoff.<declaration>.<route>_<kind>` after the declaration it bounds.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Pointwise
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
@@ -32,4 +31,4 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
     Tensor.reciprocal, Tensor.sqrt, Tensor.rsqrt, Tensor.hypot, Tensor.lerp, Tensor.addcmul,
     Tensor.addcdiv
 
-end TorchLean.Coverage.Pointwise
+end TorchLean

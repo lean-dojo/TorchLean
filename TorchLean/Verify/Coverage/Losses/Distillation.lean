@@ -13,15 +13,16 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the distillation loss of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. The theorems are declared in the namespace `TorchLean.Coverage.Losses`,
-which every module under `TorchLean/Verify/Coverage/Losses/` shares.
+`TorchLean.Op.rule?`. `Op.distillLoss` has its routes once at `.mean` and once at `.sum`, since the
+command takes its reduction through the constructors of `Loss.Reduction`. Each theorem is named
+`TorchLean.Roundoff.<declaration>.<route>_<kind>` after the declaration it bounds.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Losses
+namespace TorchLean
 
 #roundoff_coverage
-  losses := Op.distill
+  losses := Op.distillLoss
 
-end TorchLean.Coverage.Losses
+end TorchLean

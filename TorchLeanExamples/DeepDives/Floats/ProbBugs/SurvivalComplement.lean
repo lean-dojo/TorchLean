@@ -6,32 +6,16 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.RuntimeApprox.Constants
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
-public import TorchLean.Verify.RuntimeApprox.NF.CROWN
-public import TorchLean.Verify.NumericalCertificate
-public import TorchLean.Verify.Floats.IEEE754.Expressions
-public import TorchLean.Verify.RuntimeApprox.NF.Attention
-public import TorchLean.Verify.RuntimeApprox.NF.Convolution
-public import TorchLean.Verify.RuntimeApprox.NF.EndToEnd
-public import TorchLean.Verify.RuntimeApprox.NF.Normalization
-public import TorchLean.Verify.RuntimeApprox.NF.Optimizers
-public import TorchLean.Verify.RuntimeApprox.NF.ReductionOps
-public import TorchLean.Verify.Floats.IEEE754.Reductions
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Autograd -- shake: keep
-public import TorchLean.Verify.RuntimeApprox.Roundoff.SoftmaxShift
-public import TorchLean.Verify.RuntimeApprox.TransformerBlock
 public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Context.Real
-public import TorchLean.Tensor.Layers.Activation
-public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Real
-public import FloatLib.Numerics.MixedError.Basic
 import TorchLean.NN.Gradients.Activation
 public import FloatLib.Tactic.Roundoff
 public import FloatLib.Tactic.Numerics.Attribute
 public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.Tactic.Init
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Mixed
+public import FloatLib.Numerics.ErrorBound.Loop
 
 /-!
 # Rounding bugs in other libraries' formulas, continued
@@ -65,7 +49,8 @@ these operations.
 
 @[expose] public section
 
-namespace TorchLean.Examples
+namespace TorchLeanExamples.DeepDives.Floats.ProbBugs.SurvivalComplement
+open TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
 
@@ -98,7 +83,7 @@ theorem logSumExp_real (xs : List ℝ) (hxs : xs ≠ []) (m : ℝ) :
     List.sum_pos _ (fun y hy => by
       obtain ⟨x, -, rfl⟩ := List.mem_map.mp hy
       exact Real.exp_pos x) (by simpa using hxs)
-  simp only [logSumExp, MathFunctions.log]
+  simp only [logSumExp, MathFunctions.log, Context.log]
   rw [hshift, Real.log_mul (Real.exp_pos _).ne' hpos.ne', Real.log_exp]
   ring
 
@@ -298,7 +283,7 @@ end SumBugs.Variance
 
 /-! ## The survival function as one minus the CDF -/
 
-namespace ProbBugs.Survival
+namespace Survival
 
 section Formulas
 
@@ -309,31 +294,31 @@ variable {α : Type} [Context α]
 def libraryCDF (t : α) : α := -Context.expm1 (-t)
 
 /-- The default survival function of a distribution without its own, `1 - libraryCDF`. -/
-def librarySf (t : α) : α := 1 - libraryCDF t
+def librarySF (t : α) : α := 1 - libraryCDF t
 
 /-- The default log survival function, `log1p (-cdf)`. -/
-def libraryLogSf (t : α) : α := Context.log1p (-libraryCDF t)
+def libraryLogSF (t : α) : α := Context.log1p (-libraryCDF t)
 
 /-- The Weibull survival function `exp (-t)`. -/
 def sf (t : α) : α := MathFunctions.exp (-t)
 
 /-- The Weibull log survival function `-t`. -/
-def logSf (t : α) : α := -t
+def logSF (t : α) : α := -t
 
 end Formulas
 
 /-- Over the reals both survival functions are `exp (-t)`. -/
-theorem sf_real (t : ℝ) : librarySf t = Real.exp (-t) ∧ sf t = Real.exp (-t) := by
+theorem sf_real (t : ℝ) : librarySF t = Real.exp (-t) ∧ sf t = Real.exp (-t) := by
   refine ⟨?_, by simp only [sf, MathFunctions.exp_real]⟩
-  rw [librarySf, libraryCDF,
+  rw [librarySF, libraryCDF,
     Context.expm1_eq_exp_sub_one]
   ring
 
 /-- Over the reals both log survival functions are `-t`. -/
-theorem logSf_real (t : ℝ) : libraryLogSf t = -t ∧ logSf t = -t := by
+theorem logSF_real (t : ℝ) : libraryLogSF t = -t ∧ logSF t = -t := by
   refine ⟨?_, rfl⟩
   have hlog (v : ℝ) : Context.log1p v = Real.log (1 + v) := Context.log1p_eq_log_one_add v
-  rw [libraryLogSf, libraryCDF,
+  rw [libraryLogSF, libraryCDF,
     Context.expm1_eq_exp_sub_one, hlog,
     show 1 + -(-(Real.exp (-t) - 1)) = Real.exp (-t) by ring, Real.log_exp]
 
@@ -342,17 +327,17 @@ theorem logSf_real (t : ℝ) : libraryLogSf t = -t ∧ logSf t = -t := by
 /-- At `t = 32`, Weibull shape five at `x = 2`, the binary32 CDF decodes to one, the library
 survival function to zero, which is not within any relative error below one of `exp (-32)`, and
 the library log survival function is not finite. `sf` decodes to `1868901 / 2 ^ 67`, within
-relative error `2⁻²³` of `exp (-32)`, and `logSf` is `-32`. -/
+relative error `2⁻²³` of `exp (-32)`, and `logSF` is `-32`. -/
 theorem binary32 :
     ExecFloat.Binary.toRat? (libraryCDF (32 : Binary32)) = some 1 ∧
-      ExecFloat.Binary.toRat? (librarySf (32 : Binary32)) = some 0 ∧
-      (∀ r < 1, ¬ MixedError (ExecFloat.Binary.toReal (librarySf (32 : Binary32)))
+      ExecFloat.Binary.toRat? (librarySF (32 : Binary32)) = some 0 ∧
+      (∀ r < 1, ¬ MixedError (ExecFloat.Binary.toReal (librarySF (32 : Binary32)))
         (Real.exp (-32)) r 0) ∧
-      ExecFloat.Binary.isFinite (libraryLogSf (32 : Binary32)) = false ∧
+      ExecFloat.Binary.isFinite (libraryLogSF (32 : Binary32)) = false ∧
       ExecFloat.Binary.toRat? (sf (32 : Binary32)) = some (1868901 / 2 ^ 67) ∧
       MixedError (ExecFloat.Binary.toReal (sf (32 : Binary32))) (Real.exp (-32)) (1 / 2 ^ 23) 0 ∧
-      ExecFloat.Binary.toRat? (logSf (32 : Binary32)) = some (-32) := by
-  have hlib : ExecFloat.Binary.toRat? (librarySf (32 : Binary32)) = some 0 := by
+      ExecFloat.Binary.toRat? (logSF (32 : Binary32)) = some (-32) := by
+  have hlib : ExecFloat.Binary.toRat? (librarySF (32 : Binary32)) = some 0 := by
     decide +kernel
   have hst : ExecFloat.Binary.toRat? (sf (32 : Binary32)) = some (1868901 / 2 ^ 67) := by
     decide +kernel
@@ -389,10 +374,10 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 
 /-- The library survival function: the absolute part of the bound contains the unit roundoff
 times the CDF, about one in the upper tail, which does not shrink with `exp (-t)`. -/
-roundoff mixed theorem library_sf_error :=
+roundoff mixed theorem librarySF_error :=
   fun (t : Value) (_hformat : format.isIEEE = true)
     (_ht : ExecFloat.Binary.isFinite t = true) =>
-    ExecFloat.Binary.toReal (librarySf t)
+    ExecFloat.Binary.toReal (librarySF t)
 
 /-- `sf`: besides underflow, the bound is the unit roundoff times `exp (-t)`. -/
 roundoff mixed theorem sf_error :=
@@ -402,6 +387,6 @@ roundoff mixed theorem sf_error :=
 
 end Roundoff
 
-end ProbBugs.Survival
+end Survival
 
-end TorchLean.Examples
+end TorchLeanExamples.DeepDives.Floats.ProbBugs.SurvivalComplement

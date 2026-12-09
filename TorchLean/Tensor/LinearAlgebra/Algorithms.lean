@@ -9,18 +9,26 @@ module
 public import Mathlib.Logic.Function.Iterate
 public import TorchLean.Tensor.AdjacentSwap
 public import TorchLean.Tensor.Contract
+public import TorchLean.Tensor.Factorization
+public import TorchLean.Tensor.Layers.Normalization.RMSNorm
 
 /-!
 # Tensor Numerical Algorithms
 
 Reference implementations for the classical model specifications and for runtime code such as PPO
-advantage normalization: matrix minors, determinants and inverses (`minor`,
-`determinant`, `inverse?`), power iteration (`powerIteration`), the
-Euclidean distance (`euclideanDistance`) and two vector normalizations
-(`normalizeL2`, `normalizeZscore`).
+advantage normalization: determinants and inverses (`Tensor.det`, `inv?`), power iteration
+(`powerIteration`), the Euclidean norm and distance (`l2Norm`, `dist`) and two
+normalizations (`normalizeL2`, `normalizeZscore`) of a tensor of any shape, which read its entries
+in row-major order as one vector.
+
+The cofactor determinant and inverse, Gaussian elimination without pivoting and back substitution
+are written once, as programs on the entries of a matrix over the scalar operations of a monad
+(`Factorization.ScalarOps`). `Tensor.det` and `Tensor.inv?` run them with the scalar's own
+arithmetic (`ScalarOps.pure`), and `GMM.scores` records them on a tape (`GMM.entryOps`), where
+their gradients come from the registered operators.
 
 The definitions put mathematical clarity and shape safety (through `TorchLean.Tensor`) ahead of
-speed. `determinant` uses Laplace expansion, which costs exponential time, so it is meant for
+speed. `Tensor.det` uses Laplace expansion, which costs exponential time, so it is meant for
 small matrices (for example, 2 x 2 or 3 x 3) and for reference code in proofs. For large-scale
 linear algebra, use the runtime layer and its array-backed kernels.
 -/
@@ -30,216 +38,274 @@ linear algebra, use the runtime layer and its array-backed kernels.
 
 open FloatLib.Numerics (MathFunctions)
 
+namespace TorchLean.Factorization
+
+/-- The scalar operations of a program on the entries of a matrix, in the monad `m` on the
+scalars `R`. `ScalarOps.pure` is the scalar's own arithmetic; `GMM.entryOps` records each one on
+a tape as a registered operator. -/
+structure ScalarOps (m : Type → Type) (R : Type) where
+  /-- The constant zero. -/
+  zero : m R
+  /-- The constant one. -/
+  one : m R
+  /-- Addition. -/
+  add : R → R → m R
+  /-- Subtraction. -/
+  sub : R → R → m R
+  /-- Multiplication. -/
+  mul : R → R → m R
+  /-- Division. -/
+  div : R → R → m R
+  /-- Negation. -/
+  neg : R → m R
+
+/-- The scalar's own arithmetic. -/
+def ScalarOps.pure {α : Type} [Context α] : ScalarOps Id α :=
+  ⟨Pure.pure 0, Pure.pure 1, fun x y => Pure.pure (x + y), fun x y => Pure.pure (x - y),
+    fun x y => Pure.pure (x * y), fun x y => Pure.pure (x / y), fun x => Pure.pure (-x)⟩
+
+variable {m : Type → Type} [Monad m] {R : Type} (ops : ScalarOps m R)
+
+/-- The determinant of the `n × n` matrix with entries `a i j`, by cofactor (Laplace) expansion
+along the first row, with the cases `n = 0, 1, 2` written out: from zero, entry `a 0 j` times the
+determinant of its minor is added where `j` is even and subtracted where it is odd, `j` from `0`.
+-/
+def determinant : (n : Nat) → (Fin n → Fin n → R) → m R
+  | 0, _ => ops.one
+  | 1, a => pure (a 0 0)
+  | 2, a => do
+    let diagonal ← ops.mul (a 0 0) (a 1 1)
+    let antidiagonal ← ops.mul (a 0 1) (a 1 0)
+    ops.sub diagonal antidiagonal
+  | n + 3, a => do
+    (List.finRange (n + 3)).foldlM (init := ← ops.zero) fun total j => do
+      let minor ← determinant (n + 2) fun r c => a r.succ (j.succAbove c)
+      let term ← ops.mul (a 0 j) minor
+      if j.val % 2 = 0 then ops.add total term else ops.sub total term
+
+/-- Entry `(i, j)` of the inverse of the square matrix with entries `a`, given its determinant
+`det`, by the adjugate: the `determinant` of the minor without row `j` and column `i`, negated
+(`neg`) where `i + j` is odd, divided by `det`. The reciprocal of `det`, which can leave the range
+where the inverse does not, is not formed. -/
+def inverseEntry : {n : Nat} → (Fin n → Fin n → R) → R → Fin n → Fin n → m R
+  | 0, _, _, i, _ => i.elim0
+  | n + 1, a, det, i, j => do
+    let minor ← determinant ops n fun r c => a (j.succAbove r) (i.succAbove c)
+    let cofactor ← if (i.val + j.val) % 2 = 0 then pure minor else ops.neg minor
+    ops.div cofactor det
+
+/-- The rows of the inverse of the `n × n` matrix with entries `a`, given its determinant `det`:
+`inverseEntry` at each row and column, in row-major order. -/
+def inverseEntries (n : Nat) (a : Fin n → Fin n → R) (det : R) : m (Array (Array R)) :=
+  (List.finRange n).toArray.mapM fun i =>
+    (List.finRange n).toArray.mapM fun j => inverseEntry ops a det i j
+
+/-- Gaussian elimination without pivoting on the first `n` columns of `rows`, a matrix given as an
+array of rows of entries, with `zero` read for a missing entry. Step `k`, for `k` from `0` to
+`n - 1`, divides entry `k` of each row `i > k` by the pivot, entry `k` of row `k` (`div`), keeps
+that multiplier as entry `k` of row `i`, and subtracts the multiplier times row `k` from the
+entries of row `i` after column `k` (`mul`, `sub`), the columns after `n` included.
+
+For an `n × n` matrix `A = L U` the result holds `U` on and above the diagonal, the pivots on the
+diagonal, and below it the multipliers, the entries of `L` under its unit diagonal, as LAPACK's
+`getrf` stores them without its row interchanges. Columns after `n` come out multiplied by `L⁻¹`.
+The pivots keep the scale of the entries where the determinant, their product, can leave the
+range of a floating-point backend. -/
+def eliminate (n : Nat) (zero : R) (rows : Array (Array R)) : m (Array (Array R)) :=
+  (List.range n).foldlM (init := rows) fun rows k => do
+    let pivotRow := rows.getD k #[]
+    rows.mapIdxM fun i row => do
+      if k < i then
+        let multiplier ← ops.div (row.getD k zero) (pivotRow.getD k zero)
+        row.mapIdxM fun j entry => do
+          if j = k then pure multiplier
+          else if k < j then ops.sub entry (← ops.mul multiplier (pivotRow.getD j zero))
+          else pure entry
+      else pure row
+
+/-- Back substitution on the result of `eliminate`: the solution `u` of `U u = y`, with `U` the
+upper triangle of the first `n` columns of `rows` and `y` column `n`, with `zero` read for a missing
+entry. From the last row up, `u_i` is `y_i` minus `U_ij u_j` for `j` from `i + 1` to `n - 1` in
+that order (`mul`, `sub`), divided by the pivot `U_ii` (`div`). Over exact reals it solves every
+system whose pivots are nonzero, of either sign. -/
+def backSubstitute (n : Nat) (zero : R) (rows : Array (Array R)) : m (Array R) :=
+  List.toArray <$> (List.range n).reverse.foldlM (init := ([] : List R)) fun later i => do
+    let row := rows.getD i #[]
+    let residual ← ((row.extract (i + 1) n).toList.zip later).foldlM (init := row.getD n zero)
+      fun residual (entry, value) => do ops.sub residual (← ops.mul entry value)
+    pure ((← ops.div residual (row.getD i zero)) :: later)
+
+end TorchLean.Factorization
+
 namespace TorchLean.Tensor
 
 variable {α : Type} [Storage α] [Context α]
 
--- Matrix operations used by classical model specifications.
-
-/-- Skipping position `skip` sends `i : Fin (n - 1)` to a natural number below `n`: to `i` when
-`i < skip`, and to `i + 1` otherwise. -/
-theorem minor_index_lt {n : ℕ} (skip : Fin n) (i : Fin (n - 1)) :
-    (if i.val < skip.val then i.val else i.val + 1) < n := by
-  by_cases h : i.val < skip.val <;> simp [h]
-  · exact Nat.lt_of_lt_of_le i.isLt (Nat.pred_le n)
-  · grind
-
 /--
-The minor of an `n × n` matrix with `row` and `col` deleted, an `(n-1) × (n-1)` matrix.
-
-`determinant` uses these minors for Laplace expansion, and `Tensor.inverse?` uses them for the
-adjugate.
--/
-def minor {α : Type} [Storage α] {n : Nat}
-    (matrix : Tensor α [n, n])
-    (row col : Fin n) :
-    Tensor α [n - 1, n - 1] :=
-  Tensor.dim (fun i =>
-    Tensor.dim (fun j =>
-      let actualI := if i.val < row.val then i.val else i.val + 1
-      let actualJ := if j.val < col.val then j.val else j.val + 1
-      Tensor.scalar (
-        get2 matrix
-          ⟨actualI, minor_index_lt row i⟩
-          ⟨actualJ, minor_index_lt col j⟩
-      )
-    )
-  )
-
-
-/--
-Determinant of an `n × n` matrix by cofactor (Laplace) expansion along the first row, with the
-cases `n = 0, 1, 2` written out.
-
-The expansion is clear but takes exponential time, so it is meant for very small `n` and for
+The determinant of a square matrix, `Factorization.determinant` on its entries with the scalar's
+own arithmetic: cofactor (Laplace) expansion along the first row, with the cases `n = 0, 1, 2`
+written out. The expansion takes exponential time, so it is meant for very small `n` and for
 reference code in proofs.
 -/
-def determinant {α : Type} [Storage α] [Context α] :
-  ∀ {n : Nat}, Tensor α [n, n] → Tensor α .scalar
-| 0, _ => Tensor.scalar 1
-| 1, A =>
-  Tensor.scalar (get2 A ⟨0, Nat.zero_lt_succ 0⟩ ⟨0, Nat.zero_lt_succ 0⟩)
-| 2, A =>
-  let zero : Fin 2 := ⟨0, Nat.zero_lt_succ 1⟩
-  let one : Fin 2 := ⟨1, Nat.succ_lt_succ (Nat.zero_lt_succ 0)⟩
-  Tensor.scalar (get2 A zero zero * get2 A one one - get2 A zero one * get2 A one zero)
-| n+2, A =>
-  let laplaceTerm (j : Fin (n+2)) :=
-    let minor := Tensor.minor A ⟨0, Nat.zero_lt_succ (n + 1)⟩ j
-    let cofactor : α := if j.val % 2 = 0 then 1 else -1
-    let element := get2 A ⟨0, Nat.zero_lt_succ (n+1)⟩ j
-    cofactor * element * Tensor.item (determinant minor)
-  let sum := (List.finRange (n+2)).foldl (fun acc j => acc + laplaceTerm j) 0
-  Tensor.scalar sum
-
+protected def det {n : Nat} (A : Tensor α [n, n]) : Tensor α .scalar :=
+  Tensor.scalar (Id.run (Factorization.determinant .pure n (get2 A)))
 
 /--
 Matrix inverse by the adjugate formula, or `none` when the backend comparison `det == 0` succeeds.
+Entry `(i, j)` is `Factorization.inverseEntry` with the scalar's own arithmetic: the cofactor of
+`(j, i)` divided by the determinant. The reciprocal of the determinant is not formed, since it can
+leave the range where the inverse does not: in binary64 `2^-530 I₂` has the determinant `2^-1060`,
+whose reciprocal is `+∞`, and the inverse `2^530 I₂`.
 
 No conditioning or finiteness check is made, so on a floating-point backend a near-zero or NaN
-determinant can give nonfinite entries. PyTorch analogue: `torch.linalg.inv`, with failure
-returned as `none`.
+determinant, or a cofactor out of range, can give nonfinite entries. PyTorch analogue:
+`torch.linalg.inv`, with failure returned as `none`.
 -/
-def inverse? {n : Nat}
+def inv? {n : Nat}
   (matrix : Tensor α [n, n]) :
   Option (Tensor α [n, n]) :=
-  let det := Tensor.item (determinant matrix)
+  let det := Tensor.item (Tensor.det matrix)
   if det == 0 then
     none
   else
-    -- Build the cofactor matrix `C`. The adjugate is its transpose, `adj(A) = Cᵀ`.
-    let cofactors :=
-      Tensor.dim (fun i =>
-        Tensor.dim (fun j =>
-          let cofactor := if (i.val + j.val) % 2 = 0 then 1 else -1
-          let minor := Tensor.minor matrix i j
-          let minorDet := Tensor.item (determinant minor)
-          Tensor.scalar (cofactor * minorDet)))
-    let adjugate := Tensor.permute cofactors (Shape.adjacentSwap [n, n] 0) [n, n]
-    some (Tensor.scale adjugate (1 / det))
+    some (Tensor.ofCoordFn fun (i, j, _) =>
+      Id.run (Factorization.inverseEntry .pure (get2 matrix) det i j))
 
 /--
 Approximate the leading eigenpair with `iterations` steps of power iteration from `initial`,
 returning the dot product `v · (matrix v)` and the final iterate `v`.
 
-Each step divides `matrix v` by its largest magnitude (`Tensor.maxAbs`) before squaring, so in
-floating point no square overflows, and then by the computed norm. It keeps the last iterate when
-`matrix v` is zero or has a NaN or infinite entry, and in finite precision the normalized vector
-need not have unit norm. The scalar is the Rayleigh quotient when `v` does have unit norm.
-Convergence to a dominant eigenvector needs spectral assumptions on `matrix` and a suitable initial
-vector.
+Each step divides `matrix v` by its largest magnitude (`Tensor.maxAbs`), so in floating point no
+square overflows, and then by the norm of the result (`Factorization.normFn`). It keeps the last
+iterate when `matrix v` is zero or has a NaN or infinite entry, and in finite precision the
+normalized vector need not have unit norm. The scalar is the Rayleigh quotient when `v` does have
+unit norm. Convergence to a dominant eigenvector needs spectral assumptions on `matrix` and a
+suitable initial vector.
 
-The default `initial` is the normalized all-ones vector. A supplied tensor is used as is, so callers
-keep their own initialization and normalization convention.
+The default `initial` is the normalized all-ones vector, every entry `√(1/n)` with `1/n` rounded
+once (`Algebraic.divNat`), so it is in range where `√n` is not: in the configured format with
+exponent width 3 and fraction width 8, whose largest finite value is `15.96875`, its entries are
+`1/16` at `n = 256`. From `n = 2048` on that format rounds `1/n` to zero, and the default is the
+zero vector, which every step keeps. A supplied tensor is used as is, so callers keep their own
+initialization and normalization convention.
 -/
 def powerIteration {n : Nat}
     (matrix : Tensor α [n, n]) (iterations : Nat)
     (initial : Tensor α [n] :=
-      let raw : Tensor α [n] := Tensor.ones [n]
-      let norm := MathFunctions.sqrt (Tensor.sum (Tensor.square raw))
-      if norm > 0 then Tensor.scale raw (1 / norm) else raw) :
+      Tensor.scale (Tensor.ones [n]) (MathFunctions.sqrt (Algebraic.divNat 1 n))) :
     α × Tensor α [n] :=
   -- Retain the last iterate when the largest magnitude or the norm is not positive.
   let step (v : Tensor α [n]) : Tensor α [n] :=
-    let next := Tensor.contract matrix v _ _ [n] .matVec
+    let next := Tensor.contract matrix v _ _ [n] .matvec
     let scale := Tensor.maxAbs next
     if scale > 0 then
       let scaled := Tensor.map (fun value => value / scale) next
-      let norm := MathFunctions.sqrt (Tensor.sum (Tensor.square scaled))
+      let norm := Factorization.normFn scaled.getScalar
       if norm > 0 then Tensor.map (fun value => value / norm) scaled else v
     else v
   let direction := step^[iterations] initial
-  (dot direction (Tensor.contract matrix direction _ _ [n] .matVec), direction)
+  (dot direction (Tensor.contract matrix direction _ _ [n] .matvec), direction)
 
 
--- The Euclidean distance, used by the k-nearest-neighbor specification.
+-- The Euclidean norm and distance, used by the k-nearest-neighbor specification and the empirical
+-- robustness ratios.
 
 /--
-Euclidean (L2) distance between two feature vectors.
+Euclidean (L2) norm of a tensor of any shape, the square root of the sum of the squares of its
+entries. PyTorch analogue: `torch.linalg.vector_norm(t)`.
 
-PyTorch analogue: `torch.linalg.vector_norm(x - y)` or `torch.cdist` (batched). When the sum of
-squares overflows, or every square rounds to zero, the differences are divided by their largest
-magnitude before squaring. A subnormal nonzero sum is not rescaled, as in
-`torch.linalg.vector_norm`, and keeps only its few significant bits: a difference
-`[1.6e-162, 1.6e-162]` gives `3.14e-162`, not `2.26e-162`.
+It is the scaled norm `Factorization.normFn` of the entries in row-major order: they are divided by
+their largest magnitude before squaring, and the scale comes back after the square root, so a finite
+norm does not overflow or lose its significant bits merely because the squares do: at `Float`,
+`[1e300, 1e300]` and `[1.6e-162, 1.6e-162]` give `√2` times their entry. A NaN entry gives NaN, an
+infinite entry and no NaN `+∞`, the zero tensor zero, and a norm above the format's range `+∞`,
+except where the sum of the scaled squares overflows a narrow format and `normFn` folds `hypot`
+instead: in the configured format with exponent width 3 and fraction width 8, 256 ones give
+`245/16`, where the norm `16` is above the range. Over `ℝ`, `Tensor.l2Norm_real` states that it is
+`‖t‖`.
 -/
-def euclideanDistance {nFeatures : Nat}
-  (x y : Tensor α [nFeatures]) : α :=
-  let diff := x - y
-  let sumSquared := Tensor.sum (Tensor.square diff)
-  let finiteDifferences := Tensor.foldl (fun finite value =>
-    finite && value - value == 0) true diff
-  -- Nonfinite differences skip the rescaling below: an overflowing subtraction has to give an
-  -- infinite distance, and a NaN must not become an exact match.
-  if !finiteDifferences || (sumSquared - sumSquared == 0 && !(sumSquared == 0)) then
-    MathFunctions.sqrt sumSquared
-  else
-    -- The sum of squares overflowed or every square rounded to zero. Dividing by the largest
-    -- magnitude keeps each square at most one, and the scale comes back after the square root.
-    -- Coincident inputs (scale `0`) take the unscaled square root.
-    let scale := Tensor.foldl (fun largest value => max largest (MathFunctions.abs value)) 0 diff
-    if scale == 0 then MathFunctions.sqrt sumSquared
-    else
-      let scaledSum := Tensor.foldl (fun total value =>
-        let ratio := value / scale
-        total + ratio * ratio) 0 diff
-      scale * MathFunctions.sqrt scaledSum
+def l2Norm {s : Shape} (t : Tensor α s) : α :=
+  Factorization.normFn fun i : Fin s.size => t.getFlat i
 
 /--
-L2 normalization with an additive regularizer under the square root: every entry is divided by
-`sqrt (sumᵢ vector[i] ^ 2 + regularizer)`, with the mean square in place of the sum when
-`mean := true`.
+Euclidean (L2) distance `l2Norm (x - y)` between two tensors of the same shape, their entries read
+in row-major order.
 
-The entries are divided by a shared positive scale before squaring and the regularizer by the
-square of that scale, so for a nonzero finite scale every scaled entry has magnitude at most one.
-The scale is detached: its value cancels from the real function, so it contributes no derivative
-and no max-selection kink.
+PyTorch analogue: `torch.linalg.vector_norm(x - y)` or `torch.cdist` (batched). In binary64 from
+the origin `[1.6e-162, 1.6e-162]` is at `2.26e-162` and `[2.8e-162, 0]` at `2.8e-162`, where the
+square root of the sum of squares, `2^-1073` for both, gives both `3.14e-162`. An overflowing
+subtraction gives an infinite distance, a NaN difference a NaN distance, and coincident inputs `0`.
+-/
+protected def dist {s : Shape} (x y : Tensor α s) : α :=
+  l2Norm (x - y)
+
+/--
+L2 normalization of a tensor of any shape with an additive regularizer under the square root:
+every entry is divided by `sqrt (sumᵢ x[i] ^ 2 + regularizer)` over all its entries, with the mean
+square in place of the sum when `mean := true`. It is `Normalization.rmsFibers` over every axis:
+the squares are summed in row-major order, and the mean divides their sum by the number of entries
+in one `Algebraic.divNat`, so that number is not cast to the scalar. In binary16 at a zero
+regularizer, `65536` entries of which one is `1` and the others zero have the mean square `2^-16`,
+and the `1` normalizes to `256`.
+
+The entries are divided by a shared scale, `maximum (maxAbs x) (sqrt |regularizer|)` (IEEE
+maximum), before squaring and the regularizer by the square of that scale, so for a nonzero finite
+scale every scaled entry has magnitude at most one. The scale is detached: its value cancels from
+the real function, so it contributes no derivative and no max-selection kink.
 
 Safe scaling of sums of squares is classical (see Edward Anderson (2017), "Algorithm 978: Safe
 Scaling in the Level 1 BLAS", ACM Transactions on Mathematical Software 44(1), 1-28,
 [doi:10.1145/3061665](https://doi.org/10.1145/3061665)), and here the regularizer is scaled too,
 to preserve the epsilon-bearing formula. Finite output is not guaranteed in every format: the
-reduction, its element-count cast or a gradient can exceed that format's range.
+reduction or a gradient can exceed that format's range.
 
 There is no zero-norm branch, so callers choose a regularizer that makes the denominator meaningful
 for their scalar type. Several attention and recurrent architectures normalize this way, and the
 exact regularizer is part of their model specification.
 -/
-def normalizeL2 {n : Nat}
-    (vector : Tensor α [n]) (regularizer : α) (mean : Bool := false) :
-    Tensor α [n] :=
-  let scale := Context.stopGradient
-    (max (Tensor.maxAbs vector) (MathFunctions.sqrt (MathFunctions.abs regularizer)))
-  let scaled := Tensor.map (fun value => value / scale) vector
-  let squares := Tensor.square scaled
-  let squaredNorm :=
-    if mean then Tensor.sum squares / (meanDenominator [n] : α) else Tensor.sum squares
-  let norm := MathFunctions.sqrt (squaredNorm + (regularizer / scale) / scale)
-  Tensor.map (fun value => value / norm) scaled
+def normalizeL2 {s : Shape}
+    (x : Tensor α s) (regularizer : α) (mean : Bool := false) :
+    Tensor α s :=
+  (Normalization.rmsFibers x (List.finRange s.rank) regularizer (mean := mean)).1
 
 /--
-Z-score normalization: subtract the mean and divide by the population standard deviation.
+Z-score normalization of a tensor of any shape: subtract the mean of all its entries and divide by
+their population standard deviation.
 
-An empty input (`n = 0`) is returned as it is. Otherwise the mean is `Context.divNat` of the sum.
-The centered vector is divided by its gradient-stopped largest magnitude (`Tensor.maxAbs`) before
-squaring, so no square overflows, and the scaled vector over its standard deviation is the z-score.
-When that magnitude is not positive, as when every centered entry is zero or one is NaN, the
-mean-centered vector is returned. The sum of the entries and the centering can overflow.
-We divide by `n`, as `torch.std(x, correction=0)` does, where the `torch.std` default (PyTorch 2.8
-docs) is Bessel's `correction=1`: `[1, 2, 3]` maps to `[-1.2247, 0, 1.2247]` here and to
-`[-1, 0, 1]` under `(x - x.mean()) / x.std()`.
+An empty input (`s.size = 0`) is returned as it is. Otherwise the mean is `Algebraic.divNat` of the
+sum. The centered tensor is divided by its gradient-stopped largest magnitude (`Tensor.maxAbs`)
+before squaring, so no square overflows, and the scaled tensor over its standard deviation is the
+z-score. The standard deviation is the root of the sum of the scaled squares divided once by
+`s.size` (`Algebraic.divNat`). Where that sum is infinite, it is the root of the running mean
+`m + (v² - m) / k` of the squares at the `k`-th entry, whose terms are at most one: in the
+configured format with exponent width 3 and fraction width 8, whose largest finite value is
+`15.96875`, 256 entries alternating `1` and `-1` have an infinite sum of squares and the standard
+deviation `1`.
+That format rounds an increment of magnitude at most `2^-11` to zero, so past the 2048th entry the
+mean stops moving: 2048 zeros followed by 2048 entries alternating `1` and `-1` have the standard
+deviation `0`, so their z-scores are NaN and infinite. When that magnitude is not positive, as when
+every centered entry is zero or one is NaN, the mean-centered tensor is returned. The sum of the
+entries and the centering can overflow. We divide by `s.size`, as `torch.std(x, correction=0)` does,
+where the `torch.std` default (PyTorch 2.8 docs) is Bessel's `correction=1`: `[1, 2, 3]` maps to
+`[-1.2247, 0, 1.2247]` here and to `[-1, 0, 1]` under `(x - x.mean()) / x.std()`.
 -/
-def normalizeZscore {n : Nat} (vector : Tensor α [n]) :
-  Tensor α [n] :=
-  if n = 0 then
-    vector
+def normalizeZscore {s : Shape} (x : Tensor α s) :
+  Tensor α s :=
+  if s.size = 0 then
+    x
   else
-    let mean := Context.divNat (Tensor.sum vector) n
-    let centered := Tensor.map (fun value => value - mean) vector
-    let scale := Context.stopGradient (Tensor.maxAbs centered)
+    let mean := Algebraic.divNat (Tensor.sum x) s.size
+    let centered := Tensor.map (fun value => value - mean) x
+    let scale := Context.detach (Tensor.maxAbs centered)
     if scale > 0 then
       let scaled := Tensor.map (fun value => value / scale) centered
-      let std := MathFunctions.sqrt (Context.divNat (Tensor.sum (Tensor.square scaled)) n)
+      let squares := Tensor.sum (Tensor.square scaled)
+      let std :=
+        if Algebraic.isInf squares then
+          MathFunctions.sqrt <| (List.finRange s.size).foldl (fun mean i =>
+            let v := scaled.getFlat i
+            mean + Algebraic.divNat (v * v - mean) (i.val + 1)) 0
+        else MathFunctions.sqrt (Algebraic.divNat squares s.size)
       Tensor.map (fun value => value / std) scaled
     else
       centered

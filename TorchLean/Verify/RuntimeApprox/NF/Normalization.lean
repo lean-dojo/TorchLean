@@ -59,7 +59,7 @@ scaling, and the final shift, as real numbers used in proofs.
 -/
 structure NF.NormalizationErrorTrace where
   /-- The error after centering. -/
-  centeredError : ℝ
+  centered : ℝ
   /-- The error after variance stabilization. -/
   stabilizedError : ℝ
   /-- The error after the square root. -/
@@ -96,31 +96,32 @@ def NF.normalizeErrorTrace
   let centeredR := xR - meanBroadcastR
   let stabilizedR := varianceBroadcastR + epsilonFillR
   let centeredError :=
-    linfNorm (subBoundTensor (β := β) (fexp := fexp) epsX epsMean xR meanBroadcastR)
+    Tensor.maxAbs (subBoundTensor (β := β) (fexp := fexp) epsX epsMean xR meanBroadcastR)
   let stabilizedError :=
-    linfNorm
+    Tensor.maxAbs
       (addBoundTensor (β := β) (fexp := fexp) epsVariance epsEpsilon
         varianceBroadcastR epsilonFillR)
   let stdR := Tensor.sqrt stabilizedR
   let stdError :=
-    linfNorm
+    Tensor.maxAbs
       (sqrtPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
         η stabilizedError stabilizedR)
   let normalizedR := centeredR / stdR
   let normalizedError :=
-    linfNorm
+    Tensor.maxAbs
       (divPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
         (Real.sqrt η) centeredError stdError centeredR stdR)
   let scaledR := normalizedR * gammaBroadcastR
   let scaledError :=
-    linfNorm
+    Tensor.maxAbs
       (mulBoundTensor (β := β) (fexp := fexp)
         normalizedError epsGamma normalizedR gammaBroadcastR)
   let outputError :=
-    linfNorm
+    Tensor.maxAbs
       (addBoundTensor (β := β) (fexp := fexp)
         scaledError epsBeta scaledR betaBroadcastR)
-  { centeredError, stabilizedError, stdError, normalizedError, scaledError, outputError }
+  { centered := centeredError, stabilizedError, stdError, normalizedError, scaledError,
+    outputError }
 
 /-- The rounded-real affine-normalization core approximates its exact real semantics.
 
@@ -155,7 +156,7 @@ theorem ApproxTensor.normalize
     (hbeta : ApproxTensor (α := R) (toSpec := NF.toReal)
       betaS betaR epsBeta)
     (hepsilon :
-      _root_.abs (NF.toReal epsilonR - epsilonS) ≤ epsEpsilon)
+      |NF.toReal epsilonR - epsilonS| ≤ epsEpsilon)
     (hstabilized :
       Tensor.Forall (fun z : ℝ => η ≤ z)
         (Tensor.broadcast varianceS _ varDims hVar +
@@ -191,54 +192,54 @@ theorem ApproxTensor.normalize
   let stabilizedS := varianceBroadcastS + epsilonFillS
   let stabilizedR := varianceBroadcastR + epsilonFillR
   let centeredError :=
-    linfNorm (subBoundTensor (β := β) (fexp := fexp) epsX epsMean xR meanBroadcastR)
+    Tensor.maxAbs (subBoundTensor (β := β) (fexp := fexp) epsX epsMean xR meanBroadcastR)
   let stabilizedError :=
-    linfNorm
+    Tensor.maxAbs
       (addBoundTensor (β := β) (fexp := fexp) epsVariance epsEpsilon
         varianceBroadcastR epsilonFillR)
   let stdS := Tensor.sqrt stabilizedS
   let stdR := Tensor.sqrt stabilizedR
   let stdError :=
-    linfNorm
+    Tensor.maxAbs
       (sqrtPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
         η stabilizedError stabilizedR)
   let normalizedS := centeredS / stdS
   let normalizedR := centeredR / stdR
   let normalizedError :=
-    linfNorm
+    Tensor.maxAbs
       (divPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
         (Real.sqrt η) centeredError stdError centeredR stdR)
   let scaledS := normalizedS * gammaBroadcastS
   let scaledR := normalizedR * gammaBroadcastR
   let scaledError :=
-    linfNorm
+    Tensor.maxAbs
       (mulBoundTensor (β := β) (fexp := fexp)
         normalizedError epsGamma normalizedR gammaBroadcastR)
   -- Each stage approximates its exact counterpart, in pipeline order.
   have hmeanBroadcast := broadcast
-    (β := β) (fexp := fexp) (rnd := rnd) meanDims hMean hmean
+    (toSpec := NF.toReal) meanDims hMean hmean
   have hvarianceBroadcast := broadcast
-    (β := β) (fexp := fexp) (rnd := rnd) varDims hVar hvariance
+    (toSpec := NF.toReal) varDims hVar hvariance
   have hgammaBroadcast := broadcast
-    (β := β) (fexp := fexp) (rnd := rnd) gammaDims hGamma hgamma
+    (toSpec := NF.toReal) gammaDims hGamma hgamma
   have hbetaBroadcast := broadcast
-    (β := β) (fexp := fexp) (rnd := rnd) betaDims hBeta hbeta
+    (toSpec := NF.toReal) betaDims hBeta hbeta
   have hepsilonFill := full
-    (β := β) (fexp := fexp) (rnd := rnd) hepsilon (s := s)
+    (toSpec := NF.toReal) hepsilon (s := s)
   have hcentered := sub
     (β := β) (fexp := fexp) (rnd := rnd) hx hmeanBroadcast
   have hstabilizedApprox := add
     (β := β) (fexp := fexp) (rnd := rnd) hvarianceBroadcast hepsilonFill
-  have hstd := sqrt_of_pos_lb_of_error
+  have hstd := sqrt_of_error_lt_lowerBound
     (β := β) (fexp := fexp) (rnd := rnd) η hη
     hstabilizedApprox hstabilizedMargin hstabilized
   -- Division needs the exact denominator at least `√η`.
   have hstdLower : Tensor.Forall (fun z : ℝ => Real.sqrt η ≤ z) stdS := by
-    rw [show stdS = _ from Tensor.sqrt_raw stabilizedS]
+    rw [show stdS = _ from Tensor.sqrt_unclamped stabilizedS]
     apply Tensor.forall_map hstabilized
     intro z hz
     exact Real.sqrt_le_sqrt hz
-  have hnormalized := div_of_pos_lb
+  have hnormalized := div_of_denominatorError_lt_lowerBound
     (β := β) (fexp := fexp) (rnd := rnd) (Real.sqrt η)
     hcentered hstd hstdLower hstdMargin
   have hscaled := mul
@@ -264,7 +265,7 @@ theorem ApproxTensor.batchNorm_running {s : Shape} (dim : Fin s.rank) (epsilonS 
     (hvariance : ApproxTensor (α := R) (toSpec := NF.toReal) varianceS varianceR epsVariance)
     (hgamma : ApproxTensor (α := R) (toSpec := NF.toReal) gammaS gammaR epsGamma)
     (hbeta : ApproxTensor (α := R) (toSpec := NF.toReal) betaS betaR epsBeta)
-    (hepsilon : _root_.abs (NF.toReal epsilonR - epsilonS) ≤ epsEpsilon)
+    (hepsilon : |NF.toReal epsilonR - epsilonS| ≤ epsEpsilon)
     (hstabilized :
       Tensor.Forall (fun z : ℝ => η ≤ z)
         (Tensor.broadcast varianceS s _ (s.broadcastDims_axis dim) + Tensor.full s epsilonS)) :
@@ -278,7 +279,10 @@ theorem ApproxTensor.batchNorm_running {s : Shape} (dim : Fin s.rank) (epsilonS 
         (Tensor.batchNorm xS dim gammaS betaS (.running meanS varianceS) epsilonS)
         (Tensor.batchNorm xR dim gammaR betaR (.running meanR varianceR) epsilonR)
         trace.outputError := by
-  rw [Tensor.batchNorm_running_eq, Tensor.batchNorm_running_eq]
+  rw [Tensor.batchNorm_running_eq _ _ _ _ _ _ _ (fun _ => Context.isFinite_real _)
+      fun _ => Context.isFinite_real _,
+    Tensor.batchNorm_running_eq _ _ _ _ _ _ _ (fun _ => NF.isFinite_eq_true _)
+      fun _ => NF.isFinite_eq_true _]
   exact ApproxTensor.normalize (s.broadcastDims_axis dim) (s.broadcastDims_axis dim)
     (s.broadcastDims_axis dim) (s.broadcastDims_axis dim) epsilonS epsilonR hη hx hmean hvariance
     hgamma hbeta hepsilon hstabilized

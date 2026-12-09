@@ -122,8 +122,6 @@ theorem Einops.Pack.packedCoordEquiv_linearize_val
 
 namespace Einops.Pack
 
-open Tensor (Rep)
-
 /-- Total packed-axis length occupied by components before `component`. -/
 def componentOffset (checked : Pack)
     (component : Fin checked.inputShapes.length) : Nat :=
@@ -167,7 +165,7 @@ the high-order digits. `offset` is the total length of preceding components.
 This is an unbounded arithmetic formula. Checked-plan and native-lowering
 theorems below supply the bounds needed before reading a tensor buffer.
 -/
-def unpackDirect
+def packedIndex
     (starShape trailingShape : Shape)
     (packedAxisLength offset inputIndex : Nat) : Nat :=
   let trailingSize := Shape.size trailingShape
@@ -186,11 +184,11 @@ slice of the corresponding packed row.
 Native block unpack relies on this fact, with `row` selecting the shared leading coordinate and
 `column` ranging over the component's whole star-and-trailing block.
 -/
-theorem unpackDirect_row_column
+theorem packedIndex_row_column
     (segmentLength trailingSize packedAxisLength offset row column : Nat)
     (hTrailing : 0 < trailingSize)
     (hColumn : column < segmentLength * trailingSize) :
-    unpackDirect [segmentLength] [trailingSize]
+    packedIndex [segmentLength] [trailingSize]
         packedAxisLength offset
         (row * (segmentLength * trailingSize) + column) =
       row * (packedAxisLength * trailingSize) +
@@ -240,7 +238,7 @@ theorem unpackDirect_row_column
         _ = (row + 1) * (trailingSize * segmentLength) := by
           rw [Nat.add_mul]
           simp
-  simp only [unpackDirect, Shape.size, List.prod_singleton]
+  simp only [packedIndex, Shape.size, List.prod_singleton]
   rw [hInputModTrailing, hInputDivTrailingMod, hInputDivBlock]
   have hColumnDecomposition :=
     Nat.mod_add_div column trailingSize
@@ -260,7 +258,7 @@ The formula alone does not check segment membership: subtraction is truncated
 natural subtraction. The inverse and buffer-bound laws require the selected
 segment's lower and upper bounds explicitly.
 -/
-def packDirect
+def componentIndex
     (starShape trailingShape : Shape)
     (packedAxisLength offset outputIndex : Nat) : Nat :=
   let trailingSize := Shape.size trailingShape
@@ -278,7 +276,7 @@ The selected packed-axis interval bounds the local star coordinate, while the
 packed output bound controls the leading coordinate. Applying the row-major
 encoding bound twice then accounts for the trailing coordinate.
 -/
-theorem packDirect_lt
+theorem componentIndex_lt
     (starShape trailingShape : Shape)
     (packedAxisLength offset outputIndex leadingSize : Nat)
     (hTrailing : 0 < Shape.size trailingShape)
@@ -291,7 +289,7 @@ theorem packDirect_lt
     (hUpper :
       (outputIndex / Shape.size trailingShape) % packedAxisLength <
         offset + Shape.size starShape) :
-    packDirect starShape trailingShape packedAxisLength
+    componentIndex starShape trailingShape packedAxisLength
         offset outputIndex <
       Shape.size trailingShape * Shape.size starShape * leadingSize := by
   let trailingSize := Shape.size trailingShape
@@ -323,7 +321,7 @@ theorem packDirect_lt
   have hRemainder : outputIndex % trailingSize < trailingSize :=
     Nat.mod_lt _ hTrailing
   have hResult := encode_lt hRemainder hInner
-  simpa [packDirect, trailingSize, segmentLength,
+  simpa [componentIndex, trailingSize, segmentLength,
     position, localIndex, leadingIndex, Nat.mul_assoc] using hResult
 
 /--
@@ -334,16 +332,16 @@ Native pack lowering specializes the shapes, packed length, and component
 offset to literals while retaining the checked expression as its proof
 reference.
 -/
-theorem packDirect_congr
+theorem componentIndex_congr
     {starShape starShape' trailingShape trailingShape' : Shape}
     {packedAxisLength packedAxisLength' offset offset' outputIndex : Nat}
     (hStarShape : starShape = starShape')
     (hTrailingShape : trailingShape = trailingShape')
     (hPackedAxisLength : packedAxisLength = packedAxisLength')
     (hOffset : offset = offset') :
-    packDirect starShape trailingShape
+    componentIndex starShape trailingShape
         packedAxisLength offset outputIndex =
-      packDirect starShape' trailingShape'
+      componentIndex starShape' trailingShape'
         packedAxisLength' offset' outputIndex := by
   subst starShape'
   subst trailingShape'
@@ -358,7 +356,7 @@ inside the selected packed-axis segment.
 This theorem is independent of component count. Native pack lowering uses one
 instance per generated segment branch.
 -/
-theorem unpackDirect_packDirect
+theorem packedIndex_componentIndex
     (starShape trailingShape : Shape)
     (packedAxisLength offset outputIndex : Nat)
     (hTrailing : 0 < Shape.size trailingShape)
@@ -368,8 +366,8 @@ theorem unpackDirect_packDirect
     (hUpper :
       (outputIndex / Shape.size trailingShape) % packedAxisLength <
         offset + Shape.size starShape) :
-    unpackDirect starShape trailingShape packedAxisLength offset
-        (packDirect starShape trailingShape
+    packedIndex starShape trailingShape packedAxisLength offset
+        (componentIndex starShape trailingShape
           packedAxisLength offset outputIndex) =
       outputIndex := by
   -- Read `outputIndex` as the digits `trailing`, `position` and `leading`; the segment index
@@ -407,47 +405,47 @@ theorem unpackDirect_packDirect
       _ = trailing +
           trailingSize * (position + packedAxisLength * leading) := by
         rw [hOuter]
-  -- `packDirect` encodes `trailing`, `localIndex` and `leading`, and decoding gives them back.
+  -- `componentIndex` encodes `trailing`, `localIndex` and `leading`, and decoding gives them back.
   have hInput :
-      packDirect starShape trailingShape
+      componentIndex starShape trailingShape
           packedAxisLength offset outputIndex =
         trailing +
           trailingSize * (localIndex + segmentLength * leading) := by
     rfl
   have hInputMod :
-      packDirect starShape trailingShape
+      componentIndex starShape trailingShape
           packedAxisLength offset outputIndex % trailingSize =
         trailing := by
     rw [hInput, MixedRadix.mod_encode _ _ _ hTrailingLt]
   have hInputDiv :
-      packDirect starShape trailingShape
+      componentIndex starShape trailingShape
           packedAxisLength offset outputIndex / trailingSize =
         localIndex + segmentLength * leading := by
     rw [hInput, MixedRadix.div_encode _ _ _ hTrailingLt]
   have hInputInnerMod :
-      (packDirect starShape trailingShape
+      (componentIndex starShape trailingShape
           packedAxisLength offset outputIndex / trailingSize) %
           segmentLength =
         localIndex := by
     rw [hInputDiv, MixedRadix.mod_encode _ _ _ hLocalLt]
   have hInputInnerDiv :
-      packDirect starShape trailingShape
+      componentIndex starShape trailingShape
           packedAxisLength offset outputIndex /
           (trailingSize * segmentLength) =
         leading := by
     rw [← Nat.div_div_eq_div_mul, hInputDiv,
       MixedRadix.div_encode _ _ _ hLocalLt]
-  simp only [unpackDirect]
+  simp only [packedIndex]
   change
-    packDirect starShape trailingShape
+    componentIndex starShape trailingShape
           packedAxisLength offset outputIndex % trailingSize +
         trailingSize *
           (offset +
-            packDirect starShape trailingShape
+            componentIndex starShape trailingShape
                 packedAxisLength offset outputIndex /
                 trailingSize % segmentLength +
             packedAxisLength *
-              (packDirect starShape trailingShape
+              (componentIndex starShape trailingShape
                   packedAxisLength offset outputIndex /
                   (trailingSize * segmentLength))) =
       outputIndex
@@ -460,16 +458,16 @@ The direct unpack index respects equality of its compile-time segment data.
 With it, elaboration specializes checked shapes, lengths and offsets to literals without
 unfolding the arithmetic program in generated proofs.
 -/
-theorem unpackDirect_congr
+theorem packedIndex_congr
     {starShape starShape' trailingShape trailingShape' : Shape}
     {packedAxisLength packedAxisLength' offset offset' inputIndex : Nat}
     (hStarShape : starShape = starShape')
     (hTrailingShape : trailingShape = trailingShape')
     (hPackedAxisLength : packedAxisLength = packedAxisLength')
     (hOffset : offset = offset') :
-    unpackDirect starShape trailingShape
+    packedIndex starShape trailingShape
         packedAxisLength offset inputIndex =
-      unpackDirect starShape' trailingShape'
+      packedIndex starShape' trailingShape'
         packedAxisLength' offset' inputIndex := by
   subst starShape'
   subst trailingShape'
@@ -508,16 +506,16 @@ def unpackIndex (checked : Pack)
 The direct mixed-radix formula agrees with the coordinate-based compact
 unpack index.
 -/
-theorem unpackDirect_eq (checked : Pack)
+theorem packedIndex_eq_unpackIndex (checked : Pack)
     (component : Fin checked.inputShapes.length)
     (inputIndex : Fin (Shape.size (checked.inputShapes.get component))) :
-    unpackDirect
+    packedIndex
         (checked.starShape component) checked.trailingShape
         checked.packedAxisLength
         (componentOffset checked component)
         inputIndex.val =
       unpackIndex checked component inputIndex := by
-  dsimp only [unpackDirect, unpackIndex]
+  dsimp only [packedIndex, unpackIndex]
   -- Split the component's coordinate into its leading, packed and trailing parts.
   let coordinate := Coord.unlinearize inputIndex
   let segment := checked.segmentEquiv component
@@ -634,7 +632,7 @@ theorem unpackIndex_lt (checked : Pack)
     (component : Fin checked.inputShapes.length)
     (inputIndex : Fin (Shape.size (checked.inputShapes.get component))) :
     unpackIndex checked component inputIndex <
-      Shape.size checked.output := by
+      Shape.size checked.packedShape := by
   rw [unpackIndex_eq]
   exact Fin.isLt _
 
@@ -644,7 +642,7 @@ The compact unpack index as a bounded flat map into the packed tensor.
 def unpackFlat (checked : Pack)
     (component : Fin checked.inputShapes.length)
     (inputIndex : Fin (Shape.size (checked.inputShapes.get component))) :
-    Fin (Shape.size checked.output) :=
+    Fin (Shape.size checked.packedShape) :=
   ⟨unpackIndex checked component inputIndex,
     unpackIndex_lt checked component inputIndex⟩
 
@@ -669,17 +667,17 @@ theorem denoteUnpack_eq_pullFlat {α : Type*}
     (packedTensor : @OutputTensor checked α storage)
     (component : Fin checked.inputShapes.length) :
     @Semantics.denoteUnpack α storage checked packedTensor component =
-      @Rep.pullFlat α storage checked.output
+      @Tensor.pullFlat α storage checked.packedShape
         (checked.inputShapes.get component)
         (unpackFlat checked component) packedTensor := by
   change
-    Rep.pull
+    Tensor.pull
         (fun inputCoordinate =>
           checked.packedCoordEquiv ⟨component, inputCoordinate⟩)
         packedTensor =
-      Rep.pullFlat (unpackFlat checked component) packedTensor
+      Tensor.pullFlat (unpackFlat checked component) packedTensor
   symm
-  exact Rep.pullFlat_eq_pull
+  exact Tensor.pullFlat_eq_pull
     (unpackFlat checked component)
     (fun inputCoordinate =>
       checked.packedCoordEquiv ⟨component, inputCoordinate⟩)
@@ -692,14 +690,14 @@ back to the packed output index that selected it.
 The component interval hypotheses are exactly the facts established by one
 branch of native pack's generated segment dispatcher.
 -/
-theorem unpackFlat_eq_of_packDirect
+theorem unpackFlat_eq_of_componentIndex
     (checked : Pack)
     (component : Fin checked.inputShapes.length)
     (inputIndex : Fin (Shape.size (checked.inputShapes.get component)))
-    (outputIndex : Fin (Shape.size checked.output))
+    (outputIndex : Fin (Shape.size checked.packedShape))
     (hValue :
       inputIndex.val =
-        packDirect
+        componentIndex
           (checked.starShape component) checked.trailingShape
           checked.packedAxisLength (componentOffset checked component)
           outputIndex.val)
@@ -716,8 +714,8 @@ theorem unpackFlat_eq_of_packDirect
     unpackFlat checked component inputIndex = outputIndex := by
   apply Fin.ext
   change unpackIndex checked component inputIndex = outputIndex.val
-  rw [← unpackDirect_eq checked component inputIndex, hValue]
-  exact unpackDirect_packDirect
+  rw [← packedIndex_eq_unpackIndex checked component inputIndex, hValue]
+  exact packedIndex_componentIndex
     (checked.starShape component) checked.trailingShape
     checked.packedAxisLength (componentOffset checked component)
     outputIndex.val hTrailing hLower hUpper
@@ -729,11 +727,11 @@ Native lowering computes shapes, packed length, and the component prefix once
 during elaboration. This theorem transports those literal facts to the
 checked plan before invoking the general inverse law.
 -/
-theorem unpackFlat_eq_of_packDirect'
+theorem unpackFlat_eq_of_componentIndex_of_eq
     (checked : Pack)
     (component : Fin checked.inputShapes.length)
     (inputIndex : Fin (Shape.size (checked.inputShapes.get component)))
-    (outputIndex : Fin (Shape.size checked.output))
+    (outputIndex : Fin (Shape.size checked.packedShape))
     (starShape trailingShape : Shape)
     (packedAxisLength offset : Nat)
     (hStarShape : starShape = checked.starShape component)
@@ -742,7 +740,7 @@ theorem unpackFlat_eq_of_packDirect'
     (hOffset : offset = componentOffset checked component)
     (hValue :
       inputIndex.val =
-        packDirect starShape trailingShape
+        componentIndex starShape trailingShape
           packedAxisLength offset outputIndex.val)
     (hTrailing : 0 < Shape.size trailingShape)
     (hLower :
@@ -752,9 +750,9 @@ theorem unpackFlat_eq_of_packDirect'
       (outputIndex.val / Shape.size trailingShape) % packedAxisLength <
         offset + Shape.size starShape) :
     unpackFlat checked component inputIndex = outputIndex := by
-  apply unpackFlat_eq_of_packDirect
+  apply unpackFlat_eq_of_componentIndex
   · exact hValue.trans <|
-      packDirect_congr hStarShape hTrailingShape
+      componentIndex_congr hStarShape hTrailingShape
         hPackedAxisLength hOffset
   · simpa only [← hTrailingShape] using hTrailing
   · simpa only [← hTrailingShape, ← hPackedAxisLength, ← hOffset]
@@ -776,7 +774,7 @@ theorem getFlat_denotePack_of_eq {α : Type*}
     (inputTensors : @InputTensors checked α storage)
     (component : Fin checked.inputShapes.length)
     (inputIndex : Fin (Shape.size (checked.inputShapes.get component)))
-    (outputIndex : Fin (Shape.size checked.output))
+    (outputIndex : Fin (Shape.size checked.packedShape))
     (hIndex : unpackFlat checked component inputIndex = outputIndex) :
     (inputTensors component).getFlat inputIndex =
       (@Semantics.denotePack α storage checked inputTensors).getFlat
@@ -786,7 +784,7 @@ theorem getFlat_denotePack_of_eq {α : Type*}
       congrFun (Semantics.denoteUnpack_denotePack checked inputTensors)
         component
   rw [denoteUnpack_eq_pullFlat,
-    Rep.getFlat_pullFlat] at hRoundTrip
+    Tensor.getFlat_pullFlat] at hRoundTrip
   rw [hIndex] at hRoundTrip
   exact hRoundTrip.symm
 

@@ -18,14 +18,15 @@ Notes:
 module
 
 public import TorchLean.CUDA.LibTorch.Trusted
+public import TorchLean.CUDA.LibTorch.Buffer
 
 /-!
 # CUDA Buffer Kernels FFI
 
 Foreign-function declarations for ATen operations on TorchLean's dtype-carrying
 `LibTorch.Buffer`: cross-entropy and distillation losses, grouped convolution, row reductions,
-masks and hard-masked softmax, indexing, matmul/BMM, normalization, Fourier transforms, scans,
-and broadcast/view helpers. Lean composes attention from these primitives in
+masks and the row softmax, hard-masked or not, indexing, matmul/BMM, normalization, Fourier
+transforms, scans, and broadcast/view helpers. Lean composes attention from these primitives in
 `TorchLean.NN.LibTorch.Attention`. The declarations here are the Lean side of the LibTorch CUDA
 trust boundary documented in `docs/TRUST_BOUNDARIES.md`.
 -/
@@ -37,36 +38,43 @@ namespace LibTorch
 
 namespace Buffer
 
-/-- Weighted logits cross-entropy along `axis`, divided by the sample count when `mean` is true.
+/-- Weighted logits cross-entropy along `dim`, divided by the sample count when `mean` is true.
 A weighted term whose unweighted log-probability overflows is computed from the original logits.
 The foreign routine does not record autograd. -/
 @[never_extract, extern "torchlean_cuda_buffer_cross_entropy"]
-opaque crossEntropy (logits target : @& Buffer) (dims : @& Array Nat) (axis : UInt32)
+opaque crossEntropy (logits target : @& Buffer) (shape : @& Array Nat) (dim : UInt32)
     (mean : Bool := true) : Buffer
 
 /-- Local logits and target-weight pullbacks, in that order, multiplied by a scalar seed. -/
 @[never_extract, extern "torchlean_cuda_buffer_cross_entropy_bwd"]
-opaque crossEntropyBackward (logits target seed : @& Buffer) (dims : @& Array Nat)
-    (axis : UInt32) (mean : Bool := true) : Buffer × Buffer
+opaque crossEntropyBackward (logits target seed : @& Buffer) (shape : @& Array Nat)
+    (dim : UInt32) (mean : Bool := true) : Buffer × Buffer
 
-/-- Fixed-teacher mean cross-entropy, or its student gradient when `gradient` is true.
-ATen evaluates the shared logit-difference formula without recording an autograd graph. The
-result is scalar for the loss and has the input shape for the gradient. -/
+/-- Fixed-teacher cross-entropy along `dim`, or its unseeded student gradient, of the input shape,
+when `gradient` is true; both are divided by the number of fibers along `dim` when `mean` is true.
+ATen evaluates the shared logit-difference formula without recording an autograd graph. -/
 @[never_extract, extern "torchlean_cuda_buffer_distill"]
-opaque distill (student teacher : @& Buffer) (dims : @& Array Nat) (axis : UInt32)
-    (gradient : Bool := false) : Buffer
+private opaque distillNative (student teacher : @& Buffer) (shape : @& Array Nat) (dim : UInt32)
+    (mean gradient : Bool) : Buffer
+
+/-- The fixed-teacher cross-entropy of the student's logits against the teacher's along `dim`, a
+scalar: the sum over the fibers along `dim`, or their mean when `mean` is true. ATen evaluates the
+shared logit-difference formula without recording an autograd graph. -/
+@[no_expose] def distill (student teacher : @& Buffer) (shape : @& Array Nat) (dim : UInt32)
+    (mean : Bool := true) : Buffer :=
+  distillNative student teacher shape dim mean false
 
 /-- Grouped convolution over a spatial suffix, with dilation and zero padding before and after
 each axis.
 
-Axes before the channel axis are folded into a batch. `kernelDims` is PyTorch's packed
+Axes before the channel axis are folded into a batch. `kernelShape` is PyTorch's packed
 `(outChannels, inChannels / groups, spatial...)` layout. LibTorch supports one to three spatial
 dimensions. Input lengths and all geometry are checked again at the foreign boundary. No gradient
 is recorded.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_conv_io"]
 opaque conv (input kernel bias : @& Buffer)
-    (inputDims kernelDims stride paddingBefore paddingAfter dilation : @& Array Nat)
+    (inputShape kernelShape stride padLow padHigh dilation : @& Array Nat)
     (groups : UInt32) : IO Buffer
 
 /-- The kernel, bias and input gradients of `conv` for the output gradient `gradient`, with the
@@ -76,22 +84,19 @@ cotangent entries, read as zero, by the weights (a NaN input gradient for an inf
 foreign routine does not record autograd. -/
 @[never_extract, extern "torchlean_cuda_buffer_conv_bwd"]
 opaque convBackward (input kernel gradient : @& Buffer)
-    (inputDims kernelDims stride paddingBefore paddingAfter dilation : @& Array Nat)
+    (inputShape kernelShape stride padLow padHigh dilation : @& Array Nat)
     (groups : UInt32) : Buffer × Buffer × Buffer
-
-/--
-Sum across the columns of a 2D row-major buffer.
-
-Input `b` has shape `(rows, cols)` and is stored as length `rows*cols`. The output has length
-`rows` and holds the sum of each row.
--/
-@[never_extract, extern "torchlean_cuda_buffer_reduce_sum_by_row"]
-opaque reduceSumByRow (b : @& Buffer) (rows cols : UInt32) : Buffer
 
 /-- Maximum of each row of a row-major `(rows, cols)` buffer over its non-NaN entries, so a row of
 NaNs gives `-∞`. When `cols = 0`, all `rows` outputs are `+0`. -/
 @[never_extract, extern "torchlean_cuda_buffer_reduce_max_by_row"]
 opaque reduceMaxByRow (b : @& Buffer) (rows cols : UInt32) : Buffer
+
+/-- Whether the largest magnitude of `b`'s entries, NaN entries ignored, is not finite: an infinite
+entry, or every entry NaN; false for an empty buffer. The device computes it and the host reads one
+flag, which a replay checks on the device instead (`LibTorch.Replay`). -/
+@[never_extract, extern "torchlean_cuda_buffer_largest_nonfinite"]
+opaque isMaxAbsNonfinite (b : @& Buffer) : Bool
 
 /-- One at the first maximal coordinate in each nonempty row and zero elsewhere.
 Empty rows return an empty buffer. The mask retains the input dtype. -/
@@ -100,20 +105,19 @@ opaque argmaxMaskByRow (b : @& Buffer) (rows cols : UInt32) : Buffer
 
 /--
 One for the `k` entries of each row of a flat `(rows, cols)` buffer that fewer than `k` entries of
-the row beat, and zero for the others (`TorchLean.MoE.kept`). Entry `j` beats entry `i` when it is
-larger, or when neither is larger and `j < i`. The kernel compares and counts, so it is exact.
+the row beat, and zero for the others (`TorchLean.MoE.isKept`). Entry `j` beats entry `i` when it
+ranks above (`TorchLean.MoE.above`: it is larger, or `i` is NaN and `j` is not), or when neither
+ranks above the other and `j < i`. The kernel compares, tests for NaN and counts, so it is exact.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_top_k_mask_by_row"]
-opaque topKMaskByRow (b : @& Buffer) (rows cols k : UInt32) : Buffer
+opaque topkMaskByRow (b : @& Buffer) (rows cols k : UInt32) : Buffer
 
-/--
-Stable row-wise hard-masked softmax for flat `(rows, cols)` buffers.
-
-The row maximum and denominator are computed only from entries whose mask value is nonzero. Blocked
-entries are exactly zero in the output. A row with no allowed entries is defined to be all zeros.
--/
+/-- The masked row kernel of `softmax`: the stable softmax of each row of a flat `(rows, cols)`
+buffer over the entries whose mask value is nonzero, which alone set the row maximum and the
+denominator. Blocked entries are exactly zero in the output, and a row with no allowed entries is
+all zeros. -/
 @[never_extract, extern "torchlean_cuda_buffer_hard_masked_softmax_by_row"]
-opaque hardMaskedSoftmaxByRow (scores mask : @& Buffer) (rows cols : UInt32) : Buffer
+private opaque maskedSoftmaxByRow (scores mask : @& Buffer) (rows cols : UInt32) : Buffer
 
 /-- Concatenate two 1D buffers `a` (length `n`) and `b` (length `m`). -/
 @[never_extract, extern "torchlean_cuda_buffer_concat1d"]
@@ -128,18 +132,20 @@ Requires `start + len ≤ n`.
 opaque slice (b : @& Buffer) (n start len : UInt32) : Buffer
 
 /--
-Broadcast a column-vector (length `rows`) to a `(rows, cols)` matrix.
-
-Output is row-major of length `rows*cols`, with `out[i, j] = vec[i]`.
--/
-@[never_extract, extern "torchlean_cuda_buffer_broadcast_vec_to_cols"]
-opaque broadcastVecToCols (vec : @& Buffer) (rows cols : UInt32) : Buffer
-
-/--
 Layer normalization over the columns of a row-major `(rows, cols)` buffer, in double precision
 with `TorchLean.Normalization.normalizedRows`'s formula: each centered row is divided by its scale
 (the maximum of its largest magnitude and `sqrt |epsilon|`) before it is squared, then by its
-standard deviation.
+standard deviation. In a row whose scale is not finite, as where its sum overflows binary64, a
+normalized entry or inverse standard deviation that is not finite is that of the rescaled steps of
+`normalizedRows`, where that is finite (`Tensor.orFiniteWhere`): on the row divided by
+`p = 2 ^ (Nat.log2 cols + 2)`, with `r = sqrt |epsilon| / p` in place of `sqrt |epsilon|` and
+`(r / scale) ^ 2` with the sign of `epsilon` in place of `epsilon / scale / scale`, so that the row
+`[2^1023, 2^1023]` at `epsilon = 2^-1074` normalizes to `[0, 0]`, where `epsilon / p ^ 2` rounds to
+zero and leaves `0 / 0`. The inverse standard deviation of the rescaled steps is
+`1 / std / scale / p`, or `1 / std / p / scale` where that is not finite in the dtype. These steps
+run in binary64, where `r` is at least `2^-570` at a nonzero `epsilon` for every `cols` below
+`2^32`, so the scale of the rescaled row is positive. One device flag tells whether a row's scale
+is not finite. The output is `normalized * gamma + beta` in the buffers' dtype.
 
 Both dimensions must be positive, and `gamma` and `beta` each have length `cols`. The result is
 `(output, normalized, invStd)`, where `normalized` has shape `(rows, cols)` and
@@ -163,11 +169,60 @@ that receive these gradients, and this primitive only evaluates the formula.
 opaque layerNormBackward
     (dOut normalized invStd gamma : @& Buffer) (rows cols : UInt32) : Buffer × Buffer × Buffer
 
+@[never_extract, extern "torchlean_cuda_buffer_bmm_with_transpose"]
+private opaque bmmRun (reproducible : Bool) (generate : @& (Unit → TorchLean.Kernel.Matmul.Launch))
+    (variant : @& String) (A B : @& Buffer) (batch m n p transposeA transposeB : UInt32) : Buffer
+
 /-- Batched product `A B` of logical shapes `(batch, m, n)` and `(batch, n, p)` over row-major
 buffers. Flag `transposeA = 1` reads `A` stored as `(batch, n, m)` and `transposeB = 1` reads `B`
-stored as `(batch, p, n)`, with no transposed copy, and the native boundary rejects other flags. -/
-@[never_extract, extern "torchlean_cuda_buffer_bmm_with_transpose"]
-opaque bmm (A B : @& Buffer) (batch m n p : UInt32) (transposeA transposeB : UInt32 := 0) : Buffer
+stored as `(batch, p, n)`, with no transposed copy, and the native boundary rejects other flags.
+With `reproducible`, the reproducible product (`TorchLean.LibTorch.setReproducibleMatmul`), its
+kernel is generated in Lean for the stored operands (`TorchLean.Kernel.Matmul.Problem.batched`),
+`variant` or else the one `TorchLean.Kernel.Matmul.Variant.choose` picks; otherwise ATen's `bmm`
+runs. A caller that follows the process's choice reads it with `getReproducibleMatmul`. -/
+@[no_expose] def bmm (reproducible : Bool) (A B : Buffer) (batch m n p : UInt32)
+    (transposeA transposeB : UInt32 := 0)
+    (variant : Option TorchLean.Kernel.Matmul.Variant := none) : Buffer :=
+  if reproducible then
+    withMatmulSource A (.batched batch.toNat m.toNat n.toNat p.toNat (transposeA = 1)
+      (transposeB = 1)) variant id fun generate key =>
+        bmmRun true generate key A B batch m n p transposeA transposeB
+  else bmmRun false (fun _ => default) "" A B batch m n p transposeA transposeB
+
+@[never_extract, extern "torchlean_cuda_buffer_bmm_shared"]
+private opaque bmmSharedRun (reproducible : Bool)
+    (generate : @& (Unit → TorchLean.Kernel.Matmul.Launch)) (variant : @& String) (A B : @& Buffer)
+    (batch m n p transposeA transposeB sharedA sharedB : UInt32) : Buffer
+
+/-- `bmm` where a shared operand holds one matrix that every product of the batch reads: with
+`sharedA`, `A` is one `(m, n)` matrix, `(n, m)` with `transposeA = 1`, and with `sharedB`, `B` is
+one `(n, p)` matrix, `(p, n)` with `transposeB = 1`. The bridge makes no copy of a shared operand:
+ATen's `bmm` reads it through a view of the batch whose matrices share their entries, and the
+reproducible kernel through an address map that does not step from one matrix to the next. So an
+entry of the reproducible product reads the terms it reads in `bmm reproducible` on the operand
+repeated `batch` times, and the kernels compute an entry from its terms alone
+(`TorchLean.Kernel.Matmul`). -/
+@[no_expose] def bmmShared (reproducible : Bool) (A B : Buffer) (batch m n p : UInt32)
+    (sharedA sharedB : Bool) (transposeA transposeB : UInt32 := 0) : Buffer :=
+  let flag (shared : Bool) : UInt32 := if shared then 1 else 0
+  if reproducible then
+    let s := TorchLean.Kernel.Matmul.Problem.batched batch.toNat m.toNat n.toNat p.toNat
+      (transposeA = 1) (transposeB = 1)
+    let s := { s with
+      left := { s.left with batch := if sharedA then 0 else s.left.batch }
+      right := { s.right with batch := if sharedB then 0 else s.right.batch } }
+    withMatmulSource A s none id fun generate key =>
+      bmmSharedRun true generate key A B batch m n p transposeA transposeB (flag sharedA)
+        (flag sharedB)
+  else
+    bmmSharedRun false (fun _ => default) "" A B batch m n p transposeA transposeB (flag sharedA)
+      (flag sharedB)
+
+@[never_extract, extern "torchlean_cuda_buffer_scaled_bmm"]
+private opaque scaledBmmRun (reproducible : Bool)
+    (generate : @& (Unit → TorchLean.Kernel.Matmul.Launch))
+    (variant : @& String) (A B : @& Buffer) (batch m n p transposeA transposeB : UInt32)
+    (scale : Float) : Buffer × Bool
 
 /-- Scaled batched product and a range-loss flag for its original operands.
 
@@ -178,10 +233,58 @@ and the scaled operands are representable in the buffer dtype. Product-range che
 results and nonfinite intermediates set the flag, which requests replay from the original buffers.
 The checks are conservative (an exactly zero contraction can set the flag too), and the flag
 certifies no error bound. It stays false when the scale or an operand entry is nonfinite.
-Computing it costs at most one device synchronization. The caller owns the returned buffer. -/
-@[never_extract, extern "torchlean_cuda_buffer_scaled_bmm"]
-opaque scaledBmm (A B : @& Buffer) (batch m n p transposeA transposeB : UInt32)
-    (scale : Float) : Buffer × Bool
+Computing it costs at most one device synchronization. The caller owns the returned buffer.
+
+The contraction is `bmm reproducible`'s: with `reproducible` it is the generated kernel for the
+stored operands. A shrinking scale is split between the operands before the kernel runs; a growing
+one scales the kernel's rounded result. -/
+@[no_expose] def scaledBmm (reproducible : Bool) (A B : Buffer)
+    (batch m n p transposeA transposeB : UInt32) (scale : Float) : Buffer × Bool :=
+  if reproducible then
+    withMatmulSource A (.batched batch.toNat m.toNat n.toNat p.toNat (transposeA = 1)
+      (transposeB = 1)) none (·, false) fun generate key =>
+        scaledBmmRun true generate key A B batch m n p transposeA transposeB scale
+  else scaledBmmRun false (fun _ => default) "" A B batch m n p transposeA transposeB scale
+
+@[never_extract, extern "torchlean_cuda_buffer_scaled_bmm_groups"]
+private opaque scaledBmmGroupsRun (reproducible : Bool)
+    (generate : @& (Unit → TorchLean.Kernel.Matmul.Launch))
+    (variant : @& String) (A B : @& Buffer) (batch m n p transposeA transposeB : UInt32)
+    (scale : Float) : Buffer × Buffer × Bool
+
+/-- `scaledBmm`'s product with a range-loss flag for each product of the batch, and whether any
+flag is set. The flags are a buffer of `batch` entries in `A`'s dtype: one where `scaledBmm`'s
+checks, read on that product's own operands and result, set the flag, and zero otherwise, so a
+product's flag does not depend on the other products of the batch. A product with a nonfinite
+operand entry sets nothing, and every flag is zero when the scale is nonfinite. Only the third
+component costs a device synchronization, and the flags are worth reading only when it is true.
+The caller owns both buffers; when the reproducible product does not support `A`'s dtype they
+are one failed buffer, which may be released twice. -/
+@[no_expose] def scaledBmmGroups (reproducible : Bool) (A B : Buffer)
+    (batch m n p transposeA transposeB : UInt32) (scale : Float) : Buffer × Buffer × Bool :=
+  if reproducible then
+    withMatmulSource A (.batched batch.toNat m.toNat n.toNat p.toNat (transposeA = 1)
+      (transposeB = 1)) none (fun refused => (refused, refused, false)) fun generate key =>
+        scaledBmmGroupsRun true generate key A B batch m n p transposeA transposeB scale
+  else scaledBmmGroupsRun false (fun _ => default) "" A B batch m n p transposeA transposeB scale
+
+/--
+The orthogonal factor of a Householder QR factorization of the row-major `n × n` matrix `A`, with
+each column multiplied by the sign of the triangular factor's diagonal entry, `-1` for a negative
+entry and `1` otherwise. The factorization is ATen's `geqrf` in binary32 or binary64, and the factor
+the product of its reflectors (`linalg_householder_product`), the two steps of ATen's `linalg_qr`;
+that it agrees with `Tensor.householderQ`, the factor these signs single out, is not proved.
+-/
+@[never_extract, extern "torchlean_cuda_buffer_householder_q"]
+opaque householderQ (A : @& Buffer) (n : UInt32) : Buffer
+
+/--
+The row-major `m × n` matrix `x` with its rows and columns reindexed,
+`y[i, j] = x[rows[i], cols[j]]`, for `rows` of size `m` with entries below `m` and `cols` of size
+`n` with entries below `n`. Entries are copied, not computed, so every value keeps its bits.
+-/
+@[never_extract, extern "torchlean_cuda_buffer_reindex"]
+opaque reindex (x : @& Buffer) (m n : UInt32) (rows cols : @& Array Nat) : Buffer
 
 /--
 Real-valued 1D FFT over row-major batches, returning a packed half-spectrum.
@@ -210,128 +313,150 @@ Output:
 - length `batch*n`, interpreted as `(batch, n)`.
 
 The CUDA implementation calls LibTorch's inverse real FFT with `1/n` normalization, matching
-the CPU reference. It reads the imaginary parts of bin `0` and, for even `n`, of bin `n/2` as
-zero, so a NaN or an infinity there does not reach the output, where the CPU reference multiplies
-it by zero and gives NaN. `n` must be positive.
+the CPU reference, or with none when `normalized` is false. It reads the imaginary parts of bin
+`0` and, for even `n`, of bin `n/2` as zero, so a NaN or an infinity there does not reach the
+output, where the CPU reference multiplies it by zero and gives NaN. `n` must be positive.
+
+The unnormalized transform omits the `1/n` factor inside the transform, not after it. Lean uses it
+for the real FFT adjoint, avoiding both overflow from scaling the spectrum by `n` beforehand and
+underflow from normalizing a tiny result before scaling it back up.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_irfft1d_packed"]
-opaque irfftPacked (spec : @& Buffer) (batch n : UInt32) : Buffer
+opaque irfftPacked (spec : @& Buffer) (batch n : UInt32) (normalized : Bool := true) : Buffer
 
-/--
-Unnormalized inverse real FFT with the same packed layout and endpoint handling as `irfftPacked`.
+/-- How a coefficient of `selectiveScan` varies along the sequence: `shared`, one per channel used
+at every step, or `perStep`, one row per step. It crosses the native boundary as its constructor
+index, the `ScanCoefficients` of `csrc/libtorch/torchlean.cpp`. -/
+inductive ScanCoefficients where
+  /-- One coefficient per channel, used at every step. -/
+  | shared
+  /-- One row of coefficients per step. -/
+  | perStep
+  deriving DecidableEq, Repr
 
-This numerical primitive omits the `1/n` factor inside the transform. Lean uses it for the real
-FFT adjoint, avoiding both overflow from scaling the spectrum by `n` beforehand and underflow
-from normalizing a tiny result before scaling it back up.
--/
-@[never_extract, extern "torchlean_cuda_buffer_irfft1d_packed_unnormalized"]
-opaque irfftPackedUnnormalized (spec : @& Buffer) (batch n : UInt32) : Buffer
+/-- The layout of a coefficient that the steps share when `shared` holds, as in
+`Tensor.scanCoefficientShape`. -/
+def ScanCoefficients.ofShared (shared : Bool) : ScanCoefficients :=
+  if shared then .shared else .perStep
 
 /--
 Diagonal selective scan for state-space models.
 
 Inputs:
-- `A`, `B`, `h0`: length `state`, representing per-channel recurrence parameters and initial state,
-- `X`: length `seqLen*state`, row-major token/state inputs.
+- `A`, `B`: in the layouts `layoutA` and `layoutB`. A `shared` coefficient has length `state`, one
+  per channel, used at every step; a `perStep` one has length `seqLen*state`, one row per step,
+  row-major by `(time, channel)`,
+- `X`: length `seqLen*state`, row-major token/state inputs,
+- `h0`: length `state`, the initial state.
 
 Output:
-- length `seqLen*state`, row-major hidden states, with
-  `h[t,j] = A[j] * h[t-1,j] + B[j] * X[t,j]`, starting from `h0[j]`.
+- length `seqLen*state`, row-major hidden states, starting from `h0[j]`, with
+  `h[t,j] = A[t,j] * h[t-1,j] + B[t,j] * X[t,j]`, where a shared coefficient reads `A[j]` or
+  `B[j]` at every step.
 
 This is the runtime primitive corresponding to the proof layer affine scan contract in
-`TorchLean.Tensor.Layers.StateSpace` and `TorchLean.NN.StateSpace.Scan`.
-The adapter evaluates the recurrence left to right in the order of
-`TorchLean.StateSpace.scanStates`, rounding `B[j] * X[t,j]`, `A[j] * h[t-1,j]` and their sum
-once each.
+`TorchLean.Tensor.Layers.StateSpace` and `TorchLean.NN.StateSpace.Scan`, and with per-step
+coefficients to the full Mamba-style selective scan, where the token controls the affine
+transition coefficients. The adapter evaluates the recurrence left to right in the order of
+`TorchLean.StateSpace.scanStates`, rounding `B * X`, `A * h[t-1]` and their sum once each.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_selective_scan_diag_fwd"]
-opaque selectiveScanDiag (A B X h0 : @& Buffer) (seqLen state : UInt32) : Buffer
+opaque selectiveScan (A B X h0 : @& Buffer) (seqLen state : UInt32)
+    (layoutA layoutB : ScanCoefficients) : Buffer
 
 /--
-Backward kernel for `selectiveScanDiag`.
+Backward kernel for `selectiveScan`.
 
-Given `out = selectiveScanDiag A B X h0` and an upstream gradient `dY` with the same
-`seqLen*state` layout as `out`, returns `(dA, dB, dX, dH0)`. The shared `dA[j]` and `dB[j]` add
-their per-step terms from `+0` in increasing `t`, the order of
-`TorchLean.Tensor.scanCoefficientGrad`.
+Given `out = selectiveScan A B X h0 seqLen state layoutA layoutB` and an upstream gradient `dY`
+with the same `seqLen*state` layout as `out`, returns `(dA, dB, dX, dH0)` in the layouts of `A`,
+`B`, `X` and `h0`. With `g[t] = dY[t] + A[t+1] * g[t+1]`, the gradients are `dX[t] = g[t] * B[t]`
+and `dH0 = A[0] * g[0]`, and step `t` contributes `g[t] * h[t-1]` to `dA` and `g[t] * X[t]` to
+`dB`: as row `t` of a per-step coefficient, and, for a shared `dA[j]` or `dB[j]`, added from `+0`
+in increasing `t`, the order of `TorchLean.Tensor.scanCoefficientBackward`. The adapter applies
+the affine scan to the reversed sequence, then forms the pointwise gradients. An empty sequence or
+state gives zero gradients.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_selective_scan_diag_bwd"]
-opaque selectiveScanDiagBackward (A B X h0 out dY : @& Buffer) (seqLen state : UInt32) :
-    Buffer × Buffer × Buffer × Buffer
+opaque selectiveScanBackward (A B X h0 out dY : @& Buffer) (seqLen state : UInt32)
+    (layoutA layoutB : ScanCoefficients) : Buffer × Buffer × Buffer × Buffer
 
 /--
-Diagonal selective scan with token-dependent coefficients.
-
-Inputs:
-- `A`, `B`, `X`: length `seqLen*state`, row-major by `(time, flattened_state_channel)`,
-- `h0`: length `state`.
-
-Output:
-- length `seqLen*state`, with
-  `h[t,j] = A[t,j] * h[t-1,j] + B[t,j] * X[t,j]`.
-
-This is the runtime primitive corresponding to full Mamba-style selective scans where the token
-controls the affine transition coefficients. It evaluates the recurrence left to right like
-`selectiveScanDiag`.
--/
-@[never_extract, extern "torchlean_cuda_buffer_selective_scan_diag_var_fwd"]
-opaque selectiveScanDiagVar (A B X h0 : @& Buffer) (seqLen state : UInt32) : Buffer
-
-/--
-Reverse accumulation for token-dependent diagonal coefficients.
-
-With `g[t] = dY[t] + A[t+1] * g[t+1]`, the returned arrays are
-`dA[t] = g[t] * h[t-1]`, `dB[t] = g[t] * X[t]`, `dX[t] = g[t] * B[t]`, and
-`dH0 = A[0] * g[0]`. Empty sequences return an empty coefficient/input gradient and zero `dH0`.
-The adapter applies the affine scan to the reversed sequence, then forms the pointwise gradients.
--/
-@[never_extract, extern "torchlean_cuda_buffer_selective_scan_diag_var_bwd"]
-opaque selectiveScanDiagVarBackward (A B X h0 out dY : @& Buffer) (seqLen state : UInt32) :
-    Buffer × Buffer × Buffer × Buffer
-
-/--
-Broadcast a buffer to the shape `outDims`, with the semantics of `Shape.CanBroadcastTo`.
+Broadcast a buffer to the shape `outShape`, with the semantics of `Shape.CanBroadcastTo`.
 
 Arguments:
 - `x`: input buffer
-- `inDims`: input dimension list (outermost-first)
-- `outDims`: output dimension list (outermost-first)
-- `axisMap`: length `outDims.size`. `axisMap[j] = 0` marks output axis `j` as an inserted axis
+- `inShape`: input dimension list (outermost-first)
+- `outShape`: output dimension list (outermost-first)
+- `axisMap`: length `outShape.size`. `axisMap[j] = 0` marks output axis `j` as an inserted axis
   (input coordinate `0`), and otherwise `axisMap[j] = inAxis+1` names the input axis to read.
 
 The native boundary requires every input axis to appear once in `axisMap`, with extent `1` or the
 extent of its output axis. Lean generates the map from a `Shape.CanBroadcastTo` proof, so the
-kernel never interprets the proof object.
+kernel never interprets the proof object. Where the output has as many entries as the input and
+`axisMap` keeps the input axes in order, the result is the input's `copy`: it shares the input's
+storage when the input spans it, and copies an input that is part of a larger allocation.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_broadcast_to"]
-opaque broadcastTo (x : @& Buffer) (inDims outDims axisMap : @& Array Nat) : Buffer
+opaque broadcastTo (x : @& Buffer) (inShape outShape axisMap : @& Array Nat) : Buffer
 
 /--
 Adjoint of `broadcastTo` for sum-accumulation: reduce a broadcasted gradient back to the input
 shape by summing over broadcasted axes.
 
-The arguments `inDims`, `outDims` and `axisMap` follow the conventions of `broadcastTo`.
+The arguments `inShape`, `outShape` and `axisMap` follow the conventions of `broadcastTo`.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_reduce_from_broadcast"]
-opaque reduceFromBroadcastTo (dOut : @& Buffer) (inDims outDims axisMap : @& Array Nat) : Buffer
+opaque broadcastToBackward (dOut : @& Buffer) (inShape outShape axisMap : @& Array Nat) : Buffer
+
+/-- The student pullback of `distill student teacher shape dim mean` at the scalar cotangent
+`seed`: the gradient of the loss, of the input shape, times `seed` broadcast to that shape. -/
+@[no_expose] def distillBackward (student teacher seed : Buffer) (shape : Array Nat)
+    (dim : UInt32) (mean : Bool := true) : Buffer :=
+  let gradient := distillNative student teacher shape dim mean true
+  let scale := broadcastTo seed #[] shape (Array.replicate shape.size 0)
+  mul gradient scale
 
 /--
-Swap adjacent axes at `depth` for a contiguous buffer described by `dims`.
+Swap adjacent axes at `depth` for a contiguous buffer of shape `shape`.
 
 The call swaps axes `depth` and `depth + 1`, so `depth = 0` swaps the first two axes. It requires
-`depth + 1 < dims.size`.
+`depth + 1 < shape.size`.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_swap_adjacent_at_depth"]
-opaque swapAdjacentAtDepth (x : @& Buffer) (dims : @& Array Nat) (depth : UInt32) : Buffer
+opaque swapAdjacentAtDepth (x : @& Buffer) (shape : @& Array Nat) (depth : UInt32) : Buffer
 
 /--
-Reduce-sum along `axis` for an N-D contiguous buffer described by `dims` (outermost-first).
+Reduce-sum along `dim` for an N-D contiguous buffer of shape `shape` (outermost-first).
 
-For nonempty `dims` it requires `axis < dims.size`, and the row-major result has shape `dims` with
-entry `axis` removed. Empty `dims` (a scalar) gives a copy of the input.
+For nonempty `shape` it requires `dim < shape.size`, and the row-major result has shape `shape`
+with entry `dim` removed. Empty `shape` (a scalar) gives a copy of the input, and an empty sum is
+`+0`. With deterministic algorithms on (`setDeterministic`), each sum is the fold in order along
+`dim` from `+0`, in the buffer's format; otherwise it is ATen's sum. The row sums of a row-major
+`(rows, cols)` buffer are `reduceSumAxis b #[rows, cols] 1`.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_reduce_sum_axis"]
-opaque reduceSumAxis (x : @& Buffer) (dims : @& Array Nat) (axis : UInt32) : Buffer
+opaque reduceSumAxis (x : @& Buffer) (shape : @& Array Nat) (dim : UInt32) : Buffer
+
+/--
+The stable softmax of each row of a flat `(rows, cols)` buffer `x`, or, given `mask` (an
+equal-length buffer, nonzero where an entry is allowed), of the allowed entries of each row.
+
+Without a mask, each row is shifted by its maximum before the exponential. With a mask, one kernel
+takes the maximum and the denominator over the allowed entries only: a blocked entry is exactly
+zero and a row that allows no entry is all zeros. Backward needs only the output. Another axis of a
+tensor moves last first (`Op.softmax` and `Op.maskedSoftmax` on the CUDA tape).
+-/
+@[no_expose] def softmax (x : Buffer) (rows cols : UInt32) (mask : Option Buffer := none) :
+    Buffer :=
+  match mask with
+  | some allowed => maskedSoftmaxByRow x allowed rows cols
+  | none =>
+      let matrix := #[rows.toNat, cols.toNat]
+      let rowMax := reduceMaxByRow x rows cols
+      let shifted := Buffer.sub x (broadcastTo rowMax #[rows.toNat] matrix #[1, 0])
+      let ex := Buffer.exp shifted
+      let rowSum := reduceSumAxis ex matrix 1
+      Buffer.div ex (broadcastTo rowSum #[rows.toNat] matrix #[1, 0])
 
 /--
 Gather `k` rows from a row-major matrix.

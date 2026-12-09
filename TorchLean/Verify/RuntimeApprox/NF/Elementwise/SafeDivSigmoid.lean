@@ -11,7 +11,7 @@ public import TorchLean.Verify.RuntimeApprox.NF.Elementwise.Softplus
 /-!
 # NF Elementwise Bounds: Safe Division and Sigmoid
 
-Forward error bounds for clamped division `safeDiv`, ordinary division on a certified positive
+Forward error bounds for clamped division `clampedDiv`, ordinary division on a certified positive
 denominator domain (`divPosErrorBound`), and the elementwise sigmoid.
 
 The division budget `divPosErrorBound η epsx epsy xhat yhat` applies when `η ≤ y`, `|ŷ - y| ≤ epsy`
@@ -19,17 +19,16 @@ and `epsy < η`, and its conditioning factor is `1 / (η - epsy)`.
 
 Sigmoid evaluates `1 / (1 + exp (-x))` on positive inputs and `exp x / (1 + exp x)` on the others.
 Each sequence has its own numerator and denominator budget, assembled from the operations it
-actually evaluates. The rounded input selects the branch and both real expressions equal the same
+evaluates. The rounded input selects the branch and both real expressions equal the same
 logistic function, so the input approximation may cross zero without a separate sign hypothesis.
 When a denominator budget is below `1` the division certificate applies, and otherwise the bound is
 `|σ̂| + 1`, from the range of the exact sigmoid.
 
 The declarations prefixed `reciprocalSigmoid` and `expRatioSigmoid` describe the two sequences on
-every input, and `reciprocalSigmoid` is the tensor bound for the first. Under
-small-error hypotheses, `reciprocalSigmoidBoundScalar_le_one` bounds the first budget by `1`, and
-`expRatioSigmoidBoundScalar_le_one` bounds the second by `1` when the rounded exponential is at
-most `1`. `sigmoidBoundScalar` and `ApproxTensor.sigmoid` describe the branch-selected public
-operation.
+every input, and `reciprocalSigmoid` is the tensor bound for the first. Under small-error
+hypotheses, `reciprocalSigmoidBoundScalar_le_one` bounds the first budget by `1`, and
+`expRatioSigmoidBoundScalar_le_one` bounds the second by `1` when the rounded exponential is at most
+`1`. `sigmoidBoundScalar` and `ApproxTensor.sigmoid` describe the branch-selected public operation.
 -/
 
 @[expose] public section
@@ -55,36 +54,36 @@ local notation "R" => NF β fexp rnd
 -- ---------------------------------------------------------------------------
 
 /-- Spec-side safe division with a clamped denominator. -/
-def safeDiv (ε : ℝ) (x y : ℝ) : ℝ :=
+def clampedDiv (ε : ℝ) (x y : ℝ) : ℝ :=
   x / max y ε
 
 /-- Rounded-real model of clamped division, with one rounding after the exact quotient. The clamp
 threshold `ε` enters as an exact real parameter. -/
-def safeDivR (ε : ℝ) (xR yR : R) : R :=
+def clampedDivR (ε : ℝ) (xR yR : R) : R :=
   NF.ofReal (β := β) (fexp := fexp) (rnd := rnd)
-    (safeDiv (ε := ε)
+    (clampedDiv (ε := ε)
       (NF.toReal xR)
       (NF.toReal yR))
 
 /--
-Forward approximation bound for `safeDiv` in `NF`.
+Forward approximation bound for `clampedDiv` in `NF`.
 
-For `0 < ε`, `safeDiv ε x y = x / max y ε` keeps the denominator at least `ε`, and the bound needs
-no further hypothesis. It has a `(1/ε)` term for the numerator error, a `(1/ε^2)` term for the
+For `0 < ε`, `clampedDiv ε x y = x / max y ε` keeps the denominator at least `ε`, and the bound
+needs no further hypothesis. It has a `(1/ε)` term for the numerator error, a `(1/ε^2)` term for the
 denominator error and half an ULP for the rounding.
 -/
-theorem approx_safeDiv {x y : ℝ} {xR yR : R} {epsx epsy ε : ℝ}
+theorem approx_clampedDiv {x y : ℝ} {xR yR : R} {epsx epsy ε : ℝ}
     (hε : 0 < ε)
     (hx : abs (NF.toReal xR - x) ≤ epsx)
     (hy : abs (NF.toReal yR - y) ≤ epsy) :
     abs
         (NF.toReal
-            (safeDivR (β := β) (fexp := fexp) (rnd := rnd) ε xR yR) -
-          safeDiv (ε := ε) x y) ≤
+            (clampedDivR (β := β) (fexp := fexp) (rnd := rnd) ε xR yR) -
+          clampedDiv (ε := ε) x y) ≤
       (1 / ε) * epsx +
         (abs (NF.toReal xR) + epsx) * (epsy / (ε * ε)) +
         ulp β fexp
-            (safeDiv (ε := ε)
+            (clampedDiv (ε := ε)
               (NF.toReal xR)
               (NF.toReal yR)) / 2 := by
   set xhat : ℝ := NF.toReal xR
@@ -113,17 +112,17 @@ theorem approx_safeDiv {x y : ℝ} {xR yR : R} {epsx epsy ε : ℝ}
   have hround :
       abs
           (NF.toReal
-              (safeDivR (β := β) (fexp := fexp) (rnd := rnd) ε xR yR) -
-            safeDiv (ε := ε) xhat yhat) ≤
-        ulp β fexp (safeDiv (ε := ε) xhat yhat) / 2 := by
-    simpa [safeDivR, safeDiv, xhat, yhat, NF.toReal,
+              (clampedDivR (β := β) (fexp := fexp) (rnd := rnd) ε xR yR) -
+            clampedDiv (ε := ε) xhat yhat) ≤
+        ulp β fexp (clampedDiv (ε := ε) xhat yhat) / 2 := by
+    simpa [clampedDivR, clampedDiv, xhat, yhat, NF.toReal,
       NF.ofReal,
       NF.roundR] using
         (Flocq.error_bound_ulp (β := β) (fexp := fexp) rnd
-          (safeDiv (ε := ε) xhat yhat))
+          (clampedDiv (ε := ε) xhat yhat))
 
   have hdiff :
-      abs (safeDiv (ε := ε) xhat yhat - safeDiv (ε := ε) x y) ≤
+      abs (clampedDiv (ε := ε) xhat yhat - clampedDiv (ε := ε) x y) ≤
         (1 / ε) * epsx + (abs xhat + epsx) * (epsy / (ε * ε)) := by
     -- Split numerator and denominator effects.
     have hsplit :
@@ -171,7 +170,7 @@ theorem approx_safeDiv {x y : ℝ} {xR yR : R} {epsx epsy ε : ℝ}
         calc
           abs ((1 : ℝ) / uhat - (1 : ℝ) / u)
               = abs ((u - uhat) / (uhat * u)) := by
-                  simpa using congrArg _root_.abs hiden
+                  simpa using congrArg (fun t => |t|) hiden
           _ = abs (u - uhat) / (uhat * u) := by
                   simpa [abs_of_pos hprod_pos] using (abs_div (u - uhat) (uhat * u))
           _ = abs (u - uhat) * ((1 : ℝ) / (uhat * u)) := by
@@ -199,25 +198,25 @@ theorem approx_safeDiv {x y : ℝ} {xR yR : R} {epsx epsy ε : ℝ}
               have hsum_nonneg : 0 ≤ abs xhat + epsx := add_nonneg (abs_nonneg _) epsx_nonneg
               exact mul_le_mul_of_nonneg_left h_inv hsum_nonneg
 
-    simpa [safeDiv, uhat, u] using le_trans hsplit (add_le_add hnum hden)
+    simpa [clampedDiv, uhat, u] using le_trans hsplit (add_le_add hnum hden)
 
   have :=
     calc
       abs
           (NF.toReal
-              (safeDivR (β := β) (fexp := fexp) (rnd := rnd) ε xR yR) -
-            safeDiv (ε := ε) x y)
+              (clampedDivR (β := β) (fexp := fexp) (rnd := rnd) ε xR yR) -
+            clampedDiv (ε := ε) x y)
           ≤
         abs
             (NF.toReal
-                (safeDivR (β := β) (fexp := fexp) (rnd := rnd) ε xR yR) -
-              safeDiv (ε := ε) xhat yhat) +
-          abs (safeDiv (ε := ε) xhat yhat - safeDiv (ε := ε) x y) := abs_sub_le _ _ _
+                (clampedDivR (β := β) (fexp := fexp) (rnd := rnd) ε xR yR) -
+              clampedDiv (ε := ε) xhat yhat) +
+          abs (clampedDiv (ε := ε) xhat yhat - clampedDiv (ε := ε) x y) := abs_sub_le _ _ _
       _ ≤
-        ulp β fexp (safeDiv (ε := ε) xhat yhat) / 2 +
+        ulp β fexp (clampedDiv (ε := ε) xhat yhat) / 2 +
           ((1 / ε) * epsx + (abs xhat + epsx) * (epsy / (ε * ε))) := add_le_add hround hdiff
       _ = (1 / ε) * epsx + (abs xhat + epsx) * (epsy / (ε * ε)) +
-        ulp β fexp (safeDiv (ε := ε) xhat yhat) / 2 := by
+        ulp β fexp (clampedDiv (ε := ε) xhat yhat) / 2 := by
             ring
 
   simpa [xhat, yhat] using this
@@ -235,12 +234,12 @@ def divPosErrorBound (η epsx epsy xhat yhat : ℝ) : ℝ :=
 zero and its approximation budget is smaller than that separation.
 
 The effective runtime margin is `η - epsy`, since `η ≤ y` and `|ŷ - y| ≤ epsy` give `η - epsy ≤ ŷ`.
-The proof goes through the clamped-division bound `approx_safeDiv` at clamp level `η - epsy`,
+The proof goes through the clamped-division bound `approx_clampedDiv` at clamp level `η - epsy`,
 after showing that neither the exact nor the rounded denominator activates the clamp. Stable softmax
 and normalization need this form, because a mathematical lower bound on a reduction has to survive
 rounding before the division bound applies.
 -/
-theorem approx_div_of_pos_lb {x y : ℝ} {xR yR : R} {epsx epsy η : ℝ}
+theorem approx_div_of_denominatorError_lt_lowerBound {x y : ℝ} {xR yR : R} {epsx epsy η : ℝ}
     (hyLower : η ≤ y) (hbudget : epsy < η)
     (hx : abs (NF.toReal xR - x) ≤ epsx)
     (hy : abs (NF.toReal yR - y) ≤ epsy) :
@@ -271,17 +270,17 @@ theorem approx_div_of_pos_lb {x y : ℝ} {xR yR : R} {epsx epsy η : ℝ}
     max_eq_left (by simpa [yhat] using hyhatLower)
   have hmaxReal : max y margin = y := max_eq_left hyMargin
   have hruntime :
-      safeDivR (β := β) (fexp := fexp) (rnd := rnd) margin xR yR = xR / yR := by
-    simp only [safeDivR, safeDiv, hmaxHat]
+      clampedDivR (β := β) (fexp := fexp) (rnd := rnd) margin xR yR = xR / yR := by
+    simp only [clampedDivR, clampedDiv, hmaxHat]
     rfl
-  have hspec : safeDiv (ε := margin) x y = x / y := by
-    simp [safeDiv, hmaxReal]
+  have hspec : clampedDiv (ε := margin) x y = x / y := by
+    simp [clampedDiv, hmaxReal]
   have hsafe :=
-    approx_safeDiv (β := β) (fexp := fexp) (rnd := rnd)
+    approx_clampedDiv (β := β) (fexp := fexp) (rnd := rnd)
       (x := x) (y := y) (xR := xR) (yR := yR)
       (epsx := epsx) (epsy := epsy) (ε := margin) hmargin hx hy
   rw [hruntime, hspec] at hsafe
-  simpa [safeDiv, hmaxHat, margin, divPosErrorBound] using hsafe
+  simpa [clampedDiv, hmaxHat, margin, divPosErrorBound] using hsafe
 
 /-- Under the half-margin certificate `epsy ≤ η / 2`, the division budget is controlled by the
 numerator error, the denominator error, and one output rounding, with constants that do not depend
@@ -314,32 +313,47 @@ theorem divPosErrorBound_le {η epsx epsy xhat yhat : ℝ}
   linarith
 
 /--
-Per-entry bound tensor for `safeDiv`.
+Per-entry bound tensor for `clampedDiv`.
 
-Each entry is the bound of `approx_safeDiv` at the real values of corresponding entries, with the
+Each entry is the bound of `approx_clampedDiv` at the real values of corresponding entries, with the
 denominator clamped below at `ε`.
 -/
-def safeDivBoundTensor {s : Shape} (ε epsx epsy : ℝ) (xR yR : Tensor R s) : Tensor ℝ s :=
+def clampedDivBoundTensor {s : Shape} (ε epsx epsy : ℝ) (xR yR : Tensor R s) : Tensor ℝ s :=
   zipWith
     (fun a b =>
       (1 / ε) * epsx +
         (|a| + epsx) * (epsy / (ε * ε)) +
-        ulp β fexp (safeDiv (ε := ε) a b) / 2)
-    (Tensor.toReal (α := R) (toSpec := NF.toReal) xR)
-    (Tensor.toReal (α := R) (toSpec := NF.toReal) yR)
+        ulp β fexp (clampedDiv (ε := ε) a b) / 2)
+    (Tensor.map NF.toReal xR)
+    (Tensor.map NF.toReal yR)
 
 /-- Per-entry budget for ordinary division on a certified positive denominator domain.
 
 Each entry is `divPosErrorBound η epsx epsy` at the real values of corresponding entries. The
-division itself is unclamped, so `ApproxTensor.div_of_pos_lb` requires `epsy < η`: every exact
-denominator is at least `η`, and every runtime denominator is then at least `η - epsy > 0`.
+division itself is unclamped, so `ApproxTensor.div_of_denominatorError_lt_lowerBound` requires
+`epsy < η`: every exact denominator is at least `η`, and every runtime denominator is then at least
+`η - epsy > 0`.
 -/
 def divPosBoundTensor {s : Shape} (η epsx epsy : ℝ)
     (xR yR : Tensor R s) : Tensor ℝ s :=
   zipWith
     (divPosErrorBound (β := β) (fexp := fexp) η epsx epsy)
-    (Tensor.toReal (α := R) (toSpec := NF.toReal) xR)
-    (Tensor.toReal (α := R) (toSpec := NF.toReal) yR)
+    (Tensor.map NF.toReal xR)
+    (Tensor.map NF.toReal yR)
+
+end
+end NF
+
+namespace ApproxTensor
+noncomputable section
+open TorchLean.NF
+open TorchLean.Tensor
+open TorchLean.Robustness
+open FloatLib.Numerics
+open FloatLib.Floats.Formats.Flocq
+variable {β : Radix} {fexp : ℤ → ℤ} [ValidExp fexp]
+variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
+local notation "R" => NF β fexp rnd
 
 /-- Shape-generic forward error for ordinary elementwise division by positive denominators.
 
@@ -347,7 +361,7 @@ The domain condition is stated over the exact tensor, and `epsy < η` keeps ever
 separated from zero. Axis softmax, normalization and the AdamW update divide through this rule,
 which holds at every shape, so none of them needs a rank-specific theorem.
 -/
-theorem _root_.TorchLean.ApproxTensor.div_of_pos_lb {s : Shape} (η : ℝ) :
+theorem div_of_denominatorError_lt_lowerBound {s : Shape} (η : ℝ) :
     ∀ {xS yS : Tensor ℝ s} {xR yR : Tensor R s} {epsx epsy : ℝ},
       ApproxTensor (α := R) (toSpec := NF.toReal) xS xR epsx →
       ApproxTensor (α := R) (toSpec := NF.toReal) yS yR epsy →
@@ -355,7 +369,7 @@ theorem _root_.TorchLean.ApproxTensor.div_of_pos_lb {s : Shape} (η : ℝ) :
       epsy < η →
         ApproxTensor (α := R) (toSpec := NF.toReal)
           (xS / yS) (xR / yR)
-          (linfNorm (divPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
+          (Tensor.maxAbs (divPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
             (s := s) η epsx epsy xR yR)) := by
   induction s with
   | scalar =>
@@ -369,26 +383,27 @@ theorem _root_.TorchLean.ApproxTensor.div_of_pos_lb {s : Shape} (η : ℝ) :
         (toSpec := NF.toReal)).mp hx
       have hy' := (approxTensor_scalar_iff (α := R)
         (toSpec := NF.toReal)).mp hy
-      have hdiv := approx_div_of_pos_lb
+      have hdiv := approx_div_of_denominatorError_lt_lowerBound
         (β := β) (fexp := fexp) (rnd := rnd)
         (by simpa [Tensor.Forall] using hdom) hmargin hx' hy'
       apply (approxTensor_scalar_iff (α := R)
         (toSpec := NF.toReal)).mpr
+      rw [Tensor.maxAbs_scalar]
       change
         abs
             (NF.toReal (xR.item / yR.item) -
               xS.item / yS.item) ≤
-          abs
+          max 0 (abs
             (divPosErrorBound (β := β) (fexp := fexp) η epsx epsy
               (NF.toReal xR.item)
-              (NF.toReal yR.item))
-      exact le_trans hdiv (le_abs_self _)
+              (NF.toReal yR.item)))
+      exact le_trans hdiv (le_trans (le_abs_self _) (le_max_right _ _))
   | dim n inner ih =>
       intro xS yS xR yR epsx epsy hx hy hdom hmargin
-      let bound := linfNorm
+      let bound := Tensor.maxAbs
         (divPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
           (s := .dim n inner) η epsx epsy xR yR)
-      have hbound : 0 ≤ bound := linfNorm_nonneg _
+      have hbound : 0 ≤ bound := Tensor.maxAbs_nonneg _
       refine approxTensor_dim_of_forall
         (toSpec := NF.toReal)
         (xS := xS / yS) (xR := xR / yR)
@@ -400,13 +415,13 @@ theorem _root_.TorchLean.ApproxTensor.div_of_pos_lb {s : Shape} (η : ℝ) :
         (toSpec := NF.toReal) hy i
       have hlocal := ih hxI hyI (by simpa using hdom i) hmargin
       have hle :
-          linfNorm
+          Tensor.maxAbs
               (divPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
                 (s := inner) η epsx epsy (xR.unstack i) (yR.unstack i)) ≤ bound := by
-        have h := linfNorm_unstack_le
+        have h := Tensor.maxAbs_unstack_le
           (t := divPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
             (s := .dim n inner) η epsx epsy xR yR) i
-        simpa [bound, divPosBoundTensor, Tensor.toReal,
+        simpa [bound, divPosBoundTensor,
           ← Tensor.unstack_map,
           ← Tensor.unstack_zipWith] using h
       have hmono := ApproxTensor.mono hlocal hle
@@ -414,41 +429,54 @@ theorem _root_.TorchLean.ApproxTensor.div_of_pos_lb {s : Shape} (η : ℝ) :
         ← Tensor.unstack_zipWith] using hmono
 
 /--
-`ApproxTensor` bound for `safeDiv ε` at arbitrary tensor shapes, where `0 < ε`.
+`ApproxTensor` bound for `clampedDiv ε` at arbitrary tensor shapes, where `0 < ε`.
 
-The scalar bound `approx_safeDiv` lifts through `ApproxTensor.zipWith`, and the
-output epsilon is the `linfNorm` of `safeDivBoundTensor`.
+The scalar bound `approx_clampedDiv` lifts through `ApproxTensor.zipWith`, and the
+output epsilon is the `Tensor.maxAbs` of `clampedDivBoundTensor`.
 -/
-theorem _root_.TorchLean.ApproxTensor.safeDiv {s : Shape} (ε : ℝ) (hε : 0 < ε) :
+theorem clampedDiv {s : Shape} (ε : ℝ) (hε : 0 < ε) :
     ∀ {xS yS : Tensor ℝ s} {xR yR : Tensor R s} {epsx epsy : ℝ},
       ApproxTensor (α := R) (toSpec := NF.toReal) xS xR epsx →
       ApproxTensor (α := R) (toSpec := NF.toReal) yS yR epsy →
         ApproxTensor (α := R) (toSpec := NF.toReal)
-          (zipWith (s := s) (safeDiv (ε := ε)) xS yS)
-          (zipWith (s := s) (safeDivR (β := β) (fexp := fexp) (rnd := rnd) ε) xR yR)
-          (linfNorm
-            (safeDivBoundTensor (β := β) (fexp := fexp) (rnd := rnd) (s := s) ε epsx epsy
+          (Tensor.zipWith (s := s) (clampedDiv (ε := ε)) xS yS)
+          (Tensor.zipWith (s := s) (clampedDivR (β := β) (fexp := fexp) (rnd := rnd) ε) xR yR)
+          (Tensor.maxAbs
+            (clampedDivBoundTensor (β := β) (fexp := fexp) (rnd := rnd) (s := s) ε epsx epsy
             xR yR)) := by
   intro xS yS xR yR epsx epsy hx hy
   have h :=
     ApproxTensor.zipWith (α := R)
       (toSpec := NF.toReal)
       (s := s)
-      (fS := NF.safeDiv (ε := ε))
-      (fR := safeDivR (β := β) (fexp := fexp) (rnd := rnd) ε)
+      (fS := NF.clampedDiv (ε := ε))
+      (fR := clampedDivR (β := β) (fexp := fexp) (rnd := rnd) ε)
       (bnd := fun a b epsx epsy =>
         (1 / ε) * epsx +
           (abs a + epsx) * (epsy / (ε * ε)) +
-          ulp β fexp (NF.safeDiv (ε := ε) a b) / 2)
+          ulp β fexp (NF.clampedDiv (ε := ε) a b) / 2)
       (xS := xS) (yS := yS) (xR := xR) (yR := yR) (epsx := epsx) (epsy := epsy) hx hy (by
         intro x y xR yR hx hy
         simpa using
-          (approx_safeDiv (β := β) (fexp := fexp) (rnd := rnd)
+          (approx_clampedDiv (β := β) (fexp := fexp) (rnd := rnd)
             (x := x) (y := y) (xR := xR) (yR := yR) (epsx := epsx) (epsy := epsy) (ε := ε) hε hx
               hy))
-  simpa [safeDivBoundTensor] using h
+  simpa [clampedDivBoundTensor] using h
 
 -- Sigmoid (elementwise logistic) bounds.
+
+end
+end ApproxTensor
+
+namespace NF
+open TorchLean.Tensor
+open Robustness
+noncomputable section
+open FloatLib FloatLib.Numerics FloatLib.Floats.Formats
+open Flocq
+variable {β : Radix} {fexp : ℤ → ℤ} [ValidExp fexp]
+variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
+local notation "R" => NF β fexp rnd
 
 /-- `expErrorBound` is nonnegative whenever the propagated input error is. -/
 theorem expErrorBound_nonneg (a : ℝ) {eps : ℝ} (heps : 0 ≤ eps) :
@@ -458,9 +486,8 @@ theorem expErrorBound_nonneg (a : ℝ) {eps : ℝ} (heps : 0 ≤ eps) :
   have h2 := ulp.nonneg β fexp (Real.exp a)
   linarith
 
-/-- Sigmoid evaluated as `1 / (1 + exp (-x))` for every input. On `NF`,
-`Context.sigmoid xR` is `reciprocalSigmoidR xR` when `0 < xR` and
-`expRatioSigmoidR xR` otherwise. -/
+/-- Sigmoid evaluated as `1 / (1 + exp (-x))` for every input. On `NF`, `Context.sigmoid xR` is
+`reciprocalSigmoidR xR` when `0 < xR` and `expRatioSigmoidR xR` otherwise. -/
 def reciprocalSigmoidR (xR : R) : R :=
   (1 : R) / (1 + Numerics.MathFunctions.exp (-xR))
 
@@ -518,8 +545,8 @@ def reciprocalSigmoidBoundScalar (eps : ℝ) (xR : R) : ℝ :=
 /-- The reciprocal sequence's denominator approximates `1 + exp(-x)` within its composed budget. -/
 theorem approx_reciprocalSigmoidDenomR {x : ℝ} {xR : R} {eps : ℝ}
     (hx : abs (NF.toReal xR - x) ≤ eps) :
-    _root_.abs (NF.toReal (reciprocalSigmoidDenomR xR) -
-        (1 + Real.exp (-x))) ≤
+    |NF.toReal (reciprocalSigmoidDenomR xR) -
+        (1 + Real.exp (-x))| ≤
       reciprocalSigmoidDenomError (β := β) (fexp := fexp) (rnd := rnd) eps xR := by
   have hneg := approx_neg (β := β) (fexp := fexp) (rnd := rnd) hx
   have hexp := approx_exp (β := β) (fexp := fexp) (rnd := rnd) hneg
@@ -545,7 +572,8 @@ private theorem approx_reciprocalSigmoidR {x : ℝ} {xR : R} {eps : ℝ}
   unfold reciprocalSigmoidBoundScalar
   split_ifs with hcert
   · rw [hspecR, hspec]
-    exact approx_div_of_pos_lb (β := β) (fexp := fexp) (rnd := rnd) (η := 1) hy hcert hone hden
+    exact approx_div_of_denominatorError_lt_lowerBound (β := β) (fexp := fexp) (rnd := rnd)
+        (η := 1) hy hcert hone hden
   · have hnonneg := Context.sigmoid_nonneg x
     have hle := Context.sigmoid_le_one x
     calc
@@ -560,32 +588,58 @@ private theorem approx_reciprocalSigmoidR {x : ℝ} {xR : R} {eps : ℝ}
             rw [abs_of_nonneg hnonneg]
             linarith
 
+end
+end NF
+
+namespace ApproxTensor
+noncomputable section
+open TorchLean.NF
+open TorchLean.Robustness
+open FloatLib.Numerics
+open FloatLib.Floats.Formats.Flocq
+variable {β : Radix} {fexp : ℤ → ℤ} [ValidExp fexp]
+variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
+local notation "R" => NF β fexp rnd
+
 /--
 `ApproxTensor` bound for the reciprocal sigmoid sequence at arbitrary tensor shapes, with error at
-most the `linfNorm` of the per-entry budgets `reciprocalSigmoidBoundScalar eps`. There is no
+most the `Tensor.maxAbs` of the per-entry budgets `reciprocalSigmoidBoundScalar eps`. There is no
 side condition, because each budget switches to its fallback when the denominator certificate fails.
 -/
-theorem _root_.TorchLean.ApproxTensor.reciprocalSigmoid {s : Shape} :
+theorem reciprocalSigmoid {s : Shape} :
     ∀ {xS : Tensor ℝ s} {xR : Tensor R s} {eps : ℝ},
       ApproxTensor (α := R) (toSpec := NF.toReal) xS xR eps →
         ApproxTensor (α := R) (toSpec := NF.toReal)
           (Tensor.map (shape := s) (Context.sigmoid (α := ℝ)) xS)
           (Tensor.map (shape := s) (reciprocalSigmoidR (β := β) (fexp := fexp) (rnd := rnd)) xR)
-          (linfNorm (Tensor.map
+          (Tensor.maxAbs (Tensor.map
             (reciprocalSigmoidBoundScalar (β := β) (fexp := fexp) (rnd := rnd) eps) xR)) := by
   intro xS xR eps hx
   have h :=
-    ApproxTensor.map_of_runtime_bound
+    ApproxTensor.map
       (α := R) (toSpec := NF.toReal)
       (s := s)
       (fS := Context.sigmoid (α := ℝ))
       (fR := reciprocalSigmoidR (β := β) (fexp := fexp) (rnd := rnd))
       (bnd := fun xR inputError =>
         reciprocalSigmoidBoundScalar (β := β) (fexp := fexp) (rnd := rnd) inputError xR)
-      (xS := xS) (xR := xR) (eps := eps) hx (by
-        intro x xR hxScalar
+      (xS := xS) (xR := xR) (eps := eps) hx (Tensor.forall_true xS) (by
+        intro x xR _ hxScalar
         exact approx_reciprocalSigmoidR (β := β) (fexp := fexp) (rnd := rnd) hxScalar)
   simpa using h
+
+end
+end ApproxTensor
+
+namespace NF
+open TorchLean.Tensor
+open Robustness
+noncomputable section
+open FloatLib FloatLib.Numerics FloatLib.Floats.Formats
+open Flocq
+variable {β : Radix} {fexp : ℤ → ℤ} [ValidExp fexp]
+variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
+local notation "R" => NF β fexp rnd
 
 omit [ValidRndToNearest rnd] in
 /-- With denominator error at most `1/2`, the reciprocal sequence's bound is controlled by the
@@ -684,8 +738,8 @@ def expRatioSigmoidBoundScalar (eps : ℝ) (xR : R) : ℝ :=
 /-- The exponential-ratio denominator approximates `1 + exp x` within its composed budget. -/
 theorem approx_expRatioSigmoidDenomR {x : ℝ} {xR : R} {eps : ℝ}
     (hx : abs (NF.toReal xR - x) ≤ eps) :
-    _root_.abs (NF.toReal (expRatioSigmoidDenomR xR) -
-        (1 + Real.exp x)) ≤
+    |NF.toReal (expRatioSigmoidDenomR xR) -
+        (1 + Real.exp x)| ≤
       expRatioSigmoidDenomError (β := β) (fexp := fexp) (rnd := rnd) eps xR := by
   have hexp := approx_exp (β := β) (fexp := fexp) (rnd := rnd) hx
   have hone := abs_toReal_one_sub_one_le (β := β) (fexp := fexp) (rnd := rnd)
@@ -705,7 +759,7 @@ theorem approx_expRatioSigmoidR {x : ℝ} {xR : R} {eps : ℝ}
   unfold expRatioSigmoidBoundScalar
   split_ifs with hcert
   · rw [Context.sigmoid_eq_exp_div]
-    exact approx_div_of_pos_lb (β := β) (fexp := fexp) (rnd := rnd)
+    exact approx_div_of_denominatorError_lt_lowerBound (β := β) (fexp := fexp) (rnd := rnd)
       (η := 1) hy hcert hnum hden
   · have hnonneg := Context.sigmoid_nonneg x
     have hle := Context.sigmoid_le_one x
@@ -824,32 +878,45 @@ theorem approx_sigmoid {x : ℝ} {xR : R} {eps : ℝ}
   · simpa only [sigmoidBoundScalar, ite_eq_right hpos] using
       (approx_expRatioSigmoidR (β := β) (fexp := fexp) (rnd := rnd) hx)
 
+end
+end NF
+
+namespace ApproxTensor
+noncomputable section
+open TorchLean.NF
+open TorchLean.Robustness
+open FloatLib.Numerics
+open FloatLib.Floats.Formats.Flocq
+variable {β : Radix} {fexp : ℤ → ℤ} [ValidExp fexp]
+variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
+local notation "R" => NF β fexp rnd
+
 /-- Shape-generic approximation certificate for the public sigmoid. Its per-entry budgets cover
 both selected evaluation branches and use the range fallback only if the corresponding
 denominator certificate fails. -/
-theorem _root_.TorchLean.ApproxTensor.sigmoid {s : Shape} :
+theorem sigmoid {s : Shape} :
     ∀ {xS : Tensor ℝ s} {xR : Tensor R s} {eps : ℝ},
       ApproxTensor (α := R) (toSpec := NF.toReal) xS xR eps →
         ApproxTensor (α := R) (toSpec := NF.toReal)
           (Tensor.map (shape := s) (Context.sigmoid (α := ℝ)) xS)
           (Tensor.map (shape := s) (Context.sigmoid (α := R)) xR)
-          (linfNorm
+          (Tensor.maxAbs
             (sigmoidBoundTensor (β := β) (fexp := fexp) (rnd := rnd) (s := s) eps xR)) := by
   intro xS xR eps hx
   have h :=
-    ApproxTensor.map_of_runtime_bound
+    ApproxTensor.map
       (α := R) (toSpec := NF.toReal)
       (s := s)
       (fS := Context.sigmoid (α := ℝ))
       (fR := Context.sigmoid (α := R))
       (bnd := fun xR inputError =>
         sigmoidBoundScalar (β := β) (fexp := fexp) (rnd := rnd) inputError xR)
-      (xS := xS) (xR := xR) (eps := eps) hx (by
-        intro x xR hxScalar
+      (xS := xS) (xR := xR) (eps := eps) hx (Tensor.forall_true xS) (by
+        intro x xR _ hxScalar
         exact approx_sigmoid (β := β) (fexp := fexp) (rnd := rnd) hxScalar)
   simpa [sigmoidBoundTensor] using h
 
 end
+end ApproxTensor
 
-end NF
 end TorchLean

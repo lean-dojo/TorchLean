@@ -18,21 +18,20 @@ open TorchLean.Tensor
 namespace Tape
 
 /-!
-## CPU gradient maps
+## Sparse gradient maps
 
-The reverse sweeps live with the tape in `TorchLean.NN.Tape`, and the
-helpers here turn a CPU sweep's result into the sparse map that training code reads.
+The reverse sweeps live with the tape in `TorchLean.NN.Tape`, and the helpers here turn the
+optional gradients of a sweep into the sparse map that training code reads.
 -/
 
 /--
 Convert the optional dense gradient array returned by `backwardDense` into a sparse `HashMap`.
 
-Only entries that are present (`some (some g)`) are kept. The result records exactly the nodes
-reached by reverse-mode propagation.
+Only entries that are present (`some (some g)`) are kept, so the map records exactly the nodes
+reached by reverse-mode propagation: an unreached node is absent, and a reached node keeps its
+gradient even when that gradient is zero.
 -/
-def denseToHashMap {α : Type} [Storage α]
-  (grads : Array (Option (SomeTensor α))) :
-  Std.HashMap Nat (SomeTensor α) :=
+def denseToHashMap {V : Type} (grads : Array (Option V)) : Std.HashMap Nat V :=
   (List.range grads.size).foldl (fun acc id =>
     match grads[id]? with
     | some (some g) => acc.insert id g
@@ -40,25 +39,21 @@ def denseToHashMap {α : Type} [Storage α]
   ) (Std.HashMap.emptyWithCapacity)
 
 /--
-Reverse-mode backpropagation returning a `HashMap` of only the nodes that received gradients.
+Reverse-mode backpropagation from node `outId` with gradient `seed`, returning a `HashMap` of only
+the nodes that received gradients.
+
+On a CPU tape the seed defaults to the scalar `1`, as `loss.backward()` for a scalar loss. The
+default is elaborated only where the seed is omitted, so a caller that passes a seed needs no `One`
+instance, and on a tape of any other values the seed must be passed.
 
 The sparse public form of `backwardDense`: the dense sweep runs first, and `denseToHashMap` then
 drops the nodes that received no gradient.
 -/
-def backward {α : Type} [Storage α] [Add α]
-  (t : Tape (SomeTensor α)) (outId : Nat) (seed : SomeTensor α) :
-  Result (Std.HashMap Nat (SomeTensor α)) := do
+def backward {V : Type} [GradValue V] (t : Tape V) (outId : Nat)
+    (seed : V := by exact SomeTensor.ofTensor (Tensor.scalar 1)) :
+    Result (Std.HashMap Nat V) := do
   let dense ← backwardDense (t := t) outId seed
   pure (denseToHashMap dense)
-
-/--
-Backpropagate from a scalar output with seed gradient `1`.
-
-PyTorch analogy: `loss.backward()` when `loss` is a scalar.
--/
-def backwardScalar {α : Type} [Storage α] [Add α] [One α]
-  (t : Tape (SomeTensor α)) (outId : Nat) : Result (Std.HashMap Nat (SomeTensor α)) :=
-  backward (t:=t) outId (SomeTensor.ofTensor (Tensor.scalar (1 : α)))
 
 end Tape
 end TorchLean

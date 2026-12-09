@@ -14,7 +14,7 @@ public import TorchLean.Tensor.Shape
 `Shape.Coord` is the finite coordinate space used by verified tensor lowering, and
 `Shape.Coord.linearize` and `Shape.Coord.unlinearize` are its row-major index maps. This module
 adds the runtime view of a coordinate: `Coord.toList` lists its indices outermost first, and
-`Coord.ofList?` and `Coord.ofArray?` validate runtime indices against a static shape.
+`Coord.ofList?` validates runtime indices against a static shape.
 -/
 
 @[expose] public section
@@ -45,11 +45,6 @@ def Coord.ofList? : (shape : Shape) → List Nat → Option shape.Coord
       else
         none
 
-/-- Validate runtime array coordinates against a static tensor shape. -/
-def Coord.ofArray? (shape : Shape) (coordinates : Array Nat) :
-    Option shape.Coord :=
-  Coord.ofList? shape coordinates.toList
-
 /-- A statically valid coordinate validates when converted to runtime indices. -/
 @[simp] theorem Coord.ofList?_toList (shape : Shape) (coordinate : shape.Coord) :
     Coord.ofList? shape (Coord.toList shape coordinate) = some coordinate := by
@@ -74,7 +69,7 @@ theorem Coord.length_toList (s : Shape) (c : s.Coord) :
 
 /-- Casting a coordinate along a shape equality keeps its indices. -/
 theorem Coord.toList_cast {s t : Shape} (h : s = t) (c : s.Coord) :
-    Coord.toList t (_root_.cast (congrArg Coord h) c) = Coord.toList s c := by
+    Coord.toList t (cast (congrArg Coord h) c) = Coord.toList s c := by
   subst h
   rfl
 

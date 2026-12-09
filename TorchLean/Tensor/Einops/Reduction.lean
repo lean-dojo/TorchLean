@@ -45,32 +45,34 @@ the scalar type. The formula inspects neither the nonemptiness evidence nor
 that instance, and both stay in the signature so that exactness is part of the
 aggregate's public contract.
 -/
+-- `CharZero` restricts the mean to the scalars in which it is exact; the formula has no use for it.
+@[nolint unusedArguments]
 def mean {α : Type u} [DivisionRing α] [CharZero α]
     (values : Multiset α) (_hValues : values ≠ 0) : α :=
   values.sum / (values.card : α)
 
 /-- The least value in a nonempty multiset. -/
-def min {α : Type u} [LinearOrder α]
+protected def min {α : Type u} [LinearOrder α]
     (values : Multiset α) (hValues : values ≠ 0) : α :=
   values.toFinset.min' (Multiset.toFinset_nonempty.mpr hValues)
 
 /-- A minimum of a nonempty multiset is one of its values. -/
 theorem min_mem {α : Type u} [LinearOrder α]
     (values : Multiset α) (hValues : values ≠ 0) :
-    min values hValues ∈ values := by
-  unfold min
+    Reduction.min values hValues ∈ values := by
+  unfold Reduction.min
   exact Multiset.mem_toFinset.mp (Finset.min'_mem _ _)
 
 /-- The greatest value in a nonempty multiset. -/
-def max {α : Type u} [LinearOrder α]
+protected def max {α : Type u} [LinearOrder α]
     (values : Multiset α) (hValues : values ≠ 0) : α :=
   values.toFinset.max' (Multiset.toFinset_nonempty.mpr hValues)
 
 /-- A maximum of a nonempty multiset is one of its values. -/
 theorem max_mem {α : Type u} [LinearOrder α]
     (values : Multiset α) (hValues : values ≠ 0) :
-    max values hValues ∈ values := by
-  unfold max
+    Reduction.max values hValues ∈ values := by
+  unfold Reduction.max
   exact Multiset.mem_toFinset.mp (Finset.max'_mem _ _)
 
 end TorchLean.Einops.Reduction

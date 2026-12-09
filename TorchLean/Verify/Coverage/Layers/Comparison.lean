@@ -14,8 +14,8 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the comparisons and logical operators of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. The theorems are declared in the namespace `TorchLean.Coverage.Layers`,
-which every module under `TorchLean/Verify/Coverage/Layers/` shares.
+`TorchLean.Op.rule?`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 
 It imports the coverage of the tensor comparisons (`Pointwise/Comparison.lean`), so that a route
 with the statement of a route there records that theorem instead of declaring another.
@@ -23,11 +23,11 @@ with the statement of a route there records that theorem instead of declaring an
 
 public section
 
-namespace TorchLean.Coverage.Layers
+namespace TorchLean
 
 #roundoff_coverage
   layers :=
     Op.eq, Op.ne, Op.lt, Op.le, Op.gt, Op.ge, Op.isNaN, Op.isInf, Op.isFinite, Op.logicalNot,
     Op.logicalAnd, Op.logicalOr, Op.logicalXor
 
-end TorchLean.Coverage.Layers
+end TorchLean

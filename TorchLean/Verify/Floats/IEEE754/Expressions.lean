@@ -7,21 +7,21 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Verify.Floats.IEEE754
+public import TorchLean.Verify.RuntimeApprox.Tolerance
 
 /-!
 # Scalar expression refinement
 
 `Expr.toReal_eval` composes FloatLib's arithmetic refinement results along an
 `Expr` tree. `Expr.eval` evaluates with the encoded operations of a configured binary format,
-such as binary32 `ExecFloat.Binary 8 23`, and `Expr.evalReal` rounds each real operation with
+such as binary32 `ExecFloat.Binary 8 23`, and `Expr.evalRounded` rounds each real operation with
 `Model.roundAt` in the same format. Fused multiply-add rounds the exact `a * b + c` once.
 
-The theorem needs a `FiniteEval` witness: every intermediate result is finite, the leaves
-included, and every divisor is nonzero. Subnormals and underflow to zero are allowed. The equality
-is between decoded reals, so it identifies `+0` with `-0`, and native CPU or GPU kernels are
-outside it.
+The theorem needs a `FiniteEval` witness: every intermediate result is finite, the leaves included,
+and every divisor is nonzero. Subnormals and underflow to zero are allowed. The equality is between
+decoded reals, so it identifies `+0` with `-0`, and native CPU or GPU kernels are outside it.
 
-`abs_evalReal_sub_evalExact_le` bounds the distance from `Expr.evalReal` to the exact real
+`abs_evalRounded_sub_evalExact_le` bounds the distance from `Expr.evalRounded` to the exact real
 evaluation `evalExact` by `errorBound`, computed along the tree from the exact values with the unit
 roundoff `Model.unitRoundoffAt` and the underflow allowance `Model.underflowErrorAt`. It holds in
 every format when every divisor exceeds its error bound (`DivisorsExceedError`), and
@@ -90,16 +90,16 @@ inductive Expr (α : Type) where
   deriving Repr
 
 /-- Real semantics for the compact scalar expression language, rounding in the constants' format. -/
-def Expr.evalReal (env : Nat → ℝ) : Expr Value → ℝ
+def Expr.evalRounded (env : Nat → ℝ) : Expr Value → ℝ
   | .var i => env i
   | .const x => (toModel x).toReal
-  | .add a b => Model.roundAt format (evalReal env a + evalReal env b)
-  | .sub a b => Model.roundAt format (evalReal env a - evalReal env b)
-  | .mul a b => Model.roundAt format (evalReal env a * evalReal env b)
-  | .div a b => Model.roundAt format (evalReal env a / evalReal env b)
+  | .add a b => Model.roundAt format (evalRounded env a + evalRounded env b)
+  | .sub a b => Model.roundAt format (evalRounded env a - evalRounded env b)
+  | .mul a b => Model.roundAt format (evalRounded env a * evalRounded env b)
+  | .div a b => Model.roundAt format (evalRounded env a / evalRounded env b)
   | .fma a b c => Model.roundAt format
-    (evalReal env a * evalReal env b + evalReal env c)
-  | .sqrt a => Model.roundAt format (Real.sqrt (evalReal env a))
+    (evalRounded env a * evalRounded env b + evalRounded env c)
+  | .sqrt a => Model.roundAt format (Real.sqrt (evalRounded env a))
 
 /-!
 ## Forward error against the exact real evaluation
@@ -110,7 +110,7 @@ and the rounding error `u * (|t| + p) + η` around the exact result `t`.
 
 /-- Real semantics for the compact scalar expression language without rounding: each operation is
 the exact real operation, and the constants are their real values. -/
-def evalExact (env : Nat → ℝ) : Expr Value → ℝ
+def Expr.evalExact (env : Nat → ℝ) : Expr Value → ℝ
   | .var i => env i
   | .const x => (toModel x).toReal
   | .add a b => evalExact env a + evalExact env b
@@ -120,12 +120,12 @@ def evalExact (env : Nat → ℝ) : Expr Value → ℝ
   | .fma a b c => evalExact env a * evalExact env b + evalExact env c
   | .sqrt a => Real.sqrt (evalExact env a)
 
-/-- The forward error bound of `Expr.evalReal` against `evalExact`: an operation with exact result
-`t`, whose operands' errors move the unrounded result by at most `p`, gets
+/-- The forward error bound of `Expr.evalRounded` against `evalExact`: an operation with exact
+result `t`, whose operands' errors move the unrounded result by at most `p`, gets
 `u * |t| + ((1 + u) * p + η)` with `u = Model.unitRoundoffAt format` and
 `η = Model.underflowErrorAt format`. At a division the bound holds when the divisor's bound is below
 its magnitude (`DivisorsExceedError`). -/
-def errorBound (env : Nat → ℝ) : Expr Value → ℝ
+def Expr.errorBound (env : Nat → ℝ) : Expr Value → ℝ
   | .var _ => 0
   | .const _ => 0
   | .add a b => Model.unitRoundoffAt format * |evalExact env a + evalExact env b| +
@@ -158,7 +158,7 @@ def errorBound (env : Nat → ℝ) : Expr Value → ℝ
 
 /-- Every division in the expression has a divisor whose error bound `errorBound env` is below the
 absolute value of its exact value `evalExact env`. -/
-def DivisorsExceedError (env : Nat → ℝ) : Expr Value → Prop
+def Expr.DivisorsExceedError (env : Nat → ℝ) : Expr Value → Prop
   | .var _ => True
   | .const _ => True
   | .add a b => DivisorsExceedError env a ∧ DivisorsExceedError env b
@@ -170,94 +170,90 @@ def DivisorsExceedError (env : Nat → ℝ) : Expr Value → Prop
       DivisorsExceedError env a ∧ DivisorsExceedError env b ∧ DivisorsExceedError env c
   | .sqrt a => DivisorsExceedError env a
 
-/-- A product of approximations with errors `ex` and `ey` is within
-`|x₀| * ey + |y₀| * ex + ex * ey` of the exact product. -/
-private theorem abs_mul_sub_mul_le {x y x₀ y₀ ex ey : ℝ} (hx : |x - x₀| ≤ ex)
-    (hy : |y - y₀| ≤ ey) : |x * y - x₀ * y₀| ≤ |x₀| * ey + |y₀| * ex + ex * ey := by
-  rw [show x * y - x₀ * y₀ = x₀ * (y - y₀) + y₀ * (x - x₀) + (x - x₀) * (y - y₀) by ring]
-  refine (abs_add_three _ _ _).trans ?_
-  rw [abs_mul, abs_mul, abs_mul]
-  exact add_le_add (add_le_add (mul_le_mul_of_nonneg_left hy (abs_nonneg _))
-    (mul_le_mul_of_nonneg_left hx (abs_nonneg _)))
-    (mul_le_mul hx hy (abs_nonneg _) ((abs_nonneg _).trans hx))
-
-/-- `Expr.evalReal env e` is within `errorBound env e` of `evalExact env e` when every divisor of
+/-- `Expr.evalRounded env e` is within `errorBound env e` of `evalExact env e` when every divisor of
 `e` exceeds its error bound, in every format. -/
-theorem abs_evalReal_sub_evalExact_le (env : Nat → ℝ) {e : Expr Value}
+theorem Expr.abs_evalRounded_sub_evalExact_le (env : Nat → ℝ) {e : Expr Value}
     (h : DivisorsExceedError env e) :
-    |Expr.evalReal env e - evalExact env e| ≤ errorBound env e := by
+    |Expr.evalRounded env e - evalExact env e| ≤ errorBound env e := by
   induction e with
-  | var i => simp [Expr.evalReal, evalExact, errorBound]
-  | const x => simp [Expr.evalReal, evalExact, errorBound]
+  | var i => simp [Expr.evalRounded, evalExact, errorBound]
+  | const x => simp [Expr.evalRounded, evalExact, errorBound]
   | add a b iha ihb =>
       obtain ⟨ha, hb⟩ := h
-      have hp : |(Expr.evalReal env a + Expr.evalReal env b) - (evalExact env a +
+      have hp : |(Expr.evalRounded env a + Expr.evalRounded env b) - (evalExact env a +
         evalExact env b)| ≤
           errorBound env a + errorBound env b := by
-        rw [show (Expr.evalReal env a + Expr.evalReal env b) - (evalExact env a + evalExact env b) =
-          (Expr.evalReal env a - evalExact env a) + (Expr.evalReal env b - evalExact env b) by ring]
+        rw [show (Expr.evalRounded env a + Expr.evalRounded env b) -
+            (evalExact env a + evalExact env b) =
+          (Expr.evalRounded env a - evalExact env a) +
+              (Expr.evalRounded env b - evalExact env b) by ring]
         exact (abs_add_le _ _).trans (add_le_add (iha ha) (ihb hb))
       exact ((Model.mixedError_roundAt format _).trans_of_abs_sub_le hp).bound
   | sub a b iha ihb =>
       obtain ⟨ha, hb⟩ := h
-      have hp : |(Expr.evalReal env a - Expr.evalReal env b) - (evalExact env
+      have hp : |(Expr.evalRounded env a - Expr.evalRounded env b) - (evalExact env
         a - evalExact env b)| ≤
           errorBound env a + errorBound env b := by
-        rw [show (Expr.evalReal env a - Expr.evalReal env b) - (evalExact env a - evalExact env b) =
-          (Expr.evalReal env a - evalExact env a) - (Expr.evalReal env b - evalExact env b) by ring]
+        rw [show (Expr.evalRounded env a - Expr.evalRounded env b) -
+            (evalExact env a - evalExact env b) =
+          (Expr.evalRounded env a - evalExact env a) -
+              (Expr.evalRounded env b - evalExact env b) by ring]
         exact (abs_sub _ _).trans (add_le_add (iha ha) (ihb hb))
       exact ((Model.mixedError_roundAt format _).trans_of_abs_sub_le hp).bound
   | mul a b iha ihb =>
       obtain ⟨ha, hb⟩ := h
       exact ((Model.mixedError_roundAt format _).trans_of_abs_sub_le
-        (abs_mul_sub_mul_le (iha ha) (ihb hb))).bound
+        (ApproxScalar.mul (iha ha) (ihb hb))).bound
   | div a b iha ihb =>
       obtain ⟨ha, hb, hlt⟩ := h
       have h1 := iha ha
       have h2 := ihb hb
       have hpos : 0 < |evalExact env b| - errorBound env b := sub_pos.2 hlt
-      have hlow : |evalExact env b| - errorBound env b ≤ |Expr.evalReal env b| := by
-        have := abs_sub_abs_le_abs_sub (evalExact env b) (Expr.evalReal env b)
+      have hlow : |evalExact env b| - errorBound env b ≤ |Expr.evalRounded env b| := by
+        have := abs_sub_abs_le_abs_sub (evalExact env b) (Expr.evalRounded env b)
         rw [abs_sub_comm] at this
         linarith
-      have hb' : Expr.evalReal env b ≠ 0 := abs_pos.1 (hpos.trans_le hlow)
+      have hb' : Expr.evalRounded env b ≠ 0 := abs_pos.1 (hpos.trans_le hlow)
       have hb₀ : evalExact env b ≠ 0 := by
         intro h0
         rw [h0, abs_zero] at hlt
         linarith [(abs_nonneg _).trans h2]
-      have hp : |Expr.evalReal env a / Expr.evalReal env b - evalExact env a / evalExact env b| ≤
+      have hp : |Expr.evalRounded env a / Expr.evalRounded env b -
+          evalExact env a / evalExact env b| ≤
           (errorBound env a + |evalExact env a / evalExact env b| * errorBound env b) /
             (|evalExact env b| - errorBound env b) := by
-        rw [show Expr.evalReal env a / Expr.evalReal env b - evalExact env a / evalExact env b =
-            ((Expr.evalReal env a - evalExact env a) -
-              evalExact env a / evalExact env b * (Expr.evalReal env b - evalExact env b)) /
-                Expr.evalReal env b by field_simp; ring, abs_div]
-        have hnum : |(Expr.evalReal env a - evalExact env a) -
-            evalExact env a / evalExact env b * (Expr.evalReal env b - evalExact env b)| ≤
+        rw [show Expr.evalRounded env a / Expr.evalRounded env b -
+            evalExact env a / evalExact env b =
+            ((Expr.evalRounded env a - evalExact env a) -
+              evalExact env a / evalExact env b * (Expr.evalRounded env b - evalExact env b)) /
+                Expr.evalRounded env b by field_simp; ring, abs_div]
+        have hnum : |(Expr.evalRounded env a - evalExact env a) -
+            evalExact env a / evalExact env b * (Expr.evalRounded env b - evalExact env b)| ≤
               errorBound env a + |evalExact env a / evalExact env b| * errorBound env b := by
           refine (abs_sub _ _).trans (add_le_add h1 ?_)
           rw [abs_mul]
           exact mul_le_mul_of_nonneg_left h2 (abs_nonneg _)
         calc _ ≤ (errorBound env a + |evalExact env a / evalExact env b| * errorBound env b) /
-              |Expr.evalReal env b| := div_le_div_of_nonneg_right hnum (abs_nonneg _)
+              |Expr.evalRounded env b| := div_le_div_of_nonneg_right hnum (abs_nonneg _)
           _ ≤ _ := div_le_div_of_nonneg_left ((abs_nonneg _).trans hnum) hpos hlow
       exact ((Model.mixedError_roundAt format _).trans_of_abs_sub_le hp).bound
   | fma a b c iha ihb ihc =>
       obtain ⟨ha, hb, hc⟩ := h
-      have hp : |(Expr.evalReal env a * Expr.evalReal env b + Expr.evalReal env c) -
+      have hp : |(Expr.evalRounded env a * Expr.evalRounded env b + Expr.evalRounded env c) -
           (evalExact env a * evalExact env b + evalExact env c)| ≤
             |evalExact env a| * errorBound env b + |evalExact env b| * errorBound env a +
               errorBound env a * errorBound env b + errorBound env c := by
-        rw [show (Expr.evalReal env a * Expr.evalReal env b + Expr.evalReal env c) -
+        rw [show (Expr.evalRounded env a * Expr.evalRounded env b + Expr.evalRounded env c) -
             (evalExact env a * evalExact env b + evalExact env c) =
-              (Expr.evalReal env a * Expr.evalReal env b - evalExact env a * evalExact env b) +
-                (Expr.evalReal env c - evalExact env c) by ring]
+              (Expr.evalRounded env a * Expr.evalRounded env b - evalExact env a * evalExact env b)
+                  +
+                (Expr.evalRounded env c - evalExact env c) by ring]
         exact (abs_add_le _ _).trans
-          (add_le_add (abs_mul_sub_mul_le (iha ha) (ihb hb)) (ihc hc))
+          (add_le_add (ApproxScalar.mul (iha ha) (ihb hb)) (ihc hc))
       exact ((Model.mixedError_roundAt format _).trans_of_abs_sub_le hp).bound
   | sqrt a iha =>
       have h1 := abs_le.1 (iha h)
-      have hp : |Real.sqrt (Expr.evalReal env a) - Real.sqrt (evalExact env a)| ≤
+      have hp : |Real.sqrt (Expr.evalRounded env a) - Real.sqrt (evalExact env a)| ≤
           max (Real.sqrt (evalExact env a + errorBound env a) - Real.sqrt (evalExact env a))
             (Real.sqrt (evalExact env a) - Real.sqrt (evalExact env a - errorBound env a)) := by
         refine abs_sub_le_iff.2 ⟨le_max_of_le_left ?_, le_max_of_le_right ?_⟩
@@ -269,7 +265,7 @@ theorem abs_evalReal_sub_evalExact_le (env : Nat → ℝ) {e : Expr Value}
 /-- At a square root, `errorBound` is at most `u * Real.sqrt t + ((1 + u) * Real.sqrt e + η)` for
 the exact operand `t = evalExact env a`, its bound `e = errorBound env a` and `u`, `η` as in
 `errorBound`. -/
-theorem errorBound_sqrt_le_sqrt (env : Nat → ℝ) (a : Expr Value) :
+theorem Expr.errorBound_sqrt_le_sqrt (env : Nat → ℝ) (a : Expr Value) :
     errorBound env (.sqrt a) ≤ Model.unitRoundoffAt format * Real.sqrt (evalExact env a) +
       ((1 + Model.unitRoundoffAt format) * Real.sqrt (errorBound env a) +
         Model.underflowErrorAt format) := by
@@ -298,7 +294,7 @@ theorem errorBound_sqrt_le_sqrt (env : Nat → ℝ) (a : Expr Value) :
 /-- At a square root whose exact operand `t = evalExact env a` is positive and whose operand bound
 `e = errorBound env a` is nonnegative, `errorBound` is at most
 `u * Real.sqrt t + ((1 + u) * (e / Real.sqrt t) + η)` with `u`, `η` as in `errorBound`. -/
-theorem errorBound_sqrt_le_div (env : Nat → ℝ) (a : Expr Value) (ht : 0 < evalExact env a)
+theorem Expr.errorBound_sqrt_le_div (env : Nat → ℝ) (a : Expr Value) (ht : 0 < evalExact env a)
     (he : 0 ≤ errorBound env a) :
     errorBound env (.sqrt a) ≤ Model.unitRoundoffAt format * Real.sqrt (evalExact env a) +
       ((1 + Model.unitRoundoffAt format) * (errorBound env a / Real.sqrt (evalExact env a)) +
@@ -356,7 +352,7 @@ every subtree. A successful `toDyadic?` rules out NaN and infinity.
 -/
 
 /-- Finite-evaluation witness for the compact scalar expression language. -/
-inductive FiniteEval (env : Nat → Value) : Expr Value → FloatLib.Numerics.Dyadic → Prop
+inductive Expr.FiniteEval (env : Nat → Value) : Expr Value → FloatLib.Numerics.Dyadic → Prop
   where
   /-- A variable whose value decodes to the dyadic `d`. -/
   | var (i : Nat) (d : FloatLib.Numerics.Dyadic) (h : (toModel (env i)).toDyadic? = some d) :
@@ -404,7 +400,7 @@ inductive FiniteEval (env : Nat → Value) : Expr Value → FloatLib.Numerics.Dy
         (Expr.eval env a))).toDyadic? = some dout) :
       FiniteEval env (.sqrt a) dout
 
-namespace FiniteEval
+namespace Expr.FiniteEval
 
 /-- Extract the decoded dyadic of the runtime evaluation from a `FiniteEval` witness. -/
 theorem toDyadic?_eq_some {env : Nat → Value} {e : Expr Value}
@@ -429,7 +425,7 @@ theorem toDyadic?_eq_some {env : Nat → Value} {e : Expr Value}
   | sqrt ha hout =>
       simpa [Expr.eval] using hout
 
-end FiniteEval
+end Expr.FiniteEval
 
 /-!
 ## Whole-expression refinement
@@ -438,8 +434,8 @@ Induction on `FiniteEval` applies the arithmetic refinement theorem at each oper
 -/
 
 /-- If `FiniteEval env e d` holds, the runtime value of `e` decodes to the real value that
-`Expr.evalReal` computes from the decoded environment. The format must be IEEE (`hformat`, proved by
-`ieee_format` by default). -/
+`Expr.evalRounded` computes from the decoded environment. The format must be IEEE (`hformat`, proved
+by `ieee_format` by default). -/
 theorem Expr.toReal_eval
     [ExecFloat.Capability.HasSpec addCap Configured.Spec.add]
     [ExecFloat.Capability.HasSpec subCap Configured.Spec.sub]
@@ -449,35 +445,35 @@ theorem Expr.toReal_eval
     [ExecFloat.Capability.HasSpec sqrtCap Configured.Spec.sqrt]
     (env : Nat → Value) {e : Expr Value} {d : FloatLib.Numerics.Dyadic}
     (h : FiniteEval env e d) (hformat : format.isIEEE = true := by ieee_format) :
-    (toModel (eval env e)).toReal = evalReal (fun i => (toModel (env i)).toReal) e := by
+    (toModel (eval env e)).toReal = evalRounded (fun i => (toModel (env i)).toReal) e := by
   induction h with
   | var i d h =>
-      simp [eval, evalReal]
+      simp [eval, evalRounded]
   | const x d h =>
-      simp [eval, evalReal]
+      simp [eval, evalRounded]
   | add ha hb hout iha ihb =>
       rename_i a b da db dout
       have hfin : isFinite (ExecFloat.add (eval env a) (eval env b)) = true :=
         Model.isFinite_eq_true_of_toDyadic?_some hout
-      rw [eval, evalReal, ← iha, ← ihb]
+      rw [eval, evalRounded, ← iha, ← ihb]
       exact ExecFloat.Binary.toReal_add_eq_roundAt hfin hformat
   | sub ha hb hout iha ihb =>
       rename_i a b da db dout
       have hfin : isFinite (ExecFloat.sub (eval env a) (eval env b)) = true :=
         Model.isFinite_eq_true_of_toDyadic?_some hout
-      rw [eval, evalReal, ← iha, ← ihb]
+      rw [eval, evalRounded, ← iha, ← ihb]
       exact ExecFloat.Binary.toReal_sub_eq_roundAt hfin hformat
   | mul ha hb hout iha ihb =>
       rename_i a b da db dout
       have hfin : isFinite (ExecFloat.mul (eval env a) (eval env b)) = true :=
         Model.isFinite_eq_true_of_toDyadic?_some hout
-      rw [eval, evalReal, ← iha, ← ihb]
+      rw [eval, evalRounded, ← iha, ← ihb]
       exact ExecFloat.Binary.toReal_mul_eq_roundAt hfin hformat
   | div ha hb hden hout iha ihb =>
       rename_i a b da db dout
       have hfin : isFinite (ExecFloat.div (eval env a) (eval env b)) = true :=
         Model.isFinite_eq_true_of_toDyadic?_some hout
-      rw [eval, evalReal, ← iha, ← ihb]
+      rw [eval, evalRounded, ← iha, ← ihb]
       exact toReal_div_eq_round hfin hformat
   | fma ha hb hc hout iha ihb ihc =>
       rename_i a b c da db dc dout
@@ -494,7 +490,7 @@ theorem Expr.toReal_eval
               Model.roundAt format
                 ((toModel xa).toReal * (toModel xb).toReal + (toModel xc).toReal) :=
         ExecFloat.Binary.toReal_fma_eq_roundAt hfin hformat
-      simpa [xa, xb, xc, eval, evalReal, iha, ihb, ihc] using href
+      simpa [xa, xb, xc, eval, evalRounded, iha, ihb, ihc] using href
   | sqrt ha hout iha =>
       rename_i a da dout
       let xa := eval env a
@@ -505,12 +501,12 @@ theorem Expr.toReal_eval
           (toModel ((ExecFloat.Binary.sqrt (mode := .nearest)) xa)).toReal =
             Model.roundAt format (Real.sqrt ((toModel xa).toReal)) :=
         toReal_sqrt_eq_round hfin hformat
-      simpa [xa, eval, evalReal, iha] using href
+      simpa [xa, eval, evalRounded, iha] using href
 
 /-- In an IEEE format, the real value of a finite runtime evaluation is within `errorBound` of
 the exact evaluation `evalExact` at the real values of `env`, when every divisor exceeds its error
 bound (`hdiv`). -/
-theorem abs_toReal_eval_sub_evalExact_le
+theorem Expr.abs_toReal_eval_sub_evalExact_le
     [ExecFloat.Capability.HasSpec addCap Configured.Spec.add]
     [ExecFloat.Capability.HasSpec subCap Configured.Spec.sub]
     [ExecFloat.Capability.HasSpec mulCap Configured.Spec.mul]
@@ -523,7 +519,7 @@ theorem abs_toReal_eval_sub_evalExact_le
     |(toModel (Expr.eval env e)).toReal - evalExact (fun i => (toModel (env i)).toReal) e| ≤
       errorBound (fun i => (toModel (env i)).toReal) e := by
   rw [Expr.toReal_eval env h hformat]
-  exact abs_evalReal_sub_evalExact_le _ hdiv
+  exact abs_evalRounded_sub_evalExact_le _ hdiv
 
 end Runtime
 

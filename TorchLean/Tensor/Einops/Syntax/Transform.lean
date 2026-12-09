@@ -11,7 +11,7 @@ public import TorchLean.Tensor.Einops.Syntax.Expression.Split -- shake: keep
 /-!
 # Transformation-pattern parsing
 
-This module parses `rearrange`, `repeat`, and `reduce` patterns.
+This module parses `rearrange`, `expand`, and `reduce` patterns.
 -/
 
 @[expose] public section
@@ -20,9 +20,9 @@ namespace TorchLean.Einops.TransformPattern
 
 open Expression Syntax
 
-/-- Parse the shared pattern language of `rearrange`, `repeat`, and `reduce`. -/
+/-- Parse the shared pattern language of `rearrange`, `expand`, and `reduce`. -/
 def parse (source : String)
-    (policy := IdentifierPolicy.python) : Result TransformPattern := do
+    (policy := IdentifierPolicy.python) : ParseResult TransformPattern := do
   let whole := sourceSpan source
   let tokens ← lex source policy .transformation
   let (leftTokens, arrow, rightTokens) ← splitArrow (Span.point whole.stop) tokens []

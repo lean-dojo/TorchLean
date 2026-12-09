@@ -64,17 +64,17 @@
 #include <utility>
 #include <vector>
 
-#ifndef USE_CUDA
-#error "stable.h needs USE_CUDA: the bridge uses torch's CUDA device guard and stream shims"
+#if !defined(USE_CUDA) && !defined(USE_ROCM)
+#error "stable.h needs USE_CUDA or USE_ROCM: the bridge uses torch's device guard and stream shims"
 #endif
 static_assert(TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0,
               "the LibTorch bridge targets the Stable ABI of torch 2.13 or later");
 
 // Everything here has hidden visibility, like torch's stable types. The bridge exports its
 // `LEAN_EXPORT` C functions (the Lean entry points, and the counters and handle functions of
-// torchlean_libtorch.h), `torchlean::initialize` and `device_index`, which the native tests call,
-// and the weak copies of the standard library's templates and torch's inline functions that any
-// C++ library exports.
+// torchlean_libtorch.h), the names torchlean_libtorch.h marks `TORCHLEAN_API`, which the native
+// tests and a downstream package's native exports call, and the weak copies of the standard
+// library's templates and torch's inline functions that any C++ library exports.
 namespace torchlean __attribute__((visibility("hidden"))) {
 
 using torch::headeronly::HeaderOnlyArrayRef;
@@ -859,9 +859,11 @@ inline scalar_operand cpu_scalar(double value) { return {detail::cpu_tensor(valu
 /// as a scalar like the Scalar overload's wrapped number. Its dtype makes type promotion agree.
 /// An integer takes the dtype of an integer `x` and is Long otherwise. A floating value takes the
 /// dtype of a Float or Double `x` and is Float for an integer or Bool `x` and a Half or BFloat16
-/// `x` of rank one or more. Promotion differs for a 0-dim Half or BFloat16 `x` and for a complex
-/// `x`, which therefore fail. CUDA `div` is the exception: it reads the scalar in Double and
-/// multiplies by its reciprocal, computed in Double and converted to `opmath_t` (torch v2.13.0,
+/// `x` of rank one or more. Beside a 0-dim Half or BFloat16 `x` a Float operand would promote the
+/// result to Float, so there the operand takes the dtype of `x`, its value converted through
+/// Float as ATen converts a Scalar. Promotion differs for a complex `x`, which therefore fails.
+/// CUDA `div` is the exception to the agreement: it reads the scalar in Double and multiplies by
+/// its reciprocal, computed in Double and converted to `opmath_t` (torch v2.13.0,
 /// native/cuda/BinaryDivTrueKernel.cu:41-46), so beside an `x` that is not Double the operand
 /// gives the Scalar's quotient when its dtype holds `value` and can differ otherwise. The one
 /// `div` caller divides a Double tensor.
@@ -878,6 +880,9 @@ inline scalar_operand scalar_for(const Tensor& x, double value) {
   if (dtype == kFloat || is_integral(dtype, true) ||
       ((dtype == kHalf || dtype == kBFloat16) && x.dim() > 0)) {
     return {aten<"to.dtype">(result, kFloat, false, false)};
+  }
+  if (dtype == kHalf || dtype == kBFloat16) {
+    return {aten<"to.dtype">(aten<"to.dtype">(result, kFloat, false, false), dtype, false, false)};
   }
   fail("LibTorch: no Scalar operand for a tensor of dtype ", dtype, " and rank ", x.dim());
 }
@@ -947,6 +952,32 @@ inline Tensor sub(const Tensor& a, const scalar_operand& b) { return sub(a, b.te
 inline const Tensor& add_(const Tensor& self, const Tensor& b) {
   aten<"copy_">(self, add(self, b));
   return self;
+}
+
+/// `operand` on the device of `like`: a 0-dim tensor there of the operand's dtype, filled with its
+/// value (`fill_.Tensor` reads the value as a Scalar), so an operator computes with it what it
+/// computes with the CPU operand.
+inline Tensor on_device(const scalar_operand& operand, const Tensor& like) {
+  const auto result = aten<"empty.memory_format">(
+      {}, tensor_options{}.dtype(operand.tensor.scalar_type()).device(like.device()));
+  aten<"fill_.Tensor">(result, operand);
+  return result;
+}
+
+/// `at::where(condition, a, b)`, for tensors and scalar operands. ATen's `where.self` copies a
+/// CPU 0-dim operand to the device of the others, and a copy from host memory that is not pinned
+/// fails while a CUDA graph is captured, so a scalar operand is made on the device first.
+inline Tensor where(const Tensor& condition, const Tensor& a, const Tensor& b) {
+  return aten<"where.self">(condition, a, b);
+}
+inline Tensor where(const Tensor& condition, const scalar_operand& a, const Tensor& b) {
+  return aten<"where.self">(condition, on_device(a, b), b);
+}
+inline Tensor where(const Tensor& condition, const Tensor& a, const scalar_operand& b) {
+  return aten<"where.self">(condition, a, on_device(b, a));
+}
+inline Tensor where(const Tensor& condition, const scalar_operand& a, const scalar_operand& b) {
+  return aten<"where.self">(condition, on_device(a, condition), on_device(b, condition));
 }
 
 /// `at::constant_pad_nd(x, pad, 0)`: the C shim `pad` in mode "constant" with value 0, which runs

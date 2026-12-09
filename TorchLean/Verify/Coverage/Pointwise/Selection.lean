@@ -13,23 +13,26 @@ public import TorchLean.Tensor.Elementwise
 # Roundoff coverage of the selections of core ATen and `jax.lax`
 
 `#roundoff_coverage` runs `roundoff` on the value of each extremum, clamp and selection operator of
-`TorchLean.Tensor.Elementwise` at a coordinate of the result, for the configured scalar of
-an arbitrary format, for native `Float32` and for the rounded reals `FP32`. Shapes are
+`TorchLean.Tensor.Elementwise` at a coordinate of the result, for the configured scalar of an
+arbitrary format, for native `Float32` and for the rounded reals `Rounded .binary32`. Shapes are
 variables, so each theorem holds at every shape. `clamp` has one route for each constructor of its
-policy argument `ClampPolicy`. The theorems are declared in the namespace
-`TorchLean.Coverage.Pointwise`, which every module under
-`TorchLean/Verify/Coverage/Pointwise/` shares.
+policy argument `ClampPolicy`, and the selections `clampSelect`, `clampBelowSelect` and
+`clampAboveSelect` and the masks of its pullback one for each constructor of `ClampTies`. Each
+theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after the declaration it
+bounds.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Pointwise
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
 #roundoff_coverage
   selection :=
-    Tensor.maximum, Tensor.minimum, Tensor.fmax, Tensor.fmin, Tensor.clamp, Tensor.clampDerivative,
-    Tensor.select, Tensor.nanToNum
+    Tensor.maximum, Tensor.minimum, Tensor.fmax, Tensor.fmin, Tensor.clamp, Tensor.clampSelect,
+    Tensor.clampBelowSelect, Tensor.clampAboveSelect, Tensor.clampDerivative,
+    Tensor.clampBelowDerivative, Tensor.clampAboveDerivative, Tensor.clampLowerDerivative,
+    Tensor.clampUpperDerivative, Tensor.select, Tensor.nanToNum
 
-end TorchLean.Coverage.Pointwise
+end TorchLean

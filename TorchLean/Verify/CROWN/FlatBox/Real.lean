@@ -19,9 +19,7 @@ the affine image of every point its input and bias boxes contain. `rowEncloses_o
 reads a transfer on vector boxes on flat boxes: when the transfer contains `F` of every vector its
 input box contains, its flat box encloses `F` of every coordinate the input box encloses
 (`Directed.RowEncloses`). `Context.sigmoid_monotone_real` gives the monotonicity the minmax transfer
-of the sigmoid needs, and `CROWN.tanh_monotone` gives it for `tanh`. `contains_getScalarBox_iff`:
-viewing a flat box at a checked dimension (`FlatBox.getScalarBox`) and casting a point along the
-same equality keep containment.
+of the sigmoid needs, and `CROWN.tanh_monotone` gives it for `tanh`.
 -/
 
 @[expose] public section
@@ -35,8 +33,7 @@ open Tensor
 /--
 Soundness of `IBP.linear` over `ℝ`.
 
-If `x ∈ xB` and `b ∈ bB`, then `W*x + b` lies in the interval box computed by
-`IBP.linear W xB bB`.
+If `x ∈ xB` and `b ∈ bB`, then `W*x + b` lies in the interval box computed by `IBP.linear W xB bB`.
 -/
 theorem IBP.linear_sound_real {m n : Nat}
   (W : Tensor ℝ [m, n])
@@ -45,20 +42,20 @@ theorem IBP.linear_sound_real {m n : Nat}
   (x : Tensor ℝ [n]) (b : Tensor ℝ [m])
   (hx : Box.Contains (α:=ℝ) xB x) (hb : Box.Contains (α:=ℝ) bB b) :
   Box.Contains (α:=ℝ) (IBP.linear (α:=ℝ) W xB bB)
-    (Linear.forward (α:=ℝ) { weights := W, bias := b } x) := by
+    (Linear.forward (α:=ℝ) { weight := W, bias := b } x) := by
   classical
   intro i
   change
     getScalar (IBP.linear (α := ℝ) W xB bB).lo i ≤
-        getScalar (Linear.forward (α := ℝ) { weights := W, bias := b } x) i ∧
-      getScalar (Linear.forward (α := ℝ) { weights := W, bias := b } x) i ≤
+        getScalar (Linear.forward (α := ℝ) { weight := W, bias := b } x) i ∧
+      getScalar (Linear.forward (α := ℝ) { weight := W, bias := b } x) i ≤
         getScalar (IBP.linear (α := ℝ) W xB bB).hi i
-  simp only [IBP.linear, getScalar_dim, Linear.forward]
+  simp only [IBP.linear, getScalar_stackLeading, Linear.forward]
   rw [show
-    getScalar (Tensor.contract W x _ _ [m] .matVec + b) i =
-      getScalar (Tensor.contract W x _ _ [m] .matVec) i + getScalar b i by
+    getScalar (Tensor.contract W x _ _ [m] .matvec + b) i =
+      getScalar (Tensor.contract W x _ _ [m] .matvec) i + getScalar b i by
         simp [getScalar_eq_apply, add_def]]
-  rw [Tensor.getScalar_contract_matVec_eq_sum]
+  rw [Tensor.getScalar_contract_matvec_eq_sum]
   simp only [BoundOps.addDown, BoundOps.addUp, BoundOps.mulDown, BoundOps.mulUp]
   let lower : Fin n → ℝ := fun j =>
     min (get2 W i j * getScalar xB.lo j) (get2 W i j * getScalar xB.hi j)
@@ -84,12 +81,12 @@ theorem IBP.linear_sound_real {m n : Nat}
   have hLower :
       (List.finRange n).foldl (fun acc j => acc + lower j) 0 ≤
         ∑ j : Fin n, middle j := by
-    rw [List.finRange_foldl_add_eq_add_sum, zero_add]
+    rw [TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add]
     exact Finset.sum_le_sum fun j _ => (termBounds j).1
   have hUpper :
       (∑ j : Fin n, middle j) ≤
         (List.finRange n).foldl (fun acc j => acc + upper j) 0 := by
-    rw [List.finRange_foldl_add_eq_add_sum, zero_add]
+    rw [TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add]
     exact Finset.sum_le_sum fun j _ => (termBounds j).2
   have hbI := hb i
   change getScalar bB.lo i ≤ getScalar b i ∧
@@ -119,10 +116,10 @@ theorem Context.sigmoid_monotone_real : Monotone (Context.sigmoid (α := ℝ)) :
 box of `T` encloses `F` of every coordinate `B` encloses. -/
 theorem CROWN.Graph.rowEncloses_of_contains_map {F : ℝ → ℝ} {B : FlatBox ℝ} {n : Nat} {g : Nat → ℝ}
     {T : Box ℝ (.dim B.dim .scalar)}
-    (hT : ∀ x : Tensor ℝ [B.dim], Box.Contains (ofFlatBox (α := ℝ) B) x →
+    (hT : ∀ x : Tensor ℝ [B.dim], Box.Contains B.box x →
       Box.Contains T (Tensor.map F x))
     (h : Directed.RowEncloses B n g) :
-    Directed.RowEncloses (toFlatBox (α := ℝ) B.dim T) n fun i => F (g i) := by
+    Directed.RowEncloses ⟨B.dim, T⟩ n fun i => F (g i) := by
   obtain ⟨d, lo, hi⟩ := B
   obtain rfl : d = n := h.1
   have hc : ∀ i : Fin d, getScalar lo i ≤ getScalar (Tensor.ofFn fun i : Fin d => g i) i ∧
@@ -134,19 +131,8 @@ theorem CROWN.Graph.rowEncloses_of_contains_map {F : ℝ → ℝ} {B : FlatBox �
         getScalar (Tensor.map F (Tensor.ofFn fun i : Fin d => g i)) i ≤ getScalar T.hi i :=
     hT (Tensor.ofFn fun i : Fin d => g i) hc
   refine ⟨rfl, fun i => ?_⟩
-  simpa only [toFlatBox, Tensor.getAtOrZero_eq_getScalar, getScalar_map, Tensor.getScalar_ofFn,
+  simpa only [Tensor.getAtOrZero_eq_getScalar, getScalar_map, Tensor.getScalar_ofFn,
     LawfulBoundOps.toReal, instLawfulBoundOpsReal, id_eq] using hx i
-
-/-! ### Viewing a flat box at a checked dimension -/
-
-/-- Viewing a flat box at a checked dimension and casting a point along the same equality does not
-change containment. -/
-theorem CROWN.Graph.contains_getScalarBox_iff {B : FlatBox ℝ} {m : Nat} (h : B.dim = m)
-    {x : Tensor ℝ [B.dim]} :
-    Box.Contains (α := ℝ) (B.getScalarBox h) (castDimScalar (α := ℝ) h x) ↔
-      Box.Contains (α := ℝ) (ofFlatBox (α := ℝ) B) x := by
-  subst h
-  exact Iff.rfl
 
 end
 

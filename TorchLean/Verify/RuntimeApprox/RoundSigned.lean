@@ -16,11 +16,11 @@ public import FloatLib.Floats.Formats.Posit.Algebraic.Root.Proof
 # Rounding of `roundSigned`
 
 Let `c` compare a real number `y` with rationals, `c q = cmp y q` for every rational `q`. In
-every format, `Elementary.roundSigned fmt c` is comparison rounding of `|y|` with the sign bit
-set when `y < 0` (`roundSigned_eq_round`). In an IEEE format, below the overflow threshold `Θ` in
-magnitude it is finite with the value `roundAt fmt y` (`roundSigned_eq_roundAt`), and at or above
-`Θ` in magnitude it is the infinity of the sign of `y` (`once_above`). Both hold for every IEEE
-format and every comparator of a real.
+every format, `ConfiguredBinary.Elementary.roundSigned fmt c` is comparison rounding of `|y|` with
+the sign bit set when `y < 0` (`roundSigned_eq_round`). In an IEEE format, below the overflow
+threshold `Θ` in magnitude it is finite with the value `roundAt fmt y` (`roundSigned_eq_roundAt`),
+and at or above `Θ` in magnitude it is the infinity of the sign of `y`
+(`roundSigned_eq_nativeOverflow`). Both hold for every IEEE format and every comparator of a real.
 
 At finite inputs `once c` is `roundSigned` of `c` at the decoded inputs (`once_eq`), which are the
 real values of the inputs (`rats_cast`). At a finite positive value FloatLib's `rSqrt` is
@@ -40,7 +40,7 @@ namespace TorchLean
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 open FloatLib.Floats.Formats.BinaryInterchange.Model
 
-namespace Elementary
+namespace ConfiguredBinary.Elementary
 
 variable {fmt : FloatFormat}
 
@@ -85,7 +85,7 @@ theorem roundSigned_eq_roundAt (hfmt : fmt.isIEEE = true) {c : ℚ → Ordering}
 
 /-- In an IEEE format and at or above the overflow threshold in magnitude, the signed rounding of
 a comparator of `y` is the infinity of the sign of `y`. -/
-theorem once_above (hfmt : fmt.isIEEE = true) {c : ℚ → Ordering} {y : ℝ}
+theorem roundSigned_eq_nativeOverflow (hfmt : fmt.isIEEE = true) {c : ℚ → Ordering} {y : ℝ}
     (hc : ∀ q : ℚ, c q = cmp y q)
     (hy : (Transcendentals.Certified.overflowThreshold fmt : ℝ) ≤ |y|) :
     roundSigned fmt c = nativeOverflow fmt (decide (y < 0)) := by
@@ -106,8 +106,8 @@ theorem rats_cast {n : ℕ} {x : Fin n → Model fmt} (hx : ∀ i, isFinite (x i
   rw [rats, hq, Option.getD_some, hr]
 
 /-- At finite inputs, `once c` is `roundSigned` of the comparator at the decoded inputs. -/
-theorem once_eq {n : ℕ} (c : (Fin n → ℚ) → ℚ → Ordering) {x : Fin n → Model fmt}
-    (hx : ∀ i, isFinite (x i) = true) : once c fmt x = roundSigned fmt (c (rats x)) :=
+theorem roundOnce_eq {n : ℕ} (c : (Fin n → ℚ) → ℚ → Ordering) {x : Fin n → Model fmt}
+    (hx : ∀ i, isFinite (x i) = true) : roundOnce c fmt x = roundSigned fmt (c (rats x)) :=
   ite_eq_left hx
 
 /-- At a finite positive value, `rsqrt` is the signed rounding through the comparator of
@@ -201,6 +201,6 @@ theorem expRatioCompare_eq (α β γ δ r q : ℚ) :
       cmp (((α : ℝ) * Real.exp r + β) / ((γ : ℝ) * Real.exp r + δ)) q :=
   ratioCompare_eq (FloatLib.Numerics.ElementaryComparison.prepareExp_eq_real r 16) α β γ δ q
 
-end Elementary
+end ConfiguredBinary.Elementary
 
 end TorchLean

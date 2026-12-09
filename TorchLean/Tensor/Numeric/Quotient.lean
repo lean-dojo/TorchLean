@@ -21,12 +21,12 @@ is the value of its word. The words of `Float` and `Float32` are their native bi
 configured FloatLib format are its complete encodings. Lean's model of a native float keeps no NaN
 payload, so a native NaN word need not be the word of its value.
 
-`HostFloat α` reads the words of `Float` and `Float32` as FloatLib models in binary64 and binary32
-and adds C's `round`, `floor` and `ceil`, so one definition of each host operation serves both
-types. The word operations `Word.ofNatBits`, `Word.succ` and `Word.pred` and the sign operations
-`HostFloat.signBit` and `HostFloat.copysign` are class fields that default to their `BitVec` and
-FloatLib definitions. The `Float` and `Float32` instances compute them with native integer
-operations and prove them equal to the defaults.
+`HostFloat α` interprets the bit representations of `Float` and `Float32` as FloatLib models of
+binary64 and binary32 values and adds C's `round`, `floor` and `ceil`, so one definition of each
+host operation serves both types. The word operations `Word.ofNatBits`, `Word.succ` and `Word.pred`
+and the sign operations `HostFloat.signBit` and `HostFloat.copysign` are class fields that default
+to their `BitVec` and FloatLib definitions. The `Float` and `Float32` instances compute them with
+native integer operations and prove them equal to the defaults.
 
 A quotient rule such as `seed / (2 * root)` first runs in floating point through checked operations,
 which record range loss until the complete quotient has been evaluated. If a flag is raised, the
@@ -36,17 +36,23 @@ expressions, so its product and quotient rules are written once. Replay cannot r
 lost before the quotient's inputs were formed.
 
 `Float` and `Float32` take their `NatCast` from this module and their `RatCast` from
-`QuotientArithmetic.round`.
+`HostFloat.ofRat`.
 
 ## Main definitions
 
 - `Word` is the interchange word of a binary scalar type.
 - `HostFloat` is a host binary type with its interchange format and C's rounding functions.
-- `Coefficients α n` holds coefficients in `n` commuting square-zero variables.
-- `QuotientArithmetic` is the checked arithmetic of one complete quotient, with byte flags for
+- `Coefficients α n` holds coefficients in `n` commuting square-zero variables;
+  `CoefficientTree.mulDivTop k` is the mixed derivative of `a b / c` along `k` directions from
+  them.
+- `QuotientArithmetic` is the checked arithmetic of one complete quotient, with flags for
   range loss and the coefficient conversions of its cold path. It has instances for `Float`,
   `Float32` and the configured IEEE formats (`QuotientArithmetic.configured`).
-- `QuotientArithmetic.round` rounds a rational once to a host format, when `NatCast`, `Neg` and
+- `Exact` is an exact value as a coefficient tree with `Rat` leaves, in which a computation that
+  lost range is evaluated again (`QuotientArithmetic.recover`).
+- `QuotientArithmetic.rational` evaluates a rational expression in checked arithmetic
+  (`Flagged`) and, where a step loses range, rounds its exact value (`Exact`) once.
+- `HostFloat.ofRat` rounds a rational once to a host format, when `NatCast`, `Neg` and
   `Div` are the format's IEEE 754 conversion, negation and division.
 
 ## Main statements
@@ -253,30 +259,30 @@ inductive Coefficients (α : Type) : Nat → Type where
 
 /-- Coefficient trees with `Rat` leaves by default, as exact replay uses them. Enclosure replay
 chooses another leaf carrier. -/
-abbrev QuotientCoefficients (n : Nat) (α : Type := Rat) := Coefficients α n
+abbrev CoefficientTree (n : Nat) (α : Type := Rat) := Coefficients α n
 
-namespace QuotientCoefficients
+namespace CoefficientTree
 
 /-- Constant coefficient, obtained by setting all square-zero variables to zero. -/
-def primal {α : Type} : {n : Nat} → QuotientCoefficients n α → α
+def primal {α : Type} : {n : Nat} → CoefficientTree n α → α
   | _, .scalar x => x
   | _, .dual x _ => primal x
 
 /-- Add corresponding coefficients using the chosen leaf arithmetic. -/
-def add {α : Type} [Add α] : {n : Nat} → QuotientCoefficients n α →
-    QuotientCoefficients n α → QuotientCoefficients n α
+def add {α : Type} [Add α] : {n : Nat} → CoefficientTree n α →
+    CoefficientTree n α → CoefficientTree n α
   | _, .scalar x, .scalar y => .scalar (x + y)
   | _, .dual x dx, .dual y dy => .dual (add x y) (add dx dy)
 
 /-- Subtract corresponding coefficients using the chosen leaf arithmetic. -/
-def sub {α : Type} [Sub α] : {n : Nat} → QuotientCoefficients n α →
-    QuotientCoefficients n α → QuotientCoefficients n α
+def sub {α : Type} [Sub α] : {n : Nat} → CoefficientTree n α →
+    CoefficientTree n α → CoefficientTree n α
   | _, .scalar x, .scalar y => .scalar (x - y)
   | _, .dual x dx, .dual y dy => .dual (sub x y) (sub dx dy)
 
 /-- Multiply coefficient trees using the product rule at each square-zero extension. -/
-def mul {α : Type} [Add α] [Mul α] : {n : Nat} → QuotientCoefficients n α →
-    QuotientCoefficients n α → QuotientCoefficients n α
+def mul {α : Type} [Add α] [Mul α] : {n : Nat} → CoefficientTree n α →
+    CoefficientTree n α → CoefficientTree n α
   | _, .scalar x, .scalar y => .scalar (x * y)
   | _, .dual x dx, .dual y dy => .dual (mul x y) (add (mul dx y) (mul x dy))
 
@@ -284,7 +290,7 @@ def mul {α : Type} [Add α] [Mul α] : {n : Nat} → QuotientCoefficients n α 
 first, and partial enclosure arithmetic propagates a failed or zero-crossing divisor at each leaf.
 -/
 def div {α : Type} [Add α] [Sub α] [Mul α] [Div α] : {n : Nat} →
-    QuotientCoefficients n α → QuotientCoefficients n α → QuotientCoefficients n α
+    CoefficientTree n α → CoefficientTree n α → CoefficientTree n α
   | _, .scalar x, .scalar y => .scalar (x / y)
   | _, .dual x dx, .dual y dy =>
       let q := div x y
@@ -292,32 +298,38 @@ def div {α : Type} [Add α] [Sub α] [Mul α] [Div α] : {n : Nat} →
 
 /-- Change the leaf representation without changing the differentiation directions. -/
 def map {α β : Type} (f : α → β) : {n : Nat} →
-    QuotientCoefficients n α → QuotientCoefficients n β
+    CoefficientTree n α → CoefficientTree n β
   | _, .scalar x => .scalar (f x)
   | _, .dual x dx => .dual (map f x) (map f dx)
 
 /-- Convert every coefficient, propagating a failed conversion. -/
 def mapM {α β : Type} {m : Type → Type} [Monad m] (f : α → m β) : {n : Nat} →
-    QuotientCoefficients n α → m (QuotientCoefficients n β)
+    CoefficientTree n α → m (CoefficientTree n β)
   | _, .scalar x => return .scalar (← f x)
   | _, .dual x dx => return .dual (← mapM f x) (← mapM f dx)
 
 /-- A constant has zero coefficients in every differentiation direction. -/
-def ofScalar {α : Type} [Zero α] : (n : Nat) → α → QuotientCoefficients n α
+def ofScalar {α : Type} [Zero α] : (n : Nat) → α → CoefficientTree n α
   | 0, x => .scalar x
   | n + 1, x => .dual (ofScalar n x) (ofScalar n 0)
 
 /-- Lift a scalar exponential through the coefficient product rule, with derivative
 `exp x * dx`. -/
 def exp {α : Type} [Add α] [Mul α] (evaluate : α → α) : {n : Nat} →
-    QuotientCoefficients n α → QuotientCoefficients n α
+    CoefficientTree n α → CoefficientTree n α
   | _, .scalar x => .scalar (evaluate x)
   | _, .dual x dx =>
       let value := exp evaluate x
       .dual value (mul value dx)
 
+/-- The least depth `k` at which the tree is nonzero once every variable after the `k`-th is set
+to zero, or `none` for the zero tree. -/
+def nonzeroDepth? {α : Type} [Zero α] [BEq α] : {n : Nat} → CoefficientTree n α → Option Nat
+  | _, .scalar x => if x == 0 then none else some 0
+  | n + 1, .dual x dx => (nonzeroDepth? x).or ((nonzeroDepth? dx).map fun _ => n + 1)
+
 /-- The primal coefficient of a sum. -/
-theorem primal_add {α : Type} [Add α] {n : Nat} (left right : QuotientCoefficients n α) :
+theorem primal_add {α : Type} [Add α] {n : Nat} (left right : CoefficientTree n α) :
     primal (add left right) = primal left + primal right := by
   induction n with
   | zero => cases left; cases right; rfl
@@ -326,7 +338,7 @@ theorem primal_add {α : Type} [Add α] {n : Nat} (left right : QuotientCoeffici
         cases right with | dual right rightDirection => exact ih left right
 
 /-- The primal coefficient of a difference. -/
-theorem primal_sub {α : Type} [Sub α] {n : Nat} (left right : QuotientCoefficients n α) :
+theorem primal_sub {α : Type} [Sub α] {n : Nat} (left right : CoefficientTree n α) :
     primal (sub left right) = primal left - primal right := by
   induction n with
   | zero => cases left; cases right; rfl
@@ -336,7 +348,7 @@ theorem primal_sub {α : Type} [Sub α] {n : Nat} (left right : QuotientCoeffici
 
 /-- The primal coefficient of a product. -/
 theorem primal_mul {α : Type} [Add α] [Mul α] {n : Nat}
-    (left right : QuotientCoefficients n α) :
+    (left right : CoefficientTree n α) :
     primal (mul left right) = primal left * primal right := by
   induction n with
   | zero => cases left; cases right; rfl
@@ -346,7 +358,7 @@ theorem primal_mul {α : Type} [Add α] [Mul α] {n : Nat}
 
 /-- The primal coefficient of a quotient. -/
 theorem primal_div {α : Type} [Add α] [Sub α] [Mul α] [Div α] {n : Nat}
-    (left right : QuotientCoefficients n α) :
+    (left right : CoefficientTree n α) :
     primal (div left right) = primal left / primal right := by
   induction n with
   | zero => cases left; cases right; rfl
@@ -356,24 +368,74 @@ theorem primal_div {α : Type} [Add α] [Sub α] [Mul α] [Div α] {n : Nat}
 
 /-- Mapping the leaf values commutes with taking the primal coefficient. -/
 theorem primal_map {α β : Type} (function : α → β) {n : Nat}
-    (coefficients : QuotientCoefficients n α) :
+    (coefficients : CoefficientTree n α) :
     primal (map function coefficients) = function (primal coefficients) := by
   induction n with
   | zero => cases coefficients; rfl
   | succ n ih =>
       cases coefficients with | dual coefficients direction => exact ih coefficients
 
-end QuotientCoefficients
+/-- The tree in `n` variables whose coefficient at the monomial of the variables of the set bits of
+`j` is `f j`, bit `i` for variable `i + 1`: the last variable is the high bit. -/
+def ofFn {α : Type} : (n : Nat) → (Fin (2 ^ n) → α) → CoefficientTree n α
+  | 0, f => .scalar (f 0)
+  | n + 1, f =>
+      .dual (ofFn n fun j => f ⟨j, by have := j.isLt; rw [Nat.pow_succ]; omega⟩)
+        (ofFn n fun j => f ⟨2 ^ n + j, by have := j.isLt; rw [Nat.pow_succ]; omega⟩)
+
+/-- The coefficient of the product of all the variables. -/
+def top {α : Type} : {n : Nat} → CoefficientTree n α → α
+  | _, .scalar x => x
+  | _, .dual _ dx => top dx
+
+/-- The coefficient of the product of all `k` variables in `a b / c`, where entry `3 j + v` of `x`
+is the coefficient at monomial `j` (`ofFn`) of `a`, `b` and `c` for `v = 0, 1, 2`: the mixed
+derivative of `a b / c` along `k` directions. At `k = 0` the inputs are `a, b, c` and the value
+is `a b / c`; the inputs at `k + 1` are those at `k` followed by their tangents along the new
+direction, so `x` at `k = 1` is `a, b, c, da, db, dc`. -/
+def mulDivTop {β : Type} [Add β] [Sub β] [Mul β] [Div β] (k : Nat) (x : Fin (3 * 2 ^ k) → β) :
+    β :=
+  let tree (v : Nat) (hv : v < 3) : CoefficientTree k β :=
+    ofFn k fun j => x ⟨3 * j + v, by have := j.isLt; omega⟩
+  top (div (mul (tree 0 (by decide)) (tree 1 (by decide))) (tree 2 (by decide)))
+
+end CoefficientTree
+
+/-- An exact value as a coefficient tree with `Rat` leaves. `defined` is `false` once a divisor's
+primal is zero, and `tree` is then not the value. -/
+structure Exact (n : Nat) where
+  /-- The tree. -/
+  tree : CoefficientTree n
+  /-- Whether every divisor has a nonzero primal. -/
+  defined : Bool
+
+instance {n : Nat} : Add (Exact n) :=
+  ⟨fun x y => ⟨CoefficientTree.add x.tree y.tree, x.defined && y.defined⟩⟩
+
+instance {n : Nat} : Sub (Exact n) :=
+  ⟨fun x y => ⟨CoefficientTree.sub x.tree y.tree, x.defined && y.defined⟩⟩
+
+instance {n : Nat} : Mul (Exact n) :=
+  ⟨fun x y => ⟨CoefficientTree.mul x.tree y.tree, x.defined && y.defined⟩⟩
+
+instance {n : Nat} : Div (Exact n) :=
+  ⟨fun x y => ⟨CoefficientTree.div x.tree y.tree, x.defined && y.defined && y.tree.primal != 0⟩⟩
+
+/-- The rational constant `q`, with zero coefficients in every differentiation direction. -/
+def Exact.ofRat {n : Nat} (q : Rat) : Exact n := ⟨CoefficientTree.ofScalar n q, true⟩
 
 /--
 Checked arithmetic for one complete quotient, together with conversion to and from finite
 coefficient trees.
 
-Each operation returns its value and a byte of flags that records a nonfinite or subnormal
-result, including a nonzero product or quotient rounded to zero. Zero means no range loss, and
-recursive carriers combine flags with bitwise OR. `divChecked` turns the flags into one Boolean
-at the end, so internal nodes never convert. Unsupported carriers use the ordinary operations and
-supply no conversion.
+Each operation returns its value and range flags, a natural number read as bits, that record a
+nonfinite or subnormal result, including a nonzero product or quotient rounded to zero. Zero means
+no range loss. The flags of a carrier of depth `d` use bits `0` to `d`: scalar carriers set bit
+`0`, and `Dual α` keeps the flags of its primal arithmetic at `α` and sets bit `d`, its own depth,
+where the arithmetic of its tangent loses range. Unsupported carriers use the ordinary operations
+and supply no conversion. A computation that repairs its value other than through `recover` passes
+`merge` the conditions that triggered the repair as flags of the same kind, with bit `k` set where
+the computation at depth `k` meets the condition.
 -/
 class QuotientArithmetic (α : Type) where
   /-- Whether the carrier supplies checked operations and a conversion. -/
@@ -381,19 +443,51 @@ class QuotientArithmetic (α : Type) where
   /-- The depth of the coefficient trees that `encode` and `decode` convert. -/
   depth : Nat := 0
   /-- Addition with its range flags. -/
-  addWithFlags : α → α → α × UInt8
+  addWithFlags : α → α → α × Nat
   /-- Subtraction with its range flags. -/
-  subWithFlags : α → α → α × UInt8
+  subWithFlags : α → α → α × Nat
   /-- Multiplication with its range flags. -/
-  mulWithFlags : α → α → α × UInt8
+  mulWithFlags : α → α → α × Nat
   /-- Division with its range flags. -/
-  divWithFlags : α → α → α × UInt8
+  divWithFlags : α → α → α × Nat
   /-- The finite coefficient tree of a value, if it has one. -/
-  encode : α → Option (QuotientCoefficients depth) := fun _ => none
+  encode : α → Option (CoefficientTree depth) := fun _ => none
   /-- The value of a finite coefficient tree, if it has one. -/
-  decode : QuotientCoefficients depth → Option α := fun _ => none
+  decode : CoefficientTree depth → Option α := fun _ => none
   /-- Copy the scalar primal's native sign of zero after replaying derivative coefficients. -/
   copyPrimal : α → α → α := fun _ y => y
+  /-- `merge flags ordinary repaired` is the value of a computation whose ordinary value `ordinary`
+  met the conditions `flags` and was repaired to `repaired`: `repaired` at scalar carriers, and at
+  `Dual α` the tangent of `repaired` with the primal of `ordinary` where the flags at the depths of
+  `α` (bits `0` to its depth) are zero, and their `merge` at `α` otherwise. A condition that only
+  the tangent arithmetic meets leaves the primal of `ordinary`. -/
+  merge : Nat → α → α → α := fun _ _ repaired => repaired
+  /-- `recover flags inputs exact ordinary` is the value of a computation of `exact` at `inputs`
+  whose ordinary value `ordinary` raised the range flags `flags`: `ordinary` where `flags` is zero,
+  and otherwise the value of `exact` over the coefficient trees of the inputs (`Exact`) rounded
+  once. It is `ordinary` where an input has no finite tree, a divisor is exactly zero or the value
+  does not decode, and where the exact value and `ordinary` are zero `copyPrimal` gives it the sign
+  of `ordinary`. `Dual α` recovers its primal at `α`, from the primals and the flags of its primal
+  arithmetic, so its primal is the same computation's at `α` and a flag that only the tangent
+  arithmetic raises leaves it unchanged. -/
+  recover : {n : Nat} → Nat → (Fin n → α) → ({d : Nat} → (Fin n → Exact d) → Exact d) → α →
+      α :=
+    fun flags inputs exact ordinary =>
+      if flags == 0 then ordinary
+      -- Encoding every input first leaves `exact` plain tree arithmetic, which the roundoff
+      -- analysis reads.
+      else if h : ∀ i, (encode (inputs i)).isSome then
+        let value := exact fun i => (⟨(encode (inputs i)).get (h i), true⟩ : Exact depth)
+        if !value.defined then ordinary
+        else
+          match decode value.tree with
+          | none => ordinary
+          | some recovered =>
+              -- Rational zero has no sign, so a zero ordinary value supplies it.
+              if value.tree.primal == 0 && (encode ordinary).any (·.primal == 0) then
+                copyPrimal ordinary recovered
+              else recovered
+      else ordinary
 
 /-- The ordinary operations with no flags and no conversion, for unsupported carriers. -/
 instance (priority := low) QuotientArithmetic.unsupported {α : Type} [Add α] [Sub α] [Mul α]
@@ -403,25 +497,42 @@ instance (priority := low) QuotientArithmetic.unsupported {α : Type} [Add α] [
   mulWithFlags x y := (x * y, 0)
   divWithFlags x y := (x / y, 0)
 
-/-- `x / y` with one flag, set when the division raised a range flag. -/
-@[inline] def QuotientArithmetic.divChecked {α : Type} [ops : QuotientArithmetic α]
-    (x y : α) : α × Bool :=
-  let (value, flags) := ops.divWithFlags x y
-  (value, 0 < flags)
+/-- A value with the range flags of the checked operations that formed it, combined by bitwise
+OR. Its arithmetic is `QuotientArithmetic`'s checked arithmetic. -/
+structure Flagged (α : Type) where
+  /-- The value. -/
+  value : α
+  /-- The flags of every operation that formed it. -/
+  flags : Nat := 0
 
-/--
-Exact replay of `x / y` over finite coefficient trees, or `none` when an input has no finite
-encoding, the primal denominator is zero or decoding fails.
+instance {α : Type} [ops : QuotientArithmetic α] : Add (Flagged α) where
+  add x y := let (v, f) := ops.addWithFlags x.value y.value; ⟨v, x.flags ||| y.flags ||| f⟩
 
-Only coefficient conversion crosses this cold boundary, which leaves the checked arithmetic
-operations available for specialization in the caller.
--/
-@[noinline] def QuotientArithmetic.replay? {α : Type} {depth : Nat}
-    (encode : α → Option (QuotientCoefficients depth))
-    (decode : QuotientCoefficients depth → Option α) (x y : α) : Option α := do
-  let a ← encode x
-  let b ← encode y
-  if b.primal == 0 then none else decode (QuotientCoefficients.div a b)
+instance {α : Type} [ops : QuotientArithmetic α] : Sub (Flagged α) where
+  sub x y := let (v, f) := ops.subWithFlags x.value y.value; ⟨v, x.flags ||| y.flags ||| f⟩
+
+instance {α : Type} [ops : QuotientArithmetic α] : Mul (Flagged α) where
+  mul x y := let (v, f) := ops.mulWithFlags x.value y.value; ⟨v, x.flags ||| y.flags ||| f⟩
+
+instance {α : Type} [ops : QuotientArithmetic α] : Div (Flagged α) where
+  div x y := let (v, f) := ops.divWithFlags x.value y.value; ⟨v, x.flags ||| y.flags ||| f⟩
+
+/-- The rational expression `f` at the inputs `x`, in checked arithmetic (`Flagged`). Where a step
+raises a range flag, `f` is evaluated exactly over the finite coefficient trees of the inputs
+(`Exact`) and its value is rounded once; where an input has no finite tree, a divisor is exactly
+zero or the exact value does not decode, the checked value is kept. The recovery is
+`QuotientArithmetic.recover`, so at `Dual α` the primal is `rational f` at the primals and only the
+tangent comes from the exact value: a flag that only the tangent arithmetic raises, as the square
+of a divisor that overflows, leaves the primal of the ordinary computation. A carrier without
+checked arithmetic returns `ordinary ()`, which the caller defines as `f` in some other form. -/
+def QuotientArithmetic.rational {α : Type} [ops : QuotientArithmetic α] {n : Nat}
+    (f : {β : Type} → [Add β] → [Sub β] → [Mul β] → [Div β] → (Fin n → β) → β)
+    (x : Fin n → α) (ordinary : Unit → α) : α :=
+  if !ops.supported then ordinary ()
+  else
+    let checked := f fun i => (⟨x i, 0⟩ : Flagged α)
+    if checked.flags == 0 then checked.value
+    else ops.recover checked.flags x (fun inputs => f inputs) checked.value
 
 /-- Native constants, selected by the scalar type. -/
 class NativeFormat (α : Type) where
@@ -447,7 +558,7 @@ class NativeFormat (α : Type) where
 
 /-- The rational `value` rounded once to the host format, to nearest with ties to even, when
 `NatCast`, `Neg` and `Div` are the format's IEEE 754 conversion, negation and division. -/
-def QuotientArithmetic.round {α : Type} [HostFloat α] [NatCast α] [Neg α] [Div α]
+def HostFloat.ofRat {α : Type} [HostFloat α] [NatCast α] [Neg α] [Div α]
     (value : Rat) : α :=
   -- A numerator and denominator of magnitude at most `2^p`, for the precision `p`, are exact, so
   -- their native quotient rounds the value once. Larger ones could round twice or overflow to
@@ -465,14 +576,14 @@ namespace NativeFormat
 variable {α : Type} [NativeFormat α] [BEq α] [LT α] [DecidableLT α] [Sub α]
 
 /-- One when `x == NativeFormat.zero`, and zero otherwise. -/
-@[inline] def zeroFlag (x : α) : UInt8 := (x == NativeFormat.zero).toUInt8
+@[inline] def zeroFlag (x : α) : Nat := (x == NativeFormat.zero).toNat
 
 -- `x - x` is zero for finite `x` and NaN otherwise, and comparing that difference with itself
 -- detects NaN without a floating zero constant.
 /-- One when `x` is not finite, and zero otherwise. -/
-@[inline] def nonfiniteFlag (x : α) : UInt8 :=
+@[inline] def nonfiniteFlag (x : α) : Nat :=
   let difference := x - x
-  (difference == difference).toUInt8 ^^^ 1
+  (difference == difference).toNat ^^^ 1
 
 -- Only predicates cross this boundary, and value-producing arithmetic stays inline.
 -- The open interval (-minNormal, minNormal) holds only finite values, and excluding zero from it
@@ -480,47 +591,47 @@ variable {α : Type} [NativeFormat α] [BEq α] [LT α] [DecidableLT α] [Sub α
 -- raise a flag.
 /-- The range flags of a native sum or difference `z`: one when `z` is subnormal (nonzero by
 `zero` and strictly between `negMinNormal` and `minNormal`) or not finite, and zero otherwise. -/
-@[noinline, specialize] def addSubFlags (zero : α → UInt8) (z : α) : UInt8 :=
-  if ((decide (NativeFormat.negMinNormal < z)).toUInt8 &&&
-      (decide (z < NativeFormat.minNormal)).toUInt8) == 1 then
+@[noinline, specialize] def addSubFlags (zero : α → Nat) (z : α) : Nat :=
+  if ((decide (NativeFormat.negMinNormal < z)).toNat &&&
+      (decide (z < NativeFormat.minNormal)).toNat) == 1 then
     zero z ^^^ 1
   else nonfiniteFlag z
 
 /-- Range flags for the native product `z = x * y`, with native zero equality. Inside the open
 subnormal interval, which includes zero, the flag is raised when both inputs are nonzero, so a
 product rounded to zero is caught. `z` must be the actual product of `x` and `y`. -/
-@[noinline, specialize] def productFlags (zero : α → UInt8) (x y z : α) : UInt8 :=
-  if ((decide (NativeFormat.negMinNormal < z)).toUInt8 &&&
-      (decide (z < NativeFormat.minNormal)).toUInt8) == 1 then
+@[noinline, specialize] def productFlags (zero : α → Nat) (x y z : α) : Nat :=
+  if ((decide (NativeFormat.negMinNormal < z)).toNat &&&
+      (decide (z < NativeFormat.minNormal)).toNat) == 1 then
     (zero x ^^^ 1) &&& (zero y ^^^ 1)
   else nonfiniteFlag z
 
 /-- Range flags for the actual native quotient `z = x / y`, using native zero equality.
 A zero denominator already makes the result nonfinite. A zero or subnormal result with a
 nonzero numerator requires replay. This formula assumes `z` is the actual division result. -/
-@[noinline, specialize] def quotientFlags (zero : α → UInt8) (x z : α) : UInt8 :=
-  if ((decide (NativeFormat.negMinNormal < z)).toUInt8 &&&
-      (decide (z < NativeFormat.minNormal)).toUInt8) == 1 then
+@[noinline, specialize] def quotientFlags (zero : α → Nat) (x z : α) : Nat :=
+  if ((decide (NativeFormat.negMinNormal < z)).toNat &&&
+      (decide (z < NativeFormat.minNormal)).toNat) == 1 then
     zero x ^^^ 1
   else nonfiniteFlag z
 
 /-- The native sum `x + y` with its range flags. -/
-@[inline] def addWithFlags [Add α] (x y : α) : α × UInt8 :=
+@[inline] def addWithFlags [Add α] (x y : α) : α × Nat :=
   let z := x + y
   (z, addSubFlags zeroFlag z)
 
 /-- The native difference `x - y` with its range flags. -/
-@[inline] def subWithFlags (x y : α) : α × UInt8 :=
+@[inline] def subWithFlags (x y : α) : α × Nat :=
   let z := x - y
   (z, addSubFlags zeroFlag z)
 
 /-- The native product `x * y` with its `productFlags`. -/
-@[inline] def mulWithFlags [Mul α] (x y : α) : α × UInt8 :=
+@[inline] def mulWithFlags [Mul α] (x y : α) : α × Nat :=
   let z := x * y
   (z, productFlags zeroFlag x y z)
 
 /-- The native quotient `x / y` with its `quotientFlags`. -/
-@[inline] def divWithFlags [Div α] (x y : α) : α × UInt8 :=
+@[inline] def divWithFlags [Div α] (x y : α) : α × Nat :=
   let z := x / y
   (z, quotientFlags zeroFlag x z)
 
@@ -537,7 +648,7 @@ end NativeFormat
   divWithFlags x y := NativeFormat.divWithFlags x y
   encode x := (FloatLib.Floats.Formats.BinaryInterchange.Model.toRat?
     (HostFloat.toModel x)).map Coefficients.scalar
-  decode | .scalar x => some (QuotientArithmetic.round x)
+  decode | .scalar x => some (HostFloat.ofRat x)
   copyPrimal x _ := x
 
 section Configured
@@ -551,25 +662,26 @@ variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : T
 local notation "Value" => ExecFloat (Configured.Family format code plan)
 
 /--
-FloatLib's IEEE exception status, joined with the stricter range test a nested quotient needs.
+The range flags of a configured result `value`: one when `value` is not finite or is subnormal,
+and zero otherwise. These are the conditions the native flags test, so a configured and a native
+computation in the same binary format raise flags at the same results.
 
-The IEEE underflow flag is raised only for an inexact tiny result, but an exact subnormal
-intermediate must also trigger replay, because later products and quotients can lose its
-coefficients. Ordinary inexact rounding alone does not trigger replay. In binary32,
-`2^-70 * 2^-70` is the exact subnormal `2^-140`: IEEE raises no flag there, and this byte is set.
+IEEE status is not read. An invalid operation, a division by zero and an overflow give a value that
+is not finite. An exact subnormal result raises no underflow but is flagged, because later products
+and quotients can lose its coefficients. A result rounded up to the least normal magnitude raises
+underflow but is normal, with an error of at most half a unit in its last place, and is not
+flagged. In binary32, `2^-70 * 2^-70` is the exact subnormal `2^-140`: IEEE raises no flag there,
+and this flag is set.
 -/
-def QuotientArithmetic.configuredFlags (outcome : ExecFloat.Binary.IEEEOutcome
-    (format := format) (plan := plan) (code := code)) : UInt8 :=
-  let value := outcome.value
-  let status := outcome.status
-  (status.invalid || status.divideByZero || status.overflow || status.underflow ||
-    !ExecFloat.Binary.isFinite value || ExecFloat.Binary.isSubnormal value).toUInt8
+def QuotientArithmetic.configuredFlags (value : Value) : Nat :=
+  (!ExecFloat.Binary.isFinite value || ExecFloat.Binary.isSubnormal value).toNat
 
 /--
 Configured values with IEEE exceptional encoding use FloatLib's nearest-even operations and
 exact finite decoder, including custom exponent biases.
-Status is computed on the descriptor model and repacked through the codec, independently of
-the selected arithmetic backend.
+Each operation rounds on the descriptor model and repacks the result through the codec,
+independently of the selected arithmetic backend. A product also flags a result that is zero while
+no factor is, and a quotient one that is zero while the dividend is not.
 
 The complete derivative tree is replayed by the recursive `Dual` instance. Every coefficient is
 rounded independently to the original descriptor and storage plan, including formats wider than
@@ -579,24 +691,24 @@ derivative contract. True coefficients outside the IEEE range may still round to
 instance QuotientArithmetic.configured : QuotientArithmetic Value where
   supported := format.encoding == .ieee
   addWithFlags x y :=
-    let outcome := ExecFloat.Binary.IEEEOutcome.ofModel <|
-      Model.add (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y) (status := true)
-    (outcome.value, configuredFlags outcome)
+    let z : Value := ExecFloat.Binary.ofModel <|
+      Model.add (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y)
+    (z, configuredFlags z)
   subWithFlags x y :=
-    let outcome := ExecFloat.Binary.IEEEOutcome.ofModel <|
-      Model.sub (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y) (status := true)
-    (outcome.value, configuredFlags outcome)
+    let z : Value := ExecFloat.Binary.ofModel <|
+      Model.sub (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y)
+    (z, configuredFlags z)
   mulWithFlags x y :=
-    let outcome := ExecFloat.Binary.IEEEOutcome.ofModel <|
-      Model.mul (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y) (status := true)
-    let lostZero := ExecFloat.Binary.isZero outcome.value &&
-      !ExecFloat.Binary.isZero x && !ExecFloat.Binary.isZero y
-    (outcome.value, configuredFlags outcome ||| lostZero.toUInt8)
+    let z : Value := ExecFloat.Binary.ofModel <|
+      Model.mul (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y)
+    let lostZero := ExecFloat.Binary.isZero z && !ExecFloat.Binary.isZero x &&
+      !ExecFloat.Binary.isZero y
+    (z, configuredFlags z ||| lostZero.toNat)
   divWithFlags x y :=
-    let outcome := ExecFloat.Binary.IEEEOutcome.ofModel <|
-      Model.div (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y) (status := true)
-    let lostZero := ExecFloat.Binary.isZero outcome.value && !ExecFloat.Binary.isZero x
-    (outcome.value, configuredFlags outcome ||| lostZero.toUInt8)
+    let z : Value := ExecFloat.Binary.ofModel <|
+      Model.div (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y)
+    let lostZero := ExecFloat.Binary.isZero z && !ExecFloat.Binary.isZero x
+    (z, configuredFlags z ||| lostZero.toNat)
   encode x := (ExecFloat.Binary.toRat? x).map Coefficients.scalar
   decode
     | .scalar x => some <| ExecFloat.Binary.ofModel <| Model.ofRat format x
@@ -618,12 +730,12 @@ instance instNatCastFloat32 : NatCast Float32 where
 
 /-- Round a rational once to binary64. -/
 instance instRatCastFloat : RatCast Float where
-  ratCast value := Numeric.QuotientArithmetic.round value
+  ratCast value := Numeric.HostFloat.ofRat value
 
 /-- Round a rational once to binary32, without an intermediate binary64 rounding. For
 `1 + 2^-24 + 2^-60` that gives `1 + 2^-23`, where a binary64 step would stop at the tie
 `1 + 2^-24`, which then rounds to even, `1`. -/
 instance instRatCastFloat32 : RatCast Float32 where
-  ratCast value := Numeric.QuotientArithmetic.round value
+  ratCast value := Numeric.HostFloat.ofRat value
 
 end TorchLean

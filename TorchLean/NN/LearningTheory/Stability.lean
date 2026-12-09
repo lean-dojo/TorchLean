@@ -7,20 +7,18 @@ Authors: TorchLean Team
 module
 
 public import Mathlib.MeasureTheory.Measure.FiniteMeasurePi
-public import TorchLean.Tensor.Datatype
+public import TorchLean.Tensor.OfFn
 
 /-!
 # Algorithmic stability (learning theory)
 
-The definitions here are a small, reusable vocabulary for algorithmic stability: datasets as
-tensors, replace-one and remove-one perturbations, empirical error, deterministic replace-one
-uniform stability (`UniformStableReplace`) and IID sampling of datasets. The stability definition
-follows the standard test-point-wise inequality from the literature, stated so that it connects
-easily to concrete algorithms and bounds.
+This module defines the basic objects of algorithmic stability: datasets as tensors, replace-one
+and remove-one perturbations, empirical error, deterministic replace-one uniform stability
+(`UniformStableReplace`) and IID sampling of datasets. The stability definition is the standard
+inequality of the literature, at each test point.
 
-The definitions commit to no particular hypothesis-class structure. Stability serves classical ERM
-analyses and modern training procedures alike, and the right ambient structure depends on the
-application.
+The definitions assume no structure on the hypothesis class, since the appropriate structure
+depends on the learning algorithm under study.
 
 ## Scope and design notes
 
@@ -29,14 +27,17 @@ application.
 A dataset of size `n` is a **length-`n` spec tensor** `Dataset n Z := TorchLean.Tensor Z [n]`.
 
 - The learning-theory layer thereby shares TorchLean’s core shape-indexed tensor datatype
-  (`TorchLean.Tensor.Datatype`), and the type enforces that a dataset has exactly `n`
-  elements.
-- The tensor keeps its entries in one row-major buffer, and `Dataset.toFn` and `Dataset.ofFn` give
-  its `Fin n → Z` view. Stability needs only two things from a dataset: (a) access to coordinate
-  `i : Fin n` and (b) the replace-one and remove-one perturbations.
-- The theorems here are simp lemmas about datasets and the measurability of `Dataset.ofFn`. The
-  example `TorchLeanExamples.DeepDives.Stability.RidgeRegression1D` proves a concrete bound with
-  these definitions.
+  (`TorchLean.Tensor.Datatype`), and the type enforces that a dataset has exactly `n` elements.
+- Stability needs only two things from a dataset: (a) access to coordinate `i : Fin n` and (b) the
+  replace-one and remove-one perturbations. Both use the tensor's own vector API: `S.getScalar i`
+  reads example `i` and `Tensor.ofFn f` builds a dataset from `f : Fin n → Z`. Simp rewrites
+  `Tensor.vectorEquiv n S i` to `S.getScalar i` (`Tensor.vectorEquiv_apply`), and `ofFn` inverts
+  it (`Tensor.getScalar_ofFn`, `Tensor.ofFn_getScalar`), so `getScalar` and `ofFn` are the normal
+  form of both directions of the vector equivalence.
+- The theorems here are the simp lemmas `getScalar_replaceAt` and `getScalar_removeAt` and the
+  measurability of `Tensor.ofFn`. The example
+  `TorchLeanExamples.DeepDives.Stability.RidgeRegression1D` proves a concrete bound with these
+  definitions.
 
 ### Measures and expectations
 
@@ -45,8 +46,7 @@ For sampling, we assume `[MeasurableSpace Z]` and use mathlib's `ProbabilityMeas
 
 ## References
 
-Algorithmic stability is a standard toolbox for generalization bounds. Classic and modern
-references include:
+Algorithmic stability is a standard method for proving generalization bounds. References:
 
 - Bousquet & Elisseeff (2002), “Stability and Generalization”.
 - Shalev-Shwartz et al. (2010), “Learnability, Stability and Uniform Convergence”.
@@ -80,69 +80,27 @@ namespace Dataset
 
 variable {n : Nat} {Z : Type}
 
-/--
-View a dataset tensor as a function `Fin n → Z`.
-
-`toFn` applies `TorchLean.Tensor.vectorEquiv`, and the function view is used to:
-
-- define replace/remove operations via `Function.update` and `Fin.removeNth`, and
-- transport the standard product measurable space / IID sampling measure to the tensor type.
-
-It is a definition, not an abbreviation, so that `simp` does not rewrite `toFn S i` to
-`getScalar S i` and the simp lemmas below about `toFn` apply.
--/
-def toFn (S : Dataset n Z) : Fin n → Z :=
-  Tensor.vectorEquiv (α := Z) n S
-
-/-- Build a dataset tensor from a function `Fin n → Z`. -/
-def ofFn (f : Fin n → Z) : Dataset n Z :=
-  (Tensor.vectorEquiv (α := Z) n).symm f
-
-/-- Reading back a dataset built from a function recovers the function. -/
-theorem toFn_ofFn (f : Fin n → Z) :
-    toFn (n := n) (Z := Z) (ofFn (n := n) (Z := Z) f) = f := by
-  simp [toFn, ofFn]
-
-/-- The other round trip. Together with `toFn_ofFn` this is what lets stability arguments move
-freely between the tensor representation of a sample and the function view the measure theory
-prefers. -/
-theorem ofFn_toFn (S : Dataset n Z) :
-    ofFn (n := n) (Z := Z) (toFn (n := n) (Z := Z) S) = S := by
-  simp [toFn, ofFn]
-
-/-- The function view of a dataset built from `f` agrees with `f` at every coordinate. -/
-@[simp] theorem toFn_ofFn_apply (f : Fin n → Z) (i : Fin n) :
-    toFn (n := n) (Z := Z) (ofFn (n := n) (Z := Z) f) i = f i :=
-  congrFun ((Tensor.vectorEquiv n).apply_symm_apply f) i
-
 section Measure
 
 variable [MeasurableSpace Z]
 
 /--
-The measurable space on dataset tensors is the one transported from the standard product
-measurable space on functions `Fin n → Z`.
+The measurable space on dataset tensors is the one transported along `Tensor.vectorEquiv` from the
+standard product measurable space on functions `Fin n → Z`.
 
 IID sampling (`iid` below) and the standard stability definitions therefore work with their
 measure-theoretic content unchanged, since the transport is only a representation choice.
 -/
 instance : MeasurableSpace (Dataset n Z) :=
-  (inferInstance : MeasurableSpace (Fin n → Z)).comap (toFn (n := n) (Z := Z))
+  (inferInstance : MeasurableSpace (Fin n → Z)).comap (Tensor.vectorEquiv n)
 
-/-- `ofFn` is measurable, so the representation choice is invisible to the measure theory. -/
-theorem measurable_ofFn : Measurable (ofFn (n := n) (Z := Z) : (Fin n → Z) → Dataset n Z) := by
+/-- `Tensor.ofFn` is measurable, so the representation choice is invisible to the measure theory. -/
+theorem measurable_ofFn : Measurable (Tensor.ofFn : (Fin n → Z) → Dataset n Z) := by
   -- In the `comap` measurable space, a function into `Dataset n Z` is measurable iff composing with
-  -- `toFn` is measurable.
-  -- Here, `toFn ∘ ofFn = id`.
-  apply
-    (measurable_comap_iff (f := (ofFn (n := n) (Z := Z) : (Fin n → Z) → Dataset n Z))
-      (g := (toFn (n := n) (Z := Z) : Dataset n Z → (Fin n → Z)))).2
-  have hcomp :
-      (toFn (n := n) (Z := Z) : Dataset n Z → (Fin n → Z)) ∘
-          (ofFn (n := n) (Z := Z) : (Fin n → Z) → Dataset n Z) =
-        id := by
-    funext f
-    exact toFn_ofFn f
+  -- `Tensor.vectorEquiv` is, and `vectorEquiv` undoes `ofFn`.
+  refine (measurable_comap_iff (g := (Tensor.vectorEquiv n : Dataset n Z → (Fin n → Z)))).2 ?_
+  have hcomp : (Tensor.vectorEquiv n : Dataset n Z → (Fin n → Z)) ∘ Tensor.ofFn = id :=
+    funext fun f => funext fun i => Tensor.getScalar_ofFn f i
   rw [hcomp]
   exact measurable_id
 
@@ -156,28 +114,28 @@ Replace the example at index `i` with `z'`.
 Uniform stability definitions use this standard “replace-one” perturbation.
 -/
 def Dataset.replaceAt {n : Nat} (S : Dataset n Z) (i : Fin n) (z' : Z) : Dataset n Z :=
-  Dataset.ofFn (n := n) (Z := Z) (Function.update (Dataset.toFn (n := n) (Z := Z) S) i z')
+  Tensor.ofFn (Function.update S.getScalar i z')
 
 /-- Reading a replaced dataset returns the replacement at that coordinate and the original
 example everywhere else. -/
-@[simp] theorem Dataset.toFn_replaceAt {n : Nat} (S : Dataset n Z) (i j : Fin n) (z' : Z) :
-    Dataset.toFn (replaceAt S i z') j = if j = i then z' else Dataset.toFn S j := by
-  rw [replaceAt, Dataset.toFn_ofFn_apply]
+@[simp] theorem Dataset.getScalar_replaceAt {n : Nat} (S : Dataset n Z) (i j : Fin n) (z' : Z) :
+    (replaceAt S i z').getScalar j = if j = i then z' else S.getScalar j := by
+  rw [replaceAt, Tensor.getScalar_ofFn]
   exact Function.update_apply _ _ _ _
 
 /--
 Remove the example at index `i` from a dataset of size `n+1`.
 
-This is `Fin.removeNth i` on the function view, which reindexes the rest by `Fin.succAbove`.
+This is `Fin.removeNth i` on the coordinates, which reindexes the rest by `Fin.succAbove`.
 -/
 def Dataset.removeAt {n : Nat} (S : Dataset (n + 1) Z) (i : Fin (n + 1)) : Dataset n Z :=
-  Dataset.ofFn (n := n) (Z := Z) (Fin.removeNth i (Dataset.toFn (n := n + 1) (Z := Z) S))
+  Tensor.ofFn (Fin.removeNth i S.getScalar)
 
 /-- Reading a shortened dataset skips the removed index, which is what `Fin.succAbove` encodes. -/
-@[simp] theorem Dataset.toFn_removeAt {n : Nat} (S : Dataset (n + 1) Z) (i : Fin (n + 1))
+@[simp] theorem Dataset.getScalar_removeAt {n : Nat} (S : Dataset (n + 1) Z) (i : Fin (n + 1))
     (j : Fin n) :
-    Dataset.toFn (removeAt S i) j = Dataset.toFn S (i.succAbove j) := by
-  exact Dataset.toFn_ofFn_apply _ _
+    (removeAt S i).getScalar j = S.getScalar (i.succAbove j) :=
+  Tensor.getScalar_ofFn _ _
 
 /-! ## Learning algorithms and loss -/
 
@@ -206,7 +164,7 @@ The $1/n$ normalization is written out so downstream lemmas can control constant
 expression is zero, because Lean's real division gives $1/0=0$ and the sum is empty.
 -/
 def empiricalError {n : Nat} (ℓ : Loss H Z) (h : H) (S : Dataset n Z) : ℝ :=
-  (1 / (n : ℝ)) * ∑ i : Fin n, ℓ h (Dataset.toFn (n := n) (Z := Z) S i)
+  (1 / (n : ℝ)) * ∑ i : Fin n, ℓ h (S.getScalar i)
 
 /-! ## Deterministic replace-one stability -/
 
@@ -232,14 +190,14 @@ IID sampling: product distribution on datasets.
 If `μ` is a distribution over examples `Z`, then `iid μ n` is the distribution over datasets of size
 `n` obtained by sampling each coordinate independently from `μ`.
 
-The product distribution is naturally defined on functions `Fin n → Z`, and `Dataset.ofFn`
+The product distribution is naturally defined on functions `Fin n → Z`, and `Tensor.ofFn`
 transports it to the shape-indexed tensor representation.
 -/
 def iid (μ : MeasureTheory.ProbabilityMeasure Z) (n : Nat) : MeasureTheory.ProbabilityMeasure
   (Dataset n Z) :=
   let ν : MeasureTheory.ProbabilityMeasure (Fin n → Z) :=
     MeasureTheory.ProbabilityMeasure.pi fun _ : Fin n => μ
-  ν.map (Dataset.ofFn (n := n) (Z := Z))
+  ν.map (Tensor.ofFn : (Fin n → Z) → Dataset n Z)
 
 end Measure
 

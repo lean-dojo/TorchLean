@@ -12,11 +12,11 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Equation lemmas of the elementwise operators
 
 Each lemma here states one arm of `Op.rule?` for an operator that acts entry by entry: the
-activations, the arithmetic, transcendental and rounding operators, `clamp`, `select`, `detach` and
-`nanToNum`. An arithmetic operator at integer words has a lemma of its own (`Op.rule?_add_integer`),
-and a lemma whose rule reads a capability of the scalar (`Rounding`, `Erf`, `InverseTrig`, `Cbrt`,
-`NextAfter`, `Special`, `Frexp`, `Fma`, `ComplexFunctions`) assumes it. `complex` and `complexPow`
-act pair by pair, on the parts of each complex entry.
+activations, the arithmetic, transcendental and rounding operators, `clamp`, `select`, `detach`,
+`straightThrough` and `nanToNum`. An arithmetic operator at integer words has a lemma of its own
+(`Op.rule?_add_integer`), and a lemma whose rule uses a capability of the scalar (`Rounding`,
+`Erf`, `InverseTrig`, `Cbrt`, `NextAfter`, `SpecialFunctions`, `Frexp`, `FMA`, `ComplexFunctions`)
+assumes it. `complexUnary` and `complexPow` act pair by pair, on the parts of each complex entry.
 -/
 
 @[expose] public section
@@ -74,15 +74,15 @@ theorem rule?_abs [Op.Capabilities α] {s : Shape} :
         jvp? := some fun xs dxs => (Tensor.sign xs.1 * dxs.1, ()) } :=
   rfl
 
-/-- The rule of `Op.sqrt`: IEEE's root, with pullback `g / (2 |y|)` at the root `y`. -/
+/-- The rule of `Op.sqrt .unclamped`: IEEE's root, with pullback `g / (2 |y|)` at the root `y`. -/
 theorem rule?_sqrt [Op.Capabilities α] {s : Shape} :
-    (Op.sqrt (s := s)).rule? (α := α) = some
+    (Op.sqrt (s := s) .unclamped).rule? (α := α) = some
       { forward := fun xs => (Tensor.sqrt xs.1, ())
         backward := fun xs g => (Tensor.zipWith (fun value seed =>
-          Numeric.sqrtBackward (MathFunctions.abs (MathFunctions.sqrt value))
+          Numeric.sqrtBackward (Algebraic.abs (MathFunctions.sqrt value))
             seed) xs.1 g.1, ())
         jvp? := some fun xs dxs => (Tensor.zipWith (fun value seed =>
-          Numeric.sqrtBackward (MathFunctions.abs (MathFunctions.sqrt value))
+          Numeric.sqrtBackward (Algebraic.abs (MathFunctions.sqrt value))
             seed) xs.1 dxs.1, ()) } :=
   rfl
 
@@ -163,9 +163,9 @@ theorem rule?_mul_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s 
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
-/-- The rule of `Op.max`. -/
-theorem rule?_max [Op.Capabilities α] {s : Shape} :
-    (Op.max (s := s)).rule? (α := α) = some
+/-- The rule of `Op.maximum`. -/
+theorem rule?_maximum [Op.Capabilities α] {s : Shape} :
+    (Op.maximum (s := s)).rule? (α := α) = some
       { forward := fun xs => (Tensor.maximum xs.1 xs.2.1, ())
         backward := fun xs g =>
           let half : α := Rat.cast (1 / 2 : Rat)
@@ -174,7 +174,7 @@ theorem rule?_max [Op.Capabilities α] {s : Shape} :
             Tensor.zipWith3 (fun a b seed =>
               if a > b then seed else if b > a then (0 : α) else half * seed) xs.2.1 xs.1 g.1, ())
         jvp? := some fun xs dxs =>
-          (Tensor.Rep.ofFn fun c =>
+          (Tensor.ofCoordFn fun c =>
             if xs.1 c > xs.2.1 c then dxs.1 c else if xs.2.1 c > xs.1 c then dxs.2.1 c
             else Numeric.average (dxs.1 c) (dxs.2.1 c), ())
         alias? := some
@@ -190,9 +190,9 @@ theorem rule?_max [Op.Capabilities α] {s : Shape} :
             prepare_eq := by intro _ ⟨_, b, _⟩ _; cases b <;> rfl } } :=
   rfl
 
-/-- The rule of `Op.max` at integer words: the larger word in the type's order. -/
-theorem rule?_max_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.max (s := s) (.integer signed width)).rule? (α := α) = some
+/-- The rule of `Op.maximum` at integer words: the larger word in the type's order. -/
+theorem rule?_maximum_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
+    (Op.maximum (s := s) (.integer signed width)).rule? (α := α) = some
       { forward := fun xs => (Tensor.zipWith (Word.maximum signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
@@ -213,14 +213,36 @@ theorem rule?_detach [Op.Capabilities α] {s : Shape} :
         jvp? := some fun _ _ => (Tensor.full s 0, ()) } :=
   rfl
 
-/-- The rule of `Op.softplus`. -/
+/-- The rule of `Op.straightThrough`. -/
+theorem rule?_straightThrough [Op.Capabilities α] {s : Shape} :
+    (Op.straightThrough (s := s)).rule? (α := α) = some
+      { forward := fun xs => (Tensor.straightThrough xs.1 xs.2.1, ())
+        backward := fun _ g => (g.1, (), ())
+        jvp? := some fun _ dxs => (dxs.1, ())
+        surrogate := true } :=
+  rfl
+
+/-- The rule of `Op.softplus` at the smooth tail. -/
 theorem rule?_softplus [Op.Capabilities α] {s : Shape} :
     (Op.softplus (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.map Activation.softplus xs.1, ())
+      { forward := fun xs => (Tensor.map (Activation.softplusWith · xs.2.1.item) xs.1, ())
         backward := fun xs g =>
-          (Tensor.map Context.sigmoid xs.1 * g.1, ())
+          (Tensor.map (Activation.softplusWithDeriv · xs.2.1.item) xs.1 * g.1, (), ())
         jvp? := some fun xs dxs =>
-          (Tensor.map Context.sigmoid xs.1 * dxs.1, ()) } :=
+          (Tensor.map (Activation.softplusWithDeriv · xs.2.1.item) xs.1 * dxs.1, ()) } :=
+  rfl
+
+/-- The rule of `Op.softplus` at the linear tail. -/
+theorem rule?_softplus_linear [Op.Capabilities α] {s : Shape} :
+    (Op.softplus (s := s) .linear).rule? (α := α) = some
+      { forward := fun xs =>
+          (Tensor.map (Activation.softplusThreshold · xs.2.1.item xs.2.2.1.item) xs.1, ())
+        backward := fun xs g =>
+          (Tensor.map (Activation.softplusThresholdDeriv · xs.2.1.item xs.2.2.1.item) xs.1 * g.1,
+            (), (), ())
+        jvp? := some fun xs dxs =>
+          (Tensor.map (Activation.softplusThresholdDeriv · xs.2.1.item xs.2.2.1.item) xs.1 * dxs.1,
+            ()) } :=
   rfl
 
 /-- The rule of `Op.silu`. -/
@@ -236,10 +258,9 @@ theorem rule?_silu [Op.Capabilities α] {s : Shape} :
 /-- The rule of `Op.square`. -/
 theorem rule?_square [Op.Capabilities α] {s : Shape} :
     (Op.square (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.square xs.1, ())
-        backward := fun xs g =>
-          ((Tensor.full _ 2 * xs.1) * g.1, ())
-        jvp? := some fun xs dxs => ((Tensor.full _ 2 * xs.1) * dxs.1, ()) } :=
+      { forward := fun xs => (Tensor.map Algebraic.square xs.1, ())
+        backward := fun xs g => (Tensor.squareBackward xs.1 g.1, ())
+        jvp? := some fun xs dxs => (Tensor.squareBackward xs.1 dxs.1, ()) } :=
   rfl
 
 /-- The rule of `Op.reciprocal`. -/
@@ -266,14 +287,15 @@ theorem rule?_sub_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s 
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
-/-- The rule of `Op.div` at true division. -/
+/-- The rule of `Op.div .none`, true division, with the pullback `-(Context.mulDivSquare g x 1 y)`
+to the divisor. -/
 theorem rule?_div [Op.Capabilities α] {s : Shape} :
-    (Op.div (s := s)).rule? (α := α) = some
+    (Op.div (s := s) .none).rule? (α := α) = some
       { forward := fun xs => (xs.1 / xs.2.1, ())
         backward := fun xs g =>
-          (g.1 / xs.2.1, Tensor.neg (g.1 * ((xs.1 / xs.2.1) / xs.2.1)), ())
+          (g.1 / xs.2.1, Tensor.neg (Tensor.mulDivSquare g.1 xs.1 (Tensor.full _ 1) xs.2.1), ())
         jvp? := some fun xs dxs =>
-          ((dxs.1 / xs.2.1) - (dxs.2.1 * ((xs.1 / xs.2.1) / xs.2.1)), ()) } :=
+          (dxs.1 / xs.2.1 - Tensor.mulDivSquare dxs.2.1 xs.1 (Tensor.full _ 1) xs.2.1, ()) } :=
   rfl
 
 /-- The rule of `Op.div .trunc`, where the scalar has `Rounding`: the flooring division of `|a|` by
@@ -305,27 +327,21 @@ theorem rule?_div_integer_eq_none [Op.Capabilities α] {signed : Bool} {width : 
     (Op.div (s := s) .none (.integer signed width)).rule? (α := α) = none :=
   rfl
 
-/-- The rule of `Op.div .trunc` at integer words: the quotient rounded toward zero, after the check
-that no divisor is zero. -/
-theorem rule?_div_trunc_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.div (s := s) .trunc (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (Word.divTrunc signed) xs.1 xs.2.1, ())
+/-- The rule of `Op.div` at integer words in the modes `.trunc` and `.floor`: the quotient
+`Word.div` in that mode, after the check that no divisor is zero. -/
+theorem rule?_div_integer [Op.Capabilities α] {roundingMode : DivRounding} {signed : Bool}
+    {width : Nat} {s : Shape} (h : roundingMode ≠ .none) :
+    (Op.div (s := s) roundingMode (.integer signed width)).rule? (α := α) = some
+      { forward := fun xs => (Tensor.zipWith (Word.div roundingMode signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ())
-        validate := fun xs => Op.checkDivisors "div" xs.2.1 } :=
-  rfl
+        validate := fun xs => Op.checkDivisors "div" xs.2.1 } := by
+  cases roundingMode
+  · exact absurd rfl h
+  all_goals rfl
 
-/-- The rule of `Op.div .floor` at integer words: the quotient rounded toward negative infinity,
-after the check that no divisor is zero. -/
-theorem rule?_div_floor_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.div (s := s) .floor (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (Word.divFloor signed) xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ())
-        validate := fun xs => Op.checkDivisors "div" xs.2.1 } :=
-  rfl
-
-/-- The rule of `Op.min`. -/
-theorem rule?_min [Op.Capabilities α] {s : Shape} :
-    (Op.min (s := s)).rule? (α := α) = some
+/-- The rule of `Op.minimum`. -/
+theorem rule?_minimum [Op.Capabilities α] {s : Shape} :
+    (Op.minimum (s := s)).rule? (α := α) = some
       { forward := fun xs => (Tensor.minimum xs.1 xs.2.1, ())
         backward := fun xs g =>
           let half : α := Rat.cast (1 / 2 : Rat)
@@ -334,7 +350,7 @@ theorem rule?_min [Op.Capabilities α] {s : Shape} :
             Tensor.zipWith3 (fun a b seed =>
               if b > a then seed else if a > b then (0 : α) else half * seed) xs.2.1 xs.1 g.1, ())
         jvp? := some fun xs dxs =>
-          (Tensor.Rep.ofFn fun c =>
+          (Tensor.ofCoordFn fun c =>
             if xs.1 c < xs.2.1 c then dxs.1 c else if xs.2.1 c < xs.1 c then dxs.2.1 c
             else Numeric.average (dxs.1 c) (dxs.2.1 c), ())
         alias? := some
@@ -350,39 +366,97 @@ theorem rule?_min [Op.Capabilities α] {s : Shape} :
             prepare_eq := by intro _ ⟨_, b, _⟩ _; cases b <;> rfl } } :=
   rfl
 
-/-- The rule of `Op.min` at integer words: the smaller word in the type's order. -/
-theorem rule?_min_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.min (s := s) (.integer signed width)).rule? (α := α) = some
+/-- The rule of `Op.minimum` at integer words: the smaller word in the type's order. -/
+theorem rule?_minimum_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
+    (Op.minimum (s := s) (.integer signed width)).rule? (α := α) = some
       { forward := fun xs => (Tensor.zipWith (Word.minimum signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
 
-/-- The rule of `Op.safeLog`. -/
-theorem rule?_safeLog [Op.Capabilities α] {s : Shape} :
-    (Op.safeLog (s := s)).rule? (α := α) = some
+/-- The rule of `Op.safeLogSoftplus`. -/
+theorem rule?_safeLogSoftplus [Op.Capabilities α] {s : Shape} :
+    (Op.safeLogSoftplus (s := s)).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.map (fun x => Activation.safeLog x xs.2.1.item) xs.1, ())
+          (Tensor.map (fun x => Activation.safeLogSoftplus x xs.2.1.item) xs.1, ())
         backward := fun xs g =>
-          ((Tensor.map (fun x => Activation.safeLogDeriv x xs.2.1.item)
+          ((Tensor.map (fun x => Activation.safeLogSoftplusDeriv x xs.2.1.item)
             xs.1) * g.1, (), ())
         jvp? := some fun xs dxs =>
-          ((Tensor.map (fun x => Activation.safeLogDeriv x xs.2.1.item)
+          ((Tensor.map (fun x => Activation.safeLogSoftplusDeriv x xs.2.1.item)
             xs.1) * dxs.1, ()) } :=
   rfl
 
-/-- The rule of `Op.clamp`. -/
-theorem rule?_clamp [Op.Capabilities α] {s : Shape} :
-    (Op.clamp (s := s)).rule? (α := α) = some
+/-- The rule of `Op.clamp` at frozen scalar bounds on both sides. -/
+theorem rule?_clamp [Op.Capabilities α] {s : Shape} {ties : Tensor.ClampTies} :
+    (Op.clamp (s := s) .both .frozen ties).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.clamp xs.1 (Tensor.full _ xs.2.1.item)
-          (Tensor.full _ xs.2.2.1.item) .interior, ())
+          (Tensor.clampSelect xs.1 (Tensor.full _ xs.2.1.item) (Tensor.full _ xs.2.2.1.item) ties,
+            ())
         backward := fun xs g =>
           (Tensor.clampDerivative xs.1 (Tensor.full _ xs.2.1.item)
-              (Tensor.full _ xs.2.2.1.item) * g.1, (), (),
+              (Tensor.full _ xs.2.2.1.item) ties * g.1, (), (),
             ())
         jvp? := some fun xs dxs =>
           (Tensor.clampDerivative xs.1 (Tensor.full _ xs.2.1.item)
-              (Tensor.full _ xs.2.2.1.item) * dxs.1, ()) } :=
+              (Tensor.full _ xs.2.2.1.item) ties * dxs.1, ()) } :=
+  rfl
+
+/-- The rule of `Op.clamp` at a frozen scalar lower bound. -/
+theorem rule?_clamp_below [Op.Capabilities α] {s : Shape} {ties : Tensor.ClampTies} :
+    (Op.clamp (s := s) .below .frozen ties).rule? (α := α) = some
+      { forward := fun xs => (Tensor.clampBelowSelect xs.1 (Tensor.full _ xs.2.1.item) ties, ())
+        backward := fun xs g =>
+          (Tensor.clampBelowDerivative xs.1 (Tensor.full _ xs.2.1.item) ties * g.1, (), ())
+        jvp? := some fun xs dxs =>
+          (Tensor.clampBelowDerivative xs.1 (Tensor.full _ xs.2.1.item) ties * dxs.1, ()) } :=
+  rfl
+
+/-- The rule of `Op.clamp` at a frozen scalar upper bound. -/
+theorem rule?_clamp_above [Op.Capabilities α] {s : Shape} {ties : Tensor.ClampTies} :
+    (Op.clamp (s := s) .above .frozen ties).rule? (α := α) = some
+      { forward := fun xs => (Tensor.clampAboveSelect xs.1 (Tensor.full _ xs.2.1.item) ties, ())
+        backward := fun xs g =>
+          (Tensor.clampAboveDerivative xs.1 (Tensor.full _ xs.2.1.item) ties * g.1, (), ())
+        jvp? := some fun xs dxs =>
+          (Tensor.clampAboveDerivative xs.1 (Tensor.full _ xs.2.1.item) ties * dxs.1, ()) } :=
+  rfl
+
+/-- The rule of `Op.clamp` at tensor bounds on both sides. -/
+theorem rule?_clamp_tensor [Op.Capabilities α] {s : Shape} {ties : Tensor.ClampTies} :
+    (Op.clamp (s := s) .both .tensor ties).rule? (α := α) = some
+      { forward := fun xs => (Tensor.clampSelect xs.1 xs.2.1 xs.2.2.1 ties, ())
+        backward := fun xs g =>
+          (Tensor.clampDerivative xs.1 xs.2.1 xs.2.2.1 ties * g.1,
+            Tensor.clampLowerDerivative xs.1 xs.2.1 xs.2.2.1 ties * g.1,
+            Tensor.clampUpperDerivative xs.1 xs.2.1 xs.2.2.1 ties * g.1, ())
+        jvp? := some fun xs dxs =>
+          (Tensor.clampDerivative xs.1 xs.2.1 xs.2.2.1 ties * dxs.1 +
+            (Tensor.clampLowerDerivative xs.1 xs.2.1 xs.2.2.1 ties * dxs.2.1 +
+              Tensor.clampUpperDerivative xs.1 xs.2.1 xs.2.2.1 ties * dxs.2.2.1), ()) } :=
+  rfl
+
+/-- The rule of `Op.clamp` at a tensor lower bound. -/
+theorem rule?_clamp_below_tensor [Op.Capabilities α] {s : Shape} {ties : Tensor.ClampTies} :
+    (Op.clamp (s := s) .below .tensor ties).rule? (α := α) = some
+      { forward := fun xs => (Tensor.clampBelowSelect xs.1 xs.2.1 ties, ())
+        backward := fun xs g =>
+          (Tensor.clampBelowDerivative xs.1 xs.2.1 ties * g.1,
+            Tensor.clampAboveDerivative xs.1 xs.2.1 ties.swap * g.1, ())
+        jvp? := some fun xs dxs =>
+          (Tensor.clampBelowDerivative xs.1 xs.2.1 ties * dxs.1 +
+            Tensor.clampAboveDerivative xs.1 xs.2.1 ties.swap * dxs.2.1, ()) } :=
+  rfl
+
+/-- The rule of `Op.clamp` at a tensor upper bound. -/
+theorem rule?_clamp_above_tensor [Op.Capabilities α] {s : Shape} {ties : Tensor.ClampTies} :
+    (Op.clamp (s := s) .above .tensor ties).rule? (α := α) = some
+      { forward := fun xs => (Tensor.clampAboveSelect xs.1 xs.2.1 ties, ())
+        backward := fun xs g =>
+          (Tensor.clampAboveDerivative xs.1 xs.2.1 ties * g.1,
+            Tensor.clampBelowDerivative xs.1 xs.2.1 ties.swap * g.1, ())
+        jvp? := some fun xs dxs =>
+          (Tensor.clampAboveDerivative xs.1 xs.2.1 ties * dxs.1 +
+            Tensor.clampBelowDerivative xs.1 xs.2.1 ties.swap * dxs.2.1, ()) } :=
   rfl
 
 /-- The rule of `Op.scale`. -/
@@ -589,8 +663,8 @@ theorem rule?_atan2 [InverseTrig α] {s : Shape} :
           let (da, db) := Tensor.atan2Backward xs.1 xs.2.1 g.1
           (da, db, ())
         jvp? := some fun xs dxs =>
-          (Tensor.Rep.ofFn fun c =>
-            Numeric.angleTangent (xs.2.1 c) (xs.1 c) (dxs.2.1 c) (dxs.1 c), ()) } :=
+          (Tensor.ofCoordFn fun c =>
+            Numeric.atan2JVP (xs.2.1 c) (xs.1 c) (dxs.2.1 c) (dxs.1 c), ()) } :=
   rfl
 
 /-- The rule of `Op.fmod`, where the scalar has `Rounding`. -/
@@ -743,14 +817,57 @@ theorem rule?_addcdiv [Op.Capabilities α] {s : Shape} :
           (((pullback dxs.1).1 + (pullback dxs.2.1).2.1) + (pullback dxs.2.2.1).2.2, ()) } :=
   rfl
 
-/-- The rule of `Op.gelu` at the tanh formula. -/
-theorem rule?_gelu [Op.Capabilities α] {s : Shape} :
-    (Op.gelu (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.map Activation.geluTanh xs.1, ())
+/-- The rule of `Op.mulDiv`, with the pullback `-(Context.mulDivSquare g a b c)` to the divisor
+`c`. -/
+theorem rule?_mulDiv [Op.Capabilities α] {s : Shape} :
+    (Op.mulDiv (s := s)).rule? (α := α) = some
+      { forward := fun xs => (Tensor.zipWith3 Algebraic.mulDiv xs.1 xs.2.1 xs.2.2.1, ())
         backward := fun xs g =>
-          (Tensor.map Activation.geluTanhDeriv xs.1 * g.1, ())
+          (Tensor.zipWith3 Algebraic.mulDiv g.1 xs.2.1 xs.2.2.1,
+            Tensor.zipWith3 Algebraic.mulDiv g.1 xs.1 xs.2.2.1,
+            Tensor.neg (Tensor.mulDivSquare g.1 xs.1 xs.2.1 xs.2.2.1), ())
         jvp? := some fun xs dxs =>
-          (Tensor.map Activation.geluTanhDeriv xs.1 * dxs.1, ()) } :=
+          (Tensor.mulDivTangent xs.1 xs.2.1 xs.2.2.1 dxs.1 dxs.2.1 dxs.2.2.1, ()) } :=
+  rfl
+
+/-- The rule of `Op.mulDivTangent`. -/
+theorem rule?_mulDivTangent [Op.Capabilities α] {s : Shape} :
+    (Op.mulDivTangent (s := s)).rule? (α := α) = some
+      { forward := fun xs =>
+          (Tensor.mulDivTangent xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1 xs.2.2.2.2.1 xs.2.2.2.2.2.1, ())
+        backward := fun xs g =>
+          let a := xs.1; let b := xs.2.1; let c := xs.2.2.1
+          let da := xs.2.2.2.1; let db := xs.2.2.2.2.1; let dc := xs.2.2.2.2.2.1
+          (Tensor.mulDivTangent g.1 b c 0 db dc, Tensor.mulDivTangent g.1 a c 0 da dc,
+            Tensor.mulDivTangentBackwardDivisor g.1 a b c da db dc,
+            Tensor.zipWith3 Algebraic.mulDiv g.1 b c, Tensor.zipWith3 Algebraic.mulDiv g.1 a c,
+            Tensor.neg (Tensor.mulDivSquare g.1 a b c), ())
+        jvp? := some fun xs dxs =>
+          (Tensor.mulDivTangentJVP xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1 xs.2.2.2.2.1 xs.2.2.2.2.2.1
+            dxs.1 dxs.2.1 dxs.2.2.1 dxs.2.2.2.1 dxs.2.2.2.2.1 dxs.2.2.2.2.2.1, ()) } :=
+  rfl
+
+/-- The rule of `Op.mulDivJet`: the pullback to input `i` and the JVP are jets of the next order. -/
+theorem rule?_mulDivJet [Op.Capabilities α] {s : Shape} (k : Nat) (hk : 2 ≤ k) :
+    (Op.mulDivJet (s := s) k hk).rule? (α := α) = some
+      { forward := fun xs =>
+          (Tensor.mulDivJet k (List.TProd.replicateParts (β := Port.Carrier α) _ _ xs), ())
+        backward := fun xs g => List.TProd.ofReplicateParts _ _ fun i =>
+          Tensor.mulDivJet (k + 1)
+            (Context.mulDivJetInputs (List.TProd.replicateParts (β := Port.Carrier α) _ _ xs)
+              fun j => if j = i then g.1 else 0)
+        jvp? := some fun xs dxs =>
+          (Tensor.mulDivJet (k + 1)
+            (Context.mulDivJetInputs (List.TProd.replicateParts (β := Port.Carrier α) _ _ xs)
+              (List.TProd.replicateParts (β := Port.Tangent α) _ _ dxs)), ()) } :=
+  rfl
+
+/-- The rule of `Op.gelu` at the tanh formula: `Tensor.gelu` and its pullback at `.tanh`. -/
+theorem rule?_gelu [Op.Capabilities α] {s : Shape} :
+    (Op.gelu (s := s) .tanh).rule? (α := α) = some
+      { forward := fun xs => (Tensor.gelu xs.1 .tanh, ())
+        backward := fun xs g => (Tensor.geluBackward xs.1 g.1 .tanh, ())
+        jvp? := some fun xs dxs => (Tensor.geluBackward xs.1 dxs.1 .tanh, ()) } :=
   rfl
 
 /-- The rule of `Op.gelu .none`, where the scalar has `Erf`: the exact GELU and its pullback. -/
@@ -780,15 +897,15 @@ theorem rule?_cosh [Op.Capabilities α] {s : Shape} :
 /-- The rule of `Op.safeInv`. -/
 theorem rule?_safeInv [Op.Capabilities α] {s : Shape} :
     (Op.safeInv (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.safeDiv (Tensor.full _ (1 : α)) xs.1, ())
+      { forward := fun xs =>
+          (Tensor.zipWith (fun x y => x / (y + Algebraic.defaultEpsilon)) (Tensor.full _ (1 : α))
+            xs.1, ())
         backward := fun xs g =>
-          ((Tensor.full _ (-(1 : α)) *
-            (Tensor.square (Tensor.map (fun y =>
-                (1 : α) / (y + Context.defaultEpsilon)) xs.1))) * g.1, ())
+          ((Tensor.neg g.1 / Tensor.map (fun y => y + Algebraic.defaultEpsilon) xs.1) /
+            Tensor.map (fun y => y + Algebraic.defaultEpsilon) xs.1, ())
         jvp? := some fun xs dxs =>
-          ((Tensor.full _ (-(1 : α)) *
-            (Tensor.square (Tensor.map (fun y =>
-                (1 : α) / (y + Context.defaultEpsilon)) xs.1))) * dxs.1, ()) } :=
+          ((Tensor.neg dxs.1 / Tensor.map (fun y => y + Algebraic.defaultEpsilon) xs.1) /
+            Tensor.map (fun y => y + Algebraic.defaultEpsilon) xs.1, ()) } :=
   rfl
 
 /-- The rule of `Op.smoothAbs`. -/
@@ -807,30 +924,79 @@ theorem rule?_smoothAbs [Op.Capabilities α] {s : Shape} :
 /-- The rule of `Op.safeDiv`. -/
 theorem rule?_safeDiv [Op.Capabilities α] {s : Shape} :
     (Op.safeDiv (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.safeDiv xs.1 xs.2.1, ())
-        backward := fun xs g => (Tensor.safeDiv g.1 xs.2.1, (), ())
-        jvp? := some fun xs dxs => (Tensor.safeDiv dxs.1 xs.2.1, ()) } :=
+      { forward := fun xs =>
+          (Tensor.zipWith (fun x y => x / (y + Algebraic.defaultEpsilon)) xs.1 xs.2.1, ())
+        backward := fun xs g =>
+          (Tensor.zipWith (fun x y => x / (y + Algebraic.defaultEpsilon)) g.1 xs.2.1, (), ())
+        jvp? := some fun xs dxs =>
+          (Tensor.zipWith (fun x y => x / (y + Algebraic.defaultEpsilon)) dxs.1 xs.2.1, ()) } :=
   rfl
 
-/-- The rule of `Op.pow`. -/
+/-- The rule of `Op.pow` with a frozen exponent. -/
 theorem rule?_pow [Op.Capabilities α] {s : Shape} :
     (Op.pow (s := s)).rule? (α := α) = some
       { forward := fun xs => (Tensor.pow xs.1 xs.2.1, ())
         backward := fun xs g =>
-          (Tensor.Rep.ofFlatFn fun index =>
-            Numeric.powerBackward Context.isZero
-              (Tensor.Rep.getFlat xs.1 index) (Tensor.Rep.getFlat xs.2.1 index)
-              (Tensor.Rep.getFlat g.1 index), (), ())
+          (Tensor.ofFlatFn fun index =>
+            Numeric.powBackwardBase Algebraic.isZero
+              (Tensor.getFlat xs.1 index) (Tensor.getFlat xs.2.1 index)
+              (Tensor.getFlat g.1 index), (), ())
         jvp? := some fun xs dxs =>
-          (Tensor.Rep.ofFlatFn fun index =>
-            Numeric.powerBackward Context.isZero
-              (Tensor.Rep.getFlat xs.1 index) (Tensor.Rep.getFlat xs.2.1 index)
-              (Tensor.Rep.getFlat dxs.1 index), ()) } :=
+          (Tensor.ofFlatFn fun index =>
+            Numeric.powBackwardBase Algebraic.isZero
+              (Tensor.getFlat xs.1 index) (Tensor.getFlat xs.2.1 index)
+              (Tensor.getFlat dxs.1 index), ()) } :=
   rfl
 
-/-- The rule of `Op.pow` at integer words: PyTorch's integer power. -/
-theorem rule?_pow_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.pow (s := s) (.integer signed width)).rule? (α := α) = some
+/-- The rule of `Op.pow` with a live exponent: the pullback to the exponent multiplies the seed by
+`x ^ y log x` (`Numeric.powerExponentBackward`), and the tangent adds that term at a nonzero
+direction of the exponent. -/
+theorem rule?_pow_live [Op.Capabilities α] {s : Shape} :
+    (Op.pow (s := s) .scalar .live).rule? (α := α) = some
+      { forward := fun xs => (Tensor.pow xs.1 xs.2.1, ())
+        backward := fun xs g =>
+          let y := Tensor.pow xs.1 xs.2.1
+          (Tensor.ofFlatFn fun index =>
+            Numeric.powBackwardBase Algebraic.isZero
+              (Tensor.getFlat xs.1 index) (Tensor.getFlat xs.2.1 index)
+              (Tensor.getFlat g.1 index),
+            Tensor.ofFlatFn fun index =>
+              Numeric.powerExponentBackward Algebraic.isZero
+                (Tensor.getFlat xs.1 index) (Tensor.getFlat xs.2.1 index)
+                (Tensor.getFlat y index) (Tensor.getFlat g.1 index), ())
+        prepare := fun xs flags =>
+          let y := Tensor.pow xs.1 xs.2.1
+          ⟨(y, ()), fun g =>
+            (if flags.1 then
+                some (Tensor.ofFlatFn fun index =>
+                  Numeric.powBackwardBase Algebraic.isZero
+                    (Tensor.getFlat xs.1 index) (Tensor.getFlat xs.2.1 index)
+                    (Tensor.getFlat g.1 index))
+              else none,
+              if flags.2.1 then
+                some (Tensor.ofFlatFn fun index =>
+                  Numeric.powerExponentBackward Algebraic.isZero
+                    (Tensor.getFlat xs.1 index) (Tensor.getFlat xs.2.1 index)
+                    (Tensor.getFlat y index) (Tensor.getFlat g.1 index))
+              else none, ())⟩
+        prepare_eq := by intros; rfl
+        jvp? := some fun xs dxs =>
+          let y := Tensor.pow xs.1 xs.2.1
+          (Tensor.ofFlatFn fun index =>
+            let tangent := Numeric.powBackwardBase Algebraic.isZero
+              (Tensor.getFlat xs.1 index) (Tensor.getFlat xs.2.1 index)
+              (Tensor.getFlat dxs.1 index)
+            let direction := Tensor.getFlat dxs.2.1 index
+            if Algebraic.isZero direction then tangent
+            else tangent + Numeric.powerExponentBackward Algebraic.isZero
+              (Tensor.getFlat xs.1 index) (Tensor.getFlat xs.2.1 index)
+              (Tensor.getFlat y index) direction, ()) } :=
+  rfl
+
+/-- The rule of `Op.pow` at integer words, with either exponent role: PyTorch's integer power. -/
+theorem rule?_pow_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape}
+    {exponent : Op.PowExponent} :
+    (Op.pow (s := s) (.integer signed width) exponent).rule? (α := α) = some
       { forward := fun xs => (Tensor.zipWith (Word.pow signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) } :=
   rfl
@@ -848,17 +1014,19 @@ theorem rule?_cbrt [Cbrt α] {s : Shape} :
   rfl
 
 /-- The rule of `Op.special orders f`, where the scalar has `Special`. -/
-theorem rule?_special [Special α] (orders : List ℕ) (f : SpecialFn orders.length) {s : Shape} :
+theorem rule?_special [SpecialFunctions α] (orders : List ℕ)
+    (f : SpecialFn orders.length) {s : Shape} :
     (Op.special orders f (s := s)).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.special f orders.get (TProd.parts (fun _ => Port.value s) orders xs), ())
-        backward := fun xs g => TProd.ofParts (fun _ => Port.value s) orders fun i =>
-          Tensor.Rep.ofFn fun c => g.1 c * Special.deriv f (orders.get + Pi.single i 1)
-            fun j => TProd.parts (fun _ => Port.value s) orders xs j c
-        jvp? := some fun xs dxs => (Tensor.Rep.ofFn fun c => Special.leftSum fun i =>
-          TProd.parts (fun _ => Port.value s) orders dxs i c *
-            Special.deriv f (orders.get + Pi.single i 1)
-              fun j => TProd.parts (fun _ => Port.value s) orders xs j c, ()) } :=
+          (Tensor.special f orders.get (List.TProd.parts (fun _ => Port.value s) orders xs), ())
+        backward := fun xs g => List.TProd.ofParts (fun _ => Port.value s) orders fun i =>
+          Tensor.ofCoordFn fun c =>
+              g.1 c * SpecialFunctions.deriv f (orders.get + Pi.single i 1)
+            fun j => List.TProd.parts (fun _ => Port.value s) orders xs j c
+        jvp? := some fun xs dxs => (Tensor.ofCoordFn fun c => SpecialFunctions.leftSum fun i =>
+          List.TProd.parts (fun _ => Port.value s) orders dxs i c *
+            SpecialFunctions.deriv f (orders.get + Pi.single i 1)
+              fun j => List.TProd.parts (fun _ => Port.value s) orders xs j c, ()) } :=
   rfl
 
 /-- The rule of `Op.nextafter`, where the scalar has `NextAfter`. -/
@@ -880,17 +1048,17 @@ theorem rule?_frexp [Frexp α] {s : Shape} :
           Frexp.ldexp dx (-(Frexp.frexp x).2)) xs.1 dxs.1, (), ()) } :=
   rfl
 
-/-- The rule of `Op.fma`, where the scalar has `Fma`. -/
-theorem rule?_fma [Fma α] {s : Shape} :
+/-- The rule of `Op.fma`, where the scalar has `FMA`. -/
+theorem rule?_fma [FMA α] {s : Shape} :
     (Op.fma (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith3 Fma.fma xs.1 xs.2.1 xs.2.2.1, ())
+      { forward := fun xs => (Tensor.zipWith3 FMA.fma xs.1 xs.2.1 xs.2.2.1, ())
         backward := fun xs g => (g.1 * xs.2.1, g.1 * xs.1, g.1, ())
         jvp? := some fun xs dxs => ((dxs.1 * xs.2.1 + xs.1 * dxs.2.1) + dxs.2.2.1, ()) } :=
   rfl
 
-/-- The rule of `Op.complex f`, where the scalar has `ComplexFunctions`. -/
-theorem rule?_complex [ComplexFunctions α] (f : ComplexFn) {s : Shape} :
-    (Op.complex f (s := s)).rule? (α := α) = some
+/-- The rule of `Op.complexUnary f`, where the scalar has `ComplexFunctions`. -/
+theorem rule?_complexUnary [ComplexFunctions α] (f : ComplexFn) {s : Shape} :
+    (Op.complexUnary f (s := s)).rule? (α := α) = some
       { forward := fun xs => (Tensor.ofPairs fun c => ComplexFunctions.apply f (xs.1.pairAt c), ())
         backward := fun xs g => (Tensor.ofPairs (fun c =>
           let d := ComplexFunctions.deriv f (xs.1.pairAt c)

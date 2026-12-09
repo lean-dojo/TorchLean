@@ -8,7 +8,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Sequential.Literal
-public import TorchLean.NN.Builder.Pooling
+public import TorchLean.NN.Builder.Conv
 public import TorchLean.NN.Builder.Attention -- shake: keep
 
 /-!
@@ -56,7 +56,7 @@ def validate (config : MLP.Config) (inputWidth outputWidth : Nat) : Except Strin
   match config.dropout? with
   | none => pure ()
   | some probability =>
-      unless functional.inUnitInterval probability do
+      unless functional.isInUnitInterval probability do
         throw s!"MLP: dropout probability must be finite and in [0, 1], got {probability}"
 
 end MLP.Config
@@ -73,111 +73,80 @@ structure ConvBlock.Config (d : Nat) where
 namespace ConvBlock.Config
 
 /--
-Check the convolution against `inputChannels` and the spatial grid `input`, and check that the
+Check the convolution against `inChannels` and the spatial grid `input`, and check that the
 dropout probability, if set, is finite and in $[0, 1]$.
 -/
 def validate {d : Nat} (config : ConvBlock.Config d)
-    (inputChannels : Nat) (input : Tensor Nat [d])
+    (inChannels : Nat) (input : Tensor Nat [d])
     (kind : String := "ConvBlock") : Except String Unit := do
-  config.convolution.validate inputChannels input (kind := kind)
+  config.convolution.validate inChannels input (kind := kind)
   match config.dropout? with
   | none => pure ()
   | some probability =>
-      unless functional.inUnitInterval probability do
+      unless functional.isInUnitInterval probability do
         throw s!"{kind}: dropout probability must be finite and in [0, 1], got {probability}"
 
 end ConvBlock.Config
 
-/-- Convolution/activation followed by max pooling. -/
+/-- Convolution blocks followed by pooling: the `leading` blocks, then `block`, then a pooling of
+kind `poolKind` over `pooling`. A VGG stage is several `3 × 3` blocks before one max pooling. -/
 structure ConvPoolBlock.Config (d : Nat) where
-  /-- Convolution and activation stage. -/
+  /-- Convolution blocks applied before `block`, in order (PyTorch: the earlier modules of one
+  stage's `nn.Sequential`). -/
+  leading : List (ConvBlock.Config d) := []
+  /-- The last convolution and activation stage before the pooling. -/
   block : ConvBlock.Config d
   /-- Pooling stage. -/
-  pooling : Window d
+  pooling : Shape.Window d
+  /-- Pooling reduction: `.max` (`nn.MaxPool2d`) or `.avg countIncludePad` (`nn.AvgPool2d` with
+  `count_include_pad`). -/
+  poolKind : Tensor.PoolOp := .max
 
 namespace ConvPoolBlock.Config
 
+/-- The spatial extents after the convolutions, before the pooling. -/
+abbrev convSpatial {d : Nat} (config : ConvPoolBlock.Config d) (input : Tensor Nat [d]) :
+    Tensor Nat [d] :=
+  config.block.convolution.convOutputSpatial
+    (config.leading.foldl (fun spatial block => block.convolution.convOutputSpatial spatial) input)
+
+/-- The spatial extents of the block's output. -/
+abbrev outputSpatial {d : Nat} (config : ConvPoolBlock.Config d) (input : Tensor Nat [d]) :
+    Tensor Nat [d] :=
+  config.pooling.poolOutputSpatial (config.convSpatial input)
+
 /--
-Validate the convolution stage with `ConvBlock.Config.validate`, then the pooling geometry on the
-grid the convolution produces.
+Validate each convolution stage with `ConvBlock.Config.validate` on the channels and grid it
+receives, then the pooling kind and geometry on the grid the convolutions produce.
 -/
 def validate {d : Nat} (config : ConvPoolBlock.Config d)
-    (inputChannels : Nat) (input : Tensor Nat [d])
+    (inChannels : Nat) (input : Tensor Nat [d])
     (kind : String := "ConvPoolBlock") : Except String Unit := do
-  config.block.validate inputChannels input (kind := kind)
+  let (channels, spatial) ← config.leading.foldlM (fun (channels, spatial) block => do
+      block.validate channels spatial (kind := kind)
+      pure (block.convolution.outChannels, block.convolution.convOutputSpatial spatial))
+    (inChannels, input)
+  config.block.validate channels spatial (kind := kind)
+  match config.poolKind with
+  | .max | .avg _ => pure ()
+  | other =>
+      throw s!"{kind}: pooling kind must be max or avg, got {repr other}"
   config.pooling.validatePool config.block.convolution.outChannels
-    (config.block.convolution.convOutputSpatial input) (kind := kind)
+    (config.convSpatial input) (kind := kind)
 
 end ConvPoolBlock.Config
-
-/--
-Residual (skip) connection as a single `Layer`.
-
-For `inner : Sequential s s` it computes $x \mapsto \operatorname{inner}(x) + x$, the shape that
-appears in ResNet (He et al., *Deep Residual Learning for Image Recognition*, CVPR 2016) and in
-every Transformer sublayer since Vaswani et al., *Attention Is All You Need* (NeurIPS 2017).
-
-Constructors in the `Layer` namespace return one raw `Layer`, and the same name outside the
-namespace returns a `Sequential`: `residual` is the `Sequential` form of this one.
--/
-def Layer.residual {s : Shape} (inner : Sequential s s) : Layer s s :=
-  let stateShapes := Sequential.stateShapes inner
-  { kind := "Residual"
-    updatesBuffersInForward := true
-    stateShapes
-    initState := Sequential.initState inner
-    runtimeInit := Sequential.runtimeInit? inner
-    requiresGrad := Sequential.requiresGrad inner
-    validateConfig := Sequential.validate inner
-    updateBuffers :=
-      if Sequential.hasBufferUpdates inner then
-        some (fun mode {α} _ _ state input =>
-          Sequential.updateBuffers
-            (α := α) (model := inner) mode state input)
-      else
-        none
-    forward := fun mode {α} _ _ =>
-      fun {m} _ _ =>
-        CurriedRef.curry
-          (Ref := fun sh => Ops.Ref (m := m) (α := α) sh)
-          (ss := stateShapes ++ [s])
-          (β := m (Ops.Ref (m := m) (α := α) s))
-          (fun arguments => do
-            let (state, input) :=
-              TorchLean.Pack.unsnoc
-                (F := fun sh => Ops.Ref (m := m) (α := α) sh)
-                (ss := stateShapes) (τ := s) arguments
-            let output ←
-              Sequential.forwardState inner mode state input
-            Ops.apply (m := m) (α := α) (.add (s := s)) (output, input, ()))
-  }
-
-/--
-The residual connection $x \mapsto \operatorname{inner}(x) + x$ as a one-layer `Sequential` model.
-
-Example:
-```lean
-def inner : nn.Builder (nn.Sequential [64] [64]) :=
-  nn.Sequential![nn.linear 64 64, nn.op .relu]
-
--- `inner x + x`, the connection that made deep stacks trainable.
-def model : nn.Builder (nn.Sequential [64] [64]) := do
-  pure (nn.residual (← inner))
-```
--/
-def residual {s : Shape} (inner : Sequential s s) : Sequential s s :=
-  nn.Sequential.fromLayer (Layer.residual inner)
 
 /-!
 ## Branching (skip connections)
 
 A `Sequential` model is a linear chain, but a skip connection feeds one input to two computations.
-`Layer.combineBranches` handles the shared state, and `addBranches` and `concatBranches` choose how
-the two outputs combine.
+`Layer.combineBranches` handles the shared state, and `addBranches`, `residual` and
+`concatBranches` choose how the two outputs combine.
 -/
 
 /--
-Run two sequential branches on the same input and combine their outputs.
+Run two sequential branches on the same input and combine their outputs, as one layer whose display
+label is `kind`. The second branch may be the identity `Sequential.id σ`, which has no state.
 
 Parameters and persistent buffers are stored as `state(f) ++ state(g)`. The combining operation is
 polymorphic in the runtime, so eager execution and graph lowering share the same branch structure.
@@ -193,42 +162,14 @@ def Layer.combineBranches {σ τ₁ τ₂ υ : Shape} (kind : String)
   let firstStateShapes := Sequential.stateShapes f
   let secondStateShapes := Sequential.stateShapes g
   { kind := kind
-    updatesBuffersInForward := true
+    bufferEffect :=
+      if Sequential.isBufferUpdating f || Sequential.isBufferUpdating g then .inForward else .none
     stateShapes := firstStateShapes ++ secondStateShapes
-    initState :=
-      TorchLean.Pack.append
-        (ss₁ := firstStateShapes) (ss₂ := secondStateShapes)
-        (Sequential.initState f)
-        (Sequential.initState g)
-    runtimeInit :=
-      match Sequential.runtimeInit? f,
-          Sequential.runtimeInit? g with
-      | some fPlan, some gPlan => some (fPlan.append gPlan)
-      | _, _ => none
-    requiresGrad :=
-      Sequential.requiresGrad f ++
-        Sequential.requiresGrad g
+    init := (Sequential.init f).append (Sequential.init g)
+    roles := (Sequential.roles f).append (Sequential.roles g)
     validateConfig := do
       Sequential.validate f
       Sequential.validate g
-    updateBuffers :=
-      if Sequential.hasBufferUpdates f ||
-          Sequential.hasBufferUpdates g then
-        some (fun mode {α} _ _ state input => do
-          let (firstState, secondState) :=
-            TorchLean.Pack.split
-              (ss₁ := firstStateShapes) (ss₂ := secondStateShapes) state
-          let nextFirstState ←
-            Sequential.updateBuffers
-              (α := α) (model := f) mode firstState input
-          let nextSecondState ←
-            Sequential.updateBuffers
-              (α := α) (model := g) mode secondState input
-          pure <| TorchLean.Pack.append
-            (ss₁ := firstStateShapes) (ss₂ := secondStateShapes)
-            nextFirstState nextSecondState)
-      else
-        none
     forward := fun mode {α} _ _ =>
       fun {m} _ _ =>
         CurriedRef.curry
@@ -251,15 +192,10 @@ def Layer.combineBranches {σ τ₁ τ₂ υ : Shape} (kind : String)
             combine firstOutput secondOutput)
   }
 
-/-- Two branches over one input, outputs added. The `Sequential` form is `nn.addBranches`. -/
-def Layer.addBranches {σ τ : Shape} (f g : Sequential σ τ) : Layer σ τ :=
-  Layer.combineBranches "AddBranches" f g fun {α} _ _ {m} _ _ yF yG =>
-    Ops.apply (m := m) (α := α) (.add (s := τ)) (yF, yG, ())
-
 /--
 Sum of two models with the same input and output shapes: `addBranches f g` is the model
-$x \mapsto f(x) + g(x)$, and its parameter list holds the parameters of `f` followed by those of
-`g`.
+$x \mapsto f(x) + g(x)$, one layer labelled `kind`, and its parameter list holds the parameters of
+`f` followed by those of `g`.
 
 Example:
 ```lean
@@ -270,41 +206,63 @@ def model : nn.Builder (nn.Sequential [32] [8]) := do
   pure (nn.addBranches wide shortcut)
 ```
 -/
-def addBranches {σ τ : Shape} (f g : Sequential σ τ) : Sequential σ τ :=
-  nn.Sequential.fromLayer (Layer.addBranches f g)
+def addBranches {σ τ : Shape} (f g : Sequential σ τ) (kind : String := "AddBranches") :
+    Sequential σ τ :=
+  nn.Sequential.fromLayer <| Layer.combineBranches kind f g fun {α} _ _ {m} _ _ yF yG =>
+    Ops.apply (m := m) (α := α) (.add (s := τ)) (yF, yG, ())
 
 /--
-Run two branches on the same input and concatenate their outputs along the first axis.
-
-The outputs must agree on every other dimension, and the result type records the sum `n + m` of
-their first-axis extents. Encoder-decoder models use this typed skip connection, and `mapLeading`
-adds outer batch axes around it.
--/
-def Layer.concatBranches {σ s : Shape} {n m : Nat}
-    (f : Sequential σ (Shape.dim n s)) (g : Sequential σ (Shape.dim m s)) :
-    Layer σ (Shape.dim (n + m) s) :=
-  Layer.combineBranches "ConcatBranches" f g fun {α} _ _ {mRuntime} _ _ yF yG =>
-    Ops.apply (m := mRuntime) (α := α)
-        (.cat (s := .dim 0 s) ⟨0, by simp⟩ [n, m]) (yF, yG, ())
-
-/--
-Concatenate two typed branches along their first output axis.
+The residual (skip) connection $x \mapsto \operatorname{inner}(x) + x$: `addBranches` of `inner`
+and the identity, one layer labelled `Residual` with the state of `inner`. It is the shape that
+appears in ResNet (He et al., *Deep Residual Learning for Image Recognition*, CVPR 2016) and in
+every Transformer sublayer since Vaswani et al., *Attention Is All You Need* (NeurIPS 2017).
 
 Example:
 ```lean
--- `[4, 8]` next to `[6, 8]` gives `[10, 8]`, and the type checker does the addition.
+def inner : nn.Builder (nn.Sequential [64] [64]) :=
+  nn.Sequential![nn.linear 64 64, nn.op .relu]
+
+def model : nn.Builder (nn.Sequential [64] [64]) := do
+  pure (nn.residual (← inner))
+```
+-/
+def residual {s : Shape} (inner : Sequential s s) : Sequential s s :=
+  addBranches inner (.id s) (kind := "Residual")
+
+/--
+Run two branches on the same input and concatenate their outputs along the first axis after
+`batchShape`, the channel axis of `batchShape ++ channels × spatial` features, by one `Op.cat` on
+that axis. Callers name `batchShape`: `(batchShape := [])` for the first axis.
+
+The outputs must agree on every other dimension, and the result type records the sum `n + m` of
+their extents on that axis. Encoder-decoder models use this typed skip connection, and `mapLeading`
+adds outer batch axes around it; DenseNet's blocks pass the batch axes as `batchShape`.
+
+Example:
+```lean
+-- Concatenating `[4, 8]` and `[6, 8]` gives `[10, 8]`; elaboration checks the extent
+-- `4 + 6 = 10` of the result type.
 def model : nn.Builder (nn.Sequential [16] [10, 8]) := do
   let left ← nn.Sequential![nn.linear 16 (4 * 8),
     nn.op (.reshape (s := [4 * 8]) (t := [4, 8]) rfl)]
   let right ← nn.Sequential![nn.linear 16 (6 * 8),
     nn.op (.reshape (s := [6 * 8]) (t := [6, 8]) rfl)]
-  pure (nn.concatBranches left right)
+  pure (nn.concatBranches (batchShape := []) left right)
 ```
 -/
-def concatBranches {σ s : Shape} {n m : Nat}
-    (f : Sequential σ (Shape.dim n s)) (g : Sequential σ (Shape.dim m s)) :
-    Sequential σ (Shape.dim (n + m) s) :=
-  nn.Sequential.fromLayer (Layer.concatBranches f g)
+def concatBranches {σ s : Shape} {n m : Nat} {batchShape : Shape}
+    (f : Sequential σ (batchShape ++ Shape.dim n s))
+    (g : Sequential σ (batchShape ++ Shape.dim m s)) :
+    Sequential σ (batchShape ++ Shape.dim (n + m) s) :=
+  nn.Sequential.fromLayer <|
+    Layer.combineBranches "ConcatBranches" f g fun {α} _ _ {mRuntime} _ _ yF yG =>
+      have set (k : Nat) :
+          (batchShape ++ Shape.dim 0 s).set batchShape.length k = batchShape ++ Shape.dim k s := by
+        simp [Shape.dim]
+      set (n + m) ▸ Ops.apply (m := mRuntime) (α := α)
+        (.cat (s := batchShape ++ Shape.dim 0 s)
+          ⟨batchShape.length, by simp [Shape.dim, Shape.rank]⟩ [n, m])
+        ((set n).symm ▸ yF, (set m).symm ▸ yG, ())
 
 end nn
 

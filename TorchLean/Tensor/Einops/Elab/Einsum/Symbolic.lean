@@ -9,17 +9,20 @@ public meta import TorchLean.Tensor.Einops.Elab
 public import TorchLean.Tensor.Einops.Elab
 
 /-!
-# Symbolic einsum certificates
+# Einsum certificates
 
-When tensor dimensions are symbolic `Nat` expressions,
-`symbolicCheckedEinsumExpr` builds the `Einsum` value by proof.
-The pattern and operand ranks are checked by computation, and repeated labels,
-singleton broadcasting, logical-axis sources and the expected output shape are
-proved against the original symbolic dimensions.
+`checkedEinsumExpr` builds the `Einsum` value over the operands' own dimension expressions.
 
-The resulting certificate feeds the same semantic lowering and native kernel
-compiler used for concrete shapes. Symbolic dimensions change how the checked
-plan is built and leave the meaning of the einsum as it is.
+At literal shapes it rebuilds the executable checker's result: each logical length is the
+checker's, written as a dimension expression of that value, and the proof fields are decided.
+When tensor dimensions are symbolic `Nat` expressions, the pattern and operand ranks are checked
+by computation, and repeated labels, singleton broadcasting, logical-axis sources and the expected
+output shape are proved against the original symbolic dimensions.
+
+Both routes read the occurrences of each logical axis from `EinsumPattern.occurrences`, the plan
+the checker reads at `Nat`. The resulting certificate feeds one semantic lowering and native
+kernel compiler, so the route changes how the checked plan is built and leaves the meaning of the
+einsum as it is.
 -/
 
 public meta section
@@ -40,7 +43,7 @@ private def certifySymbolicEinsumInvariant
   let tactic ←
     `(tactic|
       simp (config := { zeta := true }) [
-        EinsumPattern.repeatedDimensionsAgree] <;>
+        EinsumPattern.isRepeatedDimensionAssignmentValid] <;>
       first
       | assumption
       | rfl
@@ -72,10 +75,26 @@ private def symbolicBroadcastAxisLength (dimensions : List Expr) :
   return resolved
 
 /--
-Build the dependent axis-length function stored in a symbolic einsum
-certificate.
+Choose the expression of a logical einsum length that the checker resolved to `length`, from the
+axis's occurrences paired with their values: the expected output dimension when its value is
+`length`, else the first occurrence of that value that is not reducibly the singleton, else the
+literal. The value is the checker's, so the length needs no conditional.
 -/
-private def symbolicEinsumAxisLengthExpr
+private def literalBroadcastAxisLength (dimensions : List (Expr × Nat)) (length : Nat)
+    (expected? : Option Expr) : MetaM Expr := do
+  if let some expected := expected? then
+    if (← concreteNatExpressions? [expected]) == some [length] then
+      return expected
+  for (dimension, value) in dimensions do
+    if value == length then
+      unless ← withTransparency .reducible <| isDefEq dimension (mkNatLit 1) do
+        return dimension
+  return mkNatLit length
+
+/--
+Build the dependent axis-length function stored in an einsum certificate.
+-/
+private def einsumAxisLengthExpr
     (assignments : List (EinsumAxis × Expr)) :
     MetaM Expr := do
   withLocalDeclD `axis (mkConst ``EinsumAxis) fun axis => do
@@ -112,7 +131,7 @@ private def repeatedDimensionsRelation : MetaM Expr := do
   withLocalDeclD `inputShape shapeType fun inputShape =>
     withLocalDeclD `axes axesType fun axes => do
       let agreement ←
-        mkAppM ``EinsumPattern.repeatedDimensionsAgree
+        mkAppM ``EinsumPattern.isRepeatedDimensionAssignmentValid
           #[axes, inputShape]
       let proposition ← mkEq agreement (Lean.toExpr true)
       mkLambdaFVars #[inputShape, axes] proposition
@@ -133,7 +152,7 @@ private def certifyRepeatedDimensions
     let axesExpr := Lean.toExpr axes
     let inputShape ← shapeExpr dimensions
     let agreement ←
-      mkAppM ``EinsumPattern.repeatedDimensionsAgree
+      mkAppM ``EinsumPattern.isRepeatedDimensionAssignmentValid
         #[axesExpr, inputShape]
     let proposition ← mkEq agreement (Lean.toExpr true)
     let certificate ←
@@ -253,9 +272,7 @@ private def certifyAxisSources
   let axisType := Lean.mkConst ``EinsumAxis
   let occurrenceType ←
     mkAppM ``Prod #[axisType, mkConst ``Nat]
-  let occurrences :=
-    (inputAxes.zip inputDimensions).flatMap fun operand =>
-      operand.1.zip operand.2
+  let occurrences := EinsumPattern.occurrences inputAxes inputDimensions
   let occurrenceExpressions ←
     occurrences.mapM fun occurrence =>
       mkAppM ``Prod.mk #[Lean.toExpr occurrence.1, occurrence.2]
@@ -380,7 +397,7 @@ private def certifyAxisSources
           mkExpectedTypeHint certificate expected
   let certificate ← certifyAxes globalAxes
   let expectedCheck ←
-    mkAppM ``EinsumPattern.axisLengthsJustified
+    mkAppM ``EinsumPattern.isAxisLengthAssignmentJustified
       #[pattern, inputShapes, axisLength]
   let expected ← mkEq expectedCheck (Lean.toExpr true)
   let certificateType ← inferType certificate
@@ -391,18 +408,19 @@ private def certifyAxisSources
   sealCertificate expected certificate
 
 /--
-Construct a checked einsum from symbolic natural-number dimensions.
+Construct a checked einsum over the dimension expressions `inputDimensions`.
 
 The executable checker validates the rank and pattern structure on same-rank
-witnesses whose dimensions are all `1`, and the actual dimensions then fill
-every proof-valued field of `Einsum`. An expected output tensor shape,
-when available, names the corresponding logical output lengths, which must
-pass the same broadcasting and source-occurrence checks.
+witnesses whose dimensions are all `1`. With `checked? = some checked`, the checker's result at
+the literal values of `inputDimensions`, each logical length is the checker's and every
+proof-valued field of `Einsum` is decided. Otherwise the actual dimensions fill every proof-valued
+field by proof. An expected output tensor shape, when available, names the corresponding logical
+output lengths, which must pass the same broadcasting and source-occurrence checks.
 -/
-def symbolicCheckedEinsumExpr (source : String)
+def checkedEinsumExpr (source : String)
     (pattern : EinsumPattern)
     (inputDimensions : List (List Expr))
-    (expectedType? : Option Expr) :
+    (expectedType? : Option Expr) (checked? : Option Einsum) :
     TermElabM
       (Expr × List (EinsumAxis × Expr) × Expr × Expr) := do
   let dummyShapes :=
@@ -416,9 +434,7 @@ def symbolicCheckedEinsumExpr (source : String)
   let inputAxes := EinsumPattern.inputAxes pattern dummyShapes
   let outputAxes := EinsumPattern.outputAxes pattern dummyShapes
   let globalAxes := EinsumPattern.globalAxes pattern dummyShapes
-  let occurrences :=
-    (inputAxes.zip inputDimensions).flatMap fun operand =>
-      operand.1.zip operand.2
+  let occurrences := EinsumPattern.occurrences inputAxes inputDimensions
   let mut expectedAssignments : List (EinsumAxis × Expr) := []
   if let some expectedShape ← expectedTensorShape? expectedType? then
     if let some expectedDimensions ← staticListElements? expectedShape then
@@ -431,19 +447,26 @@ def symbolicCheckedEinsumExpr (source : String)
   -- broadcasting and source-occurrence proofs below like any other length.
   let mut assignments : List (EinsumAxis × Expr) := []
   for axis in globalAxes do
-    let dimensions :=
-      occurrences.filterMap fun occurrence =>
-        if occurrence.1 == axis then some occurrence.2 else none
-    let inferredLength ← symbolicBroadcastAxisLength dimensions
     let length ←
-      match expectedAssignments.lookup axis with
-      | none => pure inferredLength
-      | some expectedLength =>
-          if ← withTransparency .reducible <|
-              isDefEq inferredLength expectedLength then
-            pure inferredLength
-          else
-            pure expectedLength
+      match checked? with
+      | some checked =>
+          let valuedDimensions :=
+            (inputDimensions.zip checked.inputShapes).map fun input => input.1.zip input.2
+          literalBroadcastAxisLength
+            (EinsumPattern.axisDimensions
+              (EinsumPattern.occurrences inputAxes valuedDimensions) axis)
+            (checked.axisLength axis) (expectedAssignments.lookup axis)
+      | none =>
+          let inferredLength ←
+            symbolicBroadcastAxisLength (EinsumPattern.axisDimensions occurrences axis)
+          match expectedAssignments.lookup axis with
+          | none => pure inferredLength
+          | some expectedLength =>
+              if ← withTransparency .reducible <|
+                  isDefEq inferredLength expectedLength then
+                pure inferredLength
+              else
+                pure expectedLength
     assignments :=
       appendAxisExpression assignments axis length
   let inputShapeExpressions ←
@@ -458,7 +481,15 @@ def symbolicCheckedEinsumExpr (source : String)
             "internal error: a symbolic einsum output axis has no resolved length"
   let compactOutputShape ← shapeExpr compactOutputDimensions
   let patternExpr := Lean.toExpr pattern
-  let axisLength ← symbolicEinsumAxisLengthExpr assignments
+  let axisLength ← einsumAxisLengthExpr assignments
+  if checked?.isSome then
+    let checked ← buildCertificate ``Einsum.mk #[patternExpr, inputShapes, axisLength] #[] 7
+    -- Each output dimension is the lookup of its axis in `assignments`, the definition of
+    -- `axisLength`, so the kernel checks the agreement by reduction.
+    let outputShapeAgreement ←
+      mkExpectedTypeHint (← mkEqRefl compactOutputShape)
+        (← mkEq (mkApp (mkConst ``Einsum.outputShape) checked) compactOutputShape)
+    return (checked, assignments, compactOutputShape, outputShapeAgreement)
   let repeatedDimensions ←
     certifyRepeatedDimensions
       patternExpr inputShapes inputAxes inputDimensions
@@ -509,13 +540,13 @@ def symbolicCheckedEinsumExpr (source : String)
   let globalAxesExpression ←
     mkAppM ``EinsumPattern.globalAxes #[patternExpr, inputShapes]
   let concreteOutputAxesKnownCheck ←
-    mkAppM ``axesSubset #[
+    mkAppM ``isAxisSubset #[
       Lean.toExpr outputAxes, Lean.toExpr globalAxes]
   let outputAxesKnown ←
     mkDecideProof
       (← mkEq concreteOutputAxesKnownCheck (Lean.toExpr true))
   let expectedOutputAxesKnownCheck ←
-    mkAppM ``axesSubset #[
+    mkAppM ``isAxisSubset #[
       outputAxesExpression, globalAxesExpression]
   let expectedOutputAxesKnown ←
     mkEq expectedOutputAxesKnownCheck (Lean.toExpr true)
@@ -544,7 +575,7 @@ def symbolicCheckedEinsumExpr (source : String)
       outputAxesNodup,
       outputAxesKnown]
   let checkedOutputShape :=
-    mkApp (mkConst ``Einsum.output) checked
+    mkApp (mkConst ``Einsum.outputShape) checked
   let checkedOutputShapeDefinition ←
     withTransparency .all <|
       mkExpectedTypeHint

@@ -168,7 +168,8 @@ def _pointwise_plan(node, model=None):
             return {'op': 'softplus', 'beta': float(mod.beta), 'threshold': float(mod.threshold),
                     'operands': [node.args[0]]}
         if isinstance(mod, nn.Hardtanh):
-            return {'op': 'clamp', 'operands': [node.args[0], mod.min_val, mod.max_val]}
+            return {'op': 'clamp', 'ties': 'interior',
+                    'operands': [node.args[0], mod.min_val, mod.max_val]}
         return None
     first = _argument(node, 0, 'input', 'self')
     second = _argument(node, 1, 'other')
@@ -273,7 +274,10 @@ def _pointwise_plan(node, model=None):
             return {'op': 'clamp_min', 'operands': [first, low]}
         if low is None:
             return {'op': 'clamp_max', 'operands': [first, high]}
-        return {'op': 'clamp', 'operands': [first, low, high]}
+        # hardtanh_backward passes the seed where min_val < x < max_val, clamp_backward where
+        # min <= x <= max.
+        return {'op': 'clamp', 'ties': 'interior' if hardtanh else None,
+                'operands': [first, low, high]}
     if _is_op(node, ('aten.elu.default',), (F.elu,), ()):
         # F.elu(input, alpha, inplace) and aten.elu(self, alpha, scale, input_scale).
         if node.target is F.elu:
@@ -388,7 +392,7 @@ def _pointwise_kind(node, model=None):
         if not isinstance(dtype, dict):
             # The exponent is kept at its value in the computation type (_emit_pointwise). An
             # exponent whose rounding there changes whether it is an integer, or which integer,
-            # would change the power's sign or domain, so it is refused.
+            # would change the power's sign or domain, so it is rejected.
             opmath = 'float32' if dtype in _REDUCED_FLOATS else dtype
             rounded = _scalar_tensor(exponent, opmath).item()
             if rounded != exponent and (float(rounded).is_integer()
@@ -637,7 +641,8 @@ def _emit_pointwise(plan, nodes, node_to_id, shape, dtype):
                      operand(alternative, dtype))
     if op == 'clamp':
         # clamp_scalar_kernel and clamp_kernel: minimum (maximum x lo) hi in the result dtype.
-        return apply('clamp', [operand(value, dtype) for value in operands])
+        return apply('clamp', [operand(value, dtype) for value in operands],
+                     **{_keyword('clamp')[0]: plan['ties']})
     if op == 'elu':
         # elu_kernel: x * scale where x > 0, else expm1 (x * input_scale) * (alpha * scale),
         # binary16 and bfloat16 in binary32. That is Op.elu at alpha, scale and input_scale, frozen
@@ -650,22 +655,20 @@ def _emit_pointwise(plan, nodes, node_to_id, shape, dtype):
                                       'dtype': opmath, **payload})
         return _cast_to(nodes, result, dtype)
     if op == 'softplus':
-        # The documented (1 / beta) * log (1 + exp (beta * x)) as the registered Op.softplus of
-        # x * beta divided by beta, and x where x * beta > threshold, where the documentation says
-        # the implementation reverts to the linear function; binary16 and bfloat16 in binary32. A
-        # beta of one is not multiplied or divided by. PyTorch 2.13's softplus_kernel computes
-        # log1p (exp (x * beta)) instead, inf once exp overflows below a raised threshold, where
-        # Op.softplus keeps x: binary32 softplus(95, threshold=100) is inf there and 95 here.
+        # The documented (1 / beta) * log (1 + exp (beta * x)), and x where x * beta > threshold,
+        # where the documentation says the implementation reverts to the linear function: that is
+        # Op.softplus at its linear tail, beta and the threshold frozen scalars each converted once
+        # to the computation's format, binary16 and bfloat16 in binary32. PyTorch 2.13's
+        # softplus_kernel computes log1p (exp (x * beta)) instead, inf once exp overflows below a
+        # raised threshold, where Op.softplus keeps x: binary32 softplus(95, threshold=100) is inf
+        # there and 95 here.
         x = operand(operands[0], dtype, opmath)
-        beta = plan['beta']
-        scaled = x if beta == 1 else other("mul_elem", [x, operand(beta, opmath)])
-        smooth = other("softplus", [scaled])
-        if beta != 1:
-            smooth = apply('div', [smooth, operand(beta, opmath)])
-        condition = _append_node(nodes, {'kind': 'gt', 'shape': shape,
-                                         'parents': [scaled, operand(plan['threshold'], opmath)],
-                                         'dtype': 'bool'})
-        return _cast_to(nodes, where(condition, x, smooth), dtype)
+        payload = {}
+        for name in ('beta', 'threshold'):
+            payload.update(_binary_payload(name, _scalar_tensor(plan[name], opmath)))
+        result = _append_node(nodes, {'kind': 'softplus', 'parents': [x], 'shape': shape,
+                                      'dtype': opmath, **payload})
+        return _cast_to(nodes, result, dtype)
     if op in _ARITHMETIC_KINDS:
         left, right = operands
         if plan['wide']:
@@ -684,13 +687,13 @@ def _emit_pointwise(plan, nodes, node_to_id, shape, dtype):
             op = 'shift_right_arithmetic' if dtype['signed'] else 'shift_right_logical'
         return apply(op, [operand(value, dtype) for value in operands])
     if op in ('clamp_min', 'clamp_max'):
-        # max(x, min) and min(x, max), the IEEE 754-2019 maximum and minimum (max_elem and
-        # min_elem: -0 below +0, a NaN propagated), of the tensor and the scalar or tensor bound.
-        # Both are converted to the result dtype, which clamp_min and clamp_max promote (an int32
+        # The IR's clamp_min and clamp_max, Op.clamp at the one bound below or above: the IEEE
+        # 754-2019 maximum and minimum (-0 below +0, a NaN propagated) of the tensor and the
+        # scalar or tensor bound, with the gradients of clamp_min's and clamp_max's backward. Both
+        # are converted to the result dtype, which clamp_min and clamp_max promote (an int32
         # tensor with bound 0.5 is clamped in binary32), and broadcast. So clamp_min(-0.0, 0) is
-        # +0.0, where PyTorch's scalar-bound kernel keeps the tensor's -0.0.
-        kind = "max_elem" if op == 'clamp_min' else "min_elem"
-        return other(kind, [operand(operands[0], dtype), operand(operands[1], dtype)])
+        # +0.0 and clamp_max(0.0, -0.0) is -0.0, where PyTorch keeps the tensor's zero.
+        return apply(op, [operand(operands[0], dtype), operand(operands[1], dtype)])
     if op in ('rsqrt', 'erf', 'gelu', 'silu'):
         attributes = {_keyword('gelu')[0]: plan['approximate']} if op == 'gelu' else {}
         result = apply(op, [operand(operands[0], dtype, opmath)], **attributes)
@@ -699,7 +702,7 @@ def _emit_pointwise(plan, nodes, node_to_id, shape, dtype):
         return _cast_to(nodes, apply(op, [operand(operands[0], dtype, opmath)]), dtype)
     if op == 'sign':
         # sign_kernel: 1 where x > 0, -1 where x < 0 and +0 elsewhere, at a NaN and at -0 too. The
-        # IR's sign gives the NaN and keeps -0, so PyTorch's sign is this composition.
+        # IR's sign returns the NaN and keeps -0, so PyTorch's sign is this composition.
         x, zero = operand(operands[0], dtype), operand(0, dtype)
         def above(left, right):
             return _append_node(nodes, {'kind': 'gt', 'shape': shape,

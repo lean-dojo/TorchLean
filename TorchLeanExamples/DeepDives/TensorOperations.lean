@@ -25,23 +25,25 @@ put the cursor on a `#tensor_view` or `#tensor_stats_view` command to see its pa
 
 @[expose] public section
 
-namespace TorchLean.Examples.TensorOperations
+namespace TorchLeanExamples.DeepDives.TensorOperations
+open TorchLean
 
 open TorchLean.Tensor
+open scoped TorchLean.Einops
 
 /-! ## Construction and indexing -/
 
 /-- A matrix literal, whose type shows its element type and both dimensions. -/
-def matrix : Tensor Float [2, 3] :=
+def literalMatrix : Tensor Float [2, 3] :=
   [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 
 /-- Selecting one coordinate on the leading axis returns a tensor of the remaining shape. -/
 def firstRow : Tensor Float [3] :=
-  matrix[0]
+  literalMatrix[0]
 
-#tensor_view matrix
+#tensor_view literalMatrix
 #tensor_view firstRow
-#tensor_stats_view matrix
+#tensor_stats_view literalMatrix
 
 /-! ## Linear algebra -/
 
@@ -50,15 +52,15 @@ def weights : Tensor Float [4, 3] :=
   Tensor.full [4, 3] 0.1
 
 /-- A three-component input vector. -/
-def input : Tensor Float [3] :=
+def inputVector : Tensor Float [3] :=
   [1.0, 2.0, 3.0]
 
 /-- Matrix-vector product through `einsum`, with the output dimension `4` in the result type. -/
-def linear : Tensor Float [4] :=
-  einsum weights, input "output input, input -> output"
+def einsumProduct : Tensor Float [4] :=
+  einsum weights, inputVector "output input, input -> output"
 
-#tensor_view linear
-#tensor_stats_view linear
+#tensor_view einsumProduct
+#tensor_stats_view einsumProduct
 
 /-! ## Batches and reshaping -/
 
@@ -94,11 +96,11 @@ def reshaped : Tensor Float [2, 3] :=
 /-! ## Shape-preserving transformations -/
 
 /-- A constant matrix of twos for the elementwise addition example. -/
-def a : Tensor Float [2, 2] :=
+def twos : Tensor Float [2, 2] :=
   Tensor.full [2, 2] 2.0
 
 /-- A constant matrix of threes, so `a + b` is a matrix of fives. -/
-def b : Tensor Float [2, 2] :=
+def threes : Tensor Float [2, 2] :=
   Tensor.full [2, 2] 3.0
 
 /--
@@ -107,15 +109,15 @@ Elementwise addition with ordinary `+`, which needs both operands at the same sh
 `+` does no implicit broadcasting, so mismatched shapes are a type error, caught when the file
 elaborates.
 -/
-def sum : Tensor Float [2, 2] :=
-  a + b
+def elementwiseSum : Tensor Float [2, 2] :=
+  twos + threes
 
 /-- `Tensor.map` doubles every entry of `linear` and keeps its shape `[4]`. -/
 def doubled : Tensor Float [4] :=
-  Tensor.map (2.0 * ·) linear
+  Tensor.map (2.0 * ·) einsumProduct
 
-#eval sum
-#tensor_view sum
+#eval elementwiseSum
+#tensor_view elementwiseSum
 #tensor_view doubled
 
-end TorchLean.Examples.TensorOperations
+end TorchLeanExamples.DeepDives.TensorOperations

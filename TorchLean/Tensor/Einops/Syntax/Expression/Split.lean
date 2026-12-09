@@ -26,7 +26,7 @@ The second list accumulates the tokens already passed, in reverse, and starts as
 with no arrow fails at `eof`, and a second arrow fails at its own span.
 -/
 def splitArrow (eof : Span) :
-    List Token → List Token → Result (List Token × Token × List Token)
+    List Token → List Token → ParseResult (List Token × Token × List Token)
   | [], _ =>
       .error
         { code := .missingArrow

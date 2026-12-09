@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Pack
+public import TorchLean.Tensor.TensorPack
 
 /-!
 # Typed context indices
@@ -36,9 +36,9 @@ expected shape `s`.
 -/
 structure Idx (Γ : List Shape) (s : Shape) where
   /-- Position in the heterogeneous context. -/
-  i : Fin Γ.length
+  pos : Fin Γ.length
   /-- Proof that the selected context entry has shape `s`. -/
-  h : Γ.get i = s
+  get_eq : Γ.get pos = s
 
 /--
 Read a tensor out of a context at a typed index, casting along the shape equality the index
@@ -49,7 +49,7 @@ never have to rewrite the ambient shape by hand.
 -/
 def TensorPack.getIdx {α : Type} [Storage α] {Γ : List Shape} {s : Shape}
     (xs : TensorPack α Γ) (idx : Idx Γ s) : Tensor α s :=
-  Tensor.castShape (xs.get idx.i) idx.h
+  Tensor.castShape (xs.get idx.pos) idx.get_eq
 
 namespace Idx
 
@@ -60,11 +60,11 @@ If `idx : Idx Γ s`, then `weaken idx rest : Idx (Γ ++ rest) s`.
 -/
 def weaken {Γ : List Shape} {s : Shape} (idx : Idx Γ s) (rest : List Shape) :
     Idx (Γ ++ rest) s :=
-  let i' : Fin (Γ ++ rest).length := ⟨idx.i.1, by
+  let i' : Fin (Γ ++ rest).length := ⟨idx.pos.1, by
     simpa [List.length_append] using
-      Nat.lt_of_lt_of_le idx.i.2 (Nat.le_add_right Γ.length rest.length)⟩
+      Nat.lt_of_lt_of_le idx.pos.2 (Nat.le_add_right Γ.length rest.length)⟩
   have hget : (Γ ++ rest).get i' = s := by
-    simpa only [List.get_eq_getElem, i', List.getElem_append_left idx.i.isLt] using idx.h
+    simpa only [List.get_eq_getElem, i', List.getElem_append_left idx.pos.isLt] using idx.get_eq
   ⟨i', hget⟩
 
 /--
@@ -95,7 +95,7 @@ theorem ext_getIdx {α : Type} [Storage α] {shapes : List Shape}
       cases b with
       | cons y ys =>
         have head : x = y := h ⟨0, rfl⟩
-        have tail : xs = ys := ih (fun index => h ⟨index.i.succ, index.h⟩)
+        have tail : xs = ys := ih (fun index => h ⟨index.pos.succ, index.get_eq⟩)
         rw [head, tail]
 
 end TorchLean.TensorPack

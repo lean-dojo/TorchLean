@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.FDeriv.Op
+public import TorchLean.NN.FDeriv
 
 /-!
 # Elementwise
@@ -16,8 +16,8 @@ same function.
 
 The generic coordinatewise calculus (`Vec.elemwise`, `elemwiseDerivCLM`,
 `Vec.hasFDerivAt_elemwise`) lives in `TorchLean.NN.FDeriv`, and
-`TorchLean.NN.Op.Pointwise` holds the derivative certificates of the pointwise operators at
-every shape.
+the modules under `TorchLean/NN/Op/Pointwise/` hold the derivative certificates of the pointwise
+operators at every shape.
 -/
 
 @[expose] public section
@@ -29,17 +29,13 @@ open scoped BigOperators
 
 noncomputable section
 
-/-- Coordinate `i` of `Tensor.map f (Tensor.ofFnE xV)` is `f (xV i)`. -/
-theorem Tensor.getScalar_map_ofFnE {n : Nat} (f : ℝ → ℝ) (xV : Vec n) (i : Fin n) :
-    Tensor.getScalar (Tensor.map f (ofFnE xV)) i = f (xV i) := by
-  simp [ofFnE]
-
-/-- Vectorizing `Tensor.map f (Tensor.ofFnE xV)` gives `Vec.elemwise f xV`. An elementwise
+/-- Vectorizing `Tensor.map f (Tensor.vectorOfVec xV)` gives `Vec.elemwise f xV`. An elementwise
 operation's derivative can therefore be proved once on `EuclideanSpace` and transported to every
 tensor of vector shape. -/
-@[simp] theorem Tensor.getScalarE_map_ofFnE {n : Nat} (f : ℝ → ℝ) (xV : Vec n) :
-    getScalarE (Tensor.map (shape := .dim n .scalar) f (ofFnE xV)) =
+@[simp] theorem Tensor.vectorToVec_map_vectorOfVec {n : Nat} (f : ℝ → ℝ) (xV : Vec n) :
+    vectorToVec (Tensor.map (shape := .dim n .scalar) f (vectorOfVec xV)) =
       Vec.elemwise (n := n) f xV := by
+  rw [vectorToVec_map]
   ext i
   simp [Vec.elemwise]
 

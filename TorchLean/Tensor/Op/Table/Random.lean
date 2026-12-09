@@ -11,8 +11,8 @@ public import TorchLean.Tensor.Op.Table.Rule
 /-!
 # Equation lemmas of the random operators
 
-Each lemma here states one arm of `Op.rule?` for a keyed draw (`randUniform`, `randn`,
-`bernoulliMask`) or for `dropout`, which reads its uniform draws from an input.
+Each lemma here states one arm of `Op.rule?` for a keyed draw (`rand`, `randn`, `bernoulli`) or
+for `dropout`, which takes its uniform draws as an input.
 -/
 
 @[expose] public section
@@ -28,9 +28,9 @@ variable {α : Type} [Storage α] [Context α]
 
 namespace Op
 
-/-- The rule of `Op.randUniform`. -/
-theorem rule?_randUniform [Op.Capabilities α] {s : Shape} (key : UInt64) :
-    (Op.randUniform (s := s) key).rule? (α := α) = some
+/-- The rule of `Op.rand`. -/
+theorem rule?_rand [Op.Capabilities α] {s : Shape} (key : UInt64) :
+    (Op.rand (s := s) key).rule? (α := α) = some
       { forward := fun _ => (Random.uniform key, ())
         backward := fun _ _ => ()
         jvp? := some fun _ _ => (Tensor.full _ 0, ()) } :=
@@ -58,10 +58,10 @@ theorem rule?_dropout [Op.Capabilities α] {s : Shape} :
             dxs.1, ()) } :=
   rfl
 
-/-- The rule of `Op.bernoulliMask`. -/
-theorem rule?_bernoulliMask [Op.Capabilities α] {s : Shape} (key : UInt64) :
-    (Op.bernoulliMask (s := s) key).rule? (α := α) = some
-      { forward := fun xs => (Random.mask key xs.1.item, ())
+/-- The rule of `Op.bernoulli`. -/
+theorem rule?_bernoulli [Op.Capabilities α] {s : Shape} (key : UInt64) :
+    (Op.bernoulli (s := s) key).rule? (α := α) = some
+      { forward := fun xs => (Random.bernoulli key xs.1.item, ())
         backward := fun _ _ => ((), ())
         jvp? := some fun _ _ => (Tensor.full _ 0, ()) } :=
   rfl

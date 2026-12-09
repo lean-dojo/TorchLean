@@ -7,6 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Datatype
+public import TorchLean.Tensor.Layers.Activation
+public import TorchLean.Tensor.Layers.Linear
 
 /-!
 # Spec-level autograd operation specifications (`TorchLean.VJPOp`)
@@ -21,7 +23,11 @@ recompute them or lower to a graph, as long as it implements the same mathematic
 
 `VJPOp` stores the two functions without a proof that `backward` is the derivative of `forward`.
 That claim needs separate theorems and domain hypotheses. The interface also admits selected
-subgradients and floating-point rules where a classical derivative need not exist.
+subgradients and floating-point rules where a classical derivative need not exist. A
+`TorchLean.Tape.AdjointOp` adds a tangent map and the proof that `backward` is its transpose, so
+that `Tape.AdjointOp.backward_apply` gives each entry of `backward` as a pairing with the tangent
+along a coordinate direction, and `Tape.AdjointOp.backward_eq_fderiv` makes `backward` the adjoint
+of the Fréchet derivative of every map whose derivative the tangent map computes.
 
 PyTorch analogy:
 
@@ -30,13 +36,15 @@ PyTorch analogy:
   the input `x` where PyTorch passes a mutable `ctx`. At the spec level that is the same
   information: the derivative may depend on the forward inputs (and sometimes intermediate values).
 
-We keep this module smaller than a graph IR on purpose: `VJPOp` is the math contract
-(forward + VJP + composition), and the canonical graph representations live elsewhere:
+`VJPOp` is the mathematical contract of an operation (forward map and VJP, closed under
+`compose`), not a graph representation. The graph representations are:
 
 - `TorchLean/NN/IR/*` (graphs of registered operators, used by verification tooling),
 - `TorchLean.NN.Tape` and `TorchLean.NN.TypedGraph` (executable tape/graph engines).
 
-When you want "a real graph", use those. When you want "the spec of an op", use `VJPOp`.
+`VJPOp.linear` (a linear layer's input pullback, weight and bias held constant) and `VJPOp.relu`
+are the operations of the certificates `Tape.AdjointOp.linear` and `Tape.AdjointOp.relu` and the
+parts of `MLP.vjpOp`.
 
 We wrote `VJPOp` and `compose` by hand. `backward` is what Baydin et al. (2018) call the transposed
 Jacobian-vector product `J⊺ r` in Section 3.2, the reverse phase started from the upstream gradient
@@ -109,6 +117,22 @@ def compose {σ τ υ : Shape}
     let y := f.forward x
     let dLdy := g.backward y dLdz
     f.backward x dLdy
+}
+
+/-- The input pullback of the linear layer `m`, with its weight and bias held constant: forward
+`Linear.forward m`, backward `Wᵀ (dL/dy)` (`Linear.backwardInput`). -/
+def linear [Add α] [Mul α] [Zero α] {inDim outDim : Nat} (m : Linear α inDim outDim) :
+    VJPOp α [inDim] [outDim] :=
+{ forward := Linear.forward m
+, backward := fun _x dLdy => Linear.backwardInput m.weight dLdy
+}
+
+/-- ReLU at every coordinate: backward multiplies the upstream gradient by the derivative
+`Activation.reluDeriv` at the input, `1` at a positive coordinate and `0` elsewhere. -/
+def relu [Zero α] [One α] [Mul α] [Max α] [BEq α] [LT α] [DecidableRel ((· > ·) : α → α → Prop)]
+    {s : Shape} : VJPOp α s s :=
+{ forward := Tensor.map Activation.relu
+, backward := fun x dLdy => Tensor.map Activation.reluDeriv x * dLdy
 }
 
 end VJPOp

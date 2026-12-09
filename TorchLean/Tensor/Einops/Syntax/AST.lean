@@ -53,7 +53,7 @@ def semanticAxes (axis : CompositeAxis) : List (Located Axis) :=
   axis.axes.filter fun item => item.value != .unit
 
 /-- Whether this composition contains an ellipsis. -/
-def hasEllipsis (axis : CompositeAxis) : Bool :=
+def isEllipsisPresent (axis : CompositeAxis) : Bool :=
   axis.axes.any fun item => item.value == .ellipsis
 
 end CompositeAxis
@@ -84,16 +84,16 @@ def ellipsisCount (expression : Expression) : Nat :=
   expression.flatAxes.countP fun axis => axis.value == .ellipsis
 
 /-- Whether an ellipsis occurs inside parentheses. -/
-def hasParenthesizedEllipsis (expression : Expression) : Bool :=
-  expression.axes.any fun axis => axis.parenthesized && axis.hasEllipsis
+def isEllipsisParenthesized (expression : Expression) : Bool :=
+  expression.axes.any fun axis => axis.parenthesized && axis.isEllipsisPresent
 
 /-- Whether some top-level component holds more than one non-unit axis. -/
-def hasCompositeAxes (expression : Expression) : Bool :=
+def isAnyAxisComposite (expression : Expression) : Bool :=
   expression.axes.any fun axis => axis.semanticAxes.length > 1
 
 end Expression
 
-/-- The shared syntax of `rearrange`, `repeat`, and `reduce`. -/
+/-- The shared syntax of `rearrange`, `expand`, and `reduce`. -/
 structure TransformPattern where
   /-- Input-side expression. -/
   left : Expression

@@ -22,6 +22,8 @@ reconstruction of the input coordinate.
 
 namespace TorchLean.Einops.Lowering.Reduction
 
+variable {kind : TransformKind}
+
 open Shape (Coord)
 open Rearrangement (rowMajorCoordinates_axisTuple)
 
@@ -114,12 +116,12 @@ Compute a reduction input index as one compact row-major selection.
 The removed-axis counter occupies the low-order digits because reduction
 fibers are traversed inside each retained output coordinate.
 -/
-def linearIndex (checked : Transform)
-    (outputIndex : Fin (Shape.size checked.value.output))
+def linearIndex (checked : Transform kind)
+    (outputIndex : Fin (Shape.size checked.plan.outputShape))
     (reducedIndex : Fin (Shape.size checked.reductionShape)) : Nat :=
-  Rearrangement.linearIndex checked.value.axisLength
-    checked.value.normalized.inputAxes
-    (checked.value.normalized.outputAxes ++ checked.reducedAxes)
+  Rearrangement.linearIndex checked.plan.axisLength
+    checked.plan.normalized.inputAxes
+    (checked.plan.normalized.outputAxes ++ checked.reducedAxes)
     (reducedIndex.val +
       Shape.size checked.reductionShape * outputIndex.val)
 
@@ -128,8 +130,8 @@ The compact row-major reduction index equals the independent reconstructed
 input coordinate.
 -/
 theorem inputFlatIndex_val
-    (checked : Transform)
-    (outputIndex : Fin (Shape.size checked.value.output))
+    (checked : Transform kind)
+    (outputIndex : Fin (Shape.size checked.plan.outputShape))
     (reducedIndex : Fin (Shape.size checked.reductionShape)) :
     (inputFlatIndex checked
       (Coord.unlinearize outputIndex) reducedIndex).val =
@@ -137,30 +139,30 @@ theorem inputFlatIndex_val
   change
     Fin
       (Shape.size
-        (checked.reducedAxes.map checked.value.axisLength))
+        (checked.reducedAxes.map checked.plan.axisLength))
     at reducedIndex
   unfold linearIndex Transform.reductionShape
-  let outputAxes := checked.value.normalized.outputAxes
+  let outputAxes := checked.plan.normalized.outputAxes
   let reducedAxes := checked.reducedAxes
   let combinedTuple :
-      AxisTuple checked.value.axisLength (outputAxes ++ reducedAxes) :=
+      AxisTuple checked.plan.axisLength (outputAxes ++ reducedAxes) :=
     AxisTuple.append outputAxes
       (checked.outputCoordEquiv (Coord.unlinearize outputIndex))
-      (AxisTuple.coordEquiv checked.value.axisLength reducedAxes <|
+      (AxisTuple.coordEquiv checked.plan.axisLength reducedAxes <|
         Coord.unlinearize reducedIndex)
   let combinedCoordinate :
-      Coord ((outputAxes ++ reducedAxes).map checked.value.axisLength) :=
-    (AxisTuple.coordEquiv checked.value.axisLength
+      Coord ((outputAxes ++ reducedAxes).map checked.plan.axisLength) :=
+    (AxisTuple.coordEquiv checked.plan.axisLength
       (outputAxes ++ reducedAxes)).symm combinedTuple
   let combinedIndex := Coord.linearize combinedCoordinate
   have hCombinedIndex :
       combinedIndex.val = reducedIndex.val +
         Shape.size
-          (checked.reducedAxes.map checked.value.axisLength) *
+          (checked.reducedAxes.map checked.plan.axisLength) *
             outputIndex.val := by
     change
       (Coord.linearize
-        ((AxisTuple.coordEquiv checked.value.axisLength
+        ((AxisTuple.coordEquiv checked.plan.axisLength
           (outputAxes ++ reducedAxes)).symm combinedTuple)).val = _
     rw [AxisTuple.linearize_append_val]
     simp only [outputAxes, reducedAxes, Equiv.symm_apply_apply]
@@ -181,23 +183,23 @@ theorem inputFlatIndex_val
   rw [Coord.linearize_reshapeEquiv_val]
   change
     (Coord.linearize
-      ((AxisTuple.coordEquiv checked.value.axisLength
-        checked.value.normalized.inputAxes).symm <|
+      ((AxisTuple.coordEquiv checked.plan.axisLength
+        checked.plan.normalized.inputAxes).symm <|
         AxisTuple.select
           (inputAxes_subset_append checked) combinedTuple)).val =
       _
   have hSelected :=
-    Rearrangement.linearize_select checked.value.axisLength
-      checked.value.normalized.inputAxes
+    Rearrangement.linearize_select checked.plan.axisLength
+      checked.plan.normalized.inputAxes
       (outputAxes ++ reducedAxes)
       (inputAxes_subset_append checked) combinedIndex
   have hTuple :
-      AxisTuple.coordEquiv checked.value.axisLength
+      AxisTuple.coordEquiv checked.plan.axisLength
           (outputAxes ++ reducedAxes)
           (Coord.unlinearize combinedIndex) =
         combinedTuple := by
     change
-      AxisTuple.coordEquiv checked.value.axisLength
+      AxisTuple.coordEquiv checked.plan.axisLength
           (outputAxes ++ reducedAxes)
           (Coord.unlinearize (Coord.linearize combinedCoordinate)) =
         combinedTuple

@@ -6,21 +6,16 @@ Authors: TorchLean Team
 
 module
 
-public meta import TorchLean.Tensor.Einops.Elab.Einsum
-public meta import TorchLean.Tensor.Einops.Elab.Pack
-public meta import TorchLean.Tensor.Literal
-public meta import TorchLean.Tensor.Einops.Elab.Transform
-public meta import TorchLean.Tensor.Tactic.Einops.Report
 public import TorchLean.NN.Norm.LayerNorm.Adjoint
 public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.Layers.Normalization
-public import TorchLean.Tensor.Numeric.InverseTrig.Real -- shake: keep
 public import TorchLean.Tensor.Tactic.Init
+public import TorchLean.Tensor.Context.Real
 
 /-!
 # BugZoo: LayerNorm on a one-feature axis
 
-LayerNorm has a sharp degenerate case: if the normalized axis has length one, then the mean is the
+LayerNorm has a degenerate case: if the normalized axis has length one, then the mean is the
 single input value and the variance is zero. The normalized value is therefore exactly zero, so the
 affine output is the bias and the forward result is independent of both the input and the scale.
 
@@ -54,7 +49,8 @@ implementation.
 
 @[expose] public section
 
-namespace TorchLean.Examples.BugZoo.LayerNormAxis
+namespace TorchLeanExamples.BugZoo.LayerNormAxis
+open TorchLean
 
 open TorchLean.Tensor
 
@@ -70,28 +66,26 @@ theorem affine_eq_bias {seqLen : ℕ} (x : Tensor ℝ [seqLen, 1])
 
 /-- Over `ℝ`, the LayerNorm backward rule on a one-feature last axis returns a zero scale
 gradient, for every input, scale, upstream gradient and epsilon. -/
-theorem scaleGrad_eq_zero {seqLen : ℕ} (hseq : 0 < seqLen)
-    (x : Tensor ℝ [seqLen, 1]) (gamma : Tensor ℝ [1]) (dy : Tensor ℝ [seqLen, 1])
-    (epsilon : ℝ) :
-    (LayerNorm.backward hseq Nat.one_pos x gamma dy epsilon).scaleGradient = 0 := by
-  rw [LayerNorm.backward_eq_backwardMat]
+theorem scaleGrad_eq_zero {seqLen : ℕ} (x : Tensor ℝ [seqLen, 1]) (gamma : Tensor ℝ [1])
+    (dy : Tensor ℝ [seqLen, 1]) (epsilon : ℝ) :
+    (LayerNorm.backward x gamma dy epsilon).scale = 0 := by
+  rw [LayerNorm.backward_eq_backwardMat Nat.one_pos]
   refine Tensor.ext_vector fun j => ?_
-  rw [LayerNorm.getScalar_scaleGradient]
+  rw [LayerNorm.getScalar_backwardMat_scale]
   obtain rfl := Fin.fin_one_eq_zero j
-  simp [Normalization.get2_lnCentered,
+  simp [Normalization.get2_rowCentered,
     Tensor.getScalar_eq_apply (0 : Tensor ℝ [1])]
 
 /-- Over `ℝ`, the LayerNorm backward rule on a one-feature last axis returns a zero input
 gradient, for every input, scale, upstream gradient and epsilon. -/
-theorem inputGrad_eq_zero {seqLen : ℕ} (hseq : 0 < seqLen)
-    (x : Tensor ℝ [seqLen, 1]) (gamma : Tensor ℝ [1]) (dy : Tensor ℝ [seqLen, 1])
-    (epsilon : ℝ) :
-    (LayerNorm.backward hseq Nat.one_pos x gamma dy epsilon).inputGradient = 0 := by
-  rw [LayerNorm.backward_eq_backwardMat]
+theorem inputGrad_eq_zero {seqLen : ℕ} (x : Tensor ℝ [seqLen, 1]) (gamma : Tensor ℝ [1])
+    (dy : Tensor ℝ [seqLen, 1]) (epsilon : ℝ) :
+    (LayerNorm.backward x gamma dy epsilon).input = 0 := by
+  rw [LayerNorm.backward_eq_backwardMat Nat.one_pos]
   refine Tensor.ext_get2 fun i j => ?_
-  rw [LayerNorm.get2_inputGradient]
+  rw [LayerNorm.get2_backwardMat_input]
   obtain rfl := Fin.fin_one_eq_zero j
-  simp [Normalization.get2_lnCentered,
+  simp [Normalization.get2_rowCentered,
     Tensor.get2_eq_apply (0 : Tensor ℝ [seqLen, 1])]
 
 /-- The `Float` value of one-feature LayerNorm at input $10^6$, scale 2, bias 3 and epsilon
@@ -106,11 +100,9 @@ def forward : Float :=
 gradient 1. -/
 def backward : Normalization.Gradients Float [1, 1] [1] :=
   LayerNorm.backward (α := Float) (seqLen := 1) (embedDim := 1)
-    (by decide)
-    (by decide)
     [[1000000.0]]
     [2.0]
     [[1.0]]
     (0.00001 : Float)
 
-end TorchLean.Examples.BugZoo.LayerNormAxis
+end TorchLeanExamples.BugZoo.LayerNormAxis

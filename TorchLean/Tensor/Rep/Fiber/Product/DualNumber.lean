@@ -28,9 +28,8 @@ open scoped BigOperators
 
 universe u v
 
-namespace Tensor.Rep
+namespace Tensor
 
-open Einops (Fiber)
 open Shape (Coord)
 
 /-- The primal component of a finite dual-number product is the product of primals. -/
@@ -107,38 +106,35 @@ private theorem snd_finset_prod_dualNumber
       ac_rfl
 
 /--
-Product reduction over dual numbers computes `Product.differential` in
-its tangent component.
+Product reduction over dual numbers computes `Product.differential` in its tangent component.
 
 The Leibniz-rule formula is therefore the first-order part of the forward reducer itself,
 including on fibers that contain zero primal values.
 -/
-theorem map_snd_reduce_prod
+theorem map_snd_reduceFibers_prod
     {R : Type u} [Storage R] [CommSemiring R] {s t : Shape}
     (f : Coord s → Coord t)
-    (inputTensor inputTangent : Rep R s) :
+    (inputTensor inputTangent : Tensor R s) :
     map TrivSqZeroExt.snd
-        (reduce Multiset.prod f <| Rep.ofFn fun inputCoordinate =>
+        (reduceFibers Multiset.prod f <| Tensor.ofCoordFn fun inputCoordinate =>
           (TrivSqZeroExt.inl (M := R) (inputTensor inputCoordinate) +
             TrivSqZeroExt.inr (R := R) (inputTangent inputCoordinate) :
             DualNumber R)) =
       Product.differential f inputTensor inputTangent := by
   ext outputCoordinate
-  simp only [map_apply, reduce, Product.differential, get_ofFn]
-  rw [Fiber.values_prod]
-  simp only [get_ofFn]
+  simp only [map_apply, reduceFibers, Product.differential, get_ofCoordFn]
+  rw [Tensor.Fiber.values_prod]
+  simp only [get_ofCoordFn]
   exact snd_finset_prod_dualNumber
     Finset.univ
-    (fun inputCoordinate : Fiber f outputCoordinate =>
+    (fun inputCoordinate : Tensor.Fiber f outputCoordinate =>
       inputTensor inputCoordinate.1)
-    (fun inputCoordinate : Fiber f outputCoordinate =>
+    (fun inputCoordinate : Tensor.Fiber f outputCoordinate =>
       inputTangent inputCoordinate.1)
 
-end Tensor.Rep
+end Tensor
 
 namespace Einops.Semantics
-
-open Tensor (Rep)
 
 /--
 The tangent component of a checked product reduction over dual-number inputs
@@ -149,22 +145,21 @@ result needs no nonzero-input assumption and never writes the derivative as a qu
 -/
 theorem map_snd_denoteReduce_prod
     {R : Type u} [Storage R] [CommSemiring R]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor inputTangent : checked.InputTensor R) :
     Tensor.map TrivSqZeroExt.snd
-        (denoteReduce Multiset.prod checked hKind <|
-          Rep.ofFn fun inputCoordinate =>
+        (denoteReduce Multiset.prod checked <|
+          Tensor.ofCoordFn fun inputCoordinate =>
           (TrivSqZeroExt.inl (M := R) (inputTensor inputCoordinate) +
             TrivSqZeroExt.inr (R := R) (inputTangent inputCoordinate) :
             DualNumber R)) =
-      Rep.Product.differential
+      Tensor.Product.differential
         (checked.outputOfInput <|
-          checked.valid.normalization.output_subset_of_reduce hKind)
+          checked.output_subset_of_reduce)
         inputTensor inputTangent :=
-  Rep.map_snd_reduce_prod
+  Tensor.map_snd_reduceFibers_prod
     (checked.outputOfInput <|
-      checked.valid.normalization.output_subset_of_reduce hKind)
+      checked.output_subset_of_reduce)
     inputTensor inputTangent
 
 /--
@@ -176,27 +171,26 @@ reduction fibers and primal tensors with any number of zeros.
 -/
 @[einops_simps] theorem dot_map_snd_denoteReduce_prod
     {R : Type u} [Storage R] [CommSemiring R]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .reduce)
+    (checked : Transform .reduce)
     (inputTensor inputTangent : checked.InputTensor R)
     (outputCotangent : checked.OutputTensor R) :
-    Rep.dot
+    Tensor.dotProduct
         (Tensor.map TrivSqZeroExt.snd
-          (denoteReduce Multiset.prod checked hKind <|
-            Rep.ofFn fun inputCoordinate =>
+          (denoteReduce Multiset.prod checked <|
+            Tensor.ofCoordFn fun inputCoordinate =>
             (TrivSqZeroExt.inl (M := R) (inputTensor inputCoordinate) +
               TrivSqZeroExt.inr (R := R) (inputTangent inputCoordinate) :
               DualNumber R)))
         outputCotangent =
-      Rep.dot inputTangent
-        (Rep.Product.vjp
+      Tensor.dotProduct inputTangent
+        (Tensor.Product.backward
           (checked.outputOfInput <|
-            checked.valid.normalization.output_subset_of_reduce hKind)
+            checked.output_subset_of_reduce)
           inputTensor outputCotangent) := by
   rw [map_snd_denoteReduce_prod]
-  exact Rep.Product.dot_differential_eq_dot_vjp
+  exact Tensor.Product.dotProduct_differential_eq_dotProduct_vjp
     (checked.outputOfInput <|
-      checked.valid.normalization.output_subset_of_reduce hKind)
+      checked.output_subset_of_reduce)
     inputTensor inputTangent outputCotangent
 
 end Einops.Semantics

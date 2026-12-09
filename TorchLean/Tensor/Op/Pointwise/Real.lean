@@ -14,21 +14,22 @@ public import TorchLean.Tensor.Layers.Activation
 # The real GELU and the real division schedules
 
 Over the reals the two GELUs have their textbook formulas. The exact GELU, assembled in PyTorch's
-order of operations, is the function `Tensor.gelu` maps and so the forward of `Op.gelu .none`
-(`Op.rule?_gelu_none`), and `Context.geluErf_real` proves it is `x (1 + erf (x / √2)) / 2`. The tanh
-GELU, the function that the forward of `Op.gelu .tanh` maps over a tensor (`Op.rule?_gelu`), is
+order of operations, is the function `Tensor.gelu` maps at its default and so the forward of
+`Op.gelu .none` (`Op.rule?_gelu_none`), and `Context.geluErf_real` proves it is
+`x (1 + erf (x / √2)) / 2`. The tanh GELU, the function that `Tensor.gelu x .tanh` and so the
+forward of `Op.gelu .tanh` map over a tensor (`Op.rule?_gelu`), is
 `x (1 + tanh (√(2 / π) (x + 0.044715 x³))) / 2` by `Activation.geluTanh_real`.
 `TorchLean.NN.NormalCDF` proves that `(1 + erf (x / √2)) / 2` is the standard normal distribution
 function `Φ(x)`.
 
 The two closed forms are those of Section 2 of Hendrycks and Gimpel, the exact `x Φ(x)` and their
-first approximation. Their second, `x σ(1.702 x)`, has no `GeluApproximation`, and torch 2.8's
+first approximation. Their second, `x σ(1.702 x)`, has no `GELUApproximation`, and torch 2.8's
 `gelu` raises an error for any `approximate` other than `'none'` and `'tanh'`.
 
 Binary formats run the flooring-division schedule with rounded operations, and in exact arithmetic
 it computes `⌊a / b⌋` (`divFloorSchedule_real`). Python's remainder schedule computes
 `a - b ⌊a / b⌋` (`remainderSchedule_real`, `Context.remainder_real`). Both schedule theorems rest on
-`Context.floor_eq_truncRound`, the floor through truncation.
+`floor_eq_truncRound`, the floor through truncation.
 `TorchLean.Tensor.copysign_floorDivide_abs_real` proves that the forward of `Op.div .trunc`
 (`Op.rule?_div_trunc`), the flooring division of `|a|` by `|b|` with the sign of `a / b`, computes
 `trunc (a / b)` in exact arithmetic, through `Context.copysign_floor_abs_div_real`.
@@ -46,8 +47,8 @@ open FloatLib.Numerics (MathFunctions)
 namespace TorchLean.Context
 
 /-- Over the reals, the exact GELU `Context.geluErf Erf.erf` is `x (1 + erf (x / √2)) / 2`,
-PyTorch's formula for `x Φ(x)`. It is the function `Tensor.gelu` maps, and so the forward of
-`Op.gelu .none` (`Op.rule?_gelu_none`). -/
+PyTorch's formula for `x Φ(x)`. It is the function `Tensor.gelu` maps at its default, and so the
+forward of `Op.gelu .none` (`Op.rule?_gelu_none`). -/
 theorem geluErf_real (x : ℝ) :
     (Context.geluErf (m := Id) Erf.erf x).run = x * (1 + erf (x / √2)) / 2 := by
   have hHalf : ((1 / 2 : Rat) : ℝ) = 1 / 2 := by norm_num
@@ -62,13 +63,15 @@ end TorchLean.Context
 
 namespace TorchLean.Activation
 
-/-- Over the reals, the tanh GELU `geluTanh`, the function that the forward of `Op.gelu .tanh`
-maps (`Op.rule?_gelu`), is `x (1 + tanh (√(2 / π) (x + 0.044715 x³))) / 2`, the
-approximation of Hendrycks and Gimpel with its constants. -/
+/-- Over the reals, the tanh GELU `geluTanh`, the function that `Tensor.gelu x .tanh` and the
+forward of `Op.gelu .tanh` map (`Op.rule?_gelu`), is
+`x (1 + tanh (√(2 / π) (x + 0.044715 x³))) / 2`, the approximation of Hendrycks and Gimpel with its
+constants. -/
 theorem geluTanh_real (x : ℝ) :
     geluTanh x = x * (1 + Real.tanh (√(2 / Real.pi) * (x + 0.044715 * x ^ 3))) / 2 := by
   simp only [geluTanh, Context.isInf_real, Bool.false_eq_true, ↓reduceIte, geluBeta, geluKappa,
-    MathFunctions.sqrt, MathFunctions.pi, MathFunctions.tanh]
+    MathFunctions.sqrt, MathFunctions.pi, MathFunctions.tanh, Context.sqrt, Context.pi,
+    Context.tanh]
   push_cast
   ring_nf
 
@@ -77,7 +80,7 @@ end TorchLean.Activation
 namespace TorchLean
 
 /-- Truncation differs from the floor by one exactly when it overshoots the argument. -/
-theorem Context.floor_eq_truncRound (q : ℝ) :
+theorem floor_eq_truncRound (q : ℝ) :
     (q - FloatLib.Floats.Formats.Flocq.truncRound q < 0 →
         ⌊q⌋ = FloatLib.Floats.Formats.Flocq.truncRound q - 1) ∧
       (0 ≤ q - FloatLib.Floats.Formats.Flocq.truncRound q →
@@ -106,7 +109,7 @@ theorem divFloorSchedule_real (a b : ℝ) :
   obtain rfl | hb := eq_or_ne b 0
   · simp [divFloorSchedule]
   set t : ℤ := FloatLib.Floats.Formats.Flocq.truncRound (a / b) with ht
-  have hFloor := Context.floor_eq_truncRound (a / b)
+  have hFloor := floor_eq_truncRound (a / b)
   rw [← ht] at hFloor
   have hQuotient : (a - (a - b * (t : ℝ))) / b = t := by
     field_simp
@@ -150,7 +153,7 @@ theorem remainderSchedule_real (a b : ℝ) :
       a - b * ⌊a / b⌋ := by
   obtain rfl | hb := eq_or_ne b 0
   · simp [remainderSchedule]
-  have hFloor := Context.floor_eq_truncRound (a / b)
+  have hFloor := floor_eq_truncRound (a / b)
   obtain ⟨t, ht⟩ : ∃ t : ℤ, FloatLib.Floats.Formats.Flocq.truncRound (a / b) = t := ⟨_, rfl⟩
   rw [ht] at hFloor
   unfold remainderSchedule
@@ -185,7 +188,7 @@ theorem Context.remainder_real (x y : ℝ) :
 /-- Over the reals, the floor of `|a| / |b|` with the sign of `a / b` is the truncated quotient
 `FloatLib.Floats.Formats.Flocq.truncRound (a / b)`. -/
 theorem Context.copysign_floor_abs_div_real (a b : ℝ) :
-    Context.copysign (((⌊|a| / |b|⌋ : ℤ) : ℝ)) (a / b) =
+    Algebraic.copysign (((⌊|a| / |b|⌋ : ℤ) : ℝ)) (a / b) =
       (FloatLib.Floats.Formats.Flocq.truncRound (a / b) : ℝ) := by
   show (if 0 > a / b then -|((⌊|a| / |b|⌋ : ℤ) : ℝ)| else |((⌊|a| / |b|⌋ : ℤ) : ℝ)|) = _
   rw [← abs_div]
@@ -211,17 +214,17 @@ of `Op.div .trunc` (`Op.rule?_div_trunc`), is the truncated quotient. -/
 theorem copysign_floorDivide_abs_real {s : Shape} (a b : Tensor ℝ s) :
     Tensor.copysign (Tensor.floorDivide (Tensor.abs a) (Tensor.abs b)) (a / b) =
       Tensor.trunc (a / b) := by
-  have hZero : Context.copysign (0 : ℝ) = fun _ => 0 := by
+  have hZero : Algebraic.copysign (0 : ℝ) = fun _ => 0 := by
     funext y
     show (if 0 > y then -|(0 : ℝ)| else |(0 : ℝ)|) = 0
     simp
   have hHalf : ((1 / 2 : Rat) : ℝ) = 1 / 2 := by norm_num
-  apply Rep.ext
+  apply Tensor.ext
   intro c
   simp only [copysign_apply, floorDivide, zipWith_apply, trunc_apply, Tensor.div_apply, hZero,
     hHalf, Tensor.abs, Tensor.map_apply]
-  exact (congrArg (fun t => Context.copysign t (a c / b c))
-    (divFloorSchedule_real (MathFunctions.abs (a c)) (MathFunctions.abs (b c)))).trans
+  exact (congrArg (fun t => Algebraic.copysign t (a c / b c))
+    (divFloorSchedule_real (Algebraic.abs (a c)) (Algebraic.abs (b c)))).trans
     (Context.copysign_floor_abs_div_real (a c) (b c))
 
 end TorchLean.Tensor

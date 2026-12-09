@@ -53,9 +53,22 @@ def affine_interval(
 
     Each row starts from a zero accumulator, adds every term (structural zeros included) and then
     the bias. Skipping a zero term would change a host-Float result, because every primitive widens
-    by one binary64 value.
+    by one binary64 value. Raises `ValueError` unless there is one bias per row, every row has one
+    coefficient per input, and the inputs are intervals `lo[i] <= hi[i]` of one length, so that no
+    coefficient, bias or endpoint is left out.
     """
 
+    if len(lo) != len(hi):
+        raise ValueError(f"affine_interval: {len(lo)} lower endpoints, {len(hi)} upper endpoints")
+    for i, (x_lo, x_hi) in enumerate(zip(lo, hi)):
+        if not x_lo <= x_hi:
+            raise ValueError(f"affine_interval: input {i} is [{x_lo}, {x_hi}], not an interval")
+    if len(bias) != len(weights):
+        raise ValueError(f"affine_interval: {len(weights)} rows, {len(bias)} biases")
+    for i, row in enumerate(weights):
+        if len(row) != len(lo):
+            raise ValueError(
+                f"affine_interval: row {i} has {len(row)} coefficients, expected {len(lo)}")
     out_lo: list[float] = []
     out_hi: list[float] = []
     for row, b in zip(weights, bias):

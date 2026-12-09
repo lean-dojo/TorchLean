@@ -61,16 +61,17 @@ Reference: <https://github.com/karpathy/ng-video-lecture/blob/master/gpt.py>.
 open TorchLean.Activation.Kind
 open TorchLean.Shape (size)
 
-namespace TorchLean.Examples.CharGPT
+namespace TorchLeanExamples.Models.Sequence.CharGPT
+open TorchLean
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "chargpt"
 
 /-- Parse corpus flags and return the UTF-8 training text plus remaining CLI arguments. -/
 def takeInputText (args : List String) : IO (String × List String) :=
-  Text.Corpus.takeUTF8Input exeName Examples.RealData.tinyShakespeare
-    [("--tiny-shakespeare", Examples.RealData.tinyShakespeare)]
-    Examples.RealData.missingTinyShakespeareHint args
+  Text.Corpus.takeUTF8Input exeName Data.RealPaths.tinyShakespeare
+    [("--tiny-shakespeare", Data.RealPaths.tinyShakespeare)]
+    Data.RealPaths.missingTinyShakespeareHint args
 
 /-- Collect the distinct characters of the corpus in code-point order. -/
 def buildAlphabet (s : String) : Array Char :=
@@ -129,7 +130,7 @@ def smoke : Preset :=
     generationLength := 32 }
 
 /-- Hyperparameters from Karpathy's final Tiny Shakespeare lecture model. -/
-def karpathy : Preset :=
+def full : Preset :=
   { modelWidth := 384
     attentionHeads := 6
     transformerLayers := 6
@@ -150,7 +151,7 @@ local run, and `karpathy` uses the hyperparameters of the final model in Karpath
 def parse (name : String) : Except String Preset :=
   match name.trimAscii.toString.toLower with
   | "smoke" => .ok smoke
-  | "karpathy" => .ok karpathy
+  | "karpathy" => .ok full
   | other => .error s!"unknown --preset '{other}'; expected smoke or karpathy"
 
 end Preset
@@ -232,6 +233,26 @@ def parse (args : List String) (defaults : Preset)
 end Options
 
 /--
+The model configuration of `chargpt`: a pre-norm GPT of `transformerLayers` blocks with
+`attentionHeads` heads that divide `modelWidth`, ReLU feed-forward layers four times as wide, an
+attention output bias and `N(0, 0.02)` initialization, over windows of `contextLength` characters
+of an alphabet of `vocabularySize`. A dropout probability of `0` means no dropout.
+-/
+abbrev modelConfig (contextLength vocabularySize modelWidth attentionHeads transformerLayers : Nat)
+    (dropoutProbability : Float) : nn.CausalTransformer.Config :=
+  { sequenceLength := contextLength
+    vocabularySize := vocabularySize
+    headCount := attentionHeads
+    headWidth := modelWidth / attentionHeads
+    feedForwardWidth := 4 * modelWidth
+    layerCount := transformerLayers
+    activation := relu
+    dropout? := if dropoutProbability == 0.0 then none else some dropoutProbability
+    normalizeFirst := true
+    attentionOutputBias := true
+    parameterInit? := some (.normal 0.0 0.02) }
+
+/--
 Prediction function of a trained character GPT whose sizes are chosen at run time. It maps a batch
 of token-ID windows to one row of vocabulary logits per position.
 -/
@@ -268,10 +289,10 @@ def generate {α : Type} [Storage α] {promptLength : Nat}
 
 /-- CLI entrypoint for character-level GPT training and sampling. -/
 def main (args : List String) : IO UInt32 := do
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return 0
-  Module.Command.run
+  CLI.Command.run
     (config := {
       banner? := some fun _ => s!"{exeName}: char-level GPT training"
       printSuccess := true })
@@ -345,19 +366,8 @@ def main (args : List String) : IO UInt32 := do
       do
         let batchSize := train.training.batchSize
         let contextLength := train.contextLength
-        let headWidthValue := modelWidth / attentionHeads
-        let config : nn.CausalTransformer.Config :=
-          { sequenceLength := contextLength
-            vocabularySize := vocabularySize
-            headCount := attentionHeads
-            headWidth := headWidthValue
-            feedForwardWidth := 4 * modelWidth
-            layerCount := transformerLayers
-            activation := relu
-            dropout? := if dropoutProbability == 0.0 then none else some dropoutProbability
-            normalizeFirst := true
-            attentionOutputBias := true
-            parameterInit? := some (.normal 0.0 0.02) }
+        let config := modelConfig contextLength vocabularySize modelWidth attentionHeads
+          transformerLayers dropoutProbability
         let model : nn.IndexedModel
             (config.tokenShape [batchSize])
             (config.vocabularyShape [batchSize])
@@ -388,22 +398,18 @@ def main (args : List String) : IO UInt32 := do
               (runtime.seed + 1000003) step unknownTokenId
         let trainDef := nn.CausalTransformer.objective config model
         let evalDef := nn.CausalTransformer.objective config model (mode := nn.Mode.eval)
-        let module ← Module.instantiate trainDef runtime
+        let module ← nn.ObjectiveModule.instantiate trainDef runtime
         match train.checkpoint.loadCheckpoint? with
         | none => pure ()
         | some path =>
-            module.runtime.loadState (← Checkpoint.State.load model.stateShapes path)
+            module.setState (← Checkpoint.State.load model.stateShapes path)
             IO.println s!"  loaded checkpoint: {path}"
-        let trainStep ← module.dataStep <|
+        let trainStep ← module.packStep <|
           optim.adamW { lr := train.training.lr }
         let storedScalarCount :=
           model.stateShapes.foldl
             (fun total shape => total + Shape.size shape) 0
-        let trainableParameterCount :=
-          (model.stateShapes.toArray.zip model.requiresGrad).foldl
-            (fun total entry =>
-              let (shape, trainable) := entry
-              if trainable then total + Shape.size shape else total) 0
+        let trainableParameterCount := model.roles.trainableSize
         IO.println s!"  trainable_parameters={trainableParameterCount}"
         if storedScalarCount != trainableParameterCount then
           IO.println s!"  non_trainable_state_scalars={storedScalarCount - trainableParameterCount}"
@@ -423,7 +429,7 @@ def main (args : List String) : IO UInt32 := do
         -- Evaluate every `evalEvery` steps and after the last one.
         for step in [0:train.training.steps] do
           let sample := trainingBatchAt step
-          trainStep sample.input sample.target
+          trainStep Pack.nil (Pack.pair sample.input sample.target)
           let done := step + 1
           memorySample? ←
             Trainer.Memory.sample runtime watchEvery train.training.steps done memorySample?
@@ -441,24 +447,24 @@ def main (args : List String) : IO UInt32 := do
           Tensor.checkIndices vocabularySize (Tensor.from (tok.encode train.generation.prompt))
         let allowToken : Fin vocabularySize → Bool :=
           if train.generation.asciiOnly then
-            fun i => alphabetFull[i.val]?.any (fun c => Text.isPrintableAscii c.toNat)
+            fun i => alphabetFull[i.val]?.any (fun c => Text.isPrintableASCIIOrNewline c.toNat)
           else
             fun _ => true
         let outIds ←
           generate Float32.toFloat batchSize contextLength vocabularySize predict
             promptTokens train.generation
             (allowToken := allowToken) (paddingTokenId := unknownTokenId)
-        let sampled := Text.escape (tok.decode ((outIds.map Fin.val).to (Array Nat)))
+        let sampled := Text.quote (tok.decode ((outIds.map Fin.val).to (Array Nat)))
         match train.checkpoint.saveCheckpoint? with
         | none => pure ()
         | some path =>
-            Checkpoint.State.save (← module.runtime.state) path
+            Checkpoint.State.save (← module.state) path
             IO.println s!"  wrote checkpoint: {path}"
         IO.println s!"  vocabularySize={vocabularySize} (unique chars)"
         IO.println s!"  architecture=modelWidth {modelWidth}, attentionHeads {attentionHeads}, \
 transformerLayers {transformerLayers}, dropoutProbability {dropoutProbability}"
         IO.println s!"  sampled={sampled}"
-        Text.Log.writeGeneration
+        Text.writeGenerationLog
           train.training.logDestination
             "CharGPT (minGPT-style)" train.training.steps lossBefore lossAfter
           train.generation sampled
@@ -470,4 +476,4 @@ transformerLayers {transformerLayers}, dropoutProbability {dropoutProbability}"
               train.training.cudaMemorySampleEvery]
         pure ())
 
-end TorchLean.Examples.CharGPT
+end TorchLeanExamples.Models.Sequence.CharGPT

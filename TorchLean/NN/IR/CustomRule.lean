@@ -21,26 +21,25 @@ different values when their payloads hold different programs.
 `Op.rule?` gives `none` for a custom node. `Op.customRule` builds the rule from the program: the
 forward map evaluates the program once per output entry, `validate` reports the program's
 evaluation error, and the pullback is the caller's `backward`, an executable policy that need not
-be the program's derivative. `Op.customCheck` is the checked entry, which evaluates the program
-once and returns the value with the pullback, and it equals the rule's `check`
-(`Op.customCheck_eq`).
+be the program's derivative. The rule's checked entry `check` evaluates the program once and
+returns the value with the pullback, or the program's error.
 -/
 
 @[expose] public section
 
 namespace TorchLean
 
-namespace Values
+namespace Port.Values
 
 variable {α : Type} [Storage α]
 
 /-- The values of the value ports of `shapes`, as a tensor pack. -/
-def toPack : (shapes : List Shape) → Values α (shapes.map Port.value) → TensorPack α shapes
+def toPack : (shapes : List Shape) → Port.Values α (shapes.map Port.value) → TensorPack α shapes
   | [], _ => .nil
   | _ :: shapes, (x, xs) => .cons x (toPack shapes xs)
 
 /-- The values of the value ports of `shapes`, from a tensor pack. -/
-def ofPack : (shapes : List Shape) → TensorPack α shapes → Values α (shapes.map Port.value)
+def ofPack : (shapes : List Shape) → TensorPack α shapes → Port.Values α (shapes.map Port.value)
   | [], .nil => ()
   | _ :: shapes, .cons x xs => (x, ofPack shapes xs)
 
@@ -50,54 +49,40 @@ def ofPack : (shapes : List Shape) → TensorPack α shapes → Values α (shape
   | [], .nil => rfl
   | _ :: shapes, .cons _ xs => congrArg _ (toPack_ofPack shapes xs)
 
-end Values
+end Port.Values
 
 variable {α : Type} [Storage α] [Context α]
 
 /-- The rule of the custom node `name` with the checked program `program` and the pullback
 `backward`. The forward map is the program's result where it evaluates and zeros where `validate`
-fails. -/
+fails; the checked entry evaluates the program once, for the check and the value. -/
 def Op.customRule (name : String) (program : Kernel.Program α) (inputs : List Shape)
     (output : Shape)
-    (backward : Values α (inputs.map Port.value) → Tangents α [Port.value output] →
-      Tangents α (inputs.map Port.value)) :
+    (backward : Port.Values α (inputs.map Port.value) → Port.Tangents α [Port.value output] →
+      Port.Tangents α (inputs.map Port.value)) :
     Op.Rule α (inputs.map Port.value) [Port.value output] where
   forward xs :=
-    match program.eval (Values.toPack inputs xs) output with
+    match program.eval (Port.Values.toPack inputs xs) output with
     | .ok y => (y, ())
     | .error _ => (Tensor.full output 0, ())
   backward := backward
   validate xs :=
-    match program.eval (Values.toPack inputs xs) output with
+    match program.eval (Port.Values.toPack inputs xs) output with
     | .ok _ => .ok ()
     | .error error => .error s!"custom {name}: {repr error}"
-
-/-- The checked entry of a custom node: one evaluation of the program, giving the value with the
-pullback of the active inputs, or the program's error. -/
-def Op.customCheck (name : String) (program : Kernel.Program α) (inputs : List Shape)
-    (output : Shape)
-    (backward : Values α (inputs.map Port.value) → Tangents α [Port.value output] →
-      Tangents α (inputs.map Port.value))
-    (xs : Values α (inputs.map Port.value)) (flags : Flags (inputs.map Port.value)) :
-    Except String (Op.Prepared α (inputs.map Port.value) [Port.value output]) :=
-  match program.eval (Values.toPack inputs xs) output with
-  | .ok y => .ok ⟨(y, ()), fun g => Tangents.select _ flags (backward xs g)⟩
-  | .error error => .error s!"custom {name}: {repr error}"
-
-/-- The checked entry of a custom node is its rule's `check`. -/
-theorem Op.customCheck_eq (name : String) (program : Kernel.Program α) (inputs : List Shape)
-    (output : Shape) backward (xs : Values α (inputs.map Port.value))
-    (flags : Flags (inputs.map Port.value)) :
-    Op.customCheck name program inputs output backward xs flags =
-      (Op.customRule name program inputs output backward).check xs flags := by
-  simp only [Op.customCheck, Op.Rule.check, Op.customRule]
-  split <;> simp_all
+  check xs flags :=
+    match program.eval (Port.Values.toPack inputs xs) output with
+    | .ok y => .ok ⟨(y, ()), fun g => Port.Tangents.select _ flags (backward xs g)⟩
+    | .error error => .error s!"custom {name}: {repr error}"
+  check_eq xs flags := by
+    dsimp only
+    cases program.eval (Port.Values.toPack inputs xs) output <;> rfl
 
 /-- Where the program evaluates to `y`, the custom rule's forward value is `y`. -/
 theorem Op.customRule_forward (name : String) (program : Kernel.Program α)
-    (inputs : List Shape) (output : Shape) backward (xs : Values α (inputs.map Port.value))
+    (inputs : List Shape) (output : Shape) backward (xs : Port.Values α (inputs.map Port.value))
     (y : Tensor α output)
-    (h : program.eval (Values.toPack inputs xs) output =
+    (h : program.eval (Port.Values.toPack inputs xs) output =
       .ok y) :
     (Op.customRule name program inputs output backward).forward xs = (y, ()) := by
   simp only [Op.customRule, h]
@@ -105,9 +90,9 @@ theorem Op.customRule_forward (name : String) (program : Kernel.Program α)
 
 /-- The custom rule's check fails exactly where the program does not evaluate. -/
 theorem Op.customRule_validate (name : String) (program : Kernel.Program α)
-    (inputs : List Shape) (output : Shape) backward (xs : Values α (inputs.map Port.value)) :
+    (inputs : List Shape) (output : Shape) backward (xs : Port.Values α (inputs.map Port.value)) :
     ((Op.customRule name program inputs output backward).validate xs).isOk =
-      (program.eval (Values.toPack inputs xs) output).isOk := by
+      (program.eval (Port.Values.toPack inputs xs) output).isOk := by
   simp only [Op.customRule]
   split <;> simp_all [Except.isOk, Except.toBool]
 

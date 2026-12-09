@@ -11,7 +11,7 @@ public import TorchLean.Tensor.Tactic.Einops.Report.Decode
 /-!
 # Transform reports
 
-The `einops?` report for a concrete `rearrange`, `repeat` or `reduce` certificate.
+The `einops?` report for a concrete `rearrange`, `expand` or `reduce` certificate.
 
 Work estimates count the generated traversal and calls to supplied reducers, fold steps, and
 finalizers. They exclude work and allocations performed inside those user functions.
@@ -24,7 +24,7 @@ namespace TorchLean.Einops.Report
 open Lean Lean.Elab Tactic Meta
 
 /--
-Decode a concrete rearrange, repeat, or reduce certificate into its normalized
+Decode a concrete rearrange, expand, or reduce certificate into its normalized
 axes, verified logical stages, and native execution strategy.
 -/
 def concreteTransform (operation : String)
@@ -34,10 +34,10 @@ def concreteTransform (operation : String)
     (nonemptyReduction := false) (foldReduction := false) :
     MetaM (Option String) := do
   let some checkedFields :=
-      constructorFields? checked ``Transform.mk 2
+      constructorFields? checked ``Transform.mk 4
     | return none
   let some planFields :=
-      constructorFields? checkedFields[0]! ``TransformPlan.mk 3
+      constructorFields? checkedFields[1]! ``TransformPlan.mk 3
     | return none
   let some normalizationFields :=
       constructorFields? planFields[0]! ``CheckedNormalization.mk 2
@@ -55,7 +55,7 @@ def concreteTransform (operation : String)
   let inputTensorType ← concreteTensorType inputScalarType inputShape
   let outputTensorType ← concreteTensorType outputScalarType outputShape
   let scalarTypeEntries :=
-    if operation = "rearrange" ∨ operation = "repeat" then
+    if operation = "rearrange" ∨ operation = "expand" then
       [("Scalar type", inputScalarTypeDescription)]
     else
       [("Input scalar type", inputScalarTypeDescription),
@@ -95,7 +95,7 @@ def concreteTransform (operation : String)
       s!"{axis.2} = {length}"
   let literalAxes :=
     allAxes.filterMap fun axis =>
-      if axis.1.isAppOfArity ``AxisId.anonymous 2 then
+      if axis.1.isAppOfArity ``AxisLabel.anonymous 2 then
         some axis.2
       else
         none
@@ -107,7 +107,7 @@ def concreteTransform (operation : String)
   let axisRelation :=
     if operation = "rearrange" then
       "Axis relation: input and output contain exactly the same elementary axes."
-    else if operation = "repeat" then
+    else if operation = "expand" then
       "Axis relation: every input axis is preserved; only output axes may be introduced."
     else
       "Axis relation: every retained output axis comes from the input."
@@ -130,55 +130,55 @@ def concreteTransform (operation : String)
           certified positive size {reducedShape.prod}."]
   let logicalStages :=
     if operation = "rearrange" then
-      [s!"Rep.reshape: physical input {inputShape} to \
+      [s!"Tensor.reshape: physical input {inputShape} to \
           elementary {elementaryInputShape} on \
           {formatAxes inputAxes}.",
-       s!"Rep.reindex: permute {formatAxes inputAxes} to \
+       s!"Tensor.reindex: permute {formatAxes inputAxes} to \
           {formatAxes outputAxes}.",
-       s!"Rep.reshape: elementary output \
+       s!"Tensor.reshape: elementary output \
           {elementaryOutputShape} to physical output \
           {outputShape}."]
-    else if operation = "repeat" then
+    else if operation = "expand" then
       let introducedAxes := axesNotIn outputAxes inputAxes
       let introducedShape :=
         (axisShape? introducedAxes lengths).getD []
       let singletonShape :=
         elementaryInputShape ++ List.replicate introducedAxes.length 1
       let expandedShape := elementaryInputShape ++ introducedShape
-      [s!"Rep.reshape: physical input {inputShape} to \
+      [s!"Tensor.reshape: physical input {inputShape} to \
           elementary {elementaryInputShape}.",
-       s!"Rep.reshape: append singleton dimensions for introduced axes \
+       s!"Tensor.reshape: append singleton dimensions for introduced axes \
           {formatAxes introducedAxes}, producing \
           {singletonShape}.",
-       s!"Rep.broadcast: expand those singleton dimensions to \
+       s!"Tensor.broadcast: expand those singleton dimensions to \
           {expandedShape}.",
-       s!"Rep.reindex: permute {formatAxes (inputAxes ++ introducedAxes)} \
+       s!"Tensor.reindex: permute {formatAxes (inputAxes ++ introducedAxes)} \
           to {formatAxes outputAxes}.",
-       s!"Rep.reshape: elementary output \
+       s!"Tensor.reshape: elementary output \
           {elementaryOutputShape} to physical output \
           {outputShape}."]
     else
       let canonicalShape := elementaryOutputShape ++ reducedShape
       let reductionStage :=
         if nonemptyReduction then
-          s!"Rep.reduceNonempty: aggregate each certified nonempty fiber \
+          s!"Tensor.reduceNonempty: aggregate each certified nonempty fiber \
             over reduced axes {formatAxes reducedAxes}."
         else
-          s!"Rep.reduce: aggregate each finite fiber over reduced axes \
+          s!"Tensor.reduce: aggregate each finite fiber over reduced axes \
             {formatAxes reducedAxes}."
-      [s!"Rep.reshape: physical input {inputShape} to \
+      [s!"Tensor.reshape: physical input {inputShape} to \
           elementary {elementaryInputShape}.",
-       s!"Rep.reindex: put retained axes {formatAxes outputAxes} first \
+       s!"Tensor.reindex: put retained axes {formatAxes outputAxes} first \
           and reduced axes {formatAxes reducedAxes} last, producing \
           {canonicalShape}.",
        reductionStage,
-       s!"Rep.reshape: retained elementary shape \
+       s!"Tensor.reshape: retained elementary shape \
           {elementaryOutputShape} to physical output \
           {outputShape}."]
   let inputEntries := inputShape.prod
   let outputEntries := outputShape.prod
   let workEstimate :=
-    if operation = "rearrange" ∨ operation = "repeat" then
+    if operation = "rearrange" ∨ operation = "expand" then
       [s!"Output entries: {outputEntries}.",
        s!"Scalar reads / writes: {outputEntries} / {outputEntries}.",
        "Result buffers: 1.",

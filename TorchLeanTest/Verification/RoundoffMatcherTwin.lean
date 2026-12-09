@@ -6,21 +6,28 @@ Authors: TorchLean Team
 module
 
 /-!
-# A private matcher of the name of one of `TorchLeanTest.Verification.RoundoffMatcher`
+# A private matcher with the same name as one in `TorchLeanTest.Verification.RoundoffMatcher`
 
-`pick` is private to this module, as the `pick` of `TorchLeanTest/Verification/RoundoffMatcher.lean`
-is to that one, so their matchers have one name less their private prefixes, and their splitters
-and equations, realized in one module, have the same names. That module checks that
-`restoreDeclarations` realizes them again from the right matcher.
+`Input.pick` is private to this module, as the `Input.pick` of
+`TorchLeanTest/Verification/RoundoffMatcher.lean` is to that one, so their matchers have the same
+name once the private prefixes are removed, and their splitters and equations, realized in one
+module, have the same names. That module checks that `restoreDeclarations` realizes them again from
+the right matcher.
 -/
 
-namespace TorchLeanTest.RoundoffMatcher
+namespace TorchLeanTest.Verification.RoundoffMatcherTwin
+
+/-- The argument of both `Input.pick`s, which live in its namespace, so that their names coincide.
+-/
+structure Input where
+  /-- The number that `Input.pick` matches on. -/
+  n : Nat
 
 /-- A private definition of this module, with overlapping patterns, compiled to a matcher private to
 this module whose splitter does not use it. -/
-private def pick (n : Nat) : Bool :=
-  match n with
-  | 0 => true
+private def Input.pick (i : Input) : Bool :=
+  match i with
+  | ⟨0⟩ => true
   | _ => false
 
-end TorchLeanTest.RoundoffMatcher
+end TorchLeanTest.Verification.RoundoffMatcherTwin

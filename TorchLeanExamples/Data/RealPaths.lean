@@ -18,7 +18,10 @@ generated tutorial artifacts have their paths in `TorchLeanExamples.Data.SampleP
 
 namespace TorchLean
 namespace Examples
-namespace RealData
+end Examples
+end TorchLean
+
+namespace TorchLeanExamples.Data.RealPaths
 
 /--
 Default root for prepared public datasets, the same as the `--root` default of
@@ -89,7 +92,7 @@ def autoMPGDir (dataDir : System.FilePath := defaultDataDir) : System.FilePath :
   dataDir / "auto_mpg"
 
 /-- Prepared UCI Auto MPG CSV with normalized columns `x1..x7,y`. -/
-def autoMPGCsv (dataDir : System.FilePath := defaultDataDir) : System.FilePath :=
+def autoMPGCSV (dataDir : System.FilePath := defaultDataDir) : System.FilePath :=
   autoMPGDir dataDir / "auto_mpg.csv"
 
 /-- Directory containing downloaded text corpora. -/
@@ -115,6 +118,4 @@ def missingTinyCorporaHint : String :=
   "For TinyStories (valid split):\n" ++
   "  python3 scripts/datasets/download_example_data.py --tinystories-valid"
 
-end RealData
-end Examples
-end TorchLean
+end TorchLeanExamples.Data.RealPaths

@@ -240,32 +240,32 @@ Binary search for `n` in a sorted array of inclusive ranges, over the slice `[lo
 `fuel` makes the recursion structural. Each step removes at least one range from the slice, so the
 `ranges.size + 1` that the public wrapper supplies is enough fuel without the halving bound.
 -/
-def inSortedRangesWithFuel (ranges : Array (Nat × Nat)) (n lo hi : Nat) : Nat → Bool
+def isInSortedRanges.go (ranges : Array (Nat × Nat)) (n lo hi : Nat) : Nat → Bool
   | 0 => false
   | fuel + 1 =>
       if lo < hi then
         let mid := (lo + hi) / 2
         let (lower, upper) := ranges.getD mid (0, 0)
         if n < lower then
-          inSortedRangesWithFuel ranges n lo mid fuel
+          go ranges n lo mid fuel
         else if n ≤ upper then
           true
         else
-          inSortedRangesWithFuel ranges n (mid + 1) hi fuel
+          go ranges n (mid + 1) hi fuel
       else
         false
 
 /-- Test membership in a sorted inclusive range table. -/
-def inSortedRanges (ranges : Array (Nat × Nat)) (n : Nat) : Bool :=
-  inSortedRangesWithFuel ranges n 0 ranges.size (ranges.size + 1)
+def isInSortedRanges (ranges : Array (Nat × Nat)) (n : Nat) : Bool :=
+  isInSortedRanges.go ranges n 0 ranges.size (ranges.size + 1)
 
 /-- Unicode `\p{L}` predicate used by GPT-2's regex pre-tokenizer. -/
 def isLetter (c : Char) : Bool :=
-  inSortedRanges letterRanges c.toNat
+  isInSortedRanges letterRanges c.toNat
 
 /-- Unicode `\p{N}` predicate used by GPT-2's regex pre-tokenizer. -/
 def isNumber (c : Char) : Bool :=
-  inSortedRanges numberRanges c.toNat
+  isInSortedRanges numberRanges c.toNat
 
 /--
 Unicode regex whitespace predicate for GPT-2 pre-tokenization.

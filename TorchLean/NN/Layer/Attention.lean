@@ -8,13 +8,26 @@ module
 
 public import TorchLean.NN.Layer
 public import TorchLean.NN.Functional
+public import TorchLean.NN.Layer.Optional
+public import TorchLean.NN.Layer.RoPE
 
 /-!
-# TorchLean NN: Attention
+# Attention layers
 
-`Layer.attention` is multi-head self-attention with optional projection biases and optional
-dropout on the attention probabilities. Without input biases and without dropout its forward pass
-is `functional.attention`, and with either of them it is `Attention.forward`.
+`Layer.multiheadAttention` is multi-head self-attention with optional projection biases, optional
+dropout on the attention probabilities, optional rotary position embedding (RoPE) of the queries
+and keys, and optional grouped-query attention (GQA), in which fewer key and value heads are each
+shared by a group of query heads. Its forward pass is `MultiheadAttention.selfAttention` of the
+`MultiheadAttention.Parameters` in its state: without input biases, dropout and RoPE the registered
+operator through `functional.multiheadAttention`, and otherwise `MultiheadAttention.forward`, which
+also covers cross-attention, with the queries from one input and the keys and values from another.
+The encoder and decoder layers of `TorchLean.Transformer` run the same functions. Each projection
+is one `functional.linear` with its weight `[out, in]`, as for every linear map. GQA repeats the
+rows of each key and value head of the projection weights (and biases) for its group, which
+produces the keys and values of `repeat_kv` in LLaMA's reference code. Over `ℝ`,
+`MultiheadAttention.forward_eq_multiheadAttention` (`TorchLean/NN/Layer/Attention/Correctness.lean`)
+proves that `MultiheadAttention.forward` as
+self-attention without biases and dropout returns the forward of `Op.multiheadAttention`.
 -/
 
 @[expose] public section
@@ -25,77 +38,123 @@ namespace nn.Layer
 open TorchLean.Tensor
 open Ops
 
-namespace Attention
+namespace MultiheadAttention
 
 /--
-Attention with optional affine projection biases and dropout on softmax probabilities.
+The weights and biases of a multi-head attention, each a `T` of its shape: the query, key and value
+projections to `heads * headWidth` features, the output projection back to `modelWidth`, each
+weight `[out, in]` as a linear map's, and the optional bias of each, `none` for none.
+`Layer.multiheadAttention` holds them in its state (`parameters`), and the encoder and decoder
+layers of `TorchLean.Transformer` in their records.
 
-The operation order is projection, head splitting, scaled dot products, masked softmax,
-probability dropout, value aggregation, and output projection. Dropout therefore removes
-individual query/key contributions before values are mixed. With `dropout? = some p` in training,
-the probabilities are multiplied by `functional.dropout` of ones: `1 / (1 - p)` where a key is kept,
-`+0` where it is dropped and everywhere when `p = 1`. A kept probability `w` thus becomes the
-rounded product of `w` and the rounded `1 / (1 - p)`, one rounding more than `Op.dropout`'s
-`w / (1 - p)`, and with `p = 1` a NaN or infinite `w` gives NaN where `Op.dropout` gives `+0`.
+PyTorch analogue: the three blocks of `in_proj_weight` and of `in_proj_bias`, and `out_proj`, of
+`torch.nn.MultiheadAttention`.
+-/
+structure Parameters (T : Shape → Type) (modelWidth heads headWidth : Nat) where
+  /-- Query projection. -/
+  queryWeight : T [heads * headWidth, modelWidth]
+  /-- Key projection. -/
+  keyWeight : T [heads * headWidth, modelWidth]
+  /-- Value projection. -/
+  valueWeight : T [heads * headWidth, modelWidth]
+  /-- Output projection. -/
+  outputWeight : T [modelWidth, heads * headWidth]
+  /-- Bias of the query projection. -/
+  queryBias : Option (T [heads * headWidth]) := none
+  /-- Bias of the key projection. -/
+  keyBias : Option (T [heads * headWidth]) := none
+  /-- Bias of the value projection. -/
+  valueBias : Option (T [heads * headWidth]) := none
+  /-- Bias of the output projection. -/
+  outputBias : Option (T [modelWidth]) := none
+
+/--
+Attention with optional affine projection biases and dropout on softmax probabilities: the `n`
+rows of `query` attend over the `keys` rows of `keyValue`, and `mask` allows the score entries
+`(row, key)` where it is `true`. Self-attention passes the same input as both; cross-attention, as
+in the decoder `Transformer.DecoderLayer.forward`, the queries' stream and the memory.
+
+The operation order is projection (`functional.linear` with the optional bias), head splitting,
+RoPE of the queries and keys when `rope` holds the cosine and sine tables of the query positions
+and of the key positions, scaled dot products, masked softmax, probability dropout, value
+aggregation, and output projection (`functional.linear` again). Dropout therefore removes
+individual query/key contributions before values are mixed. The softmax, the dropout and the value
+aggregation are `functional.attentionFromScores`: with `dropout? = some p` in training and
+`p ≠ 0`, `functional.dropout` of the probabilities themselves, so a kept probability `w` becomes
+`w / (1 - p)`, rounded once, and every probability is `+0` when `p = 1`, NaN or infinite ones
+included.
+
+The scores are the dot products times `scale`, by default
+`1 / Attention.scaleDenominator headWidth`, the inverse square root of the head width; T5 passes
+`scale := some 1`. `scoreBias` is added to the scores of every batch row before the mask and the
+softmax, as T5 adds its relative position bias.
 -/
 def forward {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
-    {batch n modelWidth heads headWidth : Nat}
+    {batch n keys modelWidth heads headWidth : Nat}
     (queryWeight keyWeight valueWeight :
-      Ref (m := m) (α := α) [modelWidth, heads * headWidth])
-    (outputWeight : Ref (m := m) (α := α) [heads * headWidth, modelWidth])
+      Ref (m := m) (α := α) [heads * headWidth, modelWidth])
+    (outputWeight : Ref (m := m) (α := α) [modelWidth, heads * headWidth])
     (queryBias keyBias valueBias : Option (Ref (m := m) (α := α) [heads * headWidth]))
     (outputBias : Option (Ref (m := m) (α := α) [modelWidth]))
     (dropout? : Option Float)
-    (input : Ref (m := m) (α := α) [batch, n, modelWidth])
-    (mask : Option (Tensor Bool [n, n])) (seed : Nat) (training : Bool) :
+    (query : Ref (m := m) (α := α) [batch, n, modelWidth])
+    (keyValue : Ref (m := m) (α := α) [batch, keys, modelWidth])
+    (mask : Option (Tensor Bool [n, keys])) (seed : Nat) (training : Bool)
+    (rope : Option
+      ((Ref (m := m) (α := α) [n, headWidth] × Ref (m := m) (α := α) [n, headWidth]) ×
+        (Ref (m := m) (α := α) [keys, headWidth] × Ref (m := m) (α := α) [keys, headWidth])) :=
+      none)
+    (scoreBias : Option (Ref (m := m) (α := α) [heads, n, keys]) := none)
+    (scale : Option α := none) :
     m (Ref (m := m) (α := α) [batch, n, modelWidth]) := do
-  let project := fun
-      (weight : Ref (m := m) (α := α) [modelWidth, heads * headWidth])
-      (bias : Option (Ref (m := m) (α := α) [heads * headWidth])) => do
-    let projected ← Ops.apply (m := m) (α := α)
-        (.matmul (batchA := [batch]) (batchB := []) (batch := [batch]) (m := n) (n := modelWidth)
-          (p := heads * headWidth) false false (fun h => nomatch h) (fun h => nomatch h)
-          Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (input, weight, ())
-    let affine ← match bias with
-      | none => pure projected
-      | some bias => do
-          let broadcast ← Ops.apply (m := m) (α := α)
-              (.broadcast (s := [heads * headWidth]) (t := [batch, n, heads * headWidth])
-                (Shape.BroadcastTo.proof).dims (Shape.BroadcastTo.proof).broadcastDims) (bias, ())
-          Ops.apply (m := m) (α := α)
-              (.add (s := [batch, n, heads * headWidth])) (projected, broadcast, ())
+  let project {length : Nat} (input : Ref (m := m) (α := α) [batch, length, modelWidth])
+      (weight : Ref (m := m) (α := α) [heads * headWidth, modelWidth])
+      (bias : Option (Ref (m := m) (α := α) [heads * headWidth])) :
+      m (Ref (m := m) (α := α) [batch, heads, length, headWidth]) := do
+    let affine ← functional.linear (m := m) (α := α) (leadingShape := [batch, length]) input
+      weight bias
     let split ← Ops.apply (m := m) (α := α)
-        (.reshape (s := [batch, n, heads * headWidth]) (t := [batch, n, heads, headWidth])
-          (by simp)) (affine, ())
+        (.reshape (s := [batch, length, heads * headWidth])
+          (t := [batch, length, heads, headWidth]) (by simp)) (affine, ())
     Ops.apply (m := m) (α := α)
-        (.permute (s := [batch, n, heads, headWidth])
-          (Shape.adjacentSwap [batch, n, heads, headWidth] 1)
-          (Shape.swapAdjacentAtDepth [batch, n, heads, headWidth] 1) (by tensor_shape)) (split, ())
-  let query ← project queryWeight queryBias
-  let key ← project keyWeight keyBias
-  let value ← project valueWeight valueBias
-  let ones ← Ops.const (m := m) (α := α) (Tensor.full [batch, heads, n, n] (1 : α))
-  let multiplier ← match dropout? with
-    | none => pure ones
-    | some p => functional.dropout (m := m) (α := α) (s := [batch, heads, n, n]) ones p
-                  seed training
-  -- `Tensor.attention` with `weights := some multiplier`, in three steps: the key transpose, the
-  -- scaled score product and the weighted softmax product.
+        (.permute (s := [batch, length, heads, headWidth])
+          (Shape.adjacentSwap [batch, length, heads, headWidth] 1)
+          (Shape.swapAdjacentAtDepth [batch, length, heads, headWidth] 1) (by tensor_shape))
+        (split, ())
+  let queries ← project query queryWeight queryBias
+  let key ← project keyValue keyWeight keyBias
+  let value ← project keyValue valueWeight valueBias
+  -- RoPE rotates each head's queries and keys by their positions' angles.
+  let queries ← match rope with
+    | none => pure queries
+    | some ((cos, sin), _) => RoPE.rotate (m := m) (α := α) [batch, heads] cos sin queries
+  let key ← match rope with
+    | none => pure key
+    | some (_, (cos, sin)) => RoPE.rotate (m := m) (α := α) [batch, heads] cos sin key
+  -- The key transpose and the scaled score product, then the softmax, the probability dropout and
+  -- the value product of `functional.attentionFromScores`.
   let keyTranspose ← Ops.apply (m := m) (α := α)
-    (.permute (s := [batch, heads, n, headWidth])
-      (Shape.adjacentSwap [batch, heads, n, headWidth] 2)
-      (Shape.swapAdjacentAtDepth [batch, heads, n, headWidth] 2) (by tensor_shape)) (key, ())
+    (.permute (s := [batch, heads, keys, headWidth])
+      (Shape.adjacentSwap [batch, heads, keys, headWidth] 2)
+      (Shape.swapAdjacentAtDepth [batch, heads, keys, headWidth] 2) (by tensor_shape)) (key, ())
   let scores ← Ops.apply (m := m) (α := α)
     (.scaledMatmul (batchA := [batch, heads]) (batchB := [batch, heads]) (batch := [batch, heads])
-      (m := n) (n := headWidth) (p := n) false false (fun h => nomatch h) (fun h => nomatch h)
+      (m := n) (n := headWidth) (p := keys) false false (fun h => nomatch h) (fun h => nomatch h)
       (Shape.CanBroadcastTo.refl _) (Shape.CanBroadcastTo.refl _))
-    (query, keyTranspose, .data (Ops.dataConst (m := m) (α := α)
-      (Tensor.scalar ((1 : α) / Attention.scaleDenom headWidth))), ())
-  let attended ← Ops.apply (m := m) (α := α)
-    (.attentionFromScores (batch := [batch, heads]) (rows := n) (keys := n) (width := headWidth)
-      mask)
-    (scores, value, multiplier, ())
+    (queries, keyTranspose, .data (Ops.dataConst (m := m) (α := α)
+      (Tensor.scalar (match scale with
+        | none => (1 : α) / Attention.scaleDenominator headWidth
+        | some scale => scale))), ())
+  let scores ← match scoreBias with
+    | none => pure scores
+    | some bias => do
+        let broadcast ← Ops.apply (m := m) (α := α)
+            (.broadcast (s := [heads, n, keys]) (t := [batch, heads, n, keys])
+              (Shape.BroadcastTo.proof).dims (Shape.BroadcastTo.proof).broadcastDims) (bias, ())
+        Ops.apply (m := m) (α := α) (.add (s := [batch, heads, n, keys])) (scores, broadcast, ())
+  let attended ← functional.attentionFromScores (m := m) (α := α) (batch := [batch, heads])
+    (rows := n) (keys := keys) (width := headWidth) scores value mask dropout? seed training
   let tokenMajor ← Ops.apply (m := m) (α := α)
       (.permute (s := [batch, heads, n, headWidth])
         (Shape.adjacentSwap [batch, heads, n, headWidth] 1)
@@ -103,50 +162,129 @@ def forward {α : Type} [Storage α] [Context α]
   let joined ← Ops.apply (m := m) (α := α)
       (.reshape (s := [batch, n, heads, headWidth]) (t := [batch, n, heads * headWidth])
         (by simp)) (tokenMajor, ())
-  let output ← Ops.apply (m := m) (α := α)
-      (.matmul (batchA := [batch]) (batchB := []) (batch := [batch]) (m := n)
-        (n := heads * headWidth) (p := modelWidth) false false (fun h => nomatch h)
-        (fun h => nomatch h) Shape.BroadcastTo.proof Shape.BroadcastTo.proof)
-      (joined, outputWeight, ())
-  match outputBias with
-  | none => pure output
-  | some bias => do
-      let broadcast ← Ops.apply (m := m) (α := α)
-          (.broadcast (s := [modelWidth]) (t := [batch, n, modelWidth])
-            (Shape.BroadcastTo.proof).dims (Shape.BroadcastTo.proof).broadcastDims) (bias, ())
-      Ops.apply (m := m) (α := α) (.add (s := [batch, n, modelWidth]))
-          (output, broadcast, ())
-
-/-- Include one state slot only when the corresponding option is enabled. -/
-def optionalShapes (enabled : Bool) (shape : Shape) : List Shape :=
-  if enabled then [shape] else []
-
-/-- Initial value for an optional state slot, with no placeholder when it is disabled. -/
-def optionalState (enabled : Bool) {shape : Shape} (value : Tensor Float shape) :
-    TensorPack Float (optionalShapes enabled shape) :=
-  match enabled with
-  | true => .cons value .nil
-  | false => .nil
+  functional.linear (m := m) (α := α) (leadingShape := [batch, n]) joined outputWeight outputBias
 
 /--
-The runtime initialization plan of an optional state slot, over the shapes of `optionalShapes`:
-`init` when the option is enabled and nothing otherwise.
+Self-attention of `input` with the options of `forward`: the registered `multiheadAttention`
+operator (through `functional.multiheadAttention`) when there are no input biases, dropout, RoPE,
+score bias or scale and the sequence is not empty, and `forward` with `input` as the query and the
+key-value stream otherwise. `Layer.multiheadAttention` and the encoder and decoder layers of
+`TorchLean.Transformer` run it, so that the choice is made in one place. Over `ℝ`,
+`forward_eq_multiheadAttention` proves that the two paths agree where both apply.
 -/
-def optionalInit (enabled : Bool) (shape : Shape) (init : Init.Source) :
-    Init.Plan (optionalShapes enabled shape) :=
-  match enabled with
-  | true => .cons init .nil
-  | false => .nil
+def selfAttention {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {batch n modelWidth heads headWidth : Nat}
+    (parameters : Parameters (Ref (m := m) (α := α)) modelWidth heads headWidth)
+    (dropout? : Option Float)
+    (input : Ref (m := m) (α := α) [batch, n, modelWidth])
+    (mask : Option (Tensor Bool [n, n])) (seed : Nat) (training : Bool)
+    (rope : Option (Ref (m := m) (α := α) [n, headWidth] × Ref (m := m) (α := α) [n, headWidth]) :=
+      none)
+    (scoreBias : Option (Ref (m := m) (α := α) [heads, n, n]) := none)
+    (scale : Option α := none) :
+    m (Ref (m := m) (α := α) [batch, n, modelWidth]) :=
+  if hN : n ≠ 0 ∧ parameters.queryBias.isNone ∧ parameters.keyBias.isNone ∧
+      parameters.valueBias.isNone ∧ dropout?.isNone ∧ rope.isNone ∧ scoreBias.isNone ∧
+      scale.isNone then
+    functional.multiheadAttention (m := m) (α := α)
+      (leadingShape := [batch]) (n := n) (numHeads := heads)
+      (dModel := modelWidth) (headDim := headWidth) (hN := hN.1)
+      parameters.queryWeight parameters.keyWeight parameters.valueWeight parameters.outputWeight
+      input (mask := mask) (outputBias := parameters.outputBias)
+  else
+    forward (m := m) (α := α) (batch := batch) (n := n) (modelWidth := modelWidth)
+      (heads := heads) (headWidth := headWidth)
+      parameters.queryWeight parameters.keyWeight parameters.valueWeight parameters.outputWeight
+      parameters.queryBias parameters.keyBias parameters.valueBias parameters.outputBias
+      dropout? input input mask seed training
+      (rope := rope.map fun tables => (tables, tables)) (scoreBias := scoreBias) (scale := scale)
+
+/-- The first axis of `x` split into its `keyValueHeads` heads, `headWidth` wide, and each head
+repeated for the `groups` query heads that share it, at every index of the trailing shape `trail`
+(`[columns]` for a weight, `[]` for a bias): `torch.repeat_interleave(x.view(keyValueHeads,
+headWidth, *trail), groups, dim=0).view(heads * headWidth, *trail)`. -/
+def repeatHeads {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {keyValueHeads groups heads headWidth : Nat} (trail : Shape)
+    (h : keyValueHeads * groups = heads)
+    (x : Ref (m := m) (α := α) ((keyValueHeads * headWidth) :: trail)) :
+    m (Ref (m := m) (α := α) ((heads * headWidth) :: trail)) := do
+  let split ← Ops.apply (m := m) (α := α)
+    (.reshape (s := (keyValueHeads * headWidth) :: trail)
+      (t := [keyValueHeads, 1, headWidth * trail.size]) (by simp [Nat.mul_assoc])) (x, ())
+  let repeated ← Ops.apply (m := m) (α := α)
+    (.broadcast (s := [keyValueHeads, 1, headWidth * trail.size])
+      (t := [keyValueHeads, groups, headWidth * trail.size])
+      (Shape.BroadcastTo.proof).dims (Shape.BroadcastTo.proof).broadcastDims) (split, ())
+  Ops.apply (m := m) (α := α)
+    (.reshape (s := [keyValueHeads, groups, headWidth * trail.size])
+      (t := (heads * headWidth) :: trail)
+      (by subst h; simp [Nat.mul_assoc])) (repeated, ())
 
 /--
-Split one optional slot off a reference list: `some` of its reference when the slot is enabled and
-`none` otherwise, together with the references after it.
+The state shapes of `Layer.multiheadAttention` with `keyValueHeads` key and value heads: the query,
+key, value and output weights, then with `inputBias` the query, key and value biases, with
+`outputBias` the output bias, and with `rotary` the RoPE cosine and sine tables of the `length`
+positions.
 -/
-def takeOptional {Ref : Shape → Type} (enabled : Bool) (shape : Shape) {rest : List Shape} :
-    Pack Ref (optionalShapes enabled shape ++ rest) → Option (Ref shape) × Pack Ref rest :=
-  match enabled with
-  | true => fun (.cons value remaining) => (some value, remaining)
-  | false => fun remaining => (none, remaining)
+def stateShapes (length modelWidth heads headWidth keyValueHeads : Nat)
+    (inputBias outputBias rotary : Bool) : List Shape :=
+  [[heads * headWidth, modelWidth], [keyValueHeads * headWidth, modelWidth],
+    [keyValueHeads * headWidth, modelWidth], [modelWidth, heads * headWidth]] ++
+  (optionalShapes inputBias [heads * headWidth] ++
+  (optionalShapes inputBias [keyValueHeads * headWidth] ++
+  (optionalShapes inputBias [keyValueHeads * headWidth] ++
+  (optionalShapes outputBias [modelWidth] ++
+  (optionalShapes rotary [length, headWidth] ++
+  (optionalShapes rotary [length, headWidth] ++ []))))))
+
+/--
+The parameters in the state `state` of `Layer.multiheadAttention`, and its RoPE tables, with each
+key and value head repeated for the `heads / keyValueHeads` query heads that share it
+(`repeatHeads`). It is `none` when `keyValueHeads` does not divide `heads`, which the layer's
+`validateConfig` rejects.
+-/
+def parameters {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    (length modelWidth heads headWidth keyValueHeads : Nat) (inputBias outputBias rotary : Bool)
+    (state : Pack (fun shape => Ref (m := m) (α := α) shape)
+      (stateShapes length modelWidth heads headWidth keyValueHeads inputBias outputBias rotary)) :
+    m (Option (Parameters (Ref (m := m) (α := α)) modelWidth heads headWidth ×
+      Option (Ref (m := m) (α := α) [length, headWidth] ×
+        Ref (m := m) (α := α) [length, headWidth]))) := do
+  let .cons queryWeight (.cons keyWeight (.cons valueWeight (.cons outputWeight extra))) := state
+  let (queryBias, extra) := takeOptional inputBias [heads * headWidth] extra
+  let (keyBias, extra) := takeOptional inputBias [keyValueHeads * headWidth] extra
+  let (valueBias, extra) := takeOptional inputBias [keyValueHeads * headWidth] extra
+  let (outputBias, extra) := takeOptional outputBias [modelWidth] extra
+  let (cosine, extra) := takeOptional rotary [length, headWidth] extra
+  let (sine, _) := takeOptional rotary [length, headWidth] extra
+  let rope := match cosine, sine with
+    | some cosine, some sine => some (cosine, sine)
+    | _, _ => none
+  let groups := heads / keyValueHeads
+  if hGroups : keyValueHeads * groups = heads then
+    if hSame : keyValueHeads = heads then
+      have hWeight : [keyValueHeads * headWidth, modelWidth] = [heads * headWidth, modelWidth] := by
+        rw [hSame]
+      have hBias : [keyValueHeads * headWidth] = [heads * headWidth] := by
+        rw [hSame]
+      pure (some
+        ({ queryWeight, outputWeight, queryBias, outputBias,
+           keyWeight := Ref.cast hWeight keyWeight, valueWeight := Ref.cast hWeight valueWeight,
+           keyBias := keyBias.map (Ref.cast hBias), valueBias := valueBias.map (Ref.cast hBias) },
+          rope))
+    else do
+      let keyWeight ← repeatHeads (m := m) (α := α) [modelWidth] hGroups keyWeight
+      let valueWeight ← repeatHeads (m := m) (α := α) [modelWidth] hGroups valueWeight
+      let keyBias ← keyBias.mapM (repeatHeads (m := m) (α := α) [] hGroups)
+      let valueBias ← valueBias.mapM (repeatHeads (m := m) (α := α) [] hGroups)
+      pure (some
+        ({ queryWeight, keyWeight, valueWeight, outputWeight, queryBias, keyBias, valueBias,
+           outputBias }, rope))
+  else
+    pure none
 
 /-- The initializations of the attention weights: `weight?` for the query, key and value weights
 and `output?`, then `weight?`, for the output weight, each Xavier uniform by default. -/
@@ -155,72 +293,97 @@ def initializations (modelWidth projectionWidth : Nat) (weight? output? : Option
   (weight?.getD (.xavierUniform modelWidth projectionWidth),
     (output?.orElse fun _ => weight?).getD (.xavierUniform projectionWidth modelWidth))
 
-end Attention
+end MultiheadAttention
 
 /--
-Configurable affine self-attention with optional probability dropout.
+Configurable affine self-attention with optional probability dropout, RoPE and grouped-query
+attention.
 
 The first four state slots are `queryWeight, keyWeight, valueWeight, outputWeight`. With
-`inputBias` the slots `queryBias, keyBias, valueBias` follow, and with `outputBias` the slot
-`outputBias` comes last. Disabled options allocate no state slots. The dropout probability
-`dropout?` is configuration, which `validateConfig` checks, and allocates no state.
+`inputBias` the slots `queryBias, keyBias, valueBias` follow, with `outputBias` the slot
+`outputBias`, and with `ropeOffset? = some offset` the cosine and sine tables of `RoPE.cosines`
+and `RoPE.sines` at `offset` and the positive frequency base `ropeBase`, buffers, come last.
+Disabled options allocate no state slots.
+The dropout probability `dropout?` is configuration, which `validateConfig` checks, and allocates
+no state.
 
-The query, key and value weights use `weightInit?`, by default Xavier uniform. The output
-weight uses `outputWeightInit?`, then `weightInit?`, then Xavier uniform. All
+With `keyValueHeadCount` below `headCount`, which it must divide, the key and value projections
+have `keyValueHeadCount` heads, and each is shared by `headCount / keyValueHeadCount` consecutive
+query heads (`MultiheadAttention.repeatHeads`); `keyValueHeadCount = 1` is multi-query attention.
+
+The query, key and value weights use `weightInitialization?`, by default Xavier uniform. The output
+weight uses `outputWeightInitialization?`, then `weightInitialization?`, then Xavier uniform. All
 biases start at zero and consume no initialization seeds.
 -/
-def attention
+def multiheadAttention
     (batchSize sequenceLength modelWidth headCount headWidth : Nat)
-    {sequenceLengthNonzero : sequenceLength ≠ 0}
     (queryWeightSeed keyWeightSeed valueWeightSeed outputWeightSeed : Nat := 0)
     (weightInitialization? : Option Init.Scheme := none)
     (outputWeightInitialization? : Option Init.Scheme := none)
     (mask : Option (Tensor Bool [sequenceLength, sequenceLength]) := none)
     (inputBias outputBias : Bool := false)
-    (dropout? : Option Float := none) (dropoutSeed : Nat := 0) :
+    (dropout? : Option Float := none) (dropoutSeed : Nat := 0)
+    (keyValueHeadCount : Nat := headCount) (ropeOffset? : Option Nat := none)
+    (ropeBase : Rat := 10000) :
     Layer [batchSize, sequenceLength, modelWidth] [batchSize, sequenceLength, modelWidth] :=
   let projectionWidth := headCount * headWidth
-  let projectionWeightShape : Shape := [modelWidth, projectionWidth]
-  let outputWeightShape : Shape := [projectionWidth, modelWidth]
+  let keyValueWidth := keyValueHeadCount * headWidth
+  let projectionWeightShape : Shape := [projectionWidth, modelWidth]
+  let keyValueWeightShape : Shape := [keyValueWidth, modelWidth]
+  let outputWeightShape : Shape := [modelWidth, projectionWidth]
   let (projectionInitialization, outputInitialization) :=
-    Attention.initializations modelWidth projectionWidth weightInitialization?
+    MultiheadAttention.initializations modelWidth projectionWidth weightInitialization?
       outputWeightInitialization?
+  let keyValueInitialization :=
+    (MultiheadAttention.initializations modelWidth keyValueWidth weightInitialization?
+      outputWeightInitialization?).1
   let weightShapes :=
-    [projectionWeightShape, projectionWeightShape, projectionWeightShape, outputWeightShape]
-  let weightState : TensorPack Float weightShapes :=
-    .cons (Init.tensor projectionInitialization (seed := queryWeightSeed)) <|
-    .cons (Init.tensor projectionInitialization (seed := keyWeightSeed)) <|
-    .cons (Init.tensor projectionInitialization (seed := valueWeightSeed)) <|
-    .cons (Init.tensor outputInitialization (seed := outputWeightSeed)) .nil
+    [projectionWeightShape, keyValueWeightShape, keyValueWeightShape, outputWeightShape]
   let weightInit : Init.Plan weightShapes :=
     .cons (Init.Source.scheme projectionInitialization queryWeightSeed) <|
-    .cons (Init.Source.scheme projectionInitialization keyWeightSeed) <|
-    .cons (Init.Source.scheme projectionInitialization valueWeightSeed) <|
+    .cons (Init.Source.scheme keyValueInitialization keyWeightSeed) <|
+    .cons (Init.Source.scheme keyValueInitialization valueWeightSeed) <|
     .cons (Init.Source.scheme outputInitialization outputWeightSeed) .nil
   let projectionShape : Shape := [headCount * headWidth]
+  let keyValueShape : Shape := [keyValueHeadCount * headWidth]
   let outputShape : Shape := [modelWidth]
+  let angleShape : Shape := [sequenceLength, headWidth]
+  let rotary := ropeOffset?.isSome
   let extraShapes :=
-    Attention.optionalShapes inputBias projectionShape ++
-    (Attention.optionalShapes inputBias projectionShape ++
-    (Attention.optionalShapes inputBias projectionShape ++
-    (Attention.optionalShapes outputBias outputShape ++ [])))
-  let projectionBias :=
-    Attention.optionalState inputBias (Tensor.zeros (α := Float) projectionShape)
-  let extraState : TensorPack Float extraShapes :=
-    projectionBias.append <| projectionBias.append <| projectionBias.append <|
-      (Attention.optionalState outputBias (Tensor.zeros (α := Float) outputShape)).append .nil
-  let projectionBiasInit := Attention.optionalInit inputBias projectionShape (.scheme .zeros)
+    optionalShapes inputBias projectionShape ++
+    (optionalShapes inputBias keyValueShape ++
+    (optionalShapes inputBias keyValueShape ++
+    (optionalShapes outputBias outputShape ++
+    (optionalShapes rotary angleShape ++
+    (optionalShapes rotary angleShape ++ [])))))
+  let cosines := RoPE.cosines sequenceLength headWidth (ropeOffset?.getD 0) ropeBase
+  let sines := RoPE.sines sequenceLength headWidth (ropeOffset?.getD 0) ropeBase
   let extraInit : Init.Plan extraShapes :=
-    projectionBiasInit.append <| projectionBiasInit.append <| projectionBiasInit.append <|
-      (Attention.optionalInit outputBias outputShape (.scheme .zeros)).append .nil
+    (optionalInit inputBias projectionShape (.scheme .zeros)).append <|
+    (optionalInit inputBias keyValueShape (.scheme .zeros)).append <|
+    (optionalInit inputBias keyValueShape (.scheme .zeros)).append <|
+    (optionalInit outputBias outputShape (.scheme .zeros)).append <|
+    (optionalInit rotary angleShape (.tensor cosines)).append <|
+    (optionalInit rotary angleShape (.tensor sines)).append .nil
+  let extraRoles : StateRoles extraShapes :=
+    (optionalRole inputBias projectionShape .trainable).append <|
+    (optionalRole inputBias keyValueShape .trainable).append <|
+    (optionalRole inputBias keyValueShape .trainable).append <|
+    (optionalRole outputBias outputShape .trainable).append <|
+    (optionalRole rotary angleShape .buffer).append <|
+    (optionalRole rotary angleShape .buffer).append .nil
   { kind := s!"MultiHeadAttention(heads={headCount}, headWidth={headWidth}, " ++
-      s!"inputBias={inputBias}, outputBias={outputBias})"
-    stateShapes := weightShapes ++ extraShapes
-    initState := weightState.append extraState
-    runtimeInit := some (weightInit.append extraInit)
-    requiresGrad := #[true, true, true, true] ++
-      (if inputBias then #[true, true, true] else #[]) ++
-      (if outputBias then #[true] else #[])
+      s!"inputBias={inputBias}, outputBias={outputBias}" ++
+      (if keyValueHeadCount = headCount then "" else s!", keyValueHeads={keyValueHeadCount}") ++
+      (match ropeOffset? with
+        | none => ""
+        | some offset =>
+            s!", ropeOffset={offset}" ++
+              (if ropeBase = 10000 then "" else s!", ropeBase={ropeBase}")) ++ ")"
+    stateShapes := MultiheadAttention.stateShapes sequenceLength modelWidth headCount headWidth
+      keyValueHeadCount inputBias outputBias rotary
+    init := weightInit.append extraInit
+    roles := (StateRoles.all .trainable (ss := weightShapes)).append extraRoles
     validateConfig := do
       if modelWidth = 0 then
         throw "Attention: model width must be positive"
@@ -228,41 +391,38 @@ def attention
         throw "Attention: head count must be positive"
       if headWidth = 0 then
         throw "Attention: head width must be positive"
+      if keyValueHeadCount = 0 || headCount % keyValueHeadCount != 0 then
+        throw <| s!"Attention: key-value head count {keyValueHeadCount} must be positive and " ++
+          s!"divide the head count {headCount}"
       projectionInitialization.validate
       outputInitialization.validate
+      keyValueInitialization.validate
       match dropout? with
       | none => pure ()
       | some probability =>
-          unless functional.inUnitInterval probability do
+          unless functional.isInUnitInterval probability do
             throw <| "MultiHeadAttention: dropout probability must be finite and in [0, 1], " ++
               s!"got {probability}"
+      if rotary && ropeBase ≤ 0 then
+        throw s!"MultiHeadAttention: RoPE base must be positive, got {ropeBase}"
     forward := fun mode {α} _ _ => fun {m} _ _ =>
       CurriedRef.curry
         (Ref := fun shape => Ref (m := m) (α := α) shape)
-        (ss := (weightShapes ++ extraShapes) ++ [[batchSize, sequenceLength, modelWidth]])
+        (ss := MultiheadAttention.stateShapes sequenceLength modelWidth headCount headWidth
+          keyValueHeadCount inputBias outputBias rotary ++
+          [[batchSize, sequenceLength, modelWidth]])
         (β := m (Ref (m := m) (α := α) [batchSize, sequenceLength, modelWidth]))
         fun arguments => do
           let (state, input) := Pack.unsnoc arguments
-          let .cons queryWeight (.cons keyWeight (.cons valueWeight (.cons outputWeight extra))) :=
-            state
-          let (queryBias, extra) := Attention.takeOptional inputBias projectionShape extra
-          let (keyBias, extra) := Attention.takeOptional inputBias projectionShape extra
-          let (valueBias, extra) := Attention.takeOptional inputBias projectionShape extra
-          let (outputBias, _) := Attention.takeOptional outputBias outputShape extra
-          -- Without input biases or dropout the layer is the registered `multiheadAttention`
-          -- operator (through `functional.attention`); otherwise the composed `Attention.forward`.
-          if !inputBias && dropout?.isNone then
-            functional.attention (m := m) (α := α)
-              (leadingShape := [batchSize]) (n := sequenceLength) (numHeads := headCount)
-              (dModel := modelWidth) (headDim := headWidth) (hN := sequenceLengthNonzero)
-              queryWeight keyWeight valueWeight outputWeight input (mask := mask)
-              (outputBias := outputBias)
-          else
-            Attention.forward (m := m) (α := α)
-              (batch := batchSize) (n := sequenceLength) (modelWidth := modelWidth)
-              (heads := headCount) (headWidth := headWidth)
-              queryWeight keyWeight valueWeight outputWeight queryBias keyBias valueBias
-              outputBias dropout? input mask dropoutSeed (mode == .train) }
+          match ← MultiheadAttention.parameters (m := m) (α := α) sequenceLength modelWidth
+              headCount headWidth keyValueHeadCount inputBias outputBias rotary state with
+          | some (parameters, rope) =>
+              MultiheadAttention.selfAttention (m := m) (α := α)
+                (batch := batchSize) (n := sequenceLength) parameters dropout? input mask
+                dropoutSeed (mode == .train) (rope := rope)
+          | none =>
+              Ops.const (m := m) (α := α)
+                (Tensor.zeros [batchSize, sequenceLength, modelWidth]) }
 
 end nn.Layer
 end TorchLean

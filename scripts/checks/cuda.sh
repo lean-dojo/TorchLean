@@ -27,7 +27,7 @@ NaN encoding differences are counted separately. A finite sweep is validation, n
 The C++ harness batches add/mul/div and raw IEEE sqrt through ATen. It also checks the
 production C ABI, including each FMA case through scalar AXPY (a generated fma kernel), with
 ATen addcmul(value=1) as an independent oracle.
-Buffer.sqrt is checked separately with its specified nonpositive-to-zero selection.
+Buffer.sqrt .clampNegative is checked separately with its specified nonpositive-to-zero selection.
 FMA cancellation/double-rounding, staged Adam and noAutograd regressions run as well.
 
 Required paths (or set the corresponding environment variables):

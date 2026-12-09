@@ -26,12 +26,13 @@ summary and writes the selected `TrainLog` JSON. It writes no reconstructed imag
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.Autoencoder
+namespace TorchLeanExamples.Models.Generative.Autoencoder
+open TorchLean
+open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
-def exeName : String := "autoencoder"
+def subcommand : String := "autoencoder"
 
 /-- Default JSON loss-curve path for this command. -/
 def defaultLogPath : System.FilePath := Training.artifactPath "autoencoder"
@@ -46,44 +47,41 @@ abbrev modelConfig : nn.Generative.Config :=
 def batchSize : Nat := 1
 
 /-- Input shape `[batchSize, 16]`: a batch of 16-value CIFAR image prefixes. -/
-abbrev input := modelConfig.dataShape [batchSize]
+abbrev inputShape := modelConfig.dataShape [batchSize]
 
 /-- Target shape, equal to `input` because the target is the input itself. -/
-abbrev output := modelConfig.dataShape [batchSize]
+abbrev outputShape := modelConfig.dataShape [batchSize]
 
 /--
 Trainable dense autoencoder: the public `nn.Generative.autoencoder` backbone with a sigmoid
 on its output. The command chooses the dataset, optimizer, runtime options and log path.
 -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.Sequential![
     nn.Generative.autoencoder modelConfig [batchSize],
     nn.op .sigmoid
   ]
 
 /-- One-sample dataset whose input and target are the same 16-value CIFAR vector. -/
-def data (flags : Training.Options NPY.Options) (seed : Nat) :
-    Trainer.Dataset input output :=
-  RealData.cifarFeatureDataset batchSize modelConfig exeName
+def dataset (flags : Options.Training Options.NPY) (seed : Nat) :
+    Data.Dataset inputShape outputShape :=
+  RealData.cifarFeatureDataset batchSize modelConfig subcommand
     (fun tensor ↦ { input := tensor, target := tensor })
-    flags.data.xPath flags.data.yPath flags.data.nRows seed
+    flags.data seed
 
 /-- Check that the CIFAR-10 image and label files exist, then train the autoencoder with Adam at
 the `--lr` learning rate and mean squared error. -/
-def train (runtime : Session.Config) (flags : Training.Options NPY.Options) :
-    IO (Trainer.Result input output) := do
-  Data.requirePairedFiles exeName
-    "CIFAR-10 images" flags.data.xPath
-    "CIFAR-10 labels" flags.data.yPath
-    RealData.missingCifarHint
+def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
+    IO (Trainer.TrainedModel inputShape outputShape) := do
+  RealData.cifar10.requireFiles subcommand flags.data
   let trainer :=
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := mse }
+          objective := .mse }
   trainer.train
-    (data flags runtime.seed)
-    (flags.training.trainOptions
+    (dataset flags runtime.seed)
+    (flags.training.toTrainOptions
       (logTitle := "Autoencoder CIFAR reconstruction")
       (logNotes := RealData.trainingNotes "cifar10" batchSize flags))
 
@@ -93,10 +91,10 @@ sample `x -> x`, trains for `--steps` steps at learning rate `--lr` (by default 
 prints the training summary and writes the training log.
 -/
 def main (args : List String) : IO UInt32 :=
-  NPY.train exeName args
-    (fun rest => Training.Options.parse exeName rest defaultLogPath 10 1e-3
-      (parseData := RealData.parseCifar))
-    (Training.banner exeName "CIFAR vector reconstruction")
+  NPY.train subcommand args
+    (fun rest => Options.Training.parse subcommand rest defaultLogPath 10 1e-3
+      (parseData := RealData.parseCIFAR))
+    (Training.banner subcommand "CIFAR vector reconstruction")
     train (fun result => result.printSummary)
 
-end TorchLean.Examples.Autoencoder
+end TorchLeanExamples.Models.Generative.Autoencoder

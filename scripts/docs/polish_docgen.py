@@ -218,6 +218,36 @@ def repair_source_file_links(docs: Path) -> None:
             page.write_text(updated, encoding="utf-8")
 
 
+# The site pages every generated page links to, after its link to the API index.
+SITE_LINKS = (("installation/", "Installation"), ("blueprint/", "Guide"), ("examples/", "Examples"),
+              ("graphs/", "Graphs"))
+EMPTY_SITE_LINKS = '<div class="tl-docsite-links" aria-label="TorchLean site links"></div>'
+SITE_LINKS_BLOCK = re.compile(r'<div class="tl-docsite-links"[^>]*>.*?</div>', re.S)
+
+
+def refresh_site_links(docs: Path) -> None:
+    """Write the cross-site links of every generated page from `SITE_LINKS`.
+
+    The landing page links to the site's home, every other page to the API index; each link is
+    relative to the page. An existing block is replaced, so documentation generated before a site
+    page was added or removed links to the current pages.
+    """
+    for path in docs.rglob("*.html"):
+        text = path.read_text(encoding="utf-8")
+        if "tl-docsite-links" not in text:
+            continue
+        depth = len(path.relative_to(docs).parent.parts)
+        docs_root = "../" * depth if depth else "./"
+        site_root = docs_root + "../"
+        first = ('<a href="../">Home</a>' if path == docs / "index.html"
+                 else f'<a href="{docs_root}index.html">Docs Home</a>')
+        links = "".join(f'<a href="{site_root}{href}">{label}</a>' for href, label in SITE_LINKS)
+        block = f'<div class="tl-docsite-links" aria-label="TorchLean site links">{first}{links}</div>'
+        updated = SITE_LINKS_BLOCK.sub(lambda _: block, text)
+        if updated != text:
+            path.write_text(updated, encoding="utf-8")
+
+
 def write_index(docs: Path) -> None:
     """Replace DocGen's default index with a TorchLean-specific API index.
 
@@ -252,14 +282,7 @@ def write_index(docs: Path) -> None:
   <input id="nav_toggle" type="checkbox">
   <header>
     <h1><label for="nav_toggle"></label><span>TorchLean API</span></h1>
-    <div class="tl-docsite-links" aria-label="TorchLean site links">
-      <a href="../">Home</a>
-      <a href="../installation/">Installation</a>
-      <a href="../blueprint/">Guide</a>
-      <a href="../examples/">Examples</a>
-      <a href="../graphs/">Graphs</a>
-      <a href="../tools/">Tools</a>
-    </div>
+    <div class="tl-docsite-links" aria-label="TorchLean site links"></div>
     <button class="tl-doc-theme-toggle" type="button" data-doc-theme-toggle aria-label="Use dark theme" title="Use dark theme">Dark</button>
     <form id="search_form">
       <input type="text" name="q" autocomplete="off" placeholder="Search declarations">
@@ -304,10 +327,10 @@ def write_index(docs: Path) -> None:
         <span>TorchLean.Verify.Capture.Error</span>
         <p>Concrete numerical certificates for captured programs.</p>
       </a>
-      <a class="tl-api-card" href="./TorchLean/Verify/Floats/FP32.html">
+      <a class="tl-api-card" href="./TorchLean/Verify/Floats/Rounded.html">
         <strong>Use FloatLib formats</strong>
-        <span>TorchLean.Verify.Floats.FP32</span>
-        <p>The rounded-real binary32 specialization of FloatLib's NF model.</p>
+        <span>TorchLean.Verify.Floats.Rounded</span>
+        <p>FloatLib's NF model on the grid of a binary format.</p>
       </a>
     </section>
 
@@ -432,17 +455,8 @@ def rename_docgen_header(docs: Path) -> None:
                 1,
             )
         if "tl-docsite-links" not in updated and '<h2 class="header_filename' in updated:
-            links = (
-                '<div class="tl-docsite-links" aria-label="TorchLean site links">'
-                f'<a href="{docs_root}index.html">Docs Home</a>'
-                f'<a href="{site_root}installation/">Installation</a>'
-                f'<a href="{site_root}blueprint/">Guide</a>'
-                f'<a href="{site_root}examples/">Examples</a>'
-                f'<a href="{site_root}graphs/">Graphs</a>'
-                f'<a href="{site_root}tools/">Tools</a>'
-                "</div>"
-            )
-            updated = updated.replace('<h2 class="header_filename', links + '<h2 class="header_filename', 1)
+            updated = updated.replace('<h2 class="header_filename',
+                                      EMPTY_SITE_LINKS + '<h2 class="header_filename', 1)
 
         if "data-doc-theme-toggle" not in updated and '<h2 class="header_filename' in updated:
             theme_button = (
@@ -534,6 +548,23 @@ def polish_importgraph(page: Path) -> None:
     if 'name="viewport"' not in html:
         html = html.replace("</head>",
                             '<meta name="viewport" content="width=device-width, initial-scale=1">\n</head>', 1)
+    # The page's icon is TorchLean's: the first icon link of the head becomes it and any other is
+    # dropped, so a second run leaves the page as it is. A head without one gets it at its end.
+    icon = '<link rel="icon" href="../assets/media/brand/torchlean-logo.png" type="image/png">'
+    head, end, rest = html.partition("</head>")
+    kept = False
+
+    def replace_icon(match: re.Match[str]) -> str:
+        nonlocal kept
+        rel = re.search(r"""\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", match[2],
+                        re.IGNORECASE)
+        if rel is None or "icon" not in (rel[1] or rel[2] or rel[3]).lower().split():
+            return match[0]
+        first, kept = not kept, True
+        return match[1] + icon + match[3] if first else ""
+
+    head = re.sub(r"([ \t]*)(<link\b[^>]*>)(\n?)", replace_icon, head, flags=re.IGNORECASE)
+    html = head + ("" if kept else icon + "\n") + end + rest
     if 'id="torchlean-importgraph-controls"' not in html:
         controls = """<style id="torchlean-importgraph-controls">
     @media (max-width: 700px) {
@@ -555,9 +586,14 @@ def main() -> None:
     outputs = parser.add_mutually_exclusive_group()
     outputs.add_argument("--docs", default="home_page/docs", help="DocGen output directory")
     outputs.add_argument("--importgraph", type=Path, help="generated importgraph HTML page")
+    outputs.add_argument("--site-links", type=Path,
+                         help="rewrite only the cross-site links of a DocGen output directory")
     args = parser.parse_args()
     if args.importgraph is not None:
         polish_importgraph(args.importgraph)
+        return
+    if args.site_links is not None:
+        refresh_site_links(args.site_links.resolve())
         return
     docs = Path(args.docs).resolve()
     if not docs.exists():
@@ -569,6 +605,7 @@ def main() -> None:
     append_style(docs)
     add_nav_hint(docs)
     rename_docgen_header(docs)
+    refresh_site_links(docs)
     rewrite_floatlib_profile_link(docs)
     repair_source_file_links(docs)
     configure_math_runtime(docs)

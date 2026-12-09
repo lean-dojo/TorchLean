@@ -21,7 +21,7 @@ The derivative in one entry is a seeded tangent. `Expr.seed` replaces the tangen
 tangent expression by constants: the tangent of input `j` is one at address `a` and zero
 elsewhere, and the tangents of the other inputs are zero. `Expr.eval_seed` shows that the seeded
 expression computes the expression with these tangent inputs (`Reader.seed`), and
-`Expr.evaluate_gradient` writes the gradient entry as a fold over the outputs. Each entry runs the
+`Expr.evalAt_gradient` writes the gradient entry as a fold over the outputs. Each entry runs the
 tangent of every output, so a gradient entry costs `n` tangent evaluations, and the gradient of an
 entrywise map of `n` entries costs `n²`.
 
@@ -88,6 +88,13 @@ theorem eval_eq_ok_of_reader (arithmetic : Arithmetic α) {read read' : Reader �
       obtain ⟨a, ha, h⟩ := except_bind_eq_ok.mp h
       rw [hx ha]
       exact h
+  | fma x y z hx hy hz =>
+      simp only [eval] at h ⊢
+      obtain ⟨a, ha, h⟩ := except_bind_eq_ok.mp h
+      obtain ⟨b, hb, h⟩ := except_bind_eq_ok.mp h
+      obtain ⟨c, hc, h⟩ := except_bind_eq_ok.mp h
+      rw [hx ha, hy hb, hz hc]
+      exact h
   | indexBinary op x y hx hy =>
       simp only [eval] at h ⊢
       obtain ⟨a, ha, h⟩ := except_bind_eq_ok.mp h
@@ -142,6 +149,7 @@ def seed (k j : Nat) : {Γ : List Ty} → {t : Ty} → Var Γ .index → Expr α
       else .letIn (seed k j a i) (.scalar 0)
   | _, _, a, .binary op x y => .binary op (seed k j a x) (seed k j a y)
   | _, _, a, .neg x => .neg (seed k j a x)
+  | _, _, a, .fma x y z => .fma (seed k j a x) (seed k j a y) (seed k j a z)
   | _, _, a, .indexBinary op x y => .indexBinary op (seed k j a x) (seed k j a y)
   | _, _, a, .compare op x y => .compare op (seed k j a x) (seed k j a y)
   | _, _, a, .indexCompare op x y => .indexCompare op (seed k j a x) (seed k j a y)
@@ -175,14 +183,17 @@ theorem eval_seed (arithmetic : Arithmetic α) (read : Reader α) (k j : Nat) {�
         | error e => rfl
         | ok b =>
             by_cases hb : b = env.get a
-            · simp [Reader.seed, h₂, hb, Compare.index, Bind.bind, Except.bind, pure, Except.pure]
-            · simp [Reader.seed, h₂, hb, Compare.index, Bind.bind, Except.bind, pure, Except.pure]
+            · simp [Reader.seed, h₂, hb, Compare.isTrueForIndices, Bind.bind,
+                Except.bind, pure, Except.pure]
+            · simp [Reader.seed, h₂, hb, Compare.isTrueForIndices, Bind.bind,
+                Except.bind, pure, Except.pure]
       · simp only [eval, ih]
         cases i.eval arithmetic (read.seed k j (env.get a)) env with
         | error e => rfl
         | ok b => simp [Reader.seed, h₁, h₂]
   | binary op x y hx hy => simp only [seed, eval, hx, hy]
   | neg x hx => simp only [seed, eval, hx]
+  | fma x y z hx hy hz => simp only [seed, eval, hx, hy, hz]
   | indexBinary op x y hx hy => simp only [seed, eval, hx, hy]
   | compare op x y hx hy => simp only [seed, eval, hx, hy]
   | indexCompare op x y hx hy => simp only [seed, eval, hx, hy]
@@ -192,14 +203,14 @@ theorem eval_seed (arithmetic : Arithmetic α) (read : Reader α) (k j : Nat) {�
 
 /-- Entry `a` of the gradient kernel folds over the outputs `i < n`, adding the cotangent of
 output `i` times the tangent of output `i` with the seeded reader of address `a`. -/
-theorem evaluate_gradient (arithmetic : Arithmetic α) (read : Reader α) (k j : Nat) (n : UInt64)
+theorem evalAt_gradient (arithmetic : Arithmetic α) (read : Reader α) (k j : Nat) (n : UInt64)
     (e : Expr α [.index] .scalar) (a : UInt64) :
-    evaluate arithmetic (e.gradient k j n) read a =
+    Expr.evalAt arithmetic (e.gradient k j n) read a =
       iterate (fun i acc => do
         let c ← read k i
-        let t ← evaluate arithmetic (e.tangent k) (read.seed k j a) i
+        let t ← Expr.evalAt arithmetic (e.tangent k) (read.seed k j a) i
         pure (arithmetic.binary .add acc (arithmetic.binary .mul c t))) n.toNat 0 0 := by
-  simp only [evaluate, gradient, eval, eval_seed, eval_rename, Env.get_push_succ,
+  simp only [Expr.evalAt, gradient, eval, eval_seed, eval_rename, Env.get_push_succ,
     Env.get_push_zero, Env.get_output, Env.pull_foldIndex, bind_assoc, pure_bind]
   rfl
 
@@ -213,10 +224,8 @@ and only the first `n` cotangent entries enter the sum, so a longer cotangent is
 def Program.gradient [OfNat α 0] [OfNat α 1] (program : Program α) (k j : Nat) (n : UInt64) :
     Program α where
   scalar := program.scalar
-  arithmetic := program.arithmetic
-  reference := evaluate program.arithmetic (program.expression.gradient k j n)
+  reference := Expr.evalAt program.scalar.arithmetic (program.expression.gradient k j n)
   expression := program.expression.gradient k j n
-  correct _ _ := rfl
-  native := program.native
+  evalAt_eq_reference _ _ := rfl
 
 end TorchLean.Kernel

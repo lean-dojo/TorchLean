@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import resource
 import signal
 import statistics
@@ -108,18 +109,36 @@ def sha256_file(path, n=16):
     return h.hexdigest()[:n]
 
 
-def source_digest(tree):
-    """sha256 over the paths and contents of the sources that build the executables."""
-    h = hashlib.sha256()
-    top = ["TorchLean", "TorchLeanExamples", "TorchLeanTest", "csrc", "scripts/checks"]
-    files = [f for f in ["lakefile.lean", "lake-manifest.json", "lean-toolchain"]
-             if os.path.isfile(os.path.join(tree, f))]
+# A file or folder that the lakefile builds from: `pkg.dir / "..."` or `srcDir := "..."`.
+LAKE_INPUT = re.compile(r'pkg\.dir / "([^"]+)"|srcDir := "([^"]+)"')
+
+
+def build_inputs(tree):
+    """The files that build the executables, relative to `tree`: the Lake configuration, the
+    library and native sources and every file or folder that the lakefile names as an input."""
+    top = ["TorchLean", "TorchLeanExamples", "TorchLeanTest", "csrc"]
+    lakefile = os.path.join(tree, "lakefile.lean")
+    if os.path.isfile(lakefile):
+        with open(lakefile) as f:
+            top += [a or b for a, b in LAKE_INPUT.findall(f.read())]
+    files = {f for f in ["lakefile.lean", "lake-manifest.json", "lean-toolchain"]
+             if os.path.isfile(os.path.join(tree, f))}
     for t in top:
-        for root, dirs, names in os.walk(os.path.join(tree, t)):
+        path = os.path.join(tree, t)
+        if os.path.isfile(path):
+            files.add(os.path.relpath(path, tree))
+        for root, dirs, names in os.walk(path):
             dirs[:] = sorted(d for d in dirs if d not in (".lake", "__pycache__"))
             for n in sorted(names):
-                files.append(os.path.relpath(os.path.join(root, n), tree))
-    for rel in sorted(files):
+                files.add(os.path.relpath(os.path.join(root, n), tree))
+    return sorted(files)
+
+
+def source_digest(tree):
+    """sha256 over the paths and contents of `build_inputs(tree)`, and their number."""
+    h = hashlib.sha256()
+    files = build_inputs(tree)
+    for rel in files:
         h.update(rel.encode() + b"\0")
         with open(os.path.join(tree, rel), "rb") as f:
             h.update(hashlib.sha256(f.read()).digest())

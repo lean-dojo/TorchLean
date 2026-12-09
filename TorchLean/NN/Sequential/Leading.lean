@@ -31,14 +31,12 @@ private def mapLayerOverAxis (n : Nat) {σ τ : Shape} (layer : Layer σ τ) :
     Layer (Shape.dim n σ) (Shape.dim n τ) :=
   { kind := layer.kind
     stateShapes := layer.stateShapes
-    initState := layer.initState
-    runtimeInit := layer.runtimeInit
-    requiresGrad := layer.requiresGrad
+    init := layer.init
+    roles := layer.roles
     validateConfig := layer.validateConfig
-    updatesBuffersInForward := layer.updatesBuffersInForward
-    updateBuffers := layer.updateBuffers.map fun update mode {_α} _ _ state input =>
+    bufferEffect := layer.bufferEffect.mapUpdate fun update {_α} _ _ state input =>
       (List.finRange n).foldlM (init := state) fun nextState index =>
-        update mode nextState (TorchLean.Tensor.unstack input index)
+        update nextState (TorchLean.Tensor.unstack input index)
     forward := fun mode {α} _ _ =>
       fun {m} _ _ =>
         CurriedRef.curry

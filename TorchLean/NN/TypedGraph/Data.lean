@@ -7,12 +7,13 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.TypedGraph.Context
+public import TorchLean.Tensor.SnocGraph
 
 /-!
 # Executable graph data
 
-`NodeData` holds the forward, JVP, VJP and validation programs of one node, and `GraphData` is a
-snoc-list of such nodes over the input shapes `Γ`. Neither carries a derivative law. The
+`NodeData` holds the forward, JVP, VJP and validation programs of one node, and `GraphData` is the
+`SnocGraph` of such nodes over the input shapes `Γ`. Neither carries a derivative law. The
 proof-carrying `LawfulNode` and `Graph` of `TorchLean.NN.Tape.Graph` pair them
 with the local adjointness law. `NodeData.prepare` saves one execution of a node as a
 `PreparedNode`, whose optional compact VJP is certified to compute the dense contribution.
@@ -22,8 +23,11 @@ with the local adjointness law. `NodeData.prepare` saves one execution of a node
 - `TorchLean.Tape.NodeData`, with `NodeData.prepare`, `NodeData.ofLocalCompact` and the
   addition node `NodeData.add`.
 - `TorchLean.Tape.GraphData`, with the evaluator `GraphData.eval` (compiled through
-  `GraphData.eval_eq_array`), the JVP `GraphData.jvpCtx` and the reverse passes
-  `GraphData.backpropCtx` and `GraphData.backpropAllCtx`.
+  `GraphData.eval_eq_evalFast`), the JVP `GraphData.jvpCtx` (compiled through
+  `GraphData.jvpCtx_eq_jvpCtxFast` to the one-pass `GraphData.evalJVP`) and the reverse pass
+  `GraphData.backpropWith`, whose request selects the cotangents it keeps: those of the inputs
+  (`GraphData.backpropCtx`, which stores none for the nodes) or of every value
+  (`GraphData.backpropAllCtx`). `GraphData.map_backpropWith` relates two requests.
 - `TorchLean.TensorPack.single` and `Contributions.single`: the pack and the
   contribution that are a tensor at one context entry and zero elsewhere.
 -/
@@ -31,20 +35,14 @@ with the local adjointness law. `NodeData.prepare` saves one execution of a node
 @[expose] public section
 
 namespace TorchLean
-namespace Tape
 
-open TorchLean.Tensor
-
+namespace TensorPack
 noncomputable section
-
-open TensorPack (getIdx)
-
-section
-
+open TorchLean.TensorPack (getIdx)
 variable {α : Type} [Storage α]
 
 /-- Sparse context with a single nonzero entry at `idx` (all other tensors are `0`). -/
-def _root_.TorchLean.TensorPack.single [Zero α] {Γ : List Shape} {s : Shape} (idx : Idx Γ s)
+def single [Zero α] {Γ : List Shape} {s : Shape} (idx : Idx Γ s)
     (v : Tensor α s) :
     TensorPack α Γ :=
   match Γ, idx with
@@ -54,7 +52,7 @@ def _root_.TorchLean.TensorPack.single [Zero α] {Γ : List Shape} {s : Shape} (
   | s0 :: Γtail, ⟨i, h⟩ =>
       match i with
       | ⟨0, _⟩ =>
-          .cons (Tensor.castShape v h.symm) (TensorPack.zero (α := α) (ss := Γtail))
+          .cons (Tensor.castShape v h.symm) (TensorPack.fill (0 : α) (ss := Γtail))
       | ⟨Nat.succ j, hj⟩ =>
           let iTail : Fin Γtail.length := ⟨j, Nat.lt_of_succ_lt_succ hj⟩
           let hTail : Γtail.get iTail = s := by
@@ -62,6 +60,12 @@ def _root_.TorchLean.TensorPack.single [Zero α] {Γ : List Shape} {s : Shape} (
           .cons (Tensor.full s0 (0 : α)) (single (Γ := Γtail) (s := s) ⟨iTail, hTail⟩ v)
 
 end
+end TensorPack
+
+namespace Tape
+open TorchLean.Tensor
+noncomputable section
+open TensorPack (getIdx)
 
 namespace Contributions
 
@@ -86,7 +90,7 @@ theorem lookup_single {α : Type} [Storage α] [Zero α]
           | succ j =>
               have zero := congrArg (fun (lookup : TensorLookup α shapes) =>
                 lookup.read ⟨⟨j, Nat.lt_of_succ_lt_succ hj⟩, rfl⟩)
-                (TensorLookup.ofPack_zero (α := α) (shapes := shapes))
+                (TensorLookup.ofPack_fill (α := α) (shapes := shapes) 0)
               simpa [TensorLookup.ofPack, TensorPack.single, getIdx, TensorLookup.set,
                 TensorLookup.fill] using zero
       | succ i =>
@@ -238,20 +242,36 @@ def add {α : Type} {Δ : Type} [Storage α] [Zero α] [Add α]
 
 end NodeData
 
-/-- Executable-only graph: a snoc-list of `NodeData`. -/
-inductive GraphData (α : Type) [Storage α]
-    (Δ : Type) (Γ : List Shape) : List Shape → Type where
-  /-- A graph with no computed nodes, whose context consists only of the inputs `Γ`. -/
-  | nil : GraphData α Δ Γ []
-  /-- Append one node whose inputs may use the original values and those computed before it. -/
-  | snoc {ss : List Shape} {τ : Shape} :
-      GraphData α Δ Γ ss → NodeData α Δ (Γ ++ ss) τ → GraphData α Δ Γ (ss ++ [τ])
+/-- Executable-only graph: the `SnocGraph` of `NodeData`. -/
+abbrev GraphData (α : Type) [Storage α] (Δ : Type) (Γ : List Shape) : List Shape → Type :=
+  SnocGraph (NodeData α Δ) Γ
 
 namespace GraphData
+
+universe u
 
 variable {α : Type} [Storage α]
 variable {Δ : Type}
 variable {Γ : List Shape}
+
+/-- A graph with no computed nodes, whose context consists only of the inputs `Γ`. Typed as a
+`GraphData`, so that `.nil` patterns and terms keep the `GraphData` operations. -/
+@[match_pattern] abbrev nil : GraphData α Δ Γ [] := SnocGraph.nil
+
+/-- Append one node whose inputs may use the original values and those computed before it. -/
+@[match_pattern] abbrev snoc {ss : List Shape} {τ : Shape} (g : GraphData α Δ Γ ss)
+    (node : NodeData α Δ (Γ ++ ss) τ) : GraphData α Δ Γ (ss ++ [τ]) :=
+  SnocGraph.snoc g node
+
+/-- Induction on a `GraphData`, whose cases bind `GraphData`s rather than `SnocGraph`s. -/
+@[elab_as_elim, induction_eliminator]
+protected def induction {motive : (ss : List Shape) → GraphData α Δ Γ ss → Sort u}
+    (nil : motive [] .nil)
+    (snoc : {ss : List Shape} → {τ : Shape} → (g : GraphData α Δ Γ ss) →
+      (node : NodeData α Δ (Γ ++ ss) τ) → motive ss g → motive (ss ++ [τ]) (.snoc g node)) :
+    {ss : List Shape} → (g : GraphData α Δ Γ ss) → motive ss g
+  | _, .nil => nil
+  | _, .snoc g node => snoc g node (GraphData.induction nil snoc g)
 
 /-- Evaluate a `GraphData` on an input context `x`, producing the full context `Γ ++ ss`. -/
 def eval {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d : Δ) :
@@ -285,14 +305,14 @@ theorem evalArray_eq {ss : List Shape} (g : GraphData α Δ Γ ss)
         TensorContext.push_ofPack, TensorContext.cast_ofPack]
 
 /-- Public typed forward result, decoded once after array execution. -/
-def evalWithArray {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
+def evalFast {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
     (d : Δ) : TensorPack α (Γ ++ ss) :=
   (evalArray g x d).toPack
 
 /-- Compile the public evaluator to the proved array execution path. -/
-@[csimp] theorem eval_eq_array : @eval = @evalWithArray := by
+@[csimp] theorem eval_eq_evalFast : @eval = @evalFast := by
   funext α storage Δ Γ ss graph inputs data
-  simp only [evalWithArray, evalArray_eq, TensorContext.toPack_ofPack]
+  simp only [evalFast, evalArray_eq, TensorContext.toPack_ofPack]
 
 /-- Compute the JVP of `eval`, producing a tangent context of shape `Γ ++ ss`. -/
 def jvpCtx {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
@@ -307,11 +327,49 @@ def jvpCtx {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
       Pack.cast (h := List.append_assoc Γ ss [τ])
         (Pack.snoc (ss := Γ ++ ss) (τ := τ) dctx dy)
 
-/-- Reverse-mode accumulation on contexts (VJP), given a seed cotangent for `Γ ++ ss`. -/
-def backpropCtx [Add α] {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
-    (d : Δ) (seed : TensorPack α (Γ ++ ss)) : TensorPack α Γ :=
+/-- Evaluate the primal and tangent contexts together, in one pass over the nodes. -/
+def evalJVP {ss : List Shape} (g : GraphData α Δ Γ ss) (x dx : TensorPack α Γ) (d : Δ) :
+    TensorPack α (Γ ++ ss) × TensorPack α (Γ ++ ss) :=
   match g with
-  | .nil => Pack.cast (h := List.append_nil Γ) seed
+  | .nil => (Pack.cast (h := (List.append_nil Γ).symm) x,
+      Pack.cast (h := (List.append_nil Γ).symm) dx)
+  | .snoc (ss := ss) (τ := τ) g node =>
+      let (ctx, dctx) := evalJVP (ss := ss) g x dx d
+      (Pack.cast (h := List.append_assoc Γ ss [τ])
+          (Pack.snoc (ss := Γ ++ ss) (τ := τ) ctx (node.forward ctx d)),
+        Pack.cast (h := List.append_assoc Γ ss [τ])
+          (Pack.snoc (ss := Γ ++ ss) (τ := τ) dctx (node.jvp ctx dctx d)))
+
+/-- The one-pass evaluation returns `eval` and `jvpCtx`. -/
+theorem evalJVP_eq {ss : List Shape} (g : GraphData α Δ Γ ss) (x dx : TensorPack α Γ)
+    (d : Δ) : g.evalJVP x dx d = (g.eval x d, g.jvpCtx x dx d) := by
+  induction g with
+  | nil => rfl
+  | snoc previous node ih => simp only [evalJVP, ih, eval, jvpCtx]
+
+/-- `jvpCtx` read from the one-pass evaluation, which does not re-evaluate the prefix at every
+node. -/
+def jvpCtxFast {ss : List Shape} (g : GraphData α Δ Γ ss) (x dx : TensorPack α Γ) (d : Δ) :
+    TensorPack α (Γ ++ ss) :=
+  (g.evalJVP x dx d).2
+
+/-- Compile the JVP to the one-pass evaluation. -/
+@[csimp] theorem jvpCtx_eq_jvpCtxFast : @jvpCtx = @jvpCtxFast := by
+  funext α storage Δ Γ ss graph inputs tangents data
+  simp only [jvpCtxFast, evalJVP_eq]
+
+/--
+Reverse-mode accumulation on contexts for the request `Out`, given a seed cotangent for `Γ ++ ss`:
+peel off the last node, apply its VJP to that node's cotangent, add the result into the previous
+seed and recurse. `keep` records the cotangent of each node on the way back, and `finish` reads
+the request off the seed that remains on the inputs. Only `[Add α]` is needed.
+-/
+def backpropWith [Add α] (Out : List Shape → Type) (finish : TensorPack α (Γ ++ []) → Out [])
+    (keep : ∀ {ss : List Shape} {τ : Shape}, Out ss → Tensor α τ → Out (ss ++ [τ]))
+    {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d : Δ)
+    (seed : TensorPack α (Γ ++ ss)) : Out ss :=
+  match g with
+  | .nil => finish seed
   | .snoc (ss := ss) (τ := τ) g node =>
       let seed' : TensorPack α ((Γ ++ ss) ++ [τ]) :=
         Pack.cast (h := (List.append_assoc Γ ss [τ]).symm) seed
@@ -322,7 +380,85 @@ def backpropCtx [Add α] {ss : List Shape} (g : GraphData α Δ Γ ss) (x : Tens
       let ctx := eval (ss := ss) g x d
       let contrib := node.vjp ctx d seedOut
       let seedPrev' := TensorPack.add (α := α) (ss := Γ ++ ss) seedPrev contrib
-      backpropCtx (ss := ss) g x d seedPrev'
+      keep (backpropWith Out finish keep g x d seedPrev') seedOut
+
+/-- A map from the request `Out` to the request `Out'` that carries `finish` to `finish'` and
+`keep` to `keep'` carries the reverse pass for `Out` to the reverse pass for `Out'`. -/
+theorem map_backpropWith [Add α] {Out Out' : List Shape → Type}
+    {finish : TensorPack α (Γ ++ []) → Out []} {finish' : TensorPack α (Γ ++ []) → Out' []}
+    {keep : ∀ {ss : List Shape} {τ : Shape}, Out ss → Tensor α τ → Out (ss ++ [τ])}
+    {keep' : ∀ {ss : List Shape} {τ : Shape}, Out' ss → Tensor α τ → Out' (ss ++ [τ])}
+    (f : ∀ {ss : List Shape}, Out ss → Out' ss) (hfinish : ∀ seed, f (finish seed) = finish' seed)
+    (hkeep : ∀ {ss : List Shape} {τ : Shape} (grads : Out ss) (seedOut : Tensor α τ),
+      f (keep grads seedOut) = keep' (f grads) seedOut)
+    {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d : Δ)
+    (seed : TensorPack α (Γ ++ ss)) :
+    f (backpropWith Out finish keep g x d seed) = backpropWith Out' finish' keep' g x d seed := by
+  induction g with
+  | nil => exact hfinish seed
+  | snoc g node ih => simp only [backpropWith, hkeep, ih]
+
+/-- The reverse pass that keeps the cotangents of the inputs alone (VJP), given a seed cotangent
+for `Γ ++ ss`. It records nothing for the nodes. -/
+def backpropCtx [Add α] {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
+    (d : Δ) (seed : TensorPack α (Γ ++ ss)) : TensorPack α Γ :=
+  backpropWith (fun _ => TensorPack α Γ) (Pack.cast (h := List.append_nil Γ))
+    (fun grads _ => grads) g x d seed
+
+/-- `backpropCtx` on the graph with no nodes casts the seed to the inputs. -/
+theorem backpropCtx_nil [Add α] (x : TensorPack α Γ) (d : Δ) (seed : TensorPack α (Γ ++ [])) :
+    (nil : GraphData α Δ Γ []).backpropCtx x d seed = Pack.cast (h := List.append_nil Γ) seed :=
+  rfl
+
+/-- `backpropCtx` through a last node adds the node's VJP at its cotangent into the seed of the
+values before it. -/
+theorem backpropCtx_snoc [Add α] {ss : List Shape} {τ : Shape} (g : GraphData α Δ Γ ss)
+    (node : NodeData α Δ (Γ ++ ss) τ) (x : TensorPack α Γ) (d : Δ)
+    (seed : TensorPack α (Γ ++ (ss ++ [τ]))) :
+    (g.snoc node).backpropCtx x d seed =
+      let seed' : TensorPack α ((Γ ++ ss) ++ [τ]) :=
+        Pack.cast (h := (List.append_assoc Γ ss [τ]).symm) seed
+      let seedPrev : TensorPack α (Γ ++ ss) :=
+        (Pack.unsnoc (ss := Γ ++ ss) (τ := τ) seed').1
+      let seedOut : Tensor α τ :=
+        (Pack.unsnoc (ss := Γ ++ ss) (τ := τ) seed').2
+      let ctx := eval (ss := ss) g x d
+      let contrib := node.vjp ctx d seedOut
+      let seedPrev' := TensorPack.add (α := α) (ss := Γ ++ ss) seedPrev contrib
+      g.backpropCtx x d seedPrev' :=
+  rfl
+
+/-- `backpropCtx` over a saved forward context `ctx` of `Γ ++ ss`: each node reads its context by
+dropping its value from `ctx`, instead of evaluating the prefix of the graph again. -/
+def backpropCtxSaved [Add α] {ss : List Shape} (g : GraphData α Δ Γ ss) (d : Δ)
+    (ctx seed : TensorPack α (Γ ++ ss)) : TensorPack α Γ :=
+  match g with
+  | .nil => Pack.cast (h := List.append_nil Γ) seed
+  | .snoc (ss := ss) (τ := τ) g node =>
+      let ctxPrev := (Pack.unsnoc (Pack.cast (h := (List.append_assoc Γ ss [τ]).symm) ctx)).1
+      let seed' := Pack.cast (h := (List.append_assoc Γ ss [τ]).symm) seed
+      backpropCtxSaved g d ctxPrev
+        (TensorPack.add (Pack.unsnoc seed').1 (node.vjp ctxPrev d (Pack.unsnoc seed').2))
+
+/-- Over the context that `eval` computes, `backpropCtxSaved` is `backpropCtx`. -/
+theorem backpropCtxSaved_eval [Add α] {ss : List Shape} (g : GraphData α Δ Γ ss)
+    (x : TensorPack α Γ) (d : Δ) (seed : TensorPack α (Γ ++ ss)) :
+    g.backpropCtxSaved d (g.eval x d) seed = g.backpropCtx x d seed := by
+  induction g with
+  | nil => rfl
+  | snoc g node ih =>
+      simp only [backpropCtxSaved, backpropCtx_snoc, eval, Pack.cast_symm, Pack.unsnoc_snoc, ih]
+
+/-- `backpropCtx` over one forward evaluation, which does not re-evaluate the prefix at every
+node. -/
+def backpropCtxFast [Add α] {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
+    (d : Δ) (seed : TensorPack α (Γ ++ ss)) : TensorPack α Γ :=
+  g.backpropCtxSaved d (g.eval x d) seed
+
+/-- Compile the reverse pass to the one forward evaluation. -/
+@[csimp] theorem backpropCtx_eq_backpropCtxFast : @backpropCtx = @backpropCtxFast := by
+  funext α storage Δ Γ add ss graph inputs data seed
+  simp only [backpropCtxFast, backpropCtxSaved_eval]
 
 end GraphData
 
@@ -341,30 +477,82 @@ namespace GraphData
 
 /--
 "Full" backpropagation for `GraphData`: gradients for every value in `Γ ++ ss`, including inputs.
-
-Peel off the last node, apply its VJP to the seed on that node, add the result into the previous
-seed, and recurse. Only `[Add α]` is needed.
+It is the reverse pass `backpropWith` that records the cotangent of every node after the
+gradients of the values before it.
 -/
 def backpropAllCtx {α : Type} {Δ : Type} [Storage α] [Add α]
     {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
     (d : Δ) (seed : TensorPack α (Γ ++ ss)) :
     TensorPack α (Γ ++ ss) :=
+  backpropWith (fun ss => TensorPack α (Γ ++ ss)) id
+    (fun {ss τ} gradsPrev seedOut => Pack.cast (h := List.append_assoc Γ ss [τ])
+      (Pack.snoc (ss := Γ ++ ss) (τ := τ) gradsPrev seedOut))
+    g x d seed
+
+/-- `backpropAllCtx` on the graph with no nodes returns the seed. -/
+theorem backpropAllCtx_nil {α : Type} {Δ : Type} [Storage α] [Add α] {Γ : List Shape}
+    (x : TensorPack α Γ) (d : Δ) (seed : TensorPack α (Γ ++ [])) :
+    (nil : GraphData α Δ Γ []).backpropAllCtx x d seed = seed :=
+  rfl
+
+/-- `backpropAllCtx` through a last node adds the node's VJP at its cotangent into the seed of the
+values before it and appends that cotangent to their gradients. -/
+theorem backpropAllCtx_snoc {α : Type} {Δ : Type} [Storage α] [Add α] {Γ : List Shape}
+    {ss : List Shape} {τ : Shape} (g : GraphData α Δ Γ ss) (node : NodeData α Δ (Γ ++ ss) τ)
+    (x : TensorPack α Γ) (d : Δ) (seed : TensorPack α (Γ ++ (ss ++ [τ]))) :
+    (g.snoc node).backpropAllCtx x d seed =
+      let assoc : (Γ ++ ss) ++ [τ] = Γ ++ (ss ++ [τ]) := List.append_assoc Γ ss [τ]
+      let seed' : TensorPack α ((Γ ++ ss) ++ [τ]) :=
+        Pack.cast (h := assoc.symm) seed
+      let seedPrev : TensorPack α (Γ ++ ss) :=
+        (Pack.unsnoc (ss := Γ ++ ss) (τ := τ) seed').1
+      let seedOut : Tensor α τ :=
+        (Pack.unsnoc (ss := Γ ++ ss) (τ := τ) seed').2
+      let ctx := GraphData.eval (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d
+      let contrib := node.vjp ctx d seedOut
+      let seedPrev' := TensorPack.add (α := α) (ss := Γ ++ ss) seedPrev contrib
+      let gradsPrev := g.backpropAllCtx x d seedPrev'
+      Pack.cast (h := assoc) (Pack.snoc (ss := Γ ++ ss) (τ := τ) gradsPrev seedOut) :=
+  rfl
+
+/-- `backpropAllCtx` over a saved forward context `ctx` of `Γ ++ ss`, as `backpropCtxSaved` is for
+`backpropCtx`. -/
+def backpropAllCtxSaved {α : Type} {Δ : Type} [Storage α] [Add α]
+    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss) (d : Δ)
+    (ctx seed : TensorPack α (Γ ++ ss)) : TensorPack α (Γ ++ ss) :=
   match g with
   | .nil => seed
   | .snoc (ss := ssPrev) (τ := τ) g node =>
-      let assoc : (Γ ++ ssPrev) ++ [τ] = Γ ++ (ssPrev ++ [τ]) := List.append_assoc Γ ssPrev [τ]
-      let seed' : TensorPack α ((Γ ++ ssPrev) ++ [τ]) :=
-        Pack.cast (h := assoc.symm) seed
-      let seedPrev : TensorPack α (Γ ++ ssPrev) :=
-        (Pack.unsnoc (ss := Γ ++ ssPrev) (τ := τ) seed').1
-      let seedOut : Tensor α τ :=
-        (Pack.unsnoc (ss := Γ ++ ssPrev) (τ := τ) seed').2
-      let ctx := GraphData.eval (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev) g x d
-      let contrib := node.vjp ctx d seedOut
-      let seedPrev' := TensorPack.add (α := α) (ss := Γ ++ ssPrev) seedPrev contrib
-      let gradsPrev := backpropAllCtx (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev) g x d seedPrev'
-      Pack.cast (h := assoc)
-        (Pack.snoc (ss := Γ ++ ssPrev) (τ := τ) gradsPrev seedOut)
+      let ctxPrev := (Pack.unsnoc (Pack.cast (h := (List.append_assoc Γ ssPrev [τ]).symm) ctx)).1
+      let seed' := Pack.cast (h := (List.append_assoc Γ ssPrev [τ]).symm) seed
+      Pack.cast (h := List.append_assoc Γ ssPrev [τ])
+        (Pack.snoc
+          (backpropAllCtxSaved g d ctxPrev
+            (TensorPack.add (Pack.unsnoc seed').1 (node.vjp ctxPrev d (Pack.unsnoc seed').2)))
+          (Pack.unsnoc seed').2)
+
+/-- Over the context that `eval` computes, `backpropAllCtxSaved` is `backpropAllCtx`. -/
+theorem backpropAllCtxSaved_eval {α : Type} {Δ : Type} [Storage α] [Add α]
+    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d : Δ)
+    (seed : TensorPack α (Γ ++ ss)) :
+    g.backpropAllCtxSaved d (g.eval x d) seed = g.backpropAllCtx x d seed := by
+  induction g with
+  | nil => rfl
+  | snoc g node ih =>
+      simp only [backpropAllCtxSaved, backpropAllCtx_snoc, eval, Pack.cast_symm, Pack.unsnoc_snoc,
+        ih]
+
+/-- `backpropAllCtx` over one forward evaluation. -/
+def backpropAllCtxFast {α : Type} {Δ : Type} [Storage α] [Add α]
+    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
+    (d : Δ) (seed : TensorPack α (Γ ++ ss)) : TensorPack α (Γ ++ ss) :=
+  g.backpropAllCtxSaved d (g.eval x d) seed
+
+/-- Compile the dense reverse pass to the one forward evaluation. -/
+@[csimp] theorem backpropAllCtx_eq_backpropAllCtxFast :
+    @backpropAllCtx = @backpropAllCtxFast := by
+  funext α Δ storage add Γ ss graph inputs data seed
+  simp only [backpropAllCtxFast, backpropAllCtxSaved_eval]
 
 end GraphData
 

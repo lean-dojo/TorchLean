@@ -12,9 +12,9 @@ public import TorchLean.NN.Models.ViT
 # Self-Supervised Model Constructors
 
 Most SSL machinery lives in `TorchLean.SelfSupervised`, whose masks, tensor-to-training-sample
-transforms and objective-facing helpers work with any compatible model. Architecture-level
-conveniences sit here. `nn.maskedPatchReconstructor` encodes every patch and reconstructs through a
-dense head, and the SSL objective can train other architectures as well.
+transforms and objective-facing helpers work with any compatible model. This module holds the
+architecture-level constructors. `nn.maskedPatchReconstructor` encodes every patch and
+reconstructs through a dense head, and the SSL objective can train other architectures as well.
 
 The contract comes from MAE (He et al., 2022, Section 3), and we kept the model small. MAE's
 encoder sees only the visible patches, a quarter of them at its 75% mask ratio, and a stack of

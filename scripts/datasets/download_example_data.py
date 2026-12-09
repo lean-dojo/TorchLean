@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Download and prepare real datasets used by TorchLean examples.
 
-The Lean examples stay offline and deterministic by default.  The script is the opt-in bridge for
-people who want the same examples to run on real public datasets.
+The Lean examples stay offline and deterministic by default. This opt-in script downloads public
+datasets so that the same examples can run on real data.
 
 Outputs:
   data/real/cifar10/cifar10_train_X.npy
@@ -14,6 +14,7 @@ Outputs:
   data/real/auto_mpg/auto_mpg.csv
   data/real/text/tiny_shakespeare.txt
   data/real/text/tinystories_valid.txt
+  data/real/text/wikitext2_train.txt (with --wikitext, the default --output)
 
 Requires Python 3.12+ and NumPy. Only WikiText also needs PyArrow.
 """
@@ -328,15 +329,18 @@ def fetch_json(url: str) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
-def shard_path(cache_dir: Path, file: dict) -> Path:
-    """Keep server-provided shard names inside the requested cache directory."""
-    parts = [file[key] for key in ("config", "split", "filename")]
+def cache_path(cache_dir: Path, *parts: object) -> Path:
+    """The path of the components `parts` under `cache_dir`, such as names a server provides.
+
+    Each component must be a string naming one entry, not empty, `.` or `..` and without a
+    separator, and the path must stay inside `cache_dir` when its symlinks are resolved.
+    """
     for part in parts:
         if not isinstance(part, str) or part in ("", ".", "..") or "/" in part or "\\" in part:
-            raise ValueError(f"invalid parquet cache component: {part!r}")
+            raise ValueError(f"invalid cache path component: {part!r}")
     path = cache_dir.joinpath(*parts)
     if not path.resolve().is_relative_to(cache_dir.resolve()):
-        raise ValueError("parquet cache path escapes through a symlink")
+        raise ValueError("cache path escapes through a symlink")
     return path
 
 
@@ -366,9 +370,9 @@ def export_text(files: list[dict], cache_dir: Path, output: Path, max_bytes: int
         out.write("# Source: Hugging Face dataset Salesforce/wikitext\n")
         out.write(f"# {LICENSE_NOTE}\n\n")
         for file in files:
-            shard = shard_path(cache_dir, file)
-            download_atomic(file["url"], shard, timeout=DEFAULT_TIMEOUT_SECONDS)
-            table = pq.read_table(shard, columns=["text"])
+            path = cache_path(cache_dir, file["config"], file["split"], file["filename"])
+            download_atomic(file["url"], path, timeout=DEFAULT_TIMEOUT_SECONDS)
+            table = pq.read_table(path, columns=["text"])
             for maybe_text in table.column("text").to_pylist():
                 if not maybe_text:
                     continue
@@ -481,7 +485,7 @@ def main() -> None:
     if args.wikitext:
         files = parquet_files(args.config, args.split)
         print(f"[dataset] {DATASET} config={args.config} split={args.split}", file=sys.stderr)
-        print(f"[dataset] shards={len(files)} {LICENSE_NOTE}", file=sys.stderr)
+        print(f"[dataset] parquet files={len(files)} {LICENSE_NOTE}", file=sys.stderr)
         output = args.output if args.output is not None else root / "text" / "wikitext2_train.txt"
         cache = args.cache_dir if args.cache_dir is not None else root / "hf_cache" / "wikitext"
         written = export_text(files, cache, output, args.max_bytes)

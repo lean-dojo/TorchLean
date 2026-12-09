@@ -9,6 +9,7 @@ module
 public import Mathlib.Data.Fintype.Basic
 public import Mathlib.Data.List.NodupEquivFin
 public import Mathlib.Order.Monotone.Basic
+public import Mathlib.Order.Preorder.Finite
 public import TorchLean.Tensor.Shape
 public import TorchLean.Tensor.Shape.Coord.Conversion
 public import TorchLean.Tensor.Einops.AxisTuple
@@ -27,21 +28,27 @@ construction. They share the following vocabulary.
 * `Shape.permute s σ` is the shape whose axis `i` is axis `σ i` of `s`.
 * `Shape.BroadcastDims s t dims` says that `dims` places the axes of `s` among those of `t`, as
   JAX's `broadcast_in_dim` requires. `Shape.broadcastDims_axis s d` places a vector of extent
-  `s.extent d` at axis `d`, and `Shape.insertAxis_broadcastDims` places `s` in the shape with one
-  more axis, `s.insertIdx axis n`.
+  `s.extent d` at axis `d`, `Shape.insertAxis_broadcastDims` places `s` in the shape with one
+  more axis, `s.insertIdx axis n`, and `Shape.BroadcastDims.sameRank` places each axis at its own
+  position, where each extent is one or the extent there, as einsum reads an operand.
+  `Tensor.broadcastSource dims h` is the coordinate of `s` that broadcasting reads at a coordinate
+  of `t`, the source map of every broadcast. The only placement of `s` in itself is the identity,
+  where it reads each coordinate where it is (`Tensor.broadcastSource_self`).
 * `Shape.slice`, `Shape.pad` and `Shape.eraseAxes` are the output shapes of slicing, padding and
   gathering, with their rank and extent equations. `Shape.valueAt` reads the value listed for an
-  axis in an axis list.
+  axis in an axis list, along an axis list mapped by an injective map (`Shape.valueAt_map`), along
+  every axis (`Shape.valueAt_finRange`) and along the axes of a list shifted by one
+  (`Shape.valueAt_of_map_val_eq_zero`, `Shape.valueAt_of_map_val_eq_succ`).
 * `Shape.axis?`, `Shape.axes?` and `Shape.perm?` read signed axes at import and runtime boundaries,
   in PyTorch's convention that `-1` is the innermost axis. A negative axis is shifted once by the
   rank and then checked, with no reduction modulo the rank, so an out-of-range axis is rejected.
 
-We wrote the signed readers by hand to refuse what torch 2.8.0 refuses. At rank 3 `x.sum(-4)`
-raises "Dimension out of range (expected to be in range of [-3, 2], but got -4)" and `axis?` names
-no axis there. `x.sum((0, -3))` raises "dim 0 appears multiple times in the list of dims", and
-`axes?` refuses the pair (`nodup_of_axes?_eq_some`). We part ways at the scalar shape. Torch
+We wrote the signed readers by hand to reject what torch 2.8.0 rejects. At rank 3 `x.sum(-4)`
+raises "Dimension out of range (expected to be in range of [-3, 2], but got -4)" and `axis?`
+returns no axis there. `x.sum((0, -3))` raises "dim 0 appears multiple times in the list of dims",
+and `axes?` rejects the pair (`nodup_of_axes?_eq_some`). We part ways at the scalar shape. Torch
 accepts `0` and `-1` on a 0-dim tensor ("expected to be in range of [-1, 0]"), so
-`torch.tensor(5.).sum(-1)` is `5`, while `axis?` names no axis of `[]`. The range rule is
+`torch.tensor(5.).sum(-1)` is `5`, while `axis?` returns no axis of `[]`. The range rule is
 `axis?_eq_some_iff`.
 -/
 
@@ -58,18 +65,14 @@ def extent (s : Shape) (d : Fin s.rank) : Nat :=
   s[d.val]'(d.isLt.trans_eq s.rank_eq_length)
 
 /-- The outermost axis of `n :: s` has extent `n`. -/
-@[simp] theorem extent_cons_zero (n : Nat) (s : Shape) (h : 0 < Shape.rank (n :: s)) :
-    extent (n :: s) ⟨0, h⟩ = n :=
+@[simp] theorem extent_cons_zero (n : Nat) (s : Shape) :
+    extent (n :: s) (0 : Fin (s.rank + 1)) = n :=
   rfl
 
 /-- An inner axis of `n :: s` has its extent in `s`. -/
 @[simp] theorem extent_cons_succ (n : Nat) (s : Shape) (d : Fin s.rank) :
     extent (n :: s) d.succ = extent s d :=
   rfl
-
-/-- A typed axis is in bounds as a natural number. -/
-instance axisInBoundsFin (s : Shape) (d : Fin s.rank) : AxisInBounds d.val s :=
-  ⟨d.isLt⟩
 
 /-- `axisSize` of an axis in `Fin s.rank` is its extent. -/
 theorem axisSize_eq_extent (s : Shape) (d : Fin s.rank) : s.axisSize d.val = s.extent d :=
@@ -95,8 +98,8 @@ def ofFun : {s : Shape} → ((d : Fin s.rank) → Fin (s.extent d)) → s.Coord
   | _ :: _, f => (f ⟨0, Nat.succ_pos _⟩, ofFun fun d => f d.succ)
 
 /-- The outermost index of `(i, c)` is `i`. -/
-@[simp] theorem get_cons_zero {n : Nat} {s : Shape} (i : Fin n) (c : s.Coord)
-    (h : 0 < Shape.rank (n :: s)) : get (s := n :: s) (i, c) ⟨0, h⟩ = i :=
+@[simp] theorem get_cons_zero {n : Nat} {s : Shape} (i : Fin n) (c : s.Coord) :
+    get (s := n :: s) (i, c) (0 : Fin (s.rank + 1)) = i :=
   rfl
 
 /-- An inner index of `(i, c)` is the index of `c`. -/
@@ -122,22 +125,22 @@ def ofFun : {s : Shape} → ((d : Fin s.rank) → Fin (s.extent d)) → s.Coord
       obtain ⟨i, c⟩ := c
       exact Prod.ext rfl (ih c)
 
-/-- Two coordinates with the same index along every axis are equal. -/
-theorem ext {s : Shape} {c c' : s.Coord} (h : ∀ d, get c d = get c' d) : c = c' := by
-  rw [← ofFun_get c, ← ofFun_get c']
-  exact congrArg ofFun (funext h)
-
-/-- Two coordinates whose indices have the same values along every axis are equal. -/
-theorem ext_val {s : Shape} {c c' : s.Coord} (h : ∀ d, (get c d).val = (get c' d).val) :
-    c = c' :=
-  ext fun d => Fin.ext (h d)
-
-/-- The coordinates of a shape are the functions giving an index along every axis. -/
+/-- The coordinates of a shape are the functions giving an index along every axis. A fact about
+coordinates moves to their axis functions through it, as `ext` does. -/
 def equivFun (s : Shape) : s.Coord ≃ ((d : Fin s.rank) → Fin (s.extent d)) where
   toFun := get
   invFun := ofFun
   left_inv := ofFun_get
   right_inv f := funext (get_ofFun f)
+
+/-- Two coordinates with the same index along every axis are equal. -/
+theorem ext {s : Shape} {c c' : s.Coord} (h : ∀ d, get c d = get c' d) : c = c' :=
+  (equivFun s).injective (funext h)
+
+/-- Two coordinates whose indices have the same values along every axis are equal. -/
+theorem ext_val {s : Shape} {c c' : s.Coord} (h : ∀ d, (get c d).val = (get c' d).val) :
+    c = c' :=
+  ext fun d => Fin.ext (h d)
 
 /-- The index of a coordinate along the axis numbered `k`, and `0` past the last axis. Proofs
 about coordinate maps compare these natural numbers, which needs no transport between the axis
@@ -205,14 +208,14 @@ theorem ext_index {s : Shape} {c c' : s.Coord} (h : ∀ k < s.rank, index c k = 
 
 /-- Transport along a shape equality keeps every index. -/
 @[simp] theorem index_cast {s t : Shape} (h : s = t) (c : s.Coord) (k : Nat) :
-    index (_root_.cast (congrArg Coord h) c) k = index c k := by
+    index (cast (congrArg Coord h) c) k = index c k := by
   subst h
   rfl
 
 /-- Reading an axis of a coordinate transported along a shape equality reads the corresponding
 axis of the original coordinate. -/
 theorem val_get_cast {s t : Shape} (h : s = t) (c : s.Coord) (d : Fin t.rank) :
-    (get (_root_.cast (congrArg Coord h) c) d).val =
+    (get (cast (congrArg Coord h) c) d).val =
       (get c (d.cast (congrArg Shape.rank h).symm)).val := by
   subst h
   rfl
@@ -225,7 +228,7 @@ theorem getElem_toList : {s : Shape} → (c : s.Coord) → (k : Nat) →
   | _ :: _, c, k + 1, h => getElem_toList c.2 k (Nat.lt_of_succ_lt_succ h)
 
 /-- The coordinate of `b` with the indices of `c`, for shapes `a = b`. It is built from the indices
-of `c` with no cast along `a = b`, and `reindexEq_eq_cast` proves it equal to that cast. -/
+of `c` with no cast along `a = b`. -/
 def reindexEq {a b : Shape} (h : a = b) (c : a.Coord) : b.Coord :=
   ofFun fun d => ⟨index c d.val, by subst h; exact index_lt c d.isLt⟩
 
@@ -241,12 +244,6 @@ def reindexEq {a b : Shape} (h : a = b) (c : a.Coord) : b.Coord :=
 /-- `reindexEq` along `a = a` is the identity. -/
 @[simp] theorem reindexEq_self {a : Shape} (h : a = a) (c : a.Coord) : reindexEq h c = c :=
   ext_index fun k _ => index_reindexEq h c k
-
-/-- `reindexEq h c` equals the transport of `c` along `h`. -/
-theorem reindexEq_eq_cast {a b : Shape} (h : a = b) (c : a.Coord) :
-    reindexEq h c = _root_.cast (congrArg Coord h) c := by
-  subst h
-  exact reindexEq_self rfl c
 
 end Coord
 
@@ -404,6 +401,29 @@ instance (s t : Shape) (dims : Fin s.rank → Fin t.rank) : Decidable (Broadcast
       ∀ i, s.extent i = 1 ∨ s.extent i = t.extent (dims i))
     ⟨fun h => ⟨fun _ _ hij => h.1 _ _ hij, h.2⟩, fun h => ⟨fun _ _ hij => h.1 hij, h.2⟩⟩
 
+/-- The only placement of the axes of `s` among themselves is the identity. -/
+theorem BroadcastDims.eq_id {s : Shape} {dims : Fin s.rank → Fin s.rank}
+    (h : BroadcastDims s s dims) : dims = id :=
+  StrictMono.eq_id h.strictMono
+
+/-- A shape whose extents are each one or the extent of `t` at the same position has the rank of
+`t`. -/
+theorem rank_eq_of_forall₂ {s t : Shape} (h : List.Forall₂ (fun a b => a = b ∨ a = 1) s t) :
+    s.rank = t.rank := by
+  rw [rank_eq_length, rank_eq_length, h.length_eq]
+
+/-- Same-rank broadcasting, as einsum reads an operand with axes of extent one: each extent of `s`
+is one or the extent of `t` at the same position, and axis `i` of `s` is placed at axis `i` of
+`t`. -/
+theorem BroadcastDims.sameRank {s t : Shape} (h : List.Forall₂ (fun a b => a = b ∨ a = 1) s t) :
+    BroadcastDims s t (Fin.cast (rank_eq_of_forall₂ h)) where
+  strictMono _ _ hab := hab
+  extent_eq i := by
+    have hpair := (List.forall₂_iff_get.mp h).2 i.val (i.isLt.trans_eq s.rank_eq_length)
+      ((i.isLt.trans_eq (rank_eq_of_forall₂ h)).trans_eq t.rank_eq_length)
+    simp only [List.get_eq_getElem] at hpair
+    exact hpair.symm
+
 /-- Axis `i` of `s` has its extent at position `i` or `i + 1` of `s.insertIdx axis n`. -/
 theorem extent_insertAxis {s : Shape} {axis : Nat} (h : axis ≤ s.rank)
     (n : Nat) (i : Fin s.rank) :
@@ -453,6 +473,83 @@ theorem valueAt_of_not_mem {r : Nat} {dims : List (Fin r)} {a : Fin r} (h : a �
 @[simp] theorem valueAt_singleton {r : Nat} (d a : Fin r) (v default : Nat) :
     valueAt [d] [v] default a = if a = d then v else default := by
   by_cases h : a = d <;> simp [valueAt, h]
+
+/-- On a list of axes mapped by an injective function, the value at an image axis is the value at
+the axis. -/
+theorem valueAt_map {r q : Nat} (f : Fin r → Fin q) (hf : Function.Injective f)
+    (dims : List (Fin r)) (values : List Nat) (default : Nat) (a : Fin r) :
+    valueAt (dims.map f) values default (f a) = valueAt dims values default a := by
+  induction dims generalizing values with
+  | nil => rfl
+  | cons d dims ih =>
+      cases values with
+      | nil => rfl
+      | cons v values =>
+          simp only [List.map_cons, valueAt, hf.eq_iff]
+          split_ifs <;> simp [ih]
+
+/-- Listing every axis, the value at axis `a` is entry `a` of the values. -/
+theorem valueAt_finRange {n : Nat} (values : List Nat) (h : values.length = n) (default : Nat)
+    (a : Fin n) : valueAt (List.finRange n) values default a = values[a.val]'(h ▸ a.isLt) := by
+  induction n generalizing values with
+  | zero => exact a.elim0
+  | succ n ih =>
+      cases values with
+      | nil => simp at h
+      | cons v values =>
+          rw [List.finRange_succ]
+          cases a using Fin.cases with
+          | zero => simp [valueAt]
+          | succ b =>
+              simp only [valueAt, Fin.succ_ne_zero, ite_false]
+              rw [valueAt_map Fin.succ (Fin.succ_injective n)]
+              simpa using ih values (by simpa using h) b
+
+section ShiftedAxes
+
+variable {r r' : Nat} {dims : List (Fin r)} {dims' : List (Fin r')}
+
+/-- An axis list whose axes are those of `dims` shifted by one does not list axis zero, so axis zero
+takes the default. -/
+theorem valueAt_of_map_val_eq_zero (hd : dims'.map Fin.val = dims.map fun a => a.val + 1)
+    (values : List Nat) (default : Nat) {a : Fin r'} (ha : a.val = 0) :
+    valueAt dims' values default a = default := by
+  refine valueAt_of_not_mem (fun hm => ?_) values default
+  have : a.val ∈ dims'.map Fin.val := List.mem_map_of_mem hm
+  rw [hd, List.mem_map] at this
+  obtain ⟨b, _, hb⟩ := this
+  omega
+
+/-- Along an axis list whose axes are those of `dims` shifted by one, axis `a + 1` takes the value
+that axis `a` takes along `dims`. -/
+theorem valueAt_of_map_val_eq_succ (hd : dims'.map Fin.val = dims.map fun a => a.val + 1)
+    (values : List Nat) (default : Nat) {a' : Fin r'} {a : Fin r} (ha : a'.val = a.val + 1) :
+    valueAt dims' values default a' = valueAt dims values default a := by
+  induction dims generalizing dims' values with
+  | nil =>
+      have : dims' = [] := List.map_eq_nil_iff.1 hd
+      subst this
+      rfl
+  | cons d dims ih =>
+      obtain ⟨d', dims'', rfl, hd', htail⟩ : ∃ d' dims'', dims' = d' :: dims'' ∧
+          d'.val = d.val + 1 ∧ dims''.map Fin.val = dims.map fun a => a.val + 1 := by
+        cases dims' with
+        | nil => simp at hd
+        | cons d' dims'' =>
+            simp only [List.map_cons, List.cons.injEq] at hd
+            exact ⟨d', dims'', rfl, hd.1, hd.2⟩
+      cases values with
+      | nil => rfl
+      | cons v values =>
+          have hiff : a' = d' ↔ a = d := by
+            rw [Fin.ext_iff, Fin.ext_iff]
+            omega
+          simp only [valueAt, hiff]
+          split_ifs
+          · rfl
+          · exact ih htail values
+
+end ShiftedAxes
 
 /-! ## Slicing -/
 
@@ -762,3 +859,59 @@ def perm? (s : Shape) (dims : Array Int) : Option (Equiv.Perm (Fin s.rank)) :=
       else none
 
 end TorchLean.Shape
+
+namespace TorchLean.Tensor
+
+/-! ## The source map of broadcasting -/
+
+/-- The coordinate of `s` that `broadcast _ t dims h` reads at the coordinate `d` of `t`: its index
+along axis `i` is the index of `d` along axis `dims i`, or zero where `s` has extent one. -/
+def broadcastSource {s t : Shape} (dims : Fin s.rank → Fin t.rank)
+    (h : Shape.BroadcastDims s t dims) (d : t.Coord) : s.Coord :=
+  Shape.Coord.ofFun fun i =>
+    if hi : s.extent i = 1 then ⟨0, by omega⟩
+    else Fin.cast ((h.extent_eq i).resolve_left hi).symm (Shape.Coord.get d (dims i))
+
+/-- The indices of the coordinate that broadcasting reads. -/
+theorem index_broadcastSource {s t : Shape} (dims : Fin s.rank → Fin t.rank)
+    (h : Shape.BroadcastDims s t dims) (d : t.Coord) {k : Nat} (hk : k < s.rank) :
+    Shape.Coord.index (broadcastSource dims h d) k =
+      if s.extent ⟨k, hk⟩ = 1 then 0 else Shape.Coord.index d (dims ⟨k, hk⟩).val := by
+  rw [broadcastSource, Shape.Coord.index_ofFun, dite_eq_left hk]
+  split_ifs with hi
+  · rfl
+  · rw [Fin.val_cast, Shape.Coord.val_get]
+
+/-- The only placement of `s` in itself is the identity, so broadcasting `s` to itself reads each
+coordinate where it is. -/
+@[simp] theorem broadcastSource_self {s : Shape} (dims : Fin s.rank → Fin s.rank)
+    (h : Shape.BroadcastDims s s dims) (c : s.Coord) : broadcastSource dims h c = c := by
+  obtain rfl := h.eq_id
+  apply Shape.Coord.ext_index
+  intro k hk
+  rw [index_broadcastSource _ _ _ hk]
+  split_ifs with hone
+  · have := Shape.Coord.index_lt c hk
+    omega
+  · rfl
+
+/-- Same-rank broadcasting of `(i, d)` reads the index `i`, or zero where the outermost extent is
+one, and broadcasts the inner coordinate `d` the same way. -/
+theorem broadcastSource_sameRank_cons {a b : Nat} {s t : Shape}
+    (h : List.Forall₂ (fun a b => a = b ∨ a = 1) (a :: s) (b :: t)) (i : Fin b) (d : t.Coord) :
+    broadcastSource _ (Shape.BroadcastDims.sameRank h) ((i, d) : Shape.Coord (b :: t)) =
+      (⟨if a = 1 then 0 else i.val, by
+          rcases (List.forall₂_cons.mp h).1 with e | e <;> split <;> omega⟩,
+        broadcastSource _ (Shape.BroadcastDims.sameRank (List.forall₂_cons.mp h).2) d) := by
+  apply Shape.Coord.ext_index
+  intro k hk
+  cases k with
+  | zero =>
+      rw [index_broadcastSource _ _ _ hk]
+      rfl
+  | succ k =>
+      rw [index_broadcastSource _ _ _ hk, Shape.Coord.index_cons_succ,
+        index_broadcastSource _ _ _ (by simpa using hk)]
+      rfl
+
+end TorchLean.Tensor

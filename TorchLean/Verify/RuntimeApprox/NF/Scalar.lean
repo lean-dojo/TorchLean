@@ -16,8 +16,8 @@ public import TorchLean.Verify.RuntimeApprox.ApproxTensor -- shake: keep
 
 Bridge lemmas and forward-error bounds for the scalar primitives of `NF`, which the tensor proofs
 lift pointwise. `NF` is FloatLib's noncomputable rounded-real model, and native kernels are outside
-these bounds. An `NF` value need not lie on its format's grid, so even negation and absolute value
-pay a rounding term.
+these bounds. An `NF` value need not lie on its format's grid, so even negation pays a rounding
+term.
 -/
 
 @[expose] public section
@@ -31,7 +31,7 @@ noncomputable section
 
 open FloatLib FloatLib.Numerics FloatLib.Floats.Formats
 open Flocq
-open ScalarApprox
+open TorchLean.ApproxScalar
 
 variable {β : Radix} {fexp : ℤ → ℤ} [ValidExp fexp]
 variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
@@ -40,9 +40,8 @@ local notation "R" => NF β fexp rnd
 
 /-- Constructing an `NF` value from a real incurs at most half an ULP.
 
-Rounded constants and casts, such as the dimension cast of the attention scale, the constant `1`
-and the rounded quotient of a mean, take their error from this bound instead of unfolding
-`NF.ofReal`.
+Rounded constants and casts, such as the dimension cast of the attention scale, the constant `1` and
+the rounded quotient of a mean, take their error from this bound instead of unfolding `NF.ofReal`.
 -/
 theorem approx_ofReal (x : ℝ) :
     abs
@@ -167,7 +166,7 @@ Forward approximation bound for `sqrt (max · 0)` under a positive lower bound `
 The clamp keeps the argument in the domain of `sqrt`. The strict bound `0 < η` controls the
 conditioning through `|√a - √b| ≤ |a - b| / √η`, so the error is `eps / √η` plus half an ULP.
 -/
-theorem approx_sqrt_clamp_of_lb {x : ℝ} {xR : R} {eps η : ℝ}
+theorem approx_sqrt_clamp_of_pos_lowerBound {x : ℝ} {xR : R} {eps η : ℝ}
     (hη : 0 < η) (hdom : η ≤ max x 0)
     (hx : abs (NF.toReal xR - x) ≤ eps) :
     abs
@@ -237,9 +236,8 @@ theorem approx_add {x y : ℝ} {xR yR : R} {epsx epsy : ℝ}
 /--
 Forward approximation bound for subtraction in `NF`.
 
-The argument is the one behind `approx_add`: the exact difference of the runtime
-operands is within `epsx + epsy` of `x - y`, and the runtime result is one rounding away from that
-exact difference.
+The argument is the one behind `approx_add`: the exact difference of the runtime operands is within
+`epsx + epsy` of `x - y`, and the runtime result is one rounding away from that exact difference.
 -/
 theorem approx_sub {x y : ℝ} {xR yR : R} {epsx epsy : ℝ}
     (hx : abs (NF.toReal xR - x) ≤ epsx)
@@ -277,37 +275,6 @@ theorem approx_neg {x : ℝ} {xR : R} {eps : ℝ}
     (add_le_add
       (Flocq.error_bound_ulp (β := β) (fexp := fexp) rnd _)
       hdiff)).trans_eq (add_comm _ _)
-
-/-- Absolute value in `NF` keeps the input error `eps`, because `abs` is `1`-Lipschitz, and the
-final rounding adds half an ULP of `|NF.toReal xR|`. -/
-theorem approx_abs {x : ℝ} {xR : R} {eps : ℝ}
-    (hx : abs (NF.toReal xR - x) ≤ eps) :
-    abs (NF.toReal (Numerics.MathFunctions.abs xR) - abs x) ≤
-      eps +
-        ulp β fexp
-            (abs (NF.toReal xR)) / 2 := by
-  let xhat : ℝ := NF.toReal xR
-  have hround :
-      abs (NF.toReal (Numerics.MathFunctions.abs xR) - abs xhat) ≤
-        ulp β fexp (abs xhat) / 2 := by
-    -- `NF.toReal (abs xR)` is a single rounding of `|xhat|`.
-    simpa [xhat, Numerics.MathFunctions.abs, NF.instMathFunctions,
-      NF.toReal, NF.roundR, NF.ofReal] using
-      Flocq.error_bound_ulp (β := β) (fexp := fexp) rnd (abs xhat)
-  have hxhat : abs (xhat - x) ≤ eps := by
-    simpa [xhat] using hx
-  -- `abs` is `1`-Lipschitz, so the input error passes through unchanged.
-  have hdiff : abs (abs xhat - abs x) ≤ eps :=
-    (abs_abs_sub_abs_le_abs_sub xhat x).trans hxhat
-  have :=
-    calc
-      abs (NF.toReal (Numerics.MathFunctions.abs xR) - abs x)
-          ≤ abs (NF.toReal
-              (Numerics.MathFunctions.abs xR) - abs xhat) +
-              abs (abs xhat - abs x) := abs_sub_le _ _ _
-      _ ≤ ulp β fexp (abs xhat) / 2 + eps := add_le_add hround hdiff
-      _ = eps + ulp β fexp (abs xhat) / 2 := add_comm _ _
-  simpa [xhat, add_assoc, add_left_comm, add_comm] using this
 
 /-- Forward-error budget `exp (a + eps) * eps + ulp (exp a) / 2` for one rounded exponential.
 
@@ -426,32 +393,32 @@ Clamped log on spec scalars: `log (max x ε)`.
 For `0 < ε` the clamp keeps the argument away from the singularity at `0`, which gives forward
 bounds for `log` with no domain hypothesis on `x`.
 -/
-def safeLog (ε : ℝ) (x : ℝ) : ℝ :=
+def clampedLog (ε : ℝ) (x : ℝ) : ℝ :=
   Real.log (max x ε)
 
 /--
-Clamped log in the rounded-real `NF` model: evaluate `safeLog` on the real value and round once.
+Clamped log in the rounded-real `NF` model: evaluate `clampedLog` on the real value and round once.
 The definition is noncomputable and does not implement a native logarithm.
 -/
-def safeLogR (ε : ℝ) (xR : R) : R :=
+def clampedLogR (ε : ℝ) (xR : R) : R :=
   NF.ofReal (β := β) (fexp := fexp) (rnd := rnd)
-    (safeLog (ε := ε) (NF.toReal xR))
+    (clampedLog (ε := ε) (NF.toReal xR))
 
 /--
-Forward approximation bound for `safeLog` in `NF`, for `0 < ε`.
+Forward approximation bound for `clampedLog` in `NF`, for `0 < ε`.
 
 On `[ε, ∞)` the logarithm is `(1/ε)`-Lipschitz, which carries the input error over as
 `(1/ε) * eps`, and the final rounding adds half an ULP.
 -/
-theorem approx_safeLog {x : ℝ} {xR : R} {eps ε : ℝ}
+theorem approx_clampedLog {x : ℝ} {xR : R} {eps ε : ℝ}
     (hε : 0 < ε)
     (hx : abs (NF.toReal xR - x) ≤ eps) :
-    abs (NF.toReal (safeLogR (β := β) (fexp := fexp) (rnd := rnd)
+    abs (NF.toReal (clampedLogR (β := β) (fexp := fexp) (rnd := rnd)
       ε xR) -
-          safeLog (ε := ε) x) ≤
+          clampedLog (ε := ε) x) ≤
       (1 / ε) * eps +
         ulp β fexp
-          (safeLog (ε := ε) (NF.toReal xR)) / 2 := by
+          (clampedLog (ε := ε) (NF.toReal xR)) / 2 := by
   set xhat : ℝ := NF.toReal xR
   set yhat : ℝ := max xhat ε
   set y : ℝ := max x ε
@@ -472,37 +439,37 @@ theorem approx_safeLog {x : ℝ} {xR : R} {eps ε : ℝ}
   have hround :
       abs
           (NF.toReal
-              (safeLogR (β := β) (fexp := fexp) (rnd := rnd) ε xR) -
+              (clampedLogR (β := β) (fexp := fexp) (rnd := rnd) ε xR) -
             Real.log yhat) ≤
         ulp β fexp (Real.log yhat) / 2 := by
-    -- `safeLogR` rounds the real `log (max x̂ ε)`.
+    -- `clampedLogR` rounds the real `log (max x̂ ε)`.
     have :
         NF.toReal
-            (safeLogR (β := β) (fexp := fexp) (rnd := rnd) ε xR) =
+            (clampedLogR (β := β) (fexp := fexp) (rnd := rnd) ε xR) =
           Flocq.round (β := β) (fexp := fexp) rnd (Real.log yhat) := by
-      simp [safeLogR, safeLog, xhat, yhat, NF.toReal, NF.roundR, NF.ofReal]
+      simp [clampedLogR, clampedLog, xhat, yhat, NF.toReal, NF.roundR, NF.ofReal]
     simpa [this] using Flocq.error_bound_ulp (β := β) (fexp := fexp) rnd (Real.log yhat)
 
   have :=
     calc
       abs
           (NF.toReal
-              (safeLogR (β := β) (fexp := fexp) (rnd := rnd) ε xR) -
-            safeLog (ε := ε) x)
+              (clampedLogR (β := β) (fexp := fexp) (rnd := rnd) ε xR) -
+            clampedLog (ε := ε) x)
           ≤ abs
               (NF.toReal
-                  (safeLogR (β := β) (fexp := fexp) (rnd := rnd) ε xR) -
+                  (clampedLogR (β := β) (fexp := fexp) (rnd := rnd) ε xR) -
                 Real.log yhat) +
-              abs (Real.log yhat - safeLog (ε := ε) x) := abs_sub_le _ _ _
+              abs (Real.log yhat - clampedLog (ε := ε) x) := abs_sub_le _ _ _
       _ ≤ ulp β fexp (Real.log yhat) / 2 + (1 / ε) * eps := by
             -- The second term is the `log` perturbation on the clamped inputs.
             have hlogy :
-                abs (Real.log yhat - safeLog (ε := ε) x) = abs (Real.log yhat - Real.log y) := by
-              simp [safeLog, y]
+                abs (Real.log yhat - clampedLog (ε := ε) x) = abs (Real.log yhat - Real.log y) := by
+              simp [clampedLog, y]
             rw [hlogy]
             exact add_le_add hround hdiff
-      _ = (1 / ε) * eps + ulp β fexp (safeLog (ε := ε) xhat) / 2 := by
-            simp [safeLog, xhat, yhat, add_comm]
+      _ = (1 / ε) * eps + ulp β fexp (clampedLog (ε := ε) xhat) / 2 := by
+            simp [clampedLog, xhat, yhat, add_comm]
   simpa [xhat] using this
 
 /-- Forward approximation bound for the ordinary square root when `0 < η ≤ x` and the runtime
@@ -512,7 +479,7 @@ With `0 ≤ NF.toReal xR` the clamped bound reduces to the ordinary square root.
 states the domain of the theorem: `Real.sqrt` is total (zero on negative arguments), and no IEEE
 invalid-operation check is involved.
 -/
-theorem approx_sqrt_of_pos_lb {x : ℝ} {xR : R} {eps η : ℝ}
+theorem approx_sqrt_of_pos_lowerBound {x : ℝ} {xR : R} {eps η : ℝ}
     (hη : 0 < η) (hdom : η ≤ x)
     (hxR : 0 ≤ NF.toReal xR)
     (hx : abs (NF.toReal xR - x) ≤ eps) :
@@ -531,7 +498,7 @@ theorem approx_sqrt_of_pos_lb {x : ℝ} {xR : R} {eps η : ℝ}
     exact hxR
   have hmaxR : max xR (0 : R) = xR := max_eq_left hxR0
   have hmaxS : max x 0 = x := max_eq_left hx0
-  have h := approx_sqrt_clamp_of_lb (β := β) (fexp := fexp) (rnd := rnd)
+  have h := approx_sqrt_clamp_of_pos_lowerBound (β := β) (fexp := fexp) (rnd := rnd)
     (x := x) (xR := xR) (eps := eps) (η := η) hη (by simpa [hmaxS] using hdom) hx
   simpa [hmaxR, hmaxS, hxR] using h
 
@@ -540,7 +507,7 @@ theorem approx_sqrt_of_pos_lb {x : ℝ} {xR : R} {eps η : ℝ}
 From `η ≤ x`, `|x̂ - x| ≤ eps` and `eps < η`, the runtime input satisfies `0 < x̂`, so callers need
 no separate runtime-domain hypothesis.
 -/
-theorem approx_sqrt_of_pos_lb_of_error {x : ℝ} {xR : R} {eps η : ℝ}
+theorem approx_sqrt_of_error_lt_lowerBound {x : ℝ} {xR : R} {eps η : ℝ}
     (hη : 0 < η) (hdom : η ≤ x) (hbudget : eps < η)
     (hx : abs (NF.toReal xR - x) ≤ eps) :
     abs
@@ -557,35 +524,34 @@ theorem approx_sqrt_of_pos_lb_of_error {x : ℝ} {xR : R} {eps η : ℝ}
         _ = abs (NF.toReal xR - x) := abs_sub_comm _ _
         _ ≤ eps := hx
     linarith
-  exact approx_sqrt_of_pos_lb (β := β) (fexp := fexp) (rnd := rnd)
+  exact approx_sqrt_of_pos_lowerBound (β := β) (fexp := fexp) (rnd := rnd)
     hη hdom hxR hx
 
 /--
 Forward approximation bound for multiplication in `NF`.
 
 For `x̂ = NF.toReal xR` and `ŷ = NF.toReal yR`, the budget is
-`(|x̂| + epsx) * epsy + (|ŷ| + epsy) * epsx` for the input perturbations and their cross term, plus
-half an ULP of `x̂ * ŷ` for the rounding.
+`|x̂| * epsy + |ŷ| * epsx + epsx * epsy` for the input perturbations and their cross term, plus half
+an ULP of `x̂ * ŷ` for the rounding (`ApproxScalar.round_mul`).
 -/
 theorem approx_mul {x y : ℝ} {xR yR : R} {epsx epsy : ℝ}
     (hx : abs (NF.toReal xR - x) ≤ epsx)
     (hy : abs (NF.toReal yR - y) ≤ epsy) :
     abs (NF.toReal (xR * yR) - (x * y)) ≤
-      ((abs (NF.toReal xR) + epsx) * epsy +
-        (abs (NF.toReal yR) + epsy) * epsx +
+      (abs (NF.toReal xR) * epsy + abs (NF.toReal yR) * epsx + epsx * epsy +
         ulp β fexp
             (NF.toReal xR *
               NF.toReal yR) / 2) := by
   have hx' :
-      ScalarApprox x
+      ApproxScalar x
         (NF.toReal xR) epsx := by
-    simpa [ScalarApprox] using hx
+    simpa [ApproxScalar] using hx
   have hy' :
-      ScalarApprox y
+      ApproxScalar y
         (NF.toReal yR) epsy := by
-    simpa [ScalarApprox] using hy
-  have h := roundedMul (β := β) (fexp := fexp) (rnd := rnd) hx' hy'
-  simpa [ScalarApprox,
+    simpa [ApproxScalar] using hy
+  have h := round_mul (β := β) (fexp := fexp) (rnd := rnd) hx' hy'
+  simpa [ApproxScalar,
     toReal_mul (β := β) (fexp := fexp) (rnd := rnd) xR yR] using h
 
 /-- Multiplying by a runtime constant `c` scales the input error by `|NF.toReal c|` and adds half

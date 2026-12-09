@@ -20,11 +20,10 @@ namespace TorchLean.Einops
 
 universe u
 
-open Tensor.Rep
+open Tensor
 
 section
 
-open Tensor (Rep)
 open Semantics (denoteRearrange)
 open Shape (Coord)
 
@@ -35,26 +34,24 @@ equalities.
 -/
 theorem Semantics.denoteRearrange_congr
     {α : Type u} [Storage α]
-    (first second : Transform)
-    (hFirstKind : first.value.normalized.kind = .rearrange)
-    (hSecondKind : second.value.normalized.kind = .rearrange)
+    (first second : Transform .rearrange)
     (hInputShape :
-      first.value.normalized.input =
-        second.value.normalized.input)
-    (hOutputShape : first.value.output = second.value.output)
+      first.plan.normalized.inputShape =
+        second.plan.normalized.inputShape)
+    (hOutputShape : first.plan.outputShape = second.plan.outputShape)
     (hEquivalent :
-      first.Equivalent second hFirstKind hSecondKind
+      first.Equivalent second
         hInputShape hOutputShape)
     (inputTensor : first.InputTensor α) :
-    denoteRearrange first hFirstKind inputTensor =
-      cast (congrArg (fun shape => Rep α shape) hOutputShape.symm)
-        (denoteRearrange second hSecondKind
-          (cast (congrArg (fun shape => Rep α shape) hInputShape)
+    denoteRearrange first inputTensor =
+      cast (congrArg (fun shape => Tensor α shape) hOutputShape.symm)
+        (denoteRearrange second
+          (cast (congrArg (fun shape => Tensor α shape) hInputShape)
             inputTensor)) := by
   rw [cast_eq_reindex hInputShape inputTensor]
   rw [cast_eq_reindex hOutputShape.symm]
   ext outputCoordinate
-  simpa only [denoteRearrange, Rep.reindex_apply, Equiv.cast_apply] using
+  simpa only [denoteRearrange, Tensor.reindex_apply, Equiv.cast_apply] using
     congrArg inputTensor (hEquivalent outputCoordinate)
 
 /--
@@ -63,78 +60,73 @@ Natural-number coordinate tensors separate rearrange maps, so equality of the de
 `denoteRearrange_congr` it is also necessary.
 -/
 theorem Transform.equivalent_of_denoteRearrange
-    (first second : Transform)
-    (hFirstKind : first.value.normalized.kind = .rearrange)
-    (hSecondKind : second.value.normalized.kind = .rearrange)
+    (first second : Transform .rearrange)
     (hInputShape :
-      first.value.normalized.input =
-        second.value.normalized.input)
-    (hOutputShape : first.value.output = second.value.output)
+      first.plan.normalized.inputShape =
+        second.plan.normalized.inputShape)
+    (hOutputShape : first.plan.outputShape = second.plan.outputShape)
     (hDenotations :
       ∀ inputTensor : first.InputTensor Nat,
-        denoteRearrange first hFirstKind inputTensor =
-          cast (congrArg (fun shape => Rep Nat shape) hOutputShape.symm)
-            (denoteRearrange second hSecondKind
-              (cast (congrArg (fun shape => Rep Nat shape) hInputShape)
+        denoteRearrange first inputTensor =
+          cast (congrArg (fun shape => Tensor Nat shape) hOutputShape.symm)
+            (denoteRearrange second
+              (cast (congrArg (fun shape => Tensor Nat shape) hInputShape)
                 inputTensor))) :
-    first.Equivalent second hFirstKind hSecondKind
+    first.Equivalent second
       hInputShape hOutputShape := by
   intro outputCoordinate
   apply Coord.linearize_injective
   apply Fin.ext
   let coordinateTensor : first.InputTensor Nat :=
-    Rep.ofFn fun inputCoordinate => (Coord.linearize inputCoordinate).val
+    Tensor.ofCoordFn fun inputCoordinate => (Coord.linearize inputCoordinate).val
   have hAtCoordinate :=
     congrArg (fun tensor => tensor outputCoordinate)
       (hDenotations coordinateTensor)
   rw [cast_eq_reindex hInputShape coordinateTensor] at hAtCoordinate
   rw [cast_eq_reindex hOutputShape.symm] at hAtCoordinate
-  simpa only [denoteRearrange, Rep.reindex_apply, coordinateTensor,
-    Rep.get_ofFn, Equiv.cast_apply] using hAtCoordinate
+  simpa only [denoteRearrange, Tensor.reindex_apply, coordinateTensor,
+    Tensor.get_ofCoordFn, Equiv.cast_apply] using hAtCoordinate
 
 /--
 For fixed shapes, coordinate equivalence is exactly equality of rearrange
 denotations on all natural-number tensors.
 -/
 theorem Transform.equivalent_iff_denoteRearrange
-    {first second : Transform}
-    {hFirstKind : first.value.normalized.kind = .rearrange}
-    {hSecondKind : second.value.normalized.kind = .rearrange}
+    {first second : Transform .rearrange}
     {hInputShape :
-      first.value.normalized.input =
-        second.value.normalized.input}
-    {hOutputShape : first.value.output = second.value.output} :
-    first.Equivalent second hFirstKind hSecondKind
+      first.plan.normalized.inputShape =
+        second.plan.normalized.inputShape}
+    {hOutputShape : first.plan.outputShape = second.plan.outputShape} :
+    first.Equivalent second
         hInputShape hOutputShape ↔
       ∀ inputTensor : first.InputTensor Nat,
-        denoteRearrange first hFirstKind inputTensor =
-          cast (congrArg (fun shape => Rep Nat shape) hOutputShape.symm)
-            (denoteRearrange second hSecondKind
-              (cast (congrArg (fun shape => Rep Nat shape) hInputShape)
+        denoteRearrange first inputTensor =
+          cast (congrArg (fun shape => Tensor Nat shape) hOutputShape.symm)
+            (denoteRearrange second
+              (cast (congrArg (fun shape => Tensor Nat shape) hInputShape)
                 inputTensor)) := by
   constructor
   · intro hEquivalent inputTensor
     exact Semantics.denoteRearrange_congr first second
-      hFirstKind hSecondKind hInputShape hOutputShape hEquivalent inputTensor
+      hInputShape hOutputShape hEquivalent inputTensor
   · exact equivalent_of_denoteRearrange first second
-      hFirstKind hSecondKind hInputShape hOutputShape
+      hInputShape hOutputShape
 
 /--
 Applying a rearrangement after reindexing by its inverse coordinate map
-recovers the output tensor. Together with `inverse_denoteRearrange`, this
+recovers the output tensor. Together with `reindex_symm_denoteRearrange`, this
 states both inverse laws at the semantic level.
 -/
-@[simp] theorem Semantics.denoteRearrange_inverse
+@[simp] theorem Semantics.denoteRearrange_reindex_symm
     {α : Type u} [Storage α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .rearrange)
+    (checked : Transform .rearrange)
     (outputTensor : checked.OutputTensor α) :
-    denoteRearrange checked hKind
-        (Rep.reindex
-          (checked.rearrangeEquiv hKind).symm outputTensor) =
+    denoteRearrange checked
+        (Tensor.reindex
+          checked.rearrangeEquiv.symm outputTensor) =
       outputTensor :=
-  Rep.reindex_symm_reindex
-    (checked.rearrangeEquiv hKind).symm outputTensor
+  Tensor.reindex_symm_reindex
+    checked.rearrangeEquiv.symm outputTensor
 
 /--
 Two successive checked rearrangements equal one reindexing by the composite
@@ -143,31 +135,29 @@ their physical shapes as fields, and the two middle shapes are equal only by hyp
 -/
 theorem Semantics.denoteRearrange_comp
     {α : Type u} [Storage α]
-    (first second : Transform)
-    (hFirstKind : first.value.normalized.kind = .rearrange)
-    (hSecondKind : second.value.normalized.kind = .rearrange)
+    (first second : Transform .rearrange)
     (hMiddleShape :
-      first.value.output = second.value.normalized.input)
+      first.plan.outputShape = second.plan.normalized.inputShape)
     (inputTensor : first.InputTensor α) :
-    denoteRearrange second hSecondKind
-        (cast (congrArg (fun shape => Rep α shape) hMiddleShape)
-          (denoteRearrange first hFirstKind inputTensor)) =
-      Rep.reindex
-        ((second.rearrangeEquiv hSecondKind).trans <|
+    denoteRearrange second
+        (cast (congrArg (fun shape => Tensor α shape) hMiddleShape)
+          (denoteRearrange first inputTensor)) =
+      Tensor.reindex
+        (second.rearrangeEquiv.trans <|
           (Equiv.cast (congrArg Coord hMiddleShape.symm)).trans <|
-            first.rearrangeEquiv hFirstKind)
+            first.rearrangeEquiv)
         inputTensor := by
   change
-    Rep.reindex (second.rearrangeEquiv hSecondKind)
-        (cast (congrArg (fun shape => Rep α shape) hMiddleShape)
-          (Rep.reindex
-            (first.rearrangeEquiv hFirstKind) inputTensor)) =
+    Tensor.reindex second.rearrangeEquiv
+        (cast (congrArg (fun shape => Tensor α shape) hMiddleShape)
+          (Tensor.reindex
+            first.rearrangeEquiv inputTensor)) =
       _
   rw [cast_eq_reindex hMiddleShape
-    (Rep.reindex
-      (first.rearrangeEquiv hFirstKind) inputTensor)]
-  rw [Rep.reindex_trans (first.rearrangeEquiv hFirstKind),
-    Rep.reindex_trans]
+    (Tensor.reindex
+      first.rearrangeEquiv inputTensor)]
+  rw [Tensor.reindex_trans first.rearrangeEquiv,
+    Tensor.reindex_trans]
 
 end
 

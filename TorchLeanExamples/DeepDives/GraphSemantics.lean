@@ -12,8 +12,9 @@ public import TorchLean.NN.IR.Builder
 public import TorchLean.NN.IR.Eval
 public import TorchLean.Tensor.FromFloat
 public import TorchLean.Tensor.Literal
-public import TorchLean.Verify.CROWN.BoundOps.FP32
+public import TorchLean.Verify.CROWN.BoundOps.Rounded
 public import TorchLean.Verify.CROWN.Op.Exec
+public import TorchLean.Verify.Trainer
 
 /-!
 # One graph, several scalar interpretations
@@ -32,8 +33,9 @@ $$
 It then takes three steps:
 1) Evaluate the graph in executable binary32 (`Binary32`).
 2) Run IBP on the operator graph (`TorchLean.CROWN.Op.runIBP`) with `Binary32` endpoints and
-   directed rounding.
-3) Point to the Lean theorem that the Boolean checker is sound (`Box.containsDecBool_sound`).
+   directed rounding, from a box that contains the `ℓ∞` ball of radius `0.05` around `center`
+   (`Verification.inputBoxFromFloat` rounds each endpoint outward).
+3) Point to the Lean theorem that the Boolean checker is sound (`Box.checkContains_sound`).
 
 `Binary32` is executable inside Lean, so the runnable example uses it.
 
@@ -49,7 +51,8 @@ open TorchLean.Tensor
 
 open TorchLean.CROWN
 
-namespace TorchLean.Examples.GraphSemantics
+namespace TorchLeanExamples.DeepDives.GraphSemantics
+open TorchLean
 
 /-- Command-line help for the graph-semantics tutorial, which takes no flags. -/
 def usage : String :=
@@ -157,33 +160,28 @@ def evaluate
 def center : Tensor Float [4] :=
   [0.3, -0.2, 0.1, 0.4]
 
-/-- An `eps`-ball around `center`, in the scalar type `α`. -/
-def inputBox {α : Type} [Storage α] [Context α] [FromFloat α] (eps : Float) :
-    Box α [4] :=
-  let center : Tensor α [4] :=
-    Tensor.map ofFloat center
-  let r : α := ofFloat eps
-  let radius : Tensor α [4] := Tensor.full (α := α) [4] r
-  { lo := (center - radius)
-    hi := center + radius }
+/-- The parameters in executable binary32, each literal rounded once. -/
+def binary32Parameters : Parameters Binary32 :=
+  floatParameters.map ofFloat
 
-/--
-Read a one-dimensional flat box back as a scalar box, failing loudly if the dimension is not one.
--/
-def scalarBox {α : Type} [Storage α] [Context α] (box : FlatBox α) :
-    Except String (Box α []) := do
-  if h : box.dim = 1 then
-    let lowerTensor : Tensor α [1] :=
-      Tensor.castShape box.lo
-        (congrArg (fun extent => ([extent] : Shape)) h)
-    let upperTensor : Tensor α [1] :=
-      Tensor.castShape box.hi
-        (congrArg (fun extent => ([extent] : Shape)) h)
-    let lower : α := lowerTensor[0]
-    let upper : α := upperTensor[0]
-    pure { lo := Tensor.full [] lower, hi := Tensor.full [] upper }
-  else
-    throw s!"expected a scalar FlatBox (dim=1), got dim={box.dim}"
+/-- The centre of the input box in executable binary32. -/
+def binary32Center : Tensor Binary32 [4] :=
+  Tensor.map ofFloat center
+
+/-- The input box: the binary64 ball of radius `0.05` around `center`, rounded outward, then each
+endpoint rounded outward to binary32, so the box contains the ball. -/
+def inputBox : FlatBox Binary32 :=
+  Verification.inputBoxFromFloat center 0.05
+
+/-- The IBP box of every node over `inputBox`, indexed by node id, with directed rounding via
+`BoundOps Binary32`. -/
+def nodeBoxes : Except String (Array (Option (FlatBox Binary32))) := do
+  let g ← graph
+  pure (Op.runIBP g (payload binary32Parameters) (Op.inputSeeds g [inputBox]))
+
+/-- The IBP box of the output over `inputBox`. -/
+def outputBounds : Except String (Box Binary32 []) := do
+  (← BoundRun.outputBox (← graph) (← nodeBoxes) 0).toScalarBox
 
 /-- Run the tutorial: evaluate at the center of the input box and propagate bounds over it. -/
 def run : IO Unit := do
@@ -191,32 +189,22 @@ def run : IO Unit := do
   let g ← IO.ofExcept graph
   IO.println s!"graph nodes = {g.nodes.size}"
 
-  let ieeeParameters : Parameters Binary32 := floatParameters.map ofFloat
-  let box : Box Binary32 [4] := inputBox (eps := 0.05)
-  let flatInputBox : FlatBox Binary32 := { dim := 4, lo := box.lo, hi := box.hi }
-
-  -- Evaluate at the center point.
-  let referenceInputIEEE : Tensor Binary32 [4] :=
-    Tensor.map ofFloat center
-  let outputAtCenter ← IO.ofExcept (evaluate ieeeParameters referenceInputIEEE)
+  let outputAtCenter ← IO.ofExcept (evaluate binary32Parameters binary32Center)
   IO.println s!"[eval configured binary32] y(x0) = {Tensor.pretty outputAtCenter}"
 
-  -- Compute the IBP box with directed rounding via
-  -- `BoundOps Binary32`.
-  let ibp := Op.runIBP g (payload ieeeParameters) (Op.inputSeeds g [flatInputBox])
-  let outFlat ← IO.ofExcept (Op.outputBox? g ibp 0)
-  let outBox ← IO.ofExcept (scalarBox outFlat)
+  -- Compute the IBP box with directed rounding.
+  let outBox ← IO.ofExcept outputBounds
   IO.println s!"[IBP IEEE endpoints] lo = {Tensor.pretty outBox.lo}"
   IO.println s!"[IBP IEEE endpoints] hi = {Tensor.pretty outBox.hi}"
-  IO.println "checker theorem: `TorchLean.CROWN.Box.containsDecBool_sound`"
+  IO.println "checker theorem: `TorchLean.CROWN.Box.checkContains_sound`"
 
 /-- Entry point. -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
   CLI.requireNoArgs "graph_semantics" args
   run
 
-end TorchLean.Examples.GraphSemantics
+end TorchLeanExamples.DeepDives.GraphSemantics

@@ -15,9 +15,12 @@ public import TorchLean.NN.Module.Objective
 # TorchLean NN: Sequential Models
 
 `TorchLean.nn.Sequential σ τ` runs `Layer`s left to right (PyTorch analogy: `torch.nn.Sequential`),
-and `f >>> g` composes two models. `nn.Objective.fromLoss`, `nn.Objective.mse` and
-`nn.Objective.oneHotCrossEntropy` pair a model with a scalar loss as a
-`TorchLean.ObjectiveDef`, which the runtime training code executes.
+and `f >>> g` composes two models. `TorchLean.nn.Model` is the one model signature over typed input
+ports, differentiable value inputs and non-differentiable data inputs such as token ids: a
+sequential model is one with one value input (`Sequential.toModel`), and `nn.IndexedModel` one with
+one data input. `Model.andThen` appends a sequential model to any model, and
+`Model.Objective.fromLoss` pairs any model with a scalar loss program over target value and data
+inputs as a `TorchLean.ObjectiveDef`, which the runtime training code executes.
 -/
 
 @[expose] public section
@@ -56,18 +59,11 @@ def stateShapes : {σ τ : Shape} → Sequential σ τ → List Shape
   | _, _, .id _ => []
   | _, _, .cons l rest => l.stateShapes ++ stateShapes rest
 
-/-- Append each layer's gradient flags in sequential state order. -/
-def requiresGradFlags : {σ τ : Shape} → Sequential σ τ → Array Bool → Array Bool
-  | _, _, .id _, flags => flags
-  | _, _, .cons layer rest, flags => requiresGradFlags rest (flags ++ layer.requiresGrad)
-
-/--
-Collect the gradient flags for all parameters and buffers in layer order.
-
-Persistent buffers carry `false`. The accumulator appends each layer's flags once.
--/
-def requiresGrad {σ τ : Shape} (model : Sequential σ τ) : Array Bool :=
-  requiresGradFlags model #[]
+/-- The roles of the parameters and persistent buffers of a sequential model: each layer's
+`roles` appended in order, over the flat state list of `stateShapes`. -/
+def roles : {σ τ : Shape} → (m : Sequential σ τ) → StateRoles (stateShapes m)
+  | _, _, .id _ => .nil
+  | _, _, .cons l rest => l.roles.append (roles rest)
 
 /-- Validate every layer's static value-level configuration. -/
 def validate : {σ τ : Shape} → Sequential σ τ → Except String Unit
@@ -77,37 +73,28 @@ def validate : {σ τ : Shape} → Sequential σ τ → Except String Unit
       validate rest
 
 /--
-Initial parameter and persistent-buffer values for a sequential model.
-
-Each layer's `initState` is appended in order, which gives the flat state list that `forward` and
-the supervised module constructors expect.
+Initialization plan of a sequential model: each layer's `init` appended in order, which gives the
+flat state list that `forward` and the supervised module constructors expect.
 -/
-def initState : {σ τ : Shape} → (m : Sequential σ τ) → TorchLean.TensorPack Float (stateShapes m)
+def init : {σ τ : Shape} → (m : Sequential σ τ) → Init.Plan (stateShapes m)
   | _, _, .id _ => .nil
-  | _, _, .cons l rest =>
-      let xs := l.initState
-      let ys := initState rest
-      TorchLean.Pack.append
-        (ss₁ := l.stateShapes) (ss₂ := stateShapes rest) xs ys
+  | _, _, .cons l rest => l.init.append (init rest)
 
-/--
-Collect a storage-first initializer plan when every parameterized layer supplies one.
+/-- Initial parameter and persistent-buffer values of a sequential model, the value of its plan
+`init`. -/
+def initState {σ τ : Shape} (m : Sequential σ τ) : TorchLean.TensorPack Float (stateShapes m) :=
+  (init m).value
 
-Parameter-free layers need no annotation and contribute the empty plan. If any parameterized layer
-has only tensor-valued initializers, the whole model falls back to the ordinary initialization path.
--/
-def runtimeInit? : {σ τ : Shape} → (m : Sequential σ τ) →
-    Option (Init.Plan (stateShapes m))
-  | _, _, .id _ => some .nil
-  | _, _, .cons l rest =>
-      match l.runtimeInit, runtimeInit? rest with
-      | some xs, some ys => some (xs.append ys)
-      | _, _ => none
+/-- The initial state of a model with a first layer is the first layer's, then the rest's. -/
+theorem initState_cons {σ τ υ : Shape} (l : Layer σ τ) (rest : Sequential τ υ) :
+    initState (.cons l rest) = l.initState.append (initState rest) :=
+  Init.Plan.value_append l.init (init rest)
 
-/-- Whether any layer in the sequence updates mutable buffers through an `updateBuffers` hook. -/
-def hasBufferUpdates : {σ τ : Shape} → Sequential σ τ → Bool
+/-- Whether any layer in the sequence updates buffers in a training forward: whether any layer's
+`nn.BufferEffect` is not `none`. -/
+def isBufferUpdating : {σ τ : Shape} → Sequential σ τ → Bool
   | _, _, .id _ => false
-  | _, _, .cons l rest => l.updateBuffers.isSome || hasBufferUpdates rest
+  | _, _, .cons l rest => l.bufferEffect.updatesBuffers || isBufferUpdating rest
 
 /--
 `comp f g` runs `f`, then `g`. The infix `f >>> g` comes with `open scoped TorchLean.nn.Sequential`,
@@ -123,9 +110,9 @@ def comp {σ τ υ : Shape} : Sequential σ τ → Sequential τ υ → Sequenti
 Internal evaluator that splits the flat model state as it walks the model. It is the
 reference-level forward pass behind `forward`.
 
-In `Mode.train`, a layer that has an `updateBuffers` hook and leaves `updatesBuffersInForward`
-false passes that hook, with its state and its input, to the interpreter's
-`Ops.updateBuffers?` observer when the interpreter provides one.
+After each layer's forward, `nn.BufferEffect.observe` issues the layer's buffer effect: in
+`Mode.train`, a layer whose effect is `afterForward update` passes `update`, with its roles, its
+state and its input, to the interpreter's `Ops.updateBuffers?` hook when the interpreter has one.
 -/
 def forwardState {σ τ : Shape} (model : Sequential σ τ) {α : Type} [TorchLean.Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
@@ -140,10 +127,7 @@ def forwardState {σ τ : Shape} (model : Sequential σ τ) {α : Type} [TorchLe
           (ss₁ := l.stateShapes) (ss₂ := stateShapes rest) ps
       do
         let y ← l.forwardRef (α := α) (m := m) mode psL x
-        if mode == .train && !l.updatesBuffersInForward then
-          if let some update := l.updateBuffers then
-            if let some observe := Ops.updateBuffers? (m := m) (α := α) then
-              observe psL x (update mode)
+        l.bufferEffect.observe l.roles mode psL x
         forwardState (model := rest) (α := α) (m := m) mode psR y
 
 /--
@@ -164,68 +148,35 @@ def forward {σ τ : Shape} (model : Sequential σ τ) (mode : Mode := .eval)
         forwardState (model := model) (α := α) (m := m) mode ps x)
 
 /--
-The evaluation-mode meaning of `model` at any scalar, with `params` the values of all of its state
-(parameters and buffers): `forwardState` under the total pure interpreter `Ops Id α`.
+The checked pure call of `model` in `mode`, evaluation by default, at any scalar, with `params`
+the values of all of its state (parameters and buffers): `validate model`, then `forwardState`
+under the checked pure interpreter `Ops (Except String) α` (`functionalCall_of_validate`). The call
+returns an error for a model that fails its checks, so `Sequential.invalid` never computes its
+placeholder zeros here. It also returns an error for an operator with no rule at the scalar, such
+as a `custom` node, whose program only a graph stores, and for an argument outside the domain of
+an operator's rule, as the eager CPU tape does. Proofs state their results over the total meaning
+`forwardState (m := Id)`. Each operation that succeeds returns the meaning's outputs
+(`Ops.checkedApplyAll_eq_ok`), and a one-operator layer that passes its checks returns its rule's
+output under both interpreters (`forwardState_fromLayer_op_checked`). No theorem identifies the
+result of the call with the meaning of a whole model, however: the forward of a layer is a program
+over any interpreter, and nothing proves that two interpreters agree on it. PyTorch analogue:
+`torch.func.functional_call`.
 -/
-def eval {σ τ : Shape} (model : Sequential σ τ) {α : Type} [TorchLean.Storage α] [Context α]
-    (params : TorchLean.TensorPack α (stateShapes model)) (x : Tensor α σ) : Tensor α τ :=
-  forwardState (m := Id) model .eval params x
+def functionalCall {σ τ : Shape} (model : Sequential σ τ) {α : Type}
+    [TorchLean.Storage α] [Context α]
+    (params : TorchLean.TensorPack α (stateShapes model)) (x : Tensor α σ)
+    (mode : Mode := .eval) : Except String (Tensor α τ) := do
+  validate model
+  forwardState (m := Except String) model mode params x
 
   /-!
-  ## Forward and inference helpers
+  ## Graph lowering
 
-  `Mode.train` and `Mode.eval` choose how layers such as dropout and BatchNorm behave.
-  `forwardNoGrad` takes live parameters and a concrete input, runs eagerly without recording
-  gradients, and returns the output tensor. Evaluation mode is the default. Decoding and sampling
-  loops can use it to read their logits.
-
-  For repeated graph execution, call `lowerToTypedGraph` once and evaluate the result with
+  `Mode.train` and `Mode.eval` choose how layers such as dropout and BatchNorm behave. For
+  repeated graph execution, call `lowerToTypedGraph` once and evaluate the result with
   `nn.TypedGraphModel.forward`. The recorded graph keeps the layer mode selected during lowering.
+  Eager inference on live parameters, without a backward tape, is `nn.Module.forward`.
   -/
-
-  /--
-  Run an eager forward pass for one concrete input under the given mode.
-
-  The pass validates `model`, runs on the eager runtime so that CUDA kernels stay available, and
-  reads back the concrete output. No backward pass follows, so it then releases the tape and, on
-  CUDA, the ephemeral device buffers. Use it in validation, decoding, diffusion sampling and other
-  inference loops.
-  -/
-  def forwardNoGrad {σ τ : Shape}
-      (options : Session.Config)
-      (model : Sequential σ τ)
-      {α : Type} [TorchLean.Storage α] [Context α]
-      [tensorTransfer : TensorTransfer α]
-      (params : ParamList α (stateShapes model))
-      (x : TorchLean.Tensor α σ) (mode : Mode := .eval)
-      (rngCounter : Option (IO.Ref Nat) := none) : IO (TorchLean.Tensor α τ) := do
-    IO.ofExcept (validate model)
-    -- Inference runs on the eager session machinery so that it can select native kernels. Its
-    -- leaves are non-differentiable, and the transient tape is released before the call returns.
-    let sess ← Session.create (α := α) options
-      (gradEnabled := false)
-    let sess := match rngCounter with
-      | some counter => { sess with rngCounter := counter }
-      | none => sess
-    sess.resetTape
-    try
-      let outRef ← (do
-        let pRefs ← ParamList.use (α := α)
-          (ss := stateShapes model) params
-        let xRefs ← Session.useInputs (α := α)
-          (ss := [σ]) (.cons x .nil)
-        let allRefs := Pack.append
-          (ss₁ := stateShapes model) (ss₂ := [σ]) pRefs xRefs
-        CurriedRef.uncurry
-          (ss := stateShapes model ++ [σ])
-          (forward model (mode := mode) (α := α)) allRefs) |>.run sess
-      Session.getValue (α := α) sess outRef
-    finally
-      -- The result has its own host storage. Retire the tape even if execution or readback throws,
-      -- preserving shared parameter snapshots and reusable device blocks for the next call.
-      sess.resetTape
-      if sess.options.usesCUDA then
-        LibTorch.Buffer.collectGarbage
 
   /--
   Lower a sequential model into a reusable `TypedGraph`.
@@ -240,118 +191,155 @@ def eval {σ τ : Shape} (model : Sequential σ τ) {α : Type} [TorchLean.Stora
     match validate model with
     | .error message => throw <| IO.userError message
     | .ok () =>
-        Autodiff.lowerToTypedGraph (α := α)
+        Program.lowerToTypedGraph (α := α)
           (paramShapes := stateShapes model) (inputShapes := [σ]) (τ := τ)
-          (fun {β} _ _ _ => forward model (mode := mode) (α := β))
+          (forward model (mode := mode) (α := α))
 
-  /--
-Update per-layer buffers across a sequential model.
-
-A reference replay walks the model left to right. Each layer with an `updateBuffers` hook updates
-its state from its input in the replay, and `nn.Layer.forwardTensor` under the updated state gives
-the next layer's input. The replay does not observe a previous runtime execution or reproduce an
-eager session's random stream. Live modules and trainers update buffers through the hooks of their
-own forward pass.
-
-PyTorch analogy: updating `running_mean` / `running_var` buffers during a forward pass in train
-mode.
--/
-def updateBuffers {σ τ : Shape} (mode : Mode) (model : Sequential σ τ)
-    {α : Type} [TorchLean.Storage α] [Context α]
-    (ps : TorchLean.TensorPack α (stateShapes model)) (x : Tensor α σ) :
-    IO (TorchLean.TensorPack α (stateShapes model)) :=
-  match model with
-  | .id _ => pure .nil
-  | .cons l rest => do
-      let (psL, psR) :=
-        TorchLean.Pack.split
-          (ss₁ := l.stateShapes) (ss₂ := stateShapes rest) ps
-      let psL' ←
-        match l.updateBuffers with
-        | some f => f mode psL x
-        | none => pure psL
-      let y ← Layer.forwardTensor l mode psL' x
-      let psR' ← updateBuffers mode rest psR y
-      pure <| TorchLean.Pack.append
-        (ss₁ := l.stateShapes) (ss₂ := stateShapes rest) psL' psR'
+/-- The state of a sequential model: its layers' states in order, checked by `validate`. -/
+def toStateSpec {σ τ : Shape} (model : Sequential σ τ) : StateSpec where
+  kind := "Sequential"
+  stateShapes := stateShapes model
+  init := init model
+  roles := roles model
+  validateConfig := validate model
 
 end Sequential
 
-/-! ## Scalar objectives -/
+/-! ## Models over typed input ports -/
+
+/--
+A model with the value inputs `ins`, the data inputs `dataIns` with entries in `β` and one output
+of shape `τ`: its state (`StateSpec`), a check of concrete data inputs and a forward program in each
+mode. Value inputs are differentiable tensors in the execution scalar, as every `nn.Sequential`
+input. Data inputs are non-differentiable tensors, such as token ids in `Fin vocabularySize`, which
+never receive gradients and are never reinterpreted in the scalar.
+
+An `nn.Sequential σ τ` is a model with one value input (`Sequential.toModel`) and an
+`nn.IndexedModel σ τ β` one with one data input. `Model.andThen`, `Model.Objective.fromLoss` and
+`nn.Module` take every model.
+-/
+structure Model (ins dataIns : List Shape) (β : Type) [Storage β] (τ : Shape) extends StateSpec
+    where
+  kind := "Model"
+  /--
+  Verdict on concrete data inputs, for conditions the shape type cannot express. Every runtime path
+  checks the data inputs with it before running the program.
+  -/
+  validateInput : TensorPack β dataIns → Except String Unit := fun _ => pure ()
+  /--
+  The forward program in a given mode, scalar-polymorphic in its execution type: the state, then
+  the value inputs, then the data inputs.
+  -/
+  forward :
+    Mode → ∀ {α : Type}, [Storage α] → [Context α] →
+      Program α (stateShapes ++ ins) τ dataIns β
+
+/-- A sequential model as a model with one value input, its own input, and no data inputs, which
+take any element type `β`, `Unit` by default. -/
+def Sequential.toModel {σ τ : Shape} (model : Sequential σ τ) (β : Type := Unit) [Storage β] :
+    Model [σ] [] β τ :=
+  { model.toStateSpec with
+    forward := fun mode {α} _ _ => Sequential.forward model mode (α := α) }
+
+namespace Model
+
+/--
+A model with no parameters or buffers for a configuration that failed a static check, labeled
+`kind`. `StateSpec.validate` rejects it with `message` before allocation or execution, so its
+program, zeros, never runs.
+-/
+def invalid {ins dataIns : List Shape} {β : Type} [Storage β] {τ : Shape}
+    (kind message : String) : Model ins dataIns β τ where
+  kind := kind
+  stateShapes := []
+  init := .nil
+  roles := .nil
+  validateConfig := .error message
+  forward := fun _ {α} _ _ {m} _ _ =>
+    CurriedRef.curry (Ref := Ref (m := m) (α := α)) (ss := [] ++ ins)
+      (β := CurriedRef (fun s => Ops.DataRef (m := m) (α := α) β s) dataIns
+        (m (Ref (m := m) (α := α) τ)))
+      fun _ => CurriedRef.curry (Ref := fun s => Ops.DataRef (m := m) (α := α) β s)
+        (ss := dataIns) fun _ => Ops.const (m := m) (α := α) (Tensor.zeros τ)
+
+/--
+Run the sequential model `rest` on the output of `first`, a model with the inputs and the input
+check of `first` and the state of `first` followed by that of `rest`.
+-/
+def andThen {ins dataIns : List Shape} {β : Type} [Storage β] {τ υ : Shape}
+    (first : Model ins dataIns β τ) (rest : Sequential τ υ) : Model ins dataIns β υ :=
+  { first.toStateSpec.append s!"{first.kind} → Sequential" rest.toStateSpec with
+    validateInput := first.validateInput
+    forward := fun mode {α} _ _ {m} _ _ =>
+      CurriedRef.curry (Ref := Ref (m := m) (α := α))
+        (ss := first.stateShapes ++ Sequential.stateShapes rest ++ ins)
+        (β := CurriedRef (fun s => Ops.DataRef (m := m) (α := α) β s) dataIns
+          (m (Ref (m := m) (α := α) υ)))
+        fun arguments =>
+          let (state, inputs) := Pack.split (F := Ref (m := m) (α := α))
+            (ss₁ := first.stateShapes ++ Sequential.stateShapes rest) (ss₂ := ins) arguments
+          let (firstState, restState) := Pack.split (F := Ref (m := m) (α := α))
+            (ss₁ := first.stateShapes) (ss₂ := Sequential.stateShapes rest) state
+          CurriedRef.curry (Ref := fun s => Ops.DataRef (m := m) (α := α) β s) (ss := dataIns)
+            fun data => do
+              let output ← CurriedRef.uncurry
+                (Ref := fun s => Ops.DataRef (m := m) (α := α) β s) (ss := dataIns)
+                (CurriedRef.uncurry (Ref := Ref (m := m) (α := α))
+                  (ss := first.stateShapes ++ ins)
+                  (first.forward mode (α := α) (m := m)) (firstState.append inputs)) data
+              Sequential.forwardState (model := rest) (α := α) (m := m) mode restState output }
 
 namespace Objective
 
-open Sequential
-
 /--
-Pair an immutable sequential model with a scalar loss.
+Pair a model with a scalar loss of its prediction and a target given by value inputs of the shapes
+`targets` and data inputs of the shapes `dataTargets`, such as class labels.
 
-The resulting definition initializes the model's complete parameter-and-buffer state and computes
-the loss from one `(input, target)` pair. Training mode is the default, so pass
-`mode := nn.Mode.eval` when evaluating a mode-sensitive model.
+The objective takes the model's value inputs followed by the target's as its inputs, and the
+model's data inputs, checked by `validateInput`, followed by the target's as its data. Because the
+packs are separate, data inputs never receive gradients and are never reinterpreted in the model's
+floating-point element type; the target's data share the element type `β` of the model's. The
+target shapes are independent of the output shape `τ`, so the loss may compare the prediction with
+labels in another representation. Training mode is the default, so pass `mode := nn.Mode.eval` when
+evaluating a mode-sensitive model.
 -/
-def fromLoss {σ τ : Shape} (model : Sequential σ τ)
-    (loss : ∀ {α : Type}, [TorchLean.Storage α] → [Context α] →
-      Program α [τ, τ] [])
+def fromLoss {ins dataIns : List Shape} {β : Type} [Storage β] {τ : Shape}
+    {targets dataTargets : List Shape}
+    (model : Model ins dataIns β τ)
+    (loss : ∀ {α : Type}, [Storage α] → [Context α] → Program α (τ :: targets) [] dataTargets β)
     (mode : Mode := .train) :
-    ObjectiveDef Unit (stateShapes model) [σ, τ] :=
-  { initState := initState model
-    runtimeInit := runtimeInit? model
-    requiresGrad := requiresGrad model
-    validate := validate model
-    loss := fun {α} => by
-      intro _ _; exact
-        (fun {m} _ _ =>
-          CurriedRef.curry (Ref := Ref (m := m) (α := α))
-            (ss := stateShapes model ++ [σ, τ])
-            (β := m (Ref (m := m) (α := α) [])) (fun args => do
-              let (ps, xy) :=
-                Pack.split (F := Ref (m := m) (α := α))
-                  (ss₁ := stateShapes model) (ss₂ := [σ, τ]) args
-              let .cons x (.cons y .nil) := xy
-              let yhat ← forwardState (model := model) (α := α) (m := m) mode ps x
-              CurriedRef.uncurry (Ref := Ref (m := m) (α := α)) (ss := [τ, τ])
-                (loss (α := α) (m := m)) (.cons yhat (.cons y .nil))
-          ))
-  }
-
-/-- Pair a model with mean-squared error. -/
-def mse {σ τ : Shape} (model : Sequential σ τ)
-    (reduction : TorchLean.Loss.Reduction :=
-  .mean) (mode : Mode := .train) :
-    ObjectiveDef Unit (stateShapes model) [σ, τ] :=
-  fromLoss (model := model) (mode := mode) (loss := fun {α} _ _ =>
-    fun {m} _ _ =>
-      fun yhat y => TorchLean.Loss.mse (m := m) (α := α) (s := τ) yhat y
-        (reduction := reduction))
-
-/-- Pair a model with one-hot cross entropy along `axis`. An `axis` outside the rank of `τ` gives an
-objective whose `validate` fails. -/
-def oneHotCrossEntropy {σ τ : Shape} (model : Sequential σ τ)
-    (axis : Nat)
-    (reduction : TorchLean.Loss.Reduction := .mean)
-    (mode : Mode := .train) :
-    ObjectiveDef Unit (stateShapes model) [σ, τ] :=
-  if axisInBounds : axis < τ.rank then
-    letI : Shape.AxisInBounds axis τ :=
-      Shape.AxisInBounds.mk axisInBounds
-    fromLoss (model := model) (mode := mode) (loss := fun {α} _ _ =>
-      fun {m} _ _ =>
-        fun logits targetOneHot =>
-          TorchLean.Loss.oneHotCrossEntropy (m := m) (α := α) (s := τ) axis
-            logits targetOneHot
-            (reduction := reduction))
-  else
-    let fallback :=
-      fromLoss (model := model) (mode := mode) (loss := fun {α} _ _ =>
-        fun {m} _ _ =>
-          fun _ _ =>
-            Ops.const (m := m) (α := α) (Tensor.zeros []))
-    { fallback with
-      validate := do
-        fallback.validate
-        throw s!"OneHotCrossEntropy: axis {axis} is out of bounds for rank {τ.rank}" }
+    ObjectiveDef β model.stateShapes (ins ++ targets) (dataIns ++ dataTargets) :=
+  { init := model.init
+    roles := model.roles
+    validate := model.validate
+    validateDataInputs := fun data =>
+      model.validateInput (Pack.split (ss₁ := dataIns) (ss₂ := dataTargets) data).1
+    loss := fun {α} _ _ {m} _ _ =>
+      CurriedRef.curry (Ref := Ref (m := m) (α := α)) (ss := model.stateShapes ++ (ins ++ targets))
+        (β := CurriedRef (fun s => Ops.DataRef (m := m) (α := α) β s) (dataIns ++ dataTargets)
+          (m (Ref (m := m) (α := α) [])))
+        fun arguments =>
+          let (state, inputsAndTargets) := Pack.split (F := Ref (m := m) (α := α))
+            (ss₁ := model.stateShapes) (ss₂ := ins ++ targets) arguments
+          let (inputs, targetValues) := Pack.split (F := Ref (m := m) (α := α))
+            (ss₁ := ins) (ss₂ := targets) inputsAndTargets
+          CurriedRef.curry (Ref := fun s => Ops.DataRef (m := m) (α := α) β s)
+            (ss := dataIns ++ dataTargets) fun allData => do
+              let (data, targetData) := Pack.split
+                (F := fun s => Ops.DataRef (m := m) (α := α) β s)
+                (ss₁ := dataIns) (ss₂ := dataTargets) allData
+              let prediction ← CurriedRef.uncurry
+                (Ref := fun s => Ops.DataRef (m := m) (α := α) β s) (ss := dataIns)
+                (CurriedRef.uncurry (Ref := Ref (m := m) (α := α))
+                  (ss := model.stateShapes ++ ins)
+                  (model.forward mode (α := α) (m := m)) (state.append inputs)) data
+              CurriedRef.uncurry (Ref := fun s => Ops.DataRef (m := m) (α := α) β s)
+                (ss := dataTargets)
+                (CurriedRef.uncurry (Ref := Ref (m := m) (α := α)) (ss := τ :: targets)
+                  (loss (α := α) (m := m)) (.cons prediction targetValues)) targetData }
 
 end Objective
+
+end Model
 
 end TorchLean.nn

@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.SomeTensor
-public import TorchLean.Tensor.Pack
+public import TorchLean.Tensor.TensorPack
 
 /-!
 # Tensor Shape-Erasure Boundary
@@ -33,70 +33,48 @@ def erase : {ss : List Shape} →
   | _ :: ss, .cons tensor tensors =>
       #[SomeTensor.ofTensor tensor] ++ erase (ss := ss) tensors
 
-/-- Tag each shape-erased tensor with its runtime index, beginning at `start`. -/
-def eraseIndexed : {ss : List Shape} →
-    TensorPack α ss → Nat → Array (Nat × SomeTensor α)
-  | [], .nil, _ => #[]
-  | _ :: ss, .cons tensor tensors, index =>
-      #[(index, SomeTensor.ofTensor tensor)] ++
-        eraseIndexed (ss := ss) tensors (index + 1)
-
 /-- Push the shape-erased tensors of a pack onto `acc`, from the head of the pack onward. -/
-def eraseAux : {ss : List Shape} →
+def eraseOnto : {ss : List Shape} →
     TensorPack α ss → Array (SomeTensor α) → Array (SomeTensor α)
   | [], .nil, acc => acc
   | _ :: ss, .cons tensor tensors, acc =>
-      eraseAux (ss := ss) tensors (acc.push (SomeTensor.ofTensor tensor))
+      eraseOnto (ss := ss) tensors (acc.push (SomeTensor.ofTensor tensor))
 
 /-- Pushing onto `acc` appends the ordinary shape erasure to it. -/
-theorem eraseAux_eq : {ss : List Shape} →
+theorem eraseOnto_eq : {ss : List Shape} →
     (tensors : TensorPack α ss) → (acc : Array (SomeTensor α)) →
-      eraseAux tensors acc = acc ++ erase tensors
-  | [], .nil, acc => by simp [eraseAux, erase]
+      eraseOnto tensors acc = acc ++ erase tensors
+  | [], .nil, acc => by simp [eraseOnto, erase]
   | _ :: _, .cons tensor tensors, acc => by
-      rw [eraseAux, eraseAux_eq tensors, erase]
+      rw [eraseOnto, eraseOnto_eq tensors, erase]
       simp
 
 /-- `erase` in one pass of pushes, which replaces it in compiled code. -/
 def eraseFast {ss : List Shape} (tensors : TensorPack α ss) :
     Array (SomeTensor α) :=
-  eraseAux tensors #[]
+  eraseOnto tensors #[]
 
 /-- Compiled code runs `eraseFast` in place of `erase`. -/
-@[csimp] theorem eraseFast_eq :
+@[csimp] theorem erase_eq_eraseFast :
     @erase = @eraseFast := by
   funext α storage ss tensors
-  simp [eraseFast, eraseAux_eq]
+  simp [eraseFast, eraseOnto_eq]
 
-/-- Push the indexed shape-erased tensors of a pack onto `acc`, numbering from `index`. -/
-def eraseIndexedAux : {ss : List Shape} →
-    TensorPack α ss → Nat → Array (Nat × SomeTensor α) → Array (Nat × SomeTensor α)
-  | [], .nil, _, acc => acc
-  | _ :: ss, .cons tensor tensors, index, acc =>
-      eraseIndexedAux (ss := ss) tensors (index + 1)
-        (acc.push (index, SomeTensor.ofTensor tensor))
+/-- Tag each shape-erased tensor with its runtime index, beginning at `start`. -/
+def eraseIndexed {ss : List Shape} (tensors : TensorPack α ss) (start : Nat) :
+    Array (Nat × SomeTensor α) :=
+  (erase tensors).mapIdx fun index tensor => (start + index, tensor)
 
-/-- Pushing onto `acc` appends the ordinary indexed shape erasure to it. -/
-theorem eraseIndexedAux_eq : {ss : List Shape} →
-    (tensors : TensorPack α ss) → (index : Nat) → (acc : Array (Nat × SomeTensor α)) →
-      eraseIndexedAux tensors index acc =
-        acc ++ eraseIndexed tensors index
-  | [], .nil, _, acc => by simp [eraseIndexedAux, eraseIndexed]
-  | _ :: _, .cons tensor tensors, index, acc => by
-      rw [eraseIndexedAux, eraseIndexedAux_eq tensors,
-        eraseIndexed]
-      simp
+theorem eraseIndexed_nil (start : Nat) :
+    eraseIndexed (α := α) (ss := []) .nil start = #[] :=
+  rfl
 
-/-- `eraseIndexed` in one pass of pushes, which replaces it in compiled code. -/
-def eraseIndexedFast {ss : List Shape} (tensors : TensorPack α ss)
-    (index : Nat) : Array (Nat × SomeTensor α) :=
-  eraseIndexedAux tensors index #[]
-
-/-- Compiled code runs `eraseIndexedFast` in place of the indexed erasure. -/
-@[csimp] theorem eraseIndexedFast_eq :
-    @eraseIndexed = @eraseIndexedFast := by
-  funext α storage ss tensors index
-  simp [eraseIndexedFast, eraseIndexedAux_eq]
+/-- The head of a pack is tagged with `start`, and its tail is numbered from `start + 1`. -/
+theorem eraseIndexed_cons {s : Shape} {ss : List Shape} (tensor : Tensor α s)
+    (tensors : TensorPack α ss) (start : Nat) :
+    eraseIndexed (.cons tensor tensors) start =
+      #[(start, SomeTensor.ofTensor tensor)] ++ eraseIndexed tensors (start + 1) := by
+  simp [eraseIndexed, erase, Array.mapIdx_append, Nat.add_assoc, Nat.add_comm 1]
 
 /--
 Recover a statically shape-indexed pack from a prefix of a shape-erased runtime array.
@@ -139,12 +117,11 @@ theorem mem_eraseIndexed_lt :
       ∀ {pid : Nat} {pg : SomeTensor α},
         (pid, pg) ∈ eraseIndexed (α := α) (ss := ss) ts start → pid < start + ss.length
   | [], .nil, start, pid, pg, hmem => by
-      simp [eraseIndexed] at hmem
+      simp [eraseIndexed_nil] at hmem
   | _ :: ss, .cons _t ts, start, pid, pg, hmem => by
-      simp [eraseIndexed] at hmem
+      simp [eraseIndexed_cons] at hmem
       cases hmem with
       | inl h =>
-          -- head element: `pid = start`
           have hpid : pid = start := h.1
           cases hpid
           -- After rewriting `(_ :: ss).length`, this is `start < start + Nat.succ ss.length`.

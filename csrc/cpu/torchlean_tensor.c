@@ -1,7 +1,14 @@
 #include <lean/lean.h>
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define TORCHLEAN_WEAK __attribute__((weak))
@@ -81,12 +88,56 @@ LEAN_EXPORT lean_obj_res torchlean_float_array_append_slice(
 }
 
 /*
+ * The tile edge of the transposes of a [rows, columns] rectangle.
+ *
+ * A 32-wide tile thrashes L1 cache sets at common power-of-two strides.
+ * Sixteen is best for small matrices; eight keeps the larger-stride case
+ * below the cache associativity limit.
+ */
+static size_t torchlean_transpose_tile(size_t rows, size_t columns) {
+  return (rows >= 256 || columns >= 256) ? 8 : 16;
+}
+
+/*
+ * Run STATEMENT once per entry of the row-major [rows, columns] rectangle,
+ * tile by tile, with source_index = row * columns + column and result_index
+ * = column * rows + row, the entry's index in the row-major [columns, rows]
+ * transpose. Blocking keeps both the source reads and the output writes
+ * within a small working set. The packed, moved and retained transposes
+ * differ only in STATEMENT, which each compiles into the walk.
+ */
+#define TORCHLEAN_TRANSPOSE_TILES(STATEMENT)                              \
+  do {                                                                    \
+    const size_t tile = torchlean_transpose_tile(rows, columns);          \
+    for (size_t row_block = 0; row_block < rows; row_block += tile) {     \
+      size_t row_stop = row_block + tile;                                 \
+      if (row_stop > rows) {                                              \
+        row_stop = rows;                                                  \
+      }                                                                   \
+      for (size_t column_block = 0; column_block < columns;               \
+           column_block += tile) {                                        \
+        size_t column_stop = column_block + tile;                         \
+        if (column_stop > columns) {                                      \
+          column_stop = columns;                                          \
+        }                                                                 \
+        for (size_t row = row_block; row < row_stop; ++row) {             \
+          for (size_t column = column_block; column < column_stop;        \
+               ++column) {                                                \
+            size_t source_index = row * columns + column;                 \
+            size_t result_index = column * rows + row;                    \
+            STATEMENT                                                     \
+          }                                                               \
+        }                                                                 \
+      }                                                                   \
+    }                                                                     \
+  } while (0)
+
+/*
  * Transpose one row-major [rows, columns] FloatArray into
  * [columns, rows].
  *
- * Blocking keeps both the source reads and output writes within a small
- * working set. The Lean caller proves that rows * columns is exactly the
- * source length, so the checks below only defend the FFI boundary.
+ * The Lean caller proves that rows * columns is exactly the source length,
+ * so the checks below only defend the FFI boundary.
  */
 LEAN_EXPORT lean_obj_res torchlean_float_array_transpose2d(
     b_lean_obj_arg source, b_lean_obj_arg rows_obj,
@@ -114,32 +165,8 @@ LEAN_EXPORT lean_obj_res torchlean_float_array_transpose2d(
   }
   const double *source_data = lean_float_array_cptr(source);
   double *result_data = lean_float_array_cptr(result);
-  /*
-   * A 32-wide tile thrashes L1 cache sets at common power-of-two strides.
-   * Sixteen is best for small matrices; eight keeps the larger-stride case
-   * below the cache associativity limit.
-   */
-  const size_t tile = (rows >= 256 || columns >= 256) ? 8 : 16;
-
-  for (size_t row_block = 0; row_block < rows; row_block += tile) {
-    size_t row_stop = row_block + tile;
-    if (row_stop > rows) {
-      row_stop = rows;
-    }
-    for (size_t column_block = 0; column_block < columns;
-         column_block += tile) {
-      size_t column_stop = column_block + tile;
-      if (column_stop > columns) {
-        column_stop = columns;
-      }
-      for (size_t row = row_block; row < row_stop; ++row) {
-        for (size_t column = column_block; column < column_stop; ++column) {
-          result_data[column * rows + row] =
-              source_data[row * columns + column];
-        }
-      }
-    }
-  }
+  TORCHLEAN_TRANSPOSE_TILES(
+      result_data[result_index] = source_data[source_index];);
   return result;
 }
 
@@ -172,8 +199,8 @@ LEAN_EXPORT lean_obj_res torchlean_array_transpose2d(
     return source;
   }
 
-  const size_t tile = (rows >= 256 || columns >= 256) ? 8 : 16;
   if (rows == columns && lean_is_exclusive(source)) {
+    const size_t tile = torchlean_transpose_tile(rows, columns);
     lean_object **data = lean_array_cptr(source);
     for (size_t row_block = 0; row_block < rows; row_block += tile) {
       size_t row_stop = row_block + tile;
@@ -208,47 +235,14 @@ LEAN_EXPORT lean_obj_res torchlean_array_transpose2d(
   lean_object **result_data = lean_array_cptr(result);
 
   if (move_elements) {
-    for (size_t row_block = 0; row_block < rows; row_block += tile) {
-      size_t row_stop = row_block + tile;
-      if (row_stop > rows) {
-        row_stop = rows;
-      }
-      for (size_t column_block = 0; column_block < columns;
-           column_block += tile) {
-        size_t column_stop = column_block + tile;
-        if (column_stop > columns) {
-          column_stop = columns;
-        }
-        for (size_t row = row_block; row < row_stop; ++row) {
-          for (size_t column = column_block; column < column_stop; ++column) {
-            result_data[column * rows + row] =
-                source_data[row * columns + column];
-          }
-        }
-      }
-    }
+    TORCHLEAN_TRANSPOSE_TILES(
+        result_data[result_index] = source_data[source_index];);
     lean_free_object(source);
   } else {
-    for (size_t row_block = 0; row_block < rows; row_block += tile) {
-      size_t row_stop = row_block + tile;
-      if (row_stop > rows) {
-        row_stop = rows;
-      }
-      for (size_t column_block = 0; column_block < columns;
-           column_block += tile) {
-        size_t column_stop = column_block + tile;
-        if (column_stop > columns) {
-          column_stop = columns;
-        }
-        for (size_t row = row_block; row < row_stop; ++row) {
-          for (size_t column = column_block; column < column_stop; ++column) {
-            lean_object *value = source_data[row * columns + column];
-            lean_inc(value);
-            result_data[column * rows + row] = value;
-          }
-        }
-      }
-    }
+    TORCHLEAN_TRANSPOSE_TILES(
+        lean_object *value = source_data[source_index];
+        lean_inc(value);
+        result_data[result_index] = value;);
     lean_dec(source);
   }
   return result;
@@ -339,6 +333,91 @@ LEAN_EXPORT lean_obj_res torchlean_float_byte_array_binary(
 #undef TORCHLEAN_ZIP_LOOP
 
 /*
+ * Sync the file or directory at `path` to its storage device: `fsync` on a
+ * descriptor opened for reading, which on POSIX systems flushes the file's
+ * data, or a directory's entries, whichever descriptor wrote them. A file
+ * system that cannot sync that kind of file (`EINVAL`, `ENOTSUP`) is not an
+ * error. With `skip_unreadable`, a path that this process may not open for
+ * reading (`EACCES`, `EPERM`) is passed over too; a failure of the sync itself
+ * is still an error. Windows builds sync nothing.
+ */
+LEAN_EXPORT lean_obj_res torchlean_sync_path(b_lean_obj_arg path,
+                                             uint8_t skip_unreadable) {
+#if defined(_WIN32)
+  (void)path;
+  (void)skip_unreadable;
+#else
+  int descriptor;
+  do {
+    descriptor = open(lean_string_cstr(path), O_RDONLY | O_CLOEXEC);
+  } while (descriptor < 0 && errno == EINTR);
+  if (descriptor < 0) {
+    if (skip_unreadable && (errno == EACCES || errno == EPERM)) {
+      return lean_io_result_mk_ok(lean_box(0));
+    }
+    return lean_io_result_mk_error(lean_decode_io_error(errno, path));
+  }
+  int status;
+  do {
+    status = fsync(descriptor);
+  } while (status != 0 && errno == EINTR);
+  int error = status != 0 && errno != EINVAL && errno != ENOTSUP ? errno : 0;
+  close(descriptor);
+  if (error != 0) {
+    return lean_io_result_mk_error(lean_decode_io_error(error, path));
+  }
+#endif
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+/*
+ * The target of the symbolic link at `path` (`readlink`), as `some target`,
+ * or `none` when `path` is not a symbolic link (`EINVAL`). A target that is
+ * not UTF-8 is an error (`EILSEQ`), since a Lean string cannot name it. Windows
+ * builds read no links and give `none`.
+ */
+LEAN_EXPORT lean_obj_res torchlean_read_link(b_lean_obj_arg path) {
+#if defined(_WIN32)
+  (void)path;
+  return lean_io_result_mk_ok(lean_box(0));
+#else
+  for (size_t capacity = 256;; capacity *= 2) {
+    char *buffer = malloc(capacity);
+    if (buffer == NULL) {
+      return lean_io_result_mk_error(lean_decode_io_error(ENOMEM, path));
+    }
+    ssize_t size = readlink(lean_string_cstr(path), buffer, capacity);
+    if (size < 0) {
+      int error = errno;
+      free(buffer);
+      if (error == EINVAL) {
+        return lean_io_result_mk_ok(lean_box(0));
+      }
+      return lean_io_result_mk_error(lean_decode_io_error(error, path));
+    }
+    if ((size_t)size < capacity) {
+      /* `lean_mk_string_from_bytes` replaces what is not UTF-8, so a changed
+       * string is a target that no Lean string names. */
+      lean_object *target = lean_mk_string_from_bytes(buffer, (size_t)size);
+      int valid = lean_string_size(target) - 1 == (size_t)size &&
+                  memcmp(lean_string_cstr(target), buffer, (size_t)size) == 0;
+      free(buffer);
+      if (!valid) {
+        lean_dec_ref(target);
+        return lean_io_result_mk_error(lean_decode_io_error(EILSEQ, path));
+      }
+      lean_object *some = lean_alloc_ctor(1, 1, 0);
+      lean_ctor_set(some, 0, target);
+      return lean_io_result_mk_ok(some);
+    }
+    /* The target may be longer than the buffer: read it again into one twice
+     * the size. */
+    free(buffer);
+  }
+#endif
+}
+
+/*
  * Lean's evaluator resolves an external declaration through the generated
  * boxed wrapper name, while compiled modules generate these wrappers
  * themselves. Weak definitions make the wrappers available from the package
@@ -409,6 +488,22 @@ lp_TorchLean_TorchLean_Native_floatByteBufferBinary___boxed(
       torchlean_float_byte_array_binary((uint8_t)lean_unbox(op), left, right);
   lean_dec_ref(right);
   lean_dec_ref(left);
+  return result;
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Checkpoint_syncPath___boxed(
+    lean_obj_arg path, lean_obj_arg skip_unreadable) {
+  lean_object *result =
+      torchlean_sync_path(path, (uint8_t)lean_unbox(skip_unreadable));
+  lean_dec_ref(path);
+  return result;
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Checkpoint_readLink_x3f___boxed(lean_obj_arg path) {
+  lean_object *result = torchlean_read_link(path);
+  lean_dec_ref(path);
   return result;
 }
 

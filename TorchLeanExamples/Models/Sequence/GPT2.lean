@@ -55,9 +55,9 @@ scripts/lake.sh -Kcuda=true exe torchlean gpt2 --device cuda \
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.GPT2
+namespace TorchLeanExamples.Models.Sequence.GPT2
+open TorchLean
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "gpt2"
@@ -67,7 +67,7 @@ def defaultLogPath : System.FilePath := Training.artifactPath "gpt2"
 
 /-- Complete command help, including the text and training flags parsed after runtime selection. -/
 def usage : String :=
-  Module.Command.usage s!"scripts/lake.sh exe torchlean {exeName}" ++ "\n" ++
+  CLI.Command.usage s!"scripts/lake.sh exe torchlean {exeName}" ++ "\n" ++
     String.intercalate "\n"
     [ "Text data:"
     , "  --data-file PATH | --tiny-shakespeare | --tinystories-valid"
@@ -128,11 +128,11 @@ local instance : NeZero modelWidth := ⟨by decide⟩
 
 /-- Shape of the batched byte-level one-hot token windows, and of the model's vocabulary logits,
 one row per token position. -/
-abbrev input : Shape :=
+abbrev windowShape : Shape :=
   [batchSize, contextLength, vocabularySize]
 
 /-- Public GPT-style causal Transformer constructor specialized to the byte-level config. -/
-def model : nn.Builder (nn.Sequential input input) :=
+def model : nn.Builder (nn.Sequential windowShape windowShape) :=
   nn.CausalTransformer.oneHot
     { sequenceLength := contextLength
       vocabularySize := vocabularySize
@@ -191,7 +191,7 @@ input holds the first `contextLength` ids of each window and the target the same
 one.
 -/
 def batchSampleFromTokenIds (idsByBatch : Tensor Nat [batchSize, contextLength + 1]) :
-    Sample.Supervised Float input input :=
+    Sample.Supervised Float windowShape windowShape :=
   Data.CausalLM.oneHotSample (α := Float) [batchSize] contextLength vocabularySize
     (idsByBatch.map byteIndex)
 
@@ -199,10 +199,10 @@ def batchSampleFromTokenIds (idsByBatch : Tensor Nat [batchSize, contextLength +
 Parse GPT-2-specific data flags and return the training corpus plus remaining runtime flags.
 -/
 def takeInputText (args : List String) : IO (String × List String) :=
-  Text.Corpus.takeUTF8Input exeName Examples.RealData.tinyShakespeare
-    [("--tiny-shakespeare", Examples.RealData.tinyShakespeare),
-      ("--tinystories-valid", Examples.RealData.tinyStoriesValid)]
-    Examples.RealData.missingTinyCorporaHint args
+  Text.Corpus.takeUTF8Input exeName Data.RealPaths.tinyShakespeare
+    [("--tiny-shakespeare", Data.RealPaths.tinyShakespeare),
+      ("--tinystories-valid", Data.RealPaths.tinyStoriesValid)]
+    Data.RealPaths.missingTinyCorporaHint args
 
 /--
 The `contextLength` byte ids of the prompt from `offset` on, padded with spaces (byte 32), for the
@@ -213,7 +213,7 @@ def tokenWindowIds (prompt : String) (offset : Nat) : Tensor Nat [contextLength]
     (offset := offset) (paddingTokenId := 32)
 
 /-- Print a compact before/after language-model report for the first batch row. -/
-def printPredictionReport (label prompt : String) (logits : Tensor Float input) :
+def printPredictionReport (label prompt : String) (logits : Tensor Float windowShape) :
     IO Unit := do
   let predIds := Text.argmaxTokens (α := Float) (logits.unstack 0)
   IO.println s!"  {label} pred={Text.formatBytes predIds}"
@@ -221,9 +221,9 @@ def printPredictionReport (label prompt : String) (logits : Tensor Float input) 
   IO.println s!"  target={Text.formatBytes (tokenWindowIds prompt 1)}"
 
 /-- Convert byte ids into the typed batched one-hot input tensor used for generation. -/
-def inputTensorFromIds (ids : Tensor Nat [contextLength]) : Tensor Float input :=
+def inputTensorFromIds (ids : Tensor Nat [contextLength]) : Tensor Float windowShape :=
   Tensor.repeatAxis 0 batchSize <|
-    Tensor.oneHotIndices (α := Float) vocabularySize (ids.map byteIndex)
+    Tensor.oneHot (α := Float) vocabularySize (ids.map byteIndex)
 
 /--
 Fitted byte-level GPT predictor.
@@ -232,7 +232,7 @@ Training and saved-checkpoint inference both provide this one closure.
 Generation only needs a logit-producing function. It does not depend on where the logits come from.
 -/
 abbrev Predictor :=
-  Tensor Float input → IO (Tensor Float input)
+  Tensor Float windowShape → IO (Tensor Float windowShape)
 
 
 /-- Extend a token context using the selected sampling policy. -/
@@ -244,14 +244,14 @@ def generate {promptLength : Nat}
     (fun padded position => do
       let logits ← predict (inputTensorFromIds padded)
       pure ((logits.unstack 0).unstack position))
-    (allowToken := fun i => !options.asciiOnly || Text.isPrintableAscii i.val)
+    (allowToken := fun i => !options.asciiOnly || Text.isPrintableASCIIOrNewline i.val)
 
 /--
-Tokenize the corpus once and build a finite training set from approximately evenly spaced windows.
+Tokenize the corpus once and build a finite training set from evenly spaced windows.
 The sample stream retains the token tensor across batch requests.
 -/
 def samplesFromCorpus (corpus : String) (windows : Nat) :
-    Data.SampleStream (Sample.Supervised Float input input) :=
+    Data.SampleStream (Sample.Supervised Float windowShape windowShape) :=
   let toks := Text.Tokenizer.byte.encode corpus
   let tokens := Tensor.from toks
   let offs := Text.Corpus.evenlySpacedOffsets toks.size contextLength windows
@@ -320,7 +320,7 @@ def trainAndDecode (runtime : Session.Config) (corpus : String)
   let trainer := Trainer.create model <|
     { runtime with
         optimizer := optim.adam { lr := options.training.lr }
-        objective := oneHotCrossEntropy 2 }
+        objective := .crossEntropy 2 }
   trainer.printSummary
 
   /-
@@ -353,7 +353,7 @@ def trainAndDecode (runtime : Session.Config) (corpus : String)
     options.generation.repeatWindow}"
   if options.interactive then
     interactiveLoop trained.predict options
-  Text.Log.writeGeneration
+  Text.writeGenerationLog
     options.training.logDestination
       "GPT-2 byte prompt training" options.training.steps lossBefore lossAfter
     options.generation generated
@@ -368,7 +368,7 @@ CLI entrypoint for byte-level GPT training, sampling, logging, and checkpointing
 `--steps`, a CUDA run takes one update and a CPU run takes none.
 -/
 def main (args : List String) : IO UInt32 := do
-  Module.Command.run
+  CLI.Command.run
     (config := {
       banner? := some <| Training.banner exeName "causal LM training"
       usage? := some usage
@@ -376,10 +376,10 @@ def main (args : List String) : IO UInt32 := do
     exeName args
     (fun runtime rest => do
       let (corpus, rest) ← takeInputText rest
-      let defaultSteps : Nat := if runtime.usesCUDA then 1 else 0
+      let defaultSteps : Nat := if runtime.isCUDA then 1 else 0
       let (train, rest) ← CLI.orThrow exeName <|
         Options.parse rest defaultSteps
       CLI.requireNoArgs exeName rest
       let _ ← trainAndDecode runtime corpus train)
 
-end TorchLean.Examples.GPT2
+end TorchLeanExamples.Models.Sequence.GPT2

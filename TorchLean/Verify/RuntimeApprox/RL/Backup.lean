@@ -16,8 +16,8 @@ Two of TorchLean's views of floating point meet here:
 
 - `ExecFloat (Configured.Family format code plan)`: executable, bit-level IEEE-754 values of a
   configured binary format, such as binary32 `ExecFloat.Binary 8 23` (can run inside Lean),
-- `FP32`: the proof-oriented binary32 model that rounds each real result and has no infinities,
-  NaNs or upper exponent bound.
+- `Rounded format`: the proof-oriented model of a format that rounds each real result and has no
+  infinities, NaNs or upper exponent bound.
 
 FloatLib's finite rounding equalities, such as `ExecFloat.Binary.toReal_add_eq_roundAt`, prove
 that, on the **finite path**, executable arithmetic refines the standard mathematical model:
@@ -26,8 +26,8 @@ compute the real operation and round to the format at each primitive operation.
 The theorems here apply that pattern to the one-step discounted backup and the TD residual, two RL
 formulas that TD learning, value iteration and advantage estimation share. When runtime code has
 checked that the relevant executable intermediates are finite (no NaN or infinity), the checked
-fact yields a real-rounding semantics for reasoning and error analysis, the `FP32`-style model in
-the binary32 case.
+fact yields a real-rounding semantics for reasoning and error analysis, the `Rounded format` model
+(`IEEE754.toRounded`, which reads a value with its finiteness proof).
 
 References:
 - IEEE 754-2019 (binary floating-point arithmetic): https://doi.org/10.1109/IEEESTD.2019.8766229

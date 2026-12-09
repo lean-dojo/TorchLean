@@ -12,21 +12,24 @@ public import TorchLean.NN.Module.Execution
 /-!
 # Executable Module Commands
 
-`Module.Command.run` is the command-line entry point of executable TorchLean programs, covering
-help output, seed and runtime flags, the command's `Requirements`, banners and the exit
-code. `RuntimeFlags` holds the parsed arithmetic and device flags, and `withSelectedRuntime`
-hands the selected arithmetic to a continuation that is polymorphic in the scalar type.
+`CLI.Command.run` is the command-line entry point of executable TorchLean programs, covering
+help output, seed and runtime flags, the command's `Requirements` and precision, banners and the
+exit code. `RuntimeFlags` holds the parsed arithmetic, precision and device flags, and
+`withSelectedRuntime` hands the selected arithmetic and precision to a continuation that is
+polymorphic in the scalar type.
 -/
 
 @[expose] public section
 
 namespace TorchLean
-namespace Module
+namespace CLI
 
 /-- Runtime choices parsed from the shared command-line flags. -/
 structure RuntimeFlags where
   /-- Arithmetic semantics for this execution. -/
   arithmetic : Arithmetic := .native
+  /-- Floating-point format for this execution. -/
+  precision : Precision := .binary32
   /-- Requested execution device. -/
   device : Backend.Device := .cpu
   /-- Whether to print each backend capsule when first used. -/
@@ -35,34 +38,38 @@ structure RuntimeFlags where
 
 namespace RuntimeFlags
 
-/-- Parse the shared `--arithmetic`, `--device` and `--show-backend` flags, each at most once. -/
+/-- Parse the shared `--arithmetic`, `--precision`, `--device` and `--show-backend` flags, each at
+most once, with `defaultArithmetic` and `defaultPrecision` where `--arithmetic` and `--precision`
+are absent. -/
 def parse
-    (arguments : List String) (defaultArithmetic : Arithmetic := .native) :
+    (arguments : List String) (defaultArithmetic : Arithmetic := .native)
+    (defaultPrecision : Precision := .binary32) :
     Except String (RuntimeFlags × List String) := do
   let (arithmetic, arguments) ←
     Arithmetic.parseAndStrip arguments (default := defaultArithmetic)
+  let (precision, arguments) ← Precision.parseAndStrip arguments (default := defaultPrecision)
   let (device, arguments) ←
     TorchLean.CLI.takeParsedFlag arguments "device" "cpu" Backend.Device.parseSelector
   let (showBackend, arguments) ← TorchLean.CLI.takeBoolFlag arguments "show-backend"
-  pure ({ arithmetic, device, showBackend }, arguments)
+  pure ({ arithmetic, precision, device, showBackend }, arguments)
 
 /-- Convert parsed command-line choices and `seed` to a `Session.Config`. -/
 def toConfig (selection : RuntimeFlags) (seed : Nat := 0) : Session.Config :=
-  { device := selection.device
+  { backend := .maintained selection.device
     seed
-    backendProfile? := none
     showBackend := selection.showBackend }
 
-/-- Print the selected arithmetic and device. -/
+/-- Print the selected arithmetic, its format and the device. -/
 def log (selection : RuntimeFlags) : IO Unit := do
-  Arithmetic.log selection.arithmetic
+  Arithmetic.printBannerAt selection.arithmetic selection.precision
   IO.println s!"[TorchLean] device: {selection.device.cliName}"
 
 end RuntimeFlags
 
 /--
 Parse the shared runtime flags, validate the resulting `Session.Config` and call `continuation` at
-the selected arithmetic with `ofFloat`, that configuration and the remaining arguments.
+the selected arithmetic and precision with `ofFloat`, that configuration and the remaining
+arguments.
 No `--seed` flag is read here, so the configuration has seed `0`.
 -/
 def withSelectedRuntime
@@ -80,12 +87,12 @@ def withSelectedRuntime
   runtime.validateForExecution
   Arithmetic.withRuntime selection.arithmetic (fun {α} _ _ _ =>
     continuation (α := α) (ofFloat (α := α))
-      runtime remainingArguments)
+      runtime remainingArguments) (precision := selection.precision)
 
-end Module
+end CLI
 end TorchLean
 
-namespace TorchLean.Module.Command
+namespace TorchLean.CLI.Command
 
 /-- Runtime properties required by an executable command. -/
 structure Requirements where
@@ -100,7 +107,7 @@ def applyDefaults (requirements : Requirements) (arguments : List String) : List
   match requirements.device? with
   | none => arguments
   | some device =>
-      if TorchLean.CLI.hasFlagValue arguments "device" then arguments
+      if TorchLean.CLI.isFlagPresent arguments "device" then arguments
       else "--device" :: device.cliName :: arguments
 
 /-- Reject a runtime configuration whose device differs from the required one. -/
@@ -115,7 +122,8 @@ def validate (requirements : Requirements) (runtime : Session.Config) :
 
 end Requirements
 
-/-- Banner, help text, flushing, success message and device requirements of one command. -/
+/-- Banner, help text, flushing, success message, device requirements and precision of one
+command. -/
 structure Config where
   /-- Optional banner to print before executing the program. -/
   banner? : Option (Session.Config → String) := none
@@ -126,7 +134,11 @@ structure Config where
   /-- Print `"{exeName}: ok"` after successful execution. -/
   printSuccess : Bool := false
   /-- Device requirements imposed by this command. -/
-  runtime : Requirements := {}
+  requirements : Requirements := {}
+  /-- The format the command computes in, for example `.binary64` for a program on Lean's `Float`.
+  It is the default of `--precision`, the only value `run` accepts and the format the banner
+  prints. -/
+  precision : Precision := .binary32
 deriving Inhabited
 
 namespace Config
@@ -142,8 +154,9 @@ def printBanner (config : Config) (runtime : Session.Config) : IO Unit := do
 
 end Config
 
-/-- Generic help text for executables built on `TorchLean.Module.Command.run`. -/
-def usage (exeName : String) : String :=
+/-- Generic help text for executables built on `TorchLean.CLI.Command.run` that compute in
+`precision`. -/
+def usage (exeName : String) (precision : Precision := .binary32) : String :=
   String.intercalate "\n"
     [ s!"Usage: {exeName} [runtime flags] [command flags]"
     , ""
@@ -153,9 +166,9 @@ def usage (exeName : String) : String :=
     , ""
     , "Runtime flags:"
     , "  -h, --help"
-    , s!"  --device auto|{Backend.Device.help}"
-    , "  --arithmetic native"
-    , "      these programs run in native binary32 only."
+    , s!"  --device auto|{Backend.Device.choices}"
+    , s!"  --arithmetic native --precision {precision.cliName}"
+    , s!"      this program runs in native {precision.cliName} only."
     , "  --seed N"
     , "  --show-backend"
     , "      print the backend capsules selected by the device profile."
@@ -173,8 +186,9 @@ Run a TorchLean executable after parsing the shared seed and runtime flags.
 
 The selected seed initializes TorchLean's global random stream and is also stored in
 `Session.Config`, so model initialization and training observe the same seed. With `--help` or
-`-h`, `run` prints the usage text and returns `0` before parsing any other flag, and it rejects
-arithmetic other than `native`.
+`-h`, `run` prints the usage text and returns `0` before parsing any other flag. It rejects
+arithmetic other than `native` and a precision other than `config.precision`, which is the default
+of `--precision` and the format of the banner.
 -/
 def run
     (exeName : String)
@@ -183,12 +197,12 @@ def run
     (config : Config := {}) :
     IO UInt32 := do
   let arguments := TorchLean.CLI.dropDashDash arguments
-  if TorchLean.CLI.hasHelp arguments then
-    IO.println (config.usage?.getD (usage exeName))
+  if TorchLean.CLI.isHelpRequested arguments then
+    IO.println (config.usage?.getD (usage exeName config.precision))
     return 0
   let (seed, arguments) ←
     TorchLean.CLI.orThrow exeName (TorchLean.CLI.takeSeed arguments (default := 0))
-  let arguments := config.runtime.applyDefaults arguments
+  let arguments := config.requirements.applyDefaults arguments
 
   Random.manualSeed seed
 
@@ -196,16 +210,18 @@ def run
     if config.printSuccess then
       IO.println s!"{exeName}: ok"
 
-  let (selection, remainingArguments) ← IO.ofExcept (RuntimeFlags.parse arguments)
-  if selection.arithmetic != .native then
-    throw <| IO.userError s!"{exeName}: this program only supports `--arithmetic native`"
+  let (selection, remainingArguments) ← IO.ofExcept
+    (RuntimeFlags.parse arguments (defaultPrecision := config.precision))
+  if selection.arithmetic != .native || selection.precision != config.precision then
+    throw <| IO.userError <| s!"{exeName}: this program only supports " ++
+      s!"`--arithmetic native --precision {config.precision.cliName}`"
   RuntimeFlags.log selection
   let runtime := RuntimeFlags.toConfig selection seed
   runtime.validateForExecution
-  TorchLean.CLI.orThrow exeName (config.runtime.validate runtime)
+  TorchLean.CLI.orThrow exeName (config.requirements.validate runtime)
   config.printBanner runtime
   action runtime remainingArguments
   printSuccess
   pure 0
 
-end TorchLean.Module.Command
+end TorchLean.CLI.Command

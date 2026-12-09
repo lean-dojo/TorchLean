@@ -15,9 +15,10 @@ public import TorchLean.Tensor.Op.Table.Rule
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
 `TorchLean.Op.rule?`. `Op.cat`, whose input ports are mapped from its `sizes` attribute, is read at
-two sizes, each a variable. The theorems are declared in the namespace
-`TorchLean.Coverage.Indexing`, which every module under
-`TorchLean/Verify/Coverage/Indexing/` shares.
+the sample of two sizes, each a variable, which its rows and the docstrings of its theorems mark
+(`TorchLean.Roundoff.AttributeChoice.sample`). At any number of inputs, `ApproxTensor.cat` keeps a
+common tolerance of the inputs and `ApproxTensor.narrow` that of each block of the pullback. Each
+theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after the declaration it bounds.
 
 It imports the coverage of the arithmetic of the operator table (`Elementwise/Arithmetic.lean`), so
 that a route with the statement of a route there records that theorem instead of declaring another.
@@ -25,9 +26,9 @@ that a route with the statement of a route there records that theorem instead of
 
 public section
 
-namespace TorchLean.Coverage.Indexing
+namespace TorchLean
 
 #roundoff_coverage
   indexing := Op.slice, Op.indexAt, Op.cat, Op.scatter, Op.pad
 
-end TorchLean.Coverage.Indexing
+end TorchLean

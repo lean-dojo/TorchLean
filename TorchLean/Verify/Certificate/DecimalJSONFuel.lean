@@ -115,14 +115,6 @@ theorem forward_strCore (acc : String) : Forward (strCore acc) := by
          (Nat.le_of_lt (remainingBytes_next_lt ‹_›))))
     | (rename_i ih; exact Nat.le_trans (ih h) (Nat.le_of_lt (remainingBytes_next_lt ‹_›)))
 
-/-- `natCore acc` never moves back. -/
-theorem forward_natCore (acc : Nat) : Forward (natCore acc) := by
-  intro it it' r h
-  fun_induction natCore acc it
-  all_goals first
-    | (cases h; exact Nat.le_refl _)
-    | (rename_i ih; exact Nat.le_trans (ih h) (Nat.le_of_lt (remainingBytes_next_lt ‹_›)))
-
 /-- `natCoreNumDigits acc digits` never moves back. -/
 theorem forward_natCoreNumDigits (acc digits : Nat) :
     Forward (natCoreNumDigits acc digits) := by
@@ -137,11 +129,11 @@ theorem forward_decimal : Forward decimal := by
   unfold decimal
   repeat' first
     | with_reducible exact forward_pure _
+    | with_reducible exact forward_fail _
     | with_reducible exact forward_skip
     | with_reducible exact forward_peek!
     | with_reducible exact forward_nextIs _
     | with_reducible exact forward_lookahead _ _
-    | with_reducible exact forward_natCore _
     | with_reducible exact forward_natCoreNumDigits _ _
     | with_reducible refine Forward.bind ?_ fun _ => ?_
     | with_reducible refine iteInduction (motive := Forward) (fun _ => ?_) fun _ => ?_

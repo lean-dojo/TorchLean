@@ -14,7 +14,7 @@ import TorchLean.Tensor.Tactic.Except
 # Typed Graph Core
 
 Pure and checked lowering of a shape-indexed graph onto the runtime tape, and checked forward-mode
-evaluation. Applications run typed graphs through `compileChecked` in `TypedGraph.Compiled`, while
+evaluation. Applications run typed graphs through `compileChecked` in `TypedGraph.Execution`, while
 this module holds the raw-tape bridge for tape consumers and its correspondence proofs. Both the
 pure `GraphData.toTape` and the checked lowering return the complete context of inputs
 and intermediate values.
@@ -23,11 +23,16 @@ and intermediate values.
 `GraphData.backwardDenseFrom_toTape` shows that
 `Tape.backwardDenseFrom` on the lowered tape computes `GraphData.backpropAllCtx`. To prove that
 this is the adjoint of the graph JVP, build the proof-carrying `TorchLean.Tape.Graph`,
-whose nodes include their local adjointness laws.
+whose nodes include their local adjointness laws, or prove the laws at one run
+(`Tape.GraphData.IsAdjointAt`). `TorchLean.NN.TypedGraph.GraphM.FDeriv` proves the stronger
+pullback property, that a node's VJP is the adjoint of the derivative of its forward map, for each
+recorded operator node whose rule carries a derivative certificate at the values it reads.
 
 Notes / trust boundaries:
-- With `α := Float` or `α := FloatLib.Floats.ExecFloat.Binary 8 23` the engine executes, and the
-  link from those runs to hardware arithmetic is a trusted interface.
+- With `α := Float` the engine runs Lean's native binary64, whose operations are opaque calls into
+  compiled C code and are trusted, and with `α := FloatLib.Floats.ExecFloat.Binary 8 23` it runs
+  FloatLib's software binary32, which is defined in Lean. Derivative correctness is proved over
+  `ℝ` and does not cover these runs.
 - `TorchLean.Tape.Graph` needs a `CommSemiring` scalar on which the node laws can be
   proved, such as `ℝ` or `ℚ`.
 
@@ -35,15 +40,16 @@ Notes / trust boundaries:
 
 - `GraphData.toTape`: add one leaf per input with `addLeaves`, then record each node with
   `NodeData.toNode`, whose `backward` closure checks the cotangent's shape and runs the stored VJP.
-- `lowerToTapeChecked`: validate, evaluate and record each node on the tape in one pass.
-- `lowerToArrayChecked`: the same pass over an array context, which compiled code runs through
-  the `@[csimp]` lemma `lowerToTapeChecked_eq_array`.
+- `lowerToTapeChecked`: validate, evaluate and record each node on the tape in one pass. In
+  modules that import `TorchLean.NN.TypedGraph.Compiled`, compiled code runs it through
+  `compileChecked`, by the `@[csimp]` lemma `lowerToTapeChecked_eq_lowerToTapeCheckedFast` there.
 - `jvpChecked`: validate each node while evaluating the primal and tangent contexts.
 
 See also:
 - `TorchLean.TypedGraph.GraphM`, the authoring DSL for typed graphs, defined in
   `TorchLean.NN.TypedGraph.GraphM` and
-  `TorchLean.NN.TypedGraph.GraphM.Apply`.
+  `TorchLean.NN.TypedGraph.GraphM.Apply`, with the derivatives of its nodes in
+  `TorchLean.NN.TypedGraph.GraphM.FDeriv`.
 - `TorchLean.NN.Tape.Lowering` and the modules under `TorchLean/NN/Tape/Lowering/`: lowered-tape
   backpropagation equals executable graph backpropagation.
 -/
@@ -74,7 +80,9 @@ Runtime node produced by lowering one graph node.
 
 The node stores the forward value and wraps the stored `vjp` in a runtime `backward` closure
 that checks the shape of the upstream cotangent and emits one contribution per entry of the
-node's input context, indexed from `0`. The `name` only serves debugging output.
+node's input context, at its position. Its parents are the ids `0, …, Γ.length - 1`, those of the
+context's tensors on the tape that `GraphData.toTape` builds. The `name` only serves debugging
+output.
 -/
 def NodeData.toNode {α : Type} {Δ : Type} [Storage α] {Γ : List Shape} {τ : Shape}
     (name : Option String) (node : NodeData α Δ Γ τ) (ctx : TensorPack α Γ)
@@ -82,7 +90,7 @@ def NodeData.toNode {α : Type} {Δ : Type} [Storage α] {Γ : List Shape} {τ :
   { name := name
     value := SomeTensor.ofTensor (node.forward ctx d)
     requiresGrad := true
-    parents := #[]
+    parents := Array.range Γ.length
     backward := fun dLdyValue =>
       if h : dLdyValue.shape = τ then
         .ok (TensorPack.eraseIndexed (α := α) (ss := Γ)
@@ -114,6 +122,35 @@ def GraphData.toTape {α : Type} {Δ : Type} [Storage α]
         Pack.cast (h := List.append_assoc Γ ssPrev [τ])
           (Pack.snoc (ss := Γ ++ ssPrev) (τ := τ) ctxPrev y)
       (tNext, ctxNext)
+
+namespace PreparedNode
+
+/-- Tape node of a prepared node. It stores the primal `value` computed after validation, and its
+backward pulls the upstream gradient back through `prepared.vjp`. -/
+def toNode {α : Type} [Storage α] {Γ : List Shape} {τ : Shape}
+    (prepared : PreparedNode α Γ τ) (value : Tensor α τ) : Tape.Node
+        (SomeTensor α) :=
+  { name := some "typed-graph"
+    value := SomeTensor.ofTensor value
+    requiresGrad := true
+    parents := Array.range Γ.length
+    backward := fun upstream =>
+      if h : upstream.shape = τ then
+        .ok (TensorPack.eraseIndexed
+          (prepared.vjp (upstream.cast h)) 0)
+      else
+        .error "autograd: upstream gradient shape mismatch" }
+
+/-- Lowering a node prepared on the context of a pack, with its forward value, gives
+`NodeData.toNode` of the node. -/
+@[simp] theorem toNode_prepare_ofPack {α Δ : Type} [Storage α]
+    {Γ : List Shape} {τ : Shape} (node : NodeData α Δ Γ τ)
+    (context : TensorPack α Γ) (data : Δ) :
+    toNode (node.prepare (TensorContext.ofPack context) data)
+      (node.forward context data) = NodeData.toNode (some "typed-graph") node context data := by
+  simp only [toNode, NodeData.toNode, NodeData.prepare_vjp_ofPack]
+
+end PreparedNode
 
 end Tape
 end TorchLean
@@ -172,98 +209,6 @@ theorem lowerToTapeChecked_eq {α Δ : Type} [Storage α]
           simp only [validation, Pure.pure, Except.pure, Except.ok.injEq] at checked
           subst result
           simp only [GraphData.toTape, ← same]
-
-/-- Tape node of a prepared node. It stores the primal `value` computed after validation, and its
-backward pulls the upstream gradient back through `prepared.vjp`. -/
-def lowerPreparedNode {α : Type} [Storage α] {Γ : List Shape} {τ : Shape}
-    (prepared : PreparedNode α Γ τ) (value : Tensor α τ) : Tape.Node
-        (SomeTensor α) :=
-  { name := some "typed-graph"
-    value := SomeTensor.ofTensor value
-    requiresGrad := true
-    parents := #[]
-    backward := fun upstream =>
-      if h : upstream.shape = τ then
-        .ok (TensorPack.eraseIndexed
-          (prepared.vjp (upstream.cast h)) 0)
-      else
-        .error "autograd: upstream gradient shape mismatch" }
-
-/-- Lowering a node prepared on the context of a pack, with its forward value, gives
-`NodeData.toNode` of the node. -/
-@[simp] theorem lowerPreparedNode_ofPack {α Δ : Type} [Storage α]
-    {Γ : List Shape} {τ : Shape} (node : NodeData α Δ Γ τ)
-    (context : TensorPack α Γ) (data : Δ) :
-    lowerPreparedNode (node.prepare (TensorContext.ofPack context) data)
-      (node.forward context data) = NodeData.toNode (some "typed-graph") node context data := by
-  simp only [lowerPreparedNode, NodeData.toNode, NodeData.prepare_vjp_ofPack]
-
-/-- Checked lowering over one array context, where each tape node closes over the inputs its
-prepared node saved. -/
-def lowerToArrayChecked {α Δ : Type} [Storage α]
-    {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
-    (inputs : TensorPack α Γ) (data : Δ) :
-    Result (Tape (SomeTensor α) × TensorContext α
-        (Γ ++ ss)) :=
-  match graph with
-  | .nil =>
-      pure (Tape.addLeaves Tape.empty inputs,
-        TensorContext.cast (List.append_nil Γ).symm (TensorContext.ofPack inputs))
-  | .snoc (ss := previousShapes) (τ := outputShape) previous node => do
-      let (tape, context) ← lowerToArrayChecked previous inputs data
-      let prepared := node.prepare context data
-      prepared.validate ()
-      let value := prepared.value ()
-      let (nextTape, _) := tape.addNode (lowerPreparedNode prepared value)
-      pure (nextTape,
-        TensorContext.cast (List.append_assoc Γ previousShapes [outputShape])
-          (context.push value))
-
-/-- Array lowering agrees with `lowerToTapeChecked` on errors, the tape and the context. -/
-theorem lowerToArrayChecked_eq {α Δ : Type} [Storage α]
-    {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
-    (inputs : TensorPack α Γ) (data : Δ) :
-    lowerToArrayChecked graph inputs data =
-      (lowerToTapeChecked graph inputs data).map
-        (fun result => (result.1, TensorContext.ofPack result.2)) := by
-  induction graph with
-  | nil =>
-      simp only [lowerToArrayChecked, lowerToTapeChecked, TensorContext.cast_ofPack]
-      rfl
-  | snoc previous node ih =>
-      simp only [lowerToArrayChecked, lowerToTapeChecked, ih]
-      cases h : lowerToTapeChecked previous inputs data with
-      | error message => rfl
-      | ok result =>
-          obtain ⟨tape, context⟩ := result
-          simp only [Except.map, Bind.bind, Except.bind, NodeData.prepare_validate_ofPack,
-            NodeData.prepare_value_ofPack]
-          cases validation : node.validate context data with
-          | error message => rfl
-          | ok done =>
-              cases done
-              simp only [Pure.pure, Except.pure,
-                TensorContext.push_ofPack, TensorContext.cast_ofPack,
-                lowerPreparedNode_ofPack]
-
-/-- `lowerToArrayChecked` with its context converted to a pack once, at the end. -/
-def lowerToTapeCheckedArray {α Δ : Type} [Storage α]
-    {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
-    (inputs : TensorPack α Γ) (data : Δ) :
-    Result
-      (Tape (SomeTensor α) × TensorPack α (Γ ++ ss)) :=
-  (lowerToArrayChecked graph inputs data).map (fun result => (result.1, result.2.toPack))
-
-/-- `@[csimp]` lemma: compiled code runs `lowerToTapeChecked` through the array implementation. -/
-@[csimp] theorem lowerToTapeChecked_eq_array :
-    @lowerToTapeChecked = @lowerToTapeCheckedArray := by
-  funext α Δ storage Γ ss graph inputs data
-  simp only [lowerToTapeCheckedArray, lowerToArrayChecked_eq]
-  cases lowerToTapeChecked graph inputs data with
-  | error message => rfl
-  | ok result =>
-      obtain ⟨tape, context⟩ := result
-      simp only [Except.map, TensorContext.toPack_ofPack]
 
 /-- Validate runtime domains while evaluating the primal and tangent contexts together. -/
 def jvpChecked {α Δ : Type} [Storage α]

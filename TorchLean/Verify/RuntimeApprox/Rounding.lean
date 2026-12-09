@@ -17,11 +17,10 @@ public import Mathlib.Topology.MetricSpace.Lipschitz
 # Scalar error propagation
 
 The rounded-real backend rounds each operation with `Flocq.round`, which moves a real by at most
-half an ulp (`Flocq.error_bound_ulp`). This module defines the scalar absolute-error predicate
-`ScalarApprox` and proves `ScalarApprox.roundedMul`, the bound for one rounded multiplication,
-from FloatLib's `FloatLib.Numerics.mul_error`. For rounded addition we apply
-`FloatLib.Numerics.add_error` directly. Tensor and graph proofs of the backend reuse these scalar
-facts. Agreement with an external numerical backend is a separate claim.
+half an ulp (`Flocq.error_bound_ulp`). This module proves `ApproxScalar.round_mul`, the bound for
+one rounded multiplication, from the propagated error of `ApproxScalar.mul` and that rounding error.
+For rounded addition we apply `FloatLib.Numerics.add_error` directly. Tensor and graph proofs of the
+backend reuse these scalar facts. Agreement with an external numerical backend is a separate claim.
 -/
 
 @[expose] public section
@@ -38,48 +37,24 @@ noncomputable section
 variable {β : Radix} {fexp : ℤ → ℤ} [ValidExp fexp]
 variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
 
-/-! ## Scalar Approximation Predicate -/
-
-/-- `ScalarApprox x xhat eps` says that the computed value `xhat` is within absolute error `eps`
-of the exact real value `x`. -/
-def ScalarApprox (x xhat eps : ℝ) : Prop :=
-  abs (xhat - x) ≤ eps
-
-/-- `ScalarApprox` implies the shared predicate `ApproxR` at the absolute-only tolerance
-`ApproxTol.absOnly eps`. -/
-theorem ScalarApprox.approxR_absOnly {x xhat eps : ℝ} (h : ScalarApprox x xhat eps) :
-    ApproxR x xhat (ApproxTol.absOnly eps) :=
-  (approxR_absOnly_iff ((abs_nonneg _).trans h)).2 h
-
 /-! ## Rounded Multiplication -/
 
 /--
 Compositional absolute-error bound for rounded multiplication.
 
-Besides the fresh rounding term for `xhat * yhat`, the budget includes magnitude-weighted input
-errors and the conservative cross term `2 * epsx * epsy`, so it is not a first-order-only estimate.
-Our derivation starts from the propagated error `|yhat| * epsx + |x| * epsy` that `mul_error`
-gives. Bounding `abs x` by `abs xhat + epsx` removes the exact `x` at the cost of one
-`epsx * epsy`, and the cross term's other `epsx * epsy` gives both operands one shape, a bound on
-`|x|` or `|y|` times the other operand's error.
+Besides the fresh rounding term for `xhat * yhat`, the budget is the propagated error
+`|xhat| * epsy + |yhat| * epsx + epsx * epsy` of `ApproxScalar.mul` at the magnitudes of the
+computed operands. It keeps the cross term `epsx * epsy` once, so it is not a first-order-only
+estimate, and it needs neither the exact `x` nor `y`.
 -/
-theorem ScalarApprox.roundedMul {x y xhat yhat epsx epsy : ℝ}
-    (hx : ScalarApprox x xhat epsx) (hy : ScalarApprox y yhat epsy) :
-    ScalarApprox (x * y) (Flocq.round (β := β) (fexp := fexp) rnd (xhat * yhat))
-      ((abs xhat + epsx) * epsy + (abs yhat + epsy) * epsx +
-        ulp β fexp (xhat * yhat) / 2) := by
-  have hepsx : 0 ≤ epsx := (abs_nonneg _).trans hx
-  have hepsy : 0 ≤ epsy := (abs_nonneg _).trans hy
-  have hx_abs : abs x ≤ abs xhat + epsx := by
-    have htriangle : abs x ≤ abs (xhat - x) + abs xhat := by
-      simpa only [sub_zero, abs_sub_comm] using abs_sub_le x xhat 0
-    exact (htriangle.trans (add_le_add hx le_rfl)).trans_eq (add_comm _ _)
-  have hbudget : epsx * abs yhat + abs x * epsy ≤
-      (abs xhat + epsx) * epsy + (abs yhat + epsy) * epsx := by
-    nlinarith [mul_le_mul_of_nonneg_right hx_abs hepsy, mul_nonneg hepsx hepsy]
-  have hbound := FloatLib.Numerics.mul_error hx hy
+theorem ApproxScalar.round_mul {x y xhat yhat epsx epsy : ℝ}
+    (hx : ApproxScalar x xhat epsx) (hy : ApproxScalar y yhat epsy) :
+    ApproxScalar (x * y) (Flocq.round (β := β) (fexp := fexp) rnd (xhat * yhat))
+      (abs xhat * epsy + abs yhat * epsx + epsx * epsy +
+        ulp β fexp (xhat * yhat) / 2) :=
+  (ApproxScalar.comm.1 (ApproxScalar.mul (ApproxScalar.comm.1 hx)
+    (ApproxScalar.comm.1 hy))).trans
     (error_bound_ulp (β := β) (fexp := fexp) rnd (xhat * yhat))
-  exact hbound.trans (by nlinarith)
 
 end
 

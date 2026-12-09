@@ -37,11 +37,11 @@ maximum and extended by the block's terms. For every IEEE format and every list 
 sizes, `roundoff mixed theorem` proves through `List.fold_relation` that the normalizer and the
 output of one query, computed with the correctly rounded exponential, are finite and have mixed
 bounds against the same schedule in real arithmetic on the decoded scores and values
-(`blocked_normalizer_error`, `blocked_attention_error`). `blocked_attention_reference_eq` identifies
+(`blockedNormalizer_error`, `blockedAttention_error`). `blockedAttention_reference_eq` identifies
 that reference with the output of `onlineStep Real.exp id id` on the decoded blocks. The routes of
-`Tensor.softmax` and `Tensor.attention` by the online schedule fold this step over the blocks of the
-allowed keys of a fiber, a list that the mask selects, which these loops do not read. `roundoff`
-reads them through the hand bounds that
+`Tensor.softmax` and `Tensor.scaledDotProductAttention` by the online schedule fold this step over
+the blocks of the allowed keys of a fiber, a list that the mask selects, which these loops do not
+read. `roundoff` reads them through the hand bounds that
 `TorchLean.Verify.RuntimeApprox.Roundoff.Rules.OnlineSoftmax` registers.
 
 The budgets are recurrences over the blocks (`List.foldBudget` of the generated budget step). A
@@ -53,14 +53,14 @@ The budgets of the normalizer are at most the allowance `El` of `onlineAverage_e
 (`normalizerBudgets_le`). By induction over the blocks, after `k` blocks the relative budget times
 the normalizer stays within the weights' allowances `exp (u * (m - s) + c) - 1` at the running
 maximum `m`, with `c` of `B + 3 k - 1` units, and the absolute budget within that theorem's
-residual recurrence. Under the conditions of `blocked_normalizer_error` the normalizer is therefore
-within `El` of `S` (`blocked_normalizer_abs_sub_le`). Those conditions are not derived here from
+residual recurrence. Under the conditions of `blockedNormalizer_error` the normalizer is therefore
+within `El` of `S` (`blockedNormalizer_abs_sub_le`). Those conditions are not derived here from
 the hypotheses of `onlineAverage_error`.
 -/
 
 public section
 
-namespace TorchLean.OnlineSoftmax
+namespace TorchLean.Softmax.Online
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
 open Softmax (onlineStep)
@@ -82,12 +82,12 @@ def blockedAttention (blocks : List (List (Value × Value))) (start : Value) : V
   state.2.2 / state.2.1
 
 /-- The blocked normalizer is finite and has a mixed bound against its real fold. -/
-roundoff mixed theorem blocked_normalizer_error :=
+roundoff mixed theorem blockedNormalizer_error :=
   fun (blocks : List (List (Value × Value))) (start : Value) (_hformat : format.isIEEE = true) =>
     ExecFloat.Binary.toReal (blockedNormalizer blocks start)
 
 /-- Blocked attention is finite and has a mixed bound against the quotient of its real folds. -/
-roundoff mixed theorem blocked_attention_error :=
+roundoff mixed theorem blockedAttention_error :=
   fun (blocks : List (List (Value × Value))) (start : Value) (_hformat : format.isIEEE = true) =>
     ExecFloat.Binary.toReal (blockedAttention blocks start)
 
@@ -130,9 +130,9 @@ theorem foldl_realSteps (blocks : List (List (Value × Value))) (state : ℝ × 
       congr 1
       simp [realNormalizerStep, onlineStep, decodeBlock, List.foldl_map, Context.maximum_real]
 
-/-- The reference of `blocked_attention_error` is the output of `onlineStep Real.exp id id` on
+/-- The reference of `blockedAttention_error` is the output of `onlineStep Real.exp id id` on
 the decoded blocks. -/
-theorem blocked_attention_reference_eq (blocks : List (List (Value × Value))) (start : Value) :
+theorem blockedAttention_reference_eq (blocks : List (List (Value × Value))) (start : Value) :
     (blocks.foldl realOutputStep (ExecFloat.Binary.toReal start, 0)).2 /
         (blocks.foldl realNormalizerStep (ExecFloat.Binary.toReal start, 0)).2 =
       ((blocks.map decodeBlock).foldl (onlineStep Real.exp id id)
@@ -144,7 +144,7 @@ theorem blocked_attention_reference_eq (blocks : List (List (Value × Value))) (
 
 section Budgets
 
-open OnlineSoftmax (residualGrowth blockResidual step_residual_le)
+open Online (residualGrowth blockResidual step_residual_le)
 
 local notation "u" => Model.unitRoundoffAt format
 local notation "η" => Model.underflowErrorAt format
@@ -173,7 +173,7 @@ def weightSumStep (state : Value × Value × Value) (block : List (Value × Valu
   l + id (ExecFloat.Binary.CorrectlyRounded.exp
     (e.1 - block.foldl (fun m e => Context.maximum m e.1) state.1))
 
-/-- The relative and absolute budgets that `blocked_normalizer_error` charges a block, from the
+/-- The relative and absolute budgets that `blockedNormalizer_error` charges a block, from the
 running maximum and normalizer `realState` and the budgets before the block. -/
 noncomputable def normalizerBudget (state : Value × Value × Value) (realState budgets : ℝ × ℝ)
     (block : List (Value × Value)) : ℝ × ℝ :=
@@ -192,8 +192,9 @@ noncomputable def normalizerBudget (state : Value × Value × Value) (realState 
         weightAbsolute 0 0 0 0 block))
 
 /-- The state of a block's weight sum after `k` entries, for unit roundoff `unit` and underflow
-error `under`: the sum is `V`, its relative budget is at most what the allowance `W` gives after
-`k` additions, and its absolute budget is at most `k` underflows grown by the later additions. -/
+error `under`: the sum is `V`, its relative budget `r` is nonnegative and satisfies
+`(1 + r) * V ≤ W * exp (unit * (k + 1))`, and its absolute budget is nonnegative and at most `k`
+underflows grown by the later additions, `(1 + unit) ^ k * (k * under)`. -/
 def WeightBound {α : Type} (unit under : ℝ) (k : ℕ) (V W : ℝ) (state : α × ℝ × ℝ × ℝ) : Prop :=
   state.2.1 = V ∧ 0 ≤ state.2.2.1 ∧ (1 + state.2.2.1) * V ≤ W * Real.exp (unit * (k + 1)) ∧
     0 ≤ state.2.2.2 ∧ state.2.2.2 ≤ (1 + unit) ^ k * (k * under)
@@ -447,17 +448,19 @@ theorem normalizerBound_step {B N T k : ℕ} {start : ℝ} {P block : List (Valu
   have hP : ∀ e ∈ P, ExecFloat.Binary.toReal e.1 ≤ m := by
     intro e he
     rw [hm]
-    exact List.le_foldl_max_of_mem P (fun e : Value × Value => ExecFloat.Binary.toReal e.1) he
+    exact TorchLean.List.le_foldl_max_of_mem P
+        (fun e : Value × Value => ExecFloat.Binary.toReal e.1) he
   have hmm' : m ≤ block.foldl (fun m e => max m (ExecFloat.Binary.toReal e.1)) m :=
-    List.le_foldl_max_init block (fun e : Value × Value => ExecFloat.Binary.toReal e.1) m
+    TorchLean.List.le_foldl_max_init block (fun e : Value × Value => ExecFloat.Binary.toReal e.1) m
   have hblock : ∀ e ∈ block, ExecFloat.Binary.toReal e.1 ≤
       block.foldl (fun m e => max m (ExecFloat.Binary.toReal e.1)) m := fun e he =>
-    List.le_foldl_max_of_mem block (fun e : Value × Value => ExecFloat.Binary.toReal e.1) he
+    TorchLean.List.le_foldl_max_of_mem block
+        (fun e : Value × Value => ExecFloat.Binary.toReal e.1) he
   have hmax : (P ++ block).foldl (fun m e => max m (ExecFloat.Binary.toReal e.1)) start =
       block.foldl (fun m e => max m (ExecFloat.Binary.toReal e.1)) m := by
     rw [List.foldl_append, ← hm]
   simp only [NormalizerBound, normalizerBudget, realNormalizerStep, List.foldRelative,
-    List.foldAbsolute, hmax, Softmax.foldl_add_eq_add_sum, zero_add]
+    List.foldAbsolute, hmax, List.foldl_add_eq_add_sum_map, zero_add]
   generalize block.foldl (fun m e => max m (ExecFloat.Binary.toReal e.1)) m = m' at hmm' hblock ⊢
   obtain ⟨-, hρ, hρbound, hα, hαbound⟩ := weightBound_foldl (weightSumStep state block) block
     (state := ((0 : Value), (0 : ℝ), (0 : ℝ), (0 : ℝ))) (k := 0) (V := 0) (W := 0) hblock
@@ -522,7 +525,7 @@ theorem normalizerBound_nil (B N T : ℕ) (start : ℝ) :
     NormalizerBound u η B N T 0 start ([] : List (Value × Value)) (start, 0) (0, 0) := by
   simp [NormalizerBound]
 
-/-- The budgets of `blocked_normalizer_error` stay within the allowance over any blocks. -/
+/-- The budgets of `blockedNormalizer_error` stay within the allowance over any blocks. -/
 theorem normalizerBound_foldl {B N T : ℕ} {start : ℝ} :
     ∀ (blocks : List (List (Value × Value))) {k : ℕ} {P : List (Value × Value)}
       {state : Value × Value × Value} {realState budgets : ℝ × ℝ},
@@ -544,14 +547,14 @@ theorem normalizerBound_foldl {B N T : ℕ} {start : ℝ} :
     rw [List.length_append] at this
     omega
 
-/-- The budgets that `blocked_normalizer_error` charges, the fold of `normalizerBudget`. -/
+/-- The budgets that `blockedNormalizer_error` charges, the fold of `normalizerBudget`. -/
 noncomputable def normalizerBudgets (blocks : List (List (Value × Value))) (start : Value) :
     ℝ × ℝ :=
   List.foldBudget (onlineStep (fun value => ExecFloat.Binary.CorrectlyRounded.exp value) id id)
     realNormalizerStep normalizerBudget (start, 0, 0) (ExecFloat.Binary.toReal start, 0) (0, 0)
     blocks
 
-/-- The reference of `blocked_normalizer_error` is the normalizer `S` of `onlineAverage_error`,
+/-- The reference of `blockedNormalizer_error` is the normalizer `S` of `onlineAverage_error`,
 and its budgets are at most that theorem's allowance `El` on `S`. -/
 theorem normalizerBudgets_le (blocks : List (List (Value × Value))) (start : Value) {B : ℕ}
     (hB : ∀ block ∈ blocks, block.length ≤ B) :
@@ -586,7 +589,7 @@ theorem normalizerBudgets_le (blocks : List (List (Value × Value))) (start : Va
 
 /-- Under the generated bound, the blocked normalizer is within the allowance `El` of
 `onlineAverage_error` of the normalizer `S`, with `M` the maximum of `start` and the scores. -/
-theorem blocked_normalizer_abs_sub_le (blocks : List (List (Value × Value))) (start : Value)
+theorem blockedNormalizer_abs_sub_le (blocks : List (List (Value × Value))) (start : Value)
     {B : ℕ} (hB : ∀ block ∈ blocks, block.length ≤ B)
     (h : MixedError (ExecFloat.Binary.toReal (blockedNormalizer blocks start))
       (blocks.foldl realNormalizerStep (ExecFloat.Binary.toReal start, 0)).2
@@ -608,4 +611,4 @@ theorem blocked_normalizer_abs_sub_le (blocks : List (List (Value × Value))) (s
 
 end Budgets
 
-end TorchLean.OnlineSoftmax
+end TorchLean.Softmax.Online

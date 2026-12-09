@@ -1,6 +1,7 @@
 import VersoManual
 import FloatLib
-import TorchLeanExamples.Verification.Lyapunov.SignConditions
+import TorchLean.Verify.Lyapunov
+import TorchLean.Tensor.Context.Real
 import TorchLean.Tensor.Einops.Elab.Einsum
 import TorchLean.Tensor.Einops.Elab.Pack
 import TorchLean.Tensor.Literal
@@ -19,40 +20,37 @@ open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
 open CROWN
-open Examples.Lyapunov
--- Tensor predicates for the coverage experiment.
+open TorchLean.Lyapunov
 open Tensor
+-- Tensor predicates for the coverage experiment.
+open Verification
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 open FloatLib.Floats (ExecFloat)
 open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
-/-! Guide page: external verifiers that find bounds and Lean checkers that accept them. -/
+/-! Guide page: external computation of verification evidence followed by checking in Lean. -/
 
 #doc (Manual) "Two-Stage Verification" =>
 %%%
 tag := "twostage"
-file := "Two-Stage-Verification-Workflows"
+file := "Two-Stage-Verification"
 %%%
 
-An external verifier may split boxes, optimize relaxations, and run GPU kernels before it finds a
-bound. A two-stage workflow discards that search history and asks Lean to check a finite artifact.
-The conclusion depends on what evidence the artifact records.
+In a two-stage workflow, an external tool computes verification evidence and Lean checks it
+independently. The first stage may split boxes, optimize relaxations and run GPU kernels before it
+finds a bound. The second stage discards that search history and checks a finite artifact. What the
+check concludes depends on what the artifact records: which model and region were checked, what
+bound is claimed on each part of the region, and what evidence justifies those bounds. Failed search
+attempts add nothing to that.
 
-For a classifier whose label should stay fixed in an input square, a producer may spend many
-passes trying to lower-bound the difference between two scores (adjusting an affine relaxation,
-splitting the square, or choosing the next region to examine). A consumer receiving the final
-result needs a more stable description: which model and square were checked, what bound is claimed
-on each part, and what evidence justifies those bounds. Repeating every failed search attempt would
-add work without helping establish the final claim.
+Keeping the stages apart is useful even when both run on the same machine. Search code is organized
+around finding useful evidence, and checking code around the conditions that make the evidence
+valid, so the search heuristic can change while those conditions stay fixed. Changing the model, the
+input region or the interpretation of the scores changes the claim, though, even when the JSON keeps
+the same field names.
 
-Keeping the two stages apart is useful even when they run on the same machine. Search code is
-organized around finding useful evidence, while checking code is organized around the conditions
-that make that evidence valid. So a change to the search heuristic can leave those conditions
-unchanged. But changing the model, input region, or interpretation of the scores changes the claim,
-even if the JSON still has the same field names.
-
-A producer is allowed to be complicated:
+The producer may be complicated:
 
 ```
 trained model + input property
@@ -60,7 +58,7 @@ trained model + input property
   -> branch-and-bound leaves and claimed lower bounds
 ```
 
-A consumer should be narrow:
+The consumer should be narrow:
 
 ```
 JSON artifact
@@ -69,43 +67,40 @@ JSON artifact
   -> accept or reject
 ```
 
-This producer/checker separation follows the proof-carrying-code approach of
-{Informal.citet necula1997}[]. The available paths implement different parts of that idea: the leaf
-workflow checks a summary of terminal domains, while the controller workflows also run bound
-propagation. The workflow examples follow the data from producer to consumer and identify the
-evidence available at each step.
+This separation of producer and checker follows proof-carrying code {Informal.citet necula1997}[].
+TorchLean's workflows implement different parts of it. The leaf workflow checks a summary of
+terminal domains produced by α,β-CROWN, and the Lyapunov controller workflow runs training and bound
+propagation entirely in Lean.
 
-# External Search And Certificate Checking
+# Untrusted Search, Trusted Checking
 
-A search procedure chooses where to spend computation. α,β-CROWN's branch-and-bound method
+A search procedure decides where to spend computation. The branch-and-bound method of α,β-CROWN
 {Informal.citep betacrown2021}[], for example, refines relaxations and splits domains until it can
-prune them or must continue searching. A sound certificate checker would allow those search choices
-to remain untrusted: any accepted evidence would have to imply the property regardless of how it
-was found.
+prune them or must keep searching. A sound certificate checker lets those choices remain untrusted:
+any accepted evidence implies the property, however it was found.
 
-For a leaf, the semantic claim is that a margin bound holds at every point of its sub-box. That's a
-quantified statement about a fixed network, even though a finite artifact may carry evidence for
-it. Checking only the exported endpoints and margins doesn't establish that statement.
+For a leaf, the semantic claim is that a margin bound holds at every point of its sub-box, a
+quantified statement about a fixed network. A finite artifact may carry evidence for it, but
+checking only the exported endpoints and margins doesn't establish it.
 
-TorchLean's leaf format checks a narrower set of facts (dimensions, containment, root coverage,
-witness indices, and comparisons among exported numbers). So it can detect inconsistent fields. But
-a consistently misapplied sign or axis convention can still pass, because the artifact has no
-network or transfer rules against which to check that convention.
+TorchLean's leaf format checks a narrower set of facts: dimensions, containment, root coverage,
+witness indices and comparisons among exported numbers. It detects inconsistent fields. A
+consistently misapplied sign or axis convention can still pass, because the artifact contains no
+network or transfer rules to check the convention against.
 
-*Checked by Lean* can mean anything from parsing a JSON file to replaying every bound computation
-and deriving a theorem, and the leaf checker sits near the parsing end. The
-{ref "certificates"}[certificate checks] derive their predicates line by line; the workflow here
-starts one step earlier, at the producer, and follows the data outward.
+"Checked by Lean" covers everything from parsing a JSON file to replaying every bound computation
+and deriving a theorem, and the leaf checker is near the parsing end.
+{ref "certificates"}[*Verification Certificates*] derives the checker's predicates one at a time.
+Here we start one step earlier, at the producer, and follow the data to the checker.
 
-# Producer Artifact Export
+# Exporting Terminal Domains
 
-Terminal-domain data from the external verifier must be converted to TorchLean's schema. That's the
-job of the adapter
+Terminal-domain data from the external verifier is converted to TorchLean's schema by the adapter
 {src "scripts/verification/abcrown/export_leaf_artifact.py"}[`export_leaf_artifact.py`], which
-accepts the field names external tools actually use, normalizes them, computes a witness
-coordinate, and writes the checked format.
+accepts the field names external tools use, normalizes them, computes a witness coordinate and
+writes the checked format.
 
-Our bundled raw dump uses α,β-CROWN's vocabulary, not TorchLean's:
+The bundled raw dump uses α,β-CROWN's field names, not TorchLean's:
 
 ```
 {
@@ -124,7 +119,7 @@ Our bundled raw dump uses α,β-CROWN's vocabulary, not TorchLean's:
 }
 ```
 
-Run the whole producer-to-checker path on it:
+The whole path from producer to checker runs with one command:
 
 ```terminal
 # Normalize the bundled terminal-domain dump and check the
@@ -135,8 +130,8 @@ python3 scripts/verification/abcrown/export_leaf_artifact.py \
   --check
 ```
 
-Passing `--check` also runs the leaf checker (`scripts/lake.sh exe verify -- abcrown-leaf`) on the
-file the exporter just wrote. The exporter writes:
+`--check` runs the leaf checker (`scripts/lake.sh exe verify -- abcrown-leaf`) on the file the
+exporter just wrote. The exporter writes:
 
 ```
 {
@@ -158,40 +153,53 @@ file the exporter just wrote. The exporter writes:
 }
 ```
 
-On disk, the file is taller than this compact listing because the
-writer sorts keys and puts one array element per line. Field names and their order are the real
-ones. Sorting the keys isn't a stylistic preference: two runs of the exporter on the same input
-produce byte-identical files, which makes the artifact diffable in review and hashable in a report.
+On disk the file is taller than this listing, because the writer puts one array element per line.
+The field names and their order are the real ones. The writer sorts keys, so two runs of the
+exporter on the same input produce byte-identical files, which makes the artifact diffable in review
+and hashable in a report.
 
-First, the adapter normalizes field names. A leaf's lower box may arrive as `lo`, `input_lo`,
-`x_L`, `x_l`, `domain_lo` or `lower`, its upper box as `hi`, `input_hi`, `x_U`, `x_u`, `domain_hi`
-or `upper`, its lower bounds as `lb`, `lower_bound`, `lower_bounds`, `output_lb` or `margin_lb`,
-and its threshold as `threshold`, `thresholds`, `rhs` or `unsafe_threshold`, with a top-level
-default for leaves that give none. The domain list and the root box have spellings of their own. A
-record that lacks a field it needs raises `ArtifactExportError`, and so does a record that gives
-two spellings of one field different values, with an error naming both keys. Two spellings with
-equal values are read as one. The adapter doesn't check that a producer used a field with the
-meaning its name suggests. Lean's parser receives the normalized spelling.
+*Field names.* A leaf's lower box may arrive as `lo`, `input_lo`, `x_L`, `x_l`, `domain_lo` or
+`lower`, its upper box as `hi`, `input_hi`, `x_U`, `x_u`, `domain_hi` or `upper`, its lower bounds
+as `lb`, `lower_bound`, `lower_bounds`, `output_lb` or `margin_lb`, and its threshold as
+`threshold`, `thresholds`, `rhs` or `unsafe_threshold`, with a top-level `default_threshold` for
+leaves that give none. The domain list and the root box have spellings of their own. A record that
+lacks a field it needs raises `ArtifactExportError`, and so does a record that gives two spellings
+of one field different values, with an error naming both keys. Two spellings of one value are read
+as one. Numbers agree by their exact value, and `true` is not the number `1`. The adapter doesn't
+check that a producer used a field with the meaning its name suggests. Lean's parser receives the
+normalized spelling.
+
+*Input forms.* Besides an object with a list of domains, the exporter accepts a dump that is a
+single leaf with no list, whose root and `default_threshold` it reads as a list's are, and JSON
+Lines with one domain per line, since producers stream terminal domains as they close them.
+
+*Numbers pass through unchanged.* The adapter reads each JSON number as the decimal it spells, a
+binary float handed to `write_abcrown_leaf_artifact` (of any width, NumPy's `longdouble` included)
+as the binary rational it holds, and a `Fraction` with a finite decimal expansion as itself, and
+writes each back as the same rational, because the checker compares those rationals. A leaf ending
+at `1.0000000000000001` therefore still escapes a root ending at `1`, although both round to the
+binary64 `1`. Booleans, numeric strings and fractions such as `1/3` are refused as bounds.
 
 *The witness is computed, not trusted.* The adapter picks the coordinate with the largest positive
-margin `lb[i] - threshold[i]` and records its index. It leaves out the optional `witness_margin`,
-so the checker recomputes the margin exactly from the file's decimals. When the index is present,
-the checker validates that coordinate. If the index is omitted (the schema permits that too), the
-checker searches for a positive margin. Neither route validates the underlying network bound.
+margin `lb[i] - threshold[i]`, compared exactly, and records its index. So `lb = [1e308, 2]` over
+`threshold = [-1e308, 1]` gets a witness, although `1e308 - (-1e308)` overflows binary64. It leaves
+out the optional `witness_margin`, so the checker recomputes the margin exactly from the file's
+decimals. When the index is present, the checker validates that coordinate, and when it is omitted
+(the schema permits that too) the checker searches for a positive margin. Neither route validates
+the underlying network bound.
 
 A `witness_margin` added by hand must come with a witness index, and the checker compares it with
-the recomputed margin using an absolute tolerance of `1e-6`. That's bookkeeping agreement, not
-exact equality. But the strict `lb[i] > threshold[i]` test itself uses no tolerance.
+the recomputed margin at an absolute tolerance of `1e-6`. That is bookkeeping agreement, not exact
+equality. The strict test `lb[i] > threshold[i]` itself uses no tolerance.
 
-For the bundled domain, the witness calculation is `1.0 - 0.0 = 1.0`, so index zero is the only
-possible choice. `input_dim = 2` comes from the two endpoint coordinates, while the bound and
-threshold arrays have length one. So the domain is two-dimensional and carries one property
-expression. From the supplied data, the converter can establish those lengths and arithmetic
-relationships, but it can't infer what network expression the producer placed in that one-element
-bound vector.
+For the bundled domain the margin is `1.0 - 0.0 = 1.0`, so index zero is the only possible witness.
+`input_dim = 2` comes from the two endpoint coordinates, while the bound and threshold arrays have
+length one, so the domain is two-dimensional and carries one property expression. The converter can
+establish those lengths and arithmetic relations from the supplied data, but not which network
+expression the producer placed in the one-element bound vector.
 
-*A leaf with no positive margin is rejected at export time.* Feed the adapter a domain whose lower
-bound sits below its threshold:
+*A leaf with no positive margin is rejected at export time.* Here is a domain whose lower bound is
+below its threshold:
 
 ```
 {
@@ -205,7 +213,7 @@ bound sits below its threshold:
 }
 ```
 
-Save that input as `/tmp/torchlean-raw-nowitness.json`, then run:
+Saved as `/tmp/torchlean-raw-nowitness.json`, it is exported with:
 
 ```terminal
 python3 scripts/verification/abcrown/export_leaf_artifact.py \
@@ -213,12 +221,11 @@ python3 scripts/verification/abcrown/export_leaf_artifact.py \
   --out /tmp/torchlean-nowitness.json
 ```
 
-This time the exporter fails before writing the requested artifact. Leaves in this format carry
-positive witnesses, so a domain without one can't be encoded in it. For a root-region claim, you
-can't repair such a failure by dropping that domain: its region still needs coverage and a valid
-bound.
+The exporter fails before writing the artifact. Leaves in this format carry positive witnesses, so a
+domain without one can't be encoded. For a root-region claim, dropping the domain doesn't repair the
+failure: its region still needs coverage and a valid bound.
 
-To instrument a verifier in place, use the function the same script exposes:
+To instrument a verifier in place, call the function the same script exposes:
 
 ```
 # Call the adapter after collecting terminal leaves from the
@@ -234,14 +241,18 @@ write_abcrown_leaf_artifact(
 )
 ```
 
-Place the call after the search has collected its terminal leaves. TorchLean doesn't vendor
-α,β-CROWN or the neural-controller repositories: their Python, CUDA, and solver dependencies stay
-in their own environments, and the core Lean build needs only the exported JSON.
+The call goes after the search has collected its terminal leaves. TorchLean doesn't vendor
+α,β-CROWN or the neural-controller repositories. Their Python, CUDA and solver dependencies stay in
+their own environments, and the core Lean build needs only the exported JSON.
 
-# Root Boxes And Leaf Coverage
+# Root Boxes And Coverage
 
-Root endpoints identify the property region. If you omit them, the adapter constructs an envelope
-from the leaves, which changes what the containment check refers to.
+The root endpoints identify the property region. The exporter takes the root passed on its command
+line, then the one the dump records, and otherwise the envelope of the leaves, with a warning, since
+the envelope changes what the containment check refers to. A dump that is a single leaf reads its
+root as a list does, so a single leaf `[0, 1]` that records the root `[0, 2]` is checked against
+`[0, 2]` and fails coverage. A dump that records its root both as a `root` object and as top-level
+bounds must give the same box in both, or the adapter refuses it.
 
 The next two-leaf dump splits the unit square down the middle and records no root:
 
@@ -256,7 +267,7 @@ The next two-leaf dump splits the unit square down the middle and records no roo
 }
 ```
 
-Save it as `/tmp/torchlean-raw-2leaf.json`:
+Saved as `/tmp/torchlean-raw-2leaf.json`:
 
 ```terminal
 python3 scripts/verification/abcrown/export_leaf_artifact.py \
@@ -270,11 +281,11 @@ From the leaves, the adapter derives this root:
 "root": { "lo": [-1.0, -1.0], "hi": [1.0, 1.0] }
 ```
 
-Each leaf lies inside this envelope by construction. So the check establishes containment in that
-derived box, but the box supplies no independent evidence of the original property region. If the
-claim is about that region, a run record must retain the original root.
+Each leaf lies inside this envelope by construction. The check then establishes containment in the
+derived box, but the box is no independent evidence of the original property region. For a claim
+about that region, the run record must keep the original root.
 
-Supply a root twice as large as the region the leaves actually cover:
+A root twice as large as the region the leaves cover:
 
 ```terminal
 python3 scripts/verification/abcrown/export_leaf_artifact.py \
@@ -283,26 +294,24 @@ python3 scripts/verification/abcrown/export_leaf_artifact.py \
   --root-lo=-2,-2 --root-hi=2,2 --check
 ```
 
-Together, the leaves cover $`[-1,1]^2`. The declared property region is $`[-2,2]^2`. Every leaf
+Together, the leaves cover $`[-1,1]^2`, and the declared property region is $`[-2,2]^2`. Every leaf
 passes containment, but the checker rejects the artifact because the leaves don't cover the root.
-Coverage is a union condition over all leaves, and the checker uses the supplied endpoints to check
-it without requiring the producer's search tree.
+Coverage is a condition on the union of all leaves, and the checker decides it from the supplied
+endpoints without the producer's search tree.
 
 An accepted `abcrown-leaf` artifact passes checks that *each listed leaf is a well-formed sub-box
 of the declared root, the leaves cover that root, and each carries a witness that passes its own
-arithmetic test.* But the lower bounds themselves remain the producer's claims: coverage doesn't
+arithmetic test.* The lower bounds themselves remain the producer's claims, and coverage doesn't
 establish their validity for the network.
 
-This wide-root example separates two questions that often get compressed into “the boxes look
-right.” Each leaf is a valid subdomain of the declared root. But a point such as `(1.5, 0.0)`
-belongs to that root and to neither represented leaf, and even perfect network bounds on the leaves
-would say nothing about that point. A root-region theorem must be able to take an arbitrary root
-input, locate a leaf containing it, and apply the leaf's bound. Coverage evidence supplies that
-middle step.
+The wide-root example separates two conditions. Each leaf is a valid subdomain of the declared root,
+but a point such as `(1.5, 0.0)` belongs to the root and to neither leaf, and even exact network
+bounds on the leaves would say nothing about it. A root-region theorem takes an arbitrary root
+input, finds a leaf containing it and applies the leaf's bound. Coverage supplies the middle step.
 
-Coverage can also fail when the root is correct. This next dump records the intended root
-$`[-1,1]^2` and two leaves, leaving a strip in the middle that neither leaf covers (the kind of gap
-a lost branch-and-bound subtree could leave).
+Coverage can also fail when the root is correct. The next dump records the intended root
+$`[-1,1]^2` and two leaves that leave a strip in the middle uncovered, the kind of gap a lost
+branch-and-bound subtree would leave.
 
 ```
 {
@@ -319,7 +328,7 @@ a lost branch-and-bound subtree could leave).
 }
 ```
 
-Save the dump as `/tmp/torchlean-raw-hole.json`:
+Saved as `/tmp/torchlean-raw-hole.json`:
 
 ```terminal
 python3 scripts/verification/abcrown/export_leaf_artifact.py \
@@ -327,10 +336,10 @@ python3 scripts/verification/abcrown/export_leaf_artifact.py \
   --out /tmp/torchlean-hole.json --check
 ```
 
-Both leaves pass the local containment and witness checks, yet neither covers a point whose first
-coordinate lies strictly between `0.0` and `0.5`. So the CLI's separate coverage check rejects this
-artifact. Using the same two local predicates the leaf checker uses, we can inspect why local
-checks alone are insufficient:
+Both leaves pass the local containment and witness checks, yet neither contains a point whose first
+coordinate lies strictly between `0.0` and `0.5`, so the separate coverage check of the CLI rejects
+the artifact. With the same two local predicates the leaf checker uses, we can see why local checks
+alone are insufficient:
 
 ```lean (name := tsCoverage)
 /-- One entry of the artifact's `leaves` array, carrying
@@ -351,15 +360,15 @@ def holeLeaves : List ArtifactLeaf :=
     { lo := [0.5, -1.0], hi := [1.0, 1.0]
       lb := [1.25], thr := [0.0], idx := 0 } ]
 
--- Exactly what the checker asks of each leaf: nesting in
--- the root, and a witness that beats its threshold.
+-- The checker's two per-leaf predicates: nesting in the
+-- root, and a witness that beats its threshold.
 #eval holeLeaves.map fun L =>
-  (boxWithin holeRootLo holeRootHi L.lo L.hi,
-   refutesThresholdAt L.lb L.thr L.idx)
+  (Box.isSubbox holeRootLo holeRootHi L.lo L.hi,
+   isThresholdRefuted L.lb L.thr (some L.idx))
 
 /-- Pointwise membership in a closed box. -/
 def inBox (lo hi p : TorchLean.Tensor Float [2]) : Bool :=
-  boundsOrdered lo p && boundsOrdered p hi
+  Box.isOrdered lo p && Box.isOrdered p hi
 
 -- A point of the declared root that no leaf contains.
 #eval
@@ -374,22 +383,21 @@ def inBox (lo hi p : TorchLean.Tensor Float [2]) : Bool :=
 (true, false)
 ```
 
-Both leaves pass both local checks, and `(0.25, 0.0)` is inside the root and inside no leaf. Our
-experiment stops before the CLI's coverage check. It shows why passing the local checks alone
-leaves the property on $`[-1,1]^2` unresolved, even if we grant the claimed bound on each leaf.
+Both leaves pass both local checks, and `(0.25, 0.0)` lies in the root and in no leaf. The
+experiment stops before the coverage check of the CLI. Even granting the claimed bound on each leaf,
+the local checks leave the property on $`[-1,1]^2` unresolved.
 
-Root coverage requires a separate union-of-boxes check or evidence of a complete partition.
+Root coverage needs a separate check on the union of boxes, or evidence of a complete partition.
 `leavesCoverRoot` collects the sorted distinct endpoints on each axis, as exact rationals, and
 checks the resulting closed grid cells: every cell must lie in at least one leaf (axes on which
 every leaf spans the root need no subdivision). It refuses a grid exceeding one million cells, so a
-large artifact can require another representation or checking strategy. In several dimensions,
-sorting by a single coordinate would be insufficient.
+large artifact may need another representation or checking strategy. In several dimensions, sorting
+by a single coordinate wouldn't suffice.
 
-## Interval Coverage Checking
+## Coverage In One Dimension
 
-For these two leaves, a one-dimensional calculation suffices. Both span the full height of the
-root, so
-the only question is whether their first coordinates cover $`[-1,1]`. Sort the segments by left
+For these two leaves a one-dimensional calculation is enough. Both span the full height of the root,
+so the question is whether their first coordinates cover $`[-1,1]`. We sort the segments by left
 endpoint and sweep:
 
 ```lean (name := tsSweep)
@@ -439,168 +447,160 @@ true
 
 After the input checks and sorting, `reach` starts at the target's left endpoint. Segments ending
 before it can't extend coverage and are skipped. The first segment that reaches it must also start
-at or before it, or else there's a gap. Each accepted segment then extends the covered prefix, and
-reaching `hi` completes the check immediately. Returning `false` on an empty list also ensures that
-a singleton target needs a segment containing its point.
+at or before it, or there is a gap. Each accepted segment extends the covered prefix, and reaching
+`hi` completes the check. Returning `false` on an empty list means that a singleton target needs a
+segment containing its point.
 
-The first run finds the missing strip, while the corrected split covers the interval. In the final
-three cases, we check coverage with an extra disjoint segment and both outcomes for a singleton.
-These executable checks illustrate the sweep, but a verified coverage checker also needs a theorem
-relating its Boolean result to membership in the union of the closed intervals.
+The first run finds the missing strip, and the corrected split covers the interval. The last three
+cases check coverage with an extra disjoint segment and both outcomes for a singleton. These runs
+illustrate the sweep. A verified coverage checker would also need a theorem relating its Boolean
+result to membership in the union of the closed intervals.
 
-Closed endpoints matter at a split: `[-1, 0]` and `[0, 1]` both contain the cut at zero, leaving
-no uncovered boundary between them.
+Closed endpoints matter at a split: `[-1, 0]` and `[0, 1]` both contain the cut at zero, so no
+boundary point is left uncovered.
 
 For boxes split along several axes, even a correct interval checker can't decide coverage from one
-projection. A multidimensional sweep has to track coverage of cross-sections (which involves $`d-1`
-dimensional geometry). A split tree offers a different approach: verify each split and show that
+projection. A multidimensional sweep has to track coverage of cross-sections, which involves
+$`d-1` dimensional geometry. A split tree is a different approach: verify each split and show that
 every branch ends in a represented leaf.
 
-The checker reads each endpoint as the exact rational its decimal denotes, so the union test cannot
+The checker reads each endpoint as the exact rational its decimal denotes, so the union test can't
 miss a gap, however narrow. The decimals `0.1` and `0.10000000000000001` round to the same binary64
-value, but leaves `[0, 0.1]` and `[0.10000000000000001, 1]` miss the points between them. Such a
-gap can't be dismissed in a universal robustness claim. Recording split coordinates and values in a
-tree could instead give the checker a direct partition witness and avoid reconstructing the union
-geometrically, but TorchLean's leaf workflow uses the endpoint grid and doesn't consume such a
-tree.
+value, but leaves `[0, 0.1]` and `[0.10000000000000001, 1]` miss the points between them, and a
+universal robustness claim can't ignore that gap. Recording split coordinates and values in a tree
+would give the checker a direct partition witness without reconstructing the union geometrically,
+but TorchLean's leaf workflow uses the endpoint grid and doesn't consume such a tree.
 
-# Artifact Rejection Tests
+# Rejected Artifacts
 
-The {ref "certificates"}[certificate checks] evaluate the predicates one at a time inside Lean.
-To exercise the command-line path as well, start from the exported one-leaf artifact,
-change or add one field in a separate copy, and check that the process rejects it.
+{ref "certificates"}[*Verification Certificates*] evaluates the predicates one at a time inside
+Lean. The command-line path can be exercised the same way: start from the exported one-leaf
+artifact, change or add one field in a separate copy, and check that the process rejects it.
 
-Push a leaf coordinate outside the root (`hi[1] = 2.0`) and save the copy as
-`/tmp/torchlean-escaped.json`:
+A leaf coordinate outside the root (`hi[1] = 2.0`), saved as `/tmp/torchlean-escaped.json`:
 
 ```terminal
 scripts/lake.sh exe verify -- abcrown-leaf /tmp/torchlean-escaped.json
 ```
 
-Leave the arithmetic alone and add only a wrong bookkeeping field (`witness_margin = 5.0` where the
-real margin is `1.0`). Save this copy as `/tmp/torchlean-margin.json`:
+A wrong bookkeeping field with the arithmetic unchanged (`witness_margin = 5.0` where the margin is
+`1.0`), saved as `/tmp/torchlean-margin.json`:
 
 ```terminal
 scripts/lake.sh exe verify -- abcrown-leaf /tmp/torchlean-margin.json
 ```
 
-Point the witness past the end of the bound vector (`witness_idx = 3` in a one-element `lb`). Save
-this copy as `/tmp/torchlean-idx.json`:
+A witness past the end of the bound vector (`witness_idx = 3` in a one-element `lb`), saved as
+`/tmp/torchlean-idx.json`:
 
 ```terminal
 scripts/lake.sh exe verify -- abcrown-leaf /tmp/torchlean-idx.json
 ```
 
-The diagnostics distinguish containment, prune, and margin failures. With a `witness_margin`
-present, an out-of-range index also leaves no margin to recompute, so that edit fails two checks.
-Before raising an error, the CLI prints the leaf counts, which gives the caller both a failing exit
-status and a location to inspect.
+The diagnostics distinguish containment, prune and margin failures. With a `witness_margin` present,
+an out-of-range index also leaves no margin to recompute, so that edit fails two checks. Before
+raising an error, the CLI prints the leaf counts, so the caller gets both a failing exit status and
+a location to inspect.
 
-Inflating only the margin shows why a redundant field can be useful. The lower bound still exceeds
-its threshold, but the recorded subtraction disagrees with those arrays, so the checker detects an
-inconsistent artifact without asserting that the underlying network is unsafe.
+The inflated margin shows what a redundant field is good for. The lower bound still exceeds its
+threshold, but the recorded subtraction disagrees with the arrays, so the checker detects an
+inconsistent artifact without asserting that the network is unsafe.
 
-If you use these examples in a script, treat a nonzero status as failure of the requested artifact
-check, then use the diagnostic to identify the field. Rejection by the exporter or checker
-identifies inconsistent or insufficient artifact data, but it doesn't provide a counterexample to
-the underlying network property.
+In a script, a nonzero status means that the requested artifact check failed, and the diagnostic
+identifies the field. A rejection by the exporter or the checker identifies inconsistent or
+insufficient artifact data. It isn't a counterexample to the network property.
 
-# Neural Controllers
+# Neural Lyapunov Controllers
 
-The leaf workflow exports and checks terminal-domain data, while the Lyapunov workflow adds
-training and bound propagation, all in Lean. Following {Informal.citet neurallyapunov2019}[], it
-learns a Lyapunov function and a controller together, then seeks a certificate for the pair.
+The leaf workflow exports and checks terminal-domain data. The Lyapunov workflow adds training and
+bound propagation, all in Lean. Following {Informal.citet neurallyapunov2019}[], it learns a
+Lyapunov function and a controller together and then seeks a certificate for the pair.
 
-A controller adds a time-dependent meaning to the output. Its action changes the system's next
-state, and a candidate Lyapunov function assigns a scalar value to each state. To reason about
-decay, we compare that value with its derivative along the system's dynamics. The network may
-represent the controller, the candidate function, or both, but the desired inequality is about the
-closed-loop system assembled from them.
+The controller's output is an action that changes the system's next state, and a candidate Lyapunov
+function assigns a scalar value to each state. Decay is expressed by comparing that value with its
+derivative along the dynamics. The network may represent the controller, the candidate function or
+both, but the required inequality concerns the closed-loop system assembled from them.
 
-This is related to the classifier margin argument: in both cases, a universal statement about many
-inputs is reduced to signs of sound bounds. A classifier needs the chosen score difference to
-remain positive, while a Lyapunov argument needs appropriate positivity and decrease conditions,
-along with the other hypotheses of the stability result being used. Once the bounds are available,
-the sign calculation can be short. Establishing what those bounds refer to is the harder part.
+The structure of the argument is the one used for classifier robustness: a universal statement over
+a region reduces to the signs of sound bounds. A classifier needs a score difference to stay
+positive, while a Lyapunov argument needs positivity and decrease conditions, together with the
+other hypotheses of the stability result being used. Once the bounds are available the sign
+calculation is short. Establishing what the bounds refer to is the harder part.
 
 The {src "TorchLeanExamples/Verification/Lyapunov/AllInLean.lean"}[
-`twostage-torchlean-cegis-van`] workflow does initialization, sampled training, PGD-style candidate
-search, refinement, and the final bound check in Lean, with no external stage one at all.
-
-Run the all-in-Lean workflow with its default settings:
+`twostage-torchlean-cegis-van`] workflow performs initialization, sampled training, PGD-style
+candidate search, refinement and the final bound check in Lean, with no external first stage:
 
 ```terminal
 scripts/lake.sh exe verify -- twostage-torchlean-cegis-van
 ```
 
-Completing the workflow doesn't by itself establish the requested Lyapunov conditions. What you can
-conclude depends on what the computed bounds prove about the penalty.
+Completing the workflow doesn't by itself establish the Lyapunov conditions. What follows depends on
+what the computed bounds prove about the penalty.
 
-The objective adds two ReLU hinge penalties: one for the lower bound on the Lyapunov value, and one
+The objective adds two ReLU hinge penalties, one for the lower bound on the Lyapunov value and one
 for its required decrease along the dynamics. Each penalty is the positive part of a constraint
-violation. In the exact real interpretation, their nonnegative sum is zero precisely when both
-encoded inequalities hold at that point. So to establish those conditions throughout a box, you
-need a sound upper bound of zero on the real penalty. A rounded zero alone needs an arithmetic
-argument as well. A lower endpoint near zero can't establish the condition: the useful bound must
-control the upper endpoint throughout the region.
+violation. Over the reals, their nonnegative sum is zero exactly when both encoded inequalities hold
+at that point. Establishing those conditions throughout a box therefore needs a sound upper bound of
+zero on the real penalty, and a rounded zero needs an arithmetic argument as well. A lower endpoint
+near zero can't establish the condition: the useful bound controls the upper endpoint throughout the
+region.
 
-In the reports, sampled training and search losses are kept apart from bounds on the whole box. The
-lowered IR node count describes the operation graph, while tensor shapes determine how many scalar
-weights those operations use. The final IBP and CROWN intervals concern the scalar penalty over the
-selected box {Informal.citep gowal2018}[]{Informal.citep crown2018}[]. An upper bound above zero
-leaves the encoded condition unresolved, but it doesn't by itself provide a violating point.
+The reports keep sampled training and search losses apart from bounds on the whole box. The lowered
+IR node count describes the operation graph, while tensor shapes determine how many scalar weights
+those operations use. The final IBP and CROWN intervals concern the scalar penalty over the selected
+box {Informal.citep gowal2018}[]{Informal.citep crown2018}[]. An upper bound above zero leaves the
+encoded condition unresolved, and it doesn't provide a violating point.
 
-In the log, each `[stage2]` line reports the penalty at the state that round's PGD search found.
-That state is a candidate to inspect: it becomes evidence of a violated condition only after
-evaluating the intended property with the required semantics and confirming the violation. A
-positive value there doesn't explain the upper bound on all other states, and it isn't a proof
-about trajectories of the dynamical system.
+Each `[stage2]` line of the log reports the penalty at the state that round's PGD search found. That
+state is a candidate. It becomes evidence of a violated condition only after the intended property
+is evaluated with the required semantics and the violation confirmed. A positive value there doesn't
+explain the upper bound on other states, and it isn't a statement about trajectories of the
+dynamical system.
 
-To compare verifier bounds, hold the model, parameters, input region, and scalar semantics fixed,
-because changing the network changes the function whose maximum is being bounded. Even for a fixed
-function, an upper bound alone doesn't reveal its own looseness (a matching lower estimate of the
-maximum helps measure that gap). Branching and refined relaxations (as in α,β-CROWN
-{Informal.citep betacrown2021}[]) can improve inconclusive bounds, and `auto_LiRPA`
-{Informal.citep autolirpa2020}[] supplies bound propagation across more general graphs. But a
-semantic claim still requires the checker-to-model theorem and its arithmetic assumptions.
+Comparing verifier bounds requires a fixed model, parameters, input region and scalar semantics,
+because changing the network changes the function whose maximum is bounded. Even for a fixed
+function, an upper bound doesn't reveal its own looseness, and a matching lower estimate of the
+maximum measures that gap. Branching and refined relaxations, as in α,β-CROWN
+{Informal.citep betacrown2021}[], can improve inconclusive bounds, and `auto_LiRPA`
+{Informal.citep autolirpa2020}[] propagates bounds through more general graphs. A semantic claim
+still requires the checker-to-model theorem and its arithmetic assumptions.
 
-# Coordinate Selection In Verifier Lowering
+# Coordinate Selection In The Lowered Graph
 
 In stage two, the loss reads coordinates out of the state vector (`x₁` and `x₂` for the van der Pol
 dynamics) with `Op.indexAt` through `Ops.apply`. The lowering in
-{src "TorchLean/NN/IR/Record.lean"}[`IR/Record.lean`] handles `indexAt` along any valid axis, and
-the supplied `Fin` index is fixed when we construct the graph. Selection emits a native slice of
-length one along that axis, followed by a reshape that removes the singleton dimension.
+{src "TorchLean/NN/IR/Record.lean"}[`IR/Record.lean`] handles `indexAt` along any valid axis, with
+the `Fin` index fixed when the graph is constructed. Selection emits a native slice of length one
+along that axis, followed by a reshape that removes the singleton dimension.
 
 The graph copies the selected entries, preserving their floating-point words, including NaNs,
 infinities and signed zeros (`Op.rule?_slice`, `Tensor.slice_apply`). Interval propagation applies
-the slice to both endpoints of its input's box. When that box encloses the input's value, the
-result encloses the slice's value (`Op.ibp?_encloses`). The backward CROWN rule `Op.directedRule`
-in {src "TorchLean/Verify/CROWN/Op/ExecCROWN.lean"}[`Op/ExecCROWN.lean`] scatters the coefficient
-of a slice along one axis with step 1 back to its source positions, with zero at the other
-positions, and discharges the coefficient of any other slice against the slice's interval box. Both
-cases are sound (`Op.directedRule_sound`). The forward α-CROWN step gives a slice the constant
-forms of its interval box. At `ℝ` they enclose the slice's value whenever the box does
-(`Op.alpha?_encloses`).
+the slice to both endpoints of its input's box, and when that box encloses the input's value, the
+result encloses the slice's value (`Op.ibp?_encloses`). The backward CROWN rule `Op.affineRule` in
+{src "TorchLean/Verify/CROWN/Op/ExecCROWN.lean"}[`Op/ExecCROWN.lean`] writes the coefficient of a
+slice along any axes with any steps back to the source positions it reads, with zero at the other
+positions (`Op.sliceBackward?`, `Tensor.sliceBackward` on both endpoints). The rule is sound
+(`Op.affineRule_sound`) because `Tensor.sliceBackward` is the adjoint of the slice
+(`Tensor.inner_slice`). The forward α-CROWN step gives a slice the constant forms of its interval
+box, and at `ℝ` they enclose the slice's value whenever the box does (`Op.alphaRule?_encloses`).
 
-`Op.gather` and `Op.scatter` take tensor-valued indices and remain outside this lowering fragment.
-That's a limit of the implemented translation and transfer rules, not a claim that indexed
-operations can't be bounded.
+`Op.gather` and `Op.scatter` take tensor-valued indices and are outside this lowering fragment. That
+is a limit of the implemented translation and transfer rules, not a claim that indexed operations
+can't be bounded.
 
-# Lyapunov Certificate Validity
+# Lyapunov Certificates
 
-A Lyapunov certificate `Cert` is four numbers plus a region.
-
-On their own, those finite numbers can't imply anything about a real-valued dynamical system. The
-missing ingredient has a name in TorchLean, and it's a `Prop`:
+A Lyapunov certificate `Cert` is a region and four numbers. Finite numbers alone imply nothing about
+a real-valued dynamical system. What connects them is a proposition:
 
 ```lean (name := tsValidFor)
 -- ValidFor is the proposition that these bounds enclose
 -- these particular functions.
 #check @Cert.ValidFor
--- Converting the numeric record constructs certificate data
--- without proving validity.
-#check @RealCert.toCert
+-- Writing down the numbers and the region constructs
+-- certificate data without proving validity.
+#check @Cert.mk
 ```
 
 ```leanOutput tsValidFor (whitespace := lax)
@@ -609,36 +609,33 @@ missing ingredient has a name in TorchLean, and it's a `Prop`:
 ```
 
 ```leanOutput tsValidFor (whitespace := lax)
-@RealCert.toCert : {n : ℕ} → RealCert n → Cert ℝ n
+@Cert.mk : {α : Type} →
+  [inst : Storage α] → [inst_1 : Context α] → {n : ℕ} →
+    Box α (Shape.dim n Shape.scalar) → α → α → α → α → Cert α n
 ```
 
-`ValidFor cert lyap` states enclosure of the supplied Lyapunov value and orbital-derivative
-functions throughout the region, and the four numeric fields alone can't establish it. So a
-theorem must either prove that proposition or keep it as a hypothesis.
-
-In the first output, `Cert α n → Candidate α n → Prop` says that `ValidFor` takes
-certificate data and a pair of functions and produces a proposition. That proposition needs a
-proof. By contrast, the second output ends in `Cert ℝ n`, a data type (`toCert` repackages
-the real endpoints into the canonical record). So the types already expose the distinction between
-constructing bounds and proving that they apply to the supplied functions.
+`ValidFor cert lyap` states that the supplied Lyapunov value and orbital-derivative functions lie
+within the certificate's bounds throughout the region. `Cert α n → Candidate α n → Prop` says that
+`ValidFor` takes certificate data and a pair of functions and produces a proposition, which needs a
+proof. The constructor `Cert.mk` takes the region and the four numbers and returns data of type
+`Cert α n`. The types thus separate constructing bounds from proving that they apply to the supplied
+functions, and a theorem must either prove `ValidFor` or keep it as a hypothesis.
 
 For a concrete instance, take the one-dimensional candidate $`V(x)=x^2` on $`[1,2]`, with dynamics
-$`x'=-x` and orbital derivative $`-2x^2`. `RealCert`
-carries the numbers, and `RealCert.toCert` builds the boxed region from them:
+$`x'=-x` and orbital derivative $`-2x^2`. `Cert` carries the numbers, and `Tensor.ofFn` builds the
+corners of the region from the endpoint functions:
 
 ```lean (name := tsCertDefs)
 -- Proposed ranges for x squared and minus twice x squared
 -- on the interval [1, 2].
-noncomputable def tsRealCert : RealCert 1 :=
-  { vLower := 1
-    vUpper := 4
-    derivativeLower := -8
-    derivativeUpper := -2
-    regionLower := fun _ => 1
-    regionUpper := fun _ => 2 }
-
 noncomputable def tsCert : Cert ℝ 1 :=
-  tsRealCert.toCert
+  { region :=
+      { lo := Tensor.ofFn fun _ => 1
+        hi := Tensor.ofFn fun _ => 2 }
+    valueLower := 1
+    valueUpper := 4
+    derivativeLower := -8
+    derivativeUpper := -2 }
 
 noncomputable def tsLyap : Candidate ℝ 1 :=
   { value := fun x => (x.unstack 0).item ^ 2
@@ -646,8 +643,8 @@ noncomputable def tsLyap : Candidate ℝ 1 :=
       -2 * (x.unstack 0).item ^ 2 }
 ```
 
-In this example, we can establish that evidence with a proof. The enclosure has two halves: on the
-region, `V` lies in $`[1,4]`, and its orbital derivative lies in $`[-8,-2]`:
+Here validity has a proof. The enclosure has two halves: on the region, `V` lies in $`[1,4]`, and
+its orbital derivative lies in $`[-8,-2]`:
 
 ```lean (name := tsValidProof)
 -- Prove both enclosure fields from membership in the stated
@@ -658,37 +655,31 @@ theorem tsValid : tsCert.ValidFor tsLyap := by
   -- upper bounds.
   · intro x hx
     have h := hx 0
-    simp [Box.Contains, tsCert, tsRealCert,
-      RealCert.toCert] at h
+    simp [Box.Contains, tsCert] at h
     obtain ⟨hLower, hUpper⟩ := h
     refine ⟨?_, ?_⟩
-    · simp only [tsLyap, tsCert, tsRealCert,
-        RealCert.toCert]
+    · simp only [tsLyap, tsCert]
       nlinarith [sq_nonneg ((x.unstack 0).item)]
-    · simp only [tsLyap, tsCert, tsRealCert,
-        RealCert.toCert]
+    · simp only [tsLyap, tsCert]
       nlinarith [hLower, hUpper]
   -- The supplied orbital derivative lies between its stored
   -- bounds as well.
   · intro x hx
     have h := hx 0
-    simp [Box.Contains, tsCert, tsRealCert,
-      RealCert.toCert] at h
+    simp [Box.Contains, tsCert] at h
     obtain ⟨hLower, hUpper⟩ := h
     constructor <;>
-      simp only [tsLyap, tsCert, tsRealCert,
-        RealCert.toCert] <;>
+      simp only [tsLyap, tsCert] <;>
       nlinarith [sq_nonneg ((x.unstack 0).item)]
 ```
 
-On the region, $`1\le x\le2`, hence $`1\le x^2\le4` and $`-8\le-2x^2\le-2`. And the supplied
-orbital derivative is consistent with the scalar dynamics $`x'=-x`: the derivative of $`V(x)=x^2`
-is $`2x`, and $`(2x)(-x)=-2x^2`. `Candidate` itself stores the value and orbital-derivative
-functions independently, so a controller application must establish that connection as well. This
-example proves sign and range conditions on $`[1,2]`, but it doesn't prove equilibrium stability or
-invariance of that region.
+On the region $`1\le x\le2`, hence $`1\le x^2\le4` and $`-8\le-2x^2\le-2`. The supplied orbital
+derivative is consistent with the dynamics $`x'=-x`: the derivative of $`V(x)=x^2` is $`2x`, and
+$`(2x)(-x)=-2x^2`. `Candidate` stores the value and orbital-derivative functions independently, so a
+controller application must establish that connection as well. The example proves sign and range
+conditions on $`[1,2]`. It doesn't prove stability of an equilibrium or invariance of the region.
 
-With the proof in hand, the analytic conclusion follows from the theorem that consumes it:
+With validity proved, the sign conditions follow from the theorem that consumes it:
 
 ```lean (name := tsConditionsProof)
 -- Combine the proved enclosures with the strict signs of
@@ -699,14 +690,14 @@ theorem tsConditions :
     (∀ x, tsCert.region.Contains x →
       tsLyap.orbitalDerivative x < 0) :=
   Cert.sign_conditions tsLyap tsCert tsValid
-    (by norm_num [tsCert, tsRealCert, RealCert.toCert])
-    (by norm_num [tsCert, tsRealCert, RealCert.toCert])
+    (by norm_num [tsCert])
+    (by norm_num [tsCert])
 ```
 
-The two `norm_num` calls are the sign conditions on the numbers (`vLower > 0` and
-`derivativeUpper < 0`). These are the obligations that the numbers alone discharge. Spelling the
-theorem out at $`n=1` names the three hypotheses, and the `example` compiles only if the real
-theorem has exactly this shape:
+The two `norm_num` calls discharge the sign conditions on the numbers (`valueLower > 0` and
+`derivativeUpper < 0`), the only obligations the numbers settle by themselves. Stated at $`n=1`
+with its three hypotheses named, the theorem reads as follows, and the `example` compiles only if
+`Cert.sign_conditions` has exactly this shape:
 
 ```lean (name := tsLyapThm)
 -- State the same implication with validity and endpoint
@@ -714,7 +705,7 @@ theorem has exactly this shape:
 example (lyap : Candidate ℝ 1)
     (cert : Cert ℝ 1)
     (enclosure : cert.ValidFor lyap)
-    (positiveValue : cert.vLower > 0)
+    (positiveValue : cert.valueLower > 0)
     (negativeDerivative : cert.derivativeUpper < 0) :
     (∀ x : Tensor ℝ [1], cert.region.Contains x →
         lyap.value x > 0) ∧
@@ -724,57 +715,55 @@ example (lyap : Candidate ℝ 1)
     positiveValue negativeDerivative
 ```
 
-Here the hypothesis `enclosure` supplies `ValidFor` on the region, and the next two hypotheses
-compare real certificate endpoints with zero. A theorem that leaves `ValidFor` as a hypothesis
-proves a conditional sign result. It does not show that any computed bounds apply to the intended
-dynamical system.
+The hypothesis `enclosure` supplies `ValidFor` on the region, and the other two compare real
+certificate endpoints with zero. A theorem that keeps `ValidFor` as a hypothesis proves a
+conditional sign result. It doesn't show that any computed bounds apply to the intended dynamical
+system.
 
-In a controller workflow the producer searches for a policy $`u_\theta` and a candidate $`V`, aiming
+In a controller workflow the producer searches for a policy $`u_\theta` and a candidate $`V` aiming
 at
 
 $$`V(x)\geq 0,\qquad
 \nabla V(x)\cdot f(x,u_\theta(x))
 \leq-\alpha\|x\|^2.`
 
-Exporting terminal boxes with positive numeric margins does not prove those inequalities. To close
-the gap, an artifact would have to identify the model and parameter hash, the state-space root
-region, the exact dynamics and scalar semantics, every partition leaf, replayable bounds for `V`
-and its Lie derivative, and the coverage and boundary conditions. TorchLean's other
-`RealCert`-style and IR-based checkers show stronger replay patterns, but each command should be
-read on its own terms, without crediting it by association with the name of an external solver.
+Exporting terminal boxes with positive numeric margins doesn't prove these inequalities. An
+artifact that did would have to identify the model and a hash of its parameters, the state-space
+root region, the exact dynamics and scalar semantics, every partition leaf, replayable bounds for
+`V` and its Lie derivative, and the coverage and boundary conditions. TorchLean's IR-based checkers
+show stronger replay patterns, but each command establishes only its own acceptance predicate, not
+what the name of an external solver suggests.
 
-# Recording A Run
+# Reproducibility
 
-A useful run record lets another person recover the claim and repeat the check. Keep the raw
+A run record should let another person recover the claim and repeat the check. It contains the raw
 producer dump, the normalized artifact, the exact commands and their outputs, and the source and
-dependency revisions used for that run. `example_raw_leaf_dump.json` exercises the exporter and
-checker.
+dependency revisions of the run. `example_raw_leaf_dump.json` exercises the exporter and checker.
 Evaluating an external solver also requires its repository revision, Python and solver environment,
-model checkpoint hash, and property file.
+model checkpoint hash and property file.
 
-Record the dtype, device, numerical settings, original input region, and meaning of each output
-margin alongside those files. A lower-bound vector changes meaning when the model, property, or
-margin convention changes. The leaf format doesn't identify all of those inputs, so a record
-outside the artifact must supply them. Reproducing the numbers still leaves the semantic proof
-obligations collected in *Workflow Limits And Proof Obligations*.
+The dtype, device, numerical settings, original input region and meaning of each output margin
+belong in the record too. A lower-bound vector changes meaning when the model, the property or the
+margin convention changes, and the leaf format doesn't identify all of those inputs, so a record
+outside the artifact must. Reproducing the numbers still leaves the semantic proof obligations
+listed in *Guarantees And Open Obligations*.
 
-# Workflow Limits And Proof Obligations
+# Guarantees And Open Obligations
 
-The leaf workflow checks that exported data satisfy its structural contract. Its limits are
-concrete:
+The leaf workflow checks that exported data satisfy its structural contract. Its limits are:
 
 - *Bounded coverage checking.* The endpoint-grid check rejects missing regions, as in the wide-root
   and hole examples. It refuses grids with more than one million cells.
 - *No replay.* The lower bounds are read, not recomputed against the network.
-- *No soundness lemma for the predicates.* `boxWithin`, `refutesThreshold`, and
-  `refutesThresholdAt` in {src "TorchLean/Verify/Tensor.lean"}[`Verify/Tensor.lean`] are `Bool`
-  functions with no theorem tying them to a `Prop`-level statement about box inclusion or margin
-  refutation. The endpoint-grid coverage check likewise has no theorem connecting acceptance to
-  set-theoretic coverage. The local predicates compute the stated comparisons, and the
-  {ref "certificates"}[certificate checks] test them on both sides of every boundary, but no
-  proof covers them.
+- *No soundness lemma for the predicates.* `Box.isSubbox` and `isThresholdRefuted` in
+  {src "TorchLean/Verify/Tensor.lean"}[`Verify/Tensor.lean`] are `Bool` functions with no theorem
+  tying them to a `Prop`-level statement about box inclusion or margin refutation. The
+  endpoint-grid coverage check likewise has no theorem connecting acceptance to set-theoretic
+  coverage. The local predicates compute the stated comparisons, and
+  {ref "certificates"}[*Verification Certificates*] tests them on both sides of every boundary, but
+  no proof covers them.
 
-The Lyapunov runner also computes bounds on a graph lowered from the trained TorchLean program. A
+The Lyapunov runner computes bounds on a graph lowered from the trained TorchLean program. A
 completed controller argument needs an upper bound establishing the penalty condition, coverage of
 the intended region, and proofs connecting the selected checker and arithmetic to the Lyapunov
 hypotheses.

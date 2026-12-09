@@ -25,7 +25,7 @@ arena of a type without scalar fields, whose scalars are `Unit`, can live in any
 
 @[expose] public section
 
-namespace TorchLean.Kernel
+namespace TorchLean.Tree
 
 /-- One level of an arena: the constructor tag of each row, and its index and scalar slots stored
 by column, so that column `j` holds slot `j` of every row. -/
@@ -160,7 +160,7 @@ theorem firstChild_add_le {xs : List (Σ s, T s)} {k : Nat} {x : Σ s, T s}
 
 end Sig.Inductive
 
-namespace Field.Args
+namespace FieldKind.Args
 
 variable {n : Nat} {α : Type} {T : Fin n → Type}
 
@@ -171,7 +171,7 @@ The whole segment must lie within the next level, and that level must have at mo
 so the row numbers of the segment never wrap around. -/
 def decode (index : Nat → Option UInt64) (scalar : Nat → Option α)
     (child : (s : Fin n) → UInt64 → Option (T s)) (bound : Nat) :
-    (fs : List (Field n)) → Nat → Nat → Option (Field.Args α T fs)
+    (fs : List (FieldKind n)) → Nat → Nat → Option (FieldKind.Args α T fs)
   | [], _, _ => some ()
   | .scalar :: fs, i, j => do
     let x ← scalar j
@@ -224,42 +224,42 @@ theorem mapM_range'_eq_some_iff {β : Type} {f : Nat → Option β} :
 `args.indexSlots first`, scalar slots from `j` on, and children on the rows from `first` on. -/
 theorem decode_slots {index : Nat → Option UInt64} {scalar : Nat → Option α}
     {child : (s : Fin n) → UInt64 → Option (T s)} {bound : Nat} (hB : bound < UInt64.size) :
-    {fs : List (Field n)} → (args : Field.Args α T fs) → (i j first : Nat) →
-      (∀ i' v, (args.indexSlots first)[i']? = some v → index (i + i') = some v) →
-      (∀ j' v, args.scalarSlots[j']? = some v → scalar (j + j') = some v) →
+    {fs : List (FieldKind n)} → (args : FieldKind.Args α T fs) → (i j first : Nat) →
+      (∀ i' v, (args.indices first)[i']? = some v → index (i + i') = some v) →
+      (∀ j' v, args.scalars[j']? = some v → scalar (j + j') = some v) →
       (∀ m s y, args.children[m]? = some ⟨s, y⟩ → child s (first + m).toUInt64 = some y) →
       first + args.children.length ≤ bound →
       decode index scalar child bound fs i j = some args
   | [], (), _, _, _, _, _, _, _ => rfl
   | .scalar :: _, (x, rest), i, j, first, hi, hs, hc, hb => by
-    have h₀ : scalar j = some x := by simpa using hs 0 x (by simp [scalarSlots])
+    have h₀ : scalar j = some x := by simpa using hs 0 x (by simp [scalars])
     have h₁ := decode_slots hB rest i (j + 1) first
-      (fun i' v h => hi i' v (by simpa [indexSlots, Array.getElem?_append] using h))
+      (fun i' v h => hi i' v (by simpa [indices, Array.getElem?_append] using h))
       (fun j' v h => by
         rw [show j + 1 + j' = j + (j' + 1) by omega]
-        exact hs (j' + 1) v (by simpa [scalarSlots] using h))
+        exact hs (j' + 1) v (by simpa [scalars] using h))
       (fun m s y h => hc m s y (by simpa [children] using h)) (by simpa [children] using hb)
     simp [decode, h₀, h₁]
   | .index :: _, (x, rest), i, j, first, hi, hs, hc, hb => by
-    have h₀ : index i = some x := by simpa using hi 0 x (by simp [indexSlots])
+    have h₀ : index i = some x := by simpa using hi 0 x (by simp [indices])
     have h₁ := decode_slots hB rest (i + 1) j first
       (fun i' v h => by
         rw [show i + 1 + i' = i + (i' + 1) by omega]
-        exact hi (i' + 1) v (by simpa [indexSlots, Array.getElem?_append] using h))
-      (fun j' v h => hs j' v (by simpa [scalarSlots] using h))
+        exact hi (i' + 1) v (by simpa [indices, Array.getElem?_append] using h))
+      (fun j' v h => hs j' v (by simpa [scalars] using h))
       (fun m s y h => hc m s y (by simpa [children] using h)) (by simpa [children] using hb)
     simp [decode, h₀, h₁]
   | .child s :: _, (c, rest), i, j, first, hi, hs, hc, hb => by
     have hb' : first + 1 + rest.children.length ≤ bound := by
       simp only [children, List.length_cons] at hb
       omega
-    have h₀ : index i = some first.toUInt64 := by simpa using hi 0 _ (by simp [indexSlots])
+    have h₀ : index i = some first.toUInt64 := by simpa using hi 0 _ (by simp [indices])
     have h₁ : child s first.toUInt64 = some c := by simpa using hc 0 s c (by simp [children])
     have h₂ := decode_slots hB rest (i + 1) j (first + 1)
       (fun i' v h => by
         rw [show i + 1 + i' = i + (i' + 1) by omega]
-        exact hi (i' + 1) v (by simpa [indexSlots, Array.getElem?_append] using h))
-      (fun j' v h => hs j' v (by simpa [scalarSlots] using h))
+        exact hi (i' + 1) v (by simpa [indices, Array.getElem?_append] using h))
+      (fun j' v h => hs j' v (by simpa [scalars] using h))
       (fun m s' y h => by
         rw [show first + 1 + m = first + (m + 1) by omega]
         exact hc (m + 1) s' y (by simpa [children] using h))
@@ -270,9 +270,9 @@ theorem decode_slots {index : Nat → Option UInt64} {scalar : Nat → Option α
     have hb' : first + cs.length + rest.children.length ≤ bound := by
       simp only [children, List.length_append, List.length_map] at hb
       omega
-    have h₀ : index i = some first.toUInt64 := by simpa using hi 0 _ (by simp [indexSlots])
+    have h₀ : index i = some first.toUInt64 := by simpa using hi 0 _ (by simp [indices])
     have h₁ : index (i + 1) = some cs.length.toUInt64 :=
-      hi 1 _ (by simp [indexSlots, Array.getElem?_append])
+      hi 1 _ (by simp [indices, Array.getElem?_append])
     have h₂ : (List.range cs.length).mapM (fun e => child s (first.toUInt64 + e.toUInt64)) =
         some cs := by
       rw [List.range_eq_range']
@@ -284,8 +284,8 @@ theorem decode_slots {index : Nat → Option UInt64} {scalar : Nat → Option α
     have h₃ := decode_slots hB rest (i + 2) j (first + cs.length)
       (fun i' v h => by
         rw [show i + 2 + i' = i + (i' + 2) by omega]
-        exact hi (i' + 2) v (by simpa [indexSlots, Array.getElem?_append] using h))
-      (fun j' v h => hs j' v (by simpa [scalarSlots] using h))
+        exact hi (i' + 2) v (by simpa [indices, Array.getElem?_append] using h))
+      (fun j' v h => hs j' v (by simpa [scalars] using h))
       (fun m s' y h => by
         rw [Nat.add_assoc]
         exact hc (cs.length + m) s' y (by
@@ -303,7 +303,7 @@ from `j` on. A child `c` of sort `s` in slot `p` needs `child s p c`, and a list
 slots, its first row `p` and its length, with `child s (p + m) cs[m]` for each `m`. -/
 def Matches (index : Nat → UInt64) (scalar : Nat → α)
     (child : (s : Fin n) → UInt64 → T s → Prop) :
-    (fs : List (Field n)) → Field.Args α T fs → Nat → Nat → Prop
+    (fs : List (FieldKind n)) → FieldKind.Args α T fs → Nat → Nat → Prop
   | [], _, _, _ => True
   | .scalar :: fs, (x, rest), i, j => scalar j = x ∧ Matches index scalar child fs rest i (j + 1)
   | .index :: fs, (x, rest), i, j => index i = x ∧ Matches index scalar child fs rest (i + 1) j
@@ -318,7 +318,7 @@ def Matches (index : Nat → UInt64) (scalar : Nat → α)
 theorem Matches.imp {index : Nat → UInt64} {scalar : Nat → α}
     {child child' : (s : Fin n) → UInt64 → T s → Prop}
     (hc : ∀ s p c, child s p c → child' s p c) :
-    ∀ {fs : List (Field n)} {args : Field.Args α T fs} {i j : Nat},
+    ∀ {fs : List (FieldKind n)} {args : FieldKind.Args α T fs} {i j : Nat},
       Matches index scalar child fs args i j → Matches index scalar child' fs args i j
   | [], _, _, _, h => h
   | .scalar :: _, (_, _), _, _, h => ⟨h.1, Matches.imp hc h.2⟩
@@ -331,7 +331,7 @@ theorem Matches.imp {index : Nat → UInt64} {scalar : Nat → α}
 the row its slot names. -/
 theorem Matches.of_decode [Inhabited α] {index : Nat → Option UInt64}
     {scalar : Nat → Option α} {child : (s : Fin n) → UInt64 → Option (T s)} {bound : Nat} :
-    ∀ {fs : List (Field n)} {args : Field.Args α T fs} {i j : Nat},
+    ∀ {fs : List (FieldKind n)} {args : FieldKind.Args α T fs} {i j : Nat},
       decode index scalar child bound fs i j = some args →
       Matches (fun i => (index i).getD 0) (fun j => (scalar j).getD default)
         (fun s p c => child s p = some c) fs args i j
@@ -360,18 +360,18 @@ theorem Matches.of_decode [Inhabited α] {index : Nat → Option UInt64}
     refine ⟨by simp [hm, hl], fun e h => ?_, Matches.of_decode hrest⟩
     simpa [hp] using he e h
 
-end Field.Args
+end FieldKind.Args
 
 namespace Arena
 
-open Sig.Inductive
+open TorchLean.Tree.Sig.Inductive
 
 variable {σ : Sig} {α : Type} {T : Fin σ.sorts → Type} [σ.Inductive α T]
 
 /-- The slots of the rows of a level: the index slots of each row, with its children numbered
 from the row where they start on the next level, and its scalar slots. -/
 def rowSlots (xs : List (Σ s, T s)) : List (Array UInt64 × List α) :=
-  List.zipWith (fun x first => ((view x.2).args.indexSlots first, (view x.2).args.scalarSlots))
+  List.zipWith (fun x first => ((view x.2).args.indices first, (view x.2).args.scalars))
     xs (xs.scanl (fun first x => first + (children x).length) 0)
 
 /-- The level of some rows. Each column has one entry per row, which is `0` or `default` past
@@ -385,9 +385,9 @@ def Level.encode [Inhabited α] (xs : List (Σ s, T s)) : Arena.Level α :=
 
 /-- Appends to `acc` the levels below some values, one level per round, until a level is
 empty. -/
-def encodeAux [Inhabited α] (xs : List (Σ s, T s)) (acc : Array (Arena.Level α)) :
+def pushLevels [Inhabited α] (xs : List (Σ s, T s)) (acc : Array (Arena.Level α)) :
     Array (Arena.Level α) :=
-  if xs = [] then acc else encodeAux (nodes xs 1) (acc.push (Level.encode xs))
+  if xs = [] then acc else pushLevels (nodes xs 1) (acc.push (Level.encode xs))
 termination_by weight xs
 decreasing_by
   show weight (xs.flatMap children) < weight xs
@@ -397,7 +397,7 @@ decreasing_by
 
 /-- The arena of some values: level `r` holds their nodes at depth `r`, with the values
 themselves, in order, on level zero. -/
-def ofValues [Inhabited α] (xs : List (Σ s, T s)) : Arena α := ⟨encodeAux xs #[]⟩
+def ofValues [Inhabited α] (xs : List (Σ s, T s)) : Arena α := ⟨pushLevels xs #[]⟩
 
 /-- The arena of a value: level `r` holds the nodes at depth `r`, with the value alone on level
 zero. -/
@@ -413,7 +413,7 @@ def decodeAt (a : Arena α) : (fuel r k : Nat) → (s : Fin σ.sorts) → Option
     let tag ← level.tag[k]?
     let c ← σ.ctorOf? tag
     if hs : σ.ctors[c].sort = s then
-      let args ← Field.Args.decode (fun i => level.index[i]?.bind (·[k]?))
+      let args ← FieldKind.Args.decode (fun i => level.index[i]?.bind (·[k]?))
         (fun j => level.scalar[j]?.bind (·[k]?)) (fun s' p => decodeAt a fuel (r + 1) p.toNat s')
         ((a.levels[r + 1]?.map (·.tag.size)).getD 0) σ.ctors[c].fields 0 0
       pure (Sig.Inductive.mk ⟨c, hs, args⟩)
@@ -434,13 +434,14 @@ def decodeRow (a : Arena α) (fuel r k : Nat) : Option (Σ s, T s) := do
   pure ⟨σ.ctors[c].sort, y⟩
 
 /-- A row that decodes stores one layer of the value: the number of its constructor as its tag,
-and slots that match its fields (`Field.Args.Matches`), with each child on a row of the next level
-that decodes to that child. The slots are read with `0` and `default` past the stored columns. -/
+and slots that match its fields (`FieldKind.Args.Matches`), with each child on a row of the next
+level that decodes to that child. The slots are read with `0` and `default` past the stored columns.
+-/
 theorem decodeAt_eq_some [Inhabited α] {a : Arena α} {fuel r k : Nat} {s : Fin σ.sorts}
     {y : T s} (h : a.decodeAt T (fuel + 1) r k s = some y) :
     ∃ (level : Arena.Level α) (l : Layer σ α T s), a.levels[r]? = some level ∧
       level.tag[k]? = some l.ctor.val.toUInt64 ∧ y = Sig.Inductive.mk l ∧
-      Field.Args.Matches (fun i => (level.index[i]?.bind (·[k]?)).getD 0)
+      FieldKind.Args.Matches (fun i => (level.index[i]?.bind (·[k]?)).getD 0)
         (fun j => (level.scalar[j]?.bind (·[k]?)).getD default)
         (fun s' p c => a.decodeAt T fuel (r + 1) p.toNat s' = some c)
         σ.ctors[l.ctor].fields l.args 0 0 := by
@@ -451,7 +452,7 @@ theorem decodeAt_eq_some [Inhabited α] {a : Arena α} {fuel r k : Nat} {s : Fin
     simp only [Option.pure_def, Option.bind_eq_some_iff, Option.some.injEq] at h
     obtain ⟨args, hargs, rfl⟩ := h
     exact ⟨level, ⟨c, hs, args⟩, hl, by rw [ht, Sig.ctorOf?_eq_some.1 hc], rfl,
-      Field.Args.Matches.of_decode hargs⟩
+      FieldKind.Args.Matches.of_decode hargs⟩
   · cases h
 
 /-- Row `k` of a level has the slots of value `k`, with its children from `firstChild xs k`
@@ -459,7 +460,7 @@ on. -/
 theorem getElem?_rowSlots {xs : List (Σ s, T s)} {k : Nat} {x : Σ s, T s}
     (h : xs[k]? = some x) :
     (rowSlots xs)[k]? =
-      some ((view x.2).args.indexSlots (firstChild xs k), (view x.2).args.scalarSlots) := by
+      some ((view x.2).args.indices (firstChild xs k), (view x.2).args.scalars) := by
   have hk := (List.getElem?_eq_some_iff.1 h).1
   have hsum : ∀ (l : List (Σ s, T s)) b,
       l.foldl (fun first x => first + (children x).length) b =
@@ -478,13 +479,13 @@ section Encode
 
 variable [Inhabited α]
 
-/-- Level `r` of `encodeAux xs acc` is level `r` of `acc` if `acc` has it, and otherwise the
+/-- Level `r` of `pushLevels xs acc` is level `r` of `acc` if `acc` has it, and otherwise the
 level of the values `r - acc.size` levels below `xs`, if there are any. -/
-theorem getElem?_encodeAux (xs : List (Σ s, T s)) (acc : Array (Arena.Level α)) (r : Nat) :
-    (encodeAux xs acc)[r]? = if r < acc.size then acc[r]? else
+theorem getElem?_pushLevels (xs : List (Σ s, T s)) (acc : Array (Arena.Level α)) (r : Nat) :
+    (pushLevels xs acc)[r]? = if r < acc.size then acc[r]? else
       if nodes xs (r - acc.size) = [] then none
       else some (Level.encode (nodes xs (r - acc.size))) := by
-  fun_induction encodeAux xs acc with
+  fun_induction pushLevels xs acc with
   | case1 acc =>
     simp only [nodes_nil, ite_true]
     split
@@ -506,7 +507,7 @@ are any. -/
 theorem getElem?_ofValues (xs : List (Σ s, T s)) (r : Nat) :
     (ofValues xs).levels[r]? = if nodes xs r = [] then none
       else some (Level.encode (nodes xs r)) := by
-  simp [ofValues, getElem?_encodeAux]
+  simp [ofValues, getElem?_pushLevels]
 
 /-- The tag column of a level has one entry per row. -/
 @[simp] theorem size_tag (xs : List (Σ s, T s)) : (Level.encode xs).tag.size = xs.length := by
@@ -518,23 +519,23 @@ theorem getElem?_tag (xs : List (Σ s, T s)) (k : Nat) :
   simp [Level.encode]
 
 /-- Index slot `i` of row `k` of a level is index slot `i` of value `k`. -/
-theorem index_encode {xs : List (Σ s, T s)} {k : Nat} {x : Σ s, T s} (h : xs[k]? = some x)
+theorem Level.index_encode {xs : List (Σ s, T s)} {k : Nat} {x : Σ s, T s} (h : xs[k]? = some x)
     {i : Nat} {v : UInt64}
-    (hv : ((view x.2).args.indexSlots (firstChild xs k))[i]? = some v) :
+    (hv : ((view x.2).args.indices (firstChild xs k))[i]? = some v) :
     ((Level.encode xs).index[i]?).bind (·[k]?) = some v := by
   have hi : i < σ.indexSlots := by
     have h₁ := (Array.getElem?_eq_some_iff.1 hv).1
-    rw [Field.Args.size_indexSlots] at h₁
+    rw [FieldKind.Args.size_indices] at h₁
     exact Nat.lt_of_lt_of_le h₁ (σ.indexSlots_le _)
   simp [Level.encode, hi, getElem?_rowSlots h, List.getD_eq_getElem?_getD, hv]
 
 /-- Scalar slot `j` of row `k` of a level is scalar slot `j` of value `k`. -/
 theorem scalar_encode {xs : List (Σ s, T s)} {k : Nat} {x : Σ s, T s} (h : xs[k]? = some x)
-    {j : Nat} {v : α} (hv : (view x.2).args.scalarSlots[j]? = some v) :
+    {j : Nat} {v : α} (hv : (view x.2).args.scalars[j]? = some v) :
     ((Level.encode xs).scalar[j]?).bind (·[k]?) = some v := by
   have hj : j < σ.scalarSlots := by
     have h₁ := (List.getElem?_eq_some_iff.1 hv).1
-    rw [Field.Args.length_scalarSlots] at h₁
+    rw [FieldKind.Args.length_scalars] at h₁
     exact Nat.lt_of_lt_of_le h₁ (σ.scalarSlots_le _)
   simp [Level.encode, hj, getElem?_rowSlots h, List.getD_eq_getElem?_getD, hv]
 
@@ -543,7 +544,7 @@ slots of its constructor. -/
 theorem index_encode_of_lt {xs : List (Σ s, T s)} {k : Nat} {x : Σ s, T s} (h : xs[k]? = some x)
     {i : Nat} (hi : i < σ.indexSlots) :
     ((Level.encode xs).index[i]?).bind (·[k]?) =
-      some (((view x.2).args.indexSlots (firstChild xs k)).getD i 0) := by
+      some (((view x.2).args.indices (firstChild xs k)).getD i 0) := by
   simp [Level.encode, hi, getElem?_rowSlots h]
 
 /-- Scalar column `j` of a level holds, in row `k`, scalar slot `j` of value `k`, or `default`
@@ -551,7 +552,7 @@ past the slots of its constructor. -/
 theorem scalar_encode_of_lt {xs : List (Σ s, T s)} {k : Nat} {x : Σ s, T s}
     (h : xs[k]? = some x) {j : Nat} (hj : j < σ.scalarSlots) :
     ((Level.encode xs).scalar[j]?).bind (·[k]?) =
-      some ((view x.2).args.scalarSlots.getD j default) := by
+      some ((view x.2).args.scalars.getD j default) := by
   simp [Level.encode, hj, getElem?_rowSlots h]
 
 /-- A level has one index column per index slot of the signature. -/
@@ -609,11 +610,11 @@ theorem decodeAt_ofValues {xs : List (Σ s, T s)}
     rw [decodeAt, hr, hbound]
     simp only [Option.bind_eq_bind, Option.bind_some, getElem?_tag, hy, Option.map_some,
       Sig.ctorOf?_toUInt64, dite_eq_left (view y).sort_eq]
-    rw [Field.Args.decode_slots hB (view y).args 0 0 (firstChild (nodes xs r) k)]
+    rw [FieldKind.Args.decode_slots hB (view y).args 0 0 (firstChild (nodes xs r) k)]
     · exact congrArg some (mk_view y)
     · intro i v hv
       rw [Nat.zero_add]
-      exact index_encode hy hv
+      exact Level.index_encode hy hv
     · intro j v hv
       rw [Nat.zero_add]
       exact scalar_encode hy hv
@@ -877,4 +878,4 @@ end Columns
 
 end Arena
 
-end TorchLean.Kernel
+end TorchLean.Tree

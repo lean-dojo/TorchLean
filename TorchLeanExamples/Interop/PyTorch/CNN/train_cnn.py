@@ -1,8 +1,9 @@
 """
 Train the compact CNN example and write its state dict for TorchLean.
 
-`torchlean.state` writes the float64 copy of `TestCNN.state_dict()` to `cnn.json`, the words of
-`conv1.weight`, `conv1.bias`, `conv2.weight`, `conv2.bias`, `fc.weight` and `fc.bias`.
+`torchlean.state` writes the float64 copy of `TestCNN.state_dict()` to `cnn.json`: the entries
+`conv1.weight`, `conv1.bias`, `conv2.weight`, `conv2.bias`, `fc.weight` and `fc.bias`, each value
+stored as its float64 bit pattern.
 `TorchLeanExamples/Interop/PyTorch/Roundtrip.lean` reads them by these names into the state of the
 same CNN.
 

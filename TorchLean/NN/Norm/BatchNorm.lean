@@ -35,7 +35,7 @@ namespace TorchLean
 namespace BatchNorm
 
 open Tensor
-open Rep (dot)
+open Tensor (dotProduct)
 
 noncomputable section
 
@@ -43,10 +43,10 @@ open scoped BigOperators
 
 private theorem dot_reshape_left {s₁ s₂ : Shape} (a : Tensor ℝ s₁)
     (b : Tensor ℝ s₂) (h : s₁.size = s₂.size) :
-    Rep.dot (Tensor.reshape a _ h) b = Rep.dot a (Tensor.reshape b _ h.symm) := by
-  change Rep.dot (Rep.reshape h a) b = Rep.dot a (Rep.reshape h.symm b)
-  rw [Rep.reshape_eq_reindex, Rep.reshape_eq_reindex, Shape.Coord.reshapeEquiv_symm h]
-  exact Rep.dot_reindex_left (Shape.Coord.reshapeEquiv h) a b
+    Tensor.dotProduct (Tensor.reshape a _ h) b =
+      Tensor.dotProduct a (Tensor.reshape b _ h.symm) := by
+  rw [Tensor.reshape_eq_reindex, Tensor.reshape_eq_reindex, Shape.Coord.reshapeEquiv_symm h]
+  exact Tensor.dotProduct_reindex_left (Shape.Coord.reshapeEquiv h) a b
 
 private theorem channel_normalization_adjoint
     (positions : Nat) (hPositions : 0 < positions)
@@ -156,22 +156,17 @@ theorem normalizedJVP_adjoint
     {channels positions : Nat} (hPositions : 0 < positions)
     (tangent gradOutput xHat : Tensor ℝ [channels, positions])
     (invStd gamma dgamma dbeta : Tensor ℝ [channels]) :
-    Rep.dot (BatchNorm.normalizedJVP tangent xHat invStd gamma dgamma dbeta)
+    Tensor.dotProduct (BatchNorm.normalizedJVP tangent xHat invStd gamma dgamma dbeta)
         gradOutput =
       let backward := BatchNorm.normalizedBackward gradOutput xHat invStd gamma
-      Rep.dot tangent backward.1 + Rep.dot dgamma backward.2.1 + Rep.dot dbeta backward.2.2 := by
+      Tensor.dotProduct tangent backward.1 + Tensor.dotProduct dgamma backward.2.1 +
+          Tensor.dotProduct dbeta backward.2.2 := by
   rw [dot_mat_eq_sum]
   simp only [BatchNorm.normalizedBackward]
   rw [dot_mat_eq_sum]
-  erw [Tensor.dot_vec_eq_sum, Tensor.dot_vec_eq_sum]
+  erw [Tensor.dot_vector_eq_sum, Tensor.dot_vector_eq_sum]
   simp only [BatchNorm.normalizedJVP]
-  have hb (v : Tensor ℝ ([channels, positions].eraseIdx 1)) (c : Fin channels)
-      (p : Fin positions) :
-      Tensor.get2 (Tensor.broadcast v [channels, positions] _
-          (Shape.eraseIdx_broadcastDims [channels, positions] 1)) c p =
-        getScalar (n := channels) v c :=
-    Normalization.get2_rowBroadcast v c p
-  have hb' (v : Tensor ℝ [channels]) (c : Fin channels) (p : Fin positions) :
+  have hb (v : Tensor ℝ [channels]) (c : Fin channels) (p : Fin positions) :
       Tensor.get2 (Tensor.broadcast (s := [channels, positions].eraseIdx 1) v
           [channels, positions] _ (Shape.eraseIdx_broadcastDims [channels, positions] 1)) c p =
         getScalar v c :=
@@ -181,13 +176,7 @@ theorem normalizedJVP_adjoint
           (reduce .sum x [⟨1, Nat.one_lt_two⟩] false) (Shape.reduce_singleton _ _)) c =
         ∑ k : Fin positions, Tensor.get2 x c k :=
     Normalization.getScalar_rowSum x c
-  have hm (x : Tensor ℝ [channels, positions]) (c : Fin channels) :
-      getScalar (n := channels) (Tensor.map (shape := [channels, positions].eraseIdx 1)
-          (Context.divNat · positions) (castShape (target := [channels, positions].eraseIdx 1)
-            (reduce .sum x [⟨1, Nat.one_lt_two⟩] false) (Shape.reduce_singleton _ _))) c =
-        (∑ k : Fin positions, Tensor.get2 x c k) / positions :=
-    Normalization.getScalar_rowMean x c
-  simp only [get2_add, get2_sub, Tensor.get2_mul, hb, hb', hm, hs]
+  simp only [get2_add, Tensor.get2_mul, Normalization.get2_rowDifferential, hb, hs]
   rw [← Finset.sum_add_distrib, ← Finset.sum_add_distrib]
   apply Finset.sum_congr rfl
   intro channel _
@@ -206,24 +195,24 @@ private theorem normalizedJVP_spatial_adjoint
     (tangent gradOutput : Tensor ℝ (.dim channels sSpatial))
     (xHat : Tensor ℝ [channels, positions])
     (invStd gamma dgamma dbeta : Tensor ℝ [channels]) :
-    Rep.dot
+    Tensor.dotProduct
         (Tensor.reshape (BatchNorm.normalizedJVP (Tensor.reshape tangent _ hReshape)
             xHat invStd gamma dgamma dbeta) _ hReshape.symm)
         gradOutput =
       let backward := BatchNorm.normalizedBackward
         (Tensor.reshape gradOutput _ hReshape) xHat invStd gamma
-      Rep.dot tangent (Tensor.reshape backward.1 _ hReshape.symm) +
-        Rep.dot dgamma backward.2.1 + Rep.dot dbeta backward.2.2 := by
+      Tensor.dotProduct tangent (Tensor.reshape backward.1 _ hReshape.symm) +
+        Tensor.dotProduct dgamma backward.2.1 + Tensor.dotProduct dbeta backward.2.2 := by
   rw [dot_reshape_left]
   let backward := BatchNorm.normalizedBackward
     (Tensor.reshape gradOutput _ hReshape) xHat invStd gamma
   change
-    Rep.dot
+    Tensor.dotProduct
         (BatchNorm.normalizedJVP (Tensor.reshape tangent _ hReshape)
           xHat invStd gamma dgamma dbeta)
         (Tensor.reshape gradOutput _ hReshape) =
-      Rep.dot tangent (Tensor.reshape backward.1 _ hReshape.symm) +
-        Rep.dot dgamma backward.2.1 + Rep.dot dbeta backward.2.2
+      Tensor.dotProduct tangent (Tensor.reshape backward.1 _ hReshape.symm) +
+        Tensor.dotProduct dgamma backward.2.1 + Tensor.dotProduct dbeta backward.2.2
   rw [← dot_reshape_left tangent backward.1 hReshape]
   exact normalizedJVP_adjoint hPositions
     (Tensor.reshape tangent _ hReshape) (Tensor.reshape gradOutput _ hReshape)
@@ -242,15 +231,15 @@ theorem jvp_backward_adjoint
     (x tangent gradOutput : Tensor ℝ (.dim channels sSpatial))
     (gamma dgamma beta dbeta : Tensor ℝ [channels])
     (epsilon : ℝ := normalizationEpsilon)
-    [Shape.WellFormed (.dim channels sSpatial)] :
-    Rep.dot (jvp x tangent gamma dgamma beta dbeta epsilon) gradOutput =
+    [Shape.IsPositive (.dim channels sSpatial)] :
+    Tensor.dotProduct (jvp x tangent gamma dgamma beta dbeta epsilon) gradOutput =
       let backward := BatchNorm.backward x gamma gradOutput epsilon
-      Rep.dot tangent backward.inputGradient +
-        Rep.dot dgamma backward.scaleGradient +
-        Rep.dot dbeta backward.biasGradient := by
+      Tensor.dotProduct tangent backward.input +
+        Tensor.dotProduct dgamma backward.scale +
+        Tensor.dotProduct dbeta backward.bias := by
   unfold jvp BatchNorm.backward
   exact normalizedJVP_spatial_adjoint
-    (Shape.size_pos_of_positive (Shape.WellFormed.proof (s := .dim channels sSpatial)).2)
+    (Shape.size_pos_of_positive (Shape.IsPositive.proof (s := .dim channels sSpatial)).2)
     _ _ _ _ _ _ _ _
 
 end

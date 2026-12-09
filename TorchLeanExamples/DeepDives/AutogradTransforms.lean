@@ -11,7 +11,7 @@ public import TorchLean.Tensor.Op.Table.Elementwise
 public import TorchLean.NN.RL.PPO.ActorCritic
 public import TorchLean.NN.Sequential.Composition
 public import TorchLean.NN.Autograd.Model.Reverse
-public import TorchLean.NN.Tape.DGraph.Checked
+public import TorchLean.NN.TypedGraph.WithData.Checked
 public import TorchLean.NN.Tactic.Autograd
 import Batteries.Lean.LawfulMonad
 import all Init.System.IO
@@ -46,27 +46,33 @@ scripts/lake.sh exe torchlean autograd_transforms
 
 open FloatLib.Numerics (MathFunctions)
 
-namespace TorchLean.Examples.AutogradTransforms
+namespace TorchLeanExamples.DeepDives.AutogradTransforms
+open TorchLean
 
 /-- Subcommand name, used in argument-error messages. -/
-def exeName : String := "autograd_transforms"
+def commandName : String := "autograd_transforms"
 
 /--
 Componentwise squaring, whose Jacobian is the diagonal matrix with entries `2 * x`, so the printed
 rows are easy to check by hand.
 -/
-def square {shape : Shape} : autograd.Function shape shape :=
+def square {shape : Shape} : autograd.TensorFunction shape shape :=
   fun x => nn.functional.square x
 
 /-- One linear layer `2 -> 3`, seeded deterministically so the printed numbers are reproducible. -/
-def model : nn.Sequential [2] [3] :=
+def linear : nn.Sequential [2] [3] :=
   nn.build 0 (nn.linear 2 3)
+
+/-- The entrywise `tanh` on `[2]`, whose input derivatives at zero are those of `tanh` at `0`:
+`1`, `0`, `-2` along one coordinate, and `0` for every mixed derivative. -/
+def field : nn.Sequential [2] [2] :=
+  nn.build 0 (nn.op .tanh)
 
 /--
 Print the Jacobian of `square` and the Hessian of `meanSquare` at `[0.5, -1.2]`, a JVP, an HVP and
 a detached gradient of the MSE loss of `model`, and two input derivatives of `tanh` at zero.
 -/
-def runDemo : IO Unit := do
+def printDerivatives : IO Unit := do
   let x : Tensor Float [2] := [0.5, -1.2]
 
   let jacobian ← autograd.jacrev square x
@@ -75,33 +81,32 @@ def runDemo : IO Unit := do
   let hessian ← autograd.hessian Quickstart.Autograd.meanSquare x
   IO.println s!"Hessian of mean(x^2): {reprStr hessian}"
 
-  let state : autograd.model.State model Float :=
-    nn.initialState model
+  let state : autograd.Model.State linear Float :=
+    nn.initialState linear
   let target : Tensor Float [3] := [0.7, 0.1, -0.5]
-  let direction : autograd.model.State model Float :=
+  let direction : autograd.Model.State linear Float :=
     .fill 0.1
-  let mse : autograd.model.Loss [3] [3] := autograd.model.Loss.mse
+  let mse : autograd.Model.Loss [3] (.value [3]) := autograd.Model.Loss.mse
 
   let directionalDerivative ←
-    autograd.model.jvp model mse state x target direction
+    autograd.Model.jvp linear mse state x target direction
   IO.println s!"loss directional derivative = {directionalDerivative}"
 
   let curvature ←
-    autograd.model.hvp model mse state x target direction
+    autograd.Model.hvp linear mse state x target direction
   IO.println s!"loss Hessian-vector product = {reprStr curvature}"
 
-  let detached : autograd.model.Loss [3] [3] :=
-    autograd.model.Loss.detach mse
-  let stoppedGradient ← autograd.model.grad model detached state x target
+  let detached : autograd.Model.Loss [3] (.value [3]) :=
+    autograd.Model.Loss.detach mse
+  let stoppedGradient ← autograd.Model.grad linear detached state x target
   IO.println s!"state gradient after detaching the model output = {reprStr stoppedGradient}"
 
   -- `dx` and `dy` perturb the input, while `direction` perturbs the parameters of `model`.
-  let field : nn.Sequential [2] [2] := nn.build 0 (nn.op .tanh)
   let origin : Tensor Float [2] := [0, 0]
   let dx : Tensor Float [2] := [1, 0]
   let dy : Tensor Float [2] := [0, 1]
-  let mixed ← autograd.model.derivative field .nil origin [dx, dy]
-  let third ← autograd.model.derivative field .nil origin [dx, dx, dx]
+  let mixed ← autograd.Model.derivative field .nil origin [dx, dy]
+  let third ← autograd.Model.derivative field .nil origin [dx, dx, dx]
   IO.println s!"mixed input derivative of tanh at zero: {reprStr mixed} (expected [0, 0])"
   IO.println s!"third input derivative along [1, 0]: {reprStr third} (expected [-2, 0])"
 
@@ -118,11 +123,11 @@ def usage : String :=
 demo. -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
-  if CLI.hasHelp args then
+  if CLI.isHelpRequested args then
     IO.println usage
     return
-  CLI.requireNoArgs exeName args
-  runDemo
+  CLI.requireNoArgs commandName args
+  printDerivatives
 
 section
 
@@ -130,21 +135,31 @@ open Tape TensorPack Tensor
 
 noncomputable section
 
-/-- Add elementwise squaring to a proved graph, for any tensor shape.
+/-- Add elementwise squaring of the value `input` to a graph, for any tensor shape. -/
+def snocSquare {Γ ss : List Shape} {s : Shape} (graph : Graph (α := ℝ) Unit Γ ss)
+    (input : Idx (Γ ++ ss) s) : Graph (α := ℝ) Unit Γ (ss ++ [s]) :=
+  graph.snoc (LawfulNode.elemwise input (fun x => x * x) (fun x => 2 * x))
 
-The `autograd` tactic composes mathlib's scalar rules and lifts them to tensors, and `snoc` carries
-the certificate into the composed graph, so no shape-specific proof is needed.
+/-- A certificate of `graph` extends to one of `snocSquare graph input`, for any tensor shape.
+
+The `autograd` tactic composes mathlib's scalar rules and lifts them to tensors, and the certificate
+of a graph with one more node pairs that of the graph with that of the node, so no shape-specific
+proof is needed.
 -/
-def snocSquare {Γ ss : List Shape} {s : Shape} (graph : DGraph Γ ss)
-    (input : Idx (Γ ++ ss) s) : DGraph Γ (ss ++ [s]) :=
-  graph.snoc (RealNode.elemwise input (fun x => x * x) (fun x => 2 * x))
-    (by autograd)
+def snocSquare_fderivCorrect {Γ ss : List Shape} {s : Shape} {graph : Graph (α := ℝ) Unit Γ ss}
+    (hgraph : GraphData.FDerivCorrect graph.toData ()) (input : Idx (Γ ++ ss) s) :
+    GraphData.FDerivCorrect (snocSquare graph input).toData () :=
+  ⟨hgraph, by autograd⟩
 
-/-- Squaring twice reuses the proof of `snocSquare`, so the fourth power needs no backward rule of
-its own. -/
-def fourthPower (s : Shape) : DGraph [s] [s, s] :=
-  let first := snocSquare DGraph.nil (s := s) ⟨⟨0, by simp⟩, rfl⟩
-  snocSquare first ⟨⟨1, by simp⟩, rfl⟩
+/-- Squaring twice reuses `snocSquare` and its certificate, so the fourth power needs no backward
+rule or proof of its own. -/
+def fourthPower (s : Shape) : Graph (α := ℝ) Unit [s] [s, s] :=
+  snocSquare (snocSquare Graph.nil ⟨⟨0, by simp⟩, rfl⟩) ⟨⟨1, by simp⟩, rfl⟩
+
+/-- The certificate of `fourthPower s`, `snocSquare_fderivCorrect` twice. -/
+def fourthPower_fderivCorrect (s : Shape) : GraphData.FDerivCorrect (fourthPower s).toData () :=
+  snocSquare_fderivCorrect
+    (snocSquare_fderivCorrect (graph := Graph.nil (α := ℝ) (Δ := Unit) (Γ := [s])) PUnit.unit _) _
 
 /-- Index of the second square, the graph's output, with the input and the first square kept as
 saved graph values. -/
@@ -157,12 +172,14 @@ The statement is about the exact-real graph. The same arithmetic in floating poi
 rounding-error argument, and higher derivatives need more than this first-order proof.
 -/
 theorem fourthPower_vjp (s : Shape) (inputs gradient : TensorPack ℝ [s]) (seed value : Tensor ℝ s)
-    (checked : ((fourthPower s).toTypedGraph (fourthPowerOutput s)).vjpChecked inputs () seed =
-      .ok (gradient, value)) :
+    (checked : ((fourthPower s).toData.toTypedGraph (fourthPowerOutput s)).vjpChecked inputs ()
+      seed = .ok (gradient, value)) :
     TensorPack.toVec gradient =
-      (fderiv ℝ (fun x => Tensor.toVec (((fourthPower s).toTypedGraph (fourthPowerOutput s)).forward
-        (TensorPack.ofVec x) ())) (TensorPack.toVec inputs)).adjoint (Tensor.toVec seed) :=
-  (fourthPower s).vjpChecked_eq_fderiv (fourthPowerOutput s) inputs seed (gradient, value) checked
+      (fderiv ℝ (fun x => Tensor.toVec (((fourthPower s).toData.toTypedGraph
+        (fourthPowerOutput s)).forward (TensorPack.ofVec x) ())) (TensorPack.toVec inputs)).adjoint
+        (Tensor.toVec seed) :=
+  TypedGraph.vjpChecked_eq_fderiv _ (fourthPower s) rfl inputs () seed
+    ((fourthPower_fderivCorrect s).at _) (gradient, value) checked
 
 end
 
@@ -178,7 +195,7 @@ def expSquare {α : Type} [Storage α] [Context α] {shape : Shape}
 /-- For every order `n`, shape and tuple of `n` directions, nested-dual evaluation of `expSquare`
 returns the `n`-th iterated Fréchet derivative of the entrywise map `exp (y * y)` along them.
 
-`autograd.model.derivative` uses the same seed and extraction functions, `Dual.Nested.seedTensor`
+`autograd.Model.derivative` uses the same seed and extraction functions, `Dual.Nested.seedTensor`
 and `Dual.Nested.tangentTensor`. The theorem covers the tensor computation between them, and model
 lowering needs a correctness proof of its own.
 -/
@@ -189,11 +206,11 @@ theorem expSquare_derivative {shape : Shape} (n : Nat)
   unfold expSquare
   autograd
 
-open TypedGraph WithData Ops
+open TypedGraph Ops
 
 /-- Record squaring and exponentiation as two graph operations, for any scalar backend. -/
 def expSquareM {α : Type} [Storage α] [Context α] (shape : Shape) :
-    GraphM.M α [shape] (GraphM.Var shape) := do
+    GraphM α [shape] (GraphM.Var shape) := do
   let x ← GraphM.arg 0 shape
   let squared ← GraphM.apply .mul (x, x, ())
   GraphM.apply .exp (squared, ())
@@ -214,16 +231,18 @@ theorem expSquareM_eval {α : Type} [Storage α] [Context α] {shape : Shape}
   simp
   -- Each recording pushes the node of its arm's rule (`Op.rule?_mul`, `Op.rule?_exp`).
   erw [GraphM.apply_run (α := α) (Δ := Unit) (Γ := [shape]) (Op.mul (s := shape))
-    ({ id := 0 }, { id := 0 }, ()) ⟨[], .nil, #[], 0⟩ (rule := _) rfl Op.rule?_mul rfl rfl
+    ({ id := 0 }, { id := 0 }, ()) ⟨[], .nil, 0⟩ (rule := _) rfl Op.rule?_mul rfl rfl
     (xs := (⟨⟨0, by simp⟩, rfl⟩, ⟨⟨0, by simp⟩, rfl⟩, ()))
-    (by simp [GraphM.resolve, GraphM.mkIdx, GraphM.ctxLen]; rfl)]
+    (by simp [GraphM.resolve, List.TProd.mapM, Port.Slot.mapM, GraphM.Var.toIdx,
+      GraphM.ctxLen]; rfl)]
   simp only [bind, Except.bind]
   erw [GraphM.apply_run (α := α) (Δ := Unit) (Γ := [shape]) (Op.exp (s := shape))
     ({ id := [shape].length + [].length }, ()) ⟨[] ++ [shape], .snoc .nil (GraphM.opNode _ _ _ _),
-      #[], 0⟩ (rule := _) rfl Op.rule?_exp rfl rfl (xs := (⟨⟨1, by simp⟩, rfl⟩, ()))
-    (by simp [GraphM.resolve, GraphM.mkIdx, GraphM.ctxLen])]
-  simp [GraphM.mkIdx, GraphM.ctxLen, Except.map, Functor.map]
-  -- The output node's forward map (`GraphM.apply_forward`) reads the first node's.
+      0⟩ (rule := _) rfl Op.rule?_exp rfl rfl (xs := (⟨⟨1, by simp⟩, rfl⟩, ()))
+    (by simp [GraphM.resolve, List.TProd.mapM, Port.Slot.mapM, GraphM.Var.toIdx,
+      GraphM.ctxLen])]
+  simp [GraphM.Var.toIdx, GraphM.ctxLen, Except.map, Functor.map]
+  -- The output node's forward map (`GraphM.opNode_forward`) reads the first node's.
   rfl
 
 /-- Any graph the recorder returns maps `x` to `Tensor.exp (x * x)`. -/
@@ -252,81 +271,86 @@ theorem expSquareM_derivative {shape : Shape} (n : Nat)
     Tensor.exp, Tensor.mul_def, funext MathFunctions.exp_real]
   autograd
 
-/-- A parameter-free model made of `nn.Layer.square`, the square layer of executable networks. -/
+/-- A parameter-free model made of the layer `nn.Layer.op .square` of the square operator. -/
 def squareModel (shape : Shape) : nn.Sequential shape shape :=
-  nn.Sequential.fromLayer Layer.square
+  nn.Sequential.fromLayer (Layer.op .square)
 
 private theorem squareModel_forward {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [LawfulMonad m] [Ops m α] (shape : Shape) :
     (nn.Sequential.forward (squareModel shape) (α := α) (m := m) :
       Ref (m := m) (α := α) shape → m (Ref (m := m) (α := α) shape)) = functional.square := by
   funext x
-  change nn.Sequential.forwardState (nn.Sequential.fromLayer Layer.square) .eval
-    (Pack.nil.append .nil) x = functional.square x
-  exact nn.Sequential.forwardState_fromLayer_eval Layer.square .nil x
+  change nn.Sequential.forwardState (nn.Sequential.fromLayer (Layer.op (.square (s := shape))))
+    .eval (Pack.nil.append .nil) x = functional.square x
+  exact nn.Sequential.forwardState_fromLayer_eval (Layer.op .square) .nil x
 
 private def squareM {α : Type} [Storage α] [Context α] (shape : Shape) :
-    GraphM.M α [shape] (GraphM.Var shape) :=
-  GraphM.apply .mul ({ id := 0 }, { id := 0 }, ())
+    GraphM α [shape] (GraphM.Var shape) :=
+  GraphM.apply .square ({ id := 0 }, ())
 
 private theorem squareModel_lower {α : Type} [Storage α] [Context α] {shape : Shape} :
     nn.Sequential.lowerToTypedGraph (squareModel shape) (α := α) =
       IO.ofExcept (lower (squareM (α := α) shape)) := by
   unfold nn.Sequential.lowerToTypedGraph
   have hvalid : nn.Sequential.validate (squareModel shape) = .ok () := by
-    simp [squareModel, nn.Sequential.fromLayer, nn.Sequential.validate, Layer.validate,
-      Layer.square, validateStatic, Init.Plan.validate]
-    rfl
+    simp [squareModel, nn.Sequential.fromLayer, nn.Sequential.validate, StateSpec.validate,
+      Layer.op, Op.check, Init.Plan.validate]
   rw [hvalid]
-  simp only [Autodiff.lowerToTypedGraph, squareModel_forward]
+  simp only [Program.lowerToTypedGraph, squareModel_forward]
+  have hsquare : ∀ Γ, functional.square (α := α) (m := GraphM α Γ) (s := shape) =
+      fun x => GraphM.apply .square (x, ()) :=
+    fun _ => funext fun x => Ops.apply_withData _ _
+  rw [hsquare]
   rfl
 
 private theorem squareM_checked {α : Type} [Storage α] [Context α] {shape : Shape}
     (x : Tensor α shape) :
     (lower (squareM (α := α) shape)).bind (fun graph =>
-      (TypedGraph.lowerToTapeChecked graph.data (Pack.singleton x) ()).map
-        (fun result => TensorPack.getIdx result.2 graph.output)) = .ok (x * x) := by
+      (TypedGraph.lowerToTapeChecked graph.nodes (Pack.singleton x) ()).map
+        (fun result => TensorPack.getIdx result.2 graph.output)) =
+      .ok (Tensor.map Algebraic.square x) := by
   simp only [lower, squareM, GraphM.run,
     GraphM.empty]
-  -- The recording pushes the node of `Op.rule?_mul`'s rule.
-  rw [GraphM.apply_run (α := α) (Δ := Unit) (Γ := [shape]) (Op.mul (s := shape))
-    ({ id := 0 }, { id := 0 }, ()) ⟨[], .nil, #[], 0⟩ (rule := _) rfl Op.rule?_mul rfl rfl
-    (xs := (⟨⟨0, by simp⟩, rfl⟩, ⟨⟨0, by simp⟩, rfl⟩, ()))
-    (by simp [GraphM.resolve, GraphM.mkIdx, GraphM.ctxLen]; rfl)]
-  simp [GraphM.mkIdx, GraphM.ctxLen, bind, Except.bind, Except.map]
+  -- The recording pushes the node of `Op.rule?_square`'s rule.
+  rw [GraphM.apply_run (α := α) (Δ := Unit) (Γ := [shape]) (Op.square (s := shape))
+    ({ id := 0 }, ()) ⟨[], .nil, 0⟩ (rule := _) rfl Op.rule?_square rfl rfl
+    (xs := (⟨⟨0, by simp⟩, rfl⟩, ()))
+    (by simp [GraphM.resolve, List.TProd.mapM, Port.Slot.mapM, GraphM.Var.toIdx,
+      GraphM.ctxLen])]
+  simp [GraphM.Var.toIdx, GraphM.ctxLen, bind, Except.bind, Except.map]
   rfl
 
-/-- For every shape and order, `autograd.model.derivative` on `squareModel` returns the iterated
+/-- For every shape and order, `autograd.Model.derivative` on `squareModel` returns the iterated
 Fréchet derivative of `y * y` along the slices `directions[i]`.
 
 No lowering result is assumed: the proof goes through model validation, graph recording and
-execution before `autograd` handles the arithmetic. Order zero, with an empty direction axis, is
-included.
+execution, and the square of the seeded jet is the jet of `y * y` (`DualTensor.jet_square`).
+Order zero, with an empty direction axis, is included.
 -/
 theorem squareModel_derivative {shape : Shape} {order : Nat} (x : Tensor ℝ shape)
     (directions : Tensor ℝ (Shape.dim order shape)) :
-    autograd.model.derivative (squareModel shape) .nil x directions =
+    autograd.Model.derivative (squareModel shape) .nil x directions =
       pure (iteratedFDeriv ℝ order (fun y => y * y) x
         (fun i : Fin order => directions[i])) := by
-  simp only [autograd.model.derivative, squareModel_lower]
+  simp only [autograd.Model.derivative, squareModel_lower]
   have hcheck := squareM_checked (Dual.Nested.seedTensor
     (fun i : Fin order => directions[i]) x)
   cases h : lower (squareM (α := Dual.Nested ℝ order) shape) with
   | error err => simp [h, Except.bind] at hcheck
   | ok graph =>
       simp only [h, Except.bind] at hcheck
-      cases hc : TypedGraph.lowerToTapeChecked graph.data
+      cases hc : TypedGraph.lowerToTapeChecked graph.nodes
           (Pack.singleton (Dual.Nested.seedTensor (fun i : Fin order => directions[i]) x)) () with
       | error err => simp [hc, Except.map] at hcheck
       | ok result =>
           simp only [hc, Except.map, Except.ok.injEq] at hcheck
           -- Normalize the empty state before applying IO laws to the recorded graph's type.
           dsimp only [squareModel, nn.Sequential.fromLayer, nn.Sequential.stateShapes,
-            Layer.square]
+            Layer.op]
           dsimp only [IO.ofExcept]
           change (do
             let g ← (pure graph : IO _)
-            let (_, context) ← IO.ofExcept (TypedGraph.lowerToTapeChecked g.data
+            let (_, context) ← IO.ofExcept (TypedGraph.lowerToTapeChecked g.nodes
               (Pack.singleton (Dual.Nested.seedTensor (fun i : Fin order => directions[i]) x))
               ())
             pure (Dual.Nested.tangentTensor (TensorPack.getIdx context g.output))) = _
@@ -334,8 +358,8 @@ theorem squareModel_derivative {shape : Shape} {order : Nat} (x : Tensor ℝ sha
           dsimp only [IO.ofExcept]
           simp only [pure_bind]
           congr 1
-          rw [hcheck]
-          simp only [Tensor.mul_def]
-          autograd
+          rw [hcheck, ← DualTensor.jet_id,
+            ← DualTensor.jet_square (f := fun y => y) _ contDiffAt_id]
+          exact DualTensor.tangent_jet _ (by simp only [Tensor.mul_def]; fun_prop)
 
-end TorchLean.Examples.AutogradTransforms
+end TorchLeanExamples.DeepDives.AutogradTransforms

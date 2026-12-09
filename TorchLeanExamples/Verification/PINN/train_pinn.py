@@ -337,19 +337,21 @@ def validate_training_args(args) -> None:
 
 
 def export_model(model: nn.Sequential, *, out_ckpt: str, out_json: str, hidden_widths, activation: str) -> None:
-    ckpt_path = Path(out_ckpt)
-    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), str(ckpt_path))
-    print(f"Saved checkpoint: {ckpt_path}")
-
-    json_path = Path(out_json)
-    json_path.parent.mkdir(parents=True, exist_ok=True)
+    """Save the checkpoint as the state dict with the architecture and activation under `meta`,
+    which `export` reads back, and the weights JSON with the same `meta`."""
     meta = {
         "input_dim": 2,
         "output_dim": 1,
         "hidden_layers": list(hidden_widths),
         "activation": activation,
     }
+    ckpt_path = Path(out_ckpt)
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"state_dict": model.state_dict(), "meta": meta}, str(ckpt_path))
+    print(f"Saved checkpoint: {ckpt_path}")
+
+    json_path = Path(out_json)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(to_json_dict(model, meta=meta), allow_nan=False))
     print(f"Exported weights JSON: {json_path}")
 
@@ -632,25 +634,72 @@ def _train_stationary(args):
 
 
 
+def chain_widths(state: Mapping[str, torch.Tensor], in_dim: int) -> List[int]:
+    """The hidden widths of a state dict of `build_model`'s layout: linear layers `0`, `2`, ...
+    of floating-point weights from `in_dim` inputs to one output, with an activation between
+    consecutive ones."""
+    widths: List[int] = []
+    prev = in_dim
+    index = 0
+    while f"{index}.weight" in state:
+        weight, bias = state[f"{index}.weight"], state.get(f"{index}.bias")
+        if weight.dim() != 2 or weight.shape[1] != prev or bias is None \
+                or tuple(bias.shape) != (weight.shape[0],) \
+                or not (weight.is_floating_point() and bias.is_floating_point()):
+            raise SystemExit(f"Checkpoint layer {index} is not a linear layer of floating-point "
+                             f"weights from {prev} inputs")
+        widths.append(weight.shape[0])
+        prev = weight.shape[0]
+        index += 2
+    if not widths or widths[-1] != 1 or len(state) != 2 * len(widths):
+        raise SystemExit("Checkpoint is not a chain of linear layers 0, 2, ... with one output")
+    return widths[:-1]
+
+
 def export(args):
-    """Export the importer's fixed 16,16 tanh model, without training metadata."""
-    # Fresh weights keep PyTorch's default initialization. Only the trainer applies Xavier.
-    model = nn.Sequential(
-        nn.Linear(args.in_dim, 16), nn.Tanh(),
-        nn.Linear(16, 16), nn.Tanh(), nn.Linear(16, 1),
-    )
-    if args.ckpt:
+    """Export the weights of a checkpoint, or of a fresh network, with its architecture and
+    activation under `meta`."""
+    if not args.ckpt:
+        # Fresh weights keep PyTorch's default initialization. Only the trainer applies Xavier.
+        activation = args.activation or "tanh"
+        meta = {"input_dim": args.in_dim, "output_dim": 1, "hidden_layers": [16, 16],
+                "activation": activation}
+        model = nn.Sequential(
+            nn.Linear(args.in_dim, 16), _activation_factory(activation),
+            nn.Linear(16, 16), _activation_factory(activation), nn.Linear(16, 1),
+        )
+    else:
         state = torch.load(args.ckpt, map_location="cpu", weights_only=True)
-        keys = ("0.weight", "0.bias", "2.weight", "2.bias", "4.weight", "4.bias")
-        if isinstance(state, dict) and all(key in state for key in keys):
-            model.load_state_dict(state)
-        elif isinstance(state, dict) and "state_dict" in state:
-            model.load_state_dict(state["state_dict"])
+        if not isinstance(state, dict):
+            raise SystemExit("Checkpoint is not a state dict")
+        meta = state.get("meta")
+        if meta is not None:
+            state = state.get("state_dict")
+            if not isinstance(state, dict) or not isinstance(meta, dict):
+                raise SystemExit("Checkpoint metadata comes without a state dict")
+            if args.activation is not None and args.activation != meta.get("activation"):
+                raise SystemExit(f"--activation {args.activation} disagrees with the checkpoint's "
+                                 f"{meta.get('activation')}")
+        elif args.activation is None:
+            raise SystemExit("Checkpoint is a bare state dict, which records no activation: "
+                             "pass --activation")
         else:
-            raise SystemExit("Checkpoint does not contain expected state_dict keys")
+            state = state.get("state_dict", state)
+        widths = chain_widths(state, args.in_dim)
+        if meta is None:
+            meta = {"input_dim": args.in_dim, "output_dim": 1, "hidden_layers": widths,
+                    "activation": args.activation}
+        elif (meta.get("input_dim"), meta.get("output_dim"), meta.get("hidden_layers")) != \
+                (args.in_dim, 1, widths) or meta.get("activation") not in ("tanh", "relu"):
+            raise SystemExit(f"Checkpoint metadata {meta} disagrees with its weights or --in-dim, "
+                             "or names no known activation")
+        # Binary64 layers hold every floating-point weight of the checkpoint exactly, so that the
+        # JSON has its values whatever its precision.
+        model = build_model(args.in_dim, widths, meta["activation"]).double()
+        model.load_state_dict(state)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(to_json_dict(model), allow_nan=False))
+    out.write_text(json.dumps(to_json_dict(model, meta=meta), allow_nan=False))
     print(f"Wrote weights JSON to {out}")
 
 
@@ -659,7 +708,9 @@ def main():
     problems = ap.add_subparsers(dest="problem", required=True)
     exporter = problems.add_parser("export", help="Export fresh or checkpoint-loaded weights")
     exporter.add_argument("--in-dim", type=int, choices=[1, 2], required=True)
-    exporter.add_argument("--ckpt", help="PyTorch state_dict checkpoint")
+    exporter.add_argument("--ckpt", help="PyTorch checkpoint: a trainer's, or a bare state dict")
+    exporter.add_argument("--activation", choices=["tanh", "relu"],
+                          help="Hidden activation: needed for a bare state dict, tanh when fresh")
     exporter.add_argument("--out", required=True, help="Output weight JSON")
     for problem in ("evolution", "stationary"):
         parser = problems.add_parser(problem)

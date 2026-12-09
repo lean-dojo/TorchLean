@@ -25,8 +25,7 @@ with axis tuples, which gives the reduction and contraction fibers.
 
 @[expose] public section
 
-namespace TorchLean.Einops
-
+namespace TorchLean.Tensor
 universe u v
 
 /-- The preimage of `y` under `f`, as a subtype of the domain. It is finite whenever the domain
@@ -34,14 +33,18 @@ is. -/
 abbrev Fiber {ι : Type u} {κ : Type v} (f : ι → κ) (y : κ) :=
   {x : ι // f x = y}
 
+end TorchLean.Tensor
+
+namespace TorchLean.Einops
+universe u v
+
 namespace AxisTuple
 
 open Shape (Coord)
 
 /--
-For duplicate-free `source` and `target` with every source axis in `target`, the fiber of
-`select` over a source coordinate is equivalent to the tuples over the target axes absent from
-`source`.
+For duplicate-free `source` and `target` with every source axis in `target`, the fiber of `select`
+over a source coordinate is equivalent to the tuples over the target axes absent from `source`.
 
 Repeat multiplicities, reduction fibers and contraction fibers all rest on this equivalence. An
 empty complement gives a singleton fiber, and a complement containing a zero-length axis gives an
@@ -52,7 +55,7 @@ noncomputable def selectFiberEquiv {ι : Type u} [BEq ι] [LawfulBEq ι]
     (hSource : source.Nodup) (hTarget : target.Nodup)
     (hSourceTarget : ∀ axis, axis ∈ source → axis ∈ target)
     (sourceCoordinate : AxisTuple length source) :
-    Fiber (select (length := length) hSourceTarget) sourceCoordinate ≃
+    Tensor.Fiber (select (length := length) hSourceTarget) sourceCoordinate ≃
       AxisTuple length
         (target.filter fun axis => !source.contains axis) := by
   classical
@@ -284,7 +287,7 @@ noncomputable def selectFiberEquiv {ι : Type u} [BEq ι] [LawfulBEq ι]
       splitByMembership, introducedTupleEquiv, introducedAxisEquiv]
     exact hTargetValue.trans hSelectedValue.symm
   let fiberEquiv :
-      Fiber (select (length := length) hSourceTarget) sourceCoordinate ≃
+      Tensor.Fiber (select (length := length) hSourceTarget) sourceCoordinate ≃
         AxisTuple length introducedAxes :=
     { toFun := fun coordinate => select hIntroducedTarget coordinate.1
       invFun := fun introducedCoordinate =>
@@ -318,7 +321,7 @@ coordinates whose axes are absent from the selected source.
     (hSourceTarget : ∀ axis, axis ∈ source → axis ∈ target)
     (sourceCoordinate : AxisTuple length source)
     (coordinate :
-      Fiber (select (length := length) hSourceTarget) sourceCoordinate) :
+      Tensor.Fiber (select (length := length) hSourceTarget) sourceCoordinate) :
     selectFiberEquiv hSource hTarget hSourceTarget sourceCoordinate coordinate =
       select (fun _ hAxis => (List.mem_filter.mp hAxis).1) coordinate.1 := by
   rfl
@@ -335,14 +338,14 @@ theorem select_fiber_card {ι : Type u} [BEq ι] [LawfulBEq ι]
     (hSourceTarget : ∀ axis, axis ∈ source → axis ∈ target)
     (sourceCoordinate : AxisTuple length source) :
     Fintype.card
-        (Fiber (select (length := length) hSourceTarget) sourceCoordinate) =
+        (Tensor.Fiber (select (length := length) hSourceTarget) sourceCoordinate) =
       ((target.filter fun axis => !source.contains axis).map length).prod := by
   classical
   let introducedAxes :=
     target.filter fun axis => !source.contains axis
   calc
     Fintype.card
-          (Fiber (select (length := length) hSourceTarget) sourceCoordinate) =
+          (Tensor.Fiber (select (length := length) hSourceTarget) sourceCoordinate) =
         Fintype.card (AxisTuple length introducedAxes) :=
       Fintype.card_congr
         (selectFiberEquiv hSource hTarget hSourceTarget sourceCoordinate)
@@ -434,17 +437,17 @@ noncomputable def coordFiberEquiv {ι : Type u} [BEq ι] [LawfulBEq ι] {α β :
     (hSource : source.Nodup) (hTarget : target.Nodup)
     (hSourceTarget : ∀ axis, axis ∈ source → axis ∈ target)
     (sourceCoordinate : β) :
-    Fiber
+    Tensor.Fiber
         (fun targetCoordinate =>
           sourceEquiv.symm (select hSourceTarget (targetEquiv targetCoordinate)))
         sourceCoordinate ≃
       AxisTuple length (target.filter fun axis => !source.contains axis) :=
   let selectFiber :
-      Fiber
+      Tensor.Fiber
           (fun targetCoordinate =>
             sourceEquiv.symm (select hSourceTarget (targetEquiv targetCoordinate)))
           sourceCoordinate ≃
-        Fiber (select (length := length) hSourceTarget) (sourceEquiv sourceCoordinate) :=
+        Tensor.Fiber (select (length := length) hSourceTarget) (sourceEquiv sourceCoordinate) :=
     targetEquiv.subtypeEquiv fun _ => sourceEquiv.symm_apply_eq
   selectFiber.trans <|
     selectFiberEquiv hSource hTarget hSourceTarget (sourceEquiv sourceCoordinate)

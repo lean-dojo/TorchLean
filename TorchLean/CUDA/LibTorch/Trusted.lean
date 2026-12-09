@@ -8,6 +8,8 @@ The opaque CUDA buffer type and the map of the native sources behind TorchLean's
 
 module
 
+public import TorchLean.CUDA.LibTorch.DType
+
 /-!
 # Trusted CUDA Runtime Boundary
 
@@ -22,10 +24,11 @@ that call them lives here, in the module that forms the trust boundary.
 
 The CUDA backend crosses a C++/LibTorch FFI boundary, and Lean does not prove the compiled native
 implementation correct. The trusted pieces include LibTorch and ATen, the dispatcher and C shims of
-the LibTorch Stable ABI through which the bridge calls them, their CUDA libraries, NVRTC and the
-CUDA driver, compiler and runtime, GPU hardware, and Lean's external-object ABI and finalizers.
-"LibTorch Stable ABI" in `docs/TRUST_BOUNDARIES.md` lists each operator schema, C shim and other
-torch symbol the bridge calls.
+the LibTorch Stable ABI through which the bridge calls them, their GPU libraries, the runtime
+compiler (NVRTC, or hipRTC in a ROCm build) and the CUDA or ROCm driver, compiler and runtime, GPU
+hardware, and Lean's external-object ABI and finalizers. "LibTorch Stable ABI" in
+`docs/TRUST_BOUNDARIES.md` lists each operator schema, C shim and other torch symbol the bridge
+calls.
 
 TorchLean keeps its own tape and selected local VJPs, while ATen computes tensor values and local
 backward operations with autograd recording disabled. Proof-facing kernel specifications, float32
@@ -35,40 +38,65 @@ parity tests give evidence for one build on the inputs they run.
 ## Native source groups
 
 - `csrc/libtorch/torchlean_libtorch.h`
-  Shared boxed-buffer ABI, size checks, device guards, and the no-autograd call boundary.
+  Shared boxed-buffer ABI, size checks, device guards, the no-autograd call boundary, and the
+  conditions and macros of replayable exports, the bridge's and a downstream library's.
   Lean modules: `TorchLean.CUDA.LibTorch.Trusted` and `TorchLean.CUDA.LibTorch.Buffer`.
 
+- `csrc/libtorch/buffer.cpp`
+  Storage ownership and its counters, dtypes, allocation, uploads and downloads, seeded random
+  values and copies.
+  Lean module: `TorchLean.CUDA.LibTorch.Buffer`.
+
+- `csrc/libtorch/controls.cpp`
+  Runtime controls: the selected device, the runtime settings and the memory statistics.
+  Lean modules: `TorchLean.CUDA.LibTorch.Controls` and `TorchLean.CUDA.LibTorch.Buffer`.
+
 - `csrc/libtorch/torchlean.cpp`
-  Shared implementation of storage ownership, allocation, transfers, seeded random values,
-  runtime controls, tensor operations, and direct calls to ATen backward operators.
-  It implements elementwise operations, reductions, indexing, matrix multiplication,
-  normalization, Fourier transforms and scans, and generates the kernels of `Buffer.axpy` and the
-  ordered sums.
-  Lean modules: `TorchLean.CUDA.LibTorch.Buffer`, `TorchLean.CUDA.LibTorch.Kernels`,
-  `TorchLean.CUDA.LibTorch.Controls` and `TorchLean.CUDA.Kernel.Launch`.
+  Elementwise operations, reductions, indexing, normalization, Fourier transforms and scans,
+  direct calls to ATen backward operators, and the optimizer steps on host tensors.
+  Lean modules: `TorchLean.CUDA.LibTorch.Buffer`, `TorchLean.CUDA.LibTorch.Kernels` and
+  `TorchLean.CUDA.LibTorch.Host`.
   Lean composes attention in `TorchLean.NN.LibTorch.Attention` and the multi-head node of
-  `TorchLean.LibTorch.Kernel.ofOp` keeps Q/K/V and probability buffers on its tape, so the native
+  `TorchLean.LibTorch.OpKernel.ofOp` keeps Q/K/V and probability buffers on its tape, so the native
   buffer has no attention context. LibTorch owns the CUDA allocator, and TorchLean's payload
-  counters track logical ownership. Native buffers carry binary32 or binary64 according to the
-  executable scalar type.
+  counters track logical ownership. Native buffers carry binary32, binary64, binary16 or
+  bfloat16 according to the executable scalar type.
+
+- `csrc/libtorch/matmul.cpp`
+  Matrix products: the reproducible product over batches, ATen's batched product and
+  the scaled batched product.
+  Lean modules: `TorchLean.CUDA.LibTorch.Buffer` and `TorchLean.CUDA.LibTorch.Kernels`.
+
+- `csrc/libtorch/losses.cpp`
+  Softmax cross-entropy and distillation over a class axis, with their pullbacks.
+  Lean module: `TorchLean.CUDA.LibTorch.Kernels`.
 
 - `csrc/libtorch/conv_pool.cpp`
   Grouped and transposed convolutions and max, average and smooth max pools through ATen, each
-  with its own backward call.
-  Lean modules: `TorchLean.CUDA.LibTorch.ConvPool` and `TorchLean.CUDA.LibTorch.Kernels`.
+  with its own backward call, and the windows of a grouped convolution with the sum of their
+  cotangents into the input's.
+  Lean modules: `TorchLean.CUDA.LibTorch.ConvPool`, `TorchLean.CUDA.LibTorch.ConvWindows` and
+  `TorchLean.CUDA.LibTorch.Kernels`.
 
 - `csrc/libtorch/tree.cpp`
-  Tree arenas in device memory and the launches of the row kernels of folds, expansions and
-  unfolds, level by level.
-  Lean modules: `TorchLean.CUDA.Tree.Device`, `TorchLean.CUDA.Tree.Expand` and
-  `TorchLean.CUDA.Tree.Run`.
+  Tree arenas in device memory: uploads and downloads of their word and scalar blocks, and the
+  launches of the generated row kernels of folds, expansions and unfolds, level by level.
+  Lean modules: `TorchLean.CUDA.Tree.Device`, `TorchLean.CUDA.Tree.Run` and
+  `TorchLean.CUDA.Tree.Expand`.
 
 - `csrc/libtorch/kernels.cpp`
-  Generated CUDA kernels: NVRTC compiles each for the device's architecture, and the CUDA driver
-  loads it in torch's context and launches it on torch's current stream. Also the device count,
-  memory and synchronization of the runtime controls. `torchlean.cpp` and `tree.cpp` call it for
+  Generated kernels: the runtime compiler compiles each for the device's architecture, and the GPU
+  runtime loads it in torch's context and launches it on torch's current stream, through the one
+  launcher of generated kernels, with the module caches. Also the device count, compute capability,
+  memory and synchronization of the runtime controls. The other sources call it for
   `TorchLean.CUDA.Kernel.Launch`, `TorchLean.CUDA.LibTorch.Buffer`,
   `TorchLean.CUDA.LibTorch.Controls` and the tree modules.
+
+- `csrc/libtorch/gpu.h`, `compiler.h`, `nvrtc.cpp` and `hiprtc.cpp`
+  The GPU runtime under the bridge's own device calls, the CUDA driver API or, in a bridge built
+  with `-K rocm=true` against a ROCm torch, the HIP runtime, and the runtime compiler of generated
+  kernels, NVRTC or hipRTC, with the same options: no contraction, subnormals kept and correctly
+  rounded division. `kernels.cpp` and the replay sources call them.
 
 - `csrc/libtorch/stable.h` and `csrc/libtorch/schemas.h`
   The bridge's calls into torch through the LibTorch Stable ABI of torch 2.13: each ATen operator
@@ -77,27 +105,46 @@ parity tests give evidence for one build on the inputs they run.
   padding, grad mode, and the CUDA device guard and stream. No Lean module calls them directly.
 
 - `csrc/libtorch/unstable.cpp` and `csrc/libtorch/unstable.h`
-  The one source compiled against torch's C++ API: the process-wide backend settings and the CUDA
-  caching allocator's statistics, `emptyCache` and memory fraction, which the Stable ABI cannot
-  express. `torchlean.cpp` calls it for `TorchLean.CUDA.LibTorch.Controls`.
+  The one source compiled against torch's C++ API: the process-wide backend settings, the CUDA
+  caching allocator's statistics, `emptyCache`, memory fraction, peak reset, stream records and
+  capture pools, and the identity of tensors and storages, which the Stable ABI cannot express.
+  `controls.cpp`, `kernels.cpp` and the replay sources call it for
+  `TorchLean.CUDA.LibTorch.Controls` and `TorchLean.CUDA.LibTorch.Replay`.
 
 - `csrc/libtorch/binary.h`
-  Device addition, multiplication and division in configured binary formats, which NVRTC receives
-  in memory as the header `torchlean_binary.cuh`.
+  Device addition, multiplication and division in configured binary formats, which NVRTC or hipRTC
+  receives in memory as the header `torchlean_binary.cuh`.
   Lean module: `TorchLean.CUDA.Kernel.Emit.Binary`, whose generated kernels include that header.
 
+- `csrc/libtorch/abi.h`
+  The C ABI that the Lean externs of `TorchLean.CUDA` call: each export's return type, parameters
+  and fallback without LibTorch. The LibTorch sources are compiled against its declarations, and
+  `unavailable.c` is generated from it.
+
 - `csrc/libtorch/operations.h`
-  Common operation list that generates the LibTorch exports and the unavailable-build signatures.
+  Common elementwise operation list that generates the LibTorch exports and their `abi.h` entries.
+
+- `csrc/libtorch/replay.h`, `replay_log.h`, `replay.cpp`, `replay_capture.cpp`,
+  `replay_launch.cpp`
+  Replays: a region of native calls logged once and captured as CUDA graphs, one per segment, each
+  launched as soon as its calls are replayed; each later call is checked against the log, and the
+  region is computed eagerly when one differs.
+  Lean module: `TorchLean.CUDA.LibTorch.Replay`.
 
 - `csrc/libtorch/unavailable.c`
-  The same symbols for builds without LibTorch. The runtime status is `.notLinked`, settings read as
-  off and memory statistics as zero, IO constructors return an error, and pure buffer operations
-  abort with a message to rebuild with `-K cuda=true`. User CUDA sessions are rejected before any of
-  these calls runs.
+  The same symbols for builds without LibTorch, generated from `abi.h`. The runtime status is
+  `.notLinked`, settings read as off and memory statistics as zero, IO constructors return an error,
+  and pure buffer operations abort with a message to rebuild with `-K cuda=true`. User CUDA sessions
+  are rejected before any of these calls runs.
 
 - `csrc/libtorch/tests/elementwise/regression.cpp`
   A C++ regression executable for the production backend's elementwise C ABI, built against the
   ATen C++ API of the torch release it runs with. No Lean module calls it.
+
+- `csrc/libtorch/tests/downstream/downstream.cpp` and `replay.cpp`
+  A library of native exports marked replayable from the bridge's public header alone, as a
+  downstream package marks its own, and an executable that replays them through the production
+  backend. No Lean module calls them.
 
 - `csrc/cpu/torchlean_tensor.c`
   Packed CPU kernels over `FloatArray` and `Array` storage: slice append, two-dimensional
@@ -122,24 +169,6 @@ integer operations. The CUDA stress tests compare its Bernoulli masks exactly wi
 
 namespace TorchLean
 namespace LibTorch
-
-/-- Storage format of a tape buffer. Native buffers hold binary32 or binary64, and an encoded
-buffer keeps its scalars in their own format, with the complete format descriptor on its handle. -/
-inductive Dtype where
-  /-- Native binary32 scalars. -/
-  | float32
-  /-- Native binary64 scalars. -/
-  | float64
-  /-- Scalars in a configured format, with the format descriptor on the handle. -/
-  | encoded
-  deriving Repr, DecidableEq, BEq, Nonempty
-
-/-- Bytes per native scalar. Encoded buffers give `0`: their word width comes from the format
-descriptor, and they cannot use the native checkpoint framing. -/
-def Dtype.bytes : Dtype → Nat
-  | .float32 => 4
-  | .float64 => 8
-  | .encoded => 0
 
 /--
 Opaque handle to a contiguous, dtype-carrying CUDA buffer, the `torchlean_cuda_buffer` declared in

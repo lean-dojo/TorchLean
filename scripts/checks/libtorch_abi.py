@@ -20,10 +20,12 @@ rejects a CPU tensor beside CUDA tensors. `--write` regenerates the table from t
 those headers, and the list from that declaration file. `--library SO` also checks a built bridge:
 the operators it names are the table's, and it names no other `aten::` operator, the torch C shims
 it imports are the TRUST list, every other torch symbol it imports, apart from functions of the C++
-standard library, is under "Unstable Remainder", and it does not link the CUDA runtime. With both
-options, the libraries of the torch package define every torch symbol the bridge imports, so the
-bridge loads with them. `scripts/lake.sh lint` runs the source checks, and the build runs `--torch`
-and `--library` on the library it builds.
+standard library, is under "Unstable Remainder", and it does not link the CUDA runtime. The imports
+that are not torch's may be the C and C++ runtimes', Lean's runtime's, the CUDA driver API's and
+NVRTC's, and with `--rocm`, for a bridge built for a ROCm torch, the HIP runtime's and hipRTC's.
+With both options, the libraries of the torch package define every torch symbol the bridge imports,
+so the bridge loads with them. `scripts/lake.sh lint` runs the source checks, and the build runs
+`--torch` and `--library` on the library it builds.
 
 Each bullet of a TRUST list names its entries in code spans, then gives one reason for all of them
 after a colon: `- `a`, `b`: reason`.
@@ -75,15 +77,18 @@ DISPATCHER_SOURCE = "stable.h"
 NATIVE_FUNCTIONS = "torchgen/packaged/ATen/native/native_functions.yaml"
 NATIVE_ENTRY_RE = re.compile(r"^- func: ([\w.]+)\((.*?)(?=^- func: |\Z)", re.M | re.S)
 # Imports that are not torch's: the C and C++ runtimes (versioned), the weak hooks that GCC's
-# startup files reference, Lean's runtime and its bundled mimalloc, the CUDA driver API and NVRTC.
+# startup files reference, Lean's runtime and its bundled mimalloc, the CUDA driver API and NVRTC,
+# and in a ROCm build (`--rocm`) the HIP runtime and hipRTC (versioned or not).
 RUNTIME_VERSION_RE = re.compile(r"(?:GLIBC|GLIBCXX|CXXABI|GCC)_[0-9.]+")
 FOREIGN_RE = re.compile(r"__gmon_start__|_ITM_\w+|lean_\w+|mi_\w+|cu[A-Z]\w*|nvrtc[A-Z]\w*")
+ROCM_FOREIGN_RE = re.compile(r"hip[A-Z]\w*|hiprtc[A-Z]\w*")
 # GCC's thread support can reference these libc hooks weakly, without a symbol version.
 WEAK_RUNTIME_RE = re.compile(r"__pthread_key_create|pthread_once")
-# Demangled imports of the C++ standard library: names in namespace std over no torch type.
-# libstdc++ defines each, with a version, but libc10 and libtorch export some of the same
-# instantiations without one, and the linker binds an import to the first library defining it.
-STANDARD_RE = re.compile(r"(?:(?:typeinfo(?: name)?|vtable|VTT) for )?std::")
+# Demangled imports of the C++ runtime: names in namespace std over no torch type, and the ABI's
+# own (__cxxabiv1). libstdc++ defines each, with a version, but libc10 and libtorch export some of
+# the same instantiations without one, as ROCm's librocm_smi64 does the typeinfo of
+# __cxxabiv1::__forced_unwind, and the linker binds an import to the first library defining it.
+STANDARD_RE = re.compile(r"(?:(?:typeinfo(?: name)?|vtable|VTT) for )?(?:std|__cxxabiv1)::")
 TORCH_NAMESPACE_RE = re.compile(r"\b(?:at|c10|caffe2|torch)::")
 
 HEADER = """\
@@ -352,8 +357,9 @@ def without_parameters(symbol: str) -> str:
     return symbol
 
 
-def torch_imports(library: Path) -> tuple[list[str], list[str]]:
-    """The torch C shims `library` imports, and its other imports that are not foreign."""
+def torch_imports(library: Path, rocm: bool) -> tuple[list[str], list[str]]:
+    """The torch C shims `library` imports, and its other imports that are not foreign, the HIP
+    runtime's and hipRTC's foreign only if `rocm`."""
     shims, others = [], []
     for line in tool("nm", "-D", "--with-symbol-versions", "--undefined-only",
                      str(library)).splitlines():
@@ -362,24 +368,27 @@ def torch_imports(library: Path) -> tuple[list[str], list[str]]:
         if SHIM_NAME_RE.fullmatch(name):
             shims.append(name)
         elif not (RUNTIME_VERSION_RE.fullmatch(version) or FOREIGN_RE.fullmatch(name) or
+                  (rocm and ROCM_FOREIGN_RE.fullmatch(name)) or
                   (binding == "w" and WEAK_RUNTIME_RE.fullmatch(name))):
             others.append(name)
     return shims, others
 
 
-def check_exports(library: Path, torch: Path) -> list[str]:
-    """Each torch symbol `library` imports against the symbols the libraries of `torch` define."""
+def check_exports(library: Path, torch: Path, rocm: bool) -> list[str]:
+    """Each torch symbol `library` imports against the symbols the libraries of `torch` define, for
+    a ROCm build if `rocm`."""
     defined = set()
     for path in sorted((torch / "lib").glob("lib*.so*")):
         defined.update(line.split()[-1].partition("@")[0] for line in
                        tool("nm", "-D", "--defined-only", str(path)).splitlines())
-    shims, others = torch_imports(library)
+    shims, others = torch_imports(library, rocm)
     return [f"{torch} defines no `{name}`, which {library.name} imports"
             for name in shims + others if name not in defined]
 
 
-def check_library(library: Path, trust: dict[str, list[str]]) -> list[str]:
-    """A built bridge's operators, shims and torch imports against the table and TRUST."""
+def check_library(library: Path, trust: dict[str, list[str]], rocm: bool) -> list[str]:
+    """A built bridge's operators, shims and torch imports against the table and TRUST, for a ROCm
+    build if `rocm`."""
     data = library.read_bytes()
     keys = [key(schema) for schema in read_table()]
     named = sorted({(op + b"." + overload if overload else op).decode()
@@ -389,7 +398,7 @@ def check_library(library: Path, trust: dict[str, list[str]]) -> list[str]:
     errors += [f"{library.name} names `aten::{name}`, which is not an operator of {TABLE.name}"
                for name in sorted({op.decode() for op in LIBRARY_OPERATOR_RE.findall(data)})
                if name not in operators]
-    shims, others = torch_imports(library)
+    shims, others = torch_imports(library, rocm)
     errors += compare(shims, trust.get(SHIMS, []), f"the imports of {library.name}",
                       f"TRUST's {SHIMS}")
     demangled = tool("c++filt", stdin="".join(name + "\n" for name in others)).splitlines()
@@ -410,6 +419,8 @@ def main() -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--torch", type=Path, help="a torch package or LibTorch SDK directory")
     parser.add_argument("--library", type=Path, help="a built libtorchlean_libtorch.so")
+    parser.add_argument("--rocm", action="store_true",
+                        help="the library is built for a ROCm torch and imports the HIP runtime")
     parser.add_argument("--write", action="store_true",
                         help="regenerate schemas.h from the source keys and the --torch headers")
     args = parser.parse_args()
@@ -432,9 +443,9 @@ def main() -> int:
         if args.torch:
             errors += check_registry(args.torch, trust)
         if args.library:
-            errors += check_library(args.library, trust)
+            errors += check_library(args.library, trust, args.rocm)
         if args.torch and args.library:
-            errors += check_exports(args.library, args.torch)
+            errors += check_exports(args.library, args.torch, args.rocm)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         errors = [str(error)]
     for error in errors:

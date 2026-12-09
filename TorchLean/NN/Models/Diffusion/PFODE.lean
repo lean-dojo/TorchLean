@@ -26,13 +26,13 @@ precision with `FloatLib.Floats.ExecFloat.Binary`, and reasoned about with `ℝ`
 noncomputable rounded-real model `FloatLib.Floats.Formats.Flocq.NF`.
 
 We took the VP SDE (eq. (11)) and its probability-flow ODE (eq. (13)) from Song et al. (2021) and
-wrote `pfODERhs` by hand. The score is replaced by `-ε̂ / σ(t)`, the score of their Gaussian
+wrote `PFODE.rhs` by hand. The score is replaced by `-ε̂ / σ(t)`, the score of their Gaussian
 perturbation kernel (eq. (29)) at `x = √ᾱ(t) x₀ + σ(t) ε`, and `alphaBar` is that kernel's mean
 factor squared. Their linear `β(t)` runs from `β̄_min = 0.1` to `β̄_max = 20` (Appendix C), our
 `beta0` and `beta1`. They sample with a black-box Dormand-Prince solver (Section 4.3), and
-Appendix C ends VP sampling at `t = 10⁻³`. `pfODESampleEuler` takes fixed Euler steps down to
+Appendix C ends VP sampling at `t = 10⁻³`. `sampleEuler` takes fixed Euler steps down to
 `t = 0`, so with `steps = 1000` it calls the model at `t = 1, 0.999, ..., 0.001`.
-`pfODEEulerSystem_step` holds by definition, and nothing here is checked against torch.
+`eulerSystem_step` holds by definition, and nothing here is checked against torch.
 
 References:
 - Yang Song, Jascha Sohl-Dickstein, Diederik P. Kingma, Abhishek Kumar, Stefano Ermon, and Ben
@@ -115,11 +115,11 @@ dx=\left[
 \right]dt.
 $$
 
-The implementation divides by $\sigma(t)+\mathtt{TorchLean.Context.defaultEpsilon}$ in place of
+The implementation divides by $\sigma(t)+\mathtt{TorchLean.Algebraic.defaultEpsilon}$ in place of
 $\sigma(t)$. The shift is part of the denotation, over the reals too, and for arbitrary schedules
 and contexts the shifted denominator can be zero.
 -/
-def pfODERhs (sch : VPLinearSchedule α) (model : EpsModel α s) (x : Tensor α s) (t : α) :
+def PFODE.rhs (sch : VPLinearSchedule α) (model : EpsModel α s) (x : Tensor α s) (t : α) :
     Tensor α s :=
   let β : α := sch.beta t
   let σ : α := sch.sigma t
@@ -151,7 +151,7 @@ For `steps > 0`, the counter runs from `steps` down to `1`. Each time is the exa
 round each ratio once). Over the reals this is the descending grid
 $1,(\mathtt{steps}-1)/\mathtt{steps},\ldots,1/\mathtt{steps}$. Zero steps return `x1` unchanged.
 -/
-def pfODESampleEuler (sch : VPLinearSchedule α) (model : EpsModel α s)
+def PFODE.sampleEuler (sch : VPLinearSchedule α) (model : EpsModel α s)
     (steps : Nat) (x1 : Tensor α s) : Tensor α s :=
   match steps with
   | 0 => x1
@@ -160,7 +160,7 @@ def pfODESampleEuler (sch : VPLinearSchedule α) (model : EpsModel α s)
       let dt : α := -((1 / n : Rat) : α)
       Fin.foldr n (fun i x =>
         let t : α := (((i.val + 1 : Nat) / n : Rat) : α)
-        eulerStep (pfODERhs sch model) x t dt) x1
+        eulerStep (PFODE.rhs sch model) x t dt) x1
 
 /--
 Real-valued probability-flow Euler step as a `Dynamics.System`.
@@ -169,18 +169,18 @@ At a fixed time and step size, Euler integration is an autonomous discrete updat
 sample, so the trajectory, fixed-point and contraction lemmas of `TorchLean.NN.Dynamics`
 apply.
 -/
-noncomputable def pfODEEulerSystem (sch : VPLinearSchedule ℝ)
+noncomputable def PFODE.eulerSystem (sch : VPLinearSchedule ℝ)
     (model : EpsModel ℝ s) (t dt : ℝ) : Dynamics.System s where
   step := fun x =>
     eulerStep (α := ℝ) (s := s)
-      (pfODERhs (α := ℝ) (s := s) sch model) x t dt
+      (PFODE.rhs (α := ℝ) (s := s) sch model) x t dt
 
 /-- The probability-flow ODE system steps by one explicit Euler step of its right-hand side. -/
-@[simp] theorem pfODEEulerSystem_step (sch : VPLinearSchedule ℝ)
+@[simp] theorem PFODE.eulerSystem_step (sch : VPLinearSchedule ℝ)
     (model : EpsModel ℝ s) (t dt : ℝ) (x : Tensor ℝ s) :
-    (pfODEEulerSystem (s := s) sch model t dt).step x =
+    (PFODE.eulerSystem (s := s) sch model t dt).step x =
       eulerStep (α := ℝ) (s := s)
-        (pfODERhs (α := ℝ) (s := s) sch model) x t dt := by
+        (PFODE.rhs (α := ℝ) (s := s) sch model) x t dt := by
   rfl
 
 end TorchLean.Diffusion

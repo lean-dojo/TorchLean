@@ -20,7 +20,7 @@ boxes, recomputes the IBP and derivative bounds in Lean, and compares the result
 residual intervals with the exported values.
 
 The graph is the network of the certificate's `model` state dict, which must have one input and
-one output, and every sample point must lie in `pinn.domain`. `parseModel_eq_ok` and
+one output, and every sample point must lie in `pinn.domain`. `parseCheckpoint_eq_ok` and
 `checkDomain_sound` prove what these two input checks accept.
 
 Acceptance means that every exported endpoint matches the recomputation within the absolute
@@ -41,10 +41,12 @@ Run (Lean):
 @[expose] public section
 
 
-namespace TorchLean.Examples.PINN.Certificate
+namespace TorchLeanExamples.Verification.PINN.Certificate
+open TorchLean
+open TorchLeanExamples.Verification.PINN.PyTorch.Load
+open TorchLeanExamples.Verification.PINN.PDEParse
 
 open Derivatives
-open Expr
 open CROWN
 open TorchLean.Tensor
 open Lean
@@ -58,35 +60,35 @@ def defaultPath : String :=
 endpoint of Lean's recomputed interval and all four endpoints are finite. -/
 def requireApproxInterval (ctx : String)
     (leanBounds artifactBounds : FloatLib.Numerics.Interval Float) : IO Unit :=
-  if Numeric.approxEq leanBounds.lo artifactBounds.lo (tol := certTol) &&
-      Numeric.approxEq leanBounds.hi artifactBounds.hi (tol := certTol) then
+  if Numeric.isCloseAbs leanBounds.lo artifactBounds.lo (tol := certTol) &&
+      Numeric.isCloseAbs leanBounds.hi artifactBounds.hi (tol := certTol) then
     pure ()
   else
     throw <| IO.userError
       s!"{ctx}: Lean {repr leanBounds} differs from certificate {repr artifactBounds}"
 
 /-- The certificate's network: the state dict under `model`, with one input and one output. -/
-def parseModel (j : Json) : Except String Checkpoint := do
+def parseCheckpoint (j : Json) : Except String Checkpoint := do
   let model ←
     Json.object "PINN certificate" j >>= Json.field "PINN certificate" "model"
   let some state := Checkpoint.ofJson? model
     | throw "PINN certificate.model: expected `layers.<i>.weight` and `layers.<i>.bias` \
         entries of finite numbers with chained widths and a supported `meta.activation`"
-  if state.arch.inputDim = 1 ∧ state.arch.outputDim = 1 then
+  if state.inputDim = 1 ∧ state.outputDim = 1 then
     pure state
   else
     throw s!"PINN certificate.model: expected one input and one output, got \
-      {state.arch.inputDim} and {state.arch.outputDim}"
+      {state.inputDim} and {state.outputDim}"
 
-/-- `parseModel` returns exactly the state dicts under `model` that load and have one input and
+/-- `parseCheckpoint` returns exactly the state dicts under `model` that load and have one input and
 one output. -/
-theorem parseModel_eq_ok {j : Json} {state : Checkpoint} :
-    parseModel j = .ok state ↔
+theorem parseCheckpoint_eq_ok {j : Json} {state : Checkpoint} :
+    parseCheckpoint j = .ok state ↔
       ∃ model, (Json.object "PINN certificate" j >>=
           Json.field "PINN certificate" "model") = .ok model ∧
         Checkpoint.ofJson? model = some state ∧
-        state.arch.inputDim = 1 ∧ state.arch.outputDim = 1 := by
-  unfold parseModel
+        state.inputDim = 1 ∧ state.outputDim = 1 := by
+  unfold parseCheckpoint
   rcases Json.object "PINN certificate" j >>=
       Json.field "PINN certificate" "model" with e | model
   · simp [bind, Except.bind]
@@ -94,7 +96,7 @@ theorem parseModel_eq_ok {j : Json} {state : Checkpoint} :
   rcases Checkpoint.ofJson? model with _ | s
   · simp [throw, throwThe, MonadExceptOf.throw]
   simp only [Option.some.injEq]
-  by_cases hd : s.arch.inputDim = 1 ∧ s.arch.outputDim = 1
+  by_cases hd : s.inputDim = 1 ∧ s.outputDim = 1
   · simp only [hd, and_self, ↓reduceIte, pure, Except.pure, Except.ok.injEq]
     constructor
     · rintro rfl; exact ⟨rfl, hd⟩
@@ -122,7 +124,7 @@ def checkDomain (j : Json) (config : CertificateConfig) : Except String (Float �
     Json.field "PINN certificate" "pinn" >>= Json.object "PINN certificate.pinn"
   let ctx := "PINN certificate.pinn.domain"
   let bounds ← Json.field "PINN certificate.pinn" "domain" po >>=
-    Json.parseFiniteFloatArray "PINN certificate.pinn.domain"
+    Json.finiteFloats "PINN certificate.pinn.domain"
   let [lo, hi] := bounds.toList
     | throw s!"{ctx}: expected [lo, hi], got {bounds.size} entries"
   unless lo ≤ hi do throw s!"{ctx}: lower endpoint {lo} exceeds upper endpoint {hi}"
@@ -138,7 +140,7 @@ theorem checkDomain_sound {j : Json} {config : CertificateConfig} {lo hi : Float
         Json.field "PINN certificate" "pinn" >>=
         Json.object "PINN certificate.pinn") = .ok po ∧
       (Json.field "PINN certificate.pinn" "domain" po >>=
-        Json.parseFiniteFloatArray "PINN certificate.pinn.domain") = .ok #[lo, hi]) ∧
+        Json.finiteFloats "PINN certificate.pinn.domain") = .ok #[lo, hi]) ∧
     lo ≤ hi ∧ ∀ i : Fin config.pointCount,
       lo ≤ Tensor.getScalar config.points i ∧ Tensor.getScalar config.points i ≤ hi := by
   unfold checkDomain at h
@@ -148,7 +150,7 @@ theorem checkDomain_sound {j : Json} {config : CertificateConfig} {lo hi : Float
   · rw [hp] at h
     simp [bind, Except.bind] at h
   rcases hb : Json.field "PINN certificate.pinn" "domain" po >>=
-      Json.parseFiniteFloatArray "PINN certificate.pinn.domain" with e | bounds
+      Json.finiteFloats "PINN certificate.pinn.domain" with e | bounds
   · rw [hp] at h
     simp only [bind, Except.bind] at h hb
     simp [hb] at h
@@ -169,22 +171,22 @@ theorem checkDomain_sound {j : Json} {config : CertificateConfig} {lo hi : Float
     · simp [h1, throw, throwThe, MonadExceptOf.throw] at h
   · simp [throw, throwThe, MonadExceptOf.throw] at h
 
-/-- Replay the certificate at `path`: recompute its bounds and residuals with the network of its
-`model` state dict, print them, and throw on the first value that differs from the certificate. -/
-def verify (path : String) : IO Unit := do
-  let j ← Json.readFile path
+/-- Replay the certificate `j`: recompute its bounds and residuals with the network of its `model`
+state dict, report them through `log`, and throw on the first value that differs from the
+certificate. -/
+def verifyJson (j : Json) (log : String → IO Unit := IO.println) : IO Unit := do
   match parseCertificate j with
   | .error msg => throw <| IO.userError s!"Bad Cert JSON: {msg}"
   | .ok certificate => do
     let config := certificate.config
-    let state ← IO.ofExcept (parseModel j)
+    let state ← IO.ofExcept (parseCheckpoint j)
     let _ ← IO.ofExcept (checkDomain j config)
-    let (G, P) ← IO.ofExcept (Checkpoint.model (α := Float) id state)
+    let (G, P) ← IO.ofExcept (Checkpoint.toGraph (α := Float) id state)
     let D ← IO.ofExcept (ofGraph G P)
     unless D.hasSecond do
       throw <| IO.userError "PINN second-derivative propagation failed: no second tangent graph"
     -- The derivative along the only input coordinate: the direction `1`.
-    let direction : FlatBox Float := FlatBox.ofTensor (Tensor.full [1] 1)
+    let direction : FlatBox Float := ⟨1, Box.point (Tensor.full [1] 1)⟩
     for i in Array.finRange config.pointCount do
       let x := Tensor.getScalar config.points i
       let xs := #[x - config.spacing, x, x + config.spacing]
@@ -193,8 +195,8 @@ def verify (path : String) : IO Unit := do
       let mut secondDerivativeTriplet : Array (FloatLib.Numerics.Interval Float) := #[]
       for xi in xs do
         let center : Tensor Float [1] :=
-          Tensor.dim fun _ => Tensor.scalar xi
-        let xB := FlatBox.lInfBall center config.radius
+          Tensor.stackLeading fun _ => Tensor.scalar xi
+        let xB := FlatBox.linfBox center (Tensor.full [1] config.radius)
         let boxes := Op.runIBP D.graph D.payload (Op.inputSeeds D.graph [xB, direction])
         solutionTriplet := solutionTriplet.push
           (← IO.ofExcept (outputInterval "PINN IBP failed" D.graph boxes 0))
@@ -213,14 +215,17 @@ def verify (path : String) : IO Unit := do
               throw <| IO.userError <|
                 s!"PINN certificate u_bounds missing index {i.1} " ++
                 s!"(size={certificate.solutionBounds.size})"
-        if !Numeric.approxEq x artifactBounds.point (tol := certTol) then
+        if !Numeric.isCloseAbs x artifactBounds.point (tol := certTol) then
           throw <| IO.userError <|
             s!"PINN certificate point mismatch at index {i.1}: " ++
             s!"Lean {x}, certificate {artifactBounds.point}"
         requireApproxInterval s!"u(x-h) mismatch at x={x}" previous artifactBounds.previous
         requireApproxInterval s!"u(x) mismatch at x={x}" center artifactBounds.center
         requireApproxInterval s!"u(x+h) mismatch at x={x}" next artifactBounds.next
-        let residual := finiteDifferenceResidual previous center next config.spacing
+        let some residual := finiteDifferenceResidual? previous center next config.spacing
+          | throw <| IO.userError <|
+              s!"PINN finite-difference residual at x={x}: no finite enclosure with spacing " ++
+                s!"{config.spacing}"
         let artifactResidual ←
           match certificate.residualBounds[i.1]? with
           | some bounds => pure bounds
@@ -243,7 +248,7 @@ def verify (path : String) : IO Unit := do
           match parseExpr (fun _ => none) config.pde with
           | .ok e => pure e
           | .error msg => throw <| IO.userError s!"PINN PDE parse failed: {msg}"
-        let prims ←
+        let prims : PDEAST.PrimitiveBounds ←
           match solutionTriplet[1]?, derivativeTriplet[1]?, secondDerivativeTriplet[1]? with
           | some solution, some derivative, some secondDerivative =>
             pure
@@ -254,20 +259,20 @@ def verify (path : String) : IO Unit := do
                 d2uY := none }
           | _, _, _ => throw <| IO.userError "PINN derivative samples are incomplete"
         let pdeResidual ←
-          match eval prims pdeParsed with
+          match pdeParsed.eval PDEAST.isResidualOp prims.get? with
           | some residual => pure residual
           | none =>
               throw <| IO.userError
-                (s!"PINN PDE '{config.pde}' evaluation failed " ++
-                  "because required primitives are missing")
+                (s!"PINN PDE '{config.pde}' evaluation failed: a primitive is missing, " ++
+                  "or a bound is not a finite interval")
         let (residualLower, residualUpper) := pdeResidual
         requireApproxInterval s!"derivative residual mismatch at x={x}"
           { lo := residualLower, hi := residualUpper } derivativeArtifact
-        IO.println
+        log
           s!"Residual R(x) from PDE '{config.pde}': [{residualLower},{residualUpper}]"
         match derivativeTriplet[0]?, derivativeTriplet[1]?, derivativeTriplet[2]? with
         | some previousDerivative, some centerDerivative, some nextDerivative =>
-          IO.println <|
+          log <|
             s!"u'(x-h)∈[{previousDerivative.lo},{previousDerivative.hi}], " ++
             s!"u'(x)∈[{centerDerivative.lo},{centerDerivative.hi}], " ++
             s!"u'(x+h)∈[{nextDerivative.lo},{nextDerivative.hi}]"
@@ -275,12 +280,16 @@ def verify (path : String) : IO Unit := do
         match secondDerivativeTriplet[0]?, secondDerivativeTriplet[1]?,
             secondDerivativeTriplet[2]? with
         | some previousSecond, some centerSecond, some nextSecond =>
-          IO.println <|
+          log <|
             s!"u''(x-h)∈[{previousSecond.lo},{previousSecond.hi}], " ++
             s!"u''(x)∈[{centerSecond.lo},{centerSecond.hi}], " ++
             s!"u''(x+h)∈[{nextSecond.lo},{nextSecond.hi}]"
         | _, _, _ => pure ()
       | _, _, _ => throw <| IO.userError "unexpected number of PINN stencil samples"
-    IO.println "PINN artifact replay matched Lean's recomputed residual bounds."
+    log "PINN artifact replay matched Lean's recomputed residual bounds."
 
-end TorchLean.Examples.PINN.Certificate
+/-- Replay the certificate at `path` with `verifyJson`, printing the report. -/
+def verify (path : String) : IO Unit := do
+  verifyJson (← Json.readFile path)
+
+end TorchLeanExamples.Verification.PINN.Certificate

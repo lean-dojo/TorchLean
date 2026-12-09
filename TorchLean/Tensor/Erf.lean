@@ -26,7 +26,7 @@ hence `-1 < erf x < 1`.
 From `erf` it defines the complementary function `erfc`, the scaled `erfcx`, the inverse `erfinv`,
 the standard normal distribution function `ndtr` and its inverse `ndtri`. It proves that `erf`,
 `erfc`, `erfcx` and `ndtr` are smooth, the derivative of `erfc`, that `erf` maps onto `(-1, 1)`
-(`erf_surjOn`), that `erfinv` inverts `erf` there and is its left inverse everywhere
+(`mem_range_erf`), that `erfinv` inverts `erf` there and is its left inverse everywhere
 (`erf_erfinv`, `erfinv_erf`), and the same two facts for `ndtri` and `ndtr` on `(0, 1)`. By the
 inverse function theorem `erfinv` is smooth on `(-1, 1)` and `ndtri` on `(0, 1)`.
 
@@ -34,12 +34,12 @@ Our `erf` is DLMF equation 7.2.1, written by hand. We proved the facts above wit
 calculus, the limit at `+∞` from the Gaussian integral `integral_gaussian_Ioi`. No binary format in
 the library computes it. `Erf` has instances for `ℝ` (this `erf`) and for dual numbers over a type
 that has one, and none for `Float`, `Float32` or a configured binary format
-(`TorchLean.Tensor.ConfiguredBinary`). A binary32 run refuses `torch.erf` and the exact GELU, and
-`lax.erf` (`test_error_function_needs_an_implementation` in `scripts/checks/test_ir_capture.py` and
-in `scripts/checks/ir_capture_jax.py`). The one approximation is the `Float` erf of the parity test
+(`TorchLean.Tensor.ConfiguredBinary`). A binary32 run does not support `torch.erf`, the exact GELU
+or `lax.erf`. The one approximation is the `Float` erf of the parity test
 `TorchLeanTest/Interop/IRPyTorch.lean`, the series of DLMF equation 7.6.2 summed to `n = 128`, with
-`2 / √π` rounded to `1.1283791670955126`, and `±1` where `|x| ≥ 6`. The test compares the exact GELU
-through it with `torch.nn.functional.gelu` in binary64, to a relative `1e-12` at `±1` and `±30`.
+`2 / √π` rounded to `1.1283791670955126`, and `±1` where `|x| ≥ 6`. The test compares the exact
+GELU through it with `torch.nn.functional.gelu` in binary64, to a relative `1e-12` at `±1` and
+`±30`.
 
 ## References
 
@@ -188,14 +188,15 @@ theorem contDiff_ndtr : ContDiff ℝ ∞ ndtr :=
   (contDiff_const.add (contDiff_erf.comp (contDiff_id.div_const √2))).div_const 2
 
 /-- The error function takes every value of `(-1, 1)`. -/
-theorem erf_surjOn (y : ℝ) (hy : y ∈ Ioo (-1 : ℝ) 1) : y ∈ range erf := by
+theorem mem_range_erf (y : ℝ) (hy : y ∈ Ioo (-1 : ℝ) 1) :
+    y ∈ range erf := by
   obtain ⟨b, hb⟩ := (tendsto_erf_atTop.eventually (lt_mem_nhds hy.2)).exists
   obtain ⟨a, ha⟩ := (tendsto_erf_atBot.eventually (gt_mem_nhds hy.1)).exists
   exact intermediate_value_univ a b continuous_erf ⟨ha.le, hb.le⟩
 
 /-- `erfinv` inverts `erf` on `(-1, 1)`. -/
 theorem erf_erfinv {y : ℝ} (hy : y ∈ Ioo (-1 : ℝ) 1) : erf (erfinv y) = y :=
-  Function.invFun_eq (erf_surjOn y hy)
+  Function.invFun_eq (mem_range_erf y hy)
 
 /-- `erfinv` is a left inverse of `erf` everywhere. -/
 theorem erfinv_erf (x : ℝ) : erfinv (erf x) = x :=
@@ -205,7 +206,7 @@ theorem erfinv_erf (x : ℝ) : erfinv (erf x) = x :=
 inverse function theorem gives for `erf` at `a`, where the slope `2 / √π exp (-a²)` is positive,
 and that local inverse is as smooth as `erf`. -/
 theorem contDiffAt_erfinv {y : ℝ} (hy : y ∈ Ioo (-1 : ℝ) 1) : ContDiffAt ℝ ∞ erfinv y := by
-  obtain ⟨a, rfl⟩ := erf_surjOn y hy
+  obtain ⟨a, rfl⟩ := mem_range_erf y hy
   have hd : 2 / √π * exp (-a ^ 2) ≠ 0 := by positivity
   have hf : ContDiffAt ℝ ∞ erf a := contDiff_erf.contDiffAt
   have hf' := (hasDerivAt_erf a).hasFDerivAt_equiv hd
@@ -224,7 +225,8 @@ theorem ndtr_ndtri {p : ℝ} (hp : p ∈ Ioo (0 : ℝ) 1) : ndtr (ndtri p) = p :
 /-- `ndtri` is a left inverse of `ndtr` everywhere. -/
 theorem ndtri_ndtr (x : ℝ) : ndtri (ndtr x) = x := by
   have h2 : (√2 : ℝ) ≠ 0 := by positivity
-  rw [ndtri, ndtr, show 2 * ((1 + erf (x / √2)) / 2) - 1 = erf (x / √2) by ring, erfinv_erf,
+  rw [ndtri, ndtr, show 2 * ((1 + erf (x / √2)) / 2) - 1 =
+      erf (x / √2) by ring, erfinv_erf,
     mul_div_cancel₀ _ h2]
 
 /-- `ndtri` is smooth on `(0, 1)`, where `2 p - 1` stays in `(-1, 1)`. -/

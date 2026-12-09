@@ -9,7 +9,7 @@ module
 /-!
 # Reinforcement-Learning Environments
 
-A small, proof-friendly environment interface modeled on Gym/Gymnasium. `reset` returns an initial
+A small pure environment interface modeled on Gym/Gymnasium. `reset` returns an initial
 observation and state, and `stepGym` returns `(observation, reward, terminated, truncated, state)`.
 Helper functions build array-backed state traces and transition rollouts from an action sequence,
 applying every action in turn without stopping at a terminated or truncated step.
@@ -22,9 +22,12 @@ We wrote it by hand from Gymnasium's `Env.reset` and `Env.step`. Their `reset` t
 `initialState`, Sutton and Barto's reset "to a standard starting state". A seed would have nothing
 to act on, since `step` is a function and any randomness has to live in the latent state. That
 state also fills the slot where Gymnasium returns `info`, in `reset` and in `stepGym`.
-`StepResult.done` is Gymnasium's end-of-episode test, `terminated or truncated`. Gym v0.26
-took the single `done` out of the step result in favor of those two flags, and `StepResult` keeps
-both, each false by default.
+Gym v0.26 took the single `done` out of the step result in favor of `terminated` and `truncated`,
+because they answer two questions: whether the environment resets, and whether a value target may
+bootstrap from the next state. `EpisodeBoundary` holds the two flags, and every step, observation,
+replay and PPO record extends it. `EpisodeBoundary.isDone`, `terminated or truncated`, is
+Gymnasium's end-of-episode test and decides the reset; `terminated` alone is the mask of the
+bootstrap term, since a step cut off by a time limit still has a next state with a value.
 
 References:
 - Gymnasium API reference for `Env.reset` and `Env.step` (`terminated` vs `truncated`):
@@ -45,23 +48,35 @@ namespace RL
 universe u v w z
 variable {State : Type u} {Action : Type v} {Observation : Type w} {Reward : Type z}
 
-/-- Result of stepping an environment from one state with one action. -/
-structure StepResult (State : Type u) (Reward : Type v) where
+/-- How a step ends its episode, Gymnasium's `terminated` and `truncated` flags. Both may hold, as
+at a termination on the last step a time limit allows (`TorchLean.RL.Boundary.Contract` can
+reject that pair at an external boundary). -/
+structure EpisodeBoundary where
+  /-- The next state is terminal: targets drop its value, the mask of the bootstrap term. -/
+  terminated : Bool
+  /-- The episode was cut off from outside, by a time limit for example: the environment resets,
+  and targets still bootstrap from the next state. -/
+  truncated : Bool
+  deriving Repr, DecidableEq, Inhabited
+
+/-- Whether the episode ends at this step, Gymnasium's `terminated or truncated`: the environment
+resets and returns and advantages stop there. -/
+def EpisodeBoundary.isDone (b : EpisodeBoundary) : Bool :=
+  b.terminated || b.truncated
+
+/-- Result of stepping an environment from one state with one action. Both flags of the boundary
+are false unless the step sets them. -/
+structure StepResult (State : Type u) (Reward : Type v) extends EpisodeBoundary where
   /-- Next latent state. -/
   state : State
   /-- Immediate reward. -/
   reward : Reward
-  /-- Task-defined terminal flag. -/
-  terminated : Bool := false
-  /-- Time-limit / truncation flag. -/
-  truncated : Bool := false
-
-/-- Gymnasium-style `done` flag: an episode is done if it is terminated or truncated. -/
-def StepResult.done (r : StepResult State Reward) : Bool :=
-  r.terminated || r.truncated
+  terminated := false
+  truncated := false
 
 /-- Rollout record that stores observations on both sides of a step. -/
-structure ObservedTransition (Observation : Type u) (Action : Type v) (Reward : Type w) where
+structure ObservedTransition (Observation : Type u) (Action : Type v) (Reward : Type w)
+    extends EpisodeBoundary where
   /-- Observation before the action. -/
   observation : Observation
   /-- Action taken. -/
@@ -70,10 +85,6 @@ structure ObservedTransition (Observation : Type u) (Action : Type v) (Reward : 
   reward : Reward
   /-- Observation after the step. -/
   nextObservation : Observation
-  /-- Task-defined terminal flag. -/
-  terminated : Bool
-  /-- Time-limit / truncation flag. -/
-  truncated : Bool
 
 /-- Pure Gym-style environment over a latent state that each step takes and returns. -/
 structure Env (State : Type u) (Action : Type v) (Observation : Type w) (Reward : Type z) where
@@ -129,8 +140,7 @@ def Env.rollout (env : Env State Action Observation Reward) (actions : Array Act
         action := action
         reward := out.reward
         nextObservation := env.observe out.state
-        terminated := out.terminated
-        truncated := out.truncated }
+        toEpisodeBoundary := out.toEpisodeBoundary }
 
 /-- Environment with an invariant and an action-validity predicate. -/
 structure SafeEnv (State : Type u) (Action : Type v) (Observation : Type w) (Reward : Type z) where

@@ -13,6 +13,7 @@ public import TorchLean.Tensor.ShapeChange
 public import TorchLean.Tensor.Arithmetic
 public import TorchLean.Tensor.Rep.Traversal
 public import Mathlib.Logic.Equiv.Prod
+public import TorchLean.Tensor.Reduce.ReduceOrder
 
 /-!
 # Reductions
@@ -21,29 +22,34 @@ public import Mathlib.Logic.Equiv.Prod
 is one left fold over the entries of its fiber, in row-major order of `x` (listed axes in
 increasing index, whatever their order in `dims`), so a reduction over several axes is one flat
 fold, whose rounding can differ from that of a chain of one-axis reductions.
-Sums and products start from their seed, and `max` and `min` from the first entry of the fiber,
-which they then visit again, as `Softmax.maxVec` does.
+Sums and products start from their seed, and `max` and `min`, which have none, from the first entry
+of the fiber through the others, as `Softmax.maxVec` does, so every order reads each entry once.
 The step of `max` and `min` is `TorchLean.Context.maximum` and `TorchLean.Context.minimum`, IEEE
 754-2019 9.6 `maximum` and `minimum` in a binary format, `Float` and `Float32` included: a fiber
-with a NaN gives its first NaN, quieted, and `+0` is above `-0` in either order.
+of two or more entries with a NaN gives its first NaN, quieted, and `+0` is above `-0` in either
+order. A fiber of one entry gives that entry, a signaling NaN included.
 `sum x` is the one entry of the sum over every axis: every entry of `x` added to zero in row-major
-order.
+order. `prod x` is the one entry of the product over every axis, every entry multiplied into one.
+`reduce`, `sum`, `prod`, `dot` and `mean` take a reduction order (`ReduceOrder`) as their last
+argument, the left fold by default. Another order folds each fiber with that order's tree
+(`ReduceOrder.fold`), from the same seed, or, without one, folds `Option.merge` of the step from
+`none` over the entries, so the tree's start leaf adds nothing; `TorchLean/Tensor/Reduce/Order.lean`
+states where the order does not change the result.
 
 The reductions are folds we wrote by hand. At a tie of `-0` and `0` torch 2.8.0 keeps one of the
 two, the first in `torch.amax` (`[-0, 0]` gives `-0`) and the last in a full `torch.max` (`[0, -0]`
 gives `-0`), and we give `0` in both orders. Empty fibers sum to `0` and multiply to `1` in both.
 Where `torch.amax` raises on one, `reduce .max` and `.min` take a proof `h` that the listed axes are
-nonempty. The capture test `test_reductions_are_one_node` in
-`scripts/checks/ir_capture_pytorch_operators.py` compares `torch.amax`, `torch.amin`, `sum`,
-`prod` and `mean` over several axes with eager PyTorch.
+nonempty.
 
 * `Shape.sortedAxes`, `Shape.selectAxes`, `Shape.keepAxes` and `Shape.reduce` are the listed axes,
   their shape, the shape with extent one along them, and the output shape.
 * `Shape.reduceSource` is the input coordinate read at an output coordinate and a coordinate of
   the reduced axes.
 * `reduce_sum_apply`, `reduce_prod_apply`, `reduce_max_apply` and `reduce_min_apply` read an
-  output entry as its fold. `reduce_sum_finRange_apply` reads a sum over every axis as the flat
-  fold of its input, and `sum_eq_foldl` reads `sum` as that fold. A sum over one axis, cast
+  output entry as its fold. `reduce_finRange_apply_of_seed` reads a reduction with a seed over every
+  axis as the flat fold of its input from that seed, and `sum_eq_foldl` and `prod_eq_foldl` read
+  `sum` and `prod` as that fold. A sum over one axis, cast
   to the shape without that axis (`Shape.reduce_singleton`), is read in
   `TorchLean.Tensor.Reduce.Backward`.
 * `maxAbs`, `Tensor.all` and `Tensor.dot` fold every entry, and the row-major fold `foldl` is
@@ -51,7 +57,7 @@ nonempty. The capture test `test_reductions_are_one_node` in
   each sum once by the size of its fiber.
 * `Coord.axisEquiv` separates the index along one axis from the indices along the
   others, and `Coord.setEquiv` does the same for `shape.set axis count`, the shape with extent
-  `count` at that axis. `TorchLean.Tensor.reduceDimWith` applies an aggregator that is not a
+  `count` at that axis. `TorchLean.Tensor.reduceAxisWith` applies an aggregator that is not a
   `ReduceOp`, such as a directed-rounding sum or `maxAbs`, to the vectors along one axis.
 -/
 
@@ -337,6 +343,20 @@ theorem reduce_finRange (s : Shape) : s.reduce (List.finRange s.rank) false = []
 
 end TorchLean.Shape
 
+namespace TorchLean.Loss
+
+/--
+Reduction mode for losses that start as elementwise tensors.
+
+PyTorch analogy: `reduction="mean"` or `reduction="sum"`.
+-/
+inductive Reduction where
+  | mean
+  | sum
+  deriving Repr, DecidableEq
+
+end TorchLean.Loss
+
 namespace TorchLean.Tensor
 
 /-! ## The reduction -/
@@ -354,7 +374,7 @@ inductive ReduceOp
   deriving DecidableEq, Repr
 
 /-- The scalar step of a reduction and its seed. A reduction without a seed starts from the first
-entry of the fiber. -/
+entry of the fiber and steps through the others, so no entry is read twice. -/
 class ReduceOp.Scalar (op : ReduceOp) (α : Type) where
   /-- One step of the fold. -/
   step : α → α → α
@@ -370,30 +390,30 @@ instance ReduceOp.scalarProd {α : Type} [Mul α] [One α] : ReduceOp.Scalar .pr
   ⟨(· * ·), some 1⟩
 
 /-- A maximum takes `Context.maximum`, IEEE maximum in a binary format, with no seed. -/
-instance ReduceOp.scalarMax {α : Type} [Context α] : ReduceOp.Scalar .max α :=
+instance ReduceOp.scalarMax {α : Type} [Algebraic α] : ReduceOp.Scalar .max α :=
   ⟨Context.maximum, none⟩
 
 /-- A minimum takes `Context.minimum`, IEEE minimum in a binary format, with no seed. -/
-instance ReduceOp.scalarMin {α : Type} [Context α] : ReduceOp.Scalar .min α :=
+instance ReduceOp.scalarMin {α : Type} [Algebraic α] : ReduceOp.Scalar .min α :=
   ⟨Context.minimum, none⟩
 
 /-- The seed of a sum is zero. -/
-@[simp] theorem ReduceOp.seed_sum {α : Type} [Add α] [Zero α] :
+@[simp] theorem ReduceOp.Scalar.seed_sum {α : Type} [Add α] [Zero α] :
     ReduceOp.Scalar.seed (op := .sum) (α := α) = some 0 :=
   rfl
 
 /-- The seed of a product is one. -/
-@[simp] theorem ReduceOp.seed_prod {α : Type} [Mul α] [One α] :
+@[simp] theorem ReduceOp.Scalar.seed_prod {α : Type} [Mul α] [One α] :
     ReduceOp.Scalar.seed (op := .prod) (α := α) = some 1 :=
   rfl
 
 /-- A maximum has no seed. -/
-@[simp] theorem ReduceOp.seed_max {α : Type} [Context α] :
+@[simp] theorem ReduceOp.Scalar.seed_max {α : Type} [Algebraic α] :
     ReduceOp.Scalar.seed (op := .max) (α := α) = none :=
   rfl
 
 /-- A minimum has no seed. -/
-@[simp] theorem ReduceOp.seed_min {α : Type} [Context α] :
+@[simp] theorem ReduceOp.Scalar.seed_min {α : Type} [Algebraic α] :
     ReduceOp.Scalar.seed (op := .min) (α := α) = none :=
   rfl
 
@@ -401,73 +421,123 @@ section
 
 variable {α : Type} [Storage α] {s : Shape}
 
-/-- Reduce `x` over the axes `dims` with `op`. Each output entry is one left fold of the step of
-`op` over the entries of its fiber in row-major order of `x`, from the seed of `op`, or else from
-the first entry of the fiber, which the fold then visits again. A reduction without a seed needs
-every listed axis nonempty. `keepdim` keeps the listed axes with extent one. -/
+/-- Reduce `x` over the axes `dims` with `op`, in the order `order`. Each output entry folds the
+step of `op` over the entries of its fiber, numbered in row-major order of `x`, each once: from the
+seed of `op`, or for an `op` without one from the first entry of the fiber through the others. In
+the left fold, the default, that is one loop over the entries in index order. Another order folds
+them with `order.fold`, and without a seed it folds `Option.merge` of the step from `none` over the
+entries, so the tree's start leaf contributes nothing. A reduction without a seed needs every
+listed axis nonempty. `keepdim` keeps the listed axes with extent one. -/
 def reduce (op : ReduceOp) [ReduceOp.Scalar op α] (x : Tensor α s) (dims : List (Fin s.rank))
     (keepdim : Bool)
     (h : (ReduceOp.Scalar.seed (op := op) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d := by
-      simp) :
+      simp)
+    (order : ReduceOrder := .leftFold) :
     Tensor α (s.reduce dims keepdim) :=
-  Rep.ofFn fun o =>
+  match order with
+  | .leftFold => Tensor.ofCoordFn fun o =>
     let value := fun i : Fin (Shape.size (s.selectAxes dims)) =>
       x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))
     match hs : ReduceOp.Scalar.seed (op := op) (α := α) with
     | some seed =>
         (List.finRange _).foldl (fun acc i => ReduceOp.Scalar.step (op := op) acc (value i)) seed
     | none =>
-        (List.finRange _).foldl (fun acc i => ReduceOp.Scalar.step (op := op) acc (value i))
+        (List.finRange (Shape.size (s.selectAxes dims) - 1)).foldl
+          (fun acc (i : Fin (Shape.size (s.selectAxes dims) - 1)) =>
+            ReduceOp.Scalar.step (op := op) acc (value ⟨i + 1, Nat.add_lt_of_lt_sub i.2⟩))
           (value ⟨0, Shape.size_selectAxes_pos (h (by simp [hs]))⟩)
+  | order => Tensor.ofCoordFn fun o =>
+    let value := fun i : Fin (Shape.size (s.selectAxes dims)) =>
+      x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))
+    match hs : ReduceOp.Scalar.seed (op := op) (α := α) with
+    | some seed => order.fold _ (ReduceOp.Scalar.step (op := op)) seed value
+    | none =>
+        (order.fold _ (Option.merge (ReduceOp.Scalar.step (op := op))) none
+          fun i => some (value i)).getD (value ⟨0, Shape.size_selectAxes_pos (h (by simp [hs]))⟩)
 
-/-- An entry of a sum over `dims` adds the entries of its fiber to zero in row-major order. -/
+/-- In the left fold, an entry of a sum over `dims` adds the entries of its fiber to zero in
+row-major order. -/
 @[simp] theorem reduce_sum_apply [Add α] [Zero α] (x : Tensor α s) (dims : List (Fin s.rank))
     (keepdim : Bool)
     (h : (ReduceOp.Scalar.seed (op := .sum) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d)
     (o : (s.reduce dims keepdim).Coord) :
-    reduce .sum x dims keepdim h o =
+    (reduce .sum x dims keepdim h) o =
       (List.finRange (Shape.size (s.selectAxes dims))).foldl
         (fun acc i => acc + x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))) 0 :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of a product over `dims` multiplies the entries of its fiber into one in row-major
-order. -/
+/-- In the left fold, an entry of a product over `dims` multiplies the entries of its fiber into one
+in row-major order. -/
 @[simp] theorem reduce_prod_apply [Mul α] [One α] (x : Tensor α s) (dims : List (Fin s.rank))
     (keepdim : Bool)
     (h : (ReduceOp.Scalar.seed (op := .prod) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d)
     (o : (s.reduce dims keepdim).Coord) :
-    reduce .prod x dims keepdim h o =
+    (reduce .prod x dims keepdim h) o =
       (List.finRange (Shape.size (s.selectAxes dims))).foldl
         (fun acc i => acc * x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))) 1 :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of a maximum over `dims` folds `Context.maximum` over the entries of its fiber in
-row-major order, starting from the first entry. -/
+/-- In the left fold, an entry of a maximum over `dims` starts from the first entry of its fiber
+and folds `Context.maximum` with the others in row-major order. -/
 @[simp] theorem reduce_max_apply [Context α] (x : Tensor α s) (dims : List (Fin s.rank))
     (keepdim : Bool)
     (h : (ReduceOp.Scalar.seed (op := .max) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d)
     (o : (s.reduce dims keepdim).Coord) :
-    reduce .max x dims keepdim h o =
-      (List.finRange (Shape.size (s.selectAxes dims))).foldl
-        (fun acc i =>
-          Context.maximum acc (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))))
+    (reduce .max x dims keepdim h) o =
+      (List.finRange (Shape.size (s.selectAxes dims) - 1)).foldl
+        (fun acc (i : Fin (Shape.size (s.selectAxes dims) - 1)) =>
+          Context.maximum acc (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize
+            ⟨i + 1, Nat.add_lt_of_lt_sub i.2⟩))))
         (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize
           ⟨0, Shape.size_selectAxes_pos (h rfl)⟩))) :=
-  Rep.get_ofFn _ o
+  Tensor.get_ofCoordFn _ o
 
-/-- An entry of a minimum over `dims` folds `Context.minimum` over the entries of its fiber in
-row-major order, starting from the first entry. -/
+/-- In the left fold, an entry of a minimum over `dims` starts from the first entry of its fiber
+and folds `Context.minimum` with the others in row-major order. -/
 @[simp] theorem reduce_min_apply [Context α] (x : Tensor α s) (dims : List (Fin s.rank))
     (keepdim : Bool)
     (h : (ReduceOp.Scalar.seed (op := .min) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d)
     (o : (s.reduce dims keepdim).Coord) :
-    reduce .min x dims keepdim h o =
+    (reduce .min x dims keepdim h) o =
+      (List.finRange (Shape.size (s.selectAxes dims) - 1)).foldl
+        (fun acc (i : Fin (Shape.size (s.selectAxes dims) - 1)) =>
+          Context.minimum acc (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize
+            ⟨i + 1, Nat.add_lt_of_lt_sub i.2⟩))))
+        (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize
+          ⟨0, Shape.size_selectAxes_pos (h rfl)⟩))) :=
+  Tensor.get_ofCoordFn _ o
+
+/-- Where `Context.maximum` keeps a value with itself, as the real `max` does, an entry of a
+maximum over `dims` is also the fold of `Context.maximum` over every entry of its fiber from the
+first one. -/
+theorem reduce_max_apply_of_maximum_self [Context α] (hself : ∀ a : α, Context.maximum a a = a)
+    (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool)
+    (h : (ReduceOp.Scalar.seed (op := .max) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d)
+    (o : (s.reduce dims keepdim).Coord) :
+    (reduce .max x dims keepdim h) o =
+      (List.finRange (Shape.size (s.selectAxes dims))).foldl
+        (fun acc i =>
+          Context.maximum acc (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))))
+        (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize
+          ⟨0, Shape.size_selectAxes_pos (h rfl)⟩))) := by
+  rw [reduce_max_apply, TorchLean.List.foldl_finRange_of_pos (Shape.size_selectAxes_pos (h rfl)),
+    hself]
+
+/-- Where `Context.minimum` keeps a value with itself, as the real `min` does, an entry of a
+minimum over `dims` is also the fold of `Context.minimum` over every entry of its fiber from the
+first one. -/
+theorem reduce_min_apply_of_minimum_self [Context α] (hself : ∀ a : α, Context.minimum a a = a)
+    (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool)
+    (h : (ReduceOp.Scalar.seed (op := .min) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d)
+    (o : (s.reduce dims keepdim).Coord) :
+    (reduce .min x dims keepdim h) o =
       (List.finRange (Shape.size (s.selectAxes dims))).foldl
         (fun acc i =>
           Context.minimum acc (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize i))))
         (x (s.reduceSource dims keepdim o (Shape.Coord.unlinearize
-          ⟨0, Shape.size_selectAxes_pos (h rfl)⟩))) :=
-  Rep.get_ofFn _ o
+          ⟨0, Shape.size_selectAxes_pos (h rfl)⟩))) := by
+  rw [reduce_min_apply, TorchLean.List.foldl_finRange_of_pos (Shape.size_selectAxes_pos (h rfl)),
+    hself]
 
 /-! ## Sums as reductions -/
 
@@ -486,28 +556,61 @@ theorem foldl_finRange_congr {β : Type} {t u : Shape} (h : t = u) (f : β → t
   have hfg' : f = g := funext fun a => funext fun c => hfg a c c fun _ => rfl
   rw [hfg']
 
+/-- A fold over the indices of a vector is the fold over its coordinates. -/
+theorem foldl_finRange_size_singleton {β : Type} (n : Nat) (f : β → Fin n → β) (b : β) :
+    (List.finRange n).foldl f b =
+      (List.finRange (Shape.size [n])).foldl
+        (fun a i => f a (Shape.Coord.unlinearize i : Shape.Coord [n]).1) b := by
+  rw [← Fin.foldl_eq_finRange_foldl, ← Fin.foldl_eq_finRange_foldl]
+  have size : Shape.size [n] = n := by simp [Shape.size]
+  rw [Fin.foldl_congr size]
+  congr 1
+  funext a i
+  congr 1
+  apply Fin.ext
+  simp [Shape.Coord.unlinearize_eq_unlinearizeFast, Shape.Coord.unlinearizeFast]
+  rfl
 
-/-- An entry of a sum over every axis adds every entry of `x` to zero in row-major order, at any
-output coordinate and with or without `keepdim`. -/
-theorem reduce_sum_finRange_apply [Add α] [Zero α] (x : Tensor α s) (keepdim : Bool)
-    (h : (ReduceOp.Scalar.seed (op := .sum) (α := α)).isNone →
+
+/-- An entry of a reduction with a seed over every axis folds its step over every entry of `x` from
+that seed in row-major order, at any output coordinate and with or without `keepdim`. -/
+theorem reduce_finRange_apply_of_seed {op : ReduceOp} [ReduceOp.Scalar op α] {seed : α}
+    (hseed : ReduceOp.Scalar.seed (op := op) (α := α) = some seed) (x : Tensor α s)
+    (keepdim : Bool)
+    (h : (ReduceOp.Scalar.seed (op := op) (α := α)).isNone →
       ∀ d ∈ List.finRange s.rank, 0 < s.extent d)
     (o : (s.reduce (List.finRange s.rank) keepdim).Coord) :
-    reduce .sum x (List.finRange s.rank) keepdim h o = Tensor.foldl (· + ·) 0 x := by
-  rw [reduce_sum_apply, Rep.foldl_eq_fin_foldl, Fin.foldl_eq_finRange_foldl]
-  simp only [Rep.getFlat_eq_get]
+    (reduce op x (List.finRange s.rank) keepdim h) o =
+      Tensor.foldl (ReduceOp.Scalar.step (op := op)) seed x := by
+  have happly : (reduce op x (List.finRange s.rank) keepdim h) o =
+      (List.finRange (Shape.size (s.selectAxes (List.finRange s.rank)))).foldl
+        (fun acc i => ReduceOp.Scalar.step (op := op) acc
+          (x (s.reduceSource (List.finRange s.rank) keepdim o (Shape.Coord.unlinearize i))))
+        seed := by
+    simp only [reduce, Tensor.get_ofCoordFn]
+    split <;> simp_all
+  rw [happly, Tensor.foldl_eq_fin_foldl, Fin.foldl_eq_finRange_foldl]
+  simp only [Tensor.getFlat_eq_get]
   refine foldl_finRange_congr s.selectAxes_finRange
-    (fun a r => a + x (s.reduceSource (List.finRange s.rank) keepdim o r)) (fun a c => a + x c)
-    ?_ 0
+    (fun a r => ReduceOp.Scalar.step (op := op) a
+      (x (s.reduceSource (List.finRange s.rank) keepdim o r)))
+    (fun a c => ReduceOp.Scalar.step (op := op) a (x c)) ?_ seed
   intro a r c hrc
-  show a + x _ = a + x _
   have hsrc : s.reduceSource (List.finRange s.rank) keepdim o r = c := by
     apply Shape.Coord.ext_index
     intro k hk
     rw [Shape.index_reduceSource, dite_eq_left hk, ite_eq_left (List.mem_finRange _),
       Shape.sortedAxes_finRange, List.idxOf_finRange]
     exact hrc k
-  rw [hsrc]
+  simp only [hsrc]
+
+/-- An entry of a sum over every axis adds every entry of `x` to zero in row-major order. -/
+theorem reduce_sum_finRange_apply [Add α] [Zero α] (x : Tensor α s) (keepdim : Bool)
+    (h : (ReduceOp.Scalar.seed (op := .sum) (α := α)).isNone →
+      ∀ d ∈ List.finRange s.rank, 0 < s.extent d)
+    (o : (s.reduce (List.finRange s.rank) keepdim).Coord) :
+    (reduce .sum x (List.finRange s.rank) keepdim h) o = Tensor.foldl (· + ·) 0 x :=
+  reduce_finRange_apply_of_seed rfl x keepdim h o
 
 
 /-- A map of scalars that preserves zero and addition commutes with a sum over any axes. -/
@@ -515,7 +618,7 @@ theorem map_reduce_sum {β : Type} [Storage β] [Add α] [Zero α] [Add β] [Zer
     (zero : f 0 = 0) (add : ∀ a b, f (a + b) = f a + f b) (x : Tensor α s)
     (dims : List (Fin s.rank)) (keepdim : Bool) :
     map f (reduce .sum x dims keepdim) = reduce .sum (map f x) dims keepdim := by
-  refine Rep.ext fun o => ?_
+  refine Tensor.ext fun o => ?_
   simp only [Tensor.map_apply, reduce_sum_apply]
   rw [← zero]
   refine (List.foldl_hom f fun a i => ?_).symm
@@ -547,21 +650,19 @@ def maxAbs {α : Type} [TorchLean.Storage α] [MathFunctions α] [BEq α] [Max �
 @[simp] theorem foldl_scalar {α β : Type} [TorchLean.Storage α]
     (f : β → α → β) (init : β) (value : α) :
     foldl f init (Tensor.scalar value) = f init value := by
-  rw [Tensor.Rep.foldl_eq_data_foldl]
-  simp only [Tensor.scalar, Tensor.Rep.data, Tensor.Rep.ofFn,
-    Tensor.Rep.ofFlatFn, TorchLean.Storage.toArray_ofFn]
+  rw [Tensor.foldl_eq_toArray_foldl]
+  simp only [Tensor.scalar, Tensor.toArray, Tensor.ofCoordFn,
+    Tensor.ofFlatFn, TorchLean.Storage.toArray_ofFn]
   rw [← Array.foldl_toList]
   simp
-
-namespace foldlEntries
 
 /--
 Proof-facing fold over a family of equal-shaped slices, starting at slice `index`.
 
-`foldl` traverses the packed buffer, and `foldl_dim` reads its fold of a stacked tensor as this
-fold over the slices, which suits proofs by induction on the shape.
+`foldl` traverses the packed buffer, and `foldl_stackLeading` reads its fold of a stacked tensor as
+this fold over the slices, which suits proofs by induction on the shape.
 -/
-def go {α β : Type} [TorchLean.Storage α]
+def foldlSlices {α β : Type} [TorchLean.Storage α]
     (f : β → α → β) (length : Nat) (shape : Shape)
     (values : Fin length → Tensor α shape) (index : Nat) (accumulator : β) : β :=
   ((List.finRange length).drop index).foldl
@@ -569,42 +670,40 @@ def go {α β : Type} [TorchLean.Storage α]
     accumulator
 
 /-- Starting the proof-facing slice fold at zero is the ordinary finite fold. -/
-theorem go_zero_eq_fin_foldl {α β : Type} [TorchLean.Storage α]
+theorem foldlSlices_zero_eq_fin_foldl {α β : Type} [TorchLean.Storage α]
     (f : β → α → β) (length : Nat) (shape : Shape)
     (values : Fin length → Tensor α shape) (accumulator : β) :
-    go f length shape values 0 accumulator =
+    foldlSlices f length shape values 0 accumulator =
       Fin.foldl length
         (fun value component => foldl f value (values component))
         accumulator := by
-  simp [go, Fin.foldl_eq_foldl_finRange]
-
-end foldlEntries
+  simp [foldlSlices, Fin.foldl_eq_foldl_finRange]
 
 /-- Folding a tensor with a leading dimension folds its slices in row-major order. -/
-@[simp] theorem foldl_dim {α β : Type} [TorchLean.Storage α]
+@[simp] theorem foldl_stackLeading {α β : Type} [TorchLean.Storage α]
     (f : β → α → β) (init : β) {length : Nat} {shape : Shape}
     (values : Fin length → Tensor α shape) :
-    foldl f init (Tensor.dim values) =
-      foldlEntries.go f length shape values 0 init := by
-  rw [Tensor.Rep.foldl_stack,
-    foldlEntries.go_zero_eq_fin_foldl]
+    foldl f init (Tensor.stackLeading values) =
+      foldlSlices f length shape values 0 init := by
+  rw [Tensor.foldl_stack,
+    foldlSlices_zero_eq_fin_foldl]
 
 /-- A loop over `Fin n` is the fold, in the same increasing order, over the coordinates of a
 vector of length `n`, for any step and accumulator. -/
 theorem fin_foldl_eq_coordinates {δ : Type} (n : Nat) (step : δ → Fin n → δ)
     (initial : δ) :
     Fin.foldl n step initial =
-      (Rep.coordinates [n]).foldl (fun state coordinate => step state coordinate.1)
+      (Tensor.coordinates [n]).foldl (fun state coordinate => step state coordinate.1)
         initial := by
-  rw [Rep.foldl_eq_fin_foldl]
-  simp only [Rep.coordinates, Rep.ofFn, Rep.getFlat_ofFlatFn]
+  rw [Tensor.foldl_eq_fin_foldl]
+  simp only [Tensor.coordinates, Tensor.ofCoordFn, Tensor.getFlat_ofFlatFn]
   have size : Shape.size [n] = n := by simp [Shape.size]
   rw [Fin.foldl_congr size]
   congr 1
   funext state index
   congr 1
   apply Fin.ext
-  simp [Shape.Coord.unlinearizeFast_eq, Shape.Coord.unlinearizeFast]
+  simp [Shape.Coord.unlinearize_eq_unlinearizeFast, Shape.Coord.unlinearizeFast]
   rfl
 
 /-- A left fold over `Tensor.ofFn f` is the fold of `f` over `List.finRange n`. -/
@@ -612,29 +711,39 @@ theorem foldl_ofFn {β γ : Type} [Storage β] {n : Nat} (step : γ → β → �
     (f : Fin n → β) :
     Tensor.foldl step init (Tensor.ofFn f) =
       (List.finRange n).foldl (fun acc i => step acc (f i)) init := by
-  rw [Tensor.ofFn, Rep.ofFn_eq_map_coordinates, Rep.foldl_map,
+  rw [Tensor.ofFn, Tensor.ofCoordFn_eq_map_coordinates, Tensor.foldl_map,
     ← Fin.foldl_eq_foldl_finRange, fin_foldl_eq_coordinates]
 
 /-! ## The sum of every entry -/
 
-/-- The sum of every entry of `x`, added to zero in row-major order: the one entry of the sum over
-every axis. -/
-def sum {α : Type} [Storage α] [Add α] [Zero α] {s : Shape} (x : Tensor α s) : α :=
-  item (castShape (reduce .sum x (List.finRange s.rank) false) (Shape.reduce_finRange s))
+/-- The sum of every entry of `x` from zero, in the order `order`: the one entry of the sum over
+every axis. In the left fold, the default, the entries are added in row-major order. -/
+def sum {α : Type} [Storage α] [Add α] [Zero α] {s : Shape} (x : Tensor α s)
+    (order : ReduceOrder := .leftFold) : α :=
+  item (castShape (reduce .sum x (List.finRange s.rank) false (order := order))
+    (Shape.reduce_finRange s))
 
 /-- `sum x` adds every entry of `x` to zero in row-major order. -/
 theorem sum_eq_foldl {α : Type} [Storage α] [Add α] [Zero α] {s : Shape} (x : Tensor α s) :
     sum x = foldl (· + ·) 0 x := by
   rw [sum, item, castShape_apply, reduce_sum_finRange_apply]
 
-/-- The flat fold over the storage that `sum` compiles to. -/
-def sumFast {α : Type} [Storage α] [Add α] [Zero α] {s : Shape} (x : Tensor α s) : α :=
-  foldl (· + ·) 0 x
+/-- What `sum` compiles to: the flat fold over the storage in the left fold, the sum over every
+axis in another order. -/
+def sumFast {α : Type} [Storage α] [Add α] [Zero α] {s : Shape} (x : Tensor α s)
+    (order : ReduceOrder := .leftFold) : α :=
+  match order with
+  | .leftFold => foldl (· + ·) 0 x
+  | order =>
+      item (castShape (reduce .sum x (List.finRange s.rank) false (order := order))
+        (Shape.reduce_finRange s))
 
-/-- `sum` runs as the flat fold over the storage. -/
-@[csimp] theorem sumFast_eq : @sum = @sumFast := by
-  funext α _ _ _ s x
-  exact sum_eq_foldl x
+/-- `sum` runs as the flat fold over the storage in the left fold. -/
+@[csimp] theorem sum_eq_sumFast : @sum = @sumFast := by
+  funext α _ _ _ s x order
+  cases order
+  · exact sum_eq_foldl x
+  all_goals rfl
 
 /-- The sum of a scalar tensor is its value. -/
 @[simp] theorem sum_scalar {α : Type} [TorchLean.Storage α]
@@ -643,20 +752,83 @@ def sumFast {α : Type} [Storage α] [Add α] [Zero α] {s : Shape} (x : Tensor 
   simp [sum_eq_foldl]
 
 /-- A map of scalars that preserves zero and addition commutes with a tensor sum. -/
-theorem map_sum {α β : Type} [Storage α] [Add α] [Zero α] [Storage β] [Add β] [Zero β]
+protected theorem map_sum {α β : Type} [Storage α] [Add α] [Zero α] [Storage β] [Add β] [Zero β]
     (f : α → β) (zero : f 0 = 0) (add : ∀ a b, f (a + b) = f a + f b) {s : Shape}
     (t : Tensor α s) : f (sum t) = sum (map f t) := by
   rw [sum_eq_foldl, sum_eq_foldl,
-    Rep.map_foldl t (· + ·) 0 f f (· + ·) add, zero]
+    Tensor.map_foldl t (· + ·) 0 f f (· + ·) add, zero]
+
+/-! ## The product of every entry -/
+
+/-- The product of every entry of `x` from one, in the order `order`: the one entry of the product
+over every axis. In the left fold, the default, the entries are multiplied in row-major order. -/
+def prod {α : Type} [Storage α] [Mul α] [One α] {s : Shape} (x : Tensor α s)
+    (order : ReduceOrder := .leftFold) : α :=
+  item (castShape (reduce .prod x (List.finRange s.rank) false (order := order))
+    (Shape.reduce_finRange s))
+
+/-- `prod x` multiplies every entry of `x` into one in row-major order. -/
+theorem prod_eq_foldl {α : Type} [Storage α] [Mul α] [One α] {s : Shape} (x : Tensor α s) :
+    prod x = foldl (· * ·) 1 x := by
+  rw [prod, item, castShape_apply, reduce_finRange_apply_of_seed rfl]
+  rfl
+
+/-- What `prod` compiles to: the flat fold over the storage in the left fold, the product over
+every axis in another order. -/
+def prodFast {α : Type} [Storage α] [Mul α] [One α] {s : Shape} (x : Tensor α s)
+    (order : ReduceOrder := .leftFold) : α :=
+  match order with
+  | .leftFold => foldl (· * ·) 1 x
+  | order =>
+      item (castShape (reduce .prod x (List.finRange s.rank) false (order := order))
+        (Shape.reduce_finRange s))
+
+/-- `prod` runs as the flat fold over the storage in the left fold. -/
+@[csimp] theorem prod_eq_prodFast : @prod = @prodFast := by
+  funext α _ _ _ s x order
+  cases order
+  · exact prod_eq_foldl x
+  all_goals rfl
+
+/-- The product of a vector is the product of its list conversion. -/
+theorem prod_eq_to_list_prod {α : Type} [TorchLean.Storage α] [Monoid α]
+    {n : Nat} (tensor : Tensor α [n]) :
+    prod tensor = (Tensor.to tensor (List α)).prod := by
+  rw [prod_eq_foldl, Tensor.foldl_eq_toArray_foldl, ← Array.foldl_toList, ← List.prod_eq_foldl]
+  rfl
+
+/-- Converting a natural-number vector to a shape preserves its product as the shape size. -/
+theorem size_to_shape {rank : Nat} (tensor : Tensor Nat [rank]) :
+    (Tensor.to tensor Shape).size = prod tensor := by
+  change Shape.size (Tensor.to tensor (List Nat)) = prod tensor
+  rw [Shape.size_eq_prod, ← prod_eq_to_list_prod]
 
 /-- `true` if all entries satisfy `p`. -/
-def all {s : Shape} (p : α → Bool) (t : Tensor α s) : Bool :=
+def all {α : Type} [Storage α] {s : Shape} (p : α → Bool) (t : Tensor α s) : Bool :=
   foldl (fun acc x => acc && p x) true t
 
-/-- Dot product in row-major order, with a zero-seeded left fold. -/
+/-- `all p t` is `true` exactly when `p` holds at every entry of `t`. -/
+theorem all_eq_true_iff {α : Type} [Storage α] {s : Shape} {p : α → Bool} {t : Tensor α s} :
+    all p t = true ↔ Forall (fun x => p x = true) t := by
+  have fold : ∀ (l : List (Fin (Shape.size s))) (b : Bool),
+      l.foldl (fun acc i => acc && p (t.getFlat i)) b = (b && l.all fun i => p (t.getFlat i)) := by
+    intro l
+    induction l with
+    | nil => simp
+    | cons i l ih => intro b; simp [ih, Bool.and_assoc]
+  rw [all, Tensor.foldl_eq_fin_foldl, Fin.foldl_eq_foldl_finRange, fold, Bool.true_and,
+    List.all_eq_true, forall_iff]
+  constructor
+  · intro h coordinate
+    simpa [Tensor.get] using h (Shape.Coord.linearize coordinate) (List.mem_finRange _)
+  · intro h index _
+    simpa [Tensor.getFlat_eq_get] using h (Shape.Coord.unlinearize index)
+
+/-- The dot product: the sum of the entrywise products from zero, in the order `order`, by
+default the left fold in row-major order. -/
 def dot {α : Type} [TorchLean.Storage α] [Add α] [Mul α] [Zero α]
-    {s : Shape} (a b : Tensor α s) : α :=
-  sum (a * b)
+    {s : Shape} (a b : Tensor α s) (order : ReduceOrder := .leftFold) : α :=
+  sum (a * b) order
 
 -- Means and the mean squared error.
 
@@ -684,64 +856,83 @@ theorem meanDenominator_pos (s : Shape) : 0 < meanDenominator s := by
   split <;> grind
 
 /-- The mean of `x` over the axes `dims` (`torch.mean(x, dims, keepdim)`): the sum
-`reduce .sum` of each fiber, divided once by its number of entries (`Context.divNat`), or by one
-for an empty fiber. The mean of every entry is `Context.divNat (sum x) (meanDenominator s)`
-(`mean_finRange_item`). The `torch.mean` page (PyTorch 2.8 docs) makes the mean of an empty tensor
-a NaN, so the importer refuses a mean over an empty fiber and the exporter writes the sum there
+`reduce .sum` of each fiber in the order `order`, divided once by its number of entries
+(`Algebraic.divNat`), or by one for an empty fiber. The mean of every entry in the left fold is
+`Algebraic.divNat (sum x) (meanDenominator s)` (`mean_finRange_item`). The `torch.mean` page
+(PyTorch 2.8 docs) makes the mean of an empty tensor a NaN, so the importer rejects a mean over an
+empty fiber. The exporter does not support a mean over axes unless `nativeKernels` holds, as
+`torch.mean` adds in its own order, and with it writes the sum at an empty fiber
 (`TorchLean.NN.PyTorch.Export.IR`). -/
-def mean {α : Type} [Storage α] [Context α] {s : Shape}
-    (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool) :
+def mean {α : Type} [Storage α] [Algebraic α] {s : Shape}
+    (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool)
+    (order : ReduceOrder := .leftFold) :
     Tensor α (s.reduce dims keepdim) :=
   let count := Shape.size (s.selectAxes dims)
-  map (Context.divNat · (if count = 0 then 1 else count)) (reduce .sum x dims keepdim)
+  map (Algebraic.divNat · (if count = 0 then 1 else count))
+    (reduce .sum x dims keepdim (order := order))
 
 /-- The mean over every axis, read at its one entry, is the sum of every entry divided by
 `meanDenominator s`: the same row-major sum and the same single division. -/
-theorem mean_finRange_item {α : Type} [Storage α] [Context α]
+theorem mean_finRange_item {α : Type} [Storage α] [Algebraic α]
     {s : Shape} (x : Tensor α s) :
     item (castShape (mean x (List.finRange s.rank) false) (Shape.reduce_finRange s)) =
-      Context.divNat (sum x) (meanDenominator s) := by
+      Algebraic.divNat (sum x) (meanDenominator s) := by
   have hcount : (if Shape.size (s.selectAxes (List.finRange s.rank)) = 0 then 1
       else Shape.size (s.selectAxes (List.finRange s.rank))) = meanDenominator s := by
     rw [Shape.selectAxes_finRange, meanDenominator]
   rw [mean, ← map_castShape, item_map, sum, hcount]
 
-/-- Mean squared difference between two equally shaped tensors.
+/-- Squared error between two equally shaped tensors, averaged at `reduction := .mean`, the
+default, and summed at `reduction := .sum` (PyTorch's `mse_loss` with its `reduction`).
 
-Subtraction and squaring are pointwise, and the squares add in row-major order. A finite sum is
-divided once by the totalized denominator `n = meanDenominator shape`, including for empty shapes.
-When every difference `d` is finite but the sum overflows, the result is the row-major sum of
-`d * (d / n)`, each quotient rounded once (`Context.divNat`), whose exact terms do not exceed the
-exact mean. Binary32 differences `[2e19, 0, 0, 0]`, whose sum of squares overflows, give `1e38`.
-A nonfinite difference keeps the division of its sum. Torch 2.8.0's `mse_loss` gives `+∞` on that
-input and a NaN on empty tensors, where we give `0`. -/
-def meanSquaredError {α : Type} [TorchLean.Storage α] [Context α]
-    {shape : Shape} (predicted target : Tensor α shape) : α :=
+Subtraction and squaring are pointwise, and the squares add in row-major order. At `.sum` that
+sum is the result. At `.mean` a finite sum is divided once by the totalized denominator
+`n = meanDenominator shape`, including for empty shapes. When every difference `d` is finite but
+the sum overflows, the mean is the row-major sum of `d * (d / n)`, each quotient rounded once
+(`Algebraic.divNat`), whose exact terms do not exceed the exact mean. Binary32 differences
+`[2e19, 0, 0, 0]`, whose sum of squares overflows, give `1e38`. A nonfinite difference keeps the
+division of its sum. Torch 2.8.0's `mse_loss` gives `+∞` on that input and a NaN mean on empty
+tensors, where we give `0`. -/
+def mseLoss {α : Type} [TorchLean.Storage α] [Context α]
+    {shape : Shape} (predicted target : Tensor α shape)
+    (reduction : Loss.Reduction := .mean) : α :=
   let diff := predicted - target
   let total := sum (diff * diff)
-  if Context.isFinite total || !all Context.isFinite diff then
-    Context.divNat total (meanDenominator shape)
-  else sum (map (fun d => d * Context.divNat d (meanDenominator shape)) diff)
+  match reduction with
+  | .mean =>
+      if Context.isFinite total || !all Context.isFinite diff then
+        Algebraic.divNat total (meanDenominator shape)
+      else sum (map (fun d => d * Algebraic.divNat d (meanDenominator shape)) diff)
+  | .sum => total
 
 /-- A mean squared error whose sum of squares is finite, as every real one is, is that sum divided
 once by `meanDenominator`. -/
-theorem meanSquaredError_of_isFinite {α : Type} [TorchLean.Storage α] [Context α]
+theorem mseLoss_of_isFinite {α : Type} [TorchLean.Storage α] [Context α]
     {shape : Shape} (predicted target : Tensor α shape)
     (finite : Context.isFinite (sum ((predicted - target) * (predicted - target))) = true) :
-    meanSquaredError predicted target =
-      Context.divNat (sum ((predicted - target) * (predicted - target)))
+    mseLoss predicted target =
+      Algebraic.divNat (sum ((predicted - target) * (predicted - target)))
         (meanDenominator shape) := by
-  simp only [meanSquaredError, finite, Bool.true_or, ↓reduceIte]
+  simp only [mseLoss, finite, Bool.true_or, ↓reduceIte]
+
+/-- The summed squared error is the row-major sum of the squared differences. -/
+theorem mseLoss_sum {α : Type} [TorchLean.Storage α] [Context α]
+    {shape : Shape} (predicted target : Tensor α shape) :
+    mseLoss predicted target .sum = sum ((predicted - target) * (predicted - target)) := rfl
+
+end TorchLean.Tensor
+
+namespace TorchLean.Shape
 
 -- Shape-level bookkeeping for reductions that drop one axis.
 
 /-- Shape obtained by replacing the selected axis with a singleton dimension. -/
-def shapeAfterSumKeepDim (shape : Shape) (axis : Nat) : Shape :=
+def keepAxis (shape : Shape) (axis : Nat) : Shape :=
   shape.set axis 1
 
 /-- Keeping the reduced axis as a singleton does not change the element count. -/
-@[simp] theorem size_shapeAfterSumKeepDim (s : Shape) (axis : Nat) :
-    Shape.size (shapeAfterSumKeepDim s axis) = Shape.size (s.eraseIdx axis) := by
+@[simp] theorem size_keepAxis (s : Shape) (axis : Nat) :
+    Shape.size (Shape.keepAxis s axis) = Shape.size (s.eraseIdx axis) := by
   induction s generalizing axis with
   | scalar => rfl
   | dim n inner ih =>
@@ -750,35 +941,42 @@ def shapeAfterSumKeepDim (shape : Shape) (axis : Nat) : Shape :=
           change 1 * inner.size = inner.size
           exact Nat.one_mul _
       | succ axis =>
-          change n * (shapeAfterSumKeepDim inner axis).size =
+          change n * (Shape.keepAxis inner axis).size =
             n * Shape.size (inner.eraseIdx axis)
           exact congrArg (n * ·) (ih axis)
 
 /-- Keeping the reduced axis as a singleton preserves the rank. -/
-@[simp] theorem rank_shapeAfterSumKeepDim (s : Shape) (axis : Nat) :
-    Shape.rank (shapeAfterSumKeepDim s axis) = Shape.rank s := by
+@[simp] theorem rank_keepAxis (s : Shape) (axis : Nat) :
+    Shape.rank (Shape.keepAxis s axis) = Shape.rank s := by
   induction s generalizing axis with
   | scalar => rfl
   | dim n inner ih =>
       cases axis with
       | zero => rfl
       | succ axis =>
-          change (shapeAfterSumKeepDim inner axis).rank + 1 = inner.rank + 1
+          change (Shape.keepAxis inner axis).rank + 1 = inner.rank + 1
           exact congrArg (· + 1) (ih axis)
 
 /-- A keep-dimension reduction shape broadcasts back to its input shape. -/
-theorem shapeAfterSumKeepDim_canBroadcastTo : (s : Shape) → (axis : Nat) →
-    Shape.CanBroadcastTo (shapeAfterSumKeepDim s axis) s
+theorem canBroadcastTo_keepAxis : (s : Shape) → (axis : Nat) →
+    Shape.CanBroadcastTo (Shape.keepAxis s axis) s
   | .scalar, _ => .scalar
   | .dim _ inner, 0 => .dim_one (Shape.CanBroadcastTo.refl inner)
   | .dim _ inner, Nat.succ axis =>
       letI : Shape.SameRank (inner.set axis 1) inner :=
-        ⟨rank_shapeAfterSumKeepDim inner axis⟩
-      .dim_eq (shapeAfterSumKeepDim_canBroadcastTo inner axis)
+        ⟨rank_keepAxis inner axis⟩
+      .dim_eq (canBroadcastTo_keepAxis inner axis)
+
+end TorchLean.Shape
+
+namespace TorchLean.Shape.Coord
+open TorchLean.Tensor
+variable {α : Type} [TorchLean.Storage α] [Context α]
+  [DecidableRel ((· > ·) : α → α → Prop)]
 
 /-- Coordinates of `shape` are pairs of an index along `axis` and a coordinate of the other axes,
 which keep their relative order. -/
-def _root_.TorchLean.Shape.Coord.axisEquiv :
+def axisEquiv :
     (axis : Nat) → {shape : Shape} → [_h : Shape.AxisInBounds axis shape] →
       Shape.Coord shape ≃
         Fin (Shape.axisSize shape axis) × Shape.Coord (shape.eraseIdx axis)
@@ -800,7 +998,7 @@ def _root_.TorchLean.Shape.Coord.axisEquiv :
 /-- Coordinates of `shape.set axis count` are pairs of an index in `Fin count` along `axis`
 and a coordinate of the other axes, which keep their relative order. This is `axisEquiv` for the
 shape with extent `count` at `axis`. -/
-def _root_.TorchLean.Shape.Coord.setEquiv :
+def setEquiv :
     (axis : Nat) → {shape : Shape} → [_h : Shape.AxisInBounds axis shape] →
       (count : Nat) → Shape.Coord (shape.set axis count) ≃
         Fin count × Shape.Coord (shape.eraseIdx axis)
@@ -820,9 +1018,14 @@ def _root_.TorchLean.Shape.Coord.setEquiv :
 
 -- Reducers parameterized by the scalar aggregation operation.
 
+end TorchLean.Shape.Coord
+
+namespace TorchLean.Tensor
+variable {α : Type} [TorchLean.Storage α] [Context α]
+  [DecidableRel ((· > ·) : α → α → Prop)]
 
 /-- Apply `f` to the vectors along the outer axis, dropping that axis: the case of axis zero of
-`reduceDimWith`. -/
+`reduceAxisWith`. -/
 def reduceOuterAxis {α : Type} [TorchLean.Storage α]
     {innerShape : Shape} {n : Nat}
     (f : ∀ {sliceShape : Shape}, Tensor α sliceShape → α)
@@ -830,8 +1033,8 @@ def reduceOuterAxis {α : Type} [TorchLean.Storage α]
     match innerShape with
     | .scalar => .scalar (f t)
     | .dim _ _ =>
-        .dim (fun j =>
-          let sliceAtJ := .dim (fun i => Tensor.unstack (Tensor.unstack t i) j)
+        .stackLeading (fun j =>
+          let sliceAtJ := .stackLeading (fun i => Tensor.unstack (Tensor.unstack t i) j)
           reduceOuterAxis f sliceAtJ)
 
 /-- Reducing a vector along its only axis applies the scalar aggregator to that vector. -/
@@ -855,72 +1058,65 @@ theorem reduceOuterAxis_apply {α : Type} [Storage α]
       cases coordinate
       simp only [reduceOuterAxis, Tensor.scalar_apply]
       congr 1
-      apply Tensor.Rep.ext
+      apply Tensor.ext
       rintro ⟨index, tailCoordinate⟩
       cases tailCoordinate
       simp only [Tensor.ofFn_apply]
   | dim m inner ih =>
       rcases coordinate with ⟨column, coordinate⟩
-      simp only [reduceOuterAxis, Tensor.dim_apply]
+      simp only [reduceOuterAxis, Tensor.stackLeading_apply]
       rw [ih]
       congr 1
-      apply Tensor.Rep.ext
+      apply Tensor.ext
       rintro ⟨index, tailCoordinate⟩
-      simp only [Tensor.ofFn_apply, Tensor.dim_apply,
+      simp only [Tensor.ofFn_apply, Tensor.stackLeading_apply,
         Tensor.unstack_apply]
 
 /-- Apply `f` to the vectors along `axis`, dropping that axis: the reduction along one axis for an
-aggregator that is not a `ReduceOp`, such as `maxAbs` or a directed-rounding sum. An axis past the
-rank leaves the tensor unchanged. -/
-def reduceDimWith
+aggregator that is not a `ReduceOp`, such as `maxAbs` or a directed-rounding sum. The axis is one
+of `s`, so a scalar, which has none, cannot be reduced. -/
+def reduceAxisWith
     {α : Type} [TorchLean.Storage α]
     (f : ∀ {sliceShape : Shape}, Tensor α sliceShape → α) :
-    (s : Shape) → (axis : Nat) → Tensor α s → Tensor α (s.eraseIdx axis)
-  | .scalar => fun _ tensor => tensor
-  | .dim _ inner => fun axis tensor =>
-      match axis with
-      | 0 => reduceOuterAxis f tensor
-      | Nat.succ axis =>
-          Tensor.dim (fun index =>
-            reduceDimWith f inner axis (Tensor.unstack tensor index))
-
-/-- There is no axis to reduce in a scalar tensor, so the tensor is returned unchanged. -/
-@[simp] theorem reduceDimWith_scalar
-    {α : Type} [TorchLean.Storage α]
-    (f : ∀ {sliceShape : Shape}, Tensor α sliceShape → α)
-    (axis : Nat) (tensor : Tensor α .scalar) :
-    reduceDimWith f .scalar axis tensor = tensor := by
-  rfl
+    (s : Shape) → (axis : Nat) → [Shape.AxisInBounds axis s] → Tensor α s →
+      Tensor α (s.eraseIdx axis)
+  | .scalar, _, h, _ => absurd h.proof (Nat.not_lt_zero _)
+  | .dim _ _, 0, _, tensor => reduceOuterAxis f tensor
+  | .dim _ inner, axis + 1, h, tensor =>
+      haveI := h.of_succ
+      Tensor.stackLeading (fun index =>
+        reduceAxisWith f inner axis (Tensor.unstack tensor index))
 
 /-- Reducing axis zero is the outer-axis reduction. -/
-@[simp] theorem reduceDimWith_dim_zero
+@[simp] theorem reduceAxisWith_dim_zero
     {α : Type} [TorchLean.Storage α]
     (f : ∀ {sliceShape : Shape}, Tensor α sliceShape → α)
     {n : Nat} {inner : Shape} (tensor : Tensor α (.dim n inner)) :
-    reduceDimWith f (.dim n inner) 0 tensor = reduceOuterAxis f tensor := by
+    reduceAxisWith f (.dim n inner) 0 tensor = reduceOuterAxis f tensor := by
   rfl
 
 /-- Reducing a deeper axis pushes the reduction into every outer slice.
 
-With `reduceDimWith_scalar` and `reduceDimWith_dim_zero`, this equation is the whole computation
-rule of `reduceDimWith`, and the three `simp` lemmas unfold a reduction on a literal shape without
+With `reduceAxisWith_dim_zero`, this equation is the whole computation rule of `reduceAxisWith`,
+since a scalar has no axis, and the two `simp` lemmas unfold a reduction on a literal shape without
 mentioning the recursion. -/
-@[simp] theorem reduceDimWith_dim_succ
+@[simp] theorem reduceAxisWith_dim_succ
     {α : Type} [TorchLean.Storage α]
     (f : ∀ {sliceShape : Shape}, Tensor α sliceShape → α)
-    {n axis : Nat} {inner : Shape} (values : Fin n → Tensor α inner) :
-    reduceDimWith f (.dim n inner) (axis + 1) (Tensor.dim values) =
-      Tensor.dim (fun index => reduceDimWith f inner axis (values index)) := by
-  simp [reduceDimWith]
+    {n axis : Nat} {inner : Shape} [Shape.AxisInBounds axis inner]
+    (values : Fin n → Tensor α inner) :
+    reduceAxisWith f (.dim n inner) (axis + 1) (Tensor.stackLeading values) =
+      Tensor.stackLeading (fun index => reduceAxisWith f inner axis (values index)) := by
+  simp [reduceAxisWith]
 
 
-/-- An entry of `reduceDimWith f s axis x` is `f` applied to the entries of `x` along `axis`
+/-- An entry of `reduceAxisWith f s axis x` is `f` applied to the entries of `x` along `axis`
 through it, in increasing index order. An empty axis supplies an empty vector. -/
-theorem reduceDimWith_apply {α : Type} [Storage α]
+theorem reduceAxisWith_apply {α : Type} [Storage α]
     (f : ∀ {sliceShape : Shape}, Tensor α sliceShape → α) :
     (axis : Nat) → {shape : Shape} → [_h : Shape.AxisInBounds axis shape] →
       (input : Tensor α shape) → (coordinate : Shape.Coord (shape.eraseIdx axis)) →
-      reduceDimWith f shape axis input coordinate =
+      reduceAxisWith f shape axis input coordinate =
         f (Tensor.ofFn fun index : Fin (Shape.axisSize shape axis) =>
           input ((Shape.Coord.axisEquiv axis (shape := shape)).symm
             (index, coordinate)))
@@ -934,16 +1130,16 @@ theorem reduceDimWith_apply {α : Type} [Storage α]
         simp only [Shape.rank_cons] at valid
         omega⟩
       let := innerAxis
-      simp only [reduceDimWith]
-      erw [Tensor.dim_apply]
-      change reduceDimWith f inner axis (Tensor.unstack input outer) coordinate = _
-      rw [@reduceDimWith_apply α _ f axis inner innerAxis (Tensor.unstack input outer) coordinate]
+      simp only [reduceAxisWith]
+      erw [Tensor.stackLeading_apply]
+      change reduceAxisWith f inner axis (Tensor.unstack input outer) coordinate = _
+      rw [@reduceAxisWith_apply α _ f axis inner innerAxis (Tensor.unstack input outer) coordinate]
       congr 1
-      apply Tensor.Rep.ext
+      apply Tensor.ext
       rintro ⟨index, tailCoordinate⟩
-      simp only [Tensor.ofFn, Tensor.Rep.get_ofFn,
+      simp only [Tensor.ofFn, Tensor.get_ofCoordFn,
         Tensor.unstack_apply]
-      exact (Tensor.Rep.get_ofFn
+      exact (Tensor.get_ofCoordFn
         (fun pair : Shape.Coord [Shape.axisSize inner axis] =>
           input ((Shape.Coord.axisEquiv (axis + 1)
             (shape := .dim outerSize inner)).symm (pair.1, outer, coordinate)))

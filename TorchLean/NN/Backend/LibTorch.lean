@@ -12,7 +12,7 @@ public import TorchLean.NN.Backend.Capsule
 # LibTorch Backend Contracts
 
 Contracts of the maintained CUDA primitives that LibTorch ATen tensor operations implement. The
-entries of the CUDA implementation table `TorchLean.LibTorch.Kernel.ofOp` build their contracts
+entries of the CUDA implementation table `TorchLean.LibTorch.OpKernel.ofOp` build their contracts
 with the builders of this file. The multi-head attention entry carries `multiheadAttention`, and
 `detach`'s entry, which no planner selects, has none. `KernelContract.capsule` turns a contract
 into its capsule for an operator.
@@ -24,7 +24,7 @@ engineering evidence, and no Lean proof covers ATen, its dependencies or the com
 Numerical reductions keep an implementation-defined order. The CPU and reference capsules, with
 their mathematical contracts, live in `Backend.Reference`.
 
-Each contract's VJP mode follows what its entry in `TorchLean.LibTorch.Kernel.ofOp` does: under
+Each contract's VJP mode follows what its entry in `TorchLean.LibTorch.OpKernel.ofOp` does: under
 `.torchLeanTape` Lean composes the derivative from numerical primitives, and under `.backendVJP`
 the entry calls a native backward primitive. In both modes the provider is LibTorch and the global
 tape is TorchLean's.
@@ -87,15 +87,15 @@ def primitiveContract
     supportsForward := true
     vjpMode
     layout := .libTorchCUDAView
-    shape :=
+    shapeNote :=
       { summary := "Inputs and outputs are checked against explicit UInt32 dimensions."
         evidence := .runtimeGuard "LibTorch bridge size/rank checks at the Lean/native boundary" }
     layoutNote :=
       { summary := "CUDA buffers retain their dtype in contiguous row-major LibTorch tensors."
         evidence := .runtimeGuard
           "LibTorch bridge dtype, device, contiguity, and element-count checks" }
-    value := { summary := valueSummary, evidence := suiteEvidence label coverage.forward }
-    vjp :=
+    valueNote := { summary := valueSummary, evidence := suiteEvidence label coverage.forward }
+    vjpNote :=
       match vjpMode with
       | .none => { summary := vjpSummary, evidence := .notApplicable }
       | _ => { summary := vjpSummary, evidence := suiteEvidence label coverage.vjp (vjp := true) }
@@ -130,8 +130,8 @@ def vendorMathContract (label : String) (coverage : Coverage) (vjpMode : VJPMode
     s!"Local reverse rule for LibTorch CUDA `{label}`, computed with the vendor math library."
     vjpMode .notApplicable
   { c with
-    value.qualification := vendorMathQualification
-    vjp.qualification := vendorMathQualification }
+    valueNote.qualification := vendorMathQualification
+    vjpNote.qualification := vendorMathQualification }
 
 /-- A LibTorch CUDA reduction contract with implementation-defined reduction order. -/
 def reductionContract (label : String) (coverage : Coverage) (vjpMode : VJPMode) :
@@ -179,31 +179,31 @@ No native attention context or fused-provider selection is involved, and full sc
 memory quadratic in the sequence length. The numerical primitives run without a LibTorch autograd
 graph or a fixed reduction schedule.
 -/
-def multiheadAttention : KernelContract :=
+def multiheadAttentionContract : KernelContract :=
   { name := "libtorch.multihead_attention"
     trustLevel := trustLevel (full "TorchLeanTest.CUDA.Attention") .torchLeanTape
     supportsForward := true
     vjpMode := .torchLeanTape
     layout := .libTorchCUDAView
-    shape :=
+    shapeNote :=
       { summary :=
           "Q/K/V use a folded (batch, head, n, headDim) layout, every leading axis folded into " ++
             "the batch; the optional mask broadcasts over the folded batch-head axis; a leading " ++
             "axis of extent zero is rejected."
         evidence := .runtimeGuard
-          "Buffer.attentionForward/attentionBackward dimension, scale, and buffer-size checks" }
+          "Buffer.attention/attentionBackward dimension, scale, and buffer-size checks" }
     layoutNote :=
       { summary :=
           "Row-major LibTorch tensors; the folded batch-head axis is the kernel batch axis."
         evidence := .runtimeGuard
           "LibTorch bridge dtype, device, contiguity, and element-count checks" }
-    value :=
+    valueNote :=
       { summary :=
           "Lean-composed attention with hard-mask zero numerators and zero weights in fully " ++
             "blocked rows. Over leading batch axes it is one node, whose values match the " ++
             "entry of each sequence bit for bit on the parity test."
         evidence := .testSuite "TorchLeanTest.CUDA.Attention" }
-    vjp :=
+    vjpNote :=
       { summary :=
           "Lean composes matrix products and the softmax VJP over saved probabilities for " ++
             "dQ/dK/dV; over leading axes the projection gradients sum over all rows at once."

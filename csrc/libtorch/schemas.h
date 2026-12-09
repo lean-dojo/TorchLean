@@ -20,6 +20,8 @@ inline constexpr std::string_view table[] = {
     "any(Tensor self) -> Tensor",
     "any.dim(Tensor self, int dim, bool keepdim=False) -> Tensor",
     "argmax(Tensor self, int? dim=None, bool keepdim=False) -> Tensor",
+    "as_strided(Tensor(a) self, SymInt[] size, SymInt[] stride, "
+        "SymInt? storage_offset=None) -> Tensor(a)",
     "avg_pool2d(Tensor self, int[2] kernel_size, int[2] stride=[], int[2] padding=0, "
         "bool ceil_mode=False, bool count_include_pad=True, int? divisor_override=None) -> Tensor",
     "avg_pool2d_backward(Tensor grad_output, Tensor self, int[2] kernel_size, int[2] stride, "
@@ -43,7 +45,9 @@ inline constexpr std::string_view table[] = {
     "copy_(Tensor(a!) self, Tensor src, bool non_blocking=False) -> Tensor(a!)",
     "copysign.Tensor(Tensor self, Tensor other) -> Tensor",
     "cos(Tensor self) -> Tensor",
+    "cosh(Tensor self) -> Tensor",
     "cumsum(Tensor self, int dim, *, ScalarType? dtype=None) -> Tensor",
+    "diagonal(Tensor(a) self, int offset=0, int dim1=0, int dim2=1) -> Tensor(a)",
     "div.Tensor(Tensor self, Tensor other) -> Tensor",
     "empty.memory_format(SymInt[] size, *, ScalarType? dtype=None, Layout? layout=None, "
         "Device? device=None, bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor",
@@ -62,6 +66,7 @@ inline constexpr std::string_view table[] = {
     "frexp.Tensor(Tensor self) -> (Tensor mantissa, Tensor exponent)",
     "gather(Tensor self, int dim, Tensor index, *, bool sparse_grad=False) -> Tensor",
     "ge.Tensor(Tensor self, Tensor other) -> Tensor",
+    "geqrf(Tensor self) -> (Tensor a, Tensor tau)",
     "gt.Tensor(Tensor self, Tensor other) -> Tensor",
     "imag(Tensor(a) self) -> Tensor(a)",
     "index_copy_(Tensor(a!) self, int dim, Tensor index, Tensor source) -> Tensor(a!)",
@@ -71,9 +76,11 @@ inline constexpr std::string_view table[] = {
     "isnan(Tensor self) -> Tensor",
     "ldexp.Tensor(Tensor self, Tensor other) -> Tensor",
     "le.Tensor(Tensor self, Tensor other) -> Tensor",
+    "linalg_householder_product(Tensor input, Tensor tau) -> Tensor",
     "log(Tensor self) -> Tensor",
     "log1p(Tensor self) -> Tensor",
     "logical_and(Tensor self, Tensor other) -> Tensor",
+    "logical_and_(Tensor(a!) self, Tensor other) -> Tensor(a!)",
     "logical_not(Tensor self) -> Tensor",
     "logical_or(Tensor self, Tensor other) -> Tensor",
     "lt.Tensor(Tensor self, Tensor other) -> Tensor",
@@ -101,15 +108,18 @@ inline constexpr std::string_view table[] = {
     "ones_like(Tensor self, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, "
         "bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor",
     "permute(Tensor(a) self, int[] dims) -> Tensor(a)",
+    "pow.Tensor_Tensor(Tensor self, Tensor exponent) -> Tensor",
     "reciprocal(Tensor self) -> Tensor",
     "repeat_interleave.Tensor(Tensor repeats, *, SymInt? output_size=None) -> Tensor",
     "reshape(Tensor(a) self, SymInt[] shape) -> Tensor(a)",
+    "resolve_neg(Tensor(a) self) -> Tensor(a)",
     "scatter.src(Tensor self, int dim, Tensor index, Tensor src) -> Tensor",
     "scatter_.src(Tensor(a!) self, int dim, Tensor index, Tensor src) -> Tensor(a!)",
     "scatter_add_(Tensor(a!) self, int dim, Tensor index, Tensor src) -> Tensor(a!)",
     "select.int(Tensor(a) self, int dim, SymInt index) -> Tensor(a)",
     "signbit(Tensor self) -> Tensor",
     "sin(Tensor self) -> Tensor",
+    "sinh(Tensor self) -> Tensor",
     "slice.Tensor(Tensor(a) self, int dim=0, SymInt? start=None, SymInt? end=None, "
         "SymInt step=1) -> Tensor(a)",
     "softmax.int(Tensor self, int dim, ScalarType? dtype=None) -> Tensor",
@@ -127,8 +137,10 @@ inline constexpr std::string_view table[] = {
         "Device? device=None, bool? pin_memory=None, bool non_blocking=False, bool copy=False, "
         "MemoryFormat? memory_format=None) -> Tensor(a)",
     "transpose.int(Tensor(a) self, int dim0, int dim1) -> Tensor(a)",
+    "unfold(Tensor(a) self, int dimension, int size, int step) -> Tensor(a)",
     "unsqueeze(Tensor(a) self, int dim) -> Tensor(a)",
     "view(Tensor(a) self, SymInt[] size) -> Tensor(a)",
+    "view.dtype(Tensor(a) self, ScalarType dtype) -> Tensor(a)",
     "view_as_complex(Tensor(a) self) -> Tensor(a)",
     "view_as_real(Tensor(a) self) -> Tensor(a)",
     "where.self(Tensor condition, Tensor self, Tensor other) -> Tensor",
@@ -144,15 +156,16 @@ inline constexpr std::string_view table[] = {
 // not reject a CPU 0-dim tensor beside CUDA tensors. `stable.h` passes its CPU 0-dim operands to no
 // other operator.
 inline constexpr std::string_view no_device_check[] = {
-    "abs", "all", "any", "any.dim", "argmax", "bitwise_and.Tensor", "bitwise_right_shift.Tensor",
-    "bitwise_xor.Tensor", "copy_", "copysign.Tensor", "cos", "cumsum", "div.Tensor", "empty_like",
-    "eq.Tensor", "exp", "expand", "expand_as", "expm1", "fill_.Tensor", "fmax", "fmin", "ge.Tensor",
-    "gt.Tensor", "imag", "isfinite", "isinf", "isnan", "le.Tensor", "log", "log1p", "logical_and",
-    "logical_not", "logical_or", "lt.Tensor", "masked_fill.Tensor", "maximum", "maximum.out",
-    "minimum", "minimum.out", "mul.Tensor", "mul_.Tensor", "narrow", "ne.Tensor", "neg",
-    "reciprocal", "reshape", "select.int", "sin", "slice.Tensor", "sqrt", "square", "squeeze.dim",
+    "abs", "all", "any", "any.dim", "argmax", "as_strided", "bitwise_and.Tensor",
+    "bitwise_right_shift.Tensor", "bitwise_xor.Tensor", "copy_", "copysign.Tensor", "cos", "cosh",
+    "cumsum", "div.Tensor", "empty_like", "eq.Tensor", "exp", "expand", "expand_as", "expm1",
+    "fill_.Tensor", "fmax", "fmin", "ge.Tensor", "gt.Tensor", "imag", "isfinite", "isinf", "isnan",
+    "le.Tensor", "log", "log1p", "logical_and", "logical_and_", "logical_not", "logical_or",
+    "lt.Tensor", "masked_fill.Tensor", "maximum", "maximum.out", "minimum", "minimum.out",
+    "mul.Tensor", "mul_.Tensor", "narrow", "ne.Tensor", "neg", "pow.Tensor_Tensor", "reciprocal",
+    "reshape", "select.int", "sin", "sinh", "slice.Tensor", "sqrt", "square", "squeeze.dim",
     "sub.Tensor", "sum", "sum.dim_IntList", "tanh", "to.dtype", "to.dtype_layout", "transpose.int",
-    "unsqueeze", "view", "where.self", "zero_",
+    "unfold", "unsqueeze", "view", "view.dtype", "where.self", "zero_",
 };
 
 }  // namespace torchlean::schema

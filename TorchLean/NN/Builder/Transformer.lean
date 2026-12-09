@@ -10,11 +10,12 @@ module
 public import TorchLean.NN.Builder.Blocks -- shake: keep
 
 /-!
-# Transformer Blocks
+# Transformer Encoder Configurations
 
-Configuration records for Transformer encoder blocks (`nn.TransformerBlock.Config`, with its
-`validate` check) and stacks (`nn.TransformerStack.Config`). The seeded constructors
-`nn.transformerBlock` and `nn.transformerStack` live in `TorchLean.NN.Builder`.
+Configuration records for Transformer encoder blocks (`nn.TransformerEncoderLayer.Config`, with its
+checks `validate` and `validateFor`) and stacks (`nn.TransformerEncoder.Config`). The seeded
+constructors `nn.transformerEncoderLayer` and `nn.transformerEncoder` live in
+`TorchLean.NN.Builder`.
 -/
 
 @[expose] public section
@@ -23,12 +24,12 @@ namespace TorchLean
 namespace nn
 
 /--
-Configuration of one Transformer encoder block, read by `nn.transformerBlock`.
+Configuration of one Transformer encoder block, read by `nn.transformerEncoderLayer`.
 
 The record carries no seeds, so one configuration can serve many blocks while the builder draws
 each block's seeds from its deterministic stream.
 -/
-structure TransformerBlock.Config where
+structure TransformerEncoderLayer.Config where
   /-- Number of attention heads. Must be positive. -/
   headCount : Nat
   /-- Per-head embedding dimension. Must be positive. -/
@@ -63,20 +64,31 @@ structure TransformerBlock.Config where
   initialization without imposing that convention on every Transformer.
   -/
   residualInit? : Option Init.Scheme := none
+  /-- Key-value heads of grouped-query attention, `MultiheadAttention.Config.keyValueHeadCount?`. -/
+  keyValueHeadCount? : Option Nat := none
+  /-- Rotary position embedding of the queries and keys, `MultiheadAttention.Config.rope?`. -/
+  rope? : Option RoPE.Config := none
+  /-- Normalize with RMSNorm (Zhang and Sennrich 2019), as LLaMA does, instead of LayerNorm. -/
+  rmsNorm : Bool := false
+  /--
+  Gate the feed-forward network (Shazeer 2020): `W₂ (activation(W₁ x) ⊙ W₃ x)` instead of
+  `W₂ activation(W₁ x)`, with a third affine map `W₃`. With `activation := .silu` it is SwiGLU, the
+  feed-forward network of LLaMA.
+  -/
+  gatedFeedForward : Bool := false
 
 /--
 Configuration of a stack of Transformer encoder blocks.
 
-`nn.build` allocates the initialization seeds, which are deliberately kept out of the
-configuration.
+`nn.build` allocates the initialization seeds, which are deliberately kept out of the configuration.
 -/
-structure TransformerStack.Config where
+structure TransformerEncoder.Config where
   /-- Number of encoder blocks. -/
   layerCount : Nat
   /-- Shared configuration for each block. -/
-  block : TransformerBlock.Config
+  layer : TransformerEncoderLayer.Config
 
-namespace TransformerBlock.Config
+namespace TransformerEncoderLayer.Config
 
 /--
 Check that the head count, head width and feed-forward width are positive, that every dropout
@@ -86,7 +98,7 @@ probability that is set is finite and in $[0, 1]$, and that both initializers, i
 The check belongs to the configuration so that an empty stack rejects settings that would fail
 as soon as its depth grows.
 -/
-def validate (config : TransformerBlock.Config)
+def validate (config : TransformerEncoderLayer.Config)
     (kind : String := "TransformerEncoder") : Except String Unit := do
   if config.headCount = 0 then
     throw s!"{kind}: head count must be positive"
@@ -97,14 +109,14 @@ def validate (config : TransformerBlock.Config)
   match config.dropout? with
   | none => pure ()
   | some probability =>
-      unless functional.inUnitInterval probability do
+      unless functional.isInUnitInterval probability do
         throw s!"{kind}: dropout probability must be finite and in [0, 1], got {probability}"
   for (site, probability?) in
       [("attention", config.attentionDropout?), ("feed-forward", config.feedForwardDropout?)] do
     match probability? with
     | none => pure ()
     | some probability =>
-        unless functional.inUnitInterval probability do
+        unless functional.isInUnitInterval probability do
           throw
             s!"{kind}: {site} dropout probability must be finite and in [0, 1], got {probability}"
   match config.weightInit? with
@@ -113,8 +125,26 @@ def validate (config : TransformerBlock.Config)
   match config.residualInit? with
   | none => pure ()
   | some initialization => initialization.validate
+  match config.keyValueHeadCount? with
+  | none => pure ()
+  | some keyValueHeads =>
+      if keyValueHeads = 0 || config.headCount % keyValueHeads != 0 then
+        throw <| s!"{kind}: key-value head count {keyValueHeads} must be positive and divide " ++
+          s!"the head count {config.headCount}"
 
-end TransformerBlock.Config
+/--
+The check that `nn.transformerEncoderLayer` and `nn.transformerEncoder` attach to their models for
+`sequenceLength` tokens of width `modelWidth`: both are positive, then `validate`.
+-/
+def validateFor (config : TransformerEncoderLayer.Config) (sequenceLength modelWidth : Nat) :
+    Except String Unit := do
+  if sequenceLength = 0 then
+    throw "TransformerEncoder: sequence length must be positive"
+  if modelWidth = 0 then
+    throw "TransformerEncoder: model width must be positive"
+  config.validate
+
+end TransformerEncoderLayer.Config
 
 end nn
 end TorchLean

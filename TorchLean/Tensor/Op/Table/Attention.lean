@@ -11,9 +11,9 @@ public import TorchLean.Tensor.Op.Table.Rule
 /-!
 # Equation lemmas of the attention operators
 
-Each lemma here states one arm of `Op.rule?` for `attention`, `attentionFromScores` or
-`multiheadAttention`. `Op.multiheadAttention_forward_dim` and `Op.multiheadAttention_backward_dim`
-reduce `multiheadAttention` along a leading axis to its slices.
+Each lemma here states one arm of `Op.rule?` for `scaledDotProductAttention`, `attentionFromScores`
+or `multiheadAttention`. `Op.multiheadAttention_forward_dim` and
+`Op.multiheadAttention_backward_dim` reduce `multiheadAttention` along a leading axis to its slices.
 -/
 
 @[expose] public section
@@ -34,20 +34,20 @@ theorem rule?_attentionFromScores [Op.Capabilities α] {batch : Shape} {rows key
     (mask : Option (Tensor Bool [rows, keys])) :
     (Op.attentionFromScores (batch := batch) (width := width) mask).rule? (α := α) = some
       { forward := fun xs =>
-          (Attention.values (Attention.weights xs.1 mask) xs.2.1
+          (Attention.weightedValues (Attention.weights xs.1 mask) xs.2.1
             (some xs.2.2.1), ())
         backward := fun xs g =>
           let weights := Attention.weights xs.1 mask
-          let (ds, dv, dm) := Attention.valuesBackward weights xs.2.1 xs.2.2.1 g.1
+          let (ds, dv, dm) := Attention.weightedValuesBackward weights xs.2.1 xs.2.2.1 g.1
           (ds, dv, dm, ())
         prepare := fun xs flags =>
           let weights := Attention.weights xs.1 mask
-          ⟨(Attention.values weights xs.2.1 (some xs.2.2.1), ()), fun g =>
-            let (ds, dv, dm) := Attention.valuesBackward weights xs.2.1 xs.2.2.1 g.1
-            Tangents.select _ flags (ds, dv, dm, ())⟩
+          ⟨(Attention.weightedValues weights xs.2.1 (some xs.2.2.1), ()), fun g =>
+            let (ds, dv, dm) := Attention.weightedValuesBackward weights xs.2.1 xs.2.2.1 g.1
+            Port.Tangents.select _ flags (ds, dv, dm, ())⟩
         prepare_eq := by intros; rfl
         jvp? := some fun xs dxs =>
-          (Attention.valuesJVP (Attention.weights xs.1 mask) xs.2.1
+          (Attention.weightedValuesJVP (Attention.weights xs.1 mask) xs.2.1
             xs.2.2.1 dxs.1 dxs.2.1 dxs.2.2.1, ()) } :=
   rfl
 
@@ -57,39 +57,39 @@ theorem rule?_multiheadAttention [Op.Capabilities α] {batch : Shape}
     (Op.multiheadAttention (batch := batch) (numHeads := numHeads) (dModel := dModel)
         (headDim := headDim) h1 mask).rule? (α := α) = some
       { forward := fun xs =>
-          (Tensor.mapLeading batch (fun x => MultiHeadAttention.forward (hQ := h1) (hK := h1)
+          (Tensor.mapLeading batch (fun x => MultiheadAttention.forward
             (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩) (query := x) (keyValue := x)
             (mask := mask))
             xs.2.2.2.2.1, ())
         backward := fun xs g =>
-          let mha : MultiHeadAttention α numHeads dModel headDim :=
+          let mha : MultiheadAttention α numHeads dModel headDim :=
             ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩
-          let gradients := MultiHeadAttention.backwardLeading h1 mha mask batch xs.2.2.2.2.1 g.1
-          let parameters := MultiHeadAttention.sum mha gradients.2
+          let gradients := MultiheadAttention.batchBackward mha mask batch xs.2.2.2.2.1 g.1
+          let parameters := MultiheadAttention.sum mha gradients.2
           (parameters.queryWeight, parameters.keyWeight, parameters.valueWeight,
             parameters.outputWeight, gradients.1, ())
         order := [4, 0, 1, 2, 3]
         order_perm := (by decide : ([4, 0, 1, 2, 3] : List (Fin 5)).Perm (List.finRange 5))
         jvp? := some fun xs dxs =>
           (Tensor.zipEach batch [n, dModel] (fun (x dx : Tensor α [n, dModel]) =>
-            MultiHeadAttention.jvp (h1 := h1) (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩)
+            MultiheadAttention.jvp (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩)
               (dmha := ⟨dxs.1, dxs.2.1, dxs.2.2.1, dxs.2.2.2.1⟩) (x := x) (dx := dx)
               (mask := mask)) xs.2.2.2.2.1 dxs.2.2.2.2.1, ()) } :=
   rfl
 
 /-- With no leading axes `Op.multiheadAttention` is the attention of one sequence: the value
-`MultiHeadAttention.forward` with the input as query and key/value, and the pullback
-`MultiHeadAttention.backward`. -/
+`MultiheadAttention.forward` with the input as query and key/value, and the pullback
+`MultiheadAttention.backward`. -/
 theorem rule?_multiheadAttention_single [Op.Capabilities α] {n numHeads dModel headDim : Nat}
     (h1 : n ≠ 0) (mask : Option (Tensor Bool [n, n])) :
     (Op.multiheadAttention (batch := []) (numHeads := numHeads) (dModel := dModel)
         (headDim := headDim) h1 mask).rule? (α := α) = some
       { forward := fun xs =>
-          (MultiHeadAttention.forward (hQ := h1) (hK := h1)
+          (MultiheadAttention.forward
             (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩) (query := xs.2.2.2.2.1)
             (keyValue := xs.2.2.2.2.1) (mask := mask), ())
         backward := fun xs g =>
-          let gradients := MultiHeadAttention.backward (h1 := h1)
+          let gradients := MultiheadAttention.backward
             (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩) (x := xs.2.2.2.2.1) (mask := mask)
             (gradOutput := g.1)
           (gradients.parameters.queryWeight, gradients.parameters.keyWeight,
@@ -98,7 +98,7 @@ theorem rule?_multiheadAttention_single [Op.Capabilities α] {n numHeads dModel 
         order := [4, 0, 1, 2, 3]
         order_perm := (by decide : ([4, 0, 1, 2, 3] : List (Fin 5)).Perm (List.finRange 5))
         jvp? := some fun xs dxs =>
-          (MultiHeadAttention.jvp (h1 := h1) (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩)
+          (MultiheadAttention.jvp (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩)
             (dmha := ⟨dxs.1, dxs.2.1, dxs.2.2.1, dxs.2.2.2.1⟩) (x := xs.2.2.2.2.1)
             (dx := dxs.2.2.2.2.1) (mask := mask), ()) } :=
   rfl
@@ -107,11 +107,11 @@ theorem rule?_multiheadAttention_single [Op.Capabilities α] {n numHeads dModel 
 `i`-th slice of the input. -/
 theorem multiheadAttention_forward_dim [Op.Capabilities α] {m : Nat} {rest : Shape}
     {n numHeads dModel headDim : Nat} (h1 : n ≠ 0) (mask : Option (Tensor Bool [n, n]))
-    (wq wk wv : Tensor α [dModel, numHeads * headDim]) (wo : Tensor α [numHeads * headDim, dModel])
+    (wq wk wv : Tensor α [numHeads * headDim, dModel]) (wo : Tensor α [dModel, numHeads * headDim])
     (x : Tensor α ((Shape.dim m rest) ++ [n, dModel])) :
     (((Op.multiheadAttention (batch := .dim m rest) (numHeads := numHeads) (dModel := dModel)
         (headDim := headDim) h1 mask).rule? (α := α)).get rfl).forward (wq, wk, wv, wo, x, ()) =
-      (Tensor.dim fun i =>
+      (Tensor.stackLeading fun i =>
         ((((Op.multiheadAttention (batch := rest) (numHeads := numHeads) (dModel := dModel)
           (headDim := headDim) h1 mask).rule? (α := α)).get rfl).forward
             (wq, wk, wv, wo, Tensor.unstack x i, ())).1, ()) :=
@@ -120,35 +120,40 @@ theorem multiheadAttention_forward_dim [Op.Capabilities α] {m : Nat} {rest : Sh
 /-- Along a leading axis the input's gradient of `Op.multiheadAttention` at index `i` is its input
 gradient on the `i`-th slices of the input and of the cotangent. The projection gradients add those
 of the sequences in row-major order (`rule?_multiheadAttention`), one entry per sequence
-(`MultiHeadAttention.backwardLeading_scalar`, `MultiHeadAttention.backwardLeading_dim`). -/
+(`MultiheadAttention.batchBackward_scalar`, `MultiheadAttention.batchBackward_dim`). -/
 theorem multiheadAttention_backward_dim [Op.Capabilities α] {m : Nat} {rest : Shape}
     {n numHeads dModel headDim : Nat} (h1 : n ≠ 0) (mask : Option (Tensor Bool [n, n]))
-    (wq wk wv : Tensor α [dModel, numHeads * headDim]) (wo : Tensor α [numHeads * headDim, dModel])
+    (wq wk wv : Tensor α [numHeads * headDim, dModel]) (wo : Tensor α [dModel, numHeads * headDim])
     (x g : Tensor α ((Shape.dim m rest) ++ [n, dModel])) :
     ((((Op.multiheadAttention (batch := .dim m rest) (numHeads := numHeads) (dModel := dModel)
         (headDim := headDim) h1 mask).rule? (α := α)).get rfl).backward (wq, wk, wv, wo, x, ())
         (g, ())).2.2.2.2.1 =
-      Tensor.dim fun i =>
+      Tensor.stackLeading fun i =>
         ((((Op.multiheadAttention (batch := rest) (numHeads := numHeads) (dModel := dModel)
           (headDim := headDim) h1 mask).rule? (α := α)).get rfl).backward
             (wq, wk, wv, wo, Tensor.unstack x i, ()) (Tensor.unstack g i, ())).2.2.2.2.1 := by
-  show (MultiHeadAttention.backwardLeading h1 ⟨wq, wk, wv, wo⟩ mask (.dim m rest) x g).1 = _
-  rw [MultiHeadAttention.backwardLeading_dim]
+  show (MultiheadAttention.batchBackward ⟨wq, wk, wv, wo⟩ mask (.dim m rest) x g).1 = _
+  rw [MultiheadAttention.batchBackward_dim]
   rfl
 
-/-- The rule of `Op.attention`. -/
-theorem rule?_attention [Op.Capabilities α] {batch : Shape} {rows keys depth width : Nat}
+/-- The rule of `Op.scaledDotProductAttention`. -/
+theorem rule?_scaledDotProductAttention [Op.Capabilities α] {batch : Shape}
+    {rows keys depth width : Nat}
     (mask : Option (Tensor Bool [rows, keys])) (schedule : Softmax.Schedule) :
-    (Op.attention (batch := batch) (depth := depth) (width := width) mask schedule).rule? (α :=
+    (Op.scaledDotProductAttention (batch := batch) (depth := depth) (width := width) mask
+    schedule).rule? (α :=
         α) = some
       { forward := fun xs =>
-          (Tensor.attention xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1.item mask none schedule, ())
+          (Tensor.scaledDotProductAttention xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1.item
+              mask none schedule, ())
         backward := fun xs g =>
           let gradients :=
-              Tensor.attentionBackward xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1.item mask none g.1
+              Tensor.scaledDotProductAttentionBackward xs.1 xs.2.1 xs.2.2.1
+                  xs.2.2.2.1.item mask none g.1
           (gradients.1, gradients.2.1, gradients.2.2.1, (), ())
         jvp? := some fun xs dxs =>
-          (Tensor.attentionJVP xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1.item mask none dxs.1 dxs.2.1
+          (Tensor.scaledDotProductAttentionJVP xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1.item
+              mask none dxs.1 dxs.2.1
             dxs.2.2.1 none, ()) } :=
   rfl
 

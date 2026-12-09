@@ -33,7 +33,7 @@ states. The kernel contains `options.kernelWidth` newest-first taps. Outputs dep
 current token and its prefix.
 
 State order is `xProj, zProj, convKernel, convBias, dtProj, dtBias, logA, bProj, cProj, dSkip,
-outProj`. Matrix orientations match `TorchLean.Mamba.SelectiveBlock`, and the positive Spec rate
+outProj`. Matrix orientations are those of `TorchLean.Mamba.Parameters`, and the positive rate
 tensor is `exp(logA)`. The time-step projection is dense, so importing a factorized reference
 checkpoint requires multiplying its two time-step projection matrices.
 
@@ -53,42 +53,23 @@ def mamba (sequenceLength inputWidth hiddenWidth : Nat)
   let innerWidth := options.expansion * hiddenWidth
   let stateWidth := options.stateWidth
   let kernelWidth := options.kernelWidth
-  let x0 : Tensor Float [inputWidth, innerWidth] :=
-    Init.tensor (.xavierUniform inputWidth innerWidth) inputWeightSeed
-  let z0 : Tensor Float [inputWidth, innerWidth] :=
-    Init.tensor (.xavierUniform inputWidth innerWidth) gateWeightSeed
-  let kernel0 : Tensor Float [kernelWidth, innerWidth] :=
-    Init.tensor (.xavierUniform kernelWidth kernelWidth) (inputWeightSeed + 1)
-  let convBias0 := Tensor.zeros (α := Float) [innerWidth]
-  let dt0 : Tensor Float [innerWidth, innerWidth] :=
-    Init.tensor (.xavierUniform innerWidth innerWidth) stateWeightSeed
-  let dtBiasValue := Float.log (Float.exp 0.01 - 1.0)
-  let dtBias0 := Tensor.full [innerWidth] dtBiasValue
+  let dtBias0 := Tensor.full [innerWidth] (Float.log (Float.exp 0.01 - 1.0))
   let logA0 : Tensor Float [innerWidth, stateWidth] :=
-    Tensor.dim fun _ => Tensor.dim fun n => Tensor.scalar (Float.log (Float.ofNat (n.val + 1)))
-  let b0 : Tensor Float [innerWidth, stateWidth] :=
-    Init.tensor (.xavierUniform innerWidth stateWidth) (stateWeightSeed + 1)
-  let c0 : Tensor Float [innerWidth, stateWidth] :=
-    Init.tensor (.xavierUniform innerWidth stateWidth) (stateWeightSeed + 2)
-  let d0 := Tensor.ones (α := Float) [innerWidth]
-  let out0 : Tensor Float [innerWidth, hiddenWidth] :=
-    Init.tensor (.xavierUniform innerWidth hiddenWidth) (gateWeightSeed + 1)
+    Tensor.stackLeading fun _ => Tensor.stackLeading fun n =>
+        Tensor.scalar (Float.log (Float.ofNat (n.val + 1)))
   { kind := s!"Mamba({inputWidth}, {hiddenWidth}, state={stateWidth}, kernel={kernelWidth})"
     stateShapes :=
-      [[inputWidth, innerWidth], [inputWidth, innerWidth], [kernelWidth, innerWidth],
+      [[innerWidth, inputWidth], [innerWidth, inputWidth], [kernelWidth, innerWidth],
        [innerWidth], [innerWidth, innerWidth], [innerWidth], [innerWidth, stateWidth],
-       [innerWidth, stateWidth], [innerWidth, stateWidth], [innerWidth], [innerWidth, hiddenWidth]]
-    initState := .cons x0 <| .cons z0 <| .cons kernel0 <| .cons convBias0 <|
-      .cons dt0 <| .cons dtBias0 <| .cons logA0 <| .cons b0 <| .cons c0 <|
-      .cons d0 <| .cons out0 .nil
-    runtimeInit := some <|
+       [stateWidth, innerWidth], [stateWidth, innerWidth], [innerWidth], [hiddenWidth, innerWidth]]
+    init :=
       .cons (.scheme (.xavierUniform inputWidth innerWidth) inputWeightSeed) <|
       .cons (.scheme (.xavierUniform inputWidth innerWidth) gateWeightSeed) <|
       .cons (.scheme (.xavierUniform kernelWidth kernelWidth) (inputWeightSeed + 1)) <|
       .cons (.scheme .zeros) <|
       .cons (.scheme (.xavierUniform innerWidth innerWidth) stateWeightSeed) <|
-      .cons (.flat (dtBias0.to FloatArray)) <|
-      .cons (.flat (logA0.to FloatArray)) <|
+      .cons (.tensor dtBias0) <|
+      .cons (.tensor logA0) <|
       .cons (.scheme (.xavierUniform innerWidth stateWidth) (stateWeightSeed + 1)) <|
       .cons (.scheme (.xavierUniform innerWidth stateWidth) (stateWeightSeed + 2)) <|
       .cons (.scheme .ones) <|
@@ -108,6 +89,6 @@ def mamba (sequenceLength inputWidth hiddenWidth : Nat)
             let token ← Ops.apply (m := m) (α := α)
                 (.indexAt (s := [sequenceLength, inputWidth]) ⟨0, Shape.AxisInBounds.proof⟩ t)
                 (xs, ())
-            Mamba.stepWithRates parameters rates state token }
+            Mamba.step parameters state token (rates := some rates) }
 
 end TorchLean.nn.Layer

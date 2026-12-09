@@ -25,7 +25,9 @@ check, and it runs the same residual composition and pooling code as larger conf
 
 @[expose] public section
 
-namespace TorchLean.Examples.ResNet
+namespace TorchLeanExamples.Models.Vision.ResNet
+open TorchLean
+open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and parser errors. -/
 def exeName : String := "resnet"
@@ -57,36 +59,36 @@ and channel width. The constructor derives the intermediate and output types fro
 -/
 abbrev modelConfig : nn.ResNet.Config 2 :=
   let convolution : nn.Conv.Config 2 :=
-    { outChannels := hiddenChannels, kernelSize := [3, 3], padding := [1, 1] }
-  { inputChannels := inputChannels
+    { outChannels := hiddenChannels, kernel := ![3, 3], padLow := ![1, 1] }
+  { inChannels := inputChannels
     spatial := [cropHeight, cropWidth]
     stem := convolution
     stages := List.replicate 2 { first := convolution, second := convolution }
     classCount := RealData.cifarClasses }
 
 /-- Batched channel-first input type derived from `modelConfig`. -/
-abbrev input : Shape := modelConfig.inputShape [batchSize]
+abbrev inputShape : Shape := modelConfig.inputShape [batchSize]
 
 /-- One row of class logits per input sample, also derived from `modelConfig`. -/
-abbrev output : Shape := modelConfig.outputShape [batchSize]
+abbrev outputShape : Shape := modelConfig.outputShape [batchSize]
 
 /-- Residual classifier from the public model API. -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.resnet modelConfig [batchSize]
 
 /-- Train the residual classifier with Adam on one-hot cross-entropy over cropped CIFAR batches. -/
-def train (runtime : Session.Config) (flags : Training.Options NPY.Options) :
+def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
     IO Trainer.Report :=
-  RealData.trainCifarClassifier batchSize cropHeight cropWidth exeName
+  RealData.trainCIFARClassifier batchSize cropHeight cropWidth exeName
     "ResNet CIFAR training" model runtime flags
     #[s!"spatial={cropHeight}x{cropWidth}", s!"hiddenChannels={hiddenChannels}"]
 
 /-- CIFAR ResNet entrypoint for the selected device, by default one step at learning rate `1e-3`. -/
 def main (args : List String) : IO UInt32 :=
   NPY.train exeName args
-    (fun rest => Training.Options.parse exeName rest defaultLogPath 1 1e-3
-      (parseData := RealData.parseCifar))
+    (fun rest => Options.Training.parse exeName rest defaultLogPath 1 1e-3
+      (parseData := RealData.parseCIFAR))
     (Training.banner exeName "ResNet CIFAR training")
     train (fun result => result.printSummary) (target := "class-label")
 
-end TorchLean.Examples.ResNet
+end TorchLeanExamples.Models.Vision.ResNet

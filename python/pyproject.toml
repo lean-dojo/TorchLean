@@ -2,7 +2,9 @@
 name = "torchlean"
 version = "0.1.0"
 description = "Compile PyTorch and JAX graphs to TorchLean IR and check them"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
+# The pullback of a PyTorch capture reads torchgen's derivatives.yaml.
+dependencies = ["PyYAML"]
 
 [build-system]
 requires = ["setuptools>=64"]

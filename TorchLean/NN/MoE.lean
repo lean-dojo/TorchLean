@@ -17,188 +17,210 @@ import Mathlib.Algebra.BigOperators.Group.List.Basic
 The facts behind the choices in `TorchLean.Tensor.Layers.MoE`, in three groups.
 
 * Routing keeps exactly `min k E` experts, and every kept expert beats every expert it displaces
-  (`card_kept`, `beats_of_kept`), whenever the comparison of the scores is a strict weak order
-  (`StrictWeak`). Real numbers satisfy this, and so do IEEE numbers other than NaN, on which `+0`
-  and `-0` tie.
-* Which experts are kept depends only on how the scores compare (`kept_congr`). Over `ℝ` the
+  (`card_isKept`, `isRankedAheadOf_of_isKept`), whenever the ranking `above` of the scores is a
+  strict weak order (`StrictWeakOrder`). Real numbers satisfy this (`strictWeakOrder_real`), and so
+  do IEEE numbers, on which `+0` and `-0` tie and NaN ranks below every other number and ties NaN.
+* Which experts are kept depends only on how the scores rank (`isKept_congr`). Over `ℝ` the
   softmax preserves every comparison, so routing on probabilities, as Mixtral does, keeps the
-  experts with the largest logits (`kept_softmax`), and the gates are the softmax of the kept
+  experts with the largest logits (`isKept_softmax`), and the gates are the softmax of the kept
   logits (`getScalar_gates_softmax`). Rounding breaks this with floats: in binary32 the
   logits `0` and `2⁻³⁰` have the same probability, so routing on probabilities keeps expert `0`
   and routing on logits keeps expert `1`.
-* Over `ℝ` the dense layer, which runs every expert, equals Mixtral's sparse block, which runs only
-  the kept ones (`forward_eq_sparseForward`).
+* Over `ℝ` Mixtral's sparse block, which runs only the kept experts, equals the dense layer, which
+  runs every expert (`forward_sparse`).
 
-A token's output depends only on that token, so a batch can be split across devices anywhere. A
-capacity per device, as in GShard and Switch, breaks this: two tokens routed to the same expert are
-both kept on two devices, but on one device the second is dropped. So does a balancing loss
-computed on each device's tokens. Computed per work unit, a fixed set of tokens, both are
-functions of the unit again.
+A token's output depends only on that token, so splitting a batch into parts does not change the
+outputs. An expert capacity counted in each part, as in the Switch Transformer (Fedus, Zoph and
+Shazeer, Section 2.2), breaks this: when an expert has one slot left in each part, two tokens routed
+to it are both kept when they lie in two parts, but in one part the second is dropped. A balancing
+loss computed on each part's tokens, also from Section 2.2, depends on the split as well, though it
+changes the training loss and not the tokens' outputs. Counted per work unit, a fixed set of tokens,
+the capacity and the loss are functions of the unit again.
+
+References:
+- William Fedus, Barret Zoph and Noam Shazeer (2022), "Switch Transformers: Scaling to Trillion
+  Parameter Models with Simple and Efficient Sparsity", Journal of Machine Learning Research 23,
+  arXiv:2101.03961, Section 2.2.
 -/
 
 @[expose] public section
 
 open scoped BigOperators
 
-namespace TorchLean.MoE
-
-open TorchLean.Tensor
-
-/-! ## Routing -/
-
-section Routing
-
+namespace TorchLean.Context
 variable {α : Type} [Context α]
 
-/-- `Context.gtBool x y` is `true` exactly when `x > y`. -/
-theorem _root_.TorchLean.Context.gtBool_eq_true {x y : α} : Context.gtBool x y = true ↔ x > y := by
-  simp [Context.gtBool]
+/-- `Context.isGreater x y` is `true` exactly when `x > y`. -/
+theorem isGreater_eq_true {x y : α} : Context.isGreater x y = true ↔ x > y := by
+  simp [Context.isGreater]
 
-/-- `Context.gtBool x y` is `false` exactly when `x > y` fails. -/
-theorem _root_.TorchLean.Context.gtBool_eq_false {x y : α} :
-    Context.gtBool x y = false ↔ ¬ x > y := by
-  rw [← Context.gtBool_eq_true, Bool.not_eq_true]
+/-- `Context.isGreater x y` is `false` exactly when `x > y` fails. -/
+theorem isGreater_eq_false {x y : α} :
+    Context.isGreater x y = false ↔ ¬ x > y := by
+  rw [← Context.isGreater_eq_true, Bool.not_eq_true]
 
-/-- Expert `j` beats expert `i` exactly when the score of `j` is above that of `i`, or `j < i` and
-the score of `i` is not above that of `j`. -/
-theorem beats_eq_true {E : ℕ} {scores : Fin E → α} {j i : Fin E} :
-    beats scores j i = true ↔ scores j > scores i ∨ (j < i ∧ ¬ scores i > scores j) := by
-  simp [beats, Context.gtBool_eq_true, Context.gtBool_eq_false]
+end TorchLean.Context
 
-/-- The comparison of `scores` is a strict weak order: no score is above itself, `>` is
-transitive, and whenever `a > c` every other score is below `a` or above `c`. -/
-structure StrictWeak {E : ℕ} (scores : Fin E → α) : Prop where
-  /-- No score is above itself. -/
-  irrefl : ∀ i, ¬ scores i > scores i
-  /-- `>` is transitive. -/
-  trans : ∀ a b c, scores a > scores b → scores b > scores c → scores a > scores c
-  /-- If `a > c`, every other score is below `a` or above `c`. -/
-  split : ∀ a b c, scores a > scores c → scores a > scores b ∨ scores b > scores c
+namespace TorchLean.MoE
+open TorchLean.Tensor
+section Routing
+variable {α : Type} [Context α]
 
-/-- Real scores are compared by a strict weak order. -/
-theorem strictWeak_real {E : ℕ} (scores : Fin E → ℝ) : StrictWeak scores where
-  irrefl _ := lt_irrefl _
-  trans _ _ _ hab hbc := lt_trans hbc hab
+/-- Over `ℝ` a score ranks above another exactly when it is larger. -/
+theorem above_eq_true_real {a b : ℝ} : above a b = true ↔ a > b := by
+  simp [above, Context.isGreater_eq_true]
+
+/-- Expert `j` beats expert `i` exactly when the score of `j` ranks above that of `i`, or `j < i`
+and the score of `i` does not rank above that of `j`. -/
+theorem isRankedAheadOf_eq_true {E : ℕ} {scores : Fin E → α} {j i : Fin E} :
+    isRankedAheadOf scores j i = true ↔
+      above (scores j) (scores i) = true ∨ (j < i ∧ above (scores i) (scores j) = false) := by
+  simp [isRankedAheadOf]
+
+/-- The ranking `above` of `scores` is a strict weak order: no score ranks above itself, `above`
+is transitive, and whenever `a` ranks above `c` every other score ranks below `a` or above `c`. -/
+structure StrictWeakOrder {E : ℕ} (scores : Fin E → α) : Prop where
+  /-- No score ranks above itself. -/
+  irrefl : ∀ i, above (scores i) (scores i) = false
+  /-- `above` is transitive. -/
+  trans : ∀ a b c, above (scores a) (scores b) = true → above (scores b) (scores c) = true →
+    above (scores a) (scores c) = true
+  /-- If `a` ranks above `c`, every other score ranks below `a` or above `c`. -/
+  split : ∀ a b c, above (scores a) (scores c) = true →
+    above (scores a) (scores b) = true ∨ above (scores b) (scores c) = true
+
+/-- Real scores are ranked by a strict weak order. -/
+theorem strictWeakOrder_real {E : ℕ} (scores : Fin E → ℝ) : StrictWeakOrder scores where
+  irrefl _ := Bool.eq_false_iff.mpr fun h => lt_irrefl _ (above_eq_true_real.mp h)
+  trans _ _ _ hab hbc :=
+    above_eq_true_real.mpr (lt_trans (above_eq_true_real.mp hbc) (above_eq_true_real.mp hab))
   split a b c hac := by
     rcases lt_or_ge (scores b) (scores a) with h | h
-    · exact Or.inl h
-    · exact Or.inr (lt_of_lt_of_le hac h)
+    · exact Or.inl (above_eq_true_real.mpr h)
+    · exact Or.inr (above_eq_true_real.mpr (lt_of_lt_of_le (above_eq_true_real.mp hac) h))
 
 variable {E : ℕ} {scores : Fin E → α}
 
 /-- Under a strict weak order no expert beats itself. -/
-theorem beats_self (h : StrictWeak scores) (i : Fin E) : beats scores i i = false := by
-  cases hb : beats scores i i
+theorem isRankedAheadOf_self (h : StrictWeakOrder scores) (i : Fin E) :
+    isRankedAheadOf scores i i = false := by
+  cases hb : isRankedAheadOf scores i i
   · rfl
-  · rcases beats_eq_true.mp hb with hb | ⟨hlt, _⟩
-    · exact absurd hb (h.irrefl i)
+  · rcases isRankedAheadOf_eq_true.mp hb with hb | ⟨hlt, _⟩
+    · simp [h.irrefl i] at hb
     · exact absurd hlt (lt_irrefl i)
 
 /-- Of two different experts, one beats the other. -/
-theorem beats_total (scores : Fin E → α) {i j : Fin E} (hij : i ≠ j) :
-    beats scores i j = true ∨ beats scores j i = true := by
-  rw [beats_eq_true, beats_eq_true]
-  by_cases h₁ : scores i > scores j
+theorem isRankedAheadOf_total (scores : Fin E → α) {i j : Fin E} (hij : i ≠ j) :
+    isRankedAheadOf scores i j = true ∨ isRankedAheadOf scores j i = true := by
+  rw [isRankedAheadOf_eq_true, isRankedAheadOf_eq_true]
+  by_cases h₁ : above (scores i) (scores j) = true
   · exact Or.inl (Or.inl h₁)
-  by_cases h₂ : scores j > scores i
+  by_cases h₂ : above (scores j) (scores i) = true
   · exact Or.inr (Or.inl h₂)
   rcases lt_or_gt_of_ne hij with h | h
-  · exact Or.inl (Or.inr ⟨h, h₂⟩)
-  · exact Or.inr (Or.inr ⟨h, h₁⟩)
+  · exact Or.inl (Or.inr ⟨h, Bool.eq_false_iff.mpr h₂⟩)
+  · exact Or.inr (Or.inr ⟨h, Bool.eq_false_iff.mpr h₁⟩)
 
 /-- Under a strict weak order beating is transitive. -/
-theorem beats_trans (h : StrictWeak scores) {a b c : Fin E} (hab : beats scores a b = true)
-    (hbc : beats scores b c = true) : beats scores a c = true := by
-  rw [beats_eq_true] at hab hbc ⊢
+theorem isRankedAheadOf_trans (h : StrictWeakOrder scores) {a b c : Fin E}
+    (hab : isRankedAheadOf scores a b = true)
+    (hbc : isRankedAheadOf scores b c = true) : isRankedAheadOf scores a c = true := by
+  rw [isRankedAheadOf_eq_true] at hab hbc ⊢
   rcases hab with hab | ⟨hab, nba⟩ <;> rcases hbc with hbc | ⟨hbc, ncb⟩
   · exact Or.inl (h.trans _ _ _ hab hbc)
   · rcases h.split a c b hab with h' | h'
     · exact Or.inl h'
-    · exact absurd h' ncb
+    · simp [ncb] at h'
   · rcases h.split b a c hbc with h' | h'
-    · exact absurd h' nba
+    · simp [nba] at h'
     · exact Or.inl h'
-  · refine Or.inr ⟨lt_trans hab hbc, fun hca => ?_⟩
+  · refine Or.inr ⟨lt_trans hab hbc, Bool.eq_false_iff.mpr fun hca => ?_⟩
     rcases h.split c b a hca with h' | h'
-    · exact ncb h'
-    · exact nba h'
+    · simp [ncb] at h'
+    · simp [nba] at h'
 
 /-- Under a strict weak order the rank of every expert is below the number `E` of experts. -/
-theorem rank_lt (h : StrictWeak scores) (i : Fin E) : rank scores i < E := by
+theorem rank_lt (h : StrictWeakOrder scores) (i : Fin E) : rank scores i < E := by
   unfold rank
   calc _ < (Finset.univ : Finset (Fin E)).card :=
         Finset.card_lt_card (Finset.filter_ssubset.mpr ⟨i, Finset.mem_univ i, by
-          simp [beats_self h]⟩)
+          simp [isRankedAheadOf_self h]⟩)
     _ = E := by simp
 
 /-- An expert that beats another has the smaller rank. -/
-theorem rank_lt_rank (h : StrictWeak scores) {i i' : Fin E} (hb : beats scores i i' = true) :
+theorem rank_lt_rank (h : StrictWeakOrder scores) {i i' : Fin E}
+    (hb : isRankedAheadOf scores i i' = true) :
     rank scores i < rank scores i' := by
   unfold rank
-  have hsub : (Finset.univ.filter fun j => beats scores j i = true) ⊆
-      Finset.univ.filter fun j => beats scores j i' = true := by
+  have hsub : (Finset.univ.filter fun j => isRankedAheadOf scores j i = true) ⊆
+      Finset.univ.filter fun j => isRankedAheadOf scores j i' = true := by
     intro j hj
     simp only [Finset.mem_filter, Finset.mem_univ, true_and] at hj ⊢
-    exact beats_trans h hj hb
+    exact isRankedAheadOf_trans h hj hb
   exact Finset.card_lt_card
-    ((Finset.ssubset_iff_of_subset hsub).mpr ⟨i, by simp [hb], by simp [beats_self h]⟩)
+    ((Finset.ssubset_iff_of_subset hsub).mpr ⟨i, by simp [hb], by simp [isRankedAheadOf_self h]⟩)
 
 /-- Different experts have different ranks, so the ranks are `0, …, E - 1` in some order. -/
-theorem rank_injective (h : StrictWeak scores) : Function.Injective (rank scores) := by
+theorem rank_injective (h : StrictWeakOrder scores) : Function.Injective (rank scores) := by
   intro i i' heq
   by_contra hne
-  rcases beats_total scores hne with hb | hb
+  rcases isRankedAheadOf_total scores hne with hb | hb
   · exact (rank_lt_rank h hb).ne heq
   · exact (rank_lt_rank h hb).ne heq.symm
 
 /-- Routing keeps exactly `min k E` experts. -/
-theorem card_kept (h : StrictWeak scores) (k : ℕ) :
-    (Finset.univ.filter fun i => kept k scores i = true).card = min k E := by
+theorem card_isKept (h : StrictWeakOrder scores) (k : ℕ) :
+    (Finset.univ.filter fun i => isKept k scores i = true).card = min k E := by
   let r : Fin E → Fin E := fun i => ⟨rank scores i, rank_lt h i⟩
   have hr : Function.Bijective r :=
     Finite.injective_iff_bijective.mp fun i i' hii' => rank_injective h (congrArg Fin.val hii')
   rw [← Fin.card_filter_val_lt.trans (min_comm E k)]
-  exact Finset.card_equiv (Equiv.ofBijective r hr) fun i => by simp [kept, r]
+  exact Finset.card_equiv (Equiv.ofBijective r hr) fun i => by simp [isKept, r]
 
 /-- The list of kept experts has `min k E` entries. -/
-theorem length_keptExperts (h : StrictWeak scores) (k : ℕ) :
+theorem length_keptExperts (h : StrictWeakOrder scores) (k : ℕ) :
     (keptExperts k scores).length = min k E := by
-  rw [← card_kept h k, keptExperts,
+  rw [← card_isKept h k, keptExperts,
     ← List.toFinset_card_of_nodup ((List.nodup_finRange E).filter _)]
   congr 1
   ext i
   simp
 
 /-- Every kept expert beats every expert that is not kept. -/
-theorem beats_of_kept (h : StrictWeak scores) {k : ℕ} {i i' : Fin E}
-    (hi : kept k scores i = true) (hi' : kept k scores i' = false) : beats scores i i' = true := by
-  simp only [kept, decide_eq_true_eq, decide_eq_false_iff_not, not_lt] at hi hi'
+theorem isRankedAheadOf_of_isKept (h : StrictWeakOrder scores) {k : ℕ} {i i' : Fin E}
+    (hi : isKept k scores i = true) (hi' : isKept k scores i' = false) :
+    isRankedAheadOf scores i i' = true := by
+  simp only [isKept, decide_eq_true_eq, decide_eq_false_iff_not, not_lt] at hi hi'
   have hne : i ≠ i' := by
     rintro rfl
     omega
-  rcases beats_total scores hne with hb | hb
+  rcases isRankedAheadOf_total scores hne with hb | hb
   · exact hb
   · exact absurd (rank_lt_rank h hb) (by omega)
 
 /-- Over `ℝ`: a kept expert's score is at least that of every expert it displaces, and larger
 unless the displaced expert has the larger index. -/
-theorem kept_dominates {scores : Fin E → ℝ} {k : ℕ} {i i' : Fin E}
-    (hi : kept k scores i = true) (hi' : kept k scores i' = false) :
+theorem isKept_dominates {scores : Fin E → ℝ} {k : ℕ} {i i' : Fin E}
+    (hi : isKept k scores i = true) (hi' : isKept k scores i' = false) :
     scores i' < scores i ∨ (scores i' = scores i ∧ i < i') := by
-  rcases beats_eq_true.mp (beats_of_kept (strictWeak_real scores) hi hi') with
+  rcases isRankedAheadOf_eq_true.mp
+      (isRankedAheadOf_of_isKept (strictWeakOrder_real scores) hi hi') with
     h | ⟨hlt, hle⟩
-  · exact Or.inl h
-  · rcases lt_or_ge (scores i') (scores i) with h | h
+  · exact Or.inl (above_eq_true_real.mp h)
+  · replace hle : ¬ scores i' > scores i := fun h' =>
+      absurd (above_eq_true_real.mpr h') (by simp [hle])
+    rcases lt_or_ge (scores i') (scores i) with h | h
     · exact Or.inl h
     · exact Or.inr ⟨le_antisymm (not_lt.mp hle) h, hlt⟩
 
-/-- Two score vectors that compare alike keep the same experts. -/
-theorem kept_congr {β : Type} [Context β] {t : Fin E → β}
-    (h : ∀ i j, t i > t j ↔ scores i > scores j) (k : ℕ) : kept k t = kept k scores := by
-  have hb : beats t = beats scores := by
+/-- Two score vectors that rank alike keep the same experts. -/
+theorem isKept_congr {β : Type} [Context β] {t : Fin E → β}
+    (h : ∀ i j, above (t i) (t j) = above (scores i) (scores j)) (k : ℕ) :
+    isKept k t = isKept k scores := by
+  have hb : isRankedAheadOf t = isRankedAheadOf scores := by
     funext j i
-    apply Bool.eq_iff_iff.mpr
-    rw [beats_eq_true, beats_eq_true, h, h]
+    simp only [isRankedAheadOf, h]
   have hr : rank t = rank scores := by
     funext i
     unfold rank
@@ -206,7 +228,7 @@ theorem kept_congr {β : Type} [Context β] {t : Fin E → β}
     ext j
     simp only [Finset.mem_filter, hb]
   funext i
-  simp only [kept, hr]
+  simp only [isKept, hr]
 
 end Routing
 
@@ -218,48 +240,50 @@ variable {E : ℕ}
 
 /-- Over `ℝ` the softmax preserves every comparison, so routing on the probabilities keeps the
 experts with the largest logits. -/
-theorem kept_softmax (k : ℕ) (logits : Tensor ℝ [E]) :
-    kept k (fun e => (Tensor.softmax logits ⟨0, Nat.one_pos⟩).getScalar e) =
-      kept k fun e => logits.getScalar e := by
+theorem isKept_softmax (k : ℕ) (logits : Tensor ℝ [E]) :
+    isKept k (fun e => (Tensor.softmax logits ⟨0, Nat.one_pos⟩).getScalar e) =
+      isKept k fun e => logits.getScalar e := by
   cases E with
   | zero =>
       funext i
       exact i.elim0
   | succ n =>
-      apply kept_congr
+      apply isKept_congr
       intro i j
-      rw [Tensor.softmax_zero_vec, Softmax.getScalar_vec_eq_exp_div,
+      apply Bool.eq_iff_iff.mpr
+      rw [above_eq_true_real, above_eq_true_real, Tensor.softmax_zero_vec,
+        Softmax.getScalar_vec_eq_exp_div,
         Softmax.getScalar_vec_eq_exp_div]
       have hZ : 0 < ∑ j, Real.exp (logits.getScalar j) :=
         Finset.sum_pos (fun _ _ => Real.exp_pos _) Finset.univ_nonempty
       rw [gt_iff_lt, gt_iff_lt, div_lt_div_iff_of_pos_right hZ, Real.exp_lt_exp]
 
-private theorem getScalar_topKMaskVec (k : ℕ) (scores : Tensor ℝ [E]) (e : Fin E) :
-    (topKMaskVec k scores).getScalar e =
-      if kept k (fun j => scores.getScalar j) e then 1 else 0 := by
-  simp [topKMaskVec]
+private theorem getScalar_topkMaskVec (k : ℕ) (scores : Tensor ℝ [E]) (e : Fin E) :
+    (topkMaskVec k scores).getScalar e =
+      if isKept k (fun j => scores.getScalar j) e then 1 else 0 := by
+  simp [topkMaskVec]
 
 /-- The kept experts as a finite set. -/
 noncomputable abbrev keptSet (k : ℕ) (scores : Fin E → ℝ) : Finset (Fin E) :=
-  Finset.univ.filter fun e => kept k scores e = true
+  Finset.univ.filter fun e => isKept k scores e = true
 
 /-- Over `ℝ`, the gate of expert `e` is its probability divided by the total probability of the
 kept experts, or zero when `e` is not kept. -/
 theorem getScalar_gates (k : ℕ) (logits : Tensor ℝ [E]) (e : Fin E) :
     let p := fun j => (Tensor.softmax logits ⟨0, Nat.one_pos⟩).getScalar j
     (gates k logits).getScalar e =
-      if kept k p e then p e / ∑ j ∈ keptSet k p, p j else 0 := by
+      if isKept k p e then p e / ∑ j ∈ keptSet k p, p j else 0 := by
   intro p
   have hsum : Tensor.sum
       (Tensor.softmax logits ⟨0, Nat.one_pos⟩ *
-        topKMaskVec k (Tensor.softmax logits ⟨0, Nat.one_pos⟩)) = ∑ j ∈ keptSet k p, p j := by
-    rw [Tensor.sum_vec, Finset.sum_filter]
+        topkMaskVec k (Tensor.softmax logits ⟨0, Nat.one_pos⟩)) = ∑ j ∈ keptSet k p, p j := by
+    rw [Tensor.sum_vector, Finset.sum_filter]
     refine Finset.sum_congr rfl fun j _ => ?_
-    simp only [mul_def, Tensor.getScalar_zipWith, getScalar_topKMaskVec]
+    simp only [mul_def, Tensor.getScalar_zipWith, getScalar_topkMaskVec]
     split <;> simp [p]
   simp only [gates]
   rw [hsum]
-  simp only [div_def, Tensor.getScalar_zipWith, mul_def, getScalar_topKMaskVec]
+  simp only [div_def, Tensor.getScalar_zipWith, mul_def, getScalar_topkMaskVec]
   simp only [Tensor.getScalar_full]
   split <;> simp [p]
 
@@ -268,13 +292,13 @@ largest logits. -/
 theorem getScalar_gates_softmax (k : ℕ) (logits : Tensor ℝ [E]) (e : Fin E) :
     let l := fun j => logits.getScalar j
     (gates k logits).getScalar e =
-      if kept k l e then Real.exp (l e) / ∑ j ∈ keptSet k l, Real.exp (l j) else 0 := by
+      if isKept k l e then Real.exp (l e) / ∑ j ∈ keptSet k l, Real.exp (l j) else 0 := by
   intro l
   have hset :
       keptSet k (fun j =>
           (Tensor.softmax logits ⟨0, Nat.one_pos⟩).getScalar j) = keptSet k l := by
-    simp only [keptSet, kept_softmax, l]
-  rw [getScalar_gates, hset, kept_softmax]
+    simp only [keptSet, isKept_softmax, l]
+  rw [getScalar_gates, hset, isKept_softmax]
   cases E with
   | zero => exact e.elim0
   | succ n =>
@@ -293,7 +317,7 @@ theorem gates_simplex (k : ℕ) (hk : 0 < k) (hE : 0 < E) (logits : Tensor ℝ [
   set l := fun j => logits.getScalar j
   have hpos : 0 < ∑ j ∈ keptSet k l, Real.exp (l j) := by
     apply Finset.sum_pos (fun _ _ => Real.exp_pos _)
-    rw [← Finset.card_pos, card_kept (strictWeak_real l)]
+    rw [← Finset.card_pos, card_isKept (strictWeakOrder_real l)]
     exact lt_min hk hE
   refine ⟨fun e => ?_, ?_⟩
   · rw [getScalar_gates_softmax]
@@ -331,22 +355,23 @@ theorem combine_apply (gates : Tensor ℝ [E]) (outputs : Fin E → Tensor ℝ s
   rw [combine, foldl_add_apply, ← Fin.sum_univ_def]
   simp [mul_def]
 
-/-- Over `ℝ`, the dense layer computes exactly Mixtral's sparse block. -/
-theorem forward_eq_sparseForward {σ : Shape} (k : ℕ)
+/-- Over `ℝ`, Mixtral's sparse block computes exactly the dense layer. -/
+theorem forward_sparse {σ : Shape} (k : ℕ)
     (router : Tensor ℝ σ → Tensor ℝ [E]) (experts : Fin E → Tensor ℝ σ → Tensor ℝ s)
     (x : Tensor ℝ σ) :
-    forward k router experts x = sparseForward k router experts x := by
-  apply Tensor.Rep.ext
+    forward k router experts x (sparse := true) = forward k router experts x := by
+  apply Tensor.ext
   intro c
   let p := fun j => (Tensor.softmax (router x) ⟨0, Nat.one_pos⟩).getScalar j
   have htotal : (keptExperts k p).foldl (fun acc e => acc + p e) 0 = ∑ j ∈ keptSet k p, p j := by
     rw [← List.foldl_map (f := p) (g := fun a b : ℝ => a + b), ← List.sum_eq_foldl, keptExperts,
       sum_map_filter, ← Fin.sum_univ_def, Finset.sum_filter]
-  show combine (gates k (router x)) (fun e => experts e x) c =
-    ((keptExperts k p).foldl
+  simp only [forward, ite_true, Bool.false_eq_true, ite_false, keptGates, List.foldl_map]
+  show ((keptExperts k p).foldl
       (fun acc e => acc + (experts e x *
         Tensor.full _ (p e / (keptExperts k p).foldl (fun acc e => acc + p e) 0)))
-      (Tensor.full _ 0)) c
+      (Tensor.full _ 0)) c = combine (gates k (router x)) (fun e => experts e x) c
+  symm
   rw [combine_apply, foldl_add_apply, htotal, keptExperts, sum_map_filter, ← Fin.sum_univ_def]
   simp only [Tensor.full_apply, zero_add]
   refine Finset.sum_congr rfl fun e _ => ?_

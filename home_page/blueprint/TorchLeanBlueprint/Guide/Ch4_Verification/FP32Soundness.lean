@@ -1,7 +1,7 @@
 import VersoManual
 -- The executable examples use FloatLib directly. The imports below supply TorchLean's bounds.
 import FloatLib
-import TorchLean.Verify.Floats.FP32
+import TorchLean.Verify.Floats.Rounded
 import TorchLean.Verify.RuntimeApprox.NF.CROWN
 import TorchLean.Verify.LibTorch.Contract
 import TorchLeanBlueprint.Bib
@@ -19,8 +19,8 @@ open TorchLean.Roundoff TorchLean.NF
 -- TorchLean specializes rounded-real error bounds at binary32.
 open TorchLean
 
--- The native arithmetic contract is where the "which provider actually ran this?" question is
--- stated as a hypothesis rather than assumed away, so the last section quotes it directly.
+-- The native arithmetic contract states agreement with a native provider as a hypothesis, and the
+-- section on native execution quotes it directly.
 open LibTorch.Contract
 
 -- Verso compares each `leanOutput` block against the real compiler message. Several signatures
@@ -38,17 +38,38 @@ open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 #doc (Manual) "Float32 Soundness" =>
 %%%
 tag := "fp32-soundness"
+file := "Float32-Soundness"
 %%%
 
-A real-valued verifier proves that the winning logit leads a competitor by `0.12`. That margin is
-not yet a statement about Float32 execution. If each rounded logit may move by `0.03`, the winner
-may move down while the competitor moves up, leaving only
+This page states which floating-point semantics TorchLean's binary32 results are about and which
+operations each result covers. Three semantics appear, from the most abstract to the most concrete:
+
+- *The rounded-real proof model* `Rounded .binary32`: exact real arithmetic followed by
+  nearest-even rounding onto the binary32 grid, with gradual underflow and without NaN, infinity,
+  signed zero or an upper exponent bound. The single-operation half-ULP bound holds in every
+  format. The linear-layer bound, the network bounds for `Linear → ReLU → Linear` and for a
+  three-layer tanh MLP, and the IBP inflation theorem are stated for every rounded-real format
+  `NF β fexp rnd` with round-to-nearest, and `Rounded .binary32` is one instance.
+- *FloatLib binary32* (`ExecFloat.Binary 8 23`): an executable model of all 32-bit encodings.
+  Exact bridge theorems identify its finite results with the `Rounded format` operation for
+  addition, subtraction, multiplication, division, fused multiply-add, square root and maximum,
+  and its minimum and order on finite operands with those of the reals. Its `exp` and `log` are
+  correctly rounded for finite inputs in their domains whose exact results lie below the overflow
+  threshold, and TorchLean's configured inverse trigonometric functions are correctly rounded on
+  their domains. Its `tanh` has no error theorem.
+- *Native providers*, such as a LibTorch kernel: agreement with FloatLib's addition, subtraction,
+  multiplication, division, square root and fused multiply-add is a hypothesis, `Agreement`, from
+  which the half-ULP bound follows for every finite native result on the operation's domain.
+
+These results exist to carry a margin proved over the reals to a rounded execution. Suppose a
+verifier over the reals proves that the winning logit leads a competitor by `0.12`. If each
+rounded logit may move by `0.03`, the winner may move down while the competitor moves up, leaving
 
 $$`0.12-0.03-0.03=0.06.`
 
-The remaining margin is positive. With an original margin of `0.04`, however, the same two error
-budgets would leave a negative lower bound and wouldn't establish that the winner survives. These
-comparisons use exact real arithmetic:
+The remaining margin is positive. With an original margin of `0.04`, the same two error budgets
+leave a negative lower bound and don't establish that the winner survives. Both comparisons are
+exact real arithmetic:
 
 ```lean
 -- Pay the possible error of both competing logits before
@@ -60,27 +81,27 @@ example : (0.04 : ℝ) - 0.03 - 0.03 < 0 := by
   norm_num
 ```
 
-The second calculation doesn't show that the rounded classifier changes its answer. It shows that
-the proposed error budget is too large to rule out a change.
+The second calculation doesn't show that the rounded classifier changes its answer, only that the
+error budget is too large to rule out a change.
 
-To justify the `0.03`, we must choose a Float32 model, derive an operator-level error budget,
-compose those bounds through the network, and account for the result in the verifier's final margin.
+Justifying the `0.03` takes four steps: choose a binary32 model, derive an error budget for each
+operator, compose those bounds through the network, and subtract the result from the verifier's
+final margin.
 
-The direction of each inequality matters. To protect the winner, we need a lower bound on its
-rounded logit and an upper bound on the competitor's rounded logit. An absolute error estimate
-provides both directions, so it can serve either role. A negative remaining lower bound means that
-this argument is inconclusive: it doesn't select an input that changes the prediction. This
-distinction lets a verifier report an insufficient numerical margin without confusing it with a
-counterexample to the network's property.
+The direction of each inequality matters. Protecting the winner needs a lower bound on its rounded
+logit and an upper bound on the competitor's rounded logit, and an absolute error estimate gives
+both. A negative remaining lower bound makes the argument inconclusive without exhibiting an input
+that changes the prediction, so a verifier can report an insufficient numerical margin without
+mistaking it for a counterexample to the network's property.
 
 # Binary32 Representation
 
-The error depends on the spacing of representable values. Choose `ExecFloat.Binary 8 23` for
-binary32: eight exponent bits and twenty-three stored fraction bits. FloatLib can expose its
-encoding as a `UInt32` and decode a finite value as a dyadic rational. In the four decoded records,
-`significand` is a nonnegative integer, and `exponent` gives its power-of-two scale. With
-`negative := false`, the value is `significand * 2^exponent`, and a true `negative` flag negates
-it.
+Rounding error depends on the spacing of representable values. FloatLib's binary32 is
+`ExecFloat.Binary 8 23`, with eight exponent bits and twenty-three stored fraction bits. FloatLib
+exposes its encoding as a `UInt32` and decodes a finite value as a dyadic rational. In the four
+decoded records below, `significand` is a nonnegative integer and `exponent` its power-of-two
+scale. With `negative := false` the value is `significand * 2^exponent`, and a true `negative` flag
+negates it.
 
 ```lean (name := fpsGrid)
 -- Decode exact grid points at one and at both ends of the
@@ -114,9 +135,8 @@ some { negative := false, significand := 16777215, exponent := 104 }
 
 In the first record, one appears as $`2^{23}\cdot2^{-23}`, so the significand carries 24 bits and
 the grid immediately above `1` has spacing $`2^{-23}`: the next float above `1` is
-`8388609 * 2^-23`, exactly one step away. The largest finite float is $`(2^{24}-1)\cdot2^{104}`. At
-the other end, the smallest positive float is $`1\cdot2^{-149}`, which Lean will print as an exact
-rational if asked:
+`8388609 * 2^-23`. The largest finite float is $`(2^{24}-1)\cdot2^{104}`, and the smallest positive
+float is $`1\cdot2^{-149}`, which FloatLib also returns as an exact rational:
 
 ```lean (name := fpsMinSub)
 -- The rational output exposes the minimum subnormal without
@@ -128,9 +148,8 @@ rational if asked:
 some (1 / 713623846352979940529142984724747568191373312)
 ```
 
-The two exponents `-23` and `-149` are precisely the two numbers that define the proof model. Its
-exponent function is `fltExp (-149) 24`, and evaluating that function at a large and a small
-magnitude recovers the normal and subnormal regimes shown by those decoded values:
+The exponent function of the proof model is `fltExp (-149) 24`. Evaluated at a normal and at a
+subnormal magnitude, it gives the two spacing exponents `-23` and `-149` of the decoded values:
 
 ```lean
 -- The same exponent policy describes normal spacing and the
@@ -148,9 +167,9 @@ the result gives the exponent of the grid spacing. In the normal range, subtract
 the spacing track the magnitude. Near zero, the lower limit fixes the spacing at
 $`2^{\mathtt{emin}}`, allowing successively smaller subnormal significands on the same grid.
 
-The table compares these exact values with familiar `float32` format metadata. Its
-`smallest_subnormal` and `nmant` field names are NumPy's (the two libraries don't expose identical
-`finfo` interfaces), and the printed decimal values approximate the same format limits.
+The table compares these exact values with the `float32` metadata of PyTorch and NumPy. The field
+names `smallest_subnormal` and `nmant` are NumPy's (the two libraries' `finfo` interfaces differ),
+and the printed decimals approximate the same format limits.
 
 :::table +header
 *
@@ -177,10 +196,10 @@ The table compares these exact values with familiar `float32` format metadata. I
 
 The decoded significand isn't the stored fraction field. At one, the decoded integer includes the
 leading bit that normal binary32 values leave implicit in their encoding. The subnormal record
-instead has significand one and the fixed exponent `-149`, with no additional leading bit to
-recover. This explains the apparently different sizes of the printed integers. All four records use
-the same interpretation (integer times a power of two), so they can be compared exactly without
-relying on how many decimal places a printer chooses.
+instead has significand one and the fixed exponent `-149`, with no leading bit to recover, which
+is why the printed integers differ so much in size. All four records have the same interpretation,
+an integer times a power of two, so they compare exactly, independently of how many decimal places
+a printer chooses.
 
 # Decimal Rounding In Binary32
 
@@ -212,7 +231,7 @@ some { negative := false, significand := 10066330, exponent := -25 }
 some { negative := false, significand := 10066330, exponent := -25 }
 ```
 
-PyTorch agrees, for the same reason:
+PyTorch gives the same answer in `float32`:
 
 ```
 >>> # Use binary32 explicitly; the familiar binary64 example
@@ -223,24 +242,23 @@ PyTorch agrees, for the same reason:
 True
 ```
 
-Rounding `0.1` and `0.2` to 24 bits, adding exactly, and rounding once more happens to land on the
-same grid point as rounding `0.3` itself. That coincidence depends on the chosen precision.
+Rounding `0.1` and `0.2` to 24 bits, adding exactly and rounding once more lands on the same grid
+point as rounding `0.3` itself. The coincidence depends on the precision.
 
 Changing precision therefore requires recomputing the relevant error budgets. Moving from `float32`
-to `bfloat16` (which has eight significand bits) can reuse the generic format theory. But the
-binary32-specific bridges, constants, and composed budgets need new specializations, and changing
+to `bfloat16`, which has eight significand bits, reuses the generic format theory, but the
+binary32-specific bridges, constants and composed budgets need new specializations, and changing
 one exponent function doesn't establish a new native backend bridge.
 
-The shared grid point `10066330 * 2^-25` isn't the rational number three tenths. Here `ofFloat32`
-imports Lean's native `Float32` arguments by their interchange words (the decimal literals have
-already rounded to binary32). Then the addition and comparison use FloatLib's configured
-operations. Keeping the conversion in view avoids turning a precision-specific observation into a
-claim that decimal fractions have become exactly representable.
+The shared grid point `10066330 * 2^-25` isn't the rational number three tenths. `ofFloat32`
+imports Lean's native `Float32` arguments by their interchange words, so the decimal literals have
+already been rounded to binary32, and the addition and comparison then use FloatLib's configured
+operations. The example says nothing about decimal fractions becoming exactly representable.
 
 # Machine Epsilon And Unit Roundoff
 
 The spacing at one and the unit roundoff are different constants, though both are sometimes called
-"machine epsilon". Here's a computation that distinguishes them:
+"machine epsilon". Two additions distinguish them:
 
 ```lean (name := fpsEps)
 -- Compare a half-spacing tie with an increment of one full
@@ -264,12 +282,11 @@ false
 The two bit patterns are $`2^{-24}` and $`2^{-23}`. Adding $`2^{-24}` to `1` gives back `1`,
 because the exact sum sits exactly halfway between `1` and its neighbour and ties round to even.
 Adding $`2^{-23}` moves to the next float. So $`2^{-23}` is the spacing, reported by NumPy as
-`finfo(float32).eps`, while $`2^{-24}` is half the spacing immediately above `1`. Higham writes the
-second one $`u` and calls it the unit roundoff (it's half the first). Both constants appear in
-TorchLean, and the absolute error theorem uses half the local ULP, which also accounts for the
-fixed spacing in the subnormal range.
+`finfo(float32).eps`, and $`2^{-24}`, half the spacing immediately above `1`, is what Higham calls
+the unit roundoff $`u`. Both constants appear in TorchLean. The absolute error theorem uses half
+the local ULP, which also accounts for the fixed spacing in the subnormal range.
 
-The spacing at `1` is a theorem, not a measurement:
+The spacing at `1` is a theorem:
 
 ```lean
 -- Express one as a radix power so the generic ULP theorem
@@ -285,8 +302,8 @@ theorem fpsUlpOne :
   norm_num [bpow, Radix.toReal, binaryRadix]
 ```
 
-The useful error theorem applies at an arbitrary exact result, including values that are not
-representable. Instantiating it at $`1` alone would have zero actual rounding error:
+The rounding theorem holds at every real `x`, representable or not. (At a grid point such as $`1`
+the actual rounding error is zero.)
 
 ```lean
 -- Instantiate the nearest-rounding theorem at an arbitrary
@@ -299,15 +316,14 @@ theorem fpsHalfUlp (x : ℝ) :
     nearestEven x
 ```
 
-Where a uniform relative-error formulation would fail, the absolute half-ULP formulation remains
-useful. At the midpoint between zero and the least positive subnormal, rounding to zero loses the
-entire nonzero value: the relative error is one. But the absolute error is still only half the
-subnormal spacing. Thus `fpsHalfUlp` can cover that point with the same statement used near one,
-while a relative estimate using the normal-range unit roundoff needs a hypothesis excluding this
-underflow situation.
+The absolute half-ULP form holds where a uniform relative-error form fails. At the midpoint between
+zero and the least positive subnormal, rounding to zero loses the entire nonzero value, so the
+relative error is one, while the absolute error is half the subnormal spacing. `fpsHalfUlp` covers
+that point with the same statement it uses near one, whereas a relative estimate with the
+normal-range unit roundoff needs a hypothesis excluding underflow.
 
-Rounding also breaks associativity. We can see why the evaluation order belongs in an error
-bound by adding the same two increments in different orders:
+Rounding also breaks associativity, which is why the evaluation order belongs in an error bound.
+Adding the same two increments in different orders gives different results:
 
 ```lean (name := fpsAssoc)
 -- Only the parentheses change, and each addition still
@@ -330,9 +346,9 @@ true
 false
 ```
 
-Left to right, each $`2^{-24}` is swallowed separately and the result is `1`. Grouped to the right,
-the two halves combine exactly into $`2^{-23}` first and then survive. PyTorch reproduces both
-lines:
+Left to right, each $`2^{-24}` is absorbed separately and the result is `1`. Grouped to the right,
+the two halves first combine exactly into $`2^{-23}`, which survives the second addition. PyTorch
+gives the same two results:
 
 ```
 >>> # Repeat both associations with the same binary32
@@ -344,34 +360,34 @@ True
 False
 ```
 
-A sum of $`n` floats therefore has no single value, only a value per evaluation order. That's why
-our dot-product bound is stated about a specific fold, not about "the sum", and why a claim about a
-GPU kernel has to say something about reduction order before it can say anything about error.
+A floating-point sum of $`n` terms has one value per evaluation order. Our dot-product bound is
+therefore stated for a specific fold, and an error claim about a GPU kernel has to specify the
+kernel's reduction order.
 
 # Rounded Reals And Executable Formats
 
-`FP32` is TorchLean's rounded-real proof model:
+`Rounded format` is TorchLean's rounded-real proof model, used here at `FloatFormat.binary32`:
 
 ```
 -- The proof model fixes binary radix, gradual underflow,
 -- and nearest-even rounding.
-abbrev FP32 :=
-  NF binaryRadix (Model.fexpOf FloatFormat.binary32) nearestEven
+abbrev Rounded (format : FloatFormat) :=
+  NF binaryRadix (Model.fexpOf format) nearestEven
 ```
 
-In this model, arithmetic is performed exactly over the reals, then rounded to the
-binary32-precision grid with gradual underflow and nearest-even rounding. This follows the
-rounded-real construction of {Informal.citep flocq2011}[]. An error such as
-`round(x + y) - (x + y)` can then be bounded with real analysis. A bit-level model needs decoding
-and an operation-agreement theorem to reach the same comparison.
+In this model, arithmetic is performed exactly over the reals and then rounded to the
+binary32-precision grid with gradual underflow and nearest-even rounding, following the rounded-real
+construction of {Informal.citep flocq2011}[]. An error such as `round(x + y) - (x + y)` can then be
+bounded with real analysis. A bit-level model needs decoding and an operation-agreement theorem to
+reach the same comparison.
 
-`FP32` has no NaN, infinity, signed zero, exception flags, or upper exponent cutoff. It therefore
-describes rounding error without describing every binary32 behavior. Connecting it to native code
-requires a separate account of those cases, whose numerical consequences are discussed by
-{Informal.citet goldberg1991}[].
+`Rounded .binary32` has no NaN, infinity, signed zero, exception flags or upper exponent cutoff. It
+describes rounding error, not every binary32 behavior, and connecting it to native code requires a
+separate account of those cases, whose numerical consequences {Informal.citet goldberg1991}[]
+discusses.
 
-Looking at the two ends of the format is a good way to see what "no upper cutoff" costs and what it
-doesn't. At the bottom, the two models agree, because `FP32` keeps the same smallest step:
+The two ends of the format show where the models agree and where they differ. At the bottom they
+agree, because `Rounded .binary32` keeps the same smallest step:
 
 ```lean
 -- Specialize the spacing theorem at binary32.
@@ -383,9 +399,9 @@ example :
     (FloatFormat.binary32.fracWidth + 1) (by positivity)
 ```
 
-An exact magnitude at or below half of $`2^{-149}` rounds to zero under nearest-even rounding. Our
-example sits exactly halfway between zero and the minimum positive subnormal, and both models
-resolve the tie toward zero. This is ordinary gradual-underflow rounding:
+Under nearest-even rounding, an exact magnitude at or below half of $`2^{-149}` rounds to zero. The
+value below lies exactly halfway between zero and the least positive subnormal, and both models
+resolve the tie toward zero:
 
 ```lean (name := fpsUnderflow)
 -- The midpoint between zero and the least positive
@@ -397,9 +413,9 @@ resolve the tie toward zero. This is ordinary gradual-underflow rounding:
 true
 ```
 
-At the upper end, adding the largest finite binary32 value to itself produces infinity. But the
-rounded-real model has no upper cutoff, so it represents the corresponding rounded sum as a finite
-real value:
+At the upper end, adding the largest finite binary32 value to itself produces infinity in FloatLib
+binary32, while the rounded-real model, which has no upper cutoff, represents the rounded sum as a
+finite real value:
 
 ```lean (name := fpsOverflow)
 -- Finite operands can overflow, so input finiteness alone
@@ -412,21 +428,30 @@ real value:
 true
 ```
 
-Without an upper exponent cutoff, `FP32` arithmetic has a total, unbounded-exponent meaning.
-Connecting it to a network execution still requires finite-path hypotheses. FloatLib binary32
-represents all 32-bit encodings, including NaN, infinity, subnormals and signed zero. Use it when a
-claim depends on those cases or exact result bits. For the two APIs, start at the [FP32 proof
-semantics](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Verify/Floats/FP32.lean) and
-{ref "floats"}[the direct FloatLib representation and arithmetic].
+Without an upper exponent cutoff, `Rounded .binary32` arithmetic is total, with unbounded
+exponents, and connecting it to a network execution requires finite-path hypotheses. FloatLib
+binary32 represents all 32-bit encodings, including NaN, infinity, subnormals and signed zero, and
+is the model for claims that depend on those cases or on exact result bits. The source of the
+[rounded-real proof
+semantics](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Verify/Floats/Rounded.lean)
+and {ref "floats"}[Floating-Point Semantics], for the FloatLib representation and arithmetic,
+document the two APIs.
 
 Exact bridge theorems join the models for covered finite-path operations: basic arithmetic, FMA,
-square root, order, and min/max. Their qualifications are operation-specific. The total division
-bridge, for example, assumes a finite quotient, while the dyadic form states a nonzero-denominator
-condition explicitly. A composite expression needs finite intermediate results, not merely finite
-inputs. On IEEE formats, the configured `exp`, `log`, `atan`, `asin`, `acos` and `atan2` are
-correctly rounded, while the approximate `tanh` still needs a separate accuracy or refinement
-contract. A subnormal result is finite, but `0/0`, overflow to infinity, and square root of a
-negative value aren't paths that the rounded-real theorem silently absorbs.
+square root, order, and min/max. `IEEE754.toRounded x hx` reads a configured value `x` with a
+finiteness proof `hx` as a point of `Rounded format`; a NaN or an infinity has no rounded reading.
+`IEEE754.toRounded_add`, `toRounded_sub`, `toRounded_mul`, `toRounded_div`, `toRounded_fma`,
+`toRounded_sqrt` and `toRounded_max` state that a finite configured result reads as the
+`Rounded format` operation on the read operands, whose finiteness follows from the result's.
+Their qualifications are operation-specific. `toRounded_div` also asks for a finite divisor,
+because a finite value divided by an infinity is a finite signed zero; that case stays on `Model`
+(`IEEE754.model_div_eq_zero_of_isInfinite_right`). The total division bridge assumes a finite
+quotient, while the dyadic form states a nonzero-denominator condition explicitly. A composite
+expression needs finite intermediate results, not merely finite inputs. On IEEE formats, the
+configured `exp`, `log`, `atan`, `asin`, `acos` and `atan2` are correctly rounded, while the
+approximate `tanh` still needs a separate accuracy or refinement contract. A subnormal result is
+finite, but `0/0`, overflow to infinity, and square root of a negative value aren't paths that the
+rounded-real theorem silently absorbs.
 
 For a composite expression, finiteness must be available at the point where each bridge is applied.
 Finite weights and inputs don't exclude an overflowing product inside a dot product, even if later
@@ -488,42 +513,42 @@ Its source docstrings record the following correspondences:
   * `relative_error_round_ulp`, `ulp_div_abs_le_FLT_normal`
 *
   * `binary_float`, `Bplus` and friends
-  * no analogue in `FP32` (FloatLib binary32 fills that role)
+  * no analogue in `Rounded format` (FloatLib binary32 fills that role)
 :::
 
 Three design choices in that table explain the reusable interface.
 
-First, the float layer follows Flocq's generic format instead of a standalone binary32 definition.
-Separate format-specific developments would duplicate much of the grid and rounding theory. In the
-generic construction a format is a function $`\mathtt{fexp}:\mathbb{Z}\to\mathbb{Z}` plus a
+First, the float layer follows Flocq's generic format instead of a standalone binary32 definition,
+since separate format-specific developments would duplicate most of the grid and rounding theory.
+In the generic construction a format is a function $`\mathtt{fexp}:\mathbb{Z}\to\mathbb{Z}` plus a
 validity condition, so binary32 is a single definition and every bound about it is an instance of a
 bound proved once.
 
 The validity class records the conditions on the exponent function that the generic rounding proofs
-need. Its `flocq_valid` field and names such as `negligibleExp` keep the source terminology, so you
-can compare the two definitions side by side.
+need. Its `flocq_valid` field and names such as `negligibleExp` keep Flocq's terminology, so the two
+definitions can be compared side by side.
 
 `round` takes the rounding mode as a separate argument, and `nearestEven` supplies that choice for
-this specialization. Directed interval rounding can use the same format and ULP machinery. But the
-half-ULP estimate depends on nearest rounding, while the grid alone only determines which values
-are representable.
+this specialization. Directed interval rounding uses the same format and ULP machinery, but the
+half-ULP estimate depends on nearest rounding: the grid alone only determines which values are
+representable.
 
 Flocq also contains a bounded-exponent `binary_float` type with the IEEE-754 special values and
-proved operations over it. `FP32` has no counterpart (that job belongs to FloatLib binary32).
-Beyond the paper {Informal.citep flocq2011}[], Boldo and Melquiond's *Computer Arithmetic and
-Formal Proofs* (ISTE Press, 2017) gives a book-length account of Flocq's approach. TorchLean
+proved operations over it. `Rounded format` has no counterpart; FloatLib binary32 plays that
+role. Beyond the paper {Informal.citep flocq2011}[], Boldo and Melquiond's *Computer Arithmetic
+and Formal Proofs* (ISTE Press, 2017) gives a book-length account of Flocq's approach. TorchLean
 imports the corresponding generic theory from `FloatLib.Floats.Formats.Flocq`, and its binary32
 specialization and network error bounds build on those Lean definitions and proofs.
 
 # Rounding Error For A Single Operation
 
-Each local arithmetic-rounding term reduces to one kind of fact: one operation, one rounding, and
-half an ULP of the exact real result. Addition gives the basic example.
+Every local rounding term in the bounds below is an instance of one fact: one operation, one
+rounding, and half an ULP of the exact real result. For addition:
 
 ```lean
 -- The bound covers only the rounding of the addition
 -- itself.
-example (a b : FP32) :
+example (a b : Rounded .binary32) :
     |(a + b).val - (a.val + b.val)| ≤
       Model.halfUlpAt FloatFormat.binary32
         (a.val + b.val) :=
@@ -531,32 +556,30 @@ example (a b : FP32) :
     (a.val + b.val)
 ```
 
-Read `a.val` as the exact real value of the float `a`, and `(a + b).val` as the real value of the
-rounded sum. The claim is that they differ by at most `Model.halfUlpAt FloatFormat.binary32` of
-the exact sum, which is `Model.ulpAt FloatFormat.binary32`
-of it divided by two, as stated by `fpsHalfUlp`. Subtraction, multiplication, division, square
-root, `exp`, `log`, the trigonometric and hyperbolic functions, and `abs` also round their exact
-real result once, so `Model.abs_roundAt_sub_le` gives each of them the same bound.
+Here `a.val` is the exact real value of the float `a` and `(a + b).val` the real value of the
+rounded sum. They differ by at most `Model.halfUlpAt FloatFormat.binary32` of the exact sum, which
+is `Model.ulpAt FloatFormat.binary32` of it divided by two, as in `fpsHalfUlp`. Subtraction,
+multiplication, division, square root, `exp`, `log`, the trigonometric and hyperbolic functions,
+and `abs` also round their exact real result once, so `Model.abs_roundAt_sub_le` gives each of
+them the same bound.
 
 The tolerance is `Model.halfUlpAt FloatFormat.binary32` evaluated at the exact real result of the
-operation. It describes the rounding introduced by this step, while errors already present in its
-operands must be accounted for separately when composing operations. A relative form is available
-separately through `relative_error_round_ulp`, and it's the better tool when the question is about
-significant digits, not about an absolute margin.
+operation. It covers the rounding introduced by this step; errors already present in the operands
+are accounted for separately when operations are composed. The relative form
+`relative_error_round_ulp` is the better tool when the question is about significant digits
+instead of an absolute margin.
 
-For the transcendental operations, the single-operation statement concerns the NF definition:
-evaluate the specified real function and round its result once. It therefore has a local rounding
-bound without choosing a polynomial approximation, table, or range-reduction algorithm. An
-executable implementation of that function can introduce approximation error before its final
-rounding, and `Model.abs_roundAt_sub_le` doesn't estimate that additional error. This is why the
-tanh network result is meaningful over `FP32` while its executable transcendental bridge remains a
-separate obligation.
+For the transcendental operations, the single-operation statement is about the NF definition:
+evaluate the real function and round its result once. The bound therefore involves no polynomial
+approximation, table or range-reduction algorithm. An executable implementation of the function
+can introduce approximation error before its final rounding, and `Model.abs_roundAt_sub_le`
+doesn't estimate that error. For this reason the tanh network theorem holds over
+`Rounded .binary32` while the bridge to an executable `tanh` remains a separate obligation.
 
-Even for addition, the local theorem can be conservative. If the exact sum is already a grid point,
-its actual rounding error is zero, while the half-ULP allowance can remain positive. A composed
-bound is allowed to overestimate in this way. Removing such a term requires an exactness argument
-for that operation at those operands, not the observation that the reported budget looks larger
-than the measured discrepancy.
+The local theorem can be conservative even for addition. If the exact sum is a grid point, its
+actual rounding error is zero while the half-ULP allowance stays positive, and a composed bound may
+overestimate in this way. Removing such a term requires an exactness argument for that operation at
+those operands; a reported budget larger than a measured discrepancy is not such an argument.
 
 # Linear Layer Error Bounds
 
@@ -564,11 +587,10 @@ A single output of a linear layer already combines several rounded operations:
 
 $$`y_i=b_i+\sum_{j=0}^{n-1}W_{ij}x_j.`
 
-Runtime weights, bias, and input may begin near their real counterparts. Each product introduces
-another rounded result, the dot product accumulates those results in a declared order, and the bias
-addition rounds once more. `linearErrorBudget` spells out the expression obtained by composing the
-matrix-vector and final-addition bounds. `approxTensor_linear` proves that this expression bounds
-every output coordinate.
+The runtime weights, bias and input may already differ from their real counterparts. Each product
+is rounded, the dot product accumulates the products in a declared order, and the bias addition
+rounds once more. `linearErrorBudget` is the expression obtained by composing the matrix-vector and
+final-addition bounds, and `approxTensor_linear` proves that it bounds every output coordinate.
 
 The budget takes error bounds for weights, bias, and input, and the theorem requires approximation
 evidence for each of those three quantities:
@@ -597,52 +619,49 @@ evidence for each of those three quantities:
   {WS : Linear ℝ inDim outDim} {xS : Tensor ℝ [inDim]}
   {WR : Linear (NF β fexp rnd) inDim outDim}
   {xR : Tensor (NF β fexp rnd) [inDim]} {epsW epsb epsx : ℝ},
-  ApproxTensor NF.toReal WS.weights WR.weights epsW →
+  ApproxTensor NF.toReal WS.weight WR.weight epsW →
     ApproxTensor NF.toReal WS.bias WR.bias epsb →
       ApproxTensor NF.toReal xS xR epsx →
         ApproxTensor NF.toReal (WS.forward xS) (WR.forward xR)
           (linearErrorBudget epsW epsb epsx WR xR)
 ```
 
-The real side uses `Linear ℝ inDim outDim`. The rounded side uses the same tensor
-specification over `NF β fexp rnd`, the reals rounded by the rule `rnd` onto the grid of the
-exponent function `fexp` in radix `β`. `FP32` is this type at binary32, so the theorem applies to
-it as stated. `ApproxTensor` relates the two tensors componentwise after interpreting the rounded
-values as reals. Thus the theorem is about a shaped layer, not an isolated scalar multiply.
+The real side uses `Linear ℝ inDim outDim`. The rounded side uses the same tensor specification
+over `NF β fexp rnd`, the reals rounded by the rule `rnd` onto the grid of the exponent function
+`fexp` in radix `β`. `Rounded format` is this type on the grid of a binary format, so the theorem
+applies to it as stated. `ApproxTensor` relates the two tensors componentwise after interpreting
+the rounded values as reals, so the theorem is about a shaped layer, not an isolated scalar
+multiplication.
 
-Our dot-product budget follows the same index list as the runtime fold. At each index `k`, it adds
+The dot-product budget follows the same index list as the runtime fold. At each index `k`, it adds
 three contributions to the accumulated error:
 
-- $`(|a_k|+\varepsilon_a)\varepsilon_b+(|b_k|+\varepsilon_b)\varepsilon_a`, a bound on existing
-  operand errors, including products of the error budgets
+- $`|a_k|\varepsilon_b+|b_k|\varepsilon_a+\varepsilon_a\varepsilon_b`, a bound on existing
+  operand errors, including the product of the error budgets
 - `ulp(a_k * b_k) / 2`, from rounding the product
 - `ulp(acc + prod) / 2`, from rounding the accumulation
 
-We start the fold at `ulp(0) / 2`, which by `ulp_zero FloatFormat.binary32` is $`2^{-150}` for
-binary32 (the half-step at the very bottom of the grid). That's a conservative initial budget: the
-zero accumulator itself is exact, so the term doesn't mean that initializing it incurs an error.
-Then the bias addition contributes one more $`\varepsilon_x+\varepsilon_y+\mathtt{ulp}(x+y)/2`
-term, and `linfNorm` collapses the resulting per-coordinate tensor of bounds into one number
-for the layer. You'll find the source in
-{src "TorchLean/Verify/RuntimeApprox/NF/Linalg.lean"}[`dotStep` and `dotBound`] and
+The fold starts at an exact zero with budget `0`. The bias addition then contributes one more
+$`\varepsilon_x+\varepsilon_y+\mathtt{ulp}(x+y)/2` term, and `Tensor.maxAbs` reduces the
+per-coordinate tensor of bounds to one number for the layer. The definitions are in
+{src "TorchLean/Verify/RuntimeApprox/NF/Sum.lean"}[`productError` and `listSumBoundState`],
+{src "TorchLean/Verify/RuntimeApprox/NF/Linalg.lean"}[`dotBound`] and
 {src "TorchLean/Verify/RuntimeApprox/NF/Elementwise.lean"}[`addBoundTensor`].
 
-Two things follow from that shape. First, the bound depends on the actual runtime weights and
-input, not only on their sizes, because `ulp` is evaluated at the intermediate values. A network
-whose activations sit near `1` gets a much smaller budget than one whose activations sit near
-`10^4`, and the expression says so. The bound is tied to the left-to-right fold, as the
-non-associativity experiment demonstrates. Reassociate the sum and this isn't the right bound
-for it.
+Two consequences follow. The bound depends on the actual runtime weights and input, not only on
+their sizes, because `ulp` is evaluated at the intermediate values: a network whose activations lie
+near `1` gets a much smaller budget than one whose activations lie near `10^4`. And the bound is
+tied to the left-to-right fold, as the non-associativity example shows, so it doesn't apply to a
+reassociated sum.
 
-That's also the concrete difference between a proved budget and a tuned tolerance. PyTorch users
-will recognize the situation, because it's what `torch.testing.assert_close` is for
-{Informal.citep pytorch2019}[] . Its dtype-based default tolerances are engineering defaults, not a
-per-model theorem: nothing derives them from the operations a particular model performs, and
-nothing tells you when a deeper network needs a looser value. A caller who has `linearErrorBudget`
-instead can inspect it, compare it with a safety margin, and see which of the weights, the bias, or
-the input width is responsible when the margin fails.
+This is the difference between a proved budget and a tuned tolerance such as the dtype-based
+defaults of `torch.testing.assert_close` {Informal.citep pytorch2019}[]. Those defaults are
+engineering choices, not a per-model theorem: they aren't derived from the operations a particular
+model performs, and they don't indicate when a deeper network needs a looser value. A caller with
+`linearErrorBudget` can inspect the budget, compare it with a safety margin, and see whether the
+weights, the bias or the input width is responsible when the margin fails.
 
-Input sensitivity and arithmetic rounding are visible separately in a linear layer. With exact,
+The budget keeps input sensitivity and arithmetic rounding apart. With exact,
 fixed weights and a coordinatewise input error at most `epsx`, the perturbation in row `i` is
 bounded by `epsx` times the sum of the absolute weights in that row. Weight uncertainty and rounded
 arithmetic then add further terms. A small final dot product doesn't make these contributions
@@ -652,10 +671,10 @@ numerical accuracy.
 
 # Composed Network Error Bounds
 
-Our two-layer ReLU theorem feeds the first linear budget through the rounded ReLU rule, then uses
-the result as the input budget for the second linear layer. The three-layer tanh theorem repeats
-that pattern through two smooth activations, and neither theorem hides its final expression behind
-an existential tolerance.
+The two-layer ReLU theorem passes the first linear budget through the rounded ReLU rule and uses
+the result as the input budget of the second linear layer. The three-layer tanh theorem repeats the
+pattern through two smooth activations. Both theorems state their final budget as an explicit
+expression, not as an existentially quantified tolerance.
 
 ```lean (name := fpsMlpBudget)
 -- The two-layer expression carries separate errors for both
@@ -669,9 +688,9 @@ an existential tolerance.
   Linear (NF β fexp rnd) d1 d2 → Tensor (NF β fexp rnd) [d0] → ℝ
 ```
 
-Five real errors go into this budget: weights and bias of each layer, and the input. Printing the
-composed correctness theorems in full would obscure the point (they're long), so the page
-elaborates them without displaying the result. Their conclusion has the same shape as
+Five real errors go into this budget: the weight and bias errors of each layer, and the input
+error. The composed correctness theorems are long, so the page elaborates them without displaying
+the result. Their conclusion has the same shape as
 `approxTensor_linear`, with the network's forward expression in place of the single
 `Linear.forward` call:
 
@@ -679,35 +698,35 @@ elaborates them without displaying the result. Their conclusion has the same sha
 -- Inspect the composed network statements rather than
 -- assuming closure for every architecture.
 #check @approxTensor_reluTwoLayerMLP
-#check @tanhMLP3ErrorBudget
-#check @approxTensor_tanhMLP3
+#check @tanhThreeLayerMLPErrorBudget
+#check @approxTensor_tanhThreeLayerMLP
 ```
 
-Read the argument lists and the shape of the composition is visible: the two-layer budget consumes
-five errors, a weight and a bias error per layer and the input error. The three-layer tanh budget
-takes seven in the same way, and the error of each hidden layer, passed through its tanh, is the
-input error of the next. You can analyze these explicit real-valued expressions and bound them
-further. They're noncomputable Lean definitions, though, so printing them as executable numerical
-certificates needs a separate computable bound. ULP-dependent expressions also need not be
-differentiable everywhere.
+The argument lists show the composition. The three-layer tanh budget takes seven errors, one for
+each of its six parameter tensors and one for the input, and the approximation theorem takes
+evidence for each of them. The error of each hidden layer, passed through its tanh, is the input
+error of the next. These explicit real-valued expressions can be analyzed and bounded further, but
+they are noncomputable Lean definitions, so printing them as executable numerical certificates
+needs a separate computable bound. ULP-dependent expressions also need not be differentiable
+everywhere.
 
-ReLU is 1-Lipschitz, so it doesn't amplify existing forward error. Even so, this NF implementation
+ReLU is 1-Lipschitz, so it doesn't amplify existing forward error. The NF implementation still
 wraps `max x 0` in `ofReal`, and its generic bound conservatively adds a half-ULP rounding term.
-For representable inputs that rounding is exact, but the displayed composed budget doesn't remove
-it automatically. And the tanh theorem accounts for activation rounding too.
+For representable inputs that rounding is exact, but the composed budget doesn't remove the term
+automatically. The tanh theorem accounts for activation rounding as well.
 
-These are architecture-shaped theorems for `Linear → ReLU → Linear` and
-`Linear → tanh → Linear → tanh → Linear`. They demonstrate composition and cover the corresponding
-examples, but they don't give an FP32 theorem to every model assembled from arbitrary operations.
+These theorems are specific to the architectures `Linear → ReLU → Linear` and
+`Linear → tanh → Linear → tanh → Linear`. They show how the bounds compose and cover the
+corresponding examples, but they don't give a binary32 theorem for every model assembled from
+arbitrary operations.
 
-In the three-layer statements, the seven error arguments correspond to six parameter tensors and
-one input tensor, and the approximation theorem consumes evidence for each of them. Affine stages
-consume input and parameter errors. Each tanh stage turns the error `e` of its pre-activation into
-`min e 2 + ulp(tanh a) / 2` per coordinate: `tanh` is 1-Lipschitz, and no two of its values differ
-by more than 2. So small input errors pass through tanh as they pass through ReLU, plus one
-rounding term, and exact inputs cost only that rounding term.
+In the three-layer theorem, the affine stages consume input and parameter errors. Each tanh stage
+turns the error `e` of its pre-activation into `min e 2 + ulp(tanh a) / 2` per coordinate: `tanh` is
+1-Lipschitz, and no two of its values differ by more than 2. Small input errors therefore pass
+through tanh as they pass through ReLU, plus one rounding term, and exact inputs cost only that
+rounding term.
 
-These statements concern forward values. ReLU's Lipschitz property remains valid when an input
+These statements are about forward values. ReLU's Lipschitz property remains valid when an input
 perturbation crosses zero, so the forward bound doesn't need a fixed activation pattern. A
 derivative theorem asks a different question at zero and needs its own smoothness conditions or
 selected-rule interpretation. Nothing in the composed forward budget supplies the missing analytic
@@ -721,22 +740,10 @@ amount gives
 
 $$`[\mathrm{lo}-\varepsilon_{\mathrm{out}},\;\mathrm{hi}+\varepsilon_{\mathrm{out}}].`
 
-`reluTwoLayerMLP_ibp_sound` proves this construction pointwise for the two-layer ReLU MLP.
-It combines the real IBP theorem with `approxTensor_reluTwoLayerMLP`, and its named budget is
-`ibpReLUTwoLayerMLPErrorBudget`.
-
-```lean (name := fpsIbpBudget)
--- The runtime input remains an argument of this pointwise
--- IBP error budget.
-#check @ibpReLUTwoLayerMLPErrorBudget
-```
-
-```leanOutput fpsIbpBudget (whitespace := lax)
-@ibpReLUTwoLayerMLPErrorBudget : {β : Radix} → {fexp : ℤ → ℤ} → [ValidExp fexp] →
-  {rnd : ℝ → ℤ} → {inDim hidDim outDim : ℕ} →
-  CROWN.TwoLayerMLP (NF β fexp rnd) inDim hidDim outDim →
-  Tensor (NF β fexp rnd) [inDim] → ℝ → ℝ → ℝ → ℝ → ℝ → ℝ
-```
+`reluTwoLayerMLP_ibp_sound` proves this construction pointwise for the two-layer ReLU MLP. It
+combines the real IBP theorem `CROWN.MLP.boundIBP_sound`, stated over the two layers of
+`MLP.forward`, with `approxTensor_reluTwoLayerMLP`, and its `epsOut` is the network's forward-error
+budget `reluTwoLayerMLPErrorBudget` above.
 
 ```lean
 -- Combine real enclosure at the input with the network’s
@@ -747,20 +754,19 @@ It combines the real IBP theorem with `approxTensor_reluTwoLayerMLP`, and its na
 The tensor argument makes this budget pointwise in the runtime input. `CROWN.Box.inflate` uses one
 amount across output coordinates, but it doesn't make that amount uniform over the input box. A
 box-wide enclosure needs an upper bound that dominates the pointwise budget for every admissible
-input. Our theorem establishes the pointwise result and leaves that further estimate to the
-application.
+input. The theorem establishes the pointwise result and leaves that estimate to the application.
 
 The enclosure theorem's hypotheses relate four parameter tensors and the exact and rounded inputs.
 Its box-membership premise concerns the exact input `xS`, and the rounded input `xR` is related to
-it by `ex`, which is then propagated through the network. Consequently, requiring `xR` to lie in a
-similarly printed box wouldn't replace the stated premise about `xS`. An application must identify
+it by `ex`, which is then propagated through the network. Requiring `xR` to lie in a similar box
+doesn't replace the premise about `xS`. An application must identify
 the intended real input and provide both its membership and approximation evidence.
 
 Bounds on parameter magnitudes, activations, and intermediate sums can supply a uniform budget. A
 maximum observed over sampled inputs can't replace that proof.
 
-Both margin-transfer lemmas are small enough to read in full, and they're the exact formal content
-of the `0.12` calculation we started with:
+The two margin-transfer lemmas are the formal content of the `0.12` calculation at the top of the
+page:
 
 ```lean (name := leMargin)
 -- An upper-threshold proof must reserve room for upward
@@ -784,43 +790,42 @@ of the `0.12` calculation we started with:
 
 Here `z` is the real value of the rounded output, such as `NF.toReal yR` for a runtime value `yR`,
 so both lemmas hold in every format. For a scalar threshold, `le_of_real_le_sub_margin` and
-`ge_of_real_ge_add_margin` package the same arithmetic. For a classifier, apply it to both logits:
-the true logit may fall by its budget and the competitor may rise by its budget. So the real margin
-must pay both costs, just as in the `0.12` example at the start.
+`ge_of_real_ge_add_margin` apply directly. For a classifier they apply to both logits: the true
+logit may fall by its budget and the competitor may rise by its budget, so the real margin must
+absorb both, as in the `0.12` example.
 
-Both printed threshold lemmas have non-strict conclusions. They allow the rounded value to land
-exactly on the threshold after using the entire error budget. That's sufficient for a property
-stated with `≤` or `≥`. For a unique winning class, a surviving pairwise margin must instead be
-strictly positive, unless a separate argument uses the classifier's tie convention. The final
-comparison should therefore match the property being certified, including whether equality is
-acceptable.
+Both lemmas have non-strict conclusions: the rounded value may land exactly on the threshold after
+using the entire error budget, which suffices for a property stated with `≤` or `≥`. For a unique
+winning class, the surviving pairwise margin must instead be strictly positive, unless a separate
+argument uses the classifier's tie convention. The final comparison has to match the property being
+certified, including whether equality is acceptable.
 
 # Executable Refinement And Native Execution
 
-So far, the result concerns the rounded-real `FP32` semantics. For a network whose primitives are
-covered, a FloatLib binary32 claim can use the exact finite-path bridges and discharge their domain
-and finiteness hypotheses. Those bridges cover basic arithmetic, FMA, square root, order, and
-min/max behavior. For `exp` and `log`, the configured binary32 versions are FloatLib's correctly
-rounded functions: `ExecFloat.Binary.CorrectlyRounded.toReal_exp_eq_roundAt` and
-`toReal_log_eq_roundAt` state that a finite input in the domain whose exact result lies below the
-overflow threshold rounds that result once. TorchLean's configured inverse trigonometric functions
-round once in the same sense (`ConfiguredBinary.toReal_atan`, `toReal_asin`, `toReal_acos` and
-`toReal_atan2`). Their real results are at most $`\pi` in magnitude, so a finite input in the
+The results so far are about the rounded reals `Rounded .binary32`. For a network whose
+primitives are covered, a claim about FloatLib binary32 can use the exact finite-path bridges and
+discharge their domain and finiteness hypotheses. The bridges cover basic arithmetic, FMA, square
+root, order and min/max. For `exp` and `log`, the configured binary32 versions are
+FloatLib's correctly rounded functions: `ExecFloat.Binary.CorrectlyRounded.toReal_exp_eq_roundAt`
+and `toReal_log_eq_roundAt` state that a finite input in the domain whose exact result lies below
+the overflow threshold rounds that result once. TorchLean's configured inverse trigonometric
+functions round once in the same sense (`ConfiguredBinary.toReal_atan`, `toReal_asin`, `toReal_acos`
+and `toReal_atan2`). Their real results are at most $`\pi` in magnitude, so a finite input in the
 domain never overflows. `roundoff` has no numerical rule for them, so `#roundoff_coverage` records
 their routes as unsupported. FloatLib's `tanh` is an approximation without such a theorem, so the
-three-layer tanh MLP theorem remains a result about the `FP32` proof model.
+three-layer tanh MLP theorem remains a result about the `Rounded .binary32` proof model.
 
 FloatLib also proves correspondence with Lean's logical native float model. Its native round-trip
 theorem covers every value. Addition and subtraction correspondence require finite inputs, while
 their results may overflow. Its square-root theorem covers every configured input through native
 export, which canonicalizes NaNs. These are operation-specific statements about Lean's logical
-definitions, with the hypotheses shown in {ref "floats"}[the floating-point chapter].
+definitions, with the hypotheses shown in {ref "floats"}[Floating-Point Semantics].
 
-Agreement with a compiled provider requires a further account of the native program and
-compilation path. Here the contract states the assumption and proves its consequences, which is
-what the native arithmetic contract does. A native kernel returns a bit word, which enters as a
-value of the format, and its agreement with one of FloatLib's operations is a named hypothesis.
-For binary32 addition it unfolds as follows:
+Agreement with a compiled provider requires a further account of the native program and its
+compilation path. TorchLean's native arithmetic contract (`LibTorch.Contract`) states that
+agreement as an assumption and proves its consequences. A native kernel returns a bit word, which
+enters as a value of the format, and its agreement with one of FloatLib's operations is a named
+hypothesis. For binary32 addition it unfolds as follows:
 
 ```lean (name := fpsNativeAgree)
 -- Agreement is a proposition about one supplied native
@@ -857,10 +862,10 @@ in NaN encodings:
 ```
 
 `EqUpToNaN native reference` holds when the two values are equal, which for values of one format
-means equal bit words, or both are NaNs. The recorded parity results include different NaN
-encodings for invalid operations, so strict bit equality would reject those providers. Allowing
-that difference preserves the finite-result consequences: if the native result is finite, the NaN
-alternative is impossible.
+means equal bit words, or both are NaNs. A native provider can return a different NaN encoding for
+an invalid operation (the parity sweep below counts these differences separately), and strict bit
+equality would reject it. Allowing the difference loses none of the finite-result consequences: if
+the native result is finite, the NaN alternative is impossible.
 
 ```lean (name := fpsAgreeFinite)
 -- Finiteness eliminates the alternative in which both
@@ -877,8 +882,8 @@ alternative is impossible.
   EqUpToNaN native reference → ExecFloat.Binary.isFinite native = true → native = reference
 ```
 
-So under the assumption, a finite native sum *is* FloatLib's sum, as a value and not only up to a
-payload:
+Under the assumption, a finite native sum *is* FloatLib's sum, as a value and not only up to a NaN
+payload. The equality also retains the sign of zero, which conversion to a real number erases:
 
 ```lean (name := fpsNativeEq)
 -- Provider agreement and a finite result identify
@@ -922,20 +927,20 @@ example (native : FloatLib.Floats.Binary64 →
 rounds each exact result once, by FloatLib's `ExecFloat.Binary.toReal_*_eq_roundAt` theorems, and
 `Model.abs_roundAt_sub_le` bounds that rounding.
 
-`Agreement` remains an assumption about the provider's operations.
-`scripts/checks/cuda.sh parity` exercises it in binary32 for addition, multiplication, division,
-square root and fused multiply-add, but a finite sweep doesn't establish the universal claims, and
-no sweep covers subtraction or binary64. Fast-math settings can violate them. FMA contraction can
-also change which expression is evaluated, and reductions can use different schedules even when
-each scalar operation satisfies the contract. Those expression-level choices need their own
-agreement statements. For the deterministic CUDA sum, `LibTorch.reduceSumTree` fixes the schedule,
-and `LibTorch.abs_toReal_sub_sum_le` bounds a finite native sum that agrees with it. Work on
-verified compilation {Informal.citep boldo2015}[] addresses another part of this connection between
-source arithmetic and machine execution.
+`Agreement` remains an assumption about the provider's operations. `scripts/checks/cuda.sh parity`
+tests it in binary32 for addition, multiplication, division, square root and fused multiply-add,
+but a finite sweep doesn't establish the universal statements, and no sweep covers subtraction or
+binary64. Fast-math settings can break agreement. FMA contraction can also change which expression
+is evaluated, and reductions can use different schedules even when each scalar operation satisfies
+the contract. Those expression-level choices need their own agreement statements. For the
+deterministic CUDA sum, `LibTorch.reduceSumTree` fixes the schedule, and
+`LibTorch.abs_toReal_sub_sum_le` bounds a finite native sum that agrees with it. Work on verified
+compilation {Informal.citep boldo2015}[] addresses another part of this connection between source
+arithmetic and machine execution.
 
-The `float32_semantics` example described in the floating-point chapters is regression evidence for
-one execution path, not that agreement theorem. A complete deployment claim therefore has a visible
-chain:
+The `float32_semantics` example of {ref "floating-point-literature"}[Rounding Error Analysis] is
+regression evidence for one execution path, not an agreement theorem. A complete deployment claim
+is a chain of results:
 
 ```
 -- The hypotheses must describe the same model, input
@@ -947,36 +952,30 @@ real property
   = property of the selected execution path
 ```
 
-Some applications stop earlier because their theorem is intentionally about the rounded-real model.
-That's a legitimate claim as long as it says so. {ref "floats"}[*Floating-Point Semantics*]
-constructs the two numerical representations, while {ref "verification"}[*Neural Network
-Verification*] develops the graph and checker side of the argument.
+Some applications stop earlier because their theorem is about the rounded-real model, which is a
+legitimate claim when it says so. {ref "floats"}[*Floating-Point Semantics*] constructs the two
+numerical representations, and {ref "verification"}[*Neural Network Verification*] develops the
+graph and checker side of the argument.
 
-The finite-result implication retains the sign of zero, which conversion to a real number erases.
-
-
-# Remaining Deployment Proof Obligations
+# Limitations
 
 Applying these results to a complete deployment still requires the following work.
 
-These budgets are pointwise in the input. Turning `ibpReLUTwoLayerMLPErrorBudget` into a box-wide
-constant needs an upper bound valid over the whole input box (it need not be the least upper
-bound). We don't prove such a bound here.
-
-Here the architecture-specific examples are `Linear → ReLU → Linear` and a three-layer tanh
-network. For other models, the {ref "runtime-approximation"}[runtime approximation chapter] states
-`RevGraph.backprop_approx` for a `RevGraph` whose nodes carry proved local error bounds. No model
-is lowered to a `RevGraph`, so applying it to a model needs the graph, its local rules and a proof
-that the graph computes the model.
-
-Our tanh network theorem doesn't cover the executable `tanh` (one of FloatLib's approximation
-kernels, with no error theorem), and the correctly rounded `exp` and `log` don't supply that
-bridge.
-
-Native agreement remains an assumption. The production parity sweep tests concrete inputs and
-rejects finite-bit disagreements. Contraction and reduction schedules need additional
-expression-level policies. Native conformance remains supported by tests and the declared
-toolchain boundary.
+- The budgets are pointwise in the input. Turning `reluTwoLayerMLPErrorBudget` into a box-wide
+  constant needs an upper bound valid over the whole input box (not necessarily the least one), and
+  no such bound is proved here.
+- The architecture-specific theorems cover `Linear → ReLU → Linear` and a three-layer tanh network.
+  For other models, {ref "runtime-approximation"}[Runtime Approximation] states
+  `RuntimeApprox.backprop_approx` for a reverse graph whose nodes carry proved local error bounds.
+  No model is lowered to a reverse graph, so applying it to a model needs the graph, its local
+  rules and a proof that the graph computes the model.
+- The tanh network theorem doesn't cover the executable `tanh`, one of FloatLib's approximation
+  kernels with no error theorem, and the correctly rounded `exp` and `log` don't supply that
+  bridge.
+- Native agreement remains an assumption. The parity sweep tests concrete inputs and rejects
+  finite-bit disagreements, but it proves nothing about other inputs. Contraction and reduction
+  schedules need additional expression-level policies, and native conformance rests on tests and
+  the declared toolchain boundary.
 
 # References
 

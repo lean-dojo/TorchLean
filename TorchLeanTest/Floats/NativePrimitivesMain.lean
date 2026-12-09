@@ -14,4 +14,4 @@ Entry point for `scripts/lake.sh exe native_float32_parity`, including CUDA refe
 
 /-- Run native binary32 conformance checks or emit reference cases for the CUDA harness. -/
 public def main (args : List String) : IO Unit :=
-  TorchLean.Test.NativePrimitives.main args
+  TorchLeanTest.Floats.NativePrimitives.main args

@@ -6,11 +6,6 @@ Authors: TorchLean Team
 
 module
 
-public meta import TorchLean.Tensor.Einops.Elab.Einsum
-public meta import TorchLean.Tensor.Einops.Elab.Pack
-public meta import TorchLean.Tensor.Literal
-public meta import TorchLean.Tensor.Einops.Elab.Transform
-public meta import TorchLean.Tensor.Tactic.Einops.Report
 public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Layers.Normalization
@@ -20,9 +15,9 @@ public import TorchLeanExamples.BugZoo.BatchNorm
 /-!
 # BugZoo: constant normalization slices
 
-Normalization layers should have a boring answer on a constant slice. If every value in the slice
-being normalized is the same finite value `x`, then the slice mean is `x`, the variance is zero, and
-the normalized activations are zero.
+On a constant slice, normalization has a simple answer. If every value in the slice being
+normalized is the same finite value `x`, then the slice mean is `x`, the variance is zero, and the
+normalized activations are zero.
 
 For affine normalization layers this gives the contract:
 
@@ -41,7 +36,8 @@ statistics on a constant slice is outside their scope.
 
 @[expose] public section
 
-namespace TorchLean.Examples.BugZoo.ConstantSlice
+namespace TorchLeanExamples.BugZoo.ConstantSlice
+open TorchLean
 
 /-- Batch normalization along `dim` of the tensor with every entry `x`, with running mean `x`,
 running variance zero, scale `gamma` and bias `beta` in every channel, has every entry `beta`. -/
@@ -58,15 +54,17 @@ epsilon and output gradient `dy`. -/
 theorem scaleGrad_eq_zero {s : Shape} (dim : Fin s.rank) (x epsilon : ℝ)
     (gamma : Tensor ℝ [s.extent dim]) (dy : Tensor ℝ s) :
     (BatchNorm.runningBackward (Tensor.full s x) dim gamma (Tensor.full _ x) (Tensor.full _ 0)
-      epsilon dy).scaleGradient = 0 := by
-  apply Tensor.Rep.ext
+      epsilon dy).scale = 0 := by
+  apply Tensor.ext
   intro o
   simp only [BatchNorm.runningBackward]
-  rw [Tensor.reduce_sum_otherAxes_apply, Tensor.Rep.zero_apply]
+  rw [BatchNorm.runningNormalized_eq _ _ _ _ _ (fun _ => Context.isFinite_real _)
+      fun _ => Context.isFinite_real _,
+    Tensor.reduce_sum_otherAxes_apply, Tensor.zero_apply]
   refine Finset.sum_eq_zero fun c _ => ite_eq_right_iff.mpr fun _ => ?_
   simp only [Tensor.sub_def, Tensor.div_def, Tensor.mul_def, Tensor.zipWith_apply,
     Tensor.full_apply]
   rw [Tensor.broadcast_axis_apply, Tensor.getScalar_eq_apply, Tensor.full_apply]
   simp
 
-end TorchLean.Examples.BugZoo.ConstantSlice
+end TorchLeanExamples.BugZoo.ConstantSlice

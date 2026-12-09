@@ -24,7 +24,7 @@ write DDIM samples and reconstructions as PPM images. It has two data modes:
 Both modes share one entrypoint, and each has its own typed branch because Lean tracks the image
 height and width in the tensor type.
 
-## Why unconditional samples are still modest
+## Limitations of the default model
 
 The default epsilon predictor is a small residual CNN that keeps the input resolution and reads the
 timestep from one broadcast channel. It is enough to exercise real image loading, CUDA training,
@@ -69,9 +69,10 @@ scripts/lake.sh -Kcuda=true exe torchlean diffusion --device cuda --dataset cifa
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.Diffusion
+namespace TorchLeanExamples.Models.Generative.Diffusion
+open TorchLean
+open TorchLeanExamples.Models.Options
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "diffusion"
@@ -94,11 +95,11 @@ local instance : NeZero cifarCropHeight := ⟨by decide⟩
 local instance : NeZero cifarCropWidth := ⟨by decide⟩
 
 /-- Shape of a clean image batch $x_0$: NCHW with the fixed `batchSize`. -/
-abbrev output (c h w : Nat) : Shape :=
+abbrev imageShape (c h w : Nat) : Shape :=
   [batchSize, c, h, w]
 
 /-- Epsilon-model input dimensions: image channels plus one broadcast timestep channel. -/
-abbrev input (c h w : Nat) : Shape :=
+abbrev conditionedShape (c h w : Nat) : Shape :=
   [batchSize, c + 1, h, w]
 
 /--
@@ -106,12 +107,12 @@ Epsilon-predictor configuration for images with `c` channels and size `h × w`.
 
 A kernel radius of one on both axes gives every convolution a `3×3` same-padding kernel.
 -/
-def config (c h w hiddenChannels : Nat) :
+def predictorConfig (c h w hiddenChannels : Nat) :
     nn.NoisePredictor.Config 2 :=
   { dataChannels := c
     spatial := [h, w]
     hiddenChannels := hiddenChannels
-    kernelRadius := [1, 1] }
+    kernelRadius := ![1, 1] }
 
 /--
 Residual epsilon predictor for one typed image shape: a stem convolution, two residual blocks and
@@ -120,15 +121,15 @@ an output convolution, with ReLU between them.
 Every convolution is `3×3` with same padding, so the predictor maps `c + 1` input channels to `c`
 noise channels at the input resolution.
 -/
-def model (c h w hiddenChannels : Nat) :
-    nn.Builder (nn.Sequential (input c h w) (output c h w)) :=
+def noisePredictor (c h w hiddenChannels : Nat) :
+    nn.Builder (nn.Sequential (conditionedShape c h w) (imageShape c h w)) :=
   by
     let built :=
       nn.NoisePredictor.residual
-        (config c h w hiddenChannels) (batchShape := [batchSize])
+        (predictorConfig c h w hiddenChannels) (batchShape := [batchSize])
     rw [nn.NoisePredictor.Config.inputShape,
       nn.NoisePredictor.Config.outputShape] at built
-    simpa [input, output, config] using built
+    simpa [conditionedShape, imageShape, predictorConfig] using built
 
 /--
 Crop one typed CIFAR minibatch to `cifarCropHeight × cifarCropWidth` and map it into diffusion
@@ -138,14 +139,13 @@ The loader returns pixel values in $[0,1]$ and diffusion training works in $[-1,
 goes through `Diffusion.unitToSignedUnit`, the map $x \mapsto 2x - 1$.
 -/
 def cifarBatch
-    (batchSample : Sample.Batch Float batchSize RealData.cifarImage RealData.cifarTarget) :
+    (batchSample : Sample.Batch Float batchSize RealData.cifarImageShape RealData.cifarTarget) :
     Except String (Tensor Float
-      (output RealData.cifarChannels cifarCropHeight cifarCropWidth)) := do
-  let cropped ←
-    RealData.cropCifarBatch batchSize cifarCropHeight cifarCropWidth batchSample
+      (imageShape RealData.cifarChannels cifarCropHeight cifarCropWidth)) := do
+  let cropped ← Data.Image.cropTopLeft? cifarCropHeight cifarCropWidth batchSample.input
   let unitImage :
-      Tensor Float (output RealData.cifarChannels cifarCropHeight cifarCropWidth) := by
-    simpa [output] using cropped.input
+      Tensor Float (imageShape RealData.cifarChannels cifarCropHeight cifarCropWidth) := by
+    simpa [imageShape] using cropped
   pure (Diffusion.unitToSignedUnit unitImage)
 
 /--
@@ -157,11 +157,11 @@ $[-1,1]$.
 def imageNet64Batch
     (batchSample :
       Sample.Batch Float batchSize RealData.imageNet64Image RealData.imageNet64Target) :
-    Tensor Float (output RealData.imageNet64Channels RealData.imageNet64Height
+    Tensor Float (imageShape RealData.imageNet64Channels RealData.imageNet64Height
       RealData.imageNet64Width) := by
-  let unitImage : Tensor Float (output RealData.imageNet64Channels RealData.imageNet64Height
+  let unitImage : Tensor Float (imageShape RealData.imageNet64Channels RealData.imageNet64Height
       RealData.imageNet64Width) := by
-    simpa [output, RealData.imageNet64Image] using
+    simpa [imageShape, RealData.imageNet64Image] using
       batchSample.input
   exact Diffusion.unitToSignedUnit unitImage
 
@@ -171,10 +171,13 @@ Load one shuffled epoch of CIFAR-10 minibatches as a tensor of clean diffusion b
 Both `.npy` files must exist, an incomplete final batch is dropped, and `cifarBatch` crops each
 batch and maps it into $[-1,1]$.
 -/
-def loadCifar (xPath yPath : System.FilePath) (nRows seed : Nat) :
+def loadCifar (data : Options.NPY) (seed : Nat) :
     IO ((count : Nat) × Tensor Float
-      (Shape.dim count (output RealData.cifarChannels cifarCropHeight cifarCropWidth))) := do
-  let batches ← RealData.loadCifarBatches exeName batchSize nRows seed xPath yPath
+      (Shape.dim count (imageShape RealData.cifarChannels cifarCropHeight cifarCropWidth))) := do
+  let loader ← RealData.cifar10.loader exeName batchSize seed data
+  let epoch ← CLI.orThrow exeName <|
+    Data.Loader.nextEpoch exeName loader (requireBatch := true)
+  let batches := epoch.batches.toArray
   let images ← Tensor.stackLeadingM fun index : Fin batches.size =>
     CLI.orThrow exeName (cifarBatch batches[index])
   pure ⟨batches.size, images⟩
@@ -185,26 +188,29 @@ Load one shuffled epoch of ImageNet64-style minibatches as a tensor of clean dif
 `scripts/datasets/torchlean_data_convert.py` turns ImageNet, Imagenette or Tiny-ImageNet folders
 into `.npy` arrays ahead of time, and this loader reads only those prepared arrays.
 -/
-def loadImageNet64 (xPath yPath : System.FilePath) (nRows seed : Nat) :
+def loadImageNet64 (data : Options.NPY) (seed : Nat) :
     IO ((count : Nat) × Tensor Float
-      (Shape.dim count (output RealData.imageNet64Channels RealData.imageNet64Height
+      (Shape.dim count (imageShape RealData.imageNet64Channels RealData.imageNet64Height
         RealData.imageNet64Width))) := do
-  let batches ← RealData.loadImageNet64Batches exeName batchSize nRows seed xPath yPath
-  pure ⟨batches.size, Tensor.dim fun index => imageNet64Batch batches[index]⟩
+  let loader ← RealData.imageNet64.loader exeName batchSize seed data
+  let epoch ← CLI.orThrow exeName <|
+    Data.Loader.nextEpoch exeName loader (requireBatch := true)
+  let batches := epoch.batches.toArray
+  pure ⟨batches.size, Tensor.stackLeading fun index => imageNet64Batch batches[index]⟩
 
 /--
 Turn a predictor on time-conditioned inputs into the `(index, sample)` function the DDIM sampler
 calls: the sample gets one extra channel holding the time of `index`.
 -/
 def conditionedPredictor {c h w T : Nat}
-    (predict : Tensor Float (input c h w) → IO (Tensor Float (output c h w)))
-    (index : Fin T) (sample : Tensor Float (output c h w)) :
-    IO (Tensor Float (output c h w)) :=
+    (predict : Tensor Float (conditionedShape c h w) → IO (Tensor Float (imageShape c h w)))
+    (index : Fin T) (sample : Tensor Float (imageShape c h w)) :
+    IO (Tensor Float (imageShape c h w)) :=
   let time : Float := Diffusion.ImageDDIM.timeOfIndex index
-  let conditioned : Tensor Float (input c h w) := by
-    simpa [input, output] using
+  let conditioned : Tensor Float (conditionedShape c h w) := by
+    simpa [conditionedShape, imageShape] using
       Diffusion.appendTimeChannel [batchSize] ([h, w] : Tensor Nat [2])
-        (by simpa [output] using sample) time
+        (by simpa [imageShape] using sample) time
   predict conditioned
 
 /-- Training, schedule, and image-output options for the diffusion example. -/
@@ -212,7 +218,7 @@ structure Options where
   /-- Optimizer, step, batching, and logging controls. -/
   training : CLI.Training.OptimizerOptions
   /-- Diffusion timestep and beta schedule. -/
-  schedule : DiffusionSchedule.Options
+  schedule : Options.DiffusionSchedule
   /-- Optional generated and reconstructed image paths. -/
   artifacts : Image.OutputOptions
   /-- Hidden channel width of the epsilon predictor. -/
@@ -220,12 +226,62 @@ structure Options where
 deriving Repr
 
 /--
-Shared training loop for the CIFAR-10 and ImageNet64 branches.
+Train the epsilon predictor on the minibatches of `loadBatches`, and return the first minibatch
+with the training result.
 
 Each step takes the next minibatch in turn, draws seeded noise and cycles the timestep through the
 schedule, one timestep further on each pass over the minibatches, so that no minibatch keeps one
-timestep. Adam minimizes the mean squared error of the predicted noise. After training the loop
-can write four PPM images:
+timestep. Adam minimizes the mean squared error of the predicted noise, and the curve records the
+loss on the first minibatch noised to the middle timestep.
+-/
+def fit
+    {c h w : Nat} [NeZero c] [NeZero h] [NeZero w]
+    (runtime : Session.Config)
+    (loadBatches : IO ((count : Nat) × Tensor Float (Shape.dim count (imageShape c h w))))
+    (config : Options)
+    (schedule : Diffusion.Schedule config.schedule.timesteps) :
+    IO (Tensor Float (imageShape c h w) ×
+      Trainer.StreamResult (conditionedShape c h w) (imageShape c h w)) := do
+  let ⟨count, batches⟩ ← loadBatches
+  if empty : count = 0 then
+    throw (IO.userError s!"{exeName}: no training minibatches available")
+  else
+  let batchAt (step : Nat) :=
+    batches.unstack ⟨step % count, Nat.mod_lt _ (Nat.pos_of_ne_zero empty)⟩
+  let evalX0 := batchAt 0
+  let evalStep := config.schedule.timesteps / 2
+  -- The evaluation sample: the first batch noised to the middle timestep.
+  let evalSample : Sample.Supervised Float (conditionedShape c h w) (imageShape c h w) := by
+    simpa [conditionedShape, imageShape] using
+      Diffusion.trainingSample [batchSize] ([h, w] : Tensor Nat [2])
+        schedule (by simpa [imageShape] using evalX0) (seed := runtime.seed)
+        (step := evalStep)
+  let trainer :=
+    Trainer.create (noisePredictor c h w config.hiddenChannels) <|
+      { runtime with
+          optimizer := optim.adam { lr := config.training.lr }
+          objective := .mse }
+  trainer.printSummary
+  let curveEvery : Nat := Nat.max 1 (config.training.steps / 50)
+  let result ← trainer.trainStream runtime
+    -- Step `step` noises batch `step % count` with fresh noise. Its timestep moves by one on
+    -- each pass over the batches, cycling through the schedule.
+    (fun step =>
+      let x0 := batchAt step
+      show Sample.Supervised Float (conditionedShape c h w) (imageShape c h w) from by
+        simpa [conditionedShape, imageShape] using
+          Diffusion.trainingSample [batchSize] ([h, w] : Tensor Nat [2])
+            schedule (by simpa [imageShape] using x0)
+            (step := step % count + step / count + 1)
+            (noise := Diffusion.normalNoise runtime.seed (step + 1)))
+    evalSample
+    (config.training.toTrainOptions (enableLog := false))
+    (curveEvery := curveEvery)
+  pure (evalX0, result)
+
+/--
+Shared training loop for the CIFAR-10 and ImageNet64 branches: `fit`, then up to four PPM images
+of the first minibatch:
 
 - `reference-ppm`: clean evaluation image,
 - `noisy-ppm`: clean image after forward diffusion to `reconstruct-step` (default `T / 4`),
@@ -235,48 +291,14 @@ can write four PPM images:
 def trainLoop
     {c h w : Nat} [NeZero c] [NeZero h] [NeZero w]
     (runtime : Session.Config)
-    (loadBatches : IO ((count : Nat) × Tensor Float (Shape.dim count (output c h w))))
+    (loadBatches : IO ((count : Nat) × Tensor Float (Shape.dim count (imageShape c h w))))
     (config : Options)
     (schedule : Diffusion.Schedule config.schedule.timesteps) :
-    IO Training.Curve := do
-  let ⟨count, batches⟩ ← loadBatches
-  if empty : count = 0 then
-    throw (IO.userError s!"{exeName}: no training minibatches available")
-  else
-  let batchAt (step : Nat) :=
-    batches.unstack ⟨step % count, Nat.mod_lt _ (Nat.pos_of_ne_zero empty)⟩
-  let evalX0 := batchAt 0
+    IO Trainer.MetricHistory := do
+  let (evalX0, result) ← fit runtime loadBatches config schedule
   let alphaBars := schedule.alphaBars
-  let evalStep := config.schedule.timesteps / 2
-  -- The evaluation sample: the first batch noised to the middle timestep.
-  let evalSample : Sample.Supervised Float (input c h w) (output c h w) := by
-    simpa [input, output] using
-      Diffusion.sample [batchSize] ([h, w] : Tensor Nat [2])
-        schedule (by simpa [output] using evalX0) (seed := runtime.seed)
-        (step := evalStep)
-  let trainer :=
-    Trainer.create (model c h w config.hiddenChannels) <|
-      { runtime with
-          optimizer := optim.adam { lr := config.training.lr }
-          objective := mse }
-  trainer.printSummary
-  let curveEvery : Nat := Nat.max 1 (config.training.steps / 50)
-  let trained ← trainer.trainStream runtime
-    -- Step `step` noises batch `step % count` with fresh noise. Its timestep moves by one on
-    -- each pass over the batches, cycling through the schedule.
-    (fun step =>
-      let x0 := batchAt step
-      show Sample.Supervised Float (input c h w) (output c h w) from by
-        simpa [input, output] using
-          Diffusion.sample [batchSize] ([h, w] : Tensor Nat [2])
-            schedule (by simpa [output] using x0)
-            (step := step % count + step / count + 1)
-            (noise := Diffusion.normalNoise runtime.seed (step + 1)))
-    evalSample
-    (config.training.trainOptions (enableLog := false))
-    (curveEvery := curveEvery)
-  let curve := trained.curve
-  trained.printSummary
+  let curve := result.curve
+  result.trained.printSummary
   -- Images are in `[-1, 1]` and are written as `(x + 1) / 2`.
   match config.artifacts.referencePPM? with
   | none => pure ()
@@ -284,10 +306,10 @@ def trainLoop
   match config.artifacts.samplePPM? with
   | none => pure ()
   | some path => do
-      let x_T := Diffusion.normalNoise (shape := output c h w)
+      let x_T := Diffusion.normalNoise (shape := imageShape c h w)
         (seed := runtime.seed) (step := 999)
       let x_t ← Diffusion.ImageDDIM.sample 1e-12 alphaBars
-        (conditionedPredictor trained.predict) x_T
+        (conditionedPredictor result.trained.predict) x_T
       Data.Image.writeFirstPPM path (x_t.map fun x => (x + 1.0) / 2.0)
   match config.artifacts.noisyPPM?, config.artifacts.reconstructPPM? with
   | none, none => pure ()
@@ -297,9 +319,9 @@ def trainLoop
           (config.artifacts.reconstructStep?.getD (config.schedule.timesteps / 4))
           (config.schedule.timesteps - 1)
       let tIdx := schedule.index tIdxNat
-      let eps := Diffusion.normalNoise (shape := output c h w)
+      let eps := Diffusion.normalNoise (shape := imageShape c h w)
         (seed := runtime.seed) (step := 1001)
-      let noisyImage : Tensor Float (output c h w) :=
+      let noisyImage : Tensor Float (imageShape c h w) :=
         Diffusion.qSampleAt alphaBars[tIdx] evalX0 eps
       match noisyPath? with
       | none => pure ()
@@ -309,7 +331,7 @@ def trainLoop
       | none => pure ()
       | some path => do
           let x_t ← Diffusion.ImageDDIM.sample 1e-12 alphaBars
-            (conditionedPredictor trained.predict) noisyImage (start := some tIdx)
+            (conditionedPredictor result.trained.predict) noisyImage (start := some tIdx)
           Data.Image.writeFirstPPM path (x_t.map fun x => (x + 1.0) / 2.0)
   pure curve
 
@@ -319,9 +341,9 @@ a beta endpoint that is not finite or lies outside $[0,1)$, is an error.
 -/
 def train {c h w : Nat} [NeZero c] [NeZero h] [NeZero w]
     (runtime : Session.Config)
-    (loadBatches : IO ((count : Nat) × Tensor Float (Shape.dim count (output c h w))))
+    (loadBatches : IO ((count : Nat) × Tensor Float (Shape.dim count (imageShape c h w))))
     (config : Options) :
-    IO Training.Curve := do
+    IO Trainer.MetricHistory := do
   let schedule ← CLI.orThrow exeName <|
     Diffusion.Schedule.linear config.schedule.timesteps
       config.schedule.betaStart config.schedule.betaEnd
@@ -343,7 +365,7 @@ def parse (args : List String) :
       (defaultSteps := 50) (defaultLr := 1e-3)
   let (hiddenChannels, rest) ←
     CLI.takePositiveNatFlag rest exeName "hidden-c" (default := 16)
-  let (schedule, rest) ← DiffusionSchedule.Options.parse rest
+  let (schedule, rest) ← Options.DiffusionSchedule.parse rest
   let (artifacts, rest) ← Image.OutputOptions.parse rest
   pure ({ training := train,
           schedule,
@@ -362,7 +384,7 @@ def logNotes
       Training.deviceNote runtime,
       s!"lr={config.training.lr}",
       s!"hiddenChannels={config.hiddenChannels}"] ++
-    DiffusionSchedule.Options.logNotes config.schedule ++
+    Options.DiffusionSchedule.logNotes config.schedule ++
     Image.OutputOptions.logNotes config.artifacts
 
 end Options
@@ -377,16 +399,16 @@ epsilon predictor and write the loss curve to the training log.
 def runDataset {c h w : Nat} [NeZero c] [NeZero h] [NeZero w]
     (runtime : Session.Config) (args : List String)
     (datasetName : String)
-    (parseData : List String → Except String (NPY.Options × List String))
-    (loadBatches : System.FilePath → System.FilePath → Nat → Nat →
-      IO ((count : Nat) × Tensor Float (Shape.dim count (output c h w)))) : IO Unit := do
+    (parseData : List String → Except String (Options.NPY × List String))
+    (loadBatches : Options.NPY → Nat →
+      IO ((count : Nat) × Tensor Float (Shape.dim count (imageShape c h w)))) : IO Unit := do
   let (data, args) ← CLI.orThrow exeName <| parseData args
   let (config, rest) ← CLI.orThrow exeName <| Options.parse args
   CLI.requireNoArgs exeName rest
-  let sourceNotes := NPY.Options.logNotes data datasetName
-  let load := loadBatches data.xPath data.yPath data.nRows runtime.seed
+  let sourceNotes := Options.NPY.logNotes data datasetName
+  let load := loadBatches data runtime.seed
   let curve ← train runtime load config
-  Training.Curve.writeLog curve config.training.logDestination "Diffusion training" "loss"
+  curve.writeLog config.training.logDestination "Diffusion training"
     (notes := config.logNotes datasetName runtime sourceNotes)
 
 /--
@@ -396,7 +418,7 @@ The runtime parser picks the CPU or CUDA backend first, and `--dataset` then sel
 that parses the remaining flags.
 -/
 def main (args : List String) : IO UInt32 := do
-  Module.Command.run
+  CLI.Command.run
     (config := {
       banner? := some <| Training.banner exeName "diffusion trainer"
       usage? := some <| CLI.Training.helpText exeName #[
@@ -420,6 +442,6 @@ def main (args : List String) : IO UInt32 := do
       | .imageNet64 =>
           runDataset runtime rest "imagenet64" RealData.parseImageNet64 loadImageNet64
       | .cifar10 =>
-          runDataset runtime rest "cifar10" RealData.parseCifar loadCifar)
+          runDataset runtime rest "cifar10" RealData.parseCIFAR loadCifar)
 
-end TorchLean.Examples.Diffusion
+end TorchLeanExamples.Models.Generative.Diffusion

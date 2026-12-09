@@ -53,7 +53,8 @@ def copy_input(value, memo):
 
 
 def reference_inputs(tensors):
-    """Refuse reads of backward history that a forward capture did not copy."""
+    """A context that rejects reads of the backward history (``grad_fn``) of non-leaf inputs,
+    which a forward capture does not copy; a null context when there are none."""
     import torch
     from torch.overrides import TorchFunctionMode
 
@@ -73,7 +74,7 @@ def reference_inputs(tensors):
 
 def lower(graph_module: Any, example_inputs: Sequence[Any],
           checker: str | Path | Sequence[str] | None = None) -> dict[str, Any]:
-    """Translate a copy of a native compiler graph, at the op table of ``checker``.
+    """Translate a copy of a native compiler graph, using the op table of ``checker``.
 
     No user code runs, linear parameters remain graph inputs, and a linear layer becomes the IR's
     transpose, matrix product and addition nodes. The translation does not certify that their

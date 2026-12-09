@@ -28,17 +28,23 @@ shape, for a join that is not at the outermost axis.
 
 @[expose] public section
 
-namespace TorchLean.Tensor
+universe u v w x
 
-variable {α : Type} [Storage α] {s : Shape}
+namespace TorchLean.Shape
+variable {α : Type u} [Storage α] {s : Shape}
 
 /-- Replacing the extent `k` of the axis after `leading` by `j` gives
 `leading ++ (.dim j suffix)`. -/
 @[tensor_shape_simps]
-theorem _root_.TorchLean.Shape.set_append_rank (leading suffix : Shape) (k j : Nat) :
+theorem set_append_rank (leading suffix : Shape) (k j : Nat) :
     (leading ++ (.dim k suffix)).set leading.rank j =
       leading ++ Shape.dim j suffix := by
   simp [Shape.rank_eq_length]
+
+end TorchLean.Shape
+
+namespace TorchLean.Tensor
+variable {α : Type u} [Storage α] {s : Shape}
 
 /-- An index below `n` of a two-block axis lies in the first block. -/
 private theorem finSigmaFinEquiv_symm_of_lt {n m : Nat} (v : Fin (∑ i, ![n, m] i))

@@ -20,12 +20,11 @@ producers at any axis of any shape without unfolding their recursion over the sh
 `Tensor.castShape`, a `▸` transport or a `cast` along a tensor type equality at the coordinate
 transported back along the shape equality.
 
-Reads through runtime index lists apply to every tensor. `Tensor.get?` validates its index list
-with `Shape.Coord.ofList?`, and an index list taken from a coordinate reads that entry, also when
-the coordinate's shape is spelled differently from the tensor's. A leading index of the leading
-axis selects a slice. An accumulation `update t l (getAtOrZero t l + x)` changes only the
-coordinate that `l` names, so a loop that accumulates this way is read at one coordinate of its
-accumulator.
+Reads through runtime index lists apply to every tensor. `Tensor.get?` validates its index list with
+`Shape.Coord.ofList?`, and an index list taken from a coordinate reads that entry, also when the
+coordinate's shape is spelled differently from the tensor's. A leading index of the leading axis
+selects a slice. An accumulation `update t l (getAtOrZero t l + x)` changes only the coordinate that
+`l` names, so a loop that accumulates this way is read at one coordinate of its accumulator.
 -/
 
 public section
@@ -40,10 +39,10 @@ attribute [roundoff_rule]
   TorchLean.Shape.Coord.getLast_updateLast
   TorchLean.Shape.Coord.updateLast_updateLast
   TorchLean.Tensor.castShape_apply
-  TorchLean.Tensor.cast_apply
+  TorchLean.Tensor.cast_apply_of_eq
   TorchLean.Tensor.eqRec_eq_castShape
-  TorchLean.Tensor.Rep.map_id
-  TorchLean.Tensor.to_list_eq_data
+  TorchLean.Tensor.map_id
+  TorchLean.Tensor.to_list_eq_toArray
   TorchLean.Tensor.get?.eq_1
   TorchLean.Tensor.getAtOrZero_coord_toList
   TorchLean.Tensor.getAtOrZero_cons_val

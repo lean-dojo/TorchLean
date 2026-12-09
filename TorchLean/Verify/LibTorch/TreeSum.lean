@@ -6,16 +6,19 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.Tensor.Stride
 public import TorchLean.Verify.LibTorch.Contract
 public import TorchLean.Verify.Floats.IEEE754.Order
+
+import TorchLean.Verify.Floats.IEEE754.ZeroStart
 
 /-!
 # The deterministic CUDA sum
 
 The summation schedule of the native flat sum when deterministic algorithms are enabled, as a
 FloatLib `ReductionTree`, and as a `Tensor.ReduceOrder`. The LibTorch CUDA backend is an FFI
-boundary: this module states the schedule and proves what agreement with it gives, and it does not
-prove that a native sum agrees.
+boundary: this module states the schedule and proves error bounds for any result that agrees with
+it, but it does not prove that the native sum agrees.
 
 - `treeSum`: the schedule over sum trees with leaves of any type and a padding leaf.
   `eval_treeSum` proves that it adds every input exactly once, and `map_treeSum` that relabelling
@@ -27,14 +30,19 @@ prove that a native sum agrees.
   FloatLib's configured binary family. `reduceSumTree_eq_fold` proves that it is
   `ReduceOrder.fold` in `sumOrder` from `+0`, for every input list.
 - `abs_reduceSumTree_sub_le`: in an IEEE format a finite result is within the unit-roundoff
-  enclosure of the exact sum in the depth of the schedule.
+  enclosure of the exact sum in the depth of the schedule. It is
+  `IEEE754.abs_fold_add_sub_sum_le`, which bounds a fold from a zero start value in any order, at
+  `sumOrder`.
 - `abs_toReal_sub_sum_le`: the same bound for a finite native sum that agrees with
   `reduceSumTree` up to NaN encodings.
 
 For `n ≥ 1`, `sumOrder n` does not satisfy `ReduceOrder.Covers`: each of its at least 256 lanes
 starts from a padding leaf. So `IEEE754.abs_fold_add_sub_le` does not apply to it, and
-`abs_reduceSumTree_sub_le` gives the same depth bound for it. It is not `ReduceOrder.blocked`, whose
-blocks are runs of consecutive entries: a lane adds the entries one stride apart.
+`IEEE754.abs_fold_add_sub_sum_le` needs no coverage premise. It is not `ReduceOrder.blocked`,
+whose blocks are runs of consecutive entries: a lane adds the entries one stride apart. Nor is it
+a composition of `ReduceOrder.split`, `ReduceOrder.stride` and `ReduceOrder.halving`: those put
+the start value at one leaf and the schedule puts a padding leaf in every lane, so `sumOrder n` is
+`ofTree` of the schedule at each count.
 
 `TorchLeanTest/CUDA/ReduceTree.lean` compares the native binary32 sum with
 `reduceSumTree` on fixtures, counting any two NaN results as equal. LibTorch, its CUDA
@@ -58,7 +66,7 @@ open FloatLib.Numerics (ReductionTree)
 namespace TorchLean.LibTorch
 
 open FloatLib.Floats.Formats.BinaryInterchange
-open IEEE754 (evalSum exactSum sumAbs)
+open IEEE754 (evalSum)
 open Contract (EqUpToNaN)
 
 variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : Type}
@@ -87,7 +95,7 @@ variable {γ : Type*}
 
 /-- Halving: each tree of the first half of the list joined with the tree as far into the second
 half. -/
-def halve (v : List (ReductionTree γ)) : List (ReductionTree γ) :=
+def joinHalves (v : List (ReductionTree γ)) : List (ReductionTree γ) :=
   List.zipWith .node (v.take (v.length / 2)) (v.drop (v.length / 2))
 
 /-- One pass of the tree sum, with `pad` at the leaves the lanes start from: the schedules of the
@@ -99,7 +107,7 @@ def treePass (pad : γ) (ts : List (ReductionTree γ)) : List (ReductionTree γ)
     (List.range ((ts.length + stride - 1) / stride)).foldl
       (fun acc k => (ts[k * stride + l]?).elim acc acc.node) (.leaf pad)
   (List.range blocks).map fun b =>
-    ((halve^[8]) ((List.range 256).map fun j => lane (b * 256 + j))).headD (.leaf pad)
+    ((joinHalves^[8]) ((List.range 256).map fun j => lane (b * 256 + j))).headD (.leaf pad)
 
 /-- One `treePass` leaves `min ((ts.length + 255) / 256) 65535` values. -/
 theorem treePass_length (pad : γ) (ts : List (ReductionTree γ)) :
@@ -121,14 +129,15 @@ private theorem map_map {δ ε : Type*} (f : γ → δ) (g : δ → ε) (t : Red
   | leaf x => rfl
   | node a b ha hb => simp only [ReductionTree.map, ha, hb]
 
-private theorem map_iterate_halve {δ : Type*} (g : γ → δ) :
+private theorem map_iterate_joinHalves {δ : Type*} (g : γ → δ) :
     ∀ (m : Nat) (v : List (ReductionTree γ)),
-      ((halve^[m]) v).map (ReductionTree.map g) = (halve^[m]) (v.map (ReductionTree.map g))
+      ((joinHalves^[m]) v).map (ReductionTree.map g) =
+          (joinHalves^[m]) (v.map (ReductionTree.map g))
   | 0, _ => rfl
   | m + 1, v => by
-    rw [Function.iterate_succ_apply, Function.iterate_succ_apply, map_iterate_halve g m]
+    rw [Function.iterate_succ_apply, Function.iterate_succ_apply, map_iterate_joinHalves g m]
     congr 1
-    simp only [halve, List.map_zipWith, List.length_map, ← List.map_take, ← List.map_drop,
+    simp only [joinHalves, List.map_zipWith, List.length_map, ← List.map_take, ← List.map_drop,
       List.zipWith_map]
     rfl
 
@@ -154,7 +163,7 @@ theorem map_treePass {δ : Type*} (g : γ → δ) (pad : γ) (ts : List (Reducti
       cases ts[k * S + l]? <;> rfl
   simp only [treePass, List.length_map, List.map_map]
   refine List.map_congr_left fun b _ => ?_
-  rw [Function.comp_apply, map_headD, map_iterate_halve, List.map_map]
+  rw [Function.comp_apply, map_headD, map_iterate_joinHalves, List.map_map]
   congr 2
   exact List.map_congr_left fun j _ => hlane _ _ _ _
 
@@ -177,7 +186,7 @@ end Schedule
 /-- The deterministic CUDA sum of `xs`: the executable evaluation of its `treeSum` schedule. -/
 def reduceSumTree [ExecFloat.Add (Configured.Family format code plan)] (xs : List Value) :
     Value :=
-  evalSum (treeSum ExecFloat.Binary.zero (xs.map .leaf))
+  evalSum id (treeSum ExecFloat.Binary.zero (xs.map .leaf))
 
 section Sum
 
@@ -185,13 +194,6 @@ variable {γ M : Type*} [AddCommMonoid M]
 
 private theorem sum_map_range (g : Nat → M) (n : Nat) :
     ((List.range n).map g).sum = ∑ i ∈ Finset.range n, g i := rfl
-
-private theorem sum_range_mul (g : Nat → M) (B W : Nat) :
-    ∑ i ∈ Finset.range (B * W), g i =
-      ∑ b ∈ Finset.range B, ∑ j ∈ Finset.range W, g (b * W + j) := by
-  induction B with
-  | zero => simp
-  | succ B ih => rw [Nat.succ_mul, Finset.sum_range_add, ih, Finset.sum_range_succ]
 
 private theorem sum_map_eval_eq {α : Type*} (f : α → M) (ts : List (ReductionTree α)) :
     (ts.map (ReductionTree.eval (· + ·) f)).sum =
@@ -223,9 +225,9 @@ private theorem sum_zipWith_node {α : Type*} (f : α → M) :
   | [], _ :: _, h => by simp at h
   | _ :: _, [], h => by simp at h
 
-private theorem eval_iterate_halve {α : Type*} (f : α → M) (m : Nat) :
+private theorem eval_iterate_joinHalves {α : Type*} (f : α → M) (m : Nat) :
     ∀ (v : List (ReductionTree α)), v.length = 2 ^ m → ∀ d : ReductionTree α,
-    (((halve^[m]) v).headD d).eval (· + ·) f = (v.map (ReductionTree.eval (· + ·) f)).sum := by
+    (((joinHalves^[m]) v).headD d).eval (· + ·) f = (v.map (ReductionTree.eval (· + ·) f)).sum := by
   induction m with
   | zero =>
     intro v hv d
@@ -233,7 +235,8 @@ private theorem eval_iterate_halve {α : Type*} (f : α → M) (m : Nat) :
     | [t], _ => simp
   | succ m ih =>
     intro v hv d
-    rw [Function.iterate_succ_apply, ih _ (by simp [halve]; rw [hv, pow_succ]; omega) d, halve,
+    rw [Function.iterate_succ_apply,
+        ih _ (by simp [joinHalves]; rw [hv, pow_succ]; omega) d, joinHalves,
       sum_zipWith_node f _ _ (by simp; omega), ← List.sum_append, ← List.map_append,
       List.take_append_drop]
 
@@ -265,14 +268,14 @@ private theorem sum_treePass (pad : γ) (f : γ → M) (hf : f pad = 0)
   calc _ = ∑ b ∈ Finset.range B, ∑ j ∈ Finset.range 256,
         ∑ k ∈ Finset.range K, c (k * (256 * B) + (b * 256 + j)) := by
         refine Finset.sum_congr rfl fun b _ => ?_
-        rw [Function.comp_apply, eval_iterate_halve f 8, List.map_map, sum_map_range]
+        rw [Function.comp_apply, eval_iterate_joinHalves f 8, List.map_map, sum_map_range]
         · exact Finset.sum_congr rfl fun j _ => by rw [Function.comp_apply, hlane]
         · simp
     _ = ∑ i ∈ Finset.range (B * 256), ∑ k ∈ Finset.range K, c (k * (256 * B) + i) :=
-        (sum_range_mul (fun i => ∑ k ∈ Finset.range K, c (k * (256 * B) + i)) B 256).symm
+        (Finset.sum_range_mul (fun i => ∑ k ∈ Finset.range K, c (k * (256 * B) + i)) B 256).symm
     _ = ∑ k ∈ Finset.range K, ∑ i ∈ Finset.range (256 * B), c (k * (256 * B) + i) := by
         rw [Finset.sum_comm, Nat.mul_comm B 256]
-    _ = ∑ i ∈ Finset.range (K * (256 * B)), c i := (sum_range_mul c K (256 * B)).symm
+    _ = ∑ i ∈ Finset.range (K * (256 * B)), c i := (Finset.sum_range_mul c K (256 * B)).symm
     _ = ∑ i ∈ Finset.range ts.length, c i := by
         obtain ⟨r, hr⟩ := Nat.exists_eq_add_of_le hn
         have hzero : ∑ i ∈ Finset.range r, c (ts.length + i) = 0 :=
@@ -334,7 +337,22 @@ theorem treeSum_eq_tree {γ : Type*} (pad : γ) (xs : List γ) :
     refine List.ext_getElem (by simp) fun i h₁ _ => ?_
     have hi : i < xs.length := by simpa using h₁
     simp [ReductionTree.map, hi]
-  simp only [sumOrder, ReduceOrder.tree]
+  -- The schedule names each index below the count once.
+  have hcount : ∀ i < xs.length,
+      (treeSum none ((List.range xs.length).map (.leaf ∘ some))).leaves.count (some i) = 1 := by
+    intro i hi
+    let c : Option Nat → Nat := fun x => if x = some i then 1 else 0
+    have hsum : ∀ l : List (Option Nat), (l.map c).sum = l.count (some i) := by
+      intro l
+      induction l with
+      | nil => rfl
+      | cons x l ih => simp [c, List.count_cons, ih, add_comm]
+    have h := eval_treeSum none c (by simp [c]) ((List.range xs.length).map (.leaf ∘ some))
+    rw [ReductionTree.eval_add_eq_sum, hsum, List.map_map] at h
+    rw [h, show (ReductionTree.eval (· + ·) c ∘ ReductionTree.leaf ∘ some) =
+        c ∘ some from rfl, ← List.map_map, hsum, List.count_map_of_injective _ _
+        (Option.some_injective _), List.count_eq_one_of_mem List.nodup_range (List.mem_range.2 hi)]
+  rw [sumOrder, ReduceOrder.tree_ofTree_of_count hcount]
   rw [ReduceOrder.prune_of_isSome none hkept, Option.getD_some, map_map, hxs]
   refine (map_treeSum (fun x : Option Nat => x.elim pad fun i => xs[i]?.getD pad) none
     ((List.range xs.length).map (.leaf ∘ some))).symm.trans ?_
@@ -350,7 +368,8 @@ theorem reduceSumTree_eq_fold [ExecFloat.Add (Configured.Family format code plan
     (xs : List Value) :
     reduceSumTree xs =
       (sumOrder xs.length).fold xs.length (· + ·) ExecFloat.Binary.zero (xs[·]) := by
-  rw [IEEE754.fold_add_eq_evalSum, reduceSumTree, treeSum_eq_tree]
+  rw [IEEE754.fold_add_eq_evalSum, reduceSumTree, treeSum_eq_tree, IEEE754.evalSum_map,
+    Function.id_comp]
 
 section Enclosure
 
@@ -365,18 +384,12 @@ theorem abs_reduceSumTree_sub_le (xs : List Value)
     |toReal (reduceSumTree xs) - (xs.map toReal).sum| ≤
       ((1 + Model.unitRoundoffAt format) ^ (treeSum ExecFloat.Binary.zero (xs.map .leaf)).depth -
         1) * (xs.map fun x => |toReal x|).sum := by
-  have bound := IEEE754.evalSum_enclosure_depth _
-    (IEEE754.finiteEvalSumTree_of_isFinite _ hresult hformat) hformat
-  have hsum : exactSum (treeSum ExecFloat.Binary.zero (xs.map .leaf)) = (xs.map toReal).sum := by
-    rw [exactSum, eval_treeSum _ _ (by simp [ExecFloat.Binary.zero]), List.map_map]
-    rfl
-  have habs : sumAbs (treeSum ExecFloat.Binary.zero (xs.map .leaf)) =
-      (xs.map fun x => |toReal x|).sum := by
-    rw [sumAbs, ReductionTree.sumAbs, eval_treeSum _ _ (by simp [ExecFloat.Binary.zero]),
-      List.map_map]
-    rfl
-  rw [hsum, habs] at bound
-  exact bound
+  rw [reduceSumTree_eq_fold] at hresult ⊢
+  have h := IEEE754.abs_fold_add_sub_sum_le _ _ (by simp [ExecFloat.Binary.zero]) _ hresult
+    hformat
+  rw [treeSum_eq_tree, ReductionTree.depth_map]
+  rw [← List.ofFn_getElem_eq_map, ← List.ofFn_getElem_eq_map, List.sum_ofFn, List.sum_ofFn]
+  exact h
 
 /-- A finite native sum that agrees with the deterministic CUDA sum up to NaN encodings has the
 same enclosure. -/

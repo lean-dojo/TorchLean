@@ -5,7 +5,6 @@ import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
-import TorchLean.NN.Data.Synthetic
 import TorchLean.NN.Data.CausalLM
 import TorchLean.NN.Models.KAN
 import TorchLean.NN.Models.CNN
@@ -41,32 +40,67 @@ open Verso.Genre.Manual.InlineLean
 open TorchLean
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
-/-! Guide page: worked examples of shapes, scalar types and small calculations. -/
+
+/-! Guide page: short examples whose results can be checked by hand or against Python or PyTorch. -/
 
 #doc (Manual) "Worked Calculations" =>
 %%%
 tag := "examples"
-file := "Worked-Examples"
+file := "Worked-Calculations"
 %%%
 
-Two tensors can print the same decimal digits and still contain different numbers. Four entries
-whose sums can be checked by hand make that difference visible. The small calculations also let us
-follow a gradient back to its factors and an interval bound back to its endpoints, and when the
-examples reach training and imported graphs, those calculations give us something concrete to
-compare with the command output.
+This page collects short examples whose results can be checked by hand, or against the same
+computation in Python or PyTorch. Each section says what its example computes, gives the Lean block
+or command that runs it and points to the chapter that develops the topic. The Lean blocks are
+elaborated when the guide is built, so their outputs are the ones Lean produces. The terminal
+transcripts are recorded runs of the `torchlean` and `verify` executables
+({ref "cli"}[Command-Line Reference]).
 
-Try the four-entry sum yourself before looking at its output. Later examples use the same habit:
-work out what should happen on paper, then compare that answer with the program.
+:::table +header
+*
+  * Section
+  * Example
+  * Developed in
+*
+  * Scalar Types and Shapes
+  * rank-zero tensors, exact rationals against binary64, the size check of `reshape`
+  * {ref "tensors-shapes"}[Tensors], {ref "floats"}[Floating-Point Semantics]
+*
+  * Differentiation
+  * gradients of a mean of squares and of a linear layer's loss, Jacobians, Hessians, JVPs, HVPs
+    and stop-gradient
+  * {ref "autograd-walkthrough"}[Differentiation], {ref "autograd-proofs"}[Autograd Proofs]
+*
+  * Training a Small MLP
+  * the MLP quickstart in native and FloatLib binary32, one step of a CNN
+  * {ref "training-from-scratch"}[Training]
+*
+  * Interval Bound Propagation
+  * IBP through a two-layer ReLU network, by hand and with `verify`
+  * {ref "verification"}[Neural Network Verification]
+*
+  * Binary32 Semantics and Numerical Certificates
+  * native and FloatLib gradients of the same network, certificate replay
+  * {ref "certificates"}[Verification Certificates]
+*
+  * Importing PyTorch Graphs
+  * what a successful import establishes
+  * {ref "pytorch-roundtrip"}[PyTorch and JAX Interoperability]
+*
+  * Building and Testing the Examples
+  * the build and test commands
+  * {ref "cli"}[Command-Line Reference]
+:::
 
-# Tensor Shapes And Scalar Types
+# Scalar Types and Shapes
 
-A `Tensor α s` carries its shape `s` in its type and its arithmetic in its element type `α`. Both
-choices are visible in the first quickstart. A tensor's shape controls which operations can
-compose, while its element type determines how their arithmetic is evaluated.
+A `Tensor α s` has its element type `α` and its shape `s : Shape` in its type. The shape determines
+which operations compose, and the element type determines the arithmetic that evaluates them. The
+block below writes the same four values at three scalar types, together with a rank-zero tensor:
 
 ```lean (name := exBasics)
--- Hold the values comparable while changing rank and scalar
--- arithmetic.
+-- The same values at three scalar types, and one tensor of
+-- rank zero.
 #eval show IO Unit from do
   let threshold : Tensor Float [] := 0.5
   let floats : Tensor Float [4] := [0.1, 0.2, 0.3, 0.4]
@@ -84,30 +118,21 @@ Rat       = [(1 : Rat)/10, (1 : Rat)/5, (3 : Rat)/10, (2 : Rat)/5]
 Int       = [1, 2, 3, 4]
 ```
 
-A rank-zero tensor has shape `[]`, not a special scalar type. We made that choice on purpose: a
-loss value and a batch of images then have the same type constructor, so `Trainer` doesn't need a
-separate code path for the scalar it minimizes.
+A rank-zero tensor has shape `[]`. There is no separate scalar tensor type, so a loss value and a
+batch of images are both values of `Tensor α s`. `Shape.size` is the product of the axis lengths,
+so the empty shape has size one and holds exactly one value, while a shape such as `[0]` has an axis
+with no entries. The two cases behave differently under reductions and for empty batches.
 
-Writing `0.1` at `ℚ` produces the exact number $`\tfrac1{10}`, and the display says so. Writing
-`0.1` at `Float` produces the nearest binary64 value, which is not $`\tfrac1{10}`
-{Informal.citep goldberg1991}[]. The Float row still prints `0.100000`, because six decimal places
-can't show the difference.
+Writing `0.1` at `ℚ` gives the exact number $`\tfrac1{10}`, and the display says so. At `Float` it
+gives the nearest binary64 value, which is not $`\tfrac1{10}` {Informal.citep goldberg1991}[]. The
+display rounds to six decimals, so the Float row still prints `0.100000`.
 
-A scalar loss still has one stored value: an empty list of axes has size one. By contrast, a shape
-such as `[0]` has an axis with no entries. Keeping those cases separate matters when reductions or
-empty batches are involved. So the rank-zero threshold above is an ordinary input to scalar tensor
-operations, while the four-element examples let us inspect how a reduction combines several stored
-values into that same scalar shape.
+## Floating-Point and Rational Arithmetic
 
-## Floating-Point And Rational Arithmetic
-
-
-Two sums can look equal when we print them to six decimal places. Here we ask Lean
-to compare the values themselves. The individual pair of tenths and the sum of all four
-make a nice example of how rounding errors can cancel.
+Equality tests compare the values themselves rather than their six-decimal displays:
 
 ```lean (name := exExact)
--- Test equality separately from the rounded tensor display.
+-- Compare values, not their rounded displays.
 #eval show IO Unit from do
   let floats : Tensor Float [4] := [0.1, 0.2, 0.3, 0.4]
   let rationals : Tensor ℚ [4] := [0.1, 0.2, 0.3, 0.4]
@@ -126,14 +151,13 @@ Float sum 1 = true
 exact       = true
 ```
 
-Those equality tests distinguish values that the six-decimal display hides. `0.1 + 0.2` isn't `0.3`
-in binary64. But summing all four tenths *does* give exactly `1.0`, because the rounding errors
-happen to cancel along that particular left fold. Python binary64 arithmetic gives the same answers
-for this explicitly ordered expression:
+In binary64, `0.1 + 0.2` isn't `0.3`, but the sum of all four tenths is exactly `1.0`: along this
+order of additions the rounding errors cancel. `Tensor.sum` adds the entries to zero in row-major
+order by default (`Tensor.sum_eq_foldl`) and takes another `ReduceOrder` as an optional argument.
+Python evaluates the same left-to-right expression in binary64 and agrees:
 
 ```
-# Preserve the addition order used by the four-element
-# reduction.
+# The same order of additions as the four-element reduction.
 print(0.1 + 0.2 == 0.3, 0.1 + 0.2 + 0.3 + 0.4 == 1.0)
 ```
 
@@ -141,27 +165,22 @@ print(0.1 + 0.2 == 0.3, 0.1 + 0.2 + 0.3 + 0.4 == 1.0)
 False True
 ```
 
-Printed digits alone can't establish equality. TorchLean keeps `Float`, `Float32`, FloatLib
-binary32, `ℚ`, and $`\mathbb R` as separate element types so that definitions and theorems identify
-the arithmetic they use. See {ref "floats"}[the floating-point chapter] and
-{Informal.citet boldo2015}[] for the same separation in Coq.
+TorchLean keeps `Float`, `Float32`, FloatLib binary32, `ℚ` and $`\mathbb R` as separate element
+types, so every definition and theorem names the arithmetic it is about
+({ref "floats"}[Floating-Point Semantics]; {Informal.citet boldo2015}[] make the same separation in
+Coq). A rational computation is a useful reference because no rounding enters it. It doesn't
+replace checking the arithmetic a run actually uses: if the weights are stored in binary32, a
+theorem about the rational expression still has to be connected to conversion and rounding. These
+decimals are convenient because their exact values stay easy to see while we compare the two kinds
+of arithmetic.
 
-The rational calculation is a useful reference because its result doesn't depend on a rounding
-policy, but it doesn't replace checking the requested runtime arithmetic. If the application stores
-binary32 weights, a theorem about the corresponding rational expression still needs a connection to
-conversion and rounding. I use these decimals because we can keep their exact meanings in view
-while comparing the two arithmetic paths.
+## Reshaping and the Size Check
 
-## Rank, Slices, And The Reshape Guard
-
-
-Selecting a slice of a rank-three tensor removes one axis. Reshaping four values
-into two rows keeps the flat order. Run both operations and see what Lean checks
-when the requested reshape has the wrong size.
+A tensor literal fixes the shape, and `reshape` reinterprets the stored entries in their row-major
+order:
 
 ```lean (name := exCube)
--- Reinterpret four stored elements as two rows without
--- changing their order.
+-- Four stored elements read as two rows, in the same order.
 #eval show IO Unit from do
   let cube : Tensor Float [2, 2, 2] :=
     [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
@@ -176,12 +195,12 @@ cube = [[[1.000000, 2.000000], [3.000000, 4.000000]],
 mat  = [[1.000000, 2.000000], [3.000000, 4.000000]]
 ```
 
-`Tensor.reshape` takes the size equality as an argument with `by decide` as its default, so a
-reshape that does not preserve the element count is rejected while the file is being elaborated:
+`Tensor.reshape` takes the size equality as an argument whose default is `by decide`, so a reshape
+that changes the number of elements fails while the file is elaborated:
 
 ```lean +error (name := exBadReshape)
--- Four source elements cannot supply the nine entries
--- required by this result type.
+-- Four source elements cannot fill the nine entries of
+-- this result type.
 def exDigits : Array Float := #[1.0, 2.0, 3.0, 4.0]
 
 def exBroken : Tensor Float [3, 3] :=
@@ -197,18 +216,16 @@ Tactic `decide` proved that the proposition
 is false
 ```
 
-In that error message, the second half identifies the failed proposition and how it was decided.
+The first message reports the default argument that failed and the second the false proposition.
+Because the equality is a proof argument, the check costs nothing at run time. It fixes the element
+count and the linear order of the entries; which axis order is intended is still the caller's
+choice.
 
-That equality ensures that reshape preserves the element count and linear element order, and
-stating it as a proof obligation erases the size check at runtime. Callers still need to choose the
-intended axis order. Whether storage is shared or copied belongs to the implementation boundary.
-
-A PyTorch operation can report incompatible shapes at execution time. This addition example
-illustrates that timing:
+PyTorch reports incompatible shapes when the operation executes {Informal.citep pytorch2019}[]:
 
 ```
-# These non-singleton dimensions cannot be made equal by
-# broadcasting.
+# Non-singleton dimensions that broadcasting cannot make
+# equal.
 torch.zeros(2, 2) + torch.zeros(3, 3)
 ```
 
@@ -217,17 +234,15 @@ RuntimeError: The size of tensor a (2) must match the size of tensor b (3)
 at non-singleton dimension 1
 ```
 
-In PyTorch, the addition fails when executed {Informal.citep pytorch2019}[], while the Lean reshape
-above fails during elaboration because its size-equality obligation is false. These checks
-establish specific shape requirements, but neither establishes that the program implements the
-intended model.
+The Lean error comes from elaboration and the PyTorch error from execution. Both establish specific
+shape requirements, and neither establishes that the program implements the intended model.
 
-{src "TorchLeanExamples/Quickstart/Tensors.lean"}[`Tensors.lean`] is the command that
-prints the tensors above:
+The tensor quickstart, {src "TorchLeanExamples/Quickstart/Tensors.lean"}[`Tensors.lean`], prints
+the same values and a `Float32` cast:
 
 ```terminal
-# Print the standalone tensor quickstart, including its
-# explicit Float32 cast.
+# The standalone tensor quickstart, with its explicit
+# Float32 cast.
 scripts/lake.sh exe torchlean quickstart_tensors
 ```
 
@@ -242,26 +257,26 @@ Rank-3 tensor:   [[[1.000000, 2.000000], [3.000000, 4.000000]], ...
 Reshaped matrix: [[0.100000, 0.200000], [0.300000, 0.400000]]
 ```
 
-We truncated the rank-3 line here to fit the page, but it's the same value the block above printed.
-Read the source beside the output, change one element type at a time, and let Lean show which
-operations need a different algebraic context.
+The rank-3 line is truncated here; it is the value printed by the block above. Changing one
+element type at a time in that file shows which operations need a different algebraic context.
 
-In the cube and the matrix, shape is also separate from meaning. The same four values can represent
-two points with two features each, or a two-by-two image. Lean checks the chosen dimensions, but
-the program supplies their interpretation: in later examples a leading axis means a batch, a
-trailing axis means features or classes, and transposing them changes the computation even when
-their sizes happen to agree. Naming those roles beside the values is part of specifying the model.
+Lean checks the dimensions, not what they mean. The same four values can be two points with two
+features each or a two-by-two image. In the later examples a leading axis is a batch and a trailing
+axis holds features or classes, and transposing the two changes the computation even when their
+sizes agree.
 
-# Function And Model Differentiation
+# Differentiation
 
-To compute a gradient, we first choose what may vary. `autograd.grad` takes the input tensor as
-that variable, while `autograd.model.grad` takes the model's typed state. We can see the difference
-by differentiating a mean of squares, then a loss for one affine layer.
+`autograd.grad` differentiates a scalar tensor function with respect to its input tensor, and
+`autograd.Model.grad` differentiates a loss with respect to the model's typed state. With
+`(value := true)` both also return the value computed by the same evaluation, so a training loop
+can report the loss it differentiated without a second forward pass. The first example is a mean
+of squares:
 
 ```lean (name := exGrad)
 -- Differentiate a scalar mean with respect to all three
 -- input coordinates.
-def exMeanSquare : autograd.Function [3] [] :=
+def exMeanSquare : autograd.TensorFunction [3] [] :=
   fun x => do
     let squared ← nn.functional.square x
     nn.functional.mean squared
@@ -277,14 +292,13 @@ mean(x^2) = 4.666667
 d/dx      = [0.666667, 1.333333, 2.000000]
 ```
 
-For $`f(x)=\tfrac13\sum_i x_i^2` we have
-$`\partial f/\partial x_i = \tfrac23 x_i`, so the gradient at $`(1,2,3)` is
-$`(\tfrac23,\tfrac43,2)`, and $`f(1,2,3)=\tfrac{14}3=4.6\overline6`. Every digit above matches.
-PyTorch computes the same thing by the same rules {Informal.citep baydin2018}[]:
+For $`f(x)=\tfrac13\sum_i x_i^2` we have $`\partial f/\partial x_i = \tfrac23 x_i`, so the gradient
+at $`(1,2,3)` is $`(\tfrac23,\tfrac43,2)` and $`f(1,2,3)=\tfrac{14}3=4.6\overline6`. PyTorch
+computes the same values by the same rules {Informal.citep baydin2018}[]:
 
 ```
-# Match binary64 arithmetic and seed reverse mode with the
-# scalar output cotangent.
+# Binary64 arithmetic; backward() seeds reverse mode with
+# the scalar output's cotangent.
 x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, requires_grad=True)
 y = (x ** 2).mean()
 y.backward()
@@ -295,19 +309,15 @@ print(y.item(), x.grad.tolist())
 4.666666666666667 [0.6666666666666666, 1.3333333333333333, 2.0]
 ```
 
-Those extra digits come from the display, not the arithmetic: PyTorch prints a shortest round-trip
-representation of binary64, and TorchLean's tensor display rounds to six decimals.
+The extra digits come from the display: PyTorch prints the shortest decimal that round-trips each
+binary64 value, and TorchLean's tensor display rounds to six decimals. The factor $`\tfrac13` of the
+mean appears in every coordinate of the gradient. With a sum in place of the mean, the squared
+tensor would be unchanged and the gradient three times larger, which makes this example a quick
+check for a missing reduction factor.
 
-Here the input gradient has shape `[3]` because it answers one question per input coordinate: how
-the scalar mean would change if that coordinate moved. Since the division by three belongs to the
-objective, it must appear in every coordinate derivative. Replacing the mean with a sum would leave
-the intermediate squared tensor unchanged and triple the returned gradient. This small example
-makes a missing reduction factor visible without depending on parameter initialization or a
-training loop.
+## Gradients with Respect to Model Parameters
 
-## Differentiating A Model
-
-The second path takes a model and a loss, and returns a gradient shaped like the model's state:
+For a model, `autograd.Model.grad` returns a gradient with the shapes of the model's state:
 
 ```lean (name := exModelGrad)
 -- The differentiation variable is the typed weight-and-bias
@@ -316,12 +326,12 @@ def exModel : nn.Sequential [2] [1] :=
   nn.build 0 (nn.linear 2 1)
 
 #eval show IO Unit from do
-  let state : autograd.model.State exModel Float :=
+  let state : autograd.Model.State exModel Float :=
     nn.initialState exModel
   let input : Tensor Float [2] := [0.5, -1.0]
   let target : Tensor Float [1] := [0.25]
-  let (g, loss) ← autograd.model.grad exModel
-    autograd.model.Loss.mse state input target
+  let (g, loss) ← autograd.Model.grad exModel
+    autograd.Model.Loss.mse state input target
     (value := true)
   IO.println s!"loss     = {loss}"
   IO.println s!"gradient = {reprStr g}"
@@ -331,9 +341,10 @@ loss     = 0.769887
 gradient = [[1, 2]: [[-0.877432, 1.754865]], [1]: [-1.754865]]
 ```
 
-That gradient prints with its shapes, `[1, 2]` for the weight and `[1]` for the bias, which is the
-same list `nn.Sequential.stateShapes` reports for this model. Their values follow from the chain
-rule. For $`y=Wx+b` and a squared-error loss on one output,
+The gradient prints with its shapes, `[1, 2]` for the weight and `[1]` for the bias, the list that
+`nn.Sequential.stateShapes` gives for this model. Each tensor stays paired with its parameter, so an
+optimizer updates the weight and the bias without flattening them into one untyped vector. For
+$`y=Wx+b` and the squared error of one output, the chain rule gives
 
 $$`\frac{\partial L}{\partial b}=2(y-t),
 \qquad
@@ -341,17 +352,17 @@ $$`\frac{\partial L}{\partial b}=2(y-t),
 \qquad
 L=(y-t)^2.`
 
-So the bias gradient should be twice the residual, and the weight gradient should be that same
-number times the input $`(0.5,-1)`. Dividing the printed bias gradient by two gives a residual
-of about $`-0.8774325`: the untrained prediction is below the target. Its square is about
-$`0.769887`, matching the displayed loss. Multiplying the bias gradient by $`0.5` and $`-1`
-recovers the two weight entries, to the displayed precision.
+The bias gradient is therefore twice the residual, and the weight gradient is the bias gradient
+times the input $`(0.5,-1)`. Halving the printed bias gradient gives a residual of about
+$`-0.8774325`, so the untrained prediction lies below the target. Its square is about
+$`0.769887`, the printed loss, and multiplying the bias gradient by $`0.5` and $`-1` gives the two
+weight entries to the displayed precision.
 
-You can check the same identity in PyTorch with explicitly chosen parameters:
+PyTorch with explicitly chosen parameters satisfies the same three relations:
 
 ```
-# Fix the parameters explicitly so the chain-rule arithmetic
-# can be checked by hand.
+# Fixed parameters, so the chain-rule arithmetic can be
+# checked by hand.
 lin = torch.nn.Linear(2, 1).double()
 with torch.no_grad():
     lin.weight.copy_(torch.tensor([[0.1, 0.2]], dtype=torch.float64))
@@ -374,33 +385,16 @@ grad b   : [-0.8]
 ```
 
 Here $`y = 0.1\cdot0.5 + 0.2\cdot(-1) = -0.15`, so $`y-t=-0.4`, the loss is $`0.16`, the bias
-gradient is $`-0.8`, and the weight gradient is $`-0.8\cdot(0.5,-1)=(-0.4,0.8)`. Same three
-relations, different initialization. In `0.16000000000000003`, the trailing `3` is the binary64
-rounding of $`(-0.4)^2` showing through PyTorch's round-trip display.
+gradient is $`-0.8` and the weight gradient is $`-0.8\cdot(0.5,-1)=(-0.4,0.8)`. The trailing `3` in
+`0.16000000000000003` is binary64 rounding error, which PyTorch's round-trip display shows.
 
-TorchLean's two gradient entry points differ in what they differentiate:
+## Jacobians, Hessians and Directional Derivatives
 
-- `autograd.grad` differentiates a scalar tensor function with respect to its input tensor.
-- `autograd.model.grad` differentiates a loss with respect to the model state.
-- `(value := true)` also returns the scalar value from the same evaluation, so a training loop
-  doesn't pay for a second forward pass to report the loss it just differentiated.
-
-Training normally calls the second path through `Trainer`, which manages the differentiation
-invocation for each update.
-
-In the state gradient, each tensor stays paired with its parameter, including its shape, so an
-optimizer can update the weights and biases without flattening them into one untyped collection.
-
-## Higher-Order And Directional Transforms
-
-
-A gradient tells us how one scalar output changes. Sometimes we want to follow a whole
-vector of outputs or see how the gradient itself changes along a direction. The square
-is small enough to work both of those out by hand before checking the program's answer.
+The `autograd_transforms` command computes a Jacobian, a Hessian, a directional derivative of a
+loss (a JVP), a Hessian-vector product (HVP) and a gradient through a detached model output:
 
 ```terminal
-# Inspect Jacobian, Hessian, directional, and detached-state
-# results together.
+# Jacobian, Hessian, JVP, HVP and detached-gradient results.
 scripts/lake.sh exe torchlean autograd_transforms
 ```
 
@@ -418,169 +412,161 @@ mixed input derivative of tanh at zero: [0.000000, 0.000000] (expected [0, 0])
 third input derivative along [1, 0]: [-2.000000, 0.000000] (expected [-2, 0])
 ```
 
-We rewrapped the Hessian-vector product and the detached state gradient to fit here (the command
-prints each on one line).
+The command prints the Hessian-vector product and the detached gradient on one line each; they are
+wrapped here.
 
-For $`x\mapsto x^2` the Jacobian is diagonal with entries $`2x_i`, so the rows above say the input
-was $`(0.5,-1.2)`; the Hessian of $`\tfrac1n\sum x_i^2` is $`\tfrac2n I`, which at $`n=2` is
-the identity at every input, so these columns don't depend on the evaluation point.
+The input is $`x=(0.5,-1.2)`. The Jacobian of $`x\mapsto x^2` is diagonal with entries $`2x_i`,
+and the Hessian of $`\tfrac1n\sum_i x_i^2` is $`\tfrac2n I`, the identity for $`n=2` at every
+point.
 
-After detaching the model output, every component of the state gradient
-is `0.000000`, not merely small. Stop-gradient is not an approximation: the detached subgraph
-contributes nothing to the reverse pass, so the result is a structural zero rather than a
-cancellation that happened to work out. That is the mechanism behind target networks in
-reinforcement learning and behind the stop-gradient branches in self-supervised objectives.
+The model is one affine layer `2 → 3` with the mean squared error, and the probe direction sets
+every weight and bias perturbation to $`0.1`. Each output then moves by
+$`0.1(0.5-1.2)+0.1=0.03`. The loss averages three squared residuals, so the bias component of the
+Hessian-vector product is $`(2/3)\cdot0.03=0.02`, and multiplying by $`x` gives the weight row
+$`(0.01,-0.024)`. All three rows agree because the outputs share the input, the loss weighting and
+the probe; a different loss or model wouldn't give equal rows just because the input is shared.
 
-Here the model is a single affine layer with three outputs and mean squared error. Its probe sets
-every weight and bias perturbation to 0.1. With input $`x=(0.5,-1.2)`, each output perturbation is
-$`0.1(0.5-1.2)+0.1=0.03`. Since the loss averages three squared residuals, the bias component of
-the Hessian-vector product is $`(2/3)\cdot0.03=0.02`, and multiplying by $`x` gives the weight row
-$`(0.01,-0.024)`. All three rows agree because the affine outputs use the same input, loss
-weighting, and probe. Sharing an input alone wouldn't imply this for a different loss or model.
+After `autograd.Model.Loss.detach`, every component of the state gradient is exactly `0.000000`.
+The detached output contributes nothing to the reverse pass, so the zero is structural rather than
+a cancellation. Target networks in reinforcement learning and the stop-gradient branches of
+self-supervised objectives rely on this behavior. The JVP measures how the loss changes along the
+chosen perturbation and the HVP how the gradient changes along it; a zero in either concerns that
+direction only, whereas detaching removes a subcomputation from the reverse pass altogether.
 
 Sources: {src "TorchLeanExamples/Quickstart/Autograd.lean"}[`Autograd.lean`] and
-{src "TorchLeanExamples/DeepDives/AutogradTransforms.lean"}[`AutogradTransforms.lean`]. These
-executions are useful checks, not theorems that every runtime derivative agrees with real calculus
-({ref "autograd-walkthrough"}[the autograd chapter] takes up that question).
+{src "TorchLeanExamples/DeepDives/AutogradTransforms.lean"}[`AutogradTransforms.lean`]. These runs
+check particular values. The theorems that relate the runtime derivatives to real derivatives are
+in {ref "autograd-proofs"}[Autograd Proofs].
 
-The directional derivative measures the local loss change along the chosen perturbation, while the
-Hessian-vector product measures how the gradient changes. A zero in either result concerns that
-direction, whereas detaching cuts a computation out of the reverse pass.
+# Training a Small MLP
 
-# MLP Training
-
-The training quickstart generates 25 regression samples for a two-input, one-output function and
-uses a hidden layer of width eight.
+The `quickstart_mlp` command trains a `2 → 8 → 1` ReLU network with Adam at learning rate $`0.03`
+on the mean squared error over the 25 points of a five-by-five grid in $`[-1,1]^2`. The target is
+$`0.8\operatorname{relu}(x_1+x_2)-0.4\operatorname{relu}(x_2-x_1)+0.2`, which a hidden layer of
+width eight can represent, so the optimizer isn't asked to fit a smooth curve with an undersized
+piecewise-linear model. The command also predicts at the held-out point $`(0.25,-0.75)`, which lies
+between grid points and where the target is $`0.2`
+({src "TorchLeanExamples/Quickstart/MLP.lean"}[`MLP.lean`]).
 
 ```terminal
-# Keep the seed fixed for a short initial training trace.
+# A fixed seed and a short run.
 scripts/lake.sh exe torchlean quickstart_mlp \
   --device cpu --steps 20 --seed 2026
 ```
 
-That command reports two statistics that measure different things. Its step loss concerns the
-sample streamed at that step, while `mean_loss` covers all 25. A per-sample loss can be far below
-the dataset mean just because that sample was easy, which is why the command labels both instead of
-reporting one number called "loss".
-
-Compare the held-out prediction before and after training with its target, $`0.2`. That comparison
-shows the direction and size of the change at one point. It doesn't establish whether the optimizer
-has converged.
-
-To examine a larger update budget, keep the seed and increase the step count:
+It prints `mean_loss`, the mean loss over all 25 points, before and after training, and the
+held-out prediction before and after. Continuing from the same seed with more updates:
 
 ```terminal
-# Change only the update budget to compare with the
-# twenty-step run.
+# Only the number of updates changes.
 scripts/lake.sh exe torchlean quickstart_mlp \
   --device cpu --steps 200 --seed 2026
 ```
 
-Each step loss is measured on the sample used at that step, so this column doesn't track a fixed
-objective on a fixed input. The before-and-after `mean_loss` values evaluate the whole dataset, but
-even that average isn't guaranteed to decrease without assumptions on the objective, sampling, and
-step size. A lower mean loss would show improvement on this grid and a prediction closer to $`0.2`
-would show improvement at the held-out point, but neither observation supplies a convergence
-theorem or a generalization bound.
+In our runs the two commands print:
 
-## Training With Executable Binary32
+:::table +header
+*
+  * Steps
+  * `mean_loss` before
+  * `mean_loss` after
+  * held-out prediction before
+  * held-out prediction after
+*
+  * 20
+  * 0.629263
+  * 0.471118
+  * -0.047640
+  * 0.369533
+*
+  * 200
+  * 0.629263
+  * 0.002308
+  * -0.047640
+  * 0.189033
+:::
 
-Because the quickstart is arithmetic-polymorphic, the same code runs on the executable binary32
-model:
+After 20 steps the mean loss has dropped, yet the held-out prediction has moved past the target,
+from $`-0.048` to $`0.370`. The 200-step run also prints a step loss every 25 updates, the loss of
+the sample used at that step, and that column doesn't track a fixed objective: it rises to
+`1.020417` at step 50 before falling to `0.002248` at step 200. Without assumptions on the
+objective, the sampling and the step size, neither the mean loss nor the held-out prediction is
+guaranteed to improve, and neither is a convergence theorem or a generalization bound.
+
+## Training in FloatLib Binary32
+
+The quickstart is polymorphic in its scalar type, so the same code runs on FloatLib's executable
+binary32:
 
 ```terminal
-# Compare native and configured binary32 on the same two-update workload.
+# Native and FloatLib binary32 on the same two-update workload.
 scripts/lake.sh exe torchlean quickstart_mlp \
   --device cpu --arithmetic native --steps 2 --seed 2026
 scripts/lake.sh exe torchlean quickstart_mlp \
   --device cpu --arithmetic ieee --steps 2 --seed 2026
 ```
 
-Of the two commands, the second selects FloatLib's `ExecFloat.Binary 8 23` for the forward pass,
-gradient calculation, and optimizer update. Compare the initial loss, final loss, and held-out
-prediction with the native run. Equality of decimal displays alone doesn't establish bitwise
-agreement. For the rounding steps behind these comparisons, see the {ref "floats"}[floating-point
-chapter].
+The second command uses `ExecFloat.Binary 8 23` for the forward pass, the gradients and the
+optimizer update. In our runs both print the same initial loss, final loss and held-out prediction
+(`0.629263`, `0.491944` and `0.041230`). Equal decimal displays don't establish bitwise agreement;
+{ref "floats"}[Floating-Point Semantics] covers the rounding behind such comparisons.
 
-The `ieee` command-line choice is the bundled binary32 reference, not the general precision API.
-Code using the typed trainer can choose another FloatLib format through its scalar type, including
-binary16, binary64, binary128, or a configured exponent and fraction width.
+`--precision` selects another format. `--precision binary64` runs the quickstart in Lean's `Float`,
+and adding `--arithmetic ieee` runs it in FloatLib's `ExecFloat.Binary 11 52`. Code using the typed
+trainer can choose other FloatLib formats through its scalar type, including binary128 or a
+configured exponent and fraction width. A format also has to fit the command's settings: in
+binary16 the quickstart stops because Adam's epsilon rounds to zero, with the message
+`optimizer: eps must be finite and above 0.000000, got 0.000000 after conversion to binary16`.
+A command rejects an arithmetic it doesn't support with an error rather than substituting another.
 
-Not every command is arithmetic-polymorphic. Command-specific validation rejects an unsupported
-combination with an error, preserving the arithmetic requested by the caller.
+## One Step of a Convolutional Classifier
 
-Source:
-{src "TorchLeanExamples/Quickstart/MLP.lean"}[`MLP.lean`].
-
-We chose the synthetic target to fit the model family: it's a weighted combination of two ReLU
-features, $`\operatorname{relu}(x_1+x_2)` and $`\operatorname{relu}(x_2-x_1)`, plus a constant. A
-width-eight hidden layer can represent those features, so this exercise doesn't force the optimizer
-to approximate a smooth curve with an undersized piecewise-linear model. The twenty-five training
-points form a five-by-five grid. Since the held-out point lies between grid locations, its
-prediction is a separate observation from the mean training loss.
-
-# Convolutional Model Training
-
-Prepare the small CIFAR-10 fixture and run one CPU optimizer step:
+The `cnn` command trains `nn.cnn` on CIFAR-10 images cropped to their top-left $`8\times8` pixels,
+with batch size one. Prepare the data and run one CPU update:
 
 ```terminal
-# Prepare CIFAR arrays before running the cropped-image
+# Prepare the CIFAR arrays, then run the cropped-image
 # classifier.
 python3 scripts/datasets/download_example_data.py --cifar10
 scripts/lake.sh exe torchlean cnn --device cpu --n-total 1 --steps 1 --seed 2026
 ```
 
-You can compare the starting loss with a reference value. A uniform prediction on ten classes has
-cross-entropy $`\ln 10`:
+The input shape is `[1, 3, 8, 8]` and the output `[1, 10]`, one row of class logits. The command
+derives both from one `nn.CNN.Config` value, loads one shuffled epoch of full batches through the
+NPY loader and trains with `Trainer.create` and `trainer.train`, using Adam and the cross-entropy
+({src "TorchLeanExamples/Models/Vision/CNN.lean"}[`CNN.lean`]). `dataset size` counts batches:
+`--n-total` sets how many images are loaded, hence how many one-image batches there are, and
+`--steps` independently sets the number of updates.
+
+A uniform prediction over ten classes has cross-entropy $`\ln 10`, a reference value for the
+initial loss:
 
 ```lean (name := exLn10)
--- A uniform prediction assigns probability one tenth to the
--- target class.
+-- A uniform prediction gives the target class probability
+-- one tenth.
 #eval Float.log 10.0
 ```
 ```leanOutput exLn10
 2.302585
 ```
 
-A loss close to $`\ln 10` on one sample doesn't establish that the full prediction vector is near
-uniform. Very small or large losses are reasons to inspect the logits, labels, and objective, not
-proof of a particular bug.
+A loss near $`\ln 10` on one sample doesn't show that the whole prediction vector is near uniform,
+and a very small or very large initial loss is a reason to inspect the logits, labels and
+objective, not proof of a particular bug. With one image, the run checks the training path and says
+nothing about accuracy. Convolution reuses one small kernel at every spatial position of an image,
+and the crop exercises that path and its gradients at a small cost; classification quality needs
+held-out images and an accuracy evaluation.
 
-`dataset size = 1` counts the training dataset's minibatches. The CNN command fixes the batch size
-at one, loads a shuffled epoch of full batches, and crops each image to $`8\times8`, so this
-particular run has one image in one batch. Increasing `--n-total` supplies more rows and therefore
-more one-image batches, while `--steps` independently sets how many optimizer updates run. Here the
-input contract is `[1, 3, 8, 8]`, and the output `[1, 10]` contains one class-logit row.
+# Interval Bound Propagation
 
-Internally, the command defines one public `nn.CNN.Config`, derives the checked input and
-output shapes from that value, and passes it to `nn.cnn`. It then uses the shared NPY data
-boundary and `Trainer.create` with `trainer.train`. `--n-total 1` keeps this a check of that
-training path, so the run doesn't establish useful CIFAR accuracy. Compare the reported loss before
-and after the update to check its effect on this sample.
-
-Source:
-{src "TorchLeanExamples/Models/Vision/CNN.lean"}[`CNN.lean`].
-
-Convolution changes the parameter-sharing pattern from the regression MLP. A small kernel is reused
-at spatial positions within each image, so nearby patches are processed by the same learned
-weights. We chose the cropped input to exercise this spatial path and its gradients with a small
-workload. Image classification quality would need held-out images and an accuracy evaluation beyond
-this one-step training check.
-
-# Model Lowering And Interval Bounds
-
-The predictions and gradients above concern particular inputs. To ask whether an output stays
-within a bound throughout a region, we need to account for every input in that region.
-Interval bound propagation does this by carrying an enclosure through the model. Start from
-an input box
+The predictions and gradients above concern particular inputs. To bound an output over a whole
+region, interval bound propagation (IBP) starts from an input box
 
 $$`x\in[\ell,u]`
 
-and push the box through the network, one operation at a time, keeping an enclosure at every step
-{Informal.citep gowal2018}[].
-
-For an affine layer $`y=Wx+b`, the rule separates positive and negative weights, because a negative
-coefficient maps the lower endpoint to the upper one:
+and propagates an enclosure through the network one operation at a time
+{Informal.citep gowal2018}[]. For an affine layer $`y=Wx+b`, positive and negative weights are
+treated separately, because a negative coefficient maps the lower endpoint to the upper one:
 
 $$`\begin{aligned}
 \ell'_i
@@ -591,21 +577,22 @@ u'_i
   \left(\max(W_{ij},0)u_j+\min(W_{ij},0)\ell_j\right)+b_i.
 \end{aligned}`
 
-For ReLU the rule is simpler, because the function is monotone:
+ReLU is monotone, so it maps endpoints to endpoints:
 
 $$`[\ell_i,u_i]
 \longmapsto
 [\max(0,\ell_i),\max(0,u_i)].`
 
-## Interval Bound Calculation
+## The Bounds by Hand
 
-The registered workflow uses a fixed two-layer model, and its constants are small enough to write
-out in full. They come straight from
-{src "TorchLeanExamples/Verification/IBPWorkflow.lean"}[`IBPWorkflow.lean`]:
+The `torchlean-ibp` workflow bounds a fixed `2 → 3 → 1` ReLU network on the box of radius $`0.1`
+around $`(0.5,0.8)`. Its constants, from
+{src "TorchLeanExamples/Verification/IBPWorkflow.lean"}[`IBPWorkflow.lean`], are small enough to
+write out:
 
 ```lean (name := exIbpModel)
--- Use the workflow’s fixed parameters and a radius around
--- its two-dimensional center.
+-- The workflow's fixed parameters, and a radius around its
+-- two-dimensional center.
 def exW1 : Tensor Float [3, 2] :=
   [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]
 def exB1 : Tensor Float [3] := [0.1, 0.2, 0.3]
@@ -615,7 +602,7 @@ def exCenter : Tensor Float [2] := [0.5, 0.8]
 def exEps : Float := 0.1
 ```
 
-One function implements the affine rule above, once, for any width:
+One function implements the affine rule for any width:
 
 ```lean (name := exIbpRow)
 /-- One affine row under interval arithmetic. A positive
@@ -633,21 +620,21 @@ def exRow {n : Nat} (w : Fin n → Float) (bias : Float)
     (bias, bias)
 ```
 
-Every weight in this model is positive and every hidden lower bound will turn out to be positive
-too, so the ReLU layer acts as the identity and we can chain the two affine layers directly:
+Every weight is positive, and every hidden lower bound turns out to be positive too, so the ReLU
+acts as the identity on the box and the two affine layers can be chained directly:
 
 ```lean (name := exIbpRun)
--- Propagate each hidden interval before combining the three
+-- Propagate each hidden interval, then combine the three
 -- output contributions.
 #eval show IO Unit from do
-  let xLo := fun j => Tensor.at exCenter (j, ()) - exEps
-  let xHi := fun j => Tensor.at exCenter (j, ()) + exEps
+  let xLo := fun j => exCenter (j, ()) - exEps
+  let xHi := fun j => exCenter (j, ()) + exEps
   let intervals := (List.finRange 3).map fun i =>
-    exRow (fun j => Tensor.at exW1 (i, (j, ())))
-      (Tensor.at exB1 (i, ())) xLo xHi
+    exRow (fun j => exW1 (i, (j, ())))
+      (exB1 (i, ())) xLo xHi
   for (box, i) in intervals.zipIdx do
     IO.println s!"h{i + 1} = ({box.fst}, {box.snd})"
-  let y := exRow (fun i => Tensor.at exW2 (0, (i, ()))) exB2
+  let y := exRow (fun i => exW2 (0, (i, ()))) exB2
     (fun i => (intervals[i]!).fst)
     (fun i => (intervals[i]!).snd)
   IO.println s!"y   = ({y.fst}, {y.snd})"
@@ -661,27 +648,24 @@ y   = (1.904000, 2.256000)
 mid = 2.080000
 ```
 
-All three hidden lower bounds are positive, which retroactively justifies dropping the ReLU. That
-also permits a stronger calculation here: all weights are nonnegative, so the lower and upper input
-corners attain the extrema. With these decimal constants interpreted as exact reals,
-$`[1.904, 2.256]` is the exact range. Stable ReLUs alone wouldn't make multilayer IBP exact: mixed
-signs can still lose dependencies. The binary64 calculation above illustrates the formula. It
-doesn't use outward rounding and isn't itself a certified enclosure. IBP is usually conservative.
-Here the nonnegative weights let the same pair of input corners attain all the intermediate
-extrema.
+The positive hidden lower bounds justify dropping the ReLU. For the first hidden unit, the lower
+input corner $`(0.4,0.7)` gives $`0.1\cdot0.4+0.2\cdot0.7+0.1=0.28` and the upper corner gives
+$`0.34`. Because all weights are nonnegative, the lower and upper input corners attain the extrema
+of every unit, so with the decimal constants read as exact reals $`[1.904, 2.256]` is the exact
+output range. That is special to this network. IBP is usually conservative, and stable ReLUs alone
+don't make multilayer IBP exact, since weights of mixed signs lose the dependencies between units.
+The binary64 calculation above also uses no outward rounding, so it illustrates the formula and is
+not a certified enclosure.
 
-For the first hidden unit, the lower input corner is $`(0.4,0.7)`, giving
-$`0.1\cdot0.4+0.2\cdot0.7+0.1=0.28`, and the upper corner gives $`0.34`. Repeating that calculation
-for all three rows produces the displayed hidden intervals, whose midpoints are the hidden
-activations at the center because this whole region stays within one linear piece of the ReLU
-network. If a hidden interval crossed zero, the active linear expression could change within the
-box and that midpoint argument would need to be reconsidered.
+The box stays inside one linear piece of the network, so the midpoints of the hidden intervals are
+the hidden activations at the center and the output midpoint $`2.08` is the output there. If a
+hidden interval crossed zero, the active linear expression could change inside the box and this
+argument would no longer apply.
 
-## IBP Workflow
+## The IBP Workflow
 
-
-Give the verifier the same input box used in the hand calculation. Comparing the endpoints shows
-where the executable interval pass needs to round outwards.
+The `verify` workflow lowers the same network to IR and propagates the same box in binary32 with
+outward rounding:
 
 ```terminal
 # Lower the fixed model and propagate its input box with
@@ -689,23 +673,23 @@ where the executable interval pass needs to round outwards.
 scripts/lake.sh exe verify -- torchlean-ibp
 ```
 
-Compare the reported endpoints with the hand calculation. Because the workflow uses outward
-rounding, a wider result can reflect the numerical enclosure policy.
-
-A lower endpoint rounded upward or an upper endpoint rounded downward can exclude the exact
-result. Interval operations must account for that error. The native path uses
-`HostFloat.nextUp` and `HostFloat.nextDown` from
-{srcDir "TorchLean/Verify/CROWN"}[`TorchLean/Verify/CROWN`] to widen ordinary binary32 results by
-one representable step. The following calculation measures the size of such a step near the final
-upper endpoint, without counting the widenings or their accumulated effect:
+It prints the box `[1.903999, 2.256001]` (the full transcript is in
+{ref "cli"}[Command-Line Reference]). Both endpoints lie outside the exact range, as an outward
+enclosure requires: rounding a lower endpoint up or an upper endpoint down could exclude the exact
+result. The native path computes in `Float32`, which rounds to nearest, and widens every finite
+result by one representable value with `Numeric.HostFloat.nextUp` and `Numeric.HostFloat.nextDown`
+from {srcDir "TorchLean/Verify/CROWN"}[`TorchLean/Verify/CROWN`]. One step suffices because
+rounding to nearest leaves the exact result within half a gap of the computed one. That argument
+rests on the host's IEEE 754 arithmetic, and `Float32` has no `LawfulBoundOps` instance, so no Lean
+theorem states the bracket for the native path. The size of one such step near the upper endpoint:
 
 ```lean (name := exUlp)
--- Measure representable spacing near the upper endpoint, in
+-- Representable spacing near the upper endpoint, in
 -- billionths of a unit.
-open CROWN in
 #eval show IO Unit from do
   let top : Float32 := 2.256
-  let step := (HostFloat.nextUp top).toFloat - top.toFloat
+  let above := Numeric.HostFloat.nextUp top
+  let step := above.toFloat - top.toFloat
   IO.println s!"one ulp   = {1000000000.0 * step} nano"
   IO.println s!"four ulps = {4000000000.0 * step} nano"
 ```
@@ -714,84 +698,75 @@ one ulp   = 238.418579 nano
 four ulps = 953.674316 nano
 ```
 
-Four ulps at this magnitude are just under one millionth. To compare a different rounding
-implementation, select FloatLib arithmetic for the same model and box:
+Four ulps at this magnitude are just under one millionth. The FloatLib path computes directed
+rounding in Lean instead:
 
 ```terminal
-# Select directed reference arithmetic for the same lowered
-# model and box.
+# Directed reference arithmetic for the same lowered model
+# and box.
 scripts/lake.sh exe verify -- torchlean-ibp --arithmetic ieee
 ```
 
-FloatLib exposes directed addition and multiplication through `ExecFloat.Binary.add` and
-`ExecFloat.Binary.mul` with `.up`. On the finite real branch, these choose the smallest
-representable upper result instead of always widening a nearest-rounded result. The interval rules
-also account for exceptional endpoints. Of the two paths, the native one widens a nearest-rounded
-result, while the reference path computes directed rounding in Lean. In the command output, the
-arithmetic banner identifies which policy produced the box.
+The `BoundOps` instance of `ExecFloat.Binary 8 23` uses FloatLib's `Binary.add`, `Binary.sub` and
+`Binary.mul` with `mode := .down` and `mode := .up`, which round the exact result down or up to
+a binary32 value instead of widening a nearest-rounded one
+({src "TorchLean/Verify/CROWN/BoundOps/Binary32.lean"}[`Binary32.lean`]). This gives outward
+rounding on the binary32 grid as long as the endpoints stay finite. In our run it prints
+`[1.9039997, 2.2560005]`, and the arithmetic banner of each run names the policy that produced the
+box.
 
 Lowering follows this path:
 
 ```
 TorchLean model
-  -> canonical IR
+  -> graph IR
   -> graph of registered operators
   -> interval propagation
   -> output box
 ```
 
-`lowered IR nodes: 18` counts the canonical IR after lowering, not the layers of the model. A
-two-layer MLP expands into more nodes than one might guess because reshapes, broadcasts, and the
-bias additions are all explicit at that level. Here the import keeps one node per IR node, and each
-operator has its own interval rule: a node whose operator has none gets no box, and a rule gives no
-box when a box or constant it needs is missing.
+The workflow's `lowered IR nodes: 8` counts the nodes of the lowered graph, not the three layers of
+the model. `Op.IntervalTable.ibp` computes a box for each node from its operator's interval rule. A
+node whose operator has no interval rule gets no box, and neither does a node whose rule needs a
+box or constant that is missing.
 
-The result applies to this supported IR fragment and numerical policy, and a different model
-command needs its own lowering and supported-operation checks. IBP propagates intervals without
-auxiliary linear coefficients, losing dependencies between intermediate values. CROWN-style
-relaxations {Informal.citep crown2018}[] can retain more of that information and produce tighter
-bounds for suitable networks and relaxations, but there's no unconditional precision ordering for
-arbitrary implementations. Related methods appear in {Informal.citet autolirpa2020}[] and
-{ref "verification"}[the verification chapter].
+The result applies to this IR fragment and this numerical policy; another model needs its own
+lowering and supported-operation checks. IBP carries no linear coefficients and so loses the
+dependencies between intermediate values. CROWN-style relaxations {Informal.citep crown2018}[] keep
+more of that information and give tighter bounds for suitable networks and relaxations, though no
+unconditional precision ordering holds for arbitrary implementations. Related methods appear in
+{Informal.citet autolirpa2020}[] and in {ref "verification"}[Neural Network Verification].
 
-You can list the other registered workflows, from `ibp-cert` through the two-stage Lyapunov
-refinement, with:
+The other registered workflows, from `ibp-cert` to the two-stage Lyapunov refinement, are listed by
 
 ```terminal
-# Ask the verification dispatcher which workflows it
-# registers.
+# The workflows that the verification dispatcher registers.
 scripts/lake.sh exe verify -- list
 ```
 
-The dispatcher is reachable from {src "TorchLeanExamples/Verification/CLI.lean"}[
+and dispatched from {src "TorchLeanExamples/Verification/CLI.lean"}[
 `TorchLeanExamples/Verification/CLI.lean`].
 
-An output box becomes useful only after it is compared with the application's property. For this
-scalar example, the lower endpoint can establish a threshold claim that lies below it, while a
-threshold inside the interval remains undecided by this enclosure alone, so a wider box can be
-numerically sound but insufficient for the requested property. This is the practical reason to
-inspect both supported operations and bound precision before treating successful propagation as
-successful verification.
+An output box decides a property only once it is compared with it. In this scalar example the lower
+endpoint establishes any threshold below it, while a threshold inside the interval stays undecided
+by this enclosure. A box can be numerically sound and still too wide for the property at hand, so
+successful propagation isn't the same as successful verification.
 
-# Numerical Certificate Replay
+# Binary32 Semantics and Numerical Certificates
 
-We can also record intermediate ranges in a numerical certificate and replay it with a checker
-{Informal.citep necula1997}[].
-
-First, evaluate the same small MLP at the center of its input box and compare its native and
-reference gradients. We already have the weights and interval calculation needed to interpret
-the result:
+The `float32_semantics` command evaluates the same network at the center of its input box, with the
+same parameters, in native `Float32` and in FloatLib's `ExecFloat.Binary 8 23`. For each it prints
+the output and the five gradient tensors of a reverse pass:
 
 ```terminal
-# Compare the fixed MLP’s native and reference outputs and
-# reverse-mode gradients.
+# Native and reference outputs and reverse-mode gradients
+# of the fixed MLP.
 scripts/lake.sh exe torchlean float32_semantics
 ```
 
-Over the exact reals, $`y=2.08` is the midpoint of the interval calculated above, because the same
-parameters are evaluated at the center of the same input region. You can also check the gradients
-by hand. Since the scalar being differentiated is the output itself, the cotangent is one, and the
-reverse pass reduces to three products:
+Over the reals, the output $`y=2.08` is the midpoint of the interval computed above, since the
+parameters and the center are the same. The differentiated scalar is the output itself, so the
+cotangent is one and the reverse pass reduces to three products:
 
 $$`\frac{\partial y}{\partial W_2}=h,
 \qquad
@@ -800,19 +775,19 @@ $$`\frac{\partial y}{\partial W_2}=h,
 \frac{\partial y}{\partial x}=W_2W_1.`
 
 ```lean (name := exFpIdent)
--- Reconstruct the three gradient factors using the already
--- declared model constants.
+-- The three gradient factors, from the model constants
+-- declared above.
 #eval show IO Unit from do
-  let x := fun j => Tensor.at exCenter (j, ())
-  let w2 := fun i => Tensor.at exW2 (0, (i, ()))
+  let x := fun j => exCenter (j, ())
+  let w2 := fun i => exW2 (0, (i, ()))
   let activations := (List.finRange 3).map fun i =>
     (List.finRange 2).foldl
-      (fun acc j => acc + Tensor.at exW1 (i, (j, ())) * x j)
-      (Tensor.at exB1 (i, ()))
+      (fun acc j => acc + exW1 (i, (j, ())) * x j)
+      (exB1 (i, ()))
   let dInput := (List.finRange 2).map fun j =>
     (List.finRange 3).foldl
       (fun acc i =>
-        acc + w2 i * Tensor.at exW1 (i, (j, ())))
+        acc + w2 i * exW1 (i, (j, ())))
       0.0
   IO.println s!"h      = {activations}"
   IO.println s!"W2     = {(List.finRange 3).map w2}"
@@ -824,46 +799,51 @@ W2     = [0.700000, 0.800000, 0.900000]
 W2 W1  = [0.760000, 1.000000]
 ```
 
-These three calculations correspond to `outputWeightGrad`, `hiddenBiasGrad`, and `inputGrad` in the
-command's output. The `hiddenWeightGrad` row is the outer product $`W_2^{\top}x^{\top}`, whose
-first entry is $`0.7\times0.5=0.35`. Comparing these factors with the computed gradients can catch
-transposed matrices and dropped chain-rule factors. But the checked calculation here uses `Float`,
-so it doesn't prescribe every bit of a binary32 result.
+These are the `outputWeightGrad`, `hiddenBiasGrad` and `inputGrad` rows of the command's output.
+The `hiddenWeightGrad` row is the outer product $`W_2^{\top}x^{\top}`, whose first entry is
+$`0.7\times0.5=0.35`. Comparing these factors with the computed gradients catches transposed
+matrices and dropped chain-rule factors. The block computes in `Float`, so it doesn't predict the
+bits of a binary32 result.
 
-After converting both implementations' results to `Float`, the command reports the maximum absolute
-difference across the output and five gradient tensors. Inspect that number: completion alone
-doesn't assert that the difference is zero. For finite values, zero would establish numerical
-agreement on these tensors, without distinguishing the signs of zero or inspecting intermediate
-rounding decisions. The command also contrasts the proof-only rounded-real model (selected in
-theorem statements and never executed) with those two executable paths, a distinction developed in
-{ref "floats"}[the floating-point chapter] that has the same shape as the separation between the
-real and the float models in {Informal.citet flocq2011}[].
+The command converts both runs' results to `Float` and prints the largest absolute difference over
+the output and the five gradients; in our run it is `0`. For finite values a zero difference means
+the two implementations agree on these 16 numbers for this one network and input, without
+distinguishing signed zeros or inspecting intermediate rounding. The test
+{src "TorchLeanTest/Floats/Float32Semantics.lean"}[`Float32Semantics.lean`] compares the same 16
+entries bit for bit. The command also names the rounded-real binary32 model, which is selected only
+in theorem statements and never executed. {ref "floats"}[Floating-Point Semantics] develops this
+distinction, which has the same shape as the separation of real and float models in
+{Informal.citet flocq2011}[].
 
-Another connection to the interval calculation comes from the input-gradient row. Within this
-stable ReLU region, changing the two inputs by $`(\delta_1,\delta_2)` changes the exact-real output
-by $`0.76\delta_1+\delta_2`. So a radius of $`0.1` in each coordinate gives a maximum deviation of
-$`0.176`, yielding $`2.08\pm0.176`. Here the derivative calculation and the interval calculation
-meet because this example is affine throughout the region, but a local gradient wouldn't bound a
-region crossing an activation change.
+The input-gradient row connects back to the interval calculation. Inside this stable ReLU region,
+changing the inputs by $`(\delta_1,\delta_2)` changes the exact output by
+$`0.76\delta_1+\delta_2`, so a radius of $`0.1` in each coordinate moves it by at most $`0.176`,
+and $`2.08\pm0.176` is the interval found above. The two calculations agree because the network is
+affine on the box. A local gradient doesn't bound a region that crosses an activation change.
 
-## Certificate Generation And Replay
+## Certificate Generation and Replay
 
-The example certifies and replays a small scalar graph and a ten-node MLP, and alters an addition
-interval of the scalar certificate so that validation rejects it. These definitions exercise
-artifact generation and execution. They do not supply a proof of enclosure for every real input.
-
-The checker and its proof layer live in:
+A numerical certificate records an interval for every node of a graph so that an independent
+checker can replay it {Informal.citep necula1997}[]. The example certifies the four-node scalar
+graph $`z=(x+c)\cdot c` and a ten-node two-layer MLP. It then replaces the interval of the scalar
+graph's addition with $`[0,0]`, a well-formed interval that the checker rejects because it
+recomputes the range. The checker and its proof layer live in:
 
 - {src "TorchLeanExamples/DeepDives/Floats/GraphNumericalCertificate.lean"}[
   `GraphNumericalCertificate.lean`].
 - {srcDir "TorchLean/Verify/NumericalCertificate"}[
   `TorchLean/Verify/NumericalCertificate`].
 
-Certificate ranges are outward-rounded FloatLib binary32, and concrete inputs are replayed in the
-bit-level interpreter. A native runtime is a separate provider. Comparing its outputs and
-gradients with FloatLib on one trajectory does not prove agreement on every execution.
+The certified ranges are FloatLib binary32 intervals propagated with directed rounding, and concrete
+inputs are replayed with bit-level binary32 semantics. The replay is an executable check of these
+definitions, not a proof about every real input. That the exact-real execution lies in the same
+intervals is a separate proof, a `NumericalCertificate.RealEnclosure`, and the theorem
+`NumericalCertificate.CheckedExecution.errorTrace` combines a checked replay with such a proof into
+a pointwise error bound over the whole graph, with each node's interval width as its error budget.
+A native runtime is a separate provider: comparing its outputs and gradients with FloatLib on one
+trajectory doesn't prove agreement on other executions.
 
-# PyTorch Graph Import
+# Importing PyTorch Graphs
 
 Supported PyTorch graphs enter Lean as typed programs of registered operators
 (`TorchLean.IR.Program`), which the Lean evaluators run. Import follows this path:
@@ -876,52 +856,51 @@ Python/PyTorch producer
   -> program of registered operators or explicit rejection
 ```
 
-`TorchLean.IR.load_ok` establishes the structural property of a successful import: the program
-passes the shape, type and interface check, its payload passes the payload check, and
-`TorchLean.IR.loadFlow_ok` establishes it for every block of a flow artifact. Numerical agreement
-needs a separate comparison or semantic proof: a graph with correct shapes can still compute the
-wrong function. Structural validation doesn't prove the Python exporter correct. Unsupported
-operations and malformed artifacts must be rejected at the capture or import boundary (see
-{ref "pytorch-roundtrip"}[the round-trip chapter] for the supported schema and its limits).
+`TorchLean.IR.load_ok` states what a successful load establishes: the program passes the shape,
+type and interface check and its payload passes the payload check. `TorchLean.IR.loadFlow_ok`
+states the same for every block of a control-flow artifact. Numerical agreement needs a separate
+comparison or a semantic proof, since a graph with correct shapes can still compute the wrong
+function, and structural validation says nothing about the correctness of the Python exporter.
+Unsupported operations and malformed artifacts must be rejected at the capture or import boundary
+({ref "pytorch-roundtrip"}[PyTorch and JAX Interoperability] gives the supported schema and its
+limits).
 
-You'll find the implementation in {src "TorchLean/NN/IR/Loaded.lean"}[`TorchLean.IR.load`]. An
-affine scale and bias must retain their orientation, and epsilon belongs in a particular place in
-the normalization denominator. Each supported operator needs an account of its attributes, state,
-and numerical convention, not only its output shape.
+The loader is {src "TorchLean/NN/IR/Loaded.lean"}[`TorchLean.IR.load`]. Each supported operator
+needs its attributes, state and numerical conventions mapped, not only its output shape: an affine
+scale and bias must keep their orientation, and a normalization's epsilon belongs in a particular
+place in the denominator.
 
-# Building The Example Suite
+# Building and Testing the Examples
 
-Before changing maintained examples, build the curated umbrella:
+Before changing a maintained example, elaborate the example library:
 
 ```terminal
-# Elaborate the curated example targets before running their
-# entry points.
+# Elaborate the maintained example targets before running
+# their entry points.
 scripts/lake.sh build TorchLeanExamples
 ```
 
-That checks the maintained Lean example targets. Elaboration is
-not execution, so runtime behavior is checked separately:
+Elaboration doesn't execute the examples. The test executable runs them:
 
 ```terminal
-# Execute the retained suite; the final command runs the
-# CUDA-enabled build.
+# Run the test suite; the last two commands build and run
+# it with the CUDA backend.
 scripts/lake.sh exe nn_tests_suite
 scripts/lake.sh -R -K cuda=true build nn_tests_suite
 scripts/lake.sh -K cuda=true env .lake/build/bin/nn_tests_suite
 ```
 
-The maintained suite concentrates on numerical and native-boundary behavior: attention, convolution,
-pooling, reductions, gather and scatter, FFT, matrix multiplication, and buffer lifetime. For an
-example change, run that command with a small input and check its output. Routine command and API
-refactors use temporary checks, not a permanent all-command suite. Documentation rendering requires
-its own external environment.
+`nn_tests_suite` is also the test driver that `scripts/lake.sh test` runs. It checks TorchLean's
+executable code against references outside Lean's proofs, among them recorded PyTorch and JAX
+outputs, LibTorch on a GPU, the C kernels, CPython and NumPy, and it runs one short training of each
+model family ({src "TorchLeanTest/README.md"}[`TorchLeanTest/README.md`] lists the checks). After
+changing an example, also run its command on a small input and read the output.
 
-Runnable examples use public executable APIs such as `Tensor.qr`, `Tensor.cholesky`, `nn.linear`,
-and `Trainer.train`. Other examples deliberately evaluate mathematical specifications or
-demonstrate theorems. Many specifications are executable reference functions, but running
-them does not test the selected backend implementation.
+Some examples run public executable APIs such as `Tensor.qr`, `Tensor.cholesky`, `nn.linear` and
+`Trainer.train`. Others evaluate mathematical specifications or demonstrate theorems. Many
+specifications are executable reference functions, but running one doesn't test the backend
+implementation that a model would select.
 
-Command implementations keep their local configuration vocabulary short because the namespace
-already supplies the command name: `Options` for parsed flags and `Preset` for a named model
-setup. Data prepared for one command likewise uses role names such as `Splits` or `Evaluation`,
-rather than repeating the command name in every type.
+Inside a command's namespace, configuration types have short role names, since the namespace
+already names the command: `Options` for parsed flags, `Preset` for a named model setup, and names
+such as `Splits` or `Evaluation` for prepared data.

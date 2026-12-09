@@ -42,13 +42,13 @@ Build a named prediction probe from a tensor.
 
 Example:
 ```lean
--- Probes print a named prediction before and after the run, so training shows its movement
+-- Probes print a named prediction before and after the run, so the output shows how it changed
 -- without a separate evaluation script.
 def probes : Array (Trainer.Probe [2]) :=
-  #[Trainer.Probe.tensor "heldout" [0.25, -0.75] (inputText := "x = (0.25, -0.75)")]
+  #[Trainer.Probe.ofTensor "heldout" [0.25, -0.75] (inputText := "x = (0.25, -0.75)")]
 ```
 -/
-def tensor {σ : Shape} (name : String) (input : Tensor Float σ)
+def ofTensor {σ : Shape} (name : String) (input : Tensor Float σ)
     (inputText : String := "") (expected : Option String := none) :
     Probe σ :=
   { name := name
@@ -86,14 +86,14 @@ structure TrainOptions where
   -/
   samplesPerStep : Nat := 1
   /-- Optional learning-rate schedule, indexed by completed optimizer updates. -/
-  scheduler : Option TorchLean.Trainer.Scheduler.Config := none
+  scheduler : Option TorchLean.Trainer.Schedule := none
   /-- Print the step loss to stdout every `logEvery` updates, or never when it is `0`. -/
   logEvery : Nat := 0
   /-- CUDA allocator sampling cadence. `0` uses automatic sampling for runs of at least 1000
   updates and disables it for shorter runs. Non-CUDA runs do not sample the allocator. -/
   cudaMemorySampleEvery : Nat := 0
   /-- Optional TrainLog artifact destination. Use `.disabled` for stdout-only runs. -/
-  logDestination : Training.LogDestination := .disabled
+  logDestination : Trainer.LogDestination := .disabled
   /-- Title used when writing a TrainLog artifact. -/
   logTitle : String := "Training"
   /-- Free-form notes attached to the TrainLog artifact. -/

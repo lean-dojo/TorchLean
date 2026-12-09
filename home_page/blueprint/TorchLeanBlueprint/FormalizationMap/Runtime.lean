@@ -3,7 +3,6 @@ import VersoManual
 import VersoBlueprint
 import TorchLean.Verify.LibTorch.TreeSum
 import TorchLean.NN.Models.FNO.Block
-import TorchLean.NN.Functional.SelectiveScan
 import TorchLean.NN.Functional.Spectral
 import TorchLean.NN.Module.Evaluator
 import TorchLean.NN.Module.Instantiation
@@ -28,9 +27,12 @@ open Informal
 
 #doc (Manual) "Autograd and Execution" =>
 
-Take a tensor used in two different operations. When we differentiate the result, both paths
-back to that tensor have to contribute. The definitions below record those references and carry
-their gradients back in eager execution and in a typed graph.
+This part covers the executable side of reverse-mode differentiation: the operation interface that
+programs are written against, the dynamic tape of eager execution, and the typed graphs that are
+lowered to it. The theorems are operational equalities. They show that recording, lowering and
+compiled execution reproduce the stored backward rules and accumulate the cotangents of a value
+used several times at one entry. Whether those rules are the derivatives of the forward maps is
+the subject of the verification part.
 
 :::group "autograd_execution"
 Programs, tapes, and typed graphs.
@@ -47,10 +49,10 @@ recorder at the call site.
 The CPU tape is a dynamic computation DAG. It stores shape-erased values and accumulates
 reverse-mode gradients by node index.
 
-Shape erasure lets one array hold a vector input, a matrix intermediate, and a scalar loss.
-Typed graph lowering must preserve which index names each value. During reverse accumulation,
-multiple uses of an intermediate contribute to the same stored cotangent, so index alignment
-matters for both reading forward values and adding backward contributions.
+Shape erasure lets one array hold a vector input, a matrix intermediate and a scalar loss, so
+lowering a typed graph has to preserve which index names each value. During reverse accumulation,
+all uses of an intermediate add to the same stored cotangent, and the index alignment governs both
+reading forward values and adding backward contributions.
 :::
 
 :::definition "runtime_tape_apply" (parent := "autograd_execution") (lean := "TorchLean.Tape.apply")
@@ -58,15 +60,18 @@ matters for both reading forward values and adding backward contributions.
 {uses "runtime_autograd_tape"}[CPU tape] through the operator's rule in `Op.rule?`. It checks the
 operator's attributes and the value domain, prepares the rule with the parents' runtime gradient
 flags, appends one node for the value output and returns the index and Boolean outputs. On the CUDA
-tape, an operator is recorded through its entry in `LibTorch.Kernel.ofOp` (`LibTorch.Tape.apply`).
+tape, an operator is recorded through its entry in `LibTorch.OpKernel.ofOp` (`LibTorch.Tape.apply`).
 :::
 
 :::theorem "tape_apply_backward" (parent := "autograd_execution") (lean := "TorchLean.Tape.apply_backward_eq_filter")
-After a successful {uses "runtime_tape_apply"}[`Tape.apply`], the recorded node's backward is the
-backward of the node prepared with every input flagged, keeping the contributions to parents that
-need a gradient. This statement covers every registered operator at once, including the alias rule
-used when two value positions name one node, and `apply_backwardDense` and its companions conclude
-that the reverse sweeps are those of the node prepared with every input flagged.
+`Tape.apply_backward_eq_filter`: suppose {uses "runtime_tape_apply"}[`Tape.apply`] succeeds on tape
+`t` with operator `op`, giving `t'`, that `op.rule? = some rule`, that the arguments read from `t`
+as `xs`, and that the rule's forward has a value output. Then for every output cotangent `g`, the
+contributions of the recorded node are the emitted pullback of `rule` prepared with every input
+flagged, filtered to the parents that require a gradient. The statement covers every registered
+operator at once, with or without the alias rule used when two value positions name one node.
+`apply_backwardDense`, `apply_backwardDenseAll` and `apply_backwardDenseFrom` conclude that the
+three reverse sweeps are unchanged when the recorded node is replaced by the fully flagged one.
 :::
 
 :::proof "tape_apply_backward"
@@ -77,24 +82,24 @@ emitting a masked pullback keeps exactly the contributions to parents that need 
 :::
 
 :::definition "runtime_typed_graph_autograd" (parent := "autograd_execution") (lean := "TorchLean.Tape.GraphData.toTape")
-`Tape.GraphData.toTape` takes executable typed graph data, its input context and auxiliary
-data, then returns a
-{uses "runtime_autograd_tape"}[runtime tape] together with the typed list of inputs and intermediate
-values.
+`Tape.GraphData.toTape` takes executable typed graph data, its input context and auxiliary data,
+and returns a {uses "runtime_autograd_tape"}[runtime tape] together with the typed list of inputs
+and intermediate values.
 :::
 
 :::theorem "typed_graph_backward_agreement" (parent := "autograd_execution") (lean := "TorchLean.Tape.GraphData.backwardDenseFrom_toTape")
-For executable typed graph data with `Storage` and `Add`, dense reverse accumulation on the
-{uses "runtime_autograd_tape"}[lowered tape] equals proof-level graph backpropagation after both
-contexts are converted to the tape's value array. Any seed context is allowed: the seed
-`TensorPack.single output seed` differentiates one typed output reference, which may be a graph
-input or an intermediate node as well as the last node.
+`Tape.GraphData.backwardDenseFrom_toTape`: at every scalar with `Storage` and `Add`, for typed
+graph data `g`, inputs `x`, auxiliary data `d0` and every seed context
+`seed : TensorPack α (Γ ++ ss)`, dense reverse accumulation on the
+{uses "runtime_autograd_tape"}[lowered tape] from the erased seed returns
+`.ok (erase (g.backpropAllCtx x d0 seed))`, the proof-level graph backpropagation converted to the
+tape's value array. The seed `TensorPack.single output seed` differentiates one typed output
+reference, which may be a graph input or an intermediate node as well as the last node.
 
-This is agreement with the graph's stored executable backward rules. It shows that lowering and
-accumulation preserve those rules, but it doesn't establish their derivative formulas (local
-derivative laws are a separate obligation). This operational equality retains scalar addition order
-and needs no commutative-semiring laws, so it doesn't assume exact real arithmetic for rounded
-carriers.
+The equality is with the graph's stored executable backward rules: lowering and accumulation
+preserve them, and their derivative formulas are a separate obligation. It keeps the scalar
+addition order and uses no commutative-semiring laws, so it holds for rounded carriers without
+assuming exact real arithmetic.
 :::
 
 :::proof "typed_graph_backward_agreement"
@@ -103,15 +108,18 @@ loop accumulates each node's contribution.
 :::
 
 :::definition "runtime_typed_graph_compiled" (parent := "autograd_execution") (lean := "TorchLean.TypedGraph.compileChecked")
-Checked execution validates and evaluates each node while retaining an indexed primal context and
-local reverse programs in `Compiled`. Checked and pure VJP calls use this saved execution through
-proved compiler simplifications, while the reverse-mode Jacobian transforms call it directly.
+`compileChecked` validates and evaluates each node once, retaining an indexed primal context and
+the local reverse programs in an `Execution`. Checked VJP calls and the reverse-mode Jacobian
+transforms call it directly, and the `@[csimp]` lemma
+`lowerToTapeChecked_eq_lowerToTapeCheckedFast` makes compiled code that imports
+`TorchLean.NN.TypedGraph.Compiled` run checked tape lowering through it.
 :::
 
 :::theorem "typed_graph_compiled_forward_agreement" (parent := "autograd_execution") (lean := "TorchLean.TypedGraph.compileChecked_eq")
-Taking the tape and forward context from a {uses "runtime_typed_graph_compiled"}[compiled execution]
-gives the complete result of `lowerToTapeChecked`, including the same failures, runtime tape, and
-full primal context.
+`TypedGraph.compileChecked_eq`: for every graph, input pack and auxiliary data, mapping a
+{uses "runtime_typed_graph_compiled"}[compiled execution] to its materialized tape and its forward
+context gives exactly `lowerToTapeChecked graph inputs data`, including the same failures, the
+same runtime tape and the same primal context.
 :::
 
 :::proof "typed_graph_compiled_forward_agreement"
@@ -120,16 +128,17 @@ checked lowering keeps these programs and the indexed context aligned with the o
 interface.
 :::
 
-:::theorem "typed_graph_compiled_backward_agreement" (parent := "autograd_execution") (lean := "TorchLean.TypedGraph.Compiled.backwardDenseFrom_eq_tape")
-After successful checked compilation, `Compiled.backwardDenseFrom` agrees with dense backward on
-the original lowered tape for every seed pack and every gradient entry. The hypotheses require
-`Storage` and `Add`, preserving the chosen carrier's scalar addition order.
+:::theorem "typed_graph_compiled_backward_agreement" (parent := "autograd_execution") (lean := "TorchLean.TypedGraph.Execution.backwardDenseFrom_eq_tape")
+`TypedGraph.Execution.backwardDenseFrom_eq_tape`: at every scalar with `Storage` and `Add`, if
+`compileChecked graph inputs data = .ok compiled`, then for every seed pack,
+`.ok (compiled.backwardDenseFrom seed)` equals `Tape.backwardDenseFrom` on the lowered tape from the
+erased seed. Like the tape theorem, it keeps the carrier's addition order.
 :::
 
 :::proof "typed_graph_compiled_backward_agreement"
 Saved backward agrees with graph backpropagation for the complete seed context. Composing this with
 {uses "typed_graph_backward_agreement"}[the dense tape agreement] gives the result. Neither equality
-supplies a real derivative law for unrestricted IEEE arithmetic or a GPU kernel theorem.
+is a derivative law for IEEE arithmetic or a statement about GPU kernels.
 :::
 
 :::definition "runtime_layer_model" (parent := "autograd_execution") (lean := "TorchLean.nn.Sequential")

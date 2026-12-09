@@ -12,13 +12,13 @@ public import TorchLean.Verify.RuntimeApprox.OptimizerContract
 /-!
 # Rounded Optimizer Steps for `NF`
 
-Instances of `OptimizerContract` for the `NF` rounded-real model.
+Instances of `optim.Contract` for the `NF` rounded-real model.
 Exact and rounded updates both use the public optimizer equations, with shared elementwise error
 transformers. The real-valued error traces are noncomputable, and native buffer management and
 LibTorch execution lie outside these contracts.
 
 SGD and momentum SGD come first, and they compose with the generic
-`OptimizerContract.runApprox_of_stepStreamApprox` theorem over arbitrary finite gradient streams and
+`optim.Contract.runApprox_of_stepStreamApprox` theorem over arbitrary finite gradient streams and
 arbitrary tensor ranks. AdamW builds on the positive-division and square-root rules and lives in the
 same module, so all optimizer numerical contracts share one public home.
 
@@ -34,8 +34,7 @@ namespace TorchLean.NF
 open TorchLean.Tensor
 open FloatLib FloatLib.Numerics FloatLib.Floats.Formats
 open Flocq
-open OptimizerContract
-open Robustness (linfNorm)
+open optim.Contract
 
 noncomputable section
 
@@ -56,70 +55,70 @@ private theorem sub_self_beq (x : R) : (x - x == 0) = true := by
 private theorem weightedSquare_eq {α : Type} [Storage α] [Context α]
     (finite : ∀ x : α, (x - x == 0) = true) {s : Shape}
     (values : Tensor α s) (weight : α) :
-    Optimizer.weightedSquare values weight = Tensor.scale (Tensor.square values) weight := by
-  apply Tensor.Rep.ext
+    optim.Optimizer.weightedSquare values weight = Tensor.scale (Tensor.square values) weight := by
+  apply Tensor.ext
   intro coordinate
-  simp [Optimizer.weightedSquare, Tensor.scale, Tensor.square, finite]
+  simp [optim.Optimizer.weightedSquare, Tensor.scale, Tensor.square, finite]
 
 private theorem correctMoment_eq {α : Type} [Storage α] [Context α]
     (finite : ∀ x : α, (x - x == 0) = true) {s : Shape}
     (moment : Tensor α s) (denominator : α) :
-    Optimizer.correctMoment moment denominator = Tensor.scale moment (1 / denominator) := by
-  simp [Optimizer.correctMoment, finite]
+    optim.Optimizer.correctMoment moment denominator = Tensor.scale moment (1 / denominator) := by
+  simp [optim.Optimizer.correctMoment, finite]
 
 private theorem correctedRMS_eq {α : Type} [Storage α] [Context α]
     (finite : ∀ x : α, (x - x == 0) = true) {s : Shape}
     (moment : Tensor α s) (denominator : α) :
-    Optimizer.correctedRMS moment denominator =
+    optim.Optimizer.correctedRMS moment denominator =
       Tensor.sqrt (Tensor.scale moment (1 / denominator)) .clampNegative := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
-  simp [Optimizer.correctedRMS, correctMoment_eq finite, Tensor.sqrt,
+  simp [optim.Optimizer.correctedRMS, correctMoment_eq finite, Tensor.sqrt,
     finite]
 
 private theorem normalizedUpdate_eq {α : Type} [Storage α] [Context α]
     (unsupported : (inferInstance : Numeric.QuotientArithmetic α).supported = false)
     {s : Shape} (lr epsilon : α) (moment root : Tensor α s) :
-    Optimizer.normalizedUpdate lr epsilon moment root =
+    optim.Optimizer.normalizedUpdate lr epsilon moment root =
       Tensor.scale (moment / (root + Tensor.full s epsilon)) lr := by
-  apply Tensor.Rep.ext
+  apply Tensor.ext
   intro coordinate
-  simp [Optimizer.normalizedUpdate, unsupported, Tensor.scale, div_def, add_def]
+  simp [optim.Optimizer.normalizedUpdate, unsupported, Tensor.scale, div_def, add_def]
 
 /-! ## SGD -/
 
 /-- Exact/runtime relation for SGD state: the runtime learning rate is within `error` of the exact
 one. -/
-def SGD.StateApprox {s : Shape} (stateS : SGD.State ℝ s)
-    (stateR : SGD.State R s) (error : ℝ) : Prop :=
+def SGD.StateApprox {s : Shape} (stateS : optim.SGD.State ℝ s)
+    (stateR : optim.SGD.State R s) (error : ℝ) : Prop :=
   abs (NF.toReal stateR.lr -
     stateS.lr) ≤ error
 
 /-- Parameter error after one SGD update, expressed using the rounded-real tensors. -/
 def SGD.stepError {s : Shape} (lrError parameterError gradientError : ℝ)
-    (runtimeState : SGD.State R s)
+    (runtimeState : optim.SGD.State R s)
     (runtimeParameters runtimeGradients : Tensor R s) :
     StepError (fun _ => ℝ) s :=
-  let scaledGradientError := linfNorm
+  let scaledGradientError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       gradientError lrError runtimeState.lr runtimeGradients)
   let scaledRuntimeGradient := Tensor.scale runtimeGradients runtimeState.lr
   { optimizerStateError := lrError
-    parameterError := linfNorm
+    parameterError := Tensor.maxAbs
       (subBoundTensor (β := β) (fexp := fexp)
         parameterError scaledGradientError runtimeParameters scaledRuntimeGradient) }
 
 /-- Numerical refinement contract for TorchLean's plain SGD update. -/
-def SGD.contract : OptimizerContract R (NF.toReal) where
+def SGD.contract : optim.Contract R (NF.toReal) where
   name := "SGD"
-  ExactState := SGD.State ℝ
-  RuntimeState := SGD.State R
+  ExactState := optim.SGD.State ℝ
+  RuntimeState := optim.SGD.State R
   StateError := fun _ => ℝ
   StepAssumptions := fun _ => Unit
   stateApprox := StateApprox (β := β) (fexp := fexp) (rnd := rnd)
   assumptionsHold := fun _ _ _ _ _ _ _ _ _ _ => True
-  updateExact := SGD.update
-  updateRuntime := SGD.update
+  updateExact := optim.SGD.update
+  updateRuntime := optim.SGD.update
   nextError := fun lrError parameterError gradientError state parameters gradients _ =>
     stepError (β := β) (fexp := fexp) (rnd := rnd)
       lrError parameterError gradientError state parameters gradients
@@ -137,34 +136,7 @@ def SGD.contract : OptimizerContract R (NF.toReal) where
       (β := β) (fexp := fexp) (rnd := rnd) hparams hscaled
     constructor
     · exact hstate
-    · simpa [stepError, SGD.update] using hnext
-
-/-- One TorchLean SGD parameter update refines its exact-real counterpart.
-
-The statement is the parameter component of `contract.update_sound`. SGD carries the learning
-rate over unchanged, so the state component of that contract is `hstate` itself. -/
-theorem SGD.approxTensor_update {s : Shape}
-    {stateS : SGD.State ℝ s} {stateR : SGD.State R s}
-    {lrError : ℝ}
-    {exactParameters : Tensor ℝ s} {runtimeParameters : Tensor R s} {parameterError : ℝ}
-    {exactGradients : Tensor ℝ s} {runtimeGradients : Tensor R s} {gradientError : ℝ}
-    (hstate : StateApprox (β := β) (fexp := fexp) (rnd := rnd)
-      stateS stateR lrError)
-    (hparams : ApproxTensor (α := R)
-      (toSpec := NF.toReal)
-      exactParameters runtimeParameters parameterError)
-    (hgrads : ApproxTensor (α := R)
-      (toSpec := NF.toReal)
-      exactGradients runtimeGradients gradientError) :
-    ApproxTensor (α := R) (toSpec := NF.toReal)
-      (SGD.update stateS exactParameters exactGradients).parameters
-      (SGD.update stateR runtimeParameters runtimeGradients).parameters
-      (stepError (β := β) (fexp := fexp) (rnd := rnd)
-        lrError parameterError gradientError
-        stateR runtimeParameters runtimeGradients).parameterError :=
-  ((contract (β := β) (fexp := fexp) (rnd := rnd)).update_sound
-    stateS stateR lrError exactParameters runtimeParameters parameterError
-    exactGradients runtimeGradients gradientError () hstate hparams hgrads trivial).2
+    · simpa [stepError, optim.SGD.update] using hnext
 
 /-! ## Momentum SGD -/
 
@@ -178,8 +150,8 @@ structure MomentumSGD.StateError (s : Shape) where
   momentumBuffer : ℝ
 
 /-- Exact/runtime relation for momentum SGD state. -/
-def MomentumSGD.StateApprox {s : Shape} (stateS : MomentumSGD.State ℝ s)
-    (stateR : MomentumSGD.State R s) (error : StateError s) : Prop :=
+def MomentumSGD.StateApprox {s : Shape} (stateS : optim.MomentumSGD.State ℝ s)
+    (stateR : optim.MomentumSGD.State R s) (error : StateError s) : Prop :=
   abs (NF.toReal stateR.lr -
     stateS.lr) ≤ error.lr ∧
   abs (NF.toReal stateR.momentum - stateS.momentum) ≤
@@ -189,40 +161,40 @@ def MomentumSGD.StateApprox {s : Shape} (stateS : MomentumSGD.State ℝ s)
 
 /-- State and parameter bounds for one momentum-SGD update. -/
 def MomentumSGD.stepError {s : Shape} (stateError : StateError s)
-    (parameterError gradientError : ℝ) (runtimeState : MomentumSGD.State R s)
+    (parameterError gradientError : ℝ) (runtimeState : optim.MomentumSGD.State R s)
     (runtimeParameters runtimeGradients : Tensor R s) : StepError StateError s :=
   let scaledRuntimeBuffer := Tensor.scale runtimeState.momentumBuffer runtimeState.momentum
-  let scaledBufferError := linfNorm
+  let scaledBufferError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       stateError.momentumBuffer stateError.momentum
       runtimeState.momentum runtimeState.momentumBuffer)
-  let nextRuntimeBuffer := Optimizer.updateMomentumBuffer
+  let nextRuntimeBuffer := optim.Optimizer.updateMomentumBuffer
     runtimeState.momentumBuffer runtimeState.momentum runtimeGradients
-  let nextBufferError := linfNorm
+  let nextBufferError := Tensor.maxAbs
     (addBoundTensor (β := β) (fexp := fexp)
       scaledBufferError gradientError scaledRuntimeBuffer runtimeGradients)
-  let scaledUpdateError := linfNorm
+  let scaledUpdateError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       nextBufferError stateError.lr
       runtimeState.lr nextRuntimeBuffer)
   { optimizerStateError := { stateError with momentumBuffer := nextBufferError }
-    parameterError := linfNorm
+    parameterError := Tensor.maxAbs
       (subBoundTensor (β := β) (fexp := fexp)
         parameterError scaledUpdateError runtimeParameters
         (Tensor.scale nextRuntimeBuffer runtimeState.lr)) }
 
 /-- Numerical refinement contract for momentum SGD with arbitrary-rank parameter tensors. -/
 def MomentumSGD.contract :
-    OptimizerContract R (NF.toReal) where
+    optim.Contract R (NF.toReal) where
   name := "Momentum SGD"
-  ExactState := MomentumSGD.State ℝ
-  RuntimeState := MomentumSGD.State R
+  ExactState := optim.MomentumSGD.State ℝ
+  RuntimeState := optim.MomentumSGD.State R
   StateError := StateError
   StepAssumptions := fun _ => Unit
   stateApprox := StateApprox (β := β) (fexp := fexp) (rnd := rnd)
   assumptionsHold := fun _ _ _ _ _ _ _ _ _ _ => True
-  updateExact := MomentumSGD.update
-  updateRuntime := MomentumSGD.update
+  updateExact := optim.MomentumSGD.update
+  updateRuntime := optim.MomentumSGD.update
   nextError := fun stateError parameterError gradientError state parameters gradients _ =>
     stepError (β := β) (fexp := fexp) (rnd := rnd)
       stateError parameterError gradientError state parameters gradients
@@ -246,43 +218,10 @@ def MomentumSGD.contract :
       (β := β) (fexp := fexp) (rnd := rnd) hparams hscaledUpdate
     constructor
     · exact ⟨hlr, hmomentum, by
-        simpa [stepError, MomentumSGD.update,
-          Optimizer.updateMomentumBuffer] using hnewBuf⟩
-    · simpa [stepError, MomentumSGD.update,
-        Optimizer.updateMomentumBuffer] using hnextParams
-
-/-- One public momentum-SGD update refines its exact-real counterpart in both the optimizer state
-and the parameters.
-
-The corollary names the one-step statement of `contract.update_sound`, the contract
-field that finite runs and graph-level composition use. -/
-theorem MomentumSGD.approxTensor_update {s : Shape}
-    {stateS : MomentumSGD.State ℝ s}
-    {stateR : MomentumSGD.State R s}
-    {stateError : StateError s}
-    {paramsS : Tensor ℝ s} {paramsR : Tensor R s} {paramsError : ℝ}
-    {gradsS : Tensor ℝ s} {gradsR : Tensor R s} {gradsError : ℝ}
-    (hstate : StateApprox (β := β) (fexp := fexp) (rnd := rnd)
-      stateS stateR stateError)
-    (hparams : ApproxTensor (α := R)
-      (toSpec := NF.toReal)
-      paramsS paramsR paramsError)
-    (hgrads : ApproxTensor (α := R)
-      (toSpec := NF.toReal)
-      gradsS gradsR gradsError) :
-    let nextError := stepError (β := β) (fexp := fexp) (rnd := rnd)
-      stateError paramsError gradsError stateR paramsR gradsR
-    StateApprox (β := β) (fexp := fexp) (rnd := rnd)
-        (MomentumSGD.update stateS paramsS gradsS).optimizerState
-        (MomentumSGD.update stateR paramsR gradsR).optimizerState
-        nextError.optimizerStateError ∧
-      ApproxTensor (α := R) (toSpec := NF.toReal)
-        (MomentumSGD.update stateS paramsS gradsS).parameters
-        (MomentumSGD.update stateR paramsR gradsR).parameters
-        nextError.parameterError := by
-  exact contract.update_sound
-    stateS stateR stateError paramsS paramsR paramsError gradsS gradsR gradsError ()
-    hstate hparams hgrads trivial
+        simpa [stepError, optim.MomentumSGD.update,
+          optim.Optimizer.updateMomentumBuffer] using hnewBuf⟩
+    · simpa [stepError, optim.MomentumSGD.update,
+        optim.Optimizer.updateMomentumBuffer] using hnextParams
 
 /-! ## AdamW -/
 
@@ -295,7 +234,7 @@ structure AdamW.StateError (s : Shape) where
   /-- Error in the second-moment decay coefficient. -/
   beta2 : ℝ
   /-- Error in the denominator stabilizer. -/
-  epsilon : ℝ
+  eps : ℝ
   /-- Error in the decoupled weight-decay coefficient. -/
   weightDecay : ℝ
   /-- Infinity-norm error in the first-moment tensor. -/
@@ -304,14 +243,14 @@ structure AdamW.StateError (s : Shape) where
   secondMoment : ℝ
 
 /-- Exact/runtime relation for the persistent AdamW state. -/
-def AdamW.StateApprox {s : Shape} (stateS : AdamW.State ℝ s)
-    (stateR : AdamW.State R s) (error : StateError s) : Prop :=
+def AdamW.StateApprox {s : Shape} (stateS : optim.AdamW.State ℝ s)
+    (stateR : optim.AdamW.State R s) (error : StateError s) : Prop :=
   abs (NF.toReal stateR.lr -
     stateS.lr) ≤ error.lr ∧
   abs (NF.toReal stateR.beta1 - stateS.beta1) ≤ error.beta1 ∧
   abs (NF.toReal stateR.beta2 - stateS.beta2) ≤ error.beta2 ∧
-  abs (NF.toReal stateR.epsilon - stateS.epsilon) ≤
-    error.epsilon ∧
+  abs (NF.toReal stateR.eps - stateS.eps) ≤
+    error.eps ∧
   abs (NF.toReal stateR.weightDecay -
     stateS.weightDecay) ≤ error.weightDecay ∧
   ApproxTensor (α := R) (toSpec := NF.toReal)
@@ -363,6 +302,73 @@ structure AdamW.ErrorTrace where
   /-- Final parameter error after the full AdamW step. -/
   parameterError : ℝ
 
+/-- The error of decoupled weight decay (`optim.Optimizer.decoupledDecay`) of runtime parameters
+within `parameterError` of their spec, with the runtime product `lr * weightDecay` within
+`decayScaleError` of the exact one. With `decayError` the budget of the product
+`p * (lr * weightDecay)`, it is `parameterError + decayError` where the runtime weight decay is
+zero and the parameters are kept, and the subtraction budget of `p - p * (lr * weightDecay)`
+otherwise. -/
+def decoupledDecayError {s : Shape} (parameterError decayScaleError : ℝ) (lr weightDecay : R)
+    (parameters : Tensor R s) : ℝ :=
+  let decayError := Tensor.maxAbs
+    (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
+      parameterError decayScaleError (lr * weightDecay) parameters)
+  if Algebraic.isZero weightDecay then parameterError + decayError
+  else Tensor.maxAbs
+    (subBoundTensor (β := β) (fexp := fexp)
+      parameterError decayError parameters (Tensor.scale parameters (lr * weightDecay)))
+
+/-- Decoupled weight decay is within `decoupledDecayError` of its spec, whichever of the exact and
+the runtime weight decays is zero. Over `ℝ` a zero decay keeps `p`, which is `p - p * (lr * 0)`;
+in `NF` the kept `p` differs from the spec by the parameter error and by the exact decay
+`p * (lr * wd)`, which the runtime product `p * (lr * 0) = 0` bounds. -/
+theorem ApproxTensor.decoupledDecay {s : Shape} {lrS weightDecayS : ℝ} {lrR weightDecayR : R}
+    {paramsS : Tensor ℝ s} {paramsR : Tensor R s} {paramsError decayScaleError : ℝ}
+    (hparams : ApproxTensor (α := R) (toSpec := NF.toReal) paramsS paramsR paramsError)
+    (hdecay : |NF.toReal (lrR * weightDecayR) - lrS * weightDecayS| ≤ decayScaleError) :
+    ApproxTensor (α := R) (toSpec := NF.toReal)
+      (optim.Optimizer.decoupledDecay lrS weightDecayS paramsS)
+      (optim.Optimizer.decoupledDecay lrR weightDecayR paramsR)
+      (decoupledDecayError (β := β) (fexp := fexp) (rnd := rnd)
+        paramsError decayScaleError lrR weightDecayR paramsR) := by
+  have hscale := ApproxTensor.scale_of_approx (β := β) (fexp := fexp) (rnd := rnd)
+    (lrS * weightDecayS) (lrR * weightDecayR) hparams hdecay
+  have hexact : optim.Optimizer.decoupledDecay lrS weightDecayS paramsS =
+      paramsS - Tensor.scale paramsS (lrS * weightDecayS) := by
+    unfold optim.Optimizer.decoupledDecay
+    split
+    · rename_i hzero
+      have hS : weightDecayS = 0 := beq_iff_eq.mp hzero
+      subst hS
+      apply Tensor.ext
+      intro coordinate
+      simp [Tensor.scale]
+    · rfl
+  rw [hexact]
+  unfold decoupledDecayError optim.Optimizer.decoupledDecay
+  split
+  · rename_i hzero
+    have hR : weightDecayR = 0 := beq_iff_eq.mp hzero
+    refine approxTensor_of_forall
+      (add_nonneg hparams.eps_nonneg (Tensor.maxAbs_nonneg _)) fun index => ?_
+    have hkept := abs_le.mp (hparams.abs_sub_le index)
+    have hproduct := hscale.abs_sub_le index
+    have hzeroEntry :
+        NF.toReal ((Tensor.scale paramsR (lrR * weightDecayR)) index) = 0 := by
+      subst hR
+      have hmulZero : ∀ x y : R, NF.toReal y = 0 → NF.toReal (x * y) = 0 := fun x y hy => by
+        change Flocq.round (β := β) (fexp := fexp) rnd (NF.toReal x * NF.toReal y) = 0
+        rw [hy, mul_zero]
+        exact toReal_zero (β := β) (fexp := fexp) (rnd := rnd)
+      simp only [Tensor.scale, Tensor.map_apply]
+      exact hmulZero _ _ (hmulZero _ _ (toReal_zero (β := β) (fexp := fexp) (rnd := rnd)))
+    rw [hzeroEntry] at hproduct
+    have hdecayed := abs_le.mp hproduct
+    simp only [Tensor.sub_apply]
+    rw [abs_le]
+    constructor <;> linarith [hkept.1, hkept.2, hdecayed.1, hdecayed.2]
+  · exact ApproxTensor.sub (β := β) (fexp := fexp) (rnd := rnd) hparams hscale
+
 /-- AdamW's one-step error trace from rounded-real tensors and scalar subexpression budgets.
 Each tensor contributes one infinity-norm bound, regardless of rank. The caller supplies the
 scalar budgets and proves the domain premises.
@@ -370,7 +376,7 @@ scalar budgets and proves the domain premises.
 def AdamW.traceStep {s : Shape} (stateError : StateError s)
     (derivedErrors : DerivedErrors)
     (parameterError gradientError minimumDenominator : ℝ)
-    (runtimeState : AdamW.State R s)
+    (runtimeState : optim.AdamW.State R s)
     (runtimeParameters runtimeGradients : Tensor R s) :
     ErrorTrace :=
   let nextStepCount := runtimeState.stepCount + 1
@@ -378,34 +384,34 @@ def AdamW.traceStep {s : Shape} (stateError : StateError s)
   let oneMinusBeta2 := 1 - runtimeState.beta2
   -- `m = β₁ m + (1 - β₁) g`.
   let firstMomentLeft := Tensor.scale runtimeState.firstMoment runtimeState.beta1
-  let firstMomentLeftError := linfNorm
+  let firstMomentLeftError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       stateError.firstMoment stateError.beta1
       runtimeState.beta1 runtimeState.firstMoment)
   let firstMomentRight := Tensor.scale runtimeGradients oneMinusBeta1
-  let firstMomentRightError := linfNorm
+  let firstMomentRightError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       gradientError derivedErrors.oneMinusBeta1 oneMinusBeta1 runtimeGradients)
   let firstMoment := firstMomentLeft + firstMomentRight
-  let firstMomentError := linfNorm
+  let firstMomentError := Tensor.maxAbs
     (addBoundTensor (β := β) (fexp := fexp)
       firstMomentLeftError firstMomentRightError firstMomentLeft firstMomentRight)
   -- `v = β₂ v + (1 - β₂) g²`.
   let squaredGradients := Tensor.square runtimeGradients
-  let squaredGradientError := linfNorm
+  let squaredGradientError := Tensor.maxAbs
     (mulBoundTensor (β := β) (fexp := fexp)
       gradientError gradientError runtimeGradients runtimeGradients)
   let secondMomentLeft := Tensor.scale runtimeState.secondMoment runtimeState.beta2
-  let secondMomentLeftError := linfNorm
+  let secondMomentLeftError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       stateError.secondMoment stateError.beta2
       runtimeState.beta2 runtimeState.secondMoment)
   let secondMomentRight := Tensor.scale squaredGradients oneMinusBeta2
-  let secondMomentRightError := linfNorm
+  let secondMomentRightError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       squaredGradientError derivedErrors.oneMinusBeta2 oneMinusBeta2 squaredGradients)
   let secondMoment := secondMomentLeft + secondMomentRight
-  let secondMomentError := linfNorm
+  let secondMomentError := Tensor.maxAbs
     (addBoundTensor (β := β) (fexp := fexp)
       secondMomentLeftError secondMomentRightError secondMomentLeft secondMomentRight)
   -- Bias correction by `1 / (1 - βᵗ)` at the new step count `t`.
@@ -414,44 +420,44 @@ def AdamW.traceStep {s : Shape} (stateError : StateError s)
   let secondMomentBiasInverse :=
     1 / (1 - npowRec nextStepCount runtimeState.beta2)
   let correctedFirstMoment := Tensor.scale firstMoment firstMomentBiasInverse
-  let correctedFirstMomentError := linfNorm
+  let correctedFirstMomentError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       firstMomentError derivedErrors.firstMomentBiasInverse
       firstMomentBiasInverse firstMoment)
   let correctedSecondMoment := Tensor.scale secondMoment secondMomentBiasInverse
-  let correctedSecondMomentError := linfNorm
+  let correctedSecondMomentError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       secondMomentError derivedErrors.secondMomentBiasInverse
       secondMomentBiasInverse secondMoment)
   let standardDeviation := Tensor.sqrt correctedSecondMoment .clampNegative
-  let standardDeviationError := linfNorm
+  let standardDeviationError := Tensor.maxAbs
     (sqrtBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       correctedSecondMomentError correctedSecondMoment)
-  let epsilon := Tensor.full s runtimeState.epsilon
+  let epsilon := Tensor.full s runtimeState.eps
   let denominator := standardDeviation + epsilon
-  let denominatorError := linfNorm
+  let denominatorError := Tensor.maxAbs
     (addBoundTensor (β := β) (fexp := fexp)
-      standardDeviationError stateError.epsilon standardDeviation epsilon)
+      standardDeviationError stateError.eps standardDeviation epsilon)
   let normalizedMoment := correctedFirstMoment / denominator
-  let normalizedMomentError := linfNorm
+  let normalizedMomentError := Tensor.maxAbs
     (divPosBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       minimumDenominator correctedFirstMomentError
       denominatorError correctedFirstMoment denominator)
-  -- The new parameters are `(p - lr wd p) - lr m̂ / (sqrt v̂ + ε)`.
+  -- The new parameters are `(p - lr wd p) - lr m̂ / (sqrt v̂ + ε)`, no decay at `wd = 0`.
   let adaptiveUpdate := Tensor.scale normalizedMoment runtimeState.lr
-  let adaptiveUpdateError := linfNorm
+  let adaptiveUpdateError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       normalizedMomentError stateError.lr runtimeState.lr normalizedMoment)
   let decayScale := runtimeState.lr * runtimeState.weightDecay
-  let decayUpdate := Tensor.scale runtimeParameters decayScale
-  let decayUpdateError := linfNorm
+  let decayUpdateError := Tensor.maxAbs
     (scaleApproxBoundTensor (β := β) (fexp := fexp) (rnd := rnd)
       parameterError derivedErrors.decayScale decayScale runtimeParameters)
-  let decayedParameters := runtimeParameters - decayUpdate
-  let decayedParametersError := linfNorm
-    (subBoundTensor (β := β) (fexp := fexp)
-      parameterError decayUpdateError runtimeParameters decayUpdate)
-  let nextParameterError := linfNorm
+  let decayedParameters := optim.Optimizer.decoupledDecay runtimeState.lr
+    runtimeState.weightDecay runtimeParameters
+  let decayedParametersError := decoupledDecayError (β := β) (fexp := fexp) (rnd := rnd)
+    parameterError derivedErrors.decayScale runtimeState.lr runtimeState.weightDecay
+    runtimeParameters
+  let nextParameterError := Tensor.maxAbs
     (subBoundTensor (β := β) (fexp := fexp)
       decayedParametersError adaptiveUpdateError decayedParameters adaptiveUpdate)
   { squaredGradient := squaredGradientError
@@ -470,13 +476,15 @@ def AdamW.traceStep {s : Shape} (stateError : StateError s)
 /-- One AdamW update is numerically sound with an epsilon-controlled denominator margin.
 
 The derived-scalar hypotheses account for rounding in `1-β`, bias correction, and decoupled decay.
+The decay is skipped where a weight decay is zero (`optim.Optimizer.decoupledDecay`), in the exact
+run, the rounded run or both, and `ApproxTensor.decoupledDecay` bounds every case.
 `η` is a pointwise lower bound on the exact denominator `sqrt(max v̂ 0) + epsilon`, and at a
 zero-gradient initial step epsilon alone supplies it. The square-root bound admits zero inputs,
 and the denominator-error margin accounts for rounding in both the square root and epsilon before
 justifying division.
 -/
 theorem AdamW.approxTensor_update {s : Shape}
-    {stateS : AdamW.State ℝ s} {stateR : AdamW.State R s}
+    {stateS : optim.AdamW.State ℝ s} {stateR : optim.AdamW.State R s}
     {stateError : StateError s} {derivedErrors : DerivedErrors}
     {paramsS : Tensor ℝ s} {paramsR : Tensor R s} {paramsError : ℝ}
     {gradsS : Tensor ℝ s} {gradsR : Tensor R s} {gradsError η : ℝ}
@@ -486,17 +494,17 @@ theorem AdamW.approxTensor_update {s : Shape}
       (toSpec := NF.toReal) paramsS paramsR paramsError)
     (hgrads : ApproxTensor (α := R)
       (toSpec := NF.toReal) gradsS gradsR gradsError)
-    (honeMinus1 : _root_.abs (NF.toReal (1 - stateR.beta1) -
-      (1 - stateS.beta1)) ≤ derivedErrors.oneMinusBeta1)
-    (honeMinus2 : _root_.abs (NF.toReal (1 - stateR.beta2) -
-      (1 - stateS.beta2)) ≤ derivedErrors.oneMinusBeta2)
-    (hbias1 : _root_.abs (NF.toReal
+    (honeMinus1 : |NF.toReal (1 - stateR.beta1) -
+      (1 - stateS.beta1)| ≤ derivedErrors.oneMinusBeta1)
+    (honeMinus2 : |NF.toReal (1 - stateR.beta2) -
+      (1 - stateS.beta2)| ≤ derivedErrors.oneMinusBeta2)
+    (hbias1 : |NF.toReal
       (1 / (1 - npowRec (stateR.stepCount + 1) stateR.beta1)) -
-      (1 / (1 - npowRec (stateS.stepCount + 1) stateS.beta1))) ≤
+      (1 / (1 - npowRec (stateS.stepCount + 1) stateS.beta1))| ≤
         derivedErrors.firstMomentBiasInverse)
-    (hbias2 : _root_.abs (NF.toReal
+    (hbias2 : |NF.toReal
       (1 / (1 - npowRec (stateR.stepCount + 1) stateR.beta2)) -
-      (1 / (1 - npowRec (stateS.stepCount + 1) stateS.beta2))) ≤
+      (1 / (1 - npowRec (stateS.stepCount + 1) stateS.beta2))| ≤
         derivedErrors.secondMomentBiasInverse)
     (hdecay : abs (NF.toReal
       (stateR.lr * stateR.weightDecay) -
@@ -508,7 +516,7 @@ theorem AdamW.approxTensor_update {s : Shape}
       let corrected :=
         Tensor.scale moment2 (1 / (1 - npowRec nextStepCount stateS.beta2))
       Tensor.Forall (fun z : ℝ => η ≤ z)
-        (Tensor.sqrt corrected .clampNegative + Tensor.full s stateS.epsilon))
+        (Tensor.sqrt corrected .clampNegative + Tensor.full s stateS.eps))
     (hDenominatorMargin :
       (traceStep (β := β) (fexp := fexp) (rnd := rnd)
         stateError derivedErrors paramsError gradsError η stateR paramsR gradsR
@@ -516,21 +524,22 @@ theorem AdamW.approxTensor_update {s : Shape}
     let trace := traceStep (β := β) (fexp := fexp) (rnd := rnd)
       stateError derivedErrors paramsError gradsError η stateR paramsR gradsR
     StateApprox (β := β) (fexp := fexp) (rnd := rnd)
-        (AdamW.update stateS paramsS gradsS).optimizerState
-        (AdamW.update stateR paramsR gradsR).optimizerState
+        (optim.AdamW.update stateS paramsS gradsS).state
+        (optim.AdamW.update stateR paramsR gradsR).state
         { stateError with
           firstMoment := trace.firstMoment
           secondMoment := trace.secondMoment } ∧
       ApproxTensor (α := R) (toSpec := NF.toReal)
-        (AdamW.update stateS paramsS gradsS).parameters
-        (AdamW.update stateR paramsR gradsR).parameters
+        (optim.AdamW.update stateS paramsS gradsS).parameters
+        (optim.AdamW.update stateR paramsR gradsR).parameters
         trace.parameterError := by
   dsimp only
   have finiteReal (x : ℝ) : (x - x == 0) = true := by simp
   have finiteNF (x : R) : (x - x == 0) = true := sub_self_beq x
   have nfReplay : (inferInstance : Numeric.QuotientArithmetic R).supported = false := rfl
   rcases hstate with ⟨hlr, hbeta1, hbeta2, hepsilon, hweightDecay, hm, hv, ht⟩
-  -- The exact (`S`) and rounded (`R`) moments and bias corrections, as `AdamW.update` has them.
+  -- The exact (`S`) and rounded (`R`) moments and bias corrections, as `optim.AdamW.update`
+  -- has them.
   let mS := Tensor.scale stateS.firstMoment stateS.beta1 +
     Tensor.scale gradsS (1 - stateS.beta1)
   let mR := Tensor.scale stateR.firstMoment stateR.beta1 +
@@ -571,35 +580,30 @@ theorem AdamW.approxTensor_update {s : Shape}
       (by simpa [bias2S, bias2R] using hbias2)
   have hsqrt := ApproxTensor.sqrt
     (β := β) (fexp := fexp) (rnd := rnd) hvHat
-  have hepsilonFill := ApproxTensor.full
-    (β := β) (fexp := fexp) (rnd := rnd) hepsilon (s := s)
+  have hepsilonFill := ApproxTensor.full (toSpec := NF.toReal) hepsilon (s := s)
   have hdenominator := ApproxTensor.add
     (β := β) (fexp := fexp) (rnd := rnd) hsqrt hepsilonFill
   have hdenominatorLower : Tensor.Forall (fun z : ℝ => η ≤ z)
-      (Tensor.sqrt vHatS .clampNegative + Tensor.full s stateS.epsilon) := by
+      (Tensor.sqrt vHatS .clampNegative + Tensor.full s stateS.eps) := by
     simpa [vHatS, vS, bias2S] using hDenominatorLower
   -- The division needs the exact denominator at least `η` and its error below `η`.
-  have hnormalized := ApproxTensor.div_of_pos_lb
+  have hnormalized := ApproxTensor.div_of_denominatorError_lt_lowerBound
     (β := β) (fexp := fexp) (rnd := rnd) η
     hmHat hdenominator hdenominatorLower hDenominatorMargin
   have hadamUpdate := ApproxTensor.scale_of_approx
     (β := β) (fexp := fexp) (rnd := rnd) stateS.lr stateR.lr hnormalized hlr
-  have hdecayUpdate := ApproxTensor.scale_of_approx
-    (β := β) (fexp := fexp) (rnd := rnd)
-    (stateS.lr * stateS.weightDecay)
-    (stateR.lr * stateR.weightDecay) hparams hdecay
-  have hdecayed := ApproxTensor.sub
-    (β := β) (fexp := fexp) (rnd := rnd) hparams hdecayUpdate
+  have hdecayed := ApproxTensor.decoupledDecay
+    (β := β) (fexp := fexp) (rnd := rnd) hparams hdecay
   have hnext := ApproxTensor.sub
     (β := β) (fexp := fexp) (rnd := rnd) hdecayed hadamUpdate
   -- The new state keeps the hyperparameters and takes the new moments; then the parameters.
   constructor
   · refine ⟨hlr, hbeta1, hbeta2, hepsilon, hweightDecay, ?_, ?_, ?_⟩
-    · simpa [AdamW.update, Adam.update, trace, traceStep, mS, mR] using hm'
-    · simpa [AdamW.update, Adam.update, trace, traceStep, vS, vR,
+    · simpa [optim.AdamW.update, optim.Adam.update, trace, traceStep, mS, mR] using hm'
+    · simpa [optim.AdamW.update, optim.Adam.update, trace, traceStep, vS, vR,
         weightedSquare_eq finiteReal, weightedSquare_eq finiteNF] using hv'
-    · simpa [AdamW.update, Adam.update] using ht
-  · simpa [trace, traceStep, AdamW.update, Adam.update,
+    · simpa [optim.AdamW.update, optim.Adam.update] using ht
+  · simpa [trace, traceStep, optim.AdamW.update, optim.Adam.update,
       mS, mR, vS, vR, mHatS, mHatR,
       vHatS, vHatR, bias1S, bias1R, bias2S, bias2R,
       weightedSquare_eq finiteReal, weightedSquare_eq finiteNF,
@@ -619,22 +623,22 @@ structure AdamW.StepAssumptions where
 
 /-- Complete validity predicate for one AdamW contract application. -/
 def AdamW.AssumptionsHold {s : Shape}
-    (stateS : AdamW.State ℝ s) (stateR : AdamW.State R s)
+    (stateS : optim.AdamW.State ℝ s) (stateR : optim.AdamW.State R s)
     (stateError : StateError s)
     (_paramsS : Tensor ℝ s) (paramsR : Tensor R s) (paramsError : ℝ)
     (gradsS : Tensor ℝ s) (gradsR : Tensor R s) (gradsError : ℝ)
     (assumptions : StepAssumptions) : Prop :=
-  _root_.abs (NF.toReal (1 - stateR.beta1) -
-      (1 - stateS.beta1)) ≤ assumptions.derivedErrors.oneMinusBeta1 ∧
-  _root_.abs (NF.toReal (1 - stateR.beta2) -
-      (1 - stateS.beta2)) ≤ assumptions.derivedErrors.oneMinusBeta2 ∧
-  _root_.abs (NF.toReal
+  |NF.toReal (1 - stateR.beta1) -
+      (1 - stateS.beta1)| ≤ assumptions.derivedErrors.oneMinusBeta1 ∧
+  |NF.toReal (1 - stateR.beta2) -
+      (1 - stateS.beta2)| ≤ assumptions.derivedErrors.oneMinusBeta2 ∧
+  |NF.toReal
       (1 / (1 - npowRec (stateR.stepCount + 1) stateR.beta1)) -
-      (1 / (1 - npowRec (stateS.stepCount + 1) stateS.beta1))) ≤
+      (1 / (1 - npowRec (stateS.stepCount + 1) stateS.beta1))| ≤
     assumptions.derivedErrors.firstMomentBiasInverse ∧
-  _root_.abs (NF.toReal
+  |NF.toReal
       (1 / (1 - npowRec (stateR.stepCount + 1) stateR.beta2)) -
-      (1 / (1 - npowRec (stateS.stepCount + 1) stateS.beta2))) ≤
+      (1 / (1 - npowRec (stateS.stepCount + 1) stateS.beta2))| ≤
     assumptions.derivedErrors.secondMomentBiasInverse ∧
   abs (NF.toReal
       (stateR.lr * stateR.weightDecay) -
@@ -645,7 +649,7 @@ def AdamW.AssumptionsHold {s : Shape}
      Tensor.scale (Tensor.square gradsS) (1 - stateS.beta2)
    let corrected := Tensor.scale moment2 (1 / (1 - npowRec nextStepCount stateS.beta2))
    Tensor.Forall (fun z : ℝ => assumptions.minimumDenominator ≤ z)
-     (Tensor.sqrt corrected .clampNegative + Tensor.full s stateS.epsilon)) ∧
+     (Tensor.sqrt corrected .clampNegative + Tensor.full s stateS.eps)) ∧
   (traceStep (β := β) (fexp := fexp) (rnd := rnd)
       stateError assumptions.derivedErrors paramsError gradsError
       assumptions.minimumDenominator stateR paramsR gradsR).denominator <
@@ -653,7 +657,7 @@ def AdamW.AssumptionsHold {s : Shape}
 
 /-- State and parameter error object produced by one AdamW contract step. -/
 def AdamW.stepError {s : Shape} (stateError : StateError s)
-    (paramsError gradsError : ℝ) (stateR : AdamW.State R s)
+    (paramsError gradsError : ℝ) (stateR : optim.AdamW.State R s)
     (paramsR gradsR : Tensor R s) (assumptions : StepAssumptions) :
     StepError StateError s :=
   let trace := traceStep (β := β) (fexp := fexp) (rnd := rnd)
@@ -671,23 +675,23 @@ Its step assumptions are proof data that leave the update itself unchanged, so
 `runApprox_of_stepStreamApprox` composes AdamW over finite runs in the same way as SGD and
 momentum SGD.
 -/
-def AdamW.contract : OptimizerContract R
+def AdamW.contract : optim.Contract R
     (NF.toReal) where
   name := "AdamW"
-  ExactState := AdamW.State ℝ
-  RuntimeState := AdamW.State R
+  ExactState := optim.AdamW.State ℝ
+  RuntimeState := optim.AdamW.State R
   StateError := StateError
   StepAssumptions := fun _ => StepAssumptions
   stateApprox := StateApprox (β := β) (fexp := fexp) (rnd := rnd)
   assumptionsHold := AssumptionsHold (β := β) (fexp := fexp) (rnd := rnd)
-  updateExact := AdamW.update
-  updateRuntime := AdamW.update
+  updateExact := optim.AdamW.update
+  updateRuntime := optim.AdamW.update
   nextError := fun stateError parameterError gradientError state parameters gradients assumptions =>
     stepError (β := β) (fexp := fexp) (rnd := rnd)
       stateError parameterError gradientError state parameters gradients assumptions
   stateErrorReport := fun error =>
     #[("learning rate", error.lr), ("beta1", error.beta1), ("beta2", error.beta2),
-      ("epsilon", error.epsilon), ("weight decay", error.weightDecay),
+      ("epsilon", error.eps), ("weight decay", error.weightDecay),
       ("first moment", error.firstMoment), ("second moment", error.secondMoment)]
   assumptionReport := fun assumptions =>
     #[("minimum denominator", assumptions.minimumDenominator),

@@ -65,9 +65,6 @@ plots/
 
 # Local tooling directories. Ignoring a path does not untrack files that git already tracks.
 tools/
-# `tools/` above ignores scratch tooling directories. This Jekyll route is site content.
-!home_page/tools/
-!home_page/tools/index.md
 
 # Jekyll / GitHub Pages site build artifacts
 home_page/_site/

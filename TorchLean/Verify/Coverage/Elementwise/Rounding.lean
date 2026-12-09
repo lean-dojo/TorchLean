@@ -15,9 +15,8 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the rounding, remainder, sign and exponent operators of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. The theorems are declared in the namespace
-`TorchLean.Coverage.Elementwise`, which every module under
-`TorchLean/Verify/Coverage/Elementwise/` shares.
+`TorchLean.Op.rule?`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 
 It imports the coverage of the arithmetic of the operator table (`Arithmetic.lean`) and of the
 tensor rounding functions (`Pointwise/Rounding.lean`), so that a route with the statement of a route
@@ -26,11 +25,11 @@ there records that theorem instead of declaring another.
 
 public section
 
-namespace TorchLean.Coverage.Elementwise
+namespace TorchLean
 
 #roundoff_coverage
   elementwise :=
     Op.sign, Op.floor, Op.ceil, Op.round, Op.trunc, Op.frac, Op.fmod, Op.remainder, Op.copysign,
     Op.nextafter, Op.frexp
 
-end TorchLean.Coverage.Elementwise
+end TorchLean

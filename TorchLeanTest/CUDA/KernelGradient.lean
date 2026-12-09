@@ -19,8 +19,9 @@ import TorchLean.CUDA.Kernel.Elab
 derivative kernels are expressions of the kernel language, so they run on the CPU through
 `Program.eval` and on the GPU through the CUDA emitter of the operation itself. We check four
 operations a user would write, each in binary32 and in binary64: a rational function with a branch
-applied to every entry, a quotient of two inputs, a matrix-vector product written as a recursion
-along each row, and the product of each row, a recursion that multiplies its accumulator.
+applied to every entry, the quotient `a * b / (a * a + 1)` of two inputs, a matrix-vector product
+written as a recursion along each row, and the product of each row, a recursion that multiplies its
+accumulator.
 
 On the CPU the tangents agree with the analytic derivatives to within `1e-5` away from the kink
 `x = 0` of the rational function, and each gradient pairs with a direction as the tangent does
@@ -38,7 +39,8 @@ every derivative kernel has the bits of the CPU run.
 
 @[expose] public section
 
-namespace TorchLean.Test.KernelGradient
+namespace TorchLeanTest.CUDA.KernelGradient
+open TorchLean
 
 open Backend.Device TorchLean.Tensor
 open scoped Kernel
@@ -68,20 +70,6 @@ def rational : Kernel.Program Float32 :=
 /-- The entrywise function `x² - x` below zero and `x / (x + 1)` from zero, in binary64. -/
 def rational64 : Kernel.Program Float :=
   Program.of (fun (x : Float) => if x < 0 then x * x - x else x / (x + 1))
-
-/-- The product of two inputs divided by one plus the square of the first, `a b / (a² + 1)`. -/
-def quotient : Kernel.Program Float32 :=
-  Program.of (fun (read : Kernel.Reader Float32) (i : UInt64) => (do
-    let a ← read 0 i
-    let b ← read 1 i
-    pure (a * b / (a * a + 1)) : Except Kernel.Error Float32))
-
-/-- The product of two inputs divided by one plus the square of the first, in binary64. -/
-def quotient64 : Kernel.Program Float :=
-  Program.of (fun (read : Kernel.Reader Float) (i : UInt64) => (do
-    let a ← read 0 i
-    let b ← read 1 i
-    pure (a * b / (a * a + 1)) : Except Kernel.Error Float))
 
 /-- The dot product of the first `n` entries of row `row` of the `4 × 3` matrix in input zero with
 the vector in input one. -/
@@ -138,18 +126,18 @@ def rowProducts64 : Kernel.Program Float :=
 
 variable {α : Type} [Storage α] [OfNat α 0] [OfNat α 1] [Add α] [Mul α] [BEq α] [ToString α]
 
-/-- Run `program` with `n` outputs on the CPU and, when `device` is CUDA, on the GPU, whose result
-must have the bits of the CPU run. -/
-def runOn (format : CheckFormat α) (label : String) (device : Backend.Device)
+/-- Run `program` with `n` outputs on the CPU, and add to `comparisons` its run on the GPU, whose
+result must have the bits of the CPU run. -/
+def runOn (format : CheckFormat α) (label : String) (comparisons : IO.Ref (Array (IO Unit)))
     (program : Kernel.Program α) {shapes : List Shape} (inputs : TensorPack α shapes) (n : Nat) :
     IO (Tensor α [n]) := do
   let expected ← program.run inputs [n]
-  if device == .cuda then
+  comparisons.modify (·.push do
     let actual ← program.run inputs [n] (device := .cuda)
     for i in List.finRange n do
       unless format.toBits actual[i] == format.toBits expected[i] do
         throw <| IO.userError s!"{label} ({format.name})[{i}]: CUDA bits \
-          {format.toBits actual[i]}, CPU bits {format.toBits expected[i]}"
+          {format.toBits actual[i]}, CPU bits {format.toBits expected[i]}")
   pure expected
 
 /-- Sixteen points `(i - 8) / 4` from `-2` to `1.75`, exact in binary32 and binary64. -/
@@ -169,11 +157,11 @@ derivative `2x - 1` below zero and `1 / (x + 1)²` above zero, and at the kink `
 the right derivative, where the left derivative is `-1`. With the nonzero cotangents of
 `cotangents`, its gradient entry is the cotangent times that tangent, bit for bit. -/
 def checkRational (format : CheckFormat α) (program : Kernel.Program α)
-    (device : Backend.Device) : IO Unit := do
+    (comparisons : IO.Ref (Array (IO Unit))) : IO Unit := do
   let ones : Tensor α [16] := Tensor.ofFn fun _ => format.ofFloat 1
-  let tangent ← runOn format "rational tangent" device (program.tangent 1)
+  let tangent ← runOn format "rational tangent" comparisons (program.tangent 1)
     (.cons (points format) (.cons ones .nil)) 16
-  let gradient ← runOn format "rational gradient" device (program.gradient 1 0 16)
+  let gradient ← runOn format "rational gradient" comparisons (program.gradient 1 0 16)
     (.cons (points format) (.cons (cotangents format) .nil)) 16
   for i in List.finRange 16 do
     let x := format.toFloat (points format)[i]
@@ -189,19 +177,19 @@ def checkRational (format : CheckFormat α) (program : Kernel.Program α)
       throw <| IO.userError
         s!"rational gradient[{i}] ({format.name}): {gradient[i]}, expected {expected}"
 
-/-- The tangent and both gradients of `program`, which computes `quotient`, agree with its partial
-derivatives `b (1 - a²) / (a² + 1)²` and `a / (a² + 1)`, and the gradients pair with a direction
-as the tangent does. -/
+/-- The tangent and both gradients of `program`, which computes `a * b / (a * a + 1)`, agree with
+its partial derivatives `b (1 - a²) / (a² + 1)²` and `a / (a² + 1)`, and the gradients pair with a
+direction as the tangent does. -/
 def checkQuotient (format : CheckFormat α) (program : Kernel.Program α)
-    (device : Backend.Device) : IO Unit := do
+    (comparisons : IO.Ref (Array (IO Unit))) : IO Unit := do
   let da : Tensor α [16] := Tensor.ofFn fun i => format.ofFloat (Float.ofNat (i.val % 3) - 1)
   let db : Tensor α [16] := Tensor.ofFn fun i => format.ofFloat (Float.ofNat (i.val % 4) - 1.5)
-  let tangent ← runOn format "quotient tangent" device (program.tangent 2)
+  let tangent ← runOn format "quotient tangent" comparisons (program.tangent 2)
     (.cons (points format) (.cons (factors format) (.cons da (.cons db .nil)))) 16
   let inputs : TensorPack α [[16], [16], [16]] :=
     .cons (points format) (.cons (factors format) (.cons (cotangents format) .nil))
-  let ga ← runOn format "quotient gradient a" device (program.gradient 2 0 16) inputs 16
-  let gb ← runOn format "quotient gradient b" device (program.gradient 2 1 16) inputs 16
+  let ga ← runOn format "quotient gradient a" comparisons (program.gradient 2 0 16) inputs 16
+  let gb ← runOn format "quotient gradient b" comparisons (program.gradient 2 1 16) inputs 16
   let f := format.toFloat
   let mut pairing : Float := 0
   let mut expected : Float := 0
@@ -221,7 +209,7 @@ def checkQuotient (format : CheckFormat α) (program : Kernel.Program α)
 gradient in the vector is `Wᵀ cot`, and its gradient in the matrix, in row-major order, is
 `cot vᵀ`, all exact. -/
 def checkMatVec (format : CheckFormat α) (program : Kernel.Program α)
-    (device : Backend.Device) : IO Unit := do
+    (comparisons : IO.Ref (Array (IO Unit))) : IO Unit := do
   let w := Tensor.map format.ofFloat
     ([[1, -2, 0], [2, 1, -1], [0, 3, 2], [-1, 0, 1]] : Tensor Float [4, 3])
   let v := Tensor.map format.ofFloat ([1, -2, 3] : Tensor Float [3])
@@ -229,11 +217,11 @@ def checkMatVec (format : CheckFormat α) (program : Kernel.Program α)
     ([[0, 1, 0], [1, 0, 0], [0, 0, -1], [2, 0, 0]] : Tensor Float [4, 3])
   let dv := Tensor.map format.ofFloat ([1, 0, -1] : Tensor Float [3])
   let cot := Tensor.map format.ofFloat ([1, 2, -1, 3] : Tensor Float [4])
-  let tangent ← runOn format "matrix-vector tangent" device (program.tangent 2)
+  let tangent ← runOn format "matrix-vector tangent" comparisons (program.tangent 2)
     (.cons w (.cons v (.cons dw (.cons dv .nil)))) 4
   let inputs : TensorPack α [[4, 3], [3], [4]] := .cons w (.cons v (.cons cot .nil))
-  let gw ← runOn format "matrix-vector gradient W" device (program.gradient 2 0 4) inputs 12
-  let gv ← runOn format "matrix-vector gradient v" device (program.gradient 2 1 4) inputs 3
+  let gw ← runOn format "matrix-vector gradient W" comparisons (program.gradient 2 0 4) inputs 12
+  let gv ← runOn format "matrix-vector gradient v" comparisons (program.gradient 2 1 4) inputs 3
   for r in List.finRange 4 do
     let expected := (List.finRange 3).foldl
       (fun acc c => acc + (dw[r][c] * v[c] + w[r][c] * dv[c])) (format.ofFloat 0)
@@ -257,15 +245,15 @@ def checkMatVec (format : CheckFormat α) (program : Kernel.Program α)
 `∑ c, dW[r][c] ∏ c' ≠ c, W[r][c']` at row `r`, and its gradient at entry `(r, c)`, in row-major
 order, is `cot[r] ∏ c' ≠ c, W[r][c']`, all exact. -/
 def checkRowProducts (format : CheckFormat α) (program : Kernel.Program α)
-    (device : Backend.Device) : IO Unit := do
+    (comparisons : IO.Ref (Array (IO Unit))) : IO Unit := do
   let w := Tensor.map format.ofFloat
     ([[1, -2, 3], [2, 1, -1], [3, 2, 2], [-1, 1, 2]] : Tensor Float [4, 3])
   let dw := Tensor.map format.ofFloat
     ([[0, 1, 0], [1, 0, 2], [-1, 0, 1], [2, -1, 1]] : Tensor Float [4, 3])
   let cot := Tensor.map format.ofFloat ([1, 2, -1, 3] : Tensor Float [4])
-  let tangent ← runOn format "row product tangent" device (program.tangent 1)
+  let tangent ← runOn format "row product tangent" comparisons (program.tangent 1)
     (.cons w (.cons dw .nil)) 4
-  let gradient ← runOn format "row product gradient" device (program.gradient 1 0 4)
+  let gradient ← runOn format "row product gradient" comparisons (program.gradient 1 0 4)
     (.cons w (.cons cot .nil)) 12
   let f := format.toFloat
   for r in List.finRange 4 do
@@ -281,17 +269,32 @@ def checkRowProducts (format : CheckFormat α) (program : Kernel.Program α)
         throw <| IO.userError s!"row product gradient[{r}, {c}] ({format.name}): \
           {gradient[a]}, expected {f cot[r] * others c}"
 
-/-- Run the derivative checks in binary32 and in binary64 on the CPU and, when `device` is CUDA,
-compare the GPU runs with the CPU bits. -/
-def run (device : Backend.Device) : IO Unit := do
-  checkRational .binary32 rational device
-  checkQuotient .binary32 quotient device
-  checkMatVec .binary32 matVec device
-  checkRowProducts .binary32 rowProducts device
-  checkRational .binary64 rational64 device
-  checkQuotient .binary64 quotient64 device
-  checkMatVec .binary64 matVec64 device
-  checkRowProducts .binary64 rowProducts64 device
-  IO.println s!"tangent and gradient kernels ({repr device}): derivatives, pairing, exact sums: ok"
+/-- Run the derivative checks in binary32 and in binary64 on the CPU, and give the CUDA check that
+compares the GPU runs with the bits of the CPU runs. -/
+def run : IO (List (IO Unit)) := do
+  let comparisons ← IO.mkRef (#[] : Array (IO Unit))
+  let quotient : Kernel.Program Float32 :=
+    Program.of (fun (read : Kernel.Reader Float32) (i : UInt64) => (do
+      let a ← read 0 i
+      let b ← read 1 i
+      pure (a * b / (a * a + 1)) : Except Kernel.Error Float32))
+  let quotient64 : Kernel.Program Float :=
+    Program.of (fun (read : Kernel.Reader Float) (i : UInt64) => (do
+      let a ← read 0 i
+      let b ← read 1 i
+      pure (a * b / (a * a + 1)) : Except Kernel.Error Float))
+  checkRational .binary32 rational comparisons
+  checkQuotient .binary32 quotient comparisons
+  checkMatVec .binary32 matVec comparisons
+  checkRowProducts .binary32 rowProducts comparisons
+  checkRational .binary64 rational64 comparisons
+  checkQuotient .binary64 quotient64 comparisons
+  checkMatVec .binary64 matVec64 comparisons
+  checkRowProducts .binary64 rowProducts64 comparisons
+  IO.println "tangent and gradient kernels: derivatives, pairing, exact sums: ok"
+  pure [do
+    for comparison in ← comparisons.get do
+      comparison
+    IO.println "tangent and gradient kernels on CUDA: the bits of the CPU runs: ok"]
 
-end TorchLean.Test.KernelGradient
+end TorchLeanTest.CUDA.KernelGradient

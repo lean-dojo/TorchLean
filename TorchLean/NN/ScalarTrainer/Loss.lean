@@ -30,7 +30,7 @@ def loss {α δ : Type} [Storage α] [Storage δ]
     (inputs : TensorPack α inputShapes)
     (dataInputs : TensorPack δ dataInputShapes) : IO (Tensor α .scalar) :=
   let withData := CurriedRef.uncurry (Ref := (Tensor α ·)) (ss := inputShapes)
-    (β := Curried.Function δ dataInputShapes (IO (Tensor α .scalar))) trainer.lossFn inputs
+    (β := CurriedTensor δ dataInputShapes (IO (Tensor α .scalar))) trainer.lossFn inputs
   CurriedRef.uncurry (Ref := (Tensor δ ·)) (ss := dataInputShapes)
     (β := IO (Tensor α .scalar)) withData dataInputs
 
@@ -52,15 +52,15 @@ def grad {α δ : Type} [Storage α] [Storage δ]
   | false =>
       exact
         let withData := CurriedRef.uncurry (Ref := (Tensor α ·)) (ss := inputShapes)
-          (β := Curried.Function δ dataInputShapes (IO (TensorPack α paramShapes)))
+          (β := CurriedTensor δ dataInputShapes (IO (TensorPack α paramShapes)))
           trainer.gradFn inputs
         CurriedRef.uncurry (Ref := (Tensor δ ·)) (ss := dataInputShapes)
           (β := IO (TensorPack α paramShapes)) withData dataInputs
   | true =>
       exact do
         let withData := CurriedRef.uncurry (Ref := (Tensor α ·)) (ss := inputShapes)
-          (β := Curried.Function δ dataInputShapes
-            (IO (Tensor α .scalar × TensorPack α paramShapes))) trainer.diffFn inputs
+          (β := CurriedTensor δ dataInputShapes
+            (IO (Tensor α .scalar × TensorPack α paramShapes))) trainer.lossAndGradFn inputs
         let (lossValue, gradient) ← CurriedRef.uncurry (Ref := (Tensor δ ·)) (ss := dataInputShapes)
           (β := IO (Tensor α .scalar × TensorPack α paramShapes)) withData dataInputs
         pure (gradient, lossValue)

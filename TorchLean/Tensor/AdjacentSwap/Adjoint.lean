@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Reduce.Real
+public import TorchLean.Tensor.Reduce.Sum
 public import TorchLean.Tensor.Euclidean
 public import Mathlib.Analysis.Calculus.FDeriv.Linear
 public import Mathlib.Analysis.InnerProductSpace.Adjoint
@@ -18,7 +18,7 @@ Transporting two real tensors along one shape equality keeps their inner product
 (`dot_eqRec`).
 
 For every shape `s` and permutation `σ` of its axes, `Tensor.permute` by `σ` on one side of
-`TorchLean.Tensor.Rep.dot` is `Tensor.permute` by `s.unpermute σ h` on the other side
+`TorchLean.Tensor.dotProduct` is `Tensor.permute` by `s.unpermute σ h` on the other side
 (`TorchLean.Tensor.dot_permute_left`), and permuting both sides by `σ` keeps the inner product
 (`TorchLean.Tensor.dot_permute_permute`).
 `Tensor.permuteCLM` is `Tensor.permute` as a continuous linear map on real tensors. Its adjoint
@@ -31,13 +31,13 @@ permutes by `s.unpermute σ h` (`Tensor.permuteCLM_adjoint_apply`), and it is th
 namespace TorchLean.Tensor
 
 open scoped BigOperators
-open Rep (dot)
+open Tensor (dotProduct)
 
 noncomputable section
 
 /-- Transporting both tensors through the same shape equality preserves their inner product. -/
 theorem dot_eqRec {s t : Shape} (h : s = t) (x y : Tensor ℝ s) :
-    Rep.dot (h ▸ x) (h ▸ y) = Rep.dot x y := by
+    Tensor.dotProduct (h ▸ x) (h ▸ y) = Tensor.dotProduct x y := by
   cases h
   rfl
 
@@ -48,19 +48,20 @@ end TorchLean.Tensor
 namespace TorchLean.Tensor
 
 open scoped BigOperators
-open Rep (dot)
+open Tensor (dotProduct)
 
 /-- Permuting the axes of `x` by `σ` on the left of `dot` is permuting the axes of `z` by
 `s.unpermute σ h` on the right. -/
 theorem dot_permute_left {s out : Shape} (x : Tensor ℝ s) (σ : Equiv.Perm (Fin s.rank))
     (h : out = s.permute σ) (z : Tensor ℝ out) :
-    Rep.dot (Tensor.permute x σ out h) z =
-      Rep.dot x (Tensor.permute z (s.unpermute σ h) s (s.permute_unpermute σ h).symm) := by
+    Tensor.dotProduct (Tensor.permute x σ out h) z =
+      Tensor.dotProduct x
+        (Tensor.permute z (s.unpermute σ h) s (s.permute_unpermute σ h).symm) := by
   have key : ∀ {f : out.Coord → s.Coord} {g : s.Coord → out.Coord}, (∀ c, g (f c) = c) →
       (∀ d, f (g d) = d) → ∑ c, x (f c) * z c = ∑ d, x d * z (g d) := fun hfg hgf =>
     Fintype.sum_bijective _ (Function.bijective_iff_has_inverse.mpr ⟨_, hfg, hgf⟩) _ _
       fun c => by rw [hfg]
-  simp only [Rep.dot, Tensor.permute_apply]
+  simp only [Tensor.dotProduct, Tensor.permute_apply]
   subst h
   refine key (fun c => Shape.Coord.ext_index fun k hk => ?_)
     (fun d => Shape.Coord.ext_index fun k hk => ?_) <;>
@@ -72,7 +73,8 @@ theorem dot_permute_left {s out : Shape} (x : Tensor ℝ s) (σ : Equiv.Perm (Fi
 /-- Permuting the axes of both arguments of `dot` by one `σ` keeps their inner product. -/
 theorem dot_permute_permute {s out : Shape} (x y : Tensor ℝ s) (σ : Equiv.Perm (Fin s.rank))
     (h : out = s.permute σ) :
-    Rep.dot (Tensor.permute x σ out h) (Tensor.permute y σ out h) = Rep.dot x y := by
+    Tensor.dotProduct (Tensor.permute x σ out h) (Tensor.permute y σ out h) =
+      Tensor.dotProduct x y := by
   rw [dot_permute_left, Tensor.permute_unpermute]
 
 end TorchLean.Tensor
@@ -84,10 +86,10 @@ noncomputable def permuteCLM {s : Shape} (σ : Equiv.Perm (Fin s.rank)) (out : S
     (hout : out = s.permute σ := by tensor_shape) : Tensor ℝ s →L[ℝ] Tensor ℝ out :=
   LinearMap.toContinuousLinearMap
     { toFun := fun x => permute x σ out hout
-      map_add' := fun x y => Rep.ext fun c => by
+      map_add' := fun x y => Tensor.ext fun c => by
         simp only [permute_apply, Tensor.add_apply]
-      map_smul' := fun a x => Rep.ext fun c => by
-        simp only [permute_apply, Rep.smul_apply, RingHom.id_apply] }
+      map_smul' := fun a x => Tensor.ext fun c => by
+        simp only [permute_apply, Tensor.smul_apply, RingHom.id_apply] }
 
 /-- `permuteCLM σ out hout` maps `x` to `permute x σ out hout`. -/
 @[simp] theorem permuteCLM_apply {s : Shape} (σ : Equiv.Perm (Fin s.rank)) (out : Shape)

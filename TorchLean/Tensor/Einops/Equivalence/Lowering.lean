@@ -20,12 +20,11 @@ namespace TorchLean.Einops
 
 universe u
 
-open Tensor.Rep
+open Tensor
 
 namespace Lowering
 
 open Shape (Coord)
-open Tensor (Rep)
 open Shape.Coord (linearize_cast_val linearize_cast)
 
 /--
@@ -38,32 +37,31 @@ lengths.
 -/
 theorem rearrange_apply_of_linearIndex
     {α : Type*} [Storage α]
-    (checked : Transform)
-    (hKind : checked.value.normalized.kind = .rearrange)
+    (checked : Transform .rearrange)
     (inputTensor : checked.InputTensor α)
-    (outputCoordinate : Coord checked.value.output)
-    (inputCoordinate : Coord checked.value.normalized.input)
+    (outputCoordinate : Coord checked.plan.outputShape)
+    (inputCoordinate : Coord checked.plan.normalized.inputShape)
     (hLinearIndex :
-      Rearrangement.linearIndex checked.value.axisLength
-          checked.value.normalized.inputAxes
-          checked.value.normalized.outputAxes
+      Rearrangement.linearIndex checked.plan.axisLength
+          checked.plan.normalized.inputAxes
+          checked.plan.normalized.outputAxes
           (Coord.linearize outputCoordinate).val =
         (Coord.linearize inputCoordinate).val) :
-    rearrange checked hKind inputTensor outputCoordinate =
+    rearrange checked inputTensor outputCoordinate =
       inputTensor inputCoordinate := by
-  rw [rearrange_correct, Semantics.denoteRearrange_apply]
+  rw [rearrange_eq_denoteRearrange, Semantics.denoteRearrange_apply]
   congr 1
   apply Coord.linearize_injective
   apply Fin.ext
   calc
     (Coord.linearize
-        (checked.rearrangeEquiv hKind outputCoordinate)).val =
-        Rearrangement.linearIndex checked.value.axisLength
-          checked.value.normalized.inputAxes
-          checked.value.normalized.outputAxes
+        (checked.rearrangeEquiv outputCoordinate)).val =
+        Rearrangement.linearIndex checked.plan.axisLength
+          checked.plan.normalized.inputAxes
+          checked.plan.normalized.outputAxes
           (Coord.linearize outputCoordinate).val := by
       simpa only [Coord.unlinearize_linearize] using
-        checked.rearrangeEquiv_linearize hKind
+        checked.rearrangeEquiv_linearize
           (Coord.linearize outputCoordinate)
     _ = (Coord.linearize inputCoordinate).val := hLinearIndex
 
@@ -74,63 +72,58 @@ equal.
 -/
 theorem rearrange_congr
     {α : Type u} [Storage α]
-    (first second : Transform)
-    (hFirstKind : first.value.normalized.kind = .rearrange)
-    (hSecondKind : second.value.normalized.kind = .rearrange)
+    (first second : Transform .rearrange)
     (hInputShape :
-      first.value.normalized.input =
-        second.value.normalized.input)
-    (hOutputShape : first.value.output = second.value.output)
+      first.plan.normalized.inputShape =
+        second.plan.normalized.inputShape)
+    (hOutputShape : first.plan.outputShape = second.plan.outputShape)
     (hEquivalent :
-      first.Equivalent second hFirstKind hSecondKind
+      first.Equivalent second
         hInputShape hOutputShape)
     (inputTensor : first.InputTensor α) :
-    rearrange first hFirstKind inputTensor =
-      cast (congrArg (fun shape => Rep α shape) hOutputShape.symm)
-        (rearrange second hSecondKind
-          (cast (congrArg (fun shape => Rep α shape) hInputShape)
+    rearrange first inputTensor =
+      cast (congrArg (fun shape => Tensor α shape) hOutputShape.symm)
+        (rearrange second
+          (cast (congrArg (fun shape => Tensor α shape) hInputShape)
             inputTensor)) := by
-  rw [rearrange_correct, rearrange_correct]
+  rw [rearrange_eq_denoteRearrange, rearrange_eq_denoteRearrange]
   exact Semantics.denoteRearrange_congr first second
-    hFirstKind hSecondKind hInputShape hOutputShape hEquivalent inputTensor
+    hInputShape hOutputShape hEquivalent inputTensor
 
 /--
 Two checked rearrangements compile to the same tensor program when their
 compact row-major index maps agree.
 
 Unlike enumerating all concrete coordinates, the premise is a single
-arithmetic formula over an arbitrary output index. This is suitable both for
-general hand-written proofs and for reducing reflected literal plans inside
-the `einops` tactic.
+arithmetic formula over an arbitrary output index. The `einops` tactic proves such equalities
+through `Tensor.pull_eq_of_linearIndex_eq`, which also covers fused chains.
 -/
 theorem rearrange_eq_of_linearIndex
     {α : Type*} [Storage α]
-    (first second : Transform)
-    (hFirstKind : first.value.normalized.kind = .rearrange)
-    (hSecondKind : second.value.normalized.kind = .rearrange)
+    (first second : Transform .rearrange)
     (hInputShape :
-      first.value.normalized.input =
-        second.value.normalized.input)
+      first.plan.normalized.inputShape =
+        second.plan.normalized.inputShape)
     (hOutputShape :
-      first.value.output = second.value.output)
+      first.plan.outputShape = second.plan.outputShape)
     (hLinearIndex :
-      ∀ outputIndex : Fin (Shape.size first.value.output),
-        Rearrangement.linearIndex first.value.axisLength
-            first.value.normalized.inputAxes
-            first.value.normalized.outputAxes outputIndex.val =
-          Rearrangement.linearIndex second.value.axisLength
-            second.value.normalized.inputAxes
-            second.value.normalized.outputAxes
+      ∀ outputIndex : Fin (Shape.size first.plan.outputShape),
+        Rearrangement.linearIndex first.plan.axisLength
+            first.plan.normalized.inputAxes
+            first.plan.normalized.outputAxes outputIndex.val =
+          Rearrangement.linearIndex second.plan.axisLength
+            second.plan.normalized.inputAxes
+            second.plan.normalized.outputAxes
             (finCongr (congrArg Shape.size hOutputShape)
               outputIndex).val)
     (inputTensor : first.InputTensor α) :
-    rearrange first hFirstKind inputTensor =
-      cast (congrArg (fun shape => Rep α shape) hOutputShape.symm)
-        (rearrange second hSecondKind
-          (cast (congrArg (fun shape => Rep α shape) hInputShape)
+    rearrange first inputTensor =
+      cast (congrArg (fun shape => Tensor α shape) hOutputShape.symm)
+        (rearrange second
+          (cast (congrArg (fun shape => Tensor α shape) hInputShape)
             inputTensor)) := by
   apply rearrange_congr first second
-    hFirstKind hSecondKind hInputShape hOutputShape
+    hInputShape hOutputShape
   intro outputCoordinate
   apply Coord.linearize_injective
   apply Fin.ext
@@ -154,47 +147,44 @@ plans.
 -/
 theorem rearrange_comp_of_linearIndex
     {α : Type*} [Storage α]
-    (first second direct : Transform)
-    (hFirstKind : first.value.normalized.kind = .rearrange)
-    (hSecondKind : second.value.normalized.kind = .rearrange)
-    (hDirectKind : direct.value.normalized.kind = .rearrange)
+    (first second direct : Transform .rearrange)
     (hMiddleShape :
-      first.value.output =
-        second.value.normalized.input)
+      first.plan.outputShape =
+        second.plan.normalized.inputShape)
     (hInputShape :
-      first.value.normalized.input =
-        direct.value.normalized.input)
+      first.plan.normalized.inputShape =
+        direct.plan.normalized.inputShape)
     (hOutputShape :
-      second.value.output = direct.value.output)
+      second.plan.outputShape = direct.plan.outputShape)
     (hLinearIndex :
-      ∀ outputIndex : Fin (Shape.size second.value.output),
-        Rearrangement.linearIndex first.value.axisLength
-            first.value.normalized.inputAxes
-            first.value.normalized.outputAxes
-            (Rearrangement.linearIndex second.value.axisLength
-              second.value.normalized.inputAxes
-              second.value.normalized.outputAxes outputIndex.val) =
-          Rearrangement.linearIndex direct.value.axisLength
-            direct.value.normalized.inputAxes
-            direct.value.normalized.outputAxes
+      ∀ outputIndex : Fin (Shape.size second.plan.outputShape),
+        Rearrangement.linearIndex first.plan.axisLength
+            first.plan.normalized.inputAxes
+            first.plan.normalized.outputAxes
+            (Rearrangement.linearIndex second.plan.axisLength
+              second.plan.normalized.inputAxes
+              second.plan.normalized.outputAxes outputIndex.val) =
+          Rearrangement.linearIndex direct.plan.axisLength
+            direct.plan.normalized.inputAxes
+            direct.plan.normalized.outputAxes
             (finCongr (congrArg Shape.size hOutputShape)
               outputIndex).val)
     (inputTensor : first.InputTensor α) :
-    rearrange second hSecondKind
-        (cast (congrArg (fun shape => Rep α shape) hMiddleShape)
-          (rearrange first hFirstKind inputTensor)) =
-      cast (congrArg (fun shape => Rep α shape) hOutputShape.symm)
-        (rearrange direct hDirectKind
-          (cast (congrArg (fun shape => Rep α shape) hInputShape)
+    rearrange second
+        (cast (congrArg (fun shape => Tensor α shape) hMiddleShape)
+          (rearrange first inputTensor)) =
+      cast (congrArg (fun shape => Tensor α shape) hOutputShape.symm)
+        (rearrange direct
+          (cast (congrArg (fun shape => Tensor α shape) hInputShape)
             inputTensor)) := by
-  rw [rearrange_correct, rearrange_correct,
-    rearrange_correct]
+  rw [rearrange_eq_denoteRearrange, rearrange_eq_denoteRearrange,
+    rearrange_eq_denoteRearrange]
   rw [Semantics.denoteRearrange_comp first second
-    hFirstKind hSecondKind hMiddleShape inputTensor]
+    hMiddleShape inputTensor]
   rw [cast_eq_reindex hInputShape inputTensor]
   rw [cast_eq_reindex hOutputShape.symm]
   ext outputCoordinate
-  simp only [Semantics.denoteRearrange, Rep.reindex_apply]
+  simp only [Semantics.denoteRearrange, Tensor.reindex_apply]
   apply congrArg inputTensor
   apply Coord.linearize_injective
   apply Fin.ext
@@ -209,7 +199,7 @@ theorem rearrange_comp_of_linearIndex
   simp only [Equiv.trans_apply]
   rw [← Coord.unlinearize_linearize
     (Equiv.cast (congrArg Coord hMiddleShape.symm)
-      (second.rearrangeEquiv hSecondKind outputCoordinate))]
+      (second.rearrangeEquiv outputCoordinate))]
   rw [Transform.rearrangeEquiv_linearize]
   rw [Equiv.cast_apply (congrArg Coord hMiddleShape.symm),
     linearize_cast_val hMiddleShape]

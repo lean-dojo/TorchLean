@@ -17,10 +17,10 @@ public import FloatLib.Numerics.Exact.Trigonometric.Atan2.Proof
 /-!
 # Rounding of the inverse trigonometric functions of binary values
 
-For an IEEE descriptor, `InverseTrigonometric.atan`, `asin`, `acos` and `atan2` are finite at
-finite inputs in their domains, and there each is the real function rounded once to nearest even
-(`toReal_atan`, `toReal_asin`, `toReal_acos`, and `toReal_atan2` away from the origin). Each real
-result is at most `π` in magnitude, which is below the overflow threshold of every IEEE
+For an IEEE descriptor, `ConfiguredBinary.InverseTrigonometric.atan`, `asin`, `acos` and `atan2` are
+finite at finite inputs in their domains, and there each is the real function rounded once to
+nearest even (`toReal_atan`, `toReal_asin`, `toReal_acos`, and `toReal_atan2` away from the origin).
+Each real result is at most `π` in magnitude, which is below the overflow threshold of every IEEE
 descriptor, so its rounding is finite.
 
 The special values come in two forms. As equations of values, a NaN is quieted, `atan` and `asin`
@@ -42,7 +42,7 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 open FloatLib.Floats.Formats.BinaryInterchange.Model
 open FloatLib.Numerics.TrigonometricComparison
 
-namespace InverseTrigonometric
+namespace ConfiguredBinary.InverseTrigonometric
 
 variable {fmt : FloatFormat}
 
@@ -93,7 +93,8 @@ theorem round_cmp_zero (sign : Bool) :
 the sign of `x`. -/
 theorem atan_eq_round {x : Model fmt} {a : ℚ} (hx : isFinite x = true)
     (hdecode : toRat? x = some a) :
-    atan x = AlgebraicRounding.round fmt (signBit x) (prepareArctan |a| levels).compare := by
+    atan x = AlgebraicRounding.round fmt (signBit x)
+    (prepareArctan |a| enclosureDepth).compare := by
   simp [atan, isNaN_eq_false_of_isFinite_eq_true x hx, isInfinite_eq_false_of_isFinite_eq_true x hx,
     hdecode]
 
@@ -101,14 +102,15 @@ theorem atan_eq_round {x : Model fmt} {a : ℚ} (hx : isFinite x = true)
 comparator, with the sign of `x`. -/
 theorem asin_eq_round {x : Model fmt} {a : ℚ} (hx : isFinite x = true)
     (hdecode : toRat? x = some a) (ha : |a| ≤ 1) :
-    asin x = AlgebraicRounding.round fmt (signBit x) (prepareArcsin |a| levels).compare := by
+    asin x = AlgebraicRounding.round fmt (signBit x)
+    (prepareArcsin |a| enclosureDepth).compare := by
   simp [asin, isNaN_eq_false_of_isFinite_eq_true x hx, hdecode, not_lt.mpr ha]
 
 /-- At a finite input that decodes to `a` with `|a| ≤ 1`, `acos` rounds `arccos a` through its
 comparator. -/
 theorem acos_eq_round {x : Model fmt} {a : ℚ} (hx : isFinite x = true)
     (hdecode : toRat? x = some a) (ha : |a| ≤ 1) :
-    acos x = AlgebraicRounding.round fmt false (prepareArccos a levels).compare := by
+    acos x = AlgebraicRounding.round fmt false (prepareArccos a enclosureDepth).compare := by
   simp [acos, isNaN_eq_false_of_isFinite_eq_true x hx, hdecode, not_lt.mpr ha]
 
 /-- The rational value of a finite input in `[-1, 1]` lies in `[-1, 1]`. -/
@@ -151,7 +153,8 @@ the point `(-1, 0)`, whose argument is `π`. -/
 theorem atan2_eq_round {y x : Model fmt} {a b : ℚ} (hy : isFinite y = true)
     (hx : isFinite x = true) (hda : toRat? x = some a) (hdb : toRat? y = some b) :
     atan2 y x = AlgebraicRounding.round fmt (signBit y)
-      (prepareAtan2 (if |b| = 0 ∧ a = 0 ∧ signBit x then -1 else a) |b| levels).compare := by
+      (prepareAtan2 (if |b| = 0 ∧ a = 0 ∧ signBit x then -1 else a) |b| enclosureDepth).compare :=
+          by
   have hpoint : atan2Point y x = some (a, |b|) := by
     simp [atan2Point, isInfinite_eq_false_of_isFinite_eq_true y hy,
       isInfinite_eq_false_of_isFinite_eq_true x hx, hda, hdb]
@@ -255,7 +258,7 @@ theorem atan_of_toReal_eq_zero {x : Model fmt} (hx : isFinite x = true) (hzero :
   have ha : a = 0 := by exact_mod_cast hreal.symm.trans hzero
   subst ha
   rw [atan_eq_round hx hdecode]
-  have hcompare : (prepareArctan |(0 : ℚ)| levels).compare =
+  have hcompare : (prepareArctan |(0 : ℚ)| enclosureDepth).compare =
       fun boundary : ℚ => cmp (0 : ℝ) (boundary : ℝ) := by
     funext boundary
     simp [prepareArctan_eq_real]
@@ -269,7 +272,7 @@ theorem asin_of_toReal_eq_zero {x : Model fmt} (hx : isFinite x = true) (hzero :
   have ha : a = 0 := by exact_mod_cast hreal.symm.trans hzero
   subst ha
   rw [asin_eq_round hx hdecode (by simp)]
-  have hcompare : (prepareArcsin |(0 : ℚ)| levels).compare =
+  have hcompare : (prepareArcsin |(0 : ℚ)| enclosureDepth).compare =
       fun boundary : ℚ => cmp (0 : ℝ) (boundary : ℝ) := by
     funext boundary
     rw [prepareArcsin_eq_real _ _ _ (by norm_num) (by norm_num)]
@@ -325,9 +328,11 @@ theorem abs_toReal_le_one_of_isFinite_acos (hfmt : fmt.isIEEE = true) {x : Model
 theorem toReal_atan_of_isInf (hfmt : fmt.isIEEE = true) {x : Model fmt} (hnan : isNaN x = false)
     (hinf : isInfinite x = true) :
     toReal (atan x) = roundAt fmt (if signBit x then -(Real.pi / 2) else Real.pi / 2) := by
-  have heq : atan x = AlgebraicRounding.round fmt (signBit x) (prepareAtan2 0 1 levels).compare :=
+  have heq : atan x = AlgebraicRounding.round fmt (signBit x)
+      (prepareAtan2 0 1 enclosureDepth).compare :=
     by simp [atan, hnan, hinf]
-  have hcompare : ∀ t : ℚ, (prepareAtan2 0 1 levels).compare t = cmp (Real.pi / 2) (t : ℝ) := by
+  have hcompare : ∀ t :
+      ℚ, (prepareAtan2 0 1 enclosureDepth).compare t = cmp (Real.pi / 2) (t : ℝ) := by
     intro t
     rw [prepareAtan2_eq_real]
     congr 1
@@ -359,7 +364,7 @@ theorem atan2_of_toReal_eq_zero {y x : Model fmt} (hy : isFinite y = true)
     rcases hpositive with h | ⟨h, -⟩
     · exact h.le
     · exact h.ge
-  have hcompare : (prepareAtan2 a |(0 : ℚ)| levels).compare =
+  have hcompare : (prepareAtan2 a |(0 : ℚ)| enclosureDepth).compare =
       fun boundary : ℚ => cmp (0 : ℝ) (boundary : ℝ) := by
     funext t
     rw [prepareAtan2_eq_real]
@@ -381,7 +386,7 @@ theorem toReal_atan2_of_negZero (hfmt : fmt.isIEEE = true) {y x : Model fmt}
   have hfinite := isFinite_atan2 hfmt hy hx
   rw [atan2_eq_round hy hx hda hdb, ite_eq_left ⟨by simp, rfl, hsign⟩] at hfinite ⊢
   have hcompare : ∀ t : ℚ,
-      (prepareAtan2 (-1) |(0 : ℚ)| levels).compare t = cmp Real.pi (t : ℝ) := by
+      (prepareAtan2 (-1) |(0 : ℚ)| enclosureDepth).compare t = cmp Real.pi (t : ℝ) := by
     intro t
     rw [prepareAtan2_eq_real]
     congr 1
@@ -395,10 +400,10 @@ theorem toReal_atan2_of_negZero (hfmt : fmt.isIEEE = true) {y x : Model fmt}
 /-- Comparator rounding of the principal argument of a point `(a, b)` of the closed upper
 half-plane, with a sign, is the rounding of that signed argument. -/
 theorem toReal_round_arg (hfmt : fmt.isIEEE = true) (sign : Bool) (a b : ℚ) (hb : 0 ≤ b) :
-    toReal (AlgebraicRounding.round fmt sign (prepareAtan2 a b levels).compare) =
+    toReal (AlgebraicRounding.round fmt sign (prepareAtan2 a b enclosureDepth).compare) =
       roundAt fmt (if sign then -Complex.arg ⟨(a : ℝ), (b : ℝ)⟩
         else Complex.arg ⟨(a : ℝ), (b : ℝ)⟩) := by
-  have hcompare : ∀ t : ℚ, (prepareAtan2 a b levels).compare t =
+  have hcompare : ∀ t : ℚ, (prepareAtan2 a b enclosureDepth).compare t =
       cmp (Complex.arg ⟨(a : ℝ), (b : ℝ)⟩) (t : ℝ) := fun t => prepareAtan2_eq_real _ _ _ t
   exact AlgebraicRounding.toReal_round_eq_roundAt fmt hfmt _ _ _
     (Complex.arg_nonneg_iff.mpr (show (0 : ℝ) ≤ (b : ℝ) by exact_mod_cast hb)) hcompare
@@ -410,7 +415,7 @@ theorem toReal_atan2_of_isInf_left (hfmt : fmt.isIEEE = true) {y x : Model fmt}
     (hnan : isNaN y = false) (hinf : isInfinite y = true) (hx : isFinite x = true) :
     toReal (atan2 y x) = roundAt fmt (if signBit y then -(Real.pi / 2) else Real.pi / 2) := by
   have heq : atan2 y x =
-      AlgebraicRounding.round fmt (signBit y) (prepareAtan2 0 1 levels).compare := by
+      AlgebraicRounding.round fmt (signBit y) (prepareAtan2 0 1 enclosureDepth).compare := by
     simp [atan2, atan2Point, hnan, hinf, isNaN_eq_false_of_isFinite_eq_true x hx,
       isInfinite_eq_false_of_isFinite_eq_true x hx]
   have harg : Complex.arg ⟨((0 : ℚ) : ℝ), ((1 : ℚ) : ℝ)⟩ = Real.pi / 2 := by
@@ -423,10 +428,10 @@ theorem atan2_of_posInf_right {y x : Model fmt} (hy : isFinite y = true)
     (hnan : isNaN x = false) (hinf : isInfinite x = true) (hsign : signBit x = false) :
     atan2 y x = zero fmt (signBit y) := by
   have heq : atan2 y x =
-      AlgebraicRounding.round fmt (signBit y) (prepareAtan2 1 0 levels).compare := by
+      AlgebraicRounding.round fmt (signBit y) (prepareAtan2 1 0 enclosureDepth).compare := by
     simp [atan2, atan2Point, hnan, hinf, hsign, isNaN_eq_false_of_isFinite_eq_true y hy,
       isInfinite_eq_false_of_isFinite_eq_true y hy]
-  have hcompare : (prepareAtan2 1 0 levels).compare =
+  have hcompare : (prepareAtan2 1 0 enclosureDepth).compare =
       fun boundary : ℚ => cmp (0 : ℝ) (boundary : ℝ) := by
     funext t
     rw [prepareAtan2_eq_real]
@@ -441,7 +446,7 @@ theorem toReal_atan2_of_negInf_right (hfmt : fmt.isIEEE = true) {y x : Model fmt
     (hsign : signBit x = true) :
     toReal (atan2 y x) = roundAt fmt (if signBit y then -Real.pi else Real.pi) := by
   have heq : atan2 y x =
-      AlgebraicRounding.round fmt (signBit y) (prepareAtan2 (-1) 0 levels).compare := by
+      AlgebraicRounding.round fmt (signBit y) (prepareAtan2 (-1) 0 enclosureDepth).compare := by
     simp [atan2, atan2Point, hnan, hinf, hsign, isNaN_eq_false_of_isFinite_eq_true y hy,
       isInfinite_eq_false_of_isFinite_eq_true y hy]
   have harg : Complex.arg ⟨((-1 : ℚ) : ℝ), ((0 : ℚ) : ℝ)⟩ = Real.pi := by
@@ -459,12 +464,12 @@ theorem toReal_atan2_of_isInf (hfmt : fmt.isIEEE = true) {y x : Model fmt}
       (if signBit y then -Complex.arg ⟨if signBit x then -1 else 1, 1⟩
         else Complex.arg ⟨if signBit x then -1 else 1, 1⟩) := by
   have heq : atan2 y x = AlgebraicRounding.round fmt (signBit y)
-      (prepareAtan2 (if signBit x then -1 else 1) 1 levels).compare := by
+      (prepareAtan2 (if signBit x then -1 else 1) 1 enclosureDepth).compare := by
     simp [atan2, atan2Point, hny, hy, hnx, hx]
   rw [heq, toReal_round_arg hfmt _ _ 1 (by norm_num)]
   cases signBit x <;> simp
 
-end InverseTrigonometric
+end ConfiguredBinary.InverseTrigonometric
 
 namespace ConfiguredBinary
 
@@ -476,67 +481,67 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 /-- At a finite input, `atan` is the arctangent rounded once. -/
 theorem toReal_atan {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (atan x) =
+    ExecFloat.Binary.toReal (InverseTrig.atan x) =
       roundAt format (Real.arctan (ExecFloat.Binary.toReal x)) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [atan, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [InverseTrig.atan, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact InverseTrigonometric.toReal_atan hformat hx
+  exact ConfiguredBinary.InverseTrigonometric.toReal_atan hformat hx
 
 /-- At a finite input in `[-1, 1]`, `asin` is the inverse sine rounded once. -/
 theorem toReal_asin {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
     (hdomain : |ExecFloat.Binary.toReal x| ≤ 1)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (asin x) =
+    ExecFloat.Binary.toReal (InverseTrig.asin x) =
       roundAt format (Real.arcsin (ExecFloat.Binary.toReal x)) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [asin, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [InverseTrig.asin, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact InverseTrigonometric.toReal_asin hformat hx hdomain
+  exact ConfiguredBinary.InverseTrigonometric.toReal_asin hformat hx hdomain
 
 /-- At a finite input in `[-1, 1]`, `acos` is the inverse cosine rounded once. -/
 theorem toReal_acos {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
     (hdomain : |ExecFloat.Binary.toReal x| ≤ 1)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (acos x) =
+    ExecFloat.Binary.toReal (InverseTrig.acos x) =
       roundAt format (Real.arccos (ExecFloat.Binary.toReal x)) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [acos, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [InverseTrig.acos, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact InverseTrigonometric.toReal_acos hformat hx hdomain
+  exact ConfiguredBinary.InverseTrigonometric.toReal_acos hformat hx hdomain
 
 /-- A finite `asin` of a finite input has an input in `[-1, 1]`. -/
 theorem abs_toReal_le_one_of_isFinite_asin {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
-    (hfinite : ExecFloat.Binary.isFinite (asin x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (InverseTrig.asin x) = true)
     (hformat : format.isIEEE = true := by ieee_format) : |ExecFloat.Binary.toReal x| ≤ 1 := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [asin, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [InverseTrig.asin, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact InverseTrigonometric.abs_toReal_le_one_of_isFinite_asin hformat hx hfinite
+  exact ConfiguredBinary.InverseTrigonometric.abs_toReal_le_one_of_isFinite_asin hformat hx hfinite
 
 /-- A finite `acos` of a finite input has an input in `[-1, 1]`. -/
 theorem abs_toReal_le_one_of_isFinite_acos {x : Value} (hx : ExecFloat.Binary.isFinite x = true)
-    (hfinite : ExecFloat.Binary.isFinite (acos x) = true)
+    (hfinite : ExecFloat.Binary.isFinite (InverseTrig.acos x) = true)
     (hformat : format.isIEEE = true := by ieee_format) : |ExecFloat.Binary.toReal x| ≤ 1 := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal at *
-  simp only [acos, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [InverseTrig.acos, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftUnary] at *
-  exact InverseTrigonometric.abs_toReal_le_one_of_isFinite_acos hformat hx hfinite
+  exact ConfiguredBinary.InverseTrigonometric.abs_toReal_le_one_of_isFinite_acos hformat hx hfinite
 
 /-- At finite operands other than the origin, `atan2 y x` is the principal argument of `(x, |y|)`
-with the sign of `y`, rounded once (`InverseTrigonometric.toReal_atan2`). -/
+with the sign of `y`, rounded once (`ConfiguredBinary.InverseTrigonometric.toReal_atan2`). -/
 theorem toReal_atan2 {y x : Value} (hy : ExecFloat.Binary.isFinite y = true)
     (hx : ExecFloat.Binary.isFinite x = true)
     (horigin : ExecFloat.Binary.toReal x ≠ 0 ∨ ExecFloat.Binary.toReal y ≠ 0)
     (hformat : format.isIEEE = true := by ieee_format) :
-    ExecFloat.Binary.toReal (atan2 y x) = roundAt format
+    ExecFloat.Binary.toReal (InverseTrig.atan2 y x) = roundAt format
       (if ExecFloat.Binary.signBit y then
         -Complex.arg ⟨ExecFloat.Binary.toReal x, |ExecFloat.Binary.toReal y|⟩
       else Complex.arg ⟨ExecFloat.Binary.toReal x, |ExecFloat.Binary.toReal y|⟩) := by
   unfold ExecFloat.Binary.isFinite ExecFloat.Binary.toReal ExecFloat.Binary.signBit at *
-  simp only [atan2, ExecFloat.Binary.toModel, Configured.Family.toModel,
+  simp only [InverseTrig.atan2, ExecFloat.Binary.toModel, Configured.Family.toModel,
     ExecFloat.ModelCodec.decode_liftBinary] at *
-  exact InverseTrigonometric.toReal_atan2 hformat hy hx horigin
+  exact ConfiguredBinary.InverseTrigonometric.toReal_atan2 hformat hy hx horigin
 
 end ConfiguredBinary
 

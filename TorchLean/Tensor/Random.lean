@@ -26,11 +26,11 @@ Seeded draws keep the semantic core pure.
 ## Main definitions
 
 - `splitmix64`, one SplitMix64 step on 64-bit words, the odd counter step `counterStep`, and the
-  keys and seeds built on them (`keyOf`, `nextSeed`)
+  keys, seeds and per-item streams built on them (`keyOf`, `nextSeed`, `streamOf`)
 - `sampleNat`, scalar draws keyed by `(seed, counter, linearIndex)`, and `sampleUnit` and
   `keepBit`, which turn a draw into a fraction of its range and into a keep bit
-- `uniform`, `normal` and `mask`, shape-indexed tensors of uniform draws, approximate standard
-  normal draws (Box-Muller) and dropout-style `{0,1}` masks
+- `uniform`, `normal` and `bernoulli`, shape-indexed tensors of uniform draws, approximate standard
+  normal draws (Box-Muller) and Bernoulli `{0,1}` draws
 
 `keyOf` applies `splitmix64` to the Weyl sequence `seed + counter * counterStep` in `UInt64`, and
 `nextSeed` to the same sequence offset by `0x9e3779b97f4a7c15`. With the odd step `counterStep`,
@@ -43,14 +43,12 @@ of Java 8's SplittableRandom generator" in his words, the generator of Steele, L
 (2014). The mixer, shifts `30`, `27` and `31` with its two multipliers, is the paper's
 `mix64variant13` (Figure 16), David Stafford's Mix13. So `splitmix64 0` is `0xe220a8397b1dcdaf`,
 the first output of Vigna's generator from the state `0`. Our keys don't split the way the paper's
-generators do: a key is `splitmix64` of the Weyl sequence above. The capture test
-`test_random_operators_use_keyed_streams` in `scripts/checks/ir_capture_pytorch_operators.py`
-recomputes the uniform draws with its own copy of the mixer.
+generators do: a key is `splitmix64` of the Weyl sequence above.
 
-The module lives in the spec layer because the registered operators `Op.randUniform`, `Op.randn`
-and `Op.bernoulliMask` (`TorchLean.Tensor.Op.Table`) denote pure tensors through it. Runtime
-code calls these same definitions: an eager session counts the random tensors it draws
-(`rngCounter`) and derives each one's key from that count, so its masks are reproducible.
+The module lives in the spec layer because the registered operators `Op.rand`, `Op.randn` and
+`Op.bernoulli` (`TorchLean.Tensor.Op.Table`) denote pure tensors through it. Runtime code calls
+these same definitions: an eager session counts the random tensors it draws (`rngCounter`) and
+derives each one's key from that count, so its masks are reproducible.
 
 For PyTorch-like randomness at the boundary, sample an initial seed in `IO` once and pass it as the
 runtime `seed`. Everything after that point is seeded.
@@ -104,6 +102,12 @@ after `keyOf seed counter`. -/
 def nextSeed (seed counter : Nat) : Nat :=
   (splitmix64 (UInt64.ofNat seed + UInt64.ofNat counter * counterStep + 0x9e3779b97f4a7c15)).toNat
 
+/-- The random stream of item `k` of a group whose stream base is `base`, such as sample `k` of
+a training step. The base is mixed before `k` is added, so groups with consecutive bases, such as
+consecutive steps, get unrelated streams rather than shifted copies of each other. -/
+def streamOf (base k : Nat) : Nat :=
+  (keyOf (splitmix64 (UInt64.ofNat base)).toNat k).toNat
+
 /-! ### Sampling helpers -/
 
 /-- A pseudorandom natural number in `[0, denom)` for `denom > 0`: `splitmix64` of `key` plus the
@@ -113,6 +117,30 @@ usual modulo bias, which we accept: at `denom = 3`, `0` has `6148914691236517206
 `1` and `2` one fewer. -/
 def sampleNat (key : UInt64) (linearIndex : Nat) (denom : Nat := (2:Nat) ^ 32) : Nat :=
   (splitmix64 (key + UInt64.ofNat linearIndex)).toNat % denom
+
+/--
+`sampleNat` reduced in `UInt64` whenever the denominator fits. Half of all draws exceed the range
+of a small natural number, so reducing after `toNat` allocates a big natural for each of them. The
+fit test is a round trip through `UInt64`, so it never builds `2 ^ 64` either.
+-/
+def sampleNatFast (key : UInt64) (linearIndex : Nat) (denom : Nat) : Nat :=
+  let x := splitmix64 (key + UInt64.ofNat linearIndex)
+  let d := UInt64.ofNat denom
+  if d.toNat = denom then (x % d).toNat else x.toNat
+
+/-- Compiled code computes `sampleNat` as `sampleNatFast`, which has the same value. -/
+@[csimp] theorem sampleNat_eq_sampleNatFast : @sampleNat = @sampleNatFast := by
+  funext key linearIndex denom
+  simp only [sampleNat, sampleNatFast]
+  split
+  · rename_i h
+    rw [UInt64.toNat_mod, h]
+  · rename_i h
+    have hd : UInt64.size ≤ denom := by
+      by_contra hlt
+      exact h (UInt64.toNat_ofNat_of_lt' (Nat.lt_of_not_le hlt))
+    exact Nat.mod_eq_of_lt
+      (Nat.lt_of_lt_of_le (UInt64.toNat_lt_size (splitmix64 (key + UInt64.ofNat linearIndex))) hd)
 
 /-- The fraction `u / denom`, formed exactly and rounded into the scalar type.
 
@@ -136,27 +164,56 @@ def keepBit {α : Type} [Context α] (keepProb : α) (u denom : Nat) : α :=
     else 1
   else 0
 
+/-- The first index `i` whose running sum of `weights` exceeds `threshold`: the inverse-CDF draw
+from the weights for a `threshold` uniform in `[0, Σ weights)`, as k-means++ seeding
+(`KMeans.plusPlus`) and categorical policies (`RL.PolicyGradient.sample`) draw. A zero weight
+leaves the running sum as it was, so its index is never the first to exceed `threshold`. When no
+running sum does, as for a `threshold` rounded up to the sum, the result is the last index of
+positive weight, and the last index when no weight is positive. -/
+def sampleIndex {α : Type} [Context α] {n : Nat} (hn : 0 < n) (weights : Fin n → α)
+    (threshold : α) : Fin n :=
+  let (chosen, lastPositive, _) := (List.finRange n).foldl
+    (fun (chosen, lastPositive, running) i =>
+      let lastPositive := if Context.isGreater (weights i) 0 then some i else lastPositive
+      match chosen with
+      | some _ => (chosen, lastPositive, running)
+      | none =>
+          let next := running + weights i
+          (if Context.isGreater next threshold then some i else none, lastPositive, next))
+    ((none : Option (Fin n)), (none : Option (Fin n)), (0 : α))
+  (chosen <|> lastPositive).getD ⟨n - 1, by omega⟩
+
 /-! ### Uniform tensors -/
 
 /-- A tensor of deterministic unit draws: the entry at a coordinate is the draw of `key` at its
 row-major index, its exact fraction `u / 2 ^ 32` cast to the backend, which can round it to `1`. -/
 def uniform {α : Type} [Storage α] [Context α] (key : UInt64) {s : Shape} :
     Tensor α s :=
-  Tensor.Rep.ofFn fun coordinate =>
+  Tensor.ofCoordFn fun coordinate =>
     let denom : Nat := (2:Nat) ^ 32
     let u := sampleNat key (Coord.linearize coordinate).val denom
     sampleUnit (α := α) u denom
 
-/-! ### Mask construction -/
+/-! ### Bernoulli draws -/
 
-/-- A dropout-style mask: the entry at a coordinate is `keepBit keepProb u (2 ^ 32)` for the draw
-`u` of `key` at its row-major index, one for a kept coordinate and zero for a dropped one. -/
-def mask {α : Type} [Storage α] [Context α]
-    (key : UInt64) (keepProb : α) {s : Shape} : Tensor α s :=
-  Tensor.Rep.ofFn fun coordinate =>
+/-- Keyed keep bits with threshold `p`: the entry at a coordinate is `keepBit p u (2 ^ 32)` for the
+draw `u = sampleNat key i (2 ^ 32)` at its row-major index `i`, one when the rounded fraction
+`sampleUnit u (2 ^ 32)` is below `p` and zero otherwise (all ones from `p ≥ 1`, all zeros from a
+`p` that is not positive). A fixed key gives fixed bits. Over a key drawn uniformly from the 64-bit
+words, the entry at `i` is one with the probability `k / 2 ^ 32`, where `k` counts the residues
+`u < 2 ^ 32` at which `keepBit p u (2 ^ 32)` is one: all of them from `p ≥ 1`, none from a `p` that
+is not positive, and for `0 < p < 1` those whose rounded fraction is below `p`. That is a multiple
+of `2 ^ -32` and need not equal `p`: a binary64 `p = 2 ^ -40` keeps only `u = 0`, with the
+probability `2 ^ -32`, and in binary32 the largest residues round to the fraction `1`, which no
+`p < 1` keeps. The index enters as
+`UInt64.ofNat i`, so the indices `i` and `i + 2 ^ 64` give the same bit for every key. No theorem
+states a law or an independence of the entries; they are deterministic functions of the key. -/
+def bernoulli {α : Type} [Storage α] [Context α]
+    (key : UInt64) (p : α) {s : Shape} : Tensor α s :=
+  Tensor.ofCoordFn fun coordinate =>
     let denom : Nat := (2:Nat) ^ 32
     let u := sampleNat key (Coord.linearize coordinate).val denom
-    keepBit (α := α) keepProb u denom
+    keepBit (α := α) p u denom
 
 /-! ### Standard normal tensors -/
 
@@ -164,21 +221,18 @@ def mask {α : Type} [Storage α] [Context α]
 The cosine branch of the Box-Muller transform, `z = sqrt(-2 * log u1) * cos(2π * u2)`, which
 turns two independent uniforms `u1,u2 ∈ (0,1)` into a standard normal sample.
 
-We clamp `u1` below by the backend's default safeguard (`Context.defaultEpsilon`). That avoids
+We clamp `u1` below by the backend's default safeguard (`Algebraic.defaultEpsilon`). That avoids
 `log 0` only when the safeguard is positive and the backend's `max` selects it, a law `Context`
 alone does not give. The sampler is deterministic and meant for examples and benchmarks. It is
 not a cryptographic generator. Box and Muller give a pair of normals from `u1` and `u2`, the cosine
 one and a sine one, and we keep the cosine one, so `normalScalar` spends two draws per sample.
-The capture test `test_randn_uses_a_keyed_normal_sampler`
-(`scripts/checks/ir_capture_pytorch_operators.py`) compares `normal` with a binary64 evaluation
-of this formula on the same rounded draws, to within a tolerance of the dtype.
 
 Reference: G. E. P. Box and Mervin E. Muller (1958), "A Note on the Generation of Random Normal
 Deviates", The Annals of Mathematical Statistics 29(2), 610-611,
 `https://doi.org/10.1214/aoms/1177706645`.
 -/
 def boxMullerCos {α : Type} [Context α] (u1 u2 : α) : α :=
-  let u1' := Max.max u1 Context.defaultEpsilon
+  let u1' := Max.max u1 Algebraic.defaultEpsilon
   let r : α := MathFunctions.sqrt (-2 * MathFunctions.log u1')
   let theta : α := (2 * MathFunctions.pi) * u2
   r * MathFunctions.cos theta
@@ -201,7 +255,22 @@ def normalScalar {α : Type} [Context α] (key : UInt64) (linearIndex : Nat) :
 `normalScalar key` at its row-major index. -/
 def normal {α : Type} [Storage α] [Context α]
     (key : UInt64) {s : Shape} : Tensor α s :=
-  Tensor.Rep.ofFn fun coordinate =>
+  Tensor.ofCoordFn fun coordinate =>
     normalScalar (α := α) key (Coord.linearize coordinate).val
+
+/-- `normal` built by the native flat-index loop. A draw is keyed by its row-major position, so the
+loop passes that position directly instead of building each coordinate and linearizing it again. -/
+def normalFast {α : Type} [Storage α] [Context α] (key : UInt64)
+    {s : Shape} : Tensor α s :=
+  Tensor.ofFlatNativeFn
+    (fun index _ => normalScalar (α := α) key index.toNat)
+    (fun index => normalScalar (α := α) key index.val)
+    (by intros; rfl)
+
+/-- Compiled code computes `normal` as `normalFast`, which has the same value. -/
+@[csimp] theorem normal_eq_normalFast : @normal = @normalFast := by
+  funext α storage context key s
+  rw [normalFast, Tensor.ofFlatNativeFn_eq_ofFlatFn]
+  simp only [normal, Tensor.ofCoordFn, Shape.Coord.linearize_unlinearize]
 
 end TorchLean.Random

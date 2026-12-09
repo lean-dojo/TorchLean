@@ -9,16 +9,20 @@ module
 public import TorchLean.NN.Functional
 
 /-!
-# Norm
+# RMS, group and Euclidean normalization programs
 
 Normalization programs built from `Ops`, so they can run eagerly or be recorded in a typed graph.
 Spatial dimensions are an arbitrary `Shape`, and the same definitions cover vectors, images,
 volumes and higher-rank data.
 
-`rms` and `group` divide each normalized vector by a detached scale before squaring it, as
-`Tensor.rmsNorm` and `Tensor.groupNorm` do. Instance normalization is `group` with one group per
-channel. `Layer.batchNorm` applies the registered operators, `Op.batchNorm` in training and
-`Op.batchNormRunning` in evaluation.
+`nn.functional.rmsNorm` divides each normalized vector by a detached scale before squaring it, as
+`Tensor.rmsNorm` does. `nn.functional.groupNorm` normalizes the groups with one `Op.batchNorm` of
+their rows, as `Tensor.groupNorm` normalizes them, with its fallback in a group whose scale is not
+finite. Instance normalization is `groupNorm` with one group per channel. `Layer.batchNorm`
+applies the registered operators, `Op.batchNorm` in training and `Op.batchNormRunning` in
+evaluation.
+`nn.functional.normalize` divides every fiber along one axis of any shape by its Euclidean norm,
+with the same detached scale as `rmsNorm` (`largestMagnitude`).
 -/
 
 @[expose] public section
@@ -27,222 +31,250 @@ channel. `Layer.batchNorm` applies the registered operators, `Op.batchNorm` in t
 open TorchLean.Shape (rank size size_cons size_nil)
 
 namespace TorchLean
-namespace Norm
+namespace nn.functional
 
 open TorchLean.Tensor Shape
 open Ops
 
 /-- Flatten an arbitrary spatial shape while preserving the batch and channel axes. -/
-theorem reshape_flat_size {batch channels : Nat} {spatial : Shape} :
+theorem groupNorm.reshape_flat_size {batch channels : Nat} {spatial : Shape} :
     Shape.size (Shape.dim batch (.dim channels spatial)) =
       Shape.size (Shape.dim batch (.dim channels (.dim (Shape.size spatial) .scalar))) := by
   simp
 
 /-- Repeat a channel vector over the batch and flattened spatial axes. -/
-def broadcast {α : Type} [Storage α] [Context α]
+def groupNorm.broadcast {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     (batch channels spatialSize : Nat)
     (x : Ref (m := m) (α := α) (.dim channels .scalar)) :
     m (Ref (m := m) (α := α)
       (.dim batch (.dim channels (.dim spatialSize .scalar)))) := do
   let acrossSpatial ← Ops.apply (m := m) (α := α)
-      (.broadcast (shapeAfterSumKeepDim_canBroadcastTo
+      (.broadcast (Shape.canBroadcastTo_keepAxis
         (.dim channels (.dim spatialSize .scalar)) 1).dims
-        (shapeAfterSumKeepDim_canBroadcastTo (.dim channels (.dim spatialSize .scalar))
+        (Shape.canBroadcastTo_keepAxis (.dim channels (.dim spatialSize .scalar))
           1).broadcastDims)
       ((← Ops.apply (m := m) (α := α)
-          (.reshape (t := shapeAfterSumKeepDim (.dim channels (.dim spatialSize .scalar)) 1)
-            (size_shapeAfterSumKeepDim (.dim channels (.dim spatialSize .scalar)) 1).symm) (x, ())),
+          (.reshape (t := Shape.keepAxis (.dim channels (.dim spatialSize .scalar)) 1)
+            (Shape.size_keepAxis (.dim channels (.dim spatialSize .scalar)) 1).symm) (x, ())),
         ())
   Ops.apply (m := m) (α := α)
       (.broadcast
-        (shapeAfterSumKeepDim_canBroadcastTo (.dim batch (.dim channels (.dim spatialSize .scalar)))
-          0).dims (shapeAfterSumKeepDim_canBroadcastTo
+        (Shape.canBroadcastTo_keepAxis (.dim batch (.dim channels (.dim spatialSize .scalar)))
+          0).dims (Shape.canBroadcastTo_keepAxis
           (.dim batch (.dim channels (.dim spatialSize .scalar))) 0).broadcastDims)
       ((← Ops.apply (m := m) (α := α)
           (.reshape
-            (t := shapeAfterSumKeepDim (.dim batch (.dim channels (.dim spatialSize .scalar))) 0)
-            (size_shapeAfterSumKeepDim (.dim batch (.dim channels (.dim spatialSize .scalar)))
+            (t := Shape.keepAxis (.dim batch (.dim channels (.dim spatialSize .scalar))) 0)
+            (Shape.size_keepAxis (.dim batch (.dim channels (.dim spatialSize .scalar)))
               0).symm) (acrossSpatial, ())), ())
 
-/-- Normalize final-axis vectors by their root mean square after scaling both the input and its
-regularizer. The selected scale is detached because it cancels from the real function. -/
+/-- The largest magnitude along `axis`, whose extent is positive: the magnitudes times their
+`topkMask` of one entry, summed along `axis`. Each sum adds one magnitude to zeros, so it is exact,
+except that a fiber with a NaN, or with a second infinite magnitude (`∞ · 0`), gives a NaN. -/
+def largestMagnitude {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {s : Shape} (axis : Nat) [Shape.NonemptyAxis axis s]
+    (x : Ref (m := m) (α := α) s) : m (Ref (m := m) (α := α) (s.eraseIdx axis)) := do
+  let magnitude ← Ops.apply .abs (x, ())
+  let selected ← Ops.apply (.topkMask ⟨axis, Shape.AxisInBounds.proof⟩ 1) (magnitude, ())
+  let products ← Ops.apply .mul (magnitude, selected, ())
+  Ref.cast (Shape.reduce_singleton _ ⟨axis, Shape.AxisInBounds.proof⟩) <$>
+    functional.sum products (some [⟨axis, Shape.AxisInBounds.proof⟩])
+
+/-- Every fiber of `x` along `dim` divided by its Euclidean norm, or by `eps` where the norm is
+smaller: `x / max(‖x‖, eps)`. It is computed as `y / max(‖y‖, eps / c)` with `y = x / c` for the
+detached scale `c = max(max_j |x_j|, eps)` (`largestMagnitude`), the same function over `ℝ` for
+every positive `c`, which therefore receives no gradient. Every entry of `y` is at most one in
+magnitude, so its squares do not overflow, and a fiber whose largest magnitude is at least `eps`
+has an entry `±1` in `y`, so its sum of squares is at least one: in binary64 the single coordinate
+`2 ^ 600`, whose square overflows, normalizes to `1`. A zero fiber gives zero when `eps` is
+positive in `α`; where `eps` is not, as the default `10 ^ -12` rounded to binary16 is `0`, it
+gives `0 / 0`, a NaN, as `x / ‖x‖` does. A fiber with a nonfinite entry gives NaNs. Empty tensors
+are returned unchanged. The norm is the root of the sum of squares at
+`Tensor.SqrtPolicy.clampNegative`, whose pullback at a zero fiber is zero. PyTorch analogue:
+`torch.nn.functional.normalize(x, p=2, dim=dim, eps=eps)`. -/
 def normalize {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {s : Shape} (x : Ref (m := m) (α := α) s) (dim : Fin s.rank)
+    (eps : α := ((1 / 10 ^ 12 : ℚ) : α)) : m (Ref (m := m) (α := α) s) := do
+  if hsize : s.size = 0 then pure x else
+  have : Shape.IsPositive s := ⟨Shape.positive_of_size_pos (Nat.pos_of_ne_zero hsize)⟩
+  have : Shape.NonemptyAxis dim s := Shape.nonemptyAxis_of_lt_rank dim.isLt
+  have : Shape.BroadcastTo (Shape.keepAxis s dim) s := ⟨Shape.canBroadcastTo_keepAxis s dim⟩
+  let spread := fun (v : Ref (m := m) (α := α) (s.eraseIdx dim)) => do
+    let v ← Ops.apply (m := m) (α := α)
+      (.reshape (s := s.eraseIdx dim) (t := Shape.keepAxis s dim)
+        (Shape.size_keepAxis s dim).symm) (v, ())
+    broadcastTo (m := m) (α := α) (s := Shape.keepAxis s dim) (t := s) v
+  let largest ← largestMagnitude (m := m) (α := α) (s := s) dim x
+  let floor ← Ops.const (m := m) (α := α) (Tensor.full (s.eraseIdx dim) eps)
+  let scale ← Ops.apply (m := m) (α := α) (.maximum (s := s.eraseIdx dim)) (largest, floor, ())
+  let scale ← Ops.apply (m := m) (α := α) (.detach (s := s.eraseIdx dim)) (scale, ())
+  let scaled ← Ops.apply (m := m) (α := α) (.div (s := s) .none) (x, ← spread scale, ())
+  let squares ← square (m := m) (α := α) scaled
+  let sums ← Ref.cast (Shape.reduce_singleton s dim) <$>
+    functional.sum (m := m) (α := α) squares (some [dim])
+  let norms ← Ops.apply (m := m) (α := α) (.sqrt (s := s.eraseIdx dim) .clampNegative) (sums, ())
+  let relativeFloor ← Ops.apply (m := m) (α := α) (.div (s := s.eraseIdx dim) .none)
+    (floor, scale, ())
+  let norms ← Ops.apply (m := m) (α := α) (.maximum (s := s.eraseIdx dim))
+    (norms, relativeFloor, ())
+  Ops.apply (m := m) (α := α) (.div (s := s) .none) (scaled, ← spread norms, ())
+
+/-- Normalize final-axis vectors by their root mean square after scaling both the input and its
+regularizer. The selected scale is detached because it cancels from the real function. The tape
+differentiates this graph, which adds the mean square and the regularizer in one rounded `add`, so
+where that sum absorbs the regularizer the gradient loses the regularizer's term, which
+`RMSNorm.backward` keeps: in binary32 the row `[1]` at `eps = 2^-24` along the seed `2^24` has the
+gradient `0`, where the derivative is about `1`. -/
+def rmsNorm.normalize {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {leading : Shape} {width : Nat} (hWidth : 0 < width)
     (x : Ref (m := m) (α := α) (leading ++ [width]))
-    (epsilon : Ref (m := m) (α := α) .scalar) :
+    (eps : Ref (m := m) (α := α) .scalar) :
     m (Ref (m := m) (α := α) (leading ++ [width])) := by
   by_cases hLeading : Shape.size leading = 0
   · exact Ops.const (Tensor.zeros (leading ++ [width]))
   · exact do
       let s := leading ++ [width]
-      let _ : Shape.WellFormed s := ⟨Shape.positive_of_size_pos (by
+      let _ : Shape.IsPositive s := ⟨Shape.positive_of_size_pos (by
         simpa [s, Shape.size_append_singleton] using
           Nat.mul_pos (Nat.pos_of_ne_zero hLeading) hWidth)⟩
       let axis := s.rank - 1
-      let _ : Shape.HasNonemptyAxis axis s :=
-        Shape.hasNonemptyAxis_of_lt_rank (by simp [axis, s])
+      let _ : Shape.NonemptyAxis axis s :=
+        Shape.nonemptyAxis_of_lt_rank (by simp [axis, s])
       let reduced := s.eraseIdx axis
-      let magnitude ← Ops.apply .abs (x, ())
-      let selected ← Ops.apply
-        (.topKMask ⟨axis, Shape.AxisInBounds.proof⟩ 1) (magnitude, ())
-      let largest ←
-          (Ref.cast
-            (Shape.reduce_singleton _ ⟨axis, Shape.AxisInBounds.proof⟩) <$>
-            Ops.apply
-              (.reduce .sum [⟨axis, Shape.AxisInBounds.proof⟩] false
-                (fun h => by rcases h with h | h <;> cases h))
-              ((← Ops.apply .mul (magnitude, selected, ())), ()))
-      let epsilon ← Ops.apply
+      let largest ← largestMagnitude axis x
+      let eps ← Ops.apply
           (.broadcast (Shape.scalar_canBroadcastTo reduced).dims
-            (Shape.scalar_canBroadcastTo reduced).broadcastDims) (epsilon, ())
+            (Shape.scalar_canBroadcastTo reduced).broadcastDims) (eps, ())
       let epsilonScale ← Ops.apply (.sqrt .clampNegative)
-          ((← Ops.apply .abs (epsilon, ())), ())
+          ((← Ops.apply .abs (eps, ())), ())
       let scale ← Ops.apply .detach
-          ((← Ops.apply .max (largest, epsilonScale, ())), ())
+          ((← Ops.apply .maximum (largest, epsilonScale, ())), ())
       let expanded ← Ops.apply
-          (.broadcast (shapeAfterSumKeepDim_canBroadcastTo s axis).dims
-            (shapeAfterSumKeepDim_canBroadcastTo s axis).broadcastDims)
+          (.broadcast (Shape.canBroadcastTo_keepAxis s axis).dims
+            (Shape.canBroadcastTo_keepAxis s axis).broadcastDims)
           ((← Ops.apply
-              (.reshape (t := shapeAfterSumKeepDim s axis) (size_shapeAfterSumKeepDim s axis).symm)
+              (.reshape (t := Shape.keepAxis s axis) (Shape.size_keepAxis s axis).symm)
               (scale, ())), ())
-      let scaled ← Ops.apply .div (x, expanded, ())
+      let scaled ← Ops.apply (.div .none) (x, expanded, ())
       let squares ← Ops.apply .mul (scaled, scaled, ())
       let meanSquare ←
           (Ref.cast
             (Shape.reduce_singleton _ ⟨axis, Shape.AxisInBounds.proof⟩) <$>
             Ops.apply (.mean [⟨axis, Shape.AxisInBounds.proof⟩] false) (squares, ()))
-      let regularizer ← Ops.apply .div
-          ((← Ops.apply .div (epsilon, scale, ())), scale, ())
-      let denominator ← Ops.apply (.sqrt .raw)
+      let regularizer ← Ops.apply (.div .none)
+          ((← Ops.apply (.div .none) (eps, scale, ())), scale, ())
+      let denominator ← Ops.apply (.sqrt .unclamped)
           ((← Ops.apply .add (meanSquare, regularizer, ())), ())
       let denominator ← Ops.apply
-          (.broadcast (shapeAfterSumKeepDim_canBroadcastTo s axis).dims
-            (shapeAfterSumKeepDim_canBroadcastTo s axis).broadcastDims)
+          (.broadcast (Shape.canBroadcastTo_keepAxis s axis).dims
+            (Shape.canBroadcastTo_keepAxis s axis).broadcastDims)
           ((← Ops.apply
-              (.reshape (t := shapeAfterSumKeepDim s axis) (size_shapeAfterSumKeepDim s axis).symm)
+              (.reshape (t := Shape.keepAxis s axis) (Shape.size_keepAxis s axis).symm)
               (denominator, ())), ())
-      Ops.apply .div (scaled, denominator, ())
+      Ops.apply (.div .none) (scaled, denominator, ())
+
+/-- `x` at a shape `t` of its size: `x` itself where `t` is its shape, else its `Op.reshape`. -/
+def rmsNorm.view {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {s t : Shape} (h : s.size = t.size) (x : Ref (m := m) (α := α) s) :
+    m (Ref (m := m) (α := α) t) :=
+  if hst : s = t then pure (Ref.cast hst x) else Ops.apply (m := m) (α := α) (.reshape h) (x, ())
 
 /--
-Normalize each final-axis vector by its root mean square, then apply `gamma`.
+Normalize each vector over the trailing axes `normalized` by its root mean square, then apply
+`weight`: `Tensor.rmsNorm` over those axes, PyTorch's `F.rms_norm(x, normalized, weight)`.
 
-For each leading index, the final-axis vector is divided by `sqrt(meanSq + ε)`, where
+For each leading index, the entries over `normalized` are divided by `sqrt(meanSq + ε)`, where
 `meanSq = mean(x * x)`. Before squaring, the input and epsilon are scaled together to keep large or
-small finite squares in range. `gamma` has shape `[width]` and is broadcast across leading axes. The
-reduction and its gradients are subject to the chosen scalar's finite range, and each operation
-rounds separately. For nonfinite inputs the NaN pattern can differ from that of the unscaled
-formula.
+small finite squares in range. `weight` has shape `normalized` and is broadcast across leading
+axes. The reduction and its gradients are subject to the chosen scalar's finite range, and each
+operation rounds separately. For nonfinite inputs the NaN pattern can differ from that of the
+unscaled formula.
 
-`width` must be positive. If a leading axis is empty, the result is an empty tensor of the same
-shape, returned before the reduction is constructed.
+Every extent is allowed. An empty input gives the empty tensor of its shape, returned before the
+reduction is constructed. Otherwise the input is normalized as one final axis of
+`normalized.size` entries and viewed back.
 -/
-def rms {α : Type} [Storage α] [Context α]
+def rmsNorm {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
-    {leading : Shape} {width : Nat} (hWidth : width > 0)
-    (x : Ref (m := m) (α := α) (leading ++ [width]))
-    (gamma : Ref (m := m) (α := α) (.dim width .scalar))
-    (ε : α := normalizationEpsilon) :
-    m (Ref (m := m) (α := α) (leading ++ [width])) := by
-  by_cases hLeading : Shape.size leading = 0
-  · exact Ops.const (m := m) (α := α) (s := leading ++ [width])
-      (Tensor.full (leading ++ [width]) (0 : α))
+    {leading normalized : Shape}
+    (x : Ref (m := m) (α := α) (leading ++ normalized))
+    (weight : Ref (m := m) (α := α) normalized)
+    (eps : α := normalizationEpsilon) :
+    m (Ref (m := m) (α := α) (leading ++ normalized)) := by
+  by_cases hEmpty : Shape.size leading = 0 ∨ Shape.size normalized = 0
+  · exact Ops.const (m := m) (α := α) (s := leading ++ normalized)
+      (Tensor.full (leading ++ normalized) (0 : α))
   · exact do
-      let s := leading ++ [width]
-      let epsT ← Ops.const (Tensor.scalar ε)
-      let normalized ← normalize hWidth x epsT
-      let cb : Shape.CanBroadcastTo (.dim width .scalar) s := by
-        simpa [s] using
-          Shape.canBroadcastTo_concat_right leading (.dim width .scalar)
-      let gammaB ← Ops.apply (m := m) (α := α)
-        (.broadcast cb.dims cb.broadcastDims) (gamma, ())
-      Ops.apply (m := m) (α := α) (.mul (s := s)) (normalized, gammaB, ())
+      let s := leading ++ normalized
+      have hsize : s.size = (leading ++ [normalized.size]).size :=
+        Shape.size_append_eq_size_append_singleton leading normalized
+      let epsT ← Ops.const (Tensor.scalar eps)
+      let y ← rmsNorm.normalize (Nat.pos_of_ne_zero fun h => hEmpty (.inr h))
+        (← rmsNorm.view hsize x) epsT
+      let y ← rmsNorm.view hsize.symm y
+      let cb := Shape.canBroadcastTo_concat_right leading normalized
+      let weightB ← Ops.apply (m := m) (α := α)
+        (.broadcast cb.dims cb.broadcastDims) (weight, ())
+      Ops.apply (m := m) (α := α) (.mul (s := s)) (y, weightB, ())
 
 /--
 Normalize equal, contiguous channel groups independently within each sample.
 
-The input is viewed as `[batch, groups, channelsPerGroup * spatial.size]`, so reducing the last
-axis combines the channels and spatial positions of one group. Each group is centered by its mean
-and then normalized as `rms` normalizes a vector: divided by the detached scale
-`max(largest magnitude, sqrt |ε|)`, then by `sqrt(meanSq + ε / scale / scale)`, the steps of
-`Tensor.groupNorm` along axis 1. Instance normalization is the case `groups = channels`.
-
-After normalization the channel axis is restored and `gamma` and `beta`, which each have one entry
-per channel, are applied. The shape hypotheses ensure that every group has the same positive size.
+The input is viewed as `[batch * groups, channels / groups * spatial.size]`, one row for each
+group of a sample, and the rows are normalized by one `Op.batchNorm` along the first axis, whose
+rule normalizes them as `Tensor.groupNorm` normalizes the groups along axis 1
+(`Normalization.normalizedFibers` without recentering): each group less its mean is divided by the
+detached scale `max(largest magnitude, sqrt |ε|)`, then by `sqrt(meanSq + ε / scale / scale)`, and
+in a group whose scale is not finite an entry that is not finite is that of the same steps on the
+group divided by a power of two, where that is finite. The operator's scale is one and its bias
+`-0`, the identity of IEEE addition, so its output is the normalized entries exactly. The channel
+axis is then restored and `weight` and `bias`, which each have one entry per channel, are applied.
+Instance normalization is the case `groups = channels`. Every extent is allowed, as `Op.batchNorm`
+allows it.
 -/
-def group {α : Type} [Storage α] [Context α]
+def groupNorm {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {batch channels groups : Nat} {spatial : Shape}
-    (hWellFormed : (Shape.dim batch (Shape.dim channels spatial)).Positive)
-    (hGroups : groups > 0) (hGroupsLe : channels ≥ groups)
     (hDiv : channels % groups = 0)
     (x : Ref (m := m) (α := α) (.dim batch (.dim channels spatial)))
-    (gamma beta : Ref (m := m) (α := α) (.dim channels .scalar))
-    (ε : α := normalizationEpsilon) :
+    (weight bias : Ref (m := m) (α := α) (.dim channels .scalar))
+    (eps : α := normalizationEpsilon) :
     m (Ref (m := m) (α := α) (.dim batch (.dim channels spatial))) := do
-  let channelsPerGroup := channels / groups
   let spatialSize := Shape.size spatial
-  let groupSize := channelsPerGroup * spatialSize
   let inputShape : Shape := .dim batch (.dim channels spatial)
-  let groupedShape : Shape := .dim batch (.dim groups (.dim groupSize .scalar))
-  let hBatch := hWellFormed.1
-  let hSpatial := Shape.size_pos_of_positive hWellFormed.2.2
-  have hChannelsPerGroup : channelsPerGroup > 0 := by
-    exact Nat.div_pos hGroupsLe hGroups
-  have hGroupSize : groupSize > 0 := Nat.mul_pos hChannelsPerGroup hSpatial
-  have hChannelsEq : channels = groups * channelsPerGroup := by
-    simpa [channelsPerGroup, hDiv] using (Nat.mod_add_div channels groups).symm
-  let _ : Shape.WellFormed inputShape := ⟨hWellFormed⟩
-  let _ : Shape.WellFormed groupedShape :=
-    ⟨⟨hBatch, ⟨hGroups, ⟨hGroupSize, trivial⟩⟩⟩⟩
-  have hReshape : Shape.size inputShape = Shape.size groupedShape := by
-    rw [show inputShape = .dim batch (.dim channels spatial) by rfl,
-      show groupedShape = .dim batch (.dim groups (.dim groupSize .scalar)) by rfl]
-    simp only [Shape.size_nil, Shape.size_cons]
-    rw [hChannelsEq]
-    simp [groupSize, spatialSize, Nat.mul_assoc]
-  let xGrouped ← Ops.apply (m := m) (α := α)
-      (.reshape (s := inputShape) (t := groupedShape) hReshape) (x, ())
-  let axis := Shape.rank groupedShape - 1
-  let _ : Shape.HasNonemptyAxis axis groupedShape :=
-    Shape.hasNonemptyAxis_of_lt_rank (by simp [axis, groupedShape])
-  let mean ←
-      (Ref.cast
-        (Shape.reduce_singleton groupedShape ⟨axis, Shape.AxisInBounds.proof⟩) <$>
-        Ops.apply (m := m) (α := α)
-          (.mean (s := groupedShape) [⟨axis, Shape.AxisInBounds.proof⟩] false) (xGrouped, ()))
-  let meanB ← Ops.apply (m := m) (α := α)
-      (.broadcast (shapeAfterSumKeepDim_canBroadcastTo groupedShape axis).dims
-        (shapeAfterSumKeepDim_canBroadcastTo groupedShape axis).broadcastDims)
-      ((← Ops.apply (m := m) (α := α)
-          (.reshape (t := shapeAfterSumKeepDim groupedShape axis)
-            (size_shapeAfterSumKeepDim groupedShape axis).symm) (mean, ())), ())
-  let centered ← Ops.apply (m := m) (α := α) (.sub (s := groupedShape))
-      (xGrouped, meanB, ())
-  let epsT ← Ops.const (m := m) (α := α) (Tensor.scalar ε)
-  let normalized ← normalize (m := m) (α := α)
-      (leading := .dim batch (.dim groups .scalar)) hGroupSize centered epsT
-  let normalizedInput ← Ops.apply (m := m) (α := α)
-      (.reshape (s := groupedShape) (t := inputShape) hReshape.symm) (normalized, ())
+  let groupedShape : Shape := [batch * groups, channels / groups * spatialSize]
   let flatShape : Shape := .dim batch (.dim channels (.dim spatialSize .scalar))
-  let _ : Shape.WellFormed flatShape :=
-    ⟨⟨hBatch, ⟨hWellFormed.2.1, ⟨hSpatial, trivial⟩⟩⟩⟩
+  have hGrouped : Shape.size inputShape = Shape.size groupedShape := by
+    simp only [inputShape, groupedShape, Shape.size_cons, Shape.size_nil, Nat.mul_one]
+    conv_lhs => rw [← Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hDiv)]
+    simp only [spatialSize, Nat.mul_assoc]
+  let xGrouped ← Ops.apply (m := m) (α := α)
+      (.reshape (s := inputShape) (t := groupedShape) hGrouped) (x, ())
+  let unit ← Ops.const (m := m) (α := α) (Tensor.ones [batch * groups])
+  let identity ← Ops.const (m := m) (α := α) (Tensor.full [batch * groups] (-0 : α))
+  let normalized ← Ops.apply (m := m) (α := α)
+      (.batchNorm (s := groupedShape) ⟨0, by simp [groupedShape]⟩)
+      (xGrouped, unit, identity,
+        .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar eps)), ())
   let yFlat ← Ops.apply (m := m) (α := α)
-      (.reshape (s := inputShape) (t := flatShape)
-        (reshape_flat_size (batch := batch)
-      (channels := channels) (spatial := spatial))) (normalizedInput, ())
-  let gammaB ← broadcast
-    (m := m) (α := α) batch channels spatialSize gamma
-  let betaB ← broadcast
-    (m := m) (α := α) batch channels spatialSize beta
+      (.reshape (s := groupedShape) (t := flatShape)
+        (hGrouped.symm.trans groupNorm.reshape_flat_size)) (normalized, ())
+  let weightB ← groupNorm.broadcast
+    (m := m) (α := α) batch channels spatialSize weight
+  let biasB ← groupNorm.broadcast
+    (m := m) (α := α) batch channels spatialSize bias
   let yFlat ← Ops.apply (m := m) (α := α) (.add (s := flatShape))
       ((← Ops.apply (m := m) (α := α) (.mul (s := flatShape))
-          (yFlat, gammaB, ())), betaB, ())
+          (yFlat, weightB, ())), biasB, ())
   Ops.apply (m := m) (α := α)
       (.reshape (s := flatShape) (t := inputShape)
-        (reshape_flat_size (batch := batch) (channels := channels)
+        (groupNorm.reshape_flat_size (batch := batch) (channels := channels)
       (spatial := spatial)).symm) (yFlat, ())
 
-end Norm
+end nn.functional
 end TorchLean

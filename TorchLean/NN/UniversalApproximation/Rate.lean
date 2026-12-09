@@ -35,7 +35,7 @@ analyses such as Yarotsky's quantitative bounds.
 
 namespace TorchLean.UniversalApproximation
 
-open _root_.TorchLean.Tensor
+open TorchLean.Tensor
 
 noncomputable section
 
@@ -72,14 +72,14 @@ theorem relu_Icc_rate {f : ℝ → ℝ} {a b L : ℝ}
       ∃ (l1 : Linear ℝ 1 (width L a b ε))
         (l2 : Linear ℝ (width L a b ε) 1),
         ∀ x ∈ Set.Icc a b,
-          |f x - mlpEvalScalar (width L a b ε) l1 l2 x| < ε := by
+          |f x - mlpEval l1 l2 (Tensor.singleton x)| < ε := by
   intro ε hε
   obtain ⟨t, c, happx⟩ :=
     relu_Icc_hinge_rate (f := f) (a := a) (b := b) (L := L)
       h_ab hL h_lip ε hε
   refine ⟨hingeLayer1 (width L a b ε) t,
     hingeLayer2 (width L a b ε) c (f a), fun x hx => ?_⟩
-  rw [mlpEvalScalar_hinge]
+  rw [mlpEval_hinge]
   exact happx x hx
 
 end

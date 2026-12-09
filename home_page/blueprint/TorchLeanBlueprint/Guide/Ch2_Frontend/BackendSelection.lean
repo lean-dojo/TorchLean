@@ -5,7 +5,8 @@ import TorchLean.NN.Sequential.Training
 import TorchLean.NN.Optimizer.Constructor
 import TorchLean.NN.Session.Selection
 import TorchLean.NN.Trainer.Constructor
-import TorchLean.Verify.Lowering
+import TorchLean.NN.Sequential.Execution
+import TorchLean.Verify.CROWN.Arithmetic
 import TorchLean.NN.Backend.Graph
 import TorchLean.NN.Backend.LibTorch
 import TorchLean.CUDA.LibTorch.Controls
@@ -23,7 +24,7 @@ import TorchLean.Tensor.Op.Pointwise.Real
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Backend.Device Trainer.Objective
+open TorchLean Backend.Device
 open Backend Contract
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
@@ -32,19 +33,31 @@ open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 #doc (Manual) "Backend Selection" =>
 %%%
 tag := "backend-selection"
-file := "Inside-The-Backend-Planner"
+file := "Backend-Selection"
 %%%
 
-A graph may request matrix multiplication, attention, or a reduction without naming an
-implementation. Selecting CPU or CUDA narrows the candidates, but TorchLean must still decide
-which implementation is allowed to answer.
+The backend planner decides which implementation runs each registered operator. A model or a
+graph asks for matrix multiplication, attention or a reduction without naming an implementation,
+and the planner chooses one under a *profile*, which fixes the device, the provider preference, the
+required VJP mode and the assurance policy. It either returns an accepted plan or explains why it
+couldn't make one.
 
-A device name isn't enough. TorchLean's CUDA attention, for instance, composes matrix products and
-softmax in Lean over ATen numerical primitives, and its intermediate storage, backward rule, and
-supporting evidence need to be identified. So the backend planner keeps those contracts in data,
-and it either returns an accepted plan or explains why it couldn't make one.
+A device name alone doesn't identify an implementation. TorchLean's GPU attention, for instance,
+composes matrix products and softmax in Lean over ATen primitives, and its intermediate storage,
+backward rule and supporting evidence all belong to the choice. The planner therefore works with
+kernel capsules, records that keep these contracts as data.
 
-The path is:
+The maintained registry has three implementation tables, in preference order. The LibTorch table
+offers GPU capsules backed by ATen, on NVIDIA or AMD devices. The generated table offers GPU
+capsules for kernels that TorchLean generates from operator rules ({ref "gpu-and-cuda"}[GPU
+Execution] describes both). The reference table offers CPU capsules that run each operator's rule on
+the CPU tape. A table may decline an operator, or decline it at some attributes. When no admissible
+capsule covers an operator, planning fails with an error that names the operator and the device, and
+the planner never substitutes a capsule of another device. The one substitution happens within the
+GPU: an operator whose LibTorch capsule is missing, or refused on the linked backend by a recorded
+device check (`Backend.Admission`), takes its generated capsule if it has one.
+
+Selection proceeds in these steps:
 
 $$`
 \text{operation}+\text{profile}+\text{available providers}
@@ -55,49 +68,51 @@ $$`
 \longrightarrow \text{implementation}.
 `
 
-In the Lean examples the planner runs during elaboration. We can ask it to select an attention
-kernel, misfile a contract deliberately, and inspect the rejection before any kernel executes.
+Planning is a pure function, so in the examples below it runs during elaboration, before any
+kernel executes and without a GPU.
 
-Device selection first requires a profile. Both device constructors have maintained profiles:
+Each device has a maintained profile:
 
 ```lean (name := bsDevices)
 -- Inspect maintained policy defaults without probing a
 -- device or launching a kernel.
 #eval do
   for d in [Device.cpu, .cuda] do
-    match Profile.maintainedForDevice? d with
-    | some p => IO.println s!"{d.cliName}: {p.name}"
-    | none =>
-      IO.println s!"{d.cliName}: no maintained profile"
+    let profile := Profile.maintainedForDevice d
+    IO.println s!"{d.cliName}: {profile.name}"
 ```
 ```leanOutput bsDevices
 cpu: checked_cpu
 cuda: libtorch_cuda
 ```
 
-Returning an `Option` distinguishes a maintained profile from an unsupported request. When the
-result is `none`, the caller must supply a profile describing admissible implementations and their
-evidence before execution can proceed.
+A run that needs other implementations or evidence supplies a complete profile instead
+(`backend := .supplied profile`) and runs on the device that profile's policy names.
 
-The `cpu` and `cuda` lines report names of maintained policies, not results of hardware probes. On
-the CPU the default uses checked assurance, while the CUDA default admits the explicitly recorded
-LibTorch boundary for operations without retained numerical comparisons
-(`Profile.checkedCUDA` remains available when we want planning to reject those operations
-instead). That distinction lets a tool inspect a CUDA plan on a machine that can't execute it. A
-custom profile must describe the provider it intends to use. An eager session runs reference CPU
-and LibTorch CUDA capsules only, and rejects a capsule of any other provider or device before it
-runs, so another provider also needs an implementation in the runtime. Keeping planning pure makes
-missing coverage visible before data transfer or training begins.
+The two lines name maintained profiles; they are not the results of hardware probes. The CPU
+default uses checked assurance. The GPU default admits the explicitly recorded LibTorch trust
+boundaries of operations without a retained numerical comparison, and `Profile.checkedCUDA`
+rejects those operations instead. Because planning doesn't probe the hardware, a tool can inspect a
+GPU plan on a machine that can't execute it, and missing coverage shows up before any data transfer
+or training.
+
+A profile's provider preference is `auto`, `prefer p` or `only p`. Under `auto` and `only p` the
+planner takes the first admissible capsule in table order, and `only p` admits no other provider.
+Under `prefer p` it first looks for an admissible capsule of provider `p` and otherwise takes the
+first admissible one; `Profile.checkedCUDA` prefers LibTorch this way. An eager session has three
+handlers: the reference provider on the CPU, and the LibTorch and generated providers on the GPU.
+It rejects a capsule of any other provider or device before it runs, so a new provider also needs
+an implementation in the runtime.
 
 # Kernel Capsules
 
-Suppose a graph reaches scaled dot-product attention. Its CUDA capsule describes a Lean composition
-of matrix products and softmax, with an explicit local VJP over saved probabilities. LibTorch
-supplies the numerical primitives while TorchLean owns the tape, saved buffers, and parameter
-gradients. The capsule's contract covers this composition. It doesn't select a fused attention
-implementation or record a LibTorch autograd graph.
+Take scaled dot-product attention. Its GPU capsule describes a Lean composition of matrix products
+and softmax, with an explicit local VJP over saved probabilities. LibTorch supplies the numerical
+primitives, and TorchLean owns the tape, the saved buffers and the parameter gradients. The
+capsule's contract covers this composition; it doesn't select a fused attention implementation or
+record a LibTorch autograd graph.
 
-A `KernelCapsule` records those differences:
+A `KernelCapsule` records these properties:
 
 ```
 -- These fields describe an implementation contract before
@@ -121,23 +136,22 @@ The `op` field is the wire record of a registered operator of `TorchLean.Op`: th
 in `tag`, such as `matmul`, and the shapes and attributes the operator was built with. A capsule
 therefore describes one operator at one set of attributes.
 
-A `KernelContract` holds the rest of a capsule without its operator, provider, and device: name,
-trust level, forward and VJP support, layout, the explanation and evidence of the four contract
-fields, and numerical policy. `KernelContract.capsule` builds the capsule of one operator for a
-provider and a device, and every claim in it names that operator's record. `Reference.contract op`
-is a contract of this kind, and so is the `contract?` of a `LibTorch.Kernel.ofOp` entry. The
-planner may select a capsule only when its device, provider, gradient mode, and trust level fit the
-requested profile. If no capsule fits, planning stops with an error.
+A `KernelContract` is a capsule without its operator, provider and device: name, trust level,
+forward and VJP support, layout, the explanation and evidence of the four contract fields, and the
+numerical policy. `KernelContract.capsule` builds the capsule of one operator for a provider and a
+device, and every claim in it names that operator's record. `Reference.contract op` is such a
+contract, and so is the `contract?` of a `LibTorch.OpKernel.ofOp` entry. The planner selects a
+capsule only when its device, provider, VJP mode and trust level fit the requested profile.
 
-Capsules are offered by named implementation tables. An `Implementation` maps each registered
-operator to the capsule it offers, or to `none`. The maintained registry holds two tables: the
-LibTorch CUDA table offers the capsule of the contract of each `LibTorch.Kernel.ofOp` entry (every
-entry but `detach`'s carries one), and the reference table offers the capsule of each operator with
-a reference contract. Attention has no table of its own: `multiheadAttention` is an operator in
-both. A downstream provider can prepend another table with `Profile.withImplementations` without
-adding a new model class or a branch to the graph walker. With or without it, the model lowers to
-registered operators, and the planner either finds an admissible capsule for each operator or
-reports the missing one.
+An `Implementation` is a named table that maps each registered operator to the capsule it offers,
+or to `none`. The LibTorch table offers the capsule of the contract of each `LibTorch.OpKernel.ofOp`
+entry (every entry except `detach`'s carries one), the generated table the capsule of each
+`LibTorch.OpKernel.generated` entry, and the reference table the capsule of each operator with a
+reference contract. Attention has no table of its own: `multiheadAttention` is an ordinary operator
+in the LibTorch and reference tables. A downstream provider can put another table ahead of these
+with `Profile.withImplementations`, without a new model class or a new branch in the graph walker.
+Either way the model lowers to registered operators, and the planner finds an admissible capsule
+for each operator or reports the one it couldn't cover.
 
 Registry validation rejects duplicate implementation names:
 
@@ -156,30 +170,30 @@ Except.error "duplicate backend implementation `reference`"
 Except.ok ()
 ```
 
-A table answers for an operator with its attributes, so it can offer a capsule at some attributes
-and decline others. For example, the LibTorch table offers `cat` only along the first axis of two
-parts and offers no capsule for masked softmax. Both maintained profiles share the two tables, and
-the device filter happens when a plan is made, not when a table is registered.
+A table answers for an operator together with its attributes, so it can offer a capsule at some
+attributes and decline others. The LibTorch table, for example, offers `cat` of two parts along any
+axis but not of three, and `topkMask` only along the last axis. All maintained profiles share the
+three tables, and the device filter applies when a plan is made, not when a table is registered.
+Distinct tables can offer the same operator, and the profile's preference and the table order
+decide between them.
 
-For the record and the tables, see {src "TorchLean/NN/Backend/Capsule.lean"}[`Capsule.lean`], and
-for the maintained list, {src "TorchLean/NN/Backend/Registry.lean"}[`Registry.lean`]. The
-installation guide has an [installation and kernel
-overview](https://lean-dojo.github.io/TorchLean/installation/#from-a-model-to-a-kernel).
+{src "TorchLean/NN/Backend/Capsule.lean"}[`Capsule.lean`] defines the record and the tables, and
+{src "TorchLean/NN/Backend/Registry.lean"}[`Registry.lean`] the maintained list. The installation
+guide has an [overview from a model to a
+kernel](https://lean-dojo.github.io/TorchLean/installation/#from-a-model-to-a-kernel).
 
-Distinct tables can still offer the same operator, and the profile decides which one to use.
+# Contracts and Evidence
 
-# Capsule Contracts And Evidence
-
-Two implementations can accept matrices of the same shape while differing in memory layout,
-computed value, or backward support. A capsule's contract records those obligations beside the
-shape check.
+Two implementations can accept matrices of the same shape and still differ in memory layout,
+computed value or backward support. A capsule's contract records these obligations beside the shape
+check.
 
 Each claim is one of shape safety, compatibility with a named tensor layout, refinement of a
 forward specification, refinement of a VJP specification, or `vjpUnavailable` for a forward-only
 capsule. Before planning, TorchLean checks that each descriptor has the right obligation kind and
 operation, and that a VJP descriptor names the capsule's declared VJP mode.
 
-For example, moving a value test into the portable attention capsule's shape field makes the
+Moving a value test into the shape field of the portable attention capsule, for example, makes the
 descriptor disagree with its assigned obligation:
 
 ```lean (name := bsMisfiled)
@@ -201,16 +215,16 @@ def bsMisfiled : KernelCapsule :=
         (.valueRefinement bsPortable.op)
         "value test filed as shape evidence" "demo suite" }
 
-#eval (bsPortable.contractsAligned,
-  bsMisfiled.contractsAligned)
+#eval (bsPortable.isContractAligned,
+  bsMisfiled.isContractAligned)
 ```
 ```leanOutput bsMisfiled
 (true, false)
 ```
 
-A misaligned capsule isn't merely reported: `KernelCapsule.admissible` requires `contractsAligned`,
-so the planner won't select it at all. Here the table built by `Implementation.single` offers that
-one capsule for its operator:
+A misaligned capsule is not just reported. `KernelCapsule.isAdmissible` requires
+`isContractAligned`, so the planner never selects it. Here `Implementation.single` builds a table
+that offers only that capsule for its operator:
 
 ```lean (name := bsMisfiledPlan)
 -- The malformed descriptor must prevent selection, not
@@ -224,53 +238,51 @@ Except.error "no admissible kernel capsule for op
   attentionFromScores on device cpu"
 ```
 
-A value test placed in the shape field is therefore rejected rather than counted as shape evidence,
-and a forward-only capsule cannot describe `.none` as though it were a VJP refinement.
+A value test in the shape field is rejected rather than counted as shape evidence, and in the same
+way a forward-only capsule can't present `.none` as a VJP refinement.
 
-`Evidence` classifies the evidence in five ways:
+`Contract.Evidence` has five kinds of evidence:
 
-- `sharedDefinition name` records that the reference implementation calls the named canonical
-  definition directly, which is shared code rather than a separate floating-point accuracy guarantee
+- `sharedDefinition names` records that the implementation calls the named canonical definitions
+  directly, which is shared code rather than a separate floating-point accuracy guarantee
 - `runtimeGuard name` records validation performed at an execution boundary
 - `testSuite name` records a regression or differential test suite
 - `trustedBoundary reason` names code whose correctness is assumed for the claim
 - `notApplicable` records an obligation that the capsule intentionally does not provide.
 
-There is no "proved" evidence variant: this descriptor doesn't carry a Lean proof of native
-implementation correctness. What a capsule can say is which canonical definition it calls, which
-guards and tests stand behind it, or that it delegates to code TorchLean doesn't check. In the
-related idea of proof-carrying code {Informal.citep necula1997}[], a producer has to ship a
-checkable certificate with its binary. A capsule carries a weaker record: a classified claim and
-its evidence source. So the checker verifies that classification and the caller's policy, without
-verifying the kernel.
+There is no "proved" evidence variant, because no descriptor carries a Lean proof that a native
+implementation is correct. A capsule states which canonical definitions it calls, which guards and
+tests stand behind it, or that it delegates to code TorchLean doesn't check. In proof-carrying code
+{Informal.citep necula1997}[], a producer ships a checkable certificate with its binary. A capsule
+carries a weaker record, a classified claim with the source of its evidence, so the checker verifies
+the classification against the caller's policy and doesn't verify the kernel.
 
-`NumericalPolicy` has one field, `reduction : ReductionPolicy`, with values `fixed order` and
-`fixedOrExact order` for a `Tensor.ReduceOrder`, `implementationDefined`, and `notApplicable`. Of
-the portable capsules, the matrix product records its own order, by default the left fold used by
+`NumericalPolicy` has one field, `reduction : ReductionPolicy`, whose values are `fixed order` and
+`fixedOrExact order` for a `Tensor.ReduceOrder`, `implementationDefined`, and `notApplicable`.
+Among the portable capsules, the matrix product records its own order, by default the left fold of
 the tensor semantics (`fixed .leftFold`), and the scaled matrix product records
-`fixedOrExact order`: its own order unless its checked arithmetic selects exact replay. Each
-LibTorch CUDA capsule of a reduction or accumulation records an implementation-defined
-reduction, so a fixed-left range trace can't be reused for an ATen schedule merely because both
-capsules implement `matmul`. There are precision and deterministic-algorithm controls in the
-runtime, but the capsule doesn't audit their readbacks or specify every rounding, subnormal, and
-multiply-add choice.
+`fixedOrExact order`: its own order unless its checked arithmetic selects exact replay. Every
+LibTorch GPU capsule of a reduction or accumulation records an implementation-defined reduction,
+so a fixed-left range trace can't be reused for an ATen schedule merely because both capsules
+implement `matmul`. The runtime has precision and deterministic-algorithm controls, but the capsule
+doesn't audit their readbacks or specify every rounding, subnormal and multiply-add choice.
 
 Trust has two levels, `checked` and `trustedExternal`. Both maintained profiles accept `checked`
-capsules whose evidence is shared definitions, guards and tests, while a capsule whose value
-contract rests on a trusted boundary is admitted only under the explicit `external` policy, even if
-the capsule itself is labelled `checked`: the contract check reads the evidence, not the label.
+capsules whose evidence is shared definitions, guards and tests. A capsule whose value contract
+rests on a trusted boundary is admitted only under the `external` policy, even when the capsule
+itself is labelled `checked`, because the contract check reads the evidence and not the label.
 
-Alignment checks that each claim belongs in its assigned field. Whether a named test adequately
-covers that claim remains a separate question about the test and implementation.
+Alignment checks that each claim sits in its assigned field. Whether a named test adequately covers
+the claim is a separate question about the test and the implementation.
 
 For a matrix product, layout and numerical policy answer different questions. Layout determines
-which stored elements are interpreted as each row and column. Reduction policy determines the
-order in which products are added. Two implementations may agree on every address and still
-produce different last bits through their summation orders. A shape check can catch incompatible
-matrix dimensions but cannot establish either of those numerical relationships. This is why a
-capsule carries several obligations instead of one broad correctness label.
+which stored elements are read as each row and column, and the reduction policy determines the order
+in which the products are added. Two implementations can agree on every address and still differ
+in the last bits because of their summation orders. A shape check catches incompatible matrix
+dimensions but establishes neither numerical relationship, which is why a capsule carries several
+obligations instead of one correctness label.
 
-# Kernel Selection Plans
+# Kernel Plans
 
 Planning is a pure function from a profile and a list of operators to a plan or an error message,
 so a plan can be printed. Each operator is passed with its ports, as `⟨_, _, op⟩`. This helper
@@ -315,16 +327,18 @@ relu -> reference.relu
   value: uses canonical definition TorchLean.Op.rule? directly
 ```
 
-Here the portable matrix product commits to a fixed left fold, and `relu` reports `n/a` because a
-pointwise operation performs no reduction at all. Those are the labels a range trace or a benchmark
-record should quote, and {ref "runtime-approximation"}[Runtime Approximation] explains why a
-summation order is not a detail.
+The portable matrix product commits to a fixed left fold, and `relu` reports `n/a` because a
+pointwise operation performs no reduction. These are the labels a range trace or a benchmark record
+should quote, and {ref "runtime-approximation"}[Runtime Approximation] explains how the summation
+order enters the error analysis.
 
-A missing implementation is an ordinary value, available before any kernel is launched:
+A plan is an ordinary value computed before any kernel launches, and operators with dedicated GPU
+kernels plan on the CPU too:
 
 ```lean (name := bsGap)
 -- A scan along the first axis of [5, 2] and a real FFT of
--- length 8. The reference table has a capsule for neither.
+-- length 8. Both have rules, so the reference table has a
+-- capsule for each.
 #eval do
   let ops : List (Σ ins outs, Op ins outs) :=
     [⟨_, _, Op.selectiveScan (s := [5, 2])
@@ -341,140 +355,138 @@ A missing implementation is an ordinary value, available before any kernel is la
 #[reference.rfft]
 ```
 
-Only the LibTorch CUDA table offers capsules for `selectiveScan` and `rfft`, so the CPU profile
-can't plan either operator. Generic differentiable scan and real-FFT reference paths can instead
-express their computation through ordinary operators that the reference table covers. Each error
-identifies a missing capsule for the requested operator, not the absence of every CPU
-implementation of the underlying algorithm.
+The LibTorch table offers native capsules for `selectiveScan` and `rfft`, and the reference table
+offers one for every operator with a rule in `Op.rule?` except `detach`, so the CPU profile plans
+both, and its tape runs each operator's rule.
 
-Those `reference.matmul` and `reference.relu` rows also explain how to read a successful plan: the
-name identifies the implementation family, the provider identifies its owner, and the
-value-evidence line names the retained test source. While printing the report the planner doesn't
-run that suite: its input is the registered evidence record. A benchmark that stores only
-`checked_cpu` loses these per-operation choices, but storing the selected capsules makes later
-changes in preference or registry order inspectable.
+The `reference.matmul` and `reference.relu` rows show how to read a successful plan: the name
+identifies the implementation family, the provider identifies its owner, and the value-evidence line
+names the evidence source. Printing the report doesn't run any test suite, since the planner's
+input is the registered evidence record. A benchmark that stores only `checked_cpu` loses these
+per-operation choices, while storing the selected capsules keeps later changes in preference or
+registry order visible.
 
-## The Implementation Inside An Attention Capsule
+## Attention on the GPU
 
-Selecting `libtorch.multihead_attention` identifies TorchLean's Lean-composed attention route. ATen
-chooses the implementations of the route's numerical primitives, but there is no fused attention
-provider selection. Even so, the public controls in
-{src "TorchLean/CUDA/LibTorch/Controls.lean"}[`LibTorch`] expose the SDK's flash, efficient, math,
-and cuDNN attention permissions.
+Selecting `libtorch.multihead_attention` selects TorchLean's Lean-composed attention. ATen chooses
+the implementations of its numerical primitives, and no fused attention provider is selected. The
+public controls in {src "TorchLean/CUDA/LibTorch/Controls.lean"}[`LibTorch`] still expose the SDK's
+flash, efficient, math and cuDNN attention permissions.
 
-For example, this definition changes the SDK's flash permission when called, but it doesn't change
-TorchLean's attention composition:
+This definition changes the SDK's flash permission when called, and leaves TorchLean's attention
+composition unchanged:
 
 ```lean (name := bsSDPControl)
 def bsDisableFlash : IO Unit :=
   LibTorch.setSDPEnabled .flash false
 ```
 
-`getSDPEnabled` reads that SDK permission. TorchLean's attention calls matrix-product and softmax
-primitives directly, so these permissions do not govern its forward or backward execution.
+`getSDPEnabled` reads the permission back. TorchLean's attention calls matrix-product and softmax
+primitives directly, so these permissions don't govern its forward or backward execution.
 
-Before data transfer the planner can inspect and reject the capsule, but its accepted plan doesn't
-establish that the request fits device memory: attention materializes the full score matrix and
-saves probabilities, using quadratic memory in sequence length. {ref "gpu-and-cuda"}[GPU and CUDA]
-follows those buffers through forward and backward.
+The planner can inspect and reject the capsule before any data transfer, but an accepted plan
+doesn't establish that the request fits in device memory: attention materializes the full score
+matrix and saves the probabilities, which takes memory quadratic in the sequence length.
+{ref "gpu-and-cuda"}[GPU Execution] follows those buffers through forward and backward.
 
-# The Attention Specification Theorem
+# The Online Attention Theorem
 
-TorchLean's FlashAttention specification is the online schedule of `Tensor.attention`, and its
-theorem gives a precise target for refinement:
+TorchLean's specification of FlashAttention is the online schedule of
+`Tensor.scaledDotProductAttention`, and its theorem is a precise target for refinement:
 
 ```lean (name := bsFlash)
 -- The tiled schedule against the two-pass schedule,
 -- over the reals.
-#check @Tensor.attention_online_eq
+#check @Tensor.scaledDotProductAttention_online_eq
 ```
 ```leanOutput bsFlash (whitespace := lax)
-@Tensor.attention_online_eq : ∀ {batch : Shape} {rows keys depth width : ℕ}
+@Tensor.scaledDotProductAttention_online_eq : ∀ {batch : Shape} {rows keys depth width : ℕ}
   (query : Tensor ℝ (batch ++ [rows, depth])) (key : Tensor ℝ (batch ++ [keys, depth]))
   (value : Tensor ℝ (batch ++ [keys, width])) (scale : ℝ)
   (mask : Option (Tensor Bool [rows, keys]))
   (weights : Option (Tensor ℝ (batch ++ [rows, keys]))) (blocks : Softmax.BlockPartition),
-  query.attention key value scale mask weights (Softmax.Schedule.online blocks) =
-    query.attention key value scale mask weights
+  query.scaledDotProductAttention key value scale mask weights (Softmax.Schedule.online blocks) =
+    query.scaledDotProductAttention key value scale mask weights
 ```
 
-With `schedule := .online blocks`, `Tensor.attention` folds the blocks of each score row from a
-running maximum, keeping a normalizer and a weighted sum that are rescaled whenever a block raises
-the maximum, and divides them at the end. According to the theorem, over the reals the result is
-the two-pass attention for every block size, mask and multiplier
-{Informal.citep flashattention2022}[], so tile sizes don't change the denotation. That is what
-licenses a semantic graph rewrite, and it is what a fused implementation can be asked to refine.
-`OnlineSoftmax.onlineAverage_error` bounds the rounding error of the one-query
-iterator. No memory-traffic model is defined. An axiom audit of the specification theorem gives:
+With `schedule := .online blocks`, `Tensor.scaledDotProductAttention` folds the blocks of each
+score row from a running maximum, keeping a normalizer and a weighted sum that are rescaled whenever
+a block raises the maximum, and divides them at the end. The theorem says that over the reals the
+result is two-pass attention for every block partition, mask and multiplier
+{Informal.citep flashattention2022}[], so the tile sizes don't change the denotation. This is what
+justifies a semantic graph rewrite, and it is the statement a fused implementation can be asked to
+refine. `Softmax.Online.onlineAverage_error` bounds the rounding error of the one-query iterator,
+and no memory-traffic model is defined. The axiom audit of the theorem gives:
 
 ```lean (name := bsAxioms)
 -- Inspect logical dependencies of the specification
 -- theorem, not native-kernel evidence.
 #print axioms
-  Tensor.attention_online_eq
+  Tensor.scaledDotProductAttention_online_eq
 ```
 ```leanOutput bsAxioms (whitespace := lax)
-'TorchLean.Tensor.attention_online_eq' depends on
+'TorchLean.Tensor.scaledDotProductAttention_online_eq' depends on
   axioms: [propext, Classical.choice, Quot.sound]
 ```
 
 The audit lists the three standard Lean axioms and no `sorryAx`. The theorem is in
 {src "TorchLean/Verify/RuntimeApprox/OnlineSoftmax/Real.lean"}[`OnlineSoftmax/Real.lean`].
 
-That theorem is about a Lean specification over the reals. It doesn't compare CPU and CUDA
-arithmetic. The LibTorch attention capsule records the runtime guards, regression tests, and
-`checked` trust level of the actual kernel, which composes matrix products and a softmax rather
-than the online schedule. Connecting PTX or a library call all the way to the specification would
-require another refinement argument over Float32, layout, compiler, and hardware behavior, and no
+The theorem is about a Lean specification over the reals and doesn't compare CPU and GPU
+arithmetic. The LibTorch attention capsule records the runtime guards, regression tests and
+`checked` trust level of the actual implementation, which composes matrix products and a softmax
+rather than the online schedule. Connecting PTX or a library call to the specification would take a
+further refinement argument over Float32 arithmetic, layout, the compiler and the hardware, and no
 capsule field can stand in for it.
 
-# Forward And Backward Ownership
+# VJP Modes
 
-Inference asks for a forward value. Training asks for more: the value must remain connected to the
-derivative rule used by the optimizer.
+Inference needs a forward value. Training also needs the value to stay connected to the derivative
+rule the optimizer uses. `VJPMode` has three values:
 
-TorchLean distinguishes three VJP modes:
+- `none`: the capsule supplies no reverse rule, and a profile asking for it requests forward
+  execution only
+- `torchLeanTape`: the capsule composes its local VJP from TorchLean runtime operations
+- `backend` (printed `backend-vjp`): the capsule supplies its local VJP through a native bridge
+  routine, without recording an autograd graph.
 
-- `none`: a capsule supplies no reverse rule, and a profile requests forward execution only
-- `torchLeanTape`: a capsule composes its local VJP from TorchLean runtime operations
-- `backendVJP`: a capsule supplies its local VJP through a native bridge routine.
+A profile requesting `torchLeanTape` admits either kind of local VJP and keeps TorchLean's tape and
+backward traversal. A profile requesting `backend` requires the native local rule. Attention's
+capsule uses `torchLeanTape`: Lean computes its matrix products and the explicit softmax VJP over
+tape-owned probabilities, then adds the input cotangents to the contributions of the surrounding
+graph. There is no LibTorch autograd graph to traverse, and the reverse accumulation is the
+classical construction {Informal.citep baydin2018}[].
 
-A profile requesting `torchLeanTape` admits either local VJP implementation while retaining
-TorchLean's tape and backward traversal. A profile requesting `backendVJP` specifically requires
-the native local rule. Attention's capsule uses `torchLeanTape`: Lean computes its matrix products
-and explicit softmax VJP over tape-owned probabilities, then adds the input cotangents to the
-surrounding graph's contributions. There is no LibTorch autograd graph to traverse. Reverse-mode
-accumulation remains the classical construction {Informal.citep baydin2018}[].
+On the GPU, attention always goes through LibTorch, and there is no separate composed-attention
+provider to select. Its registered contract `Backend.LibTorch.multiheadAttentionContract`
+(`libtorch.multihead_attention`) records the shape checks, the hard-mask convention, the local VJP
+and the implementation-defined reduction order.
 
-GPU attention uses LibTorch automatically. There's no separate composed-attention provider to
-select. Its registered `LibTorch.multiheadAttention` contract records the shape checks, hard-mask
-convention, local VJP, and implementation-defined reduction order.
-
-No-grad sessions request `none` automatically. During training, a differentiable operation cannot
+No-grad sessions request `none` automatically, and during training a differentiable operation can't
 select a forward-only capsule. Seeded random sources are the deliberate exception: they create
-non-differentiable values, so they do not need a local VJP of their own.
+non-differentiable values and need no local VJP of their own.
 
-Keep the selected capsule names with an experiment. A preference alone does not identify what
-ran, and `libtorch.multihead_attention` leaves the numerical primitives' implementation choices
-to the SDK.
+Keep the selected capsule names with an experiment. A preference alone doesn't identify what ran,
+and `libtorch.multihead_attention` leaves the implementation choices of its numerical primitives to
+the SDK.
 
 # Boolean Attention Masks
 
-TorchLean gives boolean attention masks one semantics across specifications and runtimes. A blocked
+TorchLean gives Boolean attention masks one semantics across specifications and runtimes: a blocked
 entry contributes exactly zero to the softmax numerator, as if its score were negative infinity. On
-CUDA, the composition forms zero numerators for blocked entries and handles fully blocked rows
-explicitly. Additive score biases remain a separate operation. {ref "modern-models"}[Modern Models]
-runs that mask against PyTorch and shows the theorem which makes “exactly zero” exact over the
-reals rather than approximate.
+the GPU, the composition forms zero numerators for blocked entries and handles fully blocked rows
+explicitly. Additive score biases are a separate operation. {ref "modern-models"}[Modern Models]
+runs the mask against PyTorch and states the theorem that makes the blocked weights exactly zero
+over the reals.
 
-Replacing blocked scores by a large negative sentinel and calling an ordinary softmax changes the
-function. The original transformer paper writes the mask as $`-\infty` before the softmax
-{Informal.citep transformer2017}[], and $`\exp(-\infty)=0` exactly, but a sentinel is a finite
-number and $`\exp` of it isn't zero. TorchLean therefore builds the softmax numerators directly: an
-allowed entry contributes $`\exp(\text{score}-\text{rowMax})` and a blocked entry contributes
-literally `0`. In the three-token causal example below, each row is a query and each column is a
-key. A query may attend to its own position and earlier positions, so entries above the diagonal
-are blocked:
+Replacing blocked scores by a large negative sentinel and calling an ordinary softmax computes a
+different function. The original transformer paper writes the mask as $`-\infty` before the
+softmax {Informal.citep transformer2017}[], and $`\exp(-\infty)=0` exactly, but a sentinel is
+finite and its exponential isn't zero. TorchLean therefore builds the softmax numerators directly:
+an allowed entry contributes $`\exp(\text{score}-m)`, where $`m` is the largest allowed score, and
+a blocked entry contributes exactly `0`. In the three-token causal example below, rows are queries
+and columns are keys. A query may attend to its own position and earlier ones, so the entries above
+the diagonal are blocked:
 
 ```lean (name := bsMaskHard)
 -- Each row is a query, and the causal mask excludes keys
@@ -485,7 +497,7 @@ def bsScores : Tensor Float [3, 3] :=
    [2.0, 2.0, 2.0]]
 
 def bsHard : Tensor Float [3, 3] :=
-  Softmax.hardMasked bsScores (Attention.causalMask 3)
+  Softmax.innermost bsScores (some (Attention.causalMask 3))
 
 #eval bsHard
 ```
@@ -493,23 +505,23 @@ def bsHard : Tensor Float [3, 3] :=
 [[1.000000, 0.000000, 0.000000], [0.622459, 0.377541, 0.000000], [0.333333, 0.333333, 0.333333]]
 ```
 
-Every entry above the diagonal prints `0.000000`. In the real specification each nonempty row sums
-to one, and the displayed Float entries approximate those normalized weights. For the first query
-only one key is allowed, and that key receives all its mass. The second row normalizes its first
-two scores, and the third is uniform because all three keys are allowed and their scores are equal.
+Every entry above the diagonal is `0.000000`. In the real specification each nonempty row sums to
+one, and the printed Float entries approximate those weights. The first query has one allowed key,
+which receives all the mass. The second row normalizes its first two scores, and the third is
+uniform because all three keys are allowed and their scores are equal.
 
-In row two, the ratio of the allowed weights is $`\exp(0.5)/\exp(0)`, so the first key receives
-about `0.622459` and the second `0.377541`. The third key receives no mass even though its score
-is a finite number. This is the contract a provider must preserve when it accepts a boolean
-mask. Multiplying the resulting weights by value vectors then prevents the blocked value from
-contributing through that attention edge. Causality of a whole model also requires checking its
-other paths, such as convolutions and any unmasked attention layers.
+In row two, the allowed weights are in the ratio $`\exp(0.5)/\exp(0)`, so the first key receives
+about `0.622459` and the second `0.377541`. The third key receives no mass, although its score is
+finite. A provider that accepts a Boolean mask must preserve this contract. Multiplying the weights
+by the value vectors then keeps the blocked value from contributing through that attention edge.
+Causality of a whole model also depends on its other paths, such as convolutions and any unmasked
+attention layers.
 
-## Finite Sentinels And Attention Leakage
+## Finite Sentinels
 
-Run the same scores through an ordinary softmax after substituting a sentinel, and look at the
-weight the model gives to a position it isn't allowed to see. We scale the first number by
-$`10^{12}` because `Repr Float` prints six decimals and the leak is smaller than that:
+The same scores, with a sentinel substituted and an ordinary softmax applied, give a small weight to
+a position the query may not see. The first number is scaled by $`10^{12}` because `Repr Float`
+prints six decimals and the leak is smaller than that:
 
 ```lean (name := bsMaskLeak)
 -- Scale the tiny blocked weight so six-decimal formatting
@@ -527,29 +539,29 @@ def bsSentinel (m : Float) : Tensor Float [3, 3] :=
 (0.034425, 0.000000, 0.000000)
 ```
 
-With a sentinel of $`-30` the future token still receives about $`3.4\times10^{-14}` of the
-attention mass. A comparison with a tolerance larger than this leak would miss it. That nonzero
-weight can violate exact independence from a future value, so a theorem claiming that independence
-would need additional hypotheses or a different masking definition. With a sentinel of $`-10^{30}`
-the exponential underflows and the leak becomes exactly zero in this evaluation, but that result
-depends on the floating-point format and scores, while the hard-mask definition sets blocked
+With a sentinel of $`-30`, the future token still receives about $`3.4\times10^{-14}` of the
+attention mass, and a comparison with a larger tolerance would miss it. Because the weight is
+nonzero, the output is not exactly independent of the future value, so a theorem claiming that
+independence would need extra hypotheses or a different masking definition. With a sentinel of
+$`-10^{30}` the exponential underflows and the leak is exactly zero in this evaluation, but that
+depends on the floating-point format and the scores, whereas the hard-mask definition sets blocked
 numerators to zero directly.
 
 ## Fully Blocked Rows
 
-A padded sequence can produce a query row whose every key is blocked, and in that case subtracting
-the row maximum from equal sentinel values leaves zeros, so their exponentials don't underflow.
-Hard masking defines the row to be zero:
+Padding can produce a query row in which every key is blocked. Subtracting the row maximum from
+equal sentinel values then leaves zeros, whose exponentials don't underflow. Hard masking defines
+the row to be zero:
 
 ```lean (name := bsMaskEmpty)
 -- A fully blocked row distinguishes hard masking from equal
 -- finite sentinels.
-#eval Softmax.hardMasked bsScores
-  (Attention.allFalseMask 3 3)
+#eval Softmax.innermost bsScores
+  (some (Tensor.full [3, 3] false))
 
 #eval Tensor.softmax
   (Tensor.zipWith (fun s ok => if ok then s else -1.0e30)
-    bsScores (Attention.allFalseMask 3 3))
+    bsScores (Tensor.full [3, 3] false))
   ⟨1, Nat.one_lt_two⟩
 ```
 ```leanOutput bsMaskEmpty (whitespace := lax)
@@ -559,75 +571,77 @@ Hard masking defines the row to be zero:
 [[0.333333, 0.333333, 0.333333], [0.333333, 0.333333, 0.333333], [0.333333, 0.333333, 0.333333]]
 ```
 
-The second result distributes attention over three forbidden keys. Every sentinel equals the row
-maximum, every shifted exponent is $`\exp(0)=1`, and normalization divides by three. Its weights
-are ordinary finite numbers, so a numerical-validity check wouldn't detect the masking error.
+The second result spreads attention uniformly over three forbidden keys: every sentinel equals the
+row maximum, every shifted exponent is $`\exp(0)=1`, and normalization divides by three. The
+weights are ordinary finite numbers, so a check for NaN or infinity wouldn't detect the error.
 
-The all-false case tests a different part of the definition from the ordinary causal triangle,
-because a causal row has at least its diagonal entry available while a fully blocked row has no
-valid normalization mass. Defining its result as zero gives the caller a specific behavior for
-padding and empty visibility. It also avoids treating three equally forbidden keys as three equally
-plausible keys. A parity fixture should include this case because ordinary triangular examples
-wouldn't expose the sentinel implementation's uniform-row behavior.
+The all-false case exercises a different part of the definition from the causal triangle. A causal
+row always has its diagonal entry available, while a fully blocked row has no mass to normalize.
+Defining its result as zero gives padding and empty visibility a specified behavior, instead of
+treating three equally forbidden keys as three equally plausible ones. A parity test should include
+this case, because triangular examples don't expose the uniform rows of the sentinel version.
 
-## Exact Zero Over The Reals
+## Exact Zero over the Reals
 
-All the evaluations above use one score matrix and one dtype, while the general specification
-states that every strict-future coordinate of a causal attention matrix is zero, over the reals
-where $`\exp` has its usual laws:
+The evaluations above use one score matrix and one dtype. The general specification states that
+every strict-future coordinate of a causal attention matrix is zero, over the reals, where
+$`\exp` has its usual laws:
 
 ```lean (name := bsMaskThm)
 -- Instantiate the general future-zero theorem at three
 -- tokens and a zero score tensor.
 open Softmax in
 example (i j : Fin 3) (hij : i.val < j.val) :
-    Tensor.get2 (Softmax.hardMasked
-      (α := ℝ) 0 (Attention.causalMask 3)) i j = 0 :=
-  hardMasked_causalMask_eq_zero 0 i j hij
+    Tensor.get2 (Softmax.innermost
+      (α := ℝ) 0 (some (Attention.causalMask 3))) i j = 0 :=
+  innermost_causalMask_eq_zero 0 i j hij
 ```
 
-`hardMasked_causalMask_eq_zero` in
-{src "TorchLean/NN/Attention/CausalMask.lean"}[`CausalMask.lean`] is stated for every
-sequence length, every score tensor, and every strict-future pair, so the instance above needs no
-tactic block beyond naming it. Its proof applies the general blocked-coordinate lemma to the causal
-mask. That lemma handles the empty-row branch and simplifies the zero numerator through real
-division, without relying on an exponential underflowing. A capsule on any provider is then
-measured against this specification rather than against another implementation's tolerance.
+`innermost_causalMask_eq_zero` in
+{src "TorchLean/NN/Attention/CausalMask.lean"}[`CausalMask.lean`] holds for every sequence
+length, every score tensor and every strict-future pair, so the instance above is just its
+application. The proof applies the general blocked-coordinate lemma to the causal mask; that lemma
+handles the empty-row branch and simplifies the zero numerator through real division, without any
+appeal to an exponential underflowing. A capsule on any provider is measured against this
+specification, not against another implementation's tolerance.
 
 # Contract Checks
 
-Planning and acceptance are separate steps. Planning finds capsules for graph operations. Auditing
-turns their contract fields into obligation reports. Then the evidence check classifies those
-reports under an `AssurancePolicy`, and execution acceptance also rechecks the full `KernelPolicy`.
+Planning and acceptance are separate steps. Planning finds capsules for the operations, auditing
+turns their contract fields into obligation reports, and the evidence check classifies those
+reports under an `AssurancePolicy`. Acceptance for execution also rechecks the full `KernelPolicy`.
 
-One path runs through the implementation:
+The steps in the implementation are:
 
-1. `Availability` states the devices and providers declared for planning. Eager execution performs
-   the separate linked-library and hardware probes before launching a kernel.
+1. `Availability` states the devices and providers declared for planning, and drops capsules that
+   a recorded device check refuses on the linked backend (`Availability.admitsCapsule`). Eager
+   execution performs the separate linked-library and hardware probes before launching a
+   kernel.
 2. `Registry` supplies the implementation tables, and `Planner` chooses one `PlannedKernel` for
-   each operator among the capsules the tables offer for it. Together these choices form a
+   each operator among the capsules the tables offer for it. These choices form a
    `KernelPlan`. For a graph, `IR.Graph.plan` plans one capsule for the operator of each
    runtime-relevant node, and `Grouping` coalesces adjacent nodes served by the same capsule.
 3. `Audit` reads the four contract descriptors of each selected capsule off the plan
    (`PlannedKernel.contracts`) and reports whether any of them is trusted external
-   (`KernelPlan.hasTrustedExternal`).
+   (`KernelPlan.isUsingTrustedExternal`).
 4. `KernelPlan.checkContracts policy` filters the obligations whose evidence the policy does not
    accept. Its result is a `Check`: `accepted`, or `rejected` with the failing
-   `ObligationReport`s. The complete acceptance gate also checks policy compatibility. Eager
+   `KernelObligation`s. The complete acceptance gate also checks policy compatibility. Eager
    execution receives an `AcceptedKernel` for each operation, and graph planning produces an
    `AcceptedGraphKernelPlan` that a graph executor could consume. Nothing in the runtime executes
    from this graph metadata.
 5. An eager session runs the selected capsule with the implementation of its provider and device:
-   the operator's rule on the CPU tape for a reference CPU capsule, or the operator's
-   `LibTorch.Kernel.ofOp` entry on the CUDA tape for a LibTorch CUDA capsule, whose own capsule must
-   name the same operator, provider, and device (`KernelCapsule.implements`). For any other
-   capsule, execution fails before entering a different provider's code.
+   the operator's rule on the CPU tape for a reference CPU capsule, or, on the GPU tape, the
+   operator's `LibTorch.OpKernel.ofOp` entry for a LibTorch capsule and its
+   `LibTorch.OpKernel.generated` entry for a generated one. The entry's own capsule must name the
+   same operator, provider and device (`KernelCapsule.isImplementationOf`). For any other capsule,
+   execution fails before entering a different provider's code.
 6. `Report` renders providers, trust levels, VJP modes, reduction policies, and per-obligation
    evidence for logs and benchmark records.
 
-To isolate the evidence check, make a teaching capsule whose forward-value evidence is an
-assumption. Its other descriptors come from the LibTorch capsule of `bsMatmul`. This is a
-deliberately constructed diagnostic plan, not a new provider or an executable selection:
+To isolate the evidence check, take a capsule whose forward-value evidence is an assumption and
+whose other descriptors come from the LibTorch capsule of `bsMatmul`. This is a constructed
+diagnostic plan, not a new provider or an executable selection:
 
 ```lean (name := bsCheck)
 -- Change one evidence field, then hold the plan fixed.
@@ -661,58 +675,55 @@ checked: rejected demo.assumed_matmul value
 external: accepted
 ```
 
-One obligation out of four fails, and the report names which one: the forward value. Shape and
-layout still have runtime guards, and the VJP still names its regression suite. Accepting
-`external` permits the demonstration assumption while retaining those other obligations.
-The contract of the matmul entry of `LibTorch.Kernel.ofOp` uses test-suite evidence for its forward
-value. The example changes that field to expose the policy boundary.
+One obligation out of four fails, and the report names it: the forward value. Shape and layout
+still have runtime guards, and the VJP still names its regression suite, so the `external` policy
+accepts the assumption while keeping the other obligations. The real contract of the matmul entry
+of `LibTorch.OpKernel.ofOp` has test-suite evidence for its forward value; the example changes that
+field to expose the policy boundary. Neither result is a numerical comparison, since the example
+only checks which evidence classes the policy permits.
 
-Before it runs an implementation, the eager runtime selects an accepted capsule for each operator
+Before running an implementation, the eager runtime selects an accepted capsule for each operator
 it records and keeps the first acceptance of each capsule name for its report. It then runs the
-implementation of the selected provider and device, or fails if none is linked. A reported
-selection is therefore not a record of completed calls. Inspection tools can also retain rejected
-graph plans and explain why they failed.
+implementation of the selected provider and device, or fails if none is linked, so a reported
+selection is not a record of completed calls. Inspection tools can also keep rejected graph plans
+and explain why they failed.
 
-`AcceptedKernel` carries a proof that `PlannedKernel.acceptable policy = true`. This gate checks
-operation identity, forward support, contract alignment, trust, provider, device, VJP mode, and
-evidence. `AcceptedGraphKernelPlan` carries the corresponding result for the groups derived from
-its stored graph plan. A diagnostic plan alone does not authorize execution: these accepted values
-require the complete gate to succeed.
+`AcceptedKernel` carries a proof that `PlannedKernel.isAcceptable policy = true`. This gate checks
+operation identity, forward support, contract alignment, trust, provider, device, VJP mode and
+evidence, and `AcceptedGraphKernelPlan` carries the corresponding result for the groups derived from
+its stored graph plan. A diagnostic plan alone doesn't authorize execution, since these accepted
+values require the complete gate to succeed.
 
 `AssurancePolicy` has one field, `allowTrustedExternal`. The `checked` policy leaves it false and
-admits shared definitions, runtime guards, test suites, and `notApplicable`, while the `external`
-policy sets it true and also admits trusted boundaries. That one record decides which capsules the
+admits shared definitions, runtime guards, test suites and `notApplicable`. The `external` policy
+sets it true and also admits trusted boundaries. This one record decides both which capsules the
 planner may select (by trust level) and which evidence the selected capsules may rely on (by
-evidence kind), and `IR.Graph.accept` uses the profile's configured policy for both steps.
-Diagnostic evidence checks, such as `bsCheck`, can deliberately compare policies without producing
-an executable accepted value. Provider preference chooses between admissible implementations, but
-the evidence check is a separate filter: asking for a provider can't override an obligation's
-rejected evidence.
+evidence kind), and `IR.Graph.accept` uses the profile's policy for both. Diagnostic checks such as
+`bsCheck` compare policies without producing an executable accepted value. Provider preference
+chooses among admissible implementations, and the evidence check is a separate filter: asking for a
+provider can't override an obligation's rejected evidence.
 
-The evidence check accepts exactly when the filtered list of rejected obligations is empty. What it
-establishes is that every selected capsule rests on the evidence classes the caller agreed to. It
-doesn't establish the numerical correctness of any kernel, and no registered capsule claims a
-proof. Its sources are {src "TorchLean/NN/Backend/Audit.lean"}[`Audit.lean`] and
+The evidence check accepts exactly when the list of rejected obligations is empty. It establishes
+that every selected capsule rests on evidence classes the caller agreed to. It doesn't establish the
+numerical correctness of any kernel, and no registered capsule claims a proof. The sources are
+{src "TorchLean/NN/Backend/Audit.lean"}[`Audit.lean`] and
 {src "TorchLean/NN/Backend/ContractCheck.lean"}[`Check.lean`].
 
-At the FFI boundary, the maintained CUDA wrappers also perform concrete checks. Convolution and
+At the FFI boundary, the maintained GPU wrappers also perform concrete checks. Convolution and
 pooling validate rank and dimension conversion, nonzero strides, representable element counts,
-buffer lengths, and operation-specific domains such as finite nonzero smooth-max $`\beta` after
-conversion to Float32 (the C++ adapter repeats critical size and overflow checks). These guards
-prevent malformed calls, and they complement a mathematical value-refinement argument without
-replacing it.
+buffer lengths and operation-specific domains, such as a finite nonzero smooth-max $`\beta` after
+conversion to Float32, and the C++ adapter repeats the critical size and overflow checks. These
+guards prevent malformed calls. They complement a mathematical value-refinement argument and don't
+replace it.
 
-Capsules record reduction order and layout claims but have no scalar-type field. Which arithmetic
-and buffer format actually execute is determined by the runtime configuration and native conversion
-checks, and a capsule label alone doesn't certify their relationship.
+Capsules record reduction order and layout but have no scalar-type field. Which arithmetic and
+buffer format actually execute is determined by the runtime configuration and the native conversion
+checks, and a capsule label alone doesn't certify how they relate.
 
-Neither `bsCheck` result reports a numerical comparison: that example only checks which evidence
-classes the policy permits.
+# The Device in the Model API
 
-# Runtime Configuration
-
-The model API stays independent of these implementation details. Every device uses the same
-builder, and the device is an ordinary argument:
+The model API doesn't depend on these implementation details. Every device uses the same builder,
+and the device is an ordinary argument:
 
 ```lean (name := bsRuntime)
 -- Changing the device does not alter the builder's input
@@ -722,39 +733,45 @@ def bsModel : nn.Builder (nn.Sequential [4] [1]) :=
 
 def bsTrainer (device : Backend.Device) :=
   Trainer.create bsModel
-    { objective := mse
+    { objective := .mse
       optimizer := optim.adam { lr := 0.01 }
-      device := device }
+      backend := .maintained device }
 
 #check bsTrainer cuda
 ```
 ```leanOutput bsRuntime (whitespace := lax)
 bsTrainer cuda : Trainer [4] [1]
+  { backend := Selection.maintained cuda,
+    optimizer := optim.adam { lr := 1e-2 },
+    objective := autograd.Model.Loss.mse }.target
 ```
 
-On every device the trainer's type is `Trainer [4] [1]`: the device isn't part of the model's
-interface, so switching it can't change which inputs the model accepts. It's the same for a bare
-runtime configuration:
+The type's third index is the trainer's target, which Lean prints as the `target` field of the
+configuration. On every device that field keeps its default, `.value [1]`, a target tensor of the
+output's shape, which is also the default of the index. The trainer's type is therefore
+`Trainer [4] [1]` on every device: the device isn't part of the model's interface, and switching
+it can't change which inputs the model accepts. The same holds for a bare runtime configuration:
 
 ```lean (name := bsConfig)
--- Projecting a configuration field performs no runtime
+-- Reading a configuration's device performs no runtime
 -- compatibility check.
-#eval ({ device := cuda : Session.Config }).device.cliName
+#eval ({ backend := .maintained cuda :
+    Session.Config }).device.cliName
 ```
 ```leanOutput bsConfig
 "cuda"
 ```
 
-This block only projects a field from the configuration and doesn't validate or execute it. A build
-without LibTorch rejects this request when the session opens.
+This block reads the configuration's device without validating or executing it. A build without
+LibTorch rejects the request when the session opens.
 
-# Graph Kernel Planning
+# Planning a Graph
 
-The earlier examples planned a flat list of operators. Graph-level planning (`IR.Graph.plan`) plans
-the registered operator of each node and also records source node identities: some nodes need no
-kernel, and adjacent selections with the same capsule can share one audit row. Each planned kernel
-names its node and the wire record of its operator (printed below by its tag). Lower the model to
-the canonical verification IR and inspect its plan. This plan is diagnostic: eager execution
+The earlier examples planned a flat list of operators. Graph planning (`IR.Graph.plan`) plans the
+registered operator of each node and records the source node identities, since some nodes need no
+kernel and adjacent selections of the same capsule can share one audit row. Each planned kernel
+names its node and the wire record of its operator, printed below by its tag. Here the model is
+lowered to the graph IR and its plan inspected. The plan is diagnostic, since eager execution
 selects an implementation per operator.
 
 ```lean (name := bsGraphPlan)
@@ -764,7 +781,8 @@ def bsBuilt : nn.Sequential [4] [1] :=
   nn.build 2026 bsModel
 
 def bsGraph : Except String IR.Graph :=
-  (Verification.lowerForwardToIR (α := Float) bsBuilt
+  (IR.lowerForward
+    (nn.Sequential.forward bsBuilt (α := Float))
     (nn.initialState bsBuilt)).map (·.graph)
 
 #eval show IO Unit from do
@@ -780,43 +798,31 @@ def bsGraph : Except String IR.Graph :=
       -> {k.capsule.name}"
 ```
 ```leanOutput bsGraphPlan (whitespace := lax)
-nodes 18, planned 13
-  1 reshape -> reference.reshape
-  3 permute -> reference.permute
-  4 matmul -> reference.matmul
-  6 broadcast -> reference.broadcast
-  7 add -> reference.add
-  8 reshape -> reference.reshape
-  9 relu -> reference.relu
-  10 reshape -> reference.reshape
-  12 permute -> reference.permute
-  13 matmul -> reference.matmul
-  15 broadcast -> reference.broadcast
-  16 add -> reference.add
-  17 reshape -> reference.reshape
+nodes 8, planned 3
+  3 linear -> reference.linear
+  4 relu -> reference.relu
+  7 linear -> reference.linear
 ```
 
-The plan has thirteen kernels for eighteen nodes. Its five missing nodes are the input and the four
-weight and bias constants: `input` and `const` nodes plan nothing (nor does a `detach` node, which
-`Graph.check` has checked against its parent). A constant weight tensor is data the executor
-already holds and needs no operation kernel.
+The plan has three kernels for eight nodes. The five other nodes are the input and the four weight
+and bias constants: `input` and `const` nodes plan nothing, and neither does a `detach` node, which
+`Graph.check` has checked against its parent. A constant weight tensor is data the executor already
+holds, and it needs no kernel.
 
-Every kernel here came from the `reference.*` family, because `Profile.checkedCPU` declares CPU
-availability and the reference table is the only one offering CPU capsules. Under a CUDA profile,
-the same graph selects LibTorch capsules for the same operations, and the audit rows change
-accordingly while the graph does not.
+Every kernel here comes from the `reference.*` family, because `Profile.checkedCPU` declares CPU
+availability and the reference table is the only one with CPU capsules. Under a GPU profile the
+same graph selects LibTorch capsules for the same operations; the audit rows change and the graph
+doesn't.
 
-In the node list, a vector linear layer turns into ordinary tensor operations. A reshape introduces
-a batch axis, a transpose presents the stored weights in matrix-product orientation, and a
-broadcast aligns the bias with the result. The next reshape removes that batch axis. Those
-operations are part of the plan even though the user wrote one `nn.linear`. Four constants retain
-the model's two weight matrices and two biases. Reading the plan at this level helps locate where a
-provider gap arises without changing the model's public shape interface.
+Each `nn.linear` is one `linear` node, reading its weight, its bias and its input, and one kernel of
+the plan, at any leading shape of the input. The four constants hold the model's two weight
+matrices and two biases. Reading the plan at this level locates a provider gap without touching the
+model's shape interface.
 
-## Kernel Groups In Audit Reports
+## Kernel Groups
 
-Adjacent nodes that selected the same capsule for the same operation are collected into one
-`KernelGroup`. The lowered MLP graph contains no such adjacent pair:
+Adjacent nodes that selected the same capsule for the same operation form one `KernelGroup`. The
+lowered MLP graph has no such adjacent pair:
 
 ```lean (name := bsGroups)
 -- Count audit groups separately from the kernels
@@ -834,25 +840,15 @@ Adjacent nodes that selected the same capsule for the same operation are collect
     IO.println s!"  {gr.nodeIds} {gr.op.tag}"
 ```
 ```leanOutput bsGroups (whitespace := lax)
-kernels 13, groups 13
-  #[1] reshape
-  #[3] permute
-  #[4] matmul
-  #[6] broadcast
-  #[7] add
-  #[8] reshape
-  #[9] relu
-  #[10] reshape
-  #[12] permute
-  #[13] matmul
-  #[15] broadcast
-  #[16] add
-  #[17] reshape
+kernels 3, groups 3
+  #[3] linear
+  #[4] relu
+  #[7] linear
 ```
 
-Thirteen kernels, thirteen groups. Lowering interleaves reshapes and transposes between the
-arithmetic, so no two neighbours ever agree on an operation. What grouping exists for is a graph
-that repeats one operation, and that's easy enough to write by hand:
+The two `linear` kernels select the same capsule, but the ReLU between them keeps them apart, so
+no two neighbours agree on an operation. Grouping matters for a graph that repeats one operation,
+such as this one written by hand:
 
 ```lean (name := bsChain)
 -- Consecutive identical ReLU contracts can share an audit
@@ -882,17 +878,17 @@ kernels 3, groups 1
   #[1, 2, 3] relu reference.relu
 ```
 
-Three ReLU nodes, three planned kernels, one audit row. What that row says is that nodes `1`, `2`,
-and `3` all rest on the same evidence. The module docstring in
-{src "TorchLean/NN/Backend/Grouping.lean"}[`Grouping.lean`] says it first: grouping "does not
-translate graph semantics, fuse operations, or claim that a group executes as one kernel launch."
-Three ReLU nodes still run as three operations. Fusing them would be a semantic rewrite, and a
-semantic rewrite needs a theorem of the kind {name}`Tensor.attention_online_eq` provides, not a
-grouping pass.
+Three ReLU nodes give three planned kernels and one audit row, and the row says that nodes `1`,
+`2` and `3` rest on the same evidence. As the module docstring of
+{src "TorchLean/NN/Backend/Grouping.lean"}[`Grouping.lean`] puts it, grouping "does not translate
+graph semantics, fuse operations, or claim that a group executes as one kernel launch." The three
+ReLU nodes still run as three operations. Fusing them would be a semantic rewrite, which needs a
+theorem of the kind {name}`Tensor.scaledDotProductAttention_online_eq` provides, not a grouping
+pass.
 
-## Accepted Plans And Policy Checks
+## Accepted Plans
 
-Contract checking a graph plan returns the accepted record, including its policy check:
+Checking the contracts of a graph plan returns the accepted record with its policy check:
 
 ```lean (name := bsAcceptGraph)
 -- Only the accepted branch carries evidence of the complete
@@ -914,61 +910,58 @@ Contract checking a graph plan returns the accepted record, including its policy
 ```
 ```leanOutput bsAcceptGraph (whitespace := lax)
 accepted under checked
-13 rows, distinct capsules:
-  reference.reshape
-  reference.permute
-  reference.matmul
-  reference.broadcast
-  reference.add
+3 rows, distinct capsules:
+  reference.linear
   reference.relu
 ```
 
-The `.accepted` constructor holds a proof of `groupedPlan.acceptable policy = true`. `acceptable`
+The `.accepted` constructor holds a proof of `groupedPlan.isAcceptable policy = true`, which
 rechecks operation identity, forward support, contract alignment, trust, provider, device, VJP
-ownership, and contract evidence for every grouped kernel. A graph executor can therefore require
-an `AcceptedGraphKernelPlan` and obtain that check from the argument, but the runtime doesn't
-execute from this record: graph planning and auditing are diagnostic, while eager execution selects
-and runs an implementation per operation.
+ownership and contract evidence for every grouped kernel. A graph executor can therefore require an
+`AcceptedGraphKernelPlan` and get that check from its argument. The runtime doesn't execute from
+this record, though: graph planning and auditing are diagnostic, and eager execution selects and
+runs an implementation per operation.
 
-The accepted report has thirteen rows but only six distinct capsule names. Reuse of a name means
-the same implementation contract serves several nodes, not that those nodes share a result or a
-launch. Grouping compares complete capsule records, including evidence and numerical policy, so
-identically named capsules with different obligations can't silently share an audit group. Because
-the source node identifiers are stored, a diagnostic can connect a rejected contract back to the
-particular graph operations that depended on it.
+The accepted report has three rows but two distinct capsule names. A repeated name means that one
+implementation contract serves several nodes, not that the nodes share a result or a launch.
+Grouping compares complete capsule records, evidence and numerical policy included, so capsules
+with the same name and different obligations can't share an audit group. Because the source node
+identifiers are stored, a diagnostic can trace a rejected contract back to the graph operations
+that depend on it.
 
-# Backend Evidence And Guarantees
+# What a Backend Report Establishes
 
 These statements have different strengths:
 
-- "the example ran on CUDA" reports an execution path
-- "CUDA matched the CPU reference on this test suite" reports finite parity evidence
+- "the example ran on the GPU" reports an execution path
+- "the GPU matched the CPU reference on this test suite" reports finite parity evidence
 - "the fused attention spec equals standard attention" cites a Lean semantic theorem
 - "the Lean composition over ATen primitives implements the attention spec" requires an
   implementation refinement argument
 - "this LibTorch build passed the attention tests" reports the tested cases and configuration,
   while the foreign implementation remains outside the Lean proof.
 
-A backend report records the selected provider and its declared evidence. Keep it beside a
-benchmark to identify the intended implementations, together with execution results, SDK version
-and runtime settings. On its own, the report doesn't establish that those implementations ran.
+A backend report records the selected providers and their declared evidence. Kept beside a
+benchmark, with the execution results, the SDK version and the runtime settings, it identifies the
+intended implementations. On its own it doesn't establish that those implementations ran.
 
-For example, a shape guard cannot justify a claim about attention's numerical result. Follow the
+A shape guard, for example, can't justify a claim about attention's numerical result. Follow the
 selected capsule's value obligation to its cited test or trusted boundary, then check what that
-evidence covers. The retained CUDA comparison of `max` and `min`, for instance, checks their
+evidence covers. The retained GPU comparison of `maximum` and `minimum`, for instance, checks their
 pullbacks bit for bit at ties, infinities, signed zeros and NaN operands, but their values on
-finite nonzero inputs only. At a NaN or a signed zero, the CUDA values rest on the adapter's
+finite nonzero inputs only. At a NaN or a signed zero, the GPU values rest on the adapter's
 construction of the IEEE 754-2019 maximum and minimum, not on that comparison.
 
-Read {ref "run-configuration"}[Choosing How A Model Runs] for the runtime API, and
-{ref "gpu-and-cuda"}[GPU and CUDA] for the native implementation details.
-{ref "runtime-approximation"}[Runtime Approximation] is where reduction order and Float32 rounding
-are related back to real-valued specifications. For platform commands and the profiles wired into
-the repository, see the [Installation page](https://lean-dojo.github.io/TorchLean/installation/).
+{ref "run-configuration"}[Run Configuration] documents the runtime API, and
+{ref "gpu-and-cuda"}[GPU Execution] the native implementation.
+{ref "runtime-approximation"}[Runtime Approximation] relates reduction order and Float32 rounding
+to real-valued specifications. The
+[Installation page](https://lean-dojo.github.io/TorchLean/installation/) lists the platform
+commands and the profiles wired into the repository.
 
 # References
 
-The framework whose tensor library supplies CUDA execution is {Informal.citet pytorch2019}[], the
+The framework whose tensor library supplies GPU execution is {Informal.citet pytorch2019}[], the
 fused attention algorithm is {Informal.citet flashattention2022}[], reverse-mode accumulation is
 surveyed by {Informal.citet baydin2018}[], and the proof-carrying-code approach used for comparison
 is {Informal.citet necula1997}[].

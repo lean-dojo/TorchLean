@@ -7,15 +7,16 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Arithmetic
-public import TorchLean.Verify.CROWN.Op.Imported
+public import TorchLean.NN.IR.Lowering
+public import TorchLean.Verify.CROWN.Op.ExecCROWN
 
 /-!
 # Arithmetic selection for bound propagation
 
 `withArithmetic` runs a bound-propagation computation under native `Float32` or the bit-level
 `ExecFloat.Binary 8 23` and rejects complex arithmetic. This module publicly imports the bound
-passes on imported graphs of `TorchLean.Verify.CROWN.Op.Imported`, and through it
-`TorchLean.NN.IR.Lowering`.
+passes of `TorchLean.CROWN.Op` and the lowering `TorchLean.NN.IR.Lowering`, whose lowered graph
+(`IR.LoweredGraph`) holds the operator graph and payload the passes take.
 -/
 
 @[expose] public section
@@ -30,10 +31,10 @@ whose instances supply directed endpoint operations (`BoundOps`) and nonlinear e
 division and square root (`NonlinearBoundOps`).
 
 The `.native` semantics runs `k` at `Float32` and `.ieee` at the bit-level `ExecFloat.Binary 8 23`.
-Complex arithmetic is refused with a user error, since a real-valued bound implementation would be
-invalid for it. Both choices land on the binary32 grid by different routes: `.native` widens each
-host result by one adjacent value (`instBoundOpsFloat32`), and `.ieee` rounds each operation down
-or up (`instBoundOpsBinary32`).
+Complex arithmetic is not supported: it throws a user error, since interval bounds over the reals
+say nothing about complex values. Both choices land on the binary32 grid by different routes:
+`.native` widens each host result by one adjacent value (`instBoundOpsFloat32`), and `.ieee` rounds
+each operation down or up (`instBoundOpsBinary32`).
 -/
 def withArithmetic
     (arithmetic : Arithmetic)

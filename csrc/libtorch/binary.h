@@ -1,7 +1,8 @@
 // Copyright (c) 2026 TorchLean. MIT license.
 #pragma once
 
-// NVRTC receives this bundled header in memory; execution never reads source files from disk.
+// NVRTC or hipRTC receives this bundled header in memory; execution never reads source files from
+// disk.
 namespace torchlean __attribute__((visibility("hidden"))) {
 inline constexpr char binary_cuda[] = R"CUDA(
 // Copyright (c) 2026 TorchLean. MIT license.
@@ -220,7 +221,15 @@ template<int E, int F, long long Bias, int Encoding> struct TLBinary {
         unsigned short r, a = (unsigned short)aWord, y = (unsigned short)bWord;
         if constexpr (Op == TLOperation::div) return false;
         else if constexpr (half) {
-#if __CUDA_ARCH__ >= 530
+#if defined(__HIP_DEVICE_COMPILE__)
+          // CDNA's v_add_f16 and v_mul_f16 round once to nearest even and keep subnormals.
+          _Float16 p, q, s;
+          __builtin_memcpy(&p, &a, 2);
+          __builtin_memcpy(&q, &y, 2);
+          if constexpr (Op == TLOperation::add) s = p + q;
+          if constexpr (Op == TLOperation::mul) s = p * q;
+          __builtin_memcpy(&r, &s, 2);
+#elif __CUDA_ARCH__ >= 530
           if constexpr (Op == TLOperation::add)
             asm("add.rn.f16 %0, %1, %2;" : "=h"(r) : "h"(a), "h"(y));
           if constexpr (Op == TLOperation::mul)

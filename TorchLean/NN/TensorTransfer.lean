@@ -7,17 +7,22 @@ Authors: TorchLean Team
 module
 
 public import FloatLib.Floats.Formats.IEEE754.Native
-public import TorchLean.CUDA.LibTorch.Trusted
+public import TorchLean.CUDA.LibTorch.DType
 public import TorchLean.Tensor.Datatype
 public import TorchLean.CUDA.Kernel.Scalar
+public import TorchLean.Tensor.HalfPrecision
 
 /-!
 # Runtime Tensor Transfer
 
 Backend-neutral conversion between executable tensors and the host `Float` representation used at
-native runtime boundaries. `Float` and `Float32` map to native float64 and float32 tensors. A scalar
-with a configured encoding (`Kernel.Scalar`) moves as its packed words, and any other scalar
-stays on CPU.
+native runtime boundaries. `Float`, `Float32`, `Native.Half` and `Native.BFloat16` map to native
+float64, float32, float16 and bfloat16 tensors; the three narrower formats get their conversions
+and instances from one command, `native_transfer`. A scalar with a configured encoding
+(`Kernel.Scalar`) moves as its packed words, and any other scalar stays on CPU.
+`TensorTransfer.bufferPlan` chooses the buffer of a transfer before any data moves, and
+`TensorTransfer.devicePlan?` the buffer on the GPU tape, which sessions, custom kernels and
+recordings read to choose their tape (`Session.Config.tapeDevice`).
 -/
 
 @[expose] public section
@@ -32,14 +37,14 @@ Conversion between an executable scalar type and the host `Float` representation
 runtime boundaries.
 
 Native transfer and host inspection are separate operations. A scalar can let `readFloatTensor`
-show every element as a `Float` while `toFloatTensor` refuses a native transfer, as the configured
+show every element as a `Float` while `toFloatTensor` rejects a native transfer, as the configured
 binary32 instance does.
 -/
 class TensorTransfer (α : Type) [Storage α] where
   /-- Native dtype, when this carrier can use the native tensor runtime. The default `none` keeps
   custom scalar types on CPU, so they are never narrowed through `Float`. Device availability is
   checked separately, and the dtype does not certify native arithmetic. -/
-  dtype? : Option LibTorch.Dtype := none
+  dtype? : Option LibTorch.DType := none
   /-- Lossless configured encoding for custom arithmetic on the tape. A byte encoding alone does not
   make a scalar usable by native tensor kernels or optimizers. -/
   encoding? : Option (Kernel.Scalar α) := none
@@ -49,26 +54,85 @@ class TensorTransfer (α : Type) [Storage α] where
   ofFloatTensor : {s : Shape} → Tensor Float s → IO (Tensor α s)
   /-- Convert one scalar to the host representation used by native runtimes. -/
   toFloat : α → IO Float
-  /-- Read a tensor as `Float` values for host-side inspection, separate from native transfer. -/
+  /-- Read a tensor as host `Float` values, at every shape alike and separate from native
+  transfer: for inspection and for the frozen inputs of CUDA entries. The configured instance
+  reads exactly, NaN payloads aside, where its format embeds in binary64, and throws otherwise. -/
   readFloatTensor : {s : Shape} → Tensor α s → IO (Tensor Float s) := toFloatTensor
+  /-- Row-major `Float` values for a native upload, produced in one pass over the storage. The
+  default leaves the upload to `toFloatTensor` followed by flattening, which builds an
+  intermediate `Float` tensor first. -/
+  toFloatArray? : Option ({s : Shape} → Tensor α s → FloatArray) := none
+  /-- Whether a CUDA run may keep a parameter's initial binary64 values unconverted until first
+  used (`Param.Residency.source`): `ofFloatTensor` rounds every entry with the scalar's
+  `FromFloat.ofFloat` to nearest, and uploading binary64 values to `dtype?` stores the words of
+  uploading their conversion. Only the stock binary32 and binary64 instances set it; the second
+  half is tested (`TorchLean.Test.CUDA.Initialization`), not proved. -/
+  deferredInitial : Bool := false
 
-/-- Whether a scalar has a native tape representation. Device availability is checked separately. -/
-def TensorTransfer.supportsGPU {α : Type} [Storage α] [TensorTransfer α] : Bool :=
-  (TensorTransfer.dtype? (α := α)).isSome
+/-- The device buffer that holds a tensor of `α`. -/
+inductive BufferPlan (α : Type) where
+  /-- The packed words of a configured binary format, copied without conversion. -/
+  | encoded (scalar : Kernel.Scalar α) (format : FloatFormat)
+  /-- `Float` values, each rounded once to a native dtype. -/
+  | native (dtype : LibTorch.DType)
 
-/-- Whether custom arithmetic can retain this scalar's configured words on the GPU tape. -/
-def TensorTransfer.supportsEncodedGPU {α : Type} [Storage α] [TensorTransfer α] : Bool :=
+/-- The dtype of the buffer, `encoded` for configured words. -/
+def BufferPlan.dtype {α : Type} : BufferPlan α → LibTorch.DType
+  | .encoded .. => .encoded
+  | .native dtype => dtype
+
+/-- The configured format of the buffer, if it holds packed words. -/
+def BufferPlan.format? {α : Type} : BufferPlan α → Option FloatFormat
+  | .encoded _ format => some format
+  | .native _ => none
+
+/--
+The buffer that holds a tensor of `α` when a transfer requests the dtype `dtype?`, chosen before
+any data moves. Without a request the transfer is lossless: a scalar with a configured binary
+encoding keeps its packed words, and a scalar with a native dtype uses it. A request for another
+native dtype rounds each value of a native scalar once to it, as the compute dtype of a
+mixed-precision session does. A request that would convert configured words, a request for
+configured words of a scalar without them, and every transfer of a scalar with neither
+representation are rejected.
+-/
+def TensorTransfer.bufferPlan (α : Type) [Storage α] [TensorTransfer α]
+    (dtype? : Option LibTorch.DType := none) : Except String (BufferPlan α) :=
+  let native : Except String (BufferPlan α) :=
+    match TensorTransfer.dtype? (α := α), dtype? with
+    | none, _ | some .encoded, _ =>
+        .error "torch: this scalar has no native tensor representation; run it on CPU"
+    | some _, some .encoded =>
+        .error "torch: this scalar has no configured words to store as `encoded`"
+    | some source, request => .ok (.native (request.getD source))
   match TensorTransfer.encoding? (α := α) with
-  | some scalar => match scalar.precision with
-    | .binary _ => scalar.precision.supportsGPU
-    | .native _ => false
-  | none => false
+  | some scalar => match scalar.precision, dtype? with
+    | .binary format, none | .binary format, some .encoded => .ok (.encoded scalar format)
+    | .binary _, some dtype =>
+        .error s!"torch: configured words move without conversion; the dtype {repr dtype} \
+          requested for them is refused"
+    | .native _, _ => native
+  | none => native
 
-/-- Native dtype required at a transfer boundary. A carrier without one must stay on CPU. -/
+/--
+The buffer that holds a tensor of `α` on the GPU tape, or `none` when `α` stays on the CPU: the
+lossless `bufferPlan`, kept for packed words only when the device supports their format
+(`Kernel.ScalarFormat.isSupportedOnGPU`). Device availability is checked separately, and a plan does
+not certify native arithmetic: native kernels and optimizers do not read configured words.
+-/
+def TensorTransfer.devicePlan? (α : Type) [Storage α] [TensorTransfer α] :
+    Option (BufferPlan α) :=
+  match bufferPlan α with
+  | .ok (.encoded scalar format) =>
+      if scalar.precision.isSupportedOnGPU then some (.encoded scalar format) else none
+  | .ok plan => some plan
+  | .error _ => none
+
+/-- The dtype of the GPU tape's buffers of `α` (`devicePlan?`): its native dtype, or `encoded` for
+configured words. A carrier without a device plan must stay on CPU. -/
 def TensorTransfer.dtype {α : Type} [Storage α] [TensorTransfer α] :
-    IO LibTorch.Dtype :=
-  match TensorTransfer.dtype? (α := α) with
-  | some dtype => pure dtype
+    IO LibTorch.DType :=
+  match devicePlan? α with
+  | some plan => pure plan.dtype
   | none => throw <| IO.userError
       "torch: this scalar has no native tensor representation; run it on CPU"
 
@@ -78,21 +142,60 @@ instance (priority := 1000) : TensorTransfer Float where
   toFloatTensor := fun tensor => pure tensor
   ofFloatTensor := fun tensor => pure tensor
   toFloat := pure
+  -- A `Float` tensor is stored as a row-major `FloatArray` already.
+  toFloatArray? := some fun tensor => tensor.buffer
+  deferredInitial := true
 
-/-- Native binary32 transfers preserve the runtime's float32 wire representation. -/
-instance (priority := 1000) : TensorTransfer Float32 where
-  dtype? := some .float32
-  toFloatTensor := fun tensor => pure (Tensor.map Float32.toFloat tensor)
-  ofFloatTensor := fun tensor => pure (Tensor.map Float.toFloat32 tensor)
-  toFloat := fun x => pure x.toFloat
+/--
+`native_transfer τ dtype round widen ofName toName flatName deferred` declares, for a scalar `τ`
+that the native dtype `dtype` holds exactly, three conversions and an instance: `ofName` rounds
+every binary64 entry of a tensor once to `τ` with `round`, `toName` widens every entry exactly
+with `widen`, `flatName` lists the widened entries in row-major order, read once from the
+storage, and `TensorTransfer τ` uses them. `deferred` is `TensorTransfer.deferredInitial`.
+
+The conversions are top-level definitions with both scalar types fixed, which the compiler turns
+into one loop over the two storages. The same map written inside an instance, or in code generic
+in the scalar, compiles to calls of the conversion and the storage operations through closures
+for every entry (read in the generated C; the cost was not measured).
+-/
+local macro "native_transfer " τ:term:max dtype:term:max round:term:max widen:term:max
+    ofName:ident toName:ident flatName:ident deferred:term:max : command =>
+  `(/-- Round every binary64 entry once to this native scalar, ties to even; values downloaded from
+    a buffer of its dtype are values of the scalar already, so for them the rounding is exact. -/
+    def $ofName {s : Shape} (tensor : Tensor Float s) : Tensor $τ s :=
+      Tensor.map $round tensor
+    /-- Widen every entry of this native scalar to binary64, exactly. -/
+    def $toName {s : Shape} (tensor : Tensor $τ s) : Tensor Float s :=
+      Tensor.map $widen tensor
+    /-- The widened entries in row-major order, read once from the storage. -/
+    def $flatName {s : Shape} (tensor : Tensor $τ s) : FloatArray :=
+      let values : Array $τ := tensor.buffer
+      values.foldl (fun output value => output.push ($widen value))
+        (FloatArray.emptyWithCapacity values.size)
+    /-- Native transfers of this scalar use ATen buffers of its dtype. Every value that is not a
+    NaN crosses with its bits, and a NaN crosses as a NaN. -/
+    instance (priority := 1000) : TensorTransfer $τ where
+      dtype? := some $dtype
+      toFloatTensor := fun tensor => pure ($toName tensor)
+      ofFloatTensor := fun tensor => pure ($ofName tensor)
+      toFloat := fun x => pure ($widen x)
+      toFloatArray? := some $flatName
+      deferredInitial := $deferred)
+
+native_transfer Float32 .float32 Float.toFloat32 Float32.toFloat
+  TensorTransfer.float32OfFloat TensorTransfer.floatOfFloat32 TensorTransfer.flattenFloat32 true
+native_transfer Native.Half .float16 Native.Half.ofFloat Native.Half.toFloat
+  TensorTransfer.halfOfFloat TensorTransfer.floatOfHalf TensorTransfer.flattenHalf false
+native_transfer Native.BFloat16 .bfloat16 Native.BFloat16.ofFloat Native.BFloat16.toFloat
+  TensorTransfer.bfloat16OfFloat TensorTransfer.floatOfBFloat16 TensorTransfer.flattenBFloat16 false
 
 /--
 Host-side conversion for a scalar with a configured encoding (`Kernel.Scalar`), which `encoding?`
 records. Transfer between configured words and native tensors throws in both directions.
 
-`toFloat` and `readFloatTensor` read back through `ExecFloat.Binary.toFloat`, exact except for NaN
-payloads, for a binary format whose words have the format's width, with `fracWidth` and
-`maxNormalExponent` at most binary64's and `minSubnormalExponent` at least binary64's. Other
+`toFloat` and `readFloatTensor` read back through `ExecFloat.Binary.toFloat`, for a binary format
+whose words have the format's width and whose values are binary64 values (`formatEmbedsIn`). The
+cast into binary64 is then exact except for NaN payloads (`cast_exact_of_formatEmbedsIn`). Other
 readback throws.
 -/
 instance (priority := 100) (α : Type) [Storage α] [Kernel.Scalar α] :
@@ -102,9 +205,7 @@ instance (priority := 100) (α : Type) [Storage α] [Kernel.Scalar α] :
     match Kernel.Scalar.precision (α := α) with
     | .binary format =>
         if h : Numeric.Word.width α = format.bitWidth then
-          if format.fracWidth ≤ FloatFormat.binary64.fracWidth ∧
-              FloatFormat.binary64.minSubnormalExponent ≤ format.minSubnormalExponent ∧
-              format.maxNormalExponent ≤ FloatFormat.binary64.maxNormalExponent then
+          if formatEmbedsIn format .binary64 then
             some fun x => ExecFloat.Binary.toFloat (format := format) (plan := .wide)
               (ExecFloat.Binary.ofModel ⟨(Numeric.Word.toBits x).cast h⟩)
           else none

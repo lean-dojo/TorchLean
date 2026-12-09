@@ -17,9 +17,11 @@ public import TorchLean.NN.Session.Random
 
 `Session.apply` records one registered operator on the session's tape: on the CPU tape with
 `Tape.apply` and the operator's rule in `Op.rule?`, on the CUDA tape with `LibTorch.Tape.apply` and
-the operator's entry in `LibTorch.Kernel.ofOp`. The session's device chose the tape when the session
-was created. The session's profile selects the backend capsule of the operator, and the capsule must
-name the provider and device of that tape. `atomic` records several operators as one
+the operator's entry in `LibTorch.OpKernel.ofOp`. It returns every output of the operator
+(`Port.Outs`): a reference to the node of its value output and the tensors of its index, Boolean or
+integer outputs (`Session.outputs`). The session's device chose the tape when the session was
+created. The session's profile selects the backend capsule of the operator, and the
+capsule must name the provider and device of that tape. `atomic` records several operators as one
 operation. `detach` records `Op.detach`, a reference that receives no gradient, on either tape
 without a capsule selection.
 
@@ -32,82 +34,53 @@ namespace TorchLean
 
 namespace Session
 
-/-- An argument of a registered operator in a session: a tensor reference for a value or detached
-port, the tensor itself for a frozen, index, Boolean or integer port. -/
-abbrev Arg (α : Type) [Storage α] : Port → Type :=
-  Port.Slot (TensorRef α) (fun s => Tensor α s) (TensorRef α)
-
-/-- The arguments of a list of ports, as nested pairs ending in `Unit`. -/
-abbrev Args (α : Type) [Storage α] : List Port → Type := List.TProd (Arg α)
-
 namespace Args
 
 variable {α : Type} [Storage α]
 
 /-- The identities of the tensor references, in port order. -/
-def identities : (ps : List Port) → Args α ps → Array (Option RefIdentity)
-  | [], () => #[]
-  | ⟨.value, _⟩ :: ps, (x, xs) => #[x.identity?] ++ identities ps xs
-  | ⟨.frozen, _⟩ :: ps, (_, xs) => identities ps xs
-  | ⟨.detached, _⟩ :: ps, (x, xs) => #[x.identity?] ++ identities ps xs
-  | ⟨.index _, _⟩ :: ps, (_, xs) => identities ps xs
-  | ⟨.bool, _⟩ :: ps, (_, xs) => identities ps xs
-  | ⟨.integer _ _, _⟩ :: ps, (_, xs) => identities ps xs
+def identities (ps : List Port) (args : Port.Args (TensorRef α) (Tensor α ·) ps) :
+    Array (Option RefIdentity) :=
+  ((Port.Args.refs (fun x => x.identity?) ps args).filterMap id).toArray
 
 /-- The parents on the CPU tape. -/
-def cpu : (ps : List Port) → Args α ps → Tape.Args α ps
-  | [], () => ()
-  | ⟨.value, _⟩ :: ps, (x, xs) => (x.id, cpu ps xs)
-  | ⟨.frozen, _⟩ :: ps, (x, xs) => (x, cpu ps xs)
-  | ⟨.detached, _⟩ :: ps, (x, xs) => (x.id, cpu ps xs)
-  | ⟨.index _, _⟩ :: ps, (x, xs) => (x, cpu ps xs)
-  | ⟨.bool, _⟩ :: ps, (x, xs) => (x, cpu ps xs)
-  | ⟨.integer _ _, _⟩ :: ps, (x, xs) => (x, cpu ps xs)
+def cpu (ps : List Port) (args : Port.Args (TensorRef α) (Tensor α ·) ps) :
+    Port.Args (fun _ => Nat) (Tensor α ·) ps :=
+  List.TProd.map (Port.Slot.map (fun x => x.id) (fun x => x) (fun x => x.id) (fun x => x)) ps args
 
-/-- A frozen tensor as host `Float`. A scalar goes through `TensorTransfer.toFloat`, the conversion
-used for the scalar attributes of native operations, and every other shape through
-`TensorTransfer.toFloatTensor`. -/
-def frozenFloat [TensorTransfer α] : (s : Shape) → Tensor α s → IO (Tensor Float s)
-  | .scalar, x => do pure (Tensor.scalar (← TensorTransfer.toFloat x.item))
-  | .dim _ _, x => TensorTransfer.toFloatTensor x
-
-/-- The parents on the CUDA tape, the frozen tensors converted in port order. -/
-def cuda [TensorTransfer α] : (ps : List Port) → Args α ps → IO (LibTorch.Args ps)
-  | [], () => pure ()
-  | ⟨.value, _⟩ :: ps, (x, xs) => do pure (x.id, ← cuda ps xs)
-  | ⟨.frozen, s⟩ :: ps, (x, xs) => do
-      let x ← frozenFloat s x
-      pure (x, ← cuda ps xs)
-  | ⟨.detached, _⟩ :: ps, (x, xs) => do pure (x.id, ← cuda ps xs)
-  | ⟨.index _, _⟩ :: ps, (x, xs) => do pure (x, ← cuda ps xs)
-  | ⟨.bool, _⟩ :: ps, (x, xs) => do pure (x, ← cuda ps xs)
-  | ⟨.integer _ _, _⟩ :: ps, (x, xs) => do pure (x, ← cuda ps xs)
+/-- The parents on the CUDA tape, the frozen tensors read as host `Float` in port order
+(`TensorTransfer.readFloatTensor`). -/
+def cuda [TensorTransfer α] (ps : List Port) (args : Port.Args (TensorRef α) (Tensor α ·) ps) :
+    IO (Port.Args (fun _ => Nat) (Tensor Float ·) ps) :=
+  List.TProd.mapM
+    (Port.Slot.mapM (fun x => pure x.id) (fun x => TensorTransfer.readFloatTensor x)
+      (fun x => pure x.id) (fun x => pure x)) ps args
 
 /-- The session's arguments of a model's call: a frozen reference is read with `getValue`, in port
 order, and every other argument is passed as it is. -/
 def ofPorts [TensorTransfer α] (session : Session α) (ps : List Port)
-    (args : PortArgs α (TensorRef α) (fun β _ s => Tensor β s) ps) : IO (Args α ps) :=
-  PortArgs.mapFrozen (m := IO) (F := fun s => Tensor α s) ps args
-    fun | .data x => pure x | .ref x => session.getValue x
+    (args : Port.Args (TensorRef α) (Port.FrozenArg (TensorRef α) (Tensor α ·)) ps) :
+    IO (Port.Args (TensorRef α) (Tensor α ·) ps) :=
+  List.TProd.mapM (Port.Slot.mapM (fun x => pure x)
+    (fun | .data x => pure x | .ref x => session.getValue x) (fun x => pure x)
+    (fun x => pure x)) ps args
 
 end Args
 
-/-- Record the registered operator `op`, with one value output, on the session's CPU tape with
-`Tape.apply` under the node name `name`. A failure leaves the tape unchanged. -/
+/-- Record the registered operator `op` on the session's CPU tape with `Tape.apply` under the
+node name `name`, and return its outputs: the id of the node of its value output and the tensors of
+the others. A failure leaves the tape unchanged. -/
 def recordApply {α : Type} [Storage α] [Context α] [Op.Capabilities α]
-    (s : Session α) {sh : Shape} {ins rest : List Port} (name : String)
-    (op : Op ins (.value sh :: rest)) (args : Tape.Args α ins) :
-    IO Nat :=
-  s.recordCPU fun t => keepTapeOnError t <|
-    (Tape.apply t name op args).map fun (t, id, _) => (t, id)
+    (s : Session α) {ins outs : List Port} (name : String) (op : Op ins outs)
+    (args : Port.Args (fun _ => Nat) (Tensor α ·) ins) : IO (Port.Outs (fun _ => Nat) outs) :=
+  s.recordCPU fun t => keepTapeOnError t (Tape.apply t name op args)
 
 /-- `recordCUDA` for a recording in `IO` that returns the tape it records on. The tape leaves the
 session's reference while `record` runs, so a recording that keeps no second reference appends in
 place. The returned tape is stored back and a failure in the result is rethrown. `record` must not
 throw, because the session would be left holding the empty tape put in its place. -/
-def recordCUDAIO {α : Type} [Storage α] (s : Session α)
-    (record : Tape LibTorch.SomeBuffer →
-      IO (Tape LibTorch.SomeBuffer × Result Nat)) : IO Nat := do
+def recordCUDAIO {α β : Type} [Storage α] (s : Session α)
+    (record : Tape LibTorch.SomeBuffer → IO (Tape LibTorch.SomeBuffer × Result β)) : IO β := do
   let taken ← s.tape.modifyGet fun
     | .cuda t => (some t, .cuda Tape.empty)
     | other => (none, other)
@@ -117,12 +90,13 @@ def recordCUDAIO {α : Type} [Storage α] (s : Session α)
   s.setCUDATape tape
   IO.ofExcept result
 
-/-- Whether the selected `capsule` for the operator named `tag` runs on the CUDA table (`true`, a
-LibTorch CUDA capsule) or on the reference CPU rules (`false`). A capsule of any other provider or
-device has no handler linked in this build, and the error lists the two that are. -/
+/-- Whether the selected `capsule` for the operator named `tag` runs on the CUDA tape (`true`, a
+LibTorch or generated CUDA capsule) or on the reference CPU rules (`false`). A capsule of any other
+provider or device has no handler linked in this build, and the error lists those that are. -/
 def runsOnCUDA (tag : String) (capsule : Backend.KernelCapsule) : Except String Bool :=
   if capsule.provider == .reference && capsule.device == .cpu then pure false
-  else if capsule.provider == .libTorch && capsule.device == .cuda then pure true
+  else if (capsule.provider == .libTorch || capsule.provider == .torchLean) &&
+      capsule.device == .cuda then pure true
   else throw <|
     s!"torch: `{tag}` selected capsule `{capsule.name}` " ++
       s!"({reprStr capsule.provider}/{capsule.device.cliName}), but no matching executable " ++
@@ -130,20 +104,28 @@ def runsOnCUDA (tag : String) (capsule : Backend.KernelCapsule) : Except String 
       s!"TorchLean reference CPU ({reprStr Backend.Provider.reference}/" ++
       s!"{Backend.Device.cpu.cliName}), " ++
       s!"LibTorch CUDA executor ({reprStr Backend.Provider.libTorch}/" ++
+      s!"{Backend.Device.cuda.cliName}), " ++
+      s!"generated CUDA kernels ({reprStr Backend.Provider.torchLean}/" ++
       s!"{Backend.Device.cuda.cliName})"
 
-/-- The CUDA entry of `op` for its selected LibTorch `capsule`. It fails when the tape holds buffers
-of a configured scalar format that the entry does not run, or when `op` has no entry or its entry
-has no capsule. It also fails when the entry's own capsule does not implement the selected one
-(`implements`). -/
-def cudaEntry {α : Type} [Storage α] (s : Session α) {ins outs : List Port}
+/-- The CUDA entry of `op` for its selected `capsule`: `LibTorch.OpKernel.generated op` for a
+generated capsule (provider `torchLean`) and `LibTorch.OpKernel.ofOp op` otherwise. It fails when
+the session records on the CPU, when `α` is stored on the GPU as packed words of a configured
+binary format (`TensorTransfer.devicePlan?` is `.encoded`) that the entry does not support, or
+when `op` has no entry or its entry has no capsule. It also fails when the entry's own capsule
+does not implement the selected one (`isImplementationOf`). The format is read from `α`, not from
+the tape, so the first recording on an empty tape is rejected too. -/
+def cudaEntry {α : Type} [Storage α] [TensorTransfer α] (s : Session α) {ins outs : List Port}
     (capsule : Backend.KernelCapsule) (op : Op ins outs) :
-    IO (LibTorch.Kernel ins outs) := do
+    IO (LibTorch.OpKernel ins outs) := do
   let tag := (Op.encode ⟨ins, outs, op⟩).tag
-  let tape ← s.cudaTape
-  let configured :=
-    tape.nodes[0]?.any fun node => (LibTorch.Buffer.format? node.value.buf).isSome
-  let entry := LibTorch.Kernel.ofOp op
+  discard s.cudaTape
+  let configured := match TensorTransfer.devicePlan? α with
+    | some (.encoded ..) => true
+    | _ => false
+  let entry :=
+    if capsule.provider == .torchLean then LibTorch.OpKernel.generated op
+    else LibTorch.OpKernel.ofOp op
   if configured && !entry.any (·.configuredFormats) then
     throw <| IO.userError
       s!"autograd: configured GPU arithmetic does not support `{tag}`; use CPU"
@@ -151,78 +133,81 @@ def cudaEntry {α : Type} [Storage α] (s : Session α) {ins outs : List Port}
     throw <| IO.userError s!"torch: cuda: `{tag}` is unsupported by LibTorch"
   let some contract := kernel.contract? |
     throw <| IO.userError s!"torch: cuda: the entry of `{tag}` has no capsule to select"
-  let own := contract.capsule .libTorch .cuda op
-  unless own.implements capsule do
+  let own := contract.capsule capsule.provider .cuda op
+  unless own.isImplementationOf capsule do
     throw <| IO.userError <|
       s!"torch: invalid executable backend binding: entry `{own.name}` " ++
         s!"implements `{own.op.tag}`, but capsule `{capsule.name}` implements `{capsule.op.tag}`"
   pure kernel
 
-/-- The checks `apply` makes before it records `op` under its selected `capsule`: `runsOnCUDA` and,
-on the CUDA table, `cudaEntry`. A program of several recordings runs them for its operator first,
-so an unsupported operator fails before anything is recorded. -/
-def checkImplementation {α : Type} [Storage α] (s : Session α) {ins outs : List Port}
-    (capsule : Backend.KernelCapsule) (op : Op ins outs) : IO Unit := do
-  if ← IO.ofExcept (runsOnCUDA (Op.encode ⟨ins, outs, op⟩).tag capsule) then
-    discard <| s.cudaEntry capsule op
+/-- The outputs `ids` of a recording as outputs of the session: a reference to the node of each
+value output, stamped with the session's current owner and generation, and the tensor of each index,
+Boolean or integer output. -/
+def outputs {α : Type} [Storage α] (s : Session α) (ps : List Port)
+    (ids : Port.Outs (fun _ => Nat) ps) : IO (Port.Outs (TensorRef α) ps) := do
+  let identity ← s.refIdentity
+  pure (Port.Outs.map (fun id => { id, identity? := some identity }) ps ids)
 
 /-- Record `op` under its selected `capsule` after `checks`, which run once the implementation is
 known and before anything is recorded: the CUDA entry after `cudaEntry`'s checks, or the operator's
 rule on the CPU tape. We state the two programs in
-`Session.recordSelected_of_libTorch_cuda` and
+`Session.recordSelected_of_cuda` and
 `Session.recordSelected_of_reference_cpu`. -/
 def recordSelected {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
-    (s : Session α) {ins : List Port} {sh : Shape} (name : String)
-    {rest : List Port} (capsule : Backend.KernelCapsule) (op : Op ins (.value sh :: rest))
-    (args : Args α ins)
-    (checks : IO Unit) : IO (TensorRef α sh) := do
-  let id ←
-    if ← IO.ofExcept (runsOnCUDA (Op.encode ⟨ins, _, op⟩).tag capsule) then do
+    (s : Session α) {ins outs : List Port} (name : String) (capsule : Backend.KernelCapsule)
+    (op : Op ins outs) (args : Port.Args (TensorRef α) (Tensor α ·) ins) (checks : IO Unit) :
+    IO (Port.Outs (TensorRef α) outs) := do
+  let ids ←
+    if ← IO.ofExcept (runsOnCUDA (Op.encode ⟨ins, outs, op⟩).tag capsule) then do
       let kernel ← s.cudaEntry capsule op
       checks
       let parents ← Args.cuda ins args
-      s.recordCUDAIO fun tape => do
-        let (tape, result) ← kernel.record tape name (TensorTransfer.dtype (α := α)) parents
-        pure (tape, result.map fun (id, _) => id)
+      s.recordCUDAIO fun tape => kernel.record tape name (TensorTransfer.dtype (α := α)) parents
     else do
       checks
       s.recordApply name op (Args.cpu ins args)
-  pure { id, identity? := some (← s.refIdentity) }
+  s.outputs outs ids
 
-/-- Record the registered operator `op`, with one value output, under the node label `name`, and
-return a reference to the new node stamped with the session's current owner and generation. The
-references are validated first, then the session's profile selects the capsule of `op`. A reference
+/-- Record the registered operator `op` under the node label `name` and return its outputs
+(`Session.outputs`): a reference to the node of its value output, stamped with the session's
+current owner and generation, and the tensors of the others. The references are validated first.
+A session with overrides (`Session.operators?`) then asks `Overrides.apply?`, and a `some` answer
+is returned as the result. Otherwise the session's profile selects the capsule of `op`. A reference
 CPU capsule records `Tape.apply` on the CPU tape, with the operator's rule. A LibTorch CUDA capsule
-records the operator's entry on the CUDA tape after `cudaEntry`'s checks. With no profile override,
-`Session.apply_of_cpu` and
-`Session.apply_of_cuda` state the program on the CPU and on
-CUDA. A capsule of another provider or device is rejected (`runsOnCUDA`). A failure leaves the tape
-unchanged. -/
+records the operator's entry on the CUDA tape after `cudaEntry`'s checks. On a maintained profile,
+with no operators, `Session.apply_of_cpu` and `Session.apply_of_cuda` state the program on the CPU
+and on CUDA. A capsule of another provider or device is rejected (`runsOnCUDA`). A failure of the
+session's own recording leaves the tape unchanged. -/
 def apply {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
-    (s : Session α) {ins : List Port} {sh : Shape} (name : String)
-    {rest : List Port} (op : Op ins (.value sh :: rest)) (args : Args α ins) :
-    IO (TensorRef α sh) := do
+    (s : Session α) {ins outs : List Port} (name : String) (op : Op ins outs)
+    (args : Port.Args (TensorRef α) (Tensor α ·) ins) : IO (Port.Outs (TensorRef α) outs) := do
   s.validateRefIdentities (Args.identities ins args)
-  let capsule ← s.selectedCapsule op
-  s.recordSelected name capsule op args (pure ())
+  let own : IO (Port.Outs (TensorRef α) outs) := do
+    let capsule ← s.selectedCapsule op
+    s.recordSelected name capsule op args (pure ())
+  match s.operators? with
+  | none => own
+  | some operators => do
+    match ← operators.apply? s.toState name op args with
+    | some ys => pure ys
+    | none => own
 
 /-- `apply` for the random operator `operator key`, where `key` is the session's next key for
-`seed`. The selection and the checks before recording see that key, and the session's counter
-advances only once they pass. A rejected reference, selection or implementation takes no key. A
-failure after those checks, in argument conversion or in the recording, has already taken it. -/
+`seed` (`peekRandomKey`: from the sample's stream while one is set, otherwise from the session's
+counter). The selection and the checks before recording see that key, and `advanceRandomKey` takes
+it only once they pass. A rejected reference, selection or implementation takes no key. A failure
+after those checks, in argument conversion or in the recording, has already taken it. -/
 def applyRandom {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
-    (s : Session α) {ins : List Port} {sh : Shape} (name : String)
-    {rest : List Port} (operator : UInt64 → Op ins (.value sh :: rest)) (seed : Nat)
-    (args : Args α ins) :
-    IO (TensorRef α sh) := do
+    (s : Session α) {ins outs : List Port} (name : String) (operator : UInt64 → Op ins outs)
+    (seed : Nat) (args : Port.Args (TensorRef α) (Tensor α ·) ins) :
+    IO (Port.Outs (TensorRef α) outs) := do
   s.validateRefIdentities (Args.identities ins args)
-  let invocation ← s.rngCounter.get
-  let op := operator (Random.keyOf seed invocation)
-  if s.options.usesCUDA then
+  let op := operator (← s.peekRandomKey seed)
+  if s.options.isCUDA then
     -- A CUDA session over a CPU tape is rejected before the selection.
     let _ ← s.cudaTape
   let capsule ← s.selectedCapsule op
-  s.recordSelected name capsule op args s.takeRandomKey
+  s.recordSelected name capsule op args s.advanceRandomKey
 
 /--
 Keep the primal value and record a reference that receives no gradient.
@@ -230,25 +215,26 @@ Keep the primal value and record a reference that receives no gradient.
 The node is `Op.detach`, recorded without a capsule selection and labeled `name`, or `detach` when
 `name` is `none`. On the CPU tape it runs the rule in `Op.rule?`, whose forward `Tensor.detach` also
 clears the differentiation metadata of carriers that have it. On CUDA it runs the entry in
-`LibTorch.Kernel.ofOp`, which borrows the stored buffer.
+`LibTorch.OpKernel.ofOp`, which borrows the stored buffer. In a session with overrides, `x` is
+first resolved to a tape node with `Overrides.node?`.
 -/
 def detach {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
     (s : Session α) {sh : Shape}
     (x : TensorRef α sh) (name : Option String := none) : IO (TensorRef α sh) := do
   s.validateTensorRef x
-  if s.options.usesCUDA then
+  let x ← s.node x
+  if s.options.isCUDA then
     let some stored := (← s.cudaTape).getValue? x.id |
       throw <| IO.userError "torch: detach: invalid tensor id (missing CUDA value)"
-    unless stored.s = sh do
+    unless stored.shape = sh do
       throw <| IO.userError <|
-        s!"torch: detach: shape mismatch (expected {sh}, got {stored.s})"
-    let id ← s.recordCUDAIO fun tape => do
-      let (tape, result) ← LibTorch.Tape.apply tape (name.getD "detach") (.detach (s := sh))
-        (x.id, ()) (TensorTransfer.dtype (α := α))
-      pure (tape, result.map fun (id, ()) => id)
+        s!"torch: detach: shape mismatch (expected {sh}, got {stored.shape})"
+    let (id, ()) ← s.recordCUDAIO fun tape =>
+      LibTorch.Tape.apply tape (name.getD "detach") (.detach (s := sh)) (x.id, ())
+        (TensorTransfer.dtype (α := α))
     s.makeTensorRef id
   else
-    let id ← s.recordApply (name.getD "detach") (.detach (s := sh)) (x.id, ())
+    let (id, ()) ← s.recordApply (name.getD "detach") (.detach (s := sh)) (x.id, ())
     s.makeTensorRef id
 
 /-- Run `program`, several recordings on the session's tape, as one operation. When it throws, the

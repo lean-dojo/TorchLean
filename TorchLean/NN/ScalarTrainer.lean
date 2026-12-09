@@ -8,6 +8,9 @@ module
 
 public import TorchLean.NN.ScalarTrainer.ParamList
 public import TorchLean.NN.Ops
+public import TorchLean.NN.Optimizer.Update
+public import TorchLean.Tensor.Random
+public import TorchLean.NN.Checkpoint.Blocks
 
 /-!
 # Scalar Trainer Interface
@@ -22,41 +25,45 @@ namespace TorchLean
 
 open TorchLean.Tensor
 
-/-- A scalar objective with differentiable state/inputs and a separate data pack. -/
-abbrev ScalarLoss (α δ : Type) [Storage α] [Storage δ]
-    [Context α]
-    (paramShapes inputShapes dataInputShapes : List Shape) :=
-  ∀ {m : Type → Type}, [Monad m] → [Ops (m := m) (α := α)] →
-    CurriedRef (fun s => Ops.Ref (m := m) (α := α) s) (paramShapes ++ inputShapes)
-      (CurriedRef (fun s => Ops.DataRef (m := m) (α := α) δ s) dataInputShapes
-        (m (Ops.Ref (m := m) (α := α) [])))
-
 /--
-Persistence hooks for optimizer state owned by a backend-specific trainer.
-
-The payload is opaque to callers. CUDA eager training, for example, keeps Adam's moment buffers on
-the device and streams them to the file without building host tensors. A trainer without hidden
-optimizer state leaves this hook absent.
+The read hook for optimizer state owned by a backend-specific trainer. CUDA eager training, for
+example, keeps Adam's moment buffers on the device. A trainer without hidden optimizer state
+leaves this hook absent. Checkpoints of the state go through `ScalarTrainer.checkpointBlocks`.
 -/
-structure OptimizerStateCheckpoint where
-  /-- Save the complete backend-owned optimizer state. -/
-  save : System.FilePath → IO Unit
-  /-- Replace the backend-owned optimizer state with a payload that `save` wrote. -/
-  load : System.FilePath → IO Unit
+structure ScalarTrainer.OptimizerStateReader where
+  /-- Hand `visit` every value of the backend-owned optimizer state that the next update reads, as
+  binary64 values, row-major, one tensor at a time: by parameter slot in increasing order, each
+  slot's moments, statistics and bases in declaration order, and last one array of the step count
+  and two bias-correction powers of every slot that has them (Adam's, AdamW's and SOAP's; Muon's
+  have none). A step count is exact up to $2^{53}$. Nothing changes. `none` for a backend that
+  does not list its state. -/
+  forValues? : Option ((FloatArray → IO Unit) → IO Unit) := none
 
 /-- Optimizer settings supported by device-native scalar training. -/
-inductive NativeOptimizer (α : Type) where
+inductive optim.Native (α : Type) where
   /-- SGD without momentum. -/
   | sgd (lr : α)
   /-- Adam with device-resident moments. -/
-  | adam (lr beta1 beta2 epsilon : α)
+  | adam (lr beta1 beta2 eps : α)
   /-- Adam with decoupled weight decay and device-resident moments. -/
-  | adamW (lr weightDecay beta1 beta2 epsilon : α)
+  | adamW (lr weightDecay beta1 beta2 eps : α)
+  /-- Muon (`optim.Muon.update` with `optim.Muon.NewtonSchulz.orthogonalizer newtonSchulz`) with
+  device-resident momentum buffers. -/
+  | muon (lr momentum : α) (nesterov : Bool) (newtonSchulz : optim.Muon.NewtonSchulz.Config α)
+  /-- SOAP (`TorchLean.optim.SOAP.update`) with device-resident moments, statistics and bases. -/
+  | soap (lr beta1 beta2 eps weightDecay shampooBeta : α) (preconditionFrequency : ℕ)
+
+/-- How a training step updates the parameters from the summed gradient. -/
+inductive ScalarTrainer.Update (α : Type) [Storage α] (paramShapes : List Shape) where
+  /-- An optimizer with CUDA kernels, keeping its state on the device. -/
+  | native (optimizer : optim.Native α)
+  /-- Any other optimizer: the gradient goes to the host, where `apply` updates the parameters. -/
+  | host (apply : TensorPack α paramShapes → IO Unit)
 
 /-- Where optimizer history is maintained for a trainer's updates. -/
-inductive OptimizerUpdatePath where
+inductive ScalarTrainer.UpdatePath where
   /-- Updates on host tensors by an optimizer whose state is returned to the caller. -/
-  | generic
+  | host
   /-- Backend-native updates, which may keep optimizer moments on the device. -/
   | native
   deriving BEq
@@ -65,35 +72,42 @@ inductive OptimizerUpdatePath where
 Bundle a scalar-loss training loop for fixed module state and an input signature.
 
 Backend constructors supply the curried operations. `ScalarTrainer.loss` and `ScalarTrainer.grad`
-run them on packed inputs, and `Objective.step` uses them for one optimizer update. Passing
-`value := true` to `grad` or `loss := true` to `step` also returns the objective value.
-`getState` reads the current parameters and persistent buffers.
+run them on packed inputs, and `nn.ObjectiveModule.step` uses them for one optimizer update.
+Passing `value := true` to `grad` or `loss := true` to `step` also returns the objective value.
+`getState` reads the current parameters and persistent buffers. A trainer is the one owner of its
+state, of the runtime configuration it was created with and of its backend's operations;
+`nn.ObjectiveModule` is its name as a scalar objective.
 -/
 structure ScalarTrainer (α δ : Type) [Storage α] [Storage δ]
     (paramShapes inputShapes : List Shape)
     (dataInputShapes : List Shape := []) where
-  /-- Mutable module state. Entries marked `requiresGrad = false` are persistent buffers. -/
+  /-- Mutable module state. Entries with `requiresGrad = false`, frozen parameters and buffers, take
+  no optimizer update. -/
   state : ParamList α paramShapes
+  /-- The runtime configuration the backend constructor built the operations below with: device,
+  backend and session settings. -/
+  runtime : Session.Config
   /-- Compute the scalar loss for a curried input pack. -/
   lossFn :
-    Curried.Function α inputShapes
-      (Curried.Function δ dataInputShapes (IO (Tensor α [])))
+    CurriedTensor α inputShapes
+      (CurriedTensor δ dataInputShapes (IO (Tensor α [])))
   /-- Curried backend operation returning `(loss, gradients)` from one forward tape. -/
-  diffFn :
-    Curried.Function α inputShapes
-      (Curried.Function δ dataInputShapes
+  lossAndGradFn :
+    CurriedTensor α inputShapes
+      (CurriedTensor δ dataInputShapes
         (IO (Tensor α [] × TensorPack α paramShapes)))
   /-- Compute gradients aligned with `paramShapes` for a curried input pack. -/
   gradFn :
-    Curried.Function α inputShapes
-      (Curried.Function δ dataInputShapes (IO (TensorPack α paramShapes)))
+    CurriedTensor α inputShapes
+      (CurriedTensor δ dataInputShapes (IO (TensorPack α paramShapes)))
   /-- Save and restore optimizer state retained inside the selected runtime backend. -/
-  optimizerStateCheckpoint? : Option OptimizerStateCheckpoint := none
+  optimizerStateReader? : Option ScalarTrainer.OptimizerStateReader := none
   /--
-  Release backend-owned optimizer buffers and clear their configuration and update path.
+  Release backend-owned optimizer buffers and clear their configuration and update path; the
+  eager CUDA trainer runs its batch step's `reset` first (`ScalarTrainer.BatchStep.reset`).
 
-  `Objective.initOptimizer` calls this to start a fresh history. Parameters keep their values,
-  and trainers without hidden optimizer state keep the default no-op.
+  `nn.ObjectiveModule.initOptimizer` calls this to start a fresh history. Parameters keep their
+  values, and trainers without hidden optimizer state keep the default no-op.
   -/
   resetOptimizerState : IO Unit := pure ()
   /--
@@ -103,17 +117,62 @@ structure ScalarTrainer (α δ : Type) [Storage α] [Storage δ]
   CUDA callers must call `initOptimizer` before switching between them. Backends without hidden
   optimizer state leave this hook a no-op.
   -/
-  useOptimizerPath : OptimizerUpdatePath → IO Unit := fun _ => pure ()
+  useOptimizerPath : ScalarTrainer.UpdatePath → IO Unit := fun _ => pure ()
   /--
-  Apply one native update using the mean gradient of a nonempty batch.
-
-  `readLoss` requests the mean loss from the same forward passes. A false flag returns `none`
-  without reading loss values to the host. Singleton and batch updates share optimizer moments.
+  One training step on a nonempty batch, with any update: the mean of the samples' gradients is
+  formed on the device and applied once. `readLoss` requests the mean loss from the same forward
+  passes; a false flag returns `none` without reading losses to the host. Batches of one and of
+  many share optimizer state. A step that fails restores what `saveStep` saved before it, and
+  rethrows. A step that was asked for the loss and returns `none` is an error: the eager trainer
+  raises it inside the step, and for other trainers the callers (`nn.ObjectiveModule.step`,
+  `Trainer.Runner.step`) raise it after restoring what `saveStep` saved before the step.
   -/
-  nativeBatchStep? : Option (NativeOptimizer α →
+  step? : Option (ScalarTrainer.Update α paramShapes →
     Array (TensorPack α inputShapes × TensorPack δ dataInputShapes) →
     (readLoss : Bool) → IO (Option (Tensor α []))) := none
+  /--
+  Start a training step on the host path: advance the random counter once and return the step's
+  stream base. Sample `k` of the step draws from `Random.streamOf base k` (`useStream`), as
+  in `step?`, so a sample's dropout masks do not depend on the path.
+  -/
+  beginStep : IO ℕ := pure 0
+  /-- Draw random tensors from the given sample stream, or from the counter again on `none`. -/
+  useStream : Option ℕ → IO Unit := fun _ => pure ()
   /-- Read current module state, synchronizing device mirrors if needed. -/
   getState : IO (TensorPack α paramShapes)
+  /--
+  What the backend holds between steps besides the module state, as checkpoint blocks: the random
+  counter, which update path the optimizer history belongs to, and the optimizer state on the
+  device, whatever the optimizer. A run checkpoint stores them. The default fails, for a backend
+  that does not list what it holds.
+  -/
+  checkpointBlocks : IO (List Checkpoint.Block) :=
+    throw <| IO.userError "torch: this trainer's backend does not list what a run checkpoint holds"
+  /-- Install blocks that `checkpointBlocks` returned. Blocks that fail a check leave the random
+  counter, the update path and the optimizer state unchanged. (The step's `checkpoint` hook runs
+  first, converting any history the step keeps in its own form into the trainer's.) -/
+  installRunBlocks : List Checkpoint.Block → IO Unit := fun _ =>
+    throw <| IO.userError "torch: this trainer's backend does not list what a run checkpoint holds"
+  /--
+  Save what a training step can change and return the action that puts it back: the parameters and
+  buffers, the random counter that `beginStep` advances, the update path and the optimizer history
+  the backend holds. No tensor is copied (`ParamList.save`): a step replaces these values and
+  neither writes into nor releases those it replaces, which are freed once nothing holds them, so
+  the action puts back live values, after a step that failed or one that succeeded. The action holds
+  what it puts back, so the values and the history that a step replaces stay allocated until the
+  action is dropped once the step returns: a step that replaces Adam's moments of two `1024 × 1024`
+  binary32 layers holds 16,793,600 bytes more from its update to its end. A step that fails, in a
+  forward, in its update or after it, runs the action before it rethrows, so the trainer is as it
+  was before the step. The default saves the parameters and buffers.
+  -/
+  saveStep : IO (IO Unit) := ParamList.save state
+
+/-- Run `body` as sample `k` of the training step whose stream base is `base`. -/
+def ScalarTrainer.withSampleStream {α δ : Type} [Storage α] [Storage δ]
+    {paramShapes inputShapes dataInputShapes : List Shape} {β : Type}
+    (trainer : ScalarTrainer α δ paramShapes inputShapes dataInputShapes) (base k : ℕ)
+    (body : IO β) : IO β := do
+  trainer.useStream (some (Random.streamOf base k))
+  tryFinally body (trainer.useStream none)
 
 end TorchLean

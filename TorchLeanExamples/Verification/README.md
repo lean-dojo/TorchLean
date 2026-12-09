@@ -21,7 +21,7 @@ scripts/lake.sh exe verify -- all
 It runs `ibp-cert`, `camera-box3d-cert`, `pinn-cert`, `spline-cert` and `abcrown-leaf`, in that
 order, each on its bundled artifact.
 
-The example runner and verifier are intentionally separate:
+The two executables have separate jobs:
 
 ```text
 scripts/lake.sh exe torchlean ...   runs models, training, data, and numerical demonstrations
@@ -30,7 +30,7 @@ scripts/lake.sh exe verify -- ...   checks a stated property or certificate
 
 Successful training is not a verification result.
 
-## Example Groups
+## Example groups
 
 | Directory | What it holds |
 | --- | --- |
@@ -41,7 +41,7 @@ Successful training is not a verification result.
 | [`Splines/`](Splines/README.md) | Exact checks that polynomial pieces meet at their endpoints. |
 | [`Geometry3D/`](Geometry3D/README.md) | Camera projection checks of 3D box certificates. |
 | [`VNNComp/`](VNNComp/README.md) | VNN-COMP 2022 `mnist_fc` checks on files under `_external/`. |
-| [`Lyapunov/`](Lyapunov/README.md) | `Examples.Lyapunov.Cert` and an all-in-Lean CEGIS training pipeline. |
+| [`Lyapunov/`](Lyapunov/README.md) | An all-in-Lean CEGIS training pipeline for a learned Lyapunov candidate. |
 | Top level | `Main.lean`, `CLI.lean`, `BoundArithmetic.lean` and four graph workflows. |
 
 Three more Lean files sit at the top level. `Lyapunov.lean` and `PINN.lean` hold the shared cores
@@ -67,7 +67,7 @@ an optional artifact path, the bundled default. `ode`, `twostage-torchlean-cegis
 from `_external/vnncomp/mnist_fc/`, which the repository does not ship. `abcrown-leaf` checks that
 a converted report is consistent and does not recompute the producer's network bounds.
 
-## Graph Workflows
+## Graph workflows
 
 The workflows in `IBPWorkflow.lean`, `CROWNOpsWorkflow.lean`, `TransformerIBPWorkflow.lean` and
 `MLPTrainVerifyWorkflow.lean` lower or build small TorchLean models, attach input regions, and run
@@ -86,7 +86,7 @@ internal. The default algorithm is `crown`, which is directed backward CROWN on 
 such as this workflow's. Use these commands when changing graph lowering, bound propagation, typed
 graph execution, or the verification API.
 
-## IBP Certificate
+## IBP certificate
 
 The example in [`IBPCert/`](IBPCert/README.md), `verify -- ibp-cert`, checks
 `IBPCert/mlp_cert.json` against Lean's IBP pass over the 3 → 4 → 2 ReLU MLP of `IBPCert/MLP.lean`.
@@ -115,8 +115,9 @@ scripts/lake.sh build TorchLeanExamples.Verification.RobustMLP
 
 ```lean
 theorem robust (x : Tensor ℝ [1]) (hx : |x.getScalar 0| ≤ 1 / 4) :
-    (3 : ℝ) / 4 ≤ (network.toCertificate.model.eval network.toCertificate.params x).getScalar 0 -
-      (network.toCertificate.model.eval network.toCertificate.params x).getScalar 1
+    (3 : ℝ) / 4 ≤
+    (network.layers.model.forwardState (m := Id) .eval network.layers.params x).getScalar 0 -
+      (network.layers.model.forwardState (m := Id) .eval network.layers.params x).getScalar 1
 ```
 
 It covers every real input with `|x| ≤ 1/4`, without sampling. The first score exceeds the second
@@ -125,23 +126,23 @@ cross zero inside the interval.
 
 ### Proof by a CROWN query
 
-`query` asks for `score₁ - score₀ + 3/4 ≤ 0` on `[-1/4, 1/4]`. `Certificate.CROWNQuery.Query.check`,
-in `TorchLean/Verify/Certificate/CROWNQuery.lean`, propagates affine bounds through the network in
+`query` asks for `score₁ - score₀ + 3/4 ≤ 0` on `[-1/4, 1/4]`. `Certificate.CROWNQuery.check`, in
+`TorchLean/Verify/Certificate/CROWNQuery.lean`, propagates affine bounds through the network in
 exact rational arithmetic. The lower ReLU slopes are the zeros stored in `network`, and the upper
 bound of a ReLU whose input crosses zero is the chord from `(l, 0)` to `(u, u)`. For this network
 the propagated upper bound of `score₁ - score₀ + 3/4` is `-x/2 - 1/8`, which is at most 0 on the
-interval. `decide +kernel` evaluates the check, `Query.check_sound` turns it into `Query.Safe` for
-every real input in the box, and the proof unpacks that inequality into the two scores and closes
-with `linarith`.
+interval. `decide +kernel` evaluates the check, `CROWNQuery.check_sound` turns it into
+`CROWNQuery.Safe` for every real input in the box, and the proof unpacks that inequality into the
+two scores and closes with `linarith`.
 
 ### Floating-point execution
 
-The theorem is about real arithmetic. `Network.realTensor_forward` shows that exact rational
-execution agrees with the real model, but nothing here bounds `Float` execution, which would need
-rounding error bounds. The two `#eval` lines in the module docstring give the scores 1.25 and 0
-for the `Float` input 0.25, and 1 and 1/4 for the rational input -1/4.
+The theorem is about real arithmetic. `Monotonicity.Certificate.realTensor_forwardState` shows
+that exact rational execution agrees with the real model, but nothing here bounds `Float`
+execution, which would need rounding error bounds. The two `#eval` lines in the module docstring
+give the scores 1.25 and 0 for the `Float` input 0.25, and 1 and 1/4 for the rational input -1/4.
 
-## What Acceptance Means
+## What acceptance means
 
 External JSON, weights, bounds, and solver output are untrusted inputs. A command accepts an
 artifact only after Lean parses its schema and recomputes the checker's predicate. Acceptance
@@ -156,9 +157,9 @@ The command output and the checker's documentation name the checked predicate. T
 soundness theorems are under `TorchLean/Verify/CROWN` and `TorchLean/Verify/CROWN/Op`, and
 the lowering of TorchLean programs to the IR is in `TorchLean/NN/IR/Lowering.lean`.
 
-## Artifact Policy
+## Artifact policy
 
 Keep only small artifacts that make a checker reproducible offline. Large trained checkpoints,
 benchmark suites, and generated dumps stay outside git, and their paths go on the command line.
 The subdirectory READMEs give the format and producer of each artifact family, and
-`TorchLean/Verify/README.md` covers the reusable verification API and its architecture.
+[docs/VERIFY.md](../../docs/VERIFY.md) covers the reusable verification API and its architecture.

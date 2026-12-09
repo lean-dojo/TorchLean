@@ -81,10 +81,10 @@ theorem Lifts.bind {f f' : List V → Except String (List V)} {g g' : List W →
     (hf : Lifts l D f g) (hf' : Lifts l D f' g') :
     Lifts l D (fun s => f s >>= f') (fun t => g t >>= g') := by
   intro F t t' hF he
-  obtain ⟨t₁, h₁, h₂⟩ := bind_eq_ok.1 he
+  obtain ⟨t₁, h₁, h₂⟩ := Except.bind_eq_ok_iff.1 he
   obtain ⟨G₁, hG₁, hT₁⟩ := hf hF h₁
   obtain ⟨G, hG, hT⟩ := hf' hT₁ h₂
-  exact ⟨G, (hG₁.and hG).mono fun θ ⟨e₁, e₂⟩ => bind_eq_ok.2 ⟨_, e₁, e₂⟩, hT⟩
+  exact ⟨G, (hG₁.and hG).mono fun θ ⟨e₁, e₂⟩ => Except.bind_eq_ok_iff.2 ⟨_, e₁, e₂⟩, hT⟩
 
 /-- `g` `n` times follows `f` `n` times where `g` follows `f`. -/
 theorem Lifts.iterate {f : List V → Except String (List V)} {g : List W → Except String (List W)}
@@ -117,8 +117,8 @@ theorem lifts_mapM {O : Type} {ev : List V → O → Except String V}
       exact ⟨fun _ => [], .of_forall fun θ => by simp [pure, Except.pure], tracks_map .nil⟩
   | cons o b ih =>
       rw [List.mapM_cons] at he
-      obtain ⟨w, hw, he⟩ := bind_eq_ok.1 he
-      obtain ⟨ws, hws, he⟩ := bind_eq_ok.1 he
+      obtain ⟨w, hw, he⟩ := Except.bind_eq_ok_iff.1 he
+      obtain ⟨ws, hws, he⟩ := Except.bind_eq_ok_iff.1 he
       simp only [pure, Except.pure, Except.ok.injEq] at he
       subst he
       obtain ⟨g, hg, hn⟩ := h hD hw
@@ -150,20 +150,20 @@ theorem Follows.holds (h : Follows L Ld l D) {fuel : Nat} {test : Flow β}
     (htest : Lifts l D (eval L fuel test) (eval Ld fuel test)) {F : ι → List V} {t : List W}
     {c : Bool} (hF : Tracks l D F t) (he : Flow.holds Ld fuel test t = .ok c) :
     ∀ᶠ θ in l, Flow.holds L fuel test (F θ) = .ok c := by
-  obtain ⟨u, hu, hc⟩ := bind_eq_ok.1 he
+  obtain ⟨u, hu, hc⟩ := Except.bind_eq_ok_iff.1 he
   obtain ⟨G, hG, vs, hvs, hD⟩ := htest hF hu
   rcases u with _ | ⟨w, _ | ⟨w', u⟩⟩
   · simp [holdsOf, throw, throwThe, MonadExceptOf.throw] at hc
   · rcases hD with _ | ⟨hv, _ | _⟩
     have hc : Ld.test w = .ok c := by simpa [holdsOf] using hc
     refine ((hG.and hvs).and (h.test hv hc)).mono fun θ ⟨⟨e₁, e₂⟩, e₃⟩ => ?_
-    exact bind_eq_ok.2 ⟨_, e₁, by simpa [e₂, holdsOf] using e₃⟩
+    exact Except.bind_eq_ok_iff.2 ⟨_, e₁, by simpa [e₂, holdsOf] using e₃⟩
   · simp [holdsOf, throw, throwThe, MonadExceptOf.throw] at hc
 
 /-- Where the dual of a `whileLoop` succeeds on a tracked state, for test and body flows whose duals
 follow them, it is the dual of `body` unrolled `k` times for some `k ≤ fuel`, and eventually along
 `l` the `whileLoop` and the unrolled flow return one family that tracks the dual's result. -/
-theorem Follows.loop (h : Follows L Ld l D) {fuel : Nat} {test body : Flow β}
+theorem Follows.whileLoop_of_lifts (h : Follows L Ld l D) {fuel : Nat} {test body : Flow β}
     (htest : Lifts l D (eval L fuel test) (eval Ld fuel test))
     (hbody : Lifts l D (eval L fuel body) (eval Ld fuel body)) {F : ι → List V} {t t' : List W}
     (hF : Tracks l D F t) (he : eval Ld fuel (.whileLoop test body) t = .ok t') :
@@ -181,9 +181,9 @@ theorem Follows.loop (h : Follows L Ld l D) {fuel : Nat} {test body : Flow β}
   have after : ∀ j c, (eval Ld fuel (body.unroll j) t >>= Flow.holds Ld fuel test) = .ok c →
       ∀ᶠ θ in l, (eval L fuel (body.unroll j) (F θ) >>= Flow.holds L fuel test) = .ok c := by
     intro j c hj
-    obtain ⟨u, hu, hc⟩ := bind_eq_ok.1 hj
+    obtain ⟨u, hu, hc⟩ := Except.bind_eq_ok_iff.1 hj
     obtain ⟨G, hG, hT⟩ := unroll j hF hu
-    exact (hG.and (h.holds htest hT hc)).mono fun θ ⟨e₁, e₂⟩ => bind_eq_ok.2 ⟨_, e₁, e₂⟩
+    exact (hG.and (h.holds htest hT hc)).mono fun θ ⟨e₁, e₂⟩ => Except.bind_eq_ok_iff.2 ⟨_, e₁, e₂⟩
   have before : ∀ᶠ θ in l, ∀ j : Fin k,
       (eval L fuel (body.unroll j) (F θ) >>= Flow.holds L fuel test) = .ok true :=
     Filter.eventually_all.2 fun j => after j true (ht j j.2)
@@ -214,7 +214,7 @@ theorem Follows.eval (h : Follows L Ld l D) (fuel : Nat) :
       rcases t with _ | ⟨w, t⟩
       · simp [Flow.eval, throw, throwThe, MonadExceptOf.throw] at he
       simp only [Flow.eval] at he
-      obtain ⟨i, hi, hb⟩ := bind_eq_ok.1 he
+      obtain ⟨i, hi, hb⟩ := Except.bind_eq_ok_iff.1 he
       obtain ⟨vs, hvs, hD⟩ := hF
       rcases hD with _ | ⟨hv, hD⟩
       obtain ⟨G, hG, hT⟩ := h.evalBranch fuel fs _ (tracks_map hD) hb
@@ -227,7 +227,8 @@ theorem Follows.eval (h : Follows L Ld l D) (fuel : Nat) :
       exact (h.eval fuel body).iterate n hF he
   | .whileLoop test body => by
       intro F t t' hF he
-      obtain ⟨_, _, _, G, hG, hT⟩ := h.loop (h.eval fuel test) (h.eval fuel body) hF he
+      obtain ⟨_, _, _, G, hG, hT⟩ :=
+          h.whileLoop_of_lifts (h.eval fuel test) (h.eval fuel body) hF he
       exact ⟨G, hG.mono fun _ e => e.1, hT⟩
 
 /-- If `Ld` follows `L` along `l`, the dual of every branch of a list of flows follows the
@@ -260,7 +261,7 @@ theorem Follows.cond (h : Follows L Ld l D) {fuel : Nat} {fs : List (Flow β)} {
         (∀ᶠ θ in l, Flow.eval L fuel (.cond fs) (F θ) = .ok (G θ) ∧
           Flow.eval L fuel f (F θ).tail = .ok (G θ)) ∧ Tracks l D G t' := by
   simp only [Flow.eval] at he
-  obtain ⟨i, hi, hb⟩ := bind_eq_ok.1 he
+  obtain ⟨i, hi, hb⟩ := Except.bind_eq_ok_iff.1 he
   rw [evalBranch_eq] at hb
   obtain ⟨vs, hvs, hD⟩ := hF
   rcases hD with _ | ⟨hv, hD⟩
@@ -293,7 +294,7 @@ theorem Follows.whileLoop (h : Follows L Ld l D) {fuel : Nat} {test body : Flow 
     ∃ k ≤ fuel, Flow.eval Ld fuel (body.unroll k) t = .ok t' ∧ ∃ G,
       (∀ᶠ θ in l, Flow.eval L fuel (.whileLoop test body) (F θ) = .ok (G θ) ∧
         Flow.eval L fuel (body.unroll k) (F θ) = .ok (G θ)) ∧ Tracks l D G t' :=
-  h.loop (h.eval fuel test) (h.eval fuel body) hF he
+  h.whileLoop_of_lifts (h.eval fuel test) (h.eval fuel body) hF he
 
 end Follows
 

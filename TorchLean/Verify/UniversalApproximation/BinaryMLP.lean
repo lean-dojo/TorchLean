@@ -50,15 +50,15 @@ def tensorToReal {s : Shape} (t : Tensor Value s) : Tensor ℝ s :=
   Tensor.map (Model.toReal ∘ ExecFloat.Binary.toModel) t
 
 /--
-Interpret executable linear-layer parameters as real parameters, entrywise through `tensorToReal`.
+Interpret executable linear-layer parameters as real parameters, entrywise through the conversion
+of `tensorToReal`.
 
 The quantization and execution terms of the three-term bounds compare against the real MLP on
 these parameters.
 -/
 def linearToReal {inDim outDim : Nat}
     (m : Linear Value inDim outDim) : Linear ℝ inDim outDim :=
-  { weights := tensorToReal m.weights
-    bias := tensorToReal m.bias }
+  m.map (Model.toReal ∘ ExecFloat.Binary.toModel)
 
 end
 end TorchLean.UniversalApproximation

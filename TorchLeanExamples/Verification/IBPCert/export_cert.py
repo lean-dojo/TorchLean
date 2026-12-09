@@ -14,7 +14,7 @@ from interval import add_up, affine_interval, round_down  # noqa: E402
 
 
 def centered_box(center: list[float], eps: float) -> tuple[list[float], list[float]]:
-    """Enclose `center ± eps` with the directed endpoints used by Lean's `lInfBall`."""
+    """Enclose `center ± eps` with the directed endpoints used by Lean's `FlatBox.linfBox`."""
 
     return [round_down(x - eps) for x in center], [add_up(x, eps) for x in center]
 

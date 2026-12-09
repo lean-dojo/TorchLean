@@ -16,7 +16,7 @@ import ProofWidgets.Component.HtmlDisplay
 `#pytorch_translate_file "path/to/model.py"` reads a Python source file and matches common PyTorch
 layer constructors line by line. The infoview report lists the layers it recognized, the layers that
 need more information before they can be emitted (an input shape, a dropout probability and seed,
-the GELU approximation) and the lines outside the supported subset. It also gives a TorchLean
+the GELU approximation) and the lines outside the supported subset. It also emits a TorchLean
 skeleton in the `nn.Sequential!` style of `TorchLean.NN.Sequential.Literal`.
 `#pytorch_translate_view s` runs the same analysis on a Lean string `s`.
 
@@ -188,8 +188,8 @@ private def layerBoundaryComment? : Layer → Option String
       some "-- Flatten detected: add `nn.op (.reshape h)` after checking the source axis range \
         and batch shape."
   | .gelu =>
-      some "-- GELU detected: `nn.op .gelu` uses the tanh approximation. Check the source \
-        approximation before adding it."
+      some "-- GELU detected: add `nn.op (.gelu .tanh)` for approximate='tanh'; PyTorch's \
+        default exact form needs `Erf`, which a layer's scalars (Float included) lack."
   | .conv d i o k s p =>
       some <| s!"-- Conv(rank={d}, in={i}, out={o}, kernel={k}, stride={s}, padding={p}) " ++
         "detected: add `nn.conv` after choosing the input spatial vector."
@@ -323,7 +323,9 @@ def analyze (snippet : String) : Report :=
         "Flatten needs an explicit axis range and batch shape; it is left as a boundary note."
     if layers.any (fun l => match l with | .gelu => true | _ => false) then
       warnings := warnings.push
-        "GELU needs an explicit approximation choice; TorchLean's `nn.op .gelu` uses tanh."
+        "GELU needs an explicit approximation: `nn.op (.gelu .tanh)` is approximate='tanh'; \
+        PyTorch's default exact form has no layer, since `Op.gelu .none` needs `Erf` and a \
+        layer runs at every scalar, Float included."
     pure warnings
   { layers, translated, warnings, unsupported }
 
@@ -334,7 +336,7 @@ The skeleton imports `TorchLean.NN.Sequential.Literal` and `TorchLean.NN.Builder
 `TorchLean`, defines `name` as an `nn.Sequential!` of the translated layers and ends with the
 boundary notes and the next steps as Lean comments.
 -/
-def torchLeanSkeleton (r : Report) (name : String := "translatedModel") : String :=
+def skeleton (r : Report) (name : String := "translatedModel") : String :=
   let translatedLines := r.layers.filterMap layerTorchLeanTerm?
   let body :=
     match translatedLines[0]? with
@@ -423,7 +425,7 @@ collapsed "Trust boundary" section that points to the `torch.export` bridge for 
 def html (snippet : String) : ProofWidgets.Html :=
   let r := analyze snippet
   let rows := r.layers.map layerRowHtml
-  let skeleton := torchLeanSkeleton r
+  let skeleton := skeleton r
   let allSupported := r.unsupported.isEmpty && !r.layers.isEmpty
   ;
   jsx%{<div style={json% {

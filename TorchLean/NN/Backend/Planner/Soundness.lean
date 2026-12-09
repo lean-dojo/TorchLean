@@ -25,21 +25,21 @@ namespace TorchLean.Backend
 /-- For every contract, provider, device and operator, the capsule built from the contract has
 aligned contracts: each of its contract descriptors (shape, layout, value and VJP) claims its own
 field's obligation for that operator. -/
-theorem KernelContract.contractsAligned_capsule (c : KernelContract) (provider : Provider)
+theorem KernelContract.isContractAligned_capsule (c : KernelContract) (provider : Provider)
     (device : Device) {ins outs : List Port} (op : Op ins outs) :
-    (c.capsule provider device op).contractsAligned = true := by
+    (c.capsule provider device op).isContractAligned = true := by
   cases hmode : c.vjpMode <;>
-    simp [KernelContract.capsule, KernelCapsule.contractsAligned,
-      Contract.Claim.matchesObligation, hmode]
+    simp [KernelContract.capsule, KernelCapsule.isContractAligned,
+      Contract.Claim.isMatchForObligation, hmode]
 
 /-- Every capsule offered by an implementation built from contracts has aligned contracts. -/
-theorem Implementation.contractsAligned_ofContracts {name : String} {provider : Provider}
+theorem Implementation.isContractAligned_ofContracts {name : String} {provider : Provider}
     {device : Device} {contract? : {ins outs : List Port} → Op ins outs → Option KernelContract}
     {ins outs : List Port} {op : Op ins outs} {c : KernelCapsule}
     (h : (Implementation.ofContracts name provider device contract?).capsule? op = some c) :
-    c.contractsAligned = true := by
+    c.isContractAligned = true := by
   obtain ⟨contract, -, rfl⟩ := Option.map_eq_some_iff.mp h
-  exact KernelContract.contractsAligned_capsule contract provider device op
+  exact KernelContract.isContractAligned_capsule contract provider device op
 
 /-- A successful choice is offered for the requested operator, names it, and is admissible. -/
 theorem chooseCapsuleFor?_sound
@@ -47,19 +47,19 @@ theorem chooseCapsuleFor?_sound
     {impls : Array Implementation} {selected : KernelCapsule}
     (hselected : chooseCapsuleFor? policy op impls = some selected) :
     Implementation.Offers impls op selected ∧ selected.op = Op.encode ⟨ins, outs, op⟩ ∧
-      selected.admissible policy = true := by
+      selected.isAdmissible policy = true := by
   have ordinary
       (hfind : (Implementation.candidates impls op).find? (fun capsule =>
-        capsule.op == Op.encode ⟨ins, outs, op⟩ && capsule.admissible policy) = some selected) :
+        capsule.op == Op.encode ⟨ins, outs, op⟩ && capsule.isAdmissible policy) = some selected) :
       Implementation.Offers impls op selected ∧ selected.op = Op.encode ⟨ins, outs, op⟩ ∧
-        selected.admissible policy = true := by
+        selected.isAdmissible policy = true := by
     refine ⟨Implementation.mem_candidates.mp (Array.mem_of_find?_eq_some hfind), ?_⟩
     simpa only [Bool.and_eq_true, beq_iff_eq] using Array.find?_some hfind
   cases hpolicy : policy.provider with
   | prefer preferred =>
     simp only [chooseCapsuleFor?, hpolicy] at hselected
     cases hfind : (Implementation.candidates impls op).find? (fun capsule =>
-        (capsule.op == Op.encode ⟨ins, outs, op⟩ && capsule.admissible policy) &&
+        (capsule.op == Op.encode ⟨ins, outs, op⟩ && capsule.isAdmissible policy) &&
           capsule.provider == preferred) with
     | none =>
         exact ordinary (by simpa [hfind] using hselected)
@@ -81,9 +81,9 @@ theorem chooseCapsuleFor?_only_provider
     (hselected : chooseCapsuleFor? policy op impls = some selected) :
     selected.provider = provider := by
   have hadmissible := (chooseCapsuleFor?_sound hselected).2.2
-  simp only [KernelCapsule.admissible, Bool.and_eq_true, and_assoc] at hadmissible
+  simp only [KernelCapsule.isAdmissible, Bool.and_eq_true, and_assoc] at hadmissible
   have hprovider := hadmissible.2.2.2.1
-  simpa [KernelCapsule.matchesPreference, honly, eq_comm] using hprovider
+  simpa [KernelCapsule.isPreferenceCompatible, honly, eq_comm] using hprovider
 
 /--
 A successful choice leaves the preferred provider exactly when no available, admissible capsule of
@@ -99,7 +99,7 @@ theorem chooseCapsuleFor?_fallback_iff
       ¬ ∃ impl ∈ impls, ∃ capsule, impl.capsule? op = some capsule ∧
         availability.admitsCapsule capsule = true ∧
         capsule.op = Op.encode ⟨ins, outs, op⟩ ∧
-        capsule.admissible policy = true ∧
+        capsule.isAdmissible policy = true ∧
         capsule.provider = preferred := by
   constructor
   · intro hother hexists
@@ -110,13 +110,13 @@ theorem chooseCapsuleFor?_fallback_iff
         (Availability.offers_filter.mpr ⟨⟨impl, himpl, hcandidate⟩, havailable⟩)
     have hsome :
         ((Implementation.candidates (availability.filter impls) op).find? fun capsule =>
-          (capsule.op == Op.encode ⟨ins, outs, op⟩ && capsule.admissible policy) &&
+          (capsule.op == Op.encode ⟨ins, outs, op⟩ && capsule.isAdmissible policy) &&
             capsule.provider == preferred).isSome := by
       apply Array.find?_isSome.mpr
       exact ⟨candidate, hfiltered, by simp [hop, hadmissible, hprovider]⟩
     simp only [chooseCapsuleFor?, hprefer] at hselected
     cases hfind : (Implementation.candidates (availability.filter impls) op).find? (fun capsule =>
-        (capsule.op == Op.encode ⟨ins, outs, op⟩ && capsule.admissible policy) &&
+        (capsule.op == Op.encode ⟨ins, outs, op⟩ && capsule.isAdmissible policy) &&
           capsule.provider == preferred) with
     | none => simp [hfind] at hsome
     | some found =>
@@ -136,9 +136,9 @@ theorem planOp_sound
     {op : Op ins outs} {kernel : PlannedKernel}
     (hplan : planOp policy impls op = .ok kernel) :
     kernel.op = Op.encode ⟨ins, outs, op⟩ ∧ Implementation.Offers impls op kernel.capsule ∧
-      kernel.capsule.op = kernel.op ∧ kernel.capsule.admissible policy = true := by
+      kernel.capsule.op = kernel.op ∧ kernel.capsule.isAdmissible policy = true := by
   unfold planOp at hplan
-  cases hduplicate : firstDuplicateCapsuleIdentity? (Implementation.candidates impls op) with
+  cases hduplicate : KernelCapsule.firstDuplicate? (Implementation.candidates impls op) with
   | some name =>
       simp [hduplicate, throw, throwThe, MonadExceptOf.throw, Bind.bind, Except.bind] at hplan
   | none =>
@@ -159,7 +159,7 @@ private theorem planOps_list_sound
     kernels.map (·.op) = ops.map Op.encode ∧
       ∀ kernel ∈ kernels, (∃ e ∈ ops, kernel.op = Op.encode e ∧
           Implementation.Offers impls e.2.2 kernel.capsule) ∧
-        kernel.capsule.op = kernel.op ∧ kernel.capsule.admissible policy = true := by
+        kernel.capsule.op = kernel.op ∧ kernel.capsule.isAdmissible policy = true := by
   induction ops generalizing kernels with
   | nil =>
       have heq : kernels = [] := by
@@ -200,7 +200,7 @@ theorem planOps_sound
     plan.kernels.map (·.op) = ops.map Op.encode ∧
       ∀ kernel ∈ plan.kernels, (∃ e ∈ ops, kernel.op = Op.encode e ∧
           Implementation.Offers impls e.2.2 kernel.capsule) ∧
-        kernel.capsule.op = kernel.op ∧ kernel.capsule.admissible policy = true := by
+        kernel.capsule.op = kernel.op ∧ kernel.capsule.isAdmissible policy = true := by
   cases hmap : ops.mapM (fun e => planOp policy impls e.2.2) with
   | error err => simp [planOps, hmap] at hplan
   | ok kernels =>
@@ -230,7 +230,7 @@ theorem Profile.planOps_sound
           Implementation.Offers profile.implementations e.2.2 kernel.capsule) ∧
         kernel.capsule.op = kernel.op ∧
         profile.availability.admitsCapsule kernel.capsule = true ∧
-        kernel.capsule.admissible profile.policy = true := by
+        kernel.capsule.isAdmissible profile.policy = true := by
   unfold Profile.planOps at hplan
   cases hvalid : Registry.validate profile.implementations with
   | error err => simp [hvalid, Bind.bind, Except.bind] at hplan
@@ -238,7 +238,7 @@ theorem Profile.planOps_sound
       have havailable :
           Backend.planOps profile.policy
             (profile.availability.filter profile.implementations) ops = .ok plan := by
-        simpa [hvalid, planOpsAvailable, Bind.bind, Except.bind] using hplan
+        simpa [hvalid, Bind.bind, Except.bind] using hplan
       rcases Backend.planOps_sound havailable with ⟨hops, hcapsules⟩
       refine ⟨hops, ?_⟩
       intro kernel hmem

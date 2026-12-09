@@ -23,20 +23,23 @@ from operator import attrgetter
 
 import torch
 
-from . import _flow
+from . import _dynamic, _flow
 from ._artifact import _element
 from ._fx import _INT64, _TENSOR_VALUES, _dtype_of, _is_op, _op_table, _shape_of
 from ._pointwise import _append_node, _argument, _broadcast_to, _scalar_constant
-from ._structure import (_DROPOUT_MASKS, _DROPOUTS, _FOLDED, _SAMPLERS, _index_constant,
-                         _registered_node)
+from ._structure import (_DROPOUT_MASKS, _DROPOUTS, _FOLDED, _RESULTS, _SAMPLERS,
+                         _index_constant, _registered_node)
 
 _HOPS = ('cond', 'while_loop', 'map_impl', 'invoke_subgraph')
 
 
 def hop(node):
-    """The name of the control-flow operator of `_HOPS` that `node` calls, else None."""
+    """The name of the control-flow operator of `_HOPS` that `node` calls, `select` for a
+    `_dynamic.select`, else None."""
     if node.op != 'call_function':
         return None
+    if node.target is _dynamic.select:
+        return 'select'
     return next((name for name in _HOPS
                  if node.target is getattr(torch.ops.higher_order, name, None)), None)
 
@@ -63,14 +66,18 @@ def tensor_attributes(graph, module):
 def regions(graph, node):
     """The graphs of the control-flow node `node` of `graph`, each with the outer nodes its
     placeholders read in order, None for a loop's carried value or mapped slice: a cond's false
-    graph, then its true graph, a while loop's test, then its body. An operand that is not a node
-    of `graph`, such as a Python number that a while loop carries, is refused."""
+    graph, then its true graph, a while loop's test, then its body, a select's branches in order.
+    An operand that is not a node of `graph`, such as a Python number that a while loop carries,
+    is rejected."""
     name, args = hop(node), node.args
     module = lambda value: subgraph(graph, value)
     looped = []
     if name == 'cond':
         _, true, false, operands = args
         pairs = [(module(false), list(operands)), (module(true), list(operands))]
+    elif name == 'select':
+        _, branches, operands = args
+        pairs = [(module(branch), list(operands)) for branch in branches]
     elif name == 'while_loop':
         test, body, looped, additional = args
         operands = [None] * len(looped) + list(additional)
@@ -90,15 +97,19 @@ def regions(graph, node):
 
 
 def selected(graph, node):
-    """The graphs of `regions(graph, node)` that the capture checks and lowers: for a cond whose
-    predicate is known at capture (`_structure._index_constant`), the one graph that the
-    predicate selects, so the other, which never runs, may hold what the capture refuses, as an
-    unselected branch of a JAX cond with a known index may; for any other node, all of them."""
+    """The graphs of `regions(graph, node)` that the capture checks and lowers.
+
+    For a cond whose predicate is known at capture (`_structure._index_constant`), this is only
+    the graph that the predicate selects. The other graph never runs, so it may contain
+    operations that the capture does not support, as an unselected branch of a JAX cond with a
+    known index may. A select whose index is known is handled the same way, an index outside its
+    branches selecting the last. For any other node, all of the graphs are returned."""
     pairs = regions(graph, node)
-    if hop(node) == 'cond':
+    if hop(node) in ('cond', 'select'):
         known = _index_constant(node.args[0])
         if known is not None:
-            return [pairs[int(bool(known))]]
+            k = int(bool(known)) if hop(node) == 'cond' else int(known)
+            return [pairs[k if 0 <= k < len(pairs) else -1]]
     return pairs
 
 
@@ -108,9 +119,10 @@ def bound(graph_module, operands):
     `operands` (`regions`): `_fx._TENSOR_VALUES` holds the tensor of each placeholder whose
     operand is a lifted tensor and of each tensor `get_attr`, and no other name of the graph,
     and `_structure._FOLDED` the folded value of each placeholder's operand, None for a carried
-    value or a slice. Both are restored afterwards, and the dropout masks of the graph's nodes
-    (`_structure._DROPOUT_MASKS`) are dropped, so a graph read twice is read afresh and its
-    dropout draws a mask of its own each time."""
+    value or a slice. Both are restored afterwards, and the dropout masks and the operator nodes
+    of the graph's nodes (`_structure._DROPOUT_MASKS`, `_structure._RESULTS`) are dropped, so a
+    graph read twice is read afresh: its dropout draws a mask of its own each time, and the
+    components of its tuple-valued operators read the nodes of that read."""
     graph = graph_module.graph
     placeholders = [node for node in graph.nodes if node.op == 'placeholder']
     if len(placeholders) != len(operands):
@@ -135,6 +147,7 @@ def bound(graph_module, operands):
         for node in graph.nodes:
             _FOLDED.pop(node, None)
             _DROPOUT_MASKS.pop(node, None)
+            _RESULTS.pop(node, None)
 
 
 def draws(graph_module):
@@ -149,10 +162,12 @@ def draws(graph_module):
 
 
 class Regions:
-    """The region (`_flow`) that the capture's walk appends its internal nodes to. `flush` adds
-    the nodes appended since the last one to the region, except inputs, and `region` gives the
-    nodes and flows of a build in a region of its own. The caches of `caches`, which reuse a
-    node, are restored after a region, whose nodes run only where it runs."""
+    """The region (`_flow`) to which the capture's walk appends its internal nodes.
+
+    `flush` adds to the region the nodes appended since the last flush, except inputs. `region`
+    runs a build in a region of its own and returns that region's items with the build's results.
+    The node caches in `caches` are restored after a nested region, since its nodes run only when
+    the region runs and must not be reused outside it."""
 
     def __init__(self, nodes, caches):
         self.nodes, self.caches = nodes, caches
@@ -182,20 +197,22 @@ class Regions:
         self.items.append(flow)
 
     def slot(self, like):
-        # A node of node `like`'s type that no block computes: a carried value of a loop inside
-        # it, or a result of a flow after it.
+        # A fresh input node of node `like`'s type, which no block computes: a carried value of a
+        # loop inside the loop, or a result of a flow after the flow.
         source = self.nodes[like]
         return _append_node(self.nodes, {'kind': 'input', 'parents': [],
                                          'shape': list(source['shape']), 'dtype': source['dtype']})
 
 
 def lower(graph, node, node_to_id, regions_, walk):
-    """The internal nodes of the results of the control-flow node `node` of `graph`, in order.
-    `walk(graph_module, operands, ids)` lowers a graph whose placeholders read `operands`
-    (`regions`) at the internal nodes `ids` and gives its results, appending to `regions_`.
+    """Lower the control-flow node `node` of `graph` and return the internal nodes of its
+    results, in order. `walk(graph_module, operands, ids)` lowers a graph whose placeholders read
+    `operands` (`regions`) as the internal nodes `ids`, appends to `regions_`, and returns the
+    graph's results.
 
-    `cond` is Lean's `Flow.cond` on the predicate's truth, a Boolean as it is and another value
-    compared with zero, as Python's `if pred` reads a one-element tensor: branch 0 is the false
+    `cond` is Lean's `Flow.cond` on the predicate's truth value: a Boolean predicate is used
+    directly and any other is compared with zero, as Python's `if pred` reads a one-element
+    tensor: branch 0 is the false
     graph and branch 1, or an index outside [0, 2), the true graph, so only the selected graph
     runs. A predicate known at capture selects its graph there (`selected`), and only that
     graph is checked and lowered. `while_loop` is `Flow.whileLoop`, which runs the body while
@@ -207,21 +224,22 @@ def lower(graph, node, node_to_id, regions_, walk):
     (`draws`) is unrolled instead, iteration `i` reading and writing entry `i` at the constant
     `i`, so that each iteration's draws have keys of their own, as the JAX importer unrolls a scan
     whose body draws; a flow's region is one set of nodes, so a while loop's body draws the same
-    entries in each iteration. `invoke_subgraph` is its graph, inlined."""
+    entries in each iteration. `invoke_subgraph` is its graph, inlined. `select` is
+    `Flow.cond` on its int64 index, branch `k` its graph `k` (`_dynamic`)."""
     nodes, name = regions_.nodes, hop(node)
     pairs = selected(graph, node)
     ids = lambda operands: [node_to_id[value] for value in operands]
-    if name == 'invoke_subgraph' or name == 'cond' and len(pairs) == 1:
+    if name == 'invoke_subgraph' or name in ('cond', 'select') and len(pairs) == 1:
         # One graph that runs once, inlined: a subgraph's, or the one that a cond's predicate
         # known at capture selects.
         (module, operands), = pairs
         return walk(module, operands, ids(operands))
-    if name == 'cond':
+    if name in ('cond', 'select'):
         index = node_to_id[node.args[0]]
-        if nodes[index]['shape']:
+        if name == 'cond' and nodes[index]['shape']:
             index = _append_node(nodes, {'kind': 'reshape', 'parents': [index], 'shape': [],
                                          'dtype': nodes[index]['dtype']})
-        if nodes[index]['dtype'] != 'bool':
+        if name == 'cond' and nodes[index]['dtype'] != 'bool':
             zero = _scalar_constant(nodes, 0, nodes[index]['dtype'])
             index = _append_node(nodes, {'kind': 'ne', 'parents': [index, zero], 'shape': [],
                                          'dtype': 'bool'})
@@ -248,7 +266,7 @@ def lower(graph, node, node_to_id, regions_, walk):
         return outs
     (module, operands), = pairs
     xs = node.args[1]
-    length = _shape_of(xs[0].meta.get('val'))[0]  # at least 1: PyTorch refuses an empty map
+    length = _shape_of(xs[0].meta.get('val'))[0]  # at least 1: PyTorch rejects an empty map
     stacked = []
     for value in node.meta['val']:
         dtype = _dtype_of(value)

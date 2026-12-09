@@ -18,9 +18,12 @@ Each model acts on a trailing feature axis and preserves the caller's `batchShap
 flatten structured observations first, while convolutional or operator-based models have their
 own shape-specific constructors.
 
-We picked these stacks by hand for the examples, and they copy no paper's architecture. The
-generator and the discriminator have three dense layers each, the autoencoder has four, and ReLU
-sits between every pair.
+We picked these stacks by hand for the examples, and they copy no paper's architecture. Each is an
+`nn.mlp` configuration with ReLU after every hidden layer and an unactivated last layer: the
+generator maps the latent width to the data width through hidden widths `[h, h]`, the
+discriminator maps the data width to one score through `[h, h]`, and the autoencoder maps the data
+width to itself through `[h, z, h]`. Each builder checks its own widths first, so an invalid one
+names the model.
 -/
 
 @[expose] public section
@@ -52,7 +55,7 @@ def validateSharedWidths (kind : String) (config : Config) : Except String Unit 
     throw s!"{kind}: hidden width must be positive"
 
 /-- Validate all widths while naming the public constructor being built. -/
-def validateConfig (kind : String) (config : Config) : Except String Unit := do
+def Config.validate (kind : String) (config : Config) : Except String Unit := do
   validateSharedWidths kind config
   if config.latentWidth = 0 then
     throw s!"{kind}: latent width must be positive"
@@ -73,53 +76,42 @@ abbrev Config.scoreShape (_config : Config)
   batchShape ++ [1]
 
 /--
-Autoencoder backbone: `x -> hidden -> latent -> hidden -> reconstruction`.
+Autoencoder backbone `x -> hidden -> latent -> hidden -> reconstruction`, `nn.mlp` with hidden
+widths `[h, z, h]`.
 
 The reconstruction is unconstrained. Append an output activation such as `nn.op .sigmoid` when the
 data domain requires one.
 -/
 def autoencoder (config : Config) (batchShape : Shape := []) :
     nn.Builder (nn.Sequential (config.dataShape batchShape) (config.dataShape batchShape)) :=
-  match validateConfig "Autoencoder" config with
+  match Config.validate "Autoencoder" config with
   | .error message =>
       pure <| nn.Sequential.invalid
         (config.dataShape batchShape) (config.dataShape batchShape) "Autoencoder" message
   | .ok () =>
-      nn.Sequential![
-        linear config.dataWidth config.hiddenWidth (batchShape := batchShape),
-        nn.op .relu,
-        linear config.hiddenWidth config.latentWidth (batchShape := batchShape),
-        nn.op .relu,
-        linear config.latentWidth config.hiddenWidth (batchShape := batchShape),
-        nn.op .relu,
-        linear config.hiddenWidth config.dataWidth (batchShape := batchShape)
-      ]
+      mlp config.dataWidth config.dataWidth
+        { hiddenWidths := [config.hiddenWidth, config.latentWidth, config.hiddenWidth] } batchShape
 
 /--
-Generator backbone `z -> x`.
+Generator backbone `z -> x`, `nn.mlp` with hidden widths `[h, h]`.
 
 The generated values are unconstrained. Choose an output activation at the call site to match the
 training data and objective.
 -/
 def generator (config : Config) (batchShape : Shape := []) :
     nn.Builder (nn.Sequential (config.latentShape batchShape) (config.dataShape batchShape)) :=
-  match validateConfig "Generator" config with
+  match Config.validate "Generator" config with
   | .error message =>
       pure <| nn.Sequential.invalid
         (config.latentShape batchShape) (config.dataShape batchShape) "Generator" message
   | .ok () =>
-      nn.Sequential![
-        linear config.latentWidth config.hiddenWidth (batchShape := batchShape),
-        nn.op .relu,
-        linear config.hiddenWidth config.hiddenWidth (batchShape := batchShape),
-        nn.op .relu,
-        linear config.hiddenWidth config.dataWidth (batchShape := batchShape)
-      ]
+      mlp config.latentWidth config.dataWidth
+        { hiddenWidths := [config.hiddenWidth, config.hiddenWidth] } batchShape
 
 /--
-Discriminator `x -> logits`.
+Discriminator `x -> logits`, `nn.mlp` with hidden widths `[h, h]` and one output.
 
-Logits suit numerically stable objectives such as `TorchLean.Loss.bceWithLogits`, and
+Logits suit numerically stable objectives such as `TorchLean.Loss.binaryCrossEntropyWithLogits`, and
 `nn.op .sigmoid` can follow when probabilities are required. The model reads only the data and
 hidden widths, so the latent width is neither used nor validated here.
 -/
@@ -131,13 +123,7 @@ def discriminator (config : Config)
       pure <| nn.Sequential.invalid
         (config.dataShape batchShape) (config.scoreShape batchShape) "Discriminator" message
   | .ok () =>
-      nn.Sequential![
-        linear config.dataWidth config.hiddenWidth (batchShape := batchShape),
-        nn.op .relu,
-        linear config.hiddenWidth config.hiddenWidth (batchShape := batchShape),
-        nn.op .relu,
-        linear config.hiddenWidth 1 (batchShape := batchShape)
-      ]
+      mlp config.dataWidth 1 { hiddenWidths := [config.hiddenWidth, config.hiddenWidth] } batchShape
 
 end Generative
 end nn

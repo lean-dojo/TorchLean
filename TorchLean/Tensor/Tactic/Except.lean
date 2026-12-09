@@ -26,7 +26,7 @@ the error branch. Unfold the enclosing computation in `hOk` first if necessary.
 `except_cases hf : f using hOk with value => ...` provides `hf : f = .ok value` in the body.
 The error and payload types are unrestricted.
 -/
-syntax (name := exceptCases) "except_cases " ident " : " term " using " term
+syntax (name := Tactic.exceptCasesStx) "except_cases " ident " : " term " using " term
   " with " ident " => " tacticSeq : tactic
 
 macro_rules

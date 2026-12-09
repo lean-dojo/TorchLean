@@ -36,9 +36,10 @@ CSV, pass `--csv PATH` with a header row and the same eight columns, seven featu
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.MLP
+namespace TorchLeanExamples.Models.Supervised.MLP
+open TorchLean
+open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "mlp"
@@ -49,8 +50,8 @@ def defaultLogPath : System.FilePath := Training.artifactPath "mlp"
 /-- Static minibatch size for the Auto MPG tabular loader. -/
 def batchSize : Nat := 5
 
-/-- Auto MPG has seven numeric predictors after dropping `car_name`. -/
-def inputWidth : Nat := 7
+/-- The Auto MPG predictors, `RealData.autoMPGFeatures`. -/
+def inputWidth : Nat := RealData.autoMPGFeatures
 
 /-- Hidden width of the one-hidden-layer MLP. -/
 def hiddenWidth : Nat := 32
@@ -59,49 +60,35 @@ def hiddenWidth : Nat := 32
 def outputWidth : Nat := 1
 
 /-- Input shape: a minibatch of Auto MPG feature vectors. -/
-abbrev input : Shape := [batchSize, inputWidth]
+abbrev inputShape : Shape := [batchSize, inputWidth]
 
 /-- Output shape: one scalar regression prediction per row. -/
-abbrev output : Shape := [batchSize, outputWidth]
+abbrev outputShape : Shape := [batchSize, outputWidth]
 
 /-- One-hidden-layer ReLU MLP from the public block API. -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.mlp inputWidth outputWidth { hiddenWidths := [hiddenWidth] } [batchSize]
 
-/--
-Auto MPG as a TorchLean dataset.
-
-Only the CSV path, the header row, the batch size and the column counts are specific to Auto MPG.
-The rows are shuffled with `seed` and grouped into batches of five. The trainer picks the device
-and the arithmetic, native or IEEE-reference binary32, and converts the rows when it materializes
-the dataset, so one dataset value serves CPU and CUDA runs.
--/
-def data (path : System.FilePath) (seed : Nat) :
-    Trainer.Dataset input output :=
-  Data.fromCSV path batchSize inputWidth outputWidth
-    (csvOptions := { skipHeader := true })
-    (shuffle := true) (seed := seed)
-
 /-- Train the Auto MPG MLP with Adam on the mean squared error. -/
-def train (runtime : Session.Config) (flags : Training.Options CSV.Options) :
-    IO (Trainer.Result input output) := do
+def train (runtime : Session.Config) (flags : Options.Training Options.CSV) :
+    IO (Trainer.TrainedModel inputShape outputShape) := do
   Data.requireFile exeName "CSV dataset" flags.data.path RealData.missingAutoMPGHint
   let trainer :=
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := mse }
+          objective := .mse }
   trainer.train
-    (data flags.data.path runtime.seed)
-    (flags.training.trainOptions
+    (RealData.autoMPG flags.data.path batchSize runtime.seed)
+    (flags.training.toTrainOptions
       (logTitle := "MLP tabular training")
       (logNotes := #[s!"dataset={flags.data.path}", s!"batch={batchSize}"]))
 
 /-- Auto MPG CLI entrypoint for CPU or CUDA, by default one step at learning rate `1e-3`. -/
 def main (args : List String) : IO UInt32 :=
   CSV.train exeName args
-    Examples.RealData.autoMPGCsv defaultLogPath 1 1e-3
+    Data.RealPaths.autoMPGCSV defaultLogPath 1 1e-3
     (Training.banner exeName "Auto MPG MLP regression")
     train (fun result => result.printSummary)
 
-end TorchLean.Examples.MLP
+end TorchLeanExamples.Models.Supervised.MLP

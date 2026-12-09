@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import Mathlib.Analysis.SpecialFunctions.Sigmoid
-public import TorchLean.Verify.CROWN.BoundOps
+public import TorchLean.Verify.CROWN.BoundOps.Lawful
 public import TorchLean.Tensor.ConfiguredBinary
 public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Interval.Outward
 public import FloatLib.Numerics.Enclosure.Interval.ElementaryProof
@@ -20,9 +20,12 @@ from FloatLib's arithmetic rounded down and up. Binary32 registers it as its `Bo
 IBP and CROWN code written against `BoundOps` runs on `α := ExecFloat.Binary 8 23` with outward
 rounding on the float32 grid, as long as the endpoints stay finite.
 
-The `NonlinearBoundOps` instance computes a rational enclosure of each transfer and rounds it
-outward. The theorems in `CROWN.Binary32`, from `divBounds_sound` to `cosBounds_sound`, prove
-that each successful result contains the real image of its input interval.
+`NonlinearBoundOps.rational R` computes a rational enclosure of each transfer and rounds it outward
+with FloatLib's outward rounding `R`, for any format that `R` decodes.
+`NonlinearBoundOps.rational_encloses` proves once that each successful result contains the real
+image of its input interval, read by the finite decoding `Interval.ContainsReal R.decode`, which
+gives no real value to a NaN or an infinity. Binary32 registers it with its own cutoff and working
+precisions.
 
 Neither instance follows a paper. We built both by hand on FloatLib's directed arithmetic and its
 rational enclosures.
@@ -33,7 +36,7 @@ rational enclosures.
 open FloatLib.Floats (ExecFloat)
 open FloatLib.Floats.ExecFloat (Binary)
 open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
-open FloatLib.Numerics (Interval)
+open FloatLib.Numerics (Interval OutwardRounding)
 
 namespace TorchLean.CROWN
 
@@ -56,131 +59,125 @@ native overflow value on a directed overflow, which can lie inside the true boun
 instance (priority := 1000) instBoundOpsBinary32 :
     BoundOps (ExecFloat.Binary 8 23) := BoundOps.configured rfl
 
-namespace Binary32
+namespace NonlinearBoundOps
+
+variable {α : Type} [Storage α] [Context α]
 
 /--
-Decode both endpoints to rationals, enclose the image with the rational kernel `f`, and round the
-result outward to binary32. The result is `none` when an endpoint is exceptional, the interval is
-reversed, `f` returns `none`, or a rounded endpoint is not finite.
+Decode both endpoints with `R`, enclose the image with the rational kernel `f`, and round the
+result outward with `R`. The result is `none` when an endpoint does not decode, the interval is
+reversed, `f` returns `none`, or `R` cannot round an endpoint.
 -/
-def unaryBounds? (f : Interval ℚ → Option (Interval ℚ)) (lo hi : Binary 8 23) :
-    Option (Binary 8 23 × Binary 8 23) := do
-  let I ← (⟨lo, hi⟩ : Interval (Binary 8 23)).decode? Binary.toRat?
-  if I.lo ≤ I.hi then
-    let J ← f I
-    let K ← Interval.encloseInterval? Binary.intervalRounding J
-    pure (K.lo, K.hi)
+def rationalUnary? (R : OutwardRounding α ℚ) (f : Interval ℚ → Option (Interval ℚ))
+    (I : Interval α) : Option (Interval α) := do
+  let a ← I.decode? R.decode
+  if a.lo ≤ a.hi then
+    let J ← f a
+    Interval.encloseInterval? R J
   else
     none
 
 /--
-Rational enclosure of `exp` with the argument clamped at -128, so that argument reduction stays
-bounded. An upper endpoint above 128 already rules out a finite binary32 enclosure, and the result
-is `none`. A lower endpoint below -128 gets the lower bound zero. The upper bound is the enclosure
-of `exp` at the upper endpoint, or of `exp (-128)` when the whole interval lies below -128.
+Rational enclosure of `exp` with the argument clamped at `-cutoff`, so that argument reduction stays
+bounded, and `terms` the working precision of FloatLib's kernel. An upper endpoint above `cutoff`
+gives `none`: the cutoff is a format's choice, above which no finite enclosure exists. A lower
+endpoint below `-cutoff` gets the lower bound zero. The upper bound is the enclosure of `exp` at the
+upper endpoint, or of `exp (-cutoff)` when the whole interval lies below `-cutoff`.
 
 The clamp avoids repeatedly squaring enormous exact rationals for extreme finite inputs.
 -/
-def expRationalBounds? (I : Interval ℚ) : Option (Interval ℚ) :=
-  if I.hi ≤ 128 then
-    let J := Interval.expBounds ⟨max I.lo (-128), max I.hi (-128)⟩ 16
-    some ⟨if I.lo < -128 then 0 else J.lo, J.hi⟩
+def expRationalBounds? (cutoff : ℚ) (terms : Nat) (I : Interval ℚ) : Option (Interval ℚ) :=
+  if I.hi ≤ cutoff then
+    let J := Interval.expBounds ⟨max I.lo (-cutoff), max I.hi (-cutoff)⟩ terms
+    some ⟨if I.lo < -cutoff then 0 else J.lo, J.hi⟩
   else
     none
 
 /--
-Rational enclosure of `sqrt` on the nonnegative part of an interval: an interval that crosses zero
-has its lower endpoint clamped to zero, and an interval below zero gives `none`. The dyadic grid
-has enough precision to resolve binary32 square roots even at the smallest positive input.
+Rational enclosure of `sqrt` on the nonnegative part of an interval, on FloatLib's dyadic grid of
+precision `precision`: an interval that crosses zero has its lower endpoint clamped to zero, and an
+interval below zero gives `none`.
 -/
-def sqrtRationalBounds? (I : Interval ℚ) : Option (Interval ℚ) :=
-  if 0 ≤ I.hi then Interval.sqrtBounds? ⟨max 0 I.lo, I.hi⟩ 100 else none
-
-end Binary32
-
-open Binary32
+def sqrtRationalBounds? (precision : Nat) (I : Interval ℚ) : Option (Interval ℚ) :=
+  if 0 ≤ I.hi then Interval.sqrtBounds? ⟨max 0 I.lo, I.hi⟩ precision else none
 
 /--
-Nonlinear enclosures from FloatLib's whole-interval rational kernels, with checked directed
-binary32 rounding. Sigmoid and tanh get the fixed ranges `[0, 1]` and `[-1, 1]`, and layer
-normalization returns `none`. Successful results have finite endpoints. Reversed intervals, NaN,
-infinity, division through zero, invalid logarithm and square-root domains, and overflow return
-`none`.
+Nonlinear enclosures from FloatLib's whole-interval rational kernels, rounded outward by `R`. The
+argument of `exp` is cut off at `expCutoff` (`expRationalBounds?`), `terms` is the working precision
+of the `exp`, `log`, sine and cosine kernels and `sqrtPrecision` the grid of the square root.
+Sigmoid and tanh get the fixed ranges `[0, 1]` and `[-1, 1]`, and layer normalization returns
+`none`. Endpoints that do not decode, reversed intervals, division through zero, invalid logarithm
+and square-root domains, and an endpoint `R` cannot round return `none`.
 
-The containment theorems below read endpoints by exact finite decoding. The IEEE carrier also
-holds exceptional values, so it gets no global lawful instance.
+It is not an instance: the cutoff and precisions belong to a format. A format whose `R` decodes
+exceptional values to nothing gets no lawful instance; `rational_encloses` reads its intervals by
+finite decoding.
 -/
-instance (priority := 1000) instNonlinearBoundOpsBinary32 :
-    NonlinearBoundOps (ExecFloat.Binary 8 23) where
-  divBounds aLo aHi bLo bHi :=
-    if (Interval.ofBounds? Binary.toRat? aLo aHi).isSome &&
-        (Interval.ofBounds? Binary.toRat? bLo bHi).isSome then
-      (Interval.div? Binary.intervalRounding ⟨aLo, aHi⟩ ⟨bLo, bHi⟩).map
-        fun I => (I.lo, I.hi)
+@[instance_reducible] def rational (R : OutwardRounding α ℚ) (expCutoff : ℚ)
+    (terms sqrtPrecision : Nat) : NonlinearBoundOps α where
+  divBounds a b :=
+    if (Interval.ofBounds? R.decode a.lo a.hi).isSome &&
+        (Interval.ofBounds? R.decode b.lo b.hi).isSome then
+      Interval.div? R a b
     else
       none
-  expBounds := unaryBounds? expRationalBounds?
-  logBounds := unaryBounds? (fun I => Interval.logBounds? I 16)
-  sqrtBounds := unaryBounds? sqrtRationalBounds?
-  sigmoidBounds := unaryBounds? (fun _ => some ⟨0, 1⟩)
-  tanhBounds := unaryBounds? (fun _ => some ⟨-1, 1⟩)
-  sinBounds := unaryBounds? (fun I => some (Interval.sinBounds I 16))
-  cosBounds := unaryBounds? (fun I => some (Interval.cosBounds I 16))
+  expBounds := rationalUnary? R (expRationalBounds? expCutoff terms)
+  logBounds := rationalUnary? R (fun I => Interval.logBounds? I terms)
+  sqrtBounds := rationalUnary? R (sqrtRationalBounds? sqrtPrecision)
+  sigmoidBounds := rationalUnary? R (fun _ => some ⟨0, 1⟩)
+  tanhBounds := rationalUnary? R (fun _ => some ⟨-1, 1⟩)
+  sinBounds := rationalUnary? R (fun I => some (Interval.sinBounds I terms))
+  cosBounds := rationalUnary? R (fun I => some (Interval.cosBounds I terms))
   layerNormAbsBound := fun _ => none
 
-private theorem Binary32.unaryBounds?_sound {f : Interval ℚ → Option (Interval ℚ)}
-    {g : ℝ → ℝ}
+omit [Storage α] [Context α] in
+private theorem rationalUnary?_sound {R : OutwardRounding α ℚ}
+    {f : Interval ℚ → Option (Interval ℚ)} {g : ℝ → ℝ}
     (hf : ∀ {I J : Interval ℚ}, f I = some J → ∀ {x : ℝ},
-      I.ContainsReal some x → J.ContainsReal some (g x))
-    {lo hi outLo outHi : Binary 8 23}
-    (h : unaryBounds? f lo hi = some (outLo, outHi)) {x : ℝ}
-    (hx : (⟨lo, hi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (g x) := by
-  cases hI : (⟨lo, hi⟩ : Interval (Binary 8 23)).decode? Binary.toRat? with
-  | none => simp [unaryBounds?, hI] at h
-  | some I =>
-    by_cases horder : I.lo ≤ I.hi
-    · cases hJ : f I with
-      | none => simp [unaryBounds?, hI, horder, hJ] at h
+      I.ContainsReal some x → J.ContainsReal some (g x)) :
+    UnaryEnclosure (Interval.ContainsReal R.decode) g (rationalUnary? R f) := by
+  intro I K x h hx
+  cases hI : I.decode? R.decode with
+  | none => simp [rationalUnary?, hI] at h
+  | some a =>
+    by_cases horder : a.lo ≤ a.hi
+    · cases hJ : f a with
+      | none => simp [rationalUnary?, hI, horder, hJ] at h
       | some J =>
-        cases hK : (Interval.encloseInterval? Binary.intervalRounding J :
-            Option (Interval (Binary 8 23))) with
-        | none => simp [unaryBounds?, hI, horder, hJ, hK] at h
-        | some K =>
-          obtain ⟨rfl, rfl⟩ : K.lo = outLo ∧ K.hi = outHi := by
-            simpa [unaryBounds?, hI, horder, hJ, hK] using h
-          apply Interval.containsReal_encloseInterval? Binary.intervalRounding hK
-          exact (Interval.containsReal_some_iff _ _).1
-            (hf hJ ((Interval.containsReal_some_iff _ _).2
-              ((Interval.containsReal_iff_of_decode? hI x).1 hx)))
-    · simp [unaryBounds?, hI, horder] at h
+        have hK : Interval.encloseInterval? R J = some K := by
+          simpa [rationalUnary?, hI, horder, hJ] using h
+        apply Interval.containsReal_encloseInterval? R hK
+        exact (Interval.containsReal_some_iff _ _).1
+          (hf hJ ((Interval.containsReal_some_iff _ _).2
+            ((Interval.containsReal_iff_of_decode? hI x).1 hx)))
+    · simp [rationalUnary?, hI, horder] at h
 
-private theorem Binary32.expRationalBounds?_sound {I J : Interval ℚ}
-    (h : expRationalBounds? I = some J) {x : ℝ} (hx : I.ContainsReal some x) :
+private theorem expRationalBounds?_sound {cutoff : ℚ} {terms : Nat} {I J : Interval ℚ}
+    (h : expRationalBounds? cutoff terms I = some J) {x : ℝ} (hx : I.ContainsReal some x) :
     J.ContainsReal some (Real.exp x) := by
   unfold expRationalBounds? at h
   split at h
   · cases h
-    have hx' : (⟨max I.lo (-128), max I.hi (-128)⟩ : Interval ℚ).ContainsReal
-        some (max x (-128)) := by
+    have hx' : (⟨max I.lo (-cutoff), max I.hi (-cutoff)⟩ : Interval ℚ).ContainsReal
+        some (max x (-(cutoff : ℝ))) := by
       obtain ⟨hl, hu⟩ := (Interval.containsReal_some_iff _ _).1 hx
       apply (Interval.containsReal_some_iff _ _).2
-      simpa using And.intro (max_le_max hl (le_refl (-128 : ℝ)))
-        (max_le_max hu (le_refl (-128 : ℝ)))
+      simpa using And.intro (max_le_max hl (le_refl (-(cutoff : ℝ))))
+        (max_le_max hu (le_refl (-(cutoff : ℝ))))
     obtain ⟨hl, hu⟩ := (Interval.containsReal_some_iff _ _).1
-      (Interval.containsReal_expBounds _ 16 hx')
+      (Interval.containsReal_expBounds _ terms hx')
     apply (Interval.containsReal_some_iff _ _).2
     refine ⟨?_, (Real.exp_le_exp.mpr (le_max_left _ _)).trans hu⟩
     dsimp only
     split_ifs with hlo
     · simpa using (Real.exp_pos x).le
-    · have hlow : (-128 : ℝ) ≤ (I.lo : ℝ) := by exact_mod_cast le_of_not_gt hlo
+    · have hlow : (-(cutoff : ℝ)) ≤ (I.lo : ℝ) := by exact_mod_cast le_of_not_gt hlo
       have hlowx := hlow.trans ((Interval.containsReal_some_iff _ _).1 hx).1
       simpa [max_eq_left hlowx] using hl
   · contradiction
 
-private theorem Binary32.sqrtRationalBounds?_sound {I J : Interval ℚ}
-    (h : sqrtRationalBounds? I = some J) {x : ℝ} (hx : I.ContainsReal some x) :
+private theorem sqrtRationalBounds?_sound {precision : Nat} {I J : Interval ℚ}
+    (h : sqrtRationalBounds? precision I = some J) {x : ℝ} (hx : I.ContainsReal some x) :
     J.ContainsReal some (Real.sqrt x) := by
   unfold sqrtRationalBounds? at h
   split at h
@@ -197,100 +194,49 @@ private theorem Binary32.sqrtRationalBounds?_sound {I J : Interval ℚ}
       simpa [max_eq_left hx0', Real.sqrt_eq_zero_of_nonpos hx0'] using hb
   · contradiction
 
-namespace Binary32
+/-- Every successful transfer of `rational R` contains the real image of every real its input
+intervals contain, read by the finite decoding of `R`: the evidence of every format with an
+outward rounding into `ℚ`. -/
+theorem rational_encloses (R : OutwardRounding α ℚ) (expCutoff : ℚ) (terms sqrtPrecision : Nat) :
+    @Encloses α _ _ (rational R expCutoff terms sqrtPrecision)
+      (Interval.ContainsReal R.decode) :=
+  letI := rational R expCutoff terms sqrtPrecision
+  { div {I₁ I₂ J x y} h hx hy := by
+      change (if _ then _ else none) = some J at h
+      split at h
+      · exact Interval.containsReal_div? R h hx hy
+      · contradiction
+    exp := rationalUnary?_sound fun {_I _J} h {_x} hx => expRationalBounds?_sound h hx
+    log := rationalUnary?_sound fun {_I _J} h {_x} hx => Interval.containsReal_logBounds? h hx
+    sqrt := rationalUnary?_sound fun {_I _J} h {_x} hx => sqrtRationalBounds?_sound h hx
+    sigmoid := rationalUnary?_sound fun {_I _J} h {x} _ => by
+      cases h
+      apply (Interval.containsReal_some_iff _ _).2
+      simpa using And.intro (Real.sigmoid_nonneg x) (Real.sigmoid_le_one x)
+    tanh := rationalUnary?_sound fun {_I _J} h {x} _ => by
+      cases h
+      apply (Interval.containsReal_some_iff _ _).2
+      simpa using And.intro (Real.neg_one_lt_tanh x).le (Real.tanh_lt_one x).le
+    sin := rationalUnary?_sound fun {I _J} h {_x} hx => by
+      cases h
+      exact Interval.containsReal_sinBounds I terms hx
+    cos := rationalUnary?_sound fun {I _J} h {_x} hx => by
+      cases h
+      exact Interval.containsReal_cosBounds I terms hx
+    layerNormAbsBound h := nomatch h }
 
-/-- If `divBounds` returns an interval, it contains `x / y` for every real `x` in the first input
-interval and every real `y` in the second. -/
-theorem divBounds_sound {aLo aHi bLo bHi outLo outHi : Binary 8 23}
-    (h : NonlinearBoundOps.divBounds aLo aHi bLo bHi = some (outLo, outHi))
-    {x y : ℝ}
-    (hx : (⟨aLo, aHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x)
-    (hy : (⟨bLo, bHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? y) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (x / y) := by
-  change (if _ then _ else none) = some (outLo, outHi) at h
-  split at h
-  · cases hK : Interval.div? Binary.intervalRounding
-        (⟨aLo, aHi⟩ : Interval (Binary 8 23)) ⟨bLo, bHi⟩ with
-    | none => simp [hK] at h
-    | some K =>
-      obtain ⟨rfl, rfl⟩ : K.lo = outLo ∧ K.hi = outHi := by simpa [hK] using h
-      exact Interval.containsReal_div? Binary.intervalRounding hK hx hy
-  · contradiction
+end NonlinearBoundOps
 
-/-- A successful `expBounds` result contains `Real.exp x` for every real `x` in the input interval,
-so the whole real image is covered, irrational values included. -/
-theorem expBounds_sound {lo hi outLo outHi : Binary 8 23}
-    (h : NonlinearBoundOps.expBounds lo hi = some (outLo, outHi)) {x : ℝ}
-    (hx : (⟨lo, hi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (Real.exp x) :=
-  unaryBounds?_sound
-    (fun {_I _J} h {_x} hx => expRationalBounds?_sound h hx) h hx
-
-/-- When `logBounds` succeeds, which needs a positive lower endpoint, its output contains
-`Real.log x` for every real `x` in the input interval. -/
-theorem logBounds_sound {lo hi outLo outHi : Binary 8 23}
-    (h : NonlinearBoundOps.logBounds lo hi = some (outLo, outHi)) {x : ℝ}
-    (hx : (⟨lo, hi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (Real.log x) :=
-  unaryBounds?_sound
-    (fun {_I _J} h {_x} hx => Interval.containsReal_logBounds? h hx) h hx
-
-/-- If `sqrtBounds` succeeds, its output contains `Real.sqrt x` for every real `x` in the input
-interval. `Real.sqrt` is zero on negative inputs, which matches the clamp of the lower endpoint to
-zero. -/
-theorem sqrtBounds_sound {lo hi outLo outHi : Binary 8 23}
-    (h : NonlinearBoundOps.sqrtBounds lo hi = some (outLo, outHi)) {x : ℝ}
-    (hx : (⟨lo, hi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (Real.sqrt x) :=
-  unaryBounds?_sound
-    (fun {_I _J} h {_x} hx => sqrtRationalBounds?_sound h hx) h hx
-
-/-- A successful `sigmoidBounds` result contains the logistic value `Real.sigmoid x` for every
-real `x` in the input interval. The transfer returns the fixed range `[0, 1]`. -/
-theorem sigmoidBounds_sound {lo hi outLo outHi : Binary 8 23}
-    (h : NonlinearBoundOps.sigmoidBounds lo hi = some (outLo, outHi)) {x : ℝ}
-    (hx : (⟨lo, hi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (Real.sigmoid x) := by
-  apply unaryBounds?_sound (f := fun _ => some ⟨0, 1⟩) (g := Real.sigmoid) ?_ h hx
-  intro I J hJ x _
-  cases hJ
-  apply (Interval.containsReal_some_iff _ _).2
-  simpa using And.intro (Real.sigmoid_nonneg x) (Real.sigmoid_le_one x)
-
-/-- When `tanhBounds` succeeds, its output contains `Real.tanh x` for every real `x` in the input
-interval. The transfer returns the fixed range `[-1, 1]`. -/
-theorem tanhBounds_sound {lo hi outLo outHi : Binary 8 23}
-    (h : NonlinearBoundOps.tanhBounds lo hi = some (outLo, outHi)) {x : ℝ}
-    (hx : (⟨lo, hi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (Real.tanh x) := by
-  apply unaryBounds?_sound (f := fun _ => some ⟨-1, 1⟩) ?_ h hx
-  intro I J hJ x _
-  cases hJ
-  apply (Interval.containsReal_some_iff _ _).2
-  simpa using And.intro (Real.neg_one_lt_tanh x).le (Real.tanh_lt_one x).le
-
-/-- If `sinBounds` succeeds, its output contains `Real.sin x` for every real `x` in the input
-interval, so a maximum or minimum of the sine inside the interval is covered too. -/
-theorem sinBounds_sound {lo hi outLo outHi : Binary 8 23}
-    (h : NonlinearBoundOps.sinBounds lo hi = some (outLo, outHi)) {x : ℝ}
-    (hx : (⟨lo, hi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (Real.sin x) := by
-  apply unaryBounds?_sound (f := fun I => some (Interval.sinBounds I 16)) ?_ h hx
-  intro I J hJ x hx
-  cases hJ
-  exact Interval.containsReal_sinBounds I 16 hx
-
-/-- A successful `cosBounds` result contains `Real.cos x` for every real `x` in the input
-interval. -/
-theorem cosBounds_sound {lo hi outLo outHi : Binary 8 23}
-    (h : NonlinearBoundOps.cosBounds lo hi = some (outLo, outHi)) {x : ℝ}
-    (hx : (⟨lo, hi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? x) :
-    (⟨outLo, outHi⟩ : Interval (Binary 8 23)).ContainsReal Binary.toRat? (Real.cos x) := by
-  apply unaryBounds?_sound (f := fun I => some (Interval.cosBounds I 16)) ?_ h hx
-  intro I J hJ x hx
-  cases hJ
-  exact Interval.containsReal_cosBounds I 16 hx
-
-end Binary32
+/--
+Nonlinear enclosures for `ExecFloat.Binary 8 23`: `NonlinearBoundOps.rational` with binary32's
+outward rounding, the `exp` cutoff `128` (`exp 128` is above the largest finite binary32 value),
+working precision `16`, and square-root grid `100`, which resolves binary32 square roots even at
+the smallest positive input. Successful results have finite endpoints. The IEEE carrier also holds
+exceptional values, so it gets no global lawful instance; `NonlinearBoundOps.rational_encloses` is
+its evidence.
+-/
+instance (priority := 1000) instNonlinearBoundOpsBinary32 :
+    NonlinearBoundOps (ExecFloat.Binary 8 23) :=
+  .rational Binary.intervalRounding 128 16 100
 
 end TorchLean.CROWN

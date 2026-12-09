@@ -5,7 +5,7 @@ import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
-import TorchLean.NN.Data.Synthetic
+import TorchLean.Tensor.Operations
 import TorchLean.NN.Data.CausalLM
 import TorchLean.NN.Models.KAN
 import TorchLean.NN.Models.CNN
@@ -30,7 +30,8 @@ import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
 import TorchLean.NN.Data.Image
 import TorchLean.NN.Builder
-import TorchLean.Verify.Lowering
+import TorchLean.NN.Sequential.Execution
+import TorchLean.Verify.CROWN.Arithmetic
 import TorchLean.NN.Sequential
 import TorchLean.NN.Models.MLP
 import TorchLeanBlueprint.Bib
@@ -41,7 +42,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
-open CROWN.FlatBox (lInfBall)
+open CROWN.FlatBox (linfBox)
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 /-! Guide page: the `quickstart_mlp` program, which fits a two-layer network to a known function. -/
@@ -49,15 +50,16 @@ open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 #doc (Manual) "Running Example" =>
 %%%
 tag := "running-example"
-file := "A-Running-Example"
+file := "Running-Example"
 %%%
 
-The `quickstart_mlp` program fits a two-layer network to a known function. Knowing the target lets
-us do more than watch the loss fall: we can write down weights that represent it exactly and
-compare them with the weights Adam finds. We can also perturb individual weights to check the
-backward pass, and enlarge the input region to see how the output bounds change. The source is
-{src "TorchLeanExamples/Quickstart/MLP.lean"}[`TorchLeanExamples/Quickstart/MLP.lean`]; the
-examples here reuse its definitions while comparing training configurations.
+This tutorial follows one small program from its definition to a verification query: the
+`quickstart_mlp` example, which fits a two-layer ReLU network to a known piecewise-linear function.
+Because the target is known, we can do more than watch the loss decrease. We can write down weights
+that represent the target exactly, check the backward pass against difference quotients, and
+propagate an input region through the lowered graph to see how the output bounds change. The program
+is {src "TorchLeanExamples/Quickstart/MLP.lean"}[`TorchLeanExamples/Quickstart/MLP.lean`]; the
+examples on this page restate its definitions so that each step can be run on its own.
 
 The task is to learn the piecewise-linear function
 
@@ -65,17 +67,17 @@ $$`y(x_1,x_2)
   =0.8\,\operatorname{ReLU}(x_1+x_2)
    -0.4\,\operatorname{ReLU}(x_2-x_1)+0.2`
 
-on a grid in $`[-1,1]^2`. Here $`x_1` and $`x_2` are the two input coordinates, and ReLU replaces
+on a grid in $`[-1,1]^2`, where $`x_1` and $`x_2` are the two input coordinates and ReLU replaces
 negative values with zero. Each term changes slope along a line through the input plane. A single
-affine layer can't represent those changes, but two ReLU units suffice. So we can separate the
+affine layer can't represent these changes, but two ReLU units suffice, so we can separate the
 network's ability to represent the target from the optimizer's success in finding it.
 
-# The Source Program
+# Model Definition
 
-Our model is a two-layer MLP:
+The model is a two-layer MLP:
 
 ```lean (name := reSource)
--- Keep the architecture fixed while we inspect
+-- The architecture stays fixed while we inspect
 -- initialization, gradients, and input bounds.
 def reModel : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
@@ -85,12 +87,13 @@ def reModel : nn.Builder (nn.Sequential [2] [1]) :=
   ]
 ```
 
-Read the type before the body. `nn.Builder` says that model construction consumes a deterministic
-seed stream, and `nn.Sequential [2] [1]` says that the initialized model will map a length-two
-tensor to a length-one tensor. Composition checks the hidden width `8`: the first linear layer
-produces length eight, ReLU preserves the shape, and the second linear layer expects length eight.
+The type carries most of the information. `nn.Builder` means that constructing the model consumes a
+deterministic seed stream, and `nn.Sequential [2] [1]` means that the initialized model maps a
+length-two tensor to a length-one tensor. Composition checks the hidden width `8`: the first linear
+layer produces length eight, ReLU preserves the shape, and the second linear layer expects length
+eight.
 
-Changing the second layer's input width to `7` breaks that composition:
+With the second layer's input width changed to `7`, the composition fails:
 
 ```lean +error -keep (name := reBad)
 -- The final layer asks for seven inputs, but the preceding
@@ -108,18 +111,18 @@ nn.Sequential!: layer 2 expects input shape [7], but layer 1 outputs [8].
 Change layer 2's input shape or insert a layer that converts [8] to [7].
 ```
 
-The final layer constrains ReLU's shape to `[7]`, so the diagnostic points to layer 2: that ReLU
-cannot consume the first layer's `[8]` output. Lean rejects the composition before a forward
-pass runs.
+Layers are numbered from one. Since ReLU preserves shape, the final layer forces ReLU's input
+shape to `[7]`, so the diagnostic reports that layer 2, the ReLU, can't consume the `[8]` output of
+layer 1. Lean rejects the composition before any forward pass runs.
 
-This model returns a one-element tensor, not a scalar, because the shape-indexed layer API treats
-the output feature dimension uniformly. So a dataset target must have shape `[1]`, not shape `[]`
-and not shape `[batch]`.
+The model returns a one-element tensor rather than a scalar, because the shape-indexed layer API
+treats the output feature dimension uniformly. Dataset targets therefore have shape `[1]`, not `[]`
+and not `[batch]`.
 
 # Seeded Initialization
 
-Linear layers need initial weights and biases. Hiding randomness in a global generator would make a
-model definition depend on ambient state. TorchLean instead represents initialization as a pure
+Linear layers need initial weights and biases. Drawing them from a global random generator would
+make the model definition depend on ambient state, so TorchLean represents initialization as a pure
 state computation:
 
 ```lean (name := reInitDef)
@@ -128,9 +131,8 @@ state computation:
 def reInit : nn.Sequential [2] [1] := nn.build 2026 reModel
 ```
 
-Running the same builder with the same seed produces the same initialization stream. Built this
-way, {lean}`reInit` records both the architecture and its initial parameter values. Its parameter
-shapes are:
+The same builder and seed always produce the same initialization stream, and {lean}`reInit`
+records both the architecture and its initial parameter values. Its parameter shapes are:
 
 ```lean (name := reShapes)
 -- Inspect the four state tensors in the order consumed by
@@ -142,9 +144,9 @@ shapes are:
 [[8, 2], [8], [1, 8], [1]]
 ```
 
-Four tensors, in layer order: first-layer weights `[8, 2]`, first-layer bias `[8]`, second-layer
-weights `[1, 8]`, second-layer bias `[1]`. The ReLU contributes nothing because it owns no
-parameters. And the initial values themselves live in a payload of exactly that shape list:
+In layer order, these are the first-layer weights `[8, 2]`, the first-layer bias `[8]`, the
+second-layer weights `[1, 8]` and the second-layer bias `[1]`. The ReLU has no parameters. The
+initial values form a payload indexed by exactly this shape list:
 
 ```lean (name := reState)
 -- The state type depends on this model's complete internal
@@ -157,20 +159,20 @@ nn.initialState reInit Float : TensorPack Float
   reInit.stateShapes
 ```
 
-After `TensorPack Float`, the printed shape expression depends on `reInit`, so it includes hidden
-state layout as well as the public input and output shapes. Sixteen entries come from the first
-weight tensor, eight from its bias, eight from the second weight, and one from its bias. That's
-thirty-three numbers grouped into four tensors. A function consuming this state can pattern-match
-those groups without looking up string keys. But it still needs the correct numerical payload: the
-type can't identify which training run produced two states of the same layout.
+The payload's type mentions `reInit.stateShapes`, so it records the hidden layout as well as the
+input and output shapes: sixteen entries in the first weight tensor, eight in its bias, eight in
+the second weight tensor and one in its bias, thirty-three numbers in four tensors. A function
+consuming this state can pattern-match on the four groups without looking up string keys. The type
+doesn't identify which training run produced a payload, though: two states with the same layout
+have the same type.
 
-That order is part of the forward-program interface. It isn't a PyTorch-style dictionary of names.
-Checkpoint adapters may use names at an external boundary, but they must eventually construct this
-typed ordered payload.
+The order is part of the forward program's interface, not a PyTorch-style dictionary of names.
+Checkpoint adapters can use names at an external boundary, but they eventually have to construct
+this typed, ordered payload.
 
 ## PyTorch State Dictionaries
 
-PyTorch's `state_dict` gives names to the corresponding tensors
+PyTorch's `state_dict` names the corresponding tensors
 {Informal.citep pytorch2019}[]:
 
 ```
@@ -183,16 +185,16 @@ PyTorch's `state_dict` gives names to the corresponding tensors
 [(8, 2), (8,), (1, 8), (1,)]
 ```
 
-Those four shapes are identical to the four Lean shapes above, in the same order. What differs is
-how they're named. PyTorch names them with strings that encode a position in the module list, so
-index `1` is missing because the parameterless ReLU sits there. Lean names them by position in a
-type-level list. Reordering entries with different shapes is a type error, but swapping equally
-shaped entries still requires a value-level check. Translating between the two conventions without
-losing that guarantee is the subject of the {ref "pytorch-roundtrip"}[round-trip chapter].
+The four shapes and their order match the Lean shape list. The keys differ: PyTorch's strings
+encode a position in the module list, which is why index `1`, the parameterless ReLU, is missing,
+while Lean identifies each tensor by its position in a type-level list. Reordering entries of
+different shapes is a type error, but swapping two entries of the same shape still requires a
+value-level check. The {ref "pytorch-roundtrip"}[round trip page] translates between the two
+conventions.
 
 # The Dataset
 
-In the source example, the target is:
+With ReLU written out on scalars, the target is:
 
 ```lean (name := reTargetDef)
 -- Two ReLU terms create sloped regions separated by a flat
@@ -203,7 +205,7 @@ def reTarget (x : Tensor Float [2]) : Tensor Float [1] :=
     - 0.4 * relu (x[1] - x[0]) + 0.2]
 ```
 
-Evaluating three corners and a held-out point shows both sloped and flat parts of the target:
+Three grid corners and a held-out point cover the sloped and flat parts of the target:
 
 ```lean (name := reTargetEval)
 -- Evaluate three grid corners and one point between grid
@@ -230,66 +232,71 @@ Evaluating three corners and a held-out point shows both sloped and flat parts o
 [0.200000]
 ```
 
-At `[1, 1]`, the first ReLU receives two and the second receives zero, giving
-`0.8 * 2 + 0.2 = 1.8`. At `[-1, 1]`, those roles switch, giving `-0.4 * 2 + 0.2 = -0.6`. At the
-remaining two points both terms vanish. So the target contains more structure than a single affine
-map: a learner must discover where each contribution turns on. A held-out input is useful because a
-small training loss on the grid doesn't determine what the fitted function does between its rows.
+At `[1, 1]`, the first ReLU receives two and the second zero, giving `0.8 * 2 + 0.2 = 1.8`. At
+`[-1, 1]` the roles switch, giving `-0.4 * 2 + 0.2 = -0.6`. At the remaining two points both terms
+vanish. A learner therefore has to find where each contribution turns on, which a single affine map
+can't express.
 
-Both ReLUs are off when $`x_1+x_2\le0` and $`x_2\le x_1`, so that region is flat at `0.2`.
-The held-out point `[0.25, -0.75]` lies inside this region and between the grid coordinates used
-for training. Its prediction tests the learned function away from the sampled inputs.
+Both ReLUs are off when $`x_1+x_2\le0` and $`x_2\le x_1`, so the target is flat at `0.2` on that
+region. The held-out point `[0.25, -0.75]` lies inside it and between the grid coordinates used for
+training, so its prediction tests the learned function away from the sampled inputs. A small
+training loss on the grid doesn't determine what the fitted function does between grid points.
 
 Sampling five positions on each input axis gives 25 examples:
 
 ```lean (name := reGrid)
 -- Five positions on each axis produce 25 rows, each
 -- containing two input coordinates.
-#check Data.Synthetic.squareGrid (-1.0 : Float) 1.0 5
+#check Tensor.cartesianProd [5, 5]
+  (Tensor.linspace (-1.0 : Float) 1.0 5,
+    Tensor.linspace (-1.0) 1.0 5, ())
 ```
 
 ```leanOutput reGrid (whitespace := lax)
-Data.Synthetic.squareGrid (-1.0) 1.0 5 : Tensor Float [5 * 5, 2]
+Tensor.cartesianProd [5, 5] (Tensor.linspace (-1.0) 1.0 5, Tensor.linspace (-1.0) 1.0 5, ()) :
+  Tensor Float [Shape.size [5, 5], Shape.rank [5, 5]]
 ```
 
-In the printed type, the first dimension retains the expression `5 * 5` from the generator's type.
-Lean can reduce that expression to `25`, so `[5 * 5, 2]` and `[25, 2]` are definitionally equal
-shapes.
+The printed type keeps the generator's expressions `Shape.size [5, 5]`, the number of points, and
+`Shape.rank [5, 5]`, one column per axis. They reduce to `25` and `2`, so this shape is
+definitionally equal to `[25, 2]` and to `[5 * 5, 2]`.
 
-`Tensor.mapLeading` applies the target to each row without fixing the operation to vectors or
+`Tensor.mapLeading` applies the target to each row; the operation isn't specific to vectors or to
 regression:
 
 ```lean (name := reData)
 -- Apply the same target to each input row before pairing
 -- inputs and length-one labels.
-def reData : Trainer.Dataset [2] [1] :=
-  let inputs := Data.Synthetic.squareGrid (-1.0) 1.0 5
+def reData : Data.Dataset [2] [1] :=
+  let axis : Tensor Float [5] :=
+    Tensor.linspace (-1.0) 1.0 5
+  let inputs := Tensor.cartesianProd [5, 5] (axis, axis, ())
   Data.fromTensors inputs
     (Tensor.mapLeading [5 * 5] reTarget inputs)
 ```
 
-`mapLeading [5 * 5]` treats the first axis as a collection of samples and passes each remaining
-length-two tensor to `reTarget`. Since that function returns shape `[1]`, the resulting target
-tensor has shape `[25, 1]`. `Data.fromTensors` then pairs rows with the same sample index. Nothing
-in this construction reshuffles rows or generates targets independently, so you can read the
-pairing off the expression. That matters when debugging training: correct shapes alone would still
-permit labels to be attached to the wrong input rows.
+`mapLeading [5 * 5]` treats the first axis as the sample axis and passes each length-two row to
+`reTarget`. That function returns shape `[1]`, so the target tensor has shape `[25, 1]`.
+`Data.fromTensors` then pairs rows with the same sample index. The construction never reorders rows
+or generates targets separately, so the pairing of inputs and labels can be read off the
+expression. This matters when debugging training, since correct shapes alone don't rule out labels
+attached to the wrong rows.
 
 # Training
 
-A trainer combines the model, objective, optimizer, seed, and runtime choices:
+A trainer combines the model, objective, optimizer, seed and runtime choices:
 
 ```
 -- Preserve the command-line runtime choices while setting
 -- the training objective and optimizer.
 def trainer := Trainer.create model
-  { flags.runtime with
+  { runtime with
       objective := .mse
       optimizer := optim.adam { lr := 0.03 }
-      seed := flags.seed }
+      seed := seed }
 ```
 
-Run the complete checked-in command from the repository root:
+The complete checked-in command, run from the repository root:
 
 ```terminal
 # Train the checked-in MLP example for 200 updates from
@@ -300,40 +307,37 @@ scripts/lake.sh exe torchlean quickstart_mlp \
   --seed 2026
 ```
 
-That command reports the dataset size, mean loss before and after training, periodic step losses,
-and a prediction at the held-out input. Read the two loss reports separately: `mean_loss` evaluates
-all 25 examples, while a step loss measures the single example used for that update. So a low step
-loss can coexist with a much larger dataset mean.
+The command reports the dataset size, the mean loss before and after training, periodic step
+losses, and predictions at the held-out input. The two kinds of loss measure different things:
+`mean_loss` averages over all 25 examples, while a step loss is the loss of the single example used
+for that update, so a low step loss can coexist with a much larger dataset mean.
 
-Compare `trained(heldout)` with the target `0.2` as well. That prediction tests one point between
-grid locations, so it answers a different question from the average error on the training grid.
-
-Whenever we return to `quickstart_mlp`, we keep this seed and configuration fixed, though later
-chapters also introduce smaller purpose-built variants.
+`trained(heldout)` should be compared with the target `0.2`. It measures the fit at one point
+between grid locations, which is a different question from the average error on the training grid.
 
 ## IEEE Binary32 Reference Execution
 
-With `--arithmetic ieee`, the same command selects FloatLib's executable binary32 arithmetic in
-place of the host's native operations:
+With `--arithmetic ieee`, the same command replaces the native binary32 operations (Lean's
+`Float32`, the default) with FloatLib's executable software binary32:
 
 ```terminal
 scripts/lake.sh exe torchlean quickstart_mlp --device cpu --steps 200 \
   --seed 2026 --arithmetic ieee
 ```
 
-In this run, the model, seed, samples, and Adam settings match the native command above. What
-changes is the selected scalar, FloatLib's `ExecFloat.Binary 8 23`, so forward evaluation, the
-backward pass, and the optimizer all use the reference arithmetic. Compare the starting loss, final
-loss, and held-out prediction. Matching printed decimals would establish agreement only at that
-display precision, for these runs. We explain how rounding can separate the results in the
-{ref "floats"}[floating-point chapter], and {ref "motivation"}[the motivation chapter] shows a
-bound-propagation example where the two do disagree.
+The model, seed, samples and Adam settings are those of the native command above. Only the scalar
+type changes, to FloatLib's `ExecFloat.Binary 8 23`, so the forward pass, the backward pass and the
+optimizer all use the reference arithmetic. Matching printed decimals in the starting loss, final
+loss and held-out prediction would establish agreement only at display precision, for these runs.
+The {ref "floats"}[floating-point chapter] explains how rounding can separate the results, and the
+{ref "motivation"}[motivation page] shows a bound-propagation example where native and reference
+arithmetic disagree.
 
 ## PyTorch Training Comparison
 
-For comparison, the following PyTorch program uses the same architecture, 25-point grid, target,
-mean squared error, and Adam learning rate. Its loop uses a full batch at each step, and that
-difference matters when comparing the results.
+The following PyTorch program uses the same architecture, 25-point grid, target, mean squared error
+and Adam learning rate. Its loop takes a full batch at each step, and that difference matters when
+comparing the results.
 
 ```terminal
 python3 - <<'PY'
@@ -363,13 +367,13 @@ with torch.no_grad():
 PY
 ```
 
-PyTorch's loop evaluates 25 examples per update: 5000 example gradients across 200 steps, compared
-with 200 in the Lean command. And the two libraries use different initialization generators. So
-comparing their final losses compares two training procedures and doesn't isolate the arithmetic
-implementation. To make that comparison, supply the same parameter tensors and use the same samples
-in the same update order.
+The PyTorch loop evaluates 25 examples per update, 5000 example gradients over 200 steps against
+200 for the Lean command, and the two libraries use different initialization generators. Comparing
+their final losses therefore compares two training procedures and doesn't isolate the arithmetic.
+That comparison needs the same initial parameter tensors and the same samples in the same update
+order.
 
-# Training Step
+# The Training Step
 
 For one sampled pair $`(x,y)`, the runtime performs:
 
@@ -382,16 +386,16 @@ For one sampled pair $`(x,y)`, the runtime performs:
 7. replace each parameter with its updated value
 8. release or retain runtime buffers according to ownership.
 
-Write the four parameter tensors as $`\theta=(W_1,b_1,W_2,b_2)`. Its weight matrices map two input
-coordinates to eight hidden coordinates, then eight hidden coordinates to one output, and its
-biases have lengths eight and one. With that notation, the forward map is
+Write the four parameter tensors as $`\theta=(W_1,b_1,W_2,b_2)`. The weight matrices map two input
+coordinates to eight hidden coordinates and eight hidden coordinates to one output, and the biases
+have lengths eight and one. The forward map is
 
 $$`f_\theta(x)
   =W_2\,\operatorname{ReLU}(W_1x+b_1)+b_2`.
 
-Step two has a specification-level twin that we can run on its own. `MLP.forward` is that
-equation as a pure function of two weight-and-bias records, without an autograd tape, although its
-tensor operations can still allocate intermediate buffers:
+Step 2 has a specification-level counterpart that runs on its own. `MLP.forward` is this equation
+as a pure function of two weight-and-bias records, with no autograd tape, although its tensor
+operations can still allocate intermediate buffers:
 
 ```lean (name := reForward)
 -- Unpack the initial state in layer order and evaluate it
@@ -403,8 +407,8 @@ def rePred : Tensor Float [1] :=
       (m := reInit) with
   | .cons w1 (.cons b1 (.cons w2 (.cons b2 .nil))) =>
       MLP.forward (α := Float)
-        { weights := w1, bias := b1 }
-        { weights := w2, bias := b2 } reHeldout
+        { weight := w1, bias := b1 }
+        { weight := w2, bias := b2 } reHeldout
 
 #eval rePred
 ```
@@ -413,63 +417,63 @@ def rePred : Tensor Float [1] :=
 [-0.047640]
 ```
 
-The pattern match reads the four tensors from the initial state. Compare this result with
+The pattern match reads the four tensors of the initial state. This value can be compared with
 `untrained(heldout)` from the command above: both start from the seed-2026 payload, but this
-calculation uses host `Float` while the trainer selects its configured arithmetic. If they
-disagree, this small forward calculation helps separate an error in the MLP equations from an error
-in loading or executing the state, or a difference in rounding, and it also gives proofs a
-computation to refer to without including tape management. That comparison checks a single input:
-equality for all inputs requires a theorem. We keep using this initial payload in the derivative
-and interval examples below.
+calculation uses binary64 `Float`, while the trainer uses its configured arithmetic. A disagreement
+beyond rounding would point to an error in the MLP equations or in loading or executing the state.
+The pure forward map also gives proofs a computation to refer to without tape management. The
+comparison covers one input; equality for all inputs requires a theorem. The derivative and
+interval examples below keep using this initial payload.
 
 For a single example the loss is a scalar function of $`\theta`, even though the prediction has
 shape `[1]`. Reverse mode computes vector-Jacobian products from that scalar back to all four
-tensors {Informal.citep baydin2018}[], and Adam then uses those gradients and its optimizer state
-to construct the next payload.
+tensors {Informal.citep baydin2018}[], and Adam uses those gradients and its optimizer state to
+construct the next payload.
 
-To reason about that update, we need to connect the eager runtime's saved tensors and tape nodes to
-an ideal VJP. TorchLean's autograd proofs state the derivative rule, while rounded VJP error
-transformers bound the numerical discrepancy. Optimizer contracts then describe how those gradients
-enter SGD, momentum, or AdamW updates {Informal.citep adamw2019}[].
+Reasoning about that update means connecting the eager runtime's saved tensors and tape nodes to an
+ideal VJP. TorchLean's autograd proofs state the derivative rules, rounded VJP error transformers
+bound the numerical discrepancy, and optimizer contracts describe how the gradients enter SGD,
+momentum and AdamW updates {Informal.citep adamw2019}[].
 
-# Exact Representation Of The Target
+# Exact Representation of the Target
 
-The target doesn't need all eight hidden units. You can read the parameters of a two-unit network
-off its definition. The term $`0.8\operatorname{ReLU}(x_1+x_2)` is one hidden unit with incoming
-row $`(1,1)` and outgoing weight $`0.8`, and $`-0.4\operatorname{ReLU}(x_2-x_1)` is a second with
-row $`(-1,1)` and outgoing weight $`-0.4`. That leaves $`+0.2` as the output bias. Setting those
-values by hand gives:
+The target needs only two of the eight hidden units, and their parameters can be read off its
+definition. The term $`0.8\operatorname{ReLU}(x_1+x_2)` is one hidden unit with incoming row
+$`(1,1)` and outgoing weight $`0.8`, and $`-0.4\operatorname{ReLU}(x_2-x_1)` is a second unit with
+row $`(-1,1)` and outgoing weight $`-0.4`. That leaves $`+0.2` as the output bias:
 
 ```lean (name := reExact)
 -- Encode the target directly with two hidden units, then
 -- check its finite-grid loss.
 def reExactHidden : Linear Float 2 2 :=
-  { weights := [[1.0, 1.0], [-1.0, 1.0]]
+  { weight := [[1.0, 1.0], [-1.0, 1.0]]
     bias := [0.0, 0.0] }
 
 def reExactOut : Linear Float 2 1 :=
-  { weights := [[0.8, -0.4]], bias := [0.2] }
+  { weight := [[0.8, -0.4]], bias := [0.2] }
 
 def reExact (x : Tensor Float [2]) : Tensor Float [1] :=
   MLP.forward (α := Float)
     reExactHidden reExactOut x
 
 def reGridInputs : Tensor Float [5 * 5, 2] :=
-  Data.Synthetic.squareGrid (-1.0) 1.0 5
+  let axis : Tensor Float [5] :=
+    Tensor.linspace (-1.0) 1.0 5
+  Tensor.cartesianProd [5, 5] (axis, axis, ())
 
 /-- Mean squared error of any candidate forward map over
 the 25 training points, so competing parameter settings can
 be compared on the same footing. -/
 def reGridLoss
     (f : Tensor Float [2] → Tensor Float [1]) : Float :=
-  Tensor.meanSquaredError
+  Tensor.mseLoss
     (Tensor.mapLeading [5 * 5] f reGridInputs)
     (Tensor.mapLeading [5 * 5] reTarget reGridInputs)
 
 #eval (reExact [0.25, -0.75], reExact [1.0, 1.0])
 #eval reGridLoss reExact
--- Printing six decimals would hide a small nonzero, so
--- ask the question directly.
+-- Six printed decimals could hide a small nonzero loss, so
+-- compare with zero directly.
 #eval reGridLoss reExact == 0.0
 ```
 
@@ -486,40 +490,39 @@ true
 ```
 
 The hidden rows compute the two linear forms in `reTarget`, and the readout applies their
-coefficients. We took these weights straight from the target equation. Their computed grid loss is
-zero (even beyond the six printed decimals), as the final Boolean confirms, and their held-out
-prediction is `0.2`.
+coefficients. The computed grid loss is zero, also beyond the six printed decimals, as the Boolean
+test confirms, and the held-out prediction is `0.2`.
 
-Over the reals, the construction represents the target by definition. The floating-point test
-covers this finite grid, but it doesn't establish equality for every input (including overflow and
-non-finite cases). If a training run leaves a nonzero error, insufficient width alone can't explain
-it: the architecture can contain this two-unit construction. That distinction separates
-{ref "approximation-theory"}[approximation theory] from {ref "optimization-theory"}[optimization
-theory]. Even a zero-loss run need not recover these particular weights, as the following
-symmetries show.
+Over the reals, this network represents the target by construction. The floating-point test covers
+only the finite grid; it doesn't establish equality for every input, including overflow and
+non-finite cases. Since the eight-unit architecture contains this two-unit network, a nonzero error
+after training can't be explained by insufficient width alone. That is the distinction between
+{ref "approximation-theory"}[approximation theory] and {ref "optimization-theory"}[optimization
+theory]. A zero-loss run also need not recover these particular weights, because of the symmetries
+below.
 
 ## Parameter Symmetries
 
-The exact parameters above are not *the* exact parameters. ReLU is positively homogeneous, so
-scaling a hidden row by $`c>0` and its outgoing weight by $`1/c` leaves the function alone, and
-relabelling the hidden units does too:
+These weights are not the only exact solution. ReLU is positively homogeneous, so scaling a hidden
+row by $`c>0` and its outgoing weight by $`1/c` leaves the function unchanged, and so does
+permuting the hidden units:
 
 ```lean (name := reSymmetry)
 -- Row scaled up by four, outgoing weight down by four.
 def reScaledHidden : Linear Float 2 2 :=
-  { weights := [[4.0, 4.0], [-1.0, 1.0]]
+  { weight := [[4.0, 4.0], [-1.0, 1.0]]
     bias := [0.0, 0.0] }
 
 def reScaledOut : Linear Float 2 1 :=
-  { weights := [[0.2, -0.4]], bias := [0.2] }
+  { weight := [[0.2, -0.4]], bias := [0.2] }
 
 -- The same two units, listed in the other order.
 def rePermHidden : Linear Float 2 2 :=
-  { weights := [[-1.0, 1.0], [1.0, 1.0]]
+  { weight := [[-1.0, 1.0], [1.0, 1.0]]
     bias := [0.0, 0.0] }
 
 def rePermOut : Linear Float 2 1 :=
-  { weights := [[-0.4, 0.8]], bias := [0.2] }
+  { weight := [[-0.4, 0.8]], bias := [0.2] }
 
 def reScaled (x : Tensor Float [2]) : Tensor Float [1] :=
   MLP.forward (α := Float)
@@ -542,32 +545,32 @@ def rePerm (x : Tensor Float [2]) : Tensor Float [1] :=
 (true, true)
 ```
 
-Both alternatives have zero computed loss on this finite grid. For this scale, floating-point
-agreement also depends on its representation: multiplying by four only shifts an exponent, and
-$`4\cdot\mathtt{fl}(0.2)` happens to be $`\mathtt{fl}(0.8)`. Pick $`c=3` and the two programs would
-agree over $`ℝ` and could differ in the last bit.
+Both alternatives have zero computed loss on the grid. For the rescaling, floating-point agreement
+also depends on the scale: multiplying by four only shifts an exponent, and
+$`4\cdot\mathtt{fl}(0.2)` happens to equal $`\mathtt{fl}(0.8)`. With $`c=3` the two networks
+would agree over $`ℝ` but could differ in the last bit.
 
-Over the reals, positive rescaling and hidden-unit permutations can give distinct parameters for
-the same function, while repeated or zero units can make some such transformations coincide. So
-weight recovery needs an identifiability convention. Our eight-unit model can embed the two-unit
-construction with six inactive units. What can be stated, and what {ref "verification"}[the
-verification chapter] states, are properties of the *function* a parameter vector denotes: its
-value at a point, its bound over a region, its distance from another function. None of these change
-under the real-valued symmetries above, even when the individual weights do.
+Over the reals, positive rescaling and permutation of hidden units give distinct parameters for the
+same function, while repeated or zero units can make some of these transformations coincide.
+Recovering weights therefore needs an identifiability convention; the eight-unit model, for
+instance, can embed the two-unit network with six inactive units. The properties that can be
+stated, and that {ref "verification"}[the verification chapter] states, concern the *function* a
+parameter vector denotes: its value at a point, its bound over a region, its distance from another
+function. These properties are invariant under the real-valued symmetries above, even though the
+individual weights are not.
 
-# Checking The Gradient Against A Difference Quotient
+# Checking the Gradient Against a Difference Quotient
 
-Decreasing loss isn't enough to validate a backward pass: some incorrect updates can still reduce
-the objective. A separate derivative check compares the backward implementation with changes in the
+A decreasing loss doesn't validate a backward pass, since some incorrect updates still reduce the
+objective. A separate derivative check compares the backward implementation with changes in the
 forward computation {Informal.citep griewank2000}[].
 
-We can estimate a derivative by perturbing a parameter and taking a difference quotient, as
-`torch.autograd.gradcheck` does. Here `MLP.backward` returns five tensors in order:
-gradients for the first weights, first bias, second weights, second bias, and finally the input.
-To compare them with the forward computation, return to
-the seeded eight-unit model and repackage its payload as two weight-and-bias records. Its
-first-layer
-pre-activations at the held-out point are:
+The standard check perturbs a parameter and takes a difference quotient, as
+`torch.autograd.gradcheck` does. On the TorchLean side, `autograd.Model.vjp` pulls a cotangent
+back through the model and returns the gradients of its four state tensors, in the order first
+weights, first bias, second weights, second bias, together with the gradient with respect to the
+input. For the comparison we return to the seeded eight-unit model and split its payload into two
+weight-and-bias records. Its first-layer pre-activations at the held-out point are:
 
 ```lean (name := reGradPre)
 -- Find which initial hidden units can transmit a derivative
@@ -576,13 +579,13 @@ def reL1 : Linear Float 2 8 :=
   match nn.Sequential.initState
       (m := reInit) with
   | .cons w1 (.cons b1 (.cons _ (.cons _ .nil))) =>
-      { weights := w1, bias := b1 }
+      { weight := w1, bias := b1 }
 
 def reL2 : Linear Float 8 1 :=
   match nn.Sequential.initState
       (m := reInit) with
   | .cons _ (.cons _ (.cons w2 (.cons b2 .nil))) =>
-      { weights := w2, bias := b2 }
+      { weight := w2, bias := b2 }
 
 def rePre : Tensor Float [8] :=
   Linear.forward (α := Float) reL1 reHeldout
@@ -601,33 +604,35 @@ def rePre : Tensor Float [8] :=
 ```
 
 Only hidden unit five has a positive pre-activation at `[0.25, -0.75]`, so the other seven output
-zero after ReLU. That's the activation pattern of the randomly initialized model (not the two-unit
-construction of the target). It lets us inspect the gradient through one active path.
+zero after ReLU. This is the activation pattern of the randomly initialized model, not of the
+two-unit construction, and it leaves a single active path for the gradient.
 
-Hold the other parameters fixed and view the loss as a function of the first-layer weights. At the
-held-out point, let $`y` be the prediction and $`t` the target. Their squared difference is the
-loss, so the cotangent supplied to the backward pass is $`\partial L/\partial y = 2(y-t)`:
+Hold the other parameters fixed and consider the loss as a function of the first-layer weights. At
+the held-out point, with prediction $`y` and target $`t`, the loss is the squared difference, so
+the cotangent supplied to the backward pass is $`\partial L/\partial y = 2(y-t)`:
 
 ```lean (name := reGradAn)
 -- Hold three parameter tensors fixed and differentiate the
 -- loss with respect to W1.
 def reLossAt (w1 : Tensor Float [8, 2]) : Float :=
   let y := MLP.forward (α := Float)
-    { weights := w1, bias := reL1.bias } reL2 reHeldout
+    { weight := w1, bias := reL1.bias } reL2 reHeldout
   let d := y[0] - (reTarget reHeldout)[0]
   d * d
 
-def reAnalyticW1 : Tensor Float [8, 2] :=
+def reAnalyticW1 : IO (Tensor Float [8, 2]) := do
   let y := MLP.forward (α := Float)
     reL1 reL2 reHeldout
   let dLdy : Tensor Float [1] :=
     [2.0 * (y[0] - (reTarget reHeldout)[0])]
-  let (dW1, _, _, _, _) :=
-    MLP.backward (α := Float)
-      reL1 reL2 reHeldout dLdy
-  dW1
+  let (grads, _) ←
+    autograd.Model.vjp reInit
+      (nn.Sequential.initState (m := reInit))
+      reHeldout dLdy
+  match grads with
+  | .cons dW1 _ => pure dW1
 
-#eval reLossAt reL1.weights
+#eval reLossAt reL1.weight
 #eval reAnalyticW1
 ```
 
@@ -636,40 +641,39 @@ def reAnalyticW1 : Tensor Float [8, 2] :=
 ```
 
 ```leanOutput reGradAn
-[[-0.000000, 0.000000],
- [0.000000, -0.000000],
- [0.000000, -0.000000],
- [0.000000, -0.000000],
- [0.000000, -0.000000],
+[[0.000000, 0.000000],
+ [0.000000, 0.000000],
+ [0.000000, 0.000000],
+ [0.000000, 0.000000],
+ [0.000000, 0.000000],
  [0.038100, -0.114300],
- [0.000000, -0.000000],
- [-0.000000, 0.000000]]
+ [0.000000, 0.000000],
+ [0.000000, 0.000000]]
 ```
 
-The first printed value is the squared error of the initial network at one input (not the mean
-training loss that the command reports). Next comes a matrix with the shape of `W1`, so each entry
-says how changing that weight locally changes this scalar loss. Since the upstream cotangent
-`2 * (y - t)` already includes differentiation of the loss, supplying one instead would ask for the
-derivative of the prediction. That's easy to miss when you call a backward routine by hand, because
-both cotangents have the same tensor shape.
+The first value is the squared error of the initial network at this one input, not the mean
+training loss that the command reports. The second is a matrix with the shape of `W1` whose entries
+are the partial derivatives of this loss with respect to each weight. The cotangent `2 * (y - t)`
+already includes the derivative of the loss; supplying one instead would compute the derivative of
+the prediction. Both cotangents have the same tensor shape, so this mistake is easy to make when
+calling a backward routine by hand.
 
-Seven rows are zero because their ReLU units are inactive. Signed zeros reflect the arithmetic
-path, but their signs alone wouldn't distinguish exact zeros from underflowed values. Only row five
-survives, and its two entries stand in ratio $`-3`, which is $`x_2/x_1=-0.75/0.25`. If $`\delta_i`
-denotes the loss derivative with respect to unit $`i`'s pre-activation, then
-$`\partial L/\partial (W_1)_{ij}=\delta_i x_j`: each row is a scalar multiple of the input vector.
+Seven rows are zero because their ReLU units are inactive. In row five the two entries are in ratio
+$`-3`, which is $`x_2/x_1=-0.75/0.25`. If $`\delta_i` denotes the loss derivative with respect to
+unit $`i`'s pre-activation, then $`\partial L/\partial (W_1)_{ij}=\delta_i x_j`, so each row is a
+scalar multiple of the input vector.
 
-We want to test the claim that `0.038100` is really a derivative. Perturb that one entry up and
-down and take a central difference of the loss:
+To check that `0.038100` is a derivative, perturb that entry up and down and take a central
+difference of the loss:
 
 ```lean (name := reGradFd)
 -- Change only one weight in each direction. Invalid
 -- coordinates propagate as none.
 def reCentral (row col : Nat) (delta : Float) :
     Option Float := do
-  let w1 := reL1.weights
-  let up   ← w1.modify? #[row, col] (· + delta)
-  let down ← w1.modify? #[row, col] (· - delta)
+  let w1 := reL1.weight
+  let up   ← w1.modify? [row, col] (· + delta)
+  let down ← w1.modify? [row, col] (· - delta)
   pure ((reLossAt up - reLossAt down) / (2.0 * delta))
 
 #eval reCentral 5 0 1.0e-5
@@ -684,33 +688,32 @@ some 0.038100
 some (-0.114300)
 ```
 
-Both entries agree with the backward pass to every printed digit. Each comparison changes one
-weight while holding the other weights, biases, input, and target fixed, and dividing by
-`2 * delta` measures the change across the symmetric interval around that weight.
+Both entries agree with the backward pass to every printed digit. Each quotient changes one weight
+and holds the other weights, the biases, the input and the target fixed.
 
-`Tensor.modify?` returns an `Option` because the coordinates are runtime naturals. The `do` block
-propagates a failed lookup, and `some` confirms that these coordinates existed. Step size needs a
-separate check: all calls here use nonzero `delta`, but the helper doesn't enforce that condition
-or decide whether the perturbation is small enough.
+`Tensor.modify?` returns an `Option` because its coordinates are runtime natural numbers. The `do`
+block propagates a failed lookup, and `some` confirms that these coordinates exist. The helper
+doesn't check that `delta` is nonzero or small enough; every call here uses a nonzero value.
 
 ## Finite-Difference Step Size
 
-A central difference often has an error curve shaped like a shallow U. Truncation error typically
-scales as $`\delta^2` for a smooth function, while rounding in the subtracted values is amplified
-by $`1/\delta`. Which scale is best depends on the function and the evaluation error. Here is the
-relative error against the backward pass, in units of $`10^{-12}`:
+For a smooth function, the error of a central difference typically has a shallow U shape as a
+function of the step. Truncation error scales as $`\delta^2`, while rounding in the subtracted
+values is amplified by $`1/\delta`, and the best step depends on the function and on the
+evaluation error. The relative error against the backward pass, in units of $`10^{-12}`:
 
 ```lean (name := reGradSweep)
 -- Report relative disagreement in units of 1e-12 while
 -- reducing the perturbation size.
-def reRelErr (delta : Float) : Float :=
-  match reCentral 5 0 delta, reAnalyticW1.at? #[5, 0] with
-  | some fd, some ad =>
-      Float.abs (fd - ad) / Float.abs ad * 1.0e12
-  | _, _ => 1.0e12
+def reRelErr (delta : Float) : IO Float := do
+  let w1 ← reAnalyticW1
+  pure <| match reCentral 5 0 delta, w1.get? [5, 0] with
+    | some fd, some ad =>
+        Float.abs (fd - ad) / Float.abs ad * 1.0e12
+    | _, _ => 1.0e12
 
-#eval [1.0e-2, 1.0e-3, 1.0e-4].map reRelErr
-#eval [1.0e-5, 1.0e-6, 1.0e-8].map reRelErr
+#eval [1.0e-2, 1.0e-3, 1.0e-4].mapM reRelErr
+#eval [1.0e-5, 1.0e-6, 1.0e-8].mapM reRelErr
 ```
 
 ```leanOutput reGradSweep
@@ -721,26 +724,25 @@ def reRelErr (delta : Float) : Float :=
 [8.415194, 99.476902, 3178.744561]
 ```
 
-It's easy to misread the scale on this output. A displayed error of about 99 means approximately
-`99 * 1e-12` relative disagreement, not a factor of 99 between the derivatives. We divide by the
-absolute analytic entry, which is nonzero for this chosen active weight (a zero entry would need a
-different comparison, such as an absolute error criterion). The fallback value in `reRelErr` marks
-a failed coordinate lookup, not a measured relative error, and for the fixed valid indices used
-here the displayed values come from the successful branch.
+A displayed value of about 99 means a relative disagreement of about `99 * 1e-12`, not a factor of
+99 between the derivatives. The division is by the absolute analytic entry, which is nonzero for
+this active weight; a zero entry would need a different criterion, such as an absolute error. The
+fallback value in `reRelErr` marks a failed coordinate lookup, not a measured error, and with the
+fixed valid indices used here every displayed value comes from the successful branch.
 
-Here the error is already at rounding level for $`\delta=10^{-2}` and grows as the step shrinks.
-As long as the ReLU pattern does not change, the real-valued loss is
-*exactly* quadratic in this weight. Unit five is affine in $`(W_1)_{50}`, the second layer is affine
-in that unit, and the squared error turns the composition into a parabola. A central difference is
-exact on a parabola, so there is no truncation error left to trade against cancellation, and
-shrinking $`\delta` only destroys significant digits.
+The error is already at rounding level for $`\delta=10^{-2}` and grows as the step shrinks. As long
+as the ReLU pattern doesn't change, the real-valued loss is *exactly* quadratic in this weight.
+Unit five is affine in $`(W_1)_{50}`, the second layer is affine in that unit, and the squared
+error turns the composition into a parabola. A central difference is exact on a parabola, so there
+is no truncation error to trade against cancellation, and shrinking $`\delta` only destroys
+significant digits.
 
-This finite-difference test checks local agreement in a fixed activation region. It doesn't certify
+The finite-difference test checks local agreement in one activation region. It doesn't certify
 every input or settle the derivative convention at a kink.
 
-## Crossing An Activation Boundary
+## Crossing an Activation Boundary
 
-Nudge a dead row instead of the live one:
+Perturbing an entry of an inactive row instead:
 
 ```lean (name := reGradDead)
 -- A large perturbation can activate a unit whose derivative
@@ -762,19 +764,19 @@ some 0.000000
 some (-0.008110)
 ```
 
-The difference quotient prints zero for nudges of $`10^{-5}` and $`1`. Unit zero has
-pre-activation $`-0.4797` and the entry we are moving enters it multiplied by $`x_1=0.25`, so it
-takes $`\delta>1.92` to wake the unit up. At $`\delta=3` the upward perturbation activates it while
-the downward one does not, the two loss values stop being equal, and the quotient reports
-`-0.008110` where the derivative is zero.
+The difference quotient is zero for steps of $`10^{-5}` and $`1`. Unit zero has pre-activation
+$`-0.4797`, and the perturbed entry enters it multiplied by $`x_1=0.25`, so the unit becomes active
+only for $`\delta>1.92`. At $`\delta=3` the upward perturbation activates it and the downward one
+doesn't, the two loss values differ, and the quotient reports `-0.008110` where the derivative is
+zero.
 
-With this larger step the quotient spans two activation regions, so it need not approximate the
-local derivative at the original weights, and at an activation boundary the ordinary derivative may
-not exist (generalized derivatives provide a set-valued description {Informal.citep bolte2020}[]).
-A finite-difference check alone doesn't establish that both perturbations remain in one region.
-Derivative theorems in {ref "autograd-proofs"}[the autograd proofs chapter] state their activation
-hypotheses, while {ref "verification"}[the verification chapters] use relaxations valid over an
-entire input region.
+With a step this large the quotient spans two activation regions, so it need not approximate the
+derivative at the original weights. At an activation boundary the ordinary derivative may not exist;
+generalized derivatives give a set-valued description {Informal.citep bolte2020}[]. A
+finite-difference check alone doesn't establish that both perturbations stay in one region. The
+derivative theorems in {ref "autograd-proofs"}[the autograd proofs chapter] state their activation
+hypotheses, and {ref "verification"}[the verification chapters] use relaxations that are valid over
+an entire input region.
 
 ## PyTorch Gradient Checks
 
@@ -806,18 +808,17 @@ w1.requires_grad_(True)
 print(torch.autograd.gradcheck(loss, (w1,), eps=1e-6))
 ```
 
-The recorded run reports `True`. That run checks PyTorch's separately initialized payload and
+The recorded run reports `True`. It checks PyTorch's own, separately initialized payload and
 doesn't compare its gradients with the Lean payload above. Double precision suits `gradcheck`'s
-default tolerances (the Lean version above already uses binary64 `Float`). Our Python loss uses its
-`w1` argument as given, which preserves the autograd connection that wrapping it in a fresh
-`Parameter` would break. `gradcheck` compares all coordinates and returns a Boolean on success,
-which is convenient for a test suite but hides the structure we spent this section looking at:
-which rows are dead, which entries are proportional to the input, and how the error behaves as the
-step shrinks.
+default tolerances (the Lean version already uses binary64 `Float`). The Python loss uses its
+argument `w1` as given, which keeps the autograd connection that wrapping it in a fresh `Parameter`
+would break. `gradcheck` compares all coordinates and returns a Boolean on success. That suits a
+test suite, but it hides the structure examined above: which rows are inactive, which entries are
+proportional to the input, and how the error behaves as the step shrinks.
 
 # Device Selection
 
-Nothing in the source model mentions CPU or CUDA. Device selection belongs to the runtime
+The model definition doesn't mention CPU or GPU. Device selection belongs to the runtime
 configuration:
 
 ```terminal
@@ -825,7 +826,7 @@ configuration:
 scripts/lake.sh exe torchlean quickstart_mlp --device cpu --steps 200
 ```
 
-or, in a CUDA-enabled build:
+or, in a build with LibTorch for an NVIDIA GPU:
 
 ```terminal
 # Build with CUDA support and request CUDA execution for the
@@ -834,75 +835,83 @@ scripts/lake.sh -R -Kcuda=true exe torchlean \
   quickstart_mlp --device cuda --steps 200
 ```
 
-Either way, the model type and parameter layout stay put. The selected backend profile plans the
-operations using the capsules available in that build, and `--show-backend` prints the resulting
-plan. Each line names the provider, the trust level, the VJP source, and how the operation is
-justified:
+On an AMD GPU, `-Krocm=true`, with `-Klibtorch_home` pointing at a ROCm build of torch, takes the
+place of `-Kcuda=true`. The device is still requested as `--device cuda`, because a ROCm build of
+torch names its devices `cuda`.
+
+In each case the model type and parameter layout are unchanged. The selected backend profile plans
+the operations with the capsules available in that build, and `--show-backend` prints the resulting
+plan. Each entry names the provider, the trust level, the VJP source and the reduction order,
+followed by how the operation is justified (the layout line is wrapped here to fit the page):
 
 ```
-  matmul: reference.matmul provider=reference trust=checked vjp=torchlean-tape
-    shape: shape safety for matmul; guarded at runtime by portable runtime shape checks
-    layout: canonical-tensor layout compatibility for matmul
+  linear: reference.linear provider=reference trust=checked vjp=torchlean-tape reduction=fixed-left
+    shape: shape safety for linear; guarded at runtime by portable runtime shape checks
+    layout: canonical-tensor layout compatibility for linear;
+      guarded at runtime by typed tensor layout
 ```
 
 The complete report lists the capsules selected by the profile. It describes the intended
-implementations, not evidence that each native kernel executed. We explain how the planner selects
-them (and what each trust level means) in {ref "backend-selection"}[the backend chapter].
+implementations and isn't evidence that each native kernel executed.
+{ref "backend-selection"}[Backend Selection] explains how the planner selects capsules and what each
+trust level means.
 
-# Lowering The Forward Map
+# Lowering the Forward Map
 
 Verification starts from an initialized model and a concrete parameter payload:
 
 ```lean (name := reLower)
 -- Ask for the lowering type without claiming that a
 -- particular call has succeeded.
-#check Verification.lowerForwardToIR (α := Float) reInit
+#check IR.lowerForward
+  (nn.Sequential.forward reInit (α := Float))
   (nn.initialState reInit)
 ```
 
 ```leanOutput reLower (whitespace := lax)
-Verification.lowerForwardToIR reInit
-  (nn.initialState reInit Float) : Except String (IR.LoweredModel Float)
+IR.lowerForward (fun {m} [Monad m] [Ops m Float] => reInit.forward nn.Mode.eval)
+  (nn.initialState reInit Float) : Except String (IR.LoweredGraph Float)
 ```
 
-On success, `IR.LoweredModel Float` holds a graph of registered operators (`IR.Graph`), its payload
-of constants (`IR.Payload Float`), the reference of every recorded value, and the references
-of the graph input and the output. The graph records each operator (typed by its ports) and the
-references it reads, while the payload's scalar type fixes how its entries are represented. A
-lowering error is the other case the `Except` admits, and the examples below propagate it through a
-`do` block.
+The lowered program is the model's forward pass in evaluation mode, written against an interpreter
+monad `m` with operations `Ops m Float`; `IR.lowerForward` runs it under its recording interpreter.
 
-The lowered graph expands the two linear layers and ReLU into primitive operations, parameter
-constants, and shape adjustments. Its node count is:
+On success, `IR.LoweredGraph Float` holds a graph of registered operators (`IR.Graph`), its payload
+of constants (`IR.Payload Float`) and the reference of every recorded value. The graph's input is
+node `0`, and its one output is the model's output. Each node records its operator, typed by its
+ports, and the references it reads, while the payload's scalar type fixes how its entries are
+represented. The other case of the `Except` is a lowering error, which the examples below propagate
+through a `do` block.
+
+Each layer becomes a registered operator reading its parameter constants. The node count is:
 
 ```lean (name := reNodes)
 -- Evaluate the lowering and extract its node count only
 -- from a successful result.
-#eval (Verification.lowerForwardToIR (α := Float) reInit
+#eval (IR.lowerForward
+    (nn.Sequential.forward reInit (α := Float))
     (nn.initialState reInit)).map
   fun l => l.graph.nodes.size
 ```
 
 ```leanOutput reNodes
-Except.ok 18
+Except.ok 8
 ```
 
-Eighteen nodes for a two-linear-layer network with an intervening ReLU, because lowering spells
-everything out: node `0` is the graph input, each parameter becomes a constant node, a linear layer
-becomes a reshape, a transpose of its weight (`permute`), a matmul, a broadcast of its bias, an add,
-and a reshape back, and ReLU is one node. Each operator node records the references it reads, and
-its output ports follow from its operator (`IR.Node.outs`). We walk the node list in
-{ref "graphs-and-ir"}[the IR chapter].
+The eight nodes are the graph input (node `0`), one constant node per parameter tensor, one `linear`
+node per linear layer reading its weight, its bias and its input, and one ReLU node. The output
+ports of each operator node follow from its operator (`IR.Node.outs`). The
+{ref "graphs-and-ir"}[graph IR page] walks through the node list.
 
-Using `nn.initialState reInit` analyzes the initial model. For a supported training result, call
-`trained.verify` to analyze its snapshot, or read `trained.state` when constructing a graph-level
-workflow (a saved exact-bits checkpoint is another way to retain that payload). Reusing the initial
-state after training would analyze another function. So everything below describes the network at
-seed `2026`, before any Adam step.
+Lowering with `nn.initialState reInit` analyzes the initial model. For a supported training result,
+`trained.verify` analyzes its snapshot, and `trained.state` gives the payload for a graph-level
+workflow; a saved exact-bits checkpoint is another way to keep it. Reusing the initial state after
+training would analyze a different function, so everything below describes the network at seed
+`2026`, before any Adam step.
 
 # Input Regions
 
-A forward prediction tells you what the model returned at $`x`. Verification usually asks a
+A forward evaluation gives the model's output at one input $`x`. Verification usually asks a
 quantified question. Around the held-out point
 
 $$`c=(0.25,-0.75)`,
@@ -912,34 +921,38 @@ an $`\ell_\infty` ball of radius $`\varepsilon` is the box
 $$`B_\varepsilon(c)
  =\{x\mid |x_i-c_i|\leq\varepsilon\text{ for }i=1,2\}`.
 
-`FlatBox.lInfBall` builds that box, `IR.LoweredModel.toImported` is the lowered graph with its
-payload and value references as an import (`IR.Imported`), and `Imported.runIBP` places the box at
-its input and propagates one interval per coordinate through the graph
-{Informal.citep gowal2018}[]. Before returning the bounds, we check the output shape:
+`FlatBox.linfBox` builds this box from the center and a radius `eps` in every coordinate, and
+`CROWN.Op.IntervalTable.ibp` places it at the input of the lowered graph and propagates one interval
+per coordinate through the graph {Informal.citep gowal2018}[]. `reBox` rejects a radius that is not
+finite or has its sign bit set, which covers the negative radii and `-0.0`
+(`Verification.validateRadius`), and checks the output shape before returning the bounds:
 
 ```lean (name := reBoxDef)
--- Place the input region at the input of the lowered
--- graph's import and check the output dimension.
+-- Check the radius, place the input region at the input
+-- of the lowered graph and check the output dimension.
 def reBox (eps : Float) :
     Except String
       (Tensor Float [1] × Tensor Float [1]) := do
-  let lowered ← Verification.lowerForwardToIR (α := Float)
-    reInit (nn.initialState reInit)
-  let imported := lowered.toImported
-  let out ← imported.outputBox?
-    (imported.runIBP (lInfBall reHeldout eps))
+  Verification.validateRadius eps
+  let lowered ← IR.lowerForward
+    (nn.Sequential.forward reInit (α := Float))
+    (nn.initialState reInit)
+  let ibp := CROWN.Op.IntervalTable.ibp lowered.graph
+    lowered.payload (linfBox reHeldout (Tensor.full _ eps))
+  let out ← CROWN.BoundRun.outputBox lowered.graph ibp.boxes
   if h : out.dim = 1 then
-    return (h ▸ out.lo, h ▸ out.hi)
+    return ((out.cast h).lo, (out.cast h).hi)
   else
     throw "expected one output coordinate"
 ```
 
-The `if h : out.dim = 1` branch supplies evidence that the flat output box has one coordinate.
-`h ▸ out.lo` and `h ▸ out.hi` use that evidence to return tensors of shape `[1]`, preserving their
-entries without rounding them again. If the dimension differs, the function returns an error.
+The branch `if h : out.dim = 1` provides evidence that the flat output box has one coordinate, and
+`out.cast h` uses that evidence to return the box over vectors of shape `[1]` without rounding its
+endpoints again. If the dimension differs, the function returns an error.
 
-At radius zero, the input box contains only the held-out point, so we can compare its output
-bounds with the earlier prediction:
+At radius zero, the region is the held-out point. `linfBox` rounds the endpoints outward, so the box
+extends the point to the adjacent floating-point value on each side. Its output bounds can be
+compared with the earlier prediction:
 
 ```lean (name := reBoxZero)
 -- Collapse the region to the held-out input to compare with
@@ -951,11 +964,12 @@ bounds with the earlier prediction:
 Except.ok ([-0.047640], [-0.047640])
 ```
 
-Both endpoints print as `-0.047640`, matching {lean}`rePred` at this point and precision. This is
-a useful regression check of lowering and payload handling, not a proof that the functions agree
-on all inputs. Outward rounding can also give a nonzero-width enclosure at a single point.
+Both endpoints print as `-0.047640`, matching {lean}`rePred` at this point and precision. This is a
+regression check of lowering and payload handling, not a proof that the two functions agree on all
+inputs. Outward rounding of the input box and of each operation can also give an output enclosure
+of nonzero width.
 
-Increasing the radius to `0.05` includes a neighborhood of that point:
+With radius `0.05`, the box contains a neighborhood of the point:
 
 ```lean (name := reBoxEps)
 -- Allow each input coordinate to move by 0.05 in either
@@ -967,15 +981,14 @@ Increasing the radius to `0.05` includes a neighborhood of that point:
 Except.ok ([-0.060287], [-0.034993])
 ```
 
-These are the computed candidate endpoints, rounded for display. Interpreting them as an enclosure
-for every point in the input box requires a soundness theorem for the chosen graph and arithmetic,
-and the printed decimals themselves must not be substituted for outward-rounded exact endpoint
-bits.
+These are the computed endpoints, rounded for display. Reading them as an enclosure of the output
+over the whole input box requires a soundness theorem for this graph and arithmetic, and it requires
+the exact outward-rounded endpoint bits rather than the printed decimals.
 
-## Output Width And Input Radius
+## Output Width and Input Radius
 
-To see how the output interval changes with the input region, divide its width by the input
-radius at several scales:
+Dividing the width of the output interval by the input radius at several scales shows how the
+enclosure grows with the region:
 
 ```lean (name := reWidths)
 -- Compare width per unit input radius. These calls use
@@ -997,54 +1010,51 @@ def reWidth (eps : Float) : Float :=
 [0.414648, 1.326461]
 ```
 
-The helper returns zero on an error to keep this display short. A verification tool must instead
-preserve the `Except` result: failure is not an interval of zero width. Here we are inspecting the
-successful propagation path for the fixed graph.
+The helper returns zero on an error to keep this display short. A verification tool has to keep
+the `Except` result instead, since a failure is not an interval of zero width.
 
 The first three ratios agree at the displayed precision. In the ideal real computation on these
 small boxes, only one hidden unit is active. Its affine output has width
-$`2\varepsilon\lVert a\rVert_1` for effective row $`a`, and this single active path avoids the
-dependency loss that can remain even in a multi-path affine network.
+$`2\varepsilon\lVert a\rVert_1` for the effective row $`a`, and with a single active path there is
+none of the dependency loss that can arise even in a multi-path affine network.
 
-In the last two ratios, output width stops scaling linearly with radius. ReLU crossings change the
-piecewise affine behavior (interval dependency loss may also contribute). Width divided by radius
-is not a direct measure of looseness: measuring looseness would require an independent bound on the
-true range. That's the gap affine relaxations attack, by keeping a linear function of the input
+For the last two ratios, the output width no longer scales linearly with the radius. ReLU crossings
+change the piecewise affine behavior, and interval dependency loss may also contribute. The ratio of
+width to radius doesn't measure looseness directly, which would require an independent bound on the
+true range. Affine relaxations reduce this loss by propagating a linear function of the input
 instead of a pair of numbers {Informal.citep crown2018}[]{Informal.citep autolirpa2020}[].
 
 ## Output Properties
 
-For this one-output regression model, choose an allowed error $`\delta` from the target value
-`0.2`. We want the property
+For this one-output regression model, fix a tolerance $`\delta` around the target value `0.2`. The
+property is
 
 $$`\forall x\in B_\varepsilon(c),\qquad
   |f_\theta(x)-0.2|\leq\delta`.
 
-A computed output interval $`[\ell,u]` supports this claim when
+A computed output interval $`[\ell,u]` establishes it when
 
 $$`0.2-\delta\leq \ell
   \quad\text{and}\quad
   u\leq 0.2+\delta`,
 
-provided a soundness theorem covers the graph operations, payload, input bounds, and scalar
+provided a soundness theorem covers the graph operations, payload, input bounds and scalar
 semantics used by the pass.
 
-For $`\varepsilon=0.05`, the computed interval `[-0.060287, -0.034993]` requires
-$`\delta \ge 0.260287` to pass this sufficient interval test. A loose outer interval can't establish
-the smallest possible tolerance or refute a property by itself, but the center prediction already
-refutes every tolerance below `0.247640`. Conditional on a sound enclosure bridge, the upper
-endpoint establishes that every output in this region is negative; it does not establish an upper
-bound of `-0.06`.
+For $`\varepsilon=0.05`, the computed interval `[-0.060287, -0.034993]` passes this sufficient test
+only for $`\delta \ge 0.260287`. A loose enclosure can't determine the smallest valid tolerance or
+refute a property by itself, but the center prediction already refutes every tolerance below
+`0.247640`. Given a sound enclosure, the upper endpoint shows that every output in this region is
+negative; it doesn't establish an upper bound of `-0.06`.
 
-# Verification Parameters
+# Trained Parameters
 
-Our interval calculation encloses negative outputs because `reBox` lowers `nn.initialState reInit`,
-while training updates a separate parameter payload. So a changed held-out prediction from the
-trainer can't be compared with this box as though the two described the same fitted function. The
-architecture and input point agree, but the weights need not.
+The interval above encloses negative outputs because `reBox` lowers `nn.initialState reInit`,
+while training updates a separate parameter payload. A held-out prediction from the trainer can't
+be compared with this box as though both described the same fitted function: the architecture and
+the input point agree, but the weights need not.
 
-To bound the trained network, we need its parameter values after training, and then we must repeat
-lowering and bound propagation with that payload. A saved verification result must identify those
-values along with its input region and arithmetic. Tensor shapes let the forward program accept the
-trained payload, but they can't tell us whether it's the payload a particular claim was proved
-about.
+Bounding the trained network requires its parameter values after training, followed by lowering
+and bound propagation with that payload. A saved verification result has to identify those values
+together with its input region and arithmetic. Tensor shapes ensure that the forward program accepts
+the trained payload, but not that it is the payload a particular claim was proved about.

@@ -1,32 +1,41 @@
-"""Lower static tensor Jaxpr computations to TorchLean's typed artifact, inside a capture document.
+"""Lower JAX computations, captured as closed Jaxprs, to TorchLean's typed IR.
 
-Use ``export(function, *examples, checker=checker)`` or ``lower(closed_jaxpr, checker)``, and
-``references`` for the reference outputs that ``compare`` checks. The document's ``artifact`` is
-in the format ``op_table(checker)["format"]`` and holds its constants, so Lean loads it without a
-Python interpreter. The adapter neither certifies the translation nor prescribes XLA's
-floating-point reduction order.
+Use ``export(function, *examples, checker=checker)`` to trace a function at example arguments, or
+``lower(closed_jaxpr, checker)`` for a Jaxpr already traced. ``references`` computes the reference
+outputs that the checker's ``compare`` check reads. The result is a capture document whose
+``artifact`` is in the format ``op_table(checker)["format"]`` and holds its constants, so Lean can
+load it without a Python interpreter. The output is a checked IR program, not a verified
+translation: Lean checks the program and its payload, but nothing proves that it computes what the
+Jaxpr computes.
 
-Each primitive keeps its JAX meaning: ``lax.div`` is IEEE division, ``rsqrt`` is the IR's
-``1 / sqrt x`` rounded twice (in binary64 ``rsqrt 3`` is one ulp above the correctly rounded
-value), and results underflow gradually. XLA's compiled CPU code departs from that meaning: it
-multiplies by the reciprocal of a broadcast divisor, approximates ``rsqrt`` and flushes subnormal
-values to zero. Under ``jax.jit`` it also multiplies by the reciprocal of a constant divisor and
-rewrites divisions and constant powers. The adapter does not follow it, but records what the
-checker's ``compare`` needs to emulate it. ``reference_execution`` is ``"jit"`` when the function
-is one ``jax.jit`` call, so that calling it runs one compiled program, and ``"eager"`` otherwise.
-For an artifact without control flow, the document's ``computation`` and ``primitive_index``
-have one entry per artifact step. In an eager function, a step's ``computation`` is the
-primitive, the nested ``jax.jit`` call, the ``cond``, the ``scan`` or the ``while`` loop that XLA
-compiles its equation in, and ``jit_computations`` lists the computations that are nested calls,
-conds, scans or loops. A step's ``primitive_index`` is the primitive that produced it, counted
-inside nested calls too, for a reference computed one primitive at a time. An entry is null
-where there is no such equation or primitive, as for an input.
-``TorchLean/NN/IR/README.md`` gives the measured differences.
+The IR gives each primitive its JAX semantics, independent of how a particular XLA kernel
+implements it. For example, ``lax.div`` is IEEE division, ``rsqrt`` is the
+IR's ``1 / sqrt x`` with two roundings (in binary64 ``rsqrt 3`` is one ulp above the correctly
+rounded value), and results underflow gradually. The importer also does not prescribe a
+floating-point reduction order for XLA. XLA's compiled CPU code departs from these semantics in
+several ways: it multiplies by the reciprocal of a broadcast divisor, approximates ``rsqrt`` and
+flushes subnormal values to zero. Under ``jax.jit`` it also multiplies by the reciprocal of a
+constant divisor and rewrites divisions and constant powers. ``docs/IR.md`` gives the measured
+differences.
+
+The importer does not reproduce these rewrites. Instead it records how JAX would execute the
+function, so that the checker's ``compare`` can emulate XLA when it compares outputs:
+
+- ``reference_execution`` is ``"jit"`` when the function is a single ``jax.jit`` call, so calling
+  it runs one compiled program, and ``"eager"`` otherwise.
+- For an artifact without control flow, ``computation`` and ``primitive_index`` have one entry per
+  artifact step. In an eager function, a step's ``computation`` is the unit that XLA compiles its
+  equation in: the primitive itself, or the enclosing nested ``jax.jit`` call, ``cond``, ``scan``
+  or ``while`` loop. ``jit_computations`` lists the computations that are such enclosing units.
+- A step's ``primitive_index`` is the index of the primitive that produced it, counting inside
+  nested calls, for a reference computed one primitive at a time.
+- An entry is null where there is no such equation or primitive, as for an input.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+import functools
 import itertools
 import math
 from pathlib import Path
@@ -39,10 +48,12 @@ from . import _artifact, _flow
 from ._jax_complex import ComplexImport
 from ._jax_contraction import ContractionImport
 from ._jax_order import OrderImport
+from ._jax_linalg import PRIMITIVES as _FACTORIZATIONS, lowering as _factorization
+from ._jax_random import PRIMITIVES as _RANDOM, RandomImport, keyed, words as _key_words
 from ._linalg import LinalgImport
 from ._jax_reference import (_WHILE_TRIPS, call_body, evaluate as evaluate, foldable, known_value,
                              moved, references as references, tested, trips, unknowns)
-from ._table import op_table
+from ._table import op_record, op_table
 
 DType = str | dict[str, Any]
 _REDUCED_FLOATS = ("bfloat16", "float16")
@@ -52,7 +63,7 @@ _REDUCED_FLOATS = ("bfloat16", "float16")
 # are the residuals and then the primal outputs, and call_hi_primitive's is its primitive's
 # expand, as with the jax_remat3, jax_custom_vjp3 and jax_custom_jvp3 options.
 _CALLS = {"jit": "jaxpr", "pjit": "jaxpr", "custom_jvp_call": "call_jaxpr",
-          "custom_vjp_call": "call_jaxpr", "remat2": "jaxpr", "composite": "call_jaxpr",
+          "custom_vjp_call": "call_jaxpr", "remat2": "jaxpr", "composite": "jaxpr",
           "eval_jaxpr": "call_jaxpr", "linear_call": "callee", "remat_opt": "fwd_jaxpr",
           "call_hi_primitive": "_prim"}
 # Calls that run their body one primitive at a time outside jax.jit, not as one computation.
@@ -60,26 +71,21 @@ _TRANSPARENT = ("custom_jvp_call", "custom_vjp_call", "remat2", "composite", "ev
                 "linear_call", "remat_opt", "call_hi_primitive")
 # Primitives that XLA compiles as one computation when they run eagerly, with their bodies.
 _COMPILED = ("jit", "pjit", "cond", "scan", "while")
-# The JAX platforms that the IR's executions stand for: its CPU interpreters and its CUDA path.
+# The JAX platforms of the devices an IR program runs on (TorchLean.Backend.Device), by the names
+# that the IR's platform step gives them: its CPU interpreters and its CUDA path.
 _TARGETS = ("cpu", "cuda")
-# Primitives that return their operands unchanged: copies, placements on devices, shardings and
-# layouts, and checkpoint_name's name, which only checkpoint policies read.
+# Primitives imported as the identity on their operands.
 _IDENTITIES = ("copy", "device_put", "optimization_barrier", "sharding_constraint", "reshard",
                "layout_constraint", "name")
-# Primitives refused, with the reason.
+# Primitives that the importer does not support, with the reason.
 _REFUSED = {
-    "rng_bit_generator": "its bits are a function of its key operand, and TorchLean's random "
-                         "operators take their key at capture",
     "unreachable": "it raises its error when evaluated",
     "relayout": "JAX 0.11.1 neither evaluates nor lowers it (both raise NotImplementedError)",
     "create_token": "a token orders effects and holds no value, and effects are not imported",
     "after_all": "a token orders effects and holds no value, and effects are not imported",
-    "to_edtype": "extended element types, such as typed random keys, are not IR element types",
-    "from_edtype": "extended element types, such as typed random keys, are not IR element types",
 }
-# Why a value held unreduced (_unreduced) is refused.
-_UNREDUCED = ("a value held unreduced, as parts on several devices that a collective reduces, is "
-              "not imported: it belongs with the collectives (DistLean)")
+# The error message for a variable that _unreduced selects.
+_UNREDUCED = "a variable whose abstract value lists unreduced axes is not imported"
 _REDUCTIONS = {"reduce_sum": "sum", "reduce_prod": "prod", "reduce_max": "max",
                "reduce_min": "min"}
 # Elementary functions computed, for binary16 and bfloat16, in binary32 and rounded once.
@@ -154,6 +160,8 @@ class Unsupported(ValueError):
 
 
 def _shape(aval: Any) -> list[int]:
+    # A key array is held as its words, along appended axes (``_jax_random``).
+    aval = physical(aval)
     try:
         shape = [int(d) for d in aval.shape]
     except (AttributeError, TypeError, ValueError) as error:
@@ -170,9 +178,202 @@ def _effects(holder: Any) -> list[Any]:
             if type(effect).__name__ != "NoDCEEffect"]
 
 
+def _tested_once(equation: Any) -> Callable[..., Any]:
+    """The loop that JAX lowers a ``while`` ``equation`` whose test gives an array to
+    (``_while_lowering`` in jax/_src/lax/control_flow/loops.py of JAX 0.11.1), as ``jax.vmap``
+    batches a loop whose test reads batched values: one whose test is that an entry of that array
+    holds and whose body keeps the carry where the array's entry, broadcast along the carry's
+    trailing axes, does not hold before the step."""
+    from jax.extend.core import jaxpr_as_fun
+
+    params = equation.params
+    split, start = params["cond_nconsts"], params["cond_nconsts"] + params["body_nconsts"]
+    test, step = jaxpr_as_fun(params["cond_jaxpr"]), jaxpr_as_fun(params["body_jaxpr"])
+    axes = tuple(range(len(params["cond_jaxpr"].out_avals[0].shape)))
+
+    def loop(*operands: Any) -> Any:
+        tested, stepped = operands[:split], operands[split:start]
+
+        def body(carry: tuple[Any, ...]) -> tuple[Any, ...]:
+            holds = test(*tested, *carry)[0]
+            return tuple(jax.lax.select(jax.lax.broadcast_in_dim(holds, np.shape(old), axes), new,
+                                        old) for new, old in zip(step(*stepped, *carry), carry))
+        return jax.lax.while_loop(lambda carry: jax.lax.reduce_or(test(*tested, *carry)[0], axes),
+                                  body, tuple(operands[start:]))
+    return loop
+
+
+def _folded(equation: Any) -> Callable[..., Any]:
+    """A ``reduce`` or ``reduce_window`` ``equation`` of any number of operands and any body, in
+    one schedule that StableHLO allows: each entry of the results is the body folded from the init
+    values over the operands' entries in its slice or window, in row-major order, the body batched
+    over the results' axes by ``jax.vmap``. A window reads the operands padded and dilated with
+    the init values, as ``_Builder.windows`` does. JAX documents XLA's result only where the init
+    values are an identity of an associative body, and there every schedule gives this value, up
+    to the rounding of a floating body."""
+    from jax.extend.core import ClosedJaxpr, jaxpr_as_fun
+
+    params, count = equation.params, len(equation.outvars)
+    body = params["jaxpr"]
+    step = jaxpr_as_fun(ClosedJaxpr(getattr(body, "jaxpr", body),
+                                    [*params.get("consts", ()), *getattr(body, "consts", ())]))
+    shape = tuple(_shape(equation.outvars[0].aval))
+    for _ in shape:
+        step = jax.vmap(step)
+
+    def cells(values: Any, inits: Any) -> Iterator[list[Any]]:
+        """The operands' entries of each position of the slices or windows, in row-major order."""
+        if equation.primitive.name == "reduce":
+            axes = sorted(int(a) for a in params["dimensions"])
+            kept = [a for a in range(np.ndim(values[0])) if a not in axes]
+            size = math.prod(np.shape(values[0])[a] for a in axes)
+            rows = [jax.lax.reshape(jax.lax.transpose(v, (*axes, *kept)), (size, *shape))
+                    for v in values]
+            for i in range(size):
+                yield [jax.lax.index_in_dim(v, i, keepdims=False) for v in rows]
+            return
+        padding = [(int(lo), int(hi), int(d) - 1)
+                   for (lo, hi), d in zip(params["padding"], params["base_dilation"])]
+        padded = [jax.lax.pad(v, init, padding) for v, init in zip(values, inits)]
+        strides = [int(s) for s in params["window_strides"]]
+        for cell in itertools.product(*[range(int(w)) for w in params["window_dimensions"]]):
+            begin = [c * int(d) for c, d in zip(cell, params["window_dilation"])]
+            end = [b + (n - 1) * s + 1 for b, n, s in zip(begin, shape, strides)]
+            yield [jax.lax.slice(p, begin, end, strides) for p in padded]
+
+    def fold(*operands: Any) -> list[Any]:
+        values, inits = operands[:count], operands[count:]
+        results = [jax.lax.broadcast(init, shape) for init in inits]
+        if 0 not in shape:
+            for cell in cells(values, inits):
+                results = step(*results, *cell)
+        return results
+    return fold
+
+
+def _select_scattered(equation: Any) -> Callable[..., Any]:
+    """A ``select_and_scatter`` ``equation`` of any ``select`` and ``scatter`` bodies, as StableHLO
+    defines it, in one schedule it allows. Each window of the padded operand selects one of its
+    operand cells by a left fold in row-major order, keeping the selected cell where
+    ``select(selected, cell)`` holds and taking the cell otherwise; its padding takes no part, as
+    in ``_Builder.select_scatter``, so a window of padding alone selects nothing and its source
+    value is dropped. Each result entry is ``scatter`` folded from the init value over the source
+    values of the windows that select it, in row-major window order, the accumulated value its
+    first argument, as XLA's CPU code calls it. For each tuple ``t`` of offsets below
+    ``ceil(window / stride)`` on each axis, the windows that hold an operand position ``p`` at
+    ``ceil((p + low - window + 1) / stride) + t`` are read off the source and the selections
+    repeated ``stride`` times and shifted, so the scatter is one elementwise step of the operand's
+    shape per tuple, the windows of each position in row-major order. XLA's CPU code takes the
+    cells of some windows padded on their last axis in another order, so a ``select`` that does
+    not decide every pair the same way in both orders, at a tie, can select another cell there.
+    JAX binds the primitive only in its lowering of ``select_and_scatter_add``, which the importer
+    reads as a primitive of its own (``_Builder.select_scatter``)."""
+    import jax.numpy as jnp
+    from jax.extend.core import ClosedJaxpr, jaxpr_as_fun
+
+    params = equation.params
+    shape = tuple(_shape(equation.invars[0].aval))
+    windows = tuple(_shape(equation.invars[1].aval))
+    extents = [int(k) for k in params["window_dimensions"]]
+    strides = [int(s) for s in params["window_strides"]]
+    padding = [(int(lo), int(hi)) for lo, hi in params["padding"]]
+    rank = len(shape)
+    grid = tuple(max(0, (lo + n + hi - k) // s + 1) if s > 0 else -1
+                 for (lo, hi), n, k, s in zip(padding, shape, extents, strides))
+    if not shape or 0 in extents or any(lo < 0 or hi < 0 for lo, hi in padding) or \
+            windows != grid:
+        raise Unsupported("select_and_scatter: only nonempty windows of a padded operand with at "
+                          "least one axis, positive strides and a source of the windows' shape "
+                          "are imported")
+
+    def body(name: str, axes: tuple[int, ...]) -> Callable[..., Any]:
+        """The body ``name``, batched over ``axes``' extents by ``jax.vmap``."""
+        jaxpr = params[f"{name}_jaxpr"]
+        step = jaxpr_as_fun(ClosedJaxpr(getattr(jaxpr, "jaxpr", jaxpr),
+                                        [*params[f"{name}_consts"], *getattr(jaxpr, "consts", ())]))
+        for _ in axes:
+            step = jax.vmap(step)
+        return step
+    select, scatter = body("select", windows), body("scatter", shape)
+
+    def along(axis: int, values: Any) -> Any:
+        """A vector of ``values`` along ``axis`` of the operand's rank."""
+        return np.reshape(values, [-1 if a == axis else 1 for a in range(rank)])
+
+    def spread(x: Any, axis: int, t: int) -> Any:
+        """``x``, of the windows' extent on ``axis``, at the window of offset ``t`` that holds
+        each operand position on ``axis``, zero outside the windows: ``x`` repeated ``stride``
+        times, then shifted."""
+        (lo, _), k, s, w = padding[axis], extents[axis], strides[axis], windows[axis]
+        if s > 1:
+            x = jax.lax.reshape(jax.lax.broadcast_in_dim(
+                x, (*x.shape[:axis + 1], s, *x.shape[axis + 1:]),
+                tuple(a for a in range(rank + 1) if a != axis + 1)),
+                (*x.shape[:axis], w * s, *x.shape[axis + 1:]))
+        shift = lo - k + s + t * s
+        config = [(0, 0, 0)] * rank
+        config[axis] = (-shift, shift + shape[axis] - w * s, 0)
+        return jax.lax.pad(x, jnp.zeros((), x.dtype), config)
+
+    def run(operand: Any, source: Any, init: Any) -> list[Any]:
+        result = jax.lax.broadcast(init, shape)
+        if 0 in windows or 0 in shape:
+            return [result]
+        padded = jax.lax.pad(operand, jnp.zeros((), operand.dtype),
+                             [(lo, hi, 0) for lo, hi in padding])
+        chosen, offsets, seen = None, [], np.zeros(windows, dtype=bool)
+        for cell in itertools.product(*[range(k) for k in extents]):
+            # Which windows hold this cell inside the operand rather than in its padding.
+            inside = np.ones(windows, dtype=bool)
+            for axis, (c, w, s, (lo, _), n) in enumerate(zip(cell, windows, strides, padding,
+                                                             shape)):
+                position = along(axis, np.arange(w) * s + c)
+                inside = inside & (lo <= position) & (position < lo + n)
+            if not inside.any():
+                continue
+            stops = [c + (w - 1) * s + 1 for c, w, s in zip(cell, windows, strides)]
+            value = jax.lax.slice(padded, cell, stops, strides)
+            if chosen is None:
+                chosen, seen = value, inside
+                offsets = [jnp.full(windows, c, np.int32) for c in cell]
+                continue
+            keep = select(chosen, value)[0]
+            if not (seen & inside).all():
+                # Keep where the cell is padding, take the first operand cell of a window.
+                keep = jnp.where(seen & inside, keep, ~inside)
+            chosen = jnp.where(keep, chosen, value)
+            offsets = [jnp.where(keep, a, np.int32(c)) for a, c in zip(offsets, cell)]
+            seen = seen | inside
+        if chosen is None:
+            return [result]
+        for t in itertools.product(*[range(-(-k // s)) for k, s in zip(extents, strides)]):
+            # On each axis, the window of offset t that holds position p of the operand and p's
+            # cell in it.
+            mask, held, cells = np.ones(shape, dtype=bool), seen, []
+            for axis, (lo, _) in enumerate(padding):
+                p = np.arange(shape[axis]) + lo
+                w = -(-(p - extents[axis] + 1) // strides[axis]) + t[axis]
+                o = p - w * strides[axis]
+                mask = mask & along(axis, (0 <= w) & (w < windows[axis]) & (o >= 0))
+                held = np.take(held, np.clip(w, 0, windows[axis] - 1), axis=axis)
+                cells.append(along(axis, o).astype(np.int32))
+            mask = mask & held
+            if not mask.any():
+                continue
+            values, at = source, list(offsets)
+            for axis in range(rank):
+                values = spread(values, axis, t[axis])
+                at = [spread(a, axis, t[axis]) for a in at]
+            hit = mask
+            for a, c in zip(at, cells):
+                hit = hit & (a == c)
+            result = jnp.where(hit, scatter(result, values)[0], result)
+        return [result]
+    return run
+
 def _unreduced(var: Any) -> bool:
-    """Whether a variable is held unreduced (``jax.sharding.PartitionSpec``'s ``unreduced``
-    axes): as parts on the devices of a mesh axis, whose sum, maximum or minimum is its value."""
+    """Whether the spec that the abstract value of a variable carries lists ``unreduced`` axes. The
+    importer rejects such a variable."""
     spec = getattr(getattr(var.aval, "sharding", None), "spec", None)
     return bool(getattr(spec, "unreduced", None))
 
@@ -222,7 +423,7 @@ _FLOAT8_FOLDS = ("reduce_sum", "reduce_prod", "cumsum", "cumprod", "integer_pow"
 # (binary32). Reductions, scans and colliding scatter updates keep the IR's evaluation order;
 # contractions widen to binary32 first. These choices can differ from XLA's CPU kernels,
 # including their intermediate rounding, NaN ordering and subnormal handling. The IR guide
-# records those differences; the float8 cases in ir_capture_jax.py check their exact words.
+# records those differences.
 _FLOAT8_PRIMITIVES = ("convert_element_type", "scaled_dot", "reshape", "squeeze", "transpose",
                       "broadcast_in_dim", "concatenate", "stack", "slice", "pad", "rev", "copy",
                       "split", "unstack", "abs", "add", "add_any", "sub", "mul", "square", "div",
@@ -234,8 +435,66 @@ _FLOAT8_PRIMITIVES = ("convert_element_type", "scaled_dot", "reshape", "squeeze"
                       *_FLOAT8_WINDOWS, *_FLOAT8_WORDS, *_FLOAT8_FOLDS, *_FLOAT8_SCATTERS)
 
 
+# Element types that no IR type can represent, imported as their unsigned words. The only one is
+# float8_e8m0fnu, the scale format of the OCP Microscaling formats: word w encodes 2^(w - 127),
+# except 255, which is NaN, and the format has no sign bit and no fraction, which no IR binary
+# descriptor can express (``_Builder.words``).
+_WORDS = {"float8_e8m0fnu": np.dtype(np.uint8)}
+# The primitives that only move or select float8_e8m0fnu values; they are imported on the words,
+# which they preserve.
+_WORD_MOVES = ("reshape", "squeeze", "transpose", "broadcast_in_dim", "concatenate", "slice",
+               "rev", "copy", "select_n", "split", "unstack", "bitcast_convert_type")
+
+
+def _held(aval: Any) -> bool:
+    """Whether ``aval``, or an array, has an element type of ``_WORDS``."""
+    return getattr(getattr(aval, "dtype", None), "name", None) in _WORDS
+
+
+def physical(value: Any) -> Any:
+    """The array or aval of the bit representation of ``value``: for a key array its base array
+    (``_jax_random.words``), for an array of a ``_WORDS`` type its words, and ``value`` itself
+    otherwise."""
+    value = _key_words(value)
+    if not _held(value):
+        return value
+    held = _WORDS[value.dtype.name]
+    if isinstance(value, jax.Array):
+        return jax.lax.bitcast_convert_type(value, held)
+    if isinstance(value, (np.ndarray, np.generic)):
+        return np.asarray(value).view(held)
+    return value.update(dtype=held)
+
+
+def _from_e8m0(words: Any, *, dtype: Any) -> Any:
+    """``convert_element_type`` from float8_e8m0fnu, given its words, to the floating ``dtype``:
+    each word's power of two, which binary32 holds exactly (``2^-127`` as a subnormal), or the NaN
+    of 255, rounded once to ``dtype``."""
+    import jax.numpy as jnp
+    w = jax.lax.convert_element_type(words, np.uint32)
+    single = jnp.where(w == 0, np.uint32(0x400000), jnp.where(
+        w == 255, np.uint32(0x7FC00000), jax.lax.shift_left(w, np.uint32(23))))
+    return jax.lax.convert_element_type(jax.lax.bitcast_convert_type(single, np.float32), dtype)
+
+
+def _to_e8m0(x: Any) -> Any:
+    """``convert_element_type`` to float8_e8m0fnu, as its words, from a floating ``x`` that
+    binary32 holds exactly, as XLA's CPU code gives it: the power of two in ``[2^-127, 2^127]``
+    nearest to ``x``, a tie rounded up (1.5 to 2, 3 to 4, ``1.5 * 2^-127`` to ``2^-126``), so
+    every positive value below ``2^-127`` is ``2^-127``, and the NaN 255 at a zero, a negative
+    value, an infinity, a NaN or a value from ``1.5 * 2^127``. On the binary32 word ``b`` of a
+    positive normal value that is ``(b + 2^22) >> 23``."""
+    import jax.numpy as jnp
+    b = jax.lax.bitcast_convert_type(jax.lax.convert_element_type(x, np.float32), np.uint32)
+    normal = jax.lax.shift_right_logical(b + np.uint32(0x400000), np.uint32(23))
+    small = jnp.where(b >= np.uint32(0x600000), np.uint32(1), np.uint32(0))
+    w = jnp.where((b == 0) | (b >= np.uint32(0x7F800000)), np.uint32(255),
+                  jnp.where(b < np.uint32(0x800000), small, normal))
+    return jax.lax.convert_element_type(w, np.uint8)
+
+
 def _dtype(aval: Any) -> DType:
-    raw = getattr(aval, "dtype", None)
+    raw = getattr(physical(aval), "dtype", None)
     if raw is None:
         raise Unsupported("Jaxpr import: a tensor value must declare its element type")
     try:
@@ -262,8 +521,9 @@ def _component(aval: Any) -> str | None:
 
 
 def bits(value: Any) -> list[int]:
-    """Exact element words: Boolean 0/1, or consecutive complex real/imaginary words."""
-    array = np.asarray(value)
+    """Exact element words: Boolean 0/1, or consecutive complex real/imaginary words; a key
+    array's are its words'."""
+    array = np.asarray(physical(value))
     if array.dtype.kind == "b":
         return [int(value) for value in array.reshape(-1)]
     width = array.dtype.itemsize // 2 if array.dtype.kind == "c" else array.dtype.itemsize
@@ -371,7 +631,7 @@ def canonical(values: Sequence[Any]) -> list[Any]:
     return [jax.tree.map(jnp.asarray, value) for value in values]
 
 
-class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
+class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport, RandomImport):
     refusal = Unsupported
 
     def __init__(self, dtype: DType, checker: str | Path | Sequence[str] | None = None):
@@ -388,6 +648,9 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         # computation of its own when the function is evaluated one primitive at a time.
         self.primitive_index: int | None = None
         self.primitives = 0
+        # Whether the equations being imported are the function that JAX lowers one primitive to
+        # (``lowered``), parts of that primitive.
+        self.inlining = False
         # The type JAX gives each traced variable, by the internal node holding its value.
         self.declared: dict[int, dict[str, Any]] = {}
         # The nodes holding a complex value of shape s in paired-real form: a tensor of shape
@@ -437,13 +700,14 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
                    dtype: DType | None = None) -> int:
         # The one constructor of an IR node holding a registered operator of TorchLean.Op: output
         # `output` of the operator whose codec record is (tag, fields), its value ports at
-        # `scalar`. Lean's `Node.check` refuses a parent whose port, shape included, the
+        # `scalar`. Lean's `Node.check` rejects a parent whose port, shape included, the
         # operator's input port does not accept.
-        record = {"version": op_table(self.checker)["version"], "tag": tag, "fields": fields}
-        return self.node("custom", parents, shape, dtype, name=tag, primitive="op", op=record,
+        return self.node("custom", parents, shape, dtype, name=tag, primitive="op",
+                         op=op_record(tag, fields, op_table(self.checker)),
                          scalar=scalar, output=output)
 
     def constant(self, value: Any, aval: Any) -> int:
+        value, aval = physical(value), physical(aval)
         dtype = _dtype(aval)
         complex_type = isinstance(dtype, dict) and dtype["kind"] == "complex"
         floating = dtype in _FLOATING or isinstance(dtype, dict) and dtype["kind"] == "binary"
@@ -454,8 +718,8 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             # JAX 0.11.1 lowers it to (_python_scalar_handler in jax/_src/interpreters/mlir.py:
             # np.array(val, aval.dtype)). A NumPy scalar such as np.float64, a subclass of float,
             # has its own handler there, ahead of float's in its MRO, and takes the rule below.
-            # It is refused where a part changes its class, a finite one overflowing or an
-            # infinity becoming a NaN in a format without one.
+            # It is rejected when a part changes its class: a finite part overflowing, or an
+            # infinity becoming a NaN in a format without infinities.
             with np.errstate(all="ignore"):
                 converted = np.array(value, aval.dtype)
                 parts = ([(np.real(value), converted.real.astype(np.float64)),
@@ -655,6 +919,10 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             return self.node("ne", [result, self.scalar(0, word, shape)], shape, dtype="bool")
         # A record at integer words or Booleans books no scalar, so any binary format serves.
         booked = scalar if element == "scalar" else "float64"
+        if 0 in shape and (not source or 0 in source):
+            # A result without entries is the same at every index, whatever the operand; one of
+            # an operand with entries keeps its nodes, so that later draws keep their keys.
+            return self.scalar(0, dtype, shape)
         if not source:
             raise Unsupported(f"{name}: a 0-d operand has no index")
         if 0 in source:
@@ -779,6 +1047,25 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         word = np.asarray(value, dtype=dtype)
         return self.broadcast(self.constant(word, jax.core.ShapedArray((), word.dtype)), shape, [])
 
+    def integer_divided(self, name: str, left: int, right: int, shape: list[int],
+                        dtype: Any) -> int:
+        """Integer ``lax.div`` or ``lax.rem`` (``name``) as XLA's CPU and GPU code give them, its
+        elemental emitter's: C's ``/`` and ``%``, the quotient rounded toward zero and
+        ``x - trunc(x / y) * y``, modulo ``2^width``, so the least signed value by ``-1`` is itself
+        with remainder 0, and at a zero divisor the quotient all ones (``-1``, or the greatest
+        unsigned value) and the remainder the dividend, where StableHLO leaves both
+        implementation-defined. The IR's integer division fails at a zero divisor, so the
+        divisor is 1 there."""
+        zero = self.node("eq", [right, self.scalar(0, dtype, shape)], shape, dtype="bool")
+        safe = self.node("where", [zero, self.scalar(1, dtype, shape), right], shape)
+        quotient = self.node("div", [left, safe], shape, rounding_mode="trunc")
+        if name == "div":
+            ones = np.iinfo(dtype).max if np.iinfo(dtype).min == 0 else -1
+            return self.node("where", [zero, self.scalar(ones, dtype, shape), quotient], shape)
+        remainder = self.node("sub", [left, self.node("mul_elem", [quotient, safe], shape)],
+                              shape)
+        return self.node("where", [zero, left, remainder], shape)
+
     def sign(self, x: int, shape: list[int], dtype: Any) -> int:
         """``lax.sign`` as documented: ``x`` itself where it is a NaN or a zero, so that ``-0``
         stays ``-0`` and a NaN stays that NaN word (which JAX does not promise), and
@@ -887,11 +1174,9 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         A float8 ``cumsum`` or ``cumprod`` (``_FLOAT8_FOLDS``) is the IR's scan in the format, each
         partial result rounded once. Along up to 16 entries of every format XLA's CPU code gives
         those words forward; reversed, it folds each suffix first to last, where this scan, between
-        two flips, folds it last to first, as in the other formats
-        (scripts/checks/ir_capture_jax.py, test_float8_arithmetic_rounds_once_in_the_format). A
-        float8 ``cummax`` or ``cummin`` (``_FLOAT8_SELECTIONS``) is this scan of the operand's
-        binary32 values, converted back exactly (``binary32``). An integer scan is ``wrapping``'s,
-        in the operand's type."""
+        two flips, folds it last to first, as in the other formats. A float8 ``cummax`` or
+        ``cummin`` (``_FLOAT8_SELECTIONS``) is this scan of the operand's binary32 values, converted
+        back exactly (``binary32``). An integer scan is ``wrapping``'s, in the operand's type."""
         target = self.current_dtype
         axis = int(params["axis"])
         if _is_integer(target):
@@ -958,7 +1243,7 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
 
     def uniform(self, low: int, high: int, shape: list[int]) -> int:
         """``rng_uniform`` with TorchLean's generator, not XLA's stateful one, whose stream the API
-        leaves to the implementation: ``Op.randUniform`` under the key of its node's position, as
+        leaves to the implementation: ``Op.rand`` under the key of its node's position, as
         the PyTorch capture keys ``rand`` (``_artifact._random_key``), each entry ``u`` in
         ``[0, 1)`` rounded once to the dtype, then ``low + (high - low) * u`` in the dtype's
         arithmetic. Where ``high - low`` overflows it is ``2 * (low / 2 + (high / 2 - low / 2) *
@@ -977,7 +1262,7 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             key = _artifact._random_key(len(self.nodes), math.prod(shape))
         except NotImplementedError as error:
             raise Unsupported(f"rng_uniform: {error}") from error
-        draw = self.registered("randUniform", [{"shape": shape}, {"nat": key}], [], shape,
+        draw = self.registered("rand", [{"shape": shape}, {"nat": key}], [], shape,
                                self.current_dtype)
         dtype = jax.numpy.dtype(self.current_dtype)
         def scaled(low: int, high: int) -> int:
@@ -1004,13 +1289,13 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
     def uniform_integer(self, low: int, high: int, shape: list[int]) -> int:
         """``rng_uniform`` with integer bounds of at most 32 bits, in ``[low, high)`` as JAX
         documents, from the same generator: the binary64 draw ``u`` is ``d / 2^32`` exactly for the
-        32-bit word ``d`` of ``Op.randUniform``, and each entry is ``low + mulhi(d, n)`` for
+        32-bit word ``d`` of ``Op.rand``, and each entry is ``low + mulhi(d, n)`` for
         ``n = high - low``, the high half of the 64-bit product ``d * n``, which is
         ``floor(d * n / 2^32)``. That multiply-shift gives each of the ``n`` values ``floor(2^32 /
         n)`` or ``ceil(2^32 / n)`` of the ``2^32`` words, so the law is uniform when ``n`` divides
         ``2^32`` and within one word in ``2^32 / n`` otherwise; ``low <= entry < high`` always.
         Execution fails unless ``low < high``, which JAX leaves undefined. Wider bounds are
-        refused: one 32-bit word cannot cover their range."""
+        rejected: one 32-bit word cannot cover their range."""
         if self.current_dtype["width"] > 32:
             raise Unsupported("rng_uniform: integer bounds wider than 32 bits are refused")
         try:
@@ -1018,7 +1303,7 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         except NotImplementedError as error:
             raise Unsupported(f"rng_uniform: {error}") from error
         word = dict(kind="integer", signed=False, width=32)
-        draw = self.registered("randUniform", [{"shape": shape}, {"nat": key}], [], shape,
+        draw = self.registered("rand", [{"shape": shape}, {"nat": key}], [], shape,
                                "float64", dtype="float64")
         valid = self.node("lt", [low, high], [], dtype="bool")
         draw = self.refusing(self.node("logical_not", [valid], [], dtype="bool"), draw)
@@ -1035,6 +1320,50 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         offset = cast(self.node("mulhi", [words, spread], shape, dtype=word), _INT64)
         return cast(self.node("add", [self.broadcast(low, shape, []), offset], shape,
                               dtype=_INT64), self.current_dtype)
+
+    def normal(self, mean: int, deviation: int, shape: list[int]) -> int:
+        """``rng_normal``, the normal draw of ``torchlean.stablehlo`` (jax.lax has none), with
+        TorchLean's generator: ``Op.randn`` under the key of its node's position, as the PyTorch
+        capture keys ``randn`` (``_artifact._random_key``, two counters an entry), then
+        ``mean + deviation * z`` in the dtype's arithmetic. Execution fails unless
+        ``deviation >= 0``, which the spec leaves undefined otherwise."""
+        if self.current_dtype not in _FLOATING:
+            raise Unsupported("rng_normal: only floating parameters are imported")
+        try:
+            key = _artifact._random_key(len(self.nodes), 2 * math.prod(shape))
+        except NotImplementedError as error:
+            raise Unsupported(f"rng_normal: {error}") from error
+        draw = self.registered("randn", [{"shape": shape}, {"nat": key}], [], shape,
+                               self.current_dtype)
+        value = self.node("add", [self.broadcast(mean, shape, []),
+                                  self.node("mul_elem", [self.broadcast(deviation, shape, []),
+                                                         draw], shape)], shape)
+        dtype = jax.numpy.dtype(self.current_dtype)
+        valid = self.node("ge", [deviation, self.scalar(0, dtype, [])], [], dtype="bool")
+        return self.refusing(self.node("logical_not", [valid], [], dtype="bool"), value)
+
+    def checked(self, x: int, failing: int) -> int:
+        """``checked``, the guard of ``torchlean.stablehlo`` (jax.lax has none): ``x``, or where
+        the Boolean scalar ``failing`` holds, a read of ``x`` one past its last entry, whose range
+        check fails at execution. ``x`` is of a floating, integer or Boolean type; one without
+        entries is returned as it is."""
+        source, scalar = self.shape(x), self.nodes[x]["dtype"]
+        count = math.prod(source)
+        if count == 0:
+            return x
+        element = _artifact._element(scalar, op_table(self.checker))
+        if element is None:
+            raise Unsupported("checked: only floating, integer and Boolean values are imported")
+        position = self.node("where", [self.reshape(failing, [1]),
+                                       self.int64_constant(count, [1]),
+                                       self.int64_constant(0, [1])], [1], dtype=_INT64)
+        read = self.registered("gather", [{"shape": [count]}, {"shape": [1]}, {"nats": [0]},
+                                          {"pairs": []}, {"element": element}],
+                               [self.reshape(x, [count]), position], [1],
+                               scalar if element == "scalar" else "float64", dtype=scalar)
+        return self.node("where", [self.broadcast(failing, source, []),
+                                   self.broadcast(self.reshape(read, []), source, []), x], source,
+                         dtype=scalar)
 
     def refusing(self, failing: int, x: int) -> int:
         """``x``, or where the Boolean scalar ``failing`` holds, a read at index 1 of a one-entry
@@ -1101,8 +1430,8 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         conversion, after which the contraction runs in it. XLA's CPU code converts the operands so
         too, word for word at the operands we sampled, float8 ones among them, except that it
         contracts bfloat16 operands with a binary32 result unconverted, in another binary32 order. A
-        type that does not hold the operands, a narrower format or binary32 for int32, is
-        refused."""
+        type that does not hold every operand value, a narrower format or binary32 for int32, is
+        rejected."""
         source, target = self.nodes[index]["dtype"], self.current_dtype
         if source == target:
             return index
@@ -1338,6 +1667,24 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         return (_MONOIDS[equations[0].primitive.name],
                 list(equations[0].invars) != list(jaxpr.invars))
 
+    def monoidal(self, equation: Any, parents: list[int]) -> bool:
+        """Whether a ``reduce`` or ``reduce_window`` imports as one IR reduction or one fold of
+        IR operations: one operand, a body that is one add, mul, max or min of its two arguments,
+        and for ``reduce`` a real floating operand with the body's identity as its init constant.
+        Any other is ``_folded``."""
+        try:
+            kind, _ = self.monoid(equation.primitive.name, equation.params)
+        except Unsupported:
+            return False
+        if len(parents) != 2 or equation.primitive.name == "reduce_window":
+            return len(parents) == 2
+        dtype = equation.invars[0].aval.dtype
+        identity = {"add": 0.0, "mul_elem": 1.0, "max_elem": -math.inf,
+                    "min_elem": math.inf}[kind]
+        node = self.nodes[parents[1]]
+        return np.dtype(dtype).name in _FLOATING and node["kind"] == "const" and \
+            node["bits"] == bits(np.asarray(identity, dtype=dtype))
+
     def reduce_precision(self, x: int, params: dict[str, Any], shape: list[int],
                          numpy: Any) -> int:
         """StableHLO's reduce_precision: the mantissa rounded to ``mantissa_bits`` bits to nearest
@@ -1364,7 +1711,7 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         signaling ``0x7d`` and ``0xfd`` give ``0x7f`` and ``0xff``. XLA's CPU code instead
         reduces a float8 operand converted to binary16 and converts the result back, so its
         words differ where binary16's subnormal spacing or its range step at ``exponent_bits``
-        below 5 applies (``TorchLean/NN/IR/README.md``)."""
+        below 5 applies (``docs/IR.md``)."""
         dtype = self.current_dtype
         float8 = isinstance(dtype, dict) and dtype.get("kind") == "binary"
         if dtype not in _FLOATING and not float8:
@@ -1465,11 +1812,16 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
                 self.computation, self.computations = self.computations, self.computations + 1
                 if name in _COMPILED:
                     self.jit_computations.append(self.computation)
-            if name not in _CALLS and name != "call_hi_primitive":
+            if name not in _CALLS and name != "call_hi_primitive" and not self.inlining:
                 self.primitive_index, self.primitives = self.primitives, self.primitives + 1
             try:
                 parents = [read(atom) for atom in equation.invars]
                 outputs = self.equation(equation, parents)
+            except Unsupported as error:
+                # The equations involved in the error, innermost first, from which the StableHLO
+                # importer recovers the name of the operation it translated into them.
+                error.equations = (*getattr(error, "equations", ()), equation)
+                raise
             finally:
                 self.computation, self.primitive_index = enclosing, primitive
             if len(outputs) != len(equation.outvars):
@@ -1486,11 +1838,65 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
                     raise Unsupported(f"{name}: lowering produced an inconsistent output shape")
                 if self.nodes[index]["dtype"] != (component or _dtype(var.aval)):
                     raise Unsupported(f"{name}: lowering produced an inconsistent output dtype")
-                self.declare(index, f"{var} = {name}", var.aval)
+                if not self.inlining:
+                    # The variables of a function that JAX lowers a primitive to are not traced
+                    # ones; the primitive's results are declared.
+                    self.declare(index, f"{var} = {name}", var.aval)
                 env[var] = index
         results = [read(atom) for atom in jaxpr.outvars]
         self.reads = outer
         return results
+
+    def lowered(self, name: str, function: Callable[..., Any], avals: list[Any],
+                parents: list[int]) -> list[int]:
+        """The primitive ``name`` on ``parents`` as ``function``, the function of operands of types
+        ``avals`` that JAX lowers it to: its Jaxpr, traced with 64-bit types on, imported in the
+        primitive's place, its equations counted as parts of that one primitive."""
+        try:
+            with jax.enable_x64():
+                closed = jax.make_jaxpr(function)(*[jax.ShapeDtypeStruct(aval.shape, aval.dtype)
+                                                    for aval in avals])
+        except (TypeError, ValueError, NotImplementedError) as error:
+            raise Unsupported(f"{name}: {error}") from error
+        outer, self.inlining = self.inlining, True
+        try:
+            return self.body(closed, parents)
+        finally:
+            self.inlining = outer
+
+    def words(self, equation: Any, parents: list[int]) -> list[int] | None:
+        """An equation on values of a ``_WORDS`` type, held as their words: a conversion to or
+        from float8_e8m0fnu as ``_to_e8m0`` or ``_from_e8m0``, imported in its place, and the
+        float8_e8m0fnu scales of a ``scaled_dot`` converted so to bfloat16, exactly; None for a
+        primitive of ``_WORD_MOVES``, imported on the words unchanged. Other primitives are
+        rejected."""
+        name, avals = equation.primitive.name, [atom.aval for atom in equation.invars]
+        result = equation.outvars[0].aval
+        if name == "convert_element_type":
+            if _held(avals[0]) and _held(result):
+                return list(parents)
+            if _held(avals[0]):
+                if np.dtype(result.dtype).name not in (*_FLOATING, *_FLOAT8):
+                    raise Unsupported("convert_element_type: float8_e8m0fnu values are "
+                                      "converted only to floating types")
+                return self.lowered(name, functools.partial(_from_e8m0, dtype=result.dtype),
+                                    [physical(avals[0])], parents)
+            if np.dtype(avals[0].dtype).name not in ("float32", "bfloat16", "float16",
+                                                     *_FLOAT8):
+                raise Unsupported("convert_element_type: only binary32 and the narrower "
+                                  "floating types are converted to float8_e8m0fnu; XLA's CPU "
+                                  "code rounds binary64 to it otherwise than binary32")
+            return self.lowered(name, _to_e8m0, avals, parents)
+        if name == "scaled_dot":
+            parents = [self.lowered(name, functools.partial(_from_e8m0, dtype=jax.numpy.bfloat16),
+                                    [physical(aval)], [i])[0] if _held(aval) else i
+                       for aval, i in zip(avals, parents)]
+            self.current_dtype = _dtype(result)
+            return [self.scaled_dot(parents, equation.params, _shape(result))]
+        if name in _WORD_MOVES:
+            return None
+        raise Unsupported(f"{name}: float8_e8m0fnu values are imported only through "
+                          "convert_element_type, scaled_dot, bitcast_convert_type and movement")
 
     def slot(self, like: int) -> int:
         """A node of node ``like``'s type that no block computes: a carried value of a loop inside
@@ -1537,21 +1943,24 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         """``platform_index``, which ``lax.platform_dependent`` binds for the ``cond`` on its
         branches (jax/_src/lax/control_flow/conditionals.py:1252 in JAX 0.11.1), as
         ``jnp.diagonal`` does for a square matrix: the position in ``platforms`` of the tuple
-        that names the platform the computation is lowered for, or else of the default, ``None``,
-        as its lowering rule and ``mlir.lower_per_platform`` select it (conditionals.py:1274,
-        mlir.py:2516). The IR stands for the computation on each platform of ``_TARGETS``, so
-        the index is a constant, which the ``cond`` reads at capture, where they all select one
-        branch. Where they select different branches, or one of them none (JAX's lowering then
-        fails), it is refused."""
+        that names the platform the computation runs on, or else of the default, ``None``, the
+        last of them where several do, as its lowering rule and ``mlir.lower_per_platform``
+        select it (conditionals.py:1274, mlir.py:2516). Where the IR's devices, the platforms of
+        ``_TARGETS``, all select one branch, the index is that constant, which the ``cond`` reads
+        at capture. Otherwise it is the IR's ``platform`` step, which reads the device the
+        program runs on, its tuples cut to the IR's devices, so the ``cond`` is a flow. On a
+        device that selects no branch, where JAX's lowering fails, the step fails."""
         platforms, rules = equation.params["platforms"], {}
         for k, names in enumerate(platforms):
             for name in (None,) if names is None else names:
                 rules[name] = k
         selected = {rules.get(target, rules.get(None)) for target in _TARGETS}
-        if len(selected) != 1 or None in selected:
-            raise Unsupported(f"platform_index: the platforms {', '.join(_TARGETS)}, on which "
-                              f"the IR runs, select different branches of {platforms} or none")
-        return self.constant(np.int32(selected.pop()), equation.outvars[0].aval)
+        if len(selected) == 1 and None not in selected:
+            return self.constant(np.int32(selected.pop()), equation.outvars[0].aval)
+        choices = [None if names is None else [name for name in names if name in _TARGETS]
+                   for names in platforms]
+        return self.node("custom", [], [], dtype=_dtype(equation.outvars[0].aval),
+                         primitive="platform", choices=choices)
 
     def unrolled(self, equation: Any, parents: list[int]) -> list[int]:
         """``scan``: its body imported once per iteration, as ``lax.scan``'s reference
@@ -1607,29 +2016,37 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
 
     def looped(self, equation: Any, fixed: list[int], carry: list[int],
                scanned: list[int]) -> list[int] | None:
-        """The ``scan`` ``equation`` on the constants ``fixed``, the carry ``carry`` and the scanned
-        operands ``scanned`` as Lean's ``Flow.scan`` of ``length`` iterations of one region of its
-        body, or None where it is unrolled. That region reads the carry as slots and, where there
-        are scanned operands or stacked outputs, a counter ``i`` from 0, which it adds one to: it
-        reads entry ``i`` of each scanned operand, ``length - 1 - i`` when ``reverse`` holds, and
-        writes its outputs there, into stacked outputs that start at zeros, as ``lax.scan``'s
-        reference implementation loops, by the gather and scatter that PyTorch's ``map`` reads and
-        writes by (``_flow.entry``). Each unrolled iteration would import as this region does where
-        no value known at capture that it reads, carry known before the first iteration or computed
-        from such carry, decides how the import lowers what reads it: a cond, a loop, a
-        convolution's kernel or a nested scan (``trial``). So the scan is a ``Flow.scan`` where
-        that holds and the region holds a flow, of no more nodes than one iteration, as
-        ``lax.fori_loop``'s is where its counter decides no cond. Elsewhere, where an iteration's
-        counter, or what else it reads, decides its conds and loops at capture, as in a loop over
-        the columns of a matrix, or where the capture decides every one, as in each of the decided
-        programs of the tests, the scan is unrolled, and the region's nodes are dropped
-        (``_restore``). So it is where a scanned operand is known at capture, or where the region
-        draws from ``rng_uniform``, whose unrolled iterations draw under keys of their own. A
-        complex or float8 scanned operand or stacked output is unrolled too, as is one with no
-        element, and a scan of a zero-sized carry, scanned operand or stacked output. The region is
-        a trial: where anything in it is refused or fails while it is built, it is dropped and the
-        scan is unrolled, so that building it adds no refusal to the unrolled scan's; a region that
-        is built and that ``_flow.lower`` then refuses is not retried (no such region is known)."""
+        """Lower the ``scan`` ``equation`` to one Lean ``Flow.scan`` when that is sound, or return
+        None so that the caller unrolls it.
+
+        ``fixed`` are the constants, ``carry`` the carried values and ``scanned`` the scanned
+        operands. The loop body is one region built from the scan's body. It reads the carried
+        values as slots and, when there are scanned operands or stacked outputs, also carries a
+        counter ``i`` that starts at 0 and is incremented by each iteration. Iteration ``i`` reads
+        entry ``i`` of each scanned operand (``length - 1 - i`` when ``reverse`` holds) and writes
+        its outputs at that index into stacked outputs initialized to zeros, as ``lax.scan``'s
+        reference implementation loops, with the gather and scatter of PyTorch's ``map``
+        (``_flow.entry``).
+
+        One region is sound only if every unrolled iteration would import the same way. That fails
+        when a value the region reads that is known at capture (a carried value known before the
+        first iteration, or one computed from such values) decides how the import lowers something
+        that reads it: a cond, a loop, a convolution's kernel or a nested scan (``trial``). The
+        scan becomes a ``Flow.scan`` when this does not happen and the region contains control
+        flow; the region then has no more nodes than one iteration, as for a ``lax.fori_loop``
+        whose counter decides no cond. Otherwise the scan is unrolled and the region's nodes are
+        dropped (``_restore``). This is the case when an iteration's counter or other inputs decide
+        its conds and loops at capture, as in a loop over the columns of a matrix, or when the
+        capture decides all of them, as in each of the decided programs of the tests. It is also
+        the case when a scanned operand is known at capture, or when the region draws from
+        ``rng_uniform`` or ``rng_normal``, since the unrolled iterations draw under keys of their
+        own. A complex or float8 scanned operand or stacked output is unrolled too, as is one with
+        no elements, and a scan with a zero-sized carry, scanned operand or stacked output.
+
+        Building the region is speculative. If anything in it is not supported or fails while it
+        is built, the region is dropped and the scan is unrolled, so the attempt adds no error to
+        those of the unrolled scan. A region that is built but that ``_flow.lower`` then rejects is
+        not retried (no such region is known)."""
         params = equation.params
         stacks = equation.outvars[len(carry):]
 
@@ -1662,12 +2079,13 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
 
     def trial(self, equation: Any, fixed: list[int], carry: list[int],
               scanned: list[int]) -> list[int] | None:
-        """``looped``'s ``Flow.scan`` of the ``scan`` ``equation``, or None where its region holds
-        no flow, draws from ``rng_uniform``, or may import otherwise in an unrolled iteration: where
-        the carry known before the first iteration, or carry that each iteration computes from
-        such carry and constants alone, would decide a value that the region found unknown at
-        capture (``queries``), or one that the import reads after the scan. ``looped`` drops what
-        it adds where it gives None or raises."""
+        """The ``Flow.scan`` that ``looped`` builds for the ``scan`` ``equation``, or None when
+        the region contains no control flow, draws from ``rng_uniform`` or ``rng_normal``, or might
+        import differently in an unrolled iteration. The last case occurs when the carry known
+        before the first iteration, or carry that each iteration computes from such carry and
+        constants alone, would decide a value that the region found unknown at capture
+        (``queries``), or a value that the import reads after the scan. ``looped`` drops whatever
+        this adds when it returns None or raises."""
         params = equation.params
         length, reverse = int(params["length"]), params["reverse"]
         stacks = equation.outvars[len(carry):]
@@ -1722,7 +2140,7 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         decided = any(stop & knowable if nested else stop <= knowable
                       for stop, nested in self.queries)
         self.queries.extend((stop, True) for stop in stops if stop)
-        drawn = any(node.get("name") == "randUniform" for node in self.nodes[first:])
+        drawn = any(node.get("name") in ("rand", "randn") for node in self.nodes[first:])
         # The last carry is known after an unrolled scan where its new value folds so.
         last = [var for var, stop in zip(equation.outvars, stops) if stop <= knowable]
         if all(isinstance(item, int) for item in body) or decided or drawn or any(
@@ -1765,8 +2183,12 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         the import's share spends it, so that the import's later loops that run an iteration
         are flows too, and the import's document holds at most ``_WHILE_TRIPS`` unrolled
         iterations in all. A dropped trial (``_restore``) gives back what it counted, so the
-        counting may run more."""
+        counting may run more. A loop whose test gives an array, as ``jax.vmap`` batches one, is
+        the loop with one test that JAX lowers it to (``_tested_once``)."""
         params = equation.params
+        if params["cond_jaxpr"].out_avals[0].shape:
+            return self.lowered("while", _tested_once(equation),
+                                [atom.aval for atom in equation.invars], parents)
         split = params["cond_nconsts"]
         start = split + params["body_nconsts"]
         init = parents[start:]
@@ -1818,6 +2240,24 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             # evaluation of a cond binds for the residuals of the branches not taken.
             aval = equation.outvars[0].aval
             return [self.constant(np.zeros(_shape(aval), aval.dtype), aval)]
+        if name in _RANDOM or any(keyed(atom.aval) for atom in [*equation.invars,
+                                                                 *equation.outvars]):
+            # The function JAX lowers it to, on the words of the keys (``RandomImport``).
+            return self.random(equation, parents)
+        if any(_held(atom.aval) for atom in [*equation.invars, *equation.outvars]):
+            held = self.words(equation, parents)
+            if held is not None:
+                return held
+        if name in _FACTORIZATIONS:
+            # The function of IR operations that the importer reads it as (``_jax_linalg``).
+            return self.lowered(name, _factorization(equation),
+                                [atom.aval for atom in equation.invars], parents)
+        if name in ("reduce", "reduce_window") and not self.monoidal(equation, parents):
+            return self.lowered(name, _folded(equation), [atom.aval for atom in equation.invars],
+                                parents)
+        if name == "select_and_scatter":
+            return self.lowered(name, _select_scattered(equation),
+                                [atom.aval for atom in equation.invars], parents)
         if name in _REFUSED:
             raise Unsupported(f"{name}: {_REFUSED[name]}")
         if params.get("accuracy") is not None:
@@ -1891,10 +2331,13 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             if np.dtype(source).itemsize != np.dtype(params["new_dtype"]).itemsize or \
                     "bool" in (np.dtype(source).name, np.dtype(params["new_dtype"]).name):
                 raise Unsupported("bitcast_convert_type: only types of one word width other than "
-                                  "bool are imported")
+                                  "bool are imported; other widths split or join words in an "
+                                  "order the implementation chooses")
             return [self.node("custom", parents, shape, primitive="bitcast")]
         if name in _INDEXED:
             return [self.indexed(name, parents, params, shape, equation.outvars[0].aval.dtype)]
+        if name == "checked":
+            return [self.checked(parents[0], parents[1])]
         if name == "ragged_dot_general":
             return [self.ragged_dot(parents, params, shape, equation.outvars[0].aval.dtype,
                                     equation.invars[2].aval.dtype)]
@@ -1930,8 +2373,7 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         That XLA's CPU ``argmax`` and ``argmin`` follow it on float8 operands is measured, at
         every pair of words of each format and at every word but the NaNs in one row, and so is
         that its ``cummax`` and ``cummin`` give the running IEEE maximum and minimum, at every
-        pair of words and in rows of 32 words, NaNs among them, forward and reversed
-        (scripts/checks/ir_capture_jax.py, test_float8_arithmetic_rounds_once_in_the_format).
+        pair of words and in rows of 32 words, NaNs among them, forward and reversed.
         ``sign`` gives -1, 1, a zero or a NaN, and ``floor``, ``ceil`` and ``round`` give x
         itself where |x| >= 2^(p - 1), for the format's precision p, and otherwise an integer of
         magnitude at most 2^(p - 1), each a value of the format, but a -0 of a format without
@@ -1974,9 +2416,8 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         (ConfiguredBinary/Elementary.lean), and so are ``asin``, ``acos`` and ``atan``
         (ConfiguredBinary/InverseTrigonometric.lean); ``rsqrt`` is ``1 / sqrt x``, two roundings,
         within a relative 2^-22 (Context.rsqrt in TorchLean/Tensor/Context.lean). ``sin``, ``cos``,
-        ``sinh``, ``cosh``, ``tanh`` and ``logistic`` carry no accuracy theorem. The IR's words of
-        all of them are checked at every word (scripts/checks/ir_capture_jax.py,
-        test_float8_elementary_functions_round_once_through_binary32)."""
+        ``sinh``, ``cosh``, ``tanh`` and ``logistic`` carry no accuracy theorem. We checked the
+        IR's words of all of them at every word."""
         # The last operand is of the float8 type (where's first is its predicate), and every
         # operand of that type is widened.
         dtype = self.nodes[operands[-1]]["dtype"]
@@ -2009,9 +2450,8 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         binary64 ``atan2`` rounds the polar angle once (ConfiguredBinary/InverseTrigonometric.lean).
         Its ``pow`` is FloatLib's ``Model.pow``, correctly rounded for an integral exponent with a
         finite result and where its certified search settles, and otherwise binary64's
-        ``exp(y * log x)``, which carries no accuracy theorem. The IR's words are the exact value
-        rounded once at every pair (scripts/checks/ir_capture_jax.py,
-        test_float8_atan2_and_pow_round_once_through_binary64)."""
+        ``exp(y * log x)``, which carries no accuracy theorem. We checked that the IR's words are
+        the exact value rounded once at every pair."""
         dtype = self.current_dtype
         wide = [self.converted(i, "float64") for i in operands]
         return self.converted(self.node(kind, wide, shape, dtype="float64"), dtype)
@@ -2072,14 +2512,8 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         if name in unary:
             return self.node(unary[name], parents, shape)
         if name == "rem" and _is_integer(self.current_dtype):
-            # lax.rem of integers is C's %, x - trunc(x / y) * y modulo 2^width (StableHLO's
-            # remainder): 0 at the least signed value and -1, where StableHLO leaves the result
-            # implementation-defined, as XLA's CPU code gives it. The IR's integer division fails
-            # at a zero divisor, where StableHLO leaves the result implementation-defined too.
-            left, right = [self.broadcast(i, shape) for i in parents]
-            quotient = self.node("div", [left, right], shape, rounding_mode="trunc")
-            return self.node("sub", [left, self.node("mul_elem", [quotient, right], shape)],
-                             shape)
+            return self.integer_divided("rem", *[self.broadcast(i, shape) for i in parents],
+                                        shape, dtype)
         if name in _WIDENED_UNARY + _EXACT_UNARY + ("round", "rem") and \
                 self.current_dtype not in _FLOATING:
             raise Unsupported(f"{name}: only floating operands are imported")
@@ -2107,7 +2541,7 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             if self.current_dtype not in (dict(kind="integer", signed=True, width=32),
                                           dict(kind="integer", signed=True, width=64)):
                 raise Unsupported(f"{name}: only int32 and int64 indices are imported")
-            # A signed iota wraps past 2^(width - 1) - 1, so a longer axis is refused.
+            # A signed iota wraps past 2^(width - 1) - 1, so a longer axis is rejected.
             if source[axis] > 2 ** (self.current_dtype["width"] - 1):
                 raise Unsupported(f"{name}: an axis longer than the index dtype's positive range")
             if _is_integer(scalar):
@@ -2122,9 +2556,9 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             return self.widened(name, parents, shape)
         if name in _SPECIAL or name == "polygamma":
             # One Op.special node. Its meaning is the real function, and no binary format has a
-            # rule for it, so a run at one refuses the step, as for erf.
+            # rule for it, so running the step at one fails, as for erf.
             # How XLA rounds these functions on binary16 and bfloat16 operands is not modeled, so
-            # those are refused.
+            # those are rejected.
             if self.current_dtype not in ("float32", "float64"):
                 raise Unsupported(f"{name}: only binary32 and binary64 operands are imported")
             if name == "polygamma":
@@ -2144,6 +2578,13 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             return self.registered("special",
                                    [{"name": special}, {"nats": orders}, {"shape": shape}],
                                    operands, shape, self.current_dtype)
+        if name == "fma":
+            # x * y + z rounded once, Op.fma.
+            if self.current_dtype not in _FLOATING:
+                raise Unsupported(f"{name}: only real floating operands are imported")
+            return self.registered("fma", [{"shape": shape}],
+                                   [self.broadcast(i, shape) for i in parents], shape,
+                                   self.current_dtype)
         if name in ("cbrt", "nextafter"):
             # cbrt is IEEE rootn(x, 3), correctly rounded in the operand's own format (a float8
             # one's in binary32, _FLOAT8_ELEMENTARY), and nextafter is C's, exact, also in a float8
@@ -2163,8 +2604,6 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
         if name in _WINDOWED or name == "reduce_window":
             kind, swapped = (_WINDOWED[name], False) if name in _WINDOWED else \
                 self.monoid(name, params)
-            if len(parents) != (1 if name in _WINDOWED else 2):
-                raise Unsupported(f"{name}: only one operand is imported")
             if name == "reduce_window":
                 init = parents[1]
             else:
@@ -2185,20 +2624,11 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
                                 self.node(kind, [cell, accumulated] if swapped
                                           else [accumulated, cell], shape))
         if name == "reduce":
-            # lax.reduce with a body jax does not recognize (a lambda around lax.add, say). Its
-            # documentation requires an identity init and an associative body and leaves any other
-            # result undefined, so the init must be the identity constant (+0, 1, -inf, +inf). The
-            # result is then the IR reduce, from that identity in row-major order.
+            # lax.reduce with a body jax does not recognize (a lambda around lax.add, say), of
+            # one floating operand from the body's identity (+0, 1, -inf, +inf; ``monoidal``):
+            # the IR reduce, from that identity in row-major order. Any other is ``_folded``.
             kind, _ = self.monoid(name, params)
-            if len(parents) != 2 or self.current_dtype not in _FLOATING:
-                raise Unsupported("reduce: only one floating operand is imported")
             operand, init = parents
-            identity = {"add": 0.0, "mul_elem": 1.0, "max_elem": -math.inf,
-                        "min_elem": math.inf}[kind]
-            node = self.nodes[init]
-            if node["kind"] != "const" or node["bits"] != bits(np.asarray(identity, dtype=dtype)):
-                raise Unsupported("reduce: the documentation leaves a result undefined unless the "
-                                  "init value is the body's identity")
             axes = sorted(int(a) for a in params["dimensions"])
             if not axes:
                 return operand
@@ -2248,6 +2678,8 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
             return self.cumlogsumexp(parents[0], params, shape, dtype)
         if name == "rng_uniform":
             return self.uniform(parents[0], parents[1], shape)
+        if name == "rng_normal":
+            return self.normal(parents[0], parents[1], shape)
         if name in _FLOAT8_PAIRS and isinstance(self.current_dtype, dict) and \
                 self.current_dtype.get("kind") == "binary":
             return self.binary64(name, [self.broadcast(i, shape) for i in parents], shape)
@@ -2268,25 +2700,27 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport):
                                  shape)
             if self.current_dtype not in _FLOATING:
                 raise Unsupported("clamp: only floating operands are imported")
-            return self.node("clamp", [x, low, high], shape)
+            # lax.clamp's JVP passes the tangent of x where lo < x < hi (ties = interior).
+            return self.node("clamp", [x, low, high], shape, ties="interior")
         if name == "pow":
             return self.widened("pow", [self.broadcast(i, shape) for i in parents], shape)
         if name == "copy":
             return parents[0]
         if name == "sqrt":
-            # lax.sqrt is IEEE squareRoot, correctly rounded in each format: Op.sqrt at `.raw`.
+            # lax.sqrt is IEEE squareRoot, correctly rounded in each format: Op.sqrt at
+            # `.unclamped`.
             scalar = self.nodes[parents[0]]["dtype"]
             if scalar not in _FLOATING:
                 raise Unsupported("sqrt: only floating operands are imported")
-            raw = op_table(self.checker)["codes"]["sqrt"]["raw"]
-            return self.registered("sqrt", [{"shape": shape}, {"nat": raw}], parents, shape, scalar)
+            unclamped = op_table(self.checker)["codes"]["sqrt"]["unclamped"]
+            return self.registered("sqrt", [{"shape": shape}, {"nat": unclamped}], parents, shape,
+                                   scalar)
         if name == "square":
             return self.node("mul_elem", [parents[0], parents[0]], shape)
         if name in binary:
             left, right = [self.broadcast(i, shape) for i in parents]
             if name == "div" and _is_integer(self.current_dtype):
-                # Integer lax.div rounds toward zero, as C does.
-                return self.node("div", [left, right], shape, rounding_mode="trunc")
+                return self.integer_divided("div", left, right, shape, dtype)
             if name == "div" and isinstance(self.current_dtype, dict) and \
                     self.current_dtype.get("kind") == "binary":
                 return self.binary32("div", [left, right], shape)
@@ -2421,7 +2855,7 @@ def lower(closed_jaxpr: Any, checker: str | Path | Sequence[str] | None = None,
     ``_FLOAT8_PRIMITIVES`` and the corresponding builder methods. These choices do not assert
     agreement with every XLA kernel: reduction order, fused operations, subnormal flushing and
     approximations can change its results. The operator coverage and measured differences are
-    documented in ``TorchLean/NN/IR/README.md``. Special-function nodes may be imported for
+    documented in ``docs/IR.md``. Special-function nodes may be imported for
     real-valued reasoning even when their floating-point execution has no rule.
 
     Capture-time partial evaluation uses constants and exact integer or Boolean operations.
@@ -2435,7 +2869,7 @@ def lower(closed_jaxpr: Any, checker: str | Path | Sequence[str] | None = None,
 
     Custom JVP, custom VJP, checkpoint and composite calls contribute their forward bodies.
     Importing one does not prove its custom derivative rule. Effects, unsupported primitives,
-    nondefault contraction precision and algorithms without an arithmetic rule are refused.
+    nondefault contraction precision and algorithms without an arithmetic rule are rejected.
     Shape and value checks of the resulting IR remain separate from translation correctness.
 
     The records use the operator table returned by ``checker``, as in ``torchlean.verify``.
@@ -2496,11 +2930,11 @@ def export(function: Callable[..., Any], *examples: Any,
     """Capture positional tensor arguments at their example shapes and lower the Jaxpr.
 
     Input order is preserved, including unused arguments. Every argument must be a tensor, so a
-    nested pytree is refused rather than silently flattened. ``reference_execution`` describes the
+    nested pytree is rejected rather than silently flattened. ``reference_execution`` describes the
     call ``function(*examples)``, and ``references(function, *examples)`` computes the matching
     reference fields. A reference computed another way must set these fields to match it.
-    ``checker`` and ``fuel`` are passed to ``lower``, and a ``fuel`` that ``_flow.natural``
-    refuses is refused before the capture.
+    ``checker`` and ``fuel`` are passed to ``lower``, and an invalid ``fuel`` (see
+    ``_flow.natural``) is rejected before tracing.
     """
     fuel = _flow.natural(fuel)
     if not examples or any(not hasattr(value, "shape") or not hasattr(value, "dtype")

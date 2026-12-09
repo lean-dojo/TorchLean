@@ -6,25 +6,28 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Conv.Index
-public import TorchLean.Tensor.Conversion
-public import TorchLean.Verify.RuntimeApprox.NF.Scalar
+public import TorchLean.Tensor.Reduce
+public import TorchLean.Tensor.Window
+public import TorchLean.Verify.RuntimeApprox.NF.Sum
 
 /-!
 # Rounded Convolution
 
-Forward- and reverse-mode error bounds for channels-first convolution at arbitrary spatial rank.
-The bounds follow the ordered folds in `Conv.forward` and `Conv.backward` and round
-products and sums separately, so rounded addition is never reassociated. LibTorch's convolution
-kernels are outside the statements. Inputs and weights are tensors, and lists only describe the
-coordinate traversal inside the proofs. A replacement implementation must keep that order.
+Error bounds for `Tensor.conv` and its gradients `Tensor.convBackwardWeight` and
+`Tensor.convBackwardInput`, on any layout, spatial rank, stride, padding, dilation and grouping.
+Each bound follows the left fold that defines its entry, over its kernel taps, as an instance of
+the rounded sums of `NF/Sum.lean` (`NF.listSumBound`, `NF.productFoldError`), and rounds products
+and sums separately, so rounded addition is never reassociated. The bias gradient of `Op.conv` is a
+sum `Tensor.reduce .sum`, bounded by `NF.approx_reduce_sum` of `NF/ReductionOps.lean`. LibTorch's
+convolution kernels are outside the statements, and a replacement implementation must keep the
+fold order.
 -/
 
 @[expose] public section
 
 namespace TorchLean.NF
 
-open Conv Tensor
+open Tensor
 open FloatLib FloatLib.Numerics FloatLib.Floats.Formats
 open Flocq
 
@@ -35,207 +38,36 @@ variable {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
 
 local notation "R" => NF β fexp rnd
 
-/-! ## Ordered rounded sums -/
+/-! ## Reads -/
 
-/-- Error budget after one rounded addition. -/
-def accumulationError (acc term : R) (accError termError : ℝ) : ℝ :=
-  accError + termError +
-    ulp β fexp
-      (NF.toReal acc +
-        NF.toReal term) / 2
+/-- The input entry `convInput` reads under a window cell is within the input's error: it is the
+input entry itself, or zero on both sides at a padding or input-dilation hole. -/
+theorem approx_convInput {s t : Shape} {r : Nat} {ideal : Tensor ℝ s} {rounded : Tensor R s}
+    {error : ℝ} (h : ApproxTensor (toSpec := NF.toReal) ideal rounded error)
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat)
+    (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord)
+    (k : (t.convWindow dims).Coord) :
+    |NF.toReal (convInput rounded dims stride padLow padHigh inputDilation dilation groups
+        batchGroups o k) -
+      convInput ideal dims stride padLow padHigh inputDilation dilation groups batchGroups o k| ≤
+      error := by
+  unfold convInput convSource
+  split_ifs
+  · exact h.abs_sub_le _
+  · simpa [toReal_zero (β := β) (fexp := fexp) (rnd := rnd)] using ApproxTensor.eps_nonneg h
 
-/-- Error budget after one rounded multiplication. -/
-def productError (x y : R) (xError yError : ℝ) : ℝ :=
-  let xValue := NF.toReal x
-  let yValue := NF.toReal y
-  (abs xValue + xError) * yError + (abs yValue + yError) * xError +
-    ulp β fexp (xValue * yValue) / 2
-
-/-- Fold rounded terms with their absolute-error budgets, in the supplied index order. -/
-def foldErrorState {ι : Type} (indices : List ι)
-    (term : ι → R) (termError : ι → ℝ) (initial : R × ℝ) : R × ℝ :=
-  indices.foldl (fun state index =>
-    let value := term index
-    (state.1 + value,
-      accumulationError (β := β) (fexp := fexp) (rnd := rnd)
-        state.1 value state.2 (termError index))) initial
-
-/-- Error budget for a rounded sum beginning at zero. -/
-def foldError {ι : Type} (indices : List ι)
-    (term : ι → R) (termError : ι → ℝ) : ℝ :=
-  (foldErrorState (β := β) (fexp := fexp) (rnd := rnd)
-    indices term termError (0, 0)).2
-
-private theorem approx_foldErrorState {ι : Type} (indices : List ι)
-    (ideal : ι → ℝ) (rounded : ι → R) (termError : ι → ℝ) :
-    ∀ (idealAcc : ℝ) (state : R × ℝ),
-      abs (NF.toReal state.1 - idealAcc) ≤ state.2 →
-      (∀ index ∈ indices,
-        abs (NF.toReal (rounded index) -
-          ideal index) ≤ termError index) →
-      abs
-          (NF.toReal
-              (indices.foldl (fun acc index => acc + rounded index) state.1) -
-            indices.foldl (fun acc index => acc + ideal index) idealAcc) ≤
-        (foldErrorState (β := β) (fexp := fexp) (rnd := rnd)
-          indices rounded termError state).2 := by
-  intro idealAcc state hAcc hTerm
-  induction indices generalizing idealAcc state with
-  | nil => simpa [foldErrorState] using hAcc
-  | cons head tail ih =>
-      have hHead := hTerm head (by simp)
-      have hNext :
-          abs
-              (NF.toReal
-                  (state.1 + rounded head) -
-                (idealAcc + ideal head)) ≤
-            accumulationError (β := β) (fexp := fexp) (rnd := rnd)
-              state.1 (rounded head) state.2 (termError head) := by
-        simpa [accumulationError, add_assoc, add_comm, add_left_comm] using
-          (approx_add (β := β) (fexp := fexp) (rnd := rnd)
-            (x := idealAcc) (y := ideal head) (xR := state.1) (yR := rounded head)
-            (epsx := state.2) (epsy := termError head) hAcc hHead)
-      simpa [foldErrorState] using
-        ih (idealAcc + ideal head)
-          (state.1 + rounded head,
-            accumulationError (β := β) (fexp := fexp) (rnd := rnd)
-              state.1 (rounded head) state.2 (termError head))
-          hNext (by
-            intro index hIndex
-            exact hTerm index (by simp [hIndex]))
-
-/-- If each rounded term is within `termError` of its ideal value, the rounded left-to-right sum
-from zero is within `foldError` of the ideal sum. -/
-theorem approx_fold {ι : Type} (indices : List ι)
-    (ideal : ι → ℝ) (rounded : ι → R) (termError : ι → ℝ)
-    (hTerm : ∀ index ∈ indices,
-      abs (NF.toReal (rounded index) -
-        ideal index) ≤ termError index) :
-    abs
-        (NF.toReal
-            (indices.foldl (fun acc index => acc + rounded index) 0) -
-          indices.foldl (fun acc index => acc + ideal index) 0) ≤
-      foldError (β := β) (fexp := fexp) (rnd := rnd)
-        indices rounded termError := by
-  have hZero :
-      |NF.toReal (0 : R) - 0| ≤ (0 : ℝ) := by
-    simp [toReal_zero (β := β) (fexp := fexp) (rnd := rnd)]
-  simpa [foldError, foldErrorState] using
-    approx_foldErrorState (β := β) (fexp := fexp) (rnd := rnd)
-      indices ideal rounded termError 0 (0, 0) hZero hTerm
-
-/-- Error budget for a rounded dot product whose two factors are approximated pointwise. -/
-def productFoldError {ι : Type} (indices : List ι)
-    (left right : ι → R) (leftError rightError : ι → ℝ) : ℝ :=
-  foldError (β := β) (fexp := fexp) (rnd := rnd) indices
-    (fun index => left index * right index)
-    (fun index => productError (β := β) (fexp := fexp) (rnd := rnd)
-      (left index) (right index) (leftError index) (rightError index))
-
-/-- If both factors are approximated pointwise, the rounded dot product summed in index order is
-within `productFoldError` of the ideal one. -/
-theorem approx_product_fold {ι : Type} (indices : List ι)
-    (leftIdeal rightIdeal : ι → ℝ) (leftRounded rightRounded : ι → R)
-    (leftError rightError : ι → ℝ)
-    (hLeft : ∀ index ∈ indices,
-      abs (NF.toReal (leftRounded index) -
-        leftIdeal index) ≤ leftError index)
-    (hRight : ∀ index ∈ indices,
-      abs (NF.toReal (rightRounded index) -
-        rightIdeal index) ≤ rightError index) :
-    abs
-        (NF.toReal
-            (indices.foldl
-              (fun acc index => acc + leftRounded index * rightRounded index) 0) -
-          indices.foldl
-            (fun acc index => acc + leftIdeal index * rightIdeal index) 0) ≤
-      productFoldError (β := β) (fexp := fexp) (rnd := rnd)
-        indices leftRounded rightRounded leftError rightError := by
-  apply approx_fold (β := β) (fexp := fexp) (rnd := rnd)
-  intro index hIndex
-  simpa [productError] using
-    (approx_mul (β := β) (fexp := fexp) (rnd := rnd)
-      (x := leftIdeal index) (y := rightIdeal index)
-      (xR := leftRounded index) (yR := rightRounded index)
-      (epsx := leftError index) (epsy := rightError index)
-      (hLeft index hIndex) (hRight index hIndex))
-
-/-! ## Arbitrary-rank index traversal -/
-
-/-- All coordinates of a list-shaped tensor in row-major order, the order in which the nested spec
-loop visits them. -/
-def enumerateIndices : List Nat → List (List Nat)
-  | [] => [[]]
-  | n :: dims =>
-      (List.finRange n).flatMap fun index =>
-        (enumerateIndices dims).map fun tail => index.val :: tail
-
-/-- The nested index loop equals a single fold over the flattened index list.
-
-Flattening keeps the nested loop's order, so the rounded fold performs the same additions in the
-same sequence. -/
-theorem foldlIndices_eq_foldl {α : Type} (dims : List Nat)
-    (initial : α) (step : α → List Nat → α) :
-    foldlIndices dims initial step =
-      (enumerateIndices dims).foldl step initial := by
-  induction dims generalizing initial step with
-  | nil => rfl
-  | cons n dims ih =>
-      simp only [foldlIndices, enumerateIndices, List.foldl_flatMap]
-      apply List.foldl_ext
-      intro state index _
-      rw [ih]
-      simp [List.foldl_map]
-
-/-- Same flattening one level up, for the channel loop wrapped around the spatial loop. -/
-theorem foldChannelsIndices_eq_foldl {α : Type} (channels : Nat) (dims : List Nat)
-    (initial : α) (step : α → Fin channels → List Nat → α) :
-    (List.finRange channels).foldl
-        (fun state channel => foldlIndices dims state (step · channel ·)) initial =
-      ((List.finRange channels).product (enumerateIndices dims)).foldl
-        (fun state index => step state index.1 index.2) initial := by
-  simp only [List.product, List.foldl_flatMap]
-  apply List.foldl_ext
-  intro state channel _
-  rw [foldlIndices_eq_foldl]
-  simp [List.foldl_map]
-
-/-! ## Tensor coordinates -/
-
-private theorem get_conv_contract
-    {α : Type} [Context α]
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (weights : Tensor α (outC :: inC :: (Tensor.to kernel (List Nat))))
-    (input : Tensor α (inC :: (Tensor.to inSpatial (List Nat))))
-    (outChannel : Fin outC)
-    (outIndex :
-      Shape.Coord (Tensor.to (outSpatialDilated inSpatial kernel stride
-          (Tensor.ones [d]) padding padding) (List Nat))) :
-    (Conv.contract (stride := stride) (padding := padding) weights input) (outChannel, outIndex) =
-      (List.finRange inC).foldl (fun acc inChannel =>
-        foldlIndices (Tensor.to kernel (List Nat)) acc (fun acc kernelIndex =>
-          acc +
-            (match mkInputIdx? outIndex.toList kernelIndex (Tensor.to stride (List Nat))
-                (Tensor.to padding (List Nat)) with
-              | none => 0
-              | some inputIndex => getAtOrZero input (inChannel.val :: inputIndex)) *
-            getAtOrZero weights (outChannel.val :: inChannel.val :: kernelIndex))) 0 := by
-  simp only [Conv.contract, Conv.contractWith, Tensor.dim_apply,
-    Tensor.generate, Tensor.Rep.get_ofFn]
-  rfl
-
-private theorem get_conv_biasBroadcast
-    {α : Type} [Context α]
-    {d outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (bias : Tensor α [outC]) (outChannel : Fin outC)
-    (outIndex :
-      Shape.Coord (Tensor.to (outSpatialDilated inSpatial kernel stride
-          (Tensor.ones [d]) padding padding) (List Nat))) :
-    (biasBroadcastWith (outSpatialDilated inSpatial kernel stride
-          (Tensor.ones [d]) padding padding) bias) (outChannel, outIndex) =
-      getAtOrZero bias [outChannel.val] := by
-  simp only [Conv.biasBroadcastWith,
-    Tensor.dim_apply, Tensor.generate, Tensor.Rep.get_ofFn]
+/-- `getPositionsOrZero` is within the tensor's error at every index, including out-of-range
+indices where both sides read zero. -/
+theorem approx_getPositionsOrZero {s : Shape} {ideal : Tensor ℝ s} {rounded : Tensor R s}
+    {error : ℝ} (h : ApproxTensor (toSpec := NF.toReal) ideal rounded error) {n : Nat}
+    (e : Fin n ≃ Fin s.rank) (index : Fin n → Nat) :
+    |NF.toReal (getPositionsOrZero rounded e index) - getPositionsOrZero ideal e index| ≤
+      error := by
+  unfold getPositionsOrZero Shape.Coord.ofIndices?
+  split_ifs
+  · exact h.abs_sub_le _
+  · simpa [toReal_zero (β := β) (fexp := fexp) (rnd := rnd)] using ApproxTensor.eps_nonneg h
 
 /-- `Tensor.getAtOrZero` preserves a uniform tensor approximation at every index, including
 out-of-range indices where both sides read zero. -/
@@ -270,520 +102,186 @@ theorem approx_getAtOrZero {shape : Shape} {ideal : Tensor ℝ shape}
               toReal_zero (β := β) (fexp := fexp) (rnd := rnd)] using
                 ApproxTensor.eps_nonneg h
 
-/-! ## Forward convolution -/
+/-! ## Convolution -/
 
-/-- Input element for an output position and `(channel, offset)` pair, or zero outside the input. -/
-def convInputValue
-    {α : Type} [Context α]
-    {d inC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (input : Tensor α (inC :: (Tensor.to inSpatial (List Nat))))
-    (outIndex : Shape.Coord
-      (Tensor.to (outSpatialDilated inSpatial kernel stride
-          (Tensor.ones [d]) padding padding) (List Nat)))
-    (index : Fin inC × List Nat) : α :=
-  match mkInputIdx? outIndex.toList index.2 (Tensor.to stride (List Nat))
-      (Tensor.to padding (List Nat)) with
-  | none => 0
-  | some inputIndex => getAtOrZero input (index.1.val :: inputIndex)
+/-- Error budget for one entry of `Tensor.conv`: the rounded fold over the kernel's input features
+and window of the input entry under each cell times the kernel entry. -/
+def convPointError {s t : Shape} {r : Nat} (x : Tensor R s) (w : Tensor R t)
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat) (inputError kernelError : ℝ)
+    (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord) : ℝ :=
+  productFoldError (β := β) (fexp := fexp) (rnd := rnd)
+    (List.finRange (Shape.size (t.convWindow dims)))
+    (fun i => convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups o
+      (Shape.Coord.unlinearize i))
+    (fun i => w (dims.kernelCoord (dims.outFeature o) (Shape.Coord.unlinearize i)))
+    (fun _ => inputError) (fun _ => kernelError)
 
-/-- Weight used by one `(input channel, kernel offset)` pair at the selected output channel. -/
-def convWeightValue
-    {α : Type} [Context α]
-    {d inC outC : Nat} {kernel : Tensor Nat [d]}
-    (weights : Tensor α (outC :: inC :: (Tensor.to kernel (List Nat))))
-    (outChannel : Fin outC) (index : Fin inC × List Nat) : α :=
-  getAtOrZero weights (outChannel.val :: index.1.val :: index.2)
+/-- An entry of the rounded convolution is within `convPointError` of the ideal one, when the
+input is within `inputError` and the kernel within `kernelError`. -/
+theorem approx_conv {s t : Shape} {r : Nat} {xI : Tensor ℝ s} {xR : Tensor R s}
+    {wI : Tensor ℝ t} {wR : Tensor R t} {inputError kernelError : ℝ}
+    (hx : ApproxTensor (toSpec := NF.toReal) xI xR inputError)
+    (hw : ApproxTensor (toSpec := NF.toReal) wI wR kernelError)
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat) (valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord) :
+    |NF.toReal ((conv xR wR dims stride padLow padHigh inputDilation dilation groups
+        batchGroups valid) o) -
+      (conv xI wI dims stride padLow padHigh inputDilation dilation groups batchGroups valid) o| ≤
+      convPointError (β := β) (fexp := fexp) (rnd := rnd) xR wR dims stride padLow padHigh
+        inputDilation dilation groups batchGroups inputError kernelError o := by
+  rw [conv_apply, conv_apply]
+  exact approx_product_fold (β := β) (fexp := fexp) (rnd := rnd) _ _ _ _ _ _ _
+    (fun _ _ => approx_convInput (β := β) (fexp := fexp) (rnd := rnd) hx dims stride padLow
+      padHigh inputDilation dilation groups batchGroups o _)
+    (fun _ _ => hw.abs_sub_le _)
 
-/--
-Absolute-error budget for one coordinate of a rounded arbitrary-rank convolution.
+/-- Adding a bias broadcast over the output, the forward value of `Op.conv`, costs one more rounded
+addition per entry. -/
+theorem approx_conv_add_broadcast {s t u : Shape} {r : Nat} {xI : Tensor ℝ s} {xR : Tensor R s}
+    {wI : Tensor ℝ t} {wR : Tensor R t} {bI : Tensor ℝ u} {bR : Tensor R u}
+    {inputError kernelError biasError : ℝ}
+    (hx : ApproxTensor (toSpec := NF.toReal) xI xR inputError)
+    (hw : ApproxTensor (toSpec := NF.toReal) wI wR kernelError)
+    (hb : ApproxTensor (toSpec := NF.toReal) bI bR biasError)
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat) (valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    (bdims : Fin u.rank →
+      Fin (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).rank)
+    (hbdims : Shape.BroadcastDims u (s.conv t dims stride padLow padHigh inputDilation dilation
+      batchGroups) bdims)
+    (o : (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups).Coord) :
+    |NF.toReal ((conv xR wR dims stride padLow padHigh inputDilation dilation groups batchGroups
+          valid + Tensor.broadcast bR _ bdims hbdims) o) -
+      (conv xI wI dims stride padLow padHigh inputDilation dilation groups batchGroups valid +
+          Tensor.broadcast bI _ bdims hbdims) o| ≤
+      accumulationError (β := β) (fexp := fexp) (rnd := rnd)
+        ((conv xR wR dims stride padLow padHigh inputDilation dilation groups batchGroups valid) o)
+        (Tensor.broadcast bR _ bdims hbdims o)
+        (convPointError (β := β) (fexp := fexp) (rnd := rnd) xR wR dims stride padLow padHigh
+          inputDilation dilation groups batchGroups inputError kernelError o)
+        biasError := by
+  rw [Tensor.add_apply, Tensor.add_apply]
+  exact approx_add (β := β) (fexp := fexp) (rnd := rnd)
+    (approx_conv (β := β) (fexp := fexp) (rnd := rnd) hx hw dims stride padLow padHigh
+      inputDilation dilation groups batchGroups valid o)
+    (by simpa only [Tensor.broadcast_apply] using hb.abs_sub_le _)
 
-The budget follows the spec's multiplication and accumulation order, then accounts for the final
-bias addition. It is conservative, because padded reads get the uniform input-error budget although
-their exact and rounded values are both zero.
--/
-def convPointError
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (layer : Conv d inC outC kernel stride padding R)
-    (input : Tensor R (inC :: (Tensor.to inSpatial (List Nat))))
-    (weightError biasError inputError : ℝ)
-    (outChannel : Fin outC)
-    (outIndex :
-      Shape.Coord
-        (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))) : ℝ :=
-  let indices := (List.finRange inC).product (enumerateIndices (Tensor.to kernel (List Nat)))
-  let inputValue := convInputValue input outIndex
-  let weightValue := convWeightValue layer.kernel outChannel
-  let sumValue := indices.foldl
-    (fun acc index => acc + inputValue index * weightValue index) 0
-  let sumError := productFoldError (β := β) (fexp := fexp) (rnd := rnd)
-    indices inputValue weightValue (fun _ => inputError) (fun _ => weightError)
-  accumulationError (β := β) (fexp := fexp) (rnd := rnd)
-    sumValue (getAtOrZero layer.bias [outChannel.val]) sumError biasError
+/-! ## Gradients -/
 
-/-- Given uniform bounds on the kernel, bias and input, each output coordinate of the rounded
-convolution is within `convPointError` of the ideal one. -/
-theorem approx_conv_forward
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    {idealLayer : Conv d inC outC kernel stride padding ℝ}
-    {roundedLayer : Conv d inC outC kernel stride padding R}
-    {idealInput : Tensor ℝ (inC :: (Tensor.to inSpatial (List Nat)))}
-    {roundedInput : Tensor R (inC :: (Tensor.to inSpatial (List Nat)))}
-    {weightError biasError inputError : ℝ}
-    (hWeight : ApproxTensor
-      (toSpec := NF.toReal)
-      idealLayer.kernel roundedLayer.kernel weightError)
-    (hBias : ApproxTensor
-      (toSpec := NF.toReal)
-      idealLayer.bias roundedLayer.bias biasError)
-    (hInput : ApproxTensor
-      (toSpec := NF.toReal)
-      idealInput roundedInput inputError)
-    (outChannel : Fin outC)
-    (outIndex :
-      Shape.Coord (Tensor.to (outSpatialDilated inSpatial kernel stride
-          (Tensor.ones [d]) padding padding) (List Nat))) :
-    abs
-        (NF.toReal
-            ((forward roundedLayer roundedInput) (outChannel, outIndex)) -
-          (forward idealLayer idealInput) (outChannel, outIndex)) ≤
-      convPointError (β := β) (fexp := fexp) (rnd := rnd)
-        roundedLayer roundedInput weightError biasError inputError outChannel outIndex := by
-  let indices := (List.finRange inC).product (enumerateIndices (Tensor.to kernel (List Nat)))
-  let inputIdeal := convInputValue idealInput outIndex
-  let inputRounded := convInputValue roundedInput outIndex
-  let weightIdeal := convWeightValue idealLayer.kernel outChannel
-  let weightRounded := convWeightValue roundedLayer.kernel outChannel
-  have hInputValue : ∀ index ∈ indices,
-      abs (NF.toReal (inputRounded index) -
-        inputIdeal index) ≤ inputError := by
-    intro index _
-    simp only [inputRounded, inputIdeal, convInputValue]
-    split
-    · simpa [toReal_zero (β := β) (fexp := fexp) (rnd := rnd)] using
-        ApproxTensor.eps_nonneg hInput
-    · exact approx_getAtOrZero (β := β) (fexp := fexp) (rnd := rnd) hInput _
-  have hWeightValue : ∀ index ∈ indices,
-      abs (NF.toReal (weightRounded index) -
-        weightIdeal index) ≤ weightError := by
-    intro index _
-    exact approx_getAtOrZero (β := β) (fexp := fexp) (rnd := rnd) hWeight _
-  have hSum := approx_product_fold (β := β) (fexp := fexp) (rnd := rnd)
-    indices inputIdeal weightIdeal inputRounded weightRounded
-    (fun _ => inputError) (fun _ => weightError) hInputValue hWeightValue
-  have hBiasValue := approx_getAtOrZero
-    (β := β) (fexp := fexp) (rnd := rnd) hBias [outChannel.val]
-  have hFinal := approx_add (β := β) (fexp := fexp) (rnd := rnd)
-    (x := indices.foldl (fun acc index => acc + inputIdeal index * weightIdeal index) 0)
-    (y := getAtOrZero idealLayer.bias [outChannel.val])
-    (xR := indices.foldl
-      (fun acc index => acc + inputRounded index * weightRounded index) 0)
-    (yR := getAtOrZero roundedLayer.bias [outChannel.val])
-    (epsx := productFoldError (β := β) (fexp := fexp) (rnd := rnd)
-      indices inputRounded weightRounded (fun _ => inputError) (fun _ => weightError))
-    (epsy := biasError) hSum hBiasValue
-  have hRounded :
-      (forward roundedLayer roundedInput) (outChannel, outIndex) =
-        indices.foldl
-            (fun acc index => acc + inputRounded index * weightRounded index) 0 +
-          getAtOrZero roundedLayer.bias [outChannel.val] := by
-    rw [forward, Tensor.add_apply,
-      get_conv_contract, get_conv_biasBroadcast,
-      foldChannelsIndices_eq_foldl]
-    rfl
-  have hIdeal :
-      (forward idealLayer idealInput) (outChannel, outIndex) =
-        indices.foldl
-            (fun acc index => acc + inputIdeal index * weightIdeal index) 0 +
-          getAtOrZero idealLayer.bias [outChannel.val] := by
-    rw [forward, Tensor.add_apply,
-      get_conv_contract, get_conv_biasBroadcast,
-      foldChannelsIndices_eq_foldl]
-    rfl
-  rw [hRounded, hIdeal]
-  simpa [convPointError, indices, inputRounded, weightRounded,
-    accumulationError] using hFinal
+/-- Error budget for one entry of `Tensor.convBackwardWeight`: the rounded fold over the batch and
+output positions of the input entry the kernel cell reads there times the cotangent entry. -/
+def convBackwardWeightPointError {s t : Shape} {r : Nat} (x : Tensor R s)
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat)
+    (dy : Tensor R (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups))
+    (inputError cotangentError : ℝ) (c : t.Coord) : ℝ :=
+  productFoldError (β := β) (fexp := fexp) (rnd := rnd)
+    (List.finRange (Shape.size (s.convBackwardWeightWindow t dims stride padLow padHigh
+      inputDilation dilation batchGroups)))
+    (fun i =>
+      if dims.backwardWeightAligned stride padLow padHigh inputDilation dilation batchGroups c
+          (Shape.Coord.unlinearize i) then
+        getPositionsOrZero x dims.input
+          (dims.backwardWeightInputIndex stride padLow padHigh inputDilation dilation groups
+            batchGroups c (Shape.Coord.unlinearize i))
+      else 0)
+    (fun i => getPositionsOrZero dy
+      (dims.output stride padLow padHigh inputDilation dilation batchGroups)
+      (dims.backwardWeightOutputIndex stride padLow padHigh inputDilation dilation batchGroups c
+        (Shape.Coord.unlinearize i)))
+    (fun _ => inputError) (fun _ => cotangentError)
 
-/-! ## Backward convolution -/
+/-- An entry of the rounded kernel gradient is within `convBackwardWeightPointError` of the ideal
+one, when the input is within `inputError` and the cotangent within `cotangentError`. -/
+theorem approx_convBackwardWeight {s t : Shape} {r : Nat} {xI : Tensor ℝ s} {xR : Tensor R s}
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat) (valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    {dyI : Tensor ℝ (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)}
+    {dyR : Tensor R (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)}
+    {inputError cotangentError : ℝ}
+    (hx : ApproxTensor (toSpec := NF.toReal) xI xR inputError)
+    (hdy : ApproxTensor (toSpec := NF.toReal) dyI dyR cotangentError) (c : t.Coord) :
+    |NF.toReal (convBackwardWeight xR dims stride padLow padHigh inputDilation dilation groups
+        batchGroups valid dyR c) -
+      convBackwardWeight xI dims stride padLow padHigh inputDilation dilation groups batchGroups
+        valid dyI c| ≤
+      convBackwardWeightPointError (β := β) (fexp := fexp) (rnd := rnd) xR dims stride padLow
+        padHigh inputDilation dilation groups batchGroups dyR inputError cotangentError c := by
+  rw [convBackwardWeight_apply, convBackwardWeight_apply]
+  refine approx_product_fold (β := β) (fexp := fexp) (rnd := rnd) _ _ _ _ _ _ _
+    (fun _ _ => ?_)
+    (fun _ _ => approx_getPositionsOrZero (β := β) (fexp := fexp) (rnd := rnd) hdy _ _)
+  split_ifs
+  · exact approx_getPositionsOrZero (β := β) (fexp := fexp) (rnd := rnd) hx _ _
+  · simpa [toReal_zero (β := β) (fexp := fexp) (rnd := rnd)] using ApproxTensor.eps_nonneg hx
 
-private theorem get_conv_kernelDeriv
-    {α : Type} [Context α]
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (layer : Conv d inC outC kernel stride padding α)
-    (input : Tensor α (inC :: (Tensor.to inSpatial (List Nat))))
-    (gradOutput : Tensor α
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))))
-    (outChannel : Fin outC) (inChannel : Fin inC)
-    (kernelIndex : Shape.Coord (Tensor.to kernel (List Nat))) :
-    (kernelDeriv layer input gradOutput) (outChannel, (inChannel, kernelIndex)) =
-      foldlIndices (Tensor.to (outSpatialDilated inSpatial kernel stride
-          (Tensor.ones [d]) padding padding) (List Nat)) 0
-        (fun acc outIndex =>
-          acc +
-            (match mkInputIdx? outIndex kernelIndex.toList (Tensor.to stride (List Nat))
-                (Tensor.to padding (List Nat)) with
-              | none => 0
-              | some inputIndex => getAtOrZero input (inChannel.val :: inputIndex)) *
-            getAtOrZero gradOutput (outChannel.val :: outIndex)) := by
-  simp only [kernelDeriv, Tensor.dim_apply]
-  rw [Tensor.generate, Tensor.Rep.get_ofFn]
-  rfl
-
-/--
-The input value entering one term of the kernel-gradient accumulation, zero at padded positions.
--/
-def kernelGradientInputValue
-    {α : Type} [Context α]
-    {d inC : Nat} {kernel inSpatial : Tensor Nat [d]}
-    (stride padding : Tensor Nat [d])
-    (input : Tensor α (inC :: (Tensor.to inSpatial (List Nat))))
-    (inChannel : Fin inC) (kernelIndex : Shape.Coord (Tensor.to kernel (List Nat)))
-    (outIndex : List Nat) : α :=
-  match mkInputIdx? outIndex kernelIndex.toList (Tensor.to stride (List Nat))
-      (Tensor.to padding (List Nat)) with
-  | none => 0
-  | some inputIndex => getAtOrZero input (inChannel.val :: inputIndex)
-
-/-- The output-gradient value entering that same term. -/
-def kernelGradientOutputValue
-    {α : Type} [Context α]
-    {d outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (gradOutput : Tensor α
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))))
-    (outChannel : Fin outC) (outIndex : List Nat) : α :=
-  getAtOrZero gradOutput (outChannel.val :: outIndex)
-
-/-- Error budget for one coordinate of the rounded convolution kernel gradient. -/
-def convKernelGradPointError
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (input : Tensor R (inC :: (Tensor.to inSpatial (List Nat))))
-    (gradOutput : Tensor R
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))))
-    (inputError gradOutputError : ℝ)
-    (outChannel : Fin outC) (inChannel : Fin inC)
-    (kernelIndex : Shape.Coord (Tensor.to kernel (List Nat))) : ℝ :=
-  let indices :=
-    enumerateIndices (Tensor.to (outSpatialDilated inSpatial kernel stride
-        (Tensor.ones [d]) padding padding) (List Nat))
-  productFoldError (β := β) (fexp := fexp) (rnd := rnd) indices
-    (kernelGradientInputValue stride padding input inChannel kernelIndex)
-    (kernelGradientOutputValue gradOutput outChannel)
-    (fun _ => inputError) (fun _ => gradOutputError)
-
-/-- Given uniform bounds on the input and the output gradient, each coordinate of the rounded kernel
-gradient is within `convKernelGradPointError` of the ideal one. -/
-theorem approx_conv_kernelDeriv
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    {idealLayer : Conv d inC outC kernel stride padding ℝ}
-    {roundedLayer : Conv d inC outC kernel stride padding R}
-    {idealInput : Tensor ℝ (inC :: (Tensor.to inSpatial (List Nat)))}
-    {roundedInput : Tensor R (inC :: (Tensor.to inSpatial (List Nat)))}
-    {idealGradOutput : Tensor ℝ
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat)))}
-    {roundedGradOutput : Tensor R
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat)))}
-    {inputError gradOutputError : ℝ}
-    (hInput : ApproxTensor
-      (toSpec := NF.toReal)
-      idealInput roundedInput inputError)
-    (hGradOutput : ApproxTensor
-      (toSpec := NF.toReal)
-      idealGradOutput roundedGradOutput gradOutputError)
-    (outChannel : Fin outC) (inChannel : Fin inC)
-    (kernelIndex : Shape.Coord (Tensor.to kernel (List Nat))) :
-    abs
-        (NF.toReal
-            ((kernelDeriv roundedLayer roundedInput roundedGradOutput)
-              (outChannel, (inChannel, kernelIndex))) -
-          (kernelDeriv idealLayer idealInput idealGradOutput)
-            (outChannel, (inChannel, kernelIndex))) ≤
-      convKernelGradPointError
-        (β := β) (fexp := fexp) (rnd := rnd)
-        roundedInput roundedGradOutput inputError gradOutputError
-        outChannel inChannel kernelIndex := by
-  let indices :=
-    enumerateIndices (Tensor.to (outSpatialDilated inSpatial kernel stride
-        (Tensor.ones [d]) padding padding) (List Nat))
-  let inputIdeal := kernelGradientInputValue stride padding idealInput inChannel kernelIndex
-  let inputRounded := kernelGradientInputValue stride padding roundedInput inChannel kernelIndex
-  let gradIdeal := kernelGradientOutputValue idealGradOutput outChannel
-  let gradRounded := kernelGradientOutputValue roundedGradOutput outChannel
-  have hInputValue : ∀ index ∈ indices,
-      abs (NF.toReal (inputRounded index) -
-        inputIdeal index) ≤ inputError := by
-    intro index _
-    simp only [inputRounded, inputIdeal, kernelGradientInputValue]
-    split
-    · simpa [toReal_zero (β := β) (fexp := fexp) (rnd := rnd)] using
-        ApproxTensor.eps_nonneg hInput
-    · exact approx_getAtOrZero (β := β) (fexp := fexp) (rnd := rnd) hInput _
-  have hGradValue : ∀ index ∈ indices,
-      abs (NF.toReal (gradRounded index) -
-        gradIdeal index) ≤ gradOutputError := by
-    intro index _
-    exact approx_getAtOrZero (β := β) (fexp := fexp) (rnd := rnd) hGradOutput _
-  have hBound := approx_product_fold (β := β) (fexp := fexp) (rnd := rnd)
-    indices inputIdeal gradIdeal inputRounded gradRounded
-    (fun _ => inputError) (fun _ => gradOutputError) hInputValue hGradValue
-  have hRounded :
-      (kernelDeriv roundedLayer roundedInput roundedGradOutput)
-        (outChannel, (inChannel, kernelIndex)) =
-        indices.foldl
-          (fun acc index => acc + inputRounded index * gradRounded index) 0 := by
-    rw [get_conv_kernelDeriv, foldlIndices_eq_foldl]
-    rfl
-  have hIdeal :
-      (kernelDeriv idealLayer idealInput idealGradOutput)
-        (outChannel, (inChannel, kernelIndex)) =
-        indices.foldl
-          (fun acc index => acc + inputIdeal index * gradIdeal index) 0 := by
-    rw [get_conv_kernelDeriv, foldlIndices_eq_foldl]
-    rfl
-  rw [hRounded, hIdeal]
-  simpa only [convKernelGradPointError, indices] using hBound
-
-private theorem get_conv_biasDeriv
-    {α : Type} [Context α]
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (layer : Conv d inC outC kernel stride padding α)
-    (input : Tensor α (inC :: (Tensor.to inSpatial (List Nat))))
-    (gradOutput : Tensor α
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))))
-    (outChannel : Fin outC) :
-    (biasDeriv layer input gradOutput) (outChannel, PUnit.unit) =
-      foldlIndices (Tensor.to (outSpatialDilated inSpatial kernel stride
-          (Tensor.ones [d]) padding padding) (List Nat)) 0
-        (fun acc outIndex =>
-          acc + getAtOrZero gradOutput (outChannel.val :: outIndex)) := by
-  simp [biasDeriv, Tensor.dim_apply]
-
-/-- Error budget for one coordinate of the rounded convolution bias gradient. -/
-def convBiasGradPointError
-    {d outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (gradOutput : Tensor R
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))))
-    (gradOutputError : ℝ) (outChannel : Fin outC) : ℝ :=
-  let indices :=
-    enumerateIndices (Tensor.to (outSpatialDilated inSpatial kernel stride
-        (Tensor.ones [d]) padding padding) (List Nat))
-  foldError (β := β) (fexp := fexp) (rnd := rnd) indices
-    (fun index => getAtOrZero gradOutput (outChannel.val :: index))
-    (fun _ => gradOutputError)
-
-/-- Given a uniform bound on the output gradient, each coordinate of the rounded bias gradient is
-within `convBiasGradPointError` of the ideal one. -/
-theorem approx_conv_biasDeriv
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    {idealLayer : Conv d inC outC kernel stride padding ℝ}
-    {roundedLayer : Conv d inC outC kernel stride padding R}
-    {idealInput : Tensor ℝ (inC :: (Tensor.to inSpatial (List Nat)))}
-    {roundedInput : Tensor R (inC :: (Tensor.to inSpatial (List Nat)))}
-    {idealGradOutput : Tensor ℝ
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat)))}
-    {roundedGradOutput : Tensor R
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat)))}
-    {gradOutputError : ℝ}
-    (hGradOutput : ApproxTensor
-      (toSpec := NF.toReal)
-      idealGradOutput roundedGradOutput gradOutputError)
-    (outChannel : Fin outC) :
-    abs
-        (NF.toReal
-            ((biasDeriv roundedLayer roundedInput roundedGradOutput)
-              (outChannel, PUnit.unit)) -
-          (biasDeriv idealLayer idealInput idealGradOutput) (outChannel, PUnit.unit)) ≤
-      convBiasGradPointError
-        (β := β) (fexp := fexp) (rnd := rnd)
-        roundedGradOutput gradOutputError outChannel := by
-  let indices :=
-    enumerateIndices (Tensor.to (outSpatialDilated inSpatial kernel stride
-        (Tensor.ones [d]) padding padding) (List Nat))
-  let idealValue := fun index => getAtOrZero idealGradOutput (outChannel.val :: index)
-  let roundedValue := fun index => getAtOrZero roundedGradOutput (outChannel.val :: index)
-  have hValue : ∀ index ∈ indices,
-      abs (NF.toReal (roundedValue index) -
-        idealValue index) ≤ gradOutputError := by
-    intro index _
-    exact approx_getAtOrZero (β := β) (fexp := fexp) (rnd := rnd) hGradOutput _
-  have hBound := approx_fold (β := β) (fexp := fexp) (rnd := rnd)
-    indices idealValue roundedValue (fun _ => gradOutputError) hValue
-  have hRounded :
-      (biasDeriv roundedLayer roundedInput roundedGradOutput) (outChannel, PUnit.unit) =
-        indices.foldl (fun acc index => acc + roundedValue index) 0 := by
-    rw [get_conv_biasDeriv, foldlIndices_eq_foldl]
-  have hIdeal :
-      (biasDeriv idealLayer idealInput idealGradOutput) (outChannel, PUnit.unit) =
-        indices.foldl (fun acc index => acc + idealValue index) 0 := by
-    rw [get_conv_biasDeriv, foldlIndices_eq_foldl]
-  rw [hRounded, hIdeal]
-  simpa only [convBiasGradPointError, indices] using hBound
-
-private theorem get_conv_inputDeriv
-    {α : Type} [Context α]
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (layer : Conv d inC outC kernel stride padding α)
-    (input : Tensor α (inC :: (Tensor.to inSpatial (List Nat))))
-    (gradOutput : Tensor α
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))))
-    (inChannel : Fin inC) (inputIndex : Shape.Coord (Tensor.to inSpatial (List Nat))) :
-    (inputDeriv layer input gradOutput) (inChannel, inputIndex) =
-      (List.finRange outC).foldl (fun acc outChannel =>
-        foldlIndices (Tensor.to kernel (List Nat)) acc (fun acc kernelIndex =>
-          acc +
-            (match mkTransposeInputIdx? inputIndex.toList kernelIndex
-                (Tensor.to stride (List Nat)) (Tensor.to padding (List Nat)) with
-              | none => 0
-              | some outIndex =>
-                  getAtOrZero gradOutput (outChannel.val :: outIndex) *
-                    getAtOrZero layer.kernel
-                      (outChannel.val :: inChannel.val :: kernelIndex)))) 0 := by
-  simp only [inputDeriv, Tensor.dim_apply]
-  rw [Tensor.generate, Tensor.Rep.get_ofFn]
-  rfl
-
-/-- Input-gradient summand: an output gradient times its kernel weight, or zero when the transposed
-index has no corresponding output position. -/
-def inputGradientTermValue
-    {α : Type} [Context α]
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (layer : Conv d inC outC kernel stride padding α)
-    (gradOutput : Tensor α
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))))
-    (inChannel : Fin inC) (inputIndex : Shape.Coord (Tensor.to inSpatial (List Nat)))
-    (index : Fin outC × List Nat) : α :=
-  match mkTransposeInputIdx? inputIndex.toList index.2 (Tensor.to stride (List Nat))
-      (Tensor.to padding (List Nat)) with
-  | none => 0
-  | some outIndex =>
-      getAtOrZero gradOutput (index.1.val :: outIndex) *
-        getAtOrZero layer.kernel (index.1.val :: inChannel.val :: index.2)
-
-/-- Error budget for one coordinate of the rounded convolution input gradient. -/
-def convInputGradPointError
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    (layer : Conv d inC outC kernel stride padding R)
-    (gradOutput : Tensor R
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat))))
-    (weightError gradOutputError : ℝ)
-    (inChannel : Fin inC) (inputIndex : Shape.Coord (Tensor.to inSpatial (List Nat))) : ℝ :=
-  let indices := (List.finRange outC).product (enumerateIndices (Tensor.to kernel (List Nat)))
-  foldError (β := β) (fexp := fexp) (rnd := rnd) indices
-    (inputGradientTermValue layer gradOutput inChannel inputIndex)
-    (fun index =>
-      match mkTransposeInputIdx? inputIndex.toList index.2
-          (Tensor.to stride (List Nat)) (Tensor.to padding (List Nat)) with
-      | none => 0
-      | some outIndex =>
-          productError (β := β) (fexp := fexp) (rnd := rnd)
-            (getAtOrZero gradOutput (index.1.val :: outIndex))
-            (getAtOrZero layer.kernel (index.1.val :: inChannel.val :: index.2))
-            gradOutputError weightError)
-
-/-- Given uniform bounds on the kernel and the output gradient, each coordinate of the rounded input
-gradient is within `convInputGradPointError` of the ideal one. -/
-theorem approx_conv_inputDeriv
-    {d inC outC : Nat} {kernel stride padding inSpatial : Tensor Nat [d]}
-    {idealLayer : Conv d inC outC kernel stride padding ℝ}
-    {roundedLayer : Conv d inC outC kernel stride padding R}
-    {idealInput : Tensor ℝ (inC :: (Tensor.to inSpatial (List Nat)))}
-    {roundedInput : Tensor R (inC :: (Tensor.to inSpatial (List Nat)))}
-    {idealGradOutput : Tensor ℝ
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat)))}
-    {roundedGradOutput : Tensor R
-      (outC :: (Tensor.to (outSpatialDilated inSpatial kernel stride
-            (Tensor.ones [d]) padding padding) (List Nat)))}
-    {weightError gradOutputError : ℝ}
-    (hWeight : ApproxTensor
-      (toSpec := NF.toReal)
-      idealLayer.kernel roundedLayer.kernel weightError)
-    (hGradOutput : ApproxTensor
-      (toSpec := NF.toReal)
-      idealGradOutput roundedGradOutput gradOutputError)
-    (inChannel : Fin inC) (inputIndex : Shape.Coord (Tensor.to inSpatial (List Nat))) :
-    abs
-        (NF.toReal
-            ((inputDeriv roundedLayer roundedInput roundedGradOutput)
-              (inChannel, inputIndex)) -
-          (inputDeriv idealLayer idealInput idealGradOutput) (inChannel, inputIndex)) ≤
-      convInputGradPointError
-        (β := β) (fexp := fexp) (rnd := rnd)
-        roundedLayer roundedGradOutput weightError gradOutputError
-        inChannel inputIndex := by
-  let indices := (List.finRange outC).product (enumerateIndices (Tensor.to kernel (List Nat)))
-  let idealTerm := inputGradientTermValue idealLayer idealGradOutput inChannel inputIndex
-  let roundedTerm := inputGradientTermValue roundedLayer roundedGradOutput inChannel inputIndex
-  let termError := fun (index : Fin outC × List Nat) =>
-    match mkTransposeInputIdx? inputIndex.toList index.2 (Tensor.to stride (List Nat))
-        (Tensor.to padding (List Nat)) with
-    | none => 0
-    | some outIndex =>
+/-- Error budget for one entry of `Tensor.convBackwardInput`: the rounded fold over the group's
+output features and the window of the cotangent entry times the kernel entry at each cell that
+lands on an output position, and of an exact zero at every other cell. -/
+def convBackwardInputPointError {s t : Shape} {r : Nat} (w : Tensor R t)
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat)
+    (dy : Tensor R (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups))
+    (kernelError cotangentError : ℝ) (c : s.Coord) : ℝ :=
+  listSumBound (β := β) (fexp := fexp) (rnd := rnd)
+    (List.finRange (Shape.size (t.convBackwardInputWindow dims groups)))
+    (fun i =>
+      if dims.isBackwardInputAligned stride padLow inputDilation dilation groups batchGroups c
+          (Shape.Coord.unlinearize i) then
+        getPositionsOrZero dy (dims.output stride padLow padHigh inputDilation dilation batchGroups)
+            (dims.backwardInputOutputIndex stride padLow inputDilation dilation groups batchGroups
+              c (Shape.Coord.unlinearize i)) *
+          getPositionsOrZero w dims.kernel
+            (dims.backwardInputKernelIndex groups c (Shape.Coord.unlinearize i))
+      else 0)
+    (fun i =>
+      if dims.isBackwardInputAligned stride padLow inputDilation dilation groups batchGroups c
+          (Shape.Coord.unlinearize i) then
         productError (β := β) (fexp := fexp) (rnd := rnd)
-          (getAtOrZero roundedGradOutput (index.1.val :: outIndex))
-          (getAtOrZero roundedLayer.kernel
-            (index.1.val :: inChannel.val :: index.2))
-          gradOutputError weightError
-  -- Each term is zero where the kernel tap reaches no output, else a product of two
-  -- approximate factors.
-  have hTerm : ∀ index ∈ indices,
-      abs (NF.toReal (roundedTerm index) -
-        idealTerm index) ≤ termError index := by
-    intro index _
-    cases hIndex : mkTransposeInputIdx? inputIndex.toList index.2
-        (Tensor.to stride (List Nat)) (Tensor.to padding (List Nat)) with
-    | none =>
-        have hIndexData := hIndex
-        simp only [Tensor.to_list_eq_data] at hIndexData
-        simp [roundedTerm, idealTerm, termError, inputGradientTermValue, hIndexData,
-          toReal_zero (β := β) (fexp := fexp) (rnd := rnd)]
-    | some outIndex =>
-        have hIndexData := hIndex
-        simp only [Tensor.to_list_eq_data] at hIndexData
-        have hGrad := approx_getAtOrZero
-          (β := β) (fexp := fexp) (rnd := rnd) hGradOutput
-          (index.1.val :: outIndex)
-        have hKernel := approx_getAtOrZero
-          (β := β) (fexp := fexp) (rnd := rnd) hWeight
-          (index.1.val :: inChannel.val :: index.2)
-        simpa [roundedTerm, idealTerm, termError, inputGradientTermValue,
-          hIndex, hIndexData, productError] using
-          (approx_mul (β := β) (fexp := fexp) (rnd := rnd) hGrad hKernel)
-  -- Both gradients fold the terms over the output channels and kernel taps.
-  have hBound := approx_fold (β := β) (fexp := fexp) (rnd := rnd)
-    indices idealTerm roundedTerm termError hTerm
-  have hRounded :
-      (inputDeriv roundedLayer roundedInput roundedGradOutput) (inChannel, inputIndex) =
-        indices.foldl
-          (fun acc index => acc + roundedTerm index) 0 := by
-    rw [get_conv_inputDeriv, foldChannelsIndices_eq_foldl]
-    rfl
-  have hIdeal :
-      (inputDeriv idealLayer idealInput idealGradOutput) (inChannel, inputIndex) =
-        indices.foldl
-          (fun acc index => acc + idealTerm index) 0 := by
-    rw [get_conv_inputDeriv, foldChannelsIndices_eq_foldl]
-    rfl
-  rw [hRounded, hIdeal]
-  change
-    abs
-        (NF.toReal
-            (indices.foldl (fun acc index => acc + roundedTerm index) 0) -
-          indices.foldl (fun acc index => acc + idealTerm index) 0) ≤
-      foldError (β := β) (fexp := fexp) (rnd := rnd)
-        indices roundedTerm termError
-  exact hBound
+          (getPositionsOrZero dy
+            (dims.output stride padLow padHigh inputDilation dilation batchGroups)
+            (dims.backwardInputOutputIndex stride padLow inputDilation dilation groups batchGroups
+              c (Shape.Coord.unlinearize i)))
+          (getPositionsOrZero w dims.kernel
+            (dims.backwardInputKernelIndex groups c (Shape.Coord.unlinearize i)))
+          cotangentError kernelError
+      else 0)
+
+/-- A fold that adds `f i` where `p i` holds and `z` elsewhere adds the conditional term. -/
+private theorem foldl_ite_add {γ ι : Type} [Add γ] (l : List ι) (p : ι → Prop) [DecidablePred p]
+    (f : ι → γ) (z init : γ) :
+    l.foldl (fun acc i => if p i then acc + f i else acc + z) init =
+      l.foldl (fun acc i => acc + if p i then f i else z) init := by
+  congr 1
+  funext acc i
+  split_ifs <;> rfl
+
+/-- An entry of the rounded input gradient is within `convBackwardInputPointError` of the ideal
+one, when the kernel is within `kernelError` and the cotangent within `cotangentError`. -/
+theorem approx_convBackwardInput {s t : Shape} {r : Nat} {wI : Tensor ℝ t} {wR : Tensor R t}
+    (dims : Shape.ConvDims s t r) (stride padLow padHigh inputDilation dilation : Fin r → Nat)
+    (groups batchGroups : Nat) (valid : dims.Valid stride inputDilation dilation groups batchGroups)
+    {dyI : Tensor ℝ (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)}
+    {dyR : Tensor R (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)}
+    {kernelError cotangentError : ℝ}
+    (hw : ApproxTensor (toSpec := NF.toReal) wI wR kernelError)
+    (hdy : ApproxTensor (toSpec := NF.toReal) dyI dyR cotangentError) (c : s.Coord) :
+    |NF.toReal (convBackwardInput wR dims stride padLow padHigh inputDilation dilation groups
+        batchGroups valid dyR c) -
+      convBackwardInput wI dims stride padLow padHigh inputDilation dilation groups batchGroups
+        valid dyI c| ≤
+      convBackwardInputPointError (β := β) (fexp := fexp) (rnd := rnd) wR dims stride padLow
+        padHigh inputDilation dilation groups batchGroups dyR kernelError cotangentError c := by
+  rw [convBackwardInput_apply, convBackwardInput_apply, foldl_ite_add, foldl_ite_add]
+  refine approx_fold (β := β) (fexp := fexp) (rnd := rnd) _ _ _ _ fun _ _ => ?_
+  split_ifs
+  · simpa [productError] using
+      approx_mul (β := β) (fexp := fexp) (rnd := rnd)
+        (approx_getPositionsOrZero (β := β) (fexp := fexp) (rnd := rnd) hdy _ _)
+        (approx_getPositionsOrZero (β := β) (fexp := fexp) (rnd := rnd) hw _ _)
+  · simp [toReal_zero (β := β) (fexp := fexp) (rnd := rnd)]
 
 end
 end TorchLean.NF

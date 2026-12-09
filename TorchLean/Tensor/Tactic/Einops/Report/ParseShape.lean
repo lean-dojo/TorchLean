@@ -107,7 +107,7 @@ def concreteParseShape
   let some ellipsisCount ← decodeNatLiteral ellipsisCountExpression
     | return none
   let expandedAxesExpression ←
-    mkAppM ``ParseShape.expandAxes #[
+    mkAppM ``ParseShape.expandEllipsis #[
       pattern, Lean.toExpr inputShape.length]
   let some expandedAxes ←
       decodeExprList expandedAxesExpression decodeExpandedParseShapeAxis
@@ -173,13 +173,13 @@ def concreteParseShape
         ["metadata-only construction; tensor elements are never inspected."] ++
       formatSection "Shape-derived work estimate" workEstimate ++
       formatSection "Correctness"
-        [s!"{Lowering.reportName ``ParseShape.check_axes_match} certifies lockstep \
+        [s!"{Report.relativeName ``ParseShape.check_axes_match} certifies lockstep \
             dimension agreement.",
-         s!"{Lowering.reportName ``ParseShape.check_ordered_bindings} certifies source \
+         s!"{Report.relativeName ``ParseShape.check_ordered_bindings} certifies source \
             order.",
-         s!"{Lowering.reportName ``ParseShape.check_names_nodup} certifies unique \
+         s!"{Report.relativeName ``ParseShape.check_names_nodup} certifies unique \
             returned names.",
-         s!"{Lowering.reportName ``ParseShape.check_dimension_agreement} certifies every \
+         s!"{Report.relativeName ``ParseShape.check_dimension_agreement} certifies every \
             returned name-length pair."] ++
       formatSection "Performance note"
         ["parse_shape has no tensor data kernel; its runtime result contains \

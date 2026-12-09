@@ -5,9 +5,9 @@ The script is a human-facing companion to the Lean checker and takes no part in 
 
 1. load one or more exported camera-box JSON artifacts,
 2. run `scripts/lake.sh exe verify -- camera-box3d-cert <cert>` unless `--no-verify` is given,
-3. reproject the exported 3D corners for display, and
-4. save PNG overlays showing the claimed 2D box, projected 3D corners, cuboid edges and checker
-   status.
+3. reproject the exported 3D points for display, and
+4. save PNG overlays showing the claimed 2D box, every projected point, the cuboid edges of an
+   eight-point certificate and the checker status.
 
 `--view intervals` compares the model, projected and exported bounding boxes from the metadata,
 without running the checker or loading the source image.
@@ -26,6 +26,7 @@ import argparse
 import glob as globlib
 import json
 import math
+import re
 import subprocess
 import textwrap
 from pathlib import Path
@@ -33,6 +34,7 @@ from typing import Any, Iterable
 
 from PIL import Image, ImageDraw, ImageFont
 
+from camera_projection import project_corners
 from safe_image_io import load_local_rgb_image, load_remote_rgb_image
 
 
@@ -70,10 +72,22 @@ def edge_index_pairs(cert: dict[str, Any]) -> tuple[tuple[int, int], ...]:
     return EDGE_INDEX_PAIRS
 
 
+class SpelledFloat(float):
+    """A JSON number with a fraction or an exponent, read as a `float` that keeps its spelling for
+    `point_count_from_cert`."""
+
+    spelling: str
+
+    def __new__(cls, spelling: str) -> SpelledFloat:
+        number = super().__new__(cls, spelling)
+        number.spelling = spelling
+        return number
+
+
 def load_json(path: Path) -> dict[str, Any]:
     """Load a certificate JSON file as a dictionary."""
     with path.open("r", encoding="utf-8") as fh:
-        data = json.load(fh)
+        data = json.load(fh, parse_float=SpelledFloat)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected JSON object")
     return data
@@ -108,7 +122,8 @@ def load_background(cert: dict[str, Any]) -> Image.Image:
                 image = image.resize((width, height), Image.Resampling.BILINEAR)
             return image
         except Exception:
-            # Visualization must never hide the cert itself just because a remote image is flaky.
+            # A background image that fails to load falls back to a blank canvas, so the overlay
+            # of the certificate is still drawn.
             pass
     return Image.new("RGB", (max(width, 1), max(height, 1)), (252, 252, 248))
 
@@ -140,33 +155,44 @@ def validate_flat_numbers(name: str, value: Any, expected: int) -> list[float]:
         raise ValueError(f"{name}: expected numeric entries") from exc
 
 
-def project_corners(cert: dict[str, Any]) -> tuple[list[tuple[float, float, float]], list[str]]:
-    """Project 8 exported 3D corners through the exported `3 x 4` camera matrix.
+JSON_NUMBER_RE = re.compile(r"(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?)(\d+))?")
 
-    Returns `(points, warnings)`, where every point is `(u, v, z)`.  Non-positive or non-finite depth
-    is retained and marked as a warning so the overlay can show why Lean rejected the artifact.
-    """
-    P = validate_flat_numbers("camera_P", cert.get("camera_P"), 12)
-    corners = validate_flat_numbers("corners3d", cert.get("corners3d"), 24)
-    projected: list[tuple[float, float, float]] = []
-    warnings: list[str] = []
-    for i in range(8):
-        x, y, z = corners[3 * i : 3 * i + 3]
-        u_num = P[0] * x + P[1] * y + P[2] * z + P[3]
-        v_num = P[4] * x + P[5] * y + P[6] * z + P[7]
-        depth = P[8] * x + P[9] * y + P[10] * z + P[11]
-        if not math.isfinite(depth) or depth == 0.0:
-            projected.append((math.nan, math.nan, depth))
-            warnings.append(f"corner {i}: zero/non-finite depth {depth:g}")
-            continue
-        u = u_num / depth
-        v = v_num / depth
-        projected.append((u, v, depth))
-        if not math.isfinite(u) or not math.isfinite(v):
-            warnings.append(f"corner {i}: non-finite projected coordinate")
-        if depth <= 0.0:
-            warnings.append(f"corner {i}: non-positive depth {depth:g}")
-    return projected, warnings
+
+def natural_of_spelling(spelling: str) -> int | None:
+    """The natural number denoted by the JSON number `spelling`, or `None` unless it has no decimal
+    places, as Lean's JSON parser and `Json.nat` with `decimalPlaces := false` read it. A positive
+    exponent must absorb the digits of the fraction, so `1e0` and `1.5e1` read as 1 and 15, while
+    `1.0` and `10e-1` read as `None`. Lean's parser rejects an exponent above 100000."""
+    m = JSON_NUMBER_RE.fullmatch(spelling)
+    if m is None:
+        return None
+    sign, whole, fraction, exponent_sign, exponent = m.groups()
+    fraction, shift = fraction or "", int(exponent or "0")
+    if exponent_sign == "-":
+        places = len(fraction) + shift
+    elif shift > 100_000:
+        return None
+    else:
+        places = max(0, len(fraction) - shift)
+    mantissa = int(whole + fraction)
+    if places != 0 or (sign and mantissa != 0):
+        return None
+    return mantissa * 10 ** max(0, shift - len(fraction))
+
+
+def point_count_from_cert(cert: dict[str, Any]) -> int:
+    """Read the positive `point_count` as the checker does: a JSON number with no decimal places
+    once its exponent is applied (`3`, `3e0`, `0.3e1`, not `3.0`), or a string of decimal digits
+    that single underscores may separate (`"3"`, `"1_000"`)."""
+    value = count = cert.get("point_count")
+    if isinstance(count, SpelledFloat):
+        count = natural_of_spelling(count.spelling)
+    elif isinstance(count, str) and count.isascii() and re.fullmatch(r"\d+(?:_\d+)*", count):
+        count = int(count)
+    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+        shown = value.spelling if isinstance(value, SpelledFloat) else repr(value)
+        raise ValueError(f"point_count: expected a positive integer, got {shown}")
+    return count
 
 
 def bbox_from_cert(cert: dict[str, Any]) -> tuple[float, float, float, float]:
@@ -214,7 +240,12 @@ def draw_overlay(path: Path, out_path: Path, run_verify: bool) -> Path:
     bbox: tuple[float, float, float, float] | None = None
     try:
         bbox = bbox_from_cert(cert)
-        projected, warnings = project_corners(cert)
+        point_count = point_count_from_cert(cert)
+        projected, warnings = project_corners(
+            validate_flat_numbers("camera_P", cert.get("camera_P"), 12),
+            validate_flat_numbers("corners3d", cert.get("corners3d"), 3 * point_count),
+            strict=False,
+        )
         errors.extend(warnings)
     except Exception as exc:
         errors.append(str(exc))
@@ -237,15 +268,15 @@ def draw_overlay(path: Path, out_path: Path, run_verify: bool) -> Path:
             pb = projected[b]
             if math.isfinite(pa[0]) and math.isfinite(pa[1]) and math.isfinite(pb[0]) and math.isfinite(pb[1]):
                 draw.line((pa[0], pa[1], pb[0], pb[1]), fill=edge_color, width=2)
-        for i, point in enumerate(projected):
-            u, v, _ = point
-            if not math.isfinite(u) or not math.isfinite(v):
-                continue
-            good = bbox is not None and point_inside_bbox(point, bbox)
-            color = point_ok if good else point_bad
-            r = 5
-            draw.ellipse((u - r, v - r, u + r, v + r), fill=color, outline=(0, 0, 0), width=1)
-            draw.text((u + 7, v + 3), str(i), fill=color)
+    for i, point in enumerate(projected):
+        u, v, _ = point
+        if not math.isfinite(u) or not math.isfinite(v):
+            continue
+        good = bbox is not None and point_inside_bbox(point, bbox)
+        color = point_ok if good else point_bad
+        r = 5
+        draw.ellipse((u - r, v - r, u + r, v + r), fill=color, outline=(0, 0, 0), width=1)
+        draw.text((u + 7, v + 3), str(i), fill=color)
 
     status_label = "ACCEPTED by Lean" if status_ok else "REJECTED by Lean" if status_ok is False else "VISUAL ONLY"
     source = str(cert.get("source", path.name))

@@ -17,15 +17,15 @@ public import TorchLean.NN.Tape.Lowering.Compiled
 The public autograd transforms validate and evaluate the graph before sweeping saved reverse rules
 from its selected output. The theorems here connect that checked path to the graph semantics and,
 for analytically correct real graphs, to mathlib's Fréchet derivative. Validation and analytic
-correctness (`RealGraph.FDerivCorrectAt`) are separate hypotheses, since passing the runtime domain
+correctness (`GraphData.FDerivCorrectAt`) are separate hypotheses, since passing the runtime domain
 checks says nothing about derivatives.
 -/
 
 @[expose] public section
 
-namespace TorchLean.TypedGraph.WithData
+namespace TorchLean.TypedGraph
 
-open TensorPack Tensor Tape.RealGraph
+open TensorPack Tensor
 
 /-- If checked lowering succeeds, the checked VJP returns the pure `vjp` of the stored reverse
 rules and the forward value, with no algebraic laws on the scalar. `vjp` visits only the output's
@@ -34,89 +34,84 @@ dependencies when storage equality and certified compact support are available, 
 -/
 theorem vjpChecked_eq {α Δ : Type} [Storage α] [Add α] [Zero α]
     {Γ : List Shape} {τ : Shape}
-    (graph : WithData α Δ Γ τ) (inputs : TensorPack α Γ) (data : Δ)
+    (graph : TypedGraph α Γ τ Δ) (inputs : TensorPack α Γ) (data : Δ)
     (seed : Tensor α τ)
     (result : Tape (SomeTensor α) × TensorPack α (Γ ++ graph.nodeShapes))
-    (checked : TypedGraph.lowerToTapeChecked graph.data inputs data =
+    (checked : TypedGraph.lowerToTapeChecked graph.nodes inputs data =
       .ok result) :
     graph.vjpChecked inputs data seed =
       .ok (graph.vjp inputs data seed, graph.forward inputs data) := by
-  cases saved : Tape.SavedGraph.lowerChecked graph.data inputs data with
+  cases saved : Tape.SavedGraph.ofGraphChecked graph.nodes inputs data with
   | error message =>
       have lowered := TypedGraph.compileChecked_eq
-        graph.data inputs data
+        graph.nodes inputs data
       simp only [TypedGraph.compileChecked, saved, Except.map, checked] at lowered
       cases lowered
-  | ok execution => exact vjpChecked_eq_of_lowerChecked graph inputs data seed execution saved
+  | ok execution => exact vjpChecked_eq_of_ofGraphChecked graph inputs data seed execution saved
 
 /-- If `vjpChecked` succeeds with `result`, then `result` is the graph pullback `vjp` paired with
 the forward value. The only hypothesis is that success at the executed input, and the scalar needs
 no algebraic laws. -/
 theorem eq_of_vjpChecked_ok {α Δ : Type} [Storage α] [Add α] [Zero α]
     {Γ : List Shape} {τ : Shape}
-    (graph : WithData α Δ Γ τ) (inputs : TensorPack α Γ) (data : Δ)
+    (graph : TypedGraph α Γ τ Δ) (inputs : TensorPack α Γ) (data : Δ)
     (seed : Tensor α τ) (result : TensorPack α Γ × Tensor α τ)
     (checked : graph.vjpChecked inputs data seed = .ok result) :
     result = (graph.vjp inputs data seed, graph.forward inputs data) := by
   obtain ⟨execution, lowered⟩ : ∃ execution,
-      Tape.SavedGraph.lowerChecked graph.data inputs data = .ok execution := by
-    cases lowered : Tape.SavedGraph.lowerChecked graph.data inputs data with
+      Tape.SavedGraph.ofGraphChecked graph.nodes inputs data = .ok execution := by
+    cases lowered : Tape.SavedGraph.ofGraphChecked graph.nodes inputs data with
     | error message =>
       simp only [vjpChecked, TypedGraph.compileChecked, lowered, Except.map,
         Bind.bind, Except.bind] at checked
       cases checked
     | ok execution => exact ⟨execution, rfl⟩
   exact (Except.ok.inj
-    ((vjpChecked_eq_of_lowerChecked graph inputs data seed execution lowered).symm.trans
+    ((vjpChecked_eq_of_ofGraphChecked graph inputs data seed execution lowered).symm.trans
       checked)).symm
 
 /-- On a carrier without storage equality (`Storage.decEq? = none`), the single-output `vjp` is
 the dense reference `backpropCtx` seeded with `single graph.output seed`. Real-valued and symbolic
 carriers fall in this case, which connects them to the derivative theorems about `backpropCtx`. -/
 theorem vjp_eq_backpropCtx {α Δ : Type} [Storage α] [Add α] [Zero α]
-    {Γ : List Shape} {τ : Shape} (graph : WithData α Δ Γ τ)
+    {Γ : List Shape} {τ : Shape} (graph : TypedGraph α Γ τ Δ)
     (inputs : TensorPack α Γ) (data : Δ) (seed : Tensor α τ)
     (equality : Storage.decEq? (α := α) = none) :
-    graph.vjp inputs data seed = graph.data.backpropCtx inputs data
+    graph.vjp inputs data seed = graph.nodes.backpropCtx inputs data
       (TensorPack.single graph.output seed) := by
   simp only [vjp, Tape.SavedGraph.backpropFrom, equality]
-  rw [Tape.SavedGraph.ofGraph_backpropStored]
+  rw [Tape.SavedGraph.ofGraph_backprop]
   exact Tape.GraphData.takeLeft_backpropAllCtx _ _ _ _
 
-/-- If `proofGraph` has the executed graph's data and that data is `Tape.RealGraph.FDerivCorrectAt`
+/-- If `proofGraph` has the executed graph's data and that data is `Tape.GraphData.FDerivCorrectAt`
 at `inputs`, the selected output's forward map has as derivative the graph derivative projected
 onto that output. -/
 theorem hasFDerivAt_forward {Δ : Type} {Γ : List Shape} {τ : Shape}
-    (graph : WithData ℝ Δ Γ τ)
+    (graph : TypedGraph ℝ Γ τ Δ)
     (proofGraph : Tape.Graph (α := ℝ) Δ Γ graph.nodeShapes)
-    (same : proofGraph.toData = graph.data)
+    (same : proofGraph.toData = graph.nodes)
     (inputs : TensorPack ℝ Γ) (data : Δ)
-    (correct : FDerivCorrectAt proofGraph.toData data (TensorPack.toVec inputs)) :
+    (correct : Tape.GraphData.FDerivCorrectAt proofGraph.toData data (TensorPack.toVec inputs)) :
     HasFDerivAt (fun x => Tensor.toVec (graph.forward (TensorPack.ofVec x) data))
       ((CtxVec.getCLM graph.output).comp
         (fderiv ℝ (Tape.GraphData.evalVec proofGraph.toData data) (TensorPack.toVec inputs)))
-      (TensorPack.toVec inputs) := by
-  have forward_eq : (fun x => Tensor.toVec (graph.forward (TensorPack.ofVec x) data)) =
-      (CtxVec.getCLM graph.output) ∘ Tape.GraphData.evalVec proofGraph.toData data := by
-    funext x
-    rw [Function.comp_apply, CtxVec.getCLM_apply, ← TensorPack.toVec_ofVec x,
-      Tape.GraphData.evalVec_flattenCtx, CtxVec.get_toVec]
-    simp only [TensorPack.ofVec_toVec, forward, same]
-  obtain ⟨D, hD, _⟩ := Tape.GraphData.hasFDerivAt_evalVec_and_jvp
-    proofGraph.toData data (TensorPack.toVec inputs) correct
-  rw [forward_eq, hD.fderiv]
-  exact (CtxVec.getCLM graph.output).hasFDerivAt.comp _ hD
+      (TensorPack.toVec inputs) :=
+  Tape.GraphData.hasFDerivAt_output proofGraph.toData data _ correct (CtxVec.getCLM graph.output)
+    fun x => by
+      rw [CtxVec.getCLM_apply, ← TensorPack.toVec_ofVec x, Tape.GraphData.evalVec_flattenCtx,
+        CtxVec.get_toVec]
+      simp only [TensorPack.ofVec_toVec, forward, same]
 
 /-- Under the hypotheses of `hasFDerivAt_forward`, the output tangent of a successful `jvpChecked`
 is mathlib's derivative of the selected output applied to the input direction. -/
 theorem jvpChecked_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape}
-    (graph : WithData ℝ Δ Γ τ)
+    (graph : TypedGraph ℝ Γ τ Δ)
     (proofGraph : Tape.Graph (α := ℝ) Δ Γ graph.nodeShapes)
-    (same : proofGraph.toData = graph.data)
+    (same : proofGraph.toData = graph.nodes)
     (inputs tangents : TensorPack ℝ Γ) (data : Δ)
-    (correct : FDerivCorrectAt proofGraph.toData data (TensorPack.toVec inputs))
+    (correct : Tape.GraphData.FDerivCorrectAt proofGraph.toData data (TensorPack.toVec inputs))
     (result : TensorPack ℝ (Γ ++ graph.nodeShapes) × TensorPack ℝ (Γ ++ graph.nodeShapes))
-    (checked : TypedGraph.jvpChecked graph.data inputs tangents data =
+    (checked : TypedGraph.jvpChecked graph.nodes inputs tangents data =
       .ok result) :
     Tensor.toVec (TensorPack.getIdx result.2 graph.output) =
       fderiv ℝ (fun x => Tensor.toVec (graph.forward (TensorPack.ofVec x) data))
@@ -131,11 +126,11 @@ theorem jvpChecked_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape}
 /-- With `same` and `correct` as in `hasFDerivAt_forward`, the pure pullback `vjp` is the adjoint
 of mathlib's derivative of the selected output, applied to the seed. -/
 theorem vjp_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape}
-    (graph : WithData ℝ Δ Γ τ)
+    (graph : TypedGraph ℝ Γ τ Δ)
     (proofGraph : Tape.Graph (α := ℝ) Δ Γ graph.nodeShapes)
-    (same : proofGraph.toData = graph.data)
+    (same : proofGraph.toData = graph.nodes)
     (inputs : TensorPack ℝ Γ) (data : Δ) (seed : Tensor ℝ τ)
-    (correct : FDerivCorrectAt proofGraph.toData data (TensorPack.toVec inputs)) :
+    (correct : Tape.GraphData.FDerivCorrectAt proofGraph.toData data (TensorPack.toVec inputs)) :
     TensorPack.toVec (graph.vjp inputs data seed) =
       (fderiv ℝ (fun x => Tensor.toVec (graph.forward (TensorPack.ofVec x) data))
         (TensorPack.toVec inputs)).adjoint (Tensor.toVec seed) := by
@@ -145,7 +140,7 @@ theorem vjp_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape}
     intro x
     rw [ContinuousLinearMap.adjoint_inner_right, CtxVec.getCLM_apply,
       ← TensorPack.toVec_ofVec x, CtxVec.get_toVec,
-      ← realDotList_eq_inner_toVec, TensorPack.dotList_single, dot_eq_inner_toVec]
+      ← dotList_eq_inner_toVec, TensorPack.dotList_single, dot_eq_inner_toVec]
   rw [(hasFDerivAt_forward graph proofGraph same inputs data correct).fderiv,
     ContinuousLinearMap.adjoint_comp, ContinuousLinearMap.comp_apply, seed_eq]
   rw [vjp_eq_backpropCtx graph inputs data seed (by rfl), ← same]
@@ -160,11 +155,11 @@ is required only at this input and the intermediate values it reaches. Because t
 `ℝ`, the statement says nothing about floating-point error or native kernels.
 -/
 theorem vjpChecked_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape}
-    (graph : WithData ℝ Δ Γ τ)
+    (graph : TypedGraph ℝ Γ τ Δ)
     (proofGraph : Tape.Graph (α := ℝ) Δ Γ graph.nodeShapes)
-    (same : proofGraph.toData = graph.data)
+    (same : proofGraph.toData = graph.nodes)
     (inputs : TensorPack ℝ Γ) (data : Δ) (seed : Tensor ℝ τ)
-    (correct : FDerivCorrectAt proofGraph.toData data (TensorPack.toVec inputs))
+    (correct : Tape.GraphData.FDerivCorrectAt proofGraph.toData data (TensorPack.toVec inputs))
     (result : TensorPack ℝ Γ × Tensor ℝ τ)
     (checked : graph.vjpChecked inputs data seed = .ok result) :
     TensorPack.toVec result.1 =
@@ -173,4 +168,4 @@ theorem vjpChecked_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape}
   rw [eq_of_vjpChecked_ok graph inputs data seed result checked]
   exact vjp_eq_fderiv graph proofGraph same inputs data seed correct
 
-end TorchLean.TypedGraph.WithData
+end TorchLean.TypedGraph

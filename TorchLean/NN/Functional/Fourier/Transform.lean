@@ -7,15 +7,16 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Functional.Fourier
+public import TorchLean.Tensor.Constructors
 
 /-!
 # Separable multidimensional Fourier transforms
 
 Real and imaginary components share a row-major spatial shape and a trailing channel axis. Each
 spatial axis is transformed on its own, and flattening the grid is only a storage view, so the
-result is the multidimensional DFT. A complex axis transform runs two real FFTs, one per component
-and native where the interpreter has the hook, then completes each real spectrum by conjugate
-symmetry. That covers odd lengths and arbitrary complex inputs.
+result is the multidimensional DFT. A complex axis transform runs two real FFTs, one per component,
+then completes each real spectrum by conjugate symmetry. That covers odd lengths and arbitrary
+complex inputs.
 
 The inverse conjugates the input and the output and divides by each axis length, so its total
 normalization is the reciprocal of the number of spatial points. Every indexing, permutation and
@@ -69,8 +70,8 @@ def fullSpectrum {batch n : Nat} (hn : 0 < n) (x : Ref (m := m) (α := α) [batc
     Ref.cast (m := m) (α := α)
         (by rw [Shape.eraseAxes_selectBatch, List.append_nil]; rfl) <$>
       Ops.apply selection (imagPart, binIndices, ())
-  let signs : Tensor α [n] := Tensor.generateFlat [n] fun k =>
-    if k ≤ n / 2 then 1 else -1
+  let signs : Tensor α [n] := Tensor.ofFlatFn fun k =>
+    if k.val ≤ n / 2 then 1 else -1
   let signRef ← Ops.const signs
   let expanded ← Ops.apply
       (.broadcast (t := [batch, n]) (Shape.BroadcastTo.proof).dims
@@ -93,9 +94,9 @@ def rows {batch n : Nat} (hn : 0 < n)
   if inverse then
     pure (← Ops.apply .scale
           (realResult, .data (Ops.dataConst
-            (Tensor.scalar (Context.divNat 1 n))), ()), ← Ops.apply .scale
+            (Tensor.scalar (Algebraic.divNat 1 n))), ()), ← Ops.apply .scale
           (imagResult, .data (Ops.dataConst
-            (Tensor.scalar (Context.divNat (-1) n))), ()))
+            (Tensor.scalar (Algebraic.divNat (-1) n))), ()))
   else pure (realResult, imagResult)
 
 /--
@@ -155,7 +156,7 @@ Complex Fourier transform over any finite spatial shape, with a trailing channel
 The real and imaginary parts are separate matrices whose first axis is the flattened spatial grid,
 and the phase is `exp(-2*pi*i*sum_j(k_j*x_j/n_j))` over the spatial axes. Set `inverse := true`
 for the normalized inverse. An empty spatial shape is the identity, and every spatial extent must
-be positive. `automatic` selects native per-axis FFT hooks when available.
+be positive. `path` selects the real FFTs of every axis, as in `nn.functional.rfft`.
 
 PyTorch analogue: `torch.fft.fftn` over the spatial axes.
 -/

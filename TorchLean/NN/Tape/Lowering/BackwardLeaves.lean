@@ -58,9 +58,9 @@ theorem backwardDenseFromStep_addLeaves_empty [Add α]
           simpa [TensorPack.size_erase] using hn)).shape := by
     rw [TensorPack.shape_getElem_erase seed hn, TensorPack.shape_getElem_erase x hn]
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      Tape.backwardDenseFromStep, getNode?_addLeaves_empty x hn, Array.getElem?_eq_getElem hidSeed,
-      Result.pure_eq_ok, Result.bind_ok]
-  simp [Node.leaf, hshape, Result.bind_ok]
+      Tape.backwardDenseFromStep_eq, getNode?_addLeaves_empty x hn,
+      Array.getElem?_eq_getElem hidSeed, Result.pure_eq_ok, Result.bind_ok]
+  simp [Node.leaf, Node.contributions, Node.resolve, hshape, Result.bind_ok]
   rfl
 
 /-- The runtime backward loop over a leaf-only tape is the identity on the gradient array. -/
@@ -73,7 +73,7 @@ theorem backwardDenseFromLoop_addLeaves_empty [Add α]
   | 0, _ => rfl
   | n + 1, hn => by
       have hlt : n < Γ.length := hn
-      rw [Tape.backwardDenseFromLoop, backwardDenseFromStep_addLeaves_empty x seed hlt,
+      rw [Tape.backwardDenseFromLoop_succ, backwardDenseFromStep_addLeaves_empty x seed hlt,
         Result.bind_ok]
       exact backwardDenseFromLoop_addLeaves_empty x seed n (Nat.le_of_lt hlt)
 

@@ -42,13 +42,13 @@ forward. It works in three steps.
    brackets, and the error names the definitions applied to the variable that have neither a rule
    nor a scalar derivative lemma.
 3. It proves that the backward map in the goal equals the composed pullback. Where both sides
-   apply the same function, such as `Linear.inputDeriv W` at two cotangents, it compares the
+   apply the same function, such as `Linear.backwardInput W` at two cotangents, it compares the
    arguments. Otherwise it compares components of `WithLp` products, entries of tensors and
    values of functions, rewritten with the equations above, among them `Numeric.tanhDeriv_eq`
    and `Numeric.sigmoidDeriv_eq` for the slopes of `Activation.hasDerivAt_tanh` and
    `Context.hasDerivAt_sigmoid`. An equation of reals left after that is closed
    by `ring` once each pair of atoms with the same head, such as two entries of
-   `Linear.inputDeriv W`, is proved equal in the same way. Sums, products and the other
+   `Linear.backwardInput W`, is proved equal in the same way. Sums, products and the other
    arithmetic operations are left to `ring` and never compared argument by argument, and an
    equation is tried once: one that is being proved further up or has failed before fails at once.
    An equation of reals still open at the end is tried with `ring_nf`, which also brings the
@@ -82,7 +82,7 @@ attribute [aesop safe 0 apply (rule_sets := [OpDeriv]) (index := [unindexed])
   HasDerivAt.tanh HasDerivAt.arctan HasDerivAt.rpow_const
   Activation.hasDerivAt_relu Activation.hasDerivAt_leakyReLU Activation.hasDerivAt_elu
   Context.hasDerivAt_sigmoid Activation.hasDerivAt_softplus Activation.hasDerivAt_silu
-  Activation.hasDerivAt_geluTanh Op.hasDerivAt_geluErf Activation.hasDerivAt_safeLog
+  Activation.hasDerivAt_geluTanh Op.hasDerivAt_geluErf Activation.hasDerivAt_safeLogSoftplus
   Activation.hasDerivAt_smoothAbs Op.hasDerivAt_clamp Op.hasDerivAt_const_min_of_ne
   Op.hasDerivAt_const_max_of_ne Op.hasDerivAt_min_const_of_ne Op.hasDerivAt_max_const_of_ne
   hasDerivAt_abs
@@ -112,7 +112,7 @@ add_aesop_rules unsafe 20% tactic (rule_sets := [OpDeriv]) (by apply Ne.symm; so
 
 /-- The arm equations `Op.rule?_foo` of the operator constructors `Op.foo` under `Op.rule?` in
 `e`, for the constructors that have one. -/
-def opRuleLemmas (e : Expr) : MetaM (Array Name) := do
+private def opRuleLemmas (e : Expr) : MetaM (Array Name) := do
   let env ← getEnv
   let found ← IO.mkRef (#[] : Array Name)
   forEachExpr e fun sub => do
@@ -128,24 +128,24 @@ def opRuleLemmas (e : Expr) : MetaM (Array Name) := do
 
 /-- Projections and arithmetic of `WithLp` products and continuous linear maps, which `op_deriv`
 uses to compare a backward map with a composed pullback as a whole. -/
-def opDerivWholeLemmas : Array Name :=
+private def opDerivWholeLemmas : Array Name :=
   #[``WithLp.toLp_fst, ``WithLp.toLp_snd, ``WithLp.add_fst, ``WithLp.add_snd,
     ``WithLp.sub_fst, ``WithLp.sub_snd, ``WithLp.neg_fst, ``WithLp.neg_snd,
     ``WithLp.zero_fst, ``WithLp.zero_snd, ``WithLp.smul_fst, ``WithLp.smul_snd,
     ``add_zero, ``zero_add, ``sub_zero, ``neg_zero, ``smul_zero, ``map_zero, ``map_add,
     ``map_sub, ``map_neg, ``map_smul, ``Tensor.sumCLM_apply, ``Tensor.fullCLM_apply,
     ``ContinuousLinearMap.comp_apply, ``ContinuousLinearMap.coe_id', ``id_eq,
-    ``_root_.zero_apply, ``_root_.add_apply, ``_root_.sub_apply, ``neg_apply,
-    ``_root_.smul_apply]
+    ``IsZeroApply.zero_apply, ``IsAddApply.add_apply, ``IsSubApply.sub_apply, ``neg_apply,
+    ``IsSMulApply.smul_apply]
 
 /-- Entries of tensor arithmetic, entrywise maps, generated tensors and slope maps, and sums over
 all coordinates of a term that is zero but at one coordinate, which `op_deriv` uses to compare a
 backward map with a composed pullback entry by entry. -/
-def opDerivEntryLemmas : Array Name :=
-  #[``Tensor.add_apply, ``Tensor.Rep.hSub_apply, ``Tensor.Rep.neg_apply,
-    ``Tensor.Rep.zero_apply, ``Tensor.Rep.smul_apply, ``Tensor.mul_apply, ``Tensor.div_apply,
+private def opDerivEntryLemmas : Array Name :=
+  #[``Tensor.add_apply, ``Tensor.sub_apply, ``Tensor.neg_apply,
+    ``Tensor.zero_apply, ``Tensor.smul_apply, ``Tensor.mul_apply, ``Tensor.div_apply,
     ``Tensor.map_apply, ``Tensor.zipWith_apply, ``Tensor.zipWith3_apply,
-    ``Tensor.full_apply, ``Tensor.Rep.get_ofFn, ``Op.slopeCLM_apply, ``Finset.sum_ite_eq,
+    ``Tensor.full_apply, ``Tensor.get_ofCoordFn, ``Op.slopeCLM_apply, ``Finset.sum_ite_eq,
     ``Finset.sum_ite_eq', ``Finset.mem_univ, ``ite_true, ``smul_eq_mul, ``mul_one, ``one_mul,
     ``mul_zero, ``zero_mul]
 
@@ -154,7 +154,7 @@ def opDerivEntryLemmas : Array Name :=
 `AutogradDeriv` rules of `autograd`, or a sign condition, also after the entries of tensor
 arithmetic in it are computed and each `a * a` in it is written `a ^ 2`, and then also after each
 sum of a tensor in it is written as the sum of its entries. -/
-macro (name := opDerivDisch) "op_deriv_disch" : tactic => `(tactic| first
+macro (name := Tactic.opDerivDischStx) "op_deriv_disch" : tactic => `(tactic| first
   | assumption
   | (intros
      try simp only [WithLp.toLp_fst, WithLp.toLp_snd]
@@ -167,7 +167,7 @@ macro (name := opDerivDisch) "op_deriv_disch" : tactic => `(tactic| first
               (rule_sets := [$(mkIdent `OpDeriv):ident, -default])
               (erase Aesop.BuiltinRules.not_intro)
           | (simp only [Tensor.map_apply, Tensor.add_apply,
-                Tensor.Rep.hSub_apply, Tensor.Rep.neg_apply, Tensor.Rep.smul_apply,
+                Tensor.sub_apply, Tensor.neg_apply, Tensor.smul_apply,
                 Tensor.mul_apply, Tensor.div_apply, Tensor.full_apply, smul_eq_mul]
              aesop (config := { terminal := true, enableSimp := false })
               (rule_sets := [$(mkIdent `OpDeriv):ident, -default])
@@ -181,7 +181,7 @@ macro (name := opDerivDisch) "op_deriv_disch" : tactic => `(tactic| first
      | positivity
      | (simp only [← pow_two]; positivity)
      | (simp only [Tensor.map_apply, Tensor.add_apply,
-          Tensor.Rep.hSub_apply, Tensor.Rep.neg_apply, Tensor.Rep.smul_apply, Tensor.mul_apply,
+          Tensor.sub_apply, Tensor.neg_apply, Tensor.smul_apply, Tensor.mul_apply,
           Tensor.div_apply, Tensor.full_apply, smul_eq_mul]
         first
         | assumption
@@ -189,7 +189,7 @@ macro (name := opDerivDisch) "op_deriv_disch" : tactic => `(tactic| first
         | positivity
         | (simp only [← pow_two]; positivity))
      | (simp only [Tensor.map_apply, Tensor.add_apply,
-          Tensor.Rep.hSub_apply, Tensor.Rep.neg_apply, Tensor.Rep.smul_apply, Tensor.mul_apply,
+          Tensor.sub_apply, Tensor.neg_apply, Tensor.smul_apply, Tensor.mul_apply,
           Tensor.div_apply, Tensor.full_apply, smul_eq_mul, Tensor.sum_eq_coord_sum]
         try simp only [← pow_two]
         positivity)))
@@ -197,7 +197,7 @@ macro (name := opDerivDisch) "op_deriv_disch" : tactic => `(tactic| first
 open TSyntax.Compat in
 /-- The syntax of a `simp only` call with the given lemma names and further arguments, which also
 unfolds the local definitions of the context when `zetaDelta` is set. -/
-def opDerivSimp (names : Array Name) (extra : Array Syntax) (zetaDelta := false) :
+private def opDerivSimp (names : Array Name) (extra : Array Syntax) (zetaDelta := false) :
     TacticM Syntax := do
   let lemmas ← names.mapM fun n => do
     pure (← `(Parser.Tactic.simpLemma| $(mkCIdent n):term)).raw
@@ -206,13 +206,13 @@ def opDerivSimp (names : Array Name) (extra : Array Syntax) (zetaDelta := false)
 
 /-- The arithmetic operations, which `op_deriv` compares through entries and `ring` rather than
 argument by argument. -/
-def opDerivArith : Array Name :=
+private def opDerivArith : Array Name :=
   #[``HAdd.hAdd, ``HSub.hSub, ``HMul.hMul, ``HDiv.hDiv, ``HSMul.hSMul, ``HPow.hPow, ``Neg.neg,
     ``Inv.inv]
 
 /-- Whether `e` is an equation whose two sides apply the same constant, other than an arithmetic
 operation, to the same number of arguments. -/
-def sameHeadEq (e : Expr) : MetaM Bool := do
+private def OpDeriv.isSameHeadEq (e : Expr) : MetaM Bool := do
   let some (_, l, r) := (← whnfR (← instantiateMVars e)).eq? | return false
   match l.getAppFn, r.getAppFn with
   | .const a _, .const b _ =>
@@ -222,7 +222,7 @@ def sameHeadEq (e : Expr) : MetaM Bool := do
 /-- The subterms of the real expression `e` that `ring` takes as atoms, added to `atoms`: those
 that are not sums, differences, products, quotients, negations, inverses or natural powers of
 other terms, and not numerals. -/
-partial def ringAtoms (e : Expr) (atoms : Array Expr := #[]) : Array Expr :=
+private partial def ringAtoms (e : Expr) (atoms : Array Expr := #[]) : Array Expr :=
   if e.isAppOfArity ``HAdd.hAdd 6 || e.isAppOfArity ``HSub.hSub 6 ||
       e.isAppOfArity ``HMul.hMul 6 || e.isAppOfArity ``HDiv.hDiv 6 then
     ringAtoms e.appArg! (ringAtoms e.appFn!.appArg! atoms)
@@ -235,7 +235,7 @@ partial def ringAtoms (e : Expr) (atoms : Array Expr := #[]) : Array Expr :=
 
 /-- The equations that the comparison of `op_deriv` is proving, so that it does not go round in
 a cycle, and those that it has failed to prove, so that it tries each once. -/
-structure OpDerivMemo where
+private structure OpDeriv.Memo where
   /-- The equations being proved. -/
   active : Std.HashSet Expr := {}
   /-- The equations that could not be proved. -/
@@ -245,12 +245,12 @@ structure OpDerivMemo where
 components of `WithLp` products, entries of tensors, values of continuous linear maps and of
 functions, then rewrite them with the entry lemmas and the given arguments and close what `rfl` or
 `ring` closes. -/
-def opDerivEntries (extra : Array Syntax) : TacticM Unit := do
+private def opDerivEntries (extra : Array Syntax) : TacticM Unit := do
   let simps ← `(Parser.Tactic.simpLemma| $(mkIdent `op_deriv_simps):term)
   let entry ← opDerivSimp (opDerivWholeLemmas ++ opDerivEntryLemmas) (#[simps.raw] ++ extra)
   evalTactic (← `(tactic| repeat' (first
     | refine withLp_prod_ext ?_ ?_
-    | refine Tensor.Rep.ext fun _ => ?_
+    | refine Tensor.ext fun _ => ?_
     | refine ContinuousLinearMap.ext fun _ => ?_
     | refine funext fun _ => ?_)))
   evalTactic (← `(tactic| all_goals try $(⟨entry⟩):tactic))
@@ -262,7 +262,7 @@ mutual
 with the state restored: by `opDerivCongr`, otherwise by `opDerivEntries` and `opDerivAtoms` on
 each equation left. It fails at once on an equation that is being proved further up or has failed
 before, and after `fuel` nested congruences. -/
-partial def opDerivEq (extra : Array Syntax) (memo : IO.Ref OpDerivMemo) (fuel : Nat)
+private partial def opDerivEq (extra : Array Syntax) (memo : IO.Ref OpDeriv.Memo) (fuel : Nat)
     (g : MVarId) : TacticM Unit := g.withContext do
   let type ← instantiateMVars (← g.getType)
   let state ← memo.get
@@ -285,9 +285,9 @@ partial def opDerivEq (extra : Array Syntax) (memo : IO.Ref OpDerivMemo) (fuel :
 by one congruence step and `opDerivEq` on the equations of the arguments that differ, or throw.
 Arguments count as equal when they unify at instance transparency, so that two large terms are
 never unfolded to be compared. -/
-partial def opDerivCongr (extra : Array Syntax) (memo : IO.Ref OpDerivMemo) (fuel : Nat)
+private partial def opDerivCongr (extra : Array Syntax) (memo : IO.Ref OpDeriv.Memo) (fuel : Nat)
     (g : MVarId) : TacticM Unit := g.withContext do
-  unless ← sameHeadEq (← g.getType) do
+  unless ← OpDeriv.isSameHeadEq (← g.getType) do
     throwError "op_deriv: the two sides apply different functions"
   let goals ← g.congrN 1 (closePost := false)
   if goals == [g] then throwError "op_deriv: no congruence applies"
@@ -298,7 +298,7 @@ partial def opDerivCongr (extra : Array Syntax) (memo : IO.Ref OpDerivMemo) (fue
 /-- Prove the equation of reals `g` by `opDerivCongr`, or else by `ring` after replacing each atom
 of the right side that has an atom of the left side with the same head by that atom, where
 `opDerivCongr` proves the two equal. Throw an error when neither closes it. -/
-partial def opDerivAtoms (extra : Array Syntax) (memo : IO.Ref OpDerivMemo) (fuel : Nat)
+private partial def opDerivAtoms (extra : Array Syntax) (memo : IO.Ref OpDeriv.Memo) (fuel : Nat)
     (g : MVarId) : TacticM Unit := g.withContext do
   if ← (do opDerivCongr extra memo fuel g; pure true) <|> pure false then return
   let some (_, l, r) := (← instantiateMVars (← g.getType)).eq? |
@@ -326,7 +326,7 @@ end
 /-- The definitions applied to the variable of the map `f` that no `@[fun_prop]` rule of
 `HasPullbackAt` names and that, for a name `Pre.foo`, have no scalar derivative lemma
 `HasDerivAt.foo` or `Pre.hasDerivAt_foo`, for the error message of `op_deriv`. -/
-def opDerivUnruled (f : Expr) : MetaM (Array Name) := do
+private def opDerivUnruled (f : Expr) : MetaM (Array Name) := do
   let env ← getEnv
   lambdaTelescope (← instantiateMVars f) fun xs body => do
     let found ← IO.mkRef (#[] : Array Name)
@@ -346,7 +346,7 @@ def opDerivUnruled (f : Expr) : MetaM (Array Name) := do
 /-- Build the derivative and the pullback of the goal `HasPullbackAt f ?D ?b x` with `fun_prop`
 at reducible and instance transparency, then prove that the backward maps of the remaining goals
 equal the pullback, with `ring_nf` as the last try on each equation of reals left. -/
-def opDerivCompose (extra : Array Syntax) (target : Expr) : TacticM Unit := do
+private def opDerivCompose (extra : Array Syntax) (target : Expr) : TacticM Unit := do
   try
     evalTactic (← `(tactic| with_reducible_and_instances fun_prop (disch := op_deriv_disch)))
   catch e =>
@@ -359,7 +359,7 @@ def opDerivCompose (extra : Array Syntax) (target : Expr) : TacticM Unit := do
       e.toMessageData}"
   let simps ← `(Parser.Tactic.simpLemma| $(mkIdent `op_deriv_simps):term)
   let whole ← opDerivSimp opDerivWholeLemmas (#[simps.raw] ++ extra)
-  let memo ← IO.mkRef ({} : OpDerivMemo)
+  let memo ← IO.mkRef ({} : OpDeriv.Memo)
   let mut left := #[]
   for g in ← getUnsolvedGoals do
     if ← g.isAssigned then continue
@@ -388,12 +388,12 @@ def opDerivCompose (extra : Array Syntax) (target : Expr) : TacticM Unit := do
 /-- `op_deriv` proves that a backward map is the adjoint of the derivative of a forward map
 composed of functions with `HasPullbackAt` rules, such as an operator's stored backward. Lemmas in
 brackets are added to the rewriting of the forward map and to the matching of the pullback. -/
-syntax (name := opDeriv) "op_deriv" (Parser.Tactic.simpArgs)? : tactic
+syntax (name := Tactic.opDerivStx) "op_deriv" (Parser.Tactic.simpArgs)? : tactic
 
 /-- Run `op_deriv`: rewrite the operator rules and unfold local definitions, build the derivative
 and the pullback with `fun_prop`, then match the backward map in the goal with the pullback. -/
-@[tactic opDeriv]
-def evalOpDeriv : Tactic := fun stx => withMainContext do
+@[tactic opDerivStx]
+def Tactic.evalOpDeriv : Tactic := fun stx => withMainContext do
   let extra ← match stx[1].getOptional? with
     | some args => Mathlib.Tactic.getSimpArgs args
     | none => pure #[]
@@ -404,7 +404,7 @@ def evalOpDeriv : Tactic := fun stx => withMainContext do
   evalTactic (← `(tactic| try $(⟨expose⟩):tactic))
   if (← getUnsolvedGoals).isEmpty then return
   evalTactic (← `(tactic| first
-    | apply HasPullbackAt.differentiableAt_and
+    | apply HasPullbackAt.derivCert
     | apply HasPullbackAt.cert_of_eq
     | apply HasPullbackAt.eq_fderiv_adjoint
     | apply HasPullbackAt.hasFDerivAt

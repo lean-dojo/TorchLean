@@ -54,7 +54,6 @@ def from_summary(summary: dict) -> dict:
         "suite": meta["suite"],
         "repetitions": meta["reps"],
         "tree": {
-            "commit": git.get("commit"),
             "modified": git.get("modified"),
             "sourceDigest": meta["source_digest"],
             "sourceFiles": meta["source_files"],
@@ -130,9 +129,11 @@ def render(data: dict) -> str:
     measured_at = datetime.fromisoformat(data["measuredAt"].replace("Z", "+00:00"))
     date = measured_at.astimezone(ZoneInfo("America/Los_Angeles")).date()
     measured = f"Measured on {date} with Lean {lean} on {cpu_name}."
-    if tree["commit"]:
-        measured += f" Source commit {code(tree['commit'][:12])}"
-        measured += " with local changes." if tree["modified"] else "."
+    # The caption names no commit: a release is squashed into one commit, so the commit that was
+    # measured is not in the history readers see. `tree.sourceDigest` identifies the measured
+    # source.
+    if tree["modified"]:
+        measured += " The checkout had local changes."
     out += paragraph("performance-chart-caption", measured)
     out += ['    <details>',
             '      <summary>Commands</summary>',

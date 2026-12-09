@@ -53,7 +53,7 @@ def concreteEinsum
   let globalAxesExpression ←
     mkAppM ``EinsumPattern.globalAxes #[pattern, inputShapesExpression]
   let outputShapeExpression ←
-    mkAppM ``Einsum.output #[checked]
+    mkAppM ``Einsum.outputShape #[checked]
   let some inputShapes ←
       decodeExprList inputShapesExpression decodeNatList
     | return none
@@ -131,7 +131,7 @@ def concreteEinsum
       String.intercalate "; " broadcastDetails
   let ellipsisAxes :=
     globalAxes.filter fun axis =>
-      axis.1.isAppOfArity ``EinsumAxis.ellipsis 1
+      axis.1.isAppOfArity ``AxisLabel.ellipsis 2
   let ellipsisSummary :=
     if ellipsisAxes.isEmpty then
       "none"
@@ -160,12 +160,12 @@ def concreteEinsum
         {outputShape}."]
   let canonicalAxes := outputAxes ++ contractedAxes
   let logicalStages :=
-    [s!"Rep.pull: align every operand with global axes \
+    [s!"Tensor.pull: align every operand with global axes \
         {formatAxes globalAxes} and shape {globalShape}.",
      "Tensor.zipWith: multiply aligned operand values in source order.",
-     s!"Rep.reindex: place output axes before contracted axes, changing \
+     s!"Tensor.reindex: place output axes before contracted axes, changing \
         {formatAxes globalAxes} to {formatAxes canonicalAxes}.",
-     s!"Rep.push: sum each fiber over {formatAxes contractedAxes}, \
+     s!"Tensor.push: sum each fiber over {formatAxes contractedAxes}, \
         producing output shape {outputShape}."]
   let contractionLoop :=
     if contractedAxes.isEmpty then
@@ -316,7 +316,7 @@ def concreteEinsum
       []
   let planningCorrectness :=
     if contractionPlanned then
-      ["Lowering.coordinateSum_permute_of_eq proves that the planned \
+      ["Lowering.foldl_add_permute_of_eq proves that the planned \
           coordinate traversal equals the checked source-order sum."]
     else
       []
@@ -348,7 +348,7 @@ def concreteEinsum
       numberedStageLines 1 generatedLoops ++
       formatSection "Shape-derived work estimate" workEstimate ++
       formatSection "Correctness"
-        [s!"{Lowering.reportName ``Einsum} certifies ranks, axis sources, repeated \
+        [s!"{Report.relativeName ``Einsum} certifies ranks, axis sources, repeated \
             dimensions, broadcasting, global lengths, and output shape.",
          "Native loop theorems identify every USize traversal with \
             Fin.foldl; the row-major output theorem identifies the completed \

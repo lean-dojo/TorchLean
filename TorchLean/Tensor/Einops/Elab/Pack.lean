@@ -5,7 +5,8 @@ Authors: TorchLean Team
 -/
 module
 
-public import TorchLean.Tensor.Einops.Elab.Pack.Result
+-- A pack result is cast with `Tensor.castShape`, so every file that elaborates `pack` needs it.
+public import TorchLean.Tensor.Datatype -- shake: keep-downstream
 public import TorchLean.Tensor.Einops.Elab.Pack.Dispatch
 public import TorchLean.Tensor.Einops.Elab.Pack.Unpack
 public meta import TorchLean.Tensor.Einops.Elab.Pack.Dispatch -- shake: keep
@@ -28,7 +29,6 @@ public meta section
 
 namespace TorchLean.Einops.Elab
 
-open TorchLean.Tensor
 open Lean
 open Lean.Elab
 open Lean.Elab.Term
@@ -140,10 +140,8 @@ private def symbolicCheckedUnpackExpr (source : String)
   let hPartition ←
     certifyGeneratedInvariant
       "that the unpack metadata partitions the packed axis" partition
-  let leadingDimensions :=
-    packedDimensions.take pattern.before.length
-  let trailingDimensions :=
-    packedDimensions.drop (pattern.before.length + 1)
+  let leadingDimensions := pattern.leadingRegion packedDimensions
+  let trailingDimensions := pattern.packedTrailingRegion packedDimensions
   let inputDimensions :=
     requestedShapes.map fun starShape =>
       leadingDimensions ++ starShape ++ trailingDimensions
@@ -160,7 +158,7 @@ private def symbolicCheckedUnpackExpr (source : String)
   let checked :=
     mkLet `unpackStructuralCheck structuralEvidenceType structuralEvidence
       checked (nondep := true)
-  let outputShape ← mkAppM ``Pack.output #[checked]
+  let outputShape ← mkAppM ``Pack.packedShape #[checked]
   let packedShape ← shapeExpr packedDimensions
   let outputShapeAgreement ← mkEq outputShape packedShape
   let hOutputShape ←
@@ -193,13 +191,9 @@ private def symbolicCheckedPackExpr (operation source : String)
       throwPatternDiagnostic operation "shape" source
         diagnostic.message diagnostic.span
   | .ok _ => pure ()
-  let firstDimensions :=
-    inputDimensions.headD []
-  let leadingDimensions :=
-    firstDimensions.take pattern.before.length
-  let trailingDimensions :=
-    firstDimensions.drop
-      (firstDimensions.length - pattern.after.length)
+  let firstDimensions := inputDimensions.headD []
+  let leadingDimensions := pattern.leadingRegion firstDimensions
+  let trailingDimensions := pattern.trailingRegion firstDimensions
   let checked ←
     checkedPackFromDimensionsExpr pattern inputDimensions leadingDimensions
       trailingDimensions
@@ -216,26 +210,22 @@ private def symbolicCheckedPackExpr (operation source : String)
 private def packedOutputShapeExpr (pattern : PackPattern)
     (inputDimensions : List (List Expr)) : MetaM Expr := do
   let firstDimensions := inputDimensions.headD []
-  let leadingDimensions :=
-    firstDimensions.take pattern.before.length
-  let trailingDimensions :=
-    firstDimensions.drop
-      (firstDimensions.length - pattern.after.length)
-  let starDimensions :=
-    inputDimensions.map fun dimensions =>
-      (dimensions.drop pattern.before.length).take
-        (dimensions.length - PackPattern.explicitRank pattern)
+  let leadingDimensions := pattern.leadingRegion firstDimensions
+  let trailingDimensions := pattern.trailingRegion firstDimensions
+  let starDimensions := inputDimensions.map pattern.starShape
   let segmentLengths ← starDimensions.mapM natProductExpr
   let packedAxisLength ← natSumExpr segmentLengths
   let packedAxisLength ← withTransparency .all <| whnf packedAxisLength
   shapeExpr (leadingDimensions ++ packedAxisLength :: trailingDimensions)
 
 /--
-Construct the user-facing pack result. The value carries the generated checked plans, while
-the inferred type shows only the public tensor shape and ordinary natural-number metadata.
+Construct the user-facing pack result of the plan `checked`. The value carries the generated
+checked plans, and its partition evidence is `checked` with the proofs that the plan's star shapes
+and packed shape are the displayed ones, while the inferred type shows only the public tensor shape
+and ordinary natural-number metadata.
 -/
 private def exposePackResult
-    (scalarType storage packedTensor componentShapes outputShape : Expr)
+    (scalarType storage checked packedTensor componentShapes outputShape : Expr)
     (expectedType? : Option Expr) : TermElabM Expr := do
   let packedTensor ← castTensorToCompactShape packedTensor outputShape
   let packedTensor ←
@@ -250,17 +240,22 @@ private def exposePackResult
       let metadataType ← mkAppM ``List #[mkConst ``Shape]
       withTransparency .reducible <|
         mkExpectedTypeHint componentShapes metadataType
+  let starShapes ← mkAppM ``Pack.starShapes #[checked]
+  let hShapes ←
+    mkExpectedTypeHint (← mkEqRefl starShapes) (← mkEq starShapes publicComponentShapes)
+  let hShape ← shapeAgreement (← mkAppM ``Pack.packedShape #[checked]) outputShape
+    "that the checked plan packs into the displayed shape"
   let result ←
-    mkAppOptM ``TorchLean.Tensor.Packed.mk #[
-      some scalarType, some outputShape, some publicComponentShapes, some storage,
-      some packedTensor]
+    mkAppOptM ``TorchLean.Tensor.Packed.ofChecked #[
+      some scalarType, some storage, some checked, some outputShape,
+      some publicComponentShapes, some hShapes, some hShape, some packedTensor]
   ensureHasType expectedType? result
 
 /--
 Elaborate a verified pack of a nonempty component family whose members may differ in rank and
 scalar type. The result holds the packed tensor together with the star shape of each component.
 -/
-@[term_elab TorchLean.Tensor.packStx]
+@[term_elab TorchLean.Einops.packStx]
 def elabPack : TermElab := fun stx expectedType? => withRef stx do
   let `(pack $tensorSyntax:term,* $sourceSyntax:str) := stx
     | throwUnsupportedSyntax
@@ -282,9 +277,9 @@ def elabPack : TermElab := fun stx expectedType? => withRef stx do
           mkAppOptM ``Lowering.pack #[
             some scalarType, some storage, some checked, some inputFamily]
         let metadata ←
-          mkAppM ``Pack.metadata #[checked]
+          mkAppM ``Pack.starShapes #[checked]
         let result ←
-          exposePackResult scalarType storage packedTensor metadata outputShape
+          exposePackResult scalarType storage checked packedTensor metadata outputShape
             expectedType?
         synthesizeSyntheticMVarsNoPostponing
         instantiateMVars result
@@ -308,9 +303,9 @@ def elabPack : TermElab := fun stx expectedType? => withRef stx do
                   some scalarType, some storage, some checked,
                   some inputFamily]
           let metadata ←
-            mkAppM ``Pack.metadata #[checked]
+            mkAppM ``Pack.starShapes #[checked]
           let result ←
-            exposePackResult scalarType storage packedTensor metadata outputShape
+            exposePackResult scalarType storage checked packedTensor metadata outputShape
               expectedType?
           synthesizeSyntheticMVarsNoPostponing
           let result ← instantiateMVars result
@@ -325,7 +320,7 @@ def elabPack : TermElab := fun stx expectedType? => withRef stx do
 Read the component shapes stored in the type of a `pack` result and return the component
 family, certified by the proof that those shapes reconstruct the packed shape.
 -/
-@[term_elab TorchLean.Tensor.unpackStx]
+@[term_elab TorchLean.Einops.unpackStx]
 def elabUnpack : TermElab := fun stx expectedType? => withRef stx do
   let `(unpack $packedSyntax:term $sourceSyntax:str) := stx
     | throwUnsupportedSyntax
@@ -387,7 +382,7 @@ def elabUnpack : TermElab := fun stx expectedType? => withRef stx do
           | .ok checked => pure checked
         let checked ← reifyCheckedPack checkedValue
         let outputShape ←
-          mkAppM ``Pack.output #[checked]
+          mkAppM ``Pack.packedShape #[checked]
         let packedShapeExpr ← shapeExpr dimensions
         let outputShapeAgreement ← mkEq outputShape packedShapeExpr
         let hOutputShape ←

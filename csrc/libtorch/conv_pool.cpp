@@ -1,6 +1,7 @@
 // Convolution and pooling over TorchLean CUDA buffers: grouped and transposed convolutions and
 // max, average and smooth max pools, each with its explicit backward call.
 #include "torchlean_libtorch.h"
+#include "replay.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 // The ATen schemas we call are in schemas.h, and the build checks them against the torch it
 // builds with.
 // Backward calls return explicit cotangents to the Lean tape and record no autograd graph.
+
 namespace torchlean __attribute__((visibility("hidden"))) {
 namespace conv_pool {
 
@@ -32,7 +34,7 @@ static uint32_t outDim(uint32_t in, uint32_t k, uint32_t stride, uint32_t paddin
   return static_cast<uint32_t>(out);
 }
 
-// N-D pooling follows `Pool.outSpatial`: empty inputs and padding beyond half the kernel
+// N-D pooling follows `Window.poolOutputSpatial`: empty inputs and padding beyond half the kernel
 // are invalid axes, even when the generic sliding-window formula would produce a positive length.
 static uint32_t poolOutDim(uint32_t in, uint32_t k, uint32_t stride, uint32_t padding) {
   if (in == 0 || k == 0 || padding > k / 2) return 0;
@@ -70,21 +72,9 @@ using Shape = std::vector<int64_t>;
 using Gradients = std::tuple<Tensor, Tensor, Tensor>;
 enum class Kind { transposed, pooling };
 
+// The number of positions of spatial extents, which may exceed an ATen size (see `Geometry`).
 static size_t spatial_volume(const Shape& shape) {
-  if (std::find(shape.begin(), shape.end(), 0) != shape.end()) return 0;
-  size_t result = 1;
-  for (const auto dim : shape) {
-    result = checked_mul_size(result, static_cast<size_t>(dim),
-                              "torchlean conv/pool: dimension product overflow");
-  }
-  return result;
-}
-
-static int64_t volume(const Shape& shape) {
-  const size_t result = spatial_volume(shape);
-  require(result <= static_cast<size_t>(INT64_MAX),
-          "torchlean conv/pool: tensor size exceeds ATen indexing");
-  return static_cast<int64_t>(result);
+  return checked_volume(shape, SIZE_MAX, require);
 }
 
 static Shape with_channels(int64_t channels, const Shape& spatial) {
@@ -276,7 +266,8 @@ static std::tuple<Tensor, Tensor> max_pool_with_indices(
   };
   const auto [value, index] = pool(x);
   // ATen keeps the first of a `-0` and `0` tie. The IEEE 754-2019 `maximum` is `0`, as in
-  // `poolWins`, so a window whose maximum is zero and that holds a `0` selects its first `0`.
+  // `Tensor.pool.isWinner`, so a window whose maximum is zero and that holds a `0` selects its
+  // first `0`.
   const auto positive_zero =
       aten<"logical_and">(aten<"eq.Tensor">(x, scalar_for(x, std::int64_t{0})),
                           aten<"logical_not">(aten<"signbit">(x)));
@@ -285,8 +276,8 @@ static std::tuple<Tensor, Tensor> max_pool_with_indices(
   const auto take = aten<"logical_and">(
       aten<"eq.Tensor">(value, scalar_for(value, std::int64_t{0})),
       aten<"eq.Tensor">(has_positive_zero, scalar_for(has_positive_zero, std::int64_t{1})));
-  return {aten<"where.self">(take, aten<"zeros_like">(value), value),
-          aten<"where.self">(take, positive_index, index)};
+  return {where(take, aten<"zeros_like">(value), value),
+          where(take, positive_index, index)};
 }
 
 static Tensor max_pool_forward(const Tensor& input, const Geometry& g, int64_t channels) {
@@ -330,7 +321,7 @@ static Tensor avg_pool_forward(const Tensor& input, const Geometry& g, int64_t c
 
 static Tensor avg_pool_backward(
     const Tensor& gradient, const Geometry& g, int64_t channels) {
-  const auto count = volume(with_channels(channels, g.input));
+  const auto count = element_count(with_channels(channels, g.input));
   if (gradient.numel() == 0) return aten<"zeros">({count}, options(gradient));
   const auto grad = aten<"reshape">(gradient, with_channels(channels, g.output));
   const PoolArguments args(g, true);
@@ -384,7 +375,7 @@ static std::tuple<Tensor, Tensor> smooth_pool_statistics(
     pivot = beta > 0 ? aten<"fmax">(pivot, values) : aten<"fmin">(pivot, values);
   }
   const auto shift = zero_infinite_pivot
-      ? aten<"where.self">(aten<"isinf">(pivot), aten<"zeros_like">(pivot), pivot) : pivot;
+      ? where(aten<"isinf">(pivot), aten<"zeros_like">(pivot), pivot) : pivot;
   auto denominator = aten<"zeros_like">(shift);
   for (size_t k = 0; k < g.kernel_volume; ++k) {
     aten<"zero_">(values);
@@ -443,9 +434,9 @@ static Geometry read_geometry(b_lean_obj_arg input, b_lean_obj_arg kernel,
                   dimensions(padding, "torchlean conv/pool: bad padding"), kind);
 }
 
-static const Tensor& checked_tensor(b_lean_obj_arg object, const Shape& shape) {
-  const auto& value = tensor(object);
-  require(value.numel() == volume(shape), "torchlean conv/pool: buffer size mismatch");
+static Tensor checked_tensor(b_lean_obj_arg object, const Shape& shape) {
+  auto value = tensor(object);
+  require(value.numel() == element_count(shape), "torchlean conv/pool: buffer size mismatch");
   return value;
 }
 
@@ -461,11 +452,11 @@ static lean_obj_res transposed_convolution_ffi(
     const auto& other = checked_tensor(
         bias_or_gradient, backward ? with_channels(out_channels, g.output) : Shape{out_channels});
     // Check the output size even when this is a forward call with no output buffer yet.
-    volume(with_channels(out_channels, g.output));
+    element_count(with_channels(out_channels, g.output));
     if (!backward)
       return box(transposed_convolution_forward(x, w, other, g, in_channels, out_channels));
     const auto result = transposed_convolution_backward(x, w, other, g, in_channels, out_channels);
-    return triple(std::get<0>(result), std::get<1>(result), std::get<2>(result));
+    return product(std::get<0>(result), std::get<1>(result), std::get<2>(result));
   });
 }
 
@@ -477,8 +468,8 @@ static lean_obj_res pooling_ffi(
     uint32_t channels, Pool pool, bool backward) {
   return invoke([&]() -> lean_obj_res {
     const auto g = read_geometry(spatial, kernel, stride, padding, Kind::pooling);
-    volume(with_channels(channels, g.input));
-    volume(with_channels(channels, g.output));
+    element_count(with_channels(channels, g.input));
+    element_count(with_channels(channels, g.output));
     if (backward) {
       const auto& grad = checked_tensor(gradient, with_channels(channels, g.output));
       if (pool == Pool::average) return box(avg_pool_backward(grad, g, channels));
@@ -572,6 +563,45 @@ Tensor padded_input(const GroupedConvolution& c, const Tensor& x,
   return zero_pad(x, pads);
 }
 
+// The input with all of its zero padding, materialized.
+Tensor fully_padded(const GroupedConvolution& c, const Tensor& x) {
+  std::vector<int64_t> pads;
+  bool any = false;
+  for (size_t axis = c.stride.size(); axis-- > 0;) {
+    pads.push_back(c.before[axis]);
+    pads.push_back(c.after[axis]);
+    any = any || c.before[axis] != 0 || c.after[axis] != 0;
+  }
+  return any ? zero_pad(x, pads) : x;
+}
+
+// The shape `(groups, batch, windows..., C / groups, kernel...)` of the windows of a convolution:
+// for each feature group and batch element, one row per output position, holding the group's
+// input features under the kernel in the kernel's row-major order.
+std::vector<int64_t> window_shape(const GroupedConvolution& c) {
+  std::vector<int64_t> shape{c.groups, c.batched[0]};
+  shape.insert(shape.end(), c.output.begin() + 2, c.output.end());
+  shape.insert(shape.end(), c.weight.begin() + 1, c.weight.end());
+  return shape;
+}
+
+// The axes of `(batch, groups, C / groups, windows..., kernel...)` in the order of `window_shape`.
+std::vector<int64_t> window_order(size_t rank) {
+  std::vector<int64_t> order{1, 0};
+  for (size_t axis = 0; axis < rank; ++axis) order.push_back(static_cast<int64_t>(3 + axis));
+  order.push_back(2);
+  for (size_t axis = 0; axis < rank; ++axis) order.push_back(static_cast<int64_t>(3 + rank + axis));
+  return order;
+}
+
+// The shape `(batch, groups, C / groups, windows..., kernel...)`.
+std::vector<int64_t> window_grid(const GroupedConvolution& c) {
+  std::vector<int64_t> shape{c.batched[0], c.groups, c.weight[1]};
+  shape.insert(shape.end(), c.output.begin() + 2, c.output.end());
+  shape.insert(shape.end(), c.weight.begin() + 2, c.weight.end());
+  return shape;
+}
+
 // The bias gradient: the output gradient summed over every axis but the feature axis.
 Tensor bias_gradient(const Tensor& gradient, const GroupedConvolution& c) {
   if (gradient.numel() == 0) return aten<"zeros">({c.weight[0]}, options(gradient));
@@ -587,6 +617,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_conv_io(
     b_lean_obj_arg input_dims, b_lean_obj_arg kernel_dims, b_lean_obj_arg strides,
     b_lean_obj_arg padding_before, b_lean_obj_arg padding_after, b_lean_obj_arg dilations,
     uint32_t groups) {
+  TORCHLEAN_REPLAYABLE_IO(torchlean_cuda_buffer_conv_io, input, kernel, bias, input_dims,
+                          kernel_dims, strides, padding_before, padding_after, dilations, groups);
   return torchlean::io([&] {
     using namespace torchlean;
     const auto c = grouped_convolution(input_dims, kernel_dims, strides, padding_before,
@@ -618,6 +650,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_conv_bwd(
     b_lean_obj_arg input_dims, b_lean_obj_arg kernel_dims, b_lean_obj_arg strides,
     b_lean_obj_arg padding_before, b_lean_obj_arg padding_after, b_lean_obj_arg dilations,
     uint32_t groups) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_conv_bwd, input, kernel, gradient, input_dims,
+                       kernel_dims, strides, padding_before, padding_after, dilations, groups);
   return torchlean::invoke([&]() -> lean_obj_res {
     using namespace torchlean;
     const auto c = grouped_convolution(input_dims, kernel_dims, strides, padding_before,
@@ -626,8 +660,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_conv_bwd(
     const auto& w_flat = io_tensor(kernel, c.weight);
     const auto& g_flat = io_tensor(gradient, c.output);
     if (g_flat.numel() == 0 || c.weight[1] == 0)
-      return triple(aten<"zeros_like">(w_flat), bias_gradient(g_flat, c),
-                    aten<"zeros_like">(x_flat));
+      return product(aten<"zeros_like">(w_flat), bias_gradient(g_flat, c),
+                     aten<"zeros_like">(x_flat));
     std::vector<int64_t> padding;
     const auto x = padded_input(c, aten<"reshape">(x_flat, c.batched), padding);
     const std::vector<int64_t> zeros(c.stride.size(), 0), bias_shape{c.weight[0]};
@@ -641,7 +675,103 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_conv_bwd(
         dx = aten<"narrow">(dx, static_cast<int64_t>(axis + 2), c.before[axis],
                             c.batched[axis + 2]);
     // ATen returns (input, weight, bias), and the Lean ABI is (weight, bias, input).
-    return triple(std::get<1>(result), std::get<2>(result), dx);
+    return product(std::get<1>(result), std::get<2>(result), dx);
+  });
+}
+
+// The windows of a convolution's input (`window_shape`), flat: copies of input entries, and zeros
+// at the padding. No arithmetic runs.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_conv_windows(
+    b_lean_obj_arg input, b_lean_obj_arg input_dims, b_lean_obj_arg kernel_dims,
+    b_lean_obj_arg strides, b_lean_obj_arg padding_before, b_lean_obj_arg padding_after,
+    b_lean_obj_arg dilations, uint32_t groups) {
+  TORCHLEAN_REPLAYABLE_IO(torchlean_cuda_buffer_conv_windows, input, input_dims, kernel_dims,
+                          strides, padding_before, padding_after, dilations, groups);
+  return torchlean::io([&] {
+    using namespace torchlean;
+    const auto c = grouped_convolution(input_dims, kernel_dims, strides, padding_before,
+                                       padding_after, dilations, groups);
+    const auto& x_flat = io_tensor(input, c.input);
+    const auto shape = window_shape(c);
+    std::vector<int64_t> padded{c.batched[0], c.batched[1]};
+    for (size_t axis = 0; axis < c.stride.size(); ++axis)
+      padded.push_back(c.batched[axis + 2] + c.before[axis] + c.after[axis]);
+    TORCHLEAN_CHECK(io_volume(shape) <= UINT32_MAX && io_volume(padded) <= UINT32_MAX,
+                    "LibTorch conv: the windows or the padded input exceed the ABI");
+    if (io_volume(shape) == 0) return box(no_entries(x_flat));
+    const size_t rank = c.stride.size();
+    // `(batch, C, windows..., kernel...)`: `unfold` appends the window of one axis, whose
+    // entries `0, dilation, 2 dilation, ...` are the kernel's.
+    auto view = fully_padded(c, aten<"reshape">(x_flat, c.batched));
+    for (size_t axis = 0; axis < rank; ++axis) {
+      const int64_t span = (c.weight[axis + 2] - 1) * c.dilation[axis] + 1;
+      view = aten<"slice.Tensor">(
+          aten<"unfold">(view, static_cast<int64_t>(axis + 2), span, c.stride[axis]), -1, 0, span,
+          c.dilation[axis]);
+    }
+    return box(aten<"contiguous">(
+        aten<"permute">(aten<"reshape">(view, window_grid(c)), window_order(rank))));
+  });
+}
+
+// The input cotangent from the cotangent of the windows (`window_shape`): each window entry's
+// cotangent added to its input entry, the kernel offsets one after another in row-major order
+// onto zeros, so that an input entry adds its terms in the order of the kernel offsets that
+// reach it. Cotangents of padding entries are dropped.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_conv_windows_bwd(
+    b_lean_obj_arg cotangent, b_lean_obj_arg input_dims, b_lean_obj_arg kernel_dims,
+    b_lean_obj_arg strides, b_lean_obj_arg padding_before, b_lean_obj_arg padding_after,
+    b_lean_obj_arg dilations, uint32_t groups) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_conv_windows_bwd, cotangent, input_dims, kernel_dims,
+                       strides, padding_before, padding_after, dilations, groups);
+  return torchlean::invoke([&]() -> lean_obj_res {
+    using namespace torchlean;
+    const auto c = grouped_convolution(input_dims, kernel_dims, strides, padding_before,
+                                       padding_after, dilations, groups);
+    const auto shape = window_shape(c);
+    const auto& d = io_tensor(cotangent, shape);
+    const size_t rank = c.stride.size();
+    std::vector<int64_t> padded{c.batched[0], c.batched[1]};
+    for (size_t axis = 0; axis < rank; ++axis)
+      padded.push_back(c.batched[axis + 2] + c.before[axis] + c.after[axis]);
+    // The result is a buffer, and the padded workspace is bounded like one, before any allocation.
+    TORCHLEAN_CHECK(io_volume(c.batched) <= UINT32_MAX && io_volume(padded) <= UINT32_MAX,
+                    "LibTorch conv: the input or its padded workspace exceeds the ABI");
+    auto total = aten<"zeros">(padded, options(d));
+    if (d.numel() != 0) {
+      // The inverse of `window_order`, then the two channel axes as one.
+      const auto order = window_order(rank);
+      std::vector<int64_t> inverse(order.size());
+      for (size_t axis = 0; axis < order.size(); ++axis)
+        inverse[static_cast<size_t>(order[axis])] = static_cast<int64_t>(axis);
+      std::vector<int64_t> cells{c.batched[0], c.batched[1]};
+      cells.insert(cells.end(), c.output.begin() + 2, c.output.end());
+      cells.insert(cells.end(), c.weight.begin() + 2, c.weight.end());
+      const auto windows =
+          aten<"reshape">(aten<"permute">(aten<"reshape">(d, shape), inverse), cells);
+      const int64_t offsets = io_volume(std::vector<int64_t>(c.weight.begin() + 2, c.weight.end()));
+      std::vector<int64_t> offset(rank, 0);
+      for (int64_t index = 0; index < offsets; ++index) {
+        auto target = total;
+        auto source = windows;
+        for (size_t axis = 0; axis < rank; ++axis) {
+          const int64_t first = offset[axis] * c.dilation[axis];
+          target = aten<"slice.Tensor">(target, static_cast<int64_t>(axis + 2), first,
+                                        first + (c.output[axis + 2] - 1) * c.stride[axis] + 1,
+                                        c.stride[axis]);
+          source = aten<"select.int">(source, static_cast<int64_t>(2 + rank), offset[axis]);
+        }
+        add_(target, source);
+        for (size_t axis = rank; axis-- > 0;) {
+          if (++offset[axis] < c.weight[axis + 2]) break;
+          offset[axis] = 0;
+        }
+      }
+    }
+    for (size_t axis = 0; axis < rank; ++axis)
+      total = aten<"narrow">(total, static_cast<int64_t>(axis + 2), c.before[axis],
+                             c.batched[axis + 2]);
+    return box(aten<"contiguous">(total));
   });
 }
 
@@ -649,6 +779,9 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_convtranspose_fwd(
     b_lean_obj_arg input, b_lean_obj_arg kernel, b_lean_obj_arg bias,
     b_lean_obj_arg spatial, b_lean_obj_arg kernel_spatial,
     b_lean_obj_arg stride, b_lean_obj_arg padding, uint32_t in_channels, uint32_t out_channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_convtranspose_fwd,
+                       input, kernel, bias, spatial, kernel_spatial, stride, padding,
+                       in_channels, out_channels);
   return torchlean::conv_pool::transposed_convolution_ffi(
       input, kernel, bias, spatial, kernel_spatial, stride, padding,
       in_channels, out_channels, false);
@@ -658,6 +791,9 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_convtranspose_bwd(
     b_lean_obj_arg input, b_lean_obj_arg kernel, b_lean_obj_arg gradient,
     b_lean_obj_arg spatial, b_lean_obj_arg kernel_spatial,
     b_lean_obj_arg stride, b_lean_obj_arg padding, uint32_t in_channels, uint32_t out_channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_convtranspose_bwd,
+                       input, kernel, gradient, spatial, kernel_spatial, stride, padding,
+                       in_channels, out_channels);
   return torchlean::conv_pool::transposed_convolution_ffi(
       input, kernel, gradient, spatial, kernel_spatial, stride, padding,
       in_channels, out_channels, true);
@@ -666,6 +802,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_convtranspose_bwd(
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_maxpool_fwd(
     b_lean_obj_arg input, b_lean_obj_arg spatial, b_lean_obj_arg kernel,
     b_lean_obj_arg stride, b_lean_obj_arg padding, uint32_t channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_maxpool_fwd,
+                       input, spatial, kernel, stride, padding, channels);
   return torchlean::conv_pool::pooling_ffi(
       input, nullptr, 0, spatial, kernel, stride, padding, channels,
       torchlean::conv_pool::Pool::maximum, false);
@@ -674,6 +812,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_maxpool_fwd(
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_maxpool_bwd(
     b_lean_obj_arg input, b_lean_obj_arg gradient, b_lean_obj_arg spatial, b_lean_obj_arg kernel,
     b_lean_obj_arg stride, b_lean_obj_arg padding, uint32_t channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_maxpool_bwd,
+                       input, gradient, spatial, kernel, stride, padding, channels);
   return torchlean::conv_pool::pooling_ffi(
       input, gradient, 0, spatial, kernel, stride, padding, channels,
       torchlean::conv_pool::Pool::maximum, true);
@@ -682,6 +822,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_maxpool_bwd(
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_avgpool_fwd(
     b_lean_obj_arg input, b_lean_obj_arg spatial, b_lean_obj_arg kernel,
     b_lean_obj_arg stride, b_lean_obj_arg padding, uint32_t channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_avgpool_fwd,
+                       input, spatial, kernel, stride, padding, channels);
   return torchlean::conv_pool::pooling_ffi(
       input, nullptr, 0, spatial, kernel, stride, padding, channels,
       torchlean::conv_pool::Pool::average, false);
@@ -690,6 +832,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_avgpool_fwd(
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_avgpool_bwd(
     b_lean_obj_arg gradient, b_lean_obj_arg spatial, b_lean_obj_arg kernel,
     b_lean_obj_arg stride, b_lean_obj_arg padding, uint32_t channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_avgpool_bwd,
+                       gradient, spatial, kernel, stride, padding, channels);
   return torchlean::conv_pool::pooling_ffi(
       nullptr, gradient, 0, spatial, kernel, stride, padding, channels,
       torchlean::conv_pool::Pool::average, true);
@@ -698,6 +842,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_avgpool_bwd(
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_smooth_maxpool_fwd(
     b_lean_obj_arg input, double beta, b_lean_obj_arg spatial, b_lean_obj_arg kernel,
     b_lean_obj_arg stride, b_lean_obj_arg padding, uint32_t channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_smooth_maxpool_fwd,
+                       input, beta, spatial, kernel, stride, padding, channels);
   return torchlean::conv_pool::pooling_ffi(
       input, nullptr, beta, spatial, kernel, stride, padding, channels,
       torchlean::conv_pool::Pool::smooth, false);
@@ -707,6 +853,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_smooth_maxpool_bwd(
     b_lean_obj_arg input, b_lean_obj_arg gradient, double beta,
     b_lean_obj_arg spatial, b_lean_obj_arg kernel,
     b_lean_obj_arg stride, b_lean_obj_arg padding, uint32_t channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_smooth_maxpool_bwd,
+                       input, gradient, beta, spatial, kernel, stride, padding, channels);
   return torchlean::conv_pool::pooling_ffi(
       input, gradient, beta, spatial, kernel, stride, padding, channels,
       torchlean::conv_pool::Pool::smooth, true);

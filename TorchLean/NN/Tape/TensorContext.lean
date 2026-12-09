@@ -12,8 +12,8 @@ public import TorchLean.NN.TypedGraph.Context
 /-!
 # Simp lemmas for tensor lookups and contexts
 
-The tensor lookups and contexts of `TorchLean.NN.TypedGraph.Context` convert to and
-from typed packs. This module proves the simp lemmas for those conversions.
+The tensor lookups and contexts of `TorchLean.NN.TypedGraph.Context` convert to and from typed
+packs. This module proves the simp lemmas for those conversions.
 
 ## Main declarations
 

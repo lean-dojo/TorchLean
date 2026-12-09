@@ -63,8 +63,11 @@ simple form that suits reading and proofs.
 
 ## Implementation status
 
-No API builder implements this model. The module holds definitions only, with no correctness
-theorems for the forward–backward or Baum–Welch code.
+No API builder implements this model, and no theorem is proved about the forward–backward or
+Baum–Welch code. `TorchLeanTest/Models/HMM.lean` checks the forward pass and Baum–Welch steps
+against an enumeration of the hidden paths, the log-likelihood and its derivatives on dual numbers
+against PyTorch, and thirty Baum–Welch epochs on four sampled sequences. The recursions are host
+code over tensors, with no CUDA route.
 -/
 
 public section
@@ -151,12 +154,12 @@ def HMM.normalizeVec {n : Nat} (v : Tensor α [n]) : (Tensor α [n] × α) :=
   if s > 0 then
     (v / Tensor.full [n] s, s)
   else
-    (Tensor.full [n] (Context.divNat 1 n), 0)
+    (Tensor.full [n] (Algebraic.divNat 1 n), 0)
 
 /-- Sum of the logarithms of the scale factors, taken left to right. A factor that does not compare
 positive, such as the zero scale of an impossible prefix, makes the result `none`. -/
 private def HMM.logScales? {length : Nat} (scales : Tensor α [length]) : Option α :=
-  scales.data.foldl
+  scales.toArray.foldl
     (fun acc c =>
       match acc with
       | none => none
@@ -180,9 +183,9 @@ private def HMM.forwardUpdate {nStates nObservations : Nat}
   (m : HMM α nStates nObservations)
   (prevAlpha : Tensor α [nStates])
   (obs : Fin nObservations) : Tensor α [nStates] :=
-  -- `.vecMat` contracts over the first axis of `A`, giving `Σ_i prevAlpha(i) * A(i, j)`.
+  -- `.vecmat` contracts over the first axis of `A`, giving `Σ_i prevAlpha(i) * A(i, j)`.
   let emissionProbs := emissionVec (α := α) m obs
-  emissionProbs * Tensor.contract prevAlpha m.transition _ _ [nStates] .vecMat
+  emissionProbs * Tensor.contract prevAlpha m.transition _ _ [nStates] .vecmat
 
 /-- One timestep of a scaled HMM forward trace. -/
 structure HMM.ForwardStep (α : Type) [Storage α]
@@ -236,7 +239,7 @@ private def HMM.backwardScaled
   let betaLast : Tensor α [nStates] := Tensor.full [nStates] 1
   let initial : Option (Tensor α [nStates] × ForwardStep α nStates nObservations) :=
     none
-  (Sequence.mapAccumRight length initial fun index next =>
+  (Sequence.mapAccum length initial (reverse := true) fun index next =>
     let current := steps.getScalar index
     match next with
     | none =>
@@ -244,9 +247,9 @@ private def HMM.backwardScaled
     | some (betaNext, nextStep) =>
         let emitNext := emissionVec (α := α) m nextStep.observation
         let betaRaw : Tensor α [nStates] :=
-          Tensor.dim (fun i =>
+          Tensor.stackLeading (fun i =>
             let sumOverJ : Tensor α [nStates] :=
-              Tensor.dim (fun j =>
+              Tensor.stackLeading (fun j =>
                 let aij := (Tensor.unstack m.transition i).getScalar j
                 Tensor.scalar (aij * emitNext.getScalar j * betaNext.getScalar j))
             Tensor.scalar (Tensor.sum sumOverJ))
@@ -288,8 +291,8 @@ private def HMM.xiAt {nStates nObservations : Nat}
   (obsNext : Fin nObservations) : Tensor α [nStates, nStates] :=
   let emitNext := emissionVec (α := α) m obsNext
   let xiRaw :=
-    Tensor.dim (fun i =>
-      Tensor.dim (fun j =>
+    Tensor.stackLeading (fun i =>
+      Tensor.stackLeading (fun j =>
         let aij := (Tensor.unstack m.transition i).getScalar j
         Tensor.scalar
           (alpha_t.getScalar i * aij * emitNext.getScalar j * beta_next.getScalar j)))
@@ -329,7 +332,7 @@ Rows whose computed sum does not compare positive fall back to a uniform row.
  -/
 private def HMM.normalizeRows {nRows nCols : Nat} (m : Tensor α [nRows, nCols]) :
     Tensor α [nRows, nCols] :=
-  Tensor.dim (fun i => (normalizeVec (Tensor.unstack m i)).1)
+  Tensor.stackLeading (fun i => (normalizeVec (Tensor.unstack m i)).1)
 
  /--
 Expected sufficient statistics of one observation sequence, returned as
@@ -372,40 +375,28 @@ private def HMM.expectedCounts
       let first : Fin length := ⟨0, Nat.pos_of_ne_zero hLength⟩
       let initCounts := gammas.getScalar first
       let transCounts :=
-        Tensor.dim (fun i =>
-          Tensor.dim (fun j =>
+        Tensor.stackLeading (fun i =>
+          Tensor.stackLeading (fun j =>
             Tensor.scalar (sumXi (α := α) xis i j)))
       let emitCounts :=
-        Tensor.dim (fun i =>
-          Tensor.dim (fun o =>
+        Tensor.stackLeading (fun i =>
+          Tensor.stackLeading (fun o =>
             Tensor.scalar (sumGammaWhereObs (α := α) observations gammas i o)))
       let scales : Tensor α [length] := steps.map (·.scale)
       let loglik := logScales? (α := α) scales
       (initCounts, transCounts, emitCounts, loglik)
 
-/-- One Baum–Welch (EM) step on a single sequence, returning the re-estimated model and the
-log-likelihood of `m` before the update.
+/-- One Baum–Welch (EM) epoch over a dataset of observation sequences, returning the re-estimated
+model and the log-likelihood of `m` before the update: the expected counts of all sequences are
+summed before a single M-step. The log-likelihood is the sum over the sequences, or `none` if any
+of them is `none`. The counts are posteriors, so they already carry the factor $1/P_k$ of Rabiner's
+multiple-sequence formulas (109) and (110). He keeps $\pi$ fixed there because his left-right
+models start in state 1, and we re-estimate it from the summed $\gamma_0$.
 
-An empty sequence has only zero counts, so the result has the uniform parameters of `HMM.init`.
--/
-def HMM.baumWelchStep
-  {nStates nObservations length : Nat} [DecidableEq (Fin nObservations)]
-  (m : HMM α nStates nObservations)
-  (observations : ObservationSeq nObservations length) :
-  (HMM α nStates nObservations × Option α) :=
-  let (initCounts, transCounts, emitCounts, loglik) := expectedCounts (α := α) m observations
-  let initial :=
-    let (v, _) := normalizeVec (α := α) initCounts
-    v
-  let transition := normalizeRows (α := α) transCounts
-  let emission := normalizeRows (α := α) emitCounts
-  ({ initial, transition, emission }, loglik)
-
-/-- One Baum–Welch epoch over a dataset of observation sequences: the expected counts of all
-sequences are summed before a single M-step. The log-likelihood is the sum over the sequences, or
-`none` if any of them is `none`. The counts are posteriors, so they already carry the factor
-$1/P_k$ of Rabiner's multiple-sequence formulas (109) and (110). He keeps $\pi$ fixed there because
-his left-right models start in state 1, and we re-estimate it from the summed $\gamma_0$. -/
+A dataset of one sequence gives the EM step of that sequence: its counts and log-likelihood are
+added to zeros, exactly in `Float`. A sequence of length `0` and a dataset of no sequences have only
+zero counts, so the result has the uniform parameters of `HMM.init`. Their log-likelihoods are the
+log of the initial mass (`none` when it does not compare positive) and `0`. -/
 def HMM.baumWelchEpoch
   {nStates nObservations batch length : Nat} [DecidableEq (Fin nObservations)]
   (m : HMM α nStates nObservations)
@@ -439,7 +430,7 @@ def HMM.baumWelchEpoch
 Each message is rescaled to sum to one, but over a long sequence the product of the scales can
 underflow to zero. `HMM.logLikelihood` sums logarithms of the same scales and avoids that.
 -/
-def HMM.forward
+def HMM.likelihood
   {nStates nObservations length : Nat}
   (m : HMM α nStates nObservations)
   (observations : ObservationSeq nObservations length) :
@@ -448,7 +439,7 @@ def HMM.forward
     Tensor.sum m.initial
   else
       let steps := forwardScaled (α := α) m observations
-      steps.data.foldl (fun acc step => acc * step.scale) 1
+      steps.toArray.foldl (fun acc step => acc * step.scale) 1
 
 /--
 Deterministic uniform parameters: $\pi_i=1/\mathtt{nStates}$, $A_{ij}=1/\mathtt{nStates}$ and
@@ -460,11 +451,11 @@ start.
 -/
 def HMM.init {nStates nObservations : Nat} :
   HMM α nStates nObservations :=
-  let initial : Tensor α [nStates] := Tensor.full [nStates] (Context.divNat 1 nStates)
+  let initial : Tensor α [nStates] := Tensor.full [nStates] (Algebraic.divNat 1 nStates)
   let transition : Tensor α [nStates, nStates] :=
-    Tensor.dim (fun _ => Tensor.full [nStates] (Context.divNat 1 nStates))
+    Tensor.stackLeading (fun _ => Tensor.full [nStates] (Algebraic.divNat 1 nStates))
   let emission : Tensor α [nStates, nObservations] :=
-    Tensor.dim (fun _ => Tensor.full [nObservations] (Context.divNat 1 nObservations))
+    Tensor.stackLeading (fun _ => Tensor.full [nObservations] (Algebraic.divNat 1 nObservations))
   { initial, transition, emission }
 
 /-- Log-likelihood of an observation sequence, from the scales $c_t$ that the Baum–Welch code also

@@ -34,6 +34,10 @@ entered and fails if its test still holds then, and the other nodes recurse on t
 `Program.eval` in `StateT ConversionStatus (Except String)`, which merges the conversion flags of
 every block it runs, a loop's tests included. `blocks` lists a flow's blocks in order and `mapM`
 replaces each, and `mapM_blocks` proves that each block `mapM g` returns is `g` of one of them.
+`Flow.types` checks that the blocks of a flow of typed programs compose: each block is given values
+its arguments read (`Program.checkArguments`), each `cond` selects by a value that can be a branch
+index and each loop's test returns one scalar Boolean, in every typing that some path through the
+flow's branches and loop iterations gives its state.
 
 Proved for every language, flow, fuel and state, `eval_scan` in every monad and the others in
 `Except String`:
@@ -46,12 +50,13 @@ Proved for every language, flow, fuel and state, `eval_scan` in every monad and 
 - `eval_whileLoop_ok`: a `whileLoop` that succeeds is such a loop for some `k ≤ fuel`.
 
 The JAX importer writes flows for a `cond` or `while` that the capture does not decide and that
-gives a value the computation returns, and for a loop past the importer's count of iterations. A
+contributes to the computation's outputs, and for a loop past the importer's count of iterations. A
 `scan` whose body holds such a flow is one `scan` where every iteration would be imported alike,
 except in the cases the IR README lists, and is unrolled otherwise. The PyTorch importer writes
 flows for a `torch.cond` on a predicate not known at capture, a `while_loop` and a `map` whose body
-does not draw, each where it gives a value the graph returns. `Flow.Follows` relates a flow's runs
-in two languages, and `Flow.Reals` gives flows of real arithmetic derivatives and roundoff bounds.
+does not draw random values, each where it contributes to the graph's outputs. `Flow.Follows`
+relates a flow's runs in two languages, and `Flow.Reals` applies this to the derivatives and the
+roundoff bounds of real arithmetic.
 -/
 
 @[expose] public section
@@ -299,16 +304,16 @@ theorem runWhile_ok {test : σ → Except String Bool} {step : σ → Except Str
           by simp [iterate, hs, pure, Except.pure]⟩
       cases fuel with
       | zero =>
-          obtain ⟨c, hc, h⟩ := bind_eq_ok.1 h
+          obtain ⟨c, hc, h⟩ := Except.bind_eq_ok_iff.1 h
           cases c
           · exact stop hc (by simpa [pure, Except.pure] using h)
           · simp [throw, throwThe, MonadExceptOf.throw] at h
       | succ fuel =>
-          obtain ⟨c, hc, h⟩ := bind_eq_ok.1 h
+          obtain ⟨c, hc, h⟩ := Except.bind_eq_ok_iff.1 h
           cases c
           · exact stop hc (by simpa [pure, Except.pure] using h)
           · simp only [ite_true] at h
-            obtain ⟨s', hs', h⟩ := bind_eq_ok.1 h
+            obtain ⟨s', hs', h⟩ := Except.bind_eq_ok_iff.1 h
             obtain ⟨k, hk, ht, hf, he⟩ := runWhile_ok h
             refine ⟨k + 1, by omega, fun j hj => ?_, ?_, ?_⟩
             · cases j with
@@ -340,7 +345,7 @@ mutual
 theorem mapM_blocks {g : β → Except String γ} :
     ∀ {f : Flow β} {f' : Flow γ}, f.mapM g = .ok f' → ∀ c ∈ f'.blocks, ∃ b ∈ f.blocks, g b = .ok c
   | .block b, f', h, c, hc => by
-      obtain ⟨b', hb, h⟩ := bind_eq_ok.1 h
+      obtain ⟨b', hb, h⟩ := Except.bind_eq_ok_iff.1 h
       cases h
       simp only [blocks, List.mem_singleton] at hc
       exact ⟨b, by simp [blocks], hc ▸ hb⟩
@@ -348,8 +353,8 @@ theorem mapM_blocks {g : β → Except String γ} :
       cases h
       simp [blocks] at hc
   | .seq f₁ f₂, f', h, c, hc => by
-      obtain ⟨g₁, h₁, h⟩ := bind_eq_ok.1 h
-      obtain ⟨g₂, h₂, h⟩ := bind_eq_ok.1 h
+      obtain ⟨g₁, h₁, h⟩ := Except.bind_eq_ok_iff.1 h
+      obtain ⟨g₂, h₂, h⟩ := Except.bind_eq_ok_iff.1 h
       cases h
       simp only [blocks, List.mem_append] at hc ⊢
       rcases hc with hc | hc
@@ -358,16 +363,16 @@ theorem mapM_blocks {g : β → Except String γ} :
       · obtain ⟨b, hb, e⟩ := mapM_blocks h₂ c hc
         exact ⟨b, .inr hb, e⟩
   | .cond fs, f', h, c, hc => by
-      obtain ⟨gs, hs, h⟩ := bind_eq_ok.1 h
+      obtain ⟨gs, hs, h⟩ := Except.bind_eq_ok_iff.1 h
       cases h
       exact mapMBranches_blocks hs c hc
   | .scan n body, f', h, c, hc => by
-      obtain ⟨g₁, h₁, h⟩ := bind_eq_ok.1 h
+      obtain ⟨g₁, h₁, h⟩ := Except.bind_eq_ok_iff.1 h
       cases h
       exact mapM_blocks h₁ c hc
   | .whileLoop test body, f', h, c, hc => by
-      obtain ⟨g₁, h₁, h⟩ := bind_eq_ok.1 h
-      obtain ⟨g₂, h₂, h⟩ := bind_eq_ok.1 h
+      obtain ⟨g₁, h₁, h⟩ := Except.bind_eq_ok_iff.1 h
+      obtain ⟨g₂, h₂, h⟩ := Except.bind_eq_ok_iff.1 h
       cases h
       simp only [blocks, List.mem_append] at hc ⊢
       rcases hc with hc | hc
@@ -384,8 +389,8 @@ theorem mapMBranches_blocks {g : β → Except String γ} :
       cases h
       simp [branchBlocks] at hc
   | f :: fs, fs', h, c, hc => by
-      obtain ⟨g₁, h₁, h⟩ := bind_eq_ok.1 h
-      obtain ⟨g₂, h₂, h⟩ := bind_eq_ok.1 h
+      obtain ⟨g₁, h₁, h⟩ := Except.bind_eq_ok_iff.1 h
+      obtain ⟨g₂, h₂, h⟩ := Except.bind_eq_ok_iff.1 h
       cases h
       simp only [branchBlocks, List.mem_append] at hc ⊢
       rcases hc with hc | hc
@@ -404,7 +409,7 @@ variable {α : Type} [Storage α]
 
 /-- The branch index of a scalar value: an index, an integer word (two's complement when signed),
 or a Boolean (`false` 0, `true` 1), as `lax.switch` and `lax.cond` read theirs. -/
-def toIndex : Op.Value α → Except String Int
+def readIndex : ErasedValue α → Except String Int
   | ⟨⟨.index [_], .scalar⟩, x⟩ => pure (Fin.val (Tensor.item x))
   | ⟨⟨.integer true _, .scalar⟩, x⟩ => pure (BitVec.toInt (Tensor.item x))
   | ⟨⟨.integer false _, .scalar⟩, x⟩ => pure (BitVec.toNat (Tensor.item x))
@@ -412,17 +417,17 @@ def toIndex : Op.Value α → Except String Int
   | ⟨p, _⟩ => throw s!"cond: a branch index at {repr p}"
 
 /-- Whether a scalar Boolean value holds, as `lax.while_loop`'s test returns it. -/
-def toBool : Op.Value α → Except String Bool
+def readTest : ErasedValue α → Except String Bool
   | ⟨⟨.bool, .scalar⟩, x⟩ => pure (Tensor.item x)
   | ⟨p, _⟩ => throw s!"while: a test value at {repr p}"
 
 /-- The flows of IR graphs over the scalar `α`: a block is a graph with its payload, run by
 `Graph.eval`; indices are read by `toIndex` and tests by `toBool`. -/
 def graphs (α : Type) [Storage α] [Context α] [Op.Capabilities α] :
-    Lang (Except String) (Graph × Payload α) (Op.Value α) where
+    Lang (Except String) (Graph × Payload α) (ErasedValue α) where
   run b := b.1.eval b.2
-  index := toIndex
-  test := toBool
+  index := readIndex
+  test := readTest
 
 end Graphs
 
@@ -437,8 +442,117 @@ def programs (R : Program.Machine) :
     let (outs, raised) ← StateT.lift (b.1.eval R b.2 s.toArray)
     modify (·.merge raised)
     pure outs
-  index v := letI := R.storageAt v.typed.scalar; StateT.lift (toIndex ⟨v.typed.port, v.tensor⟩)
-  test v := letI := R.storageAt v.typed.scalar; StateT.lift (toBool ⟨v.typed.port, v.tensor⟩)
+  index v := letI := R.storageAt v.type.scalar; StateT.lift (readIndex ⟨v.type.port, v.tensor⟩)
+  test v := letI := R.storageAt v.type.scalar; StateT.lift (readTest ⟨v.type.port, v.tensor⟩)
+
+/-! ## How the blocks of a flow of typed programs compose -/
+
+section Types
+
+variable {P : Type}
+
+open Program (PortType)
+
+/-- Whether a value of type `t` is a branch index as `Flow.readIndex` reads one: a scalar index,
+integer or Boolean value. -/
+def isBranchIndex : PortType → Bool
+  | ⟨⟨.index [_], .scalar⟩, _⟩ | ⟨⟨.integer .., .scalar⟩, _⟩ | ⟨⟨.bool, .scalar⟩, _⟩ => true
+  | _ => false
+
+/-- The types that a flow's state may have at a point of the flow, one entry for each typing that
+some path through its branches and loop iterations may give it: the types of its values, or `none`
+for the values the flow starts on, which are not part of its artifact. -/
+abbrev StateTypes := List (Option (List PortType))
+
+/-- The state types of `s` and those of `t`: the entries of `s`, then those of `t` that `s` lacks,
+in order. -/
+def StateTypes.union (s t : StateTypes) : StateTypes :=
+  t.foldl (fun r x => if r.contains x then r else r ++ [x]) s
+
+/-- Whether the state types `s` and `t` have the same entries. -/
+def StateTypes.isSameSet (s t : StateTypes) : Bool :=
+  s.all t.contains && t.all s.contains
+
+/-- The check that the results of a loop's test, of types `r`, are one scalar Boolean, as
+`Flow.holdsOf` and `Flow.readTest` read them. The loop is the one before block `k`. -/
+def checkTest (k : Nat) : Option (List PortType) → Except String Unit
+  | none | some [⟨⟨.bool, .scalar⟩, _⟩] => pure ()
+  | some [t] =>
+      throw s!"IR types: the test of the while loop before block {k} returns {t.describe}"
+  | some r =>
+      throw s!"IR types: the test of the while loop before block {k} returns {r.length} values"
+
+/-- The state types after `step` `n` times from state types `s`, `step` giving those after one. -/
+def iterateTypes (step : StateTypes → Except String StateTypes) :
+    Nat → StateTypes → Except String StateTypes
+  | 0, s => pure s
+  | n + 1, s => do
+      let r ← step s
+      if StateTypes.isSameSet r s then pure s else iterateTypes step n r
+
+/-- The state types of a loop's final state, `reached` holding those of the states reached so far
+and `last` those first reached by the last iteration, `test` checking the types of a state its
+test reads and `step` giving those after one more iteration. As `Flow.runWhile` with fuel `n`, the
+test reads every state reached within `n` iterations and the body every state reached within
+fewer, and the loop may end at any of them. -/
+def loopTypes (test : StateTypes → Except String Unit)
+    (step : StateTypes → Except String StateTypes) :
+    Nat → StateTypes → StateTypes → Except String StateTypes
+  | 0, reached, last => do
+      test last
+      pure reached
+  | n + 1, reached, last => do
+      test last
+      let next := (← step last).filter (!reached.contains ·)
+      if next.isEmpty then pure reached else
+          loopTypes test step n (StateTypes.union reached next) next
+
+mutual
+
+/-- The state types after the flow from state types `s`, as `Flow.eval` in `Flow.programs` runs
+it with each loop running its body at most `fuel` times, or the first error in how the flow's
+blocks compose. The flow's blocks are numbered from `k`, in the order of `Flow.blocks`. A block
+must be given values its arguments read (`Program.checkArguments`) in every typing that may reach
+it, a `cond` must have branches and select by a value that `Flow.readIndex` reads
+(`isBranchIndex`), and a loop's test must return one scalar Boolean (`checkTest`). Every branch
+and loop iteration is followed, whether or not a run takes it, and only the values the flow starts
+on (`none`), such as the arguments of a flat artifact's one block, are left to execution. -/
+def types (fuel : Nat) :
+    Flow (Program × P) → Nat → StateTypes → Except String StateTypes
+  | .block (p, _), k, s => do
+      for t in s do
+        if let some ts := t then p.checkArguments k ts
+      pure [some (← p.resultTypes k)]
+  | .skip, _, s => pure s
+  | .seq f g, k, s => do types fuel g (k + f.blocks.length) (← types fuel f k s)
+  | .cond fs, k, s => do
+      if fs.isEmpty then throw s!"IR types: the cond before block {k} has no branches"
+      let rest : StateTypes ← s.mapM fun
+        | none => pure none
+        | some [] => throw s!"IR types: the cond before block {k} is given no values"
+        | some (t :: rest) => do
+            unless isBranchIndex t do
+              throw s!"IR types: the cond before block {k} selects by {t.describe}"
+            pure (some rest)
+      branchTypes fuel fs k (StateTypes.union [] rest)
+  | .scan n body, k, s => iterateTypes (types fuel body k) n s
+  | .whileLoop test body, k, s =>
+      loopTypes (fun s => do (← types fuel test k s).forM (checkTest k))
+        (types fuel body (k + test.blocks.length)) fuel s s
+
+/-- The state types after any of the branches `fs` from state types `s` (`union`), the branches'
+blocks numbered from `k`. -/
+def branchTypes (fuel : Nat) :
+    List (Flow (Program × P)) → Nat → StateTypes → Except String StateTypes
+  | [], _, _ => pure []
+  | f :: fs, k, s => do
+      pure
+          (StateTypes.union (← types fuel f k s)
+          (← branchTypes fuel fs (k + f.blocks.length) s))
+
+end
+
+end Types
 
 end Flow
 

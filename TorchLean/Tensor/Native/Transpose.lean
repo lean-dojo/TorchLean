@@ -13,7 +13,7 @@ public import TorchLean.Tensor.Native.Slice -- shake: keep
 This module holds the native lowering of the two-axis `rearrange` swap from `[rows, columns]` to
 `[columns, rows]`. `transpose2D` runs the storage's own `transpose2D`: packed `FloatArray`
 and ordinary `Array` tensors call tiled C loops, and every other storage gathers each output entry
-from its source position. `transpose2D_correct` proves the result is the flat pullback along
+from its source position. `transpose2D_eq_pullFlat` proves the result is the flat pullback along
 `transpose2DIndex`.
 
 The proofs concern the Lean models in `Storage`. The C loops are a foreign-code boundary listed in
@@ -23,8 +23,6 @@ The proofs concern the Lean models in `Storage`. The C loops are a foreign-code 
 @[expose] public section
 
 namespace TorchLean.Native
-
-open Tensor (Rep)
 
 universe u
 
@@ -43,20 +41,20 @@ the flat transpose pullback of that source.
 -/
 theorem mk_eq_pullFlat_transpose2D
     {α : Type u} [storage : Storage α] (rows columns : Nat)
-    (source : Rep α [rows, columns]) (buffer : storage.Buffer)
+    (source : Tensor α [rows, columns]) (buffer : storage.Buffer)
     (hSize : storage.size buffer = Shape.size [columns, rows])
     (hData : storage.toArray buffer =
-      arrayBufferTranspose2D source.data rows columns
+      arrayBufferTranspose2D source.toArray rows columns
         (by simp)) :
-    Rep.mk buffer hSize = Rep.pullFlat (transpose2DIndex rows columns) source := by
-  unfold Rep.pullFlat
-  apply Rep.mk_eq_ofFlatFn
+    Tensor.mk buffer hSize = Tensor.pullFlat (transpose2DIndex rows columns) source := by
+  unfold Tensor.pullFlat
+  apply Tensor.mk_eq_ofFlatFn
   rw [hData]
   apply Array.ext
   · simp [arrayBufferTranspose2D]
   · intro index _ hIndex
     simp only [arrayBufferTranspose2D, Array.getElem_ofFn]
-    exact Rep.data_getFlat source
+    exact Tensor.toArray_getFlat source
       (transpose2DIndex rows columns ⟨index, by simpa using hIndex⟩)
 
 /--
@@ -66,9 +64,9 @@ Transpose a rank-two tensor with its storage's `transpose2D`.
 -/
 @[inline] def transpose2D
     {α : Type u} [storage : Storage α] (rows columns : Nat) (bound : USize)
-    (hBound : bound.toNat = columns * rows) (source : Rep α [rows, columns]) :
-    Rep α [columns, rows] :=
-  Rep.mk
+    (hBound : bound.toNat = columns * rows) (source : Tensor α [rows, columns]) :
+    Tensor α [columns, rows] :=
+  Tensor.mk
     (storage.transpose2D source.buffer rows columns bound hBound
       (by simpa [Shape.size] using source.size_eq))
     (by
@@ -76,11 +74,11 @@ Transpose a rank-two tensor with its storage's `transpose2D`.
       simp [Shape.size])
 
 /-- The native rank-two transpose is the flat pullback along `transpose2DIndex`. -/
-theorem transpose2D_correct
+theorem transpose2D_eq_pullFlat
     {α : Type u} [storage : Storage α] (rows columns : Nat) (bound : USize)
-    (hBound : bound.toNat = columns * rows) (source : Rep α [rows, columns]) :
+    (hBound : bound.toNat = columns * rows) (source : Tensor α [rows, columns]) :
     transpose2D rows columns bound hBound source =
-      Rep.pullFlat (transpose2DIndex rows columns) source :=
+      Tensor.pullFlat (transpose2DIndex rows columns) source :=
   mk_eq_pullFlat_transpose2D rows columns source _ _
     (storage.toArray_transpose2D source.buffer rows columns bound hBound _)
 

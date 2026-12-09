@@ -16,7 +16,7 @@ public import Mathlib.Algebra.Order.Algebra
 public import Mathlib.Analysis.SpecialFunctions.Pow.Real
 
 /-!
-# Tensor
+# Tensor widgets
 
 Infoview widgets for inspecting tensor values, built on ProofWidgets' `#html` command. Import
 `TorchLean.NN.Widget.Tensor` to use them. The previews read bounded prefixes and leading
@@ -25,7 +25,8 @@ slices, while the statistics panel scans the whole tensor.
 ## Main definitions
 
 - `tensorHtml`: shape-aware renderer for typed tensors.
-- `packedTensorHtml`: the same renderer for shape-erased tensors.
+- `someTensorHtml`: the same renderer for shape-erased tensors.
+- `entryStats`: the least, greatest and mean entry of an array.
 - `tensorStatsHtml`: compact scalar summary (min/max/mean/norms).
 - `#tensor_view`, `#anytensor_view`, `#tensor_stats_view`: command entry points.
 -/
@@ -35,11 +36,10 @@ open TorchLean.Shape (rank size size_eq_prod)
 public meta section
 
 open scoped ProofWidgets.Jsx
-open FloatLib.Numerics (MathFunctions)
 
 namespace TorchLean.Widget
 
-open _root_.TorchLean.Tensor
+open TorchLean.Tensor
 open UI
 
 /--
@@ -64,7 +64,7 @@ def prefixEntries {α : Type} [Storage α] {s : Shape}
 
 /-- A rank-one tensor as a single-row table of at most `maxCols` cells, with an ellipsis cell when
 the vector is longer. -/
-def renderVector {α : Type} [Storage α] [TensorElemView α] (maxCols : Nat) {n : Nat}
+def vectorHtml {α : Type} [Storage α] [TensorElemView α] (maxCols : Nat) {n : Nat}
     (t : Tensor α [n]) : ProofWidgets.Html :=
   let xs := prefixEntries t maxCols;
   let clipped : Bool := decide (n > maxCols);
@@ -184,7 +184,7 @@ def tensorHtml {α : Type} [Storage α] [ToString α] [TensorElemView α]
               {pill "scalar"} {TensorElemView.render (Tensor.item t)}
             </div>}
         | .dim n .scalar =>
-            renderVector (α := α) (n := n) maxCols t
+            vectorHtml (α := α) (n := n) maxCols t
         | .dim n (.dim m .scalar) =>
             renderMatrix (α := α) (n := n) (m := m) maxRows maxCols t
         | .dim n s' =>
@@ -240,7 +240,7 @@ def tensorHtml {α : Type} [Storage α] [ToString α] [TensorElemView α]
 -/
 
 /-- Render a `SomeTensor` with the same UI as `tensorHtml`. -/
-def packedTensorHtml {α : Type} [Storage α] [ToString α] [TensorElemView α]
+def someTensorHtml {α : Type} [Storage α] [ToString α] [TensorElemView α]
     (v : SomeTensor α)
     (maxRows : Nat := 16) (maxCols : Nat := 16) (maxElems : Nat := 64) : ProofWidgets.Html :=
   tensorHtml (α := α) (s := v.shape) v.tensor (maxRows := maxRows) (maxCols := maxCols) (maxElems :=
@@ -250,31 +250,49 @@ def packedTensorHtml {α : Type} [Storage α] [ToString α] [TensorElemView α]
 ## Stats
 
 `#tensor_stats_view t` materializes every entry of `t` and computes the extrema, mean and norms
-with the scalar's `Context` operations.
+with the scalar's `Context` operations. The extrema and the mean are `entryStats`, which the
+tightness panel of the CROWN widget shows as well.
 -/
 
+/-- The least, greatest and mean entry of `xs`, or `none` when it is empty. The mean is the sum
+divided by the count with `Algebraic.divNat`, which in the binary formats rounds the exact
+quotient once, so the count is not rounded first and does not overflow. When every entry is
+finite the mean is clamped to the least and the greatest entry, which bound the exact mean, and
+where the sum overflows the entries are each divided by the count before they are added. So the
+mean of finite entries is finite, and it is the entry when all are equal, also at the largest
+finite value. -/
+def entryStats {α : Type} [Context α] (xs : Array α) : Option (α × α × α) :=
+  xs[0]?.map fun x =>
+    let rest := xs.extract 1 xs.size
+    let least := rest.foldl (fun acc y => min acc y) x
+    let greatest := rest.foldl (fun acc y => max acc y) x
+    let sum := rest.foldl (fun acc y => acc + y) x
+    let finite (y : α) : Bool := !Algebraic.isNaN y && !Algebraic.isInf y
+    let mean :=
+      if xs.all finite then
+        let quotient :=
+          if Algebraic.isInf sum then
+            rest.foldl (fun acc y => acc + Algebraic.divNat y xs.size) (Algebraic.divNat x xs.size)
+          else Algebraic.divNat sum xs.size
+        min greatest (max least quotient)
+      else Algebraic.divNat sum xs.size
+    (least, greatest, mean)
+
 /-- Summary panel with the shape, size, min, max, mean, absmax, l1 and l2 norms of a tensor, or
-an "empty tensor" badge when it has no entries. -/
+an "empty tensor" badge when it has no entries. The l2 norm folds `Context.hypot` over the
+entries from the magnitude of the first, which in the binary formats rounds the exact norm of each
+pair once, so that no square overflows or underflows: one entry gives its magnitude, also the
+binary64 entry `3 * 2 ^ -539`, whose square rounds up to the least subnormal value. -/
 def tensorStatsHtml {α : Type} [Storage α] [Context α] [ToString α] {s : Shape}
     (t : Tensor α s) : ProofWidgets.Html :=
   let xs : Array α := Tensor.to t (Array α)
-  match xs[0]? with
-  | none =>
-      jsx%{<div style={json% {"padding": "10px"}}>
-        {pill "Tensor stats"} {pill "empty tensor"} {pill s!"shape={s}"}
-      </div>}
-  | some x =>
+  match xs[0]?, entryStats xs with
+  | some x, some (mn, mx, mean) =>
       let rest := xs.extract 1 xs.size
-      let n : Nat := xs.size
-      let mn := rest.foldl (fun acc y => min acc y) x
-      let mx := rest.foldl (fun acc y => max acc y) x
-      let sum := rest.foldl (fun acc y => acc + y) x
-      let mean := sum / (↑n : α)
-      let magnitude : α → α := MathFunctions.abs (α := α)
+      let magnitude : α → α := Algebraic.abs (α := α)
       let absmax := rest.foldl (fun acc y => max acc (magnitude y)) (magnitude x)
       let l1 := rest.foldl (fun acc y => acc + magnitude y) (magnitude x)
-      let sqsum := rest.foldl (fun acc y => acc + (y * y)) (x * x)
-      let l2 := MathFunctions.sqrt (α := α) sqsum
+      let l2 := rest.foldl (fun acc y => Context.hypot acc y) (magnitude x)
       ;
       jsx%{<div style={json% {
         "padding": "10px",
@@ -297,6 +315,10 @@ def tensorStatsHtml {α : Type} [Storage α] [Context α] [ToString α] {s : Sha
           {pill s!"l2={toString l2}"}
         </div>
       </div>}
+  | _, _ =>
+      jsx%{<div style={json% {"padding": "10px"}}>
+        {pill "Tensor stats"} {pill "empty tensor"} {pill s!"shape={s}"}
+      </div>}
 
 /-!
 ## Commands
@@ -307,9 +329,9 @@ macro "#tensor_view " t:term : command =>
   -- Mark the generated `#html` command canonical so the infoview shows the panel at this command.
   UI.canonicalCommand <$> `(#html (tensorHtml $t))
 
-/-- `#anytensor_view v` shows the `packedTensorHtml` panel of the `SomeTensor` `v`. -/
+/-- `#anytensor_view v` shows the `someTensorHtml` panel of the `SomeTensor` `v`. -/
 macro "#anytensor_view " v:term : command =>
-  UI.canonicalCommand <$> `(#html (packedTensorHtml $v))
+  UI.canonicalCommand <$> `(#html (someTensorHtml $v))
 
 /-- `#tensor_stats_view t` shows the `tensorStatsHtml` summary of the tensor `t`. -/
 macro "#tensor_stats_view " t:term : command =>

@@ -18,12 +18,13 @@ target label is ignored:
 https://github.com/pytorch/pytorch/issues/75181
 
 When no label is active, an averaged loss divides zero by zero. Each ignored label here contributes
-zero, and the empty-reduction policy is a definition of its own, `safeMaskedMean`.
+zero, and the empty-reduction policy is a definition of its own, `mean`.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Examples.BugZoo.IgnoredLabel
+namespace TorchLeanExamples.BugZoo.IgnoredLabel
+open TorchLean
 
 /-- A per-example loss contributes exactly when its label is active. -/
 def contribution {α : Type} [Zero α] (active : Bool) (loss : α) : α :=
@@ -44,15 +45,9 @@ One empty-reduction policy: divide the total by the active count shifted by epsi
 
 Nothing in the type makes `activeCount` a nonnegative integer, and `Context` alone gives no
 positivity law for epsilon. Whether the result is finite depends on the scalar instance and the
-inputs, and the theorem that follows only unfolds the formula.
+inputs.
 -/
-def safeMaskedMean {α : Type} [Storage α] [Context α] (total activeCount : α) : α :=
-  total / (activeCount + Context.defaultEpsilon)
+def mean {α : Type} [Storage α] [Context α] (total activeCount : α) : α :=
+  total / (activeCount + Algebraic.defaultEpsilon)
 
-/-- `safeMaskedMean` unfolds to `total / (activeCount + Context.defaultEpsilon)`. -/
-theorem safeMaskedMean_eq {α : Type} [Storage α] [Context α]
-    (total activeCount : α) :
-    safeMaskedMean total activeCount = total / (activeCount + Context.defaultEpsilon) := by
-  rfl
-
-end TorchLean.Examples.BugZoo.IgnoredLabel
+end TorchLeanExamples.BugZoo.IgnoredLabel

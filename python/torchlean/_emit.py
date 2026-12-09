@@ -1,6 +1,6 @@
-"""The node kind of every PyTorch call and the capture nodes of the structural plans.
+"""Lowering of PyTorch calls to capture nodes: node kinds and the nodes of structural plans.
 
-`_lower_kind(node, model)` gives a call's node kind, or a plan that `_emit_structure` (or
+`_lower_kind(node, model)` returns the node kind of a call, or a plan that `_emit_structure` (or
 `_pointwise._emit_pointwise`) expands into several nodes. `_normalization_payload` writes the
 parameters of a layer or batch normalization node as words of its computing dtype.
 """
@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import _dynamic, _pullback
 from ._artifact import _SCALAR, _element, _random_key
 from ._fx import (_CONVERSIONS, _FLOATING, _INT64, _REDUCED_FLOATS, _binary_payload,
                   _broadcast_kind, _constant, _convolution_payload, _dtype_of, _held_shape,
@@ -25,7 +26,7 @@ from ._pointwise import (_append_node, _argument, _arithmetic_kind, _broadcast_t
 from ._linalg import LinalgImport
 from ._structure import (_BUFFERS, _BUFFER_UPDATES, _DROPOUT_MASKS, _advanced_indices, _coordinates,
                          _fourier_scale, _index_constant, _index_operand, _index_tuples, _iota,
-                         _moments_kind, _registered_kind, _registered_node,
+                         _moments_kind, _registered_kind, _registered_node, _result,
                          _structure_kind)
 
 # The unary torch.special functions, the members of TorchLean's SpecialFn 1, keyed by the
@@ -56,7 +57,7 @@ _SPECIAL = {
 
 # The binary torch.special functions, the members of TorchLean's SpecialFn 2, keyed by the
 # member's torch.special name (SpecialFn.torchName), as in _SPECIAL. The scalar overloads of
-# special_zeta are listed only so that a Python-number operand is refused with a reason.
+# special_zeta are listed only so that a Python-number operand is rejected with a reason.
 _SPECIAL2 = {
     'gammainc': (('aten.igamma.default', 'aten.special_gammainc.default'),
                  (torch.igamma, torch.special.gammainc), ('igamma',)),
@@ -68,8 +69,8 @@ _SPECIAL2 = {
 
 
 class _LinalgNodes(LinalgImport):
-    # LinalgImport over the capture's node list: its nodes have the result dtype unless given
-    # one, and its refusals are the capture's NotImplementedError.
+    # LinalgImport over the capture's node list. Its nodes have the result dtype unless another
+    # is given, and it rejects unsupported cases with the capture's NotImplementedError.
     refusal = NotImplementedError
 
     def __init__(self, nodes, dtype):
@@ -189,7 +190,9 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         # k and v repeated head by head for enable_gqa. The bias is built as that code builds it:
         # zeros (+0), -inf where a Boolean mask or the causal mask tril(ones(L, S)) is false, or
         # the floating mask plus those zeros. It is added (a blocked +inf or NaN score makes its
-        # row NaN, and so does a row without an allowed key). The scale, a Python float (the
+        # row NaN). A row whose scores are all -inf, as a row without an allowed key, gets the
+        # weights 0 and the derivative 0, as PyTorch's kernels give them (the math kernel's
+        # _safe_softmax), where the docstring's softmax gives NaN. The scale, a Python float (the
         # default 1 / math.sqrt(E) in binary64), is rounded once to the computing type. Binary16
         # and bfloat16 operands compute in binary32 (the docstring's note: "all intermediates are
         # kept in torch.float") and the result is rounded once.
@@ -241,7 +244,23 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
                                             _broadcast_to(nodes, zeros, extents)], extents)
         scores = at({'kind': "add"}, [scores, _broadcast_to(nodes, bias, scores_shape)],
                     scores_shape)
-        weights = at({'kind': "softmax", 'dim': rank - 1}, [scores], scores_shape)
+        if not keys:
+            weights = at({'kind': "softmax", 'dim': rank - 1}, [scores], scores_shape)
+        else:
+            # A row's scores are all -inf exactly when their maximum is -inf, since the maximum
+            # of a row holding a NaN is NaN. Such a row takes the softmax of zeros, which is
+            # finite, and then the weights 0, so that the pullback sends 0 to its scores, as
+            # PyTorch's derivative at the zero weights does.
+            row = batch + [rows, 1]
+            top = at({'kind': "reduce", 'op': 'max', 'dims': [rank - 1], 'keepdim': True},
+                     [scores], row)
+            blocked = _broadcast_to(nodes, _append_node(nodes, {
+                'kind': 'eq', 'shape': row, 'dtype': 'bool', 'parents': [top, _broadcast_to(
+                    nodes, _scalar_constant(nodes, float('-inf'), compute), row)]}), scores_shape)
+            zero = _broadcast_to(nodes, zeros, scores_shape)
+            scores = at({'kind': 'where'}, [blocked, zero, scores], scores_shape)
+            weights = at({'kind': "softmax", 'dim': rank - 1}, [scores], scores_shape)
+            weights = at({'kind': 'where'}, [blocked, zero, weights], scores_shape)
         return _cast_to(nodes, at({'kind': "matmul"}, [weights, value], batch + [rows, width]),
                         dtype)
     if op == 'addmm':
@@ -530,7 +549,9 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         # order of the index tensor, the IR's convention. PyTorch leaves that order, and the
         # winner of a replacement, unspecified. A sum of binary16 or bfloat16 runs in binary32.
         base_value, index_value, update = plan['operands']
-        base, index = parent(base_value), parent(index_value)
+        base, constant = parent(base_value), _index_constant(index_value)
+        index = parent(index_value) if constant is None else \
+            _append_node(nodes, {'parents': [], **_constant(constant.long())})
         rank, positions = len(nodes[base]['shape']), list(nodes[index]['shape'])
         tuples = complete_tuples(index, rank, plan['dim'])
         updates = updates_of(update, positions)
@@ -554,23 +575,22 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
             raise NotImplementedError('scatter_reduce needs an index of the input rank, no '
                                       'longer than the input along the other axes')
         if op == 'scatter_mean':
-            # Without include_self, scattered entries start at zero. A mean divides their sum
-            # by the count (one more with include_self), reading a zero count as one, as
-            # scatter_reduce_two does. Binary16 and bfloat16 sums and counts accumulate in
-            # binary32 and round once; the quotient is one division in the result dtype.
+            # Without include_self, scattered entries start at zero: the rule sum_exclude_self.
+            # A mean divides their sum by the count (one more with include_self), reading a zero
+            # count as one, as scatter_reduce_two does. Binary16 and bfloat16 sums and counts
+            # accumulate in binary32 and round once; the quotient is one division in the result
+            # dtype.
             tuples = complete_tuples(index, rank, dim)
             axes = list(range(rank))
             def zeros(at_shape):
                 return _broadcast_to(nodes, _scalar_constant(nodes, 0, dtype), at_shape)
             def ones(at_shape):
                 return _broadcast_to(nodes, _scalar_constant(nodes, 1, dtype), at_shape)
-            seeded = wide(base)
-            if not plan['include_self']:
-                seeded = scatter_rule(seeded, tuples, wide(zeros(positions)), axes, positions,
-                                      'replace')
-            total = _cast_to(nodes, scatter_rule(seeded, tuples,
+            total = _cast_to(nodes, scatter_rule(wide(base), tuples,
                                                  wide(updates_of(update, positions)), axes,
-                                                 positions, 'sum'), dtype)
+                                                 positions,
+                                                 'sum' if plan['include_self'] else
+                                                 'sum_exclude_self'), dtype)
             if not plan['mean']:
                 return total
             start = ones(extents) if plan['include_self'] else zeros(extents)
@@ -587,80 +607,21 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         # rule prod, max or min, a repeated target folding its updates in index order along dim,
         # as scatter_reduce_two does. The rules max and min are IEEE maximum and minimum, whose
         # value, though not its NaN word, does not depend on the order of the participants.
-        # Without include_self the base entry at a written target takes no part. In that case a
-        # product starts from 1, written there by a replacing scatter, and a maximum or minimum
-        # from the target's first update, so that an infinite result is not tied by an infinite
-        # seed. A product of binary16 or bfloat16 runs in binary32 and rounds once.
+        # Without include_self the base entry at a written target takes no part: the rules
+        # prod_exclude_self, max_exclude_self and min_exclude_self. A product of binary16 or
+        # bfloat16 runs in binary32 and rounds once.
         reduce = plan['reduce']
         if 0 in positions:
             # No update lands anywhere: every rule returns the base.
             return base
         rule = {'prod': 'prod', 'amax': 'max', 'amin': 'min'}[reduce]
+        if not plan['include_self']:
+            rule += '_exclude_self'
         tuples, axes = complete_tuples(index, rank, dim), list(range(rank))
         updates = updates_of(update, positions)
-        if rule == 'prod':
+        if reduce == 'prod':
             base, updates = wide(base), wide(updates)
-        if plan['include_self']:
-            return _cast_to(nodes, scatter_rule(base, tuples, updates, axes, positions, rule),
-                            dtype)
-        if rule == 'prod':
-            base = scatter_rule(base, tuples, _broadcast_to(nodes, _scalar_constant(
-                nodes, 1.0, nodes[base]['dtype']), positions), axes, positions, 'replace')
-            return _cast_to(nodes, scatter_rule(base, tuples, updates, axes, positions, rule),
-                            dtype)
-        # An update is later when an earlier position along dim holds the same index: a pairwise
-        # comparison along dim. The replacing scatter writes the first updates and sends the later
-        # ones to a slice padded along dim, and the reducing scatter sends the first ones there.
-        # The slice is cropped afterwards, so its entries have zero gradient. An index outside
-        # [0, extent) becomes extent + 1, outside the padded base too, so the scatters fail on it
-        # as the unpadded one would.
-        n = positions[dim]
-        def flag(name, parents, at_shape):
-            return _append_node(nodes, {'kind': name, 'parents': parents,
-                                        'shape': at_shape, 'dtype': 'bool'})
-        def unsqueezed(axis):
-            at_shape = positions[:axis] + [1] + positions[axis:]
-            return _broadcast_to(nodes, _append_node(nodes, {
-                **_reshape_kind(), 'parents': [index64], 'shape': at_shape, 'dtype': _INT64}),
-                pairs)
-        def bound(value):
-            return _broadcast_to(nodes, _scalar_constant(nodes, value, _INT64), positions)
-        raw = _cast_to(nodes, index, _INT64)
-        inside = flag('logical_and', [flag('ge', [raw, bound(0)], positions),
-                                      flag('lt', [raw, bound(extents[dim])], positions)],
-                      positions)
-        index64 = _append_node(nodes, {'kind': 'where',
-                                       'parents': [inside, raw, bound(extents[dim] + 1)],
-                                       'shape': positions, 'dtype': _INT64})
-        pairs = positions[:dim + 1] + [n] + positions[dim + 1:]
-        earlier = torch.tensor([[j < i for j in range(n)] for i in range(n)],
-                               dtype=torch.bool).reshape(
-            [1] * dim + [n, n] + [1] * (rank - dim - 1)).expand(pairs).contiguous()
-        repeated = flag('logical_and', [flag('eq', [unsqueezed(dim + 1), unsqueezed(dim)], pairs),
-                                        _append_node(nodes, {'parents': [], **_constant(earlier)})],
-                        pairs)
-        counted = _append_node(nodes, {'kind': "reduce", 'op': 'sum', 'dims': [dim + 1],
-                                       'keepdim': False,
-                                       'parents': [_cast_to(nodes, repeated, 'float64')],
-                                       'shape': positions, 'dtype': 'float64'})
-        later = flag('ne', [counted, _broadcast_to(nodes, _scalar_constant(nodes, 0, 'float64'),
-                                                   positions)], positions)
-        beyond = bound(extents[dim])
-        def sent(away):
-            return complete_tuples(_append_node(nodes, {
-                'kind': 'where', 'parents': [away, beyond, index64],
-                'shape': positions, 'dtype': _INT64}), rank, dim)
-        padded = list(extents)
-        padded[dim] += 1
-        base = _append_node(nodes, {'kind': "pad", 'low': [0] * rank,
-                                    'high': [1 if axis == dim else 0 for axis in range(rank)],
-                                    'interior': [0] * rank,
-                                    'parents': [base, _scalar_constant(nodes, 0, dtype)],
-                                    'shape': padded, 'dtype': dtype})
-        seeded = scatter_rule(base, sent(later), updates, axes, positions, 'replace')
-        folded = scatter_rule(seeded, sent(flag('logical_not', [later], positions)), updates, axes,
-                              positions, rule)
-        return crop(folded, [dim], [0], [extents[dim]])
+        return _cast_to(nodes, scatter_rule(base, tuples, updates, axes, positions, rule), dtype)
     if op == 'index' or op == 'index_put':
         # Op.gather or Op.scatter along the indexed axes at the broadcast index tuples. The
         # gathered axes lead. When the indexed axes are adjacent, PyTorch puts them at the
@@ -772,28 +733,19 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         return reshape(index, shape)
     def transform(index, inverse, dim, n, code):
         # Op.rfft (unnormalized) or Op.irfft (its coefficients divided by n) along dim, the
-        # complex values in paired-real form on a last axis of 2. The operand is first zero-padded
-        # or cropped to n samples or n // 2 + 1 bins along dim, the result then multiplied by the
-        # normalization's factor, which cannot undo the rounding inside Op.irfft.
-        source = list(nodes[index]['shape'])
-        want = n // 2 + 1 if inverse else n
-        if source[dim] > want:
-            index = crop(index, [dim], [0], [want])
-        elif source[dim] < want:
-            zero = _scalar_constant(nodes, 0, dtype)
-            high = [want - source[dim] if axis == dim else 0 for axis in range(len(source))]
-            padded = list(source)
-            padded[dim] = want
-            index = emit({'kind': "pad", 'low': [0] * len(source), 'high': high,
-                          'interior': [0] * len(source)}, [index, zero], padded)
+        # complex values in paired-real form on a last axis of 2. Both operators fit the operand
+        # to n samples or n // 2 + 1 bins along dim as torch does, trimming its end or padding it
+        # with zeros. The result is then multiplied by the normalization's factor, which cannot
+        # undo the rounding inside Op.irfft.
         operand = list(nodes[index]['shape'])
         if inverse:
             # The irfft page ignores the imaginary part of frequency 0, and pocketfft's c2r reads
             # that of n // 2 for an even n as zero too, a real signal's spectrum being real there.
             # Op.irfft multiplies those parts by a zero coefficient, which a NaN or an infinity
-            # would turn into a NaN, so they are set to +0 first.
+            # would turn into a NaN, so the operand's ones are set to +0 first.
             ignored = torch.zeros(operand[dim], 2, dtype=torch.bool)
-            ignored[[0, n // 2] if n % 2 == 0 else [0], 1] = True
+            bins = [k for k in ([0, n // 2] if n % 2 == 0 else [0]) if k < operand[dim]]
+            ignored[bins, 1] = True
             mask = _append_node(nodes, {'kind': "broadcast", 'dims': [dim, len(operand) - 1],
                                         'parents': [_append_node(nodes, {'parents': [],
                                                                          **_constant(ignored)})],
@@ -802,8 +754,8 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
             index = emit({'kind': "where"}, [mask, zero, index], operand)
             out = operand[:-1]
             out[dim] = n
-            index = _registered_node(nodes, 'irfft', [{'shape': out}, {'nat': dim}, {'nat': n}],
-                                     [index], out, dtype)
+            index = _registered_node(nodes, 'irfft', [{'shape': operand[:-1]}, {'nat': dim},
+                                                      {'nat': n}], [index], out, dtype)
         else:
             out = list(operand)
             out[dim] = n // 2 + 1
@@ -858,12 +810,13 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
             im = arithmetic('add', arithmetic('mul_elem', a, d), arithmetic('mul_elem', b, c))
         return concat([reshape(re, shape + [1]), reshape(im, shape + [1])], len(shape))
     if op == 'moments':
-        # GroupNormKernel.cpp and batch_norm_cpu: per group (or channel) the mean and the biased
-        # variance in the opmath type, rstd = 1 / sqrt(var + eps). Without weight and bias the
-        # group norm is (x - mean) * rstd, otherwise scale = rstd * weight, bias = -scale * mean +
-        # bias and y = scale * x + bias. PyTorch accumulates the moments with a vectorized
-        # recurrence and may fuse the multiply-add, so the IR's two-pass mean and variance and its
-        # rounded products agree within a tolerance, not word for word.
+        # GroupNormKernel.cpp, layer_norm_kernel.cpp and batch_norm_cpu: per group (row or
+        # channel) the mean and the biased variance in the opmath type, rstd = 1 / sqrt(var +
+        # eps). Without weight and bias the group norm is (x - mean) * rstd, otherwise scale =
+        # rstd * weight, bias = -scale * mean + bias and y = scale * x + bias. PyTorch
+        # accumulates the moments with a vectorized recurrence and may fuse the multiply-add, so
+        # the IR's two-pass mean and variance and its rounded products agree within a tolerance,
+        # not word for word.
         source_value, weight_value, bias_value = plan['operands'][:3]
         index = parent(source_value)
         extents = list(nodes[index]['shape'])
@@ -874,18 +827,24 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         def constant(value, at_shape):
             return _broadcast_to(nodes, _scalar_constant(nodes, value, opmath), at_shape)
         index = _cast_to(nodes, index, opmath)
-        batch, channels = extents[0], extents[1]
-        spatial = 1
-        for extent in extents[2:]: spatial *= extent
-        if plan['mode'] == 'group':
-            groups = plan['groups']
-            grouped = [batch, groups, channels // groups * spatial]
-            values = wide(_reshape_kind(), [index], grouped)
-            dims, count = [2], grouped[2]
-        else:
+        if plan['mode'] == 'layer':
             values = index
-            dims = [axis for axis in range(len(extents)) if axis != 1]
-            count = batch * spatial
+            dims = list(range(len(extents) - plan['normalized'], len(extents)))
+            count = 1
+            for axis in dims: count *= extents[axis]
+        else:
+            batch, channels = extents[0], extents[1]
+            spatial = 1
+            for extent in extents[2:]: spatial *= extent
+            if plan['mode'] == 'group':
+                groups = plan['groups']
+                grouped = [batch, groups, channels // groups * spatial]
+                values = wide(_reshape_kind(), [index], grouped)
+                dims, count = [2], grouped[2]
+            else:
+                values = index
+                dims = [axis for axis in range(len(extents)) if axis != 1]
+                count = batch * spatial
         if count == 0:
             raise NotImplementedError('a normalization over no entries')
         full = list(nodes[values]['shape'])
@@ -1212,7 +1171,7 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         return apply_at({'kind': "permute", 'dims': [0, 3, 1, 2]}, [result],
                         [batch, channels, rows, cols])
     if op == 'random':
-        # rand is Op.randUniform under the node's key. randn is Op.randn, Random.normal in the
+        # rand is Op.rand under the node's key. randn is Op.randn, Random.normal in the
         # dtype's arithmetic, entry i reading the counters 2 i and 2 i + 1. randperm is the stable
         # ascending sort order of a binary64 uniform draw, equal draws in index order.
         entries = 1
@@ -1220,9 +1179,9 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         sampler = plan['sampler']
         key = _random_key(len(nodes), 2 * entries if sampler == 'normal' else entries)
         if sampler != 'permutation':
-            return _registered_node(nodes, 'randn' if sampler == 'normal' else 'randUniform',
+            return _registered_node(nodes, 'randn' if sampler == 'normal' else 'rand',
                                     [{'shape': shape}, {'nat': key}], [], shape, dtype)
-        draw = _registered_node(nodes, 'randUniform', [{'shape': shape}, {'nat': key}], [], shape,
+        draw = _registered_node(nodes, 'rand', [{'shape': shape}, {'nat': key}], [], shape,
                                 'float64')
         return _registered_node(nodes, 'sort', [{'shape': shape}, {'nat': 0}, {'bool': False},
                                                 _SCALAR], [draw], shape, dtype, 'float64', 1)
@@ -1243,7 +1202,7 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
             keep = _scalar_constant(nodes, 1.0 - plan['p'], value_dtype)
             entries = 1
             for extent in extents: entries *= extent
-            mask = _registered_node(nodes, 'bernoulliMask', [
+            mask = _registered_node(nodes, 'bernoulli', [
                 {'shape': extents}, {'nat': _random_key(len(nodes), entries)}], [keep], extents,
                 value_dtype)
             if plan['producer'] is not None:
@@ -1447,72 +1406,79 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         index = crop(index, [2, 3], [ph, pw], [ph + height, pw + width])
         return reshape(index, image if batched else image[1:])
     if op == 'registered':
-        # One custom node whose primitive is the registered operator of plan['record'].
-        operands = []
-        for operand in plan['operands']:
-            index = parent(operand)
-            if plan['broadcast']:
-                index = broadcast(index, plan['input_shape'])
-            elif nodes[index]['shape'] != plan['input_shape']:
-                index = _append_node(nodes, {**_reshape_kind(), 'parents': [index],
-                                             'shape': plan['input_shape'],
-                                             'dtype': nodes[index]['dtype']})
-            operands.append(index)
-        index = _registered_node(nodes, plan['tag'], plan['fields'], operands,
-                                 plan['result_shape'], dtype, plan['scalar'], plan['output'])
-        return reshape(index, shape)
+        # One custom node whose primitive is the registered operator of plan['record'], read at
+        # `output`, or at result 0 for the components of a tuple-valued operator (`producer`),
+        # which all read that one node (`_result`).
+        producer = plan['producer']
+        def registered(output, at_dtype):
+            operands = []
+            for operand in plan['operands']:
+                index = parent(operand)
+                if plan['broadcast']:
+                    index = broadcast(index, plan['input_shape'])
+                elif nodes[index]['shape'] != plan['input_shape']:
+                    index = _append_node(nodes, {**_reshape_kind(), 'parents': [index],
+                                                 'shape': plan['input_shape'],
+                                                 'dtype': nodes[index]['dtype']})
+                operands.append(index)
+            return _registered_node(nodes, plan['tag'], plan['fields'], operands,
+                                    plan['result_shape'], at_dtype, plan['scalar'], output)
+        if producer is None:
+            return reshape(registered(plan['output'], dtype), shape)
+        return reshape(_result(nodes, producer, plan['output'], plan['result_shape'], dtype,
+                               lambda: registered(0, plan['scalar'])), shape)
     if op == 'topk':
         # ATen's partial_sort and nth_element order tied entries (equal values, -0 and +0, two
         # NaNs) either way, so the stable IR topk is ATen's result unless two of the first
         # min(k + 1, n) sorted entries tie. A tie there replaces the operand by a read at index 1
         # of a one-entry tensor, whose range check fails at execution. Otherwise `where` passes
-        # the operand through.
-        source = parent(plan['operands'][0])
-        extents, value_dtype = list(nodes[source]['shape']), nodes[source]['dtype']
+        # the operand through. The values and the indices read one Op.topk node (`_result`).
+        operand = parent(plan['operands'][0])
+        extents, value_dtype = list(nodes[operand]['shape']), nodes[operand]['dtype']
         dim, k, largest = plan['dim'], plan['k'], plan['largest']
         rank, count = len(extents), min(k + 1, extents[dim])
+        out = list(extents)
+        out[dim] = k
         def at(kind, parents, at_shape, at_dtype):
             return _append_node(nodes, {**kind, 'parents': parents, 'shape': at_shape,
                                         'dtype': at_dtype})
-        if count > 1:
-            head, pair, unit = list(extents), list(extents), [1] * rank
-            head[dim], pair[dim] = count, count - 1
-            first = at({'kind': "topk", 'dim': dim, 'k': count, 'largest': largest}, [source],
-                       head, value_dtype)
-            def part(start):
-                return at({'kind': "slice", 'dims': [dim], 'starts': [start],
-                           'stops': [start + count - 1], 'steps': [1]}, [first], pair,
-                          value_dtype)
-            def flag(name, parents):
-                return at({'kind': name}, parents, pair, 'bool')
-            left, right = part(0), part(1)
-            tie = flag('logical_or', [flag('eq', [left, right]), flag('logical_and', [
-                flag('isnan', [left]), flag('isnan', [right])])])
-            ties = at({'kind': "reduce", 'op': 'sum', 'dims': list(range(rank)), 'keepdim': True},
-                      [_cast_to(nodes, tie, 'float32')], unit, 'float32')
-            tied = at({'kind': 'ne'}, [ties, _broadcast_to(
-                nodes, _scalar_constant(nodes, 0, 'float32'), unit)], unit, 'bool')
-            def column(value, at_dtype):
-                return _broadcast_to(nodes, _scalar_constant(nodes, value, at_dtype), [1])
-            position = at({'kind': 'where'}, [
-                tied if rank == 1 else at(_reshape_kind(), [tied], [1], 'bool'),
-                column(1, _INT64), column(0, _INT64)], [1], _INT64)
-            read = _registered_node(nodes, 'gather', [{'shape': [1]}, {'shape': [1]},
-                                                      {'nats': [0]}, {'pairs': []}, _SCALAR],
-                                    [column(0, value_dtype), position], [1], value_dtype)
-            if rank > 1:
-                read = at(_reshape_kind(), [read], unit, value_dtype)
-            source = at({'kind': 'where'}, [
-                _broadcast_to(nodes, tied, extents), _broadcast_to(nodes, read, extents), source],
-                extents, value_dtype)
-        out = list(extents)
-        out[dim] = k
-        if plan['output'] == 0:
-            return at({'kind': "topk", 'dim': dim, 'k': k, 'largest': largest}, [source], out,
-                      value_dtype)
-        return _registered_node(nodes, 'topk', [{'shape': extents}, {'nat': dim}, {'nat': k},
-                                                {'bool': largest}], [source], out, dtype,
-                                value_dtype, 1)
+        def checked_topk(source):
+            if count > 1:
+                head, pair, unit = list(extents), list(extents), [1] * rank
+                head[dim], pair[dim] = count, count - 1
+                first = at({'kind': "topk", 'dim': dim, 'k': count, 'largest': largest}, [source],
+                           head, value_dtype)
+                def part(start):
+                    return at({'kind': "slice", 'dims': [dim], 'starts': [start],
+                               'stops': [start + count - 1], 'steps': [1]}, [first], pair,
+                              value_dtype)
+                def flag(name, parents):
+                    return at({'kind': name}, parents, pair, 'bool')
+                left, right = part(0), part(1)
+                tie = flag('logical_or', [flag('eq', [left, right]), flag('logical_and', [
+                    flag('isnan', [left]), flag('isnan', [right])])])
+                ties = at({'kind': "reduce", 'op': 'sum', 'dims': list(range(rank)),
+                           'keepdim': True}, [_cast_to(nodes, tie, 'float32')], unit, 'float32')
+                tied = at({'kind': 'ne'}, [ties, _broadcast_to(
+                    nodes, _scalar_constant(nodes, 0, 'float32'), unit)], unit, 'bool')
+                def column(value, at_dtype):
+                    return _broadcast_to(nodes, _scalar_constant(nodes, value, at_dtype), [1])
+                position = at({'kind': 'where'}, [
+                    tied if rank == 1 else at(_reshape_kind(), [tied], [1], 'bool'),
+                    column(1, _INT64), column(0, _INT64)], [1], _INT64)
+                read = _registered_node(nodes, 'gather', [{'shape': [1]}, {'shape': [1]},
+                                                          {'nats': [0]}, {'pairs': []}, _SCALAR],
+                                        [column(0, value_dtype), position], [1], value_dtype)
+                if rank > 1:
+                    read = at(_reshape_kind(), [read], unit, value_dtype)
+                source = at({'kind': 'where'}, [_broadcast_to(nodes, tied, extents),
+                                                _broadcast_to(nodes, read, extents), source],
+                            extents, value_dtype)
+            return _registered_node(nodes, 'topk', [{'shape': extents}, {'nat': dim}, {'nat': k},
+                                                    {'bool': largest}], [source], out,
+                                    value_dtype, value_dtype, 0)
+        return _result(nodes, plan['producer'], plan['output'], out, dtype,
+                       lambda: checked_topk(operand))
     if op == 'pool_indices':
         # cpu_max_pool starts each window at its first valid position with maxval = -inf and
         # takes an entry when `val > maxval || isnan(val)`: the first maximum, or the last NaN.
@@ -1609,13 +1575,14 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
         return _cast_to(nodes, chosen, dtype)
     if op == 'scatter':
         # Each update is combined with the entry at its complete target coordinate. The targets
-        # are distinct, so the IR's row-major order does not matter.
+        # are distinct, so the IR's row-major order does not matter. A source larger than the
+        # index gives the entries at the index's positions, as ATen reads it.
         base, update = plan['operands']
         shape_of_index = plan['indices']['shape']
-        if isinstance(update, torch.fx.Node):
-            updates = reshape(parent(update), plan.get('update_shape', shape_of_index))
+        if isinstance(update, torch.fx.Node) and 'update_shape' in plan:
+            updates = reshape(parent(update), plan['update_shape'])
         else:
-            updates = _broadcast_to(nodes, _scalar_constant(nodes, update, dtype), shape_of_index)
+            updates = updates_of(update, shape_of_index)
         return emit({'kind': "scatter", 'reduce': plan['reduce'], 'dims': plan['dims'],
                      'indices': plan['indices']}, [parent(base), updates], shape)
     if op == 'diagonal':
@@ -1644,12 +1611,17 @@ def _emit_structure(plan, nodes, node_to_id, shape, dtype):
 
 
 class _UnsupportedOperator(NotImplementedError):
-    # The refusal of an operator the capture has no lowering of. _graph replaces such a node by
-    # ATen's composite of it where the operator is one (_inline_composite).
+    # Raised for an operator that the capture does not support. When the operator is an ATen
+    # composite, _graph replaces the node by its decomposition (_inline_composite).
     pass
 
 
 def _lower_kind(node, model=None):
+    if node.target is _pullback.pullback:
+        return _pullback.kind(node)
+    if node.target is _dynamic.checked:
+        # A run-time check (`_dynamic`): its parents are the condition and the value.
+        return {'kind': 'custom', 'primitive': 'assert', 'message': str(node.args[2])}
     name = _target_name(node.target)
     args = node.args
     kwargs = dict(node.kwargs)
@@ -1724,7 +1696,7 @@ def _lower_kind(node, model=None):
     if _is_op(node, *_CONVERSIONS):
         # A conversion to the node's dtype (_CONVERSIONS). The report leaves the device unchecked
         # (`frontend_device_layout_constraints`), and a layout other than the dense one is
-        # refused.
+        # rejected.
         if kwargs.get('layout') not in (None, torch.strided):
             raise NotImplementedError(f"a conversion to the {kwargs['layout']} layout is "
                                       "unsupported")
@@ -1771,17 +1743,18 @@ def _lower_kind(node, model=None):
         return {"kind": "abs"}
     if _is_op(node, ("aten.sqrt.default",), (torch.sqrt,), ("sqrt",)):
         source = args[0] if args else kwargs.get('input', kwargs.get('self'))
-        # IEEE squareRoot: Op.sqrt at `.raw`, its policy code read from the op table.
+        # IEEE squareRoot: Op.sqrt at `.unclamped`, its policy code read from the op table.
         root_shape, root_dtype = _shape_from_arg(source), _node_dtype(source)
         if root_dtype not in _FLOATING:
             raise NotImplementedError(f'sqrt of a {root_dtype} tensor is not imported')
-        fields = [{'shape': root_shape}, {'nat': _op_table()['codes']['sqrt']['raw']}]
+        fields = [{'shape': root_shape}, {'nat': _op_table()['codes']['sqrt']['unclamped']}]
         return _registered_kind('sqrt', fields, [source], root_shape, root_shape)
     for special, (aten, functions, methods) in _SPECIAL.items():
         if _is_op(node, aten, functions, methods):
-            # One Op.special node. Its meaning is the real function, and no binary format has a
-            # rule for it, so a run at one refuses the step, as for erf. How PyTorch rounds these
-            # functions on binary16 and bfloat16 operands is not modeled, so those are refused.
+            # One Op.special node. It denotes the real function, and no binary format has an
+            # execution rule for it, so running the step at one fails, as for erf. How PyTorch
+            # rounds these functions on binary16 and bfloat16 operands is not modeled, so those
+            # operands are rejected.
             source = args[0] if args else kwargs.get('input', kwargs.get('self'))
             shape, dtype = _shape_from_arg(source), _node_dtype(source)
             if dtype not in ('float32', 'float64'):
@@ -1809,8 +1782,8 @@ def _lower_kind(node, model=None):
     for special, (aten, functions, methods) in _SPECIAL2.items():
         if _is_op(node, aten, functions, methods):
             # One Op.special node of orders [0, 0], as for _SPECIAL, of two tensors of one dtype
-            # broadcast to the result's shape. A Python number or two dtypes, which PyTorch would
-            # promote, are refused.
+            # broadcast to the result's shape. A Python-number operand, or two different dtypes,
+            # which PyTorch would promote, is rejected.
             operands = [_argument(node, 0, 'input', 'self'), _argument(node, 1, 'other')]
             if not all(isinstance(operand, torch.fx.Node) for operand in operands):
                 raise NotImplementedError(f'torch.special.{special} of a Python number is not '

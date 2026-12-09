@@ -7,8 +7,8 @@ The audit adapts to one repository the methodology of:
   Xinze Li, Nanyun Peng, Simone Severini, Patrick Shafto,
   "The Network Structure of Mathlib", arXiv:2604.24797, 2026.
 
-Their work extracts Mathlib's module/declaration/namespace graphs at large scale.  The script here
-does no premise-level extraction. It is a cheap repository audit that keeps TorchLean's
+Their work extracts Mathlib's module/declaration/namespace graphs at large scale. This script
+does no premise-level extraction. It is a lightweight repository audit that keeps TorchLean's
 architecture map aligned with the import graph.
 
 The audit uses only the Python standard library.  It parses Lean import headers,
@@ -46,15 +46,14 @@ DECL_RE = re.compile(
 SKIP_PARTS = {".lake", "_out", ".git"}
 
 # Broad imports are fine in tests, but they are noisy in implementation files because they
-# hide what a module actually depends on.
+# hide what a module depends on.
 BROAD_IMPORTS = {
     "Mathlib",
     "Mathlib.Tactic",
 }
 
-# These are intentionally excluded from the longest-path metric. Otherwise the aggregators
-# (the test suite, the verification CLI) dominate the number and make the graph look deeper
-# than the implementation really is.
+# Excluded from the longest-path metric: otherwise the aggregators (the test suite, the
+# verification CLI) dominate the number and make the graph look deeper than the implementation.
 CRITICAL_PATH_EXCLUDE = {
     "TorchLeanExamples.Verification.CLI",
     "TorchLeanTest.Suite",
@@ -63,13 +62,16 @@ CRITICAL_PATH_EXCLUDE = {
 
 @dataclass(frozen=True)
 class ImportEdge:
-    """One direct Lean import edge found in a source file."""
+    """One direct Lean import edge found in a source file, by the import command `directive`, its
+    words joined by single spaces, which starts at `line` and `column`."""
 
     src: str
     dst: str
     public: bool
     path: str
     line: int
+    directive: str
+    column: int
 
 
 @dataclass(frozen=True)
@@ -418,19 +420,31 @@ def code_stats(root: pathlib.Path, files: list[pathlib.Path]) -> dict:
     }
 
 
-# No module may define `NN.IR.OpKind`, the operation type of the op-tagged IR.
-DELETED_IR_TYPE = "NN.IR.OpKind"
-SCOPE_RE = re.compile(
-    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:public|private|noncomputable|meta)\s+)*"
-    r"(namespace|section|mutual|end)\b[ \t]*([A-Za-z0-9_'.«»]*)"
-)
-DECL_NAME_RE = re.compile(
-    r"^\s*(?:@\[[^\]]*\]\s*)*"
+# A declaration's name: its components, without the `.{u, v}` of explicit universe parameters.
+NAME_PART_RE = r"(?:«[^»\n]*»|[^\W\d][\w'!?₀-₉ₐ-ₜᵢ-ᵪ]*)"
+DECLARATION_NAME_RE = re.compile(NAME_PART_RE + r"(?:\." + NAME_PART_RE + r"|\.\d+)*")
+
+# No module may define `TorchLean.IR.OpKind`, the operation type of the op-tagged IR.
+DELETED_IR_TYPE = "TorchLean.IR.OpKind"
+# A scope command or a declaration, its keyword at the start of a line after optional attributes
+# and modifiers, which may span lines. The name of a declaration or a namespace may be on a later
+# line than its keyword; the optional name of `section` and `end` is read on the keyword's line.
+SCOPE_OR_DECL_RE = re.compile(
+    r"^[ \t]*(?:@\[[^\]]*\]\s*)*"
     r"(?:(?:public|private|protected|partial|unsafe|noncomputable|scoped|local|nonrec|meta)\s+)*"
-    r"(?:class\s+inductive|def|theorem|lemma|structure|class|inductive|abbrev|axiom|opaque"
-    r"|instance)\s+"
-    r"([A-Za-z_«][A-Za-z0-9_'.!?«»]*)"
+    r"(?:(?P<namespace>namespace)\s+(?P<namespace_name>" + DECLARATION_NAME_RE.pattern + r")"
+    r"|(?P<scope>section|mutual|end)\b(?:[ \t]+(?P<scope_name>" + DECLARATION_NAME_RE.pattern
+    + r"))?"
+    r"|(?P<declaration>class\s+inductive|def|theorem|lemma|structure|class|inductive|abbrev"
+    r"|axiom|opaque|instance)\s+(?P<name>" + DECLARATION_NAME_RE.pattern + r"))",
+    re.M,
 )
+
+
+def name_components(name: str) -> list[str]:
+    """The components of a name that `DECLARATION_NAME_RE` matches, each without its `«»`, so that
+    `«A.B»` is one component and `«A».B` two."""
+    return [escaped or plain for escaped, plain in re.findall(r"«([^»\n]*)»|([^.«»]+)", name)]
 
 
 def deleted_ir_type_definitions(rel: str, text: str) -> list[Finding]:
@@ -438,36 +452,36 @@ def deleted_ir_type_definitions(rel: str, text: str) -> list[Finding]:
     sections open at it (`_root_.` names aside). `text` must have its comments and strings
     masked."""
     findings: list[Finding] = []
+    deleted = DELETED_IR_TYPE.split(".")
     scopes: list[str | None] = []  # one entry per scope: a namespace component, or None
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        if m := SCOPE_RE.match(line):
-            kind, name = m.group(1), m.group(2)
-            parts = [p for p in name.split(".") if p]
-            if kind == "namespace":
-                scopes.extend(parts)
-            elif kind in ("section", "mutual"):
+    for m in SCOPE_OR_DECL_RE.finditer(text):
+        if m.group("namespace"):
+            scopes.extend(name_components(m.group("namespace_name")))
+            continue
+        if kind := m.group("scope"):
+            parts = name_components(m.group("scope_name") or "")
+            if kind in ("section", "mutual"):
                 scopes.extend([None] * max(1, len(parts)))
             else:
                 del scopes[len(scopes) - min(len(scopes), max(1, len(parts))):]
             continue
-        if m := DECL_NAME_RE.match(line):
-            name = m.group(1)
-            if name.startswith("_root_."):
-                full = name[len("_root_."):]
-            else:
-                full = ".".join([s for s in scopes if s] + [name])
-            if full.replace("«", "").replace("»", "") == DELETED_IR_TYPE:
-                findings.append(
-                    Finding(
-                        level="ERROR",
-                        path=rel,
-                        line=line_no,
-                        message=(
-                            f"defines `{DELETED_IR_TYPE}`, the operation type of the deleted "
-                            "op-tagged IR"
-                        ),
-                    )
+        name = name_components(m.group("name"))
+        if name[:1] == ["_root_"]:
+            full = name[1:]
+        else:
+            full = [s for s in scopes if s] + name
+        if full == deleted:
+            findings.append(
+                Finding(
+                    level="ERROR",
+                    path=rel,
+                    line=text.count("\n", 0, m.start("declaration")) + 1,
+                    message=(
+                        f"defines `{DELETED_IR_TYPE}`, the operation type of the deleted "
+                        "op-tagged IR"
+                    ),
                 )
+            )
     return findings
 
 
@@ -483,29 +497,38 @@ def header_imports(src: str, rel: str, text: str) -> tuple[list[ImportEdge], lis
     other token. `text` must have its comments and strings masked. Fails closed: the second
     result lists what it cannot read, a name after `import` that is not a plain dotted ASCII
     name (escaped `«»` parts, other characters, a token glued to the name) and any line after
-    the header that starts with an `import` command."""
+    the header that starts with an `import` command. The dependency checks and the duplicate-import
+    check of `repo_lint.py` read the imports here."""
     edges: list[ImportEdge] = []
     problems: list[tuple[int, str]] = []
-    public = False
+    words: list[str] = []  # the words so far of the import command being read
+    start = 0  # where that command starts
     expecting = False  # after `import` (and an optional `all`), a module name comes next
     end = len(text)
     for m in re.finditer(r"\S+", text):
         tok = m.group(0)
-        line = text.count("\n", 0, m.start()) + 1
         if expecting:
             if tok == "all":
+                words.append(tok)
                 continue
             if not MODULE_NAME_RE.fullmatch(tok):
+                line = text.count("\n", 0, m.start()) + 1
                 problems.append((line, f"import of `{tok}` is not a plain module name"))
                 end = m.end()
                 break
-            edges.append(ImportEdge(src=src, dst=tok, public=public, path=rel, line=line))
+            edges.append(ImportEdge(
+                src=src, dst=tok, public="public" in words, path=rel,
+                line=text.count("\n", 0, start) + 1, directive=" ".join(words + [tok]),
+                column=start - text.rfind("\n", 0, start)))
+            words = []
             expecting = False
-            public = False
-        elif tok == "import":
-            expecting = True
-        elif tok in HEADER_MODIFIERS:
-            public = public or tok == "public"
+        elif tok in ("public", "meta", "import"):
+            if not words:
+                start = m.start()
+            words.append(tok)
+            expecting = tok == "import"
+        elif tok in ("module", "prelude"):
+            continue
         else:
             end = m.start()
             break
@@ -528,16 +551,21 @@ LIBRARY_ROOTS = (
 LAYER_RANKS = {library: rank for rank, library in enumerate(LIBRARY_ROOTS)}
 # The directories that hold the six libraries.
 SOURCE_DIRECTORIES = ("TorchLean", "TorchLeanExamples", "TorchLeanTest")
-# The files of the CPU core's `@[extern]` declarations, implemented in csrc/cpu/torchlean_tensor.c.
+# The files of the CPU core's `@[extern]` declarations, implemented in the C files of csrc/cpu/: the
+# tensor kernels and the checkpoint writer's file sync in torchlean_tensor.c, and the profiler's
+# thread id and cell in profiler_thread.c.
 TENSOR_NATIVE_FILES = (
     "TorchLean/Tensor/Storage.lean",
     "TorchLean/Tensor/Native/Pointwise.lean",
     "TorchLean/Tensor/Native/Transpose.lean",
+    "TorchLean/NN/Checkpoint/Format.lean",
+    "TorchLean/NN/Profiler/Capture.lean",
 )
-TENSOR_NATIVE_SOURCE = "csrc/cpu/torchlean_tensor.c"
+CPU_NATIVE_SOURCES = ("csrc/cpu/torchlean_tensor.c", "csrc/cpu/profiler_thread.c")
 CUDA_STUB_SOURCE = "csrc/libtorch/unavailable.c"
-CUDA_SOURCES = ("csrc/libtorch/torchlean.cpp", "csrc/libtorch/conv_pool.cpp",
-                "csrc/libtorch/tree.cpp")
+CUDA_SOURCES = tuple(f"csrc/libtorch/{name}.cpp" for name in (
+    "buffer", "controls", "kernels", "torchlean", "matmul", "losses", "conv_pool", "tree", "replay",
+    "replay_capture", "replay_launch"))
 LEAN_PACKAGE = "TorchLean"
 # The library check, a file that is not a module: `scripts/lake.sh lint` runs it with `lean` once
 # the libraries are built. A chain of its imports must reach every module of the six libraries but
@@ -564,8 +592,6 @@ DECLARATION_KEYWORDS = {"def", "opaque", "abbrev", "theorem", "instance", "axiom
 DECLARATION_MODIFIERS = COMMAND_MODIFIERS | {
     "protected", "partial", "unsafe", "nonrec", "scoped", "local",
 }
-NAME_PART_RE = r"(?:«[^»\n]*»|[^\W\d][\w'!?₀-₉ₐ-ₜᵢ-ᵪ]*)"
-DECLARATION_NAME_RE = re.compile(NAME_PART_RE + r"(?:\." + NAME_PART_RE + r"|\.\d+)*")
 OPENING_BRACKETS = "([{⦃⟨"
 CLOSING_BRACKETS = ")]}⦄⟩"
 EXTERN_RE = re.compile(r"\bextern\b")
@@ -1019,11 +1045,14 @@ def _c_preprocess(path: pathlib.Path) -> str:
 
 
 def c_exports(path: pathlib.Path) -> dict[str, tuple[bool, int]]:
-    """symbol -> (weak, parameter count) of the `LEAN_EXPORT` functions of a C/C++ file."""
+    """symbol -> (weak, parameter count) of the `LEAN_EXPORT` functions that a C/C++ file defines.
+    Declarations do not count: every backend source declares the whole ABI (`abi.h`)."""
     text = _c_preprocess(path)
     exports: dict[str, tuple[bool, int]] = {}
     for m in C_EXPORT_RE.finditer(text):
-        args, _ = _c_call_arguments(text, m.end() - 1)
+        args, end = _c_call_arguments(text, m.end() - 1)
+        if not text[end:].lstrip().startswith("{"):
+            continue
         arity = 0 if args in ([""], ["void"]) else len(args)
         weak = bool(m.group(1)) or "TORCHLEAN_WEAK" in m.group(0)
         exports[m.group(2)] = (weak, arity)
@@ -1175,7 +1204,7 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
         else:
             for line, symbol in attributes:
                 error(rel, line, f"`extern \"{symbol}\"` outside TorchLean/CUDA/ and the "
-                                 f"Tensor native modules")
+                                 f"CPU native modules")
 
     # Rule 2: what Lake's globs compile.
     findings.extend(lakefile_findings(root))
@@ -1198,7 +1227,7 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
                                                 "directory, which Lake's globs compile"))
 
     # Rule 4: each extern set agrees with its C sources.
-    missing = [name for name in (TENSOR_NATIVE_SOURCE, CUDA_STUB_SOURCE, *CUDA_SOURCES)
+    missing = [name for name in (*CPU_NATIVE_SOURCES, CUDA_STUB_SOURCE, *CUDA_SOURCES)
                if not (root / name).is_file()]
     for name in missing:
         error(name, 1, f"native source `{name}` is missing")
@@ -1206,7 +1235,11 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
         stub = c_exports(root / CUDA_STUB_SOURCE)
         libtorch = {symbol: export for name in CUDA_SOURCES
                     for symbol, export in c_exports(root / name).items()}
-        cpu = c_exports(root / TENSOR_NATIVE_SOURCE)
+        cpu, source_of = {}, {}
+        for name in CPU_NATIVE_SOURCES:
+            for symbol, export in c_exports(root / name).items():
+                cpu[symbol], source_of[symbol] = export, name
+        cpu_sources = " or ".join(CPU_NATIVE_SOURCES)
         for symbol in sorted(set(cuda) - set(stub)):
             error(cuda[symbol].path, cuda[symbol].line,
                   f"CUDA extern `{symbol}` has no export in {CUDA_STUB_SOURCE}")
@@ -1218,21 +1251,21 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
         strong = {symbol for symbol, (weak, _) in cpu.items() if not weak}
         for symbol in sorted(set(tensor) - strong):
             error(tensor[symbol].path, tensor[symbol].line,
-                  f"Tensor extern `{symbol}` has no LEAN_EXPORT in {TENSOR_NATIVE_SOURCE}")
+                  f"CPU extern `{symbol}` has no LEAN_EXPORT in {cpu_sources}")
         for symbol in sorted(strong - set(tensor)):
-            error(TENSOR_NATIVE_SOURCE, 1,
-                  f"export `{symbol}` has no extern in the Tensor native modules")
+            error(source_of[symbol], 1,
+                  f"export `{symbol}` has no extern in the CPU native modules")
         boxed = {lean_symbol(LEAN_PACKAGE, ext.name, boxed=True): ext for ext in tensor.values()}
         for symbol, (weak, arity) in sorted(cpu.items()):
             if not weak or not symbol.startswith(f"lp_{LEAN_PACKAGE}_"):
                 continue
             ext = boxed.get(symbol)
             if ext is None:
-                error(TENSOR_NATIVE_SOURCE, 1, f"weak wrapper `{symbol}` matches no extern "
-                                               f"declaration of the Tensor native modules")
+                error(source_of[symbol], 1, f"weak wrapper `{symbol}` matches no extern "
+                                            f"declaration of the CPU native modules")
             elif ext.arity != arity:
-                error(TENSOR_NATIVE_SOURCE, 1, f"weak wrapper `{symbol}` takes {arity} "
-                                               f"parameters; `{ext.name}` has {ext.arity}")
+                error(source_of[symbol], 1, f"weak wrapper `{symbol}` takes {arity} "
+                                            f"parameters; `{ext.name}` has {ext.arity}")
 
     # Rule 5: a chain of imports from the library check reaches every module of the six libraries
     # but the roots of executables.

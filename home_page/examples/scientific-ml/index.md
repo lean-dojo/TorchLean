@@ -2,47 +2,58 @@
 title: Scientific ML
 ---
 
-Suppose we know the starting state of a fluid and want to predict its state later on. A Fourier
-neural operator can learn that map from simulated solutions. A physics-informed network gives
-us another option when we have an equation and boundary conditions. We'll train one of each
-in Lean and use the PINN checkers to examine residuals and exported data.
+This page covers two standard ways of training a neural network for a differential equation, both
+run in TorchLean. A Fourier neural operator (FNO) learns the solution operator of Burgers' equation
+from simulated solutions. A physics-informed neural network (PINN) learns a solution of a Poisson
+problem from the equation and its boundary conditions alone. A third part describes separate Lean
+checkers for exported PDE residuals and datasets, and what their results establish.
 
-## The Problem
+## Burgers' Equation
 
-We'll start with Burgers' equation, a standard nonlinear PDE benchmark. In viscous form:
+Burgers' equation is a standard nonlinear PDE benchmark. In viscous form,
 
 $$
-  u_t + u\,u_x = \nu u_{xx}.
+  u_t + u\,u_x = \nu u_{xx},
 $$
 
-Its solution is a scalar field $u(x,t)$. The nonlinear term $u\,u_x$ transports features through
-the domain, while the viscosity term $\nu u_{xx}$ smooths them. The FNO learns how a whole field
-evolves, from the initial condition $u_0(x)$ to the later field $u(x,T)$. In the PINN example, we
-train a candidate solution $u_\theta(x,t)$ by evaluating its PDE residual at sampled points.
+where the solution is a scalar field $u(x,t)$. The nonlinear term $u\,u_x$ transports features
+through the domain, while the viscosity term $\nu u_{xx}$ smooths them. A model of this equation
+has to learn a time evolution, not a static regression label, which makes Burgers a compact
+benchmark for scientific ML.
 
-For our FNO, we'll pair each initial condition with the solution at a later time:
+There are two common neural approaches.
+
+An operator-learning model sees examples of whole functions: given an initial condition $u_0(x)$,
+it learns to predict a later field $u(x,T)$. The FNO below follows that setup.
+
+A physics-informed model represents a candidate solution $u_\theta(x,t)$ and measures how well it
+satisfies the PDE residual at sampled points. The PINN-style checking path applies when the object
+to check is a residual, a bound or a certificate attached to the PDE, in addition to the predicted
+field.
+
+For the FNO, each initial condition is paired with the solution at a later time:
 
 $$
   \text{input } a = u_0(x),
   \qquad
-  \text{target } u = u(x,T).
+  \text{target } u = u(x,T),
 $$
 
-So the learned object is a map between functions:
+so the learned object is a map between functions,
 
 $$
   \mathcal{G}_\theta : u_0(x) \mapsto u(x,T).
 $$
 
 In the public `burgers_data_R10.mat` file used by many FNO tutorials, the field `a` stores the
-initial conditions and the field `u` stores the final solution trajectories. Our data script
-downloads or reads the `.mat` file, chooses a grid resolution, selects train/test rows and writes
-`.npy` tensors, which TorchLean then loads for training.
+initial conditions and the field `u` stores the final solutions. The data script downloads or reads
+the `.mat` file, chooses a grid resolution, selects train and test rows and writes `.npy` tensors,
+which TorchLean then loads for training.
 
-## The Architecture
+## Fourier Neural Operators
 
-An FNO is built for operator learning. Instead of only applying local dense layers pointwise, it also
-mixes information globally through Fourier modes. A simplified FNO block looks like:
+An FNO mixes information globally through Fourier modes, in addition to local pointwise layers. A
+simplified FNO block is
 
 $$
   v_{k+1}(x)
@@ -57,12 +68,13 @@ $$
 
 In this block:
 
-- the pointwise term $Wv_k(x)$ handles local channel mixing,
-- the spectral term keeps a small number of Fourier modes and learns how those modes should evolve,
+- the pointwise term $Wv_k(x)$ mixes channels locally,
+- the spectral term keeps a fixed set of Fourier modes and learns a linear map on them,
 - the activation $\sigma$ makes the block nonlinear,
-- repeating the block gives a compact model for the map from the initial field to the final field.
+- a stack of blocks between a pointwise lift and a pointwise projection maps the initial field to
+  the final field.
 
-We'll keep the model small enough to inspect:
+The example model is small:
 
 ```text
 grid   = 32
@@ -71,17 +83,19 @@ modes  = 8
 blocks = 1
 ```
 
-CPU execution transforms each spatial axis with dense real-split DFT matrices. CUDA
-uses Lean composition of FFT, frequency mixing, and inverse FFT through LibTorch numerical
-primitives. TorchLean also composes the local reverse calculation and owns the tape's saved buffers.
+With `modes = 8`, the spectral mask keeps the Fourier coefficients below 8 and those at least
+`32 - 8`, 16 of the 32. The Burgers data are real-valued, so the Fourier arithmetic is real-split,
+with separate real and imaginary tensors. CPU and GPU runs use the same full-spectrum model and
+spectral parameter layout. Eager CUDA execution computes the transforms with cuFFT, and the other
+interpreters use the per-axis rules `Tensor.rfft` and `Tensor.irfft`.
 
-## Data preparation and training
+## Data and Training APIs
 
-Python downloads and converts the data and plots the prediction CSV. In Lean, we load the tensors,
-construct the model and train it. Here are the relevant APIs:
+Python downloads and converts the data and plots the prediction CSV. Lean loads the tensors,
+constructs the model and trains it. The relevant APIs are:
 
 <div class="workflow-list">
-  <a href="{{ '/blueprint/Building-Models/From-Files-To-Typed-Minibatches/' | relative_url }}">
+  <a href="{{ '/blueprint/Machine-Learning-and-Training/Data-and-Loaders/' | relative_url }}">
     <span>01</span>
     <strong>Typed data loading</strong>
     <em>The <code>.npy</code> arrays become fixed-shape supervised samples: one grid input, one grid target.</em>
@@ -91,10 +105,10 @@ construct the model and train it. Here are the relevant APIs:
     <strong>Model shape contract</strong>
     <em>The FNO config fixes the grid, channel width, Fourier modes, block count, and parameter shapes.</em>
   </a>
-  <a href="{{ '/blueprint/Floating-Point-and-Native-Boundaries/From-A-Tensor-Operation-To-A-GPU-Kernel/' | relative_url }}">
-    <span>03</span> <strong>Runtime boundary</strong> <em>Lean composes the spectral layer and its
-    reverse calculation. LibTorch supplies numerical primitives, and TorchLean owns the tape and
-    saved buffers.</em>
+  <a href="{{ '/blueprint/GPU-Execution-and-Kernel-Generation/GPU-Execution/' | relative_url }}">
+    <span>03</span> <strong>Execution</strong> <em>The same spectral layer runs through cuFFT in
+    eager CUDA execution and through the <code>Tensor.rfft</code> and <code>Tensor.irfft</code>
+    rules on the other interpreters.</em>
   </a>
   <a href="{{ '/examples/verification/' | relative_url }}">
     <span>04</span>
@@ -103,9 +117,9 @@ construct the model and train it. Here are the relevant APIs:
   </a>
 </div>
 
-## Run The FNO Example
+## Training the FNO
 
-First, let's prepare a small training and test split:
+First, prepare a small training and test split:
 
 ```bash
 python3 TorchLeanExamples/Data/prepare_fno1d_burgers.py \
@@ -122,13 +136,15 @@ data/real/fno/burgers_test_y.npy
 data/real/fno/burgers_meta.json
 ```
 
-Build TorchLean with CUDA support:
+Build TorchLean with CUDA support. On an AMD GPU, swap `-Kcuda=true` for `-Krocm=true` and use a
+ROCm build of torch ([AMD ROCm]({{ '/installation/#amd-rocm' | relative_url }})). The trainer
+commands keep `--device cuda` there too, since ROCm's torch shows the GPU as a `cuda` device:
 
 ```bash
 scripts/lake.sh -Kcuda=true build
 ```
 
-With the data ready, we can run the trainer:
+With the data ready, run the trainer:
 
 ```bash
 scripts/lake.sh -Kcuda=true exe torchlean fno1d_burgers \
@@ -139,20 +155,20 @@ scripts/lake.sh -Kcuda=true exe torchlean fno1d_burgers \
   --log data/real/fno/trainlog.json
 ```
 
-For a short run that exercises the same path:
+A short run exercises the same path:
 
 ```bash
 scripts/lake.sh -Kcuda=true exe torchlean fno1d_burgers \
   --device cuda --steps 50 --log false
 ```
 
-The command prints the device path, grid/model constants, train/test rows, and loss reports. With
-the default artifact paths, it also writes:
+The command prints the device path, grid and model constants, train and test rows, and loss
+reports. With the default artifact paths, it also writes:
 
 - `trainlog.json`: train/test MSE history with run metadata,
 - `predictions.csv`: one held-out input, target final field, and predicted final field.
 
-Let's plot the saved prediction beside its target:
+To plot the saved prediction beside its target:
 
 ```bash
 python3 TorchLeanExamples/Data/plot_fno1d_burgers.py \
@@ -162,20 +178,39 @@ python3 TorchLeanExamples/Data/plot_fno1d_burgers.py \
 Source entrypoint:
 [`TorchLeanExamples.Models.Operators.FNOBurgers`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Models/Operators/FNOBurgers.lean).
 
-## What To Look For
+## Evaluating the FNO
 
-Compare the training and held-out MSE in the loss log. A falling training loss alone does not tell
-you how well the operator predicts a new initial condition. Plot the prediction CSV to compare its
+The loss log records both training and held-out MSE. A falling training loss alone says little
+about how well the operator predicts a new initial condition, and the prediction CSV compares the
 predicted final field with the held-out target.
 
 These measurements evaluate the trained FNO. The PINN checks below concern separate residual
 expressions and datasets, so they don't certify this FNO training run.
 
-## Train a PINN in Lean
+## A PINN for a Poisson Problem
 
-Now let's train from an equation, not simulated solution pairs. We'll solve $u''(x)=-2$ on $[-1,1]$
-with $u(-1)=u(1)=0$, using a tanh MLP. We train on five interior collocation points and the two
-boundary points, without using samples of the exact solution $1-x^2$ as targets.
+The second example trains from an equation rather than from simulated solution pairs. The problem
+is
+
+$$
+  u''(x) = -2 \quad \text{on } [-1,1], \qquad u(-1) = u(1) = 0,
+$$
+
+whose exact solution is $1 - x^2$. A tanh MLP with one hidden layer of width 8 represents the field
+$u_\theta$. Training never sees samples of the exact solution. It minimizes
+
+$$
+  \mathcal{L}(\theta)
+    = \frac{1}{10}\sum_{i=1}^{5} r_i^2 + \frac{1}{4}\sum_{j=1}^{2} b_j^2,
+  \qquad
+  r_i = u_\theta''(x_i) + 2,
+  \qquad
+  b_j = u_\theta(\pm 1),
+$$
+
+half the mean squared equation residual at the five collocation points
+$x_i \in \{-0.8, -0.4, 0, 0.4, 0.8\}$ plus half the mean squared boundary residual, with plain SGD
+at learning rate `0.01`.
 
 From the repository root:
 
@@ -187,19 +222,20 @@ That's a one-step runtime check. Omit `1` for the example's 1,500-step training 
 positional argument, not a `--steps` flag). The command prints the initial and final residual
 objective, intermediate losses every 50 steps, and predictions beside the exact solution.
 
-`autograd.model.derivative` computes coordinate derivatives, and passing the same direction twice
-computes the second derivative used by the residual. `autograd.model.derivativeVJP` propagates the
-residual's cotangent through that derivative to the model parameters, and `nn.sgdStep` uses the
-resulting gradient to update the same typed model state.
+`autograd.Model.derivative` computes coordinate derivatives, and passing the same direction twice
+computes the second derivative used by the residual. `autograd.Model.derivativeBackward` pulls the
+cotangent $r_i/5$ back through that second derivative to the model parameters, `autograd.Model.vjp`
+pulls $b_j/2$ back through the field, and `nn.sgdStep` uses the resulting gradient to update the
+same typed model state.
 
 These sampled residuals and prediction comparisons are diagnostics, not a uniform PDE certificate.
 For the complete example, see
 [`TorchLeanExamples.Models.Operators.PINNPoisson`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Models/Operators/PINNPoisson.lean).
 
-## PINN-Style Checks
+## Residual and Dataset Checks
 
-For the remaining checks, we'll return to Burgers' equation. Given a candidate solution
-$u_\theta(x,t)$, we can form its PDE residual:
+The remaining checks return to Burgers' equation. Given a candidate solution $u_\theta(x,t)$, its
+PDE residual is
 
 $$
   r_\theta(x,t)
@@ -216,16 +252,16 @@ of the native training example above. Python can produce compact weights, PDE de
 dataset samples, and Lean reloads those artifacts and checks the residual or dataset conditions.
 
 The bundled `pinn_cert.json` in `TorchLeanExamples/Verification/PINN` demonstrates the simpler
-residual $u_{xx}$ with fixed seed weights, not a trained Burgers solution. `pinn-cert` recomputes
-bounds for those built-in weights, but it doesn't load the JSON's `model.weights` or validate its
-`domain` metadata. We can run it without regenerating the certificate or training a model. Its
+residual $u_{xx}$ with fixed seed weights, not a trained Burgers solution. `pinn-cert` loads those
+weights from the JSON's `model` entry, checks that every sample point lies in `pinn.domain`, and
+recomputes the bounds. It runs without regenerating the certificate or training a model. Its
 derivative-residual interval is roughly $[-25.65,25.65]$: matching those bounds checks replay, not
 that the residual is close to zero.
 
 `sample_dataset_1d.json` is a small illustrative dataset for the space-time path. Its labels are
 not certified PDE solutions.
 
-Let's start with the small bundled examples:
+The small bundled examples run with:
 
 ```bash
 python3 TorchLeanExamples/Verification/PINN/export_pinn_cert.py
@@ -234,7 +270,7 @@ scripts/lake.sh exe verify -- pinn-cli -- "u_t + u*u_x - 0.01*u_xx" 0.0 0.5 0.01
 scripts/lake.sh exe verify -- pinn-dataset-check
 ```
 
-For a Burgers-style training/export path on the Python side:
+For a Burgers-style training and export path on the Python side:
 
 ```bash
 python3 TorchLeanExamples/Verification/PINN/train_pinn.py evolution \
@@ -255,15 +291,16 @@ selects `tanh`, while malformed metadata and unsupported names reject the checkp
 checks the name, but it can't establish that the name matches the model that produced the weights.
 
 Certificates require a `pinn.pde` residual expression, such as `"uxx"` for $u_{xx}=0$.
-Missing, null, or non-string expressions are rejected. Write the residual, not an equation.
+Missing, null, or non-string expressions are rejected. The field holds the residual, not an
+equation.
 
 The three commands check different objects. `pinn-cert` recomputes the compact certificate's
 residual intervals and compares them with the exported values. `pinn-cli` bounds a residual
 expression over a small box, and the PDE parser accepts both compact names such as `uxx` and
 subscript-style names such as `u_xx` and `u_t`, with `t` treated as the second input axis.
-`pinn-dataset-check` is separate: it checks whether initial, boundary, and supervised data values
-are contained in the network output intervals. By default the dataset command is diagnostic and
-prints contained/missed counts, so add `--strict` when misses should make the command fail.
+`pinn-dataset-check` checks whether initial, boundary, and supervised data values are contained in
+the network output intervals. By default the dataset command is diagnostic and prints
+contained/missed counts. With `--strict`, misses make the command fail.
 
 ## Related Sources
 

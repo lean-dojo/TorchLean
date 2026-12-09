@@ -46,7 +46,7 @@ equations whose recursive calls use the predecessor and unchanged parameters. Th
 a literal below `2^64` or a `UInt64.toNat` expression. A proved recurrence bridge runs the
 function on the loop backend and keeps its read failures and arithmetic order.
 -/
-scoped syntax (name := programStx) "Program.of " term : term
+scoped syntax (name := programOfStx) "Program.of " term : term
 
 end TorchLean.Kernel
 
@@ -58,7 +58,7 @@ open Lean Lean.Meta Lean.Elab
 open Lean.Elab.Term hiding mkConst
 
 /-- Local source variables, newest first, with their expression-language types. -/
-abbrev Context := List (Lean.Expr × Ty)
+abbrev Scope := List (Lean.Expr × Ty)
 
 /-- The recognition monad. Its state collects the bridge theorems for recursive definitions found
 in the source. -/
@@ -169,7 +169,7 @@ def typeExpr : Ty → Lean.Expr
   | .index => mkConst ``Ty.index
   | .predicate => mkConst ``Ty.predicate
 
-private def contextExpr (ctx : Context) : MetaM Lean.Expr :=
+private def contextExpr (ctx : Scope) : MetaM Lean.Expr :=
   mkListLit (mkConst ``Ty) (ctx.map fun entry => typeExpr entry.2)
 
 private def valueType (α : Lean.Expr) (type : Lean.Expr) : MetaM Ty := do
@@ -178,7 +178,7 @@ private def valueType (α : Lean.Expr) (type : Lean.Expr) : MetaM Ty := do
   if ← isDefEq type (mkConst ``Bool) then return .predicate
   throwError "Program.of: unsupported local type {type}; expected the scalar type, UInt64, or Bool"
 
-private def address (ctx : Context) (value : Lean.Expr) : MetaM Lean.Expr := do
+private def address (ctx : Scope) (value : Lean.Expr) : MetaM Lean.Expr := do
   match ctx with
   | [] => throwError "Program.of: unbound source variable {value}"
   | (entry, type) :: rest =>
@@ -190,7 +190,7 @@ private def address (ctx : Context) (value : Lean.Expr) : MetaM Lean.Expr := do
 
 /-- Translate a source term into an `Expr` within a finite traversal budget. Recursive definitions
 are never unfolded: each is recognized as a recurrence or rejected. -/
-def reify (α read : Lean.Expr) (ctx : Context) (type : Ty) :
+def reify (α read : Lean.Expr) (ctx : Scope) (type : Ty) :
     Nat → Lean.Expr → ReifyM Lean.Expr
   | 0, _ => throwError "Program.of: source exceeds the expression traversal limit"
   | fuel + 1, source => do
@@ -266,9 +266,12 @@ def reify (α read : Lean.Expr) (ctx : Context) (type : Ty) :
     let comparisonSource := if name == some ``decide then args[0]! else source
     let comparisonArgs := comparisonSource.getAppArgs
     let comparisonName := comparisonSource.getAppFn.constName?
-    let comparisons := [( ``BEq.beq, "eq"), (``Eq, "eq"), (``LT.lt, "lt"), (``LE.le, "le")]
+    -- `x > y` and `x ≥ y` are `y < x` and `y ≤ x`, so they read with their operands swapped.
+    let comparisons := [(``BEq.beq, "eq", false), (``Eq, "eq", false), (``LT.lt, "lt", false),
+      (``LE.le, "le", false), (``GT.gt, "lt", true), (``GE.ge, "le", true)]
     if type == .predicate then
-      if let some (_, op) := comparisons.find? fun entry => comparisonName == some entry.1 then
+      if let some (_, op, swap) :=
+          comparisons.find? fun entry => comparisonName == some entry.1 then
         let x := comparisonArgs[comparisonArgs.size - 2]!
         let y := comparisonArgs.back!
         let inputType ← valueType α (← inferType x)
@@ -277,6 +280,7 @@ def reify (α read : Lean.Expr) (ctx : Context) (type : Ty) :
           return ← reify α read ctx .predicate fuel x
         unless inputType == .scalar || inputType == .index do
           throwError "Program.of: comparisons require scalar or index operands"
+        let (x, y) := if swap then (y, x) else (x, y)
         return ← construct (if inputType == .scalar then ``Expr.compare else ``Expr.indexCompare)
           #[mkConst ((``Compare).str op), ← reify α read ctx inputType fuel x,
             ← reify α read ctx inputType fuel y]
@@ -329,6 +333,9 @@ def reify (α read : Lean.Expr) (ctx : Context) (type : Ty) :
           ← reify α read ctx type fuel args.back!]
     if name == some ``Neg.neg && type == .scalar then
       return ← construct ``Expr.neg #[← reify α read ctx type fuel args.back!]
+    if name == some ``FMA.fma && type == .scalar && args.size == 5 then
+      return ← construct ``Expr.fma #[← reify α read ctx type fuel args[2]!,
+        ← reify α read ctx type fuel args[3]!, ← reify α read ctx type fuel args[4]!]
     if type == .scalar then
       if let some (lowered, bridge) ← recurrence? α source then
         let bridgeType ← inferType bridge
@@ -405,10 +412,6 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
         throwError "Program.of: expected TorchLean.Kernel.Reader"
       pure args[1]!
     let scalar ← instantiateMVars (← synthInstance (← mkAppM ``Scalar #[α]))
-    unless [``instScalarFloat32, ``instScalarFloat, ``instScalarConfigured].contains
-        (scalar.getAppFn.constName?.getD Name.anonymous) do
-      throwError "Program.of: GPU execution requires TorchLean's named scalar instance; \
-        custom or variable scalar implementations must use CPU execution"
     unless ← isDefEq (← inferType read) (← mkAppM ``Reader #[α]) do
       throwError "Program.of: the first argument must be TorchLean.Kernel.Reader"
     let resultType ← mkAppM ``Except #[mkConst ``Kernel.Error, α]
@@ -434,17 +437,24 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
               Lean.Elab.Tactic.withoutRecover do
                 Lean.Elab.Tactic.evalTactic (← `(tactic| (
                   dsimp only [Scalar.arithmetic, instScalarConfigured, Arithmetic.ofOps]
-                  congr 1
-                  funext operation x y
-                  cases operation <;>
-                    simp only [FloatLib.Floats.ExecFloat.Proof.add_notation_eq_spec,
-                      FloatLib.Floats.ExecFloat.Proof.sub_notation_eq_spec,
-                      FloatLib.Floats.ExecFloat.Proof.mul_notation_eq_spec,
-                      FloatLib.Floats.ExecFloat.Proof.div_notation_eq_spec,
-                      FloatLib.Floats.ExecFloat.Spec.add, FloatLib.Floats.ExecFloat.Spec.sub,
-                      FloatLib.Floats.ExecFloat.Spec.mul, FloatLib.Floats.ExecFloat.Spec.div,
-                      FloatLib.Floats.ExecFloat.Add.spec, FloatLib.Floats.ExecFloat.Sub.spec,
-                      FloatLib.Floats.ExecFloat.Mul.spec, FloatLib.Floats.ExecFloat.Div.spec] <;>
+                  congr 1 <;> first
+                  | funext operation x y
+                    cases operation <;>
+                      simp only [FloatLib.Floats.ExecFloat.Proof.add_notation_eq_spec,
+                        FloatLib.Floats.ExecFloat.Proof.sub_notation_eq_spec,
+                        FloatLib.Floats.ExecFloat.Proof.mul_notation_eq_spec,
+                        FloatLib.Floats.ExecFloat.Proof.div_notation_eq_spec,
+                        FloatLib.Floats.ExecFloat.Spec.add, FloatLib.Floats.ExecFloat.Spec.sub,
+                        FloatLib.Floats.ExecFloat.Spec.mul, FloatLib.Floats.ExecFloat.Spec.div,
+                        FloatLib.Floats.ExecFloat.Add.spec, FloatLib.Floats.ExecFloat.Sub.spec,
+                        FloatLib.Floats.ExecFloat.Mul.spec,
+                        FloatLib.Floats.ExecFloat.Div.spec] <;>
+                      rfl
+                  | funext x y z
+                    simp only [FMA.fma, configuredBinaryFMA,
+                      FloatLib.Floats.Formats.BinaryInterchange.Configured.Spec.fma,
+                      FloatLib.Floats.ExecFloat.Proof.fma_eq_spec,
+                      FloatLib.Floats.ExecFloat.Spec.fma, FloatLib.Floats.ExecFloat.Fma.spec]
                     rfl)))
             unless remaining.isEmpty do throwError "arithmetic specifications differ"
             -- Sealed as a theorem, so depth specialization applies the certificate without
@@ -455,10 +465,14 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
             throwError "Program.of: source arithmetic differs from the selected GPU arithmetic; \
               use CPU execution for overridden operations"
       let native ← mkExpectedTypeHint native nativeType
-      let evaluation ← mkAppM ``evaluate #[arithmetic, expression, read, index]
+      let evaluation ← mkAppM ``Expr.evalAt #[arithmetic, expression, read, index]
       let equality ← mkEq evaluation body
-      -- Recursive equations provide the proof without speculative definitional evaluation.
-      let defeq ← if bridges.isEmpty then isDefEq evaluation body else pure false
+      -- Recursive equations provide the proof without speculative definitional evaluation. A
+      -- branch on a lane value is not definitionally its `cond`, and the failing check can take
+      -- exponential time in nested branches, so branching source goes straight to the proof.
+      let defeq ← if bridges.isEmpty && (body.find? (·.isAppOf ``ite)).isNone then
+          isDefEq evaluation body
+        else pure false
       let evidence ← if defeq then
           mkExpectedTypeHint (← mkEqRefl evaluation) equality
         else do
@@ -466,17 +480,19 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
           let bridges ← bridges.mapM fun bridge => do
             let term ← exprToSyntax bridge
             `(Parser.Tactic.simpLemma| $term:term)
-          -- Lookup lemmas keep dependent environments and captured scalar values opaque.
+          -- Lookup lemmas keep dependent environments and captured scalar values opaque. Branches
+          -- are split rather than distributed with `apply_ite`, which takes `ite p a` for its
+          -- function on `if p then a else if q then b else c` and never stops rewriting.
           let remaining ← withTransparency .reducible <| Lean.Elab.Tactic.run goal.mvarId! do
             Lean.Elab.Tactic.evalTactic (← `(tactic|
               simp only
-                [evaluate, Expr.eval, Env.get_output, Env.get_push_zero, Env.get_push_succ,
+                [Expr.evalAt, Expr.eval, Env.get_output, Env.get_push_zero, Env.get_push_succ,
                 Arithmetic.ofOps,
-                Compare.index, IndexOp.eval, Bind.bind, Pure.pure,
+                Compare.isTrueForIndices, IndexOp.eval, Bind.bind, Pure.pure,
                 Except.instMonad, Except.bind, Except.pure, BEq.beq, instBEqOfDecidableEq,
-                Bool.cond_decide, apply_ite, $[$bridges],*] <;>
+                Bool.cond_decide, Bool.cond_eq_ite, $[$bridges],*] <;>
                 repeat' first
-                | simp_all [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le]
+                | simp_all [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, ite_eq_iff']
                 | split
                 | omega))
           unless remaining.isEmpty do
@@ -484,8 +500,14 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
             throwError "Program.of: could not certify source equivalence; {diagnostic}"
           instantiateMVars goal
       let evidence ← mkExpectedTypeHint evidence equality
+      -- Carry the certificate along `native` to the arithmetic of the scalar type.
+      let motive ← withLocalDeclD `arithmetic arithmeticType fun A => do
+        mkLambdaFVars #[A] (← mkEq (← mkAppM ``Expr.evalAt #[A, expression, read, index]) body)
+      let deviceEquality ←
+        mkEq (← mkAppM ``Expr.evalAt #[deviceArithmetic, expression, read, index]) body
+      let evidence ← mkExpectedTypeHint (← mkEqNDRec motive evidence native) deviceEquality
       let proof ← mkLambdaFVars locals evidence
-      let proofType ← mkForallFVars locals equality
+      let proofType ← mkForallFVars locals deviceEquality
       -- Seal before literal-depth specialization, so later elaboration applies the universal
       -- certificate and kernel conversion never evaluates the recurrence through its body.
       -- Closing over captured let-values avoids checking open proof subterms repeatedly, and
@@ -493,15 +515,15 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
       let proof ← if bridges.isEmpty then pure proof else withTransparency .reducible do
         mkAuxTheorem proofType proof (zetaDelta := true)
           (kind? := (← getMainModule) ++ `_recurrence)
-      let result ← mkAppM ``Program.mk #[scalar, arithmetic, reference, expression, proof, native]
+      let result ← mkAppM ``Program.mk #[scalar, reference, expression, proof]
       if let some expectedType := expectedType? then
         unless ← isDefEq (← inferType result) expectedType do
           throwError "Program.of: expected {expectedType}, produced {← inferType result}"
       return result
 
 /-- The term elaborator for `Program.of`. -/
-@[term_elab Kernel.programStx]
-def programOf : TermElab := fun stx expectedType? => withRef stx do
+@[term_elab Kernel.programOfStx]
+def elabProgramOf : TermElab := fun stx expectedType? => withRef stx do
   let `(Program.of $source:term) := stx | throwUnsupportedSyntax
   checkedProgram source expectedType?
 

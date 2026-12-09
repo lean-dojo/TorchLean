@@ -12,19 +12,25 @@ public import TorchLean.CUDA.Kernel.Emit
 
 CUDA rendering uses numbered temporaries and mutable loop locals, so allocation must keep earlier
 source bindings intact across branch-result copies and repeated loop updates.
-`CUDA.lower_bounds` shows that the allocation counter never decreases and that every
+`Kernel.CUDA.lower_bounds` shows that the allocation counter never decreases and that every
 destination is fresh, and `Statement.eval_frame` that a successful run of statements with fresh
 destinations never overwrites a name allocated before it started. `eval_lower` then proves that
 the named statements give each scoped block's result, checked read errors included, for any
 arithmetic and without reassociation laws.
 
+A loop runs its body at most its unsigned bound times. `Statement.steps_get_eq_iterate` gives those
+steps as an iteration of the step that the body computes on the loop state a projection reads,
+under an invariant. Its case for the whole local state is `Statement.steps_eq_iterate`, and with it
+a loop whose body has defined semantics runs `iterate` for the unsigned bound's count of steps,
+the loop of `Target.Block.eval` (`Statement.eval_loop_eq`).
+
 These theorems are about `Statement.eval`. `denotes_emit` connects them to the rendered text,
-and NVRTC compilation and GPU execution are outside both.
+and the runtime compiler (NVRTC, or hipRTC in a ROCm build) and GPU execution are outside both.
 -/
 
 @[expose] public section
 
-namespace TorchLean.CUDA
+namespace TorchLean.Kernel.CUDA
 
 open Kernel
 
@@ -34,8 +40,9 @@ def Statement.WritesAfter {α : Type} (first : Nat) : Statement α → Prop
   | .assign value => ¬ value.name.Before first
   | .seq firstBlock secondBlock => WritesAfter first firstBlock ∧ WritesAfter first secondBlock
   | .branch name _ yes _ no _ => ¬ name.Before first ∧ WritesAfter first yes ∧ WritesAfter first no
-  | .loop acc counter _ _ body _ =>
-      ¬ acc.Before first ∧ ¬ counter.Before first ∧ WritesAfter first body
+  | .loop counter _ initial body copies =>
+      (∀ p ∈ initial, ¬ p.1.Before first) ∧ (∀ p ∈ copies, ¬ p.1.Before first) ∧
+        ¬ counter.Before first ∧ WritesAfter first body
 
 /-- A name allocated before `m` is also allocated before any `n ≥ m`. -/
 theorem Name.before_mono {t : Ty} {m n : Nat} (name : Name t) (h : m ≤ n)
@@ -55,9 +62,10 @@ theorem Statement.writesAfter_mono {α : Type} {m n : Nat} (statement : Statemen
   | branch name condition yes y no r ihYes ihNo =>
       exact ⟨fun hName => hWrites.1 (Name.before_mono name h hName),
         ihYes hWrites.2.1, ihNo hWrites.2.2⟩
-  | loop acc counter count initial body next ih =>
-      exact ⟨fun hName => hWrites.1 (Name.before_mono acc h hName),
-        fun hName => hWrites.2.1 (Name.before_mono counter h hName), ih hWrites.2.2⟩
+  | loop counter count initial body copies ih =>
+      exact ⟨fun p hp hName => hWrites.1 p hp (Name.before_mono p.1 h hName),
+        fun p hp hName => hWrites.2.1 p hp (Name.before_mono p.1 h hName),
+        fun hName => hWrites.2.2.1 (Name.before_mono counter h hName), ih hWrites.2.2.2⟩
 
 /-- Allocation never decreases the counter, returns a name allocated before the final counter
 and writes only names not allocated before `first`. -/
@@ -89,7 +97,7 @@ theorem lower_bounds {α : Type} {Γ : List Ty} {t : Ty} (block : Target.Block �
         let ((nc, n), nn) := (lower names no).run ny
         first ≤ nn ∧ (Name.temporary first : Name _).Before nn ∧
           Statement.WritesAfter first
-            (.branch (.temporary first) (Atom.lower names.get p) yc y nc n)
+            (.branch (.temporary first) (Atom.map names.get p) yc y nc n)
       have hYes := ihYes names (first + 1) (fun v =>
         Name.before_mono (names.get v) (Nat.le_succ first) (hNames v))
       generalize hY : (lower names yes).run (first + 1) = y at hYes ⊢
@@ -134,8 +142,8 @@ theorem lower_bounds {α : Type} {Γ : List Ty} {t : Ty} (block : Target.Block �
           ((names.push (.temporary (first + 1) : Name .index)).push
             (.temporary first : Name .scalar)) body).run (first + 2)
         first ≤ nb ∧ (Name.temporary first : Name .scalar).Before nb ∧
-          Statement.WritesAfter first (.loop (.temporary first) (.temporary (first + 1))
-            (Atom.lower names.get count) (Atom.lower names.get initial) bc b)
+          Statement.WritesAfter first (.loop (.temporary (first + 1)) (Atom.map names.get count)
+            [(.temporary first, Atom.map names.get initial)] bc [(.temporary first, b)])
       have hActualScope : ∀ {s : Ty} (w : Var _ s),
           ((names.push (.temporary (first + 1) : Name .index)).push
             (.temporary first : Name .scalar)).get w |>.Before (first + 2) := by
@@ -154,9 +162,15 @@ theorem lower_bounds {α : Type} {Γ : List Ty} {t : Ty} (block : Target.Block �
           (.temporary first : Name .scalar)) body).run (first + 2) = b at hBody ⊢
       rcases b with ⟨⟨bc, b⟩, nb⟩
       change first ≤ nb ∧ first < nb ∧
-        (¬ first < first ∧ ¬ first + 1 < first ∧ Statement.WritesAfter first bc)
-      refine ⟨by omega, by omega, by omega, by omega, ?_⟩
-      exact Statement.writesAfter_mono bc (by omega) hBody.2.2
+        ((∀ p ∈ [((.temporary first : Name .scalar), Atom.map names.get initial)],
+            ¬ p.1.Before first) ∧
+          (∀ p ∈ [((.temporary first : Name .scalar), b)], ¬ p.1.Before first) ∧
+          ¬ first + 1 < first ∧ Statement.WritesAfter first bc)
+      refine ⟨by omega, by omega, ?_, ?_, by omega,
+        Statement.writesAfter_mono bc (by omega) hBody.2.2⟩
+      all_goals
+        simp only [List.mem_singleton, forall_eq]
+        exact Nat.lt_irrefl first
 
 /-- A name allocated before `first` and a destination outside that prefix have different CUDA
 spellings. -/
@@ -170,7 +184,7 @@ theorem Name.render_ne_of_before {s t : Ty} {first : Nat} (earlier : Name s) (la
       | index => exact Name.index_ne_temporary n
       | temporary m =>
           intro h
-          have hNumber := Name.temporary_render_inj.mp h
+          have hNumber := (Name.temporary_render_eq h).2
           subst n
           exact hAfter hBefore
 
@@ -191,16 +205,29 @@ theorem Locals.Frame.trans {α : Type} {first : Nat} {a b c : Locals α}
   intro t name h
   rw [hBC _ name h, hAB _ name h]
 
-/-- A successful run of loop steps keeps every local allocated before `first` when the body does
-and the accumulator and counter lie outside that prefix. -/
+/-- Assigning names outside an allocation prefix retains every local in it. -/
+theorem Statement.assignAll_frame {α : Type} (first : Nat) :
+    ∀ (locals : Locals α) (assignments : List (Name .scalar × Atom α Name .scalar)),
+      (∀ p ∈ assignments, ¬ p.1.Before first) →
+      Locals.Frame first locals (Statement.assignAll locals assignments)
+  | _, [], _ => fun _ _ _ => rfl
+  | locals, (name, atom) :: rest, h => by
+      have hTail := assignAll_frame first (locals.set name (atom.eval locals.get)) rest
+        (fun p hp => h p (List.mem_cons_of_mem _ hp))
+      intro t other hOther
+      rw [Statement.assignAll, hTail t other hOther,
+        Locals.get_set_fresh _ _ _ _ hOther (h (name, atom) List.mem_cons_self)]
+
+/-- A successful run of loop steps keeps every local allocated before `first` when the body and
+the step's final `copy` do and the counter lies outside that prefix. -/
 theorem Statement.steps_frame {α : Type} (first : Nat)
     (body : Locals α → ExceptT Error Option (Locals α))
     (hBody : ∀ before after, (body before).run = some (Except.ok (ε := Error) after) →
       Locals.Frame first before after)
-    (acc : Name .scalar) (counter : Name .index) (next : Name .scalar) (count : UInt64)
-    (hAcc : ¬ acc.Before first) (hCounter : ¬ counter.Before first)
+    (copy : Locals α → Locals α) (hCopy : ∀ locals, Locals.Frame first locals (copy locals))
+    (counter : Name .index) (count : UInt64) (hCounter : ¬ counter.Before first)
     (n : Nat) (i : UInt64) (locals after : Locals α)
-    (hResult : (Statement.steps body acc counter next count n i locals).run =
+    (hResult : (Statement.steps body copy counter count n i locals).run =
       some (Except.ok (ε := Error) after)) : Locals.Frame first locals after := by
   induction n generalizing i locals with
   | zero =>
@@ -225,10 +252,10 @@ theorem Statement.steps_frame {α : Type} (first : Nat)
                 change ((body (locals.set counter i)).run >>= _) =
                   some (Except.ok (ε := Error) after) at hResult
                 simp only [hEval] at hResult
-                have hTail : Locals.Frame first (current.set acc (current.get next)) after :=
-                  ih (i + 1) (current.set acc (current.get next)) hResult
+                have hTail : Locals.Frame first (copy current) after :=
+                  ih (i + 1) (copy current) hResult
                 intro t name hName
-                rw [hTail _ name hName, Locals.get_set_fresh _ _ _ _ hName hAcc,
+                rw [hTail _ name hName, hCopy current _ name hName,
                   hBody _ _ hEval _ name hName, Locals.get_set_fresh _ _ _ _ hName hCounter]
       · simp only [Statement.steps, h, ↓reduceIte] at hResult
         change some (Except.ok (ε := Error) locals) = some (Except.ok (ε := Error) after) at hResult
@@ -320,14 +347,20 @@ theorem Statement.eval_frame {α : Type} (arithmetic : Arithmetic α) (read : Re
                   intro t other hName
                   rw [Locals.get_set_fresh _ _ _ _ hName hWrites.1]
                   exact ihYes hWrites.2.1 _ _ hEval _ other hName
-  | loop acc counter count initial body next ih =>
-      -- Setting the accumulator and each step of the body keep the names before `first`.
+  | loop counter count initial body copies ih =>
+      have hCopies : ∀ p ∈ (Statement.copying copies : List (_ × Atom α Name _)),
+          ¬ p.1.Before first := by
+        intro p hp
+        obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hp
+        exact hWrites.2.1 q hq
       have hLoop := steps_frame first (body.eval arithmetic read)
-        (fun before after h => ih hWrites.2.2 before after h) acc counter next
-        (count.eval locals.get) hWrites.1 hWrites.2.1 _ 0
-        (locals.set acc (initial.eval locals.get)) after hResult
+        (fun before after h => ih hWrites.2.2.2 before after h)
+        (fun after => Statement.assignAll after (Statement.copying copies))
+        (fun l => assignAll_frame first l _ hCopies) counter
+        (count.eval locals.get) hWrites.2.2.1 _ 0
+        (Statement.assignAll locals initial) after hResult
       intro t name hName
-      rw [hLoop _ name hName, Locals.get_set_fresh _ _ _ _ hName hWrites.1]
+      rw [hLoop _ name hName, assignAll_frame first locals _ hWrites.1 _ name hName]
 
 /-- A successful projected result comes from a successful unprojected valuation. -/
 theorem exists_eq_ok_of_map {α β : Type} (value : Option (Except Error α)) (f : α → β) (y : β)
@@ -351,22 +384,23 @@ theorem eq_error_of_map {α β : Type} (value : Option (Except Error α)) (f : �
       | error e => simpa [Except.map] using h
       | ok x => cases h
 
-/-- If the body computes `step` on the accumulator and preserves `invariant`, then `n` loop steps
-within the bound compute `iterate step n i`, errors included. -/
-theorem Statement.steps_get_eq_iterate {α : Type}
+/-- If the body computes `step` on the loop state that `project` reads of the locals and
+preserves `invariant`, then `n` loop steps within the bound compute `iterate step n i`, errors
+included. -/
+theorem Statement.steps_get_eq_iterate {α β : Type}
     (body : Locals α → ExceptT Error Option (Locals α))
-    (step : UInt64 → α → Except Error α) (invariant : Locals α → Prop)
-    (acc : Name .scalar) (counter : Name .index) (next : Name .scalar) (count : UInt64)
+    (copy : Locals α → Locals α) (project : Locals α → β)
+    (step : UInt64 → β → Except Error β) (invariant : Locals α → Prop)
+    (counter : Name .index) (count : UInt64)
     (hBody : ∀ i locals, invariant locals →
-      (body (locals.set counter i)).run.map (·.map (·.get next)) =
-        some (step i (locals.get acc)))
+      (body (locals.set counter i)).run.map (·.map fun after => project (copy after)) =
+        some (step i (project locals)))
     (hNext : ∀ i locals after, invariant locals →
-      (body (locals.set counter i)).run = some (.ok after) →
-        invariant (after.set acc (after.get next)))
+      (body (locals.set counter i)).run = some (.ok after) → invariant (copy after))
     (n : Nat) (i : UInt64) (locals : Locals α) (hInvariant : invariant locals)
     (hBound : n + i.toNat ≤ count.toNat) :
-    (Statement.steps body acc counter next count n i locals).run.map
-      (·.map (·.get acc)) = some (iterate step n i (locals.get acc)) := by
+    (Statement.steps body copy counter count n i locals).run.map
+      (·.map project) = some (iterate step n i (project locals)) := by
   induction n generalizing i locals with
   | zero => rfl
   | succ n ih =>
@@ -374,10 +408,10 @@ theorem Statement.steps_get_eq_iterate {α : Type}
         simp only [UInt64.lt_iff_toNat_lt]
         omega
       have hNextBound : n + (i + 1).toNat ≤ count.toNat := by
-        rw [Target.toNat_add_one_of_lt h]
+        rw [UInt64.toNat_add_one_of_lt h]
         omega
       have hCurrent := hBody i locals hInvariant
-      cases hStep : step i (locals.get acc) with
+      cases hStep : step i (project locals) with
       | error error =>
           rw [hStep] at hCurrent
           have hEval := eq_error_of_map _ _ _ hCurrent
@@ -391,11 +425,72 @@ theorem Statement.steps_get_eq_iterate {α : Type}
           simp only [Statement.steps, h, ↓reduceIte, iterate, hStep]
           change (((body (locals.set counter i)).run >>= _).map _) = _
           rw [hEval]
-          change (Statement.steps body acc counter next count n (i + 1)
-            (after.set acc (after.get next))).run.map (·.map (·.get acc)) = _
-          rw [ih (i + 1) (after.set acc (after.get next))
-            (hNext i locals after hInvariant hEval) hNextBound, Locals.get_set, hValue]
+          change (Statement.steps body copy counter count n (i + 1)
+            (copy after)).run.map (·.map project) = _
+          rw [ih (i + 1) (copy after) (hNext i locals after hInvariant hEval) hNextBound, hValue]
           rfl
+
+/-- A defined body gives exactly the remaining source iterations, including their errors: the case
+of `Statement.steps_get_eq_iterate` that reads the whole local state. -/
+theorem Statement.steps_eq_iterate {α : Type}
+    (body : Locals α → ExceptT Error Option (Locals α))
+    (step : Locals α → Except Error (Locals α))
+    (hBody : ∀ locals, (body locals).run = some (step locals))
+    (copy : Locals α → Locals α) (counter : Name .index) (count : UInt64)
+    (n : Nat) (i : UInt64) (locals : Locals α)
+    (hBound : n + i.toNat ≤ count.toNat) :
+    (steps body copy counter count n i locals).run =
+      some (iterate (fun i locals => (step (locals.set counter i)).map copy) n i locals) := by
+  simpa only [Except.map_id, Option.map_id', id] using
+    steps_get_eq_iterate body copy id (fun i locals => (step (locals.set counter i)).map copy)
+      (fun _ => True) counter count (fun i locals _ => by rw [hBody]; rfl)
+      (fun _ _ _ _ _ => trivial) n i locals trivial hBound
+
+/-- A named loop runs `iterate` for the count of its unsigned bound on the whole local state when
+its body has defined semantics: the guard `i < count` stops it after that many steps, and the
+increment below the bound does not wrap (`UInt64.toNat_add_one_of_lt`).
+
+The step may fail with a checked error. The hypothesis excludes only undefined raw arithmetic,
+not failed input reads. Each successful step copies its results into the loop's state locals.
+-/
+theorem Statement.eval_loop_eq {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
+    (counter : Name .index) (count : Atom α Name .index)
+    (initial : List (Name .scalar × Atom α Name .scalar)) (body : Statement α)
+    (copies : List (Name .scalar × Name .scalar))
+    (step : Locals α → Except Error (Locals α))
+    (hBody : ∀ locals, (body.eval arithmetic read locals).run = some (step locals))
+    (locals : Locals α) :
+    ((Statement.loop counter count initial body copies).eval arithmetic read locals).run =
+      some (iterate (fun i locals =>
+        (step (locals.set counter i)).map fun after => assignAll after (copying copies))
+        (count.eval locals.get).toNat 0 (assignAll locals initial)) := by
+  simpa [eval] using steps_eq_iterate (body.eval arithmetic read) step hBody
+    (fun after => assignAll after (copying copies)) counter (count.eval locals.get)
+    (count.eval locals.get).toNat 0 (assignAll locals initial) (by simp)
+
+/-- `Statement.steps_get_eq_iterate` for a loop with one state local `acc`: if, from every state
+that meets `invariant`, the body computes `step` from `acc` into `next` (`hBody`), every successful
+step keeps `invariant` once `next` is copied into `acc` (`hNext`), and `locals` meets it, then `n`
+loop steps from counter `i` with `n + i` within `count` compute `iterate step n i` on `acc`,
+errors included. -/
+theorem Statement.steps_get_eq_iterate_acc {α : Type}
+    (body : Locals α → ExceptT Error Option (Locals α))
+    (step : UInt64 → α → Except Error α) (invariant : Locals α → Prop)
+    (acc : Name .scalar) (counter : Name .index) (next : Name .scalar) (count : UInt64)
+    (hBody : ∀ i locals, invariant locals →
+      (body (locals.set counter i)).run.map (·.map (·.get next)) =
+        some (step i (locals.get acc)))
+    (hNext : ∀ i locals after, invariant locals →
+      (body (locals.set counter i)).run = some (.ok after) →
+        invariant (after.set acc (after.get next)))
+    (n : Nat) (i : UInt64) (locals : Locals α) (hInvariant : invariant locals)
+    (hBound : n + i.toNat ≤ count.toNat) :
+    (Statement.steps body (fun after => after.set acc (after.get next)) counter count n i
+        locals).run.map (·.map (·.get acc)) =
+      some (iterate step n i (locals.get acc)) :=
+  Statement.steps_get_eq_iterate body _ _ step invariant counter count
+    (fun i locals h => by simpa only [Locals.get_set] using hBody i locals h) hNext n i locals
+    hInvariant hBound
 
 /-- Copying the selected branch result retains its value and its read failures. -/
 theorem Statement.eval_branch_get {α : Type} {t : Ty} (arithmetic : Arithmetic α) (read : Reader α)
@@ -487,7 +582,7 @@ theorem eval_lower {α : Type} {Γ : List Ty} {t : Ty} (block : Target.Block α 
   | branch p yes no ihYes ihNo =>
       change let ((yc, y), ny) := (lower names yes).run (first + 1)
         let ((nc, n), _) := (lower names no).run ny
-        ((Statement.branch (.temporary first) (Atom.lower names.get p) yc y nc n).eval
+        ((Statement.branch (.temporary first) (Atom.map names.get p) yc y nc n).eval
           arithmetic read locals).run.map (·.map (·.get (.temporary first))) =
             some ((Target.Block.branch p yes no).eval arithmetic read env)
       -- `first` holds the result; the branches are allocated from `first + 1`, one after the
@@ -505,8 +600,8 @@ theorem eval_lower {α : Type} {Γ : List Ty} {t : Ty} (block : Target.Block α 
       generalize hN : (lower names no).run ny = nr at hNo ⊢
       rcases nr with ⟨⟨nc, n⟩, nn⟩
       dsimp only at ⊢
-      rw [eval_branch_get, Atom.eval_lower names.get locals.get env hScope]
-      cases hP : p.eval env with
+      rw [eval_branch_get, Atom.eval_map names.get locals.get env.get hScope]
+      cases hP : p.eval env.get with
       | false => simpa only [Target.Block.eval, hP, Bool.false_eq_true, ↓reduceIte] using hNo
       | true => simpa only [Target.Block.eval, hP, ↓reduceIte] using hYes
   | bind value body ihValue ihBody =>
@@ -559,8 +654,8 @@ theorem eval_lower {α : Type} {Γ : List Ty} {t : Ty} (block : Target.Block α 
       change let ((bc, next), _) := (lower
           ((names.push (.temporary (first + 1) : Name .index)).push
             (.temporary first : Name .scalar)) body).run (first + 2)
-        ((Statement.loop (.temporary first) (.temporary (first + 1))
-          (Atom.lower names.get count) (Atom.lower names.get initial) bc next).eval
+        ((Statement.loop (.temporary (first + 1)) (Atom.map names.get count)
+          [(.temporary first, Atom.map names.get initial)] bc [(.temporary first, next)]).eval
           arithmetic read locals).run.map (·.map (·.get (.temporary first))) =
             some ((Target.Block.loop count initial body).eval arithmetic read env)
       -- The accumulator is `first`, the counter `first + 1`, and the body is allocated from
@@ -600,7 +695,7 @@ theorem eval_lower {α : Type} {Γ : List Ty} {t : Ty} (block : Target.Block α 
           | zero =>
               apply Locals.get_set_of_ne
               intro h
-              have hn := Name.temporary_render_inj.mp h
+              have hn := (Name.temporary_render_eq h).2
               omega
           | succ w =>
               cases w with
@@ -628,18 +723,20 @@ theorem eval_lower {α : Type} {Γ : List Ty} {t : Ty} (block : Target.Block α 
           get_set_fresh _ _ _ _ (hNames v) hCounter]
         exact hInvariant _ v
       have hInitial : invariant
-          (locals.set (.temporary first) ((Atom.lower names.get initial).eval locals.get)) := by
+          (locals.set (.temporary first) ((Atom.map names.get initial).eval locals.get)) := by
         intro s v
         rw [get_set_fresh _ _ _ _ (hNames v) hAcc]
         exact hScope v
-      have hSteps := steps_get_eq_iterate (bc.eval arithmetic read) step invariant
+      have hSteps := steps_get_eq_iterate_acc (bc.eval arithmetic read) step invariant
         (.temporary first) (.temporary (first + 1)) next
-        ((Atom.lower names.get count).eval locals.get) hBody hNext
-        ((Atom.lower names.get count).eval locals.get).toNat 0
-        (locals.set (.temporary first) ((Atom.lower names.get initial).eval locals.get))
+        ((Atom.map names.get count).eval locals.get) hBody hNext
+        ((Atom.map names.get count).eval locals.get).toNat 0
+        (locals.set (.temporary first) ((Atom.map names.get initial).eval locals.get))
         hInitial (by simp)
-      rw [Target.Block.eval, Target.loop_eq_iterate]
-      simpa only [Statement.eval, Locals.get_set, UInt64.toNat_zero, Nat.sub_zero,
-        Atom.eval_lower names.get locals.get env hScope] using hSteps
+      rw [Target.Block.eval]
+      simp only [Statement.eval, Statement.assignAll, Statement.copying,
+        List.map_cons, List.map_nil, Locals.get_set,
+        Atom.eval_map names.get locals.get env.get hScope] at hSteps ⊢
+      exact hSteps
 
-end TorchLean.CUDA
+end TorchLean.Kernel.CUDA

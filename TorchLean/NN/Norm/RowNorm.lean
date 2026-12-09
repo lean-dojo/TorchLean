@@ -25,10 +25,10 @@ sum of variance and `ε`, the map has the closed-form derivative
 
 `dx ↦ invStd * (dx - 𝔼 dx - xhat * 𝔼 (dx * xhat))`
 
-used by the normalization JVPs (`hasFDerivAt_nrm_of_ne`, `hasFDerivAt_nrmVec`). Where the sum is
-negative, the normalized row is zero nearby, since the real square root of a negative number is
-zero, and a row with a single entry is zero once centered. Every `0 < ε` meets the condition
-(`rowVar_add_pos`).
+used by the normalization JVPs (`hasFDerivAt_normalized_of_ne`, `hasFDerivAt_normalizedVec`). Where
+the sum is negative, the normalized row is zero nearby, since the real square root of a negative
+number is zero, and a row with a single entry is zero once centered. Every `0 < ε` meets the
+condition (`rowVar_add_pos`).
 -/
 
 @[expose] public section
@@ -42,7 +42,7 @@ open TorchLean.Shape (size)
 namespace TorchLean
 namespace RowNorm
 
-open Matmul
+open TorchLean.Tape.LawfulNode.Matmul
 
 open scoped BigOperators
 
@@ -59,16 +59,17 @@ def invStd (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) : ℝ :=
   (Real.sqrt (TorchLean.var (fun j => X (idxMN (m := m) (n := n) i j)) + ε))⁻¹
 
 /-- Normalized entry `(i, j)`. -/
-def nrm (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) (j : Fin n) : ℝ :=
+def normalized (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) (j : Fin n) : ℝ :=
   centered X i j * invStd X ε i
 
 /-- Closed-form differential of the normalized entry `(i, j)` in the direction `dX`. -/
-def nrmJVP (X : Vec (Shape.size [m, n])) (ε : ℝ) (dX : Vec (Shape.size [m, n]))
+def normalizedJVP (X : Vec (Shape.size [m, n])) (ε : ℝ) (dX : Vec (Shape.size [m, n]))
     (i : Fin m) (j : Fin n) :
     ℝ :=
   invStd X ε i *
     (dX (idxMN (m := m) (n := n) i j) - 𝔼 k, dX (idxMN (m := m) (n := n) i k) -
-      nrm X ε i j * ((∑ k : Fin n, dX (idxMN (m := m) (n := n) i k) * nrm X ε i k) / n))
+      normalized X ε i j *
+          ((∑ k : Fin n, dX (idxMN (m := m) (n := n) i k) * normalized X ε i k) / n))
 
 /-- The variance of row `i` plus a positive `ε` is positive. -/
 theorem rowVar_add_pos {ε : ℝ} (hε : 0 < ε) (X : Vec (Shape.size [m, n])) (i : Fin m) :
@@ -86,83 +87,93 @@ theorem sum_centered_mul_sub (X : Vec (Shape.size [m, n])) (i : Fin m)
 /-! ## Derivative building blocks -/
 
 /-- Derivative of the row mean. -/
-def meanD (i : Fin m) : Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
+def meanDerivCLM (i : Fin m) : Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
   ((n : ℝ)⁻¹) • ∑ j : Fin n, EuclideanSpace.proj (𝕜 := ℝ) (idxMN (m := m) (n := n) i j)
 
 /--
 The row-mean derivative is the row mean of the perturbation, since the mean is already linear.
 -/
-@[simp] theorem meanD_apply (i : Fin m) (dX : Vec (Shape.size [m, n])) :
-    meanD (m := m) (n := n) i dX = 𝔼 j, dX (idxMN (m := m) (n := n) i j) := by
-  simp [meanD, Fintype.expect_eq_sum_div_card, div_eq_inv_mul]
+-- Not a simpNF failure: the linter rewrites `Shape.size` inside the map's type, which simp on
+-- a goal does not do, so the lemma fires.
+@[simp, nolint simpNF]
+theorem meanDerivCLM_apply (i : Fin m) (dX : Vec (Shape.size [m, n])) :
+    meanDerivCLM (m := m) (n := n) i dX = 𝔼 j, dX (idxMN (m := m) (n := n) i j) := by
+  simp [meanDerivCLM, Fintype.expect_eq_sum_div_card, div_eq_inv_mul]
 
 /-- Derivative of a centered entry. -/
-def centD (i : Fin m) (j : Fin n) : Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
-  EuclideanSpace.proj (𝕜 := ℝ) (idxMN (m := m) (n := n) i j) - meanD (m := m) (n := n) i
+def centeredDerivCLM (i : Fin m) (j : Fin n) : Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
+  EuclideanSpace.proj (𝕜 := ℝ) (idxMN (m := m) (n := n) i j) - meanDerivCLM (m := m) (n := n) i
 
 /-- The centering derivative maps `dX` to its entry `(i, j)` minus the mean of its row `i`.
 
 Centering is linear too, so it is its own derivative. The nonlinearity of row normalization enters
 only through the variance and the square root below. -/
-@[simp] theorem centD_apply (i : Fin m) (j : Fin n) (dX : Vec (Shape.size [m, n])) :
-    centD (m := m) (n := n) i j dX =
+-- Not a simpNF failure: the linter rewrites `Shape.size` inside the map's type, which simp on
+-- a goal does not do, so the lemma fires.
+@[simp, nolint simpNF]
+theorem centeredDerivCLM_apply (i : Fin m) (j : Fin n) (dX : Vec (Shape.size [m, n])) :
+    centeredDerivCLM (m := m) (n := n) i j dX =
       dX (idxMN (m := m) (n := n) i j) - 𝔼 k, dX (idxMN (m := m) (n := n) i k) := by
-  simp [centD]
+  simp [centeredDerivCLM]
 
 /-- Derivative of the row variance at `X`. -/
-def varD (X : Vec (Shape.size [m, n])) (i : Fin m) : Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
+def varDerivCLM (X : Vec (Shape.size [m, n])) (i : Fin m) : Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
   ((n : ℝ)⁻¹) •
     ∑ k : Fin n,
-      (centered X i k • centD (m := m) (n := n) i k + centered X i k • centD (m := m) (n := n) i k)
+      (centered X i k • centeredDerivCLM (m := m) (n := n) i k + centered X i k •
+          centeredDerivCLM (m := m) (n := n) i k)
 
 /-- The variance differential is `2 * mean (centered X * dX)`: the row mean of `dX` drops out
 because the centered row sums to zero. -/
-theorem varD_apply (X : Vec (Shape.size [m, n])) (i : Fin m)
+theorem varDerivCLM_apply (X : Vec (Shape.size [m, n])) (i : Fin m)
     (dX : Vec (Shape.size [m, n])) :
-    varD X i dX = 2 * (∑ k : Fin n, centered X i k * dX (idxMN (m := m) (n := n) i k)) / n := by
+    varDerivCLM X i dX = 2 *
+        (∑ k : Fin n, centered X i k * dX (idxMN (m := m) (n := n) i k)) / n := by
   have hsum := sum_centered_mul_sub X i (fun k => dX (idxMN (m := m) (n := n) i k))
     (𝔼 k, dX (idxMN (m := m) (n := n) i k))
   simp only at hsum
-  simp only [varD, smul_apply, sum_apply, add_apply, centD_apply, smul_eq_mul]
+  simp only [varDerivCLM, smul_apply, sum_apply, add_apply, centeredDerivCLM_apply, smul_eq_mul]
   simp only [← two_mul]
   rw [← Finset.mul_sum, hsum]
   ring
 
 /-- Derivative of `sqrt (var + ε)` at `X`. -/
-def sqrtD (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) :
+def stdDerivCLM (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) :
     Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
-  (1 / (2 * Real.sqrt (TorchLean.var (fun j => X (idxMN (m := m) (n := n) i j)) + ε))) • varD X i
+  (1 / (2 * Real.sqrt (TorchLean.var (fun j => X (idxMN (m := m) (n := n) i j)) + ε))) •
+      varDerivCLM X i
 
 /-- Derivative of the inverse standard deviation at `X`. -/
-def invD (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) :
+def invStdDerivCLM (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) :
     Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
-  (-(Real.sqrt (TorchLean.var (fun j => X (idxMN (m := m) (n := n) i j)) + ε) ^ 2)⁻¹) • sqrtD X ε i
+  (-(Real.sqrt (TorchLean.var (fun j => X (idxMN (m := m) (n := n) i j)) + ε) ^ 2)⁻¹) •
+      stdDerivCLM X ε i
 
 /-- Derivative of the normalized entry `(i, j)` at `X`. -/
-def nrmD (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) (j : Fin n) :
+def normalizedDerivCLM (X : Vec (Shape.size [m, n])) (ε : ℝ) (i : Fin m) (j : Fin n) :
     Vec (Shape.size [m, n]) →L[ℝ] ℝ :=
-  centered X i j • invD X ε i + invStd X ε i • centD (m := m) (n := n) i j
+  centered X i j • invStdDerivCLM X ε i + invStd X ε i • centeredDerivCLM (m := m) (n := n) i j
 
-/-- The row mean has derivative `meanD` at every point. -/
+/-- The row mean has derivative `meanDerivCLM` at every point. -/
 theorem hasFDerivAt_rowMean (X : Vec (Shape.size [m, n])) (i : Fin m) :
     HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => 𝔼 j, Y (idxMN (m := m) (n := n) i j))
-      (meanD (m := m) (n := n) i) X := by
+      (meanDerivCLM (m := m) (n := n) i) X := by
   have h := (HasFDerivAt.sum (u := Finset.univ)
     (fun j _ => PiLp.hasFDerivAt_apply (𝕜 := ℝ) 2 X (idxMN (m := m) (n := n) i j))).mul_const
     ((n : ℝ)⁻¹)
-  simpa [meanD, Fintype.expect_eq_sum_div_card, div_eq_mul_inv] using h
+  simpa [meanDerivCLM, Fintype.expect_eq_sum_div_card, div_eq_mul_inv] using h
 
-/-- A centered entry has derivative `centD` at every point. -/
+/-- A centered entry has derivative `centeredDerivCLM` at every point. -/
 theorem hasFDerivAt_centered (X : Vec (Shape.size [m, n])) (i : Fin m) (j : Fin n) :
     HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => centered Y i j)
-      (centD (m := m) (n := n) i j) X :=
+      (centeredDerivCLM (m := m) (n := n) i j) X :=
   (PiLp.hasFDerivAt_apply (𝕜 := ℝ) 2 X _).sub (hasFDerivAt_rowMean X i)
 
-/-- The row variance has derivative `varD X i` at `X`. -/
+/-- The row variance has derivative `varDerivCLM X i` at `X`. -/
 theorem hasFDerivAt_rowVar (X : Vec (Shape.size [m, n])) (i : Fin m) :
     HasFDerivAt (fun Y : Vec (Shape.size [m, n]) =>
         TorchLean.var fun j => Y (idxMN (m := m) (n := n) i j))
-      (varD X i) X := by
+      (varDerivCLM X i) X := by
   have h := (HasFDerivAt.sum (u := Finset.univ)
     (fun k _ => (hasFDerivAt_centered X i k).mul (hasFDerivAt_centered X i k))).mul_const
     ((n : ℝ)⁻¹)
@@ -173,44 +184,55 @@ theorem hasFDerivAt_rowVar (X : Vec (Shape.size [m, n])) (i : Fin m) :
     change 𝔼 k, centered Y i k * centered Y i k = _
     rw [Fintype.expect_eq_sum_div_card, Fintype.card_fin, div_eq_mul_inv]
   rw [hfun]
-  simpa [varD] using h
+  simpa [varDerivCLM] using h
 
 /-- If row `i` of `X` has a positive sum of its variance and `ε`, the inverse standard deviation of
-that row has derivative `invD` at `X`. -/
+that row has derivative `invStdDerivCLM` at `X`. -/
 theorem hasFDerivAt_invStd {ε : ℝ} (X : Vec (Shape.size [m, n])) (i : Fin m)
     (hpos : 0 < TorchLean.var (fun j => X (idxMN (m := m) (n := n) i j)) + ε) :
-    HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => invStd Y ε i) (invD X ε i) X :=
+    HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => invStd Y ε i) (invStdDerivCLM X ε i) X :=
   (hasDerivAt_inv (Real.sqrt_pos.2 hpos).ne').comp_hasFDerivAt X
     (((hasFDerivAt_rowVar X i).add_const ε).sqrt hpos.ne')
 
 /-- If row `i` of `X` has a positive sum of its variance and `ε`, the normalized entry `(i, j)` has
-derivative `nrmD` at `X`. -/
-theorem hasFDerivAt_nrm {ε : ℝ} (X : Vec (Shape.size [m, n])) (i : Fin m) (j : Fin n)
+derivative `normalizedDerivCLM` at `X`. -/
+theorem hasFDerivAt_normalized {ε : ℝ} (X : Vec (Shape.size [m, n])) (i : Fin m) (j : Fin n)
     (hpos : 0 < TorchLean.var (fun k => X (idxMN (m := m) (n := n) i k)) + ε) :
-    HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => nrm Y ε i j) (nrmD X ε i j) X :=
+    HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => normalized Y ε i j)
+        (normalizedDerivCLM X ε i j) X :=
   (hasFDerivAt_centered X i j).mul (hasFDerivAt_invStd X i hpos)
 
-/-- If row `i` of `X` has a positive sum of its variance and `ε`, the derivative `nrmD` of the
-normalized entry `(i, j)` at `X` is the closed-form JVP `nrmJVP`. -/
-theorem nrmD_apply {ε : ℝ} (X : Vec (Shape.size [m, n])) (i : Fin m) (j : Fin n)
+/-- If row `i` of `X` has a positive sum of its variance and `ε`, the derivative
+`normalizedDerivCLM` of the normalized entry `(i, j)` at `X` is the closed-form JVP
+`normalizedJVP`. -/
+theorem normalizedDerivCLM_apply {ε : ℝ} (X : Vec (Shape.size [m, n])) (i : Fin m) (j : Fin n)
     (hpos : 0 < TorchLean.var (fun k => X (idxMN (m := m) (n := n) i k)) + ε)
     (dX : Vec (Shape.size [m, n])) :
-    nrmD X ε i j dX = nrmJVP X ε dX i j := by
+    normalizedDerivCLM X ε i j dX = normalizedJVP X ε dX i j := by
   have hn' : (n : ℝ) ≠ 0 := by exact_mod_cast j.pos.ne'
   have hs := Real.sqrt_pos.2 hpos
   have hsum :
-      ∑ k : Fin n, dX (idxMN (m := m) (n := n) i k) * nrm X ε i k =
+      ∑ k : Fin n, dX (idxMN (m := m) (n := n) i k) * normalized X ε i k =
         (∑ k : Fin n, centered X i k * dX (idxMN (m := m) (n := n) i k)) * invStd X ε i := by
     rw [Finset.sum_mul]
-    exact Finset.sum_congr rfl fun k _ => by simp only [nrm]; ring
-  simp only [nrmD, invD, sqrtD, add_apply, smul_apply, smul_eq_mul, centD_apply, varD_apply,
-    nrmJVP]
+    exact Finset.sum_congr rfl fun k _ => by simp only [normalized]; ring
+  simp only [normalizedDerivCLM, invStdDerivCLM, stdDerivCLM, add_apply, smul_apply, smul_eq_mul,
+      centeredDerivCLM_apply, varDerivCLM_apply,
+    normalizedJVP]
   rw [hsum]
-  simp only [nrm, invStd]
+  simp only [normalized, invStd]
   field_simp
   ring
 
 /-! ## Whole-matrix normalization -/
+
+end
+end RowNorm
+
+namespace Tape.LawfulNode.Matmul
+noncomputable section
+open scoped BigOperators
+variable {m n : Nat}
 
 /-- Row index of a flattened matrix coordinate. -/
 def rowOf (ip : Fin (Shape.size [m, n])) : Fin m :=
@@ -240,86 +262,78 @@ theorem colOf_idxMN (i : Fin m) (j : Fin n) : colOf (idxMN (m := m) (n := n) i j
       Shape.size [n] = j.val
   rw [Fin.val_cast, Shape.size_vector, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt j.isLt]
 
-/-- The tape row-mean map computes the mean `𝔼 j, x (idxMN i j)` of each row `i`. -/
-theorem rowMeanCLM_eq (x : Vec (Shape.size [m, n])) (i : Fin m) :
-    Tape.RealNode.MatrixLinear.rowMeanCLM (m := m) (n := n) x i =
-      𝔼 j, x (idxMN (m := m) (n := n) i j) := by
-  show ((1 : ℝ) / (n : ℝ)) * ∑ j : Fin (Shape.size [n]), x (finProdFinEquiv (i, j)) = _
-  rw [Fintype.expect_eq_sum_div_card, Fintype.card_fin, one_div, div_eq_inv_mul]
-  congr 1
-  exact (Fin.sum_congr' (fun j => x (finProdFinEquiv (i, j))) (Shape.size_vector n).symm).symm
+end
+end Tape.LawfulNode.Matmul
 
-/-- The tape row-broadcast map at `idxMN i j` reads entry `i`. -/
-theorem broadcastRowCLM_idxMN (v : Vec m) (i : Fin m) (j : Fin n) :
-    Tape.RealNode.MatrixLinear.broadcastRowCLM (m := m) (n := n) v (idxMN (m := m) (n := n) i j) =
-      v i := by
-  show v (rowOf (idxMN (m := m) (n := n) i j)) = v i
-  rw [rowOf_idxMN]
-
-/-- The tape column-broadcast map at `idxMN i j` reads entry `j`. -/
-theorem broadcastColCLM_idxMN (v : Vec n) (i : Fin m) (j : Fin n) :
-    Tape.RealNode.MatrixLinear.broadcastColCLM (m := m) (n := n) v (idxMN (m := m) (n := n) i j) =
-      v j := by
-  show v (colOf (idxMN (m := m) (n := n) i j)) = v j
-  rw [colOf_idxMN]
+namespace RowNorm
+open TorchLean.Tape.LawfulNode.Matmul
+open scoped BigOperators
+noncomputable section
+variable {m n : Nat}
 
 /-- Normalize every row of a flattened matrix. -/
-def nrmVec (X : Vec (Shape.size [m, n])) (ε : ℝ) : Vec (Shape.size [m, n]) :=
-  WithLp.toLp 2 fun ip => nrm X ε (rowOf ip) (colOf ip)
+def normalizedVec (X : Vec (Shape.size [m, n])) (ε : ℝ) : Vec (Shape.size [m, n]) :=
+  WithLp.toLp 2 fun ip => normalized X ε (Tape.LawfulNode.Matmul.rowOf ip) (colOf ip)
 
 /-- Coordinate `ip` of the normalized matrix is the normalized entry at its row and column. -/
-@[simp] theorem nrmVec_apply (X : Vec (Shape.size [m, n])) (ε : ℝ)
+@[simp] theorem normalizedVec_apply (X : Vec (Shape.size [m, n])) (ε : ℝ)
     (ip : Fin (Shape.size [m, n])) :
-    nrmVec X ε ip = nrm X ε (rowOf ip) (colOf ip) := by
-  simp [nrmVec]
+    normalizedVec X ε ip = normalized X ε (Tape.LawfulNode.Matmul.rowOf ip) (colOf ip) := by
+  simp [normalizedVec]
 
-/-- Closed-form JVP of `nrmVec` at `X`, packaged as a continuous linear map. -/
-def nrmJVPCLM (X : Vec (Shape.size [m, n])) (ε : ℝ) :
+/-- Closed-form JVP of `normalizedVec` at `X`, packaged as a continuous linear map. -/
+def normalizedVecDerivCLM (X : Vec (Shape.size [m, n])) (ε : ℝ) :
     Vec (Shape.size [m, n]) →L[ℝ] Vec (Shape.size [m, n]) :=
   let fLin : Vec (Shape.size [m, n]) →ₗ[ℝ] Vec (Shape.size [m, n]) :=
-    { toFun := fun dX => WithLp.toLp 2 fun ip => nrmJVP X ε dX (rowOf ip) (colOf ip)
+    { toFun := fun dX => WithLp.toLp 2 fun ip =>
+        normalizedJVP X ε dX (Tape.LawfulNode.Matmul.rowOf ip) (colOf ip)
       map_add' := by
         intro a b
         apply PiLp.ext
         intro ip
-        simp only [PiLp.add_apply, nrmJVP, Finset.expect_add_distrib, Finset.sum_add_distrib,
+        simp only [PiLp.add_apply, normalizedJVP, Finset.expect_add_distrib, Finset.sum_add_distrib,
           add_mul, add_div]
         ring
       map_smul' := by
         intro r a
         apply PiLp.ext
         intro ip
-        simp only [PiLp.smul_apply, smul_eq_mul, RingHom.id_apply, nrmJVP,
+        simp only [PiLp.smul_apply, smul_eq_mul, RingHom.id_apply, normalizedJVP,
           ← Finset.mul_expect, mul_assoc, ← Finset.mul_sum]
         ring }
   { toLinearMap := fLin, cont := LinearMap.continuous_of_finiteDimensional fLin }
 
-/-- The bundled JVP agrees with the closed-form `nrmJVP` coordinatewise. -/
-@[simp] theorem nrmJVPCLM_apply (X : Vec (Shape.size [m, n])) (ε : ℝ)
+/-- The bundled JVP agrees with the closed-form `normalizedJVP` coordinatewise. -/
+-- Not a simpNF failure: the linter rewrites `Shape.size` inside the map's type, which simp on
+-- a goal does not do, so the lemma fires.
+@[simp, nolint simpNF]
+theorem normalizedVecDerivCLM_apply (X : Vec (Shape.size [m, n])) (ε : ℝ)
     (dX : Vec (Shape.size [m, n])) (ip : Fin (Shape.size [m, n])) :
-    nrmJVPCLM X ε dX ip = nrmJVP X ε dX (rowOf ip) (colOf ip) := by
-  simp [nrmJVPCLM]
+    normalizedVecDerivCLM X ε dX ip =
+    normalizedJVP X ε dX (Tape.LawfulNode.Matmul.rowOf ip) (colOf ip) := by
+  simp [normalizedVecDerivCLM]
 
 /-- If the rows have a single entry or row `i` of `X` has a nonzero sum of its variance and `ε`,
 the normalized entry `(i, j)` has the closed-form JVP as derivative at `X`. -/
-theorem hasFDerivAt_nrm_of_ne {ε : ℝ} (X : Vec (Shape.size [m, n])) (i : Fin m) (j : Fin n)
+theorem hasFDerivAt_normalized_of_ne {ε : ℝ} (X : Vec (Shape.size [m, n])) (i : Fin m) (j : Fin n)
     (h : n = 1 ∨ TorchLean.var (fun k => X (idxMN (m := m) (n := n) i k)) + ε ≠ 0) :
-    HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => nrm Y ε i j)
+    HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => normalized Y ε i j)
       ((EuclideanSpace.proj (𝕜 := ℝ) (idxMN (m := m) (n := n) i j) :
-        Vec (Shape.size [m, n]) →L[ℝ] ℝ).comp (nrmJVPCLM X ε)) X := by
+        Vec (Shape.size [m, n]) →L[ℝ] ℝ).comp (normalizedVecDerivCLM X ε)) X := by
   rcases h with rfl | hne
   · have hc : ∀ Y : Vec (Shape.size [m, 1]), centered Y i j = 0 := fun Y => by
       rw [centered, Finset.expect_congr rfl fun k _ =>
         congrArg (fun k => Y (idxMN (m := m) (n := 1) i k)) (Subsingleton.elim k j),
         Fintype.expect_const, sub_self]
-    have hf : (fun Y : Vec (Shape.size [m, 1]) => nrm Y ε i j) = fun _ => 0 :=
-      funext fun Y => by rw [nrm, hc, zero_mul]
+    have hf : (fun Y : Vec (Shape.size [m, 1]) => normalized Y ε i j) = fun _ => 0 :=
+      funext fun Y => by rw [normalized, hc, zero_mul]
     rw [hf]
     refine (hasFDerivAt_const 0 X).congr_fderiv (ContinuousLinearMap.ext fun dX => ?_)
     have hd := hc dX
     rw [centered] at hd
-    simp only [_root_.zero_apply, ContinuousLinearMap.comp_apply, PiLp.proj_apply, nrmJVPCLM_apply,
-      rowOf_idxMN, colOf_idxMN, nrmJVP, hd, nrm, hc, zero_mul, sub_zero, mul_zero]
+    simp only [IsZeroApply.zero_apply, ContinuousLinearMap.comp_apply, PiLp.proj_apply,
+        normalizedVecDerivCLM_apply,
+      rowOf_idxMN, colOf_idxMN, normalizedJVP, hd, normalized, hc, zero_mul, sub_zero, mul_zero]
   · rcases hne.lt_or_gt with hneg | hpos
     · have hz : ∀ Y : Vec (Shape.size [m, n]),
           TorchLean.var (fun k => Y (idxMN (m := m) (n := n) i k)) + ε < 0 → invStd Y ε i = 0 :=
@@ -330,28 +344,31 @@ theorem hasFDerivAt_nrm_of_ne {ε : ℝ} (X : Vec (Shape.size [m, n])) (i : Fin 
           continuousAt_const hneg
       refine ((hasFDerivAt_const (0 : ℝ) X).congr_of_eventuallyEq
         (hev.mono fun Y hY => ?_)).congr_fderiv (ContinuousLinearMap.ext fun dX => ?_)
-      · show nrm Y ε i j = 0
-        rw [nrm, hz Y hY, mul_zero]
-      · simp only [_root_.zero_apply, ContinuousLinearMap.comp_apply, PiLp.proj_apply,
-          nrmJVPCLM_apply, rowOf_idxMN, colOf_idxMN, nrmJVP, hz X hneg, zero_mul]
-    · refine (hasFDerivAt_nrm X i j hpos).congr_fderiv (ContinuousLinearMap.ext fun dX => ?_)
-      rw [nrmD_apply X i j hpos]
-      simp only [ContinuousLinearMap.comp_apply, PiLp.proj_apply, nrmJVPCLM_apply, rowOf_idxMN,
+      · show normalized Y ε i j = 0
+        rw [normalized, hz Y hY, mul_zero]
+      · simp only [IsZeroApply.zero_apply, ContinuousLinearMap.comp_apply, PiLp.proj_apply,
+          normalizedVecDerivCLM_apply, rowOf_idxMN, colOf_idxMN, normalizedJVP, hz X hneg, zero_mul]
+    · refine (hasFDerivAt_normalized X i j hpos).congr_fderiv (ContinuousLinearMap.ext fun dX => ?_)
+      rw [normalizedDerivCLM_apply X i j hpos]
+      simp only [ContinuousLinearMap.comp_apply, PiLp.proj_apply,
+          normalizedVecDerivCLM_apply, rowOf_idxMN,
         colOf_idxMN]
 
 /-- If the rows have a single entry or every row of `X` has a nonzero sum of its variance and `ε`,
-row normalization has the closed-form JVP `nrmJVPCLM` as derivative at `X`. -/
-theorem hasFDerivAt_nrmVec {ε : ℝ} (X : Vec (Shape.size [m, n]))
+row normalization has the closed-form JVP `normalizedVecDerivCLM` as derivative at `X`. -/
+theorem hasFDerivAt_normalizedVec {ε : ℝ} (X : Vec (Shape.size [m, n]))
     (h : n = 1 ∨ ∀ i : Fin m, TorchLean.var (fun k => X (idxMN (m := m) (n := n) i k)) + ε ≠ 0) :
-    HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => nrmVec Y ε) (nrmJVPCLM X ε) X := by
+    HasFDerivAt (fun Y : Vec (Shape.size [m, n]) => normalizedVec Y ε)
+        (normalizedVecDerivCLM X ε) X := by
   rw [← hasFDerivWithinAt_univ, hasFDerivWithinAt_euclidean]
   intro ip
   rw [hasFDerivWithinAt_univ]
-  have hfun : (fun Y : Vec (Shape.size [m, n]) => nrmVec Y ε ip) =
-      fun Y => nrm Y ε (rowOf ip) (colOf ip) :=
-    funext fun Y => nrmVec_apply Y ε ip
+  have hfun : (fun Y : Vec (Shape.size [m, n]) => normalizedVec Y ε ip) =
+      fun Y => normalized Y ε (Tape.LawfulNode.Matmul.rowOf ip) (colOf ip) :=
+    funext fun Y => normalizedVec_apply Y ε ip
   rw [hfun]
-  have hd := hasFDerivAt_nrm_of_ne X (rowOf ip) (colOf ip) (h.imp_right fun h => h (rowOf ip))
+  have hd := hasFDerivAt_normalized_of_ne X (Tape.LawfulNode.Matmul.rowOf ip) (colOf ip)
+      (h.imp_right fun h => h (Tape.LawfulNode.Matmul.rowOf ip))
   rwa [idxMN_rowOf_colOf] at hd
 
 end

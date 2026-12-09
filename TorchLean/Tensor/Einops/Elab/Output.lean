@@ -1358,7 +1358,7 @@ def compileEinsumOutput
   let outputShape ← shapeExpr outputLengths
   let outputSize ← mkAppM ``Shape.size #[outputShape]
   let checkedOutputShape ←
-    mkAppM ``Einsum.output #[checked]
+    mkAppM ``Einsum.outputShape #[checked]
   let checkedOutputSize ←
     mkAppM ``Shape.size #[checkedOutputShape]
   let checkedOutputIndexType ← mkAppM ``Fin #[checkedOutputSize]
@@ -1424,7 +1424,7 @@ def compileEinsumOutput
             let axisLength ←
               mkAppM ``Einsum.axisLength #[checked]
             let proof ←
-              mkAppM ``Lowering.coordinateSum_permute_of_eq #[
+              mkAppM ``Lowering.foldl_add_permute_of_eq #[
                 axisLength, hOriginal, hPermutation,
                 coordinateMap, hCoordinateMap, semanticProduct, zero]
             withTransparency .all <|
@@ -1439,7 +1439,7 @@ def compileEinsumOutput
   -- without simplifying arbitrary user scalar expressions.
   let (nativeIndexSimpContext, nativeCoordinateSimpContext) ←
     nativeOutputIndexSimpContexts
-  -- `einsumTensorKernel` erases this function and its certificate at runtime.
+  -- `Lowering.einsumKernel` erases this function and its certificate at runtime.
   -- Handing it the independent semantics saves building a second scalar
   -- executor used only as a proof index.
   let outputCorrectness ←

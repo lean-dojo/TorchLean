@@ -6,7 +6,6 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Checkpoint.Format
 public import TorchLean.Tensor.Shape
 
 /-!
@@ -14,8 +13,9 @@ public import TorchLean.Tensor.Shape
 
 An optimizer checkpoint is meaningful only for the parameter layout that produced it. A
 `Schema` records that layout: the parameter shapes in module order, their trainability
-flags and the slots that share storage. Optimizer-specific codecs check a file's schema against
-the destination's before installing backend state.
+flags and the slots that share storage. A checkpoint of device optimizer state holds its schema
+as words (`Session.OptimizerState.schemaWords`), compared with the destination's before any
+state is installed.
 -/
 
 @[expose] public section
@@ -79,114 +79,6 @@ def isRepresentative (schema : Schema) (index : Nat) : Bool :=
 /-- Number of distinct moment entries required by this layout. -/
 def optimizerStateCount (schema : Schema) : Nat :=
   (List.range schema.shapes.size).countP schema.isRepresentative
-
-/-- Whether any trainable slot shares an earlier slot's optimizer history. -/
-def hasAliases (schema : Schema) : Bool :=
-  (List.range schema.shapes.size).any fun index =>
-    match schema.representative? index with
-    | none => false
-    | some representative => representative != index
-
-/--
-Write the storage-sharing map after the ordinary shape/trainability schema.
-
-Each slot uses one unsigned 64-bit field: zero for a frozen parameter and `representative + 1`
-otherwise. The preceding schema already fixes the number of fields and their parameter order.
--/
-def writeRepresentatives
-    (format : Format) (handle : IO.FS.Handle) (schema : Schema) :
-    IO Unit := do
-  unless schema.isWellFormed do
-    throw <| IO.userError s!"{format.name}: malformed in-memory parameter schema"
-  for index in [0:schema.shapes.size] do
-    let tag := match schema.representative? index with
-      | none => 0
-      | some representative => representative + 1
-    writeNat64 format.name handle tag
-
-/--
-Compare every stored representative with the layout derived from the destination parameters.
-
-Matching just the number of moment entries would accept different sharing patterns such as
-`[p, q, p]` and `[p, q, q]`. Comparing all slots rejects that mismatch before moment allocation.
--/
-def readRepresentatives
-    (format : Format) (handle : IO.FS.Handle) (expected : Schema) :
-    IO Unit := do
-  unless expected.isWellFormed do
-    throw <| IO.userError s!"{format.name}: malformed expected parameter schema"
-  for index in [0:expected.shapes.size] do
-    let tag ← readNat64 format.name handle
-    let expectedTag := match expected.representative? index with
-      | none => 0
-      | some representative => representative + 1
-    if tag != expectedTag then
-      throw <| IO.userError s!"{format.name}: storage alias mismatch for parameter {index}"
-
-/-- Write the ordered parameter schema for an optimizer-specific checkpoint format. -/
-def write
-    (format : Format) (handle : IO.FS.Handle) (schema : Schema) :
-    IO Unit := do
-  unless schema.isWellFormed do
-    throw <| IO.userError s!"{format.name}: malformed in-memory parameter schema"
-  writeNat64 format.name handle schema.shapes.size
-  for index in [0:schema.shapes.size] do
-    let shape ← match schema.shapes[index]? with
-      | some shape => pure shape
-      | none => throw <| IO.userError s!"{format.name}: internal shape index error"
-    let requiresGrad ← match schema.requiresGrad[index]? with
-      | some flag => pure flag
-      | none => throw <| IO.userError s!"{format.name}: internal mutability index error"
-    let dims : List Nat := shape
-    writeNat64 format.name handle dims.length
-    for dim in dims do
-      writeNat64 format.name handle dim
-    writeNat64 format.name handle (Shape.size shape)
-    writeNat64 format.name handle (if requiresGrad then 1 else 0)
-
-/-- Read a parameter schema and reject any difference from the expected module layout. -/
-def readAndCheck
-    (format : Format) (handle : IO.FS.Handle) (expected : Schema) :
-    IO Unit := do
-  unless expected.isWellFormed do
-    throw <| IO.userError s!"{format.name}: malformed expected parameter schema"
-  let parameterCount ← readNat64 format.name handle
-  if parameterCount != expected.shapes.size then
-    throw <| IO.userError <|
-      s!"{format.name}: parameter count mismatch " ++
-        s!"(file={parameterCount}, expected={expected.shapes.size})"
-  for index in [0:parameterCount] do
-    let shape ← match expected.shapes[index]? with
-      | some shape => pure shape
-      | none => throw <| IO.userError s!"{format.name}: internal shape index error"
-    let expectedRequiresGrad ← match expected.requiresGrad[index]? with
-      | some flag => pure flag
-      | none => throw <| IO.userError s!"{format.name}: internal mutability index error"
-    let rank ← readNat64 format.name handle
-    let expectedDims := shape |>.toArray
-    if rank != expectedDims.size then
-      throw <| IO.userError <|
-        s!"{format.name}: rank mismatch for parameter {index} " ++
-          s!"(file={rank}, expected={expectedDims.size})"
-    let mut dims := Array.mkEmpty rank
-    for _ in [0:rank] do
-      dims := dims.push (← readNat64 format.name handle)
-    if dims != expectedDims then
-      throw <| IO.userError <|
-        s!"{format.name}: shape mismatch for parameter {index} " ++
-          s!"(file={dims}, expected={expectedDims})"
-    let count ← readNat64 format.name handle
-    if count != Shape.size shape then
-      throw <| IO.userError <|
-        s!"{format.name}: element count mismatch for parameter {index} " ++
-          s!"(file={count}, expected={Shape.size shape})"
-    let requiresGrad ← match ← readNat64 format.name handle with
-      | 0 => pure false
-      | 1 => pure true
-      | flag => throw <| IO.userError s!"{format.name}: invalid `requiresGrad` flag {flag}"
-    if requiresGrad != expectedRequiresGrad then
-      throw <| IO.userError <|
-        s!"{format.name}: `requiresGrad` mismatch for parameter {index}"
 
 end Schema
 end TorchLean.Checkpoint

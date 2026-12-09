@@ -19,8 +19,8 @@ open Verso.Genre.Manual.InlineLean
 -- The declarations on this page live under `TorchLean`: the linear-layer specs and gradient
 -- identities in `Linear`, the tensor helpers in `Tensor`, the activation calculus in `Activation`
 -- and `Context`, the measure-theoretic layer in `Diffusion`, and the Fréchet-derivative layer in
--- `VJPOp` and `Vec`. Opening them keeps the printed signatures close to what a caller would
--- actually type, and keeps the displayed code inside Verso's narrow column.
+-- `VJPOp` and `Vec`. Opening them keeps the printed signatures close to what a caller types and
+-- inside Verso's narrow code column.
 open TorchLean
 open Linear Tensor
 open Activation Context
@@ -40,49 +40,21 @@ open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 tag := "probability-and-gradients"
 %%%
 
-Three local obligations recur in larger proofs. A diffusion argument needs an affine-image theorem
-for Gaussian noise. An autograd argument needs derivatives of its primitives. A linear-layer proof
-must fix whether weights are indexed by output or input coordinate. Proving these facts separately
-lets later model theorems reuse them without reopening their local calculations.
+This page collects two groups of local results that model-level proofs cite. The first is
+probabilistic: the forward transition of a Gaussian diffusion model, defined as a measure and as a
+Markov kernel, together with its mean and its variance along every continuous linear functional.
+The second is differential: the reverse rules of a linear layer, unbatched and batched, the
+derivatives of the scalar activations, and the theorem that the backward rule of a two-layer MLP
+is the adjoint of its Fréchet derivative.
 
-Because the noise coefficients are arguments to the theorem, the Gaussian calculation can be reused
-across diffusion schedules. For backward rules, reuse depends on the points where we apply them:
-composing layers also requires each local differentiability condition to hold.
-
-# Vector-Jacobian Products
-
-For a function with several outputs, a backward pass also needs an incoming cotangent specifying
-how those outputs contribute to the surrounding calculation.
-
-Let $`f:\mathbb R^n\to\mathbb R^m` be differentiable at $`x`, with derivative the linear map
-$`Df(x)`. Forward mode evaluates $`Df(x)` on a direction: given $`v`, it returns $`Df(x)\,v` (the
-*Jacobian-vector product*). Reverse mode evaluates the adjoint: given a cotangent
-$`\delta\in\mathbb R^m`, it returns the unique vector $`\bar x` satisfying
-
-$$`\langle Df(x)\,v,\ \delta\rangle
-  =\langle v,\ \bar x\rangle
-  \quad\text{for every }v,`
-
-which in coordinates is $`\bar x=Df(x)^{\mathsf T}\delta` (the *vector-Jacobian product*). This is
-the analytic derivative contract. Algebraic tape theorems first prove adjointness of the supplied
-JVP/VJP rules. In words, the identity specifies how a change in the input affects the
-cotangent-weighted output. For a scalar loss, $`m=1`, and choosing $`\delta=1` gives the gradient.
-
-Two consequences matter. First, a backward rule can be *stated* without mentioning
-tapes, graphs, or memory: it's an identity between two vectors. Second, identifying that rule with
-the adjoint of an actual derivative requires differentiability. A chosen linear rule can have an
-adjoint at a kink even when it isn't a derivative there, so the analytic theorems carry
-domain hypotheses for nonsmooth primitives. Baydin and coauthors {Informal.citep baydin2018}[]
-survey the wider automatic-differentiation context (including why reverse mode is the right choice
-when $`m\ll n`).
-
-A concrete cotangent makes the transpose less mysterious. If a later scalar calculation is
-$`L(y)=2y_0-y_1`, its incoming cotangent is $`(2,-1)`, and the reverse rule must report how that
-weighted combination changes when an input coordinate changes. Pairing with an arbitrary input
-direction `v` tests all such changes at once. In a Euclidean space, equality of these pairings for
-every `v` uniquely determines the returned vector. TorchLean's tensor dot-product theorems use this
-characterization to avoid constructing an entire Jacobian (which would store one entry for every
-input/output coordinate pair).
+Each result carries its hypotheses explicitly. The Gaussian theorems need a finite-dimensional
+real inner-product space with its Borel structure, and they hold for every pair of noise
+coefficients, so one statement covers every diffusion schedule. The derivative theorems are stated
+over $`\mathbb R`, and the nonsmooth primitives carry a condition at the point of evaluation. A
+diffusion or autograd proof can reuse them without redoing the local calculation, provided it
+discharges those conditions at the values it actually uses. The `Float` evaluations and PyTorch
+runs on this page execute the same definitions on particular inputs; they are measurements, not
+instances of the theorems.
 
 # Forward Diffusion Kernels
 
@@ -103,18 +75,14 @@ $$`x_t=\sqrt{\bar\alpha_t}\,x_0
       +\sqrt{1-\bar\alpha_t}\,\epsilon,`
 
 which is the closed-form marginal of the forward chain in Ho, Jain, and Abbeel
-{Informal.citep ddpm2020}[]. The schedule isn't built into the probability theorem: the theorem
-layer accepts arbitrary `a` and `b`, and a diffusion model chooses them elsewhere, reusing the same
-affine probability calculation across coefficient choices. DDIM {Informal.citep ddim2021}[] has a
-distinct reverse-sampling construction, and this forward Gaussian theorem doesn't establish that
-sampler's correctness.
+{Informal.citep ddpm2020}[]. The theorems below accept arbitrary `a` and `b`; a diffusion model
+chooses them elsewhere. DDIM {Informal.citep ddim2021}[] uses a different reverse-sampling
+construction, and the forward Gaussian theorem says nothing about the correctness of that sampler.
 
 We define {src "TorchLean/NN/Models/Diffusion/ForwardProcess/Gaussian.lean"}[`forwardNoising`] as a
 measure obtained by two pushforwards:
 
 ```lean (name := fwdNoising)
--- Inspect the structures needed to define a noising measure
--- on the state space.
 #check @forwardNoising
 ```
 
@@ -125,33 +93,28 @@ measure obtained by two pushforwards:
       [inst : MeasurableSpace E] → ℝ → ℝ → E → Measure E
 ```
 
-The definition's body applies the continuous linear scaling first and translates second:
+The body applies the continuous linear scaling first and the translation second:
 
 ```
--- Scale the standard Gaussian first, then translate it by
--- the clean signal.
+-- Scale the standard Gaussian by b, then translate by a • x.
 def forwardNoising (a b : ℝ) (x : E) : Measure E :=
   ((stdGaussian E).map
       (b • (ContinuousLinearMap.id ℝ E))).map
     (fun y => a • x + y)
 ```
 
-A pushforward describes a distribution by what happens to its samples: draw `z` from the original
-measure, then apply the displayed map. Formally, the probability assigned to an output event is the
-original measure of its preimage. So the first `map` changes the noise scale, and the second moves
-its center. `Measure E` in the return type is more general than a probability measure, and the
-theorem `forwardNoising_univ` supplies the normalization fact for this construction. The definition
-also
-admits `b = 0` (the entire distribution is then concentrated at `a • x`). Gaussian closure here
-includes such degenerate distributions, so there's no nonzero-noise hypothesis to discharge.
+The pushforward of a measure along a measurable map assigns to each event the original measure of
+its preimage; for samples, it is the law of the mapped sample. The first `map` scales the noise and
+the second shifts its center. The return type `Measure E` is more general than a probability
+measure, and `forwardNoising_univ` below supplies the normalization. The definition admits
+`b = 0`, where the law is the point mass at `a • x`. Mathlib's Gaussian class includes such
+degenerate laws, so none of the theorems has a nonzero-noise hypothesis.
 
-Both stages match Mathlib's Gaussian-closure instances (a continuous linear image of a Gaussian is
-Gaussian, and so is a translation), which lets `infer_instance` establish Gaussianity from the
-definition. We also prove that the two stages combine into one affine pushforward:
+The two stages are chosen to match Mathlib's closure instances (a continuous linear image of a
+Gaussian is Gaussian, and so is a translation), so `infer_instance` proves that the law is
+Gaussian. For calculations, we also prove that the two stages form one affine pushforward:
 
 ```lean (name := fwdEqMap)
--- Replace the two pushforwards with the single affine noise
--- formula.
 #check @forwardNoising_eq_map
 ```
 
@@ -164,19 +127,16 @@ definition. We also prove that the two stages combine into one affine pushforwar
     Measure.map (fun z => a • x + b • z) (stdGaussian E)
 ```
 
-On the right of that equation is the one direct affine pushforward
+The right-hand side is
 
 $$`\operatorname{map}
   \bigl(z\mapsto ax+bz\bigr)
   \bigl(\mathcal N(0,I)\bigr),`
 
-and the theorem is tagged `@[simp]`, so downstream proofs almost never see the staged form. Because
-the measure is Gaussian it's in particular a probability measure, which the file records as its own
-theorem:
+and the theorem is tagged `@[simp]`, so downstream proofs rarely see the staged form. A Gaussian
+measure is a probability measure, and the file records the total mass as its own theorem:
 
 ```lean (name := fwdUniv)
--- Total mass one supplies normalization of the constructed
--- measure.
 #check @forwardNoising_univ
 ```
 
@@ -188,16 +148,14 @@ theorem:
   (forwardNoising a b x) Set.univ = 1
 ```
 
-A diffusion process needs composable transitions in addition to a measure for each starting point.
-`forwardKernel a b : Kernel E E` packages the operation as a Markov kernel, built from
-`Kernel.id ×ₖ Kernel.const E (stdGaussian E)` so that it fits Mathlib's kernel composition
-machinery {Informal.citep mathlib2020}[]. The product kernel pairs the current state with fresh
-Gaussian noise, and the next theorem identifies the affine image of the product kernel with the
-measure already defined:
+A diffusion process composes transitions, so it needs a Markov kernel and not only one measure per
+starting state. `forwardKernel a b : Kernel E E` is the image of the product kernel
+`Kernel.id ×ₖ Kernel.const E (stdGaussian E)`, which pairs the current state with fresh Gaussian
+noise, under the affine map; this places it inside Mathlib's kernel composition
+{Informal.citep mathlib2020}[]. The next theorem identifies its value at a state with the measure
+defined above:
 
 ```lean (name := kernelApply)
--- Applying the kernel at a fixed state recovers the same
--- noising measure.
 #check @forwardKernel_apply
 ```
 
@@ -209,27 +167,20 @@ measure already defined:
   (forwardKernel a b) x = forwardNoising a b x
 ```
 
-With that in hand, every fact proved about the measure transfers to the kernel by rewriting (that's
-how `isGaussian_forwardKernel` is proved in two lines).
+Every fact about the measure then transfers to the kernel by rewriting; `isGaussian_forwardKernel`
+is proved this way in two lines.
 
-A measure and a kernel differ in their dependence on the starting state. A measure answers which
-noised outputs are possible from one fixed `x`. A kernel also packages the measurability needed to
-vary `x` and integrate over a distribution of starting states. So `forwardKernel_apply` is an
-equality of measures at each state, not a statement about one sampled noise vector. A subsequent
-transition can use kernel composition, while a moment calculation at a fixed clean input can
-rewrite to `forwardNoising`.
+The kernel also packages the measurability in the starting state that is needed to integrate over a
+distribution of starting states. `forwardKernel_apply` is an equality of measures at each state, not
+a statement about one sampled noise vector. A later transition uses kernel composition, while a
+moment calculation at a fixed clean input rewrites to `forwardNoising`.
 
 # Mean And Variance Of Forward Noising
 
-`IsGaussian μ` says that `μ` belongs to the class of Gaussian measures. Defining `forwardNoising`
-fixes a particular distribution, but Gaussian closure alone doesn't expose its mean or covariance.
-A signal-to-noise argument needs the corresponding moment identities.
-
-Our first moment theorem identifies the mean:
+`IsGaussian μ` says that `μ` belongs to the class of Gaussian measures without saying which one. A
+signal-to-noise argument needs the mean and covariance, so we prove them separately. The mean:
 
 ```lean (name := meanThm)
--- The vector-valued integral identifies the mean of the
--- noisy state.
 #check @integral_id_forwardNoising
 ```
 
@@ -241,24 +192,18 @@ Our first moment theorem identifies the mean:
   ∫ (y : E), y ∂forwardNoising a b x = a • x
 ```
 
-Rewriting with `forwardNoising_eq_map` turns the goal into an integral against `stdGaussian E`.
-Splitting the integral of the sum needs both halves integrable: the constant is integrable because
-the measure is finite, and the identity is integrable under a Gaussian by Fernique's theorem (which
-Mathlib exposes as `IsGaussian.integrable_id`). Because the standard Gaussian is centred, the noise
-term then vanishes, leaving the constant term: the scaled clean state.
+Both sides are vectors in `E`: the left side is the Bochner integral of the identity against
+`forwardNoising a b x`, and `•` is scalar multiplication. The proof rewrites with
+`forwardNoising_eq_map`, turning the goal into an integral against `stdGaussian E`, and splits the
+integral of the sum. Splitting needs both summands integrable, because Mathlib's integral is total
+and returns zero on non-integrable functions: the constant is integrable because the measure is
+finite, and the identity is integrable under a Gaussian by Fernique's theorem
+(`IsGaussian.integrable_id`). The standard Gaussian is centred, so the noise term vanishes and the
+mean is `a • x`.
 
-In the integral notation, `∂forwardNoising a b x` names the measure used for averaging, and the
-variable `y` is the noisy output being integrated. Both the integral and `a • x` are vectors in
-`E`. Here `•` denotes scalar multiplication, allowing the same theorem to apply to a scalar, a
-coordinate vector, or another finite-dimensional real inner-product representation. Those
-integrability facts in the proof matter because the integral API is total: a syntactically valid
-integral expression alone wouldn't justify splitting a sum into two expectations.
-
-The variance theorem describes spread along a continuous linear functional:
+The variance is stated along a continuous linear functional:
 
 ```lean (name := varThm)
--- Measure variance through an arbitrary continuous linear
--- readout.
 #check @variance_dual_forwardNoising
 ```
 
@@ -270,41 +215,32 @@ The variance theorem describes spread along a continuous linear functional:
   Var[⇑L; forwardNoising a b x] = b ^ 2 * ‖L‖ ^ 2
 ```
 
-`L : StrongDual ℝ E` is a continuous linear map from the state space to the reals. Applying it to
-the noised state produces a constant plus `b` times a scalar Gaussian. Translation leaves variance
-unchanged, and scaling multiplies it by the square of the scale. Mathlib's
-`variance_dual_stdGaussian` supplies the variance of that scalar Gaussian. In particular,
-instantiate `L` with the inner product against a unit vector to get variance $`b^2` along that
-direction (the right-hand side doesn't depend on the direction at all). That independence *is* the
-isotropy claim, stated without ever writing a matrix.
+Here `L : StrongDual ℝ E` is a continuous linear map from the state space to $`\mathbb R`. Applied
+to the noised state it gives a constant plus `b` times a scalar Gaussian. Translation leaves the
+variance unchanged and scaling multiplies it by the square of the scale; Mathlib's
+`variance_dual_stdGaussian` supplies the variance of the scalar Gaussian. Taking for `L` the inner
+product with a unit vector gives variance $`b^2` in every direction, which is the isotropy of the
+noise, stated without a covariance matrix.
 
-The right-hand side doesn't depend on `a` or the fixed clean state `x`: their contribution is a
-translation. Instead, the noise scale `b` controls this conditional variance. If the clean state
-were itself random, its variability would also contribute to an unconditional variance calculation.
+The right-hand side does not depend on `a` or `x`, whose contribution is a translation; this is the
+conditional variance given the clean state. If the clean state is itself random, its variability
+adds to the unconditional variance. The factor $`\|L\|^2` accounts for the scale of the readout:
+doubling `L` multiplies the variance by four, and `L = 0` gives zero. Because the theorem
+quantifies over all continuous linear functionals and not only coordinate projections, any fixed
+linear readout of the noisy state is covered without a change of basis: its mean is `L (a • x)` and
+its conditional variance is $`b^2\|L\|^2`. The sign of `b` does not matter, since it enters
+quadratically.
 
-For a non-unit direction, the norm factor records the scale of the measurement itself. Doubling `L`
-doubles every measured deviation from its mean and multiplies the variance by four. Taking `L = 0`
-gives zero variance. These cases explain why the theorem quantifies over all continuous linear
-functionals instead of just coordinate projections. In a diffusion model, any fixed linear readout
-of the noisy state can use the same theorem without first changing basis. For such a readout, the
-clean signal enters its mean through `L (a • x)`, while its conditional noise variance is
-$`b^2\|L\|^2`.
-
-Both statements have kernel-level twins (`integral_id_forwardKernel` and
-`variance_dual_forwardKernel`), proved by rewriting with `forwardKernel_apply` and applying the
+Both statements have kernel versions, `integral_id_forwardKernel` and
+`variance_dual_forwardKernel`, proved by rewriting with `forwardKernel_apply` and applying the
 measure-level theorem.
-
-Changing the sign of `b` preserves the variance because the scale enters quadratically, and the
-mean remains `a • x` in either case.
 
 # Gaussian Noising Proofs
 
-The next two proofs use the same instance list as the library theorem: first the kernel is shown to
-have total mass one, then its variance is specialized to a unit direction.
+The next two proofs use the same instances as the library theorems. The first shows that the
+kernel has total mass one:
 
 ```lean
--- Rewrite the kernel to its measure before applying the
--- mass-one theorem.
 section
 variable {E : Type*}
   [NormedAddCommGroup E]
@@ -319,13 +255,10 @@ example (a b : ℝ) (x : E) :
   exact forwardNoising_univ a b x
 ```
 
-Two moves: rewrite a kernel application as its noising measure, then use the probability-mass
-theorem. Next comes the isotropy reading of the variance theorem, in the form a coordinate argument
-wants:
+The second specializes the variance theorem to a unit direction:
 
 ```lean
--- A unit measurement direction removes the norm factor from
--- the variance.
+-- A unit measurement direction removes the norm factor.
 example (a b : ℝ) (x v : E) (hv : ‖v‖ = 1) :
     Var[innerSL ℝ v; forwardKernel (E := E) a b x]
       = b ^ 2 := by
@@ -335,16 +268,14 @@ example (a b : ℝ) (x v : E) (hv : ‖v‖ = 1) :
 end
 ```
 
-Here `simp` is only discharging $`\|\operatorname{innerSL} v\|^2=\|v\|^2=1`, which Mathlib knows
-because `innerSL` is a linear isometry onto its image. So the variance along any unit direction is
-$`b^2`, and the choice of direction never appeared.
+After the rewrite, `simp` only has to show $`\|\operatorname{innerSL} v\|^2=\|v\|^2=1`, which
+Mathlib provides because `innerSL` is an isometry.
 
-Delete `[BorelSpace E]` from the variable block and ask for the mass-one fact again. The
-measurable-space instance remains available, but Lean can't connect it to the topology:
+The instance `[BorelSpace E]` is necessary. Without it, the measurable-space instance is still
+available but is not tied to the topology, and the mass-one theorem no longer applies:
 
 ```lean +error (name := noBorel)
--- Keep the vector-space instances but deliberately omit the
--- Borel-space bridge.
+-- The same instances as above, without `BorelSpace E`.
 section
 variable {E : Type*}
   [NormedAddCommGroup E]
@@ -367,24 +298,20 @@ Hint: Type class instance resolution failures can be inspected
 with the `set_option trace.Meta.synthInstance true` command.
 ```
 
-The Borel structure is what ties the measurable-space instance to the topology, and without it the
-pushforward along a continuous map is not known to be measurable. Deleting
-`[FiniteDimensional ℝ E]` instead removes `stdGaussian E`, since the standard Gaussian is built from
-a finite orthonormal basis. These instances connect the topology, measurable structure, and
-Gaussian construction used by the theorem.
+The Borel structure is what makes continuous maps measurable, and the pushforwards in the
+definition need that. Removing `[FiniteDimensional ℝ E]` instead removes `stdGaussian E` itself,
+since Mathlib builds the standard Gaussian from a finite orthonormal basis.
 
-These results do not sample noise, execute a diffusion network, or prove a reverse-time sampler.
-They establish the measure-theoretic forward transition that such developments may cite.
+These results do not sample noise, execute a diffusion network, or say anything about a
+reverse-time sampler. They establish the forward transition law that such developments can cite.
 
 # Gaussian Noising In PyTorch
 
-The mean and variance theorems are exact statements about a measure. A sampling experiment gives a
-finite statistical check of the same formula. Take $`\bar\alpha_t=0.36` (so $`a=0.6` and $`b=0.8`
-in the real formula) and a clean state $`x_0=(1,-2,0.5)`:
+A sampling experiment gives a finite statistical check of the same formulas. Take
+$`\bar\alpha_t=0.36` (so $`a=0.6` and $`b=0.8`) and the clean state $`x_0=(1,-2,0.5)`; with PyTorch
+2.13 {Informal.citep pytorch2019}[] on the CPU:
 
 ```
-# Compare sampled coordinate moments with the conditional
-# Gaussian formulas.
 import torch, math
 torch.manual_seed(0)
 abar = 0.36
@@ -403,26 +330,51 @@ print(f"off-diagonal max |cov| = {off.abs().max().item():.5f}")
 
 ```
 empirical mean  [0.5994, -1.1995, 0.3004]
-a * x0          [0.6,    -1.2,     0.3]
-empirical var   [0.6406,  0.6395,  0.6392]
+a * x0          [0.6, -1.2, 0.3]
+empirical var   [0.6406, 0.6395, 0.6392]
 b^2 = 0.64
 off-diagonal max |cov| = 0.00081
 ```
 
-Read this recorded Python output against the two theorems. Its empirical mean is near `a • x0` (the
-exact mean given by `integral_id_forwardNoising`), and its three empirical variances are near
-$`b^2=0.64` (the value given by `variance_dual_forwardNoising` along each coordinate direction).
-This finite sample illustrates those identities but doesn't prove convergence. At
-$`8\times10^{-4}`, the largest off-diagonal covariance is consistent with the same theorem read
-along the diagonal directions $`(e_i\pm e_j)/\sqrt2`, whose equal variances imply zero
-cross-covariance by expansion. Gaussianity then connects uncorrelated coordinates to independence.
+The empirical mean is close to `a • x0`, the exact mean of `integral_id_forwardNoising`, and the
+three empirical variances are close to $`b^2=0.64`, the value of `variance_dual_forwardNoising`
+along each coordinate direction. The largest off-diagonal covariance, $`8\times10^{-4}`, is
+consistent with the same theorem along the directions $`(e_i\pm e_j)/\sqrt2`: equal variances in
+those two directions imply zero cross-covariance, and for a Gaussian, uncorrelated coordinates are
+independent.
 
-The displayed deviations include sampling error and floating arithmetic. A finite run cannot
-establish the theorem's quantification over every continuous linear functional and every pair
-`(a, b)`, or validate the random generator on its own. It can help detect a mismatch between the
-intended model and the implementation. For example, predicting variance $`b` instead of $`b^2`
-would predict `0.8`, inconsistent with these samples near `0.64`
-{Informal.citep pytorch2019}[].
+The deviations include sampling error and floating-point rounding. A finite run cannot establish
+the theorem's quantification over every functional and every pair `(a, b)`, and it does not
+validate the random number generator. It can expose a mismatch between the model and an
+implementation: a variance of $`b` instead of $`b^2` would predict `0.8`, which these samples rule
+out.
+
+# Vector-Jacobian Products
+
+The rest of the page concerns reverse-mode derivatives. Let $`f:\mathbb R^n\to\mathbb R^m` be
+differentiable at $`x`, with derivative the linear map $`Df(x)`. Forward mode evaluates
+$`Df(x)` on a direction: given $`v`, it returns the *Jacobian-vector product* $`Df(x)\,v`. Reverse
+mode evaluates the adjoint: given a cotangent $`\delta\in\mathbb R^m`, it returns the unique vector
+$`\bar x` satisfying
+
+$$`\langle Df(x)\,v,\ \delta\rangle
+  =\langle v,\ \bar x\rangle
+  \quad\text{for every }v,`
+
+which in coordinates is the *vector-Jacobian product* $`\bar x=Df(x)^{\mathsf T}\delta`. For a
+scalar loss, $`m=1` and $`\delta=1` give the gradient. For example, if the computation after $`f`
+is $`L(y)=2y_0-y_1`, the incoming cotangent is $`(2,-1)`, and $`\bar x` is the gradient of
+$`L\circ f` at $`x`.
+
+The defining identity has two consequences for how TorchLean states backward rules. First, a
+backward rule can be stated without tapes, graphs or memory: it is an identity between two vectors.
+TorchLean's tensor dot-product theorems use this characterization, which avoids constructing the
+Jacobian (one entry per input and output coordinate pair). Second, identifying a rule with the
+adjoint of an actual derivative requires differentiability. A chosen linear rule can be defined at
+a kink where no derivative exists, so the analytic theorems for nonsmooth primitives carry domain
+hypotheses, while the algebraic tape theorems prove adjointness of the supplied JVP and VJP rules
+without them. Baydin and coauthors {Informal.citep baydin2018}[] survey automatic differentiation
+more broadly, including why reverse mode is preferred when $`m\ll n`.
 
 # The Linear Layer's Local Reverse Rule
 
@@ -430,10 +382,10 @@ TorchLean stores a linear layer's weight tensor with shape
 
 $$`\texttt{[outDim, inDim]},`
 
-matching PyTorch's `torch.nn.functional.linear` convention. A row of $`W` contains the weights for
-one output coordinate (in row-major storage, the input index varies fastest). Using the same layout
-simplifies checkpoint and gradient comparisons. Shape checking catches a transposed rectangular
-matrix, but a square matrix still needs a check of its entries.
+the convention of PyTorch's `torch.nn.functional.linear`. Row $`i` of $`W` holds the weights of
+output coordinate $`i`, and in row-major storage the input index varies fastest. Sharing the layout
+keeps checkpoint and gradient comparisons free of transposes. Shape checking rejects a transposed
+rectangular matrix, but for a square matrix only the entries reveal a transpose.
 
 For one input vector,
 
@@ -455,71 +407,67 @@ $$`\bar x=W^\top\bar y,\qquad
 \bar W=\bar y\,x^\top,\qquad
 \bar b=\bar y.`
 
-{src "TorchLean/NN/Gradients/Linear.lean"}[`TorchLean.NN.Gradients.Linear`] records these three
-equations using tensors. The weight rule is:
+{src "TorchLean/NN/Gradients/Linear.lean"}[`TorchLean.NN.Gradients.Linear`] states these three
+equations for tensors over $`\mathbb R`. The weight rule:
 
 ```lean (name := wRule)
--- Weight cotangents have the same output-by-input
--- orientation as the weights.
-#check @weightsDeriv_apply
+#check @batchBackwardWeight_scalar_apply
 ```
 
 ```leanOutput wRule (whitespace := lax)
-@weightsDeriv_apply :
+@batchBackwardWeight_scalar_apply :
   ∀ {inDim outDim : ℕ} (x : Tensor ℝ [inDim])
     (δ : Tensor ℝ [outDim]) (i : Fin outDim) (j : Fin inDim),
-  (weightsDeriv x δ).get2 i j = δ.getScalar i * x.getScalar j
+  (batchBackwardWeight [] x δ).get2 i j = δ.getScalar i * x.getScalar j
 ```
 
-The input rule:
+The input rule, as a contraction of the cotangent with the weight matrix over the output index:
 
 ```lean (name := xRule)
--- Input cotangents sum contributions across the output rows
--- of the weights.
-#check @inputDeriv_eq_contract
+#check @backwardInput_eq_contract
 ```
 
 ```leanOutput xRule (whitespace := lax)
-@inputDeriv_eq_contract :
+@backwardInput_eq_contract :
   ∀ {inDim outDim : ℕ} (layer : Linear ℝ inDim outDim)
     (δ : Tensor ℝ [outDim]),
-  inputDeriv layer.weights δ =
-    δ.contract layer.weights (Shape.vecMatDims outDim inDim)
+  backwardInput layer.weight δ =
+    δ.contract layer.weight (Shape.vecmatDims outDim inDim)
       (Shape.noBatch [outDim] [outDim, inDim]) [inDim] ⋯ ⋯
 ```
 
 And the bias rule:
 
 ```lean (name := bRule)
--- Read the bias cotangent from the backward result.
-#check @backward_biasGradient
+#check @backward_parameters_bias
 ```
 
 ```leanOutput bRule (whitespace := lax)
-@backward_biasGradient : ∀ {inDim outDim : ℕ}
+@backward_parameters_bias : ∀ {inDim outDim : ℕ}
   (layer : Linear ℝ inDim outDim) (x : Tensor ℝ [inDim]) (δ : Tensor ℝ [outDim]),
-  (layer.backward x δ).parameters.bias = δ
+  (Linear.backward [] layer x δ).parameters.bias = δ
 ```
 
-The bias gradient is already the incoming cotangent. `Linear.backward` stores it in the `parameters`
-of its result, beside the weight gradient (there's no separate calculation to run).
+At the empty leading shape `[]`, a single sample, the bias gradient is the incoming cotangent
+itself. `Linear.backward` returns it in the `parameters` field of its result, next to the weight
+gradient.
 
-TorchLean's tensor types also prevent transposing the outer product accidentally:
-$`\delta\otimes x` has shape `[outDim, inDim]`, while $`x\otimes\delta` has shape
-`[inDim, outDim]`. For different input and output dimensions, the swapped outer product has the
-wrong type, but the worked two-by-two example still needs a value-level check.
+The types also distinguish the two orientations of the outer product: $`\delta\otimes x` has shape
+`[outDim, inDim]`, while $`x\otimes\delta` has shape `[inDim, outDim]`. When the input and output
+dimensions differ, the swapped product does not typecheck as a weight gradient; for square layers
+the values have to be checked, as in the next example.
 
 # Linear-Layer Gradient Example
 
-Because the specs are polymorphic over any scalar type with the right algebra, the same definitions
-used in the theorems can be executed at `Float`. Take
+The definitions are polymorphic over the scalar type, so the same rules that the theorems describe
+over $`\mathbb R` also run at `Float`. Take
 
 $$`W=\begin{pmatrix}1&2\\-1&3\end{pmatrix},
 \quad x=\begin{pmatrix}4\\5\end{pmatrix},
 \quad b=\delta=\begin{pmatrix}2\\-1\end{pmatrix}.`
 
 ```lean
--- Use a nonsymmetric square matrix so a mistaken transpose
+-- A nonsymmetric square matrix, so a mistaken transpose
 -- changes the values.
 def layerW : Tensor Float [2, 2] :=
   [[1, 2],
@@ -531,14 +479,12 @@ def cotangent : Tensor Float [2] := [2, -1]
 
 ```
 
-First the forward pass, so there's something for the cotangent to come back through:
+The forward pass:
 
 ```lean (name := fwdRun)
--- Evaluate the affine output before applying the chosen
--- incoming cotangent.
 #eval Tensor.to
   (Linear.forward
-    { weights := layerW, bias := layerB } layerX)
+    { weight := layerW, bias := layerB } layerX)
   (Array Float)
 ```
 
@@ -546,14 +492,13 @@ First the forward pass, so there's something for the cotangent to come back thro
 #[16.000000, 10.000000]
 ```
 
-By hand, $`1\cdot4+2\cdot5+2=16` and $`-1\cdot4+3\cdot5-1=10`. Then the three reverse rules:
+By hand, $`1\cdot4+2\cdot5+2=16` and $`-1\cdot4+3\cdot5-1=10`. The three reverse rules, printed as
+flat arrays:
 
 ```lean (name := revRun)
--- Display weight, input, and bias cotangents as flat arrays
--- for comparison.
-#eval Tensor.to (weightsDeriv layerX cotangent)
+#eval Tensor.to (batchBackwardWeight [] layerX cotangent)
   (Array Float)
-#eval Tensor.to (inputDeriv layerW cotangent)
+#eval Tensor.to (backwardInput layerW cotangent)
   (Array Float)
 #eval Tensor.to cotangent (Array Float)
 ```
@@ -572,19 +517,16 @@ By hand, $`1\cdot4+2\cdot5+2=16` and $`-1\cdot4+3\cdot5-1=10`. Then the three re
 
 The first array is $`\bar W=\delta x^\top` flattened row-major: $`(2\cdot4,\ 2\cdot5,\
 -1\cdot4,\ -1\cdot5)`. The second is $`\bar x=W^\top\delta=(1\cdot2+(-1)(-1),\
-2\cdot2+3\cdot(-1))=(3,1)`. The third is $`\delta` itself, unchanged, as the bias rule promises.
+2\cdot2+3\cdot(-1))=(3,1)`. The third is $`\delta` itself, the bias gradient.
 
-Here the products and sums are small integers (exactly representable in binary32 and binary64),
-which makes the run useful for checking index order: a discrepancy can't be explained by rounding
-in these operations.
+All products and sums here are small integers, exactly representable in binary32 and binary64, so
+the run checks the index order: no discrepancy could be attributed to rounding.
 
 # Linear-Layer Gradients In PyTorch
 
-The PyTorch comparison uses the same numbers and layout with its own autograd:
+The same numbers through PyTorch's autograd (PyTorch 2.13, CPU):
 
 ```
-# Backpropagate the same two-output cotangent through
-# PyTorch’s linear layer.
 W = torch.tensor([[1., 2.], [-1., 3.]], requires_grad=True)
 b = torch.tensor([2., -1.], requires_grad=True)
 x = torch.tensor([4., 5.], requires_grad=True)
@@ -603,28 +545,26 @@ b.grad  [2.0, -1.0]
 x.grad  [3.0, 1.0]
 ```
 
-The entries agree, including the layout of `W.grad`. PyTorch reports the weight gradient in the
-same `[outDim, inDim]` arrangement the
-outer product produces, so a gradient computed on one side can be loaded on the other without a
-transpose.
-
-This example checks the two implementations' conventions on one input. A general equivalence
-theorem would need to relate their definitions across all inputs, including their arithmetic.
+The entries agree, and so does the layout of `W.grad`: PyTorch reports the weight gradient in the
+same `[outDim, inDim]` arrangement as the outer product, so a gradient computed on one side can be
+loaded on the other without a transpose. This compares the two conventions on one input; an
+equivalence theorem would have to relate the two definitions on all inputs, including their
+arithmetic.
 
 # Batched Linear-Layer Gradients
 
-Each unbatched rule takes one vector. Real training passes a batch, and the important distinction
-is that the three gradients don't batch the same way: the input gradient gets one row per sample,
-while the weight and bias gradients *accumulate* across samples. `weightsDerivLeading` and
-`biasDerivLeading` do this over any leading shape by flattening the leading axes: each entry
-is one sum from zero over the samples in row-major order, so an empty leading axis gives zero
-gradients. `inputDerivLeading` gives each sample its input gradient. `Op.linear` at a leading
-shape of positive rank uses exactly these three. At the empty leading shape (one vector), it keeps
-the vector rule instead, whose bias gradient is the cotangent itself, not a sum from zero:
+In training, the layer sees a batch, and the three gradients batch differently: the input gradient
+has one row per sample, while the weight and bias gradients are sums over the samples.
+`batchBackwardWeight` and `batchBackwardBias` take a leading shape; at a leading shape of positive
+rank they flatten the leading axes and compute each entry as one sum from zero over the samples in
+row-major order, so an empty leading axis gives zero gradients. `batchBackwardInput` applies the
+single-sample input rule at every leading index. `Op.linear` uses these three rules at every
+leading shape. At the empty leading shape they are the single-sample rules, and the bias gradient
+is the cotangent itself rather than a sum from zero:
 
 ```lean (name := batchRun)
--- Accumulate shared parameter gradients while keeping one
--- input gradient per sample.
+-- Shared parameter gradients are summed over the batch;
+-- the input gradient keeps one row per sample.
 def batchX : Tensor Float [3, 2] :=
   [[4, 5], [1, 0], [0, 1]]
 
@@ -632,11 +572,11 @@ def batchD : Tensor Float [3, 2] :=
   [[2, -1], [1, 1], [0, 2]]
 
 #eval
-  (Tensor.to (weightsDerivLeading [3] batchX batchD)
+  (Tensor.to (batchBackwardWeight [3] batchX batchD)
      (Array Float),
-   Tensor.to (biasDerivLeading [3] batchD)
+   Tensor.to (batchBackwardBias [3] batchD)
      (Array Float),
-   Tensor.to (inputDerivLeading [3] layerW batchD)
+   Tensor.to (batchBackwardInput [3] layerW batchD)
      (Array Float))
 ```
 
@@ -646,16 +586,15 @@ def batchD : Tensor Float [3, 2] :=
  #[3.000000, 1.000000, 0.000000, 5.000000, -2.000000, 6.000000])
 ```
 
-Check the accumulation by hand. Per sample, the weight gradients are
-$`\begin{pmatrix}8&10\\-4&-5\end{pmatrix}`, $`\begin{pmatrix}1&0\\1&0\end{pmatrix}`, and
-$`\begin{pmatrix}0&0\\0&2\end{pmatrix}`, and they sum to
-$`\begin{pmatrix}9&10\\-3&-3\end{pmatrix}`, which is the first array. The bias gradient is
-$`(2+1+0,\ -1+1+2)=(3,2)`, and the input gradient keeps all three rows ($`(3,1)`, $`(0,5)`,
-$`(-2,6)`), one $`W^\top\delta` per sample. PyTorch agrees on every entry:
+Per sample, the weight gradients are
+$`\begin{pmatrix}8&10\\-4&-5\end{pmatrix}`, $`\begin{pmatrix}1&0\\1&0\end{pmatrix}` and
+$`\begin{pmatrix}0&0\\0&2\end{pmatrix}`, whose sum
+$`\begin{pmatrix}9&10\\-3&-3\end{pmatrix}` is the first array. The bias gradient is
+$`(2+1+0,\ -1+1+2)=(3,2)`, and the input gradient has the three rows $`(3,1)`, $`(0,5)` and
+$`(-2,6)`, one $`W^\top\delta` per sample. PyTorch gives the same entries:
 
 ```
-# Clear the earlier parameter gradients before evaluating
-# the batched example.
+# Clear the gradients from the previous run first.
 W.grad = None
 b.grad = None
 X = torch.tensor([[4., 5.], [1., 0.], [0., 1.]], requires_grad=True)
@@ -672,58 +611,56 @@ b.grad  [3.0, 2.0]
 X.grad  [[3.0, 1.0], [0.0, 5.0], [-2.0, 6.0]]
 ```
 
-There's no division by the batch size in these formulas: the incoming tensor `batchD` already
-specifies the derivative of the surrounding calculation with respect to each output. If that
-calculation averages a loss across three samples, its cotangents include the factor $`1/3`, and
-linearity then scales the accumulated parameter gradients accordingly. Adding an extra average
-inside the layer would divide twice. In the Python block we reset `W.grad` and `b.grad` before the
-batched call, because those shared parameters were used in the preceding experiment (otherwise
-PyTorch's accumulation would mix the two demonstrations).
+The Python block resets `W.grad` and `b.grad` because PyTorch accumulates into them, and the
+previous run used the same parameters. Neither side divides by the batch size: the incoming tensor
+`batchD` is already the derivative of the downstream computation with respect to each output. If
+that computation averages a loss over three samples, its cotangents carry the factor $`1/3`, and by
+linearity so do the summed parameter gradients. Averaging again inside the layer would divide
+twice.
 
-These batched gradients have no correctness theorem. The unbatched identities don't establish
-that their flattening, accumulation, and output layout implement the batched derivative. In
-TorchLean the proved batched path goes through the tape-node layer instead, where matmul and
-reduction nodes carry their own adjointness theorems and a batch is a shape, not a special case.
-See {srcDir "TorchLean/NN/Tape"}[`TorchLean/NN/Tape`] for what that layer
-covers.
+The unbatched identities do not show that the flattening, summation and output layout implement
+the batched derivative, so the batched rules have their own theorems in
+{src "TorchLean/NN/Op/Matmul.lean"}[`TorchLean/NN/Op/Matmul.lean`]. Over $`\mathbb R`,
+`Linear.inner_mapLeading_batchBackwardInput`, `Linear.inner_mapLeading_batchBackwardWeight` and
+`Linear.inner_mapLeading_const_batchBackwardBias` show that each rule is the transpose of the
+batched forward map in its operand, and `HasPullbackAt.linearBatchForward` combines the three into
+the derivative and pullback of `Linear.batchForward`. `Op.linear_prod_backward_eq_adjoint`, the
+derivative certificate of `Op.linear`, is proved from it at every leading shape, the empty one
+included.
 
 # Definitional Linear-Layer Identities
 
-`weightsDeriv` is the product of the cotangent broadcast along the rows and the input
-broadcast along the columns, so each entry of the weight gradient is one product:
+At the empty leading shape, `batchBackwardWeight` multiplies the cotangent broadcast along the rows
+with the input broadcast along the columns, so each entry of the weight gradient is a single
+product:
 
 ```lean
--- Reduce one weight-gradient entry to the corresponding
--- cotangent-input product.
 example (x : Tensor ℝ [2]) (δ : Tensor ℝ [2])
     (i j : Fin 2) :
-    get2 (weightsDeriv x δ) i j =
+    get2 (batchBackwardWeight [] x δ) i j =
       δ.getScalar i * x.getScalar j :=
-  weightsDeriv_apply x δ i j
+  batchBackwardWeight_scalar_apply x δ i j
 ```
 
-Entry $`(i,j)` of the weight gradient is the product of two scalars.
-
-These theorems give named equations for the backward-rule interface (useful for rewriting larger
-expressions). Identifying those rules with the derivative of the forward tensor map requires a
-separate `HasFDerivAt` argument. On their own, the equations also say nothing about a tape or CUDA
-kernel.
+These theorems are named equations for the backward-rule interface, useful for rewriting larger
+expressions. Identifying a rule with the derivative of the forward map is a separate `HasFDerivAt`
+argument, and none of these equations concerns a tape or a CUDA kernel.
 
 # Scalar Activation Calculus
 
-Activation theorems connect the derivative helpers to real calculus. In
-{src "TorchLean/NN/Gradients/Activation.lean"}[`TorchLean.NN.Gradients.Activation`]
-we prove Mathlib `HasDerivAt` statements for real scalar functions. For smooth sigmoid,
+{src "TorchLean/NN/Gradients/Activation.lean"}[`TorchLean.NN.Gradients.Activation`] proves Mathlib
+`HasDerivAt` statements for the real activation functions. `HasDerivAt f d x` asserts that `f` is
+differentiable at `x` with derivative `d`, a limit statement that is stronger than an equation
+unfolding a derivative helper. Placing TorchLean's executable derivative formula in the `d` slot
+connects that formula's real interpretation to calculus. For the sigmoid,
 
 $$`\sigma(x)=\frac{1}{1+e^{-x}},
 \qquad
 \sigma'(x)=\sigma(x)\bigl(1-\sigma(x)\bigr),`
 
-and the theorem is global, with no hypothesis at all:
+and the theorem holds at every real `x`, with no hypothesis:
 
 ```lean (name := sigThm)
--- The derivative proposition connects the sigmoid helper to
--- real calculus.
 #check @hasDerivAt_sigmoid
 ```
 
@@ -733,19 +670,10 @@ hasDerivAt_sigmoid : ∀ (x : ℝ),
     (Numeric.sigmoidDeriv x) x
 ```
 
-`HasDerivAt f d x` has three distinct arguments: the function being differentiated, its proposed
-derivative value, and the point of evaluation. As a proposition it establishes the limiting
-first-order behavior at that point, including differentiability, which is stronger than an equation
-that merely unfolds the definition of a derivative helper. In the sigmoid signature,
-`TorchLean.Numeric.sigmoidDeriv x` occupies the derivative-value slot, so the theorem connects the
-executable formula's real interpretation to calculus. Because of the universal `∀ x`, no input
-point is omitted from this real-valued result.
-
-We prove the sigmoid theorem by identifying both branches of `Context.sigmoid` with Mathlib's
-`Real.sigmoid` over the reals using `sigmoid_eq_inv_exp`, then reusing `Real.hasDerivAt_sigmoid`.
-Written as $`\sigma(1-\sigma)`, the derivative can reuse the forward sigmoid value without
-evaluating $`e^{-x}/(1+e^{-x})^2` separately, and the theorem's right-hand side uses this factored
-expression.
+The proof identifies both branches of the branch-stable `Context.sigmoid` with Mathlib's
+`Real.sigmoid` over the reals using `sigmoid_eq_inv_exp`, and then applies
+`Real.hasDerivAt_sigmoid`. The factored form $`\sigma(1-\sigma)` lets the backward pass reuse the
+forward value instead of evaluating $`e^{-x}/(1+e^{-x})^2`.
 
 ReLU is different:
 
@@ -756,12 +684,9 @@ $$`\operatorname{ReLU}(x)=\max(x,0),\qquad
 1,&x>0.
 \end{cases}`
 
-ReLU has no ordinary derivative at zero. Its theorem supplies the derivative everywhere else, with
-the nonzero condition stated as a hypothesis:
+ReLU has no derivative at zero, and its theorem takes $`x\ne0` as a hypothesis:
 
 ```lean (name := reluThm)
--- The nonzero premise excludes the point where the ReLU
--- slopes disagree.
 #check @hasDerivAt_relu
 ```
 
@@ -771,17 +696,16 @@ hasDerivAt_relu : ∀ (x : ℝ), x ≠ 0 →
     (reluDeriv x) x
 ```
 
-The same nonzero hypothesis, and no other, appears for leaky ReLU with any slope
-(`hasDerivAt_leakyReLU`) and for general-parameter ELU (`hasDerivAt_elu`). Smooth activations (such
-as sigmoid, tanh, softplus, SiLU, and the chosen GELU formula) have global derivative theorems,
-while guarded functions such as `safe_log` expose their domain parameter instead.
+Leaky ReLU has the same hypothesis at every slope (`hasDerivAt_leakyReLU`). The general ELU theorem
+`hasDerivAt_elu` assumes `x ≠ 0 ∨ alpha * scale * inputScale = scale`, since the kink disappears
+when the two one-sided slopes agree. The smooth activations (sigmoid, tanh, softplus, SiLU and the
+tanh form of GELU) have derivative theorems at every point, while the guarded `safeLogSoftplus`
+assumes a positive `ε`.
 
-Two proofs, elaborated here. Away from the kink the ReLU theorem is usable and the derivative
-computes to `1`:
+Away from the kink, the ReLU theorem applies and the derivative evaluates to `1`; the sigmoid
+theorem applies everywhere:
 
 ```lean
--- Apply the local ReLU theorem at a positive point and
--- sigmoid’s theorem at zero.
 example :
     HasDerivAt (Activation.relu : ℝ → ℝ) (1 : ℝ)
       (2 : ℝ) := by
@@ -794,11 +718,10 @@ example :
   hasDerivAt_sigmoid 0
 ```
 
-At the kink the same call can't be made, and the error is the hypothesis itself:
+At the kink the hypothesis cannot be discharged:
 
 ```lean +error (name := kinkFail)
--- At zero the ReLU theorem requires the impossible side
--- condition zero ≠ zero.
+-- At zero the side condition is `0 ≠ 0`.
 example :
     HasDerivAt (TorchLean.Activation.relu : ℝ → ℝ)
       (TorchLean.Activation.reluDeriv (0 : ℝ)) (0 : ℝ) :=
@@ -810,17 +733,15 @@ unsolved goals
 ⊢ False
 ```
 
-`norm_num` reduced the side goal $`0\ne0` to `False` and then had nothing left to do. There is no
-tactic that will close this, because the statement is not true.
+`norm_num` reduces the side goal $`0\ne0` to `False` and stops. No other proof exists either: ReLU
+is not differentiable at zero, so the statement is false.
 
 # ReLU Backward Values At Zero
 
-`Activation.reluDeriv` also returns a value at zero: its chosen backward value there is `0`.
-That convention is outside the derivative theorem:
+The executable `Activation.reluDeriv` still returns a value at zero, `0`, a subgradient
+convention that lies outside the derivative theorem:
 
 ```lean (name := kinkRun)
--- Compare the chosen kink value with the smooth sigmoid
--- values at the origin.
 #eval Activation.reluDeriv (0.0 : Float)
 #eval Context.sigmoid (0.0 : Float)
 #eval TorchLean.Numeric.sigmoidDeriv (0.0 : Float)
@@ -838,13 +759,12 @@ That convention is outside the derivative theorem:
 0.250000
 ```
 
-In the recorded PyTorch comparison, ReLU at a scalar tensor containing `0.0` has gradient `0.0`,
-and sigmoid at that input has gradient `0.25` (matching the two values in `kinkRun`). So the ReLU
-subgradient convention agrees. At signed zero, though, the forward value has a separate behavior:
+PyTorch 2.13 on the CPU makes the same choice: the gradient of `torch.relu` at a scalar tensor
+holding `0.0` is `0.0`, and the gradient of `torch.sigmoid` there is `0.25`. The two libraries
+differ in the forward value at negative zero:
 
 ```lean (name := signedZero)
--- Taking a reciprocal exposes the sign of the returned
--- floating zero.
+-- The reciprocal exposes the sign of the returned zero.
 #eval Activation.relu (-0.0 : Float)
 #eval (1.0 : Float) /
   Activation.relu (-0.0 : Float)
@@ -858,40 +778,36 @@ subgradient convention agrees. At signed zero, though, the forward value has a s
 inf
 ```
 
-The second `#eval` checks the sign independently of decimal formatting: division yields `inf` for
-$`+0` and `-inf` for $`-0`, so the result establishes that the selected zero is positive. In the
-recorded CPU comparison, PyTorch preserves negative zero through ReLU (a description of that
-execution, not of every PyTorch backend). TorchLean's spec has a branch that returns scalar zero
-when `x == 0`. That equality test also succeeds for `-0.0`, so the selected branch returns `+0.0`.
-Away from zero the spec uses `max x 0`, and the real identity `relu_eq_max` recovers the usual
-maximum formula. Both behaviors are IEEE 754 legal: signed zero is a real part of the format, not
-an accident {Informal.citep goldberg1991}[].
+Division gives `inf` for $`+0` and `-inf` for $`-0`, so the second `#eval` shows that TorchLean's
+ReLU returns $`+0` on $`-0`. The spec has a branch that returns the scalar zero when `x == 0`; that
+test also succeeds for `-0.0`, so the branch returns `+0.0`. Other inputs take `max x 0`, and the
+real identity `relu_eq_max` recovers the usual formula. In the same PyTorch build, `torch.relu`
+returns `-0.0` on `-0.0`, and `1.0 / torch.relu(torch.tensor(-0.0))` is `-inf`. Both results are
+legal in IEEE 754, where signed zero is part of the format {Informal.citep goldberg1991}[].
 
-Both implementations select a zero gradient at the kink, but the sign of the forward zero can
-affect a downstream division or another sign-sensitive operation. At the `ℝ` level, the derivative
-theorem can't distinguish those signs, since $`\mathbb R` has one zero.
+So the two implementations agree on the gradient at the kink but not on the sign of the forward
+zero, which matters to a downstream division or any other sign-sensitive operation. The
+real-valued derivative theorem cannot distinguish the two, since $`\mathbb R` has one zero.
 
-Other primitives have domain conditions too. A theorem using the usual positive domain of `log`
-needs positivity, one for reciprocal or division needs a nonzero denominator, and square-root
-differentiation needs a strictly positive point. Epsilon-protected `safe_log` and safe-division
-operations are different functions, not licenses to drop those hypotheses from the raw functions.
-When composing a graph, the local domain facts must be established at the actual saved forward
-values used by the reverse rule.
+Other primitives have domain conditions as well. A theorem about `log` on its usual domain needs
+positivity, a reciprocal or division needs a nonzero denominator, and the square root needs a
+strictly positive point. The epsilon-protected `safeLogSoftplus` and safe-division operations are
+different functions, and their theorems do not remove the hypotheses from the raw ones. When a
+graph is composed, these domain facts have to hold at the saved forward values that the reverse
+rule actually uses.
 
 # MLP Derivative Composition
 
-For a network
+For the network
 
 $$`x\longmapsto W_2\,\sigma(W_1x+b_1)+b_2,`
 
-a mathematical differentiation proof uses the affine derivative in each linear layer, the scalar
-derivative of $`\sigma` lifted pointwise, the chain rule, and tensor-shape and adjoint bookkeeping.
-TorchLean has all four, and the place to watch is what happens to the ReLU hypothesis when the
-scalar theorem is lifted to a vector:
+a differentiation proof combines the affine derivative of each linear layer, the scalar derivative
+of $`\sigma` lifted pointwise, the chain rule, and the bookkeeping between tensor shapes and
+adjoints. For ReLU, the lifting step turns the scalar hypothesis into a condition on every
+coordinate:
 
 ```lean (name := reluVecThm)
--- Pointwise differentiability requires every input
--- coordinate to avoid zero.
 #check @hasFDerivAt_relu
 ```
 
@@ -901,79 +817,72 @@ scalar theorem is lifted to a vector:
     HasFDerivAt Vec.relu x.reluDerivCLM x
 ```
 
-Lifted to vectors, the scalar nonzero hypothesis becomes a condition on every coordinate. An
-$`n`-dimensional ReLU map is nondifferentiable on the union of the $`n` coordinate hyperplanes, and
-the displayed theorem proves differentiability away from that union.
+The $`n`-dimensional ReLU map is not differentiable on the union of the $`n` coordinate
+hyperplanes, and the theorem proves differentiability away from that union.
 
-Composing the affine and activation derivatives gives a theorem about the full MLP backward rule:
+Composing the affine and activation derivatives gives the theorem for the MLP backward rule:
 
 ```lean (name := mlpThm)
--- The MLP theorem tests the hidden pre-activations and
--- handles any cotangent.
-#check @mlp_backward_eq_fderiv
+#check @Tape.AdjointOp.mlp_backward_eq_fderiv
 ```
 
 ```leanOutput mlpThm (whitespace := lax)
-@mlp_backward_eq_fderiv : ∀ {inDim hidDim outDim : ℕ}
+@Tape.AdjointOp.mlp_backward_eq_fderiv : ∀ {inDim hidDim outDim : ℕ}
   (l1 : Linear ℝ inDim hidDim)
   (l2 : Linear ℝ hidDim outDim) (x : Tensor ℝ [inDim]),
   (∀ (i : Fin hidDim),
-      have W1 := (Rep.matrixEquiv ℝ hidDim inDim) l1.weights;
-      have b1 := l1.bias.getScalarE;
-      (affine W1 b1 x.getScalarE).ofLp i ≠ 0) →
+      have W1 := (matrixEquiv ℝ hidDim inDim) l1.weight;
+      have b1 := l1.bias.vectorToVec;
+      (affine W1 b1 x.vectorToVec).ofLp i ≠ 0) →
     ∀ (δ : Tensor ℝ [outDim]),
-      ((AdjointOp.mlp l1 l2).op.backward x δ).getScalarE =
-        (ContinuousLinearMap.adjoint (fderiv ℝ (mlp l1 l2) x.getScalarE))
-          δ.getScalarE
+      ((Tape.AdjointOp.mlp l1 l2).op.backward x δ).vectorToVec =
+        (ContinuousLinearMap.adjoint (fderiv ℝ (mlp l1 l2) x.vectorToVec))
+          δ.vectorToVec
 ```
 
-Read the conclusion against the definition in *Vector-Jacobian Products*. On the left is what the
-spec-level backward rule returns for a cotangent `δ`. On the right, `ContinuousLinearMap.adjoint`
-of `fderiv ℝ f x` is the adjoint of the Fréchet derivative of `f` at `x`, so the right-hand side is
-the true analytic vector-Jacobian product. The hypothesis is the lifted kink condition, stated at
-the pre-activation $`W_1x+b_1` (not at the input) because that's where ReLU is applied. So the
-theorem is the proof-layer analogue of the claim that `loss.backward()` computes the correct VJP for
-a composed model {Informal.citep pytorch2019}[].
+The left side is what the spec-level backward rule returns for a cotangent `δ`. On the right,
+`ContinuousLinearMap.adjoint (fderiv ℝ f x)` is the adjoint of the Fréchet derivative of `f` at
+`x`, so the right side is the vector-Jacobian product of *Vector-Jacobian Products*. The hypothesis
+is the lifted kink condition at the pre-activation $`W_1x+b_1`, where ReLU is applied, not at the
+input. The theorem is the proof-level counterpart of the claim that `loss.backward()` computes the
+correct VJP for a composed model {Informal.citep pytorch2019}[].
 
-Inside the printed hypothesis, the `have W1 := ...; have b1 := ...;` expressions are local
-abbreviations. They give names to the vectorized weights and bias before stating that every
-pre-activation is nonzero, and they don't ask the caller to prove new propositions named `W1` or
-`b1`. Similarly, `getScalarE` translates the tensor result and cotangent into the Euclidean
-representation used by `fderiv`. Once the hypothesis holds, the final `∀ δ` covers every incoming
-cotangent for this same forward input. Choosing different cotangents therefore needs no new
-differentiability proof, while changing the input may require checking the pre-activations again.
+In the printed hypothesis, `have W1 := ...; have b1 := ...;` are local abbreviations for the
+vectorized weight and bias, not propositions the caller has to prove, and `vectorToVec` moves
+tensors into the Euclidean representation that `fderiv` uses. The conclusion holds for every
+cotangent `δ` once the hypothesis holds at `x`, so a new cotangent needs no new differentiability
+proof, while a new input requires checking the pre-activations again.
 
-Beyond the analytic layer, a runtime-autograd proof also has to show that the tape records the
-graph correctly, that saved tensors and cotangent accumulation are right, and that the selected
-provider implementation agrees with the operator semantics. For tapes lowered from a proof-carrying
-graph, the first two are proved: `backwardDenseAll_toTape` shows that the dense reverse evaluator
-on a lowered proof-carrying graph equals its proved backpropagation, and over `ℝ` its companion
-`backwardDenseAll_eq_fderiv` equates that executed sweep with the adjoint of the Fréchet
-derivative. Of the two, the algebraic equality is generic
-over a commutative semiring, while the Fréchet-adjoint theorem is specifically real-valued and
-carries differentiability hypotheses. The third obligation (agreement of the `Float` and CUDA
-executions with the operator semantics) remains an approximation and engineering concern, not a
-theorem.
+A proof about runtime autograd has three further obligations: the tape records the graph
+correctly, saved tensors and cotangent accumulation are right, and the selected backend agrees
+with the operator semantics. For tapes lowered from a proof-carrying graph, the first two are
+proved. `Tape.Graph.backwardDenseAll_toTape` shows, over any commutative semiring, that the dense
+reverse sweep on the lowered tape returns the graph's proved backpropagation, and over
+$`\mathbb R`, `Tape.Graph.backwardDenseAll_eq_fderiv` identifies the input block of that result
+with the adjoint of the Fréchet derivative. Its hypothesis `FDerivCorrectAt` asks each node to be
+differentiable, with its JVP rule equal to that derivative, at the intermediate value that reaches
+it from the input, not everywhere. The third obligation, agreement of the `Float` and CUDA
+executions with the operator semantics, is a question of approximation and testing, not a theorem.
 
-In diffusion, the probability theorem has an analogous place. It supplies the exact forward
-transition law with its two moments, while a model proof must still connect that law to a schedule,
-a denoising objective, and an executable sampler.
+The diffusion theorems play the analogous role on the probabilistic side: they supply the exact
+forward transition law and its two moments, and a model proof still has to connect that law to a
+schedule, a denoising objective and an executable sampler.
 
 # Probability And Autograd Proof Gaps
 
-To extend these local results to the corresponding model and runtime proofs, we need:
+Extending these local results to model and runtime proofs needs the following, which this page
+does not provide:
 
-* the reverse-time transition and any statement about a denoising objective, which is not covered
-  here
-* a correctness theorem for the batched gradients executed by `batchRun`
+* the reverse-time transition and any statement about a denoising objective
 * Fréchet-derivative statements for the tensor-typed linear map itself, as opposed to its
-  vectorization through `getScalarE`
+  vectorization through `vectorToVec`
 * the runtime-layout lowering theorems that connect proved SSA graphs to the executable model
   wrappers
 * a numerical bridge for the particular executed `Float` or CUDA path. Existing rounded-model
   approximation theorems and runtime tests provide separate pieces, not automatic coverage.
 
-Our Gaussian construction is grounded in Mathlib's multivariate Gaussian and kernel libraries
-{Informal.citep mathlib2020}[], and the reverse-mode formulas are standard matrix calculus.
-TorchLean's declarations make these formulas available to later graph and runtime proofs, with
-stated assumptions on measurability, differentiability, and the point of evaluation.
+The Gaussian construction rests on Mathlib's multivariate Gaussian and kernel libraries
+{Informal.citep mathlib2020}[], and the reverse-mode formulas are standard matrix calculus. What
+TorchLean adds is their statement for its own definitions, with the assumptions on measurability,
+differentiability and the point of evaluation made explicit, so that later graph and runtime proofs
+can use them.

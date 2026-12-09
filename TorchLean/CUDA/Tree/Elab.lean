@@ -9,6 +9,7 @@ public import TorchLean.CUDA.Tree.Fold
 public import TorchLean.CUDA.Tree.Derive
 public import TorchLean.CUDA.Kernel.Elab
 public meta import TorchLean.CUDA.Kernel.Expr
+public meta import TorchLean.CUDA.Tree.Sig
 public meta import Lean.Elab.Tactic.Omega
 public meta import Lean.Elab.Tactic.Split
 public meta import Lean.Meta.Eqns
@@ -23,7 +24,7 @@ public meta import Lean.Meta.Transform
 checks. The tree type `T` must derive `Sig.Inductive` with one sort, and its scalar type `α` must
 have one of TorchLean's named `Scalar` instances (`Float`, `Float32` and the configured binary
 formats). Types with list fields and mutual blocks are rejected, and their folds are written by
-hand with `Fold.select` and `Fold.correct_select`.
+hand with `Fold.select` and `Fold.eval_select_eq_reference`.
 
 ## The accepted language
 
@@ -40,7 +41,7 @@ The right-hand side of each equation may use `let`, `if` on one comparison (`<`,
 use `h`, `match` on a `Bool`, `+`, `-`, `*` and `/` on scalars, `+`, `-`, `*`, `/` and `%` on
 indices, negation, literals, the scalar and index fields of the constructor, and closed terms of
 the scalar or index type, which become constants. A reader function reads with `read n i` for a
-literal `n` below `256` written in the function, and binds the results of reads and recursive
+literal `n` written in the function, and binds the results of reads and recursive
 calls with `←` in `do` notation. `Expr` has no `throw`, so a function may fail only where it
 reads an input or binds the result of a child. Children may only be passed to recursive calls
 with the same leading arguments. Conditions joined by `∧`, `∨`, `¬`, `&&`, `||` and `!`, `match`
@@ -52,22 +53,29 @@ rejected with a message that names the term.
 For every constructor we rewrite `g` with its equation on fresh variables for the fields.
 Scalar and index fields stand for their slots of the row. A recursive call on a child field
 becomes a read of input `inputs` at the child's row pointer, where `inputs` is one more than the
-largest input number that the function reads. In a pure function we first read the results of
+largest input number that the function reads. The number of inputs has no bound here: the
+device passes every input to the kernel of a step as two arguments of a word, and its compiler
+rejects a step whose arguments do not fit the parameter space of a kernel, of 32764 bytes from
+CUDA 12.1 on Volta and later devices. In a pure function we first read the results of
 all children that the case uses, then compute the body. `Elab.reify` turns the case into a
 kernel `Expr` within a depth of `4096`, and a tactic proof of `Fold.Case` relates the two, so the
-step selected by the tag agrees with `f` on every layer. The proof unfolds `Expr.eval` and the
-equation, pulls `Except.ok` out of every `if` (`Fold.ite_ok`), and closes the goal by `rfl`, so
-that its cost is linear in the size of the case. Only a `match` on a `Bool` needs a case split.
+step selected by the tag agrees with `f` on every layer. The proof evaluates the step by `dsimp`
+(`Expr.eval`, the reads of the environment and the binds of `Except`), then unfolds the equation,
+pulls `Except.ok` out of every `if` (`Fold.ite_ok`), and closes the goal by `rfl`, so that its cost
+is linear in the size of the case. Only a `match` on a `Bool` needs a case split. When the step
+was evaluated by `simp` alone, the kernel checked the resulting conversions by unfolding the scalar
+operations of the function (`Float.add` to its bit model), which took 8 to 15 seconds for each
+case that adds.
 -/
 
 public section
 
-namespace TorchLean.Kernel
+namespace TorchLean.Tree
 
 /-- Compile a function over a tree type into a certified `Fold`, as in `Fold.of size` for
 `size : BTree Float → Float`. The function may also return `Except Error α` and take a
 `Reader α` before the tree. -/
-scoped syntax (name := foldStx) "Fold.of " term : term
+scoped syntax (name := foldOfStx) "Fold.of " term : term
 
 /-- An `if` whose branches both succeed is the successful `if` of their values. The certificate
 of `Fold.of` rewrites the evaluation of a conditional step into this form, which is the form of
@@ -76,24 +84,23 @@ theorem Fold.ite_ok {ε β : Type} (p : Prop) [Decidable p] (a b : β) :
     (if p then (Except.ok a : Except ε β) else Except.ok b) = Except.ok (if p then a else b) := by
   split <;> rfl
 
-end TorchLean.Kernel
+end TorchLean.Tree
 
 public meta section
 
-namespace TorchLean.Kernel.Elab
+namespace TorchLean.Tree.Elab
 
 open Lean Lean.Meta Lean.Elab
 open Lean.Elab.Term hiding mkConst
-
-/-- The largest input number plus one that a function may read. -/
-private def maxInputs : Nat := 256
 
 /-- The three accepted shapes of a source function. -/
 private inductive FoldForm where
   | pure
   | except
   | reader
-  deriving BEq, Inhabited
+  deriving BEq
+
+private instance : Inhabited FoldForm := ⟨.pure⟩
 
 /-- A recognized source function with the data of its tree type. -/
 private structure FoldSource where
@@ -107,7 +114,7 @@ private structure FoldSource where
   fn : Lean.Expr
   leading : Array Lean.Expr
   equations : Array Name
-  ctors : Array Derive.CtorShape
+  ctors : Array (Elab.NamedCtor 1)
 
 /-- The recursive function applied to its leading arguments, the reader if it takes one, and
 `t`. -/
@@ -123,8 +130,8 @@ private def FoldSource.result (src : FoldSource) (read t : Lean.Expr) : MetaM Le
     return call
 
 /-- The list literal of expression-language types. -/
-private def tyList (types : List Ty) : MetaM Lean.Expr :=
-  mkListLit (mkConst ``Ty) (types.map typeExpr)
+private def tyList (types : List Kernel.Ty) : MetaM Lean.Expr :=
+  mkListLit (mkConst ``Kernel.Ty) (types.map Kernel.Elab.typeExpr)
 
 /-- Whether the definition `name` applied to `args` is a `match` on its last argument. -/
 private def casesOnLast (name : Name) (levels : List Level) (args : Array Lean.Expr) :
@@ -156,7 +163,7 @@ private def recursiveHead (body : Lean.Expr) : TermElabM (Lean.Expr × Array Nam
   throwError "Fold.of: we unfolded the function nine times without reaching a recursive \
     definition or a definition by cases on the tree:{indentExpr body}"
 
-/-- Write `a > b` as `b < a` and `a ≥ b` as `b ≤ a`, the comparisons that `reify` knows. -/
+/-- Write `a > b` as `b < a` and `a ≥ b` as `b ≤ a`, the comparisons that `reify` accepts. -/
 private partial def flipComparisons (e : Lean.Expr) : Lean.Expr :=
   e.replace fun e =>
     if e.isAppOfArity ``GT.gt 4 || e.isAppOfArity ``GE.ge 4 then
@@ -167,7 +174,7 @@ private partial def flipComparisons (e : Lean.Expr) : Lean.Expr :=
     else none
 
 /-- Write a dependent `if` whose branches do not use the proof as an `if`, the form that `reify`
-knows. -/
+accepts. -/
 private partial def plainIte (e : Lean.Expr) : Lean.Expr :=
   e.replace fun e =>
     if e.isAppOfArity ``dite 5 then
@@ -186,8 +193,8 @@ private partial def plainIte (e : Lean.Expr) : Lean.Expr :=
 private def hasSignature (type : Lean.Expr) : TermElabM Bool := do
   let some name := type.getAppFn.constName? | return false
   unless ← isInductive name do return false
-  let block ← try Derive.analyze name catch _ => return false
-  return (← getEnv).contains (Derive.sigName block)
+  let block ← try Elab.analyze name catch _ => return false
+  return (← getEnv).contains (Elab.signatureName block)
 
 /-- Recognize the form, the tree type, its signature and scalar type, and the recursive
 definition of a source function. -/
@@ -207,11 +214,13 @@ private def recognizeFold (f : Lean.Expr) : TermElabM FoldSource := do
       throwError "Fold.of: the argument type{indentExpr tree}\nis not an inductive type"
     unless ← isInductive typeName do
       throwError "Fold.of: the argument type{indentExpr tree}\nis not an inductive type"
-    let block ← Derive.analyze typeName
-    unless block.types.size == 1 do
-      throwError "Fold.of: {.ofConstName typeName} is part of a mutual block, which we do not \
-        support"
-    let sigName := Derive.sigName block
+    let block ← Elab.analyze typeName
+    let ctors : Array (Elab.NamedCtor 1) ← if h : block.types.size = 1 then
+        pure (h ▸ block.ctors)
+      else
+        throwError "Fold.of: {.ofConstName typeName} is part of a mutual block, which we do not \
+          support"
+    let sigName := Elab.signatureName block
     unless (← getEnv).contains sigName do
       throwError "Fold.of: {.ofConstName typeName} has no derived signature. Derive \
         `Sig.Inductive` for it."
@@ -224,7 +233,7 @@ private def recognizeFold (f : Lean.Expr) : TermElabM FoldSource := do
     let scalar ← instantiateMVars scalar
     let exceptType ← mkAppM ``Except #[mkConst ``Kernel.Error, scalar]
     let form ← if xs.size == 2 then
-        unless ← isDefEq (← inferType xs[0]!) (← mkAppM ``Reader #[scalar]) do
+        unless ← isDefEq (← inferType xs[0]!) (← mkAppM ``Kernel.Reader #[scalar]) do
           throwError "Fold.of: the first of two arguments must be a `Reader {scalar}`, got\
             {indentExpr (← inferType xs[0]!)}"
         pure FoldForm.reader
@@ -247,10 +256,10 @@ private def recognizeFold (f : Lean.Expr) : TermElabM FoldSource := do
     if leading.any (·.hasAnyFVar fun id => xs.any (·.fvarId! == id)) then
       throwError "Fold.of: the leading arguments of the recursive function must not depend on \
         the tree or the reader, got{indentExpr body}"
-    if block.ctors.isEmpty then
+    if ctors.isEmpty then
       throwError "Fold.of: {.ofConstName typeName} has no constructors"
     return { form, source := f, tree, scalar, sig, family, inst, fn := body.getAppFn, leading,
-             equations, ctors := block.ctors }
+             equations, ctors }
 
 /-- The text of a message of `reify` without its `Program.of` prefix. -/
 private def stripPrefix (msg : MessageData) : MetaM String := do
@@ -310,11 +319,12 @@ private def joinedCondition? (e : Lean.Expr) : Option Lean.Expr :=
 
 /-- Run `k` on the fields of constructor `ctor`, the right-hand side of the equation of the
 function on it and the name of that equation. Fields written with arrows get readable names. -/
-private def withEquation {β : Type} [Inhabited β] (src : FoldSource) (ctor : Derive.CtorShape)
+private def withEquation {β : Type} [Inhabited β] (src : FoldSource)
+    (ctor : Elab.NamedCtor 1)
     (R : Lean.Expr) (k : Array Lean.Expr → Lean.Expr → Name → TermElabM β) : TermElabM β := do
   let ctorFn := mkAppN (mkConst ctor.name src.tree.getAppFn.constLevels!) src.tree.getAppArgs
   forallTelescopeReducing (← inferType ctorFn) fun fields _ => do
-  unless fields.size == ctor.fields.size do
+  unless fields.size == ctor.fields.length do
     throwError "Fold.of: the fields of {.ofConstName ctor.name} differ from its signature"
   let mut lctx ← getLCtx
   for field in fields, i in [0:fields.size] do
@@ -327,7 +337,7 @@ private def withEquation {β : Type} [Inhabited β] (src : FoldSource) (ctor : D
   withLocalDeclsDND leadDecls fun leads => do
   let term := mkAppN src.fn (leads ++ if src.form == .reader then #[R, mkAppN ctorFn fields]
     else #[mkAppN ctorFn fields])
-  let (body, equation, _) ← try equationBody term src.equations catch ex =>
+  let (body, equation, _) ← try Kernel.Elab.equationBody term src.equations catch ex =>
     let message ← ex.toMessageData.toString
     unless message.startsWith "Program.of: no constructor equation" do throw ex
     throwError "Fold.of: no equation of {src.fn} covers the whole case\
@@ -345,9 +355,9 @@ private def withEquation {β : Type} [Inhabited β] (src : FoldSource) (ctor : D
 `reify`, together with the equation that unfolds it and the input numbers that the case reads.
 Index and scalar fields are their own slots of the row, and child results are read as input
 `operand`. -/
-private def withCase {β : Type} [Inhabited β] (src : FoldSource) (ctor : Derive.CtorShape)
+private def withCase {β : Type} [Inhabited β] (src : FoldSource) (ctor : Elab.NamedCtor 1)
     (n m operand : Nat) (R : Lean.Expr)
-    (k : Context → Lean.Expr → Name → Array Nat → TermElabM β) : TermElabM β := do
+    (k : Kernel.Elab.Scope → Lean.Expr → Name → Array Nat → TermElabM β) : TermElabM β := do
   withEquation src ctor R fun fields body equation => do
   let mut slots : Array (Option Lean.Expr) := #[]
   let mut scalars := #[]
@@ -380,7 +390,7 @@ private def withCase {β : Type} [Inhabited β] (src : FoldSource) (ctor : Deriv
         idx := idx.push childIdx[next]!
         next := next + 1
     idx := idx ++ extraIdx
-    let ctx : Context := (tag, .index) :: idx.toList.map (·, .index) ++
+    let ctx : Kernel.Elab.Scope := (tag, .index) :: idx.toList.map (·, .index) ++
       (scalars ++ extraSc).toList.map (·, .scalar)
     let name := src.fn.constName!
     let pre := src.leading ++ if src.form == .reader then #[R] else #[]
@@ -403,10 +413,6 @@ private def withCase {β : Type} [Inhabited β] (src : FoldSource) (ctor : Deriv
           body then
         throwError "Fold.of: in the case {.ofConstName ctor.name}, the read{indentExpr bad}\n\
           must use a literal input number"
-      if let some bad := findOutside src.leading
-          (fun e => isRead R e && (readNumber? e).any (· ≥ maxInputs)) body then
-        throwError "Fold.of: in the case {.ofConstName ctor.name}, the read{indentExpr bad}\n\
-          uses an input number of {maxInputs} or more, which we do not support"
       if let some bad := findOutside src.leading (joinedCondition? · |>.isSome) body then
         throwError "Fold.of: in the case {.ofConstName ctor.name}, the condition\
           {indentExpr (joinedCondition? bad).get!}\nmust be one comparison. Nest the `if`s \
@@ -449,17 +455,12 @@ private partial def loadOperands (e : Lean.Expr) (acc : Array Nat := #[]) : Arra
   | .mdata _ b | .proj _ _ b => loadOperands b acc
   | _ => acc
 
-/-- The number of index slots and of scalar slots that a field takes. -/
-private def shapeSlots : Derive.Shape → Nat × Nat
-  | .scalar => (0, 1)
-  | .index | .child _ => (1, 0)
-  | .list _ => (2, 0)
-
 /-- Prove `Fold.Case` for constructor number `k`, with shape `ctor`, case `e`, the equation that
 unfolds the source on it, the input numbers `reads` that the case reads and the bridge theorems
-of `reify`. The proof is a tactic script that the kernel checks. -/
+of `reify`. The proof is a tactic script that the kernel checks: `dsimp` evaluates the step, and
+`simp` rewrites with the equation and the facts of the fields and the reads. -/
 private def proveCase (src : FoldSource) (arith inputs reference : Lean.Expr) (n m k : Nat)
-    (ctor : Derive.CtorShape) (e : Lean.Expr) (equation : Name) (reads : Array Nat)
+    (ctor : Elab.NamedCtor 1) (e : Lean.Expr) (equation : Name) (reads : Array Nat)
     (bridges : Array Lean.Expr) (h : Lean.Expr) : TermElabM Lean.Expr := do
   let α := src.scalar
   let length ← mkAppM ``List.length #[mkApp (mkConst ``Sig.ctors) src.sig]
@@ -472,18 +473,18 @@ private def proveCase (src : FoldSource) (arith inputs reference : Lean.Expr) (n
   g.withContext do
     let #[read, R, index, value, args, hR, hM] := xs.map mkFVar | unreachable!
     -- The row environment as a literal chain of pushes, the context that `reify` addresses.
-    let row : List Ty := .index :: (List.replicate n .index ++ List.replicate m .scalar)
+    let row : List Kernel.Ty := .index :: (List.replicate n .index ++ List.replicate m .scalar)
     let tag ← mkAppM ``Nat.toUInt64 #[mkNatLit k]
     let values := tag :: ((List.range n).map fun i => mkApp index (mkNatLit i)) ++
       ((List.range m).map fun j => mkApp value (mkNatLit j))
     let mut env ← mkAppOptM ``Kernel.Env.empty #[some α]
-    let mut tail : List Ty := []
+    let mut tail : List Kernel.Ty := []
     for (t, v) in (row.zip values).reverse do
       env ← mkAppOptM ``Kernel.Env.push
-        #[some α, some (← tyList tail), some (typeExpr t), some v, some env]
+        #[some α, some (← tyList tail), some (Kernel.Elab.typeExpr t), some v, some env]
       tail := t :: tail
     let lhs := mkAppN (mkConst ``Kernel.Expr.eval)
-      #[α, arith, R, ← tyList row, mkConst ``Ty.scalar, env, e]
+      #[α, arith, R, ← tyList row, mkConst ``Kernel.Ty.scalar, env, e]
     let ctorFn := mkAppN (mkConst ctor.name src.tree.getAppFn.constLevels!) src.tree.getAppArgs
     let mut fields := #[]
     let mut rest := args
@@ -494,7 +495,7 @@ private def proveCase (src : FoldSource) (arith inputs reference : Lean.Expr) (n
     let some (eqType, _, _) := (← g.getType).eq? |
       throwError "Fold.of: unexpected obligation{indentExpr (← g.getType)}"
     let g ← g.change (mkApp3 (mkConst ``Eq [Level.one]) eqType lhs rhs)
-    -- The facts of `Field.Args.Matches`, one per field, and the user reads that `R` agrees on.
+    -- The facts of `FieldKind.Args.Matches`, one per field, and the user reads that `R` agrees on.
     let mut facts := #[]
     let mut hRest := hM
     let mut i := 0
@@ -523,8 +524,13 @@ private def proveCase (src : FoldSource) (arith inputs reference : Lean.Expr) (n
       (do
         let remaining ← Lean.Elab.Tactic.run g <| Lean.Elab.Tactic.withoutRecover do
           Lean.Elab.Tactic.evalTactic (← `(tactic|
-            (simp only [Expr.eval, Env.get_push_zero, Env.get_push_succ, Arithmetic.ofOps,
-              Compare.index, IndexOp.eval, Bind.bind, Pure.pure, Except.instMonad, Except.bind,
+            (dsimp only [Kernel.Expr.eval, Kernel.Env.get_push_zero, Kernel.Env.get_push_succ,
+                Kernel.Compare.isTrueForIndices, Kernel.IndexOp.eval, Bind.bind, Pure.pure,
+                Except.instMonad, Except.bind, Except.pure]
+             simp only [Kernel.Expr.eval, Kernel.Env.get_push_zero, Kernel.Env.get_push_succ,
+                Kernel.Arithmetic.ofOps,
+              Kernel.Compare.isTrueForIndices, Kernel.IndexOp.eval, Bind.bind, Pure.pure,
+                  Except.instMonad, Except.bind,
               Except.pure, BEq.beq, instBEqOfDecidableEq, Bool.cond_decide, Bool.cond_eq_ite,
               decide_eq_true_eq, dite_eq_ite, Fold.ite_ok, $equation:ident, $[$lemmas],*]
              first
@@ -545,7 +551,7 @@ private def proveCase (src : FoldSource) (arith inputs reference : Lean.Expr) (n
     return proof
 
 /-- Elaborate the source function of `Fold.of`, recognize it and build its certified `Fold`. -/
-def checkedFold (stx : Syntax) (expectedType? : Option Lean.Expr) : TermElabM Lean.Expr := do
+def foldOf.checked (stx : Syntax) (expectedType? : Option Lean.Expr) : TermElabM Lean.Expr := do
   let outer ← getLCtx
   let f ← elabTerm stx none
   synthesizeSyntheticMVarsNoPostponing
@@ -554,29 +560,23 @@ def checkedFold (stx : Syntax) (expectedType? : Option Lean.Expr) : TermElabM Le
     throwError "Fold.of: we could not elaborate the source function{indentExpr f}"
   let src ← recognizeFold f
   let α := src.scalar
-  let scalar ← try instantiateMVars (← synthInstance (← mkAppM ``Scalar #[α])) catch _ =>
+  let scalar ← try instantiateMVars (← synthInstance (← mkAppM ``Kernel.Scalar #[α])) catch _ =>
     throwError "Fold.of: the scalar type {α} of {src.tree} has no `Scalar` instance"
-  unless [``instScalarFloat32, ``instScalarFloat, ``instScalarConfigured].contains
-      (scalar.getAppFn.constName?.getD Name.anonymous) do
-    throwError "Fold.of: GPU execution requires TorchLean's named scalar instance, and \
-      custom or variable scalar implementations must use CPU execution"
-  let arithmeticType ← mkAppM ``Arithmetic #[α]
-  let arith ← elabTermEnsuringType (← `(Arithmetic.ofOps)) (some arithmeticType)
+  let arithmeticType ← mkAppM ``Kernel.Arithmetic #[α]
+  let arith ← elabTermEnsuringType (← `(Kernel.Arithmetic.ofOps)) (some arithmeticType)
   synthesizeSyntheticMVarsNoPostponing
   let arith ← instantiateMVars arith
-  let device ← mkAppOptM ``Scalar.arithmetic #[some α, some scalar]
+  let device ← mkAppOptM ``Kernel.Scalar.arithmetic #[some α, some scalar]
   unless ← isDefEq arith device do
     throwError "Fold.of: we could not show by `rfl` that the device arithmetic of {α} is \
       `Arithmetic.ofOps`, so we cannot certify the fold for the GPU"
-  let native ← mkExpectedTypeHint (← mkEqRefl arith) (← mkEq arith device)
-  let slots := src.ctors.map fun c => c.fields.foldl
-    (fun (a, b) s => (a + (shapeSlots s).1, b + (shapeSlots s).2)) (0, 0)
+  let slots := src.ctors.map fun c => (c.indexSlots, c.scalarSlots)
   let n := slots.foldl (fun a s => max a s.1) 0
   let m := slots.foldl (fun a s => max a s.2) 0
   unless (← isDefEq (mkApp (mkConst ``Sig.indexSlots) src.sig) (mkNatLit n)) &&
       (← isDefEq (mkApp (mkConst ``Sig.scalarSlots) src.sig) (mkNatLit m)) do
     throwError "Fold.of: the slots of {src.sig} differ from its constructors"
-  let readerType ← mkAppM ``Reader #[α]
+  let readerType ← mkAppM ``Kernel.Reader #[α]
   -- The cases are closed terms, so they leave the scope of the reader `R`.
   let (inputCount, cases) ← withLocalDeclD `read readerType fun R => do
     -- The reads with a literal input number give the number of inputs.
@@ -584,12 +584,12 @@ def checkedFold (stx : Syntax) (expectedType? : Option Lean.Expr) : TermElabM Le
     for ctor in src.ctors do
       let reads ← withEquation src ctor R fun _ body _ => return readNumbers R body
       for op in reads do
-        if op < maxInputs then top := max top (op + 1)
+        top := max top (op + 1)
     let inputCount := top
-    let compile (ctor : Derive.CtorShape) :
+    let compile (ctor : Elab.NamedCtor 1) :
         TermElabM (Lean.Expr × Array Lean.Expr × Name × Array Nat) :=
       withCase src ctor n m inputCount R fun ctx term equation reads => do
-        let (e, bridges) ← try (reify α R ctx .scalar 4096 term).run #[] catch
+        let (e, bridges) ← try (Kernel.Elab.reify α R ctx .scalar 4096 term).run #[] catch
           | .error ref msg =>
             throwErrorAt ref "Fold.of: in the case {.ofConstName ctor.name}: \
               {← stripPrefix msg}"
@@ -619,7 +619,7 @@ def checkedFold (stx : Syntax) (expectedType? : Option Lean.Expr) : TermElabM Le
         else pure call
       mkLambdaFVars #[read, s, t] body
   let stepType ← mkAppM ``Kernel.Expr #[α, ← tyList (.index :: (List.replicate n .index ++
-    List.replicate m .scalar)), mkConst ``Ty.scalar]
+    List.replicate m .scalar)), mkConst ``Kernel.Ty.scalar]
   let es := cases.toList.map (·.1)
   let length ← mkAppM ``List.length #[mkApp (mkConst ``Sig.ctors) src.sig]
   let mut proof := mkConst ``True.intro
@@ -636,13 +636,12 @@ def checkedFold (stx : Syntax) (expectedType? : Option Lean.Expr) : TermElabM Le
     throwError "Fold.of: the case proofs do not prove{indentExpr casesType}"
   let hcases ← mkExpectedTypeHint proof casesType
   let tailList ← mkListLit stepType es.tail
-  let correct ← mkAppOptM ``Fold.correct_select #[some src.sig, some α, some src.family,
+  let correct ← mkAppOptM ``Fold.eval_select_eq_reference #[some src.sig, some α, some src.family,
     some src.inst, some arith, some inputs, some reference, some es.head!, some tailList,
     some hcases, some (← mkEqRefl (mkNatLit cases.size))]
   let step ← mkAppM ``Fold.select #[mkNatLit 0, es.head!, tailList]
   let toStep ← mkAppOptM ``Step.mk #[some α, some (mkApp (mkConst ``Sig.indexSlots) src.sig),
-    some (mkApp (mkConst ``Sig.scalarSlots) src.sig), some scalar, some arith, some inputs,
-    some step, some native]
+    some (mkApp (mkConst ``Sig.scalarSlots) src.sig), some arith, some inputs, some step]
   let result ← mkAppOptM ``Fold.mk #[some src.sig, some α, some src.family, some src.inst,
     some toStep, some reference, some correct]
   let result ← instantiateMVars result
@@ -654,9 +653,9 @@ def checkedFold (stx : Syntax) (expectedType? : Option Lean.Expr) : TermElabM Le
   return result
 
 /-- The term elaborator of `Fold.of`, which builds the certified fold of its source function. -/
-@[term_elab Kernel.foldStx]
+@[term_elab Tree.foldOfStx]
 def foldOf : TermElab := fun stx expectedType? => withRef stx do
   let `(Fold.of $source:term) := stx | throwUnsupportedSyntax
-  checkedFold source expectedType?
+  foldOf.checked source expectedType?
 
-end TorchLean.Kernel.Elab
+end TorchLean.Tree.Elab

@@ -10,6 +10,8 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Transcendenta
 public import FloatLib.Floats.Formats.BinaryInterchange.Operations.PowerProof
 public import Mathlib.Analysis.SpecialFunctions.Pow.Real
 public import TorchLean.Tensor.ConfiguredBinary
+public import TorchLean.Tensor.NF
+public import TorchLean.Verify.Floats.Rounded
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Recovery
 public meta import TorchLean.Verify.RuntimeApprox.Roundoff.Rules
 public import FloatLib.Tactic.Roundoff.Extension
@@ -26,7 +28,14 @@ registered as `roundoff` rules. The same rounding at the values of computed oper
 FloatLib's propagation of their errors through the real power (`rpow_error`, `rpow_const_error` and
 their mixed forms). The pullback of a constant exponent recovers its slope from the exact operands
 when an intermediate loses range, and that recovery rounds the slope `e * x ^ (e - 1) * g` once
-(`abs_enclosedPowerSlope_sub_le`).
+(`abs_enclosedPowerSlope_sub_le`). The tangent and the pullback to the exponent recover the same
+way, and that recovery rounds the tangent `x ^ y * (dy * log x + y * (dx / x))` once
+(`abs_enclosedPowJVP_sub_le`).
+
+The rounded reals `Rounded format` take `NF.checkedRealPow`, and the rounded zero where it rejects
+the operands. That is one rounding of the real power wherever the base is nonnegative or the
+exponent is an integer (`val_rounded_pow`), and its bound at the operands' values is registered with
+that domain as its condition (`abs_rounded_pow_sub_rpow_le`).
 -/
 
 public section
@@ -127,6 +136,55 @@ theorem mixedError_toReal_pow_rpow {base exponent : Value} (hformat : format.isI
 
 attribute [roundoff_rule] abs_toReal_pow_sub_le mixedError_toReal_pow abs_toReal_pow_sub_rpow_le
   mixedError_toReal_pow_rpow abs_enclosedPowerSlope_sub_le
-  mixedError_enclosedPowerSlope
+  mixedError_enclosedPowerSlope abs_enclosedPowJVP_sub_le mixedError_enclosedPowJVP
+
+section Rounded
+
+open FloatLib.Floats.Formats.Flocq (NF)
+
+/-- The power of rounded reals rounds the real power of their values once wherever the base is
+nonnegative or the exponent is an integer: `NF.checkedRealPow` takes `exp (b * log a)` at a positive
+base, the integer power at an integral exponent and zero at a zero base, as `Real.rpow` does. -/
+theorem val_rounded_pow {a b : Rounded format} (h : 0 ≤ a.val ∨ ∃ n : ℤ, b.val = n) :
+    (a ^ b).val = Model.roundAt format (a.val ^ b.val) := by
+  change ((NF.checkedRealPow a b).getD (NF.ofReal 0)).val = _
+  by_cases ha : 0 < a.val
+  · rw [NF.checkedRealPow_of_pos a b ha, Option.getD_some, Real.rpow_def_of_pos ha, mul_comm]
+    rfl
+  unfold NF.checkedRealPow
+  rw [dite_eq_right ha]
+  by_cases hi : ∃ z : ℤ, b.val = z
+  · obtain ⟨z, hz⟩ := id hi
+    have hc : Classical.choose hi = z := by
+      exact_mod_cast (Classical.choose_spec hi).symm.trans hz
+    rw [dite_eq_left hi]
+    simp only [hc]
+    rw [hz, Real.rpow_intCast]
+    by_cases hnonneg : 0 ≤ z
+    · rw [ite_eq_left hnonneg, Option.getD_some, Rounded.val_ofReal, ← zpow_natCast,
+        Int.toNat_of_nonneg hnonneg]
+    by_cases h0 : a.val = 0
+    · rw [ite_eq_right hnonneg, ite_eq_left h0, Option.getD_none, Rounded.val_ofReal, h0,
+        zero_zpow z (by omega)]
+    · rw [ite_eq_right hnonneg, ite_eq_right h0, Option.getD_some, Rounded.val_ofReal,
+        ← zpow_natCast, Int.toNat_of_nonneg (by omega), zpow_neg, inv_inv]
+  · have h0 : a.val = 0 :=
+      h.elim (le_antisymm (not_lt.mp ha)) fun h => absurd h hi
+    have hb : b.val ≠ 0 := fun hb => hi ⟨0, by simp [hb]⟩
+    rw [dite_eq_right hi, ite_eq_left h0, h0, Real.zero_rpow hb]
+    split_ifs <;> rfl
+
+/-- The power of rounded reals is within half an ulp of the real power of their values wherever the
+base is nonnegative or the exponent is an integer (`val_rounded_pow`). -/
+theorem abs_rounded_pow_sub_rpow_le {base exponent : Rounded format}
+    (hdomain : 0 ≤ base.val ∨ ∃ n : ℤ, exponent.val = n) :
+    |(base ^ exponent).val - base.val ^ exponent.val| ≤
+      Model.halfUlpAt format (base.val ^ exponent.val) := by
+  rw [val_rounded_pow hdomain]
+  exact Model.abs_roundAt_sub_le _ _
+
+attribute [roundoff_rule] abs_rounded_pow_sub_rpow_le
+
+end Rounded
 
 end TorchLean.Roundoff

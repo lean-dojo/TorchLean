@@ -37,24 +37,24 @@ turns an accepted slope into a half-ULP bound on the exact one.
 
 `enclosedSlope?_eq_some` links a successful replay to its input and seed encodings, certified
 bounds and returned endpoint. `enclosedPowerSlope?_eq_some` does the same for a power slope,
-enclosing `idealPower` when the encoded exponent is constant and `idealPowerTangent` otherwise,
-`enclosedPowerTangent?_eq_some` for a joint power tangent and `enclosedLog?_eq_some` for a
-logarithm. The proof fields are erased from execution.
+enclosing `idealPowerSlope` when the encoded exponent is constant and `idealPowJVP`
+otherwise, `enclosedPowJVP?_eq_some` for a joint power tangent and `enclosedLog?_eq_some` for
+a logarithm. The proof fields are erased from execution.
 -/
 
 namespace TorchLean.Numeric
 
-open QuotientCoefficients
+open CoefficientTree
 
 /-- Two coefficient trees of the same depth are related when `R` relates them entry by entry. -/
-@[expose] public def QuotientCoefficients.Related {α β : Type} (R : α → β → Prop) :
-    {n : Nat} → QuotientCoefficients n α → QuotientCoefficients n β → Prop
+@[expose] public def CoefficientTree.Related {α β : Type} (R : α → β → Prop) :
+    {n : Nat} → CoefficientTree n α → CoefficientTree n β → Prop
   | _, .scalar a, .scalar b => R a b
   | _, .dual a da, .dual b db => Related R a b ∧ Related R da db
 
 theorem related_add {α β : Type} [Add α] [Add β] {R : α → β → Prop}
     (hadd : ∀ {a b : α} {c d : β}, R a c → R b d → R (a + b) (c + d))
-    {n : Nat} {a b : QuotientCoefficients n α} {c d : QuotientCoefficients n β}
+    {n : Nat} {a b : CoefficientTree n α} {c d : CoefficientTree n β}
     (ha : Related R a c) (hb : Related R b d) : Related R (add a b) (add c d) := by
   induction n with
   | zero => cases a; cases b; cases c; cases d; exact hadd ha hb
@@ -64,7 +64,7 @@ theorem related_add {α β : Type} [Add α] [Add β] {R : α → β → Prop}
 
 theorem related_sub {α β : Type} [Sub α] [Sub β] {R : α → β → Prop}
     (hsub : ∀ {a b : α} {c d : β}, R a c → R b d → R (a - b) (c - d))
-    {n : Nat} {a b : QuotientCoefficients n α} {c d : QuotientCoefficients n β}
+    {n : Nat} {a b : CoefficientTree n α} {c d : CoefficientTree n β}
     (ha : Related R a c) (hb : Related R b d) : Related R (sub a b) (sub c d) := by
   induction n with
   | zero => cases a; cases b; cases c; cases d; exact hsub ha hb
@@ -75,7 +75,7 @@ theorem related_sub {α β : Type} [Sub α] [Sub β] {R : α → β → Prop}
 theorem related_mul {α β : Type} [Add α] [Add β] [Mul α] [Mul β] {R : α → β → Prop}
     (hadd : ∀ {a b : α} {c d : β}, R a c → R b d → R (a + b) (c + d))
     (hmul : ∀ {a b : α} {c d : β}, R a c → R b d → R (a * b) (c * d))
-    {n : Nat} {a b : QuotientCoefficients n α} {c d : QuotientCoefficients n β}
+    {n : Nat} {a b : CoefficientTree n α} {c d : CoefficientTree n β}
     (ha : Related R a c) (hb : Related R b d) : Related R (mul a b) (mul c d) := by
   induction n with
   | zero => cases a; cases b; cases c; cases d; exact hmul ha hb
@@ -89,7 +89,7 @@ theorem related_div {α β : Type} [Add α] [Add β] [Sub α] [Sub β]
     (hsub : ∀ {a b : α} {c d : β}, R a c → R b d → R (a - b) (c - d))
     (hmul : ∀ {a b : α} {c d : β}, R a c → R b d → R (a * b) (c * d))
     (hdiv : ∀ {a b : α} {c d : β}, R a c → R b d → R (a / b) (c / d))
-    {n : Nat} {a b : QuotientCoefficients n α} {c d : QuotientCoefficients n β}
+    {n : Nat} {a b : CoefficientTree n α} {c d : CoefficientTree n β}
     (ha : Related R a c) (hb : Related R b d) : Related R (div a b) (div c d) := by
   induction n with
   | zero => cases a; cases b; cases c; cases d; exact hdiv ha hb
@@ -102,7 +102,7 @@ theorem related_exp {α β : Type} [Add α] [Add β] [Mul α] [Mul β] {R : α �
     (hadd : ∀ {a b : α} {c d : β}, R a c → R b d → R (a + b) (c + d))
     (hmul : ∀ {a b : α} {c d : β}, R a c → R b d → R (a * b) (c * d))
     (f : α → α) (g : β → β) (hf : ∀ {a b}, R a b → R (f a) (g b))
-    {n : Nat} {a : QuotientCoefficients n α} {b : QuotientCoefficients n β}
+    {n : Nat} {a : CoefficientTree n α} {b : CoefficientTree n β}
     (ha : Related R a b) : Related R (exp f a) (exp g b) := by
   induction n with
   | zero => cases a; cases b; exact hf ha
@@ -111,9 +111,9 @@ theorem related_exp {α β : Type} [Add α] [Add β] [Mul α] [Mul β] {R : α �
     exact ⟨ih ha.1, related_mul hadd hmul (ih ha.1) ha.2⟩
 
 /-- Lift a logarithm through the coefficient quotient rule, with derivative `dx / x`. -/
-@[expose] public def QuotientCoefficients.log {α : Type} [Add α] [Sub α] [Mul α] [Div α]
+@[expose] public def CoefficientTree.log {α : Type} [Add α] [Sub α] [Mul α] [Div α]
     (evaluate : α → α) :
-    {n : Nat} → QuotientCoefficients n α → QuotientCoefficients n α
+    {n : Nat} → CoefficientTree n α → CoefficientTree n α
   | _, .scalar x => .scalar (evaluate x)
   | _, .dual x dx => .dual (log evaluate x) (div dx x)
 
@@ -124,7 +124,7 @@ theorem related_log {α β : Type} [Add α] [Add β] [Sub α] [Sub β]
     (hmul : ∀ {a b : α} {c d : β}, R a c → R b d → R (a * b) (c * d))
     (hdiv : ∀ {a b : α} {c d : β}, R a c → R b d → R (a / b) (c / d))
     (f : α → α) (g : β → β) (hf : ∀ {a b}, R a b → R (f a) (g b))
-    {n : Nat} {a : QuotientCoefficients n α} {b : QuotientCoefficients n β}
+    {n : Nat} {a : CoefficientTree n α} {b : CoefficientTree n β}
     (ha : Related R a b) : Related R (log f a) (log g b) := by
   induction n with
   | zero => cases a; cases b; exact hf ha
@@ -141,7 +141,7 @@ theorem related_ofScalar {α β : Type} [Zero α] [Zero β] {R : α → β → P
 
 theorem related_map {α β γ : Type} {R : β → γ → Prop}
     (f : α → β) (g : α → γ) (h : ∀ a, R (f a) (g a)) {n : Nat}
-    (a : QuotientCoefficients n α) : Related R (map f a) (map g a) := by
+    (a : CoefficientTree n α) : Related R (map f a) (map g a) := by
   induction n with
   | zero => cases a; exact h _
   | succ n ih => cases a; exact ⟨ih _, ih _⟩
@@ -150,7 +150,7 @@ theorem related_map {α β γ : Type} {R : β → γ → Prop}
 with derivative `exponent * x ^ (exponent - 1) * dx` and the constant `1` at a zero exponent. -/
 def constantPower {α : Type} [Zero α] [Add α] [Mul α]
     (constant : Rat → α) (evaluate : α → Rat → α) :
-    {n : Nat} → QuotientCoefficients n α → Rat → QuotientCoefficients n α
+    {n : Nat} → CoefficientTree n α → Rat → CoefficientTree n α
   | n, input, exponent =>
     if exponent = 0 then ofScalar n (constant 1) else
       match input with
@@ -168,7 +168,7 @@ theorem related_constantPower {α β : Type} [Zero α] [Zero β]
     (hmul : ∀ {a b : α} {c d : β}, R a c → R b d → R (a * b) (c * d))
     (evaluate : α → Rat → α) (evaluate' : β → Rat → β)
     (hevaluate : ∀ {a b} (q : Rat), R a b → R (evaluate a q) (evaluate' b q))
-    {n : Nat} {a : QuotientCoefficients n α} {b : QuotientCoefficients n β}
+    {n : Nat} {a : CoefficientTree n α} {b : CoefficientTree n β}
     (ha : Related R a b) (exponent : Rat) :
     Related R (constantPower constant evaluate a exponent)
       (constantPower constant' evaluate' b exponent) := by
@@ -432,9 +432,9 @@ theorem holds_exp (evaluate : Interval Rat → Bounds)
   | none => simp at h
   | some a => exact hsound h (ha a rfl)
 
-theorem related_collect {n : Nat} {bounds : QuotientCoefficients n Bounds}
-    {values : QuotientCoefficients n ℝ} (hvalues : Related Holds bounds values)
-    {result : QuotientCoefficients n (Interval Rat)} (hresult : mapM id bounds = some result) :
+theorem related_collect {n : Nat} {bounds : CoefficientTree n Bounds}
+    {values : CoefficientTree n ℝ} (hvalues : Related Holds bounds values)
+    {result : CoefficientTree n (Interval Rat)} (hresult : mapM id bounds = some result) :
     Related (Interval.ContainsReal some) result values := by
   induction n with
   | zero =>
@@ -460,8 +460,8 @@ theorem related_collect {n : Nat} {bounds : QuotientCoefficients n Bounds}
             exact ⟨ih hvalues.1 ha, ih hvalues.2 hb⟩
 
 def weighted {α : Type} [Zero α] [Add α] [Sub α] [Mul α] [Div α]
-    {n : Nat} (one : α) (seed z : QuotientCoefficients n α) (isTanh : Bool) :
-    QuotientCoefficients n α :=
+    {n : Nat} (one : α) (seed z : CoefficientTree n α) (isTanh : Bool) :
+    CoefficientTree n α :=
   let denominator := add (ofScalar n one) z
   let numerator := mul seed z
   let numerator := if isTanh then
@@ -477,7 +477,7 @@ theorem related_weighted {α β : Type} [Zero α] [Zero β] [Add α] [Add β]
     (hsub : ∀ {a b : α} {c d : β}, R a c → R b d → R (a - b) (c - d))
     (hmul : ∀ {a b : α} {c d : β}, R a c → R b d → R (a * b) (c * d))
     (hdiv : ∀ {a b : α} {c d : β}, R a c → R b d → R (a / b) (c / d))
-    {n : Nat} {seed z : QuotientCoefficients n α} {seed' z' : QuotientCoefficients n β}
+    {n : Nat} {seed z : CoefficientTree n α} {seed' z' : CoefficientTree n β}
     (hseed : Related R seed seed') (hz : Related R z z') (isTanh : Bool) :
     Related R (weighted one seed z isTanh) (weighted one' seed' z' isTanh) := by
   have hden := related_add hadd (related_ofScalar hzero n hone) hz
@@ -488,14 +488,14 @@ theorem related_weighted {α β : Type} [Zero α] [Zero β] [Add α] [Add β]
   · have htwice := related_add hadd hnum hnum
     exact related_div hadd hsub hmul hdiv (related_add hadd htwice htwice) hden2
 
-def argument {n : Nat} (x : QuotientCoefficients n) (isTanh : Bool) :
-    QuotientCoefficients n :=
+def argument {n : Nat} (x : CoefficientTree n) (isTanh : Bool) :
+    CoefficientTree n :=
   let sign : Rat := if x.primal > 0 then -1 else 1
   let rate := if isTanh then 2 * sign else sign
   mul (ofScalar n rate) x
 
-def slopeRaw {n : Nat} (x seed : QuotientCoefficients n) (isTanh : Bool)
-    (evaluate : Interval Rat → Bounds) : QuotientCoefficients n Bounds :=
+def slopeRaw {n : Nat} (x seed : CoefficientTree n) (isTanh : Bool)
+    (evaluate : Interval Rat → Bounds) : CoefficientTree n Bounds :=
   let point := fun value : Rat => some (Interval.point value)
   let input := map point (argument x isTanh)
   let z := exp (fun input => input.bind evaluate) input
@@ -506,8 +506,8 @@ def slopeRaw {n : Nat} (x seed : QuotientCoefficients n) (isTanh : Bool)
 `-c * x` or `c * x`, whichever has a nonpositive primal (`c = 2` for tanh and `1` for the
 sigmoid). -/
 public noncomputable def idealSlope {n : Nat}
-    (x seed : QuotientCoefficients n) (isTanh : Bool) :
-    QuotientCoefficients n ℝ :=
+    (x seed : CoefficientTree n) (isTanh : Bool) :
+    CoefficientTree n ℝ :=
   let z := exp Real.exp (map (fun q : Rat => (q : ℝ)) (argument x isTanh))
   weighted 1 (map (fun q : Rat => (q : ℝ)) seed) z isTanh
 
@@ -522,18 +522,18 @@ public theorem idealSlope_scalar (input seed : Rat) (isTanh : Bool) :
   by_cases positive : (0 : Rat) < input
   · have realPositive : (0 : ℝ) < (input : ℝ) := by exact_mod_cast positive
     cases isTanh <;>
-      simp [idealSlope, argument, weighted, QuotientCoefficients.exp,
-        QuotientCoefficients.map, QuotientCoefficients.mul, QuotientCoefficients.add,
-        QuotientCoefficients.div, QuotientCoefficients.ofScalar,
-        QuotientCoefficients.primal, positive, abs_of_pos realPositive]
+      simp [idealSlope, argument, weighted, CoefficientTree.exp,
+        CoefficientTree.map, CoefficientTree.mul, CoefficientTree.add,
+        CoefficientTree.div, CoefficientTree.ofScalar,
+        CoefficientTree.primal, positive, abs_of_pos realPositive]
   · have realNonpositive : (input : ℝ) ≤ 0 := by exact_mod_cast le_of_not_gt positive
     cases isTanh <;>
-      simp [idealSlope, argument, weighted, QuotientCoefficients.exp,
-        QuotientCoefficients.map, QuotientCoefficients.mul, QuotientCoefficients.add,
-        QuotientCoefficients.div, QuotientCoefficients.ofScalar,
-        QuotientCoefficients.primal, positive, abs_of_nonpos realNonpositive]
+      simp [idealSlope, argument, weighted, CoefficientTree.exp,
+        CoefficientTree.map, CoefficientTree.mul, CoefficientTree.add,
+        CoefficientTree.div, CoefficientTree.ofScalar,
+        CoefficientTree.primal, positive, abs_of_nonpos realNonpositive]
 
-theorem related_slopeRaw {n : Nat} (x seed : QuotientCoefficients n) (isTanh : Bool)
+theorem related_slopeRaw {n : Nat} (x seed : CoefficientTree n) (isTanh : Bool)
     (evaluate : Interval Rat → Bounds)
     (hsound : ∀ {a b : Interval Rat} {x : ℝ}, evaluate a = some b →
       a.ContainsReal some x → b.ContainsReal some (Real.exp x)) :
@@ -554,9 +554,9 @@ theorem certified_exp_sound (evaluate : CertifiedExp) {a b : Interval Rat} {x : 
     subst b
     exact result.property x hx
 
-def slopeBounds {n : Nat} (x seed : QuotientCoefficients n) (isTanh : Bool)
+def slopeBounds {n : Nat} (x seed : CoefficientTree n) (isTanh : Bool)
     (evaluate : CertifiedExp) :
-    Option { bounds : QuotientCoefficients n (Interval Rat) //
+    Option { bounds : CoefficientTree n (Interval Rat) //
       Related (Interval.ContainsReal some) bounds (idealSlope x seed isTanh) } :=
   match h : mapM id (slopeRaw x seed isTanh
       (fun input => (evaluate input).map Subtype.val)) with
@@ -566,37 +566,37 @@ def slopeBounds {n : Nat} (x seed : QuotientCoefficients n) (isTanh : Bool)
 
 /-- Partial interval coefficients of the constant-exponent expression
 `exponent * x^(exponent-1) * seed`. -/
-def powerRaw {n : Nat} (x seed : QuotientCoefficients n) (exponent : Rat)
+def powerRaw {n : Nat} (x seed : CoefficientTree n) (exponent : Rat)
     (degree precision budget : Nat) :
-    QuotientCoefficients n Bounds :=
+    CoefficientTree n Bounds :=
   let point := fun value : Rat => some (Interval.point value)
   mul (ofScalar n (point exponent))
     (mul (constantPower point (powerLeaf degree precision budget) (map point x) (exponent - 1))
       (map point seed))
 
 /-- The real coefficient tree of `exponent * x^(exponent-1) * seed`, which `powerRaw` encloses. -/
-public noncomputable def idealPower {n : Nat} (x seed : QuotientCoefficients n) (exponent : Rat) :
-    QuotientCoefficients n ℝ :=
+public noncomputable def idealPowerSlope {n : Nat} (x seed : CoefficientTree n) (exponent : Rat) :
+    CoefficientTree n ℝ :=
   let constant := fun value : Rat => (value : ℝ)
   mul (ofScalar n (constant exponent))
     (mul (constantPower constant (fun value q => value ^ (q : ℝ))
       (map constant x) (exponent - 1)) (map constant seed))
 
 /-- At scalar coefficients the power slope is `exponent * (input ^ (exponent - 1) * seed)`. -/
-public theorem idealPower_scalar (input seed exponent : Rat) :
-    (idealPower (.scalar input) (.scalar seed) exponent).primal =
+public theorem idealPowerSlope_scalar (input seed exponent : Rat) :
+    (idealPowerSlope (.scalar input) (.scalar seed) exponent).primal =
       (exponent : ℝ) * ((input : ℝ) ^ ((exponent : ℝ) - 1) * (seed : ℝ)) := by
   by_cases h : exponent - 1 = 0
   · have real : (exponent : ℝ) - 1 = 0 := by exact_mod_cast h
-    simp [idealPower, constantPower, h, real, QuotientCoefficients.mul, QuotientCoefficients.map,
-      QuotientCoefficients.ofScalar, QuotientCoefficients.primal]
-  · simp [idealPower, constantPower, h, QuotientCoefficients.mul, QuotientCoefficients.map,
-      QuotientCoefficients.ofScalar, QuotientCoefficients.primal]
+    simp [idealPowerSlope, constantPower, h, real, CoefficientTree.mul, CoefficientTree.map,
+      CoefficientTree.ofScalar, CoefficientTree.primal]
+  · simp [idealPowerSlope, constantPower, h, CoefficientTree.mul, CoefficientTree.map,
+      CoefficientTree.ofScalar, CoefficientTree.primal]
 
-theorem related_powerRaw {n : Nat} (x seed : QuotientCoefficients n)
+theorem related_powerRaw {n : Nat} (x seed : CoefficientTree n)
     (exponent : Rat) (degree precision budget : Nat) :
     Related Holds (powerRaw x seed exponent degree precision budget)
-      (idealPower x seed exponent) := by
+      (idealPowerSlope x seed exponent) := by
   apply related_mul holds_add holds_mul (related_ofScalar holds_zero n (holds_point exponent))
   apply related_mul holds_add holds_mul
   · exact related_constantPower holds_zero _ _ holds_point holds_add holds_mul _ _
@@ -604,10 +604,10 @@ theorem related_powerRaw {n : Nat} (x seed : QuotientCoefficients n)
       (related_map _ _ holds_point x) (exponent - 1)
   · exact related_map _ _ holds_point seed
 
-def powerBounds {n : Nat} (x seed : QuotientCoefficients n) (exponent : Rat)
+def powerBounds {n : Nat} (x seed : CoefficientTree n) (exponent : Rat)
     (degree precision budget : Nat) :
-    Option { bounds : QuotientCoefficients n (Interval Rat) //
-      Related (Interval.ContainsReal some) bounds (idealPower x seed exponent) } :=
+    Option { bounds : CoefficientTree n (Interval Rat) //
+      Related (Interval.ContainsReal some) bounds (idealPowerSlope x seed exponent) } :=
   match h : mapM id (powerRaw x seed exponent degree precision budget) with
   | none => none
   | some bounds => some ⟨bounds,
@@ -631,8 +631,8 @@ private theorem holds_logLeaf (degree precision : Nat) {input : Bounds} {x : ℝ
       exact result.property x (hx input rfl)
 
 /-- Enclose a logarithm and all of its nested quotient-rule coefficients. -/
-def logBounds {n : Nat} (input : QuotientCoefficients n) (degree precision : Nat) :
-    Option { bounds : QuotientCoefficients n (Interval Rat) //
+def logBounds {n : Nat} (input : CoefficientTree n) (degree precision : Nat) :
+    Option { bounds : CoefficientTree n (Interval Rat) //
       Related (Interval.ContainsReal some) bounds
         (log Real.log (map (fun q : Rat => (q : ℝ)) input)) } :=
   let raw := log (logLeaf degree precision)
@@ -647,13 +647,13 @@ def logBounds {n : Nat} (input : QuotientCoefficients n) (degree precision : Nat
 logarithm from the supplied leaf evaluations. -/
 def powerDirectional {α : Type} [Add α] [Sub α] [Mul α] [Div α]
     (evaluateLog evaluateExp : α → α) {n : Nat}
-    (x y dx dy : QuotientCoefficients n α) : QuotientCoefficients n α :=
+    (x y dx dy : CoefficientTree n α) : CoefficientTree n α :=
   let logarithm := log evaluateLog x
   let power := exp evaluateExp (mul y logarithm)
   mul power (add (mul dy logarithm) (mul y (div dx x)))
 
-def directionalRaw {n : Nat} (x y dx dy : QuotientCoefficients n)
-    (degree precision budget : Nat) : QuotientCoefficients n Bounds :=
+def directionalRaw {n : Nat} (x y dx dy : CoefficientTree n)
+    (degree precision budget : Nat) : CoefficientTree n Bounds :=
   let point := fun value : Rat => some (Interval.point value)
   powerDirectional (logLeaf degree precision)
     (fun input => input.bind fun interval =>
@@ -662,24 +662,24 @@ def directionalRaw {n : Nat} (x y dx dy : QuotientCoefficients n)
 
 /-- The real coefficient tree of `exp (y * log x) * (dy * log x + y * (dx / x))`, which
 `directionalRaw` encloses. -/
-public noncomputable def idealPowerTangent {n : Nat} (x y dx dy : QuotientCoefficients n) :
-    QuotientCoefficients n ℝ :=
+public noncomputable def idealPowJVP {n : Nat} (x y dx dy : CoefficientTree n) :
+    CoefficientTree n ℝ :=
   let real := fun value : Rat => (value : ℝ)
   powerDirectional Real.log Real.exp (map real x) (map real y) (map real dx) (map real dy)
 
 /-- At scalar coefficients with a positive base the power tangent is
 `x ^ y * (dy * log x + y * (dx / x))`. -/
-public theorem idealPowerTangent_scalar (x y dx dy : Rat) (positive : 0 < x) :
-    (idealPowerTangent (.scalar x) (.scalar y) (.scalar dx) (.scalar dy)).primal =
+public theorem idealPowJVP_scalar (x y dx dy : Rat) (positive : 0 < x) :
+    (idealPowJVP (.scalar x) (.scalar y) (.scalar dx) (.scalar dy)).primal =
       (x : ℝ) ^ (y : ℝ) * ((dy : ℝ) * Real.log x + (y : ℝ) * ((dx : ℝ) / x)) := by
   have realPositive : (0 : ℝ) < x := by exact_mod_cast positive
   rw [Real.rpow_def_of_pos realPositive, mul_comm (Real.log x)]
   rfl
 
-theorem related_directionalRaw {n : Nat} (x y dx dy : QuotientCoefficients n)
+theorem related_directionalRaw {n : Nat} (x y dx dy : CoefficientTree n)
     (degree precision budget : Nat) :
     Related Holds (directionalRaw x y dx dy degree precision budget)
-      (idealPowerTangent x y dx dy) := by
+      (idealPowJVP x y dx dy) := by
   have hx := related_map _ _ holds_point x
   have hy := related_map _ _ holds_point y
   have hdx := related_map _ _ holds_point dx
@@ -694,10 +694,10 @@ theorem related_directionalRaw {n : Nat} (x y dx dy : QuotientCoefficients n)
       (related_mul holds_add holds_mul hy
         (related_div holds_add holds_sub holds_mul holds_div hdx hx)))
 
-def directionalBounds {n : Nat} (x y dx dy : QuotientCoefficients n)
+def directionalBounds {n : Nat} (x y dx dy : CoefficientTree n)
     (degree precision budget : Nat) :
-    Option { bounds : QuotientCoefficients n (Interval Rat) //
-      Related (Interval.ContainsReal some) bounds (idealPowerTangent x y dx dy) } :=
+    Option { bounds : CoefficientTree n (Interval Rat) //
+      Related (Interval.ContainsReal some) bounds (idealPowJVP x y dx dy) } :=
   match h : mapM id (directionalRaw x y dx dy degree precision budget) with
   | none => none
   | some bounds => some ⟨bounds,
@@ -724,23 +724,23 @@ def tailExp? (bits : Nat) : CertifiedExp := fun input =>
       simpa using hbound⟩
   else none
 
-private def coefficientBits : {n : Nat} → QuotientCoefficients n → Nat
+private def coefficientBits : {n : Nat} → CoefficientTree n → Nat
   | _, .scalar x => x.num.natAbs.log2 + 1 - x.den.log2
   | _, .dual x dx => max (coefficientBits x) (coefficientBits dx)
 
-private def coefficientSize : {n : Nat} → QuotientCoefficients n → Nat
+private def coefficientSize : {n : Nat} → CoefficientTree n → Nat
   | _, .scalar x => x.num.natAbs.log2 + x.den.log2 + 2
   | _, .dual x dx => max (coefficientSize x) (coefficientSize dx)
 
 private def boundsWidth : {n : Nat} →
-    QuotientCoefficients n (FloatLib.Numerics.Interval Rat) → Rat
+    CoefficientTree n (FloatLib.Numerics.Interval Rat) → Rat
   | _, .scalar bounds => bounds.hi - bounds.lo
   | _, .dual x dx => max (boundsWidth x) (boundsWidth dx)
 
 private def roundBounds? {α : Type} [ops : QuotientArithmetic α]
-    (bounds : QuotientCoefficients ops.depth (Interval Rat)) : Option α := do
-  let lower ← ops.decode (QuotientCoefficients.map (·.lo) bounds)
-  let upper ← ops.decode (QuotientCoefficients.map (·.hi) bounds)
+    (bounds : CoefficientTree ops.depth (Interval Rat)) : Option α := do
+  let lower ← ops.decode (CoefficientTree.map (·.lo) bounds)
+  let upper ← ops.decode (CoefficientTree.map (·.hi) bounds)
   let lowerCoefficients ← ops.encode lower
   let upperCoefficients ← ops.encode upper
   if lowerCoefficients == upperCoefficients then some lower else none
@@ -748,7 +748,7 @@ private def roundBounds? {α : Type} [ops : QuotientArithmetic α]
 /-- An accepted rounding returns the decoded lower endpoints, and the decoded upper endpoints
 have the same encoding in every coefficient. -/
 private theorem roundBounds?_eq_some {α : Type} [ops : QuotientArithmetic α]
-    {bounds : QuotientCoefficients ops.depth (Interval Rat)} {result : α}
+    {bounds : CoefficientTree ops.depth (Interval Rat)} {result : α}
     (accepted : roundBounds? bounds = some result) :
     ops.decode (map (·.lo) bounds) = some result ∧
       ∃ upper shared, ops.decode (map (·.hi) bounds) = some upper ∧
@@ -770,7 +770,7 @@ private theorem roundBounds?_eq_some {α : Type} [ops : QuotientArithmetic α]
 /-- Search at most `steps` enclosures from degree 8 and precision `budget`, and return the first
 rounding that `roundBounds?` accepts. -/
 private def refineBounds? {α : Type} [ops : QuotientArithmetic α] (budget steps : Nat)
-    (enclose : Nat → Nat → Option (QuotientCoefficients ops.depth (Interval Rat))) : Option α :=
+    (enclose : Nat → Nat → Option (CoefficientTree ops.depth (Interval Rat))) : Option α :=
   let rec search (degree precision : Nat) (previousWidth : Option Rat) : Nat → Option α
     | 0 => none
     | steps + 1 => do
@@ -786,7 +786,7 @@ private def refineBounds? {α : Type} [ops : QuotientArithmetic α] (budget step
   search 8 budget none steps
 
 private theorem refineBounds?.search_eq_some {α : Type} [ops : QuotientArithmetic α]
-    (enclose : Nat → Nat → Option (QuotientCoefficients ops.depth (Interval Rat)))
+    (enclose : Nat → Nat → Option (CoefficientTree ops.depth (Interval Rat)))
     (degree precision : Nat) (previousWidth : Option Rat) (steps : Nat) {result : α}
     (accepted : refineBounds?.search enclose degree precision previousWidth steps = some result) :
     ∃ degree precision bounds,
@@ -810,7 +810,7 @@ private theorem refineBounds?.search_eq_some {α : Type} [ops : QuotientArithmet
 /-- A successful refinement returns the decoded lower endpoints of a certified enclosure, and
 both decoded endpoints have the same encoding. -/
 private theorem refineBounds?_eq_some {α : Type} [ops : QuotientArithmetic α] {budget steps : Nat}
-    {certified : QuotientCoefficients ops.depth (Interval Rat) → Prop}
+    {certified : CoefficientTree ops.depth (Interval Rat) → Prop}
     {enclose : Nat → Nat → Option (Subtype certified)} {result : α}
     (accepted : refineBounds? budget steps (fun degree precision =>
       (enclose degree precision).map Subtype.val) = some result) :
@@ -830,7 +830,7 @@ The argument may lie outside the scalar format's range (`log1p` passes the exact
 Its primal must be positive, and every nested coefficient must have agreeing rounded enclosure
 endpoints. -/
 @[noinline] public def enclosedLog? {α : Type} [ops : QuotientArithmetic α]
-    (input : QuotientCoefficients ops.depth) : Option α :=
+    (input : CoefficientTree ops.depth) : Option α :=
   if input.primal ≤ 0 then none else
     let budget := 64 + (ops.depth + 1) * coefficientSize input
     refineBounds? budget 8 fun degree precision =>
@@ -840,7 +840,7 @@ endpoints. -/
 tree, and the result and the decoded upper endpoints share one encoding. Decoding success alone
 gives no finiteness or rounding law for an arbitrary codec. -/
 public theorem enclosedLog?_eq_some {α : Type} [ops : QuotientArithmetic α]
-    (input : QuotientCoefficients ops.depth) {result : α}
+    (input : CoefficientTree ops.depth) {result : α}
     (accepted : enclosedLog? input = some result) :
     ∃ bounds, Related (Interval.ContainsReal some) bounds
         (log Real.log (map (fun q : Rat => (q : ℝ)) input)) ∧
@@ -853,7 +853,7 @@ public theorem enclosedLog?_eq_some {α : Type} [ops : QuotientArithmetic α]
   · exact refineBounds?_eq_some accepted
 
 private def directionalReplay? {α : Type} [ops : QuotientArithmetic α]
-    (base exponent baseDirection exponentDirection : QuotientCoefficients ops.depth) : Option α :=
+    (base exponent baseDirection exponentDirection : CoefficientTree ops.depth) : Option α :=
   if base.primal ≤ 0 then none else
     let budget := 64 + (ops.depth + 1) *
       (coefficientSize base + coefficientSize exponent +
@@ -863,13 +863,13 @@ private def directionalReplay? {α : Type} [ops : QuotientArithmetic α]
         degree precision budget).map Subtype.val
 
 /-- A successful joint power-tangent replay has a positive base and returns the decoded lower
-endpoints of a certified enclosure of `idealPowerTangent`, and both decoded endpoints have the
+endpoints of a certified enclosure of `idealPowJVP`, and both decoded endpoints have the
 same encoding. -/
 private theorem directionalReplay?_eq_some {α : Type} [ops : QuotientArithmetic α]
-    (base exponent baseDirection exponentDirection : QuotientCoefficients ops.depth) {result : α}
+    (base exponent baseDirection exponentDirection : CoefficientTree ops.depth) {result : α}
     (accepted : directionalReplay? base exponent baseDirection exponentDirection = some result) :
     0 < base.primal ∧ ∃ bounds, Related (Interval.ContainsReal some) bounds
-        (idealPowerTangent base exponent baseDirection exponentDirection) ∧
+        (idealPowJVP base exponent baseDirection exponentDirection) ∧
       ops.decode (map (·.lo) bounds) = some result ∧
       ∃ upper shared, ops.decode (map (·.hi) bounds) = some upper ∧
         ops.encode result = some shared ∧ ops.encode upper = some shared := by
@@ -893,7 +893,7 @@ derivative bounds.
     (x : α) (seed : Option α) (isTanh : Bool) : Option α := do
   let input ← ops.encode x
   let upstream ← match seed with
-    | none => some (QuotientCoefficients.ofScalar ops.depth (1 : Rat))
+    | none => some (CoefficientTree.ofScalar ops.depth (1 : Rat))
     | some value => ops.encode value
   -- Cap the power by a bit budget, not the potentially enormous magnitude of a finite input.
   let magnitude := if input.primal > 0 then input.primal else -input.primal
@@ -913,7 +913,7 @@ derivative bounds.
       (slopeBounds input upstream isTanh (gridExp degree precision)).map Subtype.val
 
 private theorem enclosedSlope?.underflow_eq_some {α : Type} [ops : QuotientArithmetic α]
-    (isTanh : Bool) (input upstream : QuotientCoefficients ops.depth)
+    (isTanh : Bool) (input upstream : CoefficientTree ops.depth)
     (limit bits steps : Nat) {result : α}
     (accepted : enclosedSlope?.underflow isTanh input upstream limit bits steps = some result) :
     ∃ bounds, Related (Interval.ContainsReal some) bounds (idealSlope input upstream isTanh) ∧
@@ -944,8 +944,8 @@ result means numerically depends on the selected codec's laws. -/
 public theorem enclosedSlope?_eq_some {α : Type} [ops : QuotientArithmetic α]
     (x : α) (seed : Option α) (isTanh : Bool) {result : α}
     (accepted : enclosedSlope? x seed isTanh = some result) :
-    ∃ (input upstream : QuotientCoefficients ops.depth)
-        (bounds : QuotientCoefficients ops.depth (Interval Rat)),
+    ∃ (input upstream : CoefficientTree ops.depth)
+        (bounds : CoefficientTree ops.depth (Interval Rat)),
       ops.encode x = some input ∧
       (match seed with
         | none => some (ofScalar ops.depth (1 : Rat))
@@ -956,7 +956,7 @@ public theorem enclosedSlope?_eq_some {α : Type} [ops : QuotientArithmetic α]
         ops.encode result = some shared ∧ ops.encode upper = some shared := by
   unfold enclosedSlope? at accepted
   obtain ⟨input, inputEncoded, accepted⟩ := Option.bind_eq_some_iff.mp accepted
-  let replay := fun upstream : QuotientCoefficients ops.depth =>
+  let replay := fun upstream : CoefficientTree ops.depth =>
     let magnitude := if input.primal > 0 then input.primal else -input.primal
     let limit := Nat.floor ((if isTanh then 2 else 1) * magnitude)
     let precision := 64 + coefficientBits upstream + ops.depth * coefficientBits input
@@ -995,16 +995,16 @@ positive-base rule with a zero outer exponent direction. The search is bounded, 
 bases, failed finite conversion or inconclusive bounds return `none`. Logarithms and
 exponentials use rounded binary-grid arithmetic, and the exponential argument must fit a work
 budget derived from the original coefficient sizes before its enclosure is evaluated.
-`enclosedPowerSlope?_eq_some` gives the enclosure, by `idealPower` in the constant case and by
-`idealPowerTangent` in the varying case.
+`enclosedPowerSlope?_eq_some` gives the enclosure, by `idealPowerSlope` in the constant case and by
+`idealPowJVP` in the varying case.
 -/
 @[noinline] public def enclosedPowerSlope? {α : Type} [ops : QuotientArithmetic α]
     (x exponent seed : α) : Option α := do
   let input ← ops.encode x
   let exponent ← ops.encode exponent
   let upstream ← ops.encode seed
-  if exponent != QuotientCoefficients.ofScalar ops.depth exponent.primal then
-    directionalReplay? input exponent upstream (QuotientCoefficients.ofScalar ops.depth 0)
+  if exponent != CoefficientTree.ofScalar ops.depth exponent.primal then
+    directionalReplay? input exponent upstream (CoefficientTree.ofScalar ops.depth 0)
   else
     let budget := 64 + (ops.depth + 1) *
       (coefficientSize input + coefficientSize exponent + coefficientSize upstream)
@@ -1012,21 +1012,22 @@ budget derived from the original coefficient sizes before its enclosure is evalu
       (powerBounds input upstream exponent.primal degree precision budget).map Subtype.val
 
 /-- A successful power-slope recovery returns a rounded lower endpoint of a certified enclosure:
-of `idealPower` when the encoded exponent is constant in every direction, and otherwise of
-`idealPowerTangent` in the seed direction at a positive base. Both endpoint roundings have the
+of `idealPowerSlope` when the encoded exponent is constant in every direction, and otherwise of
+`idealPowJVP` in the seed direction at a positive base. Both endpoint roundings have the
 same encoding. -/
 public theorem enclosedPowerSlope?_eq_some {α : Type} [ops : QuotientArithmetic α]
     (x exponent seed : α) {result : α}
     (accepted : enclosedPowerSlope? x exponent seed = some result) :
-    ∃ (input power upstream : QuotientCoefficients ops.depth)
-        (bounds : QuotientCoefficients ops.depth (Interval Rat)),
+    ∃ (input power upstream : CoefficientTree ops.depth)
+        (bounds : CoefficientTree ops.depth (Interval Rat)),
       ops.encode x = some input ∧ ops.encode exponent = some power ∧
       ops.encode seed = some upstream ∧
       (power = ofScalar ops.depth power.primal ∧
-          Related (Interval.ContainsReal some) bounds (idealPower input upstream power.primal) ∨
+          Related (Interval.ContainsReal some) bounds
+              (idealPowerSlope input upstream power.primal) ∨
         power ≠ ofScalar ops.depth power.primal ∧ 0 < input.primal ∧
           Related (Interval.ContainsReal some) bounds
-            (idealPowerTangent input power upstream (ofScalar ops.depth 0))) ∧
+            (idealPowJVP input power upstream (ofScalar ops.depth 0))) ∧
       ops.decode (map (·.lo) bounds) = some result ∧
       ∃ upper shared, ops.decode (map (·.hi) bounds) = some upper ∧
         ops.encode result = some shared ∧ ops.encode upper = some shared := by
@@ -1057,7 +1058,7 @@ coefficient tree, so the mixed coefficients of a varying exponent are kept and n
 constants. Finite conversion and a positive base primal are required, and every coefficient's
 rounded endpoints must agree. Bounded work or an unsupported domain returns `none`.
 -/
-@[noinline] public def enclosedPowerTangent? {α : Type} [ops : QuotientArithmetic α]
+@[noinline] public def enclosedPowJVP? {α : Type} [ops : QuotientArithmetic α]
     (x y dx dy : α) : Option α := do
   let base ← ops.encode x
   if base.primal ≤ 0 then none else do
@@ -1067,21 +1068,21 @@ rounded endpoints must agree. Bounded work or an unsupported domain returns `non
     directionalReplay? base exponent baseDirection exponentDirection
 
 /-- A successful power-tangent recovery has a positive encoded base and returns a rounded lower
-endpoint of a certified enclosure of `idealPowerTangent`, and both endpoint roundings have the
+endpoint of a certified enclosure of `idealPowJVP`, and both endpoint roundings have the
 same encoding. -/
-public theorem enclosedPowerTangent?_eq_some {α : Type} [ops : QuotientArithmetic α]
-    (x y dx dy : α) {result : α} (accepted : enclosedPowerTangent? x y dx dy = some result) :
-    ∃ (base exponent baseDirection exponentDirection : QuotientCoefficients ops.depth)
-        (bounds : QuotientCoefficients ops.depth (Interval Rat)),
+public theorem enclosedPowJVP?_eq_some {α : Type} [ops : QuotientArithmetic α]
+    (x y dx dy : α) {result : α} (accepted : enclosedPowJVP? x y dx dy = some result) :
+    ∃ (base exponent baseDirection exponentDirection : CoefficientTree ops.depth)
+        (bounds : CoefficientTree ops.depth (Interval Rat)),
       ops.encode x = some base ∧ ops.encode y = some exponent ∧
       ops.encode dx = some baseDirection ∧ ops.encode dy = some exponentDirection ∧
       0 < base.primal ∧
       Related (Interval.ContainsReal some) bounds
-        (idealPowerTangent base exponent baseDirection exponentDirection) ∧
+        (idealPowJVP base exponent baseDirection exponentDirection) ∧
       ops.decode (map (·.lo) bounds) = some result ∧
       ∃ upper shared, ops.decode (map (·.hi) bounds) = some upper ∧
         ops.encode result = some shared ∧ ops.encode upper = some shared := by
-  unfold enclosedPowerTangent? at accepted
+  unfold enclosedPowJVP? at accepted
   obtain ⟨base, baseEncoded, accepted⟩ := Option.bind_eq_some_iff.mp accepted
   split at accepted
   · cases accepted

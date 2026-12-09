@@ -47,16 +47,11 @@ open FloatLib.Floats (Binary32)
 open FloatLib.Floats.ExecFloat (Binary)
 open FloatLib.Floats.ExecFloat.Binary (ofBits32)
 
-namespace TorchLean.Examples.Widgets
+namespace TorchLeanExamples.DeepDives.WidgetGallery
+open TorchLean
+open TorchLeanExamples.Models.RL
 
 namespace World
-
-/-- A 4×4 GridWorld with start `(0, 0)` and goal `(3, 3)`. -/
-def env : GridWorld 4 4 :=
-  { start := (⟨0, by decide⟩, ⟨0, by decide⟩)
-    goal := (⟨3, by decide⟩, ⟨3, by decide⟩)
-    -- The widgets never read the discount, so any literal serves.
-    discount := 0 }
 
 /-- The position `(1, 2)`, drawn by the state widget `#gridworld_view`. -/
 def pos : GridWorld.State 4 4 :=
@@ -80,9 +75,9 @@ def path : Array (GridWorld.State 4 4) :=
     (⟨3, by decide⟩, ⟨3, by decide⟩)
   ]
 
-#gridworld_view env, pos
-#gridworld_policy_view env, policy
-#gridworld_path_view env, path
+#gridworld_view GridWorld.cornerToCorner, pos
+#gridworld_policy_view GridWorld.cornerToCorner, policy
+#gridworld_path_view GridWorld.cornerToCorner, path
 
 end World
 
@@ -92,19 +87,19 @@ A synthetic training log: a decaying loss with a small oscillation, and a satura
 Hand-written curves have predictable extremes, which suits a check of the renderer's axis scaling
 and legend layout.
 -/
-def log : Training.TrainLog :=
+def log : Trainer.TrainLog :=
   let n : Nat := 40
   let steps : Array Nat := Array.range n
   let loss : Tensor Float [n] :=
-    Tensor.generateFlat [n] (fun i =>
-      let t : Float := Float.ofNat i
+    Tensor.ofFlatFn fun i =>
+      let t : Float := Float.ofNat i.val
       -- `exp (-0.08 t)` decays from `1` toward `0`, with a sine wobble of amplitude `0.03`.
-      (Float.exp (-0.08 * t)) + 0.03 * Float.sin (0.7 * t))
+      (Float.exp (-0.08 * t)) + 0.03 * Float.sin (0.7 * t)
   let acc : Tensor Float [n] :=
-    Tensor.generateFlat [n] (fun i =>
-      let t : Float := Float.ofNat i
+    Tensor.ofFlatFn fun i =>
+      let t : Float := Float.ofNat i.val
       -- Rises from `0.4` toward `1`, like a validation accuracy.
-      0.4 + 0.6 * (1.0 - Float.exp (-0.12 * t)))
+      0.4 + 0.6 * (1.0 - Float.exp (-0.12 * t))
   { title := "Sample training loop"
     steps := steps
     series := #[
@@ -120,7 +115,7 @@ def log : Training.TrainLog :=
 def labels : Array String := #["cat", "dog", "owl"]
 
 /-- A three-class confusion matrix with a clear diagonal and a few off-diagonal mistakes. -/
-def confusion : Training.ConfusionMatrix :=
+def confusion : Trainer.ConfusionMatrix :=
   { counts := #[
       #[8, 1, 0]
     , #[2, 6, 1]
@@ -136,8 +131,7 @@ A rank-three tensor whose entries encode their coordinates as `100 i + 10 j + k`
 axis ordering can be read straight off the values.
 -/
 def grid : Tensor Nat [2, 3, 4] :=
-  Tensor.generate [2, 3, 4] fun coordinates =>
-    coordinates.getD 0 0 * 100 + coordinates.getD 1 0 * 10 + coordinates.getD 2 0
+  Tensor.ofCoordFn fun (i, j, k, _) => i.val * 100 + j.val * 10 + k.val
 
 /--
 `0.1`, given by its bit pattern.
@@ -170,9 +164,8 @@ A `[2, 2, 3]` tensor with entries `(100 i + 10 j + k + decimalTenth) / 7`, compu
 `Float` and rounded to binary32. The viewer shows the fields of the rounded values.
 -/
 def cube : Tensor Binary32 [2, 2, 3] :=
-  Tensor.generate [2, 2, 3] fun coordinates =>
-    let base : Float := Float.ofNat
-      (coordinates.getD 0 0 * 100 + coordinates.getD 1 0 * 10 + coordinates.getD 2 0)
+  Tensor.ofCoordFn fun (i, j, k, _) =>
+    let base : Float := Float.ofNat (i.val * 100 + j.val * 10 + k.val)
     Binary.ofFloat ((base + decimalTenth) / 7.0)
 
 /-- A small integer matrix, to show the viewer with no rounding to worry about. -/
@@ -193,7 +186,7 @@ def graph (op : Op [.value [2], .value [2]] [.value [2]]) : IR.Graph :=
     outputs := #[⟨2, 0⟩] }
 
 /-- The concrete input fed to the addition graph. -/
-def input : List (Op.Value Float) :=
+def input : List (ErasedValue Float) :=
   [⟨.value [2], ([0.60, -0.20] : Tensor Float [2])⟩]
 
 /-- The constant attached to node 1 of `graph`. -/
@@ -215,9 +208,9 @@ def qnan : Binary32 :=
 
 /-- The input box of the addition graph: `[-1, 1]` in both coordinates. -/
 def inputBox : CROWN.FlatBox Float :=
-  { dim := 2
-    lo := [-1.0, -1.0]
-    hi := [1.0, 1.0] }
+  ⟨2,
+    [-1.0, -1.0],
+    [1.0, 1.0]⟩
 
 /-- The seed box of each graph input: `inputBox` for input node 0. -/
 def seeds (id : Nat) : Option (CROWN.FlatBox Float) :=
@@ -228,7 +221,7 @@ def boxes : Array (Option (CROWN.FlatBox Float)) :=
   CROWN.Op.runIBP (graph (op := .add)) payload seeds
 
 /-- The CROWN affine bounds of every node of the addition graph over input node 0. -/
-def affine : Array (Option (CROWN.Graph.FlatAffineBounds Float)) :=
+def affine : Array (Option (CROWN.FlatAffineBounds Float)) :=
   CROWN.Op.runCROWN (graph (op := .add)) payload { inputId := 0, inputDim := 2 } seeds
     boxes inputBox
 
@@ -286,4 +279,4 @@ def tape : Tape (SomeTensor Float) :=
 -- Interop: preview how a small PyTorch model maps to TorchLean constructors.
 #pytorch_translate_file "TorchLeanExamples/Interop/PyTorch/MLP/train_mlp.py"
 
-end TorchLean.Examples.Widgets
+end TorchLeanExamples.DeepDives.WidgetGallery

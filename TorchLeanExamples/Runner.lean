@@ -6,10 +6,20 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLeanExamples.Models.Classical.KMeans
+public import TorchLeanExamples.Models.Classical.Perceptron
+public import TorchLeanExamples.Models.Graph.GAT
+public import TorchLeanExamples.Models.Multimodal.CLIP
+public import TorchLeanExamples.Models.Sequence.BERT
+public import TorchLeanExamples.Models.Sequence.LLaMA
+public import TorchLeanExamples.Models.Sequence.Word2Vec
 public import TorchLeanExamples.Models.Supervised.MLP
 public import TorchLeanExamples.Models.Supervised.KAN
 public import TorchLeanExamples.Models.Supervised.LSTMRegression
+public import TorchLeanExamples.Models.Supervised.TwoGPUs
 public import TorchLeanExamples.Models.Vision.CNN
+public import TorchLeanExamples.Models.Vision.Classic
+public import TorchLeanExamples.Models.Vision.Efficient
 public import TorchLeanExamples.Models.Vision.ResNet
 public import TorchLeanExamples.Models.Vision.ViT
 public import TorchLeanExamples.Models.Sequence.Recurrent
@@ -22,12 +32,20 @@ public import TorchLeanExamples.Models.Sequence.CharGPT
 public import TorchLeanExamples.Models.Generative.Autoencoder
 public import TorchLeanExamples.Models.Generative.MAE
 public import TorchLeanExamples.Models.Generative.Diffusion
+public import TorchLeanExamples.Models.Generative.NormalizingFlow
 public import TorchLeanExamples.Models.Operators.ComplexRegression
 public import TorchLeanExamples.Models.Operators.FNOBurgers
 public import TorchLeanExamples.Models.Operators.PINNPoisson
 public import TorchLeanExamples.Models.RL.PPOCartPole
 public import TorchLeanExamples.Models.RL.PPOGridWorld
+public import TorchLeanExamples.Models.RL.A2CGridWorld
+public import TorchLeanExamples.Models.RL.OffPolicyPointMass
+public import TorchLeanExamples.Models.RL.TreeSearchNim
 public import TorchLeanExamples.Models.RL.DQNReplay
+public import TorchLeanExamples.Models.RL.DynamicProgramming
+public import TorchLeanExamples.Models.RL.TabularGridWorld
+public import TorchLeanExamples.Models.RL.DQNGridWorld
+public import TorchLeanExamples.Models.RL.Bandits
 public import TorchLeanExamples.DeepDives.AutogradTransforms
 public import TorchLeanExamples.DeepDives.Floats.Float32Semantics
 public import TorchLeanExamples.DeepDives.GraphSemantics
@@ -35,12 +53,16 @@ public import TorchLeanExamples.DeepDives.IRAxisOps
 public import TorchLeanExamples.DeepDives.Sequential
 public import TorchLeanExamples.DeepDives.TorchIRPyTorch
 public import TorchLeanExamples.Tree.Bench
+public import TorchLeanExamples.Profiler.Overhead
+public import TorchLeanExamples.Profiler.Train
+public import TorchLeanExamples.Reveal.Order
 public import TorchLeanExamples.Quickstart.Autograd
+public import TorchLeanExamples.Quickstart.CustomOps
 public import TorchLeanExamples.Quickstart.MLP
 public import TorchLeanExamples.Quickstart.Tensors
 public import TorchLeanExamples.Data.Loaders.CSV
 public import TorchLeanExamples.Data.Loaders.NPY
-public import TorchLeanExamples.Data.Loaders.CifarImages
+public import TorchLeanExamples.Data.Loaders.CIFARImages
 public import TorchLeanExamples.Interop.PyTorch.Roundtrip
 public import TorchLeanExamples.Interop.JAX
 
@@ -57,7 +79,8 @@ global executable entry point.
 
 open System
 
-namespace TorchLean.Examples.Runner
+namespace TorchLeanExamples.Runner
+open TorchLean
 
 /-- One runnable example, as the dispatcher sees it. -/
 structure Command where
@@ -104,105 +127,180 @@ def commandGroups : List CommandGroup :=
     { title := "Quickstarts"
       commands :=
         [ unitCommand "quickstart_tensors" "construct, transform, and print typed tensors"
-            Examples.Quickstart.Tensors.main
+            TorchLeanExamples.Quickstart.Tensors.main
         , unitCommand "quickstart_autograd" "differentiate tensor functions and model losses"
-            Examples.Quickstart.Autograd.main
+            TorchLeanExamples.Quickstart.Autograd.main
         , unitCommand "quickstart_mlp" "train and evaluate a small regression MLP"
-            Examples.Quickstart.MLP.main (offersDeviceChoice := true)
+            TorchLeanExamples.Quickstart.MLP.main (offersDeviceChoice := true)
+        , unitCommand "quickstart_custom_ops" "declare your own operators and train with them"
+            TorchLeanExamples.Quickstart.CustomOps.main (offersDeviceChoice := true)
+        ] }
+  , { title := "Famous models on small datasets"
+      commands :=
+        [ unitCommand "perceptron" "train Rosenblatt's perceptron on separable points"
+            Models.Classical.Perceptron.main (offersDeviceChoice := true)
+        , unitCommand "kmeans" "cluster points by k-means++ and Lloyd, then by gradient"
+            Models.Classical.KMeans.main (offersDeviceChoice := true)
+        , unitCommand "gat" "classify Zachary's karate club by a graph attention network"
+            Models.Graph.GAT.main
+        , unitCommand "clip" "align paired views by CLIP's contrastive two-tower model"
+            Models.Multimodal.CLIP.main
+        , unitCommand "bert" "pretrain BERT by masked-LM and next-sentence prediction"
+            Models.Sequence.BERT.main
+        , unitCommand "word2vec" "learn word vectors by skip-gram with negative sampling"
+            Models.Sequence.Word2Vec.main
+        , unitCommand "llama" "train a LLaMA-style decoder on arithmetic progressions"
+            Models.Sequence.LLaMA.main
         ] }
   , { title := "Supervised and vision"
       commands :=
         [ statusCommand "mlp" "train an MLP on supervised CSV data"
-            Examples.MLP.main (offersDeviceChoice := true)
+            Models.Supervised.MLP.main (offersDeviceChoice := true)
         , statusCommand "kan" "train a Kolmogorov-Arnold network on CSV data"
-            Examples.KAN.main (offersDeviceChoice := true)
+            Models.Supervised.KAN.main (offersDeviceChoice := true)
         , statusCommand "lstm_regression" "forecast a scalar sequence with an LSTM"
-            Examples.LSTMRegression.main (offersDeviceChoice := true)
+            Models.Supervised.LSTMRegression.main (offersDeviceChoice := true)
+        , unitCommand "two_gpus" "train on one GPU while a second evaluates snapshots"
+            Models.Supervised.TwoGPUs.main
         , statusCommand "cnn" "train a convolutional image classifier"
-            Examples.CNN.main (offersDeviceChoice := true)
+            Models.Vision.CNN.main (offersDeviceChoice := true)
+        , unitCommand "lenet5" "train LeNet-5 (nn.cnn) on synthetic images"
+            Models.Vision.Classic.mainLeNet5 (offersDeviceChoice := true)
+        , unitCommand "alexnet" "train a narrow AlexNet (nn.cnn) on synthetic images"
+            Models.Vision.Classic.mainAlexNet (offersDeviceChoice := true)
+        , unitCommand "vgg11" "train a narrow VGG-11 (nn.cnn) on synthetic images"
+            Models.Vision.Classic.mainVGG11 (offersDeviceChoice := true)
+        , unitCommand "mobilenetv2" "train a narrow MobileNetV2 (nn.mbconvNet) on synthetic images"
+            Models.Vision.Efficient.mainMobileNetV2 (offersDeviceChoice := true)
+        , unitCommand "efficientnetb0" "train a narrow EfficientNet-B0 (nn.mbconvNet)"
+            Models.Vision.Efficient.mainEfficientNetB0 (offersDeviceChoice := true)
+        , unitCommand "densenet121" "train a narrow DenseNet-121 (nn.denseNet) on synthetic images"
+            Models.Vision.Efficient.mainDenseNet121 (offersDeviceChoice := true)
         , statusCommand "resnet" "train a residual image classifier"
-            Examples.ResNet.main (offersDeviceChoice := true)
+            Models.Vision.ResNet.main (offersDeviceChoice := true)
         , statusCommand "vit" "train a compact vision transformer"
-            Examples.ViT.main (offersDeviceChoice := true)
+            Models.Vision.ViT.main (offersDeviceChoice := true)
         ] }
   , { title := "Sequence"
       commands :=
         [ statusCommand "rnn" "train a vanilla recurrent text model"
-            (Examples.Recurrent.main .rnn) (offersDeviceChoice := true)
+            (Models.Sequence.Recurrent.main .rnn) (offersDeviceChoice := true)
         , statusCommand "lstm" "train an LSTM text model"
-            (Examples.Recurrent.main .lstm) (offersDeviceChoice := true)
+            (Models.Sequence.Recurrent.main .lstm) (offersDeviceChoice := true)
         , statusCommand "transformer" "train a small transformer text model"
-            Examples.Transformer.main (offersDeviceChoice := true)
+            Models.Sequence.Transformer.main (offersDeviceChoice := true)
         , statusCommand "chargpt" "train an indexed character-level GPT"
-            Examples.CharGPT.main (offersDeviceChoice := true)
+            Models.Sequence.CharGPT.main (offersDeviceChoice := true)
         , statusCommand "gpt2" "train and sample a byte-level GPT"
-            Examples.GPT2.main (offersDeviceChoice := true)
+            Models.Sequence.GPT2.main (offersDeviceChoice := true)
         , statusCommand "gpt2_saved" "load a saved GPT checkpoint and generate text"
-            Examples.GPT2Saved.main (offersDeviceChoice := true)
-        , statusCommand "text_gpt2" "train byte or BPE GPT models on a text corpus"
-            Examples.TextGPT2.main
+            Models.Sequence.GPT2Saved.main (offersDeviceChoice := true)
+        , statusCommand "text_gpt2" "train a GPT on a GPT-2 BPE-tokenized text corpus"
+            Models.Sequence.TextGPT2.main
         , statusCommand "gpt_adder" "train a GPT on digit addition"
-            Examples.GPTAdder.main
+            Models.Sequence.GPTAdder.main
         , statusCommand "mamba" "train a compact Mamba-style sequence model"
-            Examples.Mamba.main (offersDeviceChoice := true)
+            Models.Sequence.Mamba.main (offersDeviceChoice := true)
         ] }
   , { title := "Generative and operator learning"
       commands :=
         [ statusCommand "autoencoder" "reconstruct a compact vector of CIFAR values"
-            Examples.Autoencoder.main (offersDeviceChoice := true)
+            Models.Generative.Autoencoder.main (offersDeviceChoice := true)
         , statusCommand "mae" "train a masked image autoencoder"
-            Examples.MAE.main (offersDeviceChoice := true)
+            Models.Generative.MAE.main (offersDeviceChoice := true)
         , statusCommand "diffusion" "train and sample an image diffusion model"
-            Examples.Diffusion.main (offersDeviceChoice := true)
+            Models.Generative.Diffusion.main (offersDeviceChoice := true)
+        , unitCommand "realnvp" "fit a RealNVP normalizing flow to two moons and sample it"
+            Models.Generative.NormalizingFlow.realNVPMain (offersDeviceChoice := true)
+        , unitCommand "glow" "fit a Glow normalizing flow to striped images and sample it"
+            Models.Generative.NormalizingFlow.glowMain (offersDeviceChoice := true)
         , statusCommand "fno1d_burgers" "learn the one-dimensional Burgers operator"
-            Examples.FNOBurgers.main (offersDeviceChoice := true)
+            Models.Operators.FNOBurgers.main (offersDeviceChoice := true)
         , unitCommand "pinn" "train a neural field from an equation and boundary conditions"
-            Examples.PINNPoisson.main
+            Models.Operators.PINNPoisson.main
         , unitCommand "complex_regression" "fit complex parameters using a real loss"
-            Examples.ComplexRegression.main
+            Models.Operators.ComplexRegression.main
         ] }
   , { title := "Reinforcement learning"
       commands :=
         [ statusCommand "ppo_cartpole" "train and evaluate PPO on CartPole"
-            Examples.PPOCartPole.main (offersDeviceChoice := true)
+            Models.RL.PPOCartPole.main (offersDeviceChoice := true)
         , statusCommand "ppo_gridworld" "train PPO against a checked GridWorld contract"
-            Examples.PPOGridWorld.main (offersDeviceChoice := true)
+            Models.RL.PPOGridWorld.main (offersDeviceChoice := true)
+        , statusCommand "a2c_gridworld" "train A2C, PPO without its clip, on the GridWorld"
+            Models.RL.A2CGridWorld.main (offersDeviceChoice := true)
+        , statusCommand "ddpg_point_mass" "train DDPG on a point mass"
+            (Models.RL.OffPolicyPointMass.main .ddpg) (offersDeviceChoice := true)
+        , statusCommand "td3_point_mass" "train TD3, twin critics and target smoothing, on it"
+            (Models.RL.OffPolicyPointMass.main .td3) (offersDeviceChoice := true)
+        , statusCommand "sac_point_mass" "train SAC, a squashed Gaussian with entropy, on it"
+            (Models.RL.OffPolicyPointMass.main .sac) (offersDeviceChoice := true)
+        , statusCommand "uct_nim" "play Nim by UCT, a tree search with random rollouts"
+            (Models.RL.TreeSearchNim.main .uct)
+        , statusCommand "alphazero_nim" "train AlphaZero, PUCT search and self-play, on Nim"
+            (Models.RL.TreeSearchNim.main .alphaZero) (offersDeviceChoice := true)
         , statusCommand "dqn_replay" "print replay-buffer sizes and DQN minibatch losses"
-            Examples.DQNReplay.main
+            Models.RL.DQNReplay.main
+        , statusCommand "dqn_gridworld" "train DQN on the 4x4 GridWorld"
+            (Models.RL.DQNGridWorld.main false) (offersDeviceChoice := true)
+        , statusCommand "double_dqn_gridworld" "train Double DQN on the 4x4 GridWorld"
+            (Models.RL.DQNGridWorld.main true) (offersDeviceChoice := true)
+        , statusCommand "dynamic_programming" "solve GridWorld by value and policy iteration"
+            Models.RL.DynamicProgramming.main
+        , statusCommand "tabular_gridworld" "learn GridWorld by Q-learning, SARSA and Double Q"
+            Models.RL.TabularGridWorld.main
+        , statusCommand "bandits" "compare epsilon-greedy, UCB1 and Thompson sampling"
+            Models.RL.Bandits.main
         ] }
   , { title := "External graphs and weights"
       commands :=
         [ unitCommand "pytorch_roundtrip" "run Lean models on checked-in PyTorch state dicts"
-            Examples.PyTorchRoundtrip.main
+            Interop.PyTorch.Roundtrip.main
         , unitCommand "jaxpr" "import captured JAX graphs and compare their Lean outputs"
-            Examples.Jaxpr.run
+            Interop.JAX.main
         ] }
   , { title := "Data"
       commands :=
         [ unitCommand "data_csv" "load and validate supervised CSV tensors"
-            Examples.CSV.main (offersDeviceChoice := true)
+            Data.Loaders.CSV.main (offersDeviceChoice := true)
         , unitCommand "data_npy" "load and validate NumPy tensor files"
-            Examples.NPY.main (offersDeviceChoice := true)
+            Data.Loaders.NPY.main (offersDeviceChoice := true)
         , unitCommand "data_cifar10" "load prepared CIFAR-10 image tensors"
-            Examples.CifarImages.main (offersDeviceChoice := true)
+            Data.Loaders.CIFARImages.main (offersDeviceChoice := true)
         ] }
   , { title := "Deep dives"
       commands :=
         [ unitCommand "autograd_transforms" "run Jacobian, Hessian, JVP, HVP and detach examples"
-            Examples.AutogradTransforms.main
+            DeepDives.AutogradTransforms.main
         , unitCommand "float32_semantics" "inspect executable binary32 semantics"
-            Examples.Float32Semantics.main
+            DeepDives.Floats.Float32Semantics.main
         , unitCommand "sequential" "evaluate a sequential model, then train it"
-            Examples.Sequential.main (offersDeviceChoice := true)
+            DeepDives.Sequential.main (offersDeviceChoice := true)
         , unitCommand "ir_axis_ops" "evaluate axis operations as graphs of registered operators"
-            Examples.IRAxisOps.main
+            DeepDives.IRAxisOps.main
         , unitCommand "graph_semantics"
             "evaluate a graph and propagate its interval bounds"
-            Examples.GraphSemantics.main
+            DeepDives.GraphSemantics.main
         , unitCommand "torch_ir_pytorch" "export TorchLean IR for PyTorch execution"
-            Examples.TorchIRPyTorch.main
+            DeepDives.TorchIRPyTorch.main
         , statusCommand "tree_bench" "time tree arenas on the host and the device"
-            Examples.Tree.Bench.main (offersDeviceChoice := true)
+            TorchLeanExamples.Tree.Bench.main (offersDeviceChoice := true)
+        , statusCommand "reveal_order" "reveal the order a kernel adds in from its outputs"
+            TorchLeanExamples.Reveal.Order.main
+        ] }
+  , { title := "Profiling"
+      commands :=
+        [ unitCommand "profile_train" "profile a training loop under a schedule"
+            TorchLeanExamples.Profiler.Train.main (offersDeviceChoice := true)
+        , unitCommand "profile_overhead" "measure the profiler's cost on a training step"
+            TorchLeanExamples.Profiler.Overhead.main (offersDeviceChoice := true)
+        , statusCommand "profile" "compare two profiler summaries: profile compare BASE CAND"
+            fun args => do
+              match ← TorchLean.Profiler.route args with
+              | some code => pure code
+              | none =>
+                IO.eprintln TorchLean.Profiler.Options.usage
+                pure 2
         ] }
   ]
 
@@ -234,11 +332,13 @@ def usage : String :=
     [ ""
     , "Runtime flags:"
     , "  --choose                         ask for a device when the example supports --device"
-    , s!"  --device auto|{Backend.Device.help}"
+    , s!"  --device auto|{Backend.Device.choices}"
     , "  --arithmetic native|ieee|complex"
     , "      arithmetic availability depends on the example; check its --help"
     , "  --seed N"
     , "  --show-backend"
+    , "  --profile[=DIR]                  profile the example into DIR (default profile), as"
+    , "      DIR/trace-N.json and DIR/summary-N.json; TORCHLEAN_PROFILE=DIR does the same"
     , ""
     , "Verification commands live under `scripts/lake.sh exe verify -- list`."
     , "Use `scripts/lake.sh exe torchlean <example> --help` for command-specific flags."
@@ -319,7 +419,7 @@ def findCommand (name : String) : List CommandGroup → Option Command
 A `--device` with a missing value counts as a device flag, so the command's own parser reports it.
 -/
 def needsDeviceChoice (args : List String) : Bool :=
-  if CLI.hasHelp args || hasDeviceFlag args then
+  if CLI.isHelpRequested args || hasDeviceFlag args then
     false
   else
     match splitCommandArgs? args with
@@ -343,7 +443,7 @@ def chooseDevice (args : List String) : IO (List String) := do
   pure (applyDeviceChoice args (← askDevice))
 
 /-- Run one example by name, printing the usage text and failing if the name is unknown. -/
-def runCmd (cmd : String) (args : List String) : IO UInt32 := do
+def runCommand (cmd : String) (args : List String) : IO UInt32 := do
   match findCommand cmd commandGroups with
   | some command => command.run args
   | none =>
@@ -352,21 +452,37 @@ def runCmd (cmd : String) (args : List String) : IO UInt32 := do
       IO.eprintln usage
       pure 1
 
+/-- Run `action` under the profiler when `config?` asks for it, print the table of each saved
+capture and say where the files went. -/
+def profiled (config? : Option TorchLean.Profiler.Config) (action : IO UInt32) : IO UInt32 := do
+  let some config := config? | action
+  let (code, reports) ← TorchLean.Profiler.run config action
+  for report in reports do
+    IO.println report.table
+  if let some dir := config.output?.orElse fun _ => config.summary? then
+    IO.println s!"profile: {reports.size} captures written to {dir}"
+  pure code
+
 /-- Entry point of the `torchlean` executable.
 
 The runner answers `--help` before the command name and a leading `--list` itself, and it drops
-`--choose` wherever it appears. All other arguments go to the example: runtime flags written
-before the command name come first, then the example's own arguments. -/
+`--choose` and `--profile[=DIR]` wherever they appear. With `--profile`, or with
+`TORCHLEAN_PROFILE=DIR` or `TORCHLEAN_PROFILE_SUMMARY=DIR` set, the example runs under
+`TorchLean.Profiler.run`, configured by the other `TORCHLEAN_PROFILE_*` variables
+(`Profiler.Config.fromEnv`). All other arguments
+go to the example: runtime flags written before the command name come first, then the example's
+own arguments. -/
 def main (args : List String) : IO UInt32 := do
   let args := CLI.dropDashDash args
-  let choose := args.contains "--choose" && !CLI.hasHelp args
+  let choose := args.contains "--choose" && !CLI.isHelpRequested args
   let args := args.filter (· != "--choose")
+  let (profileDir, args) := TorchLean.Profiler.takeFlag args
   match args with
   | .nil =>
-      IO.eprintln Examples.Runner.usage
+      IO.eprintln TorchLeanExamples.Runner.usage
       pure 1
   | "--help" :: _ | "-h" :: _ =>
-      IO.println Examples.Runner.usage
+      IO.println TorchLeanExamples.Runner.usage
       pure 0
   | "--list" :: _ =>
       commandNames.forM IO.println
@@ -374,18 +490,27 @@ def main (args : List String) : IO UInt32 := do
   | _ =>
       let args ←
         if choose then
-          Examples.Runner.chooseDevice args
+          TorchLeanExamples.Runner.chooseDevice args
         else
           pure args
-      match Examples.Runner.splitCommandArgs? args with
+      match TorchLeanExamples.Runner.splitCommandArgs? args with
       | none =>
-          IO.eprintln Examples.Runner.usage
+          IO.eprintln TorchLeanExamples.Runner.usage
           pure 1
       | some (pref, cmd, commandArgs) =>
-          if CLI.hasHelp pref then
-            IO.println Examples.Runner.usage
+          if CLI.isHelpRequested pref then
+            IO.println TorchLeanExamples.Runner.usage
             pure 0
           else
-            runCmd cmd (pref ++ commandArgs)
+            -- `profile compare` reads profiles; it is never profiled itself.
+            let config? ←
+              if cmd == "profile" then pure none
+              else do
+                -- The flag's directory wins over `TORCHLEAN_PROFILE`; the other variables stay.
+                let env ← TorchLean.Profiler.Config.fromEnv
+                match TorchLean.Profiler.Config.ofDir? profileDir with
+                | some flag => pure (some { env.getD flag with output? := flag.output? })
+                | none => pure env
+            profiled config? (runCommand cmd (pref ++ commandArgs))
 
-end TorchLean.Examples.Runner
+end TorchLeanExamples.Runner

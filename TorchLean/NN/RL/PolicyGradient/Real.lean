@@ -9,13 +9,14 @@ module
 public import TorchLean.NN.RL.PolicyGradient
 public import TorchLean.NN.Softmax
 public import TorchLean.Tensor.Elementwise.Real
+public import Mathlib.Analysis.SpecialFunctions.ExpDeriv
 
 /-!
-# Policy KL Divergences over ℝ
+# Policy KL Divergences and the Surrogate Gradient over ℝ
 
 `TorchLean.RL.PolicyGradient.kl` and `klFromLogits` evaluate the divergence through `klTilted`, the
-form of Section 4.1 of Amos (2026). This module proves that over `ℝ` the form is exact: with
-log-weights `l` whose exponentials `p = e^l` sum to `1` and log-ratios `δ = a - b`,
+form of Section 4.1 of Amos (2026). This module proves that over `ℝ` this form equals the
+divergence: with log-weights `l` whose exponentials `p = e^l` sum to `1` and log-ratios `δ = a - b`,
 `klTilted l a b` is `log (∑ p e^δ) - ∑ p δ`. With `l = log p` and `δ = log q - log p` that is
 `∑ p (log p - log q)`, the divergence `KL(p ‖ q)`.
 
@@ -27,11 +28,22 @@ log-weights `l` whose exponentials `p = e^l` sum to `1` and log-ratios `δ = a -
   `p`, `q` summing to `1`.
 - `kl_eq_sum`: `kl` is the divergence of the guarded probabilities when `0 < epsilon < 1`.
 - `klFromLogits_eq_sum`: `klFromLogits` is the divergence of the two softmax policies.
+- `hasFDerivAt_importanceRatio_mul`: at the parameters `θ₀` that collected the batch, the
+  derivative of the unclipped surrogate `importanceRatio (log π θ) (log π θ₀) * A` is
+  `A • ∇ log π θ₀`, so a gradient step on it is the REINFORCE step of Williams (1992) with the
+  advantage of Mnih et al. (2016) as its baseline-corrected reward, Section 2.1 of Schulman et al.
+  (2017).
 
 ## References
 
 - Amos, "On numerical issues of divergences between nearly equal distributions" (2026),
   arXiv:2611.18511, Section 4.1, "Fixing the forward KL": https://arxiv.org/abs/2611.18511
+- Williams, "Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement
+  Learning" (1992), Machine Learning 8(3-4):229-256: https://doi.org/10.1023/A:1022672621406
+- Mnih et al., "Asynchronous Methods for Deep Reinforcement Learning" (2016), ICML 2016,
+  Algorithm S3: https://arxiv.org/abs/1602.01783
+- Schulman et al., "Proximal Policy Optimization Algorithms" (2017), arXiv:1707.06347, Section 2.1
+  and eq. (6): https://arxiv.org/abs/1707.06347
 -/
 
 @[expose] public section
@@ -119,7 +131,7 @@ theorem logWeightedMass_real {n : Nat} (l d e : Tensor ℝ [n]) (h : 0 < n) (t :
   dsimp only
   split_ifs with hgap
   · rw [ht hgap]
-    simp only [zero_add, Tensor.sum_vec, Tensor.getScalar_mul, getScalar_exp, Tensor.expm1,
+    simp only [zero_add, Tensor.sum_vector, Tensor.getScalar_mul, getScalar_exp, Tensor.expm1,
       Tensor.getScalar_map, Context.expm1_eq_exp_sub_one, Context.log1p_eq_log_one_add]
     congr 1
     simp only [mul_sub, mul_one, Finset.sum_sub_distrib, hsum]
@@ -137,7 +149,7 @@ theorem logWeightedMass_real {n : Nat} (l d e : Tensor ℝ [n]) (h : 0 < n) (t :
       rw [Real.log_div hE.ne' (Real.exp_pos _).ne', Real.log_exp]
       ring
     subst he
-    simp only [Tensor.sum_vec, Tensor.sub_def, Tensor.add_def, Tensor.getScalar_zipWith,
+    simp only [Tensor.sum_vector, Tensor.sub_def, Tensor.add_def, Tensor.getScalar_zipWith,
       Tensor.getScalar_full, getScalar_exp]
     exact key _ _
 
@@ -166,7 +178,7 @@ private theorem sum_weightedExpm1x_quarter {n : Nat} (l quarter d e : Tensor ℝ
       ring
     rw [weightedExpm1x_real (l.getScalar i) (d.getScalar i - t - u - r) (e.getScalar i - u - r)
       (quarter.getScalar i - t / 4 - u / 4 - r / 4) (by rw [he i]; ring) (by rw [hd i]; ring), hs]
-  simp only [Tensor.sum_vec, Tensor.getScalar_ofFn, hterm]
+  simp only [Tensor.sum_vector, Tensor.getScalar_ofFn, hterm]
   exact sum_mul_expm1x_tilted (fun i => Real.exp (l.getScalar i)) δ (fun i => (Real.exp_pos _).le)
     hsum m (t + (u + r)) (by rw [hmass]; simp only [hdδ])
 
@@ -181,17 +193,17 @@ theorem klTilted_eq_log_sum_exp {n : Nat} (l a b : Tensor ℝ [n])
   | zero => simp at hsum
   | succ n =>
     have h := Nat.succ_pos n
-    let quarter := centered (quarterCentered a h - quarterCentered b h) h
+    let quarter := maxShifted (quarterMaxShifted a h - quarterMaxShifted b h) h
     let d := (quarter + quarter) + (quarter + quarter)
     have hd : ∀ i, d.getScalar i = 4 * quarter.getScalar i := fun i => by
       simp only [d, Tensor.add_def, Tensor.getScalar_zipWith]
       ring
     have hquarter : ∀ i, 4 * quarter.getScalar i = (a.getScalar i - b.getScalar i) -
-        4 * ((quarterCentered a h - quarterCentered b h).getScalar
-            (Softmax.pivot (quarterCentered a h - quarterCentered b h) h) +
+        4 * ((quarterMaxShifted a h - quarterMaxShifted b h).getScalar
+            (Softmax.pivot (quarterMaxShifted a h - quarterMaxShifted b h) h) +
           (a / Tensor.full _ 4).getScalar (Softmax.pivot (a / Tensor.full _ 4) h) -
           (b / Tensor.full _ 4).getScalar (Softmax.pivot (b / Tensor.full _ 4) h)) := fun i => by
-      simp only [quarter, centered, quarterCentered, Tensor.sub_def, Tensor.div_def,
+      simp only [quarter, maxShifted, quarterMaxShifted, Tensor.sub_def, Tensor.div_def,
         Tensor.getScalar_zipWith, Tensor.getScalar_full]
       ring
     simp only [klTilted, h, ↓reduceDIte]
@@ -221,7 +233,7 @@ theorem klTilted_log_sub_log {n : Nat} (p q : Tensor ℝ [n])
       ∑ i, p.getScalar i * (Real.log (p.getScalar i) - Real.log (q.getScalar i)) := by
   have hw : ∀ i, Real.exp ((Tensor.log p).getScalar i) = p.getScalar i := fun i => by
     rw [getScalar_log, Real.exp_log (hp i)]
-  rw [Tensor.sum_vec] at hpsum hqsum
+  rw [Tensor.sum_vector] at hpsum hqsum
   rw [klTilted_eq_log_sum_exp _ _ _ (by simp only [hw]; exact hpsum)]
   simp only [hw, Tensor.getScalar_full, sub_zero]
   have hδ : ∀ i, (Tensor.log q - Tensor.log p).getScalar i =
@@ -246,7 +258,7 @@ theorem getScalar_guardedProbabilities {n : Nat} (probs : Tensor ℝ [n]) (epsil
     (guardedProbabilities probs epsilon).getScalar i =
       min (max (probs.getScalar i) epsilon) (1 - epsilon) /
         ∑ j, min (max (probs.getScalar j) epsilon) (1 - epsilon) := by
-  have hstop : ∀ y : ℝ, Context.stopGradient y = y := fun _ => rfl
+  have hstop : ∀ y : ℝ, Context.detach y = y := fun _ => rfl
   have hclamp : ∀ j, (Tensor.clamp probs (Tensor.full _ epsilon)
       (Tensor.full _ ((1 : ℝ) - epsilon)) .interior).getScalar j =
         min (max (probs.getScalar j) epsilon) (1 - epsilon) := by
@@ -254,7 +266,7 @@ theorem getScalar_guardedProbabilities {n : Nat} (probs : Tensor ℝ [n]) (epsil
     simp only [Tensor.getScalar_eq_apply, Tensor.clamp_interior_apply, Tensor.full_apply, hstop,
       ite_self, Context.clamp_real]
   unfold guardedProbabilities
-  simp only [Tensor.div_def, Tensor.getScalar_zipWith, Tensor.getScalar_full, Tensor.sum_vec,
+  simp only [Tensor.div_def, Tensor.getScalar_zipWith, Tensor.getScalar_full, Tensor.sum_vector,
     hclamp]
 
 /-- The clamped entry `min (max p epsilon) (1 - epsilon)` is positive when `0 < epsilon < 1`. -/
@@ -274,7 +286,7 @@ theorem guardedProbabilities_pos {n : Nat} (probs : Tensor ℝ [n]) {epsilon : �
 theorem sum_guardedProbabilities {n : Nat} (probs : Tensor ℝ [n + 1]) {epsilon : ℝ}
     (hpos : 0 < epsilon) (hlt : epsilon < 1) :
     Tensor.sum (guardedProbabilities probs epsilon) = 1 := by
-  rw [Tensor.sum_vec]
+  rw [Tensor.sum_vector]
   simp only [getScalar_guardedProbabilities]
   rw [← Finset.sum_div]
   exact div_self
@@ -327,7 +339,7 @@ theorem klFromLogits_eq_sum {n : Nat} (oldLogits newLogits : Tensor ℝ [n]) :
       rw [Tensor.logSoftmax_zero_vec, LogSoftmax.getScalar_vec_eq_sub_log, Real.exp_sub,
         Real.exp_log (hZ _), Softmax.getScalar_vec_eq_exp_div]
     have hpsum := Softmax.sum_vec oldLogits
-    rw [Tensor.sum_vec] at hpsum
+    rw [Tensor.sum_vector] at hpsum
     have hexp : ∀ i, (Softmax.vec oldLogits).getScalar i *
         Real.exp (newLogits.getScalar i - oldLogits.getScalar i) =
           Real.exp (newLogits.getScalar i) / ∑ j, Real.exp (oldLogits.getScalar j) := by
@@ -345,6 +357,18 @@ theorem klFromLogits_eq_sum {n : Nat} (oldLogits newLogits : Tensor ℝ [n]) :
       (fun i => oldLogits.getScalar i) (fun i => newLogits.getScalar i)
       (Real.log (∑ j, Real.exp (oldLogits.getScalar j)))
       (Real.log (∑ j, Real.exp (newLogits.getScalar j))) hpsum
+
+/-- At the parameters `θ₀` that collected the batch, the unclipped surrogate
+`importanceRatio (logProb θ) (logProb θ₀) * advantage`, eq. (6) of Schulman et al. (2017), has the
+derivative `advantage • logProb'` of the policy-gradient estimator. -/
+theorem hasFDerivAt_importanceRatio_mul {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E]
+    {logProb : E → ℝ} {logProb' : E →L[ℝ] ℝ} {θ₀ : E} (h : HasFDerivAt logProb logProb' θ₀)
+    (advantage : ℝ) :
+    HasFDerivAt (fun θ => importanceRatio (logProb θ) (logProb θ₀) * advantage)
+      (advantage • logProb') θ₀ := by
+  have hratio := ((h.sub_const (logProb θ₀)).exp).mul_const advantage
+  rw [sub_self, Real.exp_zero, one_smul] at hratio
+  exact hratio
 
 end PolicyGradient
 end RL

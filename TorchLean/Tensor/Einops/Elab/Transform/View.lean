@@ -14,7 +14,7 @@ public import TorchLean.Tensor.Einops.Elab.Transform.Index
 # Certified input views for transform fusion
 
 `fusedTransformInput?` recovers one source tensor and one certified flat-index program from a
-visible chain of shape-only tensor operations. The rearrange, repeat, einsum and reduction
+visible chain of shape-only tensor operations. The rearrange, expand, einsum and reduction
 elaborators share this recognizer, so every consumer uses the same coordinate semantics and
 dependent shape transport.
 
@@ -31,38 +31,32 @@ open Lean
 open Lean.Elab
 open Lean.Elab.Term
 open Lean.Meta
-open Tensor (Rep)
 open TorchLean.Shape (Coord)
 
 /-- Recover the physical input and output shapes stored in a checked transform. -/
 def checkedTransformShapes (checked : Expr) :
     MetaM (Expr × Expr) := do
-  let value ← mkAppM ``Transform.value #[checked]
+  let value ← mkAppM ``Transform.plan #[checked]
   let normalized ← mkAppM ``TransformPlan.normalized #[value]
   let inputShape ←
-    mkAppM ``NormalForm.input #[normalized]
+    mkAppM ``NormalForm.inputShape #[normalized]
   let outputShape ←
-    mkAppM ``TransformPlan.output #[value]
+    mkAppM ``TransformPlan.outputShape #[value]
   return (inputShape, outputShape)
 
-/--
-Recover the input-axis subset proof certified by a rearrangement or repeat plan, where `hKind`
-proves that the plan has kind `kind`.
--/
-def inputAxesSubsetProof (kind : TransformKind) (checked hKind : Expr) :
+/-- Recover the input-axis subset proof certified by a rearrangement or expand plan of kind
+`kind`. -/
+def inputAxesSubsetProof (kind : TransformKind) (checked : Expr) :
     MetaM Expr := do
   let subsetTheorem ←
     match kind with
     | .rearrange =>
-        pure ``NormalForm.Valid.input_subset_of_rearrange
+        pure ``Transform.input_subset_of_rearrange
     | .expand =>
-        pure ``NormalForm.Valid.input_subset_of_expand
+        pure ``Transform.input_subset_of_expand
     | .reduce =>
         throwError "internal error: a reduction plan does not keep every input axis"
-  let valid ← mkAppM ``Transform.valid #[checked]
-  let normalizedValid ←
-    mkAppM ``TransformPlan.Valid.normalization #[valid]
-  mkAppM subsetTheorem #[normalizedValid, hKind]
+  mkAppM subsetTheorem #[checked]
 
 /--
 Build the checked coordinate projection, its compact flat representation, and
@@ -80,9 +74,9 @@ private def checkedProjection (checked hAxes : Expr) :
 Represent an arbitrary coordinate map by direct row-major linearization.
 
 Checked transformations use `checkedProjection` instead. This fallback keeps
-fusion general for user-defined `Rep.pull` and `Rep.reindex` inputs.
+fusion general for user-defined `Tensor.pull` and `Tensor.reindex` inputs.
 -/
-def directFlatProjection (inputShape : Expr)
+def flatProjectionOfCoordinateMap (inputShape : Expr)
     (coordinateMap : Expr) : MetaM (Expr × Expr) := do
   let inputSize ← mkAppM ``Shape.size #[inputShape]
   let inputIndexType ← mkAppM ``Fin #[inputSize]
@@ -112,7 +106,7 @@ private def composeCertifiedProjections
   let coordinateMap ← mkAppM ``Function.comp #[outerMap, innerMap]
   let flatMap ← mkAppM ``Function.comp #[outerFlatMap, innerFlatMap]
   let hFlatMap ←
-    mkAppM ``Lowering.flatMap_comp_correct #[
+    mkAppM ``Lowering.flatMap_comp #[
       outerMap, outerFlatMap, hOuterMap,
       innerMap, innerFlatMap, hInnerMap]
   return (coordinateMap, flatMap, hFlatMap)
@@ -121,7 +115,7 @@ private def composeCertifiedProjections
 Recover one composed output-to-source map from a leading shape-only pipeline.
 
 The recognized source may be an ordinary or already fused rearrangement or
-repeat, or a direct `Rep.reindex` or `Rep.pull`. Generated lets are
+expand, or a direct `Tensor.reindex` or `Tensor.pull`. Generated lets are
 preserved without duplicating their checked plans. The result includes
 equalities for both the visible tensor and the compact logical reference used
 by downstream denotational semantics.
@@ -142,7 +136,7 @@ partial def fusedTransformInput?
       let candidate := candidate.consumeMData
       match candidate with
       | .letE name type assignment body _ =>
-          if type.consumeMData.isConstOf ``Transform then
+          if type.consumeMData.isAppOf ``Transform then
             visit (body.instantiate1 assignment)
           else
             withLetDecl name type assignment fun localValue => do
@@ -212,55 +206,53 @@ partial def fusedTransformInput?
           let mut sourceTensor? : Option Expr := none
           let mut hPreviousTensor? : Option Expr := none
           let pullLowering? : Option (TransformKind × Name) :=
-            if candidate.isAppOfArity ``Lowering.rearrange 5 then
+            if candidate.isAppOfArity ``Lowering.rearrange 4 then
               some (.rearrange, ``Lowering.rearrange_eq_pullFlat_of_eq)
-            else if candidate.isAppOfArity ``Lowering.expand 5 then
+            else if candidate.isAppOfArity ``Lowering.expand 4 then
               some (.expand, ``Lowering.expand_eq_pullFlat_of_eq)
             else
               none
           if let some (kind, pullFlatOfCorrect) := pullLowering? then
             let arguments := candidate.getAppArgs
             let previousChecked := arguments[2]!
-            let previousKind := arguments[3]!
             let (_, previousOutputShape) ←
               checkedTransformShapes previousChecked
-            let hAxes ← inputAxesSubsetProof kind previousChecked previousKind
+            let hAxes ← inputAxesSubsetProof kind previousChecked
             let (previousMap, previousFlatMap, hPreviousMap) ←
               checkedProjection previousChecked hAxes
             previousOutputShape? := some previousOutputShape
             previousMap? := some previousMap
             previousFlatMap? := some previousFlatMap
             hPreviousMap? := some hPreviousMap
-            sourceTensor? := some arguments[4]!
+            sourceTensor? := some arguments[3]!
             hPreviousTensor? := some <|
               ← mkAppM pullFlatOfCorrect #[
-                previousChecked, previousKind, previousFlatMap,
-                hPreviousMap, arguments[4]!]
+                previousChecked, previousFlatMap, hPreviousMap, arguments[3]!]
           else if candidate.isAppOfArity
-              ``Lowering.transformFused 9 then
+              ``Lowering.transformFused 10 then
             let arguments := candidate.getAppArgs
-            let previousChecked := arguments[3]!
-            let hAxes := arguments[4]!
+            let previousChecked := arguments[4]!
+            let hAxes := arguments[5]!
             let (_, previousOutputShape) ←
               checkedTransformShapes previousChecked
             let (checkedMap, checkedFlatMap, hCheckedMap) ←
               checkedProjection previousChecked hAxes
             let (previousMap, previousFlatMap, hPreviousMap) ←
               composeCertifiedProjections
-                arguments[5]! arguments[6]! arguments[7]!
+                arguments[6]! arguments[7]! arguments[8]!
                 checkedMap checkedFlatMap hCheckedMap
             previousOutputShape? := some previousOutputShape
             previousMap? := some previousMap
             previousFlatMap? := some previousFlatMap
             hPreviousMap? := some hPreviousMap
-            sourceTensor? := some arguments[8]!
+            sourceTensor? := some arguments[9]!
             let target ←
-              mkAppM ``Rep.pullFlat #[previousFlatMap, arguments[8]!]
+              mkAppM ``Tensor.pullFlat #[previousFlatMap, arguments[9]!]
             hPreviousTensor? := some <|
               ← withTransparency .all <|
                 mkExpectedTypeHint (← mkEqRefl candidate)
                   (← mkEq candidate target)
-          else if candidate.isAppOfArity ``Rep.pullFlat 6 then
+          else if candidate.isAppOfArity ``Tensor.pullFlat 6 then
             let arguments := candidate.getAppArgs
             let flatMap := arguments[4]!
             let coordinateMap ←
@@ -273,31 +265,31 @@ partial def fusedTransformInput?
             hPreviousMap? := some hFlatMap
             sourceTensor? := some arguments[5]!
             hPreviousTensor? := some (← mkEqRefl candidate)
-          else if candidate.isAppOfArity ``Rep.reindex 6 then
+          else if candidate.isAppOfArity ``Tensor.reindex 6 then
             let arguments := candidate.getAppArgs
             let coordinateMap ← mkAppM ``Equiv.toFun #[arguments[4]!]
             let (flatMap, hFlatMap) ←
-              directFlatProjection arguments[3]! coordinateMap
+              flatProjectionOfCoordinateMap arguments[3]! coordinateMap
             previousOutputShape? := some arguments[3]!
             previousMap? := some coordinateMap
             previousFlatMap? := some flatMap
             hPreviousMap? := some hFlatMap
             sourceTensor? := some arguments[5]!
             let hPull ←
-              mkAppM ``Rep.pullFlat_eq_pull #[
+              mkAppM ``Tensor.pullFlat_eq_pull #[
                 flatMap, coordinateMap, hFlatMap, arguments[5]!]
             hPreviousTensor? := some <| ← mkAppM ``Eq.symm #[hPull]
-          else if candidate.isAppOfArity ``Rep.pull 6 then
+          else if candidate.isAppOfArity ``Tensor.pull 6 then
             let arguments := candidate.getAppArgs
             let (flatMap, hFlatMap) ←
-              directFlatProjection arguments[3]! arguments[4]!
+              flatProjectionOfCoordinateMap arguments[3]! arguments[4]!
             previousOutputShape? := some arguments[3]!
             previousMap? := some arguments[4]!
             previousFlatMap? := some flatMap
             hPreviousMap? := some hFlatMap
             sourceTensor? := some arguments[5]!
             let hPull ←
-              mkAppM ``Rep.pullFlat_eq_pull #[
+              mkAppM ``Tensor.pullFlat_eq_pull #[
                 flatMap, arguments[4]!, hFlatMap, arguments[5]!]
             hPreviousTensor? := some <| ← mkAppM ``Eq.symm #[hPull]
           let some previousOutputShape := previousOutputShape?
@@ -314,7 +306,7 @@ partial def fusedTransformInput?
             | return none
           let sourceTensorType ← whnf (← inferType sourceTensor)
           let sourceTensorType := sourceTensorType.consumeMData
-          unless sourceTensorType.isAppOfArity ``Rep 3 do
+          unless sourceTensorType.isAppOfArity ``Tensor 3 do
             return none
           let sourceShape := sourceTensorType.getAppArgs[1]!
           let inputCoordinateType ← mkAppM ``Coord #[inputShape]
@@ -325,7 +317,7 @@ partial def fusedTransformInput?
           if ← withTransparency .all <|
               isDefEq previousMapType expectedMapType then
             let target ←
-              mkAppM ``Rep.pullFlat #[previousFlatMap, sourceTensor]
+              mkAppM ``Tensor.pullFlat #[previousFlatMap, sourceTensor]
             let hTensor ←
               withTransparency .all <|
                 mkExpectedTypeHint hPreviousTensor
@@ -352,10 +344,10 @@ partial def fusedTransformInput?
           let inputFlatMap ←
             mkAppM ``Function.comp #[previousFlatMap, flatCast]
           let hInputMap ←
-            mkAppM ``Lowering.flatMap_comp_cast_correct #[
+            mkAppM ``Lowering.flatMap_comp_cast #[
               hMiddleShape, previousMap, previousFlatMap, hPreviousMap]
           let target ←
-            mkAppM ``Rep.pullFlat #[inputFlatMap, sourceTensor]
+            mkAppM ``Tensor.pullFlat #[inputFlatMap, sourceTensor]
           let hTensor ←
             withTransparency .all <|
               mkExpectedTypeHint hPreviousTensor

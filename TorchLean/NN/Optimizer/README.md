@@ -1,65 +1,57 @@
-# Optimizers
+# `TorchLean/NN/Optimizer`
 
-This folder holds TorchLean's optimizer updates and the proofs about them. `Update.lean` writes
-SGD, momentum SGD, AdaGrad, RMSProp, Adam, AdamW, Adadelta, GaLore-style projected SGD and
-Muon-style momentum as pure functions on `Tensor α s`. `Config.lean` and `Constructor.lean` give
-the `optim` namespace (`optim.sgd`, `optim.adam` and the rest) that the trainer takes. The runtime
-wrappers that keep one optimizer state per parameter are one level up, in
-`TorchLean/NN/Optimizer.lean`. The proof modules relate two updates, state the step-stream laws of
-the generic `TensorOptimizer` interface, prove convergence of gradient descent, and give the
-backend contracts of Muon. The subfolders `GD/` and `Muon/` hold the convergence and Muon proofs.
+The optimizer updates and the proofs about them. `Update.lean` defines SGD, momentum SGD, AdaGrad,
+RMSProp, Adam, AdamW, Adadelta, GaLore-style projected SGD and Muon as pure functions on
+`Tensor α s`, and `SOAP.lean` defines SOAP. Each update returns the next state and parameters.
 
-## Files
+## An example
 
-- `Update.lean`: the state record and update equation of each optimizer, which return the next
-  state and parameters.
-- `Config.lean`: optimizer algorithms and hyperparameters shared by the trainer and runtime APIs.
-- `Constructor.lean`: the `optim` configurations, `Optimizer.validateFor`, and the runtime-only
-  constructors `optim.muon` and `optim.galore.sgd`, which take a backend from the caller.
-- `AdamW.lean`: projected SGD with the identity projector agrees with SGD at every scalar
-  type, and zero-decay AdamW agrees with Adam over `ℝ`.
-- `GD.lean`: the one-step squared-norm contraction of `x ↦ x - η g x` under
-  strong monotonicity and a Lipschitz bound on `g`.
-- `GD/Convergence.lean`: the contraction factor `q`, its step-size conditions, the iterated and
-  limiting convergence statements, and the scalar quadratic warm-up (`ScalarGD`).
-- `GD/StrongConvexity.lean`: from `StrongConvexOn` or first-order strong convexity of `f` to
-  strong monotonicity of `∇ f`, and linear-convergence corollaries that take a Lipschitz bound on
-  the gradient as a hypothesis.
-- `TensorOptimizer.lean`: a generic `TensorOptimizer` interface over runtime optimizers, plus
-  compositional step-stream laws.
-- `Muon.lean` and `Muon/`: the Muon proof layer, in four modules:
-  - `Muon.lean`: orthogonalizer contracts (exact and entrywise-approximate column Gram) and
-    the checked backend records.
-  - `Muon/Certificates.lean`: step certificates tying a backend contract to one executable Muon
-    update.
-  - `Muon/NewtonSchulz.lean`: the Newton-Schulz polynomial backend, its residual-checked
-    packaging, and the fixed-point exact backend.
-  - `Muon/QR.lean`: the real-valued QR backend with positive-pivot certificates, together with the
-    real-valued Newton-Schulz facts at an exactly column-orthogonal matrix.
+```lean
+import TorchLean.NN.Optimizer.Update
+import TorchLean.Tensor.Literal
+open TorchLean
 
-## Muon and GaLore-Style Updates
+def p : Tensor Float [3] := [1.0, -2.0, 0.5]
+def g : Tensor Float [3] := [0.3, -0.1, 0.0]
 
-Muon is momentum SGD plus an orthogonalization backend, a `Muon.Orthogonalizer` field of the
-runtime state that turns the momentum buffer into the update direction. The runtime update takes
-any such backend: the identity, the Newton-Schulz polynomial of `Muon/NewtonSchulz.lean`, or the
-`Q` factor of the real QR specification (`Muon/QR.lean`). The proof layer states what the backend
-output must satisfy, for example exact $Q^\mathsf{T}Q=I$ or an entrywise bound on the Gram residual.
+-- Adam's first step moves each parameter with a nonzero gradient by about `lr`, against the
+-- sign of its gradient; the parameter with a zero gradient stays.
+#eval
+  let state := optim.Adam.init 0.1 0.9 0.999 1e-8 p
+  Tensor.pretty (optim.Adam.update state p g).parameters
+```
 
-`TorchLean/NN/Optimizer/Update.lean` treats GaLore as projected gradient descent: it defines the
-`GaLore.Projector` record, the identity projector `GaLore.identityProjector` and the projected-SGD
-update. `GaLore.update_params_eq_sgd` (`AdamW.lean`) proves that the update with
-the identity projector gives the parameters of ordinary SGD. No other theorem about the projected
-update is proved here.
+This shows `"[0.900000, -1.900000, 0.500000]"`.
 
-## Adding An Optimizer
+## Building and using it
 
-An optimizer joins this layer in five steps:
+`scripts/lake.sh build TorchLean.NN` builds the updates and the proofs. A trainer takes an
+optimizer as a configuration, such as `optim.adam { lr := 0.03 }` (`Config.lean`).
+`optim.TensorOptimizer` (`TensorOptimizer.lean`) pairs each update with its initial state, and
+`optim.Optimizer.ofTensorOptimizer` in `TorchLean/NN/Optimizer.lean` lifts it to one state per
+parameter of a model.
 
-1. Implement the pure state and update equation in `TorchLean/NN/Optimizer/Update.lean`.
-2. If it should be user-facing, add a public constructor in
-   `TorchLean/NN/Optimizer/Constructor.lean` or a configuration record in
-   `TorchLean/NN/Optimizer/Config.lean`.
-3. Package the update as a `TensorOptimizer` in `TensorOptimizer.lean` when it takes part in
-   generic step-stream reasoning.
-4. Prove optimizer-specific relations or analytic results in this folder.
-5. Document every backend or approximation assumption.
+The proofs:
+
+- `AdamW.lean`: AdamW with zero weight decay takes Adam's parameter update at every scalar type,
+  floating point included.
+- `GD.lean` and `GD/`: gradient descent contracts under strong monotonicity and a Lipschitz
+  gradient, and converges linearly for strongly convex functions.
+- `TensorOptimizer.lean`: the laws of a stream of steps, and
+  `optim.GaLore.update_parameters_eq_sgd`, which says that projected SGD with the identity
+  projector is SGD.
+- `SOAP/Rotation.lean`: over `ℝ`, SOAP's bases stay orthogonal, and after its first step, with
+  zero weight decay, its new parameters rotated into its basis are Adam's update of the rotated
+  parameters and gradient (`rotate_update_parameters`).
+- `Muon.lean` and `Muon/`: the exact and approximate contracts of a Muon orthogonalization
+  backend, the QR backend that meets the exact one over `ℝ` under positive pivots, the
+  Newton-Schulz backend that meets the approximate one whenever its residual check holds, and,
+  over `ℝ`, that a Muon step commutes with orthogonal changes of a layer's bases.
+
+## Documentation
+
+The guide's page [Optimization Theory][guide] covers the update equations, the Muon and GaLore
+contracts and the convergence of gradient descent. The docstrings of `Update.lean` and `Muon.lean`
+give each update's equation and each backend's contract.
+
+[guide]: https://lean-dojo.github.io/TorchLean/blueprint/Mathematical-Foundations-of-Machine-Learning/Optimization-Theory/

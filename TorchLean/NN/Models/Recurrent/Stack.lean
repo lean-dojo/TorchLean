@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Layer.Recurrent
+public import TorchLean.NN.Ops.Tensor
 
 /-!
 # Recurrent models with explicit state
@@ -15,22 +16,24 @@ A `Recurrent.Cell` is one step from an input and a state to the next state, with
 the state exposes. `Cell.rnn`, `Cell.lstm` and `Cell.gru` are the cells of `Layer.rnnCell`,
 `nn.Layer.lstmCell` and `nn.Layer.gruCell`. `run` threads a supplied initial state through a
 sequence and returns every hidden vector and the final state. The models (`sequence`, `stacked`,
-`classifier`, `generator`, `bidirectional`, `languageModel`, `encoderDecoder`, `residual`) are one
-definition each over any cell and any head. A head, embedding or projection is a function on
-references, for example the linear map
-`fun x => Ops.apply (.linear (lead := [])) (weight, bias, x, ())`.
+`classifier`, `generator`, `bidirectional`, `languageModel`, `encoderDecoder`, `decode`,
+`residual`) are one definition each over any cell and any head. A head, embedding or projection is
+a function on references, for example the linear map
+`fun x => Ops.apply (.linear (lead := [])) (weight, bias, x, ())`. `encoderDecoder` and `decode`
+take an optional self-attention over the decoder inputs, and `decode` feeds each output back
+through `next`, for example `greedyNext`.
 
-They run on every interpreter that implements their operators. The verifier recorder refuses `neg`,
-so it refuses the GRU cells, and `flip`, so it refuses `bidirectional`. Their meaning under the pure
+They run on every interpreter that implements their operators. Their meaning under the pure
 interpreter is in `TorchLean.NN.Models.Recurrent.Stack.Correctness`.
 
 We wrote the models by hand as compositions of cells and heads. `bidirectional` lets the two cells
-differ in width and puts the forward stream first, the order of directions 0 and 1 in
-`torch.nn.RNN` with `bidirectional=True` (PyTorch 2.8 docs). `encoderDecoder` starts the decoder
-from the encoder's final state, the `v` of eq. (1) in Ilya Sutskever, Oriol Vinyals, and Quoc V.
-Le (2014), "Sequence to Sequence Learning with Neural Networks", NIPS 2014, arXiv:1409.3215. It
-hands over the whole state, so an LSTM decoder starts from both `hidden` and `cell`. No
-TorchLeanTest test runs these models.
+differ in width and puts the forward stream first, the order of directions 0 and 1 in `torch.nn.RNN`
+with `bidirectional=True` (PyTorch 2.8 docs). `encoderDecoder` starts the decoder from the encoder's
+final state, the `v` of eq. (1) in Ilya Sutskever, Oriol Vinyals, and Quoc V. Le (2014), "Sequence
+to Sequence Learning with Neural Networks", NIPS 2014, arXiv:1409.3215. It hands over the whole
+state, so an LSTM decoder starts from both `hidden` and `cell`. Greedy decoding (`decode` with
+`greedyNext`) is their beam search with a beam of 1 (Section 3.2), and it runs a fixed number of
+steps, with no stop at an end-of-sentence token.
 -/
 
 @[expose] public section
@@ -231,9 +234,13 @@ def languageModel {length tokenWidth width outputWidth : Nat}
       let result ← stacked (Stack.ofList layers) head states embedded
       pure (some (result.1, (Stack.ofList layers).statesList result.2))
 
-/-- Encode the embedded `source` with `encoder` from `initial`, then run `generator` with `decoder`
-on `target` from the encoder's final state: the outputs, the encoder's final state, and the
-decoder's final state. -/
+/-- Encode the embedded `source` with `encoder` from `initial`, then run `sequence` with `decoder`
+on the embedded `target` from the encoder's final state: the outputs, the encoder's final state,
+and the decoder's final state. With `selfAttention` the decoder reads the embedded target after
+that attention, for example causal multi-head self-attention
+`fun x => Ops.apply (.multiheadAttention (batch := []) h (some (Attention.causalMask targetLength)))
+(queryWeight, keyWeight, valueWeight, outputWeight, x, ())`, under which step `t` reads target
+rows `0, ..., t` only. Without it the target part is `generator`. -/
 def encoderDecoder {sourceLength targetLength sourceWidth targetWidth sourceInput targetInput
       hiddenWidth outputWidth : Nat}
     (sourceEmbedding : Ref (m := m) (α := α) [sourceWidth] →
@@ -244,12 +251,80 @@ def encoderDecoder {sourceLength targetLength sourceWidth targetWidth sourceInpu
     (decoder : Cell m α State targetInput hiddenWidth)
     (head : Ref (m := m) (α := α) [hiddenWidth] → m (Ref (m := m) (α := α) [outputWidth]))
     (initial : State) (source : Ref (m := m) (α := α) [sourceLength, sourceWidth])
-    (target : Ref (m := m) (α := α) [targetLength, targetWidth]) :
+    (target : Ref (m := m) (α := α) [targetLength, targetWidth])
+    (selfAttention : Option (Ref (m := m) (α := α) [targetLength, targetInput] →
+      m (Ref (m := m) (α := α) [targetLength, targetInput])) := none) :
     m (Ref (m := m) (α := α) [targetLength, outputWidth] × State × State) := do
   let embedded ← Ops.mapBatch (m := m) (α := α) (σ := [sourceWidth]) sourceEmbedding source
   let encoded ← run encoder initial embedded
-  let decoded ← generator targetEmbedding decoder head encoded.2 target
+  let embeddedTarget ← Ops.mapBatch (m := m) (α := α) (σ := [targetWidth]) targetEmbedding target
+  let decoderInputs ← match selfAttention with
+    | some attention => attention embeddedTarget
+    | none => pure embeddedTarget
+  let decoded ← sequence decoder head encoded.2 decoderInputs
   pure (decoded.1, encoded.2, decoded.2)
+
+/-- Autoregressive decoding with `cell` for `length` steps from the state `initial` and the first
+input `start`: at every step the cell reads the current input, `head` maps the new hidden vector
+to the step's output, and `next` maps that output to the next input. The outputs, stacked, and the
+final state. With `selfAttention` the cell reads, at step `t`, the last row of that attention on
+the inputs `0, ..., t`, recomputed at every step (there is no key/value cache). For a causal
+attention, whose row `t` reads rows `0, ..., t` only, that is row `t` of the attention on the whole
+input sequence, the row `encoderDecoder` gives step `t` under teacher forcing. The attention reads
+the rows `prefixRows` before the decoded inputs, so one step continuing a prefix is
+`decode cell head next state last 1 (some attention) rows`, where `rows` are the prefix's rows
+before its last one `last` and `state` is the state after `rows`. Greedy decoding is
+`next := greedyNext table h`, and decoding an encoder-decoder starts from the encoder's final
+state. -/
+def decode {inputWidth hiddenWidth outputWidth : Nat}
+    (cell : Cell m α State inputWidth hiddenWidth)
+    (head : Ref (m := m) (α := α) [hiddenWidth] → m (Ref (m := m) (α := α) [outputWidth]))
+    (next : Ref (m := m) (α := α) [outputWidth] → m (Ref (m := m) (α := α) [inputWidth]))
+    (initial : State) (start : Ref (m := m) (α := α) [inputWidth]) (length : Nat)
+    (selfAttention : Option ({prefixLength : Nat} →
+      Ref (m := m) (α := α) [prefixLength, inputWidth] →
+        m (Ref (m := m) (α := α) [prefixLength, inputWidth])) := none)
+    (prefixRows : Array (Ref (m := m) (α := α) [1, inputWidth]) := #[]) :
+    m (Ref (m := m) (α := α) [length, outputWidth] × State) := do
+  let result ← nn.Layer.scanRows (m := m) (α := α) (rows := length)
+    (initial, start, prefixRows)
+    fun t (state, input, history) => do
+      let (cellInput, history) ← match selfAttention with
+        | none => pure (input, history)
+        | some attention => do
+            let row ← Ops.apply (m := m) (α := α)
+              (.reshape (s := [inputWidth]) (t := [1, inputWidth]) (by simp)) (input, ())
+            let inputs := history.push row
+            let stacked ← nn.Layer.stackRows (m := m) (α := α) (rows := inputs.size)
+              (fun i => inputs[i]) 0 inputs.size (by omega) (by simp [inputs])
+            let attended ← attention stacked
+            let last ← Ops.apply (m := m) (α := α)
+              (.indexAt (s := [inputs.size, inputWidth]) ⟨0, Shape.AxisInBounds.proof⟩
+                ⟨history.size, show history.size < (history.push row).size by simp⟩)
+              (attended, ())
+            pure (last, inputs)
+      let nextState ← cell.step cellInput state
+      let output ← head (cell.hidden nextState)
+      let nextInput ← if t.val + 1 < length then next output else pure input
+      pure ((nextState, nextInput, history), output)
+  pure (result.1, result.2.1)
+
+/-- The row of `table` at the largest entry of `scores`, the first one on a tie (`Tensor.argmax`):
+the `next` of greedy decoding with an embedding table. It reads the scores with `Ops.observe`, so
+static graph builders reject it, and the choice of row receives no gradient. -/
+def greedyNext [DecidableRel ((· > ·) : α → α → Prop)]
+    {vocabularySize width : Nat}
+    (table : Ref (m := m) (α := α) [vocabularySize, width]) (hVocabulary : 0 < vocabularySize)
+    (scores : Ref (m := m) (α := α) [vocabularySize]) : m (Ref (m := m) (α := α) [width]) := do
+  let values ← Tensor.mapM (fun i => do
+      let entry ← Ops.apply (m := m) (α := α)
+        (.indexAt (s := [vocabularySize]) ⟨0, Shape.AxisInBounds.proof⟩ i) (scores, ())
+      Ops.observe entry)
+    (Tensor.ofFn (id : Fin vocabularySize → Fin vocabularySize))
+  let token : Fin vocabularySize :=
+    (Tensor.argmax values ⟨0, Nat.one_pos⟩ false hVocabulary).item
+  Ops.apply (m := m) (α := α)
+    (.indexAt (s := [vocabularySize, width]) ⟨0, Shape.AxisInBounds.proof⟩ token) (table, ())
 
 /-- Run `cell` from `initial`, add `projection` of each input to its hidden vector (`h + p`), and
 apply `head` at every step: the outputs and the last of those residual features (for an empty

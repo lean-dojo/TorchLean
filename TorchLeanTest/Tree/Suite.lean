@@ -5,7 +5,7 @@ Authors: TorchLean Team
 -/
 module
 
-public import TorchLeanTest.Tree.Derive
+public import TorchLeanTest.Harness
 public import TorchLeanTest.Tree.Elab
 public import TorchLeanTest.Tree.Hylo
 public import TorchLeanTest.Tree.Table
@@ -15,47 +15,31 @@ public import TorchLeanTest.Tree.Word
 /-!
 # Tree checks
 
-The checks of tree arenas, derived signatures, folds, folds compiled from functions,
-hylomorphisms, unfolds, scalars held as their encodings and unary functions as kernel tables, in
-three entry points: the host checks, the device checks for builds with LibTorch and a visible
-device, and the checks of builds without LibTorch.
+The device checks of tree arenas, folds, folds compiled from functions, hylomorphisms, unfolds,
+scalars held as their encodings and unary functions as kernel tables, for builds with LibTorch
+and a visible device.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Test.Tree
+namespace TorchLeanTest.Tree.Suite
+open TorchLeanTest.Harness (timed)
+open TorchLean
 
-/-- The host checks of tree arenas, derived signatures, folds, folds compiled from functions,
-hylomorphisms, unfolds, scalars held as their encodings and unary functions as kernel tables. -/
-def run : IO Unit := do
-  Arenas.run
-  Derived.run
-  Folds.run
-  Elaborated.run
-  Hylos.run
-  Unfolds.run
-  Words.run
-  Tables.run
+/-- The kernel tables of the device checks, for `runCUDA`. -/
+def run : IO Table.Tables :=
+  timed "Tree.Table.run" Table.run
 
-/-- The device checks of tree arenas, derived signatures, folds, folds compiled from functions,
-hylomorphisms, unfolds, scalars held as their encodings and unary functions as kernel tables. -/
-def runCUDA : IO Unit := do
-  Arenas.runCUDA
-  Derived.runCUDA
-  Folds.runCUDA
-  Elaborated.runCUDA
-  Hylos.runCUDA
-  Unfolds.runCUDA
-  Words.runCUDA
-  Tables.runCUDA
+/-- The device checks of tree arenas, folds, folds compiled from functions, hylomorphisms,
+unfolds, scalars held as their encodings and unary functions as kernel tables, with the tables
+that `run` made. -/
+def runCUDA (tables : Table.Tables) : IO Unit := do
+  Arena.runCUDA
+  Fold.runCUDA
+  Elab.runCUDA
+  Hylo.runCUDA
+  Unfold.runCUDA
+  Word.runCUDA
+  Table.runCUDA tables
 
-/-- The checks of tree arenas, derived signatures, hylomorphisms, unfolds and kernel tables in
-builds without LibTorch. -/
-def runUnlinked : IO Unit := do
-  Arenas.runUnlinked
-  Derived.runUnlinked
-  Hylos.runUnlinked
-  Unfolds.runUnlinked
-  Tables.runUnlinked
-
-end TorchLean.Test.Tree
+end TorchLeanTest.Tree.Suite

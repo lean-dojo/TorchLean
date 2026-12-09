@@ -21,5 +21,5 @@ the verification API cannot collide with another executable's entry point.
 /-- `lake exe verify` entry point. A tool that throws exits with `error: …` and status 1. -/
 def main (args : List String) : IO UInt32 :=
   TorchLean.CLI.exitOnError do
-    TorchLean.Examples.Verify.dispatch args
+    TorchLeanExamples.Verification.CLI.dispatch args
     pure 0

@@ -32,14 +32,8 @@ structure Evaluator (α β : Type) [Storage α] [Storage β]
     (stateShapes inputShapes dataInputShapes : List Shape)
     (outputShape : Shape) where
   /-- Evaluate one input pack and return the program output. -/
-  evaluate : Curried.Function α inputShapes
-    (Curried.Function β dataInputShapes (IO (Tensor α outputShape)))
-
-/-- Scalar-output specialization of `Evaluator`. -/
-abbrev ObjectiveEvaluator (α β : Type) [Storage α] [Storage β]
-    (stateShapes inputShapes : List Shape)
-    (dataInputShapes : List Shape := []) :=
-  Evaluator α β stateShapes inputShapes dataInputShapes Shape.scalar
+  evaluate : CurriedTensor α inputShapes
+    (CurriedTensor β dataInputShapes (IO (Tensor α outputShape)))
 
 namespace Evaluator
 
@@ -52,7 +46,7 @@ def run {α β : Type} [Storage α] [Storage β]
     (dataInputs : TensorPack β dataInputShapes) :
     IO (Tensor α outputShape) :=
   let withData := CurriedRef.uncurry (Ref := (Tensor α ·)) (ss := inputShapes)
-    (β := Curried.Function β dataInputShapes (IO (Tensor α outputShape)))
+    (β := CurriedTensor β dataInputShapes (IO (Tensor α outputShape)))
     evaluator.evaluate xs
   CurriedRef.uncurry (Ref := (Tensor β ·)) (ss := dataInputShapes)
     (β := IO (Tensor α outputShape)) withData dataInputs
@@ -68,7 +62,7 @@ def create
     [Context α]
     [tensorTransfer : TensorTransfer α]
     {stateShapes inputShapes dataInputShapes : List Shape} {outputShape : Shape}
-    (program : Program.Data α β (stateShapes ++ inputShapes) dataInputShapes outputShape)
+    (program : Program α (stateShapes ++ inputShapes) outputShape dataInputShapes β)
     (options : Session.Config)
     (state : ParamList α stateShapes)
     (validateDataInputs : TensorPack β dataInputShapes → Except String Unit :=
@@ -79,10 +73,10 @@ def create
     | some counter => { sess with rngCounter := counter }
     | none => sess
   let programEager := program (m := SessionM α)
-  let evaluate : Curried.Function α inputShapes
-      (Curried.Function β dataInputShapes (IO (Tensor α outputShape))) :=
+  let evaluate : CurriedTensor α inputShapes
+      (CurriedTensor β dataInputShapes (IO (Tensor α outputShape))) :=
     CurriedRef.curry (Ref := (Tensor α ·)) (ss := inputShapes)
-      (β := Curried.Function β dataInputShapes (IO (Tensor α outputShape))) (fun xs =>
+      (β := CurriedTensor β dataInputShapes (IO (Tensor α outputShape))) (fun xs =>
         CurriedRef.curry (Ref := (Tensor β ·)) (ss := dataInputShapes)
           (β := IO (Tensor α outputShape)) (fun dataInputs => do
             IO.ofExcept (validateDataInputs dataInputs)
@@ -90,7 +84,7 @@ def create
             try
               let outRef ← (do
                 let pRefs ← ParamList.use (α := α) (ss := stateShapes) state
-                let xRefs ← Session.useInputs (α := α) (ss := inputShapes) xs
+                let xRefs ← Session.inputPack (α := α) (ss := inputShapes) xs
                 let allRefs := Pack.append
                   (ss₁ := stateShapes) (ss₂ := inputShapes) pRefs xRefs
                 let withData := CurriedRef.uncurry
@@ -100,7 +94,7 @@ def create
               Session.getValue (α := α) sess outRef
             finally
               sess.resetTape
-              if sess.options.usesCUDA then
+              if sess.options.isCUDA then
                 LibTorch.Buffer.collectGarbage))
   pure { evaluate := evaluate }
 
@@ -125,7 +119,7 @@ def evaluator
     (d : ObjectiveDef β stateShapes inputShapes dataInputShapes)
     (options : Session.Config)
     (state : ParamList α stateShapes) :
-    IO (ObjectiveEvaluator α β stateShapes inputShapes dataInputShapes) := do
+    IO (Evaluator α β stateShapes inputShapes dataInputShapes Shape.scalar) := do
   IO.ofExcept d.validate
   Evaluator.create (program := d.loss (α := α)) options state
     (validateDataInputs := d.validateDataInputs)

@@ -14,8 +14,8 @@ public import TorchLean.Verify.Certificate.FiniteArtifact.Nodes
 
 The real payload `exactPayload` reads the same binary32 constants as the fragment decoder, and a
 decoded tensor keeps the exact real value of each finite word. The node equations use the evaluator
-of graphs of registered operators, port checks included. With them `decodeGraph_denote` shows that
-a decoded graph evaluates to its decoded program, and `accepts_graph_sound` carries the accepted
+of graphs of registered operators, port checks included. With them `decodeGraph_eval` shows that
+a decoded graph evaluates to its decoded program, and `isAccepted_graph_sound` carries the accepted
 margins over to the original graph.
 -/
 
@@ -68,207 +68,234 @@ private theorem exactPayload_const_of_decode {P : IR.Payload (ExecFloat.Binary 8
   next => contradiction
 
 /-- A constant node at the value port of `s` returns the real evaluator's constant at its id. -/
-private theorem eval_const {P : IR.Payload ℝ} {inputs : List (Op.Value ℝ)}
-    {earlier : Array (List (Op.Value ℝ))} {id : Nat} {s : Shape} {t : Tensor ℝ s}
+private theorem eval_const {P : IR.Payload ℝ} {inputs : List (ErasedValue ℝ)}
+    {earlier : Array (List (ErasedValue ℝ))} {id : Nat} {s : Shape} {t : Tensor ℝ s}
     (h : P.const? id = some ⟨.value s, t⟩) :
     (IR.Node.const (.value s)).eval P inputs earlier id = .ok [⟨.value s, t⟩] := by
   simp [IR.Node.eval, h, Port.read_self, pure, Except.pure, bind, Except.bind]
 
-/-- The newest output of a run is read at its node. -/
-private theorem read_push {earlier : Array (List (Op.Value ℝ))}
-    {v : Op.Value ℝ} :
-    (⟨earlier.size, 0⟩ : IR.Ref).read (earlier.push [v]) = .ok v := by
-  simp [IR.Ref.read, pure, Except.pure]
+/-- The real value of a decoded node `k` at the input `x`: its program evaluated at `x`, or the
+exact value of its constant. -/
+noncomputable def Known.value {n : Nat} (x : Tensor ℝ [n]) : Known n → ErasedValue ℝ
+  | .program (m := m) p => ⟨.value [m], p.eval x⟩
+  | .const (s := s) q => ⟨.value s, realTensor q⟩
 
-private theorem decodeTail_run (P : IR.Payload (ExecFloat.Binary 8 23)) {n : Nat}
-    (x : Tensor ℝ [n]) (inputs : List (Op.Value ℝ)) (rest : List IR.Node) {m : Nat}
-    (program : Program n m) (output : Σ k, Program n k)
-    (values : Array (List (Op.Value ℝ))) (hsize : values.size = program.length)
-    (hlast : (⟨program.length - 1, 0⟩ : IR.Ref).read values =
-      .ok ⟨.value [m], program.eval x⟩)
-    (hdecode : decodeTail P rest program = some output) :
-    ∃ result, IR.runNodes (exactPayload P) inputs values rest = .ok result ∧
-      result.size = output.2.length ∧
-      (⟨output.2.length - 1, 0⟩ : IR.Ref).read result =
-        .ok ⟨.value [output.1], output.2.eval x⟩ := by
-  have hpos : 0 < program.length := by cases program <;> simp [Program.length]
-  have hprev : ∀ (more : Array (List (Op.Value ℝ))),
-      (⟨program.length - 1, 0⟩ : IR.Ref).read (values ++ more) =
-        .ok ⟨.value [m], program.eval x⟩ := fun more => IR.Ref.read_append hlast more
-  -- The decoder reads a ReLU node, or a weight, bias and linear node, then the rest.
-  match rest, hdecode with
-  | [], hdecode =>
-      cases Option.some.inj hdecode
-      exact ⟨values, rfl, hsize, hlast⟩
-  | .op o refs :: rest, hdecode =>
-      simp only [decodeTail] at hdecode
-      split at hdecode
-      next hvalid =>
-        obtain ⟨ho, hr⟩ := hvalid
-        subst ho hr
-        -- The ReLU node reads the last value and pushes the next one.
-        let value : Op.Value ℝ := ⟨.value [m], (Program.relu program).eval x⟩
-        have hstep : (IR.Node.op ⟨_, _, Op.relu (s := [m])⟩
-            #[⟨program.length - 1, 0⟩]).eval (exactPayload P) inputs values values.size =
-            .ok [value] :=
-          evalNode_relu _ inputs values _ _ _ hlast
-        have hread : (⟨(Program.relu program).length - 1, 0⟩ : IR.Ref).read
-            (values.push [value]) = .ok value := by
-          have h := read_push (earlier := values) (v := value)
-          rw [hsize] at h
-          simpa [Program.length] using h
-        obtain ⟨result, hr, hs, hl⟩ := decodeTail_run P x inputs rest (.relu program) output
-          (values.push [value]) (by simp [hsize, Program.length]) hread hdecode
-        refine ⟨result, ?_, hs, hl⟩
-        rw [IR.runNodes_cons, hstep]
-        exact hr
+/-- A decoded program has `id` as its output node; a decoded constant satisfies this at every
+`id`. -/
+def Known.HasId {n : Nat} (id : Nat) : Known n → Prop
+  | .program p => p.id = id
+  | .const _ => True
+
+/-- The decoded nodes `known` match the real outputs `values` of a graph run at the input `x`:
+both arrays have one entry per node, the outputs of node `j` are the single value `k.value x` of
+its decoded node `k`, and a decoded program at index `j` has `j` as its output node. -/
+structure Agrees {n : Nat} (x : Tensor ℝ [n]) (known : Array (Known n))
+    (values : Array (List (ErasedValue ℝ))) : Prop where
+  /-- One output list per decoded node. -/
+  size : known.size = values.size
+  /-- The outputs of each node are the real value of its decoded node. -/
+  get : ∀ (j : Nat) (k : Known n), known[j]? = some k →
+    values[j]? = some [k.value x] ∧ k.HasId j
+
+private theorem Agrees.push {n : Nat} {x : Tensor ℝ [n]} {known : Array (Known n)}
+    {values : Array (List (ErasedValue ℝ))} (h : Agrees x known values) {k : Known n}
+    (hk : k.HasId known.size) : Agrees x (known.push k) (values.push [k.value x]) := by
+  refine ⟨by simp [h.size], fun j k' hj => ?_⟩
+  simp only [Array.getElem?_push, ← h.size] at hj ⊢
+  split at hj
+  next hjk =>
+    cases hj
+    subst hjk
+    exact ⟨ite_eq_left rfl, hk⟩
+  next hjk =>
+    rw [ite_eq_right hjk]
+    exact h.get j k' hj
+
+/-- A reference that decodes to a program reads that program's output at `x`, and it is output `0`
+of the program's node. -/
+private theorem programAt?_read {n : Nat} {x : Tensor ℝ [n]} {known : Array (Known n)}
+    {values : Array (List (ErasedValue ℝ))} (h : Agrees x known values) {r : IR.Ref} {m : Nat}
+    {program : Program n m} (hp : Known.programAt? known r = some ⟨m, program⟩) :
+    r.read values = .ok ⟨.value [m], program.eval x⟩ ∧ r = ⟨program.id, 0⟩ := by
+  unfold Known.programAt? at hp
+  split at hp
+  next hout =>
+    split at hp
+    next _ p hj =>
+      cases hp
+      obtain ⟨hv, hid⟩ := h.get _ _ hj
+      refine ⟨by simp [IR.Ref.read, hv, hout, Known.value, pure, Except.pure], ?_⟩
+      cases r
+      simp_all [Known.HasId]
+    next => contradiction
+  next => contradiction
+
+/-- A reference that decodes to a constant of shape `s` reads the constant's exact value. -/
+private theorem constAt?_read {n : Nat} {x : Tensor ℝ [n]} {known : Array (Known n)}
+    {values : Array (List (ErasedValue ℝ))} (h : Agrees x known values) {r : IR.Ref} {s : Shape}
+    {q : Tensor ℚ s} (hq : Known.constAt? known r s = some q) :
+    r.read values = .ok ⟨.value s, realTensor q⟩ := by
+  unfold Known.constAt? at hq
+  split at hq
+  next hout =>
+    split at hq
+    next t value hj =>
+      split at hq
+      next ht =>
+        subst ht
+        cases hq
+        simp [IR.Ref.read, (h.get _ _ hj).1, hout, Known.value, pure, Except.pure]
       next => contradiction
-  | .const pw :: .const pb :: .op o refs :: rest, hdecode =>
-      simp only [decodeTail] at hdecode
-      split at hdecode
-      next k =>
-        split at hdecode
-        next hvalid =>
-          obtain ⟨hw, _, ho, hr⟩ := hvalid
-          subst hw ho hr
-          split at hdecode
-          next w b hw hb =>
-            let vw : Op.Value ℝ := ⟨.value [k, m], realTensor w⟩
-            let vb : Op.Value ℝ := ⟨.value [k], realTensor b⟩
-            let value : Op.Value ℝ :=
-              ⟨.value [k], (Program.linear program ⟨w, b⟩).eval x⟩
-            -- The two constant nodes load the weight and the bias, and the linear node reads
-            -- them with the last value.
-            have hw' := exactPayload_const_of_decode hw
-            have hb' := exactPayload_const_of_decode hb
-            have h1 : (IR.Node.const (.value [k, m])).eval (exactPayload P) inputs values
-                values.size = .ok [vw] := eval_const (by rw [hsize]; exact hw')
-            have h2 : (IR.Node.const (.value [k])).eval (exactPayload P) inputs
-                (values.push [vw]) (values.push [vw]).size = .ok [vb] :=
-              eval_const (by rw [Array.size_push, hsize]; exact hb')
-            have hreadW : (⟨program.length, 0⟩ : IR.Ref).read
-                ((values.push [vw]).push [vb]) = .ok vw := by
-              rw [IR.Ref.read_push (by simp [hsize])]
-              have h := read_push (earlier := values) (v := vw)
-              rw [hsize] at h
-              exact h
-            have hreadB : (⟨program.length + 1, 0⟩ : IR.Ref).read
-                ((values.push [vw]).push [vb]) = .ok vb := by
-              have h := read_push (earlier := values.push [vw]) (v := vb)
-              rw [Array.size_push, hsize] at h
-              exact h
-            have hreadX : (⟨program.length - 1, 0⟩ : IR.Ref).read
-                ((values.push [vw]).push [vb]) = .ok ⟨.value [m], program.eval x⟩ := by
-              rw [IR.Ref.read_push (by simp [hsize]),
-                IR.Ref.read_push (by simp [hsize]; omega)]
-              exact hlast
-            have h3 : (IR.Node.op
-                ⟨_, _, Op.linear (lead := []) (inDim := m) (outDim := k)⟩
-                #[⟨program.length, 0⟩, ⟨program.length + 1, 0⟩, ⟨program.length - 1, 0⟩]).eval
-                  (exactPayload P) inputs ((values.push [vw]).push [vb])
-                  ((values.push [vw]).push [vb]).size = .ok [value] :=
-              evalNode_linear _ inputs _ _ _ _ _ _ _ _ hreadW hreadB hreadX
-            have hread : (⟨(Program.linear program ⟨w, b⟩).length - 1, 0⟩ : IR.Ref).read
-                (((values.push [vw]).push [vb]).push [value]) = .ok value := by
-              have h := read_push (earlier := (values.push [vw]).push [vb]) (v := value)
-              rw [Array.size_push, Array.size_push, hsize] at h
-              simpa [Program.length] using h
-            obtain ⟨result, hr, hs, hl⟩ := decodeTail_run P x inputs rest
-              (.linear program ⟨w, b⟩) output (((values.push [vw]).push [vb]).push [value])
-              (by simp [hsize, Program.length]) hread hdecode
-            refine ⟨result, ?_, hs, hl⟩
-            rw [IR.runNodes_cons, h1]
-            simp only [bind, Except.bind]
-            rw [IR.runNodes_cons, h2]
-            simp only [bind, Except.bind]
-            rw [IR.runNodes_cons, h3]
-            exact hr
+    next => contradiction
+  next => contradiction
+
+/-- One step of the induction: if the decoded prefix `known` matches the real outputs `values`
+(`Agrees`) and the next node decodes to `k`, then the real evaluator returns `k.value x` at that
+node, and `k` has the node's index as its id. -/
+private theorem decodeNode_eval (P : IR.Payload (ExecFloat.Binary 8 23)) {n : Nat}
+    (x : Tensor ℝ [n]) {known : Array (Known n)} {values : Array (List (ErasedValue ℝ))}
+    (h : Agrees x known values) (node : IR.Node) {k : Known n}
+    (hk : decodeNode P n known values.size node = some k) :
+    node.eval (exactPayload P) [⟨.value [n], x⟩] values values.size = .ok [k.value x] ∧
+      k.HasId values.size := by
+  cases node with
+  | input index port =>
+      simp only [decodeNode] at hk
+      split at hk
+      next hv =>
+        obtain ⟨rfl, rfl⟩ := hv
+        cases hk
+        exact ⟨IR.Node.eval_input rfl, rfl⟩
+      next => contradiction
+  | const port =>
+      obtain ⟨kind, s⟩ := port
+      simp only [decodeNode] at hk
+      split at hk
+      next hv =>
+        subst hv
+        obtain ⟨q, hq, rfl⟩ := Option.map_eq_some_iff.mp hk
+        exact ⟨eval_const (exactPayload_const_of_decode hq), trivial⟩
+      next => contradiction
+  | op o refs =>
+      obtain ⟨refs⟩ := refs
+      match refs, hk with
+      | [r], hk =>
+          simp only [decodeNode] at hk
+          obtain ⟨⟨m, program⟩, hp, hr⟩ := Option.bind_eq_some_iff.mp hk
+          clear hk
+          dsimp only at hr
+          split at hr
+          next ho =>
+            subst ho
+            cases hr
+            refine ⟨?_, rfl⟩
+            rw [Known.value, Program.eval_relu]
+            exact IR.Node.eval_relu _ _ _ _ r _ (programAt?_read h hp).1
           next => contradiction
-        next => contradiction
-      next => contradiction
-  -- Every other node sequence is rejected by the decoder.
-  | .input _ _ :: _, hdecode => simp [decodeTail] at hdecode
-  | .const _ :: [], hdecode => simp [decodeTail] at hdecode
-  | .const _ :: .input _ _ :: _, hdecode => simp [decodeTail] at hdecode
-  | .const _ :: .op _ _ :: _, hdecode => simp [decodeTail] at hdecode
-  | .const _ :: .const _ :: [], hdecode => simp [decodeTail] at hdecode
-  | .const _ :: .const _ :: .input _ _ :: _, hdecode => simp [decodeTail] at hdecode
-  | .const _ :: .const _ :: .const _ :: _, hdecode => simp [decodeTail] at hdecode
-termination_by rest.length
+      | [rW, rb, rx], hk =>
+          simp only [decodeNode] at hk
+          obtain ⟨⟨m, program⟩, hp, h₁⟩ := Option.bind_eq_some_iff.mp hk
+          clear hk
+          dsimp only at h₁
+          split at h₁
+          next =>
+            split at h₁
+            next hv =>
+              obtain ⟨-, ho⟩ := hv
+              subst ho
+              obtain ⟨weight, hw, h₂⟩ := Option.bind_eq_some_iff.mp h₁
+              obtain ⟨bias, hb, h₃⟩ := Option.bind_eq_some_iff.mp h₂
+              cases h₃
+              refine ⟨?_, rfl⟩
+              rw [Known.value, Program.eval_linear]
+              exact IR.Node.eval_linear _ _ _ _ rW rb rx _ _ _ (constAt?_read h hw)
+                (constAt?_read h hb) (programAt?_read h hp).1
+            next => contradiction
+          next => contradiction
+      | [], hk | [_, _], hk | _ :: _ :: _ :: _ :: _, hk => simp [decodeNode] at hk
 
-/-- A successfully decoded graph's one output is its last node. -/
-private theorem decodeGraph_outputs {G : IR.Graph} {P : IR.Payload (ExecFloat.Binary 8 23)}
+/-- If the decoded prefix `known` matches the real outputs `values` and the remaining nodes decode,
+extending it to `result`, then running those nodes from `values` succeeds with outputs that match
+`result`. -/
+private theorem decodeNodes_run (P : IR.Payload (ExecFloat.Binary 8 23)) {n : Nat}
+    (x : Tensor ℝ [n]) :
+    ∀ (nodes : List IR.Node) (known result : Array (Known n))
+      (values : Array (List (ErasedValue ℝ))), Agrees x known values →
+      decodeNodes P n known nodes = some result →
+      ∃ out, IR.runFrom (IR.Node.eval (exactPayload P) [⟨.value [n], x⟩]) values nodes = .ok out ∧
+        Agrees x result out
+  | [], _, _, values, h, hd => by
+      cases Option.some.inj hd
+      exact ⟨values, IR.runFrom_nil _ _, h⟩
+  | node :: rest, known, _, values, h, hd => by
+      obtain ⟨k, hk, hd⟩ := Option.bind_eq_some_iff.mp hd
+      rw [h.size] at hk
+      obtain ⟨he, hid⟩ := decodeNode_eval P x h node hk
+      have hn : k.HasId known.size := by rw [h.size]; exact hid
+      obtain ⟨out, hr, ha⟩ := decodeNodes_run P x rest _ _ _ (h.push hn) hd
+      refine ⟨out, ?_, ha⟩
+      rw [IR.runFrom_cons, he]
+      exact hr
+
+/-- A successful `decodeGraph` decodes every node (`decodeNodes`), and the graph's single output
+decodes to the decoded program. -/
+private theorem decodeGraph_spec {G : IR.Graph} {P : IR.Payload (ExecFloat.Binary 8 23)}
     {input : FlatBox (ExecFloat.Binary 8 23)} {decoded : DecodedGraph}
     (h : decodeGraph G P input = some decoded) :
-    G.outputs = #[⟨G.nodes.size - 1, 0⟩] := by
+    ∃ known output, decodeNodes P decoded.inputDim #[] G.nodes.toList = some known ∧
+      G.outputs = #[output] ∧ Known.programAt? known output = some ⟨_, decoded.program⟩ := by
   unfold decodeGraph at h
   split at h
   next => contradiction
   next =>
     split at h
-    next =>
+    next output hout =>
       split at h
-      next hvalid => exact hvalid.2.2
+      next =>
+        obtain ⟨lo, -, h⟩ := Option.bind_eq_some_iff.mp h
+        obtain ⟨hi, -, h⟩ := Option.bind_eq_some_iff.mp h
+        obtain ⟨known, hk, h⟩ := Option.bind_eq_some_iff.mp h
+        obtain ⟨⟨m, program⟩, hp, h⟩ := Option.bind_eq_some_iff.mp h
+        cases Option.some.inj h
+        exact ⟨known, output, hk, by simpa using congrArg List.toArray hout, hp⟩
       next => contradiction
     next => contradiction
 
+/-- A decoded graph's one output is output `0` of its program's output node. -/
+private theorem decodeGraph_outputs {G : IR.Graph} {P : IR.Payload (ExecFloat.Binary 8 23)}
+    {input : FlatBox (ExecFloat.Binary 8 23)} {decoded : DecodedGraph}
+    (h : decodeGraph G P input = some decoded) :
+    G.outputs = #[⟨decoded.program.id, 0⟩] := by
+  obtain ⟨known, output, hk, ho, hp⟩ := decodeGraph_spec h
+  obtain ⟨_, -, ha⟩ := decodeNodes_run P (realTensor decoded.input.lo) _ #[] _ #[] ⟨rfl, by simp⟩
+    hk
+  rw [ho, (programAt?_read ha hp).2]
+
 /-- If `G` decodes, its real evaluation under `exactPayload P` at an input `x` returns the decoded
 program's output `decoded.program.eval x`. -/
-theorem decodeGraph_denote (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
+theorem decodeGraph_eval (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
     (input : FlatBox (ExecFloat.Binary 8 23)) (decoded : DecodedGraph)
     (h : decodeGraph G P input = some decoded) (x : Tensor ℝ [decoded.inputDim]) :
     G.eval (exactPayload P) [⟨.value [decoded.inputDim], x⟩] =
       .ok [⟨.value [decoded.outputDim], decoded.program.eval x⟩] := by
-  have houts := decodeGraph_outputs h
-  unfold decodeGraph at h
-  split at h
-  next => contradiction
-  next =>
-    split at h
-    next n rest hnodes =>
-      split at h
-      next hvalid =>
-        obtain ⟨hn, -, -⟩ := hvalid
-        subst hn
-        obtain ⟨lo, -, h⟩ := Option.bind_eq_some_iff.mp h
-        obtain ⟨hi, -, h⟩ := Option.bind_eq_some_iff.mp h
-        obtain ⟨⟨m, program⟩, ht, h⟩ := Option.bind_eq_some_iff.mp h
-        cases Option.some.inj h
-        let value : Op.Value ℝ := ⟨.value [input.dim], x⟩
-        have hfirst : (IR.Node.input 0 (.value [input.dim])).eval (exactPayload P) [value]
-            #[] (#[] : Array (List (Op.Value ℝ))).size = .ok [value] :=
-          evalNode_input _ x _ _
-        have hread : (⟨(Program.input (n := input.dim)).length - 1, 0⟩ : IR.Ref).read
-            ((#[] : Array (List (Op.Value ℝ))).push [value]) =
-              .ok ⟨.value [input.dim], (Program.input (n := input.dim)).eval x⟩ := by
-          simpa [Program.length, Program.eval] using
-            read_push (earlier := (#[] : Array (List (Op.Value ℝ)))) (v := value)
-        obtain ⟨result, hr, hs, hl⟩ := decodeTail_run P x [value] rest .input ⟨m, program⟩
-          (#[].push [value]) (by simp [Program.length]) hread ht
-        have hrun : G.run (exactPayload P) [value] = .ok result := by
-          unfold IR.Graph.run
-          rw [hnodes, IR.runNodes_cons, hfirst]
-          exact hr
-        have hsize := IR.Graph.run_size hrun
-        unfold IR.Graph.eval
-        rw [hrun, houts]
-        simp only [bind, Except.bind, List.mapM_cons, List.mapM_nil]
-        rw [← hsize, hs, hl]
-        rfl
-      next => contradiction
-    next => contradiction
+  obtain ⟨known, output, hk, ho, hp⟩ := decodeGraph_spec h
+  obtain ⟨values, hr, ha⟩ := decodeNodes_run P x _ #[] _ #[] ⟨rfl, by simp⟩ hk
+  have hread := (programAt?_read ha hp).1
+  unfold IR.Graph.eval IR.Graph.run
+  rw [hr, ho]
+  simp [bind, Except.bind, hread, pure, Except.pure]
 
 /-- The requested margins hold for the original graph under its exactly decoded payload. -/
-theorem accepts_graph_sound (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
+theorem isAccepted_graph_sound (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
     (input : FlatBox (ExecFloat.Binary 8 23))
     (cert : CROWNNode) (query : Query)
-    (h : accepts G P input cert query = true) :
+    (h : isAccepted G P input cert query = true) :
     ∃ decoded, decode G P input cert query = some decoded ∧
       nodeBounds cert query.outputId decoded.graph.inputDim decoded.graph.outputDim =
-        some decoded.artifact.chain.bounds ∧
+        some (Entries.bounds decoded.artifact) ∧
       G.outputs = #[⟨query.outputId, 0⟩] ∧
       0 < decoded.graph.inputDim ∧ 0 < decoded.graph.outputDim ∧
-      0 < decoded.numConstraints ∧
+      0 < decoded.output.numConstraints ∧
       ∀ x : Tensor ℝ [decoded.graph.inputDim],
         Directed.RowEncloses
           ⟨decoded.graph.inputDim, realTensor decoded.graph.input.lo,
@@ -276,17 +303,11 @@ theorem accepts_graph_sound (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 2
           (fun i => getAtOrZero x [i]) →
         ∃ y : Tensor ℝ [decoded.graph.outputDim],
           G.eval (exactPayload P) [⟨.value [decoded.graph.inputDim], x⟩] =
-            .ok [⟨.value [decoded.graph.outputDim], y⟩] ∧
-          ∀ i : Fin decoded.numConstraints,
-            let margin := (Tensor.contract (realTensor decoded.inequalities.weights) y _ _
-                  [decoded.numConstraints] .matVec) +
-              realTensor decoded.inequalities.bias
-            if decoded.strict then margin.getScalar i < 0 else margin.getScalar i ≤ 0 := by
+            .ok [⟨.value [decoded.graph.outputDim], y⟩] ∧ decoded.output.Holds y := by
   obtain ⟨decoded, hd, hg, ho, hb, hn, hm, hk, hs⟩ :=
-    accepts_sound G P input cert query h
-  have hid : query.outputId = G.nodes.size - 1 := by omega
-  refine ⟨decoded, hd, hb, by rw [decodeGraph_outputs hg, hid], hn, hm, hk, ?_⟩
+    isAccepted_sound G P input cert query h
+  refine ⟨decoded, hd, hb, by rw [decodeGraph_outputs hg, ho], hn, hm, hk, ?_⟩
   intro x hx
-  exact ⟨decoded.graph.program.eval x, decodeGraph_denote G P input decoded.graph hg x, hs x hx⟩
+  exact ⟨decoded.graph.program.eval x, decodeGraph_eval G P input decoded.graph hg x, hs x hx⟩
 
 end TorchLean.Certificate.FiniteArtifact

@@ -14,14 +14,15 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Rounding.Directed.Runtim
 # Text cursor primitives for verification parsers
 
 ODE and PINN certificates both contain small mathematical expression languages. This module owns
-their shared byte-position cursor, scans bounded by the remaining input, and the binary64
-enclosure of a decimal literal. Their grammar is `TorchLean.Examples.ArithParse`, and each
+their shared byte-position cursor, scans bounded by the remaining input, and the binary64 enclosure
+of a decimal literal. Their grammar is `TorchLeanExamples.Verification.ODE.ArithParse`, and each
 verifier module supplies its AST and identifiers.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Examples
+namespace TorchLeanExamples.Verification.ODE
+open TorchLean
 
 open FloatLib.Floats (ExecFloat)
 open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
@@ -46,10 +47,6 @@ namespace TextCursor
 /-- Remaining bytes plus one, suitable as a budget for a single linear scan. -/
 @[inline] def remainingFuel (cursor : TextCursor) : Nat :=
   (cursor.source.rawEndPos.byteIdx - cursor.position.byteIdx) + 1
-
-/-- Whether the cursor has reached or passed the source's raw end position. -/
-@[inline] def atEnd (cursor : TextCursor) : Bool :=
-  cursor.position ≥ cursor.source.rawEndPos
 
 /-- Append characters to `accumulator` while they satisfy `predicate`, returning the string and
 the cursor at the first character that fails or at the end. The fuel `remainingFuel` covers every
@@ -83,30 +80,23 @@ def parseNat (cursor : TextCursor) : Except String (Nat × TextCursor) := do
     | throw "expected natural number"
   pure (value, cursor)
 
-/-- Parse a finite signed decimal without scientific notation into its binary64 enclosure: the
-decimal rounded toward $-\infty$ and toward $+\infty$, equal exactly when it is a binary64 value.
-`Data.parseFloatString` validates the text, and an infinite bound is an error.
--/
-def parseFloatBounds (cursor : TextCursor) : Except String ((Float × Float) × TextCursor) := do
-  let cursor := skipWs cursor
-  let (sign, cursor) :=
-    match peek cursor with
-    | some '-' => ("-", bump cursor)
-    | _ => ("", cursor)
-  let (integerText, cursor) := takeWhile (fun char => char.isDigit) "" cursor
-  if integerText = "" then
+/-- The binary64 enclosure of the decimal that `parseFloatBounds` scans, paired with the cursor
+after it. `sign` is `""` or `"-"`, `integerText` holds the digits before the point and `fraction`
+those after it, `none` when there is no point: `"12"` and `some "50"` give `12.50`, and `"12"` and
+`none` give `12`. Any other character in these parts is an error, so the digits rounded are the
+digits of the spelling `Data.parseFloatString` validates: `"1.5"` as `integerText` is rejected,
+not read as `15`. The decimal is rounded toward $-\infty$ and toward $+\infty$, and an infinite
+bound is an error. -/
+def decimalBounds (sign integerText : String) (fraction : Option String)
+    (cursor : TextCursor) : Except String ((Float × Float) × TextCursor) := do
+  if !((sign == "" || sign == "-") && integerText.all Char.isDigit &&
+      (fraction.getD "").all Char.isDigit) then
     .error "expected number"
-  let (fractionText, fractionDigits, cursor) :=
-    match peek cursor with
-    | some '.' =>
-        let (digits, cursor) := takeWhile (fun char => char.isDigit) "" (bump cursor)
-        ("." ++ digits, digits, cursor)
-    | _ => ("", "", cursor)
   let _ ← Data.parseFloatString "number"
-    (sign ++ integerText ++ fractionText)
+    (sign ++ integerText ++ (fraction.map ("." ++ ·)).getD "")
   let numerator := Data.digitsToNat
-    ((integerText ++ fractionDigits).toList.filterMap Data.digitVal?)
-  let denominator := 10 ^ fractionDigits.length
+    ((integerText ++ fraction.getD "").toList.filterMap Data.digitVal?)
+  let denominator := 10 ^ (fraction.getD "").length
   let bound (mode : Model.IEEERoundingMode) : Float :=
     ExecFloat.Binary.toFloat (ExecFloat.Binary.ofModel
       (Model.Internal.Directed.roundRat FloatFormat.binary64 mode (sign == "-") numerator
@@ -117,6 +107,27 @@ def parseFloatBounds (cursor : TextCursor) : Except String ((Float × Float) × 
     .error "number outside the finite binary64 range"
   pure ((lo, hi), cursor)
 
+/-- Parse a finite signed decimal without scientific notation into its binary64 enclosure: the
+decimal rounded toward $-\infty$ and toward $+\infty$, equal exactly when it is a binary64 value
+(`decimalBounds`).
+-/
+def parseFloatBounds (cursor : TextCursor) : Except String ((Float × Float) × TextCursor) := do
+  let cursor := skipWs cursor
+  let (sign, cursor) :=
+    match peek cursor with
+    | some '-' => ("-", bump cursor)
+    | _ => ("", cursor)
+  let (integerText, cursor) := takeWhile (fun char => char.isDigit) "" cursor
+  if integerText = "" then
+    .error "expected number"
+  let (fraction, cursor) :=
+    match peek cursor with
+    | some '.' =>
+        let (digits, cursor) := takeWhile (fun char => char.isDigit) "" (bump cursor)
+        (some digits, cursor)
+    | _ => (none, cursor)
+  decimalBounds sign integerText fraction cursor
+
 end TextCursor
 
-end TorchLean.Examples
+end TorchLeanExamples.Verification.ODE

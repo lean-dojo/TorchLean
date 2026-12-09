@@ -155,28 +155,6 @@ def readUTF8File (exeName : String) (path : System.FilePath) (missingHint : Stri
   pure text
 
 /--
-Read a raw byte corpus, failing when the file is missing, when it has at most `sequenceLength`
-bytes or, unless `allowSmallData` is set, when it has fewer than `minimumBytes`.
-
-Corpus trainers set `minimumBytes` to the scale they expect, so a smaller local file needs
-`--allow-small-data`.
--/
-def readByteFile
-    (exeName : String) (path : System.FilePath) (allowSmallData : Bool)
-    (minimumBytes sequenceLength : Nat) : IO ByteArray := do
-  if !(← path.pathExists) then
-    throw <| IO.userError s!"{exeName}: dataset file not found: {path}"
-  let bytes ← IO.FS.readBinFile path
-  if bytes.size <= sequenceLength then
-    throw <| IO.userError
-      s!"{exeName}: dataset is too small for a {sequenceLength}-token window"
-  if !allowSmallData && bytes.size < minimumBytes then
-    throw <| IO.userError (
-      s!"{exeName}: corpus is {bytes.size} bytes; real GPU training expects at least " ++
-      s!"{minimumBytes} bytes. For bounded local runs, pass --allow-small-data.")
-  pure bytes
-
-/--
 Parse a text-corpus flag set and return `(text, remainingArgs)`.
 
 Supported forms:
@@ -210,22 +188,75 @@ def takeUTF8Input
 /--
 Number of start positions for a next-token window of `sequenceLength + 1` tokens, at least one.
 
-The floor of one gives the offset helpers below a start to pick even on a corpus shorter than one
+The floor of one gives `evenlySpacedOffsets` a start to pick even on a corpus shorter than one
 window. Callers that need a minimum corpus size check it before training.
 -/
 def usableTokenStarts (tokenCount sequenceLength : Nat) : Nat :=
   Nat.max 1 (tokenCount - sequenceLength)
 
-/-- Start of the `index`-th sliding window over a byte corpus, wrapping around after the last
-usable start. -/
-def byteOffset (bytes : ByteArray) (index sequenceLength : Nat) : Nat :=
-  index % usableTokenStarts bytes.size sequenceLength
-
-/-- Choose deterministic, approximately evenly spaced starts for fixed-width token windows. -/
+/--
+Deterministic evenly spaced starts for `windowCount` fixed-width token windows: the `index`-th is
+`⌊index · usable / windowCount⌋` of the `usable := usableTokenStarts` starts, the first start of the
+`index`-th of `windowCount` equal shares of them. The first window starts at `0`, every start is
+usable (`evenlySpacedOffsets_lt`), the starts are in order (`evenlySpacedOffsets_mono`) and
+consecutive ones are `usable / windowCount` or one more apart (`evenlySpacedOffsets_gap`), and the
+last window starts at most `usable / windowCount + 1` starts before the end
+(`evenlySpacedOffsets_last`), so the windows span the whole corpus. With more windows than usable
+starts, consecutive windows share a start.
+-/
 def evenlySpacedOffsets (tokenCount sequenceLength windowCount : Nat) : Tensor Nat [windowCount] :=
   let usable := usableTokenStarts tokenCount sequenceLength
-  let stride := Nat.max 1 (usable / Nat.max 1 windowCount)
-  Tensor.ofFn fun index => (index.val * stride) % usable
+  Tensor.ofFn fun index => index.val * usable / windowCount
+
+/-- Every start of `evenlySpacedOffsets` is a usable start. -/
+theorem evenlySpacedOffsets_lt (tokenCount sequenceLength windowCount : Nat)
+    (index : Fin windowCount) :
+    (evenlySpacedOffsets tokenCount sequenceLength windowCount).getScalar index <
+      usableTokenStarts tokenCount sequenceLength := by
+  have hUsable : 0 < usableTokenStarts tokenCount sequenceLength := Nat.le_max_left _ _
+  simp only [evenlySpacedOffsets, Tensor.getScalar_ofFn]
+  exact Nat.div_lt_of_lt_mul (Nat.mul_lt_mul_of_pos_right index.isLt hUsable)
+
+/-- The starts of `evenlySpacedOffsets` are in order. -/
+theorem evenlySpacedOffsets_mono (tokenCount sequenceLength windowCount : Nat)
+    {first second : Fin windowCount} (h : first ≤ second) :
+    (evenlySpacedOffsets tokenCount sequenceLength windowCount).getScalar first ≤
+      (evenlySpacedOffsets tokenCount sequenceLength windowCount).getScalar second := by
+  simp only [evenlySpacedOffsets, Tensor.getScalar_ofFn]
+  exact Nat.div_le_div_right (Nat.mul_le_mul_right _ h)
+
+/-- Consecutive starts of `evenlySpacedOffsets` are `usable / windowCount` or one more apart. -/
+theorem evenlySpacedOffsets_gap (tokenCount sequenceLength windowCount index : Nat)
+    (h : index + 1 < windowCount) :
+    (evenlySpacedOffsets tokenCount sequenceLength windowCount).getScalar ⟨index, by omega⟩ +
+          usableTokenStarts tokenCount sequenceLength / windowCount ≤
+        (evenlySpacedOffsets tokenCount sequenceLength windowCount).getScalar ⟨index + 1, h⟩ ∧
+      (evenlySpacedOffsets tokenCount sequenceLength windowCount).getScalar ⟨index + 1, h⟩ ≤
+        (evenlySpacedOffsets tokenCount sequenceLength windowCount).getScalar ⟨index, by omega⟩ +
+          usableTokenStarts tokenCount sequenceLength / windowCount + 1 := by
+  have hSplit := Nat.add_div (a := index * usableTokenStarts tokenCount sequenceLength)
+    (b := usableTokenStarts tokenCount sequenceLength) (c := windowCount) (by omega)
+  simp only [evenlySpacedOffsets, Tensor.getScalar_ofFn, Nat.add_mul, Nat.one_mul]
+  split at hSplit <;> omega
+
+/-- The last window of `evenlySpacedOffsets` starts at most `usable / windowCount + 1` starts
+before the end. -/
+theorem evenlySpacedOffsets_last (tokenCount sequenceLength windowCount : Nat)
+    (h : 0 < windowCount) :
+    usableTokenStarts tokenCount sequenceLength ≤
+      (evenlySpacedOffsets tokenCount sequenceLength windowCount).getScalar
+          ⟨windowCount - 1, by omega⟩ +
+        usableTokenStarts tokenCount sequenceLength / windowCount + 1 := by
+  obtain ⟨count, rfl⟩ : ∃ count, windowCount = count + 1 := ⟨windowCount - 1, by omega⟩
+  have hSplit := Nat.add_div (a := count * usableTokenStarts tokenCount sequenceLength)
+    (b := usableTokenStarts tokenCount sequenceLength) h
+  have hWhole : count * usableTokenStarts tokenCount sequenceLength +
+      usableTokenStarts tokenCount sequenceLength =
+      (count + 1) * usableTokenStarts tokenCount sequenceLength := by
+    rw [Nat.add_mul, Nat.one_mul]
+  rw [hWhole, Nat.mul_div_cancel_left _ h] at hSplit
+  simp only [evenlySpacedOffsets, Tensor.getScalar_ofFn, Nat.add_sub_cancel]
+  split at hSplit <;> omega
 
 /--
 Deterministic minGPT-style random start offsets for one training batch, one per row.

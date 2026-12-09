@@ -6,15 +6,11 @@ Authors: TorchLean Team
 
 module
 
-public meta import TorchLean.Tensor.Einops.Elab.Einsum
-public meta import TorchLean.Tensor.Einops.Elab.Pack
-public meta import TorchLean.Tensor.Einops.Elab.Transform
-public meta import TorchLean.Tensor.Tactic.Einops.Report
 -- The checker implementation is loaded for execution, and its data contracts come through the
 -- ordinary import below.
-public meta import TorchLean.Verify.NumericalCertificate
 public import TorchLean.Verify.NumericalCertificate
 public import TorchLean.Tensor.Literal
+public import TorchLean.Tensor.Tactic.Init
 
 /-!
 # A graph numerical certificate
@@ -46,7 +42,8 @@ open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
 open TorchLean.NumericalCertificate
 
-namespace TorchLean.Examples.GraphNumericalCertificate
+namespace TorchLeanExamples.DeepDives.Floats.GraphNumericalCertificate
+open TorchLean
 
 /-- The four-node scalar graph `z = (x + c) * c`, whose interval endpoints are easy to read. The
 certificate stores one scalar hull per tensor, so its machinery does not depend on tensor rank. -/
@@ -66,13 +63,13 @@ def interval (lo hi : UInt32) : Interval Binary32 :=
   { lo := ofBits32 lo, hi := ofBits32 hi }
 
 /-- The assumed ranges: the input `x` in $[1, 2]$ and the constant `c` in $[0.5, 1]$. -/
-def sources : Array SourceRange := #[
+def sources : Array (SourceRange Binary32) := #[
   { nodeId := 0, enclosure := interval 0x3f800000 0x40000000 },
   { nodeId := 1, enclosure := interval 0x3f000000 0x3f800000 }
 ]
 
 /-- Generate the range trace and kernel plan for the portable CPU profile, then check them. -/
-def checked : Except String Checked :=
+def certificate : Except String (Checked Binary32) :=
   generateChecked Backend.Profile.checkedCPU graph sources
 
 /-- The constant for the bit-level replay, `c = 0.75`, inside its declared range $[0.5,1]$. -/
@@ -84,18 +81,18 @@ def payload : IR.Payload Binary32 where
       none
 
 /-- A concrete input (`1.25`) inside the declared input interval. -/
-def inputs : List (Op.Value Binary32) :=
+def inputs : List (ErasedValue Binary32) :=
   [⟨.value [], Tensor.full [] (ofBits32 0x3fa00000)⟩]
 
-/-- Replay the same graph using the bit-level IEEE32 interpreter and check every intermediate. -/
-def replay : Except String CheckedExecution := do
-  let certificate <- checked
-  executeIEEE32 payload inputs certificate
+/-- Replay the same graph using the bit-level binary32 interpreter and check every intermediate. -/
+def replay : Except String (CheckedExecution Binary32) := do
+  let certificate <- certificate
+  execute payload inputs certificate
 
 /-- The generated certificate with the addition's range replaced by $[0,0]$, a stand-in for a
 corrupted or over-optimistic external artifact. $[0,0]$ is a well-formed interval, so the checker
 has to recompute the range to reject it. -/
-def tampered : Except String NumericalCertificate := do
+def tampered : Except String (NumericalCertificate Binary32) := do
   let raw <- generate Backend.Profile.checkedCPU graph sources
   let addition <- match raw.ranges[2]? with
     | some row => pure row
@@ -104,7 +101,7 @@ def tampered : Except String NumericalCertificate := do
   pure { raw with ranges := raw.ranges.set! 2 claimed }
 
 /-- Check the deliberately corrupted artifact against the canonical graph transfers. -/
-def tamperedCheck : Except String Checked := do
+def tamperedCheck : Except String (Checked Binary32) := do
   let raw <- tampered
   check Backend.Profile.checkedCPU graph raw
 
@@ -123,8 +120,8 @@ input [1,2]
   -> add bias [1,1]
 ```
 
-Certificate generation is never told that this is an MLP. The checker sees ten ordinary
-operator-graph nodes and takes each transfer from `rangeTransfer?`, and kernel selection
+Certificate generation does not use the fact that the graph is an MLP. The checker receives ten
+ordinary operator-graph nodes and takes each transfer from `rangeTransfer?`, and kernel selection
 chooses a capsule for every operation on its own. The final replay executes the stored graph with
 bit-level binary32 semantics and checks the tensors at all ten nodes against the regenerated
 ranges.
@@ -149,7 +146,7 @@ def graph : IR.Graph :=
 
 /-- Ranges for the input and both weight matrices, $[-1, 1]$, and for both biases,
 $[-0.25, 0.25]$. One interval covers every entry of a tensor. -/
-def sources : Array SourceRange := #[
+def sources : Array (SourceRange Binary32) := #[
   { nodeId := 0, enclosure := interval 0xbf800000 0x3f800000 },
   { nodeId := 1, enclosure := interval 0xbf800000 0x3f800000 },
   { nodeId := 3, enclosure := interval 0xbe800000 0x3e800000 },
@@ -188,20 +185,20 @@ def payload : IR.Payload Binary32 where
     | _ => none
 
 /-- The input `[[0.5, -1]]` of shape `[1, 2]` that the full-model replay runs on. -/
-def inputs : List (Op.Value Binary32) :=
+def inputs : List (ErasedValue Binary32) :=
   let value : Tensor Binary32 [1, 2] :=
     [[ofBits32 0x3f000000, (-1 : Binary32)]]
   [⟨.value [1, 2], value⟩]
 
 /-- Generate the operation-local range trace and bind it to the checked CPU capsule plan. -/
-def certificate : Except String Checked :=
+def certificate : Except String (Checked Binary32) :=
   generateChecked Backend.Profile.checkedCPU graph sources
 
 /-- Execute the stored graph in the bit-level binary32 interpreter and check every node. -/
-def replay : Except String CheckedExecution := do
+def replay : Except String (CheckedExecution Binary32) := do
   let certificate <- certificate
-  executeIEEE32 payload inputs certificate
+  execute payload inputs certificate
 
 end MLP
 
-end TorchLean.Examples.GraphNumericalCertificate
+end TorchLeanExamples.DeepDives.Floats.GraphNumericalCertificate

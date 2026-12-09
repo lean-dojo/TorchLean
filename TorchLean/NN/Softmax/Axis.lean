@@ -12,11 +12,11 @@ public import TorchLean.Tensor.Algebra
 /-!
 # Softmax at arbitrary rank
 
-Each output coordinate belongs to one last-axis row. At every tensor rank the max-shifted
+Each output coordinate belongs to one last-axis row. At every tensor rank the stable
 innermost specification equals the vector softmax of the selected row, with no uniqueness
 assumption on the maximum. Selecting that row is a linear map (`rowCLM`), so the vector softmax
 derivative applies after row selection: `hasFDerivAt_innermost` gives the Fréchet derivative
-`innermostDeriv`, `fderiv_innermost` shows that it applies `Softmax.innermostBackward`, and
+`innermostDerivCLM`, `fderiv_innermost` shows that it applies `Softmax.innermostBackward`, and
 `dot_innermostBackward` shows that this backward map is self-adjoint.
 
 Coordinate functions give the finite-dimensional space on which we differentiate. Constructing
@@ -38,29 +38,46 @@ def rowVector {s : Shape} (x : Shape.Coord s → ℝ) (p : Shape.Coord s) :
     Vec (Shape.rowWidth s) :=
   WithLp.toLp 2 fun j => x (Shape.Coord.updateLast p j)
 
+end
+end TorchLean.Softmax
+
+namespace TorchLean.Vec
+noncomputable section
+open scoped BigOperators
+
 /-- The only coordinate of a one-entry softmax is one. -/
-theorem _root_.TorchLean.Vec.softmax_fin_one (x : Vec 1) (j : Fin 1) : Vec.softmax x j = 1 := by
+theorem softmax_fin_one (x : Vec 1) (j : Fin 1) : Vec.softmax x j = 1 := by
   have hj : j = 0 := Subsingleton.elim _ _
   subst j
-  simp [Vec.softmax, Vec.sumExp, Real.exp_ne_zero]
+  simp [Vec.softmax_apply, Vec.sumExp, Real.exp_ne_zero]
+
+end
+end TorchLean.Vec
+
+namespace TorchLean.Softmax
+open Shape
+open TorchLean.Tensor
+open scoped BigOperators
+noncomputable section
 
 /-- A selected row is the vectorization of the tensor's row through the coordinate. -/
-theorem rowVector_eq_getScalarE {s : Shape} (x : Tensor ℝ s) (p : Shape.Coord s) :
-    rowVector (fun q => x q) p = getScalarE (x.row p) := by
+theorem rowVector_eq_vectorToVec {s : Shape} (x : Tensor ℝ s) (p : Shape.Coord s) :
+    rowVector (fun q => x q) p = vectorToVec (x.row p) := by
   ext j
-  rw [rowVector, PiLp.toLp_apply, getScalarE_ofLp, Tensor.getScalar_eq_apply, row_apply]
+  rw [rowVector, PiLp.toLp_apply, vectorToVec_ofLp, Tensor.getScalar_eq_apply, row_apply]
 
 /-- The stable innermost specification is the analytic vector softmax on the selected row. -/
 theorem innermost_apply_row {s : Shape} (x : Tensor ℝ s) (p : Shape.Coord s) :
-    innermost x p =
+    (innermost x) p =
       Vec.softmax (rowVector (fun q => x q) p) (Shape.Coord.getLast p) := by
-  rw [innermost_apply]
-  split_ifs with hs
+  rw [innermost_apply x none p]
+  by_cases hs : s = .scalar
   · subst hs
     exact (Vec.softmax_fin_one _ _).symm
-  · rw [rowVector_eq_getScalarE]
-    simpa only [getScalarE_ofLp] using congrArg (fun v : Vec _ => v (Shape.Coord.getLast p))
-      (getScalarE_vec (x.row p))
+  · simp only [hs, ↓reduceIte, Option.map_none]
+    rw [rowVector_eq_vectorToVec]
+    simpa only [vectorToVec_ofLp] using congrArg (fun v : Vec _ => v (Shape.Coord.getLast p))
+      (vectorToVec_vec (x.row p))
 
 /-- `rowVector · p`, which reads the last-axis row through `p`, as a continuous linear map on
 coordinate functions. -/
@@ -86,19 +103,19 @@ def rowCLM {s : Shape} (p : Shape.Coord s) :
 /-- The derivative of `Softmax.innermost` at `x`. Its coordinate `p` applies the vector softmax
 derivative at the row of `x` through `p` to the row of the direction through `p`, read at the
 last index of `p`. -/
-def innermostDeriv {s : Shape} (x : Shape.Coord s → ℝ) :
+def innermostDerivCLM {s : Shape} (x : Shape.Coord s → ℝ) :
     (Shape.Coord s → ℝ) →L[ℝ] (Shape.Coord s → ℝ) :=
   ContinuousLinearMap.pi fun p =>
     (EuclideanSpace.proj (𝕜 := ℝ) (Shape.Coord.getLast p)).comp
       ((Vec.softmaxDerivCLM (rowVector x p)).comp (rowCLM p))
 
-/-- At every tensor rank, the max-shifted softmax `Softmax.innermost`, read through coordinate
-functions, has Fréchet derivative `innermostDeriv x` at `x`. -/
+/-- At every tensor rank, the stable softmax `Softmax.innermost`, read through coordinate
+functions, has Fréchet derivative `innermostDerivCLM x` at `x`. -/
 theorem hasFDerivAt_innermost {s : Shape} (x : Shape.Coord s → ℝ) :
     HasFDerivAt
       (fun z : Shape.Coord s → ℝ =>
-        fun p => innermost (TorchLean.Tensor.Rep.ofFn z) p)
-      (innermostDeriv x) x := by
+        fun p => (innermost (TorchLean.Tensor.ofCoordFn z)) p)
+      (innermostDerivCLM x) x := by
   have hcoord (p : Shape.Coord s) :
       HasFDerivAt
         (fun z : Shape.Coord s → ℝ =>
@@ -111,49 +128,65 @@ theorem hasFDerivAt_innermost {s : Shape} (x : Shape.Coord s → ℝ) :
   have h := (hasFDerivAt_pi (𝕜 := ℝ)).mpr hcoord
   have hfun :
       (fun z : Shape.Coord s → ℝ =>
-        fun p => innermost (TorchLean.Tensor.Rep.ofFn z) p) =
+        fun p => (innermost (TorchLean.Tensor.ofCoordFn z)) p) =
       (fun z : Shape.Coord s → ℝ =>
         fun p => Vec.softmax (rowVector z p) (Shape.Coord.getLast p)) := by
     funext z p
     rw [innermost_apply_row]
-    simp only [TorchLean.Tensor.Rep.get_ofFn]
+    simp only [TorchLean.Tensor.get_ofCoordFn]
   rw [hfun]
   exact h
 
+end
+end TorchLean.Softmax
+
+namespace TorchLean.Vec
+noncomputable section
+open scoped BigOperators
+
 /-- On one-entry vectors every entry of `Vec.softmaxJVP x dx` is zero. -/
-theorem _root_.TorchLean.Vec.softmaxJVP_fin_one (x dx : Vec 1) (j : Fin 1) :
+theorem softmaxJVP_fin_one (x dx : Vec 1) (j : Fin 1) :
     Vec.softmaxJVP x dx j = 0 := by
   have hj : j = 0 := Subsingleton.elim _ _
   subst j
-  simp [Vec.softmaxJVP, Vec.softmax_fin_one, Vec.inner_eq_sum_mul]
+  simp [Vec.softmaxJVP_apply, Vec.softmax_fin_one, Vec.inner_eq_sum_mul]
+
+end
+end TorchLean.Vec
+
+namespace TorchLean.Softmax
+open Shape
+open TorchLean.Tensor
+open scoped BigOperators
+noncomputable section
 
 /-- At every coordinate `p`, `Softmax.innermostBackward x dx` is the vector softmax JVP of the
 rows of `x` and `dx` through `p`, read at the last index of `p`. -/
 theorem innermostBackward_apply_row {s : Shape}
     (x dx : Tensor ℝ s) (p : Shape.Coord s) :
-    innermostBackward x dx p =
+    (innermostBackward x dx) p =
       Vec.softmaxJVP (rowVector (fun q => x q) p) (rowVector (fun q => dx q) p)
         (Shape.Coord.getLast p) := by
-  rw [innermostBackward_apply]
+  rw [innermostBackward_apply x dx none p]
   split_ifs with hs
   · subst hs
     exact (Vec.softmaxJVP_fin_one _ _ _).symm
-  · rw [rowVector_eq_getScalarE, rowVector_eq_getScalarE]
+  · rw [rowVector_eq_vectorToVec, rowVector_eq_vectorToVec]
     change (Tensor.softmaxBackward (x.row p) (dx.row p) ⟨0, Nat.one_pos⟩).getScalar
       (Shape.Coord.getLast p) = _
-    simpa only [getScalarE_ofLp] using congrArg (fun v : Vec _ => v (Shape.Coord.getLast p))
-      (getScalarE_softmaxBackward (x.row p) (dx.row p))
+    simpa only [vectorToVec_ofLp] using congrArg (fun v : Vec _ => v (Shape.Coord.getLast p))
+      (vectorToVec_softmaxBackward (x.row p) (dx.row p))
 
-/-- `innermostDeriv x` maps `dx` to `Softmax.innermostBackward` of the tensors built from `x` and
+/-- `innermostDerivCLM x` maps `dx` to `Softmax.innermostBackward` of the tensors built from `x` and
 `dx`. -/
-theorem innermostDeriv_apply {s : Shape} (x dx : Shape.Coord s → ℝ) :
-    innermostDeriv x dx =
-      fun p => innermostBackward
-        (TorchLean.Tensor.Rep.ofFn x)
-        (TorchLean.Tensor.Rep.ofFn dx) p := by
+theorem innermostDerivCLM_apply {s : Shape} (x dx : Shape.Coord s → ℝ) :
+    innermostDerivCLM x dx =
+      fun p => (innermostBackward
+        (TorchLean.Tensor.ofCoordFn x)
+        (TorchLean.Tensor.ofCoordFn dx)) p := by
   funext p
   rw [innermostBackward_apply_row]
-  simp only [TorchLean.Tensor.Rep.get_ofFn]
+  simp only [TorchLean.Tensor.get_ofCoordFn]
   change (Vec.softmaxDerivCLM (rowVector x p) (rowVector dx p)) (Shape.Coord.getLast p) = _
   rw [Vec.softmaxJVP_eq_deriv]
 
@@ -162,37 +195,38 @@ is `Softmax.innermostBackward` of the tensors built from `x` and `dx`. -/
 theorem fderiv_innermost {s : Shape} (x dx : Shape.Coord s → ℝ) :
     fderiv ℝ
       (fun z : Shape.Coord s → ℝ =>
-        fun p => innermost (TorchLean.Tensor.Rep.ofFn z) p) x dx =
-      fun p => innermostBackward
-        (TorchLean.Tensor.Rep.ofFn x)
-        (TorchLean.Tensor.Rep.ofFn dx) p := by
+        fun p => (innermost (TorchLean.Tensor.ofCoordFn z)) p) x dx =
+      fun p => (innermostBackward
+        (TorchLean.Tensor.ofCoordFn x)
+        (TorchLean.Tensor.ofCoordFn dx)) p := by
   rw [(hasFDerivAt_innermost x).fderiv]
-  exact innermostDeriv_apply x dx
+  exact innermostDerivCLM_apply x dx
 
 /-- At every tensor rank, `Softmax.innermostBackward x` is self-adjoint for the pairing
-`Rep.dot`. -/
+`Tensor.dotProduct`. -/
 theorem dot_innermostBackward {s : Shape} (x dx δ : Tensor ℝ s) :
-    Rep.dot (innermostBackward x dx) δ = Rep.dot dx (innermostBackward x δ) := by
+    Tensor.dotProduct (innermostBackward x dx) δ =
+      Tensor.dotProduct dx (innermostBackward x δ) := by
   induction s with
   | scalar =>
-      simp [innermostBackward, Rep.dot]
+      simp [innermostBackward, Tensor.dotProduct]
   | dim n s ih =>
       cases s with
       | scalar =>
-          change Rep.dot (Tensor.softmaxBackward x dx ⟨0, Nat.one_pos⟩) δ =
-            Rep.dot dx (Tensor.softmaxBackward x δ ⟨0, Nat.one_pos⟩)
-          rw [dot_eq_inner_getScalarE, dot_eq_inner_getScalarE,
-            getScalarE_softmaxBackward, getScalarE_softmaxBackward]
-          exact Vec.inner_softmaxJVP_comm (getScalarE x) (getScalarE dx) (getScalarE δ)
+          change Tensor.dotProduct (Tensor.softmaxBackward x dx ⟨0, Nat.one_pos⟩) δ =
+            Tensor.dotProduct dx (Tensor.softmaxBackward x δ ⟨0, Nat.one_pos⟩)
+          rw [dot_eq_inner_vectorToVec, dot_eq_inner_vectorToVec,
+            vectorToVec_softmaxBackward, vectorToVec_softmaxBackward]
+          exact Vec.inner_softmaxJVP_comm (vectorToVec x) (vectorToVec dx) (vectorToVec δ)
       | dim m s =>
           cases n with
           | zero => simp [dot_eq_sum_unstack]
           | succ n =>
-              change Rep.dot
-                (Tensor.dim fun i => innermostBackward (x.unstack i) (dx.unstack i))
-                δ = Rep.dot dx
-                  (Tensor.dim fun i => innermostBackward (x.unstack i) (δ.unstack i))
-              simp only [dot_eq_sum_unstack, Tensor.unstack_dim]
+              change Tensor.dotProduct
+                (Tensor.stackLeading fun i => innermostBackward (x.unstack i) (dx.unstack i))
+                δ = Tensor.dotProduct dx
+                  (Tensor.stackLeading fun i => innermostBackward (x.unstack i) (δ.unstack i))
+              simp only [dot_eq_sum_unstack, Tensor.unstack_stackLeading]
               refine Finset.sum_congr rfl fun i _ => ?_
               simpa only [dot_eq_sum_unstack] using
                 ih (x.unstack i) (dx.unstack i) (δ.unstack i)

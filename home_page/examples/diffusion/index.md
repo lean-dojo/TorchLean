@@ -2,24 +2,58 @@
 title: Diffusion Walkthrough
 ---
 
-Take an image and add noise we know. That gives us a training pair for a denoiser.
-Once it can predict the noise, we can run the reverse steps and see what image we get back.
-We write the model, training loop, and sampler in Lean.
+This example implements a denoising diffusion probabilistic model (DDPM) in Lean: a forward process
+that adds Gaussian noise to images, a network trained to predict that noise, and a deterministic
+DDIM sampler that uses the predictions to reconstruct or generate an image. The model, training
+code, sampler and mathematical definitions are all TorchLean code.
 
 <figure class="media-slab">
   <img src="{{ '/assets/media/examples/diffusion_imagenette64_real_vs_generated_plot.png' | relative_url }}" alt="Real Imagenette image, diffusion-generated sample, and diffusion reconstruction"/>
-  <figcaption>Figure 1. Left to right: a real 64×64 Imagenette image, a sample of the diffusion
-  example trained on the <code>imagenet64</code> data, and the model's reconstruction of the real
-  image, each enlarged five times with bicubic interpolation.</figcaption>
+  <figcaption>Figure 1. Left to right: a real Imagenette image, a generated sample, and a
+  reconstruction of the real image.</figcaption>
 </figure>
 
-The sample in the middle still has visible noise. It comes from the longer Imagenette run.
+The saved comparison in Figure 1 uses Imagenette-derived 64×64 images, enlarged for display. Its
+generated sample is still noisy, and it isn't the output of the one-step CIFAR-10 run below.
+
+## The Model
+
+Let $\beta_0, \ldots, \beta_{T-1}$ be a variance schedule, $\alpha_t = 1 - \beta_t$, and
+$\bar\alpha$ the cumulative products, with $\bar\alpha_0 = 1$ for the clean image and
+$\bar\alpha_{t+1} = \bar\alpha_t \alpha_t$. The forward process takes a clean image $x_0$ to the
+noisy state
+
+$$
+  x_t = \sqrt{\bar\alpha_t}\, x_0 + \sqrt{1 - \bar\alpha_t}\, \varepsilon,
+  \qquad \varepsilon \sim \mathcal{N}(0, I).
+$$
+
+A denoiser $\varepsilon_\theta(x_t, t)$ is trained to predict the noise, by minimizing the mean
+squared error between $\varepsilon_\theta(x_t, t)$ and $\varepsilon$ over images, timesteps and
+noise draws. A sampler then runs the process backward from noise, using the predicted noise at
+each step.
+
+The deterministic DDIM sampler ($\eta = 0$) first estimates the clean image and then remixes it at
+the previous noise level:
+
+$$
+  \hat x_0 = \frac{x_t - \sqrt{1 - \bar\alpha_t}\, \hat\varepsilon}{\sqrt{\bar\alpha_t}},
+  \qquad
+  x_{t-1} = \sqrt{\bar\alpha_{t-1}}\, \operatorname{clamp}_{[-1,1]}(\hat x_0)
+    + \sqrt{1 - \bar\alpha_{t-1}}\, \hat\varepsilon,
+$$
+
+with $\hat\varepsilon = \varepsilon_\theta(x_t, t)$. It calls the denoiser once per step and adds no
+noise, so the starting noise and the denoiser determine the whole reverse path.
 
 ## Run It First
 
-Let's run a small version first, then go through how it works. We'll prepare the CIFAR-10 arrays
-and train a tiny model for one step. For the CUDA commands you'll need a compatible LibTorch SDK
-and GPU (see the [installation guide]({{ '/installation/' | relative_url }})):
+A small version prepares the CIFAR-10 arrays and trains a tiny model for one step.
+The CUDA commands need a compatible LibTorch SDK and GPU (see the
+[installation guide]({{ '/installation/' | relative_url }})). On an AMD GPU, swap `-Kcuda=true` for
+`-Krocm=true` and use a ROCm build of torch
+([AMD ROCm]({{ '/installation/#amd-rocm' | relative_url }})). The commands keep `--device cuda`
+there too, since ROCm's torch shows the GPU as a `cuda` device:
 
 ```bash
 python3 scripts/datasets/download_example_data.py --cifar10
@@ -27,8 +61,8 @@ scripts/lake.sh -Kcuda=true exe torchlean diffusion --device cuda \
   --dataset cifar10 --n-total 1 --steps 1 --hidden-c 1 --T 2
 ```
 
-For a longer CUDA run, use 800 images and 50 training steps. This command saves the loss history
-as JSON and a generated image as a PPM file:
+A longer CUDA run uses 800 images and 50 training steps, and saves the loss history as JSON and a
+generated image as a PPM file:
 
 ```bash
 python3 scripts/datasets/download_example_data.py --cifar10 --cifar10-limit-train 800
@@ -39,10 +73,14 @@ scripts/lake.sh -Kcuda=true exe torchlean diffusion --device cuda \
   --sample-ppm data/examples/diffusion_sample.ppm
 ```
 
-## Data: Where Images Come From
+## Data
 
-The preparation script decodes and resizes images into `.npy` files. Lean loads the arrays in
-`[batch, channel, height, width]` order, checks their shapes and class labels, and batches them.
+TorchLean doesn't decode JPEG or PNG inside Lean. Image decoding and resizing happen before Lean,
+and the Lean side receives fixed-layout `.npy` tensors and checks their shapes.
+
+Lean loads the arrays as tensors with axes ordered as `[batch, channel, height, width]`, checks
+their shapes and class range, and batches them. This is a layout convention for the dataset, not a
+separate image tensor type.
 
 `TorchLeanExamples.Models.Generative.Diffusion` has two dataset modes:
 
@@ -50,14 +88,14 @@ The preparation script decodes and resizes images into `.npy` files. Lean loads 
 - ImageNet-style folders converted to $(N,3,64,64)$ arrays (Imagenette, Tiny-ImageNet, or any
   folder with class subdirectories).
 
-To prepare a batch for training, we:
+A training batch is prepared in four steps:
 
 1. Build a labeled source over `.npy` files.
 2. Load it into a dataset.
 3. Create a shuffled batch loader.
 4. Map pixel values from $[0,1]$ into the diffusion range $[-1,1]$.
 
-For the last step, we rescale the cropped minibatch with one call:
+The last step rescales the cropped minibatch with one call:
 
 ```lean
 pure (Diffusion.unitToSignedUnit unitImage)
@@ -66,14 +104,10 @@ pure (Diffusion.unitToSignedUnit unitImage)
 `Diffusion.unitToSignedUnit` keeps the tensor shape and only rescales values from $[0,1]$ to
 $[-1,1]$.
 
-## The diffusion equations
+## The Specification
 
-The definitions in `TorchLean.NN.Models.Diffusion` and its submodules describe denoising diffusion
-probabilistic models (DDPMs). We add noise to an image at timestep $t$, train a model to predict
-the noise that was added, then run reverse steps that use the model’s noise prediction to move back
-toward a clean image.
-
-In the excerpts that follow, we work in the `TorchLean.Diffusion` namespace with
+The definitions in `TorchLean.NN.Models.Diffusion` and its submodules state the model above. In the
+excerpts that follow, we work in the `TorchLean.Diffusion` namespace with
 `open TorchLean.Tensor`, and the arithmetic definitions assume `[Storage α] [Context α]` and take
 `T` and `s` as implicit parameters. `EpsModel` describes a denoiser that takes a noisy tensor and a
 timestep and predicts the noise:
@@ -83,8 +117,8 @@ structure EpsModel (α : Type) (s : Shape) [TorchLean.Storage α] where
   eps : Tensor α s → α → Tensor α s
 ```
 
-We add noise with the standard DDPM formula, expressed here as a total tensor definition at one
-cumulative coefficient and then at a schedule timestep:
+The forward process is a total tensor definition, first at one cumulative coefficient and then at a
+schedule timestep:
 
 ```lean
 def qSampleAt (alphaBar : α) (x0 eps : Tensor α s) : Tensor α s :=
@@ -95,7 +129,7 @@ def qSample (sched : VPSchedule α T) (x0 : Tensor α s) (t : Fin (T + 1)) (eps 
   qSampleAt (sched.alphaBar t) x0 eps
 ```
 
-To measure how well our denoiser predicts the added noise, we use mean squared error:
+The training objective is the mean squared error of the predicted noise:
 
 ```lean
 def epsPredLoss (sched : VPSchedule α T) (model : EpsModel α s)
@@ -103,36 +137,42 @@ def epsPredLoss (sched : VPSchedule α T) (model : EpsModel α s)
   let x_t := qSample (α := α) (T := T) (s := s) sched x0 t eps
   let tScalar : α := VPSchedule.timeOfIndex (α := α) (T := T) t
   let epsHat := model.eps x_t tScalar
-  Tensor.meanSquaredError (α := α) (shape := s) epsHat eps
+  Tensor.mseLoss (α := α) (shape := s) epsHat eps
 ```
 
-Then the surrounding spec modules define:
+The surrounding modules define:
 
-- a discrete VP schedule `VPSchedule` with $\beta_t$, $\alpha_t=1-\beta_t$, and cumulative products
-  $\bar{\alpha}_t$,
+- the discrete VP schedule `VPSchedule` with $\beta_t$, $\alpha_t=1-\beta_t$ and the cumulative
+  products $\bar{\alpha}\_t$, where `alphaBar_succ` proves $\bar\alpha_{t+1}=\bar\alpha_t\alpha_t$
+  in every scalar type, each product rounded as the scan rounds it,
 - two reverse samplers:
 
   - DDPM: a stochastic reverse step with per-step noise inputs,
   - DDIM ($\eta=0$): `ImageDDIM.sample`, a deterministic reverse loop that calls the noise
     predictor once per step and adds no noise.
 
-The sampler theory packages one DDIM step, with a pure predictor, as the dynamical system
-`ImageDDIM.stepSystem`, so the dynamical-system definitions and theorems apply to it.
+The sampler theorems cover mechanics rather than measure-level claims. `ImageDDIM.stepSystem`
+packages one DDIM step, with a pure predictor, as a real-valued dynamical system, so the
+dynamical-system definitions and theorems apply to it: a Lipschitz or contraction bound for the
+step carries over to the system (`ImageDDIM.stepSystem_lipschitz_of_step_lipschitz`,
+`ImageDDIM.stepSystem_contracts_of_step_contracts`). `eulerStep_l2_lipschitz` proves that one
+explicit Euler step of the probability-flow ODE is $(1 + |\Delta t| L)$-Lipschitz in L2 when the
+vector field is $L$-Lipschitz, and both samplers return their initial state after zero steps. These
+theorems don't cover measure-level claims such as ELBO optimality or the equivalence of the reverse
+SDE and the probability-flow ODE.
 
-## The Runtime Layer: The Model That Runs
+## The Network
 
-Instead of working directly with `EpsModel`, the runnable diffusion command instantiates a concrete
-neural network and then uses the public data API to build training samples.
+The runnable command instantiates a concrete neural network as the denoiser and then uses the
+public data API to build training samples. The model makes two choices:
 
-For our model, we'll make two choices:
-
-1. For the epsilon predictor, we use a residual CNN that preserves resolution
+1. The noise predictor is a residual CNN that preserves resolution
    (`nn.NoisePredictor.residual`).
-2. We feed time to the model as an extra channel: when the data has $c$ channels, the input has
-   $c+1$ channels, and the last one is the normalized timestep broadcast across spatial positions.
+2. Time enters as an extra channel: when the data has $c$ channels, the input has $c+1$ channels,
+   and the last one is the normalized timestep broadcast across spatial positions.
 
-To append the time channel, provide the leading dimensions and spatial extents, and the helper
-returns a tensor with one additional channel:
+To append the time channel, the helper takes the leading dimensions and spatial extents and returns
+a tensor with one additional channel:
 
 ```lean
 def modelInput {batchSize c h w : Nat}
@@ -141,8 +181,8 @@ def modelInput {batchSize c h w : Nat}
   Diffusion.appendTimeChannel [batchSize] ([h, w] : Tensor Nat [2]) x_t tNorm
 ```
 
-We'll set the image size and hidden channel count below, then let the constructor build the
-convolutions and residual blocks and initialize their parameters from a seed:
+The configuration sets the image size and hidden channel count, and the constructor builds the
+convolutions and residual blocks and initializes their parameters from a seed:
 
 ```lean
 def config (c h w hiddenChannels : Nat) :
@@ -150,7 +190,7 @@ def config (c h w hiddenChannels : Nat) :
   { dataChannels := c
     spatial := [h, w]
     hiddenChannels := hiddenChannels
-    kernelRadius := [1, 1] }
+    kernelRadius := ![1, 1] }
 
 def model (c h w hiddenChannels : Nat) :
     nn.Builder (nn.Sequential (input c h w) (output c h w)) :=
@@ -165,37 +205,37 @@ def model (c h w hiddenChannels : Nat) :
 
 Here `2` is the spatial rank, and a kernel radius of one means every convolution is a `3 x 3`
 same-padding kernel. The contract is dimension-general: the input has arbitrary leading axes, one
-channel axis and any number of spatial axes. Our runnable image example instantiates this with
+channel axis and any number of spatial axes. The runnable image example instantiates it with
 batch, channel, height and width axes, and its output predicts noise with the original data shape.
 The `rw`/`simpa` step makes the constructor's computed shapes line up with the example's `input`
 and `output` abbreviations.
 
-## Training: What Gets Optimized
+## Training
 
-We're training the model to predict $\varepsilon$, the noise added to the image. At each step, we:
+The model is trained to predict $\varepsilon$, the noise added to the image. Each step:
 
-1. pick a real image batch $x_0$,
-2. pick a timestep $t$,
-3. sample noise $\varepsilon$,
-4. pair `appendTimeChannel x_t tNorm` with the target noise $\varepsilon$,
-5. take an optimizer step on MSE.
+1. picks a real image batch $x_0$,
+2. picks a timestep $t$,
+3. samples noise $\varepsilon$,
+4. pairs `appendTimeChannel x_t tNorm` with the target noise $\varepsilon$,
+5. takes an optimizer step on MSE.
 
 TorchLean represents the supervised pair as a `Sample.Supervised` value.
-`TorchLean.Diffusion.sample` constructs $x_t$ from $x_0$ and $\varepsilon$ by applying the spec's
-`qSampleAt` to the stored coefficient of the selected timestep.
+`TorchLean.Diffusion.trainingSample` constructs $x_t$ from $x_0$ and $\varepsilon$ by applying the
+specification's `qSampleAt` to the stored coefficient of the selected timestep.
 
-That helper performs the schedule lookup, noising formula, time-channel append and supervised-pair
-construction. We can choose a seed or supply the noise tensor ourselves:
+That helper performs the schedule lookup, the noising formula, the time-channel append and the
+supervised-pair construction. The noise comes from a seed or from a supplied tensor:
 
 ```lean
 def samples {batchSize c h w T : Nat} (schedule : Diffusion.Schedule T)
     (x0 eps : Tensor Float (Diffusion.sampleShape [batchSize] c ([h, w] : Tensor Nat [2])))
     (seed step : Nat) :=
   let sample :=
-    Diffusion.sample [batchSize] ([h, w] : Tensor Nat [2]) schedule x0
+    Diffusion.trainingSample [batchSize] ([h, w] : Tensor Nat [2]) schedule x0
       (seed := seed) (step := step)
   let sampleFromNoise :=
-    Diffusion.sample [batchSize] ([h, w] : Tensor Nat [2]) schedule x0 step (noise := eps)
+    Diffusion.trainingSample [batchSize] ([h, w] : Tensor Nat [2]) schedule x0 step (noise := eps)
   (sample, sampleFromNoise)
 ```
 
@@ -204,19 +244,16 @@ different timestep count. Before constructing its first sample, the runnable com
 `T = 0`. Each `(seed, step)` pair determines the sampled noise, and `step` also selects the
 schedule coefficient.
 
-## Sampling: DDIM Replay In Lean
+## Sampling with DDIM
 
-Now we can use the denoiser to sample an image. We'll use deterministic DDIM, so the starting
-noise and denoiser determine the reverse path.
+For the reverse update, the runnable example uses `TorchLean.Diffusion.ImageDDIM.stepFromEps`, the
+DDIM step above. By default it:
 
-For the reverse update, the runnable example uses `TorchLean.Diffusion.ImageDDIM.stepFromEps`. Its
-default step is:
+- estimates $\hat{x}_0$ from $x_t$ and $\hat{\varepsilon}$,
+- clamps it to $[-1,1]$,
+- recombines it using the previous schedule coefficients.
 
-- estimate $\hat{x}_0$ from $x_t$ and $\hat{\varepsilon}$,
-- clamp it to $[-1,1]$,
-- recombine it using the previous schedule coefficients.
-
-The step takes the denominator floor, the adjacent schedule coefficients, the current sample, and
+The step takes the denominator floor, the adjacent schedule coefficients, the current sample and
 the predicted noise:
 
 ```lean
@@ -224,8 +261,8 @@ def previous {s : Shape} (abPrev ab : Float) (x_t epsHat : Tensor Float s) : Ten
   Diffusion.ImageDDIM.stepFromEps 1e-12 abPrev ab x_t epsHat
 ```
 
-With the optional `postprocess` argument, we can change the operation applied to the estimated
-clean image before remixing (it must preserve the tensor shape). For an unclipped reconstruction:
+The optional `postprocess` argument replaces the clamp applied to the estimated clean image before
+remixing (it must preserve the tensor shape). For an unclipped reconstruction:
 
 ```lean
 def previousUnclipped {s : Shape} (abPrev ab : Float) (x_t epsHat : Tensor Float s) :
@@ -242,24 +279,24 @@ changes the sampler's function, even when the model and schedule are unchanged.
 The runnable sampler is the image-DDIM specification itself, run in `IO` with the trained network
 as its predictor. Sharing the specification says nothing about denoiser accuracy or sample quality.
 
-We also get the “three pictures” view from the sampler:
+The sampler also produces three views of one image:
 
 - a reference image (the real $x_0$),
 - a noisy image at a chosen timestep,
 - a reconstruction from DDIM reverse steps starting at that timestep.
 
-## What To Look At After A Run
+## Evaluating a Run
 
-Once the run finishes, let's look at the saved images as well as the loss log. A lower noise-prediction loss does not by itself
-tell you whether the generated images look better. Keep both outputs when comparing sampling
-settings, noise schedules, or model widths.
+A finished run leaves both the saved images and the loss log. A lower noise-prediction loss does
+not by itself mean the generated images look better, so both outputs matter when comparing
+sampling settings, noise schedules or model widths.
 
-For interactive inspection, open `TorchLeanExamples.Models.Generative.Diffusion` in VS Code with
-the Lean Infoview enabled. Its widgets can display tensor summaries, graph and shape views, and
-saved JSON logs next to the source.
+Opening `TorchLeanExamples.Models.Generative.Diffusion` in VS Code with the Lean Infoview enabled
+gives interactive views: its widgets display tensor summaries, graph and shape views, and saved
+JSON logs next to the source.
 
 Source entry points:
 
 - [`TorchLeanExamples.Models.Generative.Diffusion`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Models/Generative/Diffusion.lean)
 - [`TorchLeanExamples/Models/Generative`](https://github.com/lean-dojo/TorchLean/tree/main/TorchLeanExamples/Models/Generative)
-- [Generative Models]({{ '/blueprint/Examples-and-Applications/Generative-Models/' | relative_url }})
+- [Generative Models]({{ '/blueprint/Modern-Architectures-and-Applications/Generative-Models/' | relative_url }})

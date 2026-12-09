@@ -14,9 +14,8 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the extrema, clamps and selections of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. The theorems are declared in the namespace
-`TorchLean.Coverage.Elementwise`, which every module under
-`TorchLean/Verify/Coverage/Elementwise/` shares.
+`TorchLean.Op.rule?`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 
 It imports the coverage of the tensor extrema and selections (`Pointwise/Selection.lean`), so that a
 route with the statement of a route there records that theorem instead of declaring another.
@@ -24,10 +23,10 @@ route with the statement of a route there records that theorem instead of declar
 
 public section
 
-namespace TorchLean.Coverage.Elementwise
+namespace TorchLean
 
 #roundoff_coverage
   elementwise :=
-    Op.max, Op.min, Op.clamp, Op.fmax, Op.fmin, Op.nanToNum, Op.select
+    Op.maximum, Op.minimum, Op.clamp, Op.fmax, Op.fmin, Op.nanToNum, Op.select
 
-end TorchLean.Coverage.Elementwise
+end TorchLean

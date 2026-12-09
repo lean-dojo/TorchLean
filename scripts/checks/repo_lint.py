@@ -22,6 +22,7 @@ from typing import Iterable
 
 # Do not create the bytecode artifacts this command checks for.
 sys.dont_write_bytecode = True
+from dependency_audit import header_imports
 from dependency_audit import mask_comments_and_strings as _mask_lean_comments_and_strings
 
 
@@ -71,6 +72,7 @@ AXIOM_DECL_RE = re.compile(
 # exists in source, so guide text cannot advertise phantom integration flags.
 DOCUMENTED_ENV_VAR_IMPLEMENTATIONS = {
     "ABCROWN_ARTIFACT_OUT": "scripts/verification/abcrown/export_leaf_artifact.py",
+    "TORCHLEAN_PROFILE": "TorchLean/NN/Profiler/Run.lean",
 }
 
 TORCHLEAN_SOURCE_LINK_RE = re.compile(
@@ -128,78 +130,14 @@ TENSOR_COMPILER_PATHS = (
     "TorchLean/Tensor/Shape/Coord.lean",
     "TorchLean/Tensor/Storage.lean",
 )
-# Public API and example code resolve canonical namespaces without `_root_.`.
-PUBLIC_API_PATHS = (
-    "TorchLean/NN/Arithmetic.lean",
-    "TorchLean/NN/Autograd/",
-    "TorchLean/NN/Builder.lean",
-    "TorchLean/NN/Builder/",
-    "TorchLean/NN/CLI/",
-    "TorchLean/NN/Checkpoint.lean",
-    "TorchLean/NN/Data/CausalLM.lean",
-    "TorchLean/NN/Data/Dataset.lean",
-    "TorchLean/NN/Data/Image.lean",
-    "TorchLean/NN/Data/Loader.lean",
-    "TorchLean/NN/Data/Source.lean",
-    "TorchLean/NN/Data/Synthetic.lean",
-    "TorchLean/NN/LoRA.lean",
-    "TorchLean/NN/Models/CNN.lean",
-    "TorchLean/NN/Models/CausalTransformer.lean",
-    "TorchLean/NN/Models/CausalTransformer/",
-    "TorchLean/NN/Models/Diffusion/NoisePredictor.lean",
-    "TorchLean/NN/Models/FNO.lean",
-    "TorchLean/NN/Models/Generative.lean",
-    "TorchLean/NN/Models/KAN.lean",
-    "TorchLean/NN/Models/Mamba.lean",
-    "TorchLean/NN/Models/MaskedPatchReconstructor.lean",
-    "TorchLean/NN/Models/PPO.lean",
-    "TorchLean/NN/Models/Recurrent.lean",
-    "TorchLean/NN/Models/ResNet.lean",
-    "TorchLean/NN/Models/UNet.lean",
-    "TorchLean/NN/Models/ViT.lean",
-    "TorchLean/NN/Module.lean",
-    "TorchLean/NN/Module/",
-    "TorchLean/NN/Optimizer/",
-    "TorchLean/NN/RL/CLI.lean",
-    "TorchLean/NN/RL/PPO/",
-    "TorchLean/NN/Random.lean",
-    "TorchLean/NN/Sample.lean",
-    "TorchLean/NN/SelfSupervised.lean",
-    "TorchLean/NN/Sequential/",
-    "TorchLean/NN/Session/",
-    "TorchLean/NN/Text/",
-    "TorchLean/NN/Trainer.lean",
-    "TorchLean/NN/Trainer/",
-    "TorchLean/NN/Training/",
-    "TorchLean/Verify/Lowering.lean",
-    "TorchLean/Verify/Report.lean",
-    "TorchLean/Verify/Trainer.lean",
-    "TorchLeanExamples/",
-)
+# Namespace components that name a role or stage instead of a concept.
+ROLE_NAMESPACES = frozenset({"Internal", "Core", "Spec", "Proofs", "Impl", "Aux", "Helper", "Helpers", "Util",
+                             "Utils"})
+
 TENSOR_VECTOR_BOUNDARY_FILES = {
     "TorchLean/Tensor/Conversion.lean",
 }
 
-
-# Lean.Parser.Module.Syntax: optional public, optional meta, import, optional all, module.
-LEAN_IMPORT_RE = re.compile(
-    r"^[ \t]*(?P<directive>(?P<public>public[ \t]+)?(?:meta[ \t]+)?"
-    r"import[ \t]+(?:all[ \t]+)?(?P<module>[A-Za-z0-9_.']+))[ \t]*\r?$",
-    flags=re.MULTILINE,
-)
-
-
-def _lean_import_header(masked: str) -> str:
-    """Keep module-header imports and their offsets, excluding imports inside body examples."""
-    lines: list[str] = []
-    for line in masked.splitlines(keepends=True):
-        stripped = line.strip()
-        if (not stripped or stripped in {"module", "prelude"}
-                or LEAN_IMPORT_RE.fullmatch(line.rstrip("\r\n"))):
-            lines.append(line)
-        else:
-            break
-    return "".join(lines)
 
 CONTRACT_GUARD_SOURCE_PATH_RE = re.compile(
     r"\.runtimeGuard\s+\"[^\"]*\.(?:c|cc|cpp|cu|cuh|h|hpp)\"",
@@ -664,6 +602,50 @@ def _check_site_figures(path: pathlib.Path, text: str, findings: list[Finding]) 
             )
 
 
+# `Op.cost` (TorchLean/Tensor/Op/Work.lean) has one arm per constructor of `Op`
+# (TorchLean/Tensor/Op/Table.lean) and no wildcard, so that a new operator gets its own cost.
+OP_TABLE_PATH = "TorchLean/Tensor/Op/Table.lean"
+OP_WORK_PATH = "TorchLean/Tensor/Op/Work.lean"
+OP_CTOR_RE = re.compile(r"^  \| ([a-zA-Z][A-Za-z0-9_']*)\b", flags=re.MULTILINE)
+OP_COST_ARM_RE = re.compile(r"^  \| _, _, (\S+)", flags=re.MULTILINE)
+
+
+def _check_op_cost_arms(findings: list[Finding]) -> None:
+    """Fail unless the arms of `Op.cost` name exactly the constructors of `Op`, each once, and
+    none is a wildcard or a variable."""
+    table = REPO_ROOT / OP_TABLE_PATH
+    work = REPO_ROOT / OP_WORK_PATH
+    table_text = table.read_text(encoding="utf-8")
+    work_text = work.read_text(encoding="utf-8")
+    header = "inductive Op : List Port → List Port → Type where"
+    if header not in table_text or "def Op.cost " not in work_text:
+        findings.append(Finding("ERROR", work, None, None,
+                                f"cannot find `inductive Op` in {OP_TABLE_PATH} or `Op.cost`."))
+        return
+    start = table_text.index(header)
+    stop = table_text.find("\nnamespace Op\n", start)
+    ctors = OP_CTOR_RE.findall(table_text[start:stop if stop >= 0 else None])
+    start = work_text.index("def Op.cost ")
+    stop = work_text.find("\n\n", start)
+    stop = stop if stop >= 0 else len(work_text)
+    arms = OP_COST_ARM_RE.findall(work_text[start:stop])
+    names = []
+    for arm in arms:
+        if not re.fullmatch(r"\.[a-zA-Z][A-Za-z0-9_']*", arm):
+            line, _ = _line_col(work_text, start + work_text[start:stop].index(f"| _, _, {arm}"))
+            findings.append(Finding("ERROR", work, line, None,
+                                    f"`Op.cost` arm `{arm}` is not a constructor; give every "
+                                    "operator its own arm, without a wildcard."))
+        else:
+            names.append(arm[1:])
+    missing = [c for c in ctors if c not in names]
+    extra = sorted({n for n in names if n not in ctors or names.count(n) > 1})
+    if missing or extra:
+        findings.append(Finding("ERROR", work, None, None,
+                                f"`Op.cost` must have one arm per constructor of `Op`: missing "
+                                f"{missing}, unknown or repeated {extra}."))
+
+
 def lint_repo() -> list[Finding]:
     """Run TorchLean's repository hygiene checks and return all findings."""
     findings: list[Finding] = []
@@ -680,6 +662,7 @@ def lint_repo() -> list[Finding]:
         )
 
     _check_rule_paths(findings)
+    _check_op_cost_arms(findings)
 
     for path in _iter_generated_script_artifacts():
         findings.append(
@@ -814,17 +797,41 @@ def lint_repo() -> list[Finding]:
         _check_lean_doc_math(path, text, findings)
         _check_backend_contract_refs(path, text, findings)
 
-        if rel.startswith(PUBLIC_API_PATHS):
-            for match in re.finditer(r"_root_\.", masked):
-                line, col = _line_col(text, match.start())
+        # A declaration sits in a namespace block of its own namespace, and a name
+        # that coincides with a root name is `protected`, so no source needs `_root_.`. A handler
+        # that declares generated names elaborates them in the root namespace, so no source quotes
+        # `_root_` either.
+        for match in re.finditer(r"_root_\.|`_root_\b", masked):
+            line, col = _line_col(text, match.start())
+            findings.append(
+                Finding(
+                    "ERROR",
+                    path,
+                    line,
+                    col,
+                    "Lean sources resolve and declare names without `_root_`: declare in a "
+                    "namespace block of the name's namespace, make the shadowing declaration "
+                    "`protected`, or elaborate generated commands in the root namespace.",
+                )
+            )
+        # A namespace names a concept, never a role or stage.
+        for match in re.finditer(
+            r"^[ \t]*(?:namespace|(?:(?:private|protected|noncomputable|partial|unsafe|public)\s+)*"
+            r"(?:def|theorem|lemma|abbrev|instance|structure|class|inductive|opaque))\s+"
+            r"([A-Za-z_][\w'?!.]*)", masked, re.M):
+            parts = match.group(1).split(".")[:-1] if not match.group(0).lstrip().startswith("namespace") \
+                else match.group(1).split(".")
+            bad = [part for part in parts if part in ROLE_NAMESPACES]
+            if bad:
+                line, col = _line_col(text, match.start(1))
                 findings.append(
                     Finding(
                         "ERROR",
                         path,
                         line,
                         col,
-                        "public API and example code must resolve canonical namespaces without "
-                        "`_root_.`; fix the namespace or import boundary instead.",
+                        f"namespace component `{bad[0]}` names a role or stage; put the declaration in "
+                        "the namespace of its concept.",
                     )
                 )
 
@@ -909,25 +916,20 @@ def lint_repo() -> list[Finding]:
 
 
         import_directives: dict[str, int] = {}
-        # Lean module imports form one contiguous block at the start of a file. Restrict the
-        # check to that block so `import ...` lines in Verso code examples are not mistaken for
-        # dependencies of the documentation module itself.
-        import_header = _lean_import_header(masked)
-        for match in LEAN_IMPORT_RE.finditer(import_header):
-            directive = " ".join(match.group("directive").split())
-            module_name = match.group("module")
-            line, col = _line_col(text, match.start())
-            previous_line = import_directives.get(directive)
+        # The header's imports as the dependency audit reads them, so an `import` in a Verso code
+        # example below the header is not one of the module's.
+        for edge in header_imports("", rel, masked)[0]:
+            previous_line = import_directives.get(edge.directive)
             if previous_line is None:
-                import_directives[directive] = line
+                import_directives[edge.directive] = edge.line
             else:
                 findings.append(
                     Finding(
                         "ERROR",
                         path,
-                        line,
-                        col,
-                        f"duplicate import `{module_name}`; it was already imported on line "
+                        edge.line,
+                        edge.column,
+                        f"duplicate import `{edge.dst}`; it was already imported on line "
                         f"{previous_line}.",
                     )
                 )
@@ -1105,18 +1107,24 @@ def lint_repo() -> list[Finding]:
                 )
             )
 
-        nolint_re = re.compile(
-            r"(?:@\[\s*|attribute\s+\[\s*)nolint\b"
-        )
+        # A `nolint` attribute, first in its list or not, is accepted only with its reason: a line
+        # comment directly above the line that holds it, as in Mathlib. The exceptions are a
+        # linter that misreads a declaration and a declaration that Lean generates.
+        nolint_re = re.compile(r"(?:@\[|attribute\s+\[)[^\]\n]*\bnolint\b")
+        source_lines = text.split("\n")
         for m in nolint_re.finditer(masked):
             line, col = _line_col(text, m.start())
+            above = source_lines[line - 2].strip() if line >= 2 else ""
+            if above.startswith("--"):
+                continue
             findings.append(
                 Finding(
                     "ERROR",
                     path,
                     line,
                     col,
-                    "suppresses a Lean linter with `nolint`; fix the diagnostic instead.",
+                    "suppresses a Lean linter with `nolint` and no reason: fix the diagnostic, or say "
+                    "in a line comment directly above why the linter is wrong here.",
                 )
             )
 

@@ -1,13 +1,19 @@
-"""The reference outputs of a JAX function, its evaluation one primitive at a time, and the trip
-counts of while loops that the importer decides at capture.
+"""Reference execution and capture-time loop analysis for the JAX importer.
 
-``references`` computes the reference fields of the capture document that
-``torchlean.jaxpr.export`` writes for the same function and examples, ``evaluate`` the outputs
-that eager JAX computes without ``jax.jit``'s rewrites, and ``trips`` the iterations of a
-``while`` loop for the importer, from the values that ``known_value`` folds, when ``exact``
-admits every primitive that decides them. ``torchlean.jaxpr`` exports the first two, and
-imports ``trips`` for its own use. The importer's tables and helpers are read from
-``torchlean.jaxpr`` when a function runs, since that module imports this one.
+The module does three things:
+
+- ``references`` runs the function and computes the reference fields of the capture document that
+  ``torchlean.jaxpr.export`` writes for the same function and examples.
+- ``evaluate`` is an interpreter for closed Jaxprs that dispatches one primitive at a time, as
+  eager JAX does outside ``jax.jit``. Its outputs therefore carry none of the rewrites that
+  ``jax.jit`` applies across primitives.
+- ``trips`` computes the trip count of a ``while`` loop at capture time, so that the importer can
+  unroll it. This succeeds when the values that decide the loop are known by constant folding
+  (``known_value``) and XLA computes every primitive involved exactly as the IR does (``exact``).
+
+``torchlean.jaxpr`` re-exports ``references`` and ``evaluate`` and uses the rest internally.
+Because that module imports this one, the functions here import the importer's tables and helpers
+from ``torchlean.jaxpr`` when they run, which avoids an import cycle.
 """
 
 from __future__ import annotations
@@ -17,19 +23,21 @@ from typing import Any, Callable
 import jax
 import numpy as np
 
-# The primitives whose integer and Boolean results ``known_value`` folds: shape operations,
-# comparisons, selections and the integer arithmetic that XLA computes modulo the word.
+# The primitives that constant folding (``known_value``) evaluates on integer and Boolean values:
+# shape operations, comparisons, selections, and integer arithmetic, which XLA computes with
+# wraparound at the word width.
 _FOLDED = frozenset({"squeeze", "reshape", "broadcast_in_dim", "slice", "concatenate",
                      "convert_element_type", "add", "sub", "mul", "neg", "max", "min", "select_n",
                      "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not"})
 _EXACT = frozenset({"bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
                     "uint64"})
-# The primitives that move their operand's words, or flip their sign bits (IEEE 754-2019 5.5.1),
-# and compute nothing else, at every type: XLA gives their results word for word, so ``moved``
-# admits them for the constant kernel of a convolution.
+# The primitives that only move their operand's bits, or flip sign bits (IEEE 754-2019 5.5.1),
+# at every type. XLA's results for them are bit-exact, so ``moved`` lets constant folding use them
+# for the constant kernel of a convolution.
 _MOVED = frozenset({"squeeze", "reshape", "broadcast_in_dim", "transpose", "rev", "slice",
                     "concatenate", "neg", "conj"})
-# The most iterations of while loops, nested ones included, that one import unrolls.
+# The unrolling budget: the total number of while-loop iterations, nested loops included, that
+# one import may unroll.
 _WHILE_TRIPS = 1 << 16
 
 
@@ -40,9 +48,9 @@ def _closed(body: Any) -> Any:
 
 
 def call_body(equation: Any) -> Any:
-    """The closed Jaxpr of the body of a call equation (``_CALLS``). A high-level primitive's
-    (``call_hi_primitive``) is the Jaxpr of its ``expand``, which JAX evaluates and lowers in its
-    place."""
+    """The closed Jaxpr of the body of a call equation (``_CALLS``). For a high-level primitive
+    (``call_hi_primitive``) this is the Jaxpr of its ``expand``, which JAX evaluates and lowers in
+    place of the primitive."""
     from .jaxpr import _CALLS
 
     held = equation.params[_CALLS[equation.primitive.name]]
@@ -68,11 +76,12 @@ def _calls_jit(jaxpr: Any) -> bool:
 
 
 def evaluate(closed_jaxpr: Any, *arguments: Any) -> list[Any]:
-    """Evaluate a closed Jaxpr one primitive at a time, inside nested ``jax.jit`` calls, the
-    branch that each ``cond`` selects and each iteration of a ``scan`` or a ``while`` loop too.
+    """Interpret a closed Jaxpr one primitive at a time, descending into nested ``jax.jit``
+    calls, the selected branch of each ``cond`` and every iteration of each ``scan`` and
+    ``while`` loop.
 
-    Each primitive is dispatched on its own, so XLA compiles it as a computation of its own, as
-    eager JAX does outside ``jax.jit``, and no rewrite spans two primitives. The captured dtypes
+    Each primitive is dispatched separately, so XLA compiles it as its own computation, as eager
+    JAX does outside ``jax.jit``, and no rewrite spans two primitives. The captured dtypes
     are preserved even if a local ``jax.enable_x64`` context has ended since tracing.
     """
     with jax.enable_x64():
@@ -80,8 +89,9 @@ def evaluate(closed_jaxpr: Any, *arguments: Any) -> list[Any]:
 
 
 def _evaluate(closed_jaxpr: Any, arguments: list[Any], equations: list[Any]) -> list[Any]:
-    """The outputs of a closed Jaxpr that ``equations``, all or some of its equations in order,
-    compute from ``arguments``, as ``evaluate`` computes them; None for the others."""
+    """Interpret ``equations``, all of the equations of ``closed_jaxpr`` or a subsequence of
+    them in order, on ``arguments`` as ``evaluate`` does, and return the Jaxpr's outputs. An
+    output that those equations do not compute is None."""
     from .jaxpr import _CALLS
 
     jaxpr = closed_jaxpr.jaxpr
@@ -99,7 +109,8 @@ def _evaluate(closed_jaxpr: Any, arguments: list[Any], equations: list[Any]) -> 
         if name in _CALLS:
             outputs = evaluate(call_body(equation), *operands)
         elif name == "cond":
-            # The branch that StableHLO's case selects, one primitive at a time.
+            # The branch that StableHLO's `case` selects (the last one for an out-of-range
+            # index), one primitive at a time.
             branches, index = equation.params["branches"], int(operands[0])
             outputs = evaluate(branches[index if 0 <= index < len(branches) else -1],
                                *operands[1:])
@@ -119,6 +130,13 @@ def _evaluate(closed_jaxpr: Any, arguments: list[Any], equations: list[Any]) -> 
             outputs = [*carry, *[jax.numpy.stack(stacked[::-1] if params["reverse"] else stacked)
                                  if stacked else jax.numpy.zeros(var.aval.shape, var.aval.dtype)
                                  for stacked, var in zip(pieces, equation.outvars[len(carry):])]]
+        elif name == "while" and equation.params["cond_jaxpr"].out_avals[0].shape:
+            # A predicate on an array: evaluate the equivalent loop with a scalar predicate
+            # that JAX lowers it to.
+            from .jaxpr import _tested_once
+            outputs = evaluate(jax.make_jaxpr(_tested_once(equation))(*[
+                jax.ShapeDtypeStruct(atom.aval.shape, atom.aval.dtype)
+                for atom in equation.invars]), *operands)
         elif name == "while":
             # The predicate and the body in turn, one primitive at a time.
             params = equation.params
@@ -136,9 +154,9 @@ def _evaluate(closed_jaxpr: Any, arguments: list[Any], equations: list[Any]) -> 
 
 
 def _reads(jaxpr: Any, wanted: list[bool]) -> tuple[list[bool], list[Any]]:
-    """Which inputs of the open Jaxpr ``jaxpr`` its ``wanted`` outputs read, and the equations
-    that compute them, in order: an equation is kept when one of its outputs is read, and then it
-    reads all its operands."""
+    """The backward slice of the open Jaxpr ``jaxpr`` from its ``wanted`` outputs: a mask of
+    the inputs they depend on, and the equations they depend on, in order. An equation is kept
+    when one of its outputs is live, and then all of its operands become live."""
     live = {atom for atom, read in zip(jaxpr.outvars, wanted, strict=True)
             if read and not hasattr(atom, "val")}
     kept = []
@@ -150,25 +168,30 @@ def _reads(jaxpr: Any, wanted: list[bool]) -> tuple[list[bool], list[Any]]:
 
 
 def foldable(equation: Any) -> bool:
-    """Whether ``known_value`` may fold the result of ``equation``: one integer or Boolean result
-    of a primitive of ``_FOLDED`` on integer or Boolean operands."""
+    """Whether constant folding (``known_value``) may evaluate ``equation``: a primitive of
+    ``_FOLDED`` with a single result, whose operands and result are integer or Boolean."""
     return equation.primitive.name in _FOLDED and len(equation.outvars) == 1 and all(
         str(atom.aval.dtype) in _EXACT for atom in [*equation.invars, *equation.outvars])
 
 
 def moved(equation: Any) -> bool:
-    """Whether ``known_value`` may fold the result of ``equation`` into a convolution's kernel
-    (``_Builder.fixed``): one result of a primitive of ``_MOVED``, of any type."""
-    return equation.primitive.name in _MOVED and len(equation.outvars) == 1
+    """Whether constant folding may evaluate ``equation`` while building a convolution's
+    constant kernel (``_Builder.fixed``): a primitive of ``_MOVED`` with a single result of any
+    type except a PRNG key, whose data the random-number import (``_jax_random``) handles
+    itself."""
+    from ._jax_random import keyed
+    return equation.primitive.name in _MOVED and len(equation.outvars) == 1 and not keyed(
+        equation.outvars[0].aval)
 
 
 def exact(equation: Any) -> bool:
-    """Whether XLA computes the results of ``equation`` as the IR does: ``foldable`` admits it, or
-    it is a call whose body's equations all are exact. Integer arithmetic modulo the word,
-    comparisons, selections and shape operations have one result in both, while floating
-    arithmetic does not: XLA's CPU code flushes subnormals to zero and may divide by multiplying
-    by a reciprocal, where the IR rounds as IEEE 754 does. A ``cond``, ``scan`` or ``while`` is
-    not exact, so ``trips`` never runs a nested loop."""
+    """Whether XLA computes the results of ``equation`` exactly as the IR does: ``foldable``
+    admits it, or it is a call whose body consists of exact equations. Integer arithmetic with
+    wraparound, comparisons, selections and shape operations have a single correct result, so
+    XLA and the IR agree on them. Floating-point arithmetic does not: XLA's CPU code flushes
+    subnormals to zero and may replace a division by a multiplication by the reciprocal, where
+    the IR rounds as IEEE 754 specifies. ``cond``, ``scan`` and ``while`` are never exact, so
+    ``trips`` never runs a nested loop."""
     from .jaxpr import _CALLS
 
     name = equation.primitive.name
@@ -179,13 +202,16 @@ def exact(equation: Any) -> bool:
 
 def known_value(index: int, known: dict[int, Any],
                 producers: dict[int, tuple[Any, list[int]]]) -> Any:
-    """The value of the importer's node ``index`` at capture, or None when it is not known: a
-    constant's (``known``), or the result of an equation of ``producers`` on operand nodes whose
-    values are known, which JAX computes on its own and ``known`` keeps. The importer's producers
-    are the equations that ``foldable`` admits, and for a convolution's kernel those that ``moved``
-    admits too.
-    The producers are visited from a stack, operands first, not by recursion, so that a chain as
-    long as the counter of a loop of ``_WHILE_TRIPS`` iterations is folded."""
+    """Constant folding: the value of the importer's node ``index`` at capture time, or None if
+    it is not known.
+
+    A node's value is known if it is in ``known`` (a constant), or if it is the result of an
+    equation in ``producers`` whose operand values are all known. JAX evaluates that equation and
+    the result is cached in ``known``. The importer's producers are the equations that
+    ``foldable`` admits, plus, for a convolution's kernel, those that ``moved`` admits. The
+    traversal uses an explicit stack and visits operands first instead of recursing, so that a
+    dependency chain as long as the counter of a loop of ``_WHILE_TRIPS`` iterations can be
+    folded."""
     pending, entered = [index], set()
     while pending:
         node = pending.pop()
@@ -193,7 +219,8 @@ def known_value(index: int, known: dict[int, Any],
             continue
         equation, parents = producers[node]
         if node not in entered:
-            # Visited again once its operands are, which an operand already entered never is.
+            # Push the node back so that it is evaluated after its operands. An operand that
+            # has already been entered is not pushed again.
             entered.add(node)
             pending.append(node)
             pending.extend(parent for parent in parents if parent not in entered)
@@ -207,9 +234,10 @@ def known_value(index: int, known: dict[int, Any],
 
 def unknowns(index: int, known: dict[int, Any],
              producers: dict[int, tuple[Any, list[int]]]) -> frozenset[int]:
-    """The nodes at which ``known_value``'s fold of node ``index`` through ``producers`` stops for
-    want of a value: those it reaches that are neither known nor produced, none where the value of
-    ``index`` is known. It is known wherever each of them is."""
+    """The nodes at which ``known_value``'s folding of node ``index`` through ``producers``
+    stops for lack of a value: the reachable nodes that are neither known nor produced by an
+    equation. The set is empty when the value of ``index`` is known, and that value becomes known
+    once all of these nodes are."""
     stops, pending, seen = set(), [index], set()
     while pending:
         node = pending.pop()
@@ -224,16 +252,17 @@ def unknowns(index: int, known: dict[int, Any],
 
 
 def tested(equation: Any) -> tuple[list[bool], list[Any], list[Any]]:
-    """The operands of the ``while`` equation ``equation`` that decide its iterations, as a mask
-    over them, with the equations of its predicate and of its body that compute from them. The
-    predicate reads some of its constants and carry entries, and the body computes those entries
-    from more of its constants and entries, until no more are added."""
+    """The operands of the ``while`` equation ``equation`` that determine its trip count, as a
+    mask over its operands, and the equations of its predicate and of its body that compute from
+    them. The analysis starts from the constants and carried values that the predicate reads,
+    then adds the body's constants and carried values that compute those carried values, until it
+    reaches a fixed point."""
     params = equation.params
     test, step = params["cond_jaxpr"], params["body_jaxpr"]
     split = params["cond_nconsts"]
     start = split + params["body_nconsts"]
-    # `decided` marks the carry entries the predicate depends on, grown to a fixed point
-    # through the body.
+    # `decided` marks the carried values the predicate depends on, extended through the body
+    # until it reaches a fixed point.
     predicate, test_equations = _reads(test.jaxpr, [True])
     decided = predicate[split:]
     while True:
@@ -246,14 +275,15 @@ def tested(equation: Any) -> tuple[list[bool], list[Any], list[Any]]:
 
 
 def trips(equation: Any, known: list[Any], limit: int) -> int | None:
-    """The number of iterations that the ``while`` equation ``equation`` runs, counted up to
-    ``limit + 1``, when the values of its operands that ``known`` holds (None where a value is not
-    known at capture) decide it, or None. Each operand that decides it (``tested``) must be known,
-    and each equation of the predicate and of the parts of the body that compute them ``exact``,
-    so that the count is the one the IR's arithmetic gives. They run in turn, one primitive at a
-    time as in ``evaluate``, until the predicate is false or ``limit``, the import's remaining
-    share of ``_WHILE_TRIPS``, is exceeded. A loop whose predicate reads an unknown value or which
-    needs an inexact equation is not decided."""
+    """The trip count of the ``while`` equation ``equation``, counted up to ``limit + 1``, or
+    None if the capture-time values cannot decide it.
+
+    ``known`` holds the capture-time values of the operands, None where a value is unknown. Every
+    operand that determines the trip count (``tested``) must be known, and every equation of the
+    predicate and of the body slice that computes those operands must be ``exact``, so that the
+    count is the one the IR's arithmetic gives. The predicate and the body slice then run
+    alternately, one primitive at a time as in ``evaluate``, until the predicate is false or the
+    count exceeds ``limit``, the import's remaining share of ``_WHILE_TRIPS``."""
     params = equation.params
     test, step = params["cond_jaxpr"], params["body_jaxpr"]
     split = params["cond_nconsts"]
@@ -263,7 +293,7 @@ def trips(equation: Any, known: list[Any], limit: int) -> int | None:
         return None
     if not all(exact(equation) for equation in [*test_equations, *step_equations]):
         return None
-    # Run the loop on those entries alone, the others left unknown.
+    # Run the loop on the deciding operands only; the others stay None.
     values = [value if need else None for need, value in zip(needed, known)]
     state, count = values[start:], 0
     with jax.enable_x64(), jax.ensure_compile_time_eval():
@@ -275,27 +305,52 @@ def trips(equation: Any, known: list[Any], limit: int) -> int | None:
     return count
 
 
+def _transfers(jaxpr: Any) -> bool:
+    # Whether the function transfers a value to an explicit device, in the Jaxpr or in a nested
+    # body. A function that computes on a GPU and returns ``jax.device_put(y, cpu)`` has its
+    # output on the CPU, even though its ``platform_index`` branches selected the GPU's.
+    from .jaxpr import _CALLS
+
+    for equation in jaxpr.eqns:
+        name = equation.primitive.name
+        targets = equation.params["devices"] if name == "device_put" else ()
+        if any(target is not None for target in targets):
+            return True
+        bodies = [call_body(equation).jaxpr] if name in _CALLS else [
+            getattr(held, "jaxpr", held) for value in equation.params.values()
+            for held in (value if isinstance(value, (tuple, list)) else (value,))]
+        if any(hasattr(body, "eqns") and _transfers(body) for body in bodies):
+            return True
+    return False
+
+
 def _platform(values: list[Any]) -> str:
-    platforms = {device.platform for value in values if hasattr(value, "devices")
-                 for device in value.devices()}
+    # The platform of the devices' client, as the lowering reads it. ``device.platform`` is
+    # ``gpu`` on both CUDA and ROCm, and ``canonicalize_platform`` resolves ``gpu`` to the first
+    # registered GPU backend, not necessarily the device's.
+    platforms = {getattr(device.client, "_raw_platform", device.client.platform) for value in values
+                 if hasattr(value, "devices") for device in value.devices()}
     return ",".join(sorted(platforms)) if platforms else "unknown"
 
 
 def references(function: Callable[..., Any], *examples: Any) -> dict[str, Any]:
     """The reference outputs of ``function(*examples)``, with how they were computed.
 
-    ``reference_outputs`` are the outputs' words, ``reference_platform`` the platform of the devices
-    that computed them (``"cpu"`` for XLA's CPU backend) and ``jaxlib_version`` the version of
-    jaxlib. When ``jax.jit`` compiles any part of the function, or the function holds a ``cond``,
-    a ``scan`` or a ``while`` loop, which XLA compiles whole, the result also holds
-    ``eager_reference_outputs``:
-    the outputs of ``evaluate``, one primitive at a time, which XLA computes without ``jax.jit``'s
-    rewrites. Their platform is in ``reference_platform`` too. Merge
-    the result into the document that ``export`` writes for the same function and examples.
+    ``reference_outputs`` holds the bit representations of the outputs and ``jaxlib_version`` the
+    version of jaxlib. ``reference_platform`` is the platform of the devices that computed the
+    outputs, under the name that a ``platform_index`` compares with its branches' names: ``"cpu"``
+    for XLA's CPU backend and ``"cuda"`` or ``"rocm"`` for a GPU. It is ``"unknown"`` when no
+    output is on a device or the function transfers a value with ``jax.device_put``;
+    ``Capture.check`` does not run or compare such a document. When ``jax.jit`` compiles any part
+    of the function, or the function contains a ``cond``, ``scan`` or ``while`` loop, which XLA
+    compiles as a whole, the result also holds ``eager_reference_outputs``: the outputs of
+    ``evaluate``, computed one primitive at a time without ``jax.jit``'s rewrites, and the
+    platforms of those outputs are included in ``reference_platform``. Merge the result into the
+    document that ``export`` writes for the same function and examples.
 
     The examples and the output leaves are taken as JAX arrays (``canonical``), so a NumPy float64
     leaf is the float32 value the trace computes when 64-bit mode is off. An output whose element
-    type or shape is not its traced output's is refused with ``Unsupported``.
+    type or shape differs from its traced output's is rejected with ``Unsupported``.
     """
     from .jaxpr import canonical
 
@@ -325,5 +380,5 @@ def reference_outputs(closed: Any, examples: list[Any], result: Any) -> dict[str
         eager = canonical(evaluate(closed, *examples))
         record["eager_reference_outputs"] = [encode(value) for value in eager]
         computed += eager
-    record["reference_platform"] = _platform(computed)
+    record["reference_platform"] = "unknown" if _transfers(closed.jaxpr) else _platform(computed)
     return record

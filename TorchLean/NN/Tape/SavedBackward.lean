@@ -12,18 +12,18 @@ public import TorchLean.NN.TypedGraph.Saved
 /-!
 # Correctness of the saved reverse passes
 
-The reverse passes of `TorchLean.NN.TypedGraph.Saved` run over saved node programs
-with indexed gradients and deferred uniform updates. We prove the all-seeds pass equal to dense
-backpropagation without assuming associativity, zero identities, or that a VJP maps the zero
-cotangent to zero. The single-output pass `SavedGraph.backpropFrom` omits unrelated nodes, and for
-arbitrary user-defined VJPs the two passes need not agree.
+The reverse passes of `TorchLean.NN.TypedGraph.Saved` run over saved node programs with indexed
+gradients and deferred uniform updates. We prove the all-seeds pass equal to dense backpropagation
+without assuming associativity, zero identities, or that a VJP maps the zero cotangent to zero. The
+single-output pass `SavedGraph.backpropFrom` omits unrelated nodes, and for arbitrary user-defined
+VJPs the two passes need not agree.
 
 ## Main declarations
 
-- `SavedGraph.toPack_backpropArray` and `SavedGraph.toPack_backpropStored`: the indexed passes
+- `SavedGraph.toPack_backpropArray` and `SavedGraph.toPack_backprop`: the indexed passes
   return the gradients of `SavedGraph.backpropDense`.
-- `SavedGraph.ofGraph_backpropStored`: the stored pass on the saved programs of a graph returns
-  `GraphData.backpropAllCtx`.
+- `SavedGraph.ofGraph_backprop` and `SavedGraph.ofGraph_backpropArray`: the stored and the
+  indexed passes on the saved programs of a graph return `GraphData.backpropAllCtx`.
 -/
 
 @[expose] public section
@@ -58,22 +58,22 @@ theorem ofGraph_backpropArray [DecidableEq α] {Δ : Type} {ss : List Shape}
   rw [toPack_backpropArray, GradientContext.toPack_ofPack, ofGraph_backpropDense]
 
 /-- Whichever path the storage selects, the result is the dense reference pass. -/
-theorem toPack_backpropStored {ss : List Shape} (saved : SavedGraph α Γ ss)
+theorem toPack_backprop {ss : List Shape} (saved : SavedGraph α Γ ss)
     (seed : TensorPack α (Γ ++ ss)) :
-    (saved.backpropStored seed).toPack = saved.backpropDense seed := by
-  unfold backpropStored
+    (saved.backprop seed).toPack = saved.backpropDense seed := by
+  unfold backprop
   split
   · rw [toPack_backpropArray, GradientContext.toPack_ofPack]
   · exact TensorContext.toPack_ofPack _
 
 /-- Stored reverse execution on the graph saved by `ofGraph` equals `graph.backpropAllCtx` for
 every seed and scalar backend. -/
-theorem ofGraph_backpropStored {Δ : Type} {ss : List Shape}
+theorem ofGraph_backprop {Δ : Type} {ss : List Shape}
     (graph : GraphData α Δ Γ ss) (inputs : TensorPack α Γ) (data : Δ)
     (seed : TensorPack α (Γ ++ ss)) :
-    ((ofGraph graph inputs data).1.backpropStored seed).toPack =
+    ((ofGraph graph inputs data).1.backprop seed).toPack =
       graph.backpropAllCtx inputs data seed := by
-  rw [toPack_backpropStored, ofGraph_backpropDense]
+  rw [toPack_backprop, ofGraph_backpropDense]
 
 end SavedGraph
 

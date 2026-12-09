@@ -1,17 +1,24 @@
-// Native side of `TorchLean.Kernel.Arena.Device`. Lean packs the columns of an arena into two
-// blocks of little-endian words and proves that reading the blocks back gives the columns. Here we
-// keep the words block as int64 columns (the tag column, then each index column) and the scalar
-// block as float, double or byte columns in device memory, and return the same bytes on download.
-// A handle remembers the scalar storage, width and precision descriptor it was uploaded with and
-// refuses to be read with any other. A fold runs one generated row kernel per level, from the
-// deepest level up, each launch reading the results of the level below. An expansion builds the
-// levels of the calls of a hylomorphism from the roots down, with one generated row kernel for
-// the numbers of calls, a prefix sum, and one generated row kernel per slot of the calls. With
-// node kernels it builds the arena of the values of an unfold instead, one generated row kernel
-// per column of the nodes of a level. LibTorch
-// and CUDA failures, device out-of-memory included, come back as IO errors. Lean objects are
-// allocated by the Lean runtime, which aborts when the host is out of memory, as it does
-// everywhere else.
+// Native side of the device arenas of `TorchLean.CUDA.Tree`: storage (`Tree.Device`), folds
+// (`Tree.Run`) and expansions (`Tree.Expand`).
+//
+// Storage. Lean packs the columns of an arena into two blocks of little-endian words and proves
+// that reading the blocks back gives the columns. This file keeps the words block in device memory
+// as int64 columns (the tag column, then each index column) and the scalar block as float, double
+// or byte columns, and a download returns the same bytes. A handle records the scalar storage,
+// width and precision descriptor it was uploaded with, and a read with any other fails.
+//
+// Fold execution. A fold runs one generated row kernel per level, from the deepest level up. Each
+// launch reads the results of the level below and writes the results of its own level.
+//
+// Expansion. An expansion builds the levels of the calls of a hylomorphism from the roots down.
+// Each level takes one generated row kernel that computes the numbers of calls, an exclusive prefix
+// sum of those numbers, and one generated row kernel per slot of the calls. With node kernels it
+// builds the arena of the values of an unfold instead, with one generated row kernel per column of
+// the nodes of a level.
+//
+// Errors. LibTorch and CUDA failures, device out-of-memory included, come back as IO errors. Lean
+// objects are allocated by the Lean runtime, which aborts when the host is out of memory, as it
+// does everywhere else.
 #include "torchlean_libtorch.h"
 
 #include <cstring>
@@ -26,6 +33,8 @@ struct tree {
   Tensor words;
   // scalar_slots * count scalars: kFloat, kDouble, or kByte words of `width` bytes.
   Tensor scalars;
+  // The number of rows of each level, root level first, and of all levels together.
+  std::vector<uint64_t> sizes;
   uint64_t count;
   uint64_t index_slots;
   uint64_t scalar_slots;
@@ -60,68 +69,40 @@ uint64_t times(uint64_t a, uint64_t b) {
   return result;
 }
 
-std::string string_of(b_lean_obj_arg text) {
-  return std::string(lean_string_cstr(text), lean_string_size(text) - 1);
+// The level sizes of the Lean array `sizes`, which must add up to a 64-bit count.
+std::vector<uint64_t> level_sizes(b_lean_obj_arg sizes, uint64_t& count) {
+  std::vector<uint64_t> result(lean_array_size(sizes));
+  count = 0;
+  for (size_t r = 0; r != result.size(); ++r) {
+    result[r] = lean_unbox_uint64(lean_array_get_core(sizes, r));
+    TORCHLEAN_CHECK(!__builtin_add_overflow(count, result[r], &count),
+                    "tree: level sizes overflow");
+  }
+  return result;
 }
 
-// The handle, after checking that it is read with the scalar layout it was uploaded with.
-const tree& unbox(b_lean_obj_arg object, uint32_t format, b_lean_obj_arg descriptor,
-                  uint64_t width) {
+const tree& handle_of(b_lean_obj_arg object) {
   TORCHLEAN_CHECK(!lean_is_scalar(object) && lean_is_external(object) &&
                       lean_get_external_class(object) == tree_class(),
                   "tree: invalid handle");
-  const auto& result = *static_cast<const tree*>(lean_get_external_data(object));
+  return *static_cast<const tree*>(lean_get_external_data(object));
+}
+
+// The handle, after checking that it is read with the scalar layout it was uploaded with. The
+// export that reads it runs on the arena's device, as an export that reads a buffer does.
+const tree& unbox(b_lean_obj_arg object, uint32_t format, b_lean_obj_arg descriptor,
+                  uint64_t width) {
+  const auto& result = handle_of(object);
   TORCHLEAN_CHECK(result.format == format && result.width == width &&
                       result.descriptor == string_of(descriptor),
                   "tree: the arena's scalars are in another layout");
+  torchlean::on(result.words);
   return result;
 }
 
 // A block of little-endian words as a device tensor whose elements are those words.
 Tensor upload_block(b_lean_obj_arg bytes, ScalarType dtype) {
-  const size_t size = element_size(dtype);
-  const size_t total = lean_sarray_size(bytes);
-  TORCHLEAN_CHECK(total % size == 0 && total / size <= INT64_MAX, "tree: truncated block");
-  const size_t n = total / size;
-  auto host =
-      aten<"empty.memory_format">({static_cast<int64_t>(n)}, tensor_options{dtype, Device(kCPU)});
-  const auto* source = reinterpret_cast<const uint8_t*>(lean_sarray_cptr(bytes));
-  auto* values = static_cast<uint8_t*>(host.mutable_data_ptr());
-  if (size == 1) {
-    if (total) std::memcpy(values, source, total);
-  } else for (size_t i = 0; i != n; ++i) {
-    uint64_t bits = 0;
-    for (size_t j = 0; j != size; ++j) bits |= uint64_t(source[size * i + j]) << (8 * j);
-    if (size == 4) {
-      const uint32_t word = static_cast<uint32_t>(bits);
-      std::memcpy(values + size * i, &word, size);
-    } else std::memcpy(values + size * i, &bits, size);
-  }
-  return device_copy(host, dtype);
-}
-
-// The elements of a device tensor as a block of little-endian words.
-lean_obj_res download_block(const Tensor& block) {
-  const size_t size = element_size(block.scalar_type());
-  const size_t n = static_cast<size_t>(block.numel());
-  const size_t total = times(n, size);
-  const auto host = host_copy(block);
-  lean_object* out = lean_alloc_sarray(1, total, total);
-  const auto* values = static_cast<const uint8_t*>(host.const_data_ptr());
-  auto* destination = lean_sarray_cptr(out);
-  if (size == 1) {
-    if (total) std::memcpy(destination, values, total);
-  } else for (size_t i = 0; i != n; ++i) {
-    uint64_t bits = 0;
-    if (size == 4) {
-      uint32_t word;
-      std::memcpy(&word, values + size * i, size);
-      bits = word;
-    } else std::memcpy(&bits, values + size * i, size);
-    for (size_t j = 0; j != size; ++j)
-      destination[size * i + j] = static_cast<uint8_t>(bits >> (8 * j));
-  }
-  return out;
+  return device_copy(host_words(bytes, dtype, "tree: truncated block"), dtype);
 }
 
 // The device address of byte `offset` of a block. Offsets stay within the blocks, whose byte
@@ -130,16 +111,29 @@ uint64_t address(const Tensor& block, uint64_t offset) {
   return reinterpret_cast<uint64_t>(static_cast<const uint8_t*>(block.const_data_ptr()) + offset);
 }
 
-// The input blocks of a generated kernel as device tensors of scalars, with their numbers of
-// scalars. A configured scalar takes `stride` byte elements, a native one a single element.
+// Checks the input blocks of a generated kernel that reads `arity` inputs of scalars of `stride`
+// elements of `dtype`: one block per input, since a missing block would move every later kernel
+// argument off its position, and each a whole number of scalars.
+void check_inputs(b_lean_obj_arg inputs, uint64_t arity, ScalarType dtype, uint64_t stride) {
+  TORCHLEAN_CHECK(lean_array_size(inputs) == arity,
+                  "tree: the input blocks are not one per input of the kernel");
+  const uint64_t word = times(element_size(dtype), stride);
+  for (size_t i = 0; i != lean_array_size(inputs); ++i)
+    TORCHLEAN_CHECK(lean_sarray_size(lean_array_get_core(inputs, i)) % word == 0,
+                    "tree: an input block ends in a partial word");
+}
+
+// The input blocks of a generated kernel that reads `arity` inputs as device tensors of scalars,
+// with their numbers of scalars, checked by `check_inputs` before any upload. A configured scalar
+// takes `stride` byte elements, a native one a single element.
 struct inputs_on_device {
   std::vector<Tensor> blocks;
   std::vector<uint64_t> lengths;
 
-  inputs_on_device(b_lean_obj_arg inputs, ScalarType dtype, uint64_t stride) {
+  inputs_on_device(b_lean_obj_arg inputs, uint64_t arity, ScalarType dtype, uint64_t stride) {
+    check_inputs(inputs, arity, dtype, stride);
     for (size_t i = 0; i != lean_array_size(inputs); ++i) {
       blocks.push_back(upload_block(lean_array_get_core(inputs, i), dtype));
-      TORCHLEAN_CHECK(blocks.back().numel() % stride == 0, "tree: truncated input scalars");
       lengths.push_back(static_cast<uint64_t>(blocks.back().numel()) / stride);
     }
   }
@@ -155,66 +149,74 @@ struct inputs_on_device {
 
 }  // namespace
 
+// The handle of the blocks `words` and `scalars` of an arena whose levels have the sizes
+// `sizes`, root level first. The handle keeps the sizes: a fold and a download read them there.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_upload(
-    uint32_t format, b_lean_obj_arg descriptor, uint64_t width, uint64_t count,
-    uint64_t index_slots, uint64_t scalar_slots, b_lean_obj_arg words, b_lean_obj_arg scalars) {
+    uint32_t format, b_lean_obj_arg descriptor, uint64_t width, uint64_t index_slots,
+    uint64_t scalar_slots, b_lean_obj_arg sizes, b_lean_obj_arg words, b_lean_obj_arg scalars) {
   return torchlean::io([&] {
     check_layout(format, width);
+    uint64_t count;
+    auto levels = level_sizes(sizes, count);
     TORCHLEAN_CHECK(index_slots < UINT64_MAX, "tree: block size overflow");
     TORCHLEAN_CHECK(lean_sarray_size(words) == times(times(8, index_slots + 1), count),
                     "tree: the words block does not match the descriptor");
     TORCHLEAN_CHECK(lean_sarray_size(scalars) == times(times(width, scalar_slots), count),
                     "tree: the scalar block does not match the descriptor");
     auto result = std::make_unique<tree>(tree{upload_block(words, kLong),
-        upload_block(scalars, scalar_type(format)), count, index_slots, scalar_slots, format,
-        width, string_of(descriptor)});
+        upload_block(scalars, scalar_type(format)), std::move(levels), count, index_slots,
+        scalar_slots, format, width, string_of(descriptor)});
     return lean_alloc_external(tree_class(), result.release());
+  });
+}
+
+// The level sizes of a handle, root level first.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_sizes(b_lean_obj_arg handle) {
+  return torchlean::io([&] {
+    const auto& sizes = handle_of(handle).sizes;
+    lean_object* result = lean_alloc_array(sizes.size(), sizes.size());
+    for (size_t r = 0; r != sizes.size(); ++r)
+      lean_array_set_core(result, r, lean_box_uint64(sizes[r]));
+    return result;
   });
 }
 
 extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_words(
     b_lean_obj_arg handle, uint32_t format, b_lean_obj_arg descriptor, uint64_t width) {
   return torchlean::io([&] {
-    return download_block(unbox(handle, format, descriptor, width).words);
+    return word_bytes(unbox(handle, format, descriptor, width).words);
   });
 }
 
 extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_scalars(
     b_lean_obj_arg handle, uint32_t format, b_lean_obj_arg descriptor, uint64_t width) {
   return torchlean::io([&] {
-    return download_block(unbox(handle, format, descriptor, width).scalars);
+    return word_bytes(unbox(handle, format, descriptor, width).scalars);
   });
 }
 
-// Fold the levels of a handle from the deepest up with the generated row kernel `source`. Level r
-// is one launch over its rows. Kernel column p is column p of the level (the tag, the index
-// columns, then the scalar columns), input i < inputs.size() is block i of `inputs`, the last
-// input holds the results of level r + 1, and the output takes the results of level r. Returns
-// the results of level zero as little-endian scalar words, or none when a read failed.
+// Fold the levels of a handle from the deepest up with the generated row kernel `source`. Level r,
+// of the handle's sizes, is one launch over its rows. Kernel column p is column p of the level (the
+// tag, the index columns, then the scalar columns), input i < arity is block i of `inputs`, the
+// last input holds the results of level r + 1, and the output takes the results of level r.
+// Returns the results of level zero as little-endian scalar words, or none when a read failed.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_fold(
     b_lean_obj_arg handle, uint32_t format, b_lean_obj_arg descriptor, uint64_t width,
-    uint64_t index_slots, uint64_t scalar_slots, b_lean_obj_arg source, b_lean_obj_arg sizes,
+    uint64_t index_slots, uint64_t scalar_slots, b_lean_obj_arg source, uint64_t arity,
     b_lean_obj_arg inputs) {
   return torchlean::io([&]() -> lean_obj_res {
     const tree& arena = unbox(handle, format, descriptor, width);
     TORCHLEAN_CHECK(arena.index_slots == index_slots && arena.scalar_slots == scalar_slots,
                     "tree fold: the arena has other slots than the fold");
-    TORCHLEAN_CHECK(arena.words.device() == torchlean::device() &&
-                        arena.scalars.device() == torchlean::device(),
-                    "tree fold: the arena is on another device");
-    const size_t levels = lean_array_size(sizes);
-    std::vector<uint64_t> size(levels), base(levels + 1, 0);
-    for (size_t r = 0; r != levels; ++r) {
-      size[r] = lean_unbox_uint64(lean_array_get_core(sizes, r));
-      TORCHLEAN_CHECK(!__builtin_add_overflow(base[r], size[r], &base[r + 1]),
-                      "tree fold: level sizes overflow");
-    }
-    TORCHLEAN_CHECK(base[levels] == arena.count,
-                    "tree fold: the level sizes do not add up to the rows");
+    const auto& size = arena.sizes;
+    const size_t levels = size.size();
+    // The first row of each level; the sizes add up to the rows (`level_sizes`).
+    std::vector<uint64_t> base(levels + 1, 0);
+    for (size_t r = 0; r != levels; ++r) base[r + 1] = base[r] + size[r];
     const auto dtype = scalar_type(format);
     // A configured scalar takes `width` byte elements, a native one a single element.
     const uint64_t stride = format == 2 ? width : 1;
-    const inputs_on_device blocks(inputs, dtype, stride);
+    const inputs_on_device blocks(inputs, arity, dtype, stride);
     // Zeros, so that a failed row, which writes no result, leaves a defined word.
     auto results = aten<"zeros">({static_cast<int64_t>(times(arena.count, stride))},
                                  torchlean::options().dtype(dtype));
@@ -240,30 +242,30 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_fold(
     const uint64_t roots = levels ? size[0] : 0;
     // The download may throw, so the option cell is allocated after it.
     lean_object* bytes =
-        download_block(aten<"narrow">(results, 0, 0, static_cast<int64_t>(times(roots, stride))));
+        word_bytes(aten<"narrow">(results, 0, 0, static_cast<int64_t>(times(roots, stride))));
     lean_object* some = lean_alloc_ctor(1, 1, 0);
     lean_ctor_set(some, 0, bytes);
     return some;
   });
 }
 
-// Unfold the calls of a hylomorphism from `count` roots, one level per depth of the recursion.
-// The roots are the columns of the blocks `words`, whose tag column is not read, and `scalars`.
-// For each level, kernel `calls` reads the slots of every row (the index columns, then the scalar
+// Unfold the calls of a hylomorphism from `count` roots, one level per depth of the recursion. The
+// roots are the columns of the blocks `words`, whose tag column is not read, and `scalars`. For
+// each level, kernel `calls` reads the slots of every row (the index columns, then the scalar
 // columns) and writes its number of calls. An exclusive prefix sum of the numbers gives the first
 // call of every row, which becomes its tag, and kernel p of `arguments` reads the number of every
 // call within its row, then the slots of the row, and writes slot p of the call. Block i of
-// `inputs` is input i of every kernel. Without node kernels, returns the handle of all levels, root
-// level first, with their sizes. With node kernels, kernel p of `nodes` reads the first call of
-// every row, then the slots of the row, and writes column p of the node of the row (its tag, its
-// `node_index_slots` index slots, then its `node_scalar_slots` scalar slots), and the handle holds
-// these columns instead. Returns none when a read failed or the levels would hold more than
-// `capacity` rows.
+// `inputs` is input i < arity of every kernel. Without node kernels, returns the handle of all
+// levels, root level first, which keeps their sizes. With node kernels, kernel p of `nodes` reads
+// the first call of every row, then the slots of the row, and writes column p of the node of the
+// row (its tag, its `node_index_slots` index slots, then its `node_scalar_slots` scalar slots), and
+// the handle holds these columns instead. Returns none when a read failed or the levels would hold
+// more than `capacity` rows.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_expand(
     uint32_t format, b_lean_obj_arg descriptor, uint64_t width, uint64_t index_slots,
     uint64_t scalar_slots, uint64_t count, b_lean_obj_arg words, b_lean_obj_arg scalars,
     b_lean_obj_arg calls, b_lean_obj_arg arguments, b_lean_obj_arg nodes,
-    uint64_t node_index_slots, uint64_t node_scalar_slots, b_lean_obj_arg inputs,
+    uint64_t node_index_slots, uint64_t node_scalar_slots, uint64_t arity, b_lean_obj_arg inputs,
     uint64_t capacity) {
   return torchlean::io([&]() -> lean_obj_res {
     check_layout(format, width);
@@ -286,12 +288,13 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_expand(
     // The slots of the rows of the handle: those of the nodes, or those of the calls.
     const uint64_t out_index = build ? node_index_slots : index_slots;
     const uint64_t out_scalar = build ? node_scalar_slots : scalar_slots;
-    if (count > capacity) return lean_box(0);
     const auto dtype = scalar_type(format);
     const uint64_t stride = format == 2 ? width : 1;
+    check_inputs(inputs, arity, dtype, stride);
+    if (count > capacity) return lean_box(0);
     const auto index_options = torchlean::options().dtype(kLong);
     const auto scalar_options = torchlean::options().dtype(dtype);
-    const inputs_on_device blocks(inputs, dtype, stride);
+    const inputs_on_device blocks(inputs, arity, dtype, stride);
     const std::string calls_source = string_of(calls);
     std::vector<std::string> sources;
     for (uint64_t p = 0; p != slots; ++p)
@@ -436,14 +439,12 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_expand(
       if (!pieces.empty()) all_scalars = aten<"cat">(pieces);
     }
     auto result = std::make_unique<tree>(tree{std::move(all_words), std::move(all_scalars),
-        total_rows, out_index, out_scalar, format, width, string_of(descriptor)});
+        std::move(sizes), total_rows, out_index, out_scalar, format, width,
+        string_of(descriptor)});
     // The Lean objects come last, after every call that may throw.
-    lean_object* level_sizes = lean_alloc_array(sizes.size(), sizes.size());
-    for (size_t r = 0; r != sizes.size(); ++r)
-      lean_array_set_core(level_sizes, r, lean_box_uint64(sizes[r]));
     lean_object* handle = lean_alloc_external(tree_class(), result.release());
     lean_object* some = lean_alloc_ctor(1, 1, 0);
-    lean_ctor_set(some, 0, torchlean::cons(handle, level_sizes));
+    lean_ctor_set(some, 0, handle);
     return some;
   });
 }

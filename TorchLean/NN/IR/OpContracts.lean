@@ -10,6 +10,7 @@ public import TorchLean.NN.IR.Attr
 public import TorchLean.NN.IR.MatmulLayout
 public import TorchLean.Tensor.Conversion
 public import TorchLean.Tensor.Layers.Pooling
+public import TorchLean.Tensor.Shape.Broadcast
 
 /-!
 # Operation Contracts
@@ -17,8 +18,10 @@ public import TorchLean.Tensor.Layers.Pooling
 Shape helpers used by the model recorder and the bound passes: slice dimensions, pooling windows,
 convolution geometry and matrix-product layout. The registered operators carry their other shape
 conditions in their types, and `Op.decode` checks the corresponding wire attributes.
-`TorchLean.NN.IR.Record` uses these helpers, and the CROWN matrix-product rules read the
-`IR.MatmulDims` decomposition that `inferMatmulDims` returns.
+`TorchLean.NN.IR.Record` uses these helpers. `inferMatmulDims` is the matrix-product shape rule
+of PyTorch and NumPy as an `IR.MatmulDims` decomposition, the layout the CROWN matrix-product rules
+read off an `Op.matmul`; the Python captures read the record off the operand and result shapes,
+and `TorchLeanTest.IR.Matmul` checks their results against `inferMatmulOutShape`.
 -/
 
 @[expose] public section
@@ -48,18 +51,6 @@ def checkPositive (tag param : String) (n : Nat) : Except String Unit := do
   else
     pure ()
 
-/-- Broadcast reversed batch extents, aligning from the trailing axis. A singleton axis broadcasts
-to any extent, zero included: `1` against `0` gives `0`, where `max` would give `1`. -/
-def broadcastMatmulBatches : List Nat → List Nat → Except String (List Nat)
-  | [], bs => pure bs
-  | as, [] => pure as
-  | a :: as, b :: bs => do
-      let rest ← broadcastMatmulBatches as bs
-      if a = b then pure (a :: rest)
-      else if a = 1 then pure (b :: rest)
-      else if b = 1 then pure (a :: rest)
-      else throw s!"matmul: incompatible batch dimensions {a} and {b}"
-
 /-- Infer vector promotion and trailing-axis batch broadcasting for non-scalar operands. -/
 @[simp] def inferMatmulDims (a b : Shape) : Except String MatmulDims :=
   match a.reverse, b.reverse with
@@ -72,14 +63,18 @@ def broadcastMatmulBatches : List Nat → List Nat → Except String (List Nat)
               leftShape := a, rightShape := b }
         else
           throw s!"matmul: inner dims mismatch: {n} vs {n'}"
-      else if n = n' then do
-        let batch ← broadcastMatmulBatches leadingRev leadingRev'
-        pure
-          { leading := batch.reverse
-            rows := m, inner := n, cols := p
-            leftShape := a, rightShape := b
-            leftLeading := leadingRev.reverse
-            rightLeading := leadingRev'.reverse }
+      else if n = n' then
+        match Shape.broadcastRev? leadingRev leadingRev' with
+        | some batch =>
+            pure
+              { leading := batch.reverse
+                rows := m, inner := n, cols := p
+                leftShape := a, rightShape := b
+                leftLeading := leadingRev.reverse
+                rightLeading := leadingRev'.reverse }
+        | none =>
+            throw s!"matmul: incompatible batch dimensions {leadingRev.reverse} and \
+              {leadingRev'.reverse}"
       else
         throw s!"matmul: inner dims mismatch: {n} vs {n'}"
   | [n], p :: n' :: leadingRev =>
@@ -146,13 +141,11 @@ theorem inferMatmulDims_shapes {a b : Shape} {dims : MatmulDims}
             cases h
             exact ⟨rfl, rfl⟩
           · by_cases hInner : n = n'
-            · cases hBatch : broadcastMatmulBatches leftLeading rightLeading with
-              | error message =>
-                simp [inferMatmulDims, ha, hb, hLeading, hInner, hBatch,
-                  Bind.bind, Except.bind] at h
-              | ok batch =>
-                simp [inferMatmulDims, ha, hb, hLeading, hInner, hBatch,
-                  Pure.pure, Except.pure, Bind.bind, Except.bind] at h
+            · cases hBatch : Shape.broadcastRev? leftLeading rightLeading with
+              | none => simp [inferMatmulDims, ha, hb, hLeading, hInner, hBatch] at h
+              | some batch =>
+                simp [inferMatmulDims, ha, hb, hLeading, hInner, hBatch, Pure.pure,
+                  Except.pure] at h
                 cases h
                 exact ⟨rfl, rfl⟩
             · simp [inferMatmulDims, ha, hb, hLeading, hInner] at h
@@ -208,13 +201,11 @@ theorem inferMatmulDims_views {a b : Shape} {dims : MatmulDims}
             subst ha' hb'
             simp_all [Shape.matmulLeft, Shape.matmulRight, Shape.matmulOut]
           · by_cases hInner : n = n'
-            · cases hBatch : broadcastMatmulBatches leftLeading rightLeading with
-              | error message =>
-                simp [inferMatmulDims, ha, hb, hLeading, hInner, hBatch,
-                  Bind.bind, Except.bind] at h
-              | ok batch =>
-                simp [inferMatmulDims, ha, hb, hLeading, hInner, hBatch,
-                  Pure.pure, Except.pure, Bind.bind, Except.bind] at h
+            · cases hBatch : Shape.broadcastRev? leftLeading rightLeading with
+              | none => simp [inferMatmulDims, ha, hb, hLeading, hInner, hBatch] at h
+              | some batch =>
+                simp [inferMatmulDims, ha, hb, hLeading, hInner, hBatch, Pure.pure,
+                  Except.pure] at h
                 cases h
                 subst ha' hb'
                 simp_all [Shape.matmulLeft, Shape.matmulRight, Shape.matmulOut]
@@ -232,13 +223,13 @@ theorem inferMatmulDims_concat (L : Shape) (r k c : Nat) :
 ## Sliding-window shape arithmetic
 
 Convolution and pooling preserve a leading channel axis, but their admissible paddings differ.
-`inferConvDims` checks the convolution parameters axis by axis and computes the output extents.
-`planPool` checks a pooling window, and `PoolPlan.outShape` computes its output shape with
-`Pool.outSpatial`.
+`inferConvOutSpatial` checks the convolution parameters axis by axis and computes the output
+extents. `planPool` checks a pooling window, and `PoolPlan.outShape` computes its output shape with
+`Shape.Window.poolOutputSpatial`.
 -/
 
 /-- Infer dilated convolution dimensions from one parameter per spatial axis. -/
-def inferConvDims (tag : String) (axisNames : List String)
+def inferConvOutSpatial (tag : String) (axisNames : List String)
     (inputs kernels strides dilations paddingBefore paddingAfter : List Nat) :
     Except String (List Nat) :=
   go axisNames inputs kernels strides dilations paddingBefore paddingAfter
@@ -260,7 +251,7 @@ where
           s!"{tag}: {axis} window does not fit padded input: input={input}, \
             padding=({low}, {high}), effectiveKernel={effective}"
       let rest ← go axes inputs kernels strides dilations lows highs
-      pure (Shape.slidingWindowOutDimDilated input kernel stride dilation low high :: rest)
+      pure (Shape.windowCount input kernel stride dilation low high :: rest)
     | _, _, _, _, _, _, _ =>
       throw s!"{tag}: spatial metadata ranks must agree"
 
@@ -284,9 +275,10 @@ namespace PoolPlan
 
 /-- Output shape computed by a validated pooling plan. -/
 def outShape {config : WindowConfig} {parent : Shape} (plan : PoolPlan config parent) : Shape :=
-  plan.leading ++
-    Tensor.to (Pool.outSpatial plan.spatial config.kernel config.stride config.padding)
-      (List Nat)
+  let window : Shape.Window config.spatialRank :=
+    { kernel := config.kernel.getScalar, stride := config.stride.getScalar
+      padLow := config.padding.getScalar }
+  plan.leading ++ Tensor.to (window.poolOutputSpatial plan.spatial) (List Nat)
 
 end PoolPlan
 
@@ -331,7 +323,7 @@ def inferWindowOutShape (tag : String) (config : WindowConfig) (parent : Shape) 
   pure plan.outShape
 
 /-- Infer the output shape for the full parameterized convolution configuration. -/
-def inferConvConfigOutShape (tag : String) (config : ConvConfig) (parent : Shape) :
+def inferConvOutShape (tag : String) (config : ConvConfig) (parent : Shape) :
     Except String Shape := do
   checkPositive tag "inChannels" config.inChannels
   checkPositive tag "outChannels" config.outChannels
@@ -353,7 +345,7 @@ def inferConvConfigOutShape (tag : String) (config : ConvConfig) (parent : Shape
         the {inputs.length} spatial axes after channel axis {config.channelAxis}"
   let axisNames :=
     (List.range config.spatialRank).map fun axis => s!"axis {config.channelAxis + 1 + axis}"
-  let outputs ← inferConvDims tag axisNames inputs
+  let outputs ← inferConvOutSpatial tag axisNames inputs
     (Tensor.to config.kernel (List Nat))
     (Tensor.to config.stride (List Nat))
     (Tensor.to config.dilation (List Nat))

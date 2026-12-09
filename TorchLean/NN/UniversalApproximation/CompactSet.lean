@@ -28,7 +28,9 @@ Other results:
   reals.
 - `approx_of_mem_coordSubalg`: every coordinate polynomial (element of `coordSubalg`) on a
   compact set `K` is uniformly approximable by a 2-layer ReLU MLP.
-- `relu_mul_coord_box`: for `M > 0`, the coordinate product `x_i * x_j`
+- `approx_selectCoords`: a network approximating `f` on `[-M, M]^m`, read through a coordinate map
+  `σ : Fin m → Fin n` (`selectLinear`), approximates `x ↦ f (x ∘ σ)` on `[-M, M]^n`.
+- `relu_mul_coord_box`: for `M > 0`, the coordinate product `x_i * x_j`, `i = j` included,
   is uniformly approximable on the box `[-M, M]^n`.
 
 Dependencies:
@@ -64,7 +66,7 @@ theorem mlpEval_append_add {n m k : Nat}
 
 /-- Scale the weights and bias of a scalar output layer by `c`. -/
 noncomputable def scaleOutput {m : Nat} (c : ℝ) (l2 : Linear ℝ m 1) : Linear ℝ m 1 :=
-  { weights := Tensor.matrix (m := 1) (n := m) (fun _ j => c * Tensor.get2 l2.weights 0 j)
+  { weight := Tensor.ofCoordFn fun (_, j, _) => c * Tensor.get2 l2.weight 0 j
     bias := Tensor.ofFn (n := 1) (fun _ => c * extractScalarOutput l2.bias) }
 
 /-- The network output is affine in the output layer, so scaling that layer scales the output. -/
@@ -75,7 +77,7 @@ theorem mlpEval_scaleOutput {n m : Nat} (c : ℝ) (l1 : Linear ℝ n m) (l2 : Li
   classical
   rw [mlpEval_eq_bias_sum (l1 := l1) (l2 := scaleOutput c l2) (x := x),
     mlpEval_eq_bias_sum (l1 := l1) (l2 := l2) (x := x)]
-  simp [scaleOutput, Tensor.matrix, Tensor.get2, extractScalarOutput, Tensor.ofFn,
+  simp [scaleOutput, extractScalarOutput, Tensor.ofFn,
     mul_add, Finset.mul_sum, mul_assoc]
 
 /-! ## Uniform approximation of continuous maps on `K`
@@ -260,7 +262,6 @@ theorem prod_sgn_comp {d : Nat} (p : Fin d → Fin d) (ε : Fin d → Bool) :
       (Finset.univ.prod fun j : Fin d => (sgn (ε j)) ^ (fiberCount (d := d) p j)) := by
     -- Each inner product is a constant product, hence a power by the fiber card.
     simp [fiberCount, Finset.prod_const]
-  -- Combine.
   simpa [hpow, fiberCount] using hfib.symm
 
 /--
@@ -312,7 +313,6 @@ theorem signCoeff_eq_prod_sum_pow {d : Nat} (p : Fin d → Fin d) :
     simpa using
       (Fintype.prod_sum (ι := Fin d) (κ := fun _ : Fin d => Bool)
         (f := fun j b => (sgn b) ^ (fiberCount (d := d) p j + 1))).symm
-  -- Put it together.
   simp [hrewrite, hfactor]
 
 /--
@@ -322,7 +322,6 @@ theorem signCoeff_eq_ite_odd {d : Nat} (p : Fin d → Fin d) :
     signCoeff (d := d) p =
       if (∀ j : Fin d, Odd (fiberCount (d := d) p j)) then (2 : ℝ) ^ d else 0 := by
   classical
-  -- Use the product-of-sums form.
   rw [signCoeff_eq_prod_sum_pow (d := d) p]
   by_cases hall : ∀ j : Fin d, Odd (fiberCount (d := d) p j)
   · -- Each factor is `2` since `fiberCount j + 1` is even.
@@ -468,16 +467,13 @@ theorem polarization_prod {d : Nat} (u : Fin d → ℝ) :
       (fun p : (Fin d → Fin d) =>
         if Function.Bijective p then (2 : ℝ) ^ d * (∏ i : Fin d, u i) else 0) (fun p => ?_)
     by_cases hb : Function.Bijective p
-    · -- bijective case: both sides collapse to the same constant.
+    · -- Bijective case: both sides are the same constant.
       have hprod : (∏ i : Fin d, u (p i)) = ∏ i : Fin d, u i := by
         simpa using (Function.Bijective.prod_comp (e := p) hb (g := u))
-      -- left side
       rw [signCoeff_eq_ite_bijective (d := d) p, ite_eq_left hb]
-      -- right side
       rw [ite_eq_left hb]
-      -- rewrite the `u`-product and commute.
       simp [hprod, mul_comm]
-    · -- non-bijective: `signCoeff = 0` and the RHS is `0`.
+    · -- Non-bijective case: `signCoeff = 0` and the right side is `0`.
       rw [signCoeff_eq_ite_bijective (d := d) p, ite_eq_right hb]
       rw [ite_eq_right hb]
       simp
@@ -515,7 +511,6 @@ theorem polarization_prod {d : Nat} (u : Fin d → ℝ) :
           := by
       rw [← Fintype.card_subtype]
       exact hcard_bij
-    -- conclude by casting the card equality
     calc
       (∑ p : (Fin d → Fin d), if Function.Bijective p then (1 : ℝ) else 0)
           = ((Finset.univ.filter fun p : (Fin d → Fin d) => Function.Bijective p).card : ℝ) := hsum
@@ -564,12 +559,53 @@ end Polarization
 
 /-! ## Compact domains: boxes and linear forms -/
 
-/--
-Coordinate multiplication on the box `[-M,M]^n`: for `M > 0` and indices `i j : Fin n`, the map
-`x ↦ x_i * x_j` is uniformly approximable on `boxN n M` by a single-hidden-layer ReLU MLP.
+/-- The first layer `l1` read through the coordinate map `σ`: the weight of input coordinate `k`
+is the sum of the weights of `l1` at the coordinates `c` with `σ c = k`, so coordinates that `σ`
+repeats add their weights (`mlpEval_selectLinear`). -/
+noncomputable def selectLinear {m n hidDim : ℕ} (σ : Fin m → Fin n) (l1 : Linear ℝ m hidDim) :
+    Linear ℝ n hidDim :=
+  { weight := Tensor.ofCoordFn fun (r, k, _) =>
+      ∑ c, if σ c = k then Tensor.get2 l1.weight r c else 0
+    bias := l1.bias }
 
-The network is the two-input product network of `relu_mul_box` with a
-first layer that reads coordinates `i` and `j`.
+/-- The coordinates `x (σ c)` of `x`, in the order of `c`. -/
+noncomputable def selectCoords {m n : ℕ} (σ : Fin m → Fin n) (x : Tensor ℝ [n]) : Tensor ℝ [m] :=
+  Tensor.ofFn fun c => Tensor.getScalar x (σ c)
+
+/-- For every coordinate map `σ`, the network with first layer `selectLinear σ l1` computes the
+network of `l1` on the coordinates that `σ` selects. -/
+theorem mlpEval_selectLinear {m n hidDim : ℕ} (σ : Fin m → Fin n) (l1 : Linear ℝ m hidDim)
+    (l2 : Linear ℝ hidDim 1) (x : Tensor ℝ [n]) :
+    mlpEval (selectLinear σ l1) l2 x = mlpEval l1 l2 (selectCoords σ x) := by
+  have hlinear :
+      Linear.forward (selectLinear σ l1) x = Linear.forward l1 (selectCoords σ x) := by
+    apply Tensor.ext_vector
+    intro r
+    simp only [Linear.forward, Tensor.getScalar_add, Tensor.getScalar_contract_matvec_eq_sum]
+    simp [selectLinear, selectCoords, Tensor.ofFn, Tensor.get2]
+    simp only [Finset.sum_mul, ite_mul, zero_mul]
+    rw [Finset.sum_comm]
+    simp
+  simp only [mlpEval, MLP.forward_def, hlinear]
+
+/-- An approximation of `f` on the box `[-M, M]^m` gives one of `f` on the coordinates that `σ`
+selects, on the box `[-M, M]^n`, with the same accuracy and hidden width. -/
+theorem approx_selectCoords {m n hidDim : ℕ} {M ε : ℝ} (σ : Fin m → Fin n)
+    (f : Tensor ℝ [m] → ℝ) (l1 : Linear ℝ m hidDim) (l2 : Linear ℝ hidDim 1)
+    (happ : ∀ y ∈ boxN m M, |f y - mlpEval l1 l2 y| < ε) :
+    ∀ x ∈ boxN n M, |f (selectCoords σ x) - mlpEval (selectLinear σ l1) l2 x| < ε := by
+  intro x hx
+  rw [mlpEval_selectLinear]
+  refine happ _ fun c => ?_
+  simpa [selectCoords, Tensor.ofFn] using hx (σ c)
+
+/--
+Coordinate multiplication on the box `[-M,M]^n`: for `M > 0` and indices `i j : Fin n`, equal or
+not, the map `x ↦ x_i * x_j` is uniformly approximable on `boxN n M` by a single-hidden-layer
+ReLU MLP.
+
+The network is the two-input product network of `relu_mul_box` read through the coordinate map
+`![i, j]` (`approx_selectCoords`).
 -/
 theorem relu_mul_coord_box
     {n : Nat} {M : ℝ} (hM : 0 < M) (i j : Fin n) :
@@ -577,33 +613,10 @@ theorem relu_mul_coord_box
       ∀ x ∈ boxN n M,
         |(Tensor.getScalar x i * Tensor.getScalar x j) -
           mlpEval (n := n) (hidDim := hidDim) l1 l2 x| < ε := by
-  classical
   intro ε hε
   obtain ⟨hidDim, l1, l2, happ⟩ := relu_mul_box hM ε hε
-  -- Feed coordinates `i,j` to the existing two-input network. The weights add when `i = j`.
-  let l1Coord : Linear ℝ n hidDim :=
-    { weights := Tensor.matrix fun r k =>
-        Tensor.get2 l1.weights r 0 * (Pi.single i 1 : Fin n → ℝ) k +
-          Tensor.get2 l1.weights r 1 * (Pi.single j 1 : Fin n → ℝ) k
-      bias := l1.bias }
-  refine ⟨hidDim, l1Coord, l2, ?_⟩
-  intro x hx
-  let y : Tensor ℝ [2] := Tensor.ofFn fun k =>
-    if k = 0 then Tensor.getScalar x i else Tensor.getScalar x j
-  have hy : y ∈ boxN 2 M := by
-    change ∀ k : Fin 2, Tensor.getScalar y k ∈ Set.Icc (-M) M
-    simpa [Fin.forall_fin_two, y, Tensor.ofFn] using And.intro (hx i) (hx j)
-  have hlinear : Linear.forward l1Coord x = Linear.forward l1 y := by
-    apply Tensor.ext_vector
-    intro r
-    simp only [Linear.forward, Tensor.getScalar_add,
-      Tensor.getScalar_contract_matVec_eq_sum]
-    simp [l1Coord, y, Tensor.matrix, Tensor.ofFn, Tensor.get2, Pi.single_apply,
-      add_mul, Finset.sum_add_distrib, Fin.sum_univ_two]
-  have heval : mlpEval l1Coord l2 x = mlpEval l1 l2 y := by
-    simp only [mlpEval, MLP.forward_def, hlinear]
-  rw [heval]
-  simpa [mulFun, y, Tensor.ofFn] using happ y hy
+  refine ⟨hidDim, selectLinear ![i, j] l1, l2, fun x hx => ?_⟩
+  simpa [mulFun, selectCoords, Tensor.ofFn] using approx_selectCoords ![i, j] mulFun l1 l2 happ x hx
 
 -- ---------------------------------------------------------------------------
 -- Next building block: approximating `u ↦ u^d` on bounded intervals
@@ -617,7 +630,7 @@ The proof applies `relu_Icc` with the Lipschitz constant
 -/
 theorem relu_pow_Icc {R : ℝ} (hR : 0 < R) (d : ℕ) :
     ∀ ε > 0, ∃ (hidDim : ℕ) (l1 : Linear ℝ 1 hidDim) (l2 : Linear ℝ hidDim 1),
-      ∀ x ∈ Set.Icc (-R) R, |x ^ d - mlpEvalScalar hidDim l1 l2 x| < ε := by
+      ∀ x ∈ Set.Icc (-R) R, |x ^ d - mlpEval l1 l2 (Tensor.singleton x)| < ε := by
   -- The 1D theorem needs a positive Lipschitz constant, so enlarge `d * R ^ (d - 1)` to at
   -- least `1`.
   have hLip : ∀ x ∈ Set.Icc (-R) R, ∀ y ∈ Set.Icc (-R) R,
@@ -648,15 +661,15 @@ variable {n : Nat} (K : Set (Tensor ℝ [n])) [CompactSpace K]
 
 omit [CompactSpace K] in
 /-- The linear form `x ↦ w ⋅ x` as a continuous map on the set `K`. -/
-noncomputable def linFormC (w : Fin n → ℝ) : C(K, ℝ) :=
+noncomputable def linearForm (w : Fin n → ℝ) : C(K, ℝ) :=
   ∑ i : Fin n, w i • coord (K := K) i
 
 omit [CompactSpace K] in
-/-- Evaluate `linFormC` as the dot product `w ⋅ x` on the underlying tensor vector. -/
-theorem linFormC_apply (w : Fin n → ℝ) (x : K) :
-    linFormC K w x = w ⬝ᵥ x.1.getScalar := by
+/-- Evaluate `linearForm` as the dot product `w ⋅ x` on the underlying tensor vector. -/
+theorem linearForm_apply (w : Fin n → ℝ) (x : K) :
+    linearForm K w x = w ⬝ᵥ x.1.getScalar := by
   classical
-  simp only [linFormC, coord, dotProduct, ContinuousMap.sum_apply,
+  simp only [linearForm, coord, dotProduct, ContinuousMap.sum_apply,
     ContinuousMap.smul_apply, smul_eq_mul]
   apply Finset.sum_congr rfl
   intro i _
@@ -664,32 +677,33 @@ theorem linFormC_apply (w : Fin n → ℝ) (x : K) :
   rw [Tensor.vectorEquiv_apply]
 
 /-- On compact `K`, the ridge function `x ↦ (w ⋅ x)^d` is uniformly approximable by a 2-layer ReLU
-MLP: the 1D power approximation on `[-R,R]`, with `R = max 1 ‖linFormC K w‖`, lifted through `w`. -/
-theorem approx_pow_linFormC (w : Fin n → ℝ) (d : ℕ) :
-    Approx (n := n) K ((linFormC K w) ^ d) := by
+MLP: the 1D power approximation on `[-R,R]`, with `R = max 1 ‖linearForm K w‖`, lifted through `w`.
+-/
+theorem approx_pow_linearForm (w : Fin n → ℝ) (d : ℕ) :
+    Approx (n := n) K ((linearForm K w) ^ d) := by
   intro ε hε
-  let R : ℝ := max 1 ‖linFormC K w‖
-  have hR : 0 < R := lt_of_lt_of_le zero_lt_one (le_max_left 1 ‖linFormC K w‖)
+  let R : ℝ := max 1 ‖linearForm K w‖
+  have hR : 0 < R := lt_of_lt_of_le zero_lt_one (le_max_left 1 ‖linearForm K w‖)
   rcases relu_pow_Icc (R := R) hR d ε hε with ⟨hidDim, l1, l2, hpow⟩
   let l1' : Linear ℝ n hidDim := liftScalarLayer1 (n := n) l1 w 0
   refine ⟨hidDim, l1', l2, ?_⟩
   intro x
-  have hxR : linFormC K w x ∈ Set.Icc (-R) R := by
-    have habs : |linFormC K w x| ≤ ‖linFormC K w‖ := by
-      simpa using (ContinuousMap.norm_coe_le_norm (linFormC K w) x)
-    have habsR : |linFormC K w x| ≤ R := le_trans habs (le_max_right 1 ‖linFormC K w‖)
+  have hxR : linearForm K w x ∈ Set.Icc (-R) R := by
+    have habs : |linearForm K w x| ≤ ‖linearForm K w‖ := by
+      simpa using (ContinuousMap.norm_coe_le_norm (linearForm K w) x)
+    have habsR : |linearForm K w x| ≤ R := le_trans habs (le_max_right 1 ‖linearForm K w‖)
     exact (abs_le).1 habsR
   have hpowx :
-      |(linFormC K w x) ^ d - mlpEvalScalar hidDim l1 l2 (linFormC K w x)| < ε :=
-    hpow (linFormC K w x) hxR
+      |(linearForm K w x) ^ d - mlpEval l1 l2 (Tensor.singleton (linearForm K w x))| < ε :=
+    hpow (linearForm K w x) hxR
   have hlift :
       mlpEval (n := n) (hidDim := hidDim) l1' l2 x.1
         =
-      mlpEvalScalar hidDim l1 l2 (w ⬝ᵥ x.1.getScalar) := by
+      mlpEval l1 l2 (Tensor.singleton (w ⬝ᵥ x.1.getScalar)) := by
     simpa [l1'] using
       (mlpEval_liftScalarLayer (n := n) (hidDim := hidDim) l1 l2 w 0 x.1)
-  have hdot : w ⬝ᵥ x.1.getScalar = linFormC K w x :=
-    (linFormC_apply (K := K) (w := w) (x := x)).symm
+  have hdot : w ⬝ᵥ x.1.getScalar = linearForm K w x :=
+    (linearForm_apply (K := K) (w := w) (x := x)).symm
   -- rewrite the approximator in terms of the lifted network.
   simpa [hlift, hdot] using hpowx
 
@@ -725,7 +739,7 @@ the map `x ↦ ∏ i, x_{idx i}` (a product of coordinate maps on `K`) is unifor
 2-layer ReLU MLP.
 
 By `polarization_prod` the product is `1 / (2^d * Nat.factorial d)` times a signed sum of `d`-th
-powers of linear forms, and each power is approximable by `approx_pow_linFormC`.
+powers of linear forms, and each power is approximable by `approx_pow_linearForm`.
 -/
 theorem approx_coordProd_fin {d : Nat} (idx : Fin d → Fin n) :
     Approx (n := n) K (∏ i : Fin d, coord (K := K) (idx i)) := by
@@ -743,7 +757,7 @@ theorem approx_coordProd_fin {d : Nat} (idx : Fin d → Fin n) :
   -- Define the polarization RHS as a continuous map.
   let term : (Fin d → Bool) → C(K, ℝ) :=
     fun ε =>
-      (signedProd (d := d) ε) • ((linFormC K (wSigned (n := n) idx ε)) ^ d)
+      (signedProd (d := d) ε) • ((linearForm K (wSigned (n := n) idx ε)) ^ d)
   let rhs : C(K, ℝ) := (1 / C) • (∑ ε : (Fin d → Bool), term ε)
 
   have hrhs_eq :
@@ -761,7 +775,7 @@ theorem approx_coordProd_fin {d : Nat} (idx : Fin d → Fin n) :
             (signedSum (d := d) ε
               (fun i : Fin d => Tensor.getScalar x.1 (idx i))) ^ d := by
       -- evaluate `term` and rewrite the lifted linear form as the signed sum.
-      simp [term, linFormC_apply (K := K), dot_wSigned_eq_signedSum (n := n) (idx := idx)]
+      simp [term, linearForm_apply (K := K), dot_wSigned_eq_signedSum (n := n) (idx := idx)]
     -- Cancel the constant `C` using `hpol`.
     have : (rhs x) = (∏ i : Fin d, coord (K := K) (idx i) x) := by
       -- unfold the scalings, use `hpol`, and simplify.
@@ -790,15 +804,14 @@ theorem approx_coordProd_fin {d : Nat} (idx : Fin d → Fin n) :
     have happ_term : ∀ ε : (Fin d → Bool), Approx (n := n) K (term ε) := by
       intro ε
       -- Approximate the `d`-th power of the linear form, then scale by `signedProd ε`.
-      have hp : Approx (n := n) K ((linFormC K (wSigned (n := n) idx ε)) ^ d) :=
-        approx_pow_linFormC (K := K) (w := wSigned (n := n) idx ε) d
+      have hp : Approx (n := n) K ((linearForm K (wSigned (n := n) idx ε)) ^ d) :=
+        approx_pow_linearForm (K := K) (w := wSigned (n := n) idx ε) d
       simpa [term] using (Approx.smul (n := n) (K := K) (c := signedProd (d := d) ε) (f := _) hp)
     -- sum the terms, then scale by `1/C`.
     have happ_sum : Approx (n := n) K (∑ ε : (Fin d → Bool), term ε) :=
       Approx.sum_fintype (n := n) (K := K) (f := term) happ_term
     simpa [rhs] using (Approx.smul (n := n) (K := K) (c := (1 / C)) (f := _) happ_sum)
 
-  -- finish
   simpa [hrhs_eq] using happ_rhs
 
 /--
@@ -817,7 +830,6 @@ theorem approx_coordProd {ι : Type} [Fintype ι] (idx : ι → Fin n) :
       (∏ i : ι, coord (K := K) (idx i))
         =
       (∏ j : Fin d, coord (K := K) (idx (e.symm j))) := by
-    -- `Fintype.prod_equiv` is the cleanest way to reindex the product.
     refine Fintype.prod_equiv e
       (fun i : ι => coord (K := K) (idx i))
       (fun j : Fin d => coord (K := K) (idx (e.symm j))) ?_

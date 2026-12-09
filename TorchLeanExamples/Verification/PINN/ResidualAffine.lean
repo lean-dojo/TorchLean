@@ -9,11 +9,12 @@ module
 public import TorchLean.Verify.CROWN.Op.ExecCROWN
 
 /-!
-# ResidualAffine
+# Affine Bounds for PDE Residuals
 
 Affine relaxations for assembling PDE residual bounds: CROWN bounds on the network output `u(x)`,
-from the box of every node (`crownUBoundsNodewise`) or from one objective
-(`crownUBoundsBackward`), on the network's graph of registered operators.
+from the box of every node (`crownOutputBoundsNodewise`) or from one objective
+(`crownUBoundsBackward`), on the network's graph of registered operators. The output must have one
+entry; its bounds are that entry's, read exactly.
 
 References:
 - CROWN / DeepPoly-style affine bounds: `https://arxiv.org/abs/1811.00866`
@@ -23,45 +24,37 @@ References:
 @[expose] public section
 
 
-namespace TorchLean.Examples.PINN
+namespace TorchLeanExamples.Verification.PINN.ResidualAffine
+open TorchLean
 
 open CROWN
 open Graph
 open TorchLean.Tensor
 
-/-- CROWN bounds for the scalar output `u` (or the sum of outputs) of the graph `G` with payload
-`P` from the box `xB` at its input: the output's box in full CROWN (`Op.crownBoxes`: each node's
-box within its backward affine bounds on the input box), from the interval table `ibp`. -/
-def crownUBoundsNodewise (G : IR.Graph) (P : IR.Payload Float) (xB : FlatBox Float)
-    (ibp : Array (Option (FlatBox Float))) : Option (Float × Float) :=
-  let result : Except String (FlatBox Float) := do
-    let some inputId := Op.inputId? G 0 | throw "the graph has no input 0"
-    Op.outputBox? G
-      (Op.crownBoxes G P { inputId, inputDim := xB.dim } (Op.inputSeeds G [xB]) ibp xB) 0
+/-- CROWN bounds for the scalar output `u` of the graph `G` with payload `P` from the box `xB` at
+its input: the output's box in full CROWN (`Op.IntervalTable.crown`: each node's box within its
+backward affine bounds on the input box) over the table `T` built from `xB`, read as a scalar
+(`FlatBox.toScalarBox`). None when there is no box or the output has more than one entry. -/
+def crownOutputBoundsNodewise {G : IR.Graph} {P : IR.Payload Float} {xB : FlatBox Float}
+    (T : Op.IntervalTable G P xB) : Option (Float × Float) :=
+  let result : Except String (Box Float .scalar) := do
+    BoundRun.outputBox G (← T.crown).boxes >>= FlatBox.toScalarBox
   match result with
-  | .ok outB =>
-      let ulo := Tensor.sum outB.lo
-      let uhi := Tensor.sum outB.hi
-      some (ulo, uhi)
+  | .ok outB => some (outB.lo.item, outB.hi.item)
   | .error _ => none
 
-/-- Objective-dependent (backward/dual) CROWN bounds for the scalar output `u` (or the sum of
-outputs) of the graph `G` with payload `P` from the box `xB` at its input and the interval table
-`ibp`. -/
-def crownUBoundsBackward (G : IR.Graph) (P : IR.Payload Float) (xB : FlatBox Float)
-    (ibp : Array (Option (FlatBox Float))) : Option (Float × Float) :=
-  let outDim : Nat :=
-    match Op.outputBox? G ibp 0 with
-    | .ok B => B.dim
-    | .error _ => 0
-  let objV : Tensor Float [outDim] := Tensor.full (α := Float) [outDim] 1.0
-  let obj : FlatTensor Float := { n := outDim, v := objV }
-  match Op.backwardObjectiveBox? G P ibp xB 0 obj with
-  | .ok outB =>
-      let ulo := Tensor.sum outB.lo
-      let uhi := Tensor.sum outB.hi
-      some (ulo, uhi)
+/-- Objective-dependent (backward/dual) CROWN bounds for the scalar output `u` of the graph `G`
+with payload `P` from the box `xB` at its input, over the table `T` built from `xB`: the objective
+`1` on graph output `0`, whose interval box must have one entry (`FlatBox.toScalarBox`). None when
+there is no box or the output has more than one entry. -/
+def crownUBoundsBackward {G : IR.Graph} {P : IR.Payload Float} {xB : FlatBox Float}
+    (T : Op.IntervalTable G P xB) : Option (Float × Float) :=
+  let result : Except String (Box Float .scalar) := do
+    let _ ← BoundRun.outputBox G T.boxes >>= FlatBox.toScalarBox
+    Op.backwardObjectiveBox? T ⟨1, Tensor.full [1] 1.0⟩ >>= FlatBox.toScalarBox
+  match result with
+  | .ok outB => some (outB.lo.item, outB.hi.item)
   | .error _ => none
 
 
-end TorchLean.Examples.PINN
+end TorchLeanExamples.Verification.PINN.ResidualAffine

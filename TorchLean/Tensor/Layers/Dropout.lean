@@ -23,7 +23,7 @@ every entry at `p = 0` (even where `u = 0`) and none at a NaN `p`.
   exactly for `1/2 ≤ p ≤ 1` and rounds once otherwise. A dropped entry is `x * 0`, a NaN at an
   infinite or NaN `x` and `-0` at a negative one. Every entry is `+0` when `p ≥ 1`, so `p = 1`
   keeps nothing. A NaN `p` is not at least one, so the entries the mask keeps are NaN, and the
-  layers refuse a NaN `p` and a `p` outside `[0, 1]`.
+  layers reject a NaN `p` and a `p` outside `[0, 1]`.
 - The backward map sends the cotangent `g` to `Dropout.masked p mask g`. Neither `p` nor the mask
   receives a gradient.
 
@@ -51,7 +51,7 @@ variable {α : Type} [Storage α] [Context α]
 is `x / (1 - p)`, one division, and a dropped entry is `x * 0`. When `p ≥ 1` the result is the
 constant `+0` tensor, so an infinite or NaN `x` gives no NaN there. -/
 def Dropout.masked {s : Shape} (p : α) (mask : Tensor Bool s) (x : Tensor α s) : Tensor α s :=
-  if Context.geBool p 1 then Tensor.full s 0 else
+  if Context.isAtLeast p 1 then Tensor.full s 0 else
     zipWith (fun xi keep => if keep then xi / ((1 : α) - p) else xi * 0) x mask
 
 end TorchLean

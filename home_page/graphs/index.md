@@ -7,16 +7,27 @@ title: Graphs
   <a class="secondary-link" href="{{ '/performance/' | relative_url }}">View build performance</a>
 </div>
 
-When I change a Lean module, I usually want to know what else will need a rebuild.
-Search for the module below to see what it imports and which modules import it.
-External imports such as FloatLib appear by name.
+This page describes TorchLean's module structure through its import graph: each Lean module and
+the modules it imports directly. The [import graph]({{ '/importgraph/' | relative_url }}) draws the
+four libraries `TorchLean.Tensor`, `TorchLean.CUDA`, `TorchLean.NN` and `TorchLean.Verify` from the
+built modules. The explorer below covers every Lean file in the repository, including the examples,
+the tests and the guide's chapters. Following the importers of a file from module to module shows
+which modules a change to it can affect. Modules from other packages, such as FloatLib and
+Mathlib, appear by name.
+
+The explorer's data comes from `scripts/checks/dependency_audit.py`, which reads the import header
+of each file without elaborating it. The same script, run by the lint step, checks that imports go
+in one direction, `TorchLean.Tensor` < `TorchLean.CUDA` < `TorchLean.NN` < `TorchLean.Verify` <
+`TorchLeanExamples` < `TorchLeanTest`: no module imports one from a later library.
 
 <div class="dep-dashboard" id="dep-dashboard">
   <section class="dep-panel dep-summary graph-overview">
     <div>
       <h2>Import Graph</h2>
       <p class="dep-panel-intro">
-        Each edge means that one Lean module directly imports another.
+        An edge is one direct <code>import</code> in a Lean file. Re-export edges are
+        <code>public import</code>s. The longest chain counts edges between the repository's own
+        modules and leaves out the test-suite and verification-CLI entry points.
       </p>
     </div>
     <div class="dep-stat-grid" id="dep-summary-cards">
@@ -27,7 +38,9 @@ External imports such as FloatLib appear by name.
   <section class="dep-panel">
     <h2>Source Snapshot</h2>
     <p class="dep-panel-intro">
-      These counts come from TorchLean's Lean source, including tests and guide chapters.
+      Counts over every Lean file in the repository, with comments and strings masked before
+      declaration headers are matched. They indicate the size of the code base; they are not a
+      count of proved results.
     </p>
     <div class="dep-stat-grid" id="dep-code-cards">
       <div class="dep-loading">Loading source statistics…</div>
@@ -51,7 +64,9 @@ External imports such as FloatLib appear by name.
       </label>
     </div>
     <div class="dep-mini-note">
-      Click a module to see its direct imports and direct importers.
+      The area filters keep the modules of one area, such as <code>TorchLean.NN</code>, or the
+      modules that import from one. Select a module to list its direct imports and the modules
+      that import it directly, with the file and line of each <code>import</code>.
     </div>
     <div class="dep-two-col">
       <div>

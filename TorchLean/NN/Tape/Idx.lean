@@ -12,8 +12,8 @@ public import TorchLean.NN.TypedGraph.Idx
 # Lemmas on typed context indices
 
 The context indices `Idx` and their tensor selection `TensorPack.getIdx` are defined in
-`TorchLean.NN.TypedGraph.Idx`. This module proves their extensionality and that
-selection commutes with shape-preserving pack maps.
+`TorchLean.NN.TypedGraph.Idx`. This module proves their extensionality and that selection commutes
+with shape-preserving pack maps.
 
 ## Main declarations
 
@@ -27,7 +27,7 @@ namespace TorchLean
 
 /-- Two typed indices with the same position are equal. -/
 @[ext] theorem Idx.ext {Γ : List Shape} {s : Shape} {a b : Idx Γ s}
-    (h : a.i = b.i) : a = b := by
+    (h : a.pos = b.pos) : a = b := by
   cases a
   cases b
   cases h

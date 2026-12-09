@@ -12,23 +12,22 @@ public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
 
 `#roundoff_coverage` runs `roundoff` on the value of `TorchLean.Tensor.reduce` for each reduction,
 of `TorchLean.Tensor.scatter` for each way of combining updates, of the pullback of a broadcast at a
-placement `TorchLean.Tensor.reduceBroadcast` and of the general contraction
+placement `TorchLean.Tensor.broadcastBackward` and of the general contraction
 `TorchLean.Tensor.contract`, at a coordinate of the result. Shapes, axes and every other parameter
 are variables, so each theorem holds at every axis and rank. Each route is analyzed for the
 configured scalar of an arbitrary format, for native `Float32` and for the rounded reals
-`FP32`. The theorems are declared in the namespace
-`TorchLean.Coverage.TensorOperations`, which every module under
-`TorchLean/Verify/Coverage/TensorOperations/` shares.
+`Rounded .binary32`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 -/
 
 public section
 
-namespace TorchLean.Coverage.TensorOperations
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
 #roundoff_coverage
-  reduction := Tensor.reduce, Tensor.scatter, Tensor.reduceBroadcast
+  reduction := Tensor.reduce, Tensor.scatter, Tensor.broadcastBackward
   contraction := Tensor.contract
 
-end TorchLean.Coverage.TensorOperations
+end TorchLean

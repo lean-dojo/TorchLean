@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Reduce.Order
+public import TorchLean.Tensor.Reduce.ReduceOrder
 public import TorchLean.Verify.Floats.IEEE754.Reductions
 
 /-!
@@ -23,10 +23,13 @@ an IEEE descriptor:
 - `abs_fold_pairwise_sub_le`: for `pairwise` the depth is at most `⌈log₂ (n + 1)⌉`. The left fold
   has depth `n`, the exponent of `evalSum_enclosure`.
 
-Every entry of `reduceIn order .sum`, `sumIn`, `contractIn`, `poolSumIn` and `scanIn order (· + ·)`
-is such a fold from zero, so the bound holds entrywise for each of them. The leaves of a
-contraction are its rounded products, so there the bound is relative to the exact sum of those
-products, as for `exactSumDot`. Products, maxima and minima have no bound here.
+Every entry of `Tensor.reduce .sum`, `Tensor.contract`, `Tensor.poolSum` and `Tensor.cumsum` in
+an order `order` is such a fold from zero (`reduce_sum_apply_eq_fold`, `contract_apply_eq_fold`,
+`poolSum_eq_fold` and `cumsum_eq_scan` in `TorchLean/Tensor/Reduce/Order.lean`), and so is
+`Tensor.sum`, the one entry of the sum over every axis, so the bound holds entrywise for each of
+them. The leaves of a contraction are its rounded products, so there the bound is relative to the
+exact sum of those products, as for the leaf map `mulLeaf`. Products, maxima and minima have no
+bound here.
 -/
 
 @[expose] public section
@@ -51,8 +54,7 @@ omit [ExecFloat.ModelCodec plan (Model format) code] in
 `some i`. -/
 theorem fold_add_eq_evalSum [ExecFloat.Add (Configured.Family format code plan)]
     (order : ReduceOrder) (n : Nat) (start : Value) (value : Fin n → Value) :
-    order.fold n (· + ·) start value = evalSum ((order.tree n).map (·.elim start value)) := by
-  simp only [ReduceOrder.fold, evalSum, ReductionTree.eval_map]
+    order.fold n (· + ·) start value = evalSum (·.elim start value) (order.tree n) :=
   rfl
 
 /-- A finite ordered sum in an IEEE format, in an order that covers `n` entries with a tree of
@@ -68,14 +70,13 @@ theorem abs_fold_add_sub_le [cap : ExecFloat.Add (Configured.Family format code 
       ((1 + Model.unitRoundoffAt format) ^ (order.tree n).depth - 1) *
         (|(toModel start).toReal| + ∑ i, |(toModel (value i)).toReal|) := by
   rw [fold_add_eq_evalSum] at hresult ⊢
-  have hsum : ∀ g : Value → ℝ, ((order.tree n).map (·.elim start value)).eval (· + ·) g =
-      g start + ∑ i, g (value i) := by
+  have hsum : ∀ g : Option (Fin n) → ℝ, (order.tree n).eval (· + ·) g =
+      g none + ∑ i, g (some i) := by
     intro g
-    rw [ReductionTree.eval_add_eq_sum, ReductionTree.leaves_map, List.map_map,
-      (List.Perm.map _ hcov).sum_eq, Fin.sum_univ_def]
+    rw [ReductionTree.eval_add_eq_sum, (List.Perm.map _ hcov).sum_eq, Fin.sum_univ_def]
     simp [Function.comp_def]
-  have bound := evalSum_enclosure_depth _ (finiteEvalSumTree_of_isFinite _ hresult hformat) hformat
-  rw [ReductionTree.depth_map, exactSum, hsum, sumAbs, ReductionTree.sumAbs, hsum] at bound
+  have bound := evalSum_enclosure_depth _ (finiteSum_of_isFinite_evalSum _ hresult hformat) hformat
+  rw [exactSum, hsum, sumAbs, ReductionTree.sumAbs, hsum] at bound
   exact bound
 
 /-- A finite pairwise sum of `n` entries in an IEEE format is within

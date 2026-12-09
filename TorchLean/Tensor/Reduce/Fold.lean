@@ -12,7 +12,7 @@ public import TorchLean.Tensor.Operations
 # Public Tensor Reductions
 
 `Tensor.maxAbsDiff` is the largest absolute entrywise difference. `Tensor.sum`, `Tensor.mean`
-and `Tensor.meanSquaredError` are in `TorchLean/Tensor/Reduce.lean`, and the row-major fold
+and `Tensor.mseLoss` are in `TorchLean/Tensor/Reduce.lean`, and the row-major fold
 `Tensor.foldl` is in `TorchLean/Tensor/Rep.lean`.
 -/
 

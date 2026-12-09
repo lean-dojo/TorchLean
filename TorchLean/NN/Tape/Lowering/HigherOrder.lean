@@ -144,7 +144,7 @@ theorem of_get {shapes : List Shape} {directions : Fin n → E} {x : E}
       refine ⟨?_, ih ?_⟩
       · exact h ⟨0, rfl⟩
       · intro s index
-        exact h ⟨index.i.succ, index.h⟩
+        exact h ⟨index.pos.succ, index.get_eq⟩
 
 end JetRelated
 
@@ -194,7 +194,7 @@ theorem map (index : Idx Γ shape) (f : ℝ → ℝ)
   · exact Tensor.contDiff_map hf hg
   · dsimp only
     rw [hvalue]
-    apply Tensor.Rep.ext
+    apply Tensor.ext
     intro i
     simp only [Tensor.map_apply, DualTensor.jet_apply]
     exact (hjet directions _ (Tensor.contDiff_coordinate hg i) x).symm
@@ -217,7 +217,7 @@ theorem zipWith (left right : Idx Γ shape) (f : ℝ → ℝ → ℝ)
   · exact Tensor.contDiff_zipWith hf hg hh
   · dsimp only
     rw [hleft, hright]
-    apply Tensor.Rep.ext
+    apply Tensor.ext
     intro i
     simp only [Tensor.zipWith_apply, DualTensor.jet_apply]
     exact (hjet directions _ _ (Tensor.contDiff_coordinate hg i)

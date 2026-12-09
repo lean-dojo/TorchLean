@@ -246,6 +246,23 @@ theorem batchIndex_linearize : ∀ (S : Shape) {T : Shape}, Shape.CanBroadcastTo
       have hidx : T.length - 1 - S'.length = T.length - (S'.length + 1) := by omega
       rw [hidx]
 
+/-- Along source axis `a`, the coordinate of `S` that right-aligned broadcasting reads at `c`
+(`Tensor.broadcastSource`) has index zero where the extent is one and the index of target axis
+`a + (T.length - S.length)` elsewhere: the coordinate `batchIndex_linearize` takes. -/
+theorem index_broadcastSource_rightAligned {S T : Shape} (h : Shape.CanBroadcastTo S T)
+    (c : T.Coord) :
+    ∀ a < S.length, Shape.Coord.index (Tensor.broadcastSource h.dims h.broadcastDims c) a =
+      if S.getD a 1 = 1 then 0 else Shape.Coord.index c (a + (T.length - S.length)) := by
+  intro a ha
+  have ha' : a < S.rank := by rw [Shape.rank_eq_length]; exact ha
+  have hext : S.extent ⟨a, ha'⟩ = S.getD a 1 := by
+    simp [Shape.extent, List.getD_eq_getElem?_getD, ha]
+  rw [Tensor.broadcastSource, Shape.Coord.index_ofFun, dite_eq_left ha', ← hext]
+  split_ifs
+  · rfl
+  · rw [Fin.val_cast, Shape.Coord.val_get]
+    simp [Shape.CanBroadcastTo.dims, Shape.rank_eq_length]
+
 end IR.MatmulDims
 
 /-- Row-major matrix contraction using the shared broadcast and vector-promotion layout. -/
@@ -275,7 +292,7 @@ theorem Shape.Coord.linearize_matrix (L : Shape) {u v : Nat} (b : L.Coord) (i : 
   ring
 
 /-- The batch, row and column of a row-major index over `batch ++ [u, v]`. -/
-theorem IR.MatmulDims.matrix_indices (batch u v row col : Nat) (hrow : row < u) (hcol : col < v) :
+theorem IR.MatmulDims.rowMajor_div_mod (batch u v row col : Nat) (hrow : row < u) (hcol : col < v) :
     let output := batch * (u * v) + row * v + col
     output / (u * v) = batch ∧ output % (u * v) / v = row ∧ output % v = col := by
   have hsmall : row * v + col < u * v := by
@@ -294,7 +311,8 @@ theorem IR.MatmulDims.matrix_indices (batch u v row col : Nat) (hrow : row < u) 
 
 /-- A flat read of a batched operand at its broadcast batch index, a row and a column is the entry
 of the operand broadcast to the batch shape `L` at that batch coordinate, row and column. -/
-theorem Tensor.flat_read_broadcast {L₁ L : Shape} (h : Shape.CanBroadcastTo L₁ L) {u v : Nat}
+theorem Tensor.getAtOrZero_reshape_batchIndex {L₁ L : Shape}
+    (h : Shape.CanBroadcastTo L₁ L) {u v : Nat}
     (x : Tensor α (L₁ ++ [u, v])) (b : L.Coord) (i : Fin u) (t : Fin v) :
     getAtOrZero (x.reshape [_] (Shape.size_vector _).symm)
         [IR.MatmulDims.batchIndex L₁ L (Coord.linearize b).val * (u * v) +
@@ -304,23 +322,9 @@ theorem Tensor.flat_read_broadcast {L₁ L : Shape} (h : Shape.CanBroadcastTo L�
         ((Coord.appendEquiv L [u, v]).symm (b, i, t, PUnit.unit)) := by
   have hle := h.rank_le
   simp only [Shape.rank_eq_length] at hle
-  let p : L₁.Coord := Shape.Coord.ofFun fun a =>
-    if hi : L₁.extent a = 1 then ⟨0, by omega⟩
-    else Fin.cast ((h.broadcastDims.extent_eq a).resolve_left hi).symm
-      (Shape.Coord.get b (h.dims a))
-  have hp : ∀ a < L₁.length, Shape.Coord.index p a =
-      if L₁.getD a 1 = 1 then 0 else Shape.Coord.index b (a + (L.length - L₁.length)) := by
-    intro a ha
-    have ha' : a < L₁.rank := by rw [Shape.rank_eq_length]; exact ha
-    have hext : L₁.extent ⟨a, ha'⟩ = L₁.getD a 1 := by
-      simp [Shape.extent, List.getD_eq_getElem?_getD, ha]
-    rw [Shape.Coord.index_ofFun, dite_eq_left ha', ← hext]
-    split_ifs
-    · rfl
-    · rw [Fin.val_cast, Shape.Coord.val_get]
-      simp [Shape.CanBroadcastTo.dims, Shape.rank_eq_length]
-  rw [IR.MatmulDims.batchIndex_linearize L₁ h b p hp, ← Coord.linearize_matrix L₁ p i t]
-  refine (getAtOrZero_reshape_toFin x _).trans ?_
+  have hp := IR.MatmulDims.index_broadcastSource_rightAligned h b
+  rw [IR.MatmulDims.batchIndex_linearize L₁ h b _ hp, ← Coord.linearize_matrix L₁ _ i t]
+  refine (getAtOrZero_reshape_linearize x _).trans ?_
   rw [Tensor.broadcast_apply]
   congr 1
   apply Shape.Coord.ext_index
@@ -380,7 +384,7 @@ theorem IR.MatmulDims.matmulFlat_read (dims : MatmulDims)
     (c : (dims.leading ++ [dims.rows, dims.cols]).Coord) :
     getAtOrZero (matmulFlat dims (A.reshape [_] (Shape.size_vector _).symm)
         (B.reshape [_] (Shape.size_vector _).symm)) [(Coord.linearize c).val] =
-      Tensor.batchMatmul hA hB A B c := by
+      (Tensor.batchMatmul hA hB A B) c := by
   obtain ⟨⟨b, i, j, ⟨⟩⟩, hc⟩ :=
     (Coord.appendEquiv dims.leading [dims.rows, dims.cols]).symm.surjective
       c
@@ -396,20 +400,20 @@ theorem IR.MatmulDims.matmulFlat_read (dims : MatmulDims)
     getAtOrZero_eq_getScalar]
   simp only [matmulFlat, Tensor.getScalar_ofFn]
   rw [Coord.linearize_matrix]
-  obtain ⟨hbatch, hrow, hcol⟩ := matrix_indices (Coord.linearize b).val dims.rows dims.cols i.val
+  obtain ⟨hbatch, hrow, hcol⟩ := rowMajor_div_mod (Coord.linearize b).val dims.rows dims.cols i.val
     j.val i.isLt j.isLt
   simp only [MatmulDims.leftIndex, MatmulDims.rightIndex, hbatch, hrow,
     hcol]
   rw [← List.map_coe_finRange_eq_range, List.foldl_map]
-  have hA' := fun t : Fin dims.inner => flat_read_broadcast hA A b i t
-  have hB' := fun t : Fin dims.inner => flat_read_broadcast hB B b t j
+  have hA' := fun t : Fin dims.inner => getAtOrZero_reshape_batchIndex hA A b i t
+  have hB' := fun t : Fin dims.inner => getAtOrZero_reshape_batchIndex hB B b t j
   simp only [hA', hB']
   simp only [Tensor.batchMatmul]
   rw [Tensor.matmulCommonBatch_apply]
   simp only [Equiv.apply_symm_apply]
 
 /-- A flat read of a transported tensor is the flat read of the tensor. -/
-theorem Tensor.flat_read_cast {s t : Shape} (h : s = t) (x : Tensor α s) (index : Nat) :
+theorem Tensor.getAtOrZero_reshape_eqRec {s t : Shape} (h : s = t) (x : Tensor α s) (index : Nat) :
     getAtOrZero ((h ▸ x : Tensor α t).reshape [_] (Shape.size_vector _).symm) [index] =
       getAtOrZero (x.reshape [_] (Shape.size_vector _).symm) [index] := by
   subst h
@@ -417,7 +421,7 @@ theorem Tensor.flat_read_cast {s t : Shape} (h : s = t) (x : Tensor α s) (index
 
 /-- A flat vector over a shape equal to `L` whose entry at the row-major index of each coordinate
 of `L` is the entry of `y` there, reshaped to that shape, is `y`. -/
-theorem Tensor.reshape_eq_of_flat_read {out L : Shape} (ho : out = L) (v : Tensor α [out.size])
+theorem Tensor.reshape_eq_of_getAtOrZero {out L : Shape} (ho : out = L) (v : Tensor α [out.size])
     (y : Tensor α L) (h : ∀ c : Coord L, getAtOrZero v [(Coord.linearize c).val] = y c) :
     v.reshape out (Shape.size_vector _) = Tensor.castShape y ho.symm := by
   have key : v = Tensor.reshape (Tensor.castShape y ho.symm) [_] (Shape.size_vector _).symm := by
@@ -431,12 +435,12 @@ theorem Tensor.reshape_eq_of_flat_read {out L : Shape} (ho : out = L) (v : Tenso
     obtain ⟨c, hc⟩ : ∃ c : Coord L, (Coord.linearize c).val = o.val :=
       ⟨Coord.unlinearize ⟨o.val, ho'⟩, by simp⟩
     rw [← hc, h c, ← Coord.linearize_cast_val ho c]
-    refine Eq.trans ?_ (getAtOrZero_reshape_toFin _ _).symm
+    refine Eq.trans ?_ (getAtOrZero_reshape_linearize _ _).symm
     rw [Tensor.castShape_apply, cast_cast, cast_eq]
   rw [key, Tensor.reshape_reshape_self]
 
 /-- A flat read of a reshaped tensor is the flat read of the tensor. -/
-theorem Tensor.flat_read_reshape {s t : Shape} (x : Tensor α s) (h : s.size = t.size)
+theorem Tensor.getAtOrZero_reshape_reshape {s t : Shape} (x : Tensor α s) (h : s.size = t.size)
     (index : Nat) :
     getAtOrZero ((x.reshape t h).reshape [_] (Shape.size_vector _).symm) [index] =
       getAtOrZero (x.reshape [_] (Shape.size_vector _).symm) [index] := by
@@ -453,7 +457,7 @@ theorem Tensor.reshape_eq_reshape_of_flat_read {out L : Shape} (hs : L.size = ou
     (v : Tensor α [out.size]) (y : Tensor α L)
     (h : ∀ c : Coord L, getAtOrZero v [(Coord.linearize c).val] = y c) :
     v.reshape out (Shape.size_vector _) = y.reshape out hs := by
-  refine (reshape_eq_of_flat_read rfl v (y.reshape out hs) fun c => ?_).trans rfl
+  refine (reshape_eq_of_getAtOrZero rfl v (y.reshape out hs) fun c => ?_).trans rfl
   have hidx : (Coord.linearize (Coord.unlinearize
       (Fin.cast hs.symm (Coord.linearize c)))).val = (Coord.linearize c).val := by
     simp
@@ -470,7 +474,7 @@ theorem IR.MatmulDims.matmulFlat_eq_batchMatmul (dims : MatmulDims)
     Tensor.reshape (matmulFlat dims (A.reshape [_] (Shape.size_vector _).symm)
         (B.reshape [_] (Shape.size_vector _).symm)) dims.outShape (Shape.size_vector _) =
       Tensor.castShape (Tensor.batchMatmul hA hB A B) ho.symm :=
-  reshape_eq_of_flat_read ho _ _ (matmulFlat_read dims hA hB A B (congrArg Shape.size ho))
+  reshape_eq_of_getAtOrZero ho _ _ (matmulFlat_read dims hA hB A B (congrArg Shape.size ho))
 
 end
 

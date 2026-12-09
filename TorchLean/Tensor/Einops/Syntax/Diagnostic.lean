@@ -60,6 +60,6 @@ structure Diagnostic (Code : Type) where
 deriving Repr, DecidableEq
 
 /-- The result type used by the syntax front end. -/
-abbrev Syntax.Result (α : Type u) := Except (Diagnostic ParseError) α
+abbrev ParseResult (α : Type u) := Except (Diagnostic ParseError) α
 
 end TorchLean.Einops

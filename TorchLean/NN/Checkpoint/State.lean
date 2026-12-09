@@ -8,7 +8,7 @@ module
 
 public import TorchLean.NN.Checkpoint.Format
 public import TorchLean.Tensor.Constructors
-public import TorchLean.Tensor.Pack
+public import TorchLean.Tensor.TensorPack
 public import TorchLean.NN.Checkpoint.Encoding
 
 /-!
@@ -81,13 +81,9 @@ section Tensors
 
 variable {α : Type} [Storage α] [Checkpoint.Encoding α]
 
-/--
-Write one tensor record: its shape fields, then its row-major scalar words. An encoded word that
-does not fit in the encoding's width is an error.
--/
-def writeTensor (handle : IO.FS.Handle) (shape : Shape) (tensor : Tensor α shape) :
-    IO Unit := do
-  writeShape handle shape
+/-- The row-major scalar words of a tensor, each in `(width + 7) / 8` little-endian bytes. An
+encoded word that does not fit in the encoding's width is an error. -/
+def tensorBytes {shape : Shape} (tensor : Tensor α shape) : Except String ByteArray := do
   let width := Checkpoint.Encoding.width (α := α)
   let bound := 2 ^ width
   let count := (width + 7) / 8
@@ -95,17 +91,46 @@ def writeTensor (handle : IO.FS.Handle) (shape : Shape) (tensor : Tensor α shap
   for value in Tensor.to tensor (Array α) do
     let word := Checkpoint.Encoding.encode value
     if word ≥ bound then
-      throw <| IO.userError s!"StateIO: encoded scalar does not fit in {width} bits"
+      throw s!"StateIO: encoded scalar does not fit in {width} bits"
     bytes := Bytes.pushWordLE bytes count word
-  handle.write bytes
+  pure bytes
+
+/-- The tensor of shape `shape` whose row-major scalar words are `bytes`, as `tensorBytes` writes
+them. Another number of bytes and a malformed word are errors. -/
+def tensorOfBytes (shape : Shape) (bytes : ByteArray) : Except String (Tensor α shape) := do
+  let count := (Checkpoint.Encoding.width (α := α) + 7) / 8
+  unless bytes.size == Shape.size shape * count do
+    throw s!"StateIO: a tensor of shape {shape} takes {Shape.size shape * count} bytes, \
+      found {bytes.size}"
+  Tensor.generateFlatM shape fun index =>
+    Checkpoint.Encoding.decode (Bytes.wordFromLE bytes (count * index.val) count)
+
+/-- Write one tensor record: its shape fields, then its row-major scalar words (`tensorBytes`). -/
+def writeTensor (handle : IO.FS.Handle) (shape : Shape) (tensor : Tensor α shape) :
+    IO Unit := do
+  writeShape handle shape
+  handle.write (← IO.ofExcept (tensorBytes tensor))
 
 /-- Read one tensor record of the expected shape and decode its row-major scalar words. -/
 def readTensor (handle : IO.FS.Handle) (shape : Shape) : IO (Tensor α shape) := do
   readShape handle shape
   let count := (Checkpoint.Encoding.width (α := α) + 7) / 8
   let bytes ← readExact "StateIO" handle (Shape.size shape * count)
-  IO.ofExcept <| Tensor.generateFlatM shape fun index =>
-    Checkpoint.Encoding.decode (Bytes.wordFromLE bytes (count * index.val) count)
+  IO.ofExcept (tensorOfBytes shape bytes)
+
+/-- The bytes of the tensors of a state pack (`tensorBytes`), in order. -/
+def packBytes : {shapes : List Shape} → TensorPack α shapes → Except String (List ByteArray)
+  | .nil, .nil => pure []
+  | .cons _ _, .cons tensor tensors => do
+    pure ((← tensorBytes tensor) :: (← packBytes tensors))
+
+/-- The state pack of layout `shapes` whose tensors have the bytes `blobs`, one byte string per
+tensor in order (`tensorOfBytes`). Another number of byte strings is an error. -/
+def packOfBytes : (shapes : List Shape) → List ByteArray → Except String (TensorPack α shapes)
+  | .nil, [] => pure .nil
+  | .cons shape shapes, bytes :: rest => do
+    pure (.cons (← tensorOfBytes shape bytes) (← packOfBytes shapes rest))
+  | _, _ => throw "StateIO: the checkpoint holds another number of state tensors"
 
 /-- Write the tensor records of a state pack in order. -/
 def writeTensors (handle : IO.FS.Handle) :

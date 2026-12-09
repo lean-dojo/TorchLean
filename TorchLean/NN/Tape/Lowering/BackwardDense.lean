@@ -25,14 +25,13 @@ sends the node's zero cotangent to zero contributions of the parents' shapes. Un
   Tape.backwardDenseAll t outId seed = Tape.backwardDenseFrom t (oneHotGrads t outId seed)`
 
 holds for any zero-preserving tape, any valid output id and any seed of the output's shape,
-including the error cases. The proof is a step-by-step simulation: `Tape.totalize` maps the
-optional accumulator of `backwardDense` to the total accumulator of `backwardDenseFrom`, and each
-reverse step commutes with it. A skipped (unreached) node on the executed side corresponds to a
-VJP call on the zero cotangent on the proved side, which by `ZeroPreserving` adds only zeros.
-Then `0 + g = g` and `g + 0 = g` make the two accumulators agree. IEEE floating point, whose zero
-here is `+0`, fails both at `g = -0`, since `+0 + -0 = +0` under round-to-nearest
-(IEEE 754-2019 6.3), so on `Float` the two sweeps can return opposite signs of zero even on a
-zero-preserving tape.
+including the error cases. The proof is a step-by-step simulation: `Tape.totalize` maps the optional
+accumulator of `backwardDense` to the total accumulator of `backwardDenseFrom`, and each reverse
+step commutes with it. A skipped (unreached) node on the executed side corresponds to a VJP call on
+the zero cotangent on the proved side, which by `ZeroPreserving` adds only zeros. Then `0 + g = g`
+and `g + 0 = g` make the two accumulators agree. IEEE floating point, whose zero here is `+0`, fails
+both at `g = -0`, since `+0 + -0 = +0` under round-to-nearest (IEEE 754-2019 6.3), so on `Float` the
+two sweeps can return opposite signs of zero even on a zero-preserving tape.
 
 `BackwardDenseGraph` proves that the tape `GraphData.toTape` produces from the data `g.toData` of
 a proof-carrying `Tape.Graph` over a commutative semiring is `ZeroPreserving` and derives the
@@ -58,10 +57,12 @@ def Tape.Node.zeroCotangent [Zero α] (node : Node (SomeTensor α)) : SomeTensor
 @[simp] theorem Tape.Node.shape_zeroCotangent [Zero α] (node : Node (SomeTensor α)) :
     (zeroCotangent node).shape = node.value.shape := rfl
 
-/-- The initial total gradient array of `backwardDenseFrom`: `seed` at `outId`, zeros elsewhere. -/
+/-- The initial total gradient array of `backwardDenseFrom`: `seed` at `outId` when that node needs
+a gradient, zeros elsewhere. -/
 def Tape.oneHotGrads [Zero α] (t : Tape (SomeTensor α)) (outId : Nat) (seed : SomeTensor α) :
     Array (SomeTensor α) :=
-  t.nodes.mapIdx fun id node => if id = outId then seed else Node.zeroCotangent node
+  t.nodes.mapIdx fun id node =>
+    if id = outId ∧ node.requiresGrad then seed else Node.zeroCotangent node
 
 /-- `backwardDenseAll` is `backwardDense` followed by `Tape.totalize`. -/
 theorem Tape.backwardDenseAll_eq_map_totalize [Add α] [Zero α] (t : Tape (SomeTensor α))
@@ -105,7 +106,8 @@ theorem Tape.getElem?_oneHotGrads [Zero α] (t : Tape (SomeTensor α)) (outId : 
     : SomeTensor α)
     (id : Nat) :
     (oneHotGrads t outId seed)[id]? =
-      (t.getNode? id).map fun node => if id = outId then seed else Node.zeroCotangent node := by
+      (t.getNode? id).map fun node =>
+        if id = outId ∧ node.requiresGrad then seed else Node.zeroCotangent node := by
   simp [oneHotGrads, Array.getElem?_mapIdx, Tape.getNode?]
 
 /-- A node that the backward pass reached keeps its computed gradient. -/
@@ -173,21 +175,20 @@ structure Tape.TotGradsOk (t : Tape (SomeTensor α)) (grads : Array (SomeTensor 
 Zero preservation of a tape: the VJP of every node that needs a gradient succeeds on the node's
 zero cotangent and returns contributions, each the zero cotangent of an existing parent node.
 
-Over an `AddZeroClass` scalar it is a sufficient, not a necessary, condition for skipping
-unreached nodes (`backwardDense`) and running every node that needs a gradient
-(`backwardDenseFrom`) to produce the same gradients (`backwardDenseAll_eq_backwardDenseFrom`). A
-tape whose VJPs are linear over a semiring and return the parents' shapes satisfies it, in
-particular the tape `GraphData.toTape` produces from a proof-carrying `Tape.Graph`
-(`Tape.Graph.zeroPreserving_toTape`). A
-`Float` VJP that multiplies by an infinite weight does not, since `0 * inf` is `NaN`
-(IEEE 754-2019 7.2).
+Over an `AddZeroClass` scalar it is a sufficient, not a necessary, condition for skipping unreached
+nodes (`backwardDense`) and running every node that needs a gradient (`backwardDenseFrom`) to
+produce the same gradients (`backwardDenseAll_eq_backwardDenseFrom`). A tape whose VJPs are linear
+over a semiring and return the parents' shapes satisfies it, in particular the tape
+`GraphData.toTape` produces from a proof-carrying `Tape.Graph` (`Tape.Graph.zeroPreserving_toTape`).
+A `Float` VJP that multiplies by an infinite weight does not, since `0 * inf` is `NaN` (IEEE
+754-2019 7.2).
 -/
 structure Tape.ZeroPreserving [Zero α] (t : Tape (SomeTensor α)) : Prop where
   /-- The VJP at the zero cotangent succeeds and emits only parent zero cotangents. -/
   backward_zero : ∀ (id : Nat) (node : Node (SomeTensor α)),
     t.getNode? id = some node → node.requiresGrad = true →
       ∃ contribs : Array (Nat × SomeTensor α),
-        node.backward (Node.zeroCotangent node) = .ok contribs ∧
+        node.contributions id (Node.zeroCotangent node) = .ok contribs ∧
         ∀ pid pg, (pid, pg) ∈ contribs →
           ∃ pnode : Node
               (SomeTensor α), t.getNode? pid = some pnode ∧ pg = Node.zeroCotangent pnode
@@ -260,8 +261,7 @@ theorem Tape.Node.add_zeroCotangent [AddZeroClass α] (node : Node
   obtain ⟨s, gt⟩ := g
   simp only at h
   subst h
-  simp [SomeTensor.add, zeroCotangent, SomeTensor.cast,
-    add_full_zero]
+  simp [SomeTensor.add, zeroCotangent]
 
 /-- `addGradAll` with a parent's zero cotangent is the identity on a well-formed accumulator. -/
 theorem Tape.addGradAll_zeroCotangent [AddZeroClass α] {t : Tape (SomeTensor α)} {grads : Array
@@ -280,7 +280,7 @@ theorem Tape.addGradAll_zeroCotangent [AddZeroClass α] {t : Tape (SomeTensor α
       simp [hex]
     · simp [hj]
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      GradValue.add_someTensor, GradValue.drop_someTensor, Tape.addGradAll, hp, Bind.bind,
+      GradValue.add_someTensor, Tape.addGradAll, hp, Bind.bind,
       Except.bind, Pure.pure, Except.pure, throw, throwThe, MonadExceptOf.throw]
   by_cases hreq : pnode.requiresGrad = false
   · simp [hreq]
@@ -325,7 +325,7 @@ theorem Tape.addGradDense_optGradsOk [Add α] {t : Tape (SomeTensor α)} {grads 
     {grads' : Array (Option (SomeTensor α))}
     (h : Tape.addGradDense (t := t) grads pid g = .ok grads') : OptGradsOk t grads' := by
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      GradValue.add_someTensor, GradValue.drop_someTensor,
+      GradValue.add_someTensor,
       Tape.addGradDense, Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe,
       MonadExceptOf.throw] at h
   cases hnode : t.getNode? pid with
@@ -375,7 +375,7 @@ theorem Tape.addGradDense_map_totalize [AddZeroClass α] {t : Tape (SomeTensor �
     Except.map (Tape.totalize t) (Tape.addGradDense (t := t) grads pid g) =
       Tape.addGradAll (t := t) (Tape.totalize t grads) pid g := by
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      GradValue.add_someTensor, GradValue.drop_someTensor,
+      GradValue.add_someTensor,
       Tape.addGradDense, Tape.addGradAll, Bind.bind, Except.bind, Pure.pure, Except.pure, throw,
       throwThe, MonadExceptOf.throw]
   cases hnode : t.getNode? pid with
@@ -503,27 +503,27 @@ open Tape (backwardDenseStep)
 theorem Tape.backwardDenseStep_optGradsOk [Add α] {t : Tape (SomeTensor α)}
     {grads grads' : Array (Option (SomeTensor α))} (hok : OptGradsOk t grads) {id : Nat}
     (h : backwardDenseStep t grads id = .ok grads') : OptGradsOk t grads' := by
-  simp only [backwardDenseStep, Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe,
-    MonadExceptOf.throw] at h
-  cases hcur : grads[id]? with
-  | none => simp [hcur] at h
-  | some og =>
-    cases og with
-    | none =>
-      simp only [hcur, Except.ok.injEq] at h
+  simp only [Tape.backwardDenseStep_eq, Bind.bind, Except.bind, Pure.pure, Except.pure, throw,
+    throwThe, MonadExceptOf.throw] at h
+  cases hnode : t.getNode? id with
+  | none => simp [hnode] at h
+  | some node =>
+    simp only [hnode] at h
+    by_cases hreq : node.requiresGrad = false
+    · simp only [hreq, ite_true, Except.ok.injEq] at h
       exact h ▸ hok
-    | some dLdy =>
-      simp only [hcur] at h
-      cases hnode : t.getNode? id with
-      | none => simp [hnode] at h
-      | some node =>
-        simp only [hnode] at h
-        by_cases hreq : node.requiresGrad = false
-        · simp only [hreq, ite_true, Except.ok.injEq] at h
+    · have hreq' : node.requiresGrad = true := by simpa using hreq
+      simp only [hreq', Bool.true_eq_false, ite_false] at h
+      cases hcur : grads[id]? with
+      | none => simp [hcur] at h
+      | some og =>
+        cases og with
+        | none =>
+          simp only [hcur, Except.ok.injEq] at h
           exact h ▸ hok
-        · have hreq' : node.requiresGrad = true := by simpa using hreq
-          simp only [hreq', Bool.true_eq_false, ite_false] at h
-          cases hback : node.backward dLdy with
+        | some dLdy =>
+          simp only [hcur] at h
+          cases hback : node.contributions id dLdy with
           | error e => simp [hback] at h
           | ok contribs =>
             simp only [hback] at h
@@ -547,8 +547,8 @@ theorem Tape.backwardDenseStep_map_totalize [AddZeroClass α] {t : Tape (SomeTen
   obtain ⟨node, hnode⟩ := getNode?_of_lt_size hid
   have hidg : id < grads.size := hok.size_eq ▸ hid
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      backwardDenseStep, Tape.backwardDenseFromStep, Bind.bind, Except.bind, Pure.pure, Except.pure,
-      throw, throwThe, MonadExceptOf.throw, hnode]
+      Tape.backwardDenseStep_eq, Tape.backwardDenseFromStep_eq, Bind.bind, Except.bind, Pure.pure,
+      Except.pure, throw, throwThe, MonadExceptOf.throw, hnode]
   cases hcur : grads[id]? with
   | none => exact absurd (Array.getElem?_eq_none_iff.1 hcur) (Nat.not_le.2 hidg)
   | some og =>
@@ -571,7 +571,7 @@ theorem Tape.backwardDenseStep_map_totalize [AddZeroClass α] {t : Tape (SomeTen
         cases hnode'
         rw [getElem?_totalize_of_some hnode hcur]
         simp only [dite_eq_left hshape, SomeTensor.ofTensor_cast]
-        cases node.backward dLdy with
+        cases node.contributions id dLdy with
         | error e => rfl
         | ok contribs =>
           show Except.map (Tape.totalize t)
@@ -584,23 +584,15 @@ theorem Tape.backwardDenseStep_map_totalize [AddZeroClass α] {t : Tape (SomeTen
 
 /-! ### The reverse loop -/
 
-/-- Peel the first (largest) id off a reverse-range fold. -/
-theorem Tape.foldlM_range_reverse_succ {m : Type → Type} [Monad m] {β : Type} (f : β → Nat → m β)
-    (b : β) (n : Nat) :
-    (List.range (n + 1)).reverse.foldlM f b =
-      f b n >>= fun b' => (List.range n).reverse.foldlM f b' := by
-  rw [List.range_succ, List.reverse_append, List.reverse_singleton, List.singleton_append,
-    List.foldlM_cons]
-
 /--
 The executed reverse loop over the first `n` node ids, mapped through `Tape.totalize`, is the
 proved loop `backwardDenseFromLoop` over the same ids.
 -/
-theorem Tape.foldlM_backwardDenseStep_map_totalize [AddZeroClass α] {t : Tape (SomeTensor α)}
+theorem Tape.run_denseSweep_map_totalize [AddZeroClass α] {t : Tape (SomeTensor α)}
     (hzp : ZeroPreserving t) :
     ∀ (n : Nat), n ≤ t.nodes.size →
       ∀ {grads : Array (Option (SomeTensor α))}, OptGradsOk t grads →
-        Except.map (Tape.totalize t) ((List.range n).reverse.foldlM (backwardDenseStep t) grads) =
+        Except.map (Tape.totalize t) ((Tape.denseSweep t).run t n grads) =
           Tape.backwardDenseFromLoop (t := t) n (Tape.totalize t grads) := by
   intro n
   induction n with
@@ -610,8 +602,7 @@ theorem Tape.foldlM_backwardDenseStep_map_totalize [AddZeroClass α] {t : Tape (
   | succ n ih =>
     intro hle grads hok
     have hlt : n < t.nodes.size := Nat.lt_of_lt_of_le (Nat.lt_succ_self n) hle
-    rw [foldlM_range_reverse_succ]
-    simp only [Tape.backwardDenseFromLoop]
+    rw [Tape.denseSweep_run_succ, Tape.backwardDenseFromLoop_succ]
     exact Result.map_bind (Tape.totalize t) (backwardDenseStep_map_totalize hzp hok hlt)
       fun _ h1 => ih (Nat.le_of_lt hlt) (backwardDenseStep_optGradsOk hok h1)
 
@@ -623,18 +614,25 @@ theorem Tape.optGradsOk_seed {t : Tape (SomeTensor α)} {outId : Nat} {outNode
     (hout : t.getNode? outId = some outNode) {seed : SomeTensor α}
     (hseed : seed.shape = outNode.value.shape) (hlt : outId < t.nodes.size) :
     OptGradsOk t ((Array.replicate t.nodes.size (none : Option (SomeTensor α))).set outId
-      (some seed) (by simpa using hlt)) := by
-  refine optGradsOk_set ⟨by simp, ?_⟩ hout hseed (by simpa using hlt)
-  intro id g h
-  rw [Array.getElem?_replicate] at h
-  split at h <;> simp at h
+      (if outNode.requiresGrad then some seed else none) (by simpa using hlt)) := by
+  refine ⟨by simp, fun id g h => ?_⟩
+  rw [Array.getElem?_set] at h
+  split at h
+  · split at h
+    · rename_i hid _
+      subst hid
+      cases h
+      exact ⟨outNode, hout, hseed⟩
+    · simp at h
+  · rw [Array.getElem?_replicate] at h
+    split at h <;> simp at h
 
 /-- Totalizing the seeded optional accumulator gives the one-hot total accumulator. -/
-theorem Tape.totalize_seed [Zero α] (t : Tape (SomeTensor α)) (outId : Nat) (seed
-    : SomeTensor α)
+theorem Tape.totalize_seed [Zero α] {t : Tape (SomeTensor α)} {outId : Nat}
+    {outNode : Node (SomeTensor α)} (hout : t.getNode? outId = some outNode) (seed : SomeTensor α)
     (hlt : outId < t.nodes.size) :
     Tape.totalize t ((Array.replicate t.nodes.size (none : Option (SomeTensor α))).set outId
-        (some seed) (by simpa using hlt)) =
+        (if outNode.requiresGrad then some seed else none) (by simpa using hlt)) =
       oneHotGrads t outId seed := by
   apply Array.ext_getElem?
   intro j
@@ -645,23 +643,26 @@ theorem Tape.totalize_seed [Zero α] (t : Tape (SomeTensor α)) (outId : Nat) (s
     have hj : j < t.nodes.size := getNode?_lt_size hnode
     by_cases hjo : outId = j
     · subst hjo
-      simp
+      rw [hout, Option.some.injEq] at hnode
+      subst hnode
+      cases hr : outNode.requiresGrad <;> simp [hr]
     · have hjo' : j ≠ outId := fun h => hjo h.symm
       simp [hjo, hjo', hj]
 
-/-- `backwardDense` is the reverse fold of `backwardDenseStep` from the seeded accumulator. -/
-theorem Tape.backwardDense_eq_foldlM [Add α] {t : Tape (SomeTensor α)} {outId : Nat}
+/-- `backwardDense` is its sweep over every id from the seeded accumulator. -/
+theorem Tape.backwardDense_eq_run [Add α] {t : Tape (SomeTensor α)} {outId : Nat}
     {outNode : Node (SomeTensor α)} (hout : t.getNode? outId = some outNode)
     {seed : SomeTensor α} (hseed : seed.shape = outNode.value.shape) :
     Tape.backwardDense (t := t) outId seed =
-      (List.range t.nodes.size).reverse.foldlM (backwardDenseStep t)
-        ((Array.replicate t.nodes.size (none : Option (SomeTensor α))).set outId (some seed)
+      (Tape.denseSweep t).run t t.nodes.size
+        ((Array.replicate t.nodes.size (none : Option (SomeTensor α))).set outId
+          (if outNode.requiresGrad then some seed else none)
           (by simpa using getNode?_lt_size hout)) := by
   have hlt : outId < t.nodes.size := getNode?_lt_size hout
   simp only [GradValue.shape_someTensor, GradValue.retag_someTensor, GradValue.check_someTensor,
-      Tape.backwardDense, hout, Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe,
-      MonadExceptOf.throw, dite_eq_left hseed, Array.size_replicate, dite_eq_left hlt,
-      SomeTensor.ofTensor_cast]
+      Tape.backwardDense, Tape.seedDense, hout, Bind.bind, Except.bind, Pure.pure, Except.pure,
+      throw, throwThe, MonadExceptOf.throw, dite_eq_left hseed, Array.size_replicate,
+      dite_eq_left hlt, SomeTensor.ofTensor_cast]
 
 /--
 **Executed backward pass = proved backward pass.** Over an `AddZeroClass` scalar, on a
@@ -679,10 +680,10 @@ theorem Tape.backwardDenseAll_eq_backwardDenseFrom [AddZeroClass α] {t : Tape (
     Tape.backwardDenseAll (t := t) outId seed =
       Tape.backwardDenseFrom (t := t) (oneHotGrads t outId seed) := by
   have hlt : outId < t.nodes.size := getNode?_lt_size hout
-  rw [backwardDenseAll_eq_map_totalize, backwardDense_eq_foldlM hout hseed,
-    foldlM_backwardDenseStep_map_totalize hzp t.nodes.size (Nat.le_refl _)
+  rw [backwardDenseAll_eq_map_totalize, backwardDense_eq_run hout hseed,
+    run_denseSweep_map_totalize hzp t.nodes.size (Nat.le_refl _)
       (optGradsOk_seed hout hseed hlt),
-    totalize_seed t outId seed hlt]
+    totalize_seed hout seed hlt]
   simp [Tape.backwardDenseFrom]
 
 end TorchLean

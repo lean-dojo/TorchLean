@@ -16,12 +16,25 @@ public import TorchLean.Tensor.Axes
 row-major tensor of shape `s`. A flat index is the sum over the axes of each index times its stride
 (`Shape.Coord.linearize_val_eq_sum`). `Shape.weightedIndex` computes such a sum, with any weights,
 from the flat index itself (`Shape.weightedIndex_ofFn`), so a compiled kernel can move entries
-without building coordinates.
+without building coordinates. At two axes the sum over a flat index is the double sum over the
+quotient and the remainder (`TorchLean.Finset.sum_range_mul`).
 -/
 
 @[expose] public section
 
 open TorchLean.Shape (rank)
+
+namespace TorchLean.Finset
+
+/-- A sum below `m * n` is the double sum over the quotient and the remainder. -/
+theorem sum_range_mul {M : Type*} [AddCommMonoid M] (f : ℕ → M) (m n : ℕ) :
+    ∑ i ∈ Finset.range (m * n), f i =
+      ∑ i ∈ Finset.range m, ∑ j ∈ Finset.range n, f (i * n + j) := by
+  induction m with
+  | zero => simp
+  | succ m ih => rw [Nat.succ_mul, Finset.sum_range_add, ih, Finset.sum_range_succ]
+
+end TorchLean.Finset
 
 namespace TorchLean.Shape
 
@@ -32,8 +45,8 @@ def stride (s : Shape) (d : Fin s.rank) : Nat :=
   Shape.size (s.drop (d.val + 1))
 
 /-- The outermost axis of `n :: s` has stride `size s`. -/
-@[simp] theorem stride_cons_zero (n : Nat) (s : Shape) (h : 0 < Shape.rank (n :: s)) :
-    stride (n :: s) ⟨0, h⟩ = Shape.size s :=
+@[simp] theorem stride_cons_zero (n : Nat) (s : Shape) :
+    stride (n :: s) (0 : Fin (s.rank + 1)) = Shape.size s :=
   rfl
 
 /-- An inner axis of `n :: s` has its stride in `s`. -/
@@ -76,7 +89,7 @@ theorem weightedIndex_ofFn {s : Shape} (w : Fin s.rank → Nat)
     (i : Fin (Shape.size s)) :
     weightedIndex (List.ofFn fun d => (s.stride d, w d)) i.val =
       ∑ d, (Coord.get (Coord.unlinearize i) d).val * w d := by
-  rw [Coord.unlinearizeFast_eq]
+  rw [Coord.unlinearize_eq_unlinearizeFast]
   induction s with
   | scalar => exact (Fin.sum_univ_zero _).symm
   | dim n s ih =>

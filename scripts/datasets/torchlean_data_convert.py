@@ -2,8 +2,8 @@
 """Convert common dataset artifacts into TorchLean's canonical tensor files.
 
 TorchLean's Lean-side loaders stay small and deterministic:
-they read numeric CSV tables and NumPy `.npy` tensors.  The script is the
-interop bridge for the other common artifacts people keep on disk:
+they read numeric CSV tables and NumPy `.npy` tensors. This script converts the
+following formats to `.npy`:
 
 * NumPy `.npy` / `.npz`
 * MATLAB `.mat` files, when SciPy is installed
@@ -13,8 +13,7 @@ interop bridge for the other common artifacts people keep on disk:
 
 Requires NumPy 1.23 or later.
 
-The output is always `.npy`, optionally accompanied by a small JSON manifest.
-That keeps TorchLean examples and training code simple:
+The output is always `.npy`, optionally with a small JSON manifest. For example:
 
     python3 scripts/datasets/torchlean_data_convert.py tensor --input data.pt --key x --output X.npy
     scripts/lake.sh -Kcuda=true exe torchlean cnn --device cuda --x X.npy --y y.npy --n-total 1000

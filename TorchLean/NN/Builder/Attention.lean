@@ -7,12 +7,13 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Builder.Layer -- shake: keep
+public import TorchLean.NN.Builder.Positional
 
 /-!
 # Attention
 
-The configuration record `Attention.Options` of multi-head self-attention and its `validate`
-check. The seeded constructor `nn.attention` that reads the record lives in
+The configuration record `MultiheadAttention.Config` of multi-head self-attention and its `validate`
+check. The seeded constructor `nn.multiheadAttention` that reads the record lives in
 `TorchLean.NN.Builder`.
 -/
 
@@ -31,7 +32,7 @@ See `https://pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html`
 width `headCount * headWidth`. The query, key and value projections map `modelWidth` to that
 internal width and the output projection maps it back, so the two widths may differ.
 -/
-structure Attention.Options where
+structure MultiheadAttention.Config where
   /-- Number of attention heads. Must be positive. -/
   headCount : Nat
   /-- Per-head embedding dimension. Must be positive. -/
@@ -57,19 +58,31 @@ structure Attention.Options where
   Drop attention probabilities after softmax and before the multiplication by the values.
 
   Dropout on the projected attention output is a separate site of a Transformer block, set by the
-  `dropout?` field of `TransformerBlock.Config`. Evaluation leaves the probabilities
+  `dropout?` field of `TransformerEncoderLayer.Config`. Evaluation leaves the probabilities
   unchanged, and `none` adds no dropout state or seed draw.
   -/
   dropout? : Option Float := none
+  /--
+  Grouped-query attention (Ainslie et al. 2023): `some k` gives the key and value projections `k`
+  heads, each shared by `headCount / k` consecutive query heads, so `k` must divide `headCount`;
+  `some 1` is multi-query attention (Shazeer 2019). `none` gives every query head its own key and
+  value head, PyTorch's `num_key_value_heads = num_attention_heads`.
+  -/
+  keyValueHeadCount? : Option Nat := none
+  /--
+  Rotary position embedding (Su et al. 2021) of the queries and keys of every head after the
+  projections, as in LLaMA. `none` leaves them unrotated.
+  -/
+  rope? : Option RoPE.Config := none
 
-namespace Attention.Options
+namespace MultiheadAttention.Config
 
 /--
 Check that `sequenceLength`, `modelWidth`, `headCount` and `headWidth` are positive, that the
 dropout probability, if set, is finite and in $[0, 1]$, and that each initializer that is set
 passes `Init.Scheme.validate`.
 -/
-def validate (config : Attention.Options)
+def validate (config : MultiheadAttention.Config)
     (sequenceLength modelWidth : Nat) : Except String Unit := do
   if sequenceLength = 0 then
     throw "Attention: sequence length must be positive"
@@ -82,9 +95,18 @@ def validate (config : Attention.Options)
   match config.dropout? with
   | none => pure ()
   | some probability =>
-      unless functional.inUnitInterval probability do
+      unless functional.isInUnitInterval probability do
         throw <| "Attention: dropout probability must be finite and in [0, 1], " ++
           s!"got {probability}"
+  match config.keyValueHeadCount? with
+  | none => pure ()
+  | some keyValueHeads =>
+      if keyValueHeads = 0 || config.headCount % keyValueHeads != 0 then
+        throw <| s!"Attention: key-value head count {keyValueHeads} must be positive and divide " ++
+          s!"the head count {config.headCount}"
+  match config.rope? with
+  | none => pure ()
+  | some rope => rope.validate sequenceLength config.headWidth
   match config.weightInit? with
   | none => pure ()
   | some initialization => initialization.validate
@@ -92,7 +114,7 @@ def validate (config : Attention.Options)
   | none => pure ()
   | some initialization => initialization.validate
 
-end Attention.Options
+end MultiheadAttention.Config
 
 end nn
 end TorchLean

@@ -32,7 +32,6 @@ universe u
 
 namespace Lowering
 
-open Tensor (Rep)
 open Shape (Coord)
 
 /--
@@ -44,7 +43,7 @@ reshaped component tensors or concatenation buffers are allocated.
 -/
 def pack {α : Type u} [Storage α] (checked : Pack)
     (inputTensors : checked.InputTensors α) : checked.OutputTensor α :=
-  Rep.ofFlatFn fun outputFlatIndex =>
+  Tensor.ofFlatFn fun outputFlatIndex =>
     let outputCoordinate := Coord.unlinearize outputFlatIndex
     let inputCoordinate :=
       checked.packedCoordEquiv.symm outputCoordinate
@@ -62,7 +61,7 @@ they evaluate and retain.
 def unpack {α : Type u} [Storage α] (checked : Pack)
     (packedTensor : checked.OutputTensor α) : checked.InputTensors α :=
   fun component =>
-    Rep.ofFlatFn fun inputFlatIndex =>
+    Tensor.ofFlatFn fun inputFlatIndex =>
       packedTensor <|
         checked.packedCoordEquiv
           ⟨component, Coord.unlinearize inputFlatIndex⟩
@@ -71,20 +70,20 @@ def unpack {α : Type u} [Storage α] (checked : Pack)
 The direct row-major pack kernel equals the independent coordinate
 denotation.
 -/
-@[grind =, einops =, einops_simps] theorem pack_correct {α : Type u} [Storage α]
+@[grind =, einops =, einops_simps] theorem pack_eq_denotePack {α : Type u} [Storage α]
     (checked : Pack)
     (inputTensors : checked.InputTensors α) :
     pack checked inputTensors =
       Semantics.denotePack checked inputTensors := by
   ext outputCoordinate
-  simp only [pack, Rep.get_ofFlatFn, Semantics.denotePack_apply]
+  simp only [pack, Tensor.get_ofFlatFn, Semantics.denotePack_apply]
   rw [Coord.unlinearize_linearize]
 
 /--
 The direct row-major unpack kernel equals the independent coordinate
 denotation.
 -/
-@[grind =, einops =, einops_simps] theorem unpack_correct {α : Type u} [Storage α]
+@[grind =, einops =, einops_simps] theorem unpack_eq_denoteUnpack {α : Type u} [Storage α]
     (checked : Pack)
     (packedTensor : checked.OutputTensor α) :
     unpack checked packedTensor =
@@ -99,7 +98,7 @@ denotation.
     (checked : Pack) (inputTensors : checked.InputTensors α) :
     unpack checked (pack checked inputTensors) =
       inputTensors := by
-  rw [pack_correct, unpack_correct]
+  rw [pack_eq_denotePack, unpack_eq_denoteUnpack]
   exact Semantics.denoteUnpack_denotePack checked inputTensors
 
 /-- Packing a complete lowered unpack recovers the packed tensor. -/
@@ -108,7 +107,7 @@ denotation.
     (checked : Pack) (packedTensor : checked.OutputTensor α) :
     pack checked (unpack checked packedTensor) =
       packedTensor := by
-  rw [unpack_correct, pack_correct]
+  rw [unpack_eq_denoteUnpack, pack_eq_denotePack]
   exact Semantics.denotePack_denoteUnpack checked packedTensor
 
 /--
@@ -121,12 +120,12 @@ preserved, so a commutative scalar multiplication is not required.
     [AddCommMonoid R] [Mul R]
     (checked : Pack) (inputTensors : checked.InputTensors R)
     (packedTensor : checked.OutputTensor R) :
-    Rep.dot (pack checked inputTensors) packedTensor =
+    Tensor.dotProduct (pack checked inputTensors) packedTensor =
       ∑ component,
-        Rep.dot (inputTensors component)
+        Tensor.dotProduct (inputTensors component)
           (unpack checked packedTensor component) := by
-  rw [pack_correct, unpack_correct]
-  simp only [Rep.dot, Semantics.denotePack_apply,
+  rw [pack_eq_denotePack, unpack_eq_denoteUnpack]
+  simp only [Tensor.dotProduct, Semantics.denotePack_apply,
     Semantics.denoteUnpack_apply]
   rw [← Fintype.sum_sigma']
   refine Fintype.sum_equiv checked.packedCoordEquiv.symm _ _ ?_
@@ -143,11 +142,11 @@ factors without imposing multiplication laws.
     (checked : Pack) (packedTensor : checked.OutputTensor R)
     (componentTensors : checked.InputTensors R) :
     (∑ component,
-        Rep.dot (unpack checked packedTensor component)
+        Tensor.dotProduct (unpack checked packedTensor component)
           (componentTensors component)) =
-      Rep.dot packedTensor (pack checked componentTensors) := by
-  rw [pack_correct, unpack_correct]
-  simp only [Rep.dot, Semantics.denotePack_apply,
+      Tensor.dotProduct packedTensor (pack checked componentTensors) := by
+  rw [pack_eq_denotePack, unpack_eq_denoteUnpack]
+  simp only [Tensor.dotProduct, Semantics.denotePack_apply,
     Semantics.denoteUnpack_apply]
   rw [← Fintype.sum_sigma']
   refine Fintype.sum_equiv checked.packedCoordEquiv _ _ ?_
@@ -167,9 +166,9 @@ factors without imposing multiplication laws.
 -- The packed pairing contains every top-level parameter and avoids the
 -- dependent `Finset.sum` expression that automatic pattern inference rejects.
 grind_pattern dot_unpack =>
-  Rep.dot packedTensor (pack checked componentTensors)
+  Tensor.dotProduct packedTensor (pack checked componentTensors)
 grind_pattern [einops] dot_unpack =>
-  Rep.dot packedTensor (pack checked componentTensors)
+  Tensor.dotProduct packedTensor (pack checked componentTensors)
 
 end Lowering
 

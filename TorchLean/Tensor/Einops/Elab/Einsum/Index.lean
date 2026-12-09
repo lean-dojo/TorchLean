@@ -382,7 +382,7 @@ A coordinate of `Fin dimension` has value `0` when a local hypothesis says `dime
 Taking the dimension equation as a hypothesis lets the generated-kernel certifier simplify
 dependent coordinates without first substituting through a whole tensor coordinate.
 -/
-theorem fin_val_eq_zero_of_eq_one
+theorem finVal_eq_zero_of_eq_one
     {dimension : Nat} (coordinate : Fin dimension)
     (hDimension : dimension = 1) :
     coordinate.val = 0 := by
@@ -429,7 +429,7 @@ def certifyCompiledKernel
       ``Lowering.indexPlan,
       ``Lowering.evalPlan,
       ``Lowering.coordinateAt,
-      ``Lowering.coordinatePermutationEquiv,
+      ``AxisTuple.coordinatePermutationEquiv,
       ``AxisTuple.selectEquiv,
       ``AxisTuple.select,
       ``AxisTuple.coordEquiv] do
@@ -442,7 +442,7 @@ def certifyCompiledKernel
     simpTheorems.addConst ``evalPlan_ite (post := false)
   for theoremName in #[
       ``Fin.val_eq_zero,
-      ``fin_val_eq_zero_of_eq_one,
+      ``finVal_eq_zero_of_eq_one,
       ``Equiv.trans_apply,
       ``Equiv.prodCongr_apply,
       ``Fin.consEquiv_apply,

@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Data.NPY
+public import TorchLeanTest.Harness
 
 /-!
 # NPY loader tests
@@ -18,26 +19,27 @@ to a scratch fixture.
 The checks cover three properties:
 
 - Every decode path agrees bit for bit, not approximately. The decoders reinterpret stored bits
-  rather than computing, so equality is the honest test and a tolerance would hide exactly the
-  transcription bugs this is meant to catch.
+  rather than computing, so the checks use exact equality; a tolerance would hide transcription
+  errors.
 - The values `==` on `Float` cannot see are checked from their bit patterns: both signed zeros,
   both infinities and the extremes of either format exactly. NaNs are checked as the canonical NaN
   that Lean's `Float.ofBits` makes of every NaN pattern, sign and payload included.
 - The concurrent leading-axis path agrees with the sequential one, and agrees with itself across
   repeated runs. Blocks are decoded on separate tasks and reassembled by index, so a
   scheduling-order dependence would show up as a block permutation.
+
+The header parser must read dictionaries that differ only in spacing and quotes, whitespace before
+a colon included, as the same metadata, and reject one that gives `shape` twice, which NumPy reads
+as its last value (`testHeaderSpellings`).
 -/
 
 @[expose] public section
 
-namespace TorchLean.Test.NPY
+namespace TorchLeanTest.Data.NPY
+open TorchLean
 
 open Data.NPY
-
-/-- Fail with `tag` unless `ok` holds. -/
-def expect (tag : String) (ok : Bool) : IO Unit := do
-  unless ok do
-    throw <| IO.userError s!"npy loader check failed: {tag}"
+open TorchLeanTest.Harness (errorOf expect expectOk isBitwiseEqual)
 
 /-! ## Synthetic `.npy` construction -/
 
@@ -87,31 +89,6 @@ def buildF4 (shape : List Nat) : ByteArray := Id.run do
 
 /-! ## Comparisons -/
 
-/-- Bit-for-bit equality. `==` on `Float` is the wrong test here: it identifies `0.0` with
-`-0.0` and makes every `NaN` unequal to itself, so it would both miss sign-bit transcription
-errors and reject a correctly decoded `NaN`. -/
-def bitsEq (a b : Float) : Bool := a.toBits == b.toBits
-
-/-- Whether two `FloatArray`s have the same size and `bitsEq` entries. -/
-def faBitsEq (a b : FloatArray) : Bool := Id.run do
-  if a.size != b.size then
-    return false
-  let mut ok := true
-  for i in [0:a.size] do
-    unless bitsEq (a[i]!) (b[i]!) do
-      ok := false
-  pure ok
-
-/-- The value of an `.ok` result. An `.error` fails with `tag` and its message. -/
-def ofExcept {α : Type} (tag : String) : Except String α → IO α
-  | .ok a => pure a
-  | .error e => throw <| IO.userError s!"npy loader check failed: {tag}: {e}"
-
-/-- Whether an `Except` result is an `.error`. -/
-def isError {α : Type} : Except String α → Bool
-  | .ok _ => false
-  | .error _ => true
-
 /-- Flatten decoded blocks back into one payload, for comparison against `parse`. -/
 def concatBlocks (blocks : Array FloatArray) : FloatArray := Id.run do
   let total := blocks.foldl (fun acc b => acc + b.size) 0
@@ -127,19 +104,19 @@ def concatBlocks (blocks : Array FloatArray) : FloatArray := Id.run do
 def testRoundTrip : IO Unit := do
   let shape := [3, 5, 7]
   let count := 105
-  let d8 ← ofExcept "f8 parse" (parse "t" (buildF8 shape))
+  let d8 ← expectOk "f8 parse" (parse "t" (buildF8 shape))
   expect "f8 dtype" (d8.dtype == "<f8")
   expect "f8 shape" (d8.shape.toList == shape)
   expect "f8 size" (d8.values.size == count)
   for i in [0:count] do
-    expect s!"f8 element {i}" (bitsEq (d8.values[i]!) (sample i))
-  let d4 ← ofExcept "f4 parse" (parse "t" (buildF4 shape))
+    expect s!"f8 element {i}" ((d8.values[i]!).toBits == (sample i).toBits)
+  let d4 ← expectOk "f4 parse" (parse "t" (buildF4 shape))
   expect "f4 size" (d4.values.size == count)
   for i in [0:count] do
-    expect s!"f4 element {i}" (bitsEq (d4.values[i]!) (sample i).toFloat32.toFloat)
-  let scalar ← ofExcept "scalar parse" (parse "t" (buildF8 []))
+    expect s!"f4 element {i}" ((d4.values[i]!).toBits == (sample i).toFloat32.toFloat.toBits)
+  let scalar ← expectOk "scalar parse" (parse "t" (buildF8 []))
   expect "scalar shape" scalar.shape.isEmpty
-  expect "scalar value" (scalar.values.size == 1 && bitsEq (scalar.values[0]!) (sample 0))
+  expect "scalar value" (scalar.values.size == 1 && (scalar.values[0]!).toBits == (sample 0).toBits)
 
 /-! ## Special values -/
 
@@ -175,7 +152,7 @@ def specialF4 : Array UInt32 :=
     0x7f80beef, 0xff80beef, 0x7f7fffff, 0xff7fffff, 0x00000001, 0x80000001]
 
 /-- The sign bit of a value, read from its bits so that it is defined for `-0.0`. -/
-def signBit (x : Float) : Bool := x.toBits >>> 63 == 1
+def isSignBitSet (x : Float) : Bool := x.toBits >>> 63 == 1
 
 /-- The canonical quiet NaN: what Lean's `Float.ofBits` returns for every NaN bit pattern. -/
 def canonicalNaN : UInt64 := 0x7ff8000000000000
@@ -199,7 +176,7 @@ def testSpecialValues (fixtureDirectory : System.FilePath) : IO Unit := do
   let bs8 := buildF8Bits shape specialF8
   let bs4 := buildF4Bits shape specialF4
   -- `<f8`: exact bits, flat and by blocks, in memory and from a file.
-  let d8 ← ofExcept "special f8 parse" (parse "t" bs8)
+  let d8 ← expectOk "special f8 parse" (parse "t" bs8)
   expect "special f8 size" (d8.values.size == n)
   for i in [0:n] do
     if isNaNPattern i then
@@ -207,32 +184,34 @@ def testSpecialValues (fixtureDirectory : System.FilePath) : IO Unit := do
         ((d8.values[i]!).isNaN && (d8.values[i]!).toBits == canonicalNaN)
     else
       expect s!"special f8 element {i}" ((d8.values[i]!).toBits == specialF8[i]!)
-  let b8 ← ofExcept "special f8 blocks" (parseBlocks "t" bs8)
-  expect "special f8 blocks = flat" (faBitsEq (concatBlocks b8.blocks) d8.values)
+  let b8 ← expectOk "special f8 blocks" (parseBlocks "t" bs8)
+  expect "special f8 blocks = flat" (isBitwiseEqual (concatBlocks b8.values).data d8.values.data)
   let path8 := fixtureDirectory / "nn_data_io_npy_special_f8.npy"
   IO.FS.writeBinFile path8 bs8
-  let f8 ← ofExcept "special f8 file" (← Data.NPY.read path8)
-  expect "special f8 readNpy = parseNpy" (faBitsEq f8.values d8.values)
-  let fb8 ← ofExcept "special f8 file blocks" (← readBlocks path8)
-  expect "special f8 file blocks = flat" (faBitsEq (concatBlocks fb8.blocks) d8.values)
+  let f8 ← expectOk "special f8 file" (← Data.NPY.read path8)
+  expect "special f8 readNpy = parseNpy" (isBitwiseEqual f8.values.data d8.values.data)
+  let fb8 ← expectOk "special f8 file blocks" (← readBlocks path8)
+  expect "special f8 file blocks = flat"
+    (isBitwiseEqual (concatBlocks fb8.values).data d8.values.data)
   -- `<f4`: the widening, flat and by blocks, in memory and from a file.
-  let d4 ← ofExcept "special f4 parse" (parse "t" bs4)
+  let d4 ← expectOk "special f4 parse" (parse "t" bs4)
   expect "special f4 size" (d4.values.size == n)
   for i in [0:n] do
     expect s!"special f4 element {i}"
-      (bitsEq (d4.values[i]!) (Float32.ofBits specialF4[i]!).toFloat)
-  let b4 ← ofExcept "special f4 blocks" (parseBlocks "t" bs4)
-  expect "special f4 blocks = flat" (faBitsEq (concatBlocks b4.blocks) d4.values)
+      ((d4.values[i]!).toBits == (Float32.ofBits specialF4[i]!).toFloat.toBits)
+  let b4 ← expectOk "special f4 blocks" (parseBlocks "t" bs4)
+  expect "special f4 blocks = flat" (isBitwiseEqual (concatBlocks b4.values).data d4.values.data)
   let path4 := fixtureDirectory / "nn_data_io_npy_special_f4.npy"
   IO.FS.writeBinFile path4 bs4
-  let f4 ← ofExcept "special f4 file" (← Data.NPY.read path4)
-  expect "special f4 readNpy = parseNpy" (faBitsEq f4.values d4.values)
-  let fb4 ← ofExcept "special f4 file blocks" (← readBlocks path4)
-  expect "special f4 file blocks = flat" (faBitsEq (concatBlocks fb4.blocks) d4.values)
+  let f4 ← expectOk "special f4 file" (← Data.NPY.read path4)
+  expect "special f4 readNpy = parseNpy" (isBitwiseEqual f4.values.data d4.values.data)
+  let fb4 ← expectOk "special f4 file blocks" (← readBlocks path4)
+  expect "special f4 file blocks = flat"
+    (isBitwiseEqual (concatBlocks fb4.values).data d4.values.data)
   -- What the widening must preserve, checked on the decoded values themselves.
   let v := d4.values
-  expect "f4 +0.0 is zero with the sign clear" (v[0]! == 0.0 && !signBit v[0]!)
-  expect "f4 -0.0 is zero with the sign set" (v[1]! == 0.0 && signBit v[1]!)
+  expect "f4 +0.0 is zero with the sign clear" (v[0]! == 0.0 && !isSignBitSet v[0]!)
+  expect "f4 -0.0 is zero with the sign set" (v[1]! == 0.0 && isSignBitSet v[1]!)
   expect "f4 +inf" ((v[2]!).toBits == 0x7ff0000000000000)
   expect "f4 -inf" ((v[3]!).toBits == 0xfff0000000000000)
   for i in [4:8] do
@@ -246,13 +225,13 @@ def testSpecialValues (fixtureDirectory : System.FilePath) : IO Unit := do
 /-- The leading-axis blocks are exactly the payload, cut at the leading-axis stride. -/
 def testBlocksMatchFlat (shape : List Nat) (tag : String) : IO Unit := do
   let bs := buildF8 shape
-  let flat ← ofExcept s!"{tag} flat" (parse "t" bs)
-  let blk ← ofExcept s!"{tag} blocks" (parseBlocks "t" bs)
+  let flat ← expectOk s!"{tag} flat" (parse "t" bs)
+  let blk ← expectOk s!"{tag} blocks" (parseBlocks "t" bs)
   let d0 := shape.headD 0
   let blockSize := (shape.drop 1).foldl (fun acc n => acc * n) 1
-  expect s!"{tag} block count" (blk.blocks.size == d0)
-  expect s!"{tag} block sizes" (blk.blocks.all (fun b => b.size == blockSize))
-  expect s!"{tag} blocks = flat" (faBitsEq (concatBlocks blk.blocks) flat.values)
+  expect s!"{tag} block count" (blk.values.size == d0)
+  expect s!"{tag} block sizes" (blk.values.all (fun b => b.size == blockSize))
+  expect s!"{tag} blocks = flat" (isBitwiseEqual (concatBlocks blk.values).data flat.values.data)
 
 /-- Every task count decodes the same payload, bit for bit.
 
@@ -266,32 +245,32 @@ def testParallelismAgrees : IO Unit := do
   let count := shape.foldl (fun acc n => acc * n) 1
   expect "test payload exercises eight tasks" (resolveTaskCount (.tasks 8) 8 count == 8)
   let bs := buildF8 shape
-  let flat ← ofExcept "parallel flat" (parse "t" bs)
-  let seq ← ofExcept "sequential blocks" (parseBlocks "t" bs .sequential)
-  expect "sequential = flat" (faBitsEq (concatBlocks seq.blocks) flat.values)
+  let flat ← expectOk "parallel flat" (parse "t" bs)
+  let seq ← expectOk "sequential blocks" (parseBlocks "t" bs .sequential)
+  expect "sequential = flat" (isBitwiseEqual (concatBlocks seq.values).data flat.values.data)
   for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 64] do
-    let got ← ofExcept s!"tasks {n}" (parseBlocks "t" bs (.tasks n))
-    expect s!"tasks {n} block count" (got.blocks.size == seq.blocks.size)
-    for b in [0:seq.blocks.size] do
-      expect s!"tasks {n} block {b}" (faBitsEq (got.blocks[b]!) (seq.blocks[b]!))
-  let auto ← ofExcept "auto" (parseBlocks "t" bs .auto)
-  expect "auto block count" (auto.blocks.size == seq.blocks.size)
-  for b in [0:seq.blocks.size] do
-    expect s!"auto block {b}" (faBitsEq (auto.blocks[b]!) (seq.blocks[b]!))
+    let got ← expectOk s!"tasks {n}" (parseBlocks "t" bs (.tasks n))
+    expect s!"tasks {n} block count" (got.values.size == seq.values.size)
+    for b in [0:seq.values.size] do
+      expect s!"tasks {n} block {b}" (isBitwiseEqual (got.values[b]!).data (seq.values[b]!).data)
+  let auto ← expectOk "auto" (parseBlocks "t" bs .auto)
+  expect "auto block count" (auto.values.size == seq.values.size)
+  for b in [0:seq.values.size] do
+    expect s!"auto block {b}" (isBitwiseEqual (auto.values[b]!).data (seq.values[b]!).data)
 
 /-- Repeated concurrent decodes of one payload agree, so the result does not depend on the
 order in which tasks happen to finish. -/
 def testConcurrentDeterminism : IO Unit := do
   let shape := [8, 257, 257]
   let bs := buildF8 shape
-  let first ← ofExcept "concurrent first" (parseBlocks "t" bs .auto)
+  let first ← expectOk "concurrent first" (parseBlocks "t" bs .auto)
   for r in [0:8] do
-    let again ← ofExcept s!"concurrent repeat {r}"
+    let again ← expectOk s!"concurrent repeat {r}"
       (parseBlocks s!"concurrent repeat {r}" bs .auto)
-    expect s!"concurrent repeat {r} block count" (again.blocks.size == first.blocks.size)
-    for b in [0:first.blocks.size] do
+    expect s!"concurrent repeat {r} block count" (again.values.size == first.values.size)
+    for b in [0:first.values.size] do
       expect s!"concurrent repeat {r} block {b}"
-        (faBitsEq (again.blocks[b]!) (first.blocks[b]!))
+        (isBitwiseEqual (again.values[b]!).data (first.values[b]!).data)
 
 /-- Fortran-order payloads are still reordered into C order by `parse`. -/
 def testFortranOrder : IO Unit := do
@@ -301,38 +280,67 @@ def testFortranOrder : IO Unit := do
   let mut ba := header "<f8" shape true
   for v in #[1.0, 4.0, 2.0, 5.0, 3.0, 6.0] do
     ba := Bytes.pushWordLE ba 8 (Float.toBits v).toNat
-  let d ← ofExcept "fortran parse" (parse "t" ba)
+  let d ← expectOk "fortran parse" (parse "t" ba)
   for i in [0:6] do
-    expect s!"fortran element {i}" (bitsEq (d.values[i]!) (cOrder[i]!))
+    expect s!"fortran element {i}" ((d.values[i]!).toBits == (cOrder[i]!).toBits)
 
 /-- Malformed and unsupported files are rejected rather than silently decoded. -/
 def testRejections : IO Unit := do
   let good := buildF8 [4, 4]
-  expect "rejects bad magic" (isError (parse "t" (good.set! 1 0x00)))
-  expect "rejects truncated payload" (isError (parse "t" (good.extract 0 (good.size - 8))))
+  expect "rejects bad magic" ((errorOf (parse "t" (good.set! 1 0x00))).isSome)
+  expect "rejects truncated payload" ((errorOf (parse "t" (good.extract 0 (good.size - 8)))).isSome)
   expect "rejects truncated blocks"
-    (isError (parseBlocks "t" (good.extract 0 (good.size - 8))))
-  expect "rejects unsupported dtype" (isError (parse "t" (header "<i4" [4] false)))
+    ((errorOf (parseBlocks "t" (good.extract 0 (good.size - 8)))).isSome)
+  expect "rejects unsupported dtype" ((errorOf (parse "t" (header "<i4" [4] false))).isSome)
   expect "rejects fortran order for blocks"
-    (isError (parseBlocks "t" (header "<f8" [2, 2] true)))
-  expect "rejects scalar shape for blocks" (isError (parseBlocks "t" (buildF8 [])))
+    ((errorOf (parseBlocks "t" (header "<f8" [2, 2] true))).isSome)
+  expect "rejects scalar shape for blocks" ((errorOf (parseBlocks "t" (buildF8 []))).isSome)
 
-/-- The file-backed readers return the same bits as the in-memory parsers, and reject a file whose
-header is unfit for block loading before reading its payload. -/
+/-- Header dictionaries that differ only in their spacing and quotes, one whose `descr` value is
+spelled like the key `shape`, one with a Python comment that gives `shape` too, and two whose
+comment ends at a carriage return, alone and before a line feed, with the metadata they denote. -/
+def headerSpellings : List (String × (String × Bool × Array Nat)) :=
+  [("{'descr': '<f4', 'fortran_order': False, 'shape': (1,), }", ("<f4", false, #[1])),
+   ("{'descr' : '<f4', 'fortran_order' : False, 'shape' : (1,)}", ("<f4", false, #[1])),
+   ("{\"descr\"\t:\"<f4\",\"fortran_order\":  False,\"shape\" :(1,)}", ("<f4", false, #[1])),
+   ("{'descr': 'shape', 'fortran_order': True, 'shape': (2, 3)}", ("shape", true, #[2, 3])),
+   ("{'descr': '<f8', 'fortran_order': False, 'shape': (2, 3), # \"shape\": (3, 2)\n}",
+     ("<f8", false, #[2, 3])),
+   ("{'descr': '<f8', # comment\r 'fortran_order': False, 'shape': (2, 3)}\n",
+     ("<f8", false, #[2, 3])),
+   ("{'descr': '<f8', # comment\r\n 'fortran_order': False, 'shape': (2, 3)}\n",
+     ("<f8", false, #[2, 3]))]
+
+/-- `parseHeader` reads each spelling of `headerSpellings` as the metadata it denotes, and rejects
+a dictionary that gives `shape` twice, whose shape NumPy reads as the last, `(3, 2)`. -/
+def testHeaderSpellings : IO Unit := do
+  for (dict, expected) in headerSpellings do
+    match parseHeader "t" dict with
+    | .ok metadata => expect s!"header {dict}" (metadata == expected)
+    | .error message => throw <| IO.userError s!"npy header {dict}: {message}"
+  let repeated := "{'descr': '<f8', 'fortran_order': False, 'shape': (2, 3), 'shape': (3, 2)}"
+  if let .ok metadata := parseHeader "t" repeated then
+    throw <| IO.userError s!"npy header {repeated}: read as {repr metadata}"
+
+/-- The file-backed readers return the same bits as the in-memory parsers, name a truncated payload,
+and reject a file whose header is unfit for block loading before reading its payload. -/
 def testFileReaders (fixtureDirectory : System.FilePath) : IO Unit := do
   let path := fixtureDirectory / "nn_data_io_npy.npy"
   let bs := buildF8 [6, 5, 7]
   IO.FS.writeBinFile path bs
-  let flat ← ofExcept "file flat" (← Data.NPY.read path)
-  let parsed ← ofExcept "memory flat" (parse "t" bs)
-  expect "readNpy = parseNpy" (faBitsEq flat.values parsed.values)
-  let fromFile ← ofExcept "file blocks" (← readBlocks path)
-  let fromMemory ← ofExcept "memory blocks" (parseBlocks "t" bs)
-  expect "file block count" (fromFile.blocks.size == fromMemory.blocks.size)
-  for b in [0:fromMemory.blocks.size] do
-    expect s!"file block {b}" (faBitsEq (fromFile.blocks[b]!) (fromMemory.blocks[b]!))
+  let flat ← expectOk "file flat" (← Data.NPY.read path)
+  let parsed ← expectOk "memory flat" (parse "t" bs)
+  expect "readNpy = parseNpy" (isBitwiseEqual flat.values.data parsed.values.data)
+  let fromFile ← expectOk "file blocks" (← readBlocks path)
+  let fromMemory ← expectOk "memory blocks" (parseBlocks "t" bs)
+  expect "file block count" (fromFile.values.size == fromMemory.values.size)
+  for b in [0:fromMemory.values.size] do
+    expect s!"file block {b}"
+      (isBitwiseEqual (fromFile.values[b]!).data (fromMemory.values[b]!).data)
   IO.FS.writeBinFile path (bs.extract 0 (bs.size - 8))
-  expect "file rejects truncated blocks" (isError (← readBlocks path))
+  for message in [errorOf (← Data.NPY.read path), errorOf (← readBlocks path)] do
+    expect "file names its truncated payload"
+      (match message with | some message => message.contains "NPY data truncated" | none => false)
   -- The header alone is written: a payload-free Fortran-order file must fail on the storage order,
   -- which shows the check runs before the payload read rather than as a truncation error.
   IO.FS.writeBinFile path (header "<f8" [2, 2] true)
@@ -347,28 +355,48 @@ def testFileReaders (fixtureDirectory : System.FilePath) : IO Unit := do
       expect "scalar rejection names the leading axis"
         ((message.splitOn "leading axis").length > 1)
 
-/-- Prefix readers decode only the requested C-order rows, even when later rows are absent. -/
+/-- `parse` and `read` with `leadingPrefix` decode only the requested C-order rows, even when later
+rows are absent, and reject a prefix of a Fortran-order array. -/
 def testPrefixReaders (fixtureDirectory : System.FilePath) : IO Unit := do
   let path := fixtureDirectory / "nn_data_io_npy_prefix.npy"
   for bytes in #[buildF8 [6, 5], buildF4 [6, 5]] do
-    let full ← ofExcept "prefix reference" (parse "t" bytes)
-    let hdr ← ofExcept "prefix header" (parseHeaderMeta "t" bytes)
+    let full ← expectOk "prefix reference" (parse "t" bytes)
+    let hdr ← expectOk "prefix header" (Header.parse "t" bytes)
     let prefixOnly := bytes.extract 0 (hdr.dataStart + 10 * hdr.elementBytes)
-    let selected ← ofExcept "memory prefix" (parsePrefix "t" #[2, 5] prefixOnly)
+    let selected ← expectOk "memory prefix"
+      (parse "t" prefixOnly (leadingPrefix := some #[2, 5]))
     expect "prefix shape" (selected.shape == #[2, 5])
     expect "prefix size" (selected.values.size == 10)
     for i in [:10] do
-      expect s!"prefix element {i}" (bitsEq selected.values[i]! full.values[i]!)
-    expect "full reader rejects missing later rows" (isError (parse "t" prefixOnly))
+      expect s!"prefix element {i}" ((selected.values[i]!).toBits == (full.values[i]!).toBits)
+    expect "full reader rejects missing later rows" ((errorOf (parse "t" prefixOnly)).isSome)
     expect "prefix rejects wrong trailing shape"
-      (isError (parsePrefix "t" #[2, 4] bytes))
-    expect "prefix rejects too many rows" (isError (parsePrefix "t" #[7, 5] bytes))
+      ((errorOf (parse "t" bytes (leadingPrefix := some #[2, 4]))).isSome)
+    expect "prefix rejects too many rows"
+      ((errorOf (parse "t" bytes (leadingPrefix := some #[7, 5]))).isSome)
     expect "prefix rejects missing requested data"
-      (isError (parsePrefix "t" #[2, 5] (prefixOnly.extract 0 (prefixOnly.size - 1))))
+      ((errorOf (parse "t" (prefixOnly.extract 0 (prefixOnly.size - 1))
+        (leadingPrefix := some #[2, 5]))).isSome)
     IO.FS.writeBinFile path prefixOnly
-    let fromFile ← ofExcept "file prefix" (← readPrefix path #[2, 5])
+    let fromFile ← expectOk "file prefix" (← Data.NPY.read path (leadingPrefix := some #[2, 5]))
     expect "file prefix shape" (fromFile.shape == selected.shape)
-    expect "file prefix = memory prefix" (faBitsEq fromFile.values selected.values)
+    expect "file prefix = memory prefix" (isBitwiseEqual fromFile.values.data selected.values.data)
+  -- A complete Fortran-order file, which reads whole, rejected for its storage order.
+  let fortran := Id.run do
+    let mut ba := header "<f8" [2, 2] true
+    for i in [0:4] do
+      ba := Bytes.pushWordLE ba 8 (sample i).toBits.toNat
+    pure ba
+  let orderError := fun (result : Except String Contents) =>
+    match result with
+    | .error message => (message.splitOn "C-order").length > 1
+    | .ok _ => false
+  expect "a whole Fortran-order array reads" ((errorOf (parse "t" fortran)).isNone)
+  expect "prefix rejects a Fortran-order array"
+    (orderError (parse "t" fortran (leadingPrefix := some #[1, 2])))
+  IO.FS.writeBinFile path fortran
+  expect "file prefix rejects a Fortran-order array"
+    (orderError (← Data.NPY.read path (leadingPrefix := some #[1, 2])))
 
 /-- Run every check, with the fixture files under `.lake/build/tmp`. -/
 def run : IO Unit := do
@@ -386,8 +414,9 @@ def run : IO Unit := do
   testConcurrentDeterminism
   testFortranOrder
   testRejections
+  testHeaderSpellings
   testFileReaders fixtureDirectory
   testPrefixReaders fixtureDirectory
   IO.println "npy loader: ok"
 
-end TorchLean.Test.NPY
+end TorchLeanTest.Data.NPY

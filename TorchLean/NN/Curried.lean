@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Pack
+public import TorchLean.Tensor.Rep
 
 /-!
 # Curried Tensor and Reference Arguments
@@ -25,17 +26,13 @@ def CurriedRef (Ref : Shape → Type) : List Shape → Type → Type
   | [], β => β
   | s :: ss, β => Ref s → CurriedRef Ref ss β
 
-namespace Curried
-
 /--
 Type of a curried function accepting one tensor argument per shape in `ss`.
 
 For example, `Function α [s₁, s₂] β` is `Tensor α s₁ → Tensor α s₂ → β`.
 -/
-abbrev Function (α : Type) [Storage α] : List Shape → Type → Type :=
+abbrev CurriedTensor (α : Type) [Storage α] : List Shape → Type → Type :=
   CurriedRef (fun s => Tensor α s)
-
-end Curried
 
 namespace CurriedRef
 

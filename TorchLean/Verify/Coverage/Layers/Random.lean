@@ -14,8 +14,8 @@ public import TorchLean.Tensor.Op.Table.Rule
 # Roundoff coverage of the random operators of the operator table
 
 `#roundoff_coverage` reads the routes of each registered operator from its arm of
-`TorchLean.Op.rule?`. The theorems are declared in the namespace `TorchLean.Coverage.Layers`,
-which every module under `TorchLean/Verify/Coverage/Layers/` shares.
+`TorchLean.Op.rule?`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
 
 It imports the coverage of the arithmetic of the operator table (`Elementwise/Arithmetic.lean`), so
 that a route with the statement of a route there records that theorem instead of declaring another.
@@ -23,9 +23,9 @@ that a route with the statement of a route there records that theorem instead of
 
 public section
 
-namespace TorchLean.Coverage.Layers
+namespace TorchLean
 
 #roundoff_coverage
-  layers := Op.randUniform, Op.randn, Op.dropout
+  layers := Op.rand, Op.randn, Op.dropout
 
-end TorchLean.Coverage.Layers
+end TorchLean

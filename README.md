@@ -3,24 +3,27 @@
   Formalizing Neural Networks in Lean
 </h1>
 
-TorchLean brings general tensor computations, machine learning, and mathematical proofs together
-in Lean. We can use its shape-checked tensors for linear algebra and numerical algorithms, write
-our own tensor functions, or build and train neural networks, from small examples to larger
-GPU-backed training runs. Lean is both a functional programming language and a theorem prover,
-so we can run a calculation and reason about it in the same language.
+TorchLean is an open-source framework for tensor programming, machine learning and scientific
+computing in Lean 4. A model or a numerical algorithm is an ordinary Lean definition, generic in
+its scalar type, and we use that one definition to run it on the CPU or on NVIDIA and AMD GPUs, to
+differentiate it, and to prove things about it: a gradient formula, the correctness of a graph
+rewrite, a roundoff bound, or that a classifier keeps its prediction across an input region. Each
+theorem states the assumptions it needs.
 
-We reuse the same tensor or model definition for training, graph transformations, certificate
-checks, and proofs. In Lean we can state the property we care about and prove it for that
-definition: an algebraic identity, a gradient formula, a symmetry or invariance, the correctness
-of a graph rewrite, or that a classifier keeps its prediction across an input region. FloatLib
-adds roundoff bounds for a chosen arithmetic format. Each theorem states the assumptions it needs.
+TorchLean builds on Mathlib for the real-valued mathematics and on
+[FloatLib](https://github.com/lean-dojo/FloatLib) for configurable floating-point formats, their
+reference semantics, rounding proofs and scalar intervals. Models written in Lean lower to a typed
+graph IR, and computations from PyTorch, JAX and StableHLO are imported into the same IR, so a
+model from another framework can be type-checked, run, compared with the framework's own outputs
+and reasoned about in Lean without being rewritten.
 
-On CPU and CUDA, one Lean autograd tape records operators from `TorchLean.Op`, the same table used
-for graph lowering and verification. The CPU runs their Lean rules. On CUDA, registered native
-model operators use LibTorch ATen, while custom and configured computations use generated kernels.
-Both paths record on the same Lean tape.
+The [website](https://lean-dojo.github.io/TorchLean/) describes the project and its research
+questions, and the [guide](https://lean-dojo.github.io/TorchLean/blueprint/) is the full
+introduction.
 
 ## Installation
+
+Install [Elan](https://github.com/leanprover/elan) to get the Lean version pinned by the project.
 
 ```bash
 git clone https://github.com/lean-dojo/TorchLean.git
@@ -30,35 +33,40 @@ scripts/lake.sh build
 ```
 
 `scripts/lake.sh build` builds the four libraries `TorchLean.Tensor`, `TorchLean.CUDA`,
-`TorchLean.NN`, and `TorchLean.Verify`. To build one layer, name it:
+`TorchLean.NN` and `TorchLean.Verify`. To build one of them, name it:
 `scripts/lake.sh build TorchLean.Tensor`.
 
 The [installation guide](https://lean-dojo.github.io/TorchLean/installation/) covers Linux, macOS,
-Windows/WSL and CUDA with LibTorch, and explains TorchLean's backend architecture.
+Windows/WSL and the GPU builds with LibTorch: NVIDIA GPUs with the CUDA toolkits we test (13.5,
+13.4, 13.0, 12.9 and 12.6), and AMD GPUs with ROCm.
 
 ## Quickstart
 
 ```bash
 scripts/lake.sh exe torchlean quickstart_mlp --device cpu --steps 50
 
-# Optional CUDA run
+# On an NVIDIA GPU, with LibTorch
 export TORCHLEAN_LIBTORCH_HOME=/absolute/path/to/libtorch
 scripts/lake.sh -Kcuda=true build
 scripts/lake.sh -Kcuda=true exe torchlean quickstart_mlp --device cuda --steps 50
+
+# On an AMD GPU, with ROCm and a ROCm build of torch (it presents AMD GPUs as `cuda` devices)
+export PYTORCH_ROCM_ARCH=gfx950  # your GPU's architecture
+TORCH=$(python3 -c 'import os, torch; print(os.path.dirname(torch.__file__))')
+scripts/lake.sh -Krocm=true -Klibtorch_home=$TORCH exe torchlean quickstart_mlp --device cuda --steps 50
 ```
 
-The trainer uses `Float32` by default. For binary128 or a custom format, set the scalar type
-in the [typed training example](TorchLeanExamples/Quickstart/TypedTraining.lean).
+The trainer uses `Float32` by default. For binary128 or a custom format, set the scalar type as in
+the [typed training example](TorchLeanExamples/Quickstart/TypedTraining.lean).
 
-Application code writes concrete tensor types as `Tensor α [dims...]`, with the element type first.
-For example, `Tensor Float [4, 2]` is a four-by-two tensor of `Float` values:
+Concrete tensor types are written `Tensor α [dims...]`, element type first, so `Tensor Float [4, 2]`
+is a four-by-two tensor of `Float` values:
 
 ```lean
 import TorchLean.NN.Data.Dataset
 import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
 open TorchLean
-open Trainer.Objective (mse)
 
 /-- A two-layer regression model. The dimensions are checked when the layers are composed. -/
 def model :=
@@ -77,12 +85,12 @@ def ys : Tensor Float [4, 1] :=
   [[0.2], [1.0], [1.0], [1.8]]
 
 -- The leading `4` counts samples; each sample has shapes `[2]` and `[1]`.
-def data : Trainer.Dataset [2] [1] := Data.fromTensors xs ys
+def data : Data.Dataset [2] [1] := Data.fromTensors xs ys
 
 def trainOnce : IO Unit := do
   let trainer :=
     Trainer.create model
-      { objective := mse
+      { objective := .mse
         optimizer := optim.sgd { lr := 0.05 } }
   -- Inspect the initialized model before any parameter updates.
   let initialPrediction ← trainer.predict ([0.5, -0.25] : Tensor Float [2])
@@ -93,7 +101,7 @@ def trainOnce : IO Unit := do
   trained.printSummary
 ```
 
-### Compile a Python model
+### Importing a Python model
 
 From the repository root, install the Python package with `python -m pip install -e python`,
 build the checker with `scripts/lake.sh build verify`, and put `@torchlean.compile` on a model
@@ -122,20 +130,25 @@ print(model.torchlean.report["ok"])
 ```
 
 TorchLean detects PyTorch or JAX automatically. The first call captures the computation for the
-whole batch and checks its IR structure and types. Later compatible calls reuse that graph. There is
-no extra loop over samples. PyTorch or JAX runs the captured computation itself, on the same device
-and with its own automatic differentiation. Use the same decorator on an ordinary PyTorch or JAX
-function, or use `model = torchlean.compile(model)` for a constructed PyTorch module, whose
-parameters and training methods remain available. For a class that overrides `__call__`, put the
-decorator on the class. Unsupported captures and failed checks raise an error.
+whole batch and checks its IR structure and types, and later compatible calls reuse that graph.
+PyTorch or JAX still runs the computation, on the same device and with its own automatic
+differentiation. The decorator also works on an ordinary PyTorch or JAX function, and
+`model = torchlean.compile(model)` wraps a constructed PyTorch module, whose parameters and
+training methods remain available. For a class that overrides `__call__`, put the decorator on the
+class. Unsupported captures and failed checks raise an error.
 
-These checks are about the imported graph. They don't prove that it matches the Python program, or
-that it is correct on every input. The
-[captured-computation guide](https://lean-dojo.github.io/TorchLean/examples/verify/) covers graph
-inspection, sample comparisons and Lean proof exports.
+`torchlean.stablehlo` reads a StableHLO module as MLIR text or bytecode, so programs from JAX,
+TensorFlow or PyTorch (through torch_xla) get the same check. The importer needs JAX 0.12.1 or
+later whichever framework wrote the module, and refuses an operation it can't map by name rather
+than dropping it. The [package README](python/README.md#stablehlo) lists every StableHLO operation
+with the IR operators it becomes, or the reason it is refused.
 
-An [optional Python binding](bindings/python/README.md) runs the same checker inside the Python
-process. `torchlean.compile` and `torchlean.verify` have the same interface with or without it.
+These checks are about the imported graph. A comparison with the framework covers the inputs it
+ran on, and nothing here proves that the graph matches the Python program. The
+[captured-computation example](https://lean-dojo.github.io/TorchLean/examples/verify/) covers graph
+inspection, sample comparisons and exporting the graph as a Lean module for proofs. An
+[optional Python binding](bindings/python/README.md) runs the same checker inside the Python
+process, with the same interface.
 
 ## Commands
 
@@ -145,21 +158,21 @@ scripts/lake.sh exe verify --help
 scripts/lake.sh exe verify -- torchlean-ibp
 ```
 
-For the maintained examples:
+To build the maintained examples:
 
 ```bash
 scripts/lake.sh build TorchLeanExamples
 ```
 
-## Use TorchLean From Another Lean Project
+## Using TorchLean from another Lean project
 
-TorchLean is a normal Lake package. You can depend on the Git repository directly:
+TorchLean is a normal Lake package. Depend on the Git repository directly:
 
 ```lean
 require TorchLean from git "https://github.com/lean-dojo/TorchLean.git" @ "main"
 ```
 
-Then run from the downstream project's root, using its own Lake configuration:
+Then run, from the downstream project's root:
 
 ```bash
 lake update
@@ -167,26 +180,45 @@ lake exe cache get
 lake build
 ```
 
-Model, data and training code imports the modules of the application API that define what it uses,
-as the quickstart above does. [`TorchLean/NN`](TorchLean/NN/README.md) holds `TorchLean.nn`,
-`TorchLean.Data`, `TorchLean.Trainer` and `TorchLean.optim`. Import `TorchLean.Verify.Trainer`
-to call `trained.verify center (radius := r)` after ordinary training, and
-`TorchLean.Verify.Lowering` to lower a model to a verifier graph yourself.
+Import the modules that define what you use, as the quickstart does.
+[`TorchLean/NN`](TorchLean/NN/README.md) holds `TorchLean.nn`, `TorchLean.Data`,
+`TorchLean.Trainer` and `TorchLean.optim`. Import `TorchLean.Verify.Trainer` to call
+`trained.verify center (radius := r)` after training, and `TorchLean.Verify.CROWN.Arithmetic` to
+lower a model to an IR graph yourself (`IR.lowerForward`) and run the bound passes on it.
 
-### Choosing layers
+A project that imports only `TorchLean.Tensor.*` modules compiles against FloatLib and Mathlib and
+links only the CPU tensor core, `csrc/cpu/torchlean_tensor.c`, with the pinned allocator on Linux.
+Once its imports reach `TorchLean.CUDA`, as the quickstart's do, an executable also links the stub
+compiled from `csrc/libtorch/unavailable.c`, which reports the GPU backend as not linked. Setting
+the Lake option `cuda` (NVIDIA) or `rocm` (AMD) to `true` links the LibTorch backend in its place:
+`-Kcuda=true` or `-Krocm=true` when building TorchLean itself, or the `with` clause of `require` in
+a downstream project.
 
-A project that requires TorchLean and imports only `TorchLean.Tensor.*` modules compiles against
-FloatLib and Mathlib and links only the CPU tensor core, `csrc/cpu/torchlean_tensor.c`, with the
-pinned allocator on Linux. Once its imports reach `TorchLean.CUDA`, as the quickstart's imports
-do, an executable also links the stub compiled from `csrc/libtorch/unavailable.c`, which reports
-the GPU backend as not linked. Setting the Lake option `cuda` to `true` links the LibTorch backend
-in its place: `-Kcuda=true` when building TorchLean itself, or the `with` clause of `require` in
-a project that depends on it.
+## A short tour
+
+### Execution
+
+On the CPU and the GPU, one Lean autograd tape records operators of `TorchLean.Op`, the operator
+table that graph lowering and verification also use. The CPU runs their Lean rules. On the GPU,
+registered model operators run through LibTorch's ATen, and custom and configured computations
+run as kernels that TorchLean generates and compiles with NVRTC or hipRTC. Both record on the same
+Lean tape.
+
+### Profiling
+
+`TorchLean.Profiler` records the steps, phases, operators and backward nodes of a run as spans, on
+the CPU and on CUDA, where the spans also carry device time from timed events on torch's stream.
+`scripts/lake.sh exe torchlean --profile=DIR quickstart_mlp` writes a Perfetto trace and a JSON
+summary per capture, and `torchlean profile compare` checks a summary against a baseline. The
+durations are measurements, and the way they are aggregated into rows, shares and schedules is
+proved; the guide's [Profiling page][profiling] says which is which.
+
+[profiling]: https://lean-dojo.github.io/TorchLean/blueprint/GPU-Execution-and-Kernel-Generation/Profiling-TorchLean-Programs/
 
 ### Custom tensor computations
 
-We can write a scalar calculation as an ordinary Lean function, apply it to a tensor, and choose
-the execution device at the call site:
+A scalar computation is an ordinary Lean function, applied to a tensor on the device chosen at the
+call site:
 
 ```lean
 import TorchLean.NN.Kernel.Function
@@ -202,132 +234,186 @@ def onGpu : IO (Tensor Float32 [3]) := square.run input (device := .cuda)
 -- [1.000000, 4.000000, 9.000000]
 ```
 
-CPU is the default and runs the Lean function itself. On GPU, supported calculations compile
-through NVRTC, with native FP32/FP64 or configured binary arithmetic. A scalar type or format that
-only the CPU supports runs on CPU at its own precision, with a diagnostic. Unsupported code for a
-GPU-capable type, or an unavailable GPU, returns an error. Functions can take runtime scalar
-parameters, and `f.zip left right` combines two tensors of the same shape. Indexed programs
-support bounded loops and fixed-parameter numerical recurrences, with a Lean-checked
-correspondence to the recursive equations. Whole-tensor functions use the same call,
-`f.run input`. Add `(grad := true)` to record supported operations on the autograd tape. Such a
-result has `.value` and `.backward`. Shapes and storage are inferred from the input.
-The tape does not record arbitrary indexed bodies, and `Program.gradient` compiles their
+The CPU is the default and runs the Lean function itself. On the GPU, supported computations
+compile through NVRTC or hipRTC, with native FP32/FP64 or configured binary arithmetic. A scalar
+format that only the CPU supports runs on the CPU at its own precision, with a diagnostic.
+Unsupported code for a GPU-capable type, or an unavailable GPU, returns an error. Functions can
+capture scalar parameters supplied at run time, and `f.zipWith left right` combines two tensors of
+the same shape. Whole-tensor functions use the same call, `f.run input`. Indexed programs support
+bounded loops and fixed-parameter numerical recurrences, with a Lean-checked correspondence to the
+recursive equations. `(grad := true)` records supported operations on the autograd tape, and the
+result has `.value` and `.backward`. The call site infers shapes and storage from the input. The
+tape doesn't record arbitrary indexed bodies, and for those `Program.gradient` compiles the
 gradients into kernels, proved over the reals. The
 [custom-operation guide](TorchLean/NN/Kernel/README.md) and the
-[CUDA compiler guide](TorchLean/CUDA/Kernel/README.md) cover the supported operations, indexed
-programs, lowering proofs and the native execution boundary.
+[kernel compiler guide](docs/KERNEL.md) cover the supported operations, indexed programs, the
+lowering proofs and the native execution boundary.
 
-### Proved gradients
+### Custom operators
 
-Except for `custom`, the operator table supplies a forward map and backward rule where the scalar
-has the required capabilities. Where registered, real-valued derivative certificates prove that
-the backward rule is the adjoint of the Fréchet derivative under the stated domain hypotheses. At
-a kink, a convention certificate states the selected rule. `#op_certs Op.relu` lists the
-certificates for ReLU.
+`custom_op` declares an operator from its formula on one scalar:
+
+```lean
+import TorchLean.NN.CustomOp
+open TorchLean
+
+custom_op gate (x y : α) : α := x * y + x
+```
+
+That declaration gives the tensor function, a layer for a model, its gradient on the tape, a name
+in saved graphs, a GPU kernel with a proof that it computes the formula (when the formula uses only
+arithmetic, `fma`, comparisons and `if`) and, with one more import, its roundoff bound in every
+IEEE format. `scripts/lake.sh exe torchlean quickstart_custom_ops` trains a small model with two
+of them, and the
+[custom computations example](https://lean-dojo.github.io/TorchLean/examples/custom-computations/#define-your-own-operator)
+goes through each part.
+
+### Gradients
+
+Except for `custom`, every operator of the table supplies a forward map and a backward rule where
+the scalar has the required capabilities. Every backward rule that is meant to be a derivative has
+a real-valued derivative certificate, which proves that it is the adjoint of the Fréchet
+derivative under the stated domain hypotheses. At a kink, a convention certificate states the
+selected rule, and an operator also records when its backward is a chosen rule instead (the
+straight-through estimator) and when it has no rounding to bound (a bit cast). With the modules
+that register them imported (`TorchLean.NN.Op.Pointwise.Domain` and `TorchLean.NN.Op.Piecewise`
+for ReLU), `#op_certs Op.relu` lists the certificates for ReLU.
 
 The `op_deriv` tactic checks a handwritten backward pass against its forward definition. These are
-real-arithmetic results; rounding error needs a separate bound. The
-[derivative guide](TorchLean/NN/Tactic/README.md#backward-passes) gives examples and side conditions.
+real-arithmetic results, and rounding error needs a separate bound. The
+[autograd guide](docs/AUTOGRAD.md#backward-passes) gives examples and side conditions.
 
 ### Recursion over trees
 
 `TorchLean.CUDA.Tree` runs structurally recursive functions over inductive types on the GPU.
-Derive `Sig.Inductive` for the type, then use `Fold.of` on the Lean function. The compiler stores
-the tree by levels and runs one kernel per level, with a Lean proof that the fold computes the
-source function. Hylomorphisms cover recursion whose calls do not follow an input tree, and
-unfolds build trees on the GPU.
+Derive `Sig.Inductive` for the type, then apply `Fold.of` to the Lean function. The compiler
+stores the tree by levels and runs one kernel per level, with a Lean proof that the fold computes
+the source function. Hylomorphisms cover recursion whose calls do not follow an input tree, and
+unfolds build trees on the GPU. The [tree guide](TorchLean/CUDA/Tree/README.md) works through a
+binary-tree sum and explains the supported recursion, the device API and the native execution
+boundary.
 
-The [tree guide](TorchLean/CUDA/Tree/README.md) works through a binary-tree sum and explains the
-supported recursion, device API and native execution boundary.
+### Precision and roundoff
 
-### Precision
-
-[FloatLib](https://github.com/lean-dojo/FloatLib) supplies configurable arithmetic and numerical
-proofs. Typed CPU tensors and models can use binary32, binary128 or a custom binary format without
-converting through native floats. Custom GPU computations use compatible hardware instructions or
-integer-limb arithmetic for configured binary formats. The LibTorch tape also records configured
-arithmetic, while native model operators and optimizer checkpoints require native dtypes. Decimal
-and posit formats run on CPU. See the [custom-operation guide](TorchLean/NN/Kernel/README.md).
-
-FloatLib's `roundoff` tactic reads the Lean code of a numerical operation and proves absolute or
-mixed error bounds under explicit assumptions. TorchLean extends it to tensor entries, folds and
-operators. Successful analyses produce bound theorems; registration alone does not. The
-[numerical runtime example](https://lean-dojo.github.io/TorchLean/examples/numerical-runtime/)
-and [runtime approximation guide](TorchLean/Verify/RuntimeApprox/README.md) explain the supported
-bounds and the remaining gaps.
-
-Use `Tensor.sumIn` to run the same sum in a left fold, in blocks, or in a pairwise tree.
-The IR can store the order for sums, contractions, matrix products, and other reductions.
-PyTorch, JAX and ONNX captures record left folds for those operators. The
-[reduction-order example](https://lean-dojo.github.io/TorchLean/examples/numerical-runtime/#choosing-a-reduction-order)
-shows what changes in binary32 and which bounds apply.
-
-The [typed-training example](TorchLeanExamples/Quickstart/TypedTraining.lean) trains in binary128.
+Typed CPU tensors and models can use binary32, binary128 or a custom binary format from FloatLib
+without converting through native floats. Custom GPU computations use hardware instructions where
+the format allows it and integer-limb arithmetic otherwise. The LibTorch tape also records
+configured arithmetic, while native model operators and optimizer checkpoints require native
+dtypes. Decimal and posit formats run on the CPU. The
+[typed training example](TorchLeanExamples/Quickstart/TypedTraining.lean) trains in binary128.
 Import `TorchLean.NN.Sequential.Training` for typed graphs and SGD on typed model state, or
 `TorchLean.NN.Trainer.Session` for typed trainer sessions.
 
-## Versions and Coverage
+FloatLib's `roundoff` tactic reads the Lean code of a numerical operation and proves absolute or
+mixed error bounds under explicit assumptions, and TorchLean extends it to tensor entries, folds
+and operators. For a function written once over any scalar, `roundoff` proves its bound for every
+IEEE format at once, and `#roundoff_check` puts that bound next to the actual error at chosen
+inputs. A bound theorem comes from a successful analysis, not from registration alone. The
+[numerical runtime example](https://lean-dojo.github.io/TorchLean/examples/numerical-runtime/) and
+the [roundoff guide](docs/ROUNDOFF.md) explain the supported bounds and the remaining gaps.
 
-TorchLean uses Lean 4.36.0, Mathlib v4.36.0, and FloatLib v4.1.0. The guide and optional Python
-binding use the same toolchain and inherit the library's pinned dependencies.
+Floating-point addition isn't associative, so the order of a sum can change its result. Every
+ordered operation (sums, products, dot products, contractions, matrix products, pools and scans)
+takes a reduction order as its last argument, the left fold by default, as in
+`Tensor.sum x (order := .pairwise)`. Orders compose: besides the left fold, pairwise and blocked
+sums and explicit trees, an order can split its entries into blocks (`split`), deal them out
+round-robin (`stride`), pair entries half the count apart (`halving`) or run backwards
+(`reverse`). Every composition has its coverage and depth proved, so the ordered-sum error bound
+applies to it. `#reduce_order` prints an order's tree, depth and error factor, and the
+`reduce_order` tactic proves the coverage and a depth bound of a concrete composition:
+
+```lean
+import TorchLean.Tensor.Tactic.ReduceOrder
+open TorchLean.Tensor.ReduceOrder
+
+-- Blocks of 4, each added in two strided lanes that are then halved, the blocks left to right.
+#reduce_order (split 4 (stride 2 leftFold halving) leftFold) 16
+-- depth: 6, depthBound: 6
+-- covers: yes
+```
+
+The IR stores the order of sums, contractions, matrix products and the other reductions. The
+[reduction-order example](https://lean-dojo.github.io/TorchLean/examples/numerical-runtime/#choosing-a-reduction-order)
+shows what changes in binary32 and which bounds apply.
+
+`TorchLean.Reveal` recovers the tree that a
+native sum or matrix product adds along from its outputs on chosen inputs, following the method of
+FPRev, with a proof that it returns that tree, up to the order of two children, for anything that
+adds along a binary tree. At 1,024 terms, one binary32 matrix-product entry from cuBLAS on an A100
+is a tree of depth 36. The
+[example](https://lean-dojo.github.io/TorchLean/examples/numerical-runtime/#which-order-does-a-native-sum-use)
+runs it.
+
+## Versions and coverage
+
+TorchLean uses Lean 4.36.0, Mathlib v4.36.0 and FloatLib 4.3.0. The guide and the optional Python
+binding use the same toolchain and the library's pinned dependencies.
+
+The GPU backend builds against LibTorch with CUDA 13.5.0, 13.4.1, 13.0.3, 12.9.1 and 12.6.3, each
+with a matching pip torch package, and against a ROCm build of torch for AMD GPUs. On an AMD
+Instinct MI355X with ROCm 7.2, 36 of the 37 GPU checks pass. The other one finds that ROCm's
+cross-entropy kernel returns zero for a loss as small as the least subnormal number, which
+TorchLean's semantics keep. TorchLean still uses that kernel on AMD GPUs, and the
+[backend README](csrc/libtorch/README.md#building-it) says how the loss can differ.
 
 The Python frontend imports supported tensor computations from JAX and PyTorch, including
-conditionals, scans and bounded while loops. It preserves element descriptors and explicit
-conversions in the artifact. The wire format is version 5; version 4 artifacts need to be
-recaptured. Supported types include standard binary floats, float8 formats, fixed-width integers,
-Booleans and paired-real complex values. Operation coverage differs by frontend and type.
+conditionals, scans and bounded while loops, StableHLO modules, and the static part of ONNX
+models. Supported element types include standard binary floats, float8 formats, fixed-width
+integers, Booleans and complex values as pairs of reals, and the artifact keeps element
+descriptors and explicit conversions. Operation coverage differs by frontend and type. The Python
+package needs Python 3.12 or later.
 
-The [IR guide](TorchLean/NN/IR/README.md) and [PyTorch guide](TorchLean/NN/PyTorch/README.md) give the
-supported operations, precision rules, control-flow semantics and refusal cases. The
-[trust guide](docs/TRUST_BOUNDARIES.md) separates graph checks, real-valued proofs, numerical bounds
-and external execution assumptions.
+The [IR guide](docs/IR.md) and the [PyTorch guide](docs/PYTORCH.md) give the supported operations,
+precision rules, control-flow semantics and refusal cases.
 
-## Repository Map
+## Repository layout
 
 - [`TorchLean/Tensor`](TorchLean/Tensor/README.md): shape-indexed tensors and their operations,
-  packed CPU storage, scalar formats, mathematical tensor and layer definitions with the operator
-  table, proof automation, and tensor proofs.
-- [`TorchLean/CUDA`](TorchLean/CUDA/README.md): the LibTorch boundary, the CUDA compiler for
-  custom computations, and folds over trees on the GPU.
+  packed CPU storage, scalar formats, the operator table, reduction orders, proof automation and
+  tensor proofs ([details](docs/TENSOR.md)).
+- [`TorchLean/CUDA`](TorchLean/CUDA/README.md): the LibTorch boundary, the GPU compiler for custom
+  computations, and folds over trees on the GPU ([details](docs/KERNEL.md)).
 - [`TorchLean/NN`](TorchLean/NN/README.md): the application API, model and dynamical-system
-  specifications, executable autograd, optimizers, training loops, PyTorch import/export, Jaxpr
-  graph import, RL runtime support, backend plans, the graph IR, learning theory, and proofs.
+  specifications, executable autograd, optimizers, training loops, `custom_op`, PyTorch
+  import/export, Jaxpr and StableHLO graph import, RL runtime support, backend plans, the graph
+  IR, the profiler, learning theory and proofs ([IR](docs/IR.md), [autograd](docs/AUTOGRAD.md),
+  [PyTorch](docs/PYTORCH.md)).
 - [`TorchLean/Verify`](TorchLean/Verify/README.md): CROWN and IBP, certificate checkers and CLI
-  workflows, roundoff proofs, and the floating-point bridges and contracts.
+  workflows, roundoff proofs, `#reveal_order`, and the floating-point bridges and contracts
+  ([details](docs/VERIFY.md)).
 - [`TorchLeanExamples`](TorchLeanExamples/README.md): quickstarts, runnable model examples,
-  widgets, bundled verification assets, and interoperability workflows.
-- [`TorchLeanTest`](TorchLeanTest/README.md): the tests behind `scripts/lake.sh test`, which check
-  TorchLean against PyTorch, LibTorch and CUDA, ONNX, native floating point and outside file
-  formats.
+  widgets, bundled verification assets and interoperability workflows.
+- [`TorchLeanTest`](TorchLeanTest/README.md): the tests behind `scripts/lake.sh test`, for what no
+  proof covers: GPU kernels against the CPU semantics, native floats against FloatLib, file
+  formats that other tools write, fixed bugs and one short run per model family.
 - `csrc`: native sources, with the CPU tensor core in `csrc/cpu`, the LibTorch backend and its
   stub in [`csrc/libtorch`](csrc/libtorch/README.md), and the pinned Linux allocator in
   `csrc/runtime`.
-- `python/torchlean`: the Python package that compiles PyTorch and JAX graphs to TorchLean IR and
-  checks them (`@torchlean.compile`), installed with `python -m pip install -e python`.
-- FloatLib dependency: configurable executable formats, reference semantics, rounding proofs,
-  and scalar intervals.
-- `home_page/blueprint/TorchLeanBlueprint/Guide`: source for the guide.
-- `home_page`: project website sources.
+- [`python`](python/README.md): the `torchlean` Python package, which imports PyTorch and JAX
+  graphs, StableHLO modules and the static part of ONNX models into the IR and checks them.
+- [`bindings/python`](bindings/python/README.md): the optional in-process Python binding of the
+  checker.
+- [`scripts`](scripts/README.md): the build, test and check scripts.
+- `home_page`: the website, with the guide's source in `home_page/blueprint/TorchLeanBlueprint`.
 
-## Proofs And Runtime Boundaries
+## Proofs and trust boundaries
 
 TorchLean proves properties of definitions written in Lean. It also checks certificates produced
-by external tools, including bound-propagation and scientific-computing workflows. An executable
+by external tools, such as bound-propagation and scientific-computing workflows. An executable
 certificate check reports that the checker accepted the certificate. A semantic guarantee also
 needs the checker's soundness theorem and its hypotheses, and a Lean proof needs kernel-checked
 evidence of acceptance. None of these checks certifies the program that produced the certificate.
 
-CPU instructions, CUDA kernels, cuBLAS, LibTorch, PyTorch, Julia and other external systems are
-runtime providers. [`docs/TRUST_BOUNDARIES.md`](docs/TRUST_BOUNDARIES.md) lists their interfaces,
-their assumptions and the checks available for each.
-[`docs/THIRD_PARTY_NOTICES.md`](docs/THIRD_PARTY_NOTICES.md) lists third-party sources and
-licenses, and [the AI usage disclosure](docs/CONTRIBUTING.md#ai-usage-disclosure) describes how we
-used coding assistants.
+CPU instructions, CUDA and HIP kernels, cuBLAS, LibTorch, PyTorch, Julia and other external
+systems are runtime providers. [`docs/TRUST_BOUNDARIES.md`](docs/TRUST_BOUNDARIES.md) lists their
+interfaces, their assumptions and the checks available for each, and separates graph checks,
+real-valued proofs, numerical bounds and external execution assumptions.
 
-The papers, books and standards that the specifications follow are listed in
-[docs/REFERENCES.md](docs/REFERENCES.md).
-
-Contribution guidelines are in [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
+The papers, books and standards that the specifications follow are in
+[`docs/REFERENCES.md`](docs/REFERENCES.md), and third-party sources and licenses in
+[`docs/THIRD_PARTY_NOTICES.md`](docs/THIRD_PARTY_NOTICES.md). Contribution guidelines, including
+the naming convention and [the AI usage disclosure](docs/CONTRIBUTING.md#ai-usage-disclosure), are
+in [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md).
 
 ## Citation
 
@@ -349,4 +435,4 @@ If TorchLean is useful in your work, please cite
 
 ## License
 
-TorchLean is released under the MIT License. See `LICENSE`.
+TorchLean is released under the MIT License. See [`LICENSE`](LICENSE).

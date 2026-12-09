@@ -16,15 +16,14 @@ public import TorchLean.Tensor.Layers.Linear
 
 The shape-indexed objects that IBP and CROWN work with:
 
-- `Box`, elementwise lower and upper bounds on a tensor, with the Boolean containment test
-  `Box.containsDecBool` (sound by `Box.containsDecBool_sound`).
+- Containment in a `Box` (elementwise lower and upper bounds on a tensor, defined in
+  `CROWN.FlatBox`), with the Boolean test `Box.checkContains` (sound by `Box.checkContains_sound`).
 - Affine forms `W x + b` as `TorchLean.Linear`, evaluated on boxes by `TorchLean.Linear.evalOnBox`.
 - Sign splits of weight matrices, IBP for linear layers, and affine evaluation on boxes.
 
 References:
-- Zhang et al.,
-  "Efficient Neural Network Robustness Certification with General Activation Functions" (CROWN),
-  arXiv:1811.00866.
+- Zhang et al., "Efficient Neural Network Robustness Certification with General Activation
+  Functions" (CROWN), arXiv:1811.00866.
 - Xu et al., "Automatic Perturbation Analysis for Scalable Certified Robustness and Beyond"
   (auto_LiRPA), NeurIPS 2020, arXiv:2002.12920. This generalizes LiRPA/CROWN to arbitrary
   computational graphs and introduces techniques (e.g., loss fusion) widely used in scalable
@@ -40,16 +39,6 @@ open Tensor
 
 variable {α : Type} [Storage α] [Context α]
 
-/--
-Interval box `lo <= x <= hi` over a tensor shape, the basic object of interval bound propagation
-(IBP).
--/
-structure Box (α : Type) [Storage α] (s : Shape) where
-  /-- Elementwise lower bound. -/
-  lo : Tensor α s
-  /-- Elementwise upper bound. -/
-  hi : Tensor α s
-
 namespace Box
 
 variable {s : Shape}
@@ -61,33 +50,30 @@ def Contains : ∀ {s : Shape}, Box α s → Tensor α s → Prop
   ∀ i, Contains (s := inner) ⟨b.lo.unstack i, b.hi.unstack i⟩ (x.unstack i)
 
 /-- Decide `Contains` coordinatewise with the decidable `≤` of `α`, by recursion over the shape. -/
-def containsDecBool [DecidableRel ((· ≤ ·) : α → α → Prop)] :
+def checkContains [DecidableRel ((· ≤ ·) : α → α → Prop)] :
     ∀ {s : Shape}, Box α s → Tensor α s → Bool
 | .scalar, b, x =>
     decide (b.lo.item ≤ x.item) && decide (x.item ≤ b.hi.item)
 | .dim n inner, b, x =>
     (List.finRange n).all (fun i =>
-      containsDecBool (s := inner) ⟨b.lo.unstack i, b.hi.unstack i⟩ (x.unstack i))
+      checkContains (s := inner) ⟨b.lo.unstack i, b.hi.unstack i⟩ (x.unstack i))
 
-/-- Soundness of `containsDecBool`: if the Boolean checker returns `true`, then `Box.Contains`
+/-- Soundness of `checkContains`: if the Boolean checker returns `true`, then `Box.Contains`
   holds. -/
-theorem containsDecBool_sound [DecidableRel ((· ≤ ·) : α → α → Prop)] :
+theorem checkContains_sound [DecidableRel ((· ≤ ·) : α → α → Prop)] :
     ∀ {s : Shape} (b : Box α s) (x : Tensor α s),
-      containsDecBool (s := s) b x = true → Contains (α := α) b x
+      checkContains (s := s) b x = true → Contains (α := α) b x
   | .scalar, b, x, hv => by
-      simpa [containsDecBool, Contains] using hv
+      simpa [checkContains, Contains] using hv
   | .dim n inner, b, x, hv => by
       intro i
       have hi' :
-          containsDecBool (s := inner)
+          checkContains (s := inner)
             ⟨b.lo.unstack i, b.hi.unstack i⟩ (x.unstack i) = true := by
-        have := (List.all_eq_true.mp (by simpa [containsDecBool] using hv)) i (List.mem_finRange i)
-        simpa [containsDecBool] using this
-      exact containsDecBool_sound (s := inner)
+        have := (List.all_eq_true.mp (by simpa [checkContains] using hv)) i (List.mem_finRange i)
+        simpa [checkContains] using this
+      exact checkContains_sound (s := inner)
         ⟨b.lo.unstack i, b.hi.unstack i⟩ (x.unstack i) hi'
-
-/-- Degenerate (Dirac) box with `lo = hi = t`. -/
-def point (t : Tensor α s) : Box α s := { lo := t, hi := t }
 
 /-- A tensor is contained in its own degenerate box. -/
 theorem contains_point_self [Std.Refl ((· ≤ ·) : α → α → Prop)] :
@@ -102,23 +88,13 @@ end Box
 
 namespace FlatBox
 
-/-- Cast the lower endpoint to a checked vector dimension. -/
-def loAsDim (B : FlatBox α) {m : Nat} (h : B.dim = m) : Tensor α [m] :=
-  Tensor.castShape B.lo (congrArg (fun extent => Shape.dim extent .scalar) h)
-
-/-- Cast the upper endpoint to a checked vector dimension. -/
-def hiAsDim (B : FlatBox α) {m : Nat} (h : B.dim = m) : Tensor α [m] :=
-  Tensor.castShape B.hi (congrArg (fun extent => Shape.dim extent .scalar) h)
-
-/--
-View a flattened interval box as a shape-indexed vector box, given `B.dim = m`.
-
-Most CROWN affine evaluators expect a `Box α (.dim m .scalar)`, while graph propagation stores
-runtime-shaped `FlatBox` values. The dependent casts live here, in one place.
--/
-def getScalarBox (B : FlatBox α) {m : Nat} (h : B.dim = m) : Box α (.dim m .scalar) :=
-  { lo := B.loAsDim h
-    hi := B.hiAsDim h }
+/-- The scalar box of a flat box with one entry: its only coordinate, read exactly. Any other number
+of entries is an error, so a scalar readout never sums or picks among the entries of a vector. -/
+def toScalarBox (B : FlatBox α) : Except String (Box α .scalar) :=
+  if h : B.dim = 1 then
+    pure { lo := .scalar (B.cast h).lo[0], hi := .scalar (B.cast h).hi[0] }
+  else
+    throw s!"expected a box with one entry, got {B.dim} entries"
 
 end FlatBox
 
@@ -138,14 +114,14 @@ namespace IBP
 variable [BoundOps α]
 open BoundOps
 
-/-- Positive part of a weight matrix, `W⁺ = max(W, 0)`, used by sign-split bound rules. -/
-def matPos {m n : Nat}
-    (W : Tensor α [m, n]) : Tensor α [m, n] :=
+/-- Positive part of a coefficient tensor of any shape, `W⁺ = max(W, 0)` entrywise, used by
+sign-split bound rules. -/
+def matPos {s : Shape} (W : Tensor α s) : Tensor α s :=
   Tensor.map (fun w => if w > 0 then w else 0) W
 
-/-- Negative part of a weight matrix, `W⁻ = min(W, 0)`, used by sign-split bound rules. -/
-def matNeg {m n : Nat}
-    (W : Tensor α [m, n]) : Tensor α [m, n] :=
+/-- Negative part of a coefficient tensor of any shape, `W⁻ = min(W, 0)` entrywise, used by
+sign-split bound rules. -/
+def matNeg {s : Shape} (W : Tensor α s) : Tensor α s :=
   Tensor.map (fun w => if w > 0 then 0 else w) W
 
 /--
@@ -160,7 +136,7 @@ def linear {m n : Nat}
   (W : Tensor α [m, n])
   (xB : Box α (.dim n .scalar))
   (bB : Box α (.dim m .scalar)) : Box α (.dim m .scalar) :=
-  let loOut := Tensor.dim (fun i =>
+  let loOut := Tensor.stackLeading (fun i =>
     let sum := (List.finRange n).foldl
       (fun acc j =>
         let aij := get2 W i j
@@ -170,7 +146,7 @@ def linear {m n : Nat}
           (Context.minimum (BoundOps.mulDown aij xlo) (BoundOps.mulDown aij xhi)))
       0
     Tensor.scalar (BoundOps.addDown sum (bB.lo.getScalar i)))
-  let hiOut := Tensor.dim (fun i =>
+  let hiOut := Tensor.stackLeading (fun i =>
     let sum := (List.finRange n).foldl
       (fun acc j =>
         let aij := get2 W i j
@@ -184,26 +160,21 @@ def linear {m n : Nat}
 
 end IBP
 
+end TorchLean.CROWN
+
+namespace TorchLean.Linear
+open TorchLean.CROWN
+variable {α : Type} [Storage α] [Context α]
+
 /--
 Evaluate an affine form `W x + b` on an input box, producing an output box.
 
 It runs `IBP.linear` with the bias `b` as a point box, so for each coefficient `a` the endpoint of
 `x` that minimizes or maximizes `a*x` gives the lower or upper bound.
 -/
-def _root_.TorchLean.Linear.evalOnBox {inDim outDim : Nat} [BoundOps α]
+def evalOnBox {inDim outDim : Nat} [BoundOps α]
     (aff : Linear α inDim outDim) (B : Box α (.dim inDim .scalar)) :
     Box α (.dim outDim .scalar) :=
-  IBP.linear aff.weights B (Box.point aff.bias)
+  IBP.linear aff.weight B (Box.point aff.bias)
 
-/--
-Evaluate an affine form on a flattened graph box whose dimension is `inDim`.
-
-Graph-level CROWN stores boxes as `FlatBox`, while affine evaluation works on vector-shaped boxes.
-The cast happens here at the CROWN boundary, so verifier workflows do not repeat it.
--/
-def _root_.TorchLean.Linear.evalOnFlatBox {inDim outDim : Nat} [BoundOps α]
-    (aff : Linear α inDim outDim) (B : FlatBox α) (h : B.dim = inDim) :
-    Box α (.dim outDim .scalar) :=
-  aff.evalOnBox (B.getScalarBox h)
-
-end TorchLean.CROWN
+end TorchLean.Linear

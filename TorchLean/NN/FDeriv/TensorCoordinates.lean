@@ -44,7 +44,7 @@ def coordinateEquiv (shape : Shape) : Tensor ℝ shape ≃L[ℝ] (shape.Coord �
 @[simp] theorem coordinateEquiv_symm_apply {shape : Shape}
     (x : shape.Coord → ℝ) (i : shape.Coord) :
     (coordinateEquiv shape).symm x i = x i :=
-  Rep.get_ofFn _ i
+  Tensor.get_ofCoordFn _ i
 
 /-- A single tensor coordinate is a continuous linear functional. -/
 def coordinateCLM {shape : Shape} (i : shape.Coord) : Tensor ℝ shape →L[ℝ] ℝ :=
@@ -81,12 +81,12 @@ theorem contDiffAt_iff_coordinates {shape : Shape} {n : ℕ∞ω}
     (hg i).comp x (contDiffAt_coordinate hf i)
 
 /-- Locally smooth coordinate families assemble into a locally smooth native tensor. -/
-@[fun_prop] theorem Rep.contDiffAt_ofFn {shape : Shape} {n : ℕ∞ω}
+@[fun_prop] theorem contDiffAt_ofCoordFn {shape : Shape} {n : ℕ∞ω}
     {f : E → shape.Coord → ℝ} {x : E} (hf : ∀ i, ContDiffAt ℝ n (fun y => f y i) x) :
-    ContDiffAt ℝ n (fun y => Rep.ofFn (f y)) x := by
+    ContDiffAt ℝ n (fun y => Tensor.ofCoordFn (f y)) x := by
   apply contDiffAt_iff_coordinates.2
   intro i
-  simpa only [Rep.get_ofFn] using hf i
+  simpa only [Tensor.get_ofCoordFn] using hf i
 
 /-- A binary elementwise map needs smoothness only at each current pair of coordinates. -/
 @[fun_prop] theorem contDiffAt_zipWith {shape : Shape} {n : ℕ∞ω}
@@ -118,21 +118,21 @@ theorem contDiff_iff_coordinates {shape : Shape} {n : ℕ∞ω} {f : E → Tenso
   contDiff_iff_contDiffAt.2 fun _ => contDiffAt_map (fun _ => hg.contDiffAt) hf.contDiffAt
 
 /-- Smooth coordinate families assemble into a smooth native tensor. -/
-@[fun_prop] theorem Rep.contDiff_ofFn {shape : Shape} {n : ℕ∞ω}
+@[fun_prop] theorem contDiff_ofCoordFn {shape : Shape} {n : ℕ∞ω}
     {f : E → shape.Coord → ℝ} (hf : ∀ i, ContDiff ℝ n (fun x => f x i)) :
-    ContDiff ℝ n (fun x => Rep.ofFn (f x)) :=
-  contDiff_iff_contDiffAt.2 fun _ => contDiffAt_ofFn (fun i => (hf i).contDiffAt)
+    ContDiff ℝ n (fun x => Tensor.ofCoordFn (f x)) :=
+  contDiff_iff_contDiffAt.2 fun _ => contDiffAt_ofCoordFn (fun i => (hf i).contDiffAt)
 
 /-- Reading a packed storage index preserves local smoothness. -/
-@[fun_prop] theorem Rep.contDiffAt_getFlat {shape : Shape} {n : ℕ∞ω}
+@[fun_prop] theorem contDiffAt_getFlat {shape : Shape} {n : ℕ∞ω}
     {f : E → Tensor ℝ shape} {x : E} (hf : ContDiffAt ℝ n f x)
     (i : Fin (Shape.size shape)) :
     ContDiffAt ℝ n (fun y => (f y).getFlat i) x := by
-  simpa only [Rep.get, Shape.Coord.linearize_unlinearize] using
+  simpa only [Tensor.get, Shape.Coord.linearize_unlinearize] using
     contDiffAt_coordinate hf (Shape.Coord.unlinearize i)
 
 /-- Packed row-major lookups are the same continuous coordinate functionals. -/
-@[fun_prop] theorem Rep.contDiff_getFlat {shape : Shape} {n : ℕ∞ω}
+@[fun_prop] theorem contDiff_getFlat {shape : Shape} {n : ℕ∞ω}
     {f : E → Tensor ℝ shape} (hf : ContDiff ℝ n f) (i : Fin (Shape.size shape)) :
     ContDiff ℝ n (fun x => (f x).getFlat i) :=
   contDiff_iff_contDiffAt.2 fun _ => contDiffAt_getFlat hf.contDiffAt i
@@ -141,10 +141,10 @@ theorem contDiff_iff_coordinates {shape : Shape} {n : ℕ∞ω} {f : E → Tenso
 @[fun_prop] theorem contDiffAt_sum {shape : Shape} {n : ℕ∞ω}
     {f : E → Tensor ℝ shape} {x : E} (hf : ContDiffAt ℝ n f x) :
     ContDiffAt ℝ n (fun y => Tensor.sum (f y)) x := by
-  simp only [Tensor.sum_eq_foldl, Rep.foldl_eq_fin_foldl,
+  simp only [Tensor.sum_eq_foldl, Tensor.foldl_eq_fin_foldl,
       Fin.foldl_eq_foldl_finRange]
-  exact List.contDiffAt_foldl _ (by fun_prop) contDiffAt_const
-    (fun i _ => Rep.contDiffAt_getFlat hf i)
+  exact TorchLean.List.contDiffAt_foldl _ (by fun_prop) contDiffAt_const
+    (fun i _ => Tensor.contDiffAt_getFlat hf i)
 
 /-- Summing the packed tensor preserves smoothness, including when it has no entries. -/
 @[fun_prop] theorem contDiff_sum {shape : Shape} {n : ℕ∞ω}
@@ -181,10 +181,10 @@ theorem contDiff_iff_coordinates {shape : Shape} {n : ℕ∞ω} {f : E → Tenso
     (hf : ContDiffAt ℝ n f x) (hg : ContDiffAt ℝ n g x) :
     ContDiffAt ℝ n (fun y => Tensor.matmul (f y) (g y)) x := by
   simp only [Tensor.matmul_eq_ofFn]
-  apply Rep.contDiffAt_ofFn
+  apply Tensor.contDiffAt_ofCoordFn
   intro i
   simp only [get2_eq_apply]
-  exact List.contDiffAt_foldl _ (by fun_prop) contDiffAt_const
+  exact TorchLean.List.contDiffAt_foldl _ (by fun_prop) contDiffAt_const
     (fun k _ => (contDiffAt_coordinate hf _).mul (contDiffAt_coordinate hg _))
 
 /-- Matrix multiplication preserves smoothness when both operands vary. -/
@@ -195,17 +195,17 @@ theorem contDiff_iff_coordinates {shape : Shape} {n : ℕ∞ω} {f : E → Tenso
   contDiff_iff_contDiffAt.2 fun _ => contDiffAt_matmul hf.contDiffAt hg.contDiffAt
 
 /-- Fixed coordinate reads preserve local smoothness, including repeated reads and empty outputs. -/
-@[fun_prop] theorem Rep.contDiffAt_pull {source target : Shape} {n : ℕ∞ω}
+@[fun_prop] theorem contDiffAt_pull {source target : Shape} {n : ℕ∞ω}
     (index : target.Coord → source.Coord) {f : E → Tensor ℝ source} {x : E}
     (hf : ContDiffAt ℝ n f x) :
-    ContDiffAt ℝ n (fun y => Rep.pull index (f y)) x := by
+    ContDiffAt ℝ n (fun y => Tensor.pull index (f y)) x := by
   simpa only [Function.comp_def, pullCLM_apply] using
     (pullCLM index).contDiff.contDiffAt.comp x hf
 
 /-- Fixed coordinate reads preserve smoothness, including repeated reads and empty outputs. -/
-@[fun_prop] theorem Rep.contDiff_pull {source target : Shape} {n : ℕ∞ω}
+@[fun_prop] theorem contDiff_pull {source target : Shape} {n : ℕ∞ω}
     (index : target.Coord → source.Coord) {f : E → Tensor ℝ source}
-    (hf : ContDiff ℝ n f) : ContDiff ℝ n (fun x => Rep.pull index (f x)) :=
+    (hf : ContDiff ℝ n f) : ContDiff ℝ n (fun x => Tensor.pull index (f x)) :=
   contDiff_iff_contDiffAt.2 fun _ => contDiffAt_pull index hf.contDiffAt
 
 /-- Assemble one scalar derivative for each output coordinate into a tensor derivative. -/

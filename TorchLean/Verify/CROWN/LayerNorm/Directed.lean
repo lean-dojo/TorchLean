@@ -36,6 +36,17 @@ variable {α : Type} [Storage α] [Context α] [BoundOps α]
 
 local notation "value" => LawfulBoundOps.toReal (α := α)
 
+end
+end TorchLean.CROWN.Graph
+
+namespace TorchLean.CROWN.Interval
+noncomputable section
+open TorchLean.CROWN.LawfulBoundOps (toReal_minimum toReal_maximum)
+open TorchLean.CROWN (square_le_max)
+variable {α : Type} [Storage α] [Context α] [BoundOps α]
+  [LawfulBoundOps α]
+local notation "value" => LawfulBoundOps.toReal (α := α)
+
 /--
 The directed square interval of the LayerNorm variance stage encloses `x * x` for every `x` in the
 input interval.
@@ -79,6 +90,17 @@ theorem square_encloses
   · rw [toReal_maximum]
     exact (square_le_max hlo hhi).trans
       (max_le_max (LawfulBoundOps.le_mulUp lo lo) (LawfulBoundOps.le_mulUp hi hi))
+
+end
+end TorchLean.CROWN.Interval
+
+namespace TorchLean.CROWN.Graph
+open LawfulBoundOps (toReal_minimum toReal_maximum)
+open CROWN (square_le_max)
+noncomputable section
+variable {α : Type} [Storage α] [Context α] [BoundOps α]
+  [LawfulBoundOps α]
+local notation "value" => LawfulBoundOps.toReal (α := α)
 
 /-- The smaller rounded-down endpoint product and the larger rounded-up one enclose `x` times the
 stored scale, for a scale of either sign. The scale is read exactly, and only the endpoint products

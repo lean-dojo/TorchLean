@@ -41,7 +41,7 @@ position `i` of the result holds position `σ i` of the input.
 /-- Reindex the outermost axis of a tensor by a permutation. -/
 def reindexOuter {α : Type} [Storage α] {n : Nat} {s : Shape} (σ : Equiv.Perm (Fin n)) :
     Tensor α (.dim n s) → Tensor α (.dim n s) :=
-  fun tensor => Tensor.dim (fun i => tensor.unstack (σ i))
+  fun tensor => Tensor.stackLeading (fun i => tensor.unstack (σ i))
 
 /-- Slice `i` of the permuted tensor is slice `σ i` of the original. -/
 @[simp] theorem unstack_reindexOuter {α : Type} [Storage α] {n : Nat} {s : Shape}
@@ -53,7 +53,7 @@ def reindexOuter {α : Type} [Storage α] {n : Nat} {s : Shape} (σ : Equiv.Perm
 def reindexCols {α : Type} [Storage α] {m n : Nat} (σ : Equiv.Perm (Fin n)) :
     Tensor α [m, n] → Tensor α [m, n] :=
   fun matrix =>
-    Tensor.dim (fun i =>
+    Tensor.stackLeading (fun i =>
       reindexOuter (α := α) (n := n) (s := .scalar) σ (matrix.unstack i))
 
 /-- On a matrix, reindexing the outer axis permutes the rows: entry `(i, j)` is entry `(σ i, j)`
@@ -62,7 +62,7 @@ of the original. -/
     (σ : Equiv.Perm (Fin m)) (A : Tensor α [m, n]) (i : Fin m) (j : Fin n) :
     Tensor.get2 (reindexOuter (α := α) (n := m) (s := .dim n .scalar) σ A) i j =
       Tensor.get2 A (σ i) j := by
-  simp [Tensor.get2]
+  simp [Tensor.get2_eq_getScalar_unstack]
 
 /-- Reindexing the columns of a matrix permutes them: entry `(i, j)` is entry `(i, σ j)` of the
 original. -/
@@ -70,10 +70,10 @@ original. -/
     (σ : Equiv.Perm (Fin n)) (A : Tensor α [m, n]) (i : Fin m) (j : Fin n) :
     Tensor.get2 (reindexCols (α := α) (m := m) (n := n) σ A) i j =
       Tensor.get2 A i (σ j) := by
-  simp [reindexCols, reindexOuter, Tensor.get2, Tensor.getScalar]
+  simp [reindexCols, reindexOuter, Tensor.get2]
 
 /-- Simultaneously permute rows and columns of an `n×n` matrix by the same permutation. -/
-def permMatrix {α : Type} [Storage α] {n : Nat} (σ : Equiv.Perm (Fin n))
+def reindexRowsCols {α : Type} [Storage α] {n : Nat} (σ : Equiv.Perm (Fin n))
     (A : Tensor α [n, n]) : Tensor α [n, n] :=
   reindexOuter (α := α) (n := n) (s := .dim n .scalar) σ
     (reindexCols (α := α) (m := n) (n := n) σ A)
@@ -82,10 +82,10 @@ def permMatrix {α : Type} [Storage α] {n : Nat} (σ : Equiv.Perm (Fin n))
 
 Attention scores transform this way under a token permutation, because the query index and the
 key index move with the same `σ`. -/
-@[simp] theorem get2_permMatrix {α : Type} [Storage α] {n : Nat}
+@[simp] theorem get2_reindexRowsCols {α : Type} [Storage α] {n : Nat}
     (σ : Equiv.Perm (Fin n)) (A : Tensor α [n, n]) (i j : Fin n) :
-    Tensor.get2 (permMatrix (α := α) (n := n) σ A) i j = Tensor.get2 A (σ i) (σ j) := by
-  simp [permMatrix]
+    Tensor.get2 (reindexRowsCols (α := α) (n := n) σ A) i j = Tensor.get2 A (σ i) (σ j) := by
+  simp [reindexRowsCols]
 
 /-!
 ## Softmax equivariance
@@ -96,10 +96,13 @@ The spec softmax on vectors subtracts the maximum before exponentiating,
 the shift `m` is chosen.
 -/
 
-namespace SoftmaxEquivariance
+end TorchLean.Attention
+
+namespace TorchLean.Softmax
+open TorchLean.Attention
 
 /-- Spec vector softmax commutes with reindexing, including for an empty vector. -/
-theorem _root_.TorchLean.Softmax.vec_reindexOuter {n : Nat} (σ : Equiv.Perm (Fin n))
+theorem vec_reindexOuter {n : Nat} (σ : Equiv.Perm (Fin n))
     (t : Tensor ℝ [n]) :
     Softmax.vec (α := ℝ) (n := n)
         (reindexOuter (α := ℝ) (n := n) (s := .scalar) σ t)
@@ -114,18 +117,23 @@ theorem _root_.TorchLean.Softmax.vec_reindexOuter {n : Nat} (σ : Equiv.Perm (Fi
   simp only [hget, Softmax.getScalar_vec_eq_exp_div]
   rw [Equiv.sum_comp σ (fun j => Real.exp (t.getScalar j))]
 
+end TorchLean.Softmax
+
+namespace TorchLean.Attention
+open Tensor
+
 /-- Matrix axis-`1` softmax commutes with simultaneous row/column permutations. -/
-theorem _root_.TorchLean.Attention.softmax_permMatrix {n : Nat} (σ : Equiv.Perm (Fin n))
+theorem softmax_reindexRowsCols {n : Nat} (σ : Equiv.Perm (Fin n))
     (A : Tensor ℝ [n, n]) :
-    Tensor.softmax (permMatrix (α := ℝ) (n := n) σ A) ⟨1, Nat.one_lt_two⟩
+    Tensor.softmax (reindexRowsCols (α := ℝ) (n := n) σ A) ⟨1, Nat.one_lt_two⟩
       =
-    permMatrix (α := ℝ) (n := n) σ
+    reindexRowsCols (α := ℝ) (n := n) σ
       (Tensor.softmax (α := ℝ) (s := [n, n]) A ⟨1, Shape.AxisInBounds.proof⟩) := by
   let rows := A.unstack
-  rw [← Tensor.dim_unstack A]
+  rw [← Tensor.stackLeading_unstack A]
   change
-    Tensor.softmax (permMatrix σ (Tensor.dim rows)) ⟨1, Shape.AxisInBounds.proof⟩ =
-      permMatrix σ (Tensor.softmax (Tensor.dim rows) ⟨1, Shape.AxisInBounds.proof⟩)
+    Tensor.softmax (reindexRowsCols σ (Tensor.stackLeading rows)) ⟨1, Shape.AxisInBounds.proof⟩ =
+      reindexRowsCols σ (Tensor.softmax (Tensor.stackLeading rows) ⟨1, Shape.AxisInBounds.proof⟩)
   have hsoftmax (matrix : Tensor ℝ [n, n]) :
       Tensor.softmax (α := ℝ) (s := [n, n]) matrix ⟨1, Shape.AxisInBounds.proof⟩ =
         Softmax.innermost matrix :=
@@ -133,24 +141,16 @@ theorem _root_.TorchLean.Attention.softmax_permMatrix {n : Nat} (σ : Equiv.Perm
   rw [hsoftmax, hsoftmax]
   apply Tensor.ext_get2
   intro i j
-  rw [get2_permMatrix]
-  change
-    Tensor.getScalar
-        ((Softmax.innermost
-          (permMatrix σ (Tensor.dim rows))).unstack i) j =
-      Tensor.getScalar
-        ((Softmax.innermost (Tensor.dim rows)).unstack (σ i)) (σ j)
+  rw [get2_reindexRowsCols, Tensor.get2_eq_getScalar_unstack, Tensor.get2_eq_getScalar_unstack]
   rw [Softmax.unstack_innermost_matrix]
   rw [Softmax.unstack_innermost_matrix]
   have h := congrArg (fun vector : Tensor ℝ [n] => vector.getScalar j)
     (Softmax.vec_reindexOuter σ (rows (σ i)))
-  simpa [permMatrix, reindexOuter, reindexCols,
+  simpa [reindexRowsCols, reindexOuter, reindexCols,
     Tensor.getScalar] using h
 
-end SoftmaxEquivariance
-
 /-!
-## Linear algebra: matmul/transpose commute with permutations
+## Linear algebra: projections, matmul and transpose commute with permutations
 -/
 
 /--
@@ -174,22 +174,20 @@ theorem matmul_reindexOuter_reindexCols {m n p : Nat}
   simp [Tensor.get2_matmul_eq_sum]
 
 /--
-Permuting the rows of the left factor permutes the rows of the product the same way.
-
-For a projection `x W` this is token equivariance: every token row meets the same weight matrix,
-so reordering the tokens before the projection reorders the output rows.
+Permuting the token rows before a projection permutes the projected rows the same way, over every
+scalar: every row meets the same weight (`MultiheadAttention.project`), which is the token
+equivariance of the projections.
 -/
-theorem matmul_reindexOuter_left {m n p : Nat}
-    (σ : Equiv.Perm (Fin m))
-    (A : Tensor ℝ [m, n])
-    (B : Tensor ℝ [n, p]) :
-    Tensor.matmul (reindexOuter (α := ℝ) (n := m) (s := .dim n .scalar) σ A) B
-      =
-    reindexOuter (α := ℝ) (n := m) (s := .dim p .scalar) σ (Tensor.matmul A B) := by
-  classical
-  apply Tensor.ext_get2
-  intro i j
-  simp [Tensor.get2_matmul_eq_sum]
+theorem project_reindexOuter {α : Type} [Context α] {m inDim outDim : Nat}
+    (σ : Equiv.Perm (Fin m)) (W : Tensor α [outDim, inDim]) (x : Tensor α [m, inDim]) :
+    MultiheadAttention.project W (reindexOuter (α := α) (n := m) (s := .dim inDim .scalar) σ x) =
+      reindexOuter (α := α) (n := m) (s := .dim outDim .scalar) σ
+        (MultiheadAttention.project W x) := by
+  rw [← stackLeading_unstack (MultiheadAttention.project W _),
+    ← stackLeading_unstack (reindexOuter (α := α) (n := m) (s := .dim outDim .scalar) σ _)]
+  congr 1
+  funext i
+  simp [MultiheadAttention.project, Linear.batchForward, mapLeading_dim, mapLeading_scalar]
 
 /--
 Transposition converts a row permutation into a column permutation.
@@ -207,7 +205,7 @@ theorem permute_adjacentSwap_reindexOuter {m n : Nat}
   classical
   apply Tensor.ext_get2
   intro i j
-  simp [Tensor.get2_transpose]
+  simp [Tensor.get2_permute_adjacentSwap]
 
 /-!
 ## Main theorem: self-attention equivariance
@@ -219,11 +217,11 @@ Elementwise scaling commutes with simultaneous row/column reindexing.
 Scaled dot-product attention divides every score by the same scalar, so the main proof can move
 the scaling past the conjugation of the score matrix.
 -/
-theorem scale_permMatrix {n : Nat} (σ : Equiv.Perm (Fin n))
+theorem scale_reindexRowsCols {n : Nat} (σ : Equiv.Perm (Fin n))
     (A : Tensor ℝ [n, n]) (c : ℝ) :
-    Tensor.scale (permMatrix (α := ℝ) (n := n) σ A) c
+    Tensor.scale (reindexRowsCols (α := ℝ) (n := n) σ A) c
       =
-    permMatrix (α := ℝ) (n := n) σ (Tensor.scale A c) := by
+    reindexRowsCols (α := ℝ) (n := n) σ (Tensor.scale A c) := by
   classical
   have get2_scale {m n : Nat}
       (M : Tensor ℝ [m, n]) (c : ℝ) (i : Fin m) (j : Fin n) :
@@ -232,7 +230,7 @@ theorem scale_permMatrix {n : Nat} (σ : Equiv.Perm (Fin n))
   apply Tensor.ext_get2
   intro i j
   -- Both sides reduce to `(A[σ i, σ j]) * c`.
-  simp [get2_permMatrix, get2_scale]
+  simp [get2_reindexRowsCols, get2_scale]
 
 /--
 Multiplying a simultaneously permuted attention matrix by a row-permuted value matrix row-permutes
@@ -241,11 +239,11 @@ the product.
 In the main proof it is the last step inside the attention block: the column permutation of the
 weights and the row permutation of the values cancel on the summation index.
 -/
-theorem matmul_permMatrix_reindexOuter
+theorem matmul_reindexRowsCols_reindexOuter
     {n d : Nat} (σ : Equiv.Perm (Fin n))
     (A : Tensor ℝ [n, n])
     (B : Tensor ℝ [n, d]) :
-    Tensor.matmul (permMatrix (α := ℝ) (n := n) σ A)
+    Tensor.matmul (reindexRowsCols (α := ℝ) (n := n) σ A)
         (reindexOuter (α := ℝ) (n := n) (s := .dim d .scalar) σ B)
       =
     reindexOuter (α := ℝ) (n := n) (s := .dim d .scalar) σ
@@ -258,74 +256,61 @@ theorem matmul_permMatrix_reindexOuter
   simpa using
     (Equiv.sum_comp σ (fun k : Fin n => (get2 A (σ i) k) * (get2 B k j)))
 
+end TorchLean.Attention
+
+namespace TorchLean.Tensor
+open TorchLean.Attention
+
 /--
 Self-attention without positional encodings is equivariant under every token permutation:
 reordering the input rows by `σ` reorders the output rows by `σ`.
 
 The proof follows the permutation through the block. `Q`, `K` and `V` are reordered, the score
 matrix is conjugated by the permutation, the row-wise softmax commutes with that conjugation, and
-the products with `V` and `Wo` turn it back into a reordering of the rows. The statement is about
-the spec block and does not cover the CUDA kernels.
+the product with `V` and the output projection turn it back into a reordering of the rows. The
+statement is about the spec block and does not cover the CUDA kernels.
 -/
-theorem _root_.TorchLean.Tensor.selfAttention_reindexOuter
+theorem selfAttention_reindexOuter
     {n dModel projDim : Nat}
     (σ : Equiv.Perm (Fin n))
     (x : Tensor ℝ [n, dModel])
-    (Wq : Tensor ℝ [dModel, projDim])
-    (Wk : Tensor ℝ [dModel, projDim])
-    (Wv : Tensor ℝ [dModel, projDim])
-    (Wo : Tensor ℝ [projDim, dModel])
-    (h1 : n ≠ 0) :
+    (Wq : Tensor ℝ [projDim, dModel])
+    (Wk : Tensor ℝ [projDim, dModel])
+    (Wv : Tensor ℝ [projDim, dModel])
+    (Wo : Tensor ℝ [dModel, projDim]) :
     Tensor.selfAttention (α := ℝ) (n := n) (dModel := dModel) (projDim := projDim)
         (x := reindexOuter (α := ℝ) (n := n) (s := .dim dModel .scalar) σ x)
-        (Wq := Wq) (Wk := Wk) (Wv := Wv) (Wo := Wo) h1
+        (Wq := Wq) (Wk := Wk) (Wv := Wv) (Wo := Wo)
       =
     reindexOuter (α := ℝ) (n := n) (s := .dim dModel .scalar) σ
       (Tensor.selfAttention (α := ℝ) (n := n) (dModel := dModel) (projDim := projDim)
-        (x := x) (Wq := Wq) (Wk := Wk) (Wv := Wv) (Wo := Wo) h1) := by
+        (x := x) (Wq := Wq) (Wk := Wk) (Wv := Wv) (Wo := Wo)) := by
   classical
   cases n with
   | zero =>
-      cases (h1 rfl)
+      exact Tensor.ext fun c => c.1.elim0
   | succ n' =>
-      let Q : Tensor ℝ [Nat.succ n', projDim] := Tensor.matmul x Wq
-      let K : Tensor ℝ [Nat.succ n', projDim] := Tensor.matmul x Wk
-      let V : Tensor ℝ [Nat.succ n', projDim] := Tensor.matmul x Wv
+      let Q : Tensor ℝ [Nat.succ n', projDim] := MultiheadAttention.project Wq x
+      let K : Tensor ℝ [Nat.succ n', projDim] := MultiheadAttention.project Wk x
+      let V : Tensor ℝ [Nat.succ n', projDim] := MultiheadAttention.project Wv x
 
       -- Input projections commute with token permutation.
-      have hQ :
-          Tensor.matmul (reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim dModel .scalar) σ x) Wq
-            =
-          reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ Q := by
-        simpa [Q] using
-          (matmul_reindexOuter_left (σ := σ) (A := x) (B := Wq))
-      have hK :
-          Tensor.matmul (reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim dModel .scalar) σ x) Wk
-            =
-          reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ K := by
-        simpa [K] using
-          (matmul_reindexOuter_left (σ := σ) (A := x) (B := Wk))
-      have hV :
-          Tensor.matmul (reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim dModel .scalar) σ x) Wv
-            =
-          reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ V := by
-        simpa [V] using
-          (matmul_reindexOuter_left (σ := σ) (A := x) (B := Wv))
+      have hQ := project_reindexOuter σ Wq x
+      have hK := project_reindexOuter σ Wk x
+      have hV := project_reindexOuter σ Wv x
 
-      -- Attention contexts for the original tokens and for the permuted ones.
-      let ctx : Inputs ℝ (Nat.succ n') (Nat.succ n') projDim h1 h1 :=
-        { query := Q, key := K, value := V, mask := none }
-      let ctxσ : Inputs ℝ (Nat.succ n') (Nat.succ n') projDim h1 h1 :=
-        { query := reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ Q
-          key := reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ K
-          value := reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ V
-          mask := none }
+      -- Attention of the original tokens and of the permuted ones.
+      let attend : (Q K V : Tensor ℝ [Nat.succ n', projDim]) → Tensor ℝ [Nat.succ n', projDim] :=
+        fun Q K V =>
+          Tensor.scaledDotProductAttention (batch := []) Q K V
+              (1 / scaleDenominator (α := ℝ) projDim)
+      let reorder := reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ
 
       -- Equivariance of the scaled dot-product attention block (mask = none).
       have hSDA :
-          scaledDotProduct (α := ℝ) (ctx := ctxσ) =
+          attend (reorder Q) (reorder K) (reorder V) =
             reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ
-              (scaledDotProduct (α := ℝ) (ctx := ctx)) := by
+              (attend Q K V) := by
         -- Unfold the definition (mask = none) and rewrite each intermediate.
         -- scores: `Q Kᵀ` is conjugated by `permMatrix σ`.
         have hScores :
@@ -335,7 +320,7 @@ theorem _root_.TorchLean.Tensor.selfAttention_reindexOuter
                   (reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ K)
                   (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ])
               =
-            permMatrix (α := ℝ) (n := Nat.succ n') σ
+            reindexRowsCols (α := ℝ) (n := Nat.succ n') σ
               (Tensor.matmul Q (Tensor.permute K
                   (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ])) := by
           -- Push `σ` through transpose (rows → cols), then apply the matmul permutation lemma.
@@ -361,73 +346,68 @@ theorem _root_.TorchLean.Tensor.selfAttention_reindexOuter
         -- scale commutes with `permMatrix`.
         have hScaledScores :
             Tensor.scale
-                (permMatrix (α := ℝ) (n := Nat.succ n') σ
+                (reindexRowsCols (α := ℝ) (n := Nat.succ n') σ
                   (Tensor.matmul Q (Tensor.permute K
                       (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ])))
-                (scaleDenom (α := ℝ) projDim)⁻¹
+                (scaleDenominator (α := ℝ) projDim)⁻¹
               =
-            permMatrix (α := ℝ) (n := Nat.succ n') σ
+            reindexRowsCols (α := ℝ) (n := Nat.succ n') σ
               (Tensor.scale (Tensor.matmul Q (Tensor.permute K
                   (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ]))
-                (scaleDenom (α := ℝ) projDim)⁻¹) := by
+                (scaleDenominator (α := ℝ) projDim)⁻¹) := by
           simpa using
-            (scale_permMatrix (σ := σ)
+            (scale_reindexRowsCols (σ := σ)
               (A := Tensor.matmul Q (Tensor.permute K
                   (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ]))
-              (c := (scaleDenom (α := ℝ) projDim)⁻¹))
+              (c := (scaleDenominator (α := ℝ) projDim)⁻¹))
 
         -- softmax commutes with `permMatrix`.
         have hWeights :
-            Tensor.softmax (α := ℝ) (s := [Nat.succ n',
-                Nat.succ n']) (permMatrix (α := ℝ) (n := Nat.succ n') σ
+            Softmax.innermost (reindexRowsCols (α := ℝ) (n := Nat.succ n') σ
                   (Tensor.scale
                       (Tensor.matmul Q (Tensor.permute K
                           (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ]))
-                    (scaleDenom (α := ℝ) projDim)⁻¹)) ⟨1, Shape.AxisInBounds.proof⟩
+                    (scaleDenominator (α := ℝ) projDim)⁻¹))
               =
-            permMatrix (α := ℝ) (n := Nat.succ n') σ
-              (Tensor.softmax (α := ℝ) (s := [Nat.succ n',
-                  Nat.succ n']) (Tensor.scale (Tensor.matmul Q
+            reindexRowsCols (α := ℝ) (n := Nat.succ n') σ
+              (Softmax.innermost (Tensor.scale (Tensor.matmul Q
                       (Tensor.permute K
                           (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ]))
-                  (scaleDenom (α := ℝ) projDim)⁻¹) ⟨1, Nat.one_lt_two⟩) := by
-          simpa using
-            (softmax_permMatrix (n := Nat.succ n') (σ := σ)
+                  (scaleDenominator (α := ℝ) projDim)⁻¹)) := by
+          exact
+            (softmax_reindexRowsCols (n := Nat.succ n') (σ := σ)
               (A := Tensor.scale
                 (Tensor.matmul Q (Tensor.permute K
                     (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ]))
-                (scaleDenom (α := ℝ) projDim)⁻¹))
+                (scaleDenominator (α := ℝ) projDim)⁻¹))
 
         -- final matmul with `V` turns the conjugation into an outer reindexing.
         have hOut :
             Tensor.matmul
-                (permMatrix (α := ℝ) (n := Nat.succ n') σ
-                  (Tensor.softmax (α := ℝ) (s := [Nat.succ n',
-                      Nat.succ n']) (Tensor.scale
+                (reindexRowsCols (α := ℝ) (n := Nat.succ n') σ
+                  (Softmax.innermost (Tensor.scale
                       (Tensor.matmul Q (Tensor.permute K
                           (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ]))
-                      (scaleDenom (α := ℝ) projDim)⁻¹) ⟨1, Shape.AxisInBounds.proof⟩))
+                      (scaleDenominator (α := ℝ) projDim)⁻¹)))
                 (reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ V)
               =
             reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ
               (Tensor.matmul
-                (Tensor.softmax (α := ℝ) (s := [Nat.succ n',
-                    Nat.succ n']) (Tensor.scale (Tensor.matmul Q
+                (Softmax.innermost (Tensor.scale (Tensor.matmul Q
                         (Tensor.permute K
                             (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ]))
-                    (scaleDenom (α := ℝ) projDim)⁻¹) ⟨1, Shape.AxisInBounds.proof⟩)
+                    (scaleDenominator (α := ℝ) projDim)⁻¹))
                 V) := by
           simpa using
-            (matmul_permMatrix_reindexOuter (σ := σ)
-              (A := Tensor.softmax (α := ℝ) (s := [Nat.succ n',
-                  Nat.succ n']) (Tensor.scale (Tensor.matmul Q
+            (matmul_reindexRowsCols_reindexOuter (σ := σ)
+              (A := Softmax.innermost (Tensor.scale (Tensor.matmul Q
                       (Tensor.permute K
                           (Shape.adjacentSwap [n'.succ, projDim] 0) [projDim, n'.succ]))
-                  (scaleDenom (α := ℝ) projDim)⁻¹) ⟨1, Shape.AxisInBounds.proof⟩)
+                  (scaleDenominator (α := ℝ) projDim)⁻¹))
               (B := V))
 
         -- Rewriting the intermediates one at a time with `rw` keeps `simp` from looping.
-        simp only [scaledDotProduct, ctxσ, ctx]
+        simp only [attend, reorder, Tensor.scaledDotProductAttention_unbatched]
         simp only [scaledProductsSlice_one Numeric.QuotientArithmetic.supported_real,
           Bool.false_eq_true, ↓reduceIte]
         simp only [one_div]
@@ -439,28 +419,25 @@ theorem _root_.TorchLean.Tensor.selfAttention_reindexOuter
       calc
         Tensor.selfAttention (α := ℝ) (n := Nat.succ n') (dModel := dModel) (projDim := projDim)
             (x := reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim dModel .scalar) σ x)
-            (Wq := Wq) (Wk := Wk) (Wv := Wv) (Wo := Wo) h1
+            (Wq := Wq) (Wk := Wk) (Wv := Wv) (Wo := Wo)
             =
-          Tensor.matmul (scaledDotProduct (α := ℝ) (ctx := ctxσ)) Wo := by
-            simp [Tensor.selfAttention, Q, K, V, hQ, hK, hV, ctxσ]
+          MultiheadAttention.project Wo (attend (reorder Q) (reorder K) (reorder V)) := by
+            simp [Tensor.selfAttention, Q, K, V, hQ, hK, hV, attend, reorder]
         _ =
-          Tensor.matmul
+          MultiheadAttention.project Wo
             (reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim projDim .scalar) σ
-              (scaledDotProduct (α := ℝ) (ctx := ctx)))
-            Wo := by
+              (attend Q K V)) := by
               simp [hSDA]
         _ =
           reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim dModel .scalar) σ
-            (Tensor.matmul (scaledDotProduct (α := ℝ) (ctx := ctx)) Wo) := by
+            (MultiheadAttention.project Wo (attend Q K V)) :=
               -- push `σ` through the final projection `Wo`
-              exact
-                (matmul_reindexOuter_left (σ := σ)
-                  (A := scaledDotProduct (α := ℝ) (ctx := ctx)) (B := Wo))
+              project_reindexOuter σ Wo (attend Q K V)
         _ =
           reindexOuter (α := ℝ) (n := Nat.succ n') (s := .dim dModel .scalar) σ
             (Tensor.selfAttention (α := ℝ) (n := Nat.succ n') (dModel := dModel)
               (projDim := projDim)
-              (x := x) (Wq := Wq) (Wk := Wk) (Wv := Wv) (Wo := Wo) h1) := by
-              simp [Tensor.selfAttention, Q, K, V, ctx]
+              (x := x) (Wq := Wq) (Wk := Wk) (Wv := Wv) (Wo := Wo)) := by
+              simp [Tensor.selfAttention, Q, K, V, attend]
 
-end TorchLean.Attention
+end TorchLean.Tensor

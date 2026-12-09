@@ -18,12 +18,13 @@ arguments, rejects any other argument and runs the workflow under `withArithmeti
 
 @[expose] public section
 
-namespace TorchLean.Examples.BoundArithmetic
+namespace TorchLeanExamples.Verification.BoundArithmetic
+open TorchLean
 
 open CROWN
 
 /-- Print the workflow's title, read its arithmetic from `args` and run `k` under it. -/
-def run
+def runWorkflow
     (title : String) (args : List String)
     (k : ∀ {α : Type}, [Storage α] →
       [Context α] → [ToString α] → [FromFloat α] →
@@ -33,7 +34,7 @@ def run
   let (arithmetic, rest) ← IO.ofExcept (Arithmetic.parseAndStrip args)
   unless rest.isEmpty do
     throw <| IO.userError s!"unexpected arguments: {rest}"
-  Arithmetic.log arithmetic
+  Arithmetic.printBanner arithmetic
   withArithmetic arithmetic (fun {α} => k (α := α))
 
-end TorchLean.Examples.BoundArithmetic
+end TorchLeanExamples.Verification.BoundArithmetic

@@ -28,9 +28,10 @@ scripts/lake.sh -Kcuda=true exe torchlean transformer --device cuda --tiny-shake
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective
 
-namespace TorchLean.Examples.Transformer
+namespace TorchLeanExamples.Models.Sequence.Transformer
+open TorchLean
+open TorchLeanExamples.Models.RealData
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "transformer"
@@ -68,20 +69,20 @@ abbrev modelConfig : nn.CausalTransformer.Config :=
     layerCount := 1 }
 
 /-- Input shape `[4, 4]`: one window of one-hot byte buckets. -/
-abbrev input : Shape :=
+abbrev inputShape : Shape :=
   modelConfig.vocabularyShape
 
 /-- Output shape `[4, 4]`: next-bucket logits at each position. -/
-abbrev output : Shape :=
+abbrev outputShape : Shape :=
   modelConfig.vocabularyShape
 
 /-- Compact causal Transformer used by the runnable text example. -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape outputShape) :=
   nn.CausalTransformer.oneHot modelConfig
 
 /-- Build a finite next-byte dataset from evenly spaced corpus windows. -/
 def samples (corpus : String) (windows : Nat) :
-    Data.SampleStream (Sample.Supervised Float input output) :=
+    Data.SampleStream (Sample.Supervised Float inputShape outputShape) :=
   Data.CausalLM.byteSamples
     (α := Float) contextLength modelWidth byteBucket windows corpus
 
@@ -93,18 +94,18 @@ def train (runtime : Session.Config) (data : Corpus.Options)
     Trainer.create model <|
       { runtime with
           optimizer := optim.sgd { lr := flags.lr }
-          objective := oneHotCrossEntropy 1 }
+          objective := .crossEntropy 1 }
   let trainData := Data.fromStream (samples corpus data.windows)
   let trained ← trainer.train
     trainData
-    (flags.trainOptions
+    (flags.toTrainOptions
       (logTitle := "Transformer next-byte training")
       (logNotes := #[s!"corpus={data.corpus}", s!"windows={data.windows}"]))
   trained.printSummary
 
 /-- CLI entry point, defaulting to one step at learning rate `1e-4`. -/
 def main (args : List String) : IO UInt32 := do
-  CLI.Training.run
+  CLI.Training.Command.run
     { exeName := exeName
       defaultLogPath := defaultLogPath
       defaultSteps := 1
@@ -115,4 +116,4 @@ def main (args : List String) : IO UInt32 := do
       train := train }
     args
 
-end TorchLean.Examples.Transformer
+end TorchLeanExamples.Models.Sequence.Transformer

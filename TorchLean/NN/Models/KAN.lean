@@ -108,8 +108,7 @@ def layer (config : Config) (inputWidth : Nat) :
   nn.Sequential.fromLayer
     { kind := s!"KAN.PiecewiseLinear(grid={config.gridSize},scale={config.inputScale})"
       stateShapes := []
-      initState := .nil
-      requiresGrad := #[]
+      init := .nil
       validateConfig := do
         if inputWidth = 0 then
           throw "KAN.PiecewiseLinear: input width must be positive"
@@ -147,11 +146,12 @@ def layer (config : Config) (inputWidth : Nat) :
                   TorchLean.Tensor.ofFn (fun _ : Fin 1 => k)
                 -- Add the row into `acc` at `index` along axis 0: a scatter sum over every axis.
                 Ops.apply (m := m) (α := α)
-                  (.scatter (s := [config.gridSize, inputWidth]) (t := [1, inputWidth]) .sum
+                  (.scatter (s := [config.gridSize, inputWidth]) (t := [1, inputWidth])
+                    (.reduce .sum)
                     (List.finRange (Shape.rank [config.gridSize, inputWidth]))
                     (List.nodup_finRange _))
                   (acc, Ops.dataConst (m := m) (α := α)
-                      (TorchLean.Tensor.map (TorchLean.Op.indexOfAxisTuples
+                      (TorchLean.Tensor.map (TorchLean.Port.IndexTuple.ofAxisTuple
                           (Shape.extent [config.gridSize, inputWidth]) _)
                         (TorchLean.Tensor.selectSources (s := [config.gridSize, inputWidth])
                           ⟨0, Shape.AxisInBounds.proof⟩ index)),
@@ -250,8 +250,8 @@ end KAN
 Build a KAN over any `batchShape`.
 
 The model fixes no task, so regression and classification share this constructor and differ only
-in the `Trainer.create` objective, such as `objective := .mse`, `.oneHotCrossEntropy axis` or
-`.custom ...`.
+in the `Trainer.create` objective, such as `objective := .mse`, `.crossEntropy dim` or
+`.custom name ...`.
 -/
 def kan (config : KAN.Config) (batchShape : Shape := []) :
     nn.Builder (nn.Sequential (config.inputShape batchShape) (config.outputShape batchShape)) :=

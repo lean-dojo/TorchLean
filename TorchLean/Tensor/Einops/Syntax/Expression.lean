@@ -20,8 +20,6 @@ parsed tree.
 
 namespace TorchLean.Einops
 
-open Syntax (Result)
-
 section
 
 open Syntax (pushAxis)
@@ -32,7 +30,7 @@ axis keys seen so far in an `Einops.ExpressionState`.
 -/
 def Expression.parseTokens (policy : IdentifierPolicy)
     (config : ExpressionConfig) (expressionSpan : Span) :
-    List Token → ExpressionState → Result Expression
+    List Token → ExpressionState → ParseResult Expression
   | [], state =>
       match state.group with
       | some (openSpan, _) =>
@@ -89,7 +87,7 @@ end
 /-- Lex and parse one indexing expression, such as a `parse_shape` pattern, under `config`. -/
 def Expression.parse (source : String)
     (config := ExpressionConfig.transformation)
-    (policy := IdentifierPolicy.python) : Result Expression := do
+    (policy := IdentifierPolicy.python) : ParseResult Expression := do
   let tokens ← Syntax.lex source policy .transformation
   parseTokens policy config (Syntax.sourceSpan source) tokens {}
 

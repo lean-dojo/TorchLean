@@ -51,7 +51,8 @@ theorem hasDerivAt_normalCDF (x : ℝ) :
   field_simp
 
 /-- The distribution function of the standard normal law is `(1 + erf (x / √2)) / 2`. -/
-theorem cdf_gaussianReal (x : ℝ) : cdf (gaussianReal 0 1) x = (1 + erf (x / √2)) / 2 := by
+theorem cdf_gaussianReal (x : ℝ) :
+    cdf (gaussianReal 0 1) x = (1 + erf (x / √2)) / 2 := by
   set F : ℝ → ℝ := fun t => (1 + erf (t / √2)) / 2
   have hIntegral : (gaussianReal 0 1).real (Iic x) = ∫ t in Iic x, gaussianPDFReal 0 1 t := by
     rw [measureReal_def, gaussianReal_apply_eq_integral 0 one_ne_zero,

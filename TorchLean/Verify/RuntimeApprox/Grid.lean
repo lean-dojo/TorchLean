@@ -27,11 +27,10 @@ is stated.
   rounds to `x` (`roundAt_eq_of_near`).
 * A representable `x` with `|x| < u` is the rounding of `exp x - 1` (`roundAt_expm1`).
 * The grid steps by `2u` above `1` (`succ_one`), and the reals in `[1, 1 + u)` round to `1`
-  (`roundAt_eq_one`), as does the exponential of every `d` in `[0, u - u²]`
-  (`roundAt_exp_eq_one`).
+  (`roundAt_eq_one`), as does the exponential of every `d` in `[0, u - u²]` (`roundAt_exp_eq_one`).
 * With exponent bias at least `2`, the grid steps by `u` below `1` (`pred_one`), `u` is
-  representable (`format_unitRoundoff`) and the reals in `(1 - u, 1 - u/2)` round to `1 - u`
-  (`roundAt_eq_one_sub`).
+  representable (`genericRepresentable_unitRoundoff`) and the reals in `(1 - u, 1 - u/2)` round to
+  `1 - u` (`roundAt_eq_one_sub`).
 * `u ≤ 1/4` (`unitRoundoff_le`), and the underflow error is at most `u` (`underflowError_le`).
 * On `|x| ≤ 1`, `|exp x - 1 - x - x^2/2| ≤ 2/9 * |x|^3` (`abs_exp_sub_quadratic_le`).
 -/
@@ -41,7 +40,7 @@ is stated.
 open FloatLib FloatLib.Floats FloatLib.Floats.Formats FloatLib.Floats.Formats.BinaryInterchange
 open FloatLib.Floats.Formats.Flocq FloatLib.Floats.Formats.BinaryInterchange.Model
 
-namespace TorchLean.Grid
+namespace TorchLean.Roundoff.Grid
 
 variable {fmt : FloatFormat}
 
@@ -199,11 +198,11 @@ theorem pred_one (h : 2 ≤ fmt.exponentBias) :
   rw [pred_bpow, he, bpow_binaryRadix, bpow_binaryRadix, unitRoundoffAt_eq, zpow_zero]
 
 /-- `1` is representable. -/
-theorem format_one : GenericRepresentable Numerics.binaryRadix (fexpOf fmt) 1 := by
+theorem genericRepresentable_one : GenericRepresentable Numerics.binaryRadix (fexpOf fmt) 1 := by
   simpa using toReal_genericFormat_of_isFinite (posOne fmt) (isFinite_posOne fmt)
 
 /-- With exponent bias at least `2`, `u` is representable. -/
-theorem format_unitRoundoff (h : 2 ≤ fmt.exponentBias) :
+theorem genericRepresentable_unitRoundoff (h : 2 ≤ fmt.exponentBias) :
     GenericRepresentable Numerics.binaryRadix (fexpOf fmt) (unitRoundoffAt fmt) :=
   genericRepresentable_bpow (β := Numerics.binaryRadix) (fexp := fexpOf fmt)
     (-Int.ofNat (fmt.fracWidth + 1)) (by
@@ -235,7 +234,7 @@ theorem succ_one_sub (h : 2 ≤ fmt.exponentBias) :
 /-- Every real in `[1, 1 + u)` rounds to `1`. -/
 theorem roundAt_eq_one {y : ℝ} (h1 : 1 ≤ y) (h2 : y < 1 + unitRoundoffAt fmt) :
     roundAt fmt y = 1 := by
-  refine roundAt_eq_of_near format_one ?_ ?_
+  refine roundAt_eq_of_near genericRepresentable_one ?_ ?_
   · have := pred_lt (β := Numerics.binaryRadix) (fexp := fexpOf fmt) (one_ne_zero (α := ℝ))
     linarith
   · rw [succ_one]
@@ -246,7 +245,7 @@ theorem roundAt_eq_one_sub (h : 2 ≤ fmt.exponentBias) {y : ℝ} (h1 : 1 - unit
     (h2 : y < 1 - unitRoundoffAt fmt / 2) : roundAt fmt y = 1 - unitRoundoffAt fmt := by
   have hf : GenericRepresentable Numerics.binaryRadix (fexpOf fmt) (1 - unitRoundoffAt fmt) := by
     rw [← pred_one h]
-    exact genericRepresentable_pred format_one
+    exact genericRepresentable_pred genericRepresentable_one
   refine roundAt_eq_of_near hf ?_ ?_
   · have := pred_le (β := Numerics.binaryRadix) (fexp := fexpOf fmt) (1 - unitRoundoffAt fmt)
     linarith
@@ -274,4 +273,4 @@ theorem underflowError_le : underflowErrorAt fmt ≤ unitRoundoffAt fmt := by
     Int.ofNat_eq_natCast]
   omega
 
-end TorchLean.Grid
+end TorchLean.Roundoff.Grid

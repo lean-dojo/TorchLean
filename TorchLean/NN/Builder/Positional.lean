@@ -16,10 +16,9 @@ namespace TorchLean
 /-!
 # Positional Encodings
 
-Configuration records for learned positions (`LearnedPositionalEmbedding.Config`), fixed
-sinusoidal encodings (`SinusoidalPositionalEncoding.Config`) and rotary embeddings
-(`RotaryEmbedding.Config`), each with a `validate` check. The seeded constructors that read them
-live in `TorchLean.NN.Builder`.
+Configuration records for learned positions (`LearnedPositionalEmbedding.Config`), fixed sinusoidal
+encodings (`SinusoidalPositionalEncoding.Config`) and rotary embeddings (`RoPE.Config`), each with a
+`validate` check. The seeded constructors that read them live in `TorchLean.NN.Builder`.
 -/
 
 namespace nn
@@ -47,8 +46,7 @@ end LearnedPositionalEmbedding.Config
 
 /--
 Configuration of the fixed sinusoidal encoding of the original Transformer, a non-trainable table
-added to the token embeddings. `offset` is an absolute-position offset for KV-cache
-decoding.
+added to the token embeddings. `offset` is an absolute-position offset for KV-cache decoding.
 -/
 structure SinusoidalPositionalEncoding.Config where
   /-- Absolute position offset for the first row of the encoding table. -/
@@ -69,23 +67,29 @@ end SinusoidalPositionalEncoding.Config
 /--
 Rotary positional embedding (RoPE) configuration.
 
-`offset` is an absolute-position offset for KV-cache decoding.
+`offset` is an absolute-position offset for KV-cache decoding, and `base` the positive frequency
+base, `10000` as in Su et al. and `500000` in Llama 3 (`rope_theta`).
 -/
-structure RotaryEmbedding.Config where
+structure RoPE.Config where
   /-- Absolute position offset for the first row of RoPE angles. -/
   offset : Nat := 0
+  /-- Frequency base: pair `i` of `d` features turns by `base ^ (-2 * i / d)` per position. -/
+  base : Rat := 10000
+deriving Repr
 
-namespace RotaryEmbedding.Config
+namespace RoPE.Config
 
 /-- Validate the tensor dimensions before materializing the fixed rotation buffers. -/
-def validate (_config : RotaryEmbedding.Config)
+def validate (config : RoPE.Config)
     (sequenceLength headWidth : Nat) : Except String Unit := do
   if sequenceLength = 0 then
     throw "RoPE: sequence length must be positive"
   if headWidth = 0 then
     throw "RoPE: head width must be positive"
+  if config.base ≤ 0 then
+    throw s!"RoPE: base must be positive, got {config.base}"
 
-end RotaryEmbedding.Config
+end RoPE.Config
 
 end nn
 end TorchLean

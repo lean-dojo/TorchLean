@@ -1,20 +1,26 @@
-"""The typed artifact of a capture's internal nodes: one lowering for the PyTorch and JAX captures.
+"""Lower a capture's internal nodes to a typed TorchLean artifact, for the PyTorch and JAX captures.
 
 `lower(nodes, input_ids, output_ids, table)` returns the artifact, the `[step, output]` reference of
-each node's value and the node each step comes from. `table` is Lean's op table, as
-`op_table(checker)` returns it for the capture's checker. It gives the format name, the record
-version, the JSON of each dtype, the codec codes (those of the bitcast words and the cast sources
-included) and the typed form of every pointwise operator.
+each node's value, and for each step the node it comes from. `table` is Lean's op table for the
+capture's checker, as `op_table(checker)` returns it: the format name, the record version, the JSON
+of each dtype, the codec codes (including those of the bitcast words and of the cast sources) and
+the typed form of every pointwise operator.
 
 A node is an input, a constant, a custom node (a conversion, a bitcast, a call or a registered
-operator record), an `indices` node, a pointwise operator of the table, or an operator of the
-capture vocabulary that `_project` names. A step's scalar is the DType JSON of the binary format it
-runs at when one of its ports carries values (`Program.Node.ports`), and null otherwise. The record
-of an operator generalized over its element type ends with an `element` field, "scalar" at a binary
-format. A record at Booleans or an integer type carries that element in such a field, and Lean
-accepts or refuses the operator there when `Artifact.load` checks every step again. A node whose
-operator `_project` keeps at a binary format (no `element` field: `reduce`, `mean`, `abs`, `exp`,
-`logSoftmax`, ...) at Booleans or an integer type is refused here with that reason, since Lean's
+operator record), an `indices` node, a pointwise operator of the table, an operator of the
+capture vocabulary that `_project` names, or a `result` node. A `result` node selects result
+`output` of the registered operator node it reads, as a reference `[step, output]` into that
+node's steps. So an operator with several results is a single step, and an index result is the
+operator's index written in the node's integer type by one `encodeIndex` step. Every other node's
+value is read from its own steps.
+
+A step's scalar is the DType JSON of the binary format it runs at when one of its ports carries
+values (`Program.Node.ports`), and null otherwise. The record of an operator that is generic in its
+element type ends with an `element` field, which is "scalar" at a binary format. At Booleans or an
+integer type the field holds that element type, and Lean decides whether it supports the operator
+there when `Artifact.load` checks every step again. An operator whose record `_project` writes
+without an `element` field, and so only at binary formats (`reduce`, `mean`, `abs`, `exp`,
+`logSoftmax`, ...), is rejected here at Booleans or an integer type with that reason, since Lean's
 decoder has no form of it there.
 """
 
@@ -24,7 +30,7 @@ import copy
 import json
 from typing import Any, Callable
 
-_MASK64 = (1 << 64) - 1
+from ._table import op_record
 
 # The 8-bit formats of FloatLib's catalog (FloatFormat.e5m2, e4m3fn, e4m3fnuz, e5m2fnuz), by their
 # NumPy (ml_dtypes) and PyTorch names: exponent and fraction widths, bias and the encoding of the
@@ -89,7 +95,8 @@ _SCALAR = {'element': 'scalar'}
 
 # The order field of a reduction, mean, contraction, matrix product, pool, cumulative sum,
 # product, maximum or minimum in the left fold, `Tensor.ReduceOrder.leftFold`, the last field of
-# its record. PyTorch, JAX and ONNX fix no order for these, so a capture writes the left fold.
+# its record. PyTorch, JAX, ONNX and StableHLO fix no order for these, so a capture writes the left
+# fold.
 _LEFT_FOLD = {'order': 'leftFold'}
 
 
@@ -124,7 +131,7 @@ def _carries(port: dict) -> bool:
 
 def _op(tag: str, fields: list, inputs: list, table: dict) -> dict:
     return {'op': {'inputs': [list(r) for r in inputs],
-                   'record': {'version': table['version'], 'tag': tag, 'fields': fields}}}
+                   'record': op_record(tag, fields, table)}}
 
 
 def _size(shape: list[int]) -> int:
@@ -154,61 +161,47 @@ def _dim(name: str, shape: list[int], dim: Any) -> int:
     return _dims(name, shape, [dim])[0]
 
 
-def _matmul(sa: list[int], sb: list[int]) -> tuple:
-    """`IR.inferMatmulDims`: (leftLeading, rightLeading, leading, rows, inner, cols, lv, rv)."""
-    a, b = list(sa), list(sb)
-    if len(a) >= 2 and len(b) >= 2:
-        if a[-1] != b[-2]:
-            raise NotImplementedError(f'matmul: inner dims mismatch: {a[-1]} vs {b[-2]}')
-        if a[:-2] == b[:-2]:
-            lead = a[:-2]
-            return lead, lead, lead, a[-2], a[-1], b[-1], False, False
-        ra, rb, batch = a[:-2][::-1], b[:-2][::-1], []
-        for j in range(max(len(ra), len(rb))):
-            if j >= len(ra):
-                batch.append(rb[j])
-            elif j >= len(rb):
-                batch.append(ra[j])
-            elif ra[j] == rb[j] or rb[j] == 1:
-                batch.append(ra[j])
-            elif ra[j] == 1:
-                batch.append(rb[j])
-            else:
-                raise NotImplementedError(f'matmul: incompatible batch dimensions {ra[j]} and '
-                                          f'{rb[j]}')
-        return a[:-2], b[:-2], batch[::-1], a[-2], a[-1], b[-1], False, False
-    if len(a) == 1 and len(b) >= 2:
-        if a[0] != b[-2]:
-            raise NotImplementedError(f'matmul: inner dims mismatch: {a[0]} vs {b[-2]}')
-        return [], b[:-2], b[:-2], 1, a[0], b[-1], True, False
-    if len(a) >= 2 and len(b) == 1:
-        if a[-1] != b[0]:
-            raise NotImplementedError(f'matmul: inner dims mismatch: {a[-1]} vs {b[0]}')
-        return a[:-2], [], a[:-2], a[-2], a[-1], 1, False, True
-    if len(a) == 1 and len(b) == 1:
-        if a[0] != b[0]:
-            raise NotImplementedError(f'matmul: inner dims mismatch: {a[0]} vs {b[0]}')
-        return [], [], [], 1, a[0], 1, True, True
-    raise NotImplementedError(f'matmul: expected non-scalar inputs, got {a} and {b}')
+def _matmul(a: list[int], b: list[int], out: list[int]) -> tuple[list, list[int]]:
+    """The fields of `Op.matmul` on operands of shapes `a` and `b` whose result has shape `out`,
+    and the shape of the result they give.
+
+    An operand of rank one is a vector, the matrix extents are the operands' last axes, and the
+    batch is what `out` has before its matrix axes. The result's shape comes from the framework's
+    shape rule (PyTorch's, NumPy's or ONNX's), so the record is read off the shapes rather than
+    inferred: Lean's decoder checks that both operand batches broadcast to the batch
+    (`Op.decode`), and `TorchLeanTest.IR.Matmul` checks the result shapes against Lean's rule
+    `IR.inferMatmulOutShape`. A batch larger than the operand batches' broadcast (`[3]` for two
+    empty batches) passes the decoder's check and repeats the product, so a batch other than the
+    broadcast of the operand batches is rejected here.
+    """
+    if not a or not b:
+        raise NotImplementedError(f'matmul: expected non-scalar inputs, got {a} and {b}')
+    lv, rv = len(a) == 1, len(b) == 1
+    rows, inner, cols = 1 if lv else a[-2], a[-1], 1 if rv else b[-1]
+    if b[0 if rv else -2] != inner:
+        raise NotImplementedError(f'matmul: inner dims mismatch: {inner} vs {b[0 if rv else -2]}')
+    matrix = ([] if lv else [rows]) + ([] if rv else [cols])
+    batch = list(out[:max(len(out) - len(matrix), 0)])
+    left, right = list(a[:-2]), list(b[:-2])
+    rank = max(len(left), len(right))
+    pairs = list(zip([1] * (rank - len(left)) + left, [1] * (rank - len(right)) + right))
+    if all(m == n or 1 in (m, n) for m, n in pairs) and \
+            batch != [n if m == 1 else m for m, n in pairs]:
+        raise NotImplementedError(f'matmul: the result batch {batch} is not the broadcast of the '
+                                  f'operand batches {left} and {right}')
+    return ([{'shape': a[:-2]}, {'shape': b[:-2]}, {'shape': batch}, {'nat': rows},
+             {'nat': inner}, {'nat': cols}, {'bool': lv}, {'bool': rv}, _LEFT_FOLD],
+            batch + matrix)
 
 
-def _matmul_out(dims: tuple) -> list[int]:
-    _, _, lead, rows, _, cols, lv, rv = dims
-    return lead + ([] if lv else [rows]) + ([] if rv else [cols])
-
-
-def _splitmix64(x: int) -> int:
-    """`Random.splitmix64` on 64-bit words."""
-    z = (x + 0x9e3779b97f4a7c15) & _MASK64
-    z = ((z ^ (z >> 30)) * 0xbf58476d1ce4e5b9) & _MASK64
-    z = ((z ^ (z >> 27)) * 0x94d049bb133111eb) & _MASK64
-    return z ^ (z >> 31)
+# `Random.splitmix64 0`, Vigna's first SplitMix64 output; `TorchLeanTest.Models.Trees` checks it.
+_SPLITMIX64_ZERO = 0xe220a8397b1dcdaf
 
 
 def _random_key(position: int, counter_count: int) -> int:
     # The key of the RNG node at capture position j: splitmix64(0) + j * 2 ** 32 modulo 2 ** 64.
     # The node reads the counters key + t for t < counter_count, one per entry for
-    # Op.randUniform and Op.bernoulliMask and two per entry for Op.randn. Nodes reading at most
+    # Op.rand and Op.bernoulli and two per entry for Op.randn. Nodes reading at most
     # 2 ** 32 counters at positions below 2 ** 32 therefore read disjoint counters, though not
     # always distinct values: the reduction modulo 2 ** 32 and the rounding can repeat one.
     # Running the artifact again repeats its draws, and editing the graph can move a node and
@@ -218,14 +211,15 @@ def _random_key(position: int, counter_count: int) -> int:
     if position >= 2 ** 32 or counter_count > 2 ** 32:
         raise NotImplementedError('an RNG node at or beyond position 2 ** 32 or reading more '
                                   'than 2 ** 32 counters')
-    return (_splitmix64(0) + position * 2 ** 32) % 2 ** 64
+    return (_SPLITMIX64_ZERO + position * 2 ** 32) % 2 ** 64
 
 
 # The capture vocabulary's operators of one shape: the kind and its tag.
 _UNARY = {'abs': 'abs', 'inv': 'reciprocal', 'relu': 'relu', 'tanh': 'tanh',
           'sigmoid': 'sigmoid', 'exp': 'exp', 'log': 'log', 'sin': 'sin', 'cos': 'cos',
-          'silu': 'silu', 'softplus': 'softplus', 'detach': 'detach'}
-_BINARY = {'add': 'add', 'sub': 'sub', 'mul_elem': 'mul', 'max_elem': 'max', 'min_elem': 'min'}
+          'silu': 'silu', 'detach': 'detach'}
+_BINARY = {'add': 'add', 'sub': 'sub', 'mul_elem': 'mul', 'max_elem': 'maximum',
+           'min_elem': 'minimum'}
 _ALONG = {'log_softmax': 'logSoftmax', 'cumsum': 'cumsum', 'cumprod': 'cumprod',
           'cummax': 'cummax', 'cummin': 'cummin'}
 
@@ -233,7 +227,7 @@ _ALONG = {'log_softmax': 'logSoftmax', 'cumsum': 'cumsum', 'cumprod': 'cumprod',
 _PROJECTED = frozenset(_UNARY) | frozenset(_BINARY) | frozenset(_ALONG) | frozenset({
     'sqrt', 'contract', 'reshape', 'broadcast', 'permute', 'slice', 'pad', 'cat', 'flip', 'gather',
     'scatter', 'reduce', 'mean', 'matmul', 'linear', 'softmax', 'sort', 'layer_norm', 'batch_norm',
-    'top_k_mask', 'topk', 'conv', 'max_pool', 'avg_pool', 'leaky_relu', 'elu'})
+    'top_k_mask', 'topk', 'conv', 'max_pool', 'avg_pool', 'leaky_relu', 'elu', 'softplus'})
 
 
 def _words(node: dict, name: str, refuse: Refuse) -> list[int]:
@@ -281,10 +275,10 @@ def _project(node: dict, hints: list, refuse: Refuse, located: Refuse, table: di
         parents(1)
         return _UNARY[kind], [{'shape': out}], [('parent', 0, out)], 0, out
     if kind == 'sqrt':
-        # IEEE squareRoot, the codec's `Op.sqrt .raw`.
+        # IEEE squareRoot, the codec's `Op.sqrt .unclamped`.
         parents(1)
-        return ('sqrt', [{'shape': out}, {'nat': codes['sqrt']['raw']}], [('parent', 0, out)], 0,
-                out)
+        return ('sqrt', [{'shape': out}, {'nat': codes['sqrt']['unclamped']}], [('parent', 0, out)],
+                0, out)
     if kind in _BINARY:
         parents(2)
         if element['element'] == 'bool':
@@ -396,12 +390,8 @@ def _project(node: dict, hints: list, refuse: Refuse, located: Refuse, table: di
                          _LEFT_FOLD], [('parent', 0, s)], 0, out)
     if kind == 'matmul':
         parents(2)
-        dims = _matmul(ps[0], ps[1])
-        left, right, lead, rows, inner, cols, lv, rv = dims
-        return ('matmul', [{'shape': left}, {'shape': right}, {'shape': lead}, {'nat': rows},
-                           {'nat': inner}, {'nat': cols}, {'bool': lv}, {'bool': rv},
-                           _LEFT_FOLD],
-                [('parent', 0, ps[0]), ('parent', 1, ps[1])], 0, _matmul_out(dims))
+        fields, shape = _matmul(ps[0], ps[1], out)
+        return 'matmul', fields, [('parent', 0, ps[0]), ('parent', 1, ps[1])], 0, shape
     if kind == 'linear':
         # The weight and the bias are the payload, or the next parents where they are not known
         # at capture, the weight first.
@@ -453,18 +443,23 @@ def _project(node: dict, hints: list, refuse: Refuse, located: Refuse, table: di
         parents(1 + len(operands))
         s = ps[0]
         dims = _dims('layer_norm', s, node['dims'])
-        if dims != [len(s) - 1] or _size(s[:-1]) <= 0 or s[-1] <= 0:
+        # The normalized axes are a nonempty trailing run, lead the axes before them. Every
+        # extent is allowed.
+        axis = dims[0] if dims else len(s)
+        lead, normalized = s[:axis], s[axis:]
+        if not dims or dims != list(range(axis, len(s))):
             raise NotImplementedError(refuse('unsupported lowering (a layer norm other than over '
-                                             'the last axis with positive extents)'))
-        last, dtype = s[-1], node['dtype']
+                                             'trailing axes)'))
+        dtype = node['dtype']
         frozen = _port(dtype, [], table)
         frozen = {'frozen': frozen['value']} if frozen and 'value' in frozen else frozen
-        return ('layerNorm', [{'nat': _size(s[:-1])}, {'nat': last}, {'shape': s[:-1]}],
+        return ('layerNorm', [{'nat': _size(lead)}, {'nat': _size(normalized)}, {'shape': lead},
+                              {'shape': normalized}],
                 [('parent', 0, s),
-                 ('parent', 1, [last]) if 'gamma' in operands else
-                 ('const', _port(dtype, [last], table), _words(node, 'gamma', refuse)),
-                 ('parent', len(operands), [last]) if 'beta' in operands else
-                 ('const', _port(dtype, [last], table), _words(node, 'beta', refuse)),
+                 ('parent', 1, normalized) if 'gamma' in operands else
+                 ('const', _port(dtype, normalized, table), _words(node, 'gamma', refuse)),
+                 ('parent', len(operands), normalized) if 'beta' in operands else
+                 ('const', _port(dtype, normalized, table), _words(node, 'beta', refuse)),
                  ('const', frozen, _words(node, 'eps', refuse))], 0, s)
     if kind == 'batch_norm':
         # As for layer_norm, gamma, beta, mean and var are the payload or the next parents, in
@@ -486,21 +481,30 @@ def _project(node: dict, hints: list, refuse: Refuse, located: Refuse, table: di
                 [('parent', 0, s), feed('gamma', value), feed('beta', value),
                  feed('mean', frozen), feed('var', frozen),
                  ('const', eps, _words(node, 'eps', refuse))], 0, s)
-    if kind in ('leaky_relu', 'elu'):
-        # Op.leakyReLU with the negative slope and Op.elu with alpha, scale and input_scale, the
-        # payload, as frozen scalar inputs.
+    if kind in ('leaky_relu', 'elu', 'softplus'):
+        # Op.leakyReLU with the negative slope, Op.elu with alpha, scale and input_scale and
+        # Op.softplus with beta and, at its linear tail, the threshold, the payload, as frozen
+        # scalar inputs.
         parents(1)
         frozen = _port(node['dtype'], [], table)
         frozen = {'frozen': frozen['value']} if frozen and 'value' in frozen else frozen
-        names = ('slope',) if kind == 'leaky_relu' else ('alpha', 'scale', 'input_scale')
-        return ('leakyRelu' if kind == 'leaky_relu' else 'elu', [{'shape': out}],
-                [('parent', 0, out)]
+        fields = [{'shape': out}]
+        if kind == 'leaky_relu':
+            names = ('slope',)
+        elif kind == 'elu':
+            names = ('alpha', 'scale', 'input_scale')
+        else:
+            linear = 'threshold_bits' in node
+            names = ('beta', 'threshold') if linear else ('beta',)
+            fields.append({'bool': linear})
+        tags = {'leaky_relu': 'leakyReLU', 'elu': 'elu', 'softplus': 'softplus'}
+        return (tags[kind], fields, [('parent', 0, out)]
                 + [('const', frozen, _words(node, name, refuse)) for name in names], 0, out)
     if kind == 'top_k_mask':
         parents(1)
         s = ps[0]
         dim = _dim('top_k_mask', s, node['dim'])
-        return ('topKMask', [{'shape': s}, {'nat': dim}, {'nat': int(node['k'])}],
+        return ('topkMask', [{'shape': s}, {'nat': dim}, {'nat': int(node['k'])}],
                 [('parent', 0, s)], 0, s)
     if kind == 'topk':
         parents(1)
@@ -555,13 +559,15 @@ def _project(node: dict, hints: list, refuse: Refuse, located: Refuse, table: di
         if r <= 0 or r > len(s):
             raise NotImplementedError(refuse(f'{kind}: kernel rank {r} exceeds input rank '
                                              f'{len(s)}'))
-        padding = [int(a) for a in node['padding']]
+        # The window lists every axis: the leading axes have the unit window.
+        lead = len(s) - r
+        padding = [0] * lead + [int(a) for a in node['padding']]
         code = codes['pool']['max' if kind == 'max_pool' else 'avg']
         return ('pool', [{'shape': s}, {'nat': code},
-                         {'nats': list(range(len(s) - r, len(s)))},
-                         {'nats': [int(a) for a in node['kernel']]},
-                         {'nats': [int(a) for a in node['stride']]}, {'nats': padding},
-                         {'nats': padding}, {'nats': [1] * r}, {'bool': False}, _LEFT_FOLD],
+                         {'nats': [1] * lead + [int(a) for a in node['kernel']]},
+                         {'nats': [1] * lead + [int(a) for a in node['stride']]},
+                         {'nats': padding}, {'nats': padding}, {'nats': [1] * len(s)},
+                         {'bool': False}, _LEFT_FOLD],
                 [('parent', 0, s)], 0, out)
     raise NotImplementedError(refuse('unsupported node'))
 
@@ -644,9 +650,10 @@ def _entry(entries: list, node: dict) -> dict | None:
 
 
 def _shaped(record: dict, s: list[int]) -> dict:
-    """A table record with its shape placeholders set to the node's shape `s`."""
+    """The record of a table template (Lean's `Pointwise.Template`) at the node's shape `s`: each
+    `operand_shape` field is the shape `s` and every other field is kept."""
     record = copy.deepcopy(record)
-    record['fields'] = [{'shape': list(s)} if field == {'shape': []} else field
+    record['fields'] = [{'shape': list(s)} if field == {'operand_shape': None} else field
                         for field in record['fields']]
     return record
 
@@ -675,7 +682,7 @@ def _scalarless(table: dict) -> frozenset:
                     if _binary(form['at'], table) is not None:
                         continue
                     for item in form['steps']:
-                        record = item['record']
+                        record = _shaped(item['record'], [])
                         if _at_scalar(record):
                             found.add(_sentinel(record))
     return frozenset(found)
@@ -737,6 +744,24 @@ def _block(nodes: list, input_ids: list[int], refs: list, base: int, i: int, nod
                 raise NotImplementedError(refuse('a cast without an operand'))
             step = {'cast': {'rounding': node['rounding'], 'source': list(ref(parents[0])),
                              'port': port}}
+            return [(step, scalar, None)], [base, 0]
+        if primitive == 'platform':
+            # The position of the choice naming the device the program runs on, or else of the
+            # default, null, as the int32 scalar that JAX's platform_index returns.
+            if port != _port({'kind': 'integer', 'signed': True, 'width': 32}, [], table):
+                raise NotImplementedError(refuse('a platform index that is no int32 scalar'))
+            return [({'platform': {'choices': node['choices']}}, None, None)], [base, 0]
+        if primitive == 'assert':
+            # The value of the second parent where the Boolean scalar of the first holds, and a
+            # failure with the message where it does not (Lean's Program.Step.assert).
+            if len(parents) != 2 or nodes[parents[0]].get('dtype') != 'bool' or \
+                    list(nodes[parents[0]]['shape']):
+                raise NotImplementedError(refuse('an assertion of a value that is no Boolean '
+                                                 'scalar'))
+            if nodes[parents[1]].get('dtype') != d or list(nodes[parents[1]]['shape']) != s:
+                raise NotImplementedError(refuse('an assertion of a value of another type'))
+            step = {'assert': {'holds': list(ref(parents[0])), 'value': list(ref(parents[1])),
+                               'port': port, 'message': str(node['message'])}}
             return [(step, scalar, None)], [base, 0]
         if primitive == 'bitcast':
             if not parents:
@@ -808,6 +833,28 @@ def _block(nodes: list, input_ids: list[int], refs: list, base: int, i: int, nod
                               [[at, k]], table), None, None))
             return steps, [at + 1, 0]
         return steps, [at, k]
+    if kind == 'result':
+        # Result `output` of the registered operator that the one parent computes, read at the
+        # parent's step rather than computed again. The parent's own value must be one of the
+        # operator's results, not an index it encodes, so that its reference names the step.
+        if len(parents) != 1:
+            raise NotImplementedError(refuse('a result of other than one operator'))
+        producer = nodes[parents[0]]
+        if producer.get('kind') != 'custom' or producer.get('primitive') != 'op':
+            raise NotImplementedError(refuse('a result of a node that is no registered operator'))
+        _, index_out = _index_ports(producer['op'])
+        if int(producer.get('output', 0)) in index_out:
+            raise NotImplementedError(refuse('a result of an operator read at an index result'))
+        at, k = ref(parents[0])[0], int(node['output'])
+        if k not in index_out:
+            return [], [at, k]
+        bounds, shape = index_out[k]
+        integer = _integer(d)
+        if integer is None:
+            raise NotImplementedError(refuse(f'an index result of element type {_describe(d)}'))
+        return [(_op('encodeIndex', [{'shape': shape}, {'nats': bounds}, {'bool': integer[0]},
+                                     {'nat': integer[1]}], [[at, k]], table), None, None)], \
+            [base, 0]
     if kind == 'indices':
         # The coordinate along `dim` of each entry, cast from its index to the scalar.
         if parents:
@@ -822,7 +869,7 @@ def _block(nodes: list, input_ids: list[int], refs: list, base: int, i: int, nod
         # The table's `codes.cast.index` is the cast source code of `.index 0`. Indices below
         # `bound` have that code plus `bound`.
         code = table['codes']['cast']['index'] + s[a]
-        return [(_op('indices', [{'shape': s}, {'nat': a}], [], table), None, None),
+        return [(_op('broadcastedIota', [{'shape': s}, {'nat': a}], [], table), None, None),
                 (_op('cast', [{'shape': s}, {'nat': code}], [[base, 0]], table), scalar,
                  None)], [base + 1, 0]
     entries = None if kind in _PROJECTED else table['pointwise'].get(kind)
@@ -871,9 +918,10 @@ def _block(nodes: list, input_ids: list[int], refs: list, base: int, i: int, nod
             raise NotImplementedError(refuse(f'parent {j} has another element type'))
     element = _element(d, table)
     if element != 'scalar':
-        # Lean accepts or refuses the operator at this element when it loads the artifact. A
-        # record without an `element` field has no form at this element in Lean's decoder. Its
-        # value constants hold that element, and index and mask constants keep their ports.
+        # Lean decides whether it supports the operator at this element when it loads the
+        # artifact. A record without an `element` field has no form at this element in Lean's
+        # decoder. Its value constants hold that element, and index and mask constants keep their
+        # ports.
         if not any('element' in field for field in fields):
             raise NotImplementedError(refuse(f'{tag} runs at a binary format only, not at '
                                              f'{_describe(d)}'))
@@ -891,19 +939,119 @@ def _block(nodes: list, input_ids: list[int], refs: list, base: int, i: int, nod
     return steps, [at, keep]
 
 
+def _operands(step: dict) -> list:
+    """The references a step reads."""
+    form, body = next(iter(step.items()))
+    if form in ('op', 'call'):
+        return [list(r) for r in body['inputs']]
+    if form == 'cast':
+        return [list(body['source'])]
+    if form == 'pullback':
+        return [list(r) for r in body['inputs']] + \
+            [list(r) for refs in body['cotangents'] for r in refs]
+    if form == 'assert':
+        return [list(body['holds']), list(body['value'])]
+    return []
+
+
+def _pullbacks(steps: list, scalars: list, refs: list, base: int, i: int, node: dict,
+               nodes: list, table: dict, swept: dict) -> tuple[list, list[int]]:
+    """The steps of a pullback node (`_pullback.py`), the first at `base`, and the reference of
+    its value. Its parents are the values of `outputs` results, of `inputs` inputs and the
+    cotangent of each result. The first pullback node of those parents writes the pullback step
+    of each operator step between the inputs and the results that a cotangent reaches, from the
+    last to the first, the step's cotangents being the outputs of later pullback steps at its
+    results; `swept` keeps, for each input, the pullback outputs at it. A node's value is the sum
+    of those of its input, written by `add` steps, or zero where none reaches it."""
+    def refuse(what: str) -> str:
+        return f'IR import: node {i}: {what} (pullback)'
+
+    parents = [int(j) for j in node['parents']]
+    m, n, wanted = int(node['outputs']), int(node['inputs']), int(node['input'])
+    if len(parents) != 2 * m + n or not 0 <= wanted < n:
+        raise NotImplementedError(refuse(f'{len(parents)} parents for {m} results and {n} '
+                                         'inputs'))
+    if any(not 0 <= j < len(refs) for j in parents):
+        raise NotImplementedError(refuse('a parent is not earlier'))
+    outs, leaves, seeds = ([tuple(refs[j]) for j in parents[:m]],
+                           [tuple(refs[j]) for j in parents[m:m + n]],
+                           [list(refs[j]) for j in parents[m + n:]])
+    if len(set(leaves)) != n:
+        raise NotImplementedError(refuse('two inputs are one value'))
+    block = []
+    key = tuple(parents[:2 * m + n])
+    if key not in swept:
+        first, last = min(r[0] for r in leaves), max(r[0] for r in outs)
+        live = set()
+        for t in range(first, last + 1):
+            if scalars[t] is not None and any(tuple(r) in leaves or r[0] in live
+                                              for r in _operands(steps[t])):
+                live.add(t)
+        reached = {leaf: [] for leaf in leaves}
+        cotangents: dict = {}
+        for out, seed in zip(outs, seeds):
+            if out in reached:
+                reached[out].append(seed)
+            elif out[0] in live:
+                cotangents.setdefault(out, []).append(seed)
+        for t in range(last, first - 1, -1):
+            at = sorted(k for s, k in cotangents if s == t)
+            if t not in live or not at:
+                continue
+            form, body = next(iter(steps[t].items()))
+            if form != 'op':
+                raise NotImplementedError(refuse(f'a derivative through step {t}, which is no '
+                                                 'operator'))
+            new = base + len(block)
+            block.append(({'pullback': {'record': copy.deepcopy(body['record']),
+                                        'inputs': [list(r) for r in body['inputs']],
+                                        'cotangents': [cotangents.get((t, k), [])
+                                                       for k in range(at[-1] + 1)]}},
+                          scalars[t], None))
+            for j, r in enumerate(body['inputs']):
+                r = tuple(r)
+                if r in reached:
+                    reached[r].append([new, j])
+                elif r[0] in live:
+                    cotangents.setdefault(r, []).append([new, j])
+        swept[key] = reached
+    d, s = node.get('dtype'), list(node['shape'])
+    leaf = nodes[parents[m + wanted]]
+    if leaf.get('dtype') != d or list(leaf['shape']) != s:
+        raise NotImplementedError(refuse('its value is not of its input\'s type'))
+    terms = swept[key][leaves[wanted]]
+    if not terms:
+        block.append(({'const': _port(d, s, table)}, _binary(d, table), [0] * _size(s)))
+        return block, [base + len(block) - 1, 0]
+    total = terms[0]
+    for term in terms[1:]:
+        block.append((_op('add', [{'shape': s}, {'element': 'scalar'}], [total, term], table),
+                      _binary(d, table), None))
+        total = [base + len(block) - 1, 0]
+    return block, list(total)
+
+
 def lower(nodes: list, input_ids: list[int], output_ids: list[int],
           table: dict) -> tuple[dict, list, list[int]]:
     """The typed artifact of the internal nodes under the op table `table`, the `[step, output]`
     of each node's value, and the internal node whose block wrote each step."""
     scalarless = _scalarless(table)
-    steps, scalars, constants, refs, origin = [], [], [], [], []
+    steps, scalars, constants, refs, origin, swept = [], [], [], [], [], {}
     input_ids = [int(j) for j in input_ids]
     for i, node in enumerate(nodes):
         if node['id'] != i:
             raise NotImplementedError(f"IR import: node {i} has id {node['id']}")
         base = len(steps)
-        block, ref = _block(nodes, input_ids, refs, base, i, node, table, scalarless)
-        if not (base <= ref[0] < base + len(block)):
+        pulled = node['kind'] == 'custom' and node.get('primitive') == 'pullback'
+        if pulled:
+            block, ref = _pullbacks(steps, scalars, refs, base, i, node, nodes, table, swept)
+        else:
+            block, ref = _block(nodes, input_ids, refs, base, i, node, table, scalarless)
+        # A value is read from its node's own steps, or from its operator's step at another
+        # result for a `result` node without steps, or for a pullback node from the pullback
+        # steps of its first sibling.
+        if not (base <= ref[0] < base + len(block) or pulled or not block and
+                node['kind'] == 'result' and ref[0] == refs[int(node['parents'][0])][0]):
             raise NotImplementedError(f'IR import: node {i}: its value is not read from its steps')
         for step, scalar, words in block:
             steps.append(step)

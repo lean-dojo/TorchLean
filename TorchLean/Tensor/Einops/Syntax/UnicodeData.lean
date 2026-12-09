@@ -361,7 +361,7 @@ where
           none
 
 /-- Whether a character carries the given property flag. -/
-def hasFlag (char : Char) (flag : UInt8) : Bool :=
+def isFlagSet (char : Char) (flag : UInt8) : Bool :=
   match lookup? char with
   | none => false
   | some interval => interval.flags &&& flag != 0

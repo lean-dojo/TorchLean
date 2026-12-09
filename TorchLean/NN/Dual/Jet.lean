@@ -57,11 +57,6 @@ theorem jet_const {n : Nat} (directions : Fin n → E) (value : ℝ) (x : E) :
       simpa only [fderiv_const_apply, zero_apply, Nested.ofPrimal_zero] using
         ih (directions := Fin.init directions) (value := 0)
 
-/-- All coefficients of the zero function vanish. -/
-theorem jet_zero {n : Nat} (directions : Fin n → E) (x : E) :
-    jet directions (fun _ => 0) x = 0 := by
-  rw [jet_const, Nested.ofPrimal_zero]
-
 /-- For a continuous linear functional `f`, the jet is the seed with value `f x` and directions
 `f (directions i)`, whose higher coefficients are zero. -/
 theorem jet_linear {n : Nat} (directions : Fin n → E) (f : E →L[ℝ] ℝ) (x : E) :
@@ -299,7 +294,7 @@ private theorem nested_sub_self_beq_zero {n : Nat} (a : Nested ℝ n) : (a - a =
       intro r
       simp
     exact h a
-  | succ n ih => exact ih a.re
+  | succ n ih => exact ih a.primal
 
 private theorem div_mk {n : Nat} (a b da db : Nested ℝ n)
     (hz : (b * b == 0) = false) :
@@ -370,6 +365,121 @@ theorem jet_div {n : Nat} (directions : Fin n → E) {f g : E → ℝ} {x : E}
     · exact ih ds hfn hgn hzero
     · exact (jet_congr ds heq).trans htan
 
+/-- On nested real duals `Algebraic.addSub` is `x + y - z`: the reals sum exactly, and `Dual`
+applies it to each coefficient. -/
+private theorem nested_addSub {n : Nat} (a b c : Nested ℝ n) :
+    Algebraic.addSub a b c = a + b - c := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    change Dual.mk _ _ = Dual.mk _ _
+    congr 1 <;> exact ih _ _ _
+
+/-- On nested real duals `Context.mulDivTangent` is the sum of its three terms. -/
+private theorem nested_mulDivTangent {n : Nat} (a b c da db dc : Nested ℝ n) :
+    Context.mulDivTangent a b c da db dc =
+      Algebraic.mulDiv da b c + Algebraic.mulDiv a db c - Context.mulDivSquare dc a b c := by
+  unfold Context.mulDivTangent
+  simp only [nested_unsupported, Bool.not_false, ↓reduceIte, nested_addSub]
+
+/-- If `f`, `g` and `h` are `C^n` at `x` and `h x ≠ 0`, `Algebraic.mulDiv` applied to their jets
+gives the jet of `f * g / h`. -/
+theorem jet_mulDiv {n : Nat} (directions : Fin n → E) {f g h : E → ℝ} {x : E}
+    (hf : ContDiffAt ℝ n f x) (hg : ContDiffAt ℝ n g x) (hh : ContDiffAt ℝ n h x)
+    (hzero : h x ≠ 0) :
+    jet directions (fun y => f y * g y / h y) x =
+      Algebraic.mulDiv (jet directions f x) (jet directions g x) (jet directions h x) := by
+  induction n generalizing f g h with
+  | zero => rfl
+  | succ n ih =>
+    let ds := Fin.init directions
+    let v := directions (Fin.last n)
+    let df := fun y => fderiv ℝ f y v
+    let dg := fun y => fderiv ℝ g y v
+    let dh := fun y => fderiv ℝ h y v
+    have hfn : ContDiffAt ℝ n f x := hf.of_le (by simp)
+    have hgn : ContDiffAt ℝ n g x := hg.of_le (by simp)
+    have hhn : ContDiffAt ℝ n h x := hh.of_le (by simp)
+    have hdf : ContDiffAt ℝ n df x := (hf.fderiv_right (by simp)).clm_apply contDiffAt_const
+    have hdg : ContDiffAt ℝ n dg x := (hg.fderiv_right (by simp)).clm_apply contDiffAt_const
+    have hdh : ContDiffAt ℝ n dh x := (hh.fderiv_right (by simp)).clm_apply contDiffAt_const
+    have hdiv {p q : E → ℝ} (hp : ContDiffAt ℝ n p x) (hq : ContDiffAt ℝ n q x) (hq0 : q x ≠ 0) :
+        ContDiffAt ℝ n (fun y => p y / q y) x :=
+      hp.div hq hq0
+    -- Each branch of `Context.mulDivSquare` is two quotients by `h`, the jet of `p q r / h²`.
+    have htwice {p q r : E → ℝ} (hp : ContDiffAt ℝ n p x) (hq : ContDiffAt ℝ n q x)
+        (hr : ContDiffAt ℝ n r x) :
+        Algebraic.mulDiv (Algebraic.mulDiv (jet ds p x) (jet ds q x) (jet ds h x)) (jet ds r x)
+            (jet ds h x) = jet ds (fun y => p y * q y * r y / h y ^ 2) x := by
+      rw [← ih ds hp hq hhn hzero, ← ih ds (hdiv (hp.mul hq) hhn hzero) hr hhn hzero]
+      congr 1
+      funext y
+      field_simp
+    have hsquare : Context.mulDivSquare (jet ds dh x) (jet ds f x) (jet ds g x) (jet ds h x) =
+        jet ds (fun y => dh y * f y * g y / h y ^ 2) x := by
+      unfold Context.mulDivSquare
+      split_ifs <;>
+        refine (htwice ?_ ?_ ?_).trans (congrArg (jet ds · x) (funext fun y => by ring)) <;>
+        assumption
+    have heq : (fun y => fderiv ℝ (fun z => f z * g z / h z) y v) =ᶠ[𝓝 x]
+        fun y => df y * g y / h y + f y * dg y / h y - dh y * f y * g y / h y ^ 2 := by
+      filter_upwards [hf.eventually (by simp), hg.eventually (by simp), hh.eventually (by simp),
+        hh.continuousAt.eventually_ne hzero] with y hfy hgy hhy hy
+      have hfd := hfy.differentiableAt (by simp)
+      have hgd := hgy.differentiableAt (by simp)
+      rw [fderiv_div_apply (hfd.fun_mul hgd) (hhy.differentiableAt (by simp)) hy,
+        fderiv_fun_mul hfd hgd]
+      simp only [df, dg, dh, add_apply, smul_apply, smul_eq_mul]
+      field_simp
+      ring
+    have hterm₁ := hdiv (hdf.mul hgn) hhn hzero
+    have hterm₂ := hdiv (hfn.mul hdg) hhn hzero
+    have hterm₃ := hdiv ((hdh.mul hfn).mul hgn) (hhn.pow 2) (pow_ne_zero 2 hzero)
+    change Dual.mk _ _ = Dual.mk (Algebraic.mulDiv (jet ds f x) (jet ds g x) (jet ds h x))
+      (Context.mulDivTangent (jet ds f x) (jet ds g x) (jet ds h x) (jet ds df x) (jet ds dg x)
+        (jet ds dh x))
+    congr 1
+    · exact ih ds hfn hgn hhn hzero
+    · rw [jet_congr ds heq, jet_sub ds (hterm₁.add hterm₂) hterm₃, jet_add ds hterm₁ hterm₂,
+        ih ds hdf hgn hhn hzero, ih ds hfn hdg hhn hzero, ← hsquare]
+      exact (nested_mulDivTangent _ _ _ _ _ _).symm
+
+/-- A rational cast into nested real duals is the embedded real. -/
+private theorem nested_ratCast (n : Nat) (q : ℚ) :
+    (q : Nested ℝ n) = Nested.ofPrimal n (q : ℝ) := by
+  induction n with
+  | zero => rfl
+  | succ n ih => exact congrArg (Dual.mk · 0) ih
+
+/-- If `f` is `C^n` at `x`, `Algebraic.square` applied to its jet gives the jet of `f * f`. The
+dual square takes the tangent `mulDiv x x' (1 / 2)` of `Op.square`'s rule, which over the reals
+is the product rule's `2 x x'`. -/
+theorem jet_square {n : Nat} (directions : Fin n → E) {f : E → ℝ} {x : E}
+    (hf : ContDiffAt ℝ n f x) :
+    jet directions (fun y => f y * f y) x = Algebraic.square (jet directions f x) := by
+  induction n generalizing f with
+  | zero => rfl
+  | succ n ih =>
+    let ds := Fin.init directions
+    let v := directions (Fin.last n)
+    let df := fun y => fderiv ℝ f y v
+    have hfn : ContDiffAt ℝ n f x := hf.of_le (by simp)
+    have hdf : ContDiffAt ℝ n df x := (hf.fderiv_right (by simp)).clm_apply contDiffAt_const
+    have hhalf : ((1 / 2 : ℚ) : ℝ) ≠ 0 := by norm_num
+    have heq : (fun y => fderiv ℝ (fun z => f z * f z) y v) =ᶠ[𝓝 x]
+        fun y => f y * df y / ((1 / 2 : ℚ) : ℝ) := by
+      filter_upwards [hf.eventually (by simp)] with y hfy
+      have hfd := hfy.differentiableAt (by simp)
+      rw [fderiv_fun_mul hfd hfd]
+      simp only [df, add_apply, smul_apply, smul_eq_mul]
+      push_cast
+      ring
+    change Dual.mk _ _ = Dual.mk (Algebraic.square (jet ds f x))
+      (Algebraic.mulDiv (jet ds f x) (jet ds df x) ((1 / 2 : ℚ) : Nested ℝ n))
+    congr 1
+    · exact ih ds hfn
+    · rw [jet_congr ds heq, jet_mulDiv ds hfn hdf contDiffAt_const hhalf, jet_const, nested_ratCast]
+
 /-- Strict positivity of a jet depends only on its primal value. -/
 theorem jet_pos {n : Nat} (directions : Fin n → E) {f : E → ℝ} {x : E} :
     0 < jet directions f x ↔ 0 < f x := by
@@ -405,7 +515,7 @@ private theorem jet_sigmoidDeriv {n : Nat} (directions : Fin n → E) {f : E →
     rw [jet_div _ hz (hd.mul hd) hzero, jet_mul _ hd hd,
       jet_add _ contDiffAt_const hz, jet_one, jet_exp_comp _ hg]
   conv_rhs => unfold Numeric.sigmoidDeriv
-  simp only [Numeric.applySlope, nested_unsupported,
+  simp only [Numeric.sigmoidTanhSlope, nested_unsupported,
     Bool.not_false, Bool.false_eq_true, ↓reduceIte]
   by_cases hx : 0 < f x
   · rw [ite_eq_left ((jet_pos directions).mpr hx), ← jet_neg]
@@ -418,6 +528,11 @@ private theorem jet_sigmoidDeriv {n : Nat} (directions : Fin n → E) {f : E →
       (fun y => Real.exp (f y) / ((1 + Real.exp (f y)) * (1 + Real.exp (f y)))) from
       funext fun y => hformula (f y)]
     exact hjet _ hf
+
+/-- `Real.sigmoid` is `C^n` for every `n`. Mathlib states it at `ω`, and this form lets `fun_prop`
+prove the finite smoothness that the jet theorems ask for. -/
+@[fun_prop] theorem contDiff_sigmoid_of_order {n : WithTop ℕ∞} : ContDiff ℝ n Real.sigmoid :=
+  contDiff_sigmoid.of_le le_top
 
 /-- For a function `f` that is `C^n` at `x`, `Context.sigmoid` maps its jet to the jet of
 `Real.sigmoid ∘ f`.
@@ -442,7 +557,7 @@ theorem jet_sigmoid_comp {n : Nat} (directions : Fin n → E) {f : E → ℝ}
       funext a
       rw [Context.sigmoid_eq_inv_exp, Real.sigmoid_def]
     have ht : ContDiffAt ℝ n (fun y => Real.sigmoid (f y)) x :=
-      (contDiff_sigmoid.of_le (by simp)).contDiffAt.comp x hfn
+      contDiff_sigmoid_of_order.contDiffAt.comp x hfn
     have hs : ContDiffAt ℝ n (fun y => Numeric.sigmoidDeriv (f y)) x := by
       simp_rw [Numeric.sigmoidDeriv_eq, hsig]
       exact ht.mul (contDiffAt_const.sub ht)
@@ -457,7 +572,7 @@ theorem jet_sigmoid_comp {n : Nat} (directions : Fin n → E) {f : E → ℝ}
     congr 1
     · exact ih _ hfn
     · rw [jet_congr _ heq, jet_mul _ hs hf', jet_sigmoidDeriv _ hfn]
-      simp only [Numeric.sigmoidBackward, Numeric.applySlope,
+      simp only [Numeric.sigmoidBackward, Numeric.sigmoidTanhSlope,
         Numeric.sigmoidDeriv, nested_unsupported, Bool.not_false,
         Bool.false_eq_true, ↓reduceIte, jet, v]
       rfl
@@ -496,7 +611,7 @@ private theorem jet_tanhDeriv {n : Nat} (directions : Fin n → E) {f : E → �
       jet_mul _ hz hz, jet_one, jet_exp_comp _ hg] at hquot
     rw [hquot]
   unfold Numeric.tanhDeriv
-  simp only [Numeric.applySlope, nested_unsupported,
+  simp only [Numeric.sigmoidTanhSlope, nested_unsupported,
     Bool.not_false, ↓reduceIte]
   by_cases hx : 0 < f x
   · rw [ite_eq_left ((jet_pos directions).mpr hx), ← jet_neg]
@@ -544,7 +659,7 @@ theorem jet_tanh_comp {n : Nat} (directions : Fin n → E) {f : E → ℝ}
     · exact ih _ hfn
     · rw [jet_congr _ heq, jet_mul _ (contDiffAt_const.sub (ht.mul ht)) hf',
         jet_tanhDeriv _ hfn]
-      simp only [Numeric.tanhBackward, Numeric.applySlope,
+      simp only [Numeric.tanhBackward, Numeric.sigmoidTanhSlope,
         Numeric.tanhDeriv, nested_unsupported, Bool.not_false,
         ↓reduceIte, jet, v]
       rfl
@@ -630,7 +745,7 @@ theorem jet_cosh {n : Nat} (directions : Fin n → ℝ) (x : ℝ) :
 
 /-- Extracting every tangent gives the iterated derivative evaluated on the supplied directions,
 under local smoothness. -/
-theorem tangent_jet {n : Nat} (directions : Fin n → E) {f : E → ℝ} {x : E}
+theorem Nested.tangent_jet {n : Nat} (directions : Fin n → E) {f : E → ℝ} {x : E}
     (hf : ContDiffAt ℝ n f x) :
     Nested.tangent (jet directions f x) = iteratedFDeriv ℝ n f x directions := by
   induction n generalizing f with

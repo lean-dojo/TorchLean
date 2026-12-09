@@ -13,7 +13,8 @@ public import TorchLean.Tensor.ConcatSlice
 /-!
 # RNN (spec layer)
 
-The Elman cell `RNN.cell` and its unrolling over time `RNN.sequence`. The cell's parameters
+The Elman cell `RNN.cell` and its unrolling over time `RNN.sequence`, by `Sequence.scan`, which
+unrolls every recurrent cell of these layers. The cell's parameters
 are one `Linear` on the concatenated vector `[x_t; h_{t-1}]`. Gradients come from the tape:
 `TorchLean/NN/Layer/Recurrent/Correctness.lean` proves the runtime cell `rnnCell` and its scan
 equal to these definitions under the pure interpreter (`nn.Layer.rnnCell_eq` and
@@ -74,6 +75,19 @@ def RNN.cell {inputSize hiddenSize : Nat}
   Tensor.tanh (Linear.forward rnn concat)
 
 /--
+Run `step` over the rows of `inputs` (time-major) from `initial`: the outputs of the steps stacked
+along the leading axis, and the final state, which is `initial` for an empty sequence. The
+unrollings `RNN.sequence`, `LSTM.sequence`, `GRU.sequence` and `GRU.ResetBefore.sequence` are
+instances, at their cells.
+-/
+def Sequence.scan {β : Type} [Storage β] {State : Type} {seqLen : Nat} {σ τ : Shape}
+    (step : Tensor β σ → State → State × Tensor β τ) (inputs : Tensor β (seqLen :: σ))
+    (initial : State) : Tensor β (seqLen :: τ) × State :=
+  let (final, outputs) := Sequence.mapAccum seqLen initial fun i state =>
+    step (Tensor.unstack inputs i) state
+  (Tensor.stackLeading outputs.getScalar, final)
+
+/--
 Unroll an RNN over `seqLen` steps (time-major) from `initialHidden`.
 
 Returns the sequence of hidden states `[h_0, ..., h_{seqLen-1}]` and the final hidden state, which
@@ -84,9 +98,8 @@ def RNN.sequence {seqLen inputSize hiddenSize : Nat}
   (inputs : Tensor α [seqLen, inputSize])
   (initialHidden : Tensor α [hiddenSize]) :
   Tensor α [seqLen, hiddenSize] × Tensor α [hiddenSize] :=
-  let (finalHidden, outputs) := Sequence.mapAccum seqLen initialHidden fun i previous =>
-    let hidden := cell rnn (Tensor.unstack inputs i) previous
-    (hidden, hidden)
-  (Tensor.dim outputs.getScalar, finalHidden)
+  Sequence.scan (fun input previous =>
+    let hidden := cell rnn input previous
+    (hidden, hidden)) inputs initialHidden
 
 end TorchLean

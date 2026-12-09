@@ -58,13 +58,10 @@ deriving instance Lean.ToExpr for TransformPattern
 deriving instance Lean.ToExpr for EinsumPattern
 deriving instance Lean.ToExpr for PackPattern
 deriving instance Lean.ToExpr for TransformKind
-deriving instance Lean.ToExpr for AxisId
-deriving instance Lean.ToExpr for EinsumAxis
+deriving instance Lean.ToExpr for AxisLabel
 deriving instance Lean.ToExpr for NormalForm
 
 section
-
-open Tensor (Rep)
 
 /-- Render a singular or plural label for a diagnostic source range. -/
 def pluralColumns (length : Nat) : String :=
@@ -164,7 +161,7 @@ functions are not accepted as tensors.
 def tensorTypeInfo (tensorSyntax : Syntax) (tensorType : Expr) :
     TermElabM (Expr × Expr × Expr) := do
   let tensorType ← withTransparency .reducible <| whnf tensorType
-  unless tensorType.isAppOfArity ``Tensor.Rep 3 do
+  unless tensorType.isAppOfArity ``Tensor 3 do
     throwErrorAt tensorSyntax
       "expected a `TorchLean.Tensor α shape`, but the term has type\
         {indentExpr tensorType}"
@@ -193,7 +190,7 @@ def elaborateTensor (tensorSyntax : Syntax) :
         throwErrorAt tensorSyntax
           "a list tensor input must contain at least one tensor"
       let stackedTensor ←
-        mkAppM ``Tensor.Rep.stackList #[input]
+        mkAppM ``Tensor.stackList #[input]
       pure (stackedTensor, componentType, [mkNatLit componentCount])
     else
       pure (input, inputType, [])
@@ -357,15 +354,15 @@ def certifyGeneratedInvariant (description : String)
         PackPattern.explicitRank,
         PackPattern.starShape,
         Pack.starShape,
-        Pack.metadata,
+        Pack.starShapes,
         Pack.segmentLengths,
         Pack.packedAxisLength,
-        Pack.output,
+        Pack.packedShape,
         TransformPlan.allAxes,
         AxisTuple.groupedShape,
         TransformPlan.inferredInput,
         TransformPlan.inferredOutput,
-        TransformPlan.literalAxesAgree,
+        TransformPlan.isLiteralAxisAssignmentValid,
         TransformPlan.normalized,
         Transform.reducedAxes,
         Transform.reductionShape,
@@ -373,6 +370,7 @@ def certifyGeneratedInvariant (description : String)
         NormalForm.inputAxes,
         NormalForm.outputAxes,
         PartialAxisLengths.seed,
+        AxisId.seedLength,
         PartialAxisLengths.set,
         List.lookup,
         CompositeAxis.semanticAxes,
@@ -405,12 +403,6 @@ def certifyGeneratedInvariant (description : String)
       | ring
       | aesop)
   certifyWithTactic description proposition tactic
-
-/-- Human-readable description of a logical transformation axis. -/
-def _root_.TorchLean.Einops.AxisId.description : AxisId → String
-  | .named name => s!"axis '{name}'"
-  | .anonymous value _ => s!"anonymous axis {value}"
-  | .ellipsis index => s!"ellipsis axis {index}"
 
 /-- `assignments` with `(axis, length)` appended, or `assignments` itself when it has an entry for
 `axis`. -/
@@ -459,7 +451,7 @@ def axisExpressions (assignments : List (AxisId × Expr))
   for axis in axes do
     let some length := assignments.lookup axis
       | throwError
-          "internal error: {AxisId.description axis} has no symbolic length"
+          "internal error: {axis.description} has no symbolic length"
     lengths := lengths.concat length
   return lengths
 
@@ -537,6 +529,17 @@ def shapesExpr (shapes : List Expr) : MetaM Expr := do
   mkListLit shapeType shapes
 
 /--
+A proof that the shape expressions `source` and `target` are equal: `rfl` when they are
+definitionally equal, and otherwise `certifyGeneratedInvariant` of the `description`.
+-/
+def shapeAgreement (source target : Expr) (description : String) : TermElabM Expr := do
+  let agreement ← mkEq source target
+  if ← withTransparency .all <| isDefEq source target then
+    withTransparency .all <| mkExpectedTypeHint (← mkEqRefl source) agreement
+  else
+    certifyGeneratedInvariant description agreement
+
+/--
 Transport a generated tensor from a checker-indexed result shape to the
 compact dimension list computed by the surface operation.
 
@@ -547,7 +550,7 @@ the full checker certificate out of inferred types.
 def castTensorToCompactShape (result targetShape : Expr) :
     TermElabM Expr := do
   let resultType ← withTransparency .reducible <| whnf (← inferType result)
-  unless resultType.isAppOfArity ``Tensor.Rep 3 do
+  unless resultType.isAppOfArity ``Tensor 3 do
     throwError
       "internal error: expected a generated tensor result, but found\
         {indentExpr resultType}"
@@ -556,23 +559,13 @@ def castTensorToCompactShape (result targetShape : Expr) :
   -- plan type exactly, so the proof terms of universe-polymorphic laws carry no presentation cast.
   unless (← getDecLevel arguments[0]!) == .zero do
     return result
-  let sourceShape := arguments[1]!
-  let agreement ← mkEq sourceShape targetShape
-  let shapeAgreement ←
-    if ← withTransparency .all <| isDefEq sourceShape targetShape then
-      withTransparency .all <|
-        mkExpectedTypeHint (← mkEqRefl sourceShape) agreement
-    else
-      certifyGeneratedInvariant
-        "that the generated tensor has the displayed shape" agreement
+  let shapeAgreement ← shapeAgreement arguments[1]! targetShape
+    "that the generated tensor has the displayed shape"
   mkAppM ``TorchLean.Tensor.castShape #[result, shapeAgreement]
 
 /--
-Construct the public tensor type corresponding to an internal list-shaped
-dimension expression.
-
-Generated kernels work on `Rep`, while inferred declaration types keep the
-`Tensor α [dims]` spelling that users and editor tooling see.
+The tensor type at the compact shape expression of a public operation, where the generated kernel
+computes an internal list-shaped dimension expression.
 -/
 def publicTensorType (scalarType shape storage : Expr) : MetaM Expr := do
   let tensorConstant := Lean.mkConst ``TorchLean.Tensor [← getDecLevel scalarType]
@@ -583,7 +576,7 @@ Give an inferred tensor result its compact public type without changing its
 value or its checked implementation.
 
 A known expected type wins, and the result is checked against it. Otherwise the
-scalar and storage come from the generated `Rep`, and `shape` is the compact
+scalar and storage come from the type of the generated tensor, and `shape` is the compact
 shape expression computed by the public operation.
 -/
 def exposePublicTensorType (result shape : Expr)
@@ -594,13 +587,13 @@ def exposePublicTensorType (result shape : Expr)
       return ← ensureHasType (some expectedType) result
   let resultType ←
     withTransparency .reducible <| whnf (← inferType result)
-  unless resultType.isAppOfArity ``Tensor.Rep 3 do
+  unless resultType.isAppOfArity ``Tensor 3 do
     throwError
       "internal error: expected a generated tensor result, but found\
         {indentExpr resultType}"
   let arguments := resultType.getAppArgs
-  -- A scalar type outside `Type` keeps the generated `Rep` type, as the universe-polymorphic
-  -- laws expect.
+  -- A scalar type outside `Type` keeps the generated type and its list-shaped dimension
+  -- expression, as the universe-polymorphic laws expect.
   unless (← getDecLevel arguments[0]!) == .zero do
     return result
   let publicType ← publicTensorType arguments[0]! shape arguments[2]!
@@ -614,7 +607,7 @@ def expectedTensorShape? (expectedType? : Option Expr) :
   if expectedType.isMVar then
     return none
   let expectedType ← withTransparency .reducible <| whnf expectedType
-  if expectedType.isAppOfArity ``Tensor.Rep 3 then
+  if expectedType.isAppOfArity ``Tensor 3 then
     return some expectedType.getAppArgs[1]!
   return none
 
@@ -664,7 +657,7 @@ partial def buildTensorFamilyCases (scalarType storage : Expr)
   | [], [] =>
       let shape ← mkAppM ``List.get #[← shapesExpr inputShapes, tensorIndex]
       let resultType :=
-        mkAppN (mkConst ``Rep [← getDecLevel scalarType]) #[
+        mkAppN (mkConst ``Tensor [← getDecLevel scalarType]) #[
           scalarType, shape, storage]
       mkAppOptM ``Fin.elim0 #[some resultType, some tensorIndex]
   | _ :: remainingShapes, inputTensor :: remainingTensors =>
@@ -683,7 +676,7 @@ partial def buildTensorFamilyCases (scalarType storage : Expr)
           let shape ← mkAppM ``List.get #[
             ← shapesExpr inputShapes, selectedTensor]
           let tensorType :=
-            mkAppN (mkConst ``Rep [← getDecLevel scalarType]) #[
+            mkAppN (mkConst ``Tensor [← getDecLevel scalarType]) #[
               scalarType, shape, storage]
           mkLambdaFVars #[selectedTensor] tensorType
       mkAppOptM ``Fin.cases #[

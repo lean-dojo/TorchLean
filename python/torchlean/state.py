@@ -5,11 +5,12 @@
     {"format": "torchlean.state",
      "entries": {"fc.bias": {"dtype": "float32", "shape": [2], "words": [1065353216, 2147483648]}}}
 
-which Lean's `PyTorch.state` reads into `TensorPack α`, keyed by the same names, when every
-entry has the dtype `PyTorch.dtype α`. Each entry holds the dtype's name, the shape and the
-unsigned word of every element in the dtype's own width, in row-major order, so `1065353216` is the
-binary32 word of `1.0` and `2147483648` that of `-0.0`. Negative zeros, subnormals and NaN payloads
-are written as they are stored, and a `bool` element as 0 or 1. The dtypes are the 13 names of
+which Lean's `PyTorch.readState` reads against a signature of the same names, shapes and dtypes,
+and `PyTorch.loadStateDict` into `TensorPack α` when every entry has the dtype `PyTorch.dtype α`.
+Each entry holds the dtype's name, the shape and the bit representation of every element as an
+unsigned word of the dtype's width, in row-major order, so `1065353216` is the binary32 word of
+`1.0` and `2147483648` that of `-0.0`. Negative zeros, subnormals and NaN payloads are preserved
+bit for bit, and a `bool` element is written as 0 or 1. The dtypes are the 13 names of
 `DTYPES`. `read(path)` returns the tensors of a document with the same words, ready for
 `module.load_state_dict`.
 """
@@ -27,8 +28,8 @@ from ._table import DTYPES
 
 FORMAT = "torchlean.state"
 
-# The signed integer dtype of each element size in bytes. Viewing a tensor as the signed dtype of
-# its width and masking gives its words, for every dtype of `DTYPES` other than `bool`.
+# The signed integer dtype of each element size in bytes. For every dtype of `DTYPES` other than
+# `bool`, viewing a tensor as the signed dtype of its width and masking yields its words.
 _SIGNED = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
 
@@ -41,13 +42,13 @@ def _dtype_name(name: str, dtype: torch.dtype) -> str:
 
 def _words(tensor: torch.Tensor) -> list[int]:
     """Return the unsigned word of every element of `tensor` in its dtype's width, in row-major
-    order, where a `bool` element gives 0 or 1 even when its byte holds another nonzero value."""
+    order. A `bool` element yields 0 or 1 even when its byte holds another nonzero value."""
     flat = tensor.detach().cpu().contiguous().reshape(-1)
     if flat.dtype == torch.bool:
         return [int(item) for item in flat.tolist()]
     mask = (1 << (8 * flat.element_size())) - 1
     # The imaginary part of a conjugate is a view with PyTorch's negative bit, which `view` to
-    # another dtype refuses until it is resolved. Only complex dtypes, none in `DTYPES`, carry the
+    # another dtype rejects until it is resolved. Only complex dtypes, none in `DTYPES`, carry the
     # conjugate bit.
     signed = flat.resolve_neg().view(_SIGNED[flat.element_size()])
     return [word & mask for word in signed.tolist()]

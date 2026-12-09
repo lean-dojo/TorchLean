@@ -20,8 +20,8 @@ are outside it and need their own architecture records.
 
 @[expose] public section
 
-
-namespace TorchLean.Examples.PINN
+namespace TorchLeanExamples.Verification.PINN.Architecture
+open TorchLean
 
 /-- Supported hidden activation functions between linear layers. -/
 inductive HiddenActivation where
@@ -32,6 +32,12 @@ inductive HiddenActivation where
   /-- The sine, `Op.sin`. -/
   | sin
   deriving DecidableEq, Repr
+
+end TorchLeanExamples.Verification.PINN.Architecture
+
+namespace TorchLeanExamples.Verification.PINN
+open TorchLean
+open TorchLeanExamples.Verification.PINN.Architecture
 
 /-- Architectural description for a sequential fully-connected PINN/corridor network. -/
 structure Architecture where
@@ -45,8 +51,13 @@ structure Architecture where
   activation : HiddenActivation := .tanh
   deriving DecidableEq, Repr
 
+end TorchLeanExamples.Verification.PINN
+
+namespace TorchLeanExamples.Verification.PINN.Architecture
+open TorchLean
+
 /-- Dimensions (input, output) for each linear layer, in order. -/
-def Architecture.linearDims (arch : Architecture) : Array (Nat × Nat) :=
+def linearDims (arch : Architecture) : Array (Nat × Nat) :=
   let (_, dims) := (arch.hiddenDims.push arch.outputDim).foldl
     (fun (inDim, dims) outDim => (outDim, dims.push (inDim, outDim)))
     (arch.inputDim, #[])
@@ -67,7 +78,7 @@ operators. Graph input `0` has `arch.inputDim` entries, each layer adds its weig
 constants and an `Op.linear` node, and the hidden activation sits between consecutive layers. The
 graph's one output is the last layer, and the result is an error unless the layers have the
 dimensions of `arch.linearDims`. -/
-def Architecture.model {α : Type} [Storage α] [Context α] (arch : Architecture)
+def toGraph {α : Type} [Storage α] [Context α] (arch : Architecture)
     (layers : Array (SomeLinear α)) :
     Except String (IR.Graph × IR.Payload α) := do
   unless layers.map (fun l => (l.inDim, l.outDim)) == arch.linearDims do
@@ -75,4 +86,4 @@ def Architecture.model {α : Type} [Storage α] [Context α] (arch : Architectur
       architecture's {arch.linearDims}"
   IR.Graph.mlp (HiddenActivation.operator arch.activation) layers
 
-end TorchLean.Examples.PINN
+end TorchLeanExamples.Verification.PINN.Architecture

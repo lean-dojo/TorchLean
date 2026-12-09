@@ -13,16 +13,17 @@ public import TorchLean.Tensor.Elementwise
 # Roundoff coverage of the comparisons of core ATen and `jax.lax`
 
 `#roundoff_coverage` runs `roundoff` on the value of each comparison and predicate of
-`TorchLean.Tensor.Elementwise` at a coordinate of the result, for the configured scalar of
-an arbitrary format, for native `Float32` and for the rounded reals `FP32`. Shapes are
-variables, so each theorem holds at every shape. A comparison or a predicate is read through `1` or
-`0`. The theorems are declared in the namespace `TorchLean.Coverage.Pointwise`,
-which every module under `TorchLean/Verify/Coverage/Pointwise/` shares.
+`TorchLean.Tensor.Elementwise` at a coordinate of the result, for the configured scalar of an
+arbitrary format, for native `Float32` and for the rounded reals `Rounded .binary32`. Shapes are
+variables, so each theorem holds at every shape. A comparison or a predicate is read exactly: its
+theorem equates the Boolean with the one computed from the real values of finite inputs, and a
+comparison of native `Float32` values, which no rule reads in the reals, is unsupported. Each
+theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after the declaration it reads.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Pointwise
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
@@ -31,4 +32,4 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
     Tensor.eq, Tensor.ne, Tensor.lt, Tensor.le, Tensor.gt, Tensor.ge, Tensor.isNaN, Tensor.isInf,
     Tensor.isFinite
 
-end TorchLean.Coverage.Pointwise
+end TorchLean

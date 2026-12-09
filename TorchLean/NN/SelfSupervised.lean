@@ -26,8 +26,11 @@ rank mismatch, an out-of-bounds coordinate, or a policy with no blocked axis hid
 `BlockMask.apply_scalar_at`, `hidden_scalar_eq_zero` and `visible_scalar_eq_input` state its effect
 at each coordinate. `SelfSupervised.BlockMAE.sample` builds a masked-reconstruction training sample
 in the style of a masked autoencoder, and `hiddenMask`, `reconstructionWeights` and `hiddenIndices`
-describe its hidden entries. The executable mask and these theorems use the same finite predicate,
-so the runtime training sample follows the patch convention stated in Lean.
+describe its hidden entries. `BlockMAE.mem_hiddenIndices` and `apply_scalar_at_unlinearize` state
+that `hiddenIndices` lists exactly the flattened positions that `BlockMask.apply` zeroes, so the
+runtime training sample follows the patch convention stated in Lean. All three are defined from one
+predicate, `BlockMAE.hiddenAt`, and `hiddenIndices` lists the hidden positions below any width up to
+the data size.
 -/
 
 @[expose] public section
@@ -81,7 +84,7 @@ Hiding every `period`-th block instead of a random sample makes a mask reproduci
 numbers, which keeps the self-supervised examples in the guide comparable across machines and
 across runs.
 -/
-def blockHidden (shape : Shape) (blocks : List (Option Nat))
+def isBlockHidden (shape : Shape) (blocks : List (Option Nat))
     (period offset : Nat) (coordinate : List Nat) : Bool :=
   if period = 0 then
     false
@@ -94,19 +97,19 @@ def blockHidden (shape : Shape) (blocks : List (Option Nat))
 Zero out the hidden blocks of a tensor, recursing over the leading axes and collecting the
 coordinate prefix on the way down.
 
-The result is rebuilt with `Tensor.dim`, so a masked tensor is an ordinary value and the mask
-cannot depend on evaluation order.
+The result is rebuilt with `Tensor.stackLeading`, so a masked tensor is an ordinary value and the
+mask cannot depend on evaluation order.
 -/
 def applyPrefix (shape : Shape) (blocks : List (Option Nat))
     (period offset : Nat) (coordinatePrefix : List Nat) :
     (remainingShape : Shape) → Tensor α remainingShape → Tensor α remainingShape
   | .scalar, tensor =>
-      if blockHidden shape blocks period offset coordinatePrefix then
+      if isBlockHidden shape blocks period offset coordinatePrefix then
         Tensor.full [] 0
       else
         tensor
   | .dim _ remainingShape, tensor =>
-      TorchLean.Tensor.dim fun coordinate =>
+      TorchLean.Tensor.stackLeading fun coordinate =>
         applyPrefix shape blocks period offset (coordinatePrefix ++ [coordinate.val]) remainingShape
           (Tensor.unstack tensor coordinate)
 
@@ -114,7 +117,7 @@ def applyPrefix (shape : Shape) (blocks : List (Option Nat))
 zeroing it when its block is hidden.
 
 Proofs about `applyPrefix` go through this lemma, since its recursion unstacks one axis at a time
-and unfolds to `Tensor.dim` and coordinate prefixes. With the `Option.map` on the right, an
+and unfolds to `Tensor.stackLeading` and coordinate prefixes. With the `Option.map` on the right, an
 out-of-range coordinate reads `none` on both sides. -/
 theorem applyPrefix_scalar_at
     (shape : Shape) (blocks : List (Option Nat)) (period offset : Nat)
@@ -123,7 +126,7 @@ theorem applyPrefix_scalar_at
       Tensor.get?
           (applyPrefix shape blocks period offset coordinatePrefix remainingShape x) coordinates =
         (Tensor.get? x coordinates).map (fun value =>
-          if blockHidden shape blocks period offset (coordinatePrefix ++ coordinates) then
+          if isBlockHidden shape blocks period offset (coordinatePrefix ++ coordinates) then
             0
           else
             value) := by
@@ -135,18 +138,18 @@ theorem applyPrefix_scalar_at
       cases coordinates with
       | nil =>
           by_cases hHidden :
-              blockHidden shape blocks period offset coordinatePrefix
+              isBlockHidden shape blocks period offset coordinatePrefix
           · simp [applyPrefix, hHidden]
           · simp [applyPrefix, hHidden]
       | cons coordinate coordinates =>
           simp [applyPrefix]
   | dim extent remainingShape ih =>
       intro x coordinates
-      rw [← Tensor.dim_unstack x]
+      rw [← Tensor.stackLeading_unstack x]
       cases coordinates with
       | nil => simp [applyPrefix]
       | cons coordinate coordinates =>
-          simp only [applyPrefix, Tensor.get?_dim_cons, Tensor.unstack_dim]
+          simp only [applyPrefix, Tensor.get?_stackLeading_cons, Tensor.unstack_stackLeading]
           by_cases h : coordinate < extent
           · simp only [dite_eq_left h]
             simpa [List.append_assoc] using
@@ -155,21 +158,12 @@ theorem applyPrefix_scalar_at
           · simp [h]
 
 /--
-The row-major index of the block containing `coordinate`, or `none` when the coordinate is out of
-bounds, a block width is zero, or no axis is blocked.
--/
-def index {shape : Shape} (blocks : Tensor (Option Nat) [shape.rank])
-    (coordinate : Tensor Nat [shape.rank]) : Option Nat :=
-  blockIndex shape (Tensor.to blocks (List (Option Nat)))
-    (Tensor.to coordinate (List Nat)) 0 false
-
-/--
 Whether `coordinate` lies in a hidden block, one whose index is congruent to `offset` modulo
 `period`.
 -/
-def hidden {shape : Shape} (blocks : Tensor (Option Nat) [shape.rank])
+def isHidden {shape : Shape} (blocks : Tensor (Option Nat) [shape.rank])
     (period offset : Nat) (coordinate : Tensor Nat [shape.rank]) : Bool :=
-  blockHidden shape (Tensor.to blocks (List (Option Nat))) period offset
+  isBlockHidden shape (Tensor.to blocks (List (Option Nat))) period offset
     (Tensor.to coordinate (List Nat))
 
 /--
@@ -194,10 +188,10 @@ theorem apply_scalar_at {shape : Shape}
     (x : Tensor α shape) (coordinate : Tensor Nat [shape.rank]) :
     Tensor.get? (apply x blocks period offset) (Tensor.to coordinate (List Nat)) =
       (Tensor.get? x (Tensor.to coordinate (List Nat))).map (fun value =>
-        if hidden blocks period offset coordinate then
+        if isHidden blocks period offset coordinate then
           0
         else value) := by
-  simpa [apply, hidden, blockHidden] using
+  simpa [apply, isHidden, isBlockHidden] using
     applyPrefix_scalar_at shape (Tensor.to blocks (List (Option Nat))) period offset [] shape x
       (Tensor.to coordinate (List Nat))
 
@@ -207,7 +201,7 @@ theorem hidden_scalar_eq_zero {shape : Shape}
     (blocks : Tensor (Option Nat) [shape.rank]) (period offset : Nat)
     (x : Tensor α shape) (coordinate : Tensor Nat [shape.rank])
     (value : α) (hValue : Tensor.get? x (Tensor.to coordinate (List Nat)) = some value)
-    (hHidden : hidden blocks period offset coordinate = true) :
+    (hHidden : isHidden blocks period offset coordinate = true) :
     Tensor.get? (apply x blocks period offset) (Tensor.to coordinate (List Nat)) =
       some 0 := by
   rw [apply_scalar_at, hValue, hHidden]
@@ -218,7 +212,7 @@ theorem visible_scalar_eq_input {shape : Shape}
     (blocks : Tensor (Option Nat) [shape.rank]) (period offset : Nat)
     (x : Tensor α shape) (coordinate : Tensor Nat [shape.rank])
     (value : α) (hValue : Tensor.get? x (Tensor.to coordinate (List Nat)) = some value)
-    (hVisible : hidden blocks period offset coordinate = false) :
+    (hVisible : isHidden blocks period offset coordinate = false) :
     Tensor.get? (apply x blocks period offset) (Tensor.to coordinate (List Nat)) =
       some value := by
   rw [apply_scalar_at, hValue, hVisible]
@@ -248,27 +242,25 @@ def sampleOfLE {α : Type} [Storage α] [Zero α]
       Tensor.mapLeading batchShape
         (fun data => BlockMask.apply data blocks period offset) x
     target :=
-      TorchLean.Tensor.flattenThenTake batchShape reconstructionWidth hReconstruction x }
+      Tensor.mapLeading batchShape
+        (fun data => (Tensor.narrow data ⟨0, by simp⟩ 0 reconstructionWidth
+          (by simpa [Shape.extent] using hReconstruction) : Tensor α [reconstructionWidth]))
+        (Tensor.flatten batchShape x) }
 
-/-- Flattened reconstruction coordinates hidden by the block mask. -/
-def hiddenTargetIndicesOfLE {dataShape : Shape} (reconstructionWidth : Nat)
+/-- Whether the block mask hides flattened position `i` of the data: the block-hidden predicate at
+the row-major coordinate of `i`. The mask, the index lists and the reconstruction weights all read
+it. -/
+def hiddenAt {dataShape : Shape}
     (blocks : Tensor (Option Nat) [dataShape.rank]) (period offset : Nat)
-    (hReconstruction : reconstructionWidth ≤ dataShape.size) :
-    Array (Fin reconstructionWidth) :=
-  let policies := Tensor.to blocks (List (Option Nat))
-  (Array.finRange reconstructionWidth).filter fun i =>
-    let coordinate := Coord.unlinearize (i.castLE hReconstruction)
-    BlockMask.blockHidden dataShape policies period offset
-      (Shape.Coord.toList dataShape coordinate)
+    (i : Fin dataShape.size) : Bool :=
+  BlockMask.isBlockHidden dataShape (Tensor.to blocks (List (Option Nat))) period offset
+    (Shape.Coord.toList dataShape (Coord.unlinearize i))
 
 /-- Tensor-valued indicator of hidden reconstruction coordinates in row-major order. -/
 def hiddenMask {dataShape : Shape}
     (blocks : Tensor (Option Nat) [dataShape.rank]) (period offset : Nat) :
     Tensor Bool [dataShape.size] :=
-  let policies := Tensor.to blocks (List (Option Nat))
-  Tensor.ofFn fun i : Fin dataShape.size =>
-    BlockMask.blockHidden dataShape policies period offset
-      (Shape.Coord.toList dataShape (Coord.unlinearize i))
+  Tensor.ofFn (hiddenAt blocks period offset)
 
 /-- Uniform reconstruction weights on hidden entries, or all zeros when no entry is hidden. Each
 weight is the exact ratio `1 / count` cast once into the scalar. -/
@@ -281,46 +273,73 @@ def reconstructionWeights {α : Type} [Storage α] [Zero α] [RatCast α]
   mask.map fun hidden => if hidden then ((1 / count : Rat) : α) else 0
 
 /--
-Return every hidden coordinate in the flattened data tensor.
+The hidden flattened positions below `width`, in increasing order.
 
-The result covers the whole data shape, so no reconstruction-width validation is needed.
+`width` defaults to the whole data size. A shorter width, such as that of a reconstruction prefix,
+visits only the positions below it; its bound is decided at a literal shape and width.
 -/
 def hiddenIndices {dataShape : Shape}
-    (blocks : Tensor (Option Nat) [dataShape.rank]) (period offset : Nat) :
-    Array (Fin dataShape.size) :=
-  hiddenTargetIndicesOfLE dataShape.size blocks period offset (Nat.le_refl _)
+    (blocks : Tensor (Option Nat) [dataShape.rank]) (period offset : Nat)
+    (width : Nat := dataShape.size)
+    (hWidth : width ≤ dataShape.size := by first | exact Nat.le_refl _ | decide) :
+    Array (Fin width) :=
+  (Array.finRange width).filter fun i => hiddenAt blocks period offset (i.castLE hWidth)
+
+/-- At every width, a position is listed by `hiddenIndices` exactly when the block mask hides it
+(`hiddenAt`). -/
+theorem mem_hiddenIndices {dataShape : Shape}
+    (blocks : Tensor (Option Nat) [dataShape.rank]) (period offset width : Nat)
+    (hWidth : width ≤ dataShape.size) (i : Fin width) :
+    i ∈ hiddenIndices blocks period offset width hWidth ↔
+      hiddenAt blocks period offset (i.castLE hWidth) = true := by
+  simp only [hiddenIndices, Array.mem_filter]
+  exact ⟨fun h => h.2, fun h => ⟨by simp [Array.finRange], h⟩⟩
+
+/-- `hiddenIndices` lists the positions that `BlockMask.apply` zeroes: at the row-major coordinate
+of flattened position `i`, the masked tensor reads zero when `i` is listed and the entry of `x`
+otherwise. -/
+theorem apply_scalar_at_unlinearize {α : Type} [Storage α] [Zero α] {dataShape : Shape}
+    (x : Tensor α dataShape) (blocks : Tensor (Option Nat) [dataShape.rank])
+    (period offset : Nat) (i : Fin dataShape.size) :
+    Tensor.get? (BlockMask.apply x blocks period offset)
+        (Shape.Coord.toList dataShape (unlinearize i)) =
+      (Tensor.get? x (Shape.Coord.toList dataShape (unlinearize i))).map (fun value =>
+        if i ∈ hiddenIndices blocks period offset then 0 else value) := by
+  simp only [BlockMask.apply, BlockMask.applyPrefix_scalar_at, List.nil_append,
+    mem_hiddenIndices, Fin.castLE_refl, hiddenAt]
+
+/-- The proof that a reconstruction width fits in the data, or the error that it exceeds the data
+size: the one width check of the executable entries `sample` and `hiddenTargetIndices`. -/
+def checkWidth (dataShape : Shape) (reconstructionWidth : Nat) :
+    Except String (PLift (reconstructionWidth ≤ dataShape.size)) :=
+  if h : reconstructionWidth ≤ dataShape.size then .ok ⟨h⟩
+  else
+    .error (s!"BlockMAE reconstruction width {reconstructionWidth} "
+      ++ s!"exceeds input width {dataShape.size}")
 
 /--
 Create a masked-reconstruction sample with arbitrary batch and data shapes, retaining its scalar.
 
 The model input retains its original shape. The target is a row-major prefix of the unmasked source.
-An invalid reconstruction width is reported at the ordinary executable boundary rather than
-requiring callers to provide a theorem.
+An invalid reconstruction width is reported at the ordinary executable boundary (`checkWidth`)
+rather than requiring callers to provide a theorem.
 -/
 def sample {α : Type} [Storage α] [Zero α]
     (batchShape : Shape) {dataShape : Shape} (reconstructionWidth : Nat)
     (blocks : Tensor (Option Nat) [dataShape.rank]) (period offset : Nat)
     (x : Tensor α (batchShape ++ dataShape)) :
     Except String (TorchLean.Sample.Supervised α
-      (batchShape ++ dataShape) (batchShape ++ [reconstructionWidth])) :=
-  if h : reconstructionWidth ≤ dataShape.size then
-    .ok (sampleOfLE batchShape reconstructionWidth blocks period offset h x)
-  else
-    .error (s!"BlockMAE reconstruction width {reconstructionWidth} "
-      ++ s!"exceeds input width {dataShape.size}")
+      (batchShape ++ dataShape) (batchShape ++ [reconstructionWidth])) := do
+  let ⟨h⟩ ← checkWidth dataShape reconstructionWidth
+  pure (sampleOfLE batchShape reconstructionWidth blocks period offset h x)
 
-/--
-The flattened coordinates below `reconstructionWidth` that the block mask hides. Fails with an
-error message when `reconstructionWidth` exceeds the data size.
--/
+/-- The hidden flattened positions below `reconstructionWidth` (`hiddenIndices`), or the error of
+`checkWidth` when the width exceeds the data size. -/
 def hiddenTargetIndices {dataShape : Shape} (reconstructionWidth : Nat)
     (blocks : Tensor (Option Nat) [dataShape.rank]) (period offset : Nat) :
-    Except String (Array (Fin reconstructionWidth)) :=
-  if h : reconstructionWidth ≤ dataShape.size then
-    .ok (hiddenTargetIndicesOfLE reconstructionWidth blocks period offset h)
-  else
-    .error (s!"BlockMAE reconstruction width {reconstructionWidth} "
-      ++ s!"exceeds input width {dataShape.size}")
+    Except String (Array (Fin reconstructionWidth)) := do
+  let ⟨h⟩ ← checkWidth dataShape reconstructionWidth
+  pure (hiddenIndices blocks period offset reconstructionWidth h)
 
 end BlockMAE
 

@@ -70,6 +70,11 @@ step_api() {
     echo "    Reusing $build_dir/doc"
   else
     rm -rf "$build_dir/doc" "$build_dir/doc-data" "$build_dir/api-docs.db"
+    # Compile the modules first. DocGen's own processes (the core documentation alone takes several
+    # GB) would otherwise run beside compiles of the same modules, which runs a 16 GB machine out
+    # of memory.
+    "$LAKE" build TorchLean.Tensor TorchLean.CUDA TorchLean.NN TorchLean.Verify TorchLeanExamples \
+      +FloatLib
     # The TorchLean libraries have no root modules, so their `:docs` facets render nothing. Build
     # the docInfo of every module of the four libraries, of the examples and of FloatLib, then
     # render every module in the database.
@@ -170,20 +175,24 @@ step_timings() {
 step_website() {
   echo "==> Building Jekyll site"
   # The API reference, guide and graphs come from their steps or from a saved documentation build.
-  local generated
-  for generated in home_page/docs/index.html \
-    _out/blueprint/html-multi/-verso-data/blueprint-manifest.json \
-    _out/blueprint/html-multi/-verso-data/blueprint-html-cache.json \
-    home_page/importgraph/index.html \
-    home_page/graphs/dependency-audit.json; do
+  local generated step
+  while read -r generated step; do
     if [ ! -s "$generated" ]; then
-      echo "error: generated input $generated is missing or empty" >&2
+      echo "error: generated input $generated is missing or empty." >&2
+      echo "       Run scripts/docs/build_site.sh $step first." >&2
       exit 1
     fi
-  done
+  done <<'INPUTS'
+home_page/docs/index.html api
+_out/blueprint/html-multi/-verso-data/blueprint-manifest.json guide
+_out/blueprint/html-multi/-verso-data/blueprint-html-cache.json guide
+home_page/importgraph/index.html lean graphs
+home_page/graphs/dependency-audit.json lean graphs
+INPUTS
   select_bundler
   (cd home_page && rm -rf _site && "${BUNDLE_CMD[@]}" exec jekyll build --config "$jekyll_config")
   python3 scripts/docs/polish_docgen.py --importgraph home_page/_site/importgraph/index.html
+  python3 scripts/docs/polish_docgen.py --site-links home_page/_site/docs
   mkdir -p home_page/_site/blueprint
   cp -r _out/blueprint/html-multi/. home_page/_site/blueprint/
   local jekyll_content_pages=0

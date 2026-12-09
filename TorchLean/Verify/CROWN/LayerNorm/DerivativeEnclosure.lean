@@ -21,15 +21,17 @@ the analytic row derivative bounds. Stored affine parameters and epsilon are fix
 
 public section
 
-namespace TorchLean.CROWN.Graph
+namespace TorchLean.CROWN.LayerNorm
 
+open TorchLean.CROWN.Graph
 open TorchLean.Tensor
-open BoundOps
-open Op.Directed (abs_le_absBound symBounds_mem)
-open RowNorm
-open Matmul
+open TorchLean.CROWN.BoundOps
+open FloatLib.Numerics (Interval)
+open TorchLean.CROWN.Op.Directed (symBounds_mem)
+open TorchLean.RowNorm
+open TorchLean.Tape.LawfulNode.Matmul
 open scoped BigOperators
-open Shape (size)
+open TorchLean.Shape (size)
 
 noncomputable section
 
@@ -40,37 +42,38 @@ local notation "value" => LawfulBoundOps.toReal (α := α)
 
 /-- Successful centering bounds the real centered row, including the directed mean error. -/
 theorem centeredRadii?_encloses
-    {n : Nat} (hn : 0 < n) (bounds : Fin n → α × α) (f : Fin n → ℝ)
-    (hb : ∀ j, value (bounds j).1 ≤ f j ∧ f j ≤ value (bounds j).2)
-    {radii : Fin n → α} (hout : centeredRadii? bounds = some radii) :
+    {n : Nat} (hn : 0 < n) (bounds : Fin n → Interval α) (f : Fin n → ℝ)
+    (hb : ∀ j, LawfulBoundOps.Contains (bounds j) (f j))
+    {radii : Fin n → α} (hout : CROWN.LayerNorm.centeredRadii? bounds = some radii) :
     ∀ j, |f j - (∑ k, f k) / n| ≤ value (radii j) := by
-  unfold centeredRadii? at hout
+  unfold CROWN.LayerNorm.centeredRadii? at hout
   obtain ⟨_, _, hout⟩ := Option.bind_eq_some_iff.mp hout
   obtain ⟨⟨meanLo, meanHi⟩, hmean, hout⟩ := Option.bind_eq_some_iff.mp hout
-  have hm := rowMean?_encloses hn bounds f hb hmean
+  have hm := Interval.mean?_encloses hn bounds f hb hmean
   have hpoint := Tensor.sequenceFinM_get_of_eq_some hout
   intro j
   obtain ⟨centered, hcentered, hj⟩ := Option.bind_eq_some_iff.mp (hpoint j)
-  have heq := finiteBounds?_eq_of_eq_some hcentered
+  have heq := Interval.ofFiniteEndpoints?_eq_of_eq_some hcentered
   subst centered
   have hjEq := Option.some.inj hj
   rw [← hjEq]
   obtain ⟨hlo, hhi⟩ := sub_encloses (hb j) hm
-  exact abs_le_absBound hlo hhi
+  exact Interval.abs_le_absUpper hlo hhi
 
 /-- The successful radius mean bounds the exact mean of any enclosed nonnegative row. -/
 theorem meanRadius?_encloses
     {n : Nat} (hn : 0 < n) (radii : Fin n → α) (f : Fin n → ℝ)
     (hf : ∀ j, 0 ≤ f j ∧ f j ≤ value (radii j))
-    {result : α} (hout : meanRadius? radii = some result) :
+    {result : α} (hout : CROWN.LayerNorm.meanRadius? radii = some result) :
     0 ≤ (∑ j, f j) / n ∧ (∑ j, f j) / n ≤ value result := by
-  unfold meanRadius? at hout
+  unfold CROWN.LayerNorm.meanRadius? at hout
   obtain ⟨⟨lo, hi⟩, hmean, hout⟩ := Option.bind_eq_some_iff.mp hout
   have heq := Option.some.inj hout
   subst result
   refine ⟨div_nonneg (Finset.sum_nonneg fun j _ => (hf j).1) (Nat.cast_nonneg n), ?_⟩
-  exact (rowMean?_encloses hn _ f
-    (fun j => by simpa only [(LawfulBoundOps.toReal_zero (α := α))] using hf j) hmean).2
+  have hb (j : Fin n) : LawfulBoundOps.Contains ⟨0, radii j⟩ (f j) := by
+    simpa only [LawfulBoundOps.Contains, LawfulBoundOps.toReal_zero (α := α)] using hf j
+  exact (Interval.mean?_encloses hn _ f hb hmean).2
 
 omit [NonlinearBoundOps α] [LawfulNonlinearBoundOps α] in
 private theorem nonneg_mulUp {a b : α} {x y : ℝ}
@@ -87,13 +90,13 @@ private theorem nonneg_addUp {a b : α} {x y : ℝ}
 
 omit [LawfulNonlinearBoundOps α] in
 /-- A successful derivative row has strictly positive interpreted epsilon. -/
-theorem layerNormDerivRow?_epsilon_pos
+theorem derivRow?_epsilon_pos
     {n : Nat}
-    (input left right mixed : Fin n → α × α) (gamma : Tensor α [n]) (epsilon : α)
+    (input left right mixed : Fin n → Interval α) (gamma : Tensor α [n]) (epsilon : α)
     {result : (Tensor α [n] × Tensor α [n]) × (Tensor α [n] × Tensor α [n])}
-    (hout : layerNormDerivRow? input left right mixed gamma epsilon = some result) :
+    (hout : LayerNorm.derivRow? input left right mixed gamma epsilon = some result) :
     0 < value epsilon := by
-  unfold layerNormDerivRow? at hout
+  unfold LayerNorm.derivRow? at hout
   obtain ⟨_, _, hout⟩ := Option.bind_eq_some_iff.mp hout
   split at hout
   · contradiction
@@ -108,29 +111,29 @@ The actual directed row sequence encloses the analytic first and mixed different
 Only scalar operation laws, literal interpretations, the four upstream row enclosures,
 and a successful return are assumed. Every intermediate radius is bounded in this proof.
 -/
-theorem layerNormDerivRow?_encloses
+theorem derivRow?_encloses
     (htwo : value (2 : α) = 2) (hthree : value (3 : α) = 3)
     (hfour : value (4 : α) = 4) {m n : Nat} (hn : 0 < n)
-    (input left right mixed : Fin n → α × α) (gamma : Tensor α [n]) (epsilon : α)
+    (input left right mixed : Fin n → Interval α) (gamma : Tensor α [n]) (epsilon : α)
     (X A B C : Vec (Shape.size [m, n])) (i : Fin m)
-    (hx : ∀ j, value (input j).1 ≤ X (idxMN i j) ∧ X (idxMN i j) ≤ value (input j).2)
-    (ha : ∀ j, value (left j).1 ≤ A (idxMN i j) ∧ A (idxMN i j) ≤ value (left j).2)
-    (hb : ∀ j, value (right j).1 ≤ B (idxMN i j) ∧ B (idxMN i j) ≤ value (right j).2)
-    (hc : ∀ j, value (mixed j).1 ≤ C (idxMN i j) ∧ C (idxMN i j) ≤ value (mixed j).2)
+    (hx : ∀ j, LawfulBoundOps.Contains (input j) (X (idxMN i j)))
+    (ha : ∀ j, LawfulBoundOps.Contains (left j) (A (idxMN i j)))
+    (hb : ∀ j, LawfulBoundOps.Contains (right j) (B (idxMN i j)))
+    (hc : ∀ j, LawfulBoundOps.Contains (mixed j) (C (idxMN i j)))
     {firstLo firstHi mixedLo mixedHi : Tensor α [n]}
-    (hout : layerNormDerivRow? input left right mixed gamma epsilon =
+    (hout : LayerNorm.derivRow? input left right mixed gamma epsilon =
       some ((firstLo, firstHi), (mixedLo, mixedHi))) :
     ∀ j,
       (value (firstLo.getScalar j) ≤
-          value (gamma.getScalar j) * nrmD X (value epsilon) i j A ∧
-        value (gamma.getScalar j) * nrmD X (value epsilon) i j A ≤
+          value (gamma.getScalar j) * normalizedDerivCLM X (value epsilon) i j A ∧
+        value (gamma.getScalar j) * normalizedDerivCLM X (value epsilon) i j A ≤
           value (firstHi.getScalar j)) ∧
       (value (mixedLo.getScalar j) ≤
           value (gamma.getScalar j) * normalizedMixed X A B C (value epsilon) i j ∧
         value (gamma.getScalar j) * normalizedMixed X A B C (value epsilon) i j ≤
           value (mixedHi.getScalar j)) := by
-  have hε := layerNormDerivRow?_epsilon_pos input left right mixed gamma epsilon hout
-  unfold layerNormDerivRow? at hout
+  have hε := CROWN.LayerNorm.derivRow?_epsilon_pos input left right mixed gamma epsilon hout
+  unfold LayerNorm.derivRow? at hout
   obtain ⟨_, _, hout⟩ := Option.bind_eq_some_iff.mp hout
   split at hout
   · contradiction
@@ -141,11 +144,11 @@ theorem layerNormDerivRow?_encloses
     · obtain ⟨⟨reciprocalLo, t⟩, hreciprocal, hout⟩ := Option.bind_eq_some_iff.mp hout
       obtain ⟨_, _, hout⟩ := Option.bind_eq_some_iff.mp hout
       -- `t` bounds `1 / sqrt ε` above; `ht3` and `ht5` bound its cube and fifth power.
-      have hrootBounds := LawfulNonlinearBoundOps.sqrtBounds_enclosure hroot le_rfl le_rfl
-      have htBounds := LawfulNonlinearBoundOps.divBounds_enclosure hreciprocal
-        (le_of_eq (LawfulBoundOps.toReal_one (α := α)))
-        (le_of_eq (LawfulBoundOps.toReal_one (α := α)).symm)
-        hrootBounds.1 hrootBounds.2
+      have hpoint (a : α) {x : ℝ} (h : value a = x) : LawfulBoundOps.Contains (.point a) x :=
+        ⟨h.le, h.ge⟩
+      have hrootBounds := LawfulNonlinearBoundOps.encloses.sqrt hroot (hpoint epsilon rfl)
+      have htBounds := LawfulNonlinearBoundOps.encloses.div hreciprocal
+        (hpoint 1 (LawfulBoundOps.toReal_one (α := α))) hrootBounds
       have ht : 0 ≤ (Real.sqrt (value epsilon))⁻¹ ∧
           (Real.sqrt (value epsilon))⁻¹ ≤ value t :=
         ⟨inv_nonneg.mpr (Real.sqrt_nonneg _), by simpa only [one_div] using htBounds.2⟩
@@ -157,10 +160,10 @@ theorem layerNormDerivRow?_encloses
       obtain ⟨b, hbResult, hout⟩ := Option.bind_eq_some_iff.mp hout
       obtain ⟨c, hcResult, hout⟩ := Option.bind_eq_some_iff.mp hout
       -- `u`, `a`, `b` and `c` bound the centered input and the three centered differentials.
-      have hu := centeredRadii?_encloses hn input _ hx huResult
-      have hca := centeredRadii?_encloses hn left _ ha haResult
-      have hcb := centeredRadii?_encloses hn right _ hb hbResult
-      have hcc := centeredRadii?_encloses hn mixed _ hc hcResult
+      have hu := CROWN.LayerNorm.centeredRadii?_encloses hn input _ hx huResult
+      have hca := CROWN.LayerNorm.centeredRadii?_encloses hn left _ ha haResult
+      have hcb := CROWN.LayerNorm.centeredRadii?_encloses hn right _ hb hbResult
+      have hcc := CROWN.LayerNorm.centeredRadii?_encloses hn mixed _ hc hcResult
       replace hu : ∀ j, |centered X i j| ≤ value (u j) := by
         simpa only [centered, Fintype.expect_eq_sum_div_card, Fintype.card_fin] using hu
       replace hca : ∀ j, |centered A i j| ≤ value (a j) := by
@@ -184,11 +187,11 @@ theorem layerNormDerivRow?_encloses
       obtain ⟨qLeft, hqLeft, hout⟩ := Option.bind_eq_some_iff.mp hout
       obtain ⟨qRight, hqRight, hout⟩ := Option.bind_eq_some_iff.mp hout
       obtain ⟨qMixed, hqMixed, hout⟩ := Option.bind_eq_some_iff.mp hout
-      have hqL := meanRadius?_encloses hn _ _
+      have hqL := CROWN.LayerNorm.meanRadius?_encloses hn _ _
         (fun j => nonneg_mulUp htwoBounds (nonneg_mulUp (hu0 j) (ha0 j))) hqLeft
-      have hqR := meanRadius?_encloses hn _ _
+      have hqR := CROWN.LayerNorm.meanRadius?_encloses hn _ _
         (fun j => nonneg_mulUp htwoBounds (nonneg_mulUp (hu0 j) (hb0 j))) hqRight
-      have hqM := meanRadius?_encloses hn _ _
+      have hqM := CROWN.LayerNorm.meanRadius?_encloses hn _ _
         (fun j => nonneg_mulUp htwoBounds
           (nonneg_addUp (nonneg_mulUp (ha0 j) (hb0 j))
             (nonneg_mulUp (hu0 j) (hc0 j)))) hqMixed
@@ -201,17 +204,15 @@ theorem layerNormDerivRow?_encloses
           (fun j => value (b j)) (fun j => value (c j)) ∧
         varianceMixedRadius (fun j => value (u j)) (fun j => value (a j))
           (fun j => value (b j)) (fun j => value (c j)) ≤ value qMixed at hqM
-      -- With `1/2` and `3/4` rounded up, `hrL`, `hrR` and `hrM` bound `inverseFirstRadius` and
+      -- With `1/2` and `3/4` rounded up, `hrL`, `hrR` and `hrM` bound `invStdFirstRadius` and
       -- `inverseMixedRadius`.
       obtain ⟨⟨halfLo, halfHi⟩, hhalf, hout⟩ := Option.bind_eq_some_iff.mp hout
       obtain ⟨⟨threeQuartersLo, threeQuartersHi⟩, hthreeQuarters, hout⟩ :=
         Option.bind_eq_some_iff.mp hout
-      have hhalfBounds := LawfulNonlinearBoundOps.divBounds_enclosure hhalf
-        (le_of_eq (LawfulBoundOps.toReal_one (α := α)))
-        (le_of_eq (LawfulBoundOps.toReal_one (α := α)).symm)
-        (le_of_eq htwo) (le_of_eq htwo.symm)
-      have hthreeQuartersBounds := LawfulNonlinearBoundOps.divBounds_enclosure hthreeQuarters
-        (le_of_eq hthree) (le_of_eq hthree.symm) (le_of_eq hfour) (le_of_eq hfour.symm)
+      have hhalfBounds := LawfulNonlinearBoundOps.encloses.div hhalf
+        (hpoint 1 (LawfulBoundOps.toReal_one (α := α))) (hpoint 2 htwo)
+      have hthreeQuartersBounds := LawfulNonlinearBoundOps.encloses.div hthreeQuarters
+        (hpoint 3 hthree) (hpoint 4 hfour)
       have hhalfUpper : 0 ≤ (1 / 2 : ℝ) ∧ (1 / 2 : ℝ) ≤ value halfHi :=
         ⟨by norm_num, hhalfBounds.2⟩
       have hthreeQuartersUpper : 0 ≤ (3 / 4 : ℝ) ∧ (3 / 4 : ℝ) ≤ value threeQuartersHi :=
@@ -231,9 +232,9 @@ theorem layerNormDerivRow?_encloses
       simp only [Tensor.getScalar_ofFn]
       have hj := hpoint j
       obtain ⟨scale, hscale, hj⟩ := Option.bind_eq_some_iff.mp hj
-      have hscaleEq := finiteBounds?_eq_of_eq_some hscale
+      have hscaleEq := Interval.ofFiniteEndpoints?_eq_of_eq_some hscale
       subst scale
-      have hs := abs_le_absBound (le_refl (value (gamma.getScalar j)))
+      have hs := Interval.abs_le_absUpper (le_refl (value (gamma.getScalar j)))
         (le_refl (value (gamma.getScalar j)))
       have hs0 := And.intro (abs_nonneg (value (gamma.getScalar j))) hs
       have hfirst := nonneg_mulUp hs0
@@ -243,7 +244,8 @@ theorem layerNormDerivRow?_encloses
           (nonneg_addUp (nonneg_mulUp (hc0 j) ht) (nonneg_mulUp (ha0 j) hrR))
           (nonneg_addUp (nonneg_mulUp (hb0 j) hrL) (nonneg_mulUp (hu0 j) hrM)))
       have hfirstAnalytic := mul_le_mul_of_nonneg_left
-        (abs_nrmD_le_centered hε X A i j _ _ hu hca) (abs_nonneg (value (gamma.getScalar j)))
+        (abs_normalizedDerivCLM_le_centered hε X A i j _ _ hu hca)
+            (abs_nonneg (value (gamma.getScalar j)))
       have hsecondAnalytic := mul_le_mul_of_nonneg_left
         (abs_normalizedMixed_le hε X A B C i j _ _ _ _ hu hca hcb hcc)
         (abs_nonneg (value (gamma.getScalar j)))
@@ -254,8 +256,8 @@ theorem layerNormDerivRow?_encloses
       rw [← abs_mul] at hfirstAbs hsecondAbs
       obtain ⟨firstBounds, hfirstBounds, hj⟩ := Option.bind_eq_some_iff.mp hj
       obtain ⟨secondBounds, hsecondBounds, hj⟩ := Option.bind_eq_some_iff.mp hj
-      have hfirstEq := finiteBounds?_eq_of_eq_some hfirstBounds
-      have hsecondEq := finiteBounds?_eq_of_eq_some hsecondBounds
+      have hfirstEq := Interval.ofFiniteEndpoints?_eq_of_eq_some hfirstBounds
+      have hsecondEq := Interval.ofFiniteEndpoints?_eq_of_eq_some hsecondBounds
       subst firstBounds
       subst secondBounds
       have hjEq := Option.some.inj hj
@@ -271,75 +273,74 @@ The input intervals enclose the upstream value and its actual first and mixed de
 Differentiability of the left differential supplies the mixed chain rule. No premise assumes
 a bound on either output derivative or on any computed intermediate radius.
 -/
-theorem layerNormDerivRow?_sound
+theorem derivRow?_sound
     (htwo : value (2 : α) = 2) (hthree : value (3 : α) = 3)
     (hfour : value (4 : α) = 4) {m n : Nat} (hn : 0 < n)
-    (input left right mixed : Fin n → α × α) (gamma : Tensor α [n]) (epsilon : α)
+    (input left right mixed : Fin n → Interval α) (gamma : Tensor α [n]) (epsilon : α)
     (X : E → Vec (Shape.size [m, n])) (p v w : E)
     (hX : ∀ q, DifferentiableAt ℝ X q)
     (DA : E →L[ℝ] Vec (Shape.size [m, n]))
     (hA : HasFDerivAt (fun q => fderiv ℝ X q v) DA p)
     (i : Fin m) (beta : Fin n → ℝ)
-    (hx : ∀ j, value (input j).1 ≤ X p (idxMN i j) ∧
-      X p (idxMN i j) ≤ value (input j).2)
-    (ha : ∀ j, value (left j).1 ≤ fderiv ℝ X p v (idxMN i j) ∧
-      fderiv ℝ X p v (idxMN i j) ≤ value (left j).2)
-    (hb : ∀ j, value (right j).1 ≤ fderiv ℝ X p w (idxMN i j) ∧
-      fderiv ℝ X p w (idxMN i j) ≤ value (right j).2)
-    (hc : ∀ j, value (mixed j).1 ≤ DA w (idxMN i j) ∧
-      DA w (idxMN i j) ≤ value (mixed j).2)
+    (hx : ∀ j, LawfulBoundOps.Contains (input j) (X p (idxMN i j)))
+    (ha : ∀ j, LawfulBoundOps.Contains (left j) (fderiv ℝ X p v (idxMN i j)))
+    (hb : ∀ j, LawfulBoundOps.Contains (right j) (fderiv ℝ X p w (idxMN i j)))
+    (hc : ∀ j, LawfulBoundOps.Contains (mixed j) (DA w (idxMN i j)))
     {firstLo firstHi mixedLo mixedHi : Tensor α [n]}
-    (hout : layerNormDerivRow? input left right mixed gamma epsilon =
+    (hout : LayerNorm.derivRow? input left right mixed gamma epsilon =
       some ((firstLo, firstHi), (mixedLo, mixedHi))) :
-    ∀ j, let y := fun q => value (gamma.getScalar j) * nrm (X q) (value epsilon) i j + beta j
+    ∀ j, let y := fun q => value (gamma.getScalar j) * normalized (X q) (value epsilon) i j + beta j
       (value (firstLo.getScalar j) ≤ fderiv ℝ y p v ∧
         fderiv ℝ y p v ≤ value (firstHi.getScalar j)) ∧
       (value (mixedLo.getScalar j) ≤ fderiv ℝ (fun q => fderiv ℝ y q v) p w ∧
         fderiv ℝ (fun q => fderiv ℝ y q v) p w ≤ value (mixedHi.getScalar j)) := by
-  have hε := layerNormDerivRow?_epsilon_pos input left right mixed gamma epsilon hout
-  have hrow := layerNormDerivRow?_encloses htwo hthree hfour hn
+  have hε := CROWN.LayerNorm.derivRow?_epsilon_pos input left right mixed gamma epsilon hout
+  have hrow := CROWN.LayerNorm.derivRow?_encloses htwo hthree hfour hn
     input left right mixed gamma epsilon (X p) (fderiv ℝ X p v) (fderiv ℝ X p w)
     (DA w) i hx ha hb hc hout
   intro j
   dsimp only
   have hfirst :
-      fderiv ℝ (fun q => value (gamma.getScalar j) * nrm (X q) (value epsilon) i j + beta j) p v =
-        value (gamma.getScalar j) * nrmD (X p) (value epsilon) i j (fderiv ℝ X p v) := by
+      fderiv ℝ (fun q => value (gamma.getScalar j) * normalized (X q) (value epsilon) i j + beta j)
+          p v =
+        value (gamma.getScalar j) *
+            normalizedDerivCLM (X p) (value epsilon) i j (fderiv ℝ X p v) := by
     have hd : HasFDerivAt
-        (fun q => value (gamma.getScalar j) * nrm (X q) (value epsilon) i j + beta j)
+        (fun q => value (gamma.getScalar j) * normalized (X q) (value epsilon) i j + beta j)
         (value (gamma.getScalar j) •
-          (nrmD (X p) (value epsilon) i j).comp (fderiv ℝ X p)) p :=
-      (((hasFDerivAt_nrm (X p) i j (rowVar_add_pos hε _ i)).comp p (hX p).hasFDerivAt).const_mul
+          (normalizedDerivCLM (X p) (value epsilon) i j).comp (fderiv ℝ X p)) p :=
+      (((hasFDerivAt_normalized (X p) i j (rowVar_add_pos hε _ i)).comp p
+          (hX p).hasFDerivAt).const_mul
         (value (gamma.getScalar j))).add_const (beta j)
     exact congrArg (fun D : E →L[ℝ] ℝ => D v) hd.fderiv
-  rw [hfirst, fderiv_fderiv_affine_nrm_comp hε X p v w hX DA hA]
+  rw [hfirst, fderiv_fderiv_affine_normalized_comp hε X p v w hX DA hA]
   exact hrow j
 
 /-- Exact real endpoints need no additional scalar or literal interpretation assumptions. -/
-theorem layerNormDerivRow?_sound_real
+theorem derivRow?_sound_real
     {m n : Nat} (hn : 0 < n)
-    (input left right mixed : Fin n → ℝ × ℝ) (gamma : Tensor ℝ [n]) (epsilon : ℝ)
+    (input left right mixed : Fin n → Interval ℝ) (gamma : Tensor ℝ [n]) (epsilon : ℝ)
     (X : E → Vec (Shape.size [m, n])) (p v w : E)
     (hX : ∀ q, DifferentiableAt ℝ X q)
     (DA : E →L[ℝ] Vec (Shape.size [m, n]))
     (hA : HasFDerivAt (fun q => fderiv ℝ X q v) DA p)
     (i : Fin m) (beta : Fin n → ℝ)
-    (hx : ∀ j, (input j).1 ≤ X p (idxMN i j) ∧ X p (idxMN i j) ≤ (input j).2)
-    (ha : ∀ j, (left j).1 ≤ fderiv ℝ X p v (idxMN i j) ∧
-      fderiv ℝ X p v (idxMN i j) ≤ (left j).2)
-    (hb : ∀ j, (right j).1 ≤ fderiv ℝ X p w (idxMN i j) ∧
-      fderiv ℝ X p w (idxMN i j) ≤ (right j).2)
-    (hc : ∀ j, (mixed j).1 ≤ DA w (idxMN i j) ∧ DA w (idxMN i j) ≤ (mixed j).2)
+    (hx : ∀ j, (input j).lo ≤ X p (idxMN i j) ∧ X p (idxMN i j) ≤ (input j).hi)
+    (ha : ∀ j, (left j).lo ≤ fderiv ℝ X p v (idxMN i j) ∧
+      fderiv ℝ X p v (idxMN i j) ≤ (left j).hi)
+    (hb : ∀ j, (right j).lo ≤ fderiv ℝ X p w (idxMN i j) ∧
+      fderiv ℝ X p w (idxMN i j) ≤ (right j).hi)
+    (hc : ∀ j, (mixed j).lo ≤ DA w (idxMN i j) ∧ DA w (idxMN i j) ≤ (mixed j).hi)
     {firstLo firstHi mixedLo mixedHi : Tensor ℝ [n]}
-    (hout : layerNormDerivRow? input left right mixed gamma epsilon =
+    (hout : LayerNorm.derivRow? input left right mixed gamma epsilon =
       some ((firstLo, firstHi), (mixedLo, mixedHi))) :
-    ∀ j, let y := fun q => gamma.getScalar j * nrm (X q) epsilon i j + beta j
+    ∀ j, let y := fun q => gamma.getScalar j * normalized (X q) epsilon i j + beta j
       (firstLo.getScalar j ≤ fderiv ℝ y p v ∧ fderiv ℝ y p v ≤ firstHi.getScalar j) ∧
       (mixedLo.getScalar j ≤ fderiv ℝ (fun q => fderiv ℝ y q v) p w ∧
         fderiv ℝ (fun q => fderiv ℝ y q v) p w ≤ mixedHi.getScalar j) :=
-  layerNormDerivRow?_sound (α := ℝ) rfl rfl rfl hn
+  CROWN.LayerNorm.derivRow?_sound (α := ℝ) rfl rfl rfl hn
     input left right mixed gamma epsilon X p v w hX DA hA i beta hx ha hb hc hout
 
 end
 
-end TorchLean.CROWN.Graph
+end TorchLean.CROWN.LayerNorm

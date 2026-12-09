@@ -19,14 +19,15 @@ specification uses these tensor formulas:
 - `∂L/∂x = Wᵀ δ` (matrix-vector multiply), and
 - `∂L/∂b = δ`.
 
-The lemmas here put the specification into these forms. That a runtime backward pass is the
-Fréchet derivative of the forward pass is proved under `TorchLean/NN`.
+The lemmas here put the specification into these forms. The theorems that these backward rules
+over `ℝ` are adjoints of the Fréchet derivative of the forward map are in `TorchLean.NN.FDeriv`
+and `TorchLean.NN.FDeriv.MLP`; they say nothing about rounded evaluation.
 
 ## PyTorch correspondence / citations
 
 - `torch.nn.Linear` / `torch.nn.functional.linear` implement `y = x Wᵀ + b` with weight stored as
   shape `(out_features, in_features)` (so the math “matrix” is `W` with output rows). TorchLean’s
-  `Linear` follows the same convention: `weights : Tensor α [outDim, inDim]`.
+  `Linear` follows the same convention: `weight : Tensor α [outDim, inDim]`.
   https://pytorch.org/docs/stable/generated/torch.nn.Linear.html
   https://pytorch.org/docs/stable/generated/torch.nn.functional.linear.html
 - The “outer product” view of the weight gradient corresponds to the common vector formula
@@ -46,17 +47,17 @@ namespace TorchLean
 open TorchLean.Tensor
 
 /--
-Entry `(i, j)` of the weight gradient `Linear.weightsDeriv x δ` is `δ i * x j`. For
-`y = W x + b` and `δ = ∂L/∂y` this is the outer product `∂L/∂W = δ ⊗ x`.
+Entry `(i, j)` of the weight gradient of one sample, `Linear.batchBackwardWeight [] x δ`, is
+`δ i * x j`. For `y = W x + b` and `δ = ∂L/∂y` this is the outer product `∂L/∂W = δ ⊗ x`.
 
 For a batch, PyTorch computes the corresponding formula as a matrix product with the input batch.
 -/
-theorem Linear.weightsDeriv_apply
+theorem Linear.batchBackwardWeight_scalar_apply
   {inDim outDim : Nat}
   (x : Tensor ℝ [inDim])
   (δ : Tensor ℝ [outDim]) (i : Fin outDim) (j : Fin inDim) :
-  Tensor.get2 (weightsDeriv x δ) i j = δ.getScalar i * x.getScalar j := by
-  rw [Tensor.get2_eq_apply, weightsDeriv, Tensor.zipWith_apply,
+  Tensor.get2 (batchBackwardWeight [] x δ) i j = δ.getScalar i * x.getScalar j := by
+  rw [Tensor.get2_eq_apply, batchBackwardWeight, Tensor.zipWith_apply,
     Tensor.broadcast_apply_of_extent_eq _ _ _ (fun k => by
       match k with
       | ⟨0, _⟩ => rfl
@@ -69,26 +70,26 @@ theorem Linear.weightsDeriv_apply
   rfl
 
 /--
-`Linear.inputDeriv W δ`, the input gradient of `y = W x + b`, is the vector-matrix contraction
+`Linear.backwardInput W δ`, the input gradient of `y = W x + b`, is the vector-matrix contraction
 of `δ` with `W`, that is `∂L/∂x = Wᵀ δ`.
 -/
-theorem Linear.inputDeriv_eq_contract
+theorem Linear.backwardInput_eq_contract
   {inDim outDim : Nat}
   (layer : Linear ℝ inDim outDim)
   (δ : Tensor ℝ [outDim]) :
-  inputDeriv layer.weights δ =
-  Tensor.contract δ layer.weights _ _ [inDim] .vecMat := rfl
+  backwardInput layer.weight δ =
+  Tensor.contract δ layer.weight _ _ [inDim] .vecmat := rfl
 
 /--
-The complete linear backward result passes the bias cotangent through unchanged.
+The linear backward result of one sample passes the bias cotangent through unchanged.
 
 For `y = W x + b`, the bias gradient is `∂L/∂b = δ`.
 -/
-theorem Linear.backward_biasGradient
+theorem Linear.backward_parameters_bias
   {inDim outDim : Nat}
   (layer : Linear ℝ inDim outDim)
   (x : Tensor ℝ [inDim])
   (δ : Tensor ℝ [outDim]) :
-  (backward layer x δ).parameters.bias = δ := rfl
+  (backward [] layer x δ).parameters.bias = δ := rfl
 
 end TorchLean

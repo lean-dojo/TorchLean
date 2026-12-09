@@ -27,9 +27,9 @@ precondition under which it meets one of them.
 `TorchLean.NN.Optimizer.Muon.Certificates` connects those contracts to the executable
 Muon step: if the backend satisfies one of them on the fresh momentum buffer, the direction used in
 the parameter update is certified at the same level. Concrete backends live in
-`TorchLean.NN.Optimizer.Muon.QR` (exact, under positive QR pivots) and
-`TorchLean.NN.Optimizer.Muon.NewtonSchulz` (residual-checked, or exact at a fixed
-point).
+`TorchLean.NN.Optimizer.Muon.QR` (exact over ℝ, under positive QR pivots) and
+`TorchLean.NN.Optimizer.Muon.NewtonSchulz` (residual-checked, on the trainer's Newton-Schulz
+direction before its shape scale).
 
 We wrote these contracts by hand. Jordan et al. (2024), "Muon: An optimizer for hidden layers in
 neural networks", https://kellerjordan.github.io/posts/muon/, define the ideal direction
@@ -47,7 +47,7 @@ namespace TorchLean
 
 open Tensor
 
-namespace Muon
+namespace optim.Muon
 
 variable {α : Type} [Storage α] [Context α]
 
@@ -56,13 +56,13 @@ abbrev MatrixTensor (α : Type) [Storage α] (m n : Nat) :=
   Tensor α [m, n]
 
 /-- The column Gram matrix $Q^\mathsf{T}Q$. -/
-def columnGram {m n : Nat} (Q : MatrixTensor α m n) :
-    MatrixTensor α n n :=
+def columnGram {α : Type} [Storage α] [Add α] [Mul α] [Zero α] {m n : Nat}
+    (Q : MatrixTensor α m n) : MatrixTensor α n n :=
   Tensor.matmul (Tensor.permute Q (Shape.adjacentSwap [m, n] 0) [n, m]) Q
 
 /-- Exact column orthogonality of a matrix-shaped update direction: $Q^\mathsf{T}Q=I$. -/
 def HasExactColumnGram {m n : Nat} (Q : MatrixTensor α m n) : Prop :=
-  columnGram Q = Tensor.identity n
+  columnGram Q = Tensor.eye n
 
 /-- A backend exactly orthogonalizes one momentum buffer: its output $Q$ has $Q^\mathsf{T}Q=I$. -/
 def ExactOrthogonalizesBuffer {m n : Nat}
@@ -73,7 +73,7 @@ def ExactOrthogonalizesBuffer {m n : Nat}
 /-- Residual matrix $Q^\mathsf{T}Q-I$, used for approximate orthogonalization certificates. -/
 def columnGramResidual {m n : Nat} (Q : MatrixTensor α m n) :
     MatrixTensor α n n :=
-  columnGram Q - Tensor.identity n
+  columnGram Q - Tensor.eye n
 
 /--
 Entrywise approximate column orthogonality: every entry of $Q^\mathsf{T}Q-I$ has absolute value at
@@ -85,14 +85,14 @@ exact backend uses `HasExactColumnGram`.
 -/
 def HasApproxColumnGram {m n : Nat} (eps : α) (Q : MatrixTensor α m n) : Prop :=
   ∀ i : Fin n, ∀ j : Fin n,
-    MathFunctions.abs (get2 (columnGramResidual Q) i j) ≤ eps
+    Algebraic.abs (get2 (columnGramResidual Q) i j) ≤ eps
 
 /--
 A backend approximately orthogonalizes a given momentum buffer: the Gram residual of its output is
 entrywise bounded by $\varepsilon$.
 
-The predicate looks only at the returned direction, which makes it the lightest sound check we can
-put on an approximate backend. `Orthogonalizer.residualChecked` in
+The predicate reads only the returned direction, so it constrains an approximate backend without
+any assumption about how the direction was computed. `Orthogonalizer.residualChecked` in
 `TorchLean.NN.Optimizer.Muon.NewtonSchulz` uses it as its success predicate.
 -/
 def ApproxOrthogonalizesBuffer {m n : Nat} (eps : α)
@@ -132,6 +132,6 @@ structure CheckedApproxOrthogonalizer (α : Type) [Storage α] [Context α]
   certified : ∀ buffer : MatrixTensor α m n,
     Success buffer → ApproxOrthogonalizesBuffer eps orthogonalizer buffer
 
-end Muon
+end optim.Muon
 
 end TorchLean

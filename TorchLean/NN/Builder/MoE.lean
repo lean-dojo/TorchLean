@@ -23,7 +23,7 @@ Every expert runs on every token and the experts that are not kept get gate zero
 are static. When the router and the experts act on each token separately, as linear layers and
 MLPs over the token axis do, a token's output depends only on that token, whatever else is in its
 batch. `nn.moe` accepts any `[tokens, width]` networks, and one that mixes tokens, such as
-attention, gives up that independence.
+attention, loses that independence.
 
 `Layer.moe` is the one layer: the router and the experts are two branches over the same input,
 and the experts' outputs come stacked along a leading expert axis. `nn.moe` stacks any experts
@@ -48,25 +48,24 @@ def stackBranches {σ τ : Shape} :
         (Sequential.fromLayer (Layer.op
           (.reshape (t := Shape.dim 1 τ) (Nat.one_mul _).symm)))
   | E + 1, branches =>
-      Nat.add_comm 1 (E + 1) ▸ concatBranches
+      Nat.add_comm 1 (E + 1) ▸ concatBranches (batchShape := [])
         (Sequential.comp (branches 0)
           (Sequential.fromLayer (Layer.op
             (.reshape (t := Shape.dim 1 τ) (Nat.one_mul _).symm))))
         (stackBranches E fun i => branches i.succ)
 
 /--
-The gates of `nn.moe` for every token of `logits`: `MoE.gates k` on each row. The kept
-probabilities of a row are summed by one product with a column of ones, a left fold from zero as
-`Tensor.sum` is.
+The gates of `nn.moe` for every token of `logits`: `MoE.gates k` on each row. The kept probabilities
+of a row are summed by one product with a column of ones, a left fold from zero as `Tensor.sum` is.
 -/
-def moeGates {α : Type} [TorchLean.Storage α] [Context α] {m : Type → Type} [Monad m]
+def functional.moeGates {α : Type} [TorchLean.Storage α] [Context α] {m : Type → Type} [Monad m]
     [Ops (m := m) (α := α)] {tokens E : Nat} (k : Nat)
     (logits : Ref (m := m) (α := α) [tokens, E + 1]) :
     m (Ref (m := m) (α := α) [tokens, E + 1]) := do
   let probabilities ← Ops.apply (m := m) (α := α)
       (.softmax ⟨1, Shape.AxisInBounds.proof⟩) (logits, ())
   let mask ← Ops.apply (m := m) (α := α)
-    (.topKMask ⟨1, Shape.AxisInBounds.proof⟩ k) (probabilities, ())
+    (.topkMask ⟨1, Shape.AxisInBounds.proof⟩ k) (probabilities, ())
   let kept ← Ops.apply (m := m) (α := α) .mul (probabilities, mask, ())
   let ones ← Ops.const (m := m) (α := α)
     (TorchLean.Tensor.full [E + 1, 1] (1 : α))
@@ -77,7 +76,7 @@ def moeGates {α : Type} [TorchLean.Storage α] [Context α] {m : Type → Type}
   let totalB ← Ops.apply (m := m) (α := α)
       (.broadcast (s := [tokens, 1]) (t := [tokens, E + 1]) (Shape.BroadcastTo.proof).dims
         (Shape.BroadcastTo.proof).broadcastDims) (total, ())
-  Ops.apply (m := m) (α := α) .div (kept, totalB, ())
+  Ops.apply (m := m) (α := α) (.div .none) (kept, totalB, ())
 
 /--
 The gating and mixing of `Layer.moe`: from the router's logits `[tokens, E + 1]` and the experts'
@@ -85,12 +84,12 @@ outputs stacked as `[E + 1, tokens, width]`, compute `MoE.combine` of
 `MoE.gates k` for every token, as one batched product of each token's gates with its
 expert outputs, summed in increasing expert index from zero.
 -/
-def moeMix {α : Type} [TorchLean.Storage α] [Context α] {m : Type → Type} [Monad m]
+def functional.moeMix {α : Type} [TorchLean.Storage α] [Context α] {m : Type → Type} [Monad m]
     [Ops (m := m) (α := α)] {tokens width E : Nat} (k : Nat)
     (logits : Ref (m := m) (α := α) [tokens, E + 1])
     (outputs : Ref (m := m) (α := α) [E + 1, tokens, width]) :
     m (Ref (m := m) (α := α) [tokens, width]) := do
-  let gates ← nn.moeGates (m := m) (α := α) k logits
+  let gates ← nn.functional.moeGates (m := m) (α := α) k logits
   let byToken ← Ops.apply (m := m) (α := α)
       (.permute (s := [E + 1, tokens, width])
         (Shape.adjacentSwap [E + 1, tokens, width] 0)
@@ -115,7 +114,7 @@ def Layer.moe {tokens width outWidth E : Nat} (k : Nat)
     (experts : Sequential [tokens, width] [E + 1, tokens, outWidth]) :
     Layer [tokens, width] [tokens, outWidth] :=
   let layer := Layer.combineBranches s!"MoE({E + 1} experts, top {k})" router experts
-    fun {α} _ _ {m} _ _ logits outputs => moeMix (m := m) (α := α) k logits outputs
+    fun {α} _ _ {m} _ _ logits outputs => functional.moeMix (m := m) (α := α) k logits outputs
   { layer with
     validateConfig := do
       if k = 0 then throw "MoE: a mixture must keep at least one expert per token"
@@ -150,28 +149,21 @@ def moe {tokens width outWidth E : Nat} (k : Nat)
 stacked as `[E + 1, tokens, width]`, with one batched product per layer. Its parameters are the
 first weights `[E + 1, width, hidden]` and biases `[E + 1, hidden]`, then the second weights
 `[E + 1, hidden, width]` and biases `[E + 1, width]`. -/
-def mlpExperts {tokens width E : Nat} (hidden : Nat) (activation : Activation.Kind)
+def Layer.mlpExperts {tokens width E : Nat} (hidden : Nat) (activation : Activation.Kind)
     (firstSeed secondSeed : Nat) : Layer [tokens, width] [E + 1, tokens, width] :=
   let shapes : List Shape :=
     [[E + 1, width, hidden], [E + 1, hidden], [E + 1, hidden, width], [E + 1, width]]
   let first := TorchLean.Init.Scheme.xavierUniform width hidden
   let second := TorchLean.Init.Scheme.xavierUniform hidden width
-  let init (scheme : TorchLean.Init.Scheme) (seed : Nat) (s : Shape) :
-      TorchLean.Tensor Float s :=
-    TorchLean.Init.tensor (shape := s) (scheme := scheme) (seed := seed)
-  let plan (scheme : TorchLean.Init.Scheme) (seed : Nat) :=
-    Init.Source.scheme scheme seed
   let zero := TorchLean.Init.Scheme.zeros
   { kind := s!"MlpExperts({E + 1} of {width}-{hidden}-{width})"
     stateShapes := shapes
-    initState := .cons (init first firstSeed _) (.cons (init zero 0 _)
-      (.cons (init second secondSeed _) (.cons (init zero 0 _) .nil)))
-    runtimeInit := some (.cons (plan first firstSeed) (.cons (plan zero 0)
-      (.cons (plan second secondSeed) (.cons (plan zero 0) .nil))))
-    requiresGrad := #[true, true, true, true]
+    init := .cons (.scheme first firstSeed) (.cons (.scheme zero)
+      (.cons (.scheme second secondSeed) (.cons (.scheme zero) .nil)))
     validateConfig := do
       if hidden = 0 then throw "MoeMlp: the experts need at least one hidden unit"
       if width = 0 then throw "MoeMlp: the token width must be positive"
+      activation.validate
     forward := fun _ {α} _ _ =>
       fun {m} _ _ =>
         fun firstWeight firstBias secondWeight secondBias x =>
@@ -186,10 +178,9 @@ def mlpExperts {tokens width E : Nat} (hidden : Nat) (activation : Activation.Ki
             let firstBias3 ← Ops.apply (m := m) (α := α)
                 (.reshape (s := [E + 1, hidden]) (t := [E + 1, 1, hidden])
                   (by simp)) (firstBias, ())
-            let preActivation ← functional.addB (m := m) (α := α)
-              (t := [E + 1, tokens, hidden]) firstProduct firstBias3
-            let hiddenValues ← Ops.apply (m := m) (α := α)
-              activation.op (preActivation, ())
+            let preActivation ← functional.add (m := m) (α := α) firstProduct
+              firstBias3
+            let hiddenValues ← activation.forward (m := m) (α := α) preActivation
             let secondProduct : Ref (m := m) (α := α) [E + 1, tokens, width] ←
               Ops.apply (m := m) (α := α)
                 (.matmul (batchA := [E + 1]) (batchB := [E + 1]) (batch := [E + 1]) (m := tokens)
@@ -199,8 +190,7 @@ def mlpExperts {tokens width E : Nat} (hidden : Nat) (activation : Activation.Ki
             let secondBias3 ← Ops.apply (m := m) (α := α)
                 (.reshape (s := [E + 1, width]) (t := [E + 1, 1, width])
                   (by simp)) (secondBias, ())
-            functional.addB (m := m) (α := α)
-              (t := [E + 1, tokens, width]) secondProduct secondBias3) :
+            functional.add (m := m) (α := α) secondProduct secondBias3) :
             m (Ops.Ref (m := m) (α := α) [E + 1, tokens, width])) }
 
 /--
@@ -222,7 +212,7 @@ def moeMLP {tokens width : Nat} (experts k hidden : Nat)
   let router ← nn.linear width (experts - 1 + 1) (batchShape := [tokens])
   withSeed fun firstSeed => withSeed fun secondSeed =>
     let layer := Layer.moe k router (nn.Sequential.fromLayer
-      (mlpExperts (tokens := tokens) (width := width) (E := experts - 1) hidden
+      (Layer.mlpExperts (tokens := tokens) (width := width) (E := experts - 1) hidden
         activation firstSeed secondSeed))
     pure <| nn.Sequential.fromLayer
       { layer with

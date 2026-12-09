@@ -11,7 +11,7 @@ public import TorchLean.NN.Tape.Lowering.BackwardSnoc
 public import TorchLean.NN.Tape.Lowering.Invariants
 
 /-!
-# Dense Runtime Backward Pass Link
+# The dense runtime backward pass
 
 On a lowered tape, the executable dense backward loop agrees with the proof-level full
 backpropagation `backpropAllCtx`. That theorem is the main bridge between the runtime tape engine
@@ -55,7 +55,7 @@ theorem backwardDenseFrom_toTape {α : Type} {Δ : Type}
             ss) g x d0 seed)) := by
   induction g with
   | nil =>
-      simpa [toTape, GraphData.backpropAllCtx] using
+      simpa [toTape, GraphData.backpropAllCtx_nil] using
         backwardDenseFrom_addLeaves_empty (α := α) x
           (Pack.cast (h := List.append_nil Γ) seed)
   | snoc g node ih =>
@@ -78,11 +78,6 @@ theorem backwardDenseFrom_toTape {α : Type} {Δ : Type}
               ctxPrev := by
         simpa [hprev] using
           toTape_values_eq (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev) g x d0
-      have hpids : BackwardPidsLt tPrev := by
-        have h :=
-          backwardPidsLt_toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev) g x d0
-        rw [hprev] at h
-        exact h
       have hbp : ∀ s : TensorPack α (Γ ++ ssPrev),
           Tape.backwardDenseFrom (t := tPrev)
               (TensorPack.erase (α := α) s) =
@@ -111,11 +106,11 @@ theorem backwardDenseFrom_toTape {α : Type} {Δ : Type}
         rw [Pack.snoc_unsnoc,
           TensorPack.erase_cast]
       rw [hTape, hseed, hctx]
-      simp only [GraphData.backpropAllCtx, TensorPack.erase_cast]
+      simp only [GraphData.backpropAllCtx_snoc, TensorPack.erase_cast]
       subst hctx
       exact NodeData.backwardDenseFrom_toNode tPrev _ node _ d0
         (GraphData.backpropAllCtx (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev) g x d0) hsize hreq hvals
-        hpids hbp _ _
+        hbp _ _
 
 end GraphData
 

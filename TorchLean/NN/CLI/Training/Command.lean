@@ -11,17 +11,20 @@ public import TorchLean.NN.CLI.Trainer
 /-!
 # Training Application Commands
 
-A training application describes itself in a `Config`: defaults, a data-flag parser and a training
-callback. `run` adds the shared runtime and training flags, the help text and the banner, and
-`runParsed` is the variant for commands that parse their own training flags.
+`runWithParser` runs every training command: after the runtime flags it reads the command's flags
+with the command's parser, rejects a leftover argument, and prints the result of the training
+callback. A training application that describes itself in a `Command` (defaults, a data-flag parser
+and a training callback) runs by `Command.run`, whose parser reads the data flags and then the
+shared training flags, with the command's help text and banner.
 -/
 
 @[expose] public section
 
 namespace TorchLean.CLI.Training
 
-/-- Run a training command that reads its own flags with `parseFlags` and prints the result. -/
-def runParsed {φ ρ : Type}
+/-- Run a training command: after the runtime flags `parseFlags` reads the command's flags, a
+leftover argument is an error, and `print` reports what `train` returns. -/
+def runWithParser {φ ρ : Type}
     (exeName : String)
     (args : List String)
     (parseFlags : List String → Except String (φ × List String))
@@ -30,7 +33,7 @@ def runParsed {φ ρ : Type}
     (print : ρ → IO Unit)
     (usage? : Option String := none) :
     IO UInt32 :=
-  Module.Command.run
+  CLI.Command.run
     (config := { banner? := some banner, usage?, printSuccess := true })
     exeName args
     (fun runtime rest => do
@@ -39,12 +42,12 @@ def runParsed {φ ρ : Type}
       print (← train runtime flags))
 
 /--
-Configuration of a training command for the shared runner `run`.
+Configuration of a training command for `Command.run`.
 
-The application supplies its defaults, a data-flag parser and the training callback. The runner
-handles the runtime and training flags, the help output and the banner.
+The application supplies its defaults, a data-flag parser and the training callback. `Command.run`
+adds the training flags, the help output and the banner.
 -/
-structure Config (δ : Type) where
+structure Command (δ : Type) where
   /-- CLI subcommand name, for example `rnn`. -/
   exeName : String
   /-- Default JSON log path used when `--log` is omitted. -/
@@ -63,7 +66,7 @@ structure Config (δ : Type) where
   train : Session.Config → δ → CLI.Training.OptimizerOptions → IO Unit
 
 /-- The training flags `CLI.Training.OptimizerOptions.parse` accepts, with defaults when given. -/
-def flags (defaultSteps? : Option Nat := none)
+def OptimizerOptions.help (defaultSteps? : Option Nat := none)
     (defaultLr? : Option Float := none) : Array String :=
   let steps := defaultSteps?.elim "" fun steps => s!" (default: {steps})"
   let rate := defaultLr?.elim "" fun rate => s!" (default: {rate})"
@@ -78,7 +81,8 @@ Help text for a training command: its usage line, its data flags, the training f
 runtime flags the shared runner parses. Every training command prints this layout.
 -/
 def helpText (exeName : String) (dataOptions : Array String)
-    (trainingOptions : Array String := flags) (description? : Option String := none) :
+    (trainingOptions : Array String := OptimizerOptions.help)
+    (description? : Option String := none) :
     String :=
   let title := description?.elim #[] fun description => #[s!"{exeName}: {description}", ""]
   let dataSection := if dataOptions.isEmpty then #[] else #["", "Data:"] ++ dataOptions
@@ -87,37 +91,32 @@ def helpText (exeName : String) (dataOptions : Array String)
       #["", "Training:"] ++ trainingOptions ++
       #[ ""
        , "Runtime:"
-       , s!"  --device auto|{Backend.Device.help}"
+       , s!"  --device auto|{Backend.Device.choices}"
        , "  --arithmetic native"
        , "  --seed N           runtime seed (default: 0)"
        , "  --show-backend     print backend capsules as they are selected" ]).toList
 
 /-- Help text for `config`, showing its default step count and learning rate. -/
-def usage {δ : Type} (config : Config δ) : String :=
+def Command.usage {δ : Type} (config : Command δ) : String :=
   helpText config.exeName config.dataOptions
-    (flags (some config.defaultSteps) (some config.defaultLr))
+    (OptimizerOptions.help (some config.defaultSteps) (some config.defaultLr))
     (description? := some config.description)
 
 /--
-Run the training command that `config` describes, in native arithmetic only. After the runtime
-flags, `parseData` reads the data flags and `CLI.Training.OptimizerOptions.parse` the training
-flags, and a leftover argument is an error.
+Run the training command that `config` describes, in native arithmetic only, by `runWithParser`.
+After the runtime flags, `parseData` reads the data flags and `CLI.Training.OptimizerOptions.parse`
+the training flags, and a leftover argument is an error.
 -/
-def run {δ : Type} (config : Config δ) (args : List String) : IO UInt32 :=
-  Module.Command.run
-    (config := {
-      banner? := some fun runtime =>
-        s!"{config.exeName}: {config.description} (device={runtime.device.cliName})"
-      usage? := some (usage config)
-      printSuccess := true })
-    config.exeName args
-    (fun runtime rest => do
-      let (dataArgs, rest) ← CLI.orThrow config.exeName <| config.parseData rest
-      let (train, rest) ← CLI.orThrow config.exeName <|
+def Command.run {δ : Type} (config : Command δ) (args : List String) : IO UInt32 :=
+  runWithParser config.exeName args
+    (fun rest => do
+      let (data, rest) ← config.parseData rest
+      let (training, rest) ←
         CLI.Training.OptimizerOptions.parse config.exeName rest config.defaultLogPath
-          (defaultSteps := config.defaultSteps)
-          (defaultLr := config.defaultLr)
-      CLI.requireNoArgs config.exeName rest
-      config.train runtime dataArgs train)
+          (defaultSteps := config.defaultSteps) (defaultLr := config.defaultLr)
+      pure ((data, training), rest))
+    (fun runtime => s!"{config.exeName}: {config.description} (device={runtime.device.cliName})")
+    (fun runtime (data, training) => config.train runtime data training) pure
+    (usage? := some (Command.usage config))
 
 end TorchLean.CLI.Training

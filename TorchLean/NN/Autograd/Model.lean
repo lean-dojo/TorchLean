@@ -7,20 +7,30 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Builder.Layer
+public import TorchLean.NN.Sample
 
 /-!
 # Model Automatic Differentiation
 
-Derivatives of a model with respect to its state and its input. `autograd.model.State` is the
-state of a model, and `autograd.model.Loss` is a scalar loss on the model output and a target.
-`Loss.mse` and `Loss.oneHotCrossEntropy` build losses, and `Loss.detach` stops the gradient
-through the model output.
+Derivatives of a model with respect to its state and its input. `autograd.Model.State` is the
+state of a model, and `autograd.Model.Loss τ target` is a scalar loss on the model output of shape
+`τ` and a target port: a tensor in the scalar type (`Target.value`), which is differentiable as any
+input, or class indices (`Target.labels`), which are data and get no gradient. `Loss.mse`,
+`Loss.crossEntropy` and `Loss.custom` build losses, `Loss.detach` stops the gradient through the
+model output, and `Loss.toObjectiveDef` pairs a loss with a model as the objective that the trainer
+runs. A loss is also the trainer's objective (`Trainer.Config.objective`), and its `description`
+stands for it in a run checkpoint's settings.
 
-* `autograd.model.grad` differentiates a loss with respect to the state.
-* `autograd.model.vjp` pulls an output cotangent back to the state and the input.
-* `autograd.model.jacrev` gives the Jacobian of the output with respect to the state.
-* `autograd.model.jvp` and `autograd.model.hvp` give the directional derivative and the
+* `autograd.Model.grad` differentiates a loss with respect to the state.
+* `autograd.Model.vjp` pulls an output cotangent back to the state and the input.
+* `autograd.Model.jacrev` gives the Jacobian of the output with respect to the state.
+* `autograd.Model.jvp` and `autograd.Model.hvp` give the directional derivative and the
   Hessian-vector product of a loss along a direction in the state.
+
+Each takes the model's `mode`, evaluation by default (PyTorch's `model.eval()`). In `Mode.train`
+the transform records the model once, so its random operators read keys fixed at recording, and
+its passes read that one recording; buffer updates such as batch normalization's running
+statistics are not written.
 
 The modules under `TorchLean/NN/Autograd/` make up the public autograd API.
 -/
@@ -31,7 +41,7 @@ namespace TorchLean
 
 namespace autograd
 
-namespace model
+namespace Model
 
 /-- The complete state of `model`, parameters and persistent buffers, indexed by its statically
 known tensor shapes. PyTorch analogue: `model.state_dict()`. -/
@@ -39,20 +49,91 @@ abbrev State {σ τ : Shape}
     (model : nn.Sequential σ τ) (α : Type) [TorchLean.Storage α] :=
   TensorPack α (nn.Sequential.stateShapes model)
 
-/-- A scalar loss on a model output of shape `τ` and a target of shape `υ`, together with the
-configuration checks that `grad`, `jvp` and `hvp` run before evaluating it. -/
-structure Loss (τ υ : Shape) : Type 1 where
+/-- The target port of a loss: what a loss compares the model output with. -/
+inductive Target where
+  /-- A tensor of shape `shape` in the scalar type, a value input of the loss, which receives a
+  gradient as any input. -/
+  | value (shape : Shape)
+  /-- Class indices in `Fin classes`, of the shape `leading ++ trailing` of the logits
+  `leading ++ [classes] ++ trailing` without their class axis: a data input of the loss, which
+  gets no gradient and is never converted to the scalar type. -/
+  | labels (leading trailing : Shape) (classes : Nat)
+  deriving Repr, DecidableEq
+
+namespace Target
+
+/-- The shapes of the value inputs that a target takes: its own for `value`, none for `labels`. -/
+def valueShapes : Target → List Shape
+  | .value shape => [shape]
+  | .labels .. => []
+
+/-- The shapes of the data inputs that a target takes: none for `value`, the labels for
+`labels`. -/
+def dataShapes : Target → List Shape
+  | .value _ => []
+  | .labels leading trailing _ => [leading ++ trailing]
+
+/-- The element type of a target's data inputs: `Fin classes` for `labels`, and `Unit`, which no
+input has, for `value`. -/
+def Elem : Target → Type
+  | .value _ => Unit
+  | .labels _ _ classes => Fin classes
+
+/-- The shape of a concrete target: its own for `value`, the logits' shape without the class axis
+for `labels`. -/
+@[reducible] def shape : Target → Shape
+  | .value shape => shape
+  | .labels leading trailing _ => leading ++ trailing
+
+/-- The number of classes of a `labels` target, and `none` for `value`: the `classes` of the
+`Data.Dataset` of samples against it. -/
+@[reducible] def classes : Target → Option Nat
+  | .value _ => none
+  | .labels _ _ classes => some classes
+
+/-- A concrete target in the scalar `α`: a tensor in `α` for `value`, a tensor of class indices for
+`labels` (`Sample.Entry`). -/
+abbrev Tensor (α : Type) [TorchLean.Storage α] (target : Target) : Type :=
+  TorchLean.Tensor (TorchLean.Sample.Entry α target.classes) target.shape
+
+/-- A supervised sample against `target`: an input of shape `σ` in `α` and a concrete target. -/
+abbrev Sample (α : Type) [TorchLean.Storage α] (σ : Shape) (target : Target) : Type :=
+  TorchLean.Sample.Supervised α σ target.shape (TorchLean.Sample.Entry α target.classes)
+
+/-- The value inputs of a concrete target. -/
+def values {α : Type} [TorchLean.Storage α] :
+    (target : Target) → target.Tensor α → TensorPack α target.valueShapes
+  | .value _, tensor => Pack.singleton tensor
+  | .labels .., _ => Pack.nil
+
+/-- The data inputs of a concrete target. -/
+def data {α : Type} [TorchLean.Storage α] :
+    (target : Target) → target.Tensor α → TensorPack target.Elem target.dataShapes
+  | .value _, _ => Pack.nil
+  | .labels .., indices => Pack.singleton indices
+
+/-- `dim` is the class axis of logits of shape `τ` against `target`: an axis of `τ` for a `value`
+target of the logits' shape, and the axis after `leading` for `labels`, whose shape with the
+classes at that axis is `τ`. -/
+def ClassAxis (τ : Shape) (dim : Nat) : Target → Prop
+  | .value shape => shape = τ ∧ dim < τ.rank
+  | .labels leading trailing classes =>
+    τ = leading ++ Shape.dim classes trailing ∧ dim = leading.rank
+
+end Target
+
+/-- A scalar loss on a model output of shape `τ` and a target port `target`. Its configuration is
+checked when it is built (the class axis of `crossEntropy` is a premise), so a loss with an invalid
+configuration cannot be constructed. -/
+structure Loss (τ : Shape) (target : Target) : Type 1 where
+  /-- A description of the loss, which identifies it in a run checkpoint's settings
+  (`Trainer.RunCheckpoint.settings`): a built-in loss by its constructor and attributes, a custom
+  one by the name its caller gave it. -/
+  description : String
   /-- The loss as a program over the differentiable operations, generic in the scalar type and the
-  execution monad. -/
-  forward : ∀ {α : Type}, [TorchLean.Storage α] → [Context α] → {m : Type → Type} → [Monad m] →
-      [Ops (m := m) (α := α)] →
-      Ops.Ref (m := m) (α := α) τ →
-      Ops.Ref (m := m) (α := α) υ →
-      m (Ops.Ref
-        (m := m) (α := α) [])
-  /-- Configuration checks, run before the loss is lowered or executed. The default accepts every
-  configuration. -/
-  validate : Except String Unit := pure ()
+  execution monad: the model output and the target's value inputs, then its data inputs. -/
+  forward : ∀ {α : Type}, [TorchLean.Storage α] → [Context α] →
+    Program α (τ :: target.valueShapes) [] target.dataShapes target.Elem
 
 namespace Loss
 
@@ -61,88 +142,101 @@ averages over all entries, and `.sum` adds the squared differences.
 PyTorch analogue: `torch.nn.MSELoss`. -/
 def mse {τ : Shape}
     (reduction : TorchLean.Loss.Reduction := .mean) :
-    model.Loss τ τ :=
-  { forward := fun {α} _ _ => fun {m} _ _ output target =>
+    Model.Loss τ (.value τ) :=
+  { description := s!"mse {repr reduction}"
+    forward := fun {α} _ _ => fun {m} _ _ output target =>
       TorchLean.Loss.mse
         (m := m) (α := α) (s := τ) output target
         (reduction := reduction) }
 
-/-- Cross-entropy between logits and one-hot targets along the class dimension `axis`. If `axis`
-is not below `τ.rank`, `validate` fails with an error naming the axis. -/
-def oneHotCrossEntropy {τ : Shape}
-    (axis : Nat)
+/-- Cross-entropy of logits along the class axis `dim` against `target`
+(`TorchLean.Loss.crossEntropy`): class weights of the logits' shape, such as one-hot rows, for a
+`value` target, or class indices for `labels`, whose log-probabilities are normalized in one level
+(`TorchLean.Loss.crossEntropy` says what that loses in the far tail). The premise `classAxis`
+(`Target.ClassAxis`) is proved when the loss is built, from a `Shape.AxisInBounds` instance, by
+`rfl`, by `simp` (a shape computed by appending, such as a batch shape before the classes) or by
+`decide`, so no loss exists for an invalid axis or labels of another shape. PyTorch analogue:
+`torch.nn.CrossEntropyLoss`, which takes class probabilities or class indices. -/
+def crossEntropy {τ : Shape} {target : Target}
+    (dim : Nat)
+    (classAxis : target.ClassAxis τ dim := by
+      first
+        | exact And.intro rfl TorchLean.Shape.AxisInBounds.proof
+        | exact And.intro rfl rfl
+        | (simp [TorchLean.autograd.Model.Target.ClassAxis]; done)
+        | exact And.intro rfl (by decide))
     (reduction : TorchLean.Loss.Reduction := .mean) :
-    model.Loss τ τ :=
-  if axisInBounds : axis < τ.rank then
-    letI : Shape.AxisInBounds axis τ :=
-      Shape.AxisInBounds.mk axisInBounds
-    { forward := fun {elementType} _ _ => fun {m} _ _ logits target =>
-        TorchLean.Loss.oneHotCrossEntropy
-          (m := m) (α := elementType) (s := τ) axis logits target
+    Model.Loss τ target :=
+  { description := s!"crossEntropy {dim} {repr reduction}"
+    forward := fun {α} _ _ => fun {m} _ _ =>
+      match τ, target, classAxis with
+      | _, .value _, ⟨rfl, axisInBounds⟩ => fun logits weights =>
+        letI : Shape.AxisInBounds dim _ := ⟨axisInBounds⟩
+        TorchLean.Loss.crossEntropy (m := m) (α := α) dim logits (.weights weights)
+          (reduction := reduction)
+      | _, .labels leading _ _, ⟨rfl, _⟩ => fun logits labels =>
+        TorchLean.Loss.crossEntropy (m := m) (α := α) leading.rank logits (.labels labels)
           (reduction := reduction) }
-  else
-    { forward := fun {elementType} _ _ => fun {m} _ _ logits _target =>
-        TorchLean.Loss.mse
-          (m := m) (α := elementType) (s := τ) logits logits
-          (reduction := .sum)
-      validate :=
-        .error s!"OneHotCrossEntropy: axis {axis} is out of bounds for rank {τ.rank}" }
+
+/-- A loss given by a checked program over the model output and `target`, under the name `name`,
+its description: a run checkpoint saved under another name does not continue under this one, so
+two different programs need two names. -/
+def custom {τ : Shape} {target : Target} (name : String)
+    (loss : ∀ {α : Type}, [TorchLean.Storage α] → [Context α] →
+      Program α (τ :: target.valueShapes) [] target.dataShapes target.Elem) :
+    Model.Loss τ target :=
+  { description := s!"custom {name.quote}", forward := loss }
 
 /-- Evaluate `loss` on a detached copy of the model output, so no gradient flows back into the
-model. The checks of `loss` carry over. PyTorch analogue: `loss_fn(output.detach(), target)`. -/
-def detach {τ υ : Shape}
-    (loss : model.Loss τ υ) :
-    model.Loss τ υ :=
-  { forward := fun {α} _ _ => fun {m} _ _ output target => do
-      let detachedOutput ← Ops.apply (m := m) (α := α) (.detach (s := τ))
-          (output, ())
-      loss.forward (α := α) (m := m) detachedOutput target
-    validate := loss.validate }
+model. PyTorch analogue: `loss_fn(output.detach(), target)`. -/
+def detach {τ : Shape} {target : Target}
+    (loss : Model.Loss τ target) :
+    Model.Loss τ target :=
+  { description := s!"detach ({loss.description})"
+    forward := fun {α} _ _ => fun {m} _ _ output =>
+      CurriedRef.curry (Ref := fun s => Ops.Ref (m := m) (α := α) s) (ss := target.valueShapes)
+        (β := CurriedRef (fun s => Ops.DataRef (m := m) (α := α) target.Elem s)
+          target.dataShapes (m (Ops.Ref (m := m) (α := α) [])))
+        fun values =>
+          CurriedRef.curry (Ref := fun s => Ops.DataRef (m := m) (α := α) target.Elem s)
+            (ss := target.dataShapes) fun data => do
+              let detachedOutput ← Ops.apply (m := m) (α := α) (.detach (s := τ))
+                  (output, ())
+              CurriedRef.uncurry (Ref := fun s => Ops.DataRef (m := m) (α := α) target.Elem s)
+                (ss := target.dataShapes)
+                (CurriedRef.uncurry (Ref := fun s => Ops.Ref (m := m) (α := α) s)
+                  (ss := target.valueShapes)
+                  (loss.forward (α := α) (m := m) detachedOutput) values) data }
+
+/--
+The objective of `model` under `loss`, built from the loss: `nn.Model.Objective.fromLoss` of its
+program, whose inputs are the model's value inputs followed by the target's, and whose data are the
+model's data inputs followed by the target's labels, which share the element type of the model's
+data (a sequential model has none). Its `validate` checks the model.
+
+Training mode is the default, and `nn.Mode.eval` builds the graph that stateful layers use for
+inference.
+-/
+def toObjectiveDef {ins dataIns : List Shape} {τ : Shape} {target : Target}
+    (loss : Model.Loss τ target) (model : nn.Model ins dataIns target.Elem τ)
+    (mode : nn.Mode := .train) :
+    ObjectiveDef target.Elem model.stateShapes (ins ++ target.valueShapes)
+      (dataIns ++ target.dataShapes) :=
+  nn.Model.Objective.fromLoss model loss.forward mode
 
 end Loss
 
-/-- Lower `loss (model state input) target` to the typed scalar program used by autograd. Its
-arguments are the state tensors followed by the input and the target. -/
-def program {σ τ υ : Shape}
+/-- Lower `loss (model state input) target` to the typed scalar program used by autograd, the loss
+of `Loss.toObjectiveDef`. Its arguments are the state tensors followed by the input and the
+target's value inputs, and its data the target's labels. The model runs in `mode`, evaluation by
+default; `.train` uses batch statistics in batch normalization. -/
+def program {σ τ : Shape} {target : Target}
     (model : nn.Sequential σ τ)
-    (loss : Loss τ υ) :
+    (loss : Loss τ target) (mode : nn.Mode := .eval) :
     ∀ {α : Type}, [TorchLean.Storage α] → [Context α] → Program α
-        (nn.Sequential.stateShapes model ++
-          [σ, υ])
-        [] :=
-  fun {α} _ _ => fun {m} _ _ =>
-    CurriedRef.curry
-      (Ref := fun s => Ops.Ref (m := m) (α := α) s)
-      (ss := nn.Sequential.stateShapes model ++
-        [σ, υ])
-      (β := m (Ops.Ref
-        (m := m) (α := α) []))
-      (fun arguments => do
-        let (state, inputs) :=
-          TorchLean.Pack.split
-            (F := fun s => Ops.Ref
-              (m := m) (α := α) s)
-            (ss₁ := nn.Sequential.stateShapes model)
-            (ss₂ := [σ, υ]) arguments
-        let (input, target) := match inputs with
-          | .cons input (.cons target .nil) => (input, target)
-        let output ←
-          CurriedRef.uncurry
-            (Ref := fun s => Ops.Ref
-              (m := m) (α := α) s)
-            (ss := nn.Sequential.stateShapes model ++
-              [σ])
-            (β := m (Ops.Ref
-              (m := m) (α := α) τ))
-            (nn.Sequential.forward model (α := α))
-            (TorchLean.Pack.append state (.cons input .nil))
-        loss.forward (α := α) (m := m) output target)
-
-/-- Reject an invalid model or loss before lowering an autograd program. -/
-def validate {σ τ υ : Shape}
-    (model : nn.Sequential σ τ) (loss : Loss τ υ) : IO Unit := do
-  IO.ofExcept (nn.Sequential.validate model)
-  IO.ofExcept loss.validate
+        (nn.Sequential.stateShapes model ++ σ :: target.valueShapes)
+        [] target.dataShapes target.Elem :=
+  (loss.toObjectiveDef (model.toModel target.Elem) mode).loss
 
 /--
 Differentiate a model loss with respect to every tensor in the model state.
@@ -150,78 +244,49 @@ Differentiate a model loss with respect to every tensor in the model state.
 The result has the same shape-indexed layout as `State model α`. Set `value := true` to return
 `(grad, lossValue)` from the same evaluation. Persistent buffers receive their mathematical
 sensitivities too, except where an operator reads a buffer as a frozen input: BatchNorm's
-running statistics in evaluation mode get zero. Which state tensors an optimizer updates is set
-separately, by `nn.Sequential.requiresGrad`.
+running statistics in evaluation mode get zero. The model runs in `mode`, evaluation by default
+(PyTorch's `model.eval()`); `.train` differentiates through batch statistics. Which state tensors
+an optimizer updates is set separately, by their roles (`nn.Sequential.roles`).
 
 PyTorch analogue: `torch.func.grad` of the loss as a function of the model state, and
 `torch.func.grad_and_value` for `value := true`.
 -/
-def grad {σ τ υ : Shape}
-    (model : nn.Sequential σ τ) (loss : Loss τ υ)
+def grad {σ τ : Shape} {port : Target}
+    (model : nn.Sequential σ τ) (loss : Loss τ port)
     {α : Type} [TorchLean.Storage α] [Context α]
     (state : State model α)
-    (input : Tensor α σ) (target : Tensor α υ)
-    (value : Bool := false) :
+    (input : Tensor α σ) (target : port.Tensor α)
+    (value : Bool := false) (mode : nn.Mode := .eval) :
     IO (match value with
       | false => State model α
-      | true => State model α × Tensor α []) := by
-  cases value with
-  | false =>
-      exact do
-        validate model loss
-        let (grad, _) ← Autodiff.gradients
-          (α := α)
-          (paramShapes := nn.Sequential.stateShapes model)
-          (inputShapes := [σ, υ])
-          (program model loss)
-          state
-          (TorchLean.Pack.pair input target)
-        pure grad
-  | true =>
-      exact do
-        validate model loss
-        let stateShapes := nn.Sequential.stateShapes model
-        let graph ←
-          Autodiff.lowerToTypedGraph (α := α)
-            (paramShapes := stateShapes)
-            (inputShapes := [σ, υ])
-            (program model loss)
-
-        let arguments : TorchLean.TensorPack α
-            (stateShapes ++ [σ, υ]) :=
-          TorchLean.Pack.append (ss₁ := stateShapes)
-            (ss₂ := [σ, υ])
-            state
-            (TorchLean.Pack.pair input target)
-
-        let (allGradients, lossValue) ←
-          Autodiff.pullback
-            graph arguments (Tensor.scalar (1 : α))
-
-        let (grad, _) :=
-          TorchLean.Pack.split (ss₁ := stateShapes)
-            (ss₂ := [σ, υ]) allGradients
-        pure (grad, lossValue)
+      | true => State model α × Tensor α []) := do
+  IO.ofExcept (nn.Sequential.validate model)
+  let result ← autograd.Program.grad (α := α)
+    (paramShapes := nn.Sequential.stateShapes model) (inputShapes := σ :: port.valueShapes)
+    (program model loss mode) state (.cons input (port.values target)) value (port.data target)
+  pure <| match value, result with
+    | false, (grad, _) => grad
+    | true, ((grad, _), lossValue) => (grad, lossValue)
 
 /--
 Vector-Jacobian product of the model output with respect to the state and the input.
 
 Pull `outputGradient` back through `model` and return `(stateGrad, inputGrad)`. Both values come
-from one reverse pass. PyTorch analogue: the pullback that `torch.func.vjp` returns for the model
-as a function of its state and input, applied to `outputGradient`.
+from one reverse pass. The model runs in `mode`, evaluation by default. PyTorch analogue: the
+pullback that `torch.func.vjp` returns for the model as a function of its state and input, applied
+to `outputGradient`.
 -/
 def vjp {σ τ : Shape} (model : nn.Sequential σ τ)
     {α : Type} [TorchLean.Storage α] [Context α]
     (state : State model α)
-    (input : Tensor α σ) (outputGradient : Tensor α τ) :
+    (input : Tensor α σ) (outputGradient : Tensor α τ) (mode : nn.Mode := .eval) :
     IO (State model α × Tensor α σ) := do
   IO.ofExcept (nn.Sequential.validate model)
-  let (stateGrad, inputGrads) ← Autodiff.vjp
+  let (stateGrad, inputGrads) ← autograd.Program.vjp
     (α := α)
     (paramShapes := nn.Sequential.stateShapes model)
     (inputShapes := [σ]) (τ := τ)
-    (fun {β} _ _ =>
-      nn.Sequential.forward model (α := β))
+    (nn.Sequential.forward model mode (α := α))
     state
     (TorchLean.Pack.singleton input) outputGradient
   pure
@@ -232,24 +297,25 @@ def vjp {σ τ : Shape} (model : nn.Sequential σ τ)
 Reverse-mode Jacobian (`jacrev`) of the model output with respect to model state.
 
 Returns one Jacobian tensor per state tensor, with the output axes followed by that state
-tensor's axes. Each output entry costs one reverse pass. PyTorch analogue: `torch.func.jacrev`
-of the model as a function of its state, which returns one Jacobian per tensor in this layout.
+tensor's axes. Each output entry costs one reverse pass from the one forward evaluation, so in
+`Mode.train` every row reads the same random keys. The model runs in `mode`, evaluation by
+default. PyTorch analogue: `torch.func.jacrev` of the model as a function of its state, which
+returns one Jacobian per tensor in this layout.
 -/
 def jacrev {σ τ : Shape}
     (model : nn.Sequential σ τ)
     {α : Type} [TorchLean.Storage α] [Context α]
     (state : State model α)
-    (input : Tensor α σ) :
+    (input : Tensor α σ) (mode : nn.Mode := .eval) :
     IO (TensorPack α ((nn.Sequential.stateShapes model).map (τ ++ ·))) := do
   IO.ofExcept (nn.Sequential.validate model)
-  let rows ← Autodiff.jacrev
+  let rows ← autograd.Program.jacrev
     (α := α)
     (paramShapes := nn.Sequential.stateShapes model)
     (inputShapes := [σ]) (τ := τ)
-    (fun {β} _ _ =>
-      nn.Sequential.forward model (α := β))
+    (nn.Sequential.forward model mode (α := α))
     state
-    (TorchLean.Pack.singleton input) Prod.fst
+    (TorchLean.Pack.singleton input) .params
   pure rows
 
 /--
@@ -264,53 +330,52 @@ $$
 \right|_{t=0}.
 $$
 
-PyTorch analogue: the tangent that `torch.func.jvp` returns for the loss as a function of the
-model state.
+The model runs in `mode`, evaluation by default. PyTorch analogue: the tangent that
+`torch.func.jvp` returns for the loss as a function of the model state.
 -/
-def jvp {σ τ υ : Shape}
-    (model : nn.Sequential σ τ) (loss : Loss τ υ)
+def jvp {σ τ : Shape} {port : Target}
+    (model : nn.Sequential σ τ) (loss : Loss τ port)
     {α : Type} [TorchLean.Storage α] [Context α]
     (state : State model α)
-    (input : Tensor α σ) (target : Tensor α υ)
-    (stateDirection : State model α) :
+    (input : Tensor α σ) (target : port.Tensor α)
+    (stateDirection : State model α) (mode : nn.Mode := .eval) :
     IO (Tensor α []) := do
-  validate model loss
-  Autodiff.jvpLossParams
+  IO.ofExcept (nn.Sequential.validate model)
+  autograd.Program.jvp
     (α := α)
     (paramShapes := nn.Sequential.stateShapes model)
-    (inputShapes := [σ, υ])
-    (program model loss)
+    (inputShapes := σ :: port.valueShapes)
+    (program model loss mode)
     state
-    (TorchLean.Pack.pair input target)
-    stateDirection
+    (.cons input (port.values target))
+    stateDirection (data := port.data target)
 
 /--
 Hessian-vector product (HVP) of a scalar loss with respect to model state.
 
 The Hessian of the loss in the state is applied to `stateDirection`, with `input` and `target`
 held fixed. The result has the same shape layout as `state`. It comes from one reverse pass over
-dual numbers whose tangents are `stateDirection`.
+dual numbers whose tangents are `stateDirection`. The model runs in `mode`, evaluation by default.
 PyTorch analogue: `torch.autograd.functional.hvp`.
 -/
-def hvp {σ τ υ : Shape}
-    (model : nn.Sequential σ τ) (loss : Loss τ υ)
+def hvp {σ τ : Shape} {port : Target}
+    (model : nn.Sequential σ τ) (loss : Loss τ port)
     {α : Type} [TorchLean.Storage α] [Context α]
     (state : State model α)
-    (input : Tensor α σ) (target : Tensor α υ)
-    (stateDirection : State model α) :
+    (input : Tensor α σ) (target : port.Tensor α)
+    (stateDirection : State model α) (mode : nn.Mode := .eval) :
     IO (State model α) := do
-  validate model loss
-  let (result, _) ← Autodiff.hvp
+  IO.ofExcept (nn.Sequential.validate model)
+  let (result, _) ← autograd.Program.hvp
     (α := α)
     (paramShapes := nn.Sequential.stateShapes model)
-    (inputShapes := [σ, υ])
-    (program model loss)
+    (inputShapes := σ :: port.valueShapes)
+    (program model loss mode)
     state
-    (TorchLean.Pack.pair input target)
-    stateDirection
-    (TorchLean.TensorPack.zero (ss := [σ, υ]))
+    (.cons input (port.values target))
+    stateDirection (data := port.data target)
   pure result
-end model
+end Model
 
 end autograd
 

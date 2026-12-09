@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Sequence
+public import TorchLean.Tensor.Layers.RNN
 public import TorchLean.Tensor.ConcatSlice
 public import TorchLean.Tensor.Movement
 public import TorchLean.Tensor.Layers.Activation
@@ -65,13 +65,13 @@ matrix on the concatenated vector.
 structure LSTM (α : Type) [Storage α]
     (inputSize hiddenSize : Nat) where
   /-- Forget gate, `f_t = sigmoid(W_f [x_t; h_{t-1}] + b_f)`. -/
-  forget : Linear α (inputSize + hiddenSize) hiddenSize
+  forgetGate : Linear α (inputSize + hiddenSize) hiddenSize
   /-- Input gate, `i_t = sigmoid(W_i [x_t; h_{t-1}] + b_i)`. -/
-  input : Linear α (inputSize + hiddenSize) hiddenSize
+  inputGate : Linear α (inputSize + hiddenSize) hiddenSize
   /-- Candidate cell values, `g_t = tanh(W_g [x_t; h_{t-1}] + b_g)`. -/
   candidate : Linear α (inputSize + hiddenSize) hiddenSize
   /-- Output gate, `o_t = sigmoid(W_o [x_t; h_{t-1}] + b_o)`. -/
-  output : Linear α (inputSize + hiddenSize) hiddenSize
+  outputGate : Linear α (inputSize + hiddenSize) hiddenSize
 
 /-- LSTM recurrent state: hidden vector `h_t` and cell vector `c_t`. -/
 structure LSTM.State (α : Type) [Storage α] (hiddenSize : Nat) where
@@ -95,13 +95,13 @@ def LSTM.cell {inputSize hiddenSize : Nat}
   --   `c_t = f_t ⊙ c_{t-1} + i_t ⊙ g_t`            (cell state update)
   --   `h_t = o_t ⊙ tanh(c_t)`                      (exposed hidden state)
   --
-  -- The `cell` component is what lets information persist over long ranges.
+  -- The cell state `c_t` carries information across long sequences.
   let concat := Tensor.cat (s := [0]) ⟨0, by simp⟩ ![inputSize, hiddenSize]
       (Fin.cons input (Fin.cons prevState.hidden finZeroElim)) [inputSize + hiddenSize]
-  let f := Tensor.sigmoid (Linear.forward lstm.forget concat)
-  let i := Tensor.sigmoid (Linear.forward lstm.input concat)
+  let f := Tensor.sigmoid (Linear.forward lstm.forgetGate concat)
+  let i := Tensor.sigmoid (Linear.forward lstm.inputGate concat)
   let g := Tensor.tanh (Linear.forward lstm.candidate concat)
-  let o := Tensor.sigmoid (Linear.forward lstm.output concat)
+  let o := Tensor.sigmoid (Linear.forward lstm.outputGate concat)
   let c := (f * prevState.cell) + (i * g)
   ⟨o * Tensor.tanh c, c⟩
 
@@ -112,9 +112,8 @@ def LSTM.sequence {seqLen inputSize hiddenSize : Nat}
   (inputs : Tensor α [seqLen, inputSize])
   (initialState : State α hiddenSize) :
   (Tensor α [seqLen, hiddenSize] × State α hiddenSize) :=
-  let (finalState, outputs) := Sequence.mapAccum seqLen initialState fun i previous =>
-    let state := cell lstm (Tensor.unstack inputs i) previous
-    (state, state.hidden)
-  (Tensor.dim outputs.getScalar, finalState)
+  Sequence.scan (fun input previous =>
+    let state := cell lstm input previous
+    (state, state.hidden)) inputs initialState
 
 end TorchLean

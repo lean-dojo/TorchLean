@@ -6,26 +6,10 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.RuntimeApprox.Constants
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
-public import TorchLean.Verify.RuntimeApprox.NF.CROWN
-public import TorchLean.Verify.NumericalCertificate
-public import TorchLean.Verify.Floats.IEEE754.Expressions
-public import TorchLean.Verify.RuntimeApprox.NF.Attention
-public import TorchLean.Verify.RuntimeApprox.NF.Convolution
-public import TorchLean.Verify.RuntimeApprox.NF.EndToEnd
-public import TorchLean.Verify.RuntimeApprox.NF.Normalization
-public import TorchLean.Verify.RuntimeApprox.NF.Optimizers
-public import TorchLean.Verify.RuntimeApprox.NF.ReductionOps
-public import TorchLean.Verify.Floats.IEEE754.Reductions
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Autograd -- shake: keep
-public import TorchLean.Verify.RuntimeApprox.Roundoff.SoftmaxShift
-public import TorchLean.Verify.RuntimeApprox.TransformerBlock
 public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Layers.Activation
-public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Real
-public import FloatLib.Numerics.MixedError.Basic
 public import FloatLib.Tactic.Roundoff
 public import FloatLib.Tactic.Numerics.Attribute
 public import TorchLean.Tensor.Numeric.Real
@@ -59,13 +43,14 @@ library kernels execute exactly these operations.
 
 @[expose] public section
 
-namespace TorchLean.Examples
+namespace TorchLeanExamples.DeepDives.Floats.LossBugs.FocalPower
+open TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
 
 /-! ## The focal-loss gradient below exponent one -/
 
-namespace LossBugs.FocalPower
+
 
 section Formulas
 
@@ -140,7 +125,7 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 /-- The library base `1 - p_t` from a finite probability and target, under range hypotheses: the
 absolute part of the bound contains multiples of the unit roundoff times `|p_t|` and
 `|(1 - p) * (1 - t)|`, both about one at target `0`, which do not shrink with the base. -/
-roundoff mixed theorem library_base_error :=
+roundoff mixed theorem libraryBase_error :=
   fun (p t : Value) (_hformat : format.isIEEE = true)
     (_hp : ExecFloat.Binary.isFinite p = true) (_ht : ExecFloat.Binary.isFinite t = true) =>
     ExecFloat.Binary.toReal (libraryBase p t)
@@ -158,7 +143,7 @@ roundoff mixed theorem grad_error :=
 
 end Roundoff
 
-end LossBugs.FocalPower
+
 
 /-! ## Forget factors from differences of prefix sums -/
 
@@ -173,7 +158,7 @@ exponential of the difference of the prefix sums `a + b` and `a` of the log forg
 `b` the log forget gate of that step. -/
 def libraryDecay (a b : α) : α := MathFunctions.exp (a + b - a)
 
-/-- The forget factor from the log forget gate itself, as a masked segment sum gives it. -/
+/-- The forget factor from the log forget gate itself, as a masked segment sum computes it. -/
 def decay (b : α) : α := MathFunctions.exp b
 
 end Formulas
@@ -239,7 +224,7 @@ local notation "Value" => ExecFloat (Configured.Family format code plan)
 hypotheses: the relative part is `(1 + u) * (exp (u * |b| + (1 + u) * u * |a + b|) - 1) + u` for
 the unit roundoff `u`, and grows with the prefix sum `a + b`. The absolute part is the underflow
 error. -/
-roundoff mixed theorem library_decay_error :=
+roundoff mixed theorem libraryDecay_error :=
   fun (a b : Value) (_hformat : format.isIEEE = true)
     (_ha : ExecFloat.Binary.isFinite a = true) (_hb : ExecFloat.Binary.isFinite b = true) =>
     ExecFloat.Binary.toReal (libraryDecay a b)
@@ -265,10 +250,10 @@ variable {α : Type} [Context α]
 
 /-- PyTorch's `norm_backward` for order three at an entry `x` of a vector with norm `n` and
 incoming gradient `g`: `x * |x| ^ (3 - 2)` times `g / n ^ (3 - 1)`. -/
-def libraryGrad (x n g : α) : α := x * MathFunctions.abs x * (g / (n * n))
+def libraryGrad (x n g : α) : α := x * Algebraic.abs x * (g / (n * n))
 
 /-- The same derivative from the ratio of the entry to the norm, `g * (x / n) * |x / n|`. -/
-def grad (x n g : α) : α := g * (x / n) * MathFunctions.abs (x / n)
+def grad (x n g : α) : α := g * (x / n) * Algebraic.abs (x / n)
 
 end Formulas
 
@@ -290,7 +275,7 @@ def norm3 : Binary16 := ((1625 / 2 ^ 23 : ℚ) : Binary16)
 library gradient is NaN. The stable gradient decodes to `407 / 1024`, within relative error
 `2⁻¹⁰` of `(x / n) ^ 2 = (2¹⁰ / 1625) ^ 2`. -/
 theorem binary16 :
-    ExecFloat.Binary.toRat? (entry * MathFunctions.abs entry) = some 0 ∧
+    ExecFloat.Binary.toRat? (entry * Algebraic.abs entry) = some 0 ∧
       ExecFloat.Binary.isFinite (1 / (norm3 * norm3)) = false ∧
       ExecFloat.Binary.isNaN (libraryGrad entry norm3 1) = true ∧
       ExecFloat.Binary.toRat? (grad entry norm3 1) = some (407 / 1024) ∧
@@ -315,7 +300,7 @@ gradient, under range hypotheses that include `u + η / |n * n| < 1`, `u * |n * 
 and `|g / (n * n)|`, enlarged by the quotient's relative error, at most the largest finite value:
 the relative part contains `η / |n * n|` and the absolute part `η * |g / (n * n)|`, for the unit
 roundoff `u` and the underflow error `η`. -/
-roundoff mixed theorem library_grad_error :=
+roundoff mixed theorem libraryGrad_error :=
   fun (x n g : Value) (_hformat : format.isIEEE = true)
     (_hx : ExecFloat.Binary.isFinite x = true) (_hn : ExecFloat.Binary.isFinite n = true)
     (_hn₀ : 0 < ExecFloat.Binary.toReal n) (_hg : ExecFloat.Binary.isFinite g = true) =>
@@ -335,4 +320,4 @@ end Roundoff
 
 end SumBugs.NormBackward
 
-end TorchLean.Examples
+end TorchLeanExamples.DeepDives.Floats.LossBugs.FocalPower

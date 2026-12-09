@@ -35,10 +35,10 @@ case is evidence for that input and build only. A reduction also needs its sched
 `LibTorch.reduceSumTree` specifies for the deterministic CUDA sum.
 
 We wrote the contract by hand. Its reference is FloatLib's IEEE 754-2019 arithmetic under
-roundTiesToEven, on a grid with gradual underflow. `TorchLean.Test.NativePrimitives.run` checks
-Lean's host `Float32` addition, multiplication, division and square root against it bit for bit on
-15 curated cases, among them `1 + 2^-24`, which ties to `1`, and `2^-126 * 0.5`, which lands on a
-subnormal. `torch.set_flush_denormal(True)` (PyTorch 2.8 docs) disables subnormals on x86 CPUs
+roundTiesToEven, on a grid with gradual underflow. `TorchLeanTest.Floats.NativePrimitives.run`
+checks Lean's host `Float32` addition, multiplication, division and square root against it bit for
+bit on 15 curated cases, among them `1 + 2^-24`, which ties to `1`, and `2^-126 * 0.5`, which lands
+on a subnormal. `torch.set_flush_denormal(True)` (PyTorch 2.8 docs) disables subnormals on x86 CPUs
 with SSE3 and on AArch64. On x86, PyTorch 2.8.0 sets both the flush-to-zero and the
 denormals-are-zero bit. A CPU result computed in that mode breaks `Agreement` wherever the
 reference is subnormal and at some subnormal operands too: `sqrt (2^-148)` gives `0` against the

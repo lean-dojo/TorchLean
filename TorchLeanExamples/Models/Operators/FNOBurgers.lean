@@ -30,8 +30,8 @@ loop are TorchLean code, and Python does two jobs only: it downloads and reshape
 
 The Burgers data are real-valued, so the Fourier arithmetic is real-split, with separate real and
 imaginary tensors. CPU and GPU runs use the same full-spectrum model and spectral parameter
-layout, and the runtime chooses how the operations execute (cuFFT on supported eager CUDA
-interpreters, dense per-axis transforms otherwise).
+layout, and the runtime chooses how the operations execute (cuFFT in eager CUDA execution, the
+per-axis rules `Tensor.rfft` and `Tensor.irfft` otherwise).
 
 The task is the standard FNO Burgers setup: learn the operator $u_0(x)\mapsto u(x,T)$ on a fixed
 periodic grid. The default grid and row counts are small enough for a local run and exercise the
@@ -46,9 +46,11 @@ References for the dataset/training convention:
 
 @[expose] public section
 
-open TorchLean.Trainer.Objective TorchLean.Tensor
+open TorchLean.Tensor
 
-namespace TorchLean.Examples.FNOBurgers
+namespace TorchLeanExamples.Models.Operators.FNOBurgers
+open TorchLean
+open TorchLeanExamples.Models.Options
 
 /-- CLI subcommand name used in terminal banners and errors. -/
 def exeName : String := "fno1d_burgers"
@@ -84,7 +86,7 @@ abbrev modelConfig : nn.FNO.Config 1 :=
     layerCount := blocks }
 
 /-- Model input shape: one sampled initial condition on the fixed grid. -/
-abbrev input : Shape := modelConfig.inputShape
+abbrev inputShape : Shape := modelConfig.inputShape
 
 /-- Model output shape: one predicted terminal solution on the same grid. -/
 abbrev output : Shape := modelConfig.outputShape
@@ -152,8 +154,8 @@ The experiment record of one run: the model and run settings as config entries, 
 curves, and the dataset files as notes.
 -/
 def experiment (config : Options) (spectralPath device : String)
-    (history : Training.MetricHistory) : Training.ExperimentLog :=
-  let entry (key value : String) : Training.ConfigEntry := { key, value }
+    (history : Trainer.MetricHistory) : Trainer.ExperimentLog :=
+  let entry (key value : String) : Trainer.ConfigEntry := { key, value }
   { run :=
       { name := "FNO1D Burgers (TorchLean)"
         tags := #["fno", "burgers"]
@@ -175,13 +177,13 @@ end Options
 The Fourier neural operator this example trains, at the width, mode count and depth fixed by
 `modelConfig`.
 -/
-def model : nn.Builder (nn.Sequential input output) :=
+def model : nn.Builder (nn.Sequential inputShape output) :=
   nn.fno modelConfig
 
 /-- Load one fixed-grid Burgers split as supervised TorchLean samples. -/
 def loadSplit
     (xPath yPath : System.FilePath) (n : Nat) :
-    IO (Data.SampleStream (Sample.Supervised Float input output)) := do
+    IO (Data.SampleStream (Sample.Supervised Float inputShape output)) := do
   let source := Data.SupervisedSource.fromFiles xPath yPath n
     [gridSize] [gridSize]
   source.load (α := Float)
@@ -191,7 +193,7 @@ Write one held-out prediction to CSV for `TorchLeanExamples/Data/plot_fno1d_burg
 grid point with columns `i, x, input, target, prediction`.
 -/
 def writePrediction (plotCsv : System.FilePath)
-    (x target prediction : Tensor Float input) : IO Unit := do
+    (x target prediction : Tensor Float inputShape) : IO Unit := do
   let rows := (List.finRange gridSize).map (fun i =>
     let denom := Float.ofNat (Nat.max 1 gridSize)
     let xpos := Float.ofNat i.val / denom
@@ -207,23 +209,23 @@ def writePrediction (plotCsv : System.FilePath)
   IO.println s!"  plot with: python3 TorchLeanExamples/Data/plot_fno1d_burgers.py --csv {plotCsv}"
 
 /-- Two tracked curves, train and test MSE, with the colours the log viewer will use. -/
-def metrics : Training.MetricHistory :=
-  Training.MetricHistory.empty #[
+def metrics : Trainer.MetricHistory :=
+  Trainer.MetricHistory.empty #[
     ("train_mse", "#4e79a7"),
     ("test_mse", "#f28e2b")
   ]
 
 /-- Persist the train/test MSE history as an experiment record. -/
-def writeLog (destination : Training.LogDestination) (history : Training.MetricHistory)
+def writeLog (destination : Trainer.LogDestination) (history : Trainer.MetricHistory)
     (config : Options) (spectralPath device : String) : IO Unit := do
-  Training.writeLog destination (config.experiment spectralPath device history).toTrainLog
+  Trainer.writeLog destination (config.experiment spectralPath device history).toTrainLog
 
 /-- Loaded train/test splits before evaluation prefixes and cycling streams are derived. -/
 structure Splits where
   /-- Training split as supervised samples. -/
-  train : Data.SampleStream (Sample.Supervised Float input output)
+  train : Data.SampleStream (Sample.Supervised Float inputShape output)
   /-- Held-out split as supervised samples. -/
-  test : Data.SampleStream (Sample.Supervised Float input output)
+  test : Data.SampleStream (Sample.Supervised Float inputShape output)
 
 /-- Validate paths and load both Burgers splits. -/
 def load (config : Options) :
@@ -236,15 +238,15 @@ def load (config : Options) :
 /-- Deterministic evaluation prefixes and cycling stream derived from the loaded train/test sets. -/
 structure Evaluation where
   /-- The first `evalRows` training rows, as input and target pairs. -/
-  train : Data.SampleStream (Tensor Float input × Tensor Float output)
+  train : Data.SampleStream (Tensor Float inputShape × Tensor Float output)
   /-- The first `evalRows` held-out rows, as input and target pairs. -/
-  test : Data.SampleStream (Tensor Float input × Tensor Float output)
+  test : Data.SampleStream (Tensor Float inputShape × Tensor Float output)
   /-- First training-prefix sample, on which the trainer measures its loss curve. -/
-  sample : Sample.Supervised Float input output
+  sample : Sample.Supervised Float inputShape output
   /-- Held-out sample used for the prediction CSV. -/
-  probe : Tensor Float input × Tensor Float output
+  probe : Tensor Float inputShape × Tensor Float output
   /-- Training sample `i mod n` at step `i`, over the `n` training samples. -/
-  next : Nat → Sample.Supervised Float input output
+  next : Nat → Sample.Supervised Float inputShape output
 
 /--
 Take the first `evalRows` training and held-out rows as evaluation prefixes and build a cycling
@@ -255,7 +257,7 @@ def prepare (config : Options) (data : Splits) : IO Evaluation := do
     (sample.input, sample.target)
   let test := (data.test.splitAt config.data.evalRows).selected.map fun sample =>
     (sample.input, sample.target)
-  let sample : Sample.Supervised Float input output ← if h : 0 < train.size then
+  let sample : Sample.Supervised Float inputShape output ← if h : 0 < train.size then
     let (input, target) := train.get ⟨0, h⟩
     pure { input, target }
     else throw (IO.userError s!"{exeName}: empty Burgers training evaluation prefix")
@@ -266,10 +268,10 @@ def prepare (config : Options) (data : Splits) : IO Evaluation := do
 
 /-- Push one train/test MSE point into the metric history and print the tagged report line. -/
 def record
-    (history : Training.MetricHistory)
+    (history : Trainer.MetricHistory)
     (step : Nat)
     (tag : String)
-    (trainLoss testLoss : Float) : IO Training.MetricHistory := do
+    (trainLoss testLoss : Float) : IO Trainer.MetricHistory := do
   IO.println s!"  {tag}: train_mse={trainLoss} test_mse={testLoss}"
   pure <| history.push step #[trainLoss, testLoss]
 
@@ -279,7 +281,7 @@ Train the full-spectrum FNO with Adam on the MSE, on CPU or GPU, through the sha
 Train and test MSE are evaluated about ten times per run. At the end the held-out probe goes to
 the prediction CSV and the metric history to the experiment log.
 -/
-def run
+def train
     (runtime : Session.Config)
     (config : Options) :
     IO Unit := do
@@ -290,33 +292,33 @@ def run
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := config.training.lr }
-          objective := mse }
+          objective := .mse }
   trainer.printSummary
   let historyRef ← IO.mkRef metrics
-  let meanLoss (predict : Tensor Float input → IO (Tensor Float output))
-      (samples : Data.SampleStream (Tensor Float input × Tensor Float output)) :
+  let meanLoss (predict : Tensor Float inputShape → IO (Tensor Float output))
+      (samples : Data.SampleStream (Tensor Float inputShape × Tensor Float output)) :
       IO Float := do
     let losses ← Tensor.generateFlatM [samples.size] fun index => do
       let (x, y) := samples.get ⟨index.val, by simpa using index.isLt⟩
       let yhat ← predict x
-      pure (Tensor.meanSquaredError yhat y)
+      pure (Tensor.mseLoss yhat y)
     pure (losses.sum / (Tensor.meanDenominator [samples.size] : Float))
   let evaluate
       (step : Nat) (tag : String)
-      (predict : Tensor Float input → IO (Tensor Float output)) : IO Unit := do
+      (predict : Tensor Float inputShape → IO (Tensor Float output)) : IO Unit := do
     let trainLoss ← meanLoss predict evaluation.train
     let testLoss ← meanLoss predict evaluation.test
     let history ← historyRef.get
     historyRef.set (← record history step tag trainLoss testLoss)
   let progressEvery : Nat := Nat.max 1 (config.training.steps / 10)
-  let trained ← trainer.trainStream runtime
+  let result ← trainer.trainStream runtime
     (fun step => evaluation.next (runtime.seed + step))
     evaluation.sample
-    (config.training.trainOptions (enableLog := false))
+    (config.training.toTrainOptions (enableLog := false))
     (curveEvery := progressEvery)
     (onEval := evaluate)
   let (x, y) := evaluation.probe
-  let yhat ← trained.predict x
+  let yhat ← result.trained.predict x
   writePrediction config.plotCSV x y yhat
   let history ← historyRef.get
   writeLog
@@ -344,7 +346,7 @@ def printHeader (runtime : Session.Config) (config : Options) : IO Unit := do
 
 /-- Train and evaluate with the selected runtime and the shared FNO parameterization. -/
 def main (args : List String) : IO UInt32 := do
-  Module.Command.run
+  CLI.Command.run
     (config := {
       banner? := some <| Training.banner exeName "native FNO1D Burgers"
       usage? := some <| CLI.Training.helpText exeName #[
@@ -363,6 +365,6 @@ def main (args : List String) : IO UInt32 := do
       let (config, rest) ← CLI.orThrow exeName <| Options.parse rest
       CLI.requireNoArgs exeName rest
       printHeader runtime config
-      run runtime config)
+      train runtime config)
 
-end TorchLean.Examples.FNOBurgers
+end TorchLeanExamples.Models.Operators.FNOBurgers

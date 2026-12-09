@@ -23,7 +23,8 @@ That one-step change is equation [8] of Hopfield (1982), and his argument runs t
 We work over `ℝ`, where the classical energy argument is algebra. The spec's `net` and `energy` are
 left folds from zero, and `net_eq_mulVec` and `energy_eq_energyVec` rewrite them with Mathlib's
 `Matrix.mulVec` and `dotProduct`, the form the argument uses. Nothing here bounds a run over
-`Float`, where the folds round.
+`Float`, where the folds round. The weights `hebbian` stores are symmetric with zero diagonal
+(`hebbian_isSymm`, `hebbian_diag`), so every theorem here applies to them.
 -/
 
 @[expose] public section
@@ -226,5 +227,24 @@ theorem energy_updateAt_lt_of_net_ne (p : Params ℝ n)
       have : net (α := ℝ) p s u - p.θ u < 0 := by linarith
       nlinarith [this]
     linarith
+
+/-- Hebbian weights are symmetric: each term `ξ^μ_i ξ^μ_j` of the fold is `ξ^μ_j ξ^μ_i`. -/
+theorem hebbian_isSymm {m : Nat} (patterns : Fin m → State n) :
+    (Matrix.of (hebbian (α := ℝ) patterns).W).IsSymm := by
+  refine Matrix.IsSymm.ext fun i j => ?_
+  simp only [Matrix.of_apply, hebbian]
+  by_cases h : i = j
+  · subst h
+    rfl
+  · rw [ite_eq_right (Ne.symm h), ite_eq_right h]
+    congr 1
+    funext acc μ
+    ring
+
+/-- Hebbian weights are zero on the diagonal. -/
+theorem hebbian_diag {m : Nat} (patterns : Fin m → State n) :
+    (Matrix.of (hebbian (α := ℝ) patterns).W).diag = 0 := by
+  funext i
+  simp [hebbian]
 
 end TorchLean.Hopfield

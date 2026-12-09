@@ -23,19 +23,20 @@ public import TorchLean.NN.FDeriv
 # Roundoff coverage of the structure specifications
 
 `#roundoff_coverage` runs `roundoff` on the forward map and the pullback of the structure
-specifications: the composition combinators and the model specifications, for the configured
-scalar of an arbitrary format, for native `Float32` and for the rounded reals
-`FP32`. It declares a theorem for each route it proves.
+specifications: the composition combinators, the layers that the models compose and the model
+specifications, for the configured scalar of an arbitrary format, for native `Float32` and for the
+rounded reals `Rounded .binary32`. It declares a theorem for each route it proves.
 -/
 
 public section
 
-namespace TorchLean.Coverage.Structure
+namespace TorchLean
 
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
 #roundoff_coverage
   composition := VJPOp.id, VJPOp.compose
+  layers := VJPOp.linear, VJPOp.relu
   model := MLP.vjpOp, LinearRegression.vjpOp
 
-end TorchLean.Coverage.Structure
+end TorchLean

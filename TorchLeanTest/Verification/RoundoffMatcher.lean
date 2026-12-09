@@ -15,29 +15,31 @@ import all TorchLeanTest.Verification.RoundoffMatcherTwin
 When a state restored by `#roundoff_coverage` lacks the splitter or an equation of a matcher,
 `restoreDeclarations` realizes them again with `Match.getEquationsFor`, from the matcher
 `auxiliaryMatchers` finds. `Match.getEquationsFor` declares them under the private prefix of the
-current module, after removing the matcher's own private prefix (`mkPrivateName`), so the name of a
-private matcher is not the one their names carry, and private matchers of one name in different
-modules have splitters and equations of the same names. The checks realize the equations of the
-matchers of `pick`, private to this module, of the `pick` private to
+current module, after removing the matcher's own private prefix (`mkPrivateName`). Their names
+therefore do not determine which private matcher they belong to: private matchers with the same
+name in different modules get splitters and equations with the same names. The checks realize the
+equations of the
+matchers of `Input.pick`, private to this module, of the `Input.pick` private to
 `TorchLeanTest/Verification/RoundoffMatcherTwin.lean`, and of `coefficientBits`, private to
 `TorchLean/Tensor/Numeric/Enclosure.lean`, drop them with a restored state, and restore them. The
-splitter of the second alone, which does not use its matcher, may split either `pick`, and is not
-restored.
+splitter of the second alone, which does not use its matcher, may split either `Input.pick`, and is
+not restored.
 -/
 
-namespace TorchLeanTest.RoundoffMatcher
+namespace TorchLeanTest.Verification.RoundoffMatcherTwin
 
-/-- A private definition of this module, compiled to a matcher private to this module. -/
-private def pick (n : Nat) : Nat :=
-  match n with
-  | 0 => 1
-  | _ + 1 => 2
+/-- A private definition of this module about the twin's `Input`, so in that type's namespace,
+compiled to a matcher private to this module. -/
+private def Input.pick (i : Input) : Nat :=
+  match i with
+  | ⟨0⟩ => 1
+  | ⟨_ + 1⟩ => 2
 
-end TorchLeanTest.RoundoffMatcher
+end TorchLeanTest.Verification.RoundoffMatcherTwin
 
 meta section
 
-namespace TorchLeanTest.RoundoffMatcher
+namespace TorchLeanTest.Verification.RoundoffMatcher
 
 open Lean Meta TorchLean.Roundoff
 
@@ -64,16 +66,16 @@ def checkMatcher (matcher : Name) : MetaM Unit := do
     throwError "the equations of {matcher} read again are {again.eqnNames}"
   saved.restore
 
-/-- The matcher of the `pick` private to this module. -/
+/-- The matcher of the `Input.pick` private to this module. -/
 def localPick : MetaM Name :=
-  return mkPrivateName (← getEnv) `TorchLeanTest.RoundoffMatcher.pick.match_1
+  return mkPrivateName (← getEnv) `TorchLeanTest.Verification.RoundoffMatcherTwin.Input.pick.match_1
 
-/-- The matcher of the `pick` private to `TorchLeanTest.Verification.RoundoffMatcherTwin`. -/
+/-- The matcher of the `Input.pick` private to `TorchLeanTest.Verification.RoundoffMatcherTwin`. -/
 def twinPick : Name :=
   mkPrivateNameCore `TorchLeanTest.Verification.RoundoffMatcherTwin
-    `TorchLeanTest.RoundoffMatcher.pick.match_1
+    `TorchLeanTest.Verification.RoundoffMatcherTwin.Input.pick.match_1
 
--- The two matchers of `pick`, whose splitters and equations have the same names.
+-- The two matchers of `Input.pick`, whose splitters and equations have the same names.
 run_meta do
   let saved ← saveState
   let equations ← Match.getEquationsFor (← localPick)
@@ -104,4 +106,4 @@ run_meta do
 run_meta checkMatcher (mkPrivateNameCore `TorchLean.Tensor.Numeric.Enclosure
   `TorchLean.Numeric.coefficientBits.match_1)
 
-end TorchLeanTest.RoundoffMatcher
+end TorchLeanTest.Verification.RoundoffMatcher

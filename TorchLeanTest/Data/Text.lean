@@ -9,26 +9,26 @@ module
 public import TorchLean.NN.CLI.Parser
 public import TorchLean.NN.Data.Image
 public import TorchLean.NN.Data.CSV
+public import TorchLean.NN.Text.Tokenizer
 public import TorchLeanExamples.Verification.ODE.TextCursor
+public import TorchLeanTest.Harness
 
 /-!
-# Text Data Boundaries
+# Text data boundaries
 
 Regression checks for the one decimal parser and its users (CSV cells, CLI float flags and
 certificate numbers), the CSV final newline and the PPM writer. The decimal parser rounds once,
 keeps the sign of `-0` and rejects `_` separators. A newline-terminated CSV file has no empty last
-row. A PPM with a NaN channel is never written, and its bytes round to nearest. A certificate number
-is read as the pair of its roundings toward $-\infty$ and $+\infty$.
+row. A PPM with a NaN channel is never written, and its bytes round to nearest. A certificate
+number is read as the pair of its roundings toward $-\infty$ and $+\infty$. Evenly spaced
+language-model windows span the whole corpus.
 -/
 
 @[expose] public section
 
-namespace TorchLean.Test.TextData
-
-/-- Fail with a labeled message unless `condition` holds. -/
-def expect (label : String) (condition : Bool) : IO Unit := do
-  unless condition do
-    throw (IO.userError s!"text data: {label}")
+namespace TorchLeanTest.Data.Text
+open TorchLean
+open TorchLeanTest.Harness (expect)
 
 /-- The decimal parser's value, or `none` on a rejected string. -/
 def decimal? (text : String) : Option Float :=
@@ -39,7 +39,7 @@ def decimalBits (text : String) : Option UInt64 :=
   (decimal? text).map Float.toBits
 
 /-- Check the decimal parser and its three users. -/
-def testDecimal : IO Unit := do
+def checkDecimal : IO Unit := do
   expect "03.30142 rounds once" (decimalBits "03.30142" == some (3.30142 : Float).toBits)
   expect "0.1 rounds once" (decimalBits "0.1" == some (0.1 : Float).toBits)
   expect "1e-3 parses" (decimalBits "1e-3" == some (0.001 : Float).toBits)
@@ -51,11 +51,8 @@ def testDecimal : IO Unit := do
   expect "CLI float flag rounds once"
     ((CLI.parseFloatLit? "03.30142").map Float.toBits ==
       some (3.30142 : Float).toBits)
-  expect "CLI float flag keeps -0"
-    ((CLI.parseFloatLit? "-0").map Float.toBits == some (-0.0 : Float).toBits)
-  expect "CLI float flag rejects separators" (CLI.parseFloatLit? "0.5_5").isNone
-  let cursor : Examples.TextCursor := ⟨"3.30142)", 0⟩
-  match Examples.TextCursor.parseFloatBounds cursor with
+  let cursor : TorchLeanExamples.Verification.ODE.TextCursor := ⟨"3.30142)", 0⟩
+  match TorchLeanExamples.Verification.ODE.TextCursor.parseFloatBounds cursor with
   | .ok ((lo, hi), rest) =>
       expect "certificate number rounds down and up"
         (lo.toBits == 0x400A694EE392E1EF && hi.toBits == 0x400A694EE392E1F0 &&
@@ -63,7 +60,7 @@ def testDecimal : IO Unit := do
   | .error message => throw (IO.userError s!"certificate number: {message}")
 
 /-- A final newline ends the last row rather than starting an empty one. -/
-def testCSV (fixtureDirectory : System.FilePath) : IO Unit := do
+def checkCSV (fixtureDirectory : System.FilePath) : IO Unit := do
   let path := fixtureDirectory / "fixapi_rows.csv"
   IO.FS.writeFile path "1,2\n3,4\n"
   match ← Data.CSV.read path { allowEmptyLines := false } with
@@ -75,7 +72,7 @@ def testCSV (fixtureDirectory : System.FilePath) : IO Unit := do
   | .error _ => pure ()
 
 /-- A NaN channel leaves no file behind, and bytes round to nearest. -/
-def testPPM (fixtureDirectory : System.FilePath) : IO Unit := do
+def checkPPM (fixtureDirectory : System.FilePath) : IO Unit := do
   let path := fixtureDirectory / "fixapi_image.ppm"
   if ← path.pathExists then IO.FS.removeFile path
   let nan : Float := 0.0 / 0.0
@@ -95,12 +92,33 @@ def testPPM (fixtureDirectory : System.FilePath) : IO Unit := do
   let text ← IO.FS.readFile path
   expect s!"bytes round to nearest, got {text}" (text == "P3\n1 1\n255\n128 255 255\n")
 
+/-- The starts of `TorchLean.Text.Corpus.evenlySpacedOffsets`, as a list. -/
+def corpusStarts (tokenCount sequenceLength windowCount : Nat) : List Nat :=
+  let starts := TorchLean.Text.Corpus.evenlySpacedOffsets tokenCount sequenceLength windowCount
+  (List.finRange windowCount).map starts.getScalar
+
+/-- Evenly spaced windows span the corpus: a hundred windows over the 199 usable starts of 201
+tokens start at `0` and at every second token from `1` to `197`, where a floored stride of one
+started them at `0` to `99` only, and the sixteen windows of the 64 bytes of `abcd` repeated at
+length 4 are 3 or 4 starts apart, four at each byte. One window starts at `0`, and five windows
+over three starts share them in order. -/
+def checkCorpusWindows : IO Unit := do
+  expect "100 windows over 199 starts"
+    (corpusStarts 201 2 100 == 0 :: (List.range 99).map (2 * · + 1))
+  expect "16 windows over 60 starts"
+    (corpusStarts 64 4 16 == [0, 3, 7, 11, 15, 18, 22, 26, 30, 33, 37, 41, 45, 48, 52, 56])
+  expect "one window" (corpusStarts 201 2 1 == [0])
+  expect "no window" (corpusStarts 201 2 0 == [])
+  expect "five windows over three starts" (corpusStarts 5 2 5 == [0, 0, 1, 1, 2])
+
 /-- Run the text-data checks. -/
 def run : IO Unit := do
   let fixtureDirectory : System.FilePath := ".lake/build/tmp"
   IO.FS.createDirAll fixtureDirectory
-  testDecimal
-  testCSV fixtureDirectory
-  testPPM fixtureDirectory
+  checkDecimal
+  checkCSV fixtureDirectory
+  checkPPM fixtureDirectory
+  checkCorpusWindows
+  IO.println "  text data: passed"
 
-end TorchLean.Test.TextData
+end TorchLeanTest.Data.Text

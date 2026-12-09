@@ -55,6 +55,6 @@ def epsPredLoss (sched : VPSchedule α T) (model : EpsModel α s)
   let x_t := qSample (α := α) (T := T) (s := s) sched x0 t eps
   let tScalar : α := VPSchedule.timeOfIndex (α := α) (T := T) t
   let epsHat := model.eps x_t tScalar
-  Tensor.meanSquaredError (α := α) (shape := s) epsHat eps
+  Tensor.mseLoss (α := α) (shape := s) epsHat eps
 
 end TorchLean.Diffusion

@@ -1410,13 +1410,14 @@ void no_autograd_regressions() {
     run("huber_slope", [&] { return torchlean_cuda_buffer_huber_slope(x, 1.0); });
     run("clamp", [&] { return torchlean_cuda_buffer_clamp(x, 0.0, 1.0); });
     run("clamp_bwd", [&] { return torchlean_cuda_buffer_clamp_bwd(x, g, 0.0, 1.0); });
+    run("full_like", [&] { return torchlean_cuda_buffer_full_like(x, 0.25, 3); });
     run("max_bwd", [&] { return torchlean_cuda_buffer_max_bwd(x, y, g, 3); }, 2);
     run("min_bwd", [&] { return torchlean_cuda_buffer_min_bwd(x, y, g, 3); }, 2);
     run("adam_step", [&] { return adam(x, g, x, y, {1, 0, 1, 0, 1, 1, 0, 0, 1}); }, 3);
     // A whole buffer is shared, with no ATen operation to observe.
     const Object copied(on_device({0x3f800000}));
     run("copy", [&] { return torchlean_cuda_buffer_copy(copied); }, 1, false);
-    check(export_count == 49, "noAutograd export coverage changed");
+    check(export_count == 50, "noAutograd export coverage changed");
     check(!x.tensor().requires_grad() && !y.tensor().requires_grad() && !g.tensor().requires_grad(),
           "export mutated an input's requires_grad flag");
     const auto old_deterministic = get_setting(kDeterministic);

@@ -766,7 +766,9 @@ mixing, and inverse FFT call the library's numerical primitives.
   `set_check`, in `replay_launch.cpp`). Their Lean declarations are in
   `TorchLean/CUDA/LibTorch/Buffer.lean`, `Kernels.lean`, `Controls.lean` and `Replay.lean`.
 - Devices are trusted native code too. `torchlean_libtorch_set_thread_device` (`controls.cpp`)
-  selects a device for the calling thread, `torchlean_cuda_buffer_device` and
+  selects a device for the calling thread, `torchlean_cuda_buffer_full_like` and
+  `torchlean_cuda_buffer_full_like_io` (`buffer.cpp`) make a constant in a buffer's dtype on that
+  buffer's device, as `torchlean_cuda_buffer_zeros_like` does, `torchlean_cuda_buffer_device` and
   `torchlean_cuda_buffer_to_device` (`buffer.cpp`) read a buffer's device and copy it to another
   with the driver's copy on a stream of the target kept for the two devices
   (`copy_between_devices` in `kernels.cpp`), which events order after the work queued on the
@@ -775,8 +777,9 @@ mixing, and inverse FFT call the library's numerical primitives.
   call with the device selected when it was made, captures each device's calls on a stream of its
   own, and runs a copy between devices as an island. The CUDA tests compare copies byte for byte,
   check a copy's order with the work of both devices, and compare operations, a two-stage pipeline,
-  training and concurrent threads on a second device with the first, and a replay region on both
-  devices with its calls run one by one; nothing here is proved.
+  training and concurrent threads on a second device with the first, every optimizer's steps on
+  parameters of both devices (`TorchLeanTest/CUDA/DeviceOptimizers.lean`) with the same steps on the
+  first, and a replay region on both devices with its calls run one by one; nothing here is proved.
 - The 16-bit scalars are FloatLib's native carriers `FloatLib.Floats.Native.Half` and
   `FloatLib.Floats.Native.BFloat16`: interchange words with a proof that the word is not a NaN word
   other than the quiet NaN, so no value of either type lies outside its format. FloatLib proves

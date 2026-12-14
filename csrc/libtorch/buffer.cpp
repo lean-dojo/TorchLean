@@ -899,7 +899,28 @@ lean_obj_res zeros_like(b_lean_obj_arg reference, uint32_t count) {
   return buffer->format ? torchlean::encoded(value, buffer->format, width) : torchlean::box(value);
 }
 
+// `count` entries of `v`, rounded once to the dtype of the native buffer `reference`, on the device
+// of `reference`: ATen's `full` with the options of `reference`, the dtype and device `full_like`
+// takes, at a count of the caller's. An encoded buffer is refused (`tensor`).
+lean_obj_res filled_like(b_lean_obj_arg reference, double v, uint32_t count) {
+  const auto value = torchlean::tensor(reference);
+  return torchlean::box(full({static_cast<int64_t>(count)}, rounded(v, value.scalar_type()),
+                             torchlean::options(value)));
+}
+
 }  // namespace
+
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_full_like(
+    b_lean_obj_arg reference, double v, uint32_t count) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_full_like, reference, v, count);
+  return torchlean::invoke([&] { return filled_like(reference, v, count); });
+}
+
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_full_like_io(
+    b_lean_obj_arg reference, double v, uint32_t count) {
+  TORCHLEAN_REPLAYABLE_IO(torchlean_cuda_buffer_full_like_io, reference, v, count);
+  return io([&] { return filled_like(reference, v, count); });
+}
 
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_zeros_like(
     b_lean_obj_arg reference, uint32_t count) {

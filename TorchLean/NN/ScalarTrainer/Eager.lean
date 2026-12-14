@@ -18,10 +18,10 @@ public import TorchLean.NN.LibTorch.BatchStep
 The eager trainer records each forward pass on a fresh tape, on the CPU or on CUDA as its
 session's options select; on CUDA each batch runs a CUDA batch step
 (`TorchLean.NN.LibTorch.BatchStep`). Every library optimizer updates there with its state on the
-device (`optim.Native`): the entrywise rules (SGD, momentum SGD, AdaGrad, RMSProp, Adadelta, any
-`optim.Lanes.Rule`), Adam, AdamW, Muon and SOAP. Requested losses, state reads and the products
-SOAP orders its bases by cross back to the host, and so does the summed gradient of an optimizer
-without a device update, which updates there.
+device (`optim.Native`, run by `ScalarTrainer.nativeUpdate`): the entrywise rules (SGD, momentum
+SGD, AdaGrad, RMSProp, Adadelta, any `optim.Lanes.Rule`), Adam, AdamW, Muon and SOAP. Requested
+losses, state reads and the products SOAP orders its bases by cross back to the host, and so does
+the summed gradient of an optimizer without a device update, which updates there.
 
 Each recording of a sample runs in a profiler phase `forward`, each backward pass of the host
 gradients in `backward`, and the reset after a recording in `finish` (`Profiler.stage`); the CUDA
@@ -86,6 +86,27 @@ private def forCUDAOptimizerValues (adam : Session.CUDAAdamState)
     for buffer in tensors do
       visit (← download buffer)
   visit counts
+
+/-- One device update of `optimizer` from the sparse CUDA gradient map `gradients`, for the
+parameter leaves recorded on `session`, with the history `state`: the step of its kind,
+`Session.entrywiseStepCUDA`, `adamStepCUDA`, `adamWStepCUDA`, `muonStepCUDA` or `soapStepCUDA`. The
+eager trainer runs every update of a `ScalarTrainer.Update.native` optimizer through it. -/
+def ScalarTrainer.nativeUpdate {α : Type} [Storage α] [Context α] [TensorTransfer α]
+    (session : Session α) (state : Session.OptimizerState) (optimizer : optim.Native α)
+    (gradients : LibTorch.Tape.SparseGradMap) : IO Unit :=
+  match optimizer with
+  | .entrywise rule =>
+    Session.entrywiseStepCUDA session state.entrywiseRule state.entrywise rule gradients
+  | .adam lr beta1 beta2 eps =>
+    Session.adamStepCUDA session state.adamConfig state.adam lr beta1 beta2 eps gradients
+  | .adamW lr weightDecay beta1 beta2 eps =>
+    Session.adamWStepCUDA session state.adamConfig state.adam lr weightDecay beta1 beta2 eps
+      gradients
+  | .muon lr momentum nesterov newtonSchulz =>
+    Session.muonStepCUDA session state.muon lr momentum nesterov newtonSchulz gradients
+  | .soap lr beta1 beta2 eps weightDecay shampooBeta preconditionFrequency =>
+    Session.soapStepCUDA session state.soap lr beta1 beta2 eps weightDecay shampooBeta
+      preconditionFrequency gradients
 
 /-- Construct the eager CPU or CUDA backend for a scalar trainer. On CUDA, `step` runs each batch
 step (`ScalarTrainer.BatchStep`): by default the trainer's own, `ScalarTrainer.step`. Its state is
@@ -188,22 +209,7 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
   let applyNativeGradient (session : Session α) (state : Session.OptimizerState)
       (optimizer : optim.Native α) (gradients : LibTorch.Tape.SparseGradMap) : IO Unit := do
     useOptimizerPath .native
-    match optimizer with
-    | .entrywise rule =>
-      Session.entrywiseStepCUDA (α := α) session state.entrywiseRule state.entrywise rule
-        gradients
-    | .adam lr beta1 beta2 eps =>
-      Session.adamStepCUDA (α := α) session
-        state.adamConfig state.adam lr beta1 beta2 eps gradients
-    | .adamW lr weightDecay beta1 beta2 eps =>
-      Session.adamWStepCUDA (α := α) session
-        state.adamConfig state.adam lr weightDecay beta1 beta2 eps gradients
-    | .muon lr momentum nesterov newtonSchulz =>
-      Session.muonStepCUDA (α := α) session state.muon lr momentum
-        nesterov newtonSchulz gradients
-    | .soap lr beta1 beta2 eps weightDecay shampooBeta preconditionFrequency =>
-      Session.soapStepCUDA (α := α) session state.soap lr beta1
-        beta2 eps weightDecay shampooBeta preconditionFrequency gradients
+    ScalarTrainer.nativeUpdate session state optimizer gradients
   -- One step draws one key from the session counter; sample `k` then draws from
   -- `streamOf base k`.
   let beginStep : IO ℕ := do

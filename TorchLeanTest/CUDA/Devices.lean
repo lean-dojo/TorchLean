@@ -71,14 +71,14 @@ of one computation on the two devices need devices of the same compute capabilit
   diverges and runs eagerly.
 * Training: two steps of a small network with a thread on the other device give the parameter and
   loss bits of the same steps on the first device, with and without replays.
-* Backward sweeps: a reverse sweep over a recording on a device other than the selected one runs
-  each pullback with that device selected, so a pullback that creates a constant gives the bytes
-  of the same sweep on the first device.
+* Backward sweeps: a recording on a device other than the selected one, whose forward makes a
+  constant for its input (`Buffer.fullLike`), and the reverse sweep over it, which runs each
+  pullback with that device selected, give the bytes of the same sweep on the first device.
 * Optimizer state: SOAP on a parameter that lives on a device other than the selected one keeps
   its statistics and bases on that device, and gives the bytes of the same steps on the first.
 * Adam on two devices: `Buffer.adamSteps` on buffers of both devices updates each on its own device
-  with the bits of `Buffer.adamStep`, and Adam and AdamW on two parameters on two devices keep each
-  parameter and its moments on its device and give the bytes of the same steps on the first.
+  with the bits of `Buffer.adamStep`. Every optimizer's steps on parameters of two devices are
+  checked in `DeviceOptimizers`.
 
 These are runtime regression tests on the devices of the machine that runs them.
 -/
@@ -720,7 +720,8 @@ def soapSteps (home : UInt32) : IO ByteArray := do
   (← Param.getCUDAValue p).buffer.toBytesIO
 
 /-- The bytes of the gradient of `safe_log p` in a matrix parameter `p` whose device value is on
-`home`, whatever device is selected. The pullback of `safe_log` makes a buffer of epsilons. -/
+`home`, whatever device is selected. The forward and the pullback of `safe_log` make buffers of
+epsilons. -/
 def sweepBytes (home : UInt32) : IO ByteArray := do
   let session ← Session.create (α := Float) { backend := .maintained .cuda }
   let p ← Param.create
@@ -729,11 +730,10 @@ def sweepBytes (home : UInt32) : IO ByteArray := do
   session.resetTape
   try
     let leaf ← session.use p
-    -- The forward makes its epsilons on the selected device, so it runs with `home` selected;
-    -- the sweep below runs with whatever device the caller selected.
-    let (out, ()) ← withDevice home <|
-      session.apply "safe_log" (.safeLogSoftplus (s := [2, 3]))
-        (leaf, .data (Tensor.scalar 1e-6), ())
+    -- The forward makes its epsilons on the device of `p` (`Buffer.fullLike`), so it runs, as the
+    -- sweep below does, with whatever device the caller selected.
+    let (out, ()) ← session.apply "safe_log" (.safeLogSoftplus (s := [2, 3]))
+      (leaf, .data (Tensor.scalar 1e-6), ())
     let tape ← session.cudaTape
     let some value := tape.getValue? out.id | throw <| IO.userError "devices: no value"
     let seed : SomeBuffer :=
@@ -764,68 +764,10 @@ def checkOptimizerState (first : UInt32) : IO Unit := do
   expect "SOAP on a parameter of the other device differs from the first device"
     ((← soapSteps (other first)) == (← soapSteps first))
 
-/-- Three Adam steps, or AdamW steps with `decoupled`, of two matrix parameters whose device values
-are on `homes.1` and `homes.2`, whatever device is selected, from gradients on those devices: the
-bytes of the parameters and of their moments afterwards. The parameters and their moments must
-stay on their devices. -/
-def adamSteps (decoupled : Bool) (homes : UInt32 × UInt32) : IO (List ByteArray) := do
-  let session ← Session.create (α := Float) { backend := .maintained .cuda }
-  let params ← [(homes.1, 0), (homes.2, 5)].mapM fun (home, shift) => do
-    let p ← Param.create
-      (Tensor.ofFlatFn (s := [2, 3]) fun ⟨index, _⟩ => ((index + shift).toFloat + 1) / 7)
-    withDevice home (discard <| Param.getCUDAValue p)
-    pure (p, home, shift)
-  let config ← IO.mkRef (none : Option Session.CUDAAdamConfig)
-  let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : Session.CUDAAdamState)
-  let mut homeOf : Std.HashMap ℕ UInt32 := {}
-  try
-    for step in [0:3] do
-      session.resetTape
-      try
-        let mut gradients : LibTorch.Tape.SparseGradMap := {}
-        for (p, home, shift) in params do
-          let leaf ← session.use p
-          homeOf := homeOf.insert leaf.id home
-          let data : FloatArray :=
-            ⟨(Array.range 6).map fun i => ((i + shift + 7 * step).toFloat * 0.9).sin⟩
-          let dtype := Buffer.dtype (← Param.getCUDAValue p).buffer
-          let buffer ← withDevice home (Buffer.ofFloatArrayIO data dtype)
-          gradients := gradients.insert leaf.id { shape := [2, 3], buffer }
-        Session.withSparseGrads gradients fun gradients =>
-          if decoupled then
-            Session.adamWStepCUDA session config state (0.1 : Float) 0.05 0.9 0.999 1e-8 gradients
-          else
-            Session.adamStepCUDA session config state (0.1 : Float) 0.9 0.999 1e-8 gradients
-      finally
-        session.resetTape
-    let mut bytes : List ByteArray := []
-    for (p, home, _) in params do
-      let value ← Param.getCUDAValue p
-      expect "Adam moved its parameter" (value.buffer.device == home)
-      bytes := bytes ++ [← value.buffer.toBytesIO]
-    for (id, entry) in (← state.get).toArray.qsort (·.1 < ·.1) do
-      expect "Adam moved a moment"
-        (homeOf[id]? == some entry.firstMoment.device &&
-          homeOf[id]? == some entry.secondMoment.device)
-      bytes := bytes ++ [← entry.firstMoment.toBytesIO, ← entry.secondMoment.toBytesIO]
-    pure bytes
-  finally
-    Session.releaseAdam (← state.get)
-
 /-- `Buffer.adamSteps` of buffers of both devices updates each on its own device with the bits of
 its `Buffer.adamStep` (`Steps.checkAdamSteps`). -/
 def checkAdamBuffers (first : UInt32) : IO Unit :=
   Steps.checkAdamSteps (homes := #[first, first, other first])
-
-/-- Adam and AdamW on two parameters, one on each device or both on the other, keep each parameter
-and its moments on its device, and give the bytes of the same steps with both on the first device.
--/
-def checkAdam (first : UInt32) : IO Unit := do
-  for decoupled in [false, true] do
-    let here ← adamSteps decoupled (first, first)
-    for homes in [(other first, first), (first, other first), (other first, other first)] do
-      expect s!"Adam on parameters of devices {homes} differs from the first device \
-        (AdamW: {decoupled})" ((← adamSteps decoupled homes) == here)
 
 /-- A call the native code must reject, with the message it must give. Each runs in its own
 process (`TORCHLEAN_DEVICE_PROBE`), because a rejected pure call ends the process. -/
@@ -923,10 +865,9 @@ def run : IO Unit := do
   checkTraining first
   checkSweep first
   checkOptimizerState first
-  checkAdam first
   IO.println "  operations on the device of their buffers, a two-stage pipeline over both \
     devices, two threads on two devices, training \
-    on the other device, a sweep whose pullback makes a constant, SOAP on a parameter of the \
-    other device and Adam and AdamW on parameters of both devices: the bits of the first device"
+    on the other device, a sweep whose pullback makes a constant and SOAP on a parameter of the \
+    other device: the bits of the first device"
 
 end TorchLeanTest.CUDA.Devices

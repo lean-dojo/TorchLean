@@ -17,6 +17,8 @@ native dtype, so an entrywise rule (`optim.Lanes.Rule`: SGD, momentum SGD, AdaGr
 Adadelta, or any other) runs on the device with the step its host update runs. Every scalar the
 rule passes is converted by `toFloat` and rounded to the dtype by the buffer operation, as the host
 holds it in `α`, and the rule's own scalar arithmetic (`1 - alpha`, ...) happens in `α` before.
+Every constant is made for the buffer it meets (`Buffer.fullLike`), so a step runs on the device of
+its buffers, whatever device the thread selected.
 
 Each tensor operation of `optim.Lanes.tensor` is one buffer operation here, in the host's order:
 `Buffer.add`, `sub`, `mul`, `div`, `scale`, `sqrt` at `.clampNegative`, and the branches of
@@ -41,11 +43,6 @@ too, as on the host.
 @[expose] public section
 
 namespace TorchLean.LibTorch.Buffer
-
-/-- A buffer of `b`'s size and dtype with every entry `value` rounded to the dtype, on the selected
-device. -/
-def fillLike (b : Buffer) (value : Float) : Buffer :=
-  Buffer.full (Buffer.size b) value (Buffer.dtype b)
 
 /-- The smallest positive normal value of a native dtype, `0` for encoded words. -/
 def leastNormal : DType → Float
@@ -78,17 +75,17 @@ the sign of `(m lr) / (σ + ε)` where that is zero too, as the host's does. `lr
 say whether `lr` is zero and finite in `α`. -/
 def normalizedUpdate (recover lrZero lrFinite : Bool) (lr eps : Float) (m root : Buffer) :
     Buffer :=
-  let denominator := Buffer.add root (fillLike root eps)
+  let denominator := Buffer.add root (fullLike root eps)
   let quotient := Buffer.div m denominator
   let ordinary := Buffer.scale quotient lr
   let dtype := Buffer.dtype m
   match recover && lrFinite, exactWidth dtype, dtype with
   | true, none, .encoded | false, _, _ => ordinary
   | true, wide?, _ =>
-    let zero := fillLike m 0
-    let one := fillLike m 1
-    let least := fillLike m (leastNormal (Buffer.dtype m))
-    let infinity := fillLike m (1 / 0)
+    let zero := fullLike m 0
+    let one := fullLike m 1
+    let least := fullLike m (leastNormal (Buffer.dtype m))
+    let infinity := fullLike m (1 / 0)
     -- Predicates are `1` or `0` in the dtype: `mul` is their conjunction and `maximum` their
     -- disjunction.
     let small (z : Buffer) := Buffer.lt (Buffer.abs z) least
@@ -110,7 +107,7 @@ def normalizedUpdate (recover lrZero lrFinite : Bool) (lr eps : Float) (m root :
         (Buffer.div (Buffer.scale (Buffer.cast m wide) lr) (Buffer.cast denominator wide)) dtype
       Buffer.select repair exact ordinary
     | none =>
-      let recovered := Buffer.quotientAt ordinary repair m (fillLike m lr) denominator
+      let recovered := Buffer.quotientAt ordinary repair m (fullLike m lr) denominator
       let reordered := Buffer.div (Buffer.scale m lr) denominator
       Buffer.select (Buffer.mul (Buffer.eq recovered zero) (Buffer.eq reordered zero)) reordered
         recovered
@@ -123,7 +120,8 @@ open TorchLean.LibTorch
 
 /-- The entrywise operations of `optim.Lanes` on LibTorch buffers of a native dtype, with the
 scalars of `α` converted by `toFloat` (the module docstring states the correspondence with
-`optim.Lanes.tensor`). The buffers must be on the selected device, where the constants are made. -/
+`optim.Lanes.tensor`). The buffers of one operation must be on one device, which may be any device:
+each constant is made on the device of the buffer it meets (`Buffer.fullLike`). -/
 def Lanes.buffer {α : Type} [Context α] (toFloat : α → Float) : optim.Lanes α Buffer where
   add := Buffer.add
   sub := Buffer.sub
@@ -132,7 +130,7 @@ def Lanes.buffer {α : Type} [Context α] (toFloat : α → Float) : optim.Lanes
   scale x c := Buffer.scale x (toFloat c)
   square x := Buffer.mul x x
   sqrt x := Buffer.sqrt x .clampNegative
-  shiftedRoot c x := Buffer.sqrt (Buffer.add x (Buffer.fillLike x (toFloat c))) .clampNegative
+  shiftedRoot c x := Buffer.sqrt (Buffer.add x (Buffer.fullLike x (toFloat c))) .clampNegative
   weightedSquare x w := Buffer.weightedSquare x (toFloat w)
   normalizedUpdate lr eps m root :=
     Buffer.normalizedUpdate (Numeric.QuotientArithmetic.supported (α := α))

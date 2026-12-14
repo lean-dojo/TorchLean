@@ -98,6 +98,7 @@ TORCHLEAN_ABI_IO(torchlean_tree_expand,
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_zeros_io, uint32_t n, uint8_t dtype)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_zeros_like_io, b_lean_obj_arg reference, uint32_t n)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_full_io, uint32_t n, double v, uint8_t dtype)
+TORCHLEAN_ABI_IO(torchlean_cuda_buffer_full_like_io, b_lean_obj_arg reference, double v, uint32_t n)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_rand_uniform_io,
     uint32_t n, b_lean_obj_arg key, uint8_t dtype)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_bernoulli_mask_io,
@@ -302,6 +303,8 @@ TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_copy, b_lean_obj_arg refe
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_duplicate, b_lean_obj_arg reference)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_clone, b_lean_obj_arg reference)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_full, uint32_t n, double v, uint8_t dtype)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_full_like,
+    b_lean_obj_arg reference, double v, uint32_t n)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_of_float_array,
     b_lean_obj_arg AObj, uint8_t dtype)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_of_mask,

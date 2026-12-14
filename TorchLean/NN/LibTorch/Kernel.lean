@@ -303,12 +303,12 @@ private def safeLogSoftplus {s : Shape} : OpKernel [.value s, .frozen []] [.valu
     let n ← SomeBuffer.numelU32 s
     Tape.unary t name x s s
       (fun x =>
-        let epsBuf := Buffer.full n ε (Buffer.dtype x)
+        let epsBuf := Buffer.fullLike x ε n
         let sp := Buffer.softplus x n
         let denom := Buffer.add sp epsBuf
         Buffer.log denom)
       fun x dLdy =>
-        let epsBuf := Buffer.full n ε (Buffer.dtype x)
+        let epsBuf := Buffer.fullLike x ε n
         let sp := Buffer.softplus x n
         let denom := Buffer.add sp epsBuf
         let sig := Buffer.sigmoid x
@@ -381,9 +381,9 @@ private def erf {s : Shape} : OpKernel [.value s] [.value s] :=
       fun t name (x, ()) =>
     Tape.unary t name x s s Buffer.erf fun x dLdy =>
       let d := Buffer.dtype x
-      let c := Buffer.full (Buffer.size x)
+      let c := Buffer.fullLike x
         (d.constant (2 / Float32.sqrt (FloatLib.Numerics.MathFunctions.pi : Float32))
-          (2 / Float.sqrt (FloatLib.Numerics.MathFunctions.pi : Float))) d
+          (2 / Float.sqrt (FloatLib.Numerics.MathFunctions.pi : Float)))
       Buffer.mul (Buffer.mul c (Buffer.exp (Buffer.neg (Buffer.mul x x)))) dLdy
 
 /-- The power `x ^ y` (`Buffer.pow`, the dtype's C `pow` through ATen), with the ordinary
@@ -499,10 +499,10 @@ private def softplus {s : Shape} : OpKernel [.value s, .frozen []] [.value s] :=
       (fun x =>
         let y := Buffer.scale x beta
         let tail := Buffer.div (Buffer.log1p (Buffer.exp (Buffer.neg (Buffer.abs y))))
-          (Buffer.full n beta (Buffer.dtype x))
-        Buffer.select (Buffer.gt y (Buffer.full n 0.0 (Buffer.dtype x))) (Buffer.add x tail) tail)
+          (Buffer.fullLike x beta n)
+        Buffer.select (Buffer.gt y (Buffer.fullLike x 0.0 n)) (Buffer.add x tail) tail)
       fun x dLdy => Buffer.mul dLdy <|
-        if (Buffer.dtype x).round beta == 0 then Buffer.full n 0.0 (Buffer.dtype x)
+        if (Buffer.dtype x).round beta == 0 then Buffer.fullLike x 0.0 n
         else Buffer.sigmoid (Buffer.scale x beta)
 
 /-- The binary cross-entropy of logits `x` against a target `y`, unreduced, as
@@ -517,7 +517,7 @@ private def binaryCrossEntropyWithLogits {s : Shape} :
     let n ← SomeBuffer.numelU32 s
     Tape.binary t name x y s s s
       (fun x y =>
-        let ones := Buffer.full n 1.0 (Buffer.dtype x)
+        let ones := Buffer.fullLike x 1.0 n
         let complement := Buffer.sub ones y
         let negX := Buffer.neg x
         let spNeg := Buffer.softplus negX n
@@ -528,7 +528,7 @@ private def binaryCrossEntropyWithLogits {s : Shape} :
         let keptPos := Buffer.mask weightedPos complement
         Buffer.add keptNeg keptPos)
       (fun x y dLdy =>
-        let ones := Buffer.full n 1.0 (Buffer.dtype x)
+        let ones := Buffer.fullLike x 1.0 n
         let complement := Buffer.sub ones y
         let negX := Buffer.neg x
         let sigPos := Buffer.sigmoid x
@@ -686,7 +686,7 @@ private def batchNormNode (s : Shape) (dim : Fin s.rank) (t : Tape SomeBuffer) (
             (2, vector, fun _ => Buffer.zerosLike gamma rows32)]
     let spread := fun v =>
       Buffer.broadcastTo v #[channels] #[outer.toNat, channels, inner.toNat] #[0, 1, 0]
-    let epsVec := Buffer.full rows32 epsilon (Buffer.dtype x)
+    let epsVec := Buffer.fullLike x epsilon rows32
     let root := Buffer.sqrt (Buffer.abs epsVec) .clampNegative
     -- The row flags (NaN where a centered entry is not finite), the normalized input, `1 / std`
     -- and the scale of each row.
@@ -756,7 +756,7 @@ private def batchNormRunning {s : Shape} (dim : Fin s.rank) :
         let outDims := s.toArray
         let axisMap := Broadcast.axisMap (s := [channels]) (t := s) fun _ => dim
         let spread := fun v => Buffer.broadcastTo v inDims outDims axisMap
-        let epsVec := Buffer.full channels32 epsilon dtype
+        let epsVec := Buffer.fullLike x epsilon channels32
         let quarter := fun v => Buffer.divCount v 4
         let sum := Buffer.add varBuf epsVec
         let root := Buffer.sqrt (Buffer.add (quarter varBuf) (quarter epsVec))
@@ -1443,11 +1443,11 @@ private def attentionNode {batch : Shape} {rows keys width : Nat} (reproducible 
     | some mask => do
       let (mask, _) ← Tape.requireMask t mask scores.dtype
       pure (some mask)
-  let probabilities := if scoreCount == 0 then Buffer.zeros scoreCount scores.dtype else
+  let probabilities := if scoreCount == 0 then Buffer.zerosLike scores 0 else
     Buffer.softmax scores rowCount k allowed
   let mixed := multiplier.elim probabilities (Buffer.mul probabilities)
   let output :=
-    if outputCount == 0 then Buffer.zeros outputCount scores.dtype else
+    if outputCount == 0 then Buffer.zerosLike scores 0 else
       Buffer.bmm reproducible mixed value b r k w
   pure <| Tape.node t name { shape := outputShape, buffer := output }
     (#[scoresId, valueId] ++ multiplierId?.toArray)

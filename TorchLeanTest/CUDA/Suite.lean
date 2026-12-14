@@ -34,6 +34,7 @@ public import TorchLeanTest.CUDA.ConvWindows
 public import TorchLeanTest.CUDA.Replay
 public import TorchLeanTest.CUDA.DeviceData
 public import TorchLeanTest.CUDA.Devices
+public import TorchLeanTest.CUDA.DeviceOptimizers
 public import TorchLeanTest.CUDA.BatchStep
 public import TorchLeanTest.CUDA.BufferSink
 public import TorchLeanTest.CUDA.BufferRead
@@ -100,6 +101,7 @@ def parts : List (String × IO Unit) :=
   , ("Replay.run", Replay.run)
   , ("DeviceData.run", DeviceData.run)
   , ("Devices.run", Devices.run)
+  , ("DeviceOptimizers.run", DeviceOptimizers.run)
   , ("BatchStep.run", BatchStep.run)
   , ("BufferSink.run", BufferSink.run)
   , ("BufferRead.run", BufferRead.run)

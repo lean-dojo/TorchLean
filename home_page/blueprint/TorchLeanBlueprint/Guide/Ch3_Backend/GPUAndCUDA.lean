@@ -950,7 +950,9 @@ Memory reporting follows the same rule: `LibTorch.MemoryStats.read` observes the
 when the action runs. Device selection is effectful as well. `deviceCount` reports the visible
 devices, `currentDevice` reads the index selected for the calling thread, `setDevice` selects the
 process's device, and `withDevice` selects one for the calling thread while an action runs. The
-selection decides where uploads, constants and random tensors are created. A buffer stays on the
+selection decides where uploads, random tensors and constants made from a value alone
+(`Buffer.full`) are created; a constant made for a buffer (`Buffer.fullLike`, `zerosLike`) is
+created on that buffer's device. A buffer stays on the
 device it was created on, every operation runs on the device of its buffers and fails on buffers
 from two devices, and `Buffer.toDevice` copies a buffer to another device. The copy waits for the
 work that made the buffer and for nothing queued on the target, so a busy target does not hold up

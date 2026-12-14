@@ -662,9 +662,9 @@ private def generatedSoftplus {s : Shape} :
         let u ← (eluInput beta).run s "softplus" xs
         (softplusBackward beta threshold).run s "softplus" (xs ++ #[Buffer.sigmoid u, g])]
 
-/-- A clamp's frozen scalar bound uploaded at the element count and dtype of `x`. -/
+/-- A clamp's frozen scalar bound at the element count, in the dtype and on the device of `x`. -/
 private def clampBound (x : Buffer) (bound : Tensor Float []) : Buffer :=
-  Buffer.full (Buffer.size x) bound.item (Buffer.dtype x)
+  Buffer.fullLike x bound.item
 
 /-- Clamp to frozen bounds at both ends by LibTorch's `Buffer.clamp`; the pullback is the generated
 mask of `ties` times the seed, reading the bounds uploaded as buffers. -/
@@ -788,7 +788,7 @@ private def generatedAddcdiv {s : Shape} :
     let value := value.item
     node (s := s) t name #[x, a, b] #[] ((addcdiv value).run s "addcdiv") fun xs g =>
       -- The filled `value`, made once for the two parts that read it.
-      let v := Thunk.mk fun _ => Buffer.full (Buffer.size g) value (Buffer.dtype g)
+      let v := Thunk.mk fun _ => Buffer.fullLike g value
       #[fun _ => pure (Buffer.copy g),
         fun _ => do pure (Buffer.mulDiv g v.get (← input "addcdiv" xs 2)),
         fun _ => do

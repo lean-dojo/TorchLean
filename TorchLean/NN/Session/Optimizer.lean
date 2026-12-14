@@ -72,8 +72,10 @@ Run scalar-loss CUDA backprop and return gradients only for trainable parameter 
 gradients as running means (`ScalarTrainer.step`), so it never forms the larger unnormalized
 sum. `scale` multiplies the seed, as static loss scaling does. In a mixed-precision session or
 with `scale ≠ 1`, the product of the seed and `scale` is formed in binary64 and then rounded to the
-loss's dtype (the compute dtype of a mixed-precision session); with the default seed `1` and a
-power-of-two scale the product is exact, so that conversion is the only rounding.
+loss's dtype (the compute dtype of a mixed-precision session), on the loss value's device
+(`Buffer.fullLikeIO`); with the default seed `1` and a power-of-two scale the product is exact, so
+that conversion is the only rounding. The default seed of a session without a compute dtype and
+with `scale = 1` is uploaded on the selected device.
 
 The sweep is the engine's `LibTorch.Tape.backwardSparse`. It walks node ids in reverse and runs a
 node's VJP only once that node has received a cotangent. Every activation cotangent is retired as
@@ -103,7 +105,7 @@ def paramGradsCUDA {α : Type} [Storage α] [TensorTransfer α]
         LibTorch.Tape.requireValue (t := t) (id := loss.id) (s := Shape.scalar)
       let seedValue := (← TensorTransfer.toFloat (α := α) seed) * scale
       pure { shape := Shape.scalar
-             buffer := ← LibTorch.Buffer.fullIO 1 seedValue (LibTorch.Buffer.dtype lossValue) }
+             buffer := ← LibTorch.Buffer.fullLikeIO lossValue seedValue }
   discard <| IO.ofExcept <| (LibTorch.SomeBuffer.validate seedAny).mapError
     (s!"torch: scalar CUDA backward seed: " ++ ·)
   let retain (id : Nat) : Bool :=
@@ -420,10 +422,12 @@ def flatBatches (values : Array LibTorch.Buffer) : Array (Array ℕ) := Id.run d
 laid out as one flat buffer (`Buffer.flatten`), so the computation takes one launch per operation
 of the rule for each batch, whatever the number of positions. Each result is the new value, a
 buffer of its own (`Buffer.unflatten` with copies), and the new state tensors, views of the flat
-results that the next `flatten` reads where they are. The three arrays have one entry per position,
-and the value and gradient of a position the same size and dtype. `operation` names the caller in
-errors. The optimizer step of the eager CUDA trainer (`entrywiseStepCUDA`) and the update of one
-parameter list from another (`ParamList.update`) both run here.
+results that the next `flatten` reads where they are. Each batch runs inside `LibTorch.withDevice`
+of its device, and its new value and state tensors are computed there (`IO.lazyPure`, so the pure
+step runs when the frame runs it, not when its argument is built). The three arrays have one entry
+per position, and the value and gradient of a position the same size and dtype. `operation` names
+the caller in errors. The optimizer step of the eager CUDA trainer (`entrywiseStepCUDA`) and the
+update of one parameter list from another (`ParamList.update`) both run here.
 -/
 def entrywiseBatches {α : Type} (operation : String) (lanes : optim.Lanes α LibTorch.Buffer)
     (rule : optim.Lanes.Rule α LibTorch.Buffer) (values gradients : Array LibTorch.Buffer)
@@ -437,20 +441,22 @@ def entrywiseBatches {α : Type} (operation : String) (lanes : optim.Lanes α Li
     let pick {β : Type} (xs : Array β) : Array β := batch.filterMap (xs[·]?)
     let batchValues := pick values
     let some first := batchValues[0]? | continue
-    -- The flat buffers, the constants of the rule and its results live on the batch's device.
-    let (next, updated) ← LibTorch.withDevice first.device do
+    -- The flat buffers, the constants of the rule and its results are made on the batch's device,
+    -- inside its frame: the step runs when the frame runs the thunk, and its new state tensors are
+    -- computed there, not where they are read below.
+    let (next, updated) ← LibTorch.withDevice first.device <| IO.lazyPure fun _ =>
       let flatStates : { flats : Array LibTorch.Buffer // flats.size = rule.slots } :=
         ⟨Array.ofFn fun (j : Fin rule.slots) => LibTorch.Buffer.flatten ((pick states).map (· j)),
           Array.size_ofFn⟩
       let stateAt (j : Fin rule.slots) : LibTorch.Buffer :=
         flatStates.1[j.val]'(by rw [flatStates.2]; exact j.isLt)
-      pure (rule.step lanes stateAt (LibTorch.Buffer.flatten batchValues)
-        (LibTorch.Buffer.flatten (pick gradients)))
+      let (next, updated) := rule.step lanes stateAt (LibTorch.Buffer.flatten batchValues)
+        (LibTorch.Buffer.flatten (pick gradients))
+      (Array.ofFn next, updated)
     -- A batch of one is not flattened: its new value is a buffer of its own already.
     let newValues := if batchValues.size == 1 then #[updated]
       else LibTorch.Buffer.unflatten updated batchValues true
-    let newStates := Array.ofFn fun (j : Fin rule.slots) =>
-      LibTorch.Buffer.unflatten (next j) batchValues false
+    let newStates := next.map (LibTorch.Buffer.unflatten · batchValues false)
     let perParameter := (Array.range batch.size).filterMap fun position => do
       pure ((← newValues[position]?), (← newStates.mapM (·[position]?)))
     unless perParameter.size == batch.size && batchValues.size == batch.size do
@@ -465,7 +471,9 @@ One step of the entrywise rule `rule` (`optim.Lanes.Rule`) from a sparse CUDA gr
 and gradient, which never leave the device. The parameters run in batches (`flatBatches`), each
 laid out as one flat buffer (`Buffer.flatten`), so a step takes one launch per operation of the
 rule for each batch, whatever the number of parameters, and an elementwise operation on the flat
-buffer computes at each parameter what it computes on that parameter alone. The new values are
+buffer computes at each parameter what it computes on that parameter alone. A batch holds the
+parameters of one device and runs there, whatever device is selected, its constants made there
+(`Buffer.fullLike`), so the parameters of one session may be on several devices. The new values are
 copied out (`Buffer.unflatten`) and the state tensors kept as parts of the flat results, which the
 next step reads where they are.
 
@@ -548,18 +556,18 @@ operations in the same order. The device sums the squared norm and the products 
 the products are the reproducible product when the process selects it
 (`LibTorch.getReproducibleMatmul`), read once. The normalization stays on the device: the
 factor `1 / (√(Σ x²) + ε)` is one entry, its root, sum and quotient each one operation in the
-dtype, and it multiplies every entry, so nothing is read back to the host. The coefficients and
-`ε` are the configuration's values in `α`, converted with `TensorTransfer.toFloat`. With the
-reproducible product, an `x` of binary16, bfloat16 or encoded words is an error before anything
-runs (`LibTorch.checkReproducibleProduct`).
+dtype, and it multiplies every entry, so nothing is read back to the host. Its constants are made
+on the device of `x` (`Buffer.fullLike`), so the iterations run there, whatever device is selected.
+The coefficients and `ε` are the configuration's values in `α`, converted with
+`TensorTransfer.toFloat`. With the reproducible product, an `x` of binary16, bfloat16 or encoded
+words is an error before anything runs (`LibTorch.checkReproducibleProduct`).
 -/
 def newtonSchulzCUDA {α : Type} [Storage α] [TensorTransfer α]
     (config : optim.Muon.NewtonSchulz.Config α) (x : LibTorch.Buffer) (m n : ℕ) :
     IO LibTorch.Buffer := do
   let reproducible ← LibTorch.getReproducibleMatmul
   IO.ofExcept (LibTorch.checkReproducibleProduct "Muon" reproducible [x])
-  let dtype := LibTorch.Buffer.dtype x
-  let one (value : Float) : LibTorch.Buffer := LibTorch.Buffer.full 1 value dtype
+  let one (value : Float) : LibTorch.Buffer := LibTorch.Buffer.fullLike x value 1
   let normSquared := LibTorch.Buffer.reduceSum (LibTorch.Buffer.mul x x)
   let factor := LibTorch.Buffer.div (one 1) (LibTorch.Buffer.add
     (LibTorch.Buffer.sqrt normSquared) (one (← TensorTransfer.toFloat (α := α) config.eps)))
@@ -591,9 +599,10 @@ def newtonSchulzCUDA {α : Type} [Storage α] [TensorTransfer α]
 `optim.Muon.update` with `optim.Muon.NewtonSchulz.orthogonalizer config` for every parameter, from a
 sparse CUDA gradient map: `b ← μ b + g`, the look-ahead `μ b + g` with Nesterov momentum, for an
 `m × n` parameter `newtonSchulzCUDA` scaled by `√(max 1 (m / n))` computed in `α`, and
-`p ← p - lr direction`. A parameter and its momentum buffer are stored together once everything
-that can fail for that parameter has run, so after a failure every parameter updated so far has
-the momentum of its update, and the others have neither.
+`p ← p - lr direction`. A parameter's momentum buffer and the constants of its step are made on the
+parameter's device, whichever device is selected. A parameter and its momentum buffer are stored
+together once everything that can fail for that parameter has run, so after a failure every
+parameter updated so far has the momentum of its update, and the others have neither.
 -/
 def muonStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (s : Session α) (stateRef : IO.Ref CUDAMuonState)

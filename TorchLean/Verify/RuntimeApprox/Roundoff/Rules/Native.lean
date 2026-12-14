@@ -1199,7 +1199,7 @@ theorem two_pow_precision_le_posMaxFinite_binary32 :
   have hbias : FloatFormat.binary32.exponentBias = 127 := rfl
   have henc : FloatFormat.binary32.encoding = FloatFormat.Encoding.ieee := rfl
   norm_num [hfrac, hbias, henc, Model.bpow, FloatFormat.maxNormalExponent,
-    FloatFormat.maxFiniteFracField, Model.pow2, hexp, hmask, Formats.Flocq.bpow,
+    FloatFormat.maxFiniteFracField, Model.pow2_eq_two_pow, hexp, hmask, Formats.Flocq.bpow,
     FloatLib.Numerics.binaryRadix, FloatLib.Numerics.Radix.toReal]
 
 /-- The largest finite binary64 value is at least `2 ^ 53`. -/
@@ -1213,7 +1213,7 @@ theorem two_pow_precision_le_posMaxFinite_binary64 :
   have hbias : FloatFormat.binary64.exponentBias = 1023 := rfl
   have henc : FloatFormat.binary64.encoding = FloatFormat.Encoding.ieee := rfl
   norm_num [hfrac, hbias, henc, Model.bpow, FloatFormat.maxNormalExponent,
-    FloatFormat.maxFiniteFracField, Model.pow2, hexp, hmask, Formats.Flocq.bpow,
+    FloatFormat.maxFiniteFracField, Model.pow2_eq_two_pow, hexp, hmask, Formats.Flocq.bpow,
     FloatLib.Numerics.binaryRadix, FloatLib.Numerics.Radix.toReal]
   have h : (2 : ℝ) ≤ 2 ^ 971 :=
     (pow_one (2 : ℝ)).symm.le.trans (pow_le_pow_right₀ (by norm_num) (by norm_num))
@@ -1368,7 +1368,7 @@ private theorem toReal_ofFloat32_minNormal :
   rw [Model.toReal_ofFields_normal _ _ _ _ (by decide) (by decide) (by decide)]
   have hfrac : FloatFormat.binary32.fracWidth = 23 := rfl
   have hbias : FloatFormat.binary32.exponentBias = 127 := rfl
-  norm_num [hfrac, hbias, FloatFormat.minNormalExponent, Model.pow2, Formats.Flocq.bpow,
+  norm_num [hfrac, hbias, FloatFormat.minNormalExponent, Model.pow2_eq_two_pow, Formats.Flocq.bpow,
     FloatLib.Numerics.binaryRadix, FloatLib.Numerics.Radix.toReal]
 
 /-- The negated native least positive normal `Float32` imports as `-2 ^ -126`. -/
@@ -1385,7 +1385,7 @@ private theorem toReal_ofFloat32_negMinNormal :
   rw [Model.toReal_ofFields_normal _ _ _ _ (by decide) (by decide) (by decide)]
   have hfrac : FloatFormat.binary32.fracWidth = 23 := rfl
   have hbias : FloatFormat.binary32.exponentBias = 127 := rfl
-  norm_num [hfrac, hbias, FloatFormat.minNormalExponent, Model.pow2, Formats.Flocq.bpow,
+  norm_num [hfrac, hbias, FloatFormat.minNormalExponent, Model.pow2_eq_two_pow, Formats.Flocq.bpow,
     FloatLib.Numerics.binaryRadix, FloatLib.Numerics.Radix.toReal]
 
 /-- A native `Float32` strictly between the negated and the positive least normal is finite. -/

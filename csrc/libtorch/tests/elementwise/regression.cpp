@@ -19,6 +19,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -90,9 +91,9 @@ extern "C" lean_obj_res torchlean_cuda_buffer_clamp(b_lean_obj_arg, double, doub
 extern "C" lean_obj_res torchlean_cuda_buffer_clamp_bwd(
     b_lean_obj_arg, b_lean_obj_arg, double, double);
 extern "C" lean_obj_res torchlean_cuda_buffer_max_bwd(
-    b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg);
+    b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg, uint32_t);
 extern "C" lean_obj_res torchlean_cuda_buffer_min_bwd(
-    b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg);
+    b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg, uint32_t);
 extern "C" lean_obj_res torchlean_cuda_buffer_adam_step(
     b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg, b_lean_obj_arg,
     double, double, double, double, double, double, double, b_lean_obj_arg, double);
@@ -102,8 +103,10 @@ extern "C" lean_obj_res torchlean_host_adam_step(
     double, double, double, double, double, double, double, b_lean_obj_arg, double);
 extern "C" lean_obj_res torchlean_cuda_buffer_reduce_sum_axis(
     b_lean_obj_arg, b_lean_obj_arg, uint32_t);
-extern "C" lean_obj_res torchlean_cuda_buffer_scatter_add_rows(
-    b_lean_obj_arg, b_lean_obj_arg, uint32_t, uint32_t, b_lean_obj_arg, uint32_t);
+extern "C" lean_obj_res torchlean_cuda_buffer_scatter_add_outer(
+    b_lean_obj_arg, b_lean_obj_arg, uint32_t, b_lean_obj_arg, b_lean_obj_arg);
+extern "C" lean_obj_res torchlean_cuda_buffer_gather_outer(
+    b_lean_obj_arg, uint32_t, b_lean_obj_arg, b_lean_obj_arg);
 
 namespace {
 
@@ -226,26 +229,30 @@ void activation_regressions() {
   }
 }
 
-// GELU and SiLU return the limits of `Activation` at the infinities: `-0` at `-inf` and `+inf`
-// at `+inf`, and the slopes `-0` and `1` times the gradient. A NaN stays a NaN, and both zeros keep
-// the staged formulas' exact values.
+// GELU and SiLU take the formulas of `Activation.geluTanh`, `silu` and their slopes at every
+// input. The values are `+inf` at `+inf` and the NaN of `inf * 0` at `-inf`. GELU's slope drops its
+// second term where `Numeric.tanhDeriv` is zero, so it is `1` at `+inf` and `+0` at `-inf` times
+// the gradient; SiLU's slope is the NaN of `inf * 0` at both infinities. A NaN stays a NaN, and
+// both zeros keep the staged formulas' exact values.
 void activation_limit_regressions() {
   const Object x(on_device({0xff800000, 0xff800000, 0x7f800000, 0x7fc00000, 0x00000000,
                             0x80000000}));
   const Object g(on_device({0x3f800000, 0xbf800000, 0xbf800000, 0x3f800000, 0x3f800000,
                             0x3f800000}));
-  const std::vector<uint32_t> value{0x80000000, 0x80000000, 0x7f800000, 0x7fc00000, 0x00000000,
+  const std::vector<uint32_t> value{0x7fc00000, 0x7fc00000, 0x7f800000, 0x7fc00000, 0x00000000,
                                     0x80000000};
-  const std::vector<uint32_t> slope{0x80000000, 0x00000000, 0xbf800000, 0x7fc00000, 0x3f000000,
-                                    0x3f000000};
+  const std::vector<uint32_t> gelu_slope{0x00000000, 0x80000000, 0xbf800000, 0x7fc00000,
+                                         0x3f000000, 0x3f000000};
+  const std::vector<uint32_t> silu_slope{0x7fc00000, 0x7fc00000, 0x7fc00000, 0x7fc00000,
+                                         0x3f000000, 0x3f000000};
   const Object gelu(torchlean_cuda_buffer_gelu(x));
   equal_tensor(gelu.tensor(), value, "gelu at the infinities");
   const Object silu(torchlean_cuda_buffer_silu(x));
   equal_tensor(silu.tensor(), value, "silu at the infinities");
   const Object gelu_bwd(torchlean_cuda_buffer_gelu_bwd(x, g));
-  equal_tensor(gelu_bwd.tensor(), slope, "gelu VJP at the infinities");
+  equal_tensor(gelu_bwd.tensor(), gelu_slope, "gelu VJP at the infinities");
   const Object silu_bwd(torchlean_cuda_buffer_silu_bwd(x, g));
-  equal_tensor(silu_bwd.tensor(), slope, "silu VJP at the infinities");
+  equal_tensor(silu_bwd.tensor(), silu_slope, "silu VJP at the infinities");
 }
 
 // Setting IDs of the LibTorch control ABI, shared with `LibTorch.Controls`.
@@ -401,8 +408,8 @@ void selection_regressions() {
   winner.insert(winner.end(), tie.begin(), tie.end());
   loser.insert(loser.end(), tie.begin(), tie.end());
   const Object a(on_device(greater)), b(on_device(less)), g(on_device(seed));
-  const Object maximum(torchlean_cuda_buffer_max_bwd(a, b, g));
-  const Object minimum(torchlean_cuda_buffer_min_bwd(a, b, g));
+  const Object maximum(torchlean_cuda_buffer_max_bwd(a, b, g, 3));
+  const Object minimum(torchlean_cuda_buffer_min_bwd(a, b, g, 3));
   equal_tensor(tensor_of(lean_ctor_get(maximum, 0)), winner, "max_bwd winner");
   equal_tensor(tensor_of(lean_ctor_get(maximum, 1)), loser, "max_bwd loser");
   equal_tensor(tensor_of(lean_ctor_get(minimum, 0)), loser, "min_bwd loser");
@@ -865,17 +872,34 @@ void ordered_reduction_regressions() {
     const Object base(on_device({0x80000000, large, one}));
     const Object values(on_device({one, negative, 0x80000000, one}));
     const Object indices(nat_array({1, 1, 0, 1}));
-    const Object scattered(torchlean_cuda_buffer_scatter_add_rows(base, values, 3, 1, indices, 4));
+    const Object column(nat_array({0}));
+    const Object scattered(
+        torchlean_cuda_buffer_scatter_add_outer(base, values, 3, indices, column));
     equal_tensor(scattered.tensor(),
                  {fold(-0.0f, {0x80000000, 0x80000000}),
                   fold(-0.0f, {large, one, negative, one}), one},
                  "row scatter folds the base first, then updates in order");
+    // Positions base[i] + rest[j] that are not whole rows: 1, 3, 0, 2, 1, 3. Each position folds
+    // its base entry, then its updates in row-major order of (i, j).
+    const Object flat(on_device({0x80000000, large, one, negative}));
+    const Object updates(on_device({one, negative, 0x80000000, one, large, one}));
+    const Object bases(nat_array({1, 0, 1}));
+    const Object offsets(nat_array({0, 2}));
+    const Object outer(torchlean_cuda_buffer_scatter_add_outer(flat, updates, 4, bases, offsets));
+    equal_tensor(outer.tensor(),
+                 {fold(-0.0f, {0x80000000, 0x80000000}), fold(-0.0f, {large, one, large}),
+                  fold(-0.0f, {one, one}), fold(-0.0f, {negative, negative, one})},
+                 "outer scatter folds each position's base first, then updates in order");
+    const Object read(torchlean_cuda_buffer_gather_outer(flat, 4, bases, offsets));
+    equal_tensor(read.tensor(), {large, negative, 0x80000000, one, large, negative},
+                 "outer gather reads base[i] + rest[j] in row-major order");
   } catch (...) {
     restore_settings();
     throw;
   }
   restore_settings();
-  std::cout << "ordered reductions: axis sums of one row and more, base-first row scatter\n";
+  std::cout << "ordered reductions: axis sums of one row and more, base-first row and outer "
+               "scatter\n";
 }
 
 at::Tensor of_words(at::ScalarType dtype, const std::vector<uint64_t>& words) {
@@ -1038,6 +1062,134 @@ struct Observer {
   at::CallbackHandle handle = at::addThreadLocalCallback(at::RecordFunctionCallback(&observe));
   ~Observer() { at::removeCallback(handle); }
 };
+
+// The ATen composition that `torchlean.cpp`'s `stable_sigmoid` and `activation_backward` run for
+// other operands, written here with ATen's operators: sigmoid's value and the slopes of sigmoid
+// and tanh at `x` times `g`, with the range repair of `Numeric.sigmoidTanhSlope`.
+at::Tensor composed_sigmoid(const at::Tensor& x) {
+  const auto z = at::exp(at::neg(at::abs(x)));
+  const auto denominator = z + 1.0;
+  return at::where(x > 0.0, at::reciprocal(denominator), z / denominator);
+}
+
+at::Tensor composed_slope(const at::Tensor& x, const at::Tensor& g, bool tanh) {
+  const bool single = x.scalar_type() == at::kFloat;
+  const double least = single ? std::numeric_limits<float>::min()
+                              : std::numeric_limits<double>::min();
+  const double inf = std::numeric_limits<double>::infinity();
+  const auto magnitude = at::abs(x);
+  const auto z = at::exp(at::neg(magnitude));
+  const auto denominator = (tanh ? z * z : z) + 1.0;
+  const auto slope = tanh ? ((z + z) / denominator) * ((z + z) / denominator)
+                          : z / (denominator * denominator);
+  const auto ordinary = slope * g;
+  const auto half = magnitude * -0.5;
+  const auto q = at::exp(half);
+  at::Tensor repaired;
+  if (single) {
+    const auto wide_q = at::where(q < least, at::exp(magnitude.to(at::kDouble) * -0.5),
+                                  q.to(at::kDouble));
+    auto power = wide_q * wide_q;
+    if (tanh) power = power * power;
+    const auto wide_denominator = power + 1.0;
+    auto weighted = (power * g.to(at::kDouble)) / (wide_denominator * wide_denominator);
+    if (tanh) {
+      weighted = weighted * 4.0;
+    } else {
+      weighted = at::where(at::logical_and(magnitude > 0.0, half > -least),
+                           at::nextafter(weighted, weighted * 0.0), weighted);
+    }
+    repaired = weighted.to(at::kFloat);
+  } else {
+    auto amplitude = at::sqrt(at::abs(g)) * q;
+    if (tanh) amplitude = (amplitude * q) * 2.0;
+    amplitude = amplitude / denominator;
+    repaired = at::copysign(amplitude * amplitude, g);
+  }
+  const auto lost = at::logical_or(at::abs(slope) < least, at::abs(ordinary) < least);
+  const auto repair =
+      at::logical_and(lost, at::logical_and(at::abs(x) < inf, at::abs(g) < inf));
+  return at::where(repair, repaired, ordinary);
+}
+
+// Every entry of `actual` has the native word of `expected`, the sign and payload of a NaN
+// included: the words are compared in their own format, not widened.
+void same_words(const at::Tensor& actual, const at::Tensor& expected, const std::string& label) {
+  check(actual.scalar_type() == expected.scalar_type() && actual.numel() == expected.numel(),
+        label + ": dtype or size");
+  const auto a = actual.to(at::kCPU).contiguous();
+  const auto e = expected.to(at::kCPU).contiguous();
+  const auto width = static_cast<size_t>(a.element_size());
+  const auto* u = static_cast<const unsigned char*>(a.data_ptr());
+  const auto* v = static_cast<const unsigned char*>(e.data_ptr());
+  for (int64_t i = 0; i < a.numel(); ++i) {
+    ++comparisons;
+    check(std::memcmp(u + i * width, v + i * width, width) == 0,
+          label + "[" + std::to_string(i) + "]");
+  }
+}
+
+// Sigmoid's value and the sigmoid and tanh pullbacks of binary32 and binary64 CUDA buffers, which
+// the bridge computes in one kernel each with at most eight ATen calls, have the words of the ATen
+// composition at every pair of
+// a list of special inputs and gradients (zeros, subnormals, the least normals, values where the
+// slope underflows, infinities, NaN) and at 65536 seeded pairs, a quarter of the inputs and every
+// gradient with magnitudes across the format and the other inputs within 2^±8 (binary32) or
+// 2^±64 (binary64).
+void fused_activation_regressions() {
+  const std::vector<double> special{0.0, 1e-310, 1e-40, 1.1754943508222875e-38,
+                                    2.2250738585072014e-308, 1e-8, 0.5, 1.0, 3.0, 20.0, 45.0,
+                                    60.0, 89.0, 104.0, 120.0, 400.0, 709.0, 745.0, 800.0, 1e30,
+                                    1e200, std::numeric_limits<double>::infinity(),
+                                    std::numeric_limits<double>::quiet_NaN()};
+  for (const auto dtype : {at::kFloat, at::kDouble}) {
+    const bool single = dtype == at::kFloat;
+    std::vector<double> xs, gs;
+    for (const double a : special) {
+      for (const double b : special) {
+        for (const double sa : {-1.0, 1.0}) {
+          for (const double sb : {-1.0, 1.0}) {
+            xs.push_back(sa * a);
+            gs.push_back(sb * b);
+          }
+        }
+      }
+    }
+    std::mt19937_64 random(20261213);
+    std::uniform_real_distribution<double> exponent(single ? -130.0 : -1030.0,
+                                                    single ? 130.0 : 1030.0);
+    for (int i = 0; i < 65536; ++i) {
+      xs.push_back((random() & 1 ? -1.0 : 1.0) *
+                   std::exp2(exponent(random) / (i % 4 == 0 ? 1.0 : 16.0)));
+      gs.push_back((random() & 1 ? -1.0 : 1.0) * std::exp2(exponent(random)));
+    }
+    const auto host = at::TensorOptions().dtype(at::kDouble).device(at::kCPU);
+    const auto x = at::tensor(xs, host).to(dtype).to(at::kCUDA);
+    const auto g = at::tensor(gs, host).to(dtype).to(at::kCUDA);
+    const std::string format = single ? "binary32" : "binary64";
+    const Object xo(x), go(g);
+    const Object value(torchlean_cuda_buffer_sigmoid(xo));
+    same_words(value.tensor(), composed_sigmoid(x), "fused sigmoid in " + format);
+    const Object sigmoid_slope(torchlean_cuda_buffer_sigmoid_bwd(xo, go));
+    same_words(sigmoid_slope.tensor(), composed_slope(x, g, false),
+               "fused sigmoid VJP in " + format);
+    const Object tanh_slope(torchlean_cuda_buffer_tanh_bwd(xo, go));
+    same_words(tanh_slope.tensor(), composed_slope(x, g, true), "fused tanh VJP in " + format);
+    // One kernel: the composition makes about forty ATen calls, the fused entry its two
+    // `contiguous` calls and the allocation of its result.
+    const Observer observer;
+    for (const int kind : {0, 1, 2}) {
+      observed_ops = 0;
+      observing_export = true;
+      const Object result(kind == 0   ? torchlean_cuda_buffer_sigmoid_bwd(xo, go)
+                          : kind == 1 ? torchlean_cuda_buffer_tanh_bwd(xo, go)
+                                      : torchlean_cuda_buffer_sigmoid(xo));
+      observing_export = false;
+      check(observed_ops <= 8, "fused activation " + std::to_string(kind) + " in " + format +
+                                   ": " + std::to_string(observed_ops) + " ATen calls");
+    }
+  }
+}
 
 void running_mean_regressions() {
   for (const auto dtype : {at::kFloat, at::kDouble}) {
@@ -1221,6 +1373,9 @@ void no_autograd_regressions() {
     CHECK_UNARY(gelu)
     CHECK_UNARY(reduce_sum)
     CHECK_UNARY(reduce_mean)
+    CHECK_UNARY(isnan)
+    CHECK_UNARY(isinf)
+    CHECK_UNARY(isfinite)
 #undef CHECK_UNARY
 #define CHECK_BINARY(name) run(#name, [&] { return torchlean_cuda_buffer_##name(x, y); });
     CHECK_BINARY(max)
@@ -1232,6 +1387,8 @@ void no_autograd_regressions() {
     CHECK_BINARY(le)
     CHECK_BINARY(gt)
     CHECK_BINARY(ge)
+    CHECK_BINARY(eq)
+    CHECK_BINARY(ne)
     CHECK_BINARY(div)
     CHECK_BINARY(add)
     CHECK_BINARY(sub)
@@ -1253,13 +1410,13 @@ void no_autograd_regressions() {
     run("huber_slope", [&] { return torchlean_cuda_buffer_huber_slope(x, 1.0); });
     run("clamp", [&] { return torchlean_cuda_buffer_clamp(x, 0.0, 1.0); });
     run("clamp_bwd", [&] { return torchlean_cuda_buffer_clamp_bwd(x, g, 0.0, 1.0); });
-    run("max_bwd", [&] { return torchlean_cuda_buffer_max_bwd(x, y, g); }, 2);
-    run("min_bwd", [&] { return torchlean_cuda_buffer_min_bwd(x, y, g); }, 2);
+    run("max_bwd", [&] { return torchlean_cuda_buffer_max_bwd(x, y, g, 3); }, 2);
+    run("min_bwd", [&] { return torchlean_cuda_buffer_min_bwd(x, y, g, 3); }, 2);
     run("adam_step", [&] { return adam(x, g, x, y, {1, 0, 1, 0, 1, 1, 0, 0, 1}); }, 3);
     // A whole buffer is shared, with no ATen operation to observe.
     const Object copied(on_device({0x3f800000}));
     run("copy", [&] { return torchlean_cuda_buffer_copy(copied); }, 1, false);
-    check(export_count == 44, "noAutograd export coverage changed");
+    check(export_count == 49, "noAutograd export coverage changed");
     check(!x.tensor().requires_grad() && !y.tensor().requires_grad() && !g.tensor().requires_grad(),
           "export mutated an input's requires_grad flag");
     const auto old_deterministic = get_setting(kDeterministic);
@@ -1367,6 +1524,40 @@ void lean_primitive_parity(const char* path) {
 
 }  // namespace
 
+// `torchlean::reshape`, the bridge's view of a contiguous tensor at other sizes, is ATen's
+// `reshape`: the same sizes, strides, data and storage position, also for a part of a larger
+// allocation (the shim it calls adds its offset to the tensor's own), and a tensor that is not
+// contiguous goes to ATen's `reshape`, a copy.
+void reshape_regressions() {
+  const auto options = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA);
+  const auto wide = at::arange(16, options);
+  const std::vector<std::vector<int64_t>> shapes = {{2, 4}, {4, -1}, {8}, {2, 2, 2}, {-1, 2}};
+  const auto as_stable = [](const at::Tensor& value) {
+    return torch::stable::Tensor(torch::aot_inductor::new_tensor_handle(at::Tensor(value)));
+  };
+  for (const int64_t start : {int64_t{0}, int64_t{4}, int64_t{8}}) {
+    const auto part = wide.narrow(0, start, 8);
+    const auto stable = as_stable(part);
+    for (const auto& sizes : shapes) {
+      const auto label = "reshape at offset " + std::to_string(start);
+      const auto view = torchlean::reshape(stable, sizes);
+      const at::Tensor& got = *torch::aot_inductor::tensor_handle_to_tensor_pointer(view.get());
+      const auto expected = part.reshape(sizes);
+      check(got.sizes() == expected.sizes() && got.strides() == expected.strides(),
+            label + ": sizes or strides differ from ATen's reshape");
+      check(got.data_ptr() == expected.data_ptr() &&
+                got.storage_offset() == expected.storage_offset(),
+            label + ": not the view ATen's reshape returns");
+      check(at::equal(got, expected), label + ": values differ from ATen's reshape");
+    }
+  }
+  const auto transposed = at::arange(6, options).reshape({2, 3}).t();
+  const auto view = torchlean::reshape(as_stable(transposed), {6});
+  const at::Tensor& got = *torch::aot_inductor::tensor_handle_to_tensor_pointer(view.get());
+  check(at::equal(got, transposed.reshape({6})),
+        "reshape of a tensor that is not contiguous differs from ATen's");
+}
+
 int main(int argc, char** argv) {
   if (argc > 2) {
     std::cerr << "usage: torchlean_elementwise_regression [LEAN_CASES.txt]\n";
@@ -1386,6 +1577,7 @@ int main(int argc, char** argv) {
       selection_regressions();
       activation_regressions();
       activation_limit_regressions();
+      fused_activation_regressions();
       adam_regressions();
       host_step_environment_regressions();
       deterministic_reduction_regressions();
@@ -1393,6 +1585,7 @@ int main(int argc, char** argv) {
       running_mean_regressions();
       mean_updates_regressions();
       sharing_regressions();
+      reshape_regressions();
       threshold_regressions();
       lean_primitive_parity(reference_path);
     }

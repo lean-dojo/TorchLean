@@ -468,12 +468,13 @@ theorem zipEach_apply {β : Type v} [Storage β] (leading : Shape) {leftShape ri
     (fun xs => f (xs true) (xs false)) (fun b => match b with | true => left | false => right) c
 
 /-- Mapping over the leading shape `L` is mapping over one batch axis of `L.size` slices, between
-the row-major views of the input and of the result, for any map `f`. -/
-theorem mapLeading_eq_reshape {β : Type v} [Storage β] (L : Shape) {s t : Shape}
-    (f : Tensor α s → Tensor β t)
-    (x : Tensor α (L ++ s)) (h₁ : (L ++ s).size = Shape.size (L.size :: s))
+the row-major views of the inputs and of the result, for any map `f` and any family. -/
+theorem mapEach_eq_reshape {ι : Type} {β : Type v} [Storage β] (L : Shape) {shapes : ι → Shape}
+    {t : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β t)
+    (xs : (i : ι) → Tensor α (L ++ shapes i))
+    (h₁ : ∀ i, (L ++ shapes i).size = Shape.size (L.size :: shapes i))
     (h₂ : Shape.size (L.size :: t) = (L ++ t).size) :
-    mapLeading L f x = reshape (mapLeading [L.size] f (reshape x _ h₁)) _ h₂ := by
+    mapEach L f xs = reshape (mapEach [L.size] f fun i => reshape (xs i) _ (h₁ i)) _ h₂ := by
   apply Tensor.ext
   intro c
   obtain ⟨⟨b, d⟩, hc⟩ := (Coord.appendEquiv L t).symm.surjective
@@ -494,9 +495,11 @@ theorem mapLeading_eq_reshape {β : Type v} [Storage β] (L : Shape) {s t : Shap
     apply Fin.ext
     simp only [Coord.linearize_unlinearize, Fin.val_cast]
     rw [Coord.linearize_appendEquiv_symm_val, Coord.linearize_appendEquiv_symm_val, hb₀]
-  rw [reshape_apply, hout, mapLeading_apply, mapLeading_apply]
+  rw [reshape_apply, hout, mapEach_apply, mapEach_apply]
   simp only [Equiv.apply_symm_apply]
-  have hslice : x.batchSlice b = (reshape x ([L.size] ++ s) h₁).batchSlice b₀ := by
+  have hslice : (fun i => (xs i).batchSlice b) =
+      fun i => (reshape (xs i) ([L.size] ++ shapes i) (h₁ i)).batchSlice b₀ := by
+    funext i
     apply Tensor.ext
     intro q
     rw [batchSlice_apply, batchSlice_apply, reshape_apply]
@@ -506,5 +509,69 @@ theorem mapLeading_eq_reshape {β : Type v} [Storage β] (L : Shape) {s t : Shap
     simp only [Coord.linearize_unlinearize, Fin.val_cast]
     rw [Coord.linearize_appendEquiv_symm_val, Coord.linearize_appendEquiv_symm_val, hb₀]
   rw [hslice]
+
+/-- Mapping over the leading shape `L` is mapping over one batch axis of `L.size` slices, between
+the row-major views of the input and of the result, for any map `f`. -/
+theorem mapLeading_eq_reshape {β : Type v} [Storage β] (L : Shape) {s t : Shape}
+    (f : Tensor α s → Tensor β t)
+    (x : Tensor α (L ++ s)) (h₁ : (L ++ s).size = Shape.size (L.size :: s))
+    (h₂ : Shape.size (L.size :: t) = (L ++ t).size) :
+    mapLeading L f x = reshape (mapLeading [L.size] f (reshape x _ h₁)) _ h₂ :=
+  mapEach_eq_reshape (ι := Unit) (shapes := fun _ => s) L (fun xs => f (xs ())) (fun _ => x)
+    (fun _ => h₁) h₂
+
+/-- `mapEach` computed over one batch axis of `L.size` slices of the row-major views
+(`mapEach_eq_reshape`): every block is one contiguous copy out of its input, where the recursion
+of `mapEach` over a leading shape of rank two or more copies the whole outer slice again for every
+inner index. -/
+def mapEachFast {ι : Type} {α : Type u} [Storage α] {β : Type v} [Storage β] (leading : Shape)
+    {shapes : ι → Shape}
+    {outShape : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β outShape)
+    (xs : (i : ι) → Tensor α (leading ++ shapes i)) : Tensor β (leading ++ outShape) :=
+  match leading with
+  | .scalar => f xs
+  | .dim n rest => reshape (Tensor.stackLeading fun j : Fin (Shape.size (.dim n rest)) =>
+      f fun i => Tensor.unstack (reshape (xs i) (Shape.size (.dim n rest) :: shapes i)
+        (Shape.size_append _ _)) j) _
+      (Shape.size_append _ _).symm
+
+/-- Compiled code runs `mapEachFast` in place of `mapEach`. -/
+@[csimp] theorem mapEach_eq_mapEachFast : @mapEach = @mapEachFast := by
+  funext ι α _ β _ leading shapes outShape f xs
+  cases leading with
+  | scalar => rfl
+  | dim n rest =>
+      exact mapEach_eq_reshape (.dim n rest) f xs (fun _ => Shape.size_append _ _)
+        (Shape.size_append _ _).symm
+
+/-- `mapLeading` on `mapEachFast`. `mapLeading` and `zipEach` are compiled in `Tensor.Sequence`,
+before `mapEach_eq_mapEachFast` exists, so their own compiled code calls `mapEach`; their `csimp`
+theorems below send every caller compiled after this module to these forms instead. -/
+def mapLeadingFast {α : Type u} [Storage α] {β : Type v} [Storage β] (leading : Shape)
+    {inShape outShape : Shape} (f : Tensor α inShape → Tensor β outShape)
+    (x : Tensor α (leading ++ inShape)) : Tensor β (leading ++ outShape) :=
+  mapEachFast (ι := Unit) leading (fun xs => f (xs ())) fun _ => x
+
+/-- Compiled code runs `mapLeadingFast` in place of `mapLeading`. -/
+@[csimp] theorem mapLeading_eq_mapLeadingFast : @mapLeading = @mapLeadingFast := by
+  funext α _ β _ leading inShape outShape f x
+  unfold mapLeading mapLeadingFast
+  rw [mapEach_eq_mapEachFast]
+
+/-- `zipEach` on `mapEachFast` (see `mapLeadingFast`). -/
+def zipEachFast {α : Type u} [Storage α] {β : Type v} [Storage β] (leading : Shape)
+    {leftShape rightShape : Shape} (outShape : Shape)
+    (f : Tensor α leftShape → Tensor α rightShape → Tensor β outShape)
+    (left : Tensor α (leading ++ leftShape)) (right : Tensor α (leading ++ rightShape)) :
+    Tensor β (leading ++ outShape) :=
+  mapEachFast (ι := Bool) (shapes := fun b => cond b leftShape rightShape) leading
+    (fun xs => f (xs true) (xs false)) fun b => match b with | true => left | false => right
+
+/-- Compiled code runs `zipEachFast` in place of `zipEach`. -/
+@[csimp] theorem zipEach_eq_zipEachFast : @zipEach = @zipEachFast := by
+  funext α _ β _ leading leftShape rightShape outShape f left right
+  unfold zipEach zipEachFast
+  rw [mapEach_eq_mapEachFast]
+  rfl
 
 end TorchLean.Tensor

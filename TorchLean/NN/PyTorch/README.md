@@ -44,6 +44,12 @@ builds the Lean modules here.
 - `python/torchlean/state.py` writes a `state_dict` bit for bit, as the words of each tensor, and
   `TorchLean.PyTorch.readState` and `TorchLean.PyTorch.loadStateDict` (`Import/State.lean`) read
   it.
+  `TorchLean.Checkpoint.Safetensors` (`Import/Safetensors.lean`) reads and writes the same states
+  as safetensors files, and its name maps (`Import/Names.lean`, rendered for each architecture and
+  convention by `Import/Conventions.lean`) read Hugging Face and Flax files of GPT-2, BERT and
+  LLaMA and MLX files of GPT-2 and LLaMA into TorchLean's models and write them back:
+  `scripts/lake.sh exe torchlean safetensors gpt2 DIR --tokens 464,3290` runs a Hugging Face
+  model directory.
   `TorchLean.PyTorch.linearLayers` (`Import.lean`) reads the linear layers of a state dict of
   nested JSON arrays, each tensor with `TorchLean.Json.tensorOf TorchLean.Json.finiteFloat`
   (`TorchLean/NN/Json.lean`).
@@ -54,7 +60,8 @@ builds the Lean modules here.
 ## Documentation
 
 [`docs/PYTORCH.md`](../../../docs/PYTORCH.md) is the reference: the capture, what each captured
-operator means, the ONNX reader, the export to PyTorch and the `state_dict` readers.
+operator means, the ONNX reader, the export to PyTorch and the `state_dict` readers;
+[`docs/SAFETENSORS.md`](../../../docs/SAFETENSORS.md) covers safetensors files and name maps.
 [`TorchLeanExamples/Interop/PyTorch`][examples] reads the `state_dict`s of an MLP, a CNN and a
 Transformer block. The site's page on
 [checking a captured computation](https://lean-dojo.github.io/TorchLean/examples/verify/) walks

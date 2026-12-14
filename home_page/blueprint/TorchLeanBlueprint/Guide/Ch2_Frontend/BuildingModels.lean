@@ -112,6 +112,12 @@ stored, and `bufferEffect` specifies how a training forward updates it. The fiel
 obligations: the dimensions compose, the configuration values are valid, and the forward program
 reads its state in the intended order.
 
+A layer that is simpler to write as a function on references does not need the structure spelled
+out. `nn.Layer.ofForward kind shapes init body` takes the state shapes, their initial tensors and
+the forward as a function of the state references and the input, and gives the layer, the same in
+both modes and without a buffer effect. A learned tensor that is not a weight of a library layer,
+such as Perceiver's latents or ConvNeXt's layer scale, is state of such a layer.
+
 For a linear layer from two inputs to one output, the state is a weight matrix and a bias vector:
 
 ```lean (name := bmTiny)

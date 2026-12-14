@@ -17,7 +17,10 @@ import TorchLean.NN.Data.Monad
 The `.npy` subset that TorchLean's native training examples use:
 
 - NumPy format versions 1.0 and 2.0,
-- little-endian `float32` and `float64` payloads (`<f4` and `<f8`),
+- little-endian `float32` and `float64` payloads (`<f4` and `<f8`), and the integer payloads
+  NumPy writes by default for indices and labels, `int64`, `int32` and `uint8` (`<i8`, `<i4`,
+  `|u1`), each element the `Float` of its value (exact up to `2 ^ 53` in magnitude, an `<i8`
+  element beyond that rounded to nearest),
 - C-order arrays, and Fortran-order arrays converted to C order when loaded whole,
 - decoding to one flat `FloatArray` in C order (`NPY.read`, `NPY.parse`), of the whole array or,
   with the option `leadingPrefix`, of the requested leading rows only, or to one `FloatArray` per
@@ -213,14 +216,22 @@ def headerLayout (tag : String) (bs : ByteArray) : Except String (Nat × Nat) :=
 reader of the element at byte offset `o`: `withDtypeLayout? descr k` is `k width read` for a
 supported `descr` and `none` otherwise. `elementBytes` and `rangeDecoder` read their dtype here.
 
-A `<f4` element is widened to the `Float` of the same value. The definition is substituted into
-its callers before compilation, so `k` is applied to constants in each branch. -/
+A `<f4` element is widened to the `Float` of the same value, and an integer element (`<i8`, `<i4`,
+`|u1`, two's complement for the signed ones) is the `Float` of its value, rounded to nearest only
+for an `<i8` element beyond `2 ^ 53` in magnitude. The definition is substituted into its callers
+before compilation, so `k` is applied to constants in each branch. -/
 @[macro_inline] def withDtypeLayout? {β : Type} (descr : String)
     (k : Nat → (ByteArray → Nat → Float) → β) : Option β :=
   if descr = "<f8" then
     some (k 8 fun bs o => Float.ofBits (Bytes.uint64LE bs o))
   else if descr = "<f4" then
     some (k 4 fun bs o => Float32.toFloat (Float32.ofBits (Bytes.uint32LE bs o)))
+  else if descr = "<i8" then
+    some (k 8 fun bs o => Float.ofInt (Bytes.uint64LE bs o).toInt64.toInt)
+  else if descr = "<i4" then
+    some (k 4 fun bs o => Float.ofInt (Bytes.uint32LE bs o).toInt32.toInt)
+  else if descr = "|u1" then
+    some (k 1 fun bs o => (bs.get! o).toNat.toFloat)
   else
     none
 

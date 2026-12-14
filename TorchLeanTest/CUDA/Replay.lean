@@ -83,16 +83,17 @@ def computeRead (input : FloatArray) (weight bias : Buffer) : IO (Buffer × Floa
   let w ← now (Buffer.add z (Buffer.relu z))
   pure (w, host)
 
-/-- `compute`, two host reads in a row (a segment without calls between them), a product that is
-an island returning a buffer and a flag, and a call on that buffer. -/
+/-- `compute`, two host reads in a row (a segment without calls between them), a product, a scalar
+guard on it (whether its largest magnitude is not finite), and a call on the product. -/
 def computeIslands (input : FloatArray) (weight bias : Buffer) :
     IO (Buffer × FloatArray × FloatArray × Bool) := do
   let z ← compute input weight bias
   let host ← Buffer.toFloatArrayIO z
   let again ← Buffer.toFloatArrayIO z
-  let (product, recover) ← now (Buffer.scaledBmm false z z 1 1 1000 1 0 1 0.5)
+  let product ← now (Buffer.bmm false z z 1 1 1000 1 0 1)
+  let overflow ← now (Buffer.isMaxAbsNonfinite product)
   let w ← now (Buffer.add product product)
-  pure (w, host, again, recover)
+  pure (w, host, again, overflow)
 
 /-- `compute` and whether its result's largest magnitude is not finite, a scalar guard. -/
 def computeLargest (input : FloatArray) (weight bias : Buffer) : IO (Buffer × Bool) := do
@@ -160,9 +161,9 @@ def compareIslands (replay : Replay) (weight : Buffer) (step : ℕ) (cancel : Bo
   pure (stands && (← bits w, host h, host h', flag) == expected)
 
 /-- Train three Adam steps of an attention layer, with replays on or off, on batches whose second
-has entries of order `10^-25`: the products' guard sees tiny operands there, so a replay recorded
-on the first batch misses on the second and the step runs again as usual. The parameter bits, the
-loss, and the replayed regions that missed. -/
+has entries of order `10^-25`: the products' range flags are set there, and their exact recovery
+runs on the device, so a replay recorded on the first batch replays the second with no guard to
+miss. The parameter bits, the loss, and the replayed regions that missed. -/
 def trainTiny (replay : Bool) : IO (Array UInt64 × UInt64 × ℕ) := do
   let layer : nn.Builder (nn.Sequential [4, 8] [4, 8]) :=
     nn.multiheadAttention { headCount := 2, headWidth := 4 } (sequenceLength := 4) (modelWidth := 8)
@@ -313,6 +314,44 @@ def runReuse : IO Unit := do
   IO.println "replay: values give their memory back inside the graphs, and a region holding one \
     longer than recorded goes on eagerly with the bits of the calls run one by one: ok"
 
+/-- The first-replay check holds the values its calls still need, not every value of its region:
+a region of 48 doublings of a buffer of `2 ^ 20` binary64 values, each step releasing the value
+before it, checked on its first replay (the suite runs with `Replay.setCheck` on), allocates at its
+peak at most 8 such buffers more than before the region, where holding every value until the end
+of the check would take 48. The check also passes, with the bits of the calls run one by one. -/
+def checkCheckMemory : IO Unit := do
+  let n := 2 ^ 20
+  let chain (x : Buffer) : IO Buffer := do
+    let mut y ← now (Buffer.add x x)
+    for _ in [1:48] do
+      let z ← now (Buffer.add y y)
+      Buffer.release y
+      y := z
+    pure y
+  let input ← Buffer.ofFloatArrayIO (values n fun i => i.toFloat * 1e-9)
+  let expected ← bits (← chain input)
+  let replay ← Replay.new
+  -- The first region records and captures, the second is the first replay, which is checked.
+  replay.begin
+  let first ← chain input
+  discard replay.finish
+  Buffer.release first
+  let before ← MemoryStats.read
+  resetPeakMemoryStats
+  replay.begin
+  let second ← chain input
+  let stands ← replay.finish
+  let after ← MemoryStats.read
+  let s ← replay.stats
+  let extra := after.peakAllocatedBytes.toNat - before.allocatedBytes.toNat
+  unless stands && s.checked == 1 && (← bits second) == expected do
+    throw <| IO.userError s!"replay: a checked chain of releases differs: {repr s}"
+  unless extra ≤ 8 * 8 * n do
+    throw <| IO.userError s!"replay: the first-replay check of 48 steps of {8 * n} bytes peaked \
+      {extra} bytes above the allocation before it"
+  IO.println s!"replay: the first-replay check of a chain of 48 values of {8 * n} bytes peaked \
+    {extra} bytes above the allocation before it, at most 8 values: ok"
+
 /-- Two threads write settings at once, released together `rounds` times: one turns strict
 deterministic mode on, which turns cuDNN benchmarking off, and the other asks for benchmarking,
 which deterministic mode rejects. One write after the other never leaves both on; writes that
@@ -359,6 +398,7 @@ def checkSettingWriters (rounds : Nat := 200000) : IO Unit := do
 /-- Run every check of this file. -/
 def run : IO Unit := do
   checkSettingWriters
+  checkCheckMemory
   let weight ← Buffer.ofFloatArrayIO (values 1000 fun i => Float.cos (i.toFloat * 0.013))
   let replay ← Replay.new
   let mut same := true
@@ -443,7 +483,7 @@ def run : IO Unit := do
       graphs is held differs or miscounts its memory: {repr split}, {repr resplit}"
   IO.println s!"replay: a replay that captures again while a result of its earlier graphs is \
     held holds {resplit.deviceBytes} bytes on the device, as at its first capture: ok"
-  -- Two reads in a row and a product whose guard reads a flag; a region cancelled after them.
+  -- Two reads in a row, a product and a guard on it; a region cancelled after them.
   let several ← Replay.new
   let mut same' := true
   for step in [0:4] do
@@ -456,10 +496,11 @@ def run : IO Unit := do
   unless same' && cancelled && after && after' && islands'.records == 2 &&
       islands'.replays == 4 && islands'.divergences == 0 do
     throw <| IO.userError s!"replay: a region with several islands differs: {repr islands'}"
-  IO.println "replay: regions with consecutive host reads and a guarded product, one of them \
-    cancelled, have the bits of the calls run one by one: ok"
+  IO.println "replay: regions with consecutive host reads, a product and a guard on it, one of \
+    them cancelled, have the bits of the calls run one by one: ok"
   -- A guard that comes out otherwise than recorded: the replay returns the recorded flag, and its
-  -- end says that the region does not stand. Entries of 10^30 make the product overflow binary32.
+  -- end says that the region does not stand. Entries of 10^30 make the product overflow binary32,
+  -- so its largest magnitude is infinite.
   let huge := values 1000 fun _ => 1e30
   let bias ← biasOf 7
   let (_, _, _, overflow) ← computeIslands huge weight bias
@@ -492,14 +533,15 @@ def run : IO Unit := do
   unless finite && overflows && !recordedLargest && !standsLargest &&
       (← largest.stats).misses == 1 do
     throw <| IO.userError s!"replay: a scalar guard went wrong: {repr (← largest.stats)}"
-  -- A trainer whose replay misses reruns the step's gradient as usual.
+  -- Attention's range recovery is decided on the device: a replay recorded where no product is
+  -- flagged replays a step whose products are flagged, with the bits of training without replays.
   let (eager, eagerLoss, _) ← trainTiny false
   let (replayed, replayedLoss, misses) ← trainTiny true
-  unless eager == replayed && eagerLoss == replayedLoss && 0 < misses do
-    throw <| IO.userError s!"replay: a trainer step after a missed guard differs \
+  unless eager == replayed && eagerLoss == replayedLoss && misses == 0 do
+    throw <| IO.userError s!"replay: a training step with flagged products differs or missed \
       ({misses} misses)"
-  IO.println s!"replay: a missed scalar guard is caught, and a training step whose replay missed \
-    runs again with the bits of training without replays ({misses} misses): ok"
+  IO.println s!"replay: a missed scalar guard is caught, and a training step whose products are \
+    flagged replays with the bits of training without replays ({misses} misses): ok"
   -- Five steps of one key: the first records and captures, and each of the other four replays,
   -- the first replay checked against its calls run one by one, none going on eagerly or missing a
   -- guard, and the replay still holds its graphs. Graph launches alone would not tell: a step

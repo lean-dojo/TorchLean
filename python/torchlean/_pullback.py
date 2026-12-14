@@ -13,14 +13,20 @@ result of B that the graph reads. F''s arguments are those the formula determine
 
 * an argument of F that the formula passes to B is B's argument there;
 * a result of F (`result1`, the means of `native_layer_norm`) must be that result of a call of F in
-  the graph, or the call itself where F has one Tensor result (`sigmoid`), whose other arguments
-  (`eps`) F' takes, and that call's arguments must agree with B's;
+  the graph, read through aliases and `detach`, or the call itself where F has one Tensor result
+  (`sigmoid`), whose other arguments (`eps`) F' takes, and that call's arguments must agree with
+  B's. The call may be of F's functional variant (`_native_batch_norm_legit_functional`), which is
+  then F', and B may read an argument F writes (running statistics) at a later value of it, a
+  result of that or a later functional call;
 * a tensor that the formula reads only by its sizes (`bias->sym_sizes()`, `weight.sym_size(0)`)
   or not at all is zero, of those sizes or of B's result at its position, or absent where B has no
-  result there and F allows it;
+  result there and F allows it. An optional one read only by its sizes is absent when the
+  formula's output mask (`grad_input_mask`) leaves its own result out, as for a convolution
+  without a bias, whose sizes are `[0]`; `Tensor()` in a formula is an absent tensor;
 * any other argument the formula leaves open takes F's default, or, for an integer list of fixed
   length (`_adaptive_avg_pool2d`'s `output_size`), the one window of the cotangent's shape at which
-  F's result has the cotangent's shape. B's value cannot depend on an argument it does not read.
+  F's result has the cotangent's shape, or, for a number without a default (`threshold`'s
+  `value`), 0. B's value cannot depend on an argument it does not read.
 
 A formula argument of another form (an arithmetic expression, a literal B's argument does not
 equal) keeps that formula from applying. F''s differentiated tensors are read through
@@ -49,7 +55,53 @@ from ._fx import _is_getitem, _node_shape, _target_name
 # Backward operators that are another backward operator at fixed arguments.
 _SPECIALIZED = {'aten.embedding_dense_backward.default': ('aten.embedding_backward.default',
                                                           {'sparse': False})}
-_ALIASES = ('aten.alias.default', 'aten.clone.default', 'aten.lift_fresh_copy.default')
+# Operators whose result is their first operand's value. `detach` cuts autograd's edge, not the
+# value: a joint graph reads a forward call's saved statistics through it.
+_ALIASES = ('aten.alias.default', 'aten.clone.default', 'aten.lift_fresh_copy.default',
+            'aten.detach.default')
+
+
+def _versions(value):
+    # `value` and the earlier values of the argument it is the new value of, back through calls of
+    # functional variants (`_functional`): result j of one past F's results is the new value of
+    # F's j-th written argument.
+    found = [value]
+    while True:
+        value = _root(value)
+        if not (isinstance(value, torch.fx.Node) and _is_getitem(value) and
+                isinstance(value.args[0], torch.fx.Node) and
+                isinstance(value.args[0].target, torch._ops.OpOverload)):
+            return found
+        call, j = value.args
+        name = call.target._schema.name.split('::')[-1]
+        if not name.endswith('_functional'):
+            return found
+        base = getattr(torch.ops.aten, name.removesuffix('_functional'), None)
+        overload = call.target._overloadname
+        if base is None or overload not in base.overloads():
+            return found
+        schema = getattr(base, overload)._schema
+        written = [k for k, a in enumerate(schema.arguments)
+                   if a.alias_info is not None and a.alias_info.is_write]
+        position = j - len(schema.returns)
+        if not 0 <= position < len(written):
+            return found
+        value = _bound(call, call.target._schema)[schema.arguments[written[position]].name]
+        found.append(value)
+
+
+def _functional(forward):
+    # The functional variant torch's functionalization writes for an F that writes to its
+    # arguments (`_native_batch_norm_legit_functional` of `_native_batch_norm_legit`): F's
+    # arguments, F's results, then the written arguments' new values in order. None for an F that
+    # writes nothing or has no such variant.
+    if not any(a.alias_info is not None and a.alias_info.is_write
+               for a in forward._schema.arguments):
+        return None
+    packet = getattr(torch.ops.aten, forward._schema.name.split('::')[-1] + '_functional', None)
+    overload = forward._overloadname
+    return getattr(packet, overload, None) if packet is not None and \
+        overload in packet.overloads() else None
 
 
 def pullback(outputs, inputs, cotangents, input=0):
@@ -150,6 +202,9 @@ def _expression(text, names):
         return ('size', match[1], int(match[2]))
     if text in ('true', 'false'):
         return ('literal', text == 'true')
+    if text == 'Tensor()':
+        # An undefined tensor: B's optional tensor argument is absent.
+        return ('literal', None)
     if re.fullmatch(r'-?\d+', text):
         return ('literal', int(text))
     if match := re.fullmatch(r'\{\{([-\d,\s]*)\}\}', text):
@@ -306,7 +361,7 @@ def _resolve(names, outputs, bound, forward, differentiated, expressions):
     differs, or the reason the formula does not apply."""
     if len(expressions) > len(names):
         return f'its formula passes {len(expressions)} arguments'
-    arguments, cotangents, results, sizes, size = {}, {}, {}, {}, []
+    arguments, cotangents, results, sizes, size, mask = {}, {}, {}, {}, [], None
     for name, expression in zip(names, expressions):
         given, tag = bound[name], expression[0]
         if tag == 'opaque':
@@ -325,28 +380,39 @@ def _resolve(names, outputs, bound, forward, differentiated, expressions):
             sizes[expression[1]] = given
         elif tag == 'size':
             size.append((expression[1], expression[2], given))
+        elif tag == 'mask':
+            mask = given
     if not cotangents or not all(isinstance(c, torch.fx.Node) for c in cotangents.values()):
         return 'its cotangents are not tensors'
     schema = forward._schema
     if results:
         # The result of a call of an F with one Tensor result is the call, and result k of any
-        # other F's call is getitem(call, k).
+        # other F's call is getitem(call, k), read through aliases. The call may be of F's
+        # functional variant, which then is F': its results start with F's.
         single = len(schema.returns) == 1 and isinstance(schema.returns[0].type, torch.TensorType)
+        functional = _functional(forward)
         calls = set()
         for k, given in results.items():
+            given = _root(given)
             call = given if single and k == 0 else given.args[0] if \
                 isinstance(given, torch.fx.Node) and _is_getitem(given) and given.args[1] == k \
                 else None
-            if not (isinstance(call, torch.fx.Node) and call.target is forward):
+            if not (isinstance(call, torch.fx.Node) and call.target in (forward, functional)):
                 return f'its result {k} is not result {k} of a call of {forward}'
             calls.add(call)
         if len(calls) != 1:
             return f'its results are those of several calls of {forward}'
-        call = _bound(calls.pop(), schema)
+        call = calls.pop()
+        forward = call.target
+        call = _bound(call, forward._schema)
         for name, given in arguments.items():
-            if not _same(given, call[name]):
+            # B may read an argument that F writes (batch norm's running statistics) at a later
+            # value of it, a result of this or a later call of a functional variant.
+            if not any(_same(value, call[name]) for value in _versions(given)):
                 return f'its {name} is not that of the call of {forward} whose results it reads'
+            arguments[name] = call[name]
         arguments = {**call, **arguments}
+        schema = forward._schema
     dtype = _value(cotangents[min(cotangents)]).dtype
     for argument in schema.arguments:
         name = argument.name
@@ -354,7 +420,13 @@ def _resolve(names, outputs, bound, forward, differentiated, expressions):
             continue
         if _is_tensor(argument):
             at = differentiated.index(name) if name in differentiated else None
-            if name in sizes:
+            if name in sizes and isinstance(argument.type, torch.OptionalType) and \
+                    mask is not None and at is not None and at < len(mask) and not mask[at]:
+                # Read by its sizes only and its own derivative masked out: B's value does not
+                # depend on it, and it may be absent (the sizes `[0]` of a convolution without
+                # a bias), so F' takes none.
+                shape = None
+            elif name in sizes:
                 shape = sizes[name]
             elif at is not None and at < len(outputs) and outputs[at] is not None:
                 shape = list(outputs[at].shape)
@@ -372,6 +444,10 @@ def _resolve(names, outputs, bound, forward, differentiated, expressions):
             extents, count = _node_shape(cotangents[0]), int(argument.N)
             arguments[name] = _Windows([extents[k:k + count]
                                         for k in range(len(extents) - count + 1)])
+        elif isinstance(argument.type, torch.NumberType):
+            # A number without a default (threshold's `value`, which threshold_backward does not
+            # read): B's value does not depend on it, so F' takes 0.
+            arguments[name] = 0
         else:
             return f'its formula leaves {name} open'
     for name, k, given in size:
@@ -380,7 +456,7 @@ def _resolve(names, outputs, bound, forward, differentiated, expressions):
             _node_shape(held) if isinstance(held, torch.fx.Node) else None
         if extents is None or len(extents) <= k or extents[k] != given:
             return f'its size {given} is not extent {k} of {name}'
-    return arguments, cotangents
+    return arguments, cotangents, forward
 
 
 def _fits(forward, values, cotangents):
@@ -434,7 +510,7 @@ def _replace(graph, node):
     else:
         raise NotImplementedError(f'{name} is not imported: ' +
                                   ('; '.join(reasons) or 'no formula of derivatives.yaml applies'))
-    arguments, cotangents = resolved
+    arguments, cotangents, forward = resolved
     values = _chosen(name, forward, arguments, cotangents)
     with graph.inserting_before(node):
         inputs = []

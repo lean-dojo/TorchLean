@@ -42,7 +42,8 @@ def denseToHashMap {V : Type} (grads : Array (Option V)) : Std.HashMap Nat V :=
 Reverse-mode backpropagation from node `outId` with gradient `seed`, returning a `HashMap` of only
 the nodes that received gradients.
 
-On a CPU tape the seed defaults to the scalar `1`, as `loss.backward()` for a scalar loss. The
+On the eager CPU tape and on a lowered tape of tensors the seed defaults to the scalar `1`, as
+`loss.backward()` for a scalar loss. The
 default is elaborated only where the seed is omitted, so a caller that passes a seed needs no `One`
 instance, and on a tape of any other values the seed must be passed.
 
@@ -50,7 +51,10 @@ The sparse public form of `backwardDense`: the dense sweep runs first, and `dens
 drops the nodes that received no gradient.
 -/
 def backward {V : Type} [GradValue V] (t : Tape V) (outId : Nat)
-    (seed : V := by exact SomeTensor.ofTensor (Tensor.scalar 1)) :
+    (seed : V := by
+      first
+      | exact Value.ofTensor (Tensor.scalar 1)
+      | exact SomeTensor.ofTensor (Tensor.scalar 1)) :
     Result (Std.HashMap Nat V) := do
   let dense ← backwardDense (t := t) outId seed
   pure (denseToHashMap dense)

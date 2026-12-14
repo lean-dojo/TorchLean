@@ -98,7 +98,7 @@ def winningPiles : List Nat :=
 
 /-- UCT with `simulations` simulations and seed `seed` from `pile`: the move of the most visits. -/
 def uctMove (pile simulations seed : Nat) : Option (Fin 3) :=
-  let result := Search.run game { simulations } (Search.rolloutEvaluator game) pile seed
+  let result := Id.run (Search.run game { simulations } (Search.rolloutEvaluator game) pile seed)
   result.bestAction (game.legal pile)
 
 /-- The AlphaZero settings of this example: 25 simulations, 10 games and 20 updates of 32
@@ -108,10 +108,17 @@ def alphaZeroConfig : Search.AlphaZero.Config :=
     optimizer := optim.adam { lr := 3e-3 } }
 
 /-- The greedy move of `network` at `pile`: the legal move of the largest prior. -/
-def networkMove (network : Tensor Float [observationWidth] → Tensor Float [3] × Float)
-    (pile : Nat) : Option (Fin 3) :=
-  let (prior, _) := network (game.env.observe pile)
-  Search.argmaxLegal (game.legal pile) prior.getScalar
+def networkMove (network : Tensor Float [observationWidth] → IO (Tensor Float [3] × Float))
+    (pile : Nat) : IO (Option (Fin 3)) := do
+  let (prior, _) ← network (game.env.observe pile)
+  pure (Search.argmaxLegal (game.legal pile) prior.getScalar)
+
+/-- The greedy moves of `network` at every pile up to `startingPile` (`networkMove`), read once, as
+a function of the pile; `none` above `startingPile`. -/
+def networkMoves (network : Tensor Float [observationWidth] → IO (Tensor Float [3] × Float)) :
+    IO (Nat → Option (Fin 3)) := do
+  let moves ← (List.range (startingPile + 1)).toArray.mapM (networkMove network)
+  pure fun pile => moves[pile]?.join
 
 /-- The number of winning piles at which `move` is the winning move. -/
 def correctMoves (move : Nat → Option (Fin 3)) : Nat :=
@@ -163,7 +170,7 @@ def main (algorithm : Algorithm) (args : List String) : IO UInt32 := do
       | .uct => report "UCT" fun pile => uctMove pile options.updates 0
       | .alphaZero =>
           let (agent, curve) ← trainAlphaZero runtime options.updates
-          report "network" (networkMove (← agent.evaluate))
+          report "network" (← networkMoves agent.evaluate)
           curve.writeLog options.logDestination "AlphaZero Nim (TorchLean)"
             #[ s!"pile={startingPile}", s!"simulations={alphaZeroConfig.search.simulations}",
                s!"games={alphaZeroConfig.gamesPerIteration}",

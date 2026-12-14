@@ -6,6 +6,7 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.NN.Functional
 public import TorchLean.NN.Functional.Fourier
 public import TorchLean.Tensor.Constructors
 
@@ -36,7 +37,9 @@ namespace Fourier
 
 /--
 Full length-`n` spectrum of real rows, as real and imaginary parts: the stored bins of `rfft`,
-extended by conjugate symmetry (bin `n - k` is the conjugate of bin `k`).
+extended by conjugate symmetry (bin `n - k` is the conjugate of bin `k`). Each part reads its
+stored bins at the `n` bin indices along the frequency axis (`indexSelect`), so the index data is
+`n` entries whatever the row count.
 -/
 def fullSpectrum {batch n : Nat} (hn : 0 < n) (x : Ref (m := m) (α := α) [batch, n])
     (path : SpectralPath) :
@@ -50,26 +53,21 @@ def fullSpectrum {batch n : Nat} (hn : 0 < n) (x : Ref (m := m) (α := α) [batc
     Ops.apply
         (.indexAt (s := [batch, n / 2 + 1, 2]) ⟨2, Shape.AxisInBounds.proof⟩
           ⟨1, by change 1 < 2; decide⟩) (packed, ())
-  let indices : Tensor (Fin (n / 2 + 1)) [n] := Id.run <|
-    Tensor.generateFlatM [n] fun k => do
-      have bound : k.val < n := by simpa using k.isLt
-      pure <| if h : k.val ≤ n / 2 then ⟨k.val, by omega⟩ else ⟨n - k.val, by omega⟩
-  -- Both parts are read at `indices` along axis 1, one gather each.
-  let selection := Op.gather
-    (Shape.selectDims [batch, n / 2 + 1] ⟨1, Shape.AxisInBounds.proof⟩)
-    (Shape.selectBatch [batch, n / 2 + 1] ⟨1, Shape.AxisInBounds.proof⟩ n)
-    (.select [batch, n / 2 + 1] ⟨1, Shape.AxisInBounds.proof⟩ n)
-  let binIndices := Ops.dataConst (m := m) (α := α)
-    (Tensor.map (fun tuple => tuple ⟨0, Nat.one_pos⟩)
-      (Tensor.selectIndices (s := [batch, n / 2 + 1]) ⟨1, Shape.AxisInBounds.proof⟩ indices))
-  let realFull : Ref (m := m) (α := α) [batch, n] ←
-    Ref.cast (m := m) (α := α)
-        (by rw [Shape.eraseAxes_selectBatch, List.append_nil]; rfl) <$>
-      Ops.apply selection (realPart, binIndices, ())
-  let imagFull : Ref (m := m) (α := α) [batch, n] ←
-    Ref.cast (m := m) (α := α)
-        (by rw [Shape.eraseAxes_selectBatch, List.append_nil]; rfl) <$>
-      Ops.apply selection (imagPart, binIndices, ())
+  let indices : Tensor (Fin (n / 2 + 1)) [n] := Tensor.ofFlatFn fun k =>
+    have bound : k.val < n := by simpa using k.isLt
+    if h : k.val ≤ n / 2 then ⟨k.val, by omega⟩ else ⟨n - k.val, by omega⟩
+  -- Both parts are read at `indices` along axis 1 (`indexSelect`, `n` indices, not one per
+  -- output entry), then the selected axis moves back after the rows.
+  let full (part : Ref (m := m) (α := α) [batch, n / 2 + 1]) :
+      m (Ref (m := m) (α := α) [batch, n]) := do
+    let selected : Ref (m := m) (α := α) [n, batch] ←
+      indexSelect (m := m) (α := α) (s := [batch, n / 2 + 1]) part ⟨1, Shape.AxisInBounds.proof⟩
+        indices
+    Ops.apply
+      (.permute (s := [n, batch]) (Shape.adjacentSwap [n, batch] 0)
+        (Shape.swapAdjacentAtDepth [n, batch] 0) (by tensor_shape)) (selected, ())
+  let realFull ← full realPart
+  let imagFull ← full imagPart
   let signs : Tensor α [n] := Tensor.ofFlatFn fun k =>
     if k.val ≤ n / 2 then 1 else -1
   let signRef ← Ops.const signs

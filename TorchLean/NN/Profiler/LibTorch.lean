@@ -120,12 +120,12 @@ tape node its result produced, and its event carries the static cost `work ()` (
 the bytes of a scalar `scalarBytes`, `0` when they are not known). On a device session
 (`device`) it measures device time under `Granularity.op` and `Granularity.native`. The thunks
 run only while the calling thread records into a capture with `Settings.ops`, `work` after the
-span's stop reading; otherwise this reads one reference (two while another thread records) and
-runs `action`. -/
+span's stop reading; otherwise this reads one native word (`anyActive`; also the registry while
+another thread records) and runs `action`. -/
 @[inline] def op {β : Type} (tag : String) (ins outs : List Port) (tags : Unit → Tags)
     (work : Unit → Op.Work) (action : IO β) (node : β → Option Nat) (device : Bool := false)
     (scalarBytes : Nat := 0) : IO β := do
-  if (← active.get) == 0 then return ← action
+  if !(← anyActive) then return ← action
   let some slot ← registered | action
   let settings := slot.capture.settings
   if !settings.ops then return ← action

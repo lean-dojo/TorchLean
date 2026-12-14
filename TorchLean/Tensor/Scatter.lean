@@ -432,6 +432,97 @@ theorem scatter_apply_of_not_includesSelf (reduce : ScatterOp) [ScatterOp.Scalar
   generalize List.filter _ _ = l
   cases l <;> rfl
 
+/-! ### The compiled scatter
+
+`scatter` folds every index position at every output entry, `O(|base| × |indices|)` steps.
+`scatterFast` groups the index positions by the tuple they hold once (`scatterBuckets`), so each
+output entry folds only the updates that land on it, in the same order. Its cost is
+`O(|indices| + |base| + |updates|)` steps, and compiled code runs it (`scatter_eq_scatterFast`),
+for every rule, scalar and index tensor. -/
+
+/-- The key of an index tuple: the row-major position of its coordinate. Distinct tuples have
+distinct keys (`tupleKey_injective`). -/
+def tupleKey {dims : List (Fin s.rank)} (a : Einops.AxisTuple s.extent dims) : Nat :=
+  (Shape.Coord.linearize ((Einops.AxisTuple.coordEquiv s.extent dims).symm a)).val
+
+/-- Distinct tuples have distinct keys. -/
+theorem tupleKey_injective {dims : List (Fin s.rank)} :
+    Function.Injective (tupleKey (s := s) (dims := dims)) := fun _ _ h =>
+  (Einops.AxisTuple.coordEquiv s.extent dims).symm.injective
+    (Shape.Coord.linearize_injective (Fin.ext h))
+
+/-- The positions of `indices` grouped by the key of the tuple they hold, each group in ascending
+order; a position holding `none` is in no group. -/
+def scatterBuckets {dims : List (Fin s.rank)} {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t) :
+    Std.HashMap Nat (List (Fin (Shape.size t))) :=
+  (List.finRange (Shape.size t)).foldr (fun i buckets =>
+    match indices (Shape.Coord.unlinearize i) with
+    | some a => buckets.insert (tupleKey a) (i :: buckets.getD (tupleKey a) [])
+    | none => buckets) ∅
+
+/-- The group of a tuple's key holds the positions of `indices` that hold the tuple, in ascending
+order. -/
+theorem scatterBuckets_getD {dims : List (Fin s.rank)} {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
+    (a : Einops.AxisTuple s.extent dims) :
+    (scatterBuckets indices).getD (tupleKey a) [] =
+      (List.finRange (Shape.size t)).filter fun i =>
+        decide (indices (Shape.Coord.unlinearize i) = some a) := by
+  unfold scatterBuckets
+  generalize List.finRange (Shape.size t) = l
+  induction l with
+  | nil => simp
+  | cons i l ih =>
+    rw [List.foldr_cons, List.filter_cons]
+    cases h : indices (Shape.Coord.unlinearize i) with
+    | none => simpa using ih
+    | some b =>
+      simp only
+      rw [Std.HashMap.getD_insert]
+      by_cases hb : b = a
+      · subst hb
+        simp [ih]
+      · have hk : (tupleKey b == tupleKey a) = false := by
+          simpa using fun he => hb (tupleKey_injective he)
+        simp [hk, ih, hb]
+
+/-- `scatter` with the updates that land on an entry read from `scatterBuckets`. -/
+def scatterFast (reduce : ScatterOp) [ScatterOp.Scalar reduce α] (base : Tensor α s)
+    (dims : List (Fin s.rank)) {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
+    (updates : Tensor α (t ++ s.eraseAxes dims)) : Tensor α s :=
+  let buckets := scatterBuckets indices
+  Tensor.ofCoordFn fun c =>
+    let update (i : Fin (Shape.size t)) :=
+      updates ((Shape.Coord.appendEquiv t (s.eraseAxes dims)).symm
+        (Shape.Coord.unlinearize i,
+          (Einops.AxisTuple.coordEquiv s.extent (s.otherAxes dims)).symm
+            fun k => Shape.Coord.get c ((s.otherAxes dims).get k)))
+    let landing := buckets.getD (tupleKey (s := s) (dims := dims)
+      fun k => Shape.Coord.get c (dims.get k)) []
+    if reduce.includesSelf then
+      landing.foldl (fun acc i => ScatterOp.Scalar.combine (op := reduce) acc (update i)) (base c)
+    else
+      match landing with
+      | [] => base c
+      | first :: rest =>
+        rest.foldl (fun acc i => ScatterOp.Scalar.combine (op := reduce) acc (update i))
+          (ScatterOp.Scalar.start (op := reduce) (update first))
+
+/-- Compiled code runs `scatterFast` in place of `scatter`. -/
+@[csimp] theorem scatter_eq_scatterFast : @scatter = @scatterFast := by
+  funext α _ s reduce _ base dims t indices updates
+  refine Tensor.ext fun c => ?_
+  unfold scatterFast
+  rw [Tensor.get_ofCoordFn]
+  simp only [scatterBuckets_getD]
+  cases hreduce : reduce.includesSelf
+  · rw [scatter_apply_of_not_includesSelf _ hreduce]
+    rfl
+  · rw [scatter_apply_of_includesSelf _ hreduce, foldl_ite_eq_filter]
+    rfl
+
 /-- A sum scatter that leaves out the base is the sum scatter with the base into the base reset to
 zero where an update lands, as PyTorch computes `include_self=False`. -/
 theorem scatter_sum_excludeSelf [Add α] [Zero α] (base : Tensor α s) (dims : List (Fin s.rank))
@@ -647,5 +738,170 @@ theorem scatterExtremumBackward_snd_of_none [Context α] (includeSelf : Bool) (y
     (scatterExtremumBackward includeSelf y base dims h indices updates g).2 u = 0 := by
   simp only [scatterExtremumBackward, Tensor.get_ofCoordFn,
     scatterBackwardUpdates_of_none _ dims h indices _ u hu, ite_self]
+
+/-! ### The compiled pullbacks
+
+The pullbacks of a replacement, a product and an extremum scan every index position at every
+entry: an update's overwrite check, its product of the other participants, a base entry's
+participation and its count of ties. Their fast forms read the positions that land on the entry
+from `scatterBuckets`, in the same order, so the cost is that of the positions that land there; a
+replacement's check reads only the last of them (`scatterLasts`), so it costs a lookup however many
+updates collide. Compiled code runs them (`scatterBackwardUpdates_eq_fast`,
+`scatterProdBackward_eq_fast`, `scatterExtremumBackward_eq_fast`). -/
+
+/-- `isScatterBaseParticipant` reads the bucket of the entry's tuple. -/
+theorem isScatterBaseParticipant_eq_buckets (includeSelf : Bool) (dims : List (Fin s.rank))
+    {t : Shape} (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t) (c : s.Coord) :
+    isScatterBaseParticipant includeSelf dims indices c =
+      (includeSelf || ((scatterBuckets indices).getD (tupleKey (s := s) (dims := dims)
+        fun k => Shape.Coord.get c (dims.get k)) []).isEmpty) := by
+  rw [scatterBuckets_getD, isScatterBaseParticipant]
+  congr 1
+  rw [Bool.eq_iff_iff]
+  simp [List.isEmpty_iff, List.filter_eq_nil_iff]
+
+/-- The last position of each group of `scatterBuckets`, by key: the largest position in it, so
+the position that a replacement keeps. -/
+def scatterLasts {dims : List (Fin s.rank)} {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t) : Std.HashMap Nat Nat :=
+  (scatterBuckets indices).map fun _ group => group.foldl (fun last j => max last j.val) 0
+
+/-- A list of positions lies at or below `p` exactly when the largest of them, folded from `0`,
+does. -/
+theorem foldl_max_le_iff {n : Nat} (l : List (Fin n)) (p : Fin n) :
+    decide (l.foldl (fun last j => max last j.val) 0 ≤ p.val) = l.all fun j => decide (j ≤ p) := by
+  have key : ∀ (l : List (Fin n)) (start : Nat),
+      l.foldl (fun last j => max last j.val) start ≤ p.val ↔ start ≤ p.val ∧ ∀ j ∈ l, j ≤ p := by
+    intro l
+    induction l with
+    | nil => intro start; simp
+    | cons j l ih =>
+      intro start
+      rw [List.foldl_cons, ih, Nat.max_le]
+      simp only [List.mem_cons, forall_eq_or_imp, Fin.le_def, and_assoc]
+  rw [Bool.eq_iff_iff, decide_eq_true_iff, List.all_eq_true, key]
+  simp
+
+/-- A position lies at or past the last position of a tuple's group exactly when every position of
+the group lies at or below it. -/
+theorem scatterLasts_getD_le {dims : List (Fin s.rank)} {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
+    (a : Einops.AxisTuple s.extent dims) (p : Fin (Shape.size t)) :
+    decide ((scatterLasts indices).getD (tupleKey a) 0 ≤ p.val) =
+      ((scatterBuckets indices).getD (tupleKey a) []).all fun j => decide (j ≤ p) := by
+  rw [← foldl_max_le_iff, scatterLasts, Std.HashMap.getD_map,
+    Std.HashMap.getD_eq_getD_getElem? (m := scatterBuckets indices)]
+  cases (scatterBuckets indices)[tupleKey a]? <;> rfl
+
+/-- `scatterBackwardUpdates` with a replacement's overwrite check read from `scatterLasts`: an
+update receives the upstream gradient when it is the last position of its bucket, so no later
+position overwrites it. The last positions are found once, so the check costs a lookup whatever the
+number of updates that collide. -/
+def scatterBackwardUpdatesFast [Zero α] (rule : ScatterOp) (dims : List (Fin s.rank))
+    (h : dims.Nodup) {t : Shape} (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
+    (g : Tensor α s) : Tensor α (t ++ s.eraseAxes dims) :=
+  match rule with
+  | .reduce op includeSelf => scatterBackwardUpdates (.reduce op includeSelf) dims h indices g
+  | .replace =>
+    let read := scatterBackwardUpdates (.reduce .sum) dims h indices g
+    let lasts := scatterLasts indices
+    Tensor.ofCoordFn fun u =>
+      let i := (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1
+      match indices i with
+      | none => 0
+      | some a =>
+          if decide (lasts.getD (tupleKey a) 0 ≤ (Shape.Coord.linearize i).val) then read u
+          else 0
+
+/-- Compiled code runs `scatterBackwardUpdatesFast` in place of `scatterBackwardUpdates`. -/
+@[csimp] theorem scatterBackwardUpdates_eq_fast :
+    @scatterBackwardUpdates = @scatterBackwardUpdatesFast := by
+  funext α _ s _ rule dims h t indices g
+  cases rule with
+  | reduce op includeSelf => rfl
+  | replace =>
+    refine Tensor.ext fun u => ?_
+    unfold scatterBackwardUpdatesFast
+    rw [Tensor.get_ofCoordFn]
+    cases hi : indices (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1 with
+    | none =>
+      dsimp only
+      rw [hi]
+      exact scatterBackwardUpdates_of_none .replace dims h indices g u hi
+    | some a =>
+      simp only [scatterLasts_getD_le, scatterBuckets_getD, List.all_filter]
+      unfold scatterBackwardUpdates
+      rw [Tensor.get_ofCoordFn]
+      simp only [hi, Bool.or_comm]
+
+/-- `scatterProdBackward` with each update's product of the other participants read from
+`scatterBuckets`. -/
+def scatterProdBackwardFast [Mul α] [Zero α] [One α] (base : Tensor α s)
+    (dims : List (Fin s.rank)) (h : dims.Nodup) {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
+    (updates : Tensor α (t ++ s.eraseAxes dims)) (g : Tensor α s) :
+    Tensor α s × Tensor α (t ++ s.eraseAxes dims) :=
+  let split := Shape.Coord.appendEquiv t (s.eraseAxes dims)
+  let buckets := scatterBuckets indices
+  (scatter (.reduce .prod) g dims indices updates,
+    Tensor.ofCoordFn fun u =>
+      let i := (split u).1
+      match indices i with
+      | none => 0
+      | some a =>
+        (buckets.getD (tupleKey a) []).foldl
+          (fun acc j =>
+            if j ≠ Shape.Coord.linearize i then
+              acc * updates (split.symm (Shape.Coord.unlinearize j, (split u).2))
+            else acc)
+          (scatterBackwardUpdates (.reduce .sum) dims h indices g u *
+            scatterBackwardUpdates (.reduce .sum) dims h indices base u))
+
+/-- Compiled code runs `scatterProdBackwardFast` in place of `scatterProdBackward`. -/
+@[csimp] theorem scatterProdBackward_eq_fast :
+    @scatterProdBackward = @scatterProdBackwardFast := by
+  funext α _ s _ _ _ base dims h t indices updates g
+  refine Prod.ext rfl (Tensor.ext fun u => ?_)
+  unfold scatterProdBackward scatterProdBackwardFast
+  simp only [Tensor.get_ofCoordFn]
+  cases hi : indices (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1 with
+  | none => simp
+  | some a =>
+    simp only [Option.isSome_some, ↓reduceIte, scatterBuckets_getD]
+    rw [foldl_ite_eq_filter, foldl_ite_eq_filter, List.filter_filter]
+    congr 1
+
+/-- `scatterExtremumBackward` with every scan over the index positions read from
+`scatterBuckets`. -/
+def scatterExtremumBackwardFast [Context α] (includeSelf : Bool) (y base : Tensor α s)
+    (dims : List (Fin s.rank)) (h : dims.Nodup) {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
+    (updates : Tensor α (t ++ s.eraseAxes dims)) (g : Tensor α s) :
+    Tensor α s × Tensor α (t ++ s.eraseAxes dims) :=
+  let split := Shape.Coord.appendEquiv t (s.eraseAxes dims)
+  let buckets := scatterBuckets indices
+  let landing (c : s.Coord) := buckets.getD (tupleKey (s := s) (dims := dims)
+    fun k => Shape.Coord.get c (dims.get k)) []
+  let participant (c : s.Coord) := includeSelf || (landing c).isEmpty
+  let share : Tensor α s := Tensor.ofCoordFn fun c =>
+    let rest := (Einops.AxisTuple.coordEquiv s.extent (s.otherAxes dims)).symm
+      fun k => Shape.Coord.get c ((s.otherAxes dims).get k)
+    let ties := (landing c).countP fun j =>
+        isExtremumTie (updates (split.symm (Shape.Coord.unlinearize j, rest))) (y c)
+    Algebraic.divNat (g c)
+      (if participant c && isExtremumTie (base c) (y c) then ties + 1 else ties)
+  let landed := scatterBackwardUpdates (.reduce .sum) dims h indices y
+  let shared := scatterBackwardUpdates (.reduce .sum) dims h indices share
+  (Tensor.ofCoordFn fun c =>
+      if participant c && isExtremumTie (base c) (y c) then share c else 0,
+    Tensor.ofCoordFn fun u => if isExtremumTie (updates u) (landed u) then shared u else 0)
+
+/-- Compiled code runs `scatterExtremumBackwardFast` in place of `scatterExtremumBackward`. -/
+@[csimp] theorem scatterExtremumBackward_eq_fast :
+    @scatterExtremumBackward = @scatterExtremumBackwardFast := by
+  funext α _ s _ includeSelf y base dims h t indices updates g
+  unfold scatterExtremumBackward scatterExtremumBackwardFast
+  simp only [isScatterBaseParticipant_eq_buckets, scatterBuckets_getD, List.countP_filter,
+    Bool.and_comm]
 
 end TorchLean.Tensor

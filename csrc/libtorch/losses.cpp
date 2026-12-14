@@ -111,8 +111,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_distill(
       return box(gradient ? no_entries(student_value)
                           : aten<"neg">(aten<"zeros">({}, options(student_value))));
     }
-    const auto x = aten<"reshape">(student_value, shape);
-    const auto t = aten<"reshape">(teacher_value, shape);
+    const auto x = torchlean::reshape(student_value, shape);
+    const auto t = torchlean::reshape(teacher_value, shape);
     const auto samples = x.numel() / shape[axis];
     const auto p = aten<"softmax.int">(t, axis, t.scalar_type());
     if (!gradient) {
@@ -157,19 +157,20 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_cross_entropy(
     if (element_count(shape) == 0) {
       return box(aten<"neg">(aten<"zeros">({}, options(logits_value))));
     }
-    const auto x = aten<"reshape">(logits_value, shape);
-    const auto weights = aten<"reshape">(target_value, shape);
+    const auto x = torchlean::reshape(logits_value, shape);
+    const auto weights = torchlean::reshape(target_value, shape);
     const auto total = aten<"neg">(aten<"sum">(weighted_log_softmax(x, weights, axis)));
     return box(mean ? divide_by_count(total, x.numel() / shape[axis]) : total);
   });
 }
 
-// The logits pullback and the target pullback.
+// The logits pullback (bit 0 of `need`) and the target pullback (bit 1); an unrequested one is an
+// empty buffer.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_cross_entropy_bwd(
     b_lean_obj_arg logits, b_lean_obj_arg target, b_lean_obj_arg seed,
-    b_lean_obj_arg dimensions, uint32_t axis, uint8_t mean) {
+    b_lean_obj_arg dimensions, uint32_t axis, uint8_t mean, uint32_t need) {
   TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_cross_entropy_bwd, logits, target, seed, dimensions,
-                       axis, mean);
+                       axis, mean, need);
   return invoke([&] {
     const auto shape = shape_array(dimensions);
     require(axis < shape.size(), "cross_entropy: class axis out of range");
@@ -184,31 +185,35 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_cross_entropy_bwd(
     if (element_count(shape) == 0) {
       return product(no_entries(logits_value), no_entries(target_value));
     }
-    const auto x = aten<"reshape">(logits_value, shape);
-    const auto weights = aten<"reshape">(target_value, shape);
-    const auto pivot = aten<"argmax">(x, axis, true);
-    const auto shifted = sub(x, aten<"gather">(x, axis, pivot));
-    const auto logp = sub(shifted, cross_entropy_normalizer(x, shifted, pivot, axis));
-    const auto probabilities = aten<"exp">(logp);
-    const auto upstream = aten<"neg">(weights);
-    // scatter.src with zeros, as scatter.value with 0 (see log_normalizer).
-    const auto others = aten<"scatter.src">(upstream, axis, pivot,
-                                            aten<"zeros">(pivot.sizes(), options(upstream)));
-    const auto regular = sub(upstream, aten<"mul.Tensor">(
-        probabilities, aten<"sum.dim_IntList">(upstream, {axis}, true)));
-    const auto diagonal = sub(
-        aten<"mul.Tensor">(aten<"neg">(aten<"expm1">(aten<"gather">(logp, axis, pivot))),
-                           aten<"gather">(upstream, axis, pivot)),
-        aten<"mul.Tensor">(aten<"gather">(probabilities, axis, pivot),
-                           aten<"sum.dim_IntList">(others, {axis}, true)));
-    // Each entry divided once by the number of samples when `mean`, as the spec's pullbacks.
-    const auto scattered = aten<"scatter.src">(regular, axis, pivot, diagonal);
-    const auto targets = aten<"neg">(weighted_log_softmax(x, aten<"expand_as">(g, x), axis));
+    const auto x = torchlean::reshape(logits_value, shape);
+    const auto weights = torchlean::reshape(target_value, shape);
     const auto samples = x.numel() / shape[axis];
-    const auto dx =
-        aten<"mul.Tensor">(mean ? divide_by_count(scattered, samples) : scattered, g);
-    const auto dt = mean ? divide_by_count(targets, samples) : targets;
-    return product(dx, dt);
+    const auto logits_gradient = [&] {
+      const auto pivot = aten<"argmax">(x, axis, true);
+      const auto shifted = sub(x, aten<"gather">(x, axis, pivot));
+      const auto logp = sub(shifted, cross_entropy_normalizer(x, shifted, pivot, axis));
+      const auto probabilities = aten<"exp">(logp);
+      const auto upstream = aten<"neg">(weights);
+      // scatter.src with zeros, as scatter.value with 0 (see log_normalizer).
+      const auto others = aten<"scatter.src">(upstream, axis, pivot,
+                                              aten<"zeros">(pivot.sizes(), options(upstream)));
+      const auto regular = sub(upstream, aten<"mul.Tensor">(
+          probabilities, aten<"sum.dim_IntList">(upstream, {axis}, true)));
+      const auto diagonal = sub(
+          aten<"mul.Tensor">(aten<"neg">(aten<"expm1">(aten<"gather">(logp, axis, pivot))),
+                             aten<"gather">(upstream, axis, pivot)),
+          aten<"mul.Tensor">(aten<"gather">(probabilities, axis, pivot),
+                             aten<"sum.dim_IntList">(others, {axis}, true)));
+      // Each entry divided once by the number of samples when `mean`, as the spec's pullbacks.
+      const auto scattered = aten<"scatter.src">(regular, axis, pivot, diagonal);
+      return aten<"mul.Tensor">(mean ? divide_by_count(scattered, samples) : scattered, g);
+    };
+    const auto target_gradient = [&] {
+      const auto targets = aten<"neg">(weighted_log_softmax(x, aten<"expand_as">(g, x), axis));
+      return mean ? divide_by_count(targets, samples) : targets;
+    };
+    return product((need & 1u) ? logits_gradient() : no_entries(logits_value),
+                   (need & 2u) ? target_gradient() : no_entries(target_value));
   });
 }
 

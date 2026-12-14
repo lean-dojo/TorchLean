@@ -164,25 +164,29 @@ A definition with implicit arguments, an instance argument and a default value:
 ```
 
 ```leanOutput langTrainerType (whitespace := lax)
-TorchLean.Trainer.create.{u} {Model : Type u} {σ τ : Shape}
-  [Trainer.ToModel Model σ τ] (model : Model)
+TorchLean.Trainer.create.{u} {Model : Type u} {σ τ : Shape} {indices : Option ℕ}
+  [Trainer.ToModel Model σ τ indices] (model : Model)
   (config : Trainer.Config σ τ :=
-    { objective := autograd.Model.Loss.mse }) :
-  Trainer σ τ config.target
+    { objective := autograd.Model.Loss.mse })
+  [Trainer.Accepts config.target indices] :
+  Trainer σ τ config.target indices
 ```
 
-The explicit argument is `(model : Model)` and the result is `Trainer σ τ config.target`. Lean
-infers the arguments in curly braces, including the shapes, and finds the `ToModel` instance in
-square brackets by instance search. That instance connects this model representation to the
-trainer. The `.{u}` is a universe parameter, which lets `Model` live in any universe.
+The explicit argument is `(model : Model)` and the result is `Trainer σ τ config.target indices`.
+Lean infers the arguments in curly braces, including the shapes, and finds the `ToModel` instance in
+square brackets by instance search. That instance connects this model representation to the trainer.
+The `.{u}` is a universe parameter, which lets `Model` live in any universe.
 
-The last argument has a default. The source writes it as `{}`, and Lean prints
+The configuration has a default. The source writes it as `{}`, and Lean prints
 `{ objective := autograd.Model.Loss.mse }` because the default of the `objective` field is a tactic,
 `by exact .mse`, which runs when `{}` is elaborated, while the other fields keep their declared
 default values. So `Trainer.create model` is a complete call, with mean squared error as the
-objective. The last index of the result, `config.target`, is what
+objective. The index `config.target` of the result is what
 the objective compares the output with: a tensor of the output's shape by default, or class
-indices when the configuration sets `target := .labels ...`.
+indices when the configuration sets `target := .labels ...`. The last index, `indices`, is what the
+model reads, which the `ToModel` instance fixes: `none` for a sequential model of a tensor, `some n`
+for a model of token ids in `Fin n`; the last instance argument, `Trainer.Accepts`, checks that the
+target suits that input.
 
 # Definitions
 

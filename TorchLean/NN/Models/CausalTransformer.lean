@@ -13,8 +13,9 @@ public import TorchLean.NN.Builder
 
 `Config` describes a GPT-style causal Transformer, and `Config.tokenShape`,
 `Config.vocabularyShape` and `Config.embeddingShape` give its tensor shapes for any batch shape.
-`body` builds the stack from token embeddings to the final LayerNorm, `fromEmbeddings` adds an
-affine vocabulary head and `oneHot` puts a one-hot token embedding in front.
+`body` builds the stack from token embeddings to the final LayerNorm and `fromEmbeddings` adds an
+affine vocabulary head; `indexed` (`CausalTransformer/LanguageModel.lean`) puts the token lookup
+in front, a model of token ids (`nn.IndexedModel`) that `Trainer.create` trains.
 
 The same configuration gives the LLaMA decoder (Touvron et al., 2023, Section 2.2) through options
 of the one attention and the one encoder layer: `rmsNorm` normalizes with RMSNorm before each branch
@@ -66,8 +67,9 @@ Configuration shared by TorchLean's GPT-style causal language models, all with t
 `embedding → learned positional embedding → (masked self-attention + FFN)×layerCount → LayerNorm`
 `→ linear`
 
-The configuration does not fix how token ids enter the model, so `oneHot`, `indexed` and
-`fromEmbeddings` share one Transformer width, depth and output vocabulary.
+The configuration does not fix how token ids enter the model, so `indexed` and `fromEmbeddings`
+(whose input is the embeddings, for example of soft token distributions through
+`Embedding.toSequential`) share one Transformer width, depth and output vocabulary.
 -/
 structure Config where
   /-- Number of token positions processed in one model invocation. Must be positive. -/
@@ -119,6 +121,10 @@ structure Config where
   rmsNorm : Bool := false
   /-- Gate the feed-forward networks, `TransformerEncoderLayer.Config.gatedFeedForward`. -/
   gatedFeedForward : Bool := false
+  /-- The epsilon of every normalization, in the blocks and at the end
+  (`TransformerEncoderLayer.Config.normEpsilon`): GPT-2's `layer_norm_epsilon`, LLaMA's
+  `rms_norm_eps`; by default `normalizationEpsilon` (`1e-5`). -/
+  normEpsilon : Rat := normalizationEpsilon
 deriving Repr
 
 /-- Transformer width implied by `headCount * headWidth`. -/
@@ -149,20 +155,20 @@ def layer (config : Config) : nn.TransformerEncoderLayer.Config :=
       keyValueHeadCount? := config.keyValueHeadCount?
       rope? := config.rope?
       rmsNorm := config.rmsNorm
-      gatedFeedForward := config.gatedFeedForward }
+      gatedFeedForward := config.gatedFeedForward
+      normEpsilon := config.normEpsilon }
 
 /--
 LLaMA-7B (Touvron et al., 2023, Table 2): 32 layers of 32 heads of width 128, the SwiGLU hidden
 width 11008 of the released model, 2048 positions and a vocabulary of 32000 tokens, with RMSNorm,
-RoPE, no learned positions and no attention biases. The feed-forward maps keep the biases of
-`nn.linear`, which start at zero, and the RMSNorm epsilon is `nn.rmsNorm`'s `1e-5` where Meta's code
-uses `1e-6`.
+RoPE, no learned positions and no attention biases, and the RMSNorm epsilon `1e-6` of Meta's code.
+The feed-forward maps keep the biases of `nn.linear`, which start at zero.
 -/
 def llama7B : Config :=
   { sequenceLength := 2048, vocabularySize := 32000, headCount := 32, headWidth := 128
     feedForwardWidth := 11008, layerCount := 32, activation := .silu
     attentionOutputBias := false, learnedPositions := false, rope? := some {}
-    rmsNorm := true, gatedFeedForward := true }
+    rmsNorm := true, gatedFeedForward := true, normEpsilon := 1e-6 }
 
 /-- Validate the hidden Transformer independently of its token-vocabulary boundary. -/
 def validateBody (config : Config) : Except String Unit := do
@@ -246,8 +252,10 @@ def body (config : Config) (batchShape : Shape := [])
           let builtNormalization ←
             if config.rmsNorm then
               nn.rmsNorm (batchShape ++ [config.sequenceLength]) (normalized := [modelWidth])
+                (eps := config.normEpsilon)
             else
               nn.layerNorm (batchShape ++ [config.sequenceLength]) (normalized := [modelWidth])
+                (eps := config.normEpsilon)
           let normalization :
               nn.Sequential
                 (config.embeddingShape batchShape)
@@ -283,37 +291,6 @@ def fromEmbeddings (config : Config) (batchShape : Shape := [])
             (config.vocabularyShape batchShape) := by
         simpa [Config.embeddingShape, Config.vocabularyShape] using builtOutputProjection
       pure (hidden >>> outputProjection)
-
-/--
-Build a GPT-2-style causal language model over one-hot tokens.
-
-The runnable GPT-2 examples share this constructor, and as an `nn.Builder` it composes with the
-other API-layer model builders.
--/
-def oneHot (config : Config) (batchShape : Shape := [])
-    : nn.Builder
-      (nn.Sequential
-        (config.vocabularyShape batchShape)
-        (config.vocabularyShape batchShape)) :=
-  match config.validate with
-  | .error message =>
-    pure <| nn.Sequential.invalid
-        (config.vocabularyShape batchShape) (config.vocabularyShape batchShape)
-        "CausalTransformer" message
-  | .ok () =>
-      let modelWidth := config.modelWidth
-      do
-        let builtTokenEmbedding ←
-          (nn.embedding config.vocabularySize modelWidth { weightInit := config.embeddingInit }).map
-            (·.toSequential (batchShape ++ [config.sequenceLength]))
-        let tokenEmbedding :
-            nn.Sequential
-              (config.vocabularyShape batchShape)
-              (config.embeddingShape batchShape) := by
-          simpa [modelWidth, Config.vocabularyShape, Config.embeddingShape, Config.modelWidth] using
-            builtTokenEmbedding
-        let body ← fromEmbeddings config batchShape
-        pure (tokenEmbedding >>> body)
 
 end CausalTransformer
 end nn

@@ -892,7 +892,7 @@ def runStorage (R : Machine) (i : Nat) (d : Option DType) {ins outs : List Port}
   letI := R.storageAt d
   do
   let some f := o.storageForward? |
-    throw s!"IR: step {i} ({(Op.encode ⟨_, _, o⟩).tag}): no arithmetic at {repr d} \
+    throw s!"IR: step {i} ({o.tag}): no arithmetic at {repr d} \
       and no rule without arithmetic"
   o.check
   let xs ← Port.Values.ofErased ins inputs
@@ -927,7 +927,7 @@ def runOp (R : Machine) (P : Payload R) (earlier : Array (List (Value R))) (i : 
           letI := R.capabilities e
           do
           let _ ← o.checkedRule (α := R.Carrier e)
-            s!"IR: step {i} ({(Op.encode ⟨_, _, o⟩).tag}): no rule at {e}"
+            s!"IR: step {i} ({o.tag}): no rule at {e}"
           o.invoke (pure inputs)
       | none => runStorage R i (some e) o inputs
   | none, ⟨_, _, o⟩ => do
@@ -982,7 +982,7 @@ def step (R : Machine) (P : Payload R) (args : Array (Value R))
       let inputs ← refs.toList.mapM read
       let gs ← cotangents.toList.mapM (·.toList.mapM read)
       let some ctx := R.arithmetic e |
-        throw s!"IR: step {i} ({(Op.encode ⟨_, _, o⟩).tag}): a pullback without arithmetic at {e}"
+        throw s!"IR: step {i} ({o.tag}): a pullback without arithmetic at {e}"
       letI := R.storage e
       letI := ctx
       letI := R.capabilities e

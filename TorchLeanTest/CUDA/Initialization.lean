@@ -94,7 +94,7 @@ def check (α : Type) [Storage α] [Context α] [FromFloat α]
     { backend := .maintained .cuda } (α := α)
   same s!"Module objective {name}" reference
     (← packBits (← deviceValues (ScalarTrainer.state objective)))
-  let runner ← TorchLean.Trainer.Runner.instantiate built classLoss
+  let runner ← TorchLean.Trainer.Runner.instantiate (indices := none) built classLoss
     { backend := .maintained .cuda } (α := α)
   let runnerObjective := TorchLean.Trainer.Runner.objectiveModule runner
   same s!"trainer {name}" reference

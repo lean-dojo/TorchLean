@@ -15,11 +15,15 @@ half the mean squared boundary residual, and plain SGD runs 1500 steps (`pinn 30
 needs no Python, no download and no solution labels: the exact solution `1 - x²` appears only in
 the final report, which compares it with the prediction at seven points. In a CPU run the
 objective falls from `2.324871` to `0.008627`, and the prediction at `x = -0.75` is `0.442554`
-against the exact `0.4375`. These residuals and errors are measured at the sample points only.
+against the exact `0.4375`; `pinn --device cuda` prints the same values. These residuals and errors
+are measured at the sample points only.
 
-`autograd.Model.derivative` computes the input derivatives, and `autograd.Model.derivativeBackward`
-pulls the equation residual back through the second input derivative to every parameter. Both take
-any input directions and any derivative order.
+The objective is one program: `autograd.Model.jetRef` gives the field and its second input
+derivative at the collocation points as operations of the session that runs it, and
+`nn.ObjectiveModule` differentiates the residual to every parameter by its ordinary backward pass.
+`--device cuda` runs all of it on the GPU. `jetRef` takes any input directions and any derivative
+order; `autograd.Model.derivative` and `derivativeBackward` compute the same derivatives on the
+host over dual scalars, the proved transforms that the tests compare it with.
 
 ## Building and using them
 

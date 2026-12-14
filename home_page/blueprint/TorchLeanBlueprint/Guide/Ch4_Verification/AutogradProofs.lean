@@ -846,9 +846,10 @@ environment and the differentiability hypothesis appear in its signature:
 #check @backwardDenseFrom_eq_fderiv
 ```
 ```leanOutput agLink (whitespace := lax)
-@backwardDenseFrom_eq_fderiv : ∀ {Δ : Type} {Γ ss : List TorchLean.Shape}
+@backwardDenseFrom_eq_fderiv : ∀ {Δ : Type} {Γ : List TorchLean.Shape}
+  {ss : TorchLean.SnocList TorchLean.Shape}
   (g : TorchLean.Tape.Graph Δ Γ ss)
-  (x : TorchLean.TensorPack ℝ Γ) (d0 : Δ) (seed : TorchLean.TensorPack ℝ (Γ ++ ss))
+  (x : TorchLean.TensorPack ℝ Γ) (d0 : Δ) (seed : TorchLean.TensorPack ℝ (Γ ++ ↑ss))
   (hg : g.toData.FDerivCorrectAt d0 x.toVec),
   (g.toData.toTape x d0).1.backwardDenseFrom seed.erase =
       Except.ok (g.toData.backpropAllCtx x d0 seed).erase ∧
@@ -1030,12 +1031,13 @@ positive epsilon.
 
 The recurrent models are proved the same way, on the graph recorded from the whole sequence.
 `TorchLean.TypedGraph.GraphM.KeepsSmooth.recurrentRun` says that running a cell over a sequence
-(`Recurrent.run`, which reads each row with `indexAt`, threads the state and stacks the hidden rows)
-keeps smoothness when one step of the cell does, at every length; `KeepsSmooth.rnnCell`,
-`KeepsSmooth.lstmCell` and `KeepsSmooth.gruCell` prove it for the Elman, LSTM and GRU cells, the
-last under both conventions. So `TorchLean.Recurrent.run.vjp_eq_fderiv` identifies the reverse pass
-of the recorded unroll, backpropagation through time, with the adjoint of the derivative of its
-hidden stream in the graph's inputs, at every initial state, sequence, environment and seed.
+(`Recurrent.run`, which reads the rows with `Ops.splitBatch`, threads the state and stacks the
+hidden rows) keeps smoothness when one step of the cell does, at every length;
+`KeepsSmooth.rnnCell`, `KeepsSmooth.lstmCell` and `KeepsSmooth.gruCell` prove it for the Elman,
+LSTM and GRU cells, the last under both conventions. So `TorchLean.Recurrent.run.vjp_eq_fderiv`
+identifies the reverse pass of the recorded unroll, backpropagation through time, with the
+adjoint of the derivative of its hidden stream in the graph's inputs, at every initial state,
+sequence, environment and seed.
 `TorchLean.TypedGraph.differentiableAt_unroll_of_keepsSmooth` takes the graph of one step instead,
 with transitions from its trace, the inputs and every node output, to the inputs of the next step:
 where each transition is differentiable at the trace it reads, the last trace is differentiable in

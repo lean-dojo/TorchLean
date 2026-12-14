@@ -152,8 +152,8 @@ def tokens (width : Nat) (s : Shape) (values : Array Nat) :
 
 /-! ## Models from reference functions -/
 
-/-- A one-layer model with state `shapes`, initialized to `init`, that runs `body` on its state
-and its input in both modes. -/
+/-- The one-layer model of `nn.Layer.ofForward`: state `shapes`, initialized to `init`, and a
+forward that runs `body` on its state and its input in both modes. -/
 def programLayer {σ τ : Shape} (kind : String) (shapes : List Shape)
     (init : TensorPack Float shapes)
     (body : ∀ {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m]
@@ -161,15 +161,7 @@ def programLayer {σ τ : Shape} (kind : String) (shapes : List Shape)
       Pack (Ref (m := m) (α := α)) shapes → Ref (m := m) (α := α) σ →
         m (Ref (m := m) (α := α) τ)) :
     nn.Sequential σ τ :=
-  nn.Sequential.fromLayer
-    { kind := kind
-      stateShapes := shapes
-      init := .ofTensors init
-      forward := fun _ {α} _ _ {m} _ _ =>
-        CurriedRef.curry (Ref := Ref (m := m) (α := α)) (ss := shapes ++ [σ])
-          (β := m (Ref (m := m) (α := α) τ)) fun args =>
-            let (ps, x) := Pack.unsnoc (F := Ref (m := m) (α := α)) (ss := shapes) (τ := σ) args
-            body ps x }
+  nn.Sequential.fromLayer (nn.Layer.ofForward kind shapes init body)
 
 /-- A pack of seeded `Float` tensors, the `k`-th from stream `seed + k`, scaled by `scale`. -/
 def seededPack (scale : Float) (seed : Nat) : (ss : List Shape) → TensorPack Float ss
@@ -184,23 +176,44 @@ def evaluate [Context β] {σ τ : Shape} (model : nn.Sequential σ τ)
     (state : TensorPack β model.stateShapes) (x : Tensor β σ) : Tensor β τ :=
   model.forwardState (m := Id) .eval state x
 
-/-- The output of `model` on `x` from `state` recorded on an eager tape on `device`, and the
-gradients of `⟪cotangent, output⟫` with respect to every state tensor and to `x`. -/
-def tapeGradients [Context β] [TensorTransfer β] {σ τ : Shape} (model : nn.Sequential σ τ)
-    (state : TensorPack β model.stateShapes) (x : Tensor β σ) (cotangent : Tensor β τ)
-    (device : Backend.Device := .cpu) :
-    IO (Tensor β τ × TensorPack β model.stateShapes × Tensor β σ) := do
+/-- The output of `forward` on `x` from `state` (each an input leaf that requires a gradient)
+recorded on a new eager session of `device`, and the gradients of `⟪cotangent, output⟫` with respect
+to every state tensor and to `x`, by the session's reverse sweep. -/
+def gradientsOn [Context β] [TensorTransfer β] {ss : List Shape} {σ τ : Shape}
+    (forward : Session β → Pack (fun s => TensorRef β s) ss → TensorRef β σ →
+      IO (TensorRef β τ))
+    (state : TensorPack β ss) (x : Tensor β σ) (cotangent : Tensor β τ)
+    (device : Backend.Device := .cpu) : IO (Tensor β τ × TensorPack β ss × Tensor β σ) := do
   let session ← Session.create (α := β) { backend := .maintained device }
   let refs ← Pack.mapM (m := IO) (F := fun s => Tensor β s) (G := fun s => TensorRef β s)
     (fun t => session.input t (requiresGrad := true)) state
   let input ← session.input x (requiresGrad := true)
-  let y ← (nn.Sequential.forwardState (m := SessionM β) (α := β) model .eval refs input).run
-    session
+  let y ← forward session refs input
   let value ← session.getValue y
   let grads ← session.backwardDenseAll y cotangent
   let stateGrads ← Pack.mapM (m := IO) (F := fun s => TensorRef β s) (G := fun s => Tensor β s)
     (fun r => Session.grad grads r) refs
   pure (value, stateGrads, ← Session.grad grads input)
+
+/-- The value of `f` on `x` on a new eager session of `device` and the input pullback of
+`cotangent` (`gradientsOn` with no state), as arrays. -/
+def pullback [Context β] [TensorTransfer β] {σ τ : Shape} (device : Backend.Device)
+    (f : TensorRef β σ → SessionM β (TensorRef β τ)) (x : Tensor β σ) (cotangent : Tensor β τ) :
+    IO (Array β × Array β) := do
+  let (value, _, grad) ← gradientsOn (ss := []) (fun session _ input => (f input).run session)
+    .nil x cotangent device
+  pure (Tensor.toArray value, Tensor.toArray grad)
+
+/-- The output of `model` on `x` from `state` recorded on an eager tape on `device`, and the
+gradients of `⟪cotangent, output⟫` with respect to every state tensor and to `x`
+(`gradientsOn`). -/
+def tapeGradients [Context β] [TensorTransfer β] {σ τ : Shape} (model : nn.Sequential σ τ)
+    (state : TensorPack β model.stateShapes) (x : Tensor β σ) (cotangent : Tensor β τ)
+    (device : Backend.Device := .cpu) :
+    IO (Tensor β τ × TensorPack β model.stateShapes × Tensor β σ) :=
+  gradientsOn (fun session refs input =>
+      (nn.Sequential.forwardState (m := SessionM β) (α := β) model .eval refs input).run session)
+    state x cotangent device
 
 /-- `t` plus `step` times the seeded direction `k`. -/
 def shift [Add β] [Mul β] [RatCast β] {s : Shape} (k : Nat) (step : β) (t : Tensor β s) :
@@ -315,25 +328,28 @@ def Report.describe (report : Report) : String :=
 /-! ## Training -/
 
 /-- The trainer of `fit`: `model` in binary64 on `device` with Adam at learning rate `0.05`. -/
-def fitTrainer {σ τ : Shape} (model : nn.Sequential σ τ)
-    (objective : autograd.Model.Loss τ (.value τ)) (device : Backend.Device := .cpu) :
-    TorchLean.Trainer σ τ :=
+def fitTrainer {M : Type 1} {σ τ : Shape} {indices : Option Nat} [Trainer.ToModel M σ τ indices]
+    (model : M) (objective : autograd.Model.Loss τ (.value τ)) (device : Backend.Device := .cpu) :
+    TorchLean.Trainer σ τ (.value τ) indices :=
   Trainer.create model
     { objective, optimizer := optim.adam { lr := 0.05 }, backend := .maintained device,
       precision := .binary64 }
 
 /-- Train `model` on `samples` on `device` with Adam at learning rate `0.05` for `steps` steps, one
 update per step on the batch of all the samples (`trainSession`). -/
-def fit {σ τ : Shape} (model : nn.Sequential σ τ) (objective : autograd.Model.Loss τ (.value τ))
-    (samples : Array (Sample.Supervised Float σ τ)) (steps : Nat := 200)
+def fit {M : Type 1} {σ τ : Shape} {indices : Option Nat} [Trainer.ToModel M σ τ indices]
+    (model : M) (objective : autograd.Model.Loss τ (.value τ))
+    (samples : Array (Sample.Supervised (Sample.Entry Float indices) σ τ Float))
+    (steps : Nat := 200)
     (device : Backend.Device := .cpu) : IO (Learned (fitTrainer model objective device)) :=
   trainSession (fitTrainer model objective device) samples steps
 
 /-- What two runs of one training are compared on: the final loss of `run`, its session's outputs
 on `samples`, in order, and its final parameters and buffers as binary64 values, tensor after
 tensor. -/
-def outcome {σ τ : Shape} {trainer : TorchLean.Trainer σ τ} (run : Learned trainer)
-    (samples : Array (Sample.Supervised Float σ τ)) :
+def outcome {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {trainer : TorchLean.Trainer σ τ target indices}
+    (run : Learned trainer) (samples : Array (target.Sample Float σ indices)) :
     IO (Float × Array (Tensor Float τ) × Array FloatArray) := do
   pure (run.after, ← samples.mapM (run.session.predict ·.input), ← run.session.stateValues)
 
@@ -380,7 +396,8 @@ def assertSameTraining {τ : Shape} (label : String)
 target's (`argmaxRows`), among the rows `(sample, row)` that `counted` keeps, and the number
 of rows kept. An error unless `classes` is the extent of the last axis of `τ`, `τ` has a row and
 there is one prediction per sample. -/
-def correctRows {σ τ : Shape} (classes : Nat) (samples : Array (Sample.Supervised Float σ τ))
+def correctRows {σ τ : Shape} {γ : Type} [Storage γ] (classes : Nat)
+    (samples : Array (Sample.Supervised γ σ τ Float))
     (predictions : Array (Tensor Float τ)) (counted : Nat → Nat → Bool) :
     Except String (Nat × Nat) := do
   unless τ.getLast? == some classes do
@@ -419,8 +436,10 @@ as its gradient, different on the two backends, and Adam turns noise far below `
 `lr · noise / ε`. Such parameters drift apart by far more than rounding without changing the
 model's outputs. For a model that has them, `parameters := false` compares the loss and the
 outputs, where every other parameter enters, and the parameter gap is reported. -/
-def compareOnCUDA {σ τ : Shape} (label : String) (model : nn.Sequential σ τ)
-    (objective : autograd.Model.Loss τ (.value τ)) (samples : Array (Sample.Supervised Float σ τ))
+def compareOnCUDA {M : Type 1} {σ τ : Shape} {indices : Option Nat}
+    [Trainer.ToModel M σ τ indices] (label : String) (model : M)
+    (objective : autograd.Model.Loss τ (.value τ))
+    (samples : Array (Sample.Supervised (Sample.Entry Float indices) σ τ Float))
     (parameters : Bool := true) (tolerance : Float := cudaTolerance) : IO (IO Unit) := do
   let cpu ← outcome (← fit model objective samples cudaSteps) samples
   pure do
@@ -434,8 +453,10 @@ def compareOnCUDA {σ τ : Shape} (label : String) (model : nn.Sequential σ τ)
 for `classes > 0`, the extent of the last axis of `τ`, `counted` keeps a row and every row it keeps
 is classified right (`correctRows`). Returns the check of `compareOnCUDA` with `parameters` and
 `tolerance` for the CUDA thread. -/
-def learn {σ τ : Shape} (label : String) (model : nn.Sequential σ τ)
-    (objective : autograd.Model.Loss τ (.value τ)) (samples : Array (Sample.Supervised Float σ τ))
+def learn {M : Type 1} {σ τ : Shape} {indices : Option Nat} [Trainer.ToModel M σ τ indices]
+    (label : String) (model : M)
+    (objective : autograd.Model.Loss τ (.value τ))
+    (samples : Array (Sample.Supervised (Sample.Entry Float indices) σ τ Float))
     (threshold : Float) (classes : Nat := 0) (counted : Nat → Nat → Bool := fun _ _ => true)
     (parameters : Bool := true) (tolerance : Float := cudaTolerance) : IO (IO Unit) := do
   let training ← fit model objective samples

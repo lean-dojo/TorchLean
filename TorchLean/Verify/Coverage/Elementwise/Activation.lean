@@ -8,6 +8,7 @@ module
 
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
 public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.NativeSlope -- shake: keep
+public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.NativeErf -- shake: keep
 public import TorchLean.Tensor.Op.Table.Rule
 
 /-!
@@ -19,7 +20,8 @@ the declaration it bounds.
 
 It imports the rules of the native recovered slope (`Roundoff/Rules/NativeSlope.lean`), which read
 the slope that the native backward of `Op.silu` and of the tanh `Op.gelu` recovers with
-`enclosedSlope?`.
+`enclosedSlope?`, and those of the native error function (`Roundoff/Rules/NativeErf.lean`), which
+read the native forward and backward of the exact `Op.gelu .none`.
 -/
 
 public section

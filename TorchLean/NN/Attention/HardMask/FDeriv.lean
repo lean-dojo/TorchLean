@@ -138,7 +138,7 @@ theorem Attention.dot_weightedValuesJVP {batch : Shape} {rows keys width : Nat}
     ac_rfl
   | dim n batch ih =>
     simp only [weightsFast, weightedValuesBackwardFast,
-      weightedValuesJVPFast]
+      weightedValuesJVPFast, Tensor.readArray_ofFn]
     simp only [List.cons_append, Tensor.dot_eq_inner, Tensor.inner_eq_sum_unstack,
       Tensor.unstack_stackLeading]
     simp_rw [← Tensor.dot_eq_inner]

@@ -47,7 +47,8 @@ signed zeros, infinities, NaNs, rounding ties and overflow. Generated custom com
 exercise the runtime compiler, scalar precision, lazy branches, sequential accumulation, empty
 tensors and checked native reads, and a binary16 kernel with a fused multiply-add runs on the CPU at
 binary16. The fused AdamW step is compared with the staged computation it replaces. Binary16 and
-bfloat16 buffers are compared with `Half` and `BFloat16` bit for bit.
+bfloat16 buffers are compared with `Half` and `BFloat16` bit for bit, and so are the count
+divisions of the maximum and average pullbacks at counts the formats cannot hold.
 -/
 
 @[expose] public section
@@ -215,10 +216,9 @@ def runActivationNumerics : IO Unit := do
     sigmoidDerivative sigmoidInputs sigmoidValues sigmoidSeeds
 
   let siluNode := fun s t id => Harness.CUDA.record t "silu" (.silu (s := s)) (id, ())
-  -- At the infinities the slope takes its limits `1` and `-0`, as `Activation.siluDeriv`
-  -- does.
+  -- At the infinities the formula gives the NaN of `∞ · 0`, as `Activation.siluDeriv` and PyTorch
+  -- do; the value is `+∞` at `+∞` and a NaN at `-∞`.
   let siluDerivative := fun (x : Float32) =>
-    if x.isInf then (if x > 0 then 1 else -0.0) else
     let z := Float.exp (-x.toFloat.abs)
     let d := 1 + z
     let gate := if x > 0 then 1 / d else z / d
@@ -296,6 +296,110 @@ def checkSixteenBitMean {α : Type} [Context α] (format : SixteenBit α)
     (LibTorch.Buffer.divCount buffer count.toUInt64)
   unless got == #[expected] do
     throw <| IO.userError s!"{format.name}: divCount of word {word} by {count} gives {got}"
+
+/-- The count paths of the maximum and average pullbacks divide by an exact count, rounded once
+(`Algebraic.divNat`), at a count of `n` participants that the format itself cannot hold: the
+pullback of the maximum of a fiber of `n` tied zeros (`Buffer.extremumAxisBackward`), of a scatter
+maximum whose base entry and `n - 1` updates tie at one position
+(`Buffer.scatterExtremumOuterBackward`), and the dilated average of one window of `n` ones and its
+pullback (`Buffer.avgPool`, `Buffer.avgPoolBackward`, the window path ATen does not take), whose
+sum the host adds in the format from zero (`Tensor.poolSum`). -/
+def checkSixteenBitCounts {α : Type} [Context α] (format : SixteenBit α) (n : Nat) :
+    IO Unit := do
+  let one := format.ofFloat 1
+  let share := format.toBits (Algebraic.divNat one n)
+  let zeros (k : Nat) := LibTorch.Buffer.ofFloatArrayIO ⟨Array.replicate k 0⟩ format.dtype
+  let g ← LibTorch.Buffer.ofFloatArrayIO ⟨#[1]⟩ format.dtype
+  let tied ← zeros n
+  let got ← downloadedWords format
+    (LibTorch.Buffer.extremumAxisBackward tied g 1 n.toUInt32 1 true)
+  unless got == Array.replicate n share do
+    throw <| IO.userError s!"{format.name}: the maximum's pullback over {n} ties gives \
+      {got.toList.take 3}, not {share}"
+  let base ← zeros 1
+  let (dx, dv) := LibTorch.Buffer.scatterExtremumOuterBackward base (← zeros (n - 1)) base g 1
+    #[0] (Array.replicate (n - 1) 0)
+  let gotBase ← downloadedWords format dx
+  let gotUpdates ← downloadedWords format dv
+  unless gotBase == #[share] && gotUpdates == Array.replicate (n - 1) share do
+    throw <| IO.userError s!"{format.name}: the scatter maximum's pullback over {n} ties gives \
+      {gotBase} and {gotUpdates.toList.take 3}, not {share}"
+  -- One window of `n` cells two apart: length `2 n - 1`, kernel `n`, dilation 2.
+  let length := 2 * n - 1
+  let ones ← LibTorch.Buffer.ofFloatArrayIO ⟨Array.replicate length 1⟩ format.dtype
+  let geometry := (#[length], #[n], #[1], #[0], #[0], #[2])
+  let (inSpatial, kernel, stride, padding, padHigh, dilation) := geometry
+  let sum := (List.replicate n one).foldl format.add (format.ofFloat 0)
+  let average := format.toBits (Algebraic.divNat sum n)
+  let gotAverage ← downloadedWords format
+    (LibTorch.Buffer.avgPool ones inSpatial kernel stride padding padHigh dilation 0 1)
+  let gotShares ← downloadedWords format
+    (LibTorch.Buffer.avgPoolBackward g inSpatial kernel stride padding padHigh dilation 0 1)
+  let zero := format.toBits (format.ofFloat 0)
+  let wantShares := (Array.range length).map fun i => if i % 2 == 0 then share else zero
+  unless gotAverage == #[average] && gotShares == wantShares do
+    throw <| IO.userError s!"{format.name}: the average of one window of {n} cells gives \
+      {gotAverage} and shares {gotShares.toList.take 3}, not {average} and {share}"
+
+/-- The binary32 scatter maximum's pullback at `2^29 - 1` updates (`base = #[0]`, `rest` the
+positions `0, ..., 2^29 - 2`), each tying the base entry at its own position: every count is `2`,
+inside the range the binary32 division is proved for, while the bound from the number of entries,
+`entries + 1 = 2^29`, is not, so the pullback divides by the largest count, read from the device,
+and every base entry and update gets half its cotangent. It holds about 20 GB on the device and
+12 GB on the host, so it runs only with `TORCHLEAN_LARGE_CHECKS=1`. -/
+def checkLargeCountBound : IO Unit := do
+  unless (← IO.getEnv "TORCHLEAN_LARGE_CHECKS") == some "1" do return
+  let n : Nat := 2 ^ 29 - 1
+  let x ← LibTorch.Buffer.fullIO n.toUInt32 1
+  let g ← LibTorch.Buffer.fullIO n.toUInt32 1
+  let rest := Array.range n
+  let y := LibTorch.Buffer.scatterExtremumOuter x x n.toUInt32 #[0] rest true
+  let (dx, dv) := LibTorch.Buffer.scatterExtremumOuterBackward x x y g n.toUInt32 #[0] rest
+  let dx ← LibTorch.Buffer.toFloatArrayIO dx
+  let dv ← LibTorch.Buffer.toFloatArrayIO dv
+  unless dx.size == n && dv.size == n && dx.data.all (· == 0.5) && dv.data.all (· == 0.5) do
+    throw <| IO.userError s!"the scatter maximum's pullback over {n} pairs of ties: \
+      {dx.data.toList.take 3} and {dv.data.toList.take 3}, not 0.5"
+  IO.println s!"  the scatter maximum's pullback over {n} pairs of ties gives each half"
+
+/-- The binary32 maximum's pullback along one axis of `2^29` entries, all `0` but the first and the
+last, which are `1` (`Buffer.extremumAxisBackward`): the count of the tie is `2`, inside the range
+the binary32 division is proved for, while the bound from the extent, `2^29`, is not, so the
+pullback divides by the largest count, read from the device, and the two maxima get half the
+cotangent each and every other entry `0`. It holds about 6 GB on the device and 8 GB on the host,
+so it runs only with `TORCHLEAN_LARGE_CHECKS=1`. -/
+def checkLargeAxisCountBound : IO Unit := do
+  unless (← IO.getEnv "TORCHLEAN_LARGE_CHECKS") == some "1" do return
+  let n : Nat := 2 ^ 29
+  let mut values : FloatArray := FloatArray.emptyWithCapacity n
+  for i in [0:n] do
+    values := values.push (if i == 0 || i == n - 1 then 1 else 0)
+  let x ← LibTorch.Buffer.ofFloatArrayIO values .float32
+  let g ← LibTorch.Buffer.ofFloatArrayIO ⟨#[1]⟩ .float32
+  let dx ← LibTorch.Buffer.toFloatArrayIO
+    (LibTorch.Buffer.extremumAxisBackward x g 1 n.toUInt32 1 true)
+  let mut others := 0
+  for i in [1:n - 1] do
+    if dx[i]! != 0 then others := others + 1
+  unless dx.size == n && dx[0]! == 0.5 && dx[n - 1]! == 0.5 && others == 0 do
+    throw <| IO.userError s!"the maximum's pullback along an axis of {n} entries with two maxima: \
+      {dx[0]!} and {dx[n - 1]!} at the maxima and {others} other nonzero entries, not 0.5, 0.5 \
+      and none"
+  IO.println s!"  the maximum's pullback along an axis of {n} entries gives each of two maxima half"
+
+/-- The binary32 maximum's pullback with no fiber (`outer` or `inner` zero) along an axis of
+`2^29` entries (`Buffer.extremumAxisBackward`): the bound from the extent is past the range the
+binary32 division is proved for, and the counts of no fiber have no largest one to read, so the
+pullback is the empty buffer. It allocates nothing, so it always runs. -/
+def checkEmptyAxisCountBound : IO Unit := do
+  let n : UInt32 := 2 ^ 29
+  let x ← LibTorch.Buffer.ofFloatArrayIO ⟨#[]⟩ .float32
+  for (outer, inner) in [((0 : UInt32), (1 : UInt32)), (1, 0)] do
+    let dx ← LibTorch.Buffer.toFloatArrayIO
+      (LibTorch.Buffer.extremumAxisBackward x x outer n inner true)
+    unless dx.size == 0 do
+      throw <| IO.userError s!"the maximum's pullback of no fiber along {n} entries (outer \
+        {outer}, inner {inner}) has {dx.size} entries, not none"
 
 /-- Buffers of one 16-bit dtype hold the format's words, and ATen's arithmetic on them is the host
 carrier's, bit for bit. -/
@@ -398,6 +502,12 @@ def checkSixteenBitBuffers : IO Unit := do
     checkSixteenBitMean half word count expected
   for (word, count, expected) in [(0x4781, 65536, 0x3f81), (0x4781, 65791, 0x3f81)] do
     checkSixteenBitMean bfloat word count expected
+  -- 2049 and 257 are the least counts past the formats' run of consecutive integers.
+  checkSixteenBitCounts half 2049
+  checkSixteenBitCounts bfloat 257
+  checkLargeCountBound
+  checkLargeAxisCountBound
+  checkEmptyAxisCountBound
 
 /-- The VJP kernels of `abs`, `relu`, `sqrt` and `tanh` in binary32 and binary64 and of `sigmoid`
 in binary32, bitwise with any two NaNs equal: `abs` multiplies `Context.sign x` (`x` itself at a
@@ -1457,7 +1567,7 @@ private def checkDropout : IO Unit := do
     let (t2, sampleId) := Tape.leaf t1 { shape := s, buffer := sample }
       (requiresGrad := false)
     let (t3, yId) ← Harness.CUDA.record t2 "dropout" (.dropout (s := s))
-      (xId, sampleId, Tensor.scalar p, ())
+      (xId, sampleId, .data (Tensor.scalar p), ())
     let y ← IO.ofExcept <| LibTorch.Tape.requireValue t3 yId s
     let seed : LibTorch.SomeBuffer :=
       { shape := s, buffer := ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk seeds) }
@@ -1496,7 +1606,7 @@ private def checkSelect : IO Unit := do
   let seed : LibTorch.SomeBuffer :=
     { shape := s, buffer := ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk seeds) }
   let (wantDx, wantDy) := Tensor.selectBackward condition (single seeds)
-  let (t3, zId) ← Harness.CUDA.record t2 "select" (.select (s := s)) (condition, xId, yId, ())
+  let (t3, zId) ← Harness.CUDA.record t2 "select" (.select (s := s)) (.data condition, xId, yId, ())
   let z ← IO.ofExcept <| LibTorch.Tape.requireValue t3 zId s
   unless Harness.isBitwiseEqual (← LibTorch.Buffer.toFloatArrayIO z).data
       (widen (Tensor.select condition (single xs) (single ys))) (anyNaN := true) do
@@ -1508,7 +1618,7 @@ private def checkSelect : IO Unit := do
   unless Harness.isBitwiseEqual ((← Harness.CUDA.cudaGrad (s := s) grads yId).to (Array Float))
       (widen wantDy) (anyNaN := true) do
     throw <| IO.userError "select pullback to the second value"
-  let (t4, wId) ← Harness.CUDA.record t2 "select" (.select (s := s)) (condition, xId, xId, ())
+  let (t4, wId) ← Harness.CUDA.record t2 "select" (.select (s := s)) (.data condition, xId, xId, ())
   let grads ← IO.ofExcept <| Tape.backwardDenseAll (t := t4) wId seed
   unless Harness.isBitwiseEqual ((← Harness.CUDA.cudaGrad (s := s) grads xId).to (Array Float))
       (widen (wantDx + wantDy)) (anyNaN := true) do
@@ -1567,11 +1677,11 @@ private def checkHyperbolic : IO Unit := do
   let g : Tensor Float [6] := [1, -2, 0.5, 3, -1, 1e-300]
   for (label, op) in [("sinh", Op.sinh (s := [6])), ("cosh", Op.cosh (s := [6]))] do
     let (cpu1, cpuInput) :=
-      Tape.leaf (t := (Tape.empty : Tape (SomeTensor Float))) (.ofTensor x)
+      Tape.leaf (t := (Tape.empty : Tape (Tape.Value Float))) (.ofTensor x)
     let (cpu2, cpuOutput, _) ← IO.ofExcept <| Tape.apply cpu1 label op (cpuInput, ())
     let cpuValue ← Harness.CUDA.cpuValue (s := [6]) cpu2 cpuOutput
     let cpuGrads ← IO.ofExcept <|
-      Tape.backwardDenseAll (V := SomeTensor Float) (t := cpu2) cpuOutput (.ofTensor g)
+      Tape.backwardDenseAll (V := Tape.Value Float) (t := cpu2) cpuOutput (.ofTensor g)
     let cpuGrad ← Harness.CUDA.cpuGrad (s := [6]) cpuGrads cpuInput
     let xBuffer ← LibTorch.Buffer.ofFloatArrayIO (x.to FloatArray) .float64
     let gBuffer ← LibTorch.Buffer.ofFloatArrayIO (g.to FloatArray) .float64
@@ -1622,12 +1732,12 @@ AdamW step with its staged computation. -/
   let eps : Float := 1e-6
 
   -- CPU tape
-  let t0 : Tape (SomeTensor Float) := Tape.empty
+  let t0 : Tape (Tape.Value Float) := Tape.empty
   let (t1, aId) := Tape.leaf (t := t0) (.ofTensor a) (name := some "a")
   let (t2, bId) := Tape.leaf (t := t1) (.ofTensor b) (name := some "b")
   let (t3, u1, _) ← IO.ofExcept (Tape.apply t2 "add" (Op.add (s := s)) (aId, bId, ()))
   let (t4, u2, _) ← IO.ofExcept <|
-    Tape.apply t3 "scale" (Op.scale (s := s)) (aId, Tensor.scalar scaleC, ())
+    Tape.apply t3 "scale" (Op.scale (s := s)) (aId, .data (Tensor.scalar scaleC), ())
   let (t5, u3, _) ← IO.ofExcept (Tape.apply t4 "sub" (Op.sub (s := s)) (u1, u2, ()))
   let (t6, u4, _) ← IO.ofExcept (Tape.apply t5 "mul" (Op.mul (s := s)) (u3, bId, ()))
   let (t7, u5, _) ← IO.ofExcept (Tape.apply t6 "max" (Op.maximum (s := s)) (u4, aId, ()))
@@ -1636,18 +1746,18 @@ AdamW step with its staged computation. -/
   let (t10, u8, _) ← IO.ofExcept (Tape.apply t9 "sigmoid" (Op.sigmoid (s := s)) (u7, ()))
   let (t11, u9, _) ← IO.ofExcept (Tape.apply t10 "tanh" (Op.tanh (s := s)) (u8, ()))
   let (t12, u10, _) ← IO.ofExcept <|
-    Tape.apply t11 "softplus" (Op.softplus (s := s)) (u9, Tensor.scalar softplusBeta, ())
+    Tape.apply t11 "softplus" (Op.softplus (s := s)) (u9, .data (Tensor.scalar softplusBeta), ())
   let (t13, u11, _) ← IO.ofExcept (Tape.apply t12 "exp" (Op.exp (s := s)) (u10, ()))
   let (t14, u12, _) ← IO.ofExcept (Tape.apply t13 "abs" (Op.abs (s := s)) (u11, ()))
   let (t15, u13, _) ← IO.ofExcept <|
     Tape.apply t14 "clamp" (Op.clamp (s := s))
-      (u12, Tensor.scalar clampLo, Tensor.scalar clampHi, ())
+      (u12, .data (Tensor.scalar clampLo), .data (Tensor.scalar clampHi), ())
   let (t16, u14, _) ← IO.ofExcept (Tape.apply t15 "sqrt" (Op.sqrt (s := s) .unclamped) (u13, ()))
   let (t17, u15, _) ← IO.ofExcept <|
     Tape.apply t16 "inv" (Op.reciprocal (s := s)) (u14, ())
   let (t18, u16, _) ← IO.ofExcept (Tape.apply t17 "log" (Op.log (s := s)) (u14, ()))
   let (t19, u17, _) ← IO.ofExcept <|
-    Tape.apply t18 "safe_log" (Op.safeLogSoftplus (s := s)) (u14, Tensor.scalar eps, ())
+    Tape.apply t18 "safe_log" (Op.safeLogSoftplus (s := s)) (u14, .data (Tensor.scalar eps), ())
   let (t20, u18, _) ← IO.ofExcept (Tape.apply t19 "add" (Op.add (s := s)) (u15, u16, ()))
   let (t21, u19, _) ← IO.ofExcept (Tape.apply t20 "add" (Op.add (s := s)) (u18, u17, ()))
   let (t22, outId, _) ← IO.ofExcept <|
@@ -1655,8 +1765,8 @@ AdamW step with its staged computation. -/
       (fun h => absurd h (by decide))) (u19, ())
 
   let outCpu ← Harness.CUDA.cpuValue (s := Shape.scalar) t22 outId
-  let seedCpu : SomeTensor Float := SomeTensor.ofTensor (Tensor.scalar 1.0)
-  let gradsCpu ← IO.ofExcept (Tape.backwardDenseAll (V := SomeTensor Float) (t
+  let seedCpu : Tape.Value Float := Tape.Value.ofTensor (Tensor.scalar 1.0)
+  let gradsCpu ← IO.ofExcept (Tape.backwardDenseAll (V := Tape.Value Float) (t
       := t22) outId seedCpu)
   let dA_cpu ← Harness.CUDA.cpuGrad (s := s) gradsCpu aId
   let dB_cpu ← Harness.CUDA.cpuGrad (s := s) gradsCpu bId
@@ -1670,7 +1780,7 @@ AdamW step with its staged computation. -/
     Tape.leaf (t := t1c) (Harness.CUDA.tensorToSomeBuffer b) (name := some "b")
   let (t3c, u1c) ← Harness.CUDA.record t2c "add" (.add (s := s)) (aIdc, bIdc, ())
   let (t4c, u2c) ← Harness.CUDA.record t3c "scale" (.scale (s := s))
-      (aIdc, Tensor.scalar scaleC, ())
+      (aIdc, .data (Tensor.scalar scaleC), ())
   let (t5c, u3c) ← Harness.CUDA.record t4c "sub" (.sub (s := s)) (u1c, u2c, ())
   let (t6c, u4c) ← Harness.CUDA.record t5c "mul" (.mul (s := s)) (u3c, bIdc, ())
   let (t7c, u5c) ← Harness.CUDA.record t6c "max" (.maximum (s := s)) (u4c, aIdc, ())
@@ -1679,16 +1789,16 @@ AdamW step with its staged computation. -/
   let (t10c, u8c) ← Harness.CUDA.record t9c "sigmoid" (.sigmoid (s := s)) (u7c, ())
   let (t11c, u9c) ← Harness.CUDA.record t10c "tanh" (.tanh (s := s)) (u8c, ())
   let (t12c, u10c) ← Harness.CUDA.record t11c "softplus" (.softplus (s := s))
-    (u9c, Tensor.scalar softplusBeta, ())
+    (u9c, .data (Tensor.scalar softplusBeta), ())
   let (t13c, u11c) ← Harness.CUDA.record t12c "exp" (.exp (s := s)) (u10c, ())
   let (t14c, u12c) ← Harness.CUDA.record t13c "abs" (.abs (s := s)) (u11c, ())
   let (t15c, u13c) ← Harness.CUDA.record t14c "clamp" (.clamp (s := s))
-    (u12c, Tensor.scalar clampLo, Tensor.scalar clampHi, ())
+    (u12c, .data (Tensor.scalar clampLo), .data (Tensor.scalar clampHi), ())
   let (t16c, u14c) ← Harness.CUDA.record t15c "sqrt" (.sqrt (s := s) .unclamped) (u13c, ())
   let (t17c, u15c) ← Harness.CUDA.record t16c "inv" (.reciprocal (s := s)) (u14c, ())
   let (t18c, u16c) ← Harness.CUDA.record t17c "log" (.log (s := s)) (u14c, ())
   let (t19c, u17c) ← Harness.CUDA.record t18c "safe_log" (.safeLogSoftplus (s := s))
-    (u14c, Tensor.scalar eps, ())
+    (u14c, .data (Tensor.scalar eps), ())
   let (t20c, u18c) ← Harness.CUDA.record t19c "add" (.add (s := s)) (u15c, u16c, ())
   let (t21c, u19c) ← Harness.CUDA.record t20c "add" (.add (s := s)) (u18c, u17c, ())
   let (t22c, outIdc) ← Harness.CUDA.record t21c "sum" (Harness.CUDA.sumAll s) (u19c, ())
@@ -1711,16 +1821,16 @@ AdamW step with its staged computation. -/
   let geluShape : Shape := [7]
   let geluInput : Tensor Float geluShape :=
     (Tensor.from #[-10.0, -3.0, -1.0, 0.0, 1.0, 3.0, 10.0]).reshape [7] (by dsimp; decide)
-  let geluCpu0 : Tape (SomeTensor Float) := Tape.empty
+  let geluCpu0 : Tape (Tape.Value Float) := Tape.empty
   let (geluCpu1, geluCpuInputId) :=
     Tape.leaf (t := geluCpu0) (.ofTensor geluInput) (name := some "gelu input")
   let (geluCpu2, geluCpuOutputId, _) ← IO.ofExcept <|
     Tape.apply geluCpu1 "gelu" (Op.gelu (s := geluShape) .tanh) (geluCpuInputId, ())
   let geluCpuOutput ← Harness.CUDA.cpuValue (s := geluShape) geluCpu2 geluCpuOutputId
-  let geluSeedCpu : SomeTensor Float :=
-    SomeTensor.ofTensor (Tensor.full (α := Float) geluShape 1.0)
+  let geluSeedCpu : Tape.Value Float :=
+    Tape.Value.ofTensor (Tensor.full (α := Float) geluShape 1.0)
   let geluCpuGrads ← IO.ofExcept <|
-    Tape.backwardDenseAll (V := SomeTensor Float) (t := geluCpu2) geluCpuOutputId geluSeedCpu
+    Tape.backwardDenseAll (V := Tape.Value Float) (t := geluCpu2) geluCpuOutputId geluSeedCpu
   let geluCpuGrad ← Harness.CUDA.cpuGrad (s := geluShape) geluCpuGrads geluCpuInputId
 
   let geluCuda0 : Tape LibTorch.SomeBuffer

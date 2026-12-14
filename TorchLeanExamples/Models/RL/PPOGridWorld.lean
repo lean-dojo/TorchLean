@@ -250,7 +250,8 @@ abbrev Agent : Type :=
   PPO.ActorCritic Float (modelConfig.actorStateShapes ++ modelConfig.criticStateShapes)
     (PPO.stateBatchShape horizon observationShape) horizon actionCount
 
-/-- Action logits and values of one observation under a state of an `Agent`. -/
+/-- Action logits and values of one observation under a stored state of an `Agent`, for the
+policy tables of the untrained and the trained state. -/
 abbrev Views : Type :=
   PPO.ActorCritic.Views Float (modelConfig.actorStateShapes ++ modelConfig.criticStateShapes)
     observationShape actionCount
@@ -266,13 +267,13 @@ def lowerViews : IO Views :=
 /-- Collect a fixed-horizon PPO rollout from the Lean-native environment using a checked session.
 
 The session wraps `env` and `contract` as a `RL.CheckedSession`, and `PPO.collect`
-drives it with the actor and critic prediction functions at observation shape. With `resetOnDone`
+drives it with the actor and critic predictors at observation shape. With `resetOnDone`
 set, an episode that ends restarts from the start state. The result pairs the rollout with the
 advanced random counter.
 -/
 def collectRollout
-    (predictLogits : Tensor Float observationShape → Tensor Float [actionCount])
-    (predictValue : Tensor Float observationShape → Float)
+    (predictLogits : Tensor Float observationShape → IO (Tensor Float [actionCount]))
+    (predictValue : Tensor Float observationShape → IO Float)
     (rngSeed rngCounter : Nat)
     (resetOnDone : Bool := true) :
     IO (PPO.Rollout Float observationShape actionCount horizon × Nat) := do
@@ -298,12 +299,12 @@ def evaluationSession (_seed : Nat) : CheckedSession observationShape actionCoun
     (State := Fin stateCount) (observationShape := observationShape) (nActions := actionCount)
     env contract (resetOnDone := false)
 
-/-- The mean return over `episodes` episodes of the greedy policy of `agent`'s current state. -/
-def greedyReturn (agent : Agent) (views : Views) (seed episodes : Nat) (maxSteps : Nat) :
-    IO Float := do
-  let state ← agent.state
+/-- The mean return over `episodes` episodes of the greedy policy of an agent's current state,
+evaluated by its device predictors. -/
+def greedyReturn (predictors : PPO.ActorCritic.Predictors Float observationShape actionCount)
+    (seed episodes : Nat) (maxSteps : Nat) : IO Float :=
   Eval.meanReward (observationShape := observationShape) (nActions := actionCount)
-    evaluationSession (views.policy state) (baseSeed := seed) (episodes := episodes)
+    evaluationSession predictors.policy (baseSeed := seed) (episodes := episodes)
     (maxSteps := maxSteps)
 
 /-- The options of the actor-critic runtime: the defaults are PPO's here, and `A2CGridWorld`
@@ -334,21 +335,21 @@ each evaluation is printed. -/
 def train (agent : Agent) (variant : Variant)
     (seed updates evaluationEvery : Nat) (episodes : Nat := 1) (maxSteps : Nat := 64)
     (verbose : Bool := true) : IO Trainer.MetricHistory := do
-  let views ← lowerViews
+  let predictors ← PPO.ActorCritic.predictors (nn.PPO.actor modelConfig ·)
+    (nn.PPO.critic modelConfig ·) agent
   let updateBatch ← agent.bind variant.optimizer
-  let initial ← greedyReturn agent views seed episodes maxSteps
+  let initial ← greedyReturn predictors seed episodes maxSteps
   if verbose then
     IO.println s!"  eval(step=0) avg_return={initial}"
   PPO.train discountFactor variant.lam
     { updates, epochs := variant.epochs, evaluationEvery, seed,
       normalizeAdvantages := variant.normalizeAdvantages }
-    (fun _update rngSeed rngCounter => do
-      let state ← agent.state
-      collectRollout (views.policy state) (views.value state) (rngSeed := rngSeed)
+    (fun _update rngSeed rngCounter =>
+      collectRollout predictors.policy predictors.value (rngSeed := rngSeed)
         (rngCounter := rngCounter))
     updateBatch
     (fun completed => do
-      let average ← greedyReturn agent views seed episodes maxSteps
+      let average ← greedyReturn predictors seed episodes maxSteps
       if verbose then
         IO.println s!"  update={completed} avg_return={average}"
       pure (average, false))
@@ -411,7 +412,7 @@ def main (args : List String) : IO UInt32 := do
             (α := Float) (nActions := actionCount) logits).val)
       let pathBeforeStates ←
         Eval.path (observationShape := observationShape) (nActions := actionCount)
-          (evaluationSession runtime.seed) policyLogits0
+          (evaluationSession runtime.seed) (fun obs => pure (policyLogits0 obs))
           (maxSteps := ppo.maximumEvaluationSteps)
       let pathBefore : Array (Nat × Nat) :=
         pathBeforeStates.map (fun s =>
@@ -435,7 +436,7 @@ def main (args : List String) : IO UInt32 := do
             (α := Float) (nActions := actionCount) logits).val)
       let pathAfterStates ←
         Eval.path (observationShape := observationShape) (nActions := actionCount)
-          (evaluationSession runtime.seed) policyLogitsF
+          (evaluationSession runtime.seed) (fun obs => pure (policyLogitsF obs))
           (maxSteps := ppo.maximumEvaluationSteps)
       let pathAfter : Array (Nat × Nat) :=
         pathAfterStates.map (fun s =>

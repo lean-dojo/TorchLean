@@ -20,8 +20,8 @@ reverse sweep (`sweep`) carries an interval coefficient per node and a two-sided
 rounded outward through `BoundOps`, from the objective's node to the input. A lower sweep and an
 upper sweep run separately (`backwardObjective?`), and the lower form comes from the first and the
 upper from the second. A third sweep uses the shared rules alone, which discharge every product
-against its box, and its form replaces either one when it is tighter on the input's box or when
-that direction's sweep fails.
+and every ReLU against its box, and its form replaces either one when it is tighter on the input's
+box or when that direction's sweep fails.
 
 The rules shared by both directions are `affineRule`. Detach and reshape pass the coefficient
 unchanged. Sums and differences, a concatenation and a permutation pass it to the references. A
@@ -37,11 +37,18 @@ positions of its dimension numbers (`convBackward?`). Gather, scatter, pad, flip
 log-softmax, cumulative and sorting operators and custom operators end the sweep, and constants
 and every other operator discharge the coefficient against their box.
 
-`backwardRule` adds the products (`mul`, `matmul`, `scaledMatmul`). A product term `x·y` with a
-point operand passes the scaled coefficient to the other operand. Otherwise a term whose coefficient
-interval has one sign is replaced by a McCormick plane of the operand boxes, the lower plane
-`ly·x + lx·y - lx·ly` or the upper plane `uy·x + lx·y - lx·uy` by direction and sign. A term whose
-coefficient interval contains both signs is discharged against the product of the operand boxes.
+`backwardRule` adds the products (`mul`, `matmul`, `scaledMatmul`) and ReLU. A product term `x·y`
+with a point operand passes the scaled coefficient to the other operand. Otherwise a term whose
+coefficient interval has one sign is replaced by a McCormick plane of the operand boxes, the lower
+plane `ly·x + lx·y - lx·ly` or the upper plane `uy·x + lx·y - lx·uy` by direction and sign. A term
+whose coefficient interval contains both signs is discharged against the product of the operand
+boxes. A ReLU term `relu(x)` with `x` in `[lx, ux]` passes its coefficient to `x` when `0 ≤ lx` and
+nothing when `ux ≤ 0` (`reluTerm`). Otherwise a coefficient interval of one sign takes, by direction
+and sign, the line below ReLU, `relu x ≥ x` when `-lx < ux` and `relu x ≥ 0` otherwise, or the
+chord above it, of slope `ux / (ux - lx)` and with the bias that keeps it above ReLU at both ends
+rounded up (`ReLU.chordUpper`). A coefficient interval with both signs is discharged against
+`[0, ux]`. A ReLU whose input has no box of its width discharges the coefficient against its own
+box, and the other activations (sigmoid, tanh and the rest) always do.
 
 `affineBounds?` is the backward pass's one query: a matrix objective at a node gives lower and upper
 affine forms in the input, one pair per row, and the identity objective gives the node's own bounds
@@ -77,15 +84,15 @@ nodes by a BFS that counts out-degrees. We sweep in decreasing index order. When
 earlier nodes, every reader of a node has a larger index and is swept first, so the node's
 coefficient is complete when the sweep reaches it.
 
-The backward rules relax no activation. ReLU is among the operators that discharge the coefficient
-against their box, so no coefficient passes a ReLU, and the ReLU lines of CROWN (Zhang et al. 2018,
-Sec. 3.2) appear in the forward pass alone.
+The backward rules relax ReLU with the lines of CROWN (Zhang et al. 2018, Sec. 3.2): the chord
+above and, below, the line of CROWN's adaptive slope, `1` when `u > -l` and `0` otherwise. Only the
+direction rules have them, and the shared rules discharge a ReLU's coefficient against its box.
 
 `outputBoxCROWN?` is the IBP+Backward hybrid of Xu et al.: `runIBP` gives every intermediate box
 and one query runs at the output. `crownBoxes` runs a query at every operator node, the variant
 they call very expensive, and each box it finds feeds the queries after it. A query costs three
-sweeps per objective row (the shared rules, then the product rules in each direction), so the
-identity objective at a node of width 10 takes 30.
+sweeps per objective row (the shared rules, then the product and ReLU rules in each direction), so
+the identity objective at a node of width 10 takes 30.
 
 The output queries (`outputBox`, `outputBoxCROWN?`, `backwardObjectiveBox?`) take a graph output
 `i`, by default `0`. A lowered graph (`IR.LoweredGraph`, `TorchLean.NN.IR.Lowering`) is queried at
@@ -577,6 +584,41 @@ def productTerm {nx ny : Nat} (dir : BoundDirection)
     else
       (cx, cy, addC (Interval.mul a (Interval.mul x y)))
 
+/-- The contribution of the term `relu(x[i])` with coefficient `a`, its argument in the interval
+`x`, to the coefficients of `x` and to the constant, in the accumulator of the product terms (the
+second table is left as it is). When `0 ≤ lx` ReLU is the identity on the interval and the term
+passes `a` to `x[i]`, and when `ux ≤ 0` it is zero and the term adds nothing. Otherwise a
+coefficient interval of one sign takes a line below ReLU or above it, by direction and sign. The
+line below is `relu z ≥ z` when `-lx < ux` and `relu z ≥ 0` otherwise, CROWN's adaptive slope. The
+line above is `ReLU.chordUpper` at the slope `ux / (ux - lx)` of `ReLU.relaxUpperScalar`, with its
+bias rounded up. A coefficient interval with both signs is discharged against `[0, ux]`, which
+holds `relu(x[i])`. -/
+def reluTerm {nx ny : Nat} (dir : BoundDirection)
+    (acc : CROWN.PartialCoefficients α nx × CROWN.PartialCoefficients α ny × Interval α)
+    (a : Interval α) (i : Fin nx) (x : Interval α) :
+    CROWN.PartialCoefficients α nx × CROWN.PartialCoefficients α ny × Interval α :=
+  let (cx, cy, c) := acc
+  let addC (v : Interval α) : Interval α := ⟨BoundOps.addDown c.lo v.lo, BoundOps.addUp c.hi v.hi⟩
+  if !(decide (x.lo < 0)) then
+    (PartialCoefficients.add cx i a, cy, c)
+  else if !(decide (0 < x.hi)) then
+    (cx, cy, c)
+  else
+    let nonneg := !(decide (a.lo < 0))
+    let nonpos := !(decide (0 < a.hi))
+    if nonneg || nonpos then
+      let useLower := match dir with
+        | .lower => nonneg
+        | .upper => !nonneg
+      if useLower then
+        if decide (-x.lo < x.hi) then (PartialCoefficients.add cx i a, cy, c) else (cx, cy, c)
+      else
+        let r := ReLU.chordUpper x.lo x.hi (ReLU.relaxUpperScalar x.lo x.hi).slope
+        (PartialCoefficients.add cx i (Interval.mul a (.point r.slope)), cy,
+          addC (Interval.mul a (.point r.bias)))
+    else
+      (cx, cy, addC (Interval.mul a ⟨0, x.hi⟩))
+
 /-- Apply collected coefficients and constant: add the operand coefficients to `rx` and `ry` and
 the constant to the state. -/
 def applyProduct {nx ny : Nat} (st : State α) (rx ry : Nat)
@@ -610,7 +652,9 @@ def matmulTerms (dir : BoundDirection) (dims : IR.MatmulDims)
             ⟨getAtOrZero R.box.lo [j.val], getAtOrZero R.box.hi [j.val]⟩) acc
     | none => acc) acc
 
-/-- The backward rules at direction `dir`: the products, then `affineRule`. -/
+/-- The backward rules at direction `dir`: the products and ReLU, then `affineRule`. A ReLU whose
+reference has no box of its width falls through to `affineRule`, which discharges the coefficient
+against the ReLU's own box. -/
 def backwardRule [Op.Capabilities α] (dir : BoundDirection) (G : IR.Graph)
     (P : IR.Payload α) (ibp : Array (Option (FlatBox α))) (st : State α)
     (id : Nat) (aY : FlatBox α) : IR.Operator → List IR.Ref → State α
@@ -668,6 +712,18 @@ def backwardRule [Op.Capabilities α] (dir : BoundDirection) (G : IR.Graph)
             applyProduct st r₁.node r₂.node acc
           else st.fail
       | _, _, _ => st.fail
+  | o@⟨_, _, .relu⟩, [r] =>
+      match box? ibp r with
+      | some X =>
+          if h : aY.dim = X.dim then
+            let init : PartialCoefficients α X.dim × PartialCoefficients α X.dim × Interval α :=
+              (Tensor.full _ none, Tensor.full _ none, ⟨0, 0⟩)
+            let acc := (List.finRange aY.dim).foldl (fun acc i =>
+              reluTerm dir acc ⟨getAtOrZero aY.box.lo [i.val], getAtOrZero aY.box.hi [i.val]⟩
+                (i.cast h) ⟨getAtOrZero X.box.lo [i.val], getAtOrZero X.box.hi [i.val]⟩) init
+            applyProduct st r.node r.node acc
+          else affineRule G P ibp st id aY o [r]
+      | none => affineRule G P ibp st id aY o [r]
   | o, refs => affineRule G P ibp st id aY o refs
 
 /-- The step of a backward sweep at node `id` with the operator rule `rule`, for a node with a

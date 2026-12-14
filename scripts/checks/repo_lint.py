@@ -1012,9 +1012,23 @@ def lint_repo() -> list[Finding]:
                 r"\bList\s+(?:TorchLean\.)?Backend\.(?:AcceptedKernel|Provider)\b|"
                 r"\bhiddenDims\s*:\s*List\s+Nat\b"
             )
+            # The safetensors JSON readers are specified on a list of bytes, where their round trips
+            # are inductions, and run on a `ByteArray` (`Reader.agrees`): proof-recursive structure,
+            # one `abbrev Bytes`; no runtime path holds a header in it. `List.bytesKey` is the number
+            # whose digits are a list of bytes, by structural recursion, so that `decide +kernel`
+            # evaluates `List.nodupKeys List.stringKey`: proof-recursive too. Only those
+            # declarations are exempt, so a runtime list added to either file later is still
+            # reported.
+            proof_recursive_bytes = {
+                "TorchLean/NN/Checkpoint/Safetensors/Json.lean": "abbrev Bytes :=",
+                "TorchLean/Tensor/List/Nodup.lean": "def bytesKey : List UInt8 → Nat",
+            }
             if not rel.startswith(TENSOR_COMPILER_PATHS):
                 for m in dynamic_numeric_list_re.finditer(masked):
                     line, col = _line_col(text, m.start())
+                    exempt = proof_recursive_bytes.get(rel)
+                    if exempt and text.splitlines()[line - 1].lstrip().startswith(exempt):
+                        continue
                     findings.append(
                         Finding(
                             "ERROR",

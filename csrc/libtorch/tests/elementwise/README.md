@@ -44,9 +44,15 @@ batches. The reference file must contain all five primitives.
   zero but the weighted result is representable, in binary32 and binary64, with both signs of input
   and gradient. The tail checks are the only ones here with a tolerance: they compare the production
   C ABI with wider host arithmetic to within `8 * epsilon` relative error.
+- Sigmoid's value and the sigmoid and tanh weighted pullbacks, which the backend computes in one
+  kernel each on binary32 and binary64 buffers, are checked word for word against the ATen
+  composition they replace, written here with ATen's operators, at every pair of special inputs
+  and gradients (zeros, subnormals, the least normals, slopes that underflow, infinities, NaN) and
+  at 65,536 seeded pairs, and each call must make at most eight ATen calls.
 - GELU and SiLU values and weighted pullbacks are checked bit for bit at both infinities, a NaN and
-  both zeros: the values are `-0` at `-inf` and `+inf` at `+inf`, and the slopes `-0` and `1` times
-  the gradient.
+  both zeros, where they take their formulas: the values are `+inf` at `+inf` and a NaN at `-inf`;
+  GELU's slope is `1` at `+inf` and `+0` at `-inf` times the gradient, and SiLU's slope is a NaN at
+  both.
 - `TorchLean/Verify/LibTorch/Contract.lean` defines `EqUpToNaN`: equal values, whose
   bits are equal, or two NaNs, with no finite tolerance. The harness follows that relation and
   counts differing NaN encodings separately.

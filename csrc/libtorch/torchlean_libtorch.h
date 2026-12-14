@@ -20,10 +20,12 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -238,8 +240,10 @@ namespace profiler {
 // (the outermost `Operation` of each, so a native call inside another counts once), bytes copied
 // from host to device (device copies of host tensors and copies from host memory, counted by
 // their host bytes) and from device to host (`host_copy` of a device tensor, by its device bytes),
-// and marks the profiler could not take. A call that a replay region replays runs no export and
-// counts nothing. Single values read back by `item`, such as a guard's flag, are not counted.
+// and marks the profiler could not take, and the reads of device values on the host, each of
+// which waits for the device: every `host_copy` of a device tensor and every guard's flag read
+// (`replay::guard` outside a replay's capture or replay). A call that a replay region replays runs
+// no export and counts nothing.
 struct Counts {
   uint64_t compiles = 0;
   uint64_t compile_ns = 0;
@@ -249,6 +253,7 @@ struct Counts {
   uint64_t upload_bytes = 0;
   uint64_t download_bytes = 0;
   uint64_t dropped_marks = 0;
+  uint64_t host_reads = 0;
 };
 TORCHLEAN_API extern constinit thread_local Counts counts;
 
@@ -433,6 +438,36 @@ lean_obj_res attempt(F&& body, const char* where = __builtin_FUNCTION()) {
   }
 }
 
+// The entry of an export that reads or sets only the bridge's own state, such as a buffer's dtype
+// or device, the thread's selected device or a setting: it runs no torch operation, makes no
+// tensor and launches nothing, so it skips what `invoke` sets up for those (the floating-point
+// environment, the grad mode and the device guard of `Operation`; one that needs torch's state
+// calls `initialize`, which runs once), and the count of native calls (`profiler::counts.calls`)
+// does not count it. Such an export is marked `TORCHLEAN_REPLAY_NEUTRAL`. An exception ends the
+// process as in `invoke`; `state_io` is the `IO` form, whose exception becomes an IO error, as in
+// `io`.
+template <typename F>
+auto state(F&& body) -> decltype(body()) {
+  try {
+    return std::forward<F>(body)();
+  } catch (const std::exception& error) {
+    if (replay::throwing()) throw;
+    lean_internal_panic(error.what());
+    std::abort();
+  }
+}
+
+template <typename F>
+lean_obj_res state_io(F&& body) {
+  try {
+    return lean_io_result_mk_ok(std::forward<F>(body)());
+  } catch (const std::exception& error) {
+    if (replay::throwing()) throw;
+    return lean_io_result_mk_error(
+        lean_mk_io_error_other_error(0, lean_mk_string(error.what())));
+  }
+}
+
 // The tensor of a live buffer, a new reference to it. The running export then runs on its device.
 TORCHLEAN_API Tensor tensor(b_lean_obj_arg object);
 tensor_options options();
@@ -457,13 +492,19 @@ uint8_t dtype_code(ScalarType dtype);
 bool sixteen_bit(ScalarType dtype);
 // The real dtypes a native buffer can hold.
 bool native_real(ScalarType dtype);
-// The smallest positive normal value and the largest finite value of a native real dtype.
+// The smallest positive normal value of a native real dtype.
 double min_normal(ScalarType dtype);
-double max_finite(ScalarType dtype);
 // `value` converted to `dtype`, binary64 entries rounded once to the 16-bit dtypes (`buffer.cpp`).
 Tensor narrowed(const Tensor& value, ScalarType dtype);
-// Each entry divided once by the exact `count`, as `Algebraic.divNat` (`torchlean.cpp`).
+// Each entry divided once by its exact count, as `Algebraic.divNat` (`torchlean.cpp`): `counts` an
+// integer tensor broadcast to the shape of `x`, every count at most `bound`.
+Tensor divide_by_counts(const Tensor& x, const Tensor& counts, uint64_t bound);
+// Each entry divided once by the exact `count`, `divide_by_counts` at one count.
 Tensor divide_by_count(const Tensor& x, uint64_t count);
+// The bound `divide_by_counts` checks for the integer `counts` of a `dtype` division, given the
+// host bound `bound` (`torchlean.cpp`): `bound` where the division is proved for it, else the
+// largest count read from the device (refused in a replay region, `what`), `0` for no counts.
+uint64_t count_bound(const Tensor& counts, uint64_t bound, ScalarType dtype, const char* what);
 
 /// The bytes of the elements of `x`.
 inline uint64_t byte_size(const Tensor& x) {
@@ -472,7 +513,10 @@ inline uint64_t byte_size(const Tensor& x) {
 
 /// `x.to(kCPU, dtype).contiguous()`: a contiguous host copy of `x`, in `dtype` if one is given.
 inline Tensor host_copy(const Tensor& x, std::optional<ScalarType> dtype = std::nullopt) {
-  if (x.is_cuda()) profiler::counts.download_bytes += byte_size(x);
+  if (x.is_cuda()) {
+    profiler::counts.download_bytes += byte_size(x);
+    ++profiler::counts.host_reads;
+  }
   return aten<"contiguous">(aten<"to.dtype_layout">(x, tensor_options{dtype, Device(kCPU)}));
 }
 
@@ -509,33 +553,18 @@ struct launch {
   std::vector<uint64_t> arguments;
 };
 
-// A generated kernel compiled with the module cache and floating-point policy of custom
-// operations. Its module stays loaded while the handle is held, also after the cache has
-// evicted it.
-using rows_kernel = std::shared_ptr<const void>;
-
-// Compile generated source into a `rows_kernel`.
-rows_kernel compile_rows(const std::string& source);
-
-// Run the launches of a compiled kernel in order on the current stream, `thread_lanes` threads
-// to a block, skipping launches without threads. Returns when the launches have finished.
-void launch_rows(const rows_kernel& kernel, std::vector<launch>& launches);
-
-// Compile generated source with `compile_rows`, then run its launches as `launch_rows` of a
-// compiled kernel does.
-void launch_rows(const std::string& source, std::vector<launch>& launches);
-
-// Queue the launches of the generated kernel `source` on the current stream of the operation's
-// device without waiting for them, as `run_kernel` with `checked` false does: a capture keeps the
-// module, and the allocator keeps the memory of `tensors`, which the launches read or write, until
-// the launches have run.
-void enqueue_rows(const std::string& source, std::vector<launch>& launches,
-                  const std::vector<Tensor>& tensors);
-
 // Queue, on the current stream of `destination`'s device and without waiting, the copy of the
 // bytes of `destination`, a contiguous device tensor, from the host memory at `source`, which
 // must stay valid and unchanged until the copy has run.
 void copy_from_host(const Tensor& destination, const void* source);
+
+// A copy of `source`, a contiguous tensor of another CUDA device, on CUDA device `target`, with
+// the same dtype and entries, queued without waiting (`kernels.cpp`). It is copied on a stream of
+// its own that waits only for the work queued on the current stream of the source's device before
+// the call, and the work queued after the call on the current stream of either device waits for
+// the copy. The memory of the source and of the result is kept until the work that reads it is
+// done.
+Tensor copy_between_devices(const Tensor& source, int32_t target);
 
 // An uninitialized vector of `size` entries of `dtype` in pinned host memory (`buffer.cpp`).
 Tensor pinned_host(int64_t size, ScalarType dtype);
@@ -579,18 +608,73 @@ inline std::string string_of(b_lean_obj_arg text) {
   return std::string(lean_string_cstr(text), lean_string_size(text) - 1);
 }
 
+// The same bytes without a copy, valid while the Lean string is.
+inline std::string_view view_of(b_lean_obj_arg text) {
+  return std::string_view(lean_string_cstr(text), lean_string_size(text) - 1);
+}
+
 // `text` as a `KernelText`, hashed once.
 TORCHLEAN_API KernelText kernel_text(std::string text);
 
+// The kernel text `make()` builds for `key`, below `Keys`, for a call site whose source is a
+// function of `key` alone: built and hashed by the first call with that key, kept for the life of
+// the process, and read by later calls, on any thread, without a lock. Each call site has its own
+// table, since each lambda `make` has its own type.
+template <std::size_t Keys, typename Make>
+const KernelText& kernel_text_of(std::size_t key, const Make& make) {
+  struct Slot {
+    std::once_flag made;
+    KernelText text;
+  };
+  static auto* table = new std::array<Slot, Keys>();  // never destroyed
+  TORCHLEAN_CHECK(key < Keys, "kernel: source key ", key, " is outside 0 to ", Keys - 1);
+  auto& slot = (*table)[key];
+  std::call_once(slot.made, [&] { slot.text = kernel_text(make()); });
+  return slot.text;
+}
+
+
+// A generated kernel compiled with the module cache and floating-point policy of custom
+// operations. Its module stays loaded while the handle is held, also after the cache has
+// evicted it.
+using rows_kernel = std::shared_ptr<const void>;
+
+// Compile the source of a kernel that Lean generated, the Lean string `source`, into a
+// `rows_kernel`, through the module cache. The launches of Lean strings (this one,
+// `torchlean_kernel_run_resident` and `torchlean_kernel_run_bytes`) find each string in a table of
+// the calling thread by its address (`kernels.cpp`), which holds a reference to the string so that
+// the address names the text: a string's first launch on the thread hashes it, its second copies
+// it, and the later ones read none of its characters, so a source its caller keeps, such as a
+// `Kernel.Launch` built once, is launched in constant time whatever its length. A string built
+// again for every launch is hashed at each and never copied. Each thread keeps up to 256 strings
+// and 64 MiB of copies, and the strings launched once for at most 512 KiB of their text, dropping
+// those first.
+rows_kernel compile_rows(b_lean_obj_arg source);
+
+// Run the launches of a compiled kernel in order on the current stream, `thread_lanes` threads
+// to a block, skipping launches without threads. Returns when the launches have finished.
+void launch_rows(const rows_kernel& kernel, std::vector<launch>& launches);
+
+// Queue the launches of the generated kernel `source.text` on the current stream of the
+// operation's device without waiting for them, as `run_kernel` with `checked` false does: a
+// capture keeps the module, and the allocator keeps the memory of `tensors`, which the launches
+// read or write, until the launches have run. The module cache keeps the text shared rather than
+// copied, so a launch whose module the cache holds neither copies nor hashes it.
+void enqueue_rows(const KernelText& source, std::vector<launch>& launches,
+                  const std::vector<Tensor>& tensors);
+
 // `run_kernel` of the source `source.text`, which the module cache keeps shared rather than
-// copied. A launch whose source the module cache holds for the device's context copies and hashes
-// none of the source. It compares none of the source's characters when the cache's entry holds
-// `source.text` itself, which the entry takes at the launch and keeps until a launch by another
-// `KernelText` of the same text takes its place, so launches alternating between two such texts
-// compare the characters at each switch. A launch that the cache misses copies and hashes the
-// source with the device's architecture, to find its machine code or compile it (`kernels.cpp`):
-// the source's first launch on the context, and any after the cache has evicted its entry, also
-// while a `rows_kernel` or a replay keeps the evicted module loaded.
+// copied. The cache is one for the process, with a front of up to 256 kernels for each thread,
+// which the thread reads without a lock (`kernels.cpp`). A launch whose source the calling
+// thread's front or the cache holds for the device's context copies and hashes none of the
+// source. It compares none of the source's characters when the entry found holds `source.text`
+// itself, which the entry takes at the launch and keeps until a launch by another `KernelText` of
+// the same text takes its place, so launches alternating between two such texts compare the
+// characters at each switch. A launch that both miss copies and hashes the source with the
+// device's architecture, to find its machine code or compile it: the source's first launch on
+// the context, and any after the cache has evicted its entry and the thread's front has dropped
+// it, also while a `rows_kernel` or a replay keeps the evicted module loaded. The cache's lock is
+// held only to look entries up and insert them, never while a kernel compiles or its module loads.
 TORCHLEAN_API Tensor run_kernel(const KernelText& source, const std::vector<Tensor>& inputs,
                                 ScalarType scalar, uint64_t count, uint64_t stride = 1,
                                 bool checked = true,
@@ -619,7 +703,9 @@ struct MatmulLaunch {
 // what a launch that the module cache misses copies). The cache keeps up to 1024 kernels and
 // 256 MiB of their texts, or its newest kernel alone. It is one for the process, shared by every
 // caller that launches such a kernel with `run_kernel`, and callers of different owners (the
-// bridge's own products are under "torchlean") never share an entry, whatever their keys.
+// bridge's own products are under "torchlean") never share an entry, whatever their keys. Each
+// thread also keeps the kernels it has found, at most 256, and finds them again without the
+// cache's lock, also after the cache has evicted them.
 TORCHLEAN_API MatmulLaunch matmul_source(const std::string& owner, const std::string& key,
                                          b_lean_obj_arg generate);
 
@@ -684,7 +770,7 @@ inline void require_size(const Tensor& value, ints shape) {
 
 inline Tensor checked(const Tensor& value, ints shape) {
   require_size(value, shape);
-  return aten<"reshape">(value, shape);
+  return torchlean::reshape(value, shape);
 }
 
 inline Tensor checked(b_lean_obj_arg object, ints shape) {

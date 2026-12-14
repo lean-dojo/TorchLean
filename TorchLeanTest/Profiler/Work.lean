@@ -137,16 +137,16 @@ def runContractions : IO Unit := do
     let (heads, keys, depth, width) := (d 13 3, d 15 5, d 16 4, d 17 4)
     let rows := draw seed 14 5
     let sdpa := Op.scaledDotProductAttention (batch := [a, heads]) (rows := rows) (keys := keys)
-      (depth := depth) (width := width) none .twoPass
+      (depth := depth) (width := width) .unmasked .twoPass
     expect s!"sdpa {seed}" (sdpa.work.flops == some (sdpaFlopCount [a, heads, rows, depth]
       [a, heads, keys, depth] [a, heads, keys, width]))
     let weighted := Op.attentionFromScores (batch := [a, heads]) (rows := rows) (keys := keys)
-      (width := width) none
+      (width := width) .unmasked
     expect s!"attention from scores {seed}"
       (weighted.work.flops == some (bmmFlop [a * heads, rows, keys] [a * heads, keys, width]))
     let model := heads * depth
     let mha := Op.multiheadAttention (batch := [a]) (n := rows) (numHeads := heads)
-      (dModel := width) (headDim := depth) (Nat.succ_ne_zero _) none
+      (dModel := width) (headDim := depth) (Nat.succ_ne_zero _) .unmasked
     let projections :=
       3 * mmFlop [a * rows, width] [width, model] + mmFlop [a * rows, model] [model, width]
     expect s!"multihead attention {seed}" (mha.work.flops == some (projections +

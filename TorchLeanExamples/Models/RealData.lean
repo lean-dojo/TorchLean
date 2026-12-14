@@ -276,20 +276,23 @@ def trainingNotes (dataset : String) (batchSize : Nat)
   #[s!"batch={batchSize}"]
   ++ extra
 
-/-- Train a cropped CIFAR classifier with the examples' shared Adam and cross-entropy policy. -/
-def trainCIFARClassifier (batchSize cropHeight cropWidth : Nat)
+/-- Train a cropped CIFAR classifier with the examples' shared Adam and cross-entropy policy, on
+minibatches of `--batch-size` images: `model batch` is built at that batch, so one forward and
+backward pass covers a minibatch, and `--accumulate` minibatches are averaged into each update. -/
+def trainCIFARClassifier (cropHeight cropWidth : Nat)
     (exeName logTitle : String)
-    (model : nn.Builder (nn.Sequential
-      [batchSize, cifarChannels, cropHeight, cropWidth] [batchSize, cifarClasses]))
+    (model : (batch : Nat) → nn.Builder (nn.Sequential
+      [batch, cifarChannels, cropHeight, cropWidth] [batch, cifarClasses]))
     (runtime : Session.Config) (flags : Options.Training Options.NPY)
     (extraNotes : Array String := #[]) : IO Trainer.Report := do
+  let batchSize := flags.training.batchSize
   let loader ← cifar10.loader exeName batchSize runtime.seed flags.data
   let epoch ← CLI.orThrow exeName <|
     Data.Loader.nextEpoch exeName loader (requireBatch := true)
   let batches ← epoch.batches.toArray.mapM fun sample =>
     CLI.orThrow exeName <| Data.Image.cropSample? cropHeight cropWidth sample
   let trainer :=
-    Trainer.create model <|
+    Trainer.create (model batchSize) <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
           objective := .crossEntropy 1 }

@@ -41,6 +41,11 @@ def main : IO Unit := do
   trained.save "model.state"
 ```
 
+`Trainer.create` takes a model of token ids (`nn.IndexedModel`, such as
+`nn.CausalTransformer.indexed` or `nn.Mamba.languageModel`) the same way: its trainer's input is an
+index tensor in `Fin n` (`Trainer σ τ target (some n)`), its datasets hold `Fin n` inputs
+(`Data.fromIndexStream`), and its embedding reads them as indices on the CPU and on CUDA.
+
 ## Building and using it
 
 `scripts/lake.sh build TorchLean.NN` builds the layer. There is no import for the whole layer: a

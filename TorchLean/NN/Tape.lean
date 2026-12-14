@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Shape
+public import TorchLean.Tensor.Op.Args
 
 /-!
 # The autograd tape
@@ -117,7 +118,9 @@ structure Tape.Node (V : Type) where
   flags, and a leaf takes the flag its caller passes.
   -/
   requiresGrad : Bool := true
-  /-- The ids of the nodes this node reads, in order; `backward` names them by position. -/
+  /-- The ids of the nodes this node reads, in order; `backward` names them by position. A parent
+  that no contribution names, such as an input at a frozen, index, Boolean or integer port or an
+  operand of a data node, is an edge that carries no gradient (`SameSweep`). -/
   parents : Array Nat := #[]
   /--
   Forward workspace kept only because `backward` may need it. CUDA releases these buffers when the
@@ -130,8 +133,8 @@ structure Tape.Node (V : Type) where
 /--
 Autograd tape: a grow-only array of nodes.
 
-Node ids are array indices (`Nat`). Recording an operation appends at most one node, after the
-nodes it reads, so reverse mode traverses ids in reverse order.
+Node ids are array indices (`Nat`). Recording an operation appends its nodes after the nodes it
+reads, so reverse mode traverses ids in reverse order.
 -/
 structure Tape (V : Type) where
   /-- Tape nodes in evaluation order (id = index). -/
@@ -194,6 +197,103 @@ def Node.label (n : Node V) : String :=
     (requiresGrad : Bool := true) : Tape V × Nat :=
   t.addNode (Node.leaf value name requiresGrad)
 
+/-- The node holding `value`, data computed from the nodes `parents`, such as a comparison's
+Boolean output: it needs no gradient and sends no contributions, so the reverse sweeps never visit
+it and its parents are edges that carry no gradient. -/
+@[inline] def Node.data (value : V) (name : Option String) (parents : Array Nat) : Node V :=
+  { name := name
+    value := value
+    requiresGrad := false
+    parents := parents
+    backward := fun _ => .ok #[] }
+
+/-- Append the data values `values` in order, each as a data node labeled `name` with the parents
+`parents` (`Node.data`): the index, Boolean or integer outputs of a recorded operator, whose parents
+are the operator's inputs at tape nodes. -/
+def pushData (t : Tape V) (name : String) (parents : Array Nat) (values : List V) : Tape V :=
+  values.foldl (fun t v => (t.addNode (Node.data v (some name) parents)).1) t
+
+/-- Appending `v :: vs` appends the data node of `v`, then `vs`. -/
+theorem pushData_cons (t : Tape V) (name : String) (parents : Array Nat) (v : V) (vs : List V) :
+    t.pushData name parents (v :: vs) =
+      (t.addNode (Node.data v (some name) parents)).1.pushData name parents vs :=
+  rfl
+
+/-- Appending data values adds one node per value. -/
+@[simp] theorem size_pushData (t : Tape V) (name : String) (parents : Array Nat)
+    (values : List V) : (t.pushData name parents values).size = t.size + values.length := by
+  induction values generalizing t with
+  | nil => rfl
+  | cons v vs ih =>
+    rw [pushData_cons, ih, size_addNode, List.length_cons]
+    omega
+
+/-- Appending data values keeps every node of the tape. -/
+theorem getNode?_pushData_of_lt (t : Tape V) (name : String) (parents : Array Nat)
+    (values : List V) {id : Nat} (h : id < t.size) :
+    (t.pushData name parents values).getNode? id = t.getNode? id := by
+  induction values generalizing t with
+  | nil => rfl
+  | cons v vs ih =>
+    rw [pushData_cons, ih _ (by rw [size_addNode]; omega)]
+    simp only [addNode, getNode?, Array.getElem?_push]
+    simp only [size] at h
+    simp [Nat.ne_of_lt h]
+
+/-- The `k`-th appended data value is the data node at `t.size + k`. -/
+theorem getNode?_pushData (t : Tape V) (name : String) (parents : Array Nat) (values : List V)
+    {k : Nat} (h : k < values.length) :
+    (t.pushData name parents values).getNode? (t.size + k) =
+      some (Node.data values[k] (some name) parents) := by
+  induction values generalizing t k with
+  | nil => simp at h
+  | cons v vs ih =>
+    rw [pushData_cons]
+    cases k with
+    | zero =>
+      rw [Nat.add_zero, getNode?_pushData_of_lt _ _ _ _ (by rw [size_addNode]; omega)]
+      simp [addNode, getNode?, size]
+    | succ k =>
+      have := ih (t := (t.addNode (Node.data v (some name) parents)).1)
+        (Nat.lt_of_succ_lt_succ h)
+      rw [size_addNode] at this
+      rw [show t.size + (k + 1) = t.size + 1 + k by omega]
+      simpa using this
+
+/-- The arguments of a recorded operator on a tape whose frozen data is `Frozen`: the node of a
+value or detached port, and at a frozen, index, Boolean or integer port a node, read without a
+gradient, or host data (`Port.FrozenArg`), the frozen host data in `Frozen`. The CPU tape takes
+`Frozen := (Tensor α ·)`, the CUDA tape the host `Float` it uploads. -/
+abbrev Args (Frozen : Shape → Type) (ps : List Port) : Type :=
+  Port.Args (fun _ => Nat) (Port.FrozenArg (fun _ => Nat) Frozen) ps
+    fun β _ s => Port.FrozenArg (fun _ => Nat) (Tensor β ·) s
+
+/-- The tape nodes among the arguments, in port order: the node of every value or detached port
+and of every frozen, index, Boolean or integer port that names one. -/
+def Args.nodes {Frozen : Shape → Type} : (ps : List Port) → Args Frozen ps → List Nat
+  | [], () => []
+  | ⟨.value, _⟩ :: ps, (x, xs) | ⟨.detached, _⟩ :: ps, (x, xs) => x :: nodes ps xs
+  | ⟨.frozen, _⟩ :: ps, (x, xs) => (Port.FrozenArg.ref? id x).toList ++ nodes ps xs
+  | ⟨.index _, _⟩ :: ps, (x, xs) | ⟨.bool, _⟩ :: ps, (x, xs) | ⟨.integer _ _, _⟩ :: ps, (x, xs) =>
+      (Port.FrozenArg.ref? id x).toList ++ nodes ps xs
+
+/-- The tape nodes among the frozen, index, Boolean and integer arguments, in port order: the
+nodes a recorded operator reads without a gradient, which its node lists as parents after those of
+its value and detached ports. -/
+def Args.reads {Frozen : Shape → Type} : (ps : List Port) → Args Frozen ps → List Nat
+  | [], () => []
+  | ⟨.value, _⟩ :: ps, (_, xs) | ⟨.detached, _⟩ :: ps, (_, xs) => reads ps xs
+  | ⟨.frozen, _⟩ :: ps, (x, xs) => (Port.FrozenArg.ref? id x).toList ++ reads ps xs
+  | ⟨.index _, _⟩ :: ps, (x, xs) | ⟨.bool, _⟩ :: ps, (x, xs) | ⟨.integer _ _, _⟩ :: ps, (x, xs) =>
+      (Port.FrozenArg.ref? id x).toList ++ reads ps xs
+
+/-- The outputs of a recorded operator on a tape: the node of a value output, and at an index,
+Boolean or integer output the node that holds it or host data (`Port.FrozenArg`). The CPU tape
+returns a node at every output; the CUDA tape returns host data where an output has no device
+form. -/
+abbrev Outs (ps : List Port) : Type :=
+  Port.Outs (fun _ => Nat) ps fun β _ s => Port.FrozenArg (fun _ => Nat) (Tensor β ·) s
+
 /-!
 ## Resolving contributions
 -/
@@ -215,6 +315,14 @@ def Node.contributions (n : Node V) (id : Nat) (d : V) : Result (Array (Nat × V
 @[simp] theorem Node.contributions_leaf (value : V) (name : Option String) (requiresGrad : Bool)
     (id : Nat) (d : V) : (Node.leaf value name requiresGrad).contributions id d = .ok #[] := by
   show (Node.leaf value name requiresGrad).resolve id #[] = .ok #[]
+  unfold resolve
+  rw [Array.mapM_empty]
+  rfl
+
+/-- A data node sends no contributions, whatever its parents. -/
+@[simp] theorem Node.contributions_data (value : V) (name : Option String) (parents : Array Nat)
+    (id : Nat) (d : V) : (Node.data value name parents).contributions id d = .ok #[] := by
+  show (Node.data value name parents).resolve id #[] = .ok #[]
   unfold resolve
   rw [Array.mapM_empty]
   rfl
@@ -336,6 +444,84 @@ theorem Node.resolve_of_parents_eq_range {n : Node V} {id m : Nat} {cs : Array (
   have hc' := h c hc
   simp only [hp, Array.getElem?_range, hc', ite_true, true_and]
   exact Nat.lt_of_lt_of_le hc' hm
+
+/-!
+## Tapes the sweeps treat alike
+-/
+
+/-- Two nodes at the position `id` that every reverse sweep treats alike: the same forward value,
+the same flag and the same contributions for every cotangent. Their parents may differ where no
+contribution names them. -/
+def Node.Same (id : Nat) (n m : Node V) : Prop :=
+  n.value = m.value ∧ n.requiresGrad = m.requiresGrad ∧
+    ∀ d, n.contributions id d = m.contributions id d
+
+/-- Two tapes that every reverse sweep treats alike: the same number of nodes, and at each id nodes
+that are `Node.Same`. Edges that carry no gradient (parents that no contribution names) are not
+compared, so a tape and the same tape without them are `SameSweep`
+(`TorchLean.Tape.apply_sameSweep`). -/
+def SameSweep (t u : Tape V) : Prop :=
+  t.size = u.size ∧ ∀ id n, t.getNode? id = some n → ∃ m, u.getNode? id = some m ∧ Node.Same id n m
+
+theorem SameSweep.refl (t : Tape V) : SameSweep t t :=
+  ⟨rfl, fun _ n h => ⟨n, h, rfl, rfl, fun _ => rfl⟩⟩
+
+/-- On `SameSweep` tapes a missing node is missing on both. -/
+theorem SameSweep.getNode?_none {t u : Tape V} (h : SameSweep t u) {id : Nat}
+    (hn : t.getNode? id = none) : u.getNode? id = none := by
+  simp only [getNode?, Array.getElem?_eq_none_iff] at hn ⊢
+  have := h.1
+  simp only [size] at this
+  omega
+
+/-- `SameSweep` tapes hold the same value at every id. -/
+theorem SameSweep.getValue? {t u : Tape V} (h : SameSweep t u) (id : Nat) :
+    t.getValue? id = u.getValue? id := by
+  unfold Tape.getValue?
+  cases hn : t.getNode? id with
+  | none => rw [h.getNode?_none hn]
+  | some n =>
+    obtain ⟨m, hm, hv, -⟩ := h.2 id n hn
+    rw [hm]
+    simp [hv]
+
+/-- `SameSweep` tapes have the same flag at every id. -/
+theorem SameSweep.requiresGrad {t u : Tape V} (h : SameSweep t u) (id : Nat) :
+    (t.getNode? id).any (·.requiresGrad) = (u.getNode? id).any (·.requiresGrad) := by
+  cases hn : t.getNode? id with
+  | none => rw [h.getNode?_none hn]
+  | some n =>
+    obtain ⟨m, hm, -, hr, -⟩ := h.2 id n hn
+    rw [hm]
+    simp [hr]
+
+/-- Appending two nodes that are `Node.Same` at the new id keeps two tapes `SameSweep`. -/
+theorem SameSweep.addNode {t u : Tape V} (h : SameSweep t u) {n m : Node V}
+    (hnm : Node.Same t.size n m) : SameSweep (t.addNode n).1 (u.addNode m).1 := by
+  refine ⟨by simp [h.1], fun id k hk => ?_⟩
+  have hs : t.nodes.size = u.nodes.size := h.1
+  simp only [Tape.addNode, getNode?, Array.getElem?_push] at hk ⊢
+  by_cases hid : id = t.nodes.size
+  · subst hid
+    simp only [ite_true] at hk
+    cases hk
+    exact ⟨m, by simp [hs], hnm⟩
+  · simp only [hid, ite_false] at hk
+    obtain ⟨m', hm', hsame⟩ := h.2 id k hk
+    refine ⟨m', ?_, hsame⟩
+    simp only [show id ≠ u.nodes.size by rw [← hs]; exact hid, ↓reduceIte]
+    exact hm'
+
+/-- Appending the same data values with any parents keeps two tapes `SameSweep`: a data node sends
+nothing. -/
+theorem SameSweep.pushData {t u : Tape V} (h : SameSweep t u) (name : String)
+    (ps qs : Array Nat) (values : List V) :
+    SameSweep (t.pushData name ps values) (u.pushData name qs values) := by
+  induction values generalizing t u with
+  | nil => exact h
+  | cons v vs ih =>
+    rw [pushData_cons, pushData_cons]
+    exact ih (h.addNode ⟨rfl, rfl, fun d => by simp⟩)
 
 /-!
 ## Reverse sweeps
@@ -775,6 +961,131 @@ theorem backwardDenseAllAround_run' [GradZero V] {W : Type}
         fun r => pure (totalize t r.1)) =
       ((denseSweep t).run t t.nodes.size grads >>= fun reached => pure (totalize t reached))
     rw [← h, bind_map_left]
+
+/-- `addGradDense` reads a node's value and flag only, so it is the same on `SameSweep` tapes. -/
+theorem SameSweep.addGradDense {t u : Tape V} (h : SameSweep t u) :
+    addGradDense t = addGradDense u := by
+  funext grads id g
+  unfold Tape.addGradDense
+  cases hn : t.getNode? id with
+  | none => rw [h.getNode?_none hn]
+  | some n =>
+    obtain ⟨m, hm, hv, hr, -⟩ := h.2 id n hn
+    rw [hm]
+    cases n; cases m
+    simp only at hv hr
+    subst hv hr
+    rfl
+
+/-- `addGradAll` reads a node's value and flag only, so it is the same on `SameSweep` tapes. -/
+theorem SameSweep.addGradAll {t u : Tape V} (h : SameSweep t u) :
+    addGradAll t = addGradAll u := by
+  funext grads id g
+  unfold Tape.addGradAll
+  cases hn : t.getNode? id with
+  | none => rw [h.getNode?_none hn]
+  | some n =>
+    obtain ⟨m, hm, hv, hr, -⟩ := h.2 id n hn
+    rw [hm]
+    cases n; cases m
+    simp only at hv hr
+    subst hv hr
+    rfl
+
+omit [GradValue V] in
+/-- The visits of `denseSweep` and `denseFromSweep` agree on `SameSweep` tapes. -/
+private theorem SameSweep.run {S : Type} (sweep : Tape V → Sweep Result V S) {t u : Tape V}
+    (h : SameSweep t u)
+    (hcot : ∀ s id n m, Node.Same id n m → (sweep t).cotangent s id n = (sweep u).cotangent s id m)
+    (hacc : (sweep t).accumulate = (sweep u).accumulate)
+    (hret : (sweep t).retire = (sweep u).retire)
+    (hpull : ∀ id n, (sweep t).pullback id n = n.contributions id)
+    (hpull' : ∀ id n, (sweep u).pullback id n = n.contributions id)
+    (hfail : ∀ {β : Type} (e : String), ((sweep t).fail e : Result β) = (sweep u).fail e)
+    (k : Nat) (s : S) : (sweep t).run t k s = (sweep u).run u k s := by
+  induction k generalizing s with
+  | zero => rfl
+  | succ k ih =>
+    simp only [Sweep.run]
+    have hstep : (sweep t).step t s k = (sweep u).step u s k := by
+      unfold Sweep.step
+      cases hn : t.getNode? k with
+      | none => rw [h.getNode?_none hn]; exact hfail _
+      | some n =>
+        obtain ⟨m, hm, hv, hr, hc⟩ := h.2 k n hn
+        rw [hm]
+        dsimp only
+        rw [hr, hcot s k n m ⟨hv, hr, hc⟩]
+        simp only [hpull, hpull', hc, hacc, hret]
+    rw [hstep]
+    cases (sweep u).step u s k with
+    | error e => rfl
+    | ok s' => exact ih s'
+
+/-- Every sweep of `backwardDense` agrees on `SameSweep` tapes, for every output and seed. -/
+theorem SameSweep.backwardDense {t u : Tape V} (h : SameSweep t u) (outId : Nat) (seed : V) :
+    t.backwardDense outId seed = u.backwardDense outId seed := by
+  have hseed : seedDense t outId seed = seedDense u outId seed := by
+    have hs : t.nodes.size = u.nodes.size := h.1
+    unfold seedDense
+    rw [hs]
+    cases hn : t.getNode? outId with
+    | none => rw [h.getNode?_none hn]
+    | some n =>
+      obtain ⟨m, hm, hv, hr, -⟩ := h.2 outId n hn
+      rw [hm]
+      cases n; cases m
+      simp only at hv hr
+      subst hv hr
+      rfl
+  unfold Tape.backwardDense
+  rw [hseed]
+  have hs : t.nodes.size = u.nodes.size := h.1
+  cases seedDense u outId seed with
+  | error e => rfl
+  | ok grads =>
+    show (denseSweep t).run t t.nodes.size grads = (denseSweep u).run u u.nodes.size grads
+    rw [hs]
+    exact SameSweep.run denseSweep h (fun _ _ _ _ _ => rfl)
+      (by simp only [denseSweep, h.addGradDense]) rfl (fun _ _ => rfl) (fun _ _ => rfl)
+      (fun _ => rfl) _ _
+
+/-- `backwardDenseAll` agrees on `SameSweep` tapes, for every output and seed. -/
+theorem SameSweep.backwardDenseAll [GradZero V] {t u : Tape V} (h : SameSweep t u) (outId : Nat)
+    (seed : V) : t.backwardDenseAll outId seed = u.backwardDenseAll outId seed := by
+  unfold Tape.backwardDenseAll
+  rw [h.backwardDense]
+  have htot : totalize t = totalize u := by
+    funext grads
+    unfold totalize
+    have hs : t.nodes.size = u.nodes.size := h.1
+    apply Array.ext (by simp [hs])
+    intro i hi hi'
+    have ht : i < t.nodes.size := by simpa using hi
+    have hu : i < u.nodes.size := by simpa using hi'
+    simp only [Array.getElem_mapIdx]
+    obtain ⟨m, hm, hv, -, -⟩ := h.2 i (t.nodes[i]'ht) (Array.getElem?_eq_getElem ht)
+    have hm' : u.nodes[i]'hu = m :=
+      Option.some.inj ((Array.getElem?_eq_getElem hu).symm.trans hm)
+    rw [hm', hv]
+  rw [htot]
+
+/-- `backwardDenseFrom` agrees on `SameSweep` tapes, for every start. -/
+theorem SameSweep.backwardDenseFrom {t u : Tape V} (h : SameSweep t u) (grads0 : Array V) :
+    t.backwardDenseFrom grads0 = u.backwardDenseFrom grads0 := by
+  unfold Tape.backwardDenseFrom
+  have hs : t.nodes.size = u.nodes.size := h.1
+  rw [hs]
+  split
+  · show (denseFromSweep t).run t u.nodes.size grads0 = (denseFromSweep u).run u u.nodes.size grads0
+    refine SameSweep.run denseFromSweep h ?_ (by simp only [denseFromSweep, h.addGradAll]) rfl
+      (fun _ _ => rfl) (fun _ _ => rfl) (fun _ => rfl) _ _
+    rintro s id n m ⟨hv, -, -⟩
+    cases n; cases m
+    simp only at hv
+    subst hv
+    rfl
+  · rfl
 
 end Tape
 end TorchLean

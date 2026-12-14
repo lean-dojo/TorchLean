@@ -77,8 +77,11 @@ on the runtime:
   each add no heartbeats to their actions, so their keys, tags and closures are not built;
   a span around a pure computation in `IO.lazyPure` holds at least the heartbeats of the
   computation alone, so the compiler did not move the work out of it; and 200000 spans in one
-  capture take at most 2.5 times as long as 100000 (best of three each; a quadratic capture
-  takes 4 times as long). The nanoseconds per span are printed, not checked.
+  capture take at most 2.5 times the heartbeats of 100000 (a capture that allocated quadratically
+  would take about 4 times as many, as building a fresh list of each length up to `n` does, which
+  the check also measures). Heartbeats count Lean's small allocations on the thread, so the check
+  does not depend on the load of the machine. The heartbeats and nanoseconds per span are printed;
+  the nanoseconds are not checked.
 - `runScopes`: nesting, tags inherited from `within` with the span's own winning, a meter's
   counters, meter failures reported without changing the result, an action's error kept over a
   meter failure, forward-to-backward flows across two recordings that reuse a node id, the
@@ -97,7 +100,8 @@ on the runtime:
   link to it, and a capture inside a capture records into the outer one; `threadId` is
   `IO.getTID` on two threads; `Capture.stop` on another thread throws and leaves the capture to
   stop on its own; a span open while one capture stops and the next starts on its thread is
-  unfinished in the first and stays out of the second.
+  unfinished in the first and stays out of the second; a capture started after a second stop of
+  an ended one records.
 - `runStub`, on a device of our own (`stubDevice`, passed to the capture, not installed), which
   notes when a device with no mark outstanding is marked (where LibTorch synchronizes a stream to
   take an anchor): each device is anchored once, in a `profiler` span named `anchor`, also after
@@ -107,7 +111,7 @@ on the runtime:
   thread are counted on it, and a device whose anchor is dropped takes no mark; stamps without
   drift correction are an issue; native calls are taken in `profiler` spans named `calls` once
   they hold `flushAt` marks, counted by calls and not by spans, so that no more than that many
-  wait; and twice the marked stages take at most 2.5 times as long.
+  wait; and twice the marked stages take at most 2.5 times the heartbeats.
 - `runAlone`: the executable `profiler_alone`, which imports only the profiler's modules and links
   none of TorchLean's other native code, records a capture on two threads.
 - `runSelf`: self and total counters of a step around a phase, the totals they sum to, a forward
@@ -1014,6 +1018,16 @@ def runThreads : IO Unit := do
   expect "a span across captures" ((eventsOf c₁).map (·.key.name) == ["one"] &&
     c₁.issues.length == 1 && (eventsOf c₂).map (·.key.name) == ["two", "three"] &&
     c₂.issues == [])
+  -- A second stop of an ended capture leaves the count of captures in progress as it is, so a
+  -- capture started after it records (a count taken down twice would wrap or hide it).
+  let some ended ← Capture.start 100 | throw (IO.userError "no capture to stop twice")
+  let _ ← ended.stop
+  let _ ← ended.stop
+  let some later ← Capture.start 100 | throw (IO.userError "no capture after a second stop")
+  scope (key "later") (pure ())
+  let c₃ ← later.stop
+  expect "a capture after a second stop of an ended one"
+    ((eventsOf c₃).map (·.key.name) == ["later"])
 
 /-- Heartbeats of `action`, run `n` times. -/
 def beatsOf (n : Nat) (action : IO Unit) : IO Nat := do
@@ -1024,22 +1038,34 @@ def beatsOf (n : Nat) (action : IO Unit) : IO Nat := do
 /-- A pure computation that allocates about `n` objects. -/
 @[noinline] def heavy (n : Nat) : Nat := ((List.range n).map (· * 3)).foldl (· + ·) 0
 
-/-- Nanoseconds of `n` spans in one capture, the best of three, and whether each capture kept
-them all and conserved its time. -/
-def spanTime (n : Nat) : IO (Nat × Bool) := do
-  let mut best := none
-  let mut ok := true
-  for _ in [0:3] do
-    let t ← IO.monoNanosNow
-    let ((), c) ← captured (limit := n + 1) do
-      for _ in [0:n] do scope (key "s") (pure ())
-    let took := (← IO.monoNanosNow) - t
-    ok := ok && (eventsOf c).length == n && conserved c
-    best := some (min took (best.getD took))
-  return (best.getD 0, ok)
+/-- The heartbeats of one capture of `n` spans (`IO.getNumHeartbeats`: Lean's count of small
+allocations on this thread, which does not depend on the load of the machine), its nanoseconds,
+and whether it kept them all and conserved its time. -/
+def spanCost (n : Nat) : IO (Nat × Nat × Bool) := do
+  let h ← IO.getNumHeartbeats
+  let t ← IO.monoNanosNow
+  let ((), c) ← captured (limit := n + 1) do
+    for _ in [0:n] do scope (key "s") (pure ())
+  let took := (← IO.monoNanosNow) - t
+  let beats := (← IO.getNumHeartbeats) - h
+  return (beats, took, (eventsOf c).length == n && conserved c)
+
+/-- The heartbeats of building, for each `i < n`, a fresh list of `i` entries, one cell at a time:
+the quadratic control of the linear-cost checks, where twice `n` takes about four times the
+heartbeats. (Appending at the end of one list would not do: the compiler reuses the cells of a list
+it holds alone, so that allocates once per entry.) -/
+def quadraticBeats (n : Nat) : IO Nat := do
+  let h ← IO.getNumHeartbeats
+  let mut total := 0
+  for i in [0:n] do
+    let mut l : List Nat := []
+    for j in [0:i] do l := j :: l
+    total := total + l.length
+  let beats := (← IO.getNumHeartbeats) - h
+  return if total == n * (n - 1) / 2 then beats else 0
 
 /-- The costs: the disabled path adds no heartbeats, a span holds the work of its action, and
-the time of a capture grows linearly with its spans. -/
+the heartbeats of a capture grow linearly with its spans. -/
 def runCosts : IO Unit := do
   -- With no capture in progress, a scope adds no heartbeats to its action. Another check of the
   -- suite may be recording, so wait until none is.
@@ -1055,10 +1081,10 @@ def runCosts : IO Unit := do
   for (name, hook) in hooks do
     let mut extra := none
     for _ in [0:200] do
-      if (← active.get) == 0 then
+      if !(← anyActive) then
         let plain ← beatsOf 100000 act
         let spanned ← beatsOf 100000 hook
-        if (← active.get) == 0 then
+        if !(← anyActive) then
           extra := some ((spanned : Int) - plain)
           break
       IO.sleep 50
@@ -1074,12 +1100,17 @@ def runCosts : IO Unit := do
   let beats := ((named c "heavy").map (·.beats)).sum
   expect s!"a span of {beats} heartbeats around work of {aloneBeats}"
     (inSpan == alone && aloneBeats ≥ n && beats ≥ aloneBeats)
-  -- Linear time: twice the spans take at most 2.5 times as long (a quadratic capture takes 4).
-  let (t₁, ok₁) ← spanTime 100000
-  let (t₂, ok₂) ← spanTime 200000
-  expect s!"200000 spans took {t₂} ns, 100000 took {t₁} ns" (ok₁ && ok₂ && 2 * t₂ ≤ 5 * t₁)
-  IO.println <| s!"  profiler capture: {t₁ / 100000} ns per span over 100000 spans, " ++
-    s!"{t₂ / 200000} over 200000"
+  -- Linear cost: twice the spans take at most 2.5 times the heartbeats, which quadratic
+  -- allocation exceeds (about 4, `quadraticBeats`).
+  let (b₁, t₁, ok₁) ← spanCost 100000
+  let (b₂, t₂, ok₂) ← spanCost 200000
+  expect s!"200000 spans took {b₂} heartbeats, 100000 took {b₁}"
+    (ok₁ && ok₂ && b₁ > 0 && 2 * b₂ ≤ 5 * b₁)
+  let (q₁, q₂) := (← quadraticBeats 2000, ← quadraticBeats 4000)
+  expect s!"the quadratic control: lists up to 4000 took {q₂} heartbeats, up to 2000 took {q₁}"
+    (q₁ > 0 && 2 * q₂ > 5 * q₁)
+  IO.println <| s!"  profiler capture: {b₁ / 100000} heartbeats and {t₁ / 100000} ns per " ++
+    s!"span over 100000 spans, {b₂ / 200000} and {t₂ / 200000} over 200000"
 
 /-! ## Export -/
 
@@ -1658,23 +1689,21 @@ def runStub : IO Unit := do
       at most {s.peak} waiting"
     ((profilerSpans c "calls").length == 4 && s.taken == 5 && s.peak ≤ 3 &&
       (profilerSpans c "anchor").length == 1 && anchoredApart c s.anchors)
-  -- Linear time: twice the stages take at most 2.5 times as long, best of three each.
-  let timeOf (n : Nat) : IO Nat := do
-    let mut best := 0
-    for k in [0:3] do
-      let st ← IO.mkRef ({} : Stub)
-      let start ← IO.monoNanosNow
-      discard <| onDevice (stubDevice st) { timing := .events } (limit := 4 * n) do
-        for _ in [0:n] do stage .phase "p" true (pure ())
-      let took := (← IO.monoNanosNow) - start
-      best := if k == 0 then took else min best took
-    pure best
-  let small ← timeOf 25000
-  let large ← timeOf 50000
-  expect s!"stages with marks in linear time: {small} ns for 25000, {large} for 50000"
-    (2 * large ≤ 5 * small)
-  IO.println s!"profiler marks: {small / 25000} ns per marked stage over 25000, \
-    {large / 50000} over 50000"
+  -- Linear cost: twice the stages take at most 2.5 times the heartbeats (`spanCost`).
+  let costOf (n : Nat) : IO (Nat × Nat) := do
+    let st ← IO.mkRef ({} : Stub)
+    let h ← IO.getNumHeartbeats
+    let start ← IO.monoNanosNow
+    discard <| onDevice (stubDevice st) { timing := .events } (limit := 4 * n) do
+      for _ in [0:n] do stage .phase "p" true (pure ())
+    let took := (← IO.monoNanosNow) - start
+    pure ((← IO.getNumHeartbeats) - h, took)
+  let (small, t₁) ← costOf 25000
+  let (large, t₂) ← costOf 50000
+  expect s!"stages with marks in linear cost: {small} heartbeats for 25000, {large} for 50000"
+    (small > 0 && 2 * large ≤ 5 * small)
+  IO.println s!"profiler marks: {small / 25000} heartbeats and {t₁ / 25000} ns per marked stage \
+    over 25000, {large / 50000} and {t₂ / 50000} over 50000"
 
 /-- The program `profiler_alone` (`TorchLeanTest.Profiler.Alone`) runs and reports its capture: the
 profiler works in a program that links none of TorchLean's native code but its own. -/

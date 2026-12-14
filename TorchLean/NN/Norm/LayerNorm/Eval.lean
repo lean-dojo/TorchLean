@@ -121,26 +121,26 @@ def valY (xV : CtxVec (contextShapes m n)) (ε : ℝ) : Vec (Shape.size [m, n]) 
 
 /-- Stage `graphMean`: the mean block. -/
 theorem get_graphMean (xV : CtxVec (contextShapes m n)) :
-    CtxVec.get (Γ := contextShapes m n ++ [[m]]) (s := [m]) (idxMean (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m]])
+    CtxVec.get (Γ := contextShapes m n ++ [[m]]ₛ) (s := [m]) (idxMean (m := m) (n := n))
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m]]ₛ)
         (graphMean (m := m) (n := n)).toData () xV) =
       valMean xV := by
-  refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n) (ss := []) (τ := [m])
+  refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n) (ss := .nil) (τ := [m])
     .nil (nodeMean (m := m) (n := n)).toNodeData () xV (idxMean (m := m) (n := n)) rfl).trans ?_
   rw [Tape.NodeData.forwardVec_of_entry (τ := [m]) (idxX (m := m) (n := n) (ss := []))
     (Tensor.mean · [⟨1, Nat.one_lt_two⟩] false)]
-  rw [Tape.GraphData.get_evalVec_input (Γ := contextShapes m n) (ss := []) .nil () xV
+  rw [Tape.GraphData.get_evalVec_input (Γ := contextShapes m n) (ss := .nil) .nil () xV
     (idxX (m := m) (n := n) (ss := [])) (idxX (m := m) (n := n) (ss := [])) rfl]
   rfl
 
 /-- Stage `graphMeanBroadcast`: the broadcast mean block. -/
 theorem get_graphMeanBroadcast (xV : CtxVec (contextShapes m n)) :
-    CtxVec.get (Γ := contextShapes m n ++ [[m], [m, n]]) (s := [m, n])
+    CtxVec.get (Γ := contextShapes m n ++ [[m], [m, n]]ₛ) (s := [m, n])
       (idxMeanBroadcast (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m], [m, n]])
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m], [m, n]]ₛ)
         (graphMeanBroadcast (m := m) (n := n)).toData () xV) =
       valMeanBroadcast xV := by
-  refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n) (ss := [[m]])
+  refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n) (ss := [[m]]ₛ)
     (τ := [m, n]) (graphMean (m := m) (n := n)).toData
       (nodeMeanBroadcast (m := m) (n := n)).toNodeData () xV
     (idxMeanBroadcast (m := m) (n := n)) rfl).trans ?_
@@ -150,34 +150,34 @@ theorem get_graphMeanBroadcast (xV : CtxVec (contextShapes m n)) :
 
 /-- Stage `graphCentered`: the centered block. -/
 theorem get_graphCentered (xV : CtxVec (contextShapes m n)) :
-    CtxVec.get (Γ := contextShapes m n ++ [[m], [m, n], [m, n]]) (s := [m, n])
+    CtxVec.get (Γ := contextShapes m n ++ [[m], [m, n], [m, n]]ₛ) (s := [m, n])
       (idxCentered (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m], [m, n], [m, n]])
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m], [m, n], [m, n]]ₛ)
         (graphCentered (m := m) (n := n)).toData () xV) =
       valCentered xV := by
-  refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n) (ss := [[m], [m, n]])
+  refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n) (ss := [[m], [m, n]]ₛ)
     (τ := [m, n]) (graphMeanBroadcast (m := m) (n := n)).toData
       (nodeCentered (m := m) (n := n)).toNodeData () xV
     (idxCentered (m := m) (n := n)) rfl).trans ?_
   rw [Tape.NodeData.forwardVec_of_zipWith
-    (idxX (m := m) (n := n) (ss := [[m], [m, n]])) (idxMeanBroadcast (m := m) (n := n))
+    (idxX (m := m) (n := n) (ss := [[m], [m, n]]ₛ)) (idxMeanBroadcast (m := m) (n := n))
     (· - ·)]
-  rw [Tape.GraphData.get_evalVec_input (Γ := contextShapes m n) (ss := [[m], [m, n]])
+  rw [Tape.GraphData.get_evalVec_input (Γ := contextShapes m n) (ss := [[m], [m, n]]ₛ)
     (graphMeanBroadcast (m := m) (n := n)).toData () xV
-    (idxX (m := m) (n := n) (ss := [[m], [m, n]]))
+    (idxX (m := m) (n := n) (ss := [[m], [m, n]]ₛ))
     (idxX (m := m) (n := n) (ss := [])) rfl, get_graphMeanBroadcast]
   rfl
 
 /-- Stage `graphCenteredSq`: the squared centered block. -/
 theorem get_graphCenteredSq (xV : CtxVec (contextShapes m n)) :
-    CtxVec.get (Γ := contextShapes m n ++ [[m], [m, n], [m, n], [m, n]])
+    CtxVec.get (Γ := contextShapes m n ++ [[m], [m, n], [m, n], [m, n]]ₛ)
       (s := [m, n]) (idxCenteredSq (m := m) (n := n))
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := [[m], [m, n], [m, n], [m, n]])
+        (ss := [[m], [m, n], [m, n], [m, n]]ₛ)
         (graphCenteredSq (m := m) (n := n)).toData () xV) =
       valCenteredSq xV := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-    (ss := [[m], [m, n], [m, n]]) (τ := [m, n])
+    (ss := [[m], [m, n], [m, n]]ₛ) (τ := [m, n])
     (graphCentered (m := m) (n := n)).toData
     (nodeCenteredSq (m := m) (n := n)).toNodeData () xV
       (idxCenteredSq (m := m) (n := n)) rfl).trans ?_
@@ -189,14 +189,14 @@ theorem get_graphCenteredSq (xV : CtxVec (contextShapes m n)) :
 /-- Stage `graphVar`: the variance block. -/
 theorem get_graphVar (xV : CtxVec (contextShapes m n)) :
     CtxVec.get
-      (Γ := contextShapes m n ++ [[m], [m, n], [m, n], [m, n], [m]])
+      (Γ := contextShapes m n ++ [[m], [m, n], [m, n], [m, n], [m]]ₛ)
       (s := [m]) (idxVar (m := m) (n := n))
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := [[m], [m, n], [m, n], [m, n], [m]])
+        (ss := [[m], [m, n], [m, n], [m, n], [m]]ₛ)
         (graphVar (m := m) (n := n)).toData () xV) =
       valVar xV := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-    (ss := [[m], [m, n], [m, n], [m, n]]) (τ := [m])
+    (ss := [[m], [m, n], [m, n], [m, n]]ₛ) (τ := [m])
     (graphCenteredSq (m := m) (n := n)).toData (nodeVar (m := m) (n := n)).toNodeData () xV
       (idxVar (m := m) (n := n)) rfl).trans ?_
   rw [Tape.NodeData.forwardVec_of_entry (τ := [m]) (idxCenteredSq (m := m) (n := n))
@@ -207,11 +207,11 @@ theorem get_graphVar (xV : CtxVec (contextShapes m n)) :
 theorem get_graphVarEps (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
     CtxVec.get (Γ := contextShapes m n ++ varianceSavedShapes m n) (s := [m])
         (idxVarEps (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := varianceSavedShapes m n)
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (varianceSavedShapes m n))
         (graphVarEps (m := m) (n := n) ε).toData () xV) =
       valVarEps xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-    (ss := [[m], [m, n], [m, n], [m, n], [m]]) (τ := [m])
+    (ss := [[m], [m, n], [m, n], [m, n], [m]]ₛ) (τ := [m])
     (graphVar (m := m) (n := n)).toData (nodeVarEps (m := m) (n := n) ε).toNodeData () xV
       (idxVarEps (m := m) (n := n))
     rfl).trans ?_
@@ -222,11 +222,11 @@ theorem get_graphVarEps (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 /-- Stage `graphStd`: the standard deviation block. -/
 theorem get_graphStd (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
     CtxVec.get (Γ := contextShapes m n ++ stdSavedShapes m n) (s := [m]) (idxStd (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n)
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (stdSavedShapes m n))
         (graphStd (m := m) (n := n) ε).toData () xV) =
       valStd xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-      (ss := varianceSavedShapes m n) (τ := [m])
+      (ss := (varianceSavedShapes m n)) (τ := [m])
     (graphVarEps (m := m) (n := n) ε).toData (nodeStd (m := m) (n := n)).toNodeData () xV
     (idxStd (m := m) (n := n)) rfl).trans ?_
   rw [Tape.NodeData.forwardVec_of_map (idxVarEps (m := m) (n := n))
@@ -236,13 +236,13 @@ theorem get_graphStd (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 
 /-- Stage `graphInvStd`: the inverse standard deviation block. -/
 theorem get_graphInvStd (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
-    CtxVec.get (Γ := contextShapes m n ++ (stdSavedShapes m n ++ [[m]])) (s := [m])
+    CtxVec.get (Γ := contextShapes m n ++ ((stdSavedShapes m n).append [[m]])) (s := [m])
       (idxInvStd (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n ++ [[m]])
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := ((stdSavedShapes m n).append [[m]]))
         (graphInvStd (m := m) (n := n) ε).toData () xV) =
       valInvStd xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-      (ss := stdSavedShapes m n) (τ := [m])
+      (ss := (stdSavedShapes m n)) (τ := [m])
     (graphStd (m := m) (n := n) ε).toData (nodeInvStd (m := m) (n := n)).toNodeData () xV
     (idxInvStd (m := m) (n := n)) rfl).trans ?_
   rw [Tape.NodeData.forwardVec_of_map (idxStd (m := m) (n := n)) Context.reciprocal,
@@ -251,13 +251,14 @@ theorem get_graphInvStd (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 
 /-- Stage `graphInvStdBroadcast`: the broadcast inverse standard deviation block. -/
 theorem get_graphInvStdBroadcast (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
-    CtxVec.get (Γ := contextShapes m n ++ (stdSavedShapes m n ++ [[m], [m, n]]))
+    CtxVec.get (Γ := contextShapes m n ++ ((stdSavedShapes m n).append [[m], [m, n]]))
       (s := [m, n]) (idxInvStdBroadcast (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n ++ [[m], [m, n]])
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := ((stdSavedShapes m n).append [[m],
+        [m, n]]))
         (graphInvStdBroadcast (m := m) (n := n) ε).toData () xV) =
       valInvStdBroadcast xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-      (ss := stdSavedShapes m n ++ [[m]])
+      (ss := ((stdSavedShapes m n).append [[m]]))
     (τ := [m, n]) (graphInvStd (m := m) (n := n) ε).toData
       (nodeInvStdBroadcast (m := m) (n := n)).toNodeData () xV
     (idxInvStdBroadcast (m := m) (n := n)) rfl).trans ?_
@@ -268,41 +269,43 @@ theorem get_graphInvStdBroadcast (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 /-- At stage `graphInvStdBroadcast`, the block at `idxCenteredForNorm` is the centered input
 `valCentered`. -/
 theorem get_idxCenteredForNorm (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
-    CtxVec.get (Γ := contextShapes m n ++ (stdSavedShapes m n ++ [[m], [m, n]]))
+    CtxVec.get (Γ := contextShapes m n ++ ((stdSavedShapes m n).append [[m], [m, n]]))
       (s := [m, n]) (idxCenteredForNorm (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n ++ [[m], [m, n]])
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := ((stdSavedShapes m n).append [[m],
+        [m, n]]))
         (graphInvStdBroadcast (m := m) (n := n) ε).toData () xV) =
       valCentered xV := by
   refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n)
-      (ss := stdSavedShapes m n ++ [[m]])
+      (ss := ((stdSavedShapes m n).append [[m]]))
     (τ := [m, n]) (graphInvStd (m := m) (n := n) ε).toData
       (nodeInvStdBroadcast (m := m) (n := n)).toNodeData () xV
     (idxCenteredForNorm (m := m) (n := n))
     (Idx.weaken (idxCentered (m := m) (n := n))
-      [[m, n], [m], [m], [m], [m]]) rfl).trans ?_
-  refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n) (ss := stdSavedShapes m n)
+      [[m, n], [m], [m], [m], [m]]ₛ) rfl).trans ?_
+  refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n) (ss :=
+    (stdSavedShapes m n))
     (τ := [m]) (graphStd (m := m) (n := n) ε).toData
       (nodeInvStd (m := m) (n := n)).toNodeData () xV _
     (Idx.weaken (idxCentered (m := m) (n := n))
-      [[m, n], [m], [m], [m]]) rfl).trans ?_
+      [[m, n], [m], [m], [m]]ₛ) rfl).trans ?_
   refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n)
-      (ss := varianceSavedShapes m n)
+      (ss := (varianceSavedShapes m n))
     (τ := [m]) (graphVarEps (m := m) (n := n) ε).toData
       (nodeStd (m := m) (n := n)).toNodeData () xV _
-    (Idx.weaken (idxCentered (m := m) (n := n)) [[m, n], [m], [m]])
+    (Idx.weaken (idxCentered (m := m) (n := n)) [[m, n], [m], [m]]ₛ)
     rfl).trans ?_
   refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n)
-    (ss := [[m], [m, n], [m, n], [m, n], [m]])
+    (ss := [[m], [m, n], [m, n], [m, n], [m]]ₛ)
     (τ := [m]) (graphVar (m := m) (n := n)).toData
       (nodeVarEps (m := m) (n := n) ε).toNodeData () xV _
-    (Idx.weaken (idxCentered (m := m) (n := n)) [[m, n], [m]]) rfl).trans ?_
+    (Idx.weaken (idxCentered (m := m) (n := n)) [[m, n], [m]]ₛ) rfl).trans ?_
   refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n)
-    (ss := [[m], [m, n], [m, n], [m, n]])
+    (ss := [[m], [m, n], [m, n], [m, n]]ₛ)
     (τ := [m]) (graphCenteredSq (m := m) (n := n)).toData
       (nodeVar (m := m) (n := n)).toNodeData () xV _
-    (Idx.weaken (idxCentered (m := m) (n := n)) [[m, n]]) rfl).trans ?_
+    (Idx.weaken (idxCentered (m := m) (n := n)) [[m, n]]ₛ) rfl).trans ?_
   refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n)
-    (ss := [[m], [m, n], [m, n]])
+    (ss := [[m], [m, n], [m, n]]ₛ)
     (τ := [m, n]) (graphCentered (m := m) (n := n)).toData
       (nodeCenteredSq (m := m) (n := n)).toNodeData () xV _
     (idxCentered (m := m) (n := n)) rfl).trans ?_
@@ -310,16 +313,16 @@ theorem get_idxCenteredForNorm (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 
 /-- Stage `graphNormalized`: the normalized block. -/
 theorem get_graphNormalized (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
-    CtxVec.get (Γ := contextShapes m n ++ (stdSavedShapes m n ++ [[m], [m, n], [m, n]]))
+    CtxVec.get (Γ := contextShapes m n ++ ((stdSavedShapes m n).append [[m], [m, n], [m, n]]))
       (s := [m, n])
-      (Idx.last (Γ := contextShapes m n) (ss := stdSavedShapes m n ++ [[m], [m, n]])
+      (Idx.last (Γ := contextShapes m n) (ss := (stdSavedShapes m n).append [[m], [m, n]])
         (τ := [m, n]))
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n]]))
         (graphNormalized (m := m) (n := n) ε).toData () xV) =
       valNormalized xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n]]) (τ := [m, n])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n]])) (τ := [m, n])
     (graphInvStdBroadcast (m := m) (n := n) ε).toData
         (nodeNormalized (m := m) (n := n)).toNodeData () xV
       _ rfl).trans ?_
@@ -331,22 +334,22 @@ theorem get_graphNormalized (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 /-- Stage `graphGammaBroadcast`: the broadcast scale block. -/
 theorem get_graphGammaBroadcast (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
     CtxVec.get
-      (Γ := contextShapes m n ++ (stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]]))
+      (Γ := contextShapes m n ++ ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]]))
       (s := [m, n]) (idxGammaBroadcast (m := m) (n := n))
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]]))
         (graphGammaBroadcast (m := m) (n := n) ε).toData () xV) =
       valGammaBroadcast xV := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n]]) (τ := [m, n])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n]])) (τ := [m, n])
     (graphNormalized (m := m) (n := n) ε).toData
         (nodeGammaBroadcast (m := m) (n := n)).toNodeData () xV
     (idxGammaBroadcast (m := m) (n := n)) rfl).trans ?_
   rw [Tape.NodeData.forwardVec_of_entry
-    (idxGamma (m := m) (n := n) (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n]]))
+    (idxGamma (m := m) (n := n) (ss := (stdSavedShapes m n).append [[m], [m, n], [m, n]]))
     (Tensor.broadcast · [m, n] _ (Shape.eraseIdx_broadcastDims [m, n] 0))]
   rw [Tape.GraphData.get_evalVec_input (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n]])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n]]))
     (graphNormalized (m := m) (n := n) ε).toData () xV _
       (idxGamma (m := m) (n := n) (ss := [])) rfl]
   rfl
@@ -355,35 +358,36 @@ theorem get_graphGammaBroadcast (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 `valNormalized`. -/
 theorem get_normForScale (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
     CtxVec.get
-      (Γ := contextShapes m n ++ (stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]]))
+      (Γ := contextShapes m n ++ ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]]))
       (s := [m, n]) (idxNormForScale (m := m) (n := n))
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]]))
         (graphGammaBroadcast (m := m) (n := n) ε).toData () xV) =
       valNormalized xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n]]) (τ := [m, n])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n]])) (τ := [m, n])
     (graphNormalized (m := m) (n := n) ε).toData
         (nodeGammaBroadcast (m := m) (n := n)).toNodeData () xV
     (idxNormForScale (m := m) (n := n))
-    (Idx.last (Γ := contextShapes m n) (ss := stdSavedShapes m n ++ [[m], [m, n]])
+    (Idx.last (Γ := contextShapes m n) (ss := (stdSavedShapes m n).append [[m], [m, n]])
       (τ := [m, n])) rfl).trans ?_
   exact get_graphNormalized ε xV
 
 /-- Stage `graphScaled`: the scaled block. -/
 theorem get_graphScaled (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
     CtxVec.get
-      (Γ := contextShapes m n ++ (stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]]))
+      (Γ := contextShapes m n ++ ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n],
+        [m, n]]))
       (s := [m, n])
       (Idx.last (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]])
+        (ss := (stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]])
         (τ := [m, n]))
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n]]))
         (graphScaled (m := m) (n := n) ε).toData () xV) =
       valScaled xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]]))
     (τ := [m, n]) (graphGammaBroadcast (m := m) (n := n) ε).toData
       (nodeScaled (m := m) (n := n)).toNodeData ()
     xV _ rfl).trans ?_
@@ -396,22 +400,23 @@ theorem get_graphScaled (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 theorem get_graphBetaBroadcast (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
     CtxVec.get
       (Γ := contextShapes m n ++
-          (stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
+          ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
       (s := [m, n]) (idxBetaBroadcast (m := m) (n := n))
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
         (graphBetaBroadcast (m := m) (n := n) ε).toData () xV) =
       valBetaBroadcast xV := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n]]))
     (τ := [m, n]) (graphScaled (m := m) (n := n) ε).toData
       (nodeBetaBroadcast (m := m) (n := n)).toNodeData () xV
     (idxBetaBroadcast (m := m) (n := n)) rfl).trans ?_
   rw [Tape.NodeData.forwardVec_of_entry
-    (idxBeta (m := m) (n := n) (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]]))
+    (idxBeta (m := m) (n := n) (ss := (stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n],
+      [m, n]]))
     (Tensor.broadcast · [m, n] _ (Shape.eraseIdx_broadcastDims [m, n] 0))]
   rw [Tape.GraphData.get_evalVec_input (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n]]))
     (graphScaled (m := m) (n := n) ε).toData () xV _ (idxBeta (m := m) (n := n) (ss := [])) rfl]
   rfl
 
@@ -420,19 +425,19 @@ theorem get_graphBetaBroadcast (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 theorem get_scaledForOutput (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
     CtxVec.get
       (Γ := contextShapes m n ++
-          (stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
+          ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
       (s := [m, n]) (idxScaledForOutput (m := m) (n := n))
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
         (graphBetaBroadcast (m := m) (n := n) ε).toData () xV) =
       valScaled xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_of_lt (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n]]))
     (τ := [m, n]) (graphScaled (m := m) (n := n) ε).toData
       (nodeBetaBroadcast (m := m) (n := n)).toNodeData () xV
     (idxScaledForOutput (m := m) (n := n))
     (Idx.last (Γ := contextShapes m n)
-      (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]])
+      (ss := (stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]])
       (τ := [m, n])) rfl).trans ?_
   exact get_graphScaled ε xV
 
@@ -440,11 +445,11 @@ theorem get_scaledForOutput (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
 theorem get_idxY (ε : ℝ) (xV : CtxVec (contextShapes m n)) :
     CtxVec.get (Γ := contextShapes m n ++ LayerNorm.savedShapes m n) (s := [m, n])
         (idxY (m := m) (n := n))
-      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+      (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
         (graph (m := m) (n := n) ε).toData () xV) =
       valY xV ε := by
   refine (Tape.GraphData.get_evalVec_snoc_last (Γ := contextShapes m n)
-    (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n], [m, n]])
+    (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
     (τ := [m, n]) (graphBetaBroadcast (m := m) (n := n) ε).toData
       (nodeY (m := m) (n := n)).toNodeData () xV
     (idxY (m := m) (n := n)) rfl).trans ?_
@@ -486,7 +491,7 @@ theorem varEps_pos_of_eps_pos {ε : ℝ} (hε : 0 < ε) (xV : CtxVec (contextSha
     ∀ i : Fin (Shape.size [m]),
       0 < CtxVec.get (Γ := contextShapes m n ++ varianceSavedShapes m n) (s := [m])
           (idxVarEps (m := m) (n := n))
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := varianceSavedShapes m n)
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (varianceSavedShapes m n))
           (graphVarEps (m := m) (n := n) ε).toData () xV) i := by
   intro i
   rw [get_graphVarEps]
@@ -497,7 +502,7 @@ theorem std_ne_zero_of_eps_pos {ε : ℝ} (hε : 0 < ε) (xV : CtxVec (contextSh
     ∀ i : Fin (Shape.size [m]),
       CtxVec.get (Γ := contextShapes m n ++ stdSavedShapes m n) (s := [m])
           (idxStd (m := m) (n := n))
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n)
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (stdSavedShapes m n))
           (graphStd (m := m) (n := n) ε).toData () xV) i ≠ 0 := by
   intro i
   rw [get_graphStd]

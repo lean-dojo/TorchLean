@@ -183,6 +183,7 @@ set(torchlean_stable_sources
   kernels.cpp
   torchlean.cpp
   matmul.cpp
+  exact.cpp
   losses.cpp
   conv_pool.cpp
   tree.cpp

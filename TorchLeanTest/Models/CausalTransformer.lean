@@ -14,13 +14,13 @@ public import TorchLeanTest.Harness.Sequence
 /-!
 # The tied token table of the causal language model
 
-`nn.CausalTransformer.indexed` with `tieWordEmbeddings := true` looks the tokens up in its table
-`E` and computes the logits as `h Eᵀ`, so the gradient of a loss for `E` is the sum of its
-gradients through the lookup and through the head. `run` takes the model of one block, three
-positions, a vocabulary of five, two heads of width two and a feed-forward width of six from the
-seed 21, with the next-token cross entropy of `objective` on the tokens `3, 1, 3` and the targets
-`1, 3, 0`. The untied model from the same seed has the same table and body, and with its head
-weight set to `E` and its head bias to zero it computes the logits of the tied one.
+`nn.CausalTransformer.indexed` with `tieWordEmbeddings := true` looks the tokens up in its table `E`
+and computes the logits as `h Eᵀ`, so the gradient of a loss for `E` is the sum of its gradients
+through the lookup and through the head. `run` takes the model of one block, three positions, a
+vocabulary of five, two heads of width two and a feed-forward width of six from the seed 21, with
+the next-token cross entropy against the labels (`Trainer.objectiveDef`) on the tokens `3, 1, 3` and
+the targets `1, 3, 0`. The untied model from the same seed has the same table and body, and with its
+head weight set to `E` and its head bias to zero it computes the logits of the tied one.
 
 The table gradient of the tied model on the CPU tape in native `Float` must be within
 `2^-40 (1 + max |g|)` of `g`, the sum of the untied model's gradients for its table and for its
@@ -61,7 +61,7 @@ def tensors {α : Type} [Storage α] : {ss : List Shape} → TensorPack α ss �
   | [], .nil => #[]
   | _ :: _, .cons t rest => #[t.toArray] ++ tensors rest
 
-/-- The gradient of the cross entropy of `objective` for each state tensor of `model` at `state`,
+/-- The gradient of the next-token cross entropy for each state tensor of `model` at `state`,
 on the CPU tape in `α`. -/
 def run.gradient {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (model : nn.IndexedModel (config.tokenShape []) (config.vocabularyShape [])
@@ -69,12 +69,15 @@ def run.gradient {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (state : TensorPack α model.stateShapes) : IO (Array (Array α)) := do
   let module ← nn.ObjectiveModule.create (α := α) (β := Fin 5) (stateShapes := model.stateShapes)
     (inputShapes := []) (dataInputShapes := [[3], [3]])
-    (loss := (nn.CausalTransformer.objective config model).loss) (initState := state)
+    (loss := (Trainer.objectiveDef
+      (target := .labels (config.tokenShape []) [] config.vocabularySize)
+      (indices := some config.vocabularySize) model (.crossEntropy 1) inferInstance).loss)
+    (initState := state)
   pure (tensors (← module.grad .nil gradient.data))
 
 /-- The check of the module docstring. -/
 def run : IO Unit := do
-  let tiedState := (nn.CausalTransformer.objective config run.tied).initState
+  let tiedState := run.tied.toStateSpec.initState
   let parts := tensors tiedState
   let n := parts.size
   expect s!"tied causal model: state shapes {run.tied.stateShapes} and {run.untied.stateShapes}"

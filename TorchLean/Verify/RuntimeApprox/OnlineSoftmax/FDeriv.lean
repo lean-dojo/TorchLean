@@ -86,36 +86,43 @@ end Tensor
 
 namespace Op
 
-/-- At every leading shape, mask, schedule and frozen scale, attention is differentiable jointly
+/-- At every leading shape, mask (`masked` and its value `ms` at the Boolean port), schedule and
+frozen scale, attention is differentiable jointly
 in the query, the key and the value, and its stored backward is the adjoint of the derivative.
 A row without an allowed key has constant zero weights. -/
 @[op_cert TorchLean.Op.scaledDotProductAttention derivative 0 1 2]
 theorem scaledDotProductAttention_prod_backward_eq_adjoint {batch : Shape}
     {rows keys depth width : Nat}
-    (mask : Option (Tensor Bool [rows, keys])) (schedule : Softmax.Schedule)
+    (masking : Op.Masking) (schedule : Softmax.Schedule)
+    (ms : Port.Values ℝ (Op.maskPorts masking [rows, keys]))
     (q : Tensor ℝ (batch ++ [rows, depth])) (k : Tensor ℝ (batch ++ [keys, depth]))
     (v : Tensor ℝ (batch ++ [keys, width])) (scale : Tensor ℝ [])
     (δ : Tensor ℝ (batch ++ [rows, width])) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ (batch ++ [rows, depth]) ×
           WithLp 2 (Tensor ℝ (batch ++ [keys, depth]) × Tensor ℝ (batch ++ [keys, width]))) =>
-        (((Op.scaledDotProductAttention (batch := batch) (depth := depth) (width := width)
-            mask schedule).rule?
-          (α := ℝ) |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, scale, ())).1)
+        (((Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
+            (depth := depth) (width := width)
+            masking schedule).rule?
+          (α := ℝ) |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, scale, ms)).1)
       (WithLp.toLp 2 (q, WithLp.toLp 2 (k, v))) ∧
     WithLp.toLp 2
-        ((((Op.scaledDotProductAttention (batch := batch) (depth := depth) (width := width)
-            mask schedule).rule?
-          (α := ℝ) |>.get rfl).backward (q, k, v, scale, ()) (δ, ())).1,
+        ((((Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
+            (depth := depth) (width := width)
+            masking schedule).rule?
+          (α := ℝ) |>.get rfl).backward (q, k, v, scale, ms) (δ, ())).1,
         WithLp.toLp 2
-          ((((Op.scaledDotProductAttention (batch := batch) (depth := depth) (width := width) mask
-            schedule).rule? (α := ℝ) |>.get rfl).backward (q, k, v, scale, ()) (δ, ())).2.1,
-          (((Op.scaledDotProductAttention (batch := batch) (depth := depth) (width := width) mask
-            schedule).rule? (α := ℝ) |>.get rfl).backward (q, k, v, scale, ()) (δ, ())).2.2.1)) =
+          ((((Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
+              (depth := depth) (width := width) masking
+            schedule).rule? (α := ℝ) |>.get rfl).backward (q, k, v, scale, ms) (δ, ())).2.1,
+          (((Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
+              (depth := depth) (width := width) masking
+            schedule).rule? (α := ℝ) |>.get rfl).backward (q, k, v, scale, ms) (δ, ())).2.2.1)) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ (batch ++ [rows, depth]) ×
           WithLp 2 (Tensor ℝ (batch ++ [keys, depth]) × Tensor ℝ (batch ++ [keys, width]))) =>
-        (((Op.scaledDotProductAttention (batch := batch) (depth := depth) (width := width)
-            mask schedule).rule?
-          (α := ℝ) |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, scale, ())).1)
+        (((Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
+            (depth := depth) (width := width)
+            masking schedule).rule?
+          (α := ℝ) |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, scale, ms)).1)
         (WithLp.toLp 2 (q, WithLp.toLp 2 (k, v)))).adjoint δ := by
   op_deriv
 

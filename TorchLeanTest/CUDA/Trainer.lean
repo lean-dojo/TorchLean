@@ -134,7 +134,8 @@ def checkLargeBatchMeanAt {α : Type} [Storage α] [Context α]
   let trainer ← makeTrainer (Tensor.scalar 0)
   let some step := trainer.step?
     | throw <| IO.userError "CUDA trainer omitted its training step"
-  let some mean ← step (.native (.sgd rate)) (Array.replicate 10 (.nil, .nil)) true
+  let some mean ← step (.native (.entrywise (optim.SGD.rule rate)))
+      (Array.replicate 10 (.nil, .nil)) true
     | throw <| IO.userError "CUDA trainer omitted requested batch loss"
   let magnitude ← TensorTransfer.toFloat large
   let actualMean ← TensorTransfer.toFloat mean.item
@@ -148,12 +149,16 @@ def checkLargeBatchMeanAt {α : Type} [Storage α] [Context α]
 
 /--
 A trainable parameter that the sweep does not reach, unused or read only through `detach`, gets the
-zero gradient on the native CUDA step, as on the dense sweeps: SGD and Adam leave it bit for bit
-unchanged and AdamW only decays it, for one sample and for a batch.
+zero gradient on the native CUDA step, as on the dense sweeps: the entrywise rules (SGD, momentum
+SGD, AdaGrad, RMSProp, Adadelta) and Adam leave it bit for bit unchanged and AdamW only decays it,
+for one sample and for a batch.
 -/
 def checkUnreachedParameters : IO Unit := do
   let optimizers : Array (optim.Native Float) :=
-    #[.sgd 0.1, .adam 0.1 0.9 0.999 1e-8, .adamW 0.1 0.5 0.9 0.999 1e-8]
+    #[.entrywise (optim.SGD.rule 0.1), .entrywise (optim.MomentumSGD.rule 0.1 0.9),
+      .entrywise (optim.Adagrad.rule 0.1 1e-10), .entrywise (optim.RMSprop.rule 0.1 0.99 1e-8),
+      .entrywise (optim.Adadelta.rule 1 0.9 1e-6), .adam 0.1 0.9 0.999 1e-8,
+      .adamW 0.1 0.5 0.9 0.999 1e-8]
   for optimizer in optimizers do
     for samples in #[1, 3] do
       let makeTrainer := ScalarTrainer.create
@@ -186,7 +191,7 @@ def checkUnreachedParameters : IO Unit := do
               detached.item.toBits == (5.0 : Float).toBits do
             throw <| IO.userError
               s!"CUDA native step changed unreached parameters: {unused.item}, {detached.item}"
-      if let .sgd _ := optimizer then
+      if let .entrywise { name := "SGD", .. } := optimizer then
         unless isClose used.item 1.6 do
           throw <| IO.userError s!"CUDA SGD step of the used parameter: got {used.item}"
 
@@ -212,7 +217,7 @@ def checkRunningMeanBits : IO Unit := do
   let batch := samples.map fun x =>
     ((.cons (Tensor.scalar x.toFloat32) .nil : TensorPack Float32 [[]]),
       (.nil : TensorPack Float32 []))
-  discard <| step (.native (.sgd 1)) batch false
+  discard <| step (.native (.entrywise (optim.SGD.rule 1))) batch false
   let .cons parameter .nil ← trainer.getState
   let actual ← TensorTransfer.toFloat parameter.item
   let mut mean ← LibTorch.Buffer.ofFloatArrayIO ⟨#[samples[0]!]⟩
@@ -242,8 +247,8 @@ def checkBatchNormState : IO Unit := do
     else
       throw <| IO.userError "CUDA BatchNorm state is missing its running statistics"
 
-/-- A trainable parameter the loss does not use: a host optimizer updates it with a zero
-gradient, as on the CPU. -/
+/-- A trainable parameter the loss does not use: momentum SGD, an entrywise rule, updates it on
+the device with a zero gradient, as on the CPU. -/
 def checkDisconnectedParameter : IO Unit := do
   let objective ← nn.ObjectiveModule.create
     (α := Float) (β := Float) (stateShapes := [[], []]) (inputShapes := [])
@@ -257,7 +262,8 @@ def checkDisconnectedParameter : IO Unit := do
   let state ← objective.state
   unless isClose (state.get 0).item 0.5 && (state.get 1).item == 2.0 do
     throw <| IO.userError
-      s!"CUDA host update with an unused parameter: {(state.get 0).item}, {(state.get 1).item}"
+      s!"CUDA momentum update with an unused parameter: {(state.get 0).item}, \
+        {(state.get 1).item}"
 
 /-- A scalar square gives Adam a changing gradient with just one parameter. -/
 def quadraticObjective (initial : Float) :
@@ -378,7 +384,9 @@ def checkAdamCheckpointEpsilon : IO Unit := do
     let history : Session.OptimizerState :=
       { adamConfig := config, adam := state
         muon := ← IO.mkRef Std.HashMap.emptyWithCapacity
-        soap := ← IO.mkRef Std.HashMap.emptyWithCapacity }
+        soap := ← IO.mkRef Std.HashMap.emptyWithCapacity
+        entrywiseRule := ← IO.mkRef none
+        entrywise := ← IO.mkRef Std.HashMap.emptyWithCapacity }
     let mBytes ← LibTorch.Buffer.toBytesIO m
     let vBytes ← LibTorch.Buffer.toBytesIO v
     try

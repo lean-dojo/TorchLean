@@ -166,6 +166,14 @@ class Algebraic (α : Type) extends
   the exact fraction rounds it once. A configured binary format writes the same fraction out, since
   it checks its rounding for zero and takes its smallest positive value there. -/
   defaultEpsilon : α := Rat.cast (1 / 1000000 : Rat)
+  /-- The unit of a 32-bit draw `d`, the fraction `d / 2^32` rounded as `ratCast` rounds it, for
+  every draw `d < 2^32`, computed without forming the rational: `Random.sampleUnit` takes it
+  (`Random.sampleUnit_eq_sampleUnitFast`), so the uniform, Bernoulli and normal draws do. The
+  default casts the fraction; binary64 divides the draw by `2^32` in binary64
+  (`Numeric.HostFloat.unitDraw`), which rounds the fraction once. -/
+  unitDraw : {unit : Nat → α //
+      ∀ d, d < 2 ^ 32 → unit d = Rat.cast ((d : Rat) / ((2 ^ 32 : Nat) : Rat))} :=
+    ⟨fun d => Rat.cast ((d : Rat) / ((2 ^ 32 : Nat) : Rat)), fun _ _ => rfl⟩
   /-- Decision procedure for the scalar type's strict order. -/
   decidableGT : DecidableRel (· > · : α → α → Prop)
   /--
@@ -759,6 +767,7 @@ end Numeric.HostFloat
 /-- Full `Context` instance for `Float` (runtime backend). -/
 @[inline] instance : Context Float where
   toRatCast := inferInstance
+  unitDraw := ⟨Numeric.HostFloat.unitDraw, fun _ hd => Numeric.HostFloat.unitDraw_eq hd⟩
   sqrtNat n := Numeric.HostFloat.sqrtNat n
   divNat x n := Numeric.HostFloat.divNat x n
   decidableGT := inferInstance

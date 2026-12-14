@@ -18,18 +18,22 @@ takes a reference, and an index, Boolean or integer port takes data. A frozen po
 fixed data or a recorded reference whose value receives no gradient (`Frozen`).
 `Ref` and `Data` are the interpreter's reference and data types. A list of ports takes its
 arguments as nested pairs ending in `Unit`, as in `Values`. Every interpreter takes its arguments in
-this family (`Port.Args`), with its own frozen arguments: the CPU and CUDA tapes and a session hold
-the frozen tensor, a model's call and the typed graph hold `FrozenArg`. An interpreter returns the
-outputs of an operator in the family `Port.Outs`: a reference for a value output and data for an
-index, Boolean or integer output.
+this family (`Port.Args`), with its own frozen arguments and data. `Port.FrozenArg` is "a recorded
+reference or fixed data": a model's call and the typed graph take it at a frozen port, and the CPU
+and CUDA tapes and a session take it at every frozen, index, Boolean and integer port, so a
+comparison's Boolean output recorded at a tape position can be the mask of a later operator
+(`TorchLean.Tape.Args`). An interpreter returns the outputs of an operator in the family
+`Port.Outs`: a reference for a value output and data for an index, Boolean or integer output, which
+on the tapes and in a session is again a `Port.FrozenArg` (`TorchLean.Tape.Outs`).
 -/
 
 @[expose] public section
 
 namespace TorchLean
 
-/-- The argument of a frozen port: fixed data, or a recorded reference whose value is read without
-a gradient. -/
+/-- A recorded reference whose value is read without a gradient, or fixed data: the argument of a
+frozen port, and on the tapes and in a session the argument and output of an index, Boolean or
+integer port too. -/
 inductive Port.FrozenArg (Ref Data : Shape → Type) (s : Shape) where
   /-- Fixed data. -/
   | data (x : Data s)
@@ -52,11 +56,25 @@ abbrev Port.Outs (Ref : Shape → Type) (ps : List Port)
     (Data : (β : Type) → [Storage β] → Shape → Type := fun β _ s => Tensor β s) : Type :=
   List.TProd (Port.Slot Ref (fun _ => Unit) (fun _ => Unit) Data) ps
 
-/-- The outputs `xs` with `f` applied to the reference of each value output. -/
-def Port.Outs.map {Ref Ref' : Shape → Type} {Data : (β : Type) → [Storage β] → Shape → Type}
-    (f : ∀ {s}, Ref s → Ref' s) (ps : List Port) (xs : Port.Outs Ref ps Data) :
-    Port.Outs Ref' ps Data :=
-  List.TProd.map (Port.Slot.map f (fun _ => ()) (fun _ => ()) (fun x => x)) ps xs
+/-- The outputs `xs` with `f` applied to the reference of each value output and `g` to the data of
+each index, Boolean or integer output. -/
+def Port.Outs.map {Ref Ref' : Shape → Type} {Data Data' : (β : Type) → [Storage β] → Shape → Type}
+    (f : ∀ {s}, Ref s → Ref' s) (g : ∀ {β : Type} [Storage β] {s}, Data β s → Data' β s)
+    (ps : List Port) (xs : Port.Outs Ref ps Data) : Port.Outs Ref' ps Data' :=
+  List.TProd.map (Port.Slot.map (value' := Ref') (frozen' := fun _ => Unit)
+    (detached' := fun _ => Unit) (data' := Data') f (fun _ => ()) (fun _ => ()) g) ps xs
+
+/-- The fixed data or reference `x` with `f` applied to the reference. -/
+def Port.FrozenArg.mapRef {Ref Ref' Data : Shape → Type} {s : Shape} (f : Ref s → Ref' s) :
+    Port.FrozenArg Ref Data s → Port.FrozenArg Ref' Data s
+  | .data x => .data x
+  | .ref x => .ref (f x)
+
+/-- The reference of `x` under `f`, `none` for fixed data. -/
+def Port.FrozenArg.ref? {Ref Data : Shape → Type} {s : Shape} {κ : Type} (f : Ref s → κ) :
+    Port.FrozenArg Ref Data s → Option κ
+  | .data _ => none
+  | .ref x => some (f x)
 
 namespace List.TProd
 

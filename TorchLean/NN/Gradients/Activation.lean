@@ -328,7 +328,6 @@ The proof rewrites the gate `2 sigmoid (2 u)` as `1 + tanh u` and applies the pr
 theorem Activation.hasDerivAt_geluTanh (x : ℝ) :
     HasDerivAt Activation.geluTanh (Activation.geluTanhDeriv x) x := by
   unfold Activation.geluTanh Activation.geluTanhDeriv
-  simp only [Context.isInf_real, Bool.false_eq_true, ↓reduceIte]
   have hgate (a : ℝ) : Context.sigmoid (a + a) =
       (1 + MathFunctions.tanh a) / ((1 : ℝ) + 1) := by
     rw [Context.sigmoid_eq_exp_div, Real.exp_add, MathFunctions.tanh_real,
@@ -529,7 +528,6 @@ leaves the value unchanged. -/
 theorem Activation.silu_eq_mul_sigmoid (x : ℝ) :
     Activation.silu x = x * Context.sigmoid x := by
   unfold Activation.silu
-  simp only [Context.isInf_real, Bool.false_eq_true, ↓reduceIte]
   split_ifs
   · rfl
   · have hr : Real.exp (x / 2) * Real.exp (x / 2) = Real.exp x := by
@@ -546,7 +544,6 @@ theorem Activation.siluDeriv_eq (x : ℝ) :
     Activation.siluDeriv x =
       Context.sigmoid x + x * Numeric.sigmoidDeriv x := by
   unfold Activation.siluDeriv
-  simp only [Context.isInf_real, Bool.false_eq_true, ↓reduceIte]
   split_ifs
   · rfl
   · have hr : Real.exp (x / 2) * Real.exp (x / 2) = Real.exp x := by

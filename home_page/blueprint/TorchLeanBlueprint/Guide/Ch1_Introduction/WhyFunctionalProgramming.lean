@@ -32,6 +32,7 @@ import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
 import TorchLean.NN.Loss
 import TorchLean.NN.Session.Random
+import TorchLean.NN.Layer.Norm
 import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
@@ -467,9 +468,9 @@ length-one tensor. The first trainer runs the builder with seed `2026`. The seco
 can start from a deliberately constructed or loaded model.
 
 The `Trainer.ToModel` instance chosen during elaboration decides which case applies: for an
-`nn.Sequential` it returns the model unchanged, and for an `nn.Builder` it calls `nn.build` with
-the seed. Equal prediction types don't identify the weights, so an analysis after training still
-has to read the updated parameters.
+`nn.Sequential` (or an `nn.IndexedModel` of token ids) it returns the model unchanged, and for an
+`nn.Builder` it calls `nn.build` with the seed. Equal prediction types don't identify the weights,
+so an analysis after training still has to read the updated parameters.
 
 # Optimizer State
 
@@ -734,24 +735,28 @@ TorchLean.nn.Mode.train :
   nn.Mode
 ```
 
-The running-statistics update of batch normalization is a function too, with the old running value
-and the batch value as arguments:
+The running-statistics update of batch normalization is a function too, of the batch and the old
+running mean and variance:
 
 ```lean (name := wfRunning)
--- Old running values, batch values, momentum 0.1.
-open BatchNorm (updateRunning) in
-#eval updateRunning (α := Float) (s := [2])
-  [1.0, 2.0] [3.0, 4.0] (Tensor.full [] 0.1)
+-- Two identical samples of two channels, the old running
+-- mean and variance, momentum 0.1.
+#eval BatchNorm.runningStatistics (m := Id) (α := Float)
+  (s := [2, 2])
+  ([[3.0, 4.0], [3.0, 4.0]] : Tensor Float [2, 2])
+  ⟨1, by decide⟩ 2 ([1.0, 2.0] : Tensor Float [2])
+  ([1.0, 1.0] : Tensor Float [2]) 0.1
 ```
 ```leanOutput wfRunning
-[1.200000, 2.200000]
+([1.200000, 2.200000], [0.900000, 0.900000])
 ```
 
-The first vector holds the old running values, the second the batch statistics, and the rank-zero
-tensor weights the batch by one tenth. The result is $`0.9\cdot(1,2) + 0.1\cdot(3,4)`, the
-exponential moving average with momentum $`0.1`. Optimizer momentum weights the old buffer instead,
-so the same word names two different equations. In PyTorch, the corresponding `running_mean`
-update is:
+The channels lie along axis `1`, so the batch's channel means are $`(3,4)` and its variances zero.
+The running mean becomes $`0.9\cdot(1,2) + 0.1\cdot(3,4)`, the exponential moving average with
+momentum $`0.1`, and the running variance $`0.9\cdot(1,1)`. The update is written with the
+operators of the interpreter that runs it, so on a CUDA session it runs on the device. Optimizer
+momentum weights the old buffer instead, so the same word names two different equations. In
+PyTorch, the corresponding `running_mean` update is:
 
 ```
 # Identical rows make the batch mean exactly the vector

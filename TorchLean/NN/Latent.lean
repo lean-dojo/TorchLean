@@ -125,8 +125,9 @@ intermediate does, which can be where it is finite: at `μ = 0`, `v = 17/16` and
 `v' = g = 3 · 2^1022` both are `∞`, where `(exp v - 1) g / 2` is about `1.277e308`. Forming the
 coefficient `(exp v - 1)/2` before it meets `g` avoids that: a linearization with that coefficient
 detached does, but a second derivative through the term, as `autograd.hessian` takes, is then
-zero. Every input takes the same operations, and a NaN passes through. Over `ℝ`,
-`VAE.klToStandard_eq_sum` gives the closed form.
+zero. Every input takes the same operations, and a NaN passes through. The clamp bounds `±1` are
+fills of one scalar (`nn.functional.full`), so a backend receives no latent-shaped constant. Over
+`ℝ`, `VAE.klToStandard_eq_sum` gives the closed form.
 -/
 def VAE.klToStandard {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {latent : Shape}
     (mu logvar : Ops.Ref (m := m) (α := α) latent) (reduction : Loss.Reduction := .mean) :
@@ -134,8 +135,9 @@ def VAE.klToStandard {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {la
   let scaleBy {s : Shape} (value : α) (x : Ops.Ref (m := m) (α := α) s) :=
     Ops.apply (m := m) (α := α) .scale
       (x, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar value)), ())
-  let one ← Ops.const (m := m) (α := α) (Tensor.full latent 1)
-  let minusOne ← Ops.const (m := m) (α := α) (Tensor.full latent (-1))
+  -- One scalar each, broadcast to the latent shape: no tensor of that shape comes from the host.
+  let one ← nn.functional.full (m := m) (α := α) latent 1
+  let minusOne ← nn.functional.full (m := m) (α := α) latent (-1)
   let near ← Ops.apply (m := m) (α := α) .minimum
     ((← Ops.apply (m := m) (α := α) .maximum (logvar, minusOne, ())), one, ())
   let halfNear ← scaleBy (1 / 2) near

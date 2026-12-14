@@ -2,7 +2,8 @@
 
 This page is the reference for moving models between PyTorch and TorchLean: how the Python package
 `python/torchlean` captures a PyTorch graph, what each captured operator means in the IR, the ONNX
-reader, the Lean code that writes PyTorch modules, and the readers of `state_dict`s. The
+reader, the Lean code that writes PyTorch modules, and the readers of `state_dict`s and safetensors
+files. The
 [PyTorch README](../TorchLean/NN/PyTorch/README.md) has an example, and [the IR reference](IR.md)
 describes the IR that the captures write.
 
@@ -50,14 +51,17 @@ same document and returns it.
 The lowering reads graphs in `torch.export`'s default form and in core ATen after
 `run_decompositions()`. `torchlean.export` takes the model's `torch.export` graph when every node of
 it lowers and FX's symbolic trace otherwise, and with `prefer_torch_export=False` it skips
-`torch.export`. `torchlean.verify` captures the `torch.export` graph and checks it, and
-`@torchlean.compile` lowers the graph that `torch.compile` hands its backend. A `torch.export` graph
-that sets grad mode (`no_grad` or `enable_grad`) or autocast is refused, including inside nested
-regions. `torchlean.export` does not fall back to a symbolic trace there, since it would drop the
-mode. A mode that PyTorch's exporter erases before capture cannot be recovered from its graph;
-the checks therefore make no claim that the source's gradient choices were preserved. Capture also
-checks node provenance for grad-mode regions in core ATen decompositions.
-
+`torch.export`. `torchlean.verify` captures the `torch.export` graph and checks it; an exception
+that `torch.export.export` itself raises (for example `associative_scan` on the CPU under torch
+2.13, `torch.func.hessian` under 2.13 and 2.15, `vmap` with `in_dims=1, out_dims=1` under 2.13, 2.15
+and the 2.17 nightly) is the report "Capture is unsupported: torch.export raised" with the
+exception's type and message, and no check runs (`torchlean.export` falls back to FX there unless
+`require_torch_export` is set). `@torchlean.compile` lowers the graph that `torch.compile` hands its
+backend. A `torch.export` graph that sets grad mode (`no_grad` or `enable_grad`) or autocast is
+refused, including inside nested regions. `torchlean.export` does not fall back to a symbolic trace
+there, since it would drop the mode. A mode that PyTorch's exporter erases before capture cannot be
+recovered from its graph; the checks therefore make no claim that the source's gradient choices were
+preserved. Capture also checks node provenance for grad-mode regions in core ATen decompositions.
 The modules of `python/torchlean` split the work:
 
 - `_fx` reads the dtypes, shapes, operator names and parameter payloads of FX nodes.
@@ -72,7 +76,31 @@ The modules of `python/torchlean` split the work:
 - `_structure` plans indexing, scatters, statistics, random draws and buffer updates.
 - `_emit` gives each call its node kind and expands the structural plans into capture nodes.
 - `_graph` chooses the graph and resets the module state that a capture fills, one capture at a
-  time.
+  time. Its `_inline_transforms` replaces each functorch transform level that torch.export records
+  (`torch.vmap`'s `_vmap_increment_nesting` to `_vmap_decrement_nesting` with `_add_batch_dim` and
+  `_remove_batch_dim`, any other `_*_increment_nesting` pair) and each `flat_apply` (a call of a
+  pytree-flattened Python function, such as the `ModIndex` of indexing under
+  `TransformGetItemToIndex`, which transformers 4.57's masks use) by the ATen operators that
+  `make_fx` traces for it at fake operands of the recorded shapes, functionalized: the batching
+  rules run, so the operators are those of the whole batch, as `run_decompositions()` writes them.
+  A region that PyTorch cannot trace, or that reads or returns other than tensors, is refused with
+  its name. `torch.func.grad`, `jacrev` and `vjp` are refused: torch.export writes them with
+  `_unwrap_for_grad` and no level, and lifts the differentiated input as a constant that a functorch
+  level still wraps, which the report names (so is any such constant, lifted or made by a trace).
+  So is every higher-order operator other than these and the control-flow operators below (`scan`,
+  `associative_scan`, `flex_attention`, ...): their reports name the operator, and a Python function
+  by its qualified name. A `get_attr` reads its target off the graph's module, where torch.export
+  keeps a higher-order operator's specs and functions, and then off the model.
+- `_graph._torch_state` wraps every capture (`verify`'s, `torchlean.export`'s attempt before its FX
+  fallback, and each lowering, the compiler backend's included). On exit, refused or not, it closes
+  the functorch levels, dispatch, pre-dispatch and torch-function modes and the forward-AD dual
+  level opened inside, and writes back the grad and forward-grad modes, the torch-function state,
+  functorch's in-place and single-level switches, autocast's state, the saved-tensor hooks switch
+  and the thread's dispatch keys, all of them the thread's own. It leaves the process-wide settings
+  (the default dtype, functorch's vmap fallback switch) as they are, since another thread may have
+  set them during the capture. A trace that stops inside a transform can leave these open: on the
+  2.17 nightly a refused `torch.func.hessian` left a dual level open, and the process's next
+  hessian, `torch.export.export` or capture raised "Nested forward mode AD is not supported".
 - `_artifact.lower` writes the capture nodes as the steps of a typed artifact of format
   `torchlean.ir` (`TorchLean.IR.Artifact`): inputs, constants with their words, casts and registered
   operators, each step at its element type. The JAX capture (`jaxpr.py`) calls it too.
@@ -109,23 +137,15 @@ meanings listed under [Captured operators](#captured-operators).
 
 ## ONNX
 
-`python3 -m torchlean.onnx MODEL.onnx OUT.json` (`python/torchlean/onnx.py`) reads a static ONNX
-graph and writes it as a typed artifact (`TorchLean.IR.Artifact`) of registered operators. Each step
-runs at the floating element type (binary16, bfloat16, binary32 or binary64) of the ONNX value it
-computes, and each initializer the graph reads as data is a constant holding its own words.
-Broadcasting becomes `Op.broadcast` steps, by each operator's ONNX version (NumPy's, or `broadcast`
-and `axis` below opset 7). With `--sources SOURCES.json` it also writes the ONNX source of each
-step. `Conv` is one `Op.conv` with its groups and every leading axis, and inference
-`BatchNormalization` is `(x - mean) / sqrt(var + epsilon) * scale + bias` in that order. A
-`ReduceSum` or `ReduceMean` is one reduction over all its axes (a row-major fold in the element
-type), and `Softmax` below opset 13 keeps ONNX's coercion to two axes. Its format name, record
-version, codes and element types come from Lean's op table (`op_table()`). Lean reads the result
-with `Artifact.ofJson`, `Artifact.load` and `Program.eval`, a replay in the source precision.
-`torchlean.onnx` rejects integer and Boolean data, nodes mixing element types, a mean over an empty
-fiber, custom operator domains and a graph input with an initializer default, which the artifact
-cannot hold, unless `--bind-defaults` binds it to its default (a constant step). Integer shape and
-reduction-axis initializers remain metadata. Square roots, BatchNorm's included, are IEEE's root at
-every operand, `Op.sqrt` at `.unclamped`.
+A PyTorch model exported with `torch.onnx.export` (or a Hugging Face model through `torch.onnx` or
+optimum) comes in through `torchlean.onnx` too: `python3 -m torchlean.onnx MODEL.onnx OUT.json`
+translates each ONNX operator into `jax.lax` calls from the operator's schema, traces them and
+lowers the trace with the Jaxpr importer, folding the graph's shape computations at import for the
+given input shapes. The graph's floating initializers become inputs of the program, listed as its
+state, so `TorchLean.IR.Imported` loads the document as an `nn.Layer` that trains with
+`Trainer.create`. [docs/ONNX.md](ONNX.md) is the reference: the operators and opsets, what is
+refused, the document and the measured exports of torchvision, Hugging Face, PaddlePaddle and Keras
+models.
 
 ## Export
 
@@ -159,9 +179,10 @@ product over axes is a loop over each fiber in row-major order, which `torch.pro
 So do the IR's own formulas (sigmoid, SiLU, softplus, GELU, `safeLogSoftplus`, the clamped `sqrt`,
 the masked softmax, `topkMask`). The tuple results of `cummax`, `cummin`, `sort` (a stable sort) and
 `topk` (the stable sort's first `k`) have their own code as well, which keeps their index outputs.
-The GELU formula calls `torch.nn.functional.gelu` with its `approximate`. SiLU and GELU return their
-limits, `+∞` at `+∞` and `-0` at `-∞`, and evaluate their formula at zero there, so that no autograd
-slope is a NaN. The emitted slope at `-∞` is then `+0`, where the operator's derivative gives `-0`.
+The GELU formula calls `torch.nn.functional.gelu` with its `approximate`. SiLU and GELU take their
+formulas at the infinities too, as the operators do: `+∞` at `+∞` and a NaN at `-∞`. Autograd's
+slope at `±∞` is a NaN, as the operators' pullbacks give, except that the tanh GELU's pullback
+(`Activation.geluTanhDeriv`) gives `1` and `+0` there.
 Softplus at `beta = 0` takes its value from a detached formula, so its slope is the operator's `0`
 there. At an infinite `beta` its slope is a NaN, where the operator's is the sigmoid of
 `x * beta`. Autograd divides the cotangent `g` by `beta` first, so the gradient is infinite where
@@ -196,7 +217,7 @@ no order.
 
 A `torchlean.ir` artifact records each registered operator by its codec record
 (`TorchLean/Tensor/Op/Wire.lean`): `Op.encode` writes the record version
-(`Op.Wire.formatVersion`, 20), the operator's tag and its implicit shapes and attributes, one field
+(`Op.Wire.formatVersion`, 21), the operator's tag and its implicit shapes and attributes, one field
 each (`Op.Wire.Field`). `Op.decode` reads a record of that version back and rejects any other
 record, version or tag. The round trip is proved in Lean:
 
@@ -355,16 +376,19 @@ is an execution error, and integer values wrap modulo `2 ^ width`. A Python scal
 operators or of `add`, `sub` and `mul`, and a scalar bound of `clamp_min` and `clamp_max` become
 constants rounded once from the int64, uint64, binary64 or Boolean value PyTorch wraps them in. An
 integer beyond `2^53` therefore rounds once to binary32, binary64, bfloat16 or binary16.
-`clamp_min`, `clamp_max` and `clamp` with one bound, scalar or tensor, are the IR's `clamp_min` and
-`clamp_max`, IEEE maximum and minimum with the gradients of `torch.clamp_min` and `torch.clamp_max`,
-with the bound converted to the operation's result type. So an int32 tensor clamped at `0.5` gives
-binary32, `clamp_min(-0.0, 0)` is `+0.0` (PyTorch's kernel keeps `-0.0`), and a NaN bound gives
-NaNs. The IR's `relu` returns `+0.0` at `-0.0`, where eager PyTorch returns `-0.0`. The tanh GELU
-uses the arithmetic order of PyTorch's CPU kernels at the DEFAULT capability level, which
-`ATEN_CPU_CAPABILITY=default` selects and which rounds `κ x³` and `x + κ x³` separately. At the AVX2
-and AVX-512 levels PyTorch fuses that sum on x86-64, and we have not measured other processors or
-CUDA. [The IR reference](IR.md#frontend-lowering) lists the rules and the elements that
-PyTorch's scalar loop computes differently.
+`clamp_min`, `clamp_max` and `clamp` with one bound are the IEEE maximum and minimum of the input
+and the bound converted to the operation's result type, with the gradients of the captured PyTorch
+version. Up to 2.13 they are the IR's `clamp_min` and `clamp_max` (`ties = closed`: the input
+receives the seed at `x >= lo`, `x <= hi`), PyTorch's rule. Since 2.14 a number bound takes
+`ties = interior` (the input receives nothing at the bound) and a tensor bound `ties = split`,
+which splits a tie in halves and gives both operands the seed at a NaN, as PyTorch does. So an
+int32 tensor clamped at `0.5` gives binary32, `clamp_min(-0.0, 0)` is `+0.0` (PyTorch's kernel
+keeps `-0.0`), and a NaN bound gives NaNs. The IR's `relu` returns `+0.0` at `-0.0`, where eager
+PyTorch returns `-0.0`. The tanh GELU uses the arithmetic order of PyTorch's CPU kernels at the
+DEFAULT capability level, which `ATEN_CPU_CAPABILITY=default` selects and which rounds `κ x³` and
+`x + κ x³` separately. At the AVX2 and AVX-512 levels PyTorch fuses that sum on x86-64, and we have
+not measured other processors or CUDA. [The IR reference](IR.md#frontend-lowering) lists the rules
+and the elements that PyTorch's scalar loop computes differently.
 
 ### float8 values
 
@@ -406,12 +430,68 @@ keeps the first of the two. So a window of `-0` before `+0` gives the value `+0`
 and `input_scale`: `selu` at ATen's `SELU_ALPHA` and `SELU_SCALE`, `celu(x, alpha)` at `alpha`, `1`
 and `1 / alpha`. Comparisons, `isnan`, `isinf`, `isfinite` and the logical and bitwise operators of
 floating or Boolean operands are Boolean nodes, and `where` and `masked_fill` select with a Boolean
-condition. `clamp`, `clip` and `hardtanh` are the IR `clamp`, `Op.clamp` at tensor bounds, whose
-pullback sends the seed to the input on the closed interval for `clamp` and `clip`
-(`clamp_backward`) and strictly inside it for `hardtanh` (`ties = interior`, `hardtanh_backward`),
-and the rest of it to the bounds. For `clamp` and `clip` the bounds receive it as from
-`clamp_backward_min_max`, except at `x < lo = hi`, where the lower bound receives it and PyTorch
-gives it to neither.
+condition. `clamp`, `clip`, `hardtanh` and `relu6` with two bounds are the IR `clamp`, `Op.clamp` at
+tensor bounds, whose pullback sends the seed to the input strictly inside the bounds for `hardtanh`
+and `relu6` (`ties = interior`, `hardtanh_backward`, every version) and the rest of it to the
+bounds. At a NaN input `ties = interior` gives the input `0`, as PyTorch does since 2.16; up to
+2.15 PyTorch's CPU `hardtanh_backward` gives the seed in its scalar loop and `0` in its vectorized
+loop, so its gradient at a NaN depends on the entry's position and the length
+(`test_hardtanh_nan` checks TorchLean's `0` against PyTorch 2.16 and later). For `clamp` and
+`clip` the capture reads `torch.__version__` and takes that version's rule
+(`ClampTies` in `TorchLean/Tensor/Elementwise.lean`, measured on 2.13.0, 2.14.1, 2.15.0 and
+2.17.0.dev20261209). Up to 2.13 it is `ties = closed`: the input's share is `clamp_backward`'s, and
+the bounds receive the rest as from `clamp_backward_min_max`, except at `x < lo = hi`, where the
+lower bound receives it and PyTorch gives it to neither, and with a NaN `x` or `lo`, where 2.13's
+upper bound receives it if `hi < x` or `hi < lo` and `ties = closed`'s does not. Since 2.14 number
+bounds take `ties = interior` and tensor bounds `ties = split`, PyTorch's rules there: at `split`
+the masks are those of 2.14's `clamp_backward` and `clamp_backward_min_max`, an ordinary tie (`x =
+lo < hi` or `x = hi > lo`) giving the input and the bound half each, `x < lo = hi` the lower bound
+the seed, and a NaN in `x`, `lo` or `hi` the input the seed unless `x < lo` or `x > hi` holds.
+At `x` beyond one bound with the other NaN, such as `(x, lo, hi) = (2, NaN, 1)` or `(-1, 0, NaN)`,
+no operand receives it, and at a NaN `x` with `lo > hi`, `(NaN, 2, 1)`, the upper bound receives
+it with the input (measured word for word on 2.14.1, 2.15.0 and 2.17.0.dev20261209 by
+`test_clamp_gradients`).
+
+The other piecewise-linear activations are compositions of IR operators in the order of PyTorch's
+CPU kernels, each operation rounded once in the kernel's type, so their words are PyTorch's at
+binary64, binary32, binary16 and bfloat16 (measured bit for bit on 2.13.0, 2.14.1, 2.15.0 and
+2.17.0.dev20261209, at the kinks, infinities and a NaN, through the vectorized and the scalar
+loops), and their pullbacks are the backward kernels' at every kink. binary16 and bfloat16 compute
+in binary32 where the kernel does.
+
+- `hardsigmoid` is `min(max(x + 3, 0), 6) / 6`, the clamp at `ties = interior`
+  (`hardsigmoid_backward` passes `g / 6` where `-3 < x < 3`). PyTorch's binary64 backward
+  multiplies by `1 / 6` rounded to binary32, the pullback by `1 / 6` in binary64, so the two
+  binary64 gradients differ by a relative `2^-24`.
+- `hardswish` is `(x * min(max(x + 3, 0), 6)) / 6`, with that clamp at `ties = interior`. The
+  product rule through it gives `hardswish_backward`'s `0` at `x <= -3`, `g` at `x >= 3` and
+  `g (x / 3 + 1 / 2)` between. At a NaN the pullback gives a NaN, as the 2.17 nightly does, where
+  2.13 to 2.15 give `g`.
+- `hardshrink(x, lambd)` is `+0` where `-lambd <= x <= lambd` and `x` elsewhere, a NaN kept, and
+  `softshrink(x, lambd)` is `+0` there, `x - lambd` above and `x + lambd` below, in the opmath type
+  with `lambd` rounded to the dtype since 2.14 and at its binary32 value up to 2.13 (a bfloat16
+  `0.1` is inside `[-0.1, 0.1]` since 2.14 and above it before). Up to 2.15 PyTorch's scalar loop
+  of binary16 and bfloat16 `softshrink` returns `-0` at a negative `x` inside, its vectorized loop
+  `+0`. Both backward kernels pass `g` outside the interval, at a NaN too up to 2.15, where the 2.17
+  nightly gives `0`.
+- `threshold(x, threshold, value)` is `value` where `x <= threshold` and `x` elsewhere, compared
+  in the opmath type with the threshold at its value there; `threshold_backward` passes `g` where
+  `x > threshold`.
+- `relu6` is the IR `clamp` at `0` and `6`, `ties = interior`.
+- `prelu` is `x` where `x > 0` and `weight * x` elsewhere, the weight along axis 1 (`aten.prelu`)
+  or broadcast as an operand (`aten._prelu_kernel`); its backward sends `g` or `weight * g` to `x`
+  and `x * g` to the weight where `x > 0` fails.
+- `rrelu` in evaluation is `leaky_relu` at the slope `(lower + upper) / 2` in binary64; in training
+  it draws a random slope for each entry and is refused. Its joint graph calls
+  `rrelu_with_noise_functional`, which is not imported.
+
+The modules `nn.Hardsigmoid`, `Hardswish`, `Hardshrink`, `Softshrink`, `Threshold`, `RReLU`,
+`ReLU6` and `PReLU` reach these through `torch.export` and, except `PReLU`, through FX's symbolic
+trace too. An in-place activation (`hardswish_` of MobileNetV3's blocks) into a fresh tensor is its
+functional operator: fresh is an allocating operator's result or any value whose storage no input,
+parameter, buffer or other value shares, by torch.export's fake tensors. `log_sigmoid` and `mish`,
+which are not piecewise linear, are not imported.
+
 `softplus(x, beta, threshold)` is `Op.softplus` at its linear tail, the documented
 `log(1 + exp(beta * x)) / beta` as `x + log1p(exp(-x * beta)) / beta` where `x * beta > 0` and
 `log1p(exp(x * beta)) / beta` elsewhere, and `x` where `x * beta > threshold`, where the
@@ -431,8 +511,13 @@ when every word read holds an entry of `x` in the strides and storage offset the
 for it, the node gathers those entries. A word outside `x`, such as a gap of `x[:, ::2]`, is
 refused. Memory follows the layout of the inputs, which `torch.export` records but does not
 check, so each `as_strided` adds a `strided_read` constraint: the value is PyTorch's when every
-input has the strides and storage offset of the captured one. `argmax`, `argmin` and the index
-outputs of `max.dim`, `min.dim`, `cummax`, `cummin` and the stable `sort` of floating operands
+input has the strides and storage offset of the captured one. `as_strided_scatter(x, src, size,
+stride, offset)` clones `x` and copies `src` into the view `as_strided(size, stride, offset)` of the
+clone, which keeps `x`'s strides at storage offset 0 when `x` is dense without overlap: it is a
+scatter of `src` into the entries of `x` at those words, and adds the same constraint. An `x` of
+another layout, a word outside the clone and a word written twice are refused. Joint graphs write
+it for the gradient of a reduction to a view (ConvNeXt's final mean). `argmax`, `argmin` and the
+index outputs of `max.dim`, `min.dim`, `cummax`, `cummin` and the stable `sort` of floating operands
 become steps of the registered operators `Op.argmax`, `Op.argmin`, `Op.cummax`, `Op.cummin` and
 `Op.sort`, with int64 results. The stable `sort` of integer and Boolean operands, values and
 indices, is `Op.sort` at their element: integer types by value, signed or unsigned, and `false`
@@ -497,25 +582,60 @@ forward result B reads (the means of `native_layer_norm`, or the value of a call
 Tensor result, the `sigmoid` that `sigmoid_backward` reads) taken from the call of F in the graph
 whose arguments agree, a tensor read only by its sizes zero, and an argument the formula leaves open
 F's default or, for an integer list of fixed length (`_adaptive_avg_pool2d`'s `output_size`), the
-one window of the cotangent's shape at which F gives it. A pullback node per result of B then reads
-F's results, its differentiated inputs and the cotangents, and the typed artifact holds a pullback
-step (`Program.Step.pullback`) of each IR step between them, from the last to the first, so the
-derivative is that of TorchLean's operators and their rules. A formula argument of another form
-keeps the formula from applying. Formulas also create zeros with `zeros_like` (`bernoulli`'s is
+one window of the cotangent's shape at which F gives it, or, for a number without a default
+(`threshold`'s `value`, which `threshold_backward` does not read), 0. A pullback node per result of
+B then reads F's results, its differentiated inputs and the cotangents, and the typed artifact holds
+a pullback step (`Program.Step.pullback`) of each IR step between them, from the last to the first,
+so the derivative is that of TorchLean's operators and their rules. A formula argument of another
+form keeps the formula from applying. Formulas also create zeros with `zeros_like` (`bernoulli`'s is
 `zeros_like(grad)`), and a `zeros_like` call is read as zeros, never as such a derivative.
 `embedding_dense_backward` is `embedding_backward` at `sparse=False`, and refused with a
 `padding_idx` or `scale_grad_by_freq`, whose formula is not the derivative of `embedding`'s value.
 The words of convolution, the normalizations, `sigmoid` and `tanh` can differ from ATen's in the
 last bits, as the forward operators' do.
 
+The formulas' output masks (`grad_input_mask`, the last argument of `convolution_backward`,
+`native_batch_norm_backward`, `native_layer_norm_backward`, `native_group_norm_backward` and every
+other backward operator whose formula passes it) are read the same way for every operator: a result
+that the mask leaves out is not read by the graph, and an optional tensor that the formula reads
+only by its sizes and whose own result is masked out is absent in F'. That is the bias of a
+convolution without one, whose `bias_sizes` autograd records as `[0]`. A result of F that B reads
+may be read through `detach` (the saved statistics of `native_group_norm` in a joint graph), and may
+come from F's functional variant (`_native_batch_norm_legit_functional` of
+`_native_batch_norm_legit`, functionalization's name with `_functional`), which is then F'. An
+argument that F writes, such as batch norm's running statistics, may be read by B at a later value
+of it, a result of that call or of a later call of the functional variant, and F' takes it as the
+call does. `Tensor()` in a formula is an absent tensor (the running statistics of
+`_native_batch_norm_legit.no_stats`, instance norm). A backward operator whose formula is not in the
+installed torch's `derivatives.yaml`, or passes an expression of another form (an arithmetic
+expression, a call), is refused with each formula's reason.
+
+With these, the joint graphs (`aot_export_module(..., trace_joint=True)`) of convolutions without a
+bias (one-, two- and three-dimensional, transposed and depthwise), batch norm in training
+and evaluation, layer, group and instance norms with and without affine parameters, max and adaptive
+average pooling and the tanh GELU lower, and their execution gives PyTorch's binary64 gradient to
+within `6e-15` relative (`scripts/checks/test_python_boundary.py` checks a network of several of
+them). The joint graphs of torchvision 0.28's ResNet-18, EfficientNet-B0, ConvNeXt-T and
+RegNetX-400MF at 32 × 32 lower and type check. The exact GELU and `erf` execute at every floating
+dtype through FloatLib's `Model.erf` (`test_exact_gelu`), and at 64 × 64 the input gradients of
+ResNet-18, EfficientNet-B0 and ConvNeXt-T execute in the reference and agree with PyTorch's binary64
+autograd to within `1e-14` of the gradient's scale. MobileNetV3-Small and LR-ASPP on
+MobileNetV3-Large (`hardswish`, `hardsigmoid`) capture and type check at 64 × 64
+(`test_mobilenet_v3`). These are measurements under PyTorch 2.13 on those graphs, not a statement
+about every graph.
+
 ### In-place writes, constant folding, detach and integer operations
 
 The default graph's `index_put_`, `copy_`, `scatter_`, `scatter_add_`, `zero_` and `fill_` are
 their functional operators when the destination is fresh, their other operands are not the
 destination, no later node reads it and its earlier readers allocate their results. A fresh
-destination is an audited creation operator's result, an accepted one of these writes, or a
-functional core or pointwise operator's result without an alias annotation and not tagged
-`maybe_aliasing_or_mutating`. A write into an input, a view or a possibly aliased tensor is
+destination is an audited creation operator's result (`arange`, `full`, `zeros` and the others
+the capture imports among them), an accepted one of these writes, or a functional core or
+pointwise operator's result without an alias annotation and not tagged
+`maybe_aliasing_or_mutating`. Under the same conditions every other in-place overload `f_` that
+writes only its first argument (`add_`, `mul_`, ... of an `arange`, as transformers' masks write) is
+its core or pointwise functional overload `f` when that takes the same arguments and gives the
+destination's dtype and shape. A write into an input, a view or a possibly aliased tensor is
 refused, and so is an in-place operator whose result is unused, a dead update of fresh scratch
 storage included. The default graph also accepts `add_` of
 the integer 1 to an int64 scalar buffer whose only reader is that operation, its result possibly
@@ -668,6 +788,19 @@ depending on Python's pickle formats.
   scalar type, with the state a `TensorPack α shapes`, and `loadStateDict_stateDict` is their round
   trip.
 
+`Import/Safetensors.lean`, `Import/Names.lean` and `Import/Conventions.lean` read and write the
+same states as safetensors files, the format `safetensors.torch.save_file` writes, in Lean with no
+Python ([Safetensors](SAFETENSORS.md)): `Checkpoint.Safetensors.toState` and `fromState` at a
+signature, with the round trip `toState_fromState` and, for the file format itself,
+`decode_encode`. A `Checkpoint.Safetensors.NameMap` reads a file of another naming convention into
+any model's state: `NameMap.pytorch names` for a module's `state_dict()` names (its round trip
+`read_file_pytorch` proved for every scalar type with a safetensors dtype), and
+`NameMap.lookup convention family facts` for the GPT-2, BERT and LLaMA architectures, each
+described once, in the names of `transformers`, its Flax models and `mlx-lm`, each a naming rule,
+with layout steps (transposes, parts of packed projections, cropped position tables, rotary row
+orders) as data. The same map writes a TorchLean state as the file that convention's library
+loads.
+
 `TorchLean.IR.load` (`TorchLean/NN/IR/Loaded.lean`) reads a capture document into a program and its
 payload, or an error message. It refuses a document without an `"artifact"`, decodes the artifact
 (`TorchLean.IR.Artifact.ofJson`) and loads it under the reference runtime with no registered custom
@@ -680,6 +813,7 @@ value that the graph returns, so a graph without these has none.
 
 ## References
 
+- Hugging Face safetensors format: https://github.com/huggingface/safetensors
 - PyTorch "Saving and Loading Models" / `state_dict`:
   https://pytorch.org/tutorials/beginner/saving_loading_models.html
 - PyTorch `torch.export`: https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export.html

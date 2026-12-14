@@ -144,7 +144,7 @@ def Entries.check {n : Nat} : {s t : Shape} → {layers : Monotonicity.Certifica
   | _, _, _, .linear (n := k) (layer := layer) b, incoming, input =>
       decide (0 < k) && isDominating b (AffineBounds.linear layer.weight layer.bias incoming) input
   | _, _, _, .relu a, incoming, input =>
-      match VecBounds.relu incoming input a.1 with
+      match VecBounds.relu none incoming input a.1 with
       | some exact => VecBounds.dominates a.2 exact input
       | none => false
   | _, _, _, .comp first rest, incoming, input =>

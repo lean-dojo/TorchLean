@@ -31,15 +31,14 @@ the standard normal distribution function `ndtr` and its inverse `ndtri`. It pro
 inverse function theorem `erfinv` is smooth on `(-1, 1)` and `ndtri` on `(0, 1)`.
 
 Our `erf` is DLMF equation 7.2.1, written by hand. We proved the facts above with Mathlib's
-calculus, the limit at `+∞` from the Gaussian integral `integral_gaussian_Ioi`. No binary format in
-the library computes it. `Erf` has instances for `ℝ` (this `erf`) and for dual numbers over a type
-that has one, and none for `Float`, `Float32` or a configured binary format
-(`TorchLean.Tensor.ConfiguredBinary`). A binary32 run does not support `torch.erf`, the exact GELU
-or `lax.erf`. The one approximation is the `Float` erf of the parity test
-`TorchLeanTest/Interop/IRPyTorch.lean`, the series of DLMF equation 7.6.2 summed to `n = 128`, with
-`2 / √π` rounded to `1.1283791670955126`, and `±1` where `|x| ≥ 6`. The test compares the exact
-GELU through it with `torch.nn.functional.gelu` in binary64, to a relative `1e-12` at `±1` and
-`±30`.
+calculus, the limit at `+∞` from the Gaussian integral `integral_gaussian_Ioi`. FloatLib's
+`FloatLib.Numerics.erf` has the same definition. `Erf` has instances for `ℝ` (this `erf`), for
+dual numbers over a type that has one, and for every configured binary format and for `Float` and
+`Float32`: FloatLib's `Model.erf` to nearest even (`TorchLean.Tensor.ConfiguredBinary.Erf`, with
+its error bound; `floatErf` and `float32Erf` at the binary64 and binary32 values of their words).
+So the IR's binary runs execute `torch.erf`, the exact GELU and `lax.erf`. The parity test
+`TorchLeanTest/Interop/IRPyTorch.lean` compares the exact GELU through `floatErf` with
+`torch.nn.functional.gelu` in binary64, to a relative `1e-12` at `±1` and `±30`.
 
 ## References
 

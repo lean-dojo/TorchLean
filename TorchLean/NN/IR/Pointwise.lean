@@ -159,9 +159,11 @@ structure Entry where
   too. -/
   name : String
   /-- The operator's attribute and its value: PyTorch's keyword arguments GELU's `approximate` and a
-  rounded division's `rounding_mode`, and the `ties` of the clamp of `F.hardtanh` and
-  `jax.lax.clamp`. True division and `torch.clamp` have none. The op table writes it as the
-  `keyword` of the entry, which a captured node matches when it has that field with that value. -/
+  rounded division's `rounding_mode`, and the tie rule `ties = interior` or `ties = split` of
+  `clamp`, `clamp_min` and `clamp_max` (`Tensor.ClampTies`, `Entry.tiesKeyword`). True division and
+  the clamps at `.closed` have none.
+  The op table writes it as the `keyword` of the entry, which a captured node matches when it has
+  that field with that value. -/
   keyword : Option (String × String) := none
   /-- The number of tensor operands. -/
   arity : Nat
@@ -192,6 +194,26 @@ def primitive (name : String) (o : Shape → Operator) (keyword : Option (String
   let fragment := fun s => some [(o s, operands (o []).1.length)]
   { name, keyword, arity := (o []).1.length, atScalar := fragment,
     atInteger := fun s => if integer then fragment s else none }
+
+/-- The keyword of a clamp entry at the tie rule `ties`: none at `.closed`, the rule of PyTorch up
+to 2.13, and `ties = interior` or `ties = split` at the others. -/
+def tiesKeyword : Tensor.ClampTies → Option (String × String)
+  | .closed => none
+  | .interior => some ("ties", "interior")
+  | .split => some ("ties", "split")
+
+/-- The entry of a clamp at one bound with the tie rule `ties` (`Tensor.ClampTies`), the IEEE
+754-2019 maximum (`bounds = .below`, `clamp_min`) or minimum (`.above`, `clamp_max`) of the operand
+and a tensor bound: `Op.clamp bounds .tensor ties` at the scalar and `extremum` at an integer type.
+At `.closed` the seed goes to the operand where it is at or beyond the bound's side (`x ≥ lo`,
+`x ≤ hi`), at `.interior` where it is strictly inside, and at `.split` half of it at a tie; the
+bound receives the rest. Its keyword is `tiesKeyword ties`. -/
+def oneBound (name : String) (bounds : Op.ClampBounds) (extremum : Shape → Operator)
+    (ties : Tensor.ClampTies) : Entry :=
+  { name, arity := 2, keyword := tiesKeyword ties,
+    atScalar := fun s =>
+      some [(⟨_, _, Op.clamp (s := s) bounds .tensor ties⟩, [.operand 0, .operand 1])],
+    atInteger := fun s => some [(extremum s, [.operand 0, .operand 1])] }
 
 /-- The entry of the comparison or class predicate `o`, which returns `1` or `0` at the scalar:
 `o`, then `Op.cast .bool`, which reads its Booleans back as the scalar. -/
@@ -276,18 +298,6 @@ def entries : List Entry :=
     .primitive "div" (keyword := some ("rounding_mode", "floor")) (integer := true)
       fun s => ⟨_, _, Op.div (s := s) .floor⟩,
     .primitive "pow" (fun s => ⟨_, _, Op.pow (s := s) .scalar .live⟩) (integer := true),
-    -- `torch.clamp_min` and `torch.clamp_max`: IEEE 754's maximum and minimum of the operand and
-    -- the bound. The seed goes to the operand where it is at or above the bound (at or below it)
-    -- and to the bound where the operand is below it (above it), as in torch's backward. At an
-    -- integer type they are `Op.maximum` and `Op.minimum`.
-    { name := "clamp_min", arity := 2,
-      atScalar := fun s =>
-        some [(⟨_, _, Op.clamp (s := s) .below .tensor .closed⟩, [.operand 0, .operand 1])],
-      atInteger := fun s => some [(⟨_, _, Op.maximum (s := s)⟩, [.operand 0, .operand 1])] },
-    { name := "clamp_max", arity := 2,
-      atScalar := fun s =>
-        some [(⟨_, _, Op.clamp (s := s) .above .tensor .closed⟩, [.operand 0, .operand 1])],
-      atInteger := fun s => some [(⟨_, _, Op.minimum (s := s)⟩, [.operand 0, .operand 1])] },
     -- `jax.lax.sign`, which keeps a zero and a NaN, where `torch.sign` gives `0` at `-0` and at a
     -- NaN.
     .primitive "sign" fun s => ⟨_, _, Op.sign (s := s)⟩,
@@ -345,14 +355,6 @@ def entries : List Entry :=
       atScalar := fun s => some [(⟨_, _, Op.ne (s := s)⟩, [.operand 0, .zero]),
         (select s, [.node 0, .operand 1, .operand 2])],
       atBool := fun s => some (select s) },
-    -- `torch.clamp` and `torch.clip`: the first operand limited by the second below and the third
-    -- above. The first operand receives the seed where it lies in the closed interval, as from
-    -- `clamp_backward`, and the bounds the rest, as `clamp_backward_min_max` gives it except at
-    -- `x < lo = hi`. `F.hardtanh` and `jax.lax.clamp` pass it to the first operand in the open
-    -- interval only (`ties = interior`).
-    .primitive "clamp" fun s => ⟨_, _, Op.clamp (s := s) .both .tensor .closed⟩,
-    .primitive "clamp" (keyword := some ("ties", "interior"))
-      fun s => ⟨_, _, Op.clamp (s := s) .both .tensor .interior⟩,
     .primitive "lerp" fun s => ⟨_, _, Op.lerp (s := s)⟩,
     -- `x + (value * a) * b` for operands `x, a, b, value`.
     { name := "addcmul", arity := 4,
@@ -382,6 +384,17 @@ def entries : List Entry :=
     .word "shift_right_logical" fun signed width s => ⟨_, _, @Op.shiftRight signed width s false⟩,
     .word "population_count" fun signed width s => ⟨_, _, @Op.populationCount signed width s⟩,
     .word "count_leading_zeros" fun signed width s => ⟨_, _, @Op.countLeadingZeros signed width s⟩,
-    .word "mulhi" fun signed width s => ⟨_, _, @Op.mulhi signed width s⟩ ]
+    .word "mulhi" fun signed width s => ⟨_, _, @Op.mulhi signed width s⟩ ] ++
+  -- `torch.clamp_min` and `torch.clamp_max` (`Entry.oneBound`), and `torch.clamp` and `torch.clip`
+  -- (the first operand limited by the second below and the third above), at each tie rule of
+  -- `Tensor.ClampTies` with its keyword (`Entry.tiesKeyword`). Which rule matches which
+  -- framework, operator and PyTorch version is documented at `Tensor.ClampTies`; the captures
+  -- pick it (`F.hardtanh` and `jax.lax.clamp` `interior`, `torch.clamp` by the captured PyTorch
+  -- version, `python/torchlean/_pointwise.py`).
+  Tensor.ClampTies.all.flatMap fun ties =>
+    [.oneBound "clamp_min" .below (fun s => ⟨_, _, Op.maximum (s := s)⟩) ties,
+      .oneBound "clamp_max" .above (fun s => ⟨_, _, Op.minimum (s := s)⟩) ties,
+      .primitive "clamp" (keyword := Entry.tiesKeyword ties)
+        fun s => ⟨_, _, Op.clamp (s := s) .both .tensor ties⟩]
 
 end TorchLean.IR.Pointwise

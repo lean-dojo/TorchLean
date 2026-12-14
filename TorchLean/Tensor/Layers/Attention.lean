@@ -374,17 +374,46 @@ theorem scaledProductsSlice_congr {α : Type} [Storage α] [Context α]
         · simp only [ite_true, foldl_add_apply, hrow _ _ _ _ (hscale _) (hr _)]
 
 /-- `scaledProducts` computed one outer batch index at a time, without reading a slice per entry.
--/
+The operands of every product are evaluated once per batch index (into an array, read by
+`Tensor.readArray`) before the
+fold of `scaledProductsSlice` reads them entry by entry, so a slice is copied once, not once per
+multiply-add, and the cost is that of the products. -/
 def scaledProductsFast {α : Type} [Storage α] [Context α]
     {batch : Shape} {m n p groups : Nat}
     (left : Fin groups → Tensor α (batch ++ [m, n]))
     (right : Fin groups → Tensor α (batch ++ [n, p])) (scale : α) (scaleFirst : Bool := false) :
     Tensor α (batch ++ [m, p]) :=
   match batch with
-  | .scalar => scaledProductsSlice left right scale scaleFirst
+  | .scalar =>
+      let lefts : Array (Tensor α [m, n]) := Array.ofFn left
+      let rights : Array (Tensor α [n, p]) := Array.ofFn right
+      scaledProductsSlice (Tensor.readArray lefts Array.size_ofFn)
+        (Tensor.readArray rights Array.size_ofFn) scale scaleFirst
   | .dim _ _ => Tensor.stackLeading fun index =>
+      let lefts := Array.ofFn fun group => (left group).unstack index
+      let rights := Array.ofFn fun group => (right group).unstack index
+      scaledProductsFast (Tensor.readArray lefts Array.size_ofFn)
+        (Tensor.readArray rights Array.size_ofFn) scale scaleFirst
+
+/-- Without a batch prefix, `scaledProductsFast` is the slice kernel on the operands. -/
+theorem scaledProductsFast_scalar {α : Type} [Storage α] [Context α] {m n p groups : Nat}
+    (left : Fin groups → Tensor α (Shape.scalar ++ [m, n]))
+    (right : Fin groups → Tensor α (Shape.scalar ++ [n, p])) (scale : α) (scaleFirst : Bool) :
+    scaledProductsFast left right scale scaleFirst =
+      scaledProductsSlice left right scale scaleFirst := by
+  simp only [scaledProductsFast]
+  rw [Tensor.readArray_ofFn, Tensor.readArray_ofFn]
+
+/-- Over a leading batch axis, `scaledProductsFast` stacks its values on the slices of the
+operands. -/
+theorem scaledProductsFast_dim {α : Type} [Storage α] [Context α] {k : Nat} {batch : Shape}
+    {m n p groups : Nat} (left : Fin groups → Tensor α (Shape.dim k batch ++ [m, n]))
+    (right : Fin groups → Tensor α (Shape.dim k batch ++ [n, p])) (scale : α)
+    (scaleFirst : Bool) :
+    scaledProductsFast left right scale scaleFirst = Tensor.stackLeading fun index =>
       scaledProductsFast (fun group => (left group).unstack index)
-        (fun group => (right group).unstack index) scale scaleFirst
+        (fun group => (right group).unstack index) scale scaleFirst := by
+  simp only [scaledProductsFast, Tensor.readArray_ofFn]
 
 /-- `scaledProductsFast` computes `scaledProducts`. -/
 @[csimp] theorem scaledProducts_eq_scaledProductsFast :
@@ -392,10 +421,13 @@ def scaledProductsFast {α : Type} [Storage α] [Context α]
   funext α _ _ batch m n p groups left right scale scaleFirst
   refine Tensor.ext fun c => ?_
   rw [scaledProducts_apply]
-  exact Tensor.batchwise_apply (shapes := Sum.elim (fun _ : Fin groups => [m, n]) fun _ => [n, p])
+  refine (Tensor.batchwise_apply (shapes := Sum.elim (fun _ : Fin groups => [m, n]) fun _ => [n, p])
     (fun inputs => scaledProductsFast (fun group => inputs (.inl group))
       (fun group => inputs (.inr group)) scale scaleFirst)
-    (fun _ => rfl) (fun | .inl group => left group | .inr group => right group) c |>.symm
+    (fun _ => scaledProductsFast_dim _ _ scale scaleFirst)
+    (fun | .inl group => left group | .inr group => right group) c).trans ?_ |>.symm
+  exact congrArg (fun t => Tensor.get t _)
+    (scaledProductsFast_scalar (m := m) (n := n) (p := p) _ _ scale scaleFirst)
 
 /-- The checked sum of two partial results `(value, flags)` of a scaled contraction: the sum of the
 values, with the flags of both operands and of the addition, and one more when the right value is
@@ -847,8 +879,9 @@ def Attention.weightedValuesBackwardFast {α : Type} [Storage α] [Context α]
   | .scalar, weights, value, multiplier, gradient =>
       Attention.weightedValuesBackwardSlice weights value multiplier gradient
   | .dim _ _, weights, value, multiplier, gradient =>
-      let result := fun i => weightedValuesBackwardFast (weights.unstack i)
+      let results := Array.ofFn fun i => weightedValuesBackwardFast (weights.unstack i)
         (value.unstack i) (multiplier.unstack i) (gradient.unstack i)
+      let result := Tensor.readArray results Array.size_ofFn
       (Tensor.stackLeading fun i => (result i).1, Tensor.stackLeading fun i => (result i).2.1,
         Tensor.stackLeading fun i => (result i).2.2)
 
@@ -892,13 +925,16 @@ private theorem Attention.weightedValuesBackwardFast_component_apply {α : Type}
   refine Prod.ext (Tensor.ext fun c => ?_)
     (Prod.ext (Tensor.ext fun c => ?_) (Tensor.ext fun c => ?_))
   · rw [Attention.weightedValuesBackward_fst_apply]
-    exact (weightedValuesBackwardFast_component_apply (fun result => result.1) (fun _ => rfl)
+    exact (weightedValuesBackwardFast_component_apply (fun result => result.1)
+      (fun _ => by simp only [weightedValuesBackwardFast, Tensor.readArray_ofFn]; rfl)
       weights value multiplier gradient c).symm
   · rw [Attention.weightedValuesBackward_snd_fst_apply]
-    exact (weightedValuesBackwardFast_component_apply (fun result => result.2.1) (fun _ => rfl)
+    exact (weightedValuesBackwardFast_component_apply (fun result => result.2.1)
+      (fun _ => by simp only [weightedValuesBackwardFast, Tensor.readArray_ofFn]; rfl)
       weights value multiplier gradient c).symm
   · rw [Attention.weightedValuesBackward_snd_snd_apply]
-    exact (weightedValuesBackwardFast_component_apply (fun result => result.2.2) (fun _ => rfl)
+    exact (weightedValuesBackwardFast_component_apply (fun result => result.2.2)
+      (fun _ => by simp only [weightedValuesBackwardFast, Tensor.readArray_ofFn]; rfl)
       weights value multiplier gradient c).symm
 
 /-- The `Attention.weightedValuesJVP` kernel on one matrix of each operand, from its saved row

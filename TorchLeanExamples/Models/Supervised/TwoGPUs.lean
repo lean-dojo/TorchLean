@@ -65,10 +65,10 @@ def main (_ : List String) : IO Unit := do
   let second : UInt32 := if first == 0 then 1 else 0
   let network := nn.build 1 mlp
   let options : Session.Config := { backend := .maintained .cuda }
-  let training ← Trainer.Runner.instantiate network .mse options (α := Float)
-  let evaluation ← Trainer.Runner.instantiate network .mse options (α := Float)
+  let training ← Trainer.Runner.instantiate (indices := none) network .mse options (α := Float)
+  let evaluation ← Trainer.Runner.instantiate (indices := none) network .mse options (α := Float)
   let parameters {α : Type} [TorchLean.Storage α] [Context α]
-      (runner : Trainer.Runner α network) :=
+      (runner : Trainer.Runner α (indices := none) network) :=
     ScalarTrainer.state (Trainer.Runner.objectiveModule runner)
   let stepper ← training.stepper (optim.adam { lr := 0.02 })
   IO.println s!"== Training on CUDA device {first}, evaluating on CUDA device {second} =="

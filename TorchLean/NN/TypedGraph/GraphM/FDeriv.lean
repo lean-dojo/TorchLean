@@ -508,7 +508,8 @@ def NodeData.HasPullbackAt {Δ : Type} {Γ : List Shape} {τ : Shape} (node : No
 
 /-- At the environment `d`, every node of the graph has its pullback (`NodeData.HasPullbackAt`) at
 the context it reads when the graph is evaluated from `xV`. -/
-def GraphData.HasPullbackAt {Δ : Type} {Γ ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
+def GraphData.HasPullbackAt {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
+    (g : GraphData ℝ Δ Γ ss) (d : Δ)
     (xV : CtxVec Γ) : Prop :=
   g.All fun previous node => node.HasPullbackAt d (GraphData.evalVec previous d xV)
 
@@ -518,7 +519,7 @@ variable {Δ : Type} {Γ : List Shape}
 
 /-- The chain rule for the reverse pass: where every node has its pullback, the evaluation of the
 graph has at `xV` a derivative whose adjoint is the reverse pass. -/
-theorem HasPullbackAt.evalVec {ss : List Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ} {xV : CtxVec Γ}
+theorem HasPullbackAt.evalVec {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ} {xV : CtxVec Γ}
     (h : g.HasPullbackAt d xV) :
     ∃ D, TorchLean.HasPullbackAt (g.evalVec d) D (g.backpropVec d xV) xV := by
   induction g with
@@ -534,26 +535,26 @@ theorem HasPullbackAt.evalVec {ss : List Shape} {g : GraphData ℝ Δ Γ ss} {d 
   | @snoc ss τ g node ih =>
       obtain ⟨Dg, hDg⟩ := ih h.1
       obtain ⟨Dn, hDn⟩ := h.2
-      let Dcast : CtxVec ((Γ ++ ss) ++ [τ]) →L[ℝ] CtxVec (Γ ++ (ss ++ [τ])) :=
+      let Dcast : CtxVec ((Γ ++ ss) ++ [τ]) →L[ℝ] CtxVec (Γ ++ (ss.snoc τ)) :=
         (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Tape.contextSize
-          (List.append_assoc Γ ss [τ])))).toContinuousLinearEquiv.toContinuousLinearMap
+          (SnocList.append_toList_snoc Γ ss τ)))).toContinuousLinearEquiv.toContinuousLinearMap
       refine ⟨Dcast ∘L CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ) ∘L Dg.prod (Dn ∘L Dg), ⟨?_,
         fun u δ => ?_⟩⟩
       · change HasFDerivAt (Dcast ∘ CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ) ∘
           fun x => (g.evalVec d x, node.forwardVec d (g.evalVec d x))) _ xV
         exact Dcast.hasFDerivAt.comp xV (CtxVec.snocCLM.hasFDerivAt.comp xV
           (hDg.hasFDerivAt.prodMk (hDn.hasFDerivAt.comp xV hDg.hasFDerivAt)))
-      · show inner ℝ (CtxVec.cast (List.append_assoc Γ ss [τ])
+      · show inner ℝ (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ)
             (CtxVec.snoc (Dg u) (Dn (Dg u)))) δ =
           inner ℝ u (g.backpropVec d xV
-            ((CtxVec.unsnoc (CtxVec.cast (List.append_assoc Γ ss [τ]).symm δ)).1 +
+            ((CtxVec.unsnoc (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ).symm δ)).1 +
               node.vjpVec d (g.evalVec d xV)
-                (CtxVec.unsnoc (CtxVec.cast (List.append_assoc Γ ss [τ]).symm δ)).2))
+                (CtxVec.unsnoc (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ).symm δ)).2))
         rw [CtxVec.inner_cast, CtxVec.inner_snoc, hDn.inner_eq, ← inner_add_right, hDg.inner_eq]
 
 /-- Where every node has its pullback, the reverse pass of the graph at `xV` is the adjoint of the
 derivative of its evaluation. -/
-theorem HasPullbackAt.backpropVec_eq_fderiv {ss : List Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ}
+theorem HasPullbackAt.backpropVec_eq_fderiv {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ}
     {xV : CtxVec Γ} (h : g.HasPullbackAt d xV) (seedV : CtxVec (Γ ++ ss)) :
     g.backpropVec d xV seedV = (fderiv ℝ (g.evalVec d) xV).adjoint seedV := by
   obtain ⟨D, hD⟩ := h.evalVec
@@ -704,8 +705,13 @@ theorem constNode_hasPullbackAt {s : Shape} (t : Tensor ℝ s) (d : Δ) (xV : Ct
       exact hasFDerivAt_const _ _,
     fun u δ => by
       show inner ℝ ((0 : CtxVec shapes →L[ℝ] Vec (Shape.size s)) u) δ =
-        inner ℝ u (TensorPack.toVec (TensorPack.fill 0 : TensorPack ℝ shapes))
-      rw [zero_apply, inner_zero_left, ← TensorPack.toVec_ofVec u,
+        inner ℝ u (TensorPack.toVec ((Contributions.zero (α := ℝ) (shapes
+          := shapes)).lookup.toPackAlong
+          (TensorPack.ofVec xV)))
+      rw [TensorLookup.toPackAlong_eq]
+      change _ = inner ℝ u (TensorPack.toVec
+        ((Contributions.zero (α := ℝ) (shapes := shapes)).dense ()))
+      rw [Contributions.dense_zero, zero_apply, inner_zero_left, ← TensorPack.toVec_ofVec u,
         ← TensorPack.dotList_eq_inner_toVec, TensorPack.dotList_zero_right]⟩⟩
 
 end TypedGraph.GraphM
@@ -718,17 +724,17 @@ variable {Δ : Type} {Γ : List Shape}
 
 /-- Every node of the graph has its pullback (`NodeData.HasPullbackAt`) at every environment and
 context. -/
-def Smooth {ss : List Shape} (g : GraphData ℝ Δ Γ ss) : Prop :=
+def Smooth {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) : Prop :=
   g.All fun _ node => ∀ d xV, node.HasPullbackAt d xV
 
 /-- A smooth graph has its pullback at every environment and input. -/
-theorem Smooth.hasPullbackAt {ss : List Shape} {g : GraphData ℝ Δ Γ ss} (h : g.Smooth) (d : Δ)
+theorem Smooth.hasPullbackAt {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} (h : g.Smooth) (d : Δ)
     (xV : CtxVec Γ) : g.HasPullbackAt d xV :=
   SnocGraph.All.imp (fun _ _ hnode => hnode d _) h
 
 /-- The reverse pass of a smooth graph is, at every environment and input, the adjoint of the
 derivative of its evaluation. -/
-theorem Smooth.backpropVec_eq_fderiv {ss : List Shape} {g : GraphData ℝ Δ Γ ss} (h : g.Smooth)
+theorem Smooth.backpropVec_eq_fderiv {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} (h : g.Smooth)
     (d : Δ) (xV : CtxVec Γ) (seedV : CtxVec (Γ ++ ss)) :
     g.backpropVec d xV seedV = (fderiv ℝ (g.evalVec d) xV).adjoint seedV :=
   (h.hasPullbackAt d xV).backpropVec_eq_fderiv seedV
@@ -747,8 +753,9 @@ variable {Δ : Type} {Γ : List Shape}
 
 /-- Resolving the variables of the arguments keeps the kind of each, so the resolved arguments read
 only value ports where the arguments do: resolving a frozen argument keeps its data. -/
-theorem readsOnlyValues_resolve (ss : List Shape) (ps : List Port) (args : Args ℝ Δ ps)
-    (xs : ResolvedArgs ℝ Δ (Γ ++ ss) ps) (h : resolve ss ps args = .ok xs) :
+theorem readsOnlyValues_resolve {ss : SnocList Shape} (shapes : ContextShapes Γ ss)
+    (ps : List Port) (args : Args ℝ Δ ps) (xs : ResolvedArgs ℝ Δ (Γ ++ ss) ps)
+    (h : resolve shapes ps args = .ok xs) :
     Port.Args.ReadsOnlyValues ps args → Port.Args.ReadsOnlyValues ps xs :=
   List.TProd.Forall.mapM_ok (fun ⟨k, _⟩ x _ hx hp => by
     cases k with
@@ -820,7 +827,8 @@ theorem apply {ins rest : List Port} {s : Shape} (op : Op ins (.value s :: rest)
     [supported : Op.Supported ℝ op] (args : Args ℝ Δ ins)
     (hreads : Port.Args.ReadsOnlyValues ins args)
     (hop : ∀ rule, @Op.rule? ℝ _ _ supported.caps _ _ op = some rule → rule.alias? = none ∧
-      ∀ units ss (xs : ResolvedArgs ℝ Δ (Γ ++ ss) ins), resolve ss ins args = .ok xs →
+      ∀ units (ss : SnocList Shape) (xs : ResolvedArgs ℝ Δ (Γ ++ ss) ins),
+        resolve (.ofContext Γ ss) ins args = .ok xs →
         ∀ ctx d, rule.HasPullbackAt units (ResolvedArgs.read (.ofPack ctx) d ins xs)) :
     KeepsSmooth (GraphM.apply (Γ := Γ) op args) := by
   intro st v st' h hrun
@@ -853,18 +861,18 @@ theorem apply {ins rest : List Port} {s : Shape} (op : Op ins (.value s :: rest)
         MonadExcept.throw, throwThe, MonadExceptOf.throw] at hrun
       cases hrun
   | some units =>
-  cases hargs : resolve (Γ := Γ) st.nodeShapes ins args with
+  cases hargs : resolve st.shapes ins args with
   | error e =>
       simp only [apply_eq_push op args hcheck hspec hjvp hunits, push_run, hargs, Except.map,
         reduceCtorEq] at hrun
   | ok xs =>
   rw [apply_run op args st hcheck hspec hjvp hunits hargs] at hrun
   cases hrun
-  have hc := hcert units st.nodeShapes xs hargs
+  have hc := hcert units st.nodeShapes xs (Subsingleton.elim st.shapes (.ofContext _ _) ▸ hargs)
   have hal : Tape.aliasOf rule (ResolvedArgs.ids ins xs) = none := by
     simp only [Tape.aliasOf, halias, Option.bind_none]
   exact ⟨h, fun d xV => opNode_hasPullbackAt rule jvp units xs hal
-    (readsOnlyValues_resolve st.nodeShapes ins args xs hargs hreads) d xV (hc _ d)⟩
+    (readsOnlyValues_resolve st.shapes ins args xs hargs hreads) d xV (hc _ d)⟩
 
 /-- Recording a smooth operator (`Op.Smooth`) on arguments that read only value ports keeps
 smoothness. -/
@@ -925,7 +933,7 @@ private theorem TypedGraph.GraphM.KeepsSmooth.lower_smooth {Δ : Type} {Γ : Lis
   | ok p =>
       obtain ⟨outVar, st⟩ := p
       rw [hrun] at hlower
-      cases hidx : Var.toIdx (Γ := Γ) st.nodeShapes outVar with
+      cases hidx : Var.toIdx st.shapes outVar with
       | error e =>
           simp only [hidx, Bind.bind, Except.bind, reduceCtorEq] at hlower
       | ok output =>

@@ -429,7 +429,10 @@ private theorem foldl_accumulate_approx [Add α] [Zero α] (acc : Accumulation t
               (csA.foldl (accumulate acc) c)
   | _, _, .nil, _, _, h => h
   | _, _, .cons hd hs, _, _, h =>
-      foldl_accumulate_approx acc hs (acc.add_sound _ _ _ _ _ _ h hd)
+      foldl_accumulate_approx acc hs (by
+        unfold ContributionApprox accumulate
+        rw [Contributions.dense_add, Contributions.dense_add]
+        exact acc.add_sound _ _ _ _ _ _ h hd)
 
 /-- At an argument satisfying `SameInput`, a gradient within its bound gives a contribution within
 the bound of `boundedContribution?`. -/
@@ -448,7 +451,11 @@ theorem SameInput.contribution [Zero α] {dR : ΔR} {dA : ΔA} {shapes : List Sh
       have hxy : Option.Rel (fun x y => ApproxTensor (α := α) (toSpec := toSpec) x y e) x y := hxy
       cases hxy with
       | none => exact .none
-      | some ht => exact .some (ApproxCtx.single h0 ht i)
+      | some ht =>
+          refine .some ?_
+          unfold ContributionApprox
+          rw [Contributions.dense_single, Contributions.dense_single]
+          exact ApproxCtx.single h0 ht i
   | ⟨.frozen, _⟩, _, _, _, _, _, _, _, _ | ⟨.detached, _⟩, _, _, _, _, _, _, _, _
   | ⟨.index _, _⟩, _, _, _, _, _, _, _, _ | ⟨.bool, _⟩, _, _, _, _, _, _, _, _
   | ⟨.integer _ _, _⟩, _, _, _, _, _, _, _, _ => .none
@@ -487,7 +494,9 @@ theorem SameInputs.emit [Add α] [Zero α] (acc : Accumulation toSpec) {dR : ΔR
   generalize order.filterMap (fun i => ((boundedContributions ins xsA gA eps)[i.val]?).join) = lA
   intro hrel
   match lS, lA, hrel with
-  | [], [], .nil => exact ApproxCtx.zero acc.toSpec_zero
+  | [], [], .nil =>
+      rw [Contributions.dense_zero, Contributions.dense_zero]
+      exact ApproxCtx.zero acc.toSpec_zero
   | _ :: _, _ :: _, .cons hd hs => exact foldl_accumulate_approx acc hs hd
 
 /-- Arguments satisfying `SameInputs` name the same parents. -/
@@ -613,7 +622,8 @@ def RevNode.ofRoute (acc : Accumulation toSpec) (dR : ΔR) (dA : ΔA)
       (ResolvedArgs.read (.ofPack x) dA ins xsA) epsδ δ
   vjp_sound _ _ _ _ _ _ hp hctx hδ := by
     dsimp only [FwdNode.ofRoute, opNode]
-    rw [horder, SameInputs.ids ins xsR xsA eData hp.1]
+    rw [horder, SameInputs.ids ins xsR xsA eData hp.1, TensorLookup.toPackAlong_eq,
+      TensorLookup.toPackAlong_eq]
     exact SameInputs.emit acc ruleA.order hp.1 (route.vjp_sound _ _ _ _ _ _ _ hp.2
       (SameInputs.read hdetach hctx ins xsR xsA eData hp.1) hδ)
 
@@ -636,8 +646,8 @@ theorem Certifies.applyForward {dR : ΔR} {dA : ΔA} {Γ : List Shape} {ins rest
     Certifies (FwdNode.Runs dR dA) (GraphM.apply (Γ := Γ) op argsR)
       (GraphM.apply (Γ := Γ) op argsA)
       (CertM.push fun ss => do
-        let xsR ← GraphM.resolve (Γ := Γ) ss ins argsR
-        let xsA ← GraphM.resolve (Γ := Γ) ss ins argsA
+        let xsR ← GraphM.resolve (.ofContext Γ ss) ins argsR
+        let xsA ← GraphM.resolve (.ofContext Γ ss) ins argsA
         Pure.pure (FwdNode.ofRoute dR dA ruleR ruleA jvpR jvpA unitsR unitsA route eData xsR xsA
           hdetach)) := by
   refine Certifies.apply op argsR argsA
@@ -672,8 +682,8 @@ theorem Certifies.applyTangent {dR : ΔR} {dA : ΔA} {Γ : List Shape} {ins rest
     Certifies (TanNode.Runs dR dA) (GraphM.apply (Γ := Γ) op argsR)
       (GraphM.apply (Γ := Γ) op argsA)
       (CertM.push fun ss => do
-        let xsR ← GraphM.resolve (Γ := Γ) ss ins argsR
-        let xsA ← GraphM.resolve (Γ := Γ) ss ins argsA
+        let xsR ← GraphM.resolve (.ofContext Γ ss) ins argsR
+        let xsA ← GraphM.resolve (.ofContext Γ ss) ins argsA
         Pure.pure (TanNode.ofRoute dR dA ruleR ruleA jvpR jvpA unitsR unitsA route eData xsR xsA
           hdetach)) := by
   refine Certifies.apply op argsR argsA
@@ -710,8 +720,8 @@ theorem Certifies.applyReverse (acc : Accumulation toSpec) {dR : ΔR} {dA : ΔA}
     Certifies (RevNode.Runs dR dA) (GraphM.apply (Γ := Γ) op argsR)
       (GraphM.apply (Γ := Γ) op argsA)
       (CertM.push fun ss => do
-        let xsR ← GraphM.resolve (Γ := Γ) ss ins argsR
-        let xsA ← GraphM.resolve (Γ := Γ) ss ins argsA
+        let xsR ← GraphM.resolve (.ofContext Γ ss) ins argsR
+        let xsA ← GraphM.resolve (.ofContext Γ ss) ins argsA
         Pure.pure (RevNode.ofRoute acc dR dA ruleR ruleA jvpR jvpA unitsR unitsA horder route
           eData xsR xsA hdetach)) := by
   refine Certifies.apply op argsR argsA

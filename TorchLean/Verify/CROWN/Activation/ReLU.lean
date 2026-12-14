@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Verify.CROWN.Activation
+public import TorchLean.Verify.CROWN.BoundOps.Lawful
 public import TorchLean.Tensor.Context.Real
 
 /-!
@@ -14,6 +15,9 @@ public import TorchLean.Tensor.Context.Real
 
 The CROWN upper relaxation `relaxUpperScalar l u` lies above ReLU on the whole interval `[l, u]`
 (`relaxUpperScalar_sound`). The graph and phase-aware certificate proofs use this scalar inequality.
+At a lawful scalar, the line `chordUpper l u s` of any slope `s` lies above ReLU on the real
+interval `[l, u]` (`chordUpper_sound`): the backward ReLU rule of `CROWN.Op` and the rounded chord
+of the exact query checker use it.
 -/
 
 @[expose] public section
@@ -54,5 +58,61 @@ theorem ReLU.relaxUpperScalar_sound
         simpa [Activation.relu_eq_max, max_eq_right hxle, h1] using this
   · have hxle : x ≤ 0 := le_trans hxu (le_of_not_gt hu)
     simp [hu, Activation.relu_eq_max, max_eq_right hxle]
+
+section Lawful
+variable {α : Type} [Storage α] [Context α] [BoundOps α] [LawfulBoundOps α]
+local notation "value" => LawfulBoundOps.toReal (α := α)
+
+/-- For `x` in the real interval `[value l, value u]` and any slope `s`, `max x 0` is at most the
+line `ReLU.chordUpper l u s` at `x`. -/
+theorem ReLU.chordUpper_sound (l u s : α) {x : ℝ} (hl : value l ≤ x) (hu : x ≤ value u) :
+    max x 0 ≤ value (ReLU.chordUpper l u s).slope * x + value (ReLU.chordUpper l u s).bias := by
+  set S := value (ReLU.chordUpper l u s).slope
+  set T := value (ReLU.chordUpper l u s).bias
+  have hS : S = value s := rfl
+  -- The line is on or above ReLU at both ends.
+  have hend : ∀ e : α, (value e = value l ∨ value e = value u) →
+      max (value e) 0 - S * value e ≤ T := by
+    intro e he
+    have hT : T = max (value (BoundOps.subUp (max l 0) (BoundOps.mulDown s l)))
+        (value (BoundOps.subUp (max u 0) (BoundOps.mulDown s u))) :=
+      LawfulBoundOps.toReal_max _ _
+    have hl' := LawfulBoundOps.le_subUp (max l 0) (BoundOps.mulDown s l)
+    have hu' := LawfulBoundOps.le_subUp (max u 0) (BoundOps.mulDown s u)
+    rw [LawfulBoundOps.toReal_max, LawfulBoundOps.toReal_zero] at hl' hu'
+    have hml := LawfulBoundOps.mulDown_le s l
+    have hmu := LawfulBoundOps.mulDown_le s u
+    rcases he with he | he <;> rw [he, hS] <;> rw [hT]
+    · exact le_max_of_le_left (by linarith)
+    · exact le_max_of_le_right (by linarith)
+  have h1 := hend l (Or.inl rfl)
+  have h2 := hend u (Or.inr rfl)
+  rcases eq_or_lt_of_le (hl.trans hu) with heq | hlt
+  · have hx : x = value l := by linarith
+    rw [hx]
+    linarith
+  · have hpos : 0 < value u - value l := sub_pos.2 hlt
+    have hl0 := le_max_left (value l) 0
+    have hl1 := le_max_right (value l) 0
+    have hu0 := le_max_left (value u) 0
+    have hu1 := le_max_right (value u) 0
+    refine max_le ?_ ?_
+    · have key : (value u - value l) * (S * x + T - x) =
+          (value u - x) * (S * value l + T - value l) +
+            (x - value l) * (S * value u + T - value u) := by ring
+      have hm : 0 ≤ (value u - value l) * (S * x + T - x) := by
+        rw [key]
+        exact add_nonneg (mul_nonneg (by linarith) (by linarith))
+          (mul_nonneg (by linarith) (by linarith))
+      linarith [nonneg_of_mul_nonneg_right hm hpos]
+    · have key : (value u - value l) * (S * x + T) =
+          (value u - x) * (S * value l + T) + (x - value l) * (S * value u + T) := by ring
+      have hm : 0 ≤ (value u - value l) * (S * x + T) := by
+        rw [key]
+        exact add_nonneg (mul_nonneg (by linarith) (by linarith))
+          (mul_nonneg (by linarith) (by linarith))
+      exact nonneg_of_mul_nonneg_right hm hpos
+
+end Lawful
 
 end TorchLean.CROWN

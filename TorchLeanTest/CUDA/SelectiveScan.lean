@@ -101,7 +101,7 @@ def checkTape : IO Unit := do
       let op := Op.selectiveScan dim sharedA sharedB
       let tag := s!"Op.selectiveScan, shared A {sharedA} and shared B {sharedB}, on the CUDA tape"
       let cpu : Result (Array (Array Float)) := do
-        let t : TorchLean.Tape (SomeTensor Float) := .empty
+        let t : TorchLean.Tape (Tape.Value Float) := .empty
         let (t, aId) := TorchLean.Tape.leaf (t := t) (.ofTensor (← tensorOfArray (s := shapeA) a))
         let (t, bId) := TorchLean.Tape.leaf (t := t) (.ofTensor (← tensorOfArray (s := shapeB) b))
         let (t, xId) := TorchLean.Tape.leaf (t := t) (.ofTensor (← tensorOfArray (s := [3, 2]) x))
@@ -109,10 +109,10 @@ def checkTape : IO Unit := do
         let (t, yId, ()) ← TorchLean.Tape.apply t "scan" op (aId, bId, xId, hId, ())
         let some y := t.getValue? yId | throw "no CPU scan value"
         let grads ← TorchLean.Tape.backwardDenseAll t yId y
-        let mut values := #[Tensor.toArray y.tensor]
+        let mut values := #[Tensor.toArray y.toSomeTensor.tensor]
         for id in [aId, bId, xId, hId] do
           let some g := grads[id]? | throw "no CPU gradient"
-          values := values.push (Tensor.toArray g.tensor)
+          values := values.push (Tensor.toArray g.toSomeTensor.tensor)
         pure values
       let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
       let upload (s : Shape) (values : Array Float) : IO SomeBuffer := do

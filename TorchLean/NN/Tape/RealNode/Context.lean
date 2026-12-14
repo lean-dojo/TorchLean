@@ -186,7 +186,8 @@ namespace Tape
 
 /-- `GraphData.backpropVec_output_eq_fderiv` for a map `f` that reads one block `idx` of the
 evaluated graph: seeded with `δ` on that block, `backpropVec` is the VJP of `f`. -/
-theorem GraphData.backpropVec_single_eq_fderiv {Δ : Type} {Γ ss : List Shape} {τ : Shape}
+theorem GraphData.backpropVec_single_eq_fderiv {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
+    {τ : Shape}
     (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
     (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d) (idx : Idx (Γ ++ ss) τ)
@@ -199,7 +200,8 @@ theorem GraphData.backpropVec_single_eq_fderiv {Δ : Type} {Γ ss : List Shape} 
 
 /-- `GraphData.backpropVec_single_eq_fderiv` for a `Tape.Graph`, whose adjoint laws hold
 everywhere. -/
-theorem Graph.backpropVec_single_eq_fderiv {Δ : Type} {Γ ss : List Shape} {τ : Shape}
+theorem Graph.backpropVec_single_eq_fderiv {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
+    {τ : Shape}
     (g : Graph (α := ℝ) Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g.toData d xV) (idx : Idx (Γ ++ ss) τ)
     {f : CtxVec Γ → Vec (Shape.size τ)}

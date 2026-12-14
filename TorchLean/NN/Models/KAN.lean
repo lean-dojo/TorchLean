@@ -17,8 +17,9 @@ KAN layer learns one coefficient per `(output, input, basis)` edge. `kan` builds
 `KAN.Config`.
 
 The built-in family `nn.PiecewiseLinear.edgeFamily` uses triangular piecewise-linear hats. Any
-other `KAN.EdgeFamily` consists of a basis size and a TorchLean model from `[inputWidth]` to
-`[inputWidth * basisSize]`.
+other `KAN.EdgeFamily` consists of a basis size and a TorchLean model from `lead ++ [inputWidth]` to
+`lead ++ [inputWidth * basisSize]` for every leading shape `lead`, so a KAN over a minibatch runs
+each operator once over the whole minibatch.
 
 Our source for the layer is Liu et al., Section 2.2. Eq. (2.5) sums one learned function per edge,
 and eq. (2.12) writes each function as `Σ c_i B_i(x)` with learned `c_i`, which here are the
@@ -65,9 +66,9 @@ structure KAN.EdgeFamily where
   name : String
   /-- Number of basis features produced per scalar input coordinate. Must be positive. -/
   basisSize : Nat
-  /-- Basis model for an unbatched feature vector. -/
-  basis : (inputWidth : Nat) →
-    nn.Sequential [inputWidth] [inputWidth * basisSize]
+  /-- Basis model over the feature vectors of a tensor with any leading shape `lead`. -/
+  basis : (lead : Shape) → (inputWidth : Nat) →
+    nn.Sequential (lead ++ [inputWidth]) (lead ++ [inputWidth * basisSize])
 
 namespace PiecewiseLinear
 
@@ -94,17 +95,26 @@ structure Config where
 deriving Repr
 
 /--
-Expand a tensor of shape `[inputWidth]` to all triangular basis features.
+Expand every feature vector of a tensor of shape `lead ++ [inputWidth]` to all triangular basis
+features, with operators over the whole tensor whatever `lead` is.
 
-The output is flattened row-major from a `(gridSize × inputWidth)` table:
+Each vector's output is flattened row-major from a `(gridSize × inputWidth)` table:
 $[\operatorname{basis}_0(x_0),\ldots,\operatorname{basis}_0(x_n),
 \operatorname{basis}_1(x_0),\ldots]$.
 
-Each basis value is $\operatorname{ReLU}(1-|\mathrm{inputScale}\,x_i-k|)$, computed with ordinary
-TorchLean ops.
+Each basis value is $\operatorname{ReLU}(1-|\mathrm{inputScale}\,x_i-k|)$: the scaled input
+(`Op.scale`) is broadcast to `lead ++ [gridSize, inputWidth]` (`Op.reshape`, `Op.broadcast`), the
+column of knots `k = 0, ..., gridSize - 1` (a constant of `gridSize` entries) is broadcast along
+the rows and over `lead`, the ones are a fill of that shape, and one `Op.sub`, `Op.abs`, `Op.sub`,
+`Op.relu` and `Op.reshape` follow, so the number of operators does not depend on `lead` or
+`gridSize`. Each entry is the same scalar expression as for one vector.
 -/
-def layer (config : Config) (inputWidth : Nat) :
-    nn.Sequential [inputWidth] [inputWidth * config.gridSize] :=
+def layer (config : Config) (lead : Shape) (inputWidth : Nat) :
+    nn.Sequential (lead ++ [inputWidth]) (lead ++ [inputWidth * config.gridSize]) :=
+  let grid := config.gridSize
+  let table : Shape := lead ++ [grid, inputWidth]
+  have hRow : Shape.keepAxis table lead.length = lead ++ [1, inputWidth] :=
+    Shape.set_append_rank lead [inputWidth] grid 1
   nn.Sequential.fromLayer
     { kind := s!"KAN.PiecewiseLinear(grid={config.gridSize},scale={config.inputScale})"
       stateShapes := []
@@ -118,51 +128,35 @@ def layer (config : Config) (inputWidth : Nat) :
         fun {m} _ _ =>
           fun x =>
             ((do
-              let zeros : Tensor α [config.gridSize, inputWidth] :=
-                Tensor.full [config.gridSize, inputWidth] (0 : α)
               let scaledInput ← Ops.apply (m := m) (α := α) .scale
                   (x, .data
                     (Ops.dataConst (m := m) (α := α)
                       (Tensor.scalar ((config.inputScale : Nat) : α))), ())
-              let initialBasis ← Ops.const (m := m) (α := α) zeros
-              let basisValues ← (List.finRange config.gridSize).foldlM
-                (init := initialBasis) (fun acc k => do
-                let centerValues : Tensor α [inputWidth] :=
-                  Tensor.full [inputWidth] ((k.val : Nat) : α)
-                let unitValues : Tensor α [inputWidth] :=
-                  Tensor.full [inputWidth] (1 : α)
-                let center ← Ops.const (m := m) (α := α) centerValues
-                let ones ← Ops.const (m := m) (α := α) unitValues
-                let shifted ← Ops.apply (m := m) (α := α) .sub
-                    (scaledInput, center, ())
-                let distance ← Ops.apply (m := m) (α := α) .abs (shifted, ())
-                let height ← Ops.apply (m := m) (α := α) .sub
-                    (ones, distance, ())
-                let basis ← Ops.apply (m := m) (α := α) .relu (height, ())
-                let basisRow ← Ops.apply (m := m) (α := α)
-                    (.reshape (s := [inputWidth]) (t := [1, inputWidth])
-                      (by simp)) (basis, ())
-                let index : Tensor (Fin config.gridSize) [1] :=
-                  TorchLean.Tensor.ofFn (fun _ : Fin 1 => k)
-                -- Add the row into `acc` at `index` along axis 0: a scatter sum over every axis.
-                Ops.apply (m := m) (α := α)
-                  (.scatter (s := [config.gridSize, inputWidth]) (t := [1, inputWidth])
-                    (.reduce .sum)
-                    (List.finRange (Shape.rank [config.gridSize, inputWidth]))
-                    (List.nodup_finRange _))
-                  (acc, Ops.dataConst (m := m) (α := α)
-                      (TorchLean.Tensor.map (TorchLean.Port.IndexTuple.ofAxisTuple
-                          (Shape.extent [config.gridSize, inputWidth]) _)
-                        (TorchLean.Tensor.selectSources (s := [config.gridSize, inputWidth])
-                          ⟨0, Shape.AxisInBounds.proof⟩ index)),
-                    Ops.Ref.cast (m := m) (α := α)
-                      (by rw [Shape.eraseAxes_finRange, List.append_nil]) basisRow, ()))
+              let row ← Ops.apply (m := m) (α := α)
+                  (.reshape (s := lead ++ [inputWidth]) (t := Shape.keepAxis table lead.length)
+                    (by rw [hRow]; simp)) (scaledInput, ())
+              let toTable := Shape.canBroadcastTo_keepAxis table lead.length
+              let rows ← Ops.apply (m := m) (α := α)
+                  (.broadcast (s := Shape.keepAxis table lead.length) (t := table) toTable.dims
+                    toTable.broadcastDims) (row, ())
+              -- The column of knots, broadcast along each row and then over `lead`.
+              let points ← Ops.const (m := m) (α := α)
+                  (Tensor.ofCoordFn (s := [grid, 1]) fun (k, _, _) => ((k.val : Nat) : α))
+              let column ← nn.functional.broadcastTo (m := m) (α := α)
+                  (s := [grid, 1]) (t := [grid, inputWidth]) points
+              let overLead := Shape.canBroadcastTo_concat_right lead [grid, inputWidth]
+              let centers ← Ops.apply (m := m) (α := α)
+                  (.broadcast (s := [grid, inputWidth]) (t := table) overLead.dims
+                    overLead.broadcastDims) (column, ())
+              let ones ← nn.functional.full (m := m) (α := α) table 1
+              let shifted ← Ops.apply (m := m) (α := α) .sub (rows, centers, ())
+              let distance ← Ops.apply (m := m) (α := α) .abs (shifted, ())
+              let height ← Ops.apply (m := m) (α := α) .sub (ones, distance, ())
+              let basis ← Ops.apply (m := m) (α := α) .relu (height, ())
               Ops.apply (m := m) (α := α)
-                  (.reshape (s := [config.gridSize, inputWidth])
-                    (t := [inputWidth * config.gridSize]) (by
-                  simp [Nat.mul_comm])) (basisValues, ())
-            ) : m (Ops.Ref (m := m) (α := α)
-              [inputWidth * config.gridSize]))
+                  (.reshape (s := table) (t := lead ++ [inputWidth * config.gridSize]) (by
+                    simp [table, grid, Nat.mul_comm])) (basis, ())
+            ) : m (Ops.Ref (m := m) (α := α) (lead ++ [inputWidth * config.gridSize])))
     }
 
 /-- Turn piecewise-linear triangular bases into a general KAN edge family. -/
@@ -208,46 +202,48 @@ abbrev outputShape (config : Config) (batchShape : Shape := []) : Shape :=
 end KAN.Config
 
 /--
-One KAN layer over a feature vector.
+One KAN layer over the feature vectors of `lead ++ [inputWidth]`.
 
 The layer first applies the selected edge basis to every input coordinate, then learns coefficients
 with an ordinary linear map from the expanded features to `outputWidth`.
 -/
-def KAN.layer (inputWidth outputWidth : Nat) (edge : EdgeFamily) :
-  nn.Builder (nn.Sequential [inputWidth] [outputWidth]) :=
+def KAN.layer (inputWidth outputWidth : Nat) (edge : EdgeFamily) (lead : Shape := []) :
+  nn.Builder (nn.Sequential (lead ++ [inputWidth]) (lead ++ [outputWidth])) :=
   if inputWidth = 0 then
-    pure <| nn.Sequential.invalid [inputWidth] [outputWidth]
+    pure <| nn.Sequential.invalid (lead ++ [inputWidth]) (lead ++ [outputWidth])
       "KAN" "KAN: input width must be positive"
   else if outputWidth = 0 then
-    pure <| nn.Sequential.invalid [inputWidth] [outputWidth]
+    pure <| nn.Sequential.invalid (lead ++ [inputWidth]) (lead ++ [outputWidth])
       "KAN" "KAN: output width must be positive"
   else if edge.basisSize = 0 then
-    pure <| nn.Sequential.invalid [inputWidth] [outputWidth]
+    pure <| nn.Sequential.invalid (lead ++ [inputWidth]) (lead ++ [outputWidth])
       "KAN" "KAN: edge basis size must be positive"
   else
     nn.Sequential![
-      pure (edge.basis inputWidth),
-      nn.linear (inputWidth * edge.basisSize) outputWidth
+      pure (edge.basis lead inputWidth),
+      nn.linear (inputWidth * edge.basisSize) outputWidth lead
     ]
 
 namespace KAN
 
-/-- Recursive KAN stack over one feature vector. Hidden layers use `tanh`. -/
-def stack (edge : EdgeFamily) :
+/-- Recursive KAN stack over the feature vectors of `lead ++ [inputWidth]`, each layer over the
+whole leading shape. Hidden layers use `tanh`. -/
+def stack (edge : EdgeFamily) (lead : Shape) :
     (inputWidth : Nat) → (hiddenWidths : List Nat) → (outputWidth : Nat) →
-      nn.Builder (nn.Sequential [inputWidth] [outputWidth])
-  | inputWidth, .nil, outputWidth => layer inputWidth outputWidth edge
+      nn.Builder (nn.Sequential (lead ++ [inputWidth]) (lead ++ [outputWidth]))
+  | inputWidth, .nil, outputWidth => layer inputWidth outputWidth edge lead
   | inputWidth, .cons hiddenWidth remainingWidths, outputWidth =>
       nn.Sequential![
-        layer inputWidth hiddenWidth edge,
+        layer inputWidth hiddenWidth edge lead,
         nn.op .tanh,
-        stack edge hiddenWidth remainingWidths outputWidth
+        stack edge lead hiddenWidth remainingWidths outputWidth
       ]
 
 end KAN
 
 /--
-Build a KAN over any `batchShape`.
+Build a KAN over any `batchShape`: every layer runs its operators once over the whole batch
+(`KAN.stack` at `batchShape`).
 
 The model fixes no task, so regression and classification share this constructor and differ only
 in the `Trainer.create` objective, such as `objective := .mse`, `.crossEntropy dim` or
@@ -259,13 +255,8 @@ def kan (config : KAN.Config) (batchShape : Shape := []) :
   | .error message =>
       pure <| nn.Sequential.invalid
         (config.inputShape batchShape) (config.outputShape batchShape) "KAN" message
-  | .ok () => do
-      let sample ←
-        KAN.stack config.edge config.inputWidth config.hiddenWidths
-          config.outputWidth
-      pure (by
-        simpa [KAN.Config.inputShape, KAN.Config.outputShape] using
-          nn.mapLeading batchShape sample)
+  | .ok () =>
+      KAN.stack config.edge batchShape config.inputWidth config.hiddenWidths config.outputWidth
 
 end nn
 

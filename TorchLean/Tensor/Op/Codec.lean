@@ -20,7 +20,7 @@ erased operator. Equality of erased operators is decided through it, by comparin
 At most constructors the round trip is an evaluation of `Op.decode` through the tags before the
 constructor's own, which `rfl` closes in the proof of `Op.decode_encode`. A constructor whose
 decoder reads back a checked value has a private lemma `Op.Wire.decode_encode_<op>`: an axis below
-the rank (`fin?`), a proposition (`prop?`, as `2 ≤ k` for `mulDivJet`), a mask, a list of axes or a
+the rank (`fin?`), a proposition (`prop?`, as `2 ≤ k` for `mulDivJet`), a list of axes or a
 function by its name. The lemma states what `Op.decode` evaluates to, by `rfl`, and `simp` reads the
 value back. A constructor with an enumerated argument, as the element of `add` or the reduction of
 a loss, has its lemma declared by `decode_encode_by_cases`, which splits the argument before `rfl`.
@@ -130,22 +130,6 @@ private theorem decode_encode_logSoftmax (s : Shape) (dim : Fin (s.rank)) :
     (do
       let dim ← fin? (s.rank) (dim.val)
       pure ⟨_, _, Op.logSoftmax (s := s) (dim := dim)⟩) := rfl
-  rw [heval]
-  simp
-
-/-- The round trip of `attentionFromScores`. -/
-private theorem decode_encode_attentionFromScores (batch : Shape) (rows : Nat) (keys : Nat)
-    (width : Nat) (mask : Option (Tensor Bool [rows, keys])) :
-    decode (encode ⟨_, _, Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-        (width := width) (mask := mask)⟩) = some ⟨_, _, Op.attentionFromScores (batch := batch)
-        (rows := rows) (keys := keys) (width := width) (mask := mask)⟩ :=
-  by
-  have heval : decode (encode ⟨_, _, Op.attentionFromScores (batch := batch) (rows := rows)
-      (keys := keys) (width := width) (mask := mask)⟩) =
-    (do
-      let mask ← mask? rows keys ((mask.map maskEntries))
-      pure ⟨_, _, Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-          (width := width) (mask := mask)⟩) := rfl
   rw [heval]
   simp
 
@@ -501,23 +485,21 @@ private theorem decode_encode_batchNormRunning (s : Shape) (dim : Fin (s.rank)) 
 
 /-- The round trip of `multiheadAttention`. -/
 private theorem decode_encode_multiheadAttention (batch : Shape) (n : Nat) (numHeads : Nat)
-    (dModel : Nat) (headDim : Nat) (h1 : n ≠ 0) (mask : Option (Tensor Bool [n, n])) :
+    (dModel : Nat) (headDim : Nat) (h1 : n ≠ 0) (masking : Op.Masking) :
     decode (encode ⟨_, _, Op.multiheadAttention (batch := batch) (n := n) (numHeads := numHeads)
-        (dModel := dModel) (headDim := headDim) (h1 := h1)
-        (mask := mask)⟩) = some ⟨_, _, Op.multiheadAttention (batch := batch) (n := n)
-        (numHeads := numHeads) (dModel := dModel) (headDim := headDim) (h1 := h1)
-        (mask := mask)⟩ :=
-  by
+        (dModel := dModel) (headDim := headDim) (h1 := h1) (masking := masking)⟩) =
+      some ⟨_, _, Op.multiheadAttention (batch := batch) (n := n) (numHeads := numHeads)
+        (dModel := dModel) (headDim := headDim) (h1 := h1) (masking := masking)⟩ := by
   have heval : decode (encode ⟨_, _, Op.multiheadAttention (batch := batch) (n := n)
       (numHeads := numHeads) (dModel := dModel) (headDim := headDim) (h1 := h1)
-      (mask := mask)⟩) =
+      (masking := masking)⟩) =
     (do
       let ⟨h1⟩ ← prop? (n ≠ 0)
-      let mask ← mask? n n (mask.map maskEntries)
       pure ⟨_, _, Op.multiheadAttention (batch := batch) (n := n) (numHeads := numHeads)
-          (dModel := dModel) (headDim := headDim) (h1 := h1) (mask := mask)⟩) := rfl
+          (dModel := dModel) (headDim := headDim) (h1 := h1)
+          (masking := if masking == .masked then .masked else .unmasked)⟩) := rfl
   rw [heval]
-  simp [h1]
+  cases masking <;> simp [h1]
 
 /-- The round trip of `convTranspose`. -/
 private theorem decode_encode_convTranspose (s : Shape) (k : Shape) (r : Nat)
@@ -626,13 +608,6 @@ private theorem decode_encode_broadcastedIota (s : Shape) (dim : Fin (s.rank)) :
   rw [heval]
   simp
 
-/-- The round trip of `cast`. -/
-private theorem decode_encode_cast (s : Shape) (source : Op.CastSource) :
-    decode (encode ⟨_, _, Op.cast (s := s) source⟩) = some ⟨_, _, Op.cast (s := s) source⟩ := by
-  have heval : decode (encode ⟨_, _, Op.cast (s := s) source⟩) =
-      some ⟨_, _, Op.cast (s := s) (castSourceOfCode (castSourceCode source))⟩ := rfl
-  rw [heval, castSourceOfCode_code]
-
 /-- The round trip of `decodeIndex`. -/
 private theorem decode_encode_decodeIndex (s : Shape) (bounds : List Nat) (signed : Bool)
     (width : Nat) (h : (∀ b ∈ bounds, 0 < b) ∨ s.size = 0) :
@@ -647,22 +622,23 @@ private theorem decode_encode_decodeIndex (s : Shape) (bounds : List Nat) (signe
 
 /-- The round trip of `scaledDotProductAttention`. -/
 private theorem decode_encode_scaledDotProductAttention (batch : Shape) (rows : Nat) (keys : Nat)
-    (depth : Nat) (width : Nat) (mask : Option (Tensor Bool [rows, keys]))
-    (schedule : Softmax.Schedule) :
+    (depth : Nat) (width : Nat) (masking : Op.Masking) (schedule : Softmax.Schedule) :
     decode (encode ⟨_, _, Op.scaledDotProductAttention (batch := batch) (rows := rows)
-        (keys := keys) (depth := depth) (width := width) (mask := mask) (schedule := schedule)⟩) =
+        (keys := keys) (depth := depth) (width := width) (masking := masking)
+        (schedule := schedule)⟩) =
       some ⟨_, _, Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
-        (depth := depth) (width := width) (mask := mask) (schedule := schedule)⟩ :=
-  by
+        (depth := depth) (width := width) (masking := masking) (schedule := schedule)⟩ := by
   have heval : decode (encode ⟨_, _, Op.scaledDotProductAttention (batch := batch) (rows := rows)
-      (keys := keys) (depth := depth) (width := width) (mask := mask) (schedule := schedule)⟩) =
+      (keys := keys) (depth := depth) (width := width) (masking := masking)
+      (schedule := schedule)⟩) =
     (do
-      let mask ← mask? rows keys ((mask.map maskEntries))
       let schedule := scheduleOfCode ((scheduleCode schedule))
       pure ⟨_, _, Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
-          (depth := depth) (width := width) (mask := mask) (schedule := schedule)⟩) := rfl
+          (depth := depth) (width := width)
+          (masking := if masking == .masked then .masked else .unmasked) (schedule := schedule)⟩) :=
+    rfl
   rw [heval]
-  simp
+  cases masking <;> simp
 
 /-- The round trip of `reduce`. -/
 private theorem decode_encode_reduce (s : Shape) (op : Tensor.ReduceOp) (dims : List (Fin (s.rank)))
@@ -843,6 +819,7 @@ private theorem decode_encode_selectiveScan (s : Shape) (dim : Fin (s.rank))
   simp
 
 decode_encode_by_cases sqrt neg add mul maximum softplus sub div minimum clamp remainder gelu pow
+  attentionFromScores cast
   mseLoss l1Loss huberLoss hingeLoss poissonNLLLoss logCoshLoss binaryCrossEntropy eq ne lt le gt ge
   bitcast
 

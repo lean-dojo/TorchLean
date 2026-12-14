@@ -12,9 +12,10 @@ public import TorchLean.NN.CLI.Parser
 # Command Process Boundaries
 
 Helpers that carry pure parser failures across an executable's `IO` boundary. `CLI.orThrow`
-turns a parser result into an `IO` error, `CLI.requireNoArgs` rejects leftover arguments, and
+turns a parser result into an `IO` error, `CLI.requireNoArgs` rejects leftover arguments,
 `CLI.exitOnError` wraps an entry point so that a failure prints as `error: …` on stderr and the
-program exits with status 1.
+program exits with status 1, and `CLI.runWithoutArgs` is the entry point of an executable that takes
+no arguments.
 -/
 
 @[expose] public section
@@ -63,5 +64,18 @@ def exitOnError (body : IO UInt32) : IO UInt32 := do
   catch e =>
     IO.eprintln s!"error: {e}"
     pure 1
+
+/--
+The entry point of an executable that takes no arguments: `--help` or `-h` prints `usage`, any
+other argument fails (`requireNoArgs`), and otherwise `run` runs. A caller that accepts a leading
+`--` separator drops it first (`dropDashDash`).
+-/
+def runWithoutArgs (exeName usage : String) (run : IO Unit) (arguments : List String) :
+    IO Unit := do
+  if isHelpRequested arguments then
+    IO.println usage
+  else
+    requireNoArgs exeName arguments
+    run
 
 end TorchLean.CLI

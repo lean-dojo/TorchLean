@@ -102,10 +102,19 @@ counters with `perf_event_open`. The runs below were restricted to 4 of the mach
       On the MLP, TorchLean with replay takes 0.62 to 1.59 ms against PyTorch's 0.85 to 1.32 ms:
       faster at the two smaller widths, 1.2 times slower at the largest. The CNN is 1.4 to 2.2 times
       slower with one-hot targets, and 2.5 to 3.6 times without them, since the row gather behind
-      class-index targets can't be replayed yet. Transformers and vision transformers are 3 to 13
-      times slower. The GRU is the outlier, hundreds to thousands of times slower: TorchLean unrolls
-      it into one cell per time step, where PyTorch calls a single fused kernel. Much work remains
-      on attention, convolutions and recurrent layers.
+      class-index targets couldn't be replayed at the time. Transformers and vision transformers are
+      3 to 13 times slower. The GRU is the outlier, hundreds to thousands of times slower: TorchLean
+      unrolls it into one cell per time step, where PyTorch calls a single fused kernel. Much work
+      remains on attention, convolutions and recurrent layers.
+    </p>
+    <p class="performance-panel-intro">
+      These measurements predate the changes to training in the
+      <a href="{{ '/updates/#december-2026-training' | relative_url }}">December release</a>:
+      class-index targets now replay, the range guards of attention and the optimizer updates run
+      on the device, and recurrent layers run each time step over the whole batch. The rows of the
+      CNN, the two transformers and the GRU therefore no longer describe the current
+      implementation. TorchLean still composes attention from matrix products and softmax, without
+      a fused kernel.
     </p>
     <div class="performance-table-wrap">
       <table class="performance-table">

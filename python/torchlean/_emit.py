@@ -1752,7 +1752,7 @@ def _lower_kind(node, model=None):
     for special, (aten, functions, methods) in _SPECIAL.items():
         if _is_op(node, aten, functions, methods):
             # One Op.special node. It denotes the real function, and no binary format has an
-            # execution rule for it, so running the step at one fails, as for erf. How PyTorch
+            # execution rule for it, so running the step at one fails. How PyTorch
             # rounds these functions on binary16 and bfloat16 operands is not modeled, so those
             # operands are rejected.
             source = args[0] if args else kwargs.get('input', kwargs.get('self'))

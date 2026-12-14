@@ -66,7 +66,8 @@ end TorchLean.FoldCongr
 attribute [aesop safe apply (transparency := reducible) (rule_sets := [Autograd])]
   iteratedFDeriv_fderiv_apply iteratedFDeriv_fderiv iteratedFDeriv_adjoint_fderiv
 
-attribute [aesop safe apply (rule_sets := [AutogradDeriv]) (index := [unindexed])]
+attribute [aesop safe apply (rule_sets := [AutogradDeriv]) (index := [unindexed])
+    (transparency := instances)]
   HasDerivAt.tanh
 
 attribute [aesop safe apply (rule_sets := [Autograd])]
@@ -181,7 +182,8 @@ attribute [aesop safe apply (rule_sets := [Autograd])]
   GraphData.PreservesJet.nil GraphData.PreservesJet.snoc
   GraphData.PreservesPullbackJet.nil GraphData.PreservesPullbackJet.snoc
 
-attribute [aesop safe apply (rule_sets := [Autograd]) (index := [unindexed])]
+attribute [aesop safe apply (rule_sets := [Autograd]) (index := [unindexed])
+    (transparency := instances)]
   NodeData.PreservesJet.map NodeData.PreservesJet.zipWith
   NodeData.PreservesJet.get
   NodeData.PreservesPullbackJet.single NodeData.PreservesPullbackJet.add

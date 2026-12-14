@@ -8,11 +8,12 @@ module
 
 public import TorchLean.NN.Data.CausalLM
 public import TorchLean.NN.Models.CausalTransformer.LanguageModel
-public import TorchLean.NN.RL.PPO.ActorCritic
 public import TorchLean.NN.Text.Generation
 public import TorchLeanExamples.Data.RealPaths
 public import TorchLeanExamples.Models.Training
 public import TorchLean.NN.Checkpoint
+public import TorchLean.NN.Trainer.Constructor
+public import TorchLean.NN.Trainer.Train
 
 /-!
 # Char-GPT (minGPT-style) Example
@@ -35,10 +36,10 @@ width, head count, depth, dropout, batch size and context length all have comman
 Every training step draws a fresh deterministic batch of token-ID windows from the corpus. The
 windows are built on demand, so a long run keeps no precomputed batches in host memory.
 
-The introductory model examples use `Trainer`, and this file uses the low-level `Module` API. Its
-indexed objective takes token IDs, while the parameters and the loss use floating-point storage.
-The homogeneous `Trainer` interface does not express that mixed-dtype boundary. Ordinary
-floating-point models should use `Trainer.create` and `trainer.train`.
+The model is `nn.CausalTransformer.indexed`, a model of token IDs, and `Trainer.create` trains it
+against the next-token labels: the token windows are data of the objective, read by the embedding
+as indices, while the parameters and the loss use floating-point storage. The example opens a
+session (`trainer.open`) and takes one step per drawn batch of `--batch-size` windows.
 
 Quick check:
 
@@ -368,12 +369,16 @@ def main (args : List String) : IO UInt32 := do
         let contextLength := train.contextLength
         let config := modelConfig contextLength vocabularySize modelWidth attentionHeads
           transformerLayers dropoutProbability
-        let model : nn.IndexedModel
+        let model : nn.Builder (nn.IndexedModel
             (config.tokenShape [batchSize])
             (config.vocabularyShape [batchSize])
-            (Fin config.vocabularySize) :=
-          nn.build runtime.seed <|
-            nn.CausalTransformer.indexed config [batchSize]
+            (Fin config.vocabularySize)) :=
+          nn.CausalTransformer.indexed config [batchSize]
+        let trainer := Trainer.create model
+          { runtime with
+            optimizer := optim.adamW { lr := train.training.lr }
+            target := .labels (config.tokenShape [batchSize]) [] config.vocabularySize
+            objective := .crossEntropy 2 }
 
         let encoded := tok.encode corpus
         let allTokens ← CLI.orThrow exeName <|
@@ -387,39 +392,38 @@ def main (args : List String) : IO UInt32 := do
           throw <| IO.userError s!"{exeName}: corpus split is too short for context length {
             contextLength}"
 
-        let trainingBatchAt (step : Nat) :=
+        let trainingBatchAt (step : Nat) :
+            autograd.Model.Target.Sample Float (config.tokenShape [batchSize])
+              (.labels (config.tokenShape [batchSize]) [] config.vocabularySize)
+              (some config.vocabularySize) :=
           Data.CausalLM.tokenSample [batchSize] contextLength <|
             Text.Corpus.randomTokenBatch trainTokens batchSize contextLength runtime.seed step
               unknownTokenId
         -- Validation batches draw from their own seed.
-        let validationBatchAt (step : Nat) :=
+        let validationBatchAt (step : Nat) :
+            autograd.Model.Target.Sample Float (config.tokenShape [batchSize])
+              (.labels (config.tokenShape [batchSize]) [] config.vocabularySize)
+              (some config.vocabularySize) :=
           Data.CausalLM.tokenSample [batchSize] contextLength <|
             Text.Corpus.randomTokenBatch valTokens batchSize contextLength
               (runtime.seed + 1000003) step unknownTokenId
-        let trainDef := nn.CausalTransformer.objective config model
-        let evalDef := nn.CausalTransformer.objective config model (mode := nn.Mode.eval)
-        let module ← nn.ObjectiveModule.instantiate trainDef runtime
+        let session ← trainer.open
         match train.checkpoint.loadCheckpoint? with
         | none => pure ()
         | some path =>
-            module.setState (← Checkpoint.State.load model.stateShapes path)
+            session.load path
             IO.println s!"  loaded checkpoint: {path}"
-        let trainStep ← module.packStep <|
-          optim.adamW { lr := train.training.lr }
+        let builtModel := trainer.model
         let storedScalarCount :=
-          model.stateShapes.foldl
+          builtModel.stateShapes.foldl
             (fun total shape => total + Shape.size shape) 0
-        let trainableParameterCount := model.roles.trainableSize
+        let trainableParameterCount := builtModel.roles.trainableSize
         IO.println s!"  trainable_parameters={trainableParameterCount}"
         if storedScalarCount != trainableParameterCount then
           IO.println s!"  non_trainable_state_scalars={storedScalarCount - trainableParameterCount}"
-        let evaluateLoss ← module.dataLossEvaluator evalDef
-        let evalLoss : IO Float := do
-          let losses ← Tensor.generateFlatM [evaluationBatches] fun i => do
-            let sample := validationBatchAt i.val
-            let loss ← evaluateLoss sample.input sample.target
-            pure (Float32.toFloat (Tensor.item loss))
-          pure (losses.sum / (Tensor.meanDenominator [evaluationBatches] : Float))
+        let evalLoss : IO Float :=
+          session.loss (batch := true)
+            (Data.SampleStream.mk evaluationBatches fun i => validationBatchAt i.val)
         let lossBefore ← evalLoss
         IO.println s!"  step 0: val loss={lossBefore}"
         let watchEvery :=
@@ -428,8 +432,7 @@ def main (args : List String) : IO UInt32 := do
         let mut lastEval? : Option Float := none
         -- Evaluate every `evalEvery` steps and after the last one.
         for step in [0:train.training.steps] do
-          let sample := trainingBatchAt step
-          trainStep Pack.nil (Pack.pair sample.input sample.target)
+          session.step (trainingBatchAt step)
           let done := step + 1
           memorySample? ←
             Trainer.Memory.sample runtime watchEvery train.training.steps done memorySample?
@@ -442,7 +445,8 @@ def main (args : List String) : IO UInt32 := do
           match lastEval? with
           | some loss => pure loss
           | none => evalLoss
-        let predict ← module.indexedPredictor model
+        let predict : Predictor Float batchSize contextLength vocabularySize :=
+          fun input => session.predict input
         let promptTokens ← CLI.orThrow exeName <|
           Tensor.checkIndices vocabularySize (Tensor.from (tok.encode train.generation.prompt))
         let allowToken : Fin vocabularySize → Bool :=
@@ -451,14 +455,14 @@ def main (args : List String) : IO UInt32 := do
           else
             fun _ => true
         let outIds ←
-          generate Float32.toFloat batchSize contextLength vocabularySize predict
+          generate id batchSize contextLength vocabularySize predict
             promptTokens train.generation
             (allowToken := allowToken) (paddingTokenId := unknownTokenId)
         let sampled := Text.quote (tok.decode ((outIds.map Fin.val).to (Array Nat)))
         match train.checkpoint.saveCheckpoint? with
         | none => pure ()
         | some path =>
-            Checkpoint.State.save (← module.state) path
+            session.save path
             IO.println s!"  wrote checkpoint: {path}"
         IO.println s!"  vocabularySize={vocabularySize} (unique chars)"
         IO.println s!"  architecture=modelWidth {modelWidth}, attentionHeads {attentionHeads}, \

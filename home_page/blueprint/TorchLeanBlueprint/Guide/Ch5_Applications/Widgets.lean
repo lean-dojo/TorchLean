@@ -623,9 +623,9 @@ the operator's value output.
 ```lean
 -- Record ab + b so the shared leaf b must receive two
 -- reverse contributions.
-def record : Result (Tape (SomeTensor Float)) := do
+def record : Result (Tape (Tape.Value Float)) := do
   let (t0, aId) :=
-    Tape.leaf (t := (Tape.empty : Tape (SomeTensor Float)))
+    Tape.leaf (t := (Tape.empty : Tape (Tape.Value Float)))
       (value := .ofTensor (Tensor.full [] 2.0))
       (name := some "a")
   let (t1, bId) :=
@@ -638,7 +638,7 @@ def record : Result (Tape (SomeTensor Float)) := do
     Tape.apply t2 "add" (Op.add (s := [])) (abId, bId, ())
   pure t3
 
-def tape : Tape (SomeTensor Float) :=
+def tape : Tape (Tape.Value Float) :=
   have succeeds : record.toOption.isSome = true := by decide
   record.toOption.get succeeds
 
@@ -659,15 +659,16 @@ numbers change. The following block runs the same reverse pass as the widget:
 -- Report stored values and accumulated gradients from the
 -- reverse pass rooted at node 3.
 def tapeLine
-    (grads : Std.HashMap Nat (SomeTensor Float))
-    (id : Nat) (n : Node (SomeTensor Float)) :
+    (grads : Std.HashMap Nat (Tape.Value Float))
+    (id : Nat) (n : Node (Tape.Value Float)) :
     String :=
   let grad :=
     match grads[id]? with
-    | some v => s!"{v.tensor}"
+    | some v => s!"{v.toSomeTensor.tensor}"
     | none => "none"
   let name := n.name.getD s!"n{id}"
-  s!"{name}: value {n.value.tensor} grad {grad}"
+  let value := n.value.toSomeTensor.tensor
+  s!"{name}: value {value} grad {grad}"
 
 #eval do
   match Tape.backward (t := tape) 3 with
@@ -690,8 +691,8 @@ The output is nine and both leaf gradients are three, matching the derivatives a
 feeds both the multiplication and the addition, so its gradient accumulates two contributions:
 $`a=2` from the multiplication and $`1` from the addition. Dropping the addition's contribution
 would give the plausible but incorrect gradient `2.0`. TorchLean's reverse traversal combines these
-contributions with `SomeTensor.add`, while PyTorch mutates a leaf's `.grad` field
-{Informal.citep pytorch2019}[].
+contributions with `Tape.Value.add` (`SomeTensor.add` of two tensors), while PyTorch mutates a
+leaf's `.grad` field {Informal.citep pytorch2019}[].
 
 `Tape.backward` returns a map from node ids to gradients, or an `Except` error if a local VJP fails,
 for example because of a shape mismatch. The derivatives of $`ab+b` are a reference for reading the
@@ -714,7 +715,7 @@ is never visited by the reverse pass:
 ```lean (name := wgStray)
 -- Add an unused leaf while keeping the reverse pass rooted
 -- at the original output.
-def strayLeafTape : Tape (SomeTensor Float) :=
+def strayLeafTape : Tape (Tape.Value Float) :=
   let (t0, _) :=
     Tape.leaf (t := tape)
       (value := .ofTensor (Tensor.full [] 5.0))

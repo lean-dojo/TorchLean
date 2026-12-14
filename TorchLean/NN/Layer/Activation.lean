@@ -38,7 +38,7 @@ PyTorch analogues: the parameter-free modules such as `torch.nn.ReLU`, `torch.nn
 -/
 def op {σ τ : Shape} {rest : List Port} (o : Op [.value σ] (.value τ :: rest))
     (h : o.need = .none := by rfl) : Layer σ τ :=
-  { kind := (Op.encode ⟨_, _, o⟩).tag
+  { kind := o.tag
     stateShapes := []
     init := .nil
     validateConfig := o.check

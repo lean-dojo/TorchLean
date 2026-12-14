@@ -18,12 +18,14 @@ public import TorchLean.NN.Session.Random
 `Session.apply` records one registered operator on the session's tape: on the CPU tape with
 `Tape.apply` and the operator's rule in `Op.rule?`, on the CUDA tape with `LibTorch.Tape.apply` and
 the operator's entry in `LibTorch.OpKernel.ofOp`. It returns every output of the operator
-(`Port.Outs`): a reference to the node of its value output and the tensors of its index, Boolean or
-integer outputs (`Session.outputs`). The session's device chose the tape when the session was
-created. The session's profile selects the backend capsule of the operator, and the
-capsule must name the provider and device of that tape. `atomic` records several operators as one
-operation. `detach` records `Op.detach`, a reference that receives no gradient, on either tape
-without a capsule selection.
+(`Session.Outs`): a reference to the node of its value output and to the node of each index,
+Boolean or integer output the tape holds (`Session.outputs`), host data where the CUDA tape has no
+device form. Its arguments (`Session.Args`) take a reference or host data at every frozen and data
+port, so a Boolean output reaches a later operator as a tape position. The session's device chose
+the tape when the session was created. The session's profile selects the backend capsule of the
+operator, and the capsule must name the provider and device of that tape. `atomic` records several
+operators as one operation. `detach` records `Op.detach`, a reference that receives no gradient, on
+either tape without a capsule selection.
 
 PyTorch comparison: this is the standard eager autograd mechanism (a dynamic tape of ops).
 -/
@@ -38,42 +40,52 @@ namespace Args
 
 variable {α : Type} [Storage α]
 
-/-- The identities of the tensor references, in port order. -/
-def identities (ps : List Port) (args : Port.Args (TensorRef α) (Tensor α ·) ps) :
-    Array (Option RefIdentity) :=
-  ((Port.Args.refs (fun x => x.identity?) ps args).filterMap id).toArray
+/-- The identity of the reference at one port, if it holds one: the reference of a value or
+detached port, and a recorded node at a frozen, index, Boolean or integer port. -/
+def identityAt : (p : Port) → Port.Slot (TensorRef α) (Port.FrozenArg (TensorRef α) (Tensor α ·))
+    (TensorRef α) (fun β _ s => Port.FrozenArg (TensorRef β) (Tensor β ·) s) p →
+      Option (Option RefIdentity)
+  | ⟨.value, _⟩, x | ⟨.detached, _⟩, x => some x.identity?
+  | ⟨.frozen, _⟩, x => Port.FrozenArg.ref? (·.identity?) x
+  | ⟨.index _, _⟩, x | ⟨.bool, _⟩, x | ⟨.integer _ _, _⟩, x =>
+      Port.FrozenArg.ref? (·.identity?) x
 
-/-- The parents on the CPU tape. -/
-def cpu (ps : List Port) (args : Port.Args (TensorRef α) (Tensor α ·) ps) :
-    Port.Args (fun _ => Nat) (Tensor α ·) ps :=
-  List.TProd.map (Port.Slot.map (fun x => x.id) (fun x => x) (fun x => x.id) (fun x => x)) ps args
+/-- The identities of the references, in port order: the tensor references and the recorded nodes
+read at frozen, index, Boolean and integer ports. -/
+def identities (ps : List Port) (args : Session.Args α ps) : Array (Option RefIdentity) :=
+  ((List.TProd.toList identityAt ps args).filterMap id).toArray
 
-/-- The parents on the CUDA tape, the frozen tensors read as host `Float` in port order
-(`TensorTransfer.readFloatTensor`). -/
-def cuda [TensorTransfer α] (ps : List Port) (args : Port.Args (TensorRef α) (Tensor α ·) ps) :
-    IO (Port.Args (fun _ => Nat) (Tensor Float ·) ps) :=
+/-- The parents on the CPU tape: the node id of every reference. -/
+def cpu (ps : List Port) (args : Session.Args α ps) : Tape.Args (Tensor α ·) ps :=
+  List.TProd.map (Port.Slot.map (value' := fun _ => Nat)
+    (frozen' := Port.FrozenArg (fun _ => Nat) (Tensor α ·)) (detached' := fun _ => Nat)
+    (data' := fun β _ s => Port.FrozenArg (fun _ => Nat) (Tensor β ·) s)
+    (fun x => x.id) (fun x => x.mapRef (·.id)) (fun x => x.id) (fun x => x.mapRef (·.id))) ps args
+
+/-- The parents on the CUDA tape: the node id of every reference, and the host frozen tensors read
+as host `Float` in port order (`TensorTransfer.readFloatTensor`). A recorded node stays on the
+device. -/
+def cuda [TensorTransfer α] (ps : List Port) (args : Session.Args α ps) :
+    IO (Tape.Args (Tensor Float ·) ps) :=
   List.TProd.mapM
-    (Port.Slot.mapM (fun x => pure x.id) (fun x => TensorTransfer.readFloatTensor x)
-      (fun x => pure x.id) (fun x => pure x)) ps args
-
-/-- The session's arguments of a model's call: a frozen reference is read with `getValue`, in port
-order, and every other argument is passed as it is. -/
-def ofPorts [TensorTransfer α] (session : Session α) (ps : List Port)
-    (args : Port.Args (TensorRef α) (Port.FrozenArg (TensorRef α) (Tensor α ·)) ps) :
-    IO (Port.Args (TensorRef α) (Tensor α ·) ps) :=
-  List.TProd.mapM (Port.Slot.mapM (fun x => pure x)
-    (fun | .data x => pure x | .ref x => session.getValue x) (fun x => pure x)
-    (fun x => pure x)) ps args
+    (Port.Slot.mapM (value' := fun _ => Nat)
+      (frozen' := Port.FrozenArg (fun _ => Nat) (Tensor Float ·)) (detached' := fun _ => Nat)
+      (data' := fun β _ s => Port.FrozenArg (fun _ => Nat) (Tensor β ·) s) (fun x => pure x.id)
+      (fun x => match x with
+        | .data x => .data <$> TensorTransfer.readFloatTensor x
+        | .ref x => pure (.ref x.id))
+      (fun x => pure x.id) (fun x => pure (x.mapRef (·.id)))) ps args
 
 end Args
 
 /-- Record the registered operator `op` on the session's CPU tape with `Tape.apply` under the
-node name `name`, and return its outputs: the id of the node of its value output and the tensors of
-the others. A failure leaves the tape unchanged. -/
+node name `name`, and return its outputs: the id of the node of its value output and the ids of
+the data nodes of the others. A failure leaves the tape unchanged. It runs `Tape.applyKeep`, which
+checks before it appends, so the tape is extended in place. -/
 def recordApply {α : Type} [Storage α] [Context α] [Op.Capabilities α]
     (s : Session α) {ins outs : List Port} (name : String) (op : Op ins outs)
-    (args : Port.Args (fun _ => Nat) (Tensor α ·) ins) : IO (Port.Outs (fun _ => Nat) outs) :=
-  s.recordCPU fun t => keepTapeOnError t (Tape.apply t name op args)
+    (args : Tape.Args (Tensor α ·) ins) : IO (Tape.Outs outs) :=
+  s.recordCPU fun t => Tape.applyKeep t name op args
 
 /-- `recordCUDA` for a recording in `IO` that returns the tape it records on. The tape leaves the
 session's reference while `record` runs, so a recording that keeps no second reference appends in
@@ -118,7 +130,7 @@ the tape, so the first recording on an empty tape is rejected too. -/
 def cudaEntry {α : Type} [Storage α] [TensorTransfer α] (s : Session α) {ins outs : List Port}
     (capsule : Backend.KernelCapsule) (op : Op ins outs) :
     IO (LibTorch.OpKernel ins outs) := do
-  let tag := (Op.encode ⟨ins, outs, op⟩).tag
+  let tag := op.tag
   discard s.cudaTape
   let configured := match TensorTransfer.devicePlan? α with
     | some (.encoded ..) => true
@@ -141,12 +153,14 @@ def cudaEntry {α : Type} [Storage α] [TensorTransfer α] (s : Session α) {ins
   pure kernel
 
 /-- The outputs `ids` of a recording as outputs of the session: a reference to the node of each
-value output, stamped with the session's current owner and generation, and the tensor of each index,
-Boolean or integer output. -/
+value output and of each index, Boolean or integer output the tape holds, stamped with the
+session's current owner and generation, and the host data of a data output the tape returned as
+host data. -/
 def outputs {α : Type} [Storage α] (s : Session α) (ps : List Port)
-    (ids : Port.Outs (fun _ => Nat) ps) : IO (Port.Outs (TensorRef α) ps) := do
+    (ids : Tape.Outs ps) : IO (Session.Outs α ps) := do
   let identity ← s.refIdentity
-  pure (Port.Outs.map (fun id => { id, identity? := some identity }) ps ids)
+  pure (Port.Outs.map (fun id => { id, identity? := some identity })
+    (·.mapRef fun id => { id, identity? := some identity }) ps ids)
 
 /-- Record `op` under its selected `capsule` after `checks`, which run once the implementation is
 known and before anything is recorded: the CUDA entry after `cudaEntry`'s checks, or the operator's
@@ -155,10 +169,10 @@ rule on the CPU tape. We state the two programs in
 `Session.recordSelected_of_reference_cpu`. -/
 def recordSelected {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
     (s : Session α) {ins outs : List Port} (name : String) (capsule : Backend.KernelCapsule)
-    (op : Op ins outs) (args : Port.Args (TensorRef α) (Tensor α ·) ins) (checks : IO Unit) :
-    IO (Port.Outs (TensorRef α) outs) := do
+    (op : Op ins outs) (args : Session.Args α ins) (checks : IO Unit) :
+    IO (Session.Outs α outs) := do
   let ids ←
-    if ← IO.ofExcept (runsOnCUDA (Op.encode ⟨ins, outs, op⟩).tag capsule) then do
+    if ← IO.ofExcept (runsOnCUDA op.tag capsule) then do
       let kernel ← s.cudaEntry capsule op
       checks
       let parents ← Args.cuda ins args
@@ -180,9 +194,9 @@ and on CUDA. A capsule of another provider or device is rejected (`runsOnCUDA`).
 session's own recording leaves the tape unchanged. -/
 def apply {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
     (s : Session α) {ins outs : List Port} (name : String) (op : Op ins outs)
-    (args : Port.Args (TensorRef α) (Tensor α ·) ins) : IO (Port.Outs (TensorRef α) outs) := do
+    (args : Session.Args α ins) : IO (Session.Outs α outs) := do
   s.validateRefIdentities (Args.identities ins args)
-  let own : IO (Port.Outs (TensorRef α) outs) := do
+  let own : IO (Session.Outs α outs) := do
     let capsule ← s.selectedCapsule op
     s.recordSelected name capsule op args (pure ())
   match s.operators? with
@@ -199,8 +213,8 @@ it only once they pass. A rejected reference, selection or implementation takes 
 after those checks, in argument conversion or in the recording, has already taken it. -/
 def applyRandom {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
     (s : Session α) {ins outs : List Port} (name : String) (operator : UInt64 → Op ins outs)
-    (seed : Nat) (args : Port.Args (TensorRef α) (Tensor α ·) ins) :
-    IO (Port.Outs (TensorRef α) outs) := do
+    (seed : Nat) (args : Session.Args α ins) :
+    IO (Session.Outs α outs) := do
   s.validateRefIdentities (Args.identities ins args)
   let op := operator (← s.peekRandomKey seed)
   if s.options.isCUDA then
@@ -238,15 +252,24 @@ def detach {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTra
     s.makeTensorRef id
 
 /-- Run `program`, several recordings on the session's tape, as one operation. When it throws, the
-tape it started from is restored and the exception rethrown, so the program keeps all of its nodes
-or none. Only the append-only tape rolls back: selections and their reports, random keys,
-parameters, reference generations and released buffers keep what `program` did to them, so
-`program` should only record. -/
+tape is cut back to the nodes it had at the start (`DeviceTape.truncate`) and the exception
+rethrown, so the program keeps all of its nodes or none. Only the node count is kept meanwhile, not
+the tape, so the recordings inside extend the tape in place. Only the append-only tape rolls back:
+selections and their reports, random keys, parameters, reference generations and released buffers
+keep what `program` did to them, so `program` should only record. A tape left with fewer nodes
+than at the start, which a recording that throws inside `recordCUDAIO` leaves (the empty tape put
+in its place while it ran), cannot be restored from the count: that is an error of its own, which
+says to reset the session's tape, with the program's error after it. -/
 def atomic {α β : Type} [Storage α] (s : Session α) (program : IO β) : IO β := do
-  let start ← s.tape.get
+  let start := (← s.tape.get).size
   try program
   catch error =>
-    s.tape.set start
+    let kept ← s.tape.modifyGet fun tape =>
+      if tape.size < start then (false, tape) else (true, tape.truncate start)
+    unless kept do
+      throw <| IO.userError s!"torch: a failed transaction left the tape with fewer nodes than \
+        its {start}, which cannot be restored: reset the session's tape (Session.resetTape) before \
+        recording again: {error}"
     throw error
 
 end Session

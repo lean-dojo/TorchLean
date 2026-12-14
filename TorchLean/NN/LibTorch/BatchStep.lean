@@ -30,11 +30,11 @@ on CUDA; it is made of the LibTorch buffers, tape and replay.
 
 A step that fails, in a forward, in the update or after it, puts the trainer back as it was: the
 trainer saves its parameters, buffers, random counter, update path and optimizer history, and
-whether a forward has updated buffers, before the step, the buffers of the parameters of each
-`StepContext.record` and the flag and random counter of its session before that forward, and the
-parameters and history of each `StepContext.updateOn` before that update, and puts them back
-(`ScalarTrainer.saveStep`). What it saves during a step is kept until the next save, so a save
-around the step puts it back too, as when the loss of a session step cannot be read
+whether a forward has handed a buffer update to a sink in a region, before the step, the buffers of
+the parameters of each `StepContext.record` and the flag and random counter of its session before
+that forward, and the parameters and history of each `StepContext.updateOn` before that update, and
+puts them back (`ScalarTrainer.saveStep`). What it saves during a step is kept until the next save,
+so a save around the step puts it back too, as when the loss of a session step cannot be read
 (`Trainer.Stepper.save`). No tensor is copied, since the forwards and the updates replace values
 and neither write into nor release them. The rest of the step's own state, and the replays the
 trainer keeps, stay as the step left them. What a failed step does to the replays changes what
@@ -53,10 +53,17 @@ region (`LibTorch.Replay`): after the first step of a batch size they run as CUD
 
 * Effects. A replayed region whose guards did not come out as recorded is discarded and the samples
   are recorded again one by one, so the Lean code of the forward and the loss runs twice in such a
-  step. Buffer updates never run twice: the first buffer update of a step in a region fails before
-  it reads or writes anything (`Session.noteBufferUpdate`), the step is recorded again without a
-  region, and the trainer opens no region from then on. Any other host effect of a forward or a
-  loss can repeat in a step whose region is discarded.
+  step. A buffer update (`Ops.updateBuffers?`, such as BatchNorm's running statistics) runs inside
+  the region with the forward, its operators calls of the region, and each sample reads the
+  buffers the sample before it wrote. Each write is noted (`Session.regionWrites`): when the
+  region's results stand, every written buffer is replaced by a clone made after the region, so no
+  parameter holds a buffer of the replay; when the region is discarded or fails, the writes are
+  undone before the samples run again, so each buffer is updated once per sample
+  (`Session.endRegionWrites`). An update handed to a sink (`Session.bufferSink`) fails in a region
+  before it reads or writes anything (`Session.noteBufferUpdate`), the step is recorded again
+  without a region, and the trainer opens no region from then on. Any other host effect of a
+  forward, a loss or a buffer update program (its `IO` lift) can repeat in a step whose region is
+  discarded.
 * Resources. A replay holds its graphs and the device memory of their values, about the memory of
   one step, until it is dropped (`Replay.Stats.deviceBytes`). The trainer keeps the replays of the
   `Replays.capacity` keys used last, a key being a batch size and whether the losses are read, and
@@ -312,10 +319,10 @@ structure StepContext (α δ : Type) [TorchLean.Storage α] [TorchLean.Storage �
   `Session.use p (compute := false)`, with gradients keyed by those leaves and in buffers on their
   device, and with the optimizer history in the given state. The history is keyed by the first
   leaf of each parameter, so the caller records the leaves in the same order at every step. It is
-  the trainer's update when that is one of the device optimizers (SGD without momentum, Adam,
-  AdamW, Muon, SOAP); for an optimizer that updates on the host it fails and says so. When the
-  step fails, the trainer puts the session's parameters and the history back as they were before
-  this update. -/
+  the trainer's update when that is a device update (`optim.Native`: an entrywise rule, Adam,
+  AdamW, Muon or SOAP), which every library optimizer has; for an optimizer that updates on the
+  host it fails and says so. When the step fails, the trainer puts the session's parameters and
+  the history back as they were before this update. -/
   updateOn : Session α → Session.OptimizerState → LibTorch.Tape.SparseGradMap → IO Unit
   /-- The trainer's own optimizer history: what `update` reads and writes, what a reset of the
   optimizer empties, and what the trainer's optimizer checkpoints and readbacks hold. A step that
@@ -323,10 +330,10 @@ structure StepContext (α δ : Type) [TorchLean.Storage α] [TorchLean.Storage �
   reaches it, or in a `Session.OptimizerState` of its own, which its `BatchStep.reset` drops and
   its `BatchStep.checkpoint` puts here or rejects. -/
   history : Session.OptimizerState
-  /-- The optimizer of this step's update when it is one of the device optimizers, with its
-  settings for this step; `none` for an optimizer that updates on the host. SGD, Adam and AdamW
-  act entry by entry, so updating the parts of a parameter separately produces the bits of
-  updating it whole; Muon and SOAP act on a parameter as a matrix. -/
+  /-- The device update of this step's optimizer, with its settings for this step; `none` for an
+  optimizer that updates on the host. The entrywise rules, Adam and AdamW act entry by entry, so
+  updating the parts of a parameter separately produces the bits of updating it whole; Muon and
+  SOAP act on a parameter as a matrix. -/
   optimizer? : Option (optim.Native α)
   /-- Read a mean loss back to the host. -/
   readLoss : Buffer → IO (Tensor α [])
@@ -397,18 +404,24 @@ def step (context : StepContext α δ paramShapes inputShapes dataInputShapes)
           eager
         | some replay => do
           session.replayed.set true
+          session.regionWrites.set #[]
           let before ← if ← Profiler.recording then some <$> replay.stats else pure none
           let replayed ← tryCatch
             (Profiler.stage .region "replay" true (meter := replayMeter) do
               replay.begin
               let mean ← Profiler.within [(.replay, "inside")] eager
               let stands ← replay.finish
+              session.replayed.set false
+              -- The buffers the region wrote: copied out of the replay's buffers when its results
+              -- stand, put back before the samples run again otherwise.
+              session.endRegionWrites stands
               if let some before := before then
                 Profiler.annotate .step [(.replay, replayState before (← replay.stats) stands)]
               pure (if stands then some mean else none))
             fun e => do
               session.replayed.set false
               let stands ← replay.cancel
+              session.endRegionWrites false
               if stands && !(← session.bufferUpdated.get) then throw e
               pure none
           session.replayed.set false
@@ -426,6 +439,7 @@ def step (context : StepContext α δ paramShapes inputShapes dataInputShapes)
       | some total => some <$> Profiler.stage .phase "readLoss" true (context.readLoss total))
     (do
       session.replayed.set false
+      session.regionWrites.set #[]
       context.finish)
 
 /--

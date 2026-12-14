@@ -38,6 +38,10 @@ operator (`Op.custom`) is recorded by its name, not by its rule. The values of t
 part of the identity: a run checkpoint saves and restores them, so a constant kept in the state,
 such as BatchNorm's momentum, takes its saved value after a load. A model whose forward pass
 inspects a scalar (`Ops.observe`) has no identity, and `identity` returns an error for it.
+
+`nn.Model.identity` is the same fingerprint of any `nn.Model`, such as a model of token ids
+(`nn.IndexedModel`): its data inputs enter as the text `data #k`, so the identity does not depend
+on their values.
 -/
 
 @[expose] public section
@@ -134,6 +138,7 @@ instance {α : Type} [Storage α] [Context α] [Checkpoint.Encoding α] : Ops M 
     pure (outputs base outs)
   applyRandom := fun {ins _} op seed args => do
     emit s!"{operator (op.at 0)} seed {seed} {List.TProd.toList slot ins args}" 1
+  fail := fun message => throw message
 
 /-- The positions from `k` on, one per shape. -/
 def positions : (ss : List Shape) → Nat → Pack (fun _ => Nat) ss
@@ -165,5 +170,44 @@ def identity {σ τ : Shape} (model : Sequential σ τ) (α : Type := Float) [St
     ([s!"{σ} → {τ} {roles}", "train"] ++ train.toList ++ ["eval"] ++ eval.toList)
 
 end Sequential
+
+namespace Model
+
+/-- The data inputs of a rendered forward, each the text `data #k` from the position `k` on. -/
+def dataInputs {β : Type} [Storage β] : (ss : List Shape) → Nat → Pack (Identity.Data β) ss
+  | [], _ => .nil
+  | _ :: ss, k => .cons (.computed s!"data #{k}") (dataInputs ss (k + 1))
+
+/-- The lines of the forward of `model` in `mode` in the scalar `α` under `Identity.M`, with the
+position of its output last: the state at the positions from `0`, then the value inputs, and the
+data inputs named `data #k` in order. -/
+def identityLines {ins dataIns : List Shape} {β : Type} [Storage β] {τ : Shape}
+    (model : Model ins dataIns β τ) (mode : Mode) (α : Type := Float)
+    [Storage α] [Context α] [Checkpoint.Encoding α] : Except String (Array String) := do
+  let n := (model.stateShapes ++ ins).length
+  let run := CurriedRef.uncurry (Ref := fun s => Ops.DataRef (m := Identity.M) (α := α) β s)
+    (ss := dataIns)
+    (CurriedRef.uncurry (Ref := Ops.Ref (m := Identity.M) (α := α)) (ss := model.stateShapes ++ ins)
+      (model.forward mode (α := α) (m := Identity.M))
+      (Identity.positions (model.stateShapes ++ ins) 0))
+    (dataInputs dataIns 0)
+  let (out, st) ← run.run { lines := #[], next := n }
+  pure (st.lines.push s!"out #{Nat.repr out}")
+
+/-- The identity of `model` in the scalar `α`: its kind, input and output shapes, the roles of its
+state and the lines of its forward in training and in evaluation mode (`identityLines`), or an
+error when its forward inspects a scalar. For a sequential model the trainer uses
+`nn.Sequential.identity`, whose lines are the same and whose first line names only its shapes. -/
+def identity {ins dataIns : List Shape} {β : Type} [Storage β] {τ : Shape}
+    (model : Model ins dataIns β τ) (α : Type := Float) [Storage α] [Context α]
+    [Checkpoint.Encoding α] : Except String String := do
+  let roles := (Pack.toArray model.roles).map reprStr
+  let train ← model.identityLines .train α
+  let eval ← model.identityLines .eval α
+  pure <| "\n".intercalate
+    ([s!"{model.kind} {ins} {dataIns} → {τ} {roles}", "train"] ++ train.toList ++ ["eval"] ++
+      eval.toList)
+
+end Model
 
 end TorchLean.nn

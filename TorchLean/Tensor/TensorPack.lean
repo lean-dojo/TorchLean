@@ -33,6 +33,14 @@ namespace TorchLean
 abbrev TensorPack (α : Type) [TorchLean.Storage α] : List Shape → Type :=
   Pack (fun s => TorchLean.Tensor α s)
 
+/-- `words` followed by the binary64 bit representations of the entries of `x`, row-major. -/
+def Tensor.bitsInto {s : Shape} (x : Tensor Float s) (words : Array UInt64) : Array UInt64 :=
+  Tensor.foldl (fun words v => words.push v.toBits) words x
+
+/-- The binary64 bit representations of the entries of `x`, row-major: two tensors have the same
+entries word for word exactly when these arrays agree. -/
+def Tensor.bits {s : Shape} (x : Tensor Float s) : Array UInt64 := x.bitsInto #[]
+
 namespace TensorPack
 
 variable {α : Type} [TorchLean.Storage α]
@@ -76,12 +84,35 @@ def add [Add α] {ss : List Shape}
     (xs ys : TensorPack α ss) : TensorPack α ss :=
   Pack.zipWith (· + ·) xs ys
 
+/-- `words` followed by the binary64 bit representations of every entry of a `Float` pack, tensor
+after tensor, row-major (`Tensor.bitsInto` of each). One walk down the pack, so the cost is linear
+in the number of tensors and entries. -/
+def bitsInto : {shapes : List Shape} → TensorPack Float shapes → Array UInt64 → Array UInt64
+  | [], .nil, words => words
+  | _ :: _, .cons x rest, words => bitsInto rest (x.bitsInto words)
+
 /-- The binary64 bit representations of every entry of a `Float` pack, tensor after tensor,
-row-major: two runs left the same state exactly when these arrays agree. -/
+row-major (`Tensor.bitsInto` of each): two runs left the same state exactly when these arrays
+agree. -/
 def bits {shapes : List Shape} (state : TensorPack Float shapes) : Array UInt64 :=
-  (List.finRange shapes.length).foldl
-    (fun words i => TorchLean.Tensor.foldl (fun words x => words.push x.toBits) words (state.get i))
-    #[]
+  bitsInto state #[]
+
+/-- `bits` reads the tensors in pack order: it is the left fold of `Tensor.bitsInto` over the
+positions of the pack. -/
+theorem bits_eq_foldl {shapes : List Shape} (state : TensorPack Float shapes) :
+    bits state =
+      (List.finRange shapes.length).foldl (fun words i => (state.get i).bitsInto words) #[] := by
+  suffices h : ∀ {ss : List Shape} (xs : TensorPack Float ss) (words : Array UInt64),
+      bitsInto xs words =
+        (List.finRange ss.length).foldl (fun words i => (xs.get i).bitsInto words) words from
+    h state #[]
+  intro ss xs
+  induction xs with
+  | nil => intro words; rfl
+  | cons x rest ih =>
+      intro words
+      simp only [bitsInto, List.length_cons, List.finRange_succ, List.foldl_cons, List.foldl_map]
+      exact ih _
 
 end TensorPack
 end TorchLean

@@ -36,7 +36,7 @@ gives each input half of the cotangent. Where both inputs are one node, the `pre
 `maximum_alias_pullback` and `minimum_alias_pullback` show that the alias rule's pullback is the
 pullback of the diagonal map, the sum of the two contributions, which is the cotangent.
 
-For `clamp` at each choice of bounds and either tie rule we prove the `derivative` certificate in
+For `clamp` at each choice of bounds and every tie rule we prove the `derivative` certificate in
 its value inputs off the points where it selects among equal operands, from
 `TorchLean.Op.pointwise_backward_eq_adjoint`, `TorchLean.Op.pointwise₂_backward_eq_adjoint` and a
 three-input form of them. At frozen bounds with `hi < lo` the forward is the constant `hi` and the
@@ -340,8 +340,9 @@ of `b` times `g`, and the pullback to `b` is zero. -/
     ring
 
 /-- Over the reals, the masks of `clamp x lo hi` in the input and in the two bounds sum to one at
-every entry, at either tie rule and in either order of the bounds: at `x = lo = 0` and `hi = 1` the
-seed goes to `x` at `.closed` and to `lo` at `.interior`, and at `lo = 1 > hi = 0` to `hi`. -/
+every entry, at every tie rule and in either order of the bounds: at `x = lo = 0` and `hi = 1` the
+seed goes to `x` at `.closed`, to `lo` at `.interior` and half to each at `.split`, and at
+`lo = 1 > hi = 0` to `hi`. -/
 theorem clampDerivative_add_lower_add_upper_real (x lo hi : Tensor ℝ s) (ties : ClampTies) :
     clampDerivative x lo hi ties + clampLowerDerivative x lo hi ties +
       clampUpperDerivative x lo hi ties = 1 :=
@@ -350,12 +351,13 @@ theorem clampDerivative_add_lower_add_upper_real (x lo hi : Tensor ℝ s) (ties 
     cases ties <;>
     simp only [clampDerivative, clampLowerDerivative, clampUpperDerivative, Tensor.add_apply,
       zipWith3_apply, Tensor.full_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater,
-      Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] <;>
+      Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Rat.cast_div, Rat.cast_one,
+      Rat.cast_ofNat] <;>
     split_ifs <;> grind
 
 /-- Over the reals, the masks of `maximum x lo` in the input at `ties` and in the bound at
-`ties.swap` sum to one at every entry: at `x = lo` the input receives the seed at `.closed` and the
-bound at `.interior`. -/
+`ties.swap` sum to one at every entry: at `x = lo` the input receives the seed at `.closed`, the
+bound at `.interior` and each half of it at `.split`. -/
 theorem clampBelowDerivative_add_real (x lo : Tensor ℝ s) (ties : ClampTies) :
     clampBelowDerivative x lo ties + clampAboveDerivative x lo ties.swap = 1 :=
   Tensor.ext fun c => by
@@ -363,12 +365,12 @@ theorem clampBelowDerivative_add_real (x lo : Tensor ℝ s) (ties : ClampTies) :
     cases ties <;>
     simp only [clampBelowDerivative, clampAboveDerivative, Tensor.add_apply, zipWith_apply,
       Tensor.full_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
-      decide_eq_true_eq, beq_iff_eq] <;>
+      decide_eq_true_eq, beq_iff_eq, Rat.cast_div, Rat.cast_one, Rat.cast_ofNat] <;>
     split_ifs <;> grind
 
 /-- Over the reals, the masks of `minimum x hi` in the input at `ties` and in the bound at
-`ties.swap` sum to one at every entry: at `x = hi` the input receives the seed at `.closed` and the
-bound at `.interior`. -/
+`ties.swap` sum to one at every entry: at `x = hi` the input receives the seed at `.closed`, the
+bound at `.interior` and each half of it at `.split`. -/
 theorem clampAboveDerivative_add_real (x hi : Tensor ℝ s) (ties : ClampTies) :
     clampAboveDerivative x hi ties + clampBelowDerivative x hi ties.swap = 1 :=
   Tensor.ext fun c => by
@@ -376,7 +378,7 @@ theorem clampAboveDerivative_add_real (x hi : Tensor ℝ s) (ties : ClampTies) :
     cases ties <;>
     simp only [clampBelowDerivative, clampAboveDerivative, Tensor.add_apply, zipWith_apply,
       Tensor.full_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
-      decide_eq_true_eq, beq_iff_eq] <;>
+      decide_eq_true_eq, beq_iff_eq, Rat.cast_div, Rat.cast_one, Rat.cast_ofNat] <;>
     split_ifs <;> grind
 
 end Tensor
@@ -819,7 +821,7 @@ theorem minimum_alias_pullback (x δ : Tensor ℝ s) :
     intro c
     rw [Tensor.map_apply, Numeric.average_real, add_self_div_two]
 
-/-! ## `clamp` at either tie rule, in its value inputs -/
+/-! ## `clamp` at every tie rule, in its value inputs -/
 
 /-- Off the boundaries where it selects another operand, `min (max q.1 q.2.1) q.2.2` on
 `ℝ × ℝ × ℝ` has as derivative the projection onto the operand it selects: `q.2.2` where it lies
@@ -921,12 +923,12 @@ private theorem pointwise₃_backward_eq_adjoint
     ← e d₀ g₀ hg₀, ← e d₁ g₁ hg₁, ← e d₂ g₂ hg₂]
 
 /-- Away from both bounds, or at every input for bounds with `hi < lo` where the forward is the
-constant `hi`, `clamp` at frozen bounds on both sides and either tie rule has its slope map as
+constant `hi`, `clamp` at frozen bounds on both sides and every tie rule has its slope map as
 derivative, the bounds fixed, and its pullback is the adjoint of the derivative. For `lo < hi`
 the one-sided slopes at either bound are zero and one, so no derivative exists there. At
 `x c = lo.item = hi.item` the forward is constant near `x`. The mask of `.closed` is one there, so
 the set is exact for `.closed`. The mask of `.interior` is zero there, so for `.interior` the
-conclusion also holds at such entries and the set is the domain common to both tie rules. -/
+conclusion also holds at such entries and the set is the domain common to all tie rules. -/
 @[op_cert TorchLean.Op.clamp derivative 0]
 theorem clamp_ties_backward_eq_adjoint (ties : Tensor.ClampTies) (x δ : Tensor ℝ s)
     (lo hi : Tensor ℝ []) (h : hi.item < lo.item ∨ ∀ c, x c ≠ lo.item ∧ x c ≠ hi.item) :
@@ -956,13 +958,15 @@ theorem clamp_ties_backward_eq_adjoint (ties : Tensor.ClampTies) (x δ : Tensor 
       cases ties
       · simp only [Tensor.clampDerivative, Tensor.mul_def, Tensor.zipWith_apply,
           Tensor.zipWith3_apply, Tensor.full_apply]
-      · have := h.imp_right (· c)
+      all_goals
+        have := h.imp_right (· c)
         simp only [Tensor.clampDerivative, Tensor.mul_def, Tensor.zipWith_apply,
           Tensor.zipWith3_apply, Tensor.full_apply, Context.isAtLeast, Context.isAtMost,
-          Context.isGreater, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+          Context.isGreater, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
+          Rat.cast_div, Rat.cast_one, Rat.cast_ofNat]
         split_ifs <;> grind)
 
-/-- Away from the bound, `clamp` at a frozen lower bound and either tie rule has its slope map as
+/-- Away from the bound, `clamp` at a frozen lower bound and every tie rule has its slope map as
 derivative, the bound fixed, and its pullback is the adjoint of the derivative. The set is exact,
 since at `x c = lo.item` the entry `max (x c + t) lo.item = lo.item + max t 0` has no derivative at
 `t = 0`. -/
@@ -990,13 +994,14 @@ theorem clamp_below_backward_eq_adjoint (ties : Tensor.ClampTies) (x δ : Tensor
       cases ties
       · simp only [Tensor.clampBelowDerivative, Tensor.mul_def, Tensor.zipWith_apply,
           Tensor.full_apply]
-      · have := h c
+      all_goals
+        have := h c
         simp only [Tensor.clampBelowDerivative, Tensor.mul_def, Tensor.zipWith_apply,
           Tensor.full_apply, Context.isAtLeast, Context.isGreater, Bool.or_eq_true,
-          decide_eq_true_eq, beq_iff_eq]
+          decide_eq_true_eq, beq_iff_eq, Rat.cast_div, Rat.cast_one, Rat.cast_ofNat]
         split_ifs <;> grind)
 
-/-- Away from the bound, `clamp` at a frozen upper bound and either tie rule has its slope map as
+/-- Away from the bound, `clamp` at a frozen upper bound and every tie rule has its slope map as
 derivative, the bound fixed, and its pullback is the adjoint of the derivative. The set is exact,
 since at `x c = hi.item` the entry `min (x c + t) hi.item = hi.item + min t 0` has no derivative at
 `t = 0`. -/
@@ -1024,14 +1029,15 @@ theorem clamp_above_backward_eq_adjoint (ties : Tensor.ClampTies) (x δ : Tensor
       cases ties
       · simp only [Tensor.clampAboveDerivative, Tensor.mul_def, Tensor.zipWith_apply,
           Tensor.full_apply]
-      · have := h c
+      all_goals
+        have := h c
         simp only [Tensor.clampAboveDerivative, Tensor.mul_def, Tensor.zipWith_apply,
           Tensor.full_apply, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
-          decide_eq_true_eq, beq_iff_eq]
+          decide_eq_true_eq, beq_iff_eq, Rat.cast_div, Rat.cast_one, Rat.cast_ofNat]
         split_ifs <;> grind)
 
 /-- Where no entry of `x` equals the entry of `lo`, the stored backward of `clamp` at a tensor
-lower bound and either tie rule is the adjoint of the derivative of its forward, jointly in the
+lower bound and every tie rule is the adjoint of the derivative of its forward, jointly in the
 input and the bound. The set is exact, since at `x c = lo c` the entry
 `max (x c + t) (lo c) = lo c + max t 0` has no derivative at `t = 0`. -/
 @[op_cert TorchLean.Op.clamp derivative 0 1]
@@ -1070,7 +1076,8 @@ theorem clamp_below_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x lo �
       have := h c
       cases ties <;>
       simp only [Tensor.clampBelowDerivative, Tensor.mul_def, Tensor.zipWith_apply,
-        Context.isAtLeast, Context.isGreater, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] <;>
+        Context.isAtLeast, Context.isGreater, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq,
+        Rat.cast_div, Rat.cast_one, Rat.cast_ofNat] <;>
       split_ifs <;> grind)
     (fun c => by
       show (Tensor.clampAboveDerivative x lo ties.swap * δ) c = _
@@ -1078,12 +1085,12 @@ theorem clamp_below_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x lo �
       cases ties <;>
       simp only [Tensor.clampAboveDerivative, Tensor.mul_def,
         Tensor.zipWith_apply, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
-        decide_eq_true_eq, beq_iff_eq] <;>
+        decide_eq_true_eq, beq_iff_eq, Rat.cast_div, Rat.cast_one, Rat.cast_ofNat] <;>
       split_ifs <;> grind)
   exact ⟨hp.1.differentiableAt, hp.2⟩
 
 /-- Where no entry of `x` equals the entry of `hi`, the stored backward of `clamp` at a tensor
-upper bound and either tie rule is the adjoint of the derivative of its forward, jointly in the
+upper bound and every tie rule is the adjoint of the derivative of its forward, jointly in the
 input and the bound. The set is exact, since at `x c = hi c` the entry
 `min (x c + t) (hi c) = hi c + min t 0` has no derivative at `t = 0`. -/
 @[op_cert TorchLean.Op.clamp derivative 0 1]
@@ -1122,7 +1129,8 @@ theorem clamp_above_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x hi �
       have := h c
       cases ties <;>
       simp only [Tensor.clampAboveDerivative, Tensor.mul_def, Tensor.zipWith_apply,
-        Context.isAtMost, Context.isGreater, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] <;>
+        Context.isAtMost, Context.isGreater, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq,
+        Rat.cast_div, Rat.cast_one, Rat.cast_ofNat] <;>
       split_ifs <;> grind)
     (fun c => by
       show (Tensor.clampBelowDerivative x hi ties.swap * δ) c = _
@@ -1130,12 +1138,12 @@ theorem clamp_above_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x hi �
       cases ties <;>
       simp only [Tensor.clampBelowDerivative, Tensor.mul_def,
         Tensor.zipWith_apply, Context.isAtLeast, Context.isGreater, Bool.or_eq_true,
-        decide_eq_true_eq, beq_iff_eq] <;>
+        decide_eq_true_eq, beq_iff_eq, Rat.cast_div, Rat.cast_one, Rat.cast_ofNat] <;>
       split_ifs <;> grind)
   exact ⟨hp.1.differentiableAt, hp.2⟩
 
 /-- Where at each entry `hi` lies below `x` or `lo`, or `x` and `lo` are distinct and both lie
-below `hi`, the stored backward of `clamp` at tensor bounds on both sides and either tie rule is
+below `hi`, the stored backward of `clamp` at tensor bounds on both sides and every tie rule is
 the adjoint of the derivative of its forward, jointly in the input and the bounds. The set is
 exact, since elsewhere `x c = lo c` lies below `hi c`, where the `max` has no derivative, or the
 larger of `x c` and `lo c` is `hi c`, where the `min` has none. -/
@@ -1171,10 +1179,12 @@ theorem clamp_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x lo hi δ :
       cases ties
       · simp only [Tensor.clampDerivative, Tensor.mul_def, Tensor.zipWith_apply,
           Tensor.zipWith3_apply]
-      · have := h c
+      all_goals
+        have := h c
         simp only [Tensor.clampDerivative, Tensor.mul_def, Tensor.zipWith_apply,
           Tensor.zipWith3_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater,
-          Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+          Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Rat.cast_div,
+          Rat.cast_one, Rat.cast_ofNat]
         split_ifs <;> grind)
     (fun c => by
       show (Tensor.clampLowerDerivative x lo hi ties * δ) c = _
@@ -1182,7 +1192,7 @@ theorem clamp_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x lo hi δ :
       cases ties <;>
       simp only [Tensor.clampLowerDerivative, Tensor.mul_def, Tensor.zipWith_apply,
         Tensor.zipWith3_apply, Context.isAtMost, Context.isGreater, Bool.or_eq_true,
-        decide_eq_true_eq, beq_iff_eq] <;>
+        decide_eq_true_eq, beq_iff_eq, Rat.cast_div, Rat.cast_one, Rat.cast_ofNat] <;>
       split_ifs <;> grind)
     (fun c => by
       show (Tensor.clampUpperDerivative x lo hi ties * δ) c = _
@@ -1190,7 +1200,8 @@ theorem clamp_tensor_backward_eq_adjoint (ties : Tensor.ClampTies) (x lo hi δ :
       cases ties <;>
       simp only [Tensor.clampUpperDerivative, Tensor.mul_def, Tensor.zipWith_apply,
         Tensor.zipWith3_apply, Context.isAtLeast, Context.isAtMost, Context.isGreater,
-        Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] <;>
+        Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq,
+        Rat.cast_div, Rat.cast_one, Rat.cast_ofNat] <;>
       split_ifs <;> grind)
 
 /-! ## Conventions at kinks -/

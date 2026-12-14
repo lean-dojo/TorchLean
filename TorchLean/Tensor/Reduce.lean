@@ -1033,8 +1033,10 @@ def reduceOuterAxis {α : Type} [TorchLean.Storage α]
     match innerShape with
     | .scalar => .scalar (f t)
     | .dim _ _ =>
+        let slices := Array.ofFn fun i => Tensor.unstack t i
+        let outer := Tensor.readArray slices Array.size_ofFn
         .stackLeading (fun j =>
-          let sliceAtJ := .stackLeading (fun i => Tensor.unstack (Tensor.unstack t i) j)
+          let sliceAtJ := .stackLeading (fun i => Tensor.unstack (outer i) j)
           reduceOuterAxis f sliceAtJ)
 
 /-- Reducing a vector along its only axis applies the scalar aggregator to that vector. -/
@@ -1064,7 +1066,7 @@ theorem reduceOuterAxis_apply {α : Type} [Storage α]
       simp only [Tensor.ofFn_apply]
   | dim m inner ih =>
       rcases coordinate with ⟨column, coordinate⟩
-      simp only [reduceOuterAxis, Tensor.stackLeading_apply]
+      simp only [reduceOuterAxis, Tensor.readArray_ofFn, Tensor.stackLeading_apply]
       rw [ih]
       congr 1
       apply Tensor.ext

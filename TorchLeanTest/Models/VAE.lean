@@ -49,17 +49,13 @@ open FloatLib.Floats (ExecFloat)
 def klOne {α : Type} [Storage α] [Context α] (mu logvar : α) : α :=
   Tensor.item (VAE.klToStandard (m := Id) (α := α) (Tensor.full [1] mu) (Tensor.full [1] logvar))
 
-/-- The rational value of a finite `Float`. -/
-def expectNear.rational (x : Float) : Option ℚ :=
-  ExecFloat.Binary.toRat? (wideOfFloat x)
-
 /-- `f v` rounded once in binary128, as a rational. -/
 def wide (f : Wide → Wide) (v : ℚ) : ℚ :=
   (ExecFloat.Binary.toRat? (f (v : Wide))).getD 0
 
 /-- Fail unless `actual` is finite and within `tolerance` of `expected`. -/
 def expectNear (label : String) (actual : Float) (expected tolerance : ℚ) : IO Unit := do
-  let some value := expectNear.rational actual
+  let some value := ratOfFloat actual
     | throw <| IO.userError s!"{label}: {actual}, reference {(expected : Float)}"
   unless |value - expected| ≤ tolerance do
     throw <| IO.userError s!"{label}: {actual}, reference {(expected : Float)}"

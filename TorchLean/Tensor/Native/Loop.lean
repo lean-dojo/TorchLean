@@ -66,7 +66,7 @@ theorem bufferOfFn_toArray
     (storage.emptyWithCapacity length) (by
       intro output index hIndex
       rw [hValues index hIndex])]
-  exact Storage.toArray_ofFn values
+  exact Storage.toArray_fin_foldl_push_eq_ofFn length values
 
 /-- The native physical-buffer builder creates the requested scalar count. -/
 theorem bufferOfFn_size
@@ -125,7 +125,7 @@ theorem toArray_gather
         (hSourceIndices index hIndex) output)
     (fun output index => storage.push output (values index))
     (storage.emptyWithCapacity length)]
-  · exact Storage.toArray_ofFn values
+  · exact Storage.toArray_fin_foldl_push_eq_ofFn length values
   · intro output index hIndex
     apply storage.toArray_injective
     have hArray :
@@ -218,7 +218,7 @@ theorem bufferOfCopyFn_toArray
       (fun output index =>
         storage.push output (values index))
       (storage.emptyWithCapacity length)]
-  · exact Storage.toArray_ofFn values
+  · exact Storage.toArray_fin_foldl_push_eq_ofFn length values
   · exact hStep
 
 /-- A physical-update buffer fill creates the requested scalar count. -/

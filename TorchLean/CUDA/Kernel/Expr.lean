@@ -509,6 +509,120 @@ theorem Expr.eval_eq_of_isWithinInputBound {α : Type} {Γ : List Ty} {t : Ty} {
     simp only [isWithinInputBound, Bool.and_eq_true] at h
     simp only [Expr.eval, hc h.1.1 env, hi h.1.2 env, hb h.2]
 
+/-- The position of a variable in its scope, the newest variable at `0`. -/
+def Var.position {Γ : List Ty} {t : Ty} : Var Γ t → Nat
+  | .zero => 0
+  | .succ v => v.position + 1
+
+/-- Whether the index expression `e` is the variable at position `k` of its scope. -/
+def Expr.isVarAt {α : Type} {Γ : List Ty} {t : Ty} (k : Nat) : Expr α Γ t → Bool
+  | .var v => v.position == k
+  | _ => false
+
+/-- Whether every load of `e` reads its input at the variable at position `k` of the scope, and
+nowhere else: under a `let` the variable is one position further, under a fold two. A kernel body
+(scope `[.index]`) with `readsAt 0` reads each input only at the output index
+(`eval_eq_of_readsAt`), so inputs of the output's size keep its reads in bounds. -/
+def Expr.readsAt {α : Type} {Γ : List Ty} {t : Ty} (k : Nat) : Expr α Γ t → Bool
+  | .scalar _ | .index _ | .predicate _ | .var _ => true
+  | .load _ i => i.isVarAt k
+  | .binary _ x y => x.readsAt k && y.readsAt k
+  | .neg x => x.readsAt k
+  | .fma x y z => x.readsAt k && y.readsAt k && z.readsAt k
+  | .indexBinary _ x y => x.readsAt k && y.readsAt k
+  | .compare _ x y => x.readsAt k && y.readsAt k
+  | .indexCompare _ x y => x.readsAt k && y.readsAt k
+  | .cond p yes no => p.readsAt k && yes.readsAt k && no.readsAt k
+  | .letIn value body => value.readsAt k && body.readsAt (k + 1)
+  | .fold count initial body => count.readsAt k && initial.readsAt k && body.readsAt (k + 2)
+
+/-- An index expression that is the variable at position `k` evaluates to that variable's value. -/
+theorem Expr.eval_of_isVarAt {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
+    {Γ : List Ty} {k : Nat} {i : UInt64} {env : Env α Γ}
+    (hEnv : ∀ v : Var Γ .index, v.position = k → env.get v = i) :
+    ∀ e : Expr α Γ .index, e.isVarAt k → e.eval arithmetic read env = .ok i := by
+  intro e h
+  cases e with
+  | var v =>
+    simp only [isVarAt, beq_iff_eq] at h
+    simp only [Expr.eval, hEnv v h]
+  | _ => simp [isVarAt] at h
+
+/-- An expression that reads its inputs only at the variable at position `k`, whose value is `i`,
+has the same value under readers that agree at `i`: it reads no other entry of any input. -/
+theorem Expr.eval_eq_of_readsAt {α : Type} (arithmetic : Arithmetic α) {read R : Reader α}
+    {i : UInt64} (hR : ∀ operand, R operand i = read operand i)
+    {Γ : List Ty} {t : Ty} (e : Expr α Γ t) :
+    ∀ {k : Nat}, e.readsAt k → ∀ env : Env α Γ,
+      (∀ v : Var Γ .index, v.position = k → env.get v = i) →
+      e.eval arithmetic R env = e.eval arithmetic read env := by
+  induction e with
+  | scalar | index | predicate | var => intro _ _ _ _; rfl
+  | load operand idx _ =>
+    intro k h env hEnv
+    simp only [readsAt] at h
+    simp only [Expr.eval, Expr.eval_of_isVarAt arithmetic R hEnv idx h,
+      Expr.eval_of_isVarAt arithmetic read hEnv idx h]
+    exact hR operand
+  | binary op x y hx hy =>
+    intro k h env hEnv
+    simp only [readsAt, Bool.and_eq_true] at h
+    simp only [Expr.eval, hx h.1 env hEnv, hy h.2 env hEnv]
+  | neg x hx =>
+    intro k h env hEnv
+    simp only [readsAt] at h
+    simp only [Expr.eval, hx h env hEnv]
+  | fma x y z hx hy hz =>
+    intro k h env hEnv
+    simp only [readsAt, Bool.and_eq_true] at h
+    simp only [Expr.eval, hx h.1.1 env hEnv, hy h.1.2 env hEnv, hz h.2 env hEnv]
+  | indexBinary op x y hx hy =>
+    intro k h env hEnv
+    simp only [readsAt, Bool.and_eq_true] at h
+    simp only [Expr.eval, hx h.1 env hEnv, hy h.2 env hEnv]
+  | compare op x y hx hy =>
+    intro k h env hEnv
+    simp only [readsAt, Bool.and_eq_true] at h
+    simp only [Expr.eval, hx h.1 env hEnv, hy h.2 env hEnv]
+  | indexCompare op x y hx hy =>
+    intro k h env hEnv
+    simp only [readsAt, Bool.and_eq_true] at h
+    simp only [Expr.eval, hx h.1 env hEnv, hy h.2 env hEnv]
+  | cond p yes no hp hy hn =>
+    intro k h env hEnv
+    simp only [readsAt, Bool.and_eq_true] at h
+    simp only [Expr.eval, hp h.1.1 env hEnv, hy h.1.2 env hEnv, hn h.2 env hEnv]
+  | letIn value body hv hb =>
+    intro k h env hEnv
+    simp only [readsAt, Bool.and_eq_true] at h
+    simp only [Expr.eval, hv h.1 env hEnv]
+    cases value.eval arithmetic read env with
+    | error => rfl
+    | ok x =>
+      refine hb h.2 _ fun v hv' => ?_
+      cases v with
+      | zero => simp [Var.position] at hv'
+      | succ v => exact hEnv v (by simpa [Var.position] using hv')
+  | fold count initial body hc hi hb =>
+    intro k h env hEnv
+    simp only [readsAt, Bool.and_eq_true] at h
+    have hPush : ∀ (n : UInt64) (acc : α), ∀ v : Var _ .index, v.position = k + 2 →
+        (Env.push (t := .scalar) acc (Env.push (t := .index) n env)).get v = i := by
+      intro n acc v hv'
+      cases v with
+      | succ v =>
+        cases v with
+        | zero => simp [Var.position] at hv'
+        | succ v => exact hEnv v (by simpa [Var.position] using hv')
+    simp only [Expr.eval, hc h.1.1 env hEnv, hi h.1.2 env hEnv]
+    have hStep : (fun n acc => body.eval arithmetic R
+          (Env.push (t := .scalar) acc (Env.push (t := .index) n env))) =
+        (fun n acc => body.eval arithmetic read
+          (Env.push (t := .scalar) acc (Env.push (t := .index) n env))) := by
+      funext n acc
+      exact hb h.2 _ (hPush n acc)
+    rw [hStep]
+
 /-- A type-preserving change of variable addresses. -/
 abbrev Renaming (Γ Δ : List Ty) := {t : Ty} → Var Γ t → Var Δ t
 

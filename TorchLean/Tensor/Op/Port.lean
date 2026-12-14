@@ -202,6 +202,15 @@ abbrev bool (shape : Shape) : Port := ⟨.bool, shape⟩
 abbrev integer (signed : Bool) (width : Nat) (shape : Shape) : Port :=
   ⟨.integer signed width, shape⟩
 
+/-- The port at Booleans: a value, frozen or detached port becomes the Boolean port of its
+shape, and an index, Boolean or integer port stays. The ports of an operator that takes an element
+(`Op.Element`) at Booleans are its ports at the scalar under this map (`Op.scalarForm?`). -/
+def atBool : Port → Port
+  | ⟨.scalar _, s⟩ => ⟨.bool, s⟩
+  | ⟨.index bounds, s⟩ => ⟨.index bounds, s⟩
+  | ⟨.bool, s⟩ => ⟨.bool, s⟩
+  | ⟨.integer signed width, s⟩ => ⟨.integer signed width, s⟩
+
 /-- The shape of the IR tensor that carries a port of a registered operator: the port's shape, with
 a trailing axis holding the components of an index tuple unless the port has exactly one bound.
 Component `k` of the tuple at coordinate `c` is the entry at flat position

@@ -55,10 +55,21 @@ def subgraph(graph, node):
 
 
 def tensor_attributes(graph, module):
-    """Tensor constants read by this graph's get_attr nodes."""
+    """Tensor constants read by this graph's get_attr nodes. A target is read off the graph's
+    own module, where torch.export keeps what its graph reads (a higher-order operator's pytree
+    specs and functions), else off `module`; one found on neither is refused with its name."""
     for node in graph.nodes:
         if node.op == 'get_attr' and subgraph(graph, node) is None:
-            value = attrgetter(str(node.target))(module)
+            target = str(node.target)
+            for owner in (graph.owning_module, module):
+                try:
+                    value = attrgetter(target)(owner)
+                    break
+                except AttributeError:
+                    continue
+            else:
+                raise NotImplementedError(f'get_attr {target}: no attribute of the graph module '
+                                          'or the model')
             if isinstance(value, torch.Tensor):
                 yield node.name, value
 

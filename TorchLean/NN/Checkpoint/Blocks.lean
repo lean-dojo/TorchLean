@@ -221,6 +221,13 @@ theorem putItems_cons {α : Type} (put : α → ByteArray) (x : α) (rest : List
     putItems put (x :: rest) = put x ++ putItems put rest := by
   rw [putItems, List.foldl_cons, foldl_append_put, ByteArray.empty_append]
 
+/-- The bytes of a list are as many as those of its items together. -/
+theorem size_putItems {α : Type} (put : α → ByteArray) (items : List α) :
+    (putItems put items).size = (items.map fun x => (put x).size).sum := by
+  induction items with
+  | nil => rfl
+  | cons x rest ih => rw [putItems_cons, ByteArray.size_append, ih]; simp
+
 /-- Read `count` items from `pos` on. `none` when one of them does not read. -/
 def readItems {α : Type} (read : ByteArray → Nat → Option (α × Nat)) (bytes : ByteArray) :
     Nat → Nat → Option (List α × Nat)

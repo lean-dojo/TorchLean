@@ -198,7 +198,8 @@ def blocksRun (kept : BlocksState α)
                                     LibTorch.force
                   (whole.buffer.slice total start.toUInt32 count.toUInt32) }
             start := start + count
-      -- SGD, Adam and AdamW act entry by entry, so the blocks get the bits of the whole parameter.
+      -- The entrywise rules, Adam and AdamW act entry by entry, so the blocks get the bits of the
+      -- whole parameter.
       match context.optimizer? with
       | some (.muon ..) | some (.soap ..) =>
         throw <| IO.userError
@@ -235,13 +236,14 @@ def run : IO Unit := do
   let adam := optim.adam { lr := 0.01 }
   unless (← BatchStep.train adam blocks) == (← BatchStep.train adam .standard) do
     throw <| IO.userError "providers: training on row blocks differs from the trainer's step"
-  expect "updateOn accepted an optimizer that updates on the host"
-    (← failsWith (BatchStep.train (optim.adagrad { lr := 0.01 }) blocks)
-      "optimizer updates on the host")
+  -- AdaGrad updates on the device as an entrywise rule, so its blocks get the whole's bits too.
+  let adagrad := optim.adagrad { lr := 0.01 }
+  unless (← BatchStep.train adagrad blocks) == (← BatchStep.train adagrad .standard) do
+    throw <| IO.userError "providers: AdaGrad on row blocks differs from the trainer's step"
   expect "the step on row blocks accepted Muon"
     (← failsWith (BatchStep.train (optim.muon { lr := 0.02 }) blocks) "as a matrix")
   IO.println "  a parameter's provider on device and host reads, shape refusal and writes; \
-    matrix parameters kept as two row blocks and updated with the trainer's Adam on a session \
-    of the step: the trainer's parameter and loss bits; a host optimizer and Muon refused"
+    matrix parameters kept as two row blocks and updated with the trainer's Adam and AdaGrad on \
+    a session of the step: the trainer's parameter and loss bits; Muon refused"
 
 end TorchLeanTest.CUDA.Providers

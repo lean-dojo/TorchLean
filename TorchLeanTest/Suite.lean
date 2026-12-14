@@ -33,6 +33,8 @@ public import TorchLeanTest.CUDA.ParameterAliases
 public import TorchLeanTest.CUDA.Scheduler
 public import TorchLeanTest.CUDA.KernelGradient
 public import TorchLeanTest.CUDA.Selections
+public import TorchLeanTest.CUDA.IndexData
+public import TorchLeanTest.CUDA.TapeData
 public import TorchLeanTest.Interop.Suite
 public import TorchLeanTest.CUDA.Suite
 public import TorchLeanTest.Tensor.Elementwise
@@ -44,7 +46,6 @@ public import TorchLeanTest.RL.PolicyKL
 public import TorchLeanTest.RL.CartPole
 public import TorchLeanTest.RL.DQN
 public import TorchLeanTest.RL.Losses
-public import TorchLeanTest.RL.AlphaZero
 public import TorchLeanTest.Init.Seed
 public import TorchLeanTest.Profiler
 public import TorchLeanTest.Profiler.Trainer
@@ -61,6 +62,7 @@ public import TorchLeanTest.Models.HMM
 public import TorchLeanTest.Models.Hopfield
 public import TorchLeanTest.Models.Classifier
 public import TorchLeanTest.Models.Layers
+public import TorchLeanTest.Models.Minibatch
 public import TorchLeanTest.Models.KMeans
 public import TorchLeanTest.Models.VAE
 public import TorchLeanTest.Models.Diffusion
@@ -71,8 +73,12 @@ public import TorchLeanTest.Models.GCN
 public import TorchLeanTest.Models.MAE
 public import TorchLeanTest.Models.CausalTransformer
 public import TorchLeanTest.Models.Mamba
+public import TorchLeanTest.Models.Tokens
 public import TorchLeanTest.Models.T5
+public import TorchLeanTest.Models.Decode
+public import TorchLeanTest.Models.EncoderDecoder
 public import TorchLeanTest.Models.Learning
+public import TorchLeanTest.Models.InputDerivatives
 public import TorchLeanTest.Examples.Suite
 public import TorchLeanExamples.Tree.Hylos
 public import TorchLeanExamples.Tree.Unfolds
@@ -162,7 +168,7 @@ def runRegistered : IO Unit := do
   CUDA.ParameterAliases.runCPU
 
 /-- The checks that draw from the global seed stream (`Random.manualSeed`): the stream under
-concurrent draws and the CartPole, DQN and AlphaZero trainings, in one check so that they do not
+concurrent draws and the CartPole and DQN trainings, in one check so that they do not
 run at once. Its CUDA check trains CartPole on CUDA, which `runChecks` starts after the host
 part. -/
 def seededRL : Check :=
@@ -171,7 +177,6 @@ def seededRL : Check :=
       timed "Init.Seed.run" TorchLeanTest.Init.Seed.run
       timed "RL.CartPole.run .cpu" (TorchLeanTest.RL.CartPole.run .cpu)
       timed "RL.DQN.run" TorchLeanTest.RL.DQN.run
-      timed "RL.AlphaZero.run" TorchLeanTest.RL.AlphaZero.run
       pure [TorchLeanTest.RL.CartPole.run .cuda] }
 
 /-- The check `name` that runs `run .cpu` and gives `run .cuda` as its CUDA check. -/
@@ -185,7 +190,14 @@ checks, the longest first, so that no long one starts last. -/
 def checks : List Check :=
   [ .onCUDA "CUDA.Suite.run" CUDA.Suite.run
   , .onCUDA "CUDA.MoE.run .cuda" (TorchLeanTest.CUDA.MoE.run .cuda)
-  , .onCUDA "CUDA.Scheduler.run .cuda" (CUDA.Scheduler.run .cuda) ] ++
+  , .onCUDA "CUDA.Scheduler.run .cuda" (CUDA.Scheduler.run .cuda)
+  , .onCUDA "Models.Decode.run .cuda" (TorchLeanTest.Models.Decode.run .cuda)
+  , .onCUDA "Models.EncoderDecoder.run .cuda" (TorchLeanTest.Models.EncoderDecoder.run .cuda)
+  , .onCUDA "CUDA.IndexData.run .cuda" (CUDA.IndexData.run .cuda)
+  , .onCUDA "CUDA.DeviceData.runNoTarget .cuda" (CUDA.DeviceData.runNoTarget .cuda)
+  , .onCUDA "Models.Minibatch.run .cuda" (TorchLeanTest.Models.Minibatch.run .cuda)
+  , .onCUDA "Models.InputDerivatives.run .cuda"
+      (TorchLeanTest.Models.InputDerivatives.run .cuda) ] ++
   TorchLeanTest.Models.Learning.checks .cuda ++
   [ seededRL
   , .host "Models.Hopfield.run" TorchLeanTest.Models.Hopfield.run
@@ -196,8 +208,10 @@ def checks : List Check :=
   TorchLeanTest.Models.Learning.checks .cpu ++
   [ { name := "Models.T5.run", run := TorchLeanTest.Models.T5.run }
   , { name := "Models.Mamba.run", run := TorchLeanTest.Models.Mamba.run }
+  , { name := "Models.Tokens.run", run := TorchLeanTest.Models.Tokens.run }
   , { name := "CUDA.KernelGradient.run", run := CUDA.KernelGradient.run }
   , onBoth "CUDA.Selections.run" CUDA.Selections.run
+  , .host "CUDA.TapeData.run .cpu" (CUDA.TapeData.run .cpu)
   , onBoth "Verification.BlockRounding.run" TorchLeanTest.Verification.BlockRounding.run
   , .host "MoEImport.run" MoEImport.run
   , .host "TupleImport.run" TupleImport.run

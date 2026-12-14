@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #if !defined(_WIN32)
@@ -504,6 +505,336 @@ LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
 lp_TorchLean_TorchLean_Checkpoint_readLink_x3f___boxed(lean_obj_arg path) {
   lean_object *result = torchlean_read_link(path);
   lean_dec_ref(path);
+  return result;
+}
+
+/*
+ * Every binary64 entry of `values` rounded once to binary32, ties to even, as `Float.toFloat32`
+ * rounds it (`(float)x` in C, which is how Lean's runtime implements that function), into a new
+ * array of boxed binary32 values: the Lean definition `TensorTransfer.float32Array` without its
+ * per-entry closure calls and array growth.
+ */
+LEAN_EXPORT lean_obj_res torchlean_float32_array_of_float_array(b_lean_obj_arg values) {
+  size_t size = lean_sarray_size(values);
+  const double *data = lean_float_array_cptr(values);
+  lean_object *result = lean_alloc_array(size, size);
+  lean_object **out = lean_array_cptr(result);
+  for (size_t i = 0; i < size; ++i) {
+    out[i] = lean_box_float32((float)data[i]);
+  }
+  return result;
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_TensorTransfer_float32Array___boxed(lean_obj_arg values) {
+  lean_object *result = torchlean_float32_array_of_float_array(values);
+  lean_dec_ref(values);
+  return result;
+}
+
+/*
+ * `Shape.Positions.memo owner key compute`: the arrays of positions that index operations derive
+ * from host index data, kept in a table of `TORCHLEAN_MEMO_SLOTS` entries for the process. An entry
+ * holds a reference to its owner, its key, its `compute` closure and its array, so none of them
+ * changes (Lean copies a shared object before writing it) or is freed, and no other object takes
+ * their addresses, while the entry lives. A lookup finds an entry with an equal key whose owner is
+ * the same object, or, for an owner that is an array of scalars (small naturals such as `Fin n`
+ * entries), an equal array, and whose closure is the same value as the caller's
+ * (`torchlean_memo_same_value`: the same code and structurally equal captured values); it then
+ * returns the entry's array and does not run `compute`. Compiled pure code computes the same result
+ * from the same code and equal values, so a returned array is always `compute ()`, whatever the
+ * caller's key; the key and the owner only sort the entries. Otherwise `compute` runs, outside the
+ * table's lock, and its array goes into the table, which drops its least recently used entry when
+ * it is full or holds more than `TORCHLEAN_MEMO_POSITIONS` positions. Every object the table keeps
+ * is marked as shared between threads first.
+ */
+#define TORCHLEAN_MEMO_SLOTS 256
+#define TORCHLEAN_MEMO_POSITIONS ((size_t)1 << 27)
+/* The most object pairs one comparison of closures visits; past it the two count as different, so
+ * `compute` runs again, which is correct and only costs time. */
+#define TORCHLEAN_MEMO_COMPARE ((size_t)1 << 22)
+
+typedef struct {
+  lean_object *owner;
+  lean_object *key;
+  lean_object *compute;
+  lean_object *value;
+  uint64_t used;
+  int scalar_owner;
+} torchlean_memo_entry;
+
+static torchlean_memo_entry torchlean_memo_table[TORCHLEAN_MEMO_SLOTS];
+static atomic_flag torchlean_memo_lock = ATOMIC_FLAG_INIT;
+static uint64_t torchlean_memo_clock;
+static size_t torchlean_memo_positions;
+
+static void torchlean_memo_acquire(void) {
+  while (atomic_flag_test_and_set_explicit(&torchlean_memo_lock, memory_order_acquire)) {
+  }
+}
+
+static void torchlean_memo_release(void) {
+  atomic_flag_clear_explicit(&torchlean_memo_lock, memory_order_release);
+}
+
+static int torchlean_memo_same_key(b_lean_obj_arg a, b_lean_obj_arg b) {
+  size_t n = lean_string_size(a);
+  return n == lean_string_size(b) && memcmp(lean_string_cstr(a), lean_string_cstr(b), n) == 0;
+}
+
+/* Whether `object` is an array whose entries are all scalars, which equal words then identify. */
+static int torchlean_memo_scalar_array(b_lean_obj_arg object) {
+  if (lean_is_scalar(object) || !lean_is_array(object)) {
+    return 0;
+  }
+  size_t n = lean_array_size(object);
+  lean_object **data = lean_array_cptr(object);
+  for (size_t i = 0; i < n; ++i) {
+    if (!lean_is_scalar(data[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int torchlean_memo_same_entries(b_lean_obj_arg a, b_lean_obj_arg b) {
+  size_t n = lean_array_size(a);
+  return n == lean_array_size(b) &&
+         memcmp(lean_array_cptr(a), lean_array_cptr(b), n * sizeof(lean_object *)) == 0;
+}
+
+/*
+ * Whether `a` and `b` are the same value of the runtime's object graph: the same object, the same
+ * scalar, or objects of one kind whose contents are equal, compared pair by pair with an explicit
+ * stack: constructors by tag, fields and scalar bytes; closures by code pointer, arity and fixed
+ * arguments; arrays by entries; scalar arrays, strings and big numbers by contents. Thunks, tasks,
+ * references, promises and external objects are the same value only as the same object. Past
+ * `TORCHLEAN_MEMO_COMPARE` pairs, or when the stack cannot grow, the answer is "different". So an
+ * answer "same" means compiled code given `a` or `b` reads the same representation.
+ */
+static int torchlean_memo_same_value(b_lean_obj_arg a, b_lean_obj_arg b) {
+  size_t capacity = 64, top = 0, budget = TORCHLEAN_MEMO_COMPARE;
+  lean_object **stack = (lean_object **)malloc(2 * capacity * sizeof(lean_object *));
+  if (stack == NULL) {
+    return 0;
+  }
+  int same = 1;
+#define TORCHLEAN_MEMO_PUSH(x, y)                                                              \
+  do {                                                                                         \
+    if (top == capacity) {                                                                     \
+      lean_object **grown =                                                                    \
+          (lean_object **)realloc(stack, 4 * capacity * sizeof(lean_object *));                \
+      if (grown == NULL) {                                                                     \
+        same = 0;                                                                              \
+        goto done;                                                                             \
+      }                                                                                        \
+      stack = grown;                                                                           \
+      capacity *= 2;                                                                           \
+    }                                                                                          \
+    stack[2 * top] = (x);                                                                      \
+    stack[2 * top + 1] = (y);                                                                  \
+    ++top;                                                                                     \
+  } while (0)
+  TORCHLEAN_MEMO_PUSH((lean_object *)a, (lean_object *)b);
+  while (top > 0) {
+    --top;
+    lean_object *x = stack[2 * top];
+    lean_object *y = stack[2 * top + 1];
+    if (x == y) {
+      continue;
+    }
+    if (budget-- == 0 || lean_is_scalar(x) || lean_is_scalar(y) ||
+        lean_ptr_tag(x) != lean_ptr_tag(y)) {
+      same = 0;
+      goto done;
+    }
+    uint8_t tag = lean_ptr_tag(x);
+    if (tag <= LeanMaxCtorTag) {
+      unsigned fields = lean_ctor_num_objs(x);
+      size_t size = lean_object_byte_size(x);
+      if (fields != lean_ctor_num_objs(y) || size != lean_object_byte_size(y)) {
+        same = 0;
+        goto done;
+      }
+      uint8_t *scalars_x = lean_ctor_scalar_cptr(x);
+      size_t scalars = size - (size_t)(scalars_x - (uint8_t *)x);
+      if (memcmp(scalars_x, lean_ctor_scalar_cptr(y), scalars) != 0) {
+        same = 0;
+        goto done;
+      }
+      for (unsigned i = 0; i < fields; ++i) {
+        TORCHLEAN_MEMO_PUSH(lean_ctor_get(x, i), lean_ctor_get(y, i));
+      }
+    } else if (tag == LeanClosure) {
+      unsigned fixed = lean_closure_num_fixed(x);
+      if (lean_closure_fun(x) != lean_closure_fun(y) ||
+          lean_closure_arity(x) != lean_closure_arity(y) || fixed != lean_closure_num_fixed(y)) {
+        same = 0;
+        goto done;
+      }
+      for (unsigned i = 0; i < fixed; ++i) {
+        TORCHLEAN_MEMO_PUSH(lean_closure_get(x, i), lean_closure_get(y, i));
+      }
+    } else if (tag == LeanArray) {
+      size_t n = lean_array_size(x);
+      if (n != lean_array_size(y)) {
+        same = 0;
+        goto done;
+      }
+      for (size_t i = 0; i < n; ++i) {
+        TORCHLEAN_MEMO_PUSH(lean_array_get_core(x, i), lean_array_get_core(y, i));
+      }
+    } else if (tag == LeanScalarArray) {
+      size_t n = lean_sarray_size(x);
+      unsigned width = lean_sarray_elem_size(x);
+      if (width != lean_sarray_elem_size(y) || n != lean_sarray_size(y) ||
+          memcmp(lean_sarray_cptr(x), lean_sarray_cptr(y), n * width) != 0) {
+        same = 0;
+        goto done;
+      }
+    } else if (tag == LeanString) {
+      size_t n = lean_string_size(x);
+      if (n != lean_string_size(y) || memcmp(lean_string_cstr(x), lean_string_cstr(y), n) != 0) {
+        same = 0;
+        goto done;
+      }
+    } else if (tag == LeanMPZ) {
+      if (!lean_int_big_eq(x, y)) {
+        same = 0;
+        goto done;
+      }
+    } else {
+      same = 0;
+      goto done;
+    }
+  }
+done:
+#undef TORCHLEAN_MEMO_PUSH
+  free(stack);
+  return same;
+}
+
+static void torchlean_memo_keep(lean_object *object) {
+  if (!lean_is_scalar(object)) {
+    lean_mark_mt(object);
+  }
+  lean_inc(object);
+}
+
+/* Take a reference to the closure and the array of every entry that the lookup may return: an
+ * equal key, and the same owner or, for an owner of scalars, an equal one. The caller compares the
+ * closures outside the lock and gives the references back. */
+static size_t torchlean_memo_candidates(b_lean_obj_arg owner, b_lean_obj_arg key, int scalar_owner,
+                                        torchlean_memo_entry *out) {
+  size_t count = 0;
+  torchlean_memo_acquire();
+  for (size_t i = 0; i < TORCHLEAN_MEMO_SLOTS; ++i) {
+    torchlean_memo_entry *entry = &torchlean_memo_table[i];
+    if (entry->value == NULL || !torchlean_memo_same_key(entry->key, key)) {
+      continue;
+    }
+    if (entry->owner == owner ||
+        (scalar_owner && entry->scalar_owner && torchlean_memo_same_entries(entry->owner, owner))) {
+      lean_inc(entry->compute);
+      lean_inc(entry->value);
+      out[count] = *entry;
+      entry->used = ++torchlean_memo_clock;
+      ++count;
+    }
+  }
+  torchlean_memo_release();
+  return count;
+}
+
+LEAN_EXPORT lean_obj_res torchlean_positions_memo(b_lean_obj_arg owner, b_lean_obj_arg key,
+                                                  lean_obj_arg compute) {
+  lean_object *found = NULL;
+  int scalar_owner = torchlean_memo_scalar_array(owner);
+  torchlean_memo_entry candidates[TORCHLEAN_MEMO_SLOTS];
+  /* The references were taken under the lock, atomically, since kept objects are marked shared; a
+     dropped entry's references go only after the lock. */
+  size_t count = torchlean_memo_candidates(owner, key, scalar_owner, candidates);
+  for (size_t i = 0; i < count; ++i) {
+    if (found == NULL && torchlean_memo_same_value(candidates[i].compute, compute)) {
+      found = candidates[i].value;
+    } else {
+      lean_dec(candidates[i].value);
+    }
+    lean_dec(candidates[i].compute);
+  }
+  if (found != NULL) {
+    lean_dec(compute);
+    return found;
+  }
+  torchlean_memo_keep(compute);
+  lean_object *value = lean_apply_1(compute, lean_box(0));
+  size_t positions = lean_is_scalar(value) ? 0 : lean_array_size(value);
+  if (positions > TORCHLEAN_MEMO_POSITIONS) {
+    lean_dec(compute);
+    return value;
+  }
+  torchlean_memo_keep(owner);
+  torchlean_memo_keep(key);
+  torchlean_memo_keep(value);
+  torchlean_memo_entry dropped[TORCHLEAN_MEMO_SLOTS];
+  size_t drops = 0;
+  torchlean_memo_acquire();
+  torchlean_memo_positions += positions;
+  size_t slot = TORCHLEAN_MEMO_SLOTS;
+  for (;;) {
+    size_t oldest = TORCHLEAN_MEMO_SLOTS;
+    size_t live = 0;
+    slot = TORCHLEAN_MEMO_SLOTS;
+    for (size_t i = 0; i < TORCHLEAN_MEMO_SLOTS; ++i) {
+      torchlean_memo_entry *entry = &torchlean_memo_table[i];
+      if (entry->value == NULL) {
+        if (slot == TORCHLEAN_MEMO_SLOTS) {
+          slot = i;
+        }
+        continue;
+      }
+      ++live;
+      if (oldest == TORCHLEAN_MEMO_SLOTS || entry->used < torchlean_memo_table[oldest].used) {
+        oldest = i;
+      }
+    }
+    int full = slot == TORCHLEAN_MEMO_SLOTS;
+    int over = torchlean_memo_positions > TORCHLEAN_MEMO_POSITIONS && live > 0;
+    if (!full && !over) {
+      break;
+    }
+    torchlean_memo_entry *gone = &torchlean_memo_table[oldest];
+    torchlean_memo_positions -= lean_array_size(gone->value);
+    dropped[drops++] = *gone;
+    gone->value = NULL;
+    gone->owner = NULL;
+    gone->key = NULL;
+    gone->compute = NULL;
+  }
+  torchlean_memo_entry *entry = &torchlean_memo_table[slot];
+  entry->owner = owner;
+  entry->key = key;
+  entry->compute = compute;
+  entry->value = value;
+  entry->used = ++torchlean_memo_clock;
+  entry->scalar_owner = scalar_owner;
+  torchlean_memo_release();
+  for (size_t i = 0; i < drops; ++i) {
+    lean_dec(dropped[i].owner);
+    lean_dec(dropped[i].key);
+    lean_dec(dropped[i].compute);
+    lean_dec(dropped[i].value);
+  }
+  return value;
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Shape_Positions_memo___boxed(lean_obj_arg type, lean_obj_arg owner,
+                                                    lean_obj_arg key, lean_obj_arg compute) {
+  (void)type;
+  lean_object *result = torchlean_positions_memo(owner, key, compute);
+  lean_dec(key);
+  lean_dec(owner);
   return result;
 }
 

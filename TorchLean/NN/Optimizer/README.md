@@ -29,7 +29,10 @@ This shows `"[0.900000, -1.900000, 0.500000]"`.
 optimizer as a configuration, such as `optim.adam { lr := 0.03 }` (`Config.lean`).
 `optim.TensorOptimizer` (`TensorOptimizer.lean`) pairs each update with its initial state, and
 `optim.Optimizer.ofTensorOptimizer` in `TorchLean/NN/Optimizer.lean` lifts it to one state per
-parameter of a model.
+parameter of a model. SGD, momentum SGD, AdaGrad, RMSProp and Adadelta are each written once as a
+step over the entrywise operations of `optim.Lanes`: their `update` is that step on host tensors,
+and on CUDA the trainer runs the same step on device buffers (`optim.Lanes.Rule`), with the state
+on the device. Adam, AdamW, Muon and SOAP have device steps of their own.
 
 The proofs:
 

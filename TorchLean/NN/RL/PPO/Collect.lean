@@ -16,7 +16,7 @@ public import TorchLean.NN.RL.PolicyGradient
 The rollout-collection loop of the executable PPO workflows. Collection is typed and total: each
 step is one `Step` record, so there are no parallel arrays to fall out of sync. Every step passes
 the trust-boundary contract check, for an external Gymnasium environment and a Lean-native one
-alike, and callers hand over the actor and critic as two prediction functions, with none of their
+alike, and callers hand over the actor and critic as two prediction actions, with none of their
 lowering details threaded through the loop.
 
 `collect` is the inner loop of Algorithm 1 in the PPO paper for one actor, written by hand: it runs
@@ -65,17 +65,18 @@ The caller provides:
 - `predictLogits` for the current actor,
 - `predictValue` for the current critic (returns a scalar `α`).
 
-The actor and the critic are plain functions, so a caller can close over a typed graph and its
-parameters. Each stored log-probability is `PolicyGradient.logProb` of the `predictLogits`
-output, the program that `PPO.Autograd.objective` records, and that docstring states when the
-ratio at the collection's parameters is exactly one.
+The actor and the critic are actions, so a caller passes device predictors over the live
+parameters (`ActorCritic.predictors`), which read no parameter back to the host, or any other
+evaluation, such as `pure` of a host function. Each stored log-probability is
+`PolicyGradient.logProb` of the `predictLogits` output, the program that `PPO.Autograd.objective`
+records, and that docstring states when the ratio at the collection's parameters is exactly one.
 -/
 def collect {observationShape : Shape} {nActions horizon : Nat} [NeZero nActions]
     (session : CheckedSession observationShape nActions)
     (castObservation : Float → α)
     (castReward : Float → α)
-    (predictLogits : Tensor α observationShape → Tensor α [nActions])
-    (predictValue : Tensor α observationShape → α)
+    (predictLogits : Tensor α observationShape → IO (Tensor α [nActions]))
+    (predictValue : Tensor α observationShape → IO α)
     (rngSeed rngCounter : Nat) :
     IO (Rollout α observationShape nActions horizon × Nat) := do
 
@@ -88,7 +89,7 @@ def collect {observationShape : Shape} {nActions horizon : Nat} [NeZero nActions
     let obsF := session.observe state
     let obs : Tensor α observationShape := Tensor.map castObservation obsF
 
-    let logits : Tensor α [nActions] := predictLogits obs
+    let logits : Tensor α [nActions] ← predictLogits obs
     let (counter', a) :=
       PolicyGradient.sample (α := α) (nActions := nActions)
         (seed := rngSeed) (counter := counter) logits (logits := true)
@@ -96,13 +97,13 @@ def collect {observationShape : Shape} {nActions horizon : Nat} [NeZero nActions
 
     -- Cache the behavior policy's selected log-probability.
     let lp : α := PolicyGradient.logProb (α := α) (nActions := nActions) logits a
-    let v : α := predictValue obs
+    let v : α ← predictValue obs
 
     let (tr, nextState) ← session.step state a
     state := nextState
 
     let nextObs : Tensor α observationShape := Tensor.map castObservation tr.nextObservation
-    let nv : α := predictValue nextObs
+    let nv : α ← predictValue nextObs
 
     steps := steps.push
       { state := obs

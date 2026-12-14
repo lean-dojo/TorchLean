@@ -177,18 +177,17 @@ abbrev Agent : Type :=
   PPO.ActorCritic Float (modelConfig.actorStateShapes ++ modelConfig.criticStateShapes)
     (PPO.stateBatchShape horizon observation) horizon actionCount
 
-/-- Action logits and values of one observation under a state of an `Agent`. -/
-abbrev Views : Type :=
-  PPO.ActorCritic.Views Float (modelConfig.actorStateShapes ++ modelConfig.criticStateShapes)
-    observation actionCount
+/-- Action logits and values of one observation under the live state of an `Agent`. -/
+abbrev Predictors : Type := PPO.ActorCritic.Predictors Float observation actionCount
 
 /-- Build the runtime from the global seed stream on `runtime`. -/
 def buildAgent (runtime : Session.Config) : IO Agent :=
   PPO.ActorCritic.build (nn.PPO.actor modelConfig ·) (nn.PPO.critic modelConfig ·) horizon runtime
 
-/-- Lower the single-observation actor and critic of `modelConfig`. -/
-def lowerViews : IO Views :=
-  PPO.ActorCritic.views (nn.PPO.actor modelConfig ·) (nn.PPO.critic modelConfig ·)
+/-- The device predictors of the single-observation actor and critic of `modelConfig` over the
+live parameters of `agent`. -/
+def predictorsOf (agent : Agent) : IO Predictors :=
+  PPO.ActorCritic.predictors (nn.PPO.actor modelConfig ·) (nn.PPO.critic modelConfig ·) agent
 
 /-!
 ## Training
@@ -200,11 +199,10 @@ starts from seed `seed`, on Gymnasium (`CheckedSession.ofGymnasium`, through the
 
 /-- The mean greedy return of `agent`'s current state over `episodes` episodes of at most
 `maxSteps` steps, episode `k` on `sessionAt (1000 + completed + k) false`. -/
-def greedyReturn (agent : Agent) (views : Views)
+def greedyReturn (predictors : Predictors)
     (sessionAt : Nat → Bool → CheckedSession observation actionCount)
-    (completed episodes maxSteps : Nat) : IO Float := do
-  let state ← agent.state
-  Eval.meanReward (fun seed => sessionAt seed false) (views.policy state)
+    (completed episodes maxSteps : Nat) : IO Float :=
+  Eval.meanReward (fun seed => sessionAt seed false) predictors.policy
     (baseSeed := 1000 + completed) (episodes := episodes) (maxSteps := maxSteps)
 
 /-- Run up to `updates` PPO updates of `agent` with `optimizer`, bound to `agent` here, the
@@ -218,21 +216,20 @@ def train (agent : Agent)
     (optimizer : optim.Config := optim.adam { lr := lr })
     (target : Float := solvedAverageReturn) (verbose : Bool := true) :
     IO Trainer.MetricHistory := do
-  let views ← lowerViews
+  let predictors ← predictorsOf agent
   let updateBatch ← agent.bind optimizer
-  let initial ← greedyReturn agent views sessionAt 0 episodes maxSteps
+  let initial ← greedyReturn predictors sessionAt 0 episodes maxSteps
   if verbose then
     IO.println s!"  eval(step=0) avg_return={initial}"
   PPO.train discountFactor gaeLambda
     { updates, epochs := updateEpochs, evaluationEvery, seed }
-    (fun update rngSeed rngCounter => do
-      let state ← agent.state
+    (fun update rngSeed rngCounter =>
       PPO.collect (horizon := horizon) (sessionAt update true)
-        (castObservation := id) (castReward := id) (views.policy state) (views.value state)
+        (castObservation := id) (castReward := id) predictors.policy predictors.value
         (rngSeed := rngSeed) (rngCounter := rngCounter))
     updateBatch
     (fun completed => do
-      let average ← greedyReturn agent views sessionAt completed episodes maxSteps
+      let average ← greedyReturn predictors sessionAt completed episodes maxSteps
       let solved := average ≥ target
       if verbose then
         IO.println s!"  update={completed} avg_return={average}"

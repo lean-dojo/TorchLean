@@ -99,8 +99,10 @@ def div {α β γ : Type}
 `torch.stack(tensors, dim)`.
 
 The recursion peels leading dimensions until it reaches the insertion point, where the `dim = 0`
-case is plain `Tensor.stackLeading`. The last branch cannot occur, because `dim + 1 ≤ 0` fails for
-a scalar shape, and `grind` closes it from that arithmetic. -/
+case is plain `Tensor.stackLeading`. Each level evaluates the slices of the family once, into an
+array (`Tensor.readArray`), so a deeper level reads them instead of slicing the inputs again. The
+last branch cannot occur, because `dim + 1 ≤ 0` fails for a scalar shape, and `grind` closes it
+from that arithmetic. -/
 def stack {α : Type} [TorchLean.Storage α] {count : Nat} :
     {shape : Shape} → (dim : Nat) → (tensors : Fin count → Tensor α shape) →
       (hDim : dim ≤ shape.rank := by simp) → Tensor α (shape.insertIdx dim count)
@@ -109,7 +111,8 @@ def stack {α : Type} [TorchLean.Storage α] {count : Nat} :
       exact TorchLean.Tensor.stackLeading tensors
   | .dim _ rest, dim + 1, tensors, hDim =>
       TorchLean.Tensor.stackLeading fun i =>
-        stack dim (fun j => Tensor.unstack (tensors j) i)
+        let slices := Array.ofFn fun j => Tensor.unstack (tensors j) i
+        stack dim (Tensor.readArray slices Array.size_ofFn)
           (by simp only [Shape.rank_cons] at hDim; grind)
   | .scalar, dim + 1, _, hDim => by
       simp only [Shape.rank_nil] at hDim

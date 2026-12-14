@@ -38,7 +38,7 @@ def checkMasterRead.copying : nn.Layer [3] [3] :=
     init := .cons (.tensor (Tensor.ofFn fun i => (i.val + 1).toFloat / 10))
       (.cons (.scheme .zeros) .nil)
     roles := .cons .trainable (.cons .buffer .nil)
-    bufferEffect := .afterForward fun state _ => match state with
+    bufferEffect := .afterForward fun _ _ state _ => match state with
       | .cons weight (.cons _ .nil) => pure (.cons weight (.cons weight .nil))
     forward := fun _ {α} _ _ => fun {m} _ _ => fun weight _ x =>
       Ops.apply (m := m) (α := α) (.mul (s := [3])) (x, weight, ()) }
@@ -107,8 +107,10 @@ def checkSinkReads : IO Unit := do
   session.bufferSink.set (some fun update => updates.modify (·.push update))
   let some observe := Ops.updateBuffers? (m := SessionM Float) (α := Float)
     | throw <| IO.userError "the eager session has no buffer updates"
-  let copy (current : TensorPack Float [[3], [3]]) (_ : Tensor Float [3]) :
-      IO (TensorPack Float [[3], [3]]) :=
+  let copy (_ : ∀ {β : Type}, IO β → SessionM Float β)
+      (_ : ∀ {s : Shape}, TensorRef Float s → SessionM Float (Tensor Float s))
+      (current : Pack (TensorRef Float) [[3], [3]]) (_ : TensorRef Float [3]) :
+      SessionM Float (Pack (TensorRef Float) [[3], [3]]) :=
     match current with
     | .cons value (.cons _ .nil) => pure (.cons value (.cons value .nil))
   (observe (.cons .trainable (.cons .buffer .nil)) (.cons w (.cons b .nil)) x copy).run session

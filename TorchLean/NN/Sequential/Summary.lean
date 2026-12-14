@@ -70,15 +70,17 @@ instance : ToString LayerSummary where
 
 end LayerSummary
 
-/-- Summary of a whole sequential model: its shapes, its layers in order and their totals. -/
+/-- Summary of a whole model: its shapes, its layers in order and their totals. -/
 structure ModelSummary where
+  /-- The model's kind, `Sequential` for a sequential model. -/
+  kind : String := "Sequential"
   /-- Checked input shape for the full model. -/
   inputShape : Shape
   /-- Checked output shape for the full model. -/
   outputShape : Shape
   /-- Per-layer summaries in order. -/
   layers : Array LayerSummary
-  /-- Total number of layers in the sequential model. -/
+  /-- Total number of layers in the model, one for a model that is not sequential. -/
   layerCount : Nat
   /-- Number of trainable scalars across all layers. -/
   totalParameterCount : Nat
@@ -89,7 +91,7 @@ namespace ModelSummary
 
 /-- Header line for the model summary. -/
 @[no_expose] def header (summary : ModelSummary) : String :=
-  s!"Sequential: {shapeDisplay summary.inputShape} -> " ++
+  s!"{summary.kind}: {shapeDisplay summary.inputShape} -> " ++
     s!"{shapeDisplay summary.outputShape}, " ++
     s!"layers={summary.layerCount}, params={summary.totalParameterCount}, " ++
     s!"state={summary.totalStateElementCount}"
@@ -131,6 +133,28 @@ private def layerSummaries :
       totalParameterCount := layers.foldl (fun total layer => total + layer.parameterCount) 0
       totalStateElementCount :=
         layers.foldl (fun total layer => total + layer.stateElementCount) 0 }
+
+/-- Validate a model, such as one of index inputs (`nn.IndexedModel`), and construct its summary as
+one row, labeled with the shape `input` of its input: its kind, its shapes and its state. -/
+@[no_expose] def Model.summary {τ : Shape} {ins dataIns : List Shape} {β : Type} [Storage β]
+    (model : Model ins dataIns β τ) (input : Shape) : Except String ModelSummary := do
+  model.validate
+  let row : LayerSummary :=
+    { index := 0
+      kind := model.kind
+      inputShape := input
+      outputShape := τ
+      stateShapes := model.stateShapes.toArray
+      parameterCount := model.roles.trainableSize
+      stateElementCount := elementCount model.stateShapes }
+  pure
+    { kind := model.kind
+      inputShape := input
+      outputShape := τ
+      layers := #[row]
+      layerCount := 1
+      totalParameterCount := row.parameterCount
+      totalStateElementCount := row.stateElementCount }
 
 /--
 Validate a sequential model and print its summary, failing in `IO` when the model is invalid.

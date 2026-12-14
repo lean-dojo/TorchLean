@@ -351,7 +351,7 @@ A recorded run printed:
 ```terminal +output
 === TorchLean → IR → IBP (small MLP) workflow ===
 [TorchLean] arithmetic: native binary32
-lowered IR nodes: 18
+lowered IR nodes: 8
 output box lo: [1.903999]
 output box hi: [2.256001]
 ```
@@ -595,7 +595,7 @@ reference IEEE binary32 semantics instead of the host's native `Float32` changes
 $ scripts/lake.sh exe verify -- torchlean-ibp --arithmetic=ieee
 === TorchLean → IR → IBP (small MLP) workflow ===
 [TorchLean] arithmetic: IEEE-754 binary32 reference
-lowered IR nodes: 18
+lowered IR nodes: 8
 output box lo: [1.9039997]
 output box hi: [2.2560005]
 ```

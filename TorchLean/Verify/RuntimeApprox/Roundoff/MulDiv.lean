@@ -131,13 +131,6 @@ private theorem minNormalAt_le_of_underflowErrorAt_le {t : ℝ}
   rw [underflowErrorAt_eq_mul] at h
   exact le_of_mul_le_mul_left h (Model.unitRoundoffAt_pos format)
 
-/-- The unit roundoff is at most `1 / 4`. -/
-private theorem unitRoundoffAt_le_quarter : Model.unitRoundoffAt format ≤ 1 / 4 := by
-  rw [Model.unitRoundoffAt_eq]
-  calc (2 : ℝ) ^ (-((format.fracWidth : ℤ) + 1)) ≤ 2 ^ (-2 : ℤ) :=
-        zpow_le_zpow_right₀ one_le_two (by have := format.fracWidth_pos; omega)
-    _ = 1 / 4 := by norm_num
-
 /-- A factor within `k * |T|` of `T` gives a product within `k * |T * q|` of `T * q`, on either
 side. -/
 private theorem abs_mul_sub_le {k t T q : ℝ} (h : |t - T| ≤ k * |T|) :

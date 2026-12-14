@@ -378,7 +378,7 @@ theorem powerLeaf_contains {degree precision budget : Nat}
           simp [powerLeaf, hzero, hexponent] at hs
           exact hs.2
         subst output
-        simpa [hexponent] using rational_point_contains 1
+        simp [hexponent]
       · by_cases hepositive : 0 < exponent
         · have hout : Interval.point 0 = output := by
             have hs := h
@@ -386,7 +386,7 @@ theorem powerLeaf_contains {degree precision budget : Nat}
             exact hs.2
           subst output
           have hcast : (exponent : ℝ) ≠ 0 := by exact_mod_cast hexponent
-          simpa [hzero, Real.zero_rpow hcast] using rational_point_contains 0
+          simp [hzero, Real.zero_rpow hcast]
         · simp [powerLeaf, hzero, hexponent, hepositive] at h
     · by_cases hden : exponent.den = 1
       · cases hmagnitude : positivePower degree precision budget

@@ -81,16 +81,18 @@ is materialized:
 
 ```leanOutput dlDatasetType (whitespace := lax)
 @Data.Dataset.materialize : {input target : Shape} →
-  {classes : Option ℕ} →
-    Data.Dataset input target classes →
+  {classes indices : Option ℕ} →
+    Data.Dataset input target classes indices →
       {α : Type} →
         [inst : Storage α] →
           [Context α] →
             [inst_2 : FromFloat α] →
               (optParam ({s : Shape} → Tensor Float s → Tensor α s) fun {s} tensor =>
                   Tensor.map (fun x => ofFloat x) tensor) →
-                IO (Data.SampleStream
-                  (Sample.Supervised α input target (Sample.Entry α classes)))
+                IO
+                  (Data.SampleStream
+                    (Sample.Supervised (Sample.Entry α indices) input target
+                      (Sample.Entry α classes)))
 ```
 
 A dataset is thus a function of the scalar type. It returns samples in `IO`, because opening a

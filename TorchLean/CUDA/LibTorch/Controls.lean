@@ -456,6 +456,14 @@ inductive NativeCounter where
   | droppedMarks
   /-- Marks of every thread taken and not yet resolved, native calls' marks included. -/
   | liveMarks
+  /-- Device values read on the host, each a wait for the device: copies of device buffers to the
+  host and guards' flags read outside a replay's capture or replay. -/
+  | hostReads
+  /-- CPU 0-dim tensors made for scalar operands, such as the factor of a product by a constant or
+  the zero of a comparison with zero. A thread makes one the first time it uses a value in a dtype
+  and reuses it for the later calls, up to 256 at a time, so a call that reuses one counts
+  nothing. -/
+  | scalarOperands
   deriving DecidableEq, Repr
 
 /-- The counter's index in the native ABI, its constructor index. -/

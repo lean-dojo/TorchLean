@@ -189,7 +189,7 @@ private def layerBoundaryComment? : Layer → Option String
         and batch shape."
   | .gelu =>
       some "-- GELU detected: add `nn.op (.gelu .tanh)` for approximate='tanh'; PyTorch's \
-        default exact form needs `Erf`, which a layer's scalars (Float included) lack."
+        default exact form needs `Erf`, which a layer's scalar interface does not provide."
   | .conv d i o k s p =>
       some <| s!"-- Conv(rank={d}, in={i}, out={o}, kernel={k}, stride={s}, padding={p}) " ++
         "detected: add `nn.conv` after choosing the input spatial vector."

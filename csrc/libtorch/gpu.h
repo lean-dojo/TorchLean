@@ -2,10 +2,11 @@
 
 // The GPU runtime under the bridge's own device calls: the CUDA driver API, or the HIP runtime when
 // the bridge is built for ROCm (`TORCHLEAN_ROCM`, set by `-Krocm=true`). The callers are the
-// launcher of generated kernels (`kernels.cpp`), the replay's streams, graphs and events
-// (`replay_log.h`) and the profiler's timed events (`controls.cpp`); torch's own work goes through
-// torch. Each name is one call of each runtime with the same arguments and meaning, and the
-// comments say where the two differ. Runtime compilation is `compiler.h`.
+// launcher of generated kernels and the copies between devices (`kernels.cpp`), the replay's
+// streams, graphs and events (`replay_log.h`) and the profiler's timed events (`controls.cpp`);
+// torch's own work goes through torch. Each name is one call of each runtime with the same
+// arguments and meaning, and the comments say where the two differ. Runtime compilation is
+// `compiler.h`.
 #if defined(TORCHLEAN_ROCM)
 #include <hip/hip_runtime_api.h>
 #include <hip/hip_version.h>
@@ -76,13 +77,17 @@ inline status architecture(std::string* result, std::int32_t index) {
   *result = properties.gcnArchName;
   return hipSuccess;
 }
-// The most blocks of `threads` threads one launch may have. HIP also bounds a launch's threads, the
-// blocks times the threads, by 2^32 - 1.
-inline status grid_extent(std::uint64_t* blocks, std::uint64_t threads, std::int32_t index) {
+// The largest grid extent of device `index` along x, in blocks.
+inline status grid_dimension(std::uint64_t* blocks, std::int32_t index) {
   int extent = 0;
   const auto result = hipDeviceGetAttribute(&extent, hipDeviceAttributeMaxGridDimX, index);
-  *blocks = std::min<std::uint64_t>(static_cast<std::uint64_t>(extent), UINT32_MAX / threads);
+  *blocks = static_cast<std::uint64_t>(extent);
   return result;
+}
+// The most blocks of `threads` threads a launch may have on a device whose grid dimension is
+// `dimension`: HIP counts a launch's threads in 32 bits.
+inline std::uint64_t grid_extent(std::uint64_t dimension, std::uint64_t threads) {
+  return std::min<std::uint64_t>(dimension, UINT32_MAX / threads);
 }
 inline status synchronize() { return hipDeviceSynchronize(); }
 inline status memory(std::size_t* free, std::size_t* total) { return hipMemGetInfo(free, total); }
@@ -111,6 +116,13 @@ inline status copy_from_host(address target, const void* source, std::size_t byt
 }
 inline status copy(address target, address source, std::size_t bytes, stream queue) {
   return hipMemcpyDtoDAsync(target, source, bytes, queue);
+}
+// A copy on `queue`, a stream of the device of `target_device`, from memory of the device of
+// `source_device` to memory of the device of `target_device`, without staging through the host
+// where the target has direct access to the source's memory.
+inline status copy_peer(address target, context target_device, address source,
+                        context source_device, std::size_t bytes, stream queue) {
+  return hipMemcpyPeerAsync(target, target_device, source, source_device, bytes, queue);
 }
 inline status fill(address target, unsigned char value, std::size_t bytes, stream queue) {
   return hipMemsetD8Async(target, value, bytes, queue);
@@ -160,6 +172,9 @@ inline status create_timed(event* result) {
 inline status elapsed(float* ms, event from, event to) { return hipEventElapsedTime(ms, from, to); }
 inline status destroy(event done) { return hipEventDestroy(done); }
 inline status record(event done, stream queue) { return hipEventRecord(done, queue); }
+// The work queued on `queue` after this call waits for the work `done` was last recorded after,
+// on any device.
+inline status wait(stream queue, event done) { return hipStreamWaitEvent(queue, done, 0); }
 inline status event_synchronize(event done) { return hipEventSynchronize(done); }
 
 // Errors of an operation that a stream capture does not allow, or of memory for the graph.
@@ -215,7 +230,8 @@ inline const char* message(status error) {
 }
 // `cuInit`, until a call succeeds. The driver then stays initialized for the life of the process,
 // and each later `cuInit` would only take the driver's lock again: `count` and `device` run for
-// every device selection (`device_count`) and every generated kernel's launch (`grid_extent`).
+// every device selection (`device_count`) and the first launch of a generated kernel on each
+// device (`grid_dimension`).
 inline status initialize() {
   static std::atomic<bool> initialized{false};
   if (initialized.load(std::memory_order_acquire)) return CUDA_SUCCESS;
@@ -257,13 +273,16 @@ inline status architecture(std::string* result, std::int32_t index) {
   if (read == CUDA_SUCCESS) *result = "sm_" + std::to_string(major) + std::to_string(minor);
   return read;
 }
-// The most blocks of `threads` threads one launch may have.
-inline status grid_extent(std::uint64_t* blocks, std::uint64_t, std::int32_t index) {
+// The largest grid extent of device `index` along x, in blocks.
+inline status grid_dimension(std::uint64_t* blocks, std::int32_t index) {
   int extent = 0;
   const auto result = attribute(&extent, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X, index);
   *blocks = static_cast<std::uint64_t>(extent);
   return result;
 }
+// The most blocks of `threads` threads a launch may have on a device whose grid dimension is
+// `dimension`: the dimension itself.
+inline std::uint64_t grid_extent(std::uint64_t dimension, std::uint64_t) { return dimension; }
 inline status synchronize() { return cuCtxSynchronize(); }
 inline status memory(std::size_t* free, std::size_t* total) { return cuMemGetInfo(free, total); }
 // Unloads `loaded` once the work of `owner` is done, from any thread, though not during a stream
@@ -293,6 +312,10 @@ inline status copy_from_host(address target, const void* source, std::size_t byt
 }
 inline status copy(address target, address source, std::size_t bytes, stream queue) {
   return cuMemcpyDtoDAsync(target, source, bytes, queue);
+}
+inline status copy_peer(address target, context target_context, address source,
+                        context source_context, std::size_t bytes, stream queue) {
+  return cuMemcpyPeerAsync(target, target_context, source, source_context, bytes, queue);
 }
 inline status fill(address target, unsigned char value, std::size_t bytes, stream queue) {
   return cuMemsetD8Async(target, value, bytes, queue);
@@ -339,6 +362,7 @@ inline status create_timed(event* result) { return cuEventCreate(result, CU_EVEN
 inline status elapsed(float* ms, event from, event to) { return cuEventElapsedTime(ms, from, to); }
 inline status destroy(event done) { return cuEventDestroy(done); }
 inline status record(event done, stream queue) { return cuEventRecord(done, queue); }
+inline status wait(stream queue, event done) { return cuStreamWaitEvent(queue, done, 0); }
 inline status event_synchronize(event done) { return cuEventSynchronize(done); }
 
 // Errors of an operation that a stream capture does not allow, or of memory for the graph. The

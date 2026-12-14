@@ -68,15 +68,19 @@ weights or use the full GPT-2 output vocabulary.
 ## Next-Token Samples
 
 Each training sample pairs an input with the tokens the model should predict, stored together in a
-`Sample.Supervised` value. For GPT-2, the sample is a one-hot matrix for causal language modeling,
-and the model's output has the same shape, one row of vocabulary logits per token position:
+`Sample.Supervised` value. For GPT-2, the sample holds token ids, `Fin vocabularySize` entries: the
+input window and its next tokens, the labels of the loss. The model's output has one row of
+vocabulary logits per token position:
 
 ```lean
+abbrev tokenShape : Shape :=
+  [batchSize, contextLength]
+
 abbrev windowShape : Shape :=
   [batchSize, contextLength, vocabularySize]
 ```
 
-`Data.CausalLM.oneHotSample` converts a token tensor whose final axis has length
+`Data.CausalLM.tokenSample` converts a token tensor whose final axis has length
 $\mathtt{seqLen}+1$ into $(x,y)$: the input tokens, and the same window shifted by one position as
 the target. Whether the sample is batched depends on the leading shape.
 
@@ -84,22 +88,22 @@ A sample is constructed with:
 
 ```lean
 def batchSampleFromTokenIds (idsByBatch : Tensor Nat [batchSize, contextLength + 1]) :
-    Sample.Supervised Float windowShape windowShape :=
-  Data.CausalLM.oneHotSample (α := Float) [batchSize] contextLength vocabularySize
-    (idsByBatch.map byteIndex)
+    Sample.Supervised (Fin vocabularySize) tokenShape tokenShape :=
+  Data.CausalLM.tokenSample [batchSize] contextLength (idsByBatch.map byteIndex)
 ```
 
 `GPT2.samplesFromCorpus` byte-encodes the corpus once and retains the token tensor in the sample
-stream's closure. Each requested sample takes windows from that tensor, then constructs the one-hot
-inputs and shifted targets. The stream doesn't re-encode the complete text for every sample,
+stream's closure. Each requested sample takes windows from that tensor, then cuts the input ids and
+the shifted targets. The stream doesn't re-encode the complete text for every sample,
 though its window offsets and space-byte padding determine which tokens each sample contains.
 
 <a id="gpt-2"></a>
 
 ## A GPT-Style Causal Transformer
 
-`nn.CausalTransformer.oneHot` builds a GPT-style causal Transformer over one-hot tokens. The layout
-follows GPT-2: token embeddings, a stack of attention and feed-forward layers, a final LayerNorm and
+`nn.CausalTransformer.indexed` builds a GPT-style causal Transformer over token ids, a model whose
+input is an index tensor (`nn.IndexedModel`): its embedding looks the ids up as indices, on CUDA
+too, so no one-hot rows are built or multiplied. The layout follows GPT-2: token embeddings, a stack of attention and feed-forward layers, a final LayerNorm and
 an affine vocabulary head. The example uses this architecture with randomly initialized weights, not
 pretrained GPT-2 weights. The same configuration also gives the LLaMA decoder through its options
 (RMSNorm, the SwiGLU feed-forward network, rotary positions and grouped-query attention).
@@ -107,8 +111,8 @@ pretrained GPT-2 weights. The same configuration also gives the LLaMA decoder th
 The model is this Lean definition:
 
 ```lean
-def model : nn.Builder (nn.Sequential windowShape windowShape) :=
-  nn.CausalTransformer.oneHot
+def model : nn.Builder (nn.IndexedModel tokenShape windowShape (Fin vocabularySize)) :=
+  nn.CausalTransformer.indexed
     { sequenceLength := contextLength
       vocabularySize := vocabularySize
       headCount := attentionHeads
@@ -130,22 +134,28 @@ declared in the linked example source):
 let trainer := Trainer.create model <|
   { runtime with
       optimizer := optim.adam { lr := options.training.lr }
+      target := .labels tokenShape [] vocabularySize
       objective := .crossEntropy 2 }
 let trained ← trainer.train
-  (Data.fromStream samples)
+  (Data.fromIndexStream samples)
   { steps := options.training.steps
-    samplesPerStep := options.training.batchSize
+    samplesPerStep := options.training.accumulate
     cudaMemorySampleEvery := options.training.cudaMemorySampleEvery
     loadCheckpoint? := options.checkpoint.loadCheckpoint?
     saveCheckpoint? := options.checkpoint.saveCheckpoint? }
 trained.printSummary
 ```
 
-Starting from the parsed `--device` and `--seed` flags, the record update adds the optimizer and
-the loss. `.crossEntropy 2` is the cross-entropy above, along axis 2 of
-`[batchSize, contextLength, vocabularySize]`, the vocabulary axis. `TrainOptions.steps` is
+Starting from the parsed `--device` and `--seed` flags, the record update adds the optimizer, the
+target and the loss. The target is the next token ids as labels, `.labels tokenShape [] vocabularySize`,
+and `.crossEntropy 2` is the cross-entropy above, along axis 2 of
+`[batchSize, contextLength, vocabularySize]`, the vocabulary axis. The trainer's type,
+`Trainer tokenShape windowShape (.labels tokenShape [] vocabularySize) (some vocabularySize)`,
+records that its input is token ids, and `Data.fromIndexStream` builds the dataset of id samples. `TrainOptions.steps` is
 required, `samplesPerStep` is the number of dataset items whose gradients are averaged before one
-update, and `cudaMemorySampleEvery` is the number of steps between samples of the CUDA allocator.
+update (the command's `--accumulate` flag; `--batch-size` is the model's batch axis, which this
+command fixes), and `cudaMemorySampleEvery` is the number of steps between samples of the CUDA
+allocator.
 The surrounding code builds a bank of token windows from the corpus, reports predictions before and
 after training, saves checkpoints when requested, and samples text from the trained prediction
 closure.
@@ -157,6 +167,16 @@ applies the repetition penalty, and appends the sampled tokens to the prompt. `T
 selects a single token using the same options. For lower-level experiments, `Text.greedy?`,
 `Text.topk` and `Text.sample?` work on a tensor of scores (the `?` means selection can fail, for
 example if every allowed score is NaN).
+
+`Text.generate` runs the model on the whole window for every new token. A model of
+`nn.CausalTransformer` can also decode with key-value caches: `nn.CausalTransformer.Decoder.read`
+reads its trained parameter list into the records of `TorchLean.Transformer`, and
+`Decoder.decode` runs the prompt and then one position at a time, each block attending to its
+cached keys and values, while `Decoder.generate` decodes greedily. On a CPU or CUDA session the
+model and one cache per block stay off the tape. `Attention.scaledDotProductAttention_step` proves,
+at every scalar type, that the cached attention of the new rows equals the matching rows of the
+causal attention of the whole sequence, and `TorchLeanTest.Models.Decode` compares every decoded
+logit with the model's forward pass on the whole sequence.
 
 A short CUDA run trains and samples:
 
@@ -190,7 +210,8 @@ weights are used. These checks do not establish architecture identity.
 `TorchLeanExamples.Models.Sequence.Mamba` replaces attention with a recurrent state. Each token
 updates the state instead of attending to every previous token, and the model reads next-token
 scores from those states. `nn.Mamba.languageModel` is a selective Mamba-1 language model over
-one-hot tokens. Each recurrent layer uses a causal depthwise convolution, input-dependent time steps
+token ids: an embedding of the first layer's width, the layers and a vocabulary head. Each recurrent
+layer uses a causal depthwise convolution, input-dependent time steps
 and B/C vectors, learned negative state rates and a gated readout, all built from the
 differentiable operations that CPU and CUDA execution share. The layers are composed directly,
 without the normalization and residual connections of the original architecture. No theorem covers
@@ -203,23 +224,25 @@ abbrev modelConfig : nn.Mamba.Config :=
   { vocabularySize := vocabularySize
     modelWidths := [modelWidth] }
 
-abbrev inputShape : Shape := modelConfig.inputShape contextLength
+abbrev inputShape : Shape := modelConfig.tokenShape contextLength
 abbrev outputShape : Shape := modelConfig.outputShape contextLength
 
-def model : nn.Builder (nn.Sequential inputShape outputShape) :=
+def model : nn.Builder (nn.IndexedModel inputShape outputShape (Fin vocabularySize)) :=
   nn.Mamba.languageModel modelConfig contextLength
 ```
 
-The input and output shapes are `[contextLength, vocabularySize]`, so the objective is
-`.crossEntropy 1`, along the vocabulary axis, with the same trainer:
+The input is `[contextLength]` token ids and the output `[contextLength, vocabularySize]` logits, so
+the objective is `.crossEntropy 1`, along the vocabulary axis, against the next token ids, with the
+same trainer:
 
 ```lean
 let trainer := Trainer.create model <|
   { runtime with
       optimizer := optim.adam { lr := options.training.lr }
+      target := .labels inputShape [] vocabularySize
       objective := .crossEntropy 1 }
 let trained ← trainer.train
-  (Data.fromStream samples)
+  (Data.fromIndexStream samples)
   (options.training.toTrainOptions
     (enableLog := false)
     (logTitle := "Mamba text training")

@@ -187,7 +187,7 @@ def lstmModel : nn.Sequential [4, 2] [5, 2] :=
     | .cons wF (.cons bF (.cons wI (.cons bI (.cons wC (.cons bC (.cons wO (.cons bO
         (.cons initialHidden (.cons initialCell .nil))))))))) => do
         let (hiddens, (_, final)) ← Recurrent.scan (fun x state => do
-          let next ← nn.Layer.lstmCell
+          let next ← nn.Layer.lstmCell (lead := [])
             (.cons wF (.cons bF (.cons wI (.cons bI (.cons wC (.cons bC (.cons wO
               (.cons bO .nil)))))))) x state
           pure (next, next.1)) (initialHidden, initialCell) xs

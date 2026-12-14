@@ -27,8 +27,8 @@ forward. It works in three steps.
    The scalar derivative inside an entrywise map comes from the hypotheses or from the `OpDeriv`
    rules below: mathlib's `HasDerivAt` lemmas and the derivatives of the activations and pointwise
    operators of the library, tried at instance transparency, so that a rule for another function
-   fails at once. If they do not apply, the `AutogradDeriv` rules of `autograd`, which unfold
-   definitions, are tried as well. Side conditions come from the hypotheses, also with the two
+   fails at once. If they do not apply, the `AutogradDeriv` rules of `autograd`, at instance
+   transparency as well, are tried. Side conditions come from the hypotheses, also with the two
    sides of a `≠` exchanged, `ne_of_gt`, `ne_of_lt` and `positivity`, first as they are and then
    with the entries of tensor arithmetic in them computed. Since `positivity` gives no sign to a
    product of two unsigned factors, it is tried again with each `a * a` written `a ^ 2`, and then

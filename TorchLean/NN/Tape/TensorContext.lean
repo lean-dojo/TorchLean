@@ -17,8 +17,9 @@ packs. This module proves the simp lemmas for those conversions.
 
 ## Main declarations
 
-- `TensorLookup.read_ofPack`, `TensorLookup.toPack_ofPack` and `TensorLookup.ofPack_toPack`: lookups
-  of a pack read its typed selection, and the conversions are mutually inverse.
+- `TensorLookup.read_ofPack`: lookups of a pack read its typed selection. The conversions are
+  mutually inverse (`TensorLookup.toPack_ofPack` and `TensorLookup.ofPack_toPack`, in
+  `TorchLean.NN.TypedGraph.Context`, where `Contributions.dense` needs them).
 - `TensorContext.toPack_cast` and `TensorContext.toPack_push`: `toPack` turns `cast` into
   `Pack.cast` and `push` into `Pack.snoc`.
 -/
@@ -35,20 +36,6 @@ variable {α : Type} [Storage α]
 @[simp] theorem read_ofPack {shapes : List Shape} (xs : TensorPack α shapes)
     {shape : Shape} (idx : Idx shapes shape) :
     (ofPack xs).read idx = TensorPack.getIdx xs idx := rfl
-
-/-- Materializing the lookup of a pack gives the pack. -/
-@[simp] theorem toPack_ofPack {shapes : List Shape} (xs : TensorPack α shapes) :
-    (ofPack xs).toPack = xs := by
-  apply TensorPack.ext_getIdx
-  intro shape idx
-  simp only [getIdx_toPack, ofPack]
-
-/-- The lookup of a materialized reader is the reader. -/
-@[simp] theorem ofPack_toPack {shapes : List Shape} (lookup : TensorLookup α shapes) :
-    ofPack lookup.toPack = lookup := by
-  apply TensorLookup.ext
-  funext shape idx
-  exact getIdx_toPack lookup idx
 
 end TensorLookup
 

@@ -18,16 +18,22 @@ Scaled dot-product attention on CUDA buffers, composed in Lean from native produ
 softmax and masks. `Buffer.attention` returns the output and the probabilities that the backward
 pass reads, and `Buffer.attentionBackward` returns the cotangents of the queries, keys and values,
 as `Tensor.scaledDotProductAttention` and `Tensor.scaledDotProductAttentionBackward` compute them.
-`Buffer.attentionValuesBackward` is the pullback of the normalized product with a multiplier. When
-one of its contractions loses range or one of its results is not finite while the operands are
-finite, a binary32, binary64, binary16 or bfloat16 buffer gets the result recomputed on the host in
-its own format from the original operands and the saved probabilities, and an encoded buffer keeps
-the native results. These decisions are made for each matrix of the batch (each head of a
-multi-head call) from its own operands and results (`Buffer.scaledProductEach`). Under the
-reproducible product each matrix's contraction is also its own, so a matrix's results are those of
-the call over that matrix alone. Under ATen's product the contraction of the batch is the
-library's, whose rounding may depend on the other matrices of the call. Native operations,
-transfers and codecs are trust boundaries.
+`Buffer.attentionValuesBackward` is the pullback of the normalized product with a multiplier, and
+`Buffer.scoresPullback` the pullbacks of the scaled scores, which fused and composed attention
+share.
+
+Range recovery runs on the device. When one of the contractions loses range, or one of the
+pullback's results is not finite while its operands are finite, the entries of that matrix are
+recomputed exactly over the rationals and rounded once to the buffer's format (binary32, binary64,
+binary16 or bfloat16), as the host replay of the reference semantics rounds them
+(`Numeric.QuotientArithmetic.recover`), by kernels that read device flags
+(`Buffer.scaledBmmGroups`, `Buffer.attentionValuesFinish`): no flag, operand or result is read on
+the host, so a call queues its work without a device synchronization. These decisions are made
+for each matrix of the batch (each head of a multi-head call) from its own operands and results
+(`Buffer.scaledProductEach`). Under the reproducible product each matrix's contraction is also its
+own, so a matrix's results are those of the call over that matrix alone. Under ATen's product the
+contraction of the batch is the library's, whose rounding may depend on the other matrices of the
+call. Native operations, the recovery kernels, transfers and codecs are trust boundaries.
 -/
 
 @[expose] public section
@@ -36,7 +42,6 @@ namespace TorchLean
 namespace LibTorch
 
 open TorchLean.Tensor
-open FloatLib.Floats.Native (Half BFloat16)
 
 namespace Buffer
 
@@ -58,286 +63,89 @@ private def requireAttentionSize (label : String) (buffer : Buffer) (expected : 
   unless buffer.dtype == dtype do
     throw s!"attention: {label} buffer dtype mismatch"
 
-private def matrixFromArray {α : Type} [Storage α] (encode : Float → α) (values : FloatArray)
-    (offset rows columns : Nat) (transpose : Bool := false) : Tensor α [rows, columns] :=
-  Tensor.stackLeading fun row => Tensor.stackLeading fun column =>
-    Tensor.scalar <| encode <| values.get! <| offset +
-      (if transpose then column.val * rows + row.val else row.val * columns + column.val)
-
-/-- `output` followed by the `count` entries of `values` from `offset`. -/
-private def pushSlice (output values : FloatArray) (offset count : Nat) : FloatArray := Id.run do
-  let mut output := output
-  for entry in [:count] do
-    output := output.push (values.get! (offset + entry))
-  return output
-
-/-- Whether `test` holds at an entry of matrix `group` of `values`, `size` entries a matrix. -/
-private def attentionValuesBackward.isAnyInGroup (values : FloatArray) (size group : Nat)
-    (test : Float → Bool) : Bool :=
-  (List.range size).any fun entry => test (values.get! (group * size + entry))
-
-/-- `values` uploaded in `dtype` to the device `home`. -/
-private def uploadTo (home : UInt32) (values : FloatArray) (dtype : DType) : Buffer :=
-  let upload := ofFloatArray values dtype
-  if device upload == home then upload else toDevice upload home
-
-/-- The entries of `replayed` in the matrices that `flags` marks with a nonzero entry, and those of
-`ordinary` in the others, copied: `flags` has one entry for each of the `batch` matrices of `size`
-entries, so an unmarked matrix keeps the bits of `ordinary`, NaN payloads included. -/
-private def selectGroups (flags replayed ordinary : Buffer) (batch size : Nat) : Buffer :=
-  select (broadcastTo flags #[batch] #[batch, size] #[1, 0]) replayed ordinary
-
-/-- `replay` at the host scalar of a native `dtype`, with its conversions from and to `Float`, or
-`none` for an encoded buffer. -/
-@[inline] private def atScalar {γ : Type} (dtype : DType)
-    (replay : {α : Type} → [Storage α] → [Context α] → (Float → α) → (α → Float) → γ) :
-    Option γ :=
-  match dtype with
-  | .float32 => some (replay Float.toFloat32 Float32.toFloat)
-  | .float64 => some (replay id id)
-  | .float16 => some (replay Half.ofFloat Half.toFloat)
-  | .bfloat16 => some (replay BFloat16.ofFloat BFloat16.toFloat)
-  | .encoded => none
-
-private def replayBmm {α : Type} [Storage α] [Context α]
-    (encode : Float → α) (decode : α → Float) (left right ordinary : FloatArray)
-    (batch m n p : Nat) (transposeA transposeB : Bool) (scale : Float) (replay : Nat → Bool) :
-    FloatArray := Id.run do
-  let ops := (inferInstance : Numeric.QuotientArithmetic α)
-  let scaleCoefficient := (inferInstance : Numeric.QuotientArithmetic Float).encode scale
-  let mut output := FloatArray.emptyWithCapacity (batch * m * p)
-  for group in [:batch] do
-    if !replay group then
-      output := pushSlice output ordinary (group * m * p) (m * p)
-      continue
-    let a := matrixFromArray encode left (group * m * n) m n transposeA
-    let b := matrixFromArray encode right (group * n * p) n p transposeB
-    for row in List.finRange m do
-      for column in List.finRange p do
-        let previous := ordinary.get! (group * m * p + row.val * p + column.val)
-        let candidate := do
-          let coefficient ← scaleCoefficient
-          let products ← Attention.productCoefficients?
-            (fun _ : Fin 1 => a) (fun _ => b) (1 : α) row column
-          -- The buffer ABI supplies a Float64 scale even when its operands are Float32.
-          let result := Numeric.CoefficientTree.map (· * coefficient.primal) products
-          let rounded ← ops.decode result
-          pure <| if result.primal == 0 && encode previous == 0 then
-            ops.copyPrimal (encode previous) rounded else rounded
-        output := output.push (candidate.map decode |>.getD previous)
-  return output
-
-/-- The entries of the scaled product of `left` and `right` with the matrices that `replay` marks
-recomputed on the host by `replayBmm`, at the host scalar of their dtype, and the entries of
-`ordinary`, their native product, at the other matrices; `none` for an encoded format. -/
-private def replayProduct (left right ordinary : Buffer) (batch m n p : UInt32) (scale : Float)
-    (transposeA transposeB : Bool) (replay : Nat → Bool) : Option FloatArray :=
-  let a := toFloatArray left
-  let b := toFloatArray right
-  let previous := toFloatArray ordinary
-  atScalar (Buffer.dtype left) fun encode decode => replayBmm encode decode a b previous
-    batch.toNat m.toNat n.toNat p.toNat transposeA transposeB scale replay
-
-/-- Scaled batched product, replayed from the original matrices when native scaling loses range.
-
-One device flag for the whole batch gates the host transfer (`scaledBmm`). A flagged call downloads
-its original operands and replays every matrix with the reference contraction's finite-coefficient
-replay, in the buffer's actual precision, and uploads the result to the device of the native
-result. The guard is conservative: zero contractions, including exact orthogonality, can also take
-this CPU path. Nonfinite inputs retain the native result, as do encoded formats. With
-`reproducible` the contraction is the reproducible product (`scaledBmm`). -/
-@[no_expose] def scaledProduct (reproducible : Bool) (left right : Buffer) (batch m n p : UInt32)
-    (scale : Float) (transposeA transposeB : Bool := false) : Buffer :=
-  let (ordinary, recover) := scaledBmm reproducible left right batch m n p
-    (if transposeA then 1 else 0) (if transposeB then 1 else 0) scale
-  if !recover then ordinary else
-  match replayProduct left right ordinary batch m n p scale transposeA transposeB fun _ => true with
-  | some values => uploadTo (device ordinary) values (Buffer.dtype left)
-  | none => ordinary
-
-/-- `scaledProduct` with the replay decided for each matrix of the batch. A matrix is replayed from
-its original operands when its own flag is set (`scaledBmmGroups`), and the other matrices keep
-their native results, so the decision for a matrix depends only on its own operands and result.
-Under the reproducible product the result of each matrix is then that of the call over that matrix
-alone; under ATen's product the contraction of the batch is the library's, whose rounding may depend
-on the other matrices. A matrix with a nonfinite input keeps its native result, as do the matrices
-of an encoded format. Replayed matrices are uploaded to the device of the native result. -/
+/-- `scaledBmmGroups`'s product with the flagged matrices recomputed exactly on the device: the
+scaled product with the range recovery decided for each matrix of the batch. A matrix is recomputed
+from its original operands when its own flag is set, every entry the exact `scale * (left right)`
+entry rounded once, and the other matrices keep their native results, so the decision for a matrix
+depends only on its own operands and result. Under the reproducible product the result of each
+matrix is then that of the call over that matrix alone; under ATen's product the contraction of the
+batch is the library's, whose rounding may depend on the other matrices. A matrix with a nonfinite
+input keeps its native result. No flag is read on the host. -/
 @[no_expose] def scaledProductEach (reproducible : Bool) (left right : Buffer)
     (batch m n p : UInt32) (scale : Float) (transposeA transposeB : Bool := false) : Buffer :=
-  let (ordinary, flags, recover) := scaledBmmGroups reproducible left right batch m n p
-    (if transposeA then 1 else 0) (if transposeB then 1 else 0) scale
-  if !recover then ordinary else
-  let flagged := toFloatArray flags
-  match replayProduct left right ordinary batch m n p scale transposeA transposeB
-      fun group => flagged.get! group != 0 with
-  | some values =>
-    selectGroups flags (uploadTo (device ordinary) values (Buffer.dtype left)) ordinary
-      batch.toNat (m.toNat * p.toNat)
-  | none => ordinary
+  (scaledBmmGroups reproducible left right batch m n p (if transposeA then 1 else 0)
+    (if transposeB then 1 else 0) scale).1
 
-private def replaySoftmaxProduct {α : Type} [Storage α] [Context α]
-    (encode : Float → α) (decode : α → Float)
-    (weights gradient value multiplier ordinary : FloatArray) (batch rows keys width : Nat)
-    (replay : Nat → Bool) : FloatArray :=
-  Id.run do
-    let mut output := FloatArray.emptyWithCapacity (batch * rows * keys)
-    for group in [:batch] do
-      if !replay group then
-        output := pushSlice output ordinary (group * rows * keys) (rows * keys)
-        continue
-      let p := matrixFromArray encode weights (group * rows * keys) rows keys
-      let g := matrixFromArray encode gradient (group * rows * width) rows width
-      let v := matrixFromArray encode value (group * keys * width) width keys true
-      let previous := matrixFromArray encode ordinary (group * rows * keys) rows keys
-      let factor := matrixFromArray encode multiplier (group * rows * keys) rows keys
-      for row in List.finRange rows do
-        let coefficients := Attention.weightedProductCoefficients? g v factor row
-        -- The device raised the replay's conditions, a flag at depth zero.
-        let recovered := (Attention.replayVecBackwardCoefficientsRow? (p.unstack row)
-          (previous.unstack row) 1 coefficients)
-          |>.getD (previous.unstack row)
-        for column in List.finRange keys do
-          output := output.push (decode (recovered.getScalar column))
-    return output
+/-- The normalized product's local pullback, including its differentiable multiplier: the rows
+whose weights sum to zero (the fully blocked rows of softmax weights) have their upstream values
+suppressed (`attentionActive`), as in `Attention.weightedValuesBackwardSlice`; `dp = gradient
+valueᵀ` and the value cotangent `dv = (weights ⊙ multiplier)ᵀ gradient` are scaled products over
+the whole batch (`scaledBmmGroups`, `scaledProductEach`); and the score and multiplier cotangents
+and the recovery decisions are one native step (`attentionValuesFinish`, which states them): the
+centered softmax pullback of `Buffer.softmaxByRowBackward` of `dp` kept on the active rows and where
+a weight is nonzero, times the multiplier, in one pass over the scores, its dot folded in order with
+deterministic algorithms and summed by ATen otherwise, as `reduceSumAxis` sums. Each matrix of the
+batch is recovered or not on its own: a matrix whose contraction `gradient valueᵀ` loses range,
+whose pointwise factors `weights ⊙ multiplier` lose range, or whose score, value or multiplier
+cotangent has a nonfinite entry, while its weights, gradient, value and multiplier are finite, gets
+its three cotangents recomputed exactly from the saved probabilities, the multiplier, the value and
+the seed and rounded once; a matrix with a nonfinite original keeps its native `ds` and `dm` with
+their NaN payloads and the `dv` of `scaledProductEach`. The recovery is decided and computed on the
+device. With `reproducible` the contractions are the reproducible product, so a matrix's results
+are those of the call over that matrix alone; under ATen's product the contractions of the batch
+are the library's. Without `multiplierCotangent` no `dm` is computed, checked or recovered and the
+third result is an empty buffer; for weights in `[0, 1]`, such as softmax probabilities, this
+changes no decision and no `ds` or `dv`, since `dm = dp ⊙ weights` is not finite only where `dp`
+is, whose range flag already asks, or where a weight is not finite, which keeps the matrix's native
+results.
 
-private def replayWeightedProducts {α : Type} [Storage α] [Context α]
-    (encode : Float → α) (decode : α → Float)
-    (weights gradient value ordinary : FloatArray) (batch rows keys width : Nat)
-    (replay : Nat → Bool) : FloatArray :=
-  Id.run do
-    let ops := (inferInstance : Numeric.QuotientArithmetic α)
-    let mut output := FloatArray.emptyWithCapacity (batch * rows * keys)
-    for group in [:batch] do
-      if !replay group then
-        output := pushSlice output ordinary (group * rows * keys) (rows * keys)
-        continue
-      let p := matrixFromArray encode weights (group * rows * keys) rows keys
-      let g := matrixFromArray encode gradient (group * rows * width) rows width
-      let v := matrixFromArray encode value (group * keys * width) width keys true
-      for row in List.finRange rows do
-        for column in List.finRange keys do
-          let previous := ordinary.get! (group * rows * keys + row.val * keys + column.val)
-          let recovered := do
-            let coefficient ← Attention.weightedProductCoefficients? g v p row column
-            let candidate ← ops.decode coefficient
-            pure <| if coefficient.primal == 0 && encode previous == 0 then
-              ops.copyPrimal (encode previous) candidate else candidate
-          output := output.push (recovered.map decode |>.getD previous)
-    return output
-
-private def replayValueProducts {α : Type} [Storage α] [Context α]
-    (encode : Float → α) (decode : α → Float)
-    (weights multiplier gradient ordinary : FloatArray) (batch rows keys width : Nat)
-    (replay : Nat → Bool) : FloatArray := Id.run do
-  let ops := (inferInstance : Numeric.QuotientArithmetic α)
-  let mut output := FloatArray.emptyWithCapacity (batch * keys * width)
-  for group in [:batch] do
-    if !replay group then
-      output := pushSlice output ordinary (group * keys * width) (keys * width)
-      continue
-    let p := matrixFromArray encode weights (group * rows * keys) rows keys
-    let m := matrixFromArray encode multiplier (group * rows * keys) rows keys
-    let g := matrixFromArray encode gradient (group * rows * width) rows width
-    for key in List.finRange keys do
-      for column in List.finRange width do
-        let previous := ordinary.get! (group * keys * width + key.val * width + column.val)
-        let recovered := do
-          let coefficient ← Attention.weightedValueCoefficients? p m g key column
-          let candidate ← ops.decode coefficient
-          pure <| if coefficient.primal == 0 && encode previous == 0 then
-            ops.copyPrimal (encode previous) candidate else candidate
-        output := output.push (recovered.map decode |>.getD previous)
-  return output
-
-/-- Whether `buffer` has an infinite or NaN entry: an entry times zero is a NaN exactly at such an
-entry (`∞ * 0` and `NaN * 0` are NaNs, a finite entry gives a zero), so their sum is a NaN exactly
-then. -/
-private def hasNonfinite (buffer : Buffer) : Bool :=
-  if buffer.size == 0 then false else
-    let zeros := Buffer.scale buffer 0.0
-    let total := reduceSumAxis zeros #[buffer.size.toNat] 0
-    let observed := toFloatArray total
-    (observed.get! 0).isNaN
-
-/-- The normalized product's local pullback, including its differentiable multiplier.
-Recovery uses the actual saved probabilities and retains the original contraction through the
-multiplier. The scalar-product guard also checks the pointwise factors, requiring a device-flag
-synchronization in addition to the output-finiteness checks. Fully blocked rows suppress their
-upstream values, as in `Attention.weightedValuesBackwardSlice`. Each matrix of the batch is
-recovered or not on its own: from its own range flags, factor flags and results, and a matrix with
-a nonfinite original keeps its native `ds` and `dm` with their NaN payloads and the `dv` of
-`scaledProductEach`, which reads the weights, the multiplier and the seed but not the value and
-replays the matrix on the host when those operands ask for it. With `reproducible`
-the contractions are the reproducible product, so a matrix's results are those of the call over that
-matrix alone; under ATen's product the contractions of the batch are the library's. -/
+The multiplier `none` is the multiplier one, as for attention without a multiplier
+(`Tensor.scaledDotProductAttentionBackward` with `weights := none`): no buffer of ones is made or
+read, `weights ⊙ 1` and `dp ⊙ 1` are the operands themselves, and no `dm` is computed. A product
+with one is exact, and a checked product whose value is its operand has the operand's own range
+flags (`Numeric.NativeFormat.mulWithFlags_of_mul_eq`), so the decisions, the native results and
+the recovered results are those of a buffer of ones, without one product per score entry. -/
 @[no_expose] def attentionValuesBackward (reproducible : Bool)
-    (weights value multiplier gradient : Buffer) (batch rows keys width : UInt32) :
+    (weights value : Buffer) (multiplier : Option Buffer) (gradient : Buffer)
+    (batch rows keys width : UInt32) (multiplierCotangent : Bool := true) :
     Buffer × Buffer × Buffer :=
-  let queries := (batch * rows).toNat
-  let active := reduceSumAxis weights #[queries, keys.toNat] 1
-  let activeColumns := broadcastTo active #[queries] #[queries, width.toNat] #[1, 0]
-  let gradient := Buffer.mask gradient activeColumns
-  let (dp, rangeFlags, rangeLoss) :=
-    scaledBmmGroups reproducible gradient value batch rows width keys 0 1 1
-  let activeScores := broadcastTo active #[queries] #[queries, keys.toNat] #[1, 0]
-  let dp := Buffer.mask dp activeScores
-  let (_, factorFlags, multiplierLoss) :=
-    scaledBmmGroups reproducible weights multiplier weights.size 1 1 1 0 0 1
-  let mixed := Buffer.mul weights multiplier
+  let (gradient, active) := attentionActive weights gradient (batch * rows) keys width
+  let (dp, rangeFlags) :=
+    scaledBmmGroups reproducible gradient value batch rows width keys 0 1 1 (recover := false)
+  let mixed := multiplier.elim weights (Buffer.mul weights)
   let dv :=
     scaledProductEach reproducible mixed gradient batch keys rows width 1 (transposeA := true)
-  let allowed := Buffer.mask dp weights
-  let dm := Buffer.mul dp weights
-  let weighted := Buffer.mul allowed multiplier
-  let ds := Buffer.softmaxByRowBackward weights weighted (batch * rows) keys
-  let recover := rangeLoss || multiplierLoss || hasNonfinite ds || hasNonfinite dm ||
-    hasNonfinite dv
-  if !recover then (ds, dv, dm) else
-    let p := toFloatArray weights
-    let g := toFloatArray gradient
-    let v := toFloatArray value
-    let factor := toFloatArray multiplier
-    let dsValues := toFloatArray ds
-    let dmValues := toFloatArray dm
-    let dvValues := toFloatArray dv
-    let range := if rangeLoss then toFloatArray rangeFlags else FloatArray.empty
-    let factorRange := if multiplierLoss then toFloatArray factorFlags else FloatArray.empty
-    let (rows, keys, width) := (rows.toNat, keys.toNat, width.toNat)
-    let scores := rows * keys
-    let nonfinite (x : Float) := !x.isFinite
-    -- Matrix `group` is recovered when one of its flags or results asks for it and its originals
-    -- are finite.
-    let asks (group : Nat) : Bool :=
-      let isNonfiniteIn (values : FloatArray) (size : Nat) :=
-        attentionValuesBackward.isAnyInGroup values size group nonfinite
-      ((rangeLoss && range.get! group != 0) ||
-          (multiplierLoss &&
-            attentionValuesBackward.isAnyInGroup factorRange scores group (· != 0)) ||
-          isNonfiniteIn dsValues scores || isNonfiniteIn dmValues scores ||
-          isNonfiniteIn dvValues (keys * width)) &&
-        !(isNonfiniteIn p scores || isNonfiniteIn g (rows * width) ||
-          isNonfiniteIn v (keys * width) || isNonfiniteIn factor scores)
-    let marks := (Array.range batch.toNat).map asks
-    let replay (group : Nat) := marks[group]?.getD false
-    let dtype := Buffer.dtype weights
-    if !marks.any id then (ds, dv, dm) else
-    let result := atScalar dtype fun encode decode =>
-      (replaySoftmaxProduct encode decode p g v factor dsValues batch.toNat rows keys width replay,
-       replayWeightedProducts encode decode p g v dmValues batch.toNat rows keys width replay,
-       replayValueProducts encode decode p factor g dvValues batch.toNat rows keys width replay)
-    match result with
-    | some (dsReplayed, dmReplayed, dvReplayed) =>
-      let upload (values : FloatArray) := uploadTo (device ds) values dtype
-      let flags := upload (FloatArray.mk (marks.map fun mark => if mark then 1 else 0))
-      (selectGroups flags (upload dsReplayed) ds batch.toNat scores,
-        selectGroups flags (upload dvReplayed) dv batch.toNat (keys * width),
-        selectGroups flags (upload dmReplayed) dm batch.toNat scores)
-    | none => (ds, dv, dm)
+  attentionValuesFinish weights gradient value (multiplier.getD (zerosLike weights 0)) dp dv
+    rangeFlags active batch rows keys width (multiplierCotangent && multiplier.isSome)
+
+/-- The pullbacks of the scaled scores `scale * Q Kᵀ` of `batch` matrices of `rows` queries and
+`keys` keys of width `depth`, at the score cotangent `seed`, those that `query` and `key` ask for:
+the query cotangent `scale * seed K` and the key cotangent `scale * seedᵀ Q`, each a scaled product
+over the whole batch with its range recovery (`scaledProductEach`), reading `seed`, `K` and `Q` as
+stored, with no transposed copy. Asked for both, they are one call (`scaledBmmPair`), which forms
+the scaled seed of a split scale and the seed's range checks once for both. A cotangent not asked
+for is an empty buffer. Fused and composed attention take their query and key cotangents from it,
+so at the same `seed` they compute the same products on the same layouts and get the same query
+and key cotangents, bit for bit, in every dtype. Their other gradients need not agree in their
+bits: the fused node sums the three projections' input cotangents as `(dxQ + dxK) + dxV`, where
+the tape adds the projections' pullbacks in the reverse order of their nodes. -/
+@[no_expose] def scoresPullback (reproducible : Bool) (Q K seed : Buffer)
+    (batch rows keys depth : UInt32) (scale : Float) (query key : Bool := true) :
+    Buffer × Buffer :=
+  match query, key with
+  | true, true => scaledBmmPair reproducible seed K Q batch rows keys depth depth scale
+  | true, false =>
+    (scaledProductEach reproducible seed K batch rows keys depth scale, zerosLike seed 0)
+  | false, true =>
+    (zerosLike seed 0,
+      scaledProductEach reproducible seed Q batch keys rows depth scale (transposeA := true))
+  | false, false => (zerosLike seed 0, zerosLike seed 0)
 
 /--
 Compose scaled dot-product attention from numerical buffer operations.
 
-Inputs have shape `(batch, n, d)`, and an optional `(batch, n, n)` mask marks allowed entries.
+Inputs have shape `(batch, n, d)`, and an optional mask marks allowed entries: `(batch, n, n)`,
+or one `(n, n)` mask that every matrix of the batch reads in place.
 Returns the output and saved probabilities. The caller owns both buffers and keeps Q/K/V and
 probabilities alive until backward. Blocked probabilities and the probabilities of a fully blocked
 row are zero. The output multiplies them by `V` as `Tensor.scaledDotProductAttention` does, so a
@@ -350,7 +158,8 @@ reproducible product.
   for (label, buffer) in #[("Q", Q), ("K", K), ("V", V)] do
     requireAttentionSize label buffer values (Buffer.dtype Q)
   if let some allowed := mask then
-    requireAttentionSize "mask" allowed scores (Buffer.dtype Q)
+    requireAttentionSize "mask" allowed (if allowed.size == n * n then n * n else scores)
+      (Buffer.dtype Q)
   -- Only an empty batch returns early: at `d = 0` every score is zero, and an unmasked row of
   -- probabilities is `1 / n`.
   if rows == 0 then
@@ -363,12 +172,14 @@ reproducible product.
 /--
 Attention's local VJP, composed in Lean from the saved probabilities and numerical primitives as
 `Tensor.scaledDotProductAttentionBackward` without a multiplier: `attentionValuesBackward` with the
-multiplier one gives the score cotangent `dS` and `dV = Pᵀ dOut`, then `dQ = scale * dS K` and
-`dK = scale * dSᵀ Q`. A fully blocked row's cotangent is suppressed, as in
-`Attention.weightedValuesBackwardSlice`, so it adds nothing to `dV` and its score cotangent is zero.
-Range loss in a contraction replays it from the original operands and the saved probabilities. All
-arguments are borrowed. Native operations, transfers, and codecs are trust boundaries. With
-`reproducible` the products are the reproducible product.
+multiplier one (`none`, no buffer of ones) gives the score cotangent `dS` and `dV = Pᵀ dOut`, then
+`scoresPullback` gives `dQ = scale * dS K` and `dK = scale * dSᵀ Q`. A fully blocked row's
+cotangent is suppressed, as in `Attention.weightedValuesBackwardSlice`, so it adds nothing to `dV`
+and its score cotangent is zero.
+Range loss in a contraction is recovered on the device from the original operands and the saved
+probabilities, entry by entry exact and rounded once. All arguments are borrowed. Native operations,
+the recovery kernels, transfers, and codecs are trust boundaries. With `reproducible` the products
+are the reproducible product.
 -/
 @[no_expose] def attentionBackward (reproducible : Bool) (Q K V probabilities dOut : Buffer)
     (batch n d : UInt32) (scale : Float) : Except String (Buffer × Buffer × Buffer) := do
@@ -378,10 +189,8 @@ arguments are borrowed. Native operations, transfers, and codecs are trust bound
   requireAttentionSize "probabilities" probabilities scores (Buffer.dtype Q)
   if values == 0 then
     return (zerosLike Q values, zerosLike Q values, zerosLike Q values)
-  let (ds, dv, _) :=
-    attentionValuesBackward reproducible probabilities V (onesLike probabilities) dOut batch n n d
-  let dq := scaledProductEach reproducible ds K batch n n d scale
-  let dk := scaledProductEach reproducible ds Q batch n n d scale (transposeA := true)
+  let (ds, dv, _) := attentionValuesBackward reproducible probabilities V none dOut batch n n d
+  let (dq, dk) := scoresPullback reproducible Q K ds batch n n d scale
   pure (dq, dk, dv)
 
 end Buffer

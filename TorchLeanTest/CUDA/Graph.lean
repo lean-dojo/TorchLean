@@ -45,7 +45,10 @@ or with the CPU rule is exact in binary32.
   node) behind two leading axes, with and without a bias; the three functional poolings (one
   pooling node each) without a prefix and behind two leading axes, one of them empty; and
   `nn.functional.convTranspose` (one `Op.convTranspose` node whose batch axis is the prefix)
-  without a prefix, behind two leading axes and behind an empty prefix.
+  without a prefix, behind two leading axes and behind an empty prefix. Strides of `2^32` along
+  axes of one window or one input entry and dilations of `2^32` along kernel axes of one cell, in
+  the convolution, the transposed convolution and the max and average pools in floor and ceil
+  mode, match the CPU session too (the entries clamp them where they are not read).
 * Batch normalization with running statistics (NaN where the variance is NaN or below `-epsilon`,
   as in torch) and `detach`, in graphs and on the tape, where `x + detach x` sends the gradient
   through the first use only.
@@ -265,7 +268,7 @@ def checkEdges : IO Unit := do
   let (t, result) ← LibTorch.Tape.apply t "layer_norm"
     (.layerNorm (lead := [2]) (normalized := [12]) (x := [2, 12])
       (Shape.size_vector _).symm (Shape.size_vector _).symm rfl)
-    (xId, gammaId, betaId, Tensor.scalar (1 / 64 : Float), ()) (pure .float32)
+    (xId, gammaId, betaId, .data (Tensor.scalar (1 / 64 : Float)), ()) (pure .float32)
   let (id, ()) ← IO.ofExcept result
   let some expected := t.getValue? id | throw <| IO.userError "graph: no layer_norm node"
   let expected ← LibTorch.Buffer.toFloatArrayIO expected.buffer
@@ -455,7 +458,7 @@ def compareLayerOp (tag : String) {k s y : Shape} {c : Nat}
   let bT : Tensor Float biasShape := Tensor.ofCoordFn fun i => b (Shape.Coord.toList biasShape i)
   let xT : Tensor Float s := Tensor.ofCoordFn fun i => x (Shape.Coord.toList s i)
   let cpu : Result (Array (Array Float)) := do
-    let t : Tape (SomeTensor Float) := .empty
+    let t : Tape (Tape.Value Float) := .empty
     let (t, kId) := Tape.leaf (t := t) (.ofTensor wT)
     let (t, bId) := Tape.leaf (t := t) (.ofTensor bT)
     let (t, xId) := Tape.leaf (t := t) (.ofTensor xT)
@@ -465,7 +468,7 @@ def compareLayerOp (tag : String) {k s y : Shape} {c : Nat}
     let some dk := grads[kId]? | throw "no CPU weight gradient"
     let some db := grads[bId]? | throw "no CPU bias gradient"
     let some dx := grads[xId]? | throw "no CPU input gradient"
-    pure (#[y, dk, db, dx].map fun v => Tensor.toArray v.tensor)
+    pure (#[y, dk, db, dx].map fun v => Tensor.toArray v.toSomeTensor.tensor)
   let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
   let upload := fun (sh : Shape) (t : FloatArray) => do
     pure ({ shape := sh, buffer := ← LibTorch.Buffer.ofFloatArrayIO t } :
@@ -551,11 +554,13 @@ def checkEagerConv : IO Unit := do
 /-- `nn.functional.convTranspose` from two channels to three (window `3 × 2`, stride `(1, 2)`,
 padding `(1, 0)`) on `4 × 5` inputs without a prefix, behind `[2, 3]` and behind `[2, 0]`, on a CPU
 session and on a CUDA session, which records it as one `Op.convTranspose` node whose batch axis is
-the prefix and runs the batch sample by sample. The value and the kernel, bias and input gradients
-for the cotangent of the value itself are equal bit for bit: the entries are small integers, so
-every sum is exact, and without samples the kernel and bias gradients are `+0`. The native
-transposed convolution takes no output padding, so with the output padding `(0, 1)` the CUDA
-session rejects the node at kernel selection, which the CPU session computes. -/
+the prefix and runs the batch in one native call. The value and the kernel, bias and input
+gradients for the cotangent of the value itself are equal bit for bit: the entries are small
+integers, so every sum is exact, and without samples the kernel and bias gradients are `+0`. The
+same holds behind `[2, 3]` with the output padding `(0, 1)`, and for a second geometry with every
+attribute the native call takes: four input channels in two groups to six output channels, window
+`3 × 2`, stride `(2, 1)`, padding `(2, 0)` before and `(1, 1)` after, dilation `(1, 2)` and output
+padding `(1, 0)`, behind `[]` and `[2, 3]`. -/
 def checkEagerConvTranspose : IO Unit := do
   let window : Shape.Window 2 := { kernel := ![3, 2], stride := ![1, 2], padLow := ![1, 0] }
   let inSpatial : Tensor Nat [2] := Tensor.from (#[4, 5] : Array Nat)
@@ -584,12 +589,39 @@ def checkEagerConvTranspose : IO Unit := do
       assertFloatArrayEq s!"eager transposed conv behind {lead}: {what}"
         (FloatArray.mk cuda[j]!) (FloatArray.mk cpu[j]!)
   let padded : Fin 2 → Nat := ![0, 1]
-  let _ ← run [2, 3] padded .cpu
-  match ← (run [2, 3] padded .cuda).toBaseIO with
-  | .ok _ => throw <| IO.userError "eager transposed conv with output padding ran on CUDA"
-  | .error e =>
-    unless (toString e).startsWith "torch: kernel selection failed for `convTranspose`" do
-      throw e
+  let cpu ← run [2, 3] padded .cpu
+  let cuda ← run [2, 3] padded .cuda
+  for (what, j) in [("value", 0), ("kernel pullback", 1), ("bias pullback", 2),
+      ("input pullback", 3)] do
+    assertFloatArrayEq s!"eager transposed conv with output padding: {what}"
+      (FloatArray.mk cuda[j]!) (FloatArray.mk cpu[j]!)
+  let general : Shape.Window 2 :=
+    { kernel := ![3, 2], stride := ![2, 1], padLow := ![2, 0], padHigh := ![1, 1],
+      dilation := ![1, 2] }
+  let runGeneral := fun (lead : Shape) (device : Backend.Device) => do
+    let session ← Session.create (α := Float) { backend := .maintained device }
+    let w ← session.input (Tensor.ofCoordFn (s := 4 :: 3 :: List.ofFn general.kernel)
+      fun i => mix 16 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let b ← session.input (Tensor.ofCoordFn (s := [6]) fun i => mix 17 (Shape.Coord.toList _ i))
+      (requiresGrad := true)
+    let x ← session.input (Tensor.ofCoordFn (s := lead ++ (4 :: Tensor.to inSpatial (List Nat)))
+      fun i => mix 18 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let y ← (nn.functional.convTranspose (m := SessionM Float) (α := Float)
+      (leadingShape := lead) (inSpatial := inSpatial) general x w (some b) (groups := 2)
+      (outputPadding := ![1, 0])).run session
+    let value ← session.getValue y
+    let grads ← session.backwardDenseAll y value
+    pure #[Tensor.toArray value,
+      Tensor.toArray (← Session.grad grads w),
+      Tensor.toArray (← Session.grad grads b),
+      Tensor.toArray (← Session.grad grads x)]
+  for lead in [[], [2, 3]] do
+    let cpu ← runGeneral lead .cpu
+    let cuda ← runGeneral lead .cuda
+    for (what, j) in [("value", 0), ("kernel pullback", 1), ("bias pullback", 2),
+        ("input pullback", 3)] do
+      assertFloatArrayEq s!"eager grouped, dilated, padded transposed conv behind {lead}: {what}"
+        (FloatArray.mk cuda[j]!) (FloatArray.mk cpu[j]!)
 
 /-- `nn.functional.pool` at `.max` and at `.avg true`, and `smoothMaxPool` (at `temp = 4`), windows
 `3 × 2`, stride `(2, 1)` and padding `(1, 0)`, on two `4 × 5` channels without a prefix, behind
@@ -630,6 +662,61 @@ def checkEagerPools : IO Unit := do
           unless cuda[j]!.size == cpu[j]!.size &&
               (cuda[j]!.zip cpu[j]!).all fun (a, e) => Harness.isClose a e 1e-12 1e-12 do
             throw <| IO.userError s!"{label}: {cuda[j]!} against the CPU's {cpu[j]!}"
+
+/-- Strides of `2^32` along axes of one window or of one input entry and dilations of `2^32` along
+kernel axes of one cell, which the CUDA entries clamp before their native calls (`windowed`,
+`transposedWindowed`): `nn.functional.conv`, `nn.functional.convTranspose` with output padding `1`,
+and max and average pools in floor and ceil mode, on a CPU session and on a CUDA session, values and
+pullbacks equal: no entry refuses them ("dimension does not fit in UInt32"). -/
+def checkWideAttributes : IO Unit := do
+  let wide := 2 ^ 32
+  let window : Shape.Window 2 := { kernel := ![3, 1], stride := ![wide, 1], dilation := ![1, wide] }
+  let inSpatial : Tensor Nat [2] := Tensor.from (#[4, 5] : Array Nat)
+  let same := fun (label : String) (cpu cuda : Array (Array Float)) => do
+    for (what, j) in [("value", 0), ("input pullback", 1)] do
+      unless cuda[j]!.size == cpu[j]!.size &&
+          (cuda[j]!.zip cpu[j]!).all fun (a, e) => Harness.isClose a e 1e-12 1e-12 do
+        throw <| IO.userError s!"{label}: {what}: CUDA {cuda[j]!} against the CPU's {cpu[j]!}"
+  let conv := fun (device : Backend.Device) => do
+    let session ← Session.create (α := Float) { backend := .maintained device }
+    let w ← session.input (Tensor.ofCoordFn (s := 3 :: 2 :: List.ofFn window.kernel)
+      fun i => mix 60 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let x ← session.input (Tensor.ofCoordFn (s := [] ++ (2 :: Tensor.to inSpatial (List Nat)))
+      fun i => mix 61 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let y ← (nn.functional.conv (m := SessionM Float) (α := Float) (leadingShape := [])
+      (inSpatial := inSpatial) window x w none 1 (by decide)).run session
+    let value ← session.getValue y
+    let grads ← session.backwardDenseAll y value
+    pure #[Tensor.toArray value, Tensor.toArray (← Session.grad grads x)]
+  same "conv with stride 2^32 and dilation 2^32" (← conv .cpu) (← conv .cuda)
+  let transposed : Shape.Window 2 :=
+    { kernel := ![2, 1], stride := ![wide, 1], dilation := ![1, wide] }
+  let single : Tensor Nat [2] := Tensor.from (#[1, 5] : Array Nat)
+  let convT := fun (device : Backend.Device) => do
+    let session ← Session.create (α := Float) { backend := .maintained device }
+    let w ← session.input (Tensor.ofCoordFn (s := 2 :: 3 :: List.ofFn transposed.kernel)
+      fun i => mix 62 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let x ← session.input (Tensor.ofCoordFn (s := [] ++ (2 :: Tensor.to single (List Nat)))
+      fun i => mix 63 (Shape.Coord.toList _ i)) (requiresGrad := true)
+    let y ← (nn.functional.convTranspose (m := SessionM Float) (α := Float) (leadingShape := [])
+      (inSpatial := single) transposed x w (outputPadding := ![1, 0])).run session
+    let value ← session.getValue y
+    let grads ← session.backwardDenseAll y value
+    pure #[Tensor.toArray value, Tensor.toArray (← Session.grad grads x)]
+  same "transposed conv with stride 2^32 and dilation 2^32" (← convT .cpu) (← convT .cuda)
+  for ceilMode in [false, true] do
+    for (name, op) in [("max", Tensor.PoolOp.max), ("average", Tensor.PoolOp.avg true)] do
+      let pool := fun (device : Backend.Device) => do
+        let session ← Session.create (α := Float) { backend := .maintained device }
+        let x ← session.input (Tensor.ofCoordFn (s := [] ++ (2 :: Tensor.to inSpatial (List Nat)))
+          fun i => mix 64 (Shape.Coord.toList _ i)) (requiresGrad := true)
+        let y ← (nn.functional.pool (m := SessionM Float) (α := Float) (leadingShape := [])
+          (inSpatial := inSpatial) op window x ceilMode).run session
+        let value ← session.getValue y
+        let grads ← session.backwardDenseAll y value
+        pure #[Tensor.toArray value, Tensor.toArray (← Session.grad grads x)]
+      same s!"{name} pool with stride 2^32 and dilation 2^32, ceil mode {ceilMode}"
+        (← pool .cpu) (← pool .cuda)
 
 /-- `nn.functional.linear` behind `[2, 3]`, with a bias and without one, on a CPU session and on a
 CUDA session, which records it as one `Op.linear` node at that prefix. The values and the weight,
@@ -685,7 +772,8 @@ def bnDenominator : Array Float := #[2, 1, 4]
 /-- Batch normalization of `[2, 3]` along axis 1 with these running statistics and epsilon `1`,
 in a graph and on the tape, against the hand-computed value and input, scale and bias pullbacks.
 A NaN running variance, and one below `-1`, give NaN in their channels and leave the other channel
-unchanged. -/
+unchanged. Running statistics that are tape nodes, as a layer's buffers are, give the same value
+with no byte downloaded, and so does the Huber loss of a target that is a tape node. -/
 def checkBatchNormRunning : IO Unit := do
   let x : Array Float := #[3, 4, 8, -1, -3, -4]
   let normalized := Array.ofFn fun i : Fin 6 =>
@@ -716,8 +804,9 @@ def checkBatchNormRunning : IO Unit := do
   let (t, betaId) := Tape.leaf t (← buffer [3] bnBeta)
   let (t, result) ← LibTorch.Tape.apply t "batch_norm"
     (.batchNormRunning (s := [2, 3]) ⟨1, by decide⟩)
-    (xId, gammaId, betaId, (Tensor.from (#[1, -1, 0] : Array Float) : Tensor Float [3]),
-      (Tensor.from (#[3, 0, 15] : Array Float) : Tensor Float [3]), Tensor.scalar 1, ())
+    (xId, gammaId, betaId, .data (Tensor.from (#[1, -1, 0] : Array Float) : Tensor Float [3]),
+      .data (Tensor.from (#[3, 0, 15] : Array Float) : Tensor Float [3]),
+      .data (Tensor.scalar 1), ())
     (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "tape: no batch_norm node"
@@ -739,8 +828,9 @@ def checkBatchNormRunning : IO Unit := do
   -- The root of a NaN and of `-5 + 1` is NaN.
   let (t, result) ← LibTorch.Tape.apply t "batch_norm"
     (.batchNormRunning (s := [2, 3]) ⟨1, by decide⟩)
-    (xId, gammaId, betaId, (Tensor.from (#[1, -1, 0] : Array Float) : Tensor Float [3]),
-      (Tensor.from (#[0 / 0, -5, 15] : Array Float) : Tensor Float [3]), Tensor.scalar 1, ())
+    (xId, gammaId, betaId, .data (Tensor.from (#[1, -1, 0] : Array Float) : Tensor Float [3]),
+      .data (Tensor.from (#[0 / 0, -5, 15] : Array Float) : Tensor Float [3]),
+      .data (Tensor.scalar 1), ())
     (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "tape: no NaN batch_norm node"
@@ -748,14 +838,50 @@ def checkBatchNormRunning : IO Unit := do
   unless [0, 1, 3, 4].all (fun i => (got.get! i).isNaN) &&
       [2, 5].all (fun i => got.get! i == expected[i]!) do
     throw <| IO.userError s!"tape: a NaN running variance gave {got}"
+  -- The statistics as tape nodes are read on the device.
+  let (t, meanId) := Tape.leaf t (← buffer [3] runningMean)
+  let (t, varId) := Tape.leaf t (← buffer [3] #[3, 0, 15])
+  let downloaded ← LibTorch.nativeCounter .downloadBytes
+  let (t, result) ← LibTorch.Tape.apply t "batch_norm"
+    (.batchNormRunning (s := [2, 3]) ⟨1, by decide⟩)
+    (xId, gammaId, betaId, .ref meanId, .ref varId, .data (Tensor.scalar 1), ()) (pure .float32)
+  let downloads := (← LibTorch.nativeCounter .downloadBytes) - downloaded
+  let (y, ()) ← IO.ofExcept result
+  let some value := t.getValue? y | throw <| IO.userError "tape: no batch_norm node"
+  assertFloatArrayEq "tape: batch_norm with running statistics on the tape"
+    (← LibTorch.Buffer.toFloatArrayIO value.buffer) (FloatArray.mk expected)
+  unless downloads == 0 do
+    throw <| IO.userError s!"tape: batch_norm read its running statistics on the host \
+      ({downloads} bytes)"
+  -- The Huber loss of a target node, against the same target as host data.
+  -- The bytes the entry itself downloads, and the loss read afterwards.
+  let huber := fun (t : Tape LibTorch.SomeBuffer)
+      (target : Port.FrozenArg (fun _ => Nat) (Tensor Float ·) [3]) => do
+    let downloaded ← LibTorch.nativeCounter .downloadBytes
+    let (t, result) ← LibTorch.Tape.apply t "huber" (.huberLoss (s := [3]) .mean)
+      (gammaId, target, .data (Tensor.scalar 1), ()) (pure .float32)
+    let downloads := (← LibTorch.nativeCounter .downloadBytes) - downloaded
+    let (y, ()) ← IO.ofExcept result
+    let some value := t.getValue? y | throw <| IO.userError "tape: no huber node"
+    pure (t, ← LibTorch.Buffer.toFloatArrayIO value.buffer, downloads)
+  let (t, onHost, _) ←
+    huber t (.data (Tensor.from (#[1, -1, 0] : Array Float) : Tensor Float [3]))
+  let (_, onDevice, downloads) ← huber t (.ref meanId)
+  unless onDevice.data == onHost.data && downloads == 0 do
+    throw <| IO.userError s!"tape: the Huber loss of a target node gives {onDevice} with \
+      {downloads} bytes downloaded, against {onHost}"
 
 /-- Batch normalization with batch statistics along `dim`, on the CPU tape by the rule of
-`Op.batchNorm` and on the CUDA tape by its entry, which moves the axis to the front and back
-around the channel-first node: the value and the input, scale and bias pullbacks for the cotangent
-of the value itself are equal. Channel `k` has its entries at `1 + k ∓ 2 ^ (k % 2)` by the parity
-of the other coordinates, half of them on each side when some other extent is even. With a
-power-of-two count per channel and epsilon `0`, every result is exact in binary32. -/
-def compareBatchNorm {s : Shape} (dim : Fin s.rank) : IO Unit := do
+`Op.batchNorm` and on the CUDA tape by its entry, one node that normalizes the channels along
+`dim` in place (`Buffer.batchNormRows`, and `Buffer.batchNormRescaled` for the rows that take the
+rescaled steps): the value and the input, scale and bias pullbacks for the cotangent of the value
+itself are equal. Channel `k` has its entries at `1 + k ∓ 2 ^ (k % 2)` by the parity of the other
+coordinates, half of them on each side when some other extent is even, times `magnitude k` (one by
+default). With a power-of-two count per channel and epsilon `0`, every result is exact in
+binary32. Returns the host reads (`LibTorch.NativeCounter.hostReads`) of the CUDA node's forward
+and backward. -/
+def compareBatchNorm {s : Shape} (dim : Fin s.rank) (magnitude : Nat → Float := fun _ => 1) :
+    IO Nat := do
   let tag := s!"batch_norm along axis {dim.val} of {s}"
   let c := s.extent dim
   let op := Op.batchNorm dim
@@ -763,44 +889,56 @@ def compareBatchNorm {s : Shape} (dim : Fin s.rank) : IO Unit := do
     let cs := Shape.Coord.toList s i
     let k := cs[dim.val]!
     let side : Float := if (cs.foldl (· + ·) 0 - k) % 2 = 0 then -1 else 1
-    Float.ofNat (1 + k) + side * Float.ofNat (2 ^ (k % 2))
+    magnitude k * (Float.ofNat (1 + k) + side * Float.ofNat (2 ^ (k % 2)))
   let gammaT : Tensor Float [c] :=
     Tensor.ofCoordFn fun i => Float.ofNat ((Shape.Coord.toList [c] i)[0]! % 3 + 1)
   let betaT : Tensor Float [c] :=
     Tensor.ofCoordFn fun i => Float.ofNat (Shape.Coord.toList [c] i)[0]! - 1
   let cpu : Result (Array (Array Float)) := do
-    let t : Tape (SomeTensor Float) := .empty
+    let t : Tape (Tape.Value Float) := .empty
     let (t, xId) := Tape.leaf (t := t) (.ofTensor xT)
     let (t, gammaId) := Tape.leaf (t := t) (.ofTensor gammaT)
     let (t, betaId) := Tape.leaf (t := t) (.ofTensor betaT)
-    let (t, yId, ()) ← Tape.apply t "batch_norm" op (xId, gammaId, betaId, Tensor.scalar 0, ())
+    let (t, yId, ()) ← Tape.apply t "batch_norm" op
+      (xId, gammaId, betaId, .data (Tensor.scalar 0), ())
     let some y := t.getValue? yId | throw "no CPU batch_norm value"
     let grads ← Tape.backwardDenseAll t yId y
     let some dx := grads[xId]? | throw "no CPU input gradient"
     let some dGamma := grads[gammaId]? | throw "no CPU scale gradient"
     let some dBeta := grads[betaId]? | throw "no CPU bias gradient"
-    pure (#[y, dx, dGamma, dBeta].map fun v => Tensor.toArray v.tensor)
+    pure (#[y, dx, dGamma, dBeta].map fun v => Tensor.toArray v.toSomeTensor.tensor)
   let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
   let (t, xId) := Tape.leaf .empty (← buffer s (Tensor.toArray xT))
   let (t, gammaId) := Tape.leaf t (← buffer [c] (Tensor.toArray gammaT))
   let (t, betaId) := Tape.leaf t (← buffer [c] (Tensor.toArray betaT))
+  let before ← LibTorch.nativeCounter .hostReads
   let (t, result) ← LibTorch.Tape.apply t "batch_norm" op
-    (xId, gammaId, betaId, Tensor.scalar 0, ()) (pure .float32)
+    (xId, gammaId, betaId, .data (Tensor.scalar 0), ()) (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA node"
+  let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
+  let reads := (← LibTorch.nativeCounter .hostReads) - before
   assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buffer)
     (FloatArray.mk expected[0]!)
-  let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
   for (id, what, j) in [(xId, "input", 1), (gammaId, "scale", 2), (betaId, "bias", 3)] do
     let some g := grads[id]? | throw <| IO.userError s!"{tag}: no {what} gradient"
     assertFloatArrayEq s!"{tag}: {what} pullback"
       (← LibTorch.Buffer.toFloatArrayIO g.buffer) (FloatArray.mk expected[j]!)
+  pure reads
 
-/-- `compareBatchNorm` along each axis of `[2, 4, 2]`. -/
+/-- `compareBatchNorm` along each axis of `[2, 4, 2]`; and along axis 1 of `[2, 2, 4]` with
+channel 0 at `2^125` times the default entries, whose channel sum overflows binary32, so its rows
+take the rescaled steps: every value and pullback is the CPU rule's, and no call reads the device
+on the host (before, each training-mode forward read one range flag). -/
 def checkBatchNormAxes : IO Unit := do
-  compareBatchNorm (s := [2, 4, 2]) ⟨0, by decide⟩
-  compareBatchNorm (s := [2, 4, 2]) ⟨1, by decide⟩
-  compareBatchNorm (s := [2, 4, 2]) ⟨2, by decide⟩
+  let mut reads := 0
+  reads := reads + (← compareBatchNorm (s := [2, 4, 2]) ⟨0, by decide⟩)
+  reads := reads + (← compareBatchNorm (s := [2, 4, 2]) ⟨1, by decide⟩)
+  reads := reads + (← compareBatchNorm (s := [2, 4, 2]) ⟨2, by decide⟩)
+  reads := reads + (← compareBatchNorm (s := [2, 2, 4]) ⟨1, by decide⟩
+    (magnitude := fun k => if k == 0 then Float.scaleB 1 125 else 1))
+  unless reads == 0 do
+    throw <| IO.userError s!"batch_norm read the device {reads} times on the host"
 
 /-- `detach` returns its parent's values in a graph, and on the tape its node borrows the parent's
 buffer and needs no gradient. -/
@@ -924,7 +1062,7 @@ def ofScaledMatmul (scale : Port) : IR.Graph :=
 
 /-- The entries of a node's only output when it is a Boolean value. -/
 def boolsOf : Option (List IR.Resident) → Option (Array Bool)
-  | some [⟨⟨.bool, _⟩, t⟩] => some (Tensor.toArray t)
+  | some [⟨⟨.bool, _⟩, .data t⟩] => some (Tensor.toArray t)
   | _ => none
 
 /-- The operator runner's ports: a frozen scale supplied on the host, the same scale supplied as a
@@ -943,7 +1081,7 @@ def checkResidentPaths : IO Unit := do
   let expected := FloatArray.mk <| Array.ofFn fun i : Fin 4 =>
     0.5 * (List.range 3).foldl (fun acc j => acc + a[i.val / 2 * 3 + j]! * b[j * 2 + i.val % 2]!) 0
   for (tag, scale, supplied) in [("frozen scale on the host", Port.frozen [],
-        (⟨⟨.frozen, []⟩, Tensor.scalar 0.5⟩ : IR.Resident)),
+        (⟨⟨.frozen, []⟩, .data (Tensor.scalar 0.5)⟩ : IR.Resident)),
       ("value buffer read at a frozen input", Port.frozen [], valueOf [] half.buffer),
       ("value input feeding a frozen port", Port.value [], valueOf [] half.buffer)] do
     let values ← (ofScaledMatmul scale).runBuffers (α := Float32) {}
@@ -963,15 +1101,17 @@ def checkResidentPaths : IO Unit := do
   let booleans : IR.Graph :=
     { nodes := #[.input 0 (.bool [2]), .const (.bool [2])], outputs := #[⟨0, 0⟩, ⟨1, 0⟩] }
   let values ← booleans.runBuffers (α := Float32)
-    { const? := fun j => if j = 1 then some ⟨.bool [2], mask⟩ else none } #[⟨⟨.bool, [2]⟩, flags⟩]
+    { const? := fun j => if j = 1 then some ⟨.bool [2], mask⟩ else none }
+    #[⟨⟨.bool, [2]⟩, .data flags⟩]
   unless boolsOf values[0]? == some #[false, true] && boolsOf values[1]? == some #[true, false] do
     throw <| IO.userError "operator graph: Boolean values changed"
   expectRefusal "host tensor for a value input" (ofScaledMatmul (.value []))
-    {} #[valueOf [2, 3] xa.buffer, valueOf [3, 2] xb.buffer, ⟨⟨.frozen, []⟩, Tensor.scalar 0.5⟩]
+    {} #[valueOf [2, 3] xa.buffer, valueOf [3, 2] xb.buffer,
+      ⟨⟨.frozen, []⟩, .data (Tensor.scalar 0.5)⟩]
     "where"
   expectRefusal "frozen node feeding a value port"
     { nodes := #[.input 0 (.frozen [3]), .op ⟨_, _, Op.relu (s := [3])⟩ #[⟨0, 0⟩]],
-      outputs := #[] } {} #[⟨⟨.frozen, [3]⟩, Tensor.full [3] 1⟩] "does not accept"
+      outputs := #[] } {} #[⟨⟨.frozen, [3]⟩, .data (Tensor.full [3] 1)⟩] "does not accept"
   expectRefusal "detached node feeding a value port"
     { nodes := #[.input 0 (.detached [3]), .op ⟨_, _, Op.relu (s := [3])⟩ #[⟨0, 0⟩]],
       outputs := #[] } {} #[⟨⟨.detached, [3]⟩, x.buffer⟩] "does not accept"
@@ -1102,7 +1242,7 @@ def layerNormOnTape {s : Shape} (op : Op [.value s, .value [4], .value [4], .fro
   let (t, gammaId) := leaf t (← buffer [4] #[0.5, 1, 1.5, 2])
   let (t, betaId) := leaf t (← buffer [4] #[-1, 0, 1, 2])
   let (t, result) ← LibTorch.Tape.apply t "layer_norm" op
-    (xId, gammaId, betaId, Tensor.scalar (1 / 64 : Float), ()) (pure .float32)
+    (xId, gammaId, betaId, .data (Tensor.scalar (1 / 64 : Float)), ()) (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError "tape: no layer_norm node"
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
@@ -1112,64 +1252,33 @@ def layerNormOnTape {s : Shape} (op : Op [.value s, .value [4], .value [4], .fro
     out := out.push g.buffer
   pure out
 
-/-- The two-input operator `op` (a matrix product or a concatenation) of `a` and `b` (functions of
-the index with small integer values) on the CPU tape by its rule and on the CUDA tape by its entry:
-the value and both pullbacks for the cotangent of the value itself are equal. -/
-def compareProduct (tag : String) {sa sb so : Shape}
-    (op : Op [.value sa, .value sb] [.value so]) (a b : List Nat → Float) : IO Unit := do
+/-- The operator `op` (a matrix product, a scaled one or a concatenation) of `a` and `b` (functions
+of the index with small integer values), with the further arguments `more` (the frozen scale of a
+scaled product), on the CPU tape by its rule and on the CUDA tape by its entry: the value and both
+pullbacks for the cotangent of the value itself are equal. -/
+def compareProduct (tag : String) {sa sb so : Shape} {rest : List Port}
+    (op : Op (.value sa :: .value sb :: rest) [.value so]) (a b : List Nat → Float)
+    (more : Tape.Args (Tensor Float ·) rest) : IO Unit := do
   let aT : Tensor Float sa := Tensor.ofCoordFn fun i => a (Shape.Coord.toList sa i)
   let bT : Tensor Float sb := Tensor.ofCoordFn fun i => b (Shape.Coord.toList sb i)
   let cpu : Result (Array (Array Float)) := do
-    let t : Tape (SomeTensor Float) := .empty
+    let t : Tape (Tape.Value Float) := .empty
     let (t, aId) := Tape.leaf (t := t) (.ofTensor aT)
     let (t, bId) := Tape.leaf (t := t) (.ofTensor bT)
-    let (t, yId, ()) ← Tape.apply t tag op (aId, bId, ())
+    let (t, yId, ()) ← Tape.apply t tag op (aId, bId, more)
     let some y := t.getValue? yId | throw "no CPU value"
     let grads ← Tape.backwardDenseAll t yId y
     let some da := grads[aId]? | throw "no CPU left gradient"
     let some db := grads[bId]? | throw "no CPU right gradient"
-    pure (#[y, da, db].map fun v => Tensor.toArray v.tensor)
+    pure (#[y, da, db].map fun v => Tensor.toArray v.toSomeTensor.tensor)
   let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
   let leaf := Tape.leaf (V := LibTorch.SomeBuffer)
   let (t, aId) := leaf .empty (← buffer sa (Tensor.toArray aT))
   let (t, bId) := leaf t (← buffer sb (Tensor.toArray bT))
-  let (t, result) ← LibTorch.Tape.apply t tag op (aId, bId, ())
+  let (t, result) ← LibTorch.Tape.apply t tag op (aId, bId, more)
     (pure .float32)
   let (y, ()) ← IO.ofExcept result
   let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA value"
-  assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buffer)
-    (FloatArray.mk expected[0]!)
-  let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
-  for (id, what, j) in [(aId, "left", 1), (bId, "right", 2)] do
-    let some g := grads[id]? | throw <| IO.userError s!"{tag}: no {what} gradient"
-    assertFloatArrayEq s!"{tag}: {what} pullback"
-      (← LibTorch.Buffer.toFloatArrayIO g.buffer) (FloatArray.mk expected[j]!)
-
-/-- The scaled matrix product `op` of `a` and `b` with the scale `0.5`, as `compareProduct`. -/
-def compareScaledProduct (tag : String) {sa sb so : Shape}
-    (op : Op [.value sa, .value sb, .frozen []] [.value so]) (a b : List Nat → Float) :
-    IO Unit := do
-  let aT : Tensor Float sa := Tensor.ofCoordFn fun i => a (Shape.Coord.toList sa i)
-  let bT : Tensor Float sb := Tensor.ofCoordFn fun i => b (Shape.Coord.toList sb i)
-  let scale : Tensor Float [] := Tensor.scalar 0.5
-  let cpu : Result (Array (Array Float)) := do
-    let t : Tape (SomeTensor Float) := .empty
-    let (t, aId) := Tape.leaf (t := t) (.ofTensor aT)
-    let (t, bId) := Tape.leaf (t := t) (.ofTensor bT)
-    let (t, yId, ()) ← Tape.apply t "scaled_matmul" op (aId, bId, scale, ())
-    let some y := t.getValue? yId | throw "no CPU product"
-    let grads ← Tape.backwardDenseAll t yId y
-    let some da := grads[aId]? | throw "no CPU left gradient"
-    let some db := grads[bId]? | throw "no CPU right gradient"
-    pure (#[y, da, db].map fun v => Tensor.toArray v.tensor)
-  let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
-  let leaf := Tape.leaf (V := LibTorch.SomeBuffer)
-  let (t, aId) := leaf .empty (← buffer sa (Tensor.toArray aT))
-  let (t, bId) := leaf t (← buffer sb (Tensor.toArray bT))
-  let (t, result) ← LibTorch.Tape.apply t "scaled_matmul" op (aId, bId, scale, ())
-    (pure .float32)
-  let (y, ()) ← IO.ofExcept result
-  let some value := t.getValue? y | throw <| IO.userError s!"{tag}: no CUDA product"
   assertFloatArrayEq s!"{tag}: value" (← LibTorch.Buffer.toFloatArrayIO value.buffer)
     (FloatArray.mk expected[0]!)
   let grads ← IO.ofExcept (Tape.backwardDenseAll t y value)
@@ -1235,25 +1344,28 @@ def checkGeneralEntries : IO Unit := do
     throw <| IO.userError "tape: layer_norm of a vector differs from the matrix entry"
   compareProduct "matmul vector-batch" (Op.matmul (batchA := []) (batchB := [2]) (batch := [2])
     (m := 1) (n := 3) (p := 4) true false (fun _ => rfl) (fun h => nomatch h) (by decide)
-    (Shape.CanBroadcastTo.refl [2])) (mix 13) (mix 14)
+    (Shape.CanBroadcastTo.refl [2])) (mix 13) (mix 14) ()
   compareProduct "matmul batch-vector" (Op.matmul (batchA := [2]) (batchB := []) (batch := [2])
     (m := 2) (n := 3) (p := 1) false true (fun h => nomatch h) (fun _ => rfl)
-    (Shape.CanBroadcastTo.refl [2]) (by decide)) (mix 15) (mix 16)
+    (Shape.CanBroadcastTo.refl [2]) (by decide)) (mix 15) (mix 16) ()
   compareProduct "matmul vector-vector" (Op.matmul (batchA := []) (batchB := []) (batch := [])
     (m := 1) (n := 3) (p := 1) true true (fun _ => rfl) (fun _ => rfl)
-    (Shape.CanBroadcastTo.refl []) (Shape.CanBroadcastTo.refl [])) (mix 17) (mix 18)
+    (Shape.CanBroadcastTo.refl []) (Shape.CanBroadcastTo.refl [])) (mix 17) (mix 18) ()
   compareProduct "matmul broadcast vectors-batch" (Op.matmul (batchA := [1]) (batchB := [3])
     (batch := [3]) (m := 1) (n := 2) (p := 4) true false (fun _ => rfl) (fun h => nomatch h)
-    (by decide) (Shape.CanBroadcastTo.refl [3])) (mix 25) (mix 26)
-  compareScaledProduct "scaled matmul vector-batch" (Op.scaledMatmul (batchA := [])
+    (by decide) (Shape.CanBroadcastTo.refl [3])) (mix 25) (mix 26) ()
+  compareProduct "scaled matmul vector-batch" (Op.scaledMatmul (batchA := [])
     (batchB := [2]) (batch := [2]) (m := 1) (n := 3) (p := 4) true false (fun _ => rfl)
     (fun h => nomatch h) (by decide) (Shape.CanBroadcastTo.refl [2])) (mix 27) (mix 28)
-  compareScaledProduct "scaled matmul batch-broadcast vectors" (Op.scaledMatmul (batchA := [2])
+      (.data (Tensor.scalar 0.5), ())
+  compareProduct "scaled matmul batch-broadcast vectors" (Op.scaledMatmul (batchA := [2])
     (batchB := [1]) (batch := [2]) (m := 2) (n := 3) (p := 1) false true (fun h => nomatch h)
     (fun _ => rfl) (Shape.CanBroadcastTo.refl [2]) (by decide)) (mix 29) (mix 30)
-  compareScaledProduct "scaled matmul vector-vector" (Op.scaledMatmul (batchA := [])
+      (.data (Tensor.scalar 0.5), ())
+  compareProduct "scaled matmul vector-vector" (Op.scaledMatmul (batchA := [])
     (batchB := []) (batch := []) (m := 1) (n := 3) (p := 1) true true (fun _ => rfl)
     (fun _ => rfl) (Shape.CanBroadcastTo.refl []) (Shape.CanBroadcastTo.refl [])) (mix 34) (mix 35)
+      (.data (Tensor.scalar 0.5), ())
   let dims : Shape.ConvDims [2, 4, 5] [2, 2, 2] 1 := Shape.ConvDims.channelsFirst rfl
   compareLayerOp "conv behind [1, 2]" (Op.conv dims (fun _ => 2) (fun _ => 1)
     (fun _ => 0) (fun _ => 2) 2 (lead := [1, 2]) (by decide) rfl rfl (by decide)) (mix 19) (mix 20)
@@ -1313,11 +1425,11 @@ def checkGeneralEntries : IO Unit := do
 axis and along the last axis (the transposed path of the CUDA entry) against the CPU rule. -/
 def checkCatAgainstRule : IO Unit := do
   compareProduct "cat axis 0" (sa := [2, 3]) (sb := [1, 3]) (so := [3, 3])
-    (Op.cat (s := [0, 3]) ⟨0, by decide⟩ [2, 1]) (mix 36) (mix 37)
+    (Op.cat (s := [0, 3]) ⟨0, by decide⟩ [2, 1]) (mix 36) (mix 37) ()
   compareProduct "cat axis 1" (sa := [2, 2, 3]) (sb := [2, 1, 3]) (so := [2, 3, 3])
-    (Op.cat (s := [2, 0, 3]) ⟨1, by decide⟩ [2, 1]) (mix 38) (mix 39)
+    (Op.cat (s := [2, 0, 3]) ⟨1, by decide⟩ [2, 1]) (mix 38) (mix 39) ()
   compareProduct "cat last axis" (sa := [2, 3, 1]) (sb := [2, 3, 2]) (so := [2, 3, 3])
-    (Op.cat (s := [2, 3, 0]) ⟨2, by decide⟩ [1, 2]) (mix 40) (mix 41)
+    (Op.cat (s := [2, 3, 0]) ⟨2, by decide⟩ [1, 2]) (mix 40) (mix 41) ()
 
 /-- The tape after the matrix product `op` of leaves of `iota` at their shapes, with the names of
 its nodes and the live bytes its forward pass adds. -/
@@ -1365,7 +1477,7 @@ def checkProductBroadcasts : IO Unit := do
       throw <| IO.userError s!"tape: matmul {tag} kept {live} live bytes, not {bytes}"
   compareProduct "matmul batch-batch" (Op.matmul (batchA := [2]) (batchB := [2]) (batch := [2])
     (m := 3) (n := 4) (p := 2) false false (fun h => nomatch h) (fun h => nomatch h)
-    (Shape.CanBroadcastTo.refl [2]) (Shape.CanBroadcastTo.refl [2])) (mix 36) (mix 37)
+    (Shape.CanBroadcastTo.refl [2]) (Shape.CanBroadcastTo.refl [2])) (mix 36) (mix 37) ()
   let x ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk (iota 6))
   let before ← LibTorch.MemoryStats.read
   let same ← IO.lazyPure fun _ =>
@@ -1390,13 +1502,13 @@ def compareBroadcast (tag : String) {s t : Shape} (dims : Fin s.rank → Fin t.r
   let op : Op [.value s] [.value t] := .broadcast dims h
   let xT : Tensor Float s := Tensor.ofCoordFn fun i => x (Shape.Coord.toList s i)
   let cpu : Result (Array (Array Float)) := do
-    let tape : Tape (SomeTensor Float) := .empty
+    let tape : Tape (Tape.Value Float) := .empty
     let (tape, xId) := Tape.leaf (t := tape) (.ofTensor xT)
     let (tape, yId, ()) ← Tape.apply tape "broadcast" op (xId, ())
     let some y := tape.getValue? yId | throw "no CPU broadcast"
     let grads ← Tape.backwardDenseAll tape yId y
     let some dx := grads[xId]? | throw "no CPU gradient"
-    pure (#[y, dx].map fun v => Tensor.toArray v.tensor)
+    pure (#[y, dx].map fun v => Tensor.toArray v.toSomeTensor.tensor)
   let expected ← IO.ofExcept (cpu.mapError fun e => s!"{tag}: CPU rule: {e}")
   let (tape, xId) := Tape.leaf (V := LibTorch.SomeBuffer) .empty (← buffer s (Tensor.toArray xT))
   let (tape, result) ← LibTorch.Tape.apply tape "broadcast" op (xId, ()) (pure .float32)
@@ -1641,7 +1753,7 @@ def refusals : List (String × String) :=
         let extent := 2 ^ 32 - 1
         let empty ← LibTorch.Buffer.ofFloatArrayIO (FloatArray.mk #[])
         pure (LibTorch.Buffer.maxPool empty #[extent, extent, extent] #[1, 1, 1] #[1, 1, 1]
-          #[0, 0, 0] 0)
+          #[0, 0, 0] #[0, 0, 0] #[1, 1, 1] 0 0)
     | other => throw <| IO.userError s!"unknown graph probe {other}"
   discard <| LibTorch.Buffer.toEncodedIO result
   throw <| IO.userError s!"graph probe {name} returned"
@@ -1663,6 +1775,7 @@ def run : IO Unit := do
   checkEagerConvTranspose
   checkEagerLinear
   checkEagerPools
+  checkWideAttributes
   checkConvMalformed
   checkBatchNormRunning
   checkBatchNormAxes

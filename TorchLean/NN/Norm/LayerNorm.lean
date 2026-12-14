@@ -79,22 +79,22 @@ def graphFDerivAtOfDomain
       ∀ i : Fin (Shape.size [m]),
         0 < CtxVec.get (Γ := contextShapes m n ++ varianceSavedShapes m n) (s := [m])
           (idxVarEps (m := m) (n := n))
-          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := varianceSavedShapes m n)
+          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (varianceSavedShapes m n))
             (graphVarEps (m := m) (n := n) ε).toData () xV) i)
     (hStdNe0 :
       ∀ i : Fin (Shape.size [m]),
         CtxVec.get (Γ := contextShapes m n ++ stdSavedShapes m n) (s := [m])
             (idxStd (m := m) (n := n))
-          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n)
+          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (stdSavedShapes m n))
             (graphStd (m := m) (n := n) ε).toData () xV) i ≠ 0) :
-    Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+    Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
       (graph (m := m) (n := n) ε).toData () xV := by
   classical
   -- The nodes up to the epsilon-shifted variance (`varianceSavedShapes`).
-  have hEmpty : Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := [])
+  have hEmpty : Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := .nil)
       (.nil) () xV := PUnit.unit
   have hMean :
-      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := [[m]])
+      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := [[m]]ₛ)
         (graphMean (m := m) (n := n)).toData () xV := by
     refine ⟨hEmpty, ?_⟩
     exact
@@ -102,32 +102,32 @@ def graphFDerivAtOfDomain
         (cert := fun v δ => And.imp_left DifferentiableAt.hasFDerivAt
           (Op.mean_backward_eq_adjoint (s := [m, n]) [⟨1, Nat.one_lt_two⟩] false .leftFold
             (Tensor.ReduceOrder.covers_leftFold _) v δ))).at
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := []) (.nil) () xV)
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := .nil) (.nil) () xV)
   have hMeanBroadcast :
-      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := [[m], [m, n]])
+      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := [[m], [m, n]]ₛ)
         (graphMeanBroadcast (m := m) (n := n)).toData () xV := by
     refine ⟨hMean, ?_⟩
     exact
       (Tape.NodeData.FDerivCorrect.ofArm (CtxVec.getTensorCLM (idxMean (m := m) (n := n)))
         (cert := fun v δ => And.imp_left DifferentiableAt.hasFDerivAt
           (Op.broadcast_backward_eq_adjoint _ (Shape.eraseIdx_broadcastDims [m, n] 1) v δ))).at
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m]])
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m]]ₛ)
           (graphMean (m := m) (n := n)).toData () xV)
   have hCentered :
-      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := [[m], [m, n], [m, n]])
+      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := [[m], [m, n], [m, n]]ₛ)
         (graphCentered (m := m) (n := n)).toData () xV := by
     refine ⟨hMeanBroadcast, ?_⟩
     exact
       (Tape.NodeData.FDerivCorrect.ofArm
         ((WithLp.prodContinuousLinearEquiv 2 ℝ _ _).symm.toContinuousLinearMap.comp
-          ((CtxVec.getTensorCLM (idxX (m := m) (n := n) (ss := [[m], [m, n]]))).prod
+          ((CtxVec.getTensorCLM (idxX (m := m) (n := n) (ss := [[m], [m, n]]ₛ))).prod
             (CtxVec.getTensorCLM (idxMeanBroadcast (m := m) (n := n)))))
         (cert := fun p δ => Op.sub_prod_backward_eq_adjoint p.fst p.snd δ)).at
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m], [m, n]])
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m], [m, n]]ₛ)
           (graphMeanBroadcast (m := m) (n := n)).toData () xV)
   have hCenteredSq :
       Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n)
-        (ss := [[m], [m, n], [m, n], [m, n]])
+        (ss := [[m], [m, n], [m, n], [m, n]]ₛ)
         (graphCenteredSq (m := m) (n := n)).toData () xV := by
     refine ⟨hCentered, ?_⟩
     exact
@@ -136,11 +136,11 @@ def graphFDerivAtOfDomain
           ((CtxVec.getTensorCLM (idxCentered (m := m) (n := n))).prod
             (CtxVec.getTensorCLM (idxCentered (m := m) (n := n)))))
         (cert := fun p δ => Op.mul_prod_backward_eq_adjoint p.fst p.snd δ)).at
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m], [m, n], [m, n]])
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := [[m], [m, n], [m, n]]ₛ)
           (graphCentered (m := m) (n := n)).toData () xV)
   have hVar :
       Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n)
-        (ss := [[m], [m, n], [m, n], [m, n], [m]])
+        (ss := [[m], [m, n], [m, n], [m, n], [m]]ₛ)
         (graphVar (m := m) (n := n)).toData () xV := by
     refine ⟨hCenteredSq, ?_⟩
     exact
@@ -149,35 +149,35 @@ def graphFDerivAtOfDomain
           (Op.mean_backward_eq_adjoint (s := [m, n]) [⟨1, Nat.one_lt_two⟩] false .leftFold
             (Tensor.ReduceOrder.covers_leftFold _) v δ))).at
         (Tape.GraphData.evalVec (Γ := contextShapes m n)
-          (ss := [[m], [m, n], [m, n], [m, n]])
+          (ss := [[m], [m, n], [m, n], [m, n]]ₛ)
           (graphCenteredSq (m := m) (n := n)).toData () xV)
   have hVarEps :
-      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := varianceSavedShapes m n)
+      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := (varianceSavedShapes m n))
         (graphVarEps (m := m) (n := n) ε).toData () xV := by
     refine ⟨hVar, ?_⟩
     have hderiv : Tape.NodeData.FDerivCorrect (nodeVarEps (m := m) (n := n) ε).toNodeData () :=
       elemwiseFDeriv
-        (Γ := contextShapes m n ++ [[m], [m, n], [m, n], [m, n], [m]])
+        (Γ := contextShapes m n ++ [[m], [m, n], [m, n], [m, n], [m]]ₛ)
         (s := [m]) (idx := idxVar (m := m) (n := n))
         (f := fun z => z + ε) (f' := fun _ => 1) (hf := fun z => (hasDerivAt_id z).add_const ε)
     exact
       Tape.NodeData.FDerivCorrect.at hderiv
         (Tape.GraphData.evalVec (Γ := contextShapes m n)
-          (ss := [[m], [m, n], [m, n], [m, n], [m]])
+          (ss := [[m], [m, n], [m, n], [m, n], [m]]ₛ)
           (graphVar (m := m) (n := n)).toData () xV)
 
   -- The `std` node (`stdSavedShapes`).
   have hStd :
-      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := stdSavedShapes m n)
+      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := (stdSavedShapes m n))
         (graphStd (m := m) (n := n) ε).toData () xV := by
     refine ⟨hVarEps, ?_⟩
     have hStdAt :
         Tape.NodeData.FDerivCorrectAt (nodeStd (m := m) (n := n)).toNodeData ()
-          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := varianceSavedShapes m n)
+          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (varianceSavedShapes m n))
             (graphVarEps (m := m) (n := n) ε).toData () xV) :=
       Tape.NodeData.FDerivCorrectAt.ofArm (Γ := contextShapes m n ++ varianceSavedShapes m n)
         (CtxVec.getTensorCLM (idxVarEps (m := m) (n := n)))
-        (xV := Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := varianceSavedShapes m n)
+        (xV := Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (varianceSavedShapes m n))
           (graphVarEps (m := m) (n := n) ε).toData () xV)
         (cert := fun δ => Op.sqrt_backward_eq_adjoint _ δ
           ((CtxVec.forall_getTensorCLM_iff (P := (· ≠ 0))).2 fun i => (hVarEpsPos i).ne'))
@@ -185,16 +185,17 @@ def graphFDerivAtOfDomain
 
   -- The `inv_std` node.
   have hInvStd :
-      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := stdSavedShapes m n ++ [[m]])
+      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := ((stdSavedShapes m n).append
+        [[m]]))
         (graphInvStd (m := m) (n := n) ε).toData () xV := by
     refine ⟨hStd, ?_⟩
     have hInvAt :
         Tape.NodeData.FDerivCorrectAt (nodeInvStd (m := m) (n := n)).toNodeData ()
-          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n)
+          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (stdSavedShapes m n))
             (graphStd (m := m) (n := n) ε).toData () xV) :=
       Tape.NodeData.FDerivCorrectAt.ofArm (Γ := contextShapes m n ++ stdSavedShapes m n)
         (CtxVec.getTensorCLM (idxStd (m := m) (n := n)))
-        (xV := Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n)
+        (xV := Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (stdSavedShapes m n))
           (graphStd (m := m) (n := n) ε).toData () xV)
         (cert := fun δ => Op.reciprocal_backward_eq_adjoint _ δ
           ((CtxVec.forall_getTensorCLM_iff (P := (· ≠ 0))).2 hStdNe0))
@@ -203,20 +204,20 @@ def graphFDerivAtOfDomain
   -- The `inv_std_b` node.
   have hInvStdBroadcast :
       Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n)
-          (ss := stdSavedShapes m n ++ [[m], [m, n]])
+          (ss := ((stdSavedShapes m n).append [[m], [m, n]]))
         (graphInvStdBroadcast (m := m) (n := n) ε).toData () xV := by
     refine ⟨hInvStd, ?_⟩
     exact
       (Tape.NodeData.FDerivCorrect.ofArm (CtxVec.getTensorCLM (idxInvStd (m := m) (n := n)))
         (cert := fun v δ => And.imp_left DifferentiableAt.hasFDerivAt
           (Op.broadcast_backward_eq_adjoint _ (Shape.eraseIdx_broadcastDims [m, n] 1) v δ))).at
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n ++ [[m]])
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := ((stdSavedShapes m n).append [[m]]))
           (graphInvStd (m := m) (n := n) ε).toData () xV)
 
   -- The `normalized` node.
   have hNormalized :
       Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n]]))
         (graphNormalized (m := m) (n := n) ε).toData () xV := by
     refine ⟨hInvStdBroadcast, ?_⟩
     exact
@@ -225,29 +226,30 @@ def graphFDerivAtOfDomain
           ((CtxVec.getTensorCLM (idxCenteredForNorm (m := m) (n := n))).prod
             (CtxVec.getTensorCLM (idxInvStdBroadcast (m := m) (n := n)))))
         (cert := fun p δ => Op.mul_prod_backward_eq_adjoint p.fst p.snd δ)).at
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n ++ [[m], [m, n]])
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := ((stdSavedShapes m n).append [[m],
+          [m, n]]))
           (graphInvStdBroadcast (m := m) (n := n) ε).toData () xV)
 
   -- The `gamma_b` node.
   have hGammaBroadcast :
       Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]]))
         (graphGammaBroadcast (m := m) (n := n) ε).toData () xV := by
     refine ⟨hNormalized, ?_⟩
     exact
       (Tape.NodeData.FDerivCorrect.ofArm
         (CtxVec.getTensorCLM
-          (idxGamma (m := m) (n := n) (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n]])))
+          (idxGamma (m := m) (n := n) (ss := (stdSavedShapes m n).append [[m], [m, n], [m, n]])))
         (cert := fun v δ => And.imp_left DifferentiableAt.hasFDerivAt
           (Op.broadcast_backward_eq_adjoint _ (Shape.eraseIdx_broadcastDims [m, n] 0) v δ))).at
         (Tape.GraphData.evalVec (Γ := contextShapes m n)
-          (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n]])
+          (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n]]))
           (graphNormalized (m := m) (n := n) ε).toData () xV)
 
   -- The `scaled` node.
   have hScaled :
       Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n]]))
         (graphScaled (m := m) (n := n) ε).toData () xV := by
     refine ⟨hGammaBroadcast, ?_⟩
     exact
@@ -257,24 +259,24 @@ def graphFDerivAtOfDomain
             (CtxVec.getTensorCLM (idxGammaBroadcast (m := m) (n := n)))))
         (cert := fun p δ => Op.mul_prod_backward_eq_adjoint p.fst p.snd δ)).at
         (Tape.GraphData.evalVec (Γ := contextShapes m n)
-          (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n]])
+          (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n]]))
           (graphGammaBroadcast (m := m) (n := n) ε).toData () xV)
 
   -- The `beta_b` node.
   have hBetaBroadcast :
       Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
         (graphBetaBroadcast (m := m) (n := n) ε).toData () xV := by
     refine ⟨hScaled, ?_⟩
     exact
       (Tape.NodeData.FDerivCorrect.ofArm
         (CtxVec.getTensorCLM
           (idxBeta (m := m) (n := n)
-            (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]])))
+            (ss := (stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n]])))
         (cert := fun v δ => And.imp_left DifferentiableAt.hasFDerivAt
           (Op.broadcast_backward_eq_adjoint _ (Shape.eraseIdx_broadcastDims [m, n] 0) v δ))).at
         (Tape.GraphData.evalVec (Γ := contextShapes m n)
-          (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n]])
+          (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n]]))
           (graphScaled (m := m) (n := n) ε).toData () xV)
 
   -- The output node `y`.
@@ -286,13 +288,13 @@ def graphFDerivAtOfDomain
           (CtxVec.getTensorCLM (idxBetaBroadcast (m := m) (n := n)))))
       (cert := fun p δ => Op.add_prod_backward_eq_adjoint p.fst p.snd δ)).at
       (Tape.GraphData.evalVec (Γ := contextShapes m n)
-        (ss := stdSavedShapes m n ++ [[m], [m, n], [m, n], [m, n], [m, n], [m, n]])
+        (ss := ((stdSavedShapes m n).append [[m], [m, n], [m, n], [m, n], [m, n], [m, n]]))
         (graphBetaBroadcast (m := m) (n := n) ε).toData () xV)
 
 /-- Pointwise proof that `graph` satisfies `Tape.GraphData.FDerivCorrectAt` whenever `0 < ε`. -/
 def graphFDerivAt
     {m n : Nat} (ε : ℝ) (xV : CtxVec (contextShapes m n)) (hε : 0 < ε) :
-    Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+    Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
       (graph (m := m) (n := n) ε).toData () xV :=
   graphFDerivAtOfDomain (m := m) (n := n) ε xV
     (varEps_pos_of_eps_pos hε xV) (std_ne_zero_of_eps_pos hε xV)
@@ -312,24 +314,24 @@ theorem backprop_eq_fderiv_of_domain
       ∀ i : Fin (Shape.size [m]),
         0 < CtxVec.get (Γ := contextShapes m n ++ varianceSavedShapes m n) (s := [m])
           (idxVarEps (m := m) (n := n))
-          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := varianceSavedShapes m n)
+          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (varianceSavedShapes m n))
             (graphVarEps (m := m) (n := n) ε).toData () xV) i)
     (hStdNe0 :
       ∀ i : Fin (Shape.size [m]),
         CtxVec.get (Γ := contextShapes m n ++ stdSavedShapes m n) (s := [m])
             (idxStd (m := m) (n := n))
-          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := stdSavedShapes m n)
+          (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (stdSavedShapes m n))
             (graphStd (m := m) (n := n) ε).toData () xV) i ≠ 0) :
-    Tape.GraphData.backpropVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+    Tape.GraphData.backpropVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
       (graph (m := m) (n := n) ε).toData () xV seedV
       =
     (fderiv ℝ
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
           (graph (m := m) (n := n) ε).toData ())
         xV).adjoint seedV := by
   classical
   have hg :
-      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+      Tape.GraphData.FDerivCorrectAt (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
         (graph (m := m) (n := n) ε).toData () xV :=
     graphFDerivAtOfDomain (m := m) (n := n) ε xV hVarEpsPos hStdNe0
   exact
@@ -342,11 +344,11 @@ theorem backprop_eq_fderiv
     {m n : Nat} (ε : ℝ)
     (xV : CtxVec (contextShapes m n))
     (seedV : CtxVec (contextShapes m n ++ LayerNorm.savedShapes m n)) (hε : 0 < ε) :
-    Tape.GraphData.backpropVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+    Tape.GraphData.backpropVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
       (graph (m := m) (n := n) ε).toData () xV seedV
       =
     (fderiv ℝ
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
           (graph (m := m) (n := n) ε).toData ())
         xV).adjoint seedV :=
   Tape.Graph.backpropVec_eq_fderiv (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
@@ -505,7 +507,7 @@ the packed inputs. -/
 theorem outputCLM_evalVec_graph {m n : Nat} (hn : 0 < n) (ε : ℝ)
     (xV : CtxVec (contextShapes m n)) :
     outputCLM (m := m) (n := n)
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
           (graph (m := m) (n := n) ε).toData () xV) =
       forwardVec ε xV := by
   rw [forwardVec_eq_valY hn, outputCLM, CtxVec.getCLM_apply, get_idxY]
@@ -524,7 +526,7 @@ applied to `δ`: `Tape.Graph.backpropVec_single_eq_fderiv` with the output block
 `outputCLM_evalVec_graph`. -/
 theorem backprop_eq_fderiv_forwardVec {m n : Nat} (hn : 0 < n)
     {ε : ℝ} (hε : 0 < ε) (xV : CtxVec (contextShapes m n)) (δ : Vec (Shape.size [m, n])) :
-    Tape.GraphData.backpropVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+    Tape.GraphData.backpropVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
         (graph (m := m) (n := n) ε).toData () xV
         (CtxVec.single (Γ := contextShapes m n ++ LayerNorm.savedShapes m n) (s := [m, n])
           (idxY (m := m) (n := n)) δ) =
@@ -590,7 +592,7 @@ tensors and reading the output block gives `Tensor.layerNorm`. -/
 theorem outputCLM_evalVec_graph_pack (hn : 0 < n) (ε : ℝ)
     (X : Tensor ℝ [m, n]) (gamma beta : Tensor ℝ [n]) :
     outputCLM (m := m) (n := n)
-        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+        (Tape.GraphData.evalVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
           (graph (m := m) (n := n) ε).toData () (pack X gamma beta)) =
       Tensor.toVec (Tensor.layerNorm X [⟨1, Nat.one_lt_two⟩] gamma beta ε) := by
   rw [outputCLM_evalVec_graph hn ε, forwardVec, inputX_pack]

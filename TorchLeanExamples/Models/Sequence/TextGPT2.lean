@@ -25,7 +25,7 @@ public import TorchLean.NN.Text.Generation
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
 public import TorchLeanExamples.Models.Training
-public import TorchLean.NN.Models.CausalTransformer
+public import TorchLean.NN.Models.CausalTransformer.LanguageModel
 
 /-!
 # GPU GPT-2 Corpus Trainer
@@ -182,31 +182,12 @@ def usage : String :=
     "  --finetune-steps N     optimizer updates on the second corpus (requires --finetune-file)",
     "",
     "Training and generation:",
-    "  --steps N --batch-size N --log PATH|false --cuda-mem-watch N",
+    "  --steps N --accumulate N --log PATH|false --cuda-mem-watch N",
     "  --prompt TEXT --generate N --interactive",
     "",
     "Runtime:",
     "  --device cuda --seed N --show-backend"
   ]
-
-/-- Parse the `text_gpt2` options, returning them with the unconsumed arguments. -/
-def parse (args : List String) : Except String (Options × List String) := do
-  let (corpus, args) ← CorpusFileOptions.parse exeName args
-  let (training, args) ←
-    CLI.Training.RunOptions.parse exeName args defaultLogPath (defaultSteps := 1)
-  let (prompt, args) ← CLI.takeFlagValue args "prompt" (default := "First Citizen:")
-  let (continuationLength, args) ← CLI.takeNatFlag args "generate" (default := 0)
-  let (interactive, args) ← CLI.takeBoolFlag args "interactive"
-  let (finetune, args) ← FinetuneOptions.parse args training.steps
-  let (bpe, args) ← BPECorpusOptions.parse args
-  pure ({ training
-          generation :=
-            { prompt, continuationLength, temperature := 1.0, topK := 1, repeatPenalty := 0.0,
-              repeatWindow := 0, seed := 0, asciiOnly := false }
-          interactive
-          corpus
-          finetune
-          bpe }, args)
 
 end Options
 
@@ -277,8 +258,12 @@ abbrev modelConfig : nn.CausalTransformer.Config :=
     feedForwardWidth := feedForwardWidth
     layerCount := transformerLayers }
 
-/-- Shape `[2, 4, 512]` of two sequences of four one-hot local BPE ids, and of the model's
-local-BPE logits, one row per position. -/
+/-- Shape `[2, 4]` of two sequences of four local BPE ids, the model's input and its next-token
+labels. -/
+abbrev tokenShape : Shape :=
+  [batchSize, contextLength]
+
+/-- Shape `[2, 4, 512]` of the model's local-BPE logits, one row per position. -/
 abbrev vocabularyShape : Shape :=
   [batchSize, contextLength, vocabularySize]
 
@@ -288,23 +273,43 @@ Causal Transformer for the GPT-2 BPE path, with outputs over the 512-entry local
 It has one block with one head of width 8 and a feed-forward width of 32, so its architecture and
 scale differ from OpenAI's GPT-2 small.
 -/
-def model : nn.Builder (nn.Sequential vocabularyShape vocabularyShape) :=
-  nn.CausalTransformer.oneHot modelConfig (batchShape := [batchSize])
+def model : nn.Builder (nn.IndexedModel tokenShape vocabularyShape (Fin vocabularySize)) :=
+  nn.CausalTransformer.indexed modelConfig (batchShape := [batchSize])
 
 end BPE
+
+/-- Parse the `text_gpt2` options, returning them with the unconsumed arguments. -/
+def Options.parse (args : List String) : Except String (Options × List String) := do
+  let (corpus, args) ← CorpusFileOptions.parse exeName args
+  let (training, args) ←
+    CLI.Training.RunOptions.parse exeName args defaultLogPath (defaultSteps := 1)
+      (defaultBatchSize := BPE.batchSize)
+  let (prompt, args) ← CLI.takeFlagValue args "prompt" (default := "First Citizen:")
+  let (continuationLength, args) ← CLI.takeNatFlag args "generate" (default := 0)
+  let (interactive, args) ← CLI.takeBoolFlag args "interactive"
+  let (finetune, args) ← FinetuneOptions.parse args training.steps
+  let (bpe, args) ← BPECorpusOptions.parse args
+  pure ({ training
+          generation :=
+            { prompt, continuationLength, temperature := 1.0, topK := 1, repeatPenalty := 0.0,
+              repeatWindow := 0, seed := 0, asciiOnly := false }
+          interactive
+          corpus
+          finetune
+          bpe }, args)
+
 
 /-! ## Example-local compact vocabulary -/
 
 /--
 Training sample `i` of the BPE model: `batchSize` corpus windows at deterministic pseudo-random
-offsets (seed 0, step `i`), one-hot encoded as inputs and next-token targets.
+offsets (seed 0, step `i`), as input ids and next-token labels.
 -/
 def BPE.corpusSampleAt {tokenCount : Nat}
     (tokens : Tensor (Fin BPE.vocabularySize) [tokenCount]) (i : Nat) :
-    Sample.Supervised Float BPE.vocabularyShape BPE.vocabularyShape :=
-  Data.CausalLM.oneHotSample (α := Float) [BPE.batchSize]
-    contextLength BPE.vocabularySize <|
-      Text.Corpus.randomTokenBatch tokens BPE.batchSize contextLength 0 i 0
+    Sample.Supervised (Fin BPE.vocabularySize) BPE.tokenShape BPE.tokenShape :=
+  Data.CausalLM.tokenSample [BPE.batchSize] contextLength <|
+    Text.Corpus.randomTokenBatch tokens BPE.batchSize contextLength 0 i 0
 
 /--
 Encode a prompt as one BPE sample: its last `contextLength + 1` local ids, right-padded with zero
@@ -313,7 +318,8 @@ when the prompt is shorter, repeated across the batch.
 def BPE.promptSample
     (tok : Text.GPT2BPE.Tokenizer) (lv : Text.VocabularyProjection BPE.vocabularySize)
     (prompt : String) :
-    Except String (Sample.Supervised Float BPE.vocabularyShape BPE.vocabularyShape) := do
+    Except String
+      (Sample.Supervised (Fin BPE.vocabularySize) BPE.tokenShape BPE.tokenShape) := do
   let encoded ← Text.GPT2BPE.encode tok prompt
   let ids := lv.encode (Tensor.from encoded)
   let start :=
@@ -324,9 +330,8 @@ def BPE.promptSample
   let window : Tensor Nat [contextLength + 1] :=
     Tensor.window ids (contextLength + 1) start 0
   let bounded ← Tensor.checkIndices BPE.vocabularySize window
-  pure <| Data.CausalLM.oneHotSample (α := Float)
-    [BPE.batchSize] contextLength BPE.vocabularySize
-      (Tensor.repeatAxis 0 BPE.batchSize bounded)
+  pure <| Data.CausalLM.tokenSample [BPE.batchSize] contextLength
+    (Tensor.repeatAxis 0 BPE.batchSize bounded)
 
 /-- Map local ids back to GPT-2 token ids and decode them to text. -/
 def BPE.decodeLocal {count : Nat} (tok : Text.GPT2BPE.Tokenizer)
@@ -357,7 +362,8 @@ def BPE.argmaxLocalTokens
 def BPE.printPredictionProbe
     (tok : Text.GPT2BPE.Tokenizer)
     (lv : Text.VocabularyProjection BPE.vocabularySize)
-    (predict : Tensor Float BPE.vocabularyShape → IO (Tensor Float BPE.vocabularyShape))
+    (predict :
+      Tensor (Fin BPE.vocabularySize) BPE.tokenShape → IO (Tensor Float BPE.vocabularyShape))
     (label prompt : String) : IO Unit := do
   let sample ← CLI.orThrow exeName <| BPE.promptSample tok lv prompt
   let logits ← predict sample.input
@@ -376,7 +382,8 @@ keeps the prompt's own tokens; only the generated local ids are mapped back.
 def BPE.generate
     (tok : Text.GPT2BPE.Tokenizer)
     (lv : Text.VocabularyProjection BPE.vocabularySize)
-    (predict : Tensor Float BPE.vocabularyShape → IO (Tensor Float BPE.vocabularyShape))
+    (predict :
+      Tensor (Fin BPE.vocabularySize) BPE.tokenShape → IO (Tensor Float BPE.vocabularyShape))
     (options : Text.GenerationOptions) : IO String := do
   let promptIds ← CLI.orThrow exeName <| Text.GPT2BPE.encode tok options.prompt
   let ids ←
@@ -384,9 +391,7 @@ def BPE.generate
       (fun padded predPos => do
         let bounded ← CLI.orThrow exeName <|
           Tensor.checkIndices BPE.vocabularySize padded
-        let x := Tensor.repeatAxis 0 BPE.batchSize <|
-          Tensor.oneHot (α := Float) BPE.vocabularySize bounded
-        let logits ← predict x
+        let logits ← predict (Tensor.repeatAxis 0 BPE.batchSize bounded)
         pure ((logits.unstack 0).unstack predPos))
       (allowToken := BPE.isLocalId lv)
   let continuation := ((ids.to (Array Nat)).extract promptIds.size).map lv.toOriginal
@@ -442,6 +447,7 @@ def BPE.trainCorpus {tokenCount : Nat} (runtime : Session.Config)
     (lv : Text.VocabularyProjection BPE.vocabularySize)
     (tokens : Tensor Nat [tokenCount])
     (finetuneTokens? : Option ((count : Nat) × Tensor Nat [count])) : IO Unit := do
+  CLI.Training.RunOptions.requireBatch exeName trainOpts.training BPE.batchSize
   let totalSteps := trainOpts.training.steps +
     match finetuneTokens? with
     | none => 0
@@ -451,7 +457,7 @@ def BPE.trainCorpus {tokenCount : Nat} (runtime : Session.Config)
   BPE.printCorpusPreview tok lv tokens
   let bounded ← CLI.orThrow exeName <| Tensor.checkIndices BPE.vocabularySize tokens
   let pretrainSamples := Data.SampleStream.mk
-    (trainOpts.training.steps * trainOpts.training.batchSize) fun index =>
+    (trainOpts.training.steps * trainOpts.training.accumulate) fun index =>
       BPE.corpusSampleAt bounded index.val
   let finetuneSamples ←
     match finetuneTokens? with
@@ -460,29 +466,33 @@ def BPE.trainCorpus {tokenCount : Nat} (runtime : Session.Config)
         let bounded ← CLI.orThrow exeName <|
           Tensor.checkIndices BPE.vocabularySize finetuneTokens
         pure <| Data.SampleStream.mk
-          (trainOpts.finetune.steps * trainOpts.training.batchSize) fun index =>
+          (trainOpts.finetune.steps * trainOpts.training.accumulate) fun index =>
             BPE.corpusSampleAt bounded index.val
   let scheduledSamples := pretrainSamples.append finetuneSamples
   let trainer := Trainer.create BPE.model <|
     { runtime with
         optimizer := optim.adam { lr := 1e-3 }
+        target := .labels BPE.tokenShape [] BPE.vocabularySize
         objective := .crossEntropy 2 }
   trainer.printSummary
   /-
-  The trainer sees only one-hot windows over the local vocabulary. Mapping ids back to GPT-2 tokens
-  for printing happens in this file, because it is presentation and plays no part in training.
+  The trainer sees only windows of local vocabulary ids. Mapping ids back to GPT-2 tokens for
+  printing happens in this file, because it is presentation and plays no part in training.
   -/
   let trained ← trainer.train
-    (Data.fromStream scheduledSamples)
+    (Data.fromIndexStream scheduledSamples)
     { steps := totalSteps
-      samplesPerStep := trainOpts.training.batchSize
+      samplesPerStep := trainOpts.training.accumulate
       logEvery := Nat.max 1 (totalSteps / 10)
       cudaMemorySampleEvery := trainOpts.training.cudaMemorySampleEvery }
   trained.printSummary
   let lossBefore := trained.report.loss.before
   let lossAfter := trained.report.loss.after
-  BPE.printPredictionProbe tok lv trained.predict "after " trainOpts.generation.prompt
-  let generated ← BPE.generate tok lv trained.predict trainOpts.generation
+  let predict :
+      Tensor (Fin BPE.vocabularySize) BPE.tokenShape → IO (Tensor Float BPE.vocabularyShape) :=
+    fun input => trained.predict input
+  BPE.printPredictionProbe tok lv predict "after " trainOpts.generation.prompt
+  let generated ← BPE.generate tok lv predict trainOpts.generation
   IO.println s!"  greedy generated={Text.quote generated}"
   Text.writeGenerationLog
     trainOpts.training.logDestination
@@ -492,7 +502,7 @@ def BPE.trainCorpus {tokenCount : Nat} (runtime : Session.Config)
       s!"localVocab={lv.size}/{BPE.vocabularySize}", s!"tokens={tokenCount}"]
   if trainOpts.interactive then
     interactiveLoop
-      (fun prompt => BPE.generate tok lv trained.predict { trainOpts.generation with prompt })
+      (fun prompt => BPE.generate tok lv predict { trainOpts.generation with prompt })
       s!"{contextLength} tokens" trainOpts.generation.continuationLength
 
 /--

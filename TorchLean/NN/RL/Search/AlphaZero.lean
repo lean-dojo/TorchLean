@@ -33,7 +33,10 @@ At the end of the game every position gets the outcome `z` from the player to mo
 `RL.Replay.Buffer`, and the network takes optimizer steps on uniformly sampled batches of the loss
 of Silver et al., `(z - v)² - π · log softmax(p)`, without the weight decay they add
 (`objectiveDef`). The gradients come from the autograd tape of `nn.ObjectiveModule`, on the CPU or
-on CUDA, and the steps from `optim`.
+on CUDA, and the steps from `optim`. The leaves are evaluated by the device predictors of the two
+networks (`nn.Sequential.predictor`) over the live parameters, so on CUDA a leaf uploads its
+observation and reads back its priors and value, and no parameter leaves the device; the search
+itself (`Search.run`) runs in `IO` around them.
 
 References:
 - Silver et al., "A general reinforcement learning algorithm that masters chess, shogi, and Go
@@ -124,8 +127,9 @@ def objectiveDef {batch observationWidth n : Nat}
 
 /-- An AlphaZero agent. The network shapes stay inside its functions. -/
 structure Agent (observationWidth n : Nat) where
-  /-- The current network on one observation: the softmax priors and the value. -/
-  evaluate : IO (Tensor Float [observationWidth] → Tensor Float [n] × Float)
+  /-- The current network on one observation: the softmax priors and the value, evaluated where
+  the parameters are (on the device on CUDA) at their current values. -/
+  evaluate : Tensor Float [observationWidth] → IO (Tensor Float [n] × Float)
   /-- One optimizer step on a batch of `batchSize` positions. -/
   update : Array (Position observationWidth n) → IO Unit
   /-- The loss of `objectiveDef` on a batch of `batchSize` positions. -/
@@ -157,8 +161,6 @@ def create (observationWidth n : Nat) (config : Config) (runtime : Session.Confi
   let value := nn.build valueSeed (nn.mlp observationWidth 1 config.network [batch])
   let singlePolicy := nn.build policySeed (nn.mlp observationWidth n config.network [1])
   let singleValue := nn.build valueSeed (nn.mlp observationWidth 1 config.network [1])
-  IO.ofExcept (nn.Sequential.validate singlePolicy)
-  IO.ofExcept (nn.Sequential.validate singleValue)
   let module ← nn.ObjectiveModule.instantiate (α := Float) (objectiveDef policy value) runtime
   let step ← nn.ObjectiveModule.packStep module config.optimizer
   let inputs := fun (positions : Array (Position observationWidth n)) => do
@@ -175,16 +177,17 @@ def create (observationWidth n : Nat) (config : Config) (runtime : Session.Confi
       pure pack
     else
       throw <| IO.userError s!"AlphaZero: a batch of {positions.size} positions, expected {batch}"
-  let evaluate := do
-    let (policyParams, valueParams) := (← module.state).split
-    pure fun (observation : Tensor Float [observationWidth]) =>
-      let x := observation.reshape [1, observationWidth] (by simp)
-      let logits : Tensor Float [1, n] := nn.Sequential.forwardState (m := Id) singlePolicy .eval
-        (policyParams.cast (samePolicyState policySeed)) x
-      let values : Tensor Float [1, 1] := nn.Sequential.forwardState (m := Id) singleValue .eval
-        (valueParams.cast (sameValueState valueSeed)) x
-      (PolicyGradient.probabilities (logits.reshape [n] (by simp)),
-        (values.reshape Shape.scalar (by simp)).item)
+  let (policyParams, valueParams) := (ScalarTrainer.state module).split
+  let policyValues ← nn.Sequential.predictor singlePolicy runtime
+    (policyParams.cast (samePolicyState policySeed))
+  let valueValues ← nn.Sequential.predictor singleValue runtime
+    (valueParams.cast (sameValueState valueSeed))
+  let evaluate := fun (observation : Tensor Float [observationWidth]) => do
+    let x := observation.reshape [1, observationWidth] (by simp)
+    let logits ← policyValues x
+    let values ← valueValues x
+    pure (PolicyGradient.probabilities (logits.reshape [n] (by simp)),
+      (values.reshape Shape.scalar (by simp)).item)
   pure
     { evaluate
       update := fun positions => do step (← inputs positions) .nil
@@ -193,10 +196,12 @@ def create (observationWidth n : Nat) (config : Config) (runtime : Session.Confi
 
 end Agent
 
-/-- The search evaluator of a network: its priors and value at the observation of a state. -/
-def evaluator {State : Type} {observationWidth n : Nat}
+/-- The search evaluator of a network: its priors and value at the observation of a state, in the
+monad of the network's evaluation. -/
+def evaluator {m : Type → Type} {State : Type} {observationWidth n : Nat}
     (game : Game State (Tensor Float [observationWidth]) n)
-    (network : Tensor Float [observationWidth] → Tensor Float [n] × Float) : Evaluator State n :=
+    (network : Tensor Float [observationWidth] → m (Tensor Float [n] × Float)) :
+    Evaluator State n m :=
   fun state _ => network (game.env.observe state)
 
 /-- One self-play game of `network` from `game.env.initialState` with seed `seed`: the positions
@@ -209,10 +214,10 @@ legal move. The game ends at a position with no legal move, at a step that termi
 or after `config.maxMoves` moves. The outcomes are `returns` from the network's value of the last
 position, as the search backs up the evaluation of a leaf it did not reach by termination, and from
 `0` after a step that terminates. -/
-def selfPlay {State : Type} {observationWidth n : Nat} [NeZero n]
+def selfPlay {m : Type → Type} [Monad m] {State : Type} {observationWidth n : Nat} [NeZero n]
     (game : Game State (Tensor Float [observationWidth]) n) (config : Config)
-    (network : Tensor Float [observationWidth] → Tensor Float [n] × Float) (seed : Nat) :
-    Array (Position observationWidth n) := Id.run do
+    (network : Tensor Float [observationWidth] → m (Tensor Float [n] × Float)) (seed : Nat) :
+    m (Array (Position observationWidth n)) := do
   let mut state := game.env.initialState
   let mut visited : Array (Tensor Float [observationWidth] × Tensor Float [n]) := #[]
   let mut steps : Array (Float × Bool) := #[]
@@ -221,7 +226,7 @@ def selfPlay {State : Type} {observationWidth n : Nat} [NeZero n]
     if (legalActions legal).isEmpty then
       break
     let moveSeed := Random.streamOf seed move
-    let result := Search.run game config.search (evaluator game network) state moveSeed
+    let result ← Search.run game config.search (evaluator game network) state moveSeed
     let policy : Tensor Float [n] :=
       if ((List.finRange n).map result.visits.getScalar).sum = 0 then
         legalPrior legal (Tensor.ofFn fun _ => 0)
@@ -238,8 +243,9 @@ def selfPlay {State : Type} {observationWidth n : Nat} [NeZero n]
     state := next.state
     if next.isDone then
       break
-  let bootstrap := if (steps.back?.map (·.2)).getD false then 0 else
-    (network (game.env.observe state)).2
+  let bootstrap ← if (steps.back?.map (·.2)).getD false then pure 0 else do
+    let (_, value) ← network (game.env.observe state)
+    pure value
   let outcomes := (returns game.zeroSum game.gamma steps.toList bootstrap).toArray
   return (visited.zip outcomes).map fun ((observation, policy), outcome) =>
     { observation, policy, outcome }
@@ -261,9 +267,8 @@ def train {State : Type} {observationWidth n : Nat} [NeZero n] (agent : Agent ob
   let mut curve := Trainer.MetricHistory.single "loss"
   let mut counter := 0
   for iteration in [0:iterations] do
-    let network ← agent.evaluate
     for g in [0:config.gamesPerIteration] do
-      let positions := selfPlay game config network
+      let positions ← selfPlay game config agent.evaluate
         (Random.streamOf gameSeed (iteration * config.gamesPerIteration + g))
       buffer := positions.foldl Replay.Buffer.push buffer
     if buffer.items.size < config.batchSize || config.updatesPerIteration = 0 then

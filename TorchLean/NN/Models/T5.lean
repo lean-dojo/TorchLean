@@ -121,15 +121,33 @@ theorem relativePositionBucket_lt (relativePosition : Int) (bidirectional : Bool
     split <;> split <;> omega
 
 /-- The bucket of key `j` for query `i`, `relativePositionBucket (j - i)`, at every query of
-`queryLength` and key of `keyLength`.
+`queryLength` and key of `keyLength` (`relativePositionBuckets_get2`). The bucket depends on
+`j - i` alone, so the buckets are formed once per relative position, `byOffset[d]` the bucket of
+`d - queryLength` for `d < queryLength + keyLength`, and entry `[i, j]` reads
+`byOffset[j + queryLength - i]`.
 
 PyTorch analogue: the `relative_position_bucket` of `T5Attention.compute_bias`. -/
 def relativePositionBuckets (queryLength keyLength : Nat) (bidirectional : Bool)
     {bucketCount : Nat} (maxDistance : Nat) (hBuckets : 0 < bucketCount) :
     Tensor (Fin bucketCount) [queryLength, keyLength] :=
-  Tensor.stackLeading fun i => Tensor.stackLeading fun j =>
-    Tensor.scalar ⟨relativePositionBucket ((j.1 : Int) - i.1) bidirectional bucketCount maxDistance,
+  let byOffset : Array (Fin bucketCount) := Array.ofFn (n := queryLength + keyLength) fun d =>
+    ⟨relativePositionBucket ((d.1 : Int) - queryLength) bidirectional bucketCount maxDistance,
       relativePositionBucket_lt _ _ _ hBuckets⟩
+  have hsize : byOffset.size = queryLength + keyLength := Array.size_ofFn
+  Tensor.stackLeading fun i => Tensor.stackLeading fun j =>
+    Tensor.scalar (byOffset[j.1 + queryLength - i.1]'(by have := i.2; have := j.2; omega))
+
+/-- Entry `[i, j]` of `relativePositionBuckets` is the bucket of `j - i`. -/
+theorem relativePositionBuckets_get2 (queryLength keyLength : Nat) (bidirectional : Bool)
+    {bucketCount : Nat} (maxDistance : Nat) (hBuckets : 0 < bucketCount)
+    (i : Fin queryLength) (j : Fin keyLength) :
+    (Tensor.get2 (relativePositionBuckets queryLength keyLength bidirectional maxDistance
+        hBuckets) i j).1 =
+      relativePositionBucket ((j.1 : Int) - i.1) bidirectional bucketCount maxDistance := by
+  have := i.2
+  simp only [relativePositionBuckets, Tensor.get2_stackLeading, Array.getElem_ofFn]
+  congr 1
+  omega
 
 variable {α : Type} [Storage α] [Context α]
 variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]

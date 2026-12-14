@@ -36,6 +36,10 @@ abbrev Wide := Binary128
 infinity. -/
 def wideOfFloat (x : Float) : Wide := TorchLean.ofFloat x
 
+/-- The rational value of a finite `Float` (exactly, through `wideOfFloat`), `none` for a NaN or an
+infinity. -/
+def ratOfFloat (x : Float) : Option ℚ := ExecFloat.Binary.toRat? (wideOfFloat x)
+
 /-- The binary128 values of a `Float` tensor, without rounding (`wideOfFloat`). -/
 def toWide {s : Shape} (x : Tensor Float s) : Tensor Wide s := Tensor.map wideOfFloat x
 

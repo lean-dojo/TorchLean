@@ -1138,7 +1138,7 @@ A captured run produced the following output and exited 0. Terminal transcripts 
 earlier runs (banners and results can change with the backend, seed, and package versions).
 
 ```terminal +output
-[TorchLean] arithmetic: native binary32
+[TorchLean] arithmetic: native binary64
 [TorchLean] device: cpu
 ppo_gridworld: PPO on Lean-native GridWorld (4x4, horizon=64) (device=cpu)
   env: pure Lean dynamics + boundary contract check + formal MDP validity proof available
@@ -1529,7 +1529,7 @@ episodes with a 200-step cap:
 $ torchlean ppo_cartpole --updates 30 --eval-every 5 \
     --eval-episodes 5 --eval-max-steps 200 \
     --log rl-cartpole-log.json
-[TorchLean] arithmetic: native binary32
+[TorchLean] arithmetic: native binary64
 [TorchLean] device: cpu
 ppo_cartpole: PPO on CartPole-v1 (horizon=64) (device=cpu)
   env: Python Gymnasium subprocess (JSON-lines bridge)

@@ -42,6 +42,11 @@ open FloatLib.Floats (Binary128)
 
 /-! ## Moving values between formats -/
 
+/-- Deterministic test values at every shape, distinct across samples, channels and positions,
+in `[-1, 1]`: entry `i` is `((37 i + phase) mod 101) / 50.5 - 1`. -/
+def pattern {s : Shape} (phase : Nat) : Tensor Float s :=
+  Tensor.ofFlatFn fun i => Float.ofNat ((i.val * 37 + phase) % 101) / 50.5 - 1.0
+
 /-- The entries of a rational tensor rounded once into `β`. -/
 def cast {β : Type} [Storage β] [RatCast β] {s : Shape} (x : Tensor ℚ s) : Tensor β s :=
   Tensor.map (fun (q : ℚ) => (q : β)) x
@@ -111,7 +116,8 @@ def cudaSteps : Nat := 20
 /-- The result of `trainSession`: the evaluation-mode mean loss over the samples before the
 updates, after the first `cudaSteps` of them and after the last, the optional measurements the run
 was asked to collect, and the session in which the updates ran. -/
-structure Learned {σ τ : Shape} (trainer : TorchLean.Trainer σ τ) where
+structure Learned {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices) where
   /-- The mean loss before the first update. -/
   before : Float
   /-- The mean loss after `cudaSteps` updates, or after the last when there are fewer. -/
@@ -130,13 +136,15 @@ structure Learned {σ τ : Shape} (trainer : TorchLean.Trainer σ τ) where
 `steps` updates, each on all the samples, measuring the mean loss after the first `cudaSteps` of
 them, and measure it again. With `history`, every update reads its training loss back; with
 `heldOut` samples, their mean loss is measured at the same three points. -/
-def trainSession {σ τ : Shape} (trainer : TorchLean.Trainer σ τ)
-    (samples : Array (Sample.Supervised Float σ τ)) (steps : Nat)
-    (heldOut : Array (Sample.Supervised Float σ τ) := #[]) (history : Bool := false)
-    (initialState? : Option (TensorPack Float (nn.Sequential.stateShapes trainer.model)) := none) :
+def trainSession {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices)
+    (samples : Array (target.Sample Float σ indices)) (steps : Nat)
+    (heldOut : Array (target.Sample Float σ indices) := #[])
+    (history : Bool := false)
+    (initialState? : Option (TensorPack Float (Trainer.Model.stateShapes trainer.model)) := none) :
     IO (Learned trainer) := do
   let session ← trainer.open (initialState? := initialState?)
-  let meanLoss (samples : Array (Sample.Supervised Float σ τ)) : IO Float :=
+  let meanLoss (samples : Array (target.Sample Float σ indices)) : IO Float :=
     session.loss (Data.SampleStream.fromArray samples) (batch := true)
   let heldOutLoss : IO (Array Float) :=
     if heldOut.isEmpty then pure #[] else do pure #[← meanLoss heldOut]
@@ -160,7 +168,8 @@ def trainSession {σ τ : Shape} (trainer : TorchLean.Trainer σ τ)
 
 /-- Require both losses to be finite and the final one below half of the initial one and below
 `threshold` (`Harness.checkTrained`). -/
-def expectLearned {σ τ : Shape} {trainer : TorchLean.Trainer σ τ} (label : String)
+def expectLearned {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {trainer : TorchLean.Trainer σ τ target indices} (label : String)
     (run : Learned trainer) (steps : Nat) (threshold : Float) : IO Unit := do
   Harness.checkTrained s!"{label}, {steps} steps" run.before run.after threshold
   IO.println s!"  {label}: loss {run.before} -> {run.after} in {steps} steps (< {threshold})"
@@ -178,23 +187,33 @@ def argmaxRows {α : Type} [Storage α] [BEq α] [LT α] [DecidableRel ((· > ·
     else .error s!"the rows of {τ} are empty"
   else .error "a scalar has no rows"
 
+/-- The class of each row of a concrete target: the index of the largest entry of each row of the
+last axis of a `value` target (`argmaxRows`), and the labels themselves of a `labels` target. A
+trainer without a target has no classes to compare. -/
+def targetRows : (target : autograd.Model.Target) → target.Tensor Float → Except String (Array Nat)
+  | .value _, values => argmaxRows values
+  | .labels .., labels => .ok (labels.toArray.map (·.val))
+  | .none, _ => .error "a trainer without a target has no classes"
+
 /-- Require the session to classify every one of the nonempty `samples` correctly: the largest
-logit of each row of its prediction (`argmaxRows`) at the index of the largest entry of the
-target's row. The rows are those of the last axis of `τ`, whose extent `classes` must be. -/
-def expectClassified {σ τ : Shape} {trainer : TorchLean.Trainer σ τ} (label : String)
-    (session : Trainer.Session trainer) (samples : Array (Sample.Supervised Float σ τ))
+logit of each row of its prediction (`argmaxRows`) at the class of the target's row
+(`targetRows`), one-hot weights or labels. The rows are those of the last axis of `τ`, whose extent
+`classes` must be. -/
+def expectClassified {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {trainer : TorchLean.Trainer σ τ target indices} (label : String)
+    (session : Trainer.Session trainer) (samples : Array (target.Sample Float σ indices))
     (classes : Nat := τ.getLastD 0) : IO Unit := do
   expect s!"{label}: no samples to classify" !samples.isEmpty
   expect s!"{label}: {classes} classes, but the rows of {τ} have {τ.getLastD 0} entries"
     (τ.getLast? == some classes)
-  let rows (values : Tensor Float τ) : IO (Array Nat) :=
-    match argmaxRows values with
+  let rows (result : Except String (Array Nat)) : IO (Array Nat) :=
+    match result with
     | .ok labels => pure labels
     | .error message => throw <| IO.userError s!"{label}: {message}"
   let mut correct := 0
   for sample in samples do
     let prediction : Tensor Float τ ← session.predict sample.input
-    if (← rows prediction) == (← rows sample.target) then
+    if (← rows (argmaxRows prediction)) == (← rows (targetRows target sample.target)) then
       correct := correct + 1
   expect s!"{label}: {correct} of {samples.size} samples classified correctly"
     (correct == samples.size)
@@ -203,7 +222,8 @@ def expectClassified {σ τ : Shape} {trainer : TorchLean.Trainer σ τ} (label 
 /-- Require two runs of one training, on the host and on CUDA, to give finite losses within
 `tolerance · max 1 |host|` of each other (`Harness.isClose`) before the first update, after
 `cudaSteps` updates and after the last. The two runs must make the same updates. -/
-def expectSameRun {σ τ : Shape} {host device : TorchLean.Trainer σ τ} (label : String)
+def expectSameRun {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {host device : TorchLean.Trainer σ τ target indices} (label : String)
     (cpu : Learned host) (cuda : Learned device) (tolerance : Float) : IO Unit := do
   for (name, h, d) in [("initial", cpu.before, cuda.before),
       (s!"after {cudaSteps} updates", cpu.early, cuda.early), ("final", cpu.after, cuda.after)] do
@@ -213,5 +233,17 @@ def expectSameRun {σ τ : Shape} {host device : TorchLean.Trainer σ τ} (label
   IO.println s!"  {label}: CUDA loss {cuda.before} -> {cuda.early} -> {cuda.after}, host \
     {cpu.before} -> {cpu.early} -> {cpu.after}, after {cudaSteps} updates and the last, within \
     {tolerance}"
+
+/-- Fail unless the loss `after` on `device` is finite, below the loss `before` and below
+`threshold`, under `name`; `steps`, when given, is the number of steps between the two. -/
+def expectLower (name : String) (device : Backend.Device) (threshold before after : Float)
+    (steps : Option Nat := none) : IO Unit := do
+  unless after.isFinite && after < before && after < threshold do
+    let taken := match steps with
+      | some n => s!" after {n} steps"
+      | none => ""
+    throw <| IO.userError
+      s!"{name} ({device.cliName}): loss {before} -> {after}{taken}, expected below {threshold}"
+  IO.println s!"  {name} ({device.cliName}): loss {before} -> {after}"
 
 end TorchLeanTest.Harness.Model

@@ -43,82 +43,96 @@ reusable no-gradient forward and evaluation-loss evaluators over the same live s
 forwards update the buffers, and evaluation forwards leave them unchanged.
 -/
 structure Runner (α : Type) [TorchLean.Storage α] [Context α]
-    {σ τ : Shape} (model : TorchLean.nn.Sequential σ τ)
+    {σ τ : Shape} {indices : Option Nat} (model : Trainer.Model σ τ indices)
     (target : autograd.Model.Target := .value τ) where
   private mk ::
+  /- The target suits the input (`Trainer.Accepts`), which `sampleInputs` reads. -/
+  private accepts : Accepts target indices
   private runtimeObjective :
-    TorchLean.nn.ObjectiveModule α target.Elem (nn.Sequential.stateShapes model)
-      (σ :: target.valueShapes) target.dataShapes
+    TorchLean.nn.ObjectiveModule α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices ++ target.valueShapes) (dataInputs σ indices ++ target.dataShapes)
   private trainingPredictor :
-    Evaluator α Unit (nn.Sequential.stateShapes model) [σ] [] τ
+    Evaluator α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices) (dataInputs σ indices) τ
   private evaluationPredictor :
-    Evaluator α Unit (nn.Sequential.stateShapes model) [σ] [] τ
+    Evaluator α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices) (dataInputs σ indices) τ
   private evaluationLossEvaluator :
-    Evaluator α target.Elem (nn.Sequential.stateShapes model)
-      (σ :: target.valueShapes) target.dataShapes Shape.scalar
-
-/-- The objective's inputs at `sample`: the sample's input followed by the target's value inputs,
-and the target's data inputs, its labels. -/
-def sampleInputs {α : Type} [TorchLean.Storage α] {σ : Shape} {target : autograd.Model.Target}
-    (sample : target.Sample α σ) :
-    TensorPack α (σ :: target.valueShapes) × TensorPack target.Elem target.dataShapes :=
-  (.cons sample.input (target.values sample.target), target.data sample.target)
+    Evaluator α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices ++ target.valueShapes) (dataInputs σ indices ++ target.dataShapes)
+      Shape.scalar
 
 namespace Runner
 
 /-- Construct a runner from its objective and evaluators. -/
-opaque create {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque create {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
+    (accepts : Accepts target indices)
     (runtimeObjective :
-      TorchLean.nn.ObjectiveModule α target.Elem (nn.Sequential.stateShapes model)
-      (σ :: target.valueShapes) target.dataShapes)
+      TorchLean.nn.ObjectiveModule α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices ++ target.valueShapes) (dataInputs σ indices ++ target.dataShapes))
     (trainingPredictor :
-      Evaluator α Unit (nn.Sequential.stateShapes model) [σ] [] τ)
+      Evaluator α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices) (dataInputs σ indices) τ)
     (evaluationPredictor :
-      Evaluator α Unit (nn.Sequential.stateShapes model) [σ] [] τ)
+      Evaluator α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices) (dataInputs σ indices) τ)
     (evaluationLossEvaluator :
-      Evaluator α target.Elem (nn.Sequential.stateShapes model)
-      (σ :: target.valueShapes) target.dataShapes Shape.scalar) :
+      Evaluator α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices ++ target.valueShapes) (dataInputs σ indices ++ target.dataShapes)
+      Shape.scalar) :
     Runner α model target :=
-  ⟨runtimeObjective, trainingPredictor, evaluationPredictor, evaluationLossEvaluator⟩
+  ⟨accepts, runtimeObjective, trainingPredictor, evaluationPredictor, evaluationLossEvaluator⟩
 
 end Runner
 
 namespace Runner
 
 /-- The executable runtime module behind a runner. -/
-opaque objectiveModule {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque objectiveModule {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (runner : Runner α model target) :
-    TorchLean.nn.ObjectiveModule α target.Elem (nn.Sequential.stateShapes model)
-      (σ :: target.valueShapes) target.dataShapes :=
+    TorchLean.nn.ObjectiveModule α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices ++ target.valueShapes) (dataInputs σ indices ++ target.dataShapes) :=
   match runner with
-  | ⟨runtimeObjective, _, _, _⟩ => runtimeObjective
+  | ⟨_, runtimeObjective, _, _, _⟩ => runtimeObjective
 
 /-- The reusable no-gradient evaluator for training or evaluation behavior. -/
-opaque predictor {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque predictor {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (runner : Runner α model target) (mode : nn.Mode) :
-    Evaluator α Unit (nn.Sequential.stateShapes model) [σ] [] τ :=
+    Evaluator α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices) (dataInputs σ indices) τ :=
   match runner, mode with
-  | ⟨_, trainingPredictor, _, _⟩, .train => trainingPredictor
-  | ⟨_, _, evaluationPredictor, _⟩, .eval => evaluationPredictor
+  | ⟨_, _, trainingPredictor, _, _⟩, .train => trainingPredictor
+  | ⟨_, _, _, evaluationPredictor, _⟩, .eval => evaluationPredictor
 
 /-- Reusable evaluator for the evaluation-mode loss. -/
 opaque lossEvaluator {σ τ : Shape}
-    {model : TorchLean.nn.Sequential σ τ} {target : autograd.Model.Target}
+    {indices : Option Nat} {model : Trainer.Model σ τ indices} {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (runner : Runner α model target) :
-    Evaluator α target.Elem (nn.Sequential.stateShapes model)
-      (σ :: target.valueShapes) target.dataShapes Shape.scalar :=
+    Evaluator α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices ++ target.valueShapes) (dataInputs σ indices ++ target.dataShapes)
+      Shape.scalar :=
   match runner with
-  | ⟨_, _, _, evaluator⟩ => evaluator
+  | ⟨_, _, _, _, evaluator⟩ => evaluator
+
+/-- The objective's inputs at `sample` (`Trainer.sampleInputs`). -/
+opaque inputs {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
+    {target : autograd.Model.Target}
+    {α : Type} [TorchLean.Storage α] [Context α]
+    (runner : Runner α model target) (sample : target.Sample α σ indices) :
+    TensorPack α (valueInputs σ indices ++ target.valueShapes) ×
+      TensorPack (DataElem target indices) (dataInputs σ indices ++ target.dataShapes) :=
+  match runner with
+  | ⟨accepts, _, _, _, _⟩ => sampleInputs accepts sample
 
 /-- Runtime configuration used by the runner's objective. -/
-def runtime {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def runtime {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (runner : Runner α model target) : Session.Config :=
@@ -126,81 +140,88 @@ def runtime {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
 
 /-- Finish runner construction once its executable objective has been instantiated. -/
 def fromRuntimeObjective {σ τ : Shape} {target : autograd.Model.Target}
-    (model : TorchLean.nn.Sequential σ τ) (objective : autograd.Model.Loss τ target)
+    {indices : Option Nat} (model : Trainer.Model σ τ indices)
+    (objective : autograd.Model.Loss τ target) (accepts : Accepts target indices)
     {α : Type} [TorchLean.Storage α] [Context α]
     [TensorTransfer α]
     (runtimeObjective :
-      TorchLean.nn.ObjectiveModule α target.Elem (nn.Sequential.stateShapes model)
-      (σ :: target.valueShapes) target.dataShapes) :
+      TorchLean.nn.ObjectiveModule α (DataElem target indices) (Model.stateShapes model)
+      (valueInputs σ indices ++ target.valueShapes) (dataInputs σ indices ++ target.dataShapes)) :
     IO (Runner α model target) := do
   let makePredictor (mode : nn.Mode) :=
-    Evaluator.create (β := Unit)
-      (stateShapes := nn.Sequential.stateShapes model) (inputShapes := [σ])
-      (dataInputShapes := [])
-      (program := nn.Sequential.forward model mode (α := α))
+    Evaluator.create (β := DataElem target indices)
+      (stateShapes := Model.stateShapes model) (inputShapes := valueInputs σ indices)
+      (dataInputShapes := dataInputs σ indices)
+      (program := Model.forward target model mode (α := α))
       runtimeObjective.runtime (ScalarTrainer.state runtimeObjective)
+      (validateDataInputs := Model.validateInput target model)
   let trainingPredictor ← makePredictor .train
   let evaluationPredictor ← makePredictor .eval
   let evaluationLossEvaluator ←
     ObjectiveDef.evaluator
-      (objective.toObjectiveDef (model.toModel target.Elem) (mode := .eval))
+      (objectiveDef model objective accepts (mode := .eval))
       runtimeObjective.runtime (ScalarTrainer.state runtimeObjective)
-  pure (Runner.create runtimeObjective trainingPredictor evaluationPredictor
+  pure (Runner.create accepts runtimeObjective trainingPredictor evaluationPredictor
     evaluationLossEvaluator)
 
 /--
 Instantiate a model and objective under a runtime scalar.
 
 A given `initialState?` is used as is in `α`, and otherwise the stored `Float` initializers are
-cast with `ofFloat`. On CUDA, `step` runs each batch step (`ScalarTrainer.BatchStep`).
+cast with `ofFloat`. On CUDA, `step` runs each batch step (`ScalarTrainer.BatchStep`). A model given
+as a plain `nn.Sequential` names `(indices := none)`, since its type does not fix the trainer's
+input.
 -/
 def instantiate {σ τ : Shape} {target : autograd.Model.Target}
-    (model : TorchLean.nn.Sequential σ τ) (objective : autograd.Model.Loss τ target)
+    {indices : Option Nat} (model : Trainer.Model σ τ indices)
+    (objective : autograd.Model.Loss τ target)
     (options : Session.Config := {})
     (α : Type := Float32)
     [TorchLean.Storage α] [Context α]
     [FromFloat α]
     [TensorTransfer α]
-    (initialState? : Option (TensorPack α (nn.Sequential.stateShapes model)) := none)
-    (step : ScalarTrainer.BatchStep := .standard) :
+    (initialState? : Option (TensorPack α (Model.stateShapes model)) := none)
+    (step : ScalarTrainer.BatchStep := .standard)
+    [accepts : Accepts target indices] :
     IO (Runner α model target) := do
   let runtimeObjective ←
     TorchLean.nn.ObjectiveModule.instantiate (α := α)
-      (objective.toObjectiveDef (model.toModel target.Elem))
+      (objectiveDef model objective accepts)
       options (initialState? := initialState?) (step := step)
-  fromRuntimeObjective model objective runtimeObjective
+  fromRuntimeObjective model objective accepts runtimeObjective
 
 /-- Read the complete parameter-and-buffer state. -/
-def state {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def state {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (runner : Runner α model target) :
-    IO (TensorPack α (nn.Sequential.stateShapes model)) :=
+    IO (TensorPack α (Model.stateShapes model)) :=
   (objectiveModule runner).state
 
 /-- The state's entries one tensor at a time (`nn.ObjectiveModule.forStateValues`). -/
-def forStateValues {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def forStateValues {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α] [TensorTransfer α]
     (runner : Runner α model target) (visit : FloatArray → IO Unit) : IO Unit :=
   TorchLean.nn.ObjectiveModule.forStateValues (objectiveModule runner) visit
 
 /-- Replace the complete parameter-and-buffer state. -/
-def setState {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def setState {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
-    (runner : Runner α model target) (state : TensorPack α (nn.Sequential.stateShapes model)) :
+    (runner : Runner α model target) (state : TensorPack α (Model.stateShapes model)) :
     IO Unit :=
   (objectiveModule runner).setState state
 
-/-- Evaluate one input in the given mode (training by default). -/
-def forward {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+/-- Evaluate one input, a tensor in `α` or an index tensor (`Sample.Entry`), in the given mode
+(training by default). -/
+def forward {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (runner : Runner α model target)
-    (input : Tensor α σ) (mode : nn.Mode := .train) : IO (Tensor α τ) :=
+    (input : Tensor (Sample.Entry α indices) σ) (mode : nn.Mode := .train) : IO (Tensor α τ) :=
   Evaluator.run (predictor runner mode)
-    (TorchLean.Pack.singleton input) TorchLean.Pack.nil
+    (inputValues indices input) (inputData target indices input)
 
 /--
 Scalar loss of one sample in the given mode (training by default).
@@ -208,12 +229,12 @@ Scalar loss of one sample in the given mode (training by default).
 Training uses the objective's random stream and buffer updates. Evaluation uses a reusable
 no-gradient evaluator over the live parameters without updating running buffers.
 -/
-def loss {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def loss {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
-    (runner : Runner α model target) (sample : target.Sample α σ)
+    (runner : Runner α model target) (sample : target.Sample α σ indices)
     (mode : nn.Mode := .train) : IO α := do
-  let (arguments, data) := sampleInputs sample
+  let (arguments, data) := runner.inputs sample
   let value ← match mode with
     | .train => (objectiveModule runner).loss arguments data
     | .eval => Evaluator.run (lossEvaluator runner) arguments data
@@ -228,14 +249,15 @@ end Runner
 (`optim.Optimizer.nativeAt?`), `native?` runs instead. At each step index it receives the kernel
 that the optimizer's `native?` returns for the initialized state and the step's scheduled learning
 rate. No host optimizer state is built then, since a native update reads none of it. -/
-def Runner.withBoundOptimizer {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def Runner.withBoundOptimizer {σ τ : Shape} {indices : Option Nat}
+    {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α β : Type} [TorchLean.Storage α] [Context α]
     [FromFloat α]
     (runner : Runner α model target) (config : TorchLean.optim.Config)
     (scheduler : Option TorchLean.Trainer.Schedule)
     (continuation :
-      (optimizer : optim.Optimizer α (nn.Sequential.stateShapes model)) →
+      (optimizer : optim.Optimizer α (Model.stateShapes model)) →
       optimizer.State → (Nat → optimizer.State → optimizer.State) → IO β)
     (native? : Option ((Nat → optim.Native α) → IO β) := none) : IO β := do
   match scheduler with
@@ -247,7 +269,7 @@ def Runner.withBoundOptimizer {σ τ : Shape} {model : TorchLean.nn.Sequential �
     scheduler.map (fun config => config.rate step)
       |>.getD config.lr
   nn.ObjectiveModule.withConfiguredOptimizer (α := α)
-    (stateShapes := nn.Sequential.stateShapes model) (Runner.runtime runner) config
+    (stateShapes := Model.stateShapes model) (Runner.runtime runner) config
     fun optimizer => do
       let module := Runner.objectiveModule runner
       if let (some native, some kernelAt) := (native?, optimizer.nativeAt?) then
@@ -316,22 +338,22 @@ With `withLoss := false` the losses are not read back and the second component i
 and every gradient coordinate are the `Mean.value` of their per-sample values, so the batch size is
 never rounded into `α`.
 -/
-def Runner.meanGradAndLoss {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def Runner.meanGradAndLoss {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (runner : Runner α model target)
-    (batch : Array (target.Sample α σ)) (withLoss : Bool) :
-    IO (TensorPack α (nn.Sequential.stateShapes model) × α) := do
+    (batch : Array (target.Sample α σ indices)) (withLoss : Bool) :
+    IO (TensorPack α (Model.stateShapes model) × α) := do
   match batch[0]? with
   | none => throw <| IO.userError "Trainer.Runner.meanGradAndLoss: empty batch"
   | some firstSample =>
       let objective := Runner.objectiveModule runner
       -- Sample `k` draws its random tensors from stream `k` of the step, as on the CUDA path.
       let base ← objective.beginStep
-      let sampleGradient (k : ℕ) (sample : target.Sample α σ) :
-          IO (TensorPack α (nn.Sequential.stateShapes model) × α) :=
+      let sampleGradient (k : ℕ) (sample : target.Sample α σ indices) :
+          IO (TensorPack α (Model.stateShapes model) × α) :=
         objective.withSampleStream base k do
-          let (arguments, data) := sampleInputs sample
+          let (arguments, data) := runner.inputs sample
           if withLoss then
             let (gradient, lossValue) ← objective.grad arguments data (value := true)
             pure (gradient, TorchLean.Tensor.item lossValue)
@@ -375,13 +397,13 @@ or after it, puts the trainer back as it was before it (`ScalarTrainer.saveStep`
 `state` stays the optimizer state to continue from. Set `loss := true` to return
 `(nextOptimizerState, meanLoss)`.
 -/
-def Runner.step {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def Runner.step {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (runner : Runner α model target)
-    (optimizer : optim.Optimizer α (nn.Sequential.stateShapes model))
+    (optimizer : optim.Optimizer α (Model.stateShapes model))
     (state : optimizer.State)
-    (batch : Array (target.Sample α σ)) (loss : Bool := false) :
+    (batch : Array (target.Sample α σ indices)) (loss : Bool := false) :
     IO (match loss with
       | false => optimizer.State
       | true => optimizer.State × α) := by
@@ -391,14 +413,14 @@ def Runner.step {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
       throw <| IO.userError "Trainer.Runner.step: empty batch"
     let objective := Runner.objectiveModule runner
     if hSingleton : batch.size = 1 then
-      let (arguments, data) := sampleInputs (batch[0]'(by simp [hSingleton]))
+      let (arguments, data) := runner.inputs (batch[0]'(by simp [hSingleton]))
       if withLoss then
         let (nextOptimizerState, lossValue) ←
           objective.step optimizer state arguments data (loss := true)
         return (nextOptimizerState, TorchLean.Tensor.item lossValue)
       else
         return (← objective.step optimizer state arguments data, 0)
-    let arguments := batch.map sampleInputs
+    let arguments := batch.map runner.inputs
     let restore ← objective.saveStep
     if let some (nextState, lossValue) ←
         TorchLean.nn.ObjectiveModule.tryStep
@@ -425,11 +447,11 @@ def Runner.step {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
 
 /-- Stateful optimizer step functions and completed-step counter for one runner. -/
 structure Stepper (α : Type) [TorchLean.Storage α] [Context α]
-    {σ τ : Shape} (model : TorchLean.nn.Sequential σ τ)
+    {σ τ : Shape} {indices : Option Nat} (model : Trainer.Model σ τ indices)
     (target : autograd.Model.Target := .value τ) where
   private mk ::
-  private runBatch : Array (target.Sample α σ) → IO α
-  private runBatchSilently : Array (target.Sample α σ) → IO Unit
+  private runBatch : Array (target.Sample α σ indices) → IO α
+  private runBatchSilently : Array (target.Sample α σ indices) → IO Unit
   private stepRef : IO.Ref Nat
   /- The state values of an optimizer that updates on the host (`optim.Optimizer.stateValues?`), or
   `none` when the backend holds the state (a native update). -/
@@ -449,11 +471,11 @@ and from the action that saves what a step changes and returns the action that p
 kind `step` with the counter's value before it (`Profiler.stage`); `device` says that the steps run
 on a CUDA session, whose step spans then measure device time and run the capture's meters
 (allocator deltas and native counts) as its settings select. -/
-opaque create {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque create {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
-    (runBatch : Array (target.Sample α σ) → IO α)
-    (runBatchSilently : Array (target.Sample α σ) → IO Unit)
+    (runBatch : Array (target.Sample α σ indices) → IO α)
+    (runBatchSilently : Array (target.Sample α σ indices) → IO Unit)
     (stepRef : IO.Ref Nat)
     (hostState : IO (Option (List (optim.Optimizer.StateValues α))) :=
       throw <| IO.userError "Trainer: this stepper does not list its optimizer state")
@@ -473,25 +495,25 @@ end Stepper
 namespace Stepper
 
 /-- The hidden loss-returning batch-step function. -/
-opaque action {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque action {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (stepper : Stepper α model target) :
-    Array (target.Sample α σ) → IO α :=
+    Array (target.Sample α σ indices) → IO α :=
   match stepper with
   | ⟨runBatch, _, _, _, _, _⟩ => runBatch
 
 /-- The hidden batch-step function that does not read the loss back. -/
-opaque silentAction {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque silentAction {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (stepper : Stepper α model target) :
-    Array (target.Sample α σ) → IO Unit :=
+    Array (target.Sample α σ indices) → IO Unit :=
   match stepper with
   | ⟨_, runBatchSilently, _, _, _, _⟩ => runBatchSilently
 
 /-- The hidden completed-step counter. -/
-opaque counter {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque counter {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (stepper : Stepper α model target) : IO.Ref Nat :=
@@ -501,7 +523,7 @@ opaque counter {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
 /-- The state values of an optimizer that updates on the host, one entry per parameter
 (`optim.Optimizer.stateValues?`), or `none` when the backend holds the optimizer's state; fails for
 a host optimizer that does not list its values. -/
-opaque hostStateValues {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque hostStateValues {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (stepper : Stepper α model target) : IO (Option (List (optim.Optimizer.StateValues α))) :=
@@ -513,7 +535,7 @@ an optimizer that updates on the host (`optim.Optimizer.restoreValues?`), and re
 replaces the state's values by them; nothing changes until that action runs. When the backend
 holds the optimizer's state, `values` must be empty. Fails for a host optimizer that cannot take
 its values back. -/
-opaque restoreHostState {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque restoreHostState {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (stepper : Stepper α model target) : List (optim.Optimizer.StateValues α) → IO (IO Unit) :=
@@ -524,7 +546,7 @@ opaque restoreHostState {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
 of `Runner.stepper`, the trainer's state (`ScalarTrainer.saveStep`), the optimizer state the
 stepper holds and its counter. A caller that reads a step's result after the step returns and fails
 there runs the action to undo the step. -/
-opaque save {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+opaque save {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (stepper : Stepper α model target) : IO (IO Unit) :=
@@ -537,19 +559,19 @@ Apply one optimizer update, optionally returning its scalar loss.
 `batch := true` takes a nonempty array and averages gradients at the same parameter point. The
 counter advances once for the whole batch. `loss := false` avoids reading the loss back.
 -/
-def step {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def step {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target} {Input : Type}
     {α : Type} [TorchLean.Storage α] [Context α]
     (stepper : Stepper α model target) (sample : Input) (batch : Bool := false)
     (loss : Bool := false)
-    [BatchInput (target.Sample α σ)
-      (Array (target.Sample α σ)) batch Input] :
+    [BatchInput (target.Sample α σ indices)
+      (Array (target.Sample α σ indices)) batch Input] :
     IO (match loss with | false => Unit | true => α) := by
   have inputType := BatchInput.type_eq
-    (single := target.Sample α σ)
-    (many := Array (target.Sample α σ)) (batch := batch)
+    (single := target.Sample α σ indices)
+    (many := Array (target.Sample α σ indices)) (batch := batch)
   subst Input
-  let samples : Array (target.Sample α σ) := by
+  let samples : Array (target.Sample α σ indices) := by
     cases batch with
     | false => exact #[sample]
     | true => exact sample
@@ -568,7 +590,7 @@ def step {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
         action stepper samples
 
 /-- Read the number of completed optimizer steps. -/
-def steps {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def steps {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
     (stepper : Stepper α model target) : IO Nat :=
@@ -583,7 +605,7 @@ Every step trains through the runner's objective, applies the schedule for the c
 and advances the completed-step counter once per batch. Every batch, a single sample included,
 goes through `step`.
 -/
-def Runner.stepper {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
+def Runner.stepper {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α] [FromFloat α]
     (runner : Runner α model target) (optimizer : TorchLean.optim.Config)
@@ -593,11 +615,11 @@ def Runner.stepper {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
   -- A native optimizer on a trainer with its own step: each batch is one native update with the
   -- step's kernel, as `step` makes it through `nn.ObjectiveModule.tryStep`.
   let native (kernelAt : Nat → optim.Native α) := do
-    let run (batch : Array (target.Sample α σ)) (readLoss : Bool) : IO α := do
+    let run (batch : Array (target.Sample α σ indices)) (readLoss : Bool) : IO α := do
       if batch.isEmpty then
         throw <| IO.userError "Trainer.Runner.step: empty batch"
       let stepIndex ← stepRef.get
-      let arguments := batch.map sampleInputs
+      let arguments := batch.map runner.inputs
       let restore ← (Runner.objectiveModule runner).saveStep
       let some lossValue ← TorchLean.nn.ObjectiveModule.stepNative
           (Runner.objectiveModule runner) (kernelAt stepIndex) arguments readLoss
@@ -630,7 +652,7 @@ def Runner.stepper {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
   withBoundOptimizer runner optimizer scheduler (native? := some native)
       fun runtimeOptimizer initialState scheduleState => do
     let stateRef ← IO.mkRef initialState
-    let runBatch := fun (batch : Array (target.Sample α σ)) => do
+    let runBatch := fun (batch : Array (target.Sample α σ indices)) => do
       let stepIndex ← stepRef.get
       let state := scheduleState stepIndex (← stateRef.get)
       let (nextOptimizerState, lossValue) ←
@@ -638,7 +660,7 @@ def Runner.stepper {σ τ : Shape} {model : TorchLean.nn.Sequential σ τ}
       stateRef.set nextOptimizerState
       stepRef.set (stepIndex + 1)
       pure lossValue
-    let runBatchSilently := fun (batch : Array (target.Sample α σ)) => do
+    let runBatchSilently := fun (batch : Array (target.Sample α σ indices)) => do
       let stepIndex ← stepRef.get
       let state := scheduleState stepIndex (← stateRef.get)
       let nextOptimizerState ←

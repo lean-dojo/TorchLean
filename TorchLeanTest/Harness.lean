@@ -32,7 +32,7 @@ def checkInteropDependency (name : String) (available : Bool) : IO Bool := do
     throw <| IO.userError <|
       s!"required interop dependency {name} is unavailable in python3; " ++
       s!"install {name} in the active Python environment " ++
-      "(scripts/checks/requirements-interop.txt pins numpy and onnx)"
+      "(scripts/checks/requirements-interop.txt pins numpy, onnx and safetensors)"
   pure available
 
 /-- Throw `label` unless `ok`. -/

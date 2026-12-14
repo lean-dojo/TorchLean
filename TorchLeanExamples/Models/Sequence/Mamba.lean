@@ -18,9 +18,10 @@ public import TorchLeanExamples.Models.Training
 Runnable byte-level language-model training with the public Mamba constructor
 `nn.Mamba.languageModel`.
 
-The model is trainable end-to-end:
+The model is trainable end-to-end on byte ids:
 
-`mamba(contextLength, vocabularySize, modelWidth) → linear(modelWidth → vocabularySize)`
+`embedding(vocabularySize → modelWidth) → mamba(contextLength, modelWidth, modelWidth) →
+linear(modelWidth → vocabularySize)`
 
 and the same code runs on CPU or CUDA through TorchLean autograd.
 
@@ -54,7 +55,7 @@ def usage : String :=
     , ""
     , "Training:"
     , "  --steps N          optimizer updates (default: 1)"
-    , "  --batch-size N     corpus windows accumulated per update (default: 1)"
+    , "  --accumulate N     corpus windows averaged into one update (default: 1)"
     , "  --windows N        corpus windows available to training (default: 1)"
     , "  --lr X             Adam learning rate (default: 0.002)"
     , "  --log PATH|false   write a TrainLog JSON, or disable logging"
@@ -92,14 +93,14 @@ local instance : NeZero vocabularySize := ⟨by decide⟩
 def byteIndex (id : Nat) : Fin vocabularySize :=
   Fin.ofNat vocabularySize id
 
-/-- Input shape: one sequence of one-hot byte tokens. -/
-abbrev inputShape : Shape := modelConfig.inputShape contextLength
+/-- Input shape: one sequence of byte ids. -/
+abbrev inputShape : Shape := modelConfig.tokenShape contextLength
 
 /-- Output shape: one vocabulary-logit row per input position. -/
 abbrev outputShape : Shape := modelConfig.outputShape contextLength
 
 /-- Public Mamba language-model constructor specialized to the example config. -/
-def model : nn.Builder (nn.Sequential inputShape outputShape) :=
+def model : nn.Builder (nn.IndexedModel inputShape outputShape (Fin vocabularySize)) :=
   nn.Mamba.languageModel modelConfig contextLength
 
 /-- Command-local training, sampling, and corpus-window controls. -/
@@ -136,17 +137,14 @@ def parse (args : List String) : Except String (Options × List String) := do
 
 end Options
 
-/-- Convert a token window into the one-hot next-token sample consumed by the Mamba model. -/
+/-- Convert a token window into the next-token sample of byte ids consumed by the Mamba model. -/
 def sample (ids : Tensor Nat [contextLength + 1]) :
-    Sample.Supervised Float inputShape outputShape :=
-  Data.CausalLM.oneHotSample (α := Float) []
-    (sequenceLength := contextLength)
-    (vocabularySize := vocabularySize)
-    (ids.map byteIndex)
+    Sample.Supervised (Fin vocabularySize) inputShape inputShape :=
+  Data.CausalLM.tokenSample [] (sequenceLength := contextLength) (ids.map byteIndex)
 
 /-- Build a finite training set from approximately evenly spaced corpus windows. -/
 def samples (corpus : String) (windows : Nat) :
-    Data.SampleStream (Sample.Supervised Float inputShape outputShape) :=
+    Data.SampleStream (Sample.Supervised (Fin vocabularySize) inputShape inputShape) :=
   Data.CausalLM.byteSamples contextLength vocabularySize byteIndex windows corpus paddingByte
 
 /-- Print the current argmax prediction beside the prompt and shifted target text. -/
@@ -165,7 +163,7 @@ Autoregressively extend the prompt with `predict`, restricted to printable ASCII
 is set, and decode the result as text.
 -/
 def generate
-    (predict : Tensor Float inputShape → IO (Tensor Float outputShape))
+    (predict : Tensor (Fin vocabularySize) inputShape → IO (Tensor Float outputShape))
     (generation : Text.GenerationOptions) : IO String := do
   let allowToken :=
     if generation.asciiOnly then Text.isPrintableASCIIOrNewline else fun _ => true
@@ -173,7 +171,7 @@ def generate
     Text.generate contextLength paddingByte
       (Tensor.from (tokenizer.encode generation.prompt)) generation
       (fun padded predPos => do
-        let logits ← predict (Tensor.oneHot vocabularySize (padded.map byteIndex))
+        let logits ← predict (padded.map byteIndex)
         pure (logits.unstack predPos))
       (allowToken := fun i => allowToken i.val)
   pure (tokenizer.decode (ids.to (Array Nat)))
@@ -185,6 +183,7 @@ result holds the losses before and after training and the generated text, for th
 def train (runtime : Session.Config) (corpus : String)
     (options : Options) :
     IO (Float × Float × String) := do
+  CLI.Training.RunOptions.requireBatch exeName options.training.toRunOptions 1
   let samples := samples corpus options.windows
   let reportSample := sample <|
     Text.tokenWindow tokenizer (contextLength + 1) options.generation.prompt
@@ -192,11 +191,12 @@ def train (runtime : Session.Config) (corpus : String)
   let trainer := Trainer.create model <|
     { runtime with
         optimizer := optim.adam { lr := options.training.lr }
+        target := .labels inputShape [] vocabularySize
         objective := .crossEntropy 1 }
   let beforeLogits ← trainer.predict reportSample.input
   printPrediction "before" options.generation.prompt beforeLogits
   let trained ← trainer.train
-    (Data.fromStream samples)
+    (Data.fromIndexStream samples)
     (options.training.toTrainOptions
       (enableLog := false)
       (logTitle := "Mamba text training")
@@ -208,7 +208,7 @@ def train (runtime : Session.Config) (corpus : String)
   trained.printSummary
   let lossBefore := trained.report.loss.before
   let lossAfter := trained.report.loss.after
-  let generated ← generate trained.predict options.generation
+  let generated ← generate (fun input => trained.predict input) options.generation
   IO.println s!"  generated={Text.quote generated}"
   IO.println s!"  corpus_bytes={corpus.toByteArray.size} windows={samples.size}"
   IO.println s!"  sampling=top_k({options.generation.topK}), temperature={

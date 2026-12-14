@@ -6,6 +6,7 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.CUDA.LibTorch.Buffer
 public import TorchLean.Tensor.Datatype
 
 /-!
@@ -13,22 +14,23 @@ public import TorchLean.Tensor.Datatype
 
 The LibTorch bridge reads a buffer in row-major order, the last axis fastest. A `Float` tensor
 already is such a buffer, which `Tensor.to tensor FloatArray` exposes and `Tensor.reshape?` reads
-back at a shape. A Boolean mask is not, so `LibTorch.flattenBoolMask` writes it with `1.0` for
-`true` and `0.0` for `false`.
+back at a shape. A Boolean mask is stored as a row-major `Array Bool` (`Tensor.toArray`, no copy),
+which `LibTorch.uploadMask` hands to the device cache of masks (`Buffer.ofMask`): `1` for `true`
+and `0` for `false`, reused for the same mask object or the same entries while its entry is
+cached.
 -/
 
 @[expose] public section
 
-open TorchLean.Shape (size)
-
 namespace TorchLean
 namespace LibTorch
 
-/-- Flatten a `TorchLean.Tensor Bool s` mask into a row-major `FloatArray`, with `1.0` for `true`
-and `0.0` for `false`. -/
-def flattenBoolMask {s : Shape} (mask : Tensor Bool s) : FloatArray :=
-  Tensor.foldl (fun acc value => acc.push (if value then 1.0 else 0.0))
-    (FloatArray.emptyWithCapacity (Shape.size s)) mask
+/-- A `TorchLean.Tensor Bool s` mask as a device buffer of `dtype`, `1` for `true` and `0` for
+`false` in row-major order, through the device cache of masks (`Buffer.ofMask`): a mask that is the
+same object as, or has the entries of, one uploaded before is not uploaded again while its entry
+is cached, outside replay regions. -/
+def uploadMask {s : Shape} (mask : Tensor Bool s) (dtype : DType) : Buffer :=
+  Buffer.ofMask mask.toArray dtype
 
 end LibTorch
 end TorchLean

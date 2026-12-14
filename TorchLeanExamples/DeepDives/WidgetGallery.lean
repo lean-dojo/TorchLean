@@ -225,8 +225,8 @@ def affine : Array (Option (CROWN.FlatAffineBounds Float)) :=
   CROWN.Op.runCROWN (graph (op := .add)) payload { inputId := 0, inputDim := 2 } seeds
     boxes inputBox
 
-private def record : Result (Tape (SomeTensor Float)) := do
-  let (t0, aId) := Tape.leaf (Tape.empty : Tape (SomeTensor Float))
+private def record : Result (Tape (Tape.Value Float)) := do
+  let (t0, aId) := Tape.leaf (Tape.empty : Tape (Tape.Value Float))
     (.ofTensor (Tensor.full [] 2.0)) (name := some "a")
   let (t1, bId) := Tape.leaf t0 (.ofTensor (Tensor.full [] 3.0)) (name := some "b")
   let (t2, abId, _) ← Tape.apply t1 "mul" (Op.mul (s := [])) (aId, bId, ())
@@ -238,7 +238,7 @@ A four-node autograd tape computing `a * b + b` at `a = 2`, `b = 3`.
 
 The `decide` establishes that recording succeeded, so the widget receives the complete tape.
 -/
-def tape : Tape (SomeTensor Float) :=
+def tape : Tape (Tape.Value Float) :=
   have succeeds : record.toOption.isSome = true := by decide
   record.toOption.get succeeds
 

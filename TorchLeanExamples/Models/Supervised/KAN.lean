@@ -47,7 +47,7 @@ def exeName : String := "kan"
 /-- Default JSON loss-curve path for this command. -/
 def defaultLogPath : System.FilePath := Training.artifactPath "kan"
 
-/-- Static minibatch size for the Auto MPG tabular loader. -/
+/-- Rows in a minibatch of the Auto MPG loader when `--batch-size` is not given. -/
 def batchSize : Nat := 5
 
 /-- The Auto MPG predictors, `RealData.autoMPGFeatures`. -/
@@ -63,36 +63,41 @@ abbrev modelConfig : nn.KAN.Config :=
     outputWidth := outputWidth
     edge := nn.PiecewiseLinear.edgeFamily { gridSize := 4, inputScale := 3 } }
 
-/-- Input shape for one batch, derived from the KAN config so the two cannot disagree. -/
-abbrev inputShape := modelConfig.inputShape [batchSize]
-/-- Output shape for one batch. -/
-abbrev outputShape := modelConfig.outputShape [batchSize]
+/-- Input shape for a minibatch of `batch` rows, derived from the KAN config so the two cannot
+disagree. -/
+abbrev inputShape (batch : Nat := batchSize) := modelConfig.inputShape [batch]
+/-- Output shape for a minibatch of `batch` rows. -/
+abbrev outputShape (batch : Nat := batchSize) := modelConfig.outputShape [batch]
 
-/-- The KAN model. The `Trainer` objective decides whether it does regression or classification. -/
-def model : nn.Builder (nn.Sequential inputShape outputShape) :=
-  nn.kan modelConfig [batchSize]
+/-- The KAN model over a minibatch of `batch` rows. The `Trainer` objective decides whether it does
+regression or classification. -/
+def model (batch : Nat := batchSize) :
+    nn.Builder (nn.Sequential (inputShape batch) (outputShape batch)) :=
+  nn.kan modelConfig [batch]
 
-/-- Train the KAN with Adam on mean squared error. -/
+/-- Train the KAN with Adam on mean squared error, on minibatches of `--batch-size` rows. -/
 def train (runtime : Session.Config) (flags : Options.Training Options.CSV) :
-    IO (Trainer.TrainedModel inputShape outputShape) := do
+    IO Trainer.Report := do
   Data.requireFile exeName "CSV dataset" flags.data.path RealData.missingAutoMPGHint
+  let batch := flags.training.batchSize
   let trainer :=
-    Trainer.create model <|
+    Trainer.create (model batch) <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
           objective := .mse }
-  trainer.train
-    (RealData.autoMPG flags.data.path batchSize runtime.seed)
+  let trained ← trainer.train
+    (RealData.autoMPG flags.data.path batch runtime.seed)
     (flags.training.toTrainOptions
       (logTitle := "KAN Auto MPG regression")
-      (logNotes := #[s!"data={flags.data.path}", s!"batch={batchSize}",
+      (logNotes := #[s!"data={flags.data.path}", s!"batch={batch}",
         s!"edge={modelConfig.edge.name}"]))
+  pure trained.report
 
 /-- CLI entry point for Auto MPG regression, defaulting to 20 steps at learning rate `1e-2`. -/
 def main (args : List String) : IO UInt32 :=
   CSV.train exeName args
     Data.RealPaths.autoMPGCSV defaultLogPath 20 1e-2
     (Training.banner exeName "Auto MPG KAN regression")
-    train (fun result => result.printSummary)
+    train (fun result => result.printSummary) (defaultBatchSize := batchSize)
 
 end TorchLeanExamples.Models.Supervised.KAN

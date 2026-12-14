@@ -256,13 +256,7 @@ def concatBranches {σ s : Shape} {n m : Nat} {batchShape : Shape}
     Sequential σ (batchShape ++ Shape.dim (n + m) s) :=
   nn.Sequential.fromLayer <|
     Layer.combineBranches "ConcatBranches" f g fun {α} _ _ {mRuntime} _ _ yF yG =>
-      have set (k : Nat) :
-          (batchShape ++ Shape.dim 0 s).set batchShape.length k = batchShape ++ Shape.dim k s := by
-        simp [Shape.dim]
-      set (n + m) ▸ Ops.apply (m := mRuntime) (α := α)
-        (.cat (s := batchShape ++ Shape.dim 0 s)
-          ⟨batchShape.length, by simp [Shape.dim, Shape.rank]⟩ [n, m])
-        ((set n).symm ▸ yF, (set m).symm ▸ yG, ())
+      functional.catAfter (m := mRuntime) (α := α) yF yG
 
 end nn
 

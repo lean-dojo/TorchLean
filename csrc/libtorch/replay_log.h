@@ -60,21 +60,6 @@ class OnDevice {
   cuda_guard guard_;
 };
 
-// `c10::cuda::CUDAStreamGuard`: `stream` is torch's current stream of device `index` while it
-// lives, then the previous one.
-class OnStream {
- public:
-  OnStream(gpu::stream stream, std::int32_t index) {
-    check(aoti_torch_create_cuda_stream_guard(stream, index, &guard_));
-  }
-  ~OnStream() { aoti_torch_delete_cuda_stream_guard(guard_); }
-  OnStream(const OnStream&) = delete;
-  OnStream& operator=(const OnStream&) = delete;
-
- private:
-  CUDAStreamGuardHandle guard_ = nullptr;
-};
-
 // The tensor and storage behind `t`, and their reference counts.
 inline unstable::tensor_identity identity(const Tensor& t) { return unstable::identity(t.get()); }
 
@@ -188,11 +173,14 @@ struct Slot {
   std::optional<Tensor> bound;
 };
 
-// A host array a call uploads: the graph copies `staging`, which each replay fills.
+// A host array a call uploads: the graph copies `staging`, which each replay fills. The array is a
+// `FloatArray`, or, with `naturals`, a Lean `Array` of small naturals or Booleans (index vectors
+// and masks, `upload_naturals`).
 struct Upload {
   ScalarType dtype = kFloat;
   size_t count = 0;
   std::optional<Tensor> staging;
+  bool naturals = false;
 };
 
 struct Call {
@@ -222,7 +210,9 @@ struct Call {
 
 enum class Mode : uint8_t { Record, Replay, Eager };
 
-// Regions open on any thread, by epoch, so that a finalizer can find the region of a handle.
+// Regions open on any thread, by epoch, so that a release on another thread than the region's can
+// find the region of a handle. The lock guards the map; it is taken when a region opens and closes
+// and by such a release, never by the calls of the region's own thread.
 extern std::mutex registry;
 extern std::unordered_map<uint64_t, Region*> regions;
 
@@ -352,8 +342,11 @@ struct Region {
   std::vector<std::vector<std::pair<uint32_t, Owned>>> hosts;
   std::unordered_set<const void*> bound;
   bool waited = false;
-  // The handles the region gave out that are still alive; guarded by `registry`. While recording,
-  // also the live handles on each value, and the calls logged when its last handle went.
+  // The handles the region gave out that are still alive, guarded by `lock`, which the region's
+  // thread takes to give a handle out or to release one, and a release on another thread takes
+  // after `registry`. While recording, also the live handles on each value, and the calls logged
+  // when its last handle went, which only the region's thread changes.
+  std::mutex lock;
   std::unordered_set<torchlean_cuda_buffer*> live;
   std::vector<uint32_t> handles;
   std::vector<uint32_t> released;

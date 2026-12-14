@@ -105,6 +105,59 @@ and `--prec-sqrt=true`. In the
 [custom operator example]({{ '/examples/custom-computations/#define-your-own-operator' | relative_url }}),
 `gate`, declared as `x * y + x`, runs as a generated kernel with `--device cuda`.
 
+## Training on the Device
+
+On a GPU session, a training step keeps its tensors on the device. The host prepares the next
+minibatch and reads back the losses it logs.
+
+- **Optimizers.** Every optimizer of `optim.Algorithm` updates the parameters and its own state on
+  the device. SGD with and without momentum, AdaGrad, RMSProp and Adadelta are each written once,
+  as an entrywise rule (`optim.Lanes.Rule`) whose host update is the same step over tensors, and
+  `Session.entrywiseStepCUDA` runs a rule over the parameters in flat batches of one dtype, one
+  launch per operation of the rule and batch. Any optimizer that acts entry by entry runs this way
+  once it is written as a rule. Where an update `(m / (σ + ε)) lr` loses range, the device takes
+  its exact value rounded once, as the host does, in binary64 too. Adam, AdamW, Muon and SOAP have
+  device steps of their own, and `ParamList.update` moves target networks by Polyak averaging
+  (`optim.Polyak.rule`) on the device.
+- **Range guards.** The scaled batched product, attention's values pullback and `mul_div` check
+  their operands and results on the device (products outside the dtype's range, tiny or zero
+  results, intermediates that are not finite), and an entry they flag is recomputed there as its
+  exact value rounded once to the buffer's format. No flag is read on the host. The kernels are
+  in `csrc/libtorch/exact.cpp`, and the recovered entries are tested bit for bit against the
+  exact replays of the specification in binary32, binary64, binary16 and bfloat16.
+- **Buffers.** Batch normalization updates its running mean and variance with the session's own
+  operators, outside differentiation, so the update runs on the device and inside a replayed step.
+  Where a channel's sum or squares overflow although its mean or variance does not, the two are
+  computed again from the channel divided by its largest magnitude, in one kernel per update that
+  decides every channel on the device and copies the channels whose statistics are finite.
+- **Index data.** Gathers, scatters, embeddings and `indexAt` form their positions on the device
+  from one entry per index and one per remaining axis, so labels, token ids and edge lists are
+  uploaded as indices and never expanded on the host. The exception is a binary16 or bfloat16
+  scatter-add with deterministic algorithms, which forms its positions on the host and doesn't
+  replay. Masks and data-independent constants go through a device cache, so passing the same one
+  again uploads nothing while it stays cached. Inside a replayed step each replay stages it again.
+- **Gradients.** A native call that returns several gradients computes none for an input that
+  needs none (the model's input, a target, a frozen weight) in the extrema, cross-entropy, layer
+  normalization, the convolutions and the selective scan. Batch normalization, attention's values
+  pullback and the scatter extrema compute their gradients together and drop the unneeded ones.
+- **Gate activations.** Sigmoid's value and the sigmoid and tanh pullbacks are one kernel each on
+  binary32 and binary64 buffers. Each runs the operations of the ATen composition it replaces
+  (about forty kernels for a pullback) and writes the same words. A GRU training step at batch 32,
+  32 time steps and width 128 launches 3,012 kernels where it launched 8,612.
+- **Off-policy targets.** DDPG, TD3 and SAC compute their critic targets inside the critic's
+  objective, from the target networks where they are, so an update on the device reads nothing
+  back.
+
+RNN, GRU and LSTM layers run each time step as one operation over the whole minibatch, graph
+layers propagate along edge lists without an `[n, n]` matrix, and the trainer takes models of
+token ids directly (`Trainer.create` on an `nn.IndexedModel`). A loss may contain input
+derivatives of the model (`autograd.Model.jetRef`): a forward-mode interpreter runs each
+operator's tangent rule with the session's operators, and the session's reverse sweep
+differentiates the result. The [trust boundaries][trust-kernels] list each kernel outside ATen
+with the test that checks it.
+
+[trust-kernels]: https://github.com/lean-dojo/TorchLean/blob/main/docs/TRUST_BOUNDARIES.md#kernels-and-host-steps-outside-aten
+
 ## AMD GPUs
 
 With `-Krocm=true` and a ROCm build of torch ([installation]({{ '/installation/#amd-rocm' | relative_url }})),
@@ -174,8 +227,17 @@ TORCHLEAN_CUDA_DETERMINISTIC_REDUCTIONS=1 \
 ```
 
 Deterministic execution doesn't establish bitwise agreement with a particular FloatLib reference
-or across torch releases and devices, and apart from the sum of a whole tensor it fixes no
-particular order of addition.
+or across torch releases and devices, and apart from the sum of a whole tensor and sums along an
+axis it fixes no particular order of addition.
+
+The largest entry of each row (`Buffer.reduceMaxByRow`, which softmax subtracts) ignores NaNs and
+counts `+0` above `-0`, so it's the same word whatever order the entries are compared in, with or
+without deterministic algorithms.
+
+With deterministic algorithms, the sum of a whole tensor follows the tree of
+`LibTorch.reduceSumTree`, one kernel a pass, and a sum along an axis is the fold in order along it,
+one kernel. A fold in order is one chain of additions, so it's slow along a long axis: one row of
+2^20 binary32 entries takes 7.6 ms on an A100, where ATen's sum takes 0.04 ms.
 
 When we want a fixed order, `TorchLean.LibTorch.setReproducibleMatmul true`, or
 `reproducibleMatmul := true` in `Session.Config`, computes matrix products in binary32 and binary64

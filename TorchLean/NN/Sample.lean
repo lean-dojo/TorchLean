@@ -16,7 +16,8 @@ dataset yields, with both shapes in the type: an input in the scalar `α` and a 
 in `γ`, the scalar itself by default and class indices `Fin classes` for labels. Datasets and
 trainers pass samples in this form, and `Sample.Batch` is the same record with a leading batch
 dimension. `mapInput`, `mapTarget` and `map` transform the tensors. `Sample.Entry α classes` is the
-entry type of a target in a dataset of the scalar `α`: `α` itself, or `Fin c` for `some c`.
+entry type of a target or an input in a dataset of the scalar `α`: `α` itself, or `Fin c` for
+`some c`, class labels for a target and indices such as token ids for an input.
 -/
 
 @[expose] public section
@@ -38,9 +39,9 @@ abbrev Batch (α : Type) [TorchLean.Storage α]
     (n : Nat) (σ τ : Shape) (γ : Type := α) [TorchLean.Storage γ] :=
   Supervised α (Shape.dim n σ) (Shape.dim n τ) γ
 
-/-- The entry type of a target in a dataset of the scalar `α`: `α` for `none`, class indices
-`Fin classes` for `some classes`. Reducible, so that a target of `none` is a tensor in `α` to
-instance search. -/
+/-- The entry type of a target or an input in a dataset of the scalar `α`: `α` for `none`,
+indices `Fin classes` for `some classes` (class labels of a target, token ids of an input).
+Reducible, so that a target of `none` is a tensor in `α` to instance search. -/
 @[reducible] def Entry (α : Type) : Option Nat → Type
   | none => α
   | some classes => Fin classes

@@ -40,6 +40,20 @@ def sequenceFinM {m : Type u → Type v} [Monad m] {α : Type u} {n : Nat}
   let values ← Vector.ofFnM f
   pure values.get
 
+/-- Entry `i` of an array of `n` entries. A loop that reads a family `f` many times reads it
+through `readArray xs Array.size_ofFn` with `xs := Array.ofFn f` bound by `let`: compiled code
+builds `xs` once, where it is bound, so each `f i` (a slice, a product) is built once, and
+`readArray_ofFn` gives back `f`. The array must be an argument: a definition that took `f` and
+built the array itself would be eta-expanded by the compiler, and every read would build it
+again. -/
+def readArray {α : Type u} {n : Nat} (xs : Array α) (h : xs.size = n) (i : Fin n) : α :=
+  xs[i.val]'(h ▸ i.isLt)
+
+/-- Reading `Array.ofFn f` back by index is `f`. -/
+@[simp] theorem readArray_ofFn {α : Type u} {n : Nat} (f : Fin n → α) :
+    readArray (Array.ofFn f) Array.size_ofFn = f :=
+  funext fun i => by simp [readArray]
+
 section
 open TorchLean.Tensor
 open TorchLean.Shape (Coord)

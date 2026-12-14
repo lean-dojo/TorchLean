@@ -3,15 +3,14 @@
 // The file has three parts. The first is the cache of kernel sources for the reproducible product,
 // whose CUDA kernel Lean generates (`TorchLean.Kernel.Matmul`). The second is the batched product,
 // computed either by that kernel or by ATen's `bmm`. The third is the scaled batched product,
-// which also returns a range-loss flag: when the flag is set, Lean recomputes the product on the
-// host from the original operands. In this file "replay" means that host recomputation. The flag
-// is read on the host through `replay::guard`, so under the CUDA graph replay of `replay.h` it
-// becomes a guard that the graph checks on the device.
+// which also returns a range-loss flag for each product of the batch: where the flag is set, the
+// product is recomputed from its original operands exactly and rounded once (`exact.h`), on the
+// device, so no flag is read on the host.
 #include "torchlean_libtorch.h"
+#include "exact.h"
 #include "replay.h"
 
 #include <cmath>
-#include <limits>
 #include <list>
 #include <mutex>
 #include <string>
@@ -20,10 +19,15 @@
 
 namespace torchlean {
 
-// The kernel-source cache of the reproducible product (`torchlean_libtorch.h`).
+// The kernel-source cache of the reproducible product (`torchlean_libtorch.h`). Each thread keeps
+// the launches it has found in a front of its own, read without a lock, of at most 256 of them (a
+// launch found while it holds that many replaces them all); the shared cache's lock is taken only
+// when the front misses.
 MatmulLaunch matmul_source(const std::string& owner, const std::string& key,
                            b_lean_obj_arg generate) {
   using Entry = std::pair<std::string, MatmulLaunch>;
+  constexpr size_t front_size = 256;
+  thread_local std::unordered_map<std::string, MatmulLaunch> front;
   static std::mutex lock;
   // An LRU cache, most recently used first. It holds at most 1024 kernels and at most `bytes` of
   // keys and texts, except that the newest kernel is always kept; the least recently used kernel
@@ -34,11 +38,17 @@ MatmulLaunch matmul_source(const std::string& owner, const std::string& key,
   static size_t held = 0;
   // The key starts with the owner's length, so distinct (owner, key) pairs give distinct keys.
   const auto entry = std::to_string(owner.size()) + " " + owner + " " + key;
+  if (auto it = front.find(entry); it != front.end()) return it->second;
+  const auto remember = [&](const MatmulLaunch& launch) {
+    if (front.size() >= front_size) front.clear();
+    front.emplace(entry, launch);
+    return launch;
+  };
   {
     std::lock_guard<std::mutex> guard(lock);
     if (auto it = found.find(entry); it != found.end()) {
       order.splice(order.begin(), order, it->second);
-      return it->second->second;
+      return remember(it->second->second);
     }
   }
   lean_inc(const_cast<lean_object*>(generate));
@@ -69,7 +79,7 @@ MatmulLaunch matmul_source(const std::string& owner, const std::string& key,
       order.pop_back();
     }
   }
-  return source;
+  return remember(source);
 }
 
 }  // namespace torchlean
@@ -99,8 +109,8 @@ Tensor rgemm(const MatmulLaunch& source, const Tensor& a, const Tensor& b,
                   "rgemm: no generated kernel for these operands");
   const auto count = element_count({batch, m, p});
   require(count <= UINT32_MAX, "rgemm: the product has more than 2^32 - 1 entries");
-  std::vector<Tensor> inputs{aten<"reshape">(aten<"contiguous">(a), {-1}),
-                             aten<"reshape">(aten<"contiguous">(b), {-1})};
+  std::vector<Tensor> inputs{torchlean::reshape(aten<"contiguous">(a), {-1}),
+                             torchlean::reshape(aten<"contiguous">(b), {-1})};
   if (count == 0) return aten<"empty.memory_format">({batch, m, p}, options(a));
   // The output is allocated uninitialized: the kernel's threads store each of the source's `count`
   // entries once (`TorchLean.Kernel.Thread.Program.Owns`, `TorchLean.Kernel.Block.Program.Owns`)
@@ -182,11 +192,11 @@ Tensor batched_product(uint8_t reproducible, b_lean_obj_arg generate, b_lean_obj
   return aten<"bmm">(logical(each(a, sharedA), transposeA), logical(each(b, sharedB), transposeB));
 }
 
-// `scale` times the batched product, and the range-loss flag under which Lean recomputes it on the
-// host from the original operands. The product is `batched_product`'s: the reproducible kernel
-// when `reproducible` is set, else ATen's `bmm`. The flag is a Boolean tensor of shape `[]` for the
-// whole batch or, with `each_product`, of shape `[batch]`, where each entry reads only its own
-// product's operands and result. The caller still has to gate it by the finiteness of `scale`.
+// `scale` times the batched product, and the range-loss flag of each product of the batch, under
+// which it is recomputed exactly from the original operands. The product is `batched_product`'s:
+// the reproducible kernel when `reproducible` is set, else ATen's `bmm`. The flag is a Boolean
+// tensor of shape `[batch]`, where each entry reads only its own product's operands and result.
+// The caller still has to gate it by the finiteness of `scale`.
 //
 // The flag is conservative. It is set when any of these holds, a "tiny" value being one below the
 // least normal magnitude of the dtype, zero included:
@@ -196,21 +206,22 @@ Tensor batched_product(uint8_t reproducible, b_lean_obj_arg generate, b_lean_obj
 // - otherwise, the unscaled product has a nonfinite entry, or a tiny entry whose row of `a` and
 //   column of `b` each have a nonzero entry;
 // - the scaled result has a nonfinite entry, or such a tiny entry.
-// It is cleared when an operand has a nonfinite entry, so that the native result is kept.
+// It is cleared when an operand has a nonfinite entry, so that the native result is kept. The
+// products of magnitudes and the scaled operands are rounded as ATen rounds them in the dtype, and
+// one kernel computes every flag of the batch (`exact::flags`).
 struct ScaledProduct {
   Tensor value;
-  Tensor risky;
+  exact::Flags risky;
 };
 
 ScaledProduct scaled_product(uint8_t reproducible, b_lean_obj_arg generate,
                              b_lean_obj_arg variant, const Tensor& first_value,
                              const Tensor& second_value, uint32_t batch, uint32_t m, uint32_t n,
-                             uint32_t p, uint32_t transposeA, uint32_t transposeB, double scale,
-                             bool each_product) {
-  auto storedA = transposeA ? aten<"reshape">(first_value, {batch, n, m})
-                            : aten<"reshape">(first_value, {batch, m, n});
-  auto storedB = transposeB ? aten<"reshape">(second_value, {batch, p, n})
-                            : aten<"reshape">(second_value, {batch, n, p});
+                             uint32_t p, uint32_t transposeA, uint32_t transposeB, double scale) {
+  auto storedA = transposeA ? torchlean::reshape(first_value, {batch, n, m})
+                            : torchlean::reshape(first_value, {batch, m, n});
+  auto storedB = transposeB ? torchlean::reshape(second_value, {batch, p, n})
+                            : torchlean::reshape(second_value, {batch, n, p});
   // The product of the logical operands: ATen's `bmm` on them, or the reproducible kernel on
   // their stored layouts.
   const auto product = [&](const Tensor& left, const Tensor& right) {
@@ -220,50 +231,15 @@ ScaledProduct scaled_product(uint8_t reproducible, b_lean_obj_arg generate,
   };
   auto a = logical(storedA, transposeA);
   auto b = logical(storedB, transposeB);
-  const auto minimum = min_normal(a.scalar_type());
-  const auto maximum = max_finite(a.scalar_type());
-  const auto nonzero = [](const Tensor& t) {
-    return aten<"ne.Tensor">(t, scalar_for(t, std::int64_t{0}));
-  };
-  // Whether |t| is below the least normal magnitude of the dtype.
-  const auto tiny = [&](const Tensor& t) {
-    return aten<"lt.Tensor">(aten<"abs">(t), scalar_for(t, minimum));
-  };
-  // Whether an entry of `t` is set: over the batch, or for each product over its slice of `t`.
-  const auto any = [&](const Tensor& t) {
-    if (!each_product) return aten<"any">(t);
-    return aten<"any.dim">(aten<"reshape">(t, {batch, t.numel() / batch}), 1, false);
-  };
-  // The least and greatest entry of `[batch, rows, cols]` `t`, over the batch or for each product.
-  const auto least_of = [&](const Tensor& t) {
-    return each_product ? aten<"amin">(t, {1, 2}) : aten<"amin">(t);
-  };
-  const auto most_of = [&](const Tensor& t) {
-    return each_product ? aten<"amax">(t, {1, 2}) : aten<"amax">(t);
-  };
-  auto risky = each_product ? aten<"zeros">({batch}, options(a).dtype(kBool))
-                            : aten<"zeros">({}, options(a).dtype(kBool));
-  if (a.numel() != 0 && b.numel() != 0) {
-    const auto abs_a = aten<"abs">(a);
-    const auto abs_b = aten<"abs">(b);
-    const auto least_a = least_of(where(nonzero(abs_a), abs_a,
-        full_like(abs_a, std::numeric_limits<double>::infinity())));
-    const auto least_b = least_of(where(nonzero(abs_b), abs_b,
-        full_like(abs_b, std::numeric_limits<double>::infinity())));
-    // These bounds are conservative: they may flag the product because of two magnitudes that
-    // never meet in one contraction. They also catch products that round to zero before a growing
-    // scale could recover them.
-    const auto least = aten<"mul.Tensor">(least_a, least_b);
-    const auto most = aten<"mul.Tensor">(most_of(abs_a), most_of(abs_b));
-    risky = aten<"logical_or">(aten<"lt.Tensor">(least, scalar_for(least, minimum)),
-                               aten<"gt.Tensor">(most, scalar_for(most, maximum)));
-  }
-  // An output entry whose row of `a` or column of `b` is all zero has no nonzero product to
-  // recover, so zero padding alone does not force a host recomputation. An entry whose row and
-  // column are nonzero but orthogonal is still flagged, conservatively.
-  const auto contributes = aten<"logical_and">(aten<"any.dim">(nonzero(a), 2, true),
-                                               aten<"any.dim">(nonzero(b), 1, true));
-  std::optional<Tensor> value;
+  // The operands read in place: `a` at `(g, i, k)` and `b` at `(g, k, j)`.
+  const exact::Strided left{&first_value, uint64_t{m} * n, transposeA ? 1 : uint64_t{n},
+                            transposeA ? uint64_t{m} : 1};
+  const exact::Strided right{&second_value, uint64_t{n} * p, transposeB ? 1 : uint64_t{p},
+                             transposeB ? uint64_t{n} : 1};
+  // The scalar operands as ATen reads them beside a tensor of the dtype (`scalar_for`): binary64
+  // beside binary64, binary32 beside the other dtypes.
+  const bool wide = a.scalar_type() == kDouble;
+  const auto operand = [&](double x) { return wide ? x : static_cast<double>(static_cast<float>(x)); };
   if (scale != 0.0 && std::abs(scale) < 1.0) {
     // Split the scale between the operands: a power of two near sqrt(|scale|) on the left and the
     // remainder on the right. This avoids a rounded square root, and for a power-of-two scale it
@@ -272,34 +248,71 @@ ScaledProduct scaled_product(uint8_t reproducible, b_lean_obj_arg generate,
     int exponent = 0;
     std::frexp(scale, &exponent);
     const auto power = std::ldexp(1.0, exponent / 2);
-    const auto left = aten<"mul.Tensor">(a, scalar_for(a, power));
-    const auto right = aten<"mul.Tensor">(b, scalar_for(b, scale / power));
-    // Zero counts as tiny: a nonzero original entry can underflow to zero before the
-    // contraction.
-    risky = aten<"logical_or">(risky, aten<"logical_or">(
-        any(aten<"logical_and">(nonzero(a), tiny(left))),
-        any(aten<"logical_and">(nonzero(b), tiny(right)))));
-    value = product(left, right);
-  } else {
-    const auto whole = product(a, b);
-    // Cancellation can leave a tiny or zero sum even when every term is normal. A growing scale
-    // must be applied to the original contraction, not to its already rounded result.
-    risky = aten<"logical_or">(risky, any(aten<"logical_or">(
-        aten<"logical_not">(aten<"isfinite">(whole)),
-        aten<"logical_and">(contributes, tiny(whole)))));
-    value = scale == 1.0 ? whole : aten<"mul.Tensor">(whole, scalar_for(whole, scale));
+    auto value = product(aten<"mul.Tensor">(a, scalar_for(a, power)),
+                         aten<"mul.Tensor">(b, scalar_for(b, scale / power)));
+    auto risky = exact::flags(left, right, value, value, true, operand(power),
+                              operand(scale / power), batch, m, n, p);
+    return {std::move(value), std::move(risky)};
   }
-  risky = aten<"logical_or">(risky, any(aten<"logical_or">(
-      aten<"logical_not">(aten<"isfinite">(*value)),
-      aten<"logical_and">(contributes, tiny(*value)))));
-  // Keep the native result when an original operand is nonfinite. Downloading a NaN through a
-  // widened host FloatArray could change its payload.
-  const auto nonfinite = [&](const Tensor& t) {
-    return any(aten<"logical_not">(aten<"isfinite">(t)));
+  auto whole = product(a, b);
+  // Cancellation can leave a tiny or zero sum even when every term is normal. A growing scale
+  // must be applied to the original contraction, not to its already rounded result.
+  auto value = scale == 1.0 ? whole : aten<"mul.Tensor">(whole, scalar_for(whole, scale));
+  auto risky = exact::flags(left, right, whole, value, false, 0.0, 0.0, batch, m, n, p);
+  return {std::move(value), std::move(risky)};
+}
+
+// The scaled products `scale * S B` and `scale * Sᵀ C` of the stored operand `S`
+// (`[batch, m, n]`), `B` (`[batch, n, p]`) and `C` (`[batch, m, q]`), each the product, value and
+// flags that `scaled_product` computes for it (`S` read as stored for the first and transposed,
+// `transposeA`, for the second; `generateB` and `generateC` the reproducible kernels of the two),
+// with `S` scaled once for both when the scale splits and its range checks made in one pass
+// (`exact::pair_flags`).
+std::pair<ScaledProduct, ScaledProduct> scaled_pair(
+    uint8_t reproducible, b_lean_obj_arg generateB, b_lean_obj_arg variantB,
+    b_lean_obj_arg generateC, b_lean_obj_arg variantC, const Tensor& shared, const Tensor& bValue,
+    const Tensor& cValue, uint32_t batch, uint32_t m, uint32_t n, uint32_t p, uint32_t q,
+    double scale) {
+  const auto stored = torchlean::reshape(shared, {batch, m, n});
+  const auto right1 = torchlean::reshape(bValue, {batch, n, p});
+  const auto right2 = torchlean::reshape(cValue, {batch, m, q});
+  // The products of the logical operands: ATen's `bmm`, or the reproducible kernel on the stored
+  // layouts, `S` itself for the first and the transposed logical `Sᵀ` read back as stored for the
+  // second.
+  const auto first = [&](const Tensor& left, const Tensor& right) {
+    if (!reproducible) return aten<"bmm">(left, right);
+    return batched_product(reproducible, generateB, variantB, left, right, batch, m, n, p, 0, 0);
   };
-  risky = aten<"logical_and">(risky, aten<"logical_not">(
-      aten<"logical_or">(nonfinite(a), nonfinite(b))));
-  return {std::move(*value), std::move(risky)};
+  const auto second = [&](const Tensor& left, const Tensor& right) {
+    if (!reproducible) return aten<"bmm">(left, right);
+    return batched_product(reproducible, generateC, variantC, logical(left, 1), right, batch, n,
+                           m, q, 1, 0);
+  };
+  const bool wide = stored.scalar_type() == kDouble;
+  const auto operand = [&](double x) { return wide ? x : static_cast<double>(static_cast<float>(x)); };
+  if (scale != 0.0 && std::abs(scale) < 1.0) {
+    // The split of `scaled_product`: `S` times the power of two, made once by the pass that
+    // checks `S`'s range, read by both products.
+    int exponent = 0;
+    std::frexp(scale, &exponent);
+    const auto power = std::ldexp(1.0, exponent / 2);
+    const auto range = exact::pair_operands(shared, right1, right2, true, operand(power),
+                                            operand(scale / power), batch, m, n, p, q);
+    const auto scaled = torchlean::reshape(range.scaled, {batch, m, n});
+    auto v1 = first(scaled, aten<"mul.Tensor">(right1, scalar_for(right1, scale / power)));
+    auto v2 = second(logical(scaled, 1),
+                     aten<"mul.Tensor">(right2, scalar_for(right2, scale / power)));
+    auto [f1, f2] = exact::pair_flags(range, v1, v1, v2, v2);
+    return {{std::move(v1), std::move(f1)}, {std::move(v2), std::move(f2)}};
+  }
+  const auto range =
+      exact::pair_operands(shared, right1, right2, false, 0.0, 0.0, batch, m, n, p, q);
+  auto w1 = first(stored, right1);
+  auto v1 = scale == 1.0 ? w1 : aten<"mul.Tensor">(w1, scalar_for(w1, scale));
+  auto w2 = second(logical(stored, 1), right2);
+  auto v2 = scale == 1.0 ? w2 : aten<"mul.Tensor">(w2, scalar_for(w2, scale));
+  auto [f1, f2] = exact::pair_flags(range, w1, v1, w2, v2);
+  return {{std::move(v1), std::move(f1)}, {std::move(v2), std::move(f2)}};
 }
 
 }  // namespace
@@ -314,10 +327,10 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_bmm_with_transpose(
     const auto [first_value, second_value] =
         bmm_operands(first, second, batch, m, n, p, transposeA, transposeB);
     if (batch == 0) return box(no_entries(first_value));
-    auto a = transposeA ? aten<"reshape">(first_value, {batch, n, m})
-                        : aten<"reshape">(first_value, {batch, m, n});
-    auto b = transposeB ? aten<"reshape">(second_value, {batch, p, n})
-                        : aten<"reshape">(second_value, {batch, n, p});
+    auto a = transposeA ? torchlean::reshape(first_value, {batch, n, m})
+                        : torchlean::reshape(first_value, {batch, m, n});
+    auto b = transposeB ? torchlean::reshape(second_value, {batch, p, n})
+                        : torchlean::reshape(second_value, {batch, n, p});
     return box(batched_product(reproducible, generate, variant, a, b, batch, m, n, p, transposeA,
                                transposeB));
   });
@@ -337,7 +350,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_bmm_shared(
                                                           transposeA, transposeB, sharedA, sharedB);
     if (batch == 0) return box(no_entries(first_value));
     const auto stored = [&](const Tensor& value, uint32_t shared, uint32_t rows, uint32_t cols) {
-      return aten<"reshape">(value, {shared ? 1 : batch, rows, cols});
+      return torchlean::reshape(value, {shared ? 1 : batch, rows, cols});
     };
     auto a = transposeA ? stored(first_value, sharedA, n, m) : stored(first_value, sharedA, m, n);
     auto b = transposeB ? stored(second_value, sharedB, p, n) : stored(second_value, sharedB, n, p);
@@ -346,78 +359,78 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_bmm_shared(
   });
 }
 
-// `scale` times the batched product, and whether range loss makes Lean recompute it on the host
-// from the original operands (`scaled_product` over the whole batch).
-extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_scaled_bmm(
-    uint8_t reproducible, b_lean_obj_arg generate, b_lean_obj_arg variant, b_lean_obj_arg first,
-    b_lean_obj_arg second, uint32_t batch, uint32_t m, uint32_t n, uint32_t p, uint32_t transposeA,
-    uint32_t transposeB, double scale) {
-  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_scaled_bmm, reproducible, generate, variant, first,
-                       second, batch, m, n, p, transposeA, transposeB, scale);
-  return invoke([&] {
-    const auto [first_value, second_value] =
-        bmm_operands(first, second, batch, m, n, p, transposeA, transposeB);
-    if (batch == 0) {
-      // An empty batch has no product to replay.
-      auto* result = lean_alloc_ctor(0, 2, 0);
-      lean_ctor_set(result, 0, box(no_entries(first_value)));
-      lean_ctor_set(result, 1, lean_box(false));
-      return result;
-    }
-    auto [value, risky] = scaled_product(reproducible, generate, variant, first_value,
-                                         second_value, batch, m, n, p, transposeA, transposeB,
-                                         scale, false);
-    // A single guard decides host recovery. Because tiny values include exact zeros, the guard
-    // is conservative.
-    const bool replay = std::isfinite(scale) && torchlean::replay::guard(risky);
-    auto* result = lean_alloc_ctor(0, 2, 0);
-    lean_ctor_set(result, 0, box(std::move(value)));
-    lean_ctor_set(result, 1, lean_box(replay));
-    return result;
-  });
-}
-
-// `scale` times the batched product, a flag for each product of the batch whose range loss makes
-// Lean recompute it on the host from its original operands, and whether any flag is set
-// (`scaled_product` for each product). Each flag reads its own product's operands and result, so
-// it does not depend on the other products of the batch. The flags are a buffer of `batch` entries
-// of the operands' dtype, one for a flagged product and zero otherwise, and all zero when `scale`
-// is not finite.
+// `scale` times the batched product and a flag for each product of the batch whose range loss
+// asks for its exact recomputation from its original operands (`scaled_product`). Each flag reads
+// its own product's operands and result, so it does not depend on the other products of the batch.
+// The flags are a buffer of `batch` entries of the operands' dtype, one for a flagged product and
+// zero otherwise, and all zero when `scale` is not finite. With `recover`, every entry of a flagged
+// product is the exact `scale * (a b)` entry rounded once, computed on the device
+// (`exact::contraction`); without, the product is the ordinary one. No flag is read on the host.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_scaled_bmm_groups(
     uint8_t reproducible, b_lean_obj_arg generate, b_lean_obj_arg variant, b_lean_obj_arg first,
     b_lean_obj_arg second, uint32_t batch, uint32_t m, uint32_t n, uint32_t p, uint32_t transposeA,
-    uint32_t transposeB, double scale) {
+    uint32_t transposeB, double scale, uint8_t recover) {
   TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_scaled_bmm_groups, reproducible, generate, variant,
-                       first, second, batch, m, n, p, transposeA, transposeB, scale);
+                       first, second, batch, m, n, p, transposeA, transposeB, scale, recover);
   return invoke([&] {
     const auto [first_value, second_value] =
         bmm_operands(first, second, batch, m, n, p, transposeA, transposeB);
-    // The value, the flags and whether any flag is set.
-    const auto result = [](Tensor value, Tensor flags, bool replay) {
-      auto* rest = lean_alloc_ctor(0, 2, 0);
-      lean_ctor_set(rest, 0, box(std::move(flags)));
-      lean_ctor_set(rest, 1, lean_box(replay));
-      auto* pair = lean_alloc_ctor(0, 2, 0);
-      lean_ctor_set(pair, 0, box(std::move(value)));
-      lean_ctor_set(pair, 1, rest);
-      return pair;
-    };
-    if (batch == 0) {
-      // An empty batch has no product to replay.
-      return result(no_entries(first_value), no_entries(first_value), false);
-    }
+    // An empty batch has no product to recompute.
+    if (batch == 0) return product(no_entries(first_value), no_entries(first_value));
     auto [value, risky] = scaled_product(reproducible, generate, variant, first_value,
                                          second_value, batch, m, n, p, transposeA, transposeB,
-                                         scale, true);
+                                         scale);
     const auto dtype = value.scalar_type();
     if (!std::isfinite(scale)) {
       auto none = aten<"zeros">({batch}, options(value).dtype(dtype));
-      return result(std::move(value), std::move(none), false);
+      return product(std::move(value), std::move(none));
     }
-    // A single guard decides host recovery. Because tiny values include exact zeros, the guard
-    // is conservative.
-    const bool replay = torchlean::replay::guard(aten<"any">(risky));
-    return result(std::move(value), aten<"to.dtype">(risky, dtype), replay);
+    if (recover) {
+      // `a` is stored `[batch, m, n]`, or `[batch, n, m]` with `transposeA`, and `b` is stored
+      // `[batch, n, p]`, or `[batch, p, n]` with `transposeB`.
+      const exact::Strided left{&first_value, uint64_t{m} * n, transposeA ? 1 : uint64_t{n},
+                                transposeA ? uint64_t{m} : 1};
+      const exact::Strided right{&second_value, uint64_t{n} * p, transposeB ? 1 : uint64_t{p},
+                                 transposeB ? uint64_t{n} : 1};
+      // The product is this call's own, so the flagged matrices are written into it.
+      value = exact::contraction(torchlean::reshape(value, {-1}), risky.bytes, left, nullptr, right,
+                                 nullptr, scale, batch, m, n, p, true);
+    }
+    return product(std::move(value), std::move(risky.words));
+  });
+}
+
+// `scale * S B` and `scale * Sᵀ C` for the stored `S` (`[batch, m, n]`), `B` (`[batch, n, p]`) and
+// `C` (`[batch, m, q]`): the results of `torchlean_cuda_buffer_scaled_bmm_groups` with recovery for
+// `S, B` (transpose flags zero) and for `S, C` with `transposeA`, entry for entry, with the scaled
+// copy of `S` and its range checks shared by the two. Each flagged product is recomputed exactly on
+// the device, and no flag is read on the host. Returns `(scale * S B, scale * Sᵀ C)`.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_scaled_bmm_pair(
+    uint8_t reproducible, b_lean_obj_arg generateB, b_lean_obj_arg variantB,
+    b_lean_obj_arg generateC, b_lean_obj_arg variantC, b_lean_obj_arg sharedObj,
+    b_lean_obj_arg bObj, b_lean_obj_arg cObj, uint32_t batch, uint32_t m, uint32_t n, uint32_t p,
+    uint32_t q, double scale) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_scaled_bmm_pair, reproducible, generateB, variantB,
+                       generateC, variantC, sharedObj, bObj, cObj, batch, m, n, p, q, scale);
+  return invoke([&] {
+    const auto [shared, bValue] = bmm_operands(sharedObj, bObj, batch, m, n, p, 0, 0);
+    auto cValue = tensor(cObj);
+    require_size(cValue, {batch, m, q});
+    element_count({batch, n, q});
+    require(cValue.scalar_type() == shared.scalar_type(), "batched product: dtype mismatch");
+    if (batch == 0) return product(no_entries(shared), no_entries(shared));
+    auto [first, second] = scaled_pair(reproducible, generateB, variantB, generateC, variantC,
+                                       shared, bValue, cValue, batch, m, n, p, q, scale);
+    if (!std::isfinite(scale)) return product(std::move(first.value), std::move(second.value));
+    const exact::Strided rows{&shared, uint64_t{m} * n, n, 1};
+    const exact::Strided columns{&shared, uint64_t{m} * n, 1, n};
+    const exact::Strided right1{&bValue, uint64_t{n} * p, p, 1};
+    const exact::Strided right2{&cValue, uint64_t{m} * q, q, 1};
+    auto v1 = exact::contraction(torchlean::reshape(first.value, {-1}), first.risky.bytes, rows,
+                                 nullptr, right1, nullptr, scale, batch, m, n, p, true);
+    auto v2 = exact::contraction(torchlean::reshape(second.value, {-1}), second.risky.bytes,
+                                 columns, nullptr, right2, nullptr, scale, batch, n, m, q, true);
+    return product(std::move(v1), std::move(v2));
   });
 }
 

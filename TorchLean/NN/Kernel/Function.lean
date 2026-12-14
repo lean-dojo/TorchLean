@@ -39,9 +39,24 @@ namespace TorchLean.Kernel.Elab
 
 open Lean Lean.Meta Lean.Elab.Term Lean.Elab.Tactic
 
-/-- Prepare a certified GPU representation of a scalar function of a literal number of scalars,
-which reads its inputs in order. -/
-elab (name := prepareTensorFunctionStx) "prepare_tensor_function" : tactic => withMainContext do
+/-- Run `tactic`, and run it again from the same state with twice the recursion limit while it
+stops at the limit, at most five times (32 times the limit it started with). The preparation
+tactics below unify, reduce and reify terms as deeply nested as the user's function, at about four
+recursion levels per level of nesting, so the default limit alone rejects functions that Lean
+itself elaborates, such as a polynomial nested 64 deep. A recursion that does not follow the term
+still stops at the last limit. -/
+partial def withGrowingRecDepth {β : Type} (tactic : TacticM β) (doublings : Nat := 5) :
+    TacticM β := do
+  let saved ← saveState
+  tryCatchRuntimeEx tactic fun error => do
+    unless error.isMaxRecDepth && doublings > 0 do throw error
+    saved.restore
+    withTheReader Core.Context
+      (fun context => { context with maxRecDepth := 2 * context.maxRecDepth })
+      (withGrowingRecDepth tactic (doublings - 1))
+
+/-- The body of `prepare_tensor_function`. -/
+def prepareTensorFunction : TacticM Unit := withMainContext do
   let goal ← getMainGoal
   let target ← goal.getType
   unless target.isAppOf ``Except && target.getAppArgs.size == 2 do
@@ -94,6 +109,11 @@ elab (name := prepareTensorFunctionStx) "prepare_tensor_function" : tactic => wi
       elabTermEnsuringType (← `(Except.error $(quote message))) (some target))
   goal.assign result
   replaceMainGoal []
+
+/-- Prepare a certified GPU representation of a scalar function of a literal number of scalars,
+which reads its inputs in order. -/
+elab (name := prepareTensorFunctionStx) "prepare_tensor_function" : tactic => withMainContext do
+  withGrowingRecDepth prepareTensorFunction
 
 end TorchLean.Kernel.Elab
 
@@ -189,13 +209,8 @@ namespace TorchLean.Kernel.Elab
 
 open Lean Meta Lean.Elab Term Tactic
 
-/-- Infer scalar mapping or whole-tensor execution from the function's type and prepare its
-recording with the autograd operations. A scalar function with `grad := false` has no recording.
-When `grad` is literally `true`, a failed recording is an elaboration error. Otherwise the failure
-is kept as an `Except.error` message, which the GPU forward path and a `grad` known only at run
-time raise as an IO error. -/
-elab (name := prepareFunctionExecutionStx) "prepare_function_execution" :
-    tactic => withMainContext do
+/-- The body of `prepare_function_execution`. -/
+def prepareFunctionExecution : TacticM Unit := withMainContext do
   let goal ← getMainGoal
   let target ← goal.getType
   let args := target.getAppArgs
@@ -277,6 +292,15 @@ elab (name := prepareFunctionExecutionStx) "prepare_function_execution" :
     elabTermEnsuringType (← `(⟨fun value device => $body⟩)) (some target))
   goal.assign (← instantiateMVars result)
   replaceMainGoal []
+
+/-- Infer scalar mapping or whole-tensor execution from the function's type and prepare its
+recording with the autograd operations. A scalar function with `grad := false` has no recording.
+When `grad` is literally `true`, a failed recording is an elaboration error. Otherwise the failure
+is kept as an `Except.error` message, which the GPU forward path and a `grad` known only at run
+time raise as an IO error. -/
+elab (name := prepareFunctionExecutionStx) "prepare_function_execution" :
+    tactic => withMainContext do
+  withGrowingRecDepth prepareFunctionExecution
 
 end TorchLean.Kernel.Elab
 

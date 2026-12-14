@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Layer
+public import TorchLean.NN.Functional
 public import TorchLean.Tensor.Layers.GRU
 
 /-!
@@ -15,13 +16,19 @@ public import TorchLean.Tensor.Layers.GRU
 `linear` is the affine layer of every width and leading shape, one `Op.linear` with the weight and
 bias drawn by its `Linear.Config` under two seeds; `nn.linear` builds it with seeds from the
 initialization stream. The recurrent cells `rnnCell`, `lstmCell` and `gruCell` take their
-parameters and the previous state as arguments. `Recurrent.scan` runs a cell over a sequence from
-an initial state and returns the outputs and the final state. The layers `rnn`, `gru` (under
-either `GRU.Convention`) and `lstm` run the same cells by `Recurrent.scan` from zero and return
-every hidden state.
+parameters and the previous state as arguments, over any leading shape `lead` (a batch): each cell
+operation is one operator over the whole leading shape. `Recurrent.scan` runs a cell over the
+leading axis of a sequence from an initial state and returns the outputs and the final state, and
+`Recurrent.scanBatch` runs it over the time axis of a batch-first sequence `lead ++ [length, width]`
+with the time axis moved first and back. The layers `rnn`, `gru` (under either `GRU.Convention`)
+and `lstm` take a `batchShape` and run the same cells by `Recurrent.scanBatch` from zero, a state
+filled from one scalar (`functional.full`, so no host tensor of the batch's size is built at a
+call), and return every hidden state, so a batch costs one operator per cell operation and time
+step.
 `TorchLean.NN.Layer.Recurrent.Correctness` proves that under the pure interpreter `linear` is
-`Linear.batchForward`, the cells are the Spec cells and `Recurrent.scan` is the Spec sequence
-recursion.
+`Linear.batchForward`, the cells at one sequence (`lead := []`) are the Spec cells and
+`Recurrent.scan` with them is the Spec sequence recursion; the cells over a nonempty leading shape
+have no such theorem.
 -/
 
 @[expose] public section
@@ -198,69 +205,85 @@ def gruCellShapes : GRU.Convention → (inputWidth hiddenWidth : Nat) → List S
       [[3 * hiddenWidth, inputWidth], [3 * hiddenWidth, hiddenWidth], [3 * hiddenWidth],
         [3 * hiddenWidth]]
 
-/-- One Elman RNN step from the previous hidden state: `tanh (W [x; h] + b)`. -/
+/-- One Elman RNN step from the previous hidden state: `tanh (W [x; h] + b)`, at every index of
+the leading shape `lead` (a batch) by the same operators, each over the whole leading shape. -/
 def rnnCell {α : Type} [Storage α] [Context α]
-    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {inputWidth hiddenWidth : Nat}
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {lead : Shape}
+    {inputWidth hiddenWidth : Nat}
     (params : Pack (Ref (m := m) (α := α)) (rnnCellShapes inputWidth hiddenWidth))
-    (input : Ref (m := m) (α := α) [inputWidth])
-    (previous : Ref (m := m) (α := α) [hiddenWidth]) : m (Ref (m := m) (α := α) [hiddenWidth]) :=
+    (input : Ref (m := m) (α := α) (lead ++ [inputWidth]))
+    (previous : Ref (m := m) (α := α) (lead ++ [hiddenWidth])) :
+    m (Ref (m := m) (α := α) (lead ++ [hiddenWidth])) :=
   match params with
   | .cons weight (.cons bias .nil) => do
-      let concat ← Ops.apply (m := m) (α := α)
-          (.cat (s := .dim 0 .scalar) ⟨0, by simp⟩ [inputWidth, hiddenWidth])
-          (input, previous, ())
+      let concat ← functional.catAfter (m := m) (α := α) (tail := .scalar) input previous
       let pre ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
+          (.linear (lead := lead) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
           (weight, bias, concat, ())
-      Ops.apply (m := m) (α := α) (.tanh (s := [hiddenWidth])) (pre, ())
+      Ops.apply (m := m) (α := α) (.tanh (s := lead ++ [hiddenWidth])) (pre, ())
 
 /-- One LSTM step from the previous `(hidden, cell)` state to the next one, with the gate
-equations of `TorchLean.LSTM.cell`. -/
+equations of `TorchLean.LSTM.cell`, at every index of the leading shape `lead` by the same
+operators, each over the whole leading shape. -/
 def lstmCell {α : Type} [Storage α] [Context α]
-    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {inputWidth hiddenWidth : Nat}
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {lead : Shape}
+    {inputWidth hiddenWidth : Nat}
     (params : Pack (Ref (m := m) (α := α)) (lstmCellShapes inputWidth hiddenWidth))
-    (input : Ref (m := m) (α := α) [inputWidth])
-    (previous : Ref (m := m) (α := α) [hiddenWidth] × Ref (m := m) (α := α) [hiddenWidth]) :
-    m (Ref (m := m) (α := α) [hiddenWidth] × Ref (m := m) (α := α) [hiddenWidth]) :=
+    (input : Ref (m := m) (α := α) (lead ++ [inputWidth]))
+    (previous : Ref (m := m) (α := α) (lead ++ [hiddenWidth]) ×
+      Ref (m := m) (α := α) (lead ++ [hiddenWidth])) :
+    m (Ref (m := m) (α := α) (lead ++ [hiddenWidth]) ×
+      Ref (m := m) (α := α) (lead ++ [hiddenWidth])) :=
   match params with
   | .cons wF (.cons bF (.cons wI (.cons bI (.cons wC (.cons bC (.cons wO (.cons bO .nil))))))) => do
       let (hPrev, cPrev) := previous
-      let concat ← Ops.apply (m := m) (α := α)
-          (.cat (s := .dim 0 .scalar) ⟨0, by simp⟩ [inputWidth, hiddenWidth]) (input, hPrev, ())
-      let f_pre ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
-          (wF, bF, concat, ())
+      let concat ← functional.catAfter (m := m) (α := α) (tail := .scalar) input hPrev
+      let affine (w : Ref (m := m) (α := α) [hiddenWidth, inputWidth + hiddenWidth])
+          (b : Ref (m := m) (α := α) [hiddenWidth]) :=
+        Ops.apply (m := m) (α := α)
+          (.linear (lead := lead) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
+          (w, b, concat, ())
+      let f_pre ← affine wF bF
       let f ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (f_pre, ())
-      let i_pre ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
-          (wI, bI, concat, ())
+          (.sigmoid (s := lead ++ [hiddenWidth])) (f_pre, ())
+      let i_pre ← affine wI bI
       let i ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (i_pre, ())
-      let g_pre ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
-          (wC, bC, concat, ())
-      let g ← Ops.apply (m := m) (α := α) (.tanh (s := [hiddenWidth]))
+          (.sigmoid (s := lead ++ [hiddenWidth])) (i_pre, ())
+      let g_pre ← affine wC bC
+      let g ← Ops.apply (m := m) (α := α) (.tanh (s := lead ++ [hiddenWidth]))
           (g_pre, ())
-      let o_pre ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
-          (wO, bO, concat, ())
+      let o_pre ← affine wO bO
       let o ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (o_pre, ())
-      let fc ← Ops.apply (m := m) (α := α) (.mul (s := [hiddenWidth]))
+          (.sigmoid (s := lead ++ [hiddenWidth])) (o_pre, ())
+      let fc ← Ops.apply (m := m) (α := α) (.mul (s := lead ++ [hiddenWidth]))
           (f, cPrev, ())
-      let ig ← Ops.apply (m := m) (α := α) (.mul (s := [hiddenWidth]))
+      let ig ← Ops.apply (m := m) (α := α) (.mul (s := lead ++ [hiddenWidth]))
           (i, g, ())
-      let c_t ← Ops.apply (m := m) (α := α) (.add (s := [hiddenWidth]))
+      let c_t ← Ops.apply (m := m) (α := α) (.add (s := lead ++ [hiddenWidth]))
           (fc, ig, ())
       let tanhC ← Ops.apply (m := m) (α := α)
-          (.tanh (s := [hiddenWidth])) (c_t, ())
-      let h_t ← Ops.apply (m := m) (α := α) (.mul (s := [hiddenWidth]))
+          (.tanh (s := lead ++ [hiddenWidth])) (c_t, ())
+      let h_t ← Ops.apply (m := m) (α := α) (.mul (s := lead ++ [hiddenWidth]))
           (o, tanhC, ())
       pure (h_t, c_t)
 
+/-- The GRU output `(1 - z) * n + z * h` from the update gate's preactivation `zPre`, its value
+`z`, the candidate `n` and the previous state `h`, at every index of the leading shape `lead`, with
+`1 - z` computed as `sigmoid (-zPre)`: five operators, `neg`, `sigmoid`, two `mul` and `add`. -/
+def gruBlend {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {lead : Shape} {hiddenWidth : Nat}
+    (zPre z n previous : Ref (m := m) (α := α) (lead ++ [hiddenWidth])) :
+    m (Ref (m := m) (α := α) (lead ++ [hiddenWidth])) := do
+  let hs : Shape := lead ++ [hiddenWidth]
+  let complementPre ← Ops.apply (m := m) (α := α) (.neg (s := hs)) (zPre, ())
+  let complement ← Ops.apply (m := m) (α := α) (.sigmoid (s := hs)) (complementPre, ())
+  let newContribution ← Ops.apply (m := m) (α := α) (.mul (s := hs)) (complement, n, ())
+  let previousContribution ← Ops.apply (m := m) (α := α) (.mul (s := hs)) (z, previous, ())
+  Ops.apply (m := m) (α := α) (.add (s := hs)) (newContribution, previousContribution, ())
+
 /--
-One GRU step from the previous hidden state under `convention`.
+One GRU step from the previous hidden state under `convention`, at every index of the leading
+shape `lead` by the same operators, each over the whole leading shape.
 
 Reset-before is Cho et al.'s cell, `n = tanh (W_n [x; r * h] + b_n)`. Reset-after is PyTorch's,
 which multiplies the whole recurrent candidate block, recurrent bias included, by the reset gate
@@ -270,101 +293,65 @@ cell.
 -/
 def gruCell {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] (convention : GRU.Convention)
-    {inputWidth hiddenWidth : Nat}
+    {lead : Shape} {inputWidth hiddenWidth : Nat}
     (params : Pack (Ref (m := m) (α := α)) (gruCellShapes convention inputWidth hiddenWidth))
-    (input : Ref (m := m) (α := α) [inputWidth])
-    (previous : Ref (m := m) (α := α) [hiddenWidth]) : m (Ref (m := m) (α := α) [hiddenWidth]) :=
+    (input : Ref (m := m) (α := α) (lead ++ [inputWidth]))
+    (previous : Ref (m := m) (α := α) (lead ++ [hiddenWidth])) :
+    m (Ref (m := m) (α := α) (lead ++ [hiddenWidth])) :=
+  let hs : Shape := lead ++ [hiddenWidth]
   match convention, params with
   | .resetBefore,
       .cons wReset (.cons bReset (.cons wUpdate (.cons bUpdate (.cons wNew (.cons bNew .nil))))) =>
       do
-      let concat ← Ops.apply (m := m) (α := α)
-          (.cat (s := .dim 0 .scalar) ⟨0, by simp⟩ [inputWidth, hiddenWidth])
-          (input, previous, ())
-      let r_pre ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
-          (wReset, bReset, concat, ())
-      let r ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (r_pre, ())
-      let z_pre ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
-          (wUpdate, bUpdate, concat, ())
-      let z ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (z_pre, ())
-      let r_hPrev ← Ops.apply (m := m) (α := α)
-          (.mul (s := [hiddenWidth])) (r, previous, ())
-      let concat2 ← Ops.apply (m := m) (α := α)
-          (.cat (s := .dim 0 .scalar) ⟨0, by simp⟩ [inputWidth, hiddenWidth])
-          (input, r_hPrev, ())
-      let n_pre ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
-          (wNew, bNew, concat2, ())
-      let n ← Ops.apply (m := m) (α := α) (.tanh (s := [hiddenWidth]))
-          (n_pre, ())
-      -- `h = (1 - z) * n + z * previous`.
-      let complementPre ← Ops.apply (m := m) (α := α)
-          (.neg (s := [hiddenWidth])) (z_pre, ())
-      let oneMinusZ ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (complementPre, ())
-      let newContrib ← Ops.apply (m := m) (α := α)
-          (.mul (s := [hiddenWidth])) (oneMinusZ, n, ())
-      let hiddenContrib ← Ops.apply (m := m) (α := α)
-          (.mul (s := [hiddenWidth])) (z, previous, ())
-      Ops.apply (m := m) (α := α) (.add (s := [hiddenWidth]))
-          (newContrib, hiddenContrib, ())
+      let affine (w : Ref (m := m) (α := α) [hiddenWidth, inputWidth + hiddenWidth])
+          (b : Ref (m := m) (α := α) [hiddenWidth])
+          (x : Ref (m := m) (α := α) (lead ++ [inputWidth + hiddenWidth])) :=
+        Ops.apply (m := m) (α := α)
+          (.linear (lead := lead) (inDim := inputWidth + hiddenWidth) (outDim := hiddenWidth))
+          (w, b, x, ())
+      let concat ← functional.catAfter (m := m) (α := α) (tail := .scalar) input previous
+      let r_pre ← affine wReset bReset concat
+      let r ← Ops.apply (m := m) (α := α) (.sigmoid (s := hs)) (r_pre, ())
+      let z_pre ← affine wUpdate bUpdate concat
+      let z ← Ops.apply (m := m) (α := α) (.sigmoid (s := hs)) (z_pre, ())
+      let r_hPrev ← Ops.apply (m := m) (α := α) (.mul (s := hs)) (r, previous, ())
+      let concat2 ← functional.catAfter (m := m) (α := α) (tail := .scalar) input r_hPrev
+      let n_pre ← affine wNew bNew concat2
+      let n ← Ops.apply (m := m) (α := α) (.tanh (s := hs)) (n_pre, ())
+      gruBlend (m := m) (α := α) z_pre z n previous
   | .resetAfter, .cons inputWeight (.cons hiddenWeight (.cons inputBias (.cons hiddenBias .nil))) =>
       do
       let inputGates ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := inputWidth) (outDim := 3 * hiddenWidth))
+          (.linear (lead := lead) (inDim := inputWidth) (outDim := 3 * hiddenWidth))
           (inputWeight, inputBias, input, ())
       let hiddenGates ← Ops.apply (m := m) (α := α)
-          (.linear (lead := []) (inDim := hiddenWidth) (outDim := 3 * hiddenWidth))
+          (.linear (lead := lead) (inDim := hiddenWidth) (outDim := 3 * hiddenWidth))
           (hiddenWeight, hiddenBias, previous, ())
       -- The packed gates are the blocks reset, update and candidate, in that order, and
       -- `gate values i` slices block `i`.
-      let gate := fun (values : Ref (m := m) (α := α) [3 * hiddenWidth]) (index : Fin 3) =>
-        (Ref.cast
-              (Shape.slice_singleton (.dim _ .scalar) ⟨0, by simp⟩ (index.val * hiddenWidth)
-                hiddenWidth) <$> Ops.apply (m := m) (α := α)
-              (.slice (s := .dim _ .scalar) [⟨0, by simp⟩] [index.val * hiddenWidth]
-                [index.val * hiddenWidth + hiddenWidth] [1]
-                (Shape.sliceValid_singleton _ ⟨0, by simp⟩ (index.val * hiddenWidth) hiddenWidth
-                  (by
-                    show _ ≤ 3 * hiddenWidth
-                    simpa [Nat.add_mul] using
-                      Nat.mul_le_mul_right hiddenWidth (Nat.succ_le_of_lt index.isLt))))
-              (values, ()))
+      let gate := fun (values : Ref (m := m) (α := α) (lead ++ [3 * hiddenWidth]))
+          (index : Fin 3) =>
+        functional.narrowAfter (m := m) (α := α) (tail := .scalar) values
+          (index.val * hiddenWidth) hiddenWidth (by
+            show _ ≤ 3 * hiddenWidth
+            simpa [Nat.add_mul] using
+              Nat.mul_le_mul_right hiddenWidth (Nat.succ_le_of_lt index.isLt))
       let inputReset ← gate inputGates 0
       let hiddenReset ← gate hiddenGates 0
-      let resetPre ← Ops.apply (m := m) (α := α)
-          (.add (s := [hiddenWidth])) (inputReset, hiddenReset, ())
-      let reset ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (resetPre, ())
+      let resetPre ← Ops.apply (m := m) (α := α) (.add (s := hs)) (inputReset, hiddenReset, ())
+      let reset ← Ops.apply (m := m) (α := α) (.sigmoid (s := hs)) (resetPre, ())
       let inputUpdate ← gate inputGates 1
       let hiddenUpdate ← gate hiddenGates 1
-      let updatePre ← Ops.apply (m := m) (α := α)
-          (.add (s := [hiddenWidth])) (inputUpdate, hiddenUpdate, ())
-      let update ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (updatePre, ())
+      let updatePre ← Ops.apply (m := m) (α := α) (.add (s := hs)) (inputUpdate, hiddenUpdate, ())
+      let update ← Ops.apply (m := m) (α := α) (.sigmoid (s := hs)) (updatePre, ())
       let inputCandidate ← gate inputGates 2
       let hiddenCandidate ← gate hiddenGates 2
       let resetCandidate ← Ops.apply (m := m) (α := α)
-          (.mul (s := [hiddenWidth])) (reset, hiddenCandidate, ())
+          (.mul (s := hs)) (reset, hiddenCandidate, ())
       let candidatePre ← Ops.apply (m := m) (α := α)
-          (.add (s := [hiddenWidth])) (inputCandidate, resetCandidate, ())
-      let candidate ← Ops.apply (m := m) (α := α)
-          (.tanh (s := [hiddenWidth])) (candidatePre, ())
-      -- `h = (1 - update) * candidate + update * previous`.
-      let complementPre ← Ops.apply (m := m) (α := α)
-          (.neg (s := [hiddenWidth])) (updatePre, ())
-      let oneMinusUpdate ← Ops.apply (m := m) (α := α)
-          (.sigmoid (s := [hiddenWidth])) (complementPre, ())
-      let candidateContribution ← Ops.apply (m := m) (α := α)
-          (.mul (s := [hiddenWidth])) (oneMinusUpdate, candidate, ())
-      let previousContribution ← Ops.apply (m := m) (α := α)
-          (.mul (s := [hiddenWidth])) (update, previous, ())
-      Ops.apply (m := m) (α := α) (.add (s := [hiddenWidth]))
-          (candidateContribution, previousContribution, ())
+          (.add (s := hs)) (inputCandidate, resetCandidate, ())
+      let candidate ← Ops.apply (m := m) (α := α) (.tanh (s := hs)) (candidatePre, ())
+      gruBlend (m := m) (α := α) updatePre update candidate previous
 
 end nn.Layer
 
@@ -374,17 +361,47 @@ open TorchLean.Ops
 
 /--
 Run `step` over the leading axis of `inputs` from `initial`: the step outputs stacked along that
-axis, and the final state. An empty sequence gives a zero tensor and `initial`.
+axis, and the final state. An empty sequence gives a zero tensor and `initial`. The inputs are read
+by `Ops.splitBatch`, so a sequence of `length` steps reads and pulls back `O(length log length)`
+input rows, not a whole-input pullback per step.
 -/
 def scan {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {State : Type} {length : Nat}
     {σ τ : Shape} (step : Ref (m := m) (α := α) σ → State → m (State × Ref (m := m) (α := α) τ))
     (initial : State) (inputs : Ref (m := m) (α := α) (Shape.dim length σ)) :
-    m (Ref (m := m) (α := α) (Shape.dim length τ) × State) :=
-  scanRows (m := m) (α := α) initial fun t state => do
-    let input ← Ops.apply (m := m) (α := α)
-      (.indexAt (s := Shape.dim length σ) ⟨0, Shape.AxisInBounds.proof⟩ t) (inputs, ())
-    step input state
+    m (Ref (m := m) (α := α) (Shape.dim length τ) × State) := do
+  let rows ← Ops.splitBatch (m := m) (α := α) inputs
+  scanRows (m := m) (α := α) initial fun t state => step (Tensor.readArray rows.1 rows.2 t) state
+
+/-- Moving the axis after `lead` first: its extent `n`, then `lead` and the axes after it. -/
+theorem timeMajor_shape (lead rest : Shape) (n : Nat)
+    (h : lead.length < (lead ++ n :: rest).rank) :
+    (lead ++ n :: rest).extent ⟨lead.length, h⟩ :: (lead ++ n :: rest).eraseIdx lead.length =
+      Shape.dim n (lead ++ rest) := by
+  simp [Shape.extent, List.eraseIdx_append_of_length_le]
+
+/--
+Run `step` over the time axis of a batch-first sequence of shape `lead ++ [length, inputWidth]`
+from `initial`: the time axis is moved first (`axisFirst`), `scan` runs `step` once per time on
+the whole leading shape `lead`, and the outputs' time axis is moved back after `lead`
+(`axisBack`). The outputs and the final state; an empty sequence gives a zero tensor and
+`initial`. At `lead = []` the two moves are the identity permutation.
+-/
+def scanBatch {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {State : Type} {lead : Shape}
+    {length inputWidth outputWidth : Nat}
+    (step : Ref (m := m) (α := α) (lead ++ [inputWidth]) → State →
+      m (State × Ref (m := m) (α := α) (lead ++ [outputWidth])))
+    (initial : State) (inputs : Ref (m := m) (α := α) (lead ++ [length, inputWidth])) :
+    m (Ref (m := m) (α := α) (lead ++ [length, outputWidth]) × State) := do
+  have hIn : lead.length < (lead ++ [length, inputWidth]).rank := by simp [Shape.rank]
+  have hOut : lead.length < (lead ++ [length, outputWidth]).rank := by simp [Shape.rank]
+  let timeMajor ← axisFirst (m := m) (α := α) inputs ⟨lead.length, hIn⟩
+  let (outputs, final) ← scan (m := m) (α := α) step initial
+    (Ref.cast (timeMajor_shape lead [inputWidth] length hIn) timeMajor)
+  let batchMajor ← axisBack (m := m) (α := α) (s := lead ++ [length, outputWidth])
+    ⟨lead.length, hOut⟩ (Ref.cast (timeMajor_shape lead [outputWidth] length hOut).symm outputs)
+  pure (batchMajor, final)
 
 end Recurrent
 
@@ -393,24 +410,27 @@ open TorchLean.Tensor
 open Ops
 
 /--
-Vanilla RNN layer (time-major sequence, no batch axis).
+Vanilla RNN layer over a batch-first sequence of shape `batchShape ++ [sequenceLength, inputWidth]`.
 
-Semantics:
+Semantics, at every index of `batchShape`:
 $$
 h_t=\tanh\!\left(W[x_t;h_{t-1}]+b\right),
 \qquad h_{-1}=0.
 $$
 
 The layer runs `nn.Layer.rnnCell`, which is built from TorchLean operators, over the
-`sequenceLength` rows by `Recurrent.scan`, so it runs on the CPU and CUDA backends. The weight
-uses Xavier uniform initialization under `weightSeed` and the bias starts at zero.
+`sequenceLength` time steps by `Recurrent.scanBatch`, each step one operator per cell operation
+over the whole batch, so it runs on the CPU and CUDA backends. The weight uses Xavier uniform
+initialization under `weightSeed` and the bias starts at zero.
 
-PyTorch analogy: `torch.nn.RNN(inputWidth, hiddenWidth, nonlinearity="tanh")` with
-`batch_first=False`, specialized to a single batch element.
+PyTorch analogy: `torch.nn.RNN(inputWidth, hiddenWidth, nonlinearity="tanh", batch_first=True)`
+for `batchShape = [batch]`, and a single sequence at the default `batchShape = []`.
 Docs: https://docs.pytorch.org/docs/stable/generated/torch.nn.RNN.html
 -/
-def rnn (sequenceLength inputWidth hiddenWidth : Nat) (weightSeed : Nat := 0) :
-    Layer ([sequenceLength, inputWidth]) ([sequenceLength, hiddenWidth]) :=
+def rnn (sequenceLength inputWidth hiddenWidth : Nat) (weightSeed : Nat := 0)
+    (batchShape : Shape := []) :
+    Layer (batchShape ++ [sequenceLength, inputWidth])
+      (batchShape ++ [sequenceLength, hiddenWidth]) :=
   let WShape : Shape := [hiddenWidth, inputWidth + hiddenWidth]
   let bShape : Shape := [hiddenWidth]
   { kind := s!"RNN({inputWidth}, {hiddenWidth})"
@@ -421,11 +441,10 @@ def rnn (sequenceLength inputWidth hiddenWidth : Nat) (weightSeed : Nat := 0) :
       validateRecurrent "RNN" sequenceLength inputWidth hiddenWidth
     forward := fun _ {α} _ _ =>
       fun {m} _ _ =>
-        fun w b xs => show m (Ref (m := m) (α := α) [sequenceLength, hiddenWidth]) from do
-          let h0T : Tensor α [hiddenWidth] :=
-            Tensor.full (α := α) ([hiddenWidth]) (0 : α)
-          let h0 ← Ops.const (m := m) (α := α) (s := [hiddenWidth]) h0T
-          Prod.fst <$> Recurrent.scan (m := m) (α := α) (fun x_t hPrev => do
+        fun w b xs =>
+          show m (Ref (m := m) (α := α) (batchShape ++ [sequenceLength, hiddenWidth])) from do
+          let h0 ← functional.full (m := m) (α := α) (batchShape ++ [hiddenWidth]) 0
+          Prod.fst <$> Recurrent.scanBatch (m := m) (α := α) (fun x_t hPrev => do
             let h_t ← rnnCell (m := m) (α := α) (.cons w (.cons b .nil)) x_t hPrev
             pure (h_t, h_t)) h0 xs
   }
@@ -449,8 +468,10 @@ def gruCellInit (convention : GRU.Convention) (inputWidth hiddenWidth : Nat)
       .cons (.scheme .zeros) <| .cons (.scheme .zeros) .nil
 
 /--
-GRU sequence layer (time-major sequence, no batch axis) under `convention`, by default
-`resetAfter`, the recurrence of `torch.nn.GRU`.
+GRU sequence layer over a batch-first sequence of shape
+`batchShape ++ [sequenceLength, inputWidth]` under `convention`, by default `resetAfter`, the
+recurrence of `torch.nn.GRU` (`batch_first=True` for `batchShape = [batch]`, a single sequence at
+the default `batchShape = []`).
 
 Both conventions start from $h_{-1}=0$ and compute
 
@@ -491,14 +512,17 @@ independent bias parameters.
 
 The `i`-th weight in state order uses Xavier uniform initialization under the seed
 `weightSeeds.getD i 0`, and the biases start at zero (`gruCellInit`). Each forward call runs
-`gruCell convention` over the `sequenceLength` rows of the input by `Recurrent.scan` from a fresh
-zero hidden state and returns every hidden state, the last one as its final row; the layer accepts
-no initial hidden state and carries none between calls. `gruCell convention` with `Recurrent.scan`
-runs the same step from a supplied state and returns the final state.
+`gruCell convention` over the `sequenceLength` time steps of the input by `Recurrent.scanBatch`
+from a fresh zero hidden state, each step one operator per cell operation over the whole batch,
+and returns every hidden state, the last one as its final time step; the layer accepts no initial
+hidden state and carries none between calls. `gruCell convention` with `Recurrent.scan` runs the
+same step from a supplied state and returns the final state.
 -/
 def gru (sequenceLength inputWidth hiddenWidth : Nat)
-    (convention : GRU.Convention := .resetAfter) (weightSeeds : Array Nat := #[]) :
-    Layer [sequenceLength, inputWidth] [sequenceLength, hiddenWidth] :=
+    (convention : GRU.Convention := .resetAfter) (weightSeeds : Array Nat := #[])
+    (batchShape : Shape := []) :
+    Layer (batchShape ++ [sequenceLength, inputWidth])
+      (batchShape ++ [sequenceLength, hiddenWidth]) :=
   { kind := match convention with
       | .resetBefore => s!"ChoGRU({inputWidth}, {hiddenWidth})"
       | .resetAfter => s!"GRU(resetAfter, {inputWidth}, {hiddenWidth})"
@@ -508,31 +532,35 @@ def gru (sequenceLength inputWidth hiddenWidth : Nat)
       validateRecurrent "GRU" sequenceLength inputWidth hiddenWidth
     forward := fun _ {α} _ _ => fun {m} _ _ =>
       CurriedRef.curry (Ref := Ref (m := m) (α := α))
-        (ss := gruCellShapes convention inputWidth hiddenWidth ++ [[sequenceLength, inputWidth]])
-        (β := m (Ref (m := m) (α := α) [sequenceLength, hiddenWidth])) fun args => do
+        (ss := gruCellShapes convention inputWidth hiddenWidth ++
+          [batchShape ++ [sequenceLength, inputWidth]])
+        (β := m (Ref (m := m) (α := α) (batchShape ++ [sequenceLength, hiddenWidth])))
+        fun args => do
           let (params, inputs) := Pack.unsnoc (F := Ref (m := m) (α := α))
             (ss := gruCellShapes convention inputWidth hiddenWidth)
-            (τ := [sequenceLength, inputWidth]) args
-          let initial ← Ops.const (m := m) (α := α) (Tensor.zeros (α := α) [hiddenWidth])
-          Prod.fst <$> Recurrent.scan (m := m) (α := α) (fun input previous => do
+            (τ := batchShape ++ [sequenceLength, inputWidth]) args
+          let initial ← functional.full (m := m) (α := α) (batchShape ++ [hiddenWidth]) 0
+          Prod.fst <$> Recurrent.scanBatch (m := m) (α := α) (fun input previous => do
             let hidden ← gruCell (m := m) (α := α) convention params input previous
             pure (hidden, hidden)) initial inputs }
 
 /--
-LSTM layer (time-major sequence, no batch axis).
+LSTM layer over a batch-first sequence of shape `batchShape ++ [sequenceLength, inputWidth]`.
 
 The layer runs `nn.Layer.lstmCell`, an LSTM step with the standard four gates, over the
-`sequenceLength` rows by `Recurrent.scan` from $(h_{-1},c_{-1})=(0,0)$, and returns every hidden
-state. The four gate weights use Xavier uniform initialization, one seed each, and the biases start
-at zero.
+`sequenceLength` time steps by `Recurrent.scanBatch` from $(h_{-1},c_{-1})=(0,0)$, each step one
+operator per cell operation over the whole batch, and returns every hidden state. The four gate
+weights use Xavier uniform initialization, one seed each, and the biases start at zero.
 
-PyTorch analogy: `torch.nn.LSTM(inputWidth, hiddenWidth)` with `batch_first=False`, specialized to a
-single batch element.
+PyTorch analogy: `torch.nn.LSTM(inputWidth, hiddenWidth, batch_first=True)` for
+`batchShape = [batch]`, and a single sequence at the default `batchShape = []`.
 Docs: https://docs.pytorch.org/docs/stable/generated/torch.nn.LSTM.html
 -/
 def lstm (sequenceLength inputWidth hiddenWidth : Nat)
-    (forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed : Nat := 0) :
-    Layer ([sequenceLength, inputWidth]) ([sequenceLength, hiddenWidth]) :=
+    (forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed : Nat := 0)
+    (batchShape : Shape := []) :
+    Layer (batchShape ++ [sequenceLength, inputWidth])
+      (batchShape ++ [sequenceLength, hiddenWidth]) :=
   let WShape : Shape := [hiddenWidth, inputWidth + hiddenWidth]
   let bShape : Shape := [hiddenWidth]
   { kind := s!"LSTM({inputWidth}, {hiddenWidth})"
@@ -551,12 +579,10 @@ def lstm (sequenceLength inputWidth hiddenWidth : Nat)
     forward := fun _ {α} _ _ =>
       fun {m} _ _ =>
         fun wF bF wI bI wC bC wO bO xs =>
-          show m (Ref (m := m) (α := α) [sequenceLength, hiddenWidth]) from do
-          let h0T : Tensor α [hiddenWidth] :=
-            Tensor.full (α := α) ([hiddenWidth]) (0 : α)
-          let h0 ← Ops.const (m := m) (α := α) (s := [hiddenWidth]) h0T
-          let c0 ← Ops.const (m := m) (α := α) (s := [hiddenWidth]) h0T
-          Prod.fst <$> Recurrent.scan (m := m) (α := α) (fun x_t state => do
+          show m (Ref (m := m) (α := α) (batchShape ++ [sequenceLength, hiddenWidth])) from do
+          let h0 ← functional.full (m := m) (α := α) (batchShape ++ [hiddenWidth]) 0
+          let c0 ← functional.full (m := m) (α := α) (batchShape ++ [hiddenWidth]) 0
+          Prod.fst <$> Recurrent.scanBatch (m := m) (α := α) (fun x_t state => do
             let next ← lstmCell (m := m) (α := α)
               (.cons wF (.cons bF (.cons wI (.cons bI (.cons wC (.cons bC (.cons wO
                 (.cons bO .nil)))))))) x_t state

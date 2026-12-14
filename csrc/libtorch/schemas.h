@@ -16,10 +16,10 @@ inline constexpr std::string_view table[] = {
     "abs(Tensor self) -> Tensor",
     "all(Tensor self) -> Tensor",
     "amax(Tensor self, int[1] dim=[], bool keepdim=False) -> Tensor",
-    "amin(Tensor self, int[1] dim=[], bool keepdim=False) -> Tensor",
     "any(Tensor self) -> Tensor",
     "any.dim(Tensor self, int dim, bool keepdim=False) -> Tensor",
     "argmax(Tensor self, int? dim=None, bool keepdim=False) -> Tensor",
+    "argsort.stable(Tensor self, *, bool stable, int dim=-1, bool descending=False) -> Tensor",
     "as_strided(Tensor(a) self, SymInt[] size, SymInt[] stride, "
         "SymInt? storage_offset=None) -> Tensor(a)",
     "avg_pool2d(Tensor self, int[2] kernel_size, int[2] stride=[], int[2] padding=0, "
@@ -54,6 +54,7 @@ inline constexpr std::string_view table[] = {
     "empty_like(Tensor self, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None, "
         "bool? pin_memory=None, MemoryFormat? memory_format=None) -> Tensor",
     "eq.Tensor(Tensor self, Tensor other) -> Tensor",
+    "erf(Tensor self) -> Tensor",
     "exp(Tensor self) -> Tensor",
     "expand(Tensor(a) self, SymInt[] size, *, bool implicit=False) -> Tensor(a)",
     "expand_as(Tensor(a) self, Tensor other) -> Tensor(a)",
@@ -124,7 +125,6 @@ inline constexpr std::string_view table[] = {
         "SymInt step=1) -> Tensor(a)",
     "softmax.int(Tensor self, int dim, ScalarType? dtype=None) -> Tensor",
     "sqrt(Tensor self) -> Tensor",
-    "square(Tensor self) -> Tensor",
     "squeeze.dim(Tensor(a) self, int dim) -> Tensor(a)",
     "stack(Tensor[] tensors, int dim=0) -> Tensor",
     "sum(Tensor self, *, ScalarType? dtype=None) -> Tensor",
@@ -156,16 +156,16 @@ inline constexpr std::string_view table[] = {
 // not reject a CPU 0-dim tensor beside CUDA tensors. `stable.h` passes its CPU 0-dim operands to no
 // other operator.
 inline constexpr std::string_view no_device_check[] = {
-    "abs", "all", "any", "any.dim", "argmax", "as_strided", "bitwise_and.Tensor",
+    "abs", "all", "any", "any.dim", "argmax", "argsort.stable", "as_strided", "bitwise_and.Tensor",
     "bitwise_right_shift.Tensor", "bitwise_xor.Tensor", "copy_", "copysign.Tensor", "cos", "cosh",
-    "cumsum", "div.Tensor", "empty_like", "eq.Tensor", "exp", "expand", "expand_as", "expm1",
+    "cumsum", "div.Tensor", "empty_like", "eq.Tensor", "erf", "exp", "expand", "expand_as", "expm1",
     "fill_.Tensor", "fmax", "fmin", "ge.Tensor", "gt.Tensor", "imag", "isfinite", "isinf", "isnan",
     "le.Tensor", "log", "log1p", "logical_and", "logical_and_", "logical_not", "logical_or",
     "lt.Tensor", "masked_fill.Tensor", "maximum", "maximum.out", "minimum", "minimum.out",
     "mul.Tensor", "mul_.Tensor", "narrow", "ne.Tensor", "neg", "pow.Tensor_Tensor", "reciprocal",
-    "reshape", "select.int", "sin", "sinh", "slice.Tensor", "sqrt", "square", "squeeze.dim",
-    "sub.Tensor", "sum", "sum.dim_IntList", "tanh", "to.dtype", "to.dtype_layout", "transpose.int",
-    "unfold", "unsqueeze", "view", "view.dtype", "where.self", "zero_",
+    "reshape", "select.int", "sin", "sinh", "slice.Tensor", "sqrt", "squeeze.dim", "sub.Tensor",
+    "sum", "sum.dim_IntList", "tanh", "to.dtype", "to.dtype_layout", "transpose.int", "unfold",
+    "unsqueeze", "view", "view.dtype", "where.self", "zero_",
 };
 
 }  // namespace torchlean::schema

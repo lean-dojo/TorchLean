@@ -58,20 +58,20 @@ variable {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m] [Op
 def Cell.rnn {inputWidth hiddenWidth : Nat}
     (params : Pack (Ref (m := m) (α := α)) (rnnCellShapes inputWidth hiddenWidth)) :
     Cell m α (Ref (m := m) (α := α) [hiddenWidth]) inputWidth hiddenWidth :=
-  ⟨rnnCell params, id⟩
+  ⟨rnnCell (lead := []) params, id⟩
 
 /-- The LSTM cell of `nn.Layer.lstmCell`, whose state `(hidden, cell)` exposes `hidden`. -/
 def Cell.lstm {inputWidth hiddenWidth : Nat}
     (params : Pack (Ref (m := m) (α := α)) (lstmCellShapes inputWidth hiddenWidth)) :
     Cell m α (Ref (m := m) (α := α) [hiddenWidth] × Ref (m := m) (α := α) [hiddenWidth])
       inputWidth hiddenWidth :=
-  ⟨lstmCell params, Prod.fst⟩
+  ⟨lstmCell (lead := []) params, Prod.fst⟩
 
 /-- The GRU cell of `nn.Layer.gruCell` under `convention`, whose state is the hidden vector. -/
 def Cell.gru (convention : GRU.Convention) {inputWidth hiddenWidth : Nat}
     (params : Pack (Ref (m := m) (α := α)) (gruCellShapes convention inputWidth hiddenWidth)) :
     Cell m α (Ref (m := m) (α := α) [hiddenWidth]) inputWidth hiddenWidth :=
-  ⟨gruCell convention params, id⟩
+  ⟨gruCell convention (lead := []) params, id⟩
 
 variable {State : Type}
 
@@ -84,18 +84,17 @@ def run {length inputWidth hiddenWidth : Nat} (cell : Cell m α State inputWidth
     let next ← cell.step input state
     pure (next, cell.hidden next)) initial inputs
 
-/-- `f` on the rows `t` of `left` and `right` for every `t`, stacked along the leading axis. -/
+/-- `f` on the rows `t` of `left` and `right` for every `t`, stacked along the leading axis. The
+rows are read by `Ops.splitBatch`. -/
 def zipRows {length : Nat} {σ σ' τ : Shape}
     (f : Ref (m := m) (α := α) σ → Ref (m := m) (α := α) σ' → m (Ref (m := m) (α := α) τ))
     (left : Ref (m := m) (α := α) (Shape.dim length σ))
     (right : Ref (m := m) (α := α) (Shape.dim length σ')) :
-    m (Ref (m := m) (α := α) (Shape.dim length τ)) :=
+    m (Ref (m := m) (α := α) (Shape.dim length τ)) := do
+  let xs ← Ops.splitBatch (m := m) (α := α) left
+  let ys ← Ops.splitBatch (m := m) (α := α) right
   Prod.fst <$> nn.Layer.scanRows (m := m) (α := α) () fun t (u : Unit) => do
-    let x ← Ops.apply (m := m) (α := α)
-      (.indexAt (s := Shape.dim length σ) ⟨0, Shape.AxisInBounds.proof⟩ t) (left, ())
-    let y ← Ops.apply (m := m) (α := α)
-      (.indexAt (s := Shape.dim length σ') ⟨0, Shape.AxisInBounds.proof⟩ t) (right, ())
-    let output ← f x y
+    let output ← f (Tensor.readArray xs.1 xs.2 t) (Tensor.readArray ys.1 ys.2 t)
     pure (u, output)
 
 /-- A stack of recurrent cells whose widths match, each with a state indexed by its hidden width.
@@ -235,12 +234,13 @@ def languageModel {length tokenWidth width outputWidth : Nat}
       pure (some (result.1, (Stack.ofList layers).statesList result.2))
 
 /-- Encode the embedded `source` with `encoder` from `initial`, then run `sequence` with `decoder`
-on the embedded `target` from the encoder's final state: the outputs, the encoder's final state,
-and the decoder's final state. With `selfAttention` the decoder reads the embedded target after
-that attention, for example causal multi-head self-attention
-`fun x => Ops.apply (.multiheadAttention (batch := []) h (some (Attention.causalMask targetLength)))
-(queryWeight, keyWeight, valueWeight, outputWeight, x, ())`, under which step `t` reads target
-rows `0, ..., t` only. Without it the target part is `generator`. -/
+on the embedded `target` from the encoder's final state: the outputs, the encoder's final state, and
+the decoder's final state. With `selfAttention` the decoder reads the embedded target after that
+attention, for example causal multi-head self-attention
+`fun x => Ops.apply (.multiheadAttention (batch := []) h .masked)
+(queryWeight, keyWeight, valueWeight, outputWeight, x, Ops.dataConst (Attention.causalMask
+targetLength), ())`, under which step `t` reads target rows `0, ..., t` only. Without it the target
+part is `generator`. -/
 def encoderDecoder {sourceLength targetLength sourceWidth targetWidth sourceInput targetInput
       hiddenWidth outputWidth : Nat}
     (sourceEmbedding : Ref (m := m) (α := α) [sourceWidth] →

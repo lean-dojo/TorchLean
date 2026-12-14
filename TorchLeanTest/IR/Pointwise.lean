@@ -21,11 +21,11 @@ Each case is a capture document whose typed artifact (`TorchLean.IR.Artifact`) h
 operator, its arguments as exact bit patterns, and the expected result bit patterns. The operator is
 built from its form at the operands' element type (`IR.Pointwise.Entry.form?`) or from a registered
 operator. The expected results are those eager PyTorch 2.13 returns on CPU for the same arguments,
-except where a case states another source (the zero `remainder`, Python's `%`, and the tanh GELU,
-at TorchLean's constants). `TorchLean.Capture.check` loads, type checks and executes the document
-with the CPU reference interpreter. A NaN result needs only to be a NaN: the sign and payload of a
-NaN produced by an invalid operation are implementation choices, and `compare` lets two NaNs agree
-for the same reason.
+except where a case states another source (the zero `remainder`, Python's `%`, the tanh GELU, at
+TorchLean's constants, and `erf`, the correctly rounded words of 200-digit mpmath).
+`TorchLean.Capture.check` loads, type checks and executes the document with the CPU reference
+interpreter. A NaN result needs only to be a NaN: the sign and payload of a NaN produced by an
+invalid operation are implementation choices, and `compare` lets two NaNs agree for the same reason.
 
 A result also passes where `deviations` lists TorchLean's bit pattern at that position, for the
 cases where TorchLean follows IEEE 754 and PyTorch does not. Flooring division gives `-∞` at
@@ -170,12 +170,17 @@ def deviations : List Deviation :=
   , { name := "clamp_max at -0", position := 1, word := 2147483648
       reason := "IEEE 754's minimum of +0 and -0 is -0, where PyTorch keeps the operand +0" } ]
 
--- `clamp_min` and `clamp_max` at the scalar are `Op.clamp` at the one bound below and above with
--- closed ties, whose gradients `TorchLeanTest.OpTable` checks against torch's.
-#guard [("clamp_min", Op.ClampBounds.below), ("clamp_max", .above)].all fun (name, bounds) =>
-  ((IR.Pointwise.entries.find? (·.name == name)).bind (·.atScalar [2])).map
-      (·.map fun (o, _) => Op.encode o) ==
-    some [Op.encode ⟨_, _, Op.clamp (s := [2]) bounds .tensor .closed⟩]
+-- `clamp_min` and `clamp_max` at the scalar are `Op.clamp` at the one bound below and above, and
+-- `clamp` at both, at each tie rule: closed ties without a keyword, interior and split ties at
+-- `ties = interior` and `ties = split`, whose gradients `TorchLeanTest.OpTable` checks.
+#guard [("clamp_min", Op.ClampBounds.below), ("clamp_max", .above), ("clamp", .both)].all
+  fun (name, bounds) => Tensor.ClampTies.all.all fun ties =>
+    ((IR.Pointwise.entries.find? fun op =>
+        op.name == name && op.keyword == IR.Pointwise.Entry.tiesKeyword ties).bind
+        (·.atScalar [2])).map (·.map fun (o, _) => Op.encode o) ==
+      some [Op.encode ⟨_, _, Op.clamp (s := [2]) bounds .tensor ties⟩]
+#guard [("ties", "interior"), ("ties", "split")].all fun keyword =>
+  (IR.Pointwise.entries.filter fun op => op.keyword == some keyword).length == 3
 
 /-- Whether TorchLean's `word` at `position` of case `name` passes against the oracle's `wanted`:
 the bit patterns are equal, both are binary32 NaNs when `floating`, or `deviations` lists `word`
@@ -290,6 +295,14 @@ def runBinary32 : IO Unit := do
   expectWords "remainder" (formDocument "remainder" .float32 [dividends, divisors])
     [4290772992, 4290772992, 4290772992, 0, 1084227584, 2139095040, 4286578688,
       1065353216, 1065353216, 1056964608, 1056964608, 4290772992, 797290482, 1036831947]
+  -- `erf` is FloatLib's `Model.erf` to nearest even, here the correctly rounded words of 200-digit
+  -- mpmath, which PyTorch 2.13 also returns at these inputs: `erf` at `0, -0, 0.5, 1, -1, 3, 1e-30,
+  -- 0.1, -2.5, 4, 10, ∞, -∞`.
+  expectWords "erf" (formDocument "erf" .float32
+      [[0, 2147483648, 1056964608, 1065353216, 3212836864, 1077936128, 228737632, 1036831949,
+          3223322624, 1082130432, 1092616192, 2139095040, 4286578688]])
+    [0, 2147483648, 1057308539, 1062714173, 3210197821, 1065352845, 230102793, 1038504693,
+      3212830036, 1065353216, 1065353216, 1065353216, 3212836864]
   -- The inverse trigonometric functions are rounded correctly, and PyTorch returns the same words
   -- at these inputs. `atan` at `0, -0, 1, -1, ∞, -∞, NaN, 0.5, -0.5, 1e-30, 3e38, 7`:
   expectWords "atan" (formDocument "atan" .float32

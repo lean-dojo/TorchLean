@@ -33,7 +33,7 @@ namespace SavedGraph
 variable {α : Type} [Storage α] {Γ : List Shape}
 
 /-- Successful checked preparation produces the same saved programs as pure preparation. -/
-theorem ofGraphChecked_eq {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ ss)
+theorem ofGraphChecked_eq {Δ : Type} {ss : SnocList Shape} (graph : GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ)
     (result : SavedGraph α Γ ss × TensorContext α (Γ ++ ss))
     (checked : ofGraphChecked graph inputs data = .ok result) :
@@ -55,7 +55,7 @@ theorem ofGraphChecked_eq {Δ : Type} {ss : List Shape} (graph : GraphData α Δ
           simp only [ofGraph, ← same]
 
 /-- Backpropagation through the saved VJPs gives `GraphData.backpropAllCtx` for every seed pack. -/
-theorem ofGraph_backpropDense [Add α] {Δ : Type} {ss : List Shape}
+theorem ofGraph_backpropDense [Add α] {Δ : Type} {ss : SnocList Shape}
     (graph : GraphData α Δ Γ ss) (inputs : TensorPack α Γ) (data : Δ)
     (seed : TensorPack α (Γ ++ ss)) :
     (ofGraph graph inputs data).1.backpropDense seed =

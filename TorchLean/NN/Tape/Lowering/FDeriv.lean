@@ -83,29 +83,30 @@ theorem takeLeft_append_nil {α : Type} [Storage α] {Γ : List Shape}
       rw [Pack.cast_cons (s := s) (ss₁ := Γ ++ []) (ss₂ := Γ)
         (show s :: (Γ ++ []) = s :: Γ from List.append_nil (s :: Γ)) (List.append_nil Γ) x w', ih]
 
-/-- The left half of `Pack.split` ignores a snoc-ed final block (after reassociating the
-context). -/
+/-- The left half of `Pack.split` ignores a snoc-ed final block (after recasting the context to
+`Γ ++ ts`, as a graph's context grows by one node). -/
 theorem takeLeft_cast_snoc {α : Type} [Storage α] {Γ : List Shape} :
-    ∀ {ss : List Shape} {τ : Shape} (h : (Γ ++ ss) ++ [τ] = Γ ++ (ss ++ [τ]))
+    ∀ {ss ts : List Shape} {τ : Shape} (h : (Γ ++ ss) ++ [τ] = Γ ++ ts)
       (w : TensorPack α (Γ ++ ss)) (y : Tensor α τ),
-      (Pack.split (ss₁ := Γ) (ss₂ := ss ++ [τ]) (Pack.cast h (Pack.snoc w y))).1
+      (Pack.split (ss₁ := Γ) (ss₂ := ts) (Pack.cast h (Pack.snoc w y))).1
         = (Pack.split (ss₁ := Γ) (ss₂ := ss) w).1 := by
   induction Γ with
   | nil =>
-    intro ss τ h w y
+    intro ss ts τ h w y
+    cases h
     rfl
   | cons s Γ ih =>
-    intro ss τ h w y
+    intro ss ts τ h w y
     cases w with
     | cons x w' =>
-      show (Pack.split (ss₁ := s :: Γ) (ss₂ := ss ++ [τ])
+      have h' : (Γ ++ ss) ++ [τ] = Γ ++ ts :=
+        (List.cons.inj (h : s :: ((Γ ++ ss) ++ [τ]) = s :: (Γ ++ ts))).2
+      show (Pack.split (ss₁ := s :: Γ) (ss₂ := ts)
             (Pack.cast h (.cons x (Pack.snoc w' y)))).1 =
           .cons x (Pack.split (ss₁ := Γ) (ss₂ := ss) w').1
-      rw [Pack.cast_cons (s := s)
-        (ss₁ := (Γ ++ ss) ++ [τ]) (ss₂ := Γ ++ (ss ++ [τ])) h
-        (List.append_assoc Γ ss [τ]) x (Pack.snoc w' y)]
-      show Pack.cons x (Pack.split (ss₁ := Γ) (ss₂ := ss ++ [τ])
-            (Pack.cast (List.append_assoc Γ ss [τ]) (Pack.snoc w' y))).1 =
+      rw [Pack.cast_cons (s := s) (ss₁ := (Γ ++ ss) ++ [τ]) (ss₂ := Γ ++ ts) h h' x
+        (Pack.snoc w' y)]
+      show Pack.cons x (Pack.split (ss₁ := Γ) (ss₂ := ts) (Pack.cast h' (Pack.snoc w' y))).1 =
           Pack.cons x (Pack.split (ss₁ := Γ) (ss₂ := ss) w').1
       rw [ih]
 
@@ -124,7 +125,7 @@ Here `backpropAllCtx` keeps a cotangent for every value, as the tape engine's de
 does, while `backpropCtx` returns the input block alone. The left half of `Pack.split` carries
 the first request to the second (`map_backpropWith`).
 -/
-theorem takeLeft_backpropAllCtx {ss : List Shape} (g : GraphData α Δ Γ ss)
+theorem takeLeft_backpropAllCtx {ss : SnocList Shape} (g : GraphData α Δ Γ ss)
     (x : TensorPack α Γ) (d : Δ) (seed : TensorPack α (Γ ++ ss)) :
     (Pack.split (ss₁ := Γ) (backpropAllCtx (α := α) g x d seed)).1
       = backpropCtx (α := α) g x d seed :=
@@ -150,7 +151,7 @@ the inputs-only backpropagation computes the adjoint of the Fréchet derivative 
 adjoint laws (`GraphData.IsAdjointAt`) are assumed only at the values actually encountered,
 admitting non-smooth primitives away from their kinks.
 -/
-theorem backpropCtx_eq_fderiv {ss : List Shape}
+theorem backpropCtx_eq_fderiv {ss : SnocList Shape}
     (g : GraphData ℝ Δ Γ ss) (d : Δ) (x : TensorPack ℝ Γ)
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) g d (TensorPack.toVec x))
     (hadj : g.IsAdjointAt x d) (seed : TensorPack ℝ (Γ ++ ss)) :
@@ -171,7 +172,7 @@ The proof composes the runtime link (`GraphData.backwardDenseFrom_toTape`) with
 `backpropCtx_eq_fderiv`. Because the carrier is the exact `ℝ`, native `Float` rounding
 and the CUDA path lie outside the statement.
 -/
-theorem backwardDenseFrom_eq_fderiv {ss : List Shape}
+theorem backwardDenseFrom_eq_fderiv {ss : SnocList Shape}
     (g : GraphData ℝ Δ Γ ss) (x : TensorPack ℝ Γ) (d0 : Δ)
     (seed : TensorPack ℝ (Γ ++ ss))
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) g d0 (TensorPack.toVec x))
@@ -195,7 +196,7 @@ variable {Γ : List Shape}
 
 /-- `GraphData.backpropCtx_eq_fderiv` for a `Tape.Graph`, whose nodes satisfy their adjoint laws
 everywhere. -/
-theorem backpropCtx_eq_fderiv {ss : List Shape}
+theorem backpropCtx_eq_fderiv {ss : SnocList Shape}
     (g : Graph (α := ℝ) (Δ := Δ) (Γ := Γ) ss) (d : Δ) (x : TensorPack ℝ Γ)
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) g.toData d (TensorPack.toVec x))
     (seed : TensorPack ℝ (Γ ++ ss)) :
@@ -205,7 +206,7 @@ theorem backpropCtx_eq_fderiv {ss : List Shape}
 
 /-- `GraphData.backwardDenseFrom_eq_fderiv` for a `Tape.Graph`, whose nodes satisfy their adjoint
 laws everywhere. -/
-theorem backwardDenseFrom_eq_fderiv {ss : List Shape}
+theorem backwardDenseFrom_eq_fderiv {ss : SnocList Shape}
     (g : Graph (α := ℝ) (Δ := Δ) (Γ := Γ) ss) (x : TensorPack ℝ Γ) (d0 : Δ)
     (seed : TensorPack ℝ (Γ ++ ss))
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) g.toData d0 (TensorPack.toVec x)) :

@@ -23,8 +23,9 @@ branches of `lerp`. The expected values are IEEE 754-2019's, Python's `%` on CPU
 which is `-0` there and `+0` here. Core `max` and `min` of `Float`, which `relu`, the primals of
 dual-number extrema and `Tensor.maxAbs` use, are checked as Lean 4.36 defines them, IEEE 754-2019
 `maximum` and `minimum`. GELU at `.tanh` is checked against its scalar formula
-`Activation.geluTanh` and pullback `Activation.geluTanhDeriv`, with their limits at `±∞`, and at
-the default against the exact form. `run` executes the compiled checks.
+`Activation.geluTanh` and pullback `Activation.geluTanhDeriv`, which take the formula at `±∞` too
+(a NaN value at `-∞`, as PyTorch and onnxruntime give), and at the default against the exact form.
+`run` executes the compiled checks.
 -/
 
 @[expose] public section
@@ -156,15 +157,15 @@ def run : IO Unit := do
   expect "gelu at .tanh is Activation.geluTanh, also as Activation.Kind.geluTanh" <|
     isBitwiseEqual geluTanh ((entries geluInputs).map Activation.geluTanh) &&
       isBitwiseEqual (entries (Activation.Kind.apply .geluTanh geluInputs)) geluTanh
-  expect "gelu at .tanh is -0 at -inf and -0, and inf at inf" <|
-    isBitwiseEqual #[geluTanh[0]!, geluTanh[2]!, geluTanh[5]!] #[-0.0, -0.0, inf]
+  expect "gelu at .tanh is NaN at -inf, -0 at -0 and inf at inf, the formula's values" <|
+    geluTanh[0]!.isNaN && isBitwiseEqual #[geluTanh[2]!, geluTanh[5]!] #[-0.0, inf]
   let geluTanhPullback := entries (Tensor.geluBackward geluInputs geluCotangents .tanh)
   expect "geluBackward at .tanh is Activation.geluTanhDeriv times the cotangent" <|
     isBitwiseEqual geluTanhPullback
       (((entries geluInputs).zip (entries geluCotangents)).map fun (x, g) =>
         Activation.geluTanhDeriv x * g)
-  expect "geluBackward at .tanh is the limit slope -0 at -inf and 1 at inf" <|
-    isBitwiseEqual #[geluTanhPullback[0]!, geluTanhPullback[5]!] #[-0.0, 3.0]
+  expect "geluBackward at .tanh is the formula's slope +0 at -inf and 1 at inf" <|
+    isBitwiseEqual #[geluTanhPullback[0]!, geluTanhPullback[5]!] #[0.0, 3.0]
   IO.println "  elementwise operators: passed"
 
 end TorchLeanTest.Tensor.Elementwise

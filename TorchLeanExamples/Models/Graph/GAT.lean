@@ -48,9 +48,9 @@ def friendships : List (Nat × Nat) :=
     (27, 33), (28, 31), (28, 33), (29, 32), (29, 33), (30, 32), (30, 33), (31, 32), (31, 33),
     (32, 33)]
 
-/-- The friendship graph, each friendship an edge both ways. -/
-def adjacency : Tensor Bool [nodes, nodes] :=
-  nn.GATConv.adjacency nodes (friendships ++ friendships.map fun (i, j) => (j, i))
+/-- The friendship graph, each friendship an edge both ways: 156 edges. -/
+def graph : nn.Graph nodes :=
+  nn.Graph.ofList nodes (friendships ++ friendships.map fun (i, j) => (j, i))
 
 /-- The members who followed the instructor, Mr. Hi (faction 0); the others followed the
 administrator (faction 1). -/
@@ -77,7 +77,7 @@ def config : nn.GAT.Config := { outChannels := 2 }
 
 /-- The trainer: `nn.gat` with the summed cross-entropy over the class axis. -/
 def trainer (runtime : Trainer.RunConfig) : TorchLean.Trainer [nodes, nodes] [nodes, 2] :=
-  Trainer.create (nn.gat adjacency config)
+  Trainer.create (nn.gat graph config)
     { runtime with objective := .crossEntropy 1 (reduction := .sum) }
 
 /-- Default run settings: Adam at rate `0.01`. -/

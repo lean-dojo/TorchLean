@@ -10,7 +10,8 @@ Device-agnostic example:
 This example trains a tiny byte-level recurrent network on real text:
 - load a corpus through `--tiny-shakespeare` or `--data-file`,
 - build next-token samples from evenly spaced corpus windows,
-- train `nn.rnn` (command `rnn`) or `nn.lstm` (command `lstm`) plus a time-distributed linear head.
+- train a token embedding, `nn.rnn` (command `rnn`) or `nn.lstm` (command `lstm`) and a
+  time-distributed linear head on the byte ids (`nn.embedded`).
 -/
 
 module
@@ -24,9 +25,10 @@ public import TorchLeanExamples.Models.Training
 # Recurrent Text Examples
 
 Runnable `torchlean rnn` and `torchlean lstm` examples. Each reads a local text corpus, samples
-short byte windows across the corpus, and trains a recurrent cell plus a time-distributed linear
-head. The two commands differ only in the cell: `rnn` builds a vanilla RNN with
-`TorchLean.nn.Recurrent.rnn`, and `lstm` builds an LSTM with `TorchLean.nn.Recurrent.lstm`.
+short byte windows across the corpus, and trains a token embedding, a recurrent cell and a
+time-distributed linear head on the byte ids. The two commands differ only in the cell: `rnn` builds
+a vanilla RNN with `TorchLean.nn.Recurrent.rnn`, and `lstm` builds an LSTM with
+`TorchLean.nn.Recurrent.lstm`.
 
 ## Scope
 
@@ -83,7 +85,7 @@ end Cell
 
 /-- Number of byte-level timesteps in the training window. -/
 def contextLength : Nat := 4
-/-- Tiny one-hot token width for the example dataset. -/
+/-- Number of byte buckets, the tokens of the example dataset. -/
 def vocabularySize : Nat := 8
 /-- Default number of distinct corpus windows exposed to the trainer. -/
 def defaultWindows : Nat := 16
@@ -97,47 +99,61 @@ def byteBucket (id : Nat) : Fin vocabularySize :=
 /-- Hidden state width of the recurrent cell. -/
 def hiddenWidth : Nat := 4
 
-/-- Shape record shared by the RNN-with-head and LSTM-with-head constructors. -/
+/-- Width of the token embedding, the recurrent cell's input. -/
+def embeddingWidth : Nat := 4
+
+/-- Shape record shared by the RNN-with-head and LSTM-with-head constructors, over the
+embeddings. -/
 abbrev modelConfig : nn.Recurrent.Config :=
   { sequenceLength := contextLength
-    inputWidth := vocabularySize
+    inputWidth := embeddingWidth
     hiddenWidths := [hiddenWidth]
     outputWidth := vocabularySize }
 
-/-- Input shape: one token vector per timestep. -/
-abbrev inputShape :=
-  modelConfig.inputShape
+/-- Input shape `[batch, 4]`: a minibatch of `batch` windows, one byte-bucket id per timestep. -/
+abbrev inputShape (batch : Nat) : Shape :=
+  [batch, contextLength]
 
-/-- Output shape: one prediction row per timestep. -/
-abbrev outputShape :=
-  modelConfig.outputShape
+/-- Output shape: one prediction row per timestep of each window. -/
+abbrev outputShape (batch : Nat) :=
+  modelConfig.outputShape [batch]
 
-/-- The cell followed by a time-distributed linear output head. -/
-def model : Cell → nn.Builder (nn.Sequential inputShape outputShape)
-  | .rnn => nn.Recurrent.rnn modelConfig
-  | .lstm => nn.Recurrent.lstm modelConfig
+/-- The token embedding, then the cell and a time-distributed linear output head, over a minibatch
+of `batch` windows. -/
+def model : Cell → (batch : Nat) →
+    nn.Builder (nn.IndexedModel (inputShape batch) (outputShape batch) (Fin vocabularySize))
+  | .rnn, batch =>
+    nn.embedded vocabularySize embeddingWidth (inputShape batch)
+      (nn.Recurrent.rnn modelConfig [batch])
+  | .lstm, batch =>
+    nn.embedded vocabularySize embeddingWidth (inputShape batch)
+      (nn.Recurrent.lstm modelConfig [batch])
 
 /-- Build a finite next-token dataset from evenly spaced corpus windows. -/
 def samples (corpus : String) (windows : Nat) :
-    Data.SampleStream (Sample.Supervised Float inputShape outputShape) :=
-  Data.CausalLM.byteSamples
-    (α := Float) contextLength vocabularySize byteBucket windows corpus
+    Data.SampleStream (Sample.Supervised (Fin vocabularySize) [contextLength] [contextLength]) :=
+  Data.CausalLM.byteSamples contextLength vocabularySize byteBucket windows corpus
 
-/-- Train the cell's model with the public `Trainer` surface. -/
+/-- Train the cell's model with the public `Trainer` surface on minibatches of `--batch-size`
+consecutive windows (`Data.batch`, unshuffled, the order in which `--accumulate` visits them), one
+forward and backward pass per minibatch. -/
 def train (cell : Cell) (runtime : Session.Config) (data : Corpus.Options)
     (flags : CLI.Training.OptimizerOptions) : IO Unit := do
   let corpus ← Corpus.Options.read cell.exeName data
+  let batch := flags.batchSize
   let trainer :=
-    Trainer.create (model cell) <|
+    Trainer.create (model cell batch) <|
       { runtime with
           optimizer := optim.sgd { lr := flags.lr }
-          objective := .crossEntropy 1 }
-  let trainData := Data.fromStream (samples corpus data.windows)
+          target := .labels (inputShape batch) [] vocabularySize
+          objective := .crossEntropy 2 }
+  let trainData :=
+    Data.batch batch (Data.fromIndexStream (samples corpus data.windows)) (shuffle := false)
   let trained ← trainer.train
     trainData
     (flags.toTrainOptions
       (logTitle := cell.logTitle)
-      (logNotes := #[s!"corpus={data.corpus}", s!"windows={data.windows}"]))
+      (logNotes := #[s!"corpus={data.corpus}", s!"windows={data.windows}", s!"batch={batch}"]))
   trained.printSummary
 
 /-- CLI entrypoint of the cell's text command. -/

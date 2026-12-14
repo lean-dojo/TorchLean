@@ -54,9 +54,10 @@ def nextCyclicBatch {α : Type} (context : String)
     pure batch
 
 /-- Print the predictions of every probe under a title. -/
-def Session.printProbes {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
-    (session : Session trainer) (probes : Array (Probe σ)) (title : String) : IO Unit := do
+def Session.printProbes {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer) (probes : Array (Probe σ indices)) (title : String) :
+    IO Unit := do
   unless probes.isEmpty do
     IO.println title
     for probe in probes do
@@ -69,16 +70,16 @@ def Session.printProbes {σ τ : Shape} {target : autograd.Model.Target}
       IO.println s!"  {probe.name}:{inputText}{expected}  prediction={Tensor.pretty prediction}"
 
 /-- Restore the optional checkpoint named by the training options. -/
-def Session.loadCheckpoint {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+def Session.loadCheckpoint {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer) (path? : Option System.FilePath) : IO Unit := do
   match path? with
   | none => pure ()
   | some path => session.load path
 
 /-- Write the optional checkpoint named by the training options. -/
-def Session.saveCheckpoint {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+def Session.saveCheckpoint {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer) (path? : Option System.FilePath) : IO Unit := do
   match path? with
   | none => pure ()
@@ -96,8 +97,8 @@ reads it back and passes it to `observe` with the number of completed steps, whi
 prints `step k: loss=…`; every other step updates without a host readback. CUDA allocator state is
 sampled at the configured cadence.
 -/
-def Session.Samples.runSteps {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target} {β : Type}
+def Session.Samples.runSteps {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {trainer : TorchLean.Trainer σ τ target indices} {β : Type}
     [ToString β] (samples : Session.Samples trainer β) (options : TrainOptions)
     (observe : Nat → β → IO Unit := fun step loss => IO.println s!"step {step}: loss={loss}") :
     IO Unit := do
@@ -128,10 +129,14 @@ so it predicts with them afterwards.
 With `trainingLoss` the two losses are the training-mode ones of the first and the last step, which
 batch-normalized models need: after a few steps their running statistics, which evaluation reads,
 still lag the batch statistics. Steps measure those, so with `trainingLoss` zero steps are an error;
-without it, zero steps measure the initial loss twice. Steps on no samples are an error.
+without it, zero steps measure the initial loss twice. Steps on no samples are an error. The samples
+are those of the trainer's target and input (`autograd.Model.Target.Sample`): a tensor of the
+output's shape for the default value target, class indices for `.labels`, a scalar no loss reads for
+`.none`; the inputs are indices such as token ids for an index input (`indices := some n`).
 -/
-def Session.fullBatch {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
-    (session : Session trainer) (samples : Array (Sample.Supervised Float σ τ)) (steps : Nat)
+def Session.fullBatch {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer) (samples : Array (target.Sample Float σ indices)) (steps : Nat)
     (trainingLoss : Bool := false) : IO (Float × Float) := do
   if 0 < steps && samples.isEmpty then
     throw <| IO.userError "Session.fullBatch: no samples to take the steps on"
@@ -139,7 +144,7 @@ def Session.fullBatch {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
     throw <| IO.userError <|
       "Session.fullBatch: the training-mode losses are those of the first and the last step; " ++
         "zero steps have none"
-  let bound ← session.bind (Data.fromSamples samples)
+  let bound ← session.bind (.float (pure (Data.SampleStream.fromArray samples)))
   let options : TrainOptions := { steps, samplesPerStep := samples.size }
   if trainingLoss then
     let first ← IO.mkRef (none : Option Float)
@@ -153,8 +158,8 @@ def Session.fullBatch {σ τ : Shape} {trainer : TorchLean.Trainer σ τ}
   pure (before, ← bound.meanLoss)
 
 /-- A trainer's settings as experiment config entries, each key prefixed with `name`. -/
-def configEntries {σ τ : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target) (name : String := "") :
+def configEntries {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices) (name : String := "") :
     Array Trainer.ConfigEntry :=
   let entry (key value : String) : Trainer.ConfigEntry := { key := name ++ key, value }
   let run := trainer.runtime
@@ -212,11 +217,14 @@ def baseline (trainer : TorchLean.Trainer [2] [1]) : IO (Tensor Float [1]) :=
   trainer.predict ([0.25, -0.75] : Tensor Float [2])
 ```
 -/
-def predict {σ τ inputShape : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target) (input : Tensor Float inputShape)
+def predict {σ τ inputShape : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices)
+    (input : Tensor (Sample.Entry Float indices) inputShape)
     (batch : Bool := false) (batchSize : Nat := 1)
     [BatchInput
-      (Tensor Float σ) (Tensor Float (Shape.dim batchSize σ)) batch (Tensor Float inputShape)] :
+      (Tensor (Sample.Entry Float indices) σ)
+      (Tensor (Sample.Entry Float indices) (Shape.dim batchSize σ)) batch
+      (Tensor (Sample.Entry Float indices) inputShape)] :
     IO (Tensor Float (match batch with | false => τ | true => Shape.dim batchSize τ)) := do
   let session ← trainer.open
   session.predict input (batch := batch) (batchSize := batchSize)
@@ -252,10 +260,10 @@ def run (trainer : TorchLean.Trainer [2] [1])
   IO.println s!"trained(heldout) = {reprStr prediction}"
 ```
 -/
-def train {σ τ : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target)
-    (data : Data.Dataset σ target.shape target.classes) (trainOptions : TrainOptions)
-    (probes : Array (Probe σ) := #[]) : IO (TrainedModel σ τ) := do
+def train {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices)
+    (data : Data.Dataset σ target.shape target.classes indices) (trainOptions : TrainOptions)
+    (probes : Array (Probe σ indices) := #[]) : IO (TrainedModel σ τ Float indices) := do
   IO.ofExcept trainOptions.validate
   let session ← trainer.open (scheduler := trainOptions.scheduler)
   let runtime := trainer.runtime.toConfig
@@ -305,10 +313,11 @@ def restore (trainer : TorchLean.Trainer [2] [1])
   trainer.load "checkpoints/mlp.state" data
 ```
 -/
-def load {σ τ : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target)
+def load {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices)
     (path : System.FilePath)
-    (data : Data.Dataset σ target.shape target.classes) : IO (TrainedModel σ τ) := do
+    (data : Data.Dataset σ target.shape target.classes indices) :
+    IO (TrainedModel σ τ Float indices) := do
   let session ← trainer.open
   session.load path
   let loss ← session.eval data
@@ -339,19 +348,19 @@ def run (trainer : TorchLean.Trainer [1] [1]) (runtime : Session.Config) :
     (curveEvery := 50)
 ```
 -/
-def trainStream {σ τ : Shape}
-    (trainer : TorchLean.Trainer σ τ)
+def trainStream {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices)
     (options : Session.Config)
-    (sampleAt : Nat → Sample.Supervised Float σ τ)
-    (evalSample : Sample.Supervised Float σ τ)
+    (sampleAt : Nat → target.Sample Float σ indices)
+    (evalSample : target.Sample Float σ indices)
     (trainOptions : TrainOptions)
     (curveEvery : Nat := 0)
     (onEval : Nat → String →
-      (Tensor Float σ → IO (Tensor Float τ)) → IO Unit :=
+      (Tensor (Sample.Entry Float indices) σ → IO (Tensor Float τ)) → IO Unit :=
       fun _ _ _ => pure ()) :
-    IO (StreamResult σ τ) := do
+    IO (StreamResult σ τ Float indices) := do
   IO.ofExcept trainOptions.validate
-  let configured : TorchLean.Trainer σ τ :=
+  let configured : TorchLean.Trainer σ τ target indices :=
     { trainer with
       runtime :=
         { trainer.runtime with toConfig := { options with seed := trainer.runtime.seed } } }
@@ -369,7 +378,7 @@ def trainStream {σ τ : Shape}
   let watchEvery := Memory.cadence runtime steps trainOptions.cudaMemorySampleEvery
   let mut memorySample? ← Memory.sample runtime watchEvery steps 0 none
   for stepIndex in [0:steps] do
-    let mut batch : Array (Sample.Supervised Float σ τ) := #[]
+    let mut batch : Array (target.Sample Float σ indices) := #[]
     for offset in [0:trainOptions.samplesPerStep] do
       batch := batch.push (sampleAt (stepIndex * trainOptions.samplesPerStep + offset))
     let completedSteps := stepIndex + 1

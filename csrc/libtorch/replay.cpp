@@ -15,7 +15,8 @@ bool throwing() { return region && (region->capturing || region->recomputing); }
 namespace {
 
 // While recording, adjust by `delta` the number of live handles on the value tagged `tag`. When
-// the last handle goes, note the length of the log at that point. Called with `registry` held.
+// the last handle goes, note the length of the log at that point. Called on the region's thread
+// with the region's lock held.
 void count(Region& r, uint32_t tag, int delta) {
   if (r.mode != Mode::Record || (tag & kSlot)) return;
   const uint32_t v = tag;
@@ -34,7 +35,7 @@ void count(Region& r, uint32_t tag, int delta) {
 
 void adopt(Region& r, lean_object* object, uint32_t value) {
   auto* buffer = torchlean_cuda_buffer_unbox(object);
-  std::lock_guard<std::mutex> lock(registry);
+  std::lock_guard<std::mutex> lock(r.lock);
   buffer->replay_epoch = r.epoch;
   buffer->replay_value = value;
   r.live.insert(buffer);
@@ -532,7 +533,7 @@ Tensor* staging(b_lean_obj_arg object, ScalarType dtype, size_t count) {
     if (form.kind == Form::Object && form.object.get() == object) {
       form.kind = Form::Host;
       form.index = static_cast<uint32_t>(rec.uploads.size());
-      rec.uploads.push_back({dtype, count, {}});
+      rec.uploads.push_back({dtype, count, {}, lean_is_array(const_cast<lean_object*>(object))});
       call.uploads.push_back(form.index);
       return nullptr;
     }
@@ -546,7 +547,10 @@ void retain(std::shared_ptr<void> resource) {
 
 bool guard(const Tensor& flag) {
   Region* r = region;
-  if (!r || !r->current) return item<bool>(flag);
+  if (!r || !r->current) {
+    ++profiler::counts.host_reads;
+    return item<bool>(flag);
+  }
   auto& rec = *r->recording;
   auto& call = rec.calls[*r->current];
   const size_t g = r->guarded++;
@@ -563,6 +567,7 @@ bool guard(const Tensor& flag) {
     aten<"copy_">(missed, aten<"logical_or">(missed, differs));
     return value;
   }
+  ++profiler::counts.host_reads;
   const bool value = item<bool>(flag);
   if (r->recomputing) {
     if (g >= call.guards.size() || call.guards[g] != value) r->missed = true;
@@ -573,12 +578,20 @@ bool guard(const Tensor& flag) {
 }
 
 void forget(torchlean_cuda_buffer* buffer) {
+  // A handle of the region open on this thread: the region cannot close meanwhile, so its own lock
+  // is enough.
+  if (region && region->epoch == buffer->replay_epoch.load()) {
+    std::lock_guard<std::mutex> lock(region->lock);
+    region->live.erase(buffer);
+    count(*region, buffer->replay_value, -1);
+    buffer->replay_epoch = 0;
+    return;
+  }
   std::lock_guard<std::mutex> lock(registry);
   if (auto it = regions.find(buffer->replay_epoch); it != regions.end()) {
-    auto& r = *it->second;
-    r.live.erase(buffer);
     // A release on another thread leaves the count unchanged, so the values keep their memory.
-    if (&r == region) count(r, buffer->replay_value, -1);
+    std::lock_guard<std::mutex> inner(it->second->lock);
+    it->second->live.erase(buffer);
   }
   buffer->replay_epoch = 0;
 }

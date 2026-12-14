@@ -475,9 +475,20 @@ theorem copyAt_eq_push_uget {α : Type u} [storage : Storage α] (source : stora
   copyAt_eq_push_of_uget_eq source index hIndex output _ rfl
 
 /--
-Construct a physical buffer from a finite scalar function.
+Construct a physical buffer from a finite scalar function: the list of the values, through
+`ofArray`. The kernel evaluates it in one step per entry, where a loop of `push` costs a list walk
+per entry (`Array.push` reduces through `List.concat`); compiled code runs `ofFnLoop` instead
+(`ofFn_eq_ofFnLoop`).
 -/
 def ofFn {α : Type u} [storage : Storage α] {length : Nat}
+    (values : Fin length → α) : storage.Buffer :=
+  storage.ofArray (List.ofFn values).toArray
+
+/--
+Construct a physical buffer from a finite scalar function by pushing the values in order into a
+buffer with room for all of them. Compiled code runs it for `ofFn`.
+-/
+def ofFnLoop {α : Type u} [storage : Storage α] {length : Nat}
     (values : Fin length → α) : storage.Buffer :=
   Fin.foldl length
     (fun output index => storage.push output (values index))
@@ -580,7 +591,13 @@ theorem toArray_fin_foldl_push_eq_ofFn
 theorem toArray_ofFn {α : Type u} [storage : Storage α]
     {length : Nat} (values : Fin length → α) :
     storage.toArray (ofFn values) = Array.ofFn values := by
-  exact toArray_fin_foldl_push_eq_ofFn length values
+  rw [ofFn, storage.toArray_ofArray, List.toArray_ofFn]
+
+/-- Compiled code builds `ofFn` by the loop of `push`: both observe as `Array.ofFn`. -/
+@[csimp] theorem ofFn_eq_ofFnLoop : @ofFn.{u} = @ofFnLoop.{u} := by
+  funext α storage length values
+  exact storage.toArray_injective
+    ((toArray_ofFn values).trans (toArray_fin_foldl_push_eq_ofFn length values).symm)
 
 /-- A buffer built by `ofFn` has `length` entries. -/
 @[simp] theorem size_ofFn {α : Type u} [storage : Storage α]

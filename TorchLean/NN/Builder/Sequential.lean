@@ -23,10 +23,10 @@ layers. Some model builders, FNO and `nn.moeMLP` among them, draw seeds with `nn
 build their seeded layers themselves.
 
 The constructors cover leading dimensions (`adaptLeadingShape`, `batchRecurrent`), the recurrent
-layers `rnn`, `gru`, `mamba` and `lstm`, `sum`, `dropout`, convolution and
-`convBlock`, pooling, normalization, `multiheadAttention`, positional encodings, embeddings and
-`transformerEncoderLayer`. Their bodies stay exposed so that downstream proofs can unfold a built
-model through the public builders.
+layers `rnn`, `gru` and `lstm` over a batch shape and `mamba` on one sequence, `sum`, `dropout`,
+convolution and `convBlock`, pooling, normalization, `multiheadAttention`, positional encodings,
+embeddings and `transformerEncoderLayer`. Their bodies stay exposed so that downstream proofs can
+unfold a built model through the public builders.
 -/
 
 @[expose] public section
@@ -55,8 +55,12 @@ def Layer.adaptLeadingShape (leading : Shape) {σ τ : Shape}
     init := layer.init
     roles := layer.roles
     validateConfig := layer.validateConfig
-    bufferEffect := layer.bufferEffect.mapUpdate fun update {_α} _ _ state input =>
-      update state <| input.reshape _ (by simp [Shape.size_append])
+    bufferEffect := layer.bufferEffect.mapUpdate
+      fun update {α} _ _ {m} _ _ liftIO read state input => do
+        let flattened ← Ops.apply (m := m) (α := α)
+          (.reshape (s := leading ++ σ) (t := Shape.dim leading.size σ)
+            (by simp [Shape.size_append])) (input, ())
+        update liftIO read state flattened
     forward := fun mode {α} _ _ =>
       fun {m} _ _ =>
         CurriedRef.curry
@@ -79,7 +83,10 @@ def Layer.adaptLeadingShape (leading : Shape) {σ τ : Shape}
                 (.reshape (s := Shape.dim leading.size τ) (t := leading ++ τ)
                   (by simp [Shape.size_append])) (flattenedOutput, ())) }
 
-/-- Share a single-sequence recurrent core over every index of `batchShape`. -/
+/-- Share a single-sequence recurrent core over every index of `batchShape`, one sequence at a time
+(`mapLeading`). Only `Sequential.mamba`, whose step has no leading shape yet, is lifted this way;
+`Sequential.rnn`, `gru` and `lstm` take the batch shape themselves and run each time step over the
+whole batch. -/
 def Sequential.batchRecurrent (batchShape : Shape) {sequenceLength inputWidth hiddenWidth : Nat}
     (core : Sequential [sequenceLength, inputWidth] [sequenceLength, hiddenWidth]) :
     Sequential
@@ -92,52 +99,54 @@ def Sequential.batchRecurrent (batchShape : Shape) {sequenceLength inputWidth hi
 -/
 
 /--
-Vanilla RNN layer over a time-major sequence with no batch axis. Its hidden states are
+Vanilla RNN layer over a batch-first sequence `batchShape ++ [sequenceLength, inputWidth]`.
+Its hidden states are, at every index of `batchShape`,
 
 $$
 h_t=\tanh\!\left(W[x_t;h_{t-1}]+b\right),\qquad h_{-1}=0.
 $$
 
-The runtime layer unrolls the `sequenceLength` steps into TorchLean operators, so it runs on both
-the CPU and the CUDA backend.
+The runtime layer `nn.Layer.rnn` unrolls the `sequenceLength` steps into TorchLean operators, each
+over the whole batch, so it runs on both the CPU and the CUDA backend.
 
-PyTorch analogy: `torch.nn.RNN(inputWidth, hiddenWidth, nonlinearity="tanh")` with
-`batch_first=false`, specialized to a single batch element.
+PyTorch analogy: `torch.nn.RNN(inputWidth, hiddenWidth, nonlinearity="tanh", batch_first=True)`
+for `batchShape = [batch]`, a single sequence at the default `batchShape = []`.
 -/
 def Sequential.rnn (sequenceLength inputWidth hiddenWidth : Nat)
-    (weightSeed : Nat := 0) :
+    (weightSeed : Nat := 0) (batchShape : Shape := []) :
     Sequential
-      [sequenceLength, inputWidth]
-      [sequenceLength, hiddenWidth] :=
+      (batchShape ++ [sequenceLength, inputWidth])
+      (batchShape ++ [sequenceLength, hiddenWidth]) :=
   Sequential.fromLayer
     (Layer.rnn
       (sequenceLength := sequenceLength) (inputWidth := inputWidth) (hiddenWidth := hiddenWidth)
-      weightSeed)
+      weightSeed batchShape)
 
 /--
-GRU layer (time-major sequence, no batch axis) under `convention`, by default `resetAfter`, the
-recurrence of `torch.nn.GRU`, which applies the reset gate after the recurrent product
-(`nn.Layer.gru`).
+GRU layer over a batch-first sequence `batchShape ++ [sequenceLength, inputWidth]` under
+`convention`, by default `resetAfter`, the recurrence of `torch.nn.GRU`, which applies the reset
+gate after the recurrent product (`nn.Layer.gru`).
 
-The runtime layer unrolls `sequenceLength` steps into TorchLean operators, which run on both
-backends. Under `resetAfter` its parameters are `weight_ih`, `weight_hh`, `bias_ih` and `bias_hh`
-in PyTorch's order and layout. `resetBefore` is Cho et al.'s cell, which resets the previous hidden
-state before the recurrent matrix, so PyTorch's GRU checkpoints do not load into it. The `i`-th
-weight in state order uses Xavier uniform initialization under the seed `weightSeeds.getD i 0`,
-and the biases start at zero.
+The runtime layer unrolls `sequenceLength` steps into TorchLean operators, each over the whole
+batch, which run on both backends. Under `resetAfter` its parameters are `weight_ih`, `weight_hh`,
+`bias_ih` and `bias_hh` in PyTorch's order and layout. `resetBefore` is Cho et al.'s cell, which
+resets the previous hidden state before the recurrent matrix, so PyTorch's GRU checkpoints do not
+load into it. The `i`-th weight in state order uses Xavier uniform initialization under the seed
+`weightSeeds.getD i 0`, and the biases start at zero.
 
-PyTorch analogy: `torch.nn.GRU(inputWidth, hiddenWidth)` with `batch_first=false`, specialized to
-a single batch element.
+PyTorch analogy: `torch.nn.GRU(inputWidth, hiddenWidth, batch_first=True)` for
+`batchShape = [batch]`, a single sequence at the default `batchShape = []`.
 -/
 def Sequential.gru (sequenceLength inputWidth hiddenWidth : Nat)
-    (convention : GRU.Convention := .resetAfter) (weightSeeds : Array Nat := #[]) :
+    (convention : GRU.Convention := .resetAfter) (weightSeeds : Array Nat := #[])
+    (batchShape : Shape := []) :
     Sequential
-      [sequenceLength, inputWidth]
-      [sequenceLength, hiddenWidth] :=
+      (batchShape ++ [sequenceLength, inputWidth])
+      (batchShape ++ [sequenceLength, hiddenWidth]) :=
   Sequential.fromLayer
     (Layer.gru
       (sequenceLength := sequenceLength) (inputWidth := inputWidth) (hiddenWidth := hiddenWidth)
-      convention weightSeeds)
+      convention weightSeeds batchShape)
 
 /--
 Trainable selective Mamba layer.
@@ -160,23 +169,25 @@ def Sequential.mamba (sequenceLength inputWidth hiddenWidth : Nat)
       inputWeightSeed stateWeightSeed gateWeightSeed (options := options))
 
 /--
-LSTM layer (time-major sequence, no batch axis).
+LSTM layer over a batch-first sequence `batchShape ++ [sequenceLength, inputWidth]`.
 
-The runtime layer unrolls the standard four-gate recurrence from $(h_{-1},c_{-1})=(0,0)$ into
-`sequenceLength` steps of TorchLean operators, which run on both backends.
+The runtime layer `nn.Layer.lstm` unrolls the standard four-gate recurrence from
+$(h_{-1},c_{-1})=(0,0)$ into `sequenceLength` steps of TorchLean operators, each over the whole
+batch, which run on both backends.
 
-PyTorch analogy: `torch.nn.LSTM(inputWidth, hiddenWidth)` with `batch_first=false`, specialized to
-a single batch element.
+PyTorch analogy: `torch.nn.LSTM(inputWidth, hiddenWidth, batch_first=True)` for
+`batchShape = [batch]`, a single sequence at the default `batchShape = []`.
 -/
 def Sequential.lstm (sequenceLength inputWidth hiddenWidth : Nat)
-    (forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed : Nat := 0) :
+    (forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed : Nat := 0)
+    (batchShape : Shape := []) :
     Sequential
-      [sequenceLength, inputWidth]
-      [sequenceLength, hiddenWidth] :=
+      (batchShape ++ [sequenceLength, inputWidth])
+      (batchShape ++ [sequenceLength, hiddenWidth]) :=
   Sequential.fromLayer
     (Layer.lstm
       (sequenceLength := sequenceLength) (inputWidth := inputWidth) (hiddenWidth := hiddenWidth)
-      forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed)
+      forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed batchShape)
 
 /-!
 ## Sum and dropout layers
@@ -216,7 +227,7 @@ def Sequential.conv (batchShape : Shape := []) {d : Nat} {inChannels : Nat}
         (Shape.dim config.outChannels ((config.convOutputSpatial spatial).to Shape))) :=
   nn.Sequential.fromLayer <|
     Layer.conv batchShape inChannels config.outChannels config.toWindow spatial kernelSeed
-      config.weightInit config.groups config.bias
+      config.weightInit? config.groups config.bias
 
 /--
 Apply an arbitrary-dimensional transpose convolution to the channel and spatial suffix, with
@@ -234,7 +245,7 @@ def Sequential.convTranspose (batchShape : Shape := []) {d : Nat} {inChannels : 
         ((config.transposedOutputSpatial spatial outputPadding).to Shape))) :=
   nn.Sequential.fromLayer <|
     Layer.convTranspose batchShape inChannels config.outChannels config.toWindow spatial
-      kernelSeed config.weightInit config.groups outputPadding config.bias
+      kernelSeed config.weightInit? config.groups outputPadding config.bias
 
 /-- Apply max pooling to the channel and spatial suffix of a tensor, in ceil mode when `ceilMode`
 holds (`Layer.maxPool`). -/
@@ -594,6 +605,32 @@ def feedForwardShapes (modelWidth feedForwardWidth : Nat) (gated : Bool) : List 
     (Layer.optionalShapes gated [feedForwardWidth] ++
     [[modelWidth, feedForwardWidth], [modelWidth]]))
 
+/-- The initialization of a normalization's state (`normShapes`): the scale at ones and, with
+`bias`, the bias at zeros. -/
+def normInit (modelWidth : Nat) (bias : Bool) : Init.Plan (normShapes modelWidth bias) :=
+  .cons (.scheme .ones) ((Layer.optionalInit bias [modelWidth] (.scheme .zeros)).append .nil)
+
+/-- The initialization of the feed-forward network's state (`feedForwardShapes`) under `config`:
+the first map and, with `config.gatedFeedForward`, the gate draw their weights from
+`config.weightInit?` under `firstWeightSeed` and `gateWeightSeed`, the second map from
+`config.residualInit?`, then `config.weightInit?`, under `secondWeightSeed`, each Xavier uniform by
+default; every bias starts at zero. -/
+def feedForwardInit (config : TransformerEncoderLayer.Config) (modelWidth : Nat)
+    (firstWeightSeed secondWeightSeed gateWeightSeed : Nat) :
+    Init.Plan (feedForwardShapes modelWidth config.feedForwardWidth config.gatedFeedForward) :=
+  let feedForwardWidth := config.feedForwardWidth
+  let gated := config.gatedFeedForward
+  let firstInitialization :=
+    config.weightInit?.getD (.xavierUniform modelWidth feedForwardWidth)
+  let secondInitialization :=
+    (config.residualInit?.orElse fun _ => config.weightInit?).getD
+      (.xavierUniform feedForwardWidth modelWidth)
+  .cons (.scheme firstInitialization firstWeightSeed) <| .cons (.scheme .zeros) <|
+  (Layer.optionalInit gated [feedForwardWidth, modelWidth]
+    (.scheme firstInitialization gateWeightSeed)).append <|
+  (Layer.optionalInit gated [feedForwardWidth] (.scheme .zeros)).append <|
+  .cons (.scheme secondInitialization secondWeightSeed) <| .cons (.scheme .zeros) .nil
+
 /-- The state shapes of the self-attention of `Sequential.transformerEncoderLayer`, those of its
 `Layer.multiheadAttention`. -/
 def attentionShapes (sequenceLength modelWidth : Nat) (config : TransformerEncoderLayer.Config) :
@@ -619,13 +656,13 @@ def forward (config : TransformerEncoderLayer.Config) {batch sequenceLength mode
       (feedForwardShapes modelWidth config.feedForwardWidth config.gatedFeedForward))
     (input : Ops.Ref (m := m) (α := α) [batch, sequenceLength, modelWidth]) :
     m (Ops.Ref (m := m) (α := α) [batch, sequenceLength, modelWidth]) := do
-  let zeros := Ops.const (m := m) (α := α) (Tensor.zeros [batch, sequenceLength, modelWidth])
   match ← Layer.MultiheadAttention.parameters (m := m) (α := α) sequenceLength modelWidth
       config.headCount config.headWidth (config.keyValueHeadCount?.getD config.headCount)
       config.attentionInputBias config.attentionOutputBias
       (config.rope?.map RoPE.Config.offset).isSome
       attentionState with
-  | none => zeros
+  -- Built only here: a constant bound before the match would be built at every call.
+  | none => Ops.const (m := m) (α := α) (Tensor.zeros [batch, sequenceLength, modelWidth])
   | some (selfAttention, rope) =>
       let .cons norm1Scale norm1Rest := norm1
       let (norm1Bias, _) :=
@@ -640,7 +677,8 @@ def forward (config : TransformerEncoderLayer.Config) {batch sequenceLength mode
         [config.feedForwardWidth] rest
       let .cons linear2Weight (.cons linear2Bias .nil) := rest
       let layer : Transformer.EncoderLayer (Ops.Ref (m := m) (α := α)) config.headCount
-          modelWidth config.headWidth config.feedForwardWidth :=
+          modelWidth config.headWidth config.feedForwardWidth
+          (config.keyValueHeadCount?.getD config.headCount) :=
         { selfAttention, norm1Scale, norm1Bias, norm2Scale, norm2Bias
           feedForward :=
             { linear1Weight, linear1Bias := some linear1Bias, gateWeight, gateBias,
@@ -653,6 +691,7 @@ def forward (config : TransformerEncoderLayer.Config) {batch sequenceLength mode
         (feedForwardDropoutSeed := feedForwardDropoutSeed)
         (attentionProbabilityDropoutSeed := attentionProbabilityDropoutSeed)
         (feedForwardHiddenDropoutSeed := feedForwardHiddenDropoutSeed) (rope := rope)
+        (eps := Rat.cast config.normEpsilon)
 
 end Sequential.transformerEncoderLayer
 
@@ -703,23 +742,13 @@ def Sequential.transformerEncoderLayer (batchShape : Shape := []) {sequenceLengt
   let attentionRoles : StateRoles attentionShapes := attention.roles
   let normBias := !config.rmsNorm
   let normShapes := transformerEncoderLayer.normShapes modelWidth normBias
-  let normInit : Init.Plan normShapes :=
-    .cons (.scheme .ones)
-      ((Layer.optionalInit normBias [modelWidth] (.scheme .zeros)).append .nil)
+  let normInit : Init.Plan normShapes := transformerEncoderLayer.normInit modelWidth normBias
   let gated := config.gatedFeedForward
-  let firstInitialization :=
-    config.weightInit?.getD (.xavierUniform modelWidth feedForwardWidth)
-  let secondInitialization :=
-    (config.residualInit?.orElse fun _ => config.weightInit?).getD
-      (.xavierUniform feedForwardWidth modelWidth)
   let feedForwardShapes :=
     transformerEncoderLayer.feedForwardShapes modelWidth feedForwardWidth gated
   let feedForwardInit : Init.Plan feedForwardShapes :=
-    .cons (.scheme firstInitialization firstWeightSeed) <| .cons (.scheme .zeros) <|
-    (Layer.optionalInit gated [feedForwardWidth, modelWidth]
-      (.scheme firstInitialization gateWeightSeed)).append <|
-    (Layer.optionalInit gated [feedForwardWidth] (.scheme .zeros)).append <|
-    .cons (.scheme secondInitialization secondWeightSeed) <| .cons (.scheme .zeros) .nil
+    transformerEncoderLayer.feedForwardInit config modelWidth firstWeightSeed secondWeightSeed
+      gateWeightSeed
   let validateConfig : Except String Unit := do
     config.validateFor sequenceLength modelWidth
     attention.validateConfig

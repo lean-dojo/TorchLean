@@ -50,7 +50,8 @@ The public scalar defaults to `Float`, and ordinary sessions read their binary32
 it exactly. Typed sessions keep their own scalar through state, prediction, reporting and
 checkpoint encoding.
 -/
-structure TrainedModel (σ τ : Shape) (α : Type := Float) [Storage α] where
+structure TrainedModel (σ τ : Shape) (α : Type := Float) [Storage α]
+    (indices : Option Nat := none) where
   private mk ::
   private reportValue : Report α
   /-- Shapes of the trained parameters and buffers, in the order used by `state` and `save`. -/
@@ -58,26 +59,27 @@ structure TrainedModel (σ τ : Shape) (α : Type := Float) [Storage α] where
   private readState : IO (TorchLean.TensorPack α stateShapes)
   private saveState : System.FilePath → IO Unit
   private predictOne :
-    Tensor α σ → IO (Tensor α τ)
+    Tensor (Sample.Entry α indices) σ → IO (Tensor α τ)
   private loweredModel? : Option LoweredModel
 
 /--
-Apply `predictOne` to `input`, or with `batch := true` to each entry of its leading axis of
-length `batchSize`, including an empty axis.
+Apply `predictOne` to `input`, whose entries are in `γ` (the scalar, or the indices of an index
+input), or with `batch := true` to each entry of its leading axis of length `batchSize`, including
+an empty axis.
 -/
-def predictWith {α : Type} [Storage α] {σ τ inputShape : Shape}
-    (predictOne : Tensor α σ → IO (Tensor α τ)) (input : Tensor α inputShape)
+def predictWith {α γ : Type} [Storage α] [Storage γ] {σ τ inputShape : Shape}
+    (predictOne : Tensor γ σ → IO (Tensor α τ)) (input : Tensor γ inputShape)
     (batch : Bool := false) (batchSize : Nat := 1)
     [BatchInput
-      (Tensor α σ) (Tensor α (Shape.dim batchSize σ)) batch (Tensor α inputShape)] :
+      (Tensor γ σ) (Tensor γ (Shape.dim batchSize σ)) batch (Tensor γ inputShape)] :
     IO (Tensor α (match batch with | false => τ | true => Shape.dim batchSize τ)) := by
   have inputType := BatchInput.type_eq
-    (single := Tensor α σ) (many := Tensor α (Shape.dim batchSize σ)) (batch := batch)
+    (single := Tensor γ σ) (many := Tensor γ (Shape.dim batchSize σ)) (batch := batch)
   cases batch with
   | false => exact predictOne (inputType.mp input)
   | true =>
       change IO (Tensor α (Shape.dim batchSize τ))
-      let input : Tensor α (Shape.dim batchSize σ) := inputType.mp input
+      let input : Tensor γ (Shape.dim batchSize σ) := inputType.mp input
       exact Tensor.stackLeadingM fun index => predictOne input[index]
 
 namespace TrainedModel
@@ -85,14 +87,14 @@ open TorchLean.Trainer.TrainedModel
 variable {α : Type} [Storage α]
 
 /-- Construct an opaque trained-model result at the trainer implementation boundary. -/
-opaque create {σ τ : Shape}
+opaque create {σ τ : Shape} {indices : Option Nat}
     (report : Report α)
     (stateShapes : List Shape)
     (readState : IO (TorchLean.TensorPack α stateShapes))
     (saveState : System.FilePath → IO Unit)
-    (predict : Tensor α σ → IO (Tensor α τ))
+    (predict : Tensor (Sample.Entry α indices) σ → IO (Tensor α τ))
     (loweredModel? : Option Trainer.LoweredModel := none) :
-    Trainer.TrainedModel σ τ α :=
+    Trainer.TrainedModel σ τ α indices :=
   ⟨report, stateShapes, readState, saveState, predict, loweredModel?⟩
 
 end TrainedModel
@@ -101,13 +103,13 @@ namespace TrainedModel
 variable {α : Type} [Storage α]
 
 /-- The lowering kept by a result, `none` when its session supplied none. -/
-opaque lowered? {σ τ : Shape} (result : Trainer.TrainedModel σ τ α) :
+opaque lowered? {σ τ : Shape} {indices : Option Nat} (result : Trainer.TrainedModel σ τ α indices) :
     Option Trainer.LoweredModel :=
   result.loweredModel?
 
 /-- Loss progress, step count, and runtime arithmetic for the completed run. -/
-opaque report {σ τ : Shape}
-    (result : TrainedModel σ τ α) : Report α :=
+opaque report {σ τ : Shape} {indices : Option Nat}
+    (result : TrainedModel σ τ α indices) : Report α :=
   result.reportValue
 
 /--
@@ -117,8 +119,8 @@ Ordinary sessions read binary32 state back to `Float` exactly, and typed session
 layout `result.stateShapes` equals `nn.Sequential.stateShapes` of the trained model, which is what
 `Checkpoint.State.save` and `Checkpoint.State.load` expect.
 -/
-opaque state {σ τ : Shape}
-    (result : TrainedModel σ τ α) : IO (TorchLean.TensorPack α result.stateShapes) :=
+opaque state {σ τ : Shape} {indices : Option Nat}
+    (result : TrainedModel σ τ α indices) : IO (TorchLean.TensorPack α result.stateShapes) :=
   result.readState
 
 /--
@@ -127,20 +129,22 @@ Save the trained state with `Checkpoint.State.save`.
 Restore it with `Session.load` on a session in the same scalar, which for typed state means a
 session opened with `trainer.open (.cpu α)`.
 -/
-opaque save {σ τ : Shape}
-    (result : TrainedModel σ τ α) (path : System.FilePath) : IO Unit :=
+opaque save {σ τ : Shape} {indices : Option Nat}
+    (result : TrainedModel σ τ α indices) (path : System.FilePath) : IO Unit :=
   result.saveState path
 
 /--
-Run evaluation-mode prediction through the trained snapshot.
+Run evaluation-mode prediction through the trained snapshot, on a tensor input or, for a model of
+index inputs, an index tensor.
 
 `batch := true` maps over a leading axis of length `batchSize`, including an empty axis.
 -/
-opaque predict {σ τ inputShape : Shape}
-    (result : TrainedModel σ τ α) (input : Tensor α inputShape)
+opaque predict {σ τ inputShape : Shape} {indices : Option Nat}
+    (result : TrainedModel σ τ α indices) (input : Tensor (Sample.Entry α indices) inputShape)
     (batch : Bool := false) (batchSize : Nat := 1)
     [BatchInput
-      (Tensor α σ) (Tensor α (Shape.dim batchSize σ)) batch (Tensor α inputShape)] :
+      (Tensor (Sample.Entry α indices) σ) (Tensor (Sample.Entry α indices) (Shape.dim batchSize σ))
+      batch (Tensor (Sample.Entry α indices) inputShape)] :
     IO (Tensor α (match batch with | false => τ | true => Shape.dim batchSize τ)) :=
   Trainer.predictWith result.predictOne input (batch := batch) (batchSize := batchSize)
 
@@ -151,13 +155,13 @@ namespace TrainedModel
 variable {α : Type} [Storage α]
 
 /-- One-line summary for the completed training run. -/
-def summary {σ τ : Shape} [ToString α]
-    (result : TrainedModel σ τ α) : String :=
+def summary {σ τ : Shape} {indices : Option Nat} [ToString α]
+    (result : TrainedModel σ τ α indices) : String :=
   result.report.summary
 
 /-- Print the before/after training summary. -/
-def printSummary {σ τ : Shape} [ToString α]
-    (result : TrainedModel σ τ α) : IO Unit :=
+def printSummary {σ τ : Shape} {indices : Option Nat} [ToString α]
+    (result : TrainedModel σ τ α indices) : IO Unit :=
   IO.println result.summary
 
 /-- Print one prediction with a caller-supplied label. -/
@@ -167,8 +171,8 @@ def printPrediction {σ τ : Shape} [Repr α]
   let prediction ← result.predict input
   IO.println s!"{label} = {reprStr prediction}"
 
-instance {σ τ : Shape} [ToString α] :
-    ToString (TrainedModel σ τ α) where
+instance {σ τ : Shape} {indices : Option Nat} [ToString α] :
+    ToString (TrainedModel σ τ α indices) where
   toString := summary
 
 end TrainedModel
@@ -181,9 +185,10 @@ Generated or resampled workloads may have no single static dataset to summarize,
 curve comes from a fixed sample. Prediction, state and reporting are those of `result.trained`, in
 the result's scalar `α`, while the curve records `Float` metrics.
 -/
-structure StreamResult (σ τ : Shape) (α : Type := Float) [Storage α] where
+structure StreamResult (σ τ : Shape) (α : Type := Float) [Storage α]
+    (indices : Option Nat := none) where
   /-- Trained model result. -/
-  trained : TrainedModel σ τ α
+  trained : TrainedModel σ τ α indices
   /-- Evaluation loss recorded during stream training, the one series `loss`. -/
   curve : Trainer.MetricHistory
 

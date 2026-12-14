@@ -201,20 +201,20 @@ PyTorch's default `nn.GELU()` is the exact erf form, `Tensor.gelu x`, and this f
 approximation of Hendrycks and Gimpel with its constants `√(2 / π)` and `0.044715`
 (`TorchLean.Activation.geluTanh_real`). PyTorch rounds `√(2 / π)` once to binary64 and then to the
 computation type. Once `tanh` rounds to `-1`, a finite negative input gives `-0`, as PyTorch's
-order does. At `±∞` the result is the limit, `+∞` or `-0`. At `-∞` PyTorch's order computes
-`-∞ · 0`, a NaN.
+order does. Every input takes the formula, the infinities included: `+∞` at `+∞`, and a NaN at
+`-∞`, where the order computes `-∞ · 0`, as PyTorch, onnxruntime and the ONNX schema's formula
+give.
 -/
 def geluTanh {α : Type} [Context α] (x : α) : α :=
-  if Algebraic.isInf x then (if x > 0 then x else -0) else
   let inner := geluBeta * (x + geluKappa * (x * x * x))
   (Rat.cast (1 / 2) : α) * x * (1 + MathFunctions.tanh inner)
 
 /-- The derivative of `geluTanh`, `(1 + tanh u + x (1 - tanh² u) u') / 2` with
 `u = β (x + κ x³)`: the gate `1 + tanh u` is evaluated as `2 sigmoid (2 u)`, and the second term
-is dropped where `TorchLean.Numeric.tanhDeriv u` is zero. At `±∞` it is the limit, `1` or
-`-0`, which the slope approaches from below at `-∞`. -/
+is dropped where `TorchLean.Numeric.tanhDeriv u` is zero. Every input takes the formula, the
+infinities included, where the second term is dropped and the gate gives `1` at `+∞` and `+0` at
+`-∞`; PyTorch's own formula gives a NaN at both, from `∞ · 0`. -/
 def geluTanhDeriv {α : Type} [Context α] (x : α) : α :=
-  if Algebraic.isInf x then (if x > 0 then 1 else -0) else
   let two : α := (1 : α) + (1 : α)
   let three : α := (1 : α) + (1 : α) + (1 : α)
   let inner := geluBeta * (x + geluKappa * (x * x * x))
@@ -231,11 +231,10 @@ PyTorch analogy: `torch.nn.functional.silu`.
 
 The negative branch splits the exponential as `r * r` with `r = exp (x / 2)` and multiplies `x` by
 one factor at a time. The product can then be representable where `exp x`, and with it the
-sigmoid, underflows. At `±∞` the result is the limit, `+∞` or `-0`. At `-∞` the negative branch
-would compute `-∞ · 0`, a NaN.
+sigmoid, underflows. Every input takes the formula, the infinities included: `+∞` at `+∞`, and a
+NaN at `-∞`, where the negative branch computes `-∞ · 0`, as PyTorch's `silu` gives.
 -/
 def silu (x : α) : α :=
-  if Algebraic.isInf x then (if x > 0 then x else -0) else
   if x > 0 then x * Context.sigmoid x
   else
     let r := MathFunctions.exp (x / 2)
@@ -245,11 +244,10 @@ def silu (x : α) : α :=
 
 The negative branch forms `x + denominator` before multiplying by the split exponential `r * r`,
 because forming sigmoid and its slope separately could underflow both before the product with
-`x`. At `±∞` the slope is the limit, `1` or `-0` (approached from below at `-∞`). At either
-infinity its branch would compute `∞ · 0`, a NaN.
+`x`. Every input takes the formula: at either infinity its branch computes `∞ · 0`, a NaN, as
+PyTorch's `silu` backward gives.
 -/
 def siluDeriv (x : α) : α :=
-  if Algebraic.isInf x then (if x > 0 then 1 else -0) else
   if x > 0 then Context.sigmoid x + x * Numeric.sigmoidDeriv x
   else
     let r := MathFunctions.exp (x / 2)

@@ -33,16 +33,19 @@ leaves this hook absent. Checkpoints of the state go through `ScalarTrainer.chec
 structure ScalarTrainer.OptimizerStateReader where
   /-- Hand `visit` every value of the backend-owned optimizer state that the next update reads, as
   binary64 values, row-major, one tensor at a time: by parameter slot in increasing order, each
-  slot's moments, statistics and bases in declaration order, and last one array of the step count
-  and two bias-correction powers of every slot that has them (Adam's, AdamW's and SOAP's; Muon's
-  have none). A step count is exact up to $2^{53}$. Nothing changes. `none` for a backend that
-  does not list its state. -/
+  slot's moments, statistics, bases and entrywise state tensors in declaration order, and last
+  one array of the step count and two bias-correction powers of every slot that has them (Adam's,
+  AdamW's and SOAP's; Muon's and the entrywise rules' have none). A step count is exact up to
+  $2^{53}$. Nothing changes. `none` for a backend that does not list its state. -/
   forValues? : Option ((FloatArray → IO Unit) → IO Unit) := none
 
-/-- Optimizer settings supported by device-native scalar training. -/
+/-- An optimizer's update on the device, with its settings for one step: what the eager CUDA
+trainer runs so that the optimizer's state never leaves the device. -/
 inductive optim.Native (α : Type) where
-  /-- SGD without momentum. -/
-  | sgd (lr : α)
+  /-- An entrywise rule at device buffers (`optim.Lanes.Rule`: SGD, momentum SGD, AdaGrad,
+  RMSProp, Adadelta or any other) with its state tensors on the device, run by the step its host
+  update runs. -/
+  | entrywise (rule : optim.Lanes.Rule α LibTorch.Buffer)
   /-- Adam with device-resident moments. -/
   | adam (lr beta1 beta2 eps : α)
   /-- Adam with decoupled weight decay and device-resident moments. -/
@@ -55,9 +58,10 @@ inductive optim.Native (α : Type) where
 
 /-- How a training step updates the parameters from the summed gradient. -/
 inductive ScalarTrainer.Update (α : Type) [Storage α] (paramShapes : List Shape) where
-  /-- An optimizer with CUDA kernels, keeping its state on the device. -/
+  /-- An optimizer with a device update, keeping its state on the device. -/
   | native (optimizer : optim.Native α)
-  /-- Any other optimizer: the gradient goes to the host, where `apply` updates the parameters. -/
+  /-- An optimizer without one: the gradient goes to the host, where `apply` updates the
+  parameters. -/
   | host (apply : TensorPack α paramShapes → IO Unit)
 
 /-- Where optimizer history is maintained for a trainer's updates. -/

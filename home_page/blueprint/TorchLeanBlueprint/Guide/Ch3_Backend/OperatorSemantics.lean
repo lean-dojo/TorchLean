@@ -557,8 +557,9 @@ reciprocal safeInv div erf special fmax straightThrough custom
 `div` reads the `Rounding` capability for its flooring and truncating modes, and LibTorch's CUDA
 table has an entry only for true division. `fmax` has a derivative certificate where its two inputs
 differ and a `convention` certificate stating how its pullback routes the cotangent at every real
-input, ties included. `erf` and `special` need capabilities that some scalar types lack: `Float`
-has no `Erf`, and only the reals and their dual numbers have `Special`. `straightThrough` has a
+input, ties included. `erf` and `special` need capabilities that some scalar types lack: `Erf` is
+`TorchLean.erf` at the reals and FloatLib's `Model.erf` at the binary formats, `Float` and
+`Float32`, and only the reals and their dual numbers have `Special`. `straightThrough` has a
 surrogate backward (`Rule.surrogate`), with no certificate for its pullback and a `convention`
 certificate for its forward mode, and `custom` takes its meaning from the program of its node
 rather than from a rule.
@@ -592,14 +593,14 @@ certificates that have no domain premise:
 ```leanOutput semKinds (whitespace := lax)
 162 operators
 algebraic: 15 operators, 16 certificates
-derivative: 125 operators, 169 certificates
+derivative: 125 operators, 170 certificates
 convention: 43 operators, 43 certificates
 prepared: 2 operators, 2 certificates
 roundoff: 0 operators, 0 certificates
 enclosure: 9 operators, 9 certificates
 forward: 1 operators, 1 certificates
 no certificate: 35 operators
-68 derivative certificates have no domain premise
+69 derivative certificates have no domain premise
 ```
 
 The kinds differ in what `op_cert` checks. A `derivative` certificate is matched against

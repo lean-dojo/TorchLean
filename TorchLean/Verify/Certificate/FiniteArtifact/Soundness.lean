@@ -132,7 +132,7 @@ theorem Entries.check_sound {n : Nat} {s t : Shape} {layers : Monotonicity.Certi
       split at h
       · rename_i exact hr
         exact VecBounds.dominates_sound a.2 exact input h x _ hx
-          (VecBounds.relu_encloses incoming input a.1 exact hr x y hx hy)
+          (VecBounds.relu_encloses none incoming input a.1 exact hr x y hx hy)
       · contradiction
   | comp first rest hf hr =>
       simp only [Entries.check, Bool.and_eq_true] at h

@@ -31,7 +31,7 @@ open TorchLean.Tensor
 namespace TorchLean.Recurrent
 
 open nn.Layer (id_bind id_pure)
-open Ops (mapBatch_eq apply_indexAt_zero)
+open Ops (mapBatch_eq splitBatch_eq apply_indexAt_zero)
 
 variable {α : Type} [Storage α] [Context α]
 
@@ -141,13 +141,8 @@ theorem zipRows_eq {length : Nat} {σ σ' τ : Shape} (f : Tensor α σ → Tens
     zipRows (m := Id) (α := α) f left right =
       Tensor.stackLeading fun t => f (Tensor.unstack left t) (Tensor.unstack right t) := by
   unfold zipRows
-  calc _ = Prod.fst <$> nn.Layer.scanRows (m := Id) (α := α) ()
-        (fun t (u : Unit) => (u, f (Tensor.unstack left t) (Tensor.unstack right t))) := by
-        congr 2
-        funext t u
-        erw [apply_indexAt_zero, apply_indexAt_zero]
-        rfl
-    _ = _ := ?_
+  rw [splitBatch_eq, splitBatch_eq]
+  simp only [id_bind, Tensor.readArray_ofFn]
   erw [nn.Layer.scanRows_eq_mapAccum (α := α) (tail := τ) ()
     (fun t u => (u, f (Tensor.unstack left t) (Tensor.unstack right t)))]
   rw [mapAccum_snd () _ (fun t => f (Tensor.unstack left t) (Tensor.unstack right t))
@@ -319,7 +314,7 @@ theorem bidirectional_eq {State' : Type}
   funext t
   erw [Ops.apply_cat_two]
   congr 1
-  erw [Tensor.zipEach_dim (α := α) (β := α), Tensor.unstack_stackLeading]
+  conv_rhs => erw [Tensor.zipEach_dim (α := α) (β := α), Tensor.unstack_stackLeading]
   rfl
 
 /-- Under the pure interpreter `languageModel` is `stacked` over the cells of `layers` on the

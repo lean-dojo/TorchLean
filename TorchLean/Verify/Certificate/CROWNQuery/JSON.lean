@@ -15,7 +15,9 @@ public import TorchLean.Verify.JSON
 
 A `crown_query_v1` document describes an exact rational dense/ReLU network, an input box, proposed
 ReLU α values and affine output inequalities. The checker recomputes affine bounds with the CROWN
-transfers. Parameters are integer or fraction strings, and a numeric JSON literal is rejected.
+transfers, the chord slopes rounded down to multiples of `2⁻ᵇ` for the optional natural
+`slope_bits = b` (64 when it is absent, exact when it is `null`). Parameters are integer or
+fraction strings, and a numeric JSON literal is rejected.
 
 The soundness theorems concern the real TorchLean model and query decoded from these bytes, and they
 do not identify this model with an ONNX file or a floating-point deployment. The format is separate
@@ -49,7 +51,13 @@ def decode (j : Json) : Except String (Σ n m : Nat, CROWNQuery n m) := do
   let query ← j.getObjVal? "query"
   let ⟨k, inequalities⟩ ← decodeLinear m query
   let strict ← (← query.getObjVal? "strict").getBool?
-  return ⟨n, m, ⟨network, ⟨lo, hi⟩, ⟨k, inequalities, strict⟩⟩⟩
+  let q : CROWNQuery n m := { network, input := ⟨lo, hi⟩, output := ⟨k, inequalities, strict⟩ }
+  -- An optional `slope_bits` sets the precision of the chord slopes: a natural `b` rounds them
+  -- to multiples of `2⁻ᵇ`, and `null` keeps them exact.
+  match j.getObjVal? "slope_bits" with
+  | .ok .null => return ⟨n, m, { q with slopeBits := none }⟩
+  | .ok bits => return ⟨n, m, { q with slopeBits := some (← bits.getNat?) }⟩
+  | .error _ => return ⟨n, m, q⟩
 
 /-- Decode and check a query document, rejecting a malformed one. -/
 def isJsonAccepted (j : Json) : Bool :=
@@ -80,13 +88,9 @@ no axiom about the producer. -/
 theorem isTextAccepted_sound (source : String) (h : isTextAccepted source = true) :
     ∃ (j : Json) (n m : Nat) (q : CROWNQuery n m),
       Json.readText source = .ok j ∧ decode j = .ok ⟨n, m, q⟩ ∧ q.Safe := by
-  unfold isTextAccepted at h
-  cases hc : checkText source with
-  | error e => simp [hc, Except.isOk, Except.toBool] at h
-  | ok v =>
-      obtain ⟨n, m, q⟩ := v
-      obtain ⟨j, hr, hd, hq⟩ := Json.checkText_sound
-        (P := fun ⟨_, _, q⟩ => q.Safe) (fun ⟨_, _, q⟩ => q.check_sound) hc
-      exact ⟨j, n, m, q, hr, hd, hq⟩
+  unfold isTextAccepted checkText at h
+  obtain ⟨j, ⟨n, m, q⟩, hr, hd, hq⟩ := Json.checkText_isOk_sound
+    (P := fun ⟨_, _, q⟩ => q.Safe) (fun ⟨_, _, q⟩ => q.check_sound) h
+  exact ⟨j, n, m, q, hr, hd, hq⟩
 
 end TorchLean.Certificate.CROWNQuery

@@ -35,7 +35,7 @@ _FIELDS = (("format", str), ("version", int), ("flow_version", int), ("dtypes", 
            ("codes", dict), ("pointwise", dict))
 
 # The codec record version the captures write, Lean's `Op.Wire.formatVersion`.
-_VERSION = 20
+_VERSION = 21
 
 # The control-flow artifact version `_flow.lower` writes, Lean's `Flow.formatVersion`.
 _FLOW_VERSION = 1

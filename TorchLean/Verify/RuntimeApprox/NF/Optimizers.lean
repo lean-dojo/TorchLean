@@ -136,7 +136,7 @@ def SGD.contract : optim.Contract R (NF.toReal) where
       (β := β) (fexp := fexp) (rnd := rnd) hparams hscaled
     constructor
     · exact hstate
-    · simpa [stepError, optim.SGD.update] using hnext
+    · simpa [stepError, optim.SGD.update, optim.SGD.step] using hnext
 
 /-! ## Momentum SGD -/
 
@@ -218,9 +218,9 @@ def MomentumSGD.contract :
       (β := β) (fexp := fexp) (rnd := rnd) hparams hscaledUpdate
     constructor
     · exact ⟨hlr, hmomentum, by
-        simpa [stepError, optim.MomentumSGD.update,
+        simpa [stepError, optim.MomentumSGD.update, optim.MomentumSGD.step,
           optim.Optimizer.updateMomentumBuffer] using hnewBuf⟩
-    · simpa [stepError, optim.MomentumSGD.update,
+    · simpa [stepError, optim.MomentumSGD.update, optim.MomentumSGD.step,
         optim.Optimizer.updateMomentumBuffer] using hnextParams
 
 /-! ## AdamW -/

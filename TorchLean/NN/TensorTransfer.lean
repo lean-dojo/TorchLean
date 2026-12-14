@@ -11,6 +11,7 @@ public import TorchLean.CUDA.LibTorch.DType
 public import TorchLean.Tensor.Datatype
 public import TorchLean.CUDA.Kernel.Scalar
 public import TorchLean.Tensor.HalfPrecision
+import all Init.Data.FloatArray.Basic
 
 /-!
 # Runtime Tensor Transfer
@@ -146,10 +147,26 @@ instance (priority := 1000) : TensorTransfer Float where
   toFloatArray? := some fun tensor => tensor.buffer
   deferredInitial := true
 
+/-- Every binary64 entry of `values` rounded once to binary32 with `Float.toFloat32`, ties to even.
+Compiled code runs the C loop `torchlean_float32_array_of_float_array`
+(`csrc/cpu/torchlean_tensor.c`), which rounds each entry with the C conversion that Lean's runtime
+uses for `Float.toFloat32` and boxes it into a new array of the final size, without a closure call
+or a reallocation per entry. -/
+@[extern "torchlean_float32_array_of_float_array"]
+def TensorTransfer.float32Array (values : @& FloatArray) : Array Float32 :=
+  values.data.map Float.toFloat32
+
+/-- The rounded array has one entry for every entry of `values`. -/
+theorem TensorTransfer.size_float32Array (values : FloatArray) :
+    (TensorTransfer.float32Array values).size = values.size := by
+  rw [TensorTransfer.float32Array, Array.size_map]
+  cases values
+  rfl
+
 /--
-`native_transfer τ dtype round widen ofName toName flatName deferred` declares, for a scalar `τ`
+`native_transfer τ dtype rnd widen ofName toName flatName deferred` declares, for a scalar `τ`
 that the native dtype `dtype` holds exactly, three conversions and an instance: `ofName` rounds
-every binary64 entry of a tensor once to `τ` with `round`, `toName` widens every entry exactly
+every binary64 entry of a tensor once to `τ` with `rnd`, `toName` widens every entry exactly
 with `widen`, `flatName` lists the widened entries in row-major order, read once from the
 storage, and `TensorTransfer τ` uses them. `deferred` is `TensorTransfer.deferredInitial`.
 
@@ -158,12 +175,12 @@ into one loop over the two storages. The same map written inside an instance, or
 in the scalar, compiles to calls of the conversion and the storage operations through closures
 for every entry (read in the generated C; the cost was not measured).
 -/
-local macro "native_transfer " τ:term:max dtype:term:max round:term:max widen:term:max
+local macro "native_transfer " τ:term:max dtype:term:max rnd:term:max widen:term:max
     ofName:ident toName:ident flatName:ident deferred:term:max : command =>
   `(/-- Round every binary64 entry once to this native scalar, ties to even; values downloaded from
     a buffer of its dtype are values of the scalar already, so for them the rounding is exact. -/
     def $ofName {s : Shape} (tensor : Tensor Float s) : Tensor $τ s :=
-      Tensor.map $round tensor
+      $rnd tensor
     /-- Widen every entry of this native scalar to binary64, exactly. -/
     def $toName {s : Shape} (tensor : Tensor $τ s) : Tensor Float s :=
       Tensor.map $widen tensor
@@ -182,11 +199,17 @@ local macro "native_transfer " τ:term:max dtype:term:max round:term:max widen:t
       toFloatArray? := some $flatName
       deferredInitial := $deferred)
 
-native_transfer Float32 .float32 Float.toFloat32 Float32.toFloat
+-- Binary32 entries are boxed objects (`Storage Float32` is an `Array`), so the rounding runs as one
+-- native loop (`TensorTransfer.float32Array`); the 16-bit scalars are not boxed and keep the map.
+native_transfer Float32 .float32
+  (fun {s : Shape} (tensor : Tensor Float s) => (⟨TensorTransfer.float32Array tensor.buffer,
+    (TensorTransfer.size_float32Array tensor.buffer).trans tensor.size_eq⟩ : Tensor Float32 s))
+  Float32.toFloat
   TensorTransfer.float32OfFloat TensorTransfer.floatOfFloat32 TensorTransfer.flattenFloat32 true
-native_transfer Native.Half .float16 Native.Half.ofFloat Native.Half.toFloat
+native_transfer Native.Half .float16 (Tensor.map Native.Half.ofFloat) Native.Half.toFloat
   TensorTransfer.halfOfFloat TensorTransfer.floatOfHalf TensorTransfer.flattenHalf false
-native_transfer Native.BFloat16 .bfloat16 Native.BFloat16.ofFloat Native.BFloat16.toFloat
+native_transfer Native.BFloat16 .bfloat16 (Tensor.map Native.BFloat16.ofFloat)
+  Native.BFloat16.toFloat
   TensorTransfer.bfloat16OfFloat TensorTransfer.floatOfBFloat16 TensorTransfer.flattenBFloat16 false
 
 /--

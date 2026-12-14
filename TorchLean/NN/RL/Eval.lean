@@ -63,18 +63,20 @@ def greedy {α : Type} [Storage α]
 
 /--
 Total undiscounted reward of one greedy episode under `policyLogits`, run for at most `maxSteps`
-steps. The episode stops early at the first checked transition with `terminated || truncated`.
+steps. `policyLogits` is an action, such as a device predictor over live parameters
+(`PPO.ActorCritic.predictors`) or `pure` of a host function. The episode stops early at the
+first checked transition with `terminated || truncated`.
 -/
 def totalReward {observationShape : Shape} {nActions : Nat} [NeZero nActions]
     (sess : CheckedSession observationShape nActions)
-    (policyLogits : Tensor Float observationShape → Tensor Float [nActions])
+    (policyLogits : Tensor Float observationShape → IO (Tensor Float [nActions]))
     (maxSteps : Nat := 1000) :
     IO Float := do
   let mut s ← sess.start
   let mut total : Float := 0.0
   for _t in [0:maxSteps] do
     let obs : Tensor Float observationShape := sess.observe s
-    let logits := policyLogits obs
+    let logits ← policyLogits obs
     let a := greedy (α := Float) (nActions := nActions) logits
     let (tr, s') ← sess.step s a
     s := s'
@@ -95,14 +97,14 @@ stays in the subprocess.
 -/
 def path {observationShape : Shape} {nActions : Nat} [NeZero nActions]
     (sess : CheckedSession observationShape nActions)
-    (policyLogits : Tensor Float observationShape → Tensor Float [nActions])
+    (policyLogits : Tensor Float observationShape → IO (Tensor Float [nActions]))
     (maxSteps : Nat := 1000) :
     IO (Array sess.State) := do
   let mut s ← sess.start
   let mut path : Array sess.State := #[s]
   for _t in [0:maxSteps] do
     let obs : Tensor Float observationShape := sess.observe s
-    let logits := policyLogits obs
+    let logits ← policyLogits obs
     let a := greedy (α := Float) (nActions := nActions) logits
     let (tr, s') ← sess.step s a
     s := s'
@@ -121,7 +123,7 @@ session is created or started.
 -/
 def meanReward {observationShape : Shape} {nActions : Nat} [NeZero nActions]
     (mkSession : Nat → CheckedSession observationShape nActions)
-    (policyLogits : Tensor Float observationShape → Tensor Float [nActions])
+    (policyLogits : Tensor Float observationShape → IO (Tensor Float [nActions]))
     (baseSeed : Nat) (episodes : Nat)
     (maxSteps : Nat := 1000) :
     IO Float := do

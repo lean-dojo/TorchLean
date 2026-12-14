@@ -9,6 +9,7 @@ payloads of linear, convolution and normalization nodes, and `_normalize_axis`.
 
 from __future__ import annotations
 
+import inspect
 import operator
 
 import torch
@@ -72,6 +73,10 @@ def _is_getattr(node):
 
 
 def _target_name(target):
+    # An operator's name without `torch.ops.`; a Python function's or class's qualified name, so a
+    # report names it rather than its address.
+    if inspect.isfunction(target) or inspect.isclass(target):
+        return f'{target.__module__}.{target.__qualname__}'
     return str(target).replace("torch.ops.", "")
 
 

@@ -24,14 +24,16 @@ namespace TorchLean
 
 namespace Trainer
 
-/-- A small input probe evaluated at the start and end of training. -/
-structure Probe (σ : Shape) where
+/-- A small input probe evaluated at the start and end of training: a tensor input, or for
+`indices := some n` an index tensor in `Fin n` (`Sample.Entry`). -/
+structure Probe (σ : Shape) (indices : Option Nat := none) where
   /-- Human-facing probe name. -/
   name : String
   /-- Human-facing input description. -/
   inputText : String := ""
-  /-- Concrete input converted to the selected runtime arithmetic when the probe runs. -/
-  input : Tensor Float σ
+  /-- Concrete input, converted to the selected runtime arithmetic when the probe runs unless it
+  is an index tensor. -/
+  input : Tensor (Sample.Entry Float indices) σ
   /-- Optional expected value shown beside the prediction. -/
   expected : Option String := none
 
@@ -48,9 +50,10 @@ def probes : Array (Trainer.Probe [2]) :=
   #[Trainer.Probe.ofTensor "heldout" [0.25, -0.75] (inputText := "x = (0.25, -0.75)")]
 ```
 -/
-def ofTensor {σ : Shape} (name : String) (input : Tensor Float σ)
+def ofTensor {σ : Shape} {indices : Option Nat} (name : String)
+    (input : Tensor (Sample.Entry Float indices) σ)
     (inputText : String := "") (expected : Option String := none) :
-    Probe σ :=
+    Probe σ indices :=
   { name := name
     inputText := inputText
     input := input

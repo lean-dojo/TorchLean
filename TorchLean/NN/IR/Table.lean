@@ -125,9 +125,11 @@ def opTable (dtypes : List DType) : Json :=
       ((Pointwise.entries.filter (·.name == name)).map (entry dtypes)).toArray)))]
 where
   /-- The codes that the codec (`TorchLean.Op.Wire`) writes for division rounding modes, GELU
-  approximations, reductions, pools (the average counting padding), scatter reductions, square root
-  policies, the sides of a bitcast and the sources of a cast. The cast code of an index below
-  `bound` is `index` plus `bound` (`Op.Wire.castSourceCode_index`). -/
+  approximations, reductions, pools (`avg` the average counting padding, `avg_exclude_pad` the one
+  that does not), scatter reductions, square root policies, the bounds and tie rules of a clamp,
+  the sides of a bitcast and the Boolean and index sources of a cast: each a natural, or the field
+  the codec writes where that is not a natural (`code`). The cast code of an index below `bound` is
+  `index` plus `bound` (`Op.Wire.castSourceField_index`). -/
   codes : Json :=
     Json.mkObj [
       ("div", Json.mkObj [
@@ -146,7 +148,16 @@ where
         ("min", Lean.toJson (Op.Wire.reduceOpCode Tensor.ReduceOp.min))]),
       ("pool", Json.mkObj [
         ("max", Lean.toJson (Op.Wire.poolOpCode Tensor.PoolOp.max)),
-        ("avg", Lean.toJson (Op.Wire.poolOpCode (Tensor.PoolOp.avg true)))]),
+        ("avg", Lean.toJson (Op.Wire.poolOpCode (Tensor.PoolOp.avg true))),
+        ("avg_exclude_pad", Lean.toJson (Op.Wire.poolOpCode (Tensor.PoolOp.avg false)))]),
+      ("clamp", Json.mkObj [
+        ("below", Lean.toJson (Op.Wire.clampBoundsCode .below)),
+        ("above", Lean.toJson (Op.Wire.clampBoundsCode .above)),
+        ("both", Lean.toJson (Op.Wire.clampBoundsCode .both))]),
+      ("clamp_ties", Json.mkObj [
+        ("interior", code (Op.Wire.clampTiesField .interior)),
+        ("closed", code (Op.Wire.clampTiesField .closed)),
+        ("split", code (Op.Wire.clampTiesField .split))]),
       ("scatter", Json.mkObj [
         ("replace", Lean.toJson
           (Op.Wire.scatterOpCode Tensor.ScatterOp.replace)),
@@ -171,9 +182,13 @@ where
         ("unsigned", Lean.toJson (Op.Wire.bitcastSideCode (Op.BitcastSide.integer false))),
         ("signed", Lean.toJson (Op.Wire.bitcastSideCode (Op.BitcastSide.integer true)))]),
       ("cast", Json.mkObj [
-        ("bool", Lean.toJson (Op.Wire.castSourceCode Op.CastSource.bool)),
-        ("index", Lean.toJson
-          (Op.Wire.castSourceCode (Op.CastSource.index 0)))])]
+        ("bool", code (Op.Wire.castSourceField Op.CastSource.bool)),
+        ("index", code (Op.Wire.castSourceField (Op.CastSource.index 0)))])]
+  /-- A field of a record as the table lists it: a natural as itself, another field as
+  `Json.ofOpField` writes it. -/
+  code : Op.Wire.Field → Json
+    | .nat value => Lean.toJson value
+    | field => Json.ofOpField field
   /-- The JSON of an argument of a step: `["operand", k]`, `["zero"]` or `["node", j]`. -/
   arg : Pointwise.Arg → Json
     | .operand k => Json.arr #[Json.str "operand", Lean.toJson k]

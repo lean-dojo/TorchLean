@@ -55,8 +55,9 @@ def images (size : Nat) : Array (Sample.Supervised Float [1, 3, size, size] [1, 
 
 /-- The `cnn` trainer of the example, Adam on the one-hot cross-entropy over classes, on
 `device`. -/
-def cnnTrainer (device : Backend.Device) : TorchLean.Trainer CNN.inputShape CNN.outputShape :=
-  Trainer.create CNN.model
+def cnnTrainer (device : Backend.Device) :
+    TorchLean.Trainer (CNN.modelConfig.inputShape [1]) (CNN.modelConfig.outputShape [1]) :=
+  Trainer.create (CNN.model 1)
     { backend := .maintained device
       optimizer := optim.adam { lr := 0.01 }, objective := .crossEntropy 1 }
 

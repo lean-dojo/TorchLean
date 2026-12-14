@@ -15,6 +15,7 @@ public import TorchLean.Tensor.ConfiguredBinary.InverseTrigonometric
 public import TorchLean.Tensor.ConfiguredBinary.Elementary
 public import TorchLean.Tensor.ConfiguredBinary.Frexp
 public import TorchLean.Tensor.ConfiguredBinary.Complex
+public import TorchLean.Tensor.ConfiguredBinary.Erf
 
 /-!
 # Configured binary scalars for TorchLean specifications
@@ -67,9 +68,9 @@ rounded once, and that exact result is the function's value up to the branch-cut
 `TorchLean.Tensor.ConfiguredBinary.Complex`.
 Flooring division (`Tensor.floorDivide`) runs `divFloorSchedule` with the format's rounded
 operations and `Rounding` functions, which gives the floor of the IEEE quotient at an infinite
-dividend. Over the reals the schedule computes `⌊a / b⌋` (`divFloorSchedule_real`). FloatLib has no
-error function, so a configured format has no `Erf` instance, and `Op.erf` and `Op.gelu .none` have
-no rule there.
+dividend. Over the reals the schedule computes `⌊a / b⌋` (`divFloorSchedule_real`). The `Erf`
+instance is FloatLib's `Model.erf` to nearest even (`TorchLean.Tensor.ConfiguredBinary.Erf`), so
+`Op.erf` and `Op.gelu .none` have rules there.
 -/
 
 @[expose] public section

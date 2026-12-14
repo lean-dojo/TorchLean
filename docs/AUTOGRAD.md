@@ -71,8 +71,19 @@ derivatives, and the theorems below connect that layer to the same executable da
   `TypedGraph.lowerToTapeChecked`.
 - **The tape.** Eager sessions record on the tape of `TorchLean/NN/Tape.lean`, a grow-only array
   of nodes, each with its parents and a local VJP. The reverse sweep walks node ids from last to
-  first and sums the contributions that several children send to one parent. The CPU tape stores
-  `SomeTensor α` and the CUDA tape `LibTorch.SomeBuffer`.
+  first and sums the contributions that several children send to one parent. The eager CPU tape
+  stores erased port values (`Tape.Value α`: a `SomeTensor α`, or the data of an index, Boolean or
+  integer output with its port) and the CUDA tape `LibTorch.SomeBuffer`. Every data output of an
+  operator, such as the mask a comparison returns, is a node of its own with no gradient whose
+  parents are the operator's input nodes, and a later operator reads it at its position
+  (`Tape.Args`, `Session.Args`) and lists it among its parents. Those parents carry no gradient
+  (only value ports receive contributions), so the tape records the dependencies the IR recorder
+  records and every sweep gives the gradients of the tape without them (`Tape.apply_sameSweep`,
+  `Tape.SameSweep.backwardDense`). On CUDA a Boolean output stays on the device as a buffer of `1`
+  and `0` (`SomeBuffer.bool`), which `select`, `maskedSoftmax`, `cast .bool`, the attention
+  operators (at their Boolean mask input) and every data movement at Boolean elements (through the
+  entry of its scalar form) read there. The typed-graph lowering builds tapes of `SomeTensor α`
+  (its contexts hold scalar tensors only).
 - **Forward over reverse.** `TypedGraph.hvp` runs the reverse pass of a graph lowered at the dual
   numbers `Dual α` (`TorchLean/NN/Dual.lean`), whose tangents are the direction. The tangents of
   the resulting gradient are the Hessian-vector product.
@@ -108,6 +119,45 @@ node's JVP is the Fréchet derivative of its forward map. The theorems that rela
 The first holds over any commutative semiring, which floating-point arithmetic is not, and the
 others are statements about exact real arithmetic. None of them identifies a floating-point run
 with real arithmetic.
+
+### The index of a typed graph
+
+A typed graph `Tape.GraphData α Δ Γ ss`, a `TorchLean.SnocGraph`, is indexed by
+`ss : SnocList Shape`, the shapes of its nodes in order (`TorchLean/Tensor/SnocList.lean`).
+Appending a node is one `snoc`, which shares the index before it, so a graph of `k` nodes holds `k`
+cells of index; with a list index every node held a fresh copy of the shapes before it, about
+`k²/2` cells. Contexts stay lists: the node after `ss` reads `Γ ++ ss`, with `ss` read through
+`SnocList.toList`, and the traversals cast along `SnocList.append_toList_snoc` where a node extends
+the context. The theorems over typed graphs say what they said, with `ss` read as `ss.toList`.
+
+Compiled code reads contexts through arrays. The builder state keeps the shapes of its context in an
+array (`GraphM.ContextShapes`), which `GraphM.Var.toIdx` reads in constant time and `GraphM.push`
+extends in place. A pack is read along its own cells (`TensorPack.getIdxFast`, which compiled code
+runs for `getIdx`). A contribution keeps its lookup and support, and its dense pack
+(`Contributions.dense`) is built only when it is read. A prepared node with a compact program stores
+no dense program (`PreparedBackward.compact`), and the nodes that `GraphM.apply` and `GraphM.const`
+record build their dense VJPs along the context they receive (`TensorLookup.toPackAlong`). The
+reverse pass from one output keeps its gradients over the whole context and reads each node's
+cotangent at that node's position (`SavedGraph.backpropReachableIn`). With compact programs and a
+scalar with storage equality, recording a program, compiling it and its reverse pass therefore take
+time and memory linear in its nodes. The dense paths, for a node without a compact program or a
+scalar without storage equality, build the shapes of a context at each node where they need them,
+so over a long graph they are quadratic.
+
+On one core, `autograd.grad` of `Σ tanh^k x` on 16 entries, a typed graph of `k + 1` nodes, takes
+0.015 s at 1,000 nodes, 0.12 s at 8,000 and 0.52 s at 32,000, where the process peaks at 161 MiB;
+with the list index it took 0.036 s, 1.5 s and 35 s, and 15.5 GiB at 32,000 nodes, for the same
+gradient.
+
+A hand-written graph writes its index as a literal, `[s, s, s]ₛ`, and the graph after `ss` as
+`ss.snoc τ`. `SnocList.toList` walks the list from its last entry with an accumulator, so the list
+of a literal reduces in one step per entry and an index `⟨⟨i, by simp⟩, rfl⟩` costs time linear in
+`i`. A chain of 64 squaring nodes elaborates in 50,422 heartbeats, with 2,862 more for its
+certificate and 2,269 for the theorem that its checked reverse pass is the adjoint of its
+derivative; a chain of 128 nodes takes 198,506, just within Lean's default 200,000 per declaration.
+Each index proof reads a context as long as its position, so a chain of `k` nodes costs about `k²`.
+With the list index the graph of 16 nodes already took 743,928 heartbeats, and the default budget
+stopped it.
 
 ## Transforms
 
@@ -177,7 +227,11 @@ A loss `autograd.Model.Loss τ target` reads a model output of shape `τ` agains
 `Loss.crossEntropy dim` with class weights such as one-hot rows, and of the trainer's objectives.
 A `.labels leading trailing classes` target is a tensor of class indices in `Fin classes` whose
 shape is that of the logits `leading ++ [classes] ++ trailing` without the class axis. The
-transforms pass it as data: it gets no gradient and is never converted to the scalar type.
+transforms pass it as data: it gets no gradient and is never converted to the scalar type. A
+`.none` target is no port at all, for an objective of the output alone (`Loss.custom` over the
+output, such as a likelihood, a contrastive loss over the batch or a reconstruction of an input the
+model also returns). A trainer sample against it carries a scalar that no loss reads, and nothing
+is converted or uploaded for it.
 
 ```lean
 def classifier : nn.Sequential [4, 2] [4, 3] := nn.build 0 (nn.linear 2 3 (batchShape := [4]))
@@ -241,8 +295,51 @@ model must be: the second derivative of a ReLU MLP is not a useful model of clas
 Each call lowers the model at the required nested scalar type, so high derivative orders can be
 expensive.
 
+### Derivatives inside a loss, on any device
+
+`autograd.Model.derivative` and `derivativeBackward` run on the host CPU over dual scalars, so they
+are the proved reference, not the training path. A loss that contains input derivatives (a PDE
+residual, a physics loss, a gradient penalty, a Jacobian or Hessian-vector regularizer) takes them
+as operations of the interpreter that runs it:
+
+- `autograd.Model.jetRef model state input [d₀, ..., dₖ₋₁]` returns all `2^k` mixed input
+  derivatives of `model` from one run, entry `i` the derivative along the directions whose bit is
+  set in `i` (entry `0` is the output), and `autograd.Model.derivativeRef` the last one,
+  `D_{dₖ₋₁} ... D_{d₀} model(state, input)`. `[dx, dx]` gives `u`, `u_x` (twice) and `u_xx`.
+- `Dual.coefficients f args directions` and `Dual.derivative` do the same for any `Program` and
+  any of its arguments.
+
+Both run the program under the forward-mode interpreter `Dual.M`, whose references are dual tensors
+of the underlying interpreter, a primal and a tangent reference. Each operator runs once on the
+primals, and its tangent is the operator's forward rule in `IR.Tangent.rule`, written with
+registered operators. On an eager CUDA session every coefficient is a device tensor on the
+session's tape, and the session's ordinary reverse sweep differentiates the loss built from them
+(reverse over forward). So an `ObjectiveDef` whose loss calls `jetRef` trains in
+`nn.ObjectiveModule` on the GPU, with its native optimizers, like any other objective:
+
+```lean
+-- The residual of u_t + u u_x - ν u_xx at the collocation points `xs` (shape [n, 2]).
+let ex ← Ops.const (m := m) (α := α) alongX    -- one at axis 0 of every point
+let et ← Ops.const (m := m) (α := α) alongT    -- one at axis 1
+let jet ← autograd.Model.jetRef field state xs [ex, ex]   -- u, u_x, u_x, u_xx
+let ut ← autograd.Model.derivativeRef field state xs [et]
+```
+
+The directions are references of the interpreter: a constant (`Ops.const`) is held fixed, as in
+`derivativeBackward`, and a direction computed from the state is differentiated through like any
+other value of the loss. A gradient penalty
+`½ |∇ₓ D|²` has the parameter gradient of `D_g D` with `g = ∇ₓ D` held fixed, and its input gradient
+is one `derivativeRef` per input coordinate. Scope: every program whose operators have a forward
+rule (linear, conv, matmul, the elementwise arithmetic, `exp`, `log`, `sin`, `cos`, `tanh`,
+`sigmoid`, `silu`, `relu`, the tanh GELU, the smooth softplus, `abs`, reductions, shape moves,
+`cat`, `scale`, `detach`); any other operator, such as `softmax` or a leaky ReLU, is an error named
+by the interpreter, never a zero tangent. No theorem relates `Dual.M` to a derivative: the forward
+rules are tested against the host transforms (`TorchLeanTest/Models/InputDerivatives.lean`), and
+over a floating-point scalar they round differently from the nested dual arithmetic.
+
 `scripts/lake.sh exe torchlean pinn` runs a complete Lean-only example. It trains a tanh MLP on
-`u'' = -2`, `u(-1) = u(1) = 0` without solution labels. The loss samples the equation residual at
+`u'' = -2`, `u(-1) = u(1) = 0` without solution labels, its objective one program through
+`jetRef`, on the CPU or with `--device cuda` on the GPU. The loss samples the equation residual at
 five interior collocation points and the boundary residual at both endpoints, so training proves
 nothing about the PDE between those points.
 

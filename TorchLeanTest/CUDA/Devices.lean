@@ -11,6 +11,8 @@ public import TorchLeanTest.CUDA.Steps
 public import TorchLeanTest.Harness.Process
 public import TorchLeanTest.Harness
 public import TorchLeanExamples.Models.Supervised.TwoGPUs
+public import TorchLeanTest.CUDA.Graph
+public import TorchLeanTest.Harness.CUDA
 
 /-!
 # Buffers on several CUDA devices
@@ -29,20 +31,35 @@ of one computation on the two devices need devices of the same compute capabilit
 * Copies: `Buffer.toDevice` preserves every byte in the four native dtypes, NaN payloads included,
   also for round trips queued back to back, each with its own payload and read only once all are
   queued.
+* Copy ordering: a copy between devices waits for the work that made its source and not for the
+  work queued on its target, and keeps the memory it reads and writes from other work
+  (`checkOneWay`).
 * Parameter copies: in the flow of the `two_gpus` example, both runners start with every parameter
   buffer on the selected device. After each training step, `ParamList.copyTo` puts every buffer of
   the copy on the other device with the source's entries, and leaves every buffer of the source
   where it is.
-* Host-side operations: `Buffer.mulDivTangent` and `mulDivTangentBackwardDivisor`, which compute
-  native dtypes on the host, and `Buffer.mulDivSquare`, which selects its factors on the device and
-  computes on the host only at the entries its products flag, return buffers on the other device
-  when given buffers there (with the first device selected), with the same bytes as on the first.
+* Guarded pointwise operations: `Buffer.mulDivSquare`, `mulDivTangent` and
+  `mulDivTangentBackwardDivisor`, which flag the entries that lose range and recompute them
+  exactly on the device of their buffers, return buffers on the other device when given buffers
+  there (with the first device selected), with the same bytes as on the first.
 * Device placement: elementwise operations, a cast, the generated reproducible product and ATen's
   product run on the device of their buffers, whatever device the thread selected, and give the
   same bytes on the other device as on the first.
+* Pipeline: two stages of a network over eight microbatches, one stage on each device with the
+  activations copied between them, give the bytes of the two stages on the first device.
 * Threads: two threads, each inside `withDevice` of its own device, compute concurrently, and each
-  gets the bytes of the same computation run alone.
-* Rejections: an operation on buffers of two devices (also one computed on the host) and a copy to
+  gets the bytes of the same computation run alone. Eight threads on one device (checked with one
+  device visible too) compile, load and find the generated kernels of a call shape at the same
+  time, and each result has the bytes of the computation run alone. Eight threads on one device
+  also launch a generated kernel of a `Kernel.Launch` built once and of one built at every call,
+  upload constants (`Buffer.ofConstantIO`, the same array and arrays of the same values, more
+  distinct ones than the device constant cache keeps) and masks (`Buffer.ofMask`), each under a
+  profiler scope of its own: every launch gives `x + 1`, every constant and mask buffer holds its
+  array's values, the profiler's calls of the eight scopes are all taken, each with a start and a
+  stop reading, and no mark is left outstanding.
+* Scalar operands: a thread makes the CPU operand of a scalar factor once per value and dtype
+  (`LibTorch.NativeCounter.scalarOperands`) and reuses it, with the bits of the first product.
+* Rejections: an operation on buffers of two devices (also a guarded pointwise one) and a copy to
   a device that does not exist end their process with their message (`probe`, run in a child
   process).
 * Replays: a replay region whose calls run on both devices, with copies between them, an upload
@@ -180,6 +197,111 @@ def checkCopies (first : UInt32) : IO Unit := do
   expect "the copy of an empty buffer"
     ((empty.toDevice second).device == second && (empty.toDevice second).size == 0)
 
+/-- The `count`-th power of `x`, an `n × n` binary32 matrix, by `count - 1` products queued one
+after another on the device of `x` without waiting (ATen's product). -/
+def power (x : Buffer) (n count : ℕ) : IO Buffer := do
+  let mut y := x
+  for _ in [1:count] do
+    y ← Replay.now (Buffer.bmm false y x 1 n.toUInt32 n.toUInt32 n.toUInt32)
+  pure y
+
+/-- The `n × n` binary32 matrix whose entries are all `2 ^ e`, on the selected device. -/
+def powerOfTwo (n : ℕ) (e : Int) : IO Buffer :=
+  Buffer.fullIO (n * n).toUInt32 (Float.scaleB 1 e)
+
+/-- A copy between devices (`Buffer.toDevice`) waits for the work that made its source and for
+nothing else, and keeps the memory it reads and writes from other work. With `M` the `4096 × 4096`
+matrix of entries `2⁻¹¹`, whose `k`-th power has entries `2 ^ (k - 12)`, all exact in binary32:
+
+* after its source: the copy of `M²⁴`, queued right after the products that make it on `first`,
+  has its bytes;
+* not after its target's queue: with the 23 products of `M²⁴` queued on the other device, a copy
+  of a small buffer to it from `first` and a sum on `first` after the copy are read on the host in
+  less than a quarter of the time those products take alone;
+* the source's memory: a source released as soon as its copy is queued, with buffers of its size
+  then filled on `first`, leaves the copy with the source's bytes;
+* the target's memory: a factor of the products queued on the other device, released before a
+  copy of its size to that device, leaves those products with their bytes. -/
+def checkOneWay (first : UInt32) : IO Unit := do
+  let second := other first
+  let (n, count) := (4096, 24)
+  let expected ← (← powerOfTwo n 12).toBytesIO
+  let made ← power (← powerOfTwo n (-11)) n count
+  let copy ← Replay.now (made.toDevice second)
+  expect "a copy between devices did not wait for the work that made its source"
+    ((← copy.toBytesIO) == expected)
+  -- The other device's products alone, after one that readies its product, then again with a
+  -- copy to that device behind them.
+  let factor ← withDevice second (powerOfTwo n (-11))
+  discard <| (← power factor n 2).toBytesIO
+  let start ← IO.monoNanosNow
+  discard <| power factor n count
+  withDevice second synchronize
+  let alone := (← IO.monoNanosNow) - start
+  let small ← Buffer.ofFloatArrayIO ⟨#[1, 2, 3, 4, 5, 6, 7, 8]⟩
+  let start ← IO.monoNanosNow
+  let queued ← power factor n count
+  let sent ← Replay.now (small.toDevice second)
+  let after ← Replay.now (Buffer.add small small)
+  let read ← after.toBytesIO
+  let source := (← IO.monoNanosNow) - start
+  expect s!"a copy to a busy device held up its source's device: the sum after the copy was read \
+    in {source / 1000000} ms, while the other device's products take {alone / 1000000} ms"
+    (source * 4 < alone)
+  IO.println s!"  a copy from a device to one with {alone / 1000000} ms of queued products: the \
+    source's next sum read after {source / 1000} us"
+  expect "the sum after a copy between devices" (read == (← (Buffer.add small small).toBytesIO))
+  expect "a copy to a busy device changed bytes" ((← sent.toBytesIO) == (← small.toBytesIO))
+  expect "products queued before a copy to their device changed"
+    ((← queued.toBytesIO) == expected)
+  -- The source's memory, released and offered to other work at once.
+  let made ← power (← powerOfTwo n (-11)) n count
+  let copy ← Replay.now (made.toDevice second)
+  discard <| made.releaseIO
+  let mut fills := #[]
+  for k in [0:4] do
+    fills := fills.push (← Buffer.fullIO (n * n).toUInt32 (k.toFloat + 3))
+  expect s!"a copy between devices read memory written after its source was released \
+    ({fills.size} fills)" ((← copy.toBytesIO) == expected)
+  -- The target's memory: the factor of queued products, released before a copy to its device.
+  let factor ← withDevice second (powerOfTwo n (-11))
+  let queued ← power factor n count
+  discard <| factor.releaseIO
+  let sevens ← Buffer.fullIO (n * n).toUInt32 7
+  let copy ← Replay.now (sevens.toDevice second)
+  expect "a copy between devices wrote memory that products queued on its target still read"
+    ((← queued.toBytesIO) == expected)
+  expect "a copy to a device with released memory changed bytes"
+    ((← copy.toBytesIO) == (← sevens.toBytesIO))
+
+/-- The `count` binary32 entries `((7919 i + 104729 seed) mod 1024) / 1024 - 1/2`. -/
+def pattern (count seed : ℕ) : FloatArray :=
+  ⟨(Array.range count).map fun i => ((7919 * i + 104729 * seed) % 1024).toFloat / 1024 - 0.5⟩
+
+/-- A pipeline of two stages over eight microbatches of `64 × 256` inputs, queued one after
+another without waiting: on `first` the product with `W₁` and ReLU, copied to the other device;
+there the product with `W₂`, copied back. The outputs have the bytes of the same stages run on
+`first` alone. -/
+def checkPipeline (first : UInt32) : IO Unit := do
+  let second := other first
+  let (rows, width) : UInt32 × UInt32 := (64, 256)
+  let w₁ ← Buffer.ofFloatArrayIO (pattern (width * width).toNat 1)
+  let w₂ ← Buffer.ofFloatArrayIO (pattern (width * width).toNat 2)
+  let w₂' ← Replay.now (w₂.toDevice second)
+  let inputs ← (List.range 8).mapM fun b =>
+    Buffer.ofFloatArrayIO (pattern (rows * width).toNat (b + 3))
+  let stage₁ (x : Buffer) := Buffer.relu (Buffer.bmm false x w₁ 1 rows width width)
+  let stage₂ (h w : Buffer) := Buffer.bmm false h w 1 rows width width
+  let mut piped := #[]
+  for x in inputs do
+    let h ← Replay.now ((stage₁ x).toDevice second)
+    piped := piped.push (← Replay.now ((stage₂ h w₂').toDevice first))
+  let mut wrong := #[]
+  for ((x, y), b) in (inputs.zip piped.toList).zipIdx do
+    unless (← y.toBytesIO) == (← (stage₂ (stage₁ x) w₂).toBytesIO) do wrong := wrong.push b
+  expect s!"a pipeline over two devices: microbatches {wrong} differ from the stages on one device"
+    (piped.size == inputs.length && wrong.isEmpty)
+
 /-- The entries of every parameter of `parameters` as binary64 words, in parameter order
 (`ParamList.forFlatValues`). -/
 def parameterWords {ss : List Shape} (parameters : ParamList Float ss) : IO (Array UInt64) := do
@@ -200,10 +322,10 @@ def checkParameterCopy (first : UInt32) : IO Unit := do
   let second := other first
   let network := nn.build 1 TwoGPUs.mlp
   let options : Session.Config := { backend := .maintained .cuda }
-  let source ← Trainer.Runner.instantiate network .mse options (α := Float)
-  let copy ← Trainer.Runner.instantiate network .mse options (α := Float)
+  let source ← Trainer.Runner.instantiate (indices := none) network .mse options (α := Float)
+  let copy ← Trainer.Runner.instantiate (indices := none) network .mse options (α := Float)
   let parameters {α : Type} [TorchLean.Storage α] [Context α]
-      (runner : Trainer.Runner α network) :=
+      (runner : Trainer.Runner α (indices := none) network) :=
     ScalarTrainer.state (Trainer.Runner.objectiveModule runner)
   let stepper ← source.stepper (optim.adam { lr := 0.02 })
   let expectOn (label : String) (devices : Array UInt32) (device : UInt32) : IO Unit :=
@@ -227,7 +349,7 @@ def checkParameterCopy (first : UInt32) : IO Unit := do
 /-- `Buffer.mulDivSquare`, `mulDivTangent` and `mulDivTangentBackwardDivisor` of float32 buffers
 on the other device, with the first selected, are on that device and have the bytes of the same
 calls on the first. -/
-def checkHostPointwise (first : UInt32) : IO Unit := do
+def checkGuardedPointwise (first : UInt32) : IO Unit := do
   let second := other first
   let inputs : IO (List Buffer) :=
     (List.range 7).mapM fun i => Buffer.ofBytesIO (words 4 64 (i + 20))
@@ -238,10 +360,10 @@ def checkHostPointwise (first : UInt32) : IO Unit := do
     | _ => []
   let here := results (← inputs)
   let there := results (← withDevice second inputs)
-  expect "no host computations" (there.length == 3)
+  expect "no guarded computations" (there.length == 3)
   for (x, y) in there.zip here do
-    expect "a host computation left the device of its operands" (x.device == second)
-    expect "a host computation differs between the devices"
+    expect "a guarded computation left the device of its operands" (x.device == second)
+    expect "a guarded computation differs between the devices"
       ((← x.toBytesIO) == (← y.toBytesIO))
 
 /-- The bytes of a fixed computation on buffers uploaded on the selected device: elementwise
@@ -297,6 +419,185 @@ def checkThreads (first : UInt32) : IO Unit := do
       the computation alone, or a thread lost its device"
       (← IO.ofExcept (← IO.wait task))
   expect "the threads changed the caller's device" ((← currentDevice) == first)
+
+/-- Elementwise operations, a cast, a fused multiply-add (`Buffer.axpy`, a generated kernel) and the
+reproducible product at a call shape no other check uses (3 matrices of 29 × 61 by 61 × 13), on the
+selected device. -/
+def computeFresh : IO (Array ByteArray) := do
+  let mut out := #[]
+  for (dtype, width) in [(DType.float32, 4), (.float64, 8)] do
+    let a ← Buffer.ofBytesIO (words width (3 * 29 * 61) 11) dtype
+    let b ← Buffer.ofBytesIO (words width (3 * 61 * 13) 12) dtype
+    let c ← Buffer.ofBytesIO (words width (3 * 29 * 61) 13) dtype
+    let sum := Buffer.add (Buffer.mul a c) (Buffer.exp a)
+    out := out.push (← (Buffer.axpy sum c 0.5).toBytesIO)
+    out := out.push (← (Buffer.cast sum .float32).toBytesIO)
+    out := out.push (← (Buffer.bmm true a b 3 29 61 13).toBytesIO)
+    out := out.push (← (Buffer.bmm false a b 3 29 61 13).toBytesIO)
+  pure out
+
+/-- Eight threads on the selected device run `computeFresh` four times each, starting together, so
+that they compile, load and look up the kernels of its product at the same time, and then find
+them again (the module cache shared by every thread and each thread's front of it,
+`csrc/libtorch/kernels.cpp`): every result has the bytes of the computation run alone afterwards. -/
+def checkThreadsOnOneDevice : IO Unit := do
+  let job : IO (Array (Array ByteArray)) := do
+    let mut runs := #[]
+    for _ in [0:4] do
+      runs := runs.push (← computeFresh)
+    pure runs
+  let tasks ← (List.range 8).mapM fun _ => IO.asTask (prio := .dedicated) job
+  let mut results := #[]
+  for task in tasks do
+    results := results ++ (← IO.ofExcept (← IO.wait task))
+  let reference ← computeFresh
+  expect "eight threads on one device: a result differs from the computation alone"
+    (results.all (· == reference))
+
+/-- The launch of the checked program of `x + 1` at binary32 (`Graph.addOne`), built once. -/
+def addOneLaunch : Except String Kernel.Launch :=
+  TorchLeanTest.CUDA.Graph.addOne.bind fun e =>
+    Kernel.Launch.ofScalar e.program.scalar 1 e.program.expression
+
+/-- A generated launch holds no reference to its inputs once it returns, and a launch that reads
+each input only at the output index reads nothing back from the device: 32 launches of `x + 1`
+(`Kernel.Launch.pointwise`) on fresh binary32 inputs of the output's size download no byte and
+read no device value on the host, and the input and output wrappers are all finalized once the
+buffers are dropped. A launch that reads its input at another index (entry `0` at every output
+index) is not pointwise and still reads its bounds record once per launch. -/
+def checkLaunchResidency : IO Unit := do
+  let shift : Kernel.Expr Float32 [.index] .scalar :=
+    .binary .add (.load 0 (.var .zero)) (.scalar 1)
+  let first : Kernel.Expr Float32 [.index] .scalar := .load 0 (.index 0)
+  let scalar : Kernel.Scalar Float32 := inferInstance
+  let pointwise ← IO.ofExcept (Kernel.Launch.ofScalar scalar 1 shift)
+  let spread ← IO.ofExcept (Kernel.Launch.ofScalar scalar 1 first)
+  expect "x + 1 at the output index is a pointwise launch" pointwise.pointwise
+  expect "entry 0 at every output index is not a pointwise launch" (!spread.pointwise)
+  let values : FloatArray := ⟨(Array.range 300).map fun i => Float.ofNat (i * 3 % 1021) / 8⟩
+  let count := values.size.toUInt64
+  let run (launch : Kernel.Launch) : IO Unit := do
+    for _ in [:32] do
+      let input ← LibTorch.Buffer.ofFloatArrayIO values .float32
+      discard <| IO.ofExcept (launch.runBuffers #[input] count)
+  -- Compile both kernels first, so that the counts below are the launches' own.
+  run pointwise
+  run spread
+  let wrappers := (← LibTorch.MemoryStats.read).wrapperLiveCount
+  let reads ← LibTorch.nativeCounter .hostReads
+  let (_, downloaded, _) ← Harness.CUDA.traffic (run pointwise)
+  let pointwiseReads := (← LibTorch.nativeCounter .hostReads) - reads
+  let left := (← LibTorch.MemoryStats.read).wrapperLiveCount
+  expect s!"32 pointwise launches downloaded {downloaded} bytes and read {pointwiseReads} device \
+    values" (downloaded == 0 && pointwiseReads == 0)
+  expect s!"32 pointwise launches left {left.toNat - wrappers.toNat} buffer wrappers alive"
+    (left ≤ wrappers)
+  let reads ← LibTorch.nativeCounter .hostReads
+  run spread
+  let spreadReads := (← LibTorch.nativeCounter .hostReads) - reads
+  expect s!"32 launches reading entry 0 read {spreadReads} bounds records, not 32"
+    (spreadReads == 32)
+  expect "launches reading entry 0 left buffer wrappers alive"
+    ((← LibTorch.MemoryStats.read).wrapperLiveCount ≤ wrappers)
+
+/-- A thread makes the CPU operand of a scalar once per value and dtype and reuses it
+(`LibTorch.NativeCounter.scalarOperands`): the first of 256 products of a binary32 buffer by a
+factor no other check uses makes one operand and the other 255 make none, the same factor on a
+binary64 buffer makes one more (its operand is binary64), and every binary32 product has the bits
+of the first. -/
+def checkScalarOperands : IO Unit := do
+  let factor := 0.3779264
+  let values : FloatArray := ⟨#[1.5, -2, 0, 3.25, -0.0, 7, 1e30, -1e-30, 0.1]⟩
+  let single ← LibTorch.Buffer.ofFloatArrayIO values .float32
+  let double ← LibTorch.Buffer.ofFloatArrayIO values .float64
+  let bits (b : LibTorch.Buffer) : IO (Array UInt64) := do
+    pure ((← LibTorch.Buffer.toFloatArrayIO b).data.map Float.toBits)
+  -- The download's own path first, so that the counts below are the products' alone.
+  discard <| bits single
+  let start ← LibTorch.nativeCounter .scalarOperands
+  let first ← bits (LibTorch.Buffer.scale single factor)
+  let once ← LibTorch.nativeCounter .scalarOperands
+  let mut same := true
+  for _ in [:255] do
+    same := same && (← bits (LibTorch.Buffer.scale single factor)) == first
+  let reused ← LibTorch.nativeCounter .scalarOperands
+  discard <| bits (LibTorch.Buffer.scale double factor)
+  let widened ← LibTorch.nativeCounter .scalarOperands
+  expect s!"the first binary32 product by a new factor made {once - start} operands, not 1"
+    (once - start == 1)
+  expect s!"255 more binary32 products by that factor made {reused - once} operands, not 0"
+    (reused == once)
+  expect s!"the binary64 product made {widened - reused} operands, not 1" (widened - reused == 1)
+  expect "a binary32 product by a kept operand has other bits than the first" same
+
+/-- The `k`-th array of `checkCaches`: 300 binary64 values exact in binary32. -/
+def cacheValues (k : ℕ) : FloatArray :=
+  FloatArray.mk ((Array.range 300).map fun i => Float.ofNat ((i * (k + 3)) % 1021) / 8)
+
+/-- The values of `values` rounded to binary32 and widened back, as a binary32 buffer reads. -/
+def asFloat32 (values : FloatArray) : Array UInt64 :=
+  values.data.map fun x => x.toFloat32.toFloat.toBits
+
+/-- One thread's part of `checkCaches`, under profiler scope `scope`: `rounds` launches of
+`addOneLaunch` and of a launch of the same program built at each, on the upload of
+`cacheValues 0`; constants of `cacheValues 1` (the same array every time), of its values in a new
+array, and of `cacheValues (2 * k + 2)` and `cacheValues (2 * k + 3)` for every round `k`; masks of
+one array and of a new array of its values. It returns the number of results that differ from the
+host's. -/
+def checkCaches.job (rounds : ℕ) (scope : UInt64) : IO ℕ := do
+  let previous ← Timing.setScope scope
+  let program ← IO.ofExcept (TorchLeanTest.CUDA.Graph.addOne.map (·.program))
+  let kept ← IO.ofExcept addOneLaunch
+  let input := cacheValues 0
+  let x ← Buffer.ofFloatArrayIO input
+  let expected := input.data.map fun v => (v.toFloat32 + 1).toFloat.toBits
+  let pattern := (Array.range 300).map (· % 3 == 0)
+  let maskBits := pattern.map fun b => (if b then (1 : Float) else 0).toBits
+  let mut wrong := 0
+  for k in [0:rounds] do
+    let built ← IO.ofExcept (Kernel.Launch.ofScalar program.scalar (k % 1 + 1) program.expression)
+    for launch in [kept, built] do
+      let y ← IO.ofExcept (launch.runBuffers #[x] 300)
+      unless (Buffer.toFloatArray y).data.map Float.toBits == expected do wrong := wrong + 1
+    let same := cacheValues 1
+    let copy := FloatArray.mk (same.data.map fun v => v + (k % 1).toFloat)
+    for values in [same, copy, cacheValues (2 * k + 2), cacheValues (2 * k + 3)] do
+      let c ← Buffer.ofConstantIO values
+      unless (Buffer.toFloatArray c).data.map Float.toBits == asFloat32 values do
+        wrong := wrong + 1
+    for mask in [pattern, pattern.map (· && k % 1 == 0)] do
+      unless (Buffer.toFloatArray (Buffer.ofMask mask)).data.map Float.toBits == maskBits do
+        wrong := wrong + 1
+  discard <| Timing.setScope previous
+  pure wrong
+
+/-- Eight threads on the selected device run `checkCaches.job` for 300 rounds at once, each under
+a scope of its own (owner 77, scope `t + 1`), with a mark outstanding on the device so that their
+native calls are recorded: 600 distinct constants of the same values on every thread, more than
+the 512 entries the device constant cache keeps, so threads insert the same arrays at once and the
+cache drops entries the threads have found. No result differs from the host's, every scope's
+calls are taken with a start and a stop reading, and once the mark is resolved no mark is
+outstanding. -/
+def checkCaches : IO Unit := do
+  let anchor ← Timing.mark
+  let owner : UInt64 := (77 : UInt64) <<< 32
+  let tasks ← (List.range 8).mapM fun t =>
+    IO.asTask (prio := .dedicated) (checkCaches.job 300 (owner ||| (t.toUInt64 + 1)))
+  let mut wrong := 0
+  for task in tasks do
+    wrong := wrong + (← IO.ofExcept (← IO.wait task))
+  expect s!"eight threads on one device: {wrong} launches, constants or masks differ from the host"
+    (wrong == 0)
+  let calls ← Timing.calls 77
+  let scopes := calls.foldl (init := #[]) fun seen c =>
+    if seen.contains c.scope then seen else seen.push c.scope
+  expect s!"eight threads on one device: the calls of {scopes.size} of 8 profiler scopes taken"
+    (scopes.size == 8)
+  expect "eight threads on one device: a recorded call without a start or a stop reading"
+    (calls.all fun c => c.start.isSome && c.stop.isSome)
+  discard <| Timing.resolve #[anchor]
+  expect "eight threads on one device: marks left outstanding"
+    ((← nativeCounter .liveMarks) == 0)
 
 /-- With `first` selected: an upload, its product with `weight` (on `first`) and ReLU; a copy to the
 other device, an upload with that device selected, a product of the two there, a sum with `bias`
@@ -431,7 +732,8 @@ def sweepBytes (home : UInt32) : IO ByteArray := do
     -- The forward makes its epsilons on the selected device, so it runs with `home` selected;
     -- the sweep below runs with whatever device the caller selected.
     let (out, ()) ← withDevice home <|
-      session.apply "safe_log" (.safeLogSoftplus (s := [2, 3])) (leaf, Tensor.scalar 1e-6, ())
+      session.apply "safe_log" (.safeLogSoftplus (s := [2, 3]))
+        (leaf, .data (Tensor.scalar 1e-6), ())
     let tape ← session.cudaTape
     let some value := tape.getValue? out.id | throw <| IO.userError "devices: no value"
     let seed : SomeBuffer :=
@@ -585,31 +887,45 @@ def run : IO Unit := do
   checkThreadSelection
   IO.println "  setThreadDevice: a selection above the device count is refused before anything is \
     selected; every device and none are selected and restored"
+  checkThreadsOnOneDevice
+  IO.println "  eight threads on one device, generated kernels compiled and found at once: ok"
+  checkCaches
+  IO.println "  eight threads on one device, generated kernels of kept and new sources, constants, \
+    masks and profiler records at once: ok"
+  checkLaunchResidency
+  IO.println "  generated launches keep no input alive; pointwise ones read nothing back: ok"
+  checkScalarOperands
+  IO.println "  a scalar operand is made once per thread, value and dtype, and reused: ok"
   if (← deviceCount) < 2 then
     IO.println "  one device visible: buffers on several devices are not checked"
     return
   let first ← currentDevice
   checkSelection first
   checkCopies first
+  checkOneWay first
   checkParameterCopy first
-  checkHostPointwise first
+  checkGuardedPointwise first
   checkAdamBuffers first
   checkReplay first
   Harness.Process.checkRefusals "device" "TORCHLEAN_DEVICE_PROBE" refusals
     (env := #[("TORCHLEAN_REQUIRE_CUDA", some "1")])
   IO.println s!"  selection per thread and per process with buffers alive, copies in \
-    {dtypes.length} dtypes, a copy of a network's parameters, host computations, Adam steps of \
-    buffers of both devices, replay regions on both devices, {refusals.length} refusals: ok"
+    {dtypes.length} dtypes, copies ordered by their source alone, a copy of a network's \
+    parameters, guarded pointwise operations, \
+    Adam steps of buffers of both devices, replay regions on both devices, \
+    {refusals.length} refusals: ok"
   unless ← sameComputeCapability do
     IO.println "  the two devices have different compute capabilities: their bits are not compared"
     return
   checkOperations first
+  checkPipeline first
   checkThreads first
   checkTraining first
   checkSweep first
   checkOptimizerState first
   checkAdam first
-  IO.println "  operations on the device of their buffers, two threads on two devices, training \
+  IO.println "  operations on the device of their buffers, a two-stage pipeline over both \
+    devices, two threads on two devices, training \
     on the other device, a sweep whose pullback makes a constant, SOAP on a parameter of the \
     other device and Adam and AdamW on parameters of both devices: the bits of the first device"
 

@@ -93,30 +93,18 @@ def rotate {α : Type} [Storage α] [Context α]
           (Shape.swapAdjacentAtDepth flatShape 0) (by tensor_shape)) (flatInput, ())
 
   -- A zero row after the features: the partner of an unpaired last feature.
-  let zeroRow ← Ops.const (m := m) (α := α) (s := [1, rowCount])
-    (TorchLean.Tensor.full [1, rowCount] (0 : α))
+  let zeroRow ← functional.full (m := m) (α := α) [1, rowCount] 0
   let paddedInput : Ops.Ref (m := m) (α := α)
       [headWidth + 1, rowCount] ←
     Ops.apply (m := m) (α := α)
         (.cat (s := .dim 0 [rowCount]) ⟨0, by simp⟩ [headWidth, 1])
         (transposedInput, zeroRow, ())
 
-  -- The rows of the padded input in the order `pairIndices`: a gather along axis 0.
-  let permutedInput : Ops.Ref (m := m) (α := α)
-      [headWidth, rowCount] ←
-    Ops.Ref.cast (m := m) (α := α)
-        (by rw [Shape.eraseAxes_selectBatch, List.append_nil]; rfl) <$>
-      Ops.apply (m := m) (α := α)
-        (.gather (Shape.selectDims [headWidth + 1, rowCount]
-            ⟨0, Shape.AxisInBounds.proof⟩)
-          (Shape.selectBatch [headWidth + 1, rowCount]
-            ⟨0, Shape.AxisInBounds.proof⟩ headWidth)
-          (.select [headWidth + 1, rowCount] ⟨0, Shape.AxisInBounds.proof⟩
-            headWidth))
-        (paddedInput, Ops.dataConst (m := m) (α := α)
-          (TorchLean.Tensor.map (fun tuple => tuple ⟨0, Nat.one_pos⟩)
-            (TorchLean.Tensor.selectIndices (s := [headWidth + 1, rowCount])
-              ⟨0, Shape.AxisInBounds.proof⟩ pairIndices)), ())
+  -- The rows of the padded input in the order `pairIndices`: an index selection along axis 0,
+  -- `headWidth` indices whatever the row count.
+  let permutedInput ←
+    functional.indexSelect (m := m) (α := α) (s := [headWidth + 1, rowCount]) paddedInput
+      ⟨0, Shape.AxisInBounds.proof⟩ pairIndices
 
   let pairedInput ←
     Ops.apply (m := m) (α := α)

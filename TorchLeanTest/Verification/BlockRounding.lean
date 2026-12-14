@@ -94,10 +94,10 @@ def mask : Tensor Bool [n, n] := Tensor.ofFlatFn fun p => p.val % n ≤ p.val / 
 
 /-- Two-pass scaled dot-product attention of every head under `mask`. -/
 def attention :
-    Op [.value [heads, n, e], .value [heads, n, e], .value [heads, n, e], .frozen []]
-      [.value [heads, n, e]] :=
+    Op [.value [heads, n, e], .value [heads, n, e], .value [heads, n, e], .frozen [],
+      .bool [n, n]] [.value [heads, n, e]] :=
   Op.scaledDotProductAttention (batch := [heads]) (rows := n) (keys := n) (depth := e)
-    (width := e) (some mask) .twoPass
+    (width := e) .masked .twoPass
 
 /-- The residual sum. -/
 def add : Op [.value [n, d], .value [n, d]] [.value [n, d]] := Op.add
@@ -215,7 +215,7 @@ def block {α : Type} [Storage α] [Context α] [Op.Capabilities α] (w : Weight
   let q ← project w.wq w.bq a
   let k ← project w.wk w.bk a
   let v ← project w.wv w.bv a
-  let o ← forward attention (q, k, v, w.τ, ())
+  let o ← forward attention (q, k, v, w.τ, mask, ())
   let m ← forward fromHeads (o, ())
   let m ← forward merge (m, ())
   let p ← forward (linear (heads * e) d) (w.wo, w.bo, m, ())
@@ -280,16 +280,16 @@ def cudaBlock (w : Weights Float) (x : Tensor Float [n, d]) : IO (Tensor Float [
   let (t, b1) := Tape.leaf (t := t) (tensorToSomeBuffer w.b1)
   let (t, w2) := Tape.leaf (t := t) (tensorToSomeBuffer w.w2)
   let (t, b2) := Tape.leaf (t := t) (tensorToSomeBuffer w.b2)
-  let (t, a) ← record t "layer_norm" layerNorm (xI, γ1, β1, w.ε, ())
+  let (t, a) ← record t "layer_norm" layerNorm (xI, γ1, β1, .data w.ε, ())
   let (t, q) ← cudaProject t wq bq a
   let (t, k) ← cudaProject t wk bk a
   let (t, v) ← cudaProject t wv bv a
-  let (t, o) ← record t "attention" attention (q, k, v, w.τ, ())
+  let (t, o) ← record t "attention" attention (q, k, v, .data w.τ, .data mask, ())
   let (t, m) ← record t "from_heads" fromHeads (o, ())
   let (t, m) ← record t "merge" merge (m, ())
   let (t, p) ← cudaLinear (heads * e) d t wo bo m
   let (t, s) ← record t "residual" add (xI, p, ())
-  let (t, b) ← record t "layer_norm" layerNorm (s, γ2, β2, w.ε, ())
+  let (t, b) ← record t "layer_norm" layerNorm (s, γ2, β2, .data w.ε, ())
   let (t, r) ← cudaLinear d f t w1 b1 b
   let (t, g) ← record t "gelu" gelu (r, ())
   let (t, p) ← cudaLinear f d t w2 b2 g

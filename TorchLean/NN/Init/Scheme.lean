@@ -25,6 +25,8 @@ The formulas follow the corresponding PyTorch initializers:
 
 * `Scheme.xavierUniform` uses the Glorot bound `sqrt (6 / (fanIn + fanOut))`.
 * `Scheme.kaimingUniform` uses the ReLU-oriented He bound `sqrt (6 / fanIn)`.
+* `Scheme.xavierOf` is Xavier uniform with the fans PyTorch reads off a weight's shape, the
+  default of the convolution layers.
 
 References:
 
@@ -50,6 +52,21 @@ inductive Scheme where
   | xavierUniform (fanIn fanOut : Nat)
   | kaimingUniform (fanIn : Nat)
   deriving Repr
+
+/-- Xavier uniform for a weight of shape `shape`, with PyTorch's fans
+(`torch.nn.init._calculate_fan_in_and_fan_out`): the receptive field is the product of the axes
+after the second, the fan in is the second axis times it and the fan out the first axis times it.
+A matrix `[out, in]` gets `xavierUniform in out`, the linear layers' default; a convolution weight
+`[out, in / groups, kernel...]` gets fan in `in / groups * kernel` and fan out `out * kernel`. A
+shape of rank below two counts its missing axes as one. -/
+def Scheme.xavierOf (shape : List Nat) : Scheme :=
+  let receptive := (shape.drop 2).prod
+  .xavierUniform (shape.getD 1 1 * receptive) (shape.headD 1 * receptive)
+
+/-- A matrix's `xavierOf` is the linear layers' `xavierUniform in out`. -/
+@[simp] theorem Scheme.xavierOf_matrix (out inputs : Nat) :
+    Scheme.xavierOf [out, inputs] = .xavierUniform inputs out := by
+  simp [Scheme.xavierOf]
 
 /-- Check the parameter domains of a declared initialization scheme. -/
 def Scheme.validate : Scheme → Except String Unit
@@ -123,8 +140,10 @@ of two finite bounds overflows. The endpoints are then interpolated separately a
 
 A draw `d < 2^32` becomes the unit `sampleAt.unit d`, the binary64 quotient of `d` by `2^32`.
 Both operands are exactly representable in binary64, so the quotient is the fraction `d / 2^32`
-rounded once, which is `Random.sampleUnit d (2^32)` (`sampleAt.unit_eq_randomSampleUnit`), and
-no rational is formed per sample. -/
+rounded once, which is `Random.sampleUnit d (2^32)` (`sampleAt.unit_eq_randomSampleUnit`). The
+normal scheme's standard draw `sampleAt.normal` takes its two uniforms the same way and is
+`Random.normalScalar` at `Float` for every key and index (`sampleAt.normal_eq`). So no scheme forms
+a rational per sample. -/
 def sampleAt (sch : Scheme) (seed idx : Nat)
     (limit : {limit : Float // limit = sch.limit} := ⟨sch.limit, rfl⟩) : Float :=
   let key := Random.keyOf seed 0
@@ -137,171 +156,42 @@ def sampleAt (sch : Scheme) (seed idx : Nat)
       if width.isFinite || !(lo.isFinite && hi.isFinite) then lo + unit * width
       else (1.0 - unit) * lo + unit * hi
   | .normal mean std =>
-      mean + std * Random.normalScalar key idx
+      mean + std * sampleAt.normal key idx
   | .xavierUniform _ _ | .kaimingUniform _ =>
       (-limit.val) + unit * (2.0 * limit.val)
 where
   /-- The number of draws a unit is taken from, `2^32`, built once: as a literal the compiled code
   would parse it from its decimal string for every sample. -/
-  @[noinline] drawCount : Nat := 2 ^ 32
-  /-- The unit of a draw `d`, the binary64 quotient of `d` by `drawCount`. -/
-  @[inline] unit (d : Nat) : Float := Float.ofNat d / Float.ofNat drawCount
+  @[inline] drawCount : Nat := Numeric.HostFloat.drawCount
+  /-- The unit of a draw `d`, the binary64 quotient of `d` by `drawCount`
+  (`Numeric.HostFloat.unitDraw`). -/
+  @[inline] unit (d : Nat) : Float := Numeric.HostFloat.unitDraw d
+  /-- The standard normal draw at `idx`: `Random.boxMullerCos` of the units of the draws of `key`
+  at `2 * idx` and `2 * idx + 1`, which is `Random.normalScalar key idx` (`normal_eq`). -/
+  @[inline] normal (key : UInt64) (idx : Nat) : Float :=
+    Random.boxMullerCos (unit (Random.sampleNat key (2 * idx) drawCount))
+      (unit (Random.sampleNat key (2 * idx + 1) drawCount))
 
 section Unit
 
-open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
-
-/-- The binary64 quotient of two natural numbers in `(0, 2^53]` is their exact quotient rounded
-once: both are binary64 numbers. -/
-private theorem sampleAt.unit_eq_randomSampleUnit.toModel_ofFloat_ofNat_div_ofNat {a b : Nat}
-    (ha : 0 < a) (ha' : a ≤ 2 ^ 53) (hb : 0 < b) (hb' : b ≤ 2 ^ 53) :
-    ExecFloat.Binary.toModel
-        (ExecFloat.Binary.ofFloat (Float.ofNat a / Float.ofNat b) : Binary64) =
-      Model.ofRat .binary64 ((a : ℚ) / b) := by
-  have hfmt : FloatFormat.binary64.isIEEE = true := by decide
-  have hmax : (2 : ℝ) ^ 53 ≤ Model.toReal (Model.posMaxFinite .binary64) := by
-    rw [Model.toReal_posMaxFinite_ieee _ hfmt]
-    norm_num [FloatFormat.ieeeMaxNormalExponent, FloatLib.Floats.Formats.Flocq.bpow,
-      Model.pow2_eq_two_pow, FloatLib.Numerics.binaryRadix, FloatLib.Numerics.Radix.toReal,
-      show FloatFormat.binary64.fracWidth = 52 from rfl,
-      show FloatFormat.binary64.bias = 1023 from rfl]
-    have h2 : (2 : ℝ) ≤ 2 ^ 971 := le_self_pow₀ (by norm_num) (by norm_num)
-    exact le_trans (by norm_num) (mul_le_mul_of_nonneg_left h2 (by norm_num))
-  -- A natural number `n ≤ 2^53` converts to a finite model of value `n`.
-  have hnat : ∀ n : Nat, n ≤ 2 ^ 53 →
-      Model.isFinite (Model.ofRat .binary64 (n : ℚ)) = true ∧
-        Model.toReal (Model.ofRat .binary64 (n : ℚ)) = n := by
-    intro n hn
-    have hfin := Model.isFinite_ofRat (format := .binary64) (n : ℚ) hfmt (by
-      rw [Rat.cast_natCast, Nat.abs_cast]
-      exact le_trans (by exact_mod_cast hn) hmax)
-    refine ⟨hfin, ?_⟩
-    rw [Model.toReal_ofRat_eq_roundAt _ hfmt hfin, Rat.cast_natCast]
-    have := Model.roundAt_intCast_of_abs_le .binary64 (n := (n : ℤ)) (by
-      rw [Int.cast_natCast, Nat.abs_cast]
-      exact_mod_cast hn)
-    simpa using this
-  have hofNat : ∀ n : Nat,
-      ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat (Float.ofNat n) : Binary64) =
-        Model.ofRat .binary64 (n : ℚ) := by
-    intro n
-    rw [ExecFloat.Binary.toModel_ofFloat_ofNat]
-    change _ = Model.roundRat FloatFormat.binary64 (decide ((n : ℚ).num < 0)) (n : ℚ).num.natAbs
-      (n : ℚ).den
-    simp [show ¬((n : ℤ) < 0) from not_lt.mpr (Int.natCast_nonneg n)]
-  have hnative : ∀ n : Nat, n ≤ 2 ^ 53 → (Float.ofNat n).isFinite = true := by
-    intro n hn
-    rw [← ExecFloat.Binary.isFinite_ofFloat]
-    change Model.isFinite
-      (ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat (Float.ofNat n) : Binary64)) = true
-    rw [hofNat]
-    exact (hnat n hn).1
-  obtain ⟨hxfin, hx⟩ := hnat a ha'
-  obtain ⟨hyfin, hy⟩ := hnat b hb'
-  have hy0 : Model.isZero (Model.ofRat .binary64 (b : ℚ)) = false := by
-    cases h : Model.isZero (Model.ofRat .binary64 (b : ℚ)) with
-    | false => rfl
-    | true =>
-        have := (Model.isZero_eq_true_iff_toReal_eq_zero _ hyfin).mp h
-        rw [hy] at this
-        exact absurd this (by positivity)
-  have hquot : (0 : ℝ) < (a : ℝ) / b := by positivity
-  have hbound : |(a : ℝ) / b| ≤ Model.toReal (Model.posMaxFinite .binary64) := by
-    rw [abs_of_pos hquot]
-    refine le_trans (div_le_self (by positivity) (by exact_mod_cast hb)) (le_trans ?_ hmax)
-    exact_mod_cast ha'
-  have hdivfin := Model.isFinite_div_of_abs_div_le_posMaxFinite _ _ hfmt hxfin hyfin hy0
-    (by rwa [hx, hy])
-  have hqfin := Model.isFinite_ofRat (format := .binary64) ((a : ℚ) / b) hfmt
-    (by rwa [Rat.cast_div, Rat.cast_natCast, Rat.cast_natCast])
-  rw [ExecFloat.Binary.toModel_ofFloat_div_of_isFinite _ _ (hnative a ha') (hnative b hb'),
-    hofNat, hofNat]
-  have hdiv := Model.toReal_div_eq_roundAt _ _ hfmt hyfin hdivfin
-  rw [hx, hy] at hdiv
-  have hq := Model.toReal_ofRat_eq_roundAt _ hfmt hqfin
-  rw [Rat.cast_div, Rat.cast_natCast, Rat.cast_natCast] at hq
-  have hpos : Model.underflowErrorAt .binary64 < (a : ℝ) / b := by
-    rw [Model.underflowErrorAt_eq,
-      show FloatFormat.binary64.minSubnormalExponent - 1 = -((1075 : ℕ) : ℤ) from rfl, zpow_neg,
-      zpow_natCast]
-    refine lt_of_lt_of_le (b := 1 / 2 ^ 53) ?_ ?_
-    · rw [one_div]
-      exact inv_strictAnti₀ (by positivity) (pow_lt_pow_right₀ one_lt_two (by norm_num))
-    rw [div_le_div_iff₀ (by positivity) (by positivity), one_mul]
-    exact le_trans (by exact_mod_cast hb')
-      (le_mul_of_one_le_left (by positivity) (by exact_mod_cast ha))
-  apply Model.eq_of_toReal_eq_of_nonzero
-  · exact hdiv.trans hq.symm
-  · intro h0
-    exact (Model.roundAt_pos _ hpos).ne' (hdiv.symm.trans h0)
-
 /-- The unit of a draw `d < 2^32` is `Random.sampleUnit d (2^32)`, the fraction `d / 2^32` rounded
-once to binary64: `Random.sampleUnit` divides the numerator and the denominator of the fraction in
-lowest terms, which are at most `2^32`, and both quotients round the same fraction once. -/
+once to binary64 (`Numeric.HostFloat.unitDraw_eq`). -/
 theorem sampleAt.unit_eq_randomSampleUnit {d : Nat} (hd : d < 2 ^ 32) :
     sampleAt.unit d = Random.sampleUnit d (2 ^ 32) := by
-  set q : ℚ := (d : ℚ) / ((2 ^ 32 : ℕ) : ℚ)
-  have hqdiv : q = Rat.divInt d (2 ^ 32 : ℕ) := Rat.natCast_div_eq_divInt _ _
-  have hden : q.den ≤ 2 ^ 32 := by
-    have h := Rat.den_dvd (d : ℤ) ((2 ^ 32 : ℕ) : ℤ)
-    rw [← hqdiv] at h
-    exact_mod_cast Int.le_of_dvd (by positivity) h
-  have hnum : q.num.natAbs ≤ d := by
-    rcases Nat.eq_zero_or_pos d with h0 | hpos
-    · subst h0
-      simp [q]
-    · have h := Rat.num_dvd (d : ℤ) (b := ((2 ^ 32 : ℕ) : ℤ)) (by positivity)
-      rw [← hqdiv] at h
-      exact Nat.le_of_dvd hpos (by simpa using Int.natAbs_dvd_natAbs.mpr h)
-  have hnonneg : ¬ q.num < 0 := not_lt.mpr (Rat.num_nonneg.mpr (by positivity))
-  have hbound : q.num.natAbs ≤ 2 ^ 53 ∧ q.den ≤ 2 ^ 53 :=
-    ⟨le_trans hnum (le_trans hd.le (by norm_num)), le_trans hden (by norm_num)⟩
-  -- `Random.sampleUnit` takes the fast path of `HostFloat.ofRat`.
-  have hrhs : Random.sampleUnit (α := Float) d (2 ^ 32) =
-      Float.ofNat q.num.natAbs / Float.ofNat q.den := by
-    simp only [Random.sampleUnit, show (2 : ℕ) ^ 32 ≠ 0 by norm_num, ↓reduceIte]
-    change Numeric.HostFloat.ofRat q = _
-    unfold Numeric.HostFloat.ofRat
-    simp only [show (Numeric.HostFloat.format Float).fracWidth + 1 = 53 from rfl, hbound.1,
-      hbound.2, decide_true, Bool.and_self, ↓reduceIte, hnonneg]
-    rfl
-  rw [hrhs]
-  rcases Nat.eq_zero_or_pos d with h0 | hpos
-  · subst h0
-    have hq0 : q = 0 := by simp [q]
-    rw [hq0]
-    change sampleAt.unit 0 = Float.ofNat 0 / Float.ofNat 1
-    have h : (sampleAt.unit 0).toBits = (Float.ofNat 0 / Float.ofNat 1).toBits := by decide
-    calc sampleAt.unit 0
-        = Numeric.Word.ofBits (Numeric.Word.toBits (sampleAt.unit 0)) :=
-          (Numeric.Word.ofBits_toBits _).symm
-      _ = Numeric.Word.ofBits (Numeric.Word.toBits (Float.ofNat 0 / Float.ofNat 1)) :=
-          congrArg Numeric.Word.ofBits (congrArg UInt64.toBitVec h)
-      _ = _ := Numeric.Word.ofBits_toBits _
-  · have hnumpos : 0 < q.num.natAbs :=
-      Int.natAbs_pos.mpr (Rat.num_ne_zero.mpr (by positivity))
-    have hcast : ((q.num.natAbs : ℕ) : ℚ) = q.num := by
-      rw [← Int.cast_natCast, Int.natAbs_of_nonneg (le_of_not_gt hnonneg)]
-    have hval : ((q.num.natAbs : ℕ) : ℚ) / (q.den : ℚ) = q := by
-      rw [hcast]
-      exact Rat.num_div_den q
-    have hl := unit_eq_randomSampleUnit.toModel_ofFloat_ofNat_div_ofNat hpos
-      (le_trans hd.le (by norm_num)) (by positivity : 0 < 2 ^ 32) (by norm_num)
-    have hr := unit_eq_randomSampleUnit.toModel_ofFloat_ofNat_div_ofNat hnumpos hbound.1
-      q.den_pos hbound.2
-    have heq :
-        ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat (sampleAt.unit d) : Binary64) =
-          ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat
-            (Float.ofNat q.num.natAbs / Float.ofNat q.den) : Binary64) := by
-      rw [hr, hval]
-      exact hl
-    calc sampleAt.unit d
-        = ExecFloat.Binary.toFloat (ExecFloat.Binary.ofFloat (sampleAt.unit d) : Binary64) :=
-          (ExecFloat.Binary.toFloat_ofFloat _).symm
-      _ = ExecFloat.Binary.toFloat (ExecFloat.Binary.ofFloat
-            (Float.ofNat q.num.natAbs / Float.ofNat q.den) : Binary64) :=
-          by rw [Configured.Family.toModel_injective heq]
-      _ = _ := ExecFloat.Binary.toFloat_ofFloat _
+  show Numeric.HostFloat.unitDraw d = _
+  simpa [Random.sampleUnit] using Numeric.HostFloat.unitDraw_eq hd
+
+/-- The standard normal draw of the normal scheme is `Random.normalScalar` at `Float`, for every
+key and index: both uniforms are draws below `2^32`, whose units are their `Random.sampleUnit`
+(`unit_eq_randomSampleUnit`). -/
+theorem sampleAt.normal_eq (key : UInt64) (idx : Nat) :
+    sampleAt.normal key idx = Random.normalScalar key idx := by
+  have hlt (i : Nat) : Random.sampleNat key i sampleAt.drawCount < 2 ^ 32 := by
+    unfold Random.sampleNat sampleAt.drawCount Numeric.HostFloat.drawCount
+    exact Nat.mod_lt _ (by positivity)
+  unfold sampleAt.normal Random.normalScalar
+  rw [unit_eq_randomSampleUnit (hlt _), unit_eq_randomSampleUnit (hlt _)]
+  rfl
 
 end Unit
 

@@ -52,7 +52,10 @@ arguments, written as it is named relative to the current namespace (the new dec
 named after it), defines `T.all`, the constructors in declaration order, and `T.name`, each
 constructor's name in snake case (`snakeCase`), and proves
 `T.mem_all`, that `T.all` contains every constructor, and `T.ofName_name`, that
-`ofName T.all T.name` maps every name back to its constructor. -/
+`ofName T.all T.name` maps every name back to its constructor. `T.mem_all` is one membership term
+per constructor, which the kernel checks in time linear in the constructor's position;
+`T.ofName_name` follows from `ofName_name` and one kernel check that the names are distinct, which
+compares every pair of names. -/
 elab "enumeration_names " t:ident : command => do
   let full ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo t
   let some (.inductInfo info) := (← getEnv).find? full
@@ -70,12 +73,39 @@ elab "enumeration_names " t:ident : command => do
   let x := mkIdent `x
   elabCommand <| ← `(def $(decl "all") : List $t := [$terms,*])
   elabCommand <| ← `(def $(decl "name") : $t → String $alts:matchAlt*)
-  elabCommand <| ← `(theorem $(decl "mem_all") ($x : $t) : $x ∈ $(decl "all") := by
-    cases $x:ident <;> decide)
-  elabCommand <| ← `(theorem $(decl "ofName_name") ($x : $t) :
-      $ofName $(decl "all") $(decl "name") ($(decl "name") $x) = some $x := by
-    cases $x:ident <;> decide)
   let ns ← getCurrNamespace
+  -- `T.mem_all` is one `List.Mem` term per constructor, over the cells of `T.all`'s own value, so
+  -- the kernel checks the `i`-th case in `i` steps and no membership test is evaluated.
+  let allName := ns ++ t.getId.str "all"
+  liftTermElabM do
+    let type := mkConst full
+    let all := mkConst allName
+    let mut tails := #[]
+    let mut cell ← Meta.zetaReduce (← getConstInfo allName).value!
+    while cell.isAppOfArity ``List.cons 3 do
+      tails := tails.push cell
+      cell := cell.appArg!
+    unless tails.size == info.ctors.length do
+      throwErrorAt t "enumeration_names: `{allName}` is not the list of the constructors"
+    tails := tails.push cell
+    let cases := (Array.range info.ctors.length).map fun i => Id.run do
+      let ctor := tails[i]!.appFn!.appArg!
+      let mut proof := mkApp3 (mkConst ``List.Mem.head [Level.zero]) type ctor tails[i + 1]!
+      for j in (List.range i).reverse do
+        proof := mkApp5 (mkConst ``List.Mem.tail [Level.zero]) type ctor
+          tails[j]!.appFn!.appArg! tails[j + 1]! proof
+      return proof
+    let (statement, proof) ← Meta.withLocalDeclD `x type fun x => do
+      let member ← Meta.mkAppM ``Membership.mem #[all, x]
+      let motive ← Meta.mkLambdaFVars #[x] member
+      return (← Meta.mkForallFVars #[x] member, ← Meta.mkLambdaFVars #[x]
+        (mkAppN (mkConst (full ++ `casesOn) [Level.zero]) (#[motive, x] ++ cases)))
+    addDecl (.thmDecl
+      { name := ns ++ t.getId.str "mem_all", levelParams := [], type := statement, value := proof })
+  -- `T.ofName_name` from `ofName_name`: the names are distinct, by the kernel, once for the type.
+  elabCommand <| ← `(theorem $(decl "ofName_name") ($x : $t) :
+      $ofName $(decl "all") $(decl "name") ($(decl "name") $x) = some $x :=
+    $(mkIdent `TorchLean.Profiler.ofName_name) (by decide +kernel) ($(decl "mem_all") $x))
   let doc (field text : String) := addDocStringCore (ns ++ t.getId.str field) text
   doc "all" s!"Every `{t.getId}`, in constructor order (`enumeration_names`)."
   doc "name" s!"The name of a `{t.getId}` in summaries, traces and tables: its constructor's name \
@@ -158,6 +188,30 @@ instance : Std.LawfulEqOrd Dim := lawfulEqOrd_compareOn _ _ Dim.ofNat_ctorIdx
 /-- The element of `all` called `s` under `name`: the inverse of a naming of an enumeration. -/
 def ofName {α : Type} (all : List α) (name : α → String) (s : String) : Option α :=
   all.find? (name · == s)
+
+/-- `ofName all name` maps the name of every element of `all` back to it when the names of the
+elements of `all` are distinct. -/
+theorem ofName_name {α : Type} {all : List α} {name : α → String}
+    (distinct : (all.map name).Nodup) {x : α} (member : x ∈ all) :
+    ofName all name (name x) = some x := by
+  induction all with
+  | nil => cases member
+  | cons a rest ih =>
+    rw [List.map_cons, List.nodup_cons] at distinct
+    unfold ofName at *
+    rw [List.find?_cons]
+    by_cases same : name a = name x
+    · have equal : a = x := by
+        rcases List.mem_cons.1 member with h | h
+        · exact h.symm
+        · exact absurd (same ▸ List.mem_map_of_mem h) distinct.1
+      rw [show (name a == name x) = true from beq_iff_eq.2 same, equal]
+    · have restMember : x ∈ rest := by
+        rcases List.mem_cons.1 member with h | h
+        · exact absurd (congrArg name h).symm same
+        · exact h
+      rw [show (name a == name x) = false from beq_eq_false_iff_ne.2 same]
+      exact ih distinct.2 restMember
 
 enumeration_names Dim
 enumeration_names Kind

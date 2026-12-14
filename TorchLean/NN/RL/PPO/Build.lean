@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Models.PPO
 public import TorchLean.NN.RL.PPO.ActorCritic
+public import TorchLean.NN.Module
 
 /-!
 # PPO Actor-Critic from an Architecture
@@ -17,8 +18,9 @@ creates their runtime, and `RL.PPO.ActorCritic.views` lowers single-observation 
 networks whose logits and values on a state of that runtime are `RL.PPO.policy` and
 `RL.PPO.valueFunction`. Both take each network as a builder over the batch shape, such as
 `nn.PPO.actor config` and `nn.PPO.critic config`, so one definition serves the rollout batch and
-one observation. `nn.PPO.Config.actorStateShapes` and `nn.PPO.Config.criticStateShapes` are the
-state shapes of the `nn.PPO` networks.
+one observation. `RL.PPO.ActorCritic.predictors` evaluates the same single-observation networks
+on the runtime's device over its live parameters. `nn.PPO.Config.actorStateShapes` and
+`nn.PPO.Config.criticStateShapes` are the state shapes of the `nn.PPO` networks.
 -/
 
 @[expose] public section
@@ -97,6 +99,51 @@ seed they are built at does not matter.
   pure
     { policy := fun state => policy actorGraph actorModel criticModel (split state)
       value := fun state => valueFunction criticGraph actorModel criticModel (split state) }
+
+/-- Action logits and value estimates of one observation, evaluated on the runtime of an
+actor-critic module. -/
+structure ActorCritic.Predictors (α : Type) [TorchLean.Storage α] (observationShape : Shape)
+    (nActions : Nat) where
+  /-- Action logits of one observation under the module's current actor. -/
+  policy : Tensor α observationShape → IO (Tensor α [nActions])
+  /-- Value estimate of one observation under the module's current critic. -/
+  value : Tensor α observationShape → IO α
+
+/--
+The device predictors (`nn.Sequential.predictor`) of `actor []` and `critic []` over the live
+parameters of `m`, a runtime of `ActorCritic.build actor critic`: the actor part and the critic part
+of its state, which every optimizer step of `m` updates in place, so the predictors need not be
+rebuilt. On CUDA a call uploads its observation and reads back its logits or value, and no parameter
+leaves the device. They compute what `views` computes on the state of `m`, on `m`'s runtime instead
+of the host.
+-/
+@[no_expose] def ActorCritic.predictors {observationShape : Shape} {nActions batch : Nat}
+    {actorStateShapes criticStateShapes : List Shape} {α : Type}
+    [TorchLean.Storage α] [Context α] [TensorTransfer α]
+    (actor : (batchShape : Shape) →
+      nn.Builder (nn.Sequential (batchShape ++ observationShape) (batchShape ++ [nActions])))
+    (critic : (batchShape : Shape) →
+      nn.Builder (nn.Sequential (batchShape ++ observationShape) (batchShape ++ [1])))
+    (m : ActorCritic α (actorStateShapes ++ criticStateShapes)
+      (stateBatchShape batch observationShape) batch nActions)
+    (actorState : ∀ seed batchShape,
+      nn.Sequential.stateShapes (nn.build seed (actor batchShape)) = actorStateShapes := by
+        intro _ _; rfl)
+    (criticState : ∀ seed batchShape,
+      nn.Sequential.stateShapes (nn.build seed (critic batchShape)) = criticStateShapes := by
+        intro _ _; rfl) :
+    IO (ActorCritic.Predictors α observationShape nActions) := do
+  let actorModel := nn.build 0 (actor [])
+  let criticModel := nn.build 0 (critic [])
+  let (actorParams, criticParams) := m.parameters.split
+  let runtime := m.runtime
+  let policy ← nn.Sequential.predictor actorModel runtime (actorParams.cast (actorState 0 []).symm)
+  let value ← nn.Sequential.predictor criticModel runtime
+    (criticParams.cast (criticState 0 []).symm)
+  pure
+    { policy
+      value := fun observation => do
+        pure (Tensor.item (Tensor.reshape (← value observation) [] (by simp))) }
 
 end PPO
 end RL

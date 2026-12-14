@@ -85,10 +85,9 @@ def mamba (sequenceLength inputWidth hiddenWidth : Nat)
             ⟨xProj, zProj, convKernel, convBias, dtProj, dtBias, logA, bProj, cProj, dSkip, outProj⟩
           let initial ← Mamba.zeroState (m := m) (α := α)
           let rates ← Ops.apply (m := m) (α := α) .exp (logA, ())
-          Prod.fst <$> scanRows (m := m) (α := α) initial fun t state => do
-            let token ← Ops.apply (m := m) (α := α)
-                (.indexAt (s := [sequenceLength, inputWidth]) ⟨0, Shape.AxisInBounds.proof⟩ t)
-                (xs, ())
-            Mamba.step parameters state token (rates := some rates) }
+          let tokens ← Ops.splitBatch (m := m) (α := α) (σ := [inputWidth]) xs
+          Prod.fst <$> scanRows (m := m) (α := α) initial fun t state =>
+            Mamba.step parameters state (Tensor.readArray tokens.1 tokens.2 t)
+              (rates := some rates) }
 
 end TorchLean.nn.Layer

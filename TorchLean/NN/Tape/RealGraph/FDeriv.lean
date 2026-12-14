@@ -401,7 +401,7 @@ variable {Δ : Type} {Γ : List Shape}
 Vectorized evaluation of an executable tape graph `GraphData` at the environment `d`: the inputs
 followed by every node output, as a `CtxVec (Γ ++ ss)`.
 -/
-def evalVec {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ) :
+def evalVec {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ) :
     CtxVec (Γ ++ ss) :=
   match g with
   | .nil =>
@@ -409,13 +409,13 @@ def evalVec {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec
   | .snoc (ss := ss) (τ := τ) g node =>
       let ctxV : CtxVec (Γ ++ ss) := evalVec (ss := ss) g d xV
       let yV : Vec (Shape.size τ) := node.forwardVec (Γ := Γ ++ ss) (τ := τ) d ctxV
-      CtxVec.cast (Γ₁ := (Γ ++ ss) ++ [τ]) (Γ₂ := Γ ++ (ss ++ [τ]))
-        (List.append_assoc Γ ss [τ])
+      CtxVec.cast (Γ₁ := (Γ ++ ss) ++ [τ]) (Γ₂ := Γ ++ (ss.snoc τ))
+        (SnocList.append_toList_snoc Γ ss τ)
         (CtxVec.snoc (Γ := (Γ ++ ss)) (τ := τ) ctxV yV)
 
 /-- Vectorized JVP for a whole graph at the environment `d`: forward-mode derivative of
 `evalVec`. -/
-def jvpVec {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV dxV : CtxVec Γ) :
+def jvpVec {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV dxV : CtxVec Γ) :
     CtxVec (Γ ++ ss) :=
   match g with
   | .nil =>
@@ -424,8 +424,8 @@ def jvpVec {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV dxV : Ctx
       let ctxV : CtxVec (Γ ++ ss) := evalVec (ss := ss) g d xV
       let dctxV : CtxVec (Γ ++ ss) := jvpVec (ss := ss) g d xV dxV
       let dyV : Vec (Shape.size τ) := node.jvpVec (Γ := Γ ++ ss) (τ := τ) d ctxV dctxV
-      CtxVec.cast (Γ₁ := (Γ ++ ss) ++ [τ]) (Γ₂ := Γ ++ (ss ++ [τ]))
-        (List.append_assoc Γ ss [τ])
+      CtxVec.cast (Γ₁ := (Γ ++ ss) ++ [τ]) (Γ₂ := Γ ++ (ss.snoc τ))
+        (SnocList.append_toList_snoc Γ ss τ)
         (CtxVec.snoc (Γ := (Γ ++ ss)) (τ := τ) dctxV dyV)
 
 /--
@@ -434,15 +434,15 @@ Vectorized reverse-mode accumulation (VJP) for a whole graph at the environment 
 `seedV` is a cotangent for the entire `Γ ++ ss` context (inputs plus intermediates), matching the
 global tape soundness theorem.
 -/
-def backpropVec {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
+def backpropVec {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
     (seedV : CtxVec (Γ ++ ss)) : CtxVec Γ :=
   match g with
   | .nil =>
       CtxVec.cast (Γ₁ := Γ ++ []) (Γ₂ := Γ) (List.append_nil Γ) seedV
   | .snoc (ss := ss) (τ := τ) g node =>
-      let assoc := List.append_assoc Γ ss [τ]
+      let assoc := SnocList.append_toList_snoc Γ ss τ
       let seedV' : CtxVec ((Γ ++ ss) ++ [τ]) :=
-        CtxVec.cast (Γ₁ := Γ ++ (ss ++ [τ])) (Γ₂ := (Γ ++ ss) ++ [τ]) assoc.symm seedV
+        CtxVec.cast (Γ₁ := Γ ++ (ss.snoc τ)) (Γ₂ := (Γ ++ ss) ++ [τ]) assoc.symm seedV
       let seedPrevV : CtxVec (Γ ++ ss) := (CtxVec.unsnoc (Γ := (Γ ++ ss)) (τ := τ) seedV').1
       let seedOutV : Vec (Shape.size τ) := (CtxVec.unsnoc (Γ := (Γ ++ ss)) (τ := τ) seedV').2
       let ctxV : CtxVec (Γ ++ ss) := evalVec (ss := ss) g d xV
@@ -557,7 +557,7 @@ namespace GraphData
 variable {Δ : Type} {Γ : List Shape}
 
 /-- The Euclidean graph evaluation is the flattening of the `TensorPack` evaluation. -/
-theorem evalVec_flattenCtx {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
+theorem evalVec_flattenCtx {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
     (x : TensorPack ℝ Γ) :
     evalVec (Γ := Γ) (ss := ss) g d (TensorPack.toVec x) =
       TensorPack.toVec (eval (Γ := Γ) (ss := ss) g x d) := by
@@ -569,7 +569,7 @@ theorem evalVec_flattenCtx {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : �
       NodeData.forwardVec_flattenCtx]
 
 /-- The Euclidean graph JVP is the flattening of the `TensorPack` JVP. -/
-theorem jvpVec_flattenCtx {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
+theorem jvpVec_flattenCtx {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
     (x dx : TensorPack ℝ Γ) :
     jvpVec (Γ := Γ) (ss := ss) g d (TensorPack.toVec x) (TensorPack.toVec dx)
       = TensorPack.toVec (jvpCtx (Γ := Γ) (ss := ss) g x dx d) := by
@@ -581,7 +581,7 @@ theorem jvpVec_flattenCtx {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ
       NodeData.jvpVec_flattenCtx]
 
 /-- The Euclidean reverse pass is the flattening of the `TensorPack` reverse pass. -/
-theorem backpropVec_flattenCtx {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
+theorem backpropVec_flattenCtx {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
     (x : TensorPack ℝ Γ) (seed : TensorPack ℝ (Γ ++ ss)) :
     backpropVec (Γ := Γ) (ss := ss) g d (TensorPack.toVec x) (TensorPack.toVec seed)
       = TensorPack.toVec (backpropCtx (Γ := Γ) (ss := ss) g x d seed) := by
@@ -599,7 +599,7 @@ theorem backpropVec_flattenCtx {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d
 context that reaches it from `TensorPack.ofVec xV`, `⟪jvp, seed⟫ = ⟪dx, backprop seed⟫` at `xV`.
 It is `GraphData.jvpCtx_backpropCtx_adjoint` read through `TensorPack.toVec`, a bijection carrying
 `dotList` to the Euclidean inner product. -/
-theorem jvpVec_backpropVec_adjoint {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
+theorem jvpVec_backpropVec_adjoint {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
     (xV : CtxVec Γ) (hg : g.IsAdjointAt (TensorPack.ofVec xV) d) :
     ∀ dxV seedV, inner ℝ (g.jvpVec d xV dxV) seedV = inner ℝ dxV (g.backpropVec d xV seedV) := by
   intro dxV seedV
@@ -617,7 +617,7 @@ variable {Δ : Type} {Γ : List Shape}
 
 /-- Vectorized tape soundness at the environment `d`: `⟪jvp, seed⟫ = ⟪dx, backprop seed⟫`, the
 case of `GraphData.jvpVec_backpropVec_adjoint` where the local laws hold everywhere. -/
-theorem jvpVec_backpropVec_adjoint {ss : List Shape} (g : Graph (α := ℝ) Δ Γ ss) (d : Δ) :
+theorem jvpVec_backpropVec_adjoint {ss : SnocList Shape} (g : Graph (α := ℝ) Δ Γ ss) (d : Δ) :
     ∀ xV dxV seedV,
       inner ℝ (g.toData.jvpVec d xV dxV) seedV =
         inner ℝ dxV (g.toData.backpropVec d xV seedV) :=
@@ -647,7 +647,7 @@ structure Tape.NodeData.FDerivCorrect {Δ : Type} {Γ : List Shape} {τ : Shape}
 
 /-- A `NodeData.FDerivCorrect` for every node of the graph, at the environment `d`. -/
 def Tape.GraphData.FDerivCorrect {Δ : Type} {Γ : List Shape} :
-    ∀ {ss : List Shape}, GraphData ℝ Δ Γ ss → Δ → Type
+    ∀ {ss : SnocList Shape}, GraphData ℝ Δ Γ ss → Δ → Type
   | _, .nil => fun _ => PUnit
   | _, .snoc g node => fun d => Tape.GraphData.FDerivCorrect g d × NodeData.FDerivCorrect node d
 
@@ -684,7 +684,7 @@ A `Tape.NodeData.FDerivCorrectAt` for every node of the graph, at the intermedia
 reaches it from `xV`. The recursion computes each node's basepoint with `Tape.GraphData.evalVec`.
 -/
 def Tape.GraphData.FDerivCorrectAt {Δ : Type} {Γ : List Shape} :
-    ∀ {ss : List Shape}, GraphData ℝ Δ Γ ss → Δ → CtxVec Γ → Type
+    ∀ {ss : SnocList Shape}, GraphData ℝ Δ Γ ss → Δ → CtxVec Γ → Type
   | _, .nil => fun _ _ => PUnit
   | _, .snoc g node => fun d xV =>
       Tape.GraphData.FDerivCorrectAt g d xV ×
@@ -698,7 +698,7 @@ Each node certificate is read at the intermediate value that `Tape.GraphData.eva
 there. A globally smooth block can then feed a pointwise block such as LayerNorm, and a global
 proof `hg` enters the pointwise `fderiv` theorems below as `hg.at xV`.
 -/
-def Tape.GraphData.FDerivCorrect.at {Δ : Type} {Γ : List Shape} {ss : List Shape}
+def Tape.GraphData.FDerivCorrect.at {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
     {g : GraphData ℝ Δ Γ ss} {d : Δ}
     (hg : Tape.GraphData.FDerivCorrect (Γ := Γ) g d) (xV : CtxVec Γ) :
     Tape.GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV := by
@@ -773,7 +773,7 @@ def Tape.NodeData.FDerivCorrect.weakenMiddle {Δ : Type} {Γ ss : List Shape} (e
 /-- A graph's derivative certificates give those of the graph over its inputs followed by the
 block `extra` (`GraphData.weakenMiddle`), node by node (`NodeData.FDerivCorrect.weakenMiddle`). -/
 def Tape.GraphData.FDerivCorrect.weakenMiddle {Δ : Type} {Γ : List Shape} (extra : List Shape)
-    {ss : List Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ}
+    {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ}
     (hg : Tape.GraphData.FDerivCorrect (Γ := Γ) g d) :
     Tape.GraphData.FDerivCorrect (Γ := Γ ++ extra) (g.weakenMiddle extra) d := by
   induction g with
@@ -809,7 +809,7 @@ The `jvp = fderiv` theorem rests on it, and stating it pointwise means that grap
 or partial primitives need differentiability only at the values met during execution.
 -/
 theorem hasFDerivAt_evalVec_and_jvp
-    {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) :
+    {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) :
     ∀ xV : CtxVec Γ,
       GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV →
         ∃ D : CtxVec Γ →L[ℝ] CtxVec (Γ ++ ss),
@@ -848,13 +848,13 @@ theorem hasFDerivAt_evalVec_and_jvp
                 node.forwardVec (Γ := Γ ++ ss) (τ := τ) d (evalVec (Γ := Γ) (ss := ss) g d x)))
             (Dg.prod (Dn.comp Dg)) xV :=
         hDg.prodMk (hy.comp xV hDg)
-      let assoc := List.append_assoc Γ ss [τ]
-      let hAssoc : Tape.contextSize ((Γ ++ ss) ++ [τ]) = Tape.contextSize (Γ ++ (ss ++ [τ])) :=
+      let assoc := SnocList.append_toList_snoc Γ ss τ
+      let hAssoc : Tape.contextSize ((Γ ++ ss) ++ [τ]) = Tape.contextSize (Γ ++ (ss.snoc τ)) :=
           congrArg Tape.contextSize assoc
-      let Dcast : CtxVec ((Γ ++ ss) ++ [τ]) →L[ℝ] CtxVec (Γ ++ (ss ++ [τ])) :=
+      let Dcast : CtxVec ((Γ ++ ss) ++ [τ]) →L[ℝ] CtxVec (Γ ++ (ss.snoc τ)) :=
         (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ
           (finCongr hAssoc)).toContinuousLinearEquiv.toContinuousLinearMap
-      let D : CtxVec Γ →L[ℝ] CtxVec (Γ ++ (ss ++ [τ])) :=
+      let D : CtxVec Γ →L[ℝ] CtxVec (Γ ++ (ss.snoc τ)) :=
         (Dcast.comp (CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ))).comp (Dg.prod (Dn.comp Dg))
       refine ⟨D, ?_, ?_⟩
       · have hsnoc :
@@ -901,7 +901,7 @@ characterization of the adjoint and the vectorized soundness law `Graph.jvpVec_b
 /-- Under `GraphData.FDerivCorrectAt`, the graph JVP at `xV` equals the Fréchet derivative of
 `evalVec` at `xV`. -/
 theorem jvpVec_eq_fderiv
-    {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) :
+    {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) :
     ∀ xV dxV,
       GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV →
         jvpVec (Γ := Γ) (ss := ss) g d xV dxV
@@ -916,7 +916,7 @@ theorem jvpVec_eq_fderiv
 /-- Chain rule through a graph: if `f` has derivative `Df` at `x` and the graph's certificate holds
 at `f x`, then `evalVec g d ∘ f` has derivative `(fderiv ℝ (evalVec g d) (f x)).comp Df` at `x`. -/
 theorem hasFDerivAt_evalVec_comp {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E]
-    {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) {f : E → CtxVec Γ}
+    {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) {f : E → CtxVec Γ}
     {Df : E →L[ℝ] CtxVec Γ} (x : E)
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d (f x)) (hf : HasFDerivAt f Df x) :
     HasFDerivAt (evalVec (Γ := Γ) (ss := ss) g d ∘ f)
@@ -929,7 +929,7 @@ theorem hasFDerivAt_evalVec_comp {E : Type*} [NormedAddCommGroup E] [NormedSpace
 satisfies its adjoint law (`GraphData.IsAdjointAt`) at the value that reaches it from `xV`,
 `backpropVec` at `xV` is the adjoint of the derivative of `evalVec` at `xV`. Both hypotheses are
 about the points where the graph runs only. -/
-theorem backpropVec_eq_fderiv {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
+theorem backpropVec_eq_fderiv {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
     (xV : CtxVec Γ) (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
     (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d) (seedV : CtxVec (Γ ++ ss)) :
     g.backpropVec d xV seedV = (fderiv ℝ (g.evalVec d) xV).adjoint seedV := by
@@ -944,7 +944,7 @@ theorem backpropVec_eq_fderiv {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d 
 /-- A map `f` that reads the evaluated graph through a continuous linear map `P` (the output block
 of a model, say) has derivative `P ∘ fderiv evalVec` at `xV` under the graph's certificate there. -/
 theorem hasFDerivAt_output {F : Type*} [NormedAddCommGroup F] [NormedSpace ℝ F]
-    {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
+    {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
     (P : CtxVec (Γ ++ ss) →L[ℝ] F) {f : CtxVec Γ → F} (hf : ∀ yV, f yV = P (g.evalVec d yV)) :
     HasFDerivAt f (P.comp (fderiv ℝ (g.evalVec d) xV)) xV := by
@@ -958,7 +958,7 @@ Every model theorem of the form "backprop seeded on the output block is the VJP 
 this with `P` the projection on the output block, whose adjoint injects the seed into that block
 (`backpropVec_single_eq_fderiv` in `TorchLean.NN.Tape.RealNode.Context`). -/
 theorem backpropVec_output_eq_fderiv {F : Type*} [NormedAddCommGroup F] [InnerProductSpace ℝ F]
-    [CompleteSpace F] {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
+    [CompleteSpace F] {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
     (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d)
     (P : CtxVec (Γ ++ ss) →L[ℝ] F) {f : CtxVec Γ → F} (hf : ∀ yV, f yV = P (g.evalVec d yV))
@@ -978,7 +978,7 @@ variable {Δ : Type} {Γ : List Shape}
 the derivative of `evalVec` at `xV`: the case of `GraphData.backpropVec_eq_fderiv` where the local
 adjoint laws hold everywhere. -/
 theorem backpropVec_eq_fderiv
-    {ss : List Shape} (g : Graph (α := ℝ) Δ Γ ss) (d : Δ) :
+    {ss : SnocList Shape} (g : Graph (α := ℝ) Δ Γ ss) (d : Δ) :
     ∀ (xV : CtxVec Γ) (seedV : CtxVec (Γ ++ ss)),
       GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g.toData d xV →
         g.toData.backpropVec d xV seedV

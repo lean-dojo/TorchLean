@@ -10,6 +10,7 @@ public import TorchLean.NN.Models.ViT
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Session
 public import TorchLeanTest.Harness
+public import TorchLeanTest.Harness.Model
 import TorchLean.Tensor.Tactic.Init
 public import Aesop.BuiltinRules
 
@@ -41,6 +42,7 @@ against per-sequence definitions.
 namespace TorchLeanTest.CUDA.Batch
 open TorchLean
 open TorchLeanTest.Harness (isClose)
+open TorchLeanTest.Harness.Model (pattern)
 
 /-- Samples in each batched input of these checks. -/
 abbrev batchSize : Nat := 3
@@ -71,11 +73,6 @@ def convNet : nn.Builder (nn.Sequential [batchSize, 2, 6, 6] [batchSize, 5]) :=
     nn.op (.reshape (Shape.size_append_eq_size_append_singleton [batchSize] [2, 3, 3])),
     nn.linear 18 5 (batchShape := [batchSize])
   ]
-
-/-- Deterministic values that are distinct across samples, channels and positions. -/
-def pattern {s : Shape} (phase : Nat) : Tensor Float s :=
-  Tensor.ofFlatFn fun i =>
-    Float.ofNat ((i.val * 37 + phase) % 101) / 50.5 - 1.0
 
 /-- One batched sample of images and targets from `pattern`. -/
 def imageSample : Sample.Supervised Float [batchSize, 2, 6, 6] [batchSize, 5] :=
@@ -123,10 +120,6 @@ protected def compare (label : String)
           s!"{label}: prediction [{i}, {j}] is {(a.unstack i).getScalar j}, \
             reference {(e.unstack i).getScalar j}"
 
-/-- The binary64 bit patterns of a tensor's entries, row-major. -/
-def words {s : Shape} (x : Tensor Float s) : Array UInt64 :=
-  Tensor.foldl (fun out v => out.push v.toBits) #[] x
-
 /-- Nonzero multiples of `1/2` between `-4.5` and `3.5`, distinct across neighbouring positions. -/
 def halves {s : Shape} (phase : Nat) : Tensor Float s :=
   Tensor.ofFlatFn fun i => Float.ofNat ((i.val * 5 + phase) % 9) - 4.5
@@ -145,7 +138,7 @@ def checkLinear (lead : Shape) (seed : Tensor Float (lead ++ [2])) : IO Unit := 
     (weight, bias, input, ())
   let grads ← session.backwardDenseAll out seed
   let same {s : Shape} (what : String) (actual expected : Tensor Float s) : IO Unit :=
-    unless words actual == words expected do
+    unless actual.bits == expected.bits do
       throw <| IO.userError
         s!"CUDA linear at the leading shape {lead}: {what} is {actual.toArray}, \
           the host's {expected.toArray}"

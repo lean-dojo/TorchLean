@@ -71,7 +71,8 @@ theorem lowerForward_eq_ok
       lowered.graph = (r.1.graph.toLoweredGraph (fun _ t => t) #[r.2.1]).graph ∧
       lowered.payload = (r.1.graph.toLoweredGraph (fun _ t => t) #[r.2.1]).payload ∧
       ∀ x : Tensor α inShape, lowered.graph.eval lowered.payload [⟨.value inShape, x⟩] =
-        .ok [⟨r.1.ports.get r.2.1, Port.Values.get (r.1.graph.eval (fun _ t => t) x) r.2.1⟩] := by
+        .ok [⟨r.1.ports.toList.get r.2.1,
+          Port.Values.get (r.1.graph.eval (fun _ t => t) x) r.2.1⟩] := by
   unfold lowerForward at h
   split at h
   · cases h

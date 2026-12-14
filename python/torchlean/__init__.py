@@ -211,7 +211,7 @@ def _capture(model: Any, examples: tuple[Any, ...], frontend: str, checks: Seque
     import torch
 
     from . import _fx
-    from ._graph import _export_inputs
+    from ._graph import _export_inputs, _torch_state
     from ._compiler import _capture_scope
     from ._pytorch import copy_input, reference_inputs
 
@@ -246,8 +246,18 @@ def _capture(model: Any, examples: tuple[Any, ...], frontend: str, checks: Seque
     model = copy.deepcopy(model, memo)
     examples, kwargs = torch.utils._pytree.tree_unflatten(copied, structure)
     devices = list(range(torch.cuda.device_count())) if torch.cuda.is_initialized() else []
-    with _capture_scope(), _preserve_random_state(), torch.random.fork_rng(devices=devices):
-        exported = torch.export.export(model, examples, kwargs=kwargs)
+    # `_torch_state` puts back the PyTorch state that the export, the lowering's traces or the
+    # sample run leave changed, whether the capture succeeds or is refused.
+    with _torch_state(), _capture_scope(), _preserve_random_state(), \
+            torch.random.fork_rng(devices=devices):
+        try:
+            exported = torch.export.export(model, examples, kwargs=kwargs)
+        except Exception as error:
+            # torch.export refused the program before any TorchLean code ran (a higher-order
+            # operator it cannot trace, a fake-tensor failure, an error of the model's own code):
+            # the report names the exception and keeps its message.
+            raise NotImplementedError(
+                f'torch.export raised {type(error).__name__}: {error}') from error
         names, tensor_values = _export_inputs(exported)
         if len(names) != len(tensors):
             raise NotImplementedError(

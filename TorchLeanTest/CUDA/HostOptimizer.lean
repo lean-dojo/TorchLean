@@ -20,7 +20,7 @@ not compared, since the host's default NaN is not the device's. The fixtures, in
 binary64, bfloat16 and binary16: signed zeros, the smallest subnormal and normal values, values
 near the format's largest, infinities, NaNs, the finite counterexamples that tell a fused update
 from a rounded product (`1 + 2^-23` times `1 - 2^-23` added to `-1`), and values with exponents
-from `-40` to `40` from a fixed generator, in buffers of 257 entries; SGD's step for six
+from `-40` to `40` from a fixed generator, in buffers of 257 entries; the multiply-add for six
 coefficients; three steps from zero moments for two Adam settings and one AdamW setting; and the
 range repairs of the Adam step with the moments passed through (coefficients `1` and `0`,
 denominators `1`): a quotient that overflows with scales `1/2` and `-0`, one that underflows with
@@ -34,11 +34,10 @@ process. These are runtime regressions.
 namespace TorchLeanTest.CUDA.HostOptimizer
 open TorchLean TorchLean.LibTorch
 
-/-- The words of `bytes`, little-endian entries of `w` bytes. -/
+/-- The words of `bytes`, little-endian entries of `w` bytes (`Bytes.wordFromLE`), for a native
+dtype's width `w ≤ 8`, so that each word fits a `UInt64`. -/
 def compare.words (w : ℕ) (bytes : ByteArray) : Array UInt64 :=
-  (Array.range (bytes.size / w)).map fun i =>
-    (List.range w).foldl
-      (fun acc j => acc ||| ((bytes.get! (w * i + j)).toUInt64 <<< (8 * j).toUInt64)) 0
+  (Array.range (bytes.size / w)).map fun i => (Bytes.wordFromLE bytes (w * i) w).toUInt64
 
 /-- Whether the word `x` of `dtype` is a NaN. -/
 def compare.isNaN (dtype : DType) (x : UInt64) : Bool :=
@@ -95,7 +94,8 @@ def upload (xs : Array Float) (dtype : DType) : IO (Buffer × ByteArray) := do
   let buffer ← Buffer.ofFloatArrayIO ⟨xs⟩ dtype
   pure (buffer, ← buffer.toBytesIO dtype)
 
-/-- SGD's step `a + b c`: for every dtype and coefficient, the host's bytes are the device's. -/
+/-- The multiply-add `a + b c` (`Buffer.axpy`): for every dtype and coefficient, the host's bytes
+are the device's. -/
 def checkAxpy : IO (ℕ × ℕ) := do
   let mut entries := 0
   let mut payloads := 0
@@ -268,6 +268,60 @@ def checkErrors : IO Unit := do
     | .ok _ => throw <| IO.userError s!"host optimizer: {name} were accepted"
     | .error _ => pure ()
 
+/-- An Adam step of a buffer longer than the native update's part (`kAdamPart`, `2 ^ 22` entries,
+`csrc/libtorch/torchlean.cpp`), which the bridge updates part by part to bound its temporary
+memory, gives every entry the word it gets in a buffer of its own part: a buffer of `4 * 2 ^ 22 +
+257` generated values against its five consecutive pieces of at most one part, each updated alone
+in one pass, with an AdamW decay, in binary32 and binary64. In binary32 the step's peak
+allocation above what was allocated before it, its three results included, stays under ten
+buffers of its size, where one pass over the whole buffer holds about 24 temporaries of that size.
+Returns the entries compared and the binary32 peak in bytes. -/
+def checkParts : IO (ℕ × ℕ) := do
+  let part := 2 ^ 22
+  let n := 4 * part + 257
+  let tile (seed : ℕ) : Array Float :=
+    let base := values 257 seed
+    Array.ofFn fun i : Fin n => base[i.val % 257]!
+  let starts := [0, part, 2 * part, 3 * part, 4 * part]
+  let pieces (xs : Array Float) := starts.map fun a => xs.extract a (min n (a + part))
+  let mut entries := 0
+  let mut peak := 0
+  for dtype in [DType.float32, .float64] do
+    let (p, g, m, v) := (tile 3, tile 11, tile 17, (tile 23).map Float.abs)
+    let step (p g m v : Array Float) : IO (ByteArray × ByteArray × ByteArray × ℕ) := do
+      let (pb, _) ← upload p dtype
+      let (gb, _) ← upload g dtype
+      let (mb, _) ← upload m dtype
+      let (vb, _) ← upload v dtype
+      let before := (← MemoryStats.read).allocatedBytes.toNat
+      resetPeakMemoryStats
+      let (p', m', v') := Buffer.adamStep pb gb mb vb 0.9 0.1 0.999 0.001 0.1 0.001 1e-8
+        (some (-1e-4)) (-1e-3)
+      let pBytes ← p'.toBytesIO dtype
+      let high := (← MemoryStats.read).peakAllocatedBytes.toNat - before
+      pure (pBytes, ← m'.toBytesIO dtype, ← v'.toBytesIO dtype, high)
+    let (wp, wm, wv, high) ← step p g m v
+    let mut ep := ByteArray.empty
+    let mut em := ByteArray.empty
+    let mut ev := ByteArray.empty
+    for (((p1, g1), m1), v1) in ((pieces p).zip (pieces g)).zip (pieces m) |>.zip (pieces v) do
+      let (a, b, c, _) ← step p1 g1 m1 v1
+      ep := ep ++ a
+      em := em ++ b
+      ev := ev ++ c
+    for (name, got, expected) in [("parameters", wp, ep), ("first moment", wm, em),
+        ("second moment", wv, ev)] do
+      unless got == expected do
+        throw <| IO.userError s!"host optimizer: the Adam step of {n} entries in {repr dtype} \
+          differs from its parts' steps in the {name}"
+    if dtype == .float32 then
+      peak := high
+      unless high ≤ 10 * 4 * n do
+        throw <| IO.userError s!"host optimizer: the Adam step of {n} binary32 entries peaked \
+          {high} bytes above the allocation before it, more than ten buffers of {4 * n} bytes"
+    entries := entries + n
+  pure (entries, peak)
+
 /-- Run every check of this file. -/
 def run : IO Unit := do
   IO.println "=== Host optimizer steps against the CUDA ones ==="
@@ -275,9 +329,13 @@ def run : IO Unit := do
   let (adamEntries, adamPayloads) ← checkAdam
   let (repairs, repairPayloads) ← checkRepairs
   checkErrors
-  IO.println s!"  SGD's step on the host: {axpyEntries} entries, Adam and AdamW: {adamEntries} \
-    entries, and {repairs} cases of the Adam step's range repairs, in binary32, binary64, bfloat16 \
-    and binary16: the words of the CUDA steps, NaN where they are NaN \
+  let (parts, peak) ← checkParts
+  IO.println s!"  an Adam step of {parts} entries in binary32 and binary64, longer than the \
+    native update's part: the words of its parts' steps; binary32 peak {peak} bytes above the \
+    allocation before it"
+  IO.println s!"  the multiply-add on the host: {axpyEntries} entries, Adam and AdamW: \
+    {adamEntries} entries, and {repairs} cases of the Adam step's range repairs, in binary32, \
+    binary64, bfloat16 and binary16: the words of the CUDA steps, NaN where they are NaN \
     ({axpyPayloads + adamPayloads + repairPayloads} NaN words differ in sign or payload); \
     malformed operands give an error"
 

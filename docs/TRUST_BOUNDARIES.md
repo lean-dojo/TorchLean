@@ -59,6 +59,20 @@ because no theorem relates `Graph.tangent` or `Op.Rule.jvp?` to a derivative and
 rounding error of `Graph.eval`. `#roundoff_coverage` analyzes registered operators and tape
 constructors, so it has no rows for flow nodes.
 
+### Forward mode over an interpreter
+
+`Dual.M` (`TorchLean/NN/Dual/Ops.lean`) runs a program over dual tensors of any interpreter, and
+`autograd.Model.jetRef`, `derivativeRef` and `Dual.coefficients` give the input derivatives of a
+model or program through it, the derivatives a training loss takes on an eager session, CUDA
+included. Each operator's tangent is its forward rule in `IR.Tangent.rule`, the rules of
+`Graph.tangent`, replayed through the interpreter (`IR.Replay.run`). No theorem relates a run of
+`Dual.M` to a derivative: `TorchLean/NN/IR/TangentEval.lean` proves the nodes of single rules, and
+`TorchLeanTest/Models/InputDerivatives.lean` and the PINN checks of
+`TorchLeanTest/Examples/Operators.lean` compare the results with the proved host transforms
+(`autograd.Model.derivative_eq`, `derivativeBackward_eq_adjoint_iteratedFDeriv`) in binary128 on
+the CPU and binary64 on CUDA. On CUDA the native execution of the replayed operators is trusted as
+for every other CUDA operator.
+
 ### Tape lowering and backward passes
 
 `GraphData.toTape` in `TorchLean/NN/TypedGraph.lean` lowers a proof-carrying `Graph` to the
@@ -236,19 +250,6 @@ The main examples:
 different compiled body for performance. Lean theorems are about the logical body, and applying them
 to compiled results needs an argument that the two bodies agree.
 
-Parameter alias grouping in `TorchLean/NN/Session.lean` keys its buckets with a private `opaque`
-lookup key whose compiled body (`@[implemented_by]`) reads the shape and the full-width address
-of the one mutable `IO.Ref` cell of a parameter, its residency (`Param.Cells`). The logic has no
-model of addresses, so no theorem depends on the key. Every candidate in a bucket must also pass
-`Cells.ptrEq`: equal shape and `IO.Ref.ptrEq` on the residency cell. Tensor contents and CUDA
-allocation addresses do not decide aliases.
-
-The refinement relies on Lean's address primitive returning stable addresses for live reference
-cells. The index holds its representatives until the grouping call ends, which prevents address
-reuse while a key is present, and no keys or references are cached between calls. The retie
-regression in `TorchLeanTest/CUDA/ParameterAliases.lean` exercises this boundary on the CUDA
-backend, but no theorem proves that aliased storages get equal keys.
-
 The `Storage` instances of the packed `Float` and `UInt8` buffers in `TorchLean/Tensor/Storage.lean`
 are built from core's `FloatArray` and `ByteArray` operations, and Lean proves the `Storage` laws
 about them from core's definitions (for `FloatArray` through a private
@@ -274,7 +275,28 @@ Cholesky columns, the Cholesky solve and the ridge solve, and the `@[csimp]` the
 a `Context` instance, `Float` and `Float32` included. The slot binder of generated kernels
 (`Var.slot_eq_slotFast` and `Var.skip_eq_skipFast` in `TorchLean/CUDA/Kernel/Expr.lean`) and the
 random draws (`sampleNat_eq_sampleNatFast` and `normal_eq_normalFast` in
-`TorchLean/Tensor/Random.lean`) are `@[csimp]` theorems too.
+`TorchLean/Tensor/Random.lean`) are `@[csimp]` theorems too, and so are the compiled paths of the
+plain Lean runtime that read each input once: the bucketed scatter and its pullbacks
+(`scatter_eq_scatterFast`, `scatterBackwardUpdates_eq_fast`, `scatterProdBackward_eq_fast` and
+`scatterExtremumBackward_eq_fast` in `TorchLean/Tensor/Scatter.lean`, over the positions grouped by
+`scatterBuckets` in a `Std.HashMap`), the one-level maps over leading axes
+(`mapEach_eq_mapEachFast`, `mapLeading_eq_mapLeadingFast` and `zipEach_eq_zipEachFast` in
+`TorchLean/Tensor/Fiber.lean`), the batched attention products
+(`scaledProducts_eq_scaledProductsFast`), and the gather positions of the CUDA entries
+(`gatherBases_eq_gatherBasesFast` in `TorchLean/NN/LibTorch/Indexing.lean`). Each is an
+unconditional equality for every scalar, shape and index tensor. A `csimp` theorem acts only on
+code compiled where it is in scope, so a module that calls `mapEach`, `mapLeading` or `zipEach`
+without importing `TorchLean.Tensor.Fiber`, or `gatherBases` without
+`TorchLean.NN.LibTorch.Indexing`, runs the logical definition: the same values at the earlier cost.
+`Storage.ofFn_eq_ofFnLoop` in `TorchLean/Tensor/Storage.lean` goes the other way: `Storage.ofFn` is
+the list of the values, which the kernel evaluates in one step per entry, and compiled code runs
+the loop of `push` that fills a buffer of each storage, for every scalar type and length. It is
+in the module that defines `Storage.ofFn`, so every caller compiles to the loop.
+`TensorPack.getIdx_eq_getIdxFast` in `TorchLean/NN/TypedGraph/Idx.lean` makes compiled code read
+a typed index of a tensor pack (the context of a typed graph) with `getIdxFast`, which walks the
+pack's cells, where `getIdx` reads the shape list beside the pack; the two are proved equal for
+every pack and index. It is in the module that defines `getIdx`, so every caller compiles to the
+walk.
 
 ## Native host tensors
 
@@ -291,6 +313,27 @@ Proofs observe these representations through the ordinary `Storage.toArray` laws
   packed `Float` entries, in `byteFloatBufferBinary` and `floatByteBufferBinary` for the two
   operand orders
 - rank-two transpose for ordinary `Array α` storage
+- the rounding of every entry of a `FloatArray` to binary32 into a new array of boxed `Float32`
+  values (`TensorTransfer.float32Array`, `torchlean_float32_array_of_float_array`), which
+  `TensorTransfer.float32OfFloat` and so every binary32 session's input and dataset conversion
+  runs. Its Lean model is `values.data.map Float.toFloat32`; the C loop rounds with `(float)x`,
+  the conversion Lean's runtime itself uses for `Float.toFloat32`, and boxes each value with
+  `lean_box_float32`
+- a bounded table of the position arrays that the CUDA index entries derive from host index data
+  (`Shape.Positions.memo`, `torchlean_positions_memo`). Its Lean model is `compute ()`. The table
+  returns a kept array, without running `compute`, only for an equal key, a matching owner and an
+  equal `compute` closure. An owner matches when it is the same object as the owner the array was
+  computed for, or an array of scalars with the same entries. A closure is equal when
+  `torchlean_memo_same_value` finds the same code pointer, arity and fixed arguments, compared as
+  runtime objects: constructors by tag, fields and scalar bytes, arrays, scalar arrays, strings and
+  big numbers by contents, other objects by identity. Past 2^22 compared pairs the answer is
+  "different", and `compute` runs. Trusted: that compiled pure code computes equal results from the
+  same code and equal argument representations, and the comparison itself; the key and the owner
+  only sort the table,
+  so a caller's key cannot make it return another derivation's array. It holds a reference to
+  every owner, key, closure and array it keeps, so none of them changes or is freed while kept
+  (Lean copies a shared object before writing it). The table keeps 256 entries and 2^27 positions,
+  least recently used first out
 
 Each operation has a proof-visible Lean model, the slices and transposes in
 `TorchLean/Tensor/Storage.lean` and the entrywise kernels in
@@ -374,6 +417,11 @@ mixing, and inverse FFT call the library's numerical primitives.
   finalizers release their tensor owners, and LibTorch decides when the device memory is freed.
   Borrowed Lean arguments use `@&`, and native calls must respect that calling convention. Both
   native and encoded interfaces must preserve their dtype and buffer-layout requirements.
+- Uploads and downloads of binary32 and binary64 values and of index vectors convert on the host
+  in plain loops of `csrc/libtorch/buffer.cpp` (`stage`, `download`), not ATen host copies: a
+  binary64 value cast to binary32 with C's conversion, which rounds to nearest, ties to even, as
+  ATen's copy kernel does, a binary32 value widened exactly, index vectors copied as 64-bit
+  integers. The 16-bit formats keep ATen's rounding (`narrowed`).
 - Native buffer operations are marked `@[never_extract]` where resource behavior prevents commoning
   or deletion. Effectful constructors and release calls sequence allocation and destruction. A
   `Buffer` is a copyable reference and not a linear capability, so releasing one can invalidate raw
@@ -385,13 +433,14 @@ mixing, and inverse FFT call the library's numerical primitives.
 ### Conventions the bridge preserves
 
 - The bridge must preserve TorchLean's selected local VJP conventions. These include the clamp
-  derivative at the endpoints, zero at `ties = .interior` (`hardtanh_backward`) and one at `.closed`
-  (`clamp_backward`), a totalized square root (`Op.sqrt .clampNegative`) whose VJP
-  multiplies the cotangent by zero on nonpositive inputs, equal splitting at eager elementwise
-  min/max ties, and the smooth logarithm surrogate `log(softplus(x) + epsilon)`. Delegating
-  arithmetic does not authorize replacing those rules with the derivative chosen by a similarly
-  named library operation. Piecewise differentiability theorems retain their domain and no-tie
-  hypotheses.
+  derivative at the endpoints, zero at `ties = .interior` (`hardtanh_backward`), one at `.closed`
+  (PyTorch 2.13's `clamp_backward`) and one half at `.split` (PyTorch 2.14's at tensor bounds;
+  `Tensor.ClampTies` lists each version's rule), a totalized
+  square root (`Op.sqrt .clampNegative`) whose VJP multiplies the cotangent by zero on nonpositive
+  inputs, equal splitting at eager elementwise min/max ties, and the smooth logarithm surrogate
+  `log(softplus(x) + epsilon)`. Delegating arithmetic does not authorize replacing those rules with
+  the derivative chosen by a similarly named library operation. Piecewise differentiability theorems
+  retain their domain and no-tie hypotheses.
 - The CUDA entries of `Op.maximum`, `Op.minimum` and `Op.clamp` build IEEE 754-2019 maximum and
   minimum from ATen's `maximum` and `minimum`, which propagate a NaN, and settle a pair of zeros by
   a sum. Their CPU rules compute the same values. The CUDA tests compare the `maximum` and `minimum`
@@ -399,6 +448,65 @@ mixing, and inverse FFT call the library's numerical primitives.
   compare the forward values on the finite nonzero inputs of a composite test, so the values at a
   NaN or a signed zero rest on the adapter's construction. `Op.fmax`, `Op.fmin` and `Op.remainder`
   have no CUDA entry.
+- The CUDA entries of `Op.slice`, `Op.pad` and `Op.cat` (`TorchLean.NN.LibTorch.Layout`) copy words
+  (ATen's `slice` and `copy_`), so their values and input pullbacks are the CPU rules' bit for bit;
+  the pullback of `pad`'s value is ATen's sum, in its own order. The starts and steps they pass to
+  the native calls are clamped to the axis extents, which keeps every position read. The entry of
+  `Op.scatter .replace` (`LibTorch.OpKernel.scatterReplace`) copies with ATen's gather from the base
+  followed by the updates, at positions the host computes from the indices, and the entry of
+  `Op.cumsum` in the left fold (`LibTorch.OpKernel.cumsum`) adds one index at a time with ATen's
+  `add` from `+0`, in the rule's order, so both have the CPU rules' bits, the second where ATen's
+  CUDA addition rounds once to nearest; `TorchLeanTest.CUDA.Indexing` and
+  `TorchLeanTest.CUDA.Layout` compare them with the CPU rules. `Op.contract`'s entry
+  (`LibTorch.OpKernel.contraction`) is one batched product of the operands with their axes
+  moved, adding in the product kernel's order, not the rule's left fold. `Op.pow`'s entries take
+  ATen's `pow` and `log` and the ordinary pullbacks of `Numeric.powBackwardBase` and
+  `Numeric.powerExponentBackward` without their range recovery, so a pullback whose intermediate
+  overflows or vanishes differs from the CPU rule's there. `Op.erf` and the exact `Op.gelu` take the
+  device's `erf` (CUDA's `erff` and `erf`, within two units in the last place by CUDA's
+  documentation), not FloatLib's `Model.erf` of the CPU rule, which is correctly rounded where
+  `Model.erfCertified` holds and within `u |erf x| + 2η` at every finite input.
+  `TorchLeanTest.CUDA.Layout` compares each with the CPU rule, or for `erf` with tables, on the
+  device it runs on.
+- The comparisons `eq ne lt le gt ge`, the predicates `isNaN isInf isFinite` and the Boolean
+  operators `logicalNot logicalAnd logicalOr logicalXor` at the scalar element run on the CUDA tape
+  (`LibTorch.OpKernel.booleanEntry`) and keep their output as a node holding `1` and `0` in the
+  operands' dtype (`SomeBuffer.bool`), which `select`, `maskedSoftmax`, `cast .bool` and the mask
+  input of the attention operators read from the tape. They call
+  the exports `torchlean_cuda_buffer_{eq,ne,lt,le,gt,ge,isnan,isinf,isfinite}` (ATen `eq.Tensor`,
+  `ne.Tensor`, `lt.Tensor`, `le.Tensor`, `gt.Tensor`, `ge.Tensor`, `isnan`, `isinf`, `isfinite`,
+  then `to.dtype`) and, for the Boolean operators, `eq` against zeros, the product, the maximum and
+  `ne` of buffers of `1` and `0`. They rely on ATen's comparisons and classifications following IEEE
+  754 (a NaN compares false, `-0` equals `+0`) in each floating-point dtype, and host operands are
+  uploaded only where the upload is exact (the node's dtype, else binary64 with the node widened);
+  `TorchLeanTest.CUDA.TapeData` and `TorchLeanTest.CUDA.DataOnly` compare them with the CPU session.
+- A data movement at Boolean elements (`gather`, `select`, `reshape`, `permute`, `broadcast`,
+  `flip`, `slice`, `cat`) runs the CUDA entry of its scalar form (`Op.scalarForm?`,
+  `LibTorch.OpKernel.onBool`) on the Boolean nodes' buffers of `1` and `0` and keeps its output as a
+  Boolean node. It relies on each of those entries moving the entries of its input without
+  arithmetic, so that `1` and `0` reach the output unchanged; `TorchLeanTest.CUDA.TapeData`
+  compares reshaped, sliced and concatenated masks with the CPU session.
+- An operator whose ports are all frozen, index, Boolean or integer data and that has no device
+  entry (the bitwise and integer operators, `argmax`, `argmin`, the index codecs, the comparisons
+  of integer words, the data movements of words, and those of Booleans whose scalar form has no
+  CUDA entry: `pad`, `sort`, a replacing `scatter`) runs on the CUDA tape through
+  `LibTorch.OpKernel.dataOnly?`: its rule over binary64 on its inputs read to the host (a frozen or
+  Boolean node of the tape downloaded), with no native call and no node, its outputs host data,
+  since index and integer data have no device form on the CUDA tape. It relies on a session's
+  frozen entries reaching the entry as the binary64 values of their binary16, bfloat16, binary32 or
+  binary64 entries (`TensorTransfer.readFloatTensor`, `Buffer.toFloatArrayIO`), so a comparison
+  gives the session scalar's result; `TorchLeanTest.CUDA.DataOnly` compares the outputs with the
+  CPU session.
+- `Op.cast` of index and integer data on the CUDA tape computes each entry on the host and uploads
+  it in the session's dtype (`LibTorch.OpKernel.castUploadValue`). In binary32, binary16 and
+  bfloat16 the magnitude is first rounded to odd at 53 or 24 bits, so that the upload rounds the
+  integer once to the dtype, as the rule does at a scalar of that format. This relies on the upload
+  rounding binary64 to binary32, binary16 and bfloat16 once, to nearest with ties to even (for the
+  16-bit formats through a binary32 value rounded to odd, `narrowed` in `csrc/libtorch/buffer.cpp`),
+  and on the fact that a rounding to odd with at least two more bits than the target leaves the
+  second rounding equal to that of the integer (Boldo and Melquiond, 2008), which no Lean theorem
+  here states;
+  `TorchLeanTest.CUDA.Layout` checks integers next to ties of each dtype.
 - Max pooling skips padded cells and sends each output cotangent to the first maximum in row-major
   order at ties, `0` counting above `-0` as in the IEEE 754-2019 `maximum`. NaNs propagate, with
   the last encountered NaN selected by both forward and backward (`Tensor.pool.isWinner` and
@@ -417,10 +525,27 @@ mixing, and inverse FFT call the library's numerical primitives.
 
 ### Kernels and host steps outside ATen
 
-- Two CUDA kernels written in `csrc/libtorch/torchlean.cpp`, not ATen, compute some operations:
-  `axpy`, `a + b·c` rounded once by `fma`, for `Buffer.axpy` and the Adam step, and
+- CUDA kernels written in `csrc/libtorch/torchlean.cpp`, not ATen, compute some operations:
+  `axpy`, `a + b·c` rounded once by `fma`, for `Buffer.axpy` and the Adam step;
   `ordered_segments`, which folds each column of a segment in row order from its initial value in
-  one thread, for the ordered column sums, row scatters and scan gradients.
+  one thread (its kernel, `exact::segments`, is in `csrc/libtorch/exact.cpp`, in the four native
+  dtypes), by addition or by the IEEE maximum or minimum of `Context.maximum` and
+  `Context.minimum` (`extremum_source`), for the ordered column sums, binary16 and bfloat16 row
+  scatters, scatter extrema and scan gradients; `ordered_scatter`, which folds the updates of one
+  position, grouped in update order by a stable sort of the positions (`argsort.stable`), from the
+  position's entry in one thread, by addition or by the same maximum or minimum, for the binary32
+  and binary64 scatter-adds with deterministic reductions (`Buffer.scatterAddOuter`) and the scatter
+  extrema with them (`Buffer.scatterExtremumOuter`); `scatter_extremum_outer`'s compare-and-swap
+  loop, which folds each update into its entry by the same maximum or minimum when deterministic
+  reductions are off; and the normalization row kernels (`batch_norm_rows`, its pullback
+  `batch_norm_rows_bwd`, and `layer_norm_rows`), one block of threads a row of a batch, group,
+  instance or layer normalization, whose row sums run in a fixed tree of their own (not ATen's
+  order, which is implementation-defined as well; the sums of a binary32 row, forward and in the
+  pullback, accumulate in binary64 and are rounded to binary32 once) and whose other operations are
+  the IEEE
+  operations of ATen's composite of the same normalization, rounded to the dtype after each one as
+  ATen rounds
+  (binary16 and bfloat16 through binary32, with the conversions written in the kernel source).
   `csrc/libtorch/kernels.cpp` compiles them with NVRTC, as it compiles the kernels of [Custom
   Tensor Computations](#custom-tensor-computations), and launches them through the CUDA driver API
   on torch's current stream. It also takes the device count, the device's free and total memory,
@@ -430,6 +555,69 @@ mixing, and inverse FFT call the library's numerical primitives.
   same calls (`csrc/libtorch/gpu.h`, `csrc/libtorch/compiler.h`), and they are trusted the same way.
   `TorchLeanTest/CUDA/Numerics.lean` tests both kernels on binary32 and binary64 cases whose
   results change when the product rounds first or the fold runs in another order.
+- Sigmoid's value and the pullbacks of sigmoid and tanh on binary32 and binary64 CUDA buffers
+  (`stable_sigmoid` and `activation_backward` in `csrc/libtorch/torchlean.cpp`) are one kernel
+  each, written there (`activation_kernel`) and compiled and launched the same way: each thread
+  runs, on its entry, the ATen operations of the composition that binary16, bfloat16 and host
+  tensors still take, in their order and with their selections, the range repair of
+  `Numeric.sigmoidTanhSlope` included. The kernel source, NVRTC and the device `exp`, `sqrt`,
+  `nextafter` and `copysign`, trusted to be the functions ATen's kernels call, are trusted.
+  `fused_activation_regressions` in `csrc/libtorch/tests/elementwise/regression.cpp` compares the
+  words of the three with that composition, written with ATen's operators, at every pair of
+  special inputs and gradients and at 65,536 seeded pairs in both formats.
+- SOAP's basis order on the device (`Buffer.eigenOrder`, the export
+  `torchlean_cuda_buffer_eigen_order` in `csrc/libtorch/torchlean.cpp`) is one kernel generated
+  there: it folds each column's eigenvalue estimate from zero over the products
+  `basis[i, j] * product[i, j]` and sorts the indices as `List.mergeSort` does with
+  `fun i j => !(estimate j > estimate i)` (largest first; ties and NaNs where the merge sort leaves
+  them), and that order selects the columns of SOAP's basis (`Session.soapRefreshCUDA`). The kernel
+  source, NVRTC and the device arithmetic are trusted; `checkEigenOrder` in
+  `TorchLeanTest/CUDA/Steps.lean` compares its order with `List.mergeSort` on estimates with ties,
+  both zeros and NaNs, in binary32 and binary64. That it computes the specification's order is not
+  proved.
+- The range guards of the scaled batched product, attention's values pullback, `mul_div`, the
+  tangent of `mul_div` and its pullback to the divisor run on the device, in kernels written in
+  `csrc/libtorch/exact.cpp` and compiled and launched the same way: the flags of a scaled product
+  and of the values pullback, each computed as ATen's operations of the same computation compute
+  them, and
+  the exact recovery of a flagged entry, its exact value over the rationals rounded once to the
+  buffer's format, through binary64 intervals with directed rounding where both ends round alike and
+  otherwise a fixed-point integer wide enough for every product of the format and the bundled
+  rounding of `csrc/libtorch/binary.h`. No flag is read on the host. Their source, NVRTC, the driver
+  and the device arithmetic are trusted; the recovered entries are tested bit for bit against the
+  specification's exact replays (`Attention.replayProducts?`, `Attention.replayWeightedProducts?`,
+  `Attention.replayWeightedValues?`, `Attention.replayVecBackwardCoefficientsRow?`) in binary32,
+  binary64, binary16 and bfloat16, and so are the pointwise ones against `Context.mulDiv`,
+  `Context.mulDivTangent` and `Context.mulDivTangentBackwardDivisor` at the host scalar
+  (`TorchLeanTest/CUDA/Attention.lean`). Batch normalization's fallbacks for entries that are not
+  finite (the rescaled steps of a channel row with batch statistics, along any axis, the halved
+  quotient with running statistics) are kernels of the same file, decided per row or entry on the
+  device; they are tested bit for bit against `Normalization.normalizedRows`, `Tensor.batchNorm`
+  and `BatchNorm.runningNormalized` at the host scalar in the four formats (same file). So is the
+  rescaled retry of the batch mean and variance that update the running statistics
+  (`Buffer.rescaledMoments`, one kernel per update, decided per row on the device), tested bit for
+  bit against the CPU session's `BatchNorm.runningStatistics` in binary32 and binary16
+  (`TorchLeanTest/CUDA/Normalization.lean`).
+  `TorchLeanTest/CUDA/Normalization.lean` compares the normalization kernels with the CPU rule in
+  binary64 and with binary64 in the narrower dtypes, along every axis.
+- The deterministic reductions and the extrema run in kernels of `csrc/libtorch/exact.cpp` too,
+  compiled and launched the same way: each pass of the flat sum `Buffer.reduceSum` with
+  deterministic algorithms (`exact::tree_pass`, one launch a pass of `LibTorch.reduceSumTree`'s
+  schedule), the sums of `Buffer.reduceSumAxis` with deterministic algorithms (`exact::ordered`,
+  the fold in order along the axis, read in place), the sums of `ordered_segments`
+  (`exact::segments`), and the row maxima of `Buffer.reduceMaxByRow` and `Buffer.isMaxAbsNonfinite`
+  and the extrema of `Buffer.extremumAxis` (`exact::extremum`). The extrema compare entries by a
+  key of their words that increases with the value, `+0` above `-0`; a NaN counts as `-∞` in a row
+  maximum and is the result of `Buffer.extremumAxis`, the NaN word with the largest bits as it is
+  (not the specification's first NaN, quieted), so an extremum is one word whatever the order of
+  the comparisons. A group of 32 threads exchanges its partial extrema by a shuffle, of width 32 on
+  ROCm's 64-wide waves. Each sum step is ATen's sum of two values of the format (binary16 and bfloat16
+  in binary32, rounded to the dtype). Their source, NVRTC, the driver and the device arithmetic are
+  trusted. `TorchLeanTest/CUDA/ReduceTree.lean` checks the flat sum against `reduceSumTree` on
+  fixtures, and against the schedule in the host's binary32 arithmetic on an input longer than a
+  pass's 65535 blocks; `TorchLeanTest/CUDA/Numerics.lean` checks the axis sums, the column sums of
+  `Buffer.broadcastToBackward`, the row maxima and the extrema along an axis on fixtures in the four
+  dtypes. That they compute these specifications is not proved.
 - The profiler's device marks, native-call records and counters (`TorchLean.LibTorch.Timing` and
   `nativeCounter` in `TorchLean/CUDA/LibTorch/Controls.lean`; `csrc/libtorch/controls.cpp`) are
   trusted native code and measurements, and nothing about them is proved. A mark is a timed event
@@ -461,7 +649,9 @@ mixing, and inverse FFT call the library's numerical primitives.
   device it anchored, taken in a span of its own, for the whole capture. No mark is taken
   inside a replay region or while the stream captures. A native call is timed from the first
   buffer its export reads to its end, so host work of the export between the two marks counts as
-  device time when the stream is idle. The counters (`Counts` in
+  device time when the stream is idle. Each thread keeps the calls it records, and `Timing.calls`
+  orders those of several threads by the `std::chrono::steady_clock` reading at each call's end,
+  one clock for every thread, which gives the order they ended. The counters (`Counts` in
   `csrc/libtorch/torchlean_libtorch.h`) are the calling thread's: kernels compiled and the
   compiler's time and cache hits (`kernels.cpp`), launches of generated kernels, exports run, and
   bytes copied between host and device through the bridge's copies (`host_copy`, `device_copy`,
@@ -484,6 +674,41 @@ mixing, and inverse FFT call the library's numerical primitives.
   `fma` and `sqrt` round once. A NaN result need not have the device's sign or payload.
   `TorchLeanTest/CUDA/HostOptimizer.lean` compares both on fixtures in the four native dtypes
   (signed zeros, subnormals, values near the largest, infinities, NaNs, and values of every scale).
+- The entrywise optimizer rules on the device (`optim.Lanes.buffer`,
+  `TorchLean/NN/LibTorch/Lanes.lean`): SGD, momentum SGD, AdaGrad, RMSProp, Adadelta and any
+  `optim.Lanes.Rule` run the step their host update runs (`optim.Lanes.tensor`, the same Lean
+  definition), with every tensor operation performed by one buffer operation in the host's order
+  (`Buffer.add`, `sub`, `mul`, `div`, `scale`, `sqrt` at `.clampNegative`, and `Buffer.select` on
+  the host's tests). That the device update then has the host update's words is trusted: it holds
+  when each of those ATen operations rounds as IEEE 754 does in the dtype (binary16 and bfloat16
+  through binary32, which rounds as the format for these operations), and when the range recovery
+  of `normalizedUpdate`, the exact quotient through binary64 at the entries that the host's flags
+  mark, rounds once as the host's rational recovery does. Binary64 has no wider device format, and
+  a binary64 entry that loses range there takes the exact quotient of the device's exact kernel
+  (`Buffer.quotientAt`, `exact::quotient` in `csrc/libtorch/exact.cpp`), trusted to round once as
+  the host's recovery does. A NaN need not have the
+  host's sign or payload. The eager trainer runs a rule on batches of parameters laid out as one
+  flat buffer (`Buffer.flatten`, `Buffer.unflatten`, `TorchLean/CUDA/LibTorch/Flat.lean`, native
+  code in `csrc/libtorch/torchlean.cpp` with the layout of `Buffer.meanUpdates`); that an
+  elementwise ATen operation on the flat buffer computes at each parameter what it computes on that
+  parameter alone is trusted too. `TorchLeanTest/CUDA/EntrywiseOptimizer.lean` compares both over
+  three steps on fixtures in the four native dtypes, and the trainer's flat steps with the host
+  update of its gradients.
+- The same flat-batch runner (`Session.entrywiseBatches`) runs a stateless rule from one parameter
+  list onto another (`ParamList.update`, `TorchLean/NN/Module/Auxiliary.lean`), such as Polyak
+  averaging (`optim.Polyak.rule`: `p * tau + t * (1 - tau)`), which the RL agents use for their
+  target networks. `RL.DQN.polyakRule_tensor` proves that the rule's host step is
+  `RL.DQN.updateTarget` at every entry; that the device step has the host step's words is trusted
+  on the same terms as above (the products `p * tau` and `t * (1 - tau)` and their sum, each one
+  ATen operation in the dtype). `TorchLeanTest/CUDA/Auxiliary.lean` compares two updates in
+  binary64 and binary32.
+- Device predictors (`nn.Model.predictor`, `nn.Sequential.predictor`) evaluate a model's forward on
+  a tape-free CUDA session over live parameters; they are the CUDA forward of the eager runtime and
+  carry its trust, with no assumption of their own. An evaluation there and one by the host
+  interpreter (`nn.Sequential.functionalCall`) agree only to the rounding of the operations each
+  backend runs (reduction orders of matrix products differ); `TorchLeanTest/CUDA/Auxiliary.lean`
+  checks agreement to `1e-12` in binary64 for an MLP and AlphaZero's two networks, and to `1e-9`
+  in the losses of Double DQN on a convolutional Q-network.
 
 ### Runtime evidence, settings and errors
 
@@ -544,12 +769,15 @@ mixing, and inverse FFT call the library's numerical primitives.
 - Devices are trusted native code too. `torchlean_libtorch_set_thread_device` (`controls.cpp`)
   selects a device for the calling thread, `torchlean_cuda_buffer_device` and
   `torchlean_cuda_buffer_to_device` (`buffer.cpp`) read a buffer's device and copy it to another
-  with ATen's copy, and every export runs on the device of the buffers it reads and fails on
-  buffers of two devices (`torchlean::Operation`); a replay logs each call with the device selected
-  when it was made, captures each device's calls on a stream of its own, and runs a copy between
-  devices as an island. The CUDA tests compare copies byte for byte, operations, training and
-  concurrent threads on a second device with the first, and a replay region on both devices with
-  its calls run one by one; nothing here is proved.
+  with the driver's copy on a stream of the target kept for the two devices
+  (`copy_between_devices` in `kernels.cpp`), which events order after the work queued on the
+  source's device and before the later work of both, and every export runs on the device of the
+  buffers it reads and fails on buffers of two devices (`torchlean::Operation`); a replay logs each
+  call with the device selected when it was made, captures each device's calls on a stream of its
+  own, and runs a copy between devices as an island. The CUDA tests compare copies byte for byte,
+  check a copy's order with the work of both devices, and compare operations, a two-stage pipeline,
+  training and concurrent threads on a second device with the first, and a replay region on both
+  devices with its calls run one by one; nothing here is proved.
 - The 16-bit scalars are FloatLib's native carriers `FloatLib.Floats.Native.Half` and
   `FloatLib.Floats.Native.BFloat16`: interchange words with a proof that the word is not a NaN word
   other than the quiet NaN, so no value of either type lies outside its format. FloatLib proves
@@ -575,6 +803,26 @@ mixing, and inverse FFT call the library's numerical primitives.
   copies of outside buffers and into its value tensors, which it overwrites only when their tensor
   and storage reference counts show that no handle on them is alive. No check enforces this: it
   rests on reading each export, and an added export must keep the rule.
+- The device cache of constants and masks (`constant_cache` in `csrc/libtorch/buffer.cpp`, behind
+  `Buffer.ofConstantIO`, `Buffer.ofMask`, `Session.const` and `LibTorch.uploadMask`) returns, for a
+  host array it has uploaded before in the same dtype on the same device, a new handle on that
+  device tensor instead of uploading again. It finds an array by its address while it holds a
+  reference to it, or by its entries (a hash, then a comparison of every entry). That the address
+  names the entries rests on Lean's runtime: an array with more than one reference is copied, not
+  changed, when it is updated, and the cache's reference keeps it from being freed and its address
+  reused. Sharing the tensor is sound by the rule above. Inside a replay region the cache is not
+  used, so a replay re-stages each call's array as it does every upload. Bounded at 512 entries
+  and 256 MiB, least recently used first out, except that the newest entry stays even above
+  256 MiB; a dropped entry is uploaded again at its next call.
+- Index vectors (`Buffer.gatherOuter`, `Buffer.scatterAddOuter`) and masks reach the device as
+  host uploads of a Lean `Array` of small naturals or Booleans (`upload_naturals`), both vectors of
+  an outer sum through the device cache of constants above (`cached_naturals`), which a replay
+  stages at every replay as it stages the values of a `FloatArray` (`replay::staging`), so these
+  exports read no index on the host and are replayable. Positions derived from index data that do
+  not change are the same array at every call (`Shape.Positions.memo`), which the cache finds by
+  its address. The one exception, a binary16 or bfloat16
+  scatter-add with deterministic reductions, reads the positions on the host and refuses the
+  region.
 - With `replay := true` in `Session.Config` (off by default), a CUDA training step after the first
   of its batch size replays the native calls of its samples and their mean as CUDA graphs, or HIP
   graphs in a ROCm build (`TorchLean/CUDA/LibTorch/Replay.lean`; `csrc/libtorch/replay.cpp`,
@@ -586,8 +834,11 @@ mixing, and inverse FFT call the library's numerical primitives.
   bits, dtypes, sizes and storage, what it computes when launched alone, and each export marked
   replayable, the bridge's or a downstream library's, must meet the rules in
   `csrc/libtorch/torchlean_libtorch.h`. A step whose replay's guards miss records its samples again,
-  so host effects of a forward can repeat; buffer updates (`Ops.updateBuffers?`) do not, because a
-  step that makes one runs without a replay. The CUDA tests compare replays with the same calls run
+  so host effects of a forward can repeat. Buffer updates (`Ops.updateBuffers?`) do not repeat:
+  inside a region each write is noted with its undo (`Session.regionWrites`), and when the
+  region's results do not stand the writes are undone, the last first, before the step records
+  again (`Session.endRegionWrites`); an update handed to a buffer sink inside a region stops the
+  recording, and the step runs again without one (`Session.noteBufferUpdate`). The CUDA tests compare replays with the same calls run
   one by one, `Replay.setCheck` (or `TORCHLEAN_REPLAY_CHECK=1`) checks the first replay of every
   capture that way at run time, and `TORCHLEAN_REPLAY=0` turns replays off. Nothing about the replay
   is proved.
@@ -664,10 +915,16 @@ names in torch. Operators Behind C Shims lists the operators that those shims ru
   argument of an operator in the table's list `no_device_check`, which `libtorch_abi.py --write`
   generates from the operators under Dispatcher Schemas and Operators Behind C Shims that
   torchgen's declarations mark `device_check: NoCheck`, so passing one to any other operator does
-  not compile. `add` and `sub` pass theirs to `subtract.Tensor`, which calls `sub.Tensor`, and
-  `stable.h` asserts that the list holds `sub.Tensor`. With a pip package, which has those
-  declarations beside it, `--torch` checks the list against the release's. An SDK without them
-  leaves the list unchecked.
+  not compile. Nor does passing one at a parameter with an alias annotation (`Tensor(a)`,
+  `Tensor(a!)`), which the operator writes or returns a view of. A thread keeps every scalar operand
+  it makes, by the bits of its value and its dtype, and passes the same tensor to its later calls
+  with that value and dtype (`detail::kept_operand`, at most 256 at a time per thread). That relies
+  on no call writing an operand: the alias rule keeps operators from it, and the four calls that
+  take an operand's tensor out of its type (`conv_pool.cpp`, `torchlean.cpp`) pass it to
+  `eq.Tensor`, which only reads it. `add` and `sub` pass theirs to `subtract.Tensor`, which calls
+  `sub.Tensor`, and `stable.h` asserts that the list holds `sub.Tensor`. With a pip package, which
+  has those declarations beside it, `--torch` checks the list against the release's. An SDK
+  without them leaves the list unchecked.
 - The Stable ABI of torch 2.13 to 2.15 has no C shim that reads whether a tensor requires gradients.
   No tensor the bridge makes does: no listed schema or C shim takes `requires_grad` or sets the
   flag, and every entry point that Lean calls computes with grad mode off.
@@ -707,8 +964,9 @@ operator headers declare it.
   Tensor(a)`, `squeeze.dim(Tensor(a) self, int dim) -> Tensor(a)`, `transpose.int(Tensor(a) self,
   int dim0, int dim1) -> Tensor(a)`, `unsqueeze(Tensor(a) self, int dim) -> Tensor(a)`,
   `view(Tensor(a) self, SymInt[] size) -> Tensor(a)`: views that give a flat row-major buffer the
-  shape an operation needs, for broadcasts, permuted and transposed axes, sub-ranges, single
-  entries, and unit axes added or removed.
+  shape an operation needs, for broadcasts, permuted and transposed axes, sub-ranges (strided
+  along every axis in `Buffer.stridedSlice` and `Buffer.stridedEmbed`, the entries of `Op.slice`,
+  `Op.pad` and `Op.cat`), single entries, and unit axes added or removed.
 - `as_strided(Tensor(a) self, SymInt[] size, SymInt[] stride, SymInt? storage_offset=None) ->
   Tensor(a)`, `diagonal(Tensor(a) self, int offset=0, int dim1=0, int dim2=1) -> Tensor(a)`,
   `unfold(Tensor(a) self, int dimension, int size, int step) -> Tensor(a)`, `view.dtype(Tensor(a)
@@ -724,24 +982,34 @@ operator headers declare it.
   masks a running mean's update selects its form by.
 - `cat(Tensor[] tensors, int dim=0) -> Tensor`, `stack(Tensor[] tensors, int dim=0) -> Tensor`,
   `flip(Tensor self, int[] dims) -> Tensor`, `repeat_interleave.Tensor(Tensor repeats, *, SymInt?
-  output_size=None) -> Tensor`: joining buffers along an axis, reversing one (the reverse scans of
-  backward passes) and repeating entries by counts (the frontier of tree expansion).
+  output_size=None) -> Tensor`: joining buffers along an axis, reversing axes (`Op.flip`'s entry,
+  `Buffer.flip`, and the reverse scans of backward passes) and repeating entries by counts (the
+  frontier of tree expansion).
 - `index_select(Tensor self, int dim, Tensor index) -> Tensor`, `index_copy_(Tensor(a!) self, int
   dim, Tensor index, Tensor source) -> Tensor(a!)`, `gather(Tensor self, int dim, Tensor index, *,
   bool sparse_grad=False) -> Tensor`, `scatter.src(Tensor self, int dim, Tensor index, Tensor src)
   -> Tensor`, `scatter_.src(Tensor(a!) self, int dim, Tensor index, Tensor src) -> Tensor(a!)`,
   `scatter_add_(Tensor(a!) self, int dim, Tensor index, Tensor src) -> Tensor(a!)`,
   `masked_fill.Tensor(Tensor self, Tensor mask, Tensor value) -> Tensor`, `where.self(Tensor
-  condition, Tensor self, Tensor other) -> Tensor`: selection by index tensors and masks, for row
-  gathers and scatters, with accumulation for repeated rows, one-hot rows, masked fills and the
-  elementwise choice between two tensors.
+  condition, Tensor self, Tensor other) -> Tensor`, `argsort.stable(Tensor self, *, bool stable,
+  int dim=-1, bool descending=False) -> Tensor`: selection by index tensors and masks, for
+  gathers and scatters at the positions `base[i] + rest[j]` that the device forms from two uploaded
+  vectors (`Buffer.gatherOuter`, `Buffer.scatterAddOuter`), with accumulation for repeated
+  positions (with deterministic reductions, a stable sort of the positions groups each position's
+  updates in update order for an ordered fold), the top-k mask (the first k positions of the
+  stable ascending sort of the negated row, NaN last and ties in index order), the tie counts of the scatter extremum pullback
+  (`Buffer.scatterExtremumOuterBackward`), one-hot rows, masked fills and the elementwise choice
+  between two tensors.
 - `abs(Tensor self) -> Tensor`, `cos(Tensor self) -> Tensor`, `cosh(Tensor self) -> Tensor`,
+  `erf(Tensor self) -> Tensor`,
   `exp(Tensor self) -> Tensor`, `expm1(Tensor self) -> Tensor`, `log(Tensor self) -> Tensor`,
   `log1p(Tensor self) -> Tensor`, `neg(Tensor self) -> Tensor`, `reciprocal(Tensor self) ->
   Tensor`, `sin(Tensor self) -> Tensor`, `sinh(Tensor self) -> Tensor`, `sqrt(Tensor self) ->
-  Tensor`, `square(Tensor self) -> Tensor`, `tanh(Tensor self) -> Tensor`:
+  Tensor`, `tanh(Tensor self) -> Tensor`:
   unary elementwise functions, both the buffer API's elementwise operations and parts of the
-  activations, losses, normalizations and optimizer steps the bridge composes.
+  activations, losses, normalizations and optimizer steps the bridge composes (`erf` is the
+  device's error function, not FloatLib's `Model.erf` of the CPU rule, and so is the exact GELU
+  composed from it).
 - `mul.Tensor(Tensor self, Tensor other) -> Tensor`, `mul_.Tensor(Tensor(a!) self, Tensor other) ->
   Tensor(a!)`, `div.Tensor(Tensor self, Tensor other) -> Tensor`, `pow.Tensor_Tensor(Tensor self,
   Tensor exponent) -> Tensor`, `maximum(Tensor self, Tensor other) -> Tensor`, `maximum.out(Tensor
@@ -769,12 +1037,13 @@ operator headers declare it.
   64-bit SplitMix mixing behind the seeded random operations (`uniform`, `bernoulli` and `dropout`).
 - `sum(Tensor self, *, ScalarType? dtype=None) -> Tensor`, `sum.dim_IntList(Tensor self, int[1]?
   dim, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor`, `amax(Tensor self, int[1] dim=[],
-  bool keepdim=False) -> Tensor`, `amin(Tensor self, int[1] dim=[], bool keepdim=False) -> Tensor`,
+  bool keepdim=False) -> Tensor`,
   `all(Tensor self) -> Tensor`, `any(Tensor self) -> Tensor`, `any.dim(Tensor self, int dim, bool
   keepdim=False) -> Tensor`, `argmax(Tensor self, int? dim=None, bool keepdim=False) -> Tensor`,
   `cumsum(Tensor self, int dim, *, ScalarType? dtype=None) -> Tensor`, `softmax.int(Tensor self, int
-  dim, ScalarType? dtype=None) -> Tensor`: reductions of a tensor or along an axis (sums, extrema,
-  Boolean tests and the index of a maximum), prefix sums, and softmax along rows.
+  dim, ScalarType? dtype=None) -> Tensor`: reductions of a tensor or along an axis (sums, the
+  largest of the integer tie counts that `count_bound` reads, Boolean tests and the index of a
+  maximum), prefix sums, and softmax along rows.
 - `bmm(Tensor self, Tensor mat2) -> Tensor`, `convolution(Tensor input, Tensor weight, Tensor? bias,
   SymInt[] stride, SymInt[] padding, SymInt[] dilation, bool transposed, SymInt[] output_padding,
   SymInt groups) -> Tensor`, `convolution_backward(Tensor grad_output, Tensor input, Tensor weight,
@@ -857,19 +1126,24 @@ and the two message functions from 2.13, and the others in earlier releases.
   `aoti_torch_get_current_cuda_stream`, `aoti_torch_grad_mode_is_enabled`,
   `aoti_torch_grad_mode_set_enabled`: the CUDA device guard around calls on the selected device,
   torch's current stream, on which the generated kernels launch, and the grad mode that every entry
-  point Lean calls turns off.
+  point running a torch operation turns off; the entry points that read or set only the bridge's
+  own state (a buffer's dtype and device, the thread's device, a setting) run none.
 - `aoti_torch_cuda_guard_set_index`: the device of a running operation, which the first buffer it
   reads moves its guard to.
 - `aoti_torch_get_storage_size`, `aoti_torch_get_storage_offset`, `aoti_torch_get_strides`,
   `aoti_torch_get_data_ptr`: the bytes of a tensor's storage and where a tensor lies in it, by which
   a copy shares a buffer that spans its whole storage, running means find the buffers of one
   storage, and a replay accepts an outside buffer.
+- `aoti_torch__reinterpret_tensor`: the view of a contiguous tensor at other sizes with contiguous
+  strides, the view `reshape` returns for it, made without a call of the dispatcher
+  (`torchlean::reshape` in `stable.h`); a tensor that is not contiguous goes to `reshape`.
 - `aoti_torch_empty_strided_pinned`: pinned host memory for uploads that do not block the host and
   for a replay's staged inputs.
 - `aoti_torch_create_cuda_stream_guard`, `aoti_torch_delete_cuda_stream_guard`,
   `torch_get_current_cuda_blas_handle`: a replay's own stream of each device as torch's current
   stream there while a region is captured, and the cuBLAS handle torch makes for each, made before
-  the capture.
+  the capture. A copy between devices makes its own stream current the same way while it allocates
+  its result.
 - `aoti_torch_abi_version`: the release of the loaded torch runtime, which
   `TorchLean.LibTorch.version` reports and the allocator calls of `unstable.cpp` check.
 
@@ -910,7 +1184,8 @@ Each other torch symbol the library imports, all from `unstable.cpp`, demangled 
 parameters. Each is defined out of line, in `libtorch_cpu.so`, `libtorch_cuda.so`, `libc10.so` or
 `libc10_cuda.so`, so the library binds it by name. The settings and the allocator entry have the
 same mangled name in torch 2.13, 2.14 and 2.15. The entries for the fill setting, stream records,
-a replay's capture, the cuBLAS workspaces and tensor identity are checked against torch 2.13 only.
+peer access, a replay's capture, the cuBLAS workspaces and tensor identity are checked against torch
+2.13 only.
 
 - `at::globalContext`, `at::Context::allowTF32CuBLAS`, `at::Context::setAllowTF32CuBLAS`,
   `at::Context::allowTF32CuDNN`, `at::Context::setAllowTF32CuDNN`,
@@ -932,7 +1207,12 @@ a replay's capture, the cuBLAS workspaces and tensor identity are checked agains
   off the fill of fresh allocations that deterministic mode adds, one launch each.
 - `at::_ops::record_stream::call`, `c10::cuda::getStreamFromExternal`: `Tensor::record_stream`,
   whose `Stream` parameter the dispatcher call cannot pass, for the inputs of a generated kernel
-  launched without waiting: the allocator keeps their memory until the launch has run.
+  launched without waiting: the allocator keeps their memory until the launch has run. A copy
+  between devices records its source on its copy stream and its result on the target's current
+  stream the same way.
+- `at::cuda::get_p2p_access`: a copy between devices gives its device direct access to the memory
+  of the source's device by the call ATen's copies between devices make, which also tells the
+  caching allocator.
 - `at::cuda::MemPool::graph_pool_handle`, `at::getHostAllocator`, `c10::cuda::CUDAStream::stream`,
   `c10::cuda::CUDACachingAllocator::CUDAAllocatorConfig::parseArgs`,
   `c10::utils::get_env[abi:cxx11]`: a replay's capture, which routes its device and pinned host
@@ -948,12 +1228,11 @@ a replay's capture, the cuBLAS workspaces and tensor identity are checked agains
   (`Replay.Stats.deviceBytes`). The maps come back in the layout of the headers'
   `WorkspaceMapWithMutex`, so they are read, with the allocator's snapshot below, only when the
   runtime is the headers' release.
-- `c10::UndefinedTensorImpl::_singleton`, `c10::TensorImpl::throw_storage_access_error`,
-  `c10::detail::torchCheckFail`: what the inline accessors of `at::Tensor` import, for the identity
-  and reference counts of a tensor and its storage and its lazy negation and conjugation bits,
-  which a replay checks of outside buffers and of the tensors of its last run. These accessors read
-  `TensorImpl` and `StorageImpl` at the offsets of the headers the library is built against, with
-  no release check.
+- `c10::UndefinedTensorImpl::_singleton`, `c10::TensorImpl::throw_storage_access_error`: what the
+  inline accessors of `at::Tensor` import, for the identity and reference counts of a tensor and its
+  storage and its lazy negation and conjugation bits, which a replay checks of outside buffers and
+  of the tensors of its last run. These accessors read `TensorImpl` and `StorageImpl` at the offsets
+  of the headers the library is built against, with no release check.
 - `c10::cuda::CUDACachingAllocator::allocator`: the CUDA caching allocator's statistics,
   `emptyCache`, memory fraction, peak reset and capture pools, which no C shim exposes. The calls go
   through its virtual functions at the slots of the headers the library is built against, and throw
@@ -979,7 +1258,14 @@ contracts. The runtime compiler (NVRTC, or hipRTC in a ROCm build), the GPU driv
 arithmetic, concurrent error recording and foreign memory are outside these theorems. The native
 bridge reads back each kernel's error record, so a read outside an input becomes an IO error, keeps
 input owners alive until completion, and bounds its caches of loaded modules and compiled programs.
-The reproducible matrix product is the exception: its kernel reads directly after a guard of its
+It borrows the input array a launch is given and takes no reference of its own to an input buffer
+(`lean_array_get_core`), so a launch keeps no input alive after it returns. A launch whose
+expression reads every input only at the output index (`Expr.readsAt 0`, `Launch.pointwise`;
+`Expr.eval_eq_of_readsAt` states what that means for the expression's value) over inputs of the
+output's size, which the bridge checks before it launches, cannot read outside an input: it runs
+without the error record, the bridge records its inputs on the stream instead of waiting, and a
+replay region captures it. That the emitted source reads where its expression does is the
+emitter's correspondence above. The reproducible matrix product is another exception: its kernel reads directly after a guard of its
 extents, which `TorchLean.Kernel.Matmul.fits` and its tiled and staged companions prove keeps every
 read inside inputs of those extents, and the bridge records its inputs on the stream instead of
 waiting. Those checks are native implementation obligations.
@@ -1087,7 +1373,7 @@ reads only the shared slots it has written is a theorem about the program
 
 - FloatLib supplies the executable floating-point formats, software arithmetic, rounding theory and
   interval semantics. `lakefile.lean` requires FloatLib's `main` branch, and
-  `lake-manifest.json` locks it at the commit of FloatLib 4.3.0. Lean and mathlib use 4.36.0.
+  `lake-manifest.json` locks it at the commit of FloatLib 4.5.0. Lean and mathlib use 4.36.0.
   TorchLean's runtime and certificate interfaces use `ExecFloat.Binary 8 23`. The typed
   tensor/model API supports FloatLib's configured binary family, including custom precision with
   valid widths, bias and storage plans. It does not supply tensor `Context` instances for FloatLib's
@@ -1309,7 +1595,7 @@ readings themselves are measurements, and what they mean is trusted:
 - Device time, the anchors and their error, native-call intervals and the native counters are the
   installed device's (`Profiler.Device`, whose hooks a library supplies; TorchLean installs the
   bridge's, `Profiler.libTorch`), with the trust stated under
-  [LibTorch CUDA Runtime](#libtorch-cuda-runtime). That the wait for an anchor is in the
+  [LibTorch GPU runtime](#libtorch-gpu-runtime). That the wait for an anchor is in the
   self time of no span but the profiler's `anchor` spans rests on the hooks: on `Device.current` naming the device of the
   thread's next mark, and on the bridge anchoring a device only when it is marked with none of its
   marks outstanding and never for a native call. The early take of native calls counts them by
@@ -1337,6 +1623,14 @@ readings themselves are measurements, and what they mean is trusted:
   file (`Profiler.Local.take` and `Profiler.Local.put`), trusted to hand back what that thread put
   there and to own it. The cell is untyped C storage: only these two declarations use it, both at
   `Option Recorder`. What a thread leaves there when it exits is not released.
+- Whether a capture is in progress anywhere is one atomic word of `csrc/cpu/profiler_thread.c`,
+  read by `Profiler.anyActive` (`torchlean_profiler_active`) at every recorded operator and
+  backward span and moved by `Profiler.countActive` (`torchlean_profiler_count`), both `BaseIO`
+  exports without a world argument. Trusted: that the word counts the captures the registry holds,
+  which holds because `Capture.start` adds one after it registers a capture and `Capture.stop`
+  takes one away only after its registry update removed that capture, so a second stop of one
+  capture leaves the count alone. When the word reads zero the recording hooks run their action
+  without recording, so a count below the captures in progress would hide their spans.
 - Process figures (user and system CPU time, peak resident set) are `getrusage` of the process,
   read when a capture starts and stops.
 - FLOPs, transcendentals and bytes are the static model `Op.work`

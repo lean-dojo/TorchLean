@@ -3,6 +3,7 @@ title: Updates
 ---
 
 <nav class="timeline-nav" aria-label="TorchLean update timeline">
+  <a href="#december-2026-training">Training on the device, ONNX and safetensors</a>
   <a href="#december-2026-release">AMD GPUs and StableHLO</a>
   <a href="#november-2026-lean-436">Lean 4.36 and Python graph import</a>
   <a href="#november-2026-proved-gradients">Proved gradients and trees</a>
@@ -15,6 +16,200 @@ title: Updates
 </nav>
 
 <div class="updates-timeline">
+
+<article class="update-card" id="december-2026-training" markdown="1">
+  <div class="update-date">December 2026</div>
+  <div class="update-body" markdown="1">
+
+## Training on the Device, ONNX and Safetensors
+
+This release moves training onto the device: a training step keeps its tensors on the GPU and
+works on real minibatches. It also adds safetensors checkpoints, ONNX models
+that train as layers, encoder-decoder Transformers, cached decoding, DeepONets and Boolean outputs
+on the tape. TorchLean now uses FloatLib 4.5.0, still on Lean 4.36.
+
+- **Optimizers on the device.** Every optimizer of `optim.Algorithm` now updates its parameters
+  and state on the GPU, including SGD with momentum, AdaGrad, RMSProp and Adadelta, which ran on
+  host tensors. These four and plain SGD are each written once as an entrywise rule
+  (`optim.Lanes.Rule`), whose host update is the same step, and one device step runs any such rule
+  over flat batches of the parameters. Target networks of the RL agents move by Polyak averaging
+  through the same runner (`ParamList.update`, `optim.Polyak.rule`).
+  [Training on the device]({{ '/cuda/#training-on-the-device' | relative_url }})
+- **Range guards on the device.** The guards of attention, the scaled batched product and
+  `mul_div` compute their flags on the device and recompute a flagged entry there, as its exact
+  value rounded once. The host no longer synchronizes for them, and no flagged matrix is replayed
+  on the host.
+- **Buffers, index data and constants.** Batch normalization updates its running statistics with
+  the session's operators, on the device and inside replayed steps. A channel whose sum or squares
+  overflow while its mean or variance does not gets them from the channel divided by its largest
+  magnitude, in one kernel per update on the device. Gathers, scatters and embeddings form their
+  positions on the device, except a binary16 or bfloat16 scatter-add with deterministic
+  algorithms, which forms them on the host and doesn't replay. Class-index targets and token ids
+  are replayable, and masks and constants go through a device cache. A native pullback computes no
+  gradient for an input that needs none, except those of batch normalization, attention's values
+  and the scatter extrema, which compute their gradients together.
+- **Copies between devices.** `Buffer.toDevice` waits only for the work already queued on its
+  buffer's device, and the later work of both devices waits for the copy. Before, it was ATen's
+  copy, which also makes the source's device wait for everything queued on the target: with 200 ms
+  of matrix products queued on the target, the source's next operation returned after 167 ms, and
+  now after 0.7 to 1.4 ms.
+  [GPU execution]({{ '/blueprint/GPU-Execution-and-Kernel-Generation/GPU-Execution/' | relative_url }})
+- **Gates in one kernel.** On CUDA, sigmoid's value and the sigmoid and tanh pullbacks are one
+  kernel each in binary32 and binary64, with the same words as before. At batch 32, 32 time steps
+  and width 128 in binary32, a GRU training step launches 3,012 kernels instead of 8,612 and takes
+  143 ms instead of 196 ms, and an LSTM step 2,169 kernels instead of 8,953 and 72 ms instead of
+  167 ms.
+- **Deterministic reductions in one kernel.** With deterministic algorithms, the sum of a whole
+  buffer runs one kernel for each pass of the tree of `LibTorch.reduceSumTree`, where it ran ten
+  or more ATen kernels a pass, and keeps its bits. On an A100 it takes 0.05 ms for 2^20 binary32
+  entries (0.86 ms before) and 0.30 ms for 2^26 (1.10 ms before, 0.21 ms for ATen's sum without
+  deterministic algorithms). The largest entry of each row, which softmax subtracts, takes 0.29 ms
+  for 65,536 rows of 1,024 entries (1.09 ms before) and counts `+0` above `-0`, so it's the same
+  word in any order. In binary16 and bfloat16 the ordered column sums are one launch, where they
+  made one ATen addition per row.
+  [Determinism]({{ '/cuda/#determinism' | relative_url }})
+- **Real minibatches.** RNN, GRU and LSTM layers run each time step over the whole minibatch, and
+  so do ViT's class token, the U-Net, KAN, the FNO and the transposed convolution on CUDA. In the
+  runner commands `--batch-size N` is now the model's batch axis and `--accumulate N` averages `N`
+  minibatches into one update (it was `--batch-size` before). A command whose model has a fixed
+  batch refuses another `--batch-size`.
+  [Command-line reference]({{ '/blueprint/Modern-Architectures-and-Applications/Command-Line-Reference/' | relative_url }})
+- **Derivatives inside a loss.** `autograd.Model.jetRef` and `Dual.coefficients` compute input
+  derivatives of a model or program with the operators of the interpreter that runs the loss, by
+  forward mode over each operator's tangent rule. On a CUDA session the derivatives are device
+  tensors on the tape, and the reverse sweep differentiates the loss built from them, so the PINN
+  example trains on the GPU through `nn.ObjectiveModule`.
+  [Derivatives inside a loss](https://github.com/lean-dojo/TorchLean/blob/main/docs/AUTOGRAD.md#derivatives-inside-a-loss-on-any-device)
+- **Graph layers on edge lists.** `nn.Graph n` is an edge list, as PyTorch Geometric's
+  `edge_index`, and `nn.functional.propagate` and `segmentSoftmax` are the message passing every
+  graph layer uses: GCN, GAT and the new GraphSAGE (`nn.sageConv`, `nn.graphSAGE`). No `[n, n]`
+  tensor is built, and scatter maxima and minima run on the device. `nn.gat` and `nn.gatConv` now
+  take a graph instead of a Boolean adjacency matrix.
+- **Token models in the trainer.** `Trainer.create` takes models whose input is a tensor of token
+  ids (`nn.IndexedModel`), on every trainer path, and `Data.fromIndexStream` builds their datasets.
+  The language-model examples and Mamba train on token ids, and the one-hot routes are gone.
+- **New models.** `nn.encoderDecoder` and `nn.transformerDecoder` build trainable encoder-decoder
+  Transformers with every option of the encoder layer. Key-value caches
+  (`MultiheadAttention.step`) decode every causal stack and encoder-decoder decoder, and
+  `nn.CausalTransformer.Decoder.generate` decodes a trained language model greedily.
+  `Attention.scaledDotProductAttention_step` proves that cached attention gives the rows of the
+  full causal attention. `nn.deepONet` is a DeepONet over any branch and trunk networks.
+  [DeepONet]({{ '/examples/scientific-ml/#deeponet' | relative_url }})
+- **Boolean outputs on the tape.** Every index, Boolean and integer output of an operator is now a
+  node of both tapes ([issue #57](https://github.com/lean-dojo/TorchLean/issues/57)), so the mask
+  of a comparison such as `S < 1` reaches the next operator as a recorded value, and attention
+  masks are inputs of the tape. The eager CPU tape is `Tape (Tape.Value α)`.
+- **ONNX models as layers.** `torchlean.onnx` now reads each ONNX operator as the `jax.lax` calls
+  of its schema and lowers the trace with the Jaxpr importer, folding shape computations at import.
+  An imported model of one value input and one value output is a layer whose initializers are its
+  trainable state, so it trains with `Trainer.create` on the CPU and on CUDA. A model with `erf`,
+  the exact GELU of BERT and ViT, runs but can't be a layer yet. Each of the 13 measured exports of torchvision, Hugging Face, PaddlePaddle and Keras models
+  imports with no operator refused and runs on CUDA. Over 100 updates the binary32 losses of an
+  imported ResNet-18 drift from PyTorch's by up to 0.059, which we haven't traced.
+  [ONNX import](https://github.com/lean-dojo/TorchLean/blob/main/docs/ONNX.md)
+- **Safetensors.** Safetensors files are read and written in Lean, bit for bit, with exact
+  conversions between dtypes. Name maps, written as data, load PyTorch state dictionaries, the
+  Hugging Face and Flax checkpoints of GPT-2, BERT and LLaMA and the MLX checkpoints of GPT-2 and
+  LLaMA into TorchLean models.
+  [Safetensors](https://github.com/lean-dojo/TorchLean/blob/main/docs/SAFETENSORS.md)
+- **CROWN through ReLU.** The backward CROWN pass relaxes each ReLU by CROWN's lines, the chord
+  above and the line of adaptive slope below, where it kept the ReLU's interval box. On ReLU MLPs
+  with 16 inputs, widths 8 to 256 and depths 1 to 16 at ε = 0.01, the summed output widths of full
+  CROWN (`Op.crownBoxes`) match a NumPy CROWN's to six decimal places, and at width 32 and depth 2
+  the sum is 12 times smaller than interval propagation's. At depth 32 the box is still sound but
+  1,700 times wider than NumPy's, which we haven't traced. `Op.outputBoxCROWN?` and the `crown`
+  algorithm of `trained.verify` run the same rule from interval boxes. `CROWN.Op.reluTerm_sound`
+  proves the rule, and the enclosure theorems of a real run keep their statements. At a supplied
+  point of the graph, `CROWN.Op.ProductEquation` now also asks each ReLU node for `max · 0` of its
+  input.
+  [CROWN](https://github.com/lean-dojo/TorchLean/blob/main/docs/CROWN.md)
+- **Deep CROWN queries.** `verify crown-query` rounds each chord slope down to a multiple of
+  2⁻⁶⁴, so the bit length of the bounds grows linearly with the depth instead of geometrically. A
+  chain of five hidden ReLU layers of width 16 is checked in 0.24 s instead of 31 s, and one of
+  eight in 0.43 s. `"slope_bits": null` keeps the slopes exact.
+- **Long recorded graphs.** The IR recorder keeps the ports of its typed graph (`IR.OpGraph`) as
+  a snoc list, one cell per value, and reads them by position from an array, where every step
+  copied the list of all ports before it. Recording a chain of 32,000 `tanh` operators takes
+  0.02 s and 95 MiB instead of 27 s and 15.4 GiB. `RecordState.ports` is now a `SnocList Port`:
+  its list is `ports.toList`, and `portArray` holds the same ports as an array.
+  [The recorded typed graph](https://github.com/lean-dojo/TorchLean/blob/main/docs/IR.md#the-recorded-typed-graph)
+- **Long typed graphs.** The typed graph of `autograd` keeps the shapes of its nodes as a snoc
+  list, one cell per node, and reads its contexts through arrays, where every node held a copy of
+  the shapes before it. `autograd.grad` of a chain of 32,000 `tanh` operators on 16 entries takes
+  0.52 s and 161 MiB instead of 35 s and 15.5 GiB, and a hand-written chain of 64 squaring nodes
+  elaborates in about 50,000 heartbeats, where one of 16 ran out of Lean's default budget. Typed
+  graphs are indexed by `SnocList Shape`: an index literal is `[a, b]ₛ`, and the graph after `ss`
+  is `ss.snoc τ`.
+  [The index of a typed graph](https://github.com/lean-dojo/TorchLean/blob/main/docs/AUTOGRAD.md#the-index-of-a-typed-graph)
+- **Elaboration of large terms.** Tensor literals of 16,384 entries, `nn.Sequential!` chains of
+  hundreds of layers and broadcasts at rank 32 now elaborate, `rearrange` does at rank 16, and the
+  `autograd` tactic proves derivatives of nested `sin`, `cos` and `tanh`.
+- **Kernel certificates.** `decide +kernel` builds a tensor from a function in one step per
+  entry, 16,384 entries in 3.6 s, and `List.nodup_of_nodupKeys` proves a written list distinct by
+  sorting one number per entry: the 256 names of a state dictionary in 7.4 s.
+  [Safetensors](https://github.com/lean-dojo/TorchLean/blob/main/docs/SAFETENSORS.md)
+- **Convolution initialization.** A convolution or transpose convolution without an explicit
+  initialization draws its kernel from Xavier uniform with PyTorch's fans of the weight shape,
+  instead of uniform on `[-0.1, 0.1]` at every width. The field is now `Conv.Config.weightInit?`.
+- **Off-policy targets on the device.** DDPG, TD3 and SAC compute their critic targets inside the
+  critic's objective, from the target networks where they are, so an update on CUDA reads nothing
+  back to the host. `OffPolicy.Autograd.criticObjectiveDef` now takes the policy, the actor, the
+  discount and the initial log-temperature, and `criticTargets` replaces `nextValues`.
+- **Device memory.** Two-pass attention on the CUDA tape keeps the softmax probabilities and not
+  the scaled scores, one `[rows, keys]` matrix per head, and a thread makes each CPU scalar operand
+  once per value and dtype and reuses it.
+- **Bits.** These operations now round differently from the previous release. Plain SGD on CUDA
+  rounds `lr · g` and then the difference, as its host definition does, where the fused update
+  rounded once. On CUDA the row sums of binary32 batch, group and instance normalization accumulate
+  in binary64 and are rounded once, so a channel of 2^20 equal entries now normalizes to zero, and
+  the rows of a batch-norm channel whose sums overflow add in the specification's order. Layers
+  that now run over the whole minibatch hand cuFFT and cuBLAS wider batches, whose kernels can add
+  in another order: the losses of a 1-D Burgers FNO move by 1 to 3 binary32 ulps from its eighth
+  update on. The transposed convolution on CUDA sums the kernel and bias gradients of its batch
+  with ATen's reduction. Grouped-query attention projects keys and values at the key-value width
+  and broadcasts them to the query heads, so its key and value weight gradients sum the query
+  heads' cotangents before the product with the input. Attention dropout scales each output entry
+  by `1 / (1 - p)` once, which keeps every product with the dropout mask exact, where it scaled each
+  kept probability. In a batch of scaled products where only some matrices are flagged, the others
+  keep their native result. CUDA casts integer data from 2^53 on to binary32, binary16 or bfloat16
+  with one rounding instead of two, GELU and SiLU give NaN at `-∞`, as PyTorch does, the largest
+  entry of a row that holds both signed zeros is `+0`, and a convolution without an explicit
+  initialization starts from Xavier uniform weights. DQN, DDPG, TD3 and SAC choose their actions
+  with the forward pass on the device, whose matrix products round in cuBLAS's order, and DDPG,
+  TD3 and SAC build their critic targets there too: 20,000 steps of SAC on Pendulum end at a
+  return of -121.94, where the previous release gave -121.87.
+  Otherwise, with deterministic algorithms, the runs we compared with the previous release (an
+  MLP, LeNet-5, ResNet-20, a CIFAR-10 ViT and GPT-2) give its bits, on one GPU and on several.
+  Copies between GPUs are exact, and a two-stage pipeline over two A100s (a matrix product and
+  ReLU, then a matrix product) gives the bytes of both stages on one.
+  The one difference we haven't traced: for a CIFAR-10 ViT of six blocks of width 192, the test
+  cross-entropy before the first update, a binary64 mean over 10,000 images, is 2.35291735841,
+  where the previous release gave 2.35291735842.
+- **API changes.** `Session.sgdStepCUDA` is replaced by `Session.entrywiseStepCUDA`,
+  `RL.DQN.polyakUpdate` by `ParamList.update` with `optim.Polyak.rule`, the one-hot
+  `nn.CausalTransformer.oneHot`, `nn.CausalTransformer.objective` and
+  `Data.CausalLM.oneHotSample` by the token-id models and `Trainer.objectiveDef`,
+  `nn.GATConv.adjacency` and `nn.GATConv.Config.mask` by `nn.Graph`, `BatchNorm.updateRunning` and
+  `BatchNorm.unbiasedVariance` by `BatchNorm.runningStatistics`, `nn.Mamba.Config.inputShape` by
+  `tokenShape`, `nn.Layer.MultiheadAttention.repeatHeads` by broadcasting the projected heads
+  (`expandHeads`), and `Tape.Outs.ofValues` by `Tape.Outs.positions`. The buffer operations
+  `gatherRows` and `scatterAddRows` are `gatherOuter` and `scatterAddOuter` with whole rows,
+  `scaledBmm` and `scaledProduct` are gone with the host guard, `LibTorch.flattenBoolMask` gives
+  way to `LibTorch.uploadMask`, and `LibTorch.Buffer.reindex` takes its row and column indices as
+  device buffers instead of `Array Nat`. GCN layers take an `nn.WeightedGraph`, and the attention
+  functionals take their masks as data references of the interpreter. Operator records are now
+  wire version 21, since masks are inputs of the graph and a cast records its source as an element
+  type, so captures in the previous wire format must be regenerated. The codec's `mask?`,
+  `maskEntries`, `castSourceCode` and `castSourceOfCode` are gone with their lemmas, and
+  `castSourceField` and `castSource?` replace the last two. The recurrent layers and the attention
+  theorems keep their statements at the old arguments. `KeepsSmooth.transformerEncoderLayer` and
+  `nn.Sequential.transformerEncoderLayer.vjp_eq_fderiv` take `0 < config.normEpsilon`, since the
+  epsilon is now the configuration's, and `normalizationEpsilon_pos` proves it for the default.
+  `CROWNQuery.reluBounds`, `VecBounds.relu` and `propagate` take the slope precision as their first
+  argument, and `none` gives the exact slopes they used before.
+
+  </div>
+</article>
 
 <article class="update-card" id="december-2026-release" markdown="1">
   <div class="update-date">December 2026</div>

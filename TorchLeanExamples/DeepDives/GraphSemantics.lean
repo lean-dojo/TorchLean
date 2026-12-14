@@ -199,12 +199,7 @@ def run : IO Unit := do
   IO.println "checker theorem: `TorchLean.CROWN.Box.checkContains_sound`"
 
 /-- Entry point. -/
-def main (args : List String) : IO Unit := do
-  let args := CLI.dropDashDash args
-  if CLI.isHelpRequested args then
-    IO.println usage
-    return
-  CLI.requireNoArgs "graph_semantics" args
-  run
+def main (args : List String) : IO Unit :=
+  CLI.runWithoutArgs "graph_semantics" usage run (CLI.dropDashDash args)
 
 end TorchLeanExamples.DeepDives.GraphSemantics

@@ -35,9 +35,6 @@ def exeName : String := "resnet"
 /-- Default JSON training-log path. -/
 def defaultLogPath : System.FilePath := Training.artifactPath "resnet"
 
-/-- Static minibatch size carried by the checked model shape. -/
-def batchSize : Nat := 1
-
 /-- CIFAR input channels. -/
 def inputChannels : Nat := RealData.cifarChannels
 
@@ -66,20 +63,16 @@ abbrev modelConfig : nn.ResNet.Config 2 :=
     stages := List.replicate 2 { first := convolution, second := convolution }
     classCount := RealData.cifarClasses }
 
-/-- Batched channel-first input type derived from `modelConfig`. -/
-abbrev inputShape : Shape := modelConfig.inputShape [batchSize]
-
-/-- One row of class logits per input sample, also derived from `modelConfig`. -/
-abbrev outputShape : Shape := modelConfig.outputShape [batchSize]
-
-/-- Residual classifier from the public model API. -/
-def model : nn.Builder (nn.Sequential inputShape outputShape) :=
-  nn.resnet modelConfig [batchSize]
+/-- Residual classifier from the public model API over a minibatch of `batch` channel-first images,
+one row of class logits per image. The command builds it at its `--batch-size`. -/
+def model (batch : Nat) :
+    nn.Builder (nn.Sequential (modelConfig.inputShape [batch]) (modelConfig.outputShape [batch])) :=
+  nn.resnet modelConfig [batch]
 
 /-- Train the residual classifier with Adam on one-hot cross-entropy over cropped CIFAR batches. -/
 def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
     IO Trainer.Report :=
-  RealData.trainCIFARClassifier batchSize cropHeight cropWidth exeName
+  RealData.trainCIFARClassifier cropHeight cropWidth exeName
     "ResNet CIFAR training" model runtime flags
     #[s!"spatial={cropHeight}x{cropWidth}", s!"hiddenChannels={hiddenChannels}"]
 

@@ -17,10 +17,11 @@ public import TorchLean.NN.LibTorch.BatchStep
 
 The eager trainer records each forward pass on a fresh tape, on the CPU or on CUDA as its
 session's options select; on CUDA each batch runs a CUDA batch step
-(`TorchLean.NN.LibTorch.BatchStep`). Native CUDA updates by SGD, Adam, AdamW, Muon and SOAP keep
-gradients and optimizer state on the device. Requested losses, state reads, Muon's squared norms
-and the products SOAP orders its bases by cross back to the host, and so does the summed gradient
-of every other optimizer, which updates there.
+(`TorchLean.NN.LibTorch.BatchStep`). Every library optimizer updates there with its state on the
+device (`optim.Native`): the entrywise rules (SGD, momentum SGD, AdaGrad, RMSProp, Adadelta, any
+`optim.Lanes.Rule`), Adam, AdamW, Muon and SOAP. Requested losses, state reads and the products
+SOAP orders its bases by cross back to the host, and so does the summed gradient of an optimizer
+without a device update, which updates there.
 
 Each recording of a sample runs in a profiler phase `forward`, each backward pass of the host
 gradients in `backward`, and the reset after a recording in `finish` (`Profiler.stage`); the CUDA
@@ -59,14 +60,14 @@ private def RefList.gradsOfMapCUDA {α : Type} [Storage α] [Context α]
             s!"got {gradient.shape})"
 
 /-- Hand `visit` the CUDA optimizer state as `ScalarTrainer.OptimizerStateReader.forValues?` orders
-it: Adam's and AdamW's moments, Muon's momentum buffers and SOAP's moments, statistics and bases,
-each map by slot, then one array of every Adam and SOAP slot's step count and two bias-correction
-powers, the values the next update reads. A step count is converted with `Nat.toFloat`, exact up to
-$2^{53}$.
+it: Adam's and AdamW's moments, Muon's momentum buffers, SOAP's moments, statistics and bases and
+an entrywise rule's state tensors, each map by slot, then one array of every Adam and SOAP slot's
+step count and two bias-correction powers, the values the next update reads. A step count is
+converted with `Nat.toFloat`, exact up to $2^{53}$.
 -/
 private def forCUDAOptimizerValues (adam : Session.CUDAAdamState)
     (muon : Session.CUDAMuonState) (soap : Session.CUDASOAPState)
-    (visit : FloatArray → IO Unit) : IO Unit := do
+    (entrywise : Session.CUDAEntrywiseState) (visit : FloatArray → IO Unit) : IO Unit := do
   let download := LibTorch.Buffer.toFloatArrayIO
   let mut counts := FloatArray.emptyWithCapacity 0
   for (_, entry) in Session.bySlot adam do
@@ -81,6 +82,9 @@ private def forCUDAOptimizerValues (adam : Session.CUDAAdamState)
         entry.leftBasis, entry.rightBasis] do
       if let some buffer := buffer? then visit (← download buffer)
     counts := ((counts.push entry.stepCount.toFloat).push entry.powers.1).push entry.powers.2
+  for (_, tensors) in Session.bySlot entrywise do
+    for buffer in tensors do
+      visit (← download buffer)
   visit counts
 
 /-- Construct the eager CPU or CUDA backend for a scalar trainer. On CUDA, `step` runs each batch
@@ -88,10 +92,10 @@ step (`ScalarTrainer.BatchStep`): by default the trainer's own, `ScalarTrainer.s
 made here, once (`BatchStep.init`), its `checkpoint` runs before the optimizer state is saved,
 loaded or read back, and its `reset` when the trainer starts a fresh optimizer history.
 
-A step that fails puts back the state from before it and rethrows: the parameters and buffers,
-the random counter, the update path, the optimizer history, whether a forward has updated buffers
-(`Session.noteBufferUpdate`), the buffers, flag and random counter that each
-`StepContext.record` found, and the parameters and histories the step updated with
+A step that fails puts back the state from before it and rethrows: the parameters and buffers, the
+random counter, the update path, the optimizer history, whether a forward has handed a buffer update
+to a sink in a replay region (`Session.noteBufferUpdate`), the buffers, flag and random counter that
+each `StepContext.record` found, and the parameters and histories the step updated with
 `StepContext.updateOn`. Nothing is copied, and no buffer put back has been released: the updates
 replace the values they change and release none of them (`Session.applyAdamUpdateCUDA`), and only
 a reset of the optimizer history or an install of a saved one releases the buffers it replaces,
@@ -145,7 +149,8 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
       let lossWithData :=
         CurriedRef.uncurry (ss := paramShapes ++ inputShapes) eagerLoss arguments
       let lossRef ←
-        CurriedRef.uncurry (Ref := (Tensor δ ·)) (ss := dataInputShapes) lossWithData dataInputs
+        CurriedRef.uncurry (Ref := Session.Data α δ) (ss := dataInputShapes) lossWithData
+          (Pack.map (fun x => Session.Data.host x) dataInputs)
       pure (lossRef, parameterRefs)) |>.run session
   let recordLoss := recordOn session parameters
   -- The replays of the CUDA batch step, when the run asks for them.
@@ -184,8 +189,9 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
       (optimizer : optim.Native α) (gradients : LibTorch.Tape.SparseGradMap) : IO Unit := do
     useOptimizerPath .native
     match optimizer with
-    | .sgd lr =>
-      Session.sgdStepCUDA (α := α) session lr gradients
+    | .entrywise rule =>
+      Session.entrywiseStepCUDA (α := α) session state.entrywiseRule state.entrywise rule
+        gradients
     | .adam lr beta1 beta2 eps =>
       Session.adamStepCUDA (α := α) session
         state.adamConfig state.adam lr beta1 beta2 eps gradients
@@ -211,7 +217,8 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
   -- `saveStep`, so restoring a save taken around a step undoes these changes too.
   let journal ← IO.mkRef (pure () : IO Unit)
   -- Save everything a step can change: the parameters and buffers, the random counter, the
-  -- update path, the device optimizer's history and whether a forward has updated buffers, plus
+  -- update path, the device optimizer's history and whether a forward has handed a buffer update
+  -- to a sink in a replay region, plus
   -- whatever the journal records after this point.
   let saveStep : IO (IO Unit) := do
     journal.set (pure ())
@@ -353,6 +360,8 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
       optimizerState.adamConfig.set none
       optimizerState.muon.set Std.HashMap.emptyWithCapacity
       optimizerState.soap.set Std.HashMap.emptyWithCapacity
+      optimizerState.entrywiseRule.set none
+      optimizerState.entrywise.set Std.HashMap.emptyWithCapacity
       optimizerPathRef.set none
       Session.releaseAdam previous
   let optimizerStateReader? : Option ScalarTrainer.OptimizerStateReader :=
@@ -360,7 +369,7 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
         { forValues? := some fun visit => do
             step.checkpoint stepState
             forCUDAOptimizerValues (← optimizerState.adam.get) (← optimizerState.muon.get)
-              (← optimizerState.soap.get) visit }
+              (← optimizerState.soap.get) (← optimizerState.entrywise.get) visit }
   -- What a run checkpoint holds of this backend, on the host and on CUDA: the random counter,
   -- the update path and the device history. The step's `checkpoint` runs first, as before the
   -- optimizer state is saved or loaded.

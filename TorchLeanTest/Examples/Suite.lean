@@ -17,11 +17,10 @@ public import TorchLeanTest.Examples.Operators
 # The example models
 
 The checks of `families` train example models of `TorchLeanExamples`, grouped by family, on the
-host, where each must learn. Every model but the physics-informed network gives a CUDA check, which
-repeats its training or its first updates on CUDA, from the same initial parameters, against the
-host run. The main suite runs every family with the rest of its checks (`Harness.runChecks`);
-`nn_tests_suite examples` runs them alone, and `nn_tests_suite examples <family> …` only the named
-families.
+host, where each must learn. Every model gives a CUDA check, which repeats its training or its
+first updates on CUDA, from the same initial parameters, against the host run. The main suite runs
+every family with the rest of its checks (`Harness.runChecks`); `nn_tests_suite examples` runs them
+alone, and `nn_tests_suite examples <family> …` only the named families.
 -/
 
 @[expose] public section

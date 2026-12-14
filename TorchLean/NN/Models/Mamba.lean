@@ -12,8 +12,8 @@ public import TorchLean.NN.Builder
 /-!
 # Mamba Models
 
-`Mamba.Config` and `Mamba.languageModel` define a selective Mamba-1 language model over one-hot
-tokens.
+`Mamba.Config` and `Mamba.languageModel` define a selective Mamba-1 language model over token ids
+(`nn.IndexedModel`): a token embedding, the Mamba layers and a vocabulary projection.
 
 Each recurrent layer uses causal depthwise convolution, input-dependent time steps and B/C vectors,
 learned negative state rates and a gated readout, all built from the generic differentiable
@@ -21,9 +21,9 @@ operations that CPU and CUDA execution share.
 
 We stack the layers by hand. Gu and Dao repeat the Mamba block "interleaved with standard
 normalization and residual connections" (Section 3.4), and `languageModel` composes the blocks with
-neither, so each layer reads the previous layer's output directly. The first layer's `xProj` or
-`zProj` applied to a one-hot token is one column of that matrix, so the two double as the token
-embedding.
+neither, so each layer reads the previous layer's output directly. The tokens enter through an
+embedding table of the first layer's width (`nn.embedded`), as in the authors' `MambaLMHeadModel`,
+so a batch of token ids is read as indices and never as one-hot rows.
 `expansion := 2` is their fixed `E = 2` (Section 3.4), `stateWidth := 16` is the `N = 16` of
 Section 4.5, and `kernelWidth := 4` is `d_conv = 4` in the authors' `mamba_simple.py`. The layer
 starts its rates at `1, ..., stateWidth`, which puts the paper's `A` at the S4D-Real `−(n + 1)` of
@@ -48,11 +48,12 @@ open TorchLean.Tensor
 namespace nn
 namespace Mamba
 
-/-- Configuration for the trainable one-hot-token Mamba language model. -/
+/-- Configuration for the trainable Mamba language model over token ids. -/
 structure Config where
   /-- Number of token categories accepted and predicted at each sequence position. -/
   vocabularySize : Nat
-  /-- Feature widths of the Mamba layers. An empty list builds only the vocabulary projection. -/
+  /-- Feature widths of the Mamba layers. The token embedding has the first one; an empty list
+  builds an embedding of the vocabulary's width and the vocabulary projection. -/
   modelWidths : List Nat := []
   /-- Expanded channels per model feature in the convolution and recurrent path. -/
   expansion : Nat := 2
@@ -82,10 +83,15 @@ def validate (config : Config) (sequenceLength : Nat) : Except String Unit := do
   unless config.modelWidths.isEmpty do
     config.options.validate
 
-/-- One-hot input shape `batchShape × sequenceLength × vocabularySize`. -/
-abbrev inputShape (config : Config) (sequenceLength : Nat)
+/-- Token shape `batchShape × sequenceLength`, the shape of the token ids. -/
+abbrev tokenShape (_config : Config) (sequenceLength : Nat)
     (batchShape : Shape := []) : Shape :=
-  batchShape ++ [sequenceLength, config.vocabularySize]
+  batchShape ++ [sequenceLength]
+
+/-- The width of the token embedding: the first layer's width, the vocabulary size without
+layers. -/
+def embeddingWidth (config : Config) : Nat :=
+  config.modelWidths.headD config.vocabularySize
 
 /-- Logit output shape `batchShape × sequenceLength × vocabularySize`. -/
 abbrev outputShape (config : Config) (sequenceLength : Nat)
@@ -95,38 +101,48 @@ abbrev outputShape (config : Config) (sequenceLength : Nat)
 end Config
 
 /--
-Trainable selective Mamba-1 language model over one-hot token inputs.
+Trainable selective Mamba-1 language model over token ids.
 
-The layers map each `vocabularySize`-wide token through `modelWidths` in order, and a final affine
-map produces vocabulary logits at every position. Each layer's internal width is
-`expansion * modelWidth`.
-Every sequence starts with zero hidden state and empty convolution history. Each batch element has
-its own recurrence while sharing the eleven tensors per Mamba layer and the vocabulary projection.
-With no Mamba layers, the projection accepts empty sequences and ignores the unused core options.
+The token ids, `Fin vocabularySize` entries of shape `batchShape × sequenceLength`, are looked up in
+an embedding table of the first layer's width (`Config.embeddingWidth`), whose initialization is
+`torch.nn.Embedding`'s standard normal. The layers map the embeddings through `modelWidths` in
+order, and a final affine map produces vocabulary logits at every position. Each layer's internal
+width is `expansion * modelWidth`. Every sequence starts with zero hidden state and empty
+convolution history. Each batch element has its own recurrence while sharing the eleven tensors per
+Mamba layer and the vocabulary projection. With no Mamba layers, the projection reads the
+embeddings directly.
 
 The time-step projection is a dense matrix, `dtProj` of `TorchLean.Mamba.Parameters`. The usual
 Mamba checkpoint stores two low-rank factors, and over the reals their product gives the same
 forward map here, but training a dense matrix is a different parameterization. `TorchLean.Mamba.run`
 takes and returns the state and convolution history for streaming computations.
+
+Example:
+```lean
+-- Two windows of eight tokens over 16 tokens, one Mamba layer of width 4.
+def model : nn.Builder (nn.IndexedModel [2, 8] [2, 8, 16] (Fin 16)) :=
+  nn.Mamba.languageModel { vocabularySize := 16, modelWidths := [4] } 8 (batchShape := [2])
+```
 -/
 def languageModel (config : Config) (sequenceLength : Nat) (batchShape : Shape := []) :
     nn.Builder
-      (nn.Sequential
-        (config.inputShape sequenceLength batchShape)
-        (config.outputShape sequenceLength batchShape)) := by
-  match config.validate sequenceLength with
-  | .error message =>
-      exact pure <| nn.Sequential.invalid
-        (config.inputShape sequenceLength batchShape)
+      (nn.IndexedModel
+        (config.tokenShape sequenceLength batchShape)
         (config.outputShape sequenceLength batchShape)
-        "Mamba.languageModel" message
+        (Fin config.vocabularySize)) :=
+  match config.validate sequenceLength with
+  | .error message => pure (nn.Model.invalid "Mamba.languageModel" message)
   | .ok () =>
-      exact Recurrent.stack batchShape sequenceLength config.vocabularySize
-        (fun inputWidth modelWidth => by
-          simpa only [← List.append_cons] using
-            (nn.mamba sequenceLength inputWidth modelWidth
-              (batchShape := batchShape) (options := config.options)))
-        config.vocabularySize config.modelWidths
+      nn.embedded config.vocabularySize config.embeddingWidth
+        (config.tokenShape sequenceLength batchShape)
+        (by
+          simpa only [Config.tokenShape, List.append_assoc, List.cons_append, List.nil_append] using
+            Recurrent.stack batchShape sequenceLength config.vocabularySize
+              (fun inputWidth modelWidth => by
+                simpa only [← List.append_cons] using
+                  (nn.mamba sequenceLength inputWidth modelWidth
+                    (batchShape := batchShape) (options := config.options)))
+              config.embeddingWidth config.modelWidths)
 
 end Mamba
 end nn

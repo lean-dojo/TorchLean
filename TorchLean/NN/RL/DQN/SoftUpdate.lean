@@ -7,13 +7,14 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.DQN
+public import TorchLean.NN.Optimizer.Update
 public import TorchLean.Tensor.Context.Real
 
 /-!
 # DQN Runtime Algebra Proofs
 
 Algebraic facts about the DQN runtime helpers, chiefly the soft target-network update
-`updateTarget tau online target = tau * online + (1 - tau) * target`. The helper asks only for
+`updateTarget tau online target = online * tau + target * (1 - tau)`. The helper asks only for
 `One`, `Add`, `Sub` and `Mul`, with no laws, and floating-point arithmetic is not a ring, so the
 identities are stated over `ℝ`.
 
@@ -21,8 +22,10 @@ We proved them by hand, with `simp`, `ring` and `linarith` after unfolding `upda
 Against a fixed online value, `updateTarget_sub_target` leaves `1 - tau` of the gap after each
 update, so at `tau = 0.001` half of it is gone after 693 updates (0.999^693 ≈ 0.4999). For
 `0 ≤ tau ≤ 1` the update is a convex combination and stays between the online and target values
-(`min_le_updateTarget`, `updateTarget_le_max`), so `polyakUpdate` keeps every target parameter
-between its old value and the online one.
+(`min_le_updateTarget`, `updateTarget_le_max`), so Polyak averaging keeps every target parameter
+between its old value and the online one. `polyakRule_tensor` states that the host step of
+`optim.Polyak.rule`, the rule the agents run over their parameter lists, is `updateTarget` at every
+entry, at every scalar type.
 
 References:
 - Mnih et al., "Human-level control through deep reinforcement learning" (2015), Nature
@@ -82,6 +85,19 @@ theorem updateTarget_le_max {tau : ℝ} (h0 : 0 ≤ tau) (h1 : tau ≤ 1) (onlin
   have hTarget := mul_le_mul_of_nonneg_left (le_max_right online target) (sub_nonneg.2 h1)
   unfold RL.DQN.updateTarget
   linarith
+
+/-- The host step of Polyak averaging (`optim.Polyak.rule` at `optim.Lanes.tensor`), with the
+average in the parameter position and the followed value in the gradient position, is
+`updateTarget tau` at every entry, at every scalar type. -/
+theorem polyakRule_tensor {α : Type} [Storage α] [Context α] {s : Shape} (tau : α)
+    (noState : Fin 0 → Tensor α s) (target online : Tensor α s) :
+    ((optim.Polyak.rule (T := Tensor α s) tau).step (optim.Lanes.tensor s) noState target
+        online).2 =
+      Tensor.zipWith (RL.DQN.updateTarget tau) online target := by
+  refine Tensor.ext fun i => ?_
+  show Tensor.zipWith (· + ·) (Tensor.map (fun x => x * tau) online)
+      (Tensor.map (fun x => x * ((1 : α) - tau)) target) i = _
+  simp [RL.DQN.updateTarget]
 
 end DQN
 end RL

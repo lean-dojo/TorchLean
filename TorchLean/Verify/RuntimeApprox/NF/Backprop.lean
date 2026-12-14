@@ -49,7 +49,7 @@ The theorem composes the node-local approximation bounds with the NF context-add
 seed. Its premises are the input and seed approximations within `epsIn` and `epsSeed` and the
 premises of the node bounds (`RuntimeApprox.evalPremises`, `RuntimeApprox.backpropPremises`).
 -/
-theorem backprop_approx {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA} {Γ : List Shape} {ss : List Shape}
+theorem backprop_approx {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA} {Γ : List Shape} {ss : SnocList Shape}
     (g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss) :
     ∀ (xS : TensorPack ℝ Γ) (xR : TensorPack R Γ) (epsIn : RuntimeApprox.ErrorBounds Γ)
       (seedS : TensorPack ℝ (Γ ++ ss))

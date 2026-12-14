@@ -260,7 +260,7 @@ def invalid {ins dataIns : List Shape} {β : Type} [Storage β] {τ : Shape}
       (β := CurriedRef (fun s => Ops.DataRef (m := m) (α := α) β s) dataIns
         (m (Ref (m := m) (α := α) τ)))
       fun _ => CurriedRef.curry (Ref := fun s => Ops.DataRef (m := m) (α := α) β s)
-        (ss := dataIns) fun _ => Ops.const (m := m) (α := α) (Tensor.zeros τ)
+        (ss := dataIns) fun _ => nn.functional.full (m := m) (α := α) τ 0
 
 /--
 Run the sequential model `rest` on the output of `first`, a model with the inputs and the input

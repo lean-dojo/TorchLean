@@ -44,7 +44,7 @@ namespace TorchLean.IR
 def Node.tag : Node → String
   | .input .. => "input"
   | .const _ => "const"
-  | .op o _ => (Op.encode o).tag
+  | .op o _ => o.2.2.tag
 
 /-- A reference as its node id, followed by the output's position when it is not the first. -/
 def Ref.pretty (r : Ref) : String :=

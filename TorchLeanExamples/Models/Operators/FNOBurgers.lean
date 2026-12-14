@@ -285,6 +285,7 @@ def train
     (runtime : Session.Config)
     (config : Options) :
     IO Unit := do
+  CLI.Training.RunOptions.requireBatch exeName config.training.toRunOptions 1
   -- Load the train/test arrays once, then keep the runtime loop purely over typed samples.
   let data ← load config
   let evaluation ← prepare config data

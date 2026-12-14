@@ -8,6 +8,7 @@ import Lean
 import TorchLean.CUDA.Kernel.Emit.Source
 import TorchLean.CUDA.Kernel.Map
 import TorchLean.NN.Attention.Adjoint
+import TorchLean.NN.Attention.KVCache
 import TorchLean.NN.Attention.PermutationEquivariance
 import TorchLean.NN.Backend.Graph.Soundness
 import TorchLean.NN.Backend.Session

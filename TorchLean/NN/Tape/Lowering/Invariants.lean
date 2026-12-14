@@ -38,7 +38,7 @@ lowered tape the dense reverse loop runs every node's VJP and drops no contribut
 -/
 theorem GraphData.all_requiresGrad_toTape {α : Type} {Δ : Type}
     [Storage α]
-    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss)
     (x : TensorPack α Γ)
     (d : Δ) :
     ((toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d).1.nodes.all (fun n =>
@@ -59,7 +59,7 @@ theorem GraphData.all_requiresGrad_toTape {α : Type} {Δ : Type}
 indexing: every node of the lowered tape has `requiresGrad = true`. -/
 theorem GraphData.requiresGrad_toTape {α : Type} {Δ : Type}
     [Storage α]
-    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss)
     (x : TensorPack α Γ)
     (d : Δ) :
     let t := (toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d).1

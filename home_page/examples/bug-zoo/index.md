@@ -42,6 +42,9 @@ and
 [`RoPEPosition.lean`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/BugZoo/RoPEPosition.lean)
 proves that appending a token puts the supplied position, by default the next one, in the last
 slot. The cache update and the position schedule are stated separately from the generation loop.
+For the attention core, `Attention.scaledDotProductAttention_step` in
+`TorchLean.NN.Attention.KVCache` proves that cached attention gives the rows of the full causal
+attention.
 
 ## Data, Batches, and Normalization
 

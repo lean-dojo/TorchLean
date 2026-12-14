@@ -690,6 +690,61 @@ for the three examples. Other permutations of the values also preserve shape, so
 comparison is useful for square and non-square parameters alike. Attention blocks have many square
 projections, such as the four `[2, 2]` matrices of this encoder.
 
+# Safetensors Files And Other Frameworks' Names
+
+A state can also travel as a safetensors file, the format of `safetensors.torch.save_file`,
+`safetensors.flax`, Candle, Burn and MLX, and of the weights on the Hugging Face Hub. TorchLean
+reads and writes it in Lean, with no Python:
+{src "TorchLean/NN/Checkpoint/Safetensors.lean"}[`Checkpoint.Safetensors`] parses the header,
+checks what the format forbids (overlapping or out-of-range offsets, a byte range of another size
+than the shape's, a header that is not the format's JSON, a name twice) and proves the round trip
+for every valid file whose header fits the format's limit: `decode (encode f) = .ok f`. The tensors
+of a state signature go in and out
+of a file by name with `Checkpoint.Safetensors.fromState` and `toState`, whose round trip
+`toState_fromState` is proved like `PyTorch.loadStateDict_stateDict`, and an `F32` tensor reads
+into a `Float` state by an exact conversion. {ref "safetensors-name-maps"}[Name maps] are the
+second half.
+
+## Name Maps
+%%%
+tag := "safetensors-name-maps"
+%%%
+
+A Hugging Face checkpoint names its tensors by its own modules, and stores some in another layout:
+GPT-2 keeps the query, key and value projections in one `Conv1D` weight of shape `[in, 3 * out]`,
+and its position table has 1024 rows. A
+{src "TorchLean/NN/PyTorch/Import/Names.lean"}[`Checkpoint.Safetensors.NameMap`] says, for each
+tensor of the TorchLean state in order, which names of the file hold it and which steps turn the
+file's tensor into TorchLean's: `.chunk 1 3 0` then `.transpose` for the query weight, `.crop 0` for
+the position table, `.riffle 0 64 2` for the rows of a LLaMA query head in Hugging Face's rotary
+layout. The maps are data: each architecture lists its tensors once, by kind and module path
+({src "TorchLean/NN/PyTorch/Import/Conventions.lean"}[`NameMap.Architecture`]), and each convention
+(`huggingface`, `flax`, `mlx`) is one naming rule that renders any architecture's map
+(`NameMap.lookup`). One mechanism reads them: `NameMap.read` fills any model's state, `NameMap.file`
+writes a state as the file that convention's library loads, two slots of one tensor (a tied output
+projection) having to agree, and over the file the state was read from it writes the rows of a
+cropped table back as they were: each tensor in the dtype asked for, if any, else each tensor it
+starts from the file's in that file's dtype when it holds the state's elements exactly, else in the
+state's. Every convention ignores the buffers a module derives from its configuration (causal
+masks, rotary frequencies) and the tied aliases of its parameters on reading, and does not write
+them, so an unchanged state saves the file bit for bit when the file holds none of them, and
+otherwise every tensor but those. For a plain map (no step, no mirror, no zero slot, no name written
+twice), such as a module's `state_dict()` names (`NameMap.pytorch names`), reading back what it
+writes gives the state, for every scalar type with a safetensors dtype (`NameMap.read_file`, for a
+write with no file to write over); the conventions' maps with at least one block have steps and are
+tested, not proved, and so are saves over a file.
+
+The example command reads a Hugging Face model directory into TorchLean's GPT-2, BERT or LLaMA and
+writes the logits as a safetensors file:
+
+```terminal
+scripts/lake.sh -Kcuda=true exe torchlean safetensors gpt2 path/to/gpt2 \
+  --tokens 464,3139,286,4881,318 --device cuda --out logits.safetensors
+```
+
+The {src "docs/SAFETENSORS.md"}[safetensors reference] lists the steps, the tables and what was
+checked against PyTorch, JAX, `transformers`, Candle and MLX.
+
 # Captured Computations
 
 TorchLean's common IR describes tensor programs, not only neural networks. An ordinary tensor

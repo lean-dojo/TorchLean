@@ -293,7 +293,7 @@ def sgdLaw : (options : optim.SGD.Options α) → (sgd options).StepLaw
         nextParameters := fun (state : optim.SGD.State α _) parameters gradients =>
           Tensor.ofCoordFn fun i => parameters i - gradients i * state.lr
         update_eq := fun state parameters gradients => by
-          simp only [sgd, optim.SGD.update]
+          simp only [sgd, optim.SGD.update, optim.SGD.step]
           congr 1
           apply Tensor.ext
           simp [Tensor.scale] }
@@ -306,9 +306,8 @@ def sgdLaw : (options : optim.SGD.Options α) → (sgd options).StepLaw
           Tensor.ofCoordFn fun i =>
             parameters i - (state.momentumBuffer i * state.momentum + gradients i) * state.lr
         update_eq := fun state parameters gradients => by
-          simp only [sgd, optim.MomentumSGD.update]
-          congr 2 <;> apply Tensor.ext <;>
-            simp [Tensor.scale, optim.Optimizer.updateMomentumBuffer] }
+          simp only [sgd, optim.MomentumSGD.update, optim.MomentumSGD.step]
+          congr 2 <;> apply Tensor.ext <;> simp [Tensor.scale] }
 
 end optim.TensorOptimizer
 
@@ -332,7 +331,9 @@ theorem update_parameters_eq_sgd {s : Shape}
     (update state parameters gradients).parameters =
       ((optim.TensorOptimizer.sgd { lr := state.lr, momentum := some state.momentum }).update
         state.toState parameters gradients).parameters := by
-  simp [update, lookahead, hplain, optim.TensorOptimizer.sgd, optim.MomentumSGD.update, happly]
+  simp only [updateMomentumBuffer] at happly
+  simp [update, lookahead, hplain, optim.TensorOptimizer.sgd, optim.MomentumSGD.update,
+    optim.MomentumSGD.step, updateMomentumBuffer, happly]
 
 /--
 Initialized version of `update_parameters_eq_sgd`: from `init`, the first Muon step moves the

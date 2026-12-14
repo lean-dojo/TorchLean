@@ -53,7 +53,7 @@ A step is an object with exactly one key, which names its form:
   time, PyTorch's `_assert_scalar`.
 
 An operator record `R` is the operator's wire record (`Op.encode`) in the JSON that `ofOpRecord`
-writes, `{"version": 20, "tag": ..., "fields": [...]}`, where 20 is `Op.Wire.formatVersion` and each
+writes, `{"version": 21, "tag": ..., "fields": [...]}`, where 21 is `Op.Wire.formatVersion` and each
 field is a one-key object naming its form (`opField` and `ofOpField`). A declared type `T` is
 `{"port": P, "scalar": D}`. A port is `{"value": [2, 3]}` (or `frozen`, `detached`, `bool`) with its
 shape, `{"index": {"bounds": [4], "shape": [2]}}` or
@@ -150,11 +150,10 @@ def ofReduceOrder : ReduceOrder → Json
 
 /-- One field of a registered operator's codec record, from an object with exactly one key, the
 field's form: `{"shape": [2, 3]}`, `{"shapes": [[2], []]}`, `{"nat": 1}`, `{"nats": [0, 2]}`,
-`{"pairs": [[0, 1]]}`, `{"bool": true}`, `{"mask": null}` or `{"mask": [true, false]}`,
-`{"name": "relu"}`, `{"element": "scalar"}`, `{"element": "bool"}` or
-`{"element": {"integer": {"signed": true, "width": 32}}}`, and `{"order": "leftFold"}` or any
-other order `reduceOrder` reads, such as `{"order": {"blocked": 4}}` or
-`{"order": ["split", 32, "pairwise", "leftFold"]}`. -/
+`{"pairs": [[0, 1]]}`, `{"bool": true}`, `{"name": "relu"}`, `{"element": "scalar"}`, `{"element":
+"bool"}` or `{"element": {"integer": {"signed": true, "width": 32}}}`, and `{"order": "leftFold"}`
+or any other order `reduceOrder` reads, such as `{"order": {"blocked": 4}}` or `{"order": ["split",
+32, "pairwise", "leftFold"]}`. -/
 def opField (json : Json) : Except String Op.Wire.Field := do
   let [(form, value)] := (← object "op field" json).toList
     | throw s!"IR import: an operator field has exactly one key, its form, not {json.compress}"
@@ -172,12 +171,6 @@ def opField (json : Json) : Except String Op.Wire.Field := do
   | "bool" =>
       let .bool b := value | typeError "op field" "Boolean" value
       return .bool b
-  | "mask" =>
-      if value matches .null then return .mask none
-      let bits ← (← array "op field" value).mapM fun bit => do
-        let .bool b := bit | typeError "op field" "Boolean" bit
-        pure b
-      return .mask (some bits)
   | "name" => return .name (← string "op field" value)
   | "element" =>
       match value with
@@ -201,8 +194,6 @@ def ofOpField : Op.Wire.Field → Json
   | .nats value => Json.mkObj [("nats", toJson value)]
   | .pairs value => Json.mkObj [("pairs", toJson (value.map fun (i, j) => [i, j]))]
   | .bool value => Json.mkObj [("bool", toJson value)]
-  | .mask none => Json.mkObj [("mask", Json.null)]
-  | .mask (some value) => Json.mkObj [("mask", toJson value)]
   | .name value => Json.mkObj [("name", toJson value)]
   | .element .scalar => Json.mkObj [("element", "scalar")]
   | .element .bool => Json.mkObj [("element", "bool")]
@@ -210,7 +201,7 @@ def ofOpField : Op.Wire.Field → Json
       Json.mkObj [("signed", toJson signed), ("width", toJson width)])])]
   | .order order => Json.mkObj [("order", ofReduceOrder order)]
 
-/-- A registered operator's codec record, `{"version": 20, "tag": "argmax", "fields": [...]}`. -/
+/-- A registered operator's codec record, `{"version": 21, "tag": "argmax", "fields": [...]}`. -/
 def opRecord (json : Json) : Except String Op.Wire := do
   let o ← object "op" json
   let version ← nat "op.version" (← field "op" "version" o)
@@ -265,12 +256,6 @@ theorem opField_shapes (l : List Shape) : opField (ofOpField (.shapes l)) = .ok 
     funext (shape_toJson _), List.mapM_pure]
   simp [Functor.map, Except.map, pure, Except.pure]
 
-/-- An absent mask reads back. -/
-theorem opField_maskNone : opField (ofOpField (.mask none)) = .ok (.mask none) := by
-  unfold opField
-  simp only [ofOpField, Json.mkObj, object, toList_ofList_singleton, bind, Except.bind]
-  rfl
-
 /-- A field of pairs reads back. -/
 theorem opField_pairs (l : List (Nat × Nat)) :
     opField (ofOpField (.pairs l)) = .ok (.pairs l) := by
@@ -283,19 +268,6 @@ theorem opField_pairs (l : List (Nat × Nat)) :
   · simp [Functor.map, Except.map, pure, Except.pure]
   · rw [Function.comp_apply, Function.comp_apply, toJson_list]
     rfl
-
-/-- A mask reads back. -/
-theorem opField_maskSome (a : Array Bool) :
-    opField (ofOpField (.mask (some a))) = .ok (.mask (some a)) := by
-  unfold opField
-  rcases a with ⟨l⟩
-  have ha : toJson (Array.mk l) = Json.arr (l.map toJson).toArray := by
-    simp [toJson, Lean.Array.toJson]
-  simp only [ofOpField, Json.mkObj, object, toList_ofList_singleton, bind, Except.bind, ha,
-    array, List.mapM_toArray, List.mapM_map]
-  rw [congrArg (List.mapM · l) (funext fun x => (?_ : _ = pure x)), List.mapM_pure]
-  · simp [Functor.map, Except.map, pure, Except.pure]
-  · cases x <;> rfl
 
 /-- An element field reads back. -/
 theorem opField_element (e : Op.Element) :
@@ -386,10 +358,6 @@ theorem opField_ofOpField (f : Op.Wire.Field) : opField (ofOpField f) = .ok f :=
   | nats l => exact opField_nats l
   | pairs l => exact opField_pairs l
   | bool b => exact opField_bool b
-  | mask m =>
-      cases m with
-      | none => exact opField_maskNone
-      | some a => exact opField_maskSome a
   | name s => exact opField_name s
   | element e => exact opField_element e
   | order o => exact opField_order o

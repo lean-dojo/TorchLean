@@ -99,10 +99,10 @@ tensor whose entries are indices below the extent of that axis. `select` is PyTo
 `torch.where`, with its condition at a Boolean port, and the ports of its data are those of its
 element argument (see Ports And Element Sorts below). At its defaults `clamp` takes both
 bounds as frozen scalars, so the ports after its input reduce to `[Port.frozen [], Port.frozen []]`;
-`Op.clamp .both .tensor` takes them as values of the input's shape, which receive gradients as in
-`torch.clamp`. An operator value doesn't know the scalar type, so a scalar attribute such as an
-epsilon, a slope or a frozen clamp bound travels as data, at a port that never receives a
-gradient.
+`Op.clamp .both .tensor` takes them as values of the input's shape, which receive the rest of the
+gradient by the tie rule (`Tensor.ClampTies`). An operator value doesn't
+know the scalar type, so a scalar attribute such as an epsilon, a slope or a frozen clamp bound
+travels as data, at a port that never receives a gradient.
 
 The table has {opCount}[] constructors, one for each operator. Operators that share a shape rule
 are separate constructors when they compute different functions: `Op.maximum` returns the IEEE
@@ -325,21 +325,24 @@ bundles these ten capabilities, found by instance synthesis. An operator that ne
 capability has no rule at that scalar:
 
 ```lean (name := regCapabilities)
--- Float has the integral roundings and the inverse
--- trigonometric functions, but no error function.
+-- Float has the integral roundings, the inverse
+-- trigonometric functions and FloatLib's error function,
+-- but no cube root.
 #eval ((Op.rule? (α := Float) (Op.floor (s := [2]))).isSome,
   (Op.rule? (α := Float) (Op.atan2 (s := [2]))).isSome,
-  (Op.rule? (α := Float) (Op.erf (s := [2]))).isSome)
+  (Op.rule? (α := Float) (Op.erf (s := [2]))).isSome,
+  (Op.rule? (α := Float) (Op.cbrt (s := [2]))).isSome)
 ```
 
 ```leanOutput regCapabilities (whitespace := lax)
-(true, true, false)
+(true, true, true, false)
 ```
 
-For `erf` at `Float`, the table returns `none` instead of substituting an approximation. `Float`
-has `Rounding`, `InverseTrig` and `FMA` but no `Erf`, `Cbrt`, `NextAfter`, `Bits`, `Special`,
-`Frexp` or `ComplexFunctions`. The configured binary formats of FloatLib have every capability but
-`Erf` and `Special`, and `Frexp` only in an IEEE format whose exponent bias is at least two and
+For `cbrt` at `Float`, the table returns `none` instead of substituting an approximation. `Float`
+has `Rounding`, `InverseTrig`, `FMA` and `Erf` (FloatLib's `Model.erf` at the binary64 value of the
+word) but no `Cbrt`, `NextAfter`, `Bits`, `Special`, `Frexp` or `ComplexFunctions`. The configured
+binary formats of FloatLib have every capability but `Special`, and `Frexp` only in an IEEE format
+whose exponent bias is at least two and
 whose exponents of finite nonzero values fit the int32 word `frexp` writes
 (`configuredBinaryFrexpCapability`), as in binary16, bfloat16, binary32, binary64 and float8
 `e5m2`, but not in the float8 formats `e4m3`, `e4m3fnuz` and `e5m2fnuz`, whose encodings are not
@@ -501,7 +504,7 @@ order, one `Op.Wire.Field` each:
 ```
 
 ```leanOutput regEncode (whitespace := lax)
-{ version := 20, tag := "softmax",
+{ version := 21, tag := "softmax",
   fields := [TorchLean.Op.Wire.Field.shape [2, 3], TorchLean.Op.Wire.Field.nat 1] }
 ```
 
@@ -668,8 +671,9 @@ proves that the CROWN box of a graph output encloses its value, and
 `TorchLean.CROWN.Op.runCROWN_encloses` proves that the affine bounds of full CROWN bound the values
 of their nodes. Without an arm of its own, the backward sweep discharges the coefficient against the
 operator's box (constants and most operators) or ends (`gather`, `scatter`, `pad`, `flip`,
-`contract`, `logSoftmax`, the cumulative and sorting operators, and `custom`). ReLU has no arm
-because the forward pass relaxes it with α slopes (`alphaStep?`).
+`contract`, `logSoftmax`, the cumulative and sorting operators, and `custom`). ReLU's arm takes the
+chord above it and the line of CROWN's adaptive slope below (`reluTerm`), and the forward pass
+relaxes it with α slopes (`alphaStep?`).
 
 ## Scalar Arithmetic, Rounding, And Exceptional Values
 

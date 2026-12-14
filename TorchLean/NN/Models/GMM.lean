@@ -288,20 +288,19 @@ def componentScore {d : Nat} (weight : Ref (m := m) (α := α) .scalar)
     (← Ops.apply (m := m) (α := α) .sub (logWeight, halfQuadratic, ()), normalization, ())
 
 /-- The log scores of the components at `input`, one `componentScore` per component on the
-entries of the parameters at that component, stacked by `nn.Layer.scanRows`. -/
+entries of the parameters at that component, read by `Ops.splitBatch` and stacked by
+`nn.Layer.scanRows`. -/
 def scores {nComponents nFeatures : Nat} (weights : Ref (m := m) (α := α) [nComponents])
     (means : Ref (m := m) (α := α) [nComponents, nFeatures])
     (covariances : Ref (m := m) (α := α) [nComponents, nFeatures, nFeatures])
-    (input : Ref (m := m) (α := α) [nFeatures]) : m (Ref (m := m) (α := α) [nComponents]) :=
+    (input : Ref (m := m) (α := α) [nFeatures]) : m (Ref (m := m) (α := α) [nComponents]) := do
+  let weightRows ← Ops.splitBatch (m := m) (α := α) (σ := .scalar) weights
+  let meanRows ← Ops.splitBatch (m := m) (α := α) (σ := [nFeatures]) means
+  let covarianceRows ← Ops.splitBatch (m := m) (α := α) (σ := [nFeatures, nFeatures]) covariances
   Prod.fst <$> nn.Layer.scanRows (m := m) (α := α) () fun k (state : Unit) => do
-    let weight ← Ops.apply (m := m) (α := α)
-      (.indexAt (s := [nComponents]) ⟨0, Shape.AxisInBounds.proof⟩ k) (weights, ())
-    let mean ← Ops.apply (m := m) (α := α)
-      (.indexAt (s := [nComponents, nFeatures]) ⟨0, Shape.AxisInBounds.proof⟩ k) (means, ())
-    let covariance ← Ops.apply (m := m) (α := α)
-      (.indexAt (s := [nComponents, nFeatures, nFeatures]) ⟨0, Shape.AxisInBounds.proof⟩ k)
-      (covariances, ())
-    pure (state, ← componentScore (m := m) (α := α) weight mean covariance input)
+    pure (state, ← componentScore (m := m) (α := α) (Tensor.readArray weightRows.1 weightRows.2 k)
+      (Tensor.readArray meanRows.1 meanRows.2 k)
+      (Tensor.readArray covarianceRows.1 covarianceRows.2 k) input)
 
 end Programs
 

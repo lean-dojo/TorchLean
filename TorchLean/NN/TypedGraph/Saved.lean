@@ -33,7 +33,7 @@ namespace TorchLean.Tape
 
 /-- Locally saved node programs and their computed primal tensors in evaluation order: the
 `SnocGraph` whose nodes are a prepared node and its value. -/
-abbrev SavedGraph (α : Type) [Storage α] (Γ : List Shape) : List Shape → Type :=
+abbrev SavedGraph (α : Type) [Storage α] (Γ : List Shape) : SnocList Shape → Type :=
   SnocGraph (fun Γ τ => PreparedNode α Γ τ × Tensor α τ) Γ
 
 namespace SavedGraph
@@ -43,27 +43,27 @@ universe u
 variable {α : Type} [Storage α] {Γ : List Shape}
 
 /-- The saved graph of no node. -/
-@[match_pattern] abbrev nil : SavedGraph α Γ [] := SnocGraph.nil
+@[match_pattern] abbrev nil : SavedGraph α Γ .nil := SnocGraph.nil
 
 /-- Append a prepared node and its value. -/
-@[match_pattern] abbrev snoc {ss : List Shape} {τ : Shape} (previous : SavedGraph α Γ ss)
-    (prepared : PreparedNode α (Γ ++ ss) τ) (value : Tensor α τ) : SavedGraph α Γ (ss ++ [τ]) :=
+@[match_pattern] abbrev snoc {ss : SnocList Shape} {τ : Shape} (previous : SavedGraph α Γ ss)
+    (prepared : PreparedNode α (Γ ++ ss) τ) (value : Tensor α τ) : SavedGraph α Γ (ss.snoc τ) :=
   SnocGraph.snoc previous (prepared, value)
 
 /-- Induction on a `SavedGraph`, whose cases bind `SavedGraph`s rather than `SnocGraph`s. -/
 @[elab_as_elim, induction_eliminator]
-protected def induction {motive : (ss : List Shape) → SavedGraph α Γ ss → Sort u}
-    (nil : motive [] .nil)
-    (snoc : {ss : List Shape} → {τ : Shape} → (previous : SavedGraph α Γ ss) →
+protected def induction {motive : (ss : SnocList Shape) → SavedGraph α Γ ss → Sort u}
+    (nil : motive .nil .nil)
+    (snoc : {ss : SnocList Shape} → {τ : Shape} → (previous : SavedGraph α Γ ss) →
       (prepared : PreparedNode α (Γ ++ ss) τ) → (value : Tensor α τ) → motive ss previous →
-        motive (ss ++ [τ]) (.snoc previous prepared value)) :
-    {ss : List Shape} → (saved : SavedGraph α Γ ss) → motive ss saved
+        motive (ss.snoc τ) (.snoc previous prepared value)) :
+    {ss : SnocList Shape} → (saved : SavedGraph α Γ ss) → motive ss saved
   | _, .nil => nil
   | _, .snoc previous prepared value =>
       snoc previous prepared value (SavedGraph.induction nil snoc previous)
 
 /-- Prepare a graph with one array context, saving only the inputs requested by each node. -/
-def ofGraph {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ ss)
+def ofGraph {Δ : Type} {ss : SnocList Shape} (graph : GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) :
     SavedGraph α Γ ss × TensorContext α (Γ ++ ss) :=
   match graph with
@@ -73,10 +73,10 @@ def ofGraph {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ ss)
       let prepared := node.prepare context data
       let value := prepared.value ()
       (.snoc saved prepared value,
-        (context.push value).cast (List.append_assoc Γ previousShapes [shape]))
+        (context.push value).cast (SnocList.append_toList_snoc Γ previousShapes shape))
 
 /-- Checked preparation validates a node before evaluating or recording its primal. -/
-def ofGraphChecked {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ ss)
+def ofGraphChecked {Δ : Type} {ss : SnocList Shape} (graph : GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) :
     Except String (SavedGraph α Γ ss × TensorContext α (Γ ++ ss)) :=
   match graph with
@@ -87,10 +87,10 @@ def ofGraphChecked {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ ss)
       prepared.validate ()
       let value := prepared.value ()
       pure (.snoc saved prepared value,
-        (context.push value).cast (List.append_assoc Γ previousShapes [shape]))
+        (context.push value).cast (SnocList.append_toList_snoc Γ previousShapes shape))
 
 /-- Prepared graph primals are the original graph evaluator's complete context. -/
-theorem ofGraph_context_eq {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ ss)
+theorem ofGraph_context_eq {Δ : Type} {ss : SnocList Shape} (graph : GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) :
     (ofGraph graph inputs data).2 = TensorContext.ofPack (graph.eval inputs data) := by
   induction graph with
@@ -100,16 +100,16 @@ theorem ofGraph_context_eq {Δ : Type} {ss : List Shape} (graph : GraphData α �
         TensorContext.push_ofPack, TensorContext.cast_ofPack]
 
 /-- The dense reference reverse pass preserves the original node and local addition order. -/
-def backpropDense [Add α] {ss : List Shape} (saved : SavedGraph α Γ ss)
+def backpropDense [Add α] {ss : SnocList Shape} (saved : SavedGraph α Γ ss)
     (seed : TensorPack α (Γ ++ ss)) : TensorPack α (Γ ++ ss) :=
   match saved with
   | .nil => seed
   | .snoc (ss := previousShapes) (τ := shape) previous prepared _ =>
       let parts := (Pack.cast
-        (List.append_assoc Γ previousShapes [shape]).symm seed).unsnoc
+        (SnocList.append_toList_snoc Γ previousShapes shape).symm seed).unsnoc
       let contribution := prepared.vjp parts.2
       let gradients := previous.backpropDense (TensorPack.add parts.1 contribution)
-      Pack.cast (List.append_assoc Γ previousShapes [shape])
+      Pack.cast (SnocList.append_toList_snoc Γ previousShapes shape)
         (gradients.snoc parts.2)
 
 end SavedGraph
@@ -119,8 +119,10 @@ namespace PreparedNode
 variable {α : Type} [Storage α] [Add α] [DecidableEq α]
 variable {shapes : List Shape} {shape : Shape}
 
-/-- Evaluate every VJP, selecting its certified compact program when available. -/
-def accumulate (node : PreparedNode α shapes shape) (seed : Tensor α shape)
+/-- Evaluate every VJP, selecting its certified compact program when available. Inlined, so
+compiled code builds the dense contribution, and the context's shapes it needs, only for a node
+without a compact program. -/
+@[inline] def accumulate (node : PreparedNode α shapes shape) (seed : Tensor α shape)
     (ctx : GradientContext α shapes) : GradientContext α shapes :=
   match node.compact? with
   | some implementation => ctx.addContributions (implementation.val seed)
@@ -143,21 +145,21 @@ namespace SavedGraph
 variable {α : Type} [Storage α] [Add α] {Γ : List Shape}
 
 /-- Reverse traversal finalizes one output gradient before continuing with the active prefix. -/
-def backpropArray [DecidableEq α] {ss : List Shape} (saved : SavedGraph α Γ ss)
+def backpropArray [DecidableEq α] {ss : SnocList Shape} (saved : SavedGraph α Γ ss)
     (seed : GradientContext α (Γ ++ ss)) : TensorContext α (Γ ++ ss) :=
   match saved with
   | .nil => TensorContext.ofPack seed.toPack
   | .snoc (ss := previousShapes) (τ := shape) previous prepared _ =>
-      let parts := (seed.cast (List.append_assoc Γ previousShapes [shape]).symm).pop
+      let parts := (seed.cast (SnocList.append_toList_snoc Γ previousShapes shape).symm).pop
       let accumulated := prepared.accumulate parts.2 parts.1
       let gradients := previous.backpropArray accumulated
-      (gradients.push parts.2).cast (List.append_assoc Γ previousShapes [shape])
+      (gradients.push parts.2).cast (SnocList.append_toList_snoc Γ previousShapes shape)
 
 /--
 Use certified equality when the scalar storage provides it. Other carriers keep the full dense
 program unchanged, so the generic interface needs no additional scalar hypotheses.
 -/
-def backprop {ss : List Shape} (saved : SavedGraph α Γ ss)
+def backprop {ss : SnocList Shape} (saved : SavedGraph α Γ ss)
     (seed : TensorPack α (Γ ++ ss)) : TensorContext α (Γ ++ ss) :=
   match Storage.decEq? (α := α) with
   | some equality =>
@@ -165,32 +167,64 @@ def backprop {ss : List Shape} (saved : SavedGraph α Γ ss)
       saved.backpropArray (GradientContext.ofPack seed)
   | none => TensorContext.ofPack (saved.backpropDense seed)
 
-/-- Visit only dependencies of the seeded output when a node has a certified compact support.
-An opaque dense VJP conservatively makes every preceding position reachable. Reachability follows
-the prepared VJP's support: a reached node still runs when its cotangent happens to be zero.
--/
-def backpropReachableArray [DecidableEq α] [Zero α] {ss : List Shape}
-    (saved : SavedGraph α Γ ss) (seed : GradientContext α (Γ ++ ss))
-    (reached : Array Bool) : TensorContext α (Γ ++ ss) :=
-  match saved with
-  | .nil => TensorContext.ofPack seed.toPack
-  | .snoc (ss := previousShapes) (τ := shape) previous prepared _ =>
-      let parts := (seed.cast (List.append_assoc Γ previousShapes [shape]).symm).pop
-      let prefixLength := (Γ ++ previousShapes).length
+/-- The dense step of `backpropReachableIn`: the contribution `vjp seed` of a node without a
+compact program, over the context `Γ ++ ss`, added into the gradients of `full`. It is a function of
+`Γ` and `ss`, not inlined, so compiled code builds the shapes of `Γ ++ ss` only for a node that
+takes this step. -/
+@[noinline] def addDenseStep [DecidableEq α] {full : List Shape} {ss : SnocList Shape} {τ : Shape}
+    (h : Γ ++ ss.toList <+: full) (vjp : Tensor α τ → TensorPack α (Γ ++ ss)) (seed : Tensor α τ)
+    (grads : GradientContext α full) : GradientContext α full :=
+  grads.addDenseAt h (vjp seed)
+
+/-- `backpropReachableArray` on the graph `saved` over the context `Γ ++ ss`, a prefix of `full`
+whose gradients are `grads`, with `size` the length of `Γ ++ ss`: the gradients of the entries of
+`Γ ++ ss`. The gradients stay indexed by `full`, whose shapes compiled code computes once; a node
+reads its cotangent at its position, and an entry past `Γ ++ ss` is final and is not read again. -/
+def backpropReachableIn [DecidableEq α] [Zero α] {full : List Shape} :
+    {ss : SnocList Shape} → (saved : SavedGraph α Γ ss) → Γ ++ ss.toList <+: full →
+      (size : Nat) → size = (Γ ++ ss.toList).length → GradientContext α full → Array Bool →
+        TensorContext α (Γ ++ ss)
+  | _, .nil, hfull, _, _, grads, _ =>
+      TensorContext.ofPack (TensorLookup.toPack ⟨fun idx => grads.lookup.read (idx.ofPrefix hfull)⟩)
+  | _, .snoc (ss := previousShapes) (τ := shape) previous prepared _, hfull, size, hsize, grads,
+      reached =>
+      have hlast : size - 1 = (Γ ++ previousShapes.toList).length := by
+        rw [hsize, ← SnocList.append_toList_snoc, List.length_append, List.length_singleton]
+        rfl
+      have hfull' : Γ ++ previousShapes.toList ++ [shape] <+: full := by
+        rw [SnocList.append_toList_snoc]; exact hfull
+      let last : Idx (Γ ++ previousShapes.toList ++ [shape]) shape :=
+        ⟨⟨size - 1, by rw [hlast]; simp⟩, by
+          simp only [List.get_eq_getElem, hlast]
+          exact List.getElem_concat_length rfl _⟩
+      let cotangent := grads.lookup.read (last.ofPrefix hfull')
+      let prefixLength := size - 1
+      let hprefix := (List.prefix_append (Γ ++ previousShapes.toList) [shape]).trans hfull'
       let (accumulated, reached) := if reached[prefixLength]? == some true then
-          match prepared.compact? with
-          | some implementation =>
-              let contribution := implementation.val parts.2
+          match prepared.backward with
+          | .compact run =>
+              let contribution := run cotangent
               let reached := if contribution.uniform = 0 then
                   contribution.support.foldl
                     (fun reached entry => reached.set! entry.2.pos.val true) reached
                 else Array.replicate prefixLength true
-              (parts.1.addContributions contribution, reached)
-          | none =>
-              (parts.1.addDense (prepared.vjp parts.2), Array.replicate prefixLength true)
-        else (parts.1, reached)
-      let gradients := backpropReachableArray previous accumulated reached
-      (gradients.push parts.2).cast (List.append_assoc Γ previousShapes [shape])
+              (grads.addContributionsAt hprefix contribution, reached)
+          | .dense vjp =>
+              (addDenseStep hprefix vjp cotangent grads, Array.replicate prefixLength true)
+        else (grads, reached)
+      let gradients := backpropReachableIn previous hprefix prefixLength hlast accumulated reached
+      (gradients.push cotangent).cast (SnocList.append_toList_snoc Γ previousShapes shape)
+
+/-- Visit only dependencies of the seeded output when a node has a certified compact support.
+An opaque dense VJP conservatively makes every preceding position reachable. Reachability follows
+the prepared VJP's support: a reached node still runs when its cotangent happens to be zero. It
+runs `backpropReachableIn`, which keeps the gradients over the whole context.
+-/
+def backpropReachableArray [DecidableEq α] [Zero α] {ss : SnocList Shape}
+    (saved : SavedGraph α Γ ss) (seed : GradientContext α (Γ ++ ss))
+    (reached : Array Bool) : TensorContext α (Γ ++ ss) :=
+  backpropReachableIn saved (List.prefix_refl _) seed.stored.values.size
+    (TensorContext.size_values seed.stored) seed reached
 
 /-- Backpropagate from one output using certified support when storage equality is available.
 
@@ -201,7 +235,7 @@ Opaque VJPs conservatively visit the full prefix. Custom compact VJPs supply the
 This traversal makes no separate claim that it captures the syntactic dependencies of an arbitrary
 user-defined forward function.
 -/
-def backpropFrom [Zero α] {ss : List Shape} {shape : Shape}
+def backpropFrom [Zero α] {ss : SnocList Shape} {shape : Shape}
     (saved : SavedGraph α Γ ss) (output : Idx (Γ ++ ss) shape) (seed : Tensor α shape) :
     TensorContext α (Γ ++ ss) :=
   let gradients := TensorPack.single output seed

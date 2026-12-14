@@ -27,8 +27,9 @@ are at most `2.2e-3`, and the observed gaps are `3.8e-37` and `6.3e-19`. Swappin
 dropping the decay, the carried state, its readout, the skip or either bias moves some entry by at
 least `7e-6`, so the check detects each.
 
-A one-layer `nn.Mamba.languageModel` of width four then learns to predict the first token of sixteen
-binary sequences at every position (`Harness.Sequence.learn`). The convolution sees two tokens, so
+A one-layer `nn.Mamba.languageModel` of width four, a model of token ids whose embedding reads them
+as indices, then learns to predict the first token of sixteen binary sequences at every position
+(`Harness.Sequence.learn`). The convolution sees two tokens, so
 the last two positions can obtain the first token only from the state. It must end below half its
 initial loss and below `0.1`, with every position correct, and the first `cudaSteps` steps on CUDA
 must end within `Harness.Sequence.cudaTolerance` of the CPU's in the loss, the outputs and the
@@ -132,8 +133,8 @@ def run.checkLayer : IO Unit := do
 /-! ## Learning past the convolution -/
 
 /-- A one-layer language model of two tokens and width four on four positions, with the layer's
-options. -/
-def run.languageModel : nn.Sequential [4, 2] [4, 2] :=
+options, over token ids. -/
+def run.languageModel : nn.IndexedModel [4] [4, 2] (Fin 2) :=
   nn.build 35 (nn.Mamba.languageModel
     { vocabularySize := 2, modelWidths := [4], expansion := 1, stateWidth := 2,
       kernelWidth := 2 } 4)
@@ -142,19 +143,20 @@ def run.languageModel : nn.Sequential [4, 2] [4, 2] :=
 def run.firstTokenSamples.oneHotRows (tokens : Array Nat) : Tensor Float [4, 2] :=
   Tensor.ofFlatFn fun i => if tokens[i.val / 2]! == i.val % 2 then 1 else 0
 
-/-- The first-token task: every binary sequence of four tokens, one-hot, and at every position the
-first token. -/
-def run.firstTokenSamples : Array (Sample.Supervised Float [4, 2] [4, 2]) :=
+/-- The first-token task: every binary sequence of four tokens, as token ids, and at every position
+the first token, one-hot. -/
+def run.firstTokenSamples : Array (Sample.Supervised (Fin 2) [4] [4, 2] Float) :=
   (Array.range 16).map fun n =>
     let tokens := (Array.range 4).map fun t => (n >>> t) % 2
-    { input := firstTokenSamples.oneHotRows tokens
+    { input := Tensor.ofFlatFn fun i => ⟨tokens[i.val]! % 2, Nat.mod_lt _ (by decide)⟩
       target := firstTokenSamples.oneHotRows (Array.replicate 4 tokens[0]!) }
 
 /-- The checks of the module docstring, and the comparison of the training on CUDA, for the CUDA
 suite to run. -/
 def run : IO (List (IO Unit)) := do
   run.checkLayer
-  pure [← learn "nn.Mamba.languageModel on the first-token task" run.languageModel (.crossEntropy 1)
+  pure [← learn (indices := some 2) "nn.Mamba.languageModel on the first-token task"
+    run.languageModel (.crossEntropy 1)
     run.firstTokenSamples 0.1 (classes := 2)]
 
 end TorchLeanTest.Models.Mamba

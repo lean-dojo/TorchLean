@@ -18,7 +18,9 @@ restore that state before inference or further training.
 
 `Checkpoint.State.save` and `Checkpoint.State.load` store a shape-indexed `TensorPack α` in the
 binary container of `TorchLean.Checkpoint`, which checks the expected layout on loading.
-Trainers, sessions and runtime modules all go through this checked API.
+Trainers, sessions and runtime modules all go through this checked API. To exchange weights with
+other frameworks, `Checkpoint.Safetensors` (`TorchLean.NN.Checkpoint.Safetensors`) reads and writes
+safetensors files in the same word layout.
 
 ## Scalar encodings
 

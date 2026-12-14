@@ -13,8 +13,10 @@ public import TorchLean.NN.CLI.Command -- shake: keep
 # Training Command-Line Options
 
 Command-line options shared by the runnable training programs. `RunOptions` holds the step count,
-batch size, log destination and CUDA allocator sampling, and `OptimizerOptions` adds a learning
-rate. Model definitions and `Trainer.train` do not depend on these records.
+the minibatch size (`--batch-size`, the batch axis a command builds its model with), the number of
+minibatches accumulated into one update (`--accumulate`), the log destination and CUDA allocator
+sampling, and `OptimizerOptions` adds a learning rate. Model definitions and `Trainer.train` do not
+depend on these records.
 -/
 
 @[expose] public section
@@ -25,8 +27,12 @@ namespace TorchLean.CLI.Training
 structure RunOptions where
   /-- Number of optimizer updates. -/
   steps : Nat
-  /-- Number of in-memory samples consumed by one optimizer update. -/
+  /-- Samples in one minibatch: the extent of the batch axis a command builds its model and data
+  batches with, so one forward and backward pass covers them all. -/
   batchSize : Nat := 1
+  /-- Minibatches whose gradients are averaged into one optimizer update, one after another at the
+  same parameters (`Trainer.TrainOptions.samplesPerStep`). -/
+  accumulate : Nat := 1
   /-- Destination for the JSON training log. -/
   logDestination : Trainer.LogDestination
   /--
@@ -39,8 +45,9 @@ deriving Repr
 namespace RunOptions
 
 /--
-Parse `--log`, `--steps`, `--batch-size` and `--cuda-mem-watch` and return the other arguments.
-A zero batch size is an error, and so is a zero step count unless `allowZeroSteps` is set.
+Parse `--log`, `--steps`, `--batch-size`, `--accumulate` and `--cuda-mem-watch` and return the
+other arguments. A zero batch size or accumulation count is an error, and so is a zero step count
+unless `allowZeroSteps` is set.
 -/
 def parse
     (exeName : String)
@@ -53,6 +60,8 @@ def parse
   let (logRaw?, arguments) ← CLI.takeFlagValue? arguments "log"
   let (steps, arguments) ← CLI.takeNatFlag arguments "steps" (default := defaultSteps)
   let (batchSize?, arguments) ← CLI.takeNatFlag? arguments "batch-size"
+  let (accumulate, arguments) ←
+    CLI.takePositiveNatFlag arguments exeName "accumulate" (default := 1)
   let (cudaMemorySampleEvery?, arguments) ← CLI.takeNatFlag? arguments "cuda-mem-watch"
   if !allowZeroSteps && steps = 0 then
     throw s!"{exeName}: --steps must be > 0"
@@ -62,8 +71,16 @@ def parse
   let logDestination :=
     Trainer.LogDestination.resolve (.jsonFile defaultLogPath) logRaw?
   pure
-    ({ steps, batchSize, logDestination,
+    ({ steps, batchSize, accumulate, logDestination,
        cudaMemorySampleEvery := cudaMemorySampleEvery?.getD 0 }, arguments)
+
+/-- Fail unless the parsed `--batch-size` is `batch`, for a command whose model is built at the
+fixed batch `batch`: accumulation over minibatches is `--accumulate`, not a batch size. -/
+def requireBatch (exeName : String) (options : RunOptions) (batch : Nat) : IO Unit := do
+  unless options.batchSize == batch do
+    throw <| IO.userError <|
+      s!"{exeName}: the model's batch is fixed at {batch}, so --batch-size {options.batchSize} " ++
+        "cannot be used; --accumulate N averages N minibatches into one update"
 
 end RunOptions
 

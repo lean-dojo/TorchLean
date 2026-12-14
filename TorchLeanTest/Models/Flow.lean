@@ -63,10 +63,6 @@ def run.input : Tensor Float event :=
 def run.bump {s : Shape} (x : Tensor Wide s) (k : Nat) (h : Wide) : Tensor Wide s :=
   Tensor.ofFlatFn fun i => Tensor.getFlat x i + if i.val = k then h else 0
 
-/-- The rational value of a finite `Float`. -/
-def run.expectClose.rational (x : Float) : Option ℚ :=
-  ExecFloat.Binary.toRat? (wideOfFloat x)
-
 /-- Fail unless every entry of `actual` is finite and within `tolerance (1 + max |exact|)` of the
 same entry of `exact`. -/
 def run.expectClose (label : String) (actual : Array Float) (exact : Array ℚ) (tolerance : ℚ) :
@@ -74,7 +70,7 @@ def run.expectClose (label : String) (actual : Array Float) (exact : Array ℚ) 
   let scale := 1 + exact.foldl (fun m q => max m |q|) 0
   unless actual.size == exact.size &&
       (actual.zip exact).all fun (value, q) =>
-        (expectClose.rational value).any fun value => |value - q| ≤ tolerance * scale do
+        (ratOfFloat value).any fun value => |value - q| ≤ tolerance * scale do
     throw <| IO.userError s!"{label}: {actual}, reference {exact.map fun q : ℚ => (q : Float)}"
 
 /-- In binary64, at `y = 2^1023`, `b = -2^1023` and `c = 2^-1024`, where `y - b` overflows,

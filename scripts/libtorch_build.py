@@ -28,11 +28,11 @@ import tempfile
 
 
 SOURCES = (
-    "buffer.cpp", "controls.cpp", "kernels.cpp", "torchlean.cpp", "matmul.cpp", "losses.cpp",
-    "conv_pool.cpp", "tree.cpp", "replay.cpp", "replay_capture.cpp", "replay_launch.cpp",
-    "unstable.cpp", "nvrtc.cpp", "hiprtc.cpp", "torchlean_libtorch.h", "replay.h", "replay_log.h",
-    "abi.h", "operations.h", "binary.h", "stable.h", "schemas.h", "unstable.h", "gpu.h",
-    "compiler.h",
+    "buffer.cpp", "controls.cpp", "kernels.cpp", "torchlean.cpp", "matmul.cpp", "exact.cpp",
+    "losses.cpp", "conv_pool.cpp", "tree.cpp", "replay.cpp", "replay_capture.cpp",
+    "replay_launch.cpp", "unstable.cpp", "nvrtc.cpp", "hiprtc.cpp", "torchlean_libtorch.h",
+    "replay.h", "replay_log.h", "abi.h", "operations.h", "binary.h", "stable.h", "schemas.h",
+    "unstable.h", "gpu.h", "compiler.h", "exact.h",
     "CMakeLists.txt",
 )
 # `PATH` is among them: CMake selects tools through it, `nvcc` for the CUDA toolkit among them, and

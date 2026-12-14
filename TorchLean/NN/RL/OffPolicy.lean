@@ -12,6 +12,7 @@ public import TorchLean.NN.RL.OffPolicy.Autograd
 public import TorchLean.NN.RL.Replay
 public import TorchLean.NN.Module
 public import TorchLean.NN.Module.Evaluator
+public import TorchLean.NN.Module.Auxiliary
 public import TorchLean.NN.Random
 public import TorchLean.NN.Training
 public import TorchLean.Tensor.Random
@@ -20,7 +21,7 @@ public import TorchLean.Tensor.Random
 # DDPG, TD3 and SAC
 
 One off-policy actor-critic runtime, `OffPolicy.Agent`, runs DDPG, TD3 and SAC. They share the
-replay buffer `RL.Replay.Buffer`, the soft target update `RL.DQN.polyakUpdate`, the critic target
+replay buffer `RL.Replay.Buffer`, the soft target update `optim.Polyak.rule`, the critic target
 `RL.ValueLearning.criticTarget` and the critic regression `OffPolicy.Autograd.criticLoss`, and
 differ in four settings of `OffPolicy.Config`:
 
@@ -40,18 +41,25 @@ Each `Agent.update` on a batch of transitions does what Stable-Baselines3's `tra
 gradient step:
 
 1. the next action `a'` comes from the target actor (DDPG, TD3), moved by the clipped noise of
-   `targetNoise` (TD3), or is sampled from the actor (SAC), and the target critics evaluate it
-   (`OffPolicy.Autograd.nextValues`, without a tape);
-2. the targets are `criticTarget r γ Q'(s', a') (entropy := some (α, log π(a'|s'))) done` on the
-   host, with the entropy term for SAC alone;
-3. the critics take one optimizer step on `criticLoss`;
+   `targetNoise` (TD3), or is sampled from the actor (SAC), and the target critics evaluate it;
+2. the targets are `criticTarget r γ Q'(s', a') (entropy := some (α, log π(a'|s'))) done`, with
+   the entropy term for SAC alone (`OffPolicy.Autograd.criticTargets`);
+3. the critics take one optimizer step on `criticLoss` against those targets, steps 1 to 3 being
+   the loss of `OffPolicy.Autograd.criticObjectiveDef`;
 4. every `policyDelay` updates, the actor and the temperature take one step on the loss of
    `OffPolicy.Autograd.actorObjectiveDef` at the updated critics, and the target critics, and for a
-   deterministic actor the target actor, move by `polyakUpdate tau`.
+   deterministic actor the target actor, move by Polyak averaging at `tau`.
 
 The gradients come from the autograd tape of `nn.ObjectiveModule`, the steps from the
-`optim.Config` of each objective, on the CPU or on CUDA as `Session.Config` selects. `Agent.act`
-runs the actor and `OffPolicy.Autograd.act` through the pure interpreter on one observation.
+`optim.Config` of each objective, on the CPU or on CUDA as `Session.Config` selects. Every network
+evaluation outside a step runs where the parameters are: the target networks are copies of the
+online ones (`ParamList.copy`) updated by `ParamList.update` with `optim.Polyak.rule`, the critic
+objective holds the discount, the live log-temperature and the target networks as frozen state and
+the actor objective the critics' live parameters (`ParamList.frozen`), and `Agent.act` is the
+device predictor of the actor (`nn.Sequential.predictor`) on one observation, followed by
+`OffPolicy.Autograd.act` on the host. On CUDA no update or action reads a parameter back to the
+host or sends one up: an update uploads its minibatch, rewards, terminal flags and noise and reads
+nothing back, an action uploads its observation and reads back the actor's output.
 `train` collects transitions with uniform random actions for the first `learningStarts` steps and
 with `Agent.act` after them, and updates once per step from then on.
 
@@ -181,33 +189,48 @@ def create (models : nn.ContinuousControl.Config) (config : Config) (runtime : S
     let actor := nn.build actorSeed (nn.ContinuousControl.actor models config.policy [batch])
     let single := nn.build actorSeed (nn.ContinuousControl.actor models config.policy [1])
     let critics := nn.build criticSeed (nn.ContinuousControl.critics models batch count)
-    let criticModule ← nn.ObjectiveModule.instantiate (α := Float)
-      (Autograd.criticObjectiveDef critics) runtime
-    let actorModule ← nn.ObjectiveModule.instantiate (α := Float)
+    let criticDef := Autograd.criticObjectiveDef config.policy actor critics config.gamma
+      (Float.log config.initialTemperature)
+    IO.ofExcept criticDef.validate
+    IO.ofExcept criticDef.init.validate
+    let criticParams ← ParamList.ofPlan (α := Float) (nn.Sequential.init critics)
+      (nn.Sequential.roles critics) runtime
+    -- The actor objective holds the actor, the log-temperature and the critics' live parameters,
+    -- frozen, so its step reads the critics where they are.
+    let own ← ParamList.ofPlan (α := Float)
+      (Autograd.actorInit config.policy actor (Float.log config.initialTemperature))
+      (Autograd.actorRoles config.policy actor config.learnTemperature) runtime
+    let actorModule ← nn.ObjectiveModule.ofParams
       (Autograd.actorObjectiveDef config.policy actor critics
-        (Float.log config.initialTemperature) config.learnTemperature) runtime
-    let criticStep ← nn.ObjectiveModule.packStep criticModule config.criticOptimizer
+        (Float.log config.initialTemperature) config.learnTemperature) runtime Float
+      (Pack.append own (ParamList.frozen criticParams))
     let actorStep ← nn.ObjectiveModule.packStep actorModule config.actorOptimizer
-    let evaluator ← Evaluator.create (β := Unit) (stateShapes := [])
-      (inputShapes := nn.Sequential.stateShapes actor ++ nn.Sequential.stateShapes critics ++
-        [[batch, observationWidth], [batch, actionWidth]]) (dataInputShapes := [])
-      (Autograd.nextValues (α := Float) config.policy actor critics) runtime .nil
-    let actorState ← IO.mkRef (← actorModule.state)
-    let targetCritics ← IO.mkRef (← criticModule.state)
-    let targetActor ← IO.mkRef (← actorState.get).split.1
+    let (actorParams, logTemperature) := own.split
+    -- The target networks: device copies on CUDA, moved by Polyak averaging on the device. SAC's
+    -- next action comes from the actor itself.
+    let targetCritics ← ParamList.copy runtime criticParams
+    let targetActor ← if deterministic then ParamList.copy runtime actorParams
+      else pure actorParams
+    -- The critic objective reads the discount, the live log-temperature and the target networks
+    -- where they are, so its targets need no value read back.
+    let discount ← ParamList.ofPlan (α := Float) (Autograd.discountInit config.gamma)
+      (StateRoles.all .frozen) runtime
+    let criticModule ← nn.ObjectiveModule.ofParams criticDef runtime Float
+      (Pack.append criticParams (Pack.append (Pack.append (Pack.append discount
+        (ParamList.frozen logTemperature)) (ParamList.frozen targetActor)) targetCritics))
+    let criticStep ← nn.ObjectiveModule.packStep criticModule config.criticOptimizer
+    let policy ← nn.Sequential.predictor single runtime
+      (actorParams.cast (sameActorState actorSeed))
     let updates ← IO.mkRef 0
     let draws ← IO.mkRef 0
     let nextKey : IO UInt64 := do
       let counter ← draws.modifyGet fun counter => (counter, counter + 1)
       pure (Random.keyOf noiseSeed counter)
     let temperature : IO Float := do
-      let (_, logTemperature) := (← actorState.get).split
-      pure (Float.exp logTemperature.head.item)
+      let .cons value .nil ← ParamList.values logTemperature
+      pure (Float.exp value.item)
     let act := fun (observation : Tensor Float [observationWidth]) (explore : Bool) => do
-      let (params, _) := (← actorState.get).split
-      let output ← IO.ofExcept <| nn.Sequential.functionalCall single
-        (params.cast (sameActorState actorSeed))
-        (observation.reshape [1, observationWidth] (by simp))
+      let output ← policy (observation.reshape [1, observationWidth] (by simp))
       let noise : Tensor Float [1, actionWidth] ←
         if !explore then pure (Tensor.zeros [1, actionWidth])
         else if deterministic then
@@ -225,8 +248,6 @@ def create (models : nn.ContinuousControl.Config) (config : Config) (runtime : S
           Tensor.stackLeading fun b => (row b).action
         let nextObservations : Tensor Float [batch, observationWidth] :=
           Tensor.stackLeading fun b => (row b).nextState
-        let (params, logTemperature) := (← actorState.get).split
-        let nextActor ← if deterministic then targetActor.get else pure params
         let nextNoise : Tensor Float [batch, actionWidth] ←
           if deterministic then
             match config.targetNoise with
@@ -234,29 +255,20 @@ def create (models : nn.ContinuousControl.Config) (config : Config) (runtime : S
             | some (scale, clip) =>
                 pure (gaussianNoise (← nextKey) [batch, actionWidth] scale (some clip))
           else pure (gaussianNoise (← nextKey) [batch, actionWidth] 1 none)
-        let next ← evaluator.run
-          (Pack.append (Pack.append nextActor (← targetCritics.get))
-            (.cons nextObservations (.cons nextNoise .nil))) .nil
-        let entropyTemperature := Float.exp logTemperature.head.item
-        let targets : Tensor Float [batch] := Tensor.ofFn fun b =>
-          let nextCritics : Tensor Float [count + 1] := Tensor.ofFn fun i =>
-            (next[i.castSucc] : Tensor Float [batch])[b]
-          let logProb := (next[Fin.last (count + 1)] : Tensor Float [batch])[b]
-          ValueLearning.criticTarget (row b).reward config.gamma nextCritics
-            (if deterministic then none else some (entropyTemperature, logProb)) (row b).terminated
-        criticStep (.cons observations (.cons actions (.cons targets .nil))) .nil
+        let rewards : Tensor Float [batch] := Tensor.ofFn fun b => (row b).reward
+        let terminal : Tensor Float [batch] := Tensor.ofFn fun b =>
+          if (row b).terminated then 1 else 0
+        criticStep (.cons observations (.cons actions (.cons nextObservations (.cons nextNoise
+          (.cons rewards (.cons terminal .nil)))))) .nil
         let completed ← updates.modifyGet fun n => (n + 1, n + 1)
         if completed % config.policyDelay == 0 then
-          let criticState ← criticModule.state
           let actorNoise : Tensor Float [batch, actionWidth] ←
             if deterministic then pure (Tensor.zeros [batch, actionWidth])
             else pure (gaussianNoise (← nextKey) [batch, actionWidth] 1 none)
-          actorStep (Pack.append criticState (.cons observations (.cons actorNoise .nil))) .nil
-          let newActor ← actorModule.state
-          actorState.set newActor
-          targetCritics.modify (RL.DQN.polyakUpdate config.tau criticState ·)
+          actorStep (.cons observations (.cons actorNoise .nil)) .nil
+          ParamList.update runtime (optim.Polyak.rule config.tau) targetCritics criticParams
           if deterministic then
-            targetActor.modify (RL.DQN.polyakUpdate config.tau newActor.split.1 ·)
+            ParamList.update runtime (optim.Polyak.rule config.tau) targetActor actorParams
       else
         throw <| IO.userError
           s!"off-policy: a batch of {transitions.size} transitions, expected {batch}"

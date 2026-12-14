@@ -10,6 +10,7 @@ public import TorchLean.NN.Checkpoint.Format
 public import TorchLean.Tensor.Constructors
 public import TorchLean.Tensor.TensorPack
 public import TorchLean.NN.Checkpoint.Encoding
+import TorchLean.Tensor.Rep.Traversal.Sequence
 
 /-!
 # Model State IO
@@ -81,19 +82,55 @@ section Tensors
 
 variable {α : Type} [Storage α] [Checkpoint.Encoding α]
 
-/-- The row-major scalar words of a tensor, each in `(width + 7) / 8` little-endian bytes. An
-encoded word that does not fit in the encoding's width is an error. -/
-def tensorBytes {shape : Shape} (tensor : Tensor α shape) : Except String ByteArray := do
+/-- Append the word of `value` to `out` in `(width + 7) / 8` little-endian bytes, or fail when it
+does not fit in the encoding's width. -/
+def pushScalar (out : ByteArray) (value : α) : Except String ByteArray :=
   let width := Checkpoint.Encoding.width (α := α)
-  let bound := 2 ^ width
-  let count := (width + 7) / 8
-  let mut bytes := ByteArray.emptyWithCapacity (Shape.size shape * count)
-  for value in Tensor.to tensor (Array α) do
-    let word := Checkpoint.Encoding.encode value
-    if word ≥ bound then
-      throw s!"StateIO: encoded scalar does not fit in {width} bits"
-    bytes := Bytes.pushWordLE bytes count word
-  pure bytes
+  let word := Checkpoint.Encoding.encode value
+  if word < 2 ^ width then .ok (Bytes.pushWordLE out ((width + 7) / 8) word)
+  else .error s!"StateIO: encoded scalar does not fit in {width} bits"
+
+/-- The row-major scalar words of a tensor, each in `(width + 7) / 8` little-endian bytes, encoded
+and checked once each into one array of their size. An encoded word that does not fit in the
+encoding's width is an error. `tensorOfBytes` reads the bytes back (`tensorOfBytes_tensorBytes`). -/
+def tensorBytes {shape : Shape} (tensor : Tensor α shape) : Except String ByteArray :=
+  (Tensor.to tensor (Array α)).foldlM pushScalar
+    (ByteArray.emptyWithCapacity
+      (Shape.size shape * ((Checkpoint.Encoding.width (α := α) + 7) / 8)))
+
+omit [Storage α] in
+/-- Pushing the scalars one by one succeeds exactly when every word fits, and then appends their
+words (`Bytes.pushWords`). -/
+theorem foldlM_pushScalar (values : List α) (out : ByteArray) :
+    values.foldlM pushScalar out =
+      if values.all fun value =>
+          Checkpoint.Encoding.encode value < 2 ^ Checkpoint.Encoding.width (α := α) then
+        .ok (values.foldl (fun b x => Bytes.pushWordLE b
+          ((Checkpoint.Encoding.width (α := α) + 7) / 8) (Checkpoint.Encoding.encode x)) out)
+      else .error s!"StateIO: encoded scalar does not fit in {Checkpoint.Encoding.width (α := α)} \
+        bits" := by
+  induction values generalizing out with
+  | nil => rfl
+  | cons x rest ih =>
+    simp only [List.foldlM_cons, List.all_cons, List.foldl_cons, pushScalar]
+    by_cases hx : Checkpoint.Encoding.encode x < 2 ^ Checkpoint.Encoding.width (α := α)
+    · simp only [hx, ↓reduceIte, decide_true, Bool.true_and]
+      exact ih _
+    · simp only [hx, ↓reduceIte, decide_false, Bool.false_and, Bool.false_eq_true]
+      rfl
+
+/-- `tensorBytes` checks that every word fits, then appends the words (`Bytes.pushWords`). -/
+theorem tensorBytes_eq {shape : Shape} (tensor : Tensor α shape) :
+    tensorBytes tensor =
+      if (Tensor.to tensor (Array α)).all fun value =>
+          Checkpoint.Encoding.encode value < 2 ^ Checkpoint.Encoding.width (α := α) then
+        .ok (Bytes.pushWords .empty ((Checkpoint.Encoding.width (α := α) + 7) / 8)
+          Checkpoint.Encoding.encode (Tensor.to tensor (Array α)))
+      else .error s!"StateIO: encoded scalar does not fit in {Checkpoint.Encoding.width (α := α)} \
+        bits" := by
+  rw [tensorBytes, ← Array.foldlM_toList, foldlM_pushScalar, Array.all_toList, Bytes.pushWords,
+    ← Array.foldl_toList]
+  rfl
 
 /-- The tensor of shape `shape` whose row-major scalar words are `bytes`, as `tensorBytes` writes
 them. Another number of bytes and a malformed word are errors. -/
@@ -104,6 +141,51 @@ def tensorOfBytes (shape : Shape) (bytes : ByteArray) : Except String (Tensor α
       found {bytes.size}"
   Tensor.generateFlatM shape fun index =>
     Checkpoint.Encoding.decode (Bytes.wordFromLE bytes (count * index.val) count)
+
+omit [Checkpoint.Encoding α] in
+/-- `generateFlatM` builds `tensor` from reads that return its elements in row-major order. -/
+theorem generateFlatM_ok {shape : Shape} (tensor : Tensor α shape)
+    (f : Fin shape.size → Except String α)
+    (hf : ∀ index : Fin (Shape.size shape), f index = .ok (Tensor.getFlat tensor index)) :
+    Tensor.generateFlatM shape f = .ok tensor :=
+  calc Tensor.generateFlatM shape f
+      = Tensor.generateFlatM shape (pure ∘ Tensor.getFlat tensor) :=
+        congrArg (Tensor.generateFlatM shape) (funext hf)
+    _ = .ok tensor := by
+        unfold Tensor.generateFlatM
+        rw [Tensor.sequenceFinM_pure]
+        exact congrArg Except.ok (Tensor.ofFlatFn_getFlat tensor)
+
+/-- `tensorOfBytes` reads back the bytes of `tensorBytes` when every word decodes to the scalar it
+encodes. -/
+theorem tensorOfBytes_tensorBytes
+    (hword : ∀ x : α, Checkpoint.Encoding.decode (Checkpoint.Encoding.encode x) =
+      (.ok x : Except String α))
+    {shape : Shape} {tensor : Tensor α shape} {bytes : ByteArray}
+    (h : tensorBytes tensor = .ok bytes) : tensorOfBytes shape bytes = .ok tensor := by
+  rw [tensorBytes_eq] at h
+  split at h
+  · next hall =>
+    cases h
+    have hsize := tensor.toArray_size
+    unfold tensorOfBytes
+    simp only [Tensor.to_array_eq_toArray, Bytes.size_pushWords, ByteArray.size_empty,
+      Nat.zero_add, hsize, Nat.mul_comm, beq_self_eq_true, ↓reduceIte]
+    refine generateFlatM_ok tensor _ fun index => ?_
+    have hi : index.val < tensor.toArray.size := by rw [hsize]; exact index.isLt
+    have hw := Bytes.wordFromLE_pushWords ByteArray.empty
+      ((Checkpoint.Encoding.width (α := α) + 7) / 8) Checkpoint.Encoding.encode tensor.toArray hi
+    simp only [ByteArray.size_empty, Nat.zero_add] at hw
+    rw [Nat.mul_comm] at hw
+    rw [hw]
+    have hlt := (Array.all_eq_true.mp hall) index.val hi
+    simp only [Tensor.to_array_eq_toArray, decide_eq_true_eq] at hlt
+    rw [Nat.mod_eq_of_lt (lt_of_lt_of_le hlt ?_), hword, Tensor.toArray_getFlat]
+    calc 2 ^ Checkpoint.Encoding.width (α := α)
+        ≤ 2 ^ (8 * ((Checkpoint.Encoding.width (α := α) + 7) / 8)) :=
+          Nat.pow_le_pow_right (by decide) (by omega)
+      _ = 256 ^ ((Checkpoint.Encoding.width (α := α) + 7) / 8) := by rw [Nat.pow_mul]
+  · cases h
 
 /-- Write one tensor record: its shape fields, then its row-major scalar words (`tensorBytes`). -/
 def writeTensor (handle : IO.FS.Handle) (shape : Shape) (tensor : Tensor α shape) :

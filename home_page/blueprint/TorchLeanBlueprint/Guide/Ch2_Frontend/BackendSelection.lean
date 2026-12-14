@@ -198,10 +198,11 @@ descriptor disagree with its assigned obligation:
 
 ```lean (name := bsMisfiled)
 -- Keep the value claim intact but deliberately assign it to
--- the wrong obligation. Scores [3, 3], values [3, 2].
+-- the wrong obligation. Scores [3, 3], values [3, 2], no
+-- mask.
 def bsAttend :=
   Op.attentionFromScores (batch := []) (rows := 3)
-    (keys := 3) (width := 2) none
+    (keys := 3) (width := 2) .unmasked
 
 def bsPortable : KernelCapsule :=
   (Reference.contract bsAttend).capsule .reference .cpu

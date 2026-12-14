@@ -13,6 +13,7 @@ public import TorchLean.NN.RL.Eval
 public import TorchLean.NN.RL.Replay
 public import TorchLean.NN.Builder
 public import TorchLean.NN.Module
+public import TorchLean.NN.Module.Auxiliary
 public import TorchLean.NN.Random
 public import TorchLean.NN.Training
 public import TorchLean.Tensor.Random
@@ -25,14 +26,21 @@ Guez and Silver 2016) as the option `Config.double`. The Q-network is `nn.mlp` a
 `Config.network`, its outputs read as one value per action. Each `Agent.update` on a replay batch:
 
 1. evaluates the target network (and, for Double DQN, the online network) at the next
-   observations, on the host through the checked `nn.Sequential.functionalCall`;
+   observations, with the device predictor `nn.Sequential.predictor` over the target and the
+   online parameters;
 2. forms the targets `ValueLearning.dqnTarget r γ done Q'(s')`, with the online network's values
    as `online` for Double DQN, so that the online network selects and the target network
    evaluates;
 3. takes one optimizer step on `DQN.Autograd.loss`, the Huber loss of the selected Q-values at the
    targets, read by `Op.gather` (`objectiveDef`), on the autograd tape of `nn.ObjectiveModule`;
-4. every `targetUpdateInterval` updates, moves the target network by `DQN.polyakUpdate tau`
-   (`tau = 1` copies it, the hard update of the paper).
+4. every `targetUpdateInterval` updates, moves the target network by Polyak averaging at `tau`
+   (`ParamList.update` with `optim.Polyak.rule`; `tau = 1` copies it, the hard update of the
+   paper).
+
+The target network is a copy of the online parameters (`ParamList.copy`), on the device on CUDA,
+so no update reads a parameter back or sends one up; the targets are built on the host from the
+next values the predictors read back. The Q-network is any `nn.Sequential` (`Agent.ofNetwork`),
+the MLP `nn.mlp` at `Config.network` by default (`Agent.create`).
 
 `train` collects transitions with an ε-greedy policy, ε falling linearly from `initialEpsilon` to
 `finalEpsilon` over `explorationSteps` steps, stores them in `RL.Replay.Buffer`, and updates every
@@ -129,7 +137,7 @@ def objectiveDef {batch observationWidth n : Nat}
 /-- A DQN agent. The network shapes stay inside its functions. -/
 structure Agent (observationWidth n : Nat) where
   /-- The current Q-values at one observation. -/
-  values : IO (Tensor Float [observationWidth] → Tensor Float [n])
+  values : Tensor Float [observationWidth] → IO (Tensor Float [n])
   /-- One update on a batch of `batchSize` transitions. -/
   update : Array (Experience observationWidth n) → IO Unit
   /-- The loss of `objectiveDef` on a batch of `batchSize` transitions, at the current targets. -/
@@ -137,15 +145,21 @@ structure Agent (observationWidth n : Nat) where
 
 namespace Agent
 
-/-- Build the Q-network for `config` from the global seed stream, with a target network equal to
-it, and bind its update. `sameState` says that the network built for one observation has the
-state shapes of the one built for a batch. -/
-def create (observationWidth n : Nat) (config : Config) (runtime : Session.Config)
+/-- The agent of the Q-network `network`, built at the batch `config.batchSize` for the updates and
+at `1` for `values` from one seed of the global stream, with a target network equal to it, and its
+update bound. `sameState` says that the two builds have the same state shapes. The network is any
+`nn.Sequential` from observations to one value per action: an MLP (`create`), a convolutional
+network that reshapes the observation, or any other.
+
+The target network is a copy of the online parameters (`ParamList.copy`), moved by
+`ParamList.update` with `optim.Polyak.rule tau`; the next values and `values` are device
+predictors (`nn.Sequential.predictor`) over the target and the online parameters. On CUDA no
+update or value reads a parameter back to the host or sends one up. -/
+def ofNetwork (observationWidth n : Nat) (config : Config) (runtime : Session.Config)
+    (network : (batch : Nat) → nn.Builder (nn.Sequential [batch, observationWidth] [batch, n]))
     (sameState : ∀ seed,
-      nn.Sequential.stateShapes
-          (nn.build seed (nn.mlp observationWidth n config.network [config.batchSize])) =
-        nn.Sequential.stateShapes (nn.build seed (nn.mlp observationWidth n config.network [1])) :=
-      by intro _; rfl) :
+      nn.Sequential.stateShapes (nn.build seed (network config.batchSize)) =
+        nn.Sequential.stateShapes (nn.build seed (network 1))) :
     IO (Agent observationWidth n) := do
   if config.batchSize = 0 then
     throw <| IO.userError "DQN: batchSize must be positive"
@@ -153,12 +167,15 @@ def create (observationWidth n : Nat) (config : Config) (runtime : Session.Confi
     throw <| IO.userError "DQN: targetUpdateInterval must be positive"
   let batch := config.batchSize
   let seed ← Random.nextSeedGlobal
-  let q := nn.build seed (nn.mlp observationWidth n config.network [batch])
-  let single := nn.build seed (nn.mlp observationWidth n config.network [1])
-  IO.ofExcept (nn.Sequential.validate single)
+  let q := nn.build seed (network batch)
+  let single := nn.build seed (network 1)
   let module ← nn.ObjectiveModule.instantiate (α := Float) (objectiveDef q) runtime
   let step ← nn.ObjectiveModule.packStep module config.optimizer
-  let target ← IO.mkRef (← module.state)
+  let online := ScalarTrainer.state module
+  let target ← ParamList.copy runtime online
+  let targetValues ← nn.Sequential.predictor q runtime target
+  let onlineValues ← nn.Sequential.predictor q runtime online
+  let singleValues ← nn.Sequential.predictor single runtime (online.cast (sameState seed))
   let updates ← IO.mkRef (0 : Nat)
   let inputs := fun (transitions : Array (Experience observationWidth n)) => do
     if h : transitions.size = batch then
@@ -169,12 +186,8 @@ def create (observationWidth n : Nat) (config : Config) (runtime : Session.Confi
       let nextObservations : Tensor Float [batch, observationWidth] :=
         Tensor.stackLeading fun b => (row b).nextState
       let actions : Tensor (Fin n) [batch] := Tensor.ofFn fun b => (row b).action
-      let nextTarget : Tensor Float [batch, n] ←
-        IO.ofExcept (nn.Sequential.functionalCall q (← target.get) nextObservations)
-      let nextOnline : Tensor Float [batch, n] ←
-        if config.double then
-          IO.ofExcept (nn.Sequential.functionalCall q (← module.state) nextObservations)
-        else pure nextTarget
+      let nextTarget ← targetValues nextObservations
+      let nextOnline ← if config.double then onlineValues nextObservations else pure nextTarget
       let targets : Tensor Float [batch] := Tensor.ofFn fun b =>
         ValueLearning.dqnTarget (row b).reward config.gamma (row b).terminated
           (Tensor.unstack nextTarget b)
@@ -185,23 +198,30 @@ def create (observationWidth n : Nat) (config : Config) (runtime : Session.Confi
       pure (pack, data)
     else
       throw <| IO.userError s!"DQN: a batch of {transitions.size} transitions, expected {batch}"
-  let values := do
-    let params ← module.state
-    pure fun (observation : Tensor Float [observationWidth]) =>
-      let output : Tensor Float [1, n] := nn.Sequential.forwardState (m := Id) single .eval
-        (params.cast (sameState seed)) (observation.reshape [1, observationWidth] (by simp))
-      output.reshape [n] (by simp)
+  let values := fun (observation : Tensor Float [observationWidth]) => do
+    let output ← singleValues (observation.reshape [1, observationWidth] (by simp))
+    pure (output.reshape [n] (by simp))
   let update := fun (transitions : Array (Experience observationWidth n)) => do
     let (pack, data) ← inputs transitions
     step pack data
     let completed ← updates.modifyGet fun k => (k + 1, k + 1)
     if completed % config.targetUpdateInterval == 0 then
-      let online ← module.state
-      target.modify (polyakUpdate config.tau online ·)
+      ParamList.update runtime (optim.Polyak.rule config.tau) target online
   let loss := fun (transitions : Array (Experience observationWidth n)) => do
     let (pack, data) ← inputs transitions
     pure (← module.loss pack data).item
   pure { values, update, loss }
+
+/-- `ofNetwork` at the MLP `nn.mlp observationWidth n config.network`. -/
+def create (observationWidth n : Nat) (config : Config) (runtime : Session.Config)
+    (sameState : ∀ seed,
+      nn.Sequential.stateShapes
+          (nn.build seed (nn.mlp observationWidth n config.network [config.batchSize])) =
+        nn.Sequential.stateShapes (nn.build seed (nn.mlp observationWidth n config.network [1])) :=
+      by intro _; rfl) :
+    IO (Agent observationWidth n) :=
+  ofNetwork observationWidth n config runtime
+    (fun batch => nn.mlp observationWidth n config.network [batch]) sameState
 
 end Agent
 
@@ -210,11 +230,10 @@ end Agent
 def evaluationReturn {State : Type} {observationWidth n : Nat} [NeZero n]
     (agent : Agent observationWidth n) (env : Environment State observationWidth n)
     (maxSteps : Nat) : IO Float := do
-  let values ← agent.values
   let mut state := env.initialState
   let mut total : Float := 0
   for _ in [0:maxSteps] do
-    let result := env.step state (Eval.greedy (values (env.observe state)))
+    let result := env.step state (Eval.greedy (← agent.values (env.observe state)))
     total := total + result.reward
     state := result.state
     if result.isDone then
@@ -244,15 +263,14 @@ def train {State : Type} {observationWidth n : Nat} [NeZero n]
   let mut state := env.initialState
   let mut episodeSteps := 0
   let mut counter := 0
-  let mut values ← agent.values
   for step in [0:steps] do
     let observation := env.observe state
     let key := Random.keyOf actionSeed step
     let draw : Float := Random.sampleUnit (Random.sampleNat key 0) ((2 : Nat) ^ 32)
-    let action : Fin n :=
+    let action : Fin n ←
       if draw < config.epsilon step then
-        ⟨Random.sampleNat key 1 % n, Nat.mod_lt _ (Nat.pos_of_ne_zero (NeZero.ne n))⟩
-      else Eval.greedy (values observation)
+        pure ⟨Random.sampleNat key 1 % n, Nat.mod_lt _ (Nat.pos_of_ne_zero (NeZero.ne n))⟩
+      else pure (Eval.greedy (← agent.values observation))
     let result := env.step state action
     buffer := buffer.push
       { state := observation, action, reward := result.reward,
@@ -267,7 +285,6 @@ def train {State : Type} {observationWidth n : Nat} [NeZero n]
       let (next, batch) := buffer.sampleRandom replaySeed counter config.batchSize
       counter := next
       agent.update batch
-      values ← agent.values
     if evaluationEvery > 0 && (step + 1) % evaluationEvery == 0 then
       let average ← evaluationReturn agent env maxEvaluationSteps
       onEvaluation (step + 1) average

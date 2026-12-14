@@ -12,7 +12,7 @@ public import TorchLean.NN.Checkpoint.Encoding
 public import TorchLean.NN.Json
 public import TorchLean.Tensor.Constructors
 import all Lean.Data.Json.Basic
-import TorchLean.Tensor.Rep.Traversal.Sequence
+import TorchLean.NN.Checkpoint.State
 
 /-!
 # PyTorch state dicts
@@ -111,7 +111,7 @@ attribute [local instance] StateEntry.storage StateEntry.encoding
   | entry :: signature => Tensor entry.scalar entry.shape × State signature
 
 /-- Every word of the entry's encoding decodes to the scalar it encodes. -/
-def StateEntry.Exact (entry : StateEntry) : Prop :=
+@[expose] def StateEntry.Exact (entry : StateEntry) : Prop :=
   ∀ x : entry.scalar, Checkpoint.Encoding.decode (Checkpoint.Encoding.encode x) =
     (.ok x : Except String entry.scalar)
 
@@ -156,8 +156,9 @@ private def stateJson (signature : List StateEntry) (s : State signature) : Json
   Json.mkObj [("format", Json.str stateFormat),
     ("entries", Json.mkObj (entryList signature s))]
 
-/-- The names in double quotes, separated by commas. -/
-private def quoted (names : List String) : String :=
+/-- The names in double quotes, separated by commas, as PyTorch's `load_state_dict` lists missing
+and unexpected keys. -/
+def quoted (names : List String) : String :=
   ", ".intercalate (names.map fun name => s!"\"{name}\"")
 
 /-- The names that `names` holds more than once, each once. -/
@@ -283,22 +284,6 @@ def loadStateDict (shapes : List Shape) (names : List String) (json : Json) :
 
 /-! ## Round trip -/
 
-omit [Checkpoint.Encoding α] in
-/-- `generateFlatM` builds `tensor` from reads that return its elements in row-major order. -/
-private theorem generateFlatM_ok {shape : Shape} (tensor : Tensor α shape)
-    (f : Fin shape.size → Except String α)
-    (hf : ∀ index : Fin (Shape.size shape),
-      f index = .ok (Tensor.getFlat tensor index)) :
-    Tensor.generateFlatM shape f = .ok tensor :=
-  calc Tensor.generateFlatM shape f
-      = Tensor.generateFlatM shape
-          (pure ∘ Tensor.getFlat tensor) :=
-        congrArg (Tensor.generateFlatM shape) (funext hf)
-    _ = .ok tensor := by
-        unfold Tensor.generateFlatM
-        rw [Tensor.sequenceFinM_pure]
-        exact congrArg Except.ok (Tensor.ofFlatFn_getFlat tensor)
-
 /-- `exactKeys` returns an object built from a list with distinct keys `keys`. -/
 private theorem exactKeys_ofList {context : String} {l : List (String × Json)}
     {keys : List String} (distinct : l.Pairwise (fun a b => ¬ compare a.1 b.1 = .eq))
@@ -332,7 +317,7 @@ private theorem entryTensor_entryJson
     Json.shapeField, Json.natArrayField, Json.shape_toJson,
     Json.nats_toJson, hword, Except.mapError, bind,
     Except.bind]
-  exact generateFlatM_ok tensor _ fun index => by simp
+  exact Checkpoint.generateFlatM_ok tensor _ fun index => by simp
 
 /-- The names of `entryList signature s` are the names of the signature. -/
 private theorem entryList_keys : (signature : List StateEntry) → (s : State signature) →

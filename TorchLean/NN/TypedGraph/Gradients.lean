@@ -353,6 +353,26 @@ def addContributions (ctx : GradientContext α shapes) (contribution : Contribut
   let updates := snapshot contribution.support (TensorLookup.add ctx.lookup contribution.lookup)
   (ctx.addUniform contribution.uniform).setMany updates
 
+/-- `addContributions` of a contribution over a context `a` that `shapes` extends, into the
+gradients of `shapes`: the uniform addition, then each entry of the support, read and set at its
+position in `shapes`. Inlined, so a reverse pass that keeps its gradients over one context passes no
+other context's shapes. -/
+@[inline] def addContributionsAt {a : List Shape} (h : a <+: shapes)
+    (ctx : GradientContext α shapes) (contribution : Contributions α a) :
+    GradientContext α shapes :=
+  let updates : List (Update α shapes) := contribution.support.map fun entry =>
+    let position := entry.2.ofPrefix h
+    ⟨entry.1, position, ctx.lookup.read position + contribution.lookup.read entry.2⟩
+  (ctx.addUniform contribution.uniform).setMany updates
+
+/-- A dense contribution over a context `a` that `shapes` extends, added into the gradients of
+`shapes` entry by entry, in order. -/
+def addDenseAt {a : List Shape} (h : a <+: shapes) (ctx : GradientContext α shapes)
+    (contribution : TensorPack α a) : GradientContext α shapes :=
+  (List.finRange a.length).foldl (fun ctx i =>
+    let position := (⟨i, rfl⟩ : Idx a (a.get i)).ofPrefix h
+    ctx.set position (ctx.lookup.read position + TensorPack.getIdx contribution ⟨i, rfl⟩)) ctx
+
 /-- Accumulating a contribution adds its lookup to the lookup of the context. -/
 theorem lookup_addContributions (ctx : GradientContext α shapes)
     (contribution : Contributions α shapes) :

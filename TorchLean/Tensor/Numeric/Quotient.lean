@@ -11,6 +11,8 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Rounding.Runt
 public import FloatLib.Floats.Formats.BinaryInterchange.DirectedSemantics.Rational.Conversion
 public import FloatLib.Floats.Formats.IEEE754.Native.Representation
 public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Value.CoreProof
+public import FloatLib.Floats.Formats.IEEE754.Native.Roundoff
+public import FloatLib.Floats.Formats.BinaryInterchange.Analysis.StandardModel
 public import TorchLean.Tensor.Numeric.Widening -- shake: keep
 
 /-!
@@ -635,6 +637,27 @@ nonzero numerator requires replay. This formula assumes `z` is the actual divisi
   let z := x / y
   (z, quotientFlags zeroFlag x z)
 
+/-- A checked product whose value is its operand `x`, by a factor `y` that is not the native zero,
+such as `x * 1` in a binary format, has `x`'s own range flags (`addSubFlags`: `x` subnormal or not
+finite), so its range check needs no product: a backend that knows a factor is one tests the
+operand alone and makes the same decision. -/
+theorem mulWithFlags_of_mul_eq [Mul α] {x y : α} (hxy : x * y = x) (hy : zeroFlag y = 0) :
+    mulWithFlags x y = (x, addSubFlags zeroFlag x) := by
+  have hbit : (zeroFlag x ^^^ 1) &&& (0 ^^^ 1) = zeroFlag x ^^^ 1 := by
+    unfold zeroFlag
+    cases x == NativeFormat.zero <;> rfl
+  simp only [mulWithFlags, productFlags, addSubFlags, hxy, hy, hbit]
+
+/-- The premises of `mulWithFlags_of_mul_eq` hold in binary64 at the operand `0.5` and the factor
+one, both decided on the words: `0.5 * 1` has the word of `0.5`, and one is not the native zero. -/
+theorem mulWithFlags_half_one :
+    mulWithFlags (0.5 : Float) 1 = (0.5, addSubFlags zeroFlag (0.5 : Float)) :=
+  mulWithFlags_of_mul_eq
+    (by
+      have h : Word.toBits ((0.5 : Float) * 1) = Word.toBits (0.5 : Float) := by decide
+      rw [← Word.ofBits_toBits ((0.5 : Float) * 1), h, Word.ofBits_toBits])
+    (by decide)
+
 end NativeFormat
 
 /-- Checked native arithmetic, encoding a finite value as its exact rational. -/
@@ -737,5 +760,173 @@ instance instRatCastFloat : RatCast Float where
 `1 + 2^-24`, which then rounds to even, `1`. -/
 instance instRatCastFloat32 : RatCast Float32 where
   ratCast value := Numeric.HostFloat.ofRat value
+
+section Unit
+
+open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
+
+/-- The number of 32-bit draws, `2^32`, built once: as a literal, compiled code would form it for
+every draw. -/
+@[noinline] def Numeric.HostFloat.drawCount : Nat := 2 ^ 32
+
+/-- The unit of a 32-bit draw `d` in binary64: `d` divided by `2^32` in binary64, which is the
+fraction `d / 2^32` rounded once for every `d < 2^32` (`unitDraw_eq`). -/
+@[inline] def Numeric.HostFloat.unitDraw (d : Nat) : Float :=
+  Float.ofNat d / Float.ofNat Numeric.HostFloat.drawCount
+
+/-- The binary64 quotient of two natural numbers in `(0, 2^53]` is their exact quotient rounded
+once: both are binary64 numbers. -/
+private theorem Numeric.HostFloat.toModel_ofFloat_ofNat_div_ofNat {a b : Nat}
+    (ha : 0 < a) (ha' : a ≤ 2 ^ 53) (hb : 0 < b) (hb' : b ≤ 2 ^ 53) :
+    ExecFloat.Binary.toModel
+        (ExecFloat.Binary.ofFloat (Float.ofNat a / Float.ofNat b) : Binary64) =
+      Model.ofRat .binary64 ((a : ℚ) / b) := by
+  have hfmt : FloatFormat.binary64.isIEEE = true := by decide
+  have hmax : (2 : ℝ) ^ 53 ≤ Model.toReal (Model.posMaxFinite .binary64) := by
+    rw [Model.toReal_posMaxFinite_ieee _ hfmt]
+    norm_num [FloatFormat.ieeeMaxNormalExponent, FloatLib.Floats.Formats.Flocq.bpow,
+      Model.pow2_eq_two_pow, FloatLib.Numerics.binaryRadix, FloatLib.Numerics.Radix.toReal,
+      show FloatFormat.binary64.fracWidth = 52 from rfl,
+      show FloatFormat.binary64.bias = 1023 from rfl]
+    have h2 : (2 : ℝ) ≤ 2 ^ 971 := le_self_pow₀ (by norm_num) (by norm_num)
+    exact le_trans (by norm_num) (mul_le_mul_of_nonneg_left h2 (by norm_num))
+  -- A natural number `n ≤ 2^53` converts to a finite model of value `n`.
+  have hnat : ∀ n : Nat, n ≤ 2 ^ 53 →
+      Model.isFinite (Model.ofRat .binary64 (n : ℚ)) = true ∧
+        Model.toReal (Model.ofRat .binary64 (n : ℚ)) = n := by
+    intro n hn
+    have hfin := Model.isFinite_ofRat (format := .binary64) (n : ℚ) hfmt (by
+      rw [Rat.cast_natCast, Nat.abs_cast]
+      exact le_trans (by exact_mod_cast hn) hmax)
+    refine ⟨hfin, ?_⟩
+    rw [Model.toReal_ofRat_eq_roundAt _ hfmt hfin, Rat.cast_natCast]
+    have := Model.roundAt_intCast_of_abs_le .binary64 (n := (n : ℤ)) (by
+      rw [Int.cast_natCast, Nat.abs_cast]
+      exact_mod_cast hn)
+    simpa using this
+  have hofNat : ∀ n : Nat,
+      ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat (Float.ofNat n) : Binary64) =
+        Model.ofRat .binary64 (n : ℚ) := by
+    intro n
+    rw [ExecFloat.Binary.toModel_ofFloat_ofNat]
+    change _ = Model.roundRat FloatFormat.binary64 (decide ((n : ℚ).num < 0)) (n : ℚ).num.natAbs
+      (n : ℚ).den
+    simp [show ¬((n : ℤ) < 0) from not_lt.mpr (Int.natCast_nonneg n)]
+  have hnative : ∀ n : Nat, n ≤ 2 ^ 53 → (Float.ofNat n).isFinite = true := by
+    intro n hn
+    rw [← ExecFloat.Binary.isFinite_ofFloat]
+    change Model.isFinite
+      (ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat (Float.ofNat n) : Binary64)) = true
+    rw [hofNat]
+    exact (hnat n hn).1
+  obtain ⟨hxfin, hx⟩ := hnat a ha'
+  obtain ⟨hyfin, hy⟩ := hnat b hb'
+  have hy0 : Model.isZero (Model.ofRat .binary64 (b : ℚ)) = false := by
+    cases h : Model.isZero (Model.ofRat .binary64 (b : ℚ)) with
+    | false => rfl
+    | true =>
+        have := (Model.isZero_eq_true_iff_toReal_eq_zero _ hyfin).mp h
+        rw [hy] at this
+        exact absurd this (by positivity)
+  have hquot : (0 : ℝ) < (a : ℝ) / b := by positivity
+  have hbound : |(a : ℝ) / b| ≤ Model.toReal (Model.posMaxFinite .binary64) := by
+    rw [abs_of_pos hquot]
+    refine le_trans (div_le_self (by positivity) (by exact_mod_cast hb)) (le_trans ?_ hmax)
+    exact_mod_cast ha'
+  have hdivfin := Model.isFinite_div_of_abs_div_le_posMaxFinite _ _ hfmt hxfin hyfin hy0
+    (by rwa [hx, hy])
+  have hqfin := Model.isFinite_ofRat (format := .binary64) ((a : ℚ) / b) hfmt
+    (by rwa [Rat.cast_div, Rat.cast_natCast, Rat.cast_natCast])
+  rw [ExecFloat.Binary.toModel_ofFloat_div_of_isFinite _ _ (hnative a ha') (hnative b hb'),
+    hofNat, hofNat]
+  have hdiv := Model.toReal_div_eq_roundAt _ _ hfmt hyfin hdivfin
+  rw [hx, hy] at hdiv
+  have hq := Model.toReal_ofRat_eq_roundAt _ hfmt hqfin
+  rw [Rat.cast_div, Rat.cast_natCast, Rat.cast_natCast] at hq
+  have hpos : Model.underflowErrorAt .binary64 < (a : ℝ) / b := by
+    rw [Model.underflowErrorAt_eq,
+      show FloatFormat.binary64.minSubnormalExponent - 1 = -((1075 : ℕ) : ℤ) from rfl, zpow_neg,
+      zpow_natCast]
+    refine lt_of_lt_of_le (b := 1 / 2 ^ 53) ?_ ?_
+    · rw [one_div]
+      exact inv_strictAnti₀ (by positivity) (pow_lt_pow_right₀ one_lt_two (by norm_num))
+    rw [div_le_div_iff₀ (by positivity) (by positivity), one_mul]
+    exact le_trans (by exact_mod_cast hb')
+      (le_mul_of_one_le_left (by positivity) (by exact_mod_cast ha))
+  apply Model.eq_of_toReal_eq_of_nonzero
+  · exact hdiv.trans hq.symm
+  · intro h0
+    exact (Model.roundAt_pos _ hpos).ne' (hdiv.symm.trans h0)
+
+/-- The binary64 unit of a draw `d < 2^32` is the rational cast of the fraction `d / 2^32`, rounded
+once: the cast divides the numerator and the denominator of the fraction in lowest terms, which
+are at most `2^32`, and both quotients round the same fraction once. -/
+theorem Numeric.HostFloat.unitDraw_eq {d : Nat} (hd : d < 2 ^ 32) :
+    Numeric.HostFloat.unitDraw d = (Rat.cast ((d : ℚ) / ((2 ^ 32 : ℕ) : ℚ)) : Float) := by
+  set q : ℚ := (d : ℚ) / ((2 ^ 32 : ℕ) : ℚ)
+  have hqdiv : q = Rat.divInt d (2 ^ 32 : ℕ) := Rat.natCast_div_eq_divInt _ _
+  have hden : q.den ≤ 2 ^ 32 := by
+    have h := Rat.den_dvd (d : ℤ) ((2 ^ 32 : ℕ) : ℤ)
+    rw [← hqdiv] at h
+    exact_mod_cast Int.le_of_dvd (by positivity) h
+  have hnum : q.num.natAbs ≤ d := by
+    rcases Nat.eq_zero_or_pos d with h0 | hpos
+    · subst h0
+      simp [q]
+    · have h := Rat.num_dvd (d : ℤ) (b := ((2 ^ 32 : ℕ) : ℤ)) (by positivity)
+      rw [← hqdiv] at h
+      exact Nat.le_of_dvd hpos (by simpa using Int.natAbs_dvd_natAbs.mpr h)
+  have hnonneg : ¬ q.num < 0 := not_lt.mpr (Rat.num_nonneg.mpr (by positivity))
+  have hbound : q.num.natAbs ≤ 2 ^ 53 ∧ q.den ≤ 2 ^ 53 :=
+    ⟨le_trans hnum (le_trans hd.le (by norm_num)), le_trans hden (by norm_num)⟩
+  -- The cast takes the fast path of `HostFloat.ofRat`.
+  have hrhs : (Rat.cast q : Float) = Float.ofNat q.num.natAbs / Float.ofNat q.den := by
+    change Numeric.HostFloat.ofRat q = _
+    unfold Numeric.HostFloat.ofRat
+    simp only [show (Numeric.HostFloat.format Float).fracWidth + 1 = 53 from rfl, hbound.1,
+      hbound.2, decide_true, Bool.and_self, ↓reduceIte, hnonneg]
+    rfl
+  rw [hrhs]
+  rcases Nat.eq_zero_or_pos d with h0 | hpos
+  · subst h0
+    have hq0 : q = 0 := by simp [q]
+    rw [hq0]
+    change Numeric.HostFloat.unitDraw 0 = Float.ofNat 0 / Float.ofNat 1
+    have h : (Numeric.HostFloat.unitDraw 0).toBits = (Float.ofNat 0 / Float.ofNat 1).toBits := by
+      decide
+    calc Numeric.HostFloat.unitDraw 0
+        = Numeric.Word.ofBits (Numeric.Word.toBits (Numeric.HostFloat.unitDraw 0)) :=
+          (Numeric.Word.ofBits_toBits _).symm
+      _ = Numeric.Word.ofBits (Numeric.Word.toBits (Float.ofNat 0 / Float.ofNat 1)) :=
+          congrArg Numeric.Word.ofBits (congrArg UInt64.toBitVec h)
+      _ = _ := Numeric.Word.ofBits_toBits _
+  · have hnumpos : 0 < q.num.natAbs :=
+      Int.natAbs_pos.mpr (Rat.num_ne_zero.mpr (by positivity))
+    have hcast : ((q.num.natAbs : ℕ) : ℚ) = q.num := by
+      rw [← Int.cast_natCast, Int.natAbs_of_nonneg (le_of_not_gt hnonneg)]
+    have hval : ((q.num.natAbs : ℕ) : ℚ) / (q.den : ℚ) = q := by
+      rw [hcast]
+      exact Rat.num_div_den q
+    have hl := Numeric.HostFloat.toModel_ofFloat_ofNat_div_ofNat hpos
+      (le_trans hd.le (by norm_num)) (by positivity : 0 < 2 ^ 32) (by norm_num)
+    have hr := Numeric.HostFloat.toModel_ofFloat_ofNat_div_ofNat hnumpos hbound.1
+      q.den_pos hbound.2
+    have heq :
+        ExecFloat.Binary.toModel
+            (ExecFloat.Binary.ofFloat (Numeric.HostFloat.unitDraw d) : Binary64) =
+          ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat
+            (Float.ofNat q.num.natAbs / Float.ofNat q.den) : Binary64) := by
+      rw [hr, hval]
+      exact hl
+    calc Numeric.HostFloat.unitDraw d
+        = ExecFloat.Binary.toFloat
+            (ExecFloat.Binary.ofFloat (Numeric.HostFloat.unitDraw d) : Binary64) :=
+          (ExecFloat.Binary.toFloat_ofFloat _).symm
+      _ = ExecFloat.Binary.toFloat (ExecFloat.Binary.ofFloat
+            (Float.ofNat q.num.natAbs / Float.ofNat q.den) : Binary64) :=
+          by rw [Configured.Family.toModel_injective heq]
+      _ = _ := ExecFloat.Binary.toFloat_ofFloat _
+
+end Unit
 
 end TorchLean

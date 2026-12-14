@@ -9,6 +9,7 @@ module
 public import TorchLean.Verify.Reveal.Native
 public import TorchLean.Verify.Reveal.Probe
 public import TorchLean.Verify.Reveal.Record
+public import TorchLean.Tensor.Bytes
 
 /-!
 # Revealing the tree of a kernel that runs
@@ -247,19 +248,8 @@ def Info.ofHeader (line : String) : Info :=
     device := get "device", dtype := get "dtype"
     settings := fields.filter fun (k, _) => k ∉ known }
 
-/-- `b` with the little-endian bytes of `x` appended. -/
-private def pushWord (b : ByteArray) (x : UInt64) : ByteArray := Id.run do
-  let mut b := b
-  for i in [0:8] do
-    b := b.push (x >>> (8 * i).toUInt64).toUInt8
-  return b
-
-/-- The little-endian word of the bytes of `b` from `o`. -/
-private def Kernel.withProcess.word (b : ByteArray) (o : Nat) : UInt64 := Id.run do
-  let mut x : UInt64 := 0
-  for i in [0:8] do
-    x := x ||| (b.get! (o + i)).toUInt64 <<< (8 * i).toUInt64
-  return x
+/-- `b` with the eight little-endian bytes of `x` appended (`Bytes.pushWordLE`). -/
+private def pushWord (b : ByteArray) (x : UInt64) : ByteArray := Bytes.pushWordLE b 8 x.toNat
 
 /-- Reads `k` bytes, failing if the stream ends first. -/
 private partial def Kernel.withProcess.readBytes (h : IO.FS.Handle) (k : Nat)
@@ -320,7 +310,7 @@ def Kernel.withProcess {β : Type} (cmd : String) (args : Array String) (f : Ker
       stdin.flush
       let bytes ← withProcess.readBytes child.stdout (8 * group.length)
       outs := outs ++ (List.range group.length).map fun r =>
-        Float.ofBits (withProcess.word bytes (8 * r))
+        Float.ofBits (Bytes.uint64LE bytes (8 * r))
     return outs.toList }
   let b ← try f k catch e => fail e
   finish

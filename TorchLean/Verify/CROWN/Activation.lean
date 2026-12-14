@@ -72,6 +72,20 @@ def relaxUpperScalar (l u : α) : Relaxation α :=
     { slope := 0, bias := 0 }
 
 /--
+A line of slope `s` above ReLU on `[l, u]`, for any `s`: the bias is the larger of
+`relu l - s * l` and `relu u - s * u`, each rounded up through `BoundOps`, so the line is on or
+above ReLU at both ends of the interval, and ReLU is convex, so on all of it
+(`TorchLean.CROWN.ReLU.chordUpper_sound`). With exact arithmetic and the slope `u / (u - l)` of
+`relaxUpperScalar` at `l < 0 < u`, both are `-s * l` and the line is CROWN's chord, and with slope
+`1` at `0 ≤ l` or `0` at `u ≤ 0` the bias is `0`. Under rounding the slope may be any value of the
+scalar, and only the bias pays for it.
+-/
+def chordUpper [BoundOps α] (l u s : α) : Relaxation α :=
+  { slope := s
+    bias := max (BoundOps.subUp (max l 0) (BoundOps.mulDown s l))
+      (BoundOps.subUp (max u 0) (BoundOps.mulDown s u)) }
+
+/--
 Propagation of an affine form through ReLU with per-neuron relaxations.
 
 From `y ≈ A*x + c` and per-output relaxations `(slopeᵢ, biasᵢ)` it builds the affine form

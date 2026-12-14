@@ -303,7 +303,8 @@ computes its output and its output bound from the context and the bounds built s
 prefix of the graph is evaluated again. The first component is the evaluation of the runtime graph
 (`evalTrace_fst`); a reverse pass reads both components back (`backpropBounds`).
 -/
-def evalTrace {Γ ss : List Shape} (g : SnocGraph (FwdNode (α := α) toSpec dR dA) Γ ss)
+def evalTrace {Γ : List Shape} {ss : SnocList Shape} (g : SnocGraph (FwdNode (α
+    := α) toSpec dR dA) Γ ss)
     (epsIn : ErrorBounds Γ) (xR : TensorPack α Γ) :
     TensorPack α (Γ ++ ss) × ErrorBounds (Γ ++ ss) :=
   g.eval (S := fun Δ => TensorPack α Δ × ErrorBounds Δ)
@@ -313,15 +314,16 @@ def evalTrace {Γ ss : List Shape} (g : SnocGraph (FwdNode (α := α) toSpec dR 
     (xR, epsIn)
 
 /-- The runtime context of `evalTrace` is the evaluation of the runtime graph at `dA`. -/
-theorem evalTrace_fst {Γ ss : List Shape} (g : SnocGraph (FwdNode (α := α) toSpec dR dA) Γ ss)
+theorem evalTrace_fst {Γ : List Shape} {ss : SnocList Shape} (g : SnocGraph (FwdNode (α
+    := α) toSpec dR dA) Γ ss)
     (epsIn : ErrorBounds Γ) (xR : TensorPack α Γ) :
     (evalTrace g epsIn xR).1 = GraphData.eval (g.map FwdNode.runtime) xR dA := by
   induction g with
   | nil => rfl
   | snoc g node ih =>
-      change Pack.cast (List.append_assoc _ _ _) (Pack.snoc (evalTrace g epsIn xR).1
+      change Pack.cast (SnocList.append_toList_snoc _ _ _) (Pack.snoc (evalTrace g epsIn xR).1
           (node.runtime.forward (evalTrace g epsIn xR).1 dA)) =
-        Pack.cast (List.append_assoc _ _ _)
+        Pack.cast (SnocList.append_toList_snoc _ _ _)
           (Pack.snoc (GraphData.eval (g.map FwdNode.runtime) xR dA)
             (node.runtime.forward (GraphData.eval (g.map FwdNode.runtime) xR dA) dA))
       rw [ih]
@@ -331,21 +333,23 @@ Propagate an input error list `epsIn` through the whole graph, producing bounds 
 the bounds of `evalTrace`. Each node computes its output bound from the current bounds and the
 runtime context, and `evalBounds` composes these local transformers along the graph.
 -/
-def evalBounds {Γ ss : List Shape} (g : SnocGraph (FwdNode (α := α) toSpec dR dA) Γ ss)
+def evalBounds {Γ : List Shape} {ss : SnocList Shape} (g : SnocGraph (FwdNode (α
+    := α) toSpec dR dA) Γ ss)
     (epsIn : ErrorBounds Γ) (xR : TensorPack α Γ) : ErrorBounds (Γ ++ ss) :=
   (evalTrace g epsIn xR).2
 
 /-- The premises of all nodes of a forward graph: each node's premise holds at its input bounds,
 as computed by `evalBounds` on the preceding graph, and at the context the runtime graph computes
 there. -/
-def evalPremises {Γ ss : List Shape} (g : SnocGraph (FwdNode (α := α) toSpec dR dA) Γ ss)
+def evalPremises {Γ : List Shape} {ss : SnocList Shape} (g : SnocGraph (FwdNode (α
+    := α) toSpec dR dA) Γ ss)
     (epsIn : ErrorBounds Γ) (xR : TensorPack α Γ) : Prop :=
   g.All fun previous node =>
     node.premise (evalBounds previous epsIn xR)
       (GraphData.eval (previous.map FwdNode.runtime) xR dA)
 
 /-- `eval_approx` on the two components of `evalTrace`. -/
-theorem approxCtx_evalTrace {Γ ss : List Shape}
+theorem approxCtx_evalTrace {Γ : List Shape} {ss : SnocList Shape}
     (g : SnocGraph (FwdNode (α := α) toSpec dR dA) Γ ss)
     (xS : TensorPack ℝ Γ) (xR : TensorPack α Γ) (epsIn : ErrorBounds Γ)
     (hIn : ApproxCtx (α := α) toSpec xS xR epsIn) (hpremises : evalPremises g epsIn xR) :
@@ -357,7 +361,7 @@ theorem approxCtx_evalTrace {Γ ss : List Shape}
       have hpremise : node.premise (evalTrace g epsIn xR).2 (evalTrace g epsIn xR).1 := by
         rw [evalTrace_fst]
         exact hpremises.2
-      exact ApproxCtx.cast (List.append_assoc _ _ _)
+      exact ApproxCtx.cast (SnocList.append_toList_snoc _ _ _)
         (ApproxCtx.snoc (ih hpremises.1) (node.sound _ _ _ hpremise (ih hpremises.1)))
 
 /--
@@ -370,7 +374,8 @@ The proof is `approxCtx_evalTrace`, an induction over the graph. Each step appli
 local theorem `RuntimeApprox.FwdNode.sound` and extends the context approximation with
 `RuntimeApprox.ApproxCtx.snoc`.
 -/
-theorem eval_approx {Γ ss : List Shape} (g : SnocGraph (FwdNode (α := α) toSpec dR dA) Γ ss)
+theorem eval_approx {Γ : List Shape} {ss : SnocList Shape} (g : SnocGraph (FwdNode (α
+    := α) toSpec dR dA) Γ ss)
     (xS : TensorPack ℝ Γ) (xR : TensorPack α Γ) (epsIn : ErrorBounds Γ)
     (hIn : ApproxCtx (α := α) toSpec xS xR epsIn) (hpremises : evalPremises g epsIn xR) :
     ApproxCtx (α := α) toSpec (GraphData.eval (g.map FwdNode.real) xS dR)

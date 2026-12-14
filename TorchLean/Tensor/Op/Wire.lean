@@ -9,33 +9,40 @@ module
 public import TorchLean.Tensor.Op.Table
 public import Mathlib.Data.Fintype.Card
 public import Mathlib.Logic.Equiv.Fintype
+meta import Lean.Elab.Command
 
 /-!
 # The wire records of the registered operators
 
-An erased operator is `Σ ins outs, Op ins outs`. `Op.encode` writes it as a wire record
-(`Op.Wire`): the format version `Op.Wire.formatVersion`, the constructor's name as its tag, and one
-field (`Op.Wire.Field`) for each implicit shape and attribute, in binder order. The fields are
-shapes, naturals, Booleans, lists of naturals for axis lists and functions on `Fin r`, and pairs for
-batch dimensions. A mask is an optional array of Booleans, a custom node's name is a string, a
-generalized operator's element type is an `Op.Element` and a reduction's order is a
-`ReduceOrder`. Every attribute has its field in every record, at every value: a square root writes
-its policy code, a generalized operator its element (the scalar too), a reduction, contraction,
-matrix product, pool or cumulative sum, product, maximum or minimum its order (the left fold too),
-a loss with a `Loss.Reduction` its reduction (as the Boolean `reduction == .mean`), `pow` the role
-of its exponent (as the Boolean `exponent == .live`), `crossEntropy` its input (as the Boolean
-`input == .probabilities`), `softplus` its tail (as the Boolean `tail == .linear`), `clamp` its
-bounds' code, whether they are tensors and whether its ties are closed, and `multiheadAttention` its
-leading shape, `[]` for one sequence.
+An erased operator is `Σ ins outs, Op ins outs`. `Op.encode` writes it as a wire record (`Op.Wire`):
+the format version `Op.Wire.formatVersion`, the constructor's name as its tag, and one field
+(`Op.Wire.Field`) for each implicit shape and attribute, in binder order. The fields are shapes,
+naturals, Booleans, lists of naturals for axis lists and functions on `Fin r`, and pairs for batch
+dimensions. A custom node's name is a string, a generalized operator's element type is an
+`Op.Element` and a reduction's order is a `ReduceOrder`. Every attribute has its field in every
+record, at every value: a square root writes its policy code, a generalized operator its element
+(the scalar too), a reduction, contraction, matrix product, pool or cumulative sum, product, maximum
+or minimum its order (the left fold too), a loss with a `Loss.Reduction` its reduction (as the
+Boolean `reduction == .mean`), `pow` the role of its exponent (as the Boolean `exponent == .live`),
+`crossEntropy` its input (as the Boolean `input == .probabilities`), `softplus` its tail (as the
+Boolean `tail == .linear`), `clamp` its bounds' code, whether they are tensors and whether its ties
+are closed, `multiheadAttention` its leading shape, `[]` for one sequence, and the attention
+operators whether they take a mask (as the Boolean `masking == .masked`; the mask itself is an
+input).
 
-Records are version 20 (`Op.Wire.formatVersion`), and `Op.decode` accepts version 20 only. Proof
+Records are version 21 (`Op.Wire.formatVersion`), and `Op.decode` accepts version 21 only. Proof
 attributes are not sent, and `Op.decode` decides each one. It checks what the typed operator needs:
-an axis below the rank, a mask of the right length, an equivalence that is a bijection and a key
+an axis below the rank, an equivalence that is a bijection and a key
 below `2 ^ 64`. On an arithmetic operator or a comparison the element must be numeric. It rejects
 any unknown tag and any field list other than its tag's. It does not run `Op.check`: a decoded
 pooling with an ill-formed window is an operator value, which a recorder rejects before reading its
 input. The ports are recomputed from the attributes, so two operators at different shapes have
 different records. `TorchLean.Tensor.Op.Codec` proves that decoding inverts encoding.
+
+`Op.tag` reads the tag from the constructor alone, without building the record: one case per
+constructor, each its literal name, which `ctor_name%` generates from the declaration of `Op`.
+`Op.encode_tag` proves it the tag of `Op.encode` at every operator, so the eager interpreter, the
+session and the recorders, which need the tag at every call, read it there.
 
 The record holds attributes only. A frozen scalar (an epsilon, a slope) is a graph input and a
 custom node's program is graph payload, so neither is part of the operator value. A record
@@ -44,6 +51,33 @@ identifies an operator, not its arithmetic. What the operator computes at a scal
 `remainder`) is that of the TorchLean revision that evaluates the record. An artifact whose results
 must be reproduced should cite that revision alongside its records.
 -/
+
+meta section
+
+open Lean Elab Term Meta in
+/-- `ctor_name% T` is the function from the values of the inductive type `T` to the names of their
+constructors (the last component of each), at every value of `T`'s parameters and indices: one
+`casesOn` of `T` whose case of the constructor `c` is the literal name of `c`, so it reduces in one
+step at a constructor and compiles to a jump on the constructor. -/
+elab "ctor_name% " t:ident : term => do
+  let ind ← getConstInfoInduct (← realizeGlobalConstNoOverloadWithInfo t)
+  let levels := ind.levelParams.map mkLevelParam
+  let string := Lean.mkConst ``String
+  forallTelescope ind.type fun args _ => do
+    let params := args.extract 0 ind.numParams
+    let indices := args.extract ind.numParams args.size
+    let value := mkAppN (Lean.mkConst ind.name levels) args
+    withLocalDeclD `x value fun x => do
+      let motive ← mkLambdaFVars indices
+        (← withLocalDeclD `y value fun y => mkLambdaFVars #[y] string)
+      let cases ← ind.ctors.toArray.mapM fun c => do
+        forallTelescope (← inferType (mkAppN (Lean.mkConst c levels) params)) fun fields _ =>
+          mkLambdaFVars fields (mkStrLit c.lastComponentAsString)
+      let body := mkAppN (Lean.mkConst (mkCasesOnName ind.name) (.succ .zero :: levels))
+        (params ++ #[motive] ++ indices ++ #[x] ++ cases)
+      mkLambdaFVars (args.push x) body
+
+end
 
 @[expose] public section
 
@@ -82,8 +116,6 @@ inductive Op.Wire.Field where
   | pairs (value : List (Nat × Nat))
   /-- A Boolean. -/
   | bool (value : Bool)
-  /-- An optional mask, row-major. -/
-  | mask (value : Option (Array Bool))
   /-- A name. -/
   | name (value : String)
   /-- The element type of a generalized operator. -/
@@ -107,13 +139,14 @@ namespace Op.Wire
 /-- The format version of the records `Op.encode` writes and the one version `Op.decode` reads,
 raised by any change that makes a stored record name another operator or other attributes, or fail
 to decode. -/
-def formatVersion : Nat := 20
+def formatVersion : Nat := 21
 
-/-- `i` as an index below `n`, if it is one. -/
-def fin? (n i : Nat) : Option (Fin n) := if h : i < n then some ⟨i, h⟩ else none
+/-- `i` as an index below `n`, if it is one: `Tensor.ReduceOrder.position`. -/
+def fin? (n i : Nat) : Option (Fin n) := Tensor.ReduceOrder.position n i
 
 /-- `fin? n` reads back every index below `n` from its value. -/
-@[simp] theorem fin?_val {n : Nat} (i : Fin n) : fin? n i.val = some i := by simp [fin?]
+@[simp] theorem fin?_val {n : Nat} (i : Fin n) : fin? n i.val = some i :=
+  Tensor.ReduceOrder.position_of_lt i.isLt
 
 /-- Every entry of `l` as an index below `n`, if each is one. -/
 def finList? (n : Nat) (l : List Nat) : Option (List (Fin n)) := l.mapM (fin? n)
@@ -337,27 +370,50 @@ def clampBounds? : Nat → Option Op.ClampBounds
     clampBounds? (clampBoundsCode bounds) = some bounds := by
   cases bounds <;> rfl
 
-/-- A cast source as a natural: `0` for Booleans, `bound + 1` for indices below `bound`. -/
-def castSourceCode : Op.CastSource → Nat
-  | .bool => 0
-  | .index bound => bound + 1
+/-- The tie rule of a clamp as a field: the Boolean `ties = .closed` for `.interior` and
+`.closed`, as records before `.split` wrote them, and the natural `2` for `.split`. -/
+def clampTiesField : Tensor.ClampTies → Field
+  | .interior => .bool false
+  | .closed => .bool true
+  | .split => .nat 2
 
-/-- The cast source of a code. Every natural is the code of one. -/
-def castSourceOfCode : Nat → Op.CastSource
-  | 0 => .bool
-  | bound + 1 => .index bound
+/-- The tie rule of a clamp of a field. -/
+def clampTies? : Field → Option Tensor.ClampTies
+  | .bool false => some .interior
+  | .bool true => some .closed
+  | .nat 2 => some .split
+  | _ => none
 
-/-- `castSourceOfCode` reads back every `Op.CastSource` from its code. -/
-@[simp] theorem castSourceOfCode_code (source : Op.CastSource) :
-    castSourceOfCode (castSourceCode source) = source := by
+/-- `clampTies?` reads back every `Tensor.ClampTies` from its field. -/
+@[simp] theorem clampTies?_field (ties : Tensor.ClampTies) :
+    clampTies? (clampTiesField ties) = some ties := by
+  cases ties <;> rfl
+
+/-- A cast source as a record field: the natural `0` for Booleans and `bound + 1` for indices below
+`bound`, and the element field of their integer type for integer words. -/
+def castSourceField : Op.CastSource → Field
+  | .bool => .nat 0
+  | .index bound => .nat (bound + 1)
+  | .integer signed width => .element (.integer signed width)
+
+/-- The cast source of a field. Every natural is the field of a Boolean or index source, and the
+element field of an integer type that of its words. -/
+def castSource? : Field → Option Op.CastSource
+  | .nat 0 => some .bool
+  | .nat (bound + 1) => some (.index bound)
+  | .element (.integer signed width) => some (.integer signed width)
+  | _ => none
+
+/-- `castSource?` reads back every `Op.CastSource` from its field. -/
+@[simp] theorem castSource?_field (source : Op.CastSource) :
+    castSource? (castSourceField source) = some source := by
   cases source <;> rfl
 
-/-- The code of an index below `bound` is the code of an index below `0` plus `bound`, so that the
-op table lists one index code. -/
-theorem castSourceCode_index (bound : Nat) :
-    castSourceCode (.index bound) = castSourceCode (.index 0) + bound := by
-  show bound + 1 = 0 + 1 + bound
-  omega
+/-- The field of an index below `bound` is the natural of an index below `0` plus `bound`, so that
+the op table lists one index code. -/
+theorem castSourceField_index (bound : Nat) :
+    castSourceField (.index bound) = .nat (1 + bound) := by
+  simp [castSourceField, Nat.add_comm]
 
 /-- A side of `Op.bitcast` as a natural: `0` for the scalar, `1` for an unsigned and `2` for a
 signed integer. -/
@@ -394,32 +450,6 @@ def scheduleOfCode : Nat → Softmax.Schedule
     scheduleOfCode (scheduleCode schedule) = schedule := by
   cases schedule <;> rfl
 
-/-- The entries of a mask, row-major. -/
-def maskEntries {a b : Nat} (mask : Tensor Bool [a, b]) : Array Bool :=
-  Array.ofFn fun i => mask (Shape.Coord.unlinearize i)
-
-/-- The mask with the given entries, if they are `a * b` of them. `none` stays `none`. -/
-def mask? (a b : Nat) : Option (Array Bool) → Option (Option (Tensor Bool [a, b]))
-  | none => some none
-  | some l =>
-    if h : l.size = Shape.size [a, b] then
-      some (some (Tensor.ofCoordFn fun c => l[(Shape.Coord.linearize c).val]'(by
-        rw [h]; exact (Shape.Coord.linearize c).isLt)))
-    else none
-
-/-- `mask? a b` reads back every optional mask from its entries. -/
-@[simp] theorem mask?_map {a b : Nat} (m : Option (Tensor Bool [a, b])) :
-    mask? a b (m.map maskEntries) = some m := by
-  cases m with
-  | none => rfl
-  | some mask =>
-    simp only [Option.map_some, mask?, maskEntries, Array.size_ofFn, dite_true]
-    congr 2
-    apply Tensor.ext
-    intro c
-    simp only [Tensor.get_ofCoordFn, Array.getElem_ofFn]
-    exact congrArg (Tensor.get mask) (Shape.Coord.unlinearize_linearize c)
-
 end Op.Wire
 
 open Op.Wire in
@@ -454,7 +484,7 @@ def Op.encode : (Σ ins outs, Op ins outs) → Op.Wire
   | ⟨_, _, @Op.safeLogSoftplus s⟩ => ⟨formatVersion, "safeLogSoftplus", [.shape s]⟩
   | ⟨_, _, @Op.clamp s bounds bound ties⟩ =>
       ⟨formatVersion, "clamp", [.shape s, .nat (clampBoundsCode bounds), .bool (bound == .tensor),
-        .bool (ties == .closed)]⟩
+        clampTiesField ties]⟩
   | ⟨_, _, @Op.scale s⟩ => ⟨formatVersion, "scale", [.shape s]⟩
   | ⟨_, _, @Op.elu s⟩ => ⟨formatVersion, "elu", [.shape s]⟩
   | ⟨_, _, @Op.leakyReLU s⟩ => ⟨formatVersion, "leakyReLU", [.shape s]⟩
@@ -462,9 +492,12 @@ def Op.encode : (Σ ins outs, Op ins outs) → Op.Wire
   | ⟨_, _, @Op.logSoftmax s dim⟩ => ⟨formatVersion, "logSoftmax", [.shape s, .nat dim.val]⟩
   | ⟨_, _, @Op.linear lead inDim outDim⟩ =>
       ⟨formatVersion, "linear", [.shape lead, .nat inDim, .nat outDim]⟩
-  | ⟨_, _, @Op.attentionFromScores batch rows keys width mask⟩ =>
+  | ⟨_, _, @Op.attentionFromScores batch rows keys width masking .weighted⟩ =>
       ⟨formatVersion, "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width,
-        .mask (mask.map maskEntries)]⟩
+        .bool (masking == .masked)]⟩
+  | ⟨_, _, @Op.attentionFromScores batch rows keys width masking .unweighted⟩ =>
+      ⟨formatVersion, "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width,
+        .bool (masking == .masked), .bool false]⟩
   | ⟨_, _, @Op.sort s dim descending e⟩ =>
       ⟨formatVersion, "sort", [.shape s, .nat dim.val, .bool descending, .element e]⟩
   | ⟨_, _, @Op.topk s k dim _ largest⟩ =>
@@ -585,9 +618,9 @@ def Op.encode : (Σ ins outs, Op ins outs) → Op.Wire
       ⟨formatVersion, "batchNorm", [.shape s, .nat dim.val]⟩
   | ⟨_, _, @Op.batchNormRunning s dim⟩ =>
       ⟨formatVersion, "batchNormRunning", [.shape s, .nat dim.val]⟩
-  | ⟨_, _, @Op.multiheadAttention batch n numHeads dModel headDim _ mask⟩ =>
+  | ⟨_, _, @Op.multiheadAttention batch n numHeads dModel headDim _ masking⟩ =>
       ⟨formatVersion, "multiheadAttention", [.shape batch, .nat n, .nat numHeads, .nat dModel,
-        .nat headDim, .mask (mask.map maskEntries)]⟩
+        .nat headDim, .bool (masking == .masked)]⟩
   | ⟨_, _, @Op.convTranspose s k r dims stride padLow padHigh outputPadding dilation groups⟩ =>
       ⟨formatVersion, "convTranspose", [.shape s, .shape k, .nat r,
         .nats (List.ofFn fun i => (dims.input i).val),
@@ -644,15 +677,14 @@ def Op.encode : (Σ ins outs, Op ins outs) → Op.Wire
       ⟨formatVersion, "flip", [.shape s, .nats (dims.map (·.val)), .element e]⟩
   | ⟨_, _, @Op.broadcastedIota s dim⟩ =>
       ⟨formatVersion, "broadcastedIota", [.shape s, .nat dim.val]⟩
-  | ⟨_, _, @Op.cast s source⟩ =>
-      ⟨formatVersion, "cast", [.shape s, .nat (castSourceCode source)]⟩
+  | ⟨_, _, @Op.cast s source⟩ => ⟨formatVersion, "cast", [.shape s, castSourceField source]⟩
   | ⟨_, _, @Op.encodeIndex s bounds signed width⟩ =>
       ⟨formatVersion, "encodeIndex", [.shape s, .nats bounds, .bool signed, .nat width]⟩
   | ⟨_, _, @Op.decodeIndex s bounds signed width _⟩ =>
       ⟨formatVersion, "decodeIndex", [.shape s, .nats bounds, .bool signed, .nat width]⟩
-  | ⟨_, _, @Op.scaledDotProductAttention batch rows keys depth width mask schedule⟩ =>
+  | ⟨_, _, @Op.scaledDotProductAttention batch rows keys depth width masking schedule⟩ =>
       ⟨formatVersion, "scaledDotProductAttention", [.shape batch, .nat rows, .nat keys,
-        .nat depth, .nat width, .mask (mask.map maskEntries), .nat (scheduleCode schedule)]⟩
+        .nat depth, .nat width, .bool (masking == .masked), .nat (scheduleCode schedule)]⟩
   | ⟨_, _, @Op.reduce s op dims keepdim _ order⟩ =>
       ⟨formatVersion, "reduce", [.shape s, .nat (reduceOpCode op), .nats (dims.map (·.val)),
         .bool keepdim, .order order]⟩
@@ -685,6 +717,16 @@ def Op.encode : (Σ ins outs, Op ins outs) → Op.Wire
       ⟨formatVersion, "selectiveScan", [.shape s, .nat dim.val, .bool sharedA, .bool sharedB]⟩
   | ⟨_, _, @Op.custom name inputs output⟩ =>
       ⟨formatVersion, "custom", [.name name, .shapes inputs, .shape output]⟩
+
+/-- The tag of the wire record of `op`, the name of its constructor, read from the constructor
+without building the record (`Op.encode_tag`). -/
+def Op.tag {ins outs : List Port} (op : Op ins outs) : String := (ctor_name% Op) ins outs op
+
+/-- The tag of every operator's wire record is `Op.tag`: for every constructor and every value of
+its shapes and attributes. -/
+theorem Op.encode_tag {ins outs : List Port} (op : Op ins outs) :
+    (Op.encode ⟨ins, outs, op⟩).tag = op.tag := by
+  cases op <;> (try cases ‹Op.Weighting›) <;> rfl
 
 open Op.Wire in
 /-- The erased operator of a wire record of version `Op.Wire.formatVersion` whose tag is known and
@@ -738,10 +780,10 @@ def Op.decode (wire : Op.Wire) : Option (Σ ins outs, Op ins outs) :=
         let dim ← fin? (s.rank) dim'
         pure ⟨_, _, Op.cumsum (s := s) (dim := dim) (order := order)⟩
     | "safeLogSoftplus", [.shape s] => some ⟨_, _, Op.safeLogSoftplus (s := s)⟩
-    | "clamp", [.shape s, .nat code, .bool tensor, .bool closed] => do
+    | "clamp", [.shape s, .nat code, .bool tensor, ties] => do
         let bounds ← clampBounds? code
-        pure ⟨_, _, Op.clamp (s := s) bounds (if tensor then .tensor else .frozen)
-          (if closed then .closed else .interior)⟩
+        let ties ← clampTies? ties
+        pure ⟨_, _, Op.clamp (s := s) bounds (if tensor then .tensor else .frozen) ties⟩
     | "scale", [.shape s] => some ⟨_, _, Op.scale (s := s)⟩
     | "elu", [.shape s] => some ⟨_, _, Op.elu (s := s)⟩
     | "leakyReLU", [.shape s] => some ⟨_, _, Op.leakyReLU (s := s)⟩
@@ -753,11 +795,14 @@ def Op.decode (wire : Op.Wire) : Option (Σ ins outs, Op ins outs) :=
         pure ⟨_, _, Op.logSoftmax (s := s) (dim := dim)⟩
     | "linear", [.shape lead, .nat inDim, .nat outDim] => some ⟨_, _, Op.linear (lead := lead)
         (inDim := inDim) (outDim := outDim)⟩
-    | "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width, .mask mask'] => do
-        let mask ← mask? rows keys mask'
-        pure ⟨_, _, Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-            (width := width)
-              (mask := mask)⟩
+    | "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width, .bool masked] =>
+        some ⟨_, _, Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+          (width := width) (if masked then .masked else .unmasked)⟩
+    | "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width, .bool masked,
+        .bool weighted] =>
+        some ⟨_, _, Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+          (width := width) (if masked then .masked else .unmasked)
+          (if weighted then .weighted else .unweighted)⟩
     | "sort", [.shape s, .nat dim', .bool descending, .element e] => do
         let dim ← fin? (s.rank) dim'
         pure ⟨_, _, Op.sort (s := s) (dim := dim) (descending := descending) e⟩
@@ -930,11 +975,11 @@ def Op.decode (wire : Op.Wire) : Option (Σ ins outs, Op ins outs) :=
         let dim ← fin? (s.rank) dim'
         pure ⟨_, _, Op.batchNormRunning (s := s) dim⟩
     | "multiheadAttention", [.shape batch, .nat n, .nat numHeads, .nat dModel, .nat headDim,
-        .mask mask'] => do
+        .bool masked] => do
         let ⟨h1⟩ ← prop? (n ≠ 0)
-        let mask ← mask? n n mask'
         pure ⟨_, _, Op.multiheadAttention (batch := batch) (n := n) (numHeads := numHeads)
-            (dModel := dModel) (headDim := headDim) (h1 := h1) (mask := mask)⟩
+            (dModel := dModel) (headDim := headDim) (h1 := h1)
+            (masking := if masked then .masked else .unmasked)⟩
     | "convTranspose", [.shape s, .shape k, .nat r, .nats dimsInput, .nats dimsKernel,
         .nats stride',
         .nats padLow', .nats padHigh', .nats outputPadding', .nats dilation', .nat groups] => do
@@ -1022,18 +1067,20 @@ def Op.decode (wire : Op.Wire) : Option (Σ ins outs, Op ins outs) :=
     | "broadcastedIota", [.shape s, .nat dim'] => do
         let dim ← fin? (s.rank) dim'
         pure ⟨_, _, Op.broadcastedIota (s := s) (dim := dim)⟩
-    | "cast", [.shape s, .nat source'] => some ⟨_, _, Op.cast (s := s) (castSourceOfCode source')⟩
+    | "cast", [.shape s, source'] => do
+        let source ← castSource? source'
+        pure ⟨_, _, Op.cast (s := s) source⟩
     | "encodeIndex", [.shape s, .nats bounds, .bool signed, .nat width] =>
         some ⟨_, _, Op.encodeIndex (s := s) bounds signed width⟩
     | "decodeIndex", [.shape s, .nats bounds, .bool signed, .nat width] => do
         let ⟨h⟩ ← prop? ((∀ b ∈ bounds, 0 < b) ∨ s.size = 0)
         pure ⟨_, _, Op.decodeIndex (s := s) bounds signed width h⟩
     | "scaledDotProductAttention", [.shape batch, .nat rows, .nat keys, .nat depth, .nat width,
-        .mask mask', .nat schedule'] => do
-        let mask ← mask? rows keys mask'
+        .bool masked, .nat schedule'] => do
         let schedule := scheduleOfCode schedule'
         pure ⟨_, _, Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
-          (depth := depth) (width := width) (mask := mask) (schedule := schedule)⟩
+          (depth := depth) (width := width) (masking := if masked then .masked else .unmasked)
+          (schedule := schedule)⟩
     | "reduce", [.shape s, .nat op', .nats dims', .bool keepdim, .order order] => do
         let op ← reduceOp? op'
         let dims ← finList? (s.rank) dims'

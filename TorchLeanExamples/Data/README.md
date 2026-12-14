@@ -68,10 +68,12 @@ In Lean, `TorchLean.NN.Data.Dataset` provides every source below except text, wh
 | `X.npy` and tensor targets | `Data.SupervisedSource` |
 | `X.npy` and class labels | `Data.LabeledSource` |
 | one numeric CSV | `Data.TabularSupervisedSource` |
-| text | `Data.CausalLM.byteSamples`, `Data.CausalLM.tokenBatch` |
+| text | `Data.CausalLM.byteSamples`, `Data.CausalLM.tokenBatch`, then `Data.fromIndexStream` |
 
-Class labels are numeric ids, each checked against the class count (`Fin classes`) before
-one-hot conversion. The resulting sample shape is part of `Data.Dataset input target`.
+Class labels and token ids are numeric ids, each checked against the class count or the vocabulary
+(`Fin classes`, `Fin vocab`). They stay indices: `Data.Dataset input target classes indices`
+records labels (`classes := some c`) and index inputs (`indices := some n`), which the trainer
+passes to the objective as data. The resulting sample shapes are part of the dataset's type.
 
 ## Documentation
 

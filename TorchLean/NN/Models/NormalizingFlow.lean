@@ -166,7 +166,7 @@ def scaledDifference {α : Type} [Storage α] [Context α]
   let probe ← Ops.apply (m := m) (α := α) (.detach (s := s))
     ((← Ops.apply (m := m) (α := α) (.sub (s := s)) (y, b, ())), ())
   let factor ← Ops.apply (m := m) (α := α) (.add (s := s))
-    ((← Ops.const (m := m) (α := α) (Tensor.full s 1)),
+    ((← nn.functional.full (m := m) (α := α) s 1),
       (← Ops.apply (m := m) (α := α) (.nanToNum (s := s))
         ((← Ops.apply (m := m) (α := α) (.sub (s := s)) (probe, probe, ())),
           .data (constant (-1 / 2)), .data (constant 0), .data (constant 0), ())), ())
@@ -335,29 +335,30 @@ def stack (first : NormalizingFlow batchShape event)
     (rest : List (NormalizingFlow batchShape event)) : NormalizingFlow batchShape event :=
   rest.foldl comp first
 
-/-- `where(mask, x, y)` on every sample of `batchShape`: the entry of `x` where `mask` holds and of
-`y` elsewhere, by `Op.select`, which sends the gradient to the selected input only. -/
+/-- `where(mask, x, y)` with the full-shape condition `mask` (`Tensor.broadcastLeading` of an
+event mask): the entry of `x` where `mask` holds and of `y` elsewhere, by `Op.select`, which sends
+the gradient to the selected input only. -/
 def selectEvent {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Ops (m := m) (α := α)] [Functor m]
-    (batchShape : Shape) {event : Shape} (mask : Tensor Bool event)
+    (batchShape : Shape) {event : Shape} (mask : Tensor Bool (batchShape ++ event))
     (x y : Ref (m := m) (α := α) (batchShape ++ event)) :
     m (Ref (m := m) (α := α) (batchShape ++ event)) :=
   Ops.apply (m := m) (α := α) (.select (s := batchShape ++ event))
-    (Ops.dataConst (m := m) (α := α) (Tensor.ofCoordFn fun c =>
-      mask (Shape.Coord.appendEquiv batchShape event c).2), x, y, ())
+    (Ops.dataConst (m := m) (α := α) mask, x, y, ())
 
 /-- The log-scale and translation of `affineCoupling`, `where(b, 0, s(x'))` and
-`where(b, 0, t(x'))` on the conditioning input `x' = where(b, x, 0)`. -/
+`where(b, 0, t(x'))` on the conditioning input `x' = where(b, x, 0)`, for the full-shape mask `b`
+(`Tensor.broadcastLeading` of the event mask). -/
 def couplingTerms {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
-    (mask : Tensor Bool event) (scale translation : Sequential (batchShape ++ event)
+    (mask : Tensor Bool (batchShape ++ event)) (scale translation : Sequential (batchShape ++ event)
       (batchShape ++ event)) (mode : Mode)
     (scaleState : Pack (Ref (m := m) (α := α)) (Sequential.stateShapes scale))
     (translationState : Pack (Ref (m := m) (α := α)) (Sequential.stateShapes translation))
     (x : Ref (m := m) (α := α) (batchShape ++ event)) :
     m (Ref (m := m) (α := α) (batchShape ++ event) ×
       Ref (m := m) (α := α) (batchShape ++ event)) := do
-  let zeros ← Ops.const (m := m) (α := α) (Tensor.zeros (batchShape ++ event))
+  let zeros ← nn.functional.full (m := m) (α := α) (batchShape ++ event) 0
   let input ← selectEvent (m := m) (α := α) batchShape mask x zeros
   let s ← Sequential.forwardState scale mode scaleState input
   let t ← Sequential.forwardState translation mode translationState input
@@ -370,38 +371,43 @@ the kept entries (the others set to zero). Its state is that of `scale` followed
 `translation`. -/
 def affineCoupling (mask : Tensor Bool event)
     (scale translation : Sequential (batchShape ++ event) (batchShape ++ event)) :
-    NormalizingFlow batchShape event where
-  kind := "AffineCoupling"
-  stateShapes := Sequential.stateShapes scale ++ Sequential.stateShapes translation
-  init := (Sequential.init scale).append (Sequential.init translation)
-  roles := (Sequential.roles scale).append (Sequential.roles translation)
-  bufferEffect :=
-    if Sequential.isBufferUpdating scale || Sequential.isBufferUpdating translation then .inForward
-    else .none
-  validateConfig := do
-    Sequential.validate scale
-    Sequential.validate translation
-  forward := fun mode {α} _ _ {m} _ _ state x => do
-    let (scaleState, translationState) := Pack.split (F := Ref (m := m) (α := α))
-      (ss₁ := Sequential.stateShapes scale) (ss₂ := Sequential.stateShapes translation) state
-    let (s, t) ← couplingTerms (m := m) (α := α) mask scale translation mode scaleState
-      translationState x
-    let growth ← Ops.apply (m := m) (α := α) (.exp (s := batchShape ++ event)) (s, ())
-    let scaled ← Ops.apply (m := m) (α := α) (.mul (s := batchShape ++ event)) (x, growth, ())
-    let moved ← Ops.apply (m := m) (α := α) (.add (s := batchShape ++ event)) (scaled, t, ())
-    let y ← selectEvent (m := m) (α := α) batchShape mask x moved
-    pure (y, ← sumEvent (m := m) (α := α) batchShape event s)
-  inverse := fun {α} _ _ state y =>
-    let (scaleState, translationState) := Pack.split (F := fun s => Tensor α s)
-      (ss₁ := Sequential.stateShapes scale) (ss₂ := Sequential.stateShapes translation) state
-    Except.toOption (ε := String) do
-      let (s, t) ← couplingTerms (m := Except String) (α := α) mask scale translation .eval
-        scaleState translationState y
-      let shrink ← Ops.apply (m := Except String) (α := α) (.neg (s := batchShape ++ event)) (s, ())
-      let shrink ← Ops.apply (m := Except String) (α := α) (.exp (s := batchShape ++ event))
-        (shrink, ())
-      selectEvent (m := Except String) (α := α) batchShape mask y
-        (← scaledDifference (m := Except String) (α := α) y t shrink)
+    NormalizingFlow batchShape event :=
+  -- The event mask at every index of `batchShape`, built once per flow, so every call of
+  -- `selectEvent` passes the same tensor, which the CUDA tape uploads once (`LibTorch.uploadMask`).
+  let mask := Tensor.broadcastLeading batchShape mask
+  { kind := "AffineCoupling"
+    stateShapes := Sequential.stateShapes scale ++ Sequential.stateShapes translation
+    init := (Sequential.init scale).append (Sequential.init translation)
+    roles := (Sequential.roles scale).append (Sequential.roles translation)
+    bufferEffect :=
+      if Sequential.isBufferUpdating scale || Sequential.isBufferUpdating translation then
+        .inForward
+      else .none
+    validateConfig := do
+      Sequential.validate scale
+      Sequential.validate translation
+    forward := fun mode {α} _ _ {m} _ _ state x => do
+      let (scaleState, translationState) := Pack.split (F := Ref (m := m) (α := α))
+        (ss₁ := Sequential.stateShapes scale) (ss₂ := Sequential.stateShapes translation) state
+      let (s, t) ← couplingTerms (m := m) (α := α) mask scale translation mode scaleState
+        translationState x
+      let growth ← Ops.apply (m := m) (α := α) (.exp (s := batchShape ++ event)) (s, ())
+      let scaled ← Ops.apply (m := m) (α := α) (.mul (s := batchShape ++ event)) (x, growth, ())
+      let moved ← Ops.apply (m := m) (α := α) (.add (s := batchShape ++ event)) (scaled, t, ())
+      let y ← selectEvent (m := m) (α := α) batchShape mask x moved
+      pure (y, ← sumEvent (m := m) (α := α) batchShape event s)
+    inverse := fun {α} _ _ state y =>
+      let (scaleState, translationState) := Pack.split (F := fun s => Tensor α s)
+        (ss₁ := Sequential.stateShapes scale) (ss₂ := Sequential.stateShapes translation) state
+      Except.toOption (ε := String) do
+        let (s, t) ← couplingTerms (m := Except String) (α := α) mask scale translation .eval
+          scaleState translationState y
+        let shrink ← Ops.apply (m := Except String) (α := α) (.neg (s := batchShape ++ event))
+          (s, ())
+        let shrink ← Ops.apply (m := Except String) (α := α) (.exp (s := batchShape ++ event))
+          (shrink, ())
+        selectEvent (m := Except String) (α := α) batchShape mask y
+          (← scaledDifference (m := Except String) (α := α) y t shrink) }
 
 /-- `flow` as a layer whose output `read` computes from `f(x)` and the log-determinant. -/
 def toLayer {τ : Shape} (flow : NormalizingFlow batchShape event) (kind : String)
@@ -516,7 +522,7 @@ def Glow.conv3x3 {inChannels : Nat} (spatial : Tensor Nat [2]) (outChannels : Na
       (batchShape ++ Shape.dim outChannels (spatial.to Shape))) :=
   conv spatial
     { Shape.Window.samePadding (fun _ => 1) with
-      outChannels := outChannels, weightInit := weightInit }
+      outChannels := outChannels, weightInit? := some weightInit }
     (inChannels := inChannels) (batchShape := batchShape) (outSpatial := spatial)
     (hOut := Shape.Window.convOutputSpatial_samePadding spatial (fun _ => 1))
 

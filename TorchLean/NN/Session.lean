@@ -52,67 +52,45 @@ def Param.Cells.ptrEq {α : Type} [Storage α] (left right : Cells α) : IO Bool
   else
     pure false
 
-private structure Param.StorageKey where
-  shape : Shape
-  residency : USize
-  deriving Ord
-
-/--
-The key of a storage: its shape and the address of its residency cell, never tensor data or CUDA
-allocations. `Param.Cells.canonicalIndices` retains each representative, so its cell cannot be
-freed and its address reused while its key is present. Keys are local to one grouping operation.
--/
-private unsafe def Param.Storage.addressKey {α : Type} [Storage α]
-    (storage : Cells α) : IO StorageKey :=
-  pure ⟨storage.shape, ptrAddrUnsafe storage.residency⟩
-
-/--
-A partition hint, not an identity decision: compiled code runs `addressKey`, which reads the
-live address of the residency cell. The logic has no model of addresses, so the key is opaque,
-and `canonicalIndices` checks every candidate in a bucket with `Cells.ptrEq`.
--/
-@[implemented_by addressKey]
-private opaque Param.Storage.key {α : Type} [Storage α]
-    (storage : Cells α) : IO StorageKey
-
 /--
 Map each present storage to the index of its first occurrence, with `none` at absent slots.
 
-A balanced tree of full-width reference keys avoids pairwise searches among independent storages,
-and reference equality decides even when keys collide. Representatives keep their cells alive
-until the operation ends. Neither keys nor references are cached between calls, so a different
-parameter list or recording can change its alias layout with no cache to invalidate.
+Storages are grouped by shape, and each is compared by reference (`Cells.ptrEq`) with the
+representatives of its shape found before it, so equal values or names never make two storages
+aliases. A call compares each storage with at most the distinct storages of its shape. Only
+reference equality decides: no address, key or tensor element is read, and nothing is cached
+between calls, so a different parameter list or recording can change its alias layout with no
+cache to invalidate.
 -/
 def Param.Cells.canonicalIndices {α : Type} [Storage α]
     (storages : Array (Option (Cells α))) : IO (Array (Option Nat)) := do
-  let mut representatives :
-      Std.TreeMap StorageKey (Array (Nat × Cells α)) := ∅
+  let mut representatives : Std.TreeMap Shape (Array (Nat × Cells α)) := ∅
   let mut slots : Array (Option Nat) := Array.emptyWithCapacity storages.size
   for storage? in storages do
     let index := slots.size
     match storage? with
     | none => slots := slots.push none
     | some storage =>
-        let key ← Storage.key storage
-        let bucket := (representatives.get? key).getD #[]
+        let bucket := (representatives.get? storage.shape).getD #[]
         let mut canonical := index
         for (earlier, previous) in bucket do
           if ← storage.ptrEq previous then
             canonical := earlier
             break
         if canonical == index then
-          representatives := representatives.insert key (bucket.push (index, storage))
+          representatives := representatives.insert storage.shape (bucket.push (index, storage))
         slots := slots.push (some canonical)
   pure slots
 
 /--
-The tape a session records on. Its values follow the session's device: shape-erased tensors on the
-CPU, device buffers on CUDA. A session has exactly one, made empty for `options.device` when the
-session opens and again at every reset.
+The tape a session records on. Its values follow the session's device: erased port values on the
+CPU (`Tape.Value`: tensors of the scalar and the data of index, Boolean or integer outputs),
+device buffers on CUDA (a Boolean output as a buffer of `1` and `0`). A session has exactly one,
+made empty for `options.device` when the session opens and again at every reset.
 -/
 inductive Session.DeviceTape (α : Type) [Storage α] where
   /-- The tape of a CPU session. -/
-  | cpu (tape : Tape (SomeTensor α))
+  | cpu (tape : Tape (Tape.Value α))
   /-- The tape of a CUDA session. -/
   | cuda (tape : Tape LibTorch.SomeBuffer)
 
@@ -126,6 +104,12 @@ def empty {α : Type} [Storage α] (device : Backend.Device) : DeviceTape α :=
 def size {α : Type} [Storage α] : DeviceTape α → Nat
   | .cpu tape => tape.size
   | .cuda tape => tape.size
+
+/-- The first `n` nodes of the tape, on the same device: the tape as it was when it had `n` nodes,
+when only appends happened since. -/
+def truncate {α : Type} [Storage α] (n : Nat) : DeviceTape α → DeviceTape α
+  | .cpu tape => .cpu { nodes := tape.nodes.shrink n }
+  | .cuda tape => .cuda { nodes := tape.nodes.shrink n }
 
 end Session.DeviceTape
 
@@ -204,13 +188,20 @@ structure Session.State (α : Type) [Storage α] where
   random tensors drawn from it so far. Keys then depend on the sample's stream, not on the number
   of random tensors the session drew before it (`Session.advanceRandomKey`). -/
   randomStream : IO.Ref (Option (Nat × Nat))
-  /-- Whether a forward recorded on this session has updated buffers (`Ops.updateBuffers?`), as
-  BatchNorm's running statistics do. Such a forward is not replayed (`replayed`). -/
+  /-- Whether a forward recorded on this session has handed a buffer update (`Ops.updateBuffers?`)
+  to a sink (`bufferSink`) inside a replay region (`Session.noteBufferUpdate`). Such a forward is
+  not replayed again (`replayed`). -/
   bufferUpdated : IO.Ref Bool
   /-- Whether the native calls being recorded run in a replay region (`LibTorch.Replay`), whose
-  recording may be discarded and run again. A buffer update then stops the recording before it
+  recording may be discarded and run again. A buffer update then runs inside the region and notes
+  each parameter it writes (`regionWrites`); one handed to a sink stops the recording before it
   changes anything (`Session.noteBufferUpdate`). -/
   replayed : IO.Ref Bool
+  /-- The buffer writes of the replay region in progress, in order: for each, the written
+  parameter's storage, the action that puts the parameter's value back as it was before the write,
+  and the action that replaces its value by a clone made outside the region
+  (`Session.endRegionWrites`). Empty outside a region. -/
+  regionWrites : IO.Ref (Array (Param.Cells α × IO Unit × IO Unit))
   /-- Where a forward's buffer update goes while it is set: the update is handed to this action
   as a `Session.BufferUpdate` and is not run. Whoever set the sink runs the update when and where
   it chooses, for example after the step or on other parameters. `none`, the default, runs every
@@ -231,6 +222,20 @@ structure Session.State (α : Type) [Storage α] where
   refOwner : Nat
   /-- Current recording generation for session references. -/
   refGeneration : IO.Ref Nat
+
+/-- The arguments of an operator in a session: a tensor reference at a value or detached port, and
+at a frozen, index, Boolean or integer port a reference to a recorded node, read without a
+gradient, or host data (`Port.FrozenArg`). A Boolean output of an earlier operator is such a
+reference, so it reaches the next operator as a tape position. -/
+abbrev Session.Args (α : Type) [Storage α] (ps : List Port) : Type :=
+  Port.Args (TensorRef α) (Port.FrozenArg (TensorRef α) (Tensor α ·)) ps
+    fun β _ s => Port.FrozenArg (TensorRef β) (Tensor β ·) s
+
+/-- The outputs of an operator in a session: a reference to the node of a value output, and at an
+index, Boolean or integer output a reference to the node that holds it, or host data where the
+CUDA tape has no device form for it (`Port.FrozenArg`). -/
+abbrev Session.Outs (α : Type) (ps : List Port) : Type :=
+  Port.Outs (TensorRef α) ps fun β _ s => Port.FrozenArg (TensorRef β) (Tensor β ·) s
 
 /--
 Operators the owner of a session records itself. `Session.use` and `Session.apply` ask them first,
@@ -260,8 +265,8 @@ structure Session.Overrides (α : Type) [Storage α] where
   outputs; in a `do` block that match is `match (dependent := true) op, args with`, since a `match`
   of `do` is not dependent by default. -/
   apply? : {ins outs : List Port} → [Context α] → [Op.Capabilities α] → [TensorTransfer α] →
-    Session.State α → String → Op ins outs → Port.Args (TensorRef α) (Tensor α ·) ins →
-    IO (Option (Port.Outs (TensorRef α) outs)) :=
+    Session.State α → String → Op ins outs → Session.Args α ins →
+    IO (Option (Session.Outs α outs)) :=
     fun _ _ _ _ => pure none
   /-- Asked by `Session.detach` and `Session.getValue` (and so also by a buffer update) to resolve
   the reference they read. `some node` is a reference to a tape node holding the same value: an
@@ -297,10 +302,10 @@ namespace Session
 Pair the result of a tape constructor with the tape to store afterwards.
 
 On success this is the extended tape. Tape constructors fail before they append, so on failure
-it is the tape the constructor started from. Call it inside the lambda passed to `recordCPU` or
-`recordCUDA`, as `fun t0 => keepTapeOnError t0 (Tape.apply t0 ...)`. There the constructor is
-inlined next to the match, the compiler sees that the failure branches are the only other uses of
-`t0`, and the final `Array.push` in `addNode` updates the node array in place.
+it is the tape the constructor started from. `t` stays live while `result` is computed, so unless
+the constructor is inlined into the match, its push copies the node array: a constructor that
+records often returns the starting tape on failure itself, as `Tape.applyKeep` does for
+`Session.recordApply`.
 -/
 @[inline] def keepTapeOnError {τ β : Type} (t : τ)
     (result : Except String (τ × β)) : τ × Except String β :=
@@ -308,18 +313,37 @@ inlined next to the match, the compiler sees that the failure branches are the o
   | .ok (t', b) => (t', .ok b)
   | .error e => (t, .error e)
 
-/-- A forward is about to update buffers (`Ops.updateBuffers?`): the session remembers it
-(`bufferUpdated`), and inside a replay region (`replayed`) the update fails before it reads or
-writes anything, so a recording that may run again has made no buffer update. The trainer then
-records the step again without a region (`ScalarTrainer.step`). -/
+/-- A forward is about to update buffers (`Ops.updateBuffers?`). Inside a replay region (`replayed`)
+an update that goes to a sink (`bufferSink`), which may run it anywhere, fails before it reads or
+writes anything, so a recording that may run again has handed no update over: the session remembers
+it (`bufferUpdated`) and the trainer records the step again without a region (`ScalarTrainer.step`)
+and opens none from then on. Any other update runs, inside a region too, where it notes its writes
+(`regionWrites`). -/
 def noteBufferUpdate {α : Type} [Storage α] (s : Session α) : IO Unit := do
-  s.bufferUpdated.set true
-  if ← s.replayed.get then
+  if (← s.replayed.get) && (← s.bufferSink.get).isSome then
+    s.bufferUpdated.set true
     throw <| IO.userError "torch: a buffer update in a replayed step; the step runs again as usual"
+
+/-- Close the buffer writes of a replay region (`regionWrites`). When the region's results stand
+(`stands`), each written parameter's value, a handle of the region, is replaced by a clone made
+now, outside the region (`LibTorch.Buffer.clone`, storage of its own), once per storage however
+many times the region wrote it (`Param.Cells.canonicalIndices`), so no parameter holds a buffer of
+the replay, which would keep the next region from opening; otherwise the writes are undone, the
+last first, so the parameters hold their values from before the region and a step that runs again
+from them updates each buffer once. -/
+def endRegionWrites {α : Type} [Storage α] (s : Session α) (stands : Bool) : IO Unit := do
+  let writes ← s.regionWrites.get
+  s.regionWrites.set #[]
+  if stands then
+    let slots ← Param.Cells.canonicalIndices (writes.map fun (cells, _) => some cells)
+    for ((_, _, settle), i) in writes.zipIdx do
+      if slots[i]? == some (some i) then settle
+  else
+    for (_, undo, _) in writes.reverse do undo
 
 /-- The session's tape, when the session runs on the CPU. -/
 def cpuTape {α : Type} [Storage α] (s : Session α) :
-    IO (Tape (SomeTensor α)) := do
+    IO (Tape (Tape.Value α)) := do
   match ← s.tape.get with
   | .cpu tape => pure tape
   | .cuda _ => throw <| IO.userError "torch: this session records on CUDA, not on the CPU"
@@ -345,7 +369,7 @@ when this function is not inlined, which happens when the calling IO action is p
 value, as in the backend dispatch.
 -/
 @[inline] def recordCPU {α β : Type} [Storage α] (s : Session α)
-    (op : Tape (SomeTensor α) → Tape (SomeTensor α) × Except String β) : IO β := do
+    (op : Tape (Tape.Value α) → Tape (Tape.Value α) × Except String β) : IO β := do
   let result ← s.tape.modifyGet fun
     | .cpu t =>
         let (t', result) := op t
@@ -355,7 +379,7 @@ value, as in the backend dispatch.
 
 /-- `recordCPU` for constructors that cannot fail, such as leaves. -/
 @[inline] def recordCPUPure {α : Type} [Storage α] (s : Session α)
-    (op : Tape (SomeTensor α) → Tape (SomeTensor α)
+    (op : Tape (Tape.Value α) → Tape (Tape.Value α)
         × Nat) : IO Nat :=
   s.recordCPU fun t =>
     let (t', id) := op t

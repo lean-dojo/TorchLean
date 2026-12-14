@@ -162,7 +162,7 @@ namespace RuntimeApprox
 the random keys drawn. -/
 structure CertState (Node : List Shape → Shape → Type) (Γ : List Shape) where
   /-- Shapes of the recorded values. -/
-  nodeShapes : List Shape
+  nodeShapes : SnocList Shape
   /-- The approximation graph recorded so far. -/
   graph : SnocGraph Node Γ nodeShapes
   /-- The number of random keys drawn, as `TypedGraph.StateWith.randomCounter`. -/
@@ -178,14 +178,14 @@ variable {Node : List Shape → Shape → Type} {Γ : List Shape}
 
 /-- The certificate state with no node. -/
 def empty : CertState Node Γ :=
-  ⟨[], .nil, 0⟩
+  ⟨.nil, .nil, 0⟩
 
 /-- Append the node `node ss` to the graph of the state and return the variable at its position,
 as `TypedGraph.GraphM.push` does. -/
-def push {s : Shape} (node : (ss : List Shape) → Result (Node (Γ ++ ss) s)) :
+def push {s : Shape} (node : (ss : SnocList Shape) → Result (Node (Γ ++ ss) s)) :
     CertM Node Γ (Var s) := fun st =>
   (node st.nodeShapes).map fun n =>
-    (⟨Γ.length + st.nodeShapes.length⟩, ⟨st.nodeShapes ++ [s], .snoc st.graph n, st.randomCounter⟩)
+    (⟨Γ.length + st.nodeShapes.length⟩, ⟨st.nodeShapes.snoc s, .snoc st.graph n, st.randomCounter⟩)
 
 /-- Draw `Random.keyOf seed` at the state's random counter and advance the counter by one, as
 `TypedGraph.GraphM.nextRandomKey` does. -/
@@ -204,16 +204,17 @@ inductive StatesRun
       NodeData α ΔA Δ τ → Prop) :
     StateWith ℝ ΔR Γ → StateWith α ΔA Γ → CertState Node Γ → Prop
   /-- The states of graphs that run as each other. -/
-  | mk {ss : List Shape} {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData α ΔA Γ ss}
-      {G : SnocGraph Node Γ ss} (counter : Nat) : GraphRuns runs gR gA G →
-        StatesRun runs ⟨ss, gR, counter⟩ ⟨ss, gA, counter⟩ ⟨ss, G, counter⟩
+  | mk {ss : SnocList Shape} {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData α ΔA Γ ss}
+      {G : SnocGraph Node Γ ss} (counter : Nat) (shapes : ContextShapes Γ ss) :
+        GraphRuns runs gR gA G →
+        StatesRun runs ⟨ss, gR, counter, shapes⟩ ⟨ss, gA, counter, shapes⟩ ⟨ss, G, counter⟩
 
 /-- The empty states run as each other. -/
 theorem StatesRun.empty
     {runs : {Δ : List Shape} → {τ : Shape} → Node Δ τ → NodeData ℝ ΔR Δ τ →
       NodeData α ΔA Δ τ → Prop} :
     StatesRun runs (GraphM.empty (α := ℝ) (Δ := ΔR) (Γ := Γ)) GraphM.empty CertM.empty :=
-  .mk _ .nil
+  .mk _ _ .nil
 
 /-- `Certifies runs mR mA mC`: run on states that run as each other, wherever the spec program
 `mR` succeeds, the runtime program `mA` and the certificate program `mC` succeed with the same
@@ -275,25 +276,26 @@ theorem map {β γ : Type} {mR : WithData ℝ ΔR Γ β} {mA : WithData α ΔA �
 
 /-- Appending nodes that run as each other is certified: wherever the spec node is built, the
 runtime and the certificate nodes are, and the certificate node runs as the other two. -/
-theorem push {s : Shape} {nodeR : (ss : List Shape) → Result (NodeData ℝ ΔR (Γ ++ ss) s)}
-    {nodeA : (ss : List Shape) → Result (NodeData α ΔA (Γ ++ ss) s)}
-    {nodeC : (ss : List Shape) → Result (Node (Γ ++ ss) s)}
-    (h : ∀ ss nR, nodeR ss = .ok nR →
-      ∃ nA nC, nodeA ss = .ok nA ∧ nodeC ss = .ok nC ∧ runs nC nR nA) :
+theorem push {s : Shape}
+    {nodeR : (ss : SnocList Shape) → ContextShapes Γ ss → Result (NodeData ℝ ΔR (Γ ++ ss) s)}
+    {nodeA : (ss : SnocList Shape) → ContextShapes Γ ss → Result (NodeData α ΔA (Γ ++ ss) s)}
+    {nodeC : (ss : SnocList Shape) → Result (Node (Γ ++ ss) s)}
+    (h : ∀ ss shapes nR, nodeR ss shapes = .ok nR →
+      ∃ nA nC, nodeA ss shapes = .ok nA ∧ nodeC ss = .ok nC ∧ runs nC nR nA) :
     Certifies runs (GraphM.push nodeR) (GraphM.push nodeA) (CertM.push nodeC) := by
   intro sR sA sC v sR' hstates hrun
   cases hstates with
-  | mk counter hg =>
+  | mk counter shapes hg =>
   rw [push_run] at hrun
-  cases hR : nodeR _ with
+  cases hR : nodeR _ _ with
   | error e =>
       rw [hR] at hrun
       cases hrun
   | ok nR =>
   rw [hR] at hrun
   cases hrun
-  obtain ⟨nA, nC, hA, hC, hnode⟩ := h _ nR hR
-  refine ⟨_, _, ?_, ?_, .mk counter (.snoc hg hnode)⟩
+  obtain ⟨nA, nC, hA, hC, hnode⟩ := h _ _ nR hR
+  refine ⟨_, _, ?_, ?_, .mk counter _ (.snoc hg hnode)⟩
   · rw [push_run, hA]
     rfl
   · show (nodeC _).map _ = _
@@ -307,17 +309,17 @@ theorem nextRandomKey (seed : Nat) :
       (GraphM.nextRandomKey seed) (CertM.nextRandomKey seed) := by
   intro sR sA sC k sR' hstates hrun
   cases hstates with
-  | mk counter hg =>
+  | mk counter shapes hg =>
   cases hrun
-  exact ⟨_, _, rfl, rfl, .mk (counter + 1) hg⟩
+  exact ⟨_, _, rfl, rfl, .mk (counter + 1) shapes hg⟩
 
 /-- Recording constants whose nodes run as a certificate node is certified. -/
 theorem const [Zero α] {s : Shape} (tR : Tensor ℝ s) (tA : Tensor α s)
-    (node : (ss : List Shape) → Node (Γ ++ ss) s)
+    (node : (ss : SnocList Shape) → Node (Γ ++ ss) s)
     (h : ∀ ss, runs (node ss) (constNode (Δ := ΔR) tR) (constNode (Δ := ΔA) tA)) :
     Certifies runs (GraphM.const (Δ := ΔR) (Γ := Γ) tR) (GraphM.const (Δ := ΔA) tA)
       (CertM.push fun ss => .ok (node ss)) :=
-  push fun ss _ hR => ⟨_, _, rfl, rfl, by cases hR; exact h ss⟩
+  push fun ss _ _ hR => ⟨_, _, rfl, rfl, by cases hR; exact h ss⟩
 
 end Certifies
 
@@ -340,10 +342,10 @@ def SameVars (ps : List Port) : Args ℝ ΔR ps → Args α ΔA ps → Prop :=
 
 /-- Where arguments name the same variables, they resolve at `α` wherever they resolve at `ℝ`:
 `Var.toIdx` reads only the shapes. -/
-theorem SameVars.resolve (ss : List Shape) (ps : List Port) (argsR : Args ℝ ΔR ps)
-    (argsA : Args α ΔA ps) (h : SameVars ps argsR argsA) (xsR : ResolvedArgs ℝ ΔR (Γ ++ ss) ps)
-    (hR : GraphM.resolve (Γ := Γ) ss ps argsR = .ok xsR) :
-    ∃ xsA, GraphM.resolve (Γ := Γ) ss ps argsA = .ok xsA := by
+theorem SameVars.resolve {ss : SnocList Shape} (shapes : ContextShapes Γ ss) (ps : List Port)
+    (argsR : Args ℝ ΔR ps) (argsA : Args α ΔA ps) (h : SameVars ps argsR argsA)
+    (xsR : ResolvedArgs ℝ ΔR (Γ ++ ss) ps) (hR : GraphM.resolve shapes ps argsR = .ok xsR) :
+    ∃ xsA, GraphM.resolve shapes ps argsA = .ok xsA := by
   refine List.TProd.Forall₂.mapM_ok (fun p x y x' hxy hx => ?_) ps argsR argsA h xsR hR
   match p, x, y, hxy with
   | ⟨.value, _⟩, i, j, hij | ⟨.detached, _⟩, i, j, hij =>
@@ -351,7 +353,7 @@ theorem SameVars.resolve (ss : List Shape) (ps : List Port) (argsR : Args ℝ Δ
       exact ⟨x', hx⟩
   | ⟨.frozen, _⟩, .ref i, .ref j, hij =>
       obtain rfl : i = j := hij
-      cases hi : Var.toIdx (Γ := Γ) ss i <;>
+      cases hi : Var.toIdx shapes i <;>
         simp only [Port.Slot.mapM, Pure.pure, Except.pure, hi, Bind.bind, Except.bind,
           reduceCtorEq] at hx
       exact ⟨_, by
@@ -397,20 +399,20 @@ forward-mode rule wherever `ℝ` does and `node` runs as the operator's nodes at
 theorem apply {ins rest : List Port} {s : Shape} (op : Op ins (.value s :: rest))
     [supR : Op.Supported ℝ op] [supA : Op.Supported α op] (argsR : Args ℝ ΔR ins)
     (argsA : Args α ΔA ins)
-    (node : (ss : List Shape) → ResolvedArgs ℝ ΔR (Γ ++ ss) ins →
+    (node : (ss : SnocList Shape) → ResolvedArgs ℝ ΔR (Γ ++ ss) ins →
       ResolvedArgs α ΔA (Γ ++ ss) ins → Node (Γ ++ ss) s)
     (hsame : SameVars ins argsR argsA)
     (hop : ∀ ruleR jvpR, @Op.rule? ℝ _ _ supR.caps _ _ op = some ruleR →
       ruleR.jvp? = some jvpR → ∃ ruleA jvpA, @Op.rule? α _ _ supA.caps _ _ op = some ruleA ∧
-        ruleA.jvp? = some jvpA ∧ ∀ unitsR unitsA ss xsR xsA,
-          GraphM.resolve (Γ := Γ) ss ins argsR = .ok xsR →
-          GraphM.resolve (Γ := Γ) ss ins argsA = .ok xsA →
+        ruleA.jvp? = some jvpA ∧ ∀ unitsR unitsA (ss : SnocList Shape) xsR xsA,
+          GraphM.resolve (.ofContext Γ ss) ins argsR = .ok xsR →
+          GraphM.resolve (.ofContext Γ ss) ins argsA = .ok xsA →
             runs (node ss xsR xsA) (opNode ruleR jvpR unitsR xsR)
               (opNode ruleA jvpA unitsA xsA)) :
     Certifies runs (GraphM.apply (Γ := Γ) op argsR) (GraphM.apply (Γ := Γ) op argsA)
       (CertM.push fun ss => do
-        let xsR ← GraphM.resolve (Γ := Γ) ss ins argsR
-        let xsA ← GraphM.resolve (Γ := Γ) ss ins argsA
+        let xsR ← GraphM.resolve (.ofContext Γ ss) ins argsR
+        let xsA ← GraphM.resolve (.ofContext Γ ss) ins argsA
         Pure.pure (node ss xsR xsA)) := by
   intro sR sA sC v sR' hstates hrun
   cases hcheck : op.check with
@@ -447,15 +449,16 @@ theorem apply {ins rest : List Port} {s : Shape} (op : Op ins (.value s :: rest)
   cases u
   rw [apply_eq_push op argsR hcheck hspec hjvp hunits] at hrun
   rw [apply_eq_push op argsA hcheck hspecA hjvpA hunitsA]
-  refine push (fun ss xR hR => ?_) sR sA sC v sR' hstates hrun
-  cases hxsR : GraphM.resolve (Γ := Γ) ss ins argsR with
+  refine push (fun ss shapes xR hR => ?_) sR sA sC v sR' hstates hrun
+  obtain rfl : shapes = .ofContext Γ ss := Subsingleton.elim _ _
+  cases hxsR : GraphM.resolve (.ofContext Γ ss) ins argsR with
   | error e =>
       rw [hxsR] at hR
       cases hR
   | ok xsR =>
   rw [hxsR] at hR
   cases hR
-  obtain ⟨xsA, hxsA⟩ := SameVars.resolve ss ins argsR argsA hsame xsR hxsR
+  obtain ⟨xsA, hxsA⟩ := SameVars.resolve _ ins argsR argsA hsame xsR hxsR
   refine ⟨_, _, by rw [hxsA]; rfl, by rw [hxsA]; rfl, hnode unitsR unitsA ss xsR xsA hxsR hxsA⟩
 
 /-- Recording a random operator at both scalars is certified by drawing the key in the certificate
@@ -480,7 +483,7 @@ end
 its output, as `TypedGraph.lower` lowers a builder. -/
 structure Certificate (Node : List Shape → Shape → Type) (Γ : List Shape) (τ : Shape) where
   /-- Shapes of the recorded values. -/
-  nodeShapes : List Shape
+  nodeShapes : SnocList Shape
   /-- The approximation graph. -/
   graph : SnocGraph Node Γ nodeShapes
   /-- The position of the output. -/
@@ -490,7 +493,7 @@ structure Certificate (Node : List Shape → Shape → Type) (Γ : List Shape) (
 def Certificate.lower {τ : Shape} (build : CertM Node Γ (Var τ)) :
     Result (Certificate Node Γ τ) := do
   let (outVar, st) ← StateT.run build CertM.empty
-  let output ← Var.toIdx (Γ := Γ) st.nodeShapes outVar
+  let output ← Var.toIdx (.ofContext Γ st.nodeShapes) outVar
   Pure.pure ⟨st.nodeShapes, st.graph, output⟩
 
 /-- Lowered graphs at `ℝ` and `α` and a lowered certificate with the same shapes and output, whose
@@ -500,7 +503,7 @@ inductive LowersTo
       NodeData α ΔA Δ τ → Prop) {τ : Shape} :
     TypedGraph ℝ Γ τ ΔR → TypedGraph α Γ τ ΔA → Certificate Node Γ τ → Prop
   /-- Graphs that run as each other, with one output. -/
-  | mk {ss : List Shape} {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData α ΔA Γ ss}
+  | mk {ss : SnocList Shape} {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData α ΔA Γ ss}
       {G : SnocGraph Node Γ ss} (output : Idx (Γ ++ ss) τ) : GraphRuns runs gR gA G →
         LowersTo runs ⟨ss, gR, output⟩ ⟨ss, gA, output⟩ ⟨ss, G, output⟩
 
@@ -525,8 +528,9 @@ theorem Certifies.lower
   rw [hrun] at hlower
   obtain ⟨sA', sC', hA, hC, hstates⟩ := h _ _ _ outVar st StatesRun.empty hrun
   cases hstates with
-  | @mk ss gR gA G counter hg =>
-  cases hidx : Var.toIdx (Γ := Γ) ss outVar with
+  | @mk ss gR gA G counter shapes hg =>
+  obtain rfl : shapes = .ofContext Γ ss := Subsingleton.elim _ _
+  cases hidx : Var.toIdx (.ofContext Γ ss) outVar with
   | error e =>
       simp only [hidx, Bind.bind, Except.bind, reduceCtorEq] at hlower
   | ok output =>

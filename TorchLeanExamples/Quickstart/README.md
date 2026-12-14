@@ -61,6 +61,6 @@ kernel and softsign, whose `abs` the kernel language doesn't have, on the GPU ta
 [`TorchLean/NN/Autograd`](../../TorchLean/NN/Autograd/README.md) maps the autograd operations, and
 `TorchLeanExamples/DeepDives/AutogradTransforms.lean` (`scripts/lake.sh exe torchlean
 autograd_transforms`) runs repeated and mixed derivatives with `autograd.Model.derivative`. The
-[PINN example](../Models/Operators/PINNPoisson.lean) trains through such a derivative with
-`autograd.Model.derivativeBackward`. The [guide](https://lean-dojo.github.io/TorchLean/blueprint/)
+[PINN example](../Models/Operators/PINNPoisson.lean) trains through such a derivative inside its
+objective, with `autograd.Model.jetRef`, on the CPU or the GPU. The [guide](https://lean-dojo.github.io/TorchLean/blueprint/)
 explains the library, and the [widget gallery](../DeepDives/WidgetGallery.lean) has editor panels.

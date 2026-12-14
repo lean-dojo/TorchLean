@@ -144,15 +144,16 @@ agree in general:
 ```terminal +output
 avg_loss(on samples)=0.010122
 prediction at center=[2.016916, -3.001449]
-CROWN radius=0.100000 lower=[1.781388, -3.287453] upper=[2.229471, -2.722632]
-  label=0 margin=4.504020 certified=true
+CROWN radius=0.100000 lower=[1.783266, -3.205473] upper=[2.228183, -2.795949]
+  label=0 margin=4.579214 certified=true
 ```
 
 The three lines report different things. The loss measures the fit to the eight training examples
 and says nothing about the input region. The prediction is one forward evaluation at the center,
 where `2.016916` beats `-3.001449`. The `lower` and `upper` arrays bound each score over the whole
-region, and the margin compares the unfavorable pair: the lower bound `1.781388` of class zero and
-the upper bound `-2.722632` of class one. Their difference is the reported margin `4.504020`, so
+region, and the margin compares the unfavorable pair: the lower bound `1.783266` of class zero and
+the upper bound `-2.795949` of class one. Their difference is the reported margin `4.579214`
+(`4.579215` from the printed digits), so
 the pass reports `certified=true` for the requested box.
 
 The region is the L∞ ball of radius `0.10` around the center: each coordinate moves independently by
@@ -165,9 +166,9 @@ endpoints. From the displayed values:
 
 ```lean (name := marginEval)
 -- Use the unfavorable endpoint for each of the two classes.
-def certifiedLower : Float := 1.781388
+def certifiedLower : Float := 1.783266
 
-def competitorUpper : Float := -2.722632
+def competitorUpper : Float := -2.795949
 
 -- Reconstruct the margin from the six-decimal values in the
 -- report.
@@ -175,7 +176,7 @@ def competitorUpper : Float := -2.722632
 ```
 
 ```leanOutput marginEval
-4.504020
+4.579215
 ```
 
 The `certified` flag compares the two endpoints exactly. The printed endpoints are rounded to six
@@ -1059,10 +1060,11 @@ binary64 arithmetic by one adjacent representable value, but it likewise has no 
 
 CROWN's output query `Op.outputBoxCROWN?` runs the backward pass at every scalar, rounding
 coefficients and constants outward. Where a node has an IBP box but no coefficient rule, that box
-bounds the active objective without sending coefficients to the node's parents. ReLU, LayerNorm,
-softmax and MSE loss take this fallback, so the backward pass treats every ReLU of an MLP by its
-interval box. Binary products use the McCormick planes of *Tensor Shapes In Bound Propagation*. A
-few operators (such as gather, padding and custom operators) end the sweep, and the query then
+bounds the active objective without sending coefficients to the node's parents. LayerNorm,
+softmax and MSE loss take this fallback. ReLU takes CROWN's lines: the chord above, with its bias
+rounded up, and below the line of CROWN's adaptive slope. Binary products use the McCormick planes
+of *Tensor Shapes In Bound Propagation*. A few operators (such as gather, padding and custom
+operators) end the sweep, and the query then
 keeps the output's interval box, so finishing a CROWN pass doesn't guarantee a tighter result than
 IBP. The {src "TorchLean/Verify/CROWN/Op/Backward.lean"}[backward theorems] cover coefficient
 propagation, the box fallback and final interval evaluation at a supplied real point of the graph,

@@ -126,14 +126,16 @@ theorem layerNorm {leading normalized : Shape} (x : Var (leading ++ normalized))
 /-- Fused self-attention keeps smoothness, with or without an output bias. -/
 theorem multiheadAttention {leadingShape : Shape} {n numHeads dModel headDim : Nat} (hN : n ≠ 0)
     (wq wk wv : Var [numHeads * headDim, dModel]) (wo : Var [dModel, numHeads * headDim])
-    (x : Var (leadingShape ++ [n, dModel])) (mask : Option (Tensor Bool [n, n]))
+    (x : Var (leadingShape ++ [n, dModel])) (mask : Option (Δ → Tensor Bool [n, n]))
     (outputBias : Option (Var [dModel])) :
     KeepsSmooth (nn.functional.multiheadAttention (m := WithData ℝ Δ Γ) (α := ℝ) hN wq wk wv wo x
       mask outputBias) := by
   unfold nn.functional.multiheadAttention
   dsimp only
-  split <;> [refine bind (const _) fun _ => ?_;
-    refine bind ?_ fun _ => bind ?_ fun _ => bind ?_ fun _ => ?_]
+  cases mask <;> dsimp only [Op.maskArgs, Op.Masking.of]
+  all_goals
+    split <;> [refine bind (const _) fun _ => ?_;
+      refine bind ?_ fun _ => bind ?_ fun _ => bind ?_ fun _ => ?_]
   all_goals first
     | exact opsApply_smooth _ _ (by trivial) (Op.smooth_reshape _)
     | exact opsApply_smooth _ _ (by trivial) (Op.smooth_multiheadAttention _ _)
@@ -153,26 +155,49 @@ theorem linear {leadingShape : Shape} {inDim outDim : Nat} (x : Var (leadingShap
   · exact const _
   · exact pure _
 
+/-- A constant filled from one scalar (`nn.functional.full`) keeps smoothness. -/
+theorem full (s : Shape) (c : ℝ) :
+    KeepsSmooth (nn.functional.full (m := WithData ℝ Δ Γ) (α := ℝ) s c) := by
+  unfold nn.functional.full
+  exact bind (const _) fun _ => opsApply_smooth _ _ (by trivial) (Op.smooth_broadcast _ _)
+
 /-- Attention after the score product keeps smoothness without dropout. -/
 theorem attentionFromScores {batch : Shape} {rows keys width : Nat}
     (scores : Var (batch ++ [rows, keys])) (value : Var (batch ++ [keys, width]))
-    (mask : Option (Tensor Bool [rows, keys])) (seed : Nat) (training : Bool) :
+    (mask : Option (Δ → Tensor Bool [rows, keys])) (seed : Nat) (training : Bool) :
     KeepsSmooth (nn.functional.attentionFromScores (m := WithData ℝ Δ Γ) (α := ℝ) scores value
       mask none seed training) := by
   unfold nn.functional.attentionFromScores
-  refine bind (const _) fun _ => ?_
-  exact opsApply_smooth _ _ (by trivial) (Op.smooth_attentionFromScores _)
+  cases mask <;>
+    exact opsApply_smooth _ _ (by trivial) (Op.smooth_attentionFromScores _ .unweighted)
+
+/-- Scaled dot-product attention in the two-pass schedule keeps smoothness, at every frozen scale
+given as data and with or without a mask given as data. -/
+theorem scaledDotProductAttention {batch : Shape} {rows keys depth width : Nat}
+    (query : Var (batch ++ [rows, depth])) (key : Var (batch ++ [keys, depth]))
+    (value : Var (batch ++ [keys, width]))
+    (scale : Ops.DataRef (m := WithData ℝ Δ Γ) (α := ℝ) ℝ [])
+    (mask : Option (Ops.DataRef (m := WithData ℝ Δ Γ) (α := ℝ) Bool [rows, keys])) :
+    KeepsSmooth (Ops.apply (m := WithData ℝ Δ Γ) (α := ℝ)
+      (.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys) (depth := depth)
+        (width := width) (Op.Masking.of mask) .twoPass)
+      (query, key, value, .data scale, Op.maskArgs mask)) := by
+  cases mask <;>
+    exact opsApply_smooth _ _ (by trivial) (Op.smooth_scaledDotProductAttention _)
 
 /-- `keeps_smooth` proves `TypedGraph.GraphM.KeepsSmooth p` for a program `p` recorded through
 `GraphM`, as far as it can: it splits binds and matches, closes `pure` and constants, and records
 each `Ops.apply` of `add`, `sub`, `neg`, `mul`, `tanh`, `sigmoid`, `reshape`, `permute`,
-`broadcast`, `cat`, `gather`, `indexAt`, `slice`, `matmul`, `scaledMatmul` (in the left-fold order)
-or `linear` through its smoothness theorem. The binds and
-maps are matched at reducible transparency, so the inside of `GraphM.apply` is never split. It also
-records `nn.functional.add`, `nn.functional.mul`, `nn.functional.linear` and
-`nn.functional.attentionFromScores` without dropout, and closes `pure` of a variable whose shape is
-the result shape only up to unfolding. Goals it cannot close (an operator outside this list, a
-program given as a hypothesis) stay open.
+`broadcast`, `cat`, `gather`, `embedding`, `indexAt`, `slice`, `matmul`, `scaledMatmul` (in the
+left-fold order), `scaledDotProductAttention` (in the two-pass schedule) or `linear` through its
+smoothness theorem. The binds and maps are matched at
+reducible transparency, so the inside of `GraphM.apply` is never split. It also records
+`nn.functional.add`, `nn.functional.mul`, `nn.functional.linear`, `nn.functional.full`,
+`scaledDotProductAttention` with its mask as data and `nn.functional.attentionFromScores` without
+dropout, and closes `pure` of a variable whose shape is
+the result shape only up to unfolding (unfold `nn.functional.indexSelect` and
+`nn.functional.embedding` first for an index selection). Goals it cannot close
+(an operator outside this list, a program given as a hypothesis) stay open.
 `keeps_smooth [h₁, …, hₙ]` first tries the terms `hᵢ` on each goal at instance transparency, so the
 theorems of a program's sublayers close their calls before the tactic tries the other cases. -/
 syntax "keeps_smooth" (" [" term,* "]")? : tactic
@@ -191,6 +216,17 @@ elab "keeps_smooth_recorded" : tactic => withMainContext do
   unless target.isAppOf ``TypedGraph.GraphM.KeepsSmooth &&
       target.appArg!.isAppOf ``Ops.apply do
     throwError "keeps_smooth: the goal is not a recorded operator"
+
+open Lean Elab Tactic in
+/-- Fails unless the goal is `KeepsSmooth (f …)` for the constant `f`, so that `keeps_smooth` tries
+the theorem of a call of `f` before the theorems of recorded operators on such a call only: unifying
+a call with the conclusion of another theorem at default transparency unfolds both programs. -/
+elab "keeps_smooth_call " f:ident : tactic => withMainContext do
+  let f ← realizeGlobalConstNoOverloadWithInfo f
+  let target ← instantiateMVars (← getMainTarget)
+  unless target.isAppOf ``TypedGraph.GraphM.KeepsSmooth &&
+      target.appArg!.getAppFn.isConstOf f do
+    throwError "keeps_smooth: the goal is not a call of {f}"
 
 end
 
@@ -227,12 +263,17 @@ macro_rules
       | exact Op.smooth_broadcast _ _
       | exact Op.smooth_cat _ _
       | exact Op.smooth_gather _ _ _
+      | exact Op.smooth_embedding
       | exact Op.smooth_indexAt _ _
       | exact Op.smooth_slice _ _ _ _ _
       | exact Op.smooth_matmul _ _ _ _ _ _ _ (Tensor.ReduceOrder.covers_leftFold _)
       | exact Op.smooth_scaledMatmul _ _ _ _ _ _ _ (Tensor.ReduceOrder.covers_leftFold _)
+      | exact Op.smooth_scaledDotProductAttention _
       | exact Op.smooth_linear)
-  | exact TorchLean.TypedGraph.GraphM.KeepsSmooth.attentionFromScores _ _ _ _ _
+  | (keeps_smooth_call TorchLean.nn.functional.attentionFromScores
+     exact TorchLean.TypedGraph.GraphM.KeepsSmooth.attentionFromScores _ _ _ _ _)
+  | exact TorchLean.TypedGraph.GraphM.KeepsSmooth.scaledDotProductAttention _ _ _ _ _
+  | exact TorchLean.TypedGraph.GraphM.KeepsSmooth.full _ _
   | exact TorchLean.TypedGraph.GraphM.KeepsSmooth.pure _))
 
 /-- RoPE (`nn.Layer.RoPE.rotate`) keeps smoothness, at every table and shape. -/
@@ -240,7 +281,7 @@ theorem ropeRotate (batchShape : Shape) {sequenceLength headWidth : Nat}
     (cos sin : Var [sequenceLength, headWidth])
     (x : Var (batchShape ++ [sequenceLength, headWidth])) :
     KeepsSmooth (nn.Layer.RoPE.rotate (m := WithData ℝ Δ Γ) (α := ℝ) batchShape cos sin x) := by
-  unfold nn.Layer.RoPE.rotate
+  unfold nn.Layer.RoPE.rotate nn.functional.indexSelect nn.functional.embedding
   keeps_smooth
 
 /-- The LayerNorm of a Transformer sublayer (`Transformer.norm` without RMS normalization) at a
@@ -279,30 +320,46 @@ theorem feedForwardPositions {modelWidth feedForwardWidth batch length : Nat}
   refine bind ?_ fun _ => bind (feedForward ff activation hact _ seed training) fun _ => ?_
   all_goals exact opsApply_smooth _ _ (by trivial) (Op.smooth_reshape _)
 
+/-- Repeating each key and value head for the query heads that share it
+(`nn.Layer.MultiheadAttention.expandHeads`) keeps smoothness, at every head count and shape. -/
+theorem expandHeads {batch keyValueHeads heads length headWidth : Nat}
+    (h : keyValueHeads ∣ heads) (x : Var [batch, keyValueHeads, length, headWidth]) :
+    KeepsSmooth (nn.Layer.MultiheadAttention.expandHeads (m := WithData ℝ Δ Γ) (α := ℝ) h x) := by
+  unfold nn.Layer.MultiheadAttention.expandHeads
+  split
+  · keeps_smooth
+  · keeps_smooth
+
 /-- The general multi-head attention layer (`nn.Layer.MultiheadAttention.forward`) without dropout
-keeps smoothness, at every choice of input, output and score biases, RoPE tables, scale, mask and
-shape. -/
-theorem multiheadAttentionForward {batch n keys modelWidth heads headWidth : Nat}
-    (queryWeight keyWeight valueWeight : Var [heads * headWidth, modelWidth])
+keeps smoothness, at every choice of input, output and score biases, RoPE tables, scale, mask,
+number of key and value heads and shape. -/
+theorem multiheadAttentionForward {batch n keys modelWidth heads headWidth keyValueHeads : Nat}
+    (queryWeight : Var [heads * headWidth, modelWidth])
+    (keyWeight valueWeight : Var [keyValueHeads * headWidth, modelWidth])
     (outputWeight : Var [modelWidth, heads * headWidth])
-    (queryBias keyBias valueBias : Option (Var [heads * headWidth]))
+    (queryBias : Option (Var [heads * headWidth]))
+    (keyBias valueBias : Option (Var [keyValueHeads * headWidth]))
     (outputBias : Option (Var [modelWidth])) (query : Var [batch, n, modelWidth])
     (keyValue : Var [batch, keys, modelWidth]) (mask : Option (Tensor Bool [n, keys]))
     (seed : Nat) (training : Bool)
     (rope : Option ((Var [n, headWidth] × Var [n, headWidth]) ×
       (Var [keys, headWidth] × Var [keys, headWidth])))
-    (scoreBias : Option (Var [heads, n, keys])) (scale : Option ℝ) :
+    (scoreBias : Option (Var [heads, n, keys])) (scale : Option ℝ)
+    (hGroups : keyValueHeads ∣ heads) :
     KeepsSmooth (nn.Layer.MultiheadAttention.forward (m := WithData ℝ Δ Γ) (α := ℝ) queryWeight
       keyWeight valueWeight outputWeight queryBias keyBias valueBias outputBias none query keyValue
-      mask seed training rope scoreBias scale) := by
-  unfold nn.Layer.MultiheadAttention.forward
-  keeps_smooth [ropeRotate _ _ _ _]
+      mask seed training rope scoreBias scale hGroups) := by
+  unfold nn.Layer.MultiheadAttention.forward nn.Layer.MultiheadAttention.attend
+    nn.Layer.MultiheadAttention.projectHeads
+  keeps_smooth [ropeRotate _ _ _ _, expandHeads _ _]
 
 /-- Self-attention (`nn.Layer.MultiheadAttention.selfAttention`) without dropout keeps
 smoothness, on both of its paths (the fused `multiheadAttention` operator and the general layer), at
-every choice of biases, RoPE tables, score bias, scale, mask and shape. -/
-theorem selfAttention {batch n modelWidth heads headWidth : Nat}
-    (parameters : nn.Layer.MultiheadAttention.Parameters Var modelWidth heads headWidth)
+every choice of biases, RoPE tables, score bias, scale, mask, number of key and value heads and
+shape. -/
+theorem selfAttention {batch n modelWidth heads headWidth keyValueHeads : Nat}
+    (parameters : nn.Layer.MultiheadAttention.Parameters Var modelWidth heads headWidth
+      keyValueHeads)
     (input : Var [batch, n, modelWidth]) (mask : Option (Tensor Bool [n, n])) (seed : Nat)
     (training : Bool) (rope : Option (Var [n, headWidth] × Var [n, headWidth]))
     (scoreBias : Option (Var [heads, n, n])) (scale : Option ℝ) :
@@ -311,32 +368,28 @@ theorem selfAttention {batch n modelWidth heads headWidth : Nat}
   unfold nn.Layer.MultiheadAttention.selfAttention
   split
   · exact multiheadAttention _ _ _ _ _ _ _ _
-  · exact multiheadAttentionForward _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+  · exact multiheadAttentionForward _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
 
 /-- The parameters of `Layer.multiheadAttention` read from its state
-(`nn.Layer.MultiheadAttention.parameters`) keep smoothness, with each key and value head repeated
-for the query heads that share it, at every choice of biases, RoPE tables and shape. -/
+(`nn.Layer.MultiheadAttention.parameters`) keep smoothness, with the key and value projections at
+the key-value width, at every choice of biases, RoPE tables, head counts and shape. -/
 theorem attentionParameters (length modelWidth heads headWidth keyValueHeads : Nat)
     (inputBias outputBias rotary : Bool)
     (state : Pack Var (nn.Layer.MultiheadAttention.stateShapes length modelWidth heads headWidth
       keyValueHeads inputBias outputBias rotary)) :
     KeepsSmooth (nn.Layer.MultiheadAttention.parameters (m := WithData ℝ Δ Γ) (α := ℝ) length
       modelWidth heads headWidth keyValueHeads inputBias outputBias rotary state) := by
-  have hrepeat : ∀ {keyValueHeads groups : Nat} (trail : Shape)
-      (h : keyValueHeads * groups = heads) (x : Var ((keyValueHeads * headWidth) :: trail)),
-      KeepsSmooth (nn.Layer.MultiheadAttention.repeatHeads (m := WithData ℝ Δ Γ) (α := ℝ)
-        trail h x) := by
-    intro _ _ trail h x
-    unfold nn.Layer.MultiheadAttention.repeatHeads
-    keeps_smooth
   unfold nn.Layer.MultiheadAttention.parameters
-  keeps_smooth [hrepeat _ _ _, optionMapM _ (hrepeat _ _) _]
+  keeps_smooth
 
 /-- A Transformer encoder layer (`Transformer.EncoderLayer.forward`) without dropout and RMS
 normalization, at a positive epsilon, keeps smoothness, in either order of normalization, at every
-activation that keeps smoothness and at every mask, RoPE table, position bias, scale and shape. -/
-theorem encoderLayer {headCount modelWidth headWidth feedForwardWidth batch length : Nat}
-    (layer : Transformer.EncoderLayer Var headCount modelWidth headWidth feedForwardWidth)
+activation that keeps smoothness and at every mask, RoPE table, position bias, scale, number of key
+and value heads and shape. -/
+theorem encoderLayer {headCount modelWidth headWidth feedForwardWidth batch length
+      keyValueHeads : Nat}
+    (layer : Transformer.EncoderLayer Var headCount modelWidth headWidth feedForwardWidth
+      keyValueHeads)
     (source : Var [batch, length, modelWidth]) (mask : Option (Tensor Bool [length, length]))
     (normalizeFirst : Bool) (activation : ∀ {s : Shape}, Var s → WithData ℝ Δ Γ (Var s))
     (hact : ∀ {s : Shape} (x : Var s), KeepsSmooth (activation x)) (training : Bool)
@@ -370,19 +423,21 @@ theorem decoderLayer {headCount modelWidth headWidth feedForwardWidth batch targ
       eps) := by
   unfold Transformer.DecoderLayer.forward
   keeps_smooth [transformerNorm _ _ _ heps, selfAttention _ _ _ _ _ _ _ _,
-    multiheadAttentionForward _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _, feedForwardPositions _ _ hact _ _ _]
+    multiheadAttentionForward _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _,
+    feedForwardPositions _ _ hact _ _ _]
 
 /-- The Transformer encoder layer of `nn.Sequential` (`Sequential.transformerEncoderLayer.forward`)
 without dropout and RMS normalization keeps smoothness, at the activations `geluTanh`, `silu`,
-`tanh` and `sigmoid`, with or without RoPE, grouped key and value heads, biases and a gated
-feed-forward network, in either order of normalization, and at every mask, seed, mode, state and
-shape. -/
+`tanh` and `sigmoid` and every positive normalization epsilon, with or without RoPE, grouped key
+and value heads, biases and a gated feed-forward network, in either order of normalization, and at
+every mask, seed, mode, state and shape. -/
 theorem transformerEncoderLayer (config : nn.TransformerEncoderLayer.Config)
     (hrms : config.rmsNorm = false) (hdropout : config.dropout? = none)
     (hattentionDropout : config.attentionDropout? = none)
     (hfeedForwardDropout : config.feedForwardDropout? = none)
     (hact : config.activation = .geluTanh ∨ config.activation = .silu ∨
       config.activation = .tanh ∨ config.activation = .sigmoid)
+    (hepsilon : 0 < config.normEpsilon)
     {batch sequenceLength modelWidth : Nat}
     (mask : Option (Tensor Bool [sequenceLength, sequenceLength])) (seed₁ seed₂ seed₃ seed₄ : Nat)
     (mode : nn.Mode)
@@ -396,15 +451,51 @@ theorem transformerEncoderLayer (config : nn.TransformerEncoderLayer.Config)
     KeepsSmooth (nn.Sequential.transformerEncoderLayer.forward (m := WithData ℝ Δ Γ) (α := ℝ)
       config mask seed₁ seed₂ seed₃ seed₄ mode attentionState norm1 norm2 feedForward input) := by
   obtain ⟨_, _, _, act, dropout?, _, _, _, attentionDropout?, feedForwardDropout?, _, _, _,
-    _, rmsNorm, _⟩ := config
-  dsimp only at hrms hdropout hattentionDropout hfeedForwardDropout hact
+    _, rmsNorm, _, normEpsilon⟩ := config
+  dsimp only at hrms hdropout hattentionDropout hfeedForwardDropout hact hepsilon
   subst hrms hdropout hattentionDropout hfeedForwardDropout
-  have heps : (0 : ℝ) < normalizationEpsilon := Rat.cast_pos.2 (by norm_num)
+  have heps : (0 : ℝ) < Rat.cast normEpsilon := Rat.cast_pos.2 hepsilon
   unfold nn.Sequential.transformerEncoderLayer.forward
   refine bind (attentionParameters _ _ _ _ _ _ _ _ _) fun _ => ?_
   split
   · exact const _
   · keeps_smooth [encoderLayer _ _ _ _ _ (fun x => activation hact x) _ _ _ _ _ _ _ _ heps]
+
+/-- Reading the rows of a leading axis by the traversal `TorchLean.splitBatch` keeps smoothness
+when each of its slices and reshapes does. -/
+theorem splitBatchWith {σ : Shape}
+    (slice : ∀ {n : Nat}, Var (.dim n σ) → (start len : Nat) → (h : start + len ≤ n) →
+      WithData ℝ Δ Γ (Var (.dim len σ)))
+    (reshape : ∀ {s₁ s₂ : Shape}, Var s₁ → Shape.size s₁ = Shape.size s₂ →
+      WithData ℝ Δ Γ (Var s₂))
+    (hslice : ∀ {n : Nat} (x : Var (.dim n σ)) (start len : Nat) (h : start + len ≤ n),
+      KeepsSmooth (slice x start len h))
+    (hreshape : ∀ {s₁ s₂ : Shape} (x : Var s₁) (h : Shape.size s₁ = Shape.size s₂),
+      KeepsSmooth (reshape x h)) :
+    ∀ {n : Nat} (x : Var (.dim n σ)), KeepsSmooth (TorchLean.splitBatch slice reshape x) := by
+  intro n
+  induction n using Nat.strong_induction_on with
+  | _ n ih =>
+    intro x
+    match n, x, ih with
+    | 0, _, _ =>
+      rw [TorchLean.splitBatch.eq_1]
+      exact pure _
+    | 1, x, _ =>
+      rw [TorchLean.splitBatch.eq_2]
+      exact bind (hreshape _ _) fun _ => pure _
+    | k + 2, x, ih =>
+      rw [TorchLean.splitBatch.eq_3]
+      exact bind (hslice _ _ _ _) fun _ => bind (hslice _ _ _ _) fun _ =>
+        bind (ih _ (by omega) _) fun _ => bind (ih _ (by omega) _) fun _ => pure _
+
+/-- Reading the rows of a leading axis (`Ops.splitBatch`) keeps smoothness. -/
+theorem splitBatch {σ : Shape} {n : Nat} (x : Var (Shape.dim n σ)) :
+    KeepsSmooth (Ops.splitBatch (m := WithData ℝ Δ Γ) (α := ℝ) x) := by
+  unfold Ops.splitBatch
+  exact splitBatchWith _ _
+    (fun _ _ _ _ => map _ (opsApply_smooth _ _ (by trivial) (Op.smooth_slice _ _ _ _ _)))
+    (fun _ _ => opsApply_smooth _ _ (by trivial) (Op.smooth_reshape _)) x
 
 /-- Stacking recorded rows along a leading axis (`nn.Layer.stackRows`) keeps smoothness. -/
 theorem stackRows {rows : Nat} {tail : Shape} (row : Fin rows → Var (Shape.dim 1 tail)) :
@@ -462,8 +553,7 @@ theorem recurrentScan {State : Type} {length : Nat} {σ τ : Shape}
     (inputs : Var (Shape.dim length σ)) :
     KeepsSmooth (Recurrent.scan (m := WithData ℝ Δ Γ) (α := ℝ) step initial inputs) := by
   unfold Recurrent.scan
-  exact scanRows _ _ fun _ state =>
-    bind (opsApply_smooth _ _ (by trivial) (Op.smooth_indexAt _ _)) fun x => hstep x state
+  exact bind (splitBatch inputs) fun _ => scanRows _ _ fun _ state => hstep _ state
 
 /-- Running a recurrent cell whose step keeps smoothness over a sequence (`Recurrent.run`) keeps
 smoothness. -/
@@ -475,29 +565,31 @@ theorem recurrentRun {State : Type} {length inputWidth hiddenWidth : Nat}
   unfold Recurrent.run
   exact recurrentScan _ (fun x state => bind (hcell x state) fun _ => pure _) initial inputs
 
-/-- The Elman RNN cell (`nn.Layer.rnnCell`) keeps smoothness. -/
-theorem rnnCell {inputWidth hiddenWidth : Nat}
-    (params : Pack Var (nn.Layer.rnnCellShapes inputWidth hiddenWidth)) (input : Var [inputWidth])
-    (previous : Var [hiddenWidth]) :
+/-- The Elman RNN cell (`nn.Layer.rnnCell`) keeps smoothness, at every leading shape. -/
+theorem rnnCell {lead : Shape} {inputWidth hiddenWidth : Nat}
+    (params : Pack Var (nn.Layer.rnnCellShapes inputWidth hiddenWidth))
+    (input : Var (lead ++ [inputWidth])) (previous : Var (lead ++ [hiddenWidth])) :
     KeepsSmooth (nn.Layer.rnnCell (m := WithData ℝ Δ Γ) (α := ℝ) params input previous) := by
-  unfold nn.Layer.rnnCell
+  unfold nn.Layer.rnnCell nn.functional.catAfter
   keeps_smooth
 
-/-- The LSTM cell (`nn.Layer.lstmCell`) keeps smoothness. -/
-theorem lstmCell {inputWidth hiddenWidth : Nat}
-    (params : Pack Var (nn.Layer.lstmCellShapes inputWidth hiddenWidth)) (input : Var [inputWidth])
-    (previous : Var [hiddenWidth] × Var [hiddenWidth]) :
+/-- The LSTM cell (`nn.Layer.lstmCell`) keeps smoothness, at every leading shape. -/
+theorem lstmCell {lead : Shape} {inputWidth hiddenWidth : Nat}
+    (params : Pack Var (nn.Layer.lstmCellShapes inputWidth hiddenWidth))
+    (input : Var (lead ++ [inputWidth]))
+    (previous : Var (lead ++ [hiddenWidth]) × Var (lead ++ [hiddenWidth])) :
     KeepsSmooth (nn.Layer.lstmCell (m := WithData ℝ Δ Γ) (α := ℝ) params input previous) := by
-  unfold nn.Layer.lstmCell
+  unfold nn.Layer.lstmCell nn.functional.catAfter
   keeps_smooth
 
-/-- The GRU cell (`nn.Layer.gruCell`) keeps smoothness under both conventions. -/
-theorem gruCell (convention : GRU.Convention) {inputWidth hiddenWidth : Nat}
+/-- The GRU cell (`nn.Layer.gruCell`) keeps smoothness under both conventions, at every leading
+shape. -/
+theorem gruCell (convention : GRU.Convention) {lead : Shape} {inputWidth hiddenWidth : Nat}
     (params : Pack Var (nn.Layer.gruCellShapes convention inputWidth hiddenWidth))
-    (input : Var [inputWidth]) (previous : Var [hiddenWidth]) :
+    (input : Var (lead ++ [inputWidth])) (previous : Var (lead ++ [hiddenWidth])) :
     KeepsSmooth (nn.Layer.gruCell (m := WithData ℝ Δ Γ) (α := ℝ) convention params input
       previous) := by
-  unfold nn.Layer.gruCell
+  unfold nn.Layer.gruCell nn.Layer.gruBlend nn.functional.catAfter nn.functional.narrowAfter
   keeps_smooth
 
 end TypedGraph.GraphM.KeepsSmooth
@@ -590,16 +682,18 @@ theorem Transformer.postNormBlock_backpropVec_eq_fderiv {Δ : Type} {Γ : List S
 
 open TypedGraph.GraphM in
 /-- The reverse pass of every graph lowered from the Transformer encoder layer of `nn.Sequential`
-without dropout and RMS normalization, at the activations `geluTanh`, `silu`, `tanh` and `sigmoid`,
-is the adjoint of the derivative of its output, with or without RoPE, grouped key and value heads,
-biases and a gated feed-forward network, at every mask, seed, mode, state, input and environment.
-The GPT-2 block (`nn.CausalTransformer`) is the instance with the causal mask. -/
+without dropout and RMS normalization, at the activations `geluTanh`, `silu`, `tanh` and `sigmoid`
+and every positive normalization epsilon, is the adjoint of the derivative of its output, with or
+without RoPE, grouped key and value heads, biases and a gated feed-forward network, at every mask,
+seed, mode, state, input and environment. The GPT-2 block (`nn.CausalTransformer`) is the instance
+with the causal mask. -/
 theorem nn.Sequential.transformerEncoderLayer.vjp_eq_fderiv {Δ : Type} {Γ : List Shape}
     (config : nn.TransformerEncoderLayer.Config) (hrms : config.rmsNorm = false)
     (hdropout : config.dropout? = none) (hattentionDropout : config.attentionDropout? = none)
     (hfeedForwardDropout : config.feedForwardDropout? = none)
     (hact : config.activation = .geluTanh ∨ config.activation = .silu ∨
       config.activation = .tanh ∨ config.activation = .sigmoid)
+    (hepsilon : 0 < config.normEpsilon)
     {batch sequenceLength modelWidth : Nat}
     (mask : Option (Tensor Bool [sequenceLength, sequenceLength])) (seed₁ seed₂ seed₃ seed₄ : Nat)
     (mode : nn.Mode)
@@ -620,7 +714,7 @@ theorem nn.Sequential.transformerEncoderLayer.vjp_eq_fderiv {Δ : Type} {Γ : Li
         (TensorPack.toVec inputs)).adjoint (Tensor.toVec seed) :=
   TypedGraph.vjp_eq_fderiv_of_keepsSmooth
     (KeepsSmooth.transformerEncoderLayer config hrms hdropout hattentionDropout
-      hfeedForwardDropout hact mask seed₁ seed₂ seed₃ seed₄ mode attentionState norm1 norm2
+      hfeedForwardDropout hact hepsilon mask seed₁ seed₂ seed₃ seed₄ mode attentionState norm1 norm2
       feedForward input) hlower inputs data seed
 
 open TypedGraph.GraphM in

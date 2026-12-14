@@ -344,6 +344,7 @@ def train {c h w : Nat} [NeZero c] [NeZero h] [NeZero w]
     (loadBatches : IO ((count : Nat) × Tensor Float (Shape.dim count (imageShape c h w))))
     (config : Options) :
     IO Trainer.MetricHistory := do
+  CLI.Training.RunOptions.requireBatch exeName config.training.toRunOptions batchSize
   let schedule ← CLI.orThrow exeName <|
     Diffusion.Schedule.linear config.schedule.timesteps
       config.schedule.betaStart config.schedule.betaEnd
@@ -354,7 +355,8 @@ namespace Options
 /--
 Parse the training flags that follow the runtime and dataset flags.
 
-The shared optimizer parser takes `--steps`, `--batch-size`, `--log`, `--cuda-mem-watch` and
+The shared optimizer parser takes `--steps`, `--batch-size` (which must be the model's batch,
+`batchSize`), `--accumulate`, `--log`, `--cuda-mem-watch` and
 `--lr` (defaults 50 steps and `1e-3`), and this parser adds the schedule flags, `--hidden-c`
 (default 16) and the optional PPM artifact paths.
 -/

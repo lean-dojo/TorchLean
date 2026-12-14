@@ -209,7 +209,7 @@ theorem TensorPack.getElem?_erase_single [Zero α] :
 /-! ### Lowered tapes are zero preserving -/
 
 /-- The value stored at node `j` of a lowered tape has the shape recorded at `j` in `Γ ++ ss`. -/
-theorem Tape.Graph.toTape_getElem?_value_shape {Δ : Type} {Γ ss : List Shape}
+theorem Tape.Graph.toTape_getElem?_value_shape {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
     (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d0 : Δ) (j : Nat) :
     ((GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d0).1.nodes[j]?).map
         (fun node => node.value.shape) = (Γ ++ ss)[j]? := by
@@ -223,7 +223,8 @@ The lowered tape of a proof-carrying graph is `ZeroPreserving`. Leaves emit no c
 a lowered node's `backward` on its zero cotangent runs the stored VJP at zero, which is the zero
 context by `LawfulNode.vjp_full_zero`, so every contribution it emits is a parent's zero cotangent.
 -/
-theorem Tape.Graph.zeroPreserving_toTape [CommSemiring α] {Δ : Type} {Γ ss : List Shape}
+theorem Tape.Graph.zeroPreserving_toTape [CommSemiring α] {Δ : Type} {Γ : List Shape}
+    {ss : SnocList Shape}
     (g : Graph (α := α) Δ Γ ss) (x : TensorPack α Γ) (d0 : Δ) :
     ZeroPreserving
       (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g.toData x d0).1 := by
@@ -254,9 +255,9 @@ theorem Tape.Graph.zeroPreserving_toTape [CommSemiring α] {Δ : Type} {Γ ss : 
       simpa [GraphData.toTape, prev, tPrev, ctxPrev, runtimeNode, Tape.getNode?,
         Tape.addNode] using hn
     have hsizePrev : tPrev.nodes.size = (Γ ++ ssPrev).length := by
-      simp [tPrev, prev, GraphData.toTape_nodes_size, List.length_append]
+      simp [tPrev, prev, GraphData.toTape_nodes_size, List.length_append, SnocList.length_toList]
     have hgetPrev : ∀ pid, pid < tPrev.nodes.size →
-        (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev ++ [τ]) (.snoc g node) x
+        (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev.snoc τ) (.snoc g node) x
           d0).1.getNode? pid = tPrev.getNode? pid := by
       intro pid hpid
       have hpid' : pid < (GraphData.toTape g x d0).1.nodes.size := hpid
@@ -309,7 +310,8 @@ theorem Tape.Graph.zeroPreserving_toTape [CommSemiring α] {Δ : Type} {Γ ss : 
 /-! ### The one-hot seed array is the erased `single` context -/
 
 /-- On a lowered tape, `oneHotGrads` at a typed index is the erasure of `TensorPack.single`. -/
-theorem Tape.Graph.oneHotGrads_toTape_eq_single [Zero α] {Δ : Type} {Γ ss : List Shape}
+theorem Tape.Graph.oneHotGrads_toTape_eq_single [Zero α] {Δ : Type} {Γ : List Shape}
+    {ss : SnocList Shape}
     (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d0 : Δ) {τ : Shape}
     (output : Idx (Γ ++ ss) τ) (seed : Tensor α τ) :
     oneHotGrads (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d0).1 output.pos.1
@@ -352,7 +354,7 @@ The sweep here is the variant that skips unreached nodes. Zero preservation of l
 (`zeroPreserving_toTape`) reduces it to `GraphData.backwardDenseFrom_toTape`.
 -/
 theorem Tape.Graph.backwardDenseAll_toTape [CommSemiring α] {Δ : Type}
-    {Γ ss : List Shape} (g : Graph (α := α) Δ Γ ss) (x : TensorPack α Γ) (d0 : Δ)
+    {Γ : List Shape} {ss : SnocList Shape} (g : Graph (α := α) Δ Γ ss) (x : TensorPack α Γ) (d0 : Δ)
     {τ : Shape} (output : Idx (Γ ++ ss) τ) (seed : Tensor α τ) :
     Tape.backwardDenseAll
         (t := (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g.toData x d0).1)
@@ -362,7 +364,7 @@ theorem Tape.Graph.backwardDenseAll_toTape [CommSemiring α] {Δ : Type}
   have hlt : output.pos.1 <
       (GraphData.toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g.toData x d0).1.nodes.size := by
     rw [GraphData.toTape_nodes_size]
-    simpa [List.length_append] using output.pos.2
+    simpa [List.length_append, SnocList.length_toList] using output.pos.2
   obtain ⟨outNode, hout⟩ := getNode?_of_lt_size hlt
   have hseed : (SomeTensor.ofTensor seed).shape = outNode.value.shape := by
     have hshape := toTape_getElem?_value_shape (α := α) g.toData x d0 output.pos.1
@@ -386,7 +388,7 @@ of the graph's forward evaluation applied to the one-hot seed. Differentiability
 at `x` and the values it reaches. The proof composes `backwardDenseAll_toTape` with
 `backwardDenseFrom_eq_fderiv`.
 -/
-theorem Tape.Graph.backwardDenseAll_eq_fderiv {Δ : Type} {Γ ss : List Shape}
+theorem Tape.Graph.backwardDenseAll_eq_fderiv {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
     (g : Graph (α := ℝ) (Δ := Δ) (Γ := Γ) ss) (x : TensorPack ℝ Γ) (d0 : Δ)
     {τ : Shape} (output : Idx (Γ ++ ss) τ) (seed : Tensor ℝ τ)
     (hg : GraphData.FDerivCorrectAt (Γ := Γ) g.toData d0 (TensorPack.toVec x)) :

@@ -261,6 +261,16 @@ must hold. The checker keeps the affine dependence on the original input, recomp
 sign-split and α-ReLU transfers with the CROWN operations, and bounds the final query over the
 input box. It checks that each proposed α lies in `[0, 1]`.
 
+The optional field `"slope_bits"` sets how the chord above an unstable ReLU is computed. For a
+natural number `b`, 64 when the field is absent, the slope `u / (u - l)` is rounded down to a
+multiple of `2⁻ᵇ` and the bias is the larger of the gaps that keep the line on or above ReLU at `l`
+and at `u`. `null` keeps every slope exact. A slope that is already such a multiple is kept, so
+small dyadic examples get the exact chord. With exact slopes the bit length of the bounds grows
+geometrically with the number of ReLU layers, and with rounded ones it grows by about `b` plus the
+bits of the weights per layer: a chain of five hidden ReLU layers of width 16 is checked in 0.24 s,
+and in 31 s with exact slopes. A rounded chord lies on or above the exact one, so a query whose
+bound is the exact CROWN bound to the last bit needs `null`.
+
 Parameters and endpoints are exact integer/fraction strings. Unsupported operations, malformed
 dimensions, invalid fractions, reversed boxes, empty input/output/query dimensions, repeated
 object keys and invalid α values reject. No external affine bounds are trusted. Failure means the

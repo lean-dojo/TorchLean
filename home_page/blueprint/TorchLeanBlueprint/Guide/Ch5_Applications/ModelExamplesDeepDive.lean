@@ -531,8 +531,11 @@ averages over the spatial axes and emits ten logits:
 -- The application's crop shape and parameter state.
 open TorchLeanExamples.Models.Vision.ResNet in
 #eval show IO Unit from do
-  let shapes := nn.Sequential.stateShapes (nn.build 0 model)
-  IO.println s!"{inputShape} -> {outputShape}"
+  let shapes :=
+    nn.Sequential.stateShapes (nn.build 0 (model 1))
+  let input := modelConfig.inputShape [1]
+  let output := modelConfig.outputShape [1]
+  IO.println s!"{input} -> {output}"
   IO.println s!"tensors = {shapes.length}"
   IO.println s!"scalars = {dpRun shapes 0 shapes.length}"
   IO.println s!"shapes  = {shapes.take 3}"
@@ -580,8 +583,11 @@ positional table has five rows, one per patch and one for the class token:
 -- The patch projection, class token and positional table.
 open TorchLeanExamples.Models.Vision.ViT in
 #eval show IO Unit from do
-  let shapes := nn.Sequential.stateShapes (nn.build 0 model)
-  IO.println s!"{inputShape} -> {outputShape}"
+  let shapes :=
+    nn.Sequential.stateShapes (nn.build 0 (model 1))
+  let input := modelConfig.inputShape [1]
+  let output := modelConfig.outputShape [1]
+  IO.println s!"{input} -> {output}"
   IO.println s!"tensors  = {shapes.length}"
   IO.println s!"scalars  = {dpRun shapes 0 shapes.length}"
   IO.println s!"patch    = {shapes.take 2}"

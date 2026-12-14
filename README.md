@@ -204,6 +204,23 @@ registered model operators run through LibTorch's ATen, and custom and configure
 run as kernels that TorchLean generates and compiles with NVRTC or hipRTC. Both record on the same
 Lean tape.
 
+### Training on a GPU
+
+A training step on the GPU keeps its tensors on the device. Every optimizer of `optim.Algorithm`
+updates its parameters and state there, and so does any optimizer that acts entry by entry once it
+is written as an `optim.Lanes.Rule`. The range guards of attention, scaled products and
+normalization compute their flags and recover the flagged entries on the device. Batch
+normalization updates its running statistics with the session's own operators, and gathers,
+scatters and embeddings form their positions on the device (all but a deterministic binary16 or
+bfloat16 scatter-add). Most native pullbacks compute no gradient for an input that needs none,
+such as the model's input. Recurrent layers run over the whole minibatch, and graph layers propagate along
+edge lists. A loss can contain derivatives of the model with respect to its input
+(`autograd.Model.jetRef`), so a physics-informed loss whose operators have forward rules trains on
+the device like any other. The
+[autograd guide](docs/AUTOGRAD.md#derivatives-inside-a-loss-on-any-device) and the
+[trust boundaries](docs/TRUST_BOUNDARIES.md#kernels-and-host-steps-outside-aten) say which parts
+are proved and which are tested native kernels.
+
 ### Profiling
 
 `TorchLean.Profiler` records the steps, phases, operators and backward nodes of a run as spans, on
@@ -346,7 +363,7 @@ runs it.
 
 ## Versions and coverage
 
-TorchLean uses Lean 4.36.0, Mathlib v4.36.0 and FloatLib 4.3.0. The guide and the optional Python
+TorchLean uses Lean 4.36.0, Mathlib v4.36.0 and FloatLib 4.5.0. The guide and the optional Python
 binding use the same toolchain and the library's pinned dependencies.
 
 The GPU backend builds against LibTorch with CUDA 13.5.0, 13.4.1, 13.0.3, 12.9.1 and 12.6.3, each
@@ -358,10 +375,13 @@ TorchLean's semantics keep. TorchLean still uses that kernel on AMD GPUs, and th
 
 The Python frontend imports supported tensor computations from JAX and PyTorch, including
 conditionals, scans and bounded while loops, StableHLO modules, and the static part of ONNX
-models. Supported element types include standard binary floats, float8 formats, fixed-width
-integers, Booleans and complex values as pairs of reals, and the artifact keeps element
-descriptors and explicit conversions. Operation coverage differs by frontend and type. The Python
-package needs Python 3.12 or later.
+models, whose initializers become trainable state ([docs/ONNX.md](docs/ONNX.md)). Safetensors
+files are read and written in Lean, and name maps load PyTorch state dictionaries and Hugging Face,
+Flax and MLX checkpoints ([docs/SAFETENSORS.md](docs/SAFETENSORS.md)). Supported
+element types include standard binary floats, float8 formats, fixed-width integers, Booleans and
+complex values as pairs of reals, and the artifact keeps element descriptors and explicit
+conversions. Operation coverage differs by frontend and type. The Python package needs Python 3.12
+or later.
 
 The [IR guide](docs/IR.md) and the [PyTorch guide](docs/PYTORCH.md) give the supported operations,
 precision rules, control-flow semantics and refusal cases.

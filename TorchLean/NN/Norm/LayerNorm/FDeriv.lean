@@ -215,7 +215,7 @@ through the detailed LayerNorm graph returns the three cotangents of the primiti
 rule. -/
 theorem backprop_eq_backward (hn : 0 < n)
     {ε : ℝ} (hε : 0 < ε) (x gradOutput : Tensor ℝ [m, n]) (gamma beta : Tensor ℝ [n]) :
-    Tape.GraphData.backpropVec (Γ := contextShapes m n) (ss := LayerNorm.savedShapes m n)
+    Tape.GraphData.backpropVec (Γ := contextShapes m n) (ss := (LayerNorm.savedShapes m n))
         (graph (m := m) (n := n) ε).toData () (pack x gamma beta)
         (CtxVec.single (Γ := contextShapes m n ++ LayerNorm.savedShapes m n) (s := [m, n])
           (idxY (m := m) (n := n)) (toVec gradOutput)) =

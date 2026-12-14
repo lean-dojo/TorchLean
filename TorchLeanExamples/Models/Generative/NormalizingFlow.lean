@@ -33,19 +33,19 @@ back to samples.
 namespace TorchLeanExamples.Models.Generative.NormalizingFlow
 open TorchLean
 
-/-- The negative log-likelihood of the flow's `logProb` as the trainer objective; the target is
-unused. -/
-def objective {batchShape : Shape} : autograd.Model.Loss batchShape (.value batchShape) :=
-  .custom "flow negative log-likelihood" fun {_} _ _ => fun {_} _ _ => fun logProb _ =>
+/-- The negative log-likelihood of the flow's `logProb` as the trainer objective, against no
+target (`Target.none`). -/
+def objective {batchShape : Shape} : autograd.Model.Loss batchShape .none :=
+  .custom "flow negative log-likelihood" fun {_} _ _ => fun {_} _ _ => fun logProb =>
     Loss.negativeLogLikelihood logProb
 
 /-- Train `flow`'s `logProb` on the batches `samples` for `steps` steps, then print the losses,
 the round-trip error on the first batch and the first `draws` samples of the trained flow. -/
 def fitAndSample {batchShape event : Shape} (name : String) (runtime : Trainer.RunConfig)
     (flow : nn.NormalizingFlow batchShape event)
-    (samples : Array (Sample.Supervised Float (batchShape ++ event) batchShape))
+    (samples : Array (autograd.Model.Target.Sample Float (batchShape ++ event) .none))
     (steps draws : Nat) : IO Unit := do
-  let trainer := Trainer.create flow.logProb { runtime with objective }
+  let trainer := Trainer.create flow.logProb { runtime with target := .none, objective }
   let session ← trainer.open
   let (before, after) ← session.fullBatch samples steps
   IO.println s!"{name} (device={runtime.device.cliName}): {samples.size * batchShape.size} \
@@ -80,10 +80,10 @@ def moon (i c : Nat) : Float :=
     else (0.5 - Float.cos angle, 0.25 - Float.sin angle)
   (if c == 0 then x else y) + 0.05 * Random.normalScalar 7 (2 * i + c)
 
-/-- The points as one batch; the target is unused. -/
-def moons : Array (Sample.Supervised Float [points, 2] [points]) :=
+/-- The points as one batch, against no target. -/
+def moons : Array (autograd.Model.Target.Sample Float [points, 2] .none) :=
   #[{ input := Tensor.ofCoordFn fun (⟨i, _⟩, ⟨c, _⟩, _) => moon i c
-      target := Tensor.full [points] 0 }]
+      target := Tensor.scalar 0 }]
 
 /-- Four couplings, each network two hidden layers of 32. -/
 def realNVPConfig : nn.RealNVP.Config := {}
@@ -113,10 +113,10 @@ def image (k c i j : Nat) : Float :=
   let sign : Float := if k % 2 == 0 then 1 else -1
   sign * stripe + 0.1 * Random.normalScalar 23 (((k * 2 + c) * 4 + i) * 4 + j)
 
-/-- The images as one batch; the target is unused. -/
-def stripes : Array (Sample.Supervised Float [images, 2, 4, 4] [images]) :=
+/-- The images as one batch, against no target. -/
+def stripes : Array (autograd.Model.Target.Sample Float [images, 2, 4, 4] .none) :=
   #[{ input := Tensor.ofCoordFn fun (⟨k, _⟩, ⟨c, _⟩, ⟨i, _⟩, ⟨j, _⟩, _) => image k c i j
-      target := Tensor.full [images] 0 }]
+      target := Tensor.scalar 0 }]
 
 /-- Four Glow steps with 16 hidden channels. -/
 def glowConfig : nn.Glow.Config := {}

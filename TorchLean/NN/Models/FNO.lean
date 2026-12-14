@@ -82,30 +82,39 @@ abbrev FNO.Config.outputShape {d : Nat} (config : FNO.Config d)
     (batchShape : Shape := []) : Shape :=
   batchShape ++ ((config.spatial.to Shape) ++ config.outputFeatures)
 
-/-- The input field and its matrix view `[spatial.prod, inputFeatures.size]` have the same
-number of entries. -/
-theorem FNO.Config.size_inputShape {d : Nat} (config : FNO.Config d) :
-    (config.inputShape []).size =
-      Shape.size [config.spatial.prod, config.inputFeatures.size] := by
+/-- Fields over `batchShape` on the grid `spatial` with the feature axes `features`, and their
+matrix view `[batchShape.size * spatial.prod, features.size]`, have the same number of entries, for
+every batch shape, grid and feature shape. -/
+theorem FNO.size_fields {d : Nat} (batchShape : Shape) (spatial : Tensor Nat [d])
+    (features : Shape) :
+    (batchShape ++ (spatial.to Shape ++ features)).size =
+      Shape.size [batchShape.size * spatial.prod, features.size] := by
   rw [Shape.size_append, Shape.size_append, Tensor.size_to_shape]
-  simp
+  simp [Nat.mul_assoc]
 
-/-- The output field and its matrix view `[spatial.prod, outputFeatures.size]` have the same
-number of entries. -/
-theorem FNO.Config.size_outputShape {d : Nat} (config : FNO.Config d) :
-    (config.outputShape []).size =
-      Shape.size [config.spatial.prod, config.outputFeatures.size] := by
-  rw [Shape.size_append, Shape.size_append, Tensor.size_to_shape]
-  simp
+/-- The input fields over `batchShape` and their matrix view
+`[batchShape.size * spatial.prod, inputFeatures.size]` have the same number of entries. -/
+theorem FNO.Config.size_inputShape {d : Nat} (config : FNO.Config d) (batchShape : Shape) :
+    (config.inputShape batchShape).size =
+      Shape.size [batchShape.size * config.spatial.prod, config.inputFeatures.size] :=
+  FNO.size_fields batchShape config.spatial config.inputFeatures
+
+/-- The output fields over `batchShape` and their matrix view
+`[batchShape.size * spatial.prod, outputFeatures.size]` have the same number of entries. -/
+theorem FNO.Config.size_outputShape {d : Nat} (config : FNO.Config d) (batchShape : Shape) :
+    (config.outputShape batchShape).size =
+      Shape.size [batchShape.size * config.spatial.prod, config.outputFeatures.size] :=
+  FNO.size_fields batchShape config.spatial config.outputFeatures
 
 /--
 Build a multidimensional FNO model for any spatial rank, feature shape and batch shape.
 
-The pointwise lift and projection are `nn.Layer.linear` at the leading shape `[spatial.prod]`,
-with the weight drawn from `.uniform (-0.1) 0.1` and a zero bias, and treat the feature axes as
-one flat channel vector, while the spectral blocks keep the spatial axes separate. An empty
-feature shape is a scalar field with the default parameter layout, and a feature shape with a
-zero extent is rejected before initialization.
+Every layer runs over the whole batch: the pointwise lift and projection are `nn.Layer.linear` at
+the leading shape `[batchShape.size * spatial.prod]` (every grid point of every field), with the
+weight drawn from `.uniform (-0.1) 0.1` and a zero bias, and treat the feature axes as one flat
+channel vector, while the spectral blocks (`FNO.block` at `batchShape`) keep the spatial axes
+separate. An empty feature shape is a scalar field with the default parameter layout, and a
+feature shape with a zero extent is rejected before initialization.
 
 Both paths transform one axis at a time through `nn.functional.fft`. `automatic` runs cuFFT in
 eager CUDA execution and the rules `Tensor.rfft` and `Tensor.irfft` on the other interpreters, and
@@ -120,8 +129,10 @@ def fno {d : Nat} (config : FNO.Config d) (batchShape : Shape := []) :
       pure <| nn.Sequential.invalid
         (config.inputShape batchShape) (config.outputShape batchShape) "FNO" message
   | .ok () =>
-      let grid := config.spatial.prod
-      let field := FNO.fieldShape config.spatial config.width
+      let points := batchShape.size * config.spatial.prod
+      let field := batchShape ++ FNO.fieldShape config.spatial config.width
+      have size_field : field.size = Shape.size [points, config.width] :=
+        (FNO.size_fields batchShape config.spatial [config.width]).trans (by simp [points])
       let rec
         /-- A sequence of `remaining` spectral blocks with their own seeds, the identity for `0`. -/
         buildBlocks (remaining : Nat) :
@@ -137,30 +148,26 @@ def fno {d : Nat} (config : FNO.Config d) (batchShape : Shape := []) :
                       FNO.block
                         config.spatial config.modes config.width config.activation
                         spectralRealSeed spectralImagSeed skipWeightSeed
-                        (path := config.spectralPath)
+                        (path := config.spectralPath) (lead := batchShape)
                     pure <| Sequential.cons current rest
       nn.withSeed fun liftWeightSeed => do
         let operators ← buildBlocks config.layerCount
         nn.withSeed fun projectWeightSeed =>
           let pointwise (inputs outputs seed : Nat) :=
-            Layer.linear inputs outputs [grid] { weightInit? := some (.uniform (-0.1) 0.1) } seed
+            Layer.linear inputs outputs [points] { weightInit? := some (.uniform (-0.1) 0.1) } seed
           let lift := pointwise config.inputFeatures.size config.width liftWeightSeed
           let project := pointwise config.width config.outputFeatures.size projectWeightSeed
           let model :=
             Sequential.comp
               (nn.Sequential.fromLayer (Layer.op
-                (.reshape config.size_inputShape))) <|
+                (.reshape (config.size_inputShape batchShape)))) <|
             Sequential.cons lift <|
-            Sequential.cons
-              (Layer.op (.reshape
-                (FNO.size_fieldShape config.spatial _).symm)) <|
+            Sequential.cons (Layer.op (.reshape size_field.symm)) <|
             Sequential.comp operators <|
-            Sequential.cons
-              (Layer.op (.reshape
-                (FNO.size_fieldShape config.spatial _))) <|
+            Sequential.cons (Layer.op (.reshape size_field)) <|
             Sequential.cons project <|
               nn.Sequential.fromLayer (Layer.op
-                (.reshape config.size_outputShape.symm))
-          pure (nn.mapLeading batchShape model)
+                (.reshape (config.size_outputShape batchShape).symm))
+          pure model
 
 end TorchLean.nn

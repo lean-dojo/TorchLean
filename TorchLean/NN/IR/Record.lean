@@ -11,6 +11,7 @@ public import TorchLean.NN.IR.OpContracts
 public import TorchLean.NN.Batch
 public import TorchLean.NN.Program -- shake: keep
 public import TorchLean.NN.StateRole
+public import TorchLean.Tensor.Movement.Positions
 public import TorchLean.Tensor.Op.Codec
 
 /-!
@@ -64,8 +65,10 @@ operands, in port order: such an operator has a rule at every scalar
   running statistics and epsilon must be constants, and they become constants after the activation
   is resolved.
 - `attentionFromScores` is a softmax over the last dimension, a product with the weights and a
-  matrix product with the values. A mask is a Boolean constant that hard-masks the softmax: a
-  blocked entry has a zero numerator, with no finite sentinel.
+  matrix product with the values. The mask input, when there is one, hard-masks the softmax: a
+  blocked entry has a zero numerator, with no finite sentinel. A constant mask is repeated over the
+  leading axes into one constant, and a recorded Boolean output is broadcast there by a Boolean
+  `broadcast` step.
 - `scaledDotProductAttention` with the two-pass softmax is the exchange of the key's last two axes,
   the product with the query scaled by the scale operand, the softmax over the keys (hard-masked
   as above) and the product with the value. Where `QuotientArithmetic.supported` fails, the scale
@@ -129,18 +132,27 @@ def RecordM.mapData {β γ : Type} [Storage β] [Storage γ] {s₁ s₂ : Shape}
       verifier IR fragment"
   | .error e => .error e
 
-/-- The typed graph of operators recorded so far over an input of shape `σ`. -/
+/-- The typed graph of operators recorded so far over an input of shape `σ`. The ports are kept
+twice: as the snoc list that indexes the graph, and as an array (`portArray`, equal as a list) that
+the recorder reads by position in constant time. The recorder's own updates extend the array in
+place when the state holds its only reference; a program that keeps an earlier state or its array
+makes the next extension copy it. -/
 structure RecordState (α : Type) [Storage α] (σ : Shape) where
   /-- The ports of the graph's values, the input first. -/
-  ports : List Port
+  ports : SnocList Port
   /-- The graph, with each constant stored as its tensor. -/
   graph : OpGraph (Port.Carrier α) σ ports
   /-- The constants that read the model's state, each by its position. -/
   reads : Array StateRead
+  /-- The ports of the graph's values, as an array. -/
+  portArray : Array Port
+  /-- The array lists the ports of `ports`. -/
+  toList_portArray : portArray.toList = ports.toList
 
 /-- The state holding only the graph input. -/
 def RecordState.init {α : Type} [Storage α] {σ : Shape} : RecordState α σ :=
-  { ports := [.value σ], graph := .input, reads := #[] }
+  { ports := [.value σ]ₛ, graph := .input, reads := #[], portArray := #[.value σ],
+    toList_portArray := rfl }
 
 /-- The recording monad of TorchLean-to-IR lowering, for programs with an input of shape `σ`. -/
 abbrev RecordM (α : Type) [Storage α] (σ : Shape) : Type → Type :=
@@ -158,34 +170,37 @@ private def requireContract {β : Type} (r : Except String β) : RecordM α σ U
 
 /-- The arguments of the input ports `ins` at the positions `ids`, rejected unless each position
 names a value at a port that its input port accepts. -/
-private def args (ports : List Port) :
-    (ins : List Port) → List Nat → Except String (OpGraph.Args ports ins)
+private def args (ports : Array Port) :
+    (ins : List Port) → List Nat → Except String (OpGraph.Args ports.toList ins)
   | [], [] => .ok ()
   | p :: ps, id :: ids => do
-      if h : id < ports.length then
-        if hp : p.isCompatibleWithSource (ports.get ⟨id, h⟩) = true then
-          pure (⟨⟨id, h⟩, hp⟩, ← args ports ps ids)
-        else throw s!"TorchLean→IR: node {id} has port {repr (ports.get ⟨id, h⟩)}, which the \
+      if h : id < ports.size then
+        if hp : p.isCompatibleWithSource ports[id] = true then
+          pure (⟨⟨id, by simpa using h⟩, by simpa using hp⟩, ← args ports ps ids)
+        else throw s!"TorchLean→IR: node {id} has port {repr ports[id]}, which the \
           input port {repr p} does not accept"
       else throw s!"TorchLean→IR: node {id} is not in the recorded graph"
   | _, _ => throw "TorchLean→IR: internal error (operand count)"
 
 /-- Append operator `o` on the values at `ids`, after checking the ports of its operands and that
-it is admissible, and return the position of its first output. -/
+it is admissible, and return the position of its first output. The state is the function's
+argument and is updated once, so the port array grows in place unless another reference to it is
+kept. -/
 private def append {ins outs : List Port} (o : Op ins outs) (spec : o.HasRuleEverywhere)
-    (ids : List Nat) : RecordM α σ Nat := do
-  let st ← get
-  let name := (Op.encode ⟨ins, outs, o⟩).tag
-  let a ← StateT.lift (args st.ports ins ids)
+    (ids : List Nat) : RecordM α σ Nat := fun st => do
+  let name := o.tag
+  let a ← args st.portArray ins ids
   match hc : o.check with
   | .error e => throw e
   | .ok () =>
       if hv : o.isValueChecked = false then
         if hn : o.need = .none then
-          set ({ st with
-            ports := st.ports ++ outs
-            graph := st.graph.push (.op o a ⟨hc, hv, hn, spec⟩) } : RecordState α σ)
-          pure st.ports.length
+          let n := st.portArray.size
+          pure (n, { st with
+            ports := st.ports.append outs
+            graph := st.graph.push (.op o (st.toList_portArray ▸ a) ⟨hc, hv, hn, spec⟩)
+            portArray := st.portArray ++ outs.toArray
+            toList_portArray := by simp [st.toList_portArray] })
         else throw s!"TorchLean→IR: {name} reads an optional capability of the scalar"
       else throw s!"TorchLean→IR: {name} checks its input values"
 
@@ -194,7 +209,7 @@ that output. -/
 private def push {ins outs : List Port} {s : Shape} (o : Op ins outs) (spec : o.HasRuleEverywhere)
     (ids : List Nat) : RecordM α σ (Ref α s) := do
   unless outs.head? = some (.value s) do
-    throw s!"TorchLean→IR: {(Op.encode ⟨ins, outs, o⟩).tag} has outputs {repr outs}, not a value \
+    throw s!"TorchLean→IR: {o.tag} has outputs {repr outs}, not a value \
       of shape {repr s} first"
   return .node (← append o spec ids)
 
@@ -217,9 +232,9 @@ private def pushAll {ins outs : List Port} (o : Op ins outs) (spec : o.HasRuleEv
 /-- The position `id`, rejected unless the current graph has a value at port `p` there. -/
 private def position (p : Port) (id : Nat) : RecordM α σ Nat := do
   let st ← get
-  if h : id < st.ports.length then
-    if st.ports.get ⟨id, h⟩ = p then pure id
-    else throw s!"TorchLean→IR: node {id} has port {repr (st.ports.get ⟨id, h⟩)}, not {repr p}"
+  if h : id < st.portArray.size then
+    if st.portArray[id] = p then pure id
+    else throw s!"TorchLean→IR: node {id} has port {repr st.portArray[id]}, not {repr p}"
   else throw s!"TorchLean→IR: node {id} is not in the recorded graph"
 
 /-- The position of a reference. A graph value is checked against the current graph (bounds and
@@ -234,11 +249,12 @@ def materialize {s : Shape} (r : Ref α s) : RecordM α σ Nat := do
       modify fun st => { st with reads := st.reads.push ⟨id, slot, trainable⟩ }
       pure id
 where
-  /-- Append a constant at port `p` and return its position. -/
-  constant (p : Port) (t : p.Carrier α) : RecordM α σ Nat := do
-    let st ← get
-    set ({ st with ports := st.ports ++ [p], graph := st.graph.const p t } : RecordState α σ)
-    pure st.ports.length
+  /-- Append a constant at port `p` and return its position, updating the state once. -/
+  constant (p : Port) (t : p.Carrier α) : RecordM α σ Nat := fun st =>
+    let n := st.portArray.size
+    .ok (n, { st with
+      ports := st.ports.snoc p, graph := st.graph.const p t, portArray := st.portArray.push p
+      toList_portArray := by rw [Array.toList_push, st.toList_portArray, SnocList.toList_snoc] })
 
 /-- The position of data at the index, Boolean or integer port `p`, whose tensors `constant` reads
 as that port's: a recorded output is checked against the current graph (bounds and port) and
@@ -304,45 +320,57 @@ private def swap {s : Shape} (t : Shape) (a b : Nat) (x : Ref α s) : RecordM α
   | some perm => op (Op.permute perm (s.permute perm) rfl) (fun _ _ _ _ => rfl) [⟨_, x⟩]
   | none => throw s!"TorchLean→IR: permute: axes {a} and {b} of {repr s}"
 
-/-- The softmax of a value of shape `s` over its last dimension, hard-masked by `mask` when given:
-the mask is a Boolean constant read by `Op.maskedSoftmax`. -/
-private def softmaxLast {s : Shape} (mask : Option (Tensor Bool s)) (x : Ref α s) :
+/-- The softmax of a value of shape `s` over its last dimension, hard-masked when `mask` gives the
+position of a Boolean mask of shape `s`, which runs after the value is resolved: `Op.maskedSoftmax`
+of the two. -/
+private def softmaxLast {s : Shape} (mask : Option (RecordM α σ Nat)) (x : Ref α s) :
     RecordM α σ (Ref α s) :=
   if h : s.rank - 1 < s.rank then
     match mask with
     | none => op (Op.softmax ⟨s.rank - 1, h⟩) (fun _ _ _ _ => rfl) [⟨_, x⟩]
     | some m => do
         let xId ← materialize x
-        let mId ← materialize.constant (.bool s) m
+        let mId ← m
         push (Op.maskedSoftmax ⟨s.rank - 1, h⟩) (fun _ _ _ _ => rfl) [xId, mId]
   else throw "TorchLean→IR: softmax of a scalar"
 
+/-- The position of the mask `mask` of shape `s` repeated along the leading shape `lead`: a constant
+mask repeated on the host into one constant at `lead ++ s`, and a recorded one broadcast there by a
+Boolean `Op.broadcast` step after its position is checked. -/
+private def maskOver {s : Shape} (lead : Shape) : Ref Bool s → RecordM α σ Nat
+  | .const m | .state _ _ m =>
+    materialize.constant (.bool (lead ++ s)) (Tensor.broadcastLeading lead m)
+  | .node id => do
+      let id ← position (.bool s) id
+      let cb := Shape.canBroadcastTo_concat_right lead s
+      append (Op.broadcast cb.dims cb.broadcastDims .bool) (fun _ _ _ _ => rfl) [id]
+
 /-- Softmax over the last dimension of the scores, hard-masked by `mask` repeated over the batch
-axes when given, then the product with `weights` and the matrix product with `value`. -/
+axes when given (`maskOver`), then the product with `weights` and the matrix product with
+`value`. -/
 private def attentionFromScores {batch : Shape} {rows keys width : Nat}
-    (mask : Option (Tensor Bool [rows, keys])) (scores : Ref α (batch ++ [rows, keys]))
-    (value : Ref α (batch ++ [keys, width])) (weights : Ref α (batch ++ [rows, keys])) :
+    (mask : Option (Ref Bool [rows, keys])) (scores : Ref α (batch ++ [rows, keys]))
+    (value : Ref α (batch ++ [keys, width])) (weights : Option (Ref α (batch ++ [rows, keys]))) :
     RecordM α σ (Ref α (batch ++ [rows, width])) := do
-  let rec repeatMask (mask : Tensor Bool [rows, keys]) :
-      (batch : Shape) → Tensor Bool (batch ++ [rows, keys])
-    | .scalar => mask
-    | .dim _ inner => Tensor.stackLeading (fun _ => repeatMask mask inner)
-  let probabilities ← softmaxLast (mask.map (repeatMask · batch)) scores
-  let weighted : Ref α (batch ++ [rows, keys]) ←
-    op (Op.mul (s := batch ++ [rows, keys])) (fun _ _ _ _ => rfl)
-      [⟨_, probabilities⟩, ⟨_, weights⟩]
-  product weighted value none
+  let probabilities ← softmaxLast (mask.map (maskOver batch)) scores
+  match weights with
+  | none => product probabilities value none
+  | some weights =>
+    let weighted : Ref α (batch ++ [rows, keys]) ←
+      op (Op.mul (s := batch ++ [rows, keys])) (fun _ _ _ _ => rfl)
+        [⟨_, probabilities⟩, ⟨_, weights⟩]
+    product weighted value none
 
 /-- Scaled dot-product attention over the leading shape `batch`: the key with its last two axes
 exchanged, the scaled product with the query, the softmax over the keys (hard-masked by `mask`
-repeated over the batch axes when given) and the product with the value. -/
+repeated over the batch axes when given, `maskOver`) and the product with the value. -/
 private def scaledDotProductAttention {batch : Shape} {rows keys depth width : Nat}
-    (mask : Option (Tensor Bool [rows, keys])) (query : Ref α (batch ++ [rows, depth]))
+    (mask : Option (Ref Bool [rows, keys])) (query : Ref α (batch ++ [rows, depth]))
     (key : Ref α (batch ++ [keys, depth])) (value : Ref α (batch ++ [keys, width]))
     (scale : Ref α []) : RecordM α σ (Ref α (batch ++ [rows, width])) := do
   let keyT : Ref α (batch ++ [depth, keys]) ← swap _ batch.rank (batch.rank + 1) key
   let scores : Ref α (batch ++ [rows, keys]) ← product query keyT (some scale)
-  let probabilities ← softmaxLast (mask.map (attentionFromScores.repeatMask · batch)) scores
+  let probabilities ← softmaxLast (mask.map (maskOver batch)) scores
   product probabilities value none
 
 /-- The rows of `x` projected by the weight `w`, stored `[out, in]` as a linear map's: `Op.linear`
@@ -359,7 +387,7 @@ value product, the exchange back, the reshape to `[n, numHeads * headDim]` and t
 projection. -/
 private def multiheadAttention {n numHeads dModel headDim : Nat}
     (wq wk wv : Ref α [numHeads * headDim, dModel]) (wo : Ref α [dModel, numHeads * headDim])
-    (x : Ref α [n, dModel]) (mask : Option (Tensor Bool [n, n])) :
+    (x : Ref α [n, dModel]) (mask : Option (Ref Bool [n, n])) :
     RecordM α σ (Ref α [n, dModel]) := do
   let q : Ref α [n, numHeads * headDim] ← project wq x
   let k : Ref α [n, numHeads * headDim] ← project wk x
@@ -378,8 +406,7 @@ private def multiheadAttention {n numHeads dModel headDim : Nat}
   let invScale : α := 1 / Attention.scaleDenominator (α := α) headDim
   let scores : Ref α [numHeads, n, n] ←
     product (batch := [numHeads]) qh kt (some (.const (Tensor.scalar invScale)))
-  let attn ← softmaxLast
-    (mask.map fun m => (Tensor.stackLeading (fun _ => m) : Tensor Bool [numHeads, n, n])) scores
+  let attn ← softmaxLast (mask.map (maskOver [numHeads])) scores
   let outHeads : Ref α [numHeads, n, headDim] ← product (batch := [numHeads]) attn vh none
   -- Moving the head axis back inward returns to the token-major projected layout.
   let swapped : Ref α [n, numHeads, headDim] ← swap _ 0 1 outHeads
@@ -406,7 +433,7 @@ private def catFirst {s₁ s₂ : Shape} (t : Shape) (x : Ref α s₁) (y : Ref 
 `mapBatch` along each leading axis, with the slices, reshapes and concatenations it makes. -/
 private def multiheadAttentionOver {n numHeads dModel headDim : Nat}
     (wq wk wv : Ref α [numHeads * headDim, dModel]) (wo : Ref α [dModel, numHeads * headDim])
-    (mask : Option (Tensor Bool [n, n])) :
+    (mask : Option (Ref Bool [n, n])) :
     (batch : Shape) → Ref α (batch ++ [n, dModel]) →
       RecordM α σ (Ref α (batch ++ [n, dModel]))
   | .scalar, x => multiheadAttention wq wk wv wo x mask
@@ -477,7 +504,7 @@ def randomRefusal : String :=
 
 /-- The rejection of an operator outside the verifier fragment, named by its codec tag. -/
 private def refusal {ins outs : List Port} (op : Op ins outs) : String :=
-  s!"TorchLean→IR: {(Op.encode ⟨ins, outs, op⟩).tag} is outside the verifier IR fragment"
+  s!"TorchLean→IR: {op.tag} is outside the verifier IR fragment"
 
 /-- `Op.conv` (`o`) on the kernel `w`, the bias `b` and the input `xr`, at any leading shape `lead`
 (the input `lead ++ [inC, spatial..]`), where the dimension numbers are channels first (the kernel
@@ -519,7 +546,7 @@ def recordAll {ins outs : List Port} (op : Op ins outs)
     if hn : op.need = .none then do
       RecordM.pushAll op (Op.hasRuleEverywhere_of_isRuleAdmissible hr hn)
           (← RecordM.Args.ids ins args)
-    else throw s!"TorchLean→IR: {(Op.encode ⟨_, _, op⟩).tag} reads an optional capability \
+    else throw s!"TorchLean→IR: {op.tag} reads an optional capability \
       of the scalar"
   else throw (refusal op)
 
@@ -571,17 +598,19 @@ def record {ins rest : List Port} {s : Shape} (op : Op ins (.value s :: rest))
         let packed : RecordM.Ref α [b, (n / 2 + 1) * 2] ← RecordM.reshape _ x
         RecordM.product (batch := []) packed (.const (RealFFT.inverseMatrix n)) none
       else (·.1) <$> recordAll (.irfft (s := [b, m]) ⟨1, h1⟩ n hn) (x, ())
-  | .attentionFromScores mask, (scores, value, weights, ()) =>
-      RecordM.attentionFromScores mask scores value weights
-  | .scaledDotProductAttention mask .twoPass, (query, key, value, scale, ()) =>
-      RecordM.scaledDotProductAttention mask query key value scale
+  | .attentionFromScores masking .weighted, (scores, value, weights, mask) =>
+      RecordM.attentionFromScores (Op.maskArg? masking mask) scores value (some weights)
+  | .attentionFromScores masking .unweighted, (scores, value, mask) =>
+      RecordM.attentionFromScores (Op.maskArg? masking mask) scores value none
+  | .scaledDotProductAttention masking .twoPass, (query, key, value, scale, mask) =>
+      RecordM.scaledDotProductAttention (Op.maskArg? masking mask) query key value scale
   | .scaledDotProductAttention _ (.online _), _ =>
       throw ("TorchLean→IR: scaled dot-product attention with the online softmax schedule is " ++
         "outside the verifier IR fragment; use the two-pass schedule.")
-  | .multiheadAttention (batch := .scalar) _ mask, (wq, wk, wv, wo, x, ()) =>
-      RecordM.multiheadAttention wq wk wv wo x mask
-  | .multiheadAttention (batch := .dim (b + 1) inner) _ mask, (wq, wk, wv, wo, x, ()) =>
-      RecordM.multiheadAttentionOver wq wk wv wo mask (.dim (b + 1) inner) x
+  | .multiheadAttention (batch := .scalar) _ masking, (wq, wk, wv, wo, x, mask) =>
+      RecordM.multiheadAttention wq wk wv wo x (Op.maskArg? masking mask)
+  | .multiheadAttention (batch := .dim (b + 1) inner) _ masking, (wq, wk, wv, wo, x, mask) =>
+      RecordM.multiheadAttentionOver wq wk wv wo (Op.maskArg? masking mask) (.dim (b + 1) inner) x
   | .conv dims stride padLow padHigh dilation groups (lead := lead) hlead hx hy valid,
       (w, b, x, ()) =>
       recordConv dims (.conv dims stride padLow padHigh dilation groups hlead hx hy valid)
@@ -652,6 +681,7 @@ instance : Ops (m := RecordM α σ) (α := α) where
     | _, op => do recordAll op (← RecordM.Args.ofPortArgs ins args)
   applyRandom := fun {_ _} _ _ _ => throw randomRefusal
   atomic := id
+  fail := fun message => throw message
 
 /-- Record `model` on the graph input, its last argument, with the tensors `params` as the slots
 of its state, each trainable when its role in `roles` is (none by default): the recorded state and
@@ -660,7 +690,7 @@ def recordForward {paramShapes : List Shape} {inShape outShape : Shape}
     (model : Program α (paramShapes ++ [inShape]) outShape)
     (params : TensorPack α paramShapes) (roles : StateRoles paramShapes := .all .frozen) :
     Except String ((st : RecordState α inShape) ×
-      {out : Fin st.ports.length // st.ports.get out = .value outShape}) :=
+      {out : Fin st.ports.toList.length // st.ports.toList.get out = .value outShape}) :=
   let rec slots : {shapes : List Shape} → Nat → StateRoles shapes → TensorPack α shapes →
       Pack (RecordM.Ref α) shapes
     | [], _, .nil, .nil => .nil
@@ -680,9 +710,11 @@ def recordForward {paramShapes : List Shape} {inShape outShape : Shape}
   match build.run .init with
   | .error e => .error e
   | .ok (outId, st) =>
-      if h : outId < st.ports.length then
-        if hp : st.ports.get ⟨outId, h⟩ = .value outShape then .ok ⟨st, ⟨outId, h⟩, hp⟩
-        else .error s!"TorchLean→IR: node {outId} has port {repr (st.ports.get ⟨outId, h⟩)}, \
+      if h : outId < st.portArray.size then
+        if hp : st.portArray[outId] = .value outShape then
+          .ok ⟨st, ⟨outId, by simpa [← st.toList_portArray] using h⟩,
+            by simpa [← st.toList_portArray] using hp⟩
+        else .error s!"TorchLean→IR: node {outId} has port {repr st.portArray[outId]}, \
           not {repr (Port.value outShape)}"
       else .error s!"TorchLean→IR: node {outId} is not in the recorded graph"
 

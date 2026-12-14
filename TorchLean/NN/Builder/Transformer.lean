@@ -76,6 +76,10 @@ structure TransformerEncoderLayer.Config where
   feed-forward network of LLaMA.
   -/
   gatedFeedForward : Bool := false
+  /-- The epsilon of both normalizations of the block, added to the variance of LayerNorm or to the
+  mean square of RMSNorm before the square root (`layer_norm_eps`, `rms_norm_eps`); PyTorch's
+  `nn.LayerNorm` default `1e-5` (`normalizationEpsilon`). Must be positive. -/
+  normEpsilon : Rat := normalizationEpsilon
 
 /--
 Configuration of a stack of Transformer encoder blocks.
@@ -106,6 +110,8 @@ def validate (config : TransformerEncoderLayer.Config)
     throw s!"{kind}: head width must be positive"
   if config.feedForwardWidth = 0 then
     throw s!"{kind}: feed-forward width must be positive"
+  unless 0 < config.normEpsilon do
+    throw s!"{kind}: normalization epsilon must be positive, got {config.normEpsilon}"
   match config.dropout? with
   | none => pure ()
   | some probability =>
@@ -143,6 +149,13 @@ def validateFor (config : TransformerEncoderLayer.Config) (sequenceLength modelW
   if modelWidth = 0 then
     throw "TransformerEncoder: model width must be positive"
   config.validate
+
+/-- The default normalization epsilon of a configuration, `normalizationEpsilon`, is positive: the
+premise `0 < config.normEpsilon` of `KeepsSmooth.transformerEncoderLayer` and
+`nn.Sequential.transformerEncoderLayer.vjp_eq_fderiv` holds at the default, and `validate` refuses
+every configuration where it fails. -/
+theorem normalizationEpsilon_pos : (0 : Rat) < normalizationEpsilon := by
+  norm_num [normalizationEpsilon]
 
 end TransformerEncoderLayer.Config
 

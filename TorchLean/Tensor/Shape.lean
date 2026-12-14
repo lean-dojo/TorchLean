@@ -397,20 +397,50 @@ class BroadcastTo (s₁ s₂ : Shape) : Prop where
   /-- The broadcast evidence. -/
   proof : CanBroadcastTo s₁ s₂
 
-/-- A scalar broadcasts to a scalar, and `broadcastToExpandDims` supplies any leading target
-dimensions. -/
-instance broadcastToScalar : BroadcastTo Shape.scalar Shape.scalar where
-  proof := CanBroadcastTo.scalar
+/-- `s₁` broadcasts to `s₂` axis by axis, both of the same rank: each extent is the target's or
+`1`. Instance search proves it in one step per axis, with the equal ranks carried along instead of
+searched again at every axis. -/
+class BroadcastTo.Aligned (s₁ s₂ : Shape) : Prop where
+  /-- The shapes have the same rank. -/
+  rank_eq : s₁.rank = s₂.rank
+  /-- The broadcast evidence. -/
+  proof : CanBroadcastTo s₁ s₂
+
+instance BroadcastTo.Aligned.scalar : BroadcastTo.Aligned Shape.scalar Shape.scalar :=
+  ⟨rfl, CanBroadcastTo.scalar⟩
 
 /-- Broadcasting preserves equal leading dimensions when the tails broadcast. -/
-instance broadcastToDimEq {n : Nat} {s₁ s₂ : Shape} [SameRank s₁ s₂]
+instance BroadcastTo.Aligned.dimEq {n : Nat} {s₁ s₂ : Shape} [tail : BroadcastTo.Aligned s₁ s₂] :
+    BroadcastTo.Aligned (Shape.dim n s₁) (Shape.dim n s₂) :=
+  ⟨by simp only [Shape.rank_cons, tail.rank_eq],
+    @CanBroadcastTo.dim_eq n s₁ s₂ ⟨tail.rank_eq⟩ tail.proof⟩
+
+/-- Dimension `1` can broadcast to any `n` (PyTorch's main broadcast rule). -/
+instance BroadcastTo.Aligned.dimOne {n : Nat} {s₁ s₂ : Shape} [tail : BroadcastTo.Aligned s₁ s₂] :
+    BroadcastTo.Aligned (Shape.dim 1 s₁) (Shape.dim n s₂) :=
+  ⟨by simp only [Shape.rank_cons, tail.rank_eq],
+    @CanBroadcastTo.dim_one n s₁ s₂ ⟨tail.rank_eq⟩ tail.proof⟩
+
+/-- A scalar broadcasts to a scalar. -/
+instance (priority := low) broadcastToScalar : BroadcastTo Shape.scalar Shape.scalar where
+  proof := CanBroadcastTo.scalar
+
+/-- Broadcasting preserves equal leading dimensions when the tails broadcast, from any instance. -/
+instance (priority := low) broadcastToDimEq {n : Nat} {s₁ s₂ : Shape} [SameRank s₁ s₂]
     [bc : BroadcastTo s₁ s₂] : BroadcastTo (Shape.dim n s₁) (Shape.dim n s₂) where
   proof := CanBroadcastTo.dim_eq bc.proof
 
-/-- Dimension `1` can broadcast to any `n` (PyTorch's main broadcast rule). -/
-instance broadcastToDimOne {n : Nat} {s₁ s₂ : Shape} [SameRank s₁ s₂]
+/-- Dimension `1` can broadcast to any `n` when the tails broadcast, from any instance. -/
+instance (priority := low) broadcastToDimOne {n : Nat} {s₁ s₂ : Shape} [SameRank s₁ s₂]
     [bc : BroadcastTo s₁ s₂] : BroadcastTo (Shape.dim 1 s₁) (Shape.dim n s₂) where
   proof := CanBroadcastTo.dim_one bc.proof
+
+/-- Shapes of equal rank broadcast axis by axis, and `broadcastToExpandDims` supplies any leading
+target dimensions. The low-priority instances above extend a broadcast of tails that a hypothesis
+supplies, at a cost quadratic in the rank. -/
+instance broadcastToAligned {s₁ s₂ : Shape} [aligned : BroadcastTo.Aligned s₁ s₂] :
+    BroadcastTo s₁ s₂ where
+  proof := aligned.proof
 
 /-- Prepend an outer dimension (the "expand_dims" step used to align ranks). -/
 instance broadcastToExpandDims {n : Nat} {s₁ s₂ : Shape} [bc : BroadcastTo s₁ s₂] :

@@ -144,7 +144,8 @@ namespace TorchLean.IR.Pointwise
 
 /-- Every entry moves to every shape. -/
 theorem entries_moves (s : Shape) : ∀ op ∈ entries, op.Moves s := by
-  simp only [entries, List.forall_mem_cons]
+  simp only [entries, Tensor.ClampTies.all, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+    List.cons_append, List.nil_append, List.forall_mem_cons]
   repeat' apply And.intro
   all_goals first
     | exact fun _ h => nomatch h

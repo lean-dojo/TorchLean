@@ -27,6 +27,11 @@ such as `nn.Sequential σ τ`.
 
 When adjacent entries have incompatible shapes, the error names both entries by position, as in
 `layer 3 expects input shape ..., but layer 2 outputs ...`, and shows the two shapes.
+
+Both literals compose their entries as a balanced tree of `compose`, so the nesting depth of the
+expansion is the logarithm of the entry count, and the builders still run in entry order. Since
+`Sequential.comp` appends the layer lists, the model is the same list of layers as the chain
+`a >>> (b >>> c)`.
 -/
 
 public section
@@ -119,39 +124,45 @@ private def withComposition (literal : String) (index : Nat) (nextEntry : Syntax
       (fun _ => compositionError literal index)) fun checkedRight => do
         continuation (← `(TorchLean.nn.compose $left $checkedRight))
 
--- The expansion is right-associated, `compose a (compose b c)`, with one bind per entry and one
--- `pure` per composition. `elabToSyntax` adds the diagnostic hook without another surface syntax.
-private partial def expandSequential (entries : List Term) (index : Nat)
+-- The entries `[lo, hi)` composed as a balanced tree: `compose` of the two halves, split at `mid`,
+-- whose boundary is between layer `mid` and layer `mid + 1` (counting from 1). `node` combines the
+-- halves' terms and the composition term; the nesting depth is the logarithm of the entry count,
+-- and the entries keep their order. `elabToSyntax` adds the diagnostic hook without another
+-- surface syntax.
+private partial def expandTree (literal : String) (entries : Array Term) (lo hi : Nat)
+    (leaf : Term → TermElabM Term)
+    (node : Term → Term → (Term → Term → (Term → TermElabM Expr) → TermElabM Expr) →
+      (Term → TermElabM Expr) → TermElabM Expr)
     (continuation : Term → TermElabM Expr) : TermElabM Expr := do
-  match entries with
-  | [entry] =>
-    continuation (← `(do
-      let a ← ($entry)
-      pure (TorchLean.nn.AsSequential.asSequential a)))
-  | [first, second] =>
-    withComposition "nn.Sequential!" index second (← `(a)) (← `(b)) fun composition => do
-      continuation (← `(do
-        let a ← ($first)
-        let b ← ($second)
-        pure $composition))
-  | first :: second :: rest =>
-    expandSequential (second :: rest) (index + 1) fun tail => do
-      withComposition "nn.Sequential!" index second (← `(a)) (← `(bc)) fun composition => do
-        continuation (← `(do
-          let a ← ($first)
-          let bc ← ($tail)
-          pure $composition))
-  | [] => throwUnsupportedSyntax
+  if hi ≤ lo + 1 then
+    return ← continuation (← leaf entries[lo]!)
+  let mid := (lo + hi) / 2
+  expandTree literal entries lo mid leaf node fun left =>
+    expandTree literal entries mid hi leaf node fun right =>
+      node left right (withComposition literal mid entries[mid]!) continuation
 
-private partial def expandCompose (entries : List Term) (index : Nat)
-    (continuation : Term → TermElabM Expr) : TermElabM Expr := do
-  match entries with
-  | [entry] => continuation entry
-  | [first, second] => withComposition "nn.compose!" index second first second continuation
-  | first :: second :: rest =>
-    expandCompose (second :: rest) (index + 1) fun tail =>
-      withComposition "nn.compose!" index second first tail continuation
-  | [] => throwUnsupportedSyntax
+-- `nn.Sequential!`: each half is a builder; the node runs the left half, then the right half, and
+-- composes the two models. One entry alone becomes a `Sequential` model.
+private def expandSequential (entries : Array Term) (continuation : Term → TermElabM Expr) :
+    TermElabM Expr := do
+  if entries.size == 1 then
+    return ← continuation (← `(do
+      let a ← ($(entries[0]!))
+      pure (TorchLean.nn.AsSequential.asSequential a)))
+  expandTree "nn.Sequential!" entries 0 entries.size pure
+    (fun left right compose continuation => do
+      compose (← `(a)) (← `(b)) fun composition => do
+        continuation (← `(do
+          let a ← ($left)
+          let b ← ($right)
+          pure $composition)))
+    continuation
+
+-- `nn.compose!`: the halves are layer-like values, composed directly.
+private def expandCompose (entries : Array Term) (continuation : Term → TermElabM Expr) :
+    TermElabM Expr :=
+  expandTree "nn.compose!" entries 0 entries.size pure
+    (fun left right compose continuation => compose left right continuation) continuation
 
 namespace nn
 
@@ -159,14 +170,14 @@ namespace nn
 @[term_elab TorchLean.nnSequentialBangStx]
 def elabSequentialLiteral : TermElab := fun stx expectedType? => do
   let `(nn.Sequential![$entries:term,*]) := stx | throwUnsupportedSyntax
-  expandSequential entries.getElems.toList 1 fun expanded =>
+  expandSequential entries.getElems fun expanded =>
     withMacroExpansion stx expanded <| elabTerm expanded expectedType?
 
 /-- Elaborator for `nn.compose![...]`, which reports a shape mismatch by entry position. -/
 @[term_elab TorchLean.nnComposeBangStx]
 def elabComposeLiteral : TermElab := fun stx expectedType? => do
   let `(nn.compose![$entries:term,*]) := stx | throwUnsupportedSyntax
-  expandCompose entries.getElems.toList 1 fun expanded =>
+  expandCompose entries.getElems fun expanded =>
     withMacroExpansion stx expanded <| elabTerm expanded expectedType?
 
 end nn

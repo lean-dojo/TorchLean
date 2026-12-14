@@ -28,7 +28,7 @@ Encode `text` and return the `length` tokens that start at position `offset`, wi
 `paddingTokenId` past the end of the encoding.
 
 `offset = 0` gives the model's prompt window and `offset = 1` its next-token target, the input and
-target that `Data.CausalLM.oneHotSample` cuts from one window of `length + 1` tokens.
+target that `Data.CausalLM.tokenSample` cuts from one window of `length + 1` tokens.
 
 Example:
 ```lean

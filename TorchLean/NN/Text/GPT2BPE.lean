@@ -427,29 +427,19 @@ def skipJsonWs (cs : Array Char) (i : Nat) : Nat :=
       j := j + 1
     return j
 
-/-- Interpret one hexadecimal digit from a JSON unicode escape. -/
-def parseJsonStringAt.parseHex4?.hexVal? (c : Char) : Option Nat :=
-  let n := c.toNat
-  if 48 ≤ n && n ≤ 57 then
-    some (n - 48)
-  else if 65 ≤ n && n ≤ 70 then
-    some (10 + n - 65)
-  else if 97 ≤ n && n ≤ 102 then
-    some (10 + n - 97)
-  else
-    none
+/-- Interpret one hexadecimal digit from a JSON unicode escape (`Unicode.hexDigitValue`). -/
+def parseJsonStringAt.parseHex4?.hexVal? (c : Char) : Option Nat := Unicode.hexDigitValue c.toNat
 
-/-- Parse four hexadecimal digits starting at `i`. -/
+/-- Parse four hexadecimal digits starting at `i` (`Unicode.hex4Value`). -/
 def parseJsonStringAt.parseHex4? (cs : Array Char) (i : Nat) : Option Nat := do
   let a ← parseHex4?.hexVal? (charAtOrNull cs i)
   let b ← parseHex4?.hexVal? (charAtOrNull cs (i + 1))
   let c ← parseHex4?.hexVal? (charAtOrNull cs (i + 2))
   let d ← parseHex4?.hexVal? (charAtOrNull cs (i + 3))
-  some (((a * 16 + b) * 16 + c) * 16 + d)
+  some (Unicode.hex4Value a b c d)
 
-/-- Combine a JSON UTF-16 surrogate pair into one Unicode code point. -/
-def parseJsonStringAt.combineSurrogate (hi lo : Nat) : Nat :=
-  0x10000 + ((hi - 0xD800) * 0x400) + (lo - 0xDC00)
+/-- Combine a JSON UTF-16 surrogate pair into one Unicode code point (`Unicode.surrogatePair`). -/
+def parseJsonStringAt.combineSurrogate (hi lo : Nat) : Nat := Unicode.surrogatePair hi lo
 
 /-- Fuel-bounded worker for JSON string parsing with escape handling. -/
 def parseJsonStringAt.go (cs : Array Char) : Nat → Nat → List Char →

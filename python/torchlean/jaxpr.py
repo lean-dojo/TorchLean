@@ -37,11 +37,13 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 import functools
 import itertools
+import json
 import math
 from pathlib import Path
 from typing import Any, Callable
 
 import jax
+import jax.extend.core
 import numpy as np
 
 from . import _artifact, _flow
@@ -157,6 +159,50 @@ _SCANS = ("cumsum", "cumprod", "cummax", "cummin")
 
 class Unsupported(ValueError):
     """Raised when a captured computation has no translation into TorchLean IR."""
+
+
+class _Record:
+    """A codec record, a registered operator's tag and fields, as a hashable primitive
+    parameter."""
+
+    def __init__(self, tag: str, fields: list[dict[str, Any]]):
+        self.tag, self.text = tag, json.dumps(fields, sort_keys=True)
+
+    @property
+    def fields(self) -> list[dict[str, Any]]:
+        return json.loads(self.text)
+
+    def __hash__(self) -> int:
+        return hash((self.tag, self.text))
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Record) and (self.tag, self.text) == (other.tag, other.text)
+
+    def __repr__(self) -> str:
+        return f"{self.tag}{self.text}"
+
+
+_IR_OPERATOR = jax.extend.core.Primitive("torchlean_ir_operator")
+_IR_OPERATOR.def_impl(lambda *operands, record, meaning, shape, dtype: meaning(*operands))
+_IR_OPERATOR.def_abstract_eval(
+    lambda *avals, record, meaning, shape, dtype: jax.core.ShapedArray(shape, dtype))
+
+
+def ir_operator(tag: str, fields: list[dict[str, Any]], meaning: Callable[..., Any],
+                *operands: Any) -> Any:
+    """The registered IR operator with the codec record (``tag``, ``fields``) on ``operands``:
+    JAX evaluates and traces it as ``meaning(*operands)``, one value, and ``lower`` writes that
+    one operator for it, its value ports at the result's element type. An importer that reads
+    another format into JAX (``torchlean.onnx``) binds this where the IR has an operator of that
+    meaning, such as ``pool``, whose CUDA entry the composition of ``meaning`` lacks. A field
+    ``{"code": [group, name]}`` is ``op_table(checker)["codes"][group][name]`` of the table the
+    lowering reads, as a natural, or as the field itself where the table holds a field, so the
+    caller names a code without reading a table itself. The caller
+    asserts that ``meaning`` is the operator's rule at the operands' types; Lean checks the record
+    and its ports when it loads the program, and nothing checks that assertion."""
+    result = jax.eval_shape(meaning, *operands)
+    return _IR_OPERATOR.bind(*operands, record=_Record(tag, fields), meaning=meaning,
+                             shape=tuple(result.shape), dtype=np.dtype(result.dtype))
 
 
 def _shape(aval: Any) -> list[int]:
@@ -2317,6 +2363,18 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport, Rand
             raise Unsupported(f"{name}: multiple primitive outputs are not supported")
         shape = _shape(equation.outvars[0].aval)
         self.current_dtype = _dtype(equation.outvars[0].aval)
+        if name == _IR_OPERATOR.name:
+            record, codes = params["record"], op_table(self.checker)["codes"]
+
+            def field(f: dict[str, Any]) -> dict[str, Any]:
+                # A named code: the table's natural as a field, or the table's field itself.
+                if "code" not in f:
+                    return f
+                group, name_ = f["code"]
+                code = codes[group][name_]
+                return code if isinstance(code, dict) else {"nat": code}
+            return [self.registered(record.tag, [field(f) for f in record.fields], parents, shape,
+                                    self.current_dtype)]
         if name in ("and", "or", "xor", "not") and _is_integer(self.current_dtype):
             return [self.operation(name, parents, params, shape, equation.outvars[0].aval.dtype)]
         if name in _BOOLEAN or name == "select_n":
@@ -2556,7 +2614,7 @@ class _Builder(ComplexImport, ContractionImport, LinalgImport, OrderImport, Rand
             return self.widened(name, parents, shape)
         if name in _SPECIAL or name == "polygamma":
             # One Op.special node. Its meaning is the real function, and no binary format has a
-            # rule for it, so running the step at one fails, as for erf.
+            # rule for it, so running the step at one fails.
             # How XLA rounds these functions on binary16 and bfloat16 operands is not modeled, so
             # those are rejected.
             if self.current_dtype not in ("float32", "float64"):

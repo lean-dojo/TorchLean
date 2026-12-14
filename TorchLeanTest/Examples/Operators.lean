@@ -18,12 +18,15 @@ public import TorchLeanExamples.Models.Operators.PINNPoisson
 
 The physics-informed network of `torchlean pinn`, a tanh MLP `1 → 8 → 1` imported from its example,
 trains on the Poisson equation `u'' = -2` on `[-1, 1]` with zero boundary values. Its objective
-takes the second derivative of the field through `autograd.Model.derivative` and pulls the
-equation residual back through it with `autograd.Model.derivativeBackward`. At a fixed state the
-field, its second derivative, the objective and the objective's gradient run in native `Float`
-against binary128 and against central differences (`checkPINNDerivatives`), and the training must
-bring the field near the exact solution `1 - x²` (`checkPINNTraining`). It runs on the host only:
-its derivatives nest dual numbers around the evaluator, and the device has no dual scalars.
+(`PINNPoisson.objective`) is one program that takes the field's second derivative through
+`autograd.Model.jetRef`, as operations of the session that runs it. Its reference here,
+`hostObjective`, takes the same derivative with the host transforms `autograd.Model.derivative`
+and `autograd.Model.derivativeBackward`, over nested dual scalars. At a fixed state the field, its
+second derivative and the reference's objective and gradient run in native `Float` against
+binary128 and against central differences (`checkPINNDerivatives`); the example's objective and
+its gradient on a session match the reference in binary128, and on CUDA in binary64
+(`checkPINNObjective`); and the training must bring the field near the exact solution `1 - x²`,
+and its first updates on CUDA must match the host's (`checkPINNTraining`).
 
 The complex regression of `torchlean complex_regression` fits `nn.linear 1 1` over complex
 scalars, and its native `Float32` SGD iterates must stay near the exact ones, which have a closed
@@ -77,6 +80,46 @@ def pinnSecondDifference (state : TensorPack Wide pinnShapes) (h : ℚ) : Array 
     pure (((← field h) - 2 * (← field 0) + (← field (-h))) / h ^ 2)
 
 /--
+The example's objective and its gradient at `state` through the host transforms, in any scalar:
+`Σᵢ rᵢ² / 10 + Σⱼ bⱼ² / 4` over the equation residuals `rᵢ = u''(xᵢ) + 2` at the collocation points
+and the boundary values `bⱼ = u(±1)`, one point at a time. Its gradient is
+`Σᵢ (rᵢ / 5) ∇rᵢ + Σⱼ (bⱼ / 2) ∇bⱼ`: `derivativeBackward` pulls the cotangent `rᵢ / 5` back through
+the second derivative, and `vjp` pulls `bⱼ / 2` back through the field.
+-/
+def hostObjective {α : Type} [Storage α] [Context α] (state : TensorPack α pinnShapes) :
+    IO (α × TensorPack α pinnShapes) := do
+  let mut loss : α := 0
+  let mut gradient : TensorPack α pinnShapes := .fill 0
+  let direction : Tensor α [1] := Tensor.full [1] 1
+  for i in List.finRange 5 do
+    let input : Tensor α [1] := PINNPoisson.collocation[i].map fun (q : ℚ) => (q : α)
+    let second ← autograd.Model.derivative PINNPoisson.model state input [direction, direction]
+    let residual := second[0] + 2
+    loss := loss + residual * residual / 10
+    let (contribution, _) ← autograd.Model.derivativeBackward PINNPoisson.model state input
+      [direction, direction] (Tensor.full [1] (residual / 5))
+    gradient := gradient.zipWith Tensor.add contribution
+  for i in List.finRange 2 do
+    let input : Tensor α [1] := PINNPoisson.boundary[i].map fun (q : ℚ) => (q : α)
+    let output ← autograd.Model.derivative PINNPoisson.model state input (Tensor.zeros [0, 1])
+    let residual := output[0]
+    loss := loss + residual * residual / 4
+    let (contribution, _) ← autograd.Model.vjp PINNPoisson.model state input
+      (Tensor.full [1] (residual / 2))
+    gradient := gradient.zipWith Tensor.add contribution
+  pure (loss, gradient)
+
+/-- The example's objective and its gradient at `state` on a session of `β` on `device`
+(`ScalarTrainer.grad` of `PINNPoisson.objective`). -/
+def sessionObjective {β : Type} [Storage β] [Context β] [FromFloat β] [TensorTransfer β]
+    (state : TensorPack β pinnShapes) (device : Backend.Device) :
+    IO (β × TensorPack β pinnShapes) := do
+  let module ← nn.ObjectiveModule.instantiate PINNPoisson.objective
+    { backend := .maintained device } β (initialState? := some state)
+  let (gradient, loss) ← ScalarTrainer.grad module PINNPoisson.inputs .nil (value := true)
+  pure (loss.item, gradient)
+
+/--
 The PINN field and its objective at `pinnState` against binary128, every gap relative to
 `1 + |reference|`:
 
@@ -85,7 +128,7 @@ The PINN field and its objective at `pinnState` against binary128, every gap rel
 - `u''` from `autograd.Model.derivative` at the five collocation points, in binary128 against the
   central second difference of the binary128 field at `h = 2⁻²⁴` within `2⁻⁵⁰`, and in `Float`
   against binary128 within `2⁻⁴⁴`;
-- the objective and its gradient from `PINNPoisson.lossGradient` in `Float` against binary128,
+- the objective and its gradient from `hostObjective` in `Float` against binary128,
   within `2⁻⁴⁴` and `2⁻⁴⁰`;
 - along a seeded direction in each parameter tensor, the directional derivative of the binary128
   gradient against the central difference of the binary128 objective at `h = 2⁻³⁰`, within `2⁻⁵⁰`.
@@ -113,14 +156,14 @@ def checkPINNDerivatives : IO Unit := do
     wideSecond (pinnSecondDifference wideState (1 / 2 ^ 24)) (1 / 2 ^ 50)
   let floatSecondGap ← assertClose "pinn: u'' in Float against binary128"
     ((← pinnSecond state).map Exact.toRat?) wideSecond (1 / 2 ^ 44)
-  let (loss, gradient) ← PINNPoisson.lossGradient state
-  let (wideLoss, wideGradient) ← PINNPoisson.lossGradient wideState
+  let (loss, gradient) ← hostObjective state
+  let (wideLoss, wideGradient) ← hostObjective wideState
   let lossGap ← assertClose "pinn: the objective in Float against binary128"
     #[Exact.toRat? loss] #[Exact.toRat? wideLoss] (1 / 2 ^ 44)
   let gradientGap ← assertPacksClose "pinn: the objective's gradient in Float against binary128"
     (packValues gradient) (packValues wideGradient) (1 / 2 ^ 40)
   let objective (k : Nat) (t : Wide) : IO ℚ := do
-    let (value, _) ← PINNPoisson.lossGradient (shiftPack k t 0 wideState)
+    let (value, _) ← hostObjective (shiftPack k t 0 wideState)
     let some value := Exact.toRat? value
       | throw <| IO.userError "pinn: a binary128 objective is not finite"
     pure value
@@ -132,21 +175,52 @@ def checkPINNDerivatives : IO Unit := do
   IO.println s!"  pinn objective: passed (Float {scientific (asFloat lossGap)}, gradient \
     {scientific (asFloat gradientGap)}, central differences {scientific (asFloat differenceGap)})"
 
+/--
+The example's objective (`PINNPoisson.objective`, its derivative through `jetRef` on a session) and
+its gradient at `pinnState` against the host transforms (`hostObjective`): on the CPU session in
+binary128 within `2⁻⁹⁰` relative to `1 + |reference|`, and as the CUDA check on CUDA in binary64
+within `10⁻¹²`. The two compute `u''` by different rules (`(1 - y²) dx` for `tanh` from the rounded
+`y` in the forward rules, the nested dual arithmetic on the host) and sum the objective in
+different orders, a few hundred roundings of values of size one, while a wrong derivative or
+gradient is off by about its size.
+-/
+def checkPINNObjective : Check :=
+  { name := "PINN objective on a session"
+    run := do
+      let wide := packToWide pinnState
+      let (loss, gradient) ← sessionObjective wide .cpu
+      let (hostLoss, hostGradient) ← hostObjective wide
+      let lossGap ← assertClose "pinn: the session objective in binary128"
+        #[Exact.toRat? loss] #[Exact.toRat? hostLoss] (1 / 2 ^ 90)
+      let gradientGap ← assertPacksClose "pinn: the session gradient in binary128"
+        (packValues gradient) (packValues hostGradient) (1 / 2 ^ 90)
+      IO.println s!"  pinn objective on the CPU session: passed (binary128, objective \
+        {scientific (asFloat lossGap)}, gradient {scientific (asFloat gradientGap)})"
+      pure [do
+        let (loss, gradient) ← sessionObjective pinnState .cuda
+        let (hostLoss, hostGradient) ← hostObjective pinnState
+        let lossGap ← assertClose "pinn: the CUDA objective in binary64"
+          #[Exact.toRat? loss] #[Exact.toRat? hostLoss] (1 / 10 ^ 12)
+        let gradientGap ← assertPacksClose "pinn: the CUDA gradient in binary64"
+          (packValues gradient) (packValues hostGradient) (1 / 10 ^ 12)
+        IO.println s!"  pinn objective on CUDA: passed (binary64, objective \
+          {scientific (asFloat lossGap)}, gradient {scientific (asFloat gradientGap)})"] }
+
 /-- The number of updates of the PINN training. -/
 def pinnSteps : Nat := 500
 
 /--
-The example's `fit` from its initial state, `pinnSteps` updates of SGD at `lr = 0.01`.
+The example's `fit` from its initial state, `pinnSteps` updates of SGD at `lr = 0.01` on the CPU.
 
 The initial field is near zero, so `u'' + 2 ≈ 2` and the objective starts near `5 · 4 / 10 = 2`.
 The objective must fall below `0.05`, an equation residual of about `0.3` on average, and the
 field must lie within `0.1` of `1 - x²` at the seven points `train` prints, which span `[-1, 1]`
 and include the boundary and five points between the collocation points.
 -/
-def checkPINNTraining : IO Unit := do
-  let (before, _) ← PINNPoisson.lossGradient (nn.initialState PINNPoisson.model)
+def trainPINN : IO Unit := do
+  let (before, _) ← hostObjective (nn.initialState PINNPoisson.model)
   let state ← PINNPoisson.fit pinnSteps
-  let (after, _) ← PINNPoisson.lossGradient state
+  let (after, _) ← hostObjective state
   expect s!"pinn: objective {before} -> {after} is not finite" (before.isFinite && after.isFinite)
   expect s!"pinn: objective {before} -> {after} did not halve" (after < before / 2)
   expect s!"pinn: final objective {after} is not below 0.05" (after < 0.05)
@@ -158,6 +232,22 @@ def checkPINNTraining : IO Unit := do
   expect s!"pinn: the field is {worst} from 1 - x² at a probe point" (worst ≤ 0.1)
   IO.println s!"  pinn: objective {before} -> {after} in {pinnSteps} steps (< 0.05); the field \
     within {worst} of 1 - x² (≤ 0.1)"
+
+/-- The first `cudaSteps` updates of the example's `fit` on CUDA against the same updates on the
+CPU, both in binary64: every parameter within `10⁻¹²` relative to `1 + |CPU|`. Each update is the
+CPU's up to the rounding of the device's kernels, and SGD at `lr = 0.01` on an objective near `2`
+moves the parameters by under `0.1` per update, so twenty updates keep the gap near rounding. -/
+def comparePINNTraining : IO Unit := do
+  let host ← PINNPoisson.fit cudaSteps
+  let device ← PINNPoisson.fit cudaSteps (device := .cuda)
+  let gap ← assertPacksClose s!"pinn: {cudaSteps} updates on CUDA" (packValues device)
+    (packValues host) (1 / 10 ^ 12)
+  IO.println s!"  pinn training on CUDA: passed ({cudaSteps} updates, largest gap \
+    {scientific (asFloat gap)})"
+
+/-- The PINN training on the host, with the first updates on CUDA as its CUDA check. -/
+def checkPINNTraining : Check :=
+  { name := "PINN training", run := do trainPINN; pure [comparePINNTraining] }
 
 /-! ## Complex regression -/
 
@@ -292,7 +382,8 @@ def checkFNO : Check :=
 /-- The checks of the operator-learning example models. -/
 def checks : List Check :=
   [ .host "PINN derivatives" checkPINNDerivatives
-  , .host "PINN training" checkPINNTraining
+  , checkPINNObjective
+  , checkPINNTraining
   , .host "complex regression" checkComplexFit
   , checkFNO ]
 

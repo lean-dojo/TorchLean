@@ -144,7 +144,7 @@ def Ops.checkedApplyAll {ins outs : List Port} (op : Op ins outs) [supported : O
     (args : Port.Args (Tensor α ·) (Port.FrozenArg (Tensor α ·) (Tensor α ·)) ins) :
     Except String (Port.Values α outs) := do
   let rule ← @Op.checkedRule α _ _ supported.caps _ _ op
-    s!"pure call: {(Op.encode ⟨ins, outs, op⟩).tag} has no rule for this scalar"
+    s!"pure call: {op.tag} has no rule for this scalar"
   rule.validate (args.values ins)
   pure (rule.forward (args.values ins))
 
@@ -181,7 +181,7 @@ theorem Ops.checkedApplyAll_of_rule?_eq_none {ins outs : List Port} (op : Op ins
     Ops.checkedApplyAll op args =
       .error s!"pure call: {(Op.encode ⟨ins, outs, op⟩).tag} has no rule for this scalar" := by
   unfold Ops.checkedApplyAll
-  rw [@Op.checkedRule_of_rule?_eq_none α _ _ supported.caps _ _ _ _ hc h]
+  rw [@Op.checkedRule_of_rule?_eq_none α _ _ supported.caps _ _ _ _ hc h, Op.encode_tag]
   rfl
 
 /-- Output values as the outputs of the pure interpreter, `Unit` at a frozen or detached port. -/
@@ -202,6 +202,7 @@ instance : Ops Id α where
     pure (Port.Values.outs outs (Ops.pureApplyAll op args))
   applyRandom := fun {_ _} op seed args =>
     pure (Ops.pureApplyAll (op.at (Random.keyOf seed 0)) args).1
+  fail := fun _ => pure ()
 
 /-- The checked pure interpreter: the references and keys of `Ops Id α`, with `applyAll` and
 `applyRandom` through `Ops.checkedApplyAll`, which fails at an operator with no rule or an argument
@@ -217,5 +218,6 @@ instance : Ops (Except String) α where
     Port.Values.outs outs <$> Ops.checkedApplyAll op args
   applyRandom := fun {_ _} op seed args =>
     (·.1) <$> Ops.checkedApplyAll (op.at (Random.keyOf seed 0)) args
+  fail := fun message => throw message
 
 end TorchLean

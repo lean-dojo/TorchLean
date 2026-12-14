@@ -685,23 +685,50 @@ def contractFold {s t : Shape} [Add α] [Mul α] [Zero α] (x : Tensor α s) (y 
           y (h.contractRight (Shape.Coord.reindexEq hout o) (Coord.unlinearize i)))
       0
 
-/-- The matrix-vector product as its loop over the shared axis. -/
+/-- The matrix-vector product as its loop over the shared axis (`Fin.foldl`, which allocates no
+list of indices per entry). -/
 def matvecLoop [Add α] [Mul α] [Zero α] {m n : Nat} (A : Tensor α [m, n]) (v : Tensor α [n]) :
     Tensor α [m] :=
   Tensor.ofCoordFn fun c =>
-    (List.finRange n).foldl (fun sum k => sum + get2 A c.1 k * v.getScalar k) 0
+    Fin.foldl n (fun sum k => sum + get2 A c.1 k * v.getScalar k) 0
 
-/-- The vector-matrix product as its loop over the shared axis. -/
+/-- `matvecLoop` is the left fold over the shared axis. -/
+theorem matvecLoop_eq [Add α] [Mul α] [Zero α] {m n : Nat} (A : Tensor α [m, n])
+    (v : Tensor α [n]) :
+    matvecLoop A v = Tensor.ofCoordFn fun c : Shape.Coord [m] =>
+      (List.finRange n).foldl (fun sum k => sum + get2 A c.1 k * v.getScalar k) 0 := by
+  simp only [matvecLoop, Fin.foldl_eq_finRange_foldl]
+
+/-- The vector-matrix product as its loop over the shared axis (`Fin.foldl`). `A` is not
+transposed: the product is computed once per vector, often once per row of a batch against the
+same `A`, where a transpose per call would cost as much as the product. -/
 def vecmatLoop [Add α] [Mul α] [Zero α] {m n : Nat} (v : Tensor α [m]) (A : Tensor α [m, n]) :
     Tensor α [n] :=
   Tensor.ofCoordFn fun c =>
-    (List.finRange m).foldl (fun sum i => sum + v.getScalar i * get2 A i c.1) 0
+    Fin.foldl m (fun sum i => sum + v.getScalar i * get2 A i c.1) 0
 
-/-- The matrix product as its loop over the shared axis. -/
+/-- `vecmatLoop` is the left fold over the shared axis. -/
+theorem vecmatLoop_eq [Add α] [Mul α] [Zero α] {m n : Nat} (v : Tensor α [m])
+    (A : Tensor α [m, n]) :
+    vecmatLoop v A = Tensor.ofCoordFn fun c : Shape.Coord [n] =>
+      (List.finRange m).foldl (fun sum i => sum + v.getScalar i * get2 A i c.1) 0 := by
+  simp only [vecmatLoop, Fin.foldl_eq_finRange_foldl]
+
+/-- The matrix product as its loop over the shared axis. `B` is transposed once, so each entry
+reads a contiguous row of `A` and of the transpose, and `Fin.foldl` allocates no list of indices
+per entry. -/
 def matmulLoop [Add α] [Mul α] [Zero α] {m n p : Nat} (A : Tensor α [m, n]) (B : Tensor α [n, p]) :
     Tensor α [m, p] :=
+  let Bt : Tensor α [p, n] := Tensor.ofCoordFn fun c => get2 B c.2.1 c.1
   Tensor.ofCoordFn fun c =>
-    (List.finRange n).foldl (fun sum k => sum + get2 A c.1 k * get2 B k c.2.1) 0
+    Fin.foldl n (fun sum k => sum + get2 A c.1 k * get2 Bt c.2.1 k) 0
+
+/-- `matmulLoop` is the left fold over the shared axis. -/
+theorem matmulLoop_eq [Add α] [Mul α] [Zero α] {m n p : Nat} (A : Tensor α [m, n])
+    (B : Tensor α [n, p]) :
+    matmulLoop A B = Tensor.ofCoordFn fun c : Shape.Coord [m, p] =>
+      (List.finRange n).foldl (fun sum k => sum + get2 A c.1 k * get2 B k c.2.1) 0 := by
+  simp only [matmulLoop, Fin.foldl_eq_finRange_foldl, get2_eq_apply, Tensor.get_ofCoordFn]
 
 /-- `contract` in the left fold with the matrix-vector, vector-matrix and matrix products computed
 by their loops over the shared axis, and every other contraction by `contractFold`. Each arm also
@@ -720,19 +747,19 @@ def contractFast {s t : Shape} [Add α] [Mul α] [Zero α] (x : Tensor α s) (y 
           (h.extent_eq _ (List.mem_singleton_self _)).symm))) hout.symm, by
           obtain ⟨⟩ : n = n' := h.extent_eq _ (List.mem_singleton_self _)
           subst hout
-          exact (contract_matvec_eq_ofFn x y).symm⟩
+          exact (matvecLoop_eq _ _).trans (contract_matvec_eq_ofFn x y).symm⟩
     | [m], [m', _], x, y, [(⟨0, _⟩, ⟨0, _⟩)], [], h, hout =>
         ⟨castShape (vecmatLoop (castShape x (congrArg (fun k => [k])
           (h.extent_eq _ (List.mem_singleton_self _)))) y) hout.symm, by
           obtain ⟨⟩ : m = m' := h.extent_eq _ (List.mem_singleton_self _)
           subst hout
-          exact (contract_vecmat_eq_ofFn x y).symm⟩
+          exact (vecmatLoop_eq _ _).trans (contract_vecmat_eq_ofFn x y).symm⟩
     | [_, n], [n', p], x, y, [(⟨1, _⟩, ⟨0, _⟩)], [], h, hout =>
         ⟨castShape (matmulLoop x (castShape y (congrArg (fun k => [k, p])
           (h.extent_eq _ (List.mem_singleton_self _)).symm))) hout.symm, by
           obtain ⟨⟩ : n = n' := h.extent_eq _ (List.mem_singleton_self _)
           subst hout
-          exact (contract_matmul_eq_ofFn x y).symm⟩
+          exact (matmulLoop_eq _ _).trans (contract_matmul_eq_ofFn x y).symm⟩
     | _, _, x, y, dims, batchDims, h, hout => ⟨contractFold x y dims batchDims out h hout, rfl⟩ :
       {r : Tensor α out // r = contract x y dims batchDims out h hout}).1
   | order => contract x y dims batchDims out h hout order

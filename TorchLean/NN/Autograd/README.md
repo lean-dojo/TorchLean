@@ -38,12 +38,16 @@ the derivative of an arbitrary Lean function from its source.
 | Differentiate a program of parameters and inputs | `autograd.Program.grad`, `vjp`, `jvp`, `jacrev`, `hvp` (`Program.lean`) |
 | Differentiate a model loss with respect to the model's state | `autograd.Model.grad` (`Model.lean`) |
 | Pull an output gradient back to the state and the input | `autograd.Model.vjp` |
-| Take input-directional derivatives of a neural field, of any order | `autograd.Model.derivative`, `autograd.Model.derivativeBackward` (`Differential.lean`) |
+| Take input-directional derivatives of a neural field, of any order, on the host | `autograd.Model.derivative`, `autograd.Model.derivativeBackward` (`Differential.lean`) |
+| Take them inside a loss, on the CPU or the GPU | `autograd.Model.jetRef`, `autograd.Model.derivativeRef` (`Differential.lean`), `Dual.coefficients` for any program (`../Dual/Ops.lean`) |
 | Differentiate a real loss on complex parameters | `autograd.Complex.grad` (`Complex.lean`) |
 
 A model gradient has the same tensor layout as the model's state (`autograd.Model.State`), and
 `autograd.Model.Loss.detach` stops gradients through a model output. `autograd.Model.derivative`
-uses nested dual numbers, not finite differences.
+uses nested dual numbers on the host, not finite differences. `autograd.Model.jetRef` records the
+same derivatives as operations of the interpreter that runs a loss, through the forward-mode
+interpreter `Dual.M`, so on a CUDA session they are device tensors and the loss's backward pass
+differentiates them; it is tested against `derivative`, not proved.
 
 A run computes floating-point values and proves nothing by itself. The proofs connect the
 transforms to Mathlib's derivatives over the reals: `TypedGraph.vjpChecked_eq_fderiv` and
@@ -55,7 +59,8 @@ certificates.
 ## Documentation
 
 `scripts/lake.sh exe torchlean quickstart_autograd` and `autograd_transforms` run the transforms,
-`pinn` trains a network on a differential equation through `autograd.Model.derivativeBackward`,
+`pinn` trains a network on a differential equation through `autograd.Model.jetRef` inside its
+objective (`--device cuda` on the GPU),
 and `complex_regression` trains complex weights. [docs/AUTOGRAD.md](../../../docs/AUTOGRAD.md)
 describes each transform and the theorems about it. The
 [autograd deep dive](../../../TorchLeanExamples/DeepDives/AutogradTransforms.lean) proves the

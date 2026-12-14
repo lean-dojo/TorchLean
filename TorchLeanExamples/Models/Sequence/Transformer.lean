@@ -8,7 +8,7 @@ module
 
 public import TorchLeanExamples.Models.RealData
 public import TorchLean.NN.Data.CausalLM
-public import TorchLean.NN.Models.CausalTransformer
+public import TorchLean.NN.Models.CausalTransformer.LanguageModel
 public import TorchLeanExamples.Models.Training
 
 /-!
@@ -68,39 +68,46 @@ abbrev modelConfig : nn.CausalTransformer.Config :=
     feedForwardWidth := feedForwardWidth
     layerCount := 1 }
 
-/-- Input shape `[4, 4]`: one window of one-hot byte buckets. -/
-abbrev inputShape : Shape :=
-  modelConfig.vocabularyShape
+/-- Input shape `[batch, 4]`: a minibatch of `batch` windows of byte-bucket ids. -/
+abbrev inputShape (batch : Nat) : Shape :=
+  modelConfig.tokenShape [batch]
 
-/-- Output shape `[4, 4]`: next-bucket logits at each position. -/
-abbrev outputShape : Shape :=
-  modelConfig.vocabularyShape
+/-- Output shape `[batch, 4, 4]`: next-bucket logits at each position of each window. -/
+abbrev outputShape (batch : Nat) : Shape :=
+  modelConfig.vocabularyShape [batch]
 
-/-- Compact causal Transformer used by the runnable text example. -/
-def model : nn.Builder (nn.Sequential inputShape outputShape) :=
-  nn.CausalTransformer.oneHot modelConfig
+/-- Compact causal Transformer used by the runnable text example, over a minibatch of `batch`
+windows of token ids. -/
+def model (batch : Nat) :
+    nn.Builder (nn.IndexedModel (inputShape batch) (outputShape batch) (Fin modelWidth)) :=
+  nn.CausalTransformer.indexed modelConfig [batch]
 
-/-- Build a finite next-byte dataset from evenly spaced corpus windows. -/
+/-- Build a finite next-token dataset from evenly spaced corpus windows. -/
 def samples (corpus : String) (windows : Nat) :
-    Data.SampleStream (Sample.Supervised Float inputShape outputShape) :=
-  Data.CausalLM.byteSamples
-    (α := Float) contextLength modelWidth byteBucket windows corpus
+    Data.SampleStream
+      (Sample.Supervised (Fin modelWidth) modelConfig.tokenShape modelConfig.tokenShape) :=
+  Data.CausalLM.byteSamples contextLength modelWidth byteBucket windows corpus
 
-/-- Train the causal Transformer with SGD on cross-entropy over the bucket axis. -/
+/-- Train the causal Transformer with SGD on cross-entropy over the bucket axis, on minibatches of
+`--batch-size` consecutive windows (`Data.batch`, unshuffled, the order in which `--accumulate`
+visits them). -/
 def train (runtime : Session.Config) (data : Corpus.Options)
     (flags : CLI.Training.OptimizerOptions) : IO Unit := do
   let corpus ← Corpus.Options.read exeName data
+  let batch := flags.batchSize
   let trainer :=
-    Trainer.create model <|
+    Trainer.create (model batch) <|
       { runtime with
           optimizer := optim.sgd { lr := flags.lr }
-          objective := .crossEntropy 1 }
-  let trainData := Data.fromStream (samples corpus data.windows)
+          target := .labels (inputShape batch) [] modelWidth
+          objective := .crossEntropy 2 }
+  let trainData :=
+    Data.batch batch (Data.fromIndexStream (samples corpus data.windows)) (shuffle := false)
   let trained ← trainer.train
     trainData
     (flags.toTrainOptions
       (logTitle := "Transformer next-byte training")
-      (logNotes := #[s!"corpus={data.corpus}", s!"windows={data.windows}"]))
+      (logNotes := #[s!"corpus={data.corpus}", s!"windows={data.windows}", s!"batch={batch}"]))
   trained.printSummary
 
 /-- CLI entry point, defaulting to one step at learning rate `1e-4`. -/

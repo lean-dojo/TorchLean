@@ -65,7 +65,7 @@ def planOp (policy : KernelPolicy) (impls : Array Implementation) {ins outs : Li
   match chooseCapsuleFor? policy op impls with
   | some capsule => pure { op := Op.encode ⟨ins, outs, op⟩, capsule }
   | none =>
-      throw <| s!"no admissible kernel capsule for op {(Op.encode ⟨ins, outs, op⟩).tag} " ++
+      throw <| s!"no admissible kernel capsule for op {op.tag} " ++
         s!"on device {policy.device.cliName}"
 
 /-- Choose backend capsules for a sequence of operators, failing at the first one `planOp`

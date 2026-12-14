@@ -68,8 +68,10 @@ end TorchLean.Trainer.RunConfig
 namespace TorchLean.CLI.Training.RunOptions
 
 /-- Build the `Trainer.TrainOptions` that `Trainer.train` takes from parsed run options. The step
-count, batch size, log destination and CUDA memory sampling interval come from `runOptions`.
-`enableLog := false` disables the log, and `logEvery`, `logTitle` and `logNotes` pass through. -/
+count, the accumulated minibatches per update (`samplesPerStep := runOptions.accumulate`), the log
+destination and CUDA memory sampling interval come from `runOptions`; the minibatch size is the
+command's to build its model and data with. `enableLog := false` disables the log, and `logEvery`,
+`logTitle` and `logNotes` pass through. -/
 def toTrainOptions
     (runOptions : CLI.Training.RunOptions)
     (enableLog : Bool := true)
@@ -78,7 +80,7 @@ def toTrainOptions
     (logNotes : Array String := #[]) :
     Trainer.TrainOptions :=
   { steps := runOptions.steps
-    samplesPerStep := runOptions.batchSize
+    samplesPerStep := runOptions.accumulate
     logDestination := if enableLog then runOptions.logDestination else .disabled
     logEvery
     cudaMemorySampleEvery := runOptions.cudaMemorySampleEvery

@@ -151,6 +151,31 @@ def sampleUnit {α : Type} [Context α] (u denom : Nat) : α :=
   if denom = 0 then (u : α) / (denom : α)
   else Rat.cast ((u : Rat) / (denom : Rat))
 
+/-- `sampleUnit` through the scalar type's unit of a 32-bit draw (`Algebraic.unitDraw`) at the
+denominator `2^32`: binary64 divides the draw by `2^32` in binary64, with no rational formed. -/
+def sampleUnitFast {α : Type} [Context α] (u denom : Nat) : α :=
+  if denom = Numeric.HostFloat.drawCount ∧ u < Numeric.HostFloat.drawCount then
+    (Algebraic.unitDraw (α := α)).val u
+  else if denom = 0 then (u : α) / (denom : α)
+  else Rat.cast ((u : Rat) / (denom : Rat))
+
+/-- Compiled code computes `sampleUnit` as `sampleUnitFast`, which has the same value for every
+scalar type, draw and denominator: at `2^32` the unit of `Algebraic.unitDraw` is the cast of the
+fraction by its law. -/
+@[csimp] theorem sampleUnit_eq_sampleUnitFast : @sampleUnit = @sampleUnitFast := by
+  funext α context u denom
+  unfold sampleUnit sampleUnitFast
+  by_cases h : denom = Numeric.HostFloat.drawCount ∧ u < Numeric.HostFloat.drawCount
+  · obtain ⟨hd, hu⟩ := h
+    have hd' : denom = 2 ^ 32 := hd
+    subst hd'
+    have hu' : u < 2 ^ 32 := hu
+    have hcond : 2 ^ 32 = Numeric.HostFloat.drawCount ∧ u < Numeric.HostFloat.drawCount :=
+      ⟨rfl, hu⟩
+    simp only [hcond, and_self, ↓reduceIte, (Algebraic.unitDraw (α := α)).property u hu']
+    simp [Numeric.HostFloat.drawCount]
+  · simp only [h, ↓reduceIte]
+
 /-- The keep bit of a draw `u ∈ [0, denom)`: `1` when the converted draw `sampleUnit u denom` is
 below `keepProb`, and `0` otherwise.
 
@@ -193,6 +218,23 @@ def uniform {α : Type} [Storage α] [Context α] (key : UInt64) {s : Shape} :
     let denom : Nat := (2:Nat) ^ 32
     let u := sampleNat key (Coord.linearize coordinate).val denom
     sampleUnit (α := α) u denom
+
+/-- `uniform` built by the native flat-index loop: a draw is keyed by its row-major position, so the
+loop passes that position directly instead of building each coordinate and linearizing it again. -/
+def uniformFast {α : Type} [Storage α] [Context α] (key : UInt64) {s : Shape} : Tensor α s :=
+  Tensor.ofFlatNativeFn
+    (fun index _ => sampleUnit (α := α) (sampleNat key index.toNat Numeric.HostFloat.drawCount)
+      Numeric.HostFloat.drawCount)
+    (fun index => sampleUnit (α := α) (sampleNat key index.val Numeric.HostFloat.drawCount)
+      Numeric.HostFloat.drawCount)
+    (by intros; rfl)
+
+/-- Compiled code computes `uniform` as `uniformFast`, which has the same value. -/
+@[csimp] theorem uniform_eq_uniformFast : @uniform = @uniformFast := by
+  funext α storage context key s
+  rw [uniformFast, Tensor.ofFlatNativeFn_eq_ofFlatFn]
+  simp only [uniform, Tensor.ofCoordFn, Shape.Coord.linearize_unlinearize,
+    Numeric.HostFloat.drawCount]
 
 /-! ### Bernoulli draws -/
 

@@ -248,15 +248,13 @@ theorem gelu_none_backward_eq_adjoint (x δ : Tensor ℝ s) :
         Real.exp (-x c ^ 2 / 2) / √(2 * Real.pi))
     x δ _ (fun y c => ?_) (fun c => hasDerivAt_geluErf (x c)) (fun c => ?_)
   · show (Tensor.gelu y) c = _
-    simp only [Tensor.gelu, Tensor.map_apply, GELUApproximation.Formula.value, Context.geluErf,
-      Context.isInf_real, Bool.false_eq_true, ↓reduceIte]
+    simp only [Tensor.gelu, Tensor.map_apply, GELUApproximation.Formula.value, Context.geluErf]
     show y c * ((1 / 2 : ℚ) : ℝ) * (1 + TorchLean.erf (y c * √((1 / 2 : ℚ) : ℝ))) =
       y c / 2 * (1 + TorchLean.erf (y c / √2))
     rw [hhalf, hroot, ← div_eq_mul_inv]
     ring
   · show (Tensor.geluBackward x δ) c = _
-    simp only [Tensor.geluBackward, Tensor.zipWith_apply, GELUApproximation.Formula.pullback,
-      Context.isInf_real, Bool.false_eq_true, ↓reduceIte]
+    simp only [Tensor.geluBackward, Tensor.zipWith_apply, GELUApproximation.Formula.pullback]
     show δ c *
         (((1 / 2 : ℚ) : ℝ) * (1 + TorchLean.erf (x c * √((1 / 2 : ℚ) : ℝ))) +
       x c * ((1 + 1) / √Real.pi * √((1 / 2 : ℚ) : ℝ) * ((1 / 2 : ℚ) : ℝ) *

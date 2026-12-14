@@ -405,11 +405,11 @@ theorem scaledProducts_one_eq_scale {batch : Shape} {m n p : Nat}
   rw [scaledProducts_eq_scaledProductsFast]
   induction batch with
   | scalar =>
-    simp only [scaledProductsFast, scaledProductsSlice_one
+    simp only [scaledProductsFast_scalar, scaledProductsSlice_one
       Numeric.QuotientArithmetic.supported_real, Bool.false_eq_true, ↓reduceIte,
       matmulCommonBatch_scalar]
   | dim k batch ih =>
-    simp only [scaledProductsFast, ih, matmulCommonBatch, Tensor.scale, map_stackLeading]
+    simp only [scaledProductsFast_dim, ih, matmulCommonBatch, Tensor.scale, map_stackLeading]
 
 variable {batchA batchB batch : Shape} {m n p : Nat}
   (broadcastA : Shape.CanBroadcastTo batchA batch)

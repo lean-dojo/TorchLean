@@ -757,10 +757,12 @@ by step. One LSTM step returns both the hidden and the cell state:
       {m : Type → Type} →
         [Monad m] →
           [inst_3 : Ops m α] →
-            {inputWidth hiddenWidth : ℕ} →
-              Pack (Ref m α) (Layer.lstmCellShapes inputWidth hiddenWidth) →
-                Ref m α [inputWidth] → Ref m α [hiddenWidth] × Ref m α [hiddenWidth] →
-                  m (Ref m α [hiddenWidth] × Ref m α [hiddenWidth])
+            {lead : Shape} →
+              {inputWidth hiddenWidth : ℕ} →
+                Pack (Ref m α) (Layer.lstmCellShapes inputWidth hiddenWidth) →
+                  Ref m α (lead ++ [inputWidth]) →
+                    Ref m α (lead ++ [hiddenWidth]) × Ref m α (lead ++ [hiddenWidth]) →
+                      m (Ref m α (lead ++ [hiddenWidth]) × Ref m α (lead ++ [hiddenWidth]))
 ```
 
 Operators are typed the same way, and their types separate the shape questions they answer.

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 // CUDA graph replay of regions of native calls.
 //
@@ -34,7 +35,8 @@
 //
 // Synchronization. Each graph launch, and each copy into the replay's tensors, is enqueued on
 // torch's current stream of its device, so stream order places it after the work already queued
-// there. Torch's copies between devices are ordered with the work of both devices. After the last
+// there. A copy between devices (`copy_between_devices`) is ordered after the work queued on its
+// source's device and before the later work of both devices. After the last
 // launch the replay records an event on each device it uses, which marks the end of the region.
 //
 // Host-side operations. An island is a call that reads device data on the host or copies a buffer
@@ -85,6 +87,17 @@ lean_obj_res box_as(Tensor value, lean_object* format, size_t width);
 // The values of the `FloatArray` `object` in `dtype`, written into the pinned host tensor `into`
 // that an upload copies to the device.
 void stage(b_lean_obj_arg object, ScalarType dtype, Tensor& into);
+// The entries of a Lean `Array` of naturals below 2^63 or Booleans (boxed scalars).
+std::vector<int64_t> naturals(b_lean_obj_arg object);
+// A new device vector of `dtype` on the operation's device with the entries of the Lean `Array`
+// `object` of naturals or Booleans. It is a host upload a replay re-stages at every replay, as an
+// upload of a `FloatArray` is, so a call that uploads index vectors this way reads no index on the
+// host and can be replayable.
+Tensor upload_naturals(b_lean_obj_arg object, ScalarType dtype);
+// `upload_naturals` through the device cache of constants (`Buffer.ofConstantIO`): for an index
+// vector that depends on shapes alone, such as the offsets of a gather's other axes, which the same
+// or an equal array asks for at every call. Inside a replay region it is `upload_naturals`.
+Tensor cached_naturals(b_lean_obj_arg object, ScalarType dtype);
 
 // Scoped device selection: selects CUDA device `index` for the calling thread, as
 // `LibTorch.withDevice` does, and restores the previous selection on destruction (`controls.cpp`).

@@ -935,19 +935,18 @@ def isCover : ReduceOrder → Nat → Bool
 @[simp] theorem isCover_reverse (order : ReduceOrder) (n : Nat) :
     order.reverse.isCover n = order.isCover n := rfl
 
-private theorem isCover_iff_aux : ∀ (order : ReduceOrder) (n : Nat),
-    order.isCover n = true ↔ order.Covers n
+theorem isCover_iff {order : ReduceOrder} {n : Nat} : order.isCover n = true ↔ order.Covers n :=
+  match order, n with
   | leftFold, n => iff_of_true rfl (covers_leftFold n)
   | pairwise, n => iff_of_true rfl (covers_pairwise n)
   | blocked w, n => iff_of_true rfl (covers_blocked w n)
   | ofTree _, _ => decide_eq_true_iff
-  | split w _ outer, n => (isCover_iff_aux outer (blockCount w n)).trans covers_split_iff.symm
-  | stride l _ outer, n => (isCover_iff_aux outer (laneCount l n)).trans covers_stride_iff.symm
+  | split w _ outer, n =>
+    (isCover_iff (order := outer) (n := blockCount w n)).trans covers_split_iff.symm
+  | stride l _ outer, n =>
+    (isCover_iff (order := outer) (n := laneCount l n)).trans covers_stride_iff.symm
   | halving, n => iff_of_true rfl (covers_halving n)
-  | reverse order, n => (isCover_iff_aux order n).trans covers_reverse_iff.symm
-
-theorem isCover_iff {order : ReduceOrder} {n : Nat} : order.isCover n = true ↔ order.Covers n :=
-  isCover_iff_aux order n
+  | reverse order, n => (isCover_iff (order := order) (n := n)).trans covers_reverse_iff.symm
 
 theorem covers_of_isCover {order : ReduceOrder} {n : Nat} (h : order.isCover n = true) :
     order.Covers n :=

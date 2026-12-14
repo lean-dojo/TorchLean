@@ -42,15 +42,18 @@ def windows : Nat := 8
 /-- The number of updates, each on all the windows. -/
 def steps : Nat := 200
 
-/-- The `gpt2` trainer of the example, Adam on the one-hot cross-entropy over bytes. -/
+/-- The `gpt2` trainer of the example, Adam on the cross-entropy against the next byte ids, a
+trainer of token ids. -/
 def gpt2Trainer (device : Backend.Device) :
-    TorchLean.Trainer GPT2.windowShape GPT2.windowShape :=
+    TorchLean.Trainer GPT2.tokenShape GPT2.windowShape
+      (.labels GPT2.tokenShape [] GPT2.vocabularySize) (some GPT2.vocabularySize) :=
   Trainer.create GPT2.model
-    { backend := .maintained device
+    { backend := .maintained device, target := .labels GPT2.tokenShape [] GPT2.vocabularySize
       optimizer := optim.adam { lr := 0.01 }, objective := .crossEntropy 2 }
 
 /-- The windows of the training, from the example's sample builder. -/
-def gpt2Samples : Array (Sample.Supervised Float GPT2.windowShape GPT2.windowShape) :=
+def gpt2Samples :
+    Array (Sample.Supervised (Fin GPT2.vocabularySize) GPT2.tokenShape GPT2.tokenShape) :=
   (GPT2.samplesFromCorpus corpus windows).toArray
 
 /-- Train `gpt2` on the periodic text. -/

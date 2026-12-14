@@ -60,7 +60,8 @@ namespace RunCheckpoint
 * the scheduler;
 * the loss scale and every float of the optimizer and the scheduler by its bits, since `repr`
   rounds;
-* the model, by a hash of its identity in `α` (`nn.Sequential.identity`);
+* the model, by a hash of its identity in `α` (`nn.Sequential.identity`, or `nn.Model.identity` for
+  a model of index inputs);
 * last, the settings of the batch step (`ScalarTrainer.BatchStep.settings`, empty for the
   trainer's own).
 
@@ -72,11 +73,13 @@ scalar) has no settings.
 The format tells the scalar types apart, and with them their arithmetic only under one `Context`
 instance per type, which the settings assume: a run continued under another `Context α` of the same
 format, one with another `exp` say, has the same settings and may take other steps. -/
-def settings {σ τ : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target)
+def settings {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices)
     (scheduler : Option Schedule) (step : String := "") (α : Type := Float) [Storage α] [Context α]
     [Checkpoint.Encoding α] : Except String String := do
-  let model ← trainer.model.identity α
+  let model ← match indices, trainer with
+    | none, trainer => nn.Sequential.identity trainer.model α
+    | some _, trainer => nn.Model.identity trainer.model α
   let runtime := trainer.runtime
   let base := runtime.toConfig
   let config := { base with showBackend := false }

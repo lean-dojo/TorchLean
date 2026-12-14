@@ -230,14 +230,14 @@ void choose_lanes(Recording& rec) {
   for (const auto device : wanted) rec.lanes.try_emplace(device, device);
 }
 
-// While it lives, each lane's stream is torch's current stream of the lane's device (`OnStream`),
-// and then the earlier ones again, restored in the reverse order.
+// While it lives, each lane's stream is torch's current stream of the lane's device
+// (`cuda_stream_guard`), and then the earlier ones again, restored in the reverse order.
 class OnLanes {
  public:
   explicit OnLanes(Recording& rec) {
     try {
       for (auto& [device, lane] : rec.lanes)
-        guards_.push_back(std::make_unique<OnStream>(lane.raw, device));
+        guards_.push_back(std::make_unique<cuda_stream_guard>(lane.raw, device));
     } catch (...) {
       restore();
       throw;
@@ -251,7 +251,7 @@ class OnLanes {
   void restore() {
     while (!guards_.empty()) guards_.pop_back();
   }
-  std::vector<std::unique_ptr<OnStream>> guards_;
+  std::vector<std::unique_ptr<cuda_stream_guard>> guards_;
 };
 
 // Why the graphs cannot run here, if they cannot.

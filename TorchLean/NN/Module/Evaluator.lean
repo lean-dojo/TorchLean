@@ -89,8 +89,8 @@ def create
                   (ss₁ := stateShapes) (ss₂ := inputShapes) pRefs xRefs
                 let withData := CurriedRef.uncurry
                   (ss := stateShapes ++ inputShapes) programEager allRefs
-                CurriedRef.uncurry
-                  (Ref := (Tensor β ·)) (ss := dataInputShapes) withData dataInputs) |>.run sess
+                CurriedRef.uncurry (Ref := Session.Data α β) (ss := dataInputShapes) withData
+                  (Pack.map (fun x => Session.Data.host x) dataInputs)) |>.run sess
               Session.getValue (α := α) sess outRef
             finally
               sess.resetTape

@@ -202,11 +202,11 @@ theorem meetLeaves_of_not_mem [DecidableEq ι] {i j : ι} {t : ReductionTree ι}
     rw [ite_eq_right fun h' => h ⟨.inl h'.1, .inl h'.2⟩,
       ite_eq_right fun h' => h ⟨.inr h'.1, .inr h'.2⟩]
 
-/-- The meet of two leaves holds the first. -/
-theorem left_mem_meetLeaves [DecidableEq ι] {i j : ι} {t : ReductionTree ι} (hi : i ∈ t.leaves)
-    (hj : j ∈ t.leaves) : i ∈ meetLeaves i j t := by
+/-- The meet of two leaves holds both. -/
+theorem mem_meetLeaves [DecidableEq ι] {i j : ι} {t : ReductionTree ι} (hi : i ∈ t.leaves)
+    (hj : j ∈ t.leaves) : i ∈ meetLeaves i j t ∧ j ∈ meetLeaves i j t := by
   induction t with
-  | leaf x => exact hi
+  | leaf x => exact ⟨hi, hj⟩
   | node a b ha hb =>
     simp only [meetLeaves]
     split
@@ -215,22 +215,17 @@ theorem left_mem_meetLeaves [DecidableEq ι] {i j : ι} {t : ReductionTree ι} (
     · split
       · rename_i h
         exact hb h.1 h.2
-      · exact hi
+      · exact ⟨hi, hj⟩
+
+/-- The meet of two leaves holds the first. -/
+theorem left_mem_meetLeaves [DecidableEq ι] {i j : ι} {t : ReductionTree ι} (hi : i ∈ t.leaves)
+    (hj : j ∈ t.leaves) : i ∈ meetLeaves i j t :=
+  (mem_meetLeaves hi hj).1
 
 /-- The meet of two leaves holds the second. -/
 theorem right_mem_meetLeaves [DecidableEq ι] {i j : ι} {t : ReductionTree ι} (hi : i ∈ t.leaves)
-    (hj : j ∈ t.leaves) : j ∈ meetLeaves i j t := by
-  induction t with
-  | leaf x => exact hj
-  | node a b ha hb =>
-    simp only [meetLeaves]
-    split
-    · rename_i h
-      exact ha h.1 h.2
-    · split
-      · rename_i h
-        exact hb h.1 h.2
-      · exact hj
+    (hj : j ∈ t.leaves) : j ∈ meetLeaves i j t :=
+  (mem_meetLeaves hi hj).2
 
 /-- Pruning the start value from a tree over `Option ι` keeps the entries of each meet. -/
 theorem meetLeaves_prune [DecidableEq ι] (i j : ι) {t : ReductionTree (Option ι)}

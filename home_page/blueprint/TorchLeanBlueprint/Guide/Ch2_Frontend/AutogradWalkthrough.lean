@@ -943,6 +943,21 @@ about the definiteness of the Hessian. For this affine model with squared loss t
 positive semidefinite because $`v^{\mathsf T}Hv=\tfrac23\lVert Jv\rVert^2`, a conclusion that comes
 from the model and the loss, not from the printed vector.
 
+# Derivatives Inside a Loss
+
+The transforms above run on host tensors. A loss that contains input derivatives of a model, such
+as a PDE residual or a gradient penalty, takes them inside the program instead:
+`autograd.Model.jetRef model state input [d₀, ..., dₖ₋₁]` returns all $`2^k` mixed directional
+derivatives of the model at `input` from one run, and `autograd.Model.derivativeRef` the last of
+them. They run the model under the forward-mode interpreter `Dual.M`, whose references pair a
+primal with a tangent of the interpreter that runs the loss: each operator runs once on the
+primals, and its tangent is the operator's forward rule. On an eager CUDA session the derivatives
+are device tensors recorded on the session's tape, and the session's reverse sweep differentiates
+the loss built from them, so the loss trains in `nn.ObjectiveModule` like any other. An operator
+without a forward rule is an error, never a zero tangent. No theorem relates `Dual.M` to the
+derivative: its forward rules are tested against the host transforms, and the
+{src "docs/AUTOGRAD.md"}[autograd reference] lists the operators that have one.
+
 # Executable and Mathematical Derivatives
 
 Differentiation involves three distinct objects:

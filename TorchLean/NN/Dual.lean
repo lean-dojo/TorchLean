@@ -36,7 +36,11 @@ send the cotangent to that operand.
 ReLU separately selects zero at its kink. `Context.clamp` composes the extrema, so it averages at an
 endpoint tie. The forward of `Op.clamp` is `Tensor.clampSelect` or a one-bound form of it, which
 carries the tangent of the operand that the pullback at its `ClampTies` sends the seed to, so where
-the input ties a bound its dual forward agrees with its `jvp?`.
+the input ties a bound its dual forward agrees with its `jvp?`. At a tie of `.split` it carries the
+clamp's average of the two tangents, which is the `jvp?`'s sum of their halves over the reals. At
+a NaN operand it carries the input's tangent where `x < lo` and `x > hi` both fail and none where
+one holds, as the masks give; the `jvp?` adds a bound's tangent too where its mask is also one, at
+a one-bound clamp and at a NaN `x` with `lo > hi` (the upper bound).
 
 `detach` removes the tangent and recursively clears differentiation metadata from the primal,
 so nested dual computations respect the same boundary. `straightThrough x y` takes the primal of

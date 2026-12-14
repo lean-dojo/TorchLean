@@ -9,6 +9,7 @@ module
 public import TorchLean.NN.Autograd.Model
 public import TorchLean.NN.Sequential.Execution
 public import TorchLean.NN.Dual.Nested
+public import TorchLean.NN.Dual.Ops
 
 /-!
 # Differentiating neural fields
@@ -24,7 +25,15 @@ The implementation nests forward-mode dual scalars around the existing model eva
 reverse pass. It does not approximate derivatives by finite differences. Directions and output
 cotangents are held constant during differentiation. At nonsmooth points the scalar and graph
 rules keep their branch conventions, so the result there follows those conventions and need not
-be a classical derivative of any order.
+be a classical derivative of any order. Both run on the host CPU over dual scalars and are the
+proved specification (`derivative_eq`, `derivativeBackward_eq_adjoint_iteratedFDeriv`).
+
+`autograd.Model.derivativeRef` is the same derivative as operations of any interpreter, through the
+forward-mode interpreter `Dual.M`, and `autograd.Model.jetRef` gives every mixed coefficient of
+one run: inside a loss program on an eager CUDA session every coefficient is a device tensor, and
+the loss's ordinary backward pass gives the state gradient that `derivativeBackward` gives for a
+cotangent. Their tangents follow the forward rules of `IR.Tangent.rule`, which are tested against
+these transforms and not proved (`Dual.M`).
 -/
 
 @[expose] public section
@@ -68,11 +77,13 @@ Pull an output cotangent through an iterated input derivative of a model.
 
 Returns `(stateGradient, inputGradient)`: the registered pullbacks of `vjp`, run over nested dual
 numbers seeded with `directions` on the input, so the tangents of the gradients of the scalar
-pairing of `outputGradient` with the model output. Use the state gradient to train on PDE
-residuals. The input gradient differentiates the same pairing with respect to collocation
-coordinates. An empty leading axis gives the ordinary model VJP. The cotangent and directions are
-constants, even when the caller computed them from the current residual or coordinates. The model
-runs in `mode`, evaluation by default.
+pairing of `outputGradient` with the model output. Its state gradient is the contribution of a
+PDE residual to a training gradient on the host; a loss program takes the derivative with `jetRef`
+instead, which runs on any session, the GPU included, and is differentiated by its backward pass.
+The input gradient differentiates the same pairing with respect to collocation coordinates. An
+empty leading axis gives the ordinary model VJP. The cotangent and directions are constants, even
+when the caller computed them from the current residual or coordinates. The model runs in `mode`,
+evaluation by default.
 
 Over `ℝ`, where `derivativeBackward_eq_adjoint_iteratedFDeriv` applies (a jet certificate of the
 pullbacks, `FDerivCorrectAt` at every point and a model `C^(order + 1)` in its state and input),
@@ -95,5 +106,60 @@ def derivativeBackward {σ τ : Shape} {order : Nat} (model : nn.Sequential σ �
   let outputGradient := Tensor.map (Dual.Nested.ofPrimal order) outputGradient
   let (stateGrad, inputGrad) ← vjp model state input outputGradient mode
   pure (stateGrad.map Dual.Nested.tangentTensor, Dual.Nested.tangentTensor inputGrad)
+
+/-- The arguments of `nn.Sequential.forward model` for `Dual.coefficients`: the state and `input`,
+and per direction a pack that holds the state fixed and moves the input along it. The model is
+checked first (`nn.Sequential.validate`), and a failed check is reported through `Ops.fail`. -/
+def inputSeeds {σ τ : Shape} (model : nn.Sequential σ τ)
+    {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    (state : Pack (Ops.Ref (m := m) (α := α)) (nn.Sequential.stateShapes model))
+    (input : Ops.Ref (m := m) (α := α) σ) (directions : List (Ops.Ref (m := m) (α := α) σ)) :
+    m (Pack (Ops.Ref (m := m) (α := α)) (nn.Sequential.stateShapes model ++ [σ]) ×
+      List (Pack (fun s => Option (Ops.Ref (m := m) (α := α) s))
+        (nn.Sequential.stateShapes model ++ [σ]))) := do
+  if let .error message := nn.Sequential.validate model then
+    Ops.fail (m := m) (α := α) message
+  pure (state.append (.singleton input),
+    directions.map fun d => (Pack.fill fun _ => none).append (.singleton (some d)))
+
+/--
+Every mixed input derivative of `model` in `mode`, evaluation by default, as operations of the
+interpreter `m` (`Dual.coefficients` of `nn.Sequential.forward`): for the input directions
+`directions = [d_0, ..., d_(k-1)]`, entry `i` of the `2^k` entries is the derivative of
+`model(state, input)` along the directions whose bit is set in `i`, with the state held fixed;
+entry `0` is the output, and a zero coefficient is a constant of zeros. One run of the model gives
+them all: `[d, d]` gives the output, `D_d` twice and `D_d²`. On an eager session they are recorded
+on its tape, on the CUDA device for a CUDA session, so a loss built from them, such as the residual
+of a differential equation, differentiates to the state by the session's reverse sweep. The model
+is checked first (`nn.Sequential.validate`), and a failed check and an operator without a forward
+rule (`IR.Tangent.rule`) are reported through `Ops.fail`. The tangents follow those rules and not
+the dual scalar arithmetic of `derivative`, so over a floating-point scalar the two round
+differently, and no theorem relates this function to `derivative`.
+-/
+def jetRef {σ τ : Shape} (model : nn.Sequential σ τ)
+    {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    (state : Pack (Ops.Ref (m := m) (α := α)) (nn.Sequential.stateShapes model))
+    (input : Ops.Ref (m := m) (α := α) σ) (directions : List (Ops.Ref (m := m) (α := α) σ))
+    (mode : nn.Mode := .eval) : m (Array (Ops.Ref (m := m) (α := α) τ)) := do
+  let (args, packs) ← inputSeeds model state input directions
+  (← Dual.coefficients (nn.Sequential.forward model mode) args packs).mapM fun
+    | some y => pure y
+    | none => Ops.const (m := m) (α := α) (Tensor.zeros τ)
+
+/--
+`derivative` of `model` in `mode`, evaluation by default, as operations of the interpreter `m`:
+`D_{d_(k-1)} ... D_{d_0} model(state, input)` for the input directions `[d_0, ..., d_(k-1)]`, with
+the state held fixed, the last entry of `jetRef` (`Dual.derivative`). No direction is the model's
+output, and a direction repeated `k` times gives the `k`-th derivative along it. With the loss
+`⟨g, derivativeRef ...⟩` for a fixed `g`, the session's state gradient is the state gradient of
+`derivativeBackward` with the cotangent `g`, up to the rounding of the two rule sets (`jetRef`).
+-/
+def derivativeRef {σ τ : Shape} (model : nn.Sequential σ τ)
+    {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    (state : Pack (Ops.Ref (m := m) (α := α)) (nn.Sequential.stateShapes model))
+    (input : Ops.Ref (m := m) (α := α) σ) (directions : List (Ops.Ref (m := m) (α := α) σ))
+    (mode : nn.Mode := .eval) : m (Ops.Ref (m := m) (α := α) τ) := do
+  let (args, packs) ← inputSeeds model state input directions
+  Dual.derivative (nn.Sequential.forward model mode) args packs
 
 end TorchLean.autograd.Model

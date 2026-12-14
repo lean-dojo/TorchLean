@@ -85,7 +85,7 @@ its bounds, as `evalTrace` returns them) and the seed bounds with the runtime se
 the runtime addends, which a rounding model needs to bound the rounding of the sum, so the state
 carries the runtime seeds.
 -/
-def backpropBoundsSaved [Add α] {Γ ss : List Shape}
+def backpropBoundsSaved [Add α] {Γ : List Shape} {ss : SnocList Shape}
     (g : SnocGraph (RevNode (α := α) toSpec dR dA) Γ ss)
     (addBound : {Δ : List Shape} → ErrorBounds Δ → ErrorBounds Δ →
       TensorPack α Δ → TensorPack α Δ → ErrorBounds Δ)
@@ -108,7 +108,7 @@ def backpropBoundsSaved [Add α] {Γ ss : List Shape}
 /-- Error bounds for the reverse pass of the runtime graph against that of the spec graph:
 `backpropBoundsSaved` over the forward trace `evalTrace`, one forward pass for the runtime context
 and its bounds. -/
-def backpropBounds [Add α] {Γ ss : List Shape}
+def backpropBounds [Add α] {Γ : List Shape} {ss : SnocList Shape}
     (g : SnocGraph (RevNode (α := α) toSpec dR dA) Γ ss)
     (epsIn : ErrorBounds Γ) (xR : TensorPack α Γ)
     (epsSeed : ErrorBounds (Γ ++ ss)) (seedR : TensorPack α (Γ ++ ss))
@@ -123,15 +123,15 @@ its seed bound and runtime seed, as accumulated by the reverse pass. -/
 def backpropPremisesSaved [Add α] {Γ : List Shape}
     (addBound : {Δ : List Shape} → ErrorBounds Δ → ErrorBounds Δ →
       TensorPack α Δ → TensorPack α Δ → ErrorBounds Δ) :
-    {ss : List Shape} → SnocGraph (RevNode (α := α) toSpec dR dA) Γ ss →
+    {ss : SnocList Shape} → SnocGraph (RevNode (α := α) toSpec dR dA) Γ ss →
       TensorPack α (Γ ++ ss) × ErrorBounds (Γ ++ ss) →
       ErrorBounds (Γ ++ ss) × TensorPack α (Γ ++ ss) → Prop
   | _, .nil, _, _ => True
   | _, .snoc (ss := ss) (τ := τ) g node, trace, seeds =>
-      let ctxR := (Pack.unsnoc (Pack.cast (List.append_assoc Γ ss [τ]).symm trace.1)).1
-      let epsCtx := (Pack.unsnoc (Pack.cast (List.append_assoc Γ ss [τ]).symm trace.2)).1
-      let eps := Pack.unsnoc (Pack.cast (List.append_assoc Γ ss [τ]).symm seeds.1)
-      let seed := Pack.unsnoc (Pack.cast (List.append_assoc Γ ss [τ]).symm seeds.2)
+      let ctxR := (Pack.unsnoc (Pack.cast (SnocList.append_toList_snoc Γ ss τ).symm trace.1)).1
+      let epsCtx := (Pack.unsnoc (Pack.cast (SnocList.append_toList_snoc Γ ss τ).symm trace.2)).1
+      let eps := Pack.unsnoc (Pack.cast (SnocList.append_toList_snoc Γ ss τ).symm seeds.1)
+      let seed := Pack.unsnoc (Pack.cast (SnocList.append_toList_snoc Γ ss τ).symm seeds.2)
       let contrib := node.runtime.vjp ctxR dA seed.2
       node.vjpPremise epsCtx ctxR eps.2 seed.2 ∧
         backpropPremisesSaved addBound g (ctxR, epsCtx)
@@ -140,7 +140,8 @@ def backpropPremisesSaved [Add α] {Γ : List Shape}
 
 /-- The VJP premise of every node in the reverse pass of `backpropBounds`: `backpropPremisesSaved`
 over the forward trace `evalTrace`. -/
-def backpropPremises [Add α] {Γ ss : List Shape} (epsIn : ErrorBounds Γ) (xR : TensorPack α Γ)
+def backpropPremises [Add α] {Γ : List Shape} {ss : SnocList Shape} (epsIn : ErrorBounds Γ)
+    (xR : TensorPack α Γ)
     (addBound : {Δ : List Shape} → ErrorBounds Δ → ErrorBounds Δ →
       TensorPack α Δ → TensorPack α Δ → ErrorBounds Δ)
     (g : SnocGraph (RevNode (α := α) toSpec dR dA) Γ ss) (epsSeed : ErrorBounds (Γ ++ ss))
@@ -159,7 +160,7 @@ theorem approxCtx_backpropSaved [Add α] {Γ : List Shape}
       ApproxCtx (α := α) toSpec yS yR epsy →
         ApproxCtx (α := α) toSpec (TensorPack.add (α := ℝ) xS yS)
           (TensorPack.add (α := α) xR yR) (addBound epsx epsy xR yR)) :
-    ∀ {ss : List Shape} (g : SnocGraph (RevNode (α := α) toSpec dR dA) Γ ss)
+    ∀ {ss : SnocList Shape} (g : SnocGraph (RevNode (α := α) toSpec dR dA) Γ ss)
       (ctxS seedS : TensorPack ℝ (Γ ++ ss)) (ctxR seedR : TensorPack α (Γ ++ ss))
       (epsCtx epsSeed : ErrorBounds (Γ ++ ss)),
       ApproxCtx (α := α) toSpec ctxS ctxR epsCtx →
@@ -172,8 +173,8 @@ theorem approxCtx_backpropSaved [Add α] {Γ : List Shape}
           (backpropBoundsSaved g addBound (ctxR, epsCtx) (epsSeed, seedR))
   | _, .nil, _, _, _, _, _, _, _, hseed, _ => ApproxCtx.cast (List.append_nil Γ) hseed
   | _, .snoc g node, _, _, _, _, _, _, hctx, hseed, hpremises => by
-      have hc := ApproxCtx.unsnoc (ApproxCtx.cast (List.append_assoc _ _ _).symm hctx)
-      have hs := ApproxCtx.unsnoc (ApproxCtx.cast (List.append_assoc _ _ _).symm hseed)
+      have hc := ApproxCtx.unsnoc (ApproxCtx.cast (SnocList.append_toList_snoc _ _ _).symm hctx)
+      have hs := ApproxCtx.unsnoc (ApproxCtx.cast (SnocList.append_toList_snoc _ _ _).symm hseed)
       exact approxCtx_backpropSaved addBound addSound g _ _ _ _ _ _ hc.1
         (addSound _ _ _ _ _ _ hs.1 (node.vjp_sound _ _ _ _ _ _ hpremises.1 hc.1 hs.2))
         hpremises.2
@@ -190,7 +191,7 @@ Beyond the local VJP bounds, the proof needs one rule for accumulation: `addBoun
 context-wise sum and `addSound` proves that bound. For exact reals `addSound` is elementary, and
 for rounding models it carries the rounding-error analysis of the addition.
 -/
-theorem backprop_approx [Add α] {Γ ss : List Shape}
+theorem backprop_approx [Add α] {Γ : List Shape} {ss : SnocList Shape}
     (g : SnocGraph (RevNode (α := α) toSpec dR dA) Γ ss)
     (addBound : {Δ : List Shape} → ErrorBounds Δ → ErrorBounds Δ →
       TensorPack α Δ → TensorPack α Δ → ErrorBounds Δ)

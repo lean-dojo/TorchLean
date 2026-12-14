@@ -73,11 +73,11 @@ def optimalActionValue (state : Fin (4 * 4)) (action : Fin 4) : Float :=
 /-- The mean of `|Q(s, a) - Q*(s, a)|` of `agent` over the 15 cells other than the goal and the
 four actions. -/
 def actionValueError (agent : DQN.Agent observationWidth 4) : IO Float := do
-  let values ← agent.values
   let cells := (List.finRange (4 * 4)).filter fun state => optimalValue Float state ≠ 0
-  let total := cells.foldl (init := 0) fun acc state =>
-    let q := values (env.observe state)
-    (List.finRange 4).foldl (init := acc) fun acc action =>
+  let mut total : Float := 0
+  for state in cells do
+    let q ← agent.values (env.observe state)
+    total := (List.finRange 4).foldl (init := total) fun acc action =>
       acc + Float.abs (Tensor.getScalar q action - optimalActionValue state action)
   pure (total / (4 * cells.length).toFloat)
 

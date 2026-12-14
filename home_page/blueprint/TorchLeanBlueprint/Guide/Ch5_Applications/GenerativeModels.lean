@@ -597,9 +597,9 @@ output shape and the initial prediction:
   IO.println s!"{out}"
 ```
 ```leanOutput genDenoiserRun (whitespace := lax)
-[[[[0.000689, -0.000936], [0.000979, 0.000871]],
-  [[0.000113, 0.001545], [-0.000432, -0.001128]],
-  [[-0.000220, -0.001236], [-0.001358, -0.000401]]]]
+[[[[0.007368, -0.012487], [0.008374, 0.015270]],
+  [[0.000707, 0.020012], [-0.003439, -0.015700]],
+  [[-0.001961, -0.019539], [-0.015550, -0.004127]]]]
 ```
 
 For seed 7 and this constant input every printed prediction is close to zero. That is a property

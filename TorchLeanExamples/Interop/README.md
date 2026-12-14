@@ -1,7 +1,7 @@
-# JAX and PyTorch interop
+# JAX, PyTorch, ONNX and safetensors interop
 
-These examples bring JAX computations and PyTorch state dicts into TorchLean. Every command runs
-from the repository root.
+These examples bring JAX computations, PyTorch state dicts, imported capture documents and
+safetensors checkpoints into TorchLean. Every command runs from the repository root.
 
 ## An example
 
@@ -51,6 +51,13 @@ and `summary.json`.
 
 `PyTorch/` reads the PyTorch state dicts of an MLP, a CNN and a Transformer encoder block into the
 ordinary `nn` models. Its [README](PyTorch/README.md) lists the models and the commands.
+
+`Imported.lean` is `torchlean imported`: it loads a capture document, such as one written by
+`torchlean.onnx`, as a model (`IR.Imported`), writes its output on a batch of inputs, or trains its
+state with SGD through `Trainer.create` ([docs/ONNX.md](../../docs/ONNX.md)). `Safetensors.lean` is
+`torchlean safetensors`: it builds TorchLean's GPT-2, BERT or LLaMA from a Hugging Face directory,
+reads `model.safetensors` through the architecture's name map, runs the model on given tokens, and
+inspects and copies safetensors files ([docs/SAFETENSORS.md](../../docs/SAFETENSORS.md)).
 
 ## Documentation
 

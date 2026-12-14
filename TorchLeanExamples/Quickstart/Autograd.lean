@@ -76,15 +76,10 @@ def usage : String :=
     ]
 
 /--
-Entry point. `CLI.dropDashDash` drops a leading `--` separator, `--help` or `-h` prints the usage
-text, and `requireNoArgs` fails on any other argument.
+Entry point (`CLI.runWithoutArgs`): after a leading `--` separator, `--help` or `-h` prints the
+usage text, and any other argument fails.
 -/
-def main (args : List String) : IO Unit := do
-  let args := CLI.dropDashDash args
-  if CLI.isHelpRequested args then
-    IO.println usage
-    return
-  CLI.requireNoArgs exeName args
-  run
+def main (args : List String) : IO Unit :=
+  CLI.runWithoutArgs exeName usage run (CLI.dropDashDash args)
 
 end TorchLeanExamples.Quickstart.Autograd

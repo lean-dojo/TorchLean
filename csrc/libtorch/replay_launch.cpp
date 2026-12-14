@@ -23,6 +23,43 @@ std::atomic<bool> checking{[] {
   return value != nullptr && std::strcmp(value, "1") == 0;
 }()};
 
+// The bookkeeping of a log's calls run again one by one (`recompute`, `verify`): a value made by a
+// call from `from` on is kept until the last call that reads it has run (`Value::last`) and is then
+// dropped, unless a live handle of the region names it or a handle on it outlived the recorded
+// region (`Value::escapes`), which keeps it to the end, where those handles may receive it. So the
+// computation holds the values the calls still need, as the capture does (`Lifetimes::release`),
+// not every value of the log.
+struct Lifetimes {
+  std::vector<bool> kept;
+  // The values made by each call, and the values whose last reader each call is.
+  std::vector<std::vector<uint32_t>> made, dying;
+  Lifetimes(Region& r, size_t from, size_t to) : made(to), dying(to) {
+    const auto& rec = *r.recording;
+    kept.assign(rec.values.size(), false);
+    {
+      std::lock_guard<std::mutex> lock(r.lock);
+      for (const auto* buffer : r.live) {
+        const uint32_t tag = buffer->replay_value;
+        if (!(tag & kSlot) && tag < kept.size()) kept[tag] = true;
+      }
+    }
+    for (uint32_t v = 0; v < rec.values.size(); ++v) {
+      const auto& value = rec.values[v];
+      if (value.escapes) kept[v] = true;
+      if (value.call < from || value.call >= to) continue;
+      made[value.call].push_back(v);
+      const size_t death = std::max(value.call, value.last);
+      if (death < to) dying[death].push_back(v);
+      else kept[v] = true;
+    }
+  }
+  // After call `i`: the values that no later call reads and no handle needs are dropped.
+  void release(size_t i, std::vector<std::optional<Tensor>>& computed) const {
+    for (const auto v : dying[i])
+      if (!kept[v]) computed[v].reset();
+  }
+};
+
 // Compute the calls of the segment under way that the region replayed so far eagerly, with this
 // region's inputs, and put their results into the handles the region gave out. The segments
 // before it have been launched, so their values are computed.
@@ -50,6 +87,7 @@ void recompute(Region& r) {
     if (it == owned.end()) it = owned.emplace(v, aten<"clone">(*value.tensor)).first;
     return it->second;
   };
+  const Lifetimes lifetimes(r, r.from, r.cursor);
   for (size_t i = r.from; i < r.cursor; ++i) {
     const auto& hosts = r.hosts[i];
     r.current = i;
@@ -71,6 +109,7 @@ void recompute(Region& r) {
             ::torchlean::fail("replay: an upload without its host array");
           },
           computed, false);
+    lifetimes.release(i, computed);
   }
   // A value made before the segment is the graphs'; any other is what the calls just computed, or
   // the outside buffer itself, which the segment's copies have yet to bring in.
@@ -85,7 +124,7 @@ void recompute(Region& r) {
     }
     return computed[u];
   };
-  std::lock_guard<std::mutex> lock(registry);
+  std::lock_guard<std::mutex> lock(r.lock);
   for (auto* buffer : r.live) {
     bool kept = false;
     auto tensor = patched(buffer->replay_value, kept);
@@ -142,7 +181,7 @@ bool outlives(Region& r) {
   if (r.segment >= rec.dying.size() || rec.dying[r.segment].empty()) return false;
   std::unordered_set<uint32_t> alive;
   {
-    std::lock_guard<std::mutex> lock(registry);
+    std::lock_guard<std::mutex> lock(r.lock);
     for (const auto* buffer : r.live)
       if (!(buffer->replay_value & kSlot)) alive.insert(buffer->replay_value);
   }
@@ -205,10 +244,14 @@ void wait_done(const Recording& rec) {
 
 // The first replay of a capture, checked: once its graphs have run, the log's calls run again one
 // by one on this region's inputs, and every value the graphs computed and kept must have their
-// bytes (values whose memory the graphs reuse are not compared). On a mismatch the region's handles
-// get the values just computed and the replay stops. A check that cannot run (memory, say) fails
-// the region: its handles are dropped and its end throws, so a run that asked for checks never
-// takes unchecked results.
+// bytes (values whose memory the graphs reuse are not compared). Each value is compared on the
+// device when its call has run, and dropped after its last reader (`Lifetimes`), so the check holds
+// what the calls still need rather than every value of the log; the verdicts are combined on the
+// device and read once. Native buffers are never written after they are made, so comparing a
+// value when it is made is comparing it at the end. On a mismatch the region's handles get the
+// values just computed and the replay stops. A check that cannot run (memory, say) fails the
+// region: its handles are dropped and its end throws, so a run that asked for checks never takes
+// unchecked results.
 bool verify(Region& r) {
   auto& rec = *r.recording;
   struct Unbind {
@@ -230,6 +273,30 @@ bool verify(Region& r) {
         r.current.reset();
       }
     } done{r};
+    const Lifetimes lifetimes(r, 0, rec.calls.size());
+    // The compared values in order, each one's verdict a Boolean on its device, and their
+    // conjunction per device.
+    std::vector<std::pair<uint32_t, Tensor>> verdicts;
+    std::vector<std::pair<std::int32_t, Tensor>> agree;
+    std::optional<uint32_t> differs;
+    const auto compare = [&](uint32_t v) {
+      const auto& value = rec.values[v];
+      if (value.managed || !computed[v] || !value.tensor) return;
+      // `at::equal` of the two values' bytes.
+      const auto graph = aten<"view.dtype">(aten<"contiguous">(*value.tensor), kByte);
+      const auto eager = aten<"view.dtype">(aten<"contiguous">(*computed[v]), kByte);
+      if (graph.numel() != eager.numel()) {
+        if (!differs) differs = v;
+        return;
+      }
+      auto verdict = aten<"all">(aten<"eq.Tensor">(graph, eager));
+      const std::int32_t device = verdict.get_device_index();
+      auto it = std::find_if(agree.begin(), agree.end(),
+                             [&](const auto& entry) { return entry.first == device; });
+      if (it == agree.end()) agree.emplace_back(device, verdict);
+      else it->second = aten<"logical_and">(it->second, verdict);
+      verdicts.emplace_back(v, std::move(verdict));
+    };
     for (size_t i = 0; i < rec.calls.size(); ++i) {
       const auto& hosts = r.hosts[i];
       r.current = i;
@@ -251,20 +318,27 @@ bool verify(Region& r) {
               ::torchlean::fail("replay: an upload without its host array");
             },
             computed, false);
+      for (const auto v : lifetimes.made[i]) compare(v);
+      lifetimes.release(i, computed);
     }
-    for (uint32_t v = 0; v < rec.values.size(); ++v) {
+    // One read per device of the conjunction, and only on a mismatch a read per verdict, to name
+    // the first value that differs.
+    bool equal = !differs;
+    for (const auto& [device, all] : agree)
+      if (equal && !item<bool>(all)) equal = false;
+    if (!equal && !differs)
+      for (const auto& [v, verdict] : verdicts)
+        if (!item<bool>(verdict)) {
+          differs = v;
+          break;
+        }
+    if (differs) {
+      const uint32_t v = *differs;
       const auto& value = rec.values[v];
-      if (value.managed || !computed[v] || !value.tensor) continue;
-      // `at::equal` of the two values' bytes.
-      const auto graph = aten<"view.dtype">(aten<"contiguous">(*value.tensor), kByte);
-      const auto eager = aten<"view.dtype">(aten<"contiguous">(*computed[v]), kByte);
-      if (graph.numel() == eager.numel() &&
-          item<bool>(aten<"all">(aten<"eq.Tensor">(graph, eager))))
-        continue;
       rec.reason = "first-replay check: value " + std::to_string(v) + " of call " +
                    std::to_string(value.call) + " differs from the calls run one by one";
       {
-        std::lock_guard<std::mutex> lock(registry);
+        std::lock_guard<std::mutex> lock(r.lock);
         for (auto* buffer : r.live) {
           const uint32_t tag = buffer->replay_value;
           const auto& tensor = tag & kSlot ? rec.slots[tag & kIndex].bound : computed[tag];
@@ -321,7 +395,7 @@ void receive(Region& r, const Form& form, lean_object* object) {
 void abandon(Region& r) {
   auto& rec = *r.recording;
   {
-    std::lock_guard<std::mutex> lock(registry);
+    std::lock_guard<std::mutex> lock(r.lock);
     for (auto* buffer : r.live) poison(buffer);
   }
   synchronize(rec);
@@ -375,12 +449,16 @@ bool match(Region& r, const Form& form, lean_object* object,
       return bind_slot(r, form.index, buffer->tensor, buffer->size, buffer->width,
                        buffer->format, binds);
     }
-    case Form::Host:
-      if (lean_is_scalar(object) || !lean_is_sarray(object) || lean_sarray_elem_size(object) != 8 ||
-          lean_sarray_size(object) != rec.uploads[form.index].count)
+    case Form::Host: {
+      const auto& upload = rec.uploads[form.index];
+      if (lean_is_scalar(object)) return false;
+      if (upload.naturals ? !lean_is_array(object) || lean_array_size(object) != upload.count
+                          : !lean_is_sarray(object) || lean_sarray_elem_size(object) != 8 ||
+                                lean_sarray_size(object) != upload.count)
         return false;
       hosts.emplace_back(form.index, Owned(object));
       return true;
+    }
     case Form::Object:
       return same(form.object.get(), object);
     case Form::Ctor:
@@ -559,6 +637,7 @@ namespace {
 
 void close(Region& r) {
   std::lock_guard<std::mutex> lock(registry);
+  std::lock_guard<std::mutex> inner(r.lock);
   for (auto* buffer : r.live) buffer->replay_epoch = 0;
   r.live.clear();
   regions.erase(r.epoch);

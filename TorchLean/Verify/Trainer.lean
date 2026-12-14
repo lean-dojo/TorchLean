@@ -19,7 +19,9 @@ result's lowered model goes to `Verification.forLowered`, which checks the cente
 encloses the requested ball in a box of the model's scalar type, runs the chosen algorithm, reads
 the output box into binary64 with its lower endpoints rounded down and its upper endpoints up
 (`EndpointRead`), and returns it as a validated `Verification.Report`. `alphaCROWN` runs directed
-CROWN, and the report names `crown`, the algorithm that ran.
+CROWN, and the report names `crown`, the algorithm that ran. Directed CROWN's backward sweep
+relaxes ReLU and the products linearly (`CROWN.Op.outputBoxCROWN?`), and it discharges the
+coefficient at a sigmoid or tanh against the activation's interval box.
 
 At host `Float` and binary32, which have no `LawfulBoundOps` instance, no theorem says the bounds
 enclose the recorded verifier graph. Native slices and selections copy source entries unchanged,

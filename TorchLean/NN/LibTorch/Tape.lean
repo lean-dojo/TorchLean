@@ -26,7 +26,12 @@ Notes:
   one of `Tape.backwardDense`, over a store of device buffers (`sparseSweep`), with each node's
   pullback in a profiler span (`Tape.Sweep.around`).
 - Differentiable CUDA operations are the entries of `TorchLean.LibTorch.OpKernel.ofOp`
-  (`TorchLean.NN.LibTorch.Kernel`).
+  (`TorchLean.NN.LibTorch.Kernel`). Each builds its nodes with `Tape.node`, which fixes a flag for
+  every parent position when the node is recorded (whether that parent requires a gradient) and
+  passes the flags to the node's pullback, so no contribution is computed for an input, a target or
+  a frozen weight; `unary`, `binary` and `binaryWith` are its forms for one and two parents, `pick`
+  runs the parts of flagged positions, and `mask` and `keep` serve a native call that returns
+  several gradients.
 - `TorchLean.Tape.leaf` records a buffer without checking it: code that wraps an
   externally supplied `Buffer` must call `SomeBuffer.validate` first. Tape operations check their
   operands again when they read them.
@@ -51,6 +56,10 @@ structure SomeBuffer where
   /-- Device buffer. Its length is expected to be `Shape.size shape` and its dtype is retained
   natively. -/
   buffer : Buffer
+  /-- Whether the buffer is Boolean data: `1` where it holds and `0` elsewhere, in a floating-point
+  dtype, as a comparison's output is. A Boolean port reads only such a buffer
+  (`Tape.requireBool`). -/
+  bool : Bool := false
 
 namespace SomeBuffer
 
@@ -128,9 +137,12 @@ instance : GradValue SomeBuffer where
     discard <| SomeBuffer.validate { shape := v.shape, buffer := g.buffer }
   add := SomeBuffer.add
 
-/-- The CUDA zero gradient of a value. -/
+/-- The CUDA zero gradient of a value: zeros of its shape in its buffer's format, also for a node
+whose buffer is an empty stand-in for a value it does not keep (`scoresNode` in
+`TorchLean.NN.LibTorch.Kernel`). -/
 instance : GradZero SomeBuffer where
-  zerosLike v := { shape := v.shape, buffer := Buffer.zerosLike v.buffer }
+  zerosLike v :=
+    { shape := v.shape, buffer := Buffer.zerosLike v.buffer (Shape.size v.shape).toUInt32 }
 
 namespace Tape
 
@@ -155,6 +167,61 @@ def requireValue (t : Tape SomeBuffer) (id : Nat) (s : Shape) : Result Buffer :=
       else
         throw "autograd: shape mismatch"
 
+/-- Whether the node `id` requires a gradient, `false` for an id that is not on the tape. -/
+@[inline] def needsGrad (t : Tape SomeBuffer) (id : Nat) : Bool :=
+  (t.getNode? id).any (·.requiresGrad)
+
+/--
+The node with value `value` of an operation on the nodes `parents`, read from the tape without
+extending it; the entry that records the operation appends it. This is the one constructor of CUDA
+nodes with parents.
+
+The parent at position `k` needs a contribution when `k` is not in `detached` (a detached parent,
+such as a sample or a teacher, is read and receives nothing) and its node requires a gradient.
+These flags are fixed when the node is recorded, as a node's flag never changes, and the node
+requires a gradient when one of them is set. Its backward checks the cotangent against the value's
+shape and runs `pullback` on the cotangent's buffer with the flags, one per position, so a pullback
+computes only the contributions of flagged positions (PyTorch's `ctx.needs_input_grad`), and drops
+any contribution it returns at another position. The reverse sweeps drop a contribution to a parent
+that requires no gradient too (`Tape.addGradDense`, `addSparseGrad`), so the gradients of every
+sweep are those of a pullback that returns all of them; only the work differs.
+-/
+@[inline] def node (t : Tape SomeBuffer) (name : String) (value : SomeBuffer) (parents : Array Nat)
+    (pullback : Buffer → Array Bool → Result (Array (Nat × SomeBuffer)))
+    (detached : List Nat := []) (ownsValue : Bool := true)
+    (workspace : Array SomeBuffer := #[]) : Node SomeBuffer :=
+  let flags := parents.mapIdx fun k id => !detached.contains k && needsGrad t id
+  { name := some name
+    value
+    ownsValue
+    requiresGrad := flags.any id
+    parents
+    workspace
+    backward := fun dLdyAny => do
+      let dLdy ← dLdyAny.validateAt value.shape
+      let contributions ← pullback dLdy.buffer flags
+      pure (contributions.filter fun c => flags[c.1]?.getD false) }
+
+/-- The contributions `(k, s, f)` of `parts` at the positions `k` that `flags` sets, each the
+buffer `f ()` at the shape `s`; `f` runs only at a flagged position. -/
+@[inline] def pick (flags : Array Bool) (parts : Array (Nat × Shape × (Unit → Buffer))) :
+    Array (Nat × SomeBuffer) :=
+  parts.filterMap fun (k, s, f) =>
+    if flags[k]?.getD false then some (k, { shape := s, buffer := f () }) else none
+
+/-- The flags of a node's positions as the bits of a word, position `k` at bit `k`: the output mask
+of a native backward call that returns several gradients and computes only the masked ones (an
+unmasked one is an empty buffer). -/
+def mask (flags : Array Bool) : UInt32 :=
+  flags.foldr (fun flag m => (m <<< 1) ||| (if flag then 1 else 0)) 0
+
+/-- The contributions `(k, s, g)` of `gradients` at the positions `k` that `flags` sets, the buffer
+`g` at the shape `s`: the gradients of a native call that computed them together, under `mask`. -/
+@[inline] def keep (flags : Array Bool) (gradients : Array (Nat × Shape × Buffer)) :
+    Array (Nat × SomeBuffer) :=
+  gradients.filterMap fun (k, s, g) =>
+    if flags[k]?.getD false then some (k, { shape := s, buffer := g }) else none
+
 /--
 The node of a unary op on the node `xId`, read from the tape without extending it; the entry that
 records the op appends it.
@@ -174,18 +241,23 @@ the input requires gradients, so constant subexpressions do not execute their ba
     (ownsValue : Bool := true) :
     Result (Node SomeBuffer) := do
   let x ← requireValue (t := t) xId σ
-  let y := forward x
-  let node : Node SomeBuffer :=
-    { name := some opName
-      value := { shape := τ, buffer := y }
-      ownsValue := ownsValue
-      requiresGrad := (t.getNode? xId).any (·.requiresGrad)
-      parents := #[xId]
-      backward := fun dLdyAny => do
-        let dLdy ← dLdyAny.validateAt τ
-        let dx := backward x dLdy.buffer
-        pure #[(0, { shape := σ, buffer := dx })] }
-  pure node
+  pure <| node t opName { shape := τ, buffer := forward x } #[xId] (ownsValue := ownsValue)
+    fun g _ => pure #[(0, { shape := σ, buffer := backward x g })]
+
+/-- The node of a binary op on the nodes `aId` and `bId` whose pullback gets the inputs, the
+upstream gradient and the flags of the two positions (`node`), for a VJP whose two parts share a
+native call; `binary` is the one with separate parts. -/
+@[inline] def binaryWith
+    (t : Tape SomeBuffer) (opName : String) (aId bId : Nat) (σ₁ σ₂ τ : Shape)
+    (forward : Buffer → Buffer → Buffer)
+    (backward : Buffer → Buffer → Buffer → Array Bool → Array (Nat × SomeBuffer)) :
+    Result (Node SomeBuffer) := do
+  let a ← requireValue (t := t) aId σ₁
+  let b ← requireValue (t := t) bId σ₂
+  unless Buffer.storedFormat a == Buffer.storedFormat b do
+    throw "autograd: binary operands have different dtypes"
+  pure <| node t opName { shape := τ, buffer := forward a b } #[aId, bId] fun g flags =>
+    pure (backward a b g flags)
 
 /--
 The node of a binary op on the nodes `aId` and `bId`, read from the tape without extending it; the
@@ -193,33 +265,19 @@ entry that records the op appends it.
 
 The caller supplies:
 - `forward : Buffer → Buffer → Buffer`
-- `backward : Buffer → Buffer → Buffer → (Buffer × Buffer)`, the VJP, which takes the inputs `a`
-  and `b` and the upstream `dLdy` and returns `(dLda, dLdb)`
+- `da db : Buffer → Buffer → Buffer → Buffer`, the two parts of the VJP, which take the inputs `a`
+  and `b` and the upstream `dLdy` and return `dLda` and `dLdb`
 
 Shapes are passed as arguments and checked at run time. The result requires gradients if either
-input does.
+input does, and its backward runs only the part of an input that requires one (`node`).
 -/
 @[inline] def binary
     (t : Tape SomeBuffer) (opName : String) (aId bId : Nat) (σ₁ σ₂ τ : Shape)
     (forward : Buffer → Buffer → Buffer)
-    (backward : Buffer → Buffer → Buffer → (Buffer × Buffer)) :
-    Result (Node SomeBuffer) := do
-  let a ← requireValue (t := t) aId σ₁
-  let b ← requireValue (t := t) bId σ₂
-  unless Buffer.storedFormat a == Buffer.storedFormat b do
-    throw "autograd: binary operands have different dtypes"
-  let y := forward a b
-  let node : Node SomeBuffer :=
-    { name := some opName
-      value := { shape := τ, buffer := y }
-      requiresGrad :=
-        (t.getNode? aId).any (·.requiresGrad) || (t.getNode? bId).any (·.requiresGrad)
-      parents := #[aId, bId]
-      backward := fun dLdyAny => do
-        let dLdy ← dLdyAny.validateAt τ
-        let (da, db) := backward a b dLdy.buffer
-        pure #[(0, { shape := σ₁, buffer := da }), (1, { shape := σ₂, buffer := db })] }
-  pure node
+    (da db : Buffer → Buffer → Buffer → Buffer) :
+    Result (Node SomeBuffer) :=
+  binaryWith t opName aId bId σ₁ σ₂ τ forward fun a b g flags =>
+    pick flags #[(0, σ₁, fun _ => da a b g), (1, σ₂, fun _ => db a b g)]
 
 /-!
 Sparse gradients

@@ -214,6 +214,7 @@ def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
     IO (Trainer.TrainedModel inputShape outputShape) := do
   let mask := SelfSupervised.BlockMAE.hiddenMask
     (dataShape := [inputChannels, cropHeight, cropWidth]) maskBlocks maskPeriod maskOffset
+  CLI.Training.RunOptions.requireBatch exeName flags.training.toRunOptions batchSize
   if (mask.map fun hidden => if hidden then (1 : Nat) else 0).sum == 0 then
     throw <| IO.userError s!"{exeName}: the configured mask hides no reconstruction coordinates"
   RealData.cifar10.requireFiles exeName flags.data

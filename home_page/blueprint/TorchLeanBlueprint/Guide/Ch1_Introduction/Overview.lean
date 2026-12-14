@@ -452,29 +452,30 @@ propagation, the CROWN output box and the backward objective pass.
 
 ```leanOutput ovCrown
 IBP      = [-1.099108], [0.227352]
-CROWN    = [-1.099108], [0.227352]
-backward = [-1.099108], [0.227352]
+CROWN    = [-0.958370], [0.227352]
+backward = [-0.958370], [0.227352]
 ```
 
 The objective `obj` has one coefficient, equal to one, so the backward pass bounds the network
 output itself. In a classifier, a vector of coefficients could select a difference between two
 logits instead.
 
-All three passes give the same bounds here. TorchLean's
-{src "TorchLean/Verify/CROWN/Op/ExecCROWN.lean"}[CROWN pass] sweeps interval coefficients backward
-from the output to the input, rounding outward at every scalar. Sums, reshapes, permutations and
-products with a constant operand pass their coefficients on, and a node without such a rule (ReLU
-among them) bounds its coefficient by its IBP box. On this network each ReLU therefore enters the
-bound as its interval, which is why the three bounds agree. For a ReLU whose input interval
-crosses zero, the α-CROWN relaxation belongs to the forward pass, which `Op.outputBoxAlphaCROWN?`
-runs only at an ordered field whose context is exact (`LawfulContext`), and `Float` isn't one of
-them.
+The two backward passes give the same bounds here, and their lower bound is tighter than IBP's.
+TorchLean's {src "TorchLean/Verify/CROWN/Op/ExecCROWN.lean"}[CROWN pass] sweeps interval
+coefficients backward from the output to the input, rounding outward at every scalar. Sums,
+reshapes, permutations and products with a constant operand pass their coefficients on, a ReLU
+takes CROWN's chord above and its adaptive line below, and a node without such a rule bounds its
+coefficient by its IBP box. On this network each ReLU therefore enters the bound through its lines
+rather than as its interval, which is why the backward bounds are tighter. For a ReLU whose input
+interval crosses zero, the α-CROWN relaxation belongs to the forward pass, which
+`Op.outputBoxAlphaCROWN?` runs only at an ordered field whose context is exact (`LawfulContext`),
+and `Float` isn't one of them.
 
 Replacing an affine form with its enclosing interval can lose tightness, and the validity of that
 interval still depends on the arithmetic and enclosure hypotheses. There's a theorem for the
 real-valued ReLU relaxation, and {ref "motivation"}[the motivation page] proves its smallest
 instance by hand. Products of two bounded operands (`mul`, `matmul`, `scaledMatmul`) use McCormick
-planes, while softmax nodes fall back to IBP enclosures. The agreement displayed here describes
+planes, while softmax nodes fall back to IBP enclosures. The bounds displayed here describe
 this network and input box, not every graph the pass accepts.
 
 External verifiers can propose sharper bounds, and their artifacts need separate checks:

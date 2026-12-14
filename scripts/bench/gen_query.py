@@ -4,7 +4,8 @@
 The weights and biases are multiples of 1/8 from -1 to 1, drawn from a fixed linear congruential
 generator, so every run writes the same file. Each ReLU layer proposes the CROWN slope 1/2, the
 input box is [-1, 1], and each query row asks that one output stay below 10^9, so the checker
-accepts the query.
+accepts the query. The document sets "slope_bits" to null, so the checker keeps every chord slope
+exact.
 """
 
 import argparse
@@ -38,7 +39,8 @@ def query(dims):
             "input": {"lo": ["-1"] * dims[0], "hi": ["1"] * dims[0]},
             "layers": layers,
             "query": {"weights": [["1" if j == i else "0" for j in range(k)] for i in range(k)],
-                      "bias": ["-1000000000"] * k, "strict": True}}
+                      "bias": ["-1000000000"] * k, "strict": True},
+            "slope_bits": None}
 
 
 def main():

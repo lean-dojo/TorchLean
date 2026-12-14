@@ -18,6 +18,11 @@ with `L` or `N`.
 The tables are ordinary runtime data, which keeps the tokenizer deterministic and in Lean and puts
 the Unicode dependency in one small module. The BPE pre-tokenizer reads them through `isLetter`,
 `isNumber` and `isRegexWhitespace`.
+
+The `\uXXXX` escapes of JSON strings are decoded here too, for every JSON reader of the library
+(the tokenizer's `vocab.json` and the safetensors header): `hexDigitValue` reads one hexadecimal
+digit, `hex4Value` four of them, and `surrogatePair` combines a UTF-16 surrogate pair into its code
+point.
 -/
 
 @[expose] public section
@@ -283,6 +288,22 @@ def isRegexWhitespace (c : Char) : Bool :=
   | 0x2006 | 0x2007 | 0x2008 | 0x2009 | 0x200A => true
   | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => true
   | _ => false
+
+/-- The value of a hexadecimal digit of either case, given its code (a byte or a character's code
+point); `none` for any other code. -/
+def hexDigitValue (c : Nat) : Option Nat :=
+  if 48 ≤ c ∧ c ≤ 57 then some (c - 48)
+  else if 97 ≤ c ∧ c ≤ 102 then some (c - 87)
+  else if 65 ≤ c ∧ c ≤ 70 then some (c - 55)
+  else none
+
+/-- The number written by four hexadecimal digits of values `a`, `b`, `c` and `d`, most significant
+first. -/
+def hex4Value (a b c d : Nat) : Nat := ((a * 16 + b) * 16 + c) * 16 + d
+
+/-- The code point of the UTF-16 surrogate pair of high surrogate `hi` (`0xD800` to `0xDBFF`) and
+low surrogate `lo` (`0xDC00` to `0xDFFF`). -/
+def surrogatePair (hi lo : Nat) : Nat := 0x10000 + (hi - 0xD800) * 0x400 + (lo - 0xDC00)
 
 end Unicode
 end Text

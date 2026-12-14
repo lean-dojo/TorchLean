@@ -74,9 +74,14 @@ TorchLean has these producers of IR:
   one, is an operand after the node's input, with the weight in PyTorch's layout: output channels
   and then each group's input channels for a convolution, output and then input features for a
   linear map. Lean decodes and checks the artifact.
-- The ONNX adapter (`python/torchlean/onnx.py`) writes each graph input that is not an initializer
-  as an input step, in the graph's order, and refuses a graph input with an initializer default
-  unless `--bind-defaults` binds it to its default.
+- The ONNX importer (`python/torchlean/onnx.py`, [docs/ONNX.md](ONNX.md)) translates each ONNX
+  operator into `jax.lax` calls from its schema, as the StableHLO importer does, and lowers the
+  trace with the Jaxpr capture, so it shares that capture's table of operators. Shape computations
+  fold at import for the given input shapes. The graph inputs are input steps in the graph's order,
+  then each floating initializer read as data, which the document lists as `"state"`; a graph input
+  with an initializer default is refused unless `--bind-defaults` binds it to its default.
+  Pooling and matrix products are the IR's `pool` and `matmul` (`torchlean.jaxpr.ir_operator`).
+  `TorchLean.IR.Imported` loads such a document as a model whose state is the listed inputs.
 - The Jaxpr capture (`python/torchlean/jaxpr.py`) lowers static tensor computations to a typed
   artifact in a capture document. Its tensor arguments are input steps in order, each with its own
   shape and dtype. It lowers `cond`, `scan` and `while` by partial evaluation, and a `cond` or
@@ -183,8 +188,8 @@ value.
 
 The PyTorch capture in `python/torchlean/` and the Jaxpr capture (`python/torchlean/jaxpr.py`) lower
 their graphs to these steps (`_artifact.lower` in `python/torchlean/_artifact.py`). The StableHLO
-importer (`python/torchlean/stablehlo.py`) lowers through the Jaxpr capture, and the ONNX adapter
-(`python/torchlean/onnx.py`) writes typed artifacts too. All four read the facts they need from
+importer (`python/torchlean/stablehlo.py`) and the ONNX importer (`python/torchlean/onnx.py`) lower
+through the Jaxpr capture. All four read the facts they need from
 Lean's op table, `TorchLean.IR.opTable` in `TorchLean.NN.IR.Table`, which `verify ir --op-table` and
 the Python binding `op_table` return. The table holds the format name, the wire version, the flow
 version, the JSON of each element type, the codec's codes and the typed forms of the pointwise
@@ -315,7 +320,7 @@ minima the left fold's indices too (`Tensor.cummax_eq_leftFold_real`,
 covering order are the left fold's, bit for bit (`ConfiguredBinary.cummax_eq_leftFold`,
 `ConfiguredBinary.cummin_eq_leftFold`).
 
-The wire record ends with the order (wire version 20), in JSON `{"order": o}` with `o` one of
+The wire record ends with the order (wire version 21), in JSON `{"order": o}` with `o` one of
 `"leftFold"`, `"pairwise"`, `"halving"`, `{"blocked": 4}`, `{"tree": t}`, `["split", 4, inner,
 outer]`, `["stride", 4, inner, outer]` and `["reverse", order]` (`Json.reduceOrder`), the orders
 inside written the same way and `t` `null` (the start value), an entry's index or a pair `[left,
@@ -338,15 +343,16 @@ each by its codec record (`Op.encode`), and never as a name registered behind a 
 operators form one family with one shape rule, the entries of `TorchLean.IR.Pointwise.entries`,
 which carry the operator as data. It holds `neg`, `rsqrt`, `erf`, `gelu` with PyTorch's
 `approximate` mode, `div` with its `rounding_mode`, `pow`, and `clamp_min` and `clamp_max`,
-`Op.clamp` at one tensor bound below and above, which the PyTorch capture writes for
-`torch.clamp_min` and `torch.clamp_max`. Further elementwise operators of core ATen and `jax.lax`
-are `sign`, `square`, the integral roundings `floor`, `ceil`, `round` and `trunc`, `frac`, `fmod`,
-`remainder`, `exp2`, `expm1`, `log2`, `log10`, `log1p`, `tan`, the inverse trigonometric and
-hyperbolic functions, `sinh`, `cosh`, `isnan`, `isinf` and `isfinite`. The family also has the
-comparisons, the logical operators, `maximum`, `minimum`, `fmax`, `fmin`, `copysign`, `hypot`,
-`atan2`, `where`, `clamp` with tensor bounds, `lerp`, `addcmul`, `addcdiv` and `nan_to_num`. IEEE's
-square root is `Op.sqrt .unclamped`, and the captures write `torch.sqrt`, `lax.sqrt` and ONNX `Sqrt`
-as `Op.sqrt` at `.unclamped`.
+`Op.clamp` at one tensor bound below and above at `ties = closed` or, with that keyword, `ties =
+interior` or `ties = split`, which the PyTorch capture writes for `torch.clamp_min` and
+`torch.clamp_max`. Further
+elementwise operators of core ATen and `jax.lax` are `sign`, `square`, the integral roundings
+`floor`, `ceil`, `round` and `trunc`, `frac`, `fmod`, `remainder`, `exp2`, `expm1`, `log2`, `log10`,
+`log1p`, `tan`, the inverse trigonometric and hyperbolic functions, `sinh`, `cosh`, `isnan`, `isinf`
+and `isfinite`. The family also has the comparisons, the logical operators, `maximum`, `minimum`,
+`fmax`, `fmin`, `copysign`, `hypot`, `atan2`, `where`, `clamp` with tensor bounds, `lerp`,
+`addcmul`, `addcdiv` and `nan_to_num`. IEEE's square root is `Op.sqrt .unclamped`, and the captures
+write `torch.sqrt`, `lax.sqrt` and ONNX `Sqrt` as `Op.sqrt` at `.unclamped`.
 
 The operands and the result of a pointwise operator share one shape, and broadcasting is a step of
 its own, `Op.broadcast`, as for `add`. A pointwise node is the steps of its typed form
@@ -450,8 +456,8 @@ such as `x / 0 = 0`. A real result that a binary format rounds to an infinity, s
 | `div` floor | `⌊x / y⌋` (`0` at `y = 0`) | `TorchLean.divFloorSchedule` over the format's rounded operations | same | flooring division, an error at a zero divisor |
 | `pow` | `Real.rpow`, with Mathlib's value at a negative base | FloatLib `Model.pow` | C `pow` | PyTorch's `powi`, wrapping |
 | `rsqrt` | `1 / √x` (`0` at `x ≤ 0`) | `1 / sqrt x`, two correct roundings, so binary64's `rsqrt 3` is one ulp above the correctly rounded `rSqrt 3` | same | unsupported |
-| `erf` | `TorchLean.erf` | unsupported | unsupported | unsupported |
-| `gelu` none | `x Φ(x)` | unsupported | unsupported | unsupported |
+| `erf` | `TorchLean.erf` | FloatLib `Model.erf` to nearest even: correctly rounded where certified, within `u \|erf x\| + 2 η` at every finite `x` of an IEEE format | the same `Model.erf` at the binary64 or binary32 value of the word | unsupported |
+| `gelu` none | `x Φ(x)` | `Context.geluErf` in PyTorch's order over that `erf` | same | unsupported |
 | `gelu` tanh | `TorchLean.Activation.geluTanh` | `Activation.geluTanh`, FloatLib `tanh` | `Activation.geluTanh` | unsupported |
 | `atan`, `asin`, `acos` | `Real.arctan`, `arcsin`, `arccos`, the last two clamped outside `[-1, 1]` | correctly rounded | C `atan`, `asin`, `acos` | unsupported |
 | `atan2` | `InverseTrig.atan2 y x` | correctly rounded, with C99's zeros and infinities | C `atan2` | unsupported |
@@ -479,8 +485,8 @@ The unary `torch.special` functions that `TorchLean.SpecialFn` names (`erfc`, `e
 rule at the reals is `SpecialFn.real f`, and `polygamma n` (`torch.polygamma`,
 `torch.special.polygamma`, the Tensor method) as `Op.special [n] .digamma`, the derivative of order
 `n` of `digamma`. `Op.special orders f` is the partial derivative of `f` of order `orders[i]` in
-argument `i`, for a special function `f` of `orders.length` arguments. Like `erf`, it has no rule at
-any binary format, so a binary32 or binary64 run checks the graph and refuses the step at execution;
+argument `i`, for a special function `f` of `orders.length` arguments. It has no rule at any
+binary format, so a binary32 or binary64 run checks the graph and refuses the step at execution;
 binary16 and bfloat16 operands are refused at capture. The functions of two arguments (`gammainc`
 and `igamma`, `gammaincc` and `igammac`, and `zeta`) are captured the same way as `Op.special [0, 0]
 f`, from two float32 or two float64 tensors broadcast to the result's shape; operands of two dtypes,
@@ -545,9 +551,9 @@ selected PyTorch kernel.
 
 For negative `x`, `1 + tanh(inner)` subtracts nearly equal values. Errors in `tanh` can become large
 relative errors in the small GELU result, and the result becomes `-0` once `tanh(inner)` rounds to
-`-1`. This can happen well before the exact approximation would round to zero. At `x = -∞`, the IR
-returns the limiting value `-0`; a direct evaluation of `x (1 + tanh(inner))` gives NaN through `-∞
-· 0`. Binary16 and bfloat16 captures compute the formula in binary32 and round once to the result
+`-1`. This can happen well before the exact approximation would round to zero. At `x = -∞` the IR
+evaluates the formula too, so `x (1 + tanh(inner))` gives a NaN through `-∞ · 0`, as PyTorch,
+onnxruntime and the ONNX schema's formula do (the exact GELU and SiLU likewise). Binary16 and bfloat16 captures compute the formula in binary32 and round once to the result
 format. The IR does not claim bitwise agreement with the framework there.
 
 ### Mixture-of-experts routing
@@ -615,18 +621,21 @@ primitives: a median trace that requests unstable sorting is rejected.
 ### PyTorch arithmetic and activations
 
 `clamp_min(x, min)` and `clamp_max(x, max)` are the IR's `clamp_min` and `clamp_max`, `Op.clamp` at
-one tensor bound below and above with closed ties: IEEE 754-2019 maximum and minimum, with `x`
-receiving the seed where it is at or above `min` (at or below `max`) and the bound where `x` is
-below it (above it), as in PyTorch's backward. The bound is converted to the result dtype (an int32
-tensor clamped at `0.5` gives binary32), for a scalar and for a tensor bound alike, and at an
-integer type they are `Op.maximum` and `Op.minimum`. `clamp` and `clip` with one bound are the same,
-and the clamp in `cdist`'s matrix-product expansion is `Op.maximum`, with the same values. A NaN
-operand or bound gives a NaN, `clamp_min(-0.0, 0)` is `+0.0` and `clamp_max(0.0, -0.0)` is `-0.0`.
-PyTorch's kernel for a scalar bound returns the bound only where the tensor is below it and keeps
-`-0.0` there, in binary32, binary64, bfloat16 and binary16 and in both of its loops. With a tensor
-bound, its vectorized loop returns the second operand at a tie of `-0` and `+0`. The IR's `relu` is
-TorchLean's ReLU, which returns `+0.0` at `-0.0`, where eager PyTorch's `relu` returns `-0.0`, so a
-sample comparison of a ReLU at a negative zero fails.
+one tensor bound below and above: IEEE 754-2019 maximum and minimum, with the tie rule of the
+captured PyTorch (`Tensor.ClampTies`). Up to 2.13 the ties are closed, `x` receiving the seed where
+it is at or above `min` (at or below `max`) and the bound where `x` is below it (above it); since
+2.14 a number bound takes `ties = interior` and a tensor bound `ties = split`, half each at a tie
+and the whole seed to both at a NaN, as in PyTorch's backward of that version. The bound is
+converted to the result dtype (an int32 tensor clamped at `0.5` gives binary32), for a scalar and
+for a tensor bound alike, and at an integer type they are `Op.maximum` and `Op.minimum`. `clamp` and
+`clip` with one bound are the same, and the clamp in `cdist`'s matrix-product expansion is
+`Op.maximum`, with the same values. A NaN operand or bound gives a NaN, `clamp_min(-0.0, 0)` is
+`+0.0` and `clamp_max(0.0, -0.0)` is `-0.0`. PyTorch's kernel for a scalar bound returns the bound
+only where the tensor is below it and keeps `-0.0` there, in binary32, binary64, bfloat16 and
+binary16 and in both of its loops. With a tensor bound, its vectorized loop returns the second
+operand at a tie of `-0` and `+0`. The IR's `relu` is TorchLean's ReLU, which returns `+0.0` at
+`-0.0`, where eager PyTorch's `relu` returns `-0.0`, so a sample comparison of a ReLU at a negative
+zero fails.
 
 Binary16 and bfloat16 products and quotients compute in binary32 and round once to the result dtype
 when an operand supplies one element to the whole output. Such an operand is a Python scalar, a
@@ -709,22 +718,32 @@ the width or more, a negative one among them, shifts every bit out. PyTorch docu
 as undefined, and its CPU kernels compute these values. Integer `add`, `sub` and `mul` wrap modulo
 `2 ^ width`, as ATen's integer kernels do.
 
-`clamp`, `clip` and `hardtanh` with two bounds are the IR's `clamp`, `Op.clamp` at tensor bounds,
-`minimum (maximum x lo) hi`. Its pullback sends the seed to `x` on the closed interval `[lo, hi]`
-for `clamp` and `clip`, as `clamp_backward` does, and strictly inside it for `hardtanh`, the entry
-with `ties = interior`, as `hardtanh_backward` does, and the rest of it to the bounds. For `clamp`
-and `clip` the bounds receive it as from `clamp_backward_min_max`, except at `x < lo = hi`, where
-the lower bound receives it and PyTorch gives it to neither. With only a lower bound they are
-`Op.maximum` and with only an upper bound `Op.minimum`. `elu`, `selu` and `celu` are `Op.elu` at
-frozen `alpha`, `scale` and `input_scale`, `x * scale` where `x > 0` and else `expm1 (x *
-input_scale) * (alpha * scale)`, the kernel's selection. `selu` is at ATen's `SELU_ALPHA` and
-`SELU_SCALE`, and `celu(x, alpha)` at `alpha`, `1` and `1 / alpha`, the quotient in binary64.
-`softplus` is `Op.softplus` at its linear tail and frozen `beta` and `threshold`, `x` where `x *
-beta > threshold` and else `x + log1p (exp (-(x * beta))) / beta` where `x * beta > 0` and `log1p
-(exp (x * beta)) / beta` elsewhere, the documented `log (1 + exp (beta * x)) / beta` with its
-reversion to the linear function above the threshold; its slope below the threshold at `beta = 0` is
-`0`, where PyTorch's is `1 / 2`. Binary16 and bfloat16 are computed in binary32, as in their
-kernels.
+`clamp`, `clip`, `hardtanh` and `relu6` with two bounds are the IR's `clamp`, `Op.clamp` at tensor
+bounds, `minimum (maximum x lo) hi`. Its pullback sends the seed to `x` strictly inside the bounds
+for `hardtanh` and `relu6`, the entry with `ties = interior`, as `hardtanh_backward` does at every
+version, and the rest of it to the bounds. At a NaN input `ties = interior` gives the input `0`,
+PyTorch's value since 2.16; up to 2.15 PyTorch's CPU `hardtanh_backward` gives the seed in its
+scalar loop and `0` in its vectorized loop, so there its gradient at a NaN depends on the entry's
+position and the length. For `clamp` and `clip` the capture takes the rule of the
+captured PyTorch version (`Tensor.ClampTies`). Up to 2.13 it is `ties = closed`, the seed to `x` on
+`[lo, hi]` as `clamp_backward` gives it, and the bounds receive it as from `clamp_backward_min_max`,
+except at `x < lo = hi`, where the lower bound receives it and PyTorch gives it to neither, and with
+a NaN `x` or `lo`, where 2.13's upper bound receives it if `hi < x` or `hi < lo` and `ties =
+closed`'s does not. Since 2.14 number bounds take `ties = interior` and tensor bounds `ties =
+split`, PyTorch's rules: at `split` an ordinary tie (`x = lo < hi` or `x = hi > lo`) gives `x` and
+the bound half each, `x = lo = hi` gives `x` the seed, `x < lo = hi` the lower bound, and a NaN
+operand gives `x` the seed unless `x < lo` or `x > hi` holds: at `x` beyond one bound with the
+other NaN, such as `(x, lo, hi) = (2, NaN, 1)`, no operand receives it, and at a NaN `x` with
+`lo > hi` the upper bound receives it with `x`. With one bound they are the IR's `clamp_min` and `clamp_max` of `docs/PYTORCH.md`
+("Conversions, scalar operands and clamp bounds"). `elu`, `selu` and `celu` are `Op.elu` at frozen
+`alpha`, `scale` and `input_scale`, `x * scale` where `x > 0` and else `expm1 (x * input_scale) *
+(alpha * scale)`, the kernel's selection. `selu` is at ATen's `SELU_ALPHA` and `SELU_SCALE`, and
+`celu(x, alpha)` at `alpha`, `1` and `1 / alpha`, the quotient in binary64. `softplus` is
+`Op.softplus` at its linear tail and frozen `beta` and `threshold`, `x` where `x * beta > threshold`
+and else `x + log1p (exp (-(x * beta))) / beta` where `x * beta > 0` and `log1p (exp (x * beta)) /
+beta` elsewhere, the documented `log (1 + exp (beta * x)) / beta` with its reversion to the linear
+function above the threshold; its slope below the threshold at `beta = 0` is `0`, where PyTorch's is
+`1 / 2`. Binary16 and bfloat16 are computed in binary32, as in their kernels.
 
 ### PyTorch reductions, normalization and attention
 
@@ -821,8 +840,9 @@ Binary16 and bfloat16 `pow`, `rsqrt`, `erf`, contractions and convolutions are c
 and rounded once, as XLA computes them. On 8192 samples per operator and format, the IR returns
 XLA's words for every binary16 `pow` and `rsqrt` sample and every bfloat16 `rsqrt` sample. It
 returns them for 8191 bfloat16 `pow` samples: XLA's result is its own binary32 power rounded once,
-and FloatLib's binary32 power differs from it. The IR has no binary `erf`, so a graph using it does
-not execute.
+and FloatLib's binary32 power differs from it. The IR's binary `erf` is FloatLib's `Model.erf`
+(correctly rounded where an enclosure certifies it, within `u |erf x| + 2 η` everywhere else), and
+XLA's is its own approximation, so the two can differ in the last places.
 
 `integer_pow` becomes the products XLA computes, square-and-multiply in JAX's order with a final
 division for a negative exponent. On 4096 samples, XLA's `integer_pow` for the exponents 3, 5, 7 and
@@ -1817,6 +1837,21 @@ forward (`IR.lowerForward_eq_ok`), typed casts, the step rules of typed programs
 propagation for verification. Separately, `GraphData` lowers to the autograd tape, and that typed
 lowering does not make every `IR` node differentiable. [Adding an operator](#adding-an-operator)
 lists what a new operator needs before such claims cover it.
+
+### The recorded typed graph
+
+`IR.OpGraph K σ ps` is indexed by `ps : SnocList Port`, the ports of its values from the input on
+(`TorchLean/Tensor/SnocList.lean`). A step appends its outputs with `SnocList.append` and a
+constant appends one port with `SnocList.snoc`, so the index of a graph of `k` values is `k` cells
+and no step copies the ports before it. The recorder's state (`IR.RecordState`) keeps the same
+ports in an array, `portArray`, with a proof that both list the same ports, and reads an operand's
+port there by position. On one core, recording a chain of 32,000 `tanh` operators on a vector of
+16 entries takes 0.02 s and the process peaks at 95 MiB; with the list index, which every step
+copied, it took 26.6 s and 15,756 MiB (the two measured back to back on one machine). Values,
+arguments and outputs read the index as the list `ps.toList`, so
+`OpGraph.eval_toLoweredGraph`, `OpGraph.run_toLoweredGraph_ok` and `IR.lowerForward_eq_ok` say
+what they said with `ps.toList` in place of `ps`. Code that read `st.ports` as a list reads
+`st.ports.toList`, or `st.portArray` for positions.
 
 ### Proving properties across a program
 

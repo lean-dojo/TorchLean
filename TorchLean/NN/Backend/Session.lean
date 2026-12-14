@@ -258,7 +258,7 @@ variable [Context α] [Op.Capabilities α]
 output is the appended node `t.size`. -/
 theorem recordApply_eq_recordCPU {s : Session α} {sh : Shape} {ins rest : List Port}
     {name : String} {op : Op ins (.value sh :: rest)}
-    {args : Port.Args (fun _ => Nat) (Tensor α ·) ins} :
+    {args : Tape.Args (Tensor α ·) ins} :
     s.recordApply name op args = s.recordCPU fun t =>
       match Tape.apply t name op args with
       | Except.ok (t', o) => (t', Except.ok (t.size, o.2))
@@ -266,6 +266,7 @@ theorem recordApply_eq_recordCPU {s : Session α} {sh : Shape} {ins rest : List 
   unfold recordApply
   congr 1
   funext t
+  rw [Tape.applyKeep_eq]
   cases h : Tape.apply t name op args with
   | error e => rfl
   | ok r =>
@@ -294,12 +295,12 @@ runs `checks`, records `op` on the CPU tape with `s.recordApply` and returns its
 of the session (`Session.outputs`). -/
 theorem recordSelected_of_reference_cpu {s : Session α} {ins outs : List Port} {name : String}
     {c : Backend.KernelCapsule} {op : Op ins outs}
-    {args : Port.Args (TensorRef α) (Tensor α ·) ins} {checks : IO Unit}
+    {args : Session.Args α ins} {checks : IO Unit}
     (hprovider : c.provider = .reference) (hdevice : c.device = .cpu) :
     s.recordSelected name c op args checks = (do
       checks
       let ids ← s.recordApply name op (Args.cpu ins args)
-      s.outputs outs ids : IO (Port.Outs (TensorRef α) outs)) := by
+      s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold recordSelected
   rw [runsOnCUDA_eq_ok_false_iff.mpr ⟨hprovider, hdevice⟩, IO.ofExcept_ok, pure_bind]
   rfl
@@ -310,7 +311,7 @@ records the entry on the CUDA tape and returns its outputs as outputs of the ses
 (`Session.outputs`). -/
 theorem recordSelected_of_cuda {s : Session α} {ins outs : List Port} {name : String}
     {c : Backend.KernelCapsule} {op : Op ins outs}
-    {args : Port.Args (TensorRef α) (Tensor α ·) ins} {checks : IO Unit}
+    {args : Session.Args α ins} {checks : IO Unit}
     (hprovider : c.provider = .libTorch ∨ c.provider = .torchLean) (hdevice : c.device = .cuda) :
     s.recordSelected name c op args checks = (do
       let kernel ← s.cudaEntry c op
@@ -318,7 +319,7 @@ theorem recordSelected_of_cuda {s : Session α} {ins outs : List Port} {name : S
       let parents ← Args.cuda ins args
       let ids ← s.recordCUDAIO fun tape =>
         kernel.record tape name (TensorTransfer.dtype (α := α)) parents
-      s.outputs outs ids : IO (Port.Outs (TensorRef α) outs)) := by
+      s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold recordSelected
   rw [runsOnCUDA_eq_ok_true_iff.mpr ⟨hprovider, hdevice⟩, IO.ofExcept_ok, pure_bind]
   rfl
@@ -327,10 +328,11 @@ theorem recordSelected_of_cuda {s : Session α} {ins outs : List Port} {name : S
 `IO.userError e`. -/
 theorem recordSelected_of_runsOnCUDA_eq_error {s : Session α} {ins outs : List Port}
     {name : String} {c : Backend.KernelCapsule} {op : Op ins outs}
-    {args : Port.Args (TensorRef α) (Tensor α ·) ins} {checks : IO Unit} {e : String}
+    {args : Session.Args α ins} {checks : IO Unit} {e : String}
     (h : runsOnCUDA (Op.encode ⟨ins, outs, op⟩).tag c = .error e) :
     s.recordSelected name c op args checks = throw (IO.userError e) := by
   unfold recordSelected
+  rw [Op.encode_tag] at h
   rw [h, IO.ofExcept_error, EIO.throw_bind]
   rfl
 
@@ -338,13 +340,13 @@ theorem recordSelected_of_runsOnCUDA_eq_error {s : Session α} {ins outs : List 
 `s.apply name op args` validates the references, selects the capsule of `op`, records `op` on the
 CPU tape with `s.recordApply` and returns its outputs as outputs of the session. -/
 theorem apply_of_cpu {s : Session α} {ins outs : List Port} {name : String} {op : Op ins outs}
-    {args : Port.Args (TensorRef α) (Tensor α ·) ins}
+    {args : Session.Args α ins}
     (hbackend : s.options.backend = .maintained .cpu) (hoperators : s.operators? = none) :
     s.apply name op args = (do
       s.validateRefIdentities (Args.identities ins args)
       let _ ← s.selectedCapsule op
       let ids ← s.recordApply name op (Args.cpu ins args)
-      s.outputs outs ids : IO (Port.Outs (TensorRef α) outs)) := by
+      s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold apply
   simp only [hoperators]
   congr 1
@@ -358,7 +360,7 @@ theorem apply_of_cpu {s : Session α} {ins outs : List Port} {name : String} {op
 `s.apply name op args` validates the references, selects the capsule of `op`, takes its CUDA
 entry, records the entry on the CUDA tape and returns its outputs as outputs of the session. -/
 theorem apply_of_cuda {s : Session α} {ins outs : List Port} {name : String} {op : Op ins outs}
-    {args : Port.Args (TensorRef α) (Tensor α ·) ins}
+    {args : Session.Args α ins}
     (hbackend : s.options.backend = .maintained .cuda) (hoperators : s.operators? = none) :
     s.apply name op args = (do
       s.validateRefIdentities (Args.identities ins args)
@@ -367,7 +369,7 @@ theorem apply_of_cuda {s : Session α} {ins outs : List Port} {name : String} {o
       let parents ← Args.cuda ins args
       let ids ← s.recordCUDAIO fun tape =>
         kernel.record tape name (TensorTransfer.dtype (α := α)) parents
-      s.outputs outs ids : IO (Port.Outs (TensorRef α) outs)) := by
+      s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold apply
   simp only [hoperators]
   congr 1
@@ -384,7 +386,7 @@ of `op := operator key`, takes the draw (`advanceRandomKey`), records `op` on th
 `s.recordApply` and returns its outputs as outputs of the session. -/
 theorem applyRandom_of_cpu {s : Session α} {ins outs : List Port} {name : String}
     {operator : UInt64 → Op ins outs} {seed : Nat}
-    {args : Port.Args (TensorRef α) (Tensor α ·) ins}
+    {args : Session.Args α ins}
     (hbackend : s.options.backend = .maintained .cpu) :
     s.applyRandom name operator seed args = (do
       s.validateRefIdentities (Args.identities ins args)
@@ -393,7 +395,7 @@ theorem applyRandom_of_cpu {s : Session α} {ins outs : List Port} {name : Strin
       let _ ← s.selectedCapsule op
       s.advanceRandomKey
       let ids ← s.recordApply name op (Args.cpu ins args)
-      s.outputs outs ids : IO (Port.Outs (TensorRef α) outs)) := by
+      s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold applyRandom
   have hne : s.options.isCUDA = false := by
     show (s.options.device == .cuda) = false
@@ -415,7 +417,7 @@ tape, selects the capsule of `op := operator key`, takes its CUDA entry, takes t
 session. -/
 theorem applyRandom_of_cuda {s : Session α} {ins outs : List Port} {name : String}
     {operator : UInt64 → Op ins outs} {seed : Nat}
-    {args : Port.Args (TensorRef α) (Tensor α ·) ins}
+    {args : Session.Args α ins}
     (hbackend : s.options.backend = .maintained .cuda) :
     s.applyRandom name operator seed args = (do
       s.validateRefIdentities (Args.identities ins args)
@@ -428,7 +430,7 @@ theorem applyRandom_of_cuda {s : Session α} {ins outs : List Port} {name : Stri
       let parents ← Args.cuda ins args
       let ids ← s.recordCUDAIO fun tape =>
         kernel.record tape name (TensorTransfer.dtype (α := α)) parents
-      s.outputs outs ids : IO (Port.Outs (TensorRef α) outs)) := by
+      s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold applyRandom
   have hcuda : s.options.isCUDA = true := by
     show (s.options.device == .cuda) = true

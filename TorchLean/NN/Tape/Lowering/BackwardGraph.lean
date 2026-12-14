@@ -43,7 +43,7 @@ the proved tape model.
 -/
 theorem backwardDenseFrom_toTape {α : Type} {Δ : Type}
     [Storage α] [Add α]
-    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss)
     (x : TensorPack α Γ)
     (d0 : Δ) (seed : TensorPack α (Γ ++ ss)) :
     Tape.backwardDenseFrom
@@ -67,7 +67,7 @@ theorem backwardDenseFrom_toTape {α : Type} {Δ : Type}
         simpa [hprev] using
           toTape_ctx_eq_eval (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev) g x d0
       have hsize : tPrev.nodes.size = (Γ ++ ssPrev).length := by
-        simpa [hprev] using
+        simpa [hprev, SnocList.length_toList] using
           toTape_nodes_size (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev) g x d0
       have hreq : ∀ i (hi : i < tPrev.nodes.size), (tPrev.nodes[i]'hi).requiresGrad = true := by
         simpa [hprev] using
@@ -87,22 +87,22 @@ theorem backwardDenseFrom_toTape {α : Type} {Δ : Type}
         simpa [hprev] using ih s
       -- The lowered `snoc` graph is the prefix tape plus one lowered node.
       have hTape :
-          (toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev ++ [τ])
+          (toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ssPrev.snoc τ)
             (.snoc (ss := ssPrev) (τ := τ) g node) x d0).1 =
             (tPrev.addNode (NodeData.toNode (α := α) (some "typed-graph") node ctxPrev d0)).1 := by
         simp [toTape, hprev]
       -- Split the seed into its prefix and its last entry, then apply the generic `snoc` step.
       have hseed :
-          TensorPack.erase (α := α) (ss := Γ ++ (ssPrev ++ [τ]))
+          TensorPack.erase (α := α) (ss := Γ ++ (ssPrev.snoc τ))
               seed =
             TensorPack.erase (α := α) (ss := (Γ ++ ssPrev) ++ [τ])
               (Pack.snoc (ss := Γ ++ ssPrev) (τ := τ)
                 (Pack.unsnoc (ss := Γ ++ ssPrev) (τ := τ)
                   (Pack.cast
-                    (h := (List.append_assoc Γ ssPrev [τ]).symm) seed)).1
+                    (h := (SnocList.append_toList_snoc Γ ssPrev τ).symm) seed)).1
                 (Pack.unsnoc (ss := Γ ++ ssPrev) (τ := τ)
                   (Pack.cast
-                    (h := (List.append_assoc Γ ssPrev [τ]).symm) seed)).2) := by
+                    (h := (SnocList.append_toList_snoc Γ ssPrev τ).symm) seed)).2) := by
         rw [Pack.snoc_unsnoc,
           TensorPack.erase_cast]
       rw [hTape, hseed, hctx]

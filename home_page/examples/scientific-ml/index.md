@@ -187,6 +187,36 @@ predicted final field with the held-out target.
 These measurements evaluate the trained FNO. The PINN checks below concern separate residual
 expressions and datasets, so they don't certify this FNO training run.
 
+## DeepONet
+
+A deep operator network (Lu, Jin, Pang, Zhang and Karniadakis, 2021) learns an operator $$G$$ from
+samples $$(u, y, G(u)(y))$$: the input function $$u$$ read at fixed sensor points, a query point $$y$$
+and the output function's value there. A branch network maps the sensor values to features
+$$b_k(u)$$, a trunk network maps the query point to features $$t_k(y)$$, and the prediction is
+
+$$
+G(u)(y) \approx \sum_{k < p} b_k(u)\, t_k(y) + b_0.
+$$
+
+`nn.deepONet branch trunk` takes the two networks as any models of the right shapes and reads a
+batch `[rows, sensors + coordinates]`, each row the sensor values of one sample followed by its
+query point. The inner products of all rows are one batched matrix product, and with `outputs`
+channels the branch gives one block of features per channel against the shared trunk, as DeepXDE's
+`split_branch` strategy does. The model is an ordinary `nn.Sequential`, so `Trainer.create` trains
+it on the CPU or the GPU. For the antiderivative operator, with 100 sensor values of $$u$$ and one
+coordinate:
+
+```lean
+def model : nn.Builder (nn.Sequential [64, 100 + 1] [64, 1]) := do
+  let branch ← nn.mlp 100 40 { hiddenWidths := [40] } (batchShape := [64])
+  let trunk ← nn.Sequential![nn.mlp 1 40 { hiddenWidths := [40] } (batchShape := [64]),
+    nn.op .relu]
+  pure (nn.deepONet branch trunk)
+```
+
+The test `TorchLeanTest.Models.EncoderDecoder` trains a DeepONet on the antiderivatives of
+$$a \sin(\pi x) + c \cos(\pi x)$$ at 8 sensors.
+
 ## A PINN for a Poisson Problem
 
 The second example trains from an equation rather than from simulated solution pairs. The problem
@@ -219,14 +249,18 @@ scripts/lake.sh -Kcuda=false exe torchlean pinn 1
 ```
 
 That's a one-step runtime check. Omit `1` for the example's 1,500-step training run (the count is a
-positional argument, not a `--steps` flag). The command prints the initial and final residual
-objective, intermediate losses every 50 steps, and predictions beside the exact solution.
+positional argument, not a `--steps` flag). On the GPU, in a CUDA build:
+`scripts/lake.sh -Kcuda=true exe torchlean pinn 1 --device cuda`. The command prints the initial
+and final residual objective, intermediate losses every 50 steps, and predictions beside the exact
+solution.
 
-`autograd.Model.derivative` computes coordinate derivatives, and passing the same direction twice
-computes the second derivative used by the residual. `autograd.Model.derivativeBackward` pulls the
-cotangent $r_i/5$ back through that second derivative to the model parameters, `autograd.Model.vjp`
-pulls $b_j/2$ back through the field, and `nn.sgdStep` uses the resulting gradient to update the
-same typed model state.
+The objective is one program over the operators of whatever interpreter runs it.
+`autograd.Model.jetRef` with the direction one given twice records the field, its first derivative
+twice and its second derivative at the collocation points, the last of them $u_\theta''(x_i)$, so
+the second derivative is made of recorded operations too. `nn.ObjectiveModule` runs the program on
+an eager session, on the CPU or on the GPU, and its ordinary reverse pass differentiates the
+residual and the boundary terms to every parameter; plain SGD (`optim.Optimizer.sgd`) updates the
+state.
 
 These sampled residuals and prediction comparisons are diagnostics, not a uniform PDE certificate.
 For the complete example, see
@@ -306,5 +340,6 @@ contained/missed counts. With `--strict`, misses make the command fail.
 
 - [`TorchLeanExamples.Models.Operators.FNOBurgers`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Models/Operators/FNOBurgers.lean)
 - [`TorchLean.NN.Models.FNO`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/NN/Models/FNO.lean)
+- [`TorchLean.NN.Models.DeepONet`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/NN/Models/DeepONet.lean)
 - [`TorchLeanExamples/Verification/PINN`](https://github.com/lean-dojo/TorchLean/tree/main/TorchLeanExamples/Verification/PINN)
 - [`TorchLeanExamples.Verification.PINN.DatasetCheck`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Verification/PINN/DatasetCheck.lean)

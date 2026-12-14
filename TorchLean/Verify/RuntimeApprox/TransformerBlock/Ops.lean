@@ -166,30 +166,34 @@ private theorem scaledDotProductAttention_apply {n m d w : ℕ} (q : Tensor ℝ 
 /-- The forward of `Op.scaledDotProductAttention` with an optional mask, for every schedule, is
 `attention` over the keys `allowedKeys mask t` of each row `t` with the frozen scale, at each row
 and column. A row without an allowed key gives zero on both sides. -/
-theorem get2_scaledDotProductAttention_forward {n m d w : ℕ} (mask : Option (Tensor Bool [n, m]))
+theorem get2_scaledDotProductAttention_forward {n m d w : ℕ} (masking : Op.Masking)
+    (ms : Port.Values ℝ (Op.maskPorts masking [n, m]))
     (schedule : Softmax.Schedule) (q : Tensor ℝ [n, d]) (k : Tensor ℝ [m, d])
     (v : Tensor ℝ [m, w]) (τ : Tensor ℝ []) (t : Fin n) (c : Fin w) :
     get2
         (((Op.scaledDotProductAttention (batch := []) (rows := n) (keys := m)
         (depth := d) (width := w)
-        mask schedule).rule? (α := ℝ) |>.get rfl).forward (q, k, v, τ, ())).1 t c =
-      attention τ.item (allowedKeys mask t) (fun i => get2 q t i) (fun j i => get2 k j i)
+        masking schedule).rule? (α := ℝ) |>.get rfl).forward (q, k, v, τ, ms)).1 t c =
+      attention τ.item (allowedKeys (Op.maskOf masking ms) t) (fun i => get2 q t i)
+        (fun j i => get2 k j i)
         (fun j c => get2 v j c) c :=
-  scaledDotProductAttention_apply q k v τ.item mask schedule t c
+  scaledDotProductAttention_apply q k v τ.item (Op.maskOf masking ms) schedule t c
 
 /-- Head `z` of `heads`, token `t` attending over `allowedKeys mask t`, is the forward of
 `Op.scaledDotProductAttention` with that optional mask on the slices `q z`, `k z` and `v z` of head
 `z`, for every schedule. -/
-theorem heads_eq_scaledDotProductAttention_forward {n h e : ℕ} (mask : Option (Tensor Bool [n, n]))
+theorem heads_eq_scaledDotProductAttention_forward {n h e : ℕ} (masking : Op.Masking)
+    (ms : Port.Values ℝ (Op.maskPorts masking [n, n]))
     (schedule : Softmax.Schedule) (q k v : Fin h → Tensor ℝ [n, e]) (τ : Tensor ℝ [])
     (t : Fin n) (z : Fin h) (c : Fin e) :
-    heads τ.item (allowedKeys mask) (fun t p => get2 (q p.1) t p.2) (fun j p => get2 (k p.1) j p.2)
+    heads τ.item (allowedKeys (Op.maskOf masking ms)) (fun t p => get2 (q p.1) t p.2)
+        (fun j p => get2 (k p.1) j p.2)
         (fun j p => get2 (v p.1) j p.2) t (z, c) =
       get2
           (((Op.scaledDotProductAttention (batch := []) (rows := n) (keys := n)
           (depth := e) (width := e)
-        mask schedule).rule? (α := ℝ) |>.get rfl).forward (q z, k z, v z, τ, ())).1 t c :=
-  (get2_scaledDotProductAttention_forward mask schedule (q z) (k z) (v z) τ t c).symm
+        masking schedule).rule? (α := ℝ) |>.get rfl).forward (q z, k z, v z, τ, ms)).1 t c :=
+  (get2_scaledDotProductAttention_forward masking ms schedule (q z) (k z) (v z) τ t c).symm
 
 section Generic
 
@@ -373,14 +377,17 @@ private theorem scaledDotProductAttention_apply_heads {h n m d w : ℕ} (q : Ten
     exact scaledDotProductAttention_twoPass_apply_heads q k v s mask z t c
 
 private theorem scaledDotProductAttention_forward_apply_heads {h n m d w : ℕ}
-    (mask : Option (Tensor Bool [n, m])) (schedule : Softmax.Schedule) (q : Tensor ℝ [h, n, d])
+    (masking : Op.Masking)
+    (ms : Port.Values ℝ (Op.maskPorts masking [n, m])) (schedule : Softmax.Schedule)
+    (q : Tensor ℝ [h, n, d])
     (k : Tensor ℝ [h, m, d]) (v : Tensor ℝ [h, m, w]) (τ : Tensor ℝ []) (z : Fin h) (t : Fin n)
     (c : Fin w) :
     (((Op.scaledDotProductAttention (batch := [h]) (rows := n) (keys := m) (depth := d) (width := w)
-        mask schedule).rule? (α := ℝ) |>.get rfl).forward (q, k, v, τ, ())).1 (z, t, c, ()) =
-      attention τ.item (allowedKeys mask t) (fun i => q (z, t, i, ())) (fun j i => k (z, j, i, ()))
+        masking schedule).rule? (α := ℝ) |>.get rfl).forward (q, k, v, τ, ms)).1 (z, t, c, ()) =
+      attention τ.item (allowedKeys (Op.maskOf masking ms) t) (fun i => q (z, t, i, ()))
+        (fun j i => k (z, j, i, ()))
         (fun j c => v (z, j, c, ())) c :=
-  scaledDotProductAttention_apply_heads q k v τ.item mask schedule z t c
+  scaledDotProductAttention_apply_heads q k v τ.item (Op.maskOf masking ms) schedule z t c
 
 private theorem get2_linear_forward_eq_sum {n d m : ℕ} (W : Tensor ℝ [m, d]) (b : Tensor ℝ [m])
     (x : Tensor ℝ [n, d]) (t : Fin n) (c : Fin m) :
@@ -406,7 +413,9 @@ theorem block_eq_forward {n d h e f : ℕ} (hd : d > 0) (hlead : n = Shape.size 
     (hmerge : Shape.size [n, h, e] = Shape.size [n, h * e])
     (act : ℝ → ℝ) (σ : Op [.value [n, f]] [.value [n, f]]) (hσ : (σ.rule? (α := ℝ)).isSome)
     (hact : ∀ y t c, get2 ((σ.rule?.get hσ).forward (y, ())).1 t c = act (get2 y t c))
-    (mask : Option (Tensor Bool [n, n])) (schedule : Softmax.Schedule) (x : Tensor ℝ [n, d])
+    (masking : Op.Masking)
+    (ms : Port.Values ℝ (Op.maskPorts masking [n, n])) (schedule : Softmax.Schedule)
+    (x : Tensor ℝ [n, d])
     (γ1 β1 γ2 β2 bo b2 : Tensor ℝ [d])
     (ε τ : Tensor ℝ []) (Wq Wk Wv : Tensor ℝ [h * e, d]) (bq bk bv : Tensor ℝ [h * e])
     (Wo : Tensor ℝ [d, h * e]) (W1 : Tensor ℝ [f, d]) (b1 : Tensor ℝ [f])
@@ -423,8 +432,8 @@ theorem block_eq_forward {n d h e f : ℕ} (hd : d > 0) (hlead : n = Shape.size 
     let o : Tensor ℝ [h, n, e] :=
       (((Op.scaledDotProductAttention (batch := [h]) (rows := n) (keys := n)
           (depth := e) (width := e)
-        mask schedule).rule? (α := ℝ) |>.get rfl).forward
-          (split Wq bq, split Wk bk, split Wv bv, τ, ())).1
+        masking schedule).rule? (α := ℝ) |>.get rfl).forward
+          (split Wq bq, split Wk bk, split Wv bv, τ, ms)).1
     let m : Tensor ℝ [n, h * e] :=
       (((Op.reshape hmerge).rule? (α := ℝ) |>.get rfl).forward
         ((((Op.permute (Shape.adjacentSwap [h, n, e] 0) [n, h, e] hfrom).rule?
@@ -447,7 +456,7 @@ theorem block_eq_forward {n d h e f : ℕ} (hd : d > 0) (hlead : n = Shape.size 
           γ2 := Tensor.getScalar γ2, β2 := Tensor.getScalar β2
           w1 := fun j c => get2 W1 c j, b1 := Tensor.getScalar b1
           w2 := fun c j => get2 W2 j c, b2 := Tensor.getScalar b2 }
-        ε.item τ.item (allowedKeys mask) (fun t j => get2 x t j) t i =
+        ε.item τ.item (allowedKeys (Op.maskOf masking ms)) (fun t j => get2 x t j) t i =
       get2 (((Op.add (s := [n, d])).rule? (α := ℝ) |>.get rfl).forward
         (s, (((Op.linear (lead := [n]) (inDim := f) (outDim := d)).rule? (α := ℝ)
           |>.get rfl).forward (W2, b2, g, ())).1, ())).1 t i := by
@@ -460,10 +469,10 @@ theorem block_eq_forward {n d h e f : ℕ} (hd : d > 0) (hlead : n = Shape.size 
         ∑ j, get2 (norm x γ1 β1) t j * get2 W (finProdFinEquiv (z, c)) j :=
     fun W b z t c =>
       (split_forward_apply _ hsplit hto z t c).trans (get2_linear_forward_eq_sum W b _ t _)
-  have ho : ∀ z t c, o (z, t, c, ()) = attention τ.item (allowedKeys mask t)
+  have ho : ∀ z t c, o (z, t, c, ()) = attention τ.item (allowedKeys (Op.maskOf masking ms) t)
       (fun i => split Wq bq (z, t, i, ())) (fun j i => split Wk bk (z, j, i, ()))
       (fun j c => split Wv bv (z, j, c, ())) c :=
-    fun z t c => scaledDotProductAttention_forward_apply_heads mask schedule _ _ _ τ z t c
+    fun z t c => scaledDotProductAttention_forward_apply_heads masking ms schedule _ _ _ τ z t c
   have hS : ∀ t i, get2 s t i = get2 x t i + (Tensor.getScalar bo i +
       ∑ zc : Fin h × Fin e, o (zc.1, t, zc.2, ()) * get2 Wo i (finProdFinEquiv zc)) :=
     fun t i => (get2_add_forward x _ t i).trans (congrArg (get2 x t i + ·)
@@ -676,7 +685,9 @@ theorem nearest_block_eq_forward {n d h e f : ℕ} (hd : d > 0) (hlead : n = Sha
     (hσ : (σ.rule? (α := Rounded format)).isSome)
     (hact : ∀ y t c, (get2 ((σ.rule?.get hσ).forward (y, ())).1 t c).val =
       Model.roundAt format (act (get2 y t c).val))
-    (mask : Option (Tensor Bool [n, n])) (hkeys : ∀ t, (allowedKeys mask t).Nonempty)
+    (masking : Op.Masking)
+    (ms : Port.Values (Rounded format) (Op.maskPorts masking [n, n]))
+    (hkeys : ∀ t, (allowedKeys (Op.maskOf masking ms) t).Nonempty)
     (x : Tensor (Rounded format) [n, d]) (γ1 β1 γ2 β2 bo b2 : Tensor (Rounded format) [d])
     (ε τ : Tensor (Rounded format) [])
     (hε : GenericRepresentable binaryRadix (Model.fexpOf format) ε.item.val)
@@ -698,8 +709,9 @@ theorem nearest_block_eq_forward {n d h e f : ℕ} (hd : d > 0) (hlead : n = Sha
           ())).1
     let o : Tensor (Rounded format) [h, n, e] :=
       (((Op.scaledDotProductAttention (batch := [h]) (rows := n) (keys := n)
-          (depth := e) (width := e) mask .twoPass).rule? (α := Rounded format) |>.get rfl).forward
-          (split Wq bq, split Wk bk, split Wv bv, τ, ())).1
+          (depth := e) (width := e) masking .twoPass).rule? (α := Rounded format)
+          |>.get rfl).forward
+          (split Wq bq, split Wk bk, split Wv bv, τ, ms)).1
     let m : Tensor (Rounded format) [n, h * e] :=
       (((Op.reshape hmerge).rule? (α := Rounded format) |>.get rfl).forward
         ((((Op.permute (Shape.adjacentSwap [h, n, e] 0) [n, h, e] hfrom).rule?
@@ -724,7 +736,8 @@ theorem nearest_block_eq_forward {n d h e f : ℕ} (hd : d > 0) (hlead : n = Sha
           γ2 := fun j => (getScalar γ2 j).val, β2 := fun j => (getScalar β2 j).val
           w1 := fun j c => (get2 W1 c j).val, b1 := fun c => (getScalar b1 c).val
           w2 := fun c j => (get2 W2 j c).val, b2 := fun j => (getScalar b2 j).val }
-        ε.item.val τ.item.val hkeys (fun t => (List.finRange n).filter (· ∈ allowedKeys mask t))
+        ε.item.val τ.item.val hkeys
+        (fun t => (List.finRange n).filter (· ∈ allowedKeys (Op.maskOf masking ms) t))
         (fun t j => (get2 x t j).val) t i =
       (get2 (((Op.add (s := [n, d])).rule? (α := Rounded format) |>.get rfl).forward
         (s, (((Op.linear (lead := [n]) (inDim := f) (outDim := d)).rule? (α := Rounded format)
@@ -749,14 +762,15 @@ theorem nearest_block_eq_forward {n d h e f : ℕ} (hd : d > 0) (hlead : n = Sha
     refine (congrArg NF.val (split_forward_apply _ hsplit hto z t c)).trans ?_
     exact val_get2_linear_forward act id (hid d) W b _ t _ (fun j => hA x γ1 β1 t j) _
   have ho : ∀ z t c, (o (z, t, c, ())).val = A.attention τ.item.val (hkeys t)
-      ((List.finRange n).filter (· ∈ allowedKeys mask t))
+      ((List.finRange n).filter (· ∈ allowedKeys (Op.maskOf masking ms) t))
       (fun i => (split Wq bq (z, t, i, ())).val) (fun j i => (split Wk bk (z, j, i, ())).val)
       (fun j c => (split Wv bv (z, j, c, ())).val) c := fun z t c => by
     obtain ⟨S, hS, hO⟩ := exists_scaledDotProductAttention_heads_apply rfl (split Wq bq)
-      (split Wk bk) (split Wv bv) τ.item mask z
+      (split Wk bk) (split Wv bv) τ.item (Op.maskOf masking ms) z
     change (Tensor.scaledDotProductAttention (batch := [h]) (split Wq bq) (split Wk bk)
-      (split Wv bv) τ.item mask none .twoPass (z, t, c, ())).val = _
-    rw [hO, val_get2_matmul_innermost act S _ mask t (hkeys t) τ.item.val _ _ (fun j => by
+      (split Wv bv) τ.item (Op.maskOf masking ms) none .twoPass (z, t, c, ())).val = _
+    rw [hO, val_get2_matmul_innermost act S _ (Op.maskOf masking ms) t (hkeys t) τ.item.val _ _
+      (fun j => by
       rw [hS, Rounded.val_mul, val_foldl_add, Rounded.val_zero, finEnumToList_fin]
       simp only [Rounded.val_mul]
       rfl)]

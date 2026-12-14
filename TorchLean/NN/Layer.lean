@@ -26,8 +26,8 @@ shapes by hand.
   an update after the forward pass, or through the updates of nested layers during it.
 - `Layer σ τ` packages a shape-typed layer with its state (parameters and buffers), its buffer
   effect and a polymorphic `forward` program.
-- `unbiasedVariance` and `updateRunning` update batch normalization's running buffers
-  from its batch statistics.
+- `nn.Layer.axisFirst` and `axisBack` move one axis of a reference first and back, one
+  `Op.permute` each (`BatchNorm.toChannelFirst` and `ofChannelFirst` on references).
 
 Sequential models (`TorchLean.nn.Sequential`) and their scalar objectives (`TorchLean.nn.Objective`)
 are in `TorchLean.NN.Sequential`.
@@ -39,7 +39,7 @@ are in `TorchLean.NN.Sequential`.
 - `Mode` plays the role of `module.train()` and `module.eval()`: dropout and batch-normalization
   layers branch on it.
 - `BufferEffect.afterForward` updates buffers, such as BatchNorm's running statistics, in a
-  training forward.
+  training forward, with the operators of the forward's interpreter.
 
 The API covers what TorchLean's executable model constructors and training helpers need and leaves
 out most of `torch.nn`.
@@ -144,30 +144,46 @@ def append (kind : String) (first second : StateSpec) : StateSpec where
 end StateSpec
 
 /--
+A layer's buffer update: from the layer's state references and its input reference, the next state,
+as a program of the interpreter that runs the forward, so that it computes where the forward does
+(on the device of a CUDA session). `liftIO` runs an `IO` action in the interpreter's monad, for an
+update that fails (`throw`) or has a host effect of its own. `read` is the host value of a
+reference: an update that decides on a value of its state (a momentum, a count) reads it with
+`read` rather than `Ops.observe`, which a device interpreter answers by a readback at every call,
+while the eager runtime answers `read` of a state value it read from a parameter with the
+parameter's host copy, which it keeps between steps.
+-/
+abbrev BufferEffect.Update (stateShapes : List Shape) (σ : Shape) : Type 1 :=
+  ∀ {α : Type}, [Storage α] → [Context α] → {m : Type → Type} → [Monad m] → [Ops m α] →
+    (liftIO : ∀ {β : Type}, IO β → m β) →
+    (read : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Tensor α s)) →
+    Pack (Ref (m := m) (α := α)) stateShapes → Ref (m := m) (α := α) σ →
+      m (Pack (Ref (m := m) (α := α)) stateShapes)
+
+/--
 How a layer's training forward pass changes the layer's buffers in addition to computing its
-output. The change is a host-side effect of the eager runtime, outside the layer's program:
+output. The change is an effect of the eager runtime, outside the layer's differentiated program:
 
 - `none`: the buffers do not change.
-- `afterForward update`: after the forward pass, `update` maps the layer's state, read before any
-  write, and the layer's input to the next state; only the entries at the layer's buffers
+- `afterForward update`: after the forward pass, the program `update` maps the layer's state, read
+  before any write, and the layer's input to the next state; only the entries at the layer's buffers
   (`StateRole.buffer`) are written. An evaluation forward pass runs no update.
 - `inForward`: the forward runs nested layers with effects of their own, which issue their updates
   while it runs, as the branches of `nn.Layer.combineBranches` do.
 
 `nn.Sequential.forwardState` issues an `afterForward` update through the interpreter's
-`Ops.updateBuffers?` (`BufferEffect.observe`). The eager runtime implements that hook: an update
-reads the state before writing it, none runs inside a replayed step (`Session.noteBufferUpdate`),
-and the written values never enter the tape, so no gradient flows through them. The pure
-interpreter, the typed graph builder and the IR recorder do not implement it: they interpret only
-the forward computation, and their graphs and records contain no buffer update.
+`Ops.updateBuffers?` (`BufferEffect.observe`). The eager runtime implements that hook: it runs the
+update with its own operators, on the session's device, on the state read at the parameters' current
+values, inside a replayed step too, where its writes are settled or undone when the region closes
+(`Session.endRegionWrites`), and the written values enter no gradient. The pure interpreter, the
+typed graph builder and the IR recorder do not implement it: they interpret only the forward
+computation, and their graphs and records contain no buffer update.
 -/
 inductive BufferEffect (stateShapes : List Shape) (σ : Shape) where
   /-- No buffer changes. -/
   | none
   /-- After the forward, the next state from the state and the input. -/
-  | afterForward
-      (update : ∀ {α : Type}, [Storage α] → [Context α] →
-        TensorPack α stateShapes → Tensor α σ → IO (TensorPack α stateShapes))
+  | afterForward (update : BufferEffect.Update stateShapes σ)
   /-- The forward's nested layers issue their own updates. -/
   | inForward
 
@@ -179,11 +195,7 @@ def updatesBuffers {ss : List Shape} {σ : Shape} : BufferEffect ss σ → Bool
   | _ => true
 
 /-- The effect with `f update` in place of an `afterForward` update, on a layer of input `τ`. -/
-def mapUpdate {ss : List Shape} {σ τ : Shape}
-    (f : (∀ {α : Type}, [Storage α] → [Context α] →
-        TensorPack α ss → Tensor α σ → IO (TensorPack α ss)) →
-      ∀ {α : Type}, [Storage α] → [Context α] →
-        TensorPack α ss → Tensor α τ → IO (TensorPack α ss)) :
+def mapUpdate {ss : List Shape} {σ τ : Shape} (f : Update ss σ → Update ss τ) :
     BufferEffect ss σ → BufferEffect ss τ
   | .none => .none
   | .afterForward update => .afterForward (f update)
@@ -191,14 +203,15 @@ def mapUpdate {ss : List Shape} {σ τ : Shape}
 
 /-- In a training forward, issue the update of an `afterForward` effect on the layer's state
 references `ps`, whose roles are `roles`, and its input `x`, through the interpreter's
-`Ops.updateBuffers?`. Nothing in evaluation mode, for another effect or under an interpreter
-without the hook. -/
+`Ops.updateBuffers?`, which runs the update with the interpreter's operators. Nothing in evaluation
+mode, for another effect or under an interpreter without the hook. -/
 def observe {ss : List Shape} {σ : Shape} (effect : BufferEffect ss σ) (roles : StateRoles ss)
     {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     (mode : Mode) (ps : Pack (Ref (m := m) (α := α)) ss) (x : Ref (m := m) (α := α) σ) :
     m Unit :=
   match mode, effect, Ops.updateBuffers? (m := m) (α := α) with
-  | .train, .afterForward update, some issue => issue roles ps x update
+  | .train, .afterForward update, some issue =>
+      issue roles ps x fun liftIO read => update (α := α) (m := m) liftIO read
   | _, _, _ => pure ()
 
 /-- An evaluation forward issues no buffer update. -/
@@ -243,45 +256,6 @@ structure Layer (σ τ : Shape) extends StateSpec where
 
 end nn
 
-namespace BatchNorm
-
-/--
-Exponential moving average with momentum `momentum`, for running statistics of any shape:
-
-`next = (1 - momentum) * running + momentum * batch`.
-
-At momentum `0` it is `running` and at momentum `1` it is `batch`, with no arithmetic, so a NaN or
-an infinity in the statistic of weight zero, which the formula multiplies by zero into a NaN, does
-not reach the result, and a signed zero is kept.
-
-PyTorch analogy: the update performed for `running_mean` / `running_var` in BatchNorm, which
-evaluates the formula at every momentum.
--/
-def updateRunning {α : Type} [Storage α] [Context α]
-    {s : Shape}
-    (running batch : Tensor α s) (momentum : Tensor α .scalar) : Tensor α s :=
-  let mom := momentum.item
-  if mom == 0 then running
-  else if mom == 1 then batch
-  else Tensor.scale running ((1 : α) - mom) + Tensor.scale batch mom
-
-/--
-Convert the biased variance used by BatchNorm's training forward pass into the unbiased estimate
-stored in its running buffer. The factor `n / (n - 1)` is the exact ratio cast once into the
-scalar. It is at most `2` and so finite, where a cast of the count `n` itself could overflow. With
-fewer than two samples there is no unbiased estimate, and the biased value is returned unchanged,
-with no division by zero.
--/
-def unbiasedVariance {α : Type} [Storage α] [Mul α] [RatCast α]
-    {s : Shape}
-    (biased : Tensor α s) (sampleCount : Nat) : Tensor α s :=
-  if sampleCount > 1 then
-    Tensor.scale biased ((sampleCount / (sampleCount - 1 : Nat) : Rat) : α)
-  else
-    biased
-
-end BatchNorm
-
 namespace nn
 open TorchLean.Tensor
 open Ops
@@ -301,6 +275,53 @@ def forwardRef {σ τ : Shape} (l : Layer σ τ) {α : Type} [Storage α] [Conte
     (x : Ref (m := m) (α := α) σ) : m (Ref (m := m) (α := α) τ) :=
   CurriedRef.uncurry (ss := l.stateShapes ++ [σ]) (Ref := Ref (m := m) (α := α))
     (l.forward mode (α := α) (m := m)) (Pack.append ps (.cons x .nil))
+
+/-- The layer whose state has the shapes `shapes`, initialized to the tensors `init`, and whose
+forward runs `body` on its state references and its input, the same in both modes, with no buffer
+effect. A module written as a function on references, such as one that holds a free learned tensor
+(learned latents, a layer scale) next to its input or combines several functionals, becomes a layer
+this way. PyTorch analogue: an `nn.Module` with `nn.Parameter` fields and its own `forward`.
+
+```lean
+-- A learned per-feature scale `γ ⊙ x`, started at one.
+def layerScale (width : Nat) : nn.Layer [width] [width] :=
+  nn.Layer.ofForward "LayerScale" [[width]] (.cons (Tensor.full _ 1) .nil)
+    fun ps x => nn.functional.mul ps.head x
+```
+-/
+def ofForward {σ τ : Shape} (kind : String) (shapes : List Shape) (init : TensorPack Float shapes)
+    (body : ∀ {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m]
+      [Ops (m := m) (α := α)],
+      Pack (Ref (m := m) (α := α)) shapes → Ref (m := m) (α := α) σ →
+        m (Ref (m := m) (α := α) τ)) :
+    Layer σ τ where
+  kind := kind
+  stateShapes := shapes
+  init := .ofTensors init
+  forward := fun _ {α} _ _ {m} _ _ =>
+    CurriedRef.curry (Ref := Ref (m := m) (α := α)) (ss := shapes ++ [σ])
+      (β := m (Ref (m := m) (α := α) τ)) fun args =>
+        let (ps, x) := Pack.unsnoc (F := Ref (m := m) (α := α)) (ss := shapes) (τ := σ) args
+        body ps x
+
+/-- `x` with its axis `dim` moved first and the other axes in their order: one `Op.permute`, the
+reference form of `BatchNorm.toChannelFirst`. -/
+def axisFirst {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {s : Shape}
+    (x : Ref (m := m) (α := α) s) (dim : Fin s.rank) :
+    m (Ref (m := m) (α := α) (s.extent dim :: s.eraseIdx dim)) :=
+  Ops.apply (m := m) (α := α)
+    (.permute (s := s) dim.cycleRange.symm _ (Shape.permute_cycleRange_symm s dim).symm) (x, ())
+
+/-- The first axis of `y` moved back to axis `dim` of `s`, undoing `axisFirst`: one `Op.permute`,
+the reference form of `BatchNorm.ofChannelFirst`. -/
+def axisBack {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {s : Shape} (dim : Fin s.rank)
+    (y : Ref (m := m) (α := α) (s.extent dim :: s.eraseIdx dim)) : m (Ref (m := m) (α := α) s) :=
+  Ops.apply (m := m) (α := α)
+    (.permute (s := s.extent dim :: s.eraseIdx dim)
+      (s.unpermute dim.cycleRange.symm (Shape.permute_cycleRange_symm s dim).symm) s
+      (s.permute_unpermute _ _).symm) (y, ())
 
 end Layer
 

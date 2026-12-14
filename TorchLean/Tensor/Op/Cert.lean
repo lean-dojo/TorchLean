@@ -61,7 +61,10 @@ the listed inputs are the value inputs. A listed input that is not a value port 
 the inputs are a mapped list `l.map g`, as for `Op.cat`, they vary together and the point is their
 family by position (`TorchLean.List.TProd.parts`). So do the inputs of a replicated list
 `List.replicate n p` of a value port, as for `Op.mulDivJet`, read by position with
-`TorchLean.List.TProd.replicateParts`; the list is recognized up to reducible unfolding. A
+`TorchLean.List.TProd.replicateParts`; the list is recognized up to reducible unfolding. Leading
+ports followed by a tail that does not reduce to its constructors, such as the mask ports
+`Op.maskPorts masking s` of the attention operators, are read as the leading inputs and one fixed
+input holding the tail's values; a listed position is a leading port. A
 statement `HasFDerivAt f D x ∧ R` counts as `DifferentiableAt ℝ f x ∧ R`. The match is up to
 definitional unfolding, and the kernel confirms it.
 Every input and `δ` must be a distinct variable of the statement that does not occur in the
@@ -139,6 +142,17 @@ partial def literalPorts (ports : Expr) : Meta.MetaM (Option (List Expr)) := do
     return (← literalPorts ports.appArg!).map (ports.appFn!.appArg! :: ·)
   if ports.isAppOfArity ``List.nil 1 then return some []
   return none
+
+/-- The ports of a list of ports up to the first part that does not reduce to a constructor, and
+that part, `none` when the list reduces to its constructors: the leading ports and the tail of
+`p :: q :: Op.maskPorts masking s`. -/
+partial def leadingPorts (ports : Expr) : Meta.MetaM (List Expr × Option Expr) := do
+  let ports ← Meta.whnf ports
+  if ports.isAppOfArity ``List.cons 3 then
+    let (rest, tail) ← leadingPorts ports.appArg!
+    return (ports.appFn!.appArg! :: rest, tail)
+  if ports.isAppOfArity ``List.nil 1 then return ([], none)
+  return ([], some ports)
 
 namespace DerivCheck
 
@@ -353,8 +367,15 @@ def checkDerivCert (declaration operator : Name) (positions : List Nat) : MetaM 
   let rule ← realRule op ins outs
   let output (y : Expr) : MetaM Expr := do nestPoint two (← values.mapM (tupleProj y ·))
   -- The varying positions, the input variables, the point, the forward and the pullback.
-  let (S, inputs, varying, p₀, f, v) ← match ← literalPorts ins with
-    | some inPorts => do
+  -- Leading ports of a literal list, with a tail that does not reduce to its constructors held as
+  -- one input that does not vary (the mask ports `Op.maskPorts masking s` of the attention
+  -- operators), or no tail.
+  let leading ← match ← leadingPorts ins with
+    | (inPorts, none) => pure (some (inPorts, none))
+    | (inPorts@(_ :: _), some tail) => pure (some (inPorts, some tail))
+    | ([], some _) => pure none
+  let (S, inputs, varying, p₀, f, v) ← match leading with
+    | some (inPorts, tail?) => do
       let S ← if positions.isEmpty then
           (List.range inPorts.length).filterM fun i => return (← portKind inPorts[i]!).1
         else pure positions
@@ -369,15 +390,20 @@ def checkDerivCert (declaration operator : Name) (positions : List Nat) : MetaM 
         unless isValue do
           fail positions m!"input {i} is a {kind} port, not a value port"
       let xs ← inPorts.mapM fun port => do mkFreshExprMVar (← carrier port)
+      let rest ← tail?.mapM fun tail => do
+        mkFreshExprMVar (mkApp3 (mkConst ``TorchLean.Port.Values) real instS tail)
+      let close (parts : List Expr) : MetaM Expr := match rest with
+        | none => mkTuple parts
+        | some rest => parts.foldrM (fun x t => mkAppM ``Prod.mk #[x, t]) rest
       let E ← nestType two (← S.mapM fun i => tangent inPorts[i]!)
       let f ← withLocalDeclD `p E fun p => do
-        let t ← mkTuple (← (List.range xs.length).mapM fun i =>
+        let t ← close (← (List.range xs.length).mapM fun i =>
           match S.idxOf? i with
           | some j => nestProj p S.length j
           | none => pure xs[i]!)
         mkLambdaFVars #[p] (← output (← mkAppM ``TorchLean.Op.Rule.forward #[rule, t]))
-      let pullback ← mkAppM ``TorchLean.Op.Rule.backward #[rule, ← mkTuple xs, cot]
-      pure (S, xs, S.map (xs[·]!), ← nestPoint two (S.map (xs[·]!)), f,
+      let pullback ← mkAppM ``TorchLean.Op.Rule.backward #[rule, ← close xs, cot]
+      pure (S, xs ++ rest.toList, S.map (xs[·]!), ← nestPoint two (S.map (xs[·]!)), f,
         ← nestPoint two (← S.mapM (tupleProj pullback ·)))
     | none => do
       let carrierOf := mkApp2 (mkConst ``TorchLean.Port.Carrier) real instS

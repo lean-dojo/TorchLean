@@ -15,7 +15,8 @@ An optimizer can keep its state, and the master copy of the parameters, in host 
 them there, so that a device holds neither. For the bits of a run not to depend on where its update
 runs, the host step must compute what the CUDA step computes. This module declares the two native
 steps of TorchLean's CUDA optimizers on values held in host memory: `axpyHost` is `Buffer.axpy`
-(SGD's step, AdamW's decay) and `adamStepHost` is `Buffer.adamStep` (Adam and AdamW). A value is
+(the fused multiply-add of AdamW's decay in the Adam step) and `adamStepHost` is `Buffer.adamStep`
+(Adam and AdamW). A value is
 the bytes of its entries in a dtype, the layout `Buffer.toBytesIO` reads and `Buffer.ofBytesIO`
 writes, so a host step takes the bytes a download returns and returns bytes an upload accepts.
 

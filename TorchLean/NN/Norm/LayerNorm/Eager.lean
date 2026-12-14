@@ -42,13 +42,13 @@ variable {m n : Nat}
 
 /-- When the input, scale and bias reads succeed, the parents of the LayerNorm node read as those
 tensors and the frozen epsilon. -/
-private theorem read_eq_ok (t : Tape (SomeTensor ℝ)) (xId gammaId betaId : Nat)
+private theorem read_eq_ok (t : Tape (Tape.Value ℝ)) (xId gammaId betaId : Nat)
     (x : Tensor ℝ [m, n]) (gamma beta : Tensor ℝ [n]) (ε : ℝ)
     (hx : Tape.requireValue t xId = .ok x)
     (hgamma : Tape.requireValue t gammaId = .ok gamma)
     (hbeta : Tape.requireValue t betaId = .ok beta) :
     Tape.Args.read t [.value [m, n], .value [n], .value [n], .frozen []]
-        (xId, gammaId, betaId, Tensor.scalar ε, ()) =
+        (xId, gammaId, betaId, .data (Tensor.scalar ε), ()) =
       .ok (x, gamma, beta, Tensor.scalar ε, ()) := by
   simp only [Tape.Args.read, List.TProd.mapM, Tape.Arg.read, hx, hgamma, hbeta, bind,
     Except.bind, pure, Except.pure, Tensor.detach_real]
@@ -56,7 +56,7 @@ private theorem read_eq_ok (t : Tape (SomeTensor ℝ)) (xId gammaId betaId : Nat
 /-- When the input, scale, and bias reads succeed, recording LayerNorm with `Tape.apply` stores
 `Tensor.layerNorm` over the last axis of the tensors read, with the frozen epsilon, at the
 returned node id. -/
-theorem eager_value_eq_layerNorm (t : Tape (SomeTensor ℝ)) (xId gammaId betaId : Nat)
+theorem eager_value_eq_layerNorm (t : Tape (Tape.Value ℝ)) (xId gammaId betaId : Nat)
     (x : Tensor ℝ [m, n]) (gamma beta : Tensor ℝ [n]) (ε : ℝ)
     (hx : Tape.requireValue t xId = .ok x)
     (hgamma : Tape.requireValue t gammaId = .ok gamma)
@@ -64,16 +64,16 @@ theorem eager_value_eq_layerNorm (t : Tape (SomeTensor ℝ)) (xId gammaId betaId
     ((Tape.apply t "layer_norm"
         (Op.layerNorm (lead := [m]) (normalized := [n]) (x := [m, n])
           (Shape.size_vector m).symm (Shape.size_vector n).symm rfl)
-        (xId, gammaId, betaId, Tensor.scalar ε, ())).toOption.bind
+        (xId, gammaId, betaId, .data (Tensor.scalar ε), ())).toOption.bind
       fun result => result.1.getValue? result.2.1) =
-        some (SomeTensor.ofTensor (Tensor.layerNorm x [⟨1, Nat.one_lt_two⟩] gamma beta ε)) := by
+        some (Tape.Value.ofTensor (Tensor.layerNorm x [⟨1, Nat.one_lt_two⟩] gamma beta ε)) := by
   have hxs := read_eq_ok t xId gammaId betaId x gamma beta ε hx hgamma hbeta
   have hspec := Op.rule?_layerNorm_matrix (α := ℝ) (Shape.size_vector m).symm
     (Shape.size_vector n).symm rfl
   obtain ⟨t', o, h⟩ := Tape.exists_apply_eq_ok (name := "layer_norm")
     (by simp only [Op.check]) hspec hxs rfl (Nat.le_of_eq rfl)
   rw [h, Tape.apply_value h hspec hxs]
-  simp [Except.toOption, Tape.Outs.ofValues, List.TProd.map, Port.Slot.map, Tape.getValue?,
+  simp [Except.toOption, Tape.Outs.positions, Tape.getValue?,
     Tape.apply_node h hspec hxs rfl, Tape.recordedNode, Tensor.item_scalar]
 
 /-- For positive `ε`, the contributions of the recorded node at a cotangent are the input, scale,
@@ -85,7 +85,7 @@ runtime parent id, so the equality also states that every argument slot sends it
 right parent. -/
 theorem eager_backward_eq_fderiv (hn : 0 < n)
     {ε : ℝ} (hε : 0 < ε)
-    (t : Tape (SomeTensor ℝ)) (xId gammaId betaId : Nat)
+    (t : Tape (Tape.Value ℝ)) (xId gammaId betaId : Nat)
     (x gradOutput : Tensor ℝ [m, n]) (gamma beta : Tensor ℝ [n])
     (hx : Tape.requireValue t xId = .ok x)
     (hgamma : Tape.requireValue t gammaId = .ok gamma)
@@ -93,17 +93,17 @@ theorem eager_backward_eq_fderiv (hn : 0 < n)
     ((Tape.apply t "layer_norm"
         (Op.layerNorm (lead := [m]) (normalized := [n]) (x := [m, n])
           (Shape.size_vector m).symm (Shape.size_vector n).symm rfl)
-        (xId, gammaId, betaId, Tensor.scalar ε, ())).toOption.bind
+        (xId, gammaId, betaId, .data (Tensor.scalar ε), ())).toOption.bind
       fun result =>
         (result.1.getNode? result.2.1).map
-          fun node => node.contributions result.2.1 (SomeTensor.ofTensor gradOutput)) =
+          fun node => node.contributions result.2.1 (Tape.Value.ofTensor gradOutput)) =
       let gradient :=
         (fderiv ℝ (forwardVec ε) (pack x gamma beta)).adjoint
           (Tensor.toVec gradOutput)
       some (.ok (#[
-        (xId, SomeTensor.ofTensor (inputX gradient)),
-        (gammaId, SomeTensor.ofTensor (inputGamma gradient)),
-        (betaId, SomeTensor.ofTensor (inputBeta gradient))].filter
+        (xId, Tape.Value.ofTensor (inputX gradient)),
+        (gammaId, Tape.Value.ofTensor (inputGamma gradient)),
+        (betaId, Tape.Value.ofTensor (inputBeta gradient))].filter
           fun c => (t.getNode? c.1).any (·.requiresGrad))) := by
   have hxs := read_eq_ok t xId gammaId betaId x gamma beta ε hx hgamma hbeta
   have hspec := Op.rule?_layerNorm_matrix (α := ℝ) (Shape.size_vector m).symm
@@ -113,7 +113,7 @@ theorem eager_backward_eq_fderiv (hn : 0 < n)
   rw [adjoint_fderiv_eq_backward hn hε]
   dsimp only
   rw [inputX_pack, inputGamma_pack, inputBeta_pack, h, Tape.apply_value h hspec hxs]
-  simp only [Except.toOption, Option.bind_some, Tape.Outs.ofValues, List.TProd.map, Port.Slot.map]
+  simp only [Except.toOption, Option.bind_some, Tape.Outs.positions]
   rw [Tape.apply_backward_eq_filter h hspec hxs rfl]
   simp [Tape.prepared, Tape.aliasOf, Tape.seed, Tape.seedAt, List.TProd.mapM, Tape.emit,
     Tape.requireGrad, Tape.gradContributions, Port.Args.refs, List.TProd.toList,

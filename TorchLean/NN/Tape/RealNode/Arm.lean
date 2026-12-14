@@ -110,6 +110,7 @@ theorem dotList_foldl_add (dctx : TensorPack ℝ shapes) :
   | c' :: cs, c => by
       rw [List.foldl_cons, dotList_foldl_add dctx cs (Contributions.add c c'), List.map_cons,
         List.sum_cons, ← add_assoc]
+      rw [Contributions.dense_add]
       exact congrArg (· + _) (TensorPack.dotList_add_right dctx (c.dense ()) (c'.dense ()))
 
 /-- The pairing of a context with the emitted contributions is the sum of its pairings with the
@@ -123,7 +124,9 @@ theorem dotList_emit_eq_sum {ins : List Port} (order : List (Fin ins.length))
   unfold emit
   generalize order.filterMap (fun i => ((contributions ins xs gs)[i.val]?).join) = L
   cases L with
-  | nil => exact TensorPack.dotList_zero_right dctx
+  | nil =>
+      rw [Contributions.dense_zero]
+      exact TensorPack.dotList_zero_right dctx
   | cons c cs =>
       rw [List.map_cons, List.sum_cons]
       exact dotList_foldl_add dctx cs c
@@ -157,7 +160,10 @@ theorem dotList_contribution? (dctx : TensorPack ℝ shapes) : (p : Port) →
     (contribution? p x (p.select true g)).elim 0 (fun c => TensorPack.dotList dctx (c.dense ())) =
       p.dot (Port.Slot.map (Tape.TensorLookup.ofPack dctx).read (fun _ => ()) (fun _ => ())
         (fun _ => ()) p x) g
-  | ⟨.value, _⟩, i, g => TensorPack.dotList_single dctx i g
+  | ⟨.value, _⟩, i, g => by
+      show TensorPack.dotList dctx ((Contributions.single i g).dense ()) = _
+      rw [Contributions.dense_single]
+      exact TensorPack.dotList_single dctx i g
   | ⟨.frozen, _⟩, _, _ | ⟨.detached, _⟩, _, _ | ⟨.index _, _⟩, _, _ | ⟨.bool, _⟩, _, _
   | ⟨.integer _ _, _⟩, _, _ => rfl
 

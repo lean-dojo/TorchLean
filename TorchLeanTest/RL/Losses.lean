@@ -9,12 +9,13 @@ module
 public import TorchLean.NN.RL.OffPolicy.Autograd
 public import TorchLean.NN.RL.PolicyGradient.Autograd
 public import TorchLean.NN.RL.Search.AlphaZero
+public import TorchLean.NN.RL.ValueLearning
 public import TorchLeanTest.Harness
 
 /-!
-# The tape gradients of SAC's actor loss, PPO's loss and AlphaZero's loss
+# The tape gradients of SAC's actor and critic losses, PPO's loss and AlphaZero's loss
 
-`run` differentiates three RL losses on the tape and checks the gradients against the losses
+`run` differentiates four RL losses on the tape and checks the gradients against the losses
 written out on the host.
 
 ## SAC
@@ -32,6 +33,21 @@ of three, and an actor and two critics with one hidden ReLU layer of four. The c
 - The central differences of the host loss with nothing held fixed differ from the tape by more
   than `0.1` in the log-temperature and by more than `1e-3` in an entry of the actor, so the check
   above fails when either stop is missing.
+- On CUDA the loss and every gradient entry are within `1e-13` of the CPU tape.
+
+The critic loss of SAC with its targets (`RL.OffPolicy.Autograd.criticObjectiveDef`) is
+`2 mean((Q_i(s, a) - y)²)` over the two critics and the batch, with the targets
+`y = criticTarget r γ Q'(s', a') (some (exp(log α), log π(a'|s'))) done` of the frozen discount,
+log-temperature, actor and target critics at the next observations, detached. `run` differentiates
+it with respect to every entry of its state and inputs at the same networks, with `γ = 0.9`, the
+rewards `1.5, -0.5, 0.25` and the second sample terminal. The checks:
+
+- On the CPU the loss is within `1e-13` of the loss written out on the host, whose targets follow
+  `RL.ValueLearning.criticTarget`; every gradient entry of the critics, the observations and the
+  actions is within `3e-8` of the central difference at `1e-6` of the host loss with the targets
+  held at the fixture, and every other entry is zero.
+- The central differences of the host loss with the targets not held differ from the tape by more
+  than `0.1` in the first reward, so the check above fails when the targets are not detached.
 - On CUDA the loss and every gradient entry are within `1e-13` of the CPU tape.
 
 ## PPO
@@ -153,18 +169,17 @@ abbrev criticShapes : List Shape := [[4, 2], [4], [1, 4], [1], [4, 2], [4], [1, 
 abbrev softShapes : List Shape :=
   [[4, 1], [4], [2, 4], [2], Shape.scalar] ++ (criticShapes ++ [[3, 1], [3, 1]])
 
-/-- `actorObjectiveDef` of the squashed Gaussian, with its inputs moved into the state after the
-actor and the log-temperature. -/
+/-- `actorObjectiveDef` of the squashed Gaussian: its state is the actor, the log-temperature and
+the critics, its inputs the observations and the noise. -/
 def run.checkSoft.softLoss : Program Float (softShapes ++ []) Shape.scalar :=
   (Autograd.actorObjectiveDef .squashedGaussian softActor critics (-0.3) true).loss
 
 /-- The actor, the log-temperature `-0.3`, the critics, the observations `0.5, -0.25, 1` and the
 noise `0.7, -0.2, 1.4`. -/
 def run.checkSoft.softPoint : TensorPack Float softShapes :=
-  Pack.append (ss₁ := [[4, 1], [4], [2, 4], [2], Shape.scalar])
+  Pack.append (ss₁ := [[4, 1], [4], [2, 4], [2], Shape.scalar] ++ criticShapes)
     (Autograd.actorObjectiveDef .squashedGaussian softActor critics (-0.3) true).initState
-    (Pack.append (ss₁ := criticShapes) (nn.Sequential.initState critics)
-      (.cons (softPoint.column 0.5 (-0.25) 1) (.cons (softPoint.column 0.7 (-0.2) 1.4) .nil)))
+    (.cons (softPoint.column 0.5 (-0.25) 1) (.cons (softPoint.column 0.7 (-0.2) 1.4) .nil))
 
 /-- The output of an MLP with one hidden layer of width `4` and the activation `activation` on
 `input`, with `outputs` outputs and `W₁`, `b₁`, `W₂` and `b₂` read row-major from the entries `p`
@@ -184,10 +199,11 @@ def handMLP (activation : Float → Float) (p : Array Float) (offset : Nat) (inp
 `-ε² / 2 - log σ - log(2π) / 2 - log(1 - tanh(u)²)`, the last term written
 `2 (log 2 - u - softplus(-2 u))`, with the actor at the offset `0` of the entries `p`, the
 observations at `53` and the noise at `56`. -/
-def run.checkSoft.handSoftLoss.handSquashedGaussian (p : Array Float) (b : Nat) : Float × Float :=
-  let output := handMLP (max 0) p 0 #[p[53 + b]!] 2
+def run.checkSoft.handSoftLoss.handSquashedGaussian (p : Array Float) (b : Nat) (actor : Nat := 0)
+    (observations : Nat := 53) (noise : Nat := 56) : Float × Float :=
+  let output := handMLP (max 0) p actor #[p[observations + b]!] 2
   let logStd : Float := max (-20) (min 2 output[1]!)
-  let epsilon := p[56 + b]!
+  let epsilon := p[noise + b]!
   let u := output[0]! + Float.exp logStd * epsilon
   let softplus := fun (x : Float) => max x 0 + Float.log (1 + Float.exp (-Float.abs x))
   (Float.tanh u, -epsilon * epsilon / 2 - logStd - Float.log (2 * 3.141592653589793) / 2 -
@@ -237,6 +253,89 @@ def run.checkSoft (device : Backend.Device) : IO Unit := do
     for e in [0:point.size] do
       expect s!"SAC gradient entry {e} on {device.cliName}: {deviceGradient[e]!} vs {gradient[e]!}"
         (Float.abs (deviceGradient[e]! - gradient[e]!) ≤ 1e-13)
+
+/-- The critics, the discount, the log-temperature, the target actor and the target critics, then
+the observations, the actions, the next observations, the noise, the rewards and the terminal
+flags. -/
+abbrev criticTargetShapes : List Shape :=
+  criticShapes ++ [Shape.scalar, Shape.scalar] ++ [[4, 1], [4], [2, 4], [2]] ++ criticShapes ++
+    [[3, 1], [3, 1], [3, 1], [3, 1], [3], [3]]
+
+/-- `criticObjectiveDef` of SAC at the discount `0.9` and the log-temperature `-0.3`. -/
+def run.checkCritic.criticDef :=
+  Autograd.criticObjectiveDef .squashedGaussian softActor critics 0.9 (-0.3)
+
+/-- The loss of `run.checkCritic.criticDef`. -/
+def run.checkCritic.criticLoss : Program Float (criticTargetShapes ++ []) Shape.scalar :=
+  criticDef.loss
+
+/-- The state of `run.checkCritic.criticDef`, the observations `0.5, -0.25, 1`, the actions
+`0.3, -0.8, 0.6`, the next observations `-0.4, 0.9, 0.2`, the noise `0.7, -0.2, 1.4`, the rewards
+`1.5, -0.5, 0.25` and the second sample terminal. -/
+def run.checkCritic.criticPoint : TensorPack Float criticTargetShapes :=
+  let row (a b c : Float) : Tensor Float [3] := Tensor.ofFlatFn fun i => #[a, b, c][i.val]!
+  Pack.append (ss₁ := criticShapes ++ [Shape.scalar, Shape.scalar] ++ [[4, 1], [4], [2, 4], [2]] ++
+      criticShapes)
+    criticDef.initState
+    (.cons (checkSoft.softPoint.column 0.5 (-0.25) 1)
+      (.cons (checkSoft.softPoint.column 0.3 (-0.8) 0.6)
+        (.cons (checkSoft.softPoint.column (-0.4) 0.9 0.2)
+          (.cons (checkSoft.softPoint.column 0.7 (-0.2) 1.4)
+            (.cons (row 1.5 (-0.5) 0.25) (.cons (row 0 1 0) .nil))))))
+
+/-- The critic loss at the entries `p`, `2 mean((Q_i(s, a) - y)²)`, with the targets
+`y = criticTarget r γ (min(Q'_1, Q'_2)(s', a')) (some (exp(log α), log π(a'|s'))) done` read from
+the entries `fixed`. The critics start at entries `0` and `17`, the discount is `34`, the
+log-temperature `35`, the target actor starts at `36` and the target critics at `54` and `71`;
+the observations, the actions, the next observations, the noise, the rewards and the terminal flags
+start at `88`, `91`, `94`, `97`, `100` and `103`. -/
+def run.checkCritic.handCriticLoss (fixed p : Array Float) : Float := Id.run do
+  let mut loss : Float := 0
+  for b in [0:3] do
+    let (action, logProb) := checkSoft.handSoftLoss.handSquashedGaussian fixed b 36 94 97
+    let features := #[fixed[94 + b]!, action]
+    let next : Tensor Float [2] := Tensor.ofFlatFn fun i =>
+      #[(handMLP (max 0) fixed 54 features 1)[0]!,
+        (handMLP (max 0) fixed 71 features 1)[0]!][i.val]!
+    let target := RL.ValueLearning.criticTarget fixed[100 + b]! fixed[34]! next
+      (some (Float.exp fixed[35]!, logProb)) (fixed[103 + b]! > 0)
+    for offset in [0, 17] do
+      let value := (handMLP (max 0) p offset #[p[88 + b]!, p[91 + b]!] 1)[0]!
+      loss := loss + 2 * ((value - target) * (value - target)) / 6
+  pure loss
+
+/-- The critic checks of the module docstring on `device`. -/
+def run.checkCritic (device : Backend.Device) : IO Unit := do
+  let point := entries checkCritic.criticPoint
+  let (loss, gradient) ←
+    tapeLossAndGradient .cpu checkCritic.criticLoss checkCritic.criticPoint .nil
+  expect s!"SAC critic: {gradient.size} gradient entries for {point.size}"
+    (gradient.size == point.size)
+  if device = .cpu then
+    let handLoss := checkCritic.handCriticLoss point point
+    expect s!"SAC critic loss: {loss} vs {handLoss}" (Float.abs (loss - handLoss) ≤ 1e-13)
+    let held := differences (checkCritic.handCriticLoss point) point 1e-6
+    let differentiated := fun (e : Nat) => e < 34 || (88 ≤ e && e < 94)
+    for e in [0:point.size] do
+      if differentiated e then
+        expect s!"SAC critic gradient entry {e}: {gradient[e]!} vs {held[e]!}"
+          (Float.abs (gradient[e]! - held[e]!) ≤ 3e-8)
+      else
+        expect s!"SAC critic gradient entry {e} of the targets' inputs: {gradient[e]!}, not 0"
+          (gradient[e]! == 0)
+    let free := differences (fun p => checkCritic.handCriticLoss p p) point 1e-6
+    expect s!"SAC critic: the derivative in the first reward without the stop, {free[100]!}, is \
+      within 0.1 of the tape's {gradient[100]!}" (Float.abs (free[100]! - gradient[100]!) > 0.1)
+  else
+    let (deviceLoss, deviceGradient) ←
+      tapeLossAndGradient device checkCritic.criticLoss checkCritic.criticPoint .nil
+    expect s!"SAC critic loss on {device.cliName}: {deviceLoss} vs {loss}"
+      (Float.abs (deviceLoss - loss) ≤ 1e-13)
+    expect s!"SAC critic on {device.cliName}: {deviceGradient.size} gradient entries"
+      (deviceGradient.size == point.size)
+    for e in [0:point.size] do
+      expect s!"SAC critic gradient entry {e} on {device.cliName}: {deviceGradient[e]!} vs \
+        {gradient[e]!}" (Float.abs (deviceGradient[e]! - gradient[e]!) ≤ 1e-13)
 
 /-- The logits, the old log-probabilities, the advantages, the values and the value targets of six
 samples with two actions. -/
@@ -434,6 +533,7 @@ def run.checkZero (device : Backend.Device) : IO Unit := do
 /-- The checks of the module docstring on `device`. -/
 def run (device : Backend.Device) : IO Unit := do
   run.checkSoft device
+  run.checkCritic device
   run.checkPPO device
   run.checkZero device
 

@@ -1044,9 +1044,10 @@ The product $`dO\,V^\top` can overflow before the softmax pullback cancels it. A
 should have zero gradient, and a singleton softmax should have zero score tangent. Our fused
 reference pullback keeps the original contractions instead of trying to recover them from an
 already infinite intermediate tensor. That repair reuses the scalar coefficient interface,
-including configured binary precisions and nested duals. Biased attention applies
-`Op.attentionFromScores` with a multiplier of ones to keep that boundary on the ordinary tape, and
-the multiplier can carry gradients too.
+including configured binary precisions and nested duals. Biased attention without a score bias
+or probability dropout records `Op.scaledDotProductAttention`, whose pullback is that boundary with
+the multiplier one, and with a score bias it applies `Op.attentionFromScores` to the biased scores,
+whose multiplier can carry gradients too.
 
 Probability dropout at a nonzero rate in training (`nn.functional.attentionFromScores`) applies
 `Op.dropout` to the probabilities themselves. A kept probability is divided by `1 - p` with one
@@ -1394,7 +1395,11 @@ appending increases the sequence length while preserving that shape. Checking on
 would miss a value written to the wrong slot, so the source also proves the final-value theorem
 `append_last_value`. Full cached decoding needs more than these append facts: the query must read
 the matching key and value prefix with the same mask and positions as full-sequence attention.
-These local contracts are pieces of that comparison, which isn't proved here.
+These local contracts are pieces of that comparison, which the library proves for the attention
+core in {src "TorchLean/NN/Attention/KVCache.lean"}[`NN/Attention/KVCache.lean`]:
+`Attention.scaledDotProductAttention_step` states that the attention of the new query rows over
+the cached keys and values equals the matching rows of the causal attention of the whole sequence,
+at every scalar type.
 
 ## RoPE Position
 
@@ -1647,9 +1652,11 @@ implementation under its selected dtype, device and execution policy, and a depl
 requires connecting that runtime to the reference object and the theorem's hypotheses. The
 remaining obligations and scope distinctions are:
 
-- The KV cache theorems cover one append: the final slot (`append_last_key`, `append_last_value`)
-  and every earlier slot (`append_past`). Agreement of cached decoding with full-sequence attention
-  is not proved.
+- The KV cache theorems of this file cover one append: the final slot (`append_last_key`,
+  `append_last_value`) and every earlier slot (`append_past`). Agreement of cached attention with
+  full-sequence causal attention is proved for the attention core
+  (`Attention.scaledDotProductAttention_step`); the library's cached decoding of whole Transformer
+  stacks is compared with the full forward pass by a test, not a theorem.
 - The one-feature LayerNorm scale-gradient theorem concerns the `scale` field of
   `LayerNorm.backward`, and the constant-slice theorem concerns the `scale` field of
   `BatchNorm.runningBackward`. They are separate propositions.

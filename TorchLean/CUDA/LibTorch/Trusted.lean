@@ -67,6 +67,14 @@ parity tests give evidence for one build on the inputs they run.
   the scaled batched product.
   Lean modules: `TorchLean.CUDA.LibTorch.Buffer` and `TorchLean.CUDA.LibTorch.Kernels`.
 
+- `csrc/libtorch/exact.cpp`
+  Exact recovery on the device of the entries a guarded operation flags (the scaled batched
+  product, attention's values pullback, `mul_div`, the tangent of `mul_div` and its pullback to
+  the divisor): the exact value of each flagged entry, rounded once to its format, computed by a
+  kernel of the runtime compiler and selected on the device; and batch normalization's fallback
+  steps for rows and entries that are not finite, decided on the device the same way.
+  Lean modules: `TorchLean.CUDA.LibTorch.Buffer` and `TorchLean.CUDA.LibTorch.Kernels`.
+
 - `csrc/libtorch/losses.cpp`
   Softmax cross-entropy and distillation over a class axis, with their pullbacks.
   Lean module: `TorchLean.CUDA.LibTorch.Kernels`.

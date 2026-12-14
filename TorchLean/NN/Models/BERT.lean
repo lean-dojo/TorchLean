@@ -38,9 +38,9 @@ hard segment. `Loss.bert` takes the original tokens as ids, the mask of the mask
 the one-hot NSP labels. Gradients come from the autograd tape.
 
 Where we differ from the paper and Hugging Face's `BertForPreTraining`: the MLM decoder has its own
-weights instead of the transposed token table, the LayerNorm epsilon is `nn.layerNorm`'s `1e-5`
-instead of `1e-12`, and the GELU is its tanh approximation, the one of the original TensorFlow
-code. `BERT.Config.base` and `BERT.Config.large` are the two sizes of Section 3.
+weights instead of the transposed token table, the LayerNorm epsilon `normEpsilon` defaults to
+`nn.layerNorm`'s `1e-5` instead of `1e-12`, and the GELU is its tanh approximation, the one of the
+original TensorFlow code. `BERT.Config.base` and `BERT.Config.large` are the two sizes of Section 3.
 
 References:
 
@@ -77,6 +77,10 @@ structure BERT.Config where
   layerCount : Nat
   /-- Feed-forward and MLM-transform activation (`hidden_act`). -/
   activation : Activation.Kind := .geluTanh
+  /-- The epsilon of every LayerNorm: the embeddings', each layer's two and the MLM transform's
+  (`layer_norm_eps`, `1e-12` in BERT's checkpoints), by default `normalizationEpsilon` (`1e-5`).
+  Must be positive. -/
+  normEpsilon : Rat := normalizationEpsilon
   /-- Dropout on the embeddings and on each residual branch (`hidden_dropout_prob`). -/
   dropout? : Option Float := none
   /-- Dropout on the attention probabilities (`attention_probs_dropout_prob`). -/
@@ -120,7 +124,8 @@ def layer (config : BERT.Config) : TransformerEncoderLayer.Config :=
     attentionDropout? := config.attentionDropout?
     attentionInputBias := true
     attentionOutputBias := true
-    weightInit? := config.parameterInit? }
+    weightInit? := config.parameterInit?
+    normEpsilon := config.normEpsilon }
 
 /-- Check that the lengths and the vocabulary are positive, and the encoder layer. -/
 def validate (config : BERT.Config) : Except String Unit := do
@@ -369,7 +374,7 @@ def bert (config : BERT.Config) (batchShape : Shape := []) : Builder (BERT confi
       let position ← learnedPositionalEmbedding batchShape
         (sequenceLength := config.sequenceLength) (embeddingWidth := width)
         { init := embeddingInit }
-      let embeddingNorm ← layerNorm tokens (normalized := [width])
+      let embeddingNorm ← layerNorm tokens (normalized := [width]) (eps := config.normEpsilon)
       let embeddingDropout : Sequential (tokens ++ [width]) (tokens ++ [width]) ←
         match config.dropout? with
         | none => pure (Sequential.id _)
@@ -379,7 +384,7 @@ def bert (config : BERT.Config) (batchShape : Shape := []) : Builder (BERT confi
       let linearInit : Linear.Config := { weightInit? := config.parameterInit? }
       let transform ← linear width width (batchShape := tokens) (config := linearInit)
       let transformActivation ← activation (s := tokens ++ [width]) config.activation
-      let transformNorm ← layerNorm tokens (normalized := [width])
+      let transformNorm ← layerNorm tokens (normalized := [width]) (eps := config.normEpsilon)
       let decoder ← linear width config.vocabularySize (batchShape := tokens)
         (config := linearInit)
       let pooler ← linear width width (batchShape := batchShape) (config := linearInit)
@@ -441,7 +446,7 @@ def bert {α : Type} [Storage α] [Context α]
   -- Over `ℝ`, where `1 / 0 = 0`, the bound is the larger of `0` and the term. The term carries the
   -- gradient through `straightThrough`, so the minimum's tie rule never reaches it. No CUDA entry
   -- compares values, so the mask cannot become the condition of a selection there.
-  let infinity ← Ops.const (m := m) (α := α) (Tensor.full tokens (1 / 0 : α))
+  let infinity ← nn.functional.full (m := m) (α := α) tokens (1 / 0 : α)
   let magnitude ← Ops.apply (m := m) (α := α) (.abs (s := tokens)) (mask, ())
   let scaled ← Ops.apply (m := m) (α := α) (.mul (s := tokens)) (magnitude, infinity, ())
   let zero := Ops.dataConst (m := m) (α := α) (Tensor.scalar (0 : α))

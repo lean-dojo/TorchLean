@@ -384,7 +384,7 @@ list every count from 1 to 64 and 1,024, with the settings of each run.
 
 ### Reduction orders in the IR
 
-The IR records the order too. A version 20 reduction record can end in `{"order": "pairwise"}`,
+The IR records the order too. A reduction record can end in `{"order": "pairwise"}`,
 and an explicit tree has to use the start value and every reduced entry exactly once. Imports from
 PyTorch, JAX, StableHLO and ONNX use left folds for these operators. Before applying a bound for a
 particular order to a native run, check the backend's arithmetic schedule. See [the IR operator

@@ -223,6 +223,7 @@ private theorem isSome_rule?_iff_of_isRuleAdmissible (caps : Op.Capabilities α)
         | some b => exact Option.isSome_dite.trans decide_eq_true_iff.symm
   all_goals (try cases ‹Op.Element›) <;> (try cases ‹Op.NumericElement›) <;>
     (try cases ‹Tensor.ReduceOrder›) <;> (try cases ‹Op.PowExponent›) <;>
+    (try cases ‹Op.Weighting›) <;>
     (try cases ‹Op.CrossEntropyInput›) <;> first
     | exact iff_of_true rfl trivial
     | cases rounding <;> rfl

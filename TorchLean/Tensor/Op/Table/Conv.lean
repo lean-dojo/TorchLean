@@ -62,6 +62,38 @@ theorem rule?_conv [Op.Capabilities α] {s k : Shape} {r : Nat} (dims : Shape.Co
               dilation groups 1 valid
               (Tensor.reshape g.1 _ (Shape.size_conv_expandAxis hlead hy).symm)) _
               (Shape.size_eq_of_expandAxis hlead hx).symm, ())
+        prepare := fun xs flags =>
+          ⟨(Tensor.reshape
+            (Tensor.conv (Tensor.reshape xs.2.2.1 _ (Shape.size_eq_of_expandAxis hlead hx)) xs.1
+                dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid +
+              Tensor.broadcast xs.2.1
+                (s.conv k dims stride padLow padHigh (fun _ => 1) dilation 1) (fun _ =>
+                  dims.output stride padLow padHigh (fun _ => 1) dilation 1 ⟨1, by omega⟩)
+                (dims.broadcastDims_conv stride padLow padHigh (fun _ => 1) dilation 1))
+            _ (Shape.size_conv_expandAxis hlead hy), ()), fun g =>
+          (if flags.1 then some (
+              Tensor.convBackwardWeight (Tensor.reshape xs.2.2.1 _
+                (Shape.size_eq_of_expandAxis hlead hx)) dims stride padLow padHigh (fun _ => 1)
+                dilation groups 1 valid
+                (Tensor.reshape g.1 _ (Shape.size_conv_expandAxis hlead hy).symm))
+              else none,
+            if flags.2.1 then some (
+              Tensor.castShape
+                  (Tensor.reduce .sum
+                    (Tensor.reshape g.1 _ (Shape.size_conv_expandAxis hlead hy).symm)
+                  (Shape.otherAxes (s.conv k dims stride padLow padHigh (fun _ =>
+                  1) dilation 1) [dims.output stride padLow padHigh (fun _ =>
+                  1) dilation 1 ⟨1, by omega⟩]) false)
+                (Shape.reduce_conv_otherAxes dims stride padLow padHigh (fun _ => 1) dilation 1))
+              else none,
+            if flags.2.2.1 then some (
+              Tensor.reshape (Tensor.convBackwardInput xs.1 dims stride padLow padHigh (fun _ => 1)
+                dilation groups 1 valid
+                (Tensor.reshape g.1 _ (Shape.size_conv_expandAxis hlead hy).symm)) _
+                (Shape.size_eq_of_expandAxis hlead hx).symm)
+              else none,
+            ())⟩
+        prepare_eq := by intros; rfl
         jvp? := some fun xs dxs =>
           let bias (b : Tensor α [k.extent (dims.kernel ⟨0, by omega⟩)]) :=
             Tensor.broadcast b (s.conv k dims stride padLow padHigh (fun _ => 1) dilation 1)
@@ -108,6 +140,33 @@ theorem rule?_conv_batch [Op.Capabilities α] {s k : Shape} {r : Nat} (dims : Sh
               (Shape.reduce_conv_otherAxes dims stride padLow padHigh (fun _ => 1) dilation 1),
             Tensor.convBackwardInput xs.1 dims stride padLow padHigh (fun _ => 1) dilation groups 1
               valid g.1, ())
+        prepare := fun xs flags =>
+          ⟨((Tensor.conv xs.2.2.1 xs.1 dims stride padLow padHigh (fun _ =>
+              1) dilation groups 1 valid) +
+            (Tensor.broadcast xs.2.1 (s.conv k dims stride padLow padHigh (fun _ =>
+                1) dilation 1) (fun _ =>
+                dims.output stride padLow padHigh (fun _ => 1) dilation 1 ⟨1, by omega⟩)
+              (dims.broadcastDims_conv stride padLow padHigh (fun _ => 1) dilation 1)), ()),
+            fun g =>
+          (if flags.1 then some (
+              Tensor.convBackwardWeight xs.2.2.1 dims stride padLow padHigh (fun _ => 1) dilation
+                groups 1 valid g.1)
+              else none,
+            if flags.2.1 then some (
+              Tensor.castShape
+                  (Tensor.reduce .sum g.1
+                  (Shape.otherAxes (s.conv k dims stride padLow padHigh (fun _ =>
+                  1) dilation 1) [dims.output stride padLow padHigh (fun _ =>
+                  1) dilation 1 ⟨1, by omega⟩]) false)
+                (Shape.reduce_conv_otherAxes dims stride padLow padHigh (fun _ => 1) dilation 1))
+              else none,
+            if flags.2.2.1 then some (
+              Tensor.convBackwardInput xs.1 dims stride padLow padHigh (fun _ => 1) dilation
+                groups 1
+                valid g.1)
+              else none,
+            ())⟩
+        prepare_eq := by intros; rfl
         jvp? := some fun xs dxs =>
           let bias (b : Tensor α [k.extent (dims.kernel ⟨0, by omega⟩)]) :=
             Tensor.broadcast b (s.conv k dims stride padLow padHigh (fun _ => 1) dilation 1)
@@ -178,6 +237,38 @@ theorem rule?_convTranspose [Op.Capabilities α] {s k : Shape} {r : Nat}
                 groups),
             Tensor.convTransposeBackwardInput xs.1 dims stride padLow padHigh outputPadding dilation
               groups g.1, ())
+        prepare := fun xs flags =>
+          ⟨((Tensor.convTranspose xs.2.2.1 xs.1 dims stride padLow padHigh outputPadding
+              dilation groups) +
+            (Tensor.broadcast xs.2.1
+                (s.convTranspose k dims stride padLow padHigh outputPadding dilation groups)
+                (fun _ =>
+                dims.transposeOutput stride padLow padHigh outputPadding dilation groups ⟨1,
+                by omega⟩)
+              (dims.broadcastDims_convTranspose stride padLow padHigh outputPadding dilation
+                  groups)), ()), fun g =>
+          (if flags.1 then some (
+              Tensor.convTransposeBackwardWeight xs.2.2.1 dims stride padLow padHigh outputPadding
+                dilation groups g.1)
+              else none,
+            if flags.2.1 then some (
+              Tensor.castShape
+                  (Tensor.reduce .sum g.1
+                  (Shape.otherAxes
+                  (s.convTranspose k dims stride padLow padHigh outputPadding dilation
+                  groups) [dims.transposeOutput stride padLow padHigh outputPadding dilation groups
+                  ⟨1, by omega⟩]) false)
+                (Shape.reduce_convTranspose_otherAxes dims stride padLow padHigh outputPadding
+                    dilation
+                  groups))
+              else none,
+            if flags.2.2.1 then some (
+              Tensor.convTransposeBackwardInput xs.1 dims stride padLow padHigh outputPadding
+                dilation
+                groups g.1)
+              else none,
+            ())⟩
+        prepare_eq := by intros; rfl
         jvp? := some fun xs dxs =>
           let bias (b : Tensor α [groups * k.extent (dims.kernel ⟨0, by omega⟩)]) :=
             Tensor.broadcast b

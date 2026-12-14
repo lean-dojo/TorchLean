@@ -8,7 +8,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.CausalTransformer
+public import TorchLean.NN.Models.CausalTransformer.LanguageModel
 public import TorchLean.NN.CLI.Trainer
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
@@ -16,14 +16,16 @@ public import TorchLean.NN.Trainer.Train
 /-!
 # A LLaMA-style decoder on arithmetic progressions
 
-`torchlean llama` trains a LLaMA-style decoder, `nn.CausalTransformer.oneHot` with RMSNorm, RoPE,
+`torchlean llama` trains a LLaMA-style decoder, `nn.CausalTransformer.indexed` with RMSNorm, RoPE,
 the SwiGLU feed-forward network, causal attention and grouped-query attention (four query heads
 sharing two key-value heads), on the arithmetic progressions `s, s + d, s + 2d, ...` modulo 8 with
 steps `d ∈ {1, 2, 3}`, as next-token prediction. The model has no learned positions, so it finds
 the previous token through the rotation of its queries and keys alone. From the second position on
 the next token is `2 · current - previous`; at the first it is one of three, so the loss is at
 least `log 3 / 8 ≈ 0.137`. The run trains on all 24 progressions with Adam and prints the loss
-before and after and how many of the determined next tokens the model predicts.
+before and after and how many of the determined next tokens the model predicts. The input is the
+token ids, which the embedding reads as indices; the target is one-hot rows, so the last position,
+which has no next token, has the weight zero.
 -/
 
 @[expose] public section
@@ -50,9 +52,9 @@ def config : nn.CausalTransformer.Config :=
 /-- Token `p` of sequence `r`: start `r % vocabulary`, step `1 + r / vocabulary`. -/
 def token (r p : Nat) : Nat := (r % vocabulary + (1 + r / vocabulary) * p) % vocabulary
 
-/-- The one-hot tokens of every sequence. -/
-def input : Tensor Float (config.vocabularyShape [sequences]) :=
-  Tensor.ofCoordFn fun (⟨r, _⟩, ⟨p, _⟩, ⟨f, _⟩, _) => if f == token r p then 1 else 0
+/-- The token ids of every sequence. -/
+def input : Tensor (Fin vocabulary) (config.tokenShape [sequences]) :=
+  Tensor.ofCoordFn fun (⟨r, _⟩, ⟨p, _⟩, _) => ⟨token r p, Nat.mod_lt _ (by decide)⟩
 
 /-- The one-hot next token at every position but the last, which has no target. -/
 def target : Tensor Float (config.vocabularyShape [sequences]) :=
@@ -61,14 +63,14 @@ def target : Tensor Float (config.vocabularyShape [sequences]) :=
 
 /-- The training batch. -/
 def samples :
-    Array (Sample.Supervised Float (config.vocabularyShape [sequences])
-      (config.vocabularyShape [sequences])) :=
+    Array (Sample.Supervised (Fin vocabulary) (config.tokenShape [sequences])
+      (config.vocabularyShape [sequences]) Float) :=
   #[{ input, target }]
 
-/-- The model. -/
-def model : nn.Builder (nn.Sequential (config.vocabularyShape [sequences])
-    (config.vocabularyShape [sequences])) :=
-  nn.CausalTransformer.oneHot config (batchShape := [sequences])
+/-- The model, of token ids. -/
+def model : nn.Builder (nn.IndexedModel (config.tokenShape [sequences])
+    (config.vocabularyShape [sequences]) (Fin vocabulary)) :=
+  nn.CausalTransformer.indexed config (batchShape := [sequences])
 
 /-- The next-token cross-entropy averaged over the positions. -/
 def objective : autograd.Model.Loss (config.vocabularyShape [sequences])
@@ -81,7 +83,8 @@ def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.01 } }
 
 /-- The trainer of `model` under `objective`. -/
 def trainer (runtime : Trainer.RunConfig) :
-    TorchLean.Trainer (config.vocabularyShape [sequences]) (config.vocabularyShape [sequences]) :=
+    TorchLean.Trainer (config.tokenShape [sequences]) (config.vocabularyShape [sequences])
+      (.value (config.vocabularyShape [sequences])) (some vocabulary) :=
   Trainer.create model { runtime with objective }
 
 /-- The next tokens from the second position to the next-to-last that `logits` predicts, the

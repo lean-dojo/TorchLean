@@ -19,6 +19,7 @@
  */
 #include <lean/lean.h>
 
+#include <stdatomic.h>
 #include <stdint.h>
 
 #if defined(_MSC_VER)
@@ -82,5 +83,40 @@ lp_TorchLean_TorchLean_Profiler_Local_put___boxed(lean_obj_arg value) {
   return torchlean_thread_cell_put(value);
 }
 
+LEAN_EXPORT uint8_t torchlean_profiler_active(void);
+LEAN_EXPORT lean_obj_res torchlean_profiler_count(uint8_t up);
+
+/* The capture gate's two exports (below). */
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Profiler_anyActive___boxed(void) {
+  return lean_box(torchlean_profiler_active());
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Profiler_countActive___boxed(lean_obj_arg up) {
+  return torchlean_profiler_count((uint8_t)lean_unbox(up));
+}
+
 #undef TORCHLEAN_WEAK
 #undef TORCHLEAN_THREAD_LOCAL
+
+/*
+ * The number of profiler captures in progress in the process (`Profiler.anyActive`,
+ * `Profiler.countActive`), in an atomic word that every thread reads without a lock: every
+ * recorded operator and backward span asks whether one is in progress. As every `BaseIO` export
+ * of this file, they take no world argument and return the value itself.
+ */
+static atomic_size_t torchlean_profiler_captures;
+
+LEAN_EXPORT uint8_t torchlean_profiler_active(void) {
+  return atomic_load_explicit(&torchlean_profiler_captures, memory_order_acquire) != 0;
+}
+
+LEAN_EXPORT lean_obj_res torchlean_profiler_count(uint8_t up) {
+  if (up) {
+    atomic_fetch_add_explicit(&torchlean_profiler_captures, 1, memory_order_acq_rel);
+  } else {
+    atomic_fetch_sub_explicit(&torchlean_profiler_captures, 1, memory_order_acq_rel);
+  }
+  return lean_box(0);
+}

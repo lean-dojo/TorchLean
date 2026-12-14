@@ -1196,9 +1196,8 @@ namespace Op
 
 open Tensor
 
-/-- The rule of `Op.smoothMaxPool` over the reals, with the capabilities of `ℝ`. The arm equation
-`Op.rule?_smoothMaxPool` takes every capability other than `DecidableEq` as absent, so it does not
-rewrite the real rule. -/
+/-- The rule of `Op.smoothMaxPool` over the reals, with the capabilities of `ℝ`: the arm equation
+`Op.rule?_smoothMaxPool` at `ℝ`. -/
 @[op_deriv_simps]
 theorem rule?_smoothMaxPool_real {s : Shape} (window : Shape.Window s.rank)
     (ceilMode : Bool) :
@@ -1213,7 +1212,7 @@ theorem rule?_smoothMaxPool_real {s : Shape} (window : Shape.Window s.rank)
           else .ok ()
         jvp? := some fun xs dxs =>
           (Tensor.smoothMaxPoolJVP xs.2.1.item xs.1 dxs.1 window ceilMode, ()) } :=
-  rfl
+  rule?_smoothMaxPool window ceilMode
 
 /-- The forward of `Op.smoothMaxPool` with a fixed `beta` is differentiable at `x` and its backward
 is the adjoint of its derivative when `beta.item ≠ 0`, which holds at every input that `validate`

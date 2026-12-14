@@ -65,6 +65,8 @@ public import TorchLeanExamples.Data.Loaders.NPY
 public import TorchLeanExamples.Data.Loaders.CIFARImages
 public import TorchLeanExamples.Interop.PyTorch.Roundtrip
 public import TorchLeanExamples.Interop.JAX
+public import TorchLeanExamples.Interop.Imported
+public import TorchLeanExamples.Interop.Safetensors
 
 /-!
 # TorchLean Example Runner
@@ -217,7 +219,7 @@ def commandGroups : List CommandGroup :=
         , statusCommand "fno1d_burgers" "learn the one-dimensional Burgers operator"
             Models.Operators.FNOBurgers.main (offersDeviceChoice := true)
         , unitCommand "pinn" "train a neural field from an equation and boundary conditions"
-            Models.Operators.PINNPoisson.main
+            Models.Operators.PINNPoisson.main (offersDeviceChoice := true)
         , unitCommand "complex_regression" "fit complex parameters using a real loss"
             Models.Operators.ComplexRegression.main
         ] }
@@ -258,6 +260,11 @@ def commandGroups : List CommandGroup :=
             Interop.PyTorch.Roundtrip.main
         , unitCommand "jaxpr" "import captured JAX graphs and compare their Lean outputs"
             Interop.JAX.main
+        , unitCommand "imported" "run or train an imported model (an ONNX import, say) on NPY data"
+            Interop.Imported.main (offersDeviceChoice := true)
+        , unitCommand "safetensors"
+            "run Hugging Face GPT-2, BERT or LLaMA weights in the TorchLean model"
+            Interop.Safetensors.main
         ] }
   , { title := "Data"
       commands :=

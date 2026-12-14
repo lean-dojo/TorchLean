@@ -10,7 +10,7 @@ scripts/lake.sh exe torchlean lenet5 --device cpu
 ```
 
 ```text
-lenet5 (device=cpu): 8 samples, 30 steps, loss 0.471528 -> 0.000015
+lenet5 (device=cpu): 8 samples, 30 steps, loss 0.387473 -> 0.000031
 ```
 
 `lenet5` trains `CNN.Config.leNet5` on eight `32 × 32` grey images for 30 full-batch steps with

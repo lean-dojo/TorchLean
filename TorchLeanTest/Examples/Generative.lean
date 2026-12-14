@@ -44,19 +44,21 @@ open scoped TorchLean.RationalAlgebraic
 
 /-- Vector `k` of the autoencoder task as its own target: entry `i` is `3/4` where bit `k` of `i`
 is set and `1/4` elsewhere, four distinct patterns of eight high and eight low entries. -/
-def pattern (k : Nat) : Sample.Supervised Float Autoencoder.inputShape Autoencoder.outputShape :=
-  let x : Tensor Float Autoencoder.inputShape :=
+def pattern (k : Nat) :
+    Sample.Supervised Float (Autoencoder.dataShape 1) (Autoencoder.dataShape 1) :=
+  let x : Tensor Float (Autoencoder.dataShape 1) :=
     Tensor.ofFlatFn fun i => if (i.val >>> k) % 2 == 1 then 0.75 else 0.25
   { input := x, target := x }
 
 /-- The four vectors of the autoencoder task. -/
-def patterns : Array (Sample.Supervised Float Autoencoder.inputShape Autoencoder.outputShape) :=
+def patterns :
+    Array (Sample.Supervised Float (Autoencoder.dataShape 1) (Autoencoder.dataShape 1)) :=
   (Array.range 4).map pattern
 
 /-- The `autoencoder` trainer of the example, Adam on the mean squared error. -/
 def autoencoderTrainer (device : Backend.Device) :
-    TorchLean.Trainer Autoencoder.inputShape Autoencoder.outputShape :=
-  Trainer.create Autoencoder.model
+    TorchLean.Trainer (Autoencoder.dataShape 1) (Autoencoder.dataShape 1) :=
+  Trainer.create (Autoencoder.model 1)
     { backend := .maintained device, optimizer := optim.adam { lr := 0.01 }, objective := .mse }
 
 /-- The number of updates of the training, every one on all four vectors. -/
@@ -182,10 +184,10 @@ def cleanImage : Tensor Float (Diffusion.imageShape 3 4 4) :=
 def schedule : IO (TorchLean.Diffusion.Schedule 5) :=
   IO.ofExcept (TorchLean.Diffusion.Schedule.linear 5 0.125 0.625)
 
-/-- The options of the training: `updates` Adam updates at `lr = 0.01` on batches of four noisings,
-the five-step schedule and eight hidden channels, no images written. -/
+/-- The options of the training: `updates` Adam updates at `lr = 0.01`, each averaging four
+noisings (`accumulate`), the five-step schedule and eight hidden channels, no images written. -/
 def diffusionOptions (updates : Nat) : Diffusion.Options :=
-  { training := { steps := updates, batchSize := 4, logDestination := .disabled, lr := 0.01 }
+  { training := { steps := updates, accumulate := 4, logDestination := .disabled, lr := 0.01 }
     schedule := { timesteps := 5, betaStart := 0.125, betaEnd := 0.625 }
     artifacts :=
       { reconstructStep? := none, samplePPM? := none, referencePPM? := none, noisyPPM? := none

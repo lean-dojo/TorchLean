@@ -77,16 +77,12 @@ theorem Certificate.isAcceptedText_sound (source : String) (h : isAcceptedText s
       Json.readText source = .ok j ∧ ofJson j = .ok ⟨n, m, cert⟩ ∧
         PreservesOrder (fun x =>
           cert.model.forwardState (m := Id) .eval (cert.params (α := ℝ)) x) := by
-  unfold isAcceptedText at h
-  cases hc : checkText source with
-  | error e => simp [hc, Except.isOk, Except.toBool] at h
-  | ok v =>
-      obtain ⟨n, m, cert⟩ := v
-      obtain ⟨j, hr, hd, hmono⟩ := Json.checkText_sound
-        (P := fun ⟨_, _, cert⟩ =>
-          PreservesOrder (fun x =>
-            cert.model.forwardState (m := Id) .eval (cert.params (α := ℝ)) x))
-        (fun ⟨_, _, cert⟩ => check_sound (α := ℝ) cert) hc
-      exact ⟨j, n, m, cert, hr, hd, hmono⟩
+  unfold isAcceptedText checkText at h
+  obtain ⟨j, ⟨n, m, cert⟩, hr, hd, hmono⟩ := Json.checkText_isOk_sound
+    (P := fun ⟨_, _, cert⟩ =>
+      PreservesOrder (fun x =>
+        cert.model.forwardState (m := Id) .eval (cert.params (α := ℝ)) x))
+    (fun ⟨_, _, cert⟩ => check_sound (α := ℝ) cert) h
+  exact ⟨j, n, m, cert, hr, hd, hmono⟩
 
 end TorchLean.Monotonicity

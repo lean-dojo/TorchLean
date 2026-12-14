@@ -14,7 +14,8 @@ public import TorchLean.NN.Trainer.Session
 
 Two training steps of a small network on CUDA, in binary64, in binary16 and bfloat16, and with mixed
 precision, must leave values of the right format, and repeat bit for bit. Muon's and SOAP's device
-kernels must follow their host specifications, and return an error on buffers for which their native
+kernels must follow their host specifications (SOAP's basis order is `List.mergeSort`'s, ties and
+NaNs included), and return an error on buffers for which their native
 code would end the process. A sample's dropout masks must be the same on the host and the device,
 and BatchNorm's running statistics must carry from sample to sample within a step. The running-mean
 and Adam kernels on several buffers at once must give each the bits of its own update. A run saved
@@ -245,6 +246,30 @@ def checkSOAPAgainstHost : IO Unit := do
       throw <| IO.userError
         s!"SOAP: parameter {i} is {device[i]!} on the GPU, {host[i]!} on the host"
 
+/-- `Buffer.eigenOrder` is the order of its specification: for the identity basis and a diagonal
+product whose estimates have two ties, both zeros and a NaN, in binary64 and binary32, the order is
+`List.mergeSort` of the indices with `fun i j => !(estimate j > estimate i)`, and the reordered
+product holds the columns in that order. -/
+def checkEigenOrder : IO Unit := do
+  let nan : Float := 0 / 0
+  let estimates : Array Float := #[1, 3, nan, 3, -0.0, 0, 2, nan, -1]
+  let k := estimates.size
+  let expected := (List.range k).mergeSort fun i j => !(estimates[j]! > estimates[i]!)
+  let identity := Array.ofFn (n := k * k) fun e => if e.val / k == e.val % k then 1 else 0
+  let diagonal := Array.ofFn (n := k * k) fun e =>
+    if e.val / k == e.val % k then estimates[e.val / k]! else 0
+  for (dtype, wide) in [(LibTorch.DType.float64, true), (.float32, false)] do
+    let basis ← LibTorch.Buffer.ofFloatArrayIO ⟨identity⟩ dtype
+    let product ← LibTorch.Buffer.ofFloatArrayIO ⟨diagonal⟩ dtype
+    let (order, columns) := LibTorch.Buffer.eigenOrder basis product k.toUInt32 wide
+    let got := (← LibTorch.Buffer.toFloatArrayIO order).data.toList.map (·.toUInt64.toNat)
+    unless got == expected do
+      throw <| IO.userError s!"eigenOrder in {repr dtype}: order {got}, the merge sort {expected}"
+    let moved := (← LibTorch.Buffer.toFloatArrayIO columns).data
+    let want := Array.ofFn (n := k * k) fun e => diagonal[(e.val / k) * k + expected[e.val % k]!]!
+    unless (moved.zip want).all fun (a, b) => a.toBits == b.toBits || (a.isNaN && b.isNaN) do
+      throw <| IO.userError s!"eigenOrder in {repr dtype}: the columns are not in its order"
+
 /-- The network of `network` with dropout on its hidden layer. -/
 def dropped : nn.Builder (nn.Sequential [3] [1]) :=
   nn.Sequential![nn.linear 3 40, nn.op .tanh, nn.dropout (shape := [40]) 0.5, nn.linear 40 1]
@@ -324,8 +349,9 @@ def trainNormalized (mixed : Option Precision := none) (replay : Bool := true)
     loss ← session.step (batch := true) (loss := true) samples
   pure ((← session.state).bits, loss.toBits)
 
-/-- A model whose forward updates buffers trains to the same bits with `replay` on, when its steps
-run without replays (`ScalarTrainer.step`), as with `replay` off. -/
+/-- A model whose forward updates buffers trains to the same bits with `replay` on, its updates run
+inside the replayed regions with their writes settled or undone when a region closes
+(`Session.endRegionWrites`), as with `replay` off. -/
 def checkNormalizedReplay : IO Unit := do
   unless (← trainNormalized) == (← trainNormalized (replay := false)) do
     throw <| IO.userError "BatchNorm training with replay on differs from training with it off"
@@ -413,10 +439,11 @@ def squaredError : ∀ {α : Type}, [TorchLean.Storage α] → [Context α] → 
 
 /-- A run saved with `Trainer.Session.saveRun` and continued with `Trainer.Session.loadRun` in
 new sessions ends with the parameter and optimizer-state bits of a run that never stopped, for
-every optimizer on CUDA and on the CPU with dropout: those with state on the GPU (Adam, AdamW,
-Muon, SOAP), those with state on the host (SGD with momentum, AdaGrad, RMSProp, Adadelta), and
-plain SGD. Adam also runs with dropout on CUDA (the random counter carries over), and Adam and SGD
-with momentum with a binary32 master and a bfloat16 compute format. A save
+every optimizer on CUDA and on the CPU with dropout: on CUDA every one keeps its state on the
+GPU, Adam, AdamW, Muon and SOAP in their own histories and SGD with momentum, AdaGrad, RMSProp,
+Adadelta and plain SGD in the history of their entrywise rule. Adam also runs with dropout on CUDA
+(the random counter carries over), and Adam and SGD with momentum with a binary32 master and a
+bfloat16 compute format. A save
 before the first step, a directory whose `current` names no run, a run saved with another
 learning rate and a damaged generation are rejected, and a run saved with a custom objective
 continues under its name, with the bits it was saved with, and is rejected under another name and
@@ -606,7 +633,7 @@ def checkRunCheckpoint : IO Unit := do
       ("SOAP", optim.soap { lr := 0.01, preconditionFrequency := 1 })]
     -- Each setting with the optimizers it runs. Dropout's random counter and the bfloat16 compute
     -- format do not depend on the optimizer: dropout on CUDA runs Adam, and bfloat16 compute runs
-    -- Adam and SGD with momentum, one with its state on the GPU and one with it on the host.
+    -- Adam and SGD with momentum, one with a history of its own and one with an entrywise rule's.
     let named (names : List String) := optimizers.filter fun (name, _) => names.contains name
     let mut count := 0
     for (device, mixed, model, what, chosen) in [
@@ -866,6 +893,7 @@ def run : IO Unit := do
   checkNewtonSchulz
   checkDeviceRefusals
   checkHouseholder
+  checkEigenOrder
   checkSOAPAgainstHost
   checkRunningStatistics
   checkNormalizedReplay

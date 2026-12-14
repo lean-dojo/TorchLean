@@ -200,17 +200,17 @@ variable {Δ : Type}
 variable {Γ : List Shape}
 
 /-- Every node of the graph satisfies its local adjoint law `NodeData.IsAdjoint`. -/
-def IsAdjoint [CommSemiring α] {ss : List Shape} (g : GraphData α Δ Γ ss) : Prop :=
+def IsAdjoint [CommSemiring α] {ss : SnocList Shape} (g : GraphData α Δ Γ ss) : Prop :=
   g.All fun _ node => node.IsAdjoint
 
 /-- Every node of the graph satisfies its adjoint law at the context that reaches it when the
 graph runs on the inputs `x` at the environment `d` (`NodeData.IsAdjointAt`). -/
-def IsAdjointAt [CommSemiring α] {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
+def IsAdjointAt [CommSemiring α] {ss : SnocList Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
     (d : Δ) : Prop :=
   g.All fun previous node => node.IsAdjointAt (GraphData.eval previous x d) d
 
 /-- A graph whose nodes satisfy their adjoint laws everywhere satisfies them where it runs. -/
-theorem IsAdjoint.at [CommSemiring α] {ss : List Shape} {g : GraphData α Δ Γ ss}
+theorem IsAdjoint.at [CommSemiring α] {ss : SnocList Shape} {g : GraphData α Δ Γ ss}
     (h : g.IsAdjoint) (x : TensorPack α Γ) (d : Δ) : g.IsAdjointAt x d :=
   SnocGraph.All.imp (fun _ _ hnode => hnode.at _ d) h
 
@@ -224,7 +224,7 @@ and sharing are allowed). This mirrors the structure of PyTorch’s dynamic auto
 shape-typed contexts.
 -/
 structure Tape.Graph {α : Type} [Storage α] [CommSemiring α]
-    (Δ : Type) (Γ : List Shape) (ss : List Shape) where
+    (Δ : Type) (Γ : List Shape) (ss : SnocList Shape) where
   /-- The executable graph. -/
   toData : GraphData α Δ Γ ss
   /-- Every node satisfies its local adjoint law. -/
@@ -237,11 +237,11 @@ variable {Δ : Type}
 variable {Γ : List Shape}
 
 /-- The graph with no computed nodes, whose context consists only of the inputs `Γ`. -/
-abbrev nil : Graph (α := α) Δ Γ [] := ⟨.nil, trivial⟩
+abbrev nil : Graph (α := α) Δ Γ .nil := ⟨.nil, trivial⟩
 
 /-- Append one locally correct node that may use the inputs and all preceding results. -/
-abbrev snoc {ss : List Shape} {τ : Shape} (g : Graph (α := α) Δ Γ ss)
-    (node : LawfulNode (α := α) Δ (Γ ++ ss) τ) : Graph (α := α) Δ Γ (ss ++ [τ]) :=
+abbrev snoc {ss : SnocList Shape} {τ : Shape} (g : Graph (α := α) Δ Γ ss)
+    (node : LawfulNode (α := α) Δ (Γ ++ ss) τ) : Graph (α := α) Δ Γ (ss.snoc τ) :=
   ⟨.snoc g.toData node.toNodeData, g.isAdjoint, node.jvp_vjp_adjoint⟩
 
 end Tape.Graph
@@ -258,7 +258,8 @@ it (`GraphData.IsAdjointAt`), `GraphData.backpropCtx` at the inputs `x` and the 
 the adjoint of `GraphData.jvpCtx` there for `TensorPack.dotList`, at every tangent and seed. The
 proof uses only those laws and the commutative semiring laws.
 -/
-theorem jvpCtx_backpropCtx_adjoint {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
+theorem jvpCtx_backpropCtx_adjoint {ss : SnocList Shape} (g : GraphData α Δ Γ ss)
+    (x : TensorPack α Γ)
     (d : Δ) (hg : g.IsAdjointAt x d) :
     ∀ dx seed,
       TensorPack.dotList (α := α) (g.jvpCtx x dx d) seed =
@@ -275,7 +276,7 @@ theorem jvpCtx_backpropCtx_adjoint {ss : List Shape} (g : GraphData α Δ Γ ss)
     let ctx := g.eval x d
     let dctx := g.jvpCtx x dx d
     let dy := node.jvp ctx dctx d
-    let assoc : (Γ ++ ss) ++ [τ] = Γ ++ (ss ++ [τ]) := List.append_assoc Γ ss [τ]
+    let assoc : (Γ ++ ss) ++ [τ] = Γ ++ (ss.snoc τ) := SnocList.append_toList_snoc Γ ss τ
     let seed' : TensorPack α ((Γ ++ ss) ++ [τ]) :=
       Pack.cast (h := assoc.symm) seed
     let seedPrev : TensorPack α (Γ ++ ss) :=
@@ -351,7 +352,7 @@ Global tape soundness: `GraphData.backpropCtx` of `g.toData` is the adjoint of `
 for `TensorPack.dotList`, at every input, tangent, environment and seed: the case of
 `GraphData.jvpCtx_backpropCtx_adjoint` where the local laws hold everywhere.
 -/
-theorem jvpCtx_backpropCtx_adjoint {ss : List Shape} (g : Graph (α := α) Δ Γ ss) :
+theorem jvpCtx_backpropCtx_adjoint {ss : SnocList Shape} (g : Graph (α := α) Δ Γ ss) :
     ∀ x dx d seed,
       TensorPack.dotList (α := α) (g.toData.jvpCtx x dx d) seed =
         TensorPack.dotList (α := α) dx (g.toData.backpropCtx x d seed) :=
@@ -434,12 +435,12 @@ variable {Γ : List Shape}
 block `extra` (`NodeData.weakenMiddle`) and is zero on it in the reverse pass. Nodes appended
 after it can read `extra`. -/
 def weakenMiddle [Zero α] (extra : List Shape) :
-    {ss : List Shape} → GraphData α Δ Γ ss → GraphData α Δ (Γ ++ extra) ss
+    {ss : SnocList Shape} → GraphData α Δ Γ ss → GraphData α Δ (Γ ++ extra) ss
   | _, .nil => .nil
   | _, .snoc g node => .snoc (weakenMiddle extra g) (node.weakenMiddle extra)
 
 /-- The adjoint laws of a graph's nodes hold for the graph over inputs with an inserted block. -/
-theorem IsAdjoint.weakenMiddle [CommSemiring α] (extra : List Shape) {ss : List Shape}
+theorem IsAdjoint.weakenMiddle [CommSemiring α] (extra : List Shape) {ss : SnocList Shape}
     {g : GraphData α Δ Γ ss} (h : g.IsAdjoint) : (g.weakenMiddle extra).IsAdjoint := by
   induction g with
   | nil => trivial
@@ -449,7 +450,7 @@ end Tape.GraphData
 
 /-- The proof-carrying graph `g` over the inputs `Γ ++ extra` (`GraphData.weakenMiddle`). -/
 def Tape.Graph.weakenMiddle {α : Type} [Storage α] [CommSemiring α] {Δ : Type}
-    {Γ ss : List Shape} (extra : List Shape) (g : Graph (α := α) Δ Γ ss) :
+    {Γ : List Shape} {ss : SnocList Shape} (extra : List Shape) (g : Graph (α := α) Δ Γ ss) :
     Graph (α := α) Δ (Γ ++ extra) ss :=
   ⟨g.toData.weakenMiddle extra, g.isAdjoint.weakenMiddle extra⟩
 

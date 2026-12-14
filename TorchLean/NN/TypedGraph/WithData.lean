@@ -54,7 +54,7 @@ It affects evaluation but does not appear in the returned input gradients.
 -/
 structure TypedGraph (α : Type) [Storage α] (Γ : List Shape) (τ : Shape) (Δ : Type := Unit) where
   /-- Shapes of the recorded SSA nodes. -/
-  nodeShapes : List Shape
+  nodeShapes : SnocList Shape
   /-- Executable data for all recorded nodes. -/
   nodes : Tape.GraphData α Δ Γ nodeShapes
   /-- Typed reference to the graph output, which may be an input or any recorded node. -/
@@ -107,8 +107,7 @@ def lower {α Δ : Type} [Storage α]
     (build : GraphM.WithData α Δ Γ (GraphM.Var τ)) :
     Result (TypedGraph α Γ τ Δ) := do
   let (outVar, st) ← TypedGraph.GraphM.run build
-  let output ← TypedGraph.GraphM.Var.toIdx
-    (Γ := Γ) st.nodeShapes outVar
+  let output ← TypedGraph.GraphM.Var.toIdx st.shapes outVar
   pure
     { nodeShapes := st.nodeShapes
       nodes := st.data
@@ -119,7 +118,8 @@ end TypedGraph
 /-- The typed graph that selects the value `output` of the graph data `nodes`. The checked
 theorems of `TypedGraph` apply to it with the certificates of `nodes` (for a `Tape.Graph` `g`,
 `g.toData.toTypedGraph output` and `same := rfl`). -/
-def Tape.GraphData.toTypedGraph {α Δ : Type} [Storage α] {Γ ss : List Shape} {τ : Shape}
+def Tape.GraphData.toTypedGraph {α Δ : Type} [Storage α] {Γ : List Shape} {ss : SnocList Shape}
+    {τ : Shape}
     (nodes : GraphData α Δ Γ ss) (output : Idx (Γ ++ ss) τ) : TypedGraph α Γ τ Δ where
   nodeShapes := ss
   nodes := nodes

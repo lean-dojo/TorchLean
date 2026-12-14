@@ -403,7 +403,7 @@ def probe (name : String) : IO Unit := do
         pure (Buffer.bmm true (← ones 0) wide 0 1 1 1)
     | "empty-scaled-dtype" => do
         let wide ← ones 0 .float64
-        pure (Buffer.scaledBmm true (← ones 0) wide 0 1 1 1 0 0 0.5).1
+        pure (Buffer.scaledBmmGroups true (← ones 0) wide 0 1 1 1 0 0 0.5).1
     | "half" => do
         let half := Buffer.cast a .float16
         pure (Buffer.bmm true half half 1 3 4 3 0 0)
@@ -520,14 +520,14 @@ def checkTapeRefusals : IO Unit := do
         throw <| IO.userError s!"rgemm tape: the refused product of {label} operands changed \
           the tape"
     let attention := Op.scaledDotProductAttention (batch := []) (rows := 3) (keys := 3)
-      (depth := 4) (width := 4) none .twoPass
+      (depth := 4) (width := 4) .unmasked .twoPass
     for (label, a) in operands.take 2 do
       let leaf := TorchLean.Tape.leaf (V := SomeBuffer)
       let (t, queryId) := leaf .empty { shape := [3, 4], buffer := a }
       let (t, keyId) := leaf t { shape := [3, 4], buffer := a }
       let (t, valueId) := leaf t { shape := [3, 4], buffer := a }
       let (recorded, result) ← LibTorch.Tape.apply t "scaled_dot_product_attention" attention
-        (queryId, keyId, valueId, Tensor.scalar 0.5, ()) (pure (Buffer.dtype a))
+        (queryId, keyId, valueId, .data (Tensor.scalar 0.5), ()) (pure (Buffer.dtype a))
       if result.isOk then
         throw <| IO.userError s!"rgemm tape: two-pass attention of {label} leaves was recorded \
           with the reproducible product"

@@ -236,7 +236,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_fold(
       entry.arguments.push_back(size[r]);
       launches.push_back(std::move(entry));
     }
-    torchlean::launch_rows(string_of(source), launches);
+    torchlean::launch_rows(torchlean::compile_rows(source), launches);
     const auto record = host_copy(error);
     if (record.const_data_ptr<int64_t>()[0] != 0) return lean_box(0);
     const uint64_t roots = levels ? size[0] : 0;
@@ -295,19 +295,19 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_expand(
     const auto index_options = torchlean::options().dtype(kLong);
     const auto scalar_options = torchlean::options().dtype(dtype);
     const inputs_on_device blocks(inputs, arity, dtype, stride);
-    const std::string calls_source = string_of(calls);
-    std::vector<std::string> sources;
-    for (uint64_t p = 0; p != slots; ++p)
-      sources.push_back(string_of(lean_array_get_core(arguments, p)));
-    std::vector<std::string> node_sources;
+    // The kernels' Lean strings, borrowed for the call.
+    const b_lean_obj_arg calls_source = calls;
+    std::vector<b_lean_obj_arg> sources;
+    for (uint64_t p = 0; p != slots; ++p) sources.push_back(lean_array_get_core(arguments, p));
+    std::vector<b_lean_obj_arg> node_sources;
     for (size_t p = 0; p != lean_array_size(nodes); ++p)
-      node_sources.push_back(string_of(lean_array_get_core(nodes, p)));
+      node_sources.push_back(lean_array_get_core(nodes, p));
     // Each kernel is compiled at its first launch and held for the later levels, so that the
     // module cache does not compile the kernels of one expansion again from level to level.
     torchlean::rows_kernel calls_kernel;
     std::vector<torchlean::rows_kernel> kernels(sources.size()), node_kernels(node_sources.size());
     const auto compiled = [](torchlean::rows_kernel& kernel,
-                             const std::string& source) -> const torchlean::rows_kernel& {
+                             b_lean_obj_arg source) -> const torchlean::rows_kernel& {
       if (!kernel) kernel = torchlean::compile_rows(source);
       return kernel;
     };
@@ -396,7 +396,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_tree_expand(
       for (const auto& column : scalar)
         parent_scalar.push_back(
             stride == 1 ? aten<"index_select">(column, 0, parent)
-                        : aten<"reshape">(
+                        : torchlean::reshape(
                               aten<"index_select">(
                                   aten<"view">(column, {frontier, static_cast<int64_t>(stride)}),
                                   0, parent),

@@ -10,6 +10,7 @@ public import TorchLean.NN.CLI.Parser
 public import TorchLean.NN.Data.Image
 public import TorchLean.NN.Data.CSV
 public import TorchLean.NN.Text.Tokenizer
+public import TorchLean.NN.Text.GPT2BPE
 public import TorchLeanExamples.Verification.ODE.TextCursor
 public import TorchLeanTest.Harness
 
@@ -21,7 +22,9 @@ certificate numbers), the CSV final newline and the PPM writer. The decimal pars
 keeps the sign of `-0` and rejects `_` separators. A newline-terminated CSV file has no empty last
 row. A PPM with a NaN channel is never written, and its bytes round to nearest. A certificate
 number is read as the pair of its roundings toward $-\infty$ and $+\infty$. Evenly spaced
-language-model windows span the whole corpus.
+language-model windows span the whole corpus. The escapes of GPT-2's `vocab.json` reader decode
+through its public helpers `parseJsonStringAt.parseHex4?.hexVal?` and
+`parseJsonStringAt.combineSurrogate`, which are `Text.Unicode`'s decoder.
 -/
 
 @[expose] public section
@@ -111,6 +114,18 @@ def checkCorpusWindows : IO Unit := do
   expect "no window" (corpusStarts 201 2 0 == [])
   expect "five windows over three starts" (corpusStarts 5 2 5 == [0, 0, 1, 1, 2])
 
+open Text.GPT2BPE in
+/-- The escapes of GPT-2's `vocab.json` reader: hexadecimal digits of both cases, a surrogate pair,
+and a string with both. -/
+def checkVocabularyEscapes : IO Unit := do
+  expect "hexVal? reads both cases"
+    (['0', '9', 'a', 'F', 'g'].map parseJsonStringAt.parseHex4?.hexVal? ==
+      [some 0, some 9, some 10, some 15, none])
+  expect "combineSurrogate joins U+D83D and U+DE00 into U+1F600"
+    (parseJsonStringAt.combineSurrogate 0xD83D 0xDE00 == 0x1F600)
+  expect "a vocabulary string with escapes"
+    (parseJsonStringAt "\"\\u00e9\\ud83d\\ude00\"".toList.toArray 0 matches .ok ("é😀", 20))
+
 /-- Run the text-data checks. -/
 def run : IO Unit := do
   let fixtureDirectory : System.FilePath := ".lake/build/tmp"
@@ -119,6 +134,7 @@ def run : IO Unit := do
   checkCSV fixtureDirectory
   checkPPM fixtureDirectory
   checkCorpusWindows
+  checkVocabularyEscapes
   IO.println "  text data: passed"
 
 end TorchLeanTest.Data.Text

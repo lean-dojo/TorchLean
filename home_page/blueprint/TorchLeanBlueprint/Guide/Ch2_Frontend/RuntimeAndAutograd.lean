@@ -133,8 +133,9 @@ Backend.GraphKernelPlan : Type
 ```
 
 `Tape V` is parameterized only by the type of the values it stores. The CPU tape stores
-`SomeTensor α` and the CUDA tape stores device buffers, while the nodes, parents and reverse sweep
-are the same for both. Each stored value carries its own shape, but the tape's type has no context
+`Tape.Value α`, a tensor (`SomeTensor α`) or the data of an index, Boolean or integer output, and
+the CUDA tape stores device buffers, while the nodes, parents and reverse sweep are the same for
+both. Each stored value carries its own shape, but the tape's type has no context
 of node shapes, so agreement between a node and the parents named by its identifiers is checked at
 runtime. *Shape Erasure and Recovery* below shows the corresponding checked cast.
 
@@ -217,9 +218,9 @@ scalar. The input is $`x=(3,-1.5)`:
 -- shared input appears as a parent of both.
 /-- `z = x*x + x*x`, summed, built on the eager tape. -/
 def rtTwice :
-    Result (Nat × Tape (SomeTensor Float)) := do
+    Result (Nat × Tape (Tape.Value Float)) := do
   let (t, x) := Tape.leaf Tape.empty
-    (SomeTensor.ofTensor ([3.0, -1.5] : Tensor Float [2]))
+    (Tape.Value.ofTensor ([3.0, -1.5] : Tensor Float [2]))
     (name := "x")
   let (t, a, _) ← Tape.apply t "mul" (Op.mul (s := [2]))
     (x, x, ())
@@ -269,7 +270,7 @@ Each node also stores its backward rule, a closure that the printout above omits
 ```
 -- A local rule may emit several contributions to the same
 -- parent.
-backward : SomeTensor α → Result (Array (Nat × SomeTensor α))
+backward : Tape.Value α → Result (Array (Nat × Tape.Value α))
 ```
 
 Given the cotangent of the node's value, the closure returns one contribution per argument
@@ -302,7 +303,7 @@ At `x = (3, -1.5)` this is `(12, -6)`. Seed the scalar with `1` and read node `0
 -- stored shape is checked.
 /-- Seed the scalar output, then read the leaf gradient. -/
 def rtLeafGrad
-    (built : Result (Nat × Tape (SomeTensor Float))) :
+    (built : Result (Nat × Tape (Tape.Value Float))) :
     Result (Tensor Float [2]) := do
   let (out, tape) ← built
   let grads ← Tape.backward tape out
@@ -319,8 +320,9 @@ Except.ok [12.000000, -6.000000]
 
 Each `mul` returns two contributions to node `0`, one per occurrence of `x`, so the leaf receives
 four contributions in total, which must be added. Accumulation happens in one place,
-`SomeTensor.add` in {src "TorchLean/NN/Tape/CPU.lean"}[`Tape/CPU.lean`], which checks that the two
-shapes agree before adding. Reverse-mode differentiation on a DAG sums contributions over paths
+`Tape.Value.add` in {src "TorchLean/NN/Tape/CPU.lean"}[`Tape/CPU.lean`], which adds two tensors with
+`SomeTensor.add`, checking that their shapes agree, and refuses data, which no gradient reaches.
+Reverse-mode differentiation on a DAG sums contributions over paths
 {Informal.citep baydin2018}[], and this function is where the sum is taken.
 
 This is also why TorchLean's autograd proofs have two layers. There are local derivative facts, one
@@ -385,23 +387,23 @@ The stop-gradient node, built the way the eager session
 builds it: the forward value is reused, the parent edge
 stays, and the local rule returns no contributions.
 -/
-def rtDetachNode (tape : Tape (SomeTensor Float))
+def rtDetachNode (tape : Tape (Tape.Value Float))
     (id : Nat) :
-    Result (Tape (SomeTensor Float) × Nat) := do
+    Result (Tape (Tape.Value Float) × Nat) := do
   let value ←
     Tape.requireValue (α := Float) (t := tape) (s := [2]) id
   pure <| Tape.addNode tape
     { name := some "detach"
-      value := SomeTensor.ofTensor value
+      value := Tape.Value.ofTensor value
       requiresGrad := false
       parents := #[id]
       backward := fun _ => .ok #[] }
 
 /-- The same computation, second branch stopped. -/
 def rtStopped :
-    Result (Nat × Tape (SomeTensor Float)) := do
+    Result (Nat × Tape (Tape.Value Float)) := do
   let (t, x) := Tape.leaf Tape.empty
-    (SomeTensor.ofTensor ([3.0, -1.5] : Tensor Float [2]))
+    (Tape.Value.ofTensor ([3.0, -1.5] : Tensor Float [2]))
     (name := "x")
   let (t, a, _) ← Tape.apply t "mul" (Op.mul (s := [2]))
     (x, x, ())
@@ -699,8 +701,9 @@ A parameter pack holds tensors of different shapes with one element type:
 ```
 
 The pack's type keeps that dependent list. A tape can't, because `Tape V` has no shape index, and
-neither can a registry that iterates over parameters by name. Both store `SomeTensor α`, a
-structure holding a shape and a tensor of that shape, so one collection holds different shapes
+neither can a registry that iterates over parameters by name. The registry stores `SomeTensor α`,
+and so does every tensor value of the CPU tape (`Tape.Value.tensor`), a structure holding a shape
+and a tensor of that shape, so one collection holds different shapes
 while each entry keeps its own shape and value together.
 
 ```lean (name := rtPack)

@@ -72,7 +72,8 @@ variable {toSpec : α → ℝ} {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA}
 /-- Error bounds for the JVP (`Tape.GraphData.jvpCtx`) of the runtime graph against that of the
 spec graph, from the bounds `epsIn` of the inputs and `epsTan` of their tangents, propagated in the
 same order. -/
-def tangentBounds {Γ ss : List Shape} (g : SnocGraph (TanNode (α := α) toSpec dR dA) Γ ss)
+def tangentBounds {Γ : List Shape} {ss : SnocList Shape} (g : SnocGraph (TanNode (α
+    := α) toSpec dR dA) Γ ss)
     (epsIn : ErrorBounds Γ) (xR : TensorPack α Γ) (epsTan : ErrorBounds Γ)
     (dxR : TensorPack α Γ) : ErrorBounds (Γ ++ ss) :=
   g.eval (fun h => Pack.cast h)
@@ -84,7 +85,8 @@ def tangentBounds {Γ ss : List Shape} (g : SnocGraph (TanNode (α := α) toSpec
 
 /-- The premises of the JVP bounds of the nodes of a tangent graph, each at the bounds and runtime
 values that reach its node. -/
-def tangentPremises {Γ ss : List Shape} (g : SnocGraph (TanNode (α := α) toSpec dR dA) Γ ss)
+def tangentPremises {Γ : List Shape} {ss : SnocList Shape} (g : SnocGraph (TanNode (α
+    := α) toSpec dR dA) Γ ss)
     (epsIn : ErrorBounds Γ) (xR : TensorPack α Γ) (epsTan : ErrorBounds Γ) (dxR : TensorPack α Γ) :
     Prop :=
   g.All fun previous node =>
@@ -100,7 +102,8 @@ the premises of the forward and JVP bounds hold, then the JVP (`Tape.GraphData.j
 runtime graph at `dA` approximates that of the spec graph at `dR` with the bounds
 `tangentBounds g epsIn xR epsTan dxR`.
 -/
-theorem tangent_approx {Γ ss : List Shape} (g : SnocGraph (TanNode (α := α) toSpec dR dA) Γ ss)
+theorem tangent_approx {Γ : List Shape} {ss : SnocList Shape} (g : SnocGraph (TanNode (α
+    := α) toSpec dR dA) Γ ss)
     (xS : TensorPack ℝ Γ) (xR : TensorPack α Γ) (epsIn : ErrorBounds Γ)
     (dxS : TensorPack ℝ Γ) (dxR : TensorPack α Γ) (epsTan : ErrorBounds Γ)
     (hx : ApproxCtx (α := α) toSpec xS xR epsIn)
@@ -115,7 +118,7 @@ theorem tangent_approx {Γ ss : List Shape} (g : SnocGraph (TanNode (α := α) t
   | nil => exact ApproxCtx.cast (List.append_nil Γ).symm hdx
   | snoc g node ih =>
       have ih' := ih hforward.1 htangent.1
-      exact ApproxCtx.cast (List.append_assoc _ _ _)
+      exact ApproxCtx.cast (SnocList.append_toList_snoc _ _ _)
         (ApproxCtx.snoc ih' (node.jvp_sound _ _ _ _ _ _ htangent.2
           (eval_approx (g.map TanNode.toFwdNode) xS xR epsIn hx hforward.1) ih'))
 

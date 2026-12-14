@@ -8,12 +8,14 @@ module
 
 public import TorchLean.NN.Layer
 public import TorchLean.NN.Functional
+public import TorchLean.NN.Functional.Upsample
 
 /-!
 # Convolution and pooling layers
 
-Convolution, transpose convolution, max pooling and average pooling layers for channels-first
-inputs behind any batch shape and with any number of spatial axes, each with the geometry of a
+Convolution, transpose convolution, max pooling, average pooling and nearest-neighbour upsampling
+layers for channels-first inputs behind any batch shape and with any number of spatial axes, and
+the 2-D pixel shuffle, each with the geometry of a
 `Shape.Window` over its spatial axes: kernel extents, strides, padding before and after each axis,
 and dilations. The checks of the layers, which the builders run too, are `validateConvolution`,
 `validateConvTranspose` and `Shape.Window.validatePool`: they reject a zero channel count, a zero
@@ -102,6 +104,12 @@ namespace nn.Layer
 
 open TorchLean.Tensor
 
+/-- The kernel initialization of a convolution weight of shape `weightShape`: `weightInit?`, or by
+default Xavier uniform with PyTorch's fans of that shape (`Init.Scheme.xavierOf`), so the bound
+shrinks with the fan in and the fan out as the linear layers' does. -/
+def convInit (weightShape : Shape) (weightInit? : Option Init.Scheme) : Init.Scheme :=
+  weightInit?.getD (.xavierOf weightShape)
+
 /-- The state and forward of a convolution layer: a weight of shape `weightShape` drawn from
 `weightInit` under `weightSeed` and, when `bias`, a bias of shape `[channels]` that starts at zero.
 The forward is `run` on the weight, the bias (`none` without one) and the input. -/
@@ -133,7 +141,9 @@ Parameters:
 - weight: `(outChannels × inChannels / groups × kernel[0] × ... × kernel[d-1])`,
 - bias: `(outChannels)`, when `bias` holds (`withOptionalBias`).
 
-The weight starts from `weightInit` under `weightSeed`, and the bias starts at zero. The output grid
+The weight starts from `convInit weightShape weightInit?` under `weightSeed`: `weightInit?`, or
+Xavier uniform with fan in `inChannels / groups * kernel` and fan out `outChannels * kernel` for the
+kernel volume `kernel`, PyTorch's fans. The bias starts at zero. The output grid
 is `window.convOutputSpatial inputSize`: along axis `a` the floor-mode sliding-window length
 `(input[a] + padLow[a] + padHigh[a] - dilation[a] * (kernel[a] - 1) - 1) / stride[a] + 1`.
 With `groups` the channels split into that many groups, each output group reading only its own
@@ -146,18 +156,19 @@ sides of an axis alike.
 def conv (batchShape : Shape) {d : Nat} (inChannels outChannels : Nat) (window : Shape.Window d)
     (inputSize : Tensor Nat [d])
     (weightSeed : Nat := 0)
-    (weightInit : Init.Scheme := .uniform (-0.1) 0.1)
+    (weightInit? : Option Init.Scheme := none)
     (groups : Nat := 1) (bias : Bool := true) :
     Layer
       (batchShape ++ Shape.dim inChannels (inputSize.to Shape))
       (batchShape ++ Shape.dim outChannels ((window.convOutputSpatial inputSize).to Shape)) :=
+  let weightShape :=
+    Shape.dim outChannels (Shape.dim (inChannels / groups) (List.ofFn window.kernel))
   withOptionalBias
     (s!"Conv(rank={d}, in={inChannels}, out={outChannels}" ++
       (if groups = 1 then "" else s!", groups={groups}") ++ (if bias then ")" else ", bias=false)"))
-    (Shape.dim outChannels (Shape.dim (inChannels / groups) (List.ofFn window.kernel)))
-    outChannels weightInit weightSeed bias
+    weightShape outChannels (convInit weightShape weightInit?) weightSeed bias
     (validateConvolution inChannels outChannels groups inputSize window
-      (window.convOutputSpatial inputSize) weightInit "Conv")
+      (window.convOutputSpatial inputSize) (convInit weightShape weightInit?) "Conv")
     fun {α} _ _ {m} _ _ weight bias input =>
       -- `validateConfig` implies the geometry is valid, so the zero output is never read.
       if valid : (Shape.ConvDims.channelsFirst (n := 1) (c := inChannels) (o := outChannels)
@@ -179,6 +190,9 @@ Parameters:
 - weight: `(inChannels × outChannels / groups × kernel[0] × ... × kernel[d-1])`,
 - bias: `(outChannels)`, when `bias` holds (`withOptionalBias`).
 
+The weight starts from `convInit weightShape weightInit?` under `weightSeed`: `weightInit?`, or
+Xavier uniform with PyTorch's fans of the weight, fan in `outChannels / groups * kernel` and fan
+out `inChannels * kernel`. The bias starts at zero.
 The output grid is `window.transposedOutputSpatial inputSize outputPadding`: along axis `a`,
 `(input[a] - 1) * stride[a] - padLow[a] - padHigh[a] + dilation[a] * (kernel[a] - 1)
 + outputPadding[a] + 1`. With `groups` the channels split into that many groups, each output group
@@ -191,18 +205,20 @@ alike.
 def convTranspose (batchShape : Shape) {d : Nat} (inChannels outChannels : Nat)
     (window : Shape.Window d) (inputSize : Tensor Nat [d])
     (weightSeed : Nat := 0)
-    (weightInit : Init.Scheme := .uniform (-0.1) 0.1) (groups : Nat := 1)
+    (weightInit? : Option Init.Scheme := none) (groups : Nat := 1)
     (outputPadding : Fin d → Nat := fun _ => 0) (bias : Bool := true) :
     Layer
       (batchShape ++ Shape.dim inChannels (inputSize.to Shape))
       (batchShape ++ Shape.dim outChannels
         ((window.transposedOutputSpatial inputSize outputPadding).to Shape)) :=
+  let weightShape :=
+    Shape.dim inChannels (Shape.dim (outChannels / groups) (List.ofFn window.kernel))
   withOptionalBias
     (s!"ConvTranspose(rank={d}, in={inChannels}, out={outChannels}" ++
       (if groups = 1 then "" else s!", groups={groups}") ++ (if bias then ")" else ", bias=false)"))
-    (Shape.dim inChannels (Shape.dim (outChannels / groups) (List.ofFn window.kernel)))
-    outChannels weightInit weightSeed bias
-    (validateConvTranspose inChannels outChannels groups inputSize window outputPadding weightInit)
+    weightShape outChannels (convInit weightShape weightInit?) weightSeed bias
+    (validateConvTranspose inChannels outChannels groups inputSize window outputPadding
+      (convInit weightShape weightInit?))
     fun {α} _ _ {m} _ _ weight bias input =>
       -- `validateConfig` implies that `groups` divides `outChannels`, so the zero output is never
       -- read.
@@ -263,6 +279,48 @@ def avgPool (batchShape : Shape) {d : Nat} (channels : Nat) (window : Shape.Wind
           functional.pool (m := m) (α := α) (leadingShape := batchShape)
             (channels := channels) (inSpatial := inputSize) (.avg countIncludePad) window input
             ceilMode
+  }
+
+/--
+Nearest-neighbour upsampling layer for a channels-first tensor
+`batchShape ++ (channels, spatial...)`, `axes` holding each spatial extent with its integer factor
+(`functional.upsampleNearest`). It has no state; the check rejects a zero factor.
+
+PyTorch analogy: `torch.nn.Upsample(scale_factor=factors, mode="nearest")` with integer factors.
+-/
+def upsampleNearest (batchShape : Shape) (channels : Nat) (axes : List (Nat × Nat)) :
+    Layer (batchShape ++ channels :: functional.Upsample.input axes)
+      (batchShape ++ channels :: functional.Upsample.output axes) :=
+  { kind := s!"UpsampleNearest(factors={axes.map Prod.snd})"
+    stateShapes := []
+    init := .nil
+    validateConfig := do
+      if axes.any (·.2 == 0) then throw "UpsampleNearest: factors must be positive"
+    forward := fun _ {α} _ _ =>
+      fun {m} _ _ =>
+        fun input =>
+          functional.upsampleNearest (m := m) (α := α) (leading := batchShape)
+            (channels := channels) axes input
+  }
+
+/--
+Pixel shuffle layer with factor `r` for `batchShape ++ [channels * (r * r), height, width]`
+(`functional.pixelShuffle`). It has no state; the check rejects `r = 0`.
+
+PyTorch analogy: `torch.nn.PixelShuffle(r)`.
+-/
+def pixelShuffle (batchShape : Shape) (channels height width r : Nat) :
+    Layer (batchShape ++ [channels * (r * r), height, width])
+      (batchShape ++ [channels, height * r, width * r]) :=
+  { kind := s!"PixelShuffle({r})"
+    stateShapes := []
+    init := .nil
+    validateConfig := do
+      if r = 0 then throw "PixelShuffle: the factor must be positive"
+    forward := fun _ {α} _ _ =>
+      fun {m} _ _ =>
+        fun input =>
+          functional.pixelShuffle (m := m) (α := α) (leading := batchShape) r input
   }
 
 end nn.Layer

@@ -465,9 +465,7 @@ theorem ibp?_encloses {G : IR.Graph} {P : IR.Payload α}
         (F := fun z => z * ((1 / 2 : ℚ) : ℝ) *
           (1 + Erf.erf (z * MathFunctions.sqrt ((1 / 2 : ℚ) : ℝ))))
         (fun _ => rfl)
-        (fun _ => by
-          simp only [GELUApproximation.Formula.value, Context.geluErf, Context.isInf_real,
-            Bool.false_eq_true, ↓reduceIte]; rfl)
+        (fun _ => by simp only [GELUApproximation.Formula.value, Context.geluErf]; rfl)
         (zeroHullBounds_enclosure gelu_mem_real) hpe hc (fun _ => id) h
     · exact encloses_bounds Op.rule?_gelu (fun _ => rfl) (fun _ => rfl)
         (zeroHullBounds_enclosure Activation.geluTanh_mem_real) hpe hc (fun _ => id) h

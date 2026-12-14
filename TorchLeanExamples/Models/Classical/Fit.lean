@@ -32,9 +32,9 @@ def mix (k : Nat) : Nat := (k * 2654435761 + 12345) % 4294967296 / 65536
 /-- Parse the run flags of `name` over `base`, build the trainer with `create`, take `steps`
 full-batch steps on `samples` (`Trainer.Session.fullBatch`) and print the losses, the training-mode
 ones with `trainingLoss`. -/
-def main {σ τ : Shape} (name : String) (base : Trainer.RunConfig) (steps : Nat)
-    (create : Trainer.RunConfig → TorchLean.Trainer σ τ)
-    (samples : Array (Sample.Supervised Float σ τ)) (args : List String)
+def main {σ τ : Shape} {target : autograd.Model.Target} (name : String) (base : Trainer.RunConfig)
+    (steps : Nat) (create : Trainer.RunConfig → TorchLean.Trainer σ τ target)
+    (samples : Array (target.Sample Float σ)) (args : List String)
     (trainingLoss : Bool := false) : IO Unit := do
   let runtime ← Trainer.RunConfig.parseCommandLine name args base
   let session ← (create runtime).open

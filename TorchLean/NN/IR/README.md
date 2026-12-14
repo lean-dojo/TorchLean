@@ -49,6 +49,11 @@ the modules that declare the names it uses, such as `TorchLean.NN.IR.Eval` for `
   returns the checked graph of registered operators it recorded, with its payload.
 - `TorchLean.IR.opTable` (`TorchLean/NN/IR/Table.lean`) is the op table that the Python captures
   read.
+- `TorchLean.IR.Graph.tangent` (`TorchLean/NN/IR/Tangent.lean`) appends the forward-mode tangent of
+  every node, by the rules of `IR.Tangent.rule`, and `TorchLean.IR.Replay.run`
+  (`TorchLean/NN/IR/Replay.lean`) runs graph nodes through any interpreter of the `Ops` interface,
+  an eager session's tape included; the forward-mode interpreter `Dual.M`
+  (`TorchLean/NN/Dual/Ops.lean`) runs those rules this way.
 
 ## Documentation
 

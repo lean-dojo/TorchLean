@@ -14,18 +14,27 @@ public import TorchLeanTest.Harness.Model
 /-!
 # The graph convolutional network in native `Float` against `ℚ`, and on a ring
 
-The graphs are rings, where Kipf and Welling's renormalized adjacency
-`Â = D̃^{-1/2} (A + I) D̃^{-1/2}` is `(A + I) / 3`, since every node has two neighbors.
+The graphs are rings with a self-loop at every node, where Kipf and Welling's renormalized
+adjacency `Â = D̃^{-1/2} (A + I) D̃^{-1/2}` has the weight `1/3` on every edge, since every node has
+two neighbors.
 
 `run.checkExact` takes `GCN.sequential` on the ring of five nodes, three input features, four hidden
-and two outputs, with the output layer on another matrix, so that the test confirms that each layer
-uses its own adjacency. Every operation of the model is rational, and every entry of the fixture is
-a binary64 number but `1/3`, which `Float` rounds. The mean squared error of the model on the CPU
-tape in native `Float` must be within `1e-12` of the error of `GCN.forward` over `ℚ`, and its
-gradient with respect to the six state tensors, the input and the target within `1e-12` of the
-central differences over `ℚ` at the step `2^-60`. No first-layer value is within `2^-50` of the ReLU
-kink, so along each coordinate the loss is quadratic on that step and the differences are its
-derivatives exactly.
+and two outputs, with the output layer on the complete graph of five nodes (self-loops included)
+with other weights, so that the test confirms that each layer uses its own graph and weights. Every
+operation of the model is rational, and every entry of the fixture is a binary64 number but `1/3`,
+which `Float` rounds. The mean squared error of the model on the CPU tape in native `Float` must be
+within `1e-12` of the error of `GCN.forward` over `ℚ`, and its gradient with respect to the six
+state tensors (the edge weights of both layers among them), the input and the target within `1e-12`
+of the central differences over `ℚ` at the step `2^-60`. No first-layer value is within `2^-50` of
+the ReLU kink, so along each coordinate the loss is quadratic on that step and the differences are
+its derivatives exactly.
+
+`run.checkNormalized` builds the same weights with the library's `nn.Graph.gcn` from the ring
+without self-loops, on rings of three to nine nodes: every node must enter exactly the edges from
+its two neighbors and from itself (`withSelfLoops` adds the self-loop), and every weight must be
+the binary64 word of `s · s` with `s = 1 / √3` rounded once at each operation,
+`d̃ᵢ^{-1/2} · d̃ⱼ^{-1/2}` at the in-degree three, which is two ulps (`2^-54`) above the rounded
+`1/3`: `0.33333333333333343`.
 
 `run.checkLearns` trains a graph classifier on the ring of eight nodes: two nodes are marked, and
 the class says whether they are neighbors. The one input feature is `1` at the two marked nodes and
@@ -41,8 +50,8 @@ is a rotation of a trained one, `Â` commutes with the rotation of the nodes, an
 at distances `1, 2, 3, 4` come in the proportions `2 : 2 : 2 : 1` of the held-out ones, so the
 held-out loss is the training loss up to the rounding of the sums. The training loss must fall below
 half of its initial value and below `0.05`, the held-out loss must be within `1e-12` relative of it,
-every pair must be classified correctly, and the two adjacency buffers must still be the ring. The
-run goes from `0.627` to `0.00199`.
+every pair must be classified correctly, and the two edge-weight buffers must still be the ring's.
+The run goes from `0.627` to `0.00199`.
 -/
 
 @[expose] public section
@@ -53,11 +62,22 @@ open TorchLeanTest.Harness (expect)
 open TorchLeanTest.Harness.Model
 open scoped TorchLean.RationalAlgebraic
 
-/-- The renormalized adjacency `(A + I) / 3` of the ring of `n` nodes, where node `i` neighbors
-`i ± 1 mod n`. -/
-def ring {α : Type} [Storage α] [Context α] (n : Nat) : Tensor α [n, n] :=
-  Tensor.ofFlatFn fun k =>
-    if (k.val % n + n - k.val / n) % n ∈ [0, 1, n - 1] then ((1 / 3 : ℚ) : α) else 0
+/-- The ring of `n` nodes with a self-loop at every node: the edges `i - 1 → i`, `i → i` and
+`i + 1 → i` (indices mod `n`) of each node in node order. -/
+def ringGraph (n : Nat) : nn.Graph n :=
+  nn.Graph.ofList n <| (List.range n).flatMap fun i =>
+    [((i + n - 1) % n, i), (i, i), ((i + 1) % n, i)]
+
+/-- The renormalized weight `1/3` on every edge of `ringGraph n`. -/
+def ringWeights {α : Type} [Storage α] [Context α] (n : Nat) : Tensor α [(ringGraph n).count] :=
+  Tensor.ofFn fun _ => ((1 / 3 : ℚ) : α)
+
+/-- The ring of `n` nodes with Kipf and Welling's weights, `(A + I) / 3`. -/
+def ring (n : Nat) : nn.WeightedGraph n := ⟨ringGraph n, ringWeights n⟩
+
+/-- The complete graph of `n` nodes with self-loops: edge `k` runs from `k mod n` to `k / n`. -/
+def complete (n : Nat) : nn.Graph n :=
+  nn.Graph.ofList n <| (List.range (n * n)).map fun k => (k % n, k / n)
 
 /-- The value `((37 k + phase) mod 101 - 50) / 64`. -/
 def run.checkExact.exactPoint.pattern.patternValue (phase k : Nat) : ℚ :=
@@ -70,7 +90,8 @@ def run.checkExact.exactPoint.pattern {α : Type} [Storage α] [Context α] {s :
   Tensor.ofFlatFn fun k => ((pattern.patternValue phase k.val : ℚ) : α)
 
 /-- The model of `run.checkExact`. -/
-def model : nn.Sequential [5, 3] [2] := TorchLean.GCN.sequential (ring 5) 3 4 2
+def model : nn.Sequential [5, 3] [2] :=
+  TorchLean.GCN.sequential (ring 5) 3 4 2 (complete 5).unweighted
 
 /-- The state of `model`, its input and its target. -/
 abbrev exactShapes : List Shape := nn.Sequential.stateShapes model ++ [[5, 3], [2]]
@@ -79,24 +100,27 @@ abbrev exactShapes : List Shape := nn.Sequential.stateShapes model ++ [[5, 3], [
 def run.checkExact.exactLoss : Program Float (exactShapes ++ []) Shape.scalar :=
   autograd.Model.program model autograd.Model.Loss.mse
 
-/-- The record of `run.checkExact` at the entries `p`: the state in the order of `GCN.state`. -/
+/-- The record of `run.checkExact` at the entries `p`: the state in the order of `GCN.state`, the
+15 edge weights of the ring, then the 25 of the complete graph. -/
 def run.checkExact.exactAt.recordOf {α : Type} [Storage α] [Inhabited α] (p : Array α) :
-    TorchLean.GCN 5 3 4 2 α :=
+    TorchLean.GCN (ringGraph 5) (complete 5) 3 4 2 α :=
   let cut {s : Shape} (start : Nat) : Tensor α s := Tensor.ofFlatFn fun k => p[start + k.val]!
-  { inputLayer := { adjacency := cut 0, weight := cut 25, bias := cut 37 }
-    outputLayer := { adjacency := cut 41, weight := cut 66, bias := cut 74 } }
+  { inputLayer := { edgeWeight := cut 0, weight := cut 15, bias := cut 27 }
+    outputLayer := { edgeWeight := cut 31, weight := cut 56, bias := cut 64 } }
 
-/-- The point of `run.checkExact`: the input layer on `ring 5` and the output layer on the pattern
-at 51, the weights and biases the patterns at 23, 30, 37 and 44, the input the pattern at 58 and the
-target the pattern at 65. -/
+/-- The point of `run.checkExact`: the input layer on `ring 5` and the output layer on the complete
+graph with the edge weights of the pattern at 51, the weights and biases the patterns at 23, 30, 37
+and 44, the input the pattern at 58 and the target the pattern at 65. -/
 def run.checkExact.exactPoint {α : Type} [Storage α] [Context α] : TensorPack α exactShapes :=
   Pack.append
-    (TorchLean.GCN.state
+    (TorchLean.GCN.state (
       { inputLayer :=
-          { adjacency := ring 5, weight := exactPoint.pattern 23, bias := exactPoint.pattern 30 }
+          { edgeWeight := ringWeights 5, weight := exactPoint.pattern 23
+            bias := exactPoint.pattern 30 }
         outputLayer :=
-          { adjacency := exactPoint.pattern 51, weight := exactPoint.pattern 37
-            bias := exactPoint.pattern 44 } })
+          { edgeWeight := exactPoint.pattern 51, weight := exactPoint.pattern 37
+            bias := exactPoint.pattern 44 } } :
+        TorchLean.GCN (ringGraph 5) (complete 5) 3 4 2 α))
     (.cons (exactPoint.pattern 58) (.cons (exactPoint.pattern 65) .nil))
 
 /-- The entries of a pack, tensor after tensor, row-major. -/
@@ -105,13 +129,13 @@ def run.checkExact.entriesOf {α : Type} [Storage α] : {ss : List Shape} → Te
   | _ :: _, .cons t rest => t.toArray ++ entriesOf rest
 
 /-- The first-layer values before the ReLU and the mean squared error of `GCN.forward` over `ℚ`
-at the entries `p`, the input at entry `76` and the target at `91`. -/
+at the entries `p`, the input at entry `66` and the target at `81`. -/
 def run.checkExact.exactAt (p : Array ℚ) : Array ℚ × ℚ :=
   let record := exactAt.recordOf p
-  let x : Tensor ℚ [5, 3] := Tensor.ofFlatFn fun k => p[76 + k.val]!
+  let x : Tensor ℚ [5, 3] := Tensor.ofFlatFn fun k => p[66 + k.val]!
   let y := (record.forward x).toArray
-  let d₀ := y[0]! - p[91]!
-  let d₁ := y[1]! - p[92]!
+  let d₀ := y[0]! - p[81]!
+  let d₁ := y[1]! - p[82]!
   ((record.inputLayer.forward x).toArray, (d₀ * d₀ + d₁ * d₁) / 2)
 
 /-- The forward and gradient checks of the module docstring. -/
@@ -174,13 +198,30 @@ def run.checkLearns : IO Unit := do
   expectClassified "GCN on marked pairs" run.session
     (checkLearns.pairs true ++ checkLearns.pairs false)
   let state := ((← run.session.state).bits).map Float.ofBits
-  let ringEntries := (ring 8 : Tensor Float [8, 8]).toArray
-  expect "GCN on marked pairs: training changed an adjacency buffer"
-    (state.extract 0 64 == ringEntries && state.extract 80 144 == ringEntries)
+  let ringEntries := (ringWeights 8 : Tensor Float [(ringGraph 8).count]).toArray
+  expect "GCN on marked pairs: training changed an edge-weight buffer"
+    (state.extract 0 24 == ringEntries && state.extract 40 64 == ringEntries)
+
+/-- The normalized-weight check of the module docstring. -/
+def run.checkNormalized : IO Unit := do
+  for n in [3:10] do
+    let plain : nn.Graph n := nn.Graph.ofList n <| (List.range n).flatMap fun i =>
+      [((i + n - 1) % n, i), ((i + 1) % n, i)]
+    let normalized := nn.Graph.gcn plain
+    let edges := (List.finRange normalized.graph.count).map normalized.graph.edge
+    for i in List.finRange n do
+      let sources := (edges.filter (·.2 == i)).map (·.1.val)
+      expect s!"nn.Graph.gcn on the ring of {n}: node {i} enters the edges from {sources}"
+        (sources.mergeSort == [(i.val + n - 1) % n, i.val, (i.val + 1) % n].mergeSort)
+    let s : Float := 1 / Float.sqrt 3
+    for w in normalized.weight.toArray do
+      expect s!"nn.Graph.gcn on the ring of {n}: weight {w}, not {s * s}"
+        (w.toBits == (s * s).toBits && Float.abs (w - 1 / 3) ≤ 2 * Float.scaleB 1 (-54))
 
 /-- The checks of the module docstring. -/
 def run : IO Unit := do
   run.checkExact
+  run.checkNormalized
   run.checkLearns
 
 end TorchLeanTest.Models.GCN

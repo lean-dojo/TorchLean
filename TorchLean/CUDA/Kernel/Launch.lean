@@ -34,8 +34,9 @@ builds link the same symbols, which return an ordinary error instead of running 
 
 namespace TorchLean.Kernel
 
-/-- A generated kernel ready to run: its scalar format, the number of operands it reads and its
-CUDA source, emitted for that format and operand count. Only `Launch.of` makes one. -/
+/-- A generated kernel ready to run: its scalar format, the number of operands it reads, its
+CUDA source, emitted for that format and operand count, and whether it reads every operand only at
+the output index. Only `Launch.of` makes one. -/
 structure Launch where
   private mk ::
   /-- The format of the operands' and the output's scalars. -/
@@ -44,6 +45,10 @@ structure Launch where
   inputs : Nat
   /-- The CUDA source. -/
   source : String
+  /-- Whether every load of the expression reads its operand at the output index and nowhere
+  else (`Expr.readsAt 0`, whose meaning `Expr.eval_eq_of_readsAt` states): over operands of the
+  output's size such a kernel reads nothing out of bounds, so its launch needs no bounds record. -/
+  pointwise : Bool
 
 /-- The launch of `expr` over `inputs` operands in `format`, whose scalars `bits` encodes as words
 of the format. It fails when the expression reads an operand past `inputs` or uses an operation the
@@ -53,10 +58,10 @@ format's emitter does not support. -/
   match format with
   | .native native => do
     let source ← Kernel.CUDA.emit native (fun x => (bits x).toUInt64) inputs expr
-    pure ⟨format, inputs, source.text⟩
+    pure ⟨format, inputs, source.text, expr.readsAt 0⟩
   | .binary binary => do
     let source ← Kernel.CUDA.emitBinary binary bits inputs expr
-    pure ⟨format, inputs, source⟩
+    pure ⟨format, inputs, source, expr.readsAt 0⟩
 
 /-- The launch of `expr` over `inputs` operands of the scalar type of `scalar`, in its format and
 with its words. -/

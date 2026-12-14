@@ -10,6 +10,7 @@ public import TorchLean.NN.Program
 public import TorchLean.NN.Ops.Tensor
 public import TorchLean.Tensor.Layers.Conv.Window
 public import TorchLean.Tensor.Shape.Broadcast
+public import TorchLean.Tensor.Movement.Positions
 
 @[expose] public section
 
@@ -220,10 +221,11 @@ def layerNorm {α : Type} [Storage α] [Context α]
       (normalized := normalized) rfl rfl rfl)
     (x, weight, bias, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar eps)), ())
 
-/-- Scaled dot-product attention `softmax (scale · q kᵀ) v` over any leading batch axes, through
-the registered `Op.scaledDotProductAttention`: an optional mask of allowed score entries, shared by
-the batch, and the softmax schedule. The scale defaults to `1 / Attention.scaleDenominator depth`,
-the inverse square root of the depth.
+/-- Scaled dot-product attention `softmax (scale · q kᵀ) v` over any leading batch axes, through the
+registered `Op.scaledDotProductAttention`: an optional mask of allowed score entries, shared by the
+batch, at the operator's Boolean port (a recorded mask, such as a comparison's output, or constant
+data, `Ops.dataConst`), and the softmax schedule. The scale defaults to `1 /
+Attention.scaleDenominator depth`, the inverse square root of the depth.
 
 PyTorch analogue: `torch.nn.functional.scaled_dot_product_attention(query, key, value,
 attn_mask=mask, scale=scale)` with a Boolean mask and no dropout.
@@ -234,24 +236,26 @@ def scaledDotProductAttention {α : Type} [Storage α] [Context α]
     (query : Ref (m := m) (α := α) (batch ++ [rows, depth]))
     (key : Ref (m := m) (α := α) (batch ++ [keys, depth]))
     (value : Ref (m := m) (α := α) (batch ++ [keys, width]))
-    (mask : Option (Tensor Bool [rows, keys]) := none)
+    (mask : Option (Ops.DataRef (m := m) (α := α) Bool [rows, keys]) := none)
     (scale : α := 1 / Attention.scaleDenominator depth)
     (schedule : Softmax.Schedule := .twoPass) :
     m (Ref (m := m) (α := α) (batch ++ [rows, width])) :=
   Ops.apply (m := m) (α := α)
     (.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys) (depth := depth)
-      (width := width) mask schedule)
-    (query, key, value, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar scale)), ())
+      (width := width) (Op.Masking.of mask) schedule)
+    (query, key, value, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar scale)),
+      Op.maskArgs mask)
 
-/-- Self-attention over any prefix shape, with an optional output-feature bias; each projection
-weight is `[out, in]`, as `linear`'s. -/
+/-- Self-attention over any prefix shape, with an optional mask of allowed score entries at the
+operator's Boolean port (recorded or constant data) and an optional output-feature bias; each
+projection weight is `[out, in]`, as `linear`'s. -/
 def multiheadAttention {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {leadingShape : Shape} {n numHeads dModel headDim : Nat} (hN : n ≠ 0)
     (wq wk wv : Ref (m := m) (α := α) [numHeads * headDim, dModel])
     (wo : Ref (m := m) (α := α) [dModel, numHeads * headDim])
     (x : Ref (m := m) (α := α) (leadingShape ++ [n, dModel]))
-    (mask : Option (Tensor Bool [n, n]) := none)
+    (mask : Option (Ops.DataRef (m := m) (α := α) Bool [n, n]) := none)
     (outputBias : Option (Ref (m := m) (α := α) [dModel]) := none) :
     m (Ref (m := m) (α := α) (leadingShape ++ [n, dModel])) := do
   let output ← do
@@ -266,8 +270,8 @@ def multiheadAttention {α : Type} [Storage α] [Context α]
             simp [Shape.size_append, batchEq])) (x, ())
         let yFlat ← Ops.apply (m := m) (α := α)
           (.multiheadAttention (batch := [batch + 1]) (n := n) (numHeads := numHeads)
-            (dModel := dModel) (headDim := headDim) hN mask)
-          (wq, wk, wv, wo, xFlat, ())
+            (dModel := dModel) (headDim := headDim) hN (Op.Masking.of mask))
+          (wq, wk, wv, wo, xFlat, Op.maskArgs mask)
         Ops.apply (m := m) (α := α)
             (.reshape (s := [batch + 1, n, dModel]) (t := leadingShape ++ [n, dModel]) (by
             simp [Shape.size_append, batchEq])) (yFlat, ())
@@ -297,14 +301,13 @@ def square {α : Type} [Storage α] [Context α]
 /--
 `x` where it is finite and `y` elsewhere, entry by entry; a NaN of `y` passes through at every
 entry. It is `y` clamped to `[x, x]` where `x` is finite and to `[-∞, ∞]` elsewhere, by
-`Op.nanToNum`, `Op.maximum` and `Op.minimum`, which the CPU and CUDA tapes both run, where a
-selection would need a condition computed from `x` and no CUDA entry compares values. A finite `x`
-comes back exactly, the sign of a zero included. The cotangent and the tangent reach `x` where
-it is finite and `y` elsewhere, except at the ties of the two extrema, which split them: where `y`
-equals a finite `x` a quarter of each reaches `y`, and where `x` is not finite and `y` is infinite
-a half. The operand not taken still receives a zero cotangent, which its pullback turns into a NaN
-where it multiplies by an infinite intermediate: a zero cotangent of `u * v` at `u = ∞` gives `v`
-the gradient `0 * ∞`.
+`Op.nanToNum`, `Op.maximum` and `Op.minimum`, which the CUDA tape runs on device buffers with no
+condition tensor. A finite `x` comes back exactly, the sign of a zero included. The cotangent and
+the tangent reach `x` where it is finite and `y` elsewhere, except at the ties of the two extrema,
+which split them: where `y` equals a finite `x` a quarter of each reaches `y`, and where `x` is not
+finite and `y` is infinite a half. The operand not taken still
+receives a zero cotangent, which its pullback turns into a NaN where it multiplies by an infinite
+intermediate: a zero cotangent of `u * v` at `u = ∞` gives `v` the gradient `0 * ∞`.
 
 PyTorch analogue: `torch.where(torch.isfinite(x), x, y)` where `y` has no NaN.
 -/
@@ -385,6 +388,19 @@ def broadcastTo {α : Type} [Storage α] [Context α]
         (.broadcast (s := s) (t := t) (Shape.BroadcastTo.proof).dims
           (Shape.BroadcastTo.proof).broadcastDims) (x, ())
 
+/-- The tensor of shape `s` with every entry `c`, as one scalar constant broadcast to `s`
+(`Op.broadcast`): a backend receives one scalar from the host whatever `s`, and the CUDA tape fills
+the buffer on the device. Its value is `Tensor.full s c` under every interpreter, since a broadcast
+reads its one scalar at every coordinate, and it carries no gradient. A constant of the full shape
+(`Ops.const (Tensor.full s c)`) would be built and uploaded at every call instead. -/
+def full {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    (s : Shape) (c : α) : m (Ref (m := m) (α := α) s) := do
+  let scalar ← Ops.const (m := m) (α := α) (Tensor.full Shape.scalar c)
+  Ops.apply (m := m) (α := α)
+    (.broadcast (s := Shape.scalar) (t := s) (Shape.scalar_canBroadcastTo s).dims
+      (Shape.scalar_canBroadcastTo s).broadcastDims) (scalar, ())
+
 /-- Broadcast `x` and `y` to their common broadcast shape `t` (`Shape.broadcastShape?`), which
 instance search computes from the operand shapes, and apply the elementwise operator `op` there.
 A result beyond the common shape is a separate `broadcastTo` of the result. -/
@@ -445,6 +461,48 @@ def embedding {α : Type} [Storage α] [Context α]
   Ops.apply (m := m) (α := α)
     (.embedding (num := vocabularySize) (dim := embeddingWidth) (t := s)) (weight, indices, ())
 
+/-- At its first axis, a shape is that axis's extent followed by the other axes: the layout
+`indexSelect` reads without moving an axis. -/
+theorem eq_extent_cons_eraseIdx {s : Shape} (dim : Fin s.rank) (h : dim.val = 0) :
+    s = s.extent dim :: s.eraseIdx dim := by
+  obtain ⟨d, hd⟩ := dim
+  simp only at h
+  subst h
+  cases s with
+  | scalar => simp [Shape.rank_eq_length] at hd
+  | dim e rest => rfl
+
+/--
+The entries of `x` at `indices` along `dim`, the selected axis first: entry `(k, c)` is the entry
+of `x` at index `indices[k]` along `dim` and at `c` along the other axes, in their order. The axis
+moves to the front (`Op.permute` by `dim.cycleRange.symm`, no node when it is first), the rows of
+the `[extent, rest]` matrix view are read at `indices` (`Op.embedding`) and the result is viewed at
+`count :: s.eraseIdx dim`. So the index data is the `count` entries of `indices`, not one index
+tuple per output entry (`Tensor.selectIndices`, the gather of `Shape.selectBatch`), whatever the
+shape and axis. The pullback adds each output cotangent row into its selected row, in order of
+`indices` (`Op.embedding`'s), then moves the axis back.
+
+PyTorch analogue: `torch.index_select(x, dim, indices).movedim(dim, 0)`.
+-/
+def indexSelect {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {s : Shape} (x : Ref (m := m) (α := α) s) (dim : Fin s.rank) {count : Nat}
+    (indices : Tensor (Fin (s.extent dim)) [count]) :
+    m (Ref (m := m) (α := α) (count :: s.eraseIdx dim)) := do
+  let front : Ref (m := m) (α := α) (s.extent dim :: s.eraseIdx dim) ←
+    if h : dim.val = 0 then pure (Ref.cast (eq_extent_cons_eraseIdx dim h) x)
+    else
+      Ops.apply (m := m) (α := α)
+        (.permute (s := s) dim.cycleRange.symm (s.extent dim :: s.eraseIdx dim)
+          (Shape.permute_cycleRange_symm s dim).symm) (x, ())
+  let table ← Ops.apply (m := m) (α := α)
+    (.reshape (s := s.extent dim :: s.eraseIdx dim)
+      (t := [s.extent dim, Shape.size (s.eraseIdx dim)]) (by simp)) (front, ())
+  let rows ← embedding (m := m) (α := α) (Ops.dataConst (m := m) (α := α) indices) table
+  Ops.apply (m := m) (α := α)
+    (.reshape (s := [count] ++ [Shape.size (s.eraseIdx dim)]) (t := count :: s.eraseIdx dim)
+      (by simp)) (rows, ())
+
 /-- The `length` entries of `x` from `start` along `dim`, the other axes whole: `Op.slice` with
 step `1`. PyTorch analogue: `torch.narrow(x, dim, start, length)`. -/
 def narrow {α : Type} [Storage α] [Context α]
@@ -456,6 +514,42 @@ def narrow {α : Type} [Storage α] [Context α]
     Ops.apply (m := m) (α := α)
       (.slice (s := s) [dim] [start] [start + length] [1]
         (Shape.sliceValid_singleton s dim start length h)) (x, ())
+
+/-- The entries `start, ..., start + width - 1` of the axis after the leading shape `lead`, for an
+operand of shape `lead ++ n :: tail`, the other axes whole: one `Op.slice` with step `1`, `narrow`
+at axis `lead.length` with the result shape `lead ++ width :: tail`. PyTorch analogue:
+`torch.narrow(x, len(lead), start, width)`. -/
+def narrowAfter {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {lead tail : Shape} {n : Nat}
+    (x : Ref (m := m) (α := α) (lead ++ Shape.dim n tail)) (start width : Nat)
+    (h : start + width ≤ n) :
+    m (Ref (m := m) (α := α) (lead ++ Shape.dim width tail)) :=
+  have axis : lead.length < (lead ++ Shape.dim n tail).rank := by simp [Shape.dim, Shape.rank]
+  have extent : (lead ++ Shape.dim n tail).extent ⟨lead.length, axis⟩ = n := by
+    simp [Shape.extent]
+  have shape : (lead ++ Shape.dim n tail).slice [⟨lead.length, axis⟩] [start] [start + width] [1] =
+      lead ++ Shape.dim width tail := by
+    rw [Shape.slice_singleton]
+    exact Shape.set_append_rank lead tail n width
+  Ref.cast shape <$> Ops.apply (m := m) (α := α)
+    (.slice (s := lead ++ Shape.dim n tail) [⟨lead.length, axis⟩] [start] [start + width] [1]
+      (Shape.sliceValid_singleton _ _ start width (by rw [extent]; exact h))) (x, ())
+
+/-- `x` followed by `y` along the axis after the leading shape `lead`, for operands of shapes
+`lead ++ a :: tail` and `lead ++ b :: tail`: one `Op.cat` at axis `lead.length`. PyTorch analogue:
+`torch.cat((x, y), dim=len(lead))`. -/
+def catAfter {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {lead tail : Shape} {a b : Nat}
+    (x : Ref (m := m) (α := α) (lead ++ Shape.dim a tail))
+    (y : Ref (m := m) (α := α) (lead ++ Shape.dim b tail)) :
+    m (Ref (m := m) (α := α) (lead ++ Shape.dim (a + b) tail)) := do
+  have set (k : Nat) :
+      (lead ++ Shape.dim 0 tail).set lead.length k = lead ++ Shape.dim k tail := by
+    simp [Shape.dim]
+  let joined ← Ops.apply (m := m) (α := α)
+    (.cat (s := lead ++ Shape.dim 0 tail) ⟨lead.length, by simp [Shape.dim, Shape.rank]⟩ [a, b])
+    ((set a).symm ▸ x, (set b).symm ▸ y, ())
+  pure (set (a + b) ▸ joined)
 
 /-! ## Reductions -/
 
@@ -592,11 +686,11 @@ def dropout {α : Type} [Storage α] [Context α]
     {s : Shape} (x : Ref (m := m) (α := α) s) (p : Float) (seed : Nat) (training : Bool := true) :
     m (Ref (m := m) (α := α) s) := do
   if !isInUnitInterval p then
-    Ops.const (m := m) (α := α) (Tensor.full s (0 / 0))
+    full (m := m) (α := α) s (0 / 0)
   else if !training || p == 0.0 then
     pure x
   else if p == 1.0 then
-    let sample ← Ops.const (m := m) (α := α) (Tensor.zeros s)
+    let sample ← full (m := m) (α := α) s 0
     Ops.apply (m := m) (α := α) (.dropout (s := s))
       (x, sample, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar 1)), ())
   else
@@ -614,14 +708,22 @@ def dropout {α : Type} [Storage α] [Context α]
 /--
 Attention after the score product, over the leading shape `batch`: the softmax of `scores` over
 the keys, hard-masked by `mask` when given (a row that allows no key has zero weights), times
-`value`. With `dropout? = some p` in training and `p ≠ 0` the probabilities go through `dropout`
-before the product, so a kept probability `w` becomes `w / (1 - p)`, rounded once, every
-probability is `+0` at `p = 1`, and the pullback and the tangent read the sampled keep mask. A row
-that allows no key passes no cotangent to the product, as in the pullback of
-`Op.attentionFromScores` on a supported carrier: such rows of the product are selected against a
-detached copy (`Op.select`, `Op.detach`), so a nonfinite cotangent there reaches no gradient, and
-their tangent is `+0`. Otherwise, at `p = 0` too, where `dropout` keeps every probability, the
-result is `Op.attentionFromScores` at a multiplier of ones, whose products with one are exact.
+`value`, as one `Op.attentionFromScores`. Without dropout, and at `p = 0` too, it is the unweighted
+form, whose multiplier is one, with no tensor of ones. With `dropout? = some p` in training and
+`p ≠ 0` the multiplier scales each probability before the product, a keep sample of zeros and
+ones: `dropout` of the ones (drawn by
+`Op.rand`, so the pullback and the tangent read the same sample), whose kept entries
+`1 / (1 - p) ≥ 1` the minimum with one makes exactly one, and the result is scaled once by
+`1 / (1 - p)`, `p`'s exact value rounded once to the scalar (by one at `p = 1`, where every entry is
+dropped). So a probability `w` enters the product as `w` or `+0`, exactly, and a backend checks no
+range of the multiplier's products because of dropout; in exact arithmetic the result is inverted
+dropout of the probabilities, `(w / (1 - p))` at a kept entry, as in PyTorch, with one rounding of
+each output entry more. A `p` that `dropout` rejects gives NaN entries, as there. The dropout
+multiplier is made on the device: the ones are one scalar broadcast to the scores' shape (`full`),
+so a backend never receives a tensor of the scores' shape from the host, and the mask is the
+`[rows, keys]` Boolean input of the operator, a recorded mask (read at its tape node) or constant
+data (`Ops.dataConst`), which the CUDA entry broadcasts on the device. A row that
+allows no key passes no cotangent to the product, as in the pullback of `Op.attentionFromScores`.
 
 PyTorch analogue: the softmax, dropout and value product of
 `torch.nn.functional.scaled_dot_product_attention` with `dropout_p = p`.
@@ -631,42 +733,29 @@ def attentionFromScores {α : Type} [Storage α] [Context α]
     {batch : Shape} {rows keys width : Nat}
     (scores : Ref (m := m) (α := α) (batch ++ [rows, keys]))
     (value : Ref (m := m) (α := α) (batch ++ [keys, width]))
-    (mask : Option (Tensor Bool [rows, keys]) := none) (dropout? : Option Float := none)
+    (mask : Option (Ops.DataRef (m := m) (α := α) Bool [rows, keys]) := none)
+    (dropout? : Option Float := none)
     (seed : Nat := 0) (training : Bool := true) :
     m (Ref (m := m) (α := α) (batch ++ [rows, width])) := do
   match dropout?.filter fun p => training && p != 0.0 with
-  | some p =>
-      let last : Fin (batch ++ [rows, keys]).rank :=
-        ⟨batch.rank + 1, by simp [Shape.rank_eq_length]⟩
-      let probabilities ← match mask with
-        | none => Ops.apply (m := m) (α := α) (.softmax last) (scores, ())
-        | some allowed => do
-            let allowedEverywhere : Tensor Bool (batch ++ [rows, keys]) :=
-              Tensor.ofCoordFn fun c => allowed (Shape.Coord.appendEquiv batch [rows, keys] c).2
-            Ops.apply (m := m) (α := α) (.maskedSoftmax last)
-              (scores, Ops.dataConst (m := m) (α := α) allowedEverywhere, ())
-      let dropped ← dropout (m := m) (α := α) probabilities p seed
-      let attended ← Ops.apply (m := m) (α := α)
-        (.matmul (batchA := batch) (batchB := batch) (batch := batch) (m := rows) (n := keys)
-          (p := width) false false (fun h => nomatch h) (fun h => nomatch h)
-          (Shape.CanBroadcastTo.refl _) (Shape.CanBroadcastTo.refl _)) (dropped, value, ())
-      -- A row that allows no key passes no cotangent, as in `Op.attentionFromScores`.
-      let isActive := fun row : Fin rows =>
-        mask.all fun allowed => (List.finRange keys).any fun key => allowed (row, key, ())
-      if (List.finRange rows).all isActive then
-        pure attended
-      else
-        let held ← Ops.apply (m := m) (α := α) (.detach (s := batch ++ [rows, width]))
-          (attended, ())
-        let active : Tensor Bool (batch ++ [rows, width]) :=
-          Tensor.ofCoordFn fun c => isActive (Shape.Coord.appendEquiv batch [rows, width] c).2.1
-        Ops.apply (m := m) (α := α) (.select (s := batch ++ [rows, width]))
-          (Ops.dataConst (m := m) (α := α) active, attended, held, ())
-  | none => do
-      let ones ← Ops.const (m := m) (α := α) (Tensor.full (batch ++ [rows, keys]) (1 : α))
+  | none =>
       Ops.apply (m := m) (α := α)
         (.attentionFromScores (batch := batch) (rows := rows) (keys := keys) (width := width)
-          mask) (scores, value, ones, ())
+          (Op.Masking.of mask) .unweighted) (scores, value, Op.maskArgs mask)
+  | some p => do
+      let ones ← full (m := m) (α := α) (batch ++ [rows, keys]) (1 : α)
+      let scaled ← dropout (m := m) (α := α) ones p seed
+      -- The kept entries are `1 / (1 - p) ≥ 1`, so their minimum with one is exactly one.
+      let keep ← Ops.apply (m := m) (α := α) .minimum (scaled, ones, ())
+      let attended ← Ops.apply (m := m) (α := α)
+        (.attentionFromScores (batch := batch) (rows := rows) (keys := keys) (width := width)
+          (Op.Masking.of mask)) (scores, value, keep, Op.maskArgs mask)
+      -- A finite binary64 value always has an exact rational, so the default is never taken.
+      let rate : ℚ := (FloatLib.Floats.ExecFloat.Binary.toRat?
+        (FloatLib.Floats.ExecFloat.Binary.ofFloat p : FloatLib.Floats.Binary64)).getD 0
+      let factor : α := if isInUnitInterval p && p < 1.0 then (((1 - rate)⁻¹ : ℚ) : α) else 1
+      Ops.apply (m := m) (α := α) .scale
+        (attended, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar factor)), ())
 
 end nn.functional
 end TorchLean

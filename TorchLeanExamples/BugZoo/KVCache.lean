@@ -22,12 +22,17 @@ Reference:
 
 This file proves the cache append boundary: the appended key and value land at index `seqLen`
 (`append_last_key`, `append_last_value`) and every cached position keeps its entries
-(`append_past`). It does not prove that cached decode agrees with full-sequence attention:
+(`append_past`). That cached decoding agrees with full-sequence attention,
 
 $$
 \operatorname{decodeWithCache}(\mathit{prefix},\mathit{newToken})
-=\operatorname{fullAttention}(\mathit{prefix}\mathbin{+\!\!+}[\mathit{newToken}]).
+=\operatorname{fullAttention}(\mathit{prefix}\mathbin{+\!\!+}[\mathit{newToken}]),
 $$
+
+is proved for the attention core in `TorchLean.NN.Attention.KVCache`
+(`Attention.scaledDotProductAttention_step`, `Attention.scaledDotProductAttention_causal_prefix`),
+and the library's cache for its layers is `nn.Layer.MultiheadAttention.Cache`
+(`TorchLean.NN.Layer.Attention.Cache`).
 -/
 
 @[expose] public section

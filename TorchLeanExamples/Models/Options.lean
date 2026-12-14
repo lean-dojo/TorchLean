@@ -234,20 +234,23 @@ deriving Repr
 
 namespace Training
 
-/-- Parse the data options with `parseData`, then the shared run and optimizer options, and return
-the arguments that neither parser consumed. -/
+/-- Parse the data options with `parseData`, then the shared run and optimizer options (the
+minibatch size defaulting to `defaultBatchSize`), and return the arguments that neither parser
+consumed. -/
 def parse {Data : Type}
     (exeName : String)
     (args : List String)
     (defaultLogPath : System.FilePath)
     (defaultSteps : Nat := 1)
     (defaultLr : Float := 1e-3)
-    (parseData : List String → Except String (Data × List String)) :
+    (parseData : List String → Except String (Data × List String))
+    (defaultBatchSize : Nat := 1) :
     Except String (Training Data × List String) := do
   let (data, rest) ← parseData args
   let (training, rest) ←
     CLI.Training.OptimizerOptions.parse exeName rest defaultLogPath
       (defaultSteps := defaultSteps) (defaultLr := defaultLr)
+      (defaultBatchSize := defaultBatchSize)
   pure ({ training, data }, rest)
 
 end Training

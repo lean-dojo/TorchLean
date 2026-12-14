@@ -51,7 +51,7 @@ theorem maxFinite_binary32 :
   have hbias : FloatFormat.binary32.exponentBias = 127 := rfl
   have henc : FloatFormat.binary32.encoding = FloatFormat.Encoding.ieee := rfl
   norm_num [hfrac, hbias, henc, Model.bpow, FloatFormat.maxNormalExponent,
-    FloatFormat.maxFiniteFracField, Model.pow2, hexp, hmask, Formats.Flocq.bpow,
+    FloatFormat.maxFiniteFracField, Model.pow2_eq_two_pow, hexp, hmask, Formats.Flocq.bpow,
     FloatLib.Numerics.binaryRadix, FloatLib.Numerics.Radix.toReal]
 
 /-- `log (2 ^ k)` is at most `k * 0.6931471808`. -/

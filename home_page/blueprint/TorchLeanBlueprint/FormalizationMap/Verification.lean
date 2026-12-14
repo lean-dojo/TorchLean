@@ -353,11 +353,11 @@ box `xB` enclose graph input `0`, let `T` be an interval table built from `xB` (
 backward CROWN query `backwardObjectiveBox? T obj i` returns `.ok result`, then `result` contains
 the real objective $`\mathit{obj} \cdot t`, where $`t` is the flat value of the output's node.
 
-Backward propagation, interval fallbacks, McCormick product planes, the transposed convolution and
-the final affine-bound evaluation are all covered, with no node equation to assume. The theorem is
-about a successful `.ok` result; it doesn't say that every query succeeds or that the bound is
-tighter than IBP's. `BoundRun.outputBox_encloses_of_run` is the same statement for the CROWN
-output box.
+Backward propagation, interval fallbacks, McCormick product planes, the ReLU lines, the transposed
+convolution and the final affine-bound evaluation are all covered, with no node equation to
+assume. The theorem is about a successful `.ok` result; it doesn't say that every query succeeds
+or that the bound is tighter than IBP's. `BoundRun.outputBox_encloses_of_run` is the same statement
+for the CROWN output box.
 :::
 
 :::proof "directed_crown_rounded_end_to_end"

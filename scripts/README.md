@@ -48,7 +48,7 @@ Install the pinned Python dependencies for CPU interoperability checks:
 
 ```bash
 python3 -m pip install -e python -r scripts/checks/requirements-interop.txt torch==2.13.0 \
-  jax==0.12.1 'gymnasium>=1.0'
+  jax==0.12.1 'gymnasium>=1.0' transformers==4.57.6
 python3 -c 'import numpy, onnx; print(numpy.__version__, onnx.__version__)'
 scripts/lake.sh -Kcuda=false build TorchLean.Tensor TorchLean.CUDA TorchLean.NN TorchLean.Verify \
   TorchLeanExamples TorchLeanTest verify
@@ -57,13 +57,15 @@ scripts/lake.sh -Kcuda=false lint
 ```
 
 `-e python` installs the Python package with PyYAML, which its PyTorch pullback reads. That
-requirements file pins NumPy and ONNX for the ONNX bridge check. The PyTorch and JAX cases of
+requirements file pins NumPy (which both checks read), ONNX for the ONNX bridge check and
+`safetensors` for the safetensors check. The PyTorch and JAX cases of
 `checks/test_python_boundary.py` need the releases that the command pins or later ones
 (`checks/frontends.py`), and its live captures the built `verify`. `lake test` also runs PyTorch on
 the modules that `PyTorch.emit` writes (`TorchLeanTest/Interop/IRPyTorch.lean`), with the same
 release rule, and otherwise reads recorded captures. Without `TORCHLEAN_REQUIRE_INTEROP=1` a test
 whose package is missing or older than that skips itself, and so does a case without `verify`. With
-it they fail, while the other cases run. The CartPole test needs `gymnasium`. CI runs `build`,
+it they fail, while the other cases run. The CartPole test needs `gymnasium`, and the safetensors
+test's Hugging Face models `torch` and `transformers`. CI runs `build`,
 `test` and `lint` on this profile without those packages, so the tests that need them skip
 themselves there.
 

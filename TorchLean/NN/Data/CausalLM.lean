@@ -12,10 +12,13 @@ public import TorchLean.NN.Data.Dataset -- shake: keep
 /-!
 # Text Datasets
 
-Causal language-model samples from token tensors and text. A window of `sequenceLength + 1` tokens
-yields an input and a next-token target, each of length `sequenceLength`. `tokenSample` splits
-windows, `tokenBatch` draws seeded batches from a token corpus, and `byteSample`, `byteSamples`
-and `byteBatch` build one-hot samples from UTF-8 bytes.
+Causal language-model samples of token ids from token tensors and text. A window of
+`sequenceLength + 1` tokens yields an input and a next-token target, each of length
+`sequenceLength`. `tokenSample` splits windows, `tokenBatch` draws seeded batches from a token
+corpus, and `byteSample`, `byteSamples` and `byteBatch` build samples from UTF-8 bytes. Every sample
+holds token ids in `Fin vocabularySize`, the input of an indexed model (`nn.IndexedModel`), whose
+embedding reads them as indices, and the labels of its next-token cross entropy
+(`Data.fromIndexStream`).
 -/
 
 @[expose] public section
@@ -47,22 +50,6 @@ def tokenSample {β : Type} [TorchLean.Storage β]
         row[position.succ]) window }
 
 /--
-Build a one-hot causal-language-model sample over an arbitrary batch shape.
-
-The input and target both append sequence and vocabulary axes to `batchShape`.
--/
-def oneHotSample
-    {α : Type} [TorchLean.Storage α] [Zero α] [One α]
-    (batchShape : Shape) (sequenceLength vocabularySize : Nat)
-    (tokens : Tensor (Fin vocabularySize) (batchShape ++ [sequenceLength + 1])) :
-    Sample.Supervised α
-      (batchShape ++ [sequenceLength] ++ [vocabularySize])
-      (batchShape ++ [sequenceLength] ++ [vocabularySize]) :=
-  let sample := tokenSample batchShape sequenceLength tokens
-  { input := Tensor.oneHot vocabularySize sample.input
-    target := Tensor.oneHot vocabularySize sample.target }
-
-/--
 Draw a causal-language-model batch of token indices from a tensor corpus, with windows chosen by
 `seed` and `step` and padded with `paddingTokenId` past the end.
 
@@ -86,39 +73,34 @@ def tokenBatch {tokenCount : Nat}
   pure (tokenSample [batchSize] sequenceLength boundedTokens)
 
 /--
-Build one unbatched one-hot causal-language-model sample from the first `sequenceLength + 1`
-UTF-8 bytes of `text`, padded with `0` when the text is shorter. The one-hot input and target
-matrices are built in the scalar type `α`, with no `Float` intermediate.
+Build one unbatched causal-language-model sample of token ids from the first `sequenceLength + 1`
+UTF-8 bytes of `text`, padded with `0` when the text is shorter, each byte mapped by `encodeToken`.
 -/
 def byteSample
-    {α : Type} [TorchLean.Storage α] [Zero α] [One α]
     (sequenceLength vocabularySize : Nat)
     (encodeToken : Nat → Fin vocabularySize)
     (text : String) :
-    Sample.Supervised α [sequenceLength, vocabularySize] [sequenceLength, vocabularySize] :=
+    Sample.Supervised (Fin vocabularySize) [sequenceLength] [sequenceLength] :=
   let bytes := text.toUTF8
   let tokens :=
     (Text.byteTokenWindow bytes (sequenceLength + 1)).map encodeToken
-  oneHotSample (α := α) [] sequenceLength vocabularySize tokens
+  tokenSample [] sequenceLength tokens
 
 /--
-Build an indexed stream of `windowCount` causal-language-model samples from evenly spaced
-byte windows of `text`.
+Build an indexed stream of `windowCount` causal-language-model samples of token ids from evenly
+spaced byte windows of `text`.
 
 Offsets count UTF-8 bytes, as in `byteSample`, and `Text.byteTokenWindow` pads a short corpus
-with `paddingTokenId`. Samples are built on access. For supervised training, take `α := Float`
-and wrap the stream with `Data.fromStream`.
+with `paddingTokenId`. Samples are built on access. For supervised training, wrap the stream with
+`Data.fromIndexStream`.
 -/
 def byteSamples
-    {α : Type} [TorchLean.Storage α] [Zero α] [One α]
     (sequenceLength vocabularySize : Nat)
     (encodeToken : Nat → Fin vocabularySize)
     (windowCount : Nat)
     (text : String) (paddingTokenId : Nat := 0) :
     SampleStream
-      (Sample.Supervised α
-        [sequenceLength, vocabularySize]
-        [sequenceLength, vocabularySize]) :=
+      (Sample.Supervised (Fin vocabularySize) [sequenceLength] [sequenceLength]) :=
   let bytes := text.toUTF8
   let offsets :=
     Text.Corpus.evenlySpacedOffsets bytes.size sequenceLength windowCount
@@ -127,22 +109,19 @@ def byteSamples
     let tokens :=
       (Text.byteTokenWindow bytes (sequenceLength + 1) (offset := offset)
         (paddingTokenId := paddingTokenId)).map encodeToken
-    oneHotSample (α := α) [] sequenceLength vocabularySize tokens
+    tokenSample [] sequenceLength tokens
 
 /--
-Repeat the `byteSample` window of `text` across `batchSize` rows to form one batched one-hot
-causal-language-model sample.
+Repeat the `byteSample` window of `text` across `batchSize` rows to form one batched
+causal-language-model sample of token ids.
 -/
 def byteBatch
-    {α : Type} [TorchLean.Storage α] [Zero α] [One α]
     (batchSize sequenceLength vocabularySize : Nat)
     (encodeToken : Nat → Fin vocabularySize)
     (text : String) :
-    Sample.Supervised α
-      [batchSize, sequenceLength, vocabularySize]
-      [batchSize, sequenceLength, vocabularySize] :=
-  let sample :=
-    byteSample (α := α) sequenceLength vocabularySize encodeToken text
+    Sample.Supervised (Fin vocabularySize) [batchSize, sequenceLength]
+      [batchSize, sequenceLength] :=
+  let sample := byteSample sequenceLength vocabularySize encodeToken text
   { input := Tensor.repeatAxis 0 batchSize sample.input
     target := Tensor.repeatAxis 0 batchSize sample.target }
 

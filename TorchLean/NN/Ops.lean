@@ -34,7 +34,8 @@ one without a rule in the table (`Op.isRuleAdmissible`) or whose rule reads an o
 capability.
 
 `applyRandom` is `Ops.apply` on a random operator (`TorchLean.Op.Random`) at the interpreter's next
-random key, and `atomic` runs several recordings as one tape transaction.
+random key, `atomic` runs several recordings as one tape transaction, and `fail` reports an error
+in the interpreter's own way.
 -/
 
 @[expose] public section
@@ -68,13 +69,28 @@ class Ops (m : Type → Type) (α : Type) [Storage α] [Context α] where
       (f : Tensor β s₁ → Tensor γ s₂) → (x : DataRef β s₁) → DataRef γ s₂
   /--
   Run a layer's buffer update (`nn.BufferEffect.afterForward`) on its state references, whose roles
-  are given, and its actual forward input: read the state, apply the update, and write the entries
-  of the result at the buffers (`StateRole.buffer`) back to their storage, leaving the recorded
-  values that differentiation reads unchanged. Only the eager runtime has this hook. The pure
-  interpreter, the typed graph builder and the IR recorder interpret the value of a forward only.
+  are given, and its actual forward input: read the state, run the update, a program of this
+  interpreter that receives the interpreter's lift of `IO` actions and its host reader of
+  references, and write the entries of the result at the buffers (`StateRole.buffer`) back to their
+  storage, leaving the recorded values that differentiation reads unchanged. Only the eager runtime
+  has this hook, and runs the update with its own operators. The pure interpreter, the typed graph
+  builder and the IR recorder interpret the value of a forward only.
   -/
   updateBuffers? : Option ({ss : List Shape} → {s : Shape} → StateRoles ss → Pack Ref ss → Ref s →
-    (TensorPack α ss → Tensor α s → IO (TensorPack α ss)) → m Unit) := none
+    (((∀ {β : Type}, IO β → m β) → (∀ {t : Shape}, Ref t → m (Tensor α t)) → Pack Ref ss →
+      Ref s → m (Pack Ref ss))) → m Unit) := none
+  /--
+  The rescaled retry of the statistics of rows as one step of the interpreter: from rows
+  `x : [c, n]` and the plain mean and two-pass population variance of each row,
+  `some (mean, variance)` where each plain value that is not finite becomes, where the row's largest
+  magnitude `max |x|` is finite, its value from the row scaled by that magnitude, and every other
+  value is kept (the steps are those of `BatchNorm.runningStatistics`). `none` leaves the steps to
+  the caller, who runs them with `applyAll`. The eager runtime answers on a CUDA session with one
+  device kernel (`LibTorch.Buffer.rescaledMoments`) and on the CPU with `none`; the other
+  interpreters have no such step.
+  -/
+  rescaledMoments? : Option ({c n : Nat} → Ref [c, n] → Ref [c] → Ref [c] →
+    m (Option (Ref [c] × Ref [c]))) := none
   /-- Record a fixed tensor value. -/
   const : {s : Shape} → (t : Tensor α s) → m (Ref s)
   /-- Inspect a scalar for eager control flow. The comparison is not differentiated, and the tape
@@ -100,6 +116,12 @@ class Ops (m : Type → Type) (α : Type) [Storage α] [Context α] where
   selections and the other session state keep what `act` changed. The default is `act` itself, for
   interpreters whose failed recording keeps no state. -/
   atomic {β : Type} (act : m β) : m β := act
+  /-- Report the error `message` in the interpreter's own way: an exception of the eager session's
+  `IO`, the error of the typed graph builder, of the verifier recorder and of the checked pure
+  interpreter. The total denotation at `Id` returns and ignores it, as it ignores every other
+  failure. An interpreter layered on another one, such as the forward-mode interpreter `Dual.M`,
+  reports through it what only it can see, an operator with no forward rule. -/
+  fail : String → m PUnit
 
 /-- The value output of the registered operator `op` on `args`, an operator whose first output is
 a value: the first component of `Ops.applyAll`. An index, Boolean or integer output after it is

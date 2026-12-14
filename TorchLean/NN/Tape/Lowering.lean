@@ -171,7 +171,7 @@ holds the evaluated context as shape-erased tensors, in order.
 /-- The context returned by `toTape` agrees with `GraphData.eval`. -/
 theorem Tape.GraphData.toTape_ctx_eq_eval {α : Type} {Δ : Type}
     [Storage α]
-    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss)
     (x : TensorPack α Γ)
     (d : Δ) :
     (toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d).2 =
@@ -186,7 +186,7 @@ theorem Tape.GraphData.toTape_ctx_eq_eval {α : Type} {Δ : Type}
 /-- The lowered tape's `.value` array is `GraphData.eval` with shapes erased in the same order. -/
 theorem Tape.GraphData.toTape_values_eq {α : Type} {Δ : Type}
     [Storage α]
-    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss)
     (x : TensorPack α Γ)
     (d : Δ) :
     (toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d).1.nodes.map (fun node =>
@@ -204,7 +204,7 @@ theorem Tape.GraphData.toTape_values_eq {α : Type} {Δ : Type}
 /-- Size bookkeeping: the lowered tape contains one runtime node for each element of `Γ ++ ss`. -/
 theorem Tape.GraphData.toTape_nodes_size {α : Type} {Δ : Type}
     [Storage α]
-    {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss)
     (x : TensorPack α Γ)
     (d : Δ) :
     (toTape (α := α) (Δ := Δ) (Γ := Γ) (ss := ss) g x d).1.nodes.size =

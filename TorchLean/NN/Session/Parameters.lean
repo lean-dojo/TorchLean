@@ -53,7 +53,8 @@ def Param.syncToHost {α : Type} [Storage α] [TensorTransfer α] {sh : Shape}
   match r with
   | .source values => p.residency.set (r.synced (← TensorTransfer.ofFloatTensor values))
   | .device buffer =>
-      p.residency.set (r.synced (← Param.download sh ⟨sh, buffer⟩ "a CUDA parameter has"))
+      p.residency.set
+        (r.synced (← Param.download sh { shape := sh, buffer } "a CUDA parameter has"))
   | .provider fetch _ =>
       p.residency.set (r.synced (← Param.download sh (← fetch) "a parameter's provider returned"))
   | _ => pure ()
@@ -114,7 +115,7 @@ def Param.getCUDAValue {α : Type} [Storage α] [TensorTransfer α] {sh : Shape}
       IO.userError s!"torch: {what}: {message}"
   match r with
   | .host _ (some buffer) | .device buffer =>
-      rounded <$> validate "a CUDA parameter" ⟨sh, buffer⟩
+      rounded <$> validate "a CUDA parameter" { shape := sh, buffer }
   | .provider fetch _ =>
       let fetched ← fetch
       unless fetched.shape == sh do
@@ -128,7 +129,7 @@ def Param.getCUDAValue {α : Type} [Storage α] [TensorTransfer α] {sh : Shape}
   | .source values =>
       let buffer ← LibTorch.Buffer.ofFloatArrayIO values.buffer (← TensorTransfer.dtype (α := α))
       p.residency.set (r.uploaded buffer)
-      pure (rounded ⟨sh, buffer⟩)
+      pure (rounded { shape := sh, buffer })
   | .empty => throw <| IO.userError "torch: this CUDA parameter has no value yet"
 
 namespace SomeParam

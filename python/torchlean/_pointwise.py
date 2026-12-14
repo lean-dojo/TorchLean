@@ -23,6 +23,9 @@ from ._fx import (_FLOATING, _INDEX_DTYPES, _REDUCED_FLOATS, _binary_payload, _b
 
 _ARITHMETIC_KINDS = {'add': "add", 'sub': "sub", 'mul': "mul_elem"}
 
+# The piecewise-linear activations that are compositions of IR operators (_emit_pointwise).
+_PIECEWISE = ('hardsigmoid', 'hardswish', 'hardshrink', 'softshrink', 'threshold', 'prelu')
+
 # ATen's SELU_ALPHA and SELU_SCALE (aten/src/ATen/native/Activation.cpp), in binary64.
 _SELU_ALPHA = 1.6732632423543772848170429916717
 _SELU_SCALE = 1.0507009873554804934193349852946
@@ -132,6 +135,57 @@ def _reflected_division(node):
     return scalar, reciprocal.args[0]
 
 
+@cache
+def _since_2_14():
+    # Whether the captured PyTorch is 2.14 or later. Its clamps changed their gradients at a tie
+    # (#191142: an input at a number bound receives nothing, and a tie with a tensor bound splits
+    # the seed in halves), and its binary16 and bfloat16 softshrink rounds lambd to the dtype. The
+    # capture runs in the process of the captured torch, so its version is torch.__version__. A
+    # 2.14 nightly built before those changes is taken as 2.14.
+    major, minor = (int(part) for part in torch.__version__.split('.')[:2])
+    return (major, minor) >= (2, 14)
+
+
+def _clamp_plan(value, low, high, hardtanh=False):
+    # A clamp with the tie rule of the captured PyTorch (`Tensor.ClampTies`, measured on 2.13.0,
+    # 2.14.1, 2.15.0 and 2.17.0.dev20261209). hardtanh and relu6 pass the seed strictly inside the
+    # bounds at every version (`interior`, hardtanh_backward), and `0` at a NaN input, PyTorch's
+    # value since 2.16 (up to 2.15 its scalar CPU loop gives the seed there and its vectorized loop
+    # `0`). Up to 2.13 clamp, clip, clamp_min
+    # and clamp_max pass it on the closed interval (`closed`, clamp_backward and the `x >= lo`
+    # masks; with two tensor bounds `x < lo = hi` sends it nowhere there, which `closed` sends to
+    # the lower bound). Since 2.14 a number bound gives the input nothing at a tie (`interior`),
+    # and a tensor bound, one or two, splits an ordinary tie in halves and gives the input nothing
+    # where x < lo or x > hi holds and the seed elsewhere, at a NaN operand too (`split`,
+    # clamp_backward and clamp_backward_min_max at tensor bounds; with two bounds the upper one also
+    # receives it at a NaN x with lo > hi).
+    if low is None and high is None:
+        raise NotImplementedError('clamp needs a bound')
+    since_2_14 = _since_2_14()
+    numbers = not isinstance(low, torch.fx.Node) and not isinstance(high, torch.fx.Node)
+    ties = 'interior' if hardtanh else None if not since_2_14 else 'interior' if numbers \
+        else 'split'
+    if low is None or high is None:
+        return {'op': 'clamp_min' if high is None else 'clamp_max', 'ties': ties,
+                'operands': [value, high if low is None else low]}
+    return {'op': 'clamp', 'ties': ties, 'operands': [value, low, high]}
+
+
+def _rrelu_plan(lower, upper, training, operand):
+    # rrelu in evaluation is leaky_relu at the slope (lower + upper) / 2, in binary64
+    # (rrelu_with_noise); in training it draws a random slope for each entry.
+    if training:
+        raise NotImplementedError('rrelu in training draws a random slope for each entry')
+    return {'op': 'leaky_relu', 'slope': (float(lower) + float(upper)) / 2, 'operands': [operand]}
+
+
+def _no_inplace(node, position, name):
+    if node.op == 'call_function' and not str(node.target).startswith('aten.') and \
+            _argument(node, position, 'inplace'):
+        raise NotImplementedError(f'in-place {name} mutation is outside the pure TorchLean graph '
+                                  'contract')
+
+
 def _elu_plan(alpha, scale, input_scale, operand):
     return {'op': 'elu', 'alpha': alpha, 'scale': scale, 'input_scale': input_scale,
             'operands': [operand]}
@@ -153,7 +207,8 @@ def _pointwise_plan(node, model=None):
         mod = model.get_submodule(str(node.target)) if model is not None else None
         if isinstance(mod, nn.GELU):
             return {'op': 'gelu', 'approximate': mod.approximate, 'operands': [node.args[0]]}
-        if isinstance(mod, (nn.ELU, nn.SELU, nn.CELU, nn.Hardtanh, nn.SiLU)) and mod.inplace:
+        if isinstance(mod, (nn.ELU, nn.SELU, nn.CELU, nn.Hardtanh, nn.SiLU, nn.Hardsigmoid,
+                            nn.Hardswish, nn.Threshold, nn.RReLU)) and mod.inplace:
             raise NotImplementedError(f'in-place {type(mod).__name__} mutation is outside the '
                                       'pure TorchLean graph contract')
         if isinstance(mod, nn.ELU):
@@ -168,8 +223,17 @@ def _pointwise_plan(node, model=None):
             return {'op': 'softplus', 'beta': float(mod.beta), 'threshold': float(mod.threshold),
                     'operands': [node.args[0]]}
         if isinstance(mod, nn.Hardtanh):
-            return {'op': 'clamp', 'ties': 'interior',
-                    'operands': [node.args[0], mod.min_val, mod.max_val]}
+            return _clamp_plan(node.args[0], mod.min_val, mod.max_val, hardtanh=True)
+        if isinstance(mod, (nn.Hardsigmoid, nn.Hardswish)):
+            return {'op': type(mod).__name__.lower(), 'operands': [node.args[0]]}
+        if isinstance(mod, (nn.Hardshrink, nn.Softshrink)):
+            return {'op': type(mod).__name__.lower(), 'lambd': float(mod.lambd),
+                    'operands': [node.args[0]]}
+        if isinstance(mod, nn.Threshold):
+            return {'op': 'threshold', 'threshold': float(mod.threshold),
+                    'value': float(mod.value), 'operands': [node.args[0]]}
+        if isinstance(mod, nn.RReLU):
+            return _rrelu_plan(mod.lower, mod.upper, mod.training, node.args[0])
         return None
     first = _argument(node, 0, 'input', 'self')
     second = _argument(node, 1, 'other')
@@ -200,10 +264,10 @@ def _pointwise_plan(node, model=None):
         return {'op': 'pow', 'operands': [first, _argument(node, 1, 'exponent')]}
     if _is_op(node, ('aten.clamp_min.default', 'aten.clamp_min.Tensor'), (torch.clamp_min,),
               ('clamp_min',)):
-        return {'op': 'clamp_min', 'operands': [first, _argument(node, 1, 'min')]}
+        return _clamp_plan(first, _argument(node, 1, 'min'), None)
     if _is_op(node, ('aten.clamp_max.default', 'aten.clamp_max.Tensor'), (torch.clamp_max,),
               ('clamp_max',)):
-        return {'op': 'clamp_max', 'operands': [first, _argument(node, 1, 'max')]}
+        return _clamp_plan(first, None, _argument(node, 1, 'max'))
     for op, (aten, functions, methods) in (*_OPMATH_UNARY.items(), *_EXACT_UNARY.items()):
         if _is_op(node, aten, functions, methods):
             if op == 'round' and (_argument(node, 1, 'decimals') or 0) != 0:
@@ -255,6 +319,33 @@ def _pointwise_plan(node, model=None):
         # The value where the mask holds, converted to the result dtype as PyTorch does.
         return {'op': 'where', 'operands': [_argument(node, 1, 'mask'), _argument(node, 2, 'value'),
                                             first]}
+    # The piecewise-linear activations, each a composition of IR operators (_emit_pointwise).
+    for name in ('hardsigmoid', 'hardswish'):
+        if _is_op(node, (f'aten.{name}.default',), (getattr(F, name),), ()):
+            _no_inplace(node, 1, name)
+            return {'op': name, 'operands': [first]}
+    for name in ('hardshrink', 'softshrink'):
+        if _is_op(node, (f'aten.{name}.default',), (getattr(F, name),),
+                  (name,) if name == 'hardshrink' else ()):
+            lambd = _argument(node, 1, 'lambd')
+            return {'op': name, 'lambd': 0.5 if lambd is None else float(lambd),
+                    'operands': [first]}
+    if _is_op(node, ('aten.threshold.default',), (F.threshold, torch.threshold), ()):
+        _no_inplace(node, 3, 'threshold')
+        return {'op': 'threshold', 'threshold': float(_argument(node, 1, 'threshold')),
+                'value': float(_argument(node, 2, 'value')), 'operands': [first]}
+    if _is_op(node, ('aten.prelu.default', 'aten._prelu_kernel.default'), (F.prelu, torch.prelu),
+              ('prelu',)):
+        # prelu reads its weight along axis 1 of the input (all of it at rank 1), _prelu_kernel
+        # broadcasts it as an operand.
+        return {'op': 'prelu', 'channels': not _is_op(node, ('aten._prelu_kernel.default',)),
+                'operands': [first, _argument(node, 1, 'weight')]}
+    if _is_op(node, ('aten.relu6.default',), (F.relu6,), ()):
+        # relu6 is hardtanh(x, 0, 6) (ATen's CompositeImplicit relu6), hardtanh_backward's rule.
+        if node.target is F.relu6 and _argument(node, 1, 'inplace'):
+            raise NotImplementedError('in-place relu6 mutation is outside the pure TorchLean '
+                                      'graph contract')
+        return _clamp_plan(first, 0.0, 6.0, hardtanh=True)
     if _is_op(node, ('aten.clamp.default', 'aten.clamp.Tensor', 'aten.clip.default',
                      'aten.clip.Tensor', 'aten.hardtanh.default'),
               (torch.clamp, torch.clip, F.hardtanh), ('clamp', 'clip')):
@@ -267,17 +358,7 @@ def _pointwise_plan(node, model=None):
         if hardtanh:
             low = -1.0 if low is None else low
             high = 1.0 if high is None else high
-        if low is None and high is None:
-            raise NotImplementedError('clamp needs a bound')
-        if high is None:
-            # clamp with only a lower bound is clamp_min, with only an upper one clamp_max.
-            return {'op': 'clamp_min', 'operands': [first, low]}
-        if low is None:
-            return {'op': 'clamp_max', 'operands': [first, high]}
-        # hardtanh_backward passes the seed where min_val < x < max_val, clamp_backward where
-        # min <= x <= max.
-        return {'op': 'clamp', 'ties': 'interior' if hardtanh else None,
-                'operands': [first, low, high]}
+        return _clamp_plan(first, low, high, hardtanh=hardtanh)
     if _is_op(node, ('aten.elu.default',), (F.elu,), ()):
         # F.elu(input, alpha, inplace) and aten.elu(self, alpha, scale, input_scale).
         if node.target is F.elu:
@@ -370,7 +451,7 @@ def _pointwise_kind(node, model=None):
         raise NotImplementedError(f"div has no rounding_mode={plan['rounding_mode']!r}")
     dtype = _node_dtype(node)
     if ((plan['op'] in _EXACT_UNARY or plan['op'] in _EXACT_BINARY
-         or plan['op'] in ('clamp', 'elu', 'softplus', 'silu'))
+         or plan['op'] in ('clamp', 'elu', 'softplus', 'silu', *_PIECEWISE))
             and dtype not in ('float64', 'float32', *_REDUCED_FLOATS)):
         raise NotImplementedError(f"{plan['op']} of a {dtype} tensor has no IR element rule")
     if plan['op'] == 'remainder' and dtype not in _FLOATING and dtype not in _INDEX_DTYPES:
@@ -598,6 +679,75 @@ def _pointwise_node(nodes, kind, parents):
                                 'dtype': first['dtype']})
 
 
+def _emit_piecewise(plan, nodes, node_to_id, operand, apply, other, where, shape, dtype,
+                    opmath):
+    # A piecewise-linear activation as the IR operators of PyTorch's CPU kernel, each rounded once
+    # in the kernel's type, and its pullback as the kernel's backward: measured bit for bit on
+    # torch 2.13.0, 2.14.1, 2.15.0 and 2.17.0.dev20261209 at binary64, binary32, binary16 and
+    # bfloat16 (forward), and at every kink (gradient).
+    op, x = plan['op'], plan['operands'][0]
+    def compare(kind, left, right):
+        return _append_node(nodes, {'kind': kind, 'shape': shape, 'parents': [left, right],
+                                            'dtype': 'bool'})
+    if op in ('hardsigmoid', 'hardswish'):
+        # min(max(x + 3, 0), 6) / 6 and (x * min(max(x + 3, 0), 6)) / 6 in the opmath type, the
+        # clamp at `ties = interior`: hardsigmoid_backward passes g / 6 where -3 < x < 3, and
+        # hardswish_backward gives 0 at x <= -3, g at x >= 3 and g (x / 3 + 1 / 2) between, the
+        # product rule through that clamp. At a NaN hardswish's pullback gives NaN, as the 2.17
+        # nightly does, where 2.13 to 2.15 give g.
+        value = operand(x, dtype, opmath)
+        clamped = apply('clamp', [other('add', [value, operand(3, opmath)]), operand(0, opmath),
+                                  operand(6, opmath)], **{_keyword('clamp')[0]: 'interior'})
+        if op == 'hardswish':
+            clamped = other('mul_elem', [value, clamped])
+        return _cast_to(nodes, apply('div', [clamped, operand(6, opmath)]), dtype)
+    if op in ('hardshrink', 'softshrink'):
+        # +0 where -lambd <= x <= lambd, else x (hardshrink) or x - lambd where x > lambd and
+        # x + lambd elsewhere (softshrink), so a NaN is outside and kept. Softshrink computes in
+        # the opmath type, with lambd rounded to the dtype first since 2.14 and at its binary32
+        # value up to 2.13. PyTorch's vectorized loops return +0 inside, and up to 2.15 its scalar
+        # loop of binary16 and bfloat16 softshrink returns x * 0, -0 at a negative x. Both
+        # backward kernels pass g outside [-lambd, lambd], at a NaN too up to 2.15, where the 2.17
+        # nightly gives 0.
+        lambd, work = plan['lambd'], dtype if op == 'hardshrink' else opmath
+        value = operand(x, dtype, work)
+        def bound(v):
+            return operand(v, dtype, work) if _since_2_14() else operand(v, work)
+        inside = _append_node(nodes, {
+            'kind': 'logical_and', 'shape': shape, 'dtype': 'bool',
+            'parents': [compare('ge', value, bound(-lambd)), compare('le', value, bound(lambd))]})
+        outside = value
+        if op == 'softshrink':
+            outside = where(compare('gt', value, bound(lambd)),
+                            other('sub', [value, bound(lambd)]),
+                            other('add', [value, bound(lambd)]))
+        return _cast_to(nodes, where(inside, operand(0, work), outside), dtype)
+    value = operand(x, dtype)
+    if op == 'threshold':
+        # value where x <= threshold, else x, compared in the opmath type with the threshold at
+        # its value there (a bfloat16 0.1 is above the threshold 0.1); threshold_backward passes
+        # g where x > threshold. A NaN keeps x.
+        below = compare('le', operand(x, dtype, opmath), operand(plan['threshold'], opmath))
+        return where(below, operand(plan['value'], dtype), value)
+    # prelu: x where x > 0, else weight * x, the weight along axis 1 (all of it at rank one);
+    # its backward sends g or weight * g to x and x * g to the weight where x > 0 fails.
+    weight = plan['operands'][1]
+    if not isinstance(weight, torch.fx.Node):
+        raise NotImplementedError('prelu needs a tensor weight')
+    if weight not in node_to_id:
+        raise NotImplementedError('pointwise operand has no tensor lowering')
+    parent = _cast_to(nodes, node_to_id[weight], dtype)
+    source = nodes[parent]['shape']
+    if plan['channels'] and len(source) == 1 and len(shape) >= 2:
+        if source[0] not in (1, shape[1]):
+            raise NotImplementedError('prelu needs one weight or one for each channel')
+        parent = _append_node(nodes, {'kind': 'broadcast', 'dims': [1], 'shape': shape,
+                                              'parents': [parent], 'dtype': dtype})
+    else:
+        parent = _broadcast_to(nodes, parent, shape)
+    return where(compare('gt', value, operand(0, dtype)), value, other('mul_elem', [parent, value]))
+
+
 def _emit_pointwise(plan, nodes, node_to_id, shape, dtype):
     # Append the IR nodes of one pointwise call, conversion, or arithmetic with a Python scalar,
     # and return the last. Binary16 and bfloat16 compute rsqrt, erf, gelu, silu, pow, _OPMATH_UNARY
@@ -628,7 +778,10 @@ def _emit_pointwise(plan, nodes, node_to_id, shape, dtype):
                                     'parents': [condition, chosen, alternative],
                                     'dtype': nodes[chosen]['dtype']})
     if op == 'convert':
-        parent = operand(operands[0])
+        # A Python number (a scalar a batching rule wraps, traced as `_to_copy(1)`) is made at
+        # the target dtype, once rounded as PyTorch wraps it.
+        source = operands[0]
+        parent = operand(source) if isinstance(source, torch.fx.Node) else operand(source, dtype)
         return _cast_to(nodes, parent, dtype, saturate=plan.get('saturate', False))
     if op == 'boolean':
         # Exact in the operands' dtype, to which a Python scalar converts as PyTorch converts it.
@@ -669,6 +822,9 @@ def _emit_pointwise(plan, nodes, node_to_id, shape, dtype):
         result = _append_node(nodes, {'kind': 'softplus', 'parents': [x], 'shape': shape,
                                       'dtype': opmath, **payload})
         return _cast_to(nodes, result, dtype)
+    if op in _PIECEWISE:
+        return _emit_piecewise(plan, nodes, node_to_id, operand, apply, other, where, shape,
+                               dtype, opmath)
     if op in _ARITHMETIC_KINDS:
         left, right = operands
         if plan['wide']:
@@ -686,14 +842,22 @@ def _emit_pointwise(plan, nodes, node_to_id, shape, dtype):
         if op == 'bitwise_right_shift':
             op = 'shift_right_arithmetic' if dtype['signed'] else 'shift_right_logical'
         return apply(op, [operand(value, dtype) for value in operands])
-    if op in ('clamp_min', 'clamp_max'):
-        # The IR's clamp_min and clamp_max, Op.clamp at the one bound below or above: the IEEE
-        # 754-2019 maximum and minimum (-0 below +0, a NaN propagated) of the tensor and the
-        # scalar or tensor bound, with the gradients of clamp_min's and clamp_max's backward. Both
-        # are converted to the result dtype, which clamp_min and clamp_max promote (an int32
-        # tensor with bound 0.5 is clamped in binary32), and broadcast. So clamp_min(-0.0, 0) is
-        # +0.0 and clamp_max(0.0, -0.0) is -0.0, where PyTorch keeps the tensor's zero.
-        return apply(op, [operand(operands[0], dtype), operand(operands[1], dtype)])
+    if op in ('clamp_min', 'clamp_max', 'maximum', 'minimum'):
+        # The IR's clamp_min and clamp_max, Op.clamp at the one bound below or above with the
+        # plan's tie rule (`_clamp_plan`), or its maximum and minimum: the IEEE 754-2019 maximum
+        # and minimum (-0 below +0, a NaN propagated) of the tensor and the scalar or tensor
+        # bound. Both are converted to the result dtype, which clamp_min and clamp_max promote (an
+        # int32 tensor with bound 0.5 is clamped in binary32), and broadcast. So
+        # clamp_min(-0.0, 0) is +0.0 and clamp_max(0.0, -0.0) is -0.0, where PyTorch keeps the
+        # tensor's zero.
+        # An integer clamp has no gradient, and the IR's clamp_min and clamp_max are its maximum
+        # and minimum there.
+        parents = [operand(operands[0], dtype), operand(operands[1], dtype)]
+        if op in ('maximum', 'minimum') and dtype in _FLOATING:
+            return other('max_elem' if op == 'maximum' else 'min_elem', parents)
+        name = {'maximum': 'clamp_min', 'minimum': 'clamp_max'}.get(op, op)
+        ties = plan.get('ties')
+        return apply(name, parents, **({} if ties is None else {_keyword(name)[0]: ties}))
     if op in ('rsqrt', 'erf', 'gelu', 'silu'):
         attributes = {_keyword('gelu')[0]: plan['approximate']} if op == 'gelu' else {}
         result = apply(op, [operand(operands[0], dtype, opmath)], **attributes)

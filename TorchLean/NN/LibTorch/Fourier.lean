@@ -24,21 +24,23 @@ namespace TorchLean.LibTorch
 
 namespace Buffer
 
-/-- Packed weights for a real-transform adjoint, repeated independently for each batch row, in the
-dtype and on the device of `gradient`. -/
+/-- Packed weights for a real-transform adjoint, in the dtype and on the device of `gradient`: the
+`n / 2 + 1` packed pairs of one row, uploaded once per call, then broadcast to the `batch` rows on
+the device (`broadcastTo`), so the host builds `n + 2` numbers whatever the batch. -/
 private def realFFTAdjointWeights (batch n : UInt32) (inverse : Bool) (gradient : Buffer) :
     Buffer :=
-  let weights := ofFloatArray (Id.run do
-    let mut values := FloatArray.empty
-    for _ in [:batch.toNat] do
-      for frequency in [:n.toNat / 2 + 1] do
-        let multiplicity := Float.ofNat (RealFFT.binMultiplicity n.toNat frequency)
-        let weight := if inverse then multiplicity / Float.ofNat n.toNat
-          else 1.0 / multiplicity
-        values := values.push weight
-        values := values.push (if RealFFT.isEndpoint n.toNat frequency then 0 else weight)
+  let bins := n.toNat / 2 + 1
+  let row := ofFloatArray (Id.run do
+    let mut values := FloatArray.emptyWithCapacity (2 * bins)
+    for frequency in [:bins] do
+      let multiplicity := Float.ofNat (RealFFT.binMultiplicity n.toNat frequency)
+      let weight := if inverse then multiplicity / Float.ofNat n.toNat
+        else 1.0 / multiplicity
+      values := values.push weight
+      values := values.push (if RealFFT.isEndpoint n.toNat frequency then 0 else weight)
     return values) (Buffer.dtype gradient)
-  if device weights == device gradient then weights else toDevice weights (device gradient)
+  let row := if device row == device gradient then row else toDevice row (device gradient)
+  broadcastTo row #[bins, 2] #[batch.toNat, bins, 2] #[0, 1, 2]
 
 /--
 Adjoint of the unnormalized real transform for arbitrary packed cotangents.

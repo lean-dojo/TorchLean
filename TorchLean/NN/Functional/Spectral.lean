@@ -6,6 +6,7 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.NN.Functional
 public import TorchLean.NN.Functional.Fourier
 
 /-!
@@ -37,7 +38,7 @@ namespace Fourier
 def padFrequencies {modes frequencies width : Nat} (h : modes ≤ frequencies)
     (x : Ref (m := m) (α := α) [modes, width]) :
     m (Ref (m := m) (α := α) [frequencies, width]) := do
-  let zeros ← Ops.const (Tensor.zeros (α := α) [frequencies - modes, width])
+  let zeros ← full (m := m) (α := α) [frequencies - modes, width] 0
   let padded : Ref (m := m) (α := α) [modes + (frequencies - modes), width] ←
     Ops.apply
       (.cat (s := .dim 0 [width]) ⟨0, by simp⟩ [modes, frequencies - modes]) (x, zeros, ())

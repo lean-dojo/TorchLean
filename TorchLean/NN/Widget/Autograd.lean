@@ -40,15 +40,21 @@ namespace TorchLean.Widget
 open Tape
 open UI
 
+/-- A tape value: the tensor panel of a tensor (`someTensorHtml`), the port of data. -/
+private def valueHtml {α : Type} [Storage α] [ToString α] :
+    Tape.Value α → ProofWidgets.Html
+  | .tensor x => someTensorHtml (α := α) x
+  | .data p _ => pill s!"data at {reprStr p}"
+
 /-- The DOT view of the tape graph. With `coloring := some (outId, hasGrad)` the nodes are filled:
 light red for the output node `outId`, light green for nodes where `hasGrad` holds, light yellow
 for other nodes that require a gradient, and light gray for the rest. -/
-private def tapeDot {α : Type} [Storage α] (t : Tape (SomeTensor α))
+private def tapeDot {α : Type} [Storage α] (t : Tape (Tape.Value α))
     (coloring : Option (Nat × (Nat → Bool)) := none) : String :=
   let style := if coloring.isSome then ",style=filled,fillcolor=\"#f7f7f7\"" else ""
   let header :=
     s!"digraph Tape \{\n  rankdir=LR;\n  node [shape=box,fontname=\"monospace\"{style}];\n"
-  let pairs : List (Nat × Node (SomeTensor α)) := List.zip
+  let pairs : List (Nat × Node (Tape.Value α)) := List.zip
       (List.range t.nodes.size) t.nodes.toList
   let nodes : List String :=
     pairs.map (fun (i, n) =>
@@ -71,7 +77,7 @@ private def tapeDot {α : Type} [Storage α] (t : Tape (SomeTensor α))
 /-- A collapsible entry for one tape node, headed by its id, name, `requiresGrad` flag, parents and
 shape, with a preview of its forward value inside. -/
 private def nodeHtml {α : Type} [Storage α] [ToString α]
-    (id : Nat) (n : Node (SomeTensor α)) : ProofWidgets.Html :=
+    (id : Nat) (n : Node (Tape.Value α)) : ProofWidgets.Html :=
   jsx%{<details style={json% {"margin": "6px 0"}}>
     <summary>
       {monospace (toString id ++ ": " ++ n.name.getD "(unnamed)")} {pill
@@ -79,14 +85,14 @@ private def nodeHtml {α : Type} [Storage α] [ToString α]
       {pill s!"shape={n.value.shape}"}
     </summary>
     <div style={json% {"margin-top": "8px", "padding-left": "10px"}}>
-      {someTensorHtml (α := α) n.value}
+      {valueHtml (α := α) n.value}
     </div>
   </details>}
 
 /-- Render a tape as a panel: the list of its nodes, then its graph as GraphViz DOT text clipped
 after `maxDotChars` characters. -/
 def tapeHtml {α : Type} [Storage α] [ToString α]
-    (t : Tape (SomeTensor α)) (maxDotChars : Nat := 6000) : ProofWidgets.Html :=
+    (t : Tape (Tape.Value α)) (maxDotChars : Nat := 6000) : ProofWidgets.Html :=
   let dot := tapeDot t
   let dotPreview :=
     if dot.length <= maxDotChars then dot
@@ -123,10 +129,9 @@ def tapeHtml {α : Type} [Storage α] [ToString α]
   </div>}
 
 /-- Render per-node gradient tensors from a completed backward pass. -/
-private def gradsTableHtml {α : Type} [Storage α] [ToString α] (t : Tape
-    (SomeTensor α))
-    (grads : Std.HashMap Nat (SomeTensor α)) : ProofWidgets.Html :=
-  let entries : Array (Nat × SomeTensor α) := grads.toArray;
+private def gradsTableHtml {α : Type} [Storage α] [ToString α] (t : Tape (Tape.Value α))
+    (grads : Std.HashMap Nat (Tape.Value α)) : ProofWidgets.Html :=
+  let entries : Array (Nat × Tape.Value α) := grads.toArray;
   jsx%{<div style={json% {"margin-top": "10px"}}>
     <div style={json% {"display": "flex", "gap": "8px", "flex-wrap": "wrap", "margin-bottom":
       "8px"}}>
@@ -142,7 +147,7 @@ private def gradsTableHtml {α : Type} [Storage α] [ToString α] (t : Tape
               | some n => okBadge (n.name.getD "(unnamed)")}
           </summary>
           <div style={json% {"margin-top": "8px", "padding-left": "10px"}}>
-            {someTensorHtml (α := α) g}
+            {valueHtml (α := α) g}
           </div>
         </details>})}
     </div>
@@ -156,10 +161,10 @@ private def listPreviewNat (maxElems : Nat) (xs : List Nat) : String :=
 
 /-- Summarize gradient coverage over the nodes that require gradients: how many received one, and
 the ids of the nodes and of the leaves that did not. -/
-private def gradCoverageHtml {α : Type} [Storage α] (t : Tape (SomeTensor α)) (outId
+private def gradCoverageHtml {α : Type} [Storage α] (t : Tape (Tape.Value α)) (outId
     : Nat)
-    (grads : Std.HashMap Nat (SomeTensor α)) : ProofWidgets.Html :=
-  let pairs : List (Nat × Node (SomeTensor α)) := List.zip
+    (grads : Std.HashMap Nat (Tape.Value α)) : ProofWidgets.Html :=
+  let pairs : List (Nat × Node (Tape.Value α)) := List.zip
       (List.range t.nodes.size) t.nodes.toList
   let req : List Nat := pairs.filter (fun (_, n) => n.requiresGrad) |>.map (·.1)
   let leaf : List Nat := pairs.filter (fun (_, n) => n.parents.isEmpty) |>.map (·.1)
@@ -189,7 +194,7 @@ private def gradCoverageHtml {α : Type} [Storage α] (t : Tape (SomeTensor α))
 show the tape, the gradient coverage, a DOT graph colored by coverage and every gradient computed.
 When the backward pass fails, the panel shows the tape and the error message. -/
 def tapeGradsHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
-    (t : Tape (SomeTensor α)) (outId : Nat) : ProofWidgets.Html :=
+    (t : Tape (Tape.Value α)) (outId : Nat) : ProofWidgets.Html :=
   match Tape.backward t outId with
   | .ok grads =>
       let hasGrad (i : Nat) : Bool := (grads.get? i).isSome
@@ -245,9 +250,9 @@ final total.
 pass from the scalar output node `outId` with seed `1`. A node with `requiresGrad = false` skips
 its VJP, and a failed backward pass gives the tape and the error message. -/
 def tapeTraceHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
-    (t : Tape (SomeTensor α)) (outId : Nat) : ProofWidgets.Html :=
-  let seed : SomeTensor α := SomeTensor.ofTensor (Tensor.scalar (1 : α))
-  match Tape.backwardDense (V := SomeTensor α) (t := t) outId seed with
+    (t : Tape (Tape.Value α)) (outId : Nat) : ProofWidgets.Html :=
+  let seed : Tape.Value α := .ofTensor (Tensor.scalar (1 : α))
+  match Tape.backwardDense (V := Tape.Value α) (t := t) outId seed with
   | .error msg =>
       jsx%{<div style={json% {"display": "grid", "grid-template-columns": "1fr", "gap": "10px"}}>
         {tapeHtml (α := α) t}
@@ -257,7 +262,7 @@ def tapeTraceHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
         </div>
       </div>}
   | .ok dense =>
-      let getGrad (id : Nat) : Option (SomeTensor α) :=
+      let getGrad (id : Nat) : Option (Tape.Value α) :=
         match dense[id]? with
         | none => none
         | some g? => g?
@@ -285,7 +290,7 @@ def tapeTraceHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
                 <div>
                   {pill "forward value"}
                   <div style={json% {"margin-top": "6px"}}>
-                    {someTensorHtml (α := α) node.value}
+                    {valueHtml (α := α) node.value}
                   </div>
                 </div>
                 {match g? with
@@ -293,7 +298,7 @@ def tapeTraceHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
                   | some g =>
                       jsx%{<div>
                         {pill "upstream dL/dy"}
-                        <div style={json% {"margin-top": "6px"}}>{someTensorHtml (α := α) g}</div>
+                        <div style={json% {"margin-top": "6px"}}>{valueHtml (α := α) g}</div>
                       </div>}}
                 {match (if node.requiresGrad then g? else none) with
                   | none =>
@@ -311,7 +316,7 @@ def tapeTraceHtml {α : Type} [Storage α] [ToString α] [Add α] [One α]
                                 <summary>{monospace s!"parent {pid}"} {pill
                                   s!"shape={pg.shape}"}</summary>
                                 <div style={json% {"margin-top": "6px", "padding-left": "10px"}}>
-                                  {someTensorHtml (α := α) pg}
+                                  {valueHtml (α := α) pg}
                                 </div>
                               </details>})
                           ;

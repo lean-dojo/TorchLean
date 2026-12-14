@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.ShapeErasure
+public import TorchLean.Tensor.SnocList
 public import TorchLean.NN.IR.Builder
 public import TorchLean.NN.IR.Lowered
 public import TorchLean.NN.IR.Attr
@@ -26,6 +27,11 @@ its attribute check passes, and its rule checks no input value, reads no optiona
 exists at every scalar. `IR.OpGraph.eval` cannot fail. It returns the input, then the values of each
 later node, the outputs of a step being its rule's `forward` values on its arguments, read at its
 input ports.
+
+The index `ps` is a `TorchLean.SnocList`: a step's outputs are appended with `SnocList.append`
+and a constant with `SnocList.snoc`, each one cell that shares the index before it, so a graph of
+`k` values holds `k` cells of index. Values, arguments and outputs read `ps` as the list
+`ps.toList`, the coercion.
 
 `OpGraph.toLoweredGraph val g outs` is the typed graph as an `IR.LoweredGraph`: a graph of
 registered operators (`IR.Graph`) built node for node through `IR.Graph.Builder`, with graph
@@ -86,16 +92,16 @@ inductive Step (ps : List Port) : List Port → Type where
 end IR.OpGraph
 
 /-- A typed straight-line graph of registered operators with one input of shape `σ`, where `ps`
-lists the port of every value, the input first. Each later value is an output of a step on earlier
-values or a constant at any port, with data in the family `K`. -/
-inductive IR.OpGraph (K : Port → Type) (σ : Shape) : List Port → Type where
+lists the port of every value, the input first, as a snoc list. Each later value is an output of a
+step on earlier values or a constant at any port, with data in the family `K`. -/
+inductive IR.OpGraph (K : Port → Type) (σ : Shape) : SnocList Port → Type where
   /-- The graph input. -/
-  | input : OpGraph K σ [.value σ]
+  | input : OpGraph K σ [.value σ]ₛ
   /-- A step on earlier values, whose outputs are appended to them. -/
-  | push {ps outs : List Port} (g : OpGraph K σ ps) (step : OpGraph.Step ps outs) :
-      OpGraph K σ (ps ++ outs)
+  | push {ps : SnocList Port} {outs : List Port} (g : OpGraph K σ ps)
+      (step : OpGraph.Step ps outs) : OpGraph K σ (ps.append outs)
   /-- A constant at port `p` with data `c`. -/
-  | const {ps : List Port} (g : OpGraph K σ ps) (p : Port) (c : K p) : OpGraph K σ (ps ++ [p])
+  | const {ps : SnocList Port} (g : OpGraph K σ ps) (p : Port) (c : K p) : OpGraph K σ (ps.snoc p)
 
 namespace Port
 open TorchLean.IR
@@ -186,6 +192,14 @@ theorem getElem?_toErased :
   | _ :: _, (_, _), 0, _ => rfl
   | _ :: _, (_, ys), k + 1, hk => getElem?_toErased ys k (Nat.lt_of_succ_lt_succ hk)
 
+/-- Value `j` of values cast along an equality of port lists is value `j` of the values. -/
+theorem get_cast {ps qs : List Port} (h : ps = qs) (xs : Port.Values α ps) (j : Nat)
+    (hj : j < ps.length) (hj' : j < qs.length) :
+    (⟨qs.get ⟨j, hj'⟩, Port.Values.get (cast (congrArg (Port.Values α) h) xs) ⟨j, hj'⟩⟩ :
+      ErasedValue α) = ⟨ps.get ⟨j, hj⟩, Port.Values.get xs ⟨j, hj⟩⟩ := by
+  subst h
+  rfl
+
 end Port.Values
 
 namespace IR.OpGraph
@@ -225,16 +239,21 @@ variable {K : Port → Type} {σ : Shape}
 /-- The values of the graph on the input `x` under the constant valuation `val`: `x`, then the
 outputs of each step on the earlier values, or `val p c` for a constant `c` at port `p`. -/
 def eval (val : (p : Port) → K p → p.Carrier α) :
-    {ps : List Port} → OpGraph K σ ps → Tensor α σ → Port.Values α ps
+    {ps : SnocList Port} → OpGraph K σ ps → Tensor α σ → Port.Values α ps
   | _, .input, x => (x, ())
-  | _, .push g step, x => let vs := g.eval val x; Port.Values.append vs (step.eval vs)
-  | _, .const g _ c, x => Port.Values.append (g.eval val x) (val _ c, ())
+  | _, .push (ps := ps) (outs := outs) g step, x =>
+      let vs := g.eval val x
+      cast (congrArg (Port.Values α) (SnocList.toList_append ps outs).symm)
+        (Port.Values.append vs (step.eval vs))
+  | _, .const (ps := ps) g p c, x =>
+      cast (congrArg (Port.Values α) (SnocList.toList_snoc ps p).symm)
+        (Port.Values.append (g.eval val x) (val p c, ()))
 
 /-- The nodes, payload and value references of the graph of registered operators, built node for
 node: the input, then an operator node per step and a constant node per constant, with its value in
 the payload. -/
 def builder (val : (p : Port) → K p → p.Carrier α) :
-    {ps : List Port} → OpGraph K σ ps → IR.Graph.Builder × IR.Payload α × Array Ref
+    {ps : SnocList Port} → OpGraph K σ ps → IR.Graph.Builder × IR.Payload α × Array Ref
   | _, .input =>
       let (b, r) := ({} : IR.Graph.Builder).input 0 (.value σ)
       (b, {}, #[r])
@@ -249,21 +268,21 @@ def builder (val : (p : Port) → K p → p.Carrier α) :
 
 /-- The graph of registered operators of the typed graph with the outputs `outs`: its nodes, its
 payload and the reference of every value. -/
-def toLoweredGraph (val : (p : Port) → K p → p.Carrier α) {ps : List Port} (g : OpGraph K σ ps)
-    (outs : Array (Fin ps.length)) : IR.LoweredGraph α :=
+def toLoweredGraph (val : (p : Port) → K p → p.Carrier α) {ps : SnocList Port} (g : OpGraph K σ ps)
+    (outs : Array (Fin ps.toList.length)) : IR.LoweredGraph α :=
   let (b, P, refs) := g.builder val
   { graph := ⟨b.nodes, outs.map fun j => refs[j.val]?.getD ⟨0, 0⟩⟩, payload := P, refs }
 
 /-- Running the built nodes of a typed graph succeeds under any payload that agrees with the built
 one on the constants, and the reference of every value reads it. -/
 theorem run_builder (val : (p : Port) → K p → p.Carrier α) (x : Tensor α σ) :
-    ∀ {ps : List Port} (g : OpGraph K σ ps) (Q : IR.Payload α),
+    ∀ {ps : SnocList Port} (g : OpGraph K σ ps) (Q : IR.Payload α),
       (∀ m < (g.builder val).1.nodes.size, Q.const? m = (g.builder val).2.1.const? m) →
       ∃ earlier, IR.runFrom (IR.Node.eval Q [⟨.value σ, x⟩]) #[] (g.builder val).1.nodes.toList =
           .ok earlier ∧
-        earlier.size = (g.builder val).1.nodes.size ∧ (g.builder val).2.2.size = ps.length ∧
-        ∀ (j : Nat) (hj : j < ps.length), ∃ r, (g.builder val).2.2[j]? = some r ∧
-          r.read earlier = .ok ⟨ps.get ⟨j, hj⟩, Port.Values.get (g.eval val x) ⟨j, hj⟩⟩
+        earlier.size = (g.builder val).1.nodes.size ∧ (g.builder val).2.2.size = ps.toList.length ∧
+        ∀ (j : Nat) (hj : j < ps.toList.length), ∃ r, (g.builder val).2.2[j]? = some r ∧
+          r.read earlier = .ok ⟨ps.toList.get ⟨j, hj⟩, Port.Values.get (g.eval val x) ⟨j, hj⟩⟩
   -- The input graph is one input node, whose reference `⟨0, 0⟩` reads `x`.
   | _, .input, Q, _ => by
       refine ⟨#[[⟨.value σ, x⟩]], ?_, rfl, rfl, ?_⟩
@@ -305,16 +324,20 @@ theorem run_builder (val : (p : Port) → K p → p.Carrier α) (x : Tensor α �
       · simp [hrefsSize]
       -- Earlier references read the same values; the new ones read the operator's outputs.
       · intro j hj
-        by_cases hlt : j < ps.length
+        have hj₀ : j < (ps.toList ++ outs).length := by rw [← SnocList.toList_append]; exact hj
+        by_cases hlt : j < ps.toList.length
         · obtain ⟨r, hr, hread⟩ := hrefs j hlt
           refine ⟨r, ?_, ?_⟩
           · rw [Array.getElem?_append_left (by omega)]
             exact hr
           · rw [IR.Ref.read_append hread]
             simp only [eval]
-            exact congrArg Except.ok (Port.Values.get_append_left _ _ j hlt hj).symm
-        · have hk : j - ps.length < outs.length := by simp at hj; omega
-          refine ⟨⟨b.nodes.size, j - ps.length⟩, ?_, ?_⟩
+            exact congrArg Except.ok
+              ((Port.Values.get_cast (SnocList.toList_append ps outs).symm _ j hj₀ hj).trans
+                (Port.Values.get_append_left _ _ j hlt hj₀)).symm
+        · have hk : j - ps.toList.length < outs.length := by
+            rw [List.length_append] at hj₀; omega
+          refine ⟨⟨b.nodes.size, j - ps.toList.length⟩, ?_, ?_⟩
           · rw [Array.getElem?_append_right (by omega)]
             simp [hrefsSize, hk]
           · rw [← hsize]
@@ -324,7 +347,8 @@ theorem run_builder (val : (p : Port) → K p → p.Carrier α) (x : Tensor α �
             rw [hpush, IR.Ref.read_push_getElem? (Port.Values.getElem?_toErased _ _ hk)]
             simp only [eval, Step.eval]
             exact congrArg Except.ok
-              (Port.Values.get_append_right _ _ j (j - ps.length) hk hj (by omega)).symm
+              ((Port.Values.get_cast (SnocList.toList_append ps outs).symm _ j hj₀ hj).trans
+                (Port.Values.get_append_right _ _ j (j - ps.toList.length) hk hj₀ (by omega))).symm
   | _, .const (ps := ps) g p c, Q, hQ => by
       rcases hbg : g.builder val with ⟨b, P, refs⟩
       have hb : (OpGraph.const g p c).builder val =
@@ -354,10 +378,13 @@ theorem run_builder (val : (p : Port) → K p → p.Carrier α) (x : Tensor α �
       · rw [Array.toList_push, IR.runFrom_append, hrun]
         exact IR.runFrom_singleton hnode
       · simp [hsize]
-      · simp [hrefsSize]
+      · show (refs.push _).size = _
+        rw [Array.size_push, hrefsSize, SnocList.toList_snoc, List.length_append]
+        rfl
       -- Earlier references read the same values; the new one reads the constant.
       · intro j hj
-        by_cases hlt : j < ps.length
+        have hj₀ : j < (ps.toList ++ [p]).length := by rw [← SnocList.toList_snoc]; exact hj
+        by_cases hlt : j < ps.toList.length
         · obtain ⟨r, hr, hread⟩ := hrefs j hlt
           refine ⟨r, ?_, ?_⟩
           · rw [Array.getElem?_push_lt (by omega)]
@@ -365,8 +392,12 @@ theorem run_builder (val : (p : Port) → K p → p.Carrier α) (x : Tensor α �
             exact hr
           · rw [IR.Ref.read_append hread]
             simp only [eval]
-            exact congrArg Except.ok (Port.Values.get_append_left _ _ j hlt hj).symm
-        · have hj' : j = ps.length := by simp at hj; omega
+            exact congrArg Except.ok
+              ((Port.Values.get_cast (SnocList.toList_snoc ps p).symm _ j hj₀ hj).trans
+                (Port.Values.get_append_left _ _ j hlt hj₀)).symm
+        · have hj' : j = ps.toList.length := by
+            simp only [List.length_append, List.length_singleton] at hj₀
+            omega
           subst hj'
           refine ⟨⟨b.nodes.size, 0⟩, ?_, ?_⟩
           · rw [← hrefsSize, Array.getElem?_push_size]
@@ -374,14 +405,15 @@ theorem run_builder (val : (p : Port) → K p → p.Carrier α) (x : Tensor α �
             have hpush : earlier ++ #[[⟨p, val p c⟩]] = earlier.push [⟨p, val p c⟩] :=
               (Array.push_eq_append ..).symm
             rw [hpush, IR.Ref.read_push_getElem? (v := ⟨p, val p c⟩) rfl]
-            have := Port.Values.get_append_right (ps := ps) (qs := [p]) (g.eval val x) (val p c, ())
-              ps.length 0 (by simp) hj (by omega)
+            have := Port.Values.get_append_right (ps := ps.toList) (qs := [p]) (g.eval val x)
+              (val p c, ()) ps.toList.length 0 (by simp) hj₀ (by omega)
             simp only [eval]
-            exact congrArg Except.ok this.symm
+            exact congrArg Except.ok
+              ((Port.Values.get_cast (SnocList.toList_snoc ps p).symm _ _ hj₀ hj).trans this).symm
 
 /-- Every node of the graph of registered operators of a typed graph runs, for every input. -/
-theorem run_toLoweredGraph_ok (val : (p : Port) → K p → p.Carrier α) {ps : List Port}
-    (g : OpGraph K σ ps) (outs : Array (Fin ps.length)) (x : Tensor α σ) :
+theorem run_toLoweredGraph_ok (val : (p : Port) → K p → p.Carrier α) {ps : SnocList Port}
+    (g : OpGraph K σ ps) (outs : Array (Fin ps.toList.length)) (x : Tensor α σ) :
     ∃ values, (g.toLoweredGraph val outs).graph.run
     (g.toLoweredGraph val outs).payload [⟨.value σ, x⟩] =
       .ok values ∧ values.size = (g.toLoweredGraph val outs).graph.nodes.size := by
@@ -393,11 +425,11 @@ theorem run_toLoweredGraph_ok (val : (p : Port) → K p → p.Carrier α) {ps : 
 
 /-- The graph of registered operators of a typed graph returns the typed values at its outputs,
 for every input. -/
-theorem eval_toLoweredGraph (val : (p : Port) → K p → p.Carrier α) {ps : List Port}
+theorem eval_toLoweredGraph (val : (p : Port) → K p → p.Carrier α) {ps : SnocList Port}
     (g : OpGraph K σ ps)
-    (outs : Array (Fin ps.length)) (x : Tensor α σ) :
+    (outs : Array (Fin ps.toList.length)) (x : Tensor α σ) :
     (g.toLoweredGraph val outs).graph.eval (g.toLoweredGraph val outs).payload [⟨.value σ, x⟩] =
-      .ok (outs.toList.map fun j => ⟨ps.get j, Port.Values.get (g.eval val x) j⟩) := by
+      .ok (outs.toList.map fun j => ⟨ps.toList.get j, Port.Values.get (g.eval val x) j⟩) := by
   rcases hbg : g.builder val with ⟨b, P, refs⟩
   obtain ⟨earlier, hrun, -, -, hrefs⟩ := run_builder val x g P (fun _ _ => by rw [hbg])
   rw [hbg] at hrun hrefs

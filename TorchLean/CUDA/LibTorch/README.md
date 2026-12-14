@@ -37,6 +37,9 @@ operation.
 - `Host.lean`: `axpyHost` and `adamStepHost`, the native steps `Buffer.axpy` and `Buffer.adamStep`
   of the GPU optimizers run on host memory, for optimizers whose state stays on the host. Their
   agreement with the GPU steps is tested, not proved.
+- `Flat.lean`: `Buffer.flatten` and `Buffer.unflatten`, several buffers of one dtype laid out as
+  one, so that the entrywise optimizer step (`Session.entrywiseStepCUDA`) runs one launch per
+  operation for all its parameters.
 - `Controls.lean`: device count and compute capability (`getDeviceCapability`), the device
   selected for the process and for a thread (`setDevice`, `setThreadDevice`, `withDevice`), TF32,
   determinism, the reproducible matrix product (`setReproducibleMatmul`), SDP, cuDNN and

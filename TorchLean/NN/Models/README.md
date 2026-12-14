@@ -37,11 +37,19 @@ pass reads.
 - Vision: `CNN.lean` (with `nn.CNN.Config.leNet5`, `alexNet` and `vgg`), `ResNet.lean`,
   `MobileNet.lean`, `DenseNet.lean`, `ViT.lean`, `UNet.lean`, `CLIP.lean`.
 - Sequences: `Transformer.lean`, `T5.lean`, `BERT.lean`, `CausalTransformer.lean` (GPT and LLaMA
-  configurations), `Mamba.lean`, `S4.lean`, `Recurrent.lean`, `Word2Vec.lean`.
-- Graphs: `GCN.lean`, `GAT.lean`.
+  configurations), `Mamba.lean`, `S4.lean`, `Recurrent.lean`, `Word2Vec.lean`. The trainable
+  encoder-decoder Transformer is `nn.encoderDecoder` with `nn.transformerDecoder`
+  (`TorchLean/NN/Builder/EncoderDecoder.lean`). Key-value cached decoding:
+  `Transformer/Decode.lean` (every causal stack of encoder or decoder layers) and
+  `CausalTransformer/Decode.lean` (`Decoder.decode` and `Decoder.generate` from a model's
+  parameters).
+- Graphs: `GCN.lean`, `GraphSAGE.lean`, `GAT.lean`. Each propagates along an edge list
+  (`nn.Graph`, PyTorch Geometric's `edge_index`) with the message passing of
+  `TorchLean/NN/Functional/Graph.lean` (`propagate`, `segmentSoftmax`, `scatterRows`), so no
+  `[n, n]` tensor is built. `nn.Graph.ofAdjacency` gives the graph of a Boolean adjacency matrix.
 - Generative: `Autoencoder.lean`, `VAE.lean`, `VQVAE.lean`, `GAN.lean`, `NormalizingFlow.lean`,
   `Diffusion.lean`, `Generative.lean`, `MaskedPatchReconstructor.lean`.
-- Operators and dynamics: `FNO.lean`, `KAN.lean`, `Hopfield.lean`.
+- Operators and dynamics: `FNO.lean`, `DeepONet.lean`, `KAN.lean`, `Hopfield.lean`.
 - Classical: `LinearRegression.lean`, `LogisticRegression.lean`, `SVM.lean`, `PCA.lean`,
   `KMeans.lean`, `KNN.lean`, `NaiveBayes.lean`, `GMM.lean`, `HMM.lean`, `DecisionTree.lean`,
   `RandomForest.lean`, `GradientBoostedTrees.lean`, `Perceptron.lean`.

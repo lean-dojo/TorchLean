@@ -551,10 +551,18 @@ ask LibTorch autograd to reconstruct the model's graph.
 Convolution, transposed convolution, max pooling and average pooling follow LibTorch's one-, two-
 and three-dimensional operator families. The adapter handles TorchLean's typed shapes and tape ABI
 and delegates the numerical work and the explicit backward operation to ATen. It doesn't emulate
-higher-dimensional kernels or repair ATen's selection rules. Smooth-max pooling is the one
-deliberate composition, because PyTorch has no corresponding primitive. It has the same one-to-three
-spatial-rank limit and accepts any finite nonzero $`\beta` in the input dtype, negative values
-included.
+higher-dimensional kernels or repair ATen's selection rules. A pooling window that ATen's pools
+don't take, padding that differs between the two sides of an axis or an average with dilation,
+runs one strided step per kernel offset in row-major order, so its sums and maxima fold in the
+order of `Tensor.poolSum` and `Tensor.poolSelect`. Smooth-max pooling is a deliberate composition
+too, because PyTorch has no corresponding primitive. It has the same one-to-three spatial-rank
+limit and accepts any finite nonzero $`\beta` in the input dtype, negative values included.
+
+Batch normalization with batch statistics, which group and instance normalization lower to, and
+each pass of layer normalization run in generated row kernels, one block of threads a channel or
+a row, along any axis without moving it. Their elementwise steps are the IEEE operations of the
+formula in the dtype, and their row sums run in a fixed order of their own, as ATen's sums run in
+an order of ATen's.
 
 Not every TorchLean operation has a GPU implementation. Provider-aware wrappers reject unsupported
 capsules and shapes, and they don't copy a tensor to the CPU and continue silently. The native
@@ -568,10 +576,11 @@ and at a pair of zeros the adapter takes the larger or the smaller one by a sum,
 `minimum (maximum x lo) hi`) gives `+0` for `-0` between `+0` and `1`. The gradients agree as well.
 `maximum` and `minimum` give each operand half of the cotangent at a tie or an unordered pair.
 `clamp` has coefficient 1 strictly inside its bounds and 0 elsewhere at `ties = .interior`, its
-default and `hardtanh_backward`'s convention, and 1 on the closed interval at `.closed`, as in
-`clamp_backward`. Bounds at tensor ports receive the rest of the cotangent with the masks of
-`clamp_backward_min_max`. `Op.fmax`, `Op.fmin` and `Op.remainder` have no GPU entry in either
-table.
+default and `hardtanh_backward`'s convention, 1 on the closed interval at `.closed`, as in
+PyTorch 2.13's `clamp_backward`, and 1/2 at an ordinary tie at `.split`, PyTorch 2.14's rule at
+tensor bounds. Bounds at tensor ports receive the rest of the cotangent; which rule matches which
+PyTorch version is documented at `Tensor.ClampTies`. `Op.fmax`, `Op.fmin` and `Op.remainder` have
+no GPU entry in either table.
 
 The CUDA table is a function of the operator, so we query it one operator at a time. Three of these
 capsules register no VJP, and the table has no capsule for the last operator:
@@ -697,6 +706,13 @@ have zero cotangents. Because the forward probabilities are kept, backward uses 
 values as forward. LibTorch executes the matrix products and numerical primitives with gradient
 recording disabled, and the tape owns and releases the saved buffers.
 
+The scaled products keep the scale inside each contraction. A matrix whose product may have lost
+range (a tiny or zero entry from a nonzero row and column, a product of extreme magnitudes, a
+nonfinite intermediate) is flagged, and every entry of it is recomputed exactly: its exact value
+over the rationals, rounded once to the buffer's format. The flags and the recomputation run on
+the device, in kernels of
+{src "csrc/libtorch/exact.cpp"}[`exact.cpp`], so neither pass reads a value back to the host.
+
 Composed this way, attention materializes the full score and probability matrices. With B batch
 entries, H heads and n tokens, P alone holds $`BHn^2` values ($`4BHn^2` bytes for `Float32`,
 $`8BHn^2` bytes for `Float`). Scores, backward temporaries, projections and a mask add more, and
@@ -780,6 +796,9 @@ of keys of any size, for score matrices with any leading batch axes. Over the re
 two-pass value for every block size (`Tensor.scaledDotProductAttention_online_eq`), and
 `TorchLean.Verify.RuntimeApprox.OnlineSoftmax` bounds the rounding error of its one-query iterator
 in every IEEE format. GPU attention composes LibTorch primitives and doesn't run this schedule.
+On the CUDA tape, two-pass attention keeps the softmax probabilities, which its pullback reads, and
+not the scaled scores, which only its forward reads, so a recorded attention holds one
+`[rows, keys]` matrix per head.
 
 # Reduction Order
 
@@ -933,10 +952,11 @@ devices, `currentDevice` reads the index selected for the calling thread, `setDe
 process's device, and `withDevice` selects one for the calling thread while an action runs. The
 selection decides where uploads, constants and random tensors are created. A buffer stays on the
 device it was created on, every operation runs on the device of its buffers and fails on buffers
-from two devices, and `Buffer.toDevice` copies a buffer to another device. No selection migrates
-tensors. Without LibTorch, `version` reports `unavailable`, `deviceCount` returns zero and
-`currentDevice` returns the stub index zero, but that index doesn't indicate availability: the
-setters fail.
+from two devices, and `Buffer.toDevice` copies a buffer to another device. The copy waits for the
+work that made the buffer and for nothing queued on the target, so a busy target does not hold up
+the source's device. No selection migrates tensors. Without LibTorch, `version` reports
+`unavailable`, `deviceCount` returns zero and `currentDevice` returns the stub index zero, but that
+index doesn't indicate availability: the setters fail.
 
 # Memory Usage
 

@@ -147,8 +147,10 @@ structure Game (State Observation : Type) (n : Nat) where
   zeroSum : Bool := true
 
 /-- A leaf evaluator: the priors over the actions and the value of the player to move, at a state
-and a key. -/
-abbrev Evaluator (State : Type) (n : Nat) := State → UInt64 → Tensor Float [n] × Float
+and a key, as an action of the monad `m`: a pure function at the default `Id`, or an `IO` action
+such as a network evaluated on its device (`AlphaZero.Agent.evaluate`). -/
+abbrev Evaluator (State : Type) (n : Nat) (m : Type → Type := Id) :=
+  State → UInt64 → m (Tensor Float [n] × Float)
 
 /-- The legal action of the largest score, the lowest index among ties, or `none` when no action
 is legal. The scores are compared in their own type, such as `Nat` visit counts, which a conversion
@@ -257,11 +259,14 @@ def dirichletLegal {n : Nat} (legal : Fin n → Bool) (concentration : Float) (k
     if legal i then Random.gammaScalar key i.val concentration else 0
 
 /-- Run `config.simulations` simulations of `config.rule` from `state`, evaluating leaves with
-`evaluate`, and return the root statistics. -/
-def run {State Observation : Type} {n : Nat} (game : Game State Observation n) (config : Config)
-    (evaluate : Evaluator State n) (state : State) (seed : Nat) : Result n := Id.run do
+`evaluate` in the monad `m` (`Id` for a pure evaluator, so `Id.run` gives the result), and return
+the root statistics. The search calls `evaluate` once for the root and once for every new leaf that
+does not terminate, in that order, and is otherwise pure. -/
+def run {m : Type → Type} [Monad m] {State Observation : Type} {n : Nat}
+    (game : Game State Observation n) (config : Config)
+    (evaluate : Evaluator State n m) (state : State) (seed : Nat) : m (Result n) := do
   let legalAt := fun s => legalPrior (game.legal s)
-  let rootPrior := legalAt state (evaluate state (Random.keyOf seed 0)).1
+  let rootPrior := legalAt state (← evaluate state (Random.keyOf seed 0)).1
   let rootPrior := match config.rootNoise with
     | none => rootPrior
     | some (concentration, fraction) =>
@@ -301,8 +306,8 @@ def run {State Observation : Type} {n : Nat} (game : Game State Observation n) (
           | none =>
               let result := game.env.step node.state action
               path := path.push (index, action, result.reward, result.terminated)
-              let (prior, estimate) :=
-                if result.terminated then (Tensor.ofFn fun _ => 0, 0)
+              let (prior, estimate) ←
+                if result.terminated then pure (Tensor.ofFn fun _ => 0, 0)
                 else evaluate result.state (Random.keyOf seed (simulation + 1))
               value := estimate
               let child := tree.size

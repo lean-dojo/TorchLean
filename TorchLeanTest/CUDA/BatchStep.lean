@@ -422,7 +422,7 @@ def checkCheckpoints : IO Unit := do
     after each, with each copy and each sample there checked" else "the same device"
   IO.println s!"  a step rebuilt from the trainer's parts and a step whose odd samples run on a \
     second session kept in its state, on {placement}: the trainer's parameter and loss bits, with \
-    a device optimizer and a host optimizer"
+    Adam's device step and AdaGrad's entrywise rule"
   checkCheckpoints
   IO.println "  a step's settings in run checkpoints, a step whose checkpoint or reset fails: ok"
   run.checkDrawingRecord

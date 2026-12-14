@@ -11,14 +11,15 @@ public import TorchLean.NN.Data.Loader
 /-!
 # Datasets
 
-`Data.Dataset input target classes` is the supervised-data type that `TorchLean.Trainer` and
-custom loops consume. Its targets are tensors in the scalar type, or class indices in
-`Fin c` for `classes := some c` (`Sample.Entry`). A dataset holds `Float` data or a sample builder
-generic in the scalar type, and the trainer materializes it in the arithmetic the run selects:
-building the samples and converting them both wait until training begins, so one dataset serves
-every executable arithmetic the trainer supports. Class indices are never converted. The
-materialized value is a finite `Data.SampleStream`, which produces samples by index without storing
-them all.
+`Data.Dataset input target classes indices` is the supervised-data type that `TorchLean.Trainer` and
+custom loops consume. Its targets are tensors in the scalar type, or class indices in `Fin c` for
+`classes := some c`, and its inputs tensors in the scalar type, or index tensors in `Fin n` for
+`indices := some n`, such as token ids (`Sample.Entry`). A dataset holds `Float` data or a sample
+builder generic in the scalar type, and the trainer materializes it in the arithmetic the run
+selects: building the samples and converting them both wait until training begins, so one dataset
+serves every executable arithmetic the trainer supports. Class indices and index inputs are never
+converted. The materialized value is a finite `Data.SampleStream`, which produces samples by index
+without storing them all.
 
 `fromTensors`, `fromLabels`, `fromSamples` and `generate` build datasets in memory, `fromCSV`,
 `fromSupervisedSource` and `fromLabeledSource` read files, `batch` transforms a dataset, and
@@ -33,42 +34,49 @@ namespace Data
 
 /-- Supervised data with statically known input and target shapes, materialized in the arithmetic
 the trainer selects (`Dataset.materialize`). Its targets are in the scalar type, or class indices
-in `Fin c` for `classes := some c` (`Sample.Entry`). -/
-inductive Dataset (input target : Shape) (classes : Option Nat := none) where
+in `Fin c` for `classes := some c`, and its inputs likewise in the scalar type, or index tensors
+in `Fin n` for `indices := some n`, such as token ids (`Sample.Entry`). -/
+inductive Dataset (input target : Shape) (classes : Option Nat := none)
+    (indices : Option Nat := none) where
   /-- Samples loaded in `Float`, which every arithmetic converts with `ofFloat` entry by entry. -/
   | float (load : IO (Data.SampleStream
-      (Sample.Supervised Float input target (Sample.Entry Float classes))))
+      (Sample.Supervised (Sample.Entry Float indices) input target (Sample.Entry Float classes))))
   /-- Samples built in the arithmetic the trainer selects. -/
   | generic (materialize :
       {α : Type} → [TorchLean.Storage α] → [Context α] → [FromFloat α] →
-        IO (Data.SampleStream (Sample.Supervised α input target (Sample.Entry α classes))))
+        IO (Data.SampleStream
+          (Sample.Supervised (Sample.Entry α indices) input target (Sample.Entry α classes))))
 
 namespace Dataset
 
 /-- The finite sample stream in the runtime arithmetic `α`, built once the trainer selects it: a
 `Float` dataset with every entry rounded by `convert`, `ofFloat` entry by entry unless a caller
-passes the same rounding compiled for its `α`, its class indices unchanged
+passes the same rounding compiled for its `α`, its class indices and index inputs unchanged
 (`Sample.Entry.mapTensor`), and a generic dataset built in `α`. -/
-def materialize {input target : Shape} {classes : Option Nat}
-    (data : Dataset input target classes) {α : Type}
+def materialize {input target : Shape} {classes indices : Option Nat}
+    (data : Dataset input target classes indices) {α : Type}
     [TorchLean.Storage α] [Context α] [FromFloat α]
     (convert : {s : Shape} → Tensor Float s → Tensor α s :=
       fun tensor => Tensor.map ofFloat tensor) :
-    IO (Data.SampleStream (Sample.Supervised α input target (Sample.Entry α classes))) :=
+    IO (Data.SampleStream
+      (Sample.Supervised (Sample.Entry α indices) input target (Sample.Entry α classes))) :=
   match data with
   | .float load =>
-    (·.map (Sample.Supervised.map convert (Sample.Entry.mapTensor convert classes))) <$> load
+    (·.map (Sample.Supervised.map (Sample.Entry.mapTensor convert indices)
+      (Sample.Entry.mapTensor convert classes))) <$> load
   | .generic materialize => materialize (α := α)
 
 /-- The dataset whose samples are `f` of those of `data`, applied where they are built: in `Float`,
 before the conversion, for a `Float` dataset. Collating samples commutes with that conversion, so
 `batch` produces the same samples either way. -/
-def andThen {input target input' target' : Shape} {classes : Option Nat}
-    (data : Dataset input target classes)
+def andThen {input target input' target' : Shape} {classes indices : Option Nat}
+    (data : Dataset input target classes indices)
     (f : {α : Type} → [TorchLean.Storage α] →
-      SampleStream (Sample.Supervised α input target (Sample.Entry α classes)) →
-      IO (SampleStream (Sample.Supervised α input' target' (Sample.Entry α classes)))) :
-    Dataset input' target' classes :=
+      SampleStream
+        (Sample.Supervised (Sample.Entry α indices) input target (Sample.Entry α classes)) →
+      IO (SampleStream
+        (Sample.Supervised (Sample.Entry α indices) input' target' (Sample.Entry α classes)))) :
+    Dataset input' target' classes indices :=
   match data with
   | .float load => .float (load >>= f)
   | .generic materialize => .generic fun {α} _ _ _ => materialize (α := α) >>= f
@@ -81,6 +89,25 @@ generated windows need not be collected into an array before training begins.
 -/
 def fromStream {σ τ : Shape}
     (values : SampleStream (Sample.Supervised Float σ τ)) : Data.Dataset σ τ :=
+  .float (pure values)
+
+/--
+Dataset from an indexed stream of samples whose inputs are index tensors in `Fin n`, such as token
+windows, and whose targets are class indices in `Fin classes`, such as next tokens: both are data
+of the objective and never converted to the scalar. For index inputs against a target in the
+scalar, `.float (pure values)` at the type `Data.Dataset σ τ none (some n)` builds the dataset.
+
+Example:
+```lean
+-- Two windows of three tokens over four tokens, each against the window shifted by one.
+def dataset : Data.Dataset [3] [3] (some 4) (some 4) :=
+  Data.fromIndexStream <| Data.SampleStream.fromArray
+    #[{ input := [0, 1, 2], target := [1, 2, 3] }, { input := [3, 2, 1], target := [2, 1, 0] }]
+```
+-/
+def fromIndexStream {σ τ : Shape} {n classes : Nat}
+    (values : SampleStream (Sample.Supervised (Fin n) σ τ (Fin classes))) :
+    Data.Dataset σ τ (some classes) (some n) :=
   .float (pure values)
 
 /--
@@ -249,20 +276,22 @@ def batched (dataset : Data.Dataset [2] [1]) :
 ```
 -/
 def batch
-    {σ τ : Shape} {classes : Option Nat} (batchSize : Nat)
-    (dataset : Data.Dataset σ τ classes)
+    {σ τ : Shape} {classes indices : Option Nat} (batchSize : Nat)
+    (dataset : Data.Dataset σ τ classes indices)
     (shuffle : Bool := true) (seed : Nat := 0) :
-    Data.Dataset (Shape.dim batchSize σ) (Shape.dim batchSize τ) classes :=
+    Data.Dataset (Shape.dim batchSize σ) (Shape.dim batchSize τ) classes indices :=
   dataset.andThen fun samples => collateShuffled "Data.batch" batchSize shuffle seed samples
 
 /-- The two parts of one realization of a dataset in the arithmetic `α`: the samples selected for
 training and the rest, held out for testing or validation. -/
 structure DatasetSplit (α : Type) [TorchLean.Storage α] (input target : Shape)
-    (classes : Option Nat := none) where
+    (classes : Option Nat := none) (indices : Option Nat := none) where
   /-- Samples selected for training. -/
-  train : Data.SampleStream (Sample.Supervised α input target (Sample.Entry α classes))
+  train : Data.SampleStream
+    (Sample.Supervised (Sample.Entry α indices) input target (Sample.Entry α classes))
   /-- Samples held out for testing or validation. -/
-  test : Data.SampleStream (Sample.Supervised α input target (Sample.Entry α classes))
+  test : Data.SampleStream
+    (Sample.Supervised (Sample.Entry α indices) input target (Sample.Entry α classes))
 
 /--
 Materialize a dataset once in the arithmetic `α` and split that realization deterministically:
@@ -287,9 +316,9 @@ def evaluateHeldOut (dataset : Data.Dataset [2] [] (some 3))
 ```
 -/
 def randomSplit {α : Type} [TorchLean.Storage α] [Context α] [FromFloat α] {σ τ : Shape}
-    {classes : Option Nat} (trainSize : Nat) (dataset : Data.Dataset σ τ classes)
+    {classes indices : Option Nat} (trainSize : Nat) (dataset : Data.Dataset σ τ classes indices)
     (seed : Nat := 0) :
-    IO (DatasetSplit α σ τ classes) := do
+    IO (DatasetSplit α σ τ classes indices) := do
   let samples ← dataset.materialize (α := α)
   if trainSize > samples.size then
     throw <| IO.userError

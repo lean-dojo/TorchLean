@@ -9,6 +9,7 @@ module
 public import TorchLean.NN.LibTorch.Kernel
 public import TorchLeanTest.Harness.Gradient
 public import TorchLean.NN.Tape.CPU
+public import TorchLean.CUDA.LibTorch.Controls
 
 /-!
 # CUDA runtime test helpers
@@ -29,6 +30,29 @@ namespace TorchLeanTest
 open TorchLean
 namespace Harness.CUDA
 
+/-- The result of `act` and the bytes it downloaded from and uploaded to the device on the calling
+thread (`LibTorch.NativeCounter.downloadBytes`, `uploadBytes`). -/
+def traffic {β : Type} (act : IO β) : IO (β × Nat × Nat) := do
+  let downloaded ← LibTorch.nativeCounter .downloadBytes
+  let uploaded ← LibTorch.nativeCounter .uploadBytes
+  let result ← act
+  pure (result, (← LibTorch.nativeCounter .downloadBytes) - downloaded,
+    (← LibTorch.nativeCounter .uploadBytes) - uploaded)
+
+/-- The result of `act` and the bytes it uploaded to the device on the calling thread. -/
+def uploadedBy {β : Type} (act : IO β) : IO (β × Nat) := do
+  let (result, _, uploaded) ← traffic act
+  pure (result, uploaded)
+
+/-- The generated kernels launched and the native calls of `run ()` on this thread. `run` takes
+`()` so that a pure computation inside it runs between the two readings, not before them. -/
+def countOf {α : Type} (run : Unit → IO α) : IO (α × Nat × Nat) := do
+  let launches ← LibTorch.nativeCounter .launches
+  let calls ← LibTorch.nativeCounter .calls
+  let a ← run ()
+  pure (a, (← LibTorch.nativeCounter .launches) - launches,
+    (← LibTorch.nativeCounter .calls) - calls)
+
 open TorchLean.Tensor
 
 /-- The sum over every axis of `s`, the registered reduction behind a scalar loss. -/
@@ -39,7 +63,7 @@ def sumAll (s : Shape) :
 /-- Record a registered operator with one value output on a CUDA tape through its entry. -/
 def record {ins : List Port} {s : Shape}
     (t : Tape LibTorch.SomeBuffer) (name : String)
-    (op : Op ins [.value s]) (args : Port.Args (fun _ => Nat) (Tensor Float ·) ins) :
+    (op : Op ins [.value s]) (args : Tape.Args (Tensor Float ·) ins) :
     IO (Tape LibTorch.SomeBuffer × Nat) := do
   let (t, result) ← LibTorch.Tape.apply t name op args (pure .float32)
   let (id, ()) ← IO.ofExcept result
@@ -72,7 +96,7 @@ def someBufferToTensor {s : Shape} (ab : LibTorch.SomeBuffer) : IO (Tensor
     throw <| IO.userError "cuda test: SomeBuffer shape mismatch"
 
 /-- Read a typed CPU tape value from an id. -/
-def cpuValue {s : Shape} (t : Tape (SomeTensor Float)) (id : Nat) : IO
+def cpuValue {s : Shape} (t : Tape (Tape.Value Float)) (id : Nat) : IO
     (Tensor Float s) :=
   IO.ofExcept (Tape.requireValue (α := Float) (t := t) (s := s) id)
 
@@ -85,10 +109,10 @@ def cudaValue {s : Shape} (t : Tape LibTorch.SomeBuffer) (id
 
 /-- The gradient of node `id` in the dense gradient array of the CPU tape, failing when `id` is out
 of bounds or the gradient's shape is not `s`. -/
-def cpuGrad {s : Shape} (grads : Array (SomeTensor Float)) (id : Nat) :
+def cpuGrad {s : Shape} (grads : Array (Tape.Value Float)) (id : Nat) :
     IO (Tensor Float s) := do
   let g ← match grads[id]? with
-    | some g => pure g
+    | some g => pure g.toSomeTensor
     | none => throw <| IO.userError s!"cuda test: gradient id out of bounds: {id}"
   if h : g.shape = s then
     pure (g.cast h)

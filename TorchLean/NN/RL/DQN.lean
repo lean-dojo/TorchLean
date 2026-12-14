@@ -15,14 +15,14 @@ public import TorchLean.Tensor.TensorPack
 
 `loss` is the DQN or Double-DQN loss of one transition or the mean loss of a replay minibatch, at
 the bootstrap targets of `ValueLearning`. `updateTarget` is the weighted target-network update
-and `polyakUpdate` applies it to every parameter of a network. The online and target Q-functions
-are functions on tensors, so a caller passes any model closure.
+at one entry; `optim.Polyak.rule` applies it to every parameter of a network. The online and
+target Q-functions are functions on tensors, so a caller passes any model closure.
 
 We wrote `loss` by hand from Algorithm 1 of Mnih et al.: a transition contributes
 `error (Q(s, a)) y`, and a minibatch takes the mean. Their Methods clip the error term to
 $[-1, 1]$, which is the gradient of `TorchLean.Loss.Huber.term` at its default `delta = 1`, so
 passing that as `error` matches the paper. `updateTarget` is the soft update
-$\theta' \leftarrow \tau\theta + (1-\tau)\theta'$ from Section 3 of Lillicrap et al., who take
+$\theta' \leftarrow \theta\tau + \theta'(1-\tau)$ from Section 3 of Lillicrap et al., who take
 $\tau = 0.001$ in their Section 7. The hard copy of Mnih et al. is `tau = 1` once every $C$
 updates. `DQN.updateTarget_one` and `DQN.updateTarget_sub_target` prove the copy and the gap
 identity over `ℝ`, and `DQN.min_le_updateTarget` and `DQN.updateTarget_le_max` that for
@@ -82,20 +82,16 @@ def loss {observationShape : Shape} {nActions : Nat}
         (Tensor.meanDenominator [inputs.size])
 
 /--
-Weighted target-network update `tau * online + (1 - tau) * target`, for elementwise use on the
+Weighted target-network update `online * tau + target * (1 - tau)`, for elementwise use on the
 parameters of a DQN, DDPG, TD3 or SAC target network. It is evaluated in this order with `tau` as
-supplied, without validation: algebraically equal rearrangements can round differently.
+supplied, without validation: algebraically equal rearrangements can round differently. It is the
+entry of Polyak averaging, `optim.Polyak.rule tau`, which the agents run over whole parameter
+lists (`ParamList.update`), and `polyakRule_tensor` states that the rule's host step is this
+update at every entry.
 -/
 def updateTarget {α : Type*} [One α] [Add α] [Sub α] [Mul α]
     (tau online target : α) : α :=
-  tau * online + ((1 : α) - tau) * target
-
-/-- `updateTarget` at every entry of every tensor of a parameter pack: the target network of
-DQN, DDPG, TD3 and SAC after a soft update, Stable-Baselines3's `polyak_update`. -/
-def polyakUpdate {α : Type} [Storage α] [One α] [Add α] [Sub α] [Mul α] {ss : List Shape}
-    (tau : α) (online target : TensorPack α ss) : TensorPack α ss :=
-  Pack.zipWith (fun online target => Tensor.zipWith (updateTarget tau) online target) online
-    target
+  online * tau + target * ((1 : α) - tau)
 
 end DQN
 end RL

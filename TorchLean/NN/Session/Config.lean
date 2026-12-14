@@ -250,7 +250,7 @@ def planOp (config : Config) {ins outs : List Port} (op : Op ins outs)
     (gradEnabled : Bool := true) : Except String Backend.AcceptedKernel := do
   let profile := config.effectiveBackendProfile gradEnabled
   let plan ← profile.planOps #[⟨ins, outs, op⟩]
-  let tag := (Op.encode ⟨ins, outs, op⟩).tag
+  let tag := op.tag
   match plan.kernels[0]? with
   | some k =>
       match k.accept profile.policy with

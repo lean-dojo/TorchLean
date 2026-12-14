@@ -282,14 +282,14 @@ tag := "ir-import-routes"
 %%%
 
 Every importer lives in the Python package {srcDir "python/torchlean"}[`python/torchlean`]. The
-PyTorch, JAX and StableHLO importers write a capture document whose `"artifact"` is a typed
+PyTorch, JAX, StableHLO and ONNX importers write a capture document whose `"artifact"` is a typed
 artifact of format `torchlean.ir`, together with the arguments and reference outputs as complete
-binary words and the element type and shape the framework recorded for each value it typed. The
-ONNX importer writes the typed artifact alone, and `torchlean.state` writes a state document of
-named parameter tensors. The operator importers read the format name, the record version, the
-operator codes and the pointwise forms from the op table that Lean computes (`IR.opTable`, written
-by `verify ir --op-table`), so the Python side has no second copy of the operator vocabulary. The
-routes:
+binary words and the element type and shape the framework recorded for each value it typed. The ONNX
+importer's document also lists the inputs that hold the graph's initializers as its `"state"`, and
+`torchlean.state` writes a state document of named parameter tensors. The operator importers read
+the format name, the record version, the operator codes and the pointwise forms from the op table
+that Lean computes (`IR.opTable`, written by `verify ir --op-table`), so the Python side has no
+second copy of the operator vocabulary. The routes:
 
 :::table +header
 *
@@ -329,7 +329,8 @@ routes:
 *
   * ONNX model
   * `python -m torchlean.onnx`
-  * a static-shape fragment with floating-point data
+  * each operator read as the `jax.lax` calls of its schema, shapes folded at import, traced and
+    imported as a jaxpr; the initializers as state
 *
   * PyTorch `state_dict`
   * `torchlean.state`

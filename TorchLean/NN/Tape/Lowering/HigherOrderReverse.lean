@@ -185,12 +185,12 @@ end NodeData.PreservesPullbackJet
 
 /-- Local jet laws for both saved forward values and the pullbacks in an executable graph. -/
 inductive GraphData.PreservesPullbackJet (E : Type*) [NormedAddCommGroup E] [NormedSpace ℝ E]
-    (n : Nat) {Δ : Type} {Γ : List Shape} : {shapes : List Shape} →
+    (n : Nat) {Δ : Type} {Γ : List Shape} : {shapes : SnocList Shape} →
     GraphData ℝ Δ Γ shapes → GraphData (Dual.Nested ℝ n) Δ Γ shapes → Prop where
   /-- The empty reverse pass returns its supplied cotangents. -/
   | nil : PreservesPullbackJet E n .nil .nil
   /-- Extend a graph with independent forward and pullback jet laws. -/
-  | snoc {shapes : List Shape} {shape : Shape}
+  | snoc {shapes : SnocList Shape} {shape : Shape}
       {real : GraphData ℝ Δ Γ shapes} {nested : GraphData (Dual.Nested ℝ n) Δ Γ shapes}
       {realNode : NodeData ℝ Δ (Γ ++ shapes) shape}
       {nestedNode : NodeData (Dual.Nested ℝ n) Δ (Γ ++ shapes) shape}
@@ -204,7 +204,7 @@ namespace GraphData.PreservesPullbackJet
 open TensorPack (getIdx)
 
 variable {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : Nat}
-  {Δ : Type} {Γ shapes : List Shape}
+  {Δ : Type} {Γ : List Shape} {shapes : SnocList Shape}
   {real : GraphData ℝ Δ Γ shapes} {nested : GraphData (Dual.Nested ℝ n) Δ Γ shapes}
 
 /-- Reverse-mode certificates also certify the saved activations used by each pullback. -/
@@ -229,7 +229,7 @@ theorem backprop (h : GraphData.PreservesPullbackJet E n real nested)
   | nil => exact hseed.cast (List.append_nil Γ)
   | @snoc shapes shape real nested realNode nestedNode previous _ pullback ih =>
       have hctx := previous.forward.eval directions x inputs values data hinputs
-      obtain ⟨hp, hs, hv⟩ := (hseed.cast (List.append_assoc Γ shapes [shape]).symm).unsnoc
+      obtain ⟨hp, hs, hv⟩ := (hseed.cast (SnocList.append_toList_snoc Γ shapes shape).symm).unsnoc
       have hc := pullback directions x _ _ data _ hctx hs
       apply ih
       simpa only [← hv] using hp.add hc

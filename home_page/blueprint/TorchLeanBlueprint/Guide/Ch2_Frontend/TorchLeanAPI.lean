@@ -641,27 +641,32 @@ A builder, a trainer and a training result have different lifetimes:
 ```leanOutput apiTrainerNew (whitespace := lax)
 @Trainer.create : {Model : Type u_1} →
   {σ τ : Shape} →
-    [Trainer.ToModel Model σ τ] →
-      Model →
-        (config :
-            optParam (Trainer.Config σ τ)
-              { objective := autograd.Model.Loss.mse }) →
-          Trainer σ τ config.target
+    {indices : Option ℕ} →
+      [Trainer.ToModel Model σ τ indices] →
+        Model →
+          (config :
+              optParam (Trainer.Config σ τ)
+                { objective := autograd.Model.Loss.mse }) →
+            [Trainer.Accepts config.target indices] → Trainer σ τ config.target indices
 ```
 
 An `nn.Builder (nn.Sequential input output)` describes the architecture and its seeded
 initialization. `Trainer.create model config` materializes the builder at the selected seed and
 attaches the objective, the optimizer and the runtime choices, without consuming any data. The
 trainer's type records `config.target`, the target the objective compares the output with: a
-tensor of the output's shape unless the configuration names class indices.
-`trainer.train data options` runs the updates and returns a `Trainer.TrainedModel` with the final
-parameters and the prediction operations.
+tensor of the output's shape unless the configuration names class indices. It also records
+`indices`, what the model reads: a tensor in the scalar for a sequential model (`none`), or an index
+tensor in `Fin n` for a model of token ids (`nn.IndexedModel`, `some n`), whose embedding reads its
+input as indices on every device and whose samples and datasets carry `Fin n` entries; the target
+of such a trainer is a tensor or labels in the same `Fin n` (`Trainer.Accepts`, found by instance
+search). `trainer.train data options` runs the updates and returns a `Trainer.TrainedModel` with
+the final parameters and the prediction operations.
 
-Through the `Trainer.ToModel` instance, `Trainer.create` accepts a builder, a built model, or any
-other value that presents itself as a model with those shapes, without a conversion at the call
-site. Keeping the three stages apart means the same architecture can be initialized with several
-seeds, trained on several datasets, or run by another runtime without redefining its layers, and
-a builder typechecks or fails independently of any data.
+Through the `Trainer.ToModel` instance, `Trainer.create` accepts a builder, a built model of either
+input, or any other value that presents itself as a model with those shapes, without a conversion at
+the call site. Keeping the three stages apart means the same architecture can be initialized with
+several seeds, trained on several datasets, or run by another runtime without redefining its layers,
+and a builder typechecks or fails independently of any data.
 
 # Persistent And Per-Call Configuration
 

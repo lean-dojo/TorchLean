@@ -34,6 +34,127 @@ Pass an `eps` whose converted value is positive and finite before lowering the m
 open TorchLean.Shape (size)
 
 namespace TorchLean
+
+namespace BatchNorm
+
+open Ops
+
+/--
+The running statistics after a training step of batch normalization along `dim`, computed with the
+operators of the interpreter that runs the step, so on the device of a CUDA session. The channel
+axis is moved first and each channel's entries form one row, in row-major order of the other axes
+(`nn.Layer.axisFirst`, `Op.reshape`), the layout of `BatchNorm.toChannelFirst`. The batch statistics
+of a channel are the mean `μ` of its row (`Op.mean` along the row) and the population variance, the
+mean of `(x - μ) ^ 2` along it (`Op.broadcast`, `Op.sub`, `Op.square`, `Op.mean`), the two-pass
+value of `Tensor.var` at `correction := 0`. Where these values are not finite, as where the sum of a
+row in a narrow format overflows although its mean does not, or its squares overflow although its
+variance does not, they are computed again from the row scaled by its largest magnitude
+`c = max |x|` (`Op.abs`, `Op.reduce .max`, `Op.div`), as `Tensor.var` retries on scaled entries:
+with `y = x / c`, whose entries are at most `1` in magnitude, the mean `mean y * c` and the variance
+`mean ((y - mean y) ^ 2) * c * c` (`Op.mul`), each chosen entrywise where the plain value is not
+finite and `c` is (`Op.isFinite`, `Op.select`), so a row whose plain values are finite keeps their
+bits, and so does a row with an infinite or NaN entry. The two agree over the reals; a row without
+positions keeps the plain values. An interpreter with the step `Ops.rescaledMoments?` takes the
+retry itself: the eager CUDA session runs it as one kernel on the device
+(`LibTorch.Buffer.rescaledMoments`), the same operations in the same order with row sums that are
+left folds, and copies the rows whose plain values are finite. For `sampleCount > 1` the variance is
+multiplied by `n / (n - 1)`, the exact ratio cast once into the scalar, at most `2` and so finite
+where a cast of `n` itself could overflow (`Op.scale`); with fewer than two samples there is no
+unbiased estimate and the biased value is kept. Each running statistic becomes
+`(1 - momentum) * running + momentum * batch` (`Op.scale`, `Op.add`), and at momentum `0` it is
+`running` and at `1` it is `batch`, with no arithmetic, so a NaN or an infinity in the statistic of
+weight zero does not reach the result and a signed zero is kept. Over the reals the batch
+statistics are those the forward normalizes with.
+-/
+def runningStatistics {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {s : Shape}
+    (x : Ref (m := m) (α := α) s) (dim : Fin s.rank) (sampleCount : Nat)
+    (runningMean runningVariance : Ref (m := m) (α := α) [s.extent dim]) (momentum : α) :
+    m (Ref (m := m) (α := α) [s.extent dim] × Ref (m := m) (α := α) [s.extent dim]) := do
+  let rowShape : Shape := [s.extent dim, Shape.size (s.eraseIdx dim)]
+  let along : List (Fin rowShape.rank) := rowShape.otherAxes [⟨0, by simp [rowShape]⟩]
+  let channels : rowShape.reduce along false = [s.extent dim] :=
+    Shape.eraseAxes_otherAxes_singleton rowShape ⟨0, by simp [rowShape]⟩
+  let scale (y : Ref (m := m) (α := α) [s.extent dim]) (c : α) :=
+    Ops.apply (m := m) (α := α) (.scale (s := [s.extent dim]))
+      (y, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar c)), ())
+  let average (running batch : Ref (m := m) (α := α) [s.extent dim]) :
+      m (Ref (m := m) (α := α) [s.extent dim]) :=
+    if momentum == 0 then pure running
+    else if momentum == 1 then pure batch
+    else do
+      let kept ← scale running ((1 : α) - momentum)
+      let added ← scale batch momentum
+      Ops.apply (m := m) (α := α) (.add (s := [s.extent dim])) (kept, added, ())
+  let channelFirst ← nn.Layer.axisFirst (m := m) (α := α) x dim
+  let rows ← Ops.apply (m := m) (α := α)
+    (.reshape (s := s.extent dim :: s.eraseIdx dim) (t := rowShape)
+      (by simp only [rowShape, Shape.size_cons, Shape.size_nil, Nat.mul_one]))
+    (channelFirst, ())
+  let mean ← Ref.cast channels <$>
+    Ops.apply (m := m) (α := α) (.mean (s := rowShape) along false) (rows, ())
+  let spread ← Ops.apply (m := m) (α := α)
+    (.broadcast (s := [s.extent dim]) (t := rowShape) (fun _ => ⟨0, by simp [rowShape]⟩)
+      (rowShape.broadcastDims_axis ⟨0, by simp [rowShape]⟩)) (mean, ())
+  let centered ← Ops.apply (m := m) (α := α) (.sub (s := rowShape)) (rows, spread, ())
+  let squared ← Ops.apply (m := m) (α := α) (.square (s := rowShape)) (centered, ())
+  let twoPass ← Ref.cast channels <$>
+    Ops.apply (m := m) (α := α) (.mean (s := rowShape) along false) (squared, ())
+  let retried ← match Ops.rescaledMoments? (m := m) (α := α) with
+    | some retry =>
+      if 0 < Shape.size (s.eraseIdx dim) then
+        retry (c := s.extent dim) (n := Shape.size (s.eraseIdx dim)) rows mean twoPass
+      else pure none
+    | none => pure none
+  let (batchMean, variance) ← match retried with
+    | some statistics => pure statistics
+    | none =>
+      if hpos : 0 < Shape.size (s.eraseIdx dim) then do
+        let nonempty : ∀ d ∈ along, 0 < rowShape.extent d := fun d hd => by
+          obtain ⟨d, hd'⟩ := d
+          have hne : d ≠ 0 := fun h => by subst h; simp [along] at hd
+          have hlt : d < 2 := by simpa [rowShape] using hd'
+          obtain rfl : d = 1 := by omega
+          simpa [rowShape, Shape.extent] using hpos
+        let broadcastRow (y : Ref (m := m) (α := α) [s.extent dim]) :=
+          Ops.apply (m := m) (α := α)
+            (.broadcast (s := [s.extent dim]) (t := rowShape) (fun _ => ⟨0, by simp [rowShape]⟩)
+              (rowShape.broadcastDims_axis ⟨0, by simp [rowShape]⟩)) (y, ())
+        let magnitude ← Ops.apply (m := m) (α := α) (.abs (s := rowShape)) (rows, ())
+        let largest ← Ref.cast channels <$> Ops.apply (m := m) (α := α)
+          (.reduce (s := rowShape) .max along false fun _ => nonempty) (magnitude, ())
+        let scaled ← Ops.apply (m := m) (α := α) (.div (s := rowShape) .none)
+          (rows, ← broadcastRow largest, ())
+        let meanScaled ← Ref.cast channels <$>
+          Ops.apply (m := m) (α := α) (.mean (s := rowShape) along false) (scaled, ())
+        let centeredScaled ← Ops.apply (m := m) (α := α) (.sub (s := rowShape))
+          (scaled, ← broadcastRow meanScaled, ())
+        let squaredScaled ← Ops.apply (m := m) (α := α) (.square (s := rowShape))
+          (centeredScaled, ())
+        let varianceScaled ← Ref.cast channels <$>
+          Ops.apply (m := m) (α := α) (.mean (s := rowShape) along false) (squaredScaled, ())
+        let times (y : Ref (m := m) (α := α) [s.extent dim]) :=
+          Ops.apply (m := m) (α := α) (.mul (s := [s.extent dim])) (y, largest, ())
+        let rescaledMean ← times meanScaled
+        let rescaled ← times (← times varianceScaled)
+        let pick (finite : Ref (m := m) (α := α) [s.extent dim]) (kept other :
+            Ref (m := m) (α := α) [s.extent dim]) : m (Ref (m := m) (α := α) [s.extent dim]) := do
+          let (flags, ()) ← Ops.applyAll (m := m) (α := α) (.isFinite (s := [s.extent dim]))
+            (.ref finite, ())
+          Ops.apply (m := m) (α := α) (.select (s := [s.extent dim])) (flags, kept, other, ())
+        -- A row with an infinite or NaN entry (`largest` not finite) keeps its plain values.
+        let again (plain other : Ref (m := m) (α := α) [s.extent dim]) :
+            m (Ref (m := m) (α := α) [s.extent dim]) := do
+          pick plain plain (← pick largest other plain)
+        pure (← again mean rescaledMean, ← again twoPass rescaled)
+      else pure (mean, twoPass)
+  let unbiased ←
+    if sampleCount > 1 then scale variance ((sampleCount / (sampleCount - 1 : Nat) : Rat) : α)
+    else pure variance
+  pure (← average runningMean batchMean, ← average runningVariance unbiased)
+
+end BatchNorm
+
 namespace nn.Layer
 
 open TorchLean.Tensor
@@ -53,8 +174,9 @@ Build a layer around a normalization program that expects scale, bias, and input
 
 With `affine := true`, the scale starts at one and the optional bias starts at zero. Setting
 `bias := false` leaves only the scale in model state, and setting `affine := false` leaves neither
-parameter. The forward program supplies constant ones and zeros for the omitted arguments, so one
-normalization program serves all three configurations, eager or recorded in a typed graph.
+parameter. The forward program supplies constant ones and zeros for the omitted arguments, each
+one scalar broadcast on the backend (`functional.full`), so one normalization program serves all
+three configurations, eager or recorded in a typed graph.
 -/
 def affineNormalization (kind : String) (shape parameterShape : Shape)
     (affine bias : Bool) (validateConfig : Except String Unit)
@@ -74,7 +196,7 @@ def affineNormalization (kind : String) (shape parameterShape : Shape)
         validateConfig
         forward := fun _ {α} _ _ {m} _ _ weight input =>
           show m (Ref (m := m) (α := α) shape) from do
-            let bias ← Ops.const (m := m) (α := α) (Tensor.zeros parameterShape)
+            let bias ← functional.full (m := m) (α := α) parameterShape 0
             normalize (α := α) (m := m) weight bias input }
   else
     { kind
@@ -83,8 +205,8 @@ def affineNormalization (kind : String) (shape parameterShape : Shape)
       validateConfig
       forward := fun _ {α} _ _ {m} _ _ input =>
         show m (Ref (m := m) (α := α) shape) from do
-          let weight ← Ops.const (m := m) (α := α) (Tensor.ones parameterShape)
-          let bias ← Ops.const (m := m) (α := α) (Tensor.zeros parameterShape)
+          let weight ← functional.full (m := m) (α := α) parameterShape 1
+          let bias ← functional.full (m := m) (α := α) parameterShape 0
           normalize (α := α) (m := m) weight bias input }
 
 /--
@@ -140,7 +262,7 @@ def rmsNorm
       validateConfig := validateEpsilon "RMSNorm" eps
       forward := fun _ {α} _ _ {m} _ _ input =>
         show m (Ref (m := m) (α := α) (leading ++ normalized)) from do
-          let weight ← Ops.const (m := m) (α := α) (Tensor.ones normalized)
+          let weight ← functional.full (m := m) (α := α) normalized 1
           nn.functional.rmsNorm (m := m) (α := α)
             (leading := leading) (normalized := normalized) input weight (eps := (eps : α)) }
 
@@ -153,14 +275,16 @@ with batch statistics), then scaled and shifted. Evaluation applies `Op.batchNor
 axis 1 with the stored statistics, which it reads as frozen inputs and leaves unchanged.
 
 A training step updates the running statistics with
-`next = (1 - momentum) * running + momentum * batch` (`BatchNorm.updateRunning`, which keeps
-`running` at momentum `0` and takes `batch` at momentum `1`). The batch mean and variance are
-`Tensor.mean` and `Tensor.var` at `correction := 0` of the same channel-first view over its other
-axes: over the reals, the statistics the forward normalizes with. At a float they differ: the
-forward divides each centered channel by its scale before squaring it, while `Tensor.var` squares
-the unscaled deviations and, where that two-pass value is not finite, recomputes it from the
-entries divided by a power of two (`Context.rescale`). The running variance uses the unbiased
-estimate when there is more than one sample, and the finite biased value for a single sample.
+`next = (1 - momentum) * running + momentum * batch`, which keeps `running` at momentum `0` and
+takes `batch` at momentum `1`. The update is a program of the
+interpreter that runs the step (`BatchNorm.runningStatistics`), so an eager CUDA session computes
+it on the device; the momentum is read on the host (the update's `read`), where the eager runtime
+keeps the momentum's value between steps. The batch mean and variance are the mean and
+the two-pass population variance of each channel over the other axes: over the reals, the
+statistics the forward normalizes with. At a float they differ: the forward divides each centered
+channel by its scale before squaring it, while the update squares the unscaled deviations. The
+running variance uses the unbiased estimate when there is more than one sample, and the finite
+biased value for a single sample.
 
 Model state contains scale, bias, running mean, running variance, and momentum in that order.
 Only scale and bias receive gradients. Scale and running variance start at one, and bias and
@@ -193,31 +317,21 @@ def batchNorm
         throw "BatchNorm: momentum must be finite"
       unless 0.0 ≤ momentum && momentum ≤ 1.0 do
         throw "BatchNorm: momentum must be between 0 and 1"
-    bufferEffect := .afterForward fun {_α} _ _ ps x => do
-      let sampleCount := batch * Shape.size spatial
-      if sampleCount = 0 then
+    bufferEffect := .afterForward fun {α} _ _ {m} _ _ liftIO read ps x => do
+      if batch * Shape.size spatial = 0 then
         return ps
       match ps with
       | .cons weight (.cons bias (.cons runningMean (.cons runningVariance
           (.cons momentumT .nil)))) =>
-          let momentum := momentumT.item
+          let momentum := (← read momentumT).item
           if Algebraic.isNaN momentum || Algebraic.isInf momentum then
-            throw <| IO.userError "BatchNorm: the state's momentum must be finite"
+            liftIO (throw <| IO.userError "BatchNorm: the state's momentum must be finite")
           if Context.isGreater 0 momentum || Context.isGreater momentum 1 then
-            throw <| IO.userError "BatchNorm: the state's momentum must be between 0 and 1"
-          -- With the channel axis first, each channel's statistics are over the axes after it.
-          let channelFirst : Tensor _ (.dim channels (.dim batch spatial)) :=
-            BatchNorm.toChannelFirst x ⟨1, Nat.succ_lt_succ (Nat.succ_pos _)⟩
-          let others := Shape.otherAxes (.dim channels (.dim batch spatial)) [⟨0, Nat.succ_pos _⟩]
-          let hStats := Shape.eraseAxes_otherAxes_singleton (.dim channels (.dim batch spatial))
-            ⟨0, Nat.succ_pos _⟩
-          let batchMean : Tensor _ [channels] :=
-            Tensor.castShape (Tensor.mean channelFirst others false) hStats
-          let batchVar : Tensor _ [channels] :=
-            Tensor.castShape (Tensor.var channelFirst others false (correction := 0)) hStats
-          let runningBatchVar := BatchNorm.unbiasedVariance batchVar sampleCount
-          let nextMean := BatchNorm.updateRunning runningMean batchMean momentumT
-          let nextVariance := BatchNorm.updateRunning runningVariance runningBatchVar momentumT
+            liftIO (throw <| IO.userError "BatchNorm: the state's momentum must be between 0 and 1")
+          let (nextMean, nextVariance) ← BatchNorm.runningStatistics (m := m) (α := α)
+            (s := .dim batch (.dim channels spatial)) (sampleCount := batch * Shape.size spatial) x
+            ⟨1, Nat.succ_lt_succ (Nat.succ_pos _)⟩
+            runningMean runningVariance momentum
           pure (.cons weight (.cons bias <| .cons nextMean <|
             .cons nextVariance <| .cons momentumT .nil))
     forward := fun mode {α} _ _ =>
@@ -244,7 +358,7 @@ whatever value the momentum holds. -/
 theorem batchNorm_bufferEffect_of_empty {batch channels : Nat} {spatial : Shape}
     (momentum : Float) (eps : Rat) (h : batch * Shape.size spatial = 0) :
     (batchNorm batch channels spatial momentum eps).bufferEffect =
-      .afterForward fun ps _ => pure ps := by
+      .afterForward fun _ _ ps _ => pure ps := by
   simp [batchNorm, h]
 
 /--

@@ -69,18 +69,20 @@ def groupNorm.broadcast {α : Type} [Storage α] [Context α]
             (Shape.size_keepAxis (.dim batch (.dim channels (.dim spatialSize .scalar)))
               0).symm) (acrossSpatial, ())), ())
 
-/-- The largest magnitude along `axis`, whose extent is positive: the magnitudes times their
-`topkMask` of one entry, summed along `axis`. Each sum adds one magnitude to zeros, so it is exact,
-except that a fiber with a NaN, or with a second infinite magnitude (`∞ · 0`), gives a NaN. -/
+/-- The largest magnitude along `axis`, whose extent is positive: one maximum reduction
+(`Op.reduce .max`, IEEE `maximum`) of the magnitudes along `axis`. A fiber with a NaN gives a NaN
+and one with an infinite magnitude gives `∞`. Over `ℝ` it equals the magnitudes times their
+`topkMask` of one entry, summed, on every fiber (`MoE.sum_mul_topkMaskVec_one`). -/
 def largestMagnitude {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {s : Shape} (axis : Nat) [Shape.NonemptyAxis axis s]
     (x : Ref (m := m) (α := α) s) : m (Ref (m := m) (α := α) (s.eraseIdx axis)) := do
   let magnitude ← Ops.apply .abs (x, ())
-  let selected ← Ops.apply (.topkMask ⟨axis, Shape.AxisInBounds.proof⟩ 1) (magnitude, ())
-  let products ← Ops.apply .mul (magnitude, selected, ())
   Ref.cast (Shape.reduce_singleton _ ⟨axis, Shape.AxisInBounds.proof⟩) <$>
-    functional.sum products (some [⟨axis, Shape.AxisInBounds.proof⟩])
+    Ops.apply (.reduce .max [⟨axis, Shape.AxisInBounds.proof⟩] false fun _ d hd => by
+      rw [List.mem_singleton] at hd
+      subst hd
+      exact Shape.NonemptyAxis.extent_pos inferInstance _) (magnitude, ())
 
 /-- Every fiber of `x` along `dim` divided by its Euclidean norm, or by `eps` where the norm is
 smaller: `x / max(‖x‖, eps)`. It is computed as `y / max(‖y‖, eps / c)` with `y = x / c` for the
@@ -108,7 +110,7 @@ def normalize {α : Type} [Storage α] [Context α]
         (Shape.size_keepAxis s dim).symm) (v, ())
     broadcastTo (m := m) (α := α) (s := Shape.keepAxis s dim) (t := s) v
   let largest ← largestMagnitude (m := m) (α := α) (s := s) dim x
-  let floor ← Ops.const (m := m) (α := α) (Tensor.full (s.eraseIdx dim) eps)
+  let floor ← full (m := m) (α := α) (s.eraseIdx dim) eps
   let scale ← Ops.apply (m := m) (α := α) (.maximum (s := s.eraseIdx dim)) (largest, floor, ())
   let scale ← Ops.apply (m := m) (α := α) (.detach (s := s.eraseIdx dim)) (scale, ())
   let scaled ← Ops.apply (m := m) (α := α) (.div (s := s) .none) (x, ← spread scale, ())
@@ -255,8 +257,8 @@ def groupNorm {α : Type} [Storage α] [Context α]
     simp only [spatialSize, Nat.mul_assoc]
   let xGrouped ← Ops.apply (m := m) (α := α)
       (.reshape (s := inputShape) (t := groupedShape) hGrouped) (x, ())
-  let unit ← Ops.const (m := m) (α := α) (Tensor.ones [batch * groups])
-  let identity ← Ops.const (m := m) (α := α) (Tensor.full [batch * groups] (-0 : α))
+  let unit ← full (m := m) (α := α) [batch * groups] 1
+  let identity ← full (m := m) (α := α) [batch * groups] (-0 : α)
   let normalized ← Ops.apply (m := m) (α := α)
       (.batchNorm (s := groupedShape) ⟨0, by simp [groupedShape]⟩)
       (xGrouped, unit, identity,

@@ -920,11 +920,14 @@ known shape.
 Graph import is separate. The Python module `torchlean.export` captures a model with
 `torch.export` or FX and writes it as a `torchlean.ir` artifact of registered operators with the
 exact words of its constants. The module `torchlean.onnx` writes supported static ONNX models in
-the same format with the exact words of their initializers. Lean decodes and checks both with
-`TorchLean.IR.Artifact.ofJson` and `TorchLean.IR.Artifact.load` and runs them with
-`IR.Program.eval`. JAX programs enter the same IR through `torchlean.jaxpr`, which lowers a captured
-jaxpr, and StableHLO modules from any framework through `torchlean.stablehlo`, which reads MLIR text
-or bytecode; the {ref "stablehlo"}[StableHLO page] covers that route.
+the same format with the exact words of their initializers, which it lists as the program's state.
+Lean decodes and checks both with `TorchLean.IR.Artifact.ofJson` and
+`TorchLean.IR.Artifact.load` and runs them with `IR.Program.eval`, and `TorchLean.IR.Imported`
+turns such a program into an `nn.Layer` whose state is that list, which trains with
+`Trainer.create` on the CPU and on CUDA (`docs/ONNX.md`). JAX programs enter the same IR through
+`torchlean.jaxpr`, which lowers a captured jaxpr, and StableHLO modules from any framework through
+`torchlean.stablehlo`, which reads MLIR text or bytecode; the {ref "stablehlo"}[StableHLO page]
+covers that route.
 
 Parsing checks the JSON schema and the requested tensor shapes, and graph checks validate node
 references and shape contracts. These checks catch a malformed export, but a transposed square

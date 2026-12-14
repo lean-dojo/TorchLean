@@ -13,15 +13,15 @@ public import TorchLeanTest.CUDA.Steps
 
 /-!
 # State across the samples and the failures of a CUDA training step
-
 A layer whose forward reads a buffer that its previous training forward wrote must see, in sample
 `k + 1` of a CUDA step, the buffer sample `k` left, as on the host; its buffer update must run once
-per sample, during the forward, with replays off and on; and a model with such a layer must launch
-no replay. A buffer update must write the buffers only, not a trainable or a frozen parameter it
-returns changed, and must run inside a residual block and a layer adapted or mapped over leading
-axes. A step that fails in a forward must leave the buffers that the step's earlier forwards wrote
-as they were before it, on the host and on CUDA, and a CUDA step that fails after its update must
-leave the parameters, the buffers, the optimizer state and the counters as they were before it. A
+per sample, during the forward, with replays off and on; and with replays on, a model with such a
+layer must launch replays and keep the host run's bits. A buffer update must write the buffers
+only, not a trainable or a frozen parameter it returns changed, and must run inside a residual
+block and a layer adapted or mapped over leading axes. A step that fails in a forward must leave the
+buffers that the step's earlier forwards wrote as they were before it, on the host and on CUDA, and
+a CUDA step that fails after its update must leave the parameters, the buffers, the optimizer state
+and the counters as they were before it. A
 Muon or SOAP update that fails at its second parameter must leave the first parameter with the state
 of its update and the second untouched. Muon's CUDA kernel must use the Newton-Schulz iteration
 recorded in the parameters' states, and SGD's and Adam's the learning rate recorded in theirs; when
@@ -55,16 +55,18 @@ def counter : nn.Layer [1] [1] :=
     stateShapes := [[1], [1]]
     init := .cons (.scheme .zeros) (.cons (.scheme .ones) .nil)
     roles := .cons .buffer (.cons .trainable .nil)
-    bufferEffect := .afterForward fun {_α} _ _ state x => do
+    bufferEffect := .afterForward fun {α} _ _ {m} _ _ liftIO _ state x => do
       match state with
       | .cons count (.cons scale .nil) =>
-          if let some pass ← failAt.get then
-            if pass == 0 then
-              failAt.set none
-              throw <| IO.userError "injected failure"
-            failAt.set (some (pass - 1))
-          updates.modify (· + 1)
-          pure (.cons (count + x) (.cons scale .nil))
+          liftIO do
+            if let some pass ← failAt.get then
+              if pass == 0 then
+                failAt.set none
+                throw <| IO.userError "injected failure"
+              failAt.set (some (pass - 1))
+            updates.modify (· + 1)
+          let next ← Ops.apply (m := m) (α := α) (.add (s := [1])) (count, x, ())
+          pure (.cons next (.cons scale .nil))
     forward := fun _ {α} _ _ =>
       fun {m} _ _ =>
         fun count scale x =>
@@ -94,7 +96,8 @@ def trainCounter (cuda replay : Bool) (steps : ℕ) : IO (Array Float × Array U
 
 /-- On CUDA, with replays off and on, every sample's forward reads the buffer the sample before it
 wrote (every loss is zero), the state has the bits of the host run, the buffer update runs once
-per sample, and no replay launches. -/
+per sample, and with replays on the steps after the first launch replays: a buffer update runs
+inside a replay region. -/
 def checkBufferUpdates : IO Unit := do
   let steps := 4
   let (hostLosses, hostState, hostUpdates) ← trainCounter false false steps
@@ -113,8 +116,11 @@ def checkBufferUpdates : IO Unit := do
     unless ran == 3 * steps do
       throw <| IO.userError s!"buffer updates on CUDA (replay {replay}): {ran} updates for \
         {3 * steps} samples"
-    unless (← LibTorch.Replay.launches) == launches do
-      throw <| IO.userError "buffer updates on CUDA: a step that updates buffers was replayed"
+    let launched := (← LibTorch.Replay.launches) - launches
+    if replay && launched == 0 then
+      throw <| IO.userError "buffer updates on CUDA: no step that updates buffers was replayed"
+    if !replay && launched != 0 then
+      throw <| IO.userError "buffer updates on CUDA: a replay launched with replays off"
 
 /-- A layer with a buffer `count`, a trainable parameter `scale`, initially one, and a frozen
 parameter `offset`, initially zero, whose output is `(x + count) * scale + offset` and whose buffer
@@ -124,10 +130,12 @@ def mixedRoles : nn.Layer [1] [1] :=
     stateShapes := [[1], [1], [1]]
     init := .cons (.scheme .zeros) (.cons (.scheme .ones) (.cons (.scheme .zeros) .nil))
     roles := .cons .buffer (.cons .trainable (.cons .frozen .nil))
-    bufferEffect := .afterForward fun {_α} _ _ state x => do
+    bufferEffect := .afterForward fun {α} _ _ {m} _ _ _ _ state x => do
       match state with
       | .cons count (.cons scale (.cons offset .nil)) =>
-          pure (.cons (count + x) (.cons (scale + scale) (.cons (offset + x) .nil)))
+          let add (a b : Ops.Ref (m := m) (α := α) [1]) :=
+            Ops.apply (m := m) (α := α) (.add (s := [1])) (a, b, ())
+          pure (.cons (← add count x) (.cons (← add scale scale) (.cons (← add offset x) .nil)))
     forward := fun _ {α} _ _ =>
       fun {m} _ _ =>
         fun count scale offset x =>
@@ -280,13 +288,18 @@ def checkFailedUpdate : IO Unit := do
 many conversions of that size pass first. `none` injects nothing. -/
 initialize fault : IO.Ref (Option (ℕ × ℕ)) ← IO.mkRef none
 
+/-- The scalar whose conversion to a native `Float` (`TensorTransfer.toFloat`) is to fail once.
+`none` injects nothing. -/
+initialize scalarFault : IO.Ref (Option Float) ← IO.mkRef none
+
 namespace Faulty
 
 /-- `Float`'s transfer. -/
 @[instance_reducible] def standard : TensorTransfer Float := inferInstance
 
-/-- `Float`'s transfer, whose `ofFloatTensor` throws once when `fault` asks. The checks that
-inject a failure open this namespace, so that the optimizer steps they call convert through it. -/
+/-- `Float`'s transfer, whose `ofFloatTensor` throws once when `fault` asks, and whose `toFloat`
+throws once at the scalar `scalarFault` names. The checks that inject a failure open this
+namespace, so that the optimizer steps they call convert through it. -/
 scoped instance (priority := 2000) transfer : TensorTransfer Float :=
   { standard with
     ofFloatTensor := fun {s} tensor => do
@@ -296,7 +309,13 @@ scoped instance (priority := 2000) transfer : TensorTransfer Float :=
             fault.set none
             throw <| IO.userError "injected failure"
           fault.set (some (size, pass - 1))
-      standard.ofFloatTensor tensor }
+      standard.ofFloatTensor tensor
+    toFloat := fun x => do
+      if let some target ← scalarFault.get then
+        if x.toBits == target.toBits then
+          scalarFault.set none
+          throw <| IO.userError "injected failure"
+      standard.toFloat x }
 
 end Faulty
 
@@ -328,9 +347,10 @@ def withGradients {m n p q : ℕ} (session : Session Float) (first : Param Float
     session.resetTape
 
 open Faulty in
-/-- A CUDA Muon step that fails at its second parameter, when the squared norm of that parameter's
-direction is read back, leaves the first parameter updated with its momentum buffer stored, and the
-second parameter without an update and without a buffer. The next step succeeds for both. -/
+/-- A CUDA Muon step that fails at its second parameter, when the scale `√(max 1 (3 / 2))` of that
+`3 × 2` parameter's direction is converted for the device, after its direction is computed, leaves
+the first parameter updated with its momentum buffer stored, and the second parameter without an
+update and without a buffer. The next step succeeds for both. -/
 def checkMuonFailure : IO Unit := do
   let first ← parameter 2 3 1
   let second ← parameter 3 2 2
@@ -344,14 +364,14 @@ def checkMuonFailure : IO Unit := do
       finally
         check a b
   let before := (← words first, ← words second)
-  -- A scalar read back from the device: the first passes, the second fails.
-  fault.set (some (1, 1))
+  -- The aspect scale of the second parameter; the first's is `1`.
+  scalarFault.set (some (Float.sqrt 1.5))
   let failed ← injected <| step fun a b => do
     let buffers ← state.get
     unless buffers.contains a && !buffers.contains b do
       throw <| IO.userError "Muon: after a failure at the second parameter, the momentum buffers \
         are not those of the first parameter alone"
-  fault.set none
+  scalarFault.set none
   unless failed do
     throw <| IO.userError "Muon: the injected failure did not reach the caller"
   unless (← words first) != before.1 && (← words second) == before.2 do
@@ -365,8 +385,8 @@ def checkMuonFailure : IO Unit := do
     throw <| IO.userError "Muon: the step after a failure did not update the second parameter"
 
 open Faulty in
-/-- A CUDA SOAP step that fails at its second parameter, in the refresh of its bases after the
-parameter's new value is computed, leaves the first parameter updated with its state advanced, and
+/-- A CUDA SOAP step that fails at its second parameter, when the first bias-correction power of
+that parameter's step is converted, leaves the first parameter updated with its state advanced, and
 the second parameter with its old value and state. The next step succeeds for both. -/
 def checkSOAPFailure : IO Unit := do
   let first ← parameter 2 3 1
@@ -389,8 +409,9 @@ def checkSOAPFailure : IO Unit := do
       throw <| IO.userError s!"SOAP: the first step left step counts {← counts a b}"
   unless (← words first) == before.1 && (← words second) == before.2 do
     throw <| IO.userError "SOAP: the first step changed a parameter"
-  -- The refresh of the second parameter's 4 × 4 left basis reads 16 products back.
-  fault.set (some (16, 0))
+  -- Each parameter's step converts its two bias-correction powers: the first parameter's pass,
+  -- the second parameter's first fails.
+  fault.set (some (1, 2))
   let failed ← injected <| step fun a b => do
     unless (← counts a b) == (some 1, some 0) do
       throw <| IO.userError <| "SOAP: after a failure at the second parameter the step counts " ++
@@ -451,8 +472,8 @@ def checkMuonKernel : IO Unit := do
     throw <| IO.userError <|
       s!"Muon: the initialized state's kernel is not its backends' iteration: {initialKernels}"
 
-/-- The SGD and Adam CUDA kernels apply one learning rate to every parameter: each kernel takes
-the rate recorded in every parameter's state. There is no CUDA kernel when two states record
+/-- The SGD rule and the Adam kernel apply one learning rate to every parameter: each takes the
+rate recorded in every parameter's state. There is no device update when two states record
 different rates; the update then runs on the host, each parameter with its own rate. -/
 def checkLearningRateKernel : IO Unit := do
   let sgd := optim.Optimizer.sgd (α := Float) (paramShapes := [[2, 3], [3]]) { lr := 0.1 }
@@ -460,7 +481,7 @@ def checkLearningRateKernel : IO Unit := do
     optim.SGD.init lr (Tensor.zeros s)
   let sgdKernel (a b : Float) : Option Float :=
     match sgd.native? (.cons (sgdState [2, 3] a) (.cons (sgdState [3] b) .nil)) with
-    | some (.sgd rate) => some rate
+    | some (.entrywise rule) => some rule.lr
     | _ => none
   unless sgdKernel 0.1 0.1 == some 0.1 && sgdKernel 0.5 0.5 == some 0.5 &&
       sgdKernel 0.1 0.5 == none do

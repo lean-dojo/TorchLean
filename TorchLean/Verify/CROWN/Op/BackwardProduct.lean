@@ -15,11 +15,13 @@ At a lawful scalar, each backward rule of direction `dir` bounds the real contri
 in that direction (`backwardRule_sound`). The products `mul`, `matmul` and `scaledMatmul` bound each
 term `a·(x·y)` linearly in one operand when the other's interval is a point. Otherwise a McCormick
 plane bounds the term when the coefficient interval has one sign, and the interval product of the
-operands bounds it when that interval changes sign (`productTerm_sound`). Every other operator falls
-through to `affineRule_sound`. The planes are the bounds Shi et al. (2020, arXiv:2002.06622,
-Sec. 3.3) give for `z = x·y`, and `productTerm_sound` gets them from `(x - lx)(y - ly) ≥ 0` and
-`(x - lx)(uy - y) ≥ 0`, each multiplied by the coefficient or its negation, whichever is
-nonnegative.
+operands bounds it when that interval changes sign (`productTerm_sound`). A ReLU bounds each term
+`a·relu(x)` exactly when the box of `x` has one sign, and otherwise by a line below ReLU or the
+rounded chord above it when the coefficient interval has one sign, and by `[0, ux]` when it has both
+(`reluTerm_sound`). Every other operator falls through to `affineRule_sound`. The planes are the
+bounds Shi et al. (2020, arXiv:2002.06622, Sec. 3.3) give for `z = x·y`, and `productTerm_sound`
+gets them from `(x - lx)(y - ly) ≥ 0` and `(x - lx)(uy - y) ≥ 0`, each multiplied by the coefficient
+or its negation, whichever is nonnegative.
 
 The CROWN queries of `Op.ExecCROWN` are sound at a supplied real point of the graph (`GraphPoint`)
 whose every operator node satisfies its real equations (`Equation`, `ProductEquation`), whether or
@@ -223,6 +225,99 @@ theorem productTerm_sound (dir : BoundDirection) {nx ny : Nat}
     have hmc := Interval.mul_encloses ha hz
     refine ⟨fx, fy, cr + ar * (x i * y j), hfx, hfy, addPair_encloses hc hmc, ?_⟩
     convert hb' using 1
+    ring
+
+/-- One ReLU term keeps the bound: with its coefficient's interval holding `ar` and `x i` in
+`[lx, ux]`, the accumulator after the term bounds `z + ar · max (x i) 0` in direction `dir`. The
+line below ReLU bounds the term when the coefficient has the sign that asks for a lower bound of
+ReLU, the line above (`ReLU.chordUpper_sound`) when it has the other, and `[0, ux]` when its
+interval has both signs. -/
+theorem reluTerm_sound (dir : BoundDirection) {nx ny : Nat}
+    {acc : PartialCoefficients α nx × PartialCoefficients α ny × Interval α} {x y : Nat → ℝ}
+    {z : ℝ} (h : ProductAccumulator.Bounds dir acc x y z) {a : Interval α} {ar : ℝ}
+    (ha : LawfulBoundOps.Contains a ar) (i : Fin nx) {lx ux : α}
+    (hx : value lx ≤ x i ∧ x i ≤ value ux) :
+    ProductAccumulator.Bounds dir (reluTerm dir acc a i ⟨lx, ux⟩) x y
+      (z + ar * max (x i) 0) := by
+  have hi := i.isLt
+  obtain ⟨cx, cy, c⟩ := acc
+  obtain ⟨fx, fy, cr, hfx, hfy, hc, hb⟩ := h
+  -- The term passes `a` to `x i`: `ar * x i` bounds `ar * max (x i) 0`.
+  have hpass (hle : BoundDirection.Bounds dir (ar * x i) (ar * max (x i) 0)) :
+      ProductAccumulator.Bounds dir (PartialCoefficients.add cx i a, cy, c) x y
+        (z + ar * max (x i) 0) := by
+    refine ⟨Function.update fx i (fx i + ar), fy, cr, PartialCoefficients.add_encloses hfx i ha,
+      hfy, hc, ?_⟩
+    rw [Directed.dot_update_add hi]
+    have := (hb.add_right (ar * x i)).trans (hle.add_left z)
+    convert this using 1
+    ring
+  -- The term adds nothing: `0` bounds `ar * max (x i) 0`.
+  have hkeep (hle : BoundDirection.Bounds dir 0 (ar * max (x i) 0)) :
+      ProductAccumulator.Bounds dir (cx, cy, c) x y (z + ar * max (x i) 0) :=
+    ⟨fx, fy, cr, hfx, hfy, hc, by
+      simpa only [add_zero] using (hb.add_right 0).trans (hle.add_left z)⟩
+  unfold reluTerm
+  dsimp only
+  split_ifs with h1 h2 h3 h4 h5
+  · -- `0 ≤ lx`: ReLU is the identity on the interval.
+    have hl : 0 ≤ value lx := LawfulBoundOps.toReal_nonneg_of_not_lt (by simpa using h1)
+    refine hpass ?_
+    rw [max_eq_left (hl.trans hx.1)]
+    exact BoundDirection.Bounds.refl dir _
+  · -- `ux ≤ 0`: ReLU is zero on the interval.
+    have hu : value ux ≤ 0 := toReal_nonpos_of_not_lt (by simpa using h2)
+    refine hkeep ?_
+    rw [max_eq_right (hx.2.trans hu), mul_zero]
+    exact BoundDirection.Bounds.refl dir _
+  · -- One sign, the line `relu z ≥ z`.
+    refine hpass ?_
+    simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at h3
+    cases dir
+    · simp only [Bool.not_eq_true', decide_eq_false_iff_not] at h4
+      have har : 0 ≤ ar := (LawfulBoundOps.toReal_nonneg_of_not_lt h4).trans ha.1
+      exact mul_le_mul_of_nonneg_left (le_max_left _ _) har
+    · simp only [Bool.not_not, decide_eq_true_eq] at h4
+      have har : ar ≤ 0 := ha.2.trans (toReal_nonpos_of_not_lt (h3.resolve_left (not_not.2 h4)))
+      exact mul_le_mul_of_nonpos_left (le_max_left _ _) har
+  · -- One sign, the line `relu z ≥ 0`.
+    refine hkeep ?_
+    simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at h3
+    cases dir
+    · simp only [Bool.not_eq_true', decide_eq_false_iff_not] at h4
+      have har : 0 ≤ ar := (LawfulBoundOps.toReal_nonneg_of_not_lt h4).trans ha.1
+      exact mul_nonneg har (le_max_right _ _)
+    · simp only [Bool.not_not, decide_eq_true_eq] at h4
+      have har : ar ≤ 0 := ha.2.trans (toReal_nonpos_of_not_lt (h3.resolve_left (not_not.2 h4)))
+      exact mul_nonpos_of_nonpos_of_nonneg har (le_max_right _ _)
+  · -- One sign, the line above ReLU.
+    have hline := ReLU.chordUpper_sound lx ux (ReLU.relaxUpperScalar lx ux).slope hx.1 hx.2
+    set r := ReLU.chordUpper lx ux (ReLU.relaxUpperScalar lx ux).slope
+    have hms := Interval.mul_encloses (bl := r.slope) (bu := r.slope) ha ⟨le_rfl, le_rfl⟩
+    have hmc := Interval.mul_encloses (bl := r.bias) (bu := r.bias) ha ⟨le_rfl, le_rfl⟩
+    refine ⟨Function.update fx i (fx i + ar * value r.slope), fy, cr + ar * value r.bias,
+      PartialCoefficients.add_encloses hfx i hms, hfy, addPair_encloses hc hmc, ?_⟩
+    rw [Directed.dot_update_add hi]
+    simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at h3
+    cases dir
+    · simp only [Bool.not_eq_true', decide_eq_false_iff_not, not_not] at h4
+      have har : ar ≤ 0 := ha.2.trans (toReal_nonpos_of_not_lt (h3.resolve_left (not_not.2 h4)))
+      simp only [BoundDirection.Bounds] at hb ⊢
+      nlinarith [mul_le_mul_of_nonpos_left hline har]
+    · simp only [Bool.not_not, decide_eq_true_eq] at h4
+      have har : 0 ≤ ar := (LawfulBoundOps.toReal_nonneg_of_not_lt h4).trans ha.1
+      simp only [BoundDirection.Bounds] at hb ⊢
+      nlinarith [mul_le_mul_of_nonneg_left hline har]
+  · -- Both signs: the term against `[0, ux]`.
+    have hu : 0 < value ux := by
+      simp only [Bool.not_eq_true', decide_eq_false_iff_not, not_not] at h2
+      rw [LawfulBoundOps.lt_iff, LawfulBoundOps.toReal_zero] at h2
+      exact h2
+    have hz : LawfulBoundOps.Contains (⟨0, ux⟩ : Interval α) (max (x i) 0) :=
+      ⟨by rw [LawfulBoundOps.toReal_zero]; exact le_max_right _ _, max_le hx.2 hu.le⟩
+    have hmc := Interval.mul_encloses ha hz
+    refine ⟨fx, fy, cr + ar * max (x i) 0, hfx, hfy, addPair_encloses hc hmc, ?_⟩
+    convert hb.add_right (ar * max (x i) 0) using 1
     ring
 
 /-- Applying an accumulator that bounds `w` at the coordinates of nodes `p` and `q` (earlier than
@@ -436,12 +531,15 @@ theorem scaledMatmul_tail (dir : BoundDirection) {dims : Nat → Nat} {v : Nat �
     simp only [Fin.cast_eq_self] at hao
     exact hfx.eq_zero hao
 
-/-- The real equations the product rules use at operator node `id`: an entrywise product of two
-references multiplies them entry by entry, a matrix product is `MatmulEquation` and a scaled
-matrix product `ScaledMatmulEquation` at its layout. Every other operator needs none. -/
+/-- The real equations the product and ReLU rules use at operator node `id`: an entrywise product
+of two references multiplies them entry by entry, a matrix product is `MatmulEquation` and a scaled
+matrix product `ScaledMatmulEquation` at its layout, and a ReLU of one reference has its width and
+takes `max · 0` entry by entry. Every other operator needs none. -/
 def ProductEquation (dims : Nat → Nat) (v : Nat → Nat → ℝ) (id : Nat) :
     IR.Operator → List IR.Ref → Prop
   | ⟨_, _, .mul⟩, [r₁, r₂] => BinaryEquation dims v id r₁.node r₂.node (· * ·)
+  | ⟨_, _, .relu⟩, [r] =>
+      dims r.node = dims id ∧ ∀ i : Fin (dims id), v id i.val = max (v r.node i.val) 0
   | ⟨_, _, .matmul (batchA := bA) (batchB := bB) (batch := b) (m := m) (n := n) (p := p) lv rv
       _ _ _ _⟩, [r₁, r₂] =>
       MatmulEquation dims v id r₁.node r₂.node (matmulLayout lv rv bA bB b m n p)
@@ -451,8 +549,8 @@ def ProductEquation (dims : Nat → Nat) (v : Nat → Nat → ℝ) (id : Nat) :
   | _, _ => True
 
 /-- The backward rules of direction `dir` are sound at operator node `k` when its real equations
-hold: the entrywise, matrix and scaled matrix products by their McCormick terms, every other
-operator by the shared rules (`affineRule_sound`). -/
+hold: the entrywise, matrix and scaled matrix products by their McCormick terms, ReLU by its lines
+(`reluTerm_sound`), every other operator by the shared rules (`affineRule_sound`). -/
 theorem backwardRule_sound [Op.Capabilities α] (dir : BoundDirection)
     {G : IR.Graph} {P : IR.Payload α} {ibp : Array (Option (FlatBox α))} {ctx : AffineContext}
     {dims : Nat → Nat} {v : Nat → Nat → ℝ} (hG : GraphPoint G P ibp ctx dims v) {input k : Nat}
@@ -600,6 +698,39 @@ theorem backwardRule_sound [Op.Capabilities α] (dir : BoundDirection)
         · next B hB => exact Or.inr ⟨B, hB, rfl⟩
       · exact BoundDirection.SweepInvariant.of_eq (Or.inl rfl)
     · exact BoundDirection.SweepInvariant.of_eq (Or.inl rfl)
+  case relu s =>
+    rcases l with _ | ⟨r₁, _ | ⟨r₂, l⟩⟩
+    all_goals try exact hd
+    have hp := hpar r₁ (by simp)
+    have hpe' : dims r₁.node = dims k ∧
+        ∀ i : Fin (dims k), v k i.val = max (v r₁.node i.val) 0 := hpe
+    unfold backwardRule
+    dsimp only
+    split
+    · next X hX =>
+      have hXe := box?_encloses hG hX
+      split
+      · next hdim =>
+        have hak : aY.dim = dims k := ha.1
+        refine BoundDirection.SweepInvariant.mono ?_ (applyProduct_sound dir h hk hp hp hXe.1
+          hXe.1 (ProductAccumulator.bounds_foldl dir _
+            (fun i : Fin aY.dim => a i * max (v r₁.node i) 0) _ ?_ _ _
+            (ProductAccumulator.bounds_full dir _ _ _ _ (cr := 0) ⟨?_, ?_⟩)))
+        · rw [zero_add, ← Fin.sum_univ_def, hak]
+          have : (∑ i : Fin (dims k), a i.val * max (v r₁.node i.val) 0) =
+              Directed.dot (dims k) a (v k) := by
+            simp only [Directed.dot, dotProduct, Function.comp_apply]
+            refine Finset.sum_congr rfl fun i _ => ?_
+            rw [hpe'.2 i]
+          rw [this]
+          exact BoundDirection.Bounds.refl dir _
+        · intro i _ acc z' hacc
+          have hiX : i.val < X.dim := hdim ▸ i.isLt
+          exact reluTerm_sound dir hacc (ha.2 ⟨i, hak ▸ i.isLt⟩) _ (hXe.2 ⟨i, hXe.1 ▸ hiX⟩)
+        · simp [LawfulBoundOps.toReal_zero]
+        · simp [LawfulBoundOps.toReal_zero]
+      · exact hd
+    · exact hd
   all_goals exact hd
 
 omit [LawfulBoundOps α] in

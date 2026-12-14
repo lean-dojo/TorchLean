@@ -8,6 +8,8 @@
 
 #include <lean/mimalloc.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -18,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -142,16 +145,18 @@ struct Pool {
 // Marks taken and not yet resolved or released, over every device.
 std::atomic<uint64_t> live_marks{0};
 
-// The mark pool of device `device`. The pools are never destroyed, since their events would be
-// destroyed after the driver at the end of the process.
-Pool& pool(int32_t device) {
-  static std::mutex lock;
-  static auto* pools = new std::vector<std::unique_ptr<Pool>>();
-  const std::lock_guard<std::mutex> guard(lock);
-  const auto slot = static_cast<size_t>(device);
-  if (pools->size() <= slot) pools->resize(slot + 1);
-  if (!(*pools)[slot]) (*pools)[slot] = std::make_unique<Pool>();
-  return *(*pools)[slot];
+// The devices the mark pools have room for, as the generated kernels' per-device state
+// (`kernels.cpp`). A mark on a device outside them is dropped.
+constexpr size_t pool_slots = 256;
+
+// The mark pool of device `device`, or none outside `pool_slots`. The pools are made together by
+// the first call and found without a lock after that, so marks on different devices never wait for
+// each other. They are never destroyed, since their events would be destroyed after the driver at
+// the end of the process.
+Pool* pool(int32_t device) {
+  static auto* pools = new std::array<Pool, pool_slots>();
+  if (device < 0 || static_cast<size_t>(device) >= pool_slots) return nullptr;
+  return &(*pools)[static_cast<size_t>(device)];
 }
 
 uint64_t dropped() {
@@ -163,7 +168,9 @@ uint64_t dropped() {
 // when no slot is free, when the device has no mark outstanding and `anchor` is false, or when the
 // runtime fails. The caller has checked that `queue` is not capturing.
 uint64_t take(int32_t device, gpu::stream queue, bool anchor_now) {
-  Pool& pool = ::pool(device);
+  Pool* const found = ::pool(device);
+  if (!found) return dropped();
+  Pool& pool = *found;
   const std::lock_guard<std::mutex> guard(pool.lock);
   if (!pool.anchor || pool.live == 0) {
     if (!anchor_now) return dropped();
@@ -232,8 +239,9 @@ std::vector<Claim> claim(const std::vector<uint64_t>& ids, int count) {
     const auto generation = static_cast<uint32_t>(id >> 32);
     const auto device = static_cast<int32_t>((id >> 16) & 0xffff);
     const auto index = static_cast<uint32_t>(id & 0xffff);
-    if (generation == 0 || device >= count) continue;
-    Pool& pool = ::pool(device);
+    Pool* const found = generation == 0 || device >= count ? nullptr : ::pool(device);
+    if (!found) continue;
+    Pool& pool = *found;
     const std::lock_guard<std::mutex> guard(pool.lock);
     if (index >= pool.slots.size()) continue;
     Slot& slot = pool.slots[index];
@@ -247,7 +255,7 @@ std::vector<Claim> claim(const std::vector<uint64_t>& ids, int count) {
 // Gives the claimed slots back to their pools.
 void give_back(std::vector<Claim>& claims) noexcept {
   for (auto& claimed : claims) {
-    Pool& pool = ::pool(claimed.device);
+    Pool& pool = *::pool(claimed.device);
     const std::lock_guard<std::mutex> guard(pool.lock);
     pool.slots[claimed.index].anchor.reset();
     pool.free.push_back(claimed.index);
@@ -342,7 +350,7 @@ std::vector<Reading> resolve(const std::vector<uint64_t>& ids) {
     // this resolution's closing reference.
     std::optional<End> next;
     {
-      Pool& pool = ::pool(claimed.device);
+      Pool& pool = *::pool(claimed.device);
       const std::lock_guard<std::mutex> guard(pool.lock);
       next = anchor.next;
     }
@@ -373,7 +381,7 @@ std::vector<Reading> resolve(const std::vector<uint64_t>& ids) {
     std::shared_ptr<Anchor> replaced;
     try {
       make_current(static_cast<int32_t>(device));
-      Pool& pool = ::pool(static_cast<int32_t>(device));
+      Pool& pool = *::pool(static_cast<int32_t>(device));
       const std::lock_guard<std::mutex> guard(pool.lock);
       float span = 0.0f;
       const auto& c = closings[device];
@@ -399,16 +407,32 @@ void release(const std::vector<uint64_t>& ids) noexcept {
   }
 }
 
-// One export's native call while a profiler scope was set on its thread: its scope and the marks
-// at its first buffer read and at its end.
+// One export's native call while a profiler scope was set on its thread: its scope, the marks at
+// its first buffer read and at its end, and the clock reading when it ended.
 struct Call {
   uint64_t scope;
   uint64_t start;
   uint64_t stop;
+  uint64_t ended;
 };
 
-std::mutex calls_lock;
-auto* calls = new std::deque<Call>();
+// The calls one thread has recorded and no profiler has taken yet, in the order they ended. The
+// thread adds to them and `torchlean_profiler_calls` takes from them, each under the records' own
+// lock, which no other thread takes.
+struct Records {
+  std::mutex lock;
+  std::deque<Call> calls;
+};
+
+// The records of every thread that has recorded a call. Their lock is taken when a thread records
+// its first call and when a profiler takes calls, which also drops the records of ended threads
+// that hold none.
+std::mutex records_lock;
+auto* records = new std::vector<std::shared_ptr<Records>>();
+thread_local std::shared_ptr<Records> thread_records;
+
+// The calls recorded over every thread and not yet taken, at most `call_capacity`.
+std::atomic<size_t> waiting_calls{0};
 
 // The profiler scope set on this thread (`torchlean_profiler_scope`), 0 for none, and the scope
 // and start mark of the outermost export running on it.
@@ -448,13 +472,21 @@ void end_call() noexcept {
   const uint64_t start = std::exchange(call_start, 0);
   try {
     if (const uint64_t stop = mark_on(call_device, false)) {
-      {
-        const std::lock_guard<std::mutex> guard(calls_lock);
-        if (calls->size() < call_capacity) {
-          calls->push_back({call_scope, start, stop});
+      if (waiting_calls.fetch_add(1, std::memory_order_relaxed) < call_capacity) {
+        try {
+          if (!thread_records) {
+            auto made = std::make_shared<Records>();
+            const std::lock_guard<std::mutex> guard(records_lock);
+            records->push_back(made);
+            thread_records = std::move(made);
+          }
+          const std::lock_guard<std::mutex> guard(thread_records->lock);
+          thread_records->calls.push_back({call_scope, start, stop, now_ns()});
           return;
+        } catch (...) {
         }
       }
+      waiting_calls.fetch_sub(1, std::memory_order_relaxed);
       release({start, stop});
       dropped();
       return;
@@ -623,10 +655,12 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_set_device(uint32_t index
 // Select `index` for the calling thread, or with `index + 1 == 0` withdraw the thread's selection,
 // and return the selection it replaces in the same encoding (the device plus one, zero for none);
 // neutral to a replay region, as `torchlean_libtorch_set_device` is.
+// The thread's selection, which only the bridge's own state holds (`torchlean::state_io`).
 extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_set_thread_device(uint32_t selection) {
   const int next = static_cast<int>(selection) - 1;
   TORCHLEAN_REPLAY_NEUTRAL;
-  return io([&] {
+  return state_io([&] {
+    initialize();
     TORCHLEAN_CHECK(next < device_count(), "LibTorch: selected CUDA device does not exist");
     const uint32_t previous = static_cast<uint32_t>(thread_device + 1);
     thread_device = next;
@@ -634,9 +668,13 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_set_thread_device(uint32_
   });
 }
 
+// A setting's reading, which runs no torch operation (`torchlean::state_io`).
 extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_get_setting(uint32_t id) {
   TORCHLEAN_REPLAY_NEUTRAL;
-  return io([&] { return lean_box_uint32(setting(id) ? 1 : 0); });
+  return state_io([&] {
+    initialize();
+    return lean_box_uint32(setting(id) ? 1 : 0);
+  });
 }
 
 extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_set_setting(
@@ -778,16 +816,30 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_resolve(b_lean_obj_arg ma
 extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_calls(uint32_t owner) {
   TORCHLEAN_REPLAY_NEUTRAL;
   return timing([&] {
-    std::vector<Call> taken;
+    std::vector<std::shared_ptr<Records>> all;
     {
-      const std::lock_guard<std::mutex> guard(calls_lock);
+      const std::lock_guard<std::mutex> guard(records_lock);
+      std::erase_if(*records, [](const std::shared_ptr<Records>& held) {
+        if (held.use_count() != 1) return false;
+        const std::lock_guard<std::mutex> inner(held->lock);
+        return held->calls.empty();
+      });
+      all = *records;
+    }
+    std::vector<Call> taken;
+    for (const auto& held : all) {
+      const std::lock_guard<std::mutex> guard(held->lock);
       std::deque<Call> kept;
-      for (const auto& call : *calls) {
+      for (const auto& call : held->calls) {
         if (static_cast<uint32_t>(call.scope >> 32) == owner) taken.push_back(call);
         else kept.push_back(call);
       }
-      calls->swap(kept);
+      held->calls.swap(kept);
     }
+    waiting_calls.fetch_sub(taken.size(), std::memory_order_relaxed);
+    // Each thread's calls are in the order they ended; the clock orders those of different threads.
+    std::stable_sort(taken.begin(), taken.end(),
+                     [](const Call& a, const Call& b) { return a.ended < b.ended; });
     std::vector<uint64_t> ids;
     ids.reserve(taken.size() * 2);
     for (const auto& call : taken) {
@@ -815,7 +867,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_scope(uint64_t id) {
 }
 
 // Counter `which` of `TorchLean.LibTorch.NativeCounter`: the calling thread's counts
-// (`torchlean::profiler::Counts`) in their order, then the marks outstanding over the process.
+// (`torchlean::profiler::Counts`) in their order, the marks outstanding over the process in place
+// 8, the thread's host reads after them, and the scalar operands it made (`detail::kept_operand`).
 extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_counter(uint32_t which) {
   const auto& counts = torchlean::profiler::counts;
   uint64_t value = 0;
@@ -829,6 +882,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_counter(uint32_t which) {
     case 6: value = counts.download_bytes; break;
     case 7: value = counts.dropped_marks; break;
     case 8: value = live_marks.load(std::memory_order_relaxed); break;
+    case 9: value = counts.host_reads; break;
+    case 10: value = torchlean::detail::operands_made; break;
     default: break;
   }
   return lean_io_result_mk_ok(lean_box_uint64(value));

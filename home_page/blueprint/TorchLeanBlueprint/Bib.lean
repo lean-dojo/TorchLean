@@ -706,6 +706,17 @@ def fno2021 : Citable := .arXiv
     year := 2021
     id := "2010.08895" }
 
+/-- DeepONet, the operator network of branch and trunk features. -/
+@[bib "deeponet2021"]
+def deeponet2021 : Citable := .arXiv
+  { title :=
+      inlines!"Learning nonlinear operators via DeepONet based on the universal approximation \
+        theorem of operators"
+    authors := #[inlines!"Lu Lu", inlines!"Pengzhan Jin", inlines!"Guofei Pang",
+      inlines!"Zhongqiang Zhang", inlines!"George Em Karniadakis"]
+    year := 2021
+    id := "1910.03193" }
+
 /-- Physics-informed neural networks, the source of the residual objective. -/
 @[bib "pinn2019"]
 def pinn2019 : Citable := .article

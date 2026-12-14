@@ -137,12 +137,16 @@ inductive Op.CastSource where
   | bool
   /-- Indices below `bound`, each as its natural number. -/
   | index (bound : Nat)
+  /-- Words of an integer type of `width` bits, signed when `signed`, each as its value
+  (`Word.toInteger`). -/
+  | integer (signed : Bool) (width : Nat)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The input port of `Op.cast` from `source` at the shape `s`. -/
 abbrev Op.CastSource.port : Op.CastSource → Shape → Port
   | .bool, s => .bool s
   | .index bound, s => .index [bound] s
+  | .integer signed width, s => .integer signed width s
 
 /-- What `Op.bitcast` reads or writes: the scalar's interchange word, or an integer word. -/
 inductive Op.BitcastSide where
@@ -207,6 +211,44 @@ abbrev Op.NumericElement.port (role : Port.Role) : Op.NumericElement → Shape �
 abbrev Op.Element.port (role : Port.Role) : Op.Element → Shape → Port
   | .numeric e, s => e.port role s
   | .bool, s => .bool s
+
+/-- Whether an attention operator takes a mask of allowed score entries: none, or one at a Boolean
+input port after its other inputs (`Op.maskPorts`). It is a role attribute, as `Op.PowExponent` is:
+the input ports depend on it. -/
+inductive Op.Masking where
+  /-- No mask: every score entry is allowed. -/
+  | unmasked
+  /-- A mask at a Boolean input: a mask recorded on a tape reaches the operator at its node, and a
+  fixed mask is constant data at the port. -/
+  | masked
+  deriving DecidableEq, Repr, Inhabited
+
+/-- `.masked` when there is a mask, `.unmasked` otherwise. -/
+abbrev Op.Masking.of {β : Type} : Option β → Op.Masking
+  | some _ => .masked
+  | none => .unmasked
+
+/-- The input ports of the mask of shape `s` that `masking` takes: one Boolean port when it is
+`.masked`, none otherwise. -/
+abbrev Op.maskPorts : Op.Masking → Shape → List Port
+  | .masked, s => [.bool s]
+  | .unmasked, _ => []
+
+/-- Whether attention after its scores (`Op.attentionFromScores`) takes a multiplier of its
+probabilities: one at a value input port after the value (`Op.weightPorts`), or none, the
+multiplier one. It is a role attribute, as `Op.Masking` is: the input ports depend on it. -/
+inductive Op.Weighting where
+  /-- A multiplier at a value input, which receives a gradient. -/
+  | weighted
+  /-- No multiplier: the probabilities times one, which are the probabilities. -/
+  | unweighted
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The input ports `rest` after a multiplier of shape `s` when `weighting` is `.weighted`, and
+`rest` alone otherwise. -/
+abbrev Op.weightPorts : Op.Weighting → Shape → List Port → List Port
+  | .weighted, s, rest => .value s :: rest
+  | .unweighted, _, rest => rest
 
 /-- The role of the exponent of `Op.pow`: frozen, without a gradient, or live, a value input that
 receives the pullback of the power in the exponent. -/
@@ -414,28 +456,43 @@ inductive Op : List Port → List Port → Type where
 
   The pullback sends `mask * g` to the input, with the mask of `ties` (`Tensor.clampDerivative`,
   `clampBelowDerivative`, `clampAboveDerivative`). At `.interior` the mask is one strictly between
-  the bounds, as in `torch.nn.functional.hardtanh`'s `hardtanh_backward` and JAX's `lax.clamp`; at
-  `.closed` it is one on the closed interval, as in `torch.clamp`'s `clamp_backward`, which takes
-  the subgradient `1` at a bound. It is zero at a NaN input. So at `x = lo` with seed `1` the input
-  receives `1` at `.closed` and `0` at `.interior`. Tensor bounds receive the rest of the seed, by
-  the chain rule through the two extrema with the same tie rule. With both bounds, the lower one
-  receives it where `x ≤ lo < hi` at `.interior` and where `x < lo ≤ hi` at `.closed`
-  (`clampLowerDerivative`), and the upper one where it wins the minimum (`clampUpperDerivative`), so
-  where `lo > hi` the upper bound receives the seed. With one bound, that bound receives it where
-  `x` lies strictly beyond it, and also at a tie at `.interior`. Over `ℝ` the input and the tensor
-  bounds receive weights that sum to one (`Tensor.clampDerivative_add_lower_add_upper_real` and the
-  one-bound forms), also at `lo = hi`, so translating all three by `t` moves the tangent by `t`;
-  away from a NaN, the comparisons behind a binary format's masks order values as the reals do. At
-  `.closed` the masks of the bounds are torch's masks of `clamp_backward_min_max` except at
-  `x < lo = hi`, where torch gives neither bound the seed.
+  the bounds and at `.closed` on the closed interval; it is zero at a NaN input. At `.split` it is
+  zero where `x < lo` or `x > hi` holds, one half at an ordinary tie, and one elsewhere: inside the
+  bounds, at `x = lo = hi` and at a NaN operand unless `x < lo` or `x > hi` holds. So
+  at `x = lo < hi` with seed `1` the input receives `1` at `.closed`, `0` at `.interior` and `1/2`
+  at `.split`. Which rule a framework's clamp follows depends on the framework, the operator and
+  the PyTorch version (`Tensor.ClampTies`): `hardtanh_backward` is `.interior` (at a NaN input
+  `.interior` gives `0`, PyTorch's value since 2.16; up to 2.15 its CPU kernel gives the seed in
+  the scalar loop and `0` in the vectorized one), `torch.clamp` at
+  number bounds is `.closed` up to PyTorch 2.13 and `.interior` since 2.14.0, and at tensor bounds
+  `.closed` up to 2.13 (except at `x < lo = hi`, below) and `.split` since 2.14.0. At `.interior`
+  and `.closed` tensor bounds receive the rest of the seed, by the chain rule through the two
+  extrema with the same tie rule. With both bounds, the lower one receives it where `x ≤ lo < hi`
+  at `.interior` and where `x < lo ≤ hi` at `.closed` (`clampLowerDerivative`), and the upper one
+  where it wins the minimum (`clampUpperDerivative`), so where `lo > hi` the upper bound receives
+  the seed. With one bound, that bound receives it where `x` lies strictly beyond it, and also at a
+  tie at `.interior`. At `.split` the masks are PyTorch 2.14's comparison for comparison: a tied
+  bound receives the other half, `x < lo = hi` gives the lower bound the seed, and at a NaN operand
+  the input receives it unless `x < lo` or `x > hi` holds. With one bound the bound receives it at
+  a NaN too. With two, no operand receives it at `x` beyond one bound with the other NaN (`(x, lo,
+  hi) = (2, NaN, 1)`), and the upper bound receives it with the input at a NaN `x` with `lo > hi`.
+  Over `ℝ` the input and the tensor bounds
+  receive weights that
+  sum to one (`Tensor.clampDerivative_add_lower_add_upper_real` and the one-bound forms), also at
+  `lo = hi`, so translating all three by `t` moves the tangent by `t`; away from a NaN, the
+  comparisons behind a binary format's masks order values as the reals do. At `.closed` the masks of
+  the bounds are those of PyTorch 2.13's `clamp_backward_min_max` except at `x < lo = hi`, where
+  PyTorch 2.13 gives neither bound the seed, and with a NaN `x` or `lo`, where 2.13's upper bound
+  receives it if `hi < x` or `hi < lo`.
 
   The tangent is the sum of the masks times the tangents, so an infinite tangent of an operand
   whose mask is zero makes it a NaN: at `x = 1/2` between `lo = 0` and `hi = 1` the tangents `1`,
   `∞` and `0` give a NaN where the input's tangent is `1`. Likewise the seed `∞` sends a NaN to the
   lower bound there, where torch's `where` sends `0`. The forward is computed by
   `Tensor.clampSelect`, `clampBelowSelect` or `clampAboveSelect`, which test the masks' comparisons
-  in their order, so dual-number execution carries the tangent of the operand whose mask is one
-  (no theorem states it). -/
+  in their order, so dual-number execution carries the tangent of the operand whose mask is one,
+  and at a tie of `.split` the IEEE clamp's own, which averages the tied tangents (no theorem
+  states it). -/
   | clamp {s : Shape} (bounds : Op.ClampBounds := .both) (bound : Op.ClampBound := .frozen)
       (ties : Tensor.ClampTies := .interior) :
       Op (.value s :: bounds.ports (bound.port s)) [.value s]
@@ -469,12 +526,16 @@ inductive Op : List Port → List Port → Type where
   | linear {lead : Shape} {inDim outDim : Nat} :
       Op [.value [outDim, inDim], .value [outDim], .value (lead ++ [inDim])]
         [.value (lead ++ [outDim])]
-  /-- `matmul (softmax scores * multiplier) value` over the last two axes, with an optional mask of
-  allowed score entries. The inputs are the scores, the value and the multiplier. -/
+  /-- `matmul (softmax scores * multiplier) value` over the last two axes. The inputs are the
+  scores, the value and, when `weighting` is `.weighted`, the multiplier (`Op.weightPorts`; with
+  `.unweighted` the multiplier is one and the probabilities enter the product themselves), then,
+  when `masking` is `.masked`, the mask of allowed score entries at a Boolean port
+  (`Op.maskPorts`). -/
   | attentionFromScores {batch : Shape} {rows keys width : Nat}
-      (mask : Option (Tensor Bool [rows, keys])) :
-      Op [.value (batch ++ [rows, keys]), .value (batch ++ [keys, width]),
-        .value (batch ++ [rows, keys])] [.value (batch ++ [rows, width])]
+      (masking : Op.Masking := .unmasked) (weighting : Op.Weighting := .weighted) :
+      Op (.value (batch ++ [rows, keys]) :: .value (batch ++ [keys, width]) ::
+        Op.weightPorts weighting (batch ++ [rows, keys]) (Op.maskPorts masking [rows, keys]))
+        [.value (batch ++ [rows, width])]
   /-- Stable sort along `dim`: the sorted values and the index each came from. Booleans sort with
   `false` first and integer words by their values, signed or unsigned. -/
   | sort {s : Shape} (dim : Fin s.rank) (descending : Bool) (e : Op.Element := .scalar) :
@@ -884,16 +945,18 @@ inductive Op : List Port → List Port → Type where
           .frozen [s.extent dim], .frozen []] [.value s]
   /-- Multi-head self-attention of every `(n, dModel)` sequence along the leading axes `batch`, with
   query, key, value and output projection inputs shared by the sequences, each `[out, in]` as a
-  linear map's weight, and an optional mask, recorded as one fused node. Each sequence's value and
-  input gradient are those of the sequence alone, and the projection gradients of the sequences are
-  added in row-major order of `batch` (`rule?_multiheadAttention_single`,
+  linear map's weight, and, when `masking` is `.masked`, a mask of allowed score entries at a
+  Boolean port after the input (`Op.maskPorts`), recorded as one fused node. Each sequence's value
+  and input gradient are those of the sequence alone, and the projection gradients of the sequences
+  are added in row-major order of `batch` (`rule?_multiheadAttention_single`,
   `multiheadAttention_forward_dim`, `multiheadAttention_backward_dim`). It emits the input's
   gradient before the four projections', as the tape node does (`order`). -/
   | multiheadAttention {batch : Shape} {n numHeads dModel headDim : Nat} (h1 : n ≠ 0)
-      (mask : Option (Tensor Bool [n, n])) :
-      Op [.value [numHeads * headDim, dModel], .value [numHeads * headDim, dModel],
-        .value [numHeads * headDim, dModel], .value [dModel, numHeads * headDim],
-        .value (batch ++ [n, dModel])] [.value (batch ++ [n, dModel])]
+      (masking : Op.Masking := .unmasked) :
+      Op (.value [numHeads * headDim, dModel] :: .value [numHeads * headDim, dModel] ::
+        .value [numHeads * headDim, dModel] :: .value [dModel, numHeads * headDim] ::
+        .value (batch ++ [n, dModel]) :: Op.maskPorts masking [n, n])
+        [.value (batch ++ [n, dModel])]
   /-- Transposed convolution with a kernel input in PyTorch's `(inC, outC / groups, kernel...)`
   layout, a bias of one entry per output feature and the input, with per-axis stride, padding,
   output padding, kernel dilation and groups. `Op.check` requires positive kernel extents, strides
@@ -1054,8 +1117,10 @@ inductive Op : List Port → List Port → Type where
   /-- The index of each coordinate along `dim`, a tensor of shape `s` with no inputs
   (JAX's `iota`). -/
   | broadcastedIota (s : Shape) (dim : Fin s.rank) : Op [] [.index [s.extent dim] s]
-  /-- The entries of a Boolean or index input as scalars (PyTorch's `Tensor.to`): `1` for `true`,
-  `0` for `false` and an index as its natural number. The input has no gradient. -/
+  /-- The entries of a Boolean, index or integer input as scalars (PyTorch's `Tensor.to`): `1`
+  for `true`, `0` for `false`, an index as its natural number and an integer word as its value,
+  each converted once by the scalar's cast of naturals and its negation. The input has no
+  gradient. -/
   | cast {s : Shape} (source : Op.CastSource) : Op [source.port s] [.value s]
   /-- The index tuples of `s` as words of `width` bits of an integer type, signed when `signed`, in
   the layout of `Port.irShape`, the IR's form of an index result. Component `k` of the tuple at flat
@@ -1070,14 +1135,16 @@ inductive Op : List Port → List Port → Type where
   | decodeIndex {s : Shape} (bounds : List Nat) (signed : Bool) (width : Nat)
       (h : (∀ b ∈ bounds, 0 < b) ∨ s.size = 0) :
       Op [.integer signed width (Port.irShape ⟨.index bounds, s⟩)] [.index bounds s]
-  /-- Scaled dot-product attention `softmax (scale · q kᵀ) v` over any leading batch axes, with an
-  optional mask of allowed score entries, a schedule and a frozen scalar scale. The pullbacks to
-  the query, key and value are those of `Tensor.scaledDotProductAttentionBackward`. The weighted
-  form with a multiplier is `attentionFromScores` after the score product. -/
-  | scaledDotProductAttention {batch : Shape} {rows keys depth width : Nat}
-      (mask : Option (Tensor Bool [rows, keys])) (schedule : Softmax.Schedule) :
-      Op [.value (batch ++ [rows, depth]), .value (batch ++ [keys, depth]),
-        .value (batch ++ [keys, width]), .frozen []] [.value (batch ++ [rows, width])]
+  /-- Scaled dot-product attention `softmax (scale · q kᵀ) v` over any leading batch axes, with a
+  schedule, a frozen scalar scale and, when `masking` is `.masked`, a mask of allowed score entries
+  at a Boolean port after it (`Op.maskPorts`). The pullbacks to the query, key and value are those
+  of `Tensor.scaledDotProductAttentionBackward`. The weighted form with a multiplier is
+  `attentionFromScores` after the score product. -/
+  | scaledDotProductAttention {batch : Shape} {rows keys depth width : Nat} (masking : Op.Masking)
+      (schedule : Softmax.Schedule) :
+      Op (.value (batch ++ [rows, depth]) :: .value (batch ++ [keys, depth]) ::
+        .value (batch ++ [keys, width]) :: .frozen [] :: Op.maskPorts masking [rows, keys])
+        [.value (batch ++ [rows, width])]
   /-- The reduction `op` over the axes `dims` (`Tensor.reduce`: `torch.sum`, `torch.prod`,
   `torch.amax`, `torch.amin`), each fiber folded in the order `order`, the axes kept with extent
   one when `keepdim`. A maximum or minimum needs every listed axis nonempty, and `Op.check` rejects
@@ -1234,9 +1301,92 @@ def atElement (e : Op.Element) (o : Σ ins outs, Op ins outs) :
   | ⟨_, _, .sort (s := s) dim descending .scalar⟩ => some ⟨_, _, .sort (s := s) dim descending e⟩
   | o => if (o.1 ++ o.2.1).any (·.kind.isScalar) then none else some o
 
+/-- The mask among the arguments at the ports `maskPorts masking s` of an interpreter whose data
+is `Data`, when `masking` is `.masked`: the Boolean tensor of a rule's input values, a tape node or
+host data on a tape, a reference while recording. -/
+def maskArg? {Ref Frozen : Shape → Type} {Data : (β : Type) → [Storage β] → Shape → Type}
+    {s : Shape} : (masking : Op.Masking) →
+      List.TProd (Port.Slot Ref Frozen Ref Data) (maskPorts masking s) → Option (Data Bool s)
+  | .masked, (mask, ()) => some mask
+  | .unmasked, () => none
+
+/-- The mask among the input values `xs` of a rule at the ports `maskPorts masking s`: `maskArg?` at
+the values family, so that the mask has the type `Option (Tensor Bool s)` the attention maps take.
+It is irreducible, so that an analysis that unfolds a rule, such as `#roundoff_coverage`, reads the
+mask as one term at every `masking`, as it reads a mask attribute; `dsimp [Op.maskOf]` unfolds
+it. -/
+@[irreducible] def maskOf {β : Type} [Storage β] {s : Shape} (masking : Op.Masking)
+    (xs : Port.Values β (maskPorts masking s)) : Option (Tensor Bool s) :=
+  maskArg? (Ref := fun s => Tensor β s) (Frozen := fun s => Tensor β s)
+    (Data := fun γ _ s => Tensor γ s) masking xs
+
+/-- The tangents at the ports `maskPorts masking s`, which carry none. -/
+def maskTangents {β : Type} [Storage β] {s : Shape} :
+    (masking : Op.Masking) → Port.Tangents β (maskPorts masking s)
+  | .masked => ((), ())
+  | .unmasked => ()
+
+/-- The arguments at the ports `maskPorts (Op.Masking.of mask) s` of an interpreter whose data is
+`Data`: the mask when there is one, which `maskArg?` reads back. -/
+def maskArgs {Ref Frozen : Shape → Type} {Data : (β : Type) → [Storage β] → Shape → Type}
+    {s : Shape} : (mask : Option (Data Bool s)) →
+      List.TProd (Port.Slot Ref Frozen Ref Data) (maskPorts (Op.Masking.of mask) s)
+  | some mask => (mask, ())
+  | none => ()
+
+/-- The input values at the ports `maskPorts (Op.Masking.of mask) s` of a rule: `maskArgs` at the
+values family, which `maskOf` reads back. -/
+abbrev maskValues {β : Type} [Storage β] {s : Shape} (mask : Option (Tensor Bool s)) :
+    Port.Values β (maskPorts (Op.Masking.of mask) s) :=
+  maskArgs (Ref := fun s => Tensor β s) (Frozen := fun s => Tensor β s)
+    (Data := fun γ _ s => Tensor γ s) mask
+
+/-- `maskOf` reads back the mask that `maskValues` writes: every `Option (Tensor Bool s)` is the
+mask of its own values, so `maskOf` is onto the masks. -/
+theorem maskOf_maskValues {β : Type} [Storage β] {s : Shape} (mask : Option (Tensor Bool s)) :
+    maskOf (β := β) (Op.Masking.of mask) (maskValues mask) = mask := by
+  unfold maskOf
+  cases mask <;> rfl
+
 /-- At the scalar element, `atElement` returns every operator unchanged. -/
 theorem atElement_scalar (o : Σ ins outs, Op ins outs) : atElement .scalar o = some o :=
   ite_eq_left rfl
+
+/-- An operator at the scalar element whose ports become the ports `bins` and `bouts` under
+`Port.atBool` (`scalarForm?`). -/
+structure ScalarForm (bins bouts : List Port) where
+  /-- The input ports at the scalar element. -/
+  ins : List Port
+  /-- The output ports at the scalar element. -/
+  outs : List Port
+  /-- The operator at the scalar element. -/
+  op : Op ins outs
+  /-- Its input ports at Booleans are `bins`. -/
+  ins_eq : bins = ins.map Port.atBool
+  /-- Its output ports at Booleans are `bouts`. -/
+  outs_eq : bouts = outs.map Port.atBool
+
+/-- The scalar form of a data movement at Boolean elements: the same operator, with the same
+attributes, at the scalar element, whose value ports become the movement's Boolean ports under
+`Port.atBool` (an index or Boolean port stays). Every operator that `atElement .bool` gives and that
+has a rule at Booleans moves entries without arithmetic (`gather`, `select`, `reshape`, `permute`,
+`broadcast`, `flip`, `slice`, `pad`, `cat`, a replacing `scatter` and `sort`), so its scalar form
+moves the entries `1` and `0` of a Boolean buffer to the same places. `none` for every other
+operator, a Boolean `scatter` by a reduction included, which has no rule. -/
+def scalarForm? {ins outs : List Port} : Op ins outs → Option (ScalarForm ins outs)
+  | .gather dims batchDims h .bool => some ⟨_, _, .gather dims batchDims h .scalar, rfl, rfl⟩
+  | .select .bool => some ⟨_, _, .select .scalar, rfl, rfl⟩
+  | .reshape h .bool => some ⟨_, _, .reshape h .scalar, rfl, rfl⟩
+  | .permute perm out h .bool => some ⟨_, _, .permute perm out h .scalar, rfl, rfl⟩
+  | .broadcast dims h .bool => some ⟨_, _, .broadcast dims h .scalar, rfl, rfl⟩
+  | .flip dims .bool => some ⟨_, _, .flip dims .scalar, rfl, rfl⟩
+  | .slice dims starts stops steps h .bool =>
+      some ⟨_, _, .slice dims starts stops steps h .scalar, rfl, rfl⟩
+  | .pad low high interior .bool => some ⟨_, _, .pad low high interior .scalar, rfl, rfl⟩
+  | .cat dim sizes .bool => some ⟨_, _, .cat dim sizes .scalar, by rw [List.map_map]; rfl, rfl⟩
+  | .scatter .replace dims h .bool => some ⟨_, _, .scatter .replace dims h .scalar, rfl, rfl⟩
+  | .sort dim descending .bool => some ⟨_, _, .sort dim descending .scalar, rfl, rfl⟩
+  | _ => none
 
 end Op
 

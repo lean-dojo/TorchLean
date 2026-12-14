@@ -29,7 +29,8 @@ on a 64-point axis keeps coordinates `0..11` and `52..63`, and their set with `k
 keeps `12`. A few choices are ours. The skip `W` carries a bias, and `W` has the `[out, in]`
 layout of `nn.Layer.linear`. They impose conjugate symmetry on `R`, and we keep the real part of
 the inverse transform. The default activation is `tanh`, where their experiments use ReLU with
-batch normalization (Section 5). No theorem or torch test covers the block.
+batch normalization (Section 5). The block takes a leading shape and runs each operator once over
+the whole minibatch. No theorem or torch test covers the block.
 
 Reference: Zongyi Li et al. (2021), *Fourier Neural Operator for Parametric Partial Differential
 Equations*, ICLR 2021, arXiv:2010.08895, eqs. (2), (4) and (5), Sections 4 and 5.
@@ -95,26 +96,43 @@ def frequencyMask {α : Type} [Storage α] [Context α] {d channels : Nat}
         else 0)))
 
 /--
-One multidimensional FNO block.
+One multidimensional FNO block over every field of `lead ++ fieldShape spatial width`, with
+operators over the whole leading shape whatever `lead` is.
 
-The first `d` axes are transformed. A learned channel map is applied at every retained frequency,
-the discarded frequencies are multiplied by a zero mask, and the skip `W x + b` is added after
-the inverse transform at every grid point, one `Op.linear` with the weight `W : [width, width]` and
-the bias `b : [width]` in the ports of `nn.Layer.linear`. The mask zeroes finite values, and a NaN
-or infinite coefficient times `0` gives NaN. `path` is the schedule of both `nn.functional.fft`
-calls.
+The first `d` axes of each field are transformed. A learned channel map is applied at every retained
+frequency, the discarded frequencies are multiplied by a zero mask, and the skip `W x + b` is added
+after the inverse transform at every grid point, one `Op.linear` with the weight
+`W : [width, width]` and the bias `b : [width]` in the ports of `nn.Layer.linear`. The mask zeroes
+finite values, and a NaN or infinite coefficient times `0` gives NaN. `path` is the schedule of both
+`nn.functional.fft` calls.
+
+Over a batch of `n = lead.size` fields, the fields are viewed as `[n, grid, width]` and the grid
+axis is moved first (`Op.permute`), so one transform runs over the `n * width` columns of
+`[grid, n * width]`, one batched `Op.matmul` per weight product multiplies the `[n, width]` rows of
+each frequency, and the inverse transform's real part is moved back. Each column is transformed as
+the field's own channel would be alone.
 -/
 def block {d : Nat} (spatial modes : Tensor Nat [d]) (width : Nat)
     (activation : Activation.Kind := .tanh)
     (spectralRealSeed spectralImagSeed skipWeightSeed : Nat := 0)
-    (path : nn.functional.SpectralPath := .automatic) :
-    Layer (fieldShape spatial width) (fieldShape spatial width) :=
+    (path : nn.functional.SpectralPath := .automatic) (lead : Shape := []) :
+    Layer (lead ++ fieldShape spatial width) (lead ++ fieldShape spatial width) :=
   let grid := spatial.prod
-  let field : Shape := fieldShape spatial width
-  let flat : Shape := flatFieldShape spatial width
+  let batch := lead.size
+  let field : Shape := lead ++ fieldShape spatial width
+  let samples : Shape := [batch, grid, width]
+  let rows : Shape := [grid, batch, width]
+  let flat : Shape := flatFieldShape spatial (batch * width)
   let spectralShape : Shape := spectralWeightShape spatial width
   let skipShape : Shape := [width, width]
   let biasShape : Shape := [width]
+  have size_samples : field.size = samples.size := by
+    show Shape.size (lead ++ (spatial.to Shape ++ [width])) =
+      Shape.size [lead.size, spatial.prod, width]
+    rw [Shape.size_append, Shape.size_append, Tensor.size_to_shape]
+    simp
+  have size_rows : rows.size = flat.size := by
+    simp [rows, flat, grid]
   { kind := "FNOBlock"
     stateShapes := [spectralShape, spectralShape, skipShape, biasShape]
     init := .cons (.scheme (.uniform (-0.05) 0.05) spectralRealSeed) <|
@@ -128,60 +146,55 @@ def block {d : Nat} (spatial modes : Tensor Nat [d]) (width : Nat)
       activation.validate
     forward := fun _ {α} _ _ => fun {m} _ _ => fun spectralReal spectralImag skip bias x =>
       (show m (Ref (m := m) (α := α) field) from do
-        let xMatrix ← Ops.apply (m := m) (α := α)
-          (.reshape (size_fieldShape spatial width)) (x, ())
+        let xSamples ← Ops.apply (m := m) (α := α) (.reshape size_samples) (x, ())
+        let xRows : Ref (m := m) (α := α) rows ←
+          nn.Layer.axisFirst (s := samples) xSamples ⟨1, by simp [samples]⟩
+        let xMatrix ← Ops.apply (m := m) (α := α) (.reshape size_rows) (xRows, ())
         have grid_eq : grid = (spatial.to Shape).prod := Tensor.prod_eq_to_list_prod spatial
-        -- The DFT of each channel over the grid. An empty grid, which `validateConfig` rejects,
-        -- has no entries, so its field stands for both empty transforms.
+        -- The DFT of each column over the grid. An empty grid, which `validateConfig` rejects,
+        -- has no entries, so its matrix stands for both empty transforms.
         let (xReal, xImag) ← if positive : 0 < grid then do
-          let zero ← Ops.const (Tensor.zeros (α := α) flat)
-          let transformed ← nn.functional.fft (α := α) (m := m) (channels := width)
+          let zero ← nn.functional.full (m := m) (α := α) flat 0
+          let transformed ← nn.functional.fft (α := α) (m := m) (channels := batch * width)
             (spatial.to Shape) (by simpa only [← grid_eq] using positive)
             (by simpa only [← grid_eq] using xMatrix) (by simpa only [← grid_eq] using zero)
             (path := path)
           pure (by simpa only [← grid_eq] using transformed)
         else pure (xMatrix, xMatrix)
-        -- At each frequency, the complex product of the `[1, width]` row with the
+        -- At each frequency, the complex product of the `[batch, width]` rows with the
         -- `[width, width]` weight: `(a + ib)(c + id) = (ac - bd) + i(ad + bc)`.
-        let xRealBatched ← Ops.apply
-            (.reshape (s := [grid, width]) (t := [grid, 1, width]) (by simp))
-            (xReal, ())
-        let xImagBatched ← Ops.apply
-            (.reshape (s := [grid, width]) (t := [grid, 1, width]) (by simp))
-            (xImag, ())
-        let realReal ← Ops.apply (m := m) (α := α)
-            (.matmul (batchA := [grid]) (batchB := [grid]) (batch := [grid]) (m := 1) (n := width)
-              (p := width) false false (fun h => nomatch h) (fun h => nomatch h)
-              Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (xRealBatched, spectralReal, ())
-        let imagImag ← Ops.apply (m := m) (α := α)
-            (.matmul (batchA := [grid]) (batchB := [grid]) (batch := [grid]) (m := 1) (n := width)
-              (p := width) false false (fun h => nomatch h) (fun h => nomatch h)
-              Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (xImagBatched, spectralImag, ())
-        let realImag ← Ops.apply (m := m) (α := α)
-            (.matmul (batchA := [grid]) (batchB := [grid]) (batch := [grid]) (m := 1) (n := width)
-              (p := width) false false (fun h => nomatch h) (fun h => nomatch h)
-              Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (xRealBatched, spectralImag, ())
-        let imagReal ← Ops.apply (m := m) (α := α)
-            (.matmul (batchA := [grid]) (batchB := [grid]) (batch := [grid]) (m := 1) (n := width)
-              (p := width) false false (fun h => nomatch h) (fun h => nomatch h)
-              Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (xImagBatched, spectralReal, ())
+        let xRealBatched ← Ops.apply (.reshape (s := flat) (t := rows) size_rows.symm) (xReal, ())
+        let xImagBatched ← Ops.apply (.reshape (s := flat) (t := rows) size_rows.symm) (xImag, ())
+        let product := fun (a w : Ref (m := m) (α := α) _) =>
+          Ops.apply (m := m) (α := α)
+            (.matmul (batchA := [grid]) (batchB := [grid]) (batch := [grid]) (m := batch)
+              (n := width) (p := width) false false (fun h => nomatch h) (fun h => nomatch h)
+              Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (a, w, ())
+        let realReal ← product xRealBatched spectralReal
+        let imagImag ← product xImagBatched spectralImag
+        let realImag ← product xRealBatched spectralImag
+        let imagReal ← product xImagBatched spectralReal
         let transformedRealBatched ← Ops.apply (m := m) (α := α)
-            (.sub (s := [grid, 1, width])) (realReal, imagImag, ())
+            (.sub (s := rows)) (realReal, imagImag, ())
         let transformedImagBatched ← Ops.apply (m := m) (α := α)
-            (.add (s := [grid, 1, width])) (realImag, imagReal, ())
-        let transformedReal ← Ops.apply
-            (.reshape (t := [grid, width]) (by simp)) (transformedRealBatched, ())
-        let transformedImag ← Ops.apply
-            (.reshape (t := [grid, width]) (by simp)) (transformedImagBatched, ())
-        let mask : Tensor α flat := frequencyMask (channels := width) spatial modes
-        let maskRef ← Ops.const (m := m) (α := α) (s := flat) mask
+            (.add (s := rows)) (realImag, imagReal, ())
+        let transformedReal ← Ops.apply (.reshape size_rows) (transformedRealBatched, ())
+        let transformedImag ← Ops.apply (.reshape size_rows) (transformedImagBatched, ())
+        -- The mask of one channel, `grid` entries, broadcast over the `batch * width` columns on
+        -- the backend.
+        let channelMask : Shape.CanBroadcastTo [grid, 1] flat :=
+          (Shape.BroadcastTo.proof : Shape.CanBroadcastTo [grid, 1] [grid, batch * width])
+        let maskRef ← Ops.apply (m := m) (α := α)
+          (.broadcast (s := [grid, 1]) (t := flat) channelMask.dims channelMask.broadcastDims)
+          (← Ops.const (m := m) (α := α) (s := [grid, 1])
+            (frequencyMask (channels := 1) spatial modes), ())
         let retainedReal ← Ops.apply (m := m) (α := α) (.mul (s := flat))
             (transformedReal, maskRef, ())
         let retainedImag ← Ops.apply (m := m) (α := α) (.mul (s := flat))
             (transformedImag, maskRef, ())
         -- The real part of the inverse DFT of the retained frequencies.
         let spectralMatrix ← if positive : 0 < grid then do
-          let (realPart, _) ← nn.functional.fft (α := α) (m := m) (channels := width)
+          let (realPart, _) ← nn.functional.fft (α := α) (m := m) (channels := batch * width)
             (spatial.to Shape)
             (by simpa only [← grid_eq] using positive)
             (by simpa only [← grid_eq] using retainedReal)
@@ -189,13 +202,21 @@ def block {d : Nat} (spatial modes : Tensor Nat [d]) (width : Nat)
             (inverse := true) (path := path)
           pure (by simpa only [← grid_eq] using realPart)
         else pure retainedReal
+        let spectralRows ← Ops.apply (.reshape (s := flat) (t := rows) size_rows.symm)
+          (spectralMatrix, ())
+        let spectralSamples ← nn.Layer.axisBack (s := samples) ⟨1, by simp [samples]⟩ spectralRows
         let spectralResult ← Ops.apply (m := m) (α := α)
-          (.reshape (size_fieldShape spatial width).symm) (spectralMatrix, ())
-        -- The skip `skip x + bias` at every grid point.
+          (.reshape (s := samples) (t := field) size_samples.symm) (spectralSamples, ())
+        -- The skip `skip x + bias` at every grid point of every field.
+        let points ← Ops.apply (m := m) (α := α)
+          (.reshape (s := field) (t := [batch * grid, width]) (by
+            rw [size_samples]; simp [samples, Nat.mul_assoc])) (x, ())
         let skipBiased ← Ops.apply (m := m) (α := α)
-            (.linear (lead := [grid]) (inDim := width) (outDim := width)) (skip, bias, xMatrix, ())
+            (.linear (lead := [batch * grid]) (inDim := width) (outDim := width))
+            (skip, bias, points, ())
         let skipField ← Ops.apply (m := m) (α := α)
-          (.reshape (size_fieldShape spatial width).symm) (skipBiased, ())
+          (.reshape (s := [batch * grid, width]) (t := field) (by
+            rw [size_samples]; simp [samples, Nat.mul_assoc])) (skipBiased, ())
         let y ← Ops.apply (m := m) (α := α) (.add (s := field))
             (spectralResult, skipField, ())
         activation.forward (m := m) (α := α) y) }

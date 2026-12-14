@@ -43,14 +43,6 @@ def exeName : String := "vit"
 /-- Default JSON loss-curve path for this command. -/
 def defaultLogPath : System.FilePath := Training.artifactPath "vit"
 
-/--
-Static minibatch size for the ViT example.
-
-The batch axis is part of the checked model type, so changing this value changes the input and
-output shapes at compile time.
--/
-def batchSize : Nat := 1
-
 /-- CIFAR image channels. -/
 def inputChannels : Nat := RealData.cifarChannels
 
@@ -109,28 +101,21 @@ abbrev modelConfig : nn.ViT.Config 2 :=
     layerCount := transformerLayers
     pooling := cls }
 
-/-- Batch shape used by this training example. -/
-abbrev batchShape : Shape := [batchSize]
-
-/-- Batched image shape derived from `modelConfig`. -/
-abbrev inputShape : Shape := modelConfig.inputShape batchShape
-
-/-- Batched classifier output derived from `modelConfig`. -/
-abbrev outputShape : Shape := modelConfig.outputShape batchShape
-
 /--
-Compact ViT-style classifier from the public model API.
+Compact ViT-style classifier from the public model API over a minibatch of `batch` images.
 
 The constructor builds patch embedding, token reshape, positional embeddings, the configured
-encoder stack, token pooling, and the classifier head.
+encoder stack, token pooling, and the classifier head. The command builds it at its
+`--batch-size`.
 -/
-def model : nn.Builder (nn.Sequential inputShape outputShape) :=
-  nn.vit modelConfig batchShape
+def model (batch : Nat) :
+    nn.Builder (nn.Sequential (modelConfig.inputShape [batch]) (modelConfig.outputShape [batch])) :=
+  nn.vit modelConfig [batch]
 
 /-- Train the ViT with Adam on one-hot cross-entropy over shuffled, cropped CIFAR minibatches. -/
 def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
     IO Trainer.Report :=
-  RealData.trainCIFARClassifier batchSize cropHeight cropWidth exeName
+  RealData.trainCIFARClassifier cropHeight cropWidth exeName
     "ViT CIFAR training" model runtime flags
 
 /-- CIFAR ViT entrypoint for the selected device, by default one step at learning rate `1e-3`. -/

@@ -61,8 +61,9 @@ def window (w : Nat) : Sample.Supervised Float [24, 1] [24, 1] :=
     target := Tensor.ofFlatFn fun i => value (i.val + 1) }
 
 /-- The `mlp` trainer of the example, Adam on the mean squared error, on `device`. -/
-def mlpTrainer (device : Backend.Device) : TorchLean.Trainer MLP.inputShape MLP.outputShape :=
-  Trainer.create MLP.model
+def mlpTrainer (device : Backend.Device) :
+    TorchLean.Trainer (MLP.inputShape) (MLP.outputShape) :=
+  Trainer.create (MLP.model)
     { backend := .maintained device, optimizer := optim.adam { lr := 0.01 }, objective := .mse }
 
 /-- The number of updates of the training. -/

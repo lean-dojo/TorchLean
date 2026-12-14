@@ -12,7 +12,7 @@ checkout with `python -m pip install -e python` and build the checker once with
 | `torchlean.export` | a PyTorch model, through `torch.export` |
 | `torchlean.jaxpr` | the Jaxpr of a JAX function |
 | `torchlean.stablehlo` | a StableHLO module, from any producer |
-| `torchlean.onnx` | the static fragment of an ONNX model |
+| `torchlean.onnx` | the static fragment of an ONNX model ([docs/ONNX.md](../docs/ONNX.md)) |
 | `torchlean.state` | a PyTorch `state_dict` |
 
 A comparison covers the inputs it ran on. It doesn't prove that the graph matches the Python

@@ -7,6 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.LibTorch.AdamState
+public import TorchLean.NN.LibTorch.Lanes
+public import TorchLean.CUDA.LibTorch.Flat
 public import TorchLean.NN.Session.ParameterStorage
 public import TorchLean.NN.Tape.Backward
 public import TorchLean.NN.Session.References
@@ -20,10 +22,13 @@ public import TorchLean.NN.Profiler.Capture
 # Backward Passes and Optimizers
 
 Gradient extraction and optimizer updates for eager sessions, including the CUDA paths that keep
-parameter mirrors and moment buffers on device: SGD, Adam and AdamW, Muon (`muonStepCUDA`) and
-SOAP (`soapStepCUDA`). The CUDA optimizer steps check every gradient, tape value and Adam
-moment before they change any parameter. A parameter read at several leaves of one recording is
-updated once, from the sum of their cotangents.
+parameter mirrors and optimizer state on device: every entrywise rule (`entrywiseStepCUDA`: SGD,
+momentum SGD, AdaGrad, RMSProp, Adadelta and any other `optim.Lanes.Rule`), Adam and AdamW, Muon
+(`muonStepCUDA`) and SOAP (`soapStepCUDA`). The CUDA optimizer steps check every gradient, tape
+value and Adam moment before they change any parameter. A parameter read at several leaves of one
+recording is updated once, from the sum of their cotangents. No step reads a value back to the
+host: SOAP's refresh of its bases orders the estimated eigenvalues on the device
+(`soapRefreshCUDA`, `Buffer.eigenOrder`).
 
 The module is the sessions' front end for these steps: each step runs on the backend of the
 session's tape, so the module imports the LibTorch kernels of the CUDA paths and the device Adam
@@ -117,7 +122,8 @@ def paramGradsCUDA {α : Type} [Storage α] [TensorTransfer α]
   pure grads
 
 /--
-Run reverse-mode backprop and return a dense gradient array for all tape entries.
+Run reverse-mode backprop and return a dense gradient array for all tape entries: the zero tensor
+of its shape at a data node, which no gradient reaches.
 
 `seed` is the upstream gradient for `out` (like PyTorch's `backward(gradient=...)`).
 
@@ -138,14 +144,15 @@ def backwardDenseAll {α : Type} [Storage α] [TensorTransfer α]
     gradsDev.mapM (fun g => TensorTransfer.ofSomeBuffer (α := α) g)
   else
     let t ← s.cpuTape
-    let seed := SomeTensor.ofTensor seed
-    if ← Profiler.recording (·.backward) then
-      let spans (id : Nat) (node : Tape.Node (SomeTensor α))
-          (pull : Unit → ExceptT String IO (Array (Nat × SomeTensor α))) :=
+    let seed := Tape.Value.ofTensor seed
+    let grads ← if ← Profiler.recording (·.backward) then
+      let spans (id : Nat) (node : Tape.Node (Tape.Value α))
+          (pull : Unit → ExceptT String IO (Array (Nat × Tape.Value α))) :=
         Profiler.backwardOf id node.label pull
       IO.ofExcept (← (Tape.backwardDenseAllAround spans t out.id seed).run)
     else
       IO.ofExcept (Tape.backwardDenseAll (t := t) (outId := out.id) (seed := seed))
+    pure (grads.map Tape.Value.toSomeTensor)
 
 /--
 Read the gradient of `x` from a dense gradient array.
@@ -227,35 +234,29 @@ def checkSharedAdamState {α : Type} [Storage α]
           s!"torch: shared parameter leaves {group.id} and {id} have separate Adam histories; \
              initialize fresh optimizer state"
 
-/--
-Apply SGD from a sparse CUDA gradient map.
+/-- The rule a device history of an entrywise optimizer belongs to (`optim.Lanes.Rule`): its name
+and its number of state tensors. -/
+structure CUDAEntrywiseRule where
+  /-- The rule's name. -/
+  name : String
+  /-- The number of state tensors of every parameter. -/
+  slots : ℕ
+  deriving BEq, Repr
 
-The CUDA trainer's native SGD step calls it. Each parameter is updated once, from the sum of its
-leaves' gradients when it is shared, and no zero gradients are allocated for the forward activations
-on the tape.
--/
-def sgdStepCUDA {α : Type} [Storage α] [TensorTransfer α]
-    (s : Session α)
-    (lr : α) (grads : LibTorch.Tape.SparseGradMap) : IO Unit := do
-  if !s.options.isCUDA then
-    throw <| IO.userError "torch: sgdStepCUDA called on non-CUDA eager session"
-  let lrF ← TensorTransfer.toFloat (α := α) lr
-  checkCUDALr "CUDA SGD" lrF
-  let t0 ← s.cudaTape
-  let params ← s.paramsByLeaf.get
-  checkOptimizerInputs "CUDA SGD" t0 params grads
-  let groups ← parameterStorages s
-  let currentValues ← groups.mapM ParameterStorage.cudaValue
-  for (group, currentValue) in groups.zip currentValues do
-    let p := group.parameter
-    withCUDAStorageGradient group grads fun gAny => do
-      if _hs : gAny.shape = p.shape then
-        let updatedDev : LibTorch.SomeBuffer :=
-          { shape := p.shape
-            buffer := LibTorch.Buffer.axpy currentValue.buffer gAny.buffer (-lrF) }
-        p.setCUDA updatedDev
-      else
-        throw <| IO.userError "torch: internal grad shape mismatch during CUDA SGD"
+/-- The state tensors of an entrywise rule on CUDA, by parameter leaf, in the rule's order. -/
+abbrev CUDAEntrywiseState := Std.HashMap Nat (Array LibTorch.Buffer)
+
+/-- `withCUDAStorageGradient` of every group in turn: `action` gets their gradients, in order, and
+the temporary sums of shared parameters are released after it. -/
+def withStorageGradients {α β : Type} [Storage α] (groups : Array (ParameterStorage α))
+    (gradients : LibTorch.Tape.SparseGradMap) (action : Array LibTorch.SomeBuffer → IO β) :
+    IO β :=
+  let rec /-- `withStorageGradients` of a list, after the gradients of the array, held already. -/
+  go : List (ParameterStorage α) → Array LibTorch.SomeBuffer → IO β
+    | [], held => action held
+    | group :: rest, held =>
+        withCUDAStorageGradient group gradients fun gradient => go rest (held.push gradient)
+  go groups.toList #[]
 
 /-- Run the Adam update shared by `adamStepCUDA` and `adamWStepCUDA`, once the entry
 point has converted and validated its options.
@@ -292,7 +293,7 @@ def applyAdamUpdateCUDA {α : Type} [Storage α]
   checkSharedAdamState groups state
   let currentValues ← groups.mapM ParameterStorage.cudaValue
   bindAdamConfig configRef config
-  state ← withGradients groups grads fun gradients => do
+  state ← withStorageGradients groups grads fun gradients => do
     for (group, gradient) in groups.zip gradients do
       unless gradient.shape == group.parameter.shape do
         throw <| IO.userError s!"torch: internal grad shape mismatch during {operation}"
@@ -334,17 +335,6 @@ def applyAdamUpdateCUDA {α : Type} [Storage α]
     else
       state := state.erase id
   stateRef.set state
-where
-  /-- `withCUDAStorageGradient` of every group in turn: `action` gets their gradients, in order. -/
-  withGradients {β : Type} (groups : Array (ParameterStorage α))
-      (gradients : LibTorch.Tape.SparseGradMap) (action : Array LibTorch.SomeBuffer → IO β) :
-      IO β :=
-    let rec /-- `withGradients` of a list, after the gradients of the array, held already. -/
-    go : List (ParameterStorage α) → Array LibTorch.SomeBuffer → IO β
-      | [], held => action held
-      | group :: rest, held =>
-          withCUDAStorageGradient group gradients fun gradient => go rest (held.push gradient)
-    go groups.toList #[]
 
 /-- Apply Adam using an already-computed sparse CUDA gradient map. -/
 def adamStepCUDA {α : Type} [Storage α] [TensorTransfer α]
@@ -405,6 +395,145 @@ end LibTorch.Buffer
 
 namespace Session
 
+/-- The batches of `values` that `entrywiseStepCUDA` updates together, as indices in order: buffers
+of one dtype on one device, each joining the first batch of its dtype and device that stays within
+`2 ^ 24` bytes with it, as `Buffer.meanUpdates` and `Buffer.adamSteps` group theirs; a larger
+buffer is a batch of its own. -/
+def flatBatches (values : Array LibTorch.Buffer) : Array (Array ℕ) := Id.run do
+  -- Each batch with its dtype, device and bytes, padded to 512-byte blocks as `flatten` does.
+  let mut batches : Array (LibTorch.DType × UInt32 × ℕ × Array ℕ) := #[]
+  for h : i in [0:values.size] do
+    let value := values[i]
+    let dtype := LibTorch.Buffer.dtype value
+    let bytes := (LibTorch.Buffer.size value).toNat * dtype.bytes
+    let padded := (bytes + 511) / 512 * 512
+    match batches.findIdx? fun (d, device, total, _) =>
+        d == dtype && device == value.device && total + padded ≤ 2 ^ 24 with
+    | some k => batches := batches.modify k fun (d, device, total, members) =>
+        (d, device, total + padded, members.push i)
+    | none => batches := batches.push (dtype, value.device, padded, #[i])
+  return batches.map (·.2.2.2)
+
+/--
+`rule.step` on device buffers at every position `k`: the value `values[k]`, the gradient argument
+`gradients[k]` and the state tensors `states[k]`, run in the batches of `flatBatches values`, each
+laid out as one flat buffer (`Buffer.flatten`), so the computation takes one launch per operation
+of the rule for each batch, whatever the number of positions. Each result is the new value, a
+buffer of its own (`Buffer.unflatten` with copies), and the new state tensors, views of the flat
+results that the next `flatten` reads where they are. The three arrays have one entry per position,
+and the value and gradient of a position the same size and dtype. `operation` names the caller in
+errors. The optimizer step of the eager CUDA trainer (`entrywiseStepCUDA`) and the update of one
+parameter list from another (`ParamList.update`) both run here.
+-/
+def entrywiseBatches {α : Type} (operation : String) (lanes : optim.Lanes α LibTorch.Buffer)
+    (rule : optim.Lanes.Rule α LibTorch.Buffer) (values gradients : Array LibTorch.Buffer)
+    (states : Array (Fin rule.slots → LibTorch.Buffer)) :
+    IO (Array (Option (LibTorch.Buffer × Array LibTorch.Buffer))) := do
+  unless gradients.size == values.size && states.size == values.size do
+    throw <| IO.userError s!"torch: internal argument count mismatch during {operation}"
+  let mut updates : Array (Option (LibTorch.Buffer × Array LibTorch.Buffer)) :=
+    Array.replicate values.size none
+  for batch in flatBatches values do
+    let pick {β : Type} (xs : Array β) : Array β := batch.filterMap (xs[·]?)
+    let batchValues := pick values
+    let some first := batchValues[0]? | continue
+    -- The flat buffers, the constants of the rule and its results live on the batch's device.
+    let (next, updated) ← LibTorch.withDevice first.device do
+      let flatStates : { flats : Array LibTorch.Buffer // flats.size = rule.slots } :=
+        ⟨Array.ofFn fun (j : Fin rule.slots) => LibTorch.Buffer.flatten ((pick states).map (· j)),
+          Array.size_ofFn⟩
+      let stateAt (j : Fin rule.slots) : LibTorch.Buffer :=
+        flatStates.1[j.val]'(by rw [flatStates.2]; exact j.isLt)
+      pure (rule.step lanes stateAt (LibTorch.Buffer.flatten batchValues)
+        (LibTorch.Buffer.flatten (pick gradients)))
+    -- A batch of one is not flattened: its new value is a buffer of its own already.
+    let newValues := if batchValues.size == 1 then #[updated]
+      else LibTorch.Buffer.unflatten updated batchValues true
+    let newStates := Array.ofFn fun (j : Fin rule.slots) =>
+      LibTorch.Buffer.unflatten (next j) batchValues false
+    let perParameter := (Array.range batch.size).filterMap fun position => do
+      pure ((← newValues[position]?), (← newStates.mapM (·[position]?)))
+    unless perParameter.size == batch.size && batchValues.size == batch.size do
+      throw <| IO.userError s!"torch: internal update count mismatch during {operation}"
+    for (k, update) in batch.zip perParameter do
+      updates := updates.set! k (some update)
+  pure updates
+
+/--
+One step of the entrywise rule `rule` (`optim.Lanes.Rule`) from a sparse CUDA gradient map:
+`rule.step` on device buffers (`optim.Lanes.buffer`), from every parameter's state tensors, value
+and gradient, which never leave the device. The parameters run in batches (`flatBatches`), each
+laid out as one flat buffer (`Buffer.flatten`), so a step takes one launch per operation of the
+rule for each batch, whatever the number of parameters, and an elementwise operation on the flat
+buffer computes at each parameter what it computes on that parameter alone. The new values are
+copied out (`Buffer.unflatten`) and the state tensors kept as parts of the flat results, which the
+next step reads where they are.
+
+A parameter read at several leaves of one recording is updated once, from the sum of their
+gradients. A parameter without state starts from `rule.slots` zero tensors; state kept for another
+rule is refused (`configRef`), and state kept for a leaf that is not a session parameter is
+dropped. The rule's learning rate must be finite and nonnegative, and `α` a native dtype with a
+pure conversion (`TensorTransfer.toFloatArray?`). Every check runs before any parameter changes,
+and the parameters and their state are stored together after every batch has been computed. A
+replaced buffer is not released explicitly: reference counting frees it once nothing holds it, so
+a history saved before the update (`OptimizerState.save`) keeps the tensors it holds.
+-/
+def entrywiseStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
+    (s : Session α) (configRef : IO.Ref (Option CUDAEntrywiseRule))
+    (stateRef : IO.Ref CUDAEntrywiseState) (rule : optim.Lanes.Rule α LibTorch.Buffer)
+    (grads : LibTorch.Tape.SparseGradMap) : IO Unit := do
+  let operation := s!"CUDA {rule.name}"
+  if !s.options.isCUDA then
+    throw <| IO.userError s!"torch: {operation} called on a non-CUDA eager session"
+  let some flatten := TensorTransfer.toFloatArray? (α := α)
+    | throw <| IO.userError s!"torch: {operation}: this scalar has no native dtype"
+  let toFloat (x : α) : Float := (flatten (s := []) (Tensor.scalar x)).get! 0
+  checkCUDALr operation (toFloat rule.lr)
+  let t0 ← s.cudaTape
+  let params ← s.paramsByLeaf.get
+  checkOptimizerInputs operation t0 params grads
+  let groups ← parameterStorages s
+  let currentValues := (← groups.mapM ParameterStorage.cudaValue).map (·.buffer)
+  let expected : CUDAEntrywiseRule := { name := rule.name, slots := rule.slots }
+  if let some actual ← configRef.get then
+    unless actual == expected do
+      throw <| IO.userError s!"torch: the CUDA optimizer history belongs to {actual.name}, not \
+        {rule.name}; initialize fresh optimizer state"
+  let lanes := optim.Lanes.buffer (α := α) toFloat
+  let state ← stateRef.get
+  -- Every parameter's state tensors, on its device: those kept, or zeros for a new parameter.
+  let mut states : Array (Fin rule.slots → LibTorch.Buffer) := #[]
+  for (group, value) in groups.zip currentValues do
+    if LibTorch.Buffer.dtype value == .encoded then
+      throw <| IO.userError s!"torch: {operation}: configured formats need typed optimizer state"
+    let kept : Array LibTorch.Buffer ← match state.get? group.id with
+      | some tensors => pure (tensors.map (LibTorch.Buffer.onDeviceOf value))
+      | none => LibTorch.withDevice value.device do
+        -- One zero buffer serves every slot: no operation writes into a buffer it is given.
+        pure (Array.replicate rule.slots (← LibTorch.Buffer.zerosLikeIO value))
+    if h : kept.size = rule.slots then
+      states := states.push fun i => kept[i.val]'(by rw [h]; exact i.isLt)
+    else
+      throw <| IO.userError s!"torch: {operation}: parameter leaf {group.id} holds {kept.size} \
+        state tensors, expected {rule.slots}"
+  let updates ← withStorageGradients groups grads fun gradients => do
+    for (group, gradient) in groups.zip gradients do
+      unless gradient.shape == group.parameter.shape do
+        throw <| IO.userError s!"torch: internal grad shape mismatch during {operation}"
+    entrywiseBatches operation lanes rule currentValues (gradients.map (·.buffer)) states
+  -- Every batch has been computed: the parameters and their state change together.
+  let mut state := state
+  for (group, update) in groups.zip updates do
+    let some (value, tensors) := update
+      | throw <| IO.userError s!"torch: internal missing update during {operation}"
+    group.parameter.setCUDA { shape := group.parameter.shape, buffer := value }
+    state := state.insert group.id tensors
+  for (id, _) in state.toList do
+    unless params.contains id do
+      state := state.erase id
+  configRef.set (some expected)
+  stateRef.set state
+
 /-- Momentum buffers of CUDA Muon, by parameter leaf. -/
 abbrev CUDAMuonState := Std.HashMap Nat LibTorch.Buffer
 
@@ -415,21 +544,26 @@ def scalarOfFloat {α : Type} [Storage α] [TensorTransfer α] (x : Float) : IO 
 /--
 `optim.Muon.newtonSchulz` on the device: normalize `x`, then `config.steps` iterations of
 `optim.Muon.rowStep` when `m ≤ n` and of `optim.Muon.columnStep` otherwise, with the same
-operations in the same order and the scalars computed in `α`. The device sums the squared norm and
-the products in its own order; the products are the reproducible product when the process selects
-it (`LibTorch.getReproducibleMatmul`), read once. With the reproducible product, an `x` of binary16,
-bfloat16 or encoded words is an error before anything runs (`LibTorch.checkReproducibleProduct`).
+operations in the same order. The device sums the squared norm and the products in its own order;
+the products are the reproducible product when the process selects it
+(`LibTorch.getReproducibleMatmul`), read once. The normalization stays on the device: the
+factor `1 / (√(Σ x²) + ε)` is one entry, its root, sum and quotient each one operation in the
+dtype, and it multiplies every entry, so nothing is read back to the host. The coefficients and
+`ε` are the configuration's values in `α`, converted with `TensorTransfer.toFloat`. With the
+reproducible product, an `x` of binary16, bfloat16 or encoded words is an error before anything
+runs (`LibTorch.checkReproducibleProduct`).
 -/
-def newtonSchulzCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
+def newtonSchulzCUDA {α : Type} [Storage α] [TensorTransfer α]
     (config : optim.Muon.NewtonSchulz.Config α) (x : LibTorch.Buffer) (m n : ℕ) :
     IO LibTorch.Buffer := do
   let reproducible ← LibTorch.getReproducibleMatmul
   IO.ofExcept (LibTorch.checkReproducibleProduct "Muon" reproducible [x])
-  let normSquared ← scalarOfFloat (α := α) ((← LibTorch.Buffer.toFloatArrayIO
-    (LibTorch.Buffer.reduceSum
-      (LibTorch.Buffer.mul x x)))[0]?.getD 0)
-  let factor ← TensorTransfer.toFloat (α := α)
-    (1 / (MathFunctions.sqrt normSquared + config.eps))
+  let dtype := LibTorch.Buffer.dtype x
+  let one (value : Float) : LibTorch.Buffer := LibTorch.Buffer.full 1 value dtype
+  let normSquared := LibTorch.Buffer.reduceSum (LibTorch.Buffer.mul x x)
+  let factor := LibTorch.Buffer.div (one 1) (LibTorch.Buffer.add
+    (LibTorch.Buffer.sqrt normSquared) (one (← TensorTransfer.toFloat (α := α) config.eps)))
+  let size := (m * n : ℕ)
   let a ← TensorTransfer.toFloat (α := α) config.a
   let b ← TensorTransfer.toFloat (α := α) config.b
   let c ← TensorTransfer.toFloat (α := α) config.c
@@ -440,7 +574,7 @@ def newtonSchulzCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     LibTorch.Buffer.add (LibTorch.Buffer.scale gram b)
       (LibTorch.Buffer.scale
         (LibTorch.Buffer.bmm reproducible gram gram 1 k k k) c)
-  let mut y := LibTorch.Buffer.scale x factor
+  let mut y := LibTorch.Buffer.mul x (LibTorch.Buffer.broadcastTo factor #[1] #[size] #[1])
   for _ in [0:config.steps] do
     let ay := LibTorch.Buffer.scale y a
     if m ≤ n then
@@ -554,20 +688,19 @@ def identityCUDA (k : ℕ) (dtype : LibTorch.DType) : IO Buffer :=
 /-- `TorchLean.optim.SOAP.refreshBasis` on the device: the columns of `basis` in the order of the
 estimated eigenvalues of `statistic`, largest first, then the orthogonal factor of `statistic ·
 basis`, by the reproducible product when `reproducible`. The estimates are summed and compared in
-`α`, as the specification does. Returns the new basis and the order. -/
-def soapRefreshCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α] (reproducible : Bool)
-    (statistic basis : Buffer) (k : ℕ) : IO (Buffer × Array Nat) := do
+`α`, as the specification does, by `Buffer.eigenOrder`, which reads nothing on the host; `α` must
+be binary32 or binary64 (`TensorTransfer.dtype?`), as every scalar whose buffers the QR
+factorization takes is. Returns the new basis and the order, as a device buffer of indices. -/
+def soapRefreshCUDA {α : Type} [Storage α] [TensorTransfer α] (reproducible : Bool)
+    (statistic basis : Buffer) (k : ℕ) : IO (Buffer × Buffer) := do
   let ku := k.toUInt32
   let product := Buffer.bmm reproducible statistic basis 1 ku ku ku
-  let entries ← (Buffer.mul basis product).toFloatArrayIO
-  let terms ← TensorTransfer.ofFloatTensor (α := α) (s := [k * k])
-    (Tensor.ofFn fun e => entries[e.val]!)
-  let estimates : Array α := (Array.range k).map fun j => (List.range k).foldl (fun acc i =>
-    acc + (if h : i * k + j < k * k then terms.getScalar ⟨i * k + j, h⟩ else 0)) 0
-  let estimate (j : ℕ) : α := estimates[j]?.getD 0
-  let order := ((List.range k).mergeSort fun i j =>
-    !Context.isGreater (estimate j) (estimate i)).toArray
-  let columns := Buffer.reindex product ku ku (Array.range k) order
+  let wide ← match TensorTransfer.dtype? (α := α) with
+    | some .float64 => pure true
+    | some .float32 => pure false
+    | _ => throw <| IO.userError "torch: CUDA SOAP: the bases' eigenvalue estimates are summed \
+        and compared in the scalar, which must be binary32 or binary64"
+  let (order, columns) := Buffer.eigenOrder basis product ku wide
   pure (Buffer.householderQ columns ku, order)
 
 end Soap
@@ -724,7 +857,7 @@ def soapStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
             firstMoment, secondMoment, stepCount := st.stepCount + 1
             powers := (← TensorTransfer.toFloat (α := α) first,
               ← TensorTransfer.toFloat (α := α) second) }
-          -- The refresh reads the device and can fail: the parameter is stored after it.
+          -- The refresh can fail: the parameter is stored after it.
           let next ←
             if next.stepCount % preconditionFrequency == 0 then refresh next else pure next
           p.setCUDA { shape := p.shape, buffer := decayed }
@@ -736,9 +869,9 @@ def soapStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     stateRef.set state
 
 /-- The history the device optimizers keep between steps for the parameters of one session:
-Adam's and AdamW's configuration and moments, Muon's momentum buffers and SOAP's state, each by
-the first leaf of a parameter in the session's recordings. One history belongs to one list of
-parameters recorded in one order. -/
+Adam's and AdamW's configuration and moments, Muon's momentum buffers, SOAP's state, and the rule
+and state tensors of an entrywise optimizer, each by the first leaf of a parameter in the session's
+recordings. One history belongs to one list of parameters recorded in one order. -/
 structure OptimizerState where
   /-- The configuration Adam's or AdamW's moments were made under (`bindAdamConfig`). -/
   adamConfig : IO.Ref (Option CUDAAdamConfig)
@@ -748,13 +881,19 @@ structure OptimizerState where
   muon : IO.Ref CUDAMuonState
   /-- SOAP's moments, statistics and bases. -/
   soap : IO.Ref CUDASOAPState
+  /-- The entrywise rule whose state tensors `entrywise` holds (`entrywiseStepCUDA`). -/
+  entrywiseRule : IO.Ref (Option CUDAEntrywiseRule)
+  /-- The state tensors of an entrywise rule: momentum buffers, accumulators and averages. -/
+  entrywise : IO.Ref CUDAEntrywiseState
 
 /-- An empty history: the state before the first update. -/
 def OptimizerState.create : IO OptimizerState :=
   return { adamConfig := ← IO.mkRef none
            adam := ← IO.mkRef Std.HashMap.emptyWithCapacity
            muon := ← IO.mkRef Std.HashMap.emptyWithCapacity
-           soap := ← IO.mkRef Std.HashMap.emptyWithCapacity }
+           soap := ← IO.mkRef Std.HashMap.emptyWithCapacity
+           entrywiseRule := ← IO.mkRef none
+           entrywise := ← IO.mkRef Std.HashMap.emptyWithCapacity }
 
 /-- The action that puts the history back as it is now. The updates replace the entries of the
 maps and neither write into nor release the buffers they held (`applyAdamUpdateCUDA`), so the saved
@@ -765,11 +904,15 @@ def OptimizerState.save (history : OptimizerState) : IO (IO Unit) := do
   let adam ← history.adam.get
   let muon ← history.muon.get
   let soap ← history.soap.get
+  let entrywiseRule ← history.entrywiseRule.get
+  let entrywise ← history.entrywise.get
   pure do
     history.adamConfig.set adamConfig
     history.adam.set adam
     history.muon.set muon
     history.soap.set soap
+    history.entrywiseRule.set entrywiseRule
+    history.entrywise.set entrywise
 
 /-! ## The history as checkpoint blocks -/
 
@@ -801,7 +944,9 @@ what it holds:
   powers, and the two moment buffers;
 * `3`: one parameter's Muon momentum buffer;
 * `4`: one parameter's SOAP state: its slot, step count, the bits of both powers, whether it has
-  statistics and bases, and its buffers in field order.
+  statistics and bases, and its buffers in field order;
+* `5`: the entrywise rule: its number of state tensors, with its name in UTF-8 as the one blob;
+* `6`: one parameter's entrywise state tensors: its slot, and the tensors in the rule's order.
 
 Every buffer's dtype code follows the other words of its block, and its bytes are a blob.
 -/
@@ -836,6 +981,10 @@ def blocks (history : OptimizerState) (schema : Checkpoint.Schema) :
     | _, _, _, _ =>
       throw <| IO.userError s!"optimizer checkpoint: SOAP state of parameter {id} has some of \
         its statistics and bases and not the others"
+  if let some rule ← history.entrywiseRule.get then
+    out := out.push { words := [5, rule.slots], blobs := [rule.name.toUTF8] }
+  for (id, tensors) in bySlot (← history.entrywise.get) do
+    out := out.push <| ← pack [6, id] tensors.toList
   pure out.toList
 
 /--
@@ -846,10 +995,13 @@ and appear once per optimizer; an optimizer that has state has it for every
 slot that owns state; every buffer must have the dtype `dtype`, every moment its parameter's
 size, and SOAP's statistics and bases, which a matrix parameter has and no other, the sizes of
 its sides; every word that holds the bits of a scalar must fit in 64 bits; and Adam's
-configuration must be valid and, when the history already has one, equal to it. The settings of
-Muon and SOAP are not in the blocks and are not compared. When a check fails, the history is left
-unchanged and the buffers made so far are released. On success, the buffers the history held
-before are released.
+configuration must be valid and, when the history already has one, equal to it. An entrywise
+rule's block must come before its state tensors, which every slot that owns state has in the
+rule's number, each of its parameter's size, and when the history already has a rule the
+checkpoint's must be the same. The settings of Muon, SOAP and the entrywise rules are not in the
+blocks and are not compared. When a check fails, the history is left unchanged and the buffers
+made so far are released. On success, the buffers the history held before are released, apart
+from the entrywise state tensors, which reference counting frees.
 -/
 def install (history : OptimizerState) (schema : Checkpoint.Schema) (dtype : LibTorch.DType)
     (blocks : List Checkpoint.Block) : IO Unit := do
@@ -885,6 +1037,8 @@ def install (history : OptimizerState) (schema : Checkpoint.Schema) (dtype : Lib
     let mut adam : CUDAAdamState := Std.HashMap.emptyWithCapacity
     let mut muon : CUDAMuonState := Std.HashMap.emptyWithCapacity
     let mut soap : CUDASOAPState := Std.HashMap.emptyWithCapacity
+    let mut rule? : Option CUDAEntrywiseRule := none
+    let mut entrywise : CUDAEntrywiseState := Std.HashMap.emptyWithCapacity
     let mut layout := false
     for block in blocks do
       match block.words with
@@ -947,9 +1101,28 @@ def install (history : OptimizerState) (schema : Checkpoint.Schema) (dtype : Lib
                   leftBasis := none, rightBasis := none, stepCount, powers }
           | _ => refuse s!"parameter {id} needs two SOAP moments"
         | _, _ => refuse s!"parameter {id} is no matrix and has SOAP statistics"
+      | [5, slots] =>
+        let name ← match block.blobs with
+          | [bytes] => match String.fromUTF8? bytes with
+            | some name => pure name
+            | none => refuse "an entrywise rule whose name is not UTF-8"
+          | _ => refuse "an entrywise rule needs its name and nothing else"
+        let rule : CUDAEntrywiseRule := { name, slots }
+        if let some expected ← history.entrywiseRule.get then
+          unless rule == expected do
+            refuse "the checkpoint belongs to a different optimizer"
+        if rule?.isSome then refuse "two entrywise rules"
+        rule? := some rule
+      | 6 :: id :: codes =>
+        if entrywise.contains id then refuse s!"duplicate parameter slot {id}"
+        let some rule := rule? | refuse "entrywise state tensors without their rule"
+        let size := Shape.size (← shapeOf id)
+        let tensors ← upload id codes block.blobs (List.replicate rule.slots size)
+        entrywise := entrywise.insert id tensors.toArray
       | _ => refuse "a block that is no optimizer state"
     unless layout do refuse "the checkpoint does not say its parameter layout"
-    for (name, count) in [("Adam", adam.size), ("Muon", muon.size), ("SOAP", soap.size)] do
+    for (name, count) in [("Adam", adam.size), ("Muon", muon.size), ("SOAP", soap.size),
+        ("entrywise", entrywise.size)] do
       unless count == 0 || count == schema.optimizerStateCount do
         refuse s!"{name} state for {count} parameters of {schema.optimizerStateCount}"
     let previous ← history.adam.get
@@ -959,6 +1132,8 @@ def install (history : OptimizerState) (schema : Checkpoint.Schema) (dtype : Lib
     history.adamConfig.set config?
     history.muon.set muon
     history.soap.set soap
+    history.entrywiseRule.set rule?
+    history.entrywise.set entrywise
     releaseAdam previous
     for (_, buffer) in previousMuon.toList do LibTorch.Buffer.release buffer
     for (_, entry) in previousSoap.toList do

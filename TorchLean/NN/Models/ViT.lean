@@ -81,6 +81,11 @@ structure ViT.EncoderConfig (d : Nat) where
   attentionInputBias : Bool := false
   /-- Classifier readout, where `cls` also makes the encoder prepend a learned class token. -/
   pooling : ViT.Pooling := .mean
+  /-- Feed-forward activation of every block (`hidden_act`). -/
+  activation : Activation.Kind := .geluTanh
+  /-- The epsilon of every LayerNorm, in the blocks and at the end (`layer_norm_eps`), by
+  default `normalizationEpsilon` (`1e-5`). Must be positive. -/
+  normEpsilon : Rat := normalizationEpsilon
 
 /-- Configuration for a vision Transformer classifier. -/
 structure ViT.Config (d : Nat) extends ViT.EncoderConfig d where
@@ -94,13 +99,14 @@ def layer {d : Nat} (config : ViT.EncoderConfig d) : TransformerEncoderLayer.Con
   { headCount := config.headCount
     headWidth := config.headWidth
     feedForwardWidth := config.feedForwardWidth
-    activation := .geluTanh
+    activation := config.activation
     dropout? := config.dropout?
     attentionDropout? := config.attentionDropout?
     feedForwardDropout? := config.feedForwardDropout?
     attentionInputBias := config.attentionInputBias
     normalizeFirst := true
-    attentionOutputBias := true }
+    attentionOutputBias := true
+    normEpsilon := config.normEpsilon }
 
 /-- Validate patch extraction and the complete Transformer template before allocating parameters. -/
 def validate {d : Nat} (config : ViT.EncoderConfig d)
@@ -208,31 +214,32 @@ def patchesToTokens {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape
           return (by
             simpa [middle, ViT.EncoderConfig.patchTokenShape] using tokens)) }
 
-/-- Prepend one trainable class token, initialized to zeros and shared across `batchShape`. -/
+/-- Prepend one trainable class token, initialized to zeros and shared across `batchShape`: the
+token broadcast over `batchShape` (`Op.broadcast`) and one `Op.cat` along the token axis
+(`functional.catAfter`), each over the whole batch. -/
 def prependClassToken {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := []) :
     Sequential
       (config.patchTokenShape batchShape)
       (batchShape ++ [1 + config.patchCount, config.patchEmbedding.outChannels]) :=
-  let tokenShape : Shape := [1, config.patchEmbedding.outChannels]
-  let core : Sequential
-      [config.patchCount, config.patchEmbedding.outChannels]
-      [1 + config.patchCount, config.patchEmbedding.outChannels] :=
-    nn.Sequential.fromLayer
-      { kind := "ViT.ClassToken"
-        stateShapes := [tokenShape]
-        init := .cons (.scheme .zeros) .nil
-        forward := fun _ {α} _ _ =>
-          fun {m} _ _ =>
-            fun classToken x =>
-              (show m (Ops.Ref
-                  (m := m) (α := α)
-                  [1 + config.patchCount, config.patchEmbedding.outChannels]) from do
-              let result ← Ops.apply (m := m) (α := α)
-                  (.cat (s := .dim 0 _) ⟨0, by simp⟩ [_, _]) (classToken, x, ())
-              return result) }
-  by
-      simpa only [ViT.EncoderConfig.patchTokenShape] using
-      nn.mapLeading batchShape core
+  let width := config.patchEmbedding.outChannels
+  let tokenShape : Shape := [1, width]
+  nn.Sequential.fromLayer
+    { kind := "ViT.ClassToken"
+      stateShapes := [tokenShape]
+      init := .cons (.scheme .zeros) .nil
+      forward := fun _ {α} _ _ =>
+        fun {m} _ _ =>
+          fun classToken x =>
+            (show m (Ops.Ref (m := m) (α := α) (batchShape ++ [1 + config.patchCount, width])) from
+            do
+            let toBatch := Shape.canBroadcastTo_concat_right batchShape tokenShape
+            let tokens : Ops.Ref (m := m) (α := α) (batchShape ++ Shape.dim 1 [width]) ←
+              Ops.apply (m := m) (α := α)
+                (.broadcast (s := tokenShape) (t := batchShape ++ tokenShape) toBatch.dims
+                  toBatch.broadcastDims) (classToken, ())
+            let patches : Ops.Ref (m := m) (α := α)
+                (batchShape ++ Shape.dim config.patchCount [width]) := x
+            functional.catAfter (m := m) (α := α) tokens patches) }
 
 /-- Implementation layer that moves the embedding width before the token axis. -/
 def tokensToChannels {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := []) :
@@ -274,7 +281,9 @@ def meanTokens {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := [
     simpa only [hSpatialShape] using builtPool
   pure (nn.compose![tokensToChannels config batchShape, pool])
 
-/-- Implementation layer for class-token classification. -/
+/-- Implementation layer for class-token classification: the first token of every sequence, one
+`Op.slice` of the token axis (`functional.narrowAfter`) and one `Op.reshape`, each over the whole
+batch. -/
 def firstToken {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := []) :
     Sequential (config.outputShape batchShape)
       (batchShape ++ [config.patchEmbedding.outChannels]) :=
@@ -285,33 +294,23 @@ def firstToken {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := [
       "ViT.FirstToken"
       "ViT.FirstToken: sequence length must be positive"
   else
-    let core : Sequential
-        [config.sequenceLength, config.patchEmbedding.outChannels]
-        [config.patchEmbedding.outChannels] :=
-      nn.Sequential.fromLayer
-        { kind := "ViT.FirstToken"
-          stateShapes := []
-          init := .nil
-          forward := fun _ {α} _ _ =>
-            fun {m} _ _ =>
-            fun x =>
-              (show m (Ops.Ref
-                  (m := m) (α := α) [config.patchEmbedding.outChannels]) from do
-                have hOne : 0 + 1 ≤ config.sequenceLength := by
-                  simpa using Nat.one_le_iff_ne_zero.mpr hSequence
-                let row ←
-                    (Ops.Ref.cast
-                      (Shape.slice_singleton (.dim _ _) ⟨0, by simp⟩ 0 1) <$>
-                      Ops.apply (m := m) (α := α)
-                        (.slice (s := .dim _ _) [⟨0, by simp⟩] [0] [0 + 1] [1]
-                          (Shape.sliceValid_singleton _ ⟨0, by simp⟩ 0 1 hOne)) (x, ()))
-                Ops.apply (m := m) (α := α)
-                    (.reshape (s := [1, config.patchEmbedding.outChannels])
-                      (t := [config.patchEmbedding.outChannels]) (by simp))
-                    (row, ())) }
-    by
-      simpa only [ViT.EncoderConfig.outputShape] using
-        nn.mapLeading batchShape core
+    let width := config.patchEmbedding.outChannels
+    have hOne : 0 + 1 ≤ config.sequenceLength := by
+      simpa using Nat.one_le_iff_ne_zero.mpr hSequence
+    nn.Sequential.fromLayer
+      { kind := "ViT.FirstToken"
+        stateShapes := []
+        init := .nil
+        forward := fun _ {α} _ _ =>
+          fun {m} _ _ =>
+          fun x =>
+            (show m (Ops.Ref (m := m) (α := α) (batchShape ++ [width])) from do
+              let row ← functional.narrowAfter (m := m) (α := α) (lead := batchShape)
+                  (tail := [width]) (n := config.sequenceLength) x 0 1 hOne
+              Ops.apply (m := m) (α := α)
+                  (.reshape (s := batchShape ++ Shape.dim 1 [width]) (t := batchShape ++ [width])
+                    (by simp [Shape.size_append, Shape.dim]))
+                  (row, ())) }
 
 end ViT
 
@@ -358,7 +357,7 @@ def vitEncoder {d : Nat} (config : ViT.EncoderConfig d) (batchShape : Shape := [
         simpa only [ViT.EncoderConfig.outputShape] using builtEncoder
       let builtNormalization ←
         layerNorm (batchShape ++ [config.sequenceLength])
-          (normalized := [config.patchEmbedding.outChannels])
+          (normalized := [config.patchEmbedding.outChannels]) (eps := config.normEpsilon)
       let normalization : Sequential
           (config.outputShape batchShape) (config.outputShape batchShape) := by
         simpa [ViT.EncoderConfig.outputShape] using

@@ -284,6 +284,24 @@ def testFortranOrder : IO Unit := do
   for i in [0:6] do
     expect s!"fortran element {i}" ((d.values[i]!).toBits == (cOrder[i]!).toBits)
 
+/-- The integer dtypes NumPy writes for indices and labels decode to the `Float` of each value:
+`<i8` and `<i4` in two's complement (`-100`, PyTorch's ignore index, stays `-100`, and an `<i8`
+of `2 ^ 53 + 1` rounds to `2 ^ 53`), `|u1` unsigned. -/
+def testIntegers : IO Unit := do
+  let cases : Array (String × Nat × Array Int) :=
+    #[("<i8", 8, #[0, 1, -1, -100, 2 ^ 31, -(2 ^ 62), 2 ^ 53 + 1]),
+      ("<i4", 4, #[0, 7, -1, -100, 2 ^ 31 - 1, -(2 ^ 31)]),
+      ("|u1", 1, #[0, 1, 200, 255])]
+  for (descr, width, values) in cases do
+    let mut ba := header descr [values.size] false
+    for v in values do
+      ba := Bytes.pushWordLE ba width (v % (2 ^ (8 * width) : Int)).toNat
+    match parse "t" ba with
+    | .error e => throw <| IO.userError s!"npy {descr}: {e}"
+    | .ok d =>
+      for (got, want) in d.values.data.zip values do
+        expect s!"npy {descr}: {want}" (got == Float.ofInt want)
+
 /-- Malformed and unsupported files are rejected rather than silently decoded. -/
 def testRejections : IO Unit := do
   let good := buildF8 [4, 4]
@@ -291,7 +309,7 @@ def testRejections : IO Unit := do
   expect "rejects truncated payload" ((errorOf (parse "t" (good.extract 0 (good.size - 8)))).isSome)
   expect "rejects truncated blocks"
     ((errorOf (parseBlocks "t" (good.extract 0 (good.size - 8)))).isSome)
-  expect "rejects unsupported dtype" ((errorOf (parse "t" (header "<i4" [4] false))).isSome)
+  expect "rejects unsupported dtype" ((errorOf (parse "t" (header "<c8" [4] false))).isSome)
   expect "rejects fortran order for blocks"
     ((errorOf (parseBlocks "t" (header "<f8" [2, 2] true))).isSome)
   expect "rejects scalar shape for blocks" ((errorOf (parseBlocks "t" (buildF8 []))).isSome)
@@ -413,6 +431,7 @@ def run : IO Unit := do
   testParallelismAgrees
   testConcurrentDeterminism
   testFortranOrder
+  testIntegers
   testRejections
   testHeaderSpellings
   testFileReaders fixtureDirectory

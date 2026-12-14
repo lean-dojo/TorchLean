@@ -20,9 +20,10 @@ public import TorchLeanExamples.Models.Classical.Fit
 `MBConvNet.Config.mobileNetV2` and `MBConvNet.Config.efficientNetB0` (`nn.mbconvNet`) and
 `DenseNet.Config.denseNet` (`nn.denseNet`) on `3 × 32 × 32` images, their channel counts divided
 by 8 so each trains in seconds on CUDA. They train in batch-norm's training mode on one batch of
-`batchSize` images, so each model reads `[batchSize, 3, 32, 32]` and the classes are axis 1 of the
-logits. The task is the synthetic one of `Vision.Classic`: class 0 bright in the left half, class 1
-in the right half. Each model trains with Adam on the cross-entropy.
+`--batch-size` images (default 8): each model is built at that batch, reads `[batch, 3, 32, 32]`,
+and the classes are axis 1 of the logits. The task is the synthetic one of `Vision.Classic`: class
+0 bright in the left half, class 1 in the right half. Each model trains with Adam on the
+cross-entropy.
 -/
 
 @[expose] public section
@@ -30,17 +31,11 @@ in the right half. Each model trains with Adam on the cross-entropy.
 namespace TorchLeanExamples.Models.Vision.Efficient
 open TorchLean
 
-/-- Images in the batch. -/
-def batchSize : Nat := 8
-
-/-- The input of each model. -/
-abbrev inputShape : Shape := [batchSize, 3, 32, 32]
-
-/-- The logits of each model. -/
-abbrev outputShape : Shape := [batchSize, 2]
+/-- Images in the batch when `--batch-size` is not given. -/
+def defaultBatchSize : Nat := 8
 
 /-- One batch of `count` images in `Classic.samples`' pattern, alternating classes 0 and 1. -/
-def batch (count : Nat := batchSize) :
+def batch (count : Nat) :
     Array (Sample.Supervised Float [count, 3, 32, 32] [count, 2]) :=
   #[{ input := Tensor.ofCoordFn fun (⟨n, _⟩, ⟨c, _⟩, ⟨i, _⟩, ⟨j, _⟩, _) =>
         let bright := if (j < 16) == (n % 2 == 0) then 1.0 else 0.0
@@ -61,39 +56,32 @@ abbrev efficientNetB0 : nn.MBConvNet.Config :=
 abbrev denseNet121 : nn.DenseNet.Config :=
   nn.DenseNet.Config.denseNet (spatial := [32, 32]) (classCount := 2) (widthDivisor := 8)
 
-/-- The trainer of `model` with the cross-entropy over the class axis. -/
-def trainer (model : nn.Builder (nn.Sequential inputShape outputShape))
-    (runtime : Trainer.RunConfig) : TorchLean.Trainer inputShape outputShape :=
-  Trainer.create model { runtime with objective := .crossEntropy 1 }
-
-/-- The `nn.mbconvNet` trainer of `mobileNetV2`. -/
-def mobileNetV2Trainer : Trainer.RunConfig → TorchLean.Trainer inputShape outputShape :=
-  trainer (nn.mbconvNet mobileNetV2 [batchSize])
-
-/-- The `nn.mbconvNet` trainer of `efficientNetB0`. -/
-def efficientNetB0Trainer : Trainer.RunConfig → TorchLean.Trainer inputShape outputShape :=
-  trainer (nn.mbconvNet efficientNetB0 [batchSize])
-
-/-- The `nn.denseNet` trainer of `denseNet121`. -/
-def denseNetTrainer : Trainer.RunConfig → TorchLean.Trainer inputShape outputShape :=
-  trainer (nn.denseNet denseNet121 [batchSize])
+/-- A model of the commands at a batch of `count` images. -/
+abbrev Model : Type 1 :=
+  (count : Nat) → nn.Builder (nn.Sequential [count, 3, 32, 32] [count, 2])
 
 /-- Default run settings: Adam at rate `0.01`. -/
 def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.01 } }
 
+/-- Read `--batch-size` (default `defaultBatchSize`), then train `model` at that batch for 30
+full-batch steps on one batch of that many images with the cross-entropy over the class axis. -/
+def run (name : String) (model : Model) (args : List String) : IO Unit := do
+  let (count, rest) ← CLI.orThrow name <|
+    CLI.takePositiveNatFlag args name "batch-size" (default := defaultBatchSize)
+  Models.Classical.Fit.main name runConfig 30
+    (fun runtime => Trainer.create (model count) { runtime with objective := .crossEntropy 1 })
+    (batch count) rest (trainingLoss := true)
+
 /-- Train the narrow MobileNetV2 for 30 steps. -/
 def mainMobileNetV2 (args : List String) : IO Unit :=
-  Models.Classical.Fit.main "mobilenetv2" runConfig 30 mobileNetV2Trainer (batch) args
-    (trainingLoss := true)
+  run "mobilenetv2" (fun count => nn.mbconvNet mobileNetV2 [count]) args
 
 /-- Train the narrow EfficientNet-B0 for 30 steps. -/
 def mainEfficientNetB0 (args : List String) : IO Unit :=
-  Models.Classical.Fit.main "efficientnetb0" runConfig 30 efficientNetB0Trainer
-    (batch) args (trainingLoss := true)
+  run "efficientnetb0" (fun count => nn.mbconvNet efficientNetB0 [count]) args
 
 /-- Train the narrow DenseNet-121 for 30 steps. -/
 def mainDenseNet121 (args : List String) : IO Unit :=
-  Models.Classical.Fit.main "densenet121" runConfig 30 denseNetTrainer (batch) args
-    (trainingLoss := true)
+  run "densenet121" (fun count => nn.denseNet denseNet121 [count]) args
 
 end TorchLeanExamples.Models.Vision.Efficient

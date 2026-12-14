@@ -271,11 +271,11 @@ def ffiGood : String := "{\"artifact\": {
   \"nodes\": [
     {\"input\": {\"index\": 0,
        \"port\": {\"value\": [1, 4]}}},
-    {\"op\": {\"record\": {\"version\": 20,
+    {\"op\": {\"record\": {\"version\": 21,
        \"tag\": \"relu\",
        \"fields\": [{\"shape\": [1, 4]}]},
      \"inputs\": [[0, 0]]}},
-    {\"op\": {\"record\": {\"version\": 20,
+    {\"op\": {\"record\": {\"version\": 21,
        \"tag\": \"reduce\",
        \"fields\": [{\"shape\": [1, 4]}, {\"nat\": 0},
          {\"nats\": [0, 1]}, {\"bool\": false},
@@ -562,22 +562,33 @@ parameters.
 ## ONNX Import
 
 The module `torchlean.onnx` of {srcDir "python/torchlean"}[`python/torchlean`] lowers a
-conservative static-shape ONNX fragment. It handles elementwise operations with the broadcasting
-of their ONNX version, vector and broadcast matmul, reductions, softmax, reshape and flatten,
-concat, transposes, `Gemm`, inference BatchNorm, and convolution with groups, dilation, stride,
-explicit asymmetric padding and any batch. It writes a typed artifact of format `torchlean.ir`:
-each operator is the codec record of a registered operator, every step has the floating element
-type of the ONNX value it computes, and each initializer the graph reads as data is a constant
-holding its own words. A graph input with an initializer default is refused, as the artifact has no
-default values, unless `--bind-defaults` binds it to its default. The format name, the record
-version, the operator codes and the JSON of each element type come from the op table. Lean decodes
-the artifact with `TorchLean.IR.Artifact.ofJson`, checks it and builds its constants with
-`TorchLean.IR.Artifact.load`, and runs it in those element types with `TorchLean.IR.Program.eval`.
+static-shape ONNX fragment. It works like the StableHLO importer: each ONNX
+operator becomes the `jax.lax` calls that its schema specifies, following the function body where
+the schema gives one (`LayerNormalization`, `Softmax`, `Gelu`), and the Jaxpr importer lowers the
+trace, so one table maps every primitive to the registered operators of the IR. Values that depend
+on no graph input and no parameter are computed at import: for the given input shapes, the shape
+arithmetic that exporters write (`Shape`, `ConstantOfShape`, `Range`, `Expand`, a `Reshape` to a
+computed shape, `Gather` and `Slice` of shapes) folds to constants. An operator without a rule, an
+operator of another domain, an unimplemented attribute and a shape that depends on the data are
+refused by name with the operator's opset, never approximated.
+
+The graph's floating initializers that its nodes read as data become inputs of the program, listed
+under `"state"` with their roles (BatchNorm's running statistics are buffers, every other one is
+trainable). `TorchLean.IR.Imported.ofDocument` reads the document as a graph whose inputs are the
+data inputs followed by that state, and `Imported.layer` makes it an `nn.Layer` whose forward
+replays the graph through the `Ops` interpreter it runs under: on an eager CPU or CUDA session every
+node is recorded on the tape, so the imported model trains with `Trainer.create` and any of the
+session's optimizers. An ONNX export of torchvision's ResNet-18 trained this way on CIFAR-10
+batches on CUDA gives the losses of PyTorch training the same network from the same weights to
+within `3e-5` over the first ten updates, and by up to `0.059` over 100, a gap we haven't traced
+(`docs/ONNX.md` has the measurements).
 
 ONNX protobuf parsing and shape inference therefore stay outside Lean, and Lean checks the smaller
 artifact it receives: every record decodes, every input reads a port it accepts, and every word
-lies in its type. A checked artifact holds the model's weights exactly as the file stores them,
-which doesn't establish that they are the intended ones.
+lies in its type. Nothing proves that the program computes what the ONNX graph computes, and the
+comparisons with onnxruntime and the exporting framework cover the inputs they ran on. A checked
+artifact holds the model's weights exactly as the file stores them, which doesn't establish that
+they are the intended ones.
 
 # Native FFI And Memory Ownership
 

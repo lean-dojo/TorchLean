@@ -37,15 +37,16 @@ constructor: either one call of a PyTorch function on its inputs in port order w
 as keywords, or the operator's own formula (the stable sigmoid, SiLU and softplus, both GELU
 formulas, `mulDiv` and its tangent, layouts, normalizations, masked softmax, selections).
 
-SiLU and GELU return their limits, `+∞` at `+∞` and `-0` at `-∞`, and evaluate their formula at
-zero there, so that no autograd slope is a NaN. The emitted slope at `-∞` is then `+0`, where the
-operator's derivative is `-0`. Softplus at `beta = 0` takes its value from a detached formula, so
-its slope there is the operator's `0`. At an infinite `beta` its slope is a NaN, where the
-operator's is the sigmoid of `x * beta`. Autograd divides the cotangent `g` by `beta` first, so the
-gradient is infinite where that quotient overflows: in binary64 at `x = 0`, `beta = 1/2` and
-`g = 2^1023` it is `+∞` and the operator's pullback is `2^1022`, and at `x = 1` and `g = 1` it is
-infinite at every `0 < |beta| ≤ 2^-1024`. Boolean outputs stay Boolean and index outputs are
-`torch.long` tensors, as PyTorch returns them.
+SiLU and GELU take their formulas at the infinities too, as the operators do: `+∞` at `+∞` and a NaN
+at `-∞`. Autograd's slope there is a NaN, as the operators' pullbacks give, except for the tanh
+GELU, whose pullback (`Activation.geluTanhDeriv`) drops the second term where the squared reciprocal
+cosh is zero and gives `1` at `+∞` and `+0` at `-∞`. Softplus at `beta = 0` takes its value from a
+detached formula, so its slope there is the operator's `0`. At an infinite `beta` its slope is a
+NaN, where the operator's is the sigmoid of `x * beta`. Autograd divides the cotangent `g` by `beta`
+first, so the gradient is infinite where that quotient overflows: in binary64 at `x = 0`,
+`beta = 1/2` and `g = 2^1023` it is `+∞` and the operator's pullback is `2^1022`, and at `x = 1`
+and `g = 1` it is infinite at every `0 < |beta| ≤ 2^-1024`. Boolean outputs stay Boolean and index
+outputs are `torch.long` tensors, as PyTorch returns them.
 
 ## Parameters and buffers
 
@@ -65,13 +66,17 @@ zero result the sign that IEEE 754-2019 prescribes, since PyTorch returns either
 `-0` and `+0`. `fmax` and `fmin` select the operand chosen by `Context.isFmaxFirst` and
 `Context.isFminFirst`, so the gradient goes to it as the pullbacks send it, where `torch.fmax` and
 `torch.fmin` send it to the first operand at a tie of opposite zeros. `relu` adds `+0`, so it
-returns `+0` at `-0` as `Activation.relu` does. `clamp` uses `torch.where` to select the operand
-to which the operator's pullback at its `ties` sends the seed: the clamp up to the sign of a zero,
-with a zero result of IEEE 754's sign. So at a finite seed its gradient is the operator's, whereas
-`torch.clamp` sends the seed to neither bound at `x < lo = hi`. At an infinite or NaN seed the
-pullback's `0 * g` sends a NaN to the operands it does not select, where `torch.where` sends them
-`0`: at `x = 1/2` between `lo = 0` and `hi = 1` with the seed `∞`, both bounds receive a NaN in Lean
-and `0` in PyTorch.
+returns `+0` at `-0` as `Activation.relu` does. `clamp` at `.interior` and `.closed` uses
+`torch.where` to select the operand to which the operator's pullback at its `ties` sends the seed:
+the clamp up to the sign of a zero, with a zero result of IEEE 754's sign. So at a finite seed its
+gradient is the operator's, whereas PyTorch's own `torch.clamp` follows the rule of its version at
+a tie (`Tensor.ClampTies`): 2.13 sends the seed to neither bound at `x < lo = hi`, and 2.14 splits
+an ordinary tie with a tensor bound in halves. `clamp` at `.split` is that `torch.clamp` at tensor
+bounds, a frozen bound a 0-d tensor, with a zero result of IEEE 754's sign: its gradient is the
+operator's on PyTorch 2.14 and later only. At an infinite or NaN seed the pullback's `0 * g` sends
+a NaN to the operands it does not select, where `torch.where` and `torch.clamp` send them `0`: at
+`x = 1/2` between `lo = 0` and `hi = 1` with the seed `∞`, both bounds receive a NaN in Lean and
+`0` in PyTorch.
 
 A product over axes multiplies each fiber's entries in row-major order, one Python loop step per
 entry, because `torch.prod` regroups them and a regrouped partial product can overflow where
@@ -687,13 +692,6 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
   let extremum (f negative : String) : Array String :=
     #[indent 4 s!"_m{id} = {f}",
       indent 4 s!"{out} = torch.where({negative}, -((-_m{id}) + 0.0), _m{id} + 0.0)"]
-  -- `body` computes `_y` from `_xs`, the input with zero at `±∞`, and the limits `+∞` and `-0`
-  -- are selected there, as a formula evaluated at `±∞` would give autograd a NaN slope.
-  let withLimits (body : Array String) : Array String :=
-    #[indent 4 s!"_x = {x 0}", indent 4 "_inf = torch.isinf(_x)",
-      indent 4 "_xs = torch.where(_inf, torch.zeros_like(_x), _x)"] ++ body ++
-    #[indent 4 <| s!"{out} = torch.where(_inf, " ++
-      "torch.where(_x > 0, _x, -torch.zeros_like(_x)), _y)"]
   let refuse (what : String) : Except String (Array String) :=
     throw s!"IR→PyTorch: node {id}: {what}"
   match o with
@@ -749,36 +747,41 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
       pure (line <| s!"torch.where(torch.isnan({x 1}) | ({x 0} < {x 1}) | (({x 0} == {x 1}) & " ++
         s!"(torch.signbit({x 0}) | ~torch.signbit({x 1}))), {x 0}, {x 1})")
   | ⟨_, _, .clamp bounds _ ties⟩ =>
-      -- `torch.where` selects the operand whose mask of the pullback at `ties` is one, so the seed
-      -- goes to it, and the IEEE clamp of the detached operands, a NaN, where every mask is zero.
-      -- The selected operand is the clamp up to the sign of a zero, and `negative` is the sign of a
-      -- zero result of IEEE 754's maximum with the lower bound and minimum with the upper one.
-      -- `torch.clamp` itself sends the seed to neither bound at `x < lo = hi`.
-      let (masks, value, negative) := match bounds, ties with
-        | .below, .interior => ([(s!"{x 0} > {x 1}", x 0), (s!"{x 0} <= {x 1}", x 1)],
-            s!"torch.maximum({x 0}, {x 1})", s!"torch.signbit({x 0}) & torch.signbit({x 1})")
-        | .below, .closed => ([(s!"{x 0} >= {x 1}", x 0), (s!"{x 0} < {x 1}", x 1)],
-            s!"torch.maximum({x 0}, {x 1})", s!"torch.signbit({x 0}) & torch.signbit({x 1})")
-        | .above, .interior => ([(s!"{x 0} < {x 1}", x 0), (s!"{x 0} >= {x 1}", x 1)],
-            s!"torch.minimum({x 0}, {x 1})", s!"torch.signbit({x 0}) | torch.signbit({x 1})")
-        | .above, .closed => ([(s!"{x 0} <= {x 1}", x 0), (s!"{x 0} > {x 1}", x 1)],
-            s!"torch.minimum({x 0}, {x 1})", s!"torch.signbit({x 0}) | torch.signbit({x 1})")
-        | .both, .interior =>
-            ([(s!"({x 0} > {x 1}) & ({x 0} < {x 2})", x 0),
+      -- At `.interior` and `.closed`, `torch.where` selects the operand whose mask of the pullback
+      -- at `ties` is one, so the seed goes to it, and the IEEE clamp of the detached operands, a
+      -- NaN, where every mask is zero. At `.split` it is PyTorch's own `torch.clamp` at tensor
+      -- bounds, whose gradient is the pullback's since PyTorch 2.14; a frozen bound is a 0-d
+      -- tensor here too. PyTorch's `torch.clamp` differs at ties by version
+      -- (`Tensor.ClampTies`). The result is the clamp up to the sign of a zero, and `negative`
+      -- is the sign of a zero result of IEEE 754's maximum with the lower bound and minimum with
+      -- the upper one.
+      let (value, negative) := match bounds with
+        | .below => (s!"torch.maximum({x 0}, {x 1})",
+            s!"torch.signbit({x 0}) & torch.signbit({x 1})")
+        | .above => (s!"torch.minimum({x 0}, {x 1})",
+            s!"torch.signbit({x 0}) | torch.signbit({x 1})")
+        | .both => (s!"torch.minimum(torch.maximum({x 0}, {x 1}), {x 2})",
+            s!"(torch.signbit({x 0}) & torch.signbit({x 1})) | torch.signbit({x 2})")
+      let select (masks : List (String × String)) := masks.foldr (fun (mask, operand) rest =>
+        s!"torch.where({mask}, {operand}, {rest})") s!"{value}.detach()"
+      let selected := match bounds, ties with
+        | .below, .interior => select [(s!"{x 0} > {x 1}", x 0), (s!"{x 0} <= {x 1}", x 1)]
+        | .below, .closed => select [(s!"{x 0} >= {x 1}", x 0), (s!"{x 0} < {x 1}", x 1)]
+        | .below, .split => s!"torch.clamp({x 0}, min={x 1})"
+        | .above, .interior => select [(s!"{x 0} < {x 1}", x 0), (s!"{x 0} >= {x 1}", x 1)]
+        | .above, .closed => select [(s!"{x 0} <= {x 1}", x 0), (s!"{x 0} > {x 1}", x 1)]
+        | .above, .split => s!"torch.clamp({x 0}, max={x 1})"
+        | .both, .interior => select
+            [(s!"({x 0} > {x 1}) & ({x 0} < {x 2})", x 0),
               (s!"({x 0} <= {x 1}) & ({x 1} < {x 2})", x 1),
               (s!"(({x 0} > {x 1}) & ({x 0} >= {x 2})) | (({x 0} <= {x 1}) & ({x 1} >= {x 2}))",
-                x 2)],
-              s!"torch.minimum(torch.maximum({x 0}, {x 1}), {x 2})",
-              s!"(torch.signbit({x 0}) & torch.signbit({x 1})) | torch.signbit({x 2})")
-        | .both, .closed =>
-            ([(s!"({x 0} >= {x 1}) & ({x 0} <= {x 2})", x 0),
+                x 2)]
+        | .both, .closed => select
+            [(s!"({x 0} >= {x 1}) & ({x 0} <= {x 2})", x 0),
               (s!"({x 0} < {x 1}) & ({x 1} <= {x 2})", x 1),
               (s!"(({x 0} >= {x 1}) & ({x 0} > {x 2})) | (({x 0} < {x 1}) & ({x 1} > {x 2}))",
-                x 2)],
-              s!"torch.minimum(torch.maximum({x 0}, {x 1}), {x 2})",
-              s!"(torch.signbit({x 0}) & torch.signbit({x 1})) | torch.signbit({x 2})")
-      let selected := masks.foldr (fun (mask, operand) rest =>
-        s!"torch.where({mask}, {operand}, {rest})") s!"{value}.detach()"
+                x 2)]
+        | .both, .split => s!"torch.clamp({x 0}, {x 1}, {x 2})"
       pure (extremum selected negative)
   | ⟨_, _, .hypot⟩ => pure (call "torch.hypot")
   | ⟨_, _, .copysign⟩ => pure (call "torch.copysign")
@@ -808,10 +811,8 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
   | ⟨_, _, .logicalOr⟩ => pure (call "torch.logical_or")
   | ⟨_, _, .logicalXor⟩ => pure (call "torch.logical_xor")
   | ⟨_, _, .select⟩ => pure (call "torch.where")
-  | ⟨_, _, .gelu .tanh⟩ =>
-      pure (withLimits #[indent 4 "_y = torch.nn.functional.gelu(_xs, approximate='tanh')"])
-  | ⟨_, _, .gelu .none⟩ =>
-      pure (withLimits #[indent 4 "_y = torch.nn.functional.gelu(_xs, approximate='none')"])
+  | ⟨_, _, .gelu .tanh⟩ => pure (call "torch.nn.functional.gelu" ["approximate='tanh'"])
+  | ⟨_, _, .gelu .none⟩ => pure (call "torch.nn.functional.gelu" ["approximate='none'"])
   | ⟨_, _, .cumsum d⟩ => pure (call "torch.cumsum" [s!"dim={d.val}"])
   | ⟨_, _, .cumprod d⟩ => pure (call "torch.cumprod" [s!"dim={d.val}"])
   | ⟨_, _, .softmax d⟩ => pure (call "torch.softmax" [s!"dim={d.val}"])
@@ -854,11 +855,11 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
         indent 4 s!"{out} = torch.where(_x > 0, 1 / (1 + _z), _z / (1 + _z))"]
   | ⟨_, _, .silu⟩ =>
       -- A minimum with zero would split the gradient at a tie and change higher derivatives.
-      pure <| withLimits
-        #[indent 4 "_r = torch.exp(torch.where(_xs > 0, torch.zeros_like(_xs), _xs) * 0.5)",
-          indent 4 "_d = 1 + _r * _r",
-          indent 4 "_z = torch.exp(torch.where(_xs > 0, -_xs, _xs))",
-          indent 4 "_y = torch.where(_xs > 0, _xs * (1 / (1 + _z)), ((_xs * _r) * _r) / _d)"]
+      pure #[indent 4 s!"_x = {x 0}",
+        indent 4 "_r = torch.exp(torch.where(_x > 0, torch.zeros_like(_x), _x) * 0.5)",
+        indent 4 "_d = 1 + _r * _r",
+        indent 4 "_z = torch.exp(torch.where(_x > 0, -_x, _x))",
+        indent 4 s!"{out} = torch.where(_x > 0, _x * (1 / (1 + _z)), ((_x * _r) * _r) / _d)"]
   | ⟨_, _, .softplus tail⟩ =>
       -- Select the exponent's argument before calling exp: PyTorch may evaluate both tensor
       -- branches, so a selection between two exponentials would overflow. The positive branch

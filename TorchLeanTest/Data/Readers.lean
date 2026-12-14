@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Checkpoint
 public import TorchLean.NN.Data.Loader
+public import TorchLean.Tensor.TensorPack
 public import TorchLeanTest.Harness
 
 /-!
@@ -51,7 +52,7 @@ def checkCheckpointTruncation (fixtureDirectory : System.FilePath) : IO Unit := 
   match ← Checkpoint.State.load (α := Float) [[2]] path with
   | .cons tensor .nil =>
       expect "checkpoint reloads bit for bit"
-        (tensor.toArray.map Float.toBits == entries.map Float.toBits)
+        (tensor.bits == entries.map Float.toBits)
   let bytes ← IO.FS.readBinFile path
   IO.FS.writeBinFile path (bytes.extract 0 (bytes.size - 3))
   refuses "truncated checkpoint" "StateIO: truncated checkpoint (wanted 16 bytes, got 13)"

@@ -12,7 +12,8 @@ public import TorchLean.NN.Module.Objective
 # Module Instantiation
 
 `nn.ObjectiveModule.instantiate` turns a scalar-objective definition into a live
-`nn.ObjectiveModule`. The initial state is a supplied tensor pack or the definition's
+`nn.ObjectiveModule`, and `nn.ObjectiveModule.ofParams` does so over parameters the caller already
+holds. The initial state is a supplied tensor pack or the definition's
 initialization plan, allocated by `ParamList.ofPlan` from the plan's `Float` values, converted to
 the runtime scalar by a supplied cast or by `ofFloat`. `nn.Module` allocates its state from the
 same plan the same way.
@@ -26,6 +27,26 @@ namespace TorchLean
 open TorchLean.Tensor
 
 namespace nn.ObjectiveModule
+
+/--
+The module of `definition` over the live parameters `parameters`, which it uses as they are: their
+values, their storage and their trainability flags (`Param.requiresGrad`), whatever the roles of
+`definition` say. A list that shares parameters with another module, such as frozen aliases of that
+module's parameters (`ParamList.frozen`), lets this objective read them in place as state.
+`definition` must pass `definition.validate`. On CUDA, `step` runs each batch step
+(`ScalarTrainer.BatchStep`). `instantiate` is this constructor after allocating the parameters.
+-/
+def ofParams {β : Type} [Storage β]
+    {stateShapes inputShapes dataInputShapes : List Shape}
+    (definition : ObjectiveDef β stateShapes inputShapes dataInputShapes)
+    (runtime : Session.Config) (α : Type) [Storage α] [Context α] [TensorTransfer α]
+    (parameters : ParamList α stateShapes) (step : ScalarTrainer.BatchStep := .standard) :
+    IO (nn.ObjectiveModule α β stateShapes inputShapes dataInputShapes) := do
+  IO.ofExcept definition.validate
+  ScalarTrainer.eager (paramShapes := stateShapes) (inputShapes := inputShapes)
+    (dataInputShapes := dataInputShapes) runtime parameters
+    (fun inputs => IO.ofExcept (definition.validateDataInputs inputs)) (definition.loss (α := α))
+    step
 
 /--
 Instantiate an `ObjectiveDef` under the runtime scalar `α` and the configuration `runtime`, whose
@@ -57,10 +78,7 @@ def instantiate {β : Type} [Storage β]
   let parameters ← match initialState? with
     | some values => ParamList.ofPack values definition.roles
     | none => ParamList.ofPlan definition.init definition.roles runtime cast?
-  ScalarTrainer.eager (paramShapes := stateShapes) (inputShapes := inputShapes)
-    (dataInputShapes := dataInputShapes) runtime parameters
-    (fun inputs => IO.ofExcept (definition.validateDataInputs inputs)) (definition.loss (α := α))
-    step
+  ofParams definition runtime α parameters step
 
 end nn.ObjectiveModule
 

@@ -23,7 +23,7 @@ public import TorchLean.NN.Text.Generation
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
 public import TorchLeanExamples.Models.Training
-public import TorchLean.NN.Models.CausalTransformer
+public import TorchLean.NN.Models.CausalTransformer.LanguageModel
 
 /-!
 # minGPT-Style Addition Example
@@ -52,7 +52,8 @@ composes attention from LibTorch matrix products and softmax, without fused atte
 graph replay.
 
 The GPT-shaped architecture comes from the public TorchLean model constructor
-`nn.CausalTransformer.oneHot`, so the example can focus on the mechanics of the adder task.
+`nn.CausalTransformer.indexed`, a model of digit ids, so the example can focus on the mechanics of
+the adder task.
 
 Reference: <https://github.com/karpathy/minGPT/tree/master/projects/adder>.
 -/
@@ -161,14 +162,17 @@ abbrev modelConfig : nn.CausalTransformer.Config :=
     layerCount := transformerLayers
     }
 
-/-- Shape of the batched one-hot digit sequences, and of the model's digit logits, one row per
-position. -/
+/-- Shape of the batched digit-id sequences, the model's input. -/
+abbrev tokenShape : Shape :=
+  [batchSize, contextLength]
+
+/-- Shape of the model's digit logits and of the one-hot targets, one row per position. -/
 abbrev vocabularyShape : Shape :=
   [batchSize, contextLength, vocabularySize]
 
-/-- Compact GPT-style causal Transformer for digit addition. -/
-def model : nn.Builder (nn.Sequential vocabularyShape vocabularyShape) :=
-  nn.CausalTransformer.oneHot modelConfig (batchShape := [batchSize])
+/-- Compact GPT-style causal Transformer for digit addition, over digit ids. -/
+def model : nn.Builder (nn.IndexedModel tokenShape vocabularyShape (Fin vocabularySize)) :=
+  nn.CausalTransformer.indexed modelConfig (batchShape := [batchSize])
 
 /--
 Adder-specific scalar loss: the one-hot cross-entropy summed over all positions and divided by
@@ -234,20 +238,22 @@ def maskTargets {α : Type} [Storage α] [Zero α]
       Tensor.zeros [vocabularySize]
 
 /--
-Build one unbatched one-hot causal-LM sample for an addition row, then apply the minGPT-style
-ignored-prefix mask to its target matrix.
+Build one unbatched causal-LM sample for an addition row: the digit ids, and the one-hot next
+digits with the minGPT-style ignored-prefix mask.
 -/
 def rowSample (a b : Nat) :
     Except String
-      (Sample.Supervised Float [contextLength, vocabularySize]
-        [contextLength, vocabularySize]) := do
+      (Sample.Supervised (Fin vocabularySize) [contextLength]
+        [contextLength, vocabularySize] Float) := do
   let tokens ← Tensor.checkIndices vocabularySize (renderExample a b)
-  pure <| Sample.Supervised.mapTarget maskTargets <|
-    Data.CausalLM.oneHotSample (α := Float) [] contextLength vocabularySize tokens
+  let sample := Data.CausalLM.tokenSample [] contextLength tokens
+  pure { input := sample.input
+         target := maskTargets (Tensor.oneHot (α := Float) vocabularySize sample.target) }
 
 /-- Build one supervised next-digit sample from an addition problem. -/
 def additionSample (a b : Nat) :
-    Except String (Sample.Supervised Float vocabularyShape vocabularyShape) := do
+    Except String
+      (Sample.Supervised (Fin vocabularySize) tokenShape vocabularyShape Float) := do
   let row ← rowSample a b
   pure
     { input := Tensor.repeatAxis 0 batchSize row.input
@@ -296,15 +302,16 @@ def parseProbeArray (s : String) : Except String (Array (Nat × Nat)) := do
 
 /-- Build a batched supervised sample with one row per one-digit addition problem. -/
 def tableSample (trainSplit : Bool) :
-    Except String (Sample.Supervised Float vocabularyShape vocabularyShape) := do
+    Except String
+      (Sample.Supervised (Fin vocabularySize) tokenShape vocabularyShape Float) := do
   let windows : Tensor Nat [batchSize, contextLength + 1] := Tensor.stack 0 fun bi =>
     let (a, b) := trainPairAt trainSplit bi.val
     renderExample a b
   let tokens ← Tensor.checkIndices vocabularySize windows
-  let sample := Data.CausalLM.oneHotSample
-    (α := Float) [batchSize] contextLength vocabularySize tokens
-  pure <| Sample.Supervised.mapTarget (fun targets =>
-    Tensor.stack 0 fun bi => maskTargets (targets.unstack bi)) sample
+  let sample := Data.CausalLM.tokenSample [batchSize] contextLength tokens
+  let targets := Tensor.oneHot (α := Float) vocabularySize sample.target
+  pure { input := sample.input
+         target := Tensor.stack 0 fun bi => maskTargets (targets.unstack bi) }
 
 /-- Decode reversed generated result digits back into a natural number. -/
 def decodeResult {count : Nat} (revDigits : Tensor Nat [count]) : Nat :=
@@ -323,24 +330,22 @@ Build a model input tensor from the current generated digit prefix. The prefix i
 cut to `contextLength` and repeated across the batch.
 -/
 def inputFromDigits {count : Nat} (digits : Tensor Nat [count]) :
-    Except String (Tensor Float vocabularyShape) := do
+    Except String (Tensor (Fin vocabularySize) tokenShape) := do
   let window : Tensor Nat [contextLength] :=
     Tensor.window digits contextLength 0 0
   let tokens ← Tensor.checkIndices vocabularySize window
-  pure <| Tensor.repeatAxis 0 batchSize <|
-    Tensor.oneHot (α := Float) vocabularySize tokens
+  pure <| Tensor.repeatAxis 0 batchSize tokens
 
 /-- Build a batched model input from one digit prefix per row. -/
 def inputFromRows {count : Nat} (rows : Tensor Nat [batchSize, count]) :
-    Except String (Tensor Float vocabularyShape) := do
+    Except String (Tensor (Fin vocabularySize) tokenShape) := do
   let windows : Tensor Nat [batchSize, contextLength] :=
     Tensor.mapLeading [batchSize] (fun row => Tensor.window row contextLength 0 0) rows
-  let tokens ← Tensor.checkIndices vocabularySize windows
-  pure <| Tensor.oneHot (α := Float) vocabularySize tokens
+  Tensor.checkIndices vocabularySize windows
 
 /-- Fitted adder predictor returned by the public trainer. -/
 abbrev Predictor :=
-  Tensor Float vocabularyShape → IO (Tensor Float vocabularyShape)
+  Tensor (Fin vocabularySize) tokenShape → IO (Tensor Float vocabularyShape)
 
 /--
 Greedily complete `operandDigits + 1` result digits from the operand digits.
@@ -558,7 +563,8 @@ def intro (mode : Curriculum) (config : Options) : String :=
 
 /-- Training sample corresponding to the selected curriculum. -/
 def sample (mode : Curriculum) (config : Options) :
-    Except String (Sample.Supervised Float vocabularyShape vocabularyShape) :=
+    Except String
+      (Sample.Supervised (Fin vocabularySize) tokenShape vocabularyShape Float) :=
   match mode with
   | .overfitPair => additionSample config.a config.b
   | .trainSplit => tableSample true
@@ -636,7 +642,7 @@ def train (runtime : Session.Config) (options : Options) :
   -/
   let trainSample ← CLI.orThrow exeName <| Curriculum.sample curriculum options
   let trained ← trainer.train
-    (Data.fromSamples #[trainSample])
+    (.float (pure (Data.SampleStream.fromArray #[trainSample])))
     { steps := options.training.steps
       logDestination := options.training.logDestination
       logEvery := Nat.max 1 (options.training.steps / 10)
@@ -644,16 +650,17 @@ def train (runtime : Session.Config) (options : Options) :
       logTitle := "GPT adder training"
       logNotes := options.logNotes runtime }
   trained.printSummary
-  match (← Curriculum.finalScoreLine? curriculum trained.predict) with
+  let predict : Predictor := fun input => trained.predict input
+  match (← Curriculum.finalScoreLine? curriculum predict) with
   | some line => IO.println line
   | none => pure ()
-  printProbe trained.predict options.a options.b
+  printProbe predict options.a options.b
   if !options.probes.isEmpty then
     IO.println "  extra checks:"
     for (a, b) in options.probes do
-      printProbe trained.predict a b
+      printProbe predict a b
   if options.interactive then
-    interactiveLoop trained.predict
+    interactiveLoop predict
 
 /--
 CLI entrypoint for the CUDA GPT adder command. The command requires `--device cuda` and supplies it

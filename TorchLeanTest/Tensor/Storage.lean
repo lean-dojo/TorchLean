@@ -17,6 +17,7 @@ public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.Reduce.Fold
 public import TorchLean.Tensor.Tactic.Init
 public import TorchLeanTest.Harness
+public import TorchLean.NN.TensorTransfer
 
 /-!
 # Tensor storage through the C kernels
@@ -109,6 +110,33 @@ def checkStack : IO Unit := do
   expect "stacking preserves empty outputs"
     (Tensor.foldl (fun count _ => count + 1) (0 : Nat) emptyTail == 0 &&
       Tensor.foldl (fun count _ => count + 1) (0 : Nat) emptyHead == 0)
+
+/-- Values of every binary32 rounding case: signed zeros, ties to even below and above the
+largest finite binary32 value, binary32 subnormals and values that round to zero, both infinities,
+a NaN, binary64 values with no binary32 neighbour as close, and generated values over a wide
+exponent range. -/
+def float32Cases : Array Float :=
+  #[0.0, -0.0, 1.0, -1.0, 0.1, 1.0 + 2.0 ^ (-24 : Float), 1.0 + 3.0 * 2.0 ^ (-25 : Float),
+    3.4028235677973366e38, 3.4028235677973366e38 * (1 + 2.0 ^ (-30 : Float)), 1.0e39, -1.0e39,
+    1.401298464324817e-45, 7.006492321624085e-46, 7.006492321624087e-46, 1.0e-46, -1.0e-46,
+    1.1754942106924411e-38, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 4.9406564584124654e-324] ++
+  (Array.range 4096).map fun i =>
+    Float.sin (i.toFloat * 1.7) * Float.pow 2.0 ((i % 300).toFloat - 150.0)
+
+/-- `TensorTransfer.float32Array`, which compiled code runs as the C loop
+`torchlean_float32_array_of_float_array`, rounds every entry as `Float.toFloat32` does, and
+`TensorTransfer.float32OfFloat` gives the entries of `Tensor.map Float.toFloat32`. -/
+def checkFloat32Array : IO Unit := do
+  let values := float32Cases
+  let rounded := TorchLean.TensorTransfer.float32Array ⟨values⟩
+  expect "float32Array: one entry per entry" (rounded.size == values.size)
+  expect "float32Array: the bits of Float.toFloat32 at every entry"
+    ((rounded.zip values).all fun (x, v) => x.toBits == v.toFloat32.toBits)
+  let tensor : Tensor Float [float32Cases.size] := Tensor.ofFlatFn fun i => values[i.val]!
+  let viaMap := Tensor.map Float.toFloat32 tensor
+  let native := TorchLean.TensorTransfer.float32OfFloat tensor
+  expect "float32OfFloat: the bits of Tensor.map Float.toFloat32"
+    ((native.to (Array Float32)).map (·.toBits) == (viaMap.to (Array Float32)).map (·.toBits))
 
 /--
 Check native slice bounds, aliasing, buffer round trips, and mixed-element arithmetic.
@@ -223,6 +251,8 @@ def run : IO Unit := do
     ((floats.modify? [1] (· + 0.5)).bind (·.get? [1]) == some 2.0)
 
   IO.println "  tensor storage and mixed-element promotion: passed"
+  checkFloat32Array
+  IO.println "  binary32 rounding of a binary64 array: passed"
 
 /-! ## Scalars in a higher universe -/
 

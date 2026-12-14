@@ -63,12 +63,9 @@ def run : IO Unit := do
 
 /-- Runner entrypoint used by `scripts/lake.sh exe torchlean tabular_gridworld`. -/
 def main (args : List String) : IO UInt32 := do
-  if CLI.isHelpRequested args then
-    IO.println s!"Usage:\n  scripts/lake.sh exe torchlean {exeName}\n\nTrains Q-learning, \
-      SARSA, Expected SARSA and Double Q-learning on the 4x4 GridWorld. No flags."
-  else
-    CLI.requireNoArgs exeName args
-    run
+  CLI.runWithoutArgs exeName (s!"Usage:\n  scripts/lake.sh exe torchlean {exeName}\n\nTrains \
+    Q-learning, SARSA, Expected SARSA and Double Q-learning on the 4x4 GridWorld. No flags.") run
+    args
   pure 0
 
 end TorchLeanExamples.Models.RL.TabularGridWorld

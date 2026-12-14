@@ -17,23 +17,22 @@ public import TorchLean.NN.Ops.Pure
 # Composed and fused multi-head attention agree over the reals
 
 `nn.Layer.MultiheadAttention.forward` records multi-head attention as a graph of `linear`,
-`reshape`, `permute`, `scaledMatmul` and `attentionFromScores` nodes, with `softmax` or
-`maskedSoftmax`, `rand`, `dropout` and `matmul` nodes, and `detach` and `select` nodes where the
-mask has a row that allows no key, in place of `attentionFromScores` under probability dropout at
-a nonzero rate in training (`nn.functional.attentionFromScores`); it is the only form with
-projection biases, probability dropout and cross-attention. `Op.multiheadAttention` is one fused
-self-attention node whose rule forward runs `TorchLean.MultiheadAttention.forward` on every batch
-row. For self-attention (one input as both the queries and the keys) without biases and dropout,
+`reshape`, `permute` and `scaledDotProductAttention` nodes when the probabilities have no
+multiplier (no score bias, no probability dropout at a nonzero rate in training), and otherwise of
+`permute`, `scaledMatmul` and `attentionFromScores` nodes, with `softmax` or `maskedSoftmax`,
+`rand`, `dropout` and `matmul` nodes, and `detach` and `select` nodes where the mask has a row that
+allows no key, in place of `attentionFromScores` under probability dropout at a nonzero rate in
+training (`nn.functional.attentionFromScores`); it is the only form with projection biases,
+probability dropout and cross-attention. `Op.multiheadAttention` is one fused self-attention node
+whose rule forward runs `TorchLean.MultiheadAttention.forward` on every batch row. For
+self-attention (one input as both the queries and the keys) without biases and dropout,
 `nn.Layer.MultiheadAttention.forward_eq_multiheadAttention` proves the two return the same tensor
 under the pure interpreter over `ℝ`.
 
-The proof is definitional except at one step: the composed path multiplies the softmax
-probabilities by an explicit tensor of ones before the value product (`Attention.weightedValues`
-with `some (full _ 1)`), while the fused node's `Tensor.scaledDotProductAttention` has no
-multiplier. Both paths compute the scores with the same `Attention.scaledProductsSlice` and the
-same reduction orders, so they agree for every scalar whose product with one is the identity. The
-theorem is stated over `ℝ`, where that holds by `mul_one`; IEEE `w * 1 = w` holds as well, but
-`Context` does not state it, so the `Float` agreement is not proved here.
+Both paths compute each head with `Tensor.scaledDotProductAttention` without a multiplier, the
+composed one over the leading axes `[batch, heads]` and the fused one head by head, so the proof
+is definitional up to the batch slices of attention (`Tensor.batchSlice_scaledDotProductAttention`)
+and of the projections.
 
 Over any batch prefix and at every scalar, each matrix of the batch of attention (each head of a
 multi-head call) is computed from its own operands alone.
@@ -134,45 +133,6 @@ theorem Attention.batchSlice_scaledMatmul [Context α] {batch : Shape} {m n p : 
     rw [Attention.scaledProducts_apply]
     simp only [Equiv.apply_symm_apply]
 
-
-private theorem unstack_unstack_permute_swap2 {b h n w : Nat} (x : Tensor α [b, h, n, w])
-    (hp : Shape.swapAdjacentAtDepth [b, h, n, w] 2 =
-      Shape.permute [b, h, n, w] (Shape.adjacentSwap [b, h, n, w] 2)) (i : Fin b) (j : Fin h) :
-    Tensor.unstack (Tensor.unstack (Tensor.permute x (Shape.adjacentSwap [b, h, n, w] 2)
-        (Shape.swapAdjacentAtDepth [b, h, n, w] 2) hp) i) j =
-      Tensor.permute (Tensor.unstack (Tensor.unstack x i) j) (Shape.adjacentSwap [n, w] 0) [w, n]
-        (by tensor_shape) := by
-  refine Tensor.ext fun c => ?_
-  obtain ⟨a, d, ⟨⟩⟩ := c
-  rw [unstack_apply, unstack_apply, permute_adjacentSwap_apply, permute_adjacentSwap_apply,
-    unstack_apply, unstack_apply]
-  rfl
-
-private theorem attention_head {b h n w : Nat} (q k v : Tensor ℝ [b, h, n, w]) (scale : ℝ)
-    (mask : Option (Tensor Bool [n, n]))
-    (hp : Shape.swapAdjacentAtDepth [b, h, n, w] 2 =
-      Shape.permute [b, h, n, w] (Shape.adjacentSwap [b, h, n, w] 2)) (i : Fin b) (j : Fin h) :
-    Tensor.unstack (Tensor.unstack (Attention.weightedValues (batch := [b, h])
-        (Attention.weights (Attention.scaledMatmul (batch := [b, h])
-          (Shape.CanBroadcastTo.refl _) (Shape.CanBroadcastTo.refl _) q
-          (Tensor.permute k (Shape.adjacentSwap [b, h, n, w] 2)
-            (Shape.swapAdjacentAtDepth [b, h, n, w] 2) hp) scale) mask) v
-        (some (Tensor.full ([b, h] ++ [n, n]) 1))) i) j =
-      Tensor.scaledDotProductAttention (batch := []) (Tensor.unstack (Tensor.unstack q i) j)
-        (Tensor.unstack (Tensor.unstack k i) j) (Tensor.unstack (Tensor.unstack v i) j) scale
-        mask := by
-  have hOnes : ∀ t : Tensor ℝ [n, n],
-      t * Tensor.batchSlice (batch := [b, h]) (s := [n, n]) (Tensor.full ([b, h] ++ [n, n]) (1 : ℝ))
-        (i, j, ()) = t :=
-    fun t => Tensor.ext fun c => by
-      rw [Tensor.mul_apply, batchSlice_apply]
-      erw [full_apply]
-      exact mul_one _
-  rw [← batchSlice_pair, Attention.batchSlice_weightedValues]
-  simp only [Option.elim_some, hOnes]
-  rw [Attention.batchSlice_weights, Attention.batchSlice_scaledMatmul, batchSlice_pair,
-    batchSlice_pair, batchSlice_pair, unstack_unstack_permute_swap2,
-    scaledDotProductAttention_unbatched]
 
 private theorem unstack_permute_swap1 {b h n w : Nat} (x : Tensor α [b, h, n, w])
     (hp : Shape.swapAdjacentAtDepth [b, h, n, w] 1 =
@@ -308,6 +268,19 @@ theorem batchSlice_scaledDotProductAttention [Context α] {batch : Shape}
     simp only [scaledDotProductAttention, Attention.scaledMatmul, broadcast_self]
     rw [batchSlice_online, batchSlice_scaledProducts, batchSlice_permute_transpose]
     rfl
+
+/-- Head `(i, j)` of attention over the leading axes `[b, h]` is the attention of that head's
+query, key and value, at every scalar. -/
+private theorem attention_head [Context α] {b h n w : Nat} (q k v : Tensor α [b, h, n, w])
+    (scale : α) (mask : Option (Tensor Bool [n, n])) (i : Fin b) (j : Fin h) :
+    Tensor.unstack (Tensor.unstack
+        (scaledDotProductAttention (batch := [b, h]) q k v scale mask) i) j =
+      scaledDotProductAttention (batch := []) (Tensor.unstack (Tensor.unstack q i) j)
+        (Tensor.unstack (Tensor.unstack k i) j) (Tensor.unstack (Tensor.unstack v i) j) scale
+        mask := by
+  rw [← batchSlice_pair, batchSlice_scaledDotProductAttention, batchSlice_pair, batchSlice_pair,
+    batchSlice_pair]
+  rfl
 
 private theorem batchSlice_weightedValuesBackward_fst [Context α] {batch : Shape}
     {rows keys width : Nat}
@@ -458,40 +431,48 @@ variable {α : Type} [Storage α] [Context α] [Op.Capabilities α]
 /-- Each batch matrix of the value of `Op.scaledDotProductAttention` is the node's value without
 batch axes at that matrix's query, key and value. -/
 theorem scaledDotProductAttention_forward_batchSlice {batch : Shape}
-    {rows keys depth width : Nat} (mask : Option (Tensor Bool [rows, keys]))
+    {rows keys depth width : Nat} (masking : Op.Masking)
+    (ms : Port.Values α (Op.maskPorts masking [rows, keys]))
     (schedule : Softmax.Schedule) (query : Tensor α (batch ++ [rows, depth]))
     (key : Tensor α (batch ++ [keys, depth])) (value : Tensor α (batch ++ [keys, width]))
     (scale : Tensor α []) (c : batch.Coord) :
-    ((((Op.scaledDotProductAttention (batch := batch) (depth := depth) (width := width) mask
+    ((((Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
+        (depth := depth) (width := width) masking
         schedule).rule? (α := α)).get rfl).forward
-          (query, key, value, scale, ())).1.batchSlice c =
-      ((((Op.scaledDotProductAttention (batch := []) (depth := depth) (width := width) mask
+          (query, key, value, scale, ms)).1.batchSlice c =
+      ((((Op.scaledDotProductAttention (batch := []) (rows := rows) (keys := keys)
+          (depth := depth) (width := width) masking
         schedule).rule? (α := α)).get rfl).forward
-          (query.batchSlice c, key.batchSlice c, value.batchSlice c, scale, ())).1 := by
+          (query.batchSlice c, key.batchSlice c, value.batchSlice c, scale, ms)).1 := by
   dsimp only [Op.rule?_scaledDotProductAttention, Option.get]
-  exact Tensor.batchSlice_scaledDotProductAttention query key value scale.item mask none
+  exact Tensor.batchSlice_scaledDotProductAttention query key value scale.item
+    (Op.maskOf masking ms) none
     schedule c
 
 /-- Each batch matrix of the query, key and value cotangents of `Op.scaledDotProductAttention` is
 that cotangent of the node without batch axes at that matrix's query, key, value and upstream
 gradient. -/
 theorem scaledDotProductAttention_backward_batchSlice {batch : Shape}
-    {rows keys depth width : Nat} (mask : Option (Tensor Bool [rows, keys]))
+    {rows keys depth width : Nat} (masking : Op.Masking)
+    (ms : Port.Values α (Op.maskPorts masking [rows, keys]))
     (schedule : Softmax.Schedule) (query : Tensor α (batch ++ [rows, depth]))
     (key : Tensor α (batch ++ [keys, depth])) (value : Tensor α (batch ++ [keys, width]))
     (scale : Tensor α []) (gradient : Tensor α (batch ++ [rows, width])) (c : batch.Coord) :
-    let rule := ((Op.scaledDotProductAttention (batch := batch) (depth := depth)
-      (width := width) mask schedule).rule? (α := α)).get rfl
-    let part := ((Op.scaledDotProductAttention (batch := []) (depth := depth) (width := width)
-      mask schedule).rule? (α := α)).get rfl
-    let whole := rule.backward (query, key, value, scale, ()) (gradient, ())
+    let rule := ((Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
+        (depth := depth)
+      (width := width) masking schedule).rule? (α := α)).get rfl
+    let part := ((Op.scaledDotProductAttention (batch := []) (rows := rows) (keys := keys)
+        (depth := depth) (width := width)
+      masking schedule).rule? (α := α)).get rfl
+    let whole := rule.backward (query, key, value, scale, ms) (gradient, ())
     let sliced := part.backward
-      (query.batchSlice c, key.batchSlice c, value.batchSlice c, scale, ())
+      (query.batchSlice c, key.batchSlice c, value.batchSlice c, scale, ms)
       (gradient.batchSlice c, ())
     whole.1.batchSlice c = sliced.1 ∧ whole.2.1.batchSlice c = sliced.2.1 ∧
       whole.2.2.1.batchSlice c = sliced.2.2.1 := by
   dsimp only [Op.rule?_scaledDotProductAttention, Option.get]
-  have h := Tensor.batchSlice_scaledDotProductAttentionBackward query key value scale.item mask
+  have h := Tensor.batchSlice_scaledDotProductAttentionBackward query key value scale.item
+    (Op.maskOf masking ms)
     none gradient c
   exact ⟨congrArg Prod.fst h, congrArg (·.2.1) h, congrArg (·.2.2.1) h⟩
 
@@ -500,26 +481,6 @@ end TorchLean.Op
 namespace TorchLean.nn.Layer.MultiheadAttention
 
 open TorchLean.Tensor
-
-/-- `Op.rule?_scaledMatmul_matrix` proved by `rfl`, so that `dsimp` rewrites the rule where the
-proof argument of `Ops.ruleOutputs` depends on it. -/
-private theorem rule?_scaledMatmul_matrix {α : Type} [Storage α] [Context α] [Op.Capabilities α]
-    {batchA batchB batch : Shape} {m n p : Nat} (hl : false = true → m = 1)
-    (hr : false = true → p = 1) (broadcastA : Shape.CanBroadcastTo batchA batch)
-    (broadcastB : Shape.CanBroadcastTo batchB batch) (order : ReduceOrder) :
-    (Op.scaledMatmul (m := m) (n := n) (p := p) false false hl hr broadcastA
-        broadcastB order).rule? (α := α) = some
-      { forward := fun xs =>
-          (TorchLean.Attention.scaledMatmul broadcastA broadcastB xs.1 xs.2.1 xs.2.2.1.item order,
-            ())
-        backward := fun xs g =>
-          let gradients := TorchLean.Attention.scaledMatmulBackward broadcastA broadcastB xs.1
-            xs.2.1 g.1 xs.2.2.1.item
-          (gradients.1, gradients.2, (), ())
-        jvp? := some fun xs dxs =>
-          (TorchLean.Attention.scaledMatmulJVP broadcastA broadcastB xs.1 dxs.1 xs.2.1 dxs.2.1
-            xs.2.2.1.item, ()) } :=
-  rfl
 
 /-- As self-attention without projection biases and dropout, the composed
 `MultiheadAttention.forward` returns, under the pure interpreter over `ℝ`, the forward of
@@ -531,24 +492,28 @@ theorem forward_eq_multiheadAttention {batch n modelWidth heads headWidth : Nat}
     (nn.Layer.MultiheadAttention.forward (m := Id) (α := ℝ) wq wk wv wo none none none none none
         x x mask seed training : Tensor ℝ [batch, n, modelWidth]) =
       ((((Op.multiheadAttention (batch := [batch]) (numHeads := heads) (dModel := modelWidth)
-        (headDim := headWidth) h1 mask).rule? (α := ℝ)).get rfl).forward
-          (wq, wk, wv, wo, x, ())).1 := by
-  dsimp only [nn.Layer.MultiheadAttention.forward, nn.functional.attentionFromScores,
-    nn.functional.linear, Ops.apply, Ops.applyAll, Ops.const, Ops.dataConst, Ops.pureApplyAll,
-    Ops.ruleOutputs, Port.Values.outs, Op.rule?_linear, rule?_scaledMatmul_matrix,
-    Op.rule?_reshape, Op.rule?_permute, Op.rule?_attentionFromScores, Op.rule?_multiheadAttention,
-    bind, pure, Functor.map, Port.Args.values, List.TProd.map, Port.Slot.map, Id.run, mapLeading,
-    Option.get, Option.filter]
-  refine (stackLeading_unstack _).symm.trans ?_
-  congr 1
-  funext i
-  rw [unstack_combine]
-  dsimp only [TorchLean.MultiheadAttention.forward]
-  congr 2
-  refine (stackLeading_unstack _).symm.trans ?_
-  congr 1
-  funext j
-  rw [attention_head, unstack_project, unstack_project, unstack_project]
-  rw [show ∀ t : Tensor ℝ .scalar, Tensor.detach t = t from fun _ => rfl, item_scalar]
+        (headDim := headWidth) h1 (Op.Masking.of mask)).rule? (α := ℝ)).get rfl).forward
+          (wq, wk, wv, wo, x, Op.maskValues mask)).1 := by
+  cases mask
+  all_goals
+    simp only [nn.Layer.MultiheadAttention.forward, nn.Layer.MultiheadAttention.projectHeads,
+      nn.Layer.MultiheadAttention.attend, nn.Layer.MultiheadAttention.expandHeads_self]
+    dsimp only [nn.functional.linear, Ops.apply, Ops.applyAll, Ops.const, Ops.dataConst,
+      Ops.pureApplyAll, Ops.ruleOutputs, Port.Values.outs, Op.rule?_linear, Op.rule?_reshape,
+      Op.rule?_permute, Op.rule?_scaledDotProductAttention, Op.rule?_multiheadAttention, bind,
+      pure, Functor.map, Port.Args.values, List.TProd.map, Port.Slot.map, Id.run, mapLeading,
+      Option.get, Option.filter, Option.map, Op.Masking.of, Op.maskOf, Op.maskArg?, Op.maskArgs,
+      Op.maskValues]
+    refine (stackLeading_unstack _).symm.trans ?_
+    congr 1
+    funext i
+    rw [unstack_combine]
+    dsimp only [TorchLean.MultiheadAttention.forward]
+    congr 2
+    refine (stackLeading_unstack _).symm.trans ?_
+    congr 1
+    funext j
+    rw [attention_head, unstack_project, unstack_project, unstack_project]
+    rw [show ∀ t : Tensor ℝ .scalar, Tensor.detach t = t from fun _ => rfl, item_scalar]
 
 end TorchLean.nn.Layer.MultiheadAttention

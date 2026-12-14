@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Builder
+public import TorchLean.NN.Functional.Graph
 
 /-!
 # Graph attention networks
@@ -18,20 +19,23 @@ normalizes the scores over the neighbors of `i` by a softmax (eq. (2)) and sums 
 projected features with these weights (eq. (4)). The heads are concatenated, eq. (5), or averaged,
 eq. (6).
 
-- `nn.gatConv` is the layer on one graph of `n` nodes, PyTorch Geometric's `GATConv`. The score
-  splits as `a_dstᵀ h_i + a_srcᵀ h_j`: two products batched over the heads give each node's target
-  and source score, which `functional.add` broadcasts to their common shape, the `heads × n × n`
-  score matrix, and adds. `Op.leakyReLU` follows, and `functional.attentionFromScores` takes the
-  softmax over the neighbors under the adjacency mask and the weighted sum of the neighbors'
-  features. With `dropout` the attention weights go through `functional.dropout` in training, as in
-  `nn.Layer.multiheadAttention`.
+- `nn.gatConv` is the layer on one graph of `n` nodes given as an edge list (`nn.Graph`, PyTorch
+  Geometric's `edge_index`), PyTorch Geometric's `GATConv`. The score splits as
+  `a_dstᵀ h_i + a_srcᵀ h_j`: each node's source and target score per head, `[n, heads]`
+  (a product with the attention vector and a sum over the features), is read at every edge's
+  source and target (`functional.gatherRows`) and added, so the scores are `[count, heads]`, one
+  per edge. `Op.leakyReLU` follows, `functional.segmentSoftmax` normalizes them over the incoming
+  edges of each node, with dropout of these weights in training (`functional.dropout`, one sample
+  per edge and head), and each node sums its incoming edges' projected source features with these
+  weights (`functional.scatterRows`). No `[heads, n, n]` tensor is built, on any backend.
 - `nn.gat` is the paper's two-layer network for node classification (Section 3.3): dropout, a
   layer of `heads` concatenated heads, the activation (ELU), dropout again and an output layer
   averaging `outputHeads` heads into the class scores.
 
-`GATConv.adjacency n edges` is the mask of PyTorch Geometric's `edge_index` pairs
-`(source, target)`. A node with no neighbor and no self-loop gets zero features before the bias,
-as the masked softmax gives it no weights.
+With `addSelfLoops` the layer attends along `graph.withSelfLoops`: its self-loops removed, then one
+added at every node, as PyTorch Geometric does. A node with no incoming edge gets zero features
+before the bias. Each listed edge counts once, so a repeated edge counts twice in the softmax, as in
+PyTorch Geometric.
 
 The leaky ReLU and the ELU have no LibTorch kernel; on CUDA they run on TorchLean's generated
 kernels (`LibTorch.OpKernel.generated`).
@@ -71,26 +75,16 @@ structure GATConv.Config where
 
 namespace GATConv
 
-/-- The mask of the edges `(source, target)`, PyTorch Geometric's `edge_index` columns: entry
-`[i, j]` is `true` when an edge runs from `j` to `i`, so that node `i` attends to node `j`. An
-undirected graph lists each edge both ways. -/
-def adjacency (n : Nat) (edges : List (Nat × Nat)) : Tensor Bool [n, n] :=
-  Tensor.stackLeading fun i => Tensor.stackLeading fun j =>
-    Tensor.scalar (edges.contains (j.1, i.1))
-
 namespace Config
 
 /-- The features of a node: `heads * outChannels` concatenated, `outChannels` averaged. -/
 def outputWidth (config : GATConv.Config) : Nat :=
   if config.concat then config.heads * config.outChannels else config.outChannels
 
-/-- The mask the layer attends under: `adjacency`, and the diagonal with `addSelfLoops`. -/
-def mask (config : GATConv.Config) {n : Nat} (adjacency : Tensor Bool [n, n]) :
-    Tensor Bool [n, n] :=
-  if config.addSelfLoops then
-    Tensor.zipWith (· || ·) adjacency
-      (Tensor.stackLeading fun i => Tensor.stackLeading fun j => Tensor.scalar (decide (i = j)))
-  else adjacency
+/-- The graph the layer attends along: `graph`, with its self-loops replaced by one at every node
+when `addSelfLoops`. -/
+def graph (config : GATConv.Config) {n : Nat} (graph : Graph n) : Graph n :=
+  if config.addSelfLoops then graph.withSelfLoops else graph
 
 /-- Positive widths and heads and a dropout probability in `[0, 1]`. -/
 def validate (config : GATConv.Config) (inChannels : Nat) : Except String Unit := do
@@ -105,75 +99,84 @@ def validate (config : GATConv.Config) (inChannels : Nat) : Except String Unit :
 
 end Config
 
-/-- The attention of every head over the graph, `heads × n × width`, before the heads are joined:
-the projection `W x` of each node (one `functional.linear` at the leading shape `[n]`, no bias,
-with the weight `[heads * width, inChannels]` in the layout of `Linear`) split into heads, the
-scores `LeakyReLU(a_dstᵀ h_i + a_srcᵀ h_j)` of the edges allowed by `mask`, and the
-softmax-weighted sum of the neighbors' projections, with dropout of the weights when `dropout?`
-is set and `training` (`functional.attentionFromScores`). -/
+/-- The attention of every head over the edges of `graph`, `n × heads × width`, before the heads
+are joined: the projection `W x` of each node (one `functional.linear` at the leading shape `[n]`,
+no bias, with the weight `[heads * width, inChannels]` in the layout of `Linear`) split into heads;
+each node's source and target score `a_srcᵀ h_j` and `a_dstᵀ h_i` per head (`functional.mul` by
+the attention vectors and `functional.sum` over the features); the score
+`LeakyReLU(a_dstᵀ h_i + a_srcᵀ h_j)` of every edge `j → i`, read at its two ends
+(`functional.gatherRows`); the softmax over the incoming edges of each node
+(`functional.segmentSoftmax`), through `functional.dropout` when `dropout?` is set and `training`;
+and at each node the sum over its incoming edges of the weight times the source's projection
+(`functional.gatherRows`, `functional.mul`, `functional.scatterRows .sum` into zeros). -/
 def forward {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {n inChannels heads width : Nat}
     (weight : Ref (m := m) (α := α) [heads * width, inChannels])
     (source target : Ref (m := m) (α := α) [heads, width])
-    (negativeSlope : Rat) (mask : Tensor Bool [n, n]) (dropout? : Option Float) (seed : Nat)
+    (negativeSlope : Rat) (graph : Graph n) (dropout? : Option Float) (seed : Nat)
     (training : Bool) (input : Ref (m := m) (α := α) [n, inChannels]) :
-    m (Ref (m := m) (α := α) [heads, n, width]) := do
+    m (Ref (m := m) (α := α) [n, heads, width]) := do
   let projected ← functional.linear (m := m) (α := α) (leadingShape := [n]) input weight
-  let split ← Ops.apply (m := m) (α := α)
-    (.reshape (s := [n, heads * width]) (t := [n, heads, width]) (by simp)) (projected, ())
   let features ← Ops.apply (m := m) (α := α)
-    (.permute (s := [n, heads, width]) (Shape.adjacentSwap [n, heads, width] 0)
-      (Shape.swapAdjacentAtDepth [n, heads, width] 0) (by tensor_shape)) (split, ())
-  -- The score of every node against one attention vector per head, `heads × n × 1`.
+    (.reshape (s := [n, heads * width]) (t := [n, heads, width]) (by simp)) (projected, ())
+  -- The score of every node against one attention vector per head, `n × heads`.
   let score := fun (attention : Ref (m := m) (α := α) [heads, width]) => do
-    let column ← Ops.apply (m := m) (α := α)
-      (.reshape (s := [heads, width]) (t := [heads, width, 1]) (by simp)) (attention, ())
-    Ops.apply (m := m) (α := α)
-      (.matmul (batchA := [heads]) (batchB := [heads]) (batch := [heads]) (m := n) (n := width)
-        (p := 1) false false (fun h => nomatch h) (fun h => nomatch h)
-        (Shape.CanBroadcastTo.refl _) (Shape.CanBroadcastTo.refl _)) (features, column, ())
-  let sourceScores ← score source
-  let targetScores ← score target
-  let sourceRow ← Ops.apply (m := m) (α := α)
-    (.reshape (s := [heads, n, 1]) (t := [heads, 1, n]) (by simp))
-    (sourceScores, ())
-  -- Entry `[h, i, j]` is `a_dstᵀ h_i + a_srcᵀ h_j` of head `h`.
-  let scores ← functional.add (m := m) (α := α) targetScores sourceRow
+    let weighted ← functional.mul (m := m) (α := α) features attention
+    let total ← functional.sum (m := m) (α := α) weighted (some [⟨2, by simp⟩])
+    pure (Ref.cast (m := m) (α := α) (t := [n, heads]) rfl total)
+  let sourceScores ← functional.gatherRows (m := m) (α := α) (← score source) graph.source
+  let targetScores ← functional.gatherRows (m := m) (α := α) (← score target) graph.target
+  -- Entry `[k, h]` is `a_dstᵀ h_i + a_srcᵀ h_j` of head `h` at edge `k : j → i`.
+  let scores ← Ops.apply (m := m) (α := α) (.add (s := [graph.count, heads]))
+    (targetScores, sourceScores, ())
   let scores ← (Activation.Kind.leakyReLU negativeSlope).forward (m := m) (α := α) scores
-  functional.attentionFromScores (m := m) (α := α) (batch := [heads]) (rows := n) (keys := n)
-    (width := width) scores features (some mask) dropout? seed training
+  let attention ← functional.segmentSoftmax (m := m) (α := α) graph scores
+  let attention ← match dropout? with
+    | some p => functional.dropout (m := m) (α := α) attention p seed training
+    | none => pure attention
+  let column ← Ops.apply (m := m) (α := α)
+    (.reshape (s := [graph.count, heads]) (t := [graph.count, heads, 1]) (by simp)) (attention, ())
+  let messages ← functional.gatherRows (m := m) (α := α) projected graph.source
+  let messages ← Ops.apply (m := m) (α := α)
+    (.reshape (s := [graph.count, heads * width]) (t := [graph.count, heads, width]) (by simp))
+    (messages, ())
+  let weighted ← functional.mul (m := m) (α := α) column messages
+  let weighted ← Ops.apply (m := m) (α := α)
+    (.reshape (s := [graph.count, heads, width]) (t := [graph.count, heads * width]) (by simp))
+    (weighted, ())
+  let zeros ← functional.full (m := m) (α := α) [n, heads * width] 0
+  let attended ← functional.scatterRows (m := m) (α := α) .sum zeros graph.target weighted
+  Ops.apply (m := m) (α := α)
+    (.reshape (s := [n, heads * width]) (t := [n, heads, width]) (by simp)) (attended, ())
 
 /-- The heads of `GATConv.forward` joined into the features of each node: concatenated in head
 order, `n × heads * width`, or averaged, `n × width`. -/
 def join {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
-    {n heads width : Nat} (concat : Bool) (attended : Ref (m := m) (α := α) [heads, n, width]) :
+    {n heads width : Nat} (concat : Bool) (attended : Ref (m := m) (α := α) [n, heads, width]) :
     m (Ref (m := m) (α := α) [n, if concat then heads * width else width]) :=
   match concat with
-  | true => do
-      let nodeMajor ← Ops.apply (m := m) (α := α)
-        (.permute (s := [heads, n, width]) (Shape.adjacentSwap [heads, n, width] 0)
-          (Shape.swapAdjacentAtDepth [heads, n, width] 0) (by tensor_shape)) (attended, ())
+  | true =>
       Ops.apply (m := m) (α := α)
-        (.reshape (s := [n, heads, width]) (t := [n, heads * width]) (by simp)) (nodeMajor, ())
+        (.reshape (s := [n, heads, width]) (t := [n, heads * width]) (by simp)) (attended, ())
   | false =>
-      Ref.cast (Shape.reduce_singleton _ ⟨0, Shape.AxisInBounds.proof⟩) <$>
+      Ref.cast (Shape.reduce_singleton _ ⟨1, Shape.AxisInBounds.proof⟩) <$>
         Ops.apply (m := m) (α := α)
-          (.mean (s := [heads, n, width]) [⟨0, Shape.AxisInBounds.proof⟩] false)
+          (.mean (s := [n, heads, width]) [⟨1, Shape.AxisInBounds.proof⟩] false)
           (attended, ())
 
 end GATConv
 
 /-- A graph attention layer on a graph of `n` nodes with `inChannels` features, attending along
-`adjacency` (`[i, j]` is `true` when node `i` reads node `j`, as `GATConv.adjacency` builds it)
-and from each node to itself when `config.addSelfLoops`. The state is the weight
+the edges of `graph` (edge `j → i` lets node `i` read node `j`), with its self-loops replaced by
+one at every node when `config.addSelfLoops`. The state is the weight
 `[heads * outChannels, inChannels]` (PyTorch Geometric's `lin.weight`), the source and target
 attention vectors `[heads, outChannels]`, all Glorot uniform as in PyTorch Geometric, and with
 `config.bias` the bias `[outputWidth]`, zero. PyTorch analogue:
 `torch_geometric.nn.GATConv(inChannels, outChannels, heads, concat, negative_slope, dropout,
-add_self_loops, bias=bias)` on the `edge_index` of `adjacency`. -/
-def gatConv {n inChannels : Nat} (adjacency : Tensor Bool [n, n]) (config : GATConv.Config) :
+add_self_loops, bias=bias)` on the `edge_index` of `graph`. -/
+def gatConv {n inChannels : Nat} (graph : Graph n) (config : GATConv.Config) :
     Builder (Sequential [n, inChannels] [n, config.outputWidth]) :=
   match config.validate inChannels with
   | .error message => pure <| Sequential.invalid _ _ "GATConv" message
@@ -186,7 +189,7 @@ def gatConv {n inChannels : Nat} (adjacency : Tensor Bool [n, n]) (config : GATC
   withInitializationSeed attentionInit fun sourceSeed =>
   withInitializationSeed attentionInit fun targetSeed =>
   withDropoutSeed config.dropout fun dropoutSeed =>
-  let mask := config.mask adjacency
+  let edges := config.graph graph
   let weightShapes : List Shape := [[heads * width, inChannels], [heads, width], [heads, width]]
   let biasShape : Shape := [config.outputWidth]
   let biasShapes := Layer.optionalShapes config.bias biasShape ++ []
@@ -215,7 +218,7 @@ def gatConv {n inChannels : Nat} (adjacency : Tensor Bool [n, n]) (config : GATC
             let .cons weight (.cons source (.cons target extra)) := state
             let (bias, _) := Layer.takeOptional config.bias biasShape extra
             let attended ← GATConv.forward (m := m) (α := α) weight source target
-              config.negativeSlope mask config.dropout dropoutSeed (mode == Mode.train) input
+              config.negativeSlope edges config.dropout dropoutSeed (mode == Mode.train) input
             let joined ← GATConv.join (m := m) (α := α) config.concat attended
             let joined : Ref (m := m) (α := α) [n, config.outputWidth] := Ref.cast rfl joined
             match bias with
@@ -260,22 +263,22 @@ def output (config : GAT.Config) : GATConv.Config :=
 end GAT.Config
 
 /-- The two-layer graph attention network on a graph of `n` nodes with `inChannels` features:
-dropout, `gatConv adjacency config.hidden`, the activation, dropout and
-`gatConv adjacency config.output`, giving `outChannels` class scores per node. Train it with the
+dropout, `gatConv graph config.hidden`, the activation, dropout and
+`gatConv graph config.output`, giving `outChannels` class scores per node. Train it with the
 cross-entropy over the class axis on the labeled nodes. PyTorch analogue:
 `torch_geometric.nn.models.GAT(inChannels, hiddenChannels, 2, outChannels, dropout, act='elu',
 heads=heads)`, whose output layer has one head. -/
-def gat {n inChannels : Nat} (adjacency : Tensor Bool [n, n]) (config : GAT.Config) :
+def gat {n inChannels : Nat} (graph : Graph n) (config : GAT.Config) :
     Builder (Sequential [n, inChannels] [n, config.outChannels]) := do
   let dropoutLayer : (width : Nat) → Builder (Sequential [n, width] [n, width]) := fun width =>
     match config.dropout with
     | none => pure (Sequential.id [n, width])
     | some p => dropout (shape := [n, width]) p
   let inputDropout ← dropoutLayer inChannels
-  let hidden ← gatConv (inChannels := inChannels) adjacency config.hidden
+  let hidden ← gatConv (inChannels := inChannels) graph config.hidden
   let act ← activation (s := [n, config.hidden.outputWidth]) config.activation
   let hiddenDropout ← dropoutLayer config.hidden.outputWidth
-  let output ← gatConv (inChannels := config.hidden.outputWidth) adjacency config.output
+  let output ← gatConv (inChannels := config.hidden.outputWidth) graph config.output
   pure (inputDropout >>> hidden >>> act >>> hiddenDropout >>> output)
 
 end nn

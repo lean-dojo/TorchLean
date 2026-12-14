@@ -12,7 +12,8 @@ public import TorchLean.NN.Builder.Layer -- shake: keep
 # Convolution
 
 The configuration record of convolution and transpose convolution layers of any spatial rank.
-`Conv.Config` extends `Shape.Window` with an output width, a weight initialization, a group
+`Conv.Config` extends `Shape.Window` with an output width, an optional weight initialization
+(by default Xavier uniform with PyTorch's fans of the weight, `Conv.Config.kernelInit`), a group
 count and whether the layer has a bias. `nn.conv` computes its output grid with
 `Shape.Window.convOutputSpatial` and `nn.convTranspose` with
 `Shape.Window.transposedOutputSpatial`. `Conv.Config.validate` checks a convolution with
@@ -29,8 +30,9 @@ namespace nn
 structure Conv.Config (d : Nat) extends Shape.Window d where
   /-- Number of output channels. Must be positive when the layer is validated. -/
   outChannels : Nat
-  /-- Initialization scheme for the kernel weights. -/
-  weightInit : Init.Scheme := .uniform (-0.1) 0.1
+  /-- Initialization scheme for the kernel weights; by default (`none`) Xavier uniform with
+  PyTorch's fans of the weight (`Layer.convInit`, `Init.Scheme.xavierOf`). -/
+  weightInit? : Option Init.Scheme := none
   /-- PyTorch's `groups`: the channels split into this many groups, each output group reading only
   its input group, and the weight is `(outChannels, inChannels / groups, kernel...)`, or
   `(inChannels, outChannels / groups, kernel...)` for a transpose convolution. It must divide both
@@ -42,13 +44,30 @@ structure Conv.Config (d : Nat) extends Shape.Window d where
 
 namespace Conv.Config
 
+/-- The weight shape of the convolution from `inChannels` channels,
+`[outChannels, inChannels / groups, kernel...]`, or with `transposed` that of the transpose
+convolution, `[inChannels, outChannels / groups, kernel...]`. -/
+def weightShape {d : Nat} (config : Conv.Config d) (inChannels : Nat)
+    (transposed : Bool := false) : Shape :=
+  if transposed then
+    Shape.dim inChannels (Shape.dim (config.outChannels / config.groups) (List.ofFn config.kernel))
+  else
+    Shape.dim config.outChannels (Shape.dim (inChannels / config.groups) (List.ofFn config.kernel))
+
+/-- The kernel initialization of the convolution (or, with `transposed`, the transpose
+convolution) from `inChannels` channels: `weightInit?`, or Xavier uniform with PyTorch's fans of
+its weight shape (`Layer.convInit`). -/
+def kernelInit {d : Nat} (config : Conv.Config d) (inChannels : Nat)
+    (transposed : Bool := false) : Init.Scheme :=
+  Layer.convInit (config.weightShape inChannels transposed) config.weightInit?
+
 /-- Check the channel counts, the group count, the forward output grid
 `config.convOutputSpatial input` and the kernel initialization with `validateConvolution`. -/
 def validate {d : Nat} (config : Conv.Config d)
     (inChannels : Nat) (input : Tensor Nat [d])
     (kind : String := "Conv") : Except String Unit :=
   validateConvolution inChannels config.outChannels config.groups input config.toWindow
-    (config.convOutputSpatial input) config.weightInit kind
+    (config.convOutputSpatial input) (config.kernelInit inChannels) kind
 
 end Conv.Config
 

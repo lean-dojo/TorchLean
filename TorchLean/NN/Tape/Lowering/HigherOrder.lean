@@ -228,12 +228,12 @@ end NodeData.PreservesJet
 /-- Node-local jet laws for a real and a nested-dual executable graph, node by node in their
 recorded order. -/
 inductive GraphData.PreservesJet (E : Type*) [NormedAddCommGroup E] [NormedSpace ℝ E]
-    (n : Nat) {Δ : Type} {Γ : List Shape} : {shapes : List Shape} →
+    (n : Nat) {Δ : Type} {Γ : List Shape} : {shapes : SnocList Shape} →
     GraphData ℝ Δ Γ shapes → GraphData (Dual.Nested ℝ n) Δ Γ shapes → Prop where
   /-- An empty graph preserves the supplied input jets. -/
   | nil : PreservesJet E n .nil .nil
   /-- Appending a pair of nodes whose forward maps preserve jets extends the law. -/
-  | snoc {shapes : List Shape} {shape : Shape}
+  | snoc {shapes : SnocList Shape} {shape : Shape}
       {real : GraphData ℝ Δ Γ shapes} {nested : GraphData (Dual.Nested ℝ n) Δ Γ shapes}
       {realNode : NodeData ℝ Δ (Γ ++ shapes) shape}
       {nestedNode : NodeData (Dual.Nested ℝ n) Δ (Γ ++ shapes) shape}
@@ -244,7 +244,7 @@ inductive GraphData.PreservesJet (E : Type*) [NormedAddCommGroup E] [NormedSpace
 namespace GraphData.PreservesJet
 
 variable {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : Nat}
-  {Δ : Type} {Γ shapes : List Shape}
+  {Δ : Type} {Γ : List Shape} {shapes : SnocList Shape}
   {real : GraphData ℝ Δ Γ shapes} {nested : GraphData (Dual.Nested ℝ n) Δ Γ shapes}
 
 /-- Graph evaluation preserves the jet relation for the entire saved context. -/
@@ -259,7 +259,7 @@ theorem eval (h : GraphData.PreservesJet E n real nested) (directions : Fin n �
   | @snoc shapes shape real nested realNode nestedNode _ hnode ih =>
       obtain ⟨hsmooth, hvalue⟩ := hnode directions x _ _ data ih
       simpa only [GraphData.eval, hvalue] using
-        (ih.snoc hsmooth).cast (List.append_assoc Γ shapes [shape])
+        (ih.snoc hsmooth).cast (SnocList.append_toList_snoc Γ shapes shape)
 
 /-- For jet-related inputs, `tangentTensor` of the nested evaluation at any graph output is the
 `n`-th iterated derivative of the real evaluation along `directions`. -/

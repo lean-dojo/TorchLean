@@ -552,12 +552,15 @@ LAYER_RANKS = {library: rank for rank, library in enumerate(LIBRARY_ROOTS)}
 # The directories that hold the six libraries.
 SOURCE_DIRECTORIES = ("TorchLean", "TorchLeanExamples", "TorchLeanTest")
 # The files of the CPU core's `@[extern]` declarations, implemented in the C files of csrc/cpu/: the
-# tensor kernels and the checkpoint writer's file sync in torchlean_tensor.c, and the profiler's
-# thread id and cell in profiler_thread.c.
+# tensor kernels, the binary32 rounding of a `FloatArray`, the table of index positions and the
+# checkpoint writer's file sync in torchlean_tensor.c, and the profiler's thread id, cell and
+# capture gate in profiler_thread.c.
 TENSOR_NATIVE_FILES = (
     "TorchLean/Tensor/Storage.lean",
     "TorchLean/Tensor/Native/Pointwise.lean",
     "TorchLean/Tensor/Native/Transpose.lean",
+    "TorchLean/Tensor/Movement/Positions.lean",
+    "TorchLean/NN/TensorTransfer.lean",
     "TorchLean/NN/Checkpoint/Format.lean",
     "TorchLean/NN/Profiler/Capture.lean",
 )
@@ -565,7 +568,7 @@ CPU_NATIVE_SOURCES = ("csrc/cpu/torchlean_tensor.c", "csrc/cpu/profiler_thread.c
 CUDA_STUB_SOURCE = "csrc/libtorch/unavailable.c"
 CUDA_SOURCES = tuple(f"csrc/libtorch/{name}.cpp" for name in (
     "buffer", "controls", "kernels", "torchlean", "matmul", "losses", "conv_pool", "tree", "replay",
-    "replay_capture", "replay_launch"))
+    "replay_capture", "replay_launch", "exact"))
 LEAN_PACKAGE = "TorchLean"
 # The library check, a file that is not a module: `scripts/lake.sh lint` runs it with `lean` once
 # the libraries are built. A chain of its imports must reach every module of the six libraries but

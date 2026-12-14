@@ -52,7 +52,7 @@ Optimizer updates and checkpoint schemas share this alias map. Storage identity 
 tensor elements.
 
 Each call rebuilds the reference index from the list, so a change in the alias layout shows at the
-next call, and the index avoids pairwise identity checks among independent storages.
+next call, and only storages of one shape are compared.
 -/
 def canonicalSlotIndices {α : Type} [Storage α] {ss : List Shape}
     (parameters : ParamList α ss) : IO (Array (Option Nat)) :=

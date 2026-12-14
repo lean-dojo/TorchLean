@@ -102,27 +102,21 @@ private def input (label : String) (inputs : Array Buffer) (k : Nat) : Result Bu
 
 /-- The pointwise node of shape `s` over the value parents `ids`, which may repeat, read from the
 tape, which it does not extend: `forward` of their values followed by `extra`, the host inputs
-uploaded for the node, and where `ids` require gradients, `backward` of the same inputs and the
-seed, one gradient per parent, named by its position among the parents. The node keeps `extra` as
-its workspace. -/
+uploaded for the node, and `backward` of the same inputs and the seed, one computation of a
+gradient per parent, named by its position among the parents, which runs only where that parent
+requires a gradient (`Tape.node`). The node keeps `extra` as its workspace. -/
 private def node {s : Shape} (t : Tape SomeBuffer) (name : String) (ids : Array Nat)
     (extra : Array Buffer) (forward : Array Buffer → Result Buffer)
-    (backward : Array Buffer → Buffer → Result (Array Buffer)) :
+    (backward : Array Buffer → Buffer → Array (Unit → Result Buffer)) :
     Result (Node SomeBuffer) := do
   let values ← ids.mapM fun id => Tape.requireValue t id s
   let inputs := values ++ extra
   let y ← forward inputs
-  let node : Node SomeBuffer :=
-    { name := some name
-      value := { shape := s, buffer := y }
-      requiresGrad := ids.any fun id => (t.getNode? id).any (·.requiresGrad)
-      parents := ids
-      workspace := extra.map SomeBuffer.ofWorkspace
-      backward := fun seed => do
-        let seed ← seed.validateAt s
-        let grads ← backward inputs seed.buffer
-        pure <| grads.mapIdx fun k g => (k, ({ shape := s, buffer := g } : SomeBuffer)) }
-  pure node
+  pure <| Tape.node t name { shape := s, buffer := y } ids
+    (workspace := extra.map SomeBuffer.ofWorkspace) fun g flags =>
+      (backward inputs g).zipIdx.filterMapM fun (part, k) =>
+        if flags[k]?.getD false then return some (k, { shape := s, buffer := ← part () })
+        else return none
 
 /-- The contract `generated.{label}`, whose value and VJP `suite` compares with the CPU tape.
 `vendor` names the functions an entry takes from the vendor math library, and `native` the
@@ -158,10 +152,9 @@ def contract (label : String) (vendor : List String := []) (native : List String
 node: `node` reads the node from the tape, and the entry appends it, so the append updates the node
 array in place. A failed recording returns the tape it was given. -/
 private def entry {ins : List Port} {s : Shape} (label : String) (vendor native : List String)
-    (node : Tape SomeBuffer → String → Port.Args (fun _ => Nat) (Tensor Float ·) ins →
-      Result (Node SomeBuffer)) :
+    (node : Tape SomeBuffer → String → Parents ins → Result (Node SomeBuffer)) :
     OpKernel ins [.value s] where
-  record t name _ args := pure <| match node t name args with
+  record := OpKernel.onHost fun t name _ args => pure <| match node t name args with
     | .ok node => let (t, id) := t.addNode node; (t, .ok (id, ()))
     | .error message => (t, .error message)
   contract? := some (contract label vendor native)
@@ -325,8 +318,8 @@ def softplusBackward (beta threshold : Float) : Kernels :=
       else if Algebraic.isZero beta then 0 * g else v * g))
 
 /-- The pullback of a clamp in its input from `x`, `lo`, `hi` and the seed: `Tensor.clampDerivative`
-by `ties` times the seed (`clampDerivative_mul_eq_select`, `clampDerivative_closed_mul_eq_select`).
--/
+by `ties` times the seed (`clampDerivative_mul_eq_select`, `clampDerivative_closed_mul_eq_select`,
+`ite_mul_seed` at `.split`). -/
 def clampBackward : Tensor.ClampTies → Kernels
   | .interior =>
     Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
@@ -338,10 +331,18 @@ def clampBackward : Tensor.ClampTies → Kernels
       pure (if x > lo then (if hi > x then 1 * g else if x == hi then 1 * g else 0 * g)
         else if x == lo then (if hi > x then 1 * g else if x == hi then 1 * g else 0 * g)
         else 0 * g))
+  | .split =>
+    Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
+      let x ← read 0 i; let lo ← read 1 i; let hi ← read 2 i; let g ← read 3 i
+      pure (if lo > x then 0 * g else if x > hi then 0 * g
+        else if hi > lo then
+          (if x == lo then ((1 / 2 : Rat) : α) * g
+          else if x == hi then ((1 / 2 : Rat) : α) * g else 1 * g)
+        else 1 * g))
 
 /-- The pullback of a clamp in its lower bound from `x`, `lo`, `hi` and the seed:
 `Tensor.clampLowerDerivative` by `ties` times the seed (`clampLowerDerivative_mul_eq_select`,
-`clampLowerDerivative_closed_mul_eq_select`). -/
+`clampLowerDerivative_closed_mul_eq_select`, `ite_mul_seed` at `.split`). -/
 def clampLowerBackward : Tensor.ClampTies → Kernels
   | .interior =>
     Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
@@ -354,10 +355,28 @@ def clampLowerBackward : Tensor.ClampTies → Kernels
       let x ← read 0 i; let lo ← read 1 i; let hi ← read 2 i; let g ← read 3 i
       pure (if lo > x then (if hi > lo then 1 * g else if lo == hi then 1 * g else 0 * g)
         else 0 * g))
+  | .split =>
+    Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
+      let x ← read 0 i; let lo ← read 1 i; let hi ← read 2 i; let g ← read 3 i
+      pure (if hi > lo then
+          (if lo > x then 1 * g else if x == lo then ((1 / 2 : Rat) : α) * g else 0 * g)
+        else if lo == hi then (if lo > x then 1 * g else 0 * g)
+        else 0 * g))
+
+/-- `clampUpperBackward .split`, a declaration of its own so that certifying its two kernels
+(`Program.of`) has a heartbeat budget apart from the other two rules'. -/
+def clampUpperSplitBackward : Kernels :=
+  Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
+    let x ← read 0 i; let lo ← read 1 i; let hi ← read 2 i; let g ← read 3 i
+    pure (if lo > hi then 1 * g
+      else if hi > lo then
+        (if x > hi then 1 * g else if x == hi then ((1 / 2 : Rat) : α) * g else 0 * g)
+      else if lo == hi then (if x > hi then 1 * g else 0 * g)
+      else 0 * g))
 
 /-- The pullback of a clamp in its upper bound from `x`, `lo`, `hi` and the seed:
 `Tensor.clampUpperDerivative` by `ties` times the seed (`clampUpperDerivative_mul_eq_select`,
-`clampUpperDerivative_closed_mul_eq_select`). -/
+`clampUpperDerivative_closed_mul_eq_select`, `ite_mul_seed` at `.split`). -/
 def clampUpperBackward : Tensor.ClampTies → Kernels
   | .interior =>
     Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
@@ -373,10 +392,11 @@ def clampUpperBackward : Tensor.ClampTies → Kernels
         else if x == lo then (if x > hi then 1 * g else 0 * g)
         else if lo > x then (if lo > hi then 1 * g else 0 * g)
         else 0 * g))
+  | .split => clampUpperSplitBackward
 
 /-- The pullback of `maximum x b`, a clamp from below, in `x` from `x`, `b` and the seed:
 `Tensor.clampBelowDerivative` by `ties` times the seed (`ite_mul_seed`,
-`clampBelowDerivative_closed_mul_eq_select`). -/
+`clampBelowDerivative_closed_mul_eq_select`, `ite_mul_seed` at `.split`). -/
 def clampBelowBackward : Tensor.ClampTies → Kernels
   | .interior =>
     Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
@@ -386,10 +406,14 @@ def clampBelowBackward : Tensor.ClampTies → Kernels
     Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
       let x ← read 0 i; let b ← read 1 i; let g ← read 2 i
       pure (if x > b then 1 * g else if x == b then 1 * g else 0 * g))
+  | .split =>
+    Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
+      let x ← read 0 i; let b ← read 1 i; let g ← read 2 i
+      pure (if b > x then 0 * g else if x == b then ((1 / 2 : Rat) : α) * g else 1 * g))
 
 /-- The pullback of `minimum x b`, a clamp from above, in `x` from `x`, `b` and the seed:
 `Tensor.clampAboveDerivative` by `ties` times the seed (`ite_mul_seed`,
-`clampAboveDerivative_closed_mul_eq_select`). -/
+`clampAboveDerivative_closed_mul_eq_select`, `ite_mul_seed` at `.split`). -/
 def clampAboveBackward : Tensor.ClampTies → Kernels
   | .interior =>
     Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
@@ -399,6 +423,10 @@ def clampAboveBackward : Tensor.ClampTies → Kernels
     Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
       let x ← read 0 i; let b ← read 1 i; let g ← read 2 i
       pure (if b > x then 1 * g else if x == b then 1 * g else 0 * g))
+  | .split =>
+    Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
+      let x ← read 0 i; let b ← read 1 i; let g ← read 2 i
+      pure (if x > b then 0 * g else if x == b then ((1 / 2 : Rat) : α) * g else 1 * g))
 
 /-! ## The kernels are the rules' functions -/
 
@@ -595,13 +623,13 @@ open Generated
 
 private def generatedReciprocal {s : Shape} : OpKernel [.value s] [.value s] :=
   entry "reciprocal" [] [] fun t name (x, ()) =>
-    node (s := s) t name #[x] #[] (reciprocal.run s "reciprocal") fun xs g => do
-      pure #[← reciprocalBackward.run s "reciprocal" (xs.push g)]
+    node (s := s) t name #[x] #[] (reciprocal.run s "reciprocal") fun xs g =>
+      #[fun _ => reciprocalBackward.run s "reciprocal" (xs.push g)]
 
 private def generatedLeakyReLU {s : Shape} : OpKernel [.value s, .frozen []] [.value s] :=
   entry "leakyReLU" [] [] fun t name (x, slope, ()) =>
-    node (s := s) t name #[x] #[] ((leakyReLU slope.item).run s "leakyReLU") fun xs g => do
-      pure #[← (leakyReLUBackward slope.item).run s "leakyReLU" (xs.push g)]
+    node (s := s) t name #[x] #[] ((leakyReLU slope.item).run s "leakyReLU") fun xs g =>
+      #[fun _ => (leakyReLUBackward slope.item).run s "leakyReLU" (xs.push g)]
 
 /-- ELU: the generated scaling, the vendor's `expm1`, then the generated selection; the pullback
 takes the vendor's `exp` of the scaled input. -/
@@ -613,9 +641,9 @@ private def generatedELU {s : Shape} :
       (fun xs => do
         let u ← (eluInput inputScale).run s "elu" xs
         (eluSelect alpha scale).run s "elu" (xs.push (Buffer.expm1 u)))
-      fun xs g => do
+      fun xs g => #[fun _ => do
         let u ← (eluInput inputScale).run s "elu" xs
-        pure #[← (eluBackward alpha scale inputScale).run s "elu" (xs ++ #[Buffer.exp u, g])]
+        (eluBackward alpha scale inputScale).run s "elu" (xs ++ #[Buffer.exp u, g])]
 
 /-- Softplus at its linear tail: the generated scaling `u = x * beta`, the vendor's
 `log1p (exp (-|u|))`, then the generated selection; the pullback takes the vendor's sigmoid of `u`.
@@ -630,10 +658,9 @@ private def generatedSoftplus {s : Shape} :
         let u ← (eluInput beta).run s "softplus" xs
         (softplusSelect beta threshold).run s "softplus"
           (xs.push (Buffer.log1p (Buffer.exp (Buffer.neg (Buffer.abs u))))))
-      fun xs g => do
+      fun xs g => #[fun _ => do
         let u ← (eluInput beta).run s "softplus" xs
-        pure #[← (softplusBackward beta threshold).run s "softplus"
-          (xs ++ #[Buffer.sigmoid u, g])]
+        (softplusBackward beta threshold).run s "softplus" (xs ++ #[Buffer.sigmoid u, g])]
 
 /-- A clamp's frozen scalar bound uploaded at the element count and dtype of `x`. -/
 private def clampBound (x : Buffer) (bound : Tensor Float []) : Buffer :=
@@ -647,7 +674,7 @@ private def generatedClamp {s : Shape} (ties : Tensor.ClampTies) :
     let x' ← Tape.requireValue t x s
     node (s := s) t name #[x] #[clampBound x' lo, clampBound x' hi]
       (fun xs => do pure (Buffer.clamp (← input "clamp" xs 0) lo.item hi.item))
-      fun xs g => do pure #[← (clampBackward ties).run s "clamp" (xs.push g)]
+      fun xs g => #[fun _ => (clampBackward ties).run s "clamp" (xs.push g)]
 
 /-- Clamp from below at a frozen bound by LibTorch's `Buffer.maximum` of the input and the uploaded
 bound; the pullback is the generated mask of `ties` times the seed. -/
@@ -657,7 +684,7 @@ private def generatedClampBelow {s : Shape} (ties : Tensor.ClampTies) :
     let x' ← Tape.requireValue t x s
     node (s := s) t name #[x] #[clampBound x' lo]
       (fun xs => do pure (Buffer.maximum (← input "clamp" xs 0) (← input "clamp" xs 1)))
-      fun xs g => do pure #[← (clampBelowBackward ties).run s "clamp" (xs.push g)]
+      fun xs g => #[fun _ => (clampBelowBackward ties).run s "clamp" (xs.push g)]
 
 /-- Clamp from above at a frozen bound by LibTorch's `Buffer.minimum` of the input and the uploaded
 bound; the pullback is the generated mask of `ties` times the seed. -/
@@ -667,7 +694,7 @@ private def generatedClampAbove {s : Shape} (ties : Tensor.ClampTies) :
     let x' ← Tape.requireValue t x s
     node (s := s) t name #[x] #[clampBound x' hi]
       (fun xs => do pure (Buffer.minimum (← input "clamp" xs 0) (← input "clamp" xs 1)))
-      fun xs g => do pure #[← (clampAboveBackward ties).run s "clamp" (xs.push g)]
+      fun xs g => #[fun _ => (clampAboveBackward ties).run s "clamp" (xs.push g)]
 
 /-- Clamp to tensor bounds at both ends by LibTorch's `Buffer.maximum` and `Buffer.minimum`
 (`Context.clamp`); the pullbacks are the generated masks of the input and of the two bounds by
@@ -679,11 +706,11 @@ private def generatedClampTensor {s : Shape} (ties : Tensor.ClampTies) :
       (fun xs => do
         pure (Buffer.minimum (Buffer.maximum (← input "clamp" xs 0) (← input "clamp" xs 1))
           (← input "clamp" xs 2)))
-      fun xs g => do
+      fun xs g =>
         let inputs := xs.push g
-        pure #[← (clampBackward ties).run s "clamp" inputs,
-          ← (clampLowerBackward ties).run s "clamp" inputs,
-          ← (clampUpperBackward ties).run s "clamp" inputs]
+        #[fun _ => (clampBackward ties).run s "clamp" inputs,
+          fun _ => (clampLowerBackward ties).run s "clamp" inputs,
+          fun _ => (clampUpperBackward ties).run s "clamp" inputs]
 
 /-- Clamp from below at a tensor bound by LibTorch's `Buffer.maximum`; the pullbacks are the
 generated masks of the input by `ties` and of the bound by `ties.swap`, so the bound receives the
@@ -693,10 +720,10 @@ private def generatedClampBelowTensor {s : Shape} (ties : Tensor.ClampTies) :
   entry "clamp" [] ["maximum"] fun t name (x, lo, ()) =>
     node (s := s) t name #[x, lo] #[]
       (fun xs => do pure (Buffer.maximum (← input "clamp" xs 0) (← input "clamp" xs 1)))
-      fun xs g => do
+      fun xs g =>
         let inputs := xs.push g
-        pure #[← (clampBelowBackward ties).run s "clamp" inputs,
-          ← (clampAboveBackward ties.swap).run s "clamp" inputs]
+        #[fun _ => (clampBelowBackward ties).run s "clamp" inputs,
+          fun _ => (clampAboveBackward ties.swap).run s "clamp" inputs]
 
 /-- Clamp from above at a tensor bound by LibTorch's `Buffer.minimum`; the pullbacks are the
 generated masks of the input by `ties` and of the bound by `ties.swap`, so the bound receives the
@@ -706,10 +733,10 @@ private def generatedClampAboveTensor {s : Shape} (ties : Tensor.ClampTies) :
   entry "clamp" [] ["minimum"] fun t name (x, hi, ()) =>
     node (s := s) t name #[x, hi] #[]
       (fun xs => do pure (Buffer.minimum (← input "clamp" xs 0) (← input "clamp" xs 1)))
-      fun xs g => do
+      fun xs g =>
         let inputs := xs.push g
-        pure #[← (clampAboveBackward ties).run s "clamp" inputs,
-          ← (clampBelowBackward ties.swap).run s "clamp" inputs]
+        #[fun _ => (clampAboveBackward ties).run s "clamp" inputs,
+          fun _ => (clampBelowBackward ties.swap).run s "clamp" inputs]
 
 /-- The sign, with a `+0` pullback as the rule's `0` at every entry. -/
 private def generatedSign {s : Shape} : OpKernel [.value s] [.value s] :=
@@ -717,12 +744,12 @@ private def generatedSign {s : Shape} : OpKernel [.value s] [.value s] :=
     node (s := s) t name #[x] #[]
       (fun xs => do
         signAbove.run s "sign" (xs.push (← signBelow.run s "sign" xs)))
-      fun _ g => pure #[Buffer.zerosLike g]
+      fun _ g => #[fun _ => pure (Buffer.zerosLike g)]
 
 private def generatedSafeInv {s : Shape} : OpKernel [.value s] [.value s] :=
   entry "safeInv" [] [] fun t name (x, ()) =>
-    node (s := s) t name #[x] #[] (safeInv.run s "safeInv") fun xs g => do
-      pure #[← safeInvBackward.run s "safeInv" (xs.push g)]
+    node (s := s) t name #[x] #[] (safeInv.run s "safeInv") fun xs g =>
+      #[fun _ => safeInvBackward.run s "safeInv" (xs.push g)]
 
 /-- `x / (y + ε)` with the frozen `y` uploaded in the dtype of `x`; the pullback is the quotient of
 the seed by `y + ε`. -/
@@ -730,8 +757,8 @@ private def generatedSafeDiv {s : Shape} : OpKernel [.value s, .frozen s] [.valu
   entry "safeDiv" [] [] fun t name (x, y, ()) => do
     let x' ← Tape.requireValue t x s
     let y := Buffer.ofFloatArray (y.to FloatArray) x'.dtype
-    node (s := s) t name #[x] #[y] (safeDiv.run s "safeDiv") fun _ g => do
-      pure #[← safeDiv.run s "safeDiv" #[g, y]]
+    node (s := s) t name #[x] #[y] (safeDiv.run s "safeDiv") fun _ g =>
+      #[fun _ => safeDiv.run s "safeDiv" #[g, y]]
 
 /-- `x + value * a * b`; the pullbacks are `g`, `g * b * value` and `g * a * value`
 (`Tensor.addcmulBackward`). -/
@@ -740,17 +767,17 @@ private def generatedAddcmul {s : Shape} :
   entry "addcmul" [] [] fun t name (x, a, b, value, ()) =>
     let value := value.item
     let (first, second) := addcmulBackward value
-    node (s := s) t name #[x, a, b] #[] ((addcmul value).run s "addcmul") fun xs g => do
+    node (s := s) t name #[x, a, b] #[] ((addcmul value).run s "addcmul") fun xs g =>
       let inputs := xs.push g
-      pure #[Buffer.copy g, ← first.run s "addcmul" inputs, ← second.run s "addcmul" inputs]
+      #[fun _ => pure (Buffer.copy g), fun _ => first.run s "addcmul" inputs,
+        fun _ => second.run s "addcmul" inputs]
 
 /-- `x * y + z` rounded once; the pullbacks are `g * y`, `g * x` and `g` (`Op.fma`'s rule). -/
 private def generatedFma {s : Shape} : OpKernel [.value s, .value s, .value s] [.value s] :=
   entry "fma" [] [] fun t name (x, y, z, ()) =>
-    node (s := s) t name #[x, y, z] #[] (fma.run s "fma") fun xs g => do
-      let x ← input "fma" xs 0
-      let y ← input "fma" xs 1
-      pure #[← seedProduct.run s "fma" #[g, y], ← seedProduct.run s "fma" #[g, x], Buffer.copy g]
+    node (s := s) t name #[x, y, z] #[] (fma.run s "fma") fun xs g =>
+      #[fun _ => do seedProduct.run s "fma" #[g, ← input "fma" xs 1],
+        fun _ => do seedProduct.run s "fma" #[g, ← input "fma" xs 0], fun _ => pure (Buffer.copy g)]
 
 /-- `x + value * (a / b)`; the pullbacks are `g`, `Algebraic.mulDiv g value b` and
 `-(Context.mulDivSquare g value a b)` (`Tensor.addcdivBackward`), by `Buffer.mulDiv` and
@@ -759,11 +786,14 @@ private def generatedAddcdiv {s : Shape} :
     OpKernel [.value s, .value s, .value s, .frozen []] [.value s] :=
   entry "addcdiv" [] ["mulDiv", "mulDivSquare"] fun t name (x, a, b, value, ()) =>
     let value := value.item
-    node (s := s) t name #[x, a, b] #[] ((addcdiv value).run s "addcdiv") fun xs g => do
-      let a ← input "addcdiv" xs 1
-      let b ← input "addcdiv" xs 2
-      let v := Buffer.full (Buffer.size g) value (Buffer.dtype g)
-      pure #[Buffer.copy g, Buffer.mulDiv g v b, Buffer.neg (Buffer.mulDivSquare g v a b)]
+    node (s := s) t name #[x, a, b] #[] ((addcdiv value).run s "addcdiv") fun xs g =>
+      -- The filled `value`, made once for the two parts that read it.
+      let v := Thunk.mk fun _ => Buffer.full (Buffer.size g) value (Buffer.dtype g)
+      #[fun _ => pure (Buffer.copy g),
+        fun _ => do pure (Buffer.mulDiv g v.get (← input "addcdiv" xs 2)),
+        fun _ => do
+          pure (Buffer.neg (Buffer.mulDivSquare g v.get (← input "addcdiv" xs 1)
+            (← input "addcdiv" xs 2)))]
 
 /-- `Context.lerp a b w` by the generated selection on `w`'s magnitude from `Buffer.abs`; the
 pullbacks are `Tensor.lerpBackward`'s. -/
@@ -772,22 +802,28 @@ private def generatedLerp {s : Shape} : OpKernel [.value s, .value s, .value s] 
     let (da, db, dw) := lerpBackward
     node (s := s) t name #[a, b, w] #[]
       (fun xs => do lerpSelect.run s "lerp" (xs.push (Buffer.abs (← input "lerp" xs 2))))
-      fun xs g => do
+      fun xs g =>
         let inputs := xs.push g
-        pure #[← da.run s "lerp" inputs, ← db.run s "lerp" inputs, ← dw.run s "lerp" inputs]
+        #[fun _ => da.run s "lerp" inputs, fun _ => db.run s "lerp" inputs,
+          fun _ => dw.run s "lerp" inputs]
 
-/-- `if b then 1 else 0` at each entry of a host condition, uploaded in the session's dtype: a
-node without parents, as the rule's pullback has none. -/
+/-- `if b then 1 else 0` at each entry of the condition, in the session's dtype: a Boolean node of
+the tape read on the device, its buffer itself when it is in that dtype (the node then borrows
+it), or a host condition uploaded (`Tape.requireMask`). A node without parents, as the rule's
+pullback has none. -/
 private def generatedCastBool {s : Shape} : OpKernel [.bool s] [.value s] where
   record t name dtype args := do
     let (condition, ()) := args
-    let y := Buffer.ofFloatArray (flattenBoolMask condition) (← dtype)
-    let (t, id) := t.addNode
-      { name := some name, value := { shape := s, buffer := y }, requiresGrad := false
-        backward := fun _ => pure #[] }
-    pure (t, .ok (id, ()))
+    match Tape.requireMask t condition (← dtype) with
+    | .error message => pure (t, .error message)
+    | .ok (y, made) =>
+      let (t, id) := t.addNode
+        { name := some name, value := { shape := s, buffer := y }, ownsValue := made
+          requiresGrad := false, backward := fun _ => pure #[] }
+      pure (t, .ok (id, ()))
   contract? := some <| contract "cast.bool"
-    (summary := "The condition's entries as `1` and `0`, uploaded in the session's dtype.")
+    (summary := "The condition's entries as `1` and `0` in the session's dtype, read from the \
+      tape or uploaded.")
 
 /-- The generated CUDA entry of `op`, or `none` where its rule has no generated kernels. -/
 def generated {ins outs : List Port} : Op ins outs → Option (OpKernel ins outs)

@@ -79,7 +79,7 @@ TorchLean calls change it only while they run. Steps and losses run in the sessi
 them, and losses are read back in its boundary scalar `β`.
 -/
 structure Session.Samples {σ τ : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target) (β : Type) where
+    {indices : Option Nat} (trainer : TorchLean.Trainer σ τ target indices) (β : Type) where
   private mk ::
   /-- Number of samples. -/
   size : Nat
@@ -89,15 +89,15 @@ structure Session.Samples {σ τ : Shape} {target : autograd.Model.Target}
 
 namespace Session.Samples
 variable {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target} {β : Type}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices} {β : Type}
 
-/-- One optimizer update of the session on the samples at `indices`, a batch as
+/-- One optimizer update of the session on the samples at `positions`, a batch as
 `Session.step (batch := true)` takes one; `loss := true` returns its mean loss. -/
-opaque step (samples : Samples trainer β) (indices : Array (Fin samples.size))
+opaque step (samples : Samples trainer β) (positions : Array (Fin samples.size))
     (loss : Bool := false) : IO (match loss with | false => Unit | true => β) := by
   cases loss with
-  | false => exact samples.update indices
-  | true => exact samples.updateWithLoss indices
+  | false => exact samples.update positions
+  | true => exact samples.updateWithLoss positions
 
 /-- The evaluation-mode mean loss of the samples under the session's current parameters, in index
 order as `Session.loss (batch := true)` takes it, zero when there are none. -/
@@ -119,30 +119,30 @@ A dataset that can be materialized in each scalar a session can execute in: the 
 an action, and a session runs only the one for its own scalar (`Session.bind`).
 -/
 structure Session.Materializations (σ : Shape) (target : autograd.Model.Target) (β : Type)
-    [Storage β] where
+    [Storage β] (indices : Option Nat := none) where
   private mk ::
   /-- In the boundary scalar. -/
-  boundary : IO (Data.SampleStream (target.Sample β σ))
+  boundary : IO (Data.SampleStream (target.Sample β σ indices))
   /-- In native binary64. -/
-  nativeBinary64 : IO (Data.SampleStream (target.Sample Float σ))
+  nativeBinary64 : IO (Data.SampleStream (target.Sample Float σ indices))
   /-- In native binary32. -/
-  nativeBinary32 : IO (Data.SampleStream (target.Sample Float32 σ))
+  nativeBinary32 : IO (Data.SampleStream (target.Sample Float32 σ indices))
   /-- In native binary16. -/
-  nativeBinary16 : IO (Data.SampleStream (target.Sample Half σ))
+  nativeBinary16 : IO (Data.SampleStream (target.Sample Half σ indices))
   /-- In native bfloat16. -/
-  nativeBFloat16 : IO (Data.SampleStream (target.Sample BFloat16 σ))
+  nativeBFloat16 : IO (Data.SampleStream (target.Sample BFloat16 σ indices))
   /-- In IEEE binary64. -/
   ieeeBinary64 : IO (Data.SampleStream (target.Sample
-    (FloatLib.Floats.ExecFloat.Binary (exponentBits := 11) (fractionBits := 52)) σ))
+    (FloatLib.Floats.ExecFloat.Binary (exponentBits := 11) (fractionBits := 52)) σ indices))
   /-- In IEEE binary32. -/
   ieeeBinary32 : IO (Data.SampleStream (target.Sample
-    (FloatLib.Floats.ExecFloat.Binary (exponentBits := 8) (fractionBits := 23)) σ))
+    (FloatLib.Floats.ExecFloat.Binary (exponentBits := 8) (fractionBits := 23)) σ indices))
   /-- In IEEE binary16. -/
   ieeeBinary16 : IO (Data.SampleStream (target.Sample
-    (FloatLib.Floats.ExecFloat.Binary (exponentBits := 5) (fractionBits := 10)) σ))
+    (FloatLib.Floats.ExecFloat.Binary (exponentBits := 5) (fractionBits := 10)) σ indices))
   /-- In IEEE bfloat16. -/
   ieeeBFloat16 : IO (Data.SampleStream (target.Sample
-    (FloatLib.Floats.ExecFloat.Binary (exponentBits := 8) (fractionBits := 7)) σ))
+    (FloatLib.Floats.ExecFloat.Binary (exponentBits := 8) (fractionBits := 7)) σ indices))
 
 /--
 A trainer with its model instantiated and the optimizer loop owned by the caller.
@@ -153,21 +153,23 @@ the trainer it runs, so the state layout `trainer.model.stateShapes` is availabl
 evaluation mode.
 -/
 structure Session {σ τ : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target) (α : Type := Float) [Storage α] where
+    {indices : Option Nat} (trainer : TorchLean.Trainer σ τ target indices) (α : Type := Float)
+    [Storage α] where
   private mk ::
-  private updateWithLoss : Array (target.Sample α σ) → IO α
-  private update : Array (target.Sample α σ) → IO Unit
+  private updateWithLoss : Array (target.Sample α σ indices) → IO α
+  private update : Array (target.Sample α σ indices) → IO Unit
   private updateCount : IO Nat
-  private sampleLoss : target.Sample α σ → IO α
-  private forward : Tensor α σ → IO (Tensor α τ)
-  private readState : IO (TensorPack α (nn.Sequential.stateShapes trainer.model))
+  private sampleLoss : target.Sample α σ indices → IO α
+  private forward : Tensor (Sample.Entry α indices) σ → IO (Tensor α τ)
+  private readState : IO (TensorPack α (Model.stateShapes trainer.model))
   private visitStateValues : (FloatArray → IO Unit) → IO Unit
-  private writeState : TensorPack α (nn.Sequential.stateShapes trainer.model) → IO Unit
-  private snapshot : Trainer.LossProgress α → IO (TrainedModel σ τ α)
+  private writeState : TensorPack α (Model.stateShapes trainer.model) → IO Unit
+  private snapshot : Trainer.LossProgress α → IO (TrainedModel σ τ α indices)
   private collectRun : IO ByteArray
   private takeRun : ByteArray → IO ℕ
   private visitOptimizerValues : (FloatArray → IO Unit) → IO Unit
-  private bindData : Session.Materializations σ target α → IO (Trainer.Session.Samples trainer α)
+  private bindData :
+    Session.Materializations σ target α indices → IO (Trainer.Session.Samples trainer α)
 
 namespace Session
 variable {α : Type} [Storage α]
@@ -176,15 +178,15 @@ variable {α : Type} [Storage α]
 values, the run checkpoint actions and the binding of datasets are optional; a session built
 without one fails when it is asked for it. -/
 opaque create {σ τ : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target)
-    (stepWithLoss : Array (target.Sample α σ) → IO α)
-    (step : Array (target.Sample α σ) → IO Unit)
+    {indices : Option Nat} (trainer : TorchLean.Trainer σ τ target indices)
+    (stepWithLoss : Array (target.Sample α σ indices) → IO α)
+    (step : Array (target.Sample α σ indices) → IO Unit)
     (steps : IO Nat)
-    (loss : target.Sample α σ → IO α)
-    (predict : Tensor α σ → IO (Tensor α τ))
-    (state : IO (TensorPack α (nn.Sequential.stateShapes trainer.model)))
-    (setState : TensorPack α (nn.Sequential.stateShapes trainer.model) → IO Unit)
-    (finish : Trainer.LossProgress α → IO (TrainedModel σ τ α))
+    (loss : target.Sample α σ indices → IO α)
+    (predict : Tensor (Sample.Entry α indices) σ → IO (Tensor α τ))
+    (state : IO (TensorPack α (Model.stateShapes trainer.model)))
+    (setState : TensorPack α (Model.stateShapes trainer.model) → IO Unit)
+    (finish : Trainer.LossProgress α → IO (TrainedModel σ τ α indices))
     (forStateValues : (FloatArray → IO Unit) → IO Unit := fun _ =>
       throw <| IO.userError "TorchLean.Trainer.Session: this session lists no state values")
     (runCheckpoint : IO ByteArray :=
@@ -193,7 +195,7 @@ opaque create {σ τ : Shape} {target : autograd.Model.Target}
       throw <| IO.userError "TorchLean.Trainer.Session: this session has no run checkpoints")
     (forOptimizerValues : (FloatArray → IO Unit) → IO Unit := fun _ =>
       throw <| IO.userError "TorchLean.Trainer.Session: this session lists no optimizer state")
-    (bind : Materializations σ target α → IO (Samples trainer α) := fun _ =>
+    (bind : Materializations σ target α indices → IO (Samples trainer α) := fun _ =>
       throw <| IO.userError "TorchLean.Trainer.Session: this session binds no datasets") :
     Session trainer α :=
   ⟨stepWithLoss, step, steps, loss, predict, state, forStateValues, setState, finish,
@@ -206,9 +208,9 @@ variable {α : Type} [Storage α]
 
 /-- Replace the live parameters and buffers in the session's scalar. -/
 opaque setState {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α)
-    (state : TensorPack α (nn.Sequential.stateShapes trainer.model)) : IO Unit :=
+    (state : TensorPack α (Model.stateShapes trainer.model)) : IO Unit :=
   session.writeState state
 
 /--
@@ -236,15 +238,15 @@ def descend (trainer : TorchLean.Trainer [2] [1]) : IO (Trainer.TrainedModel [2]
 ```
 -/
 opaque step {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target} {Input : Type}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices} {Input : Type}
     (session : Session trainer α) (sample : Input) (batch : Bool := false) (loss : Bool := false)
-    [BatchInput (target.Sample α σ)
-      (Array (target.Sample α σ)) batch Input] :
+    [BatchInput (target.Sample α σ indices)
+      (Array (target.Sample α σ indices)) batch Input] :
     IO (match loss with | false => Unit | true => α) := by
-  have inputType := BatchInput.type_eq (single := target.Sample α σ)
-    (many := Array (target.Sample α σ)) (batch := batch)
+  have inputType := BatchInput.type_eq (single := target.Sample α σ indices)
+    (many := Array (target.Sample α σ indices)) (batch := batch)
   subst Input
-  let samples : Array (target.Sample α σ) := by
+  let samples : Array (target.Sample α σ indices) := by
     cases batch with
     | false => exact #[sample]
     | true => exact sample
@@ -254,16 +256,16 @@ opaque step {σ τ : Shape} {target : autograd.Model.Target}
 
 /-- Number of optimizer updates applied so far. -/
 opaque steps {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α) : IO Nat :=
   session.updateCount
 
 /-- Evaluate samples in index order and return the `Trainer.Mean.value` of their losses,
 the mean that a batch update reports, so the sample count is never rounded into `α`. -/
 opaque meanLoss [Context α] {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α)
-    (samples : Data.SampleStream (target.Sample α σ)) : IO α :=
+    (samples : Data.SampleStream (target.Sample α σ indices)) : IO α :=
   meanLossOf samples.size fun index => session.sampleLoss (samples.get index)
 
 /--
@@ -272,12 +274,12 @@ Evaluation-mode loss under the current parameters.
 `batch := true` takes a lazy sample stream and returns its ordered mean, or zero when empty.
 -/
 opaque loss [Context α] {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target} {Input : Type}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices} {Input : Type}
     (session : Session trainer α) (sample : Input) (batch : Bool := false)
-    [BatchInput (target.Sample α σ)
-      (Data.SampleStream (target.Sample α σ)) batch Input] : IO α := by
-  have inputType := BatchInput.type_eq (single := target.Sample α σ)
-    (many := Data.SampleStream (target.Sample α σ)) (batch := batch)
+    [BatchInput (target.Sample α σ indices)
+      (Data.SampleStream (target.Sample α σ indices)) batch Input] : IO α := by
+  have inputType := BatchInput.type_eq (single := target.Sample α σ indices)
+    (many := Data.SampleStream (target.Sample α σ indices)) (batch := batch)
   subst Input
   cases batch with
   | false => exact session.sampleLoss sample
@@ -289,18 +291,20 @@ Evaluation-mode prediction under the current parameters.
 With `batch := true`, map over the leading axis of length `batchSize`, including an empty axis.
 -/
 opaque predict {σ τ inputShape : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
-    (session : Session trainer α) (input : Tensor α inputShape)
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer α) (input : Tensor (Sample.Entry α indices) inputShape)
     (batch : Bool := false) (batchSize : Nat := 1)
     [BatchInput
-      (Tensor α σ) (Tensor α (Shape.dim batchSize σ)) batch (Tensor α inputShape)] :
+      (Tensor (Sample.Entry α indices) σ) (Tensor (Sample.Entry α indices) (Shape.dim batchSize σ))
+      batch (Tensor (Sample.Entry α indices) inputShape)] :
     IO (Tensor α (match batch with | false => τ | true => Shape.dim batchSize τ)) :=
   Trainer.predictWith session.forward input (batch := batch) (batchSize := batchSize)
 
 /-- Read the current parameters and buffers in the session's scalar. -/
 opaque state {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target} (session : Session trainer α) :
-    IO (TensorPack α (nn.Sequential.stateShapes trainer.model)) :=
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer α) :
+    IO (TensorPack α (Model.stateShapes trainer.model)) :=
   session.readState
 
 /--
@@ -312,13 +316,13 @@ the host copy, so each call reads it again); other parameters are read from the 
 synchronizing it as `state` does.
 -/
 opaque forStateValues {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α) (visit : FloatArray → IO Unit) : IO Unit :=
   session.visitStateValues visit
 
 /-- `forStateValues`, collected: every state tensor's binary64 values, in order. -/
 def stateValues {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α) : IO (Array FloatArray) := do
   let out ← IO.mkRef #[]
   session.forStateValues fun values => out.modify (·.push values)
@@ -339,7 +343,7 @@ Counts are converted with `Nat.toFloat`, so they are exact up to $2^{53}$, the r
 integer is a binary64 value; above it two different counts can give the same value.
 -/
 opaque forOptimizerValues {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α) (visit : FloatArray → IO Unit) : IO Unit :=
   session.visitOptimizerValues visit
 
@@ -360,8 +364,9 @@ def package {trainer : TorchLean.Trainer [2] [1]}
 ```
 -/
 opaque finish {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
-    (session : Session trainer α) (loss : Trainer.LossProgress α) : IO (TrainedModel σ τ α) :=
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer α) (loss : Trainer.LossProgress α) :
+    IO (TrainedModel σ τ α indices) :=
   session.snapshot loss
 
 /--
@@ -372,8 +377,8 @@ this way, so a generator computes in the run's arithmetic: $(2^{24} + 1) - 2^{24
 binary32 run, where building it in `Float` and rounding would give `1`.
 -/
 opaque bind [Context α] [FromFloat α] {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
-    (session : Session trainer α) (data : Data.Dataset σ target.shape target.classes) :
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer α) (data : Data.Dataset σ target.shape target.classes indices) :
     IO (Samples trainer α) :=
   session.bindData
     { boundary := data.materialize
@@ -389,14 +394,14 @@ opaque bind [Context α] [FromFloat α] {σ τ : Shape} {target : autograd.Model
 /-- Mean loss over a dataset in evaluation mode, the dataset materialized in the scalar the session
 executes in (`bind`). -/
 def eval [Context α] [FromFloat α] {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α)
-    (data : Data.Dataset σ target.shape target.classes) : IO α := do
+    (data : Data.Dataset σ target.shape target.classes indices) : IO α := do
   (← session.bind data).meanLoss
 
 /-- Write the current parameters with `Checkpoint.State.save`. -/
 def save [Checkpoint.Encoding α] {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α)
     (path : System.FilePath) : IO Unit := do
   Checkpoint.State.save (← session.state) path
@@ -412,7 +417,7 @@ device. Nothing changes. It fails before the first step, and for a model that ha
 (`nn.Sequential.identity`).
 -/
 opaque encodeRun {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α) : IO ByteArray :=
   session.collectRun
 
@@ -426,7 +431,8 @@ the same: the program of a custom objective, whatever the model identity does no
 (such as the computation of a buffer update), and the scalar's arithmetic beyond its checkpoint
 format (`RunCheckpoint.settings`). -/
 opaque installRun {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target} (session : Session trainer α)
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer α)
     (bytes : ByteArray) : IO ℕ :=
   session.takeRun bytes
 
@@ -453,7 +459,8 @@ and the matrix-product kernel, are assumed to be those the settings select: a tr
 in the process can leave deterministic algorithms on. The first save comes after the first step.
 -/
 def saveRun {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target} (session : Session trainer α)
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer α)
     (path : System.FilePath) : IO Unit := do
   let bytes ← session.encodeRun
   RunCheckpoint.save (RunCheckpoint.Store.io path) (← session.steps) bytes
@@ -461,7 +468,8 @@ def saveRun {σ τ : Shape} {target : autograd.Model.Target}
 /-- Continue the run that `saveRun` wrote into `path` (`installRun` of the published
 generation). A directory with nothing published is rejected. -/
 def loadRun {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target} (session : Session trainer α)
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
+    (session : Session trainer α)
     (path : System.FilePath) : IO Unit := do
   let some bytes ← RunCheckpoint.load (RunCheckpoint.Store.io path)
     | throw <| IO.userError s!"Trainer.Session.loadRun: {path} holds no published run"
@@ -474,26 +482,32 @@ The optimizer history and the completed-step count are kept. To restart training
 optimizer and schedule, load the checkpoint into a freshly opened session.
 -/
 def load [Checkpoint.Encoding α] {σ τ : Shape} {target : autograd.Model.Target}
-    {trainer : TorchLean.Trainer σ τ target}
+    {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
     (session : Session trainer α)
     (path : System.FilePath) : IO Unit := do
-  setState session (← Checkpoint.State.load (nn.Sequential.stateShapes trainer.model) path)
+  setState session (← Checkpoint.State.load (Model.stateShapes trainer.model) path)
 
 end Session
 
 /--
 The model of `trainer` with the parameters and buffers `state`, checked by
 `nn.Sequential.validate` and lowered to the verifier IR (`IR.lowerForward`) once, on first use,
-each slot trainable as its role in `nn.Sequential.roles` says.
+each slot trainable as its role in `nn.Sequential.roles` says. The verifier IR lowers a forward of
+one value input, so a model of index inputs has no lowering, and the result says so.
 -/
 def lowerState {σ τ : Shape} {target : autograd.Model.Target} {α : Type}
-    [TorchLean.Storage α] [Context α] (trainer : TorchLean.Trainer σ τ target)
-    (state : TensorPack α (nn.Sequential.stateShapes trainer.model)) :
+    [TorchLean.Storage α] [Context α] {indices : Option Nat}
+    (trainer : TorchLean.Trainer σ τ target indices)
+    (state : TensorPack α (Model.stateShapes trainer.model)) :
     Thunk (Except String (IR.LoweredGraph α)) :=
-  Thunk.mk fun _ => do
+  match indices, trainer, state with
+  | none, trainer, state => Thunk.mk fun _ => do
     nn.Sequential.validate trainer.model
     IR.lowerForward (nn.Sequential.forward trainer.model (α := α)) state
       (nn.Sequential.roles trainer.model)
+  | some _, _, _ => Thunk.mk fun _ =>
+    .error "TorchLean→IR: the verifier IR lowers models of a value input, and this model's input \
+      is an index tensor"
 
 /--
 Build a session for a runtime scalar `α` and a public scalar `β`.
@@ -514,75 +528,82 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
     [TorchLean.Storage α] [Context α]
     [FromFloat α] [TensorTransfer α] [Checkpoint.Encoding α]
     [TorchLean.Storage β] [Checkpoint.Encoding β]
-    (trainer : TorchLean.Trainer σ τ target)
+    {indices : Option Nat} (trainer : TorchLean.Trainer σ τ target indices)
     (scheduler : Option Schedule)
     (toRuntime : β → α)
     (readTensor : {shape : Shape} → Tensor α shape → IO (Tensor β shape))
     (readScalar : α → IO β)
-    (initialState? : Option (TensorPack α (nn.Sequential.stateShapes trainer.model)) := none)
+    (initialState? : Option (TensorPack α (Model.stateShapes trainer.model)) := none)
     (scalarFormat? : Option String := none)
     (lower? :
-      Option (TensorPack α (nn.Sequential.stateShapes trainer.model) → LoweredModel) := none)
+      Option (TensorPack α (Model.stateShapes trainer.model) → LoweredModel) := none)
     -- `toRuntime` on every entry of a tensor. Callers that know both scalar types pass a version
     -- compiled for them: this routine is not specialized, so the default loop calls `toRuntime`
     -- and the storage operations through generic closures for every element.
     (castTensor : {s : Shape} → Tensor β s → Tensor α s := fun t => Tensor.map toRuntime t)
     -- The dataset materialized in `α`, from those `Session.bind` gives.
-    (select : Session.Materializations σ target β → IO (Data.SampleStream (target.Sample α σ)))
+    (select : Session.Materializations σ target β indices →
+      IO (Data.SampleStream (target.Sample α σ indices)))
     (step : ScalarTrainer.BatchStep := .standard) :
     IO (Session trainer β) := do
   let runner ← Runner.instantiate trainer.model trainer.objective
     trainer.runtime.toConfig (α := α) (initialState? := initialState?) (step := step)
+    (accepts := trainer.accepts)
   let stepper ← runner.stepper trainer.runtime.optimizer scheduler
   -- A step whose loss `readScalar` fails to read is undone.
-  let lossStep (samples : Array (target.Sample α σ)) : IO β := do
+  let lossStep (samples : Array (target.Sample α σ indices)) : IO β := do
     let back ← stepper.save
     let lossValue ← stepper.step samples (batch := true) (loss := true)
     tryCatch (readScalar lossValue) fun error => do
       back
       throw error
-  let cast (sample : target.Sample β σ) : target.Sample α σ :=
-    Sample.Supervised.map castTensor (Sample.Entry.mapTensor castTensor target.classes) sample
-  let predict (input : Tensor β σ) : IO (Tensor β τ) := do
-    readTensor (← runner.forward (castTensor input) (mode := .eval))
+  let cast (sample : target.Sample β σ indices) : target.Sample α σ indices :=
+    Sample.Supervised.map (Sample.Entry.mapTensor castTensor indices)
+      (Sample.Entry.mapTensor castTensor target.classes) sample
+  let predict (input : Tensor (Sample.Entry β indices) σ) : IO (Tensor β τ) := do
+    readTensor (← runner.forward (Sample.Entry.mapTensor castTensor indices input) (mode := .eval))
   -- A dataset materialized in `α` itself, its samples read by index. A step on the indices of the
   -- step before it takes that step's samples instead of building them again: a stream's sample is a
   -- function of its index, and a run on one batch, the whole dataset for example, repeats them.
-  let bindData (data : Session.Materializations σ target β) : IO (Session.Samples trainer β) := do
+  let bindData (data : Session.Materializations σ target β indices) :
+      IO (Session.Samples trainer β) := do
     let samples ← select data
-    let last ← IO.mkRef ((#[], #[]) : Array (Fin samples.size) × Array (target.Sample α σ))
-    let read (indices : Array (Fin samples.size)) : IO (Array (target.Sample α σ)) := do
+    let last ← IO.mkRef ((#[], #[]) : Array (Fin samples.size) × Array (target.Sample α σ indices))
+    let read (positions : Array (Fin samples.size)) : IO (Array (target.Sample α σ indices)) := do
       let (previous, batch) ← last.get
-      if previous == indices then
+      if previous == positions then
         pure batch
       else
         -- The batch before is dropped before the next one is built.
         last.set (#[], #[])
-        let batch := indices.map samples.get
-        last.set (indices, batch)
+        let batch := positions.map samples.get
+        last.set (positions, batch)
         pure batch
     pure <| Session.Samples.create samples.size
-      (fun indices => do lossStep (← read indices))
-      (fun indices => do stepper.step (batch := true) (← read indices))
+      (fun positions => do lossStep (← read positions))
+      (fun positions => do stepper.step (batch := true) (← read positions))
       (fun index => do readScalar (← runner.loss (samples.get index) (mode := .eval)))
-  let readState : IO (TensorPack β (nn.Sequential.stateShapes trainer.model)) := do
+  let readState : IO (TensorPack β (Model.stateShapes trainer.model)) := do
     Pack.mapM readTensor (← runner.state)
-  let finish (loss : Trainer.LossProgress β) : IO (TrainedModel σ τ β) := do
+  let finish (loss : Trainer.LossProgress β) : IO (TrainedModel σ τ β indices) := do
     let steps ← stepper.steps
     let frozenState ← runner.state
     let frozenPublicState ← Pack.mapM readTensor frozenState
     let parameters ← ParamList.ofPack frozenState
     let evaluator ← Evaluator.create
-      (β := Unit) (stateShapes := nn.Sequential.stateShapes trainer.model) (inputShapes := [σ])
-      (dataInputShapes := []) (nn.Sequential.forward trainer.model (α := α) (mode := .eval))
+      (β := DataElem target indices) (stateShapes := Model.stateShapes trainer.model)
+      (inputShapes := valueInputs σ indices) (dataInputShapes := dataInputs σ indices)
+      (Model.forward target trainer.model .eval (α := α))
       trainer.runtime.toConfig parameters
+      (validateDataInputs := Model.validateInput target trainer.model)
     let frozenPredict := fun input => do
-      let output ← evaluator.run (Pack.singleton (castTensor input)) .nil
+      let input := Sample.Entry.mapTensor castTensor indices input
+      let output ← evaluator.run (inputValues indices input) (inputData target indices input)
       readTensor output
     pure <| TrainedModel.create
       { steps := steps, loss := loss, arithmetic := trainer.runtime.arithmetic,
         precision := trainer.runtime.precision, scalarFormat? := scalarFormat? }
-      (nn.Sequential.stateShapes trainer.model)
+      (Model.stateShapes trainer.model)
       (pure frozenPublicState)
       (fun path => Checkpoint.State.save frozenPublicState path)
       frozenPredict
@@ -597,7 +618,7 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
     | .ok settings => pure settings
     | .error e => throw <| IO.userError s!"Trainer.Session.{action}: {e}, so it has no run \
         checkpoint"
-  let stateShapes := nn.Sequential.stateShapes trainer.model
+  let stateShapes := Model.stateShapes trainer.model
   -- A host optimizer's values per parameter: the counts and the scalars' words, and the tensors.
   let hostBlocks : IO (List Checkpoint.Block) := do
     match ← stepper.hostStateValues with
@@ -740,11 +761,11 @@ def stepOnce (trainer : TorchLean.Trainer [2] [1]) : IO Float := do
 ```
 -/
 def «open» {σ τ : Shape} {target : autograd.Model.Target}
-    (trainer : TorchLean.Trainer σ τ target)
+    {indices : Option Nat} (trainer : TorchLean.Trainer σ τ target indices)
     (scalar : Session.Scalar := .configured)
     (scheduler : Option Schedule := none)
     (initialState? :
-      Option (TensorPack scalar.Value (nn.Sequential.stateShapes trainer.model)) := none)
+      Option (TensorPack scalar.Value (Model.stateShapes trainer.model)) := none)
     (step : ScalarTrainer.BatchStep := .standard) :
     IO (Session trainer scalar.Value) :=
   match scalar with

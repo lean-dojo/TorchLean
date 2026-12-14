@@ -25,8 +25,8 @@ flags, the example's data flags, a banner, the caller's training callback and it
 namespace TorchLeanExamples.Models.TrainCommand
 open TorchLean
 
-/-- Training command over a supervised CSV file (`--csv PATH`). The caller's `train` picks the
-objective, and `report` prints the result. -/
+/-- Training command over a supervised CSV file (`--csv PATH`), with `--batch-size` defaulting to
+`defaultBatchSize`. The caller's `train` picks the objective, and `report` prints the result. -/
 def CSV.train {Result : Type}
     (exeName : String)
     (args : List String)
@@ -37,12 +37,14 @@ def CSV.train {Result : Type}
     (banner : Session.Config → String)
     (train : Session.Config → Options.Training Options.CSV →
       IO Result)
-    (report : Result → IO Unit) :
+    (report : Result → IO Unit)
+    (defaultBatchSize : Nat := 1) :
     IO UInt32 :=
   CLI.Training.runWithParser exeName args
     (fun rest =>
       Options.Training.parse exeName rest defaultLogPath defaultSteps defaultLr
-        (parseData := fun args => Options.CSV.parse args defaultCsv))
+        (parseData := fun args => Options.CSV.parse args defaultCsv)
+        (defaultBatchSize := defaultBatchSize))
     banner train report
     (usage? := some <|
       CLI.Training.helpText exeName #["  --csv PATH         supervised CSV file"])

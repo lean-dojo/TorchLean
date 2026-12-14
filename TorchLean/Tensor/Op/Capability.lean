@@ -23,13 +23,16 @@ format (`Bits`, for `bitcast`), the special functions (`SpecialFunctions`), C's 
 `Op.Capability C α` (declared in `TorchLean.Tensor.Context`, beside most of the capability classes)
 holds an instance of `C α` where synthesis finds one and `none` otherwise, and `Op.Capabilities α`
 bundles these ten. An operator that needs a missing capability has no rule at that scalar. `Float`
-and `Float32` have `Rounding`, `InverseTrig` and `FMA` (core's `Float.fma` and `Float32.fma`) but no
-`Erf`, `Cbrt`, `NextAfter`, `Bits`, `SpecialFunctions`, `Frexp` or `ComplexFunctions`, while the
-configured binary formats of FloatLib have every capability but `Erf` and `SpecialFunctions`, and
-`Frexp` only in an IEEE format of exponent width at least three, so of bias at least two, where
-every normalized mantissa is a value, and where every exponent of a finite value fits in an int32,
-so never at exponent width 32 or more (`configuredBinaryFrexpCapability`). Only `ℝ` and its dual
-numbers have `SpecialFunctions`, and `ℝ` has `Frexp`, `FMA` and `ComplexFunctions`.
+and `Float32` have `Rounding`, `InverseTrig`, `FMA` (core's `Float.fma` and `Float32.fma`) and `Erf`
+(FloatLib's `Model.erf` at the binary64 or binary32 value of the word, `floatErf` and `float32Erf`
+in `TorchLean.Tensor.ConfiguredBinary.Erf`, where that module is imported) but no `Cbrt`,
+`NextAfter`, `Bits`, `SpecialFunctions`, `Frexp` or `ComplexFunctions`, while the configured binary
+formats of FloatLib have every capability but `SpecialFunctions` (`Erf` is FloatLib's `Model.erf`,
+`TorchLean.Tensor.ConfiguredBinary.Erf`), and `Frexp` only in an IEEE format
+of exponent width at least three, so of bias at least two, where every normalized mantissa is a
+value, and where every exponent of a finite value fits in an int32, so never at exponent width 32 or
+more (`configuredBinaryFrexpCapability`). Only `ℝ` and its dual numbers have `SpecialFunctions`, and
+`ℝ` has `Frexp`, `FMA` and `ComplexFunctions`.
 -/
 
 @[expose] public section

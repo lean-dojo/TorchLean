@@ -93,7 +93,12 @@ def cases : List (String × IR.Operator) :=
     ("clamp/tensor", ⟨_, _, Op.clamp (s := [n]) .both .tensor .closed⟩),
     ("clamp/tensor.interior", ⟨_, _, Op.clamp (s := [n]) .both .tensor .interior⟩),
     ("clamp/tensor.below", ⟨_, _, Op.clamp (s := [n]) .below .tensor .closed⟩),
-    ("clamp/tensor.above", ⟨_, _, Op.clamp (s := [n]) .above .tensor .interior⟩) ]
+    ("clamp/tensor.above", ⟨_, _, Op.clamp (s := [n]) .above .tensor .interior⟩),
+    ("clamp/split", ⟨_, _, Op.clamp (s := [n]) .both .frozen .split⟩),
+    ("clamp/tensor.split", ⟨_, _, Op.clamp (s := [n]) .both .tensor .split⟩),
+    ("clamp/tensor.split.upper", ⟨_, _, Op.clamp (s := [n]) .both .tensor .split⟩),
+    ("clamp/tensor.below.split", ⟨_, _, Op.clamp (s := [n]) .below .tensor .split⟩),
+    ("clamp/tensor.above.split", ⟨_, _, Op.clamp (s := [n]) .above .tensor .split⟩) ]
 
 /-- The name of the LibTorch capsule of an operator, if `LibTorch.OpKernel.ofOp` has one. -/
 def libTorchCapsule? : IR.Operator → Option String
@@ -118,7 +123,8 @@ operator's session code, `run` exceeds the compiler's heartbeats. -/
 def record (ofFloat : Float → α) (session : Session α) (label : String) :
     IO (TensorRef α [n] × Array (TensorRef α [n])) := do
   let leaf (k : Nat) := session.input (tensorOf ofFloat (rotated k)) (requiresGrad := true)
-  let c (value : Float) : Tensor α [] := Tensor.scalar (ofFloat value)
+  let c (value : Float) : Port.FrozenArg (TensorRef α) (Tensor α ·) [] :=
+    .data (Tensor.scalar (ofFloat value))
   -- A leaf first, so that no input's node id is its position among the parents of the node.
   let _ ← leaf 1
   let x ← leaf 0
@@ -133,7 +139,8 @@ def record (ofFloat : Float → α) (session : Session α) (label : String) :
   | "sign" => pure ((← session.apply label (.sign (s := [n])) (x, ())).1, #[x])
   | "safeInv" => pure ((← session.apply label (.safeInv (s := [n])) (x, ())).1, #[x])
   | "safeDiv" =>
-    pure ((← session.apply label (.safeDiv (s := [n])) (x, tensorOf ofFloat (rotated 5), ())).1,
+    pure ((← session.apply label (.safeDiv (s := [n]))
+      (x, .data (tensorOf ofFloat (rotated 5)), ())).1,
       #[x])
   | "addcmul" =>
     let a ← leaf 3
@@ -155,7 +162,7 @@ def record (ofFloat : Float → α) (session : Session α) (label : String) :
   | "cast.bool" =>
     -- The cast has no parents, so its value reaches the gradient of `x` through a product.
     let holds : Tensor Bool [n] := Tensor.ofFlatFn fun i => (rotated 4)[i.val]! > 0
-    let (m, ()) ← session.apply label (.cast (s := [n]) .bool) (holds, ())
+    let (m, ()) ← session.apply label (.cast (s := [n]) .bool) (.data holds, ())
     pure ((← session.apply "mul" (.mul (s := [n])) (m, x, ())).1, #[x])
   -- Frozen bounds at `1.5` and `-0.75`, which `edges` holds, and `+0` against the signed zeros.
   -- Tensor bounds equal to `x` (`leaf 0`, ties everywhere) or rotations of `edges`, so that
@@ -188,6 +195,29 @@ def record (ofFloat : Float → α) (session : Session α) (label : String) :
   | "clamp/tensor.above" =>
     let b ← leaf 5
     pure ((← session.apply "clamp" (.clamp (s := [n]) .above .tensor .interior) (x, b, ())).1,
+      #[x, b])
+  -- PyTorch 2.14's rule: ties with the lower bound (`lo = x`), then with the upper one (`hi = x`),
+  -- where each tied operand receives half, and NaNs and `lo > hi` among the rotations.
+  | "clamp/split" =>
+    pure ((← session.apply "clamp" (.clamp (s := [n]) .both .frozen .split)
+      (x, c (-0.75), c 1.5, ())).1, #[x])
+  | "clamp/tensor.split" =>
+    let lo ← leaf 0
+    let hi ← leaf 7
+    pure ((← session.apply "clamp" (.clamp (s := [n]) .both .tensor .split) (x, lo, hi, ())).1,
+      #[x, lo, hi])
+  | "clamp/tensor.split.upper" =>
+    let lo ← leaf 3
+    let hi ← leaf 0
+    pure ((← session.apply "clamp" (.clamp (s := [n]) .both .tensor .split) (x, lo, hi, ())).1,
+      #[x, lo, hi])
+  | "clamp/tensor.below.split" =>
+    let b ← leaf 0
+    pure ((← session.apply "clamp" (.clamp (s := [n]) .below .tensor .split) (x, b, ())).1,
+      #[x, b])
+  | "clamp/tensor.above.split" =>
+    let b ← leaf 5
+    pure ((← session.apply "clamp" (.clamp (s := [n]) .above .tensor .split) (x, b, ())).1,
       #[x, b])
   | other => throw <| IO.userError s!"generated: no recording of {other}"
 
@@ -317,10 +347,9 @@ def rounding : String := "a rounding to an integer"
 def nanTest : String := "a NaN test or a sign bit"
 
 /-- The pointwise operators without a CUDA entry, by tag, each with the reason the kernel language
-cannot express its rule's scalar function. -/
+cannot express its rule's scalar function. (`erf`, both GELUs and `pow` have LibTorch entries.) -/
 def uncovered : List (String × String) :=
-  [("rsqrt", squareRoot), ("erf", transcendental), ("gelu", transcendental),
-    ("div", rounding), ("pow", transcendental), ("floor", rounding), ("ceil", rounding),
+  [("rsqrt", squareRoot), ("div", rounding), ("floor", rounding), ("ceil", rounding),
     ("round", rounding), ("trunc", rounding), ("frac", rounding), ("exp2", transcendental),
     ("expm1", transcendental), ("log2", transcendental), ("log10", transcendental),
     ("log1p", transcendental), ("tan", transcendental), ("asin", transcendental),
@@ -331,9 +360,9 @@ def uncovered : List (String × String) :=
 
 /-- The tags of the operators of `operators` with neither a LibTorch entry nor a generated one. -/
 def missing : List String :=
-  (operators.filterMap fun ⟨ins, outs, op⟩ =>
+  (operators.filterMap fun ⟨_, _, op⟩ =>
     if (LibTorch.OpKernel.ofOp op).isSome || (LibTorch.OpKernel.generated op).isSome then none
-    else some (Op.encode ⟨ins, outs, op⟩).tag).eraseDups
+    else some op.tag).eraseDups
 
 /-- The pointwise operators without a CUDA entry are those of `uncovered`. -/
 def checkCoverage : IO Unit := do

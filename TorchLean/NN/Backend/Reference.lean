@@ -119,12 +119,12 @@ def multiheadAttentionContract : KernelContract :=
     numericalPolicy := { reduction := .implementationDefined } }
 
 /-- The reference contract of `op`: `multiheadAttention` for multi-head attention, and otherwise
-`reference.<tag>` for the wire tag of `op` (`Op.encode`), with a VJP exactly when `op` reads a
+`reference.<tag>` for the wire tag of `op` (`Op.tag`), with a VJP exactly when `op` reads a
 value input (`isVJPRequired`). -/
 def contract : {ins outs : List Port} → Op ins outs → KernelContract
   | _, _, .multiheadAttention .. => multiheadAttentionContract
-  | ins, outs, op =>
-    checkedContract (Op.encode ⟨ins, outs, op⟩).tag (isVJPRequired ins) (reduction op)
+  | ins, _, op =>
+    checkedContract op.tag (isVJPRequired ins) (reduction op)
 
 /-- The contract of `op` on the CPU tape, or `none` for `detach`, which the session records without
 a capsule, and for an operator without a rule (`Op.isRuleAdmissible`). -/

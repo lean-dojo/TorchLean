@@ -39,9 +39,10 @@ def points : Tensor Float [18, 2] :=
     let (dx, dy) := offsets[i.val % 6]?.getD (0, 0)
     Tensor.ofFn ![cx + dx, cy + dy]
 
-/-- The points as training samples; the target is unused by `Loss.kmeans`. -/
-def samples : Array (Sample.Supervised Float [2] [3]) :=
-  (Array.finRange 18).map fun i => { input := points.unstack i, target := Tensor.full [3] 0 }
+/-- The points as training samples against no target (`Loss.kmeans` reads the distances alone):
+each carries a scalar that no loss reads. -/
+def samples : Array (autograd.Model.Target.Sample Float [2] .none) :=
+  (Array.finRange 18).map fun i => { input := points.unstack i, target := Tensor.scalar 0 }
 
 /-- k-means++ and ten Lloyd steps on the points, and the inertia of the result. -/
 def fitLloyd (seed : UInt64 := 0) : Tensor Float [3, 2] × Float :=
@@ -49,14 +50,14 @@ def fitLloyd (seed : UInt64 := 0) : Tensor Float [3, 2] × Float :=
   (centroids, TorchLean.KMeans.inertia (by decide) centroids points)
 
 /-- The mean distortion as the trainer objective. -/
-def objective : autograd.Model.Loss [3] (.value [3]) :=
-  .custom "k-means distortion" fun {_} _ _ => fun {_} _ _ => fun distances _ =>
+def objective : autograd.Model.Loss [3] .none :=
+  .custom "k-means distortion" fun {_} _ _ => fun {_} _ _ => fun distances =>
     Loss.kmeans (batch := []) distances
 
 /-- The trainer: `nn.kmeans 3 2` from the k-means++ centroids of the points. -/
-def trainer (runtime : Trainer.RunConfig) : TorchLean.Trainer [2] [3] :=
+def trainer (runtime : Trainer.RunConfig) : TorchLean.Trainer [2] [3] .none :=
   Trainer.create (nn.kmeans 3 2 (centroids := some (TorchLean.KMeans.plusPlus (by decide) points)))
-    { runtime with objective }
+    { runtime with target := .none, objective }
 
 /-- Default run settings: Adam at rate `0.1`. -/
 def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.1 } }

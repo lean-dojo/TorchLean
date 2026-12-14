@@ -45,9 +45,14 @@ void set_memory_fraction(double fraction, std::int32_t device);
 void reset_peak_stats(std::int32_t device);
 
 /// `tensor.record_stream(stream)`: the allocator keeps the memory of `tensor`, a handle of the
-/// Stable ABI on a CUDA tensor, until the work queued so far on `stream`, a `cudaStream_t` of the
-/// tensor's device, is done, whichever stream the tensor was allocated on.
-void record_stream(void* tensor, void* stream);
+/// Stable ABI on a CUDA tensor, until the work queued so far on `stream`, a `cudaStream_t` of CUDA
+/// device `device`, the tensor's or another, is done, whichever stream the tensor was allocated on.
+void record_stream(void* tensor, void* stream, std::int32_t device);
+
+/// `at::cuda::get_p2p_access(device, peer)`, as ATen's copies between devices call it: where the
+/// two CUDA devices allow it, `device` reaches the memory of `peer` directly from then on, and the
+/// caching allocator maps the memory it gives `peer` for `device` too.
+void enable_peer_access(std::int32_t device, std::int32_t peer);
 
 // What CUDA-graph replays (`replay.h`) need beyond the Stable ABI: the identity of the tensor
 // and storage behind a handle, the allocators' memory pools that a stream capture allocates from,

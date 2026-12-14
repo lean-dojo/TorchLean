@@ -172,7 +172,7 @@ def causalDepthwiseConv
     (history : Array (Ref (m := m) (α := α) [innerWidth]))
     (tokenFirst : Bool := false) :
     m (Ref (m := m) (α := α) [innerWidth]) := do
-  let padding ← Ops.const (m := m) (α := α) (Tensor.full [innerWidth] (0 : α))
+  let padding ← nn.functional.full (m := m) (α := α) [innerWidth] (0 : α)
   (List.finRange kernelWidth).foldlM (init := parameters.convBias)
     fun acc tap => do
       let weight ← Ops.apply (m := m) (α := α)
@@ -296,7 +296,7 @@ def stateReadout
 
 /-- Start a fresh sequence with zero recurrent state and zero-padded convolution history. -/
 def zeroState : m (State (Ref (m := m) (α := α)) innerWidth stateWidth) := do
-  let hidden ← Ops.const (m := m) (α := α) (Tensor.full [innerWidth, stateWidth] (0 : α))
+  let hidden ← nn.functional.full (m := m) (α := α) [innerWidth, stateWidth] (0 : α)
   pure ⟨hidden, #[]⟩
 
 /--

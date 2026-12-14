@@ -24,8 +24,9 @@ which their equations don't have. We transcribed it by hand. `GRU.cell` is the c
 Both cells keep the orientation of Cho et al.'s eq. (7) and torch's `h' = (1 - z) ⊙ n + z ⊙ h`,
 so an update gate near one keeps the previous state. Chung et al.'s eq. (5) swaps `z` and `1 - z`.
 `nn.Layer.gruCell_resetBefore_eq` and `nn.Layer.gruCell_resetAfter_eq`
-(`TorchLean/NN/Layer/Recurrent/Correctness.lean`) prove that the module layer's cell returns these
-values under the pure interpreter. We found no PyTorch test for either cell.
+(`TorchLean/NN/Layer/Recurrent/Correctness.lean`) prove that the module layer's cell at one
+sequence (`lead := []`) returns these values under the pure interpreter. We found no PyTorch test
+for either cell.
 
 ## References (math + PyTorch behavior)
 

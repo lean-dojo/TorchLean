@@ -30,7 +30,7 @@ module
 
 public import TorchLeanExamples.Models.RealData
 public import TorchLean.NN.Data.CausalLM
-public import TorchLean.NN.Models.CausalTransformer
+public import TorchLean.NN.Models.CausalTransformer.LanguageModel
 public import TorchLean.NN.Text.Generation
 public import TorchLeanExamples.Models.Training
 
@@ -74,7 +74,7 @@ def usage : String :=
     , ""
     , "Training:"
     , "  --steps N          optimizer updates"
-    , "  --batch-size N     corpus windows accumulated per update"
+    , "  --accumulate N     corpus windows averaged into one update"
     , "  --windows N        corpus windows available to training"
     , "  --lr X             Adam learning rate"
     , "  --log PATH|false   write a TrainLog JSON, or disable logging"
@@ -96,7 +96,7 @@ local instance : NeZero batchSize := ⟨by decide⟩
 /-- Prompt/target window length for the runnable GPT example. -/
 def contextLength : Nat := 4
 
-/-- Size of the byte vocabulary, which is also the width of each one-hot input row. -/
+/-- Size of the byte vocabulary, the number of byte ids and of logits per position. -/
 def vocabularySize : Nat := 256
 
 /-- `vocabularySize` is positive. -/
@@ -126,14 +126,18 @@ local instance : NeZero contextLength := ⟨by decide⟩
 /-- `modelWidth` is positive. -/
 local instance : NeZero modelWidth := ⟨by decide⟩
 
-/-- Shape of the batched byte-level one-hot token windows, and of the model's vocabulary logits,
-one row per token position. -/
+/-- Shape of the batched byte-level token windows, the model's input and its next-token labels. -/
+abbrev tokenShape : Shape :=
+  [batchSize, contextLength]
+
+/-- Shape of the model's vocabulary logits, one row per token position. -/
 abbrev windowShape : Shape :=
   [batchSize, contextLength, vocabularySize]
 
-/-- Public GPT-style causal Transformer constructor specialized to the byte-level config. -/
-def model : nn.Builder (nn.Sequential windowShape windowShape) :=
-  nn.CausalTransformer.oneHot
+/-- Public GPT-style causal Transformer constructor specialized to the byte-level config, a model of
+byte ids (`nn.CausalTransformer.indexed`). -/
+def model : nn.Builder (nn.IndexedModel tokenShape windowShape (Fin vocabularySize)) :=
+  nn.CausalTransformer.indexed
     { sequenceLength := contextLength
       vocabularySize := vocabularySize
       headCount := attentionHeads
@@ -186,14 +190,13 @@ def parse (args : List String) (defaultSteps : Nat) :
 end Options
 
 /--
-Build a one-hot batch sample from one window of `contextLength + 1` byte ids per batch row. The
+Build a batch sample of byte ids from one window of `contextLength + 1` byte ids per batch row. The
 input holds the first `contextLength` ids of each window and the target the same window shifted by
 one.
 -/
 def batchSampleFromTokenIds (idsByBatch : Tensor Nat [batchSize, contextLength + 1]) :
-    Sample.Supervised Float windowShape windowShape :=
-  Data.CausalLM.oneHotSample (α := Float) [batchSize] contextLength vocabularySize
-    (idsByBatch.map byteIndex)
+    Sample.Supervised (Fin vocabularySize) tokenShape tokenShape :=
+  Data.CausalLM.tokenSample [batchSize] contextLength (idsByBatch.map byteIndex)
 
 /--
 Parse GPT-2-specific data flags and return the training corpus plus remaining runtime flags.
@@ -220,10 +223,10 @@ def printPredictionReport (label prompt : String) (logits : Tensor Float windowS
   IO.println s!"  prompt={Text.formatBytes (tokenWindowIds prompt 0)}"
   IO.println s!"  target={Text.formatBytes (tokenWindowIds prompt 1)}"
 
-/-- Convert byte ids into the typed batched one-hot input tensor used for generation. -/
-def inputTensorFromIds (ids : Tensor Nat [contextLength]) : Tensor Float windowShape :=
-  Tensor.repeatAxis 0 batchSize <|
-    Tensor.oneHot (α := Float) vocabularySize (ids.map byteIndex)
+/-- Convert byte ids into the typed batched input of byte ids used for generation. -/
+def inputTensorFromIds (ids : Tensor Nat [contextLength]) :
+    Tensor (Fin vocabularySize) tokenShape :=
+  Tensor.repeatAxis 0 batchSize (ids.map byteIndex)
 
 /--
 Fitted byte-level GPT predictor.
@@ -232,7 +235,7 @@ Training and saved-checkpoint inference both provide this one closure.
 Generation only needs a logit-producing function. It does not depend on where the logits come from.
 -/
 abbrev Predictor :=
-  Tensor Float windowShape → IO (Tensor Float windowShape)
+  Tensor (Fin vocabularySize) tokenShape → IO (Tensor Float windowShape)
 
 
 /-- Extend a token context using the selected sampling policy. -/
@@ -251,7 +254,7 @@ Tokenize the corpus once and build a finite training set from evenly spaced wind
 The sample stream retains the token tensor across batch requests.
 -/
 def samplesFromCorpus (corpus : String) (windows : Nat) :
-    Data.SampleStream (Sample.Supervised Float windowShape windowShape) :=
+    Data.SampleStream (Sample.Supervised (Fin vocabularySize) tokenShape tokenShape) :=
   let toks := Text.Tokenizer.byte.encode corpus
   let tokens := Tensor.from toks
   let offs := Text.Corpus.evenlySpacedOffsets toks.size contextLength windows
@@ -313,13 +316,15 @@ the trainer. The command fixes that runtime choice to native execution.
 def trainAndDecode (runtime : Session.Config) (corpus : String)
     (options : Options) :
     IO (Float × Float × String) := do
+  CLI.Training.RunOptions.requireBatch exeName options.training.toRunOptions batchSize
   let samples := samplesFromCorpus corpus options.windows
   let reportSample :=
-    Data.CausalLM.byteBatch
-      (α := Float) batchSize contextLength vocabularySize byteIndex options.generation.prompt
+    Data.CausalLM.byteBatch batchSize contextLength vocabularySize byteIndex
+      options.generation.prompt
   let trainer := Trainer.create model <|
     { runtime with
         optimizer := optim.adam { lr := options.training.lr }
+        target := .labels tokenShape [] vocabularySize
         objective := .crossEntropy 2 }
   trainer.printSummary
 
@@ -329,9 +334,9 @@ def trainAndDecode (runtime : Session.Config) (corpus : String)
   state, so the example can focus on text windows, decoding and generation.
   -/
   let trained ← trainer.train
-    (Data.fromStream samples)
+    (Data.fromIndexStream samples)
     { steps := options.training.steps
-      samplesPerStep := options.training.batchSize
+      samplesPerStep := options.training.accumulate
       cudaMemorySampleEvery := options.training.cudaMemorySampleEvery
       loadCheckpoint? := options.checkpoint.loadCheckpoint?
       saveCheckpoint? := options.checkpoint.saveCheckpoint? }
@@ -342,7 +347,7 @@ def trainAndDecode (runtime : Session.Config) (corpus : String)
   let afterLogits ← trained.predict reportSample.input
   printPredictionReport "after " options.generation.prompt afterLogits
   let generatedIds ←
-    generate trained.predict
+    generate (fun input => trained.predict input)
       (Tensor.from (Text.Tokenizer.byte.encode options.generation.prompt)) options.generation
   let generated := Text.formatBytes generatedIds
   IO.println s!"  generated={generated}"
@@ -352,7 +357,7 @@ def trainAndDecode (runtime : Session.Config) (corpus : String)
   IO.println s!"  repetition_penalty={options.generation.repeatPenalty} repeat_window={
     options.generation.repeatWindow}"
   if options.interactive then
-    interactiveLoop trained.predict options
+    interactiveLoop (fun input => trained.predict input) options
   Text.writeGenerationLog
     options.training.logDestination
       "GPT-2 byte prompt training" options.training.steps lossBefore lossAfter

@@ -221,14 +221,13 @@ end
 variable {α : Type} [Context α]
 
 /-- The exact GELU `x Φ(x)`, `x * ½ * (1 + erf (x * √½))` in PyTorch's order with `√½` the scalar's
-square root, for an error function with values in the monad `m`, `Id` for `Tensor.gelu`. At `±∞` it
-is the limit, `+∞` or `-0`, without reading `erf`, since at `-∞` that order would compute
-`-∞ · 0`, a NaN. -/
-def geluErf {m : Type → Type} [Monad m] (erf : α → m α) (x : α) : m α :=
-  if isInf x then pure (if x > 0 then x else -0) else do
-    let half : α := ((1 / 2 : Rat) : α)
-    let value ← erf (x * MathFunctions.sqrt half)
-    pure (x * half * (1 + value))
+square root, for an error function with values in the monad `m`, `Id` for `Tensor.gelu`. Every input
+takes the formula, the infinities included: `+∞` at `+∞`, and a NaN at `-∞`, where `x * ½` is `-∞`
+and `1 + erf (-∞)` is `0`, as PyTorch, onnxruntime and the ONNX schema's formula give. -/
+def geluErf {m : Type → Type} [Monad m] (erf : α → m α) (x : α) : m α := do
+  let half : α := ((1 / 2 : Rat) : α)
+  let value ← erf (x * MathFunctions.sqrt half)
+  pure (x * half * (1 + value))
 
 end TorchLean.Context
 
@@ -319,8 +318,8 @@ class GELUApproximation.Formula (α : Type) (approximate : GELUApproximation) wh
 `g * (cdf + x * pdf)`, where `cdf = ½ (1 + erf (x * √½))`, `pdf = β * exp ((x * x) * -½)` and
 `β = 2 / √π * √½ * ½`: the expression of PyTorch's decomposition (`torch._decomp`), with `β` and
 `√½` evaluated by the scalar instead of taken as precomputed constants, so it is not PyTorch's
-floating-point schedule (nor its fused CPU kernel). At `±∞` the slope is its limit, `1` or `-0`,
-where `x * pdf` is `±∞ · 0`. -/
+floating-point schedule (nor its fused CPU kernel). At `±∞` the slope is the formula's NaN, where
+`x * pdf` is `±∞ · 0`, as PyTorch's autograd gives. -/
 instance GELUApproximation.Formula.exact {α : Type} [Context α] [Erf α] :
     GELUApproximation.Formula α .none where
   value := Context.geluErf (m := Id) Erf.erf
@@ -331,7 +330,7 @@ instance GELUApproximation.Formula.exact {α : Type} [Context α] [Erf α] :
     fun x g =>
       let cdf := half * (1 + Erf.erf (x * MathFunctions.sqrt half))
       let pdf := beta * MathFunctions.exp ((x * x) * -half)
-      g * (if Algebraic.isInf x then (if x > 0 then 1 else -0) else cdf + x * pdf)
+      g * (cdf + x * pdf)
 
 namespace Tensor
 
@@ -870,37 +869,83 @@ theorem clamp_interior (x lo hi : Tensor α s) :
       if x i > lo i ∧ hi i > x i then clipped else Context.detach clipped :=
   zipWith3_apply _ x lo hi i
 
-/-- Where the pullback of a clamp sends the seed at a tie of the input with a bound. Tensor bounds
-receive the rest of the seed (`clampLowerDerivative`, `clampUpperDerivative`), so that over `ℝ`
-the input and the bounds receive weights that sum to one
-(`Tensor.clampDerivative_add_lower_add_upper_real`). The masks read only comparisons, which away
-from a NaN order binary values as their extended real values do, so the same case split gives one
-there; no theorem states that case. -/
+/-- Where TorchLean's pullback of a clamp sends the seed at a tie of the input with a bound. At
+`.interior` and `.closed` the seed goes whole to one operand: the input where `clampDerivative` is
+one, else a tensor bound (`clampLowerDerivative`, `clampUpperDerivative`). At `.split` an ordinary
+tie gives the input and the tied bound half each. At every rule the input and the bounds receive
+weights that sum to one over `ℝ` (`Tensor.clampDerivative_add_lower_add_upper_real`). The masks
+read only comparisons, which away from a NaN order binary values as their extended real values do,
+so the same case split gives one there; no theorem states that case.
+
+The frameworks' rules at a tie, for the input's share (checked on PyTorch 2.13.0, 2.14.1, 2.15.0
+and 2.17.0.dev20261209, and JAX 0.12.1):
+
+* `torch.nn.functional.hardtanh` and `relu6` (`hardtanh_backward`), every version: `.interior`,
+  except at a NaN input. There `.interior` gives the input `0`, as PyTorch does since 2.16; up to
+  2.15 PyTorch's CPU `hardtanh_backward` gives the seed in its scalar loop and `0` in its
+  vectorized loop, so its gradient at a NaN depends on the entry's position and the length.
+* `torch.clamp`, `clip`, `clamp_min`, `clamp_max` at number bounds: `.closed` (`clamp_backward`,
+  the subgradient `1` at a bound) up to PyTorch 2.13; since 2.14.0 the input receives `0` at a
+  bound, `.interior`.
+* `torch.clamp` at one tensor bound and `clamp_min`, `clamp_max` at a tensor bound: `.closed` up
+  to 2.13; since 2.14.0 `.split`, which gives both operands the seed at a NaN, as PyTorch does.
+* `torch.clamp` at two tensor bounds (`clamp_backward_min_max`): up to 2.13 the masks of
+  `.closed`, except at `x < lo = hi`, where neither bound receives the seed, and with a NaN `x` or
+  `lo`, where 2.13's upper bound receives it if `hi < x` or `hi < lo` and `.closed`'s, which first
+  compares `x` with `lo`, does not (measured at `x = 2`, `lo = NaN`, `hi = 1`); since 2.14.0
+  `.split`,
+  whose masks are PyTorch's `clamp_backward` and `clamp_backward_min_max` comparison for
+  comparison: the input receives nothing where `x < lo` or `x > hi` holds, half at an ordinary tie
+  (`x = lo < hi` or `x = hi > lo`) and the whole seed elsewhere. So at a NaN operand the input
+  receives the seed unless `x < lo` or `x > hi` holds; at `x` beyond one bound with the other one
+  NaN no operand receives it (`(x, lo, hi) = (2, NaN, 1)` or `(-1, 0, NaN)`), and at a NaN `x`
+  with `lo > hi` the upper bound receives it too (`(NaN, 2, 1)`).
+* JAX's `lax.clamp`: the input's tangent is `.interior`'s, but a tied bound receives nothing (its
+  JVP drops the tangent at every tie), where `.interior` gives that bound the seed. -/
 inductive ClampTies
-  /-- Strictly between the bounds only, as the pullback of `torch.nn.functional.hardtanh`
-  (`hardtanh_backward`) and the tangent of JAX's `lax.clamp`: at a bound the input receives
-  nothing, and a tensor bound it ties receives the seed. -/
+  /-- Strictly between the bounds only: at a bound the input receives nothing, and a tensor bound
+  it ties receives the seed. -/
   | interior
-  /-- On the closed interval, as the pullback of `torch.clamp` (`clamp_backward`, which takes the
-  subgradient `1` at a bound): at a bound the input receives the seed. -/
+  /-- On the closed interval: at a bound the input receives the seed. -/
   | closed
+  /-- PyTorch 2.14's tensor-bound rule: at an ordinary tie the input and the tied bound receive
+  half the seed each, and the input receives nothing where `x < lo` or `x > hi` holds and the whole
+  seed elsewhere, at a NaN operand too. -/
+  | split
   deriving DecidableEq, Repr, Inhabited
 
-/-- The tie rule of the other operand of an extremum: `.closed` for `.interior` and `.interior` for
-`.closed`. The bound of a one-bound clamp whose input has the tie rule `ties` has the mask of
-`ties.swap`, so that at a tie exactly one of the two receives the seed. -/
+/-- Every tie rule, once each (`ClampTies.mem_all`). -/
+def ClampTies.all : List ClampTies := [.interior, .closed, .split]
+
+/-- `ClampTies.all` lists every tie rule. -/
+theorem ClampTies.mem_all (ties : ClampTies) : ties ∈ ClampTies.all := by
+  cases ties <;> simp [ClampTies.all]
+
+/-- The tie rule of the other operand of an extremum: `.closed` for `.interior`, `.interior` for
+`.closed` and `.split` for `.split`. The bound of a one-bound clamp whose input has the tie rule
+`ties` has the mask of `ties.swap`, so that at a tie exactly one of the two receives the seed, or
+each half of it at `.split`. -/
 abbrev ClampTies.swap : ClampTies → ClampTies
   | .interior => .closed
   | .closed => .interior
+  | .split => .split
 
 /-- The derivative mask of `clamp x lo hi` in `x` by `ties`: one strictly inside `(lo, hi)` at
 `.interior` and on `[lo, hi]` (`Context.isAtLeast`, `Context.isAtMost`) at `.closed`, zero
-elsewhere, at a NaN too. -/
+elsewhere, at a NaN too. At `.split` it is zero where `x < lo` or `x > hi` holds (with the other
+bound a NaN too), one half at an ordinary tie (`x = lo` or `x = hi`, with `lo < hi`) and one
+elsewhere, at the remaining NaN points and at `x = lo = hi` too: PyTorch 2.14's `clamp_backward`
+at tensor bounds. -/
 def clampDerivative (x lo hi : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
   match ties with
   | .interior => zipWith3 (fun v lo hi => if v > lo ∧ v < hi then 1 else 0) x lo hi
   | .closed => zipWith3 (fun v lo hi =>
       if (Context.isAtLeast v lo && Context.isAtMost v hi) = true then 1 else 0) x lo hi
+  | .split => zipWith3 (fun v lo hi =>
+      if lo > v then 0 else if v > hi then 0
+      else if hi > lo then
+        (if v == lo then ((1 / 2 : Rat) : α) else if v == hi then ((1 / 2 : Rat) : α) else 1)
+      else 1) x lo hi
 
 /-- `clampDerivative` at `.interior` is one strictly inside `(lo, hi)`. -/
 theorem clampDerivative_interior (x lo hi : Tensor α s) :
@@ -928,12 +973,16 @@ zero elsewhere. -/
 
 /-- The derivative mask of `maximum x lo`, a clamp from below, in `x` by `ties`: one where
 `x > lo` at `.interior` and where `x ≥ lo` (`Context.isAtLeast`) at `.closed`, zero elsewhere.
+At `.split` it is zero where `x < lo`, one half where `x = lo` and one elsewhere, at a NaN too
+(PyTorch 2.14's `clamp_backward` at a tensor lower bound).
 `clampAboveDerivative x lo ties.swap` is the mask of the bound: over `ℝ` the two sum to one
 (`Tensor.clampBelowDerivative_add_real`), and away from a NaN as `ClampTies` says. -/
 def clampBelowDerivative (x lo : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
   match ties with
   | .interior => zipWith (fun v lo => if v > lo then 1 else 0) x lo
   | .closed => zipWith (fun v lo => if Context.isAtLeast v lo = true then 1 else 0) x lo
+  | .split => zipWith (fun v lo =>
+      if lo > v then 0 else if v == lo then ((1 / 2 : Rat) : α) else 1) x lo
 
 /-- `clampBelowDerivative` at `.interior` is one where `x > lo`. -/
 theorem clampBelowDerivative_interior (x lo : Tensor α s) :
@@ -946,12 +995,16 @@ theorem clampBelowDerivative_closed (x lo : Tensor α s) :
 
 /-- The derivative mask of `minimum x hi`, a clamp from above, in `x` by `ties`: one where
 `x < hi` at `.interior` and where `x ≤ hi` (`Context.isAtMost`) at `.closed`, zero elsewhere.
+At `.split` it is zero where `x > hi`, one half where `x = hi` and one elsewhere, at a NaN too
+(PyTorch 2.14's `clamp_backward` at a tensor upper bound).
 `clampBelowDerivative x hi ties.swap` is the mask of the bound: over `ℝ` the two sum to one
 (`Tensor.clampAboveDerivative_add_real`), and away from a NaN as `ClampTies` says. -/
 def clampAboveDerivative (x hi : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
   match ties with
   | .interior => zipWith (fun v hi => if hi > v then 1 else 0) x hi
   | .closed => zipWith (fun v hi => if Context.isAtMost v hi = true then 1 else 0) x hi
+  | .split => zipWith (fun v hi =>
+      if v > hi then 0 else if v == hi then ((1 / 2 : Rat) : α) else 1) x hi
 
 /-- `clampAboveDerivative` at `.interior` is one where `x < hi`. -/
 theorem clampAboveDerivative_interior (x hi : Tensor α s) :
@@ -967,22 +1020,31 @@ theorem clampAboveDerivative_closed (x hi : Tensor α s) :
 zero elsewhere, at a NaN too. At `.interior` that is where `x ≤ lo < hi`, and at `.closed` where
 `x < lo ≤ hi`. With `clampDerivative` and `clampUpperDerivative` it gives weights that sum to one
 over `ℝ` (`Tensor.clampDerivative_add_lower_add_upper_real`), also at `lo = hi`, where the clamp is
-`lo` whatever `x`. The masks of torch's `clamp_backward_min_max` are those of `.closed` away from
-NaNs, except at `x < lo = hi`, where torch's masks of both bounds are zero. -/
+`lo` whatever `x`. At `.split` the lower bound is active where `x ≤ lo < hi` or `x < lo = hi`,
+with one half at the tie `x = lo` and one elsewhere: PyTorch 2.14's `clamp_backward_min_max`. Up to
+PyTorch 2.13 the masks of `clamp_backward_min_max` are those of `.closed` except at `x < lo = hi`,
+where both of PyTorch's bound masks are zero (`ClampTies`). -/
 def clampLowerDerivative (x lo hi : Tensor α s) (ties : ClampTies) : Tensor α s :=
   match ties with
   | .interior => zipWith3 (fun v lo hi =>
       if Context.isAtMost v lo = true ∧ hi > lo then 1 else 0) x lo hi
   | .closed => zipWith3 (fun v lo hi =>
       if lo > v ∧ Context.isAtMost lo hi = true then 1 else 0) x lo hi
+  | .split => zipWith3 (fun v lo hi =>
+      if hi > lo then (if lo > v then 1 else if v == lo then ((1 / 2 : Rat) : α) else 0)
+      else if lo == hi then (if lo > v then 1 else 0)
+      else 0) x lo hi
 
 /-- The derivative mask of `clamp x lo hi` in the upper bound by `ties`: the chain rule through
 `minimum (maximum x lo) hi` with the tie rule `ties` at both extrema, one where `hi` wins the
 `minimum` against the operand that wins the `maximum`, and zero elsewhere, at a NaN too. At
 `.interior` the `maximum` selects `x` where `lo < x` and `lo` where `x ≤ lo`, and `hi` wins where
 it is at most the selected operand. At `.closed` it selects `x` where `lo ≤ x` and `lo` where
-`x < lo`, and `hi` wins where it is below the selected operand, which is torch's mask of
-`clamp_backward_min_max` away from NaNs. -/
+`x < lo`, and `hi` wins where it is below the selected operand, which is the mask of PyTorch's
+`clamp_backward_min_max` up to 2.13 where `x` and `lo` are ordered (2.13's is `hi < x ∨ hi < lo`,
+also with a NaN `x` or `lo`). At `.split` the upper bound is active where `hi < lo`,
+`x ≥ hi > lo` or `x > hi = lo`, with one half at the ordinary tie `x = hi > lo` and one elsewhere:
+PyTorch 2.14's `clamp_backward_min_max` (`ClampTies`). -/
 def clampUpperDerivative (x lo hi : Tensor α s) (ties : ClampTies) : Tensor α s :=
   match ties with
   | .interior => zipWith3 (fun v lo hi =>
@@ -991,6 +1053,11 @@ def clampUpperDerivative (x lo hi : Tensor α s) (ties : ClampTies) : Tensor α 
   | .closed => zipWith3 (fun v lo hi =>
       if Context.isAtLeast v lo = true then (if v > hi then 1 else 0)
       else if lo > v ∧ lo > hi then 1 else 0) x lo hi
+  | .split => zipWith3 (fun v lo hi =>
+      if lo > hi then 1
+      else if hi > lo then (if v > hi then 1 else if v == hi then ((1 / 2 : Rat) : α) else 0)
+      else if lo == hi then (if v > hi then 1 else 0)
+      else 0) x lo hi
 
 /-- `Context.clamp` at every coordinate with the differentiation metadata
 (`Context.straightThrough`) of the operand that receives the seed by `ties`: the input where
@@ -1000,6 +1067,10 @@ selection branches as the chain rule does, first on the operand that wins the `m
 whether `hi` wins the `minimum`. The dual-number `Context.clamp` averages the tangents of tied
 operands (`Algebraic.extremaTie`): at `x = lo = 0` and `hi = 1` it carries half the tangent of `x`
 and half that of `lo`, where the masks give `x` the whole seed at `.closed` and `lo` at `.interior`.
+At `.split` the selection is `Context.clamp` itself at an ordinary tie, whose dual tangent is that
+average, as the masks' halves are. At a NaN operand it is the input where `x < lo` and `x > hi`
+both fail, and none where one holds (at `(x, lo, hi) = (2, NaN, 1)` no mask is one); at a NaN `x`
+with `lo > hi` it is the input, while the masks give the input and the upper bound one each.
 The selection tests the masks' comparisons in their order, so dual-number execution carries the
 tangent of the operand whose mask is one; that is read off the two definitions, and no theorem
 states it. The value is that of `Context.clamp`, its NaNs and signed zeros included. The selection
@@ -1025,12 +1096,22 @@ def clampSelect (x lo hi : Tensor α s) (ties : ClampTies := .interior) : Tensor
           else if lo > v then
             if Context.isAtMost lo hi = true then lo else if lo > hi then hi
             else Context.detach clipped
-          else Context.detach clipped) clipped) x lo hi
+          else Context.detach clipped
+      | .split =>
+          if lo > v then
+            if lo > hi then hi else if hi > lo then lo else if lo == hi then lo
+            else Context.detach clipped
+          else if v > hi then
+            if lo > hi then hi else if hi > lo then hi else if lo == hi then hi
+            else Context.detach clipped
+          else if hi > lo then (if v == lo then clipped else if v == hi then clipped else v)
+          else v) clipped) x lo hi
 
 /-- `maximum x lo` with the differentiation metadata of the operand that receives the seed by
 `ties`: the input where `clampBelowDerivative x lo ties` is one, the bound where
 `clampAboveDerivative x lo ties.swap` is, and none (`Context.detach`) at a NaN, as in
-`clampSelect`. -/
+`clampSelect`. At `.split` it is `Context.maximum` itself at a tie, whose dual tangent averages the
+two, and the input at a NaN, where both masks are one. -/
 def clampBelowSelect (x lo : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
   zipWith (fun v lo =>
     let clipped := Context.maximum v lo
@@ -1039,12 +1120,14 @@ def clampBelowSelect (x lo : Tensor α s) (ties : ClampTies := .interior) : Tens
           if v > lo then v else if Context.isAtMost v lo = true then lo else Context.detach clipped
       | .closed =>
           if Context.isAtLeast v lo = true then v else if lo > v then lo
-          else Context.detach clipped) clipped) x lo
+          else Context.detach clipped
+      | .split => if lo > v then lo else if v == lo then clipped else v) clipped) x lo
 
 /-- `minimum x hi` with the differentiation metadata of the operand that receives the seed by
 `ties`: the input where `clampAboveDerivative x hi ties` is one, the bound where
 `clampBelowDerivative x hi ties.swap` is, and none (`Context.detach`) at a NaN, as in
-`clampSelect`. -/
+`clampSelect`. At `.split` it is `Context.minimum` itself at a tie and the input at a NaN, as for
+`clampBelowSelect`. -/
 def clampAboveSelect (x hi : Tensor α s) (ties : ClampTies := .interior) : Tensor α s :=
   zipWith (fun v hi =>
     let clipped := Context.minimum v hi
@@ -1053,7 +1136,8 @@ def clampAboveSelect (x hi : Tensor α s) (ties : ClampTies := .interior) : Tens
           if hi > v then v else if Context.isAtLeast v hi = true then hi else Context.detach clipped
       | .closed =>
           if Context.isAtMost v hi = true then v else if v > hi then hi
-          else Context.detach clipped) clipped) x hi
+          else Context.detach clipped
+      | .split => if v > hi then hi else if v == hi then clipped else v) clipped) x hi
 
 /-- Over a scalar without differentiation metadata, `clampSelect` is `clamp`. -/
 theorem clampSelect_of_none (hs : Algebraic.straightThrough? (α := α) = none)

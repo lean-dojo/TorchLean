@@ -1264,8 +1264,10 @@ does not verify the program that produced the file.
 # Runtime Tensor Storage
 
 The autograd tape records tensors whose shapes are known only as operations run, so each CPU tape
-entry holds a `SomeTensor α`, which pairs a runtime shape with a tensor of that shape. A typed read
-checks the stored shape ({src "TorchLean/Tensor/SomeTensor.lean"}[`Tensor/SomeTensor.lean`]).
+value is a `Tape.Value α`: a tensor value (`.tensor`) holds a `SomeTensor α`, which pairs a runtime
+shape with a tensor of that shape, and the data of an index, Boolean or integer output (`.data`)
+holds that data at its port. A typed read checks the stored shape
+({src "TorchLean/Tensor/SomeTensor.lean"}[`Tensor/SomeTensor.lean`]).
 
 Model parameters are different: the shapes of all parameter tensors are known when the model is
 defined. `TensorPack α shapes` keeps that list of shapes in its type, so selecting a weight or a

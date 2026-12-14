@@ -18,17 +18,19 @@ is erased at runtime: reads select tensors without traversing a linked pack, and
 pack happens only at the explicit typed boundary `TensorContext.toPack`.
 
 A `Contributions` value describes the output of one VJP as a uniform tensor with finitely many
-exceptions, together with the dense program it agrees with. Its certificate preserves the scalar
-program at every entry: adding two contributions neither discards zeros nor combines repeated
-parents early.
+exceptions, read through a lookup; its dense pack (`Contributions.dense`) is the pack of that
+lookup, built only when it is read, so a contribution holds nothing of the context's size. Its
+certificate preserves the scalar program at every entry: adding two contributions neither discards
+zeros nor combines repeated parents early.
 
 ## Main declarations
 
-- `TorchLean.Tape.TensorLookup`, with `TensorLookup.ofPack`, `TensorLookup.toPack` and
-  `TensorLookup.set`.
+- `TorchLean.Tape.TensorLookup`, with `TensorLookup.ofPack`, `TensorLookup.toPack` (and
+  `TensorLookup.toPackAlong`, which reads the shapes from a pack's cells) and `TensorLookup.set`.
 - `TorchLean.Tape.TensorContext`, with `TensorContext.ofPack`, `TensorContext.lookup`,
   `TensorContext.push`, `TensorContext.pop` and `TensorContext.toPack`.
-- `TorchLean.Tape.Contributions`, with `Contributions.zero` and `Contributions.add`.
+- `TorchLean.Tape.Contributions`, with `Contributions.dense`, `Contributions.zero` and
+  `Contributions.add`.
 -/
 
 @[expose] public section
@@ -74,6 +76,34 @@ def toPack : {shapes : List Shape} → TensorLookup α shapes → TensorPack α 
       | zero => cases h; rfl
       | succ i =>
           exact ih ⟨fun idx => lookup.read ⟨idx.pos.succ, idx.get_eq⟩⟩ ⟨i, h⟩
+
+/-- The lookup of a materialized reader is the reader. -/
+@[simp] theorem ofPack_toPack {shapes : List Shape} (lookup : TensorLookup α shapes) :
+    ofPack lookup.toPack = lookup := by
+  apply TensorLookup.ext
+  funext shape idx
+  exact getIdx_toPack lookup idx
+
+/-- Materializing the lookup of a pack gives the pack. -/
+@[simp] theorem toPack_ofPack {shapes : List Shape} (xs : TensorPack α shapes) :
+    (ofPack xs).toPack = xs :=
+  TensorPack.ext_getIdx fun idx => getIdx_toPack (ofPack xs) idx
+
+/-- The pack of a reader, built along the entries of `pack`, whose cells give the shapes: compiled
+code reads no shape list, where `toPack` walks `shapes`. -/
+def toPackAlong : {shapes : List Shape} → TensorLookup α shapes → TensorPack α shapes →
+    TensorPack α shapes
+  | _, _, .nil => .nil
+  | _, lookup, .cons _ rest =>
+      .cons (lookup.read ⟨0, rfl⟩)
+        (toPackAlong ⟨fun idx => lookup.read ⟨idx.pos.succ, idx.get_eq⟩⟩ rest)
+
+/-- Building along any pack gives `toPack`. -/
+theorem toPackAlong_eq {shapes : List Shape} (lookup : TensorLookup α shapes)
+    (pack : TensorPack α shapes) : lookup.toPackAlong pack = lookup.toPack := by
+  induction pack with
+  | nil => rfl
+  | cons x rest ih => simp only [toPackAlong, toPack, ih]
 
 /-- Equal context positions certify equal tensor shapes. -/
 theorem shape_eq_of_index_eq {shapes : List Shape} {source target : Shape}
@@ -381,22 +411,29 @@ def add [Add α] (left right : TensorLookup α shapes) : TensorLookup α shapes 
 
 end TensorLookup
 
-/-- A dense VJP program with a certified compact description of its entries. -/
+/-- The output of one VJP as a uniform tensor with finitely many exceptions, read through `lookup`.
+Its dense pack (`Contributions.dense`) is the pack of `lookup`, computed only when it is read. -/
 structure Contributions (α : Type) [Storage α] (shapes : List Shape) where
-  /-- The dense VJP program, a thunk that computes every entry of the pack. -/
-  dense : Unit → TensorPack α shapes
   /-- Constant-time lookup for the small expression formed by one node's VJP. -/
   lookup : TensorLookup α shapes
   /-- Scalar present in tensors at positions outside `support`. -/
   uniform : α
   /-- Positions where the contribution can differ from the uniform tensor. -/
   support : List (SomeIdx shapes)
-  /-- The compact reader computes exactly the dense VJP. -/
-  ofPack_dense : TensorLookup.ofPack (dense ()) = lookup
   /-- Every omitted position really is uniform, without assuming any law about zero. -/
   outside : ∀ {shape} (idx : Idx shapes shape),
     (∀ entry ∈ support, entry.2.pos.val ≠ idx.pos.val) →
       lookup.read idx = Tensor.full shape uniform
+
+/-- The dense VJP program, a thunk that computes every entry of the pack: the pack of the lookup. -/
+def Contributions.dense {α : Type} [Storage α] {shapes : List Shape} (c : Contributions α shapes)
+    (_ : Unit) : TensorPack α shapes :=
+  c.lookup.toPack
+
+/-- The compact reader computes exactly the dense VJP. -/
+theorem Contributions.ofPack_dense {α : Type} [Storage α] {shapes : List Shape}
+    (c : Contributions α shapes) : TensorLookup.ofPack (c.dense ()) = c.lookup :=
+  TensorLookup.ofPack_toPack c.lookup
 
 namespace Contributions
 
@@ -404,12 +441,19 @@ variable {α : Type} [Storage α] {shapes : List Shape}
 
 /-- The contribution of the zero pack, uniformly `0` with empty support. -/
 def zero [Zero α] : Contributions α shapes :=
-  { dense := fun _ => TensorPack.fill 0
-    lookup := TensorLookup.fill 0
+  { lookup := TensorLookup.fill 0
     uniform := 0
     support := []
-    ofPack_dense := TensorLookup.ofPack_fill 0
     outside := fun _ _ => rfl }
+
+/-- A contribution whose lookup reads the pack `pack` has `pack` as its dense pack. -/
+theorem dense_eq_of_lookup {c : Contributions α shapes} {pack : TensorPack α shapes}
+    (h : c.lookup = TensorLookup.ofPack pack) : c.dense () = pack := by
+  rw [dense, h, TensorLookup.toPack_ofPack]
+
+/-- The dense pack of `zero` is the zero pack. -/
+theorem dense_zero [Zero α] : (zero : Contributions α shapes).dense () = TensorPack.fill 0 :=
+  dense_eq_of_lookup (TensorLookup.ofPack_fill 0).symm
 
 private theorem add_full [Add α] (shape : Shape) (left right : α) :
     Tensor.full shape left + Tensor.full shape right =
@@ -423,11 +467,9 @@ Add two VJP descriptions, `left` before `right`. Duplicate support entries remai
 evaluates the complete local sum before the global gradient receives one contribution.
 -/
 def add [Add α] (left right : Contributions α shapes) : Contributions α shapes :=
-  { dense := fun _ => TensorPack.add (left.dense ()) (right.dense ())
-    lookup := TensorLookup.add left.lookup right.lookup
+  { lookup := TensorLookup.add left.lookup right.lookup
     uniform := left.uniform + right.uniform
     support := left.support ++ right.support
-    ofPack_dense := by rw [TensorLookup.ofPack_add, left.ofPack_dense, right.ofPack_dense]
     outside := by
       intro shape idx absent
       change (left.lookup.read idx + right.lookup.read idx) = _
@@ -436,6 +478,11 @@ def add [Add α] (left right : Contributions α shapes) : Contributions α shape
       rw [right.outside idx (fun entry member =>
         absent entry (List.mem_append_right _ member))]
       exact add_full shape left.uniform right.uniform }
+
+/-- The dense pack of a sum is the sum of the dense packs, entry by entry, `left` before `right`. -/
+theorem dense_add [Add α] (left right : Contributions α shapes) :
+    (left.add right).dense () = TensorPack.add (left.dense ()) (right.dense ()) :=
+  dense_eq_of_lookup (by rw [TensorLookup.ofPack_add, ofPack_dense, ofPack_dense]; rfl)
 
 end Contributions
 

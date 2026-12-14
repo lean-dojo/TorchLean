@@ -84,6 +84,7 @@ theorem Op.rule?_capabilities {ins outs : List Port} (op : Op ins outs)
   case scatter r _ _ e => cases e <;> (try cases ‹Op.NumericElement›) <;> cases r <;> rfl
   all_goals (try cases ‹Op.Element›) <;> (try cases ‹Op.NumericElement›) <;>
     (try cases ‹Tensor.ReduceOrder›) <;> (try cases ‹Op.PowExponent›) <;>
+    (try cases ‹Op.Weighting›) <;>
     (try cases ‹Op.CrossEntropyInput›) <;> first | rfl | cases h
 
 /-- An operator that reads no capability is invoked alike under any two capability dictionaries. -/
@@ -267,7 +268,8 @@ theorem Op.validate_eq_ok {ins outs : List Port} (op : Op ins outs) (h : op.isVa
   case bitcast => exact Op.validate_bitcast_eq_ok hs xs
   case scatter => exact Op.validate_scatter_eq_ok hs xs
   all_goals (try cases ‹Op.Element›) <;> (try cases ‹Op.NumericElement›) <;>
-    (try cases ‹Op.PowExponent›) <;> (try cases ‹Op.CrossEntropyInput›) <;> first
+    (try cases ‹Op.PowExponent›) <;> (try cases ‹Op.Weighting›) <;>
+    (try cases ‹Op.CrossEntropyInput›) <;> first
     | (cases hs; rfl)
     | (simp [Op.isValueChecked] at h; done)
     | (delta Op.rule? at hs; dsimp only at hs; split at hs

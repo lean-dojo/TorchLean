@@ -760,8 +760,7 @@ theorem geluTanh_mem_real (x : ℝ) :
       (x + Activation.geluKappa * (x * x * x)))])
   have he : Activation.geluTanh x = x * ((1 + Real.tanh (Activation.geluBeta *
       (x + Activation.geluKappa * (x * x * x)))) / 2) := by
-    simp only [Activation.geluTanh, Context.isInf_real, Bool.false_eq_true, ↓reduceIte,
-      MathFunctions.tanh, Context.tanh]
+    simp only [Activation.geluTanh, MathFunctions.tanh, Context.tanh]
     push_cast
     ring
   rw [he]

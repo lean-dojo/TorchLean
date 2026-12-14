@@ -31,7 +31,7 @@ namespace TorchLean.Tape.SavedGraph
 variable {α : Type} [Storage α] {Γ : List Shape}
 
 /-- The runtime tape of saved programs: the input leaves, then one tape node per saved program. -/
-def toTape {ss : List Shape} (saved : SavedGraph α Γ ss)
+def toTape {ss : SnocList Shape} (saved : SavedGraph α Γ ss)
     (inputs : TensorPack α Γ) : Tape (SomeTensor α) :=
   match saved with
   | .nil => addLeaves Tape.empty inputs
@@ -41,7 +41,7 @@ def toTape {ss : List Shape} (saved : SavedGraph α Γ ss)
 
 /-- `ofGraphChecked` followed by `toTape` agrees with `lowerToTapeChecked` on errors and the tape,
 and its context is the indexed form (`TensorContext.ofPack`) of the lowered context. -/
-theorem ofGraphChecked_toTape {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ ss)
+theorem ofGraphChecked_toTape {Δ : Type} {ss : SnocList Shape} (graph : GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) :
     (ofGraphChecked graph inputs data).map (fun result => (result.1.toTape inputs, result.2)) =
       (TypedGraph.lowerToTapeChecked graph inputs data).map
@@ -80,7 +80,7 @@ open Tape
 open TorchLean (Idx)
 
 /-- One checked execution, with its locally saved VJPs and indexed primal tensors. -/
-structure Execution (α : Type) [Storage α] (Γ ss : List Shape) where
+structure Execution (α : Type) [Storage α] (Γ : List Shape) (ss : SnocList Shape) where
   /-- The input tensors, which only `Execution.toTape` reads. -/
   inputs : TensorPack α Γ
   /-- Programs for this execution in graph order. -/
@@ -89,7 +89,7 @@ structure Execution (α : Type) [Storage α] (Γ ss : List Shape) where
   context : TensorContext α (Γ ++ ss)
 
 /-- Validate and evaluate each node once while recording its certified local reverse program. -/
-def compileChecked {α Δ : Type} [Storage α] {Γ ss : List Shape}
+def compileChecked {α Δ : Type} [Storage α] {Γ : List Shape} {ss : SnocList Shape}
     (graph : Tape.GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) : Result (Execution α Γ ss) :=
   (SavedGraph.ofGraphChecked graph inputs data).map
@@ -97,7 +97,7 @@ def compileChecked {α Δ : Type} [Storage α] {Γ ss : List Shape}
 
 namespace Execution
 
-variable {α : Type} [Storage α] {Γ ss : List Shape}
+variable {α : Type} [Storage α] {Γ : List Shape} {ss : SnocList Shape}
 
 /-- Materialize the runtime tape for consumers of the raw tape engine. -/
 def toTape (compiled : Execution α Γ ss) : Tape (SomeTensor α) :=
@@ -111,7 +111,7 @@ def backwardDenseFrom [Add α] (compiled : Execution α Γ ss)
 end Execution
 
 /-- Saved execution and tape lowering agree on failures, the tape and every forward value. -/
-theorem compileChecked_eq {α Δ : Type} [Storage α] {Γ ss : List Shape}
+theorem compileChecked_eq {α Δ : Type} [Storage α] {Γ : List Shape} {ss : SnocList Shape}
     (graph : Tape.GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) :
     (compileChecked graph inputs data).map (fun compiled =>
@@ -126,7 +126,7 @@ theorem compileChecked_eq {α Δ : Type} [Storage α] {Γ ss : List Shape}
 
 /-- `lowerToTapeChecked` computed by `compileChecked`, its context converted to a pack once, at the
 end. -/
-def lowerToTapeCheckedFast {α Δ : Type} [Storage α] {Γ ss : List Shape}
+def lowerToTapeCheckedFast {α Δ : Type} [Storage α] {Γ : List Shape} {ss : SnocList Shape}
     (graph : Tape.GraphData α Δ Γ ss) (inputs : TensorPack α Γ) (data : Δ) :
     Result (Tape (SomeTensor α) × TensorPack α (Γ ++ ss)) :=
   (compileChecked graph inputs data).map fun compiled => (compiled.toTape, compiled.context.toPack)

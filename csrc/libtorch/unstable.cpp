@@ -18,12 +18,14 @@
 #if defined(TORCHLEAN_ROCM)
 #include <ATen/hip/HIPContextLight.h>
 #include <ATen/hip/MemPool.h>
+#include <ATen/hip/PeerToPeerAccess.h>
 #include <c10/hip/HIPAllocatorConfig.h>
 #include <c10/hip/HIPCachingAllocator.h>
 #include <c10/hip/HIPStream.h>
 #else
 #include <ATen/cuda/CUDAContextLight.h>
 #include <ATen/cuda/MemPool.h>
+#include <ATen/cuda/PeerToPeerAccess.h>
 #include <c10/cuda/CUDAAllocatorConfig.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
@@ -164,12 +166,17 @@ void reset_peak_stats(std::int32_t device) {
   allocator::resetPeakStats(static_cast<c10::DeviceIndex>(device));
 }
 
-void record_stream(void* tensor, void* stream) {
+void record_stream(void* tensor, void* stream, std::int32_t device) {
   // A handle of the Stable ABI points at an `at::Tensor`
   // (torch's `tensor_handle_to_tensor_pointer`).
   const auto& value = *static_cast<const at::Tensor*>(tensor);
   value.record_stream(c10::cuda::getStreamFromExternal(static_cast<device_stream>(stream),
-                                                       value.device().index()));
+                                                       static_cast<c10::DeviceIndex>(device)));
+}
+
+void enable_peer_access(std::int32_t device, std::int32_t peer) {
+  (void)at::cuda::get_p2p_access(static_cast<c10::DeviceIndex>(device),
+                                 static_cast<c10::DeviceIndex>(peer));
 }
 
 tensor_identity identity(void* tensor) {

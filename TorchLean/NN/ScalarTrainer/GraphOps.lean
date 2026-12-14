@@ -47,6 +47,7 @@ instance {α Δ : Type} [Storage α] [Context α] {Γ : List Shape} :
   applyRandom := fun {_ _} op seed args =>
     TypedGraph.GraphM.applyRandom (α := α) (Δ := Δ) (Γ := Γ) op seed args
   atomic := id
+  fail := fun message => throw message
   const := fun {s} t => TypedGraph.GraphM.const (α := α) (Γ := Γ) (s := s) t
 
 /-- `Ops.apply` in the typed graph builder at an operator whose only output is a value records

@@ -25,11 +25,13 @@ when it ends, with its time. Without LibTorch it prints
 `TORCHLEAN_REQUIRE_CUDA=1` when LibTorch is not linked. A suite built with LibTorch (`-Kcuda=true`
 or `-Krocm=true`) fails when no usable GPU device is visible. The CUDA rules hold for every
 selector (`examples`, `checks`) and for `tree_tests` (`TorchLeanTest.Harness.Runtime.cudaChecks`).
-The Python rule holds in the suite's checks that need `numpy` and `onnx`, `gymnasium` or `torch`
-(`TorchLeanTest.Harness.checkInteropDependency`), and in the cases of
-`scripts/checks/test_python_boundary.py`, which the suite runs, that need PyTorch or JAX and the
-built `verify`. A PyTorch before 2.13.0 or a JAX before 0.12.1 counts as missing in both.
-`tree_tests` calls no Python.
+The Python rule holds in the suite's checks that need `numpy` and `onnx` (with `jax` and `torch` for
+the ONNX import), `numpy` and `safetensors` (with `torch` and `transformers` for the Hugging Face
+models),
+`gymnasium` or `torch` (`TorchLeanTest.Harness.checkInteropDependency`), and in
+the cases of `scripts/checks/test_python_boundary.py`, which the suite runs, that need PyTorch or
+JAX and the built `verify`. A PyTorch before 2.13.0 or a JAX before 0.12.1 counts as missing in
+both. `tree_tests` calls no Python.
 
 ```bash
 TORCHLEAN_REQUIRE_INTEROP=1 scripts/lake.sh -Kcuda=false test
@@ -43,7 +45,10 @@ and the second the SDK described in [LibTorch CUDA build](../scripts/README.md#l
 one refused host computation on configured buffers of incompatible storage or one refused pooling
 whose positions overflow a native size; the suite then makes only that call, and
 `CUDA/Matmul.lean`, `CUDA/Devices.lean` and `CUDA/Graph.lean` start each refusal this way in a
-fresh process. CI (`.github/workflows/ci.yml`) runs `lake test` on the CPU profile without either
+fresh process. `TORCHLEAN_LARGE_CHECKS=1` adds two checks of `CUDA/Elementwise.lean` at `2^29`
+entries, the maximum's pullbacks of a scatter and along an axis whose counts stay small, which hold
+up to 20 GB on the device and 12 GB on the host.
+CI (`.github/workflows/ci.yml`) runs `lake test` on the CPU profile without either
 requirement, so the interoperability cases whose packages it lacks and every CUDA check skip there.
 
 ## What each directory checks
@@ -96,7 +101,9 @@ requirement, so the interoperability cases whose packages it lacks and every CUD
   once.
 - `Interop/`: the checked-in MLP, CNN and transformer weights against PyTorch's recorded outputs
   (`PyTorchRoundtrip.lean`), the JSON naturals of artifacts, certificates and rollouts
-  (`RL.lean`), and ONNX models through `python3 -m torchlean.onnx` (`ONNX.lean`).
+  (`RL.lean`), ONNX models through `torchlean.onnx`, one of them trained as an imported layer
+  (`ONNX.lean`), and safetensors files and Hugging Face checkpoints read and written by the
+  library's codec (`Safetensors.lean`).
   `IRPyTorch.lean` runs in PyTorch on the CPU the modules `PyTorch.emit` writes and compares them
   with `Graph.eval`: SiLU and both GELU formulas at `±∞`, `±0` and a NaN, with their autograd
   slopes at `±∞`, then in binary64 and binary32 the extrema and `relu` at signed zeros and NaNs, a
@@ -165,8 +172,7 @@ requirement, so the interoperability cases whose packages it lacks and every CUD
   PPO's loss, with the clip on and off, against the gradient written out on the host, with the
   derivatives in the old log-probabilities zero where the clip binds, and that of AlphaZero's loss
   against central differences of the loss written out on the host; and the CUDA tape against the
-  CPU tape. `AlphaZero.lean` trains the agent of `alphazero_nim` until it plays the winning moves
-  of Nim.
+  CPU tape.
 - `Tape/`: `BufferPlan.lean` checks that a configured scalar refuses a native device dtype.
 - `Tensor/`: `Elementary.lean` against 400-digit mpmath, CPython's `cmath` and numpy,
   `Elementwise.lean` against IEEE 754-2019, Python's `%` and `jax.lax.sign`, `EinopsLexer.lean`

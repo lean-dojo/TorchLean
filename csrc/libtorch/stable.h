@@ -7,7 +7,8 @@
 // arguments a call leaves out get the schema's defaults, passed explicitly. Each parameter type
 // of a schema has one C++ type:
 //
-//   Tensor (any alias annotation)   const Tensor&, and a scalar_operand if the operator is in
+//   Tensor (any alias annotation)   const Tensor&
+//   Tensor without one              const Tensor&, and a scalar_operand if the operator is in
 //                                   schema::no_device_check
 //   Tensor?                         const std::optional<Tensor>&
 //   Tensor[]                        HeaderOnlyArrayRef<Tensor>
@@ -52,6 +53,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -61,6 +63,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -186,8 +189,11 @@ constexpr bool is_integral(ScalarType dtype, bool with_bool) {
 
 /// A CPU 0-dim tensor that stands for a Scalar argument, made by `cpu_scalar` or `scalar_for`.
 /// ATen's CUDA kernel of an operator declared with a device check rejects it beside CUDA tensors,
-/// so it is an argument only of the operators in `schema::no_device_check`. Passing it to any other
-/// operator does not compile.
+/// so it is an argument only of the operators in `schema::no_device_check`, and only at a parameter
+/// without an alias annotation: the operator neither writes it nor returns a view of it. The
+/// thread that made an operand keeps it for later calls with the same value and dtype
+/// (`detail::kept_operand`), so it is read and never written. Passing it to any other operator or
+/// parameter does not compile.
 struct scalar_operand {
   Tensor tensor;
 };
@@ -278,6 +284,7 @@ struct parameter {
   std::size_t count = 0;   // the entries of a list default
   std::size_t length = 0;  // N of `bool[N]` and `int[N]`
   std::size_t slots = 1;   // the stack entries it takes: 4 for the options group
+  bool annotated = false;  // an alias annotation `(a)` or `(a!)`: written or returned as a view
 };
 
 struct signature {
@@ -378,6 +385,7 @@ consteval bool options_group(const pieces& items, std::size_t at) {
 
 consteval parameter typed(const declaration& item) {
   std::string_view type = unannotated(item.type);
+  const bool annotated = type.size() != item.type.size();
   const bool optional = type.ends_with('?');
   if (optional) type.remove_suffix(1);
   bool list = false;
@@ -393,6 +401,7 @@ consteval parameter typed(const declaration& item) {
   }
   parameter result;
   result.length = length;
+  result.annotated = annotated;
   if (type == "Tensor" && !list) {
     result.type = optional ? kind::optional_tensor : kind::tensor;
   } else if (type == "Tensor" && length == 0 && !optional) {
@@ -555,7 +564,7 @@ struct names {
 };
 
 /// A `Tensor` argument: a tensor, or a `scalar_operand` if `Unchecked`, which is whether the
-/// operator is in `schema::no_device_check`.
+/// operator is in `schema::no_device_check` and the parameter has no alias annotation.
 template <bool Unchecked>
 struct tensor_argument {
   const Tensor& value;
@@ -595,7 +604,8 @@ template <fixed_string Key, std::size_t I, kind K = schema_of<Key>.parameters[I]
 struct argument_of : argument<K, schema_of<Key>.parameters[I].length> {};
 template <fixed_string Key, std::size_t I>
 struct argument_of<Key, I, kind::tensor> {
-  using type = tensor_argument<no_device_check(Key.view())>;
+  using type = tensor_argument<no_device_check(Key.view()) &&
+                               !schema_of<Key>.parameters[I].annotated>;
 };
 
 template <fixed_string Key, std::size_t I>
@@ -847,12 +857,62 @@ inline Tensor cpu_tensor(double value) {
   return Tensor(result);
 }
 
+/// A scalar operand by what determines it: the bits of its value, whether the value is a `double`,
+/// and the operand's dtype.
+struct operand_key {
+  std::uint64_t bits;
+  bool floating;
+  ScalarType dtype;
+  bool operator==(const operand_key&) const = default;
+};
+
+struct operand_hash {
+  std::size_t operator()(const operand_key& key) const noexcept {
+    return std::hash<std::uint64_t>{}(key.bits * 0x9e3779b97f4a7c15ULL ^
+                                      static_cast<std::uint64_t>(key.dtype) << 1 ^ key.floating);
+  }
+};
+
+/// The scalar operands each thread keeps: at most this many, and the table is emptied before a
+/// new one would pass it. An operand is a few hundred bytes of host memory.
+inline constexpr std::size_t kKeptOperands = 256;
+
+/// The scalar operands this thread has made (`LibTorch.NativeCounter.scalarOperands`).
+inline thread_local std::uint64_t operands_made = 0;
+
+/// This thread's table of kept operands, one for every caller of `kept_operand`.
+inline std::unordered_map<operand_key, Tensor, operand_hash>& kept_operands() {
+  thread_local std::unordered_map<operand_key, Tensor, operand_hash> kept;
+  return kept;
+}
+
+/// The operand `key` that `make` makes, the one this thread made for `key` before if it still
+/// keeps it. An operand is a CPU 0-dim tensor that ATen reads and never writes (`scalar_operand`),
+/// so a kept one stands for a new one with the same bits and dtype. Each thread has its own table,
+/// so no operand and no table entry is shared between threads.
+template <typename Make>
+scalar_operand kept_operand(const operand_key& key, Make&& make) {
+  auto& kept = kept_operands();
+  if (const auto it = kept.find(key); it != kept.end()) return {it->second};
+  Tensor made = make();
+  ++operands_made;
+  if (kept.size() >= kKeptOperands) kept.clear();
+  kept.emplace(key, made);
+  return {std::move(made)};
+}
+
 }  // namespace detail
 
 /// `value` as a CPU 0-dim tensor of its own type, Long or Double. A `bool`, an `int` or another
 /// integer argument is ambiguous on purpose, so every call names its type.
-inline scalar_operand cpu_scalar(std::int64_t value) { return {detail::cpu_tensor(value)}; }
-inline scalar_operand cpu_scalar(double value) { return {detail::cpu_tensor(value)}; }
+inline scalar_operand cpu_scalar(std::int64_t value) {
+  return detail::kept_operand({static_cast<std::uint64_t>(value), false, kLong},
+                              [&] { return detail::cpu_tensor(value); });
+}
+inline scalar_operand cpu_scalar(double value) {
+  return detail::kept_operand({std::bit_cast<std::uint64_t>(value), true, kDouble},
+                              [&] { return detail::cpu_tensor(value); });
+}
 
 /// The operand that makes the `.Tensor` overload of an operator compute with `x` exactly what its
 /// `.Scalar` overload computes with `value`: a CPU 0-dim tensor, which ATen passes to the kernel
@@ -866,25 +926,29 @@ inline scalar_operand cpu_scalar(double value) { return {detail::cpu_tensor(valu
 /// its reciprocal, computed in Double and converted to `opmath_t` (torch v2.13.0,
 /// native/cuda/BinaryDivTrueKernel.cu:41-46), so beside an `x` that is not Double the operand
 /// gives the Scalar's quotient when its dtype holds `value` and can differ otherwise. The one
-/// `div` caller divides a Double tensor.
+/// `div` caller divides a Double tensor. The operand is made once per thread, value and dtype, and
+/// kept for the calls after (`detail::kept_operand`), so a call that finds it makes no tensor and
+/// no `to.dtype` call.
 inline scalar_operand scalar_for(const Tensor& x, std::int64_t value) {
   const auto dtype = x.scalar_type();
-  const auto result = detail::cpu_tensor(value);
-  if (!is_integral(dtype, false) || dtype == kLong) return {result};
-  return {aten<"to.dtype">(result, dtype, false, false)};
+  if (!is_integral(dtype, false) || dtype == kLong) return cpu_scalar(value);
+  return detail::kept_operand({static_cast<std::uint64_t>(value), false, dtype}, [&] {
+    return aten<"to.dtype">(detail::cpu_tensor(value), dtype, false, false);
+  });
 }
 inline scalar_operand scalar_for(const Tensor& x, double value) {
   const auto dtype = x.scalar_type();
-  const auto result = detail::cpu_tensor(value);
-  if (dtype == kDouble) return {result};
-  if (dtype == kFloat || is_integral(dtype, true) ||
-      ((dtype == kHalf || dtype == kBFloat16) && x.dim() > 0)) {
-    return {aten<"to.dtype">(result, kFloat, false, false)};
+  if (dtype == kDouble) return cpu_scalar(value);
+  const bool widened = dtype == kFloat || is_integral(dtype, true) ||
+                       ((dtype == kHalf || dtype == kBFloat16) && x.dim() > 0);
+  if (!widened && dtype != kHalf && dtype != kBFloat16) {
+    fail("LibTorch: no Scalar operand for a tensor of dtype ", dtype, " and rank ", x.dim());
   }
-  if (dtype == kHalf || dtype == kBFloat16) {
-    return {aten<"to.dtype">(aten<"to.dtype">(result, kFloat, false, false), dtype, false, false)};
-  }
-  fail("LibTorch: no Scalar operand for a tensor of dtype ", dtype, " and rank ", x.dim());
+  const auto operand = widened ? kFloat : dtype;
+  return detail::kept_operand({std::bit_cast<std::uint64_t>(value), true, operand}, [&] {
+    const auto single = aten<"to.dtype">(detail::cpu_tensor(value), kFloat, false, false);
+    return widened ? single : aten<"to.dtype">(single, dtype, false, false);
+  });
 }
 
 namespace detail {
@@ -947,6 +1011,47 @@ inline Tensor sub(const Tensor& a, const Tensor& b) {
 }
 inline Tensor add(const Tensor& a, const scalar_operand& b) { return add(a, b.tensor); }
 inline Tensor sub(const Tensor& a, const scalar_operand& b) { return sub(a, b.tensor); }
+
+/// `aten<"reshape">(value, sizes)`, through the C shim `aoti_torch__reinterpret_tensor` when
+/// `value` is contiguous: the view of its storage at its offset with `sizes` and contiguous
+/// strides (an extent of zero read as one), the view that `reshape` returns for a contiguous
+/// tensor, made without a call of the dispatcher. One entry of `sizes` may be `-1`, the extent the
+/// others leave. A tensor that is not contiguous, or `sizes` that do not fit its count, go to
+/// `reshape` itself, which copies or raises its error.
+inline Tensor reshape(const Tensor& value, ints sizes) {
+  if (!value.is_contiguous()) return aten<"reshape">(value, sizes);
+  std::vector<std::int64_t> shape(sizes.begin(), sizes.end());
+  std::int64_t known = 1;
+  std::size_t inferred = shape.size();
+  for (std::size_t axis = 0; axis < shape.size(); ++axis) {
+    if (shape[axis] == -1 && inferred == shape.size()) {
+      inferred = axis;
+    } else if (shape[axis] < 0) {
+      return aten<"reshape">(value, sizes);
+    } else {
+      known *= shape[axis];
+    }
+  }
+  const std::int64_t count = value.numel();
+  if (inferred < shape.size()) {
+    if (known == 0 || count % known != 0) return aten<"reshape">(value, sizes);
+    shape[inferred] = count / known;
+  } else if (known != count) {
+    return aten<"reshape">(value, sizes);
+  }
+  std::vector<std::int64_t> strides(shape.size());
+  std::int64_t stride = 1;
+  for (std::size_t axis = shape.size(); axis-- > 0;) {
+    strides[axis] = stride;
+    stride *= std::max<std::int64_t>(shape[axis], 1);
+  }
+  AtenTensorHandle result = nullptr;
+  // The shim adds its offset to `value`'s own (`torch::inductor::_reinterpret_tensor`), so `0`
+  // keeps the view where `value` lies in its storage.
+  check(aoti_torch__reinterpret_tensor(value.get(), static_cast<std::int64_t>(shape.size()),
+                                       shape.data(), strides.data(), 0, &result));
+  return Tensor(result);
+}
 
 /// `self.add_(b)`: the sum, copied into `self`.
 inline const Tensor& add_(const Tensor& self, const Tensor& b) {
@@ -1079,6 +1184,21 @@ class cuda_guard {
 
  private:
   CUDAGuardHandle guard_ = nullptr;
+};
+
+/// `c10::cuda::CUDAStreamGuard`: `stream`, a `cudaStream_t` of CUDA device `index`, is torch's
+/// current stream of that device while it lives, then the previous one.
+class cuda_stream_guard {
+ public:
+  cuda_stream_guard(void* stream, std::int32_t index) {
+    check(aoti_torch_create_cuda_stream_guard(stream, index, &guard_));
+  }
+  ~cuda_stream_guard() { aoti_torch_delete_cuda_stream_guard(guard_); }
+  cuda_stream_guard(const cuda_stream_guard&) = delete;
+  cuda_stream_guard& operator=(const cuda_stream_guard&) = delete;
+
+ private:
+  CUDAStreamGuardHandle guard_ = nullptr;
 };
 
 /// The current CUDA stream of device `index` (a `cudaStream_t`).

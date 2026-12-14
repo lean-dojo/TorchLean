@@ -215,6 +215,25 @@ def avgPool {d channels : Nat} (spatial : Tensor Nat [d])
         countIncludePad)
 
 /--
+Build nearest-neighbour upsampling of the spatial axes, `axes` holding each extent with its integer
+factor (`Layer.upsampleNearest`). PyTorch analogue: `torch.nn.Upsample(scale_factor=factors,
+mode="nearest")`.
+-/
+def upsampleNearest {channels : Nat} (axes : List (Nat × Nat)) (batchShape : Shape := []) :
+    Builder (Sequential (batchShape ++ channels :: functional.Upsample.input axes)
+      (batchShape ++ channels :: functional.Upsample.output axes)) :=
+  pure (Sequential.fromLayer (Layer.upsampleNearest batchShape channels axes))
+
+/--
+Build a pixel shuffle with factor `r` (`Layer.pixelShuffle`). PyTorch analogue:
+`torch.nn.PixelShuffle(r)`.
+-/
+def pixelShuffle {channels height width : Nat} (r : Nat) (batchShape : Shape := []) :
+    Builder (Sequential (batchShape ++ [channels * (r * r), height, width])
+      (batchShape ++ [channels, height * r, width * r])) :=
+  pure (Sequential.fromLayer (Layer.pixelShuffle batchShape channels height width r))
+
+/--
 Build a transpose convolution over arbitrary spatial rank with `outputPadding` more cells after
 each spatial axis, seeding its kernel when initialization is stochastic, with a bias when
 `config.bias` holds. `validateConvTranspose` checks the configuration on the transposed output
@@ -230,7 +249,7 @@ def convTranspose {d : Nat} {inChannels : Nat}
       (batchShape ++ (Shape.dim config.outChannels
         ((config.transposedOutputSpatial spatial outputPadding).to Shape)))) :=
   match nn.validateConvTranspose inChannels config.outChannels config.groups spatial
-      config.toWindow outputPadding config.weightInit with
+      config.toWindow outputPadding (config.kernelInit inChannels (transposed := true)) with
   | .error message =>
       pure <| nn.Sequential.invalid
         (batchShape ++ (Shape.dim inChannels (spatial.to Shape)))
@@ -238,7 +257,7 @@ def convTranspose {d : Nat} {inChannels : Nat}
           ((config.transposedOutputSpatial spatial outputPadding).to Shape)))
         "ConvTranspose" message
   | .ok () =>
-      withInitializationSeed config.weightInit fun kernelSeed =>
+      withInitializationSeed (config.kernelInit inChannels (transposed := true)) fun kernelSeed =>
         pure <| nn.Sequential.convTranspose batchShape spatial config kernelSeed outputPadding
 
 /--
@@ -311,8 +330,9 @@ def classifierHead {featureShape : Shape} (classCount : Nat)
 Build a seeded recurrent neural network over a fixed sequence length.
 
 The recurrent computation acts independently over every index in `batchShape`, and its parameters
-are shared across those indices. The default `batchShape := []` is a single sequence, and `[batch]`
-gives the usual batched model. PyTorch analogue: `torch.nn.RNN(inputSize, hiddenSize)` with its
+are shared across those indices; each time step is one operator per cell operation over the whole
+batch (`nn.Layer.rnn`). The default `batchShape := []` is a single sequence, and `[batch]` gives
+the usual batched model. PyTorch analogue: `torch.nn.RNN(inputSize, hiddenSize)` with its
 default tanh, and with `batch_first=True` when `batchShape` is `[batch]`.
 -/
 def rnn (sequenceLength inputSize hiddenSize : Nat) (batchShape : Shape := []) :
@@ -327,11 +347,13 @@ def rnn (sequenceLength inputSize hiddenSize : Nat) (batchShape : Shape := []) :
       pure <| nn.Sequential.invalid input output "RNN" message
   | .ok () =>
       withSeed fun weightSeed =>
-        pure <| nn.Sequential.batchRecurrent batchShape
-          (nn.Sequential.rnn sequenceLength inputSize hiddenSize weightSeed)
+        pure <| by
+          simpa only [← List.append_cons] using
+            nn.Sequential.rnn sequenceLength inputSize hiddenSize weightSeed batchShape
 
 /--
-Build a seeded GRU, shared over every index in `batchShape`.
+Build a seeded GRU, shared over every index in `batchShape`, each time step one operator per cell
+operation over the whole batch (`nn.Layer.gru`).
 
 The default convention `resetAfter` is the recurrence of `torch.nn.GRU` with its four packed
 parameter tensors; it draws one seed for each of its input and recurrent weight matrices and keeps
@@ -352,15 +374,18 @@ def gru (sequenceLength inputSize hiddenSize : Nat) (batchShape : Shape := [])
       pure <| nn.Sequential.invalid input output "GRU" message
   | .ok () =>
       let layer (weightSeeds : Array Nat) : Builder (Sequential input output) :=
-        pure <| nn.Sequential.batchRecurrent batchShape
-          (nn.Sequential.gru sequenceLength inputSize hiddenSize convention weightSeeds)
+        pure <| by
+          simpa only [input, output, ← List.append_cons] using
+            nn.Sequential.gru sequenceLength inputSize hiddenSize convention weightSeeds batchShape
       withSeed fun first =>
         withSeed fun second =>
           match convention with
           | .resetAfter => layer #[first, second]
           | .resetBefore => withSeed fun third => layer #[first, second, third]
 
-/-- Build a seeded selective Mamba layer, shared over every index in `batchShape`. -/
+/-- Build a seeded selective Mamba layer, shared over every index in `batchShape`. The step of
+`nn.Layer.mamba` has no leading shape, so the batch runs one sequence at a time
+(`Sequential.batchRecurrent`). -/
 def mamba (sequenceLength inputWidth hiddenWidth : Nat) (batchShape : Shape := [])
     (options : Mamba.Options := {}) :
     Builder (Sequential
@@ -382,7 +407,8 @@ def mamba (sequenceLength inputWidth hiddenWidth : Nat) (batchShape : Shape := [
                  inputWeightSeed stateWeightSeed gateWeightSeed (options := options))
 
 /--
-Build a seeded long short-term memory layer, shared over every index in `batchShape`. PyTorch
+Build a seeded long short-term memory layer, shared over every index in `batchShape`, each time
+step one operator per cell operation over the whole batch (`nn.Layer.lstm`). PyTorch
 analogue: `torch.nn.LSTM(inputSize, hiddenSize)`, with `batch_first=True` when `batchShape` is
 `[batch]`.
 
@@ -408,9 +434,10 @@ def lstm (sequenceLength inputSize hiddenSize : Nat) (batchShape : Shape := []) 
         withSeed fun inputWeightSeed =>
           withSeed fun candidateWeightSeed =>
             withSeed fun outputWeightSeed =>
-              pure <| nn.Sequential.batchRecurrent batchShape
-                (nn.Sequential.lstm sequenceLength inputSize hiddenSize
-                  forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed)
+              pure <| by
+                simpa only [← List.append_cons] using
+                  nn.Sequential.lstm sequenceLength inputSize hiddenSize
+                    forgetWeightSeed inputWeightSeed candidateWeightSeed outputWeightSeed batchShape
 
 /--
 Build an arbitrary-rank convolution, seeding its kernel when initialization is stochastic, with a
@@ -456,7 +483,7 @@ def conv {d : Nat} {inChannels : Nat} (spatial : Tensor Nat [d])
           (Shape.dim config.outChannels ((config.convOutputSpatial spatial).to Shape)))
         "Conv" message
   | .ok () =>
-      withInitializationSeed config.weightInit fun kernelSeed =>
+      withInitializationSeed (config.kernelInit inChannels) fun kernelSeed =>
         pure <| nn.Sequential.conv batchShape (inChannels := inChannels) spatial config
           kernelSeed
 
@@ -556,6 +583,29 @@ def embedding (numEmbeddings embeddingDim : Nat) (config : Embedding.Config := {
   | .ok () =>
       withInitializationSeed config.weightInit fun seed =>
         pure <| nn.Embedding.fromSeed numEmbeddings embeddingDim config seed
+
+/--
+A model of index tensors of shape `input` with entries in `Fin numEmbeddings`, such as token ids:
+the rows of a fresh `numEmbeddings × embeddingDim` table at the indices
+(`Embedding.toIndexedModel`), then `body` on them. The table draws its seed first, then `body`.
+PyTorch analogue: `nn.Sequential(nn.Embedding(numEmbeddings, embeddingDim), body)` on integer ids.
+On CUDA the lookup reads the indices on the device, so no one-hot rows are built or multiplied.
+
+Example:
+```lean
+-- Windows of eight tokens over 16 tokens, each looked up as a row of width 4, then projected to
+-- the 16 next-token logits.
+def languageModel : nn.Builder (nn.IndexedModel [2, 8] [2, 8, 16] (Fin 16)) :=
+  nn.embedded 16 4 [2, 8] (nn.linear 4 16 (batchShape := [2, 8]))
+```
+-/
+def embedded (numEmbeddings embeddingDim : Nat) (input : Shape) {τ : Shape}
+    (body : Builder (Sequential (input ++ [embeddingDim]) τ)) (config : Embedding.Config := {}) :
+    Builder (IndexedModel input τ (Fin numEmbeddings)) :=
+  fun stream =>
+    let (table, afterTable) := embedding numEmbeddings embeddingDim config stream
+    let (rest, afterRest) := body afterTable
+    ((table.toIndexedModel input).andThen rest, afterRest)
 
 /-- Build deterministic sinusoidal positional encoding over a sequence suffix. -/
 def sinusoidalPositionalEncoding (batchShape : Shape := [])
@@ -846,7 +896,7 @@ def convBlock {d : Nat} {inChannels : Nat}
             ((config.convolution.convOutputSpatial spatial).to Shape)))
         "ConvBlock" message
   | .ok () =>
-      withInitializationSeed config.convolution.weightInit fun kernelSeed =>
+      withInitializationSeed (config.convolution.kernelInit inChannels) fun kernelSeed =>
         withDropoutSeed config.dropout? fun dropoutSeed =>
           pure <| nn.Sequential.convBlock batchShape spatial config kernelSeed dropoutSeed
 

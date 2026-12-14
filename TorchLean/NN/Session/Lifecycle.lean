@@ -100,6 +100,7 @@ def create {α : Type} [Storage α] [TensorTransfer α]
   let randomStream ← IO.mkRef none
   let bufferUpdated ← IO.mkRef false
   let replayed ← IO.mkRef false
+  let regionWrites ← IO.mkRef #[]
   let bufferSink ← IO.mkRef none
   let sweepVisitor ← IO.mkRef none
   let selectedBackends ← IO.mkRef (#[] : Array Backend.AcceptedKernel)
@@ -118,6 +119,7 @@ def create {α : Type} [Storage α] [TensorTransfer α]
       randomStream := randomStream
       bufferUpdated := bufferUpdated
       replayed := replayed
+      regionWrites := regionWrites
       bufferSink := bufferSink
       sweepVisitor := sweepVisitor
       selectedBackends := selectedBackends

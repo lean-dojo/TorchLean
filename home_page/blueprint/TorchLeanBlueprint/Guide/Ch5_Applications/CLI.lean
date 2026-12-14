@@ -475,7 +475,8 @@ Data:
 
 Training:
   --steps N          optimizer updates
-  --batch-size N     dataset items accumulated per update (default: 1)
+  --batch-size N     samples per minibatch, the model's batch axis (default: 1)
+  --accumulate N     minibatches averaged into one update (default: 1)
   --lr X             learning rate
   --log PATH|false   write a TrainLog JSON, or disable logging
   --cuda-mem-watch N sample CUDA allocator state every N updates

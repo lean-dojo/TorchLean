@@ -111,7 +111,7 @@ def sampleCheckpoint
     { runtime with objective := .mse }
   let session ← trainer.open
   session.load load.checkpointPath
-  let predict : Sequence.GPT2.Predictor := session.predict
+  let predict : Sequence.GPT2.Predictor := fun input => session.predict input
   let outIds ←
     GPT2.generate predict
       (Tensor.from (Text.Tokenizer.byte.encode load.generation.prompt)) load.generation

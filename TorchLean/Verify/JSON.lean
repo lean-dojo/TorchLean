@@ -315,6 +315,18 @@ theorem checkText_sound {β : Type} {decode : Json → Except String β} {check 
             exact ⟨j, rfl, hd, check_sound v hc⟩
           · simp [hc, throw, throwThe, MonadExceptOf.throw] at h
 
+/-- If `check` is sound for `P` and `checkText` accepts the text (`Except.isOk`), the text reads to
+a document that decodes to a value satisfying `P` (`checkText_sound`). -/
+theorem checkText_isOk_sound {β : Type} {decode : Json → Except String β} {check : β → Bool}
+    {reason : β → String} {P : β → Prop} (check_sound : ∀ value, check value = true → P value)
+    {source : String} (h : (checkText decode check reason source).isOk = true) :
+    ∃ j value, readText source = .ok j ∧ decode j = .ok value ∧ P value := by
+  cases hc : checkText decode check reason source with
+  | error e => simp [hc, Except.isOk, Except.toBool] at h
+  | ok value =>
+      obtain ⟨j, hr, hd, hp⟩ := checkText_sound check_sound hc
+      exact ⟨j, value, hr, hd, hp⟩
+
 end Json
 
 end TorchLean

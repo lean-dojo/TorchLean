@@ -18,6 +18,12 @@ public import TorchLeanTest.CUDA.Stress
 public import TorchLeanTest.CUDA.ReduceTree
 public import TorchLeanTest.CUDA.Indexing
 public import TorchLeanTest.CUDA.Graph
+public import TorchLeanTest.Models.GraphLayers
+public import TorchLeanTest.CUDA.PoolForms
+public import TorchLeanTest.CUDA.Extrema
+public import TorchLeanTest.CUDA.Upsample
+public import TorchLeanTest.CUDA.Layout
+public import TorchLeanTest.CUDA.Normalization
 public import TorchLeanTest.CUDA.Trainer
 public import TorchLeanTest.CUDA.Batch
 public import TorchLeanTest.CUDA.Initialization
@@ -26,11 +32,14 @@ public import TorchLeanTest.CUDA.StepState
 public import TorchLeanTest.CUDA.Matmul
 public import TorchLeanTest.CUDA.ConvWindows
 public import TorchLeanTest.CUDA.Replay
+public import TorchLeanTest.CUDA.DeviceData
 public import TorchLeanTest.CUDA.Devices
 public import TorchLeanTest.CUDA.BatchStep
 public import TorchLeanTest.CUDA.BufferSink
 public import TorchLeanTest.CUDA.BufferRead
 public import TorchLeanTest.CUDA.HostOptimizer
+public import TorchLeanTest.CUDA.EntrywiseOptimizer
+public import TorchLeanTest.CUDA.Auxiliary
 public import TorchLeanTest.CUDA.Operators
 public import TorchLeanTest.CUDA.Providers
 public import TorchLeanTest.CUDA.Sweep
@@ -42,6 +51,9 @@ public import TorchLeanTest.CUDA.GMM
 public import TorchLeanTest.CUDA.Classifier
 public import TorchLeanTest.CUDA.Generated
 public import TorchLeanTest.CUDA.Profiler
+public import TorchLeanTest.CUDA.Frozen
+public import TorchLeanTest.CUDA.DataOnly
+public import TorchLeanTest.CUDA.TapeData
 
 /-!
 # Suite
@@ -73,6 +85,12 @@ def parts : List (String × IO Unit) :=
   , ("ReduceTree.run", ReduceTree.run)
   , ("Indexing.run", Indexing.run)
   , ("Graph.run", Graph.run)
+  , ("GraphLayers.runCUDA", Models.GraphLayers.runCUDA)
+  , ("PoolForms.run", PoolForms.run)
+  , ("Extrema.run", Extrema.run)
+  , ("Normalization.run", Normalization.run)
+  , ("Upsample.run", Upsample.run)
+  , ("Layout.run", Layout.run)
   , ("Trainer.run", Trainer.run)
   , ("Initialization.run", Initialization.run)
   , ("Matmul.run", Matmul.run)
@@ -80,11 +98,14 @@ def parts : List (String × IO Unit) :=
   , ("Steps.run", Steps.run)
   , ("StepState.run", StepState.run)
   , ("Replay.run", Replay.run)
+  , ("DeviceData.run", DeviceData.run)
   , ("Devices.run", Devices.run)
   , ("BatchStep.run", BatchStep.run)
   , ("BufferSink.run", BufferSink.run)
   , ("BufferRead.run", BufferRead.run)
   , ("HostOptimizer.run", HostOptimizer.run)
+  , ("EntrywiseOptimizer.run", EntrywiseOptimizer.run)
+  , ("Auxiliary.run", Auxiliary.run)
   , ("Operators.run", Operators.run)
   , ("Providers.run", Providers.run)
   , ("Sweep.run", Sweep.run)
@@ -95,7 +116,10 @@ def parts : List (String × IO Unit) :=
   , ("CUDA.GMM.run", CUDA.GMM.run)
   , ("CUDA.Classifier.run", CUDA.Classifier.run)
   , ("Generated.run", Generated.run)
-  , ("CUDA.Profiler.run", CUDA.Profiler.run) ]
+  , ("CUDA.Profiler.run", CUDA.Profiler.run)
+  , ("Frozen.run", Frozen.run)
+  , ("DataOnly.run", DataOnly.run)
+  , ("TapeData.run", TapeData.run .cuda) ]
 
 /-- Runs `parts` in order, with the first replay of every capture checked against its calls run
 one by one (`LibTorch.Replay.setCheck`). The check is process-wide, so `run` turns it back to its

@@ -16,9 +16,9 @@ public import TorchLean.Tensor.ConcatSlice
 The Elman cell `RNN.cell` and its unrolling over time `RNN.sequence`, by `Sequence.scan`, which
 unrolls every recurrent cell of these layers. The cell's parameters
 are one `Linear` on the concatenated vector `[x_t; h_{t-1}]`. Gradients come from the tape:
-`TorchLean/NN/Layer/Recurrent/Correctness.lean` proves the runtime cell `rnnCell` and its scan
-equal to these definitions under the pure interpreter (`nn.Layer.rnnCell_eq` and
-`Recurrent.scan_rnnCell`).
+`TorchLean/NN/Layer/Recurrent/Correctness.lean` proves the runtime cell `rnnCell` and its scan at
+one sequence (`lead := []`) equal to these definitions under the pure interpreter
+(`nn.Layer.rnnCell_eq` and `Recurrent.scan_rnnCell`).
 
 PyTorch analogy:
 

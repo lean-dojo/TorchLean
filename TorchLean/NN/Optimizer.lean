@@ -19,8 +19,11 @@ of `TorchLean/NN/Optimizer/Update.lean`) to the runtime training structures (`Pa
 gradient `TorchLean.TensorPack`). Each constructor below takes the algorithm's options record
 (`optim.Adam.Options α` and the others of `TorchLean/NN/Optimizer/Config.lean`), lifts the matching
 `optim.TensorOptimizer` and adds the parts that exist only at runtime: the list of state values
-that a checkpoint saves and restores, the learning-rate setter that schedules call, and the CUDA
-kernel, if there is one. `ofAlgorithm` builds the runtime optimizer of any `optim.Algorithm α`.
+that a checkpoint saves and restores, the learning-rate setter that schedules call, and the device
+update (`native?`). Every constructor below has one: SGD, momentum SGD, AdaGrad, RMSProp and
+Adadelta their entrywise rules (`optim.Lanes.Rule`, the step their host update runs), and Adam,
+AdamW, Muon and SOAP device steps of their own. `ofAlgorithm` builds the runtime optimizer of any
+`optim.Algorithm α`.
 `Update.lean` holds the core math and the algorithm-level citations (Adam, AdamW, RMSProp and
 others).
 
@@ -107,10 +110,11 @@ structure Optimizer (α : Type) [Storage α] [Context α]
   it between steps. -/
   setLr : α → State → State
   /--
-  The CUDA kernel that performs this optimizer's update from the current state, if there is one.
-  A trainer with its own step (`ScalarTrainer.step?`) then keeps the optimizer's moments on
-  the device and leaves the host state unchanged; any other optimizer updates on the host from the
-  same summed gradient.
+  The device update of this optimizer from the current state, if there is one: an entrywise rule
+  (`optim.Native.entrywise`) or one of the device steps of Adam, AdamW, Muon and SOAP. A trainer
+  with its own step (`ScalarTrainer.step?`) then keeps the optimizer's state on the device and
+  leaves the host state unchanged; an optimizer without one updates on the host from the same
+  summed gradient.
   -/
   native? : State → Option (optim.Native α) := fun _ => none
   /--
@@ -272,7 +276,9 @@ def packRestore {α : Type} [Storage α] {State : Shape → Type}
 /--
 The runtime optimizer that updates every trainable storage with the per-tensor optimizer `opt`
 (`initStateList`, `stepStateList`) and sets each state's learning rate with `setLr`. It lists no
-state values and has no CUDA kernel; the constructors below add those that they have.
+state values and has no device update; the constructors below add both. An optimizer that acts
+entry by entry gets the device path from its `optim.Lanes.Rule`, by `native?` returning
+`.entrywise` of the rule at the state's settings, as `sgd` and `rmsprop` do.
 -/
 def ofTensorOptimizer {α : Type} [Storage α] [Context α] (opt : optim.TensorOptimizer α)
     (setLr : {s : Shape} → α → opt.State s → opt.State s) {paramShapes : List Shape} :
@@ -285,9 +291,10 @@ def ofTensorOptimizer {α : Type} [Storage α] [Context α] (opt : optim.TensorO
 /-! ## Concrete optimizers -/
 
 /--
-Stochastic gradient descent (`optim.TensorOptimizer.sgd`): plain at `momentum := none`, with a CUDA
-kernel (`optim.Native.sgd`), and with heavy-ball momentum at `momentum := some μ`, where the
-momentum buffer is the only state value it lists.
+Stochastic gradient descent (`optim.TensorOptimizer.sgd`): plain at `momentum := none`, and with
+heavy-ball momentum at `momentum := some μ`, where the momentum buffer is the only state value it
+lists. On CUDA both run on the device as their entrywise rules (`optim.SGD.rule`,
+`optim.MomentumSGD.rule`), the momentum buffers kept there.
 
 PyTorch analogy: `torch.optim.SGD(lr=lr, momentum=momentum)`, whose `momentum=0` is `none`.
 -/
@@ -300,18 +307,23 @@ def sgd {α : Type} [Storage α] [Context α]
       stateValues? := some (packValues fun _ => {})
       restoreValues? := some (packRestore fun state _ => pure state)
       native? := fun st =>
-        (uniformStateValue? options.lr (fun state => state.lr) st).map .sgd
-      nativeAt? := some (pure .sgd) }
+        (uniformStateValue? options.lr (fun state => state.lr) st).map
+          fun rate => .entrywise (optim.SGD.rule rate)
+      nativeAt? := some (pure fun rate => .entrywise (optim.SGD.rule rate)) }
   | some momentum =>
     { ofTensorOptimizer (optim.TensorOptimizer.sgd { lr := options.lr, momentum := some momentum })
         fun rate state => { state with lr := rate } with
       stateValues? := some (packValues fun state => { tensors := [⟨_, state.momentumBuffer⟩] })
       restoreValues? := some (packRestore fun state values => do
-        pure { state with momentumBuffer := ← values.tensor 0 _ }) }
+        pure { state with momentumBuffer := ← values.tensor 0 _ })
+      native? := fun st =>
+        (uniformStateValue? (options.lr, momentum) (fun state => (state.lr, state.momentum))
+          st).map fun (rate, coefficient) => .entrywise (optim.MomentumSGD.rule rate coefficient)
+      nativeAt? := some (pure fun rate => .entrywise (optim.MomentumSGD.rule rate momentum)) }
 
 /--
 AdaGrad (`optim.TensorOptimizer.adagrad`): per-parameter learning rate scaling by accumulated
-squared gradients.
+squared gradients. On CUDA it runs on the device as its entrywise rule (`optim.Adagrad.rule`).
 
 PyTorch analogy: `torch.optim.Adagrad(lr=lr, eps=eps)`.
 -/
@@ -322,11 +334,15 @@ def adagrad {α : Type} [Storage α] [Context α]
       fun rate state => { state with lr := rate } with
     stateValues? := some (packValues fun state => { tensors := [⟨_, state.squaredGradientSum⟩] })
     restoreValues? := some (packRestore fun state values => do
-      pure { state with squaredGradientSum := ← values.tensor 0 _ }) }
+      pure { state with squaredGradientSum := ← values.tensor 0 _ })
+    native? := fun st =>
+      (uniformStateValue? (options.lr, options.eps) (fun state => (state.lr, state.eps)) st).map
+        fun (rate, stabilizer) => .entrywise (optim.Adagrad.rule rate stabilizer)
+    nativeAt? := some (pure fun rate => .entrywise (optim.Adagrad.rule rate options.eps)) }
 
 /--
 RMSProp (`optim.TensorOptimizer.rmsprop`): an exponentially decayed running average of squared
-gradients.
+gradients. On CUDA it runs on the device as its entrywise rule (`optim.RMSprop.rule`).
 
 PyTorch analogy: `torch.optim.RMSprop(lr=lr, alpha=alpha, eps=eps)`.
 -/
@@ -338,7 +354,13 @@ def rmsprop {α : Type} [Storage α] [Context α]
     stateValues? := some (packValues fun state =>
       { tensors := [⟨_, state.squaredGradientAverage⟩] })
     restoreValues? := some (packRestore fun state values => do
-      pure { state with squaredGradientAverage := ← values.tensor 0 _ }) }
+      pure { state with squaredGradientAverage := ← values.tensor 0 _ })
+    native? := fun st =>
+      (uniformStateValue? (options.lr, options.alpha, options.eps)
+        (fun state => (state.lr, state.alpha, state.eps)) st).map
+        fun (rate, decay, stabilizer) => .entrywise (optim.RMSprop.rule rate decay stabilizer)
+    nativeAt? := some (pure fun rate =>
+      .entrywise (optim.RMSprop.rule rate options.alpha options.eps)) }
 
 /--
 Adam (`optim.TensorOptimizer.adam`): first and second moment estimates.
@@ -396,7 +418,8 @@ def adamW {α : Type} [Storage α] [Context α]
 
 /--
 AdaDelta (`optim.TensorOptimizer.adadelta`): an adaptive learning rate method similar to RMSProp,
-with a running RMS of the updates.
+with a running RMS of the updates. On CUDA it runs on the device as its entrywise rule
+(`optim.Adadelta.rule`).
 
 PyTorch analogy: `torch.optim.Adadelta(lr=lr, rho=rho, eps=eps)`.
 -/
@@ -410,7 +433,13 @@ def adadelta {α : Type} [Storage α] [Context α]
     restoreValues? := some (packRestore fun state values => do
       pure { state with
         squaredGradientAverage := ← values.tensor 0 _
-        squaredUpdateAverage := ← values.tensor 1 _ }) }
+        squaredUpdateAverage := ← values.tensor 1 _ })
+    native? := fun st =>
+      (uniformStateValue? (options.lr, options.rho, options.eps)
+        (fun state => (state.lr, state.rho, state.eps)) st).map
+        fun (rate, decay, stabilizer) => .entrywise (optim.Adadelta.rule rate decay stabilizer)
+    nativeAt? := some (pure fun rate =>
+      .entrywise (optim.Adadelta.rule rate options.rho options.eps)) }
 
 /-! ## Muon and SOAP -/
 

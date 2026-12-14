@@ -31,8 +31,15 @@ each update once, as a function, and its callers share it:
 `TorchLean.NN.Optimizer.Constructor` exposes the configurations `optim.sgd`, `optim.adam` and the
 rest. The updates follow the textbook formulas. PyTorch's foreach and fused kernels have no
 counterpart here, and neither do flags such as `amsgrad` and `centered`; Muon alone takes
-`nesterov`. On eager CUDA, SGD without momentum, Adam, AdamW, Muon and SOAP can run as
-device-resident updates (`optim.Native`) in place of these functions.
+`nesterov`. On eager CUDA every update keeps its state on the device (`optim.Native`): SGD,
+momentum SGD, AdaGrad, RMSProp and Adadelta through their entrywise rules (`optim.Lanes.Rule`),
+whose step is the one these updates run on host tensors, and Adam, AdamW, Muon and SOAP through
+device steps of their own.
+
+SGD, momentum SGD, AdaGrad, RMSProp and Adadelta are written once each, as a `step` over the
+entrywise operations of `optim.Lanes` on any carrier of one tensor's entries. Their `update` is
+that step on host tensors (`optim.Lanes.tensor`), and their `rule` packages the same step for the
+eager CUDA trainer, which runs it on device buffers.
 
 Each `State` holds the fields its update reads, so the records differ: SGD keeps only `lr`,
 momentum SGD a buffer, AdaGrad a sum of squared gradients and RMSProp their moving average. Adam
@@ -240,6 +247,74 @@ def optim.Optimizer.updateMomentumBuffer {α : Type} [Storage α] [Add α] [Mul 
     (gradients : Tensor α s) : Tensor α s :=
   Tensor.scale momentumBuffer momentum + gradients
 
+/-! ## Entrywise operations and rules -/
+
+/--
+The entrywise operations that the updates of SGD, momentum SGD, AdaGrad, RMSProp and Adadelta are
+written in, on a carrier `T` that holds the entries of one tensor of scalars `α`. Each operation
+acts on every entry alone, and one with two operands pairs equal entries. `optim.Lanes.tensor`
+performs them on host tensors; the eager CUDA trainer performs them on device buffers
+(`TorchLean.NN.LibTorch.Lanes`), with the operations of the host's and in its order.
+-/
+structure optim.Lanes (α T : Type) where
+  /-- `x + y`. -/
+  add : T → T → T
+  /-- `x - y`. -/
+  sub : T → T → T
+  /-- `x * y`. -/
+  mul : T → T → T
+  /-- `x / y`. -/
+  div : T → T → T
+  /-- `x * c`, the scalar on the right, as in `Tensor.scale`. -/
+  scale : T → α → T
+  /-- `x * x`, as in `Tensor.square`. -/
+  square : T → T
+  /-- `√(max x 0)`, as in `Tensor.sqrt` at `.clampNegative`. -/
+  sqrt : T → T
+  /-- `√(max (x + c) 0)`, Adadelta's root of an average with the stabilizer `c` added. -/
+  shiftedRoot : α → T → T
+  /-- `optim.Optimizer.weightedSquare`, the square weighted by the scalar. -/
+  weightedSquare : T → α → T
+  /-- `optim.Optimizer.normalizedUpdate lr eps`, `(m / (σ + ε)) lr` with its range recovery. -/
+  normalizedUpdate : α → α → T → T → T
+
+/-- The entrywise operations on host tensors of shape `s`: the tensor operations and the shared
+equations above. A rule's `step` on these is the `update` of its optimizer. -/
+def optim.Lanes.tensor {α : Type} [Storage α] [Context α] (s : Shape) :
+    optim.Lanes α (Tensor α s) where
+  add := (· + ·)
+  sub := (· - ·)
+  mul := (· * ·)
+  div := (· / ·)
+  scale := Tensor.scale
+  square := Tensor.square
+  sqrt x := Tensor.sqrt x .clampNegative
+  shiftedRoot c := Tensor.map fun v => MathFunctions.sqrt (Max.max (v + c) 0)
+  weightedSquare := optim.Optimizer.weightedSquare
+  normalizedUpdate := optim.Optimizer.normalizedUpdate
+
+/--
+An optimizer that acts on each parameter entry by entry, given by its step on the carrier `T` of
+`optim.Lanes`. Every parameter has `slots` state tensors of its own shape, all zero before its
+first step. The library's rules (`optim.SGD.rule` and the others below) are defined for every
+carrier; the eager CUDA trainer takes them at device buffers, keeps the state tensors on the device
+and runs `step` there (`optim.Native.entrywise`), and any optimizer with such a rule trains on the
+device that way.
+-/
+structure optim.Lanes.Rule (α T : Type) where
+  /-- The optimizer's name. A device history records it with `slots`, so that the history of one
+  rule is not continued by another. -/
+  name : String
+  /-- The learning rate, which the device checks before a step: finite and nonnegative. -/
+  lr : α
+  /-- The number of state tensors of a parameter. -/
+  slots : ℕ
+  /-- One step: the next state tensors and the next parameter, from the state tensors (by their
+  index below `slots`), the parameter and its gradient. The device keeps the state tensors it
+  returns and may release the gradient after the step, so a step returns no state tensor that is
+  its gradient argument. -/
+  step : optim.Lanes α T → (Fin slots → T) → T → T → (Fin slots → T) × T
+
 /-! ## SGD -/
 
 /--
@@ -261,8 +336,14 @@ def optim.SGD.init {α : Type} [Storage α] {s : Shape}
   (lr : α) (_ : Tensor α s) : optim.SGD.State α s :=
   { lr := lr }
 
+/-- SGD's equation `p - g * lr` on a carrier with the difference `sub` and the scaling `scale`. -/
+def optim.SGD.step {α T : Type} (sub : T → T → T) (scale : T → α → T) (lr : α)
+    (parameters gradients : T) : T :=
+  sub parameters (scale gradients lr)
+
 /--
-One SGD step: `p ← p - g * lr`, with the learning rate on the right of each gradient element.
+One SGD step: `p ← p - g * lr`, with the learning rate on the right of each gradient element
+(`optim.SGD.step` on host tensors).
 
 It is the step of `torch.optim.SGD` with zero `momentum` and `weight_decay`.
 -/
@@ -270,7 +351,32 @@ def optim.SGD.update {α : Type} [Storage α] [Sub α] [Mul α] {s : Shape}
     (state : optim.SGD.State α s) (parameters gradients : Tensor α s) :
     optim.Step α s (optim.SGD.State α s) :=
   { state := state
-    parameters := parameters - Tensor.scale gradients state.lr }
+    parameters := optim.SGD.step (· - ·) Tensor.scale state.lr parameters gradients }
+
+/-- SGD at the learning rate `lr` as an entrywise rule, without state tensors. -/
+def optim.SGD.rule {α T : Type} (lr : α) : optim.Lanes.Rule α T where
+  name := "SGD"
+  lr := lr
+  slots := 0
+  step lanes _ parameters gradients :=
+    (![], optim.SGD.step lanes.sub lanes.scale lr parameters gradients)
+
+/-! ## Polyak averaging -/
+
+/--
+Polyak averaging at the rate `tau` as an entrywise rule without state tensors: the parameter
+position holds the average `t` and the gradient position the value `p` it follows, and a step
+returns `p * tau + t * (1 - tau)`, with `1 - tau` rounded in `α` first. It is the soft target update
+of DQN, DDPG, TD3 and SAC (Stable-Baselines3's `polyak_update`) and the exponential moving
+average of weights. `ParamList.update` runs it over two parameter lists, on the device on CUDA;
+`RL.DQN.polyakRule_tensor` is its host value. `lr` holds `tau`.
+-/
+def optim.Polyak.rule {α T : Type} [One α] [Sub α] (tau : α) : optim.Lanes.Rule α T where
+  name := "Polyak"
+  lr := tau
+  slots := 0
+  step lanes _ average value :=
+    (![], lanes.add (lanes.scale value tau) (lanes.scale average (1 - tau)))
 
 /-! ## Momentum SGD -/
 
@@ -305,15 +411,34 @@ def optim.MomentumSGD.init {α : Type} [Storage α] [Zero α] {s : Shape}
   (lr momentum : α) (_ : Tensor α s) : optim.MomentumSGD.State α s :=
   { lr := lr, momentum := momentum, momentumBuffer := Tensor.full s 0 }
 
-/-- One momentum-SGD step. -/
+/-- Momentum SGD's equations on a carrier with the sum `add`, the difference `sub` and the scaling
+`scale`: the next buffer `b' = b μ + g` and the next parameters `p - b' lr`. -/
+def optim.MomentumSGD.step {α T : Type} (add sub : T → T → T) (scale : T → α → T)
+    (lr momentum : α) (momentumBuffer parameters gradients : T) : T × T :=
+  let next := add (scale momentumBuffer momentum) gradients
+  (next, sub parameters (scale next lr))
+
+/-- One momentum-SGD step: `optim.MomentumSGD.step` on host tensors, whose buffer is
+`optim.Optimizer.updateMomentumBuffer`. -/
 def optim.MomentumSGD.update {α : Type} [Storage α] [Add α] [Sub α] [Mul α]
     {s : Shape}
     (state : optim.MomentumSGD.State α s) (parameters gradients : Tensor α s) :
     optim.Step α s (optim.MomentumSGD.State α s) :=
-  let nextMomentumBuffer :=
-    optim.Optimizer.updateMomentumBuffer state.momentumBuffer state.momentum gradients
-  { state := { state with momentumBuffer := nextMomentumBuffer }
-    parameters := parameters - Tensor.scale nextMomentumBuffer state.lr }
+  let next := optim.MomentumSGD.step (· + ·) (· - ·) Tensor.scale state.lr state.momentum
+    state.momentumBuffer parameters gradients
+  { state := { state with momentumBuffer := next.1 }
+    parameters := next.2 }
+
+/-- Momentum SGD at the learning rate `lr` and the coefficient `momentum` as an entrywise rule,
+with the momentum buffer as its one state tensor. -/
+def optim.MomentumSGD.rule {α T : Type} (lr momentum : α) : optim.Lanes.Rule α T where
+  name := "momentum SGD"
+  lr := lr
+  slots := 1
+  step lanes state parameters gradients :=
+    let next := optim.MomentumSGD.step lanes.add lanes.sub lanes.scale lr momentum (state 0)
+      parameters gradients
+    (![next.1], next.2)
 
 /-! ## AdaGrad -/
 
@@ -340,16 +465,31 @@ def optim.Adagrad.init {α : Type} [Storage α] [Zero α] {s : Shape}
   (lr eps : α) (_ : Tensor α s) : optim.Adagrad.State α s :=
   { lr, eps, squaredGradientSum := Tensor.full s 0 }
 
-/-- One AdaGrad step. -/
+/-- AdaGrad's equations on a carrier: the next sum `G' = G + g²` and the next parameters
+`p - (g / (√G' + ε)) lr` (`normalizedUpdate`). -/
+def optim.Adagrad.step {α T : Type} (lanes : optim.Lanes α T) (lr eps : α)
+    (squaredGradientSum parameters gradients : T) : T × T :=
+  let next := lanes.add squaredGradientSum (lanes.square gradients)
+  (next, lanes.sub parameters (lanes.normalizedUpdate lr eps gradients (lanes.sqrt next)))
+
+/-- One AdaGrad step: `optim.Adagrad.step` on host tensors. -/
 def optim.Adagrad.update {α : Type} [Storage α] [Context α] {s : Shape}
     (state : optim.Adagrad.State α s) (parameters gradients : Tensor α s) :
     optim.Step α s (optim.Adagrad.State α s) :=
-  let squaredGradients := Tensor.square gradients
-  let nextSquaredGradientSum := state.squaredGradientSum + squaredGradients
-  { state := { state with squaredGradientSum := nextSquaredGradientSum }
-    parameters := parameters -
-      (optim.Optimizer.normalizedUpdate state.lr state.eps gradients
-        (Tensor.sqrt nextSquaredGradientSum .clampNegative)) }
+  let next := optim.Adagrad.step (optim.Lanes.tensor s) state.lr state.eps
+    state.squaredGradientSum parameters gradients
+  { state := { state with squaredGradientSum := next.1 }
+    parameters := next.2 }
+
+/-- AdaGrad at `lr` and `eps` as an entrywise rule, with the sum of squared gradients as its one
+state tensor. -/
+def optim.Adagrad.rule {α T : Type} (lr eps : α) : optim.Lanes.Rule α T where
+  name := "AdaGrad"
+  lr := lr
+  slots := 1
+  step lanes state parameters gradients :=
+    let next := optim.Adagrad.step lanes lr eps (state 0) parameters gradients
+    (![next.1], next.2)
 
 /-! ## RMSProp -/
 
@@ -377,16 +517,33 @@ def optim.RMSprop.init {α : Type} [Storage α] [Zero α] {s : Shape}
   (lr alpha eps : α) (_ : Tensor α s) : optim.RMSprop.State α s :=
   { lr, alpha, eps, squaredGradientAverage := Tensor.full s 0 }
 
-/-- One RMSProp step. -/
+/-- RMSProp's equations on a carrier: the next average `v' = v α + g² (1 - α)` (`weightedSquare`)
+and the next parameters `p - (g / (√v' + ε)) lr` (`normalizedUpdate`). -/
+def optim.RMSprop.step {α T : Type} [One α] [Sub α] (lanes : optim.Lanes α T) (lr alpha eps : α)
+    (squaredGradientAverage parameters gradients : T) : T × T :=
+  let next := lanes.add (lanes.scale squaredGradientAverage alpha)
+    (lanes.weightedSquare gradients (1 - alpha))
+  (next, lanes.sub parameters (lanes.normalizedUpdate lr eps gradients (lanes.sqrt next)))
+
+/-- One RMSProp step: `optim.RMSprop.step` on host tensors. -/
 def optim.RMSprop.update {α : Type} [Storage α] [Context α] {s : Shape}
     (state : optim.RMSprop.State α s) (parameters gradients : Tensor α s) :
     optim.Step α s (optim.RMSprop.State α s) :=
-  let nextSquaredGradientAverage := Tensor.scale state.squaredGradientAverage state.alpha +
-    optim.Optimizer.weightedSquare gradients (1 - state.alpha)
-  { state := { state with squaredGradientAverage := nextSquaredGradientAverage }
-    parameters := parameters -
-      (optim.Optimizer.normalizedUpdate state.lr state.eps gradients
-        (Tensor.sqrt nextSquaredGradientAverage .clampNegative)) }
+  let next := optim.RMSprop.step (optim.Lanes.tensor s) state.lr state.alpha state.eps
+    state.squaredGradientAverage parameters gradients
+  { state := { state with squaredGradientAverage := next.1 }
+    parameters := next.2 }
+
+/-- RMSProp at `lr`, `alpha` and `eps` as an entrywise rule, with the average of squared gradients
+as its one state tensor. -/
+def optim.RMSprop.rule {α T : Type} [One α] [Sub α] (lr alpha eps : α) :
+    optim.Lanes.Rule α T where
+  name := "RMSProp"
+  lr := lr
+  slots := 1
+  step lanes state parameters gradients :=
+    let next := optim.RMSprop.step lanes lr alpha eps (state 0) parameters gradients
+    (![next.1], next.2)
 
 /-! ## Adam -/
 
@@ -554,8 +711,22 @@ def optim.Adadelta.init {α : Type} [Storage α] [Zero α] {s : Shape}
     squaredGradientAverage := Tensor.full s 0
     squaredUpdateAverage := Tensor.full s 0 }
 
+/-- Adadelta's equations on a carrier, in the order of `optim.Adadelta.update`: the next average of
+squared gradients, the next average of squared updates and the next parameters. -/
+def optim.Adadelta.step {α T : Type} [One α] [Sub α] (lanes : optim.Lanes α T) (lr rho eps : α)
+    (squaredGradientAverage squaredUpdateAverage parameters gradients : T) : T × T × T :=
+  let nextSquaredGradientAverage := lanes.add (lanes.scale squaredGradientAverage rho)
+    (lanes.weightedSquare gradients (1 - rho))
+  let ratio := lanes.div (lanes.shiftedRoot eps squaredUpdateAverage)
+    (lanes.shiftedRoot eps nextSquaredGradientAverage)
+  let parameterUpdate := lanes.mul ratio gradients
+  let nextParameters := lanes.sub parameters (lanes.scale parameterUpdate lr)
+  let nextSquaredUpdateAverage := lanes.add (lanes.scale squaredUpdateAverage rho)
+    (lanes.weightedSquare parameterUpdate (1 - rho))
+  (nextSquaredGradientAverage, nextSquaredUpdateAverage, nextParameters)
+
 /--
-One Adadelta step.
+One Adadelta step (`optim.Adadelta.step` on host tensors).
 
 Elementwise equations:
 
@@ -572,27 +743,24 @@ follow `torch.optim.Adadelta`, which also feeds the unscaled $\Delta p$ into the
 def optim.Adadelta.update {α : Type} [Storage α] [Context α] {s : Shape}
     (state : optim.Adadelta.State α s) (parameters gradients : Tensor α s) :
     optim.Step α s (optim.Adadelta.State α s) :=
-  let nextSquaredGradientAverage :=
-    Tensor.scale state.squaredGradientAverage state.rho +
-      optim.Optimizer.weightedSquare gradients (1 - state.rho)
-
-  let rms := fun v : α => MathFunctions.sqrt (Max.max (v + state.eps) 0)
-  let gradientRms := Tensor.map rms nextSquaredGradientAverage
-  let updateRms := Tensor.map rms state.squaredUpdateAverage
-
-  let ratio := updateRms / gradientRms
-  let parameterUpdate := ratio * gradients
-  let nextParameters :=
-    parameters - Tensor.scale parameterUpdate state.lr
-
-  let nextSquaredUpdateAverage :=
-    Tensor.scale state.squaredUpdateAverage state.rho +
-      optim.Optimizer.weightedSquare parameterUpdate (1 - state.rho)
+  let next := optim.Adadelta.step (optim.Lanes.tensor s) state.lr state.rho state.eps
+    state.squaredGradientAverage state.squaredUpdateAverage parameters gradients
   { state :=
       { state with
-        squaredGradientAverage := nextSquaredGradientAverage
-        squaredUpdateAverage := nextSquaredUpdateAverage }
-    parameters := nextParameters }
+        squaredGradientAverage := next.1
+        squaredUpdateAverage := next.2.1 }
+    parameters := next.2.2 }
+
+/-- Adadelta at `lr`, `rho` and `eps` as an entrywise rule, with the averages of squared
+gradients and of squared updates as its two state tensors, in that order. -/
+def optim.Adadelta.rule {α T : Type} [One α] [Sub α] (lr rho eps : α) :
+    optim.Lanes.Rule α T where
+  name := "Adadelta"
+  lr := lr
+  slots := 2
+  step lanes state parameters gradients :=
+    let next := optim.Adadelta.step lanes lr rho eps (state 0) (state 1) parameters gradients
+    (![next.1, next.2.1], next.2.2)
 
 /-! ## GaLore-style projected SGD -/
 

@@ -37,6 +37,11 @@ tensor entry as a stored entry only through these laws. The laws do not show tha
 reference agrees with a separately written specification. FloatLib's `FloatLib/Tactic/Roundoff.lean`
 states what the analysis assumes about storage classes and index data.
 
+The kernel has no arrays: it evaluates an `Array α` as its list, so a certificate over exact
+scalars checked by `decide +kernel` walks lists. `Tensor.ofFlatFn` and `Tensor.ofCoordFn` cost it
+one step per entry, because `Storage.ofFn` is the list of the values (compiled code fills the
+buffer with `push`, `Storage.ofFn_eq_ofFnLoop`), and a read at flat index `i` costs `i` steps.
+
 A coordinate of shape `s` is a value of `Shape.Coord s`, which is `PUnit` at rank zero and
 `Fin n × Shape.Coord s'` at `n :: s'`. Every index is therefore in bounds by its type, and a
 zero-length axis makes the coordinate type empty. `Coord.linearize` and `Coord.unlinearize` are
@@ -62,7 +67,9 @@ def matrix : Tensor Float [2, 2] :=
 ```
 
 `[]` is the rank-zero shape, and a numeric literal constructs its single entry. Positive-rank
-tensors use brackets, and the elaborator rejects ragged literals and shape mismatches.
+tensors use brackets, and the elaborator rejects ragged literals and shape mismatches. The size of a
+literal is not bounded by the elaborator's recursion limit: the elaborator counts the entries itself
+and the kernel checks the length (16,384 entries take about 11 s with the import).
 
 ## Inspection and display
 
@@ -460,7 +467,7 @@ restates the arms as equation lemmas: `Op/Table/Elementwise.lean`, `Op/Table/Com
 `Op/Table/Conv.lean`, `Op/Table/Normalization.lean`, `Op/Table/Attention.lean`,
 `Op/Table/Loss.lean` and `Op/Table/Random.lean`. `Op/Rule.lean` holds the executable rules
 (`Op.Rule`) and `Op/Capability.lean` the optional scalar capabilities that `Op.rule?` reads.
-`Op/Wire.lean` is the wire codec, whose records are version 20, and `Op.decode` accepts version 20
+`Op/Wire.lean` is the wire codec, whose records are version 21, and `Op.decode` accepts version 21
 only. A record of an operator that takes an order ends with it. `Op/Codec.lean` proves its round
 trip.
 `Op/Run.lean` gives checked invocation of an operator on erased values, and `Op/Cert.lean` the
@@ -553,7 +560,8 @@ backward meaning is written down too.
 - `RNN.lean`, `LSTM.lean`, `GRU.lean`: the Elman, LSTM and GRU cells and their sequences, forward
   only. Their gradients come from the tape through the runtime cells of
   `TorchLean/NN/Layer/Recurrent.lean`, which `TorchLean/NN/Layer/Recurrent/Correctness.lean`
-  proves equal to these cells under the pure interpreter.
+  proves equal to these cells at one sequence (`lead := []`) under the pure interpreter; the
+  runtime cells over a batch have no such theorem.
 - `StateSpace.lean`: affine scan primitives used by S4/Mamba style state space models.
   `StateSpace/Fold.lean`: at every scalar, an entry of the states, adjoint states and tangents of
   the selective scan is a fold over the steps up to it.
@@ -624,8 +632,10 @@ lowering laws are in `Einops/`.
 
 `contract`, `cat`, `gather` and `permute` take their output shape as an argument, with a proof that
 it equals the shape they compute. `tensor_shape` (`Tactic/TensorShape.lean`) is the default proof:
-it tries `rfl`, then `simp only [tensor_shape_simps]` closing the goal, then `decide`. A lemma
-tagged `@[tensor_shape_simps]` rewrites a computed shape to its normal form.
+it tries `decide +kernel` when the equation has no variables, so the kernel evaluates both shapes
+(a sum of many part sizes, a permutation of many axes) without the elaborator's recursion limit,
+then `rfl`, then `simp only [tensor_shape_simps]` closing the goal, then `decide`. A lemma tagged
+`@[tensor_shape_simps]` rewrites a computed shape to its normal form.
 
 ### Successful validation
 
@@ -765,8 +775,12 @@ reports the start leaves or the depth of the tree.
   references, graph variables, error bounds and optimizer states are packs over their own families
   and share its lemmas.
 - `TensorPack.lean`: `TensorPack`, the packs of tensors, and the operations that need tensors.
-- `SnocGraph.lean`: `TorchLean.SnocGraph`, an SSA graph over any node family, with its forward and
-  reverse traversals; it imports nothing.
+- `SnocGraph.lean`: `TorchLean.SnocGraph`, an SSA graph over any node family, indexed by the
+  snoc list of its nodes' shapes, with its forward and reverse traversals; it imports only
+  `SnocList.lean`.
+- `SnocList.lean`: `TorchLean.SnocList`, a list that grows at its end, one cell per entry, with
+  its coercion to `List` and the literal `[a, b]ₛ`; the recorded IR graph and the typed graph of
+  `autograd` are indexed by one. It imports nothing.
 - `Einops/Semantics/Pack.lean`: the coordinate semantics of `pack` and `unpack`, and `Packed`,
   their result type, whose shape indices carry the checked plan that packs them.
 - `SomeTensor.lean`: `SomeTensor`, whose stored shape is checked before a typed tensor is

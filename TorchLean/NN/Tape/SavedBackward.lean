@@ -36,21 +36,21 @@ variable {α : Type} [Storage α] [Add α] {Γ : List Shape}
 
 /-- Indexed reverse traversal returns the gradients of the dense reference pass, position for
 position. -/
-theorem toPack_backpropArray [DecidableEq α] {ss : List Shape} (saved : SavedGraph α Γ ss)
+theorem toPack_backpropArray [DecidableEq α] {ss : SnocList Shape} (saved : SavedGraph α Γ ss)
     (seed : GradientContext α (Γ ++ ss)) :
     (saved.backpropArray seed).toPack = saved.backpropDense seed.toPack := by
   induction saved with
   | nil => simp only [backpropArray, backpropDense, TensorContext.toPack_ofPack]
   | @snoc previousShapes shape previous prepared value ih =>
       have parts := GradientContext.toPack_pop
-        (seed.cast (List.append_assoc Γ previousShapes [shape]).symm)
+        (seed.cast (SnocList.append_toList_snoc Γ previousShapes shape).symm)
       rw [GradientContext.toPack_cast] at parts
       simp only [backpropArray, backpropDense, TensorContext.toPack_cast,
         TensorContext.toPack_push, ih, PreparedNode.toPack_accumulate]
       rw [← parts]
 
 /-- Prepared array backpropagation preserves full graph semantics for arbitrary seed packs. -/
-theorem ofGraph_backpropArray [DecidableEq α] {Δ : Type} {ss : List Shape}
+theorem ofGraph_backpropArray [DecidableEq α] {Δ : Type} {ss : SnocList Shape}
     (graph : GraphData α Δ Γ ss) (inputs : TensorPack α Γ) (data : Δ)
     (seed : TensorPack α (Γ ++ ss)) :
     ((ofGraph graph inputs data).1.backpropArray (GradientContext.ofPack seed)).toPack =
@@ -58,7 +58,7 @@ theorem ofGraph_backpropArray [DecidableEq α] {Δ : Type} {ss : List Shape}
   rw [toPack_backpropArray, GradientContext.toPack_ofPack, ofGraph_backpropDense]
 
 /-- Whichever path the storage selects, the result is the dense reference pass. -/
-theorem toPack_backprop {ss : List Shape} (saved : SavedGraph α Γ ss)
+theorem toPack_backprop {ss : SnocList Shape} (saved : SavedGraph α Γ ss)
     (seed : TensorPack α (Γ ++ ss)) :
     (saved.backprop seed).toPack = saved.backpropDense seed := by
   unfold backprop
@@ -68,7 +68,7 @@ theorem toPack_backprop {ss : List Shape} (saved : SavedGraph α Γ ss)
 
 /-- Stored reverse execution on the graph saved by `ofGraph` equals `graph.backpropAllCtx` for
 every seed and scalar backend. -/
-theorem ofGraph_backprop {Δ : Type} {ss : List Shape}
+theorem ofGraph_backprop {Δ : Type} {ss : SnocList Shape}
     (graph : GraphData α Δ Γ ss) (inputs : TensorPack α Γ) (data : Δ)
     (seed : TensorPack α (Γ ++ ss)) :
     ((ofGraph graph inputs data).1.backprop seed).toPack =

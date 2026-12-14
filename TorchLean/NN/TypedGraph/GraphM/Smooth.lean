@@ -352,6 +352,16 @@ theorem smooth_gather {s t : Shape} (dims : List (Fin s.rank))
   cases units
   exact Rule.HasPullbackAt.of_cert_nested [] (gather_backward_eq_adjoint dims batchDims h x index)
 
+/-- `embedding` is smooth in its table. -/
+theorem smooth_embedding {num dim : Nat} {t : Shape} :
+    (Op.embedding (num := num) (dim := dim) (t := t)).Smooth := by
+  intro caps rule hrule
+  cases hrule
+  refine ⟨rfl, fun units xs => ?_⟩
+  obtain ⟨w, indices, ⟨⟩⟩ := xs
+  cases units
+  exact Rule.HasPullbackAt.of_cert_nested [] (embedding_backward_eq_adjoint w indices)
+
 /-- `indexAt` is smooth. -/
 theorem smooth_indexAt {s : Shape} (dim : Fin s.rank) (index : Fin (s.extent dim)) :
     (Op.indexAt dim index).Smooth := by
@@ -438,34 +448,63 @@ theorem smooth_scaledMatmul {batchA batchB batch : Shape} {m n p : Nat} (lv rv :
   exact Rule.HasPullbackAt.of_cert_nested [_] fun δ =>
     scaledMatmul_prod_backward_eq_adjoint lv rv hl hr broadcastA broadcastB order hcov a b c δ
 
-/-- `attentionFromScores` is smooth in the scores, the value and the multiplier jointly, at every
-mask. -/
-theorem smooth_attentionFromScores {batch : Shape} {rows keys width : Nat}
-    (mask : Option (Tensor Bool [rows, keys])) :
-    (Op.attentionFromScores (batch := batch) (width := width) mask).Smooth := by
+/-- `attentionFromScores` is smooth in the scores, the value and, when it has one, the multiplier
+jointly, with or without its mask input, at every mask, by its certificate at either weighting
+(`attentionFromScores_prod_backward_eq_adjoint`,
+`attentionFromScores_unweighted_backward_eq_adjoint`). -/
+theorem smooth_attentionFromScores {batch : Shape} {rows keys width : Nat} (masking : Op.Masking)
+    (weighting : Op.Weighting := .weighted) :
+    (Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+        (width := width) masking weighting).Smooth := by
+  intro caps rule hrule
+  cases weighting with
+  | weighted =>
+    cases hrule
+    refine ⟨rfl, fun units xs => ?_⟩
+    obtain ⟨s, v, m, ms⟩ := xs
+    cases units
+    exact Rule.HasPullbackAt.of_cert_nested [_, _] (fun δ =>
+      attentionFromScores_prod_backward_eq_adjoint masking ms s v m δ) (by cases masking <;> rfl)
+  | unweighted =>
+    cases hrule
+    refine ⟨rfl, fun units xs => ?_⟩
+    obtain ⟨s, v, ms⟩ := xs
+    cases units
+    exact Rule.HasPullbackAt.of_cert_nested [_] (fun δ =>
+      attentionFromScores_unweighted_backward_eq_adjoint masking ms s v δ)
+      (by cases masking <;> rfl)
+
+/-- `scaledDotProductAttention` in the two-pass schedule is smooth in the query, the key and the
+value jointly, with or without its mask input, at every mask and frozen scale: its stored backward
+is the pullback of `Attention.hasPullbackAt_scaledDotProductAttention`. -/
+theorem smooth_scaledDotProductAttention {batch : Shape} {rows keys depth width : Nat}
+    (masking : Op.Masking) :
+    (Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys) (depth := depth)
+        (width := width) masking .twoPass).Smooth := by
   intro caps rule hrule
   cases hrule
   refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨s, v, m, ⟨⟩⟩ := xs
+  obtain ⟨q, k, v, scale, ms⟩ := xs
   cases units
-  exact Rule.HasPullbackAt.of_cert_nested [_, _] fun δ =>
-    attentionFromScores_prod_backward_eq_adjoint mask s v m δ
+  exact Rule.HasPullbackAt.of_cert_nested [_, _] (fun δ =>
+    (Attention.hasPullbackAt_scaledDotProductAttention scale.item (Op.maskOf masking ms) q k
+      v).derivCert rfl) (by cases masking <;> rfl)
 
 /-! ### Fused operators -/
 
-/-- `multiheadAttention` is smooth in its four projections and its input jointly, at every mask and
-leading shape. -/
+/-- `multiheadAttention` is smooth in its four projections and its input jointly, with or without
+its mask input, at every mask and leading shape. -/
 theorem smooth_multiheadAttention {batch : Shape} {n numHeads dModel headDim : Nat} (h1 : n ≠ 0)
-    (mask : Option (Tensor Bool [n, n])) :
+    (masking : Op.Masking) :
     (Op.multiheadAttention (batch := batch) (numHeads := numHeads) (dModel := dModel)
-      (headDim := headDim) h1 mask).Smooth := by
+      (headDim := headDim) h1 masking).Smooth := by
   intro caps rule hrule
   cases hrule
   refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨wq, wk, wv, wo, x, ⟨⟩⟩ := xs
+  obtain ⟨wq, wk, wv, wo, x, ms⟩ := xs
   cases units
-  exact Rule.HasPullbackAt.of_cert_nested [_, _, _, _] fun δ =>
-    multiheadAttention_backward_eq_adjoint h1 mask wq wk wv wo x δ
+  exact Rule.HasPullbackAt.of_cert_nested [_, _, _, _] (fun δ =>
+    multiheadAttention_backward_eq_adjoint h1 masking ms wq wk wv wo x δ) (by cases masking <;> rfl)
 
 end Op
 
@@ -474,26 +513,28 @@ namespace TypedGraph.GraphM
 variable {Δ : Type} {Γ : List Shape}
 
 /-- A value argument that resolves leaves the rest of the arguments resolved. -/
-theorem resolve_value_ok {ss : List Shape} {s : Shape} {ps : List Port} {x : Var s}
+theorem resolve_value_ok {ss : SnocList Shape} {shapes : ContextShapes Γ ss} {s : Shape}
+    {ps : List Port} {x : Var s}
     {as : Args ℝ Δ ps} {i : Idx (Γ ++ ss) s} {ys : ResolvedArgs ℝ Δ (Γ ++ ss) ps}
-    (h : resolve (Γ := Γ) ss (⟨.value, s⟩ :: ps) (x, as) = .ok (i, ys)) :
-    resolve (Γ := Γ) ss ps as = .ok ys := by
+    (h : resolve shapes (⟨.value, s⟩ :: ps) (x, as) = .ok (i, ys)) :
+    resolve shapes ps as = .ok ys := by
   rw [resolve_cons] at h
-  cases hx : Var.toIdx (Γ := Γ) ss x <;> cases hr : resolve (Γ := Γ) ss ps as <;>
+  cases hx : Var.toIdx shapes x <;> cases hr : resolve shapes ps as <;>
     simp only [Port.Slot.mapM, hx, hr, bind, Except.bind, pure, Except.pure,
       reduceCtorEq] at h
   cases h
   rfl
 
 /-- A frozen data argument resolves to itself. -/
-theorem resolve_frozen_data_ok {ss : List Shape} {t : Shape} {ps : List Port}
+theorem resolve_frozen_data_ok {ss : SnocList Shape} {shapes : ContextShapes Γ ss} {t : Shape}
+    {ps : List Port}
     {f : Δ → Tensor ℝ t} {as : Args ℝ Δ ps}
     {e : Port.FrozenArg (Idx (Γ ++ ss)) (fun s => Δ → Tensor ℝ s) t}
     {ys : ResolvedArgs ℝ Δ (Γ ++ ss) ps}
-    (h : resolve (Γ := Γ) ss (⟨.frozen, t⟩ :: ps) (.data f, as) = .ok (e, ys)) :
-    e = .data f ∧ resolve (Γ := Γ) ss ps as = .ok ys := by
+    (h : resolve shapes (⟨.frozen, t⟩ :: ps) (.data f, as) = .ok (e, ys)) :
+    e = .data f ∧ resolve shapes ps as = .ok ys := by
   rw [resolve_cons] at h
-  cases hr : resolve (Γ := Γ) ss ps as <;>
+  cases hr : resolve shapes ps as <;>
     simp only [Port.Slot.mapM, hr, bind, Except.bind, pure, Except.pure,
       reduceCtorEq] at h
   cases h

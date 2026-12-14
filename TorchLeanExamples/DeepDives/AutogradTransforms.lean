@@ -121,13 +121,8 @@ def usage : String :=
 
 /-- Entry point: print the help text for `--help` or `-h`, reject any other argument, and run the
 demo. -/
-def main (args : List String) : IO Unit := do
-  let args := CLI.dropDashDash args
-  if CLI.isHelpRequested args then
-    IO.println usage
-    return
-  CLI.requireNoArgs commandName args
-  printDerivatives
+def main (args : List String) : IO Unit :=
+  CLI.runWithoutArgs commandName usage printDerivatives (CLI.dropDashDash args)
 
 section
 
@@ -136,8 +131,8 @@ open Tape TensorPack Tensor
 noncomputable section
 
 /-- Add elementwise squaring of the value `input` to a graph, for any tensor shape. -/
-def snocSquare {Γ ss : List Shape} {s : Shape} (graph : Graph (α := ℝ) Unit Γ ss)
-    (input : Idx (Γ ++ ss) s) : Graph (α := ℝ) Unit Γ (ss ++ [s]) :=
+def snocSquare {Γ : List Shape} {ss : SnocList Shape} {s : Shape} (graph : Graph (α := ℝ) Unit Γ ss)
+    (input : Idx (Γ ++ ss) s) : Graph (α := ℝ) Unit Γ (ss.snoc s) :=
   graph.snoc (LawfulNode.elemwise input (fun x => x * x) (fun x => 2 * x))
 
 /-- A certificate of `graph` extends to one of `snocSquare graph input`, for any tensor shape.
@@ -146,14 +141,15 @@ The `autograd` tactic composes mathlib's scalar rules and lifts them to tensors,
 of a graph with one more node pairs that of the graph with that of the node, so no shape-specific
 proof is needed.
 -/
-def snocSquare_fderivCorrect {Γ ss : List Shape} {s : Shape} {graph : Graph (α := ℝ) Unit Γ ss}
+def snocSquare_fderivCorrect {Γ : List Shape} {ss : SnocList Shape} {s : Shape}
+    {graph : Graph (α := ℝ) Unit Γ ss}
     (hgraph : GraphData.FDerivCorrect graph.toData ()) (input : Idx (Γ ++ ss) s) :
     GraphData.FDerivCorrect (snocSquare graph input).toData () :=
   ⟨hgraph, by autograd⟩
 
 /-- Squaring twice reuses `snocSquare` and its certificate, so the fourth power needs no backward
 rule or proof of its own. -/
-def fourthPower (s : Shape) : Graph (α := ℝ) Unit [s] [s, s] :=
+def fourthPower (s : Shape) : Graph (α := ℝ) Unit [s] [s, s]ₛ :=
   snocSquare (snocSquare Graph.nil ⟨⟨0, by simp⟩, rfl⟩) ⟨⟨1, by simp⟩, rfl⟩
 
 /-- The certificate of `fourthPower s`, `snocSquare_fderivCorrect` twice. -/
@@ -231,17 +227,20 @@ theorem expSquareM_eval {α : Type} [Storage α] [Context α] {shape : Shape}
   simp
   -- Each recording pushes the node of its arm's rule (`Op.rule?_mul`, `Op.rule?_exp`).
   erw [GraphM.apply_run (α := α) (Δ := Unit) (Γ := [shape]) (Op.mul (s := shape))
-    ({ id := 0 }, { id := 0 }, ()) ⟨[], .nil, 0⟩ (rule := _) rfl Op.rule?_mul rfl rfl
+    ({ id := 0 }, { id := 0 }, ()) ⟨.nil, .nil, 0, .nil⟩ (rule := _) rfl Op.rule?_mul rfl rfl
     (xs := (⟨⟨0, by simp⟩, rfl⟩, ⟨⟨0, by simp⟩, rfl⟩, ()))
     (by simp [GraphM.resolve, List.TProd.mapM, Port.Slot.mapM, GraphM.Var.toIdx,
-      GraphM.ctxLen]; rfl)]
+      GraphM.ContextShapes.nil]; rfl)]
   simp only [bind, Except.bind]
   erw [GraphM.apply_run (α := α) (Δ := Unit) (Γ := [shape]) (Op.exp (s := shape))
-    ({ id := [shape].length + [].length }, ()) ⟨[] ++ [shape], .snoc .nil (GraphM.opNode _ _ _ _),
-      0⟩ (rule := _) rfl Op.rule?_exp rfl rfl (xs := (⟨⟨1, by simp⟩, rfl⟩, ()))
+    ({ id := [shape].length + SnocList.nil.length }, ())
+      ⟨SnocList.nil.snoc shape, .snoc .nil (GraphM.opNode _ _ _ _), 0,
+        GraphM.ContextShapes.nil.push shape⟩ (rule := _) rfl Op.rule?_exp
+      rfl rfl (xs := (⟨⟨1, by simp⟩, rfl⟩, ()))
     (by simp [GraphM.resolve, List.TProd.mapM, Port.Slot.mapM, GraphM.Var.toIdx,
-      GraphM.ctxLen])]
-  simp [GraphM.Var.toIdx, GraphM.ctxLen, Except.map, Functor.map]
+      GraphM.ContextShapes.nil, GraphM.ContextShapes.push])]
+  simp [GraphM.Var.toIdx, GraphM.ContextShapes.nil, GraphM.ContextShapes.push, Except.map,
+    Functor.map]
   -- The output node's forward map (`GraphM.opNode_forward`) reads the first node's.
   rfl
 
@@ -313,11 +312,12 @@ private theorem squareM_checked {α : Type} [Storage α] [Context α] {shape : S
     GraphM.empty]
   -- The recording pushes the node of `Op.rule?_square`'s rule.
   rw [GraphM.apply_run (α := α) (Δ := Unit) (Γ := [shape]) (Op.square (s := shape))
-    ({ id := 0 }, ()) ⟨[], .nil, 0⟩ (rule := _) rfl Op.rule?_square rfl rfl
+    ({ id := 0 }, ()) ⟨.nil, .nil, 0, .nil⟩ (rule := _) rfl Op.rule?_square rfl rfl
     (xs := (⟨⟨0, by simp⟩, rfl⟩, ()))
     (by simp [GraphM.resolve, List.TProd.mapM, Port.Slot.mapM, GraphM.Var.toIdx,
-      GraphM.ctxLen])]
-  simp [GraphM.Var.toIdx, GraphM.ctxLen, bind, Except.bind, Except.map]
+      GraphM.ContextShapes.nil])]
+  simp [GraphM.Var.toIdx, GraphM.ContextShapes.nil, GraphM.ContextShapes.push, bind, Except.bind,
+    Except.map]
   rfl
 
 /-- For every shape and order, `autograd.Model.derivative` on `squareModel` returns the iterated

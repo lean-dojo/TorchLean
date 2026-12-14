@@ -54,7 +54,7 @@ theorem geluErf_real (x : ℝ) :
   have hHalf : ((1 / 2 : Rat) : ℝ) = 1 / 2 := by norm_num
   have hScale : x * √(1 / 2) = x / √2 := by
     rw [one_div, Real.sqrt_inv, div_eq_mul_inv]
-  simp only [Context.geluErf, Context.isInf_real, Bool.false_eq_true, ↓reduceIte, hHalf]
+  simp only [Context.geluErf, hHalf]
   change x * (1 / 2) * (1 + erf (x * √(1 / 2))) = _
   rw [hScale]
   ring
@@ -69,9 +69,8 @@ forward of `Op.gelu .tanh` map (`Op.rule?_gelu`), is
 constants. -/
 theorem geluTanh_real (x : ℝ) :
     geluTanh x = x * (1 + Real.tanh (√(2 / Real.pi) * (x + 0.044715 * x ^ 3))) / 2 := by
-  simp only [geluTanh, Context.isInf_real, Bool.false_eq_true, ↓reduceIte, geluBeta, geluKappa,
-    MathFunctions.sqrt, MathFunctions.pi, MathFunctions.tanh, Context.sqrt, Context.pi,
-    Context.tanh]
+  simp only [geluTanh, geluBeta, geluKappa, MathFunctions.sqrt, MathFunctions.pi,
+    MathFunctions.tanh, Context.sqrt, Context.pi, Context.tanh]
   push_cast
   ring_nf
 

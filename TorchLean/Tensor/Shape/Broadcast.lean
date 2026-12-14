@@ -27,9 +27,13 @@ the reversed batch axes.
 
 `CommonBroadcast s₁ s₂ t` states `broadcastShape? s₁ s₂ = some t` as a class with the output `t`,
 so instance search computes the result shape of `nn.functional.add` and `nn.functional.mul` from
-the operand shapes. Its instances read literal and symbolic shapes one outer axis at a time. A
-computed operand shape such as `batch ++ suffix` is out of their reach, and the call site supplies
-`CommonBroadcast.ofCanBroadcastTo`. Every instance names the same `t`, the value of
+the operand shapes. Its instances read literal and symbolic shapes one outer axis at a time: the
+outer axes of the longer operand (`CommonBroadcast.Leading`), then the aligned axes of equal rank
+(`CommonBroadcast.Aligned`), so the proof of a broadcast of rank `r` has `r` steps and instance
+search's size limit does not depend on the rank. The instances `dimLeft`, `dimRight` and `dimDim`,
+of lower priority, extend a broadcast of tails that a hypothesis supplies, at a cost quadratic in
+the rank. A computed operand shape such as `batch ++ suffix` is out of their reach, and the call
+site supplies `CommonBroadcast.ofCanBroadcastTo`. Every instance names the same `t`, the value of
 `broadcastShape?`.
 -/
 
@@ -334,21 +338,65 @@ theorem ofCanBroadcastTo (h : CanBroadcastTo s₁ s₂) : CommonBroadcast s₁ s
 theorem ofCanBroadcastTo' (h : CanBroadcastTo s₂ s₁) : CommonBroadcast s₁ s₂ s₁ :=
   ⟨(broadcastShape?_comm s₁ s₂).trans (broadcastShape?_of_canBroadcastTo h)⟩
 
+/-- `t` is the common broadcast shape of `s₁` and `s₂`, which have the same rank, combined axis
+by axis (`CommonExtent`). Instance search proves it in one step per axis. -/
+class Aligned (s₁ s₂ : Shape) (t : outParam Shape) : Prop where
+  /-- The operands have the same rank. -/
+  rank_eq : s₁.rank = s₂.rank
+  /-- `t` is the value of `broadcastShape?`. -/
+  eq : broadcastShape? s₁ s₂ = some t
+
+/-- `t` is the common broadcast shape of `s₁` and the operand `s₂` of at most its rank: the outer
+axes of `s₁` beyond `s₂`'s rank, then the aligned axes. Instance search proves it in one step per
+axis, so the proof of a broadcast between ranks `r₁ ≥ r₂` has `r₁` steps. -/
+class Leading (s₁ s₂ : Shape) (t : outParam Shape) : Prop where
+  /-- The second operand has at most the rank of the first. -/
+  rank_le : s₂.rank ≤ s₁.rank
+  /-- `t` is the value of `broadcastShape?`. -/
+  eq : broadcastShape? s₁ s₂ = some t
+
+instance Aligned.scalar : Aligned .scalar .scalar .scalar := ⟨rfl, broadcastShape?_self _⟩
+
+/-- Outer axes of equal-rank operands combine their extents. -/
+instance Aligned.dim {m n k : Nat} [extent : CommonExtent m n k] [tail : Aligned s₁ s₂ t] :
+    Aligned (.dim m s₁) (.dim n s₂) (.dim k t) :=
+  ⟨by simp only [rank_cons, tail.rank_eq],
+    by rw [broadcastShape?_dim_dim tail.rank_eq, tail.eq, extent.eq]; rfl⟩
+
+/-- Operands of equal rank are aligned from the first axis on. -/
+instance (priority := high) Leading.aligned [aligned : Aligned s₁ s₂ t] : Leading s₁ s₂ t :=
+  ⟨aligned.rank_eq ▸ Nat.le_refl _, aligned.eq⟩
+
 /-- A longer first operand keeps its outer axis. -/
-instance dimLeft {m : Nat} [rank : RankLE s₂ s₁] [tail : CommonBroadcast s₁ s₂ t] :
-    CommonBroadcast (.dim m s₁) s₂ (.dim m t) :=
+instance Leading.dim {m : Nat} [tail : Leading s₁ s₂ t] : Leading (.dim m s₁) s₂ (.dim m t) :=
+  ⟨by simpa only [rank_cons] using Nat.le_succ_of_le tail.rank_le,
+    by rw [broadcastShape?_dim_left tail.rank_le, tail.eq]; rfl⟩
+
+/-- A longer first operand keeps its outer axis, over a broadcast of the tails from any instance. -/
+instance (priority := low) dimLeft {m : Nat} [rank : RankLE s₂ s₁]
+    [tail : CommonBroadcast s₁ s₂ t] : CommonBroadcast (.dim m s₁) s₂ (.dim m t) :=
   ⟨by rw [broadcastShape?_dim_left rank.le, tail.eq]; rfl⟩
 
-/-- A longer second operand keeps its outer axis. -/
-instance dimRight {n : Nat} [rank : RankLE s₁ s₂] [tail : CommonBroadcast s₁ s₂ t] :
-    CommonBroadcast s₁ (.dim n s₂) (.dim n t) :=
+/-- A longer second operand keeps its outer axis, over a broadcast of the tails from any instance.
+-/
+instance (priority := low) dimRight {n : Nat} [rank : RankLE s₁ s₂]
+    [tail : CommonBroadcast s₁ s₂ t] : CommonBroadcast s₁ (.dim n s₂) (.dim n t) :=
   ⟨by rw [broadcastShape?_comm, broadcastShape?_dim_left rank.le, broadcastShape?_comm, tail.eq]
       rfl⟩
 
-/-- Outer axes of equal-rank operands combine their extents. -/
-instance dimDim {m n k : Nat} [same : SameRank s₁ s₂] [extent : CommonExtent m n k]
-    [tail : CommonBroadcast s₁ s₂ t] : CommonBroadcast (.dim m s₁) (.dim n s₂) (.dim k t) :=
+/-- Outer axes of equal-rank operands combine their extents, over a broadcast of the tails from any
+instance. -/
+instance (priority := low) dimDim {m n k : Nat} [same : SameRank s₁ s₂]
+    [extent : CommonExtent m n k] [tail : CommonBroadcast s₁ s₂ t] :
+    CommonBroadcast (.dim m s₁) (.dim n s₂) (.dim k t) :=
   ⟨by rw [broadcastShape?_dim_dim same.rank_eq, tail.eq, extent.eq]; rfl⟩
+
+/-- The common shape when the first operand has at least the second's rank. -/
+instance ofLeading [leading : Leading s₁ s₂ t] : CommonBroadcast s₁ s₂ t := ⟨leading.eq⟩
+
+/-- The common shape when the second operand has at least the first's rank. -/
+instance ofLeading' [leading : Leading s₂ s₁ t] : CommonBroadcast s₁ s₂ t :=
+  ⟨(broadcastShape?_comm s₁ s₂).trans leading.eq⟩
 
 instance scalarLeft (s : Shape) : CommonBroadcast .scalar s s :=
   ofCanBroadcastTo (scalar_canBroadcastTo s)

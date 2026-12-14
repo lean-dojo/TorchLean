@@ -53,6 +53,23 @@ def DType.round : DType → Float → Float
   | .float16, x => (Half.ofFloat x).toFloat
   | .bfloat16, x => (BFloat16.ofFloat x).toFloat
 
+/-- The constant of a buffer's dtype `d` that the scalar computes as `f32` in binary32 and `f64`
+in binary64: `f32` for a binary32 buffer, and `f64` rounded once to `d` (`DType.round`) for the
+others, so a binary16 or bfloat16 constant is not computed in its own format. -/
+def DType.constant (d : DType) (f32 : Float32) (f64 : Float) : Float :=
+  if d == .float32 then f32.toFloat else d.round f64
+
+/-- `√½` as `Context.geluErf` computes it: the square root of the scalar's `1/2`, rounded once. -/
+def DType.rootHalf (d : DType) : Float :=
+  d.constant (Float32.sqrt 0.5) (Float.sqrt 0.5)
+
+/-- The exact GELU's `β = 2 / √π * √½ * ½` (`GELUApproximation.Formula.exact`), each operation
+rounded in the dtype, from the scalar's `π`. -/
+def DType.geluBeta (d : DType) : Float :=
+  d.constant (2 / Float32.sqrt (FloatLib.Numerics.MathFunctions.pi : Float32) * Float32.sqrt 0.5
+      * 0.5)
+    (2 / Float.sqrt (FloatLib.Numerics.MathFunctions.pi : Float) * Float.sqrt 0.5 * 0.5)
+
 end LibTorch
 
 /-- The native tape tag of a precision. -/
@@ -393,6 +410,32 @@ allocator's retry policy. The host array and existing device buffers remain owne
 @[never_extract, extern "torchlean_cuda_buffer_of_float_array_io"]
 opaque ofFloatArrayIO (a : @& FloatArray) (dtype : DType := .float32) : IO Buffer
 
+/--
+A device buffer with the values of a host constant in the requested dtype, through the device
+cache of constants: the first call with an array uploads it as `ofFloatArrayIO` does, and a later
+call with the same array, or with an array of the same values, returns a new handle on the same
+device tensor while its entry is cached, with nothing uploaded. The cache keeps a reference to the
+array (so its address names its values) and drops the least recently used entries beyond 512, or
+beyond 256 MiB of device memory, except that it always keeps its newest entry. A dropped entry is
+uploaded again at its next call.
+Inside a replay region (`LibTorch.Replay`) every call is a plain upload, which each replay fills
+from its own array. No native operation writes into a buffer it is given, so the handles that share
+a tensor never see another's writes, and releasing one leaves the others valid. For data that does
+not change between calls (`Ops.const`), not for inputs that change every step.
+-/
+@[never_extract, extern "torchlean_cuda_buffer_of_constant_io"]
+opaque ofConstantIO (a : @& FloatArray) (dtype : DType := .float32) : IO Buffer
+
+/--
+A device buffer of a Boolean mask in the requested dtype, `1` for `true` and `0` for `false` in
+row-major order of `mask` (the storage array of a `Tensor Bool`, `Tensor.toArray`), through the
+device cache of `ofConstantIO`: the same array, or an array of the same entries, reuses its device
+buffer while its entry is cached.
+Inside a replay region every call is a plain upload that each replay fills from its own array.
+-/
+@[never_extract, extern "torchlean_cuda_buffer_of_mask"]
+opaque ofMask (mask : @& Array Bool) (dtype : DType := .float32) : Buffer
+
 /-- Copy a buffer back to a host `FloatArray`, widening narrower dtypes exactly. -/
 @[never_extract, extern "torchlean_cuda_buffer_to_float_array"]
 opaque toFloatArray (b : @& Buffer) : FloatArray
@@ -471,12 +514,16 @@ private opaque executeResident (source : @& String) (format : UInt32)
 buffers of its native format or encoded buffers of its configured binary format (`format?`), each
 of any size, and return a fresh buffer of `count` scalars in that format. Inputs are borrowed and
 never mutated. An input of another format or a released one, a read outside an input and a
-compilation failure are errors, returned before an output buffer is exposed. -/
+compilation failure are errors, returned before an output buffer is exposed. A launch that reads
+every input only at the output index (`Launch.pointwise`) over inputs of `count` scalars cannot
+read out of bounds: it runs without the bounds record, so the host does not wait for it, and a
+replay region captures it; any other launch reads its bounds record back. -/
 @[no_expose] def Launch.runBuffers (launch : Launch) (inputs : Array LibTorch.Buffer)
     (count : UInt64) : Except String LibTorch.Buffer :=
   if inputs.size == launch.inputs then
     executeResident launch.source launch.format.tag launch.format.encoding
-      launch.format.bytes.toUInt64 inputs count false
+      launch.format.bytes.toUInt64 inputs count
+      (launch.pointwise && inputs.all fun b => (LibTorch.Buffer.size b).toUInt64 == count)
   else .error s!"kernel: {inputs.size} operands for a launch of {launch.inputs}"
 
 end Kernel
@@ -568,8 +615,13 @@ opaque device (b : @& Buffer) : UInt32
 
 /-- The values of `b` on CUDA device `index`, which must be visible, in the same dtype or format,
 bit for bit: `copy b` when `b` is on that device, else a copy between the devices, which does no
-arithmetic. `b` stays where it is. Inside a replay region (`LibTorch.Replay`) a copy between
-devices is an island, which the replay runs as usual between the graphs of the two devices. -/
+arithmetic. `b` stays where it is. A copy between devices reads `b` after the work queued on the
+current stream of `b`'s device before the call, and the work queued after the call on the current
+stream of either device runs after the copy. Besides that work the copy waits only for the earlier
+copies between the same two devices, which run one after another on one stream, so work already
+queued on device `index` does not hold up `b`'s device. A copy of no entries orders no work.
+Inside a replay region (`LibTorch.Replay`) a copy between devices is an island, which the replay
+runs as usual between the graphs of the two devices. -/
 @[never_extract, extern "torchlean_cuda_buffer_to_device"]
 opaque toDevice (b : @& Buffer) (index : UInt32) : Buffer
 
@@ -723,6 +775,12 @@ opaque log1p (b : @& Buffer) : Buffer
 @[never_extract, extern "torchlean_cuda_buffer_expm1"]
 opaque expm1 (b : @& Buffer) : Buffer
 
+/-- The error function at each entry: ATen's `erf`, the device's `erff` and `erf` (within two units
+in the last place by CUDA's documentation), not FloatLib's correctly rounded `Model.erf` of the CPU
+rule. -/
+@[never_extract, extern "torchlean_cuda_buffer_erf"]
+opaque erf (b : @& Buffer) : Buffer
+
 /-- Reciprocal: `1/x`. -/
 @[never_extract, extern "torchlean_cuda_buffer_inv"]
 opaque reciprocal (b : @& Buffer) : Buffer
@@ -761,10 +819,11 @@ opaque maximum (a b : @& Buffer) : Buffer
 /--
 Backward for `maximum`, returning `(dA, dB)`, selected as the CPU rule: the strict winner receives
 the cotangent bit for bit, the strict loser `+0` at every cotangent, and a tie or an unordered pair
-(a NaN operand) half of the cotangent each.
+(a NaN operand) half of the cotangent each. Only the gradients whose bit is set in `need` (bit 0
+for `dA`, bit 1 for `dB`, `LibTorch.Tape.mask`) are computed; another is an empty buffer.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_max_bwd"]
-opaque maximumBackward (a b dLdy : @& Buffer) : Buffer × Buffer
+opaque maximumBackward (a b dLdy : @& Buffer) (need : UInt32 := 3) : Buffer × Buffer
 
 /-- Elementwise IEEE 754-2019 9.6 `minimum` of two buffers, `Context.minimum`: a NaN where an
 operand is one, `-0` below `+0`. -/
@@ -773,10 +832,11 @@ opaque minimum (a b : @& Buffer) : Buffer
 
 /--
 Backward for `minimum`, returning `(dA, dB)`: the cotangent for the strict winner, `+0` for the
-strict loser and half of the cotangent each at a tie or an unordered pair, as `maximumBackward`.
+strict loser and half of the cotangent each at a tie or an unordered pair, as `maximumBackward`,
+which also says how `need` selects the gradients computed.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_min_bwd"]
-opaque minimumBackward (a b dLdy : @& Buffer) : Buffer × Buffer
+opaque minimumBackward (a b dLdy : @& Buffer) (need : UInt32 := 3) : Buffer × Buffer
 
 /-- Pointwise `Context.fmax` at `Float32` and `Float` of two equal-length CUDA buffers: IEEE
 754-2019 9.6 `maximumNumber`, the number where one operand is a NaN and `+0` above `-0`, except
@@ -815,6 +875,30 @@ opaque gt (a b : @& Buffer) : Buffer
 gives `0`, and `-0` and `+0` compare equal. -/
 @[never_extract, extern "torchlean_cuda_buffer_ge"]
 opaque ge (a b : @& Buffer) : Buffer
+
+/-- Whether `a = b` at each entry, as `1` or `0` in the operands' dtype (`Tensor.eq` at the scalar,
+IEEE 754 equality): a NaN operand gives `0`, and `-0` and `+0` compare equal. -/
+@[never_extract, extern "torchlean_cuda_buffer_eq"]
+opaque eq (a b : @& Buffer) : Buffer
+
+/-- Whether `a ≠ b` at each entry, as `1` or `0` in the operands' dtype (`Tensor.ne`, the negation
+of IEEE 754 equality): a NaN operand gives `1`. -/
+@[never_extract, extern "torchlean_cuda_buffer_ne"]
+opaque ne (a b : @& Buffer) : Buffer
+
+/-- Whether each entry is a NaN, as `1` or `0` in the operand's dtype (`Tensor.isNaN`). -/
+@[never_extract, extern "torchlean_cuda_buffer_isnan"]
+opaque isNaN (x : @& Buffer) : Buffer
+
+/-- Whether each entry is an infinity of either sign, as `1` or `0` in the operand's dtype
+(`Tensor.isInf`). -/
+@[never_extract, extern "torchlean_cuda_buffer_isinf"]
+opaque isInf (x : @& Buffer) : Buffer
+
+/-- Whether each entry is neither a NaN nor an infinity, as `1` or `0` in the operand's dtype
+(`Tensor.isFinite`). -/
+@[never_extract, extern "torchlean_cuda_buffer_isfinite"]
+opaque isFinite (x : @& Buffer) : Buffer
 
 /-- Pointwise division of two equal-length CUDA buffers. -/
 @[never_extract, extern "torchlean_cuda_buffer_div"]
@@ -906,15 +990,6 @@ opaque tanhBackward (x seed : @& Buffer) : Buffer
 @[never_extract, extern "torchlean_cuda_buffer_gelu"]
 private opaque geluTanhNative (x : @& Buffer) : Buffer
 
-/-- GELU of the form `approximate`. With `.tanh`, the tanh approximation in the order and with
-the constants of `TorchLean.Activation.geluTanh`, composed from ATen operations with the device's
-`tanh`. With `.none`, the exact (erf) GELU, which no CUDA kernel of TorchLean computes: the call
-stops the process with an error, as other pure kernels do on input they cannot handle. -/
-@[no_expose] def gelu (x : @& Buffer) (approximate : GELUApproximation) : Buffer :=
-  match approximate with
-  | .tanh => geluTanhNative x
-  | .none => fail "Buffer.gelu: no CUDA kernel computes the exact (erf) GELU"
-
 /-- SiLU with a split exponential on the negative branch, retaining the input dtype. -/
 @[never_extract, extern "torchlean_cuda_buffer_silu"]
 opaque silu (x : @& Buffer) : Buffer
@@ -925,17 +1000,6 @@ opaque siluBackward (x dLdy : @& Buffer) : Buffer
 
 @[never_extract, extern "torchlean_cuda_buffer_gelu_bwd"]
 private opaque geluTanhBackwardNative (x dLdy : @& Buffer) : Buffer
-
-/-- The weighted pullback of `gelu x approximate` at the cotangent `dLdy`. With `.tanh`,
-`TorchLean.Activation.geluTanhDeriv x * dLdy`, evaluated in that definition's order with the
-device `exp`. Where the squared reciprocal cosh of the inner argument `u` is subnormal or zero the
-kernel keeps it, which `TorchLean.Numeric.tanhDeriv` replaces by `4 q^4 / (1 + q^4)^2` at the
-rounded `q = exp (-|u| / 2)`, rounded once. With `.none`, the call stops the process with an
-error, as `gelu` does. -/
-@[no_expose] def geluBackward (x dLdy : @& Buffer) (approximate : GELUApproximation) : Buffer :=
-  match approximate with
-  | .tanh => geluTanhBackwardNative x dLdy
-  | .none => fail "Buffer.geluBackward: no CUDA kernel computes the exact (erf) GELU pullback"
 
 /-- Elementwise addition (sizes must match). -/
 @[never_extract, extern "torchlean_cuda_buffer_add"]
@@ -966,6 +1030,36 @@ private opaque mulNative (a b : @& Buffer) : Buffer
   if (format? a).isSome then
     evalEncoded a #[a, b] (.binary .mul (.load 0 (.var .zero)) (.load 1 (.var .zero)))
   else mulNative a b
+
+/-- GELU of the form `approximate`. With `.tanh`, the tanh approximation in the order and with
+the constants of `TorchLean.Activation.geluTanh`, composed from ATen operations with the device's
+`tanh`. With `.none`, the exact GELU in `Context.geluErf`'s order, `x * ½ * (1 + erf (x * √½))`,
+each operation one ATen operation in the dtype with the device's `erf` (`Buffer.erf`). Both take
+the formula at every input, so `+∞` at `+∞` and a NaN at `-∞`, as `Context.geluErf` and
+`Activation.geluTanh` do. -/
+@[no_expose] def gelu (x : @& Buffer) (approximate : GELUApproximation) : Buffer :=
+  match approximate with
+  | .tanh => geluTanhNative x
+  | .none =>
+    let c (v : Float) : Buffer := full (size x) v (dtype x)
+    mul (mul x (c 0.5)) (add (c 1) (erf (mul x (c (dtype x).rootHalf))))
+
+/-- The weighted pullback of `gelu x approximate` at the cotangent `dLdy`. With `.tanh`,
+`TorchLean.Activation.geluTanhDeriv x * dLdy`, evaluated in that definition's order with the
+device `exp`. Where the squared reciprocal cosh of the inner argument `u` is subnormal or zero the
+kernel keeps it, which `TorchLean.Numeric.tanhDeriv` replaces by `4 q^4 / (1 + q^4)^2` at the
+rounded `q = exp (-|u| / 2)`, rounded once. With `.none`, `dLdy * (cdf + x * pdf)` with
+`cdf = ½ (1 + erf (x * √½))` and `pdf = β * exp ((x * x) * -½)`, the order of
+`GELUApproximation.Formula.exact`, with the device's `erf` and `exp`, a NaN at `±∞` as the formula
+gives. -/
+@[no_expose] def geluBackward (x dLdy : @& Buffer) (approximate : GELUApproximation) : Buffer :=
+  match approximate with
+  | .tanh => geluTanhBackwardNative x dLdy
+  | .none =>
+    let c (v : Float) : Buffer := full (size x) v (dtype x)
+    let cdf := mul (c 0.5) (add (c 1) (erf (mul x (c (dtype x).rootHalf))))
+    let pdf := mul (c (dtype x).geluBeta) (exp (mul (mul x x) (c (-0.5))))
+    mul dLdy (add cdf (mul x pdf))
 
 /-- `ofEncodedIO` as a pure upload on the selected device, for `hostPointwise.encoded`. Inside a
 replay region (`LibTorch.Replay`) the call ends the replay of that step, which goes on call by
@@ -1007,13 +1101,12 @@ private def hostPointwise.encoded
     hostPointwise.encoded.upload output format width.toUInt64
   else fail "autograd: configured arithmetic operands have different formats or sizes"
 
-/-- `f` at each entry of equal-length buffers on the device of `reference`, on the host in the
-scalar of `reference`: `Float32` for float32, `Half` for float16, `BFloat16` for bfloat16, `Float`
-for float64 and FloatLib's values of the format of an encoded buffer (`hostPointwise.encoded`), so
-the CPU's arithmetic at that scalar. Each result is stored unchanged, and the result is on the
-device of `reference`. An input on another device ends the process with the native operations'
-error. -/
-private def hostPointwise (reference : Buffer) (inputs : Array Buffer)
+/-- `f` at each entry of equal-length encoded buffers of `format` on the device of `reference`, on
+the host at FloatLib's values of `format` (`hostPointwise.encoded`), each result stored unchanged
+and the result on the device of `reference`. An input on another device ends the process with the
+native operations' error. Native dtypes compute these operations on the device. -/
+private def hostPointwise (format : FloatLib.Floats.Formats.BinaryInterchange.FloatFormat)
+    (reference : Buffer) (inputs : Array Buffer)
     (f : {β : Type} → [Context β] → Array β → β) : Buffer :=
   let home := device reference
   match inputs.find? (device · != home) with
@@ -1021,41 +1114,35 @@ private def hostPointwise (reference : Buffer) (inputs : Array Buffer)
     fail s!"LibTorch: one operation was given buffers on CUDA devices {home} and \
       {device input}; copy one to the other's device first (Buffer.toDevice)"
   | none =>
-    -- `ofFloatArray` and `hostPointwise.encoded.upload` upload on the selected device.
-    let upload := match format? reference with
-      | some format => hostPointwise.encoded format reference inputs f
-      | none =>
-        let values := inputs.map toFloatArray
-        let n := (values[0]!).size
-        let output := Id.run do
-          let mut output := FloatArray.emptyWithCapacity n
-          for i in [:n] do
-            let entries := values.map (·.get! i)
-            output := output.push <| match dtype reference with
-              | .float32 => (f (entries.map Float.toFloat32)).toFloat
-              | .float16 => (f (entries.map Half.ofFloat)).toFloat
-              | .bfloat16 => (f (entries.map BFloat16.ofFloat)).toFloat
-              | _ => f entries
-          return output
-        ofFloatArray output (dtype reference)
+    -- `hostPointwise.encoded.upload` uploads on the selected device.
+    let upload := hostPointwise.encoded format reference inputs f
     if device upload == home then upload else toDevice upload home
 
-/-- `mulDiv`'s two-rounding product of three equal-length native buffers, a flag at each entry
-where `Numeric.mulDiv` rounds the exact `a b / c` once instead, as one or zero in the dtype, and
-whether any flag is set. Only the third component costs a device synchronization, read through a
-replay guard, and the flags are worth reading only when it is true. -/
+/-- `mulDiv`'s two-rounding product of three equal-length native buffers, with the exact `a b / c`
+rounded once at each entry where `Numeric.mulDiv` rounds it so: one kernel computes the product and
+flags those entries, and a second one recomputes the flagged entries exactly on the device, so no
+flag is read on the host. -/
 @[never_extract, extern "torchlean_cuda_buffer_mul_div"]
-private opaque mulDivNative (a b c : @& Buffer) : Buffer × Buffer × Bool
+private opaque mulDivNative (a b c : @& Buffer) : Buffer
+
+/-- At each entry where `flags` is nonzero, the exact `a b / c` rounded once to the dtype, ties to
+even, and the entry of `ordinary` elsewhere: five native buffers of one size, `ordinary`, `a`, `b`
+and `c` of one dtype. An entry keeps its ordinary value where `a`, `b` or `c` is not finite or `c`
+is zero, and where the exact value is zero it is the ordinary entry if that is a zero and `+0`
+otherwise (`Numeric.QuotientArithmetic.recover`'s zero rule). The device computes it in exact
+arithmetic (the kernel of `mulDivNative`'s flagged entries) and compares the flags with zero, so no
+flag is read on the host; it needs no wider dtype, so it rounds a binary64 quotient once too. -/
+@[never_extract, extern "torchlean_cuda_buffer_quotient_at"]
+opaque quotientAt (ordinary flags a b c : @& Buffer) : Buffer
 
 /-- `Algebraic.mulDiv a b c` per element, the CPU's `Numeric.mulDiv` at the scalar of the stored
 format: the product `x * y` in two roundings of the factors `(a / c, b)` where both `|c| > 1` and
 `|a| > |b|` hold or neither does, and `(a, b / c)` elsewhere, a comparison with a NaN false. Where
 `a`, `b` and `c` are finite, `c` is nonzero and the quotient or the product is subnormal or not
 finite, or rounds a nonzero value to zero, it is the exact `a b / c` rounded once. A native dtype
-computes the product and flags those entries in one kernel and synchronizes once to read whether
-one is flagged; where one is, the host downloads the three inputs and computes every entry as
-`hostPointwise` computes them, and the flagged entries come from that result and the others from
-the device. A configured format with IEEE exceptional values evaluates the flags in one kernel and
+computes the product and flags those entries on the device, and the flagged entries are the exact
+quotient rounded once, recomputed on the device (`mulDivNative`), with no device synchronization.
+A configured format with IEEE exceptional values evaluates the flags in one kernel and
 downloads all of them; where one is set, the host computes every entry and that is the result, and
 where none is, a second kernel evaluates the product, so the quotient and the product are computed
 twice. A configured format with another encoding has no checked arithmetic: one kernel computes
@@ -1123,14 +1210,10 @@ rounds the quotient and the product as the CPU does, which the CUDA tests check.
         .cond (both defined lost) (.scalar one) (.scalar 0)
       let width := (Kernel.ScalarFormat.binary format).bytes.toUInt64
       if (hostPointwise.encoded.download (eval flag) width).data.any (· != 0) then
-        hostPointwise a #[a, b, c] fun x => Algebraic.mulDiv x[0]! x[1]! x[2]!
+        hostPointwise format a #[a, b, c] fun x => Algebraic.mulDiv x[0]! x[1]! x[2]!
       else eval (.var .zero)
     else eval (.var .zero)
-  | none =>
-    let (product, flags, flagged) := mulDivNative a b c
-    if flagged then
-      select flags (hostPointwise a #[a, b, c] fun x => Algebraic.mulDiv x[0]! x[1]! x[2]!) product
-    else product
+  | none => mulDivNative a b c
 
 /-- `Algebraic.mulDiv x g (1 / 2)` per element (`mulDiv` with a buffer of `1 / 2` in the format of
 `x`), `Op.square`'s pullback `2 x g` in the stored format. -/
@@ -1181,19 +1264,45 @@ device of `reference`. -/
       (.scalar (FloatLib.Floats.Formats.BinaryInterchange.Model.posOne format).toBits.toNat)
   | none => fullLike reference 1
 
-/-- `Context.mulDivTangent a b c da db dc` per element, the tangent of `a b / c`, computed on the
-host as `hostPointwise` in every dtype and configured format, with the CPU's exact rounding where
-the checked sum of `mulDiv da b c`, `mulDiv a db c` and `-(mulDivSquare dc a b c)` loses range. -/
+/-- `Context.mulDivTangent a b c da db dc` per entry of native buffers, from its terms
+`t₁ = mulDiv da b c`, `t₂ = mulDiv a db c` and `t₃ = mulDivSquare dc a b c`: one kernel sums them,
+flags the entries where `Context.mulDivTangent` flags them and recomputes those exactly on the
+device, so no flag is read on the host. -/
+@[never_extract, extern "torchlean_cuda_buffer_mul_div_tangent"]
+private opaque mulDivTangentNative (a b c da db dc t₁ t₂ t₃ : @& Buffer) : Buffer
+
+/-- `Context.mulDivTangentBackwardDivisor g a b c da db dc` per entry of native buffers: one kernel
+computes the checked value and its flags and recomputes the flagged entries exactly on the
+device, so no flag is read on the host. -/
+@[never_extract, extern "torchlean_cuda_buffer_mul_div_tangent_backward_divisor"]
+private opaque mulDivTangentBackwardDivisorNative (g a b c da db dc : @& Buffer) : Buffer
+
+/-- `Context.mulDivTangent a b c da db dc` per element, the tangent of `a b / c`: the checked sum of
+`mulDiv da b c`, `mulDiv a db c` and `-(mulDivSquare dc a b c)`, and where a term or the sum loses
+range, or a term is zero while none of its factors is, the exact tangent rounded once. A native
+dtype computes the three terms with `mulDiv` and `mulDivSquare` and the rest in one kernel, all on
+the device with no device synchronization (`mulDivTangentNative`); a configured format computes
+every entry on the host (`hostPointwise`). So the result is the CPU's wherever the device rounds
+the operations as the CPU does, which the CUDA tests check. -/
 @[no_expose] def mulDivTangent (a b c da db dc : @& Buffer) : Buffer :=
-  hostPointwise a #[a, b, c, da, db, dc]
-    fun x => Context.mulDivTangent x[0]! x[1]! x[2]! x[3]! x[4]! x[5]!
+  match format? a with
+  | some format =>
+    hostPointwise format a #[a, b, c, da, db, dc]
+      fun x => Context.mulDivTangent x[0]! x[1]! x[2]! x[3]! x[4]! x[5]!
+  | none =>
+    mulDivTangentNative a b c da db dc (mulDiv da b c) (mulDiv a db c) (mulDivSquare dc a b c)
 
 /-- `Context.mulDivTangentBackwardDivisor g a b c da db dc` per element, the pullback of `g` to
-`c` of the tangent of `a b / c`, computed on the host as `hostPointwise` in every dtype and
-configured format, with the CPU's exact rounding where a step loses range. -/
+`c` of the tangent of `a b / c`, with the CPU's exact rounding where a step loses range: on the
+device in one kernel with no device synchronization for a native dtype
+(`mulDivTangentBackwardDivisorNative`), and on the host (`hostPointwise`) for a configured
+format. -/
 @[no_expose] def mulDivTangentBackwardDivisor (g a b c da db dc : @& Buffer) : Buffer :=
-  hostPointwise a #[g, a, b, c, da, db, dc]
-    fun x => Context.mulDivTangentBackwardDivisor x[0]! x[1]! x[2]! x[3]! x[4]! x[5]! x[6]!
+  match format? a with
+  | some format =>
+    hostPointwise format a #[g, a, b, c, da, db, dc]
+      fun x => Context.mulDivTangentBackwardDivisor x[0]! x[1]! x[2]! x[3]! x[4]! x[5]! x[6]!
+  | none => mulDivTangentBackwardDivisorNative g a b c da db dc
 
 /--
 Multiply each element by a scalar `c`, rounded in the buffer dtype.
@@ -1208,6 +1317,14 @@ operation writes into a buffer it is given, so the new buffer shares the storage
 spans it, and copies a `b` that is part of a larger allocation. -/
 @[never_extract, extern "torchlean_cuda_buffer_copy"]
 opaque copy (b : @& Buffer) : Buffer
+
+/-- A new buffer with the bytes of `b` in storage of its own (ATen `clone`), never shared with
+`b`'s, without arithmetic or precision conversion. Unlike `copy`, holding it keeps no other
+allocation alive, such as the memory of a replay region (`Session.endRegionWrites` clones what a
+region wrote into a parameter, since a buffer sharing a replay's storage keeps the next region from
+opening). -/
+@[never_extract, extern "torchlean_cuda_buffer_clone"]
+opaque clone (b : @& Buffer) : Buffer
 
 /-- Two new buffers with the bytes of `b`, each released on its own. They share their storage with
 each other, and with `b` when `b` spans its storage; otherwise they share one copy of it. Separate

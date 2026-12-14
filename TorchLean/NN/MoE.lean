@@ -25,7 +25,8 @@ The facts behind the choices in `TorchLean.Tensor.Layers.MoE`, in three groups.
   experts with the largest logits (`isKept_softmax`), and the gates are the softmax of the kept
   logits (`getScalar_gates_softmax`). Rounding breaks this with floats: in binary32 the
   logits `0` and `2⁻³⁰` have the same probability, so routing on probabilities keeps expert `0`
-  and routing on logits keeps expert `1`.
+  and routing on logits keeps expert `1`. Over `ℝ` the top-1 mask keeps one largest score, so a
+  fiber's scores times their top-1 mask sum to its maximum (`sum_mul_topkMaskVec_one`).
 * Over `ℝ` Mixtral's sparse block, which runs only the kept experts, equals the dense layer, which
   runs every expert (`forward_sparse`).
 
@@ -262,6 +263,35 @@ private theorem getScalar_topkMaskVec (k : ℕ) (scores : Tensor ℝ [E]) (e : F
     (topkMaskVec k scores).getScalar e =
       if isKept k (fun j => scores.getScalar j) e then 1 else 0 := by
   simp [topkMaskVec]
+
+/-- Over `ℝ`, the top-1 mask keeps exactly one score, a largest one, so the scores times their
+mask sum to the largest score. On every fiber over `ℝ`, then, the largest magnitude as one maximum
+reduction (`nn.functional.largestMagnitude`) equals the magnitudes times their `topkMask` of one
+entry, summed. With floats the two can differ: the masked sum is NaN on a
+fiber with two infinite magnitudes (`∞ · 0`). -/
+theorem sum_mul_topkMaskVec_one (hE : 0 < E) (scores : Tensor ℝ [E]) :
+    ∑ j, scores.getScalar j * (topkMaskVec 1 scores).getScalar j =
+      Finset.univ.sup' ⟨⟨0, hE⟩, Finset.mem_univ _⟩ fun j => scores.getScalar j := by
+  set f := fun j => scores.getScalar j
+  obtain ⟨i, hi⟩ := Finset.card_eq_one.mp
+    ((card_isKept (strictWeakOrder_real f) 1).trans (min_eq_left hE))
+  have hkept : ∀ j, isKept 1 f j = true ↔ j = i := fun j => by
+    simpa using congrArg (j ∈ ·) hi
+  have hdrop : ∀ j, j ≠ i → isKept 1 f j = false := fun j hj => by
+    cases h : isKept 1 f j
+    · rfl
+    · exact absurd ((hkept j).1 h) hj
+  have hsum : ∑ j, scores.getScalar j * (topkMaskVec 1 scores).getScalar j = f i := by
+    rw [Finset.sum_eq_single i (fun j _ hj => by simp [getScalar_topkMaskVec, f, hdrop j hj])
+      (by simp)]
+    simp [getScalar_topkMaskVec, f, (hkept i).2 rfl]
+  rw [hsum]
+  refine le_antisymm (Finset.le_sup' f (Finset.mem_univ i)) (Finset.sup'_le _ _ fun j _ => ?_)
+  by_cases hj : j = i
+  · rw [hj]
+  · rcases isKept_dominates ((hkept i).2 rfl) (hdrop j hj) with h | ⟨h, _⟩
+    · exact h.le
+    · exact h.le
 
 /-- The kept experts as a finite set. -/
 noncomputable abbrev keptSet (k : ℕ) (scores : Fin E → ℝ) : Finset (Fin E) :=

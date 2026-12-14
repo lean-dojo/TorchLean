@@ -992,7 +992,7 @@ def _mutates(node):
 _ALLOCATING = ('aten.zeros.default', 'aten.ones.default', 'aten.zeros_like.default',
                'aten.ones_like.default', 'aten.full_like.default', 'aten.new_zeros.default',
                'aten.new_ones.default', 'aten.new_full.default', 'aten._to_copy.default',
-               'aten.lift_fresh_copy.default', *_EMPTY)
+               'aten.lift_fresh_copy.default', *_EMPTY, *_CREATION)
 
 
 def _allocates(node):
@@ -1010,6 +1010,36 @@ def _allocates(node):
         any(tag in tags for tag in (torch.Tag.core, torch.Tag.pointwise)) and \
         torch.Tag.maybe_aliasing_or_mutating not in tags and \
         all(value.alias_info is None for value in schema.returns)
+
+
+def _storage(node):
+    # The storage of the node's traced value (a fake tensor of torch.export), or None.
+    value = node.meta.get('val') if isinstance(node, torch.fx.Node) else None
+    if not isinstance(value, torch.Tensor):
+        return None
+    from torch.multiprocessing.reductions import StorageWeakRef
+    try:
+        return StorageWeakRef(value.untyped_storage())
+    except (NotImplementedError, RuntimeError):
+        return None
+
+
+def _unaliased(node):
+    # Whether the node's traced value shares its storage with no input, parameter, buffer or other
+    # node's value, except the in-place writes into it and into those writes: then its result is
+    # fresh whatever its operator (batch_norm and linear in evaluation, which `_allocates` does not
+    # audit). torch.export's fake tensors keep the storages of the traced program, views included.
+    storage = _storage(node)
+    if storage is None or node.op != 'call_function':
+        return False
+    chain = {node}
+    for other in node.graph.nodes:
+        if other is node or _storage(other) is None or _storage(other) != storage:
+            continue
+        if other.op != 'call_function' or not _mutates(other) or other.args[0] not in chain:
+            return False
+        chain.add(other)
+    return True
 
 
 # The in-place writes that the default graph keeps, read as their functional operators.
@@ -1030,7 +1060,8 @@ def _fresh_destination(node):
     if not isinstance(target, torch.fx.Node) or target.op != 'call_function':
         raise NotImplementedError(f'{name} into an input, parameter or buffer is outside the '
                                   'pure graph contract')
-    if not _allocates(target) and not _is_op(target, _IN_PLACE_WRITES):
+    if not _allocates(target) and not _is_op(target, _IN_PLACE_WRITES) and \
+            not _unaliased(target):
         raise NotImplementedError(f'{name} into a view or a tensor that may alias another is not '
                                   'imported')
     if any(value is target for argument in node.args[1:]
@@ -1276,13 +1307,24 @@ def _structure_kind(node, model=None):
                                   ('cumsum',)) else "cumprod"
         return {'kind': scan, '_plan': {'op': 'scan', 'operands': [source], 'dim': dim,
                                         'scan': scan, 'accumulator': _SCAN_ACCUMULATORS[dtype]}}
-    if _is_op(node, ('aten.leaky_relu.default',), (F.leaky_relu,), ()):
-        if node.target is F.leaky_relu and _argument(node, 2, 'inplace'):
-            raise NotImplementedError('in-place leaky_relu mutation is outside the pure TorchLean '
-                                      'graph contract')
+    rrelu = _is_op(node, ('aten.rrelu.default',), (F.rrelu,), ())
+    if rrelu or _is_op(node, ('aten.leaky_relu.default',), (F.leaky_relu,), ()):
+        if not str(node.target).startswith('aten.') and _argument(node, 4 if rrelu else 2,
+                                                                  'inplace'):
+            raise NotImplementedError('in-place leaky_relu or rrelu mutation is outside the pure '
+                                      'TorchLean graph contract')
         source, dtype = _argument(node, 0, 'input', 'self'), _node_dtype(node)
-        slope = _argument(node, 1, 'negative_slope')
-        slope = 0.01 if slope is None else slope
+        if rrelu:
+            # rrelu in evaluation is leaky_relu at the slope (lower + upper) / 2 in binary64
+            # (rrelu_with_noise); in training it draws a random slope for each entry.
+            lower, upper = _argument(node, 1, 'lower'), _argument(node, 2, 'upper')
+            if _argument(node, 3, 'training'):
+                raise NotImplementedError('rrelu in training draws a random slope for each entry')
+            slope = (float(1 / 8 if lower is None else lower)
+                     + float(1 / 3 if upper is None else upper)) / 2
+        else:
+            slope = _argument(node, 1, 'negative_slope')
+            slope = 0.01 if slope is None else slope
         if dtype not in _FLOATING or _node_dtype(source) != dtype:
             raise NotImplementedError(f'leaky_relu of a {dtype} tensor is not imported')
         if isinstance(slope, bool) or not isinstance(slope, (int, float)):
@@ -1730,6 +1772,49 @@ def _structure_kind(node, model=None):
         return {'kind': "gather", 'dims': list(range(len(extents))), 'batch_dims': [],
                 'indices': {'shape': list(size), 'values': coords.reshape(-1).tolist()},
                 '_operands': [source]}
+    if _is_op(node, ('aten.as_strided_scatter.default',), (torch.as_strided_scatter,),
+              ('as_strided_scatter',)):
+        # as_strided_scatter(x, src, size, stride, offset) clones x and copies src into the view
+        # as_strided(size, stride, offset) of the clone (TensorShape.cpp). The clone of a dense
+        # x without overlap keeps x's strides at storage offset 0, so entry i of src lands on
+        # the entry of x at storage word offset + sum_k i_k * stride_k of that layout: a scatter
+        # of src at those entries, at distinct targets. A view reaching a word outside the clone
+        # or writing a word twice is refused, and so is an x of another layout, whose clone
+        # PyTorch lays out by its memory format. Like as_strided's, the value is PyTorch's when
+        # the inputs are laid out as the captured ones (export.py records a constraint).
+        base, update = _argument(node, 0, 'input', 'self'), _argument(node, 1, 'src')
+        size, stride = _argument(node, 2, 'size'), _argument(node, 3, 'stride')
+        offset = _argument(node, 4, 'storage_offset')
+        meta = base.meta.get('val') if isinstance(base, torch.fx.Node) else None
+        _check_moved('as_strided_scatter', _node_dtype(base))
+        if not isinstance(meta, torch.Tensor) or not isinstance(update, torch.fx.Node) or \
+                not all(isinstance(n, int) for n in (*size, *stride, *meta.stride(),
+                                                     0 if offset is None else offset)):
+            raise NotImplementedError('as_strided_scatter needs a tensor source and a size, '
+                                      'stride, offset and operand layout known at capture')
+        if _node_dtype(update) != _node_dtype(base) or \
+                list(_shape_from_arg(update)) != [int(n) for n in size]:
+            raise NotImplementedError('as_strided_scatter needs a source of the operand dtype '
+                                      'and of the view size')
+        extents = list(meta.shape)
+        held = _storage_words(extents, meta.stride(), 0).reshape(-1)
+        if held.numel() and (held.unique().numel() != held.numel() or
+                             int(held.max()) != held.numel() - 1 or int(held.min()) != 0):
+            raise NotImplementedError('as_strided_scatter of an operand that is not dense or '
+                                      'overlaps itself')
+        read = _storage_words(size, stride, 0 if offset is None else offset).reshape(-1)
+        if read.numel() and (int(read.min()) < 0 or int(read.max()) >= held.numel()):
+            raise NotImplementedError('as_strided_scatter writing memory outside its operand')
+        if read.unique().numel() != read.numel():
+            raise NotImplementedError('as_strided_scatter writing a storage word twice')
+        entries = torch.empty_like(held)
+        entries[held] = torch.arange(held.numel())
+        coords = torch.stack(torch.unravel_index(entries[read], extents), -1) if extents else \
+            torch.zeros([read.numel(), 0], dtype=torch.long)
+        return {'kind': "scatter", '_plan': {
+            'op': 'scatter', 'operands': [base, update], 'reduce': 'replace',
+            'dims': list(range(len(extents))),
+            'indices': {'shape': [int(n) for n in size], 'values': coords.reshape(-1).tolist()}}}
     if _is_op(node, ('aten.scatter_reduce.two',), (torch.scatter_reduce,), ('scatter_reduce',)):
         # Without include_self the base entry at a written target takes no part (a sum or a mean
         # starts from zero there). The mean divides by the number of values folded into each

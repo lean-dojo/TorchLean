@@ -398,6 +398,13 @@ operators import them.
 
 ### Native magnitudes, slopes and softmax
 
+`Roundoff/Rules/NativeErf.lean` reads the import of the native error function of `Float32` and
+`Float` (FloatLib's `Model.erf` at the word's value, `TorchLean/Tensor/ConfiguredBinary/Erf.lean`)
+as the configured error function of the import, for every input, proved from Lean's logical models
+of the two carriers. Its rules are global, so every route that applies the native error function
+uses them: native `Tensor.erf`, `Op.erf` and the exact `Op.gelu .none`, whose coverage modules
+(`Pointwise/Transcendental.lean`, `Elementwise/Activation.lean`) import it.
+
 `Roundoff/Rules/NativeAbs.lean` reads the import of the native absolute value (`Float32.abs`) of a
 value of finite import as the absolute value of the import, finite, for every input.
 `Roundoff/Rules/NativeMaxAbs.lean` reads `Tensor.maxAbs` of native values of finite import as the

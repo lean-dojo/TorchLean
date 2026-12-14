@@ -214,7 +214,9 @@ def checkCUDACheckpoint : IO Unit := do
         IO Session.OptimizerState :=
       return { adamConfig := config, adam := state
                muon := ← IO.mkRef Std.HashMap.emptyWithCapacity
-               soap := ← IO.mkRef Std.HashMap.emptyWithCapacity }
+               soap := ← IO.mkRef Std.HashMap.emptyWithCapacity
+               entrywiseRule := ← IO.mkRef none
+               entrywise := ← IO.mkRef Std.HashMap.emptyWithCapacity }
     let live ← history config state
     let restored ← history restoredConfig restoredState
     let saved ← live.blocks schema

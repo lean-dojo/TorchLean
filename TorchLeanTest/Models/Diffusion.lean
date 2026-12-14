@@ -100,7 +100,7 @@ def run : IO Unit := do
     let exact := run.referenceStep shift k.val x (x.map (· * tau)) (z.map (· * sigma))
     let float := (DDPM.step run.rootSchedule run.timeModel k (vec x) (vec z)).toArray
     run.expectClose s!"Float DDPM.step {k}"
-      (float.map fun v => ExecFloat.Binary.toRat? (wideOfFloat v))
+      (float.map ratOfFloat)
       exact (5 / 10 ^ 15)
   let noisy := (DDPM.step (α := Float) run.rootSchedule run.timeModel 0 (vec x) (vec z)).toArray
   let silent :=

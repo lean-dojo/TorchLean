@@ -22,11 +22,11 @@ scalar (`not_isScalar_of_outs`).
 
 `equation_of_eval` and `productEquation_of_eval` give the real equations of a node from its
 evaluation, one lemma per clause: `detach_eq`, `reshape_eq`, `equation_add`, `sub_eq`, `linear_eq`,
-`sum_eq`, `slice_eq`, `cat_eq`, `permute_eq`, `conv_eq`, `productEquation_mul`, `matmul_eq` and
-`scaledMatmul_eq`. `graphPoint_of_run` is the point for any table whose boxes enclose the run, such
-as the boxes of `Op.runIBP` (`runIBP_encloses`). The CROWN queries then hold on the run with no
-premise on the point or the equations: `affineBounds?_of_run`, `nodeBounds?_of_run`,
-`objectiveBox?_of_run` and `outputBox_encloses_of_run`.
+`sum_eq`, `slice_eq`, `cat_eq`, `permute_eq`, `conv_eq`, `productEquation_mul`, `relu_eq`,
+`matmul_eq` and `scaledMatmul_eq`. `graphPoint_of_run` is the point for any table whose boxes
+enclose the run, such as the boxes of `Op.runIBP` (`runIBP_encloses`). The CROWN queries then hold
+on the run with no premise on the point or the equations: `affineBounds?_of_run`,
+`nodeBounds?_of_run`, `objectiveBox?_of_run` and `outputBox_encloses_of_run`.
 
 Full CROWN holds on the run too. A box of `crownStep` encloses its node's flat value when the boxes
 of the nodes before it, the supplied boxes and the seed boxes enclose the run and `xB` encloses the
@@ -255,6 +255,29 @@ theorem productEquation_mul {s : Shape}
   obtain ⟨r₁, r₂, hr, he⟩ := binary_eq Op.rule?_mul (fun _ _ => rfl) h hvals hself
   rw [hr]
   exact he
+
+/-- A ReLU of a reference has its width and takes `max · 0` of its flat entries. -/
+theorem relu_eq {s : Shape}
+    (h : (IR.Node.op ⟨_, _, Op.relu (s := s)⟩ refs).eval Pr inputs earlier id =
+      .ok outs)
+    (hvals : ∀ r ∈ refs.toList, ∀ w, r.read earlier = .ok w → box? vals r = flatOf w)
+    (hself : (vals[id]?).join = outs[0]? >>= flatOf) :
+    ProductEquation (dimsOf vals) (pointOf vals) id ⟨_, _, .relu (s := s)⟩ refs.toList := by
+  obtain ⟨⟨x, ⟨⟩⟩, ⟨r, _, w, hr, hread, hx, rfl⟩, rfl⟩ := invoke_ok Op.rule?_relu h
+  have hb : box? vals r = some (flatOfSome ⟨s, x⟩) :=
+    (hvals r (by simp [hr]) w hread).trans
+      ((flatOf_of_read (Or.inl rfl) hx).trans (flatOf_value x))
+  have hs : (vals[id]?).join = some (flatOfSome ⟨s, Tensor.map Activation.relu x⟩) := by
+    rw [hself]
+    rfl
+  rw [hr]
+  refine ⟨(dimsOf_eq (join_of_box? hb)).trans (dimsOf_eq hs).symm, fun i => ?_⟩
+  have hi : i.val < s.size := i.isLt.trans_eq (dimsOf_eq hs)
+  rw [pointOf_eq hs, pointOf_eq (join_of_box? hb)]
+  simp only [flatOfSome, reshape_vector_map]
+  rw [getAtOrZero_eq_getScalar _ ⟨i.val, hi⟩, getAtOrZero_eq_getScalar _ ⟨i.val, hi⟩,
+    Tensor.getScalar_map]
+  simp only [Activation.relu_eq_max]
 
 /-- A linear layer reads the reals of its constant weight and bias: at each leading row its flat
 value is the real affine map of its input's flat value. -/
@@ -596,6 +619,7 @@ theorem productEquation_of_eval {o : IR.Operator}
   obtain ⟨ins, outs', op⟩ := o
   cases op <;> (try cases ‹Op.Element›) <;> (try cases ‹Op.NumericElement›)
   case mul => exact productEquation_mul h hvals hself
+  case relu => exact relu_eq h hvals hself
   case matmul order =>
     cases order <;> first | exact matmul_eq h hvals hself | exact True.intro
   case scaledMatmul order =>

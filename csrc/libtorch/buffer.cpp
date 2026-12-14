@@ -5,9 +5,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace torchlean {
@@ -138,15 +144,15 @@ Tensor bernoulli(uint32_t n, double probability, const Tensor& key, ScalarType d
   return aten<"to.dtype">(aten<"lt.Tensor">(draws, scalar_for(draws, p)), dtype);
 }
 
-Tensor upload(b_lean_obj_arg object, ScalarType dtype) {
-  const size_t n = lean_sarray_size(object);
+// The device tensor of the `n` entries of the host array `object` (a `FloatArray` or an `Array` of
+// naturals, which `stage` reads) in `dtype`. The values are copied into pinned memory before Lean
+// can release or mutate the borrowed host array. The transfer from there does not block the host:
+// ATen's caching host allocator keeps the pinned block until the copy has run on the current
+// stream. A replay being captured copies from its own pinned buffer, which each replay fills.
+Tensor upload_entries(b_lean_obj_arg object, ScalarType dtype, size_t n) {
   TORCHLEAN_CHECK(n <= INT64_MAX, "LibTorch upload: input is too large");
   if (n == 0) return aten<"empty.memory_format">({0}, torchlean::options().dtype(dtype));
   const auto size = static_cast<int64_t>(n);
-  // The values are copied into pinned memory before Lean can release or mutate the borrowed
-  // host array. The transfer from there does not block the host: ATen's caching host allocator
-  // keeps the pinned block until the copy has run on the current stream.
-  // A replay being captured copies from its own pinned buffer, which each replay fills.
   if (auto* staging = torchlean::replay::staging(object, dtype, n)) {
     auto out = aten<"empty.memory_format">({size}, torchlean::options().dtype(dtype));
     copy_from_host(out, staging->const_data_ptr());
@@ -157,6 +163,244 @@ Tensor upload(b_lean_obj_arg object, ScalarType dtype) {
   torchlean::profiler::counts.upload_bytes += torchlean::byte_size(pinned);
   return aten<"to.dtype_layout">(pinned, tensor_options{}.device(torchlean::device()), true, true);
 }
+
+Tensor upload(b_lean_obj_arg object, ScalarType dtype) {
+  return upload_entries(object, dtype, lean_sarray_size(object));
+}
+
+// The device cache of host constants and masks (`Buffer.ofConstantIO`, `Buffer.ofMask`): data that
+// a program uploads again and again and never changes, such as a constant's values, an attention
+// mask or a select condition. An entry is the device tensor of one host array in one dtype on one
+// device. The entry holds a reference to the array, so the array is not freed or reused while the
+// entry lives, and Lean does not change an array that has more than one reference: an array with
+// the same address therefore has the same entries (identity). Another array with equal entries
+// (content: a hash of the entries, then a comparison) finds the entry too. A hit returns a new
+// handle on the cached tensor, which no native operation writes (the backend's rule, `share`). The
+// table of entries is one for the process and drops the least recently used beyond
+// `kConstantEntries` entries or `kConstantBytes` device bytes, or keeps its newest entry alone.
+// Each thread finds the entries it has used in a front of its own, which it reads without a lock
+// and which does not keep an entry the table has dropped; the table's lock is held only to look
+// entries up and to insert them, never while an array is hashed or compared or a tensor uploaded,
+// so two threads that miss the same values at once may each insert an entry of them. Inside a
+// replay region the cache is not used: the call is a plain staged upload, which each replay fills
+// from its own array, so a replay never reads a cached tensor it did not record.
+namespace constant_cache {
+
+constexpr size_t kConstantEntries = 512;
+constexpr size_t kConstantBytes = size_t{1} << 28;
+
+// The clock of the entries' last use.
+uint64_t clock_ns() {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count());
+}
+
+struct Entry {
+  lean_object* object;
+  ScalarType dtype;
+  std::int32_t device;
+  uint64_t hash;
+  size_t bytes;
+  Tensor tensor;
+  // When a lookup last found it.
+  mutable std::atomic<uint64_t> used;
+  Entry(lean_object* array, ScalarType type, std::int32_t index, uint64_t fingerprint,
+        Tensor value)
+      : object(array), dtype(type), device(index), hash(fingerprint),
+        bytes(torchlean::byte_size(value)), tensor(std::move(value)), used(clock_ns()) {
+    lean_mark_mt(object);
+    lean_inc(object);
+  }
+  Entry(const Entry&) = delete;
+  Entry& operator=(const Entry&) = delete;
+  ~Entry() { lean_dec(object); }
+};
+using Held = std::shared_ptr<const Entry>;
+
+// An entry's identity (`word` the array's address) or content (`word` the hash of its entries), in
+// a dtype on a device.
+struct Key {
+  uint64_t word;
+  ScalarType dtype;
+  std::int32_t device;
+  bool operator==(const Key&) const = default;
+};
+struct KeyHash {
+  size_t operator()(const Key& key) const {
+    uint64_t h = key.word * 0x9e3779b97f4a7c15ULL;
+    h ^= (static_cast<uint64_t>(static_cast<int>(key.dtype)) << 40) ^
+         static_cast<uint64_t>(static_cast<uint32_t>(key.device));
+    return static_cast<size_t>(h ^ (h >> 29));
+  }
+};
+
+Key identity_of(const lean_object* object, ScalarType dtype, std::int32_t device) {
+  return {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(object)), dtype, device};
+}
+
+struct Table {
+  std::mutex mutex;
+  std::unordered_map<Key, Held, KeyHash> by_object;
+  std::unordered_multimap<Key, Held, KeyHash> by_content;
+  size_t bytes = 0;
+};
+
+Table& table() {
+  static Table* instance = new Table;  // never destroyed: entries outlive static destruction
+  return *instance;
+}
+
+// The entries this thread has found: by identity, for an entry found by its own array, and by
+// content, for every one. It holds them weakly, so an entry the table drops goes when its last
+// lookup ends, and a lookup that meets an entry gone erases it. It keeps at most twice
+// `kConstantEntries` of them, those gone dropped first.
+struct Front {
+  std::unordered_map<Key, std::weak_ptr<const Entry>, KeyHash> by_object;
+  std::unordered_multimap<Key, std::weak_ptr<const Entry>, KeyHash> by_content;
+};
+thread_local Front front;
+
+void remember(const Held& entry, const lean_object* object) {
+  if (front.by_content.size() >= 2 * kConstantEntries) {
+    std::erase_if(front.by_object, [](const auto& item) { return item.second.expired(); });
+    std::erase_if(front.by_content, [](const auto& item) { return item.second.expired(); });
+    if (front.by_content.size() >= 2 * kConstantEntries) {
+      front.by_object.clear();
+      front.by_content.clear();
+    }
+  }
+  front.by_content.emplace(Key{entry->hash, entry->dtype, entry->device}, entry);
+  if (entry->object == object)
+    front.by_object[identity_of(object, entry->dtype, entry->device)] = entry;
+}
+
+// The bytes of a host array's entries: the binary64 values of a `FloatArray`, the boxed words of an
+// `Array` of Booleans or small naturals.
+std::pair<const void*, size_t> contents(b_lean_obj_arg object) {
+  if (lean_is_array(const_cast<lean_object*>(object)))
+    return {lean_array_cptr(const_cast<lean_object*>(object)),
+            lean_array_size(object) * sizeof(lean_object*)};
+  return {lean_sarray_cptr(const_cast<lean_object*>(object)),
+          lean_sarray_size(object) * lean_sarray_elem_size(object)};
+}
+
+uint64_t fingerprint(b_lean_obj_arg object) {
+  const auto [data, n] = contents(object);
+  const uint64_t h =
+      std::hash<std::string_view>()(std::string_view(static_cast<const char*>(data), n));
+  return (h ^ n) * 2 + (lean_is_array(const_cast<lean_object*>(object)) ? 1 : 0);
+}
+
+bool equal(b_lean_obj_arg a, b_lean_obj_arg b) {
+  if (lean_is_array(const_cast<lean_object*>(a)) != lean_is_array(const_cast<lean_object*>(b)))
+    return false;
+  const auto [x, m] = contents(a);
+  const auto [y, n] = contents(b);
+  return m == n && std::memcmp(x, y, n) == 0;
+}
+
+Tensor upload_any(b_lean_obj_arg object, ScalarType dtype) {
+  return lean_is_array(const_cast<lean_object*>(object)) ? upload_naturals(object, dtype)
+                                                         : upload(object, dtype);
+}
+
+Tensor use(const Held& entry) {
+  entry->used.store(clock_ns(), std::memory_order_relaxed);
+  return entry->tensor;
+}
+
+Tensor constant(b_lean_obj_arg object, ScalarType dtype) {
+  if (torchlean::replay::region) return upload_any(object, dtype);
+  const std::int32_t device = torchlean::device_index();
+  const Key identity = identity_of(object, dtype, device);
+  if (const auto it = front.by_object.find(identity); it != front.by_object.end()) {
+    if (const auto entry = it->second.lock()) return use(entry);
+    front.by_object.erase(it);
+  }
+  const uint64_t hash = fingerprint(object);
+  const Key content{hash, dtype, device};
+  for (auto [it, end] = front.by_content.equal_range(content); it != end;) {
+    if (const auto entry = it->second.lock()) {
+      if (equal(entry->object, object)) {
+        if (entry->object == object) front.by_object[identity] = entry;
+        return use(entry);
+      }
+      ++it;
+    } else {
+      it = front.by_content.erase(it);
+    }
+  }
+  Table& t = table();
+  Held found;
+  std::vector<Held> candidates;
+  {
+    std::lock_guard<std::mutex> lock(t.mutex);
+    if (const auto it = t.by_object.find(identity); it != t.by_object.end()) {
+      found = it->second;
+    } else {
+      for (auto [it, end] = t.by_content.equal_range(content); it != end; ++it)
+        candidates.push_back(it->second);
+    }
+  }
+  if (!found)
+    for (const auto& candidate : candidates)
+      if (equal(candidate->object, object)) {
+        found = candidate;
+        break;
+      }
+  if (!found) {
+    auto entry = std::make_shared<const Entry>(const_cast<lean_object*>(object), dtype, device,
+                                               hash, upload_any(object, dtype));
+    // Dropped entries are released after the lock, as is this one if another thread inserted the
+    // same array meanwhile, whose entry is kept.
+    std::vector<Held> dropped;
+    std::lock_guard<std::mutex> lock(t.mutex);
+    if (const auto it = t.by_object.find(identity); it != t.by_object.end()) {
+      found = it->second;
+    } else {
+      t.by_object.emplace(identity, entry);
+      t.by_content.emplace(content, entry);
+      t.bytes += entry->bytes;
+      while (t.by_object.size() > kConstantEntries ||
+             (t.bytes > kConstantBytes && t.by_object.size() > 1)) {
+        auto oldest = t.by_object.begin();
+        for (auto it = t.by_object.begin(); it != t.by_object.end(); ++it)
+          if (it->second != entry &&
+              (oldest->second == entry ||
+               it->second->used.load(std::memory_order_relaxed) <
+                   oldest->second->used.load(std::memory_order_relaxed)))
+            oldest = it;
+        const Held gone = oldest->second;
+        t.by_object.erase(oldest);
+        for (auto [it, end] =
+                 t.by_content.equal_range(Key{gone->hash, gone->dtype, gone->device});
+             it != end; ++it)
+          if (it->second == gone) {
+            t.by_content.erase(it);
+            break;
+          }
+        t.bytes -= gone->bytes;
+        dropped.push_back(gone);
+      }
+      found = std::move(entry);
+    }
+  }
+  remember(found, object);
+  return use(found);
+}
+
+}  // namespace constant_cache
+
+}  // namespace
+
+namespace torchlean {
+Tensor cached_naturals(b_lean_obj_arg object, ScalarType dtype) {
+  return constant_cache::constant(object, dtype);
+}
+}  // namespace torchlean
+
+namespace {
 
 // A draw's key on the device, one Long entry `high * 2^32 + low` (modulo 2^64), from the halves
 // `[high, low]` of a `FloatArray`. The halves go through `upload`, so a replay copies each call's
@@ -169,15 +413,35 @@ Tensor device_key(b_lean_obj_arg halves) {
              aten<"narrow">(words, 0, 1, 1));
 }
 
+// A binary32 or binary64 buffer comes to the host in its own dtype and widens to binary64 in a
+// plain loop on the calling thread, exactly, as `stage` narrows: an ATen host conversion of more
+// than a few thousand entries runs as an OpenMP region whose workers then spin. Other dtypes
+// convert in ATen.
 lean_obj_res download(b_lean_obj_arg object) {
   const auto* buffer = torchlean_cuda_buffer_unbox(object);
-  std::optional<Tensor> host;
-  if (buffer->size != 0) host = host_copy(torchlean::tensor(object), kDouble);
-  lean_object* out = lean_mk_empty_float_array(lean_box(buffer->size));
-  lean_sarray_set_size(out, buffer->size);
-  if (buffer->size != 0)
-    std::memcpy(lean_float_array_cptr(out), host->const_data_ptr<double>(),
-                checked_mul_size(buffer->size, sizeof(double), "FloatArray size overflow"));
+  const size_t n = buffer->size;
+  const auto bytes = checked_mul_size(n, sizeof(double), "FloatArray size overflow");
+  if (n == 0) {
+    lean_object* out = lean_mk_empty_float_array(lean_box(0));
+    lean_sarray_set_size(out, 0);
+    return out;
+  }
+  // Every step that can throw (the device read, the host copy, its check) runs before the Lean
+  // array is allocated, so a failed download leaves nothing allocated behind.
+  const auto value = torchlean::tensor(object);
+  const bool own_dtype = value.scalar_type() == kDouble || value.scalar_type() == kFloat;
+  const auto host = own_dtype ? host_copy(value) : host_copy(value, kDouble);
+  TORCHLEAN_CHECK(static_cast<size_t>(host.numel()) == n && host.is_contiguous(),
+                  "LibTorch download: the host copy is not the buffer's entries");
+  lean_object* out = lean_mk_empty_float_array(lean_box(n));
+  lean_sarray_set_size(out, n);
+  double* target = lean_float_array_cptr(out);
+  if (host.scalar_type() == kDouble) {
+    std::memcpy(target, host.const_data_ptr<double>(), bytes);
+  } else {
+    const float* source = host.const_data_ptr<float>();
+    for (size_t i = 0; i < n; ++i) target[i] = static_cast<double>(source[i]);
+  }
   return out;
 }
 
@@ -233,22 +497,13 @@ uint8_t dtype_code(ScalarType dtype) {
   }
 }
 
-// The smallest positive normal value and the largest finite value of a native real dtype.
+// The smallest positive normal value of a native real dtype.
 double min_normal(ScalarType dtype) {
   switch (dtype) {
     case kFloat: return std::numeric_limits<float>::min();
     case kHalf: return std::ldexp(1.0, -14);
     case kBFloat16: return std::ldexp(1.0, -126);
     default: return std::numeric_limits<double>::min();
-  }
-}
-
-double max_finite(ScalarType dtype) {
-  switch (dtype) {
-    case kFloat: return std::numeric_limits<float>::max();
-    case kHalf: return 65504.0;
-    case kBFloat16: return std::ldexp(255.0, 120);
-    default: return std::numeric_limits<double>::max();
   }
 }
 
@@ -292,16 +547,22 @@ Tensor narrowed(const Tensor& value, ScalarType dtype) {
   return aten<"to.dtype">(aten<"view.dtype">(odd, kFloat), dtype);
 }
 
-// A buffer's tensor never requires gradients: the bridge never requests them, the entry points
-// other than `of_handle` compute in no-grad mode, and the native tests check what they box.
-Tensor tensor(b_lean_obj_arg object) {
-  const auto* buffer = torchlean_cuda_buffer_unbox(object);
+// The tensor of a native buffer record, after the checks every reader makes: not released, a CUDA
+// tensor of a native real dtype, with the record's number of entries.
+static const Tensor& stored_tensor(const torchlean_cuda_buffer* buffer) {
   TORCHLEAN_CHECK(buffer->tensor.has_value(), "LibTorch: buffer has been released");
   const auto& value = *buffer->tensor;
   TORCHLEAN_CHECK(value.is_cuda() && native_real(value.scalar_type()),
                   "LibTorch: expected a CUDA real buffer");
   TORCHLEAN_CHECK(value.numel() == static_cast<int64_t>(buffer->size),
                   "LibTorch: buffer size disagrees with storage");
+  return value;
+}
+
+// A buffer's tensor never requires gradients: the bridge never requests them, the entry points
+// other than `of_handle` compute in no-grad mode, and the native tests check what they box.
+Tensor tensor(b_lean_obj_arg object) {
+  const auto& value = stored_tensor(torchlean_cuda_buffer_unbox(object));
   on(value);
   return value;
 }
@@ -309,7 +570,7 @@ Tensor tensor(b_lean_obj_arg object) {
 // `value` as one contiguous run; a tensor that already is one is kept as it is.
 Tensor run_of(Tensor value) {
   if (value.dim() == 1 && value.is_contiguous()) return value;
-  return aten<"contiguous">(aten<"reshape">(value, {-1}));
+  return aten<"contiguous">(torchlean::reshape(value, {-1}));
 }
 
 // The scalar count of a new buffer. `owned` and `encoded`, which make every buffer, reject a count
@@ -368,13 +629,61 @@ lean_obj_res box_as(Tensor value, lean_object* format, size_t width) {
   return format ? encoded(std::move(value), format, width) : box(std::move(value));
 }
 
+// The entries of a Lean `Array` of naturals below 2^63 or Booleans, which Lean stores as boxed
+// scalars (`false` and `true` as 0 and 1).
+std::vector<int64_t> naturals(b_lean_obj_arg object) {
+  TORCHLEAN_CHECK(lean_is_array(const_cast<lean_object*>(object)),
+                  "LibTorch upload: expected an Array of naturals");
+  const size_t n = lean_array_size(object);
+  std::vector<int64_t> values(n);
+  for (size_t i = 0; i < n; ++i) {
+    auto* entry = lean_array_get_core(object, i);
+    TORCHLEAN_CHECK(lean_is_scalar(entry), "LibTorch upload: an index is too large");
+    values[i] = static_cast<int64_t>(lean_unbox(entry));
+  }
+  return values;
+}
+
+// Staging runs on the calling thread in plain loops wherever the conversion is a C cast: an ATen
+// host copy of more than a few thousand entries runs as an OpenMP region, whose workers then spin
+// waiting for the next one, taking host cores from every thread of the process (the device threads
+// of a data-parallel step among them) at every upload. The values are those of the ATen copy: a
+// binary64 value cast to binary32 rounds to nearest, ties to even, as ATen's copy kernel casts it.
 void stage(b_lean_obj_arg object, ScalarType dtype, Tensor& into) {
-  const auto host = host_view(lean_float_array_cptr(object),
-                              static_cast<int64_t>(lean_sarray_size(object)), kDouble);
-  // The 16-bit formats round once on the host and copy two bytes per value; binary32 rounds to
-  // nearest on the host.
+  const bool plain = into.is_contiguous() && !into.is_cuda();
+  if (lean_is_array(const_cast<lean_object*>(object))) {
+    auto values = naturals(object);
+    if (values.empty()) return;
+    if (plain && into.scalar_type() == kLong &&
+        static_cast<size_t>(into.numel()) == values.size()) {
+      std::memcpy(into.mutable_data_ptr(), values.data(), values.size() * sizeof(int64_t));
+      return;
+    }
+    aten<"copy_">(into, host_view(values.data(), static_cast<int64_t>(values.size()), kLong));
+    return;
+  }
+  const size_t n = lean_sarray_size(object);
+  double* source = lean_float_array_cptr(object);
+  if (plain && static_cast<size_t>(into.numel()) == n &&
+      (into.scalar_type() == kDouble || into.scalar_type() == kFloat)) {
+    if (into.scalar_type() == kDouble) {
+      if (n != 0) std::memcpy(into.mutable_data_ptr(), source, n * sizeof(double));
+    } else {
+      float* target = static_cast<float*>(into.mutable_data_ptr());
+      for (size_t i = 0; i < n; ++i) target[i] = static_cast<float>(source[i]);
+    }
+    return;
+  }
+  const auto host = host_view(source, static_cast<int64_t>(n), kDouble);
+  // The 16-bit formats round once on the host and copy two bytes per value.
   if (sixteen_bit(dtype)) aten<"copy_">(into, narrowed(host, dtype));
   else aten<"copy_">(into, host);
+}
+
+Tensor upload_naturals(b_lean_obj_arg object, ScalarType dtype) {
+  TORCHLEAN_CHECK(lean_is_array(const_cast<lean_object*>(object)),
+                  "LibTorch upload: expected an Array of naturals");
+  return upload_entries(object, dtype, lean_array_size(object));
 }
 
 void drop(torchlean_cuda_buffer* buffer) { (void)drop_data(buffer); }
@@ -486,6 +795,21 @@ TORCHLEAN_CONSTRUCTOR(of_float_array, (b_lean_obj_arg object, uint8_t dtype), (o
 #undef TORCHLEAN_CONSTRUCTOR
 #undef TORCHLEAN_ARGUMENTS
 
+// A constant's values and a mask through the device cache (`constant_cache`). Both are replayable
+// uploads: inside a region they are plain staged uploads.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_of_constant_io(b_lean_obj_arg object,
+                                                                         uint8_t dtype) {
+  TORCHLEAN_REPLAYABLE_IO(torchlean_cuda_buffer_of_constant_io, object, dtype);
+  return io([&] { return torchlean::box(constant_cache::constant(object, scalar_type(dtype))); });
+}
+
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_of_mask(b_lean_obj_arg object,
+                                                                  uint8_t dtype) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_of_mask, object, dtype);
+  return torchlean::invoke(
+      [&] { return torchlean::box(constant_cache::constant(object, scalar_type(dtype))); });
+}
+
 // The key comes as its halves (`device_key`), uploaded also where a mask needs no draw (`p` at
 // most 0 or at least 1): a replay compares a host array that a call does not upload by its values.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_rand_uniform_io(
@@ -500,22 +824,23 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_bernoulli_mask_io(
   return io([&] { return torchlean::box(bernoulli(n, p, device_key(key), scalar_type(dtype))); });
 }
 
+// A buffer's dtype, read from its record (`torchlean::state`), with the checks of `tensor`.
 extern "C" LEAN_EXPORT uint8_t torchlean_cuda_buffer_dtype(b_lean_obj_arg object) {
   TORCHLEAN_REPLAY_NEUTRAL;
-  return torchlean::invoke([&]() -> uint8_t {
+  return torchlean::state([&]() -> uint8_t {
     const auto* buffer = torchlean_cuda_buffer_unbox(object);
     if (buffer->format) {
       TORCHLEAN_CHECK(buffer->tensor.has_value(), "encoded buffer: released handle");
       return 2;
     }
-    return dtype_code(torchlean::tensor(object).scalar_type());
+    return dtype_code(torchlean::stored_tensor(buffer).scalar_type());
   });
 }
 
-// The CUDA device that holds a buffer's storage.
+// The CUDA device that holds a buffer's storage, read from its record (`torchlean::state`).
 extern "C" LEAN_EXPORT uint32_t torchlean_cuda_buffer_device(b_lean_obj_arg object) {
   TORCHLEAN_REPLAY_NEUTRAL;
-  return torchlean::invoke([&]() -> uint32_t {
+  return torchlean::state([&]() -> uint32_t {
     const auto* buffer = torchlean_cuda_buffer_unbox(object);
     TORCHLEAN_CHECK(buffer->tensor.has_value(), "device: released buffer");
     return static_cast<uint32_t>(buffer->tensor->get_device_index());
@@ -533,9 +858,10 @@ bool crosses(b_lean_obj_arg object, uint32_t index) {
 }  // namespace
 
 // The buffer's values on CUDA device `index`, in the same dtype or format: the buffer's own bytes
-// when it is there already (`share`), else a copy of them made by ATen's copy between devices,
-// which does no arithmetic. The copy is an island of a replay region, as it works on both devices'
-// current streams.
+// when it is there already (`share`), else a copy of them between the devices, which does no
+// arithmetic (`copy_between_devices`: it waits only for the work queued on the source's device,
+// and the later work of either device waits for it). The copy is an island of a replay region, as
+// it works on both devices' streams.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_to_device(
     b_lean_obj_arg object, uint32_t index) {
   TORCHLEAN_REPLAY_CALL(false, crosses(object, index), torchlean_cuda_buffer_to_device, object,
@@ -547,10 +873,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_to_device(
     TORCHLEAN_CHECK(buffer->tensor.has_value(), "toDevice: released buffer");
     const auto& source = *buffer->tensor;
     const auto target = static_cast<int32_t>(index);
-    auto value = source.get_device_index() == target
-        ? torchlean::share(source)
-        : aten<"to.dtype_layout">(source, tensor_options{}.device(Device(kCUDA, target)),
-                                  /*non_blocking=*/false, /*copy=*/true);
+    auto value = source.get_device_index() == target ? torchlean::share(source)
+                                                     : copy_between_devices(source, target);
     return buffer->format ? torchlean::encoded(value, buffer->format, buffer->width)
                           : torchlean::box(value);
   });
@@ -595,6 +919,19 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_copy(b_lean_obj_arg re
     auto* buffer = torchlean_cuda_buffer_unbox(reference);
     TORCHLEAN_CHECK(buffer->tensor.has_value(), "copy: released buffer");
     auto value = torchlean::share(*buffer->tensor);
+    return buffer->format ? torchlean::encoded(value, buffer->format, buffer->width)
+                          : torchlean::box(value);
+  });
+}
+
+// A buffer with storage of its own (ATen `clone`), never shared with `reference`'s, so that holding
+// it keeps no other allocation, such as a replay's, alive.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_clone(b_lean_obj_arg reference) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_clone, reference);
+  return torchlean::invoke([&] {
+    auto* buffer = torchlean_cuda_buffer_unbox(reference);
+    TORCHLEAN_CHECK(buffer->tensor.has_value(), "clone: released buffer");
+    auto value = torchlean::aten<"clone">(*buffer->tensor);
     return buffer->format ? torchlean::encoded(value, buffer->format, buffer->width)
                           : torchlean::box(value);
   });

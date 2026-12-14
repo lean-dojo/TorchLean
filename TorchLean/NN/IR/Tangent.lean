@@ -42,15 +42,26 @@ The rules, `x` the input, `y` the node's value and `dx` the input's tangent:
 | `sin`, `cos` | `cos x * dx`, `-sin x * dx` |
 | `tanh` | `(1 - y ^ 2) * dx` |
 | `sigmoid` | `(1/4 - (y - 1/2) ^ 2) * dx` |
-| `silu` | `(sigmoid x + x * (1/4 - (sigmoid x - 1/2) ^ 2)) * dx`, `dx` at `+∞`, `-0 * dx` at `-∞` |
+| `silu` | `(sigmoid x + x * (1/4 - (sigmoid x - 1/2) ^ 2)) * dx`, a NaN at `±∞` (`siluDeriv`) |
 | `relu` | `select (x > 0) 1 0 * dx` |
 | `select` | `select c dx₁ dx₂` |
 | `linear` | `W dx` with a zero bias, plus `dW x + db` where the parameters vary, at any prefix |
+| `conv` | the convolution of `dx` with a zero bias, plus that of `x` by `dW` and `db` |
+| `abs` | `sign x * dx` |
+| `softplus` (smooth tail) | `sigmoid (x * beta) * dx` at the frozen `beta` |
+| `gelu` (tanh) | `((1 + tanh u) + x (1 - (tanh u) ^ 2) u') / 2 * dx` (below) |
 | `matmul` | `dA B + A dB` |
-| `reshape`, `permute`, `broadcast`, `slice`, `flip` | the same operator on the tangent |
+| `reshape`, `permute`, `broadcast`, `slice`, `flip`, `indexAt` | the same operator on the tangent |
 | `cumsum`, `reduce` (sums), `mean`, `scale`, `cat` | the same operator on the tangents |
 | `detach` | zero |
 | `straightThrough` | the tangent of the first input, a surrogate |
+
+The `abs` rule is the op table's JVP. The `softplus` rule differs from it at `beta = 0`, where it
+is `dx / 2` and the op table's JVP `0`. The `gelu` rule, with `u = β (x + κ x³)` and
+`u' = β (1 + 3κ x²)`, `3κ` rounded once, is the derivative of `Activation.geluTanh` at finite `x`
+and a NaN at `±∞`, where `Activation.geluTanhDeriv` drops its second term and gives `1` and `+0`;
+both read `x` and not the node's value. The linear tail of `softplus` and the exact `gelu` have no
+rule.
 
 The `relu` rule is the op table's JVP `Activation.reluDeriv x * dx`: where `x` is not positive a
 negative `dx` gives `-0` and an infinite one a NaN. The `exp`, `tanh`, `sigmoid` and `silu` rules
@@ -94,10 +105,10 @@ op table's JVP term `-(Context.mulDivSquare dx₂ x₁ 1 x₂)` but for the sign
 zero. There a product of a zero tangent, `0 * 1 / x₂` or `x₁ * 0 / x₂`, is a NaN, and so is the
 term, where the op table's JVP can be infinite: at `(x₁, x₂, dx₂) = (∞, 1, 1)` and `(1, 0, 1)` it
 is `-∞`. `abs`, `gt` and `select` nodes can take the factors in `Context.mulDivSquare`'s order, as
-`TorchLean.CUDA.LibTorch.Buffer.mulDivSquare` does in binary16, but `Op.gt` has no CUDA entry, so
-the term is one `mulDivTangent` node, which the LibTorch backend computes on the host in every
-dtype (`TorchLean.CUDA.LibTorch.Buffer.mulDivTangent`): a tangent graph with a division leaves the
-device there.
+`TorchLean.CUDA.LibTorch.Buffer.mulDivSquare` does in binary16 (the CUDA tape runs `Op.gt` on the
+device and keeps its mask as a node); the term is one `mulDivTangent` node, which the LibTorch
+backend computes on the device for a native dtype and on the host for a configured format
+(`TorchLean.CUDA.LibTorch.Buffer.mulDivTangent`).
 
 A rule reads only its node's inputs, its value and its inputs' tangents. An input at a port that is
 not a value port (frozen, detached, Boolean, index, integer) carries no tangent, and a node whose
@@ -286,15 +297,9 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
         let (st, g) := st.op (Op.sigmoid (s := s)) [x]
         let (st, slope) := st.sigmoidSlope s g
         let (st, t) := st.op (Op.mul (s := s)) [x, slope]
+        -- `sigmoid x + x * sigmoid' x` at every input, as `Activation.siluDeriv` takes its formula
+        -- everywhere: at `±∞` the product is `∞ · 0`, a NaN, as in reverse mode.
         let (st, slope) := st.op (Op.add (s := s)) [g, t]
-        -- `Activation.siluDeriv`'s limits at `±∞`, where `x * slope` is a NaN.
-        let (st, inf) := st.op (Op.isInf (s := s)) [x]
-        let (st, zeros) := st.fill s 0
-        let (st, positive) := st.op (Op.gt (s := s)) [x, zeros]
-        let (st, one) := st.fill s 1
-        let (st, negZero) := st.fill s (-0)
-        let (st, limit) := st.op (Op.select (s := s)) [positive, one, negZero]
-        let (st, slope) := st.op (Op.select (s := s)) [inf, limit, slope]
         pure (st.scaleBy s slope d)
     | ⟨_, _, .relu (s := s)⟩, [x], [some d] =>
         let (st, zeros) := st.fill s 0
@@ -319,6 +324,51 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
             some1 (st.op (Op.linear (lead := lead) (inDim := n) (outDim := m)) [w, zero, d])
           | none => (st, none)
         pure (st.add (lead ++ [m]) t₁ t₂)
+    | ⟨_, _, .conv ..⟩, [w, _, x], [dw, dc, dx] =>
+        let shape (i : Nat) := ((o.1[i]?).map (·.shape)).getD .scalar
+        let out := (o.2.1.head?.map (·.shape)).getD .scalar
+        let (st, t₁) := match dw, dc with
+          | none, none => (st, none)
+          | _, _ =>
+            let (st, a) := st.orZero (shape 0) dw
+            let (st, b) := st.orZero (shape 1) dc
+            some1 (st.apply o [a, b, x])
+        let (st, t₂) := match dx with
+          | some d =>
+            let (st, zero) := st.fill (shape 1) 0
+            some1 (st.apply o [w, zero, d])
+          | none => (st, none)
+        pure (st.add out t₁ t₂)
+    | ⟨_, _, .abs (s := s)⟩, [x], [some d] =>
+        let (st, g) := st.op (Op.sign (s := s)) [x]
+        pure (st.scaleBy s g d)
+    | ⟨_, _, .softplus (s := s) .smooth⟩, [x, beta], [some d, _] =>
+        let (st, scaled) := st.op (Op.scale (s := s)) [x, beta]
+        let (st, g) := st.op (Op.sigmoid (s := s)) [scaled]
+        pure (st.scaleBy s g d)
+    | ⟨_, _, .gelu (s := s) .tanh⟩, [x], [some d] =>
+        let (st, square) := st.op (Op.square (s := s)) [x]
+        let (st, cube) := st.op (Op.mul (s := s)) [square, x]
+        let (st, kappa) := st.fill s Activation.geluKappa
+        let (st, beta) := st.fill s Activation.geluBeta
+        let (st, kc) := st.op (Op.mul (s := s)) [kappa, cube]
+        let (st, sum) := st.op (Op.add (s := s)) [x, kc]
+        let (st, u) := st.op (Op.mul (s := s)) [beta, sum]
+        let (st, t) := st.op (Op.tanh (s := s)) [u]
+        let (st, one) := st.fill s 1
+        let (st, gate) := st.op (Op.add (s := s)) [one, t]
+        let (st, t2) := st.op (Op.square (s := s)) [t]
+        let (st, sech) := st.op (Op.sub (s := s)) [one, t2]
+        let (st, threeKappa) := st.fill s ((134145 / 1000000 : Rat) : α)
+        let (st, k2) := st.op (Op.mul (s := s)) [threeKappa, square]
+        let (st, k2one) := st.op (Op.add (s := s)) [one, k2]
+        let (st, du) := st.op (Op.mul (s := s)) [beta, k2one]
+        let (st, xs) := st.op (Op.mul (s := s)) [x, sech]
+        let (st, correction) := st.op (Op.mul (s := s)) [xs, du]
+        let (st, total) := st.op (Op.add (s := s)) [gate, correction]
+        let (st, half) := st.fill s ((1 / 2 : Rat) : α)
+        let (st, slope) := st.op (Op.mul (s := s)) [half, total]
+        pure (st.scaleBy s slope d)
     | ⟨_, _, .matmul ..⟩, [a, b], [da, db] =>
         let out := (o.2.1.head?.map (·.shape)).getD .scalar
         let (st, t₁) := match da with
@@ -331,7 +381,8 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
     | ⟨_, _, .reduce .sum ..⟩, _, [some d] | ⟨_, _, .mean ..⟩, _, [some d]
     | ⟨_, _, .reshape _⟩, _, [some d] | ⟨_, _, .permute ..⟩, _, [some d]
     | ⟨_, _, .broadcast ..⟩, _, [some d] | ⟨_, _, .slice ..⟩, _, [some d]
-    | ⟨_, _, .flip _⟩, _, [some d] | ⟨_, _, .cumsum ..⟩, _, [some d] =>
+    | ⟨_, _, .flip _⟩, _, [some d] | ⟨_, _, .cumsum ..⟩, _, [some d]
+    | ⟨_, _, .indexAt ..⟩, _, [some d] =>
         pure (some1 (st.apply o [d]))
     | ⟨_, _, .scale⟩, [_, k], [some d, _] => pure (some1 (st.apply o [d, k]))
     | ⟨_, _, .cat ..⟩, _, ds =>
@@ -343,7 +394,7 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
     | ⟨_, _, .mulDivJet (s := s) k hk⟩, xs, ds =>
         let (st, ts) := st.orZeros s ds
         pure (some1 (st.op (Op.mulDivJet (s := s) (k + 1) (Nat.le_succ_of_le hk)) (xs ++ ts)))
-    | _, _, _ => throw s!"tangent: no forward-mode rule for {(Op.encode o).tag}"
+    | _, _, _ => throw s!"tangent: no forward-mode rule for {o.2.2.tag}"
 
 /-- Append the tangent of node `j` of `G` to `st`: `seed j`, or zero at an input or a constant,
 or the rule of its operator on the tangents of its inputs. -/

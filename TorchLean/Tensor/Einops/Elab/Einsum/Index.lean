@@ -510,12 +510,113 @@ def certifyNativeIndex (proposition : Expr) : TermElabM Expr := do
     "that native einsum index arithmetic equals its natural-number reference"
     proposition tactic (clearContext := true)
 
+/-- The value of a closed `Nat` term: a literal, literal arithmetic, or a term that reduces to a
+literal, such as `Shape.size [2, 3]`. -/
+def closedNatValue? (term : Expr) : MetaM (Option Nat) := do
+  let term ← instantiateMVars term
+  if term.hasFVar || term.hasMVar then return none
+  if let some value ← evalNat term then return some value
+  getNatValue? (← withTransparency .all <| whnf term)
+
+/-- The facts `term < b` with a literal `b` among the hypotheses `assumptions`, each with a proof
+typed `term < b`: a hypothesis `term < c` or `term ≤ c` with a closed `c`. -/
+def strictBoundFacts (assumptions : Array Expr) : MetaM (Array (Expr × Expr × Nat)) := do
+  let mut facts := #[]
+  for assumption in assumptions do
+    let type ← whnfR (← instantiateMVars (← inferType assumption))
+    let args := type.getAppArgs
+    unless (type.isAppOfArity ``LT.lt 4 || type.isAppOfArity ``LE.le 4) &&
+        args[0]!.consumeMData.isConstOf ``Nat do
+      continue
+    let some bound ← closedNatValue? args[3]! | continue
+    let term := args[2]!.consumeMData
+    if type.isAppOfArity ``LT.lt 4 then
+      facts := facts.push (term, ← mkExpectedTypeHint assumption (← mkLT term (mkNatLit bound)),
+        bound)
+    else
+      let proof ← mkAppM ``Nat.lt_succ_of_le #[assumption]
+      facts := facts.push
+        (term, ← mkExpectedTypeHint proof (← mkLT term (mkNatLit (bound + 1))), bound + 1)
+  return facts
+
+/-- A literal `b` with a proof of `value < b`, from the structure of `value`: a literal `c` is
+below `c + 1`; `x % m` is below `m` (or below `x`'s bound); `x / d` is below `⌈b / d⌉` for a
+bound `b` of `x`; `x + y` and `x * y` are below the sum and the product of their operands' bounds;
+`x - y` is below `x`'s bound; `Fin.val i` is below `i`'s type bound; any other term is below the
+bound of one of `facts` (`strictBoundFacts`). `none` when some atom has no bound or a modulus or
+divisor is not a positive literal. Every arithmetic side fact is checked by evaluation, so the
+proof grows with `value` and needs no search. -/
+partial def natStrictBound? (facts : Array (Expr × Expr × Nat)) (value : Expr) :
+    MetaM (Option (Nat × Expr)) := do
+  let value := value.consumeMData
+  let typed (proof : Expr) (bound : Nat) : MetaM (Option (Nat × Expr)) := do
+    return some (bound, ← mkExpectedTypeHint proof (← mkLT value (mkNatLit bound)))
+  if let some literal ← getNatValue? value then
+    return ← typed (← mkAppM ``Nat.lt_succ_self #[mkNatLit literal]) (literal + 1)
+  for (term, proof, bound) in facts do
+    if term == value then return some (bound, proof)
+  if value.isAppOfArity ``Fin.val 2 then
+    if let some bound ← closedNatValue? value.appFn!.appArg! then
+      return ← typed (← mkAppM ``Fin.isLt #[value.appArg!]) bound
+  if let some (left, right) := natOperationOperands? ``Nat.add ``HAdd.hAdd value then
+    let some (leftBound, hLeft) ← natStrictBound? facts left | return none
+    let some (rightBound, hRight) ← natStrictBound? facts right | return none
+    return ← typed (← mkAppM ``Nat.add_lt_add #[hLeft, hRight]) (leftBound + rightBound)
+  if let some (left, right) := natOperationOperands? ``Nat.mul ``HMul.hMul value then
+    let some (leftBound, hLeft) ← natStrictBound? facts left | return none
+    let some (rightBound, hRight) ← natStrictBound? facts right | return none
+    return ← typed (← mkAppM ``Nat.mul_lt_mul_of_lt_of_lt #[hLeft, hRight])
+      (leftBound * rightBound)
+  if let some (left, right) := natOperationOperands? ``Nat.sub ``HSub.hSub value then
+    let some (leftBound, hLeft) ← natStrictBound? facts left | return none
+    return ← typed (← mkAppM ``Nat.lt_of_le_of_lt #[← mkAppM ``Nat.sub_le #[left, right], hLeft])
+      leftBound
+  if let some (left, right) := natOperationOperands? ``Nat.mod ``HMod.hMod value then
+    if let some (leftBound, hLeft) ← natStrictBound? facts left then
+      if let some modulus ← getNatValue? right then
+        if modulus == 0 || leftBound ≤ modulus then
+          return ← typed
+            (← mkAppM ``Nat.lt_of_le_of_lt #[← mkAppM ``Nat.mod_le #[left, right], hLeft])
+            leftBound
+    let some modulus ← getNatValue? right | return none
+    if modulus == 0 then return none
+    let positive ← mkDecideProof (← mkLT (mkNatLit 0) right)
+    return ← typed (← mkAppM ``Nat.mod_lt #[left, positive]) modulus
+  if let some (left, right) := natOperationOperands? ``Nat.div ``HDiv.hDiv value then
+    let some divisor ← getNatValue? right | return none
+    if divisor == 0 then return none
+    let some (leftBound, hLeft) ← natStrictBound? facts left | return none
+    let quotient := (leftBound + divisor - 1) / divisor
+    let covered ← mkDecideProof (← mkLE (mkNatLit leftBound) (← mkMul right (mkNatLit quotient)))
+    let hProduct ← mkAppM ``Nat.lt_of_lt_of_le #[hLeft, covered]
+    return ← typed (← mkAppOptM ``Nat.div_lt_of_lt_mul
+      #[some left, some right, some (mkNatLit quotient), some hProduct]) quotient
+  return none
+
+/-- A proof of `value < USize.size` from `natStrictBound?` and `USize.le_size`, when the bound it
+finds is at most `2 ^ 32`. -/
+def nativeStrictBound? (value : Expr) (assumptions : Array Expr) : MetaM (Option Expr) := do
+  let some (bound, hValue) ← natStrictBound? (← strictBoundFacts assumptions) value
+    | return none
+  let portable := (← inferType (mkConst ``USize.le_size)).getAppArgs[2]!
+  unless bound ≤ 2 ^ 32 do return none
+  let fits ← mkDecideProof (← mkLE (mkNatLit bound) portable)
+  let proof ← mkAppM ``Nat.lt_of_lt_of_le
+    #[hValue, ← mkAppM ``Nat.le_trans #[fits, mkConst ``USize.le_size]]
+  mkExpectedTypeHint proof (← mkLT value (mkConst ``USize.size))
+
 /--
 Certify that one generated addition or multiplication remains below the
 native word modulus under explicit loop-index hypotheses.
+
+The proof is first read off the structure of `value` (`nativeStrictBound?`), which costs time
+linear in `value` whatever the number of digits a mixed-radix index has. Only when an atom has no
+literal bound does `omega` run, with every assumption in context.
 -/
 def certifyNativeIntermediateBound
     (value : Expr) (assumptions : Array Expr) : TermElabM Expr := do
+  if let some proof ← nativeStrictBound? value assumptions then
+    return proof
   let mut proposition ← mkLT value (mkConst ``USize.size)
   for assumption in assumptions.reverse do
     proposition ← mkArrow (← inferType assumption) proposition

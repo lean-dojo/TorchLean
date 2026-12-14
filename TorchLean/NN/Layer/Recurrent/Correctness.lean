@@ -17,12 +17,13 @@ public import TorchLean.NN.Ops.Tensor
 
 At the pure interpreter `Ops Id α`, for every scalar with `Storage` and `Context`, the affine layer
 `linear` returns `Linear.batchForward` at every leading shape, and the cells `rnnCell`, `lstmCell`
-and `gruCell` return the values of the Spec cells `TorchLean.RNN.cell`, `LSTM.cell`,
-`GRU.ResetBefore.cell` and `GRU.cell`. `Recurrent.scan` returns the stacked outputs
-and the final state of `Sequence.mapAccum`, and `mapBatch f` returns `f` on every row, stacked,
-with empty sequences included in both. The sequence specs are therefore the cells run by
-`Recurrent.scan`. These are equalities of returned values and say nothing about
-the operations an interpreter records.
+and `gruCell` at the empty leading shape (`lead := []`, one sequence) return the values of the Spec
+cells `TorchLean.RNN.cell`, `LSTM.cell`, `GRU.ResetBefore.cell` and `GRU.cell`. `Recurrent.scan`
+returns the stacked outputs and the final state of `Sequence.mapAccum`, and `mapBatch f` returns
+`f` on every row, stacked, with empty sequences included in both. The sequence specs are therefore
+the cells run by `Recurrent.scan` over one sequence. The cells at a nonempty leading shape, which
+batched training runs (`Sequential.batchRecurrent`), have no theorem here. These are equalities of
+returned values and say nothing about the operations an interpreter records.
 -/
 
 public section
@@ -201,6 +202,42 @@ theorem Ops.mapBatch_eq {n : Nat} {σ τ : Shape} (f : Tensor α σ → Tensor �
         simp only at hi ⊢
         omega
 
+/-- Under the pure interpreter `splitBatch` returns the rows of its input. -/
+theorem Ops.splitBatch_eq {n : Nat} {σ : Shape} (inputs : Tensor α (Shape.dim n σ)) :
+    splitBatch (m := Id) (α := α) inputs =
+      ⟨Array.ofFn fun t => Tensor.unstack inputs t, Array.size_ofFn⟩ := by
+  unfold splitBatch
+  induction n using Nat.strong_induction_on with
+  | _ n ih =>
+    match n, inputs, ih with
+    | 0, _, _ =>
+      rw [TorchLean.splitBatch.eq_1]
+      exact Subtype.ext (by simp [nn.Layer.id_pure])
+    | 1, inputs, _ =>
+      rw [TorchLean.splitBatch.eq_2]
+      simp only [nn.Layer.id_bind, nn.Layer.id_pure]
+      refine Subtype.ext (Array.ext (by simp) fun i hi _ => ?_)
+      obtain rfl : i = 0 := by simp at hi; omega
+      rw [Array.getElem_ofFn]
+      exact (nn.Layer.unstack_reshape_one _ (Nat.one_mul _).symm).symm
+    | k + 2, inputs, ih =>
+      rw [TorchLean.splitBatch.eq_3]
+      simp only [nn.Layer.id_bind, nn.Layer.id_pure]
+      rw [ih ((k + 2) / 2) (by omega), ih (k + 2 - (k + 2) / 2) (by omega)]
+      refine Subtype.ext (Array.ext (by simp; omega) fun i hi _ => ?_)
+      rw [Array.getElem_append, Array.getElem_ofFn]
+      split_ifs with hl
+      · rw [Array.getElem_ofFn]
+        erw [nn.Layer.unstack_slice_zero _ _ _ (by omega) (Shape.slice_singleton _ _ _ _)]
+        congr 1
+        exact Fin.ext (Nat.zero_add _)
+      · rw [Array.getElem_ofFn]
+        erw [nn.Layer.unstack_slice_zero _ _ _ (by omega) (Shape.slice_singleton _ _ _ _)]
+        congr 1
+        apply Fin.ext
+        simp only [Array.size_ofFn] at hl ⊢
+        omega
+
 /-! ## Cells -/
 
 /-- At every leading shape and in both modes, under the pure interpreter the affine layer is
@@ -213,22 +250,24 @@ theorem nn.Layer.linear_eq {inputWidth outputWidth : Nat} {batchShape : Shape}
       Linear.batchForward batchShape layer x := by
   cases batchShape <;> rfl
 
-/-- Under the pure interpreter the RNN cell is `RNN.cell`. -/
+/-- Under the pure interpreter the RNN cell at one sequence (`lead := []`) is `RNN.cell`. -/
 theorem nn.Layer.rnnCell_eq {inputWidth hiddenWidth : Nat}
     (cell : Linear α (inputWidth + hiddenWidth) hiddenWidth)
     (input : Tensor α [inputWidth])
     (previous : Tensor α [hiddenWidth]) :
-    rnnCell (m := Id) (.cons cell.weight (.cons cell.bias .nil) : TensorPack α _) input previous =
+    rnnCell (m := Id) (lead := []) (.cons cell.weight (.cons cell.bias .nil) : TensorPack α _)
+        input previous =
       RNN.cell cell input previous := by
   simp only [RNN.cell]
   rw [← Op.cat_parts_two]
   rfl
 
-/-- Under the pure interpreter the LSTM cell is `LSTM.cell`, in both state components. -/
+/-- Under the pure interpreter the LSTM cell at one sequence (`lead := []`) is `LSTM.cell`, in both
+state components. -/
 theorem nn.Layer.lstmCell_eq {inputWidth hiddenWidth : Nat}
     (cell : LSTM α inputWidth hiddenWidth) (input : Tensor α [inputWidth])
     (previous : LSTM.State α hiddenWidth) :
-    lstmCell (m := Id)
+    lstmCell (m := Id) (lead := [])
         (.cons cell.forgetGate.weight (.cons cell.forgetGate.bias
           (.cons cell.inputGate.weight (.cons cell.inputGate.bias (.cons cell.candidate.weight
             (.cons cell.candidate.bias (.cons cell.outputGate.weight (.cons cell.outputGate.bias
@@ -240,12 +279,12 @@ theorem nn.Layer.lstmCell_eq {inputWidth hiddenWidth : Nat}
   rw [← Op.cat_parts_two]
   rfl
 
-/-- Under the pure interpreter the reset-before GRU cell is `GRU.ResetBefore.cell`, whose
-complement gate is `sigmoid (-updatePre)`. -/
+/-- Under the pure interpreter the reset-before GRU cell at one sequence (`lead := []`) is
+`GRU.ResetBefore.cell`, whose complement gate is `sigmoid (-updatePre)`. -/
 theorem nn.Layer.gruCell_resetBefore_eq {inputWidth hiddenWidth : Nat}
     (cell : GRU.ResetBefore α inputWidth hiddenWidth) (input : Tensor α [inputWidth])
     (previous : Tensor α [hiddenWidth]) :
-    gruCell (m := Id) .resetBefore
+    gruCell (m := Id) .resetBefore (lead := [])
         (.cons cell.reset.weight (.cons cell.reset.bias
           (.cons cell.update.weight (.cons cell.update.bias (.cons cell.candidate.weight
             (.cons cell.candidate.bias .nil))))) : TensorPack α _)
@@ -255,12 +294,12 @@ theorem nn.Layer.gruCell_resetBefore_eq {inputWidth hiddenWidth : Nat}
   rw [← Op.cat_parts_two, ← Op.cat_parts_two]
   rfl
 
-/-- Under the pure interpreter the reset-after GRU cell is `GRU.cell`, with the
-recurrent candidate bias inside the reset product. -/
+/-- Under the pure interpreter the reset-after GRU cell at one sequence (`lead := []`) is
+`GRU.cell`, with the recurrent candidate bias inside the reset product. -/
 theorem nn.Layer.gruCell_resetAfter_eq {inputWidth hiddenWidth : Nat}
     (cell : GRU α inputWidth hiddenWidth) (input : Tensor α [inputWidth])
     (previous : Tensor α [hiddenWidth]) :
-    gruCell (m := Id) .resetAfter
+    gruCell (m := Id) .resetAfter (lead := [])
         (.cons cell.inputWeight (.cons cell.hiddenWeight (.cons cell.inputBias
           (.cons cell.hiddenBias .nil))) : TensorPack α _)
         input previous =
@@ -378,11 +417,10 @@ theorem scan_eq_mapAccum {State : Type} {length : Nat} {σ τ : Shape}
         step (Tensor.unstack inputs t) state
       (Tensor.stackLeading result.2.getScalar, result.1) := by
   unfold scan
-  convert nn.Layer.scanRows_eq_mapAccum (α := α) initial
-    (fun t state => step (Tensor.unstack inputs t) state) using 2
-  funext t state
-  simp only [nn.Layer.id_bind]
-  erw [apply_indexAt_zero]
+  rw [Ops.splitBatch_eq]
+  simp only [nn.Layer.id_bind, Tensor.readArray_ofFn]
+  exact nn.Layer.scanRows_eq_mapAccum (α := α) initial
+    (fun t state => step (Tensor.unstack inputs t) state)
 
 omit [Context α] in
 private theorem mapAccumLoop_map {S S' R : Type} (f : S → S') {n : Nat}
@@ -403,13 +441,13 @@ private theorem mapAccumLoop_map {S S' R : Type} (f : S → S') {n : Nat}
     · simp only [hlt, ↓reduceDIte]
   termination_by i => n - i
 
-/-- Under the pure interpreter, `Recurrent.scan` with the RNN cell is `RNN.sequence`: the
-stacked hidden states and the final hidden state. -/
+/-- Under the pure interpreter, `Recurrent.scan` with the RNN cell of one sequence (`lead := []`) is
+`RNN.sequence`: the stacked hidden states and the final hidden state. -/
 theorem scan_rnnCell {length inputWidth hiddenWidth : Nat}
     (cell : Linear α (inputWidth + hiddenWidth) hiddenWidth)
     (inputs : Tensor α [length, inputWidth]) (initial : Tensor α [hiddenWidth]) :
     scan (m := Id) (α := α) (fun input previous =>
-        let next := rnnCell (m := Id)
+        let next := rnnCell (m := Id) (lead := [])
           (.cons cell.weight (.cons cell.bias .nil) : TensorPack α _) input previous
         (next, next)) initial inputs =
       RNN.sequence cell inputs initial := by
@@ -417,13 +455,14 @@ theorem scan_rnnCell {length inputWidth hiddenWidth : Nat}
   simp only [nn.Layer.rnnCell_eq]
   rfl
 
-/-- Under the pure interpreter, `Recurrent.scan` with the reset-before GRU cell is
-`GRU.ResetBefore.sequence`: the stacked hidden states and the final hidden state. -/
+/-- Under the pure interpreter, `Recurrent.scan` with the reset-before GRU cell of one sequence
+(`lead := []`) is `GRU.ResetBefore.sequence`: the stacked hidden states and the final hidden
+state. -/
 theorem scan_gruCell_resetBefore {length inputWidth hiddenWidth : Nat}
     (cell : GRU.ResetBefore α inputWidth hiddenWidth) (inputs : Tensor α [length, inputWidth])
     (initial : Tensor α [hiddenWidth]) :
     scan (m := Id) (α := α) (fun input previous =>
-        let next := gruCell (m := Id) .resetBefore
+        let next := gruCell (m := Id) .resetBefore (lead := [])
           (.cons cell.reset.weight (.cons cell.reset.bias
             (.cons cell.update.weight (.cons cell.update.bias (.cons cell.candidate.weight
               (.cons cell.candidate.bias .nil))))) : TensorPack α _)
@@ -434,13 +473,13 @@ theorem scan_gruCell_resetBefore {length inputWidth hiddenWidth : Nat}
   simp only [nn.Layer.gruCell_resetBefore_eq]
   rfl
 
-/-- Under the pure interpreter, `Recurrent.scan` with the reset-after GRU cell is
-`GRU.sequence`: the stacked hidden states and the final hidden state. -/
+/-- Under the pure interpreter, `Recurrent.scan` with the reset-after GRU cell of one sequence
+(`lead := []`) is `GRU.sequence`: the stacked hidden states and the final hidden state. -/
 theorem scan_gruCell_resetAfter {length inputWidth hiddenWidth : Nat}
     (cell : GRU α inputWidth hiddenWidth)
     (inputs : Tensor α [length, inputWidth]) (initial : Tensor α [hiddenWidth]) :
     scan (m := Id) (α := α) (fun input previous =>
-        let next := gruCell (m := Id) .resetAfter
+        let next := gruCell (m := Id) .resetAfter (lead := [])
           (.cons cell.inputWeight (.cons cell.hiddenWeight (.cons cell.inputBias
             (.cons cell.hiddenBias .nil))) : TensorPack α _)
           input previous
@@ -450,13 +489,14 @@ theorem scan_gruCell_resetAfter {length inputWidth hiddenWidth : Nat}
   simp only [nn.Layer.gruCell_resetAfter_eq]
   rfl
 
-/-- Running the LSTM cell with `Recurrent.scan` gives `LSTM.sequence`: the stacked hidden
-states, and the final hidden and cell states. -/
+/-- Running the LSTM cell of one sequence (`lead := []`) with `Recurrent.scan` gives
+`LSTM.sequence`: the stacked hidden states, and the final hidden and cell states. -/
 theorem scan_lstmCell {length inputWidth hiddenWidth : Nat}
     (cell : LSTM α inputWidth hiddenWidth) (inputs : Tensor α [length, inputWidth])
     (initial : LSTM.State α hiddenWidth) :
-    scan (m := Id) (α := α) (fun input previous =>
-        let next := lstmCell (m := Id)
+    scan (m := Id) (α := α) (fun input
+        (previous : Ref (m := Id) (α := α) [hiddenWidth] × Ref (m := Id) (α := α) [hiddenWidth]) =>
+        let next := lstmCell (m := Id) (lead := [])
           (.cons cell.forgetGate.weight (.cons cell.forgetGate.bias
             (.cons cell.inputGate.weight (.cons cell.inputGate.bias (.cons cell.candidate.weight
               (.cons cell.candidate.bias (.cons cell.outputGate.weight (.cons cell.outputGate.bias
@@ -473,14 +513,14 @@ theorem scan_lstmCell {length inputWidth hiddenWidth : Nat}
       let state := LSTM.cell cell (Tensor.unstack inputs t) previous
       (state, state.hidden))
     (fun t previous =>
-      let next := lstmCell (m := Id)
+      let next := lstmCell (m := Id) (lead := [])
         (.cons cell.forgetGate.weight (.cons cell.forgetGate.bias
           (.cons cell.inputGate.weight (.cons cell.inputGate.bias (.cons cell.candidate.weight
             (.cons cell.candidate.bias (.cons cell.outputGate.weight (.cons cell.outputGate.bias
               .nil))))))) : TensorPack α _)
         (Tensor.unstack inputs t) previous
       (next, next.1))
-    (fun t previous => by simp only [nn.Layer.lstmCell_eq]) 0 (Nat.zero_le length) initial
+    (fun t previous => by erw [nn.Layer.lstmCell_eq]) 0 (Nat.zero_le length) initial
     #[] rfl
   simp only [Sequence.mapAccum, Bool.cond_false, LSTM.sequence, Sequence.scan, h]
 

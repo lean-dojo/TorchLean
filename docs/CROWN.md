@@ -45,7 +45,12 @@ operand, the scaled coefficient passes to the other operand. Otherwise a term wh
 one sign is replaced by a McCormick plane of the operand boxes (Shi et al. 2020, after McCormick
 1976): the lower plane `ly·x + lx·y - lx·ly` or the upper plane `uy·x + lx·y - lx·uy`, chosen by
 direction and sign. A term whose coefficient interval contains both signs is bounded by the product
-of the operand boxes. The backward rules relax no activation. A ReLU, a layer norm, a softmax, a
+of the operand boxes. A ReLU term `relu(x)` with `x ∈ [l, u]` passes its coefficient to `x` when
+`l ≥ 0` and adds nothing when `u ≤ 0`. Otherwise a coefficient of one sign takes, by direction and
+sign, the chord `s x + t` above ReLU, with `s = u / (u - l)` and the bias `t` that keeps the line on
+or above ReLU at `l` and at `u`, rounded up (`ReLU.chordUpper`), or the line `α x` below it, with
+CROWN's adaptive slope `α`, `1` when `u > -l` and `0` otherwise (Zhang et al. 2018, Sec. 3.2). A
+coefficient interval with both signs bounds the term by `[0, u]`. A layer norm, a softmax, a
 constant and every other operator without a coefficient rule, apart from those that end the sweep
 (gather, scatter, pad, flip, contraction, log-softmax, the cumulative and sorting operators and
 custom operators), discharge their coefficient against the node's interval box: the term `λ_jᵀ v_j`
@@ -334,15 +339,16 @@ and tanh by `[-1, 1]`, their global codomain bounds.
 ### The backward pass and the soundness theorems
 
 `Op.outputBoxCROWN?` runs the backward pass on every backend. At a node without a coefficient
-rule, such as ReLU, layer norm, softmax or MSE loss, the pass bounds its active objective against
+rule, such as layer norm, softmax or MSE loss, the pass bounds its active objective against
 the node's IBP box and propagates no coefficients to the parents. Binary products take their
-McCormick planes. A CROWN result need not tighten IBP. The soundness theorems of the passes are in
-`Op/`: `Op.Directed.encloses_of_run` for interval propagation at any scalar with lawful
-endpoint operations, `CROWN.BoundRun.outputBox_encloses_of_run` and its siblings for the backward
-queries, and `Op.Alpha.encloses_of_run` for the forward α-CROWN pass at `ℝ`. Each holds on a
-successful real run of the graph.
+McCormick planes and ReLU its CROWN lines. A CROWN result need not tighten IBP. The soundness
+theorems of the passes are in `Op/`: `Op.Directed.encloses_of_run` for interval propagation at any
+scalar with lawful endpoint operations, `CROWN.BoundRun.outputBox_encloses_of_run` and its siblings
+for the backward queries, and `Op.Alpha.encloses_of_run` for the forward α-CROWN pass at `ℝ`. Each
+holds on a successful real run of the graph.
 
-The backward sweep uses no per-neuron ReLU slopes, since the α slopes belong to the forward pass.
+The backward sweep takes no supplied ReLU slopes: its lower line has CROWN's adaptive slope, and the
+supplied α slopes belong to the forward pass.
 Relating a rounded result to a separate native execution also needs the finite-precision bridge
 of [`TorchLean/Verify/RuntimeApprox`](../TorchLean/Verify/RuntimeApprox/README.md).
 
@@ -466,11 +472,12 @@ every verdict and the path it uses.
   pass (`Op.backwardObjective?`, `Op.affineBounds?`, `Op.nodeBounds?`, `Op.outputBoxCROWN?`,
   `Op.backwardObjectiveBox?`) runs a lower and an upper sweep of interval coefficients from an
   objective to the input. Products of two bounded operands (`mul`, `matmul`, `scaledMatmul`) take
-  McCormick planes, and a convolution with constant kernel and bias takes the transposed
-  convolution. Each direction keeps the form of the shared rules alone when that is tighter on the
-  input's box. `Op.affineBounds?` takes a matrix objective at a node. `Op.crownBoxes` is full CROWN
-  on it (each node's box within its affine bounds on the input box), and `Op.runCROWN` reads every
-  node's affine bounds over those boxes, per row the tighter of the query's and the box's constant
+  McCormick planes, a ReLU takes CROWN's chord above and its adaptive line below (`Op.reluTerm`),
+  and a convolution with constant kernel and bias takes the transposed convolution. Each
+  direction keeps the form of the shared rules alone when that is tighter on the input's box.
+  `Op.affineBounds?` takes a matrix objective at a node. `Op.crownBoxes` is full CROWN on it (each
+  node's box within its affine bounds on the input box), and `Op.runCROWN` reads every node's
+  affine bounds over those boxes, per row the tighter of the query's and the box's constant
   forms. Every box a wrapper returns is met with its node's interval box (`Op.meetWith`, through
   the one intersection `FlatBox.combine .meet`), and an objective's box with the objective
   evaluated on that box; a disjoint meet is an error. There is no whole-graph check. On an
@@ -500,8 +507,9 @@ every verdict and the path it uses.
   (`CROWN.Op.affineRule_sound`, and at a convolution the transposed convolution rounded outward
   encloses the real adjoint, `CROWN.Op.convBackward?_sound`), so a sweep of them bounds the
   objective at the input's coordinates from below and above (`CROWN.Op.sweep_encloses`). The
-  McCormick product rules are sound in their direction (`CROWN.Op.backwardRule_sound`), so a product
-  sweep of direction `dir` bounds the objective in that direction (`CROWN.Op.sweep_bound`). The
+  McCormick product rules and the ReLU lines are sound in their direction
+  (`CROWN.Op.backwardRule_sound`, with `CROWN.Op.reluTerm_sound` and `CROWN.ReLU.chordUpper_sound`),
+  so a sweep of direction `dir` bounds the objective in that direction (`CROWN.Op.sweep_bound`). The
   queries `Op.backwardObjective?`, `Op.affineBounds?`, `Op.nodeBounds?`, `Op.backwardObjectiveBox?`
   and `Op.outputBoxCROWN?` enclose what they bound (`CROWN.BoundRun.outputBox_encloses` and its
   siblings). `FlatBox/Backward/Real.lean` holds the lemmas they use about the coefficient state

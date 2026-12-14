@@ -677,9 +677,9 @@ the proof that the coordinate exists is discharged during elaboration and an out
 can't be written. The type doesn't fix what the coordinates mean: shape `[2]` doesn't say that
 position zero is the attenuation parameter and position one the observation. When the arguments
 have different shapes or physical meanings, a typed input pack is usually clearer, and
-`Op.gather` along one axis, with indices from `Tensor.selectIndices`, reads several positions at
-once when a subset of features is wanted. Either way, the feature order belongs to the input
-interface and its documentation.
+`nn.functional.indexSelect` reads several positions along one axis at once when a subset of
+features is wanted, passing only the vector of selected indices to the backend. Either way, the
+feature order belongs to the input interface and its documentation.
 
 Both partial derivatives are negative, but they measure different things. The first changes the
 attenuation coefficient with the observation coordinate fixed, and the second changes the

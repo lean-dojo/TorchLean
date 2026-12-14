@@ -51,7 +51,9 @@ The options:
   (Shazeer 2020): `W₂ (activation(W₁ x) ⊙ W₃ x)`;
 - every projection bias is optional, `none` for no bias;
 - the encoder layer drops out, in training, the attention probabilities, the hidden FFN units and
-  the two sublayer outputs before their residual additions, the four sites of PyTorch's layer;
+  the two sublayer outputs before their residual additions, the four sites of PyTorch's layer, and
+  the decoder layer the probabilities of both attentions, the hidden FFN units and its three
+  sublayer outputs;
 - `rope` rotates the queries and keys (RoPE), `positionBias` is added to the attention scores and
   `scale` replaces the score scale `1 / sqrt headWidth`, which T5 needs.
 
@@ -59,7 +61,12 @@ Where we differ from torch: the attention projections have no bias unless the re
 where `torch.nn.MultiheadAttention` defaults to `bias=True`, the head width is independent of the
 model width, `Encoder.forward` and `Decoder.forward` apply no final normalization, and
 `Transformer.forward` adds linear source and target embeddings and an output projection, which
-`torch.nn.Transformer` leaves to the caller. The decoder has no dropout.
+`torch.nn.Transformer` leaves to the caller.
+
+`nn.transformerDecoderLayer` and `nn.encoderDecoder` (`TorchLean.NN.Builder.EncoderDecoder`) make
+the decoder a trainable `nn.Sequential` over a joint source-and-target stream, and
+`TorchLean.NN.Models.Transformer.Decode` decodes every causal stack of these layers with a
+key-value cache (`EncoderLayer.step`, `DecoderLayer.step`).
 
 PyTorch analogy:
 - `Transformer.EncoderLayer.forward` corresponds to `torch.nn.TransformerEncoderLayer`,
@@ -132,9 +139,10 @@ PyTorch analogue: the `self_attn`, `linear1`, `linear2`, `norm1` and `norm2` sub
 `torch.nn.TransformerEncoderLayer`.
 -/
 structure EncoderLayer (T : Shape → Type) (headCount modelWidth headWidth feedForwardWidth : Nat)
-    where
-  /-- Self-attention over the source stream. -/
+    (keyValueHeads : Nat := headCount) where
+  /-- Self-attention over the source stream, with `keyValueHeads` key and value heads. -/
   selfAttention : nn.Layer.MultiheadAttention.Parameters T modelWidth headCount headWidth
+    keyValueHeads
   /-- Feed-forward network. -/
   feedForward : FeedForward T modelWidth feedForwardWidth
   /-- Scale of the normalization of the self-attention sublayer. -/
@@ -156,11 +164,14 @@ PyTorch analogue: the `self_attn`, `multihead_attn`, `linear1`, `linear2`, `norm
 `norm3` submodules of `torch.nn.TransformerDecoderLayer`.
 -/
 structure DecoderLayer (T : Shape → Type) (headCount modelWidth headWidth feedForwardWidth : Nat)
-    where
-  /-- Self-attention over the target stream. -/
+    (keyValueHeads : Nat := headCount) where
+  /-- Self-attention over the target stream, with `keyValueHeads` key and value heads. -/
   selfAttention : nn.Layer.MultiheadAttention.Parameters T modelWidth headCount headWidth
-  /-- Cross-attention from the target stream to the memory. -/
+    keyValueHeads
+  /-- Cross-attention from the target stream to the memory, with `keyValueHeads` key and value
+  heads. -/
   crossAttention : nn.Layer.MultiheadAttention.Parameters T modelWidth headCount headWidth
+    keyValueHeads
   /-- Feed-forward network. -/
   feedForward : FeedForward T modelWidth feedForwardWidth
   /-- Scale of the normalization of the self-attention sublayer. -/
@@ -306,8 +317,9 @@ attention scores of every head and batch row, and `scale` replaces the score sca
 `1 / sqrt headWidth` (`MultiheadAttention.selfAttention`). `eps` is the epsilon of both
 normalizations.
 -/
-def EncoderLayer.forward {batch length : Nat}
-    (layer : EncoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth)
+def EncoderLayer.forward {batch length keyValueHeads : Nat}
+    (layer : EncoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth
+      keyValueHeads)
     (source : Ref (m := m) (α := α) [batch, length, modelWidth])
     (mask : Option (Tensor Bool [length, length]) := none)
     (normalizeFirst : Bool := false) (rmsNorm : Bool := false)
@@ -351,9 +363,10 @@ return the source.
 
 PyTorch analogue: `torch.nn.TransformerEncoder` with `norm=None`.
 -/
-def Encoder.forward {batch length : Nat}
+def Encoder.forward {batch length keyValueHeads : Nat}
     (layers : List
-      (EncoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth))
+      (EncoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth
+        keyValueHeads))
     (source : Ref (m := m) (α := α) [batch, length, modelWidth])
     (mask : Option (Tensor Bool [length, length]) := none)
     (normalizeFirst : Bool := false) (rmsNorm : Bool := false)
@@ -379,11 +392,20 @@ whole memory unless `memoryMask` restricts it. With the default `normalizeFirst 
 sublayer is `Norm(x + Sublayer(x))`, and with `true` it is `x + Sublayer(Norm(x))`; `Norm` is
 LayerNorm, or with `rmsNorm` RMSNorm. `activation` acts between the two affine maps of the
 feed-forward network, ReLU by default. `positionBias` is added to the self-attention scores,
+`rope` holds the RoPE tables of the target positions for the self-attention's queries and keys,
 `scale` replaces the score scale of both attentions, and `eps` is the epsilon of the three
-normalizations.
+normalizations. Both attentions have `keyValueHeads` key and value heads.
+
+In `training` the layer drops out, each under its own seed, the probabilities of both attentions
+with `attentionDropout?`, the three sublayer outputs before their residual additions with
+`dropout?` and the hidden feed-forward units with `feedForwardDropout?`, the dropout sites of
+`torch.nn.TransformerDecoderLayer` (its `dropout1`, `dropout2`, `dropout3`, the dropout inside
+both attentions and the feed-forward `dropout`). Out of training, and with `none`, there is no
+dropout.
 -/
-def DecoderLayer.forward {batch targetLength memoryLength : Nat}
-    (layer : DecoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth)
+def DecoderLayer.forward {batch targetLength memoryLength keyValueHeads : Nat}
+    (layer : DecoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth
+      keyValueHeads)
     (target : Ref (m := m) (α := α) [batch, targetLength, modelWidth])
     (memory : Ref (m := m) (α := α) [batch, memoryLength, modelWidth])
     (targetMask : Option (Tensor Bool [targetLength, targetLength]) := none)
@@ -392,24 +414,37 @@ def DecoderLayer.forward {batch targetLength memoryLength : Nat}
     (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s) :=
       fun {s} x => Ops.apply (m := m) (α := α) (.relu (s := s)) (x, ()))
     (positionBias : Option (Ref (m := m) (α := α) [headCount, targetLength, targetLength]) := none)
-    (scale : Option α := none) (eps : α := normalizationEpsilon) :
+    (scale : Option α := none) (eps : α := normalizationEpsilon) (training : Bool := false)
+    (dropout? attentionDropout? feedForwardDropout? : Option Float := none)
+    (selfAttentionDropoutSeed crossAttentionDropoutSeed feedForwardDropoutSeed
+      selfProbabilityDropoutSeed crossProbabilityDropoutSeed feedForwardHiddenDropoutSeed : Nat :=
+      0)
+    (rope : Option (Ref (m := m) (α := α) [targetLength, headWidth] ×
+      Ref (m := m) (α := α) [targetLength, headWidth]) := none) :
     m (Ref (m := m) (α := α) [batch, targetLength, modelWidth]) := do
+  let outputDropout (seed : Nat) (y : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
+    match dropout? with
+    | none => pure y
+    | some p => nn.functional.dropout (m := m) (α := α) y p seed training
   let norm (scale : Ref (m := m) (α := α) [modelWidth])
       (bias : Option (Ref (m := m) (α := α) [modelWidth]))
       (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
     norm (m := m) (α := α) rmsNorm scale bias x eps
   let add (x y : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
     Ops.apply (m := m) (α := α) (.add (s := [batch, targetLength, modelWidth])) (x, y, ())
-  let selfAttention (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
-    nn.Layer.MultiheadAttention.selfAttention (m := m) (α := α) layer.selfAttention none x
-      targetMask 0 false (scoreBias := positionBias) (scale := scale)
-  let crossAttention (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
+  let selfAttention (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) := do
+    outputDropout selfAttentionDropoutSeed (← nn.Layer.MultiheadAttention.selfAttention (m := m)
+      (α := α) layer.selfAttention attentionDropout? x targetMask selfProbabilityDropoutSeed
+      training (rope := rope) (scoreBias := positionBias) (scale := scale))
+  let crossAttention (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) := do
     let p := layer.crossAttention
-    nn.Layer.MultiheadAttention.forward (m := m) (α := α) p.queryWeight p.keyWeight p.valueWeight
-      p.outputWeight p.queryBias p.keyBias p.valueBias p.outputBias none x memory memoryMask 0
-      false (scale := scale)
-  let feedForward (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
-    layer.feedForward.forwardPositions activation x
+    outputDropout crossAttentionDropoutSeed (← nn.Layer.MultiheadAttention.forward (m := m)
+      (α := α) p.queryWeight p.keyWeight p.valueWeight p.outputWeight p.queryBias p.keyBias
+      p.valueBias p.outputBias attentionDropout? x memory memoryMask crossProbabilityDropoutSeed
+      training (scale := scale) (hGroups := p.groups))
+  let feedForward (x : Ref (m := m) (α := α) [batch, targetLength, modelWidth]) := do
+    outputDropout feedForwardDropoutSeed (← layer.feedForward.forwardPositions activation x
+      feedForwardDropout? feedForwardHiddenDropoutSeed training)
   if normalizeFirst then
     let x ← add target (← selfAttention (← norm layer.norm1Scale layer.norm1Bias target))
     let x ← add x (← crossAttention (← norm layer.norm2Scale layer.norm2Bias x))
@@ -422,15 +457,17 @@ def DecoderLayer.forward {batch targetLength memoryLength : Nat}
 /--
 Transformer decoder: `DecoderLayer.forward` of the `layers` in order, a left fold.
 
-Every layer reads the same memory and receives the same masks, options, position bias and `eps`. A
-causal target mask must reach the whole stack: unmasked self-attention in any layer would let
-later target positions enter the earlier residual streams. No layers return the target.
+Every layer reads the same memory and receives the same masks, options, position bias, RoPE
+tables and `eps`. A causal target mask must reach the whole stack: unmasked self-attention in any
+layer would let later target positions enter the earlier residual streams. No layers return the
+target.
 
 PyTorch analogue: `torch.nn.TransformerDecoder` with `norm=None`.
 -/
-def Decoder.forward {batch targetLength memoryLength : Nat}
+def Decoder.forward {batch targetLength memoryLength keyValueHeads : Nat}
     (layers : List
-      (DecoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth))
+      (DecoderLayer (Ref (m := m) (α := α)) headCount modelWidth headWidth feedForwardWidth
+        keyValueHeads))
     (target : Ref (m := m) (α := α) [batch, targetLength, modelWidth])
     (memory : Ref (m := m) (α := α) [batch, memoryLength, modelWidth])
     (targetMask : Option (Tensor Bool [targetLength, targetLength]) := none)
@@ -439,11 +476,13 @@ def Decoder.forward {batch targetLength memoryLength : Nat}
     (activation : ∀ {s : Shape}, Ref (m := m) (α := α) s → m (Ref (m := m) (α := α) s) :=
       fun {s} x => Ops.apply (m := m) (α := α) (.relu (s := s)) (x, ()))
     (positionBias : Option (Ref (m := m) (α := α) [headCount, targetLength, targetLength]) := none)
-    (scale : Option α := none) (eps : α := normalizationEpsilon) :
+    (scale : Option α := none) (eps : α := normalizationEpsilon)
+    (rope : Option (Ref (m := m) (α := α) [targetLength, headWidth] ×
+      Ref (m := m) (α := α) [targetLength, headWidth]) := none) :
     m (Ref (m := m) (α := α) [batch, targetLength, modelWidth]) :=
   layers.foldlM (fun x layer =>
     layer.forward x memory targetMask memoryMask normalizeFirst rmsNorm activation
-      positionBias scale eps) target
+      positionBias scale eps (rope := rope)) target
 
 end TorchLean.Transformer
 

@@ -540,8 +540,19 @@ structure Slot where
   (`Local`). -/
   recorder : Option (IO.Ref Recorder) := none
 
-/-- The number of captures in progress in the process. -/
-initialize active : IO.Ref Nat ← IO.mkRef 0
+/-- Whether a capture is in progress in the process: a counter of the captures in progress in an
+atomic word of `csrc/cpu/profiler_thread.c`, which every recorded operator and backward span reads.
+A plain read of a word, where a shared `IO.Ref` makes each reader take the value out with an
+atomic exchange and spin while another thread holds it, so threads that record on several devices
+at once would wait for one another at every operator. -/
+@[extern "torchlean_profiler_active"]
+opaque anyActive : BaseIO Bool
+
+/-- Count one more capture in progress (`up`), or one less. Only `Capture.start`, after it registers
+a capture, and `Capture.stop`, after it removes one from the registry, call it, so the word counts
+the captures the registry holds. -/
+@[extern "torchlean_profiler_count"]
+opaque countActive (up : Bool) : BaseIO Unit
 
 /-- The threads that record, by thread id, and where. Only `Capture.start`, `Capture.stop` and
 `attach` replace it. -/
@@ -786,7 +797,7 @@ of `f x` is done before the span begins; pure work belongs in
 @[inline] def scope {α : Type} (key : Key) (action : IO α) (meter : Meter := .none)
     (node : α → Option Nat := fun _ => none) (step : Option Nat := none) (device : Bool := false) :
     IO α := do
-  if (← active.get) == 0 then action
+  if !(← anyActive) then action
   else span key action meter none (fun r => { node := r.bind node, step }) device
 
 /-- Run `action` as a span with key `key`, as `scope` does, and return its result with the host
@@ -796,7 +807,7 @@ around `action`. For programs that print their own timings, such as `tree_bench`
 profile of them holds the numbers they print. -/
 def measure {α : Type} (key : Key) (action : IO α) : IO (α × Nat) := do
   let start ← IO.monoNanosNow
-  let some slot ← (if (← active.get) == 0 then pure none else registered) | do
+  let some slot ← (if !(← anyActive) then pure none else registered) | do
     let a ← action
     return (a, (← IO.monoNanosNow) - start)
   let index ← slot.modifyGet fun r => (r.log.thread.next, r)
@@ -810,7 +821,7 @@ def measure {α : Type} (key : Key) (action : IO α) : IO (α × Nat) := do
 /-- Whether the calling thread records into a capture now whose settings satisfy `wants`, so that
 `recording (·.backward)` says whether its backward spans are recorded. -/
 def recording (wants : Settings → Bool := fun _ => true) : IO Bool := do
-  if (← active.get) == 0 then return false
+  if !(← anyActive) then return false
   return match ← registered with
     | some slot => wants slot.capture.settings
     | none => false
@@ -823,7 +834,7 @@ device (`Device.synchronize`) before its stop reading under `sync`. Off a device
 `meter` runs. When no capture is in progress this reads one reference and runs `action`. -/
 def stage {α : Type} (kind : Kind) (name : String) (device : Bool) (action : IO α)
     (step : Option Nat := none) (meter : Meter := .none) : IO α := do
-  if (← active.get) == 0 then return ← action
+  if !(← anyActive) then return ← action
   let some slot ← registered | action
   let settings := slot.capture.settings
   let meter := if device && settings.timing == .sync then
@@ -838,7 +849,7 @@ event gets when it finishes and which win over its key's (`Event.settle`): facts
 part of the span ran, such as whether a training step replayed. Does nothing when the thread does
 not record or has no such span. -/
 def annotate (kind : Kind) (tags : Tags) : IO Unit := do
-  if (← active.get) == 0 then return
+  if !(← anyActive) then return
   let some slot ← registered | return
   slot.modify (·.annotate kind tags)
 
@@ -851,7 +862,7 @@ measures device time as an operator span does: marks under `Granularity.op`, its
 under `Granularity.native`. -/
 @[inline] def backward {α : Type} (id : Nat) (name : String) (action : IO α)
     (device : Bool := false) : IO α := do
-  if (← active.get) == 0 then return ← action
+  if !(← anyActive) then return ← action
   let some slot ← registered | action
   let settings := slot.capture.settings
   if !settings.backward then return ← action
@@ -871,14 +882,14 @@ def backwardOf {ε β : Type} (id : Nat) (name : String) (pull : Unit → Except
 links to them: for a recording that starts its node ids again, which `Session.resetTape` does.
 Does nothing when the thread does not record. -/
 def forget : IO Unit := do
-  if (← active.get) == 0 then return
+  if !(← anyActive) then return
   let some slot ← registered | return
   slot.modify fun r => { r with forward := {} }
 
 /-- Run `action` with `tags` added to the tags its spans inherit; tags `action` sets itself
 win. -/
 def within {α : Type} (tags : Tags) (action : IO α) : IO α := do
-  if (← active.get) == 0 then return ← action
+  if !(← anyActive) then return ← action
   let some slot ← registered | action
   let old ← slot.modifyGet fun r => (r.tags, { r with tags := tags.merge r.tags })
   tryFinally action (slot.modify fun r => { r with tags := old })
@@ -892,7 +903,7 @@ def inModule {α : Type} (name : String) (action : IO α) : IO α :=
 /-- The innermost open span of the calling thread, as its thread and index, or the span it is
 attached under when none is open; `none` when it does not record. -/
 def current : IO (Option (UInt64 × Nat)) := do
-  if (← active.get) == 0 then return none
+  if !(← anyActive) then return none
   let some slot ← registered | return none
   let r ← slot.get
   return match r.top with
@@ -903,7 +914,7 @@ def current : IO (Option (UInt64 × Nat)) := do
 host clock reading, when it records: allocator samples and other readings that belong to a moment
 rather than to a span. -/
 def count (counters : Counters) : IO Unit := do
-  if (← active.get) == 0 then return
+  if !(← anyActive) then return
   let some slot ← registered | return
   let now ← IO.monoNanosNow
   slot.modify fun r => { r with counterEvents := (now, counters) :: r.counterEvents }
@@ -913,7 +924,7 @@ def count (counters : Counters) : IO Unit := do
 thread that already records into that capture keeps its recorder; one that records into
 another capture, or a `parent` whose thread does not record, leaves `action` unrecorded here. -/
 def attach {α : Type} (parent : UInt64 × Nat) (action : IO α) : IO α := do
-  if (← active.get) == 0 then return ← action
+  if !(← anyActive) then return ← action
   let reg ← registry.get
   let some owner := reg[parent.1]? | action
   let tid ← threadId
@@ -1086,7 +1097,7 @@ def Capture.start (limit : Nat) (settings : Settings := {}) (device? : Option De
     { id, owner := tid, limit, settings, device, threads, before := ← usage }
   Local.put (some (← Recorder.fresh tid c))
   registry.modify (·.insert tid { capture := c })
-  active.modify (· + 1)
+  countActive true
   return some c
 
 /-- Stop the capture `c`: no thread records into it any more, and what it recorded is returned.
@@ -1100,8 +1111,12 @@ leaving the capture in progress. -/
 def Capture.stop (c : Capture) : IO Captured := do
   if (← threadId) != c.owner then
     throw <| IO.userError "profiler: a capture stops on the thread that started it"
-  registry.modify (·.filter fun _ s => s.capture.id != c.id)
-  active.modify (· - 1)
+  -- One less capture in progress only when this stop removed it: a second stop of `c`, or a stop
+  -- of a capture that another stop already ended, leaves the count of the others as it is.
+  let removed ← registry.modifyGet fun slots =>
+    let kept := slots.filter fun _ s => s.capture.id != c.id
+    (decide (kept.size < slots.size), kept)
+  if removed then countActive false
   let after ← usage
   let own ← match ← Local.take with
     | some r => if r.capture == c.id then pure r else do

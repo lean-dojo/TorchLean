@@ -39,8 +39,10 @@ description: "Tensor programming, machine learning and scientific computing in L
   works on its own, without any neural network.
 - **Machine Learning** Models are built from layers composed with `nn.Sequential![...]`, and
   training updates them with SGD, Adam, AdamW, Muon, SOAP and other optimizers written as pure
-  functions on tensors. The library includes MLPs, CNNs, ResNets, transformers such as BERT, T5
-  and ViT, VAEs, GANs, diffusion models, graph networks and Fourier neural operators, classical
+  functions on tensors. On a GPU, every optimizer's update runs on the device. The library
+  includes MLPs, CNNs, ResNets, transformers such as BERT, T5 and ViT, encoder-decoder
+  Transformers, VAEs, GANs, diffusion models, graph networks over edge lists (GCN, GraphSAGE and
+  GAT), Fourier neural operators and DeepONets, classical
   models such as decision trees, SVMs and Gaussian mixtures, and
   [reinforcement learning]({{ '/blueprint/Modern-Architectures-and-Applications/Reinforcement-Learning/' | relative_url }})
   with MDPs, bandits, DQN and PPO. See
@@ -49,7 +51,9 @@ description: "Tensor programming, machine learning and scientific computing in L
 - **Automatic Differentiation** For $$f : \mathbb{R}^n \to \mathbb{R}^m$$, the JVP is
   $$Df(x)\,v$$ and the VJP is $$Df(x)^\top w$$. TorchLean computes both, along with `grad`,
   `jacrev`, `jacfwd`, `hessian`, `hvp`, and input-directional derivatives of any order through
-  nested dual numbers.
+  nested dual numbers. A loss can also contain input derivatives of a model
+  (`autograd.Model.jetRef`), computed by a forward-mode interpreter over the operators of the
+  session that runs the loss, so a physics-informed loss trains on the GPU.
   Over the reals, `TypedGraph.vjpChecked_eq_fderiv` and `TypedGraph.jvpChecked_eq_fderiv` identify
   the passes of a checked graph, with derivative certificates at its nodes, with Mathlib's Fréchet
   derivative, and `tangent_backprop_eq_fderiv` identifies nested-dual execution of the reverse pass
@@ -70,12 +74,14 @@ description: "Tensor programming, machine learning and scientific computing in L
 - **Framework Interoperability** Models don't have to be rewritten in Lean. Computations from
   PyTorch (torch.export or FX, with ATen's backward operators), JAX (Jaxprs) and StableHLO modules,
   as text or bytecode, which JAX, TensorFlow and PyTorch through torch_xla all write, come into the
-  same IR. An imported computation is type-checked, runs on TorchLean's backends, can be compared bit
-  for bit with the framework's own outputs, and is a Lean object that the theorems about graphs and
-  programs apply to. `@torchlean.compile` on a PyTorch module or a PyTorch or JAX function checks
-  the captured graph while PyTorch or JAX still executes it, and `PyTorch.emit` writes an IR graph
-  back out as a PyTorch module. Each importer covers a stated fragment of its framework and refuses
-  an operation it can't map by name. See
+  same IR, and so does the static part of ONNX models. An imported computation is type-checked, runs
+  on TorchLean's backends, can be compared bit for bit with the framework's own outputs, and is a
+  Lean object that the theorems about graphs and programs apply to. Safetensors files are read and
+  written in Lean, and name maps load the Hugging Face (PyTorch and Flax) checkpoints of GPT-2,
+  BERT and LLaMA and the MLX checkpoints of GPT-2 and LLaMA into TorchLean models. `@torchlean.compile` on a PyTorch module or a PyTorch
+  or JAX function checks the captured graph while PyTorch or JAX still executes it, and
+  `PyTorch.emit` writes an IR graph back out as a PyTorch module. Each importer covers a stated
+  fragment of its framework and refuses an operation it can't map by name. See
   [checking a captured computation]({{ '/examples/verify/' | relative_url }}),
   [importing StableHLO]({{ '/examples/jaxpr/#importing-stablehlo' | relative_url }}) and
   [PyTorch, JAX and StableHLO]({{ '/blueprint/PyTorch-JAX-and-StableHLO/' | relative_url }}).

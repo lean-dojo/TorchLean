@@ -1286,15 +1286,16 @@ extract typed parameter gradients and compose them with the optimizer contracts:
 ```leanOutput endToEnd (whitespace := lax)
 @update_approx_graphData :
   ∀ {β : Radix} {fexp : ℤ → ℤ} [inst : ValidExp fexp] {rnd : ℝ → ℤ} [ValidRndToNearest rnd]
-    {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA} {Γ ss : List Shape} {gR : Tape.GraphData ℝ ΔR Γ ss}
+    {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA} {Γ : List Shape} {ss : SnocList Shape}
+    {gR : Tape.GraphData ℝ ΔR Γ ss}
     {gA : Tape.GraphData (NF β fexp rnd) ΔA Γ ss}
     {g : SnocGraph (RuntimeApprox.RevNode NF.toReal dR dA) Γ ss},
   RuntimeApprox.GraphRuns (fun {Δ} {τ} => RuntimeApprox.RevNode.Runs dR dA) gR gA g →
     ∀ (i : Fin Γ.length) (contract : optim.Contract (NF β fexp rnd) NF.toReal)
       (xS : TensorPack ℝ Γ) (xR : TensorPack (NF β fexp rnd) Γ)
-      (epsIn : RuntimeApprox.ErrorBounds Γ) (seedS : TensorPack ℝ (Γ ++ ss))
-      (seedR : TensorPack (NF β fexp rnd) (Γ ++ ss))
-      (epsSeed : RuntimeApprox.ErrorBounds (Γ ++ ss)) (paramsS : Tensor ℝ (Γ.get i))
+      (epsIn : RuntimeApprox.ErrorBounds Γ) (seedS : TensorPack ℝ (Γ ++ ↑ss))
+      (seedR : TensorPack (NF β fexp rnd) (Γ ++ ↑ss))
+      (epsSeed : RuntimeApprox.ErrorBounds (Γ ++ ↑ss)) (paramsS : Tensor ℝ (Γ.get i))
       (paramsR : Tensor (NF β fexp rnd) (Γ.get i)) (paramsError : ℝ)
       (stateS : contract.ExactState (Γ.get i)) (stateR : contract.RuntimeState (Γ.get i))
       (stateError : contract.StateError (Γ.get i))

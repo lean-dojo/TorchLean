@@ -28,7 +28,10 @@ training loops over a `TorchLean.nn.ObjectiveModule`, `nn.ObjectiveModule.packSt
 function that runs one update on a pack of inputs and a pack of data tensors, while
 `nn.ObjectiveModule.dataLossEvaluator` and `nn.ObjectiveModule.predictor` return plain tensor
 functions that run one loss evaluation or one prediction, and `nn.ObjectiveModule.indexedPredictor`
-is the predictor of a model with one index tensor.
+is the predictor of a model with one index tensor. `nn.Model.predictor` (and its sequential
+instance `nn.Sequential.predictor`) is the one prediction function under all of them: a tape-free
+forward over any live parameter list, a module's state, a part of it or an auxiliary set
+(`TorchLean.NN.Module.Auxiliary`), which on CUDA reads the parameters where they are.
 -/
 
 @[expose] public section
@@ -226,6 +229,46 @@ end Module
 
 end nn
 
+namespace nn
+
+/--
+The device predictor of `model` over the live parameters `state`: a function that evaluates the
+model's forward in `mode` (evaluation by default) on value inputs and data inputs, without a
+backward tape, as a PyTorch module under `torch.no_grad()`. It runs one reusable eager session
+(`Evaluator.create`) that reads `state` where it is: on CUDA every parameter's device value in place
+(`Param.getCUDAValue`), so a call uploads only its inputs and downloads only its output, and on
+the CPU the host values. `state` may be a module's own state, a part of it (`Pack.split` of a live
+list shares its parameters), an alias list (`ParamList.frozen`) or an auxiliary set
+(`ParamList.copy`); every later update of those parameters shows in the next call. Each call checks
+the data inputs with the model's input check. Fails when `model` fails `StateSpec.validate`.
+
+A forward in training mode updates the running buffers in `state`. Every evaluation of a model
+outside its own training step (acting, next and target values, rollouts, search leaves) runs here;
+the batch is the model's own leading shape, so one call evaluates a whole batch of observations.
+-/
+def Model.predictor {α β : Type}
+    [TorchLean.Storage α] [TorchLean.Storage β] [Context α] [TensorTransfer α]
+    {ins dataIns : List Shape} {τ : Shape} (model : nn.Model ins dataIns β τ)
+    (runtime : Session.Config) (state : ParamList α model.stateShapes)
+    (mode : nn.Mode := .eval) :
+    IO (TensorPack α ins → TensorPack β dataIns → IO (Tensor α τ)) := do
+  IO.ofExcept model.validate
+  let evaluator ← Evaluator.create
+    (program := fun {m} _ _ => model.forward mode (α := α) (m := m)) runtime state
+    (validateDataInputs := model.validateInput)
+  pure fun inputs dataInputs => Evaluator.run evaluator inputs dataInputs
+
+/-- `Model.predictor` of a sequential model (`Sequential.toModel`), as a function of its one input.
+-/
+def Sequential.predictor {α : Type} [TorchLean.Storage α] [Context α] [TensorTransfer α]
+    {σ τ : Shape} (model : nn.Sequential σ τ) (runtime : Session.Config)
+    (state : ParamList α (nn.Sequential.stateShapes model)) (mode : nn.Mode := .eval) :
+    IO (Tensor α σ → IO (Tensor α τ)) := do
+  let predict ← model.toModel.predictor runtime state mode
+  pure fun input => predict (Pack.singleton input) .nil
+
+end nn
+
 namespace nn.ObjectiveModule
 
 /--
@@ -252,14 +295,14 @@ def dataLossEvaluator {α β : Type}
 
 /--
 Build an evaluation-mode prediction function for `model` over the current parameters of
-`objective`, for example to sample from a language model after training an indexed loss. Each
-call takes the model's value inputs and data inputs and checks the data inputs with the model's own
-input check. Fails when `model` fails `StateSpec.validate` or its state shapes differ from those of
-`objective`.
+`objective`, for example to sample from a language model after training an indexed loss: the
+predictor of `model` (`nn.Model.predictor`) over the objective's live state. Fails when `model`
+fails `StateSpec.validate` or its state shapes differ from those of `objective`.
 
 The predictor reads only the objective's runtime and state, so the objective may take any inputs
-and data: token targets as data, as `nn.CausalTransformer.objective` does, or a floating-point
-target as an ordinary input, as `nn.Model.Objective.fromLoss` does.
+and data: token targets as data, as the objective of a trainer of token ids
+(`Trainer.objectiveDef`) does, or a floating-point target as an ordinary input, as
+`nn.Model.Objective.fromLoss` does.
 -/
 def predictor {α β : Type}
     [TorchLean.Storage α] [TorchLean.Storage β]
@@ -269,16 +312,10 @@ def predictor {α β : Type}
     (objective : nn.ObjectiveModule α β stateShapes inputShapes dataShapes)
     (model : nn.Model ins dataIns β τ) :
     IO (TensorPack α ins → TensorPack β dataIns → IO (Tensor α τ)) := do
-  IO.ofExcept model.validate
   if hState : model.stateShapes = stateShapes then
-    let program : Program α (stateShapes ++ ins) τ dataIns β := by
-      subst stateShapes
-      exact fun {m} _ _ => model.forward .eval (α := α) (m := m)
-    let evaluator ← Evaluator.create
-      (program := program) objective.runtime (ScalarTrainer.state objective)
-      (validateDataInputs := model.validateInput)
-    pure fun inputs dataInputs => Evaluator.run evaluator inputs dataInputs
+    model.predictor objective.runtime ((ScalarTrainer.state objective).cast hState.symm)
   else
+    IO.ofExcept model.validate
     throw <| IO.userError "predictor model does not match the trained objective state"
 
 /-- `predictor` of a model whose one input is an index tensor, as a function of that tensor. -/

@@ -39,7 +39,7 @@ the jet laws `h` then justify differentiating that pullback. Neither hypothesis 
 other. -/
 theorem tangent_backprop_eq_fderiv
     {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E] {n : Nat}
-    {Δ : Type} {Γ shapes : List Shape} (graph : Graph (α := ℝ) Δ Γ shapes)
+    {Δ : Type} {Γ : List Shape} {shapes : SnocList Shape} (graph : Graph (α := ℝ) Δ Γ shapes)
     (nested : GraphData (Dual.Nested ℝ n) Δ Γ shapes)
     (h : GraphData.PreservesPullbackJet E n graph.toData nested)
     (directions : Fin n → E) (x : E) (inputs : E → TensorPack ℝ Γ)

@@ -163,20 +163,29 @@ def clampGradients (ties : Tensor.ClampTies) (x lo hi : Float) :
   pure ((tensor.forward (input, l, h, ())).1.item, dx.item, dlo.item, dhi.item,
     (frozen.backward (input, l, h, ()) (seed, ())).1.item)
 
--- At a bound `x` receives the seed at `.closed`, as from `torch.clamp`, and the bound receives it
--- at `.interior`, where `F.hardtanh` gives `x` nothing; a bound receives it where `x` lies beyond
--- it, and where `lo > hi`, where the value is `hi`, the upper bound does.
+-- At a bound `x` receives the seed at `.closed`, as from PyTorch 2.13's `torch.clamp`, and the
+-- bound receives it at `.interior`, where `F.hardtanh` gives `x` nothing; a bound receives it where
+-- `x` lies beyond it, and where `lo > hi`, where the value is `hi`, the upper bound does.
 #guard clampGradients .closed 0 0 1 == some (0, 1, 0, 0, 1)
 #guard clampGradients .interior 0 0 1 == some (0, 0, 1, 0, 0)
 #guard clampGradients .closed 1 0 1 == some (1, 1, 0, 0, 1)
 #guard clampGradients .interior 1 0 1 == some (1, 0, 0, 1, 0)
-#guard [Tensor.ClampTies.interior, .closed].all fun ties =>
+-- At `.split`, PyTorch 2.14's rule, an ordinary tie gives `x` and the tied bound half each, `x`
+-- receives the seed at `x = lo = hi` and at a NaN operand, and the lower bound at `x < lo = hi`.
+#guard clampGradients .split 0 0 1 == some (0, 0.5, 0.5, 0, 0.5)
+#guard clampGradients .split 1 0 1 == some (1, 0.5, 0, 0.5, 0.5)
+#guard clampGradients .split 0 0 0 == some (0, 1, 0, 0, 1)
+#guard clampGradients .split (-1) 0 0 == some (0, 0, 1, 0, 0)
+#guard clampGradients .split 1 0 0 == some (0, 0, 0, 1, 0)
+#guard [(0 / 0, 0, 1), (0.5, 0 / 0, 1), (0.5, 0, 0 / 0)].all fun (x, lo, hi) =>
+  ((clampGradients .split x lo hi).map fun (v, d) => (v.isNaN, d)) == some (true, 1, 0, 0, 1)
+#guard Tensor.ClampTies.all.all fun ties =>
   clampGradients ties 0.5 0 1 == some (0.5, 1, 0, 0, 1) &&
     clampGradients ties (-2) 0 1 == some (0, 0, 1, 0, 0) &&
     clampGradients ties 3 0 1 == some (1, 0, 0, 1, 0) &&
-    clampGradients ties 0.5 2 1 == some (1, 0, 0, 1, 0) &&
-    ((clampGradients ties (0 / 0) 0 1).map fun (v, d) => (v.isNaN, d)) ==
-      some (true, 0, 0, 0, 0)
+    clampGradients ties 0.5 2 1 == some (1, 0, 0, 1, 0)
+#guard [Tensor.ClampTies.interior, .closed].all fun ties =>
+  ((clampGradients ties (0 / 0) 0 1).map fun (v, d) => (v.isNaN, d)) == some (true, 0, 0, 0, 0)
 
 /-- The value of `Op.clamp` at the one tensor bound `b` below (`maximum`) and above (`minimum`) at
 `ties`, and the pullbacks of seed `1` to `x` and `b`. -/
@@ -196,7 +205,12 @@ def clampOneGradients (ties : Tensor.ClampTies) (x b : Float) :
 -- `x = -0` is the IEEE maximum `+0`.
 #guard clampOneGradients .closed 1 1 == some ((1, 1, 0), 1, 1, 0)
 #guard clampOneGradients .interior 1 1 == some ((1, 0, 1), 1, 0, 1)
-#guard [Tensor.ClampTies.interior, .closed].all fun ties =>
+-- At `.split` a tie gives each half, and a NaN gives both the seed, as PyTorch 2.14 does.
+#guard clampOneGradients .split 1 1 == some ((1, 0.5, 0.5), 1, 0.5, 0.5)
+#guard [(0 / 0, 1), (1, 0 / 0)].all fun (x, b) =>
+  ((clampOneGradients .split x b).map fun ((v, d, e), w, f, g) => (v.isNaN, d, e, w.isNaN, f, g)) ==
+    some (true, 1, 1, true, 1, 1)
+#guard Tensor.ClampTies.all.all fun ties =>
   clampOneGradients ties (-1) 0 == some ((0, 0, 1), -1, 1, 0) &&
     clampOneGradients ties 2 0 == some ((2, 1, 0), 0, 0, 1) &&
     ((clampOneGradients ties (-0.0) 0).map fun ((v, _), w, _) => (1 / v, 1 / w)) ==

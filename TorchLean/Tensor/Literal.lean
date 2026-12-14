@@ -18,6 +18,13 @@ nested brackets construct a tensor and check every dimension during elaboration.
 List patterns keep their usual meaning, including empty and nested patterns. The tensor
 elaborator builds each literal with `Tensor.ofList` or `Tensor.stackList`, so a literal is an
 ordinary tensor in the `Storage` buffer of its element type.
+
+The elaborator checks the entry count against the expected leading dimension itself and elaborates
+every entry at the expected entry type, so rows of any count get their tensor type. It never asks
+the unifier to evaluate `List.length` of the entries: the literal carries its expected type, and the
+kernel checks that type by evaluating the length. The entries form one list of balanced appends of
+chunks of at most `literalChunk` entries, so the term's depth grows with the logarithm of the entry
+count and neither the elaborator's nor the kernel's recursion limit bounds the size of a literal.
 -/
 
 public meta section
@@ -51,13 +58,28 @@ def expandLiteral : Macro := fun stx => do
   let literal : TSyntax `term := ⟨stx.setKind ``«term[_]»⟩
   `(($literal : tensor_literal_expected_type%))
 
+/-- Entries per chunk of a tensor literal's list (`chunkedList`). A literal with at most this many
+entries is a plain list. -/
+def literalChunk : Nat := 64
+
+/-- The terms `values` of type `elementType` as one list term in the same order: a plain list of
+at most `literalChunk` entries, otherwise `List.append` of the lists of the two halves, the function
+itself, so no `HAppend` instance of the caller's context takes part. -/
+partial def chunkedList (elementType : Expr) (values : Array Expr) : MetaM Expr := do
+  if values.size ≤ literalChunk then
+    return ← mkListLit elementType values.toList
+  let half := values.size / 2
+  mkAppM ``List.append #[← chunkedList elementType (values.extract 0 half),
+    ← chunkedList elementType (values.extract half values.size)]
+
 /--
 Interpret marked brackets by their expected type. Ordinary lists, including the constructor
 expressions produced while elaborating patterns, go straight to Lean's list elaboration.
 
-For a tensor of positive rank, elaborate the list at the scalar or subtensor type that the trailing
-dimensions require, then build the tensor with the usual packed constructors. Brackets that a caller
-has already macro-expanded take the same path.
+For a tensor of positive rank, elaborate each entry at the scalar or subtensor type that the
+trailing dimensions require, then build the tensor with the usual packed constructors, typed by the
+expected type. Brackets that a caller has already macro-expanded are elaborated as a list and
+checked against the expected type by unification.
 -/
 @[term_elab Lean.Parser.Term.typeAscription]
 def elabLiteral : TermElab := fun stx expectedType? => withRef stx do
@@ -90,8 +112,12 @@ def elabLiteral : TermElab := fun stx expectedType? => withRef stx do
           scalarType
         else
           mkApp3 expectedType.getAppFn scalarType innerShape storage
-      let listType ← mkAppM ``List #[elementType]
-      let values ← elabTermEnsuringType literal listType
+      let entries? := if literal.raw.isOfKind ``«term[_]» then
+        some literal.raw[1].getSepArgs else none
+      let values ← match entries? with
+        | some entries =>
+          chunkedList elementType (← entries.mapM (elabTermEnsuringType · elementType))
+        | none => elabTermEnsuringType literal (← mkAppM ``List #[elementType])
       -- Retain the expected storage even while the scalar's format proofs are pending.
       let result ← if innerShape.isAppOfArity ``List.nil 1 then
         mkAppOptM ``Tensor.ofList
@@ -99,6 +125,10 @@ def elabLiteral : TermElab := fun stx expectedType? => withRef stx do
       else
         mkAppOptM ``Tensor.stackList
           #[some scalarType, some storage, some innerShape, some values]
+      -- The counted entries match the leading dimension, so the kernel's evaluation of
+      -- `values.length` confirms the expected type.
+      if entries?.isSome then
+        return ← mkExpectedTypeHint result expectedType
       return ← ensureHasType (some expectedType) result
   elabTerm literal expectedType?
 

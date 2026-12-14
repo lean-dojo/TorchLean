@@ -303,6 +303,9 @@ cites.
   `TorchLean/Tensor/Reduce/WideSum.lean`, `TorchLean/Tensor/Reduce/ZeroStart.lean`,
   `TorchLean/Verify/Floats/IEEE754/Reductions.lean`, `TorchLean/Verify/Reveal/Basic.lean`,
   `TorchLean/Verify/Reveal/Bound.lean` and `TorchLean/Verify/Reveal/Record.lean`.
+- William L. Hamilton, Rex Ying and Jure Leskovec (2017), "Inductive Representation Learning on
+  Large Graphs", NeurIPS 2017, arXiv:1706.02216.
+  Specs: `TorchLean/NN/Models/GraphSAGE.lean`.
 - Hinton, with Srivastava and Swersky, "Neural Networks for Machine Learning", lecture 6e slides,
   https://www.cs.toronto.edu/~tijmen/csc321/slides/lecture_slides_lec6.pdf.
   Specs: `TorchLean/NN/Optimizer/Config.lean` and `TorchLean/NN/Optimizer/Update.lean`.
@@ -405,6 +408,10 @@ cites.
   arXiv:1711.05101.
   Specs: `TorchLean/NN/Optimizer/Config.lean`, `TorchLean/NN/Optimizer/GD/Convergence.lean`,
   `TorchLean/NN/Optimizer/Update.lean` and `TorchLean/Verify/RuntimeApprox/NF/Optimizers.lean`.
+- Lu Lu, Pengzhan Jin, Guofei Pang, Zhongqiang Zhang and George Em Karniadakis (2021), "Learning
+  nonlinear operators via DeepONet based on the universal approximation theorem of operators",
+  Nature Machine Intelligence 3, 218-229, arXiv:1910.03193.
+  Specs: `TorchLean/NN/Models/DeepONet.lean`.
 - Madry et al. (2017), "Towards Deep Learning Models Resistant to Adversarial Attacks", ICLR 2018.
   Specs: `TorchLean/NN/Robustness.lean`.
 - Xudong Mao et al. (2017), "Least Squares Generative Adversarial Networks", ICCV 2017,

@@ -12,8 +12,11 @@ public import TorchLean.NN.Builder.Layer
 # Models over Leading Dimensions
 
 `mapLeading` lifts a sequential model over any number of leading tensor dimensions and applies it
-separately at every leading index. A batch is the common case `leading = [batch]`, and shapes such
-as `[batch, time]` use the same machinery.
+separately at every leading index: the forward runs the model once per index, on slices it then
+concatenates (`Ops.mapBatch`), so its operators grow with the number of indices. It is the
+per-sample reference form and the lift of a model written for one sample; a model that should run
+as one operator per operation over a batch takes the batch shape in its layers, as the library's
+constructors do (`batchShape`).
 
 The layer constructors take a second route, `Layer.adaptLeadingShape`, which flattens the
 leading dimensions into the one outer dimension a layer already accepts. The two routes differ for
@@ -34,9 +37,12 @@ private def mapLayerOverAxis (n : Nat) {σ τ : Shape} (layer : Layer σ τ) :
     init := layer.init
     roles := layer.roles
     validateConfig := layer.validateConfig
-    bufferEffect := layer.bufferEffect.mapUpdate fun update {_α} _ _ state input =>
-      (List.finRange n).foldlM (init := state) fun nextState index =>
-        update nextState (TorchLean.Tensor.unstack input index)
+    bufferEffect := layer.bufferEffect.mapUpdate
+      fun update {α} _ _ {m} _ _ liftIO read state input =>
+        do
+          let rows ← Ops.splitBatch (m := m) (α := α) input
+          (List.finRange n).foldlM (init := state) fun nextState index =>
+            update liftIO read nextState (Tensor.readArray rows.1 rows.2 index)
     forward := fun mode {α} _ _ =>
       fun {m} _ _ =>
         CurriedRef.curry

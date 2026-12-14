@@ -147,16 +147,19 @@ theorem klToStandard_eq_sum (mu logvar : Tensor ℝ latent) (reduction : Loss.Re
           (Tensor.scale (Loss.reduce (m := Id) (α := ℝ) (mu * mu + Tensor.scale variance 2)
             reduction) (1 / 2)) halved) := by
     refine ⟨_, _, _, _, fun c => ?_, fun c => ?_, fun c => ?_, fun c => ?_, rfl⟩
-    · show Tensor.full latent 1 c = _
-      rw [Tensor.full_apply]
-    · show Tensor.minimum (Tensor.maximum logvar (Tensor.full latent (-1))) (Tensor.full latent 1)
+    -- The bounds `±1` are scalar fills broadcast to `latent` (`nn.functional.full`).
+    · show Tensor.broadcast (Tensor.full Shape.scalar 1) latent _ _ c = _
+      rw [Tensor.broadcast_apply, Tensor.full_apply]
+    · show Tensor.minimum (Tensor.maximum logvar
+          (Tensor.broadcast (Tensor.full Shape.scalar (-1)) latent _ _))
+        (Tensor.broadcast (Tensor.full Shape.scalar 1) latent _ _) c = _
+      simp only [Tensor.minimum_apply, Tensor.maximum_apply, Tensor.broadcast_apply,
+        Tensor.full_apply, Context.minimum_real, Context.maximum_real]
+    · show Tensor.maximum logvar (Tensor.broadcast (Tensor.full Shape.scalar 1) latent _ _) c = _
+      rw [Tensor.maximum_apply, Tensor.broadcast_apply, Tensor.full_apply, Context.maximum_real]
+    · show Tensor.minimum logvar (Tensor.broadcast (Tensor.full Shape.scalar (-1)) latent _ _)
         c = _
-      rw [Tensor.minimum_apply, Tensor.maximum_apply, Tensor.full_apply, Tensor.full_apply,
-        Context.minimum_real, Context.maximum_real]
-    · show Tensor.maximum logvar (Tensor.full latent 1) c = _
-      rw [Tensor.maximum_apply, Tensor.full_apply, Context.maximum_real]
-    · show Tensor.minimum logvar (Tensor.full latent (-1)) c = _
-      rw [Tensor.minimum_apply, Tensor.full_apply, Context.minimum_real]
+      rw [Tensor.minimum_apply, Tensor.broadcast_apply, Tensor.full_apply, Context.minimum_real]
   rw [h]
   dsimp only
   rw [Tensor.straightThrough_of_none rfl, klToStandard_eq_sum.whereFinite_real, Tensor.scale,

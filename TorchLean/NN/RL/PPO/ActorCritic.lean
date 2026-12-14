@@ -123,6 +123,20 @@ computed the gradients and then takes the optimizer step.
     IO (TensorPack α stateShapes) :=
   m.objective.state
 
+/-- The live parameters and buffers of the actor and the critic, shared with the module: every
+optimizer step of the module shows in them, and an evaluation over them (`nn.Sequential.predictor`)
+reads them where they are. -/
+@[no_expose] def ActorCritic.parameters {α : Type} [TorchLean.Storage α] [Context α]
+    {stateShapes : List Shape} {stateShape : Shape} {batch nActions : Nat}
+    (m : ActorCritic α stateShapes stateShape batch nActions) : ParamList α stateShapes :=
+  ScalarTrainer.state m.objective
+
+/-- The runtime configuration of the module. -/
+@[no_expose] def ActorCritic.runtime {α : Type} [TorchLean.Storage α] [Context α]
+    {stateShapes : List Shape} {stateShape : Shape} {batch nActions : Nat}
+    (m : ActorCritic α stateShapes stateShape batch nActions) : Session.Config :=
+  m.objective.runtime
+
 /--
 Restore actor and critic parameters and persistent buffers.
 

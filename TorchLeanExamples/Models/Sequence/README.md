@@ -25,7 +25,7 @@ ring.
 
 | File | Commands | What it trains |
 | --- | --- | --- |
-| `Recurrent.lean` | `rnn`, `lstm` | a vanilla RNN or an LSTM cell and a time-distributed head on byte windows |
+| `Recurrent.lean` | `rnn`, `lstm` | a token embedding, a vanilla RNN or an LSTM cell and a time-distributed head on byte ids |
 | `Transformer.lean` | `transformer` | a small causal Transformer on next-byte windows |
 | `CharGPT.lean` | `chargpt` | a character-level GPT after Karpathy's lecture, with the presets `smoke` (two updates) and `karpathy` (the lecture's final model) |
 | `GPT2.lean`, `GPT2Saved.lean` | `gpt2`, `gpt2_saved` | a byte-level GPT-2-style model that saves a checkpoint, and sampling from that checkpoint |
@@ -65,13 +65,14 @@ observed ids into a local vocabulary of 512 entries with `Text.VocabularyProject
 it map to entry zero. Saved parameters are shape-checked before sampling, so their dimensions must
 agree with the model's vocabulary and configuration.
 
-`chargpt` uses `nn.CausalTransformer.indexed`, whose batches hold `Tensor (Fin vocab)` token ids.
-`Tensor.checkIndices` checks a `Tensor Nat` from a tokenizer against the vocabulary before the
-model runs, and the embedding gathers table rows, so no one-hot vectors are allocated. The
-`transformer`, `gpt2`, `text_gpt2`, `gpt_adder` and `llama` commands use
-`nn.CausalTransformer.oneHot` with floating-point one-hot inputs. `GPT2.samplesFromCorpus`
-tokenizes the corpus once and builds each window's one-hot input and shifted target when a batch
-asks for it. The generating commands share the sampling loop of `TorchLean.NN.Text.Generation`.
+Every text command trains a model of token ids through `Trainer.create`: `chargpt`,
+`transformer`, `gpt2`, `text_gpt2`, `gpt_adder` and `llama` use `nn.CausalTransformer.indexed`,
+`mamba` uses `nn.Mamba.languageModel`, and `rnn` and `lstm` put `nn.embedded` in front of the
+recurrent stack. Their batches hold `Tensor (Fin vocab)` token ids, which the trainer passes to the
+objective as data (`indices := some vocab`). `Tensor.checkIndices` checks a `Tensor Nat` from a
+tokenizer against the vocabulary before the model runs, and the embedding gathers table rows, so no
+one-hot vectors are allocated or multiplied. `GPT2.samplesFromCorpus` tokenizes the corpus once and
+cuts each window's input and shifted target when a batch asks for it. The generating commands share the sampling loop of `TorchLean.NN.Text.Generation`.
 
 `GPT2BlockBound.lean` is a theorem file, not a command. `sqrt_sum_sq_block_sub_le` evaluates the
 Transformer block rounding bound of `TorchLean/Verify/RuntimeApprox/TransformerBlock.lean` at the

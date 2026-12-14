@@ -21,7 +21,7 @@ from . import _artifact, _flow, _hop
 from ._emit import _emit_structure, _lower_kind
 from ._fx import (_TENSOR_VALUES, _constant, _dtype_of, _is_getitem,
                   _node_dtype, _node_refs, _node_shape, _op_table, _shape_from_arg, _top_k_mask,
-                  _zeros_like)
+                  _target_name, _zeros_like)
 from ._graph import _DIALECT, _capture, _capture_state, _metadata_constraint, _routing_helpers
 from ._pointwise import _append_node, _argument, _broadcast_to, _cast_to, _emit_pointwise
 from ._structure import (_STRUCTURE_PLANS, _buffer_increment, _component_producer, _mutates,
@@ -120,7 +120,9 @@ def _document(model, graph, user_input_names, fuel=_flow.FUEL, *, example_tensor
             if node.op == 'get_attr' or (node.op == 'placeholder' and
                 not is_input):
                 value = _TENSOR_VALUES.get(node.name)
-                if value is None: raise NotImplementedError('non-tensor lifted input')
+                if value is None:
+                    raise NotImplementedError(f'{node.op} {node.target}: a lifted input or '
+                                              'constant that is not a tensor')
                 node_to_id[node] = len(nodes)
                 nodes.append({'id': len(nodes), 'parents': [], **_constant(value)})
                 continue
@@ -133,15 +135,17 @@ def _document(model, graph, user_input_names, fuel=_flow.FUEL, *, example_tensor
                 input_nodes[node.name] = node_id
             elif node.op in ("call_function", "call_method", "call_module"):
                 kind = _lower_kind(node, model)
-                if node.target is torch.ops.aten.as_strided.default:
-                    # as_strided reads memory, laid out as the inputs are, and torch.export
-                    # records their strides and storage offsets without checking them.
+                if node.target in (torch.ops.aten.as_strided.default,
+                                   torch.ops.aten.as_strided_scatter.default):
+                    # as_strided and as_strided_scatter address memory, laid out as the inputs
+                    # are, and torch.export records their strides and storage offsets without
+                    # checking them.
                     capture_constraints.append({
                         'kind': 'strided_read', 'node': node_id, 'value': node.name,
                         'status': 'not_checked', 'assumptions': ['inputs_laid_out_as_captured'],
-                        'message': 'as_strided reads memory. Its value is PyTorch\'s when every '
-                                   'input has the strides and storage offset of the captured '
-                                   'one.'})
+                        'message': f'{_target_name(node.target)} addresses memory. Its value is '
+                                   'PyTorch\'s when every input has the strides and storage '
+                                   'offset of the captured one.'})
                 if '_overwritten_allocation' in kind:
                     node_to_id[node] = None
                     continue

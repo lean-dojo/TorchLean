@@ -24,7 +24,8 @@ This query asks whether `relu(x) + relu(-x) < 3/2` for every real `x` in `[-1, 1
 ```
 
 `scripts/lake.sh exe verify -- crown-query query.json` reports that the query is proved for every
-real input in the box. The checker recomputes the CROWN bounds in exact rational arithmetic, and
+real input in the box. The checker recomputes the CROWN bounds in exact rational arithmetic, each
+chord slope rounded down to a multiple of `2⁻⁶⁴`, and
 `Certificate.CROWNQuery.isTextAccepted_sound` proves that an accepted document's inequalities hold
 for every real input in its box.
 

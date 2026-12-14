@@ -166,7 +166,7 @@ namespace GraphData
 /-- Evaluating the empty graph leaves every block in place. -/
 theorem get_evalVec_nil {Δ : Type} {Γ : List Shape} {s : Shape} (d : Δ) (xV : CtxVec Γ)
     (idx : Idx (Γ ++ []) s) (idx' : Idx Γ s) (hv : idx.pos.val = idx'.pos.val) :
-    CtxVec.get (Γ := Γ ++ []) (s := s) idx (evalVec (Γ := Γ) (ss := []) .nil d xV) =
+    CtxVec.get (Γ := Γ ++ []) (s := s) idx (evalVec (Γ := Γ) (ss := .nil) .nil d xV) =
       CtxVec.get (Γ := Γ) (s := s) idx' xV := by
   apply PiLp.ext
   intro j
@@ -175,11 +175,11 @@ theorem get_evalVec_nil {Δ : Type} {Γ : List Shape} {s : Shape} (d : Δ) (xV :
   exact congrArg xV.ofLp (Fin.ext (by simp [hv]))
 
 /-- The block appended by `snoc` is the node's forward value on the prefix evaluation. -/
-theorem get_evalVec_snoc_last {Δ : Type} {Γ ss : List Shape} {τ : Shape}
+theorem get_evalVec_snoc_last {Δ : Type} {Γ : List Shape} {ss : SnocList Shape} {τ : Shape}
     (g : GraphData ℝ Δ Γ ss) (node : NodeData ℝ Δ (Γ ++ ss) τ) (d : Δ) (xV : CtxVec Γ)
-    (idx : Idx (Γ ++ (ss ++ [τ])) τ) (hv : idx.pos.val = (Γ ++ ss).length) :
-    CtxVec.get (Γ := Γ ++ (ss ++ [τ])) (s := τ) idx
-        (evalVec (Γ := Γ) (ss := ss ++ [τ]) (.snoc g node) d xV) =
+    (idx : Idx (Γ ++ (ss.snoc τ)) τ) (hv : idx.pos.val = (Γ ++ ss).length) :
+    CtxVec.get (Γ := Γ ++ (ss.snoc τ)) (s := τ) idx
+        (evalVec (Γ := Γ) (ss := ss.snoc τ) (.snoc g node) d xV) =
       node.forwardVec (Γ := Γ ++ ss) (τ := τ) d (evalVec (Γ := Γ) (ss := ss) g d xV) := by
   apply PiLp.ext
   intro j
@@ -187,23 +187,23 @@ theorem get_evalVec_snoc_last {Δ : Type} {Γ ss : List Shape} {τ : Shape}
   simp only [evalVec, CtxVec.cast_ofLp]
   rw [CtxVec.snoc_ofLp_last _ _ _ j]
   simp only [Fin.val_cast]
-  rw [hv, ← List.append_assoc, CtxVec.blockOffset_append_length]
+  rw [hv, ← SnocList.append_toList_snoc, CtxVec.blockOffset_append_length]
 
 /-- Blocks below the appended one are unchanged by `snoc`. -/
-theorem get_evalVec_snoc_of_lt {Δ : Type} {Γ ss : List Shape} {τ s : Shape}
+theorem get_evalVec_snoc_of_lt {Δ : Type} {Γ : List Shape} {ss : SnocList Shape} {τ s : Shape}
     (g : GraphData ℝ Δ Γ ss) (node : NodeData ℝ Δ (Γ ++ ss) τ) (d : Δ) (xV : CtxVec Γ)
-    (idx : Idx (Γ ++ (ss ++ [τ])) s) (idx' : Idx (Γ ++ ss) s) (hv : idx.pos.val = idx'.pos.val) :
-    CtxVec.get (Γ := Γ ++ (ss ++ [τ])) (s := s) idx
-        (evalVec (Γ := Γ) (ss := ss ++ [τ]) (.snoc g node) d xV) =
+    (idx : Idx (Γ ++ (ss.snoc τ)) s) (idx' : Idx (Γ ++ ss) s) (hv : idx.pos.val = idx'.pos.val) :
+    CtxVec.get (Γ := Γ ++ (ss.snoc τ)) (s := s) idx
+        (evalVec (Γ := Γ) (ss := ss.snoc τ) (.snoc g node) d xV) =
       CtxVec.get (Γ := Γ ++ ss) (s := s) idx' (evalVec (Γ := Γ) (ss := ss) g d xV) := by
   apply PiLp.ext
   intro j
   rw [CtxVec.get_ofLp, CtxVec.get_ofLp]
   simp only [evalVec, CtxVec.cast_ofLp]
   have hoff :
-      CtxVec.blockOffset (Γ ++ (ss ++ [τ])) idx.pos.val =
+      CtxVec.blockOffset (Γ ++ (ss.snoc τ)) idx.pos.val =
         CtxVec.blockOffset (Γ ++ ss) idx'.pos.val := by
-    rw [hv, ← List.append_assoc]
+    rw [hv, ← SnocList.append_toList_snoc]
     exact CtxVec.blockOffset_append_of_lt _ _ _ idx'.pos.isLt
   rw [CtxVec.snoc_ofLp_of_lt _ _ _ (by simpa [hoff] using CtxVec.blockOffset_idx_add_lt idx' j)]
   exact congrArg _ (Fin.ext (by simp [hoff]))
@@ -211,7 +211,7 @@ theorem get_evalVec_snoc_of_lt {Δ : Type} {Γ ss : List Shape} {τ s : Shape}
 /-- Read through the weakened index `Idx.weaken idx ss`, an input block is unchanged by evaluating
 any graph. -/
 theorem get_evalVec_weaken {Δ : Type} {Γ : List Shape} {s : Shape} (idx : Idx Γ s) :
-    ∀ {ss : List Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ),
+    ∀ {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ),
       CtxVec.get (Γ := Γ ++ ss) (s := s) (Idx.weaken idx ss)
           (evalVec (Γ := Γ) (ss := ss) g d xV) =
         CtxVec.get (Γ := Γ) (s := s) idx xV
@@ -222,7 +222,7 @@ theorem get_evalVec_weaken {Δ : Type} {Γ : List Shape} {s : Shape} (idx : Idx 
 
 /-- An index into the evaluated context at the position of an input index `idx'` reads the input
 block of `idx'`, whatever the graph. -/
-theorem get_evalVec_input {Δ : Type} {Γ ss : List Shape} {s : Shape}
+theorem get_evalVec_input {Δ : Type} {Γ : List Shape} {ss : SnocList Shape} {s : Shape}
     (g : GraphData ℝ Δ Γ ss) (d : Δ) (xV : CtxVec Γ)
     (idx : Idx (Γ ++ ss) s) (idx' : Idx Γ s) (hv : idx.pos.val = idx'.pos.val) :
     CtxVec.get (Γ := Γ ++ ss) (s := s) idx (evalVec (Γ := Γ) (ss := ss) g d xV) =

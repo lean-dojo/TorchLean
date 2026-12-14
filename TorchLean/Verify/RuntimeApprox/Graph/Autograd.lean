@@ -68,12 +68,12 @@ nodes of `gR` and `gA` (`runs`, one of `FwdNode.Runs`, `RevNode.Runs` and `TanNo
 inductive GraphRuns {Node : List Shape → Shape → Type}
     (runs : {Δ : List Shape} → {τ : Shape} → Node Δ τ → NodeData ℝ ΔR Δ τ →
       NodeData α ΔA Δ τ → Prop) {Γ : List Shape} :
-    {ss : List Shape} → GraphData ℝ ΔR Γ ss → GraphData α ΔA Γ ss → SnocGraph Node Γ ss → Prop
+    {ss : SnocList Shape} → GraphData ℝ ΔR Γ ss → GraphData α ΔA Γ ss → SnocGraph Node Γ ss → Prop
   /-- The graphs with no node. -/
   | nil : GraphRuns runs .nil .nil .nil
   /-- Appending a node to each graph, where the executable nodes of the approximation node are the
   appended ones. -/
-  | snoc {ss : List Shape} {τ : Shape} {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData α ΔA Γ ss}
+  | snoc {ss : SnocList Shape} {τ : Shape} {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData α ΔA Γ ss}
       {G : SnocGraph Node Γ ss} {nR : NodeData ℝ ΔR (Γ ++ ss) τ}
       {nA : NodeData α ΔA (Γ ++ ss) τ} {node : Node (Γ ++ ss) τ} :
       GraphRuns runs gR gA G → runs node nR nA →
@@ -81,7 +81,7 @@ inductive GraphRuns {Node : List Shape → Shape → Type}
 
 namespace GraphRuns
 
-variable {dR : ΔR} {dA : ΔA} {Γ ss : List Shape} {gR : GraphData ℝ ΔR Γ ss}
+variable {dR : ΔR} {dA : ΔA} {Γ : List Shape} {ss : SnocList Shape} {gR : GraphData ℝ ΔR Γ ss}
   {gA : GraphData α ΔA Γ ss}
 
 /-- A relation between nodes that implies another carries over to the graphs, along a map of the

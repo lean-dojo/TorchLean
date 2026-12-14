@@ -38,7 +38,7 @@ namespace TorchLean.Tape.SavedGraph
 variable {α : Type} [Storage α] {Γ : List Shape}
 
 /-- Saved programs produce the same runtime tape, including its closures. -/
-theorem ofGraph_toTape {Δ : Type} {ss : List Shape} (graph : GraphData α Δ Γ ss)
+theorem ofGraph_toTape {Δ : Type} {ss : SnocList Shape} (graph : GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) :
     (ofGraph graph inputs data).1.toTape inputs =
       (GraphData.toTape graph inputs data).1 := by
@@ -57,7 +57,7 @@ open Tape
 open TorchLean (Idx)
 
 /-- Successful compilation has the original complete forward context. -/
-theorem compileChecked_context {α Δ : Type} [Storage α] {Γ ss : List Shape}
+theorem compileChecked_context {α Δ : Type} [Storage α] {Γ : List Shape} {ss : SnocList Shape}
     (graph : Tape.GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) (compiled : Execution α Γ ss)
     (checked : compileChecked graph inputs data = .ok compiled) :
@@ -72,7 +72,7 @@ theorem compileChecked_context {α Δ : Type} [Storage α] {Γ ss : List Shape}
 
 /-- Compiled reverse execution agrees with full graph backpropagation for every seed pack. -/
 theorem Execution.backwardDenseFrom_eq {α Δ : Type} [Storage α] [Add α]
-    {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (graph : Tape.GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) (compiled : Execution α Γ ss)
     (checked : compileChecked graph inputs data = .ok compiled)
     (seed : TensorPack α (Γ ++ ss)) :
@@ -94,7 +94,7 @@ theorem Execution.backwardDenseFrom_eq {α Δ : Type} [Storage α] [Add α]
 
 /-- `Execution.backwardDenseFrom` agrees with `Tape.backwardDenseFrom` on the lowered tape. -/
 theorem Execution.backwardDenseFrom_eq_tape
-    {α Δ : Type} [Storage α] [Add α] {Γ ss : List Shape}
+    {α Δ : Type} [Storage α] [Add α] {Γ : List Shape} {ss : SnocList Shape}
     (graph : Tape.GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) (compiled : Execution α Γ ss)
     (checked : compileChecked graph inputs data = .ok compiled)

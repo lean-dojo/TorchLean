@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Session.Apply
 public import TorchLean.NN.Session.Optimizer
+public import TorchLean.Tensor.TensorPack
 public import TorchLeanTest.Harness
 
 /-!
@@ -42,10 +43,6 @@ open TorchLean
 open TorchLean.LibTorch
 open TorchLeanTest.Harness (expect)
 
-/-- The binary64 bit patterns of a tensor's entries, row-major. -/
-def words {s : Shape} (x : Tensor Float s) : Array UInt64 :=
-  TorchLean.Tensor.foldl (fun out v => out.push v.toBits) #[] x
-
 /-! ## An operator recorded by the owner -/
 
 /-- `x + x` as one node made here, labeled `name`: the value of `x * 2`, and its gradient
@@ -72,17 +69,17 @@ its arguments is dependent, so the operand of a scaling has the output's shape a
 the scaling's one output. -/
 def scale (asked answered : IO.Ref ℕ) {ins outs : List Port}
     (state : Session.State Float) (name : String)
-    (op : Op ins outs) (args : Port.Args (TensorRef Float) (Tensor Float ·) ins) :
-    IO (Option (Port.Outs (TensorRef Float) outs)) := do
+    (op : Op ins outs) (args : Session.Args Float ins) :
+    IO (Option (Session.Outs Float outs)) := do
   asked.modify (· + 1)
   let session := state.toSession
   match (dependent := true) op, args with
-  | .scale, (x, factor, ()) =>
+  | .scale, (x, .data factor, ()) =>
     let recorded ←
       if factor.item == 2 then (fun y => some (y, ())) <$> double state name x
       else if factor.item == 4 then do
-        let (once, ()) ← session.apply name .scale (x, Tensor.scalar 2, ())
-        some <$> session.apply name .scale (once, Tensor.scalar 2, ())
+        let (once, ()) ← session.apply name .scale (x, .data (Tensor.scalar 2), ())
+        some <$> session.apply name .scale (once, .data (Tensor.scalar 2), ())
       else pure none
     if recorded.isSome then answered.modify (· + 1)
     pure recorded
@@ -99,9 +96,11 @@ def scaled (session : Session Float) : IO (ByteArray × ByteArray × ℕ) := do
   try
     let x ← session.input (Tensor.ofFn fun i : Fin 5 => (i.val.toFloat + 1) / 64)
       (requiresGrad := true)
-    let (doubled, ()) ← session.apply "double" (.scale (s := [5])) (x, Tensor.scalar 2, ())
-    let (fourfold, ()) ← session.apply "fourfold" (.scale (s := [5])) (doubled, Tensor.scalar 4, ())
-    let (tripled, ()) ← session.apply "tripled" (.scale (s := [5])) (fourfold, Tensor.scalar 3, ())
+    let (doubled, ()) ← session.apply "double" (.scale (s := [5])) (x, .data (Tensor.scalar 2), ())
+    let (fourfold, ()) ← session.apply "fourfold" (.scale (s := [5]))
+      (doubled, .data (Tensor.scalar 4), ())
+    let (tripled, ()) ← session.apply "tripled" (.scale (s := [5]))
+      (fourfold, .data (Tensor.scalar 3), ())
     let (out, ()) ← session.apply "tanh" (.tanh (s := [5])) (tripled, ())
     let gradients ← session.backwardDenseAllCUDA out (Tensor.full [5] 1)
     let tape ← session.cudaTape
@@ -175,8 +174,10 @@ def descend (session : Session Float) (p : Param Float [2, 3]) : IO ByteArray :=
     let trainable ← session.paramsByLeaf.get
     let gradients ← LibTorch.Tape.backwardSparse (t := tape) out.id seed
       fun id => (trainable.get? id).any (·.requiresGrad)
+    let rule ← IO.mkRef none
+    let state ← IO.mkRef Std.HashMap.emptyWithCapacity
     Session.withSparseGrads gradients fun gradients =>
-      Session.sgdStepCUDA session (0.25 : Float) gradients
+      Session.entrywiseStepCUDA session rule state (optim.SGD.rule (0.25 : Float)) gradients
     pure bytes
   finally
     session.resetTape
@@ -199,11 +200,11 @@ def checkUse : IO Unit := do
   Param.syncToHost whole
   Param.syncToHost top
   Param.syncToHost bottom
-  let updated := words (← Param.getHostValue whole)
+  let updated := (← Param.getHostValue whole).bits
   expect "the update left the whole parameter unchanged"
     (updated != (Array.range 6).map fun k => (entry (k / 3) (k % 3)).toBits)
   expect "the updated rows differ from the rows of the updated whole parameter"
-    (words (← Param.getHostValue top) ++ words (← Param.getHostValue bottom) == updated)
+    ((← Param.getHostValue top).bits ++ (← Param.getHostValue bottom).bits == updated)
 
 /-! ## A reference to no tape node -/
 
@@ -243,7 +244,7 @@ def readers (session : Session Float) (p : Param Float [4]) : IO (Array UInt64 �
     let detached ← session.detach x
     let tape ← session.cudaTape
     let some stored := tape.getValue? detached.id | throw <| IO.userError "operators: no value"
-    pure (words value, ← stored.buffer.toBytesIO)
+    pure (value.bits, ← stored.buffer.toBytesIO)
   finally
     session.resetTape
 

@@ -23,8 +23,8 @@ The forget gate isn't in Hochreiter and Schmidhuber (1997). Gers, Schmidhuber an
 in 2000, and `LSTM.cell` is the cell with that gate, typed in by hand from the equations of
 `torch.nn.LSTMCell` and `torch.nn.LSTM` (PyTorch 2.8 docs). `nn.Layer.lstmCell_eq` and
 `Recurrent.scan_lstmCell` (`TorchLean/NN/Layer/Recurrent/Correctness.lean`) prove that the module
-layer's cell and its scan give `LSTM.cell` and `LSTM.sequence` under the pure interpreter. We didn't
-find a test that runs `LSTM.cell` against torch.
+layer's cell and its scan at one sequence (`lead := []`) give `LSTM.cell` and `LSTM.sequence`
+under the pure interpreter. We didn't find a test that runs `LSTM.cell` against torch.
 
 ## References (math + PyTorch behavior)
 

@@ -166,6 +166,7 @@ the window count is reported before and after training.
 def train (runtime : Session.Config)
     (flags : Options.Training Options.Forecast) :
     IO (Trainer.TrainedModel inputShape outputShape) := do
+  CLI.Training.RunOptions.requireBatch exeName flags.training.toRunOptions 1
   Data.requirePairedFiles exeName
     "household-power inputs" flags.data.xPath
     "household-power targets" flags.data.yPath

@@ -143,11 +143,7 @@ def usage : String :=
 
 /-- Runner entrypoint used by `scripts/lake.sh exe torchlean dqn_replay`. -/
 def main (args : List String) : IO UInt32 := do
-  if CLI.isHelpRequested args then
-    IO.println usage
-  else
-    CLI.requireNoArgs exeName args
-    run
+  CLI.runWithoutArgs exeName usage run args
   pure 0
 
 end TorchLeanExamples.Models.RL.DQNReplay

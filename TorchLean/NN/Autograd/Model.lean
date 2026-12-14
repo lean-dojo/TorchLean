@@ -58,59 +58,76 @@ inductive Target where
   `leading ++ [classes] ++ trailing` without their class axis: a data input of the loss, which
   gets no gradient and is never converted to the scalar type. -/
   | labels (leading trailing : Shape) (classes : Nat)
+  /-- No target: an objective of the model output alone, such as a likelihood, a reconstruction
+  of the input or a contrastive loss over the batch (`Loss.custom`). The loss takes no value and
+  no data input, so nothing is converted or uploaded for it; a sample carries a scalar that no loss
+  reads. -/
+  | none
   deriving Repr, DecidableEq
 
 namespace Target
 
-/-- The shapes of the value inputs that a target takes: its own for `value`, none for `labels`. -/
+/-- The shapes of the value inputs that a target takes: its own for `value`, none for `labels` and
+`none`. -/
 def valueShapes : Target → List Shape
   | .value shape => [shape]
   | .labels .. => []
+  | .none => []
 
-/-- The shapes of the data inputs that a target takes: none for `value`, the labels for
+/-- The shapes of the data inputs that a target takes: none for `value` and `none`, the labels for
 `labels`. -/
 def dataShapes : Target → List Shape
   | .value _ => []
   | .labels leading trailing _ => [leading ++ trailing]
+  | .none => []
 
 /-- The element type of a target's data inputs: `Fin classes` for `labels`, and `Unit`, which no
-input has, for `value`. -/
+input has, for `value` and `none`. -/
 def Elem : Target → Type
   | .value _ => Unit
   | .labels _ _ classes => Fin classes
+  | .none => Unit
 
 /-- The shape of a concrete target: its own for `value`, the logits' shape without the class axis
-for `labels`. -/
+for `labels`, and a scalar that no loss reads for `none`. -/
 @[reducible] def shape : Target → Shape
   | .value shape => shape
   | .labels leading trailing _ => leading ++ trailing
+  | .none => Shape.scalar
 
-/-- The number of classes of a `labels` target, and `none` for `value`: the `classes` of the
-`Data.Dataset` of samples against it. -/
+/-- The number of classes of a `labels` target, and `none` for `value` and `Target.none`: the
+`classes` of the `Data.Dataset` of samples against it. -/
 @[reducible] def classes : Target → Option Nat
-  | .value _ => none
+  | .value _ => Option.none
   | .labels _ _ classes => some classes
+  | .none => Option.none
 
 /-- A concrete target in the scalar `α`: a tensor in `α` for `value`, a tensor of class indices for
 `labels` (`Sample.Entry`). -/
 abbrev Tensor (α : Type) [TorchLean.Storage α] (target : Target) : Type :=
   TorchLean.Tensor (TorchLean.Sample.Entry α target.classes) target.shape
 
-/-- A supervised sample against `target`: an input of shape `σ` in `α` and a concrete target. -/
-abbrev Sample (α : Type) [TorchLean.Storage α] (σ : Shape) (target : Target) : Type :=
-  TorchLean.Sample.Supervised α σ target.shape (TorchLean.Sample.Entry α target.classes)
+/-- A supervised sample against `target`: an input of shape `σ`, in `α` or, for
+`indices := some n`, an index tensor in `Fin n` such as token ids (`Sample.Entry`), and a concrete
+target. -/
+abbrev Sample (α : Type) [TorchLean.Storage α] (σ : Shape) (target : Target)
+    (indices : Option Nat := Option.none) : Type :=
+  TorchLean.Sample.Supervised (TorchLean.Sample.Entry α indices) σ target.shape
+    (TorchLean.Sample.Entry α target.classes)
 
 /-- The value inputs of a concrete target. -/
 def values {α : Type} [TorchLean.Storage α] :
     (target : Target) → target.Tensor α → TensorPack α target.valueShapes
   | .value _, tensor => Pack.singleton tensor
   | .labels .., _ => Pack.nil
+  | .none, _ => Pack.nil
 
 /-- The data inputs of a concrete target. -/
 def data {α : Type} [TorchLean.Storage α] :
     (target : Target) → target.Tensor α → TensorPack target.Elem target.dataShapes
   | .value _, _ => Pack.nil
   | .labels .., indices => Pack.singleton indices
+  | .none, _ => Pack.nil
 
 /-- `dim` is the class axis of logits of shape `τ` against `target`: an axis of `τ` for a `value`
 target of the logits' shape, and the axis after `leading` for `labels`, whose shape with the
@@ -119,6 +136,7 @@ def ClassAxis (τ : Shape) (dim : Nat) : Target → Prop
   | .value shape => shape = τ ∧ dim < τ.rank
   | .labels leading trailing classes =>
     τ = leading ++ Shape.dim classes trailing ∧ dim = leading.rank
+  | .none => False
 
 end Target
 
@@ -153,9 +171,10 @@ def mse {τ : Shape}
 (`TorchLean.Loss.crossEntropy`): class weights of the logits' shape, such as one-hot rows, for a
 `value` target, or class indices for `labels`, whose log-probabilities are normalized in one level
 (`TorchLean.Loss.crossEntropy` says what that loses in the far tail). The premise `classAxis`
-(`Target.ClassAxis`) is proved when the loss is built, from a `Shape.AxisInBounds` instance, by
-`rfl`, by `simp` (a shape computed by appending, such as a batch shape before the classes) or by
-`decide`, so no loss exists for an invalid axis or labels of another shape. PyTorch analogue:
+(`Target.ClassAxis`, which `Target.none` never meets) is proved when the loss is built, from a
+`Shape.AxisInBounds` instance, by `rfl`, by `simp` (a shape computed by appending, such as a batch
+shape before the classes) or by `decide`, so no loss exists for an invalid axis or labels of
+another shape. PyTorch analogue:
 `torch.nn.CrossEntropyLoss`, which takes class probabilities or class indices. -/
 def crossEntropy {τ : Shape} {target : Target}
     (dim : Nat)
@@ -176,7 +195,8 @@ def crossEntropy {τ : Shape} {target : Target}
           (reduction := reduction)
       | _, .labels leading _ _, ⟨rfl, _⟩ => fun logits labels =>
         TorchLean.Loss.crossEntropy (m := m) (α := α) leading.rank logits (.labels labels)
-          (reduction := reduction) }
+          (reduction := reduction)
+      | _, .none, impossible => impossible.elim }
 
 /-- A loss given by a checked program over the model output and `target`, under the name `name`,
 its description: a run checkpoint saved under another name does not continue under this one, so

@@ -530,7 +530,8 @@ result on them:
 ```leanOutput evalApproxSig (whitespace := lax)
 @RuntimeApprox.GraphRuns.eval_approx :
   ∀ {α : Type} [inst : Storage α] {toSpec : α → ℝ} {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA}
-    {Γ ss : List Shape} {gR : Tape.GraphData ℝ ΔR Γ ss} {gA : Tape.GraphData α ΔA Γ ss}
+    {Γ : List Shape} {ss : SnocList Shape} {gR : Tape.GraphData ℝ ΔR Γ ss}
+    {gA : Tape.GraphData α ΔA Γ ss}
     {G : SnocGraph (RuntimeApprox.FwdNode toSpec dR dA) Γ ss},
   RuntimeApprox.GraphRuns (fun {Δ} {τ} => RuntimeApprox.FwdNode.Runs dR dA) gR gA G →
     ∀ (xS : TensorPack ℝ Γ) (xR : TensorPack α Γ) (epsIn : RuntimeApprox.ErrorBounds Γ),
@@ -579,14 +580,15 @@ context, and the backward theorem adds a second `ApproxCtx` hypothesis for the s
 ```leanOutput backpropApproxSig (whitespace := lax)
 @NF.backprop_approx_graphData :
   ∀ {β : Radix} {fexp : ℤ → ℤ} [inst : ValidExp fexp] {rnd : ℝ → ℤ}
-    [ValidRndToNearest rnd] {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA} {Γ ss : List Shape}
+    [ValidRndToNearest rnd] {ΔR ΔA : Type} {dR : ΔR} {dA : ΔA} {Γ : List Shape}
+    {ss : SnocList Shape}
     {gR : Tape.GraphData ℝ ΔR Γ ss} {gA : Tape.GraphData (NF β fexp rnd) ΔA Γ ss}
     {g : SnocGraph (RuntimeApprox.RevNode NF.toReal dR dA) Γ ss},
   RuntimeApprox.GraphRuns (fun {Δ} {τ} => RuntimeApprox.RevNode.Runs dR dA) gR gA g →
     ∀ (xS : TensorPack ℝ Γ) (xR : TensorPack (NF β fexp rnd) Γ)
-      (epsIn : RuntimeApprox.ErrorBounds Γ) (seedS : TensorPack ℝ (Γ ++ ss))
-      (seedR : TensorPack (NF β fexp rnd) (Γ ++ ss))
-      (epsSeed : RuntimeApprox.ErrorBounds (Γ ++ ss)),
+      (epsIn : RuntimeApprox.ErrorBounds Γ) (seedS : TensorPack ℝ (Γ ++ ↑ss))
+      (seedR : TensorPack (NF β fexp rnd) (Γ ++ ↑ss))
+      (epsSeed : RuntimeApprox.ErrorBounds (Γ ++ ↑ss)),
       RuntimeApprox.ApproxCtx NF.toReal xS xR epsIn →
         RuntimeApprox.ApproxCtx NF.toReal seedS seedR epsSeed →
           RuntimeApprox.evalPremises

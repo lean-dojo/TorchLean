@@ -97,7 +97,7 @@ theorem Attention.dot_scaledProductsFast_two {batch : Shape} {m n p : Nat}
             (batch ++ [n, m])) (fun _ => gradient) c) := by
   induction batch with
   | scalar =>
-    simp only [scaledProductsFast,
+    simp only [scaledProductsFast_scalar,
       scaledProductsSlice_two Numeric.QuotientArithmetic.supported_real,
       scaledProductsSlice_one Numeric.QuotientArithmetic.supported_real,
       Bool.false_eq_true, ↓reduceIte]
@@ -115,7 +115,7 @@ theorem Attention.dot_scaledProductsFast_two {batch : Shape} {m n p : Nat}
       Tensor.dot_matmul_left_adjoint, Tensor.dot_scale_right, Tensor.dot_scale_right,
       add_mul]
   | dim k batch ih =>
-    simp only [scaledProductsFast]
+    simp only [scaledProductsFast_dim]
     rw [Tensor.dot_eq_sum_unstack, Tensor.dot_eq_sum_unstack,
       Tensor.dot_eq_sum_unstack, ← Finset.sum_add_distrib]
     refine Finset.sum_congr rfl fun i _ => ?_

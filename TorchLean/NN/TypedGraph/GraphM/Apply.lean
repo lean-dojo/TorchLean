@@ -69,23 +69,25 @@ abbrev ResolvedArgs (α Δ : Type) [Storage α] (shapes : List Shape) (ps : List
 
 variable {α Δ : Type} [Storage α]
 
-/-- Resolve the variables of `inputVars` against the context `Γ ++ ss`, in port order: a value,
-detached or frozen-reference argument becomes the index of its variable, and data stays. -/
-def resolve {Γ : List Shape} (ss : List Shape) (ps : List Port) (args : Args α Δ ps) :
-    Result (ResolvedArgs α Δ (Γ ++ ss) ps) :=
-  List.TProd.mapM (Port.Slot.mapM (fun x => Var.toIdx ss x)
-    (fun | .data x => pure (.data x) | .ref x => do pure (.ref (← Var.toIdx ss x)))
-    (fun x => Var.toIdx ss x) (fun x => pure x)) ps args
+/-- Resolve the variables of `inputVars` against the context `Γ ++ ss`, whose shapes are `shapes`,
+in port order: a value, detached or frozen-reference argument becomes the index of its variable,
+and data stays. -/
+def resolve {Γ : List Shape} {ss : SnocList Shape} (shapes : ContextShapes Γ ss) (ps : List Port)
+    (args : Args α Δ ps) : Result (ResolvedArgs α Δ (Γ ++ ss) ps) :=
+  List.TProd.mapM (Port.Slot.mapM (fun x => Var.toIdx shapes x)
+    (fun | .data x => pure (.data x) | .ref x => do pure (.ref (← Var.toIdx shapes x)))
+    (fun x => Var.toIdx shapes x) (fun x => pure x)) ps args
 
 /-- `resolve` resolves the first argument, then the rest. -/
-theorem resolve_cons {Γ : List Shape} (ss : List Shape) (p : Port) (ps : List Port)
+theorem resolve_cons {Γ : List Shape} {ss : SnocList Shape} (shapes : ContextShapes Γ ss)
+    (p : Port) (ps : List Port)
     (x : Port.Slot Var (Port.FrozenArg Var (Δ → Tensor α ·)) Var (fun β _ s => Δ → Tensor β s) p)
     (args : Args α Δ ps) :
-    resolve (Γ := Γ) ss (p :: ps) (x, args) = (do
-      let x ← Port.Slot.mapM (fun x => Var.toIdx ss x)
-        (fun | .data x => pure (.data x) | .ref x => do pure (.ref (← Var.toIdx ss x)))
-        (fun x => Var.toIdx ss x) (fun x => pure x) p x
-      pure (x, ← resolve ss ps args)) :=
+    resolve shapes (p :: ps) (x, args) = (do
+      let x ← Port.Slot.mapM (fun x => Var.toIdx shapes x)
+        (fun | .data x => pure (.data x) | .ref x => do pure (.ref (← Var.toIdx shapes x)))
+        (fun x => Var.toIdx shapes x) (fun x => pure x) p x
+      pure (x, ← resolve shapes ps args)) :=
   rfl
 
 namespace ResolvedArgs
@@ -118,7 +120,7 @@ that receives one, `none` at the other ports. -/
 def contribution? [Zero α] {shapes : List Shape} :
     (p : Port) → Port.Slot (Idx shapes) Frozen (Idx shapes) Data p → Port.Grad α p →
       Option (Contributions α shapes)
-  | ⟨.value, _⟩, i, g => Option.map (Contributions.single i) g
+  | ⟨.value, _⟩, i, g => Option.map (fun g => Contributions.single i g) g
   | ⟨.frozen, _⟩, _, _ => none
   | ⟨.detached, _⟩, _, _ => none
   | ⟨.index _, _⟩, _, _ => none
@@ -130,7 +132,8 @@ def contributions [Zero α] {shapes : List Shape} (ps : List Port)
     (xs : Port.Args (Idx shapes) Frozen ps Data) (gs : Port.Grads α ps) :
     List (Option (Contributions α shapes)) :=
   List.TProd.toList (fun _ c => c) ps
-    (List.TProd.zipWith (δ := fun _ => Option (Contributions α shapes)) contribution? ps xs gs)
+    (List.TProd.zipWith (δ := fun _ => Option (Contributions α shapes))
+      (fun p x g => contribution? p x g) ps xs gs)
 
 /-- The contributions of the input gradients `gs`, in the order `order`, added left to right from
 the first, or `Contributions.zero` when no input receives one. -/
@@ -139,7 +142,7 @@ def emit [Add α] [Zero α] {shapes : List Shape} {ins : List Port}
     (gs : Port.Grads α ins) : Contributions α shapes :=
   match order.filterMap fun i => ((contributions ins xs gs)[i.val]?).join with
   | [] => Contributions.zero
-  | c :: cs => cs.foldl Contributions.add c
+  | c :: cs => cs.foldl (fun left right => left.add right) c
 
 end ResolvedArgs
 
@@ -171,18 +174,19 @@ def opNode {shapes : List Shape} {ins rest : List Port} {s : Shape}
       (ResolvedArgs.emit rule.order xs
         ((Tape.prepared rule ids (ResolvedArgs.read (.ofPack ctx) d ins xs)
             (Port.Flags.all ins)).1.pullback
-          (g, units))).dense ()
+          (g, units))).lookup.toPackAlong ctx
     validate := fun ctx d => rule.validate (ResolvedArgs.read (.ofPack ctx) d ins xs)
     prepare? := some ⟨fun lookup d =>
         let values := ResolvedArgs.read lookup d ins xs
         let node : Thunk (Op.Prepared α ins (.value s :: rest)) :=
           Thunk.mk fun _ => (Tape.prepared rule ids values (Port.Flags.all ins)).1
         { value := fun _ => node.get.value.1
-          vjp := fun g => (ResolvedArgs.emit rule.order xs (node.get.pullback (g, units))).dense ()
           validate := fun _ => rule.validate values
-          compact? := some ⟨fun g => ResolvedArgs.emit rule.order xs (node.get.pullback (g, units)),
-            fun _ => rfl⟩ },
-      fun ctx d => by simp only [Thunk.get, Tape.prepared_value]⟩ }
+          backward := .compact fun g =>
+            ResolvedArgs.emit rule.order xs (node.get.pullback (g, units)) },
+      fun ctx d => by
+        simp only [Thunk.get, Tape.prepared_value, PreparedNode.toPreparedPrograms,
+          PreparedNode.vjp, Contributions.dense, TensorLookup.toPackAlong_eq]⟩ }
 
 /-- Record the registered operator `op` on `args` as one node and return its value output. The
 first failure is reported, in this order: the attributes (`Op.check`), whether the scalar has a
@@ -191,12 +195,12 @@ whether a value output follows the first, and the variables, in port order. -/
 def apply {Γ : List Shape} {ins rest : List Port} {s : Shape} (op : Op ins (.value s :: rest))
     [supported : Op.Supported α op] (args : Args α Δ ins) : WithData α Δ Γ (Var s) := do
   let rule ← liftM (@Op.checkedRule α _ _ supported.caps _ _ op
-    s!"typed GraphM: {(Op.encode ⟨ins, _, op⟩).tag} has no rule for this scalar")
+    s!"typed GraphM: {op.tag} has no rule for this scalar")
   let some jvp := rule.jvp? |
-    throw s!"typed GraphM: {(Op.encode ⟨ins, _, op⟩).tag} has no forward-mode rule"
+    throw s!"typed GraphM: {op.tag} has no forward-mode rule"
   let some units := unitTangents? (α := α) rest |
-    throw s!"typed GraphM: {(Op.encode ⟨ins, _, op⟩).tag} has several value outputs"
-  push fun ss => (resolve (Γ := Γ) ss ins args).map (opNode rule jvp units)
+    throw s!"typed GraphM: {op.tag} has several value outputs"
+  push fun _ shapes => (resolve shapes ins args).map (opNode rule jvp units)
 
 /-- Record the registered operator `op` on `args` and return its outputs, for an operator whose
 only output is a value: the value output of `apply`. An operator with an index, Boolean or integer
@@ -207,7 +211,7 @@ def applyAll {Γ : List Shape} {ins outs : List Port} (op : Op ins outs)
     WithData α Δ Γ (Port.Outs Var outs (fun β _ s => Δ → Tensor β s)) :=
   match outs, op, supported with
   | [⟨.value, _⟩], op, supported => (fun v => (v, ())) <$> apply (supported := supported) op args
-  | _, op, _ => throw s!"typed GraphM: {(Op.encode ⟨ins, _, op⟩).tag} has an output other than \
+  | _, op, _ => throw s!"typed GraphM: {op.tag} has an output other than \
       its value, which a typed graph does not return"
 
 /-- Record the random operator `op` at the next key of the builder's stream under `seed`. -/
@@ -215,6 +219,21 @@ def applyRandom {Γ : List Shape} {ins : List Port} {s : Shape} (op : Op.Random 
     (seed : Nat) (args : Args α Δ ins) : WithData α Δ Γ (Var s) := do
   let key ← nextRandomKey seed
   apply (op.at key) args
+
+/-- If the attributes pass `Op.check`, the scalar has a rule with a forward-mode rule and no value
+output follows the first, `apply` is the push of `opNode` on the resolved arguments. -/
+theorem apply_eq_push {Γ : List Shape} {ins rest : List Port} {s : Shape}
+    (op : Op ins (.value s :: rest)) [supported : Op.Supported α op] (args : Args α Δ ins)
+    {rule : Op.Rule α ins (.value s :: rest)}
+    {jvp : Port.Values α ins → Port.Tangents α ins → Port.Tangents α (.value s :: rest)}
+    {units : Port.Tangents α rest} (hcheck : op.check = .ok ())
+    (hspec : @Op.rule? α _ _ supported.caps _ _ op = some rule) (hjvp : rule.jvp? = some jvp)
+    (hunits : unitTangents? (α := α) rest = some units) :
+    apply (Γ := Γ) op args =
+      push fun _ shapes => (resolve shapes ins args).map (opNode rule jvp units) := by
+  funext st
+  simp only [apply, Op.checkedRule, hcheck, hspec, hjvp, hunits, liftM, monadLift,
+    MonadLift.monadLift, bind, StateT.bind, StateT.lift, Except.bind, pure, Except.pure]
 
 /-- If the attributes pass `Op.check`, the scalar has a rule with a forward-mode rule, no value
 output follows the first and the variables resolve, then `apply` pushes `opNode` on the state and
@@ -228,34 +247,15 @@ theorem apply_run {Γ : List Shape} {ins rest : List Port} {s : Shape}
     (hspec : @Op.rule? α _ _ supported.caps _ _ op = some rule)
     (hjvp : rule.jvp? = some jvp)
     (hunits : unitTangents? (α := α) rest = some units)
-    (hargs : resolve (Γ := Γ) st.nodeShapes ins args = .ok xs) :
+    (hargs : resolve st.shapes ins args = .ok xs) :
     (apply (Γ := Γ) op args).run st =
       .ok (⟨Γ.length + st.nodeShapes.length⟩,
-        { nodeShapes := st.nodeShapes ++ [s]
+        { nodeShapes := st.nodeShapes.snoc s
           data := .snoc st.data (opNode rule jvp units xs)
-          randomCounter := st.randomCounter }) := by
-  obtain ⟨ss, g, counter⟩ := st
-  simp only [apply, Op.checkedRule, hcheck, hspec, hjvp, hunits, push, liftM, monadLift,
-    MonadLift.monadLift,
-    StateT.run, bind, StateT.bind, MonadState.get, getThe, MonadStateOf.get, StateT.get, modify,
-    modifyGet, MonadStateOf.modifyGet, StateT.modifyGet, pure, StateT.pure, StateT.lift,
-    Except.bind, Except.pure]
+          randomCounter := st.randomCounter
+          shapes := st.shapes.push s }) := by
+  rw [apply_eq_push op args hcheck hspec hjvp hunits, push_run]
   simp only [hargs, Except.map]
-
-/-- If the attributes pass `Op.check`, the scalar has a rule with a forward-mode rule and no value
-output follows the first, `apply` is the push of `opNode` on the resolved arguments. -/
-theorem apply_eq_push {Γ : List Shape} {ins rest : List Port} {s : Shape}
-    (op : Op ins (.value s :: rest)) [supported : Op.Supported α op] (args : Args α Δ ins)
-    {rule : Op.Rule α ins (.value s :: rest)}
-    {jvp : Port.Values α ins → Port.Tangents α ins → Port.Tangents α (.value s :: rest)}
-    {units : Port.Tangents α rest} (hcheck : op.check = .ok ())
-    (hspec : @Op.rule? α _ _ supported.caps _ _ op = some rule) (hjvp : rule.jvp? = some jvp)
-    (hunits : unitTangents? (α := α) rest = some units) :
-    apply (Γ := Γ) op args =
-      push fun ss => (resolve (Γ := Γ) ss ins args).map (opNode rule jvp units) := by
-  funext st
-  simp only [apply, Op.checkedRule, hcheck, hspec, hjvp, hunits, liftM, monadLift,
-    MonadLift.monadLift, bind, StateT.bind, StateT.lift, Except.bind, pure, Except.pure]
 
 /-- The forward map of `opNode`: the value output of the rule's forward map on the input values. -/
 theorem opNode_forward {shapes : List Shape} {ins rest : List Port} {s : Shape}
@@ -291,7 +291,7 @@ theorem opNode_vjp {shapes : List Shape} {ins rest : List Port} {s : Shape}
     (opNode rule jvp units xs).vjp ctx d g =
       (ResolvedArgs.emit rule.order xs (Port.Tangents.select ins (Port.Flags.all ins)
         (rule.backward (ResolvedArgs.read (.ofPack ctx) d ins xs) (g, units)))).dense () := by
-  simp only [opNode, Tape.prepared, halias]
+  simp only [opNode, Tape.prepared, halias, TensorLookup.toPackAlong_eq, Contributions.dense]
   rw [rule.prepare_eq _ _ (g, units)]
 
 /-- The VJP of `opNode` where the alias rule `r` applies: the pullback of the alias rule's node
@@ -307,7 +307,7 @@ theorem opNode_vjp_alias {shapes : List Shape} {ins rest : List Port} {s : Shape
       (ResolvedArgs.emit rule.order xs
         ((r.prepare (ResolvedArgs.read (.ofPack ctx) d ins xs) (Port.Flags.all ins)).pullback
           (g, units))).dense () := by
-  simp only [opNode, Tape.prepared, halias]
+  simp only [opNode, Tape.prepared, halias, TensorLookup.toPackAlong_eq, Contributions.dense]
 
 end GraphM
 end TypedGraph

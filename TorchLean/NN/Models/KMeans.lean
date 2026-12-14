@@ -155,7 +155,7 @@ def kmeans {α : Type} [TorchLean.Storage α] [Context α]
     (reduction : Reduction := .mean) :
     m (Ref (m := m) (α := α) Shape.scalar) := do
   let last : Fin (batch ++ [k]).rank := ⟨batch.rank, by simp [Shape.rank_eq_length]⟩
-  let zeros ← Ops.const (m := m) (α := α) (Tensor.zeros (batch ++ [k]))
+  let zeros ← nn.functional.full (m := m) (α := α) (batch ++ [k]) 0
   let negated ← Ops.apply (m := m) (α := α) .sub (zeros, distances, ())
   let selected ← Ops.apply (m := m) (α := α) .mul
     ((← Ops.apply (m := m) (α := α) .straightThrough (distances, zeros, ())),
@@ -165,7 +165,7 @@ def kmeans {α : Type} [TorchLean.Storage α] [Context α]
   let window : Shape.Window (batch ++ [k]).rank :=
     Shape.Window.leading (S := [k]) batch { kernel := fun _ => k }
   let largest ← Ops.apply (m := m) (α := α) (.pool .max window false) (negated, ())
-  let zero ← Ops.const (m := m) (α := α) (Tensor.zeros ((batch ++ [k]).pool window false))
+  let zero ← nn.functional.full (m := m) (α := α) ((batch ++ [k]).pool window false) 0
   Ops.apply (m := m) (α := α) .straightThrough
     (slope, ← reduce (m := m) (α := α) (← Ops.apply (m := m) (α := α) .sub (zero, largest, ()))
       reduction, ())

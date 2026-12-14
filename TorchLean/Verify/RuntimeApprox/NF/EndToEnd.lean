@@ -51,7 +51,7 @@ and `gA` at `dA`, the inputs and seeds are approximated and the premises of the 
 `GraphData.backpropCtx` of `gA` approximates that of `gR` within the bounds of `g`, with the
 accumulation bounded by `ctxAddBound`.
 -/
-theorem backprop_approx_graphData {Γ : List Shape} {ss : List Shape}
+theorem backprop_approx_graphData {Γ : List Shape} {ss : SnocList Shape}
     {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData R ΔA Γ ss}
     {g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss}
     (h : RuntimeApprox.GraphRuns (RuntimeApprox.RevNode.Runs dR dA) gR gA g) :
@@ -75,7 +75,7 @@ theorem backprop_approx_graphData {Γ : List Shape} {ss : List Shape}
 
 The optimizer theorem below takes its gradient bound from this projection, which shows that entry
 `i` of an approximated heterogeneous context is itself approximated. -/
-theorem gradient_approx_graphData {Γ : List Shape} {ss : List Shape}
+theorem gradient_approx_graphData {Γ : List Shape} {ss : SnocList Shape}
     {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData R ΔA Γ ss}
     {g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss}
     (h : RuntimeApprox.GraphRuns (RuntimeApprox.RevNode.Runs dR dA) gR gA g)
@@ -121,7 +121,7 @@ The theorem is polymorphic in the shape and the optimizer, so no optimizer needs
 theorem. `assumptionsHold` is trivial for globally sound updates such as SGD and records domain
 conditions for updates such as AdamW, whose square root and division must stay away from
 singularities. -/
-theorem update_approx_graphData {Γ : List Shape} {ss : List Shape}
+theorem update_approx_graphData {Γ : List Shape} {ss : SnocList Shape}
     {gR : GraphData ℝ ΔR Γ ss} {gA : GraphData R ΔA Γ ss}
     {g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss}
     (h : RuntimeApprox.GraphRuns (RuntimeApprox.RevNode.Runs dR dA) gR gA g)
@@ -214,7 +214,7 @@ the input, seed, parameter, optimizer-state, and step assumptions hold. The real
 NF calculations are noncomputable, so showing the numbers in a CLI or a serialized artifact needs a
 separate executable representation.
 -/
-def traceTrainingStep {Γ : List Shape} {ss : List Shape}
+def traceTrainingStep {Γ : List Shape} {ss : SnocList Shape}
     (g : SnocGraph (RuntimeApprox.RevNode (α := R) NF.toReal dR dA) Γ ss) (i : Fin Γ.length)
     (contract : optim.Contract R
       (NF.toReal))

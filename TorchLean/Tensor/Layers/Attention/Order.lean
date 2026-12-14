@@ -61,8 +61,8 @@ theorem scaledMatmul.products_leftFold {batch : Shape} {m n p : Nat}
       scaledProducts (fun _ : Fin 1 => a) (fun _ => b) scale := by
   rw [scaledProducts_eq_scaledProductsFast]
   induction batch with
-  | scalar => exact scaledMatmul.slice_leftFold a b scale
-  | dim k rest ih => simp only [scaledMatmul.products, scaledProductsFast, ih]
+  | scalar => rw [scaledProductsFast_scalar]; exact scaledMatmul.slice_leftFold a b scale
+  | dim k rest ih => simp only [scaledMatmul.products, scaledProductsFast_dim, ih]
 
 /-- In every order, `scaledMatmul` is `scaledMatmul.products` on the operands broadcast to the
 shared batch prefix. -/

@@ -196,7 +196,7 @@ def hinge {α : Type} [TorchLean.Storage α] [Context α]
     (reduction : Reduction := .mean) :
     m (Ref (m := m) (α := α) Shape.scalar) := do
   let product ← Ops.apply (m := m) (α := α) (.mul (s := s)) (scores, labels, ())
-  let level ← Ops.const (m := m) (α := α) (s := s) (Tensor.full s margin)
+  let level ← functional.full (m := m) (α := α) s margin
   let slack ← Ops.apply (m := m) (α := α) (.sub (s := s)) (level, product, ())
   reduce (m := m) (α := α) (← Ops.apply (m := m) (α := α) (.relu (s := s)) (slack, ())) reduction
 

@@ -16,6 +16,8 @@ import TorchLean.NN.Models.Mamba
 import TorchLean.NN.Models.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
+import TorchLean.NN.Models.DeepONet
+import TorchLean.NN.Builder.EncoderDecoder
 import TorchLean.NN.Models.PPO
 import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
@@ -569,6 +571,10 @@ The feature widths are $`2\to5\to3\to4\to1` and the time axis has length eight t
 sequence because there is no recurrent core to unroll. Input and output widths must be positive,
 and a nonempty stack also requires a positive sequence length and positive hidden widths.
 
+With `batchShape := [b]` the same constructors build the layers over a leading batch, and each
+time step is one operation over all `b` sequences: the cells `nn.Layer.rnnCell`, `lstmCell` and
+`gruCell` take any leading shape, and the scan moves the time axis to the front once and back once.
+
 These trainable constructors start every call from the zero state and return the projected
 sequence, so no hidden state survives between calls. The recurrent models in `Recurrent` take an
 initial state instead. `sequence`, `stacked`, `generator`, `languageModel`, `encoderDecoder` and
@@ -895,6 +901,73 @@ architecture. "GPT-2-style" refers to the architecture only: the `gpt2` and `cha
 train it from scratch and don't load OpenAI's GPT-2 weights. {ref "model-examples-deep-dive"}[Case
 Studies] counts the parameters of a small CharGPT configuration and runs it on Tiny Shakespeare.
 
+## Cached Decoding
+
+Generating text one token at a time with the full forward pass recomputes the keys and values of
+every earlier position at every step. The key-value cache of
+{src "TorchLean/NN/Layer/Attention/Cache.lean"}[`Layer/Attention/Cache.lean`] keeps them instead:
+`MultiheadAttention.step` projects only the new rows, rotates them at their positions when the
+layer uses RoPE, appends them to the cache and attends under the mask
+`causalMask new (past + new) past`. The cache holds the key-value heads only, so grouped-query
+attention caches fewer heads than it queries. `Transformer.EncoderLayer.step` and
+`Transformer.Decoder.step` decode every stack of `TorchLean.Transformer`, decoder-only and
+encoder-decoder, with all the options of their forward passes, and
+{src "TorchLean/NN/Models/CausalTransformer/Decode.lean"}[`CausalTransformer/Decode.lean`] reads
+the trained parameter list of any `nn.CausalTransformer` model into those records:
+`Decoder.decode` runs a prompt and then one position at a time, and `Decoder.generate` decodes
+greedily.
+
+The cached rows are the rows of the full computation.
+`Attention.scaledDotProductAttention_step`, at every scalar type, states that the attention of the
+new query rows over the cached keys and values, under `causalMask new (past + new) past`, equals
+rows `past + j` of the causal attention of the whole sequence, and
+`Attention.scaledDotProductAttention_causal_prefix` that the causal attention of a prefix is the
+prefix of the causal attention. The test `TorchLeanTest.Models.Decode` compares every decoded
+logit with the model's forward pass on the whole sequence.
+
+# Encoder-Decoder Transformers
+
+An encoder-decoder model reads two sequences, so as a trainable `nn.Sequential`, which reads one
+tensor, its input is the joint stream `batchShape ++ [sourceLength + targetLength, width]`, the
+source rows first. `nn.transformerDecoderLayer` is one decoder layer over that stream: it reads
+the source rows as the memory, rewrites the target rows with the causal self-attention, the
+cross-attention to the memory and the feed-forward network, and passes the memory on unchanged,
+so stacked layers (`nn.transformerDecoder`) all read the encoder's output. `nn.encoderDecoder`
+joins any source embedding, encoder, target embedding, decoder and head. The decoder layer reads
+the encoder layer's configuration, so one record gives both halves: the original Transformer's
+post-norm ReLU layers, T5's pre-norm RMSNorm layers without biases, or RMSNorm with SwiGLU, RoPE
+and grouped-query attention. A copy task over one-hot rows:
+
+```lean (name := mmEncoderDecoder)
+example : nn.Builder
+    (nn.Sequential [4, 6 + 6, 10] [4, 6, 10]) := do
+  let config : nn.TransformerEncoderLayer.Config :=
+    { headCount := 2, headWidth := 8
+      feedForwardWidth := 32, activation := .relu }
+  let sourceEmbedding ←
+    nn.linear 10 16 (batchShape := [4, 6])
+  let encoder ←
+    nn.transformerEncoder
+      { layerCount := 1, layer := config }
+      (sequenceLength := 6) (modelWidth := 16)
+      (batchShape := [4])
+  let targetEmbedding ←
+    nn.linear 10 16 (batchShape := [4, 6])
+  let decoder ←
+    nn.transformerDecoder
+      { layerCount := 1, layer := config }
+      (sourceLength := 6) (targetLength := 6)
+      (modelWidth := 16) (batchShape := [4])
+  let head ← nn.linear 16 10 (batchShape := [4, 6])
+  pure (nn.encoderDecoder [4] sourceEmbedding encoder
+    targetEmbedding decoder head)
+```
+
+For next-token training the target rows are the target shifted right by one position, a start
+token first. `TorchLeanTest.Models.EncoderDecoder` trains the three configurations above on a
+copy task through `Trainer.create` and checks that a decoder layer returns its memory rows
+unchanged.
+
 # State-Space Models
 
 Selective state-space models such as Mamba have an explicit state like recurrent networks, but
@@ -910,9 +983,10 @@ of this:
 
 - `Mamba.Config`, which records the vocabulary size and an ordered list of `modelWidths`, together
   with the expansion, state width, and convolution kernel width used by its layers.
-- `Mamba.languageModel`, a stack of trainable selective state-space layers followed by a linear
-  projection back to vocabulary logits at every time step. Its layers use operations covered by
-  TorchLean's autograd tape, and LibTorch provides CUDA execution.
+- `Mamba.languageModel`, a model of token ids (`nn.IndexedModel`): an embedding table of the first
+  layer's width, a stack of trainable selective state-space layers and a linear projection back to
+  vocabulary logits at every time step. Its layers use operations covered by TorchLean's autograd
+  tape, and LibTorch provides CUDA execution; on CUDA the embedding reads the ids as indices.
 
 Validation is a function of the configuration and the sequence length. Called before model
 construction, it rejects invalid extents before any model tensors are allocated:
@@ -923,7 +997,7 @@ abbrev mmMamba : nn.Mamba.Config :=
 
 #eval mmMamba.validate 0
 #eval mmMamba.validate 8
-#eval (mmMamba.inputShape 8, mmMamba.outputShape 8)
+#eval (mmMamba.tokenShape 8, mmMamba.outputShape 8)
 ```
 ```leanOutput mmMambaConfig
 Except.error "Mamba: sequence length must be positive"
@@ -932,16 +1006,17 @@ Except.error "Mamba: sequence length must be positive"
 Except.ok ()
 ```
 ```leanOutput mmMambaConfig
-([8, 256], [8, 256])
+([8], [8, 256])
 ```
 
 `[0, 256]` is a valid tensor shape, but a nonempty Mamba stack requires a positive sequence length,
 and `validate` reports the violation before a scan runs. The shape calculation in the last line is
 independent of validation.
 
-An empty `modelWidths` list builds only the vocabulary-to-vocabulary linear head. That model
-accepts a zero-length sequence, and its validation ignores the unused scan settings. The vocabulary
-size must be positive, and nonempty layers also require positive model widths:
+An empty `modelWidths` list builds only an embedding of the vocabulary's width and the
+vocabulary-to-vocabulary linear head. That model accepts a zero-length sequence, and its validation
+ignores the unused scan settings. The vocabulary size must be positive, and nonempty layers also
+require positive model widths:
 
 ```lean (name := mmMambaHead)
 example :
@@ -951,12 +1026,11 @@ example :
   decide
 ```
 
-Input and output shapes coincide because the model predicts a distribution over the same
-vocabulary at every position, so next-token training shifts the target by one position without
-any reshaping. The two representations still differ: an input row is a one-hot token, while an
-output row is a vector of logits over all possible next tokens, which a loss or a sampling rule
-interprets. The hidden widths, thirty-two and then sixteen, are independent of the external width
-256, which the vocabulary projection restores after the recurrent layers.
+The input is one token id per position and the output one row of logits over the same vocabulary
+per position, so next-token training shifts the token ids by one position and scores the logits
+against them as labels (`target := .labels (mmMamba.tokenShape 8) [] 256`). The hidden widths,
+thirty-two and then sixteen, are independent of the external width 256, which the embedding maps
+from and the vocabulary projection restores after the recurrent layers.
 
 In the trainable core, $`\Delta`, $`B_t` and $`C_t` are computed from the current token features.
 The recurrence is `Mamba.run` in
@@ -1177,6 +1251,31 @@ The `fno1d_burgers` command uses this constructor on a one-dimensional grid, wit
 and weight layout on CPU and CUDA; the selected runtime determines how the transforms execute. The
 Burgers case study in {ref "model-examples-deep-dive"}[Case Studies] follows that computation in
 detail.
+
+## DeepONet
+
+A DeepONet {Informal.citep deeponet2021}[] learns an operator $`G` from samples
+$`(u, y, G(u)(y))`: a branch network maps the values of $`u` at fixed sensors to features
+$`b_k(u)`, a trunk network maps the query point $`y` to features $`t_k(y)`, and the prediction is
+
+$$`G(u)(y)\approx\sum_{k<p}b_k(u)\,t_k(y)+b_0.`
+
+`nn.deepONet branch trunk` takes the two networks as any models and reads rows of the sensor
+values followed by the query point; the inner products of all rows are one batched matrix product,
+and with `outputs` channels each channel has its own block of branch features and its own bias.
+For the antiderivative operator with 100 sensors:
+
+```lean (name := mmDeepONet)
+example : nn.Builder
+    (nn.Sequential [64, 100 + 1] [64, 1]) := do
+  let branch ← nn.mlp 100 40 { hiddenWidths := [40] }
+    (batchShape := [64])
+  let trunk ← nn.Sequential![
+    nn.mlp 1 40 { hiddenWidths := [40] }
+      (batchShape := [64]),
+    nn.op .relu]
+  pure (nn.deepONet branch trunk)
+```
 
 # References
 

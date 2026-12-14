@@ -585,22 +585,33 @@ def Op.rule? [Op.Capabilities α] :
           (Linear.batchForward lead { weight := dxs.1, bias := dxs.2.1 } xs.2.2.1 +
             Linear.batchForward lead { weight := xs.1, bias := Tensor.full _ (0 : α) } dxs.2.2.1,
             ()) }
-  | _, _, .attentionFromScores mask => some
+  | _, _, .attentionFromScores masking .unweighted => some
       { forward := fun xs =>
-          (Attention.weightedValues (Attention.weights xs.1 mask) xs.2.1
+          (Attention.weightedValues (Attention.weights xs.1 (Op.maskOf masking xs.2.2)) xs.2.1
+            none, ())
+        backward := fun xs g =>
+          let gradients := Attention.weightedValuesBackward
+            (Attention.weights xs.1 (Op.maskOf masking xs.2.2)) xs.2.1 (Tensor.full _ 1) g.1
+          (gradients.1, gradients.2.1, Op.maskTangents masking)
+        jvp? := some fun xs dxs =>
+          (Attention.weightedValuesJVP (Attention.weights xs.1 (Op.maskOf masking xs.2.2)) xs.2.1
+            (Tensor.full _ 1) dxs.1 dxs.2.1 (Tensor.zeros _), ()) }
+  | _, _, .attentionFromScores masking .weighted => some
+      { forward := fun xs =>
+          (Attention.weightedValues (Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)) xs.2.1
             (some xs.2.2.1), ())
         backward := fun xs g =>
-          let weights := Attention.weights xs.1 mask
+          let weights := Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)
           let (ds, dv, dm) := Attention.weightedValuesBackward weights xs.2.1 xs.2.2.1 g.1
-          (ds, dv, dm, ())
+          (ds, dv, dm, Op.maskTangents masking)
         prepare := fun xs flags =>
-          let weights := Attention.weights xs.1 mask
+          let weights := Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)
           ⟨(Attention.weightedValues weights xs.2.1 (some xs.2.2.1), ()), fun g =>
             let (ds, dv, dm) := Attention.weightedValuesBackward weights xs.2.1 xs.2.2.1 g.1
-            Port.Tangents.select _ flags (ds, dv, dm, ())⟩
+            Port.Tangents.select _ flags (ds, dv, dm, Op.maskTangents masking)⟩
         prepare_eq := by intros; rfl
         jvp? := some fun xs dxs =>
-          (Attention.weightedValuesJVP (Attention.weights xs.1 mask) xs.2.1
+          (Attention.weightedValuesJVP (Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)) xs.2.1
             xs.2.2.1 dxs.1 dxs.2.1 dxs.2.2.1, ()) }
   | _, _, .sort dim descending => some
       { forward := fun xs =>
@@ -1222,6 +1233,38 @@ def Op.rule? [Op.Capabilities α] :
               dilation groups 1 valid
               (Tensor.reshape g.1 _ (Shape.size_conv_expandAxis hlead hy).symm)) _
               (Shape.size_eq_of_expandAxis hlead hx).symm, ())
+        prepare := fun xs flags =>
+          ⟨(Tensor.reshape
+            (Tensor.conv (Tensor.reshape xs.2.2.1 _ (Shape.size_eq_of_expandAxis hlead hx)) xs.1
+                dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid +
+              Tensor.broadcast xs.2.1
+                (s.conv k dims stride padLow padHigh (fun _ => 1) dilation 1) (fun _ =>
+                  dims.output stride padLow padHigh (fun _ => 1) dilation 1 ⟨1, by omega⟩)
+                (dims.broadcastDims_conv stride padLow padHigh (fun _ => 1) dilation 1))
+            _ (Shape.size_conv_expandAxis hlead hy), ()), fun g =>
+          (if flags.1 then some (
+              Tensor.convBackwardWeight (Tensor.reshape xs.2.2.1 _
+                (Shape.size_eq_of_expandAxis hlead hx)) dims stride padLow padHigh (fun _ => 1)
+                dilation groups 1 valid
+                (Tensor.reshape g.1 _ (Shape.size_conv_expandAxis hlead hy).symm))
+              else none,
+            if flags.2.1 then some (
+              Tensor.castShape
+                  (Tensor.reduce .sum
+                    (Tensor.reshape g.1 _ (Shape.size_conv_expandAxis hlead hy).symm)
+                  (Shape.otherAxes (s.conv k dims stride padLow padHigh (fun _ =>
+                  1) dilation 1) [dims.output stride padLow padHigh (fun _ =>
+                  1) dilation 1 ⟨1, by omega⟩]) false)
+                (Shape.reduce_conv_otherAxes dims stride padLow padHigh (fun _ => 1) dilation 1))
+              else none,
+            if flags.2.2.1 then some (
+              Tensor.reshape (Tensor.convBackwardInput xs.1 dims stride padLow padHigh (fun _ => 1)
+                dilation groups 1 valid
+                (Tensor.reshape g.1 _ (Shape.size_conv_expandAxis hlead hy).symm)) _
+                (Shape.size_eq_of_expandAxis hlead hx).symm)
+              else none,
+            ())⟩
+        prepare_eq := by intros; rfl
         jvp? := some fun xs dxs =>
           let bias (b : Tensor α [k.extent (dims.kernel ⟨0, by omega⟩)]) :=
             Tensor.broadcast b (s.conv k dims stride padLow padHigh (fun _ => 1) dilation 1)
@@ -1317,26 +1360,32 @@ def Op.rule? [Op.Capabilities α] :
               BatchNorm.runningNormalized xs.1 dim xs.2.2.2.1 xs.2.2.2.2.1 epsilon *
                 spread dxs.2.1) + spread dxs.2.2.1, ()) }
   | _, _, .multiheadAttention (batch := batch) (n := n) (numHeads := numHeads)
-      (dModel := dModel) (headDim := headDim) _ mask => some
+      (dModel := dModel) (headDim := headDim) _ masking => some
       { forward := fun xs =>
           (Tensor.mapLeading batch (fun x => MultiheadAttention.forward
             (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩) (query := x) (keyValue := x)
-            (mask := mask))
+            (mask := Op.maskOf masking xs.2.2.2.2.2))
             xs.2.2.2.2.1, ())
         backward := fun xs g =>
           let mha : MultiheadAttention α numHeads dModel headDim :=
             ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩
-          let gradients := MultiheadAttention.batchBackward mha mask batch xs.2.2.2.2.1 g.1
+          let gradients := MultiheadAttention.batchBackward mha (Op.maskOf masking xs.2.2.2.2.2)
+            batch xs.2.2.2.2.1 g.1
           let parameters := MultiheadAttention.sum mha gradients.2
           (parameters.queryWeight, parameters.keyWeight, parameters.valueWeight,
-            parameters.outputWeight, gradients.1, ())
-        order := [4, 0, 1, 2, 3]
-        order_perm := (by decide : ([4, 0, 1, 2, 3] : List (Fin 5)).Perm (List.finRange 5))
+            parameters.outputWeight, gradients.1, Op.maskTangents masking)
+        order := match masking with
+          | .masked => [4, 0, 1, 2, 3, 5]
+          | .unmasked => [4, 0, 1, 2, 3]
+        order_perm := by
+          cases masking
+          · exact (by decide : ([4, 0, 1, 2, 3] : List (Fin 5)).Perm (List.finRange 5))
+          · exact (by decide : ([4, 0, 1, 2, 3, 5] : List (Fin 6)).Perm (List.finRange 6))
         jvp? := some fun xs dxs =>
           (Tensor.zipEach batch [n, dModel] (fun (x dx : Tensor α [n, dModel]) =>
             MultiheadAttention.jvp (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩)
               (dmha := ⟨dxs.1, dxs.2.1, dxs.2.2.1, dxs.2.2.2.1⟩) (x := x) (dx := dx)
-              (mask := mask)) xs.2.2.2.2.1 dxs.2.2.2.2.1, ()) }
+              (mask := Op.maskOf masking xs.2.2.2.2.2)) xs.2.2.2.2.1 dxs.2.2.2.2.1, ()) }
   | _, _, .convTranspose (s := s) (k :=
       k) dims stride padLow padHigh outputPadding dilation groups => some
       { forward := fun xs =>
@@ -1363,6 +1412,38 @@ def Op.rule? [Op.Capabilities α] :
                 groups),
             Tensor.convTransposeBackwardInput xs.1 dims stride padLow padHigh outputPadding dilation
               groups g.1, ())
+        prepare := fun xs flags =>
+          ⟨((Tensor.convTranspose xs.2.2.1 xs.1 dims stride padLow padHigh outputPadding
+              dilation groups) +
+            (Tensor.broadcast xs.2.1
+                (s.convTranspose k dims stride padLow padHigh outputPadding dilation groups)
+                (fun _ =>
+                dims.transposeOutput stride padLow padHigh outputPadding dilation groups ⟨1,
+                by omega⟩)
+              (dims.broadcastDims_convTranspose stride padLow padHigh outputPadding dilation
+                  groups)), ()), fun g =>
+          (if flags.1 then some (
+              Tensor.convTransposeBackwardWeight xs.2.2.1 dims stride padLow padHigh outputPadding
+                dilation groups g.1)
+              else none,
+            if flags.2.1 then some (
+              Tensor.castShape
+                  (Tensor.reduce .sum g.1
+                  (Shape.otherAxes
+                  (s.convTranspose k dims stride padLow padHigh outputPadding dilation
+                  groups) [dims.transposeOutput stride padLow padHigh outputPadding dilation groups
+                  ⟨1, by omega⟩]) false)
+                (Shape.reduce_convTranspose_otherAxes dims stride padLow padHigh outputPadding
+                    dilation
+                  groups))
+              else none,
+            if flags.2.2.1 then some (
+              Tensor.convTransposeBackwardInput xs.1 dims stride padLow padHigh outputPadding
+                dilation
+                groups g.1)
+              else none,
+            ())⟩
+        prepare_eq := by intros; rfl
         jvp? := some fun xs dxs =>
           let bias (b : Tensor α [groups * k.extent (dims.kernel ⟨0, by omega⟩)]) :=
             Tensor.broadcast b
@@ -1546,6 +1627,12 @@ def Op.rule? [Op.Capabilities α] :
       { forward := fun xs => (Tensor.map (fun j => ((j.val : Nat) : α)) xs.1, ())
         backward := fun _ _ => ((), ())
         jvp? := some fun _ _ => (Tensor.full _ 0, ()) }
+  | _, _, .cast (.integer signed _) => some
+      { forward := fun xs => (Tensor.map (fun w =>
+          let v := Word.toInteger signed w
+          if v < 0 then -((v.natAbs : Nat) : α) else ((v.toNat : Nat) : α)) xs.1, ())
+        backward := fun _ _ => ((), ())
+        jvp? := some fun _ _ => (Tensor.full _ 0, ()) }
   | _, _, @Op.encodeIndex _ _ signed width => some
       { forward := fun xs => (Op.indexWords width xs.1, ())
         backward := fun _ _ => ((), ())
@@ -1560,18 +1647,18 @@ def Op.rule? [Op.Capabilities α] :
         check := fun xs flags => (Op.wordIndices signed xs.1).map fun y =>
           ⟨(y, ()), fun _ => Port.Tangents.select _ flags ((), ())⟩
         check_eq := fun xs _ => Op.wordIndices_map h signed xs.1 _ }
-  | _, _, .scaledDotProductAttention mask schedule => some
+  | _, _, .scaledDotProductAttention masking schedule => some
       { forward := fun xs =>
           (Tensor.scaledDotProductAttention xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1.item
-              mask none schedule, ())
+              (Op.maskOf masking xs.2.2.2.2) none schedule, ())
         backward := fun xs g =>
           let gradients :=
               Tensor.scaledDotProductAttentionBackward xs.1 xs.2.1 xs.2.2.1
-                  xs.2.2.2.1.item mask none g.1
-          (gradients.1, gradients.2.1, gradients.2.2.1, (), ())
+                  xs.2.2.2.1.item (Op.maskOf masking xs.2.2.2.2) none g.1
+          (gradients.1, gradients.2.1, gradients.2.2.1, (), Op.maskTangents masking)
         jvp? := some fun xs dxs =>
           (Tensor.scaledDotProductAttentionJVP xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1.item
-              mask none dxs.1 dxs.2.1
+              (Op.maskOf masking xs.2.2.2.2) none dxs.1 dxs.2.1
             dxs.2.2.1 none, ()) }
   | _, _, .reduce op dims keepdim h order => some
       { forward := fun xs => (match op, h with

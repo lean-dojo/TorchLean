@@ -12,16 +12,18 @@ public import TorchLean.NN.IR.Tangent
 public import TorchLean.NN.PyTorch.Export.IR
 public import TorchLean.NN.Subprocess
 public import TorchLeanTest.Harness
+public import TorchLean.Tensor.ConfiguredBinary.Erf
 
 /-!
 # PyTorch parity of emitted modules at special values
 
 Runs the module that `TorchLean.PyTorch.emit` writes for SiLU and both GELU formulas in binary64 at
 `±∞`, `±0`, a NaN and four finite points. It compares the result with the graph's evaluation in
-`Float`, where `run.reference.erf` supplies the error function that `Float` lacks. The results
-agree bit for bit at `±∞` and `±0`, both are NaNs at the NaN, and elsewhere both are finite and
-agree to a relative `1e-12`. Each formula reads its own input, so that the autograd slope at that
-input comes from that formula alone, and at `-∞` and `+∞` the slope must be exactly `+0` and `1`.
+`Float`, whose error function is FloatLib's `Model.erf` at binary64 (`floatErf`). The results
+agree bit for bit at `+∞` and `±0`, both are NaNs at the NaN and at `-∞` (each formula's `-∞ · 0`),
+and elsewhere both are finite and agree to a relative `1e-12`. Each formula reads its own input, so
+that the autograd slope at that input comes from that formula alone, and at `-∞` and `+∞` it must
+be a NaN, as the formulas give it.
 `run.checkCases` then runs the modules of its cases in binary64 and binary32. They are the extrema
 at every pair and
 `relu` at each of `±0`, `±1`, `±∞` and a NaN, a product whose regrouped partial products overflow, a
@@ -51,18 +53,6 @@ namespace Interop.IRPyTorch
 /-- The points: `-∞`, `+∞`, `-0`, `+0`, a NaN and four finite inputs. -/
 def points : Array Float := #[-1 / 0, 1 / 0, -0.0, 0, 0 / 0, 1, -1, 30, -30]
 
-/-- `erf x` in binary64: `±1` where `|x| ≥ 6`, to which `erf` rounds, and otherwise the series
-`2 / √π · exp (-x²) · Σ (2x²)ⁿ x / (2n + 1)!!` to `n = 128`, whose terms have the sign of `x`. -/
-def run.reference.erf (x : Float) : Float := Id.run do
-  if x ≥ 6 then return 1
-  if x ≤ -6 then return -1
-  let mut term := x
-  let mut sum := x
-  for n in [0:128] do
-    term := term * (2 * x * x) / (2 * n.toFloat + 3)
-    sum := sum + term
-  return 1.1283791670955126 * Float.exp (-(x * x)) * sum
-
 /-- Inputs `0`, `1` and `2`, each `[9]`, read by SiLU, the tanh GELU and the exact GELU in that
 order, whose results are concatenated. -/
 def activationsGraph : Except String IR.Graph :=
@@ -77,10 +67,8 @@ def activationsGraph : Except String IR.Graph :=
     (silu ++ geluTanh ++ gelu)
   b.build #[y.headD x]
 
-/-- The graph's outputs in `Float` with `points` at each input and `reference.erf` for the error
-function. -/
+/-- The graph's outputs in `Float` with `points` at each input. -/
 def run.reference : Except String (List (ErasedValue Float)) :=
-  letI : Erf Float := ⟨reference.erf⟩
   activationsGraph >>= fun g => g.eval ({} : IR.Payload Float)
     (List.replicate 3 ⟨.value [9], Tensor.ofFlatFn fun i => points[i.val]!⟩)
 
@@ -405,8 +393,8 @@ def run.checkCases : IO Unit := do
         (runs[j]!.zip want).all fun (a, b) => a == b || (nan a && nan b) do
       throw (IO.userError s!"irpytorch_parity: run {j}: PyTorch {runs[j]!}, Lean {want}")
 
-/-- Compare the emitted module with `run.reference` at `points` and its slopes at `-∞` and `+∞`
-with `+0` and `1`, then run `run.checkCases`. -/
+/-- Compare the emitted module with `run.reference` at `points`, check that its slopes at `-∞` and
+`+∞` are NaNs, then run `run.checkCases`. -/
 def run : IO Unit := do
   IO.println "irpytorch_parity: begin"
   -- PyTorch counts as installed at the release that `scripts/checks/frontends.py` names or a later
@@ -438,15 +426,14 @@ def run : IO Unit := do
     let b := expected[j]!
     let p := points[j % points.size]!
     let agree :=
-      if p.isNaN then a.isNaN && b.isNaN
+      if b.isNaN then a.isNaN
       else if p.isInf || p == 0 then a.toBits == b.toBits
       else a.isFinite && b.isFinite && decide (Float.abs (a - b) ≤ 1e-12 * max a.abs b.abs)
     unless agree do
       throw (IO.userError s!"irpytorch_parity: entry {j}: PyTorch {a} ({a.toBits}), \
         Lean {b} ({b.toBits})")
-  unless slopes == #[(0 : Float), 1, 0, 1, 0, 1].map (·.toBits.toNat) do
-    throw (IO.userError s!"irpytorch_parity: slopes {slopes} at -∞ and +∞, expected the words of \
-      +0 and 1")
+  unless slopes.size == 6 && slopes.all fun w => (Float.ofBits w.toUInt64).isNaN do
+    throw (IO.userError s!"irpytorch_parity: slopes {slopes} at -∞ and +∞, expected NaNs")
   run.checkCases
   IO.println "irpytorch_parity: ok"
 

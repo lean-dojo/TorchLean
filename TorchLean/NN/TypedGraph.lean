@@ -107,7 +107,7 @@ where each node stores enough information to compute parent contributions when g
 cotangent.
 -/
 def GraphData.toTape {α : Type} {Δ : Type} [Storage α]
-  {Γ : List Shape} {ss : List Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
+  {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
   (d : Δ) : Tape (SomeTensor α) × TensorPack α (Γ ++ ss) :=
   match g with
   | .nil =>
@@ -119,7 +119,7 @@ def GraphData.toTape {α : Type} {Δ : Type} [Storage α]
       let (tNext, _id) := Tape.addNode (t := tPrev)
         (NodeData.toNode (some "typed-graph") node ctxPrev d)
       let ctxNext :=
-        Pack.cast (h := List.append_assoc Γ ssPrev [τ])
+        Pack.cast (h := SnocList.append_toList_snoc Γ ssPrev τ)
           (Pack.snoc (ss := Γ ++ ssPrev) (τ := τ) ctxPrev y)
       (tNext, ctxNext)
 
@@ -168,7 +168,7 @@ open TensorPack (getIdx)
 /-- Validate, evaluate and record each node on the runtime tape in one pass, stopping at the first
 validation failure. -/
 def lowerToTapeChecked {α Δ : Type} [Storage α]
-    {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (graph : Tape.GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ) :
     Result
       (Tape (SomeTensor α) × TensorPack α (Γ ++ ss)) :=
@@ -182,13 +182,13 @@ def lowerToTapeChecked {α Δ : Type} [Storage α]
       let value := node.forward context data
       let (nextTape, _) := tape.addNode (NodeData.toNode (some "typed-graph") node context data)
       let nextContext := Pack.cast
-        (h := List.append_assoc Γ previousShapes [outputShape])
+        (h := SnocList.append_toList_snoc Γ previousShapes outputShape)
         (Pack.snoc context value)
       pure (nextTape, nextContext)
 
 /-- Successful checked lowering produces the tape and context of `GraphData.toTape`. -/
 theorem lowerToTapeChecked_eq {α Δ : Type} [Storage α]
-    {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (graph : Tape.GraphData α Δ Γ ss)
     (inputs : TensorPack α Γ) (data : Δ)
     (result : Tape (SomeTensor α) × TensorPack α (Γ ++ ss))
     (checked : lowerToTapeChecked graph inputs data = .ok result) :
@@ -212,7 +212,7 @@ theorem lowerToTapeChecked_eq {α Δ : Type} [Storage α]
 
 /-- Validate runtime domains while evaluating the primal and tangent contexts together. -/
 def jvpChecked {α Δ : Type} [Storage α]
-    {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (graph : Tape.GraphData α Δ Γ ss)
     (inputs tangents : TensorPack α Γ) (data : Δ) :
     Result
       (TensorPack α (Γ ++ ss) × TensorPack α (Γ ++ ss)) :=
@@ -227,14 +227,14 @@ def jvpChecked {α Δ : Type} [Storage α]
       let tangent := node.jvp context tangentContext data
       let extend := fun (context : TensorPack α (Γ ++ previousShapes))
           (value : Tensor α outputShape) =>
-        Pack.cast (h := List.append_assoc Γ previousShapes [outputShape])
+        Pack.cast (h := SnocList.append_toList_snoc Γ previousShapes outputShape)
           (Pack.snoc context value)
       pure (extend context value, extend tangentContext tangent)
 
 /-- A successful `jvpChecked` returns `graph.eval inputs data` and
 `graph.jvpCtx inputs tangents data`. -/
 theorem jvpChecked_eq {α Δ : Type} [Storage α]
-    {Γ ss : List Shape} (graph : Tape.GraphData α Δ Γ ss)
+    {Γ : List Shape} {ss : SnocList Shape} (graph : Tape.GraphData α Δ Γ ss)
     (inputs tangents : TensorPack α Γ) (data : Δ)
     (result : TensorPack α (Γ ++ ss) × TensorPack α (Γ ++ ss))
     (checked : jvpChecked graph inputs tangents data = .ok result) :

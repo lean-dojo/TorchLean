@@ -136,10 +136,31 @@ def initOptimizer {α β : Type} [Storage α] [Storage β]
   pure initialState
 
 /--
+Apply a generic optimizer update from an already-computed, shape-aligned state gradient.
+
+On CUDA, native steps keep their moments on the device, apart from the `optim.Step.state` passed
+here. The two paths therefore cannot share an optimizer history, and switching between them needs
+a fresh `initOptimizer`.
+-/
+def update {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β]
+    [Context α]
+    {stateShapes inputShapes dataInputShapes : List Shape}
+    (module : nn.ObjectiveModule α β stateShapes inputShapes dataInputShapes)
+    (optimizer : optim.Optimizer α stateShapes)
+    (optimizerState : optimizer.State)
+    (gradients : TensorPack α stateShapes) :
+    IO optimizer.State := do
+  module.useOptimizerPath .host
+  -- Explicit optimizers read host tensors, including parameters initialized in CUDA buffers.
+  let _ ← module.getState
+  optimizer.step optimizerState (ScalarTrainer.state module) gradients
+
+/--
 The trainer's own step on a nonempty batch, when it has one (`ScalarTrainer.step?`, the CUDA
 trainer): the mean gradient is formed on the device in sample order, and `opt` updates the
-parameters from it once, with its CUDA kernel (`optim.Optimizer.native?`) when it has one and on the
-host otherwise. `readLoss` also returns the mean loss. `none` when the trainer has no such step.
+parameters from it once, with its device update (`optim.Optimizer.native?`) when it has one, as
+every library optimizer does, and on the host otherwise. `readLoss` also returns the mean loss.
+`none` when the trainer has no such step.
 -/
 def tryStep {α β : Type} [Storage α] [Storage β]
     [Context α]
@@ -154,10 +175,7 @@ def tryStep {α β : Type} [Storage α] [Storage β]
   | some step, none =>
     let stateRef ← IO.mkRef st
     let lossValue ← step (.host fun gradients => do
-        m.useOptimizerPath .host
-        -- The optimizer reads host tensors; synchronize device-resident parameters first.
-        let _ ← m.getState
-        stateRef.set (← opt.step (← stateRef.get) (ScalarTrainer.state m) gradients))
+        stateRef.set (← update m opt (← stateRef.get) gradients))
       batch readLoss
     pure (some (← stateRef.get, lossValue))
 

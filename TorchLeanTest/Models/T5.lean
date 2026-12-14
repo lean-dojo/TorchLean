@@ -349,8 +349,8 @@ def trainingRuns : List (IO (IO Unit)) :=
       (← IO.ofExcept (tokens 6 [8, 3] majorityInputs)) trainingInit
     let samples ← IO.ofExcept majoritySamples
     let label := s!"T5.forward ({v.label}) on the majority task"
-    if learns then learn label model (.crossEntropy 2) samples 0.1 (classes := 6)
-    else compareOnCUDA label model (.crossEntropy 2) samples
+    if learns then learn (indices := none) label model (.crossEntropy 2) samples 0.1 (classes := 6)
+    else compareOnCUDA (indices := none) label model (.crossEntropy 2) samples
 
 /-- Every check and training run, and the comparisons of the training on CUDA, for the CUDA suite
 to run. -/

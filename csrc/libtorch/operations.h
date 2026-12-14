@@ -18,6 +18,9 @@ TORCHLEAN_UNARY_EXPORT(sigmoid, stable_sigmoid(x))
 TORCHLEAN_UNARY_EXPORT(silu, staged_silu(x))
 TORCHLEAN_UNARY_EXPORT(tanh, aten<"tanh">(x))
 TORCHLEAN_UNARY_EXPORT(gelu, staged_gelu(x))
+// aten::erf, the device's error function (CUDA's erff and erf, within two units in the last
+// place of the rounded erf by CUDA's documentation), not FloatLib's correctly rounded one.
+TORCHLEAN_UNARY_EXPORT(erf, aten<"erf">(x))
 
 TORCHLEAN_BINARY_EXPORT(max, ieee_maximum(a, b))
 TORCHLEAN_BINARY_EXPORT(min, ieee_minimum(a, b))
@@ -41,6 +44,14 @@ TORCHLEAN_BINARY_EXPORT(lt, aten<"to.dtype">(aten<"lt.Tensor">(a, b), a.scalar_t
 TORCHLEAN_BINARY_EXPORT(le, aten<"to.dtype">(aten<"le.Tensor">(a, b), a.scalar_type()))
 TORCHLEAN_BINARY_EXPORT(gt, aten<"to.dtype">(aten<"gt.Tensor">(a, b), a.scalar_type()))
 TORCHLEAN_BINARY_EXPORT(ge, aten<"to.dtype">(aten<"ge.Tensor">(a, b), a.scalar_type()))
+// IEEE 754 equality and its negation as 1 or 0 in the operands' dtype: a NaN equals nothing, and
+// the two zeros are equal.
+TORCHLEAN_BINARY_EXPORT(eq, aten<"to.dtype">(aten<"eq.Tensor">(a, b), a.scalar_type()))
+TORCHLEAN_BINARY_EXPORT(ne, aten<"to.dtype">(aten<"ne.Tensor">(a, b), a.scalar_type()))
+// The classifications of each entry as 1 or 0 in its dtype.
+TORCHLEAN_UNARY_EXPORT(isnan, aten<"to.dtype">(aten<"isnan">(x), x.scalar_type()))
+TORCHLEAN_UNARY_EXPORT(isinf, aten<"to.dtype">(aten<"isinf">(x), x.scalar_type()))
+TORCHLEAN_UNARY_EXPORT(isfinite, aten<"to.dtype">(aten<"isfinite">(x), x.scalar_type()))
 TORCHLEAN_BINARY_EXPORT(mask, where(aten<"ne.Tensor">(b, scalar_for(b, 0.0)), a,
                                                  scalar_for(a, 0.0)))
 TORCHLEAN_TERNARY_EXPORT(select, where(aten<"ne.Tensor">(a, scalar_for(a, 0.0)), b, c))

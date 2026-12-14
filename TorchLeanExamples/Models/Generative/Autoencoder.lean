@@ -43,50 +43,49 @@ Data, hidden and latent widths (16, 8 and 4), shared by the model and the data l
 abbrev modelConfig : nn.Generative.Config :=
   { dataWidth := 16, hiddenWidth := 8, latentWidth := 4 }
 
-/-- Number of image vectors loaded for each training sample. -/
-def batchSize : Nat := 1
-
-/-- Input shape `[batchSize, 16]`: a batch of 16-value CIFAR image prefixes. -/
-abbrev inputShape := modelConfig.dataShape [batchSize]
-
-/-- Target shape, equal to `input` because the target is the input itself. -/
-abbrev outputShape := modelConfig.dataShape [batchSize]
+/-- Data shape of a minibatch of `batch` 16-value CIFAR image prefixes, the input and the target
+(the target is the input itself). -/
+abbrev dataShape (batch : Nat) : Shape := modelConfig.dataShape [batch]
 
 /--
-Trainable dense autoencoder: the public `nn.Generative.autoencoder` backbone with a sigmoid
-on its output. The command chooses the dataset, optimizer, runtime options and log path.
+Trainable dense autoencoder over a minibatch of `batch` vectors: the public
+`nn.Generative.autoencoder` backbone with a sigmoid on its output. The command builds it at its
+`--batch-size` and chooses the dataset, optimizer, runtime options and log path.
 -/
-def model : nn.Builder (nn.Sequential inputShape outputShape) :=
+def model (batch : Nat) : nn.Builder (nn.Sequential (dataShape batch) (dataShape batch)) :=
   nn.Sequential![
-    nn.Generative.autoencoder modelConfig [batchSize],
+    nn.Generative.autoencoder modelConfig [batch],
     nn.op .sigmoid
   ]
 
-/-- One-sample dataset whose input and target are the same 16-value CIFAR vector. -/
-def dataset (flags : Options.Training Options.NPY) (seed : Nat) :
-    Data.Dataset inputShape outputShape :=
-  RealData.cifarFeatureDataset batchSize modelConfig subcommand
+/-- One-minibatch dataset of `batch` 16-value CIFAR vectors, each its own target. -/
+def dataset (batch : Nat) (flags : Options.Training Options.NPY) (seed : Nat) :
+    Data.Dataset (dataShape batch) (dataShape batch) :=
+  RealData.cifarFeatureDataset batch modelConfig subcommand
     (fun tensor ↦ { input := tensor, target := tensor })
     flags.data seed
 
-/-- Check that the CIFAR-10 image and label files exist, then train the autoencoder with Adam at
-the `--lr` learning rate and mean squared error. -/
+/-- Check that the CIFAR-10 image and label files exist, then train the autoencoder at the
+`--batch-size` minibatch with Adam at the `--lr` learning rate and mean squared error. -/
 def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
-    IO (Trainer.TrainedModel inputShape outputShape) := do
+    IO Trainer.Report := do
   RealData.cifar10.requireFiles subcommand flags.data
+  let batch := flags.training.batchSize
   let trainer :=
-    Trainer.create model <|
+    Trainer.create (model batch) <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
           objective := .mse }
-  trainer.train
-    (dataset flags runtime.seed)
+  let trained ← trainer.train
+    (dataset batch flags runtime.seed)
     (flags.training.toTrainOptions
       (logTitle := "Autoencoder CIFAR reconstruction")
-      (logNotes := RealData.trainingNotes "cifar10" batchSize flags))
+      (logNotes := RealData.trainingNotes "cifar10" batch flags))
+  pure trained.report
 
 /--
-Entry point for CIFAR reconstruction. It loads one real CIFAR minibatch, builds the reconstruction
+Entry point for CIFAR reconstruction. It loads one real CIFAR minibatch of `--batch-size` images,
+builds the reconstruction
 sample `x -> x`, trains for `--steps` steps at learning rate `--lr` (by default 10 and `1e-3`),
 prints the training summary and writes the training log.
 -/

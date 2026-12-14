@@ -350,7 +350,12 @@ and to insert one, never while an array is hashed or compared or a tensor upload
 that miss the same values at once may each insert an entry of them), the profiler's per-device mark
 pools and per-thread call records (below), and a replay region's handles, which the region's own
 lock guards (the lock of all regions is taken when one opens or closes and when a handle is
-released on another thread than its region's). A replay
+released on another thread than its region's). PyTorch's CUDA build loads its linear-algebra
+kernels (`geqrf` and `linalg_householder_product`, which `householder_q` calls) on the process's
+first call of one of them, and two threads making that call at once fail; so the first
+`householder_q` call of a process factors a `1 × 1` matrix while every other caller waits
+(`load_linear_algebra` in `torchlean.cpp`), and a program needs no factorization of its own before
+its threads start. A replay
 region may compute on several devices: each call is logged with the device selected when it is
 made, which its replay must have selected too, the graphs of each device are captured on a stream
 of their own and run on that device's current stream, and a copy between devices
@@ -527,6 +532,8 @@ Coverage by test module:
 | `TorchLeanTest/CUDA/Steps.lean` | Training steps in binary64, binary16 and bfloat16 and with mixed precision; Muon's and SOAP's device kernels against their host specifications; dropout streams and BatchNorm statistics against the host; run checkpoints of every optimizer, on CUDA, with mixed precision and on the CPU, against a run that never stopped, and the bytes of checkpoint blocks; the optimizer-state readback. |
 | `TorchLeanTest/CUDA/Replay.lean` | Regions replayed as CUDA graphs against the same calls run one by one, and training with replays against training without them, also with dropout, over more batch sizes than a trainer keeps replays for, and of convolutional networks. |
 | `TorchLeanTest/CUDA/Devices.lean` | With two devices visible: the device selected for a thread and for the process while buffers are alive, copies between devices byte for byte in four dtypes, the order of a copy between devices with the work of both, operations, the generated product, a two-stage pipeline and training on the second device against the first, two threads on two devices at once, a reverse sweep and SOAP on a parameter of the second device, and the refusal of an operation on buffers of two devices. On every visible device: the allocator's peak after a reset. |
+| `TorchLeanTest/CUDA/DeviceOptimizers.lean` | With two devices visible: three steps of every `optim.Algorithm` with the parameters in each placement over two devices, every parameter and state tensor on its parameter's device and bit for bit the steps with all parameters on the first device |
+| `TorchLeanTest/CUDA/LinalgLoad.lean` | With two devices visible: SOAP's steps on four threads at once, two on each device, starting with the first QR factorization of the process when `gpu_checks LinalgLoad.run` runs it alone, against the same steps on the first device alone, bit for bit. |
 | `TorchLeanTest/CUDA/BatchStep.lean` | Batch steps written from the public parts of the trainer's step, one sample by sample and one with half its samples on a second session kept in the step's state, against the trainer's own step, bit for bit; a step's settings in run checkpoints, a step that refuses checkpoints, the one reset of a step's state when the trainer opens, and a step whose reset fails. |
 | `TorchLeanTest/CUDA/BufferRead.lean` | A buffer update reads a parameter's master value under bfloat16 mixed precision, whether or not the parameters are read back between steps, and an update handed to a sink reads no parameter while its forward is recorded. |
 | `TorchLeanTest/CUDA/HostOptimizer.lean` | The host steps `Buffer.axpyHost` and `Buffer.adamStepHost` against `Buffer.axpy` and `Buffer.adamStep` on a device, word for word apart from NaN encodings, in binary32, binary64, bfloat16 and binary16, with the Adam step's range repairs and the errors of malformed operands. |

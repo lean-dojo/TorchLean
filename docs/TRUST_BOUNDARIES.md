@@ -757,7 +757,9 @@ mixing, and inverse FFT call the library's numerical primitives.
   replay are trusted native code like the rest: buffers (`torchlean_cuda_buffer_zeros_like_io`, in
   `csrc/libtorch/buffer.cpp`), arithmetic (`cast`, `mean_updates`, `reindex`, `largest_nonfinite`
   and `householder_q`, which calls ATen's `geqrf` and `linalg_householder_product`, in
-  `torchlean.cpp`), runtime controls
+  `torchlean.cpp`; PyTorch's CUDA build loads the library of these kernels on the process's first
+  call of one of them, and two threads making that call at once fail, so the first `householder_q`
+  call of a process factors a `1 × 1` matrix while every other caller waits), runtime controls
   (`torchlean_libtorch_compute_capability` and `torchlean_libtorch_reset_peak_memory`, which
   restarts the allocator's peak counters on every device, in `controls.cpp`), the profiler
   (`torchlean_profiler_mark`, `resolve`, `calls`, `scope` and `counter`, in `controls.cpp`) and the
@@ -779,7 +781,10 @@ mixing, and inverse FFT call the library's numerical primitives.
   check a copy's order with the work of both devices, and compare operations, a two-stage pipeline,
   training and concurrent threads on a second device with the first, every optimizer's steps on
   parameters of both devices (`TorchLeanTest/CUDA/DeviceOptimizers.lean`) with the same steps on the
-  first, and a replay region on both devices with its calls run one by one; nothing here is proved.
+  first, SOAP's steps on four threads of two devices at once with the same steps on the first device
+  alone (`TorchLeanTest/CUDA/LinalgLoad.lean`, which `gpu_checks LinalgLoad.run` runs from the first
+  QR factorization of its process), and a replay region on both devices with its calls run one by
+  one; nothing here is proved.
 - The 16-bit scalars are FloatLib's native carriers `FloatLib.Floats.Native.Half` and
   `FloatLib.Floats.Native.BFloat16`: interchange words with a proof that the word is not a NaN word
   other than the quiet NaN, so no value of either type lies outside its format. FloatLib proves

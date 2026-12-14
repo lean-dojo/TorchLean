@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -2659,6 +2660,21 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_layer_norm_bwd(
   });
 }
 
+namespace {
+
+// PyTorch's CUDA build keeps its linear-algebra kernels (`geqrf`, `linalg_householder_product`
+// and the rest) in libtorch_cuda_linalg, which it loads on the process's first call of one of
+// them; two threads making that first call at once fail ("lazy wrapper should be called at most
+// once"). So the first call of this function in the process factors a 1 × 1 matrix on `like`'s
+// device while every other caller waits, and the library is loaded before any of them goes on.
+// Every export that calls an ATen linear-algebra operator calls this first.
+void load_linear_algebra(const Tensor& like) {
+  static std::once_flag loaded;
+  std::call_once(loaded, [&] { aten<"geqrf">(aten<"ones">({1, 1}, options(like))); });
+}
+
+}  // namespace
+
 // The orthogonal factor of a Householder QR factorization of an `n × n` matrix, each column
 // multiplied by the sign of the triangular factor's diagonal entry
 // (`TorchLean.Tensor.householderQ`). `linalg_qr`'s `str mode` cannot pass the stable dispatcher,
@@ -2671,6 +2687,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_householder_q(
     TORCHLEAN_CHECK(!sixteen_bit(a.scalar_type()),
                     "householderQ: QR factorization supports binary32 and binary64 only, so SOAP "
                     "cannot train in binary16 or bfloat16");
+    load_linear_algebra(a);
     const auto factors = aten<"geqrf">(a);
     const auto q = aten<"linalg_householder_product">(factors[0], factors[1]);
     const auto diagonal = aten<"diagonal">(factors[0]);

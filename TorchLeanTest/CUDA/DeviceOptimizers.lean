@@ -65,9 +65,10 @@ def stateTensors (history : Session.OptimizerState) : IO (List (ℕ × Buffer)) 
 /-- Three steps of `algorithm`'s device update on two `2 × 3` parameters of one session whose
 device values are on `homes.1` and `homes.2`, whatever device is selected, from gradients uploaded
 on those devices: after every step, the bytes of both parameters and of every state tensor
-(`stateTensors`). Each of them must be on its parameter's device. -/
-def steps (name : String) (algorithm : optim.Algorithm Float) (homes : UInt32 × UInt32) :
-    IO (List ByteArray) := do
+(`stateTensors`). Each of them must be on its parameter's device. `start` runs once the session,
+its parameters and its optimizer are made, before the first step. -/
+def steps (name : String) (algorithm : optim.Algorithm Float) (homes : UInt32 × UInt32)
+    (start : IO Unit := pure ()) : IO (List ByteArray) := do
   let session ← Session.create (α := Float) { backend := .maintained .cuda }
   let p ← Param.create
     (Tensor.ofFlatFn (s := [2, 3]) fun ⟨index, _⟩ => (index.toFloat + 1) / 7)
@@ -83,6 +84,7 @@ def steps (name : String) (algorithm : optim.Algorithm Float) (homes : UInt32 ×
   let history ← Session.OptimizerState.create
   let mut homeOf : Std.HashMap ℕ UInt32 := {}
   let mut bytes : List ByteArray := []
+  start
   for step in [0:3] do
     session.resetTape
     try

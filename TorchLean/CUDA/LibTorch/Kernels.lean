@@ -439,6 +439,8 @@ each column multiplied by the sign of the triangular factor's diagonal entry, `-
 entry and `1` otherwise. The factorization is ATen's `geqrf` in binary32 or binary64, and the factor
 the product of its reflectors (`linalg_householder_product`), the two steps of ATen's `linalg_qr`;
 that it agrees with `Tensor.householderQ`, the factor these signs single out, is not proved.
+Threads may call it at once, also for the first factorization of the process: the first call loads
+PyTorch's CUDA linear-algebra library while every other caller waits.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_householder_q"]
 opaque householderQ (A : @& Buffer) (n : UInt32) : Buffer

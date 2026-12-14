@@ -11,7 +11,7 @@ data, the helper scripts below place it under the ignored `data/` directory.
 
 The main Lean dependencies are pinned in `lake-manifest.json`, in the guide's
 `home_page/blueprint/lake-manifest.json` and in the Python binding's
-`bindings/python/lake-manifest.json`. The packages share `.lake/packages/`, where Lake fetches
+`python/native/lake-manifest.json`. The packages share `.lake/packages/`, where Lake fetches
 their source and license files.
 
 | Component | Role in TorchLean | Notice |

@@ -32,7 +32,7 @@ python -m pip install -e python
 scripts/lake.sh build verify
 ```
 
-The optional Python binding in `bindings/python` calls the same checker inside Python. Once it's
+The optional Python binding in `python/native` calls the same checker inside Python. Once it's
 installed, `compile` and `verify` select it automatically, and a `checker=` argument selects an
 executable instead.
 

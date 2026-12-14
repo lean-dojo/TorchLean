@@ -163,7 +163,7 @@ fi
 # package through its `.lake/build-cpu` link and share its `.lake/packages` (their `packagesDir`).
 path_dependency=false
 if [[ "$repo_root" == "$default_repo_root/home_page/blueprint" ||
-      "$repo_root" == "$default_repo_root/bindings/python" ]]; then
+      "$repo_root" == "$default_repo_root/python/native" ]]; then
   path_dependency=true
   checkout_root="$default_repo_root"
 else

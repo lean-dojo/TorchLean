@@ -14,10 +14,10 @@ CPU runtime from this checkout. From the TorchLean checkout, with that environme
 
 ```bash
 python -m pip install "setuptools>=82" setuptools-lean wheel
-TORCHLEAN_PACKAGE_ROOT="$PWD/bindings/python" PYTHON3="$(command -v python)" \
+TORCHLEAN_PACKAGE_ROOT="$PWD/python/native" PYTHON3="$(command -v python)" \
   scripts/lake.sh build +TorchLeanPython:nerodiaExt
-TORCHLEAN_PACKAGE_ROOT="$PWD/bindings/python" PYTHON3="$(command -v python)" \
-  scripts/lake.sh env python -m pip install --no-build-isolation "$PWD/bindings/python"
+TORCHLEAN_PACKAGE_ROOT="$PWD/python/native" PYTHON3="$(command -v python)" \
+  scripts/lake.sh env python -m pip install --no-build-isolation "$PWD/python/native"
 ```
 
 The wrapper keeps both the extension build and the packaging step in the CPU build profile and

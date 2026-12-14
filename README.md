@@ -152,7 +152,7 @@ A successful check tells us the graph is well formed. We still need a separate a
 the graph represents the original Python program. To see how its outputs compare with Python on a
 given input, or export it to Lean for a proof, try the [captured computation
 example](https://lean-dojo.github.io/TorchLean/examples/verify/). The [Python
-binding](bindings/python/README.md) lets you run the checker in the same process.
+binding](python/native/README.md) lets you run the checker in the same process.
 
 ## Commands
 
@@ -411,7 +411,7 @@ precision rules, control-flow semantics and refusal cases.
   `csrc/runtime`.
 - [`python`](python/README.md): the `torchlean` Python package, which imports PyTorch and JAX
   graphs, StableHLO modules and the static part of ONNX models into the IR and checks them.
-- [`bindings/python`](bindings/python/README.md): the optional in-process Python binding of the
+- [`python/native`](python/native/README.md): the optional in-process Python binding of the
   checker.
 - [`scripts`](scripts/README.md): the build, test and check scripts.
 - `home_page`: the website, with the guide's source in `home_page/blueprint/TorchLeanBlueprint`.

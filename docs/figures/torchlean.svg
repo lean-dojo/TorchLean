@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="380" viewBox="0 0 1080 380"><title>How computations enter TorchLean</title><defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#738498" d="M0 0L10 5L0 10Z"/></marker></defs>
+<text x="144" y="24" font-size="15" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#445870">INPUT</text>
+<text x="532" y="24" font-size="15" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#445870">REPRESENTATION</text>
+<text x="920" y="24" font-size="15" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#445870">WHAT WE CAN DO</text>
+<rect x="4.0" y="43" width="280" height="70" rx="11" fill="#ffffff" stroke="#be5118" stroke-width="2"/><rect x="4.0" y="43" width="280" height="70" rx="11" fill="#be5118" fill-opacity=".06"/>
+<text x="144" y="75" font-size="20" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#17263b">PyTorch</text>
+<text x="144" y="99" font-size="17" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#445870">torch.export or FX</text>
+<path d="M285 78 C338 78 335 165 389 165" stroke="#738498" stroke-width="2" fill="none" marker-end="url(#tip)"/>
+<rect x="4.0" y="128" width="280" height="70" rx="11" fill="#ffffff" stroke="#be5118" stroke-width="2"/><rect x="4.0" y="128" width="280" height="70" rx="11" fill="#be5118" fill-opacity=".06"/>
+<text x="144" y="160" font-size="20" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#17263b">JAX</text>
+<text x="144" y="184" font-size="17" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#445870">Jaxpr</text>
+<path d="M285 163 C338 163 335 192 389 192" stroke="#738498" stroke-width="2" fill="none" marker-end="url(#tip)"/>
+<rect x="4.0" y="213" width="280" height="70" rx="11" fill="#ffffff" stroke="#be5118" stroke-width="2"/><rect x="4.0" y="213" width="280" height="70" rx="11" fill="#be5118" fill-opacity=".06"/>
+<text x="144" y="245" font-size="20" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#17263b">Other frameworks</text>
+<text x="144" y="269" font-size="17" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#445870">StableHLO or static ONNX</text>
+<path d="M285 248 C338 248 335 219 389 219" stroke="#738498" stroke-width="2" fill="none" marker-end="url(#tip)"/>
+<rect x="4.0" y="298" width="280" height="70" rx="11" fill="#ffffff" stroke="#2266b6" stroke-width="2"/><rect x="4.0" y="298" width="280" height="70" rx="11" fill="#2266b6" fill-opacity=".06"/>
+<text x="144" y="330" font-size="20" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#17263b">Lean</text>
+<text x="144" y="354" font-size="17" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#445870">TorchLean.nn</text>
+<path d="M285 333 C338 333 335 246 389 246" stroke="#738498" stroke-width="2" fill="none" marker-end="url(#tip)"/>
+<rect x="392" y="132" width="280" height="148" rx="14" fill="#ffffff" stroke="#2266b6" stroke-width="2.5"/><rect x="392" y="132" width="280" height="148" rx="14" fill="#2266b6" fill-opacity=".08"/>
+<text x="532" y="181" font-size="27" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#2266b6">TorchLean IR</text>
+<text x="532" y="216" font-size="19" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#17263b">Tensor operations</text>
+<text x="532" y="244" font-size="17" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#445870">Shapes, types and casts</text>
+<rect x="766.5" y="63" width="307" height="70" rx="11" fill="#ffffff" stroke="#2266b6" stroke-width="2"/><rect x="766.5" y="63" width="307" height="70" rx="11" fill="#2266b6" fill-opacity=".06"/>
+<text x="920" y="95" font-size="20" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#17263b">Check the graph</text>
+<text x="920" y="119" font-size="17" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#445870">Shapes and types</text>
+<path d="M674 173 C716 173 717 98 763 98" stroke="#738498" stroke-width="2" fill="none" marker-end="url(#tip)"/>
+<rect x="766.5" y="171" width="307" height="70" rx="11" fill="#ffffff" stroke="#2266b6" stroke-width="2"/><rect x="766.5" y="171" width="307" height="70" rx="11" fill="#2266b6" fill-opacity=".06"/>
+<text x="920" y="203" font-size="20" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#17263b">Run and compare</text>
+<text x="920" y="227" font-size="17" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#445870">On the same inputs</text>
+<path d="M674 206 C716 206 717 206 763 206" stroke="#738498" stroke-width="2" fill="none" marker-end="url(#tip)"/>
+<rect x="766.5" y="279" width="307" height="70" rx="11" fill="#ffffff" stroke="#13764e" stroke-width="2"/><rect x="766.5" y="279" width="307" height="70" rx="11" fill="#13764e" fill-opacity=".06"/>
+<text x="920" y="311" font-size="20" font-family="DejaVu Sans, sans-serif" font-weight="700" text-anchor="middle" fill="#17263b">Prove a property</text>
+<text x="920" y="335" font-size="17" font-family="DejaVu Sans, sans-serif" font-weight="400" text-anchor="middle" fill="#445870">In Lean</text>
+<path d="M674 239 C716 239 717 314 763 314" stroke="#738498" stroke-width="2" fill="none" marker-end="url(#tip)"/>
+</svg>

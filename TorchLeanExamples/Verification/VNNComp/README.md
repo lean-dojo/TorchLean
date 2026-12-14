@@ -1,9 +1,10 @@
 # VNN-COMP MNIST-FC suite
 
-`vnncomp-mnistfc` runs the MNIST-FC benchmark of VNN-COMP 2022 (`mnist_fc`), fully connected ReLU
-networks on the 784 pixels of an MNIST image, from JSON exports of one of its networks and of
-VNNLIB properties. For each instance it bounds the network's outputs on the input box and tries to
-show that none of them lies in the property's unsafe output region.
+We run the MNIST-FC benchmark from VNN-COMP 2022 (`mnist_fc`) with `vnncomp-mnistfc`. Each network
+is a fully connected ReLU network with one input per pixel of a 784-pixel MNIST image.
+
+We load the network and its VNNLIB properties from JSON. For each input box we bound the network's
+outputs and try to show that they stay outside the unsafe region.
 
 ## An example
 

@@ -11,9 +11,9 @@ $$
 \forall x \in \mathcal{X},\quad f_\theta(x)_y - f_\theta(x)_j > 0 \quad \text{for all } j \neq y,
 $$
 
-where $y$ is the label of $x\_0$. This page computes output bounds over $\mathcal{X}$ with interval
+where $y$ is the label of $x\_0$. We compute output bounds over $\mathcal{X}$ with interval
 bound propagation (IBP) and with CROWN, whose affine bounds keep more of the dependence of the
-outputs on the inputs, and then checks certificates exported by other tools. The checkers differ in
+outputs on the inputs, and then check certificates exported by other tools. The checkers differ in
 what they establish: some recompute bounds, while others only check the consistency of supplied
 bounds and witnesses.
 

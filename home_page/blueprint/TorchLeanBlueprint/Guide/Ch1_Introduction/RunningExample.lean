@@ -53,8 +53,7 @@ tag := "running-example"
 file := "Running-Example"
 %%%
 
-This tutorial follows one small program from its definition to a verification query: the
-`quickstart_mlp` example, which fits a two-layer ReLU network to a known piecewise-linear function.
+In `quickstart_mlp` we fit a two-layer ReLU network to a known piecewise-linear function.
 Because the target is known, we can do more than watch the loss decrease. We can write down weights
 that represent the target exactly, check the backward pass against difference quotients, and
 propagate an input region through the lowered graph to see how the output bounds change. The program

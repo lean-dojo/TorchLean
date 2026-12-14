@@ -5,8 +5,9 @@ layout: default
 
 # Getting Started
 
-With TorchLean [installed]({{ '/installation/' | relative_url }}), these three commands build the
-library, train a small network and bound a TorchLean model with interval bound propagation (IBP):
+Once you've [installed TorchLean]({{ '/installation/' | relative_url }}), run these commands from
+the repository root. We'll build the library, train a small network and try interval bound
+propagation (IBP) on a model.
 
 ```bash
 scripts/lake.sh build

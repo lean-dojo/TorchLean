@@ -58,10 +58,9 @@ tag := "conclusion"
 file := "Conclusion"
 %%%
 
-TorchLean is a framework for tensor programming, machine learning and scientific computing in
-Lean 4. Its specifications, executable implementations and proofs are definitions and theorems of
-one library, so a theorem and an execution can refer to the same definition, instantiated at
-different scalar types.
+Throughout this guide we've used the same Lean definitions to run tensor programs and prove
+properties about them. In many cases we can change the scalar type to study the same algorithm
+over the reals and in floating point.
 
 Our motivation goes beyond checking algorithms that already exist. A formal specification of an ML
 algorithm lets us study how it behaves once it is implemented, identify errors in implementations

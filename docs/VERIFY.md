@@ -1,8 +1,10 @@
 # The verification layer
 
-This is the reference for `TorchLean/Verify`, whose [README](../TorchLean/Verify/README.md) has a
-first example. File names that do not start with `TorchLean/` or `TorchLeanExamples/` are relative
-to `TorchLean/Verify`.
+Here we collect the checkers in `TorchLean/Verify` and the soundness theorems that explain what
+each check establishes. See the [worked example](../TorchLean/Verify/README.md).
+
+File names that do not start with `TorchLean/` or `TorchLeanExamples/` are relative to
+`TorchLean/Verify`.
 
 ## Directories and files
 

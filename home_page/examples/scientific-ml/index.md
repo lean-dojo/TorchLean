@@ -2,11 +2,12 @@
 title: Scientific ML
 ---
 
-This page covers two standard ways of training a neural network for a differential equation, both
-run in TorchLean. A Fourier neural operator (FNO) learns the solution operator of Burgers' equation
-from simulated solutions. A physics-informed neural network (PINN) learns a solution of a Poisson
-problem from the equation and its boundary conditions alone. A third part describes separate Lean
-checkers for exported PDE residuals and datasets, and what their results establish.
+We train two models for PDEs in Lean. For Burgers' equation, we train a Fourier neural operator
+(FNO) on simulated solutions to learn the solution operator. For the Poisson problem, we train a
+physics-informed neural network (PINN) using just the equation and its boundary conditions.
+
+We also show how to check exported PDE residuals and datasets in Lean and explain what each check
+establishes.
 
 ## Burgers' Equation
 

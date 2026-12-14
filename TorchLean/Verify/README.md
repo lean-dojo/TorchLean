@@ -1,9 +1,10 @@
 # `TorchLean/Verify`
 
-The verification layer: the checkers and workflows that turn a model, graph, certificate, dataset
-or PDE residual into something Lean can check, and the theorems that say what an accepted check
-means. External JSON is untrusted input. Acceptance means the file satisfied the predicate its
-checker implements, and a stronger claim needs one of the soundness theorems.
+We use `TorchLean.Verify` to check properties of models, graphs, datasets and PDE residuals. In
+many cases we can do the expensive computation outside Lean and check a certificate here.
+
+We treat external JSON as untrusted input. Each checker tests a specific predicate, and its
+soundness theorem tells us what we can conclude when it succeeds.
 
 ## An example
 

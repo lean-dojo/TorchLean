@@ -1,7 +1,7 @@
 # Floating-point deep dives
 
-These examples execute and prove facts about the floating-point behavior of TorchLean's scalar and
-tensor operations.
+We run the scalar and tensor operations in floating point and prove properties of their results in
+Lean.
 
 | File | What it shows |
 | --- | --- |

@@ -1,8 +1,9 @@
 # `TorchLean/NN/Optimizer`
 
-The optimizer updates and the proofs about them. `Update.lean` defines SGD, momentum SGD, AdaGrad,
-RMSProp, Adam, AdamW, Adadelta, GaLore-style projected SGD and Muon as pure functions on
-`Tensor α s`, and `SOAP.lean` defines SOAP. Each update returns the next state and parameters.
+We write an optimizer step as a pure function so we can reason about the update independently of
+the training loop. `Update.lean` defines SGD, momentum SGD, AdaGrad, RMSProp, Adam, AdamW,
+Adadelta, GaLore-style projected SGD and Muon as pure functions on `Tensor α s`, and `SOAP.lean`
+defines SOAP. Each update returns the next state and parameters.
 
 ## An example
 

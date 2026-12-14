@@ -1,10 +1,11 @@
 # `TorchLean/CUDA/LibTorch`
 
-The Lean side of the LibTorch GPU backend, for CUDA on NVIDIA and ROCm on AMD: the opaque buffer
-type, the foreign-function declarations of the ATen operations TorchLean calls, and the
-process-wide runtime controls. TorchLean keeps its own tape and selected local VJPs, while ATen
-computes tensor values and local backward operations with autograd recording disabled, so native
-calls never record a LibTorch autograd graph.
+We use LibTorch for both CUDA on NVIDIA GPUs and ROCm on AMD GPUs. Here we define the opaque
+buffer type, the foreign function declarations for ATen and the runtime controls shared by the
+process.
+
+TorchLean keeps its own tape and selected local VJPs. We call ATen to evaluate tensor operations
+and local backward passes with LibTorch's autograd recording disabled.
 
 ## An example
 

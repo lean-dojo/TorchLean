@@ -62,7 +62,7 @@ buffers whose lifetime matters. In PyTorch {Informal.citep pytorch2019}[] these 
 fields of mutable objects.
 
 Lean is a pure functional language, and TorchLean makes each of these dependencies an argument, a
-result or an effect that appears in a type. This page covers four parts of that design:
+result or an effect that appears in a type. We'll focus on four aspects of this design.
 
 - pure functions, whose results are determined by their arguments
 - explicit state, where parameters, buffers and optimizer state are values passed in and returned

@@ -33,7 +33,7 @@ open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 tag := "approximation-theory"
 %%%
 
-This page collects TorchLean's approximation theorems for ReLU networks: a constructive
+We've formalized several approximation results for ReLU networks, including a constructive
 one-dimensional theorem with an explicit width, versions of it in rounded and in IEEE arithmetic,
 and the Stone-Weierstrass argument for compact domains in several dimensions. Three kinds of
 statement appear, and their quantifiers distinguish them:

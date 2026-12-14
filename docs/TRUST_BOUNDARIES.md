@@ -1,10 +1,9 @@
 # TorchLean Trust Boundaries
 
-TorchLean uses Lean to state and prove mathematical claims about tensor programs, models and the
-artifacts they produce. Lean's kernel checks the definitions and the proofs of the theorems about
-them. The rest of the system is executable tools, native runtimes and external producers, whose
-outputs Lean may check. For each part, this document says what is proved, what is checked or
-tested, and what is assumed or trusted.
+Throughout TorchLean we distinguish between what we've proved in Lean, what we've checked on
+particular inputs and what we assume about external tools and runtimes. Lean's kernel checks the
+definitions and proofs. Below we describe the assumptions we make for each part of the library and
+the tests we run against other implementations.
 
 ## Levels of assurance
 

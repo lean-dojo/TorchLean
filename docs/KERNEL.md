@@ -1,10 +1,11 @@
 # GPU kernel generation for custom computations
 
-This is the reference for the compiler of `TorchLean/CUDA/Kernel`, which turns supported Lean
-scalar functions into CUDA source. NVRTC compiles that source at run time on NVIDIA GPUs, and
-hipRTC compiles the same source in a ROCm build on AMD GPUs. This page covers the precision and the
-source the compiler accepts, the derivative programs, the table lookups for unary functions, what
-is proved about the generated kernels, and where those proofs stop.
+We can generate GPU kernels directly from scalar functions written in Lean.
+`TorchLean/CUDA/Kernel` translates supported functions to CUDA source. NVRTC compiles it on NVIDIA
+GPUs and hipRTC compiles it on AMD GPUs.
+
+We explain which functions and precisions we support, how we compute gradients and look up unary
+functions, and which steps have Lean proofs.
 [`TorchLean/CUDA/Kernel/README.md`](../TorchLean/CUDA/Kernel/README.md) lists its modules, and
 [`TorchLean/NN/Kernel`](../TorchLean/NN/Kernel/README.md) has `f.run`, `f.zipWith` and
 `Program.run`, which run a computation on tensors. File names are relative to

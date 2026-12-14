@@ -1,10 +1,13 @@
 # `TorchLean/NN/IR`
 
-`IR` is TorchLean's graph language. Model lowering, verification, export, the widgets, forward
-execution and the PyTorch, JAX and StableHLO imports all use it. A graph (`IR.Graph`) is a list of
-nodes in evaluation order, where a node's id is its position, and a list of outputs. A node is a
-graph input, a constant of the payload, or a registered operator of `TorchLean.Op` with one
-reference per input port. The structural check `Graph.check` accepts exactly the well-formed graphs
+We use the same intermediate representation (IR) for models we write in Lean and computations we
+import from PyTorch, JAX, StableHLO or ONNX. This lets us reuse the code for execution,
+verification, visualization and export.
+
+A graph (`IR.Graph`) is a list of nodes in evaluation
+order, where a node's id is its position, and a list of outputs. A node is a graph input, a
+constant of the payload, or a registered operator of `TorchLean.Op` with one reference per input
+port. The structural check `Graph.check` accepts exactly the well-formed graphs
 (`Graph.check_ok_iff`). Typed programs (`IR.Program`) extend graphs with element types,
 conversions and calls, and flows (`IR.Flow`) add branches and loops over blocks.
 

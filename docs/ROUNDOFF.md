@@ -1,8 +1,9 @@
 # Runtime approximation and roundoff analysis
 
-This is the reference for `TorchLean/Verify/RuntimeApprox`, whose
-[README](../TorchLean/Verify/RuntimeApprox/README.md) has a first example. File names that do not
-start with `TorchLean/` are relative to `TorchLean/Verify/RuntimeApprox`.
+We start with error bounds for individual operators and combine them to bound the error in a
+forward or backward pass. See the [worked example](../TorchLean/Verify/RuntimeApprox/README.md).
+
+File names that do not start with `TorchLean/` are relative to `TorchLean/Verify/RuntimeApprox`.
 
 The theorems here bound the forward and backward error of a runtime computation against its real
 specification under stated local operator assumptions and tolerances: a runtime value is mapped

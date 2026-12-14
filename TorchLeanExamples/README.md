@@ -1,10 +1,8 @@
 # TorchLean Examples
 
-We wrote these examples to be changed, not only read. The small ones make it easy to try a tensor
-operation or alter a model and see what Lean accepts. The larger ones use the same APIs for
-training, imported graphs, numerical failures and verification problems where the details matter.
-
-If TorchLean is new to you, this is the shortest useful first pass:
+If you're getting started with TorchLean, I'd suggest running the three examples below and playing
+around with the tensor shapes and layers. We use the same API in the larger examples for training,
+importing models, studying numerical errors and verifying networks.
 
 ```bash
 scripts/lake.sh exe torchlean quickstart_tensors

@@ -22,13 +22,12 @@ tag := "ir-and-compilers"
 file := "IR-and-Compilers"
 %%%
 
-The previous pages built the forward IR from Lean models. This page treats the IR as a common
-formal representation of ML computations that do not start in Lean. A PyTorch module, a JAX
-function or a StableHLO module is captured by its own framework, translated into the records of
-TorchLean's registered operators, and loaded by Lean into a typed program. From then on the
-computation has a Lean semantics, and the same checker, interpreter, transformations and theorems
-apply to it whichever framework produced it. Researchers don't have to rewrite a model in Lean to
-analyze it.
+So far we've built graphs from models written in Lean. We use the same IR for computations
+written in other frameworks. We capture a PyTorch module or a JAX function, or read a StableHLO
+module, and translate the supported operations into TorchLean's registered operators.
+
+Once we load the result as a typed program in Lean, we can use the same checker, interpreter,
+transformations and theorems without rewriting the model by hand.
 
 The approach is framework-independent, but the supported fragment is finite and stated. Each
 importer translates the operations it knows into registered operators and refuses everything else

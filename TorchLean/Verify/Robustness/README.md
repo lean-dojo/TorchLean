@@ -1,6 +1,6 @@
 # `TorchLean/Verify/Robustness`
 
-Theorems that say what robustness certificates mean over `ℝ`. A Lipschitz bound turns an input
+We prove robustness guarantees for classifiers over `ℝ`. A Lipschitz bound turns an input
 perturbation into an output perturbation, and a positive logit margin keeps the `argmax` class
 under small enough perturbations. The robustness specifications they prove are in
 `TorchLean/NN/Robustness.lean`.

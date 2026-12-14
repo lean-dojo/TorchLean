@@ -49,8 +49,8 @@ tag := "examples"
 file := "Worked-Calculations"
 %%%
 
-This page collects short examples whose results can be checked by hand, or against the same
-computation in Python or PyTorch. Each section says what its example computes, gives the Lean block
+You can check these examples by hand or compare them with the same computation in Python or
+PyTorch. Each section says what its example computes, gives the Lean block
 or command that runs it and points to the chapter that develops the topic. The Lean blocks are
 elaborated when the guide is built, so their outputs are the ones Lean produces. The terminal
 transcripts are recorded runs of the `torchlean` and `verify` executables

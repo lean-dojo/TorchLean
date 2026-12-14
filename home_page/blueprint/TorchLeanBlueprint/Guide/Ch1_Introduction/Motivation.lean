@@ -47,14 +47,12 @@ tag := "motivation"
 file := "Motivation"
 %%%
 
-Much of the mathematical analysis of neural networks assumes exact real arithmetic and a
-particular formulation of the underlying algorithms. In practice, implementations involve
-finite-precision arithmetic, compiler transformations, approximate operators and hardware-specific
-kernels. Understanding the relationship between these implementations and their mathematical
-specifications is an important problem in verified machine learning, and it motivates much of
-TorchLean's design.
+We usually analyze neural networks over the reals. When we train a network, we use
+finite-precision arithmetic, approximate some of the operators and rely on a compiler to
+transform the computation for a particular device. One of our main interests in TorchLean is
+understanding which properties of the original algorithm still hold for the implementation.
 
-This page works through concrete instances: an attention mask that is right on ordinary inputs and
+We'll look at several examples, including an attention mask that is right on ordinary inputs and
 wrong on others, a change of input coordinates that changes the region being verified, the gap
 between an interval bound and the exact range, native and reference binary32 bounds that differ,
 a stale parameter payload, and floating-point rewrites that change results. Shape errors,

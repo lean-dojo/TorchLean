@@ -1,7 +1,7 @@
 # Scripts
 
-Tools for building TorchLean, preparing data, producing certificates and publishing the website.
-Run commands from the repository root, and pass `--help` to any command-line tool below.
+Run these scripts from the repository root. We use them to build TorchLean, prepare datasets,
+produce certificates and publish the website. Pass `--help` to a command to see its options.
 
 | Path | Purpose |
 | --- | --- |

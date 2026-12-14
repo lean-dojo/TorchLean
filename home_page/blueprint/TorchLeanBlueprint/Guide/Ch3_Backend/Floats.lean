@@ -37,8 +37,8 @@ TorchLean takes the semantics of floating-point operations from FloatLib, a Lean
 formats, rounding and executable IEEE arithmetic. A floating-point program departs from its
 real-valued specification at three levels: it rounds every operation to a finite format, it may
 evaluate a sum in any of several orders, and it may hand the work to a native library whose
-arithmetic Lean can't inspect. This page keeps the levels apart and states which of them each
-theorem is about. The {ref "floating-point-literature"}[error analysis of a whole network] on the
+arithmetic Lean can't inspect. We specify which arithmetic we use in each theorem.
+The {ref "floating-point-literature"}[error analysis of a whole network] on the
 next page composes the local rounding facts collected here.
 
 # Mathematical and Executable Semantics

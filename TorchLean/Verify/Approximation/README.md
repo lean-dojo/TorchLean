@@ -1,11 +1,11 @@
 # `TorchLean/Verify/Approximation`
 
-The floating-point side of universal approximation. `FloatInterval/`, in this directory, bounds the
-library's two-layer ReLU network in every configured binary format and at every weight and bias,
-NaN included. `TorchLean/Verify/UniversalApproximation/` carries the one-dimensional ReLU hinge
-network `hingeFun` through the rounded reals `Rounded format` and configured binary arithmetic. The
-real constructions are in `TorchLean/NN/UniversalApproximation.lean` and
-`TorchLean/NN/UniversalApproximation/`.
+Here we study how rounding affects universal approximation by ReLU networks. `FloatInterval/`, in
+this directory, bounds the library's two-layer ReLU network in every configured binary format and
+at every weight and bias, NaN included. `TorchLean/Verify/UniversalApproximation/` carries the
+one-dimensional ReLU hinge network `hingeFun` through the rounded reals `Rounded format` and
+configured binary arithmetic. The real constructions are in
+`TorchLean/NN/UniversalApproximation.lean` and `TorchLean/NN/UniversalApproximation/`.
 
 ## An example
 

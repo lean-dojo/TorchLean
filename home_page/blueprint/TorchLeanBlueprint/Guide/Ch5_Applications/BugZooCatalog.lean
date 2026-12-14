@@ -106,7 +106,7 @@ scripts/lake.sh build TorchLeanExamples
 A successful build means every definition and theorem in the catalog elaborated. It doesn't mean
 that any external framework implementation satisfies those contracts.
 
-This page imports each entry except the attention entry, which also states $`\exp(-\infty)=0` in
+We import each entry except the attention entry, which also states $`\exp(-\infty)=0` in
 `EReal`. The attention calculation here uses the real-valued hard-mask theorem
 {lean}`Softmax.innermost_causalMask_eq_zero`, which needs no extended reals.
 

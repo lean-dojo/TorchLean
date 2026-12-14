@@ -1,9 +1,10 @@
 # The GPU checks on an AMD node
 
-`lease.sh` runs TorchLean's GPU checks on a fresh MI355X node (gfx950) in the stock PyTorch ROCm
-container, from a tarball that `pack.sh` makes on a machine with a built checkout. It needs no
-input and no clone: the tarball holds the tree, the Lake packages with their git repositories and
-FloatLib's build of the modules the checks import.
+Run `pack.sh` on a machine where you've built TorchLean. It packs the source, Lake dependencies
+with their Git repositories and the compiled FloatLib modules the checks need.
+
+On a fresh MI355X node (gfx950), `lease.sh` uses that archive to run the GPU checks in the stock
+PyTorch ROCm container. It runs unattended and doesn't need a separate clone.
 
 ```bash
 # On the build machine, from a checkout whose packages are fetched and FloatLib built:

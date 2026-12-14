@@ -41,8 +41,8 @@ tag := "fp32-soundness"
 file := "Float32-Soundness"
 %%%
 
-This page states which floating-point semantics TorchLean's binary32 results are about and which
-operations each result covers. Three semantics appear, from the most abstract to the most concrete:
+We use three models of binary32 arithmetic. For each result we specify which model we use
+and which operations it covers. We'll start with the most abstract model.
 
 - *The rounded-real proof model* `Rounded .binary32`: exact real arithmetic followed by
   nearest-even rounding onto the binary32 grid, with gradual underflow and without NaN, infinity,

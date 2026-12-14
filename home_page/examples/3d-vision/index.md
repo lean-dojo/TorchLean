@@ -2,10 +2,9 @@
 title: 3D Vision Projection Certificates
 ---
 
-A 3D detector reports both a set of 3D points, such as the eight corners of a cuboid, and a 2D box
-in the image. The two claims should be consistent: under the camera model, every point should lie
-in front of the camera and project inside the box. This example exports the camera matrix, the
-points, the image dimensions and the box to JSON, and checks that geometry in Lean.
+A 3D detector can give us both the eight corners of a cuboid and a 2D bounding box in the image.
+We check that all the corners lie in front of the camera and project inside the box. To do this in
+Lean, we export the camera matrix, the points, the image dimensions and the bounding box to JSON.
 
 The checker projects the points and tests whether the box encloses them, up to a stated
 nonnegative tolerance. A cuboid has eight corners, and the certificate also supports other point

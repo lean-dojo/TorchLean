@@ -1,10 +1,11 @@
 # `TorchLean/NN/Models`
 
-The models, of two kinds. The spec models write a complete forward pass over the tensors and layer
-specs of `TorchLean/Tensor` (`MLP.forward`, `Transformer.forward`, `T5.forward`, the diffusion
-samplers, the classical baselines), with theorems about them. The architecture constructors
-(`nn.cnn`, `nn.resnet`, `nn.vit`, `nn.unet`, `nn.bert` and the rest) build executable models
-from the same typed layers, which the trainer runs on the CPU or GPU.
+We use `MLP.forward`, `Transformer.forward` and `T5.forward` to specify the forward pass in terms
+of the tensors and layers in `TorchLean/Tensor`. We do the same for the diffusion samplers and
+classical models and prove properties of these definitions.
+
+To train a model on the CPU or GPU, we use constructors like `nn.cnn`, `nn.resnet`, `nn.vit`,
+`nn.unet` and `nn.bert`. These build executable models from the same typed layers.
 
 ## An example
 

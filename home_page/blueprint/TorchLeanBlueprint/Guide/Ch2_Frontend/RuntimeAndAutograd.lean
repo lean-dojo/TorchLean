@@ -62,8 +62,8 @@ execution together with a backward closure per node and is what training records
 values by the transforms of {ref "autograd-walkthrough"}[Differentiation]. Neither is the canonical
 IR `IR.Graph`, which represents operators as inspectable data for verification and import.
 
-This page builds a small branched computation on the tape by hand, so that every parent reference,
-every saved value and every cotangent contribution is visible. It then runs the same computation
+We'll build a small branched computation by hand so we can see each parent reference, saved value
+and contribution to the cotangent. We'll then run the same computation
 through the transform API, explains the interpreters behind the two paths, and relates them to
 the IR, to the selected kernels and to the proofs.
 {ref "run-configuration"}[Run Configuration] explains how a trainer's arithmetic and

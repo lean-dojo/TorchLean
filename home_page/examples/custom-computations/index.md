@@ -2,14 +2,14 @@
 title: Custom Tensor Computations
 ---
 
-TorchLean runs functions written in Lean directly on tensors. An elementwise scalar function, an
-indexed program over several tensors, a structurally recursive function or a fold over an
-inductive type runs on the CPU by evaluating the Lean definition, and on a GPU through a kernel
-generated from that definition. Scalar and tensor functions, recursive ones included, can also be
-recorded on the autograd tape, and indexed programs have derived gradient programs. At the end of
-the page, `custom_op` turns a scalar formula into an operator like the built-in ones: one
-declaration gives a layer and its gradient, plus a GPU kernel and (with one more import) a roundoff
-bound where the formula allows them.
+You can write a function in Lean and apply it directly to a tensor. On the CPU we evaluate the
+Lean definition. On a GPU we generate a kernel from it. This works for elementwise functions,
+indexed programs over several tensors, structural recursion and folds over inductive types.
+
+We can record supported scalar and tensor functions, including recursive ones, on the autograd
+tape. For indexed programs we derive gradient programs. We'll also use `custom_op` to define a
+layer and its gradient from a scalar formula and, where supported, generate a GPU kernel and prove
+a roundoff bound with one additional import.
 
 ## Elementwise functions
 

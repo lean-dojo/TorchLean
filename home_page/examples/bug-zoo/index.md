@@ -4,13 +4,14 @@ title: Bug Zoo
 
 # Bug Zoo
 
-Many failures in ML software don't crash. The program returns a tensor, a loss or a token sequence,
-and it computes something other than the intended function. The Bug Zoo collects small case studies
-of such failures. Each one states the intended behavior as a Lean specification, shows how an
-implementation departs from it, proves a property of the specification, and names the runtime
-assumptions that remain outside the proof.
+In the Bug Zoo we collect examples of bugs in ML software and formalize them in Lean. In many of
+these examples the code runs and even returns a tensor of the right shape. A causal attention
+mask, for instance, can still let a token attend to future tokens.
 
-The material comes in two kinds. The files in
+For each example we specify the intended behavior, show where the implementation differs and prove
+a property of the specification. We also list the assumptions we make about the runtime.
+
+The examples in
 [`TorchLeanExamples/BugZoo`](https://github.com/lean-dojo/TorchLean/tree/main/TorchLeanExamples/BugZoo)
 are case studies of documented failure classes (attention masks, key/value caches, positions,
 tokenizers, normalization, losses, autograd domains and broadcasting), drawn from published bug

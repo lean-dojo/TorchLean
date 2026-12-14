@@ -1,6 +1,6 @@
 # `TorchLean/Tensor/Tactic`
 
-The proof tactics of the tensor layer:
+You can use these tactics with the tensor library alone.
 
 - `verify` proves a property from a checker's result and the checker's soundness theorem.
 - `einops` proves tensor identities.

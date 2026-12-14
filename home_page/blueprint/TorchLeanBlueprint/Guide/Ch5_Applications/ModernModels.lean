@@ -52,7 +52,7 @@ open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 tag := "modern-models"
 %%%
 
-This page covers the architecture families that most of modern deep learning is built from:
+Here we describe our implementations of
 batched multilayer perceptrons, residual networks, vision Transformers, recurrent networks, causal
 Transformers, selective state-space models and Fourier neural operators. For each one we give the
 mathematical definition, the configuration and constructor that implement it, the tensor shapes the

@@ -1,7 +1,7 @@
 # ODE corridor certificates
 
-This directory checks corridor certificates for a scalar ODE `u' = f(t, u)`, following Tanaka and
-Yatabe, *Learn and Verify* (arXiv:2601.19818). A corridor gives lower and upper functions around a
+We check corridor certificates for a scalar ODE `u' = f(t, u)`, following Tanaka and Yatabe,
+*Learn and Verify* (arXiv:2601.19818). A corridor gives lower and upper functions around a
 proposed solution, and `verify -- ode` tests the corridor inequalities in interval arithmetic.
 
 ## An example

@@ -1,9 +1,9 @@
 # `TorchLean/Verify/CROWN`
 
-Bound propagation in the style of CROWN and LiRPA: interval and affine passes over graphs of
-registered operators (`IR.Graph`), the certificates they produce, and the theorems that turn a
-computed box into a statement about the graph. Each soundness theorem holds on a successful real
-run of the graph, and no pass promises a box for every graph.
+We propagate interval and affine bounds through an `IR.Graph` using ideas from CROWN and LiRPA.
+
+When a pass produces a certificate, its soundness theorem tells us what the bounds mean for a
+successful evaluation over the reals. A pass can fail to find a box.
 
 ## An example
 

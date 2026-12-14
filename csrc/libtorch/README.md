@@ -1,11 +1,10 @@
 # TorchLean LibTorch backend
 
-`csrc/libtorch` holds the GPU backend behind TorchLean's buffer ABI: C++ that calls ATen operators
-through the LibTorch Stable ABI of torch 2.13, so one built library runs with torch 2.13 and later
-releases (see [Torch versions](#torch-versions)). It builds for CUDA with `-Kcuda=true`, or for a
-ROCm torch on AMD GPUs with `-Krocm=true`. Lean checks shapes and dispatches through the extern
-symbols. Native memory safety, torch's behavior and floating-point execution lie outside Lean's
-kernel.
+We call ATen from C++ through the LibTorch Stable ABI introduced in torch 2.13. This lets us use
+the same build with torch 2.13 and later releases (see [Torch versions](#torch-versions)). It
+builds for CUDA with `-Kcuda=true`, or for a ROCm torch on AMD GPUs with `-Krocm=true`. Lean
+checks shapes and dispatches through the extern symbols. Native memory safety, torch's behavior
+and floating-point execution lie outside Lean's kernel.
 
 ## An example
 

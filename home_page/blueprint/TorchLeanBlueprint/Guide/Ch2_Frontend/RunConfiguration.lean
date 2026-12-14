@@ -58,7 +58,7 @@ binary32 and with LibTorch's CUDA operations. On every device TorchLean records 
 its own autograd tape, and the profile determines which implementation executes each recorded
 operation.
 
-This page documents the configuration records and their defaults, the command-line flags, the CPU,
+We go through the configuration records and their defaults, the command-line flags, the CPU,
 CUDA and IEEE execution paths, lowering to a typed graph, train and evaluation mode, and the
 configurations TorchLean rejects. The examples use the $`2\to8\to1` regression MLP of
 {ref "training-from-scratch"}[Training], with the architecture, seed and data held fixed so that

@@ -1,9 +1,9 @@
 # Floating-point semantics
 
-This is the reference for `TorchLean/Verify/Floats`, the modules that connect TorchLean's tensor
-code to FloatLib's floating-point semantics. Its [README](../TorchLean/Verify/Floats/README.md) has
-a first example. File names that do not start with `TorchLean/` are relative to
-`TorchLean/Verify/Floats`.
+We use FloatLib to relate the bits we compute with to the rounding operations in our proofs. See
+the [worked example](../TorchLean/Verify/Floats/README.md).
+
+File names that do not start with `TorchLean/` are relative to `TorchLean/Verify/Floats`.
 
 TorchLean computes with three kinds of floating-point scalar, and the theorems below relate them:
 

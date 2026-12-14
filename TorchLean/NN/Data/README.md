@@ -1,11 +1,12 @@
 # `TorchLean/NN/Data`
 
-The `Data` namespace: `Data.Dataset input target`, the supervised data that a trainer takes, with
-its constructors and file readers. The type carries the sample shapes, and the samples are
-converted to the scalar type only when the trainer picks one. For `Data.Dataset input [] (some c)`
-the targets are class indices in `Fin c`, which are never converted, and for
-`Data.Dataset input target classes (some n)` the inputs are index tensors in `Fin n`, such as token
-ids, which a trainer of a model of index inputs (`nn.IndexedModel`) passes to the objective as data.
+In `Data.Dataset input target`, the shapes describe one sample. When the trainer picks a sample,
+it converts its numerical values to the scalar type we're training with.
+
+Class labels and token IDs work a little differently. In `Data.Dataset input [] (some c)`, the
+labels stay in `Fin c`. In `Data.Dataset input target classes (some n)`, the inputs are tensors of
+indices in `Fin n`. A trainer for an `nn.IndexedModel` passes those indices to the objective as
+data.
 
 ## An example
 

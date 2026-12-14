@@ -1,8 +1,8 @@
 # Deep Dives
 
-These files go further than the quickstart: advanced autograd, floating-point semantics, rounding
-failures in standard and library formulas, sequential models, IR shape behavior, widgets, PyTorch
-export, graph-based verification, and the certificate of one Muon optimizer step.
+Here we go into more detail on autograd, floating-point arithmetic, sequence models, shape
+checking in the IR, widgets, PyTorch export and graph verification. We also reproduce rounding
+errors in commonly used formulas and check a certificate for one Muon update.
 
 Most deep dives are single files at the top level. Three subdirectories hold the rest:
 

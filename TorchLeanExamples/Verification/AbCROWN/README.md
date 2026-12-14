@@ -1,7 +1,7 @@
 # Checking an alpha-beta-CROWN leaf report
 
-This directory holds the two fixtures of `verify -- abcrown-leaf`, which checks that the leaves of
-a branch-and-bound report cover its input box and clear their thresholds. It loads no network and
+We use these two examples to test `verify -- abcrown-leaf`. It checks that the leaves of a
+branch-and-bound report cover the input box and satisfy their thresholds. It loads no network and
 does not recompute the reported lower bounds, so a pass shows that the report is consistent, not
 that a network is robust.
 

@@ -1,10 +1,13 @@
 # Automatic differentiation
 
-This is the reference for automatic differentiation in TorchLean: the `autograd` transforms of
-`TorchLean/NN/Autograd`, the graph and tape that implement them, the theorems that connect them to
-Mathlib's derivatives, and the derivative and convergence tactics of `TorchLean/NN/Tactic`. The
-READMEs of those two directories give the short version. The examples of each section read as one
-Lean file: a later example uses the imports and `open` lines of the earlier ones.
+We use `autograd` to differentiate tensor programs and Mathlib's definition of the derivative to
+prove that the result is correct under the assumptions of each theorem. Here we go through the
+transforms in `TorchLean/NN/Autograd`, the graph and tape behind them and the tactics in
+`TorchLean/NN/Tactic`.
+
+For shorter examples, see [autograd](../TorchLean/NN/Autograd/README.md) and
+[tactics](../TorchLean/NN/Tactic/README.md). Within a section, the examples share the same imports
+and `open` declarations, so you can run them in order in a single Lean file.
 
 ## Mathematical setting
 

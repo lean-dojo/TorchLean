@@ -1,9 +1,10 @@
 # `TorchLean/CUDA`
 
-The GPU layer of TorchLean, for NVIDIA GPUs through CUDA and AMD GPUs through ROCm. It holds the
-`@[extern]` declarations of the LibTorch bridge, the compiler that turns supported Lean scalar
-functions into CUDA kernel source, and folds that evaluate recursive functions over trees level by
-level. It depends on the tensor layer, FloatLib and Mathlib. The C++ side of the bridge is in
+We support both NVIDIA GPUs through CUDA and AMD GPUs through ROCm. We
+call LibTorch through `@[extern]` declarations, compile supported Lean functions to CUDA source
+and evaluate recursive functions one level of a tree at a time.
+
+The GPU library depends on the tensor layer, FloatLib and Mathlib. The C++ side of the bridge is in
 [`csrc/libtorch`](../../csrc/libtorch/README.md).
 
 ## An example

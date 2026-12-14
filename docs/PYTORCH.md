@@ -1,11 +1,10 @@
 # PyTorch interoperability
 
-This page is the reference for moving models between PyTorch and TorchLean: how the Python package
-`python/torchlean` captures a PyTorch graph, what each captured operator means in the IR, the ONNX
-reader, the Lean code that writes PyTorch modules, and the readers of `state_dict`s and safetensors
-files. The
-[PyTorch README](../TorchLean/NN/PyTorch/README.md) has an example, and [the IR reference](IR.md)
-describes the IR that the captures write.
+If you've already defined a model in Lean, you can load its weights from a PyTorch `state_dict` or
+a safetensors file. To bring over the computation as well, capture the graph with
+`python/torchlean` or import an ONNX model. We also show how to go the other way and generate a
+PyTorch module from a Lean graph. The [PyTorch README](../TorchLean/NN/PyTorch/README.md) has an
+example, and [the IR reference](IR.md) describes the IR that the captures write.
 
 Decorated Python models keep PyTorch's execution and autograd. The imported artifact has Lean
 semantics, but its checks do not establish that the capture matches the Python source or that

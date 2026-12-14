@@ -1,9 +1,10 @@
 # `TorchLean/Verify/RuntimeApprox`
 
-Theorems that bound the forward and backward rounding error of a runtime computation against its
-real specification, under stated local assumptions and tolerances. They cover `NF`, which rounds
-after every primitive, and, through FloatLib's `roundoff` analysis, the operators of TorchLean in a
-configured binary format, in native `Float32` and in the rounded reals `Rounded .binary32`.
+We bound the forward and backward error of a runtime computation relative to its real-valued
+specification. The theorems depend on local assumptions and tolerances. They cover `NF`, which
+rounds after every primitive, and, through FloatLib's `roundoff` analysis, the operators of
+TorchLean in a configured binary format, in native `Float32` and in the rounded reals `Rounded
+.binary32`.
 
 ## Using `roundoff` on your own function
 

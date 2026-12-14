@@ -1,12 +1,13 @@
 # ONNX import
 
-`torchlean.onnx` (`python/torchlean/onnx.py`) imports an ONNX model into TorchLean's typed IR. Any
-framework that exports ONNX reaches TorchLean this way: PyTorch through `torch.onnx`, Hugging Face
-models through `torch.onnx` or optimum, PaddlePaddle through paddle2onnx, TensorFlow and Keras
-through tf2onnx. The imported program is checked in Lean like every other capture, runs under the
-reference runtime, and also loads as a model (`TorchLean.IR.Imported`) whose state is the ONNX
-graph's initializers. A model of one value input and one value output without `erf` trains with
-`Trainer.create` on the CPU and on CUDA ([below](#imported-programs-as-models) says why).
+If your framework exports a static ONNX model, you can use `torchlean.onnx`
+(`python/torchlean/onnx.py`) to import the operations we support. For example, PyTorch uses
+`torch.onnx`, Hugging Face models can use `torch.onnx` or Optimum, PaddlePaddle has paddle2onnx
+and TensorFlow and Keras have tf2onnx. The imported program is checked in Lean like every other
+capture, runs under the reference runtime, and also loads as a model (`TorchLean.IR.Imported`)
+whose state is the ONNX graph's initializers. A model of one value input and one value output
+without `erf` trains with `Trainer.create` on the CPU and on CUDA
+([below](#imported-programs-as-models) says why).
 
 ```bash
 python3 -m torchlean.onnx model.onnx model.json                     # static shapes

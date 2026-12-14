@@ -9,8 +9,8 @@ redirect_from:
 
 ## CPU Installation
 
-TorchLean's build wrapper requires Bash and Python 3.12 or later. Before building, install the
-compiler tools described for your platform below.
+You'll need Bash and Python 3.12 or later to run `scripts/lake.sh`. Start with the compiler tools
+for your platform below.
 
 Optional [dataset preparation](https://github.com/lean-dojo/TorchLean/tree/main/scripts/datasets)
 requires Python 3.12+ and NumPy (WikiText also needs PyArrow). You don't need these packages to

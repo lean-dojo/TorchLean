@@ -63,9 +63,10 @@ file := "Overview"
 TorchLean is a framework for tensor programming, machine learning and scientific computing in
 Lean 4. We write a model, its mathematical specification, the program that executes it and the
 proofs about it against the same definitions, so a theorem about a network is stated about the
-parameters and operator definitions the program uses. This page describes how the library is
-organized and introduces its main abstractions. We use a small regression model to make the types
-concrete; the {ref "running-example"}[running example] develops the same model as a complete
+parameters and operator definitions the program uses. We use a small regression model to introduce
+the main types in the library.
+
+The {ref "running-example"}[running example] develops the same model as a complete
 tutorial.
 
 # Architecture

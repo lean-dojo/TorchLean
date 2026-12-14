@@ -1,8 +1,10 @@
 # `TorchLean/Tensor`
 
-The tensor layer of TorchLean: the dependently typed tensor `Tensor α s`, the reference
-definitions of tensor operations and layers, and the theorems about them. Proofs and CPU execution
-use the same type. The layer depends on FloatLib and Mathlib and imports no other TorchLean layer.
+You can use TorchLean just for tensor algebra. In `Tensor α s`, `α` is the type of each entry and
+`s` is the shape. We use the same type to run computations on the CPU and to prove theorems about
+tensor operations and layers.
+
+This library depends on FloatLib and Mathlib. You can import it on its own.
 
 `Tensor α s` is a structure over a scalar type `α` and a shape `s : Shape` (a `List Nat`). It holds
 one row-major buffer, whose representation the `Storage α` instance selects (for example

@@ -2,19 +2,17 @@
 title: JAX Computations and Lean Proofs
 ---
 
-TorchLean's intermediate representation (IR) lets us reason about computations written in existing
-frameworks without rewriting the model in Lean. For JAX, we capture a function's tensor operations
-as a Jaxpr and translate the supported equations into the IR, keeping the shapes, axes, constants
-and precision choices. A dropped cast or a changed axis would leave us proving something about a
-different computation. Once a program is in the IR, we can work with the Lean definitions of its
-operators, reuse mathlib and TorchLean's tensor lemmas, and use FloatLib when rounding matters.
-StableHLO modules come in the same way, whichever of JAX, TensorFlow or PyTorch wrote them (see
-[Importing StableHLO](#from-stablehlo)).
+We can work directly with a JAX computation in Lean without having to rewrite the model. We
+capture the tensor operations as a Jaxpr and translate the supported equations into TorchLean's
+intermediate representation (IR), keeping the shapes, axes, constants and precision choices. A dropped cast or a changed
+axis would leave us proving something about a different computation. Once a program is in the IR,
+we can work with the Lean definitions of its operators, reuse mathlib and TorchLean's tensor
+lemmas, and use FloatLib when rounding matters. StableHLO modules come in the same way, whichever
+of JAX, TensorFlow or PyTorch wrote them (see [Importing StableHLO](#from-stablehlo)).
 
-The questions we're interested in include whether an attention implementation computes the formula
-we intended, which transformations leave a normalization layer's output unchanged, and what changes
-when a model is trained or run at a lower precision. The model still runs on its usual backend.
-Lean is used to reason about the imported computation.
+We're interested in using this to check implementations of attention, prove invariance properties
+of normalization layers and study the effect of lower precision on training and inference. JAX
+still runs the model on its usual backend. In Lean we reason about the imported graph.
 
 The IR and its importers are still growing. Today TorchLean accepts supported Jaxpr, StableHLO
 modules and captured PyTorch graphs, checks them, and runs reference computations. Some graphs also

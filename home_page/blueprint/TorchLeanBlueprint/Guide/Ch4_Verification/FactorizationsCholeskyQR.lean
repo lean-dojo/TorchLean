@@ -35,10 +35,10 @@ tag := "factorizations-cholesky-qr"
 file := "Cholesky-and-QR"
 %%%
 
-This page covers two matrix factorizations used throughout statistics and machine learning: the
-Cholesky factorization of a symmetric matrix, the basis of Gaussian-process and kernel ridge
-regression solves, and the QR factorization by classical Gram-Schmidt, the basis of least squares
-and orthogonal projections. For each we give the algorithm, the algebraic property a correct result
+We use Cholesky factorization to solve the linear systems that arise in Gaussian processes
+and kernel ridge regression. We also formalize QR factorization by classical Gram-Schmidt
+for least squares and orthogonal projections. For each we give the algorithm, the algebraic
+property a correct result
 must satisfy, the hypotheses under which TorchLean proves that its implementation has that
 property, and what is known about its floating-point execution.
 

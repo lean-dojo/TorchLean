@@ -2,8 +2,9 @@
 title: Checking a Captured Computation
 ---
 
-`torchlean.compile` and `torchlean.verify` bring a tensor computation written in PyTorch or JAX into
-TorchLean's typed IR, without rewriting the model in Lean. The workflow has four steps:
+With `torchlean.compile` and `torchlean.verify`, you can import a PyTorch or JAX computation into
+TorchLean's typed IR without rewriting your model in Lean. Here's what happens when we capture a
+computation, check it and export it to Lean.
 
 1. **Capture.** The first call records the computation for the whole tensor or batch, as PyTorch's
    guarded FX graph or JAX's traced Jaxpr. The frontend is selected from the model and its tensor

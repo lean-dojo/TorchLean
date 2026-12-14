@@ -1,9 +1,9 @@
 # All-in-Lean Lyapunov pipeline
 
-This directory and `TorchLeanExamples/Verification/Lyapunov.lean` hold pipeline (iii) of the
-TorchLean paper (arXiv:2602.22631, Figure 7): a 2D closed-loop system with a learned controller and
-a learned Lyapunov candidate. Both training stages and the final IBP and CROWN bounds on the loss
-run in Lean under `Binary32`.
+In Figure 7 (iii) of the TorchLean paper (arXiv:2602.22631), we learn both a controller and a
+candidate Lyapunov function for a two-dimensional closed-loop system. The code is here and in
+`TorchLeanExamples/Verification/Lyapunov.lean`. Both training stages and the final IBP and CROWN
+bounds on the loss run in Lean under `Binary32`.
 
 ## An example
 

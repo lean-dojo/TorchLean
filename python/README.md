@@ -1,10 +1,11 @@
 # The `torchlean` Python package
 
-This package imports a computation written in another framework into TorchLean's IR. Lean then
-checks the graph's structure and types, can run it and compare the result with the framework's
-outputs on the same inputs, and can export it as a Lean module for proofs. Install it from the
-checkout with `python -m pip install -e python` and build the checker once with
-`scripts/lake.sh build verify`. `TORCHLEAN_VERIFY` names another checker executable.
+You can use the `torchlean` Python package to bring a computation from another framework into
+Lean. We check the structure and types of the graph, run it on the same inputs as the original
+model and compare the outputs. You can also export the graph as a Lean module for proofs.
+
+From the repository root, run `python -m pip install -e python` and `scripts/lake.sh build
+verify`. To use a different checker executable, set `TORCHLEAN_VERIFY`.
 
 | Module | What it reads |
 | --- | --- |

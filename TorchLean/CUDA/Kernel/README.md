@@ -1,10 +1,11 @@
 # `TorchLean/CUDA/Kernel`
 
-The compiler for custom tensor computations. `Program.of` recognizes a supported Lean scalar
-function during elaboration and returns a `Program`: the function, a typed kernel expression and a
-kernel-checked proof that the two agree at every output index. The expression is lowered to CUDA
-source, which NVRTC (on NVIDIA) or hipRTC (on AMD) compiles at run time. Unsupported functions
-are rejected during elaboration.
+We compile custom tensor computations written in Lean to CUDA source. During elaboration,
+`Program.of` takes a supported scalar function and returns a `Program` containing the function, a
+typed kernel expression and a proof that the two agree at every output index. Lean rejects
+unsupported functions at this point.
+
+We compile the generated source at runtime with NVRTC on NVIDIA GPUs and hipRTC on AMD GPUs.
 
 ## An example
 

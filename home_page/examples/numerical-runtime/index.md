@@ -2,10 +2,10 @@
 title: Numerical Runtime Certificates
 ---
 
-This page covers two kinds of numerical evidence for TorchLean computations. A graph certificate
-assigns an enclosure to every intermediate tensor of a `TorchLean.IR.Graph` and is checked against
-one concrete execution in TorchLean's bit-level semantics of the certificate's FloatLib binary
-format (binary32 in the example below). A roundoff theorem, which
+We use both graph certificates and roundoff proofs to study the numerical error in a computation.
+A graph certificate assigns an enclosure to every intermediate tensor of a `TorchLean.IR.Graph`
+and is checked against one concrete execution in TorchLean's bit-level semantics of the
+certificate's FloatLib binary format (binary32 in the example below). A roundoff theorem, which
 `roundoff` generates from the Lean code of an operation, bounds the floating-point error of that
 operation for every input that satisfies its premises. Both depend on the order in which sums are
 reduced, which gets its own section, and the last section composes forward, backward and optimizer

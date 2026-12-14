@@ -43,8 +43,8 @@ a verifier that bounds the operator adds an interval rule of its own. These arti
 by the operator's name and by the tests that exercise them together.
 
 TorchLean represents an operator by one Lean value, a constructor of `TorchLean.Op`, and states
-every other aspect of the operator as a definition or a theorem about that constructor. This page
-describes the components of that representation and then follows one operator, the reciprocal,
+every other aspect of the operator as a definition or a theorem about that constructor. We
+describe the representation and then follow one operator, the reciprocal,
 through all of them, from its constructor to the CUDA source of its generated kernel.
 {ref "registered-operators"}[Registered Operators] describes the table itself and lists all
 {opCount}[] operators in generated tables.

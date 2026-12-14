@@ -1,7 +1,7 @@
 # Quickstart
 
-These files introduce the public API without downloads or a GPU: shaped tensors, differentiation,
-then a trained MLP.
+Start with a tensor, differentiate a function of it, then train a small MLP. You can run all three
+examples on the CPU without downloading a dataset.
 
 | File | Role |
 | --- | --- |

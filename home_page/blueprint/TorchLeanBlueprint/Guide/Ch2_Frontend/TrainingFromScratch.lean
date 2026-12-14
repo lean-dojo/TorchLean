@@ -59,7 +59,7 @@ three levels:
   final parameters and the mean losses before and after training;
 - `trainer.open` returns a `Trainer.Session` for programs that drive the loop themselves.
 
-This page covers that API together with the mathematics behind it: the loss, initialization, the
+We'll go through the API and the mathematics behind the loss, initialization, the
 SGD and Adam update rules, the state an optimizer carries between updates, gradient accumulation
 and tensor minibatches, learning-rate schedules, checkpoints, custom loops and training in other
 scalar types. Device and arithmetic selection are covered in

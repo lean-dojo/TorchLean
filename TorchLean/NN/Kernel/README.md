@@ -1,6 +1,6 @@
 # `TorchLean/NN/Kernel`
 
-Custom scalar calculations on the entries of a tensor. We write the calculation once as an
+You can apply a scalar function to each entry of a tensor. We write the calculation once as an
 ordinary Lean function and choose the device when we run it: the CPU evaluates the Lean function,
 and the GPU runs CUDA generated from it. The compiler from Lean to CUDA is in
 [`TorchLean/CUDA/Kernel`](../../CUDA/Kernel/README.md).

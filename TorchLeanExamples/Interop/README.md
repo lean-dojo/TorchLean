@@ -1,7 +1,8 @@
 # JAX, PyTorch, ONNX and safetensors interop
 
-These examples bring JAX computations, PyTorch state dicts, imported capture documents and
-safetensors checkpoints into TorchLean. Every command runs from the repository root.
+If you already have a trained model, you can load its weights from a PyTorch state dict or a
+safetensors checkpoint. To work with the computation itself, start with the JAX example or load a
+saved graph. Run the commands from the repository root.
 
 ## An example
 

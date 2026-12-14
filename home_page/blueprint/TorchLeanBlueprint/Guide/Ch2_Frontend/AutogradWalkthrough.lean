@@ -87,7 +87,7 @@ value, with its shape in its type.
 The proofs follow the same structure. Each local rule satisfies an adjointness law between its
 forward-mode and reverse-mode maps, `AdjointOp.compose` shows that composition preserves the law,
 and {ref "autograd-proofs"}[Autograd Proofs] identifies the executed reverse sweep with the adjoint
-of Mathlib's Fréchet derivative. This page works through the API on small inputs whose derivatives
+of Mathlib's Fréchet derivative. We'll use small examples whose derivatives
 can be computed by hand. Most tensor examples are evaluated at
 
 $$`x=(0.5,\,-1.2).`

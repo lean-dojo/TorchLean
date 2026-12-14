@@ -52,9 +52,10 @@ tag := "api_tour"
 file := "API-Tour"
 %%%
 
-This page is a quick tour of the API: tensors and their operations, initialization, models,
-datasets, training, lowering for verification and autograd. Each section has a small runnable
-example with its output, and the later chapters treat each topic in depth. The examples need these
+We'll start with tensors and their operations, initialization, models,
+datasets, training, lowering for verification and autograd. You can run each example and compare
+the output with what we get below. We go into more detail in the later chapters. The examples
+need these
 imports:
 
 ```

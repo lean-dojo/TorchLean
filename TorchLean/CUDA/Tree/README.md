@@ -1,8 +1,9 @@
 # `TorchLean/CUDA/Tree`
 
-Recursive functions over inductive types, evaluated as parallel passes over the levels of a tree,
-on the GPU through LibTorch or on the host. The declarations are in the namespace `TorchLean.Tree`,
-and the kernel expressions, readers and errors they use are in `TorchLean.Kernel`.
+We evaluate recursive functions over trees one level at a time. Nodes at the same level can run in
+parallel on the host or on a GPU through LibTorch. The declarations are in the namespace
+`TorchLean.Tree`, and the kernel expressions, readers and errors they use are in
+`TorchLean.Kernel`.
 
 ## An example
 

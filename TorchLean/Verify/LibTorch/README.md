@@ -1,10 +1,10 @@
 # `TorchLean/Verify/LibTorch`
 
-Contracts that connect native LibTorch results to FloatLib's arithmetic, in any format of
-FloatLib's configured binary family. A native result that agrees with FloatLib's, up to the
-encoding of NaNs, carries FloatLib's rounding theorems in the IEEE formats, binary32 and binary64
-among them. The agreement itself is a hypothesis that tests check for a particular build, not a
-theorem about the native code.
+We use FloatLib as a reference for native LibTorch operations across the configured binary
+formats. A native result that agrees with FloatLib's, up to the encoding of NaNs, carries
+FloatLib's rounding theorems in the IEEE formats, binary32 and binary64 among them. The agreement
+itself is a hypothesis that tests check for a particular build, not a theorem about the native
+code.
 
 ## An example
 

@@ -1,17 +1,17 @@
 # The graph IR
 
-This page is the reference for TorchLean's graph IR (`TorchLean/NN/IR`). It specifies the JSON
-artifact that the captures write and Lean loads, the steps of a typed program, the shape rule of
-each operation, and the meaning that each operator of core ATen, JAX and StableHLO has once it is
-imported, with the places where that meaning differs from what PyTorch's or XLA's CPU kernels
-compute. The [IR README](../TorchLean/NN/IR/README.md) gives an overview with a runnable example.
-The guide's chapters on [the graph IR][ir] and [the operator table][ops] explain the
-design, and [PyTorch interop](PYTORCH.md) covers the PyTorch capture and export.
+We use a common intermediate representation (IR) for tensor computations in Lean, PyTorch and JAX.
+Here we describe the JSON format, how we evaluate a typed program and how we infer the shape of
+each operation. For ATen, JAX and StableHLO we also document where the definitions in Lean differ
+from PyTorch's or XLA's CPU kernels. The [IR README](../TorchLean/NN/IR/README.md) gives an
+overview with a runnable example. The guide's chapters on [the graph IR][ir] and [the operator
+table][ops] explain the design, and [PyTorch interop](PYTORCH.md) covers the PyTorch capture and
+export.
 
 [ir]: https://lean-dojo.github.io/TorchLean/blueprint/Intermediate-Representations-and-Compilers/Graph-IR/
 [ops]: https://lean-dojo.github.io/TorchLean/blueprint/Mathematical-Semantics-of-ML-Operators/Registered-Operators/
 
-The page uses three representations. A graph (`IR.Graph`) is a list of nodes in evaluation order and
+We use three representations. A graph (`IR.Graph`) is a list of nodes in evaluation order and
 a list of outputs. A node is a graph input, a constant of the payload, or a registered operator of
 `TorchLean.Op` applied to one reference per input port, and `Graph.check` accepts exactly the
 well-formed graphs (`Graph.check_ok_iff`). A typed program (`IR.Program`) extends a graph with

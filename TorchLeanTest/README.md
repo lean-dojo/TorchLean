@@ -1,12 +1,13 @@
 # TorchLean tests
 
-`TorchLeanTest` holds the checks of TorchLean's executable code against references outside Lean's
-proofs: recorded PyTorch and JAX outputs and captures, ONNX, LibTorch on a GPU, the C kernels in
-`csrc/`, CPython, mpmath, numpy and scikit-learn, the host's floating point, and files in the NPY,
-CSV, PPM and certificate formats. It also holds checks of bugs fixed in executable code, of the
-refusals of the PyTorch exporter and of the metaprograms of `roundoff`, and one short training of
-each model family. `Suite.lean` is the root of the `nn_tests_suite` executable, which
-`scripts/lake.sh test` runs.
+We test TorchLean against recorded PyTorch and JAX results, ONNX captures, LibTorch on a GPU, the C
+kernels in `csrc/`, host floating-point arithmetic, CPython, mpmath, NumPy and scikit-learn.
+
+We also test NPY, CSV, PPM and certificate files, check that the PyTorch exporter rejects
+unsupported inputs, test the `roundoff` metaprograms and run a short training job for each model
+family. When we fix a bug we keep a regression test here.
+
+`scripts/lake.sh test` runs `nn_tests_suite`, whose entry point is `Suite.lean`.
 
 ## Running the tests
 

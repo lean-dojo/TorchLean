@@ -1,8 +1,8 @@
 # BugZoo
 
-BugZoo collects small checked case studies of common neural-network failure modes. Many ML bugs
-are not crashes: the code returns tensors, logits, losses or tokens that do not mean what the user
-intended. Each case study states the TorchLean contract for one such failure, for example a shape
+In BugZoo we collect small examples of bugs in ML software and formalize them in Lean. For
+instance, normalizing along the wrong axis can give us a tensor with exactly the shape we
+expected. Each case study states the TorchLean contract for one such failure, for example a shape
 contract, a mask theorem, a cache invariant or a tokenizer boundary. Most start from a public
 upstream issue, the upstream documentation or a published bug study, linked under Documentation.
 `LayerNormAxis.lean` and `ConstantSlice.lean` start from a degenerate case of normalization that

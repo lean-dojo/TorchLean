@@ -7,11 +7,11 @@ title: Graphs
   <a class="secondary-link" href="{{ '/performance/' | relative_url }}">View build performance</a>
 </div>
 
-This page describes TorchLean's module structure through its import graph: each Lean module and
-the modules it imports directly. The [import graph]({{ '/importgraph/' | relative_url }}) draws the
-four libraries `TorchLean.Tensor`, `TorchLean.CUDA`, `TorchLean.NN` and `TorchLean.Verify` from the
-built modules. The explorer below covers every Lean file in the repository, including the examples,
-the tests and the guide's chapters. Following the importers of a file from module to module shows
+We use the import graph to see which modules a Lean file depends on and which files depend on it.
+The [import graph]({{ '/importgraph/' | relative_url }}) draws the four libraries
+`TorchLean.Tensor`, `TorchLean.CUDA`, `TorchLean.NN` and `TorchLean.Verify` from the built
+modules. The explorer below covers every Lean file in the repository, including the examples, the
+tests and the guide's chapters. Following the importers of a file from module to module shows
 which modules a change to it can affect. Modules from other packages, such as FloatLib and
 Mathlib, appear by name.
 

@@ -4,9 +4,9 @@ title: Performance
 
 # Performance
 
-This page reports three sets of measurements: three CPU workloads, one training step of five model
-families on a GPU next to PyTorch and JAX, and the timings of our
-[GitHub Actions site builds](https://github.com/lean-dojo/TorchLean/actions/workflows/blueprint.yml).
+We measured three CPU workloads and compared one GPU training step in TorchLean, PyTorch and JAX
+across five model families. We also track how long it takes to [build this site on GitHub
+Actions](https://github.com/lean-dojo/TorchLean/actions/workflows/blueprint.yml).
 
 The CPU workloads run under `scripts/bench/bench.py`. Each repetition runs one command and records
 its user and system CPU time, its wall time and the largest resident set of its process tree. The

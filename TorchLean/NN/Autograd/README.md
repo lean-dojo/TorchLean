@@ -1,8 +1,8 @@
 # `TorchLean/NN/Autograd`
 
-The `autograd` transforms. They take the derivatives of tensor functions, programs and models by
-recording their operations on the autograd tape, and return the values and derivatives without
-changing any parameter. Training, which updates the parameters, is `Trainer`'s.
+We use `autograd` to differentiate tensor functions, programs and models. It records the
+operations on a tape and returns the values and derivatives. The parameters stay fixed until we
+update them in `Trainer`.
 
 ## An example
 

@@ -1,10 +1,12 @@
 # `TorchLean/NN`
 
-The NN layer holds what we use to build and train models: the `nn` layers, `Trainer`, `Data`,
-`optim` and `autograd`, the tape and runtime that run a model on the CPU or GPU, and the graph IR
-that PyTorch, JAX and StableHLO captures load into. Next to the code sit the specifications of the
-models, the dynamics and the RL environments, and the theorems about them. It builds on the
-[tensor layer](../Tensor/README.md) and the [CUDA layer](../CUDA/README.md).
+The XOR example below uses most of what you need to train a model in Lean. We compose layers with
+`nn`, put the examples in a `Data.Dataset` and give `Trainer` a loss and an optimizer from
+`optim`. The same `autograd` tape records operations on the CPU and GPU.
+
+We also define the models, dynamical systems and RL environments we reason about here. The graph
+IR lets us work with computations imported from PyTorch, JAX and StableHLO. Both parts build on
+the [tensor library](../Tensor/README.md) and the [GPU library](../CUDA/README.md).
 
 ## An example
 

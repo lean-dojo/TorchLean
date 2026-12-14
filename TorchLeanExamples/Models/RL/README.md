@@ -1,8 +1,8 @@
 # Reinforcement-learning examples
 
-These are runnable RL commands, from PPO and DQN to bandits and tree search, and the editor views of
-the artifacts they save. The algorithms, sessions and theorems they use are in
-`TorchLean/NN/RL.lean` and `TorchLean/NN/RL/`.
+You can run PPO, DQN, bandits and tree search from the command line and inspect the saved results
+in the editor. The algorithms, sessions and theorems they use are in `TorchLean/NN/RL.lean` and
+`TorchLean/NN/RL/`.
 
 ## An example
 

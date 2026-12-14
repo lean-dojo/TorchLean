@@ -1,8 +1,8 @@
 # Supervised examples
 
-Each example here learns a supervised map from inputs to targets through the ordinary public path:
-trainer construction, data loaders, losses, optimizers, scalar and backend choices, prediction and
-logging.
+Each example pairs inputs with targets. We load the data, choose a loss and an optimizer, then
+train the model and inspect its predictions. You can change the precision and device in the
+training configuration.
 
 ## An example
 

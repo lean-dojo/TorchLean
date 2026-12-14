@@ -1,6 +1,7 @@
 # `TorchLean/NN/PyTorch`
 
-This directory moves weights and computation graphs between PyTorch and Lean. The Python package
+We can import a PyTorch model in two ways. If we've already defined the architecture in Lean, we
+only need the weights. Otherwise, we can capture the computation itself. The Python package
 `python/torchlean` captures a PyTorch module or function as a typed IR program that Lean checks,
 and the Lean modules here read PyTorch `state_dict`s and write a TorchLean graph as PyTorch code.
 

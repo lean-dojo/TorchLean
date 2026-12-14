@@ -1,9 +1,9 @@
 # PINN residual bounds
 
-A physics-informed neural network (PINN, Raissi, Perdikaris and Karniadakis, arXiv:1711.10561)
-is trained so that a PDE residual built from the network and its derivatives is small at sample
-points. The commands here bound that residual on an input box, and `pinn-cert` replays a stored
-bound and compares it with Lean's own.
+When we train a physics-informed neural network (PINN, Raissi, Perdikaris and Karniadakis,
+arXiv:1711.10561), we minimize a PDE residual at a finite set of points. Here we bound the
+residual over an entire input box. With `pinn-cert` we can also load a saved bound and compare it
+with the one we compute in Lean.
 
 ## An example
 

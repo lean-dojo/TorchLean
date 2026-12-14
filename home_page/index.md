@@ -7,10 +7,13 @@ description: "Tensor programming, machine learning and scientific computing in L
   <div class="home-intro-copy">
     <p>
       TorchLean is an open-source framework for tensor programming, machine learning and
-      scientific computing in Lean 4. We're interested in developing mathematical specifications,
-      executable implementations and formal proofs of ML algorithms within the same framework.
-      This includes everything from tensor algebra and automatic differentiation to numerical
-      analysis, model verification and GPU execution.
+      scientific computing in Lean 4. We're interested in writing ML algorithms in Lean,
+      running them on CPUs and GPUs and proving properties about the same definitions.
+    </p>
+    <p>
+      We've also been working on bringing models written in other frameworks into Lean.
+      We now support computations from PyTorch and JAX, as well as StableHLO and ONNX,
+      through a common intermediate representation.
     </p>
   </div>
 
@@ -29,16 +32,16 @@ description: "Tensor programming, machine learning and scientific computing in L
 
 ## Features
 
-- **Tensor Programming** `Tensor α s` stores the entries of a tensor of shape `s : Shape` in one
-  row-major buffer chosen by the `Storage α` typeclass, and its field `size_eq` states that the
-  buffer has exactly one entry for every coordinate of the shape. Since the shape is part of the
-  type, shape constraints are part of the types of tensor operations and are checked during
-  elaboration. Indexing, broadcasting, reshaping and linear algebra are generic in the scalar
+- **Tensor Programming** In `Tensor α s`, `α` is the type of each entry and `s` is the shape.
+  For example, `Tensor Float [4, 2]` is a matrix with four rows and two columns. Since the shape
+  is part of the type, Lean checks the dimensions when we compose operations. We store the entries
+  in a row-major buffer chosen by `Storage α`, with a proof (`size_eq`) that there's exactly one
+  entry per coordinate. Indexing, broadcasting, reshaping and linear algebra are generic in the scalar
   type, and the
   [tensor library]({{ '/blueprint/Tensor-Programming/Tensors/' | relative_url }})
   works on its own, without any neural network.
-- **Machine Learning** Models are built from layers composed with `nn.Sequential![...]`, and
-  training updates them with SGD, Adam, AdamW, Muon, SOAP and other optimizers written as pure
+- **Machine Learning** We compose layers with `nn.Sequential![...]` and train the resulting model
+  with SGD, Adam, AdamW, Muon, SOAP or any of the other optimizers we've implemented as pure
   functions on tensors. On a GPU, every optimizer's update runs on the device. The library
   includes MLPs, CNNs, ResNets, transformers such as BERT, T5 and ViT, encoder-decoder
   Transformers, VAEs, GANs, diffusion models, graph networks over edge lists (GCN, GraphSAGE and
@@ -54,16 +57,16 @@ description: "Tensor programming, machine learning and scientific computing in L
   nested dual numbers. A loss can also contain input derivatives of a model
   (`autograd.Model.jetRef`), computed by a forward-mode interpreter over the operators of the
   session that runs the loss, so a physics-informed loss trains on the GPU.
-  Over the reals, `TypedGraph.vjpChecked_eq_fderiv` and `TypedGraph.jvpChecked_eq_fderiv` identify
-  the passes of a checked graph, with derivative certificates at its nodes, with Mathlib's Fréchet
-  derivative, and `tangent_backprop_eq_fderiv` identifies nested-dual execution of the reverse pass
-  with its higher derivatives. The stored gradients of the built-in operators are proved to be the
-  adjoints of their Fréchet derivatives at the points their hypotheses name, except a gradient that
-  is a chosen surrogate such as the straight-through estimator, and the `op_deriv` tactic proves
-  the same of a backward pass you write. See the
+  For a checked graph with derivative certificates at each node, we've proved that the two
+  passes agree with the Fréchet derivative in Mathlib and its adjoint over the reals
+  (`TypedGraph.jvpChecked_eq_fderiv` and `TypedGraph.vjpChecked_eq_fderiv`). We also prove that
+  running the reverse pass with nested dual numbers gives the corresponding higher derivatives
+  (`tangent_backprop_eq_fderiv`). For built-in operators we prove the adjoint formula wherever the
+  hypotheses of the derivative rule hold. We specify surrogate gradients such as the
+  straight-through estimator separately. You can use `op_deriv` for your own backward pass. See the
   [autograd proofs]({{ '/blueprint/Automatic-Differentiation/Autograd-Proofs/' | relative_url }}).
-- **Intermediate Representation** Operators are the constructors of `TorchLean.Op`, indexed by
-  their typed input and output ports, and the IR is a graph of them. `Graph.check` accepts exactly
+- **Intermediate Representation** We represent a computation as a graph of operations. Each
+  constructor of `TorchLean.Op` specifies the types of its inputs and outputs. `Graph.check` accepts exactly
   the well-formed graphs (`Graph.check_ok_iff`), models lower into the IR with `IR.lowerForward`,
   and the autograd tape records the same operators through the same rules. Typed programs add
   casts, calls and structured control flow on top of graphs. Transformations such as
@@ -71,42 +74,41 @@ description: "Tensor programming, machine learning and scientific computing in L
   with every reduction set to the left fold (`IR.Graph.eval_withLeftFold_real`). See
   [operator semantics]({{ '/blueprint/Mathematical-Semantics-of-ML-Operators/' | relative_url }})
   and the [IR]({{ '/blueprint/Intermediate-Representations-and-Compilers/' | relative_url }}).
-- **Framework Interoperability** Models don't have to be rewritten in Lean. Computations from
-  PyTorch (torch.export or FX, with ATen's backward operators), JAX (Jaxprs) and StableHLO modules,
-  as text or bytecode, which JAX, TensorFlow and PyTorch through torch_xla all write, come into the
-  same IR, and so does the static part of ONNX models. An imported computation is type-checked, runs
-  on TorchLean's backends, can be compared bit for bit with the framework's own outputs, and is a
-  Lean object that the theorems about graphs and programs apply to. Safetensors files are read and
+- **Framework Interoperability** You can import a PyTorch model through `torch.export` or FX
+  (including supported ATen backward operators) and a JAX function through its Jaxpr. We also
+  import StableHLO modules as text or bytecode from JAX, TensorFlow and PyTorch through
+  `torch_xla`, as well as the static subset of ONNX. Once we have the graph, we can type-check
+  it, run it in TorchLean, compare the outputs bit for bit with the original framework on the
+  same inputs and apply our theorems about graphs and programs. Safetensors files are read and
   written in Lean, and name maps load the Hugging Face (PyTorch and Flax) checkpoints of GPT-2,
   BERT and LLaMA and the MLX checkpoints of GPT-2 and LLaMA into TorchLean models. `@torchlean.compile` on a PyTorch module or a PyTorch
   or JAX function checks the captured graph while PyTorch or JAX still executes it, and
-  `PyTorch.emit` writes an IR graph back out as a PyTorch module. Each importer covers a stated
-  fragment of its framework and refuses an operation it can't map by name. See
+  `PyTorch.emit` writes an IR graph back out as a PyTorch module. Each importer reports unsupported operations by name. See
   [checking a captured computation]({{ '/examples/verify/' | relative_url }}),
   [importing StableHLO]({{ '/examples/jaxpr/#importing-stablehlo' | relative_url }}) and
   [PyTorch, JAX and StableHLO]({{ '/blueprint/PyTorch-JAX-and-StableHLO/' | relative_url }}).
-- **Numerical Analysis** Through [FloatLib](https://lean-dojo.github.io/FloatLib/), the scalar
-  type can be any IEEE binary format, with executable arithmetic and proofs about rounding. For a
+- **Numerical Analysis** We use [FloatLib](https://lean-dojo.github.io/FloatLib/) to run computations
+  in any IEEE binary format and prove bounds on rounding errors. For a
   function written once over any scalar, `roundoff` proves its error bound in every IEEE format,
-  and `#roundoff_check` puts that bound next to the actual error at chosen inputs. Since
-  floating-point addition isn't associative, every ordered operation takes an explicit reduction
-  order: a left fold, a pairwise tree, blocks, strided lanes or any composition of them, each with
-  its coverage and depth proved, so the ordered-sum error bound applies to it. `TorchLean.Reveal`
-  recovers the order a native sum uses from its outputs, with a proof that it returns the right
-  tree for any function that adds along a binary tree: on an A100, the outputs of one binary32
-  entry of a cuBLAS matrix product with 1,024 terms fit a tree of depth 36. See
+  and `#roundoff_check` puts that bound next to the actual error at chosen inputs. We make the reduction order explicit since floating-point addition isn't associative.
+  We support left folds, pairwise trees, blocks, strided lanes and compositions of these.
+  For each we prove coverage and depth bounds so we can apply the error bound for ordered sums.
+  We've also proved that `TorchLean.Reveal` recovers the reduction tree from the outputs of
+  a sum when the implementation adds along a binary tree. On an A100, for example, the results
+  we measured for one binary32 entry of a cuBLAS matrix product with 1,024 terms were consistent
+  with a tree of depth 36. See
   [floating-point semantics]({{ '/blueprint/Floating-Point-Arithmetic-and-Numerical-Analysis/Floating-Point-Semantics/' | relative_url }})
   and the [numerical runtime example]({{ '/examples/numerical-runtime/' | relative_url }}).
-- **GPU Execution** The GPU backend is built on LibTorch and runs on NVIDIA GPUs and, with a ROCm
-  build of torch, on AMD GPUs. ATen evaluates the model operators, kernels generated from Lean
-  definitions are compiled by NVRTC or hipRTC, and TorchLean keeps its own differentiation tape,
-  choosing the backward operations and managing the saved tensors. A structurally recursive
+- **GPU Execution** We use LibTorch with CUDA on NVIDIA GPUs and ROCm on AMD GPUs. ATen evaluates
+  the model operators and we compile kernels generated from Lean with NVRTC or hipRTC.
+  TorchLean keeps its own differentiation tape, chooses the backward operations and manages
+  the saved tensors. A structurally recursive
   function over an inductive type becomes, through `Fold.of`, a fold that runs level by level on
   the GPU, with a proof that the fold computes the function on every tree of fewer than $$2^{64}$$
   nodes. We test with five CUDA toolkits from 12.6 to 13.5 on an A100, and 36 of the 37 GPU
   checks we ran on an AMD Instinct MI355X pass.
-  A proof about a generated kernel covers its expression, not the GPU compiler, the driver or the
-  hardware.
+  Our proofs cover the generated kernel expressions. We still rely on the GPU compiler,
+  driver and hardware to execute them correctly.
   See [GPUs]({{ '/cuda/' | relative_url }}) and the
   [installation guide]({{ '/installation/' | relative_url }}).
 - **Custom Operators** `custom_op` declares an operator from its formula on one scalar. From that
@@ -123,8 +125,7 @@ description: "Tensor programming, machine learning and scientific computing in L
   exact rational arithmetic, and `Certificate.CROWNQuery.isTextAccepted_sound` proves that an
   accepted query's inequalities hold for every real input in its box. See
   [verification]({{ '/blueprint/Formal-Verification-and-Certificates/Neural-Network-Verification/' | relative_url }}).
-- **Mathematical Foundations** The same definitions support mathematics about models. We have
-  formalized universal approximation of Lipschitz functions on a compact interval by
+- **Mathematical Foundations** We've also used these definitions to formalize universal approximation of Lipschitz functions on a compact interval by
   one-hidden-layer ReLU networks, linear convergence of gradient descent with a small enough step
   on strongly convex objectives with a Lipschitz gradient, algorithmic stability, differential
   privacy, self-supervised objectives, and Cholesky and QR factorizations. See
@@ -136,11 +137,10 @@ description: "Tensor programming, machine learning and scientific computing in L
 
 ## Research questions
 
-Much of the mathematical analysis of neural networks assumes exact real arithmetic and a particular
-formulation of the algorithm, while implementations involve finite-precision arithmetic, compiler
-transformations, approximate operators and hardware-specific kernels. Understanding the
-relationship between these implementations and their mathematical specifications is an important
-problem in verified machine learning, and it raises the questions we're most interested in:
+A lot of the mathematics we use in ML assumes exact real arithmetic. In practice we train
+models in mixed precision, apply compiler optimizations and run different kernels depending on
+the hardware. Much of our work on TorchLean has been motivated by trying to understand how
+these choices affect the algorithms we implement.
 
 - How do we reason about the implementation of an ML algorithm rather than only its mathematical
   formulation?
@@ -151,10 +151,10 @@ problem in verified machine learning, and it raises the questions we're most int
   software?
 - How can we use Lean to explore mathematical properties of modern ML architectures?
 
-We have also found bugs across major libraries such as NVIDIA's, PyTorch, AWS, tinygrad, JAX and
-Python itself.
+Along the way we've found bugs in PyTorch, JAX, tinygrad, Python and libraries from NVIDIA
+and AWS. We've collected examples and Lean proofs in the [Bug Zoo]({{ '/examples/bug-zoo/' | relative_url }}).
 
-I also write longer experiments and proofs with TorchLean on my blog,
+I also write about some of the experiments and proofs in more detail on my blog,
 [TorchLean Verified Examples](https://robertboy18.github.io/TorchLean-Verified-Examples/), if you
 want to try more :)
 

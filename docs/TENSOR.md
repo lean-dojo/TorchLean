@@ -1,8 +1,10 @@
 # Tensors
 
-This is the reference for the tensor library in `TorchLean/Tensor`, whose
-[README](../TorchLean/Tensor/README.md) has a first example. File names that do not start with
-`TorchLean/` are relative to `TorchLean/Tensor`. The examples of one section read as one Lean file.
+In TorchLean the shape of a tensor is part of its type. See the [worked
+example](../TorchLean/Tensor/README.md).
+
+File names that do not start with `TorchLean/` are relative to `TorchLean/Tensor`. You can run the
+examples in each section together in a single Lean file.
 
 ## The tensor type
 

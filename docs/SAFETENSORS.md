@@ -1,8 +1,8 @@
 # Safetensors
 
-TorchLean reads and writes [safetensors](https://github.com/huggingface/safetensors) files in Lean,
-with no Python, and loads the weights of other frameworks into its models through name maps that
-are data.
+TorchLean reads and writes [safetensors](https://github.com/huggingface/safetensors) files
+entirely in Lean. To load weights from another framework, we provide a map from the parameter
+names in the checkpoint to the names in our model.
 
 | Module | What it holds |
 | --- | --- |

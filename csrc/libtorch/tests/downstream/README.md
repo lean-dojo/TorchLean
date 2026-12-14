@@ -1,10 +1,9 @@
 # Downstream replay check
 
-This directory builds a library of native exports over TorchLean buffers the way a downstream
-package builds one: from the bridge's public header `torchlean_libtorch.h` alone, marked
-replayable with its macros, and linked against the production backend. The check then replays
-regions of the library's calls as CUDA graphs and compares them bit for bit with the same calls
-run one by one.
+We test CUDA graph replay from a separate package. We build a library against the public header
+`torchlean_libtorch.h`, use its macros to mark calls for replay and link against the production
+backend. We then compare replayed results bit for bit with the results of running the calls
+individually.
 
 ## An example
 

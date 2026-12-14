@@ -5,12 +5,12 @@ layout: default
 
 # GPUs
 
-TorchLean runs on NVIDIA and AMD GPUs through LibTorch. LibTorch evaluates supported `Float32`,
-`Float`, `Half` and `BFloat16` tensor operations, while TorchLean keeps the differentiation tape,
-chooses the local backward operations and manages their saved tensors. Model shapes and graph
-construction use the same Lean API as on the CPU. We test the CUDA build with CUDA 13.5, 13.4,
-13.0, 12.9 and 12.6 on an A100, and we ran the GPU checks of the ROCm build with ROCm 7.2 on an
-[AMD Instinct MI355X](#amd-gpus).
+The same model can run on an NVIDIA GPU with CUDA or an AMD GPU with ROCm. In both cases
+LibTorch evaluates supported `Float32`, `Float`, `Half` and `BFloat16` tensor
+operations, while TorchLean keeps the differentiation tape, chooses the local backward operations
+and manages their saved tensors. Model shapes and graph construction use the same Lean API as on
+the CPU. We test the CUDA build with CUDA 13.5, 13.4, 13.0, 12.9 and 12.6 on an A100, and we ran
+the GPU checks of the ROCm build with ROCm 7.2 on an [AMD Instinct MI355X](#amd-gpus).
 
 ## Execution Paths
 

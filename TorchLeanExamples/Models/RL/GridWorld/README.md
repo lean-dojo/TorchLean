@@ -1,8 +1,8 @@
 # Lean-native GridWorld
 
-This directory holds the GridWorld environment that `torchlean ppo_gridworld` trains on, its
-reward and MDP theorems, the JSON snapshots a PPO run saves, and the infoview widgets that draw
-them.
+Run `torchlean ppo_gridworld` to train an agent, then open the JSON snapshots in the Infoview
+widgets to see how its policy changes. The environment and the proofs about its rewards and Markov
+decision process are here too.
 
 ## An example
 

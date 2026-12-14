@@ -62,8 +62,8 @@ tag := "optimization-theory"
 
 Training a model means iterating an update map on its parameters. Whether the iteration converges
 depends on the objective (its convexity and smoothness), on the update rule and on the step size,
-and a convergence theorem has to state all three. This page covers the first-order optimizers
-TorchLean runs (SGD, momentum, Adam and AdamW, Muon and GaLore-style projected updates), the
+and a convergence theorem has to state all three. We study the first-order optimizers implemented
+in TorchLean (SGD, momentum, Adam and AdamW, Muon and GaLore-style projected updates), the
 algebraic laws relating them, and the convergence of gradient descent under strong monotonicity
 and Lipschitz continuity of the gradient, with the bridge from strong convexity of the objective.
 

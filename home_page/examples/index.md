@@ -2,8 +2,8 @@
 title: Examples
 ---
 
-Each example below comes with its code and the commands to run it. Some are site pages and some
-are chapters of the [guide]({{ '/blueprint/' | relative_url }}).
+We've included the code and commands for each example. A few of the longer examples are chapters
+in the [guide]({{ '/blueprint/' | relative_url }}).
 
 ## Tensor programs and training
 

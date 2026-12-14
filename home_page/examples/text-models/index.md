@@ -2,11 +2,10 @@
 title: Text Models Walkthrough
 ---
 
-This walkthrough trains two sequence models on text with TorchLean: a small GPT-style causal
-Transformer and a selective state-space model in the style of Mamba. Both are language models over
-byte tokens (the GPT command can also use GPT-2 BPE), trained for next-token prediction with the
-same trainer, automatic differentiation and loss logs. The GPT example also saves a checkpoint,
-reloads it, and generates text from a prompt.
+We train a small GPT-style causal Transformer and a selective state-space model based on Mamba.
+Both models predict the next byte using the same trainer, automatic differentiation and loss
+logging. For GPT you can also use GPT-2 BPE. We save a GPT checkpoint, load it back into Lean and
+generate text from a prompt.
 
 Given a token sequence $t_1, \ldots, t_{n+1}$, a causal language model produces logits $z_k$ at
 each position $k \le n$ that may depend only on $t_1, \ldots, t_k$. Training minimizes the

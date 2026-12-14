@@ -2,10 +2,10 @@
 title: Diffusion Walkthrough
 ---
 
-This example implements a denoising diffusion probabilistic model (DDPM) in Lean: a forward process
-that adds Gaussian noise to images, a network trained to predict that noise, and a deterministic
-DDIM sampler that uses the predictions to reconstruct or generate an image. The model, training
-code, sampler and mathematical definitions are all TorchLean code.
+We implement a denoising diffusion probabilistic model (DDPM) in Lean. We add Gaussian noise to an
+image, train a network to predict the noise we added and use a deterministic DDIM sampler to
+reconstruct the image or generate a new one. We use TorchLean for the mathematical definitions,
+the model, training and sampling.
 
 <figure class="media-slab">
   <img src="{{ '/assets/media/examples/diffusion_imagenette64_real_vs_generated_plot.png' | relative_url }}" alt="Real Imagenette image, diffusion-generated sample, and diffusion reconstruction"/>

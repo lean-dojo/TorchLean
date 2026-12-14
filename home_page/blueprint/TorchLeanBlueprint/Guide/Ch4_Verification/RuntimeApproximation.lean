@@ -51,9 +51,9 @@ tag := "runtime-approximation"
 file := "Runtime-Approximation"
 %%%
 
-This page develops the approximation relation between a computation over the reals and the same
-computation in a rounded scalar type, and the theorems that propagate it through operators, graphs,
-reverse-mode differentiation and optimizer updates. Every computation here has a specification
+We compare a computation over the reals with the same computation in a rounded scalar type.
+We then show how the approximation bounds propagate through operators, graphs, reverse-mode
+differentiation and optimizer updates. Every computation here has a specification
 value `y_spec`, computed over `ℝ`, and a runtime value `y_run`, computed at a rounded scalar.
 Comparing the two requires an interpretation `toSpec` of the rounded scalar as a real number. An
 approximation statement then bounds the difference by a budget `ε`:

@@ -1,8 +1,8 @@
 # Sequence examples
 
-These are the runnable sequence models: recurrent networks, causal Transformers and GPT-style
-language models, Mamba, a LLaMA-style decoder, BERT pretraining and word2vec. They show
-tokenization, context length, causal masking, recurrent state and generation options.
+We train recurrent networks, causal Transformers, GPT-style models, Mamba, a LLaMA-style decoder,
+BERT and word2vec here. They show tokenization, context length, causal masking, recurrent state
+and generation options.
 
 ## An example
 

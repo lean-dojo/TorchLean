@@ -1,8 +1,7 @@
 # Data Examples
 
-The data examples run both sides of TorchLean's data boundary. Python downloads or converts
-ecosystem formats. Lean loads `.npy`, numeric CSV, or text, checks the declared shape, and
-produces typed datasets.
+Python downloads the data or converts it to a format we can read in Lean. We load `.npy`, numeric
+CSV or text files, check the shapes and build typed datasets.
 
 `Loaders/` holds the three loader commands, `SamplePaths.lean` and `RealPaths.lean` the default
 paths of the local fixtures and of the downloaded datasets, and `prepare_fno1d_burgers.py` and

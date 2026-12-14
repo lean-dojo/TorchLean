@@ -1,8 +1,8 @@
 # `TorchLean/NN/Widget`
 
-Infoview panels for looking at tensors, graphs, tapes, training logs and floating-point values
-while we work in Lean. They are inspection tools: rendering an object does not validate it, a
-panel that runs a checker names it, and the runtime and proof modules do not import them.
+You can inspect tensors, graphs, tapes, training logs and floating-point values in Lean's
+Infoview. If a panel runs a checker, it tells you which one. Displaying a value alone gives no
+guarantee about it. The runtime and proof modules are independent of the widgets.
 
 ## An example
 

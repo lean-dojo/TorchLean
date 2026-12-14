@@ -40,7 +40,7 @@ open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 tag := "probability-and-gradients"
 %%%
 
-This page collects two groups of local results that model-level proofs cite. The first is
+We use two groups of results in our proofs about models. The first is
 probabilistic: the forward transition of a Gaussian diffusion model, defined as a measure and as a
 Markov kernel, together with its mean and its variance along every continuous linear functional.
 The second is differential: the reverse rules of a linear layer, unbatched and batched, the

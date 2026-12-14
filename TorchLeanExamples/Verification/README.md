@@ -1,8 +1,10 @@
 # Verification Examples
 
-This directory holds the `verify` command (`Main.lean`, with its command registry in `CLI.lean`),
-the example checkers and workflows it runs, the small artifacts they read, and a CROWN margin
-theorem for a small ReLU MLP. Reusable checkers and proof APIs live under `TorchLean/Verify`.
+Run `verify` to check the examples below. We've included the small input files and a proof of a
+CROWN margin bound for a ReLU MLP.
+
+The entry point is `Main.lean`. We register commands in `CLI.lean` and keep the reusable checkers
+and theorems in `TorchLean/Verify`.
 
 The best first example is a bound that TorchLean recomputes from the model, rather than a parser for
 an external certificate. List the available commands, then run the small IBP workflow:

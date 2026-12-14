@@ -49,7 +49,7 @@ tag := "torchlean-api"
 file := "TorchLean-API"
 %%%
 
-This page is a reference for TorchLean's public interfaces: the namespaces, the naming
+Here we give the signatures and examples for the public API. We cover the namespaces, naming
 conventions, the core tensor operations with their signatures, the model, trainer and
 configuration types, runtime arithmetic, datasets, differentiation, and the classical models. Each
 interface comes with an elaborated example and, where it helps, the PyTorch call it corresponds
@@ -121,7 +121,7 @@ name. The choices are the devices `cpu` and `cuda` in `Backend.Device`, the arit
 `native`, `ieee` and `complex` in `Arithmetic`, the losses `mse` and `crossEntropy` in
 `autograd.Model.Loss`, activations such as `relu` in `Activation.Kind`, the verifier's `ibp` and
 `crown` in `Verification.Algorithm`, and its `outputBounds` and `topLabel` in
-`Verification.Property`. This page opens `Arithmetic`. Losses and verifier choices are written with
+`Verification.Property`. We open `Arithmetic` here. Losses and verifier choices are written with
 a leading dot, as in `objective := .mse`, `(algorithm := .ibp)` and `(property := .topLabel 0)`. A
 choice whose name is a generic word is written with its type, as in `nn.Mode.eval` or
 `Loss.Reduction.sum`, so that it can't capture a variable of the same name.

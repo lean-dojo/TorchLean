@@ -1,8 +1,9 @@
 # Bound propagation
 
-This is the reference for `TorchLean/Verify/CROWN`, whose
-[README](../TorchLean/Verify/CROWN/README.md) has a first example. File names that do not start with
-`TorchLean/` are relative to `TorchLean/Verify/CROWN`.
+We use interval and affine bounds to enclose the outputs of a network over a region of inputs. See
+the [worked example](../TorchLean/Verify/CROWN/README.md).
+
+File names that do not start with `TorchLean/` are relative to `TorchLean/Verify/CROWN`.
 
 ## Mathematical setting
 

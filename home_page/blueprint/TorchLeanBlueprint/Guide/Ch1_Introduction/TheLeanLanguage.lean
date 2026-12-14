@@ -48,8 +48,8 @@ tag := "lean_ecosystem"
 file := "Lean-Basics"
 %%%
 
-This page is a short introduction to Lean 4 {Informal.citep lean4}[] for readers who know an ML
-framework such as PyTorch but haven't used Lean. In TorchLean, models are definitions, shapes are
+If you've used PyTorch but are new to Lean 4 {Informal.citep lean4}[], here's the part of Lean
+you'll need for the examples. In TorchLean, models are definitions, shapes are
 values that appear in types, training entry points are `IO` programs, and proofs are terms checked
 by Lean's kernel. One language describes a model, its execution and statements about its behavior.
 

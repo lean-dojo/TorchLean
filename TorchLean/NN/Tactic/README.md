@@ -1,8 +1,9 @@
 # `TorchLean/NN/Tactic`
 
-Three proof tactics. `autograd` proves derivative formulas and derivative certificates, `op_deriv`
-proves that a backward pass is the adjoint of the derivative of its forward map, and `converges`
-proves limits and error bounds of iterations. The tactics that need only the tensor library are in
+We use three tactics for differentiation and convergence proofs. `autograd` proves derivative
+formulas and derivative certificates, `op_deriv` proves that a backward pass is the adjoint of the
+derivative of its forward map, and `converges` proves limits and error bounds of iterations. The
+tactics that need only the tensor library are in
 [`TorchLean/Tensor/Tactic`](../../Tensor/Tactic/README.md).
 
 ## An example

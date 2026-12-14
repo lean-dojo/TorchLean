@@ -45,12 +45,14 @@ tag := "model-examples-deep-dive"
 file := "Case-Studies"
 %%%
 
-This page works through three complete applications: CharGPT, a character-level causal Transformer
-trained on Tiny Shakespeare; residual and vision-Transformer classifiers on CIFAR-10; and a Fourier
-neural operator for the viscous Burgers equation. Each one comes with the commands that prepare the
-data and run training, the parameter layout derived from the model definition, and the part of the
-computation that matters most for that model: causal masking for CharGPT, residual joins and patch
-tokens for the classifiers, and spectral truncation for the neural operator.
+We train CharGPT, a character-level causal Transformer, on Tiny Shakespeare. We then train
+residual networks and vision Transformers on CIFAR-10 and a Fourier neural operator for the
+viscous Burgers equation.
+
+For each example we give the commands to prepare the data and train the model, and derive the
+parameter layout from the model definition. We go into more detail on causal masking for
+CharGPT, residual connections and patch tokens for the classifiers, and spectral truncation
+for the neural operator.
 
 Two kinds of results appear. The Lean evaluations derive shapes and parameter counts from the model
 definitions, and hold for every model built from those definitions. The commands produce

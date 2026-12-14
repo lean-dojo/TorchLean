@@ -1,12 +1,12 @@
 # Model examples
 
-These are complete runnable models, from a perceptron to GPT-style decoders, diffusion and
-reinforcement learning. `mlp` is the quickest check of the everyday training path, and the larger
-examples exercise data loading, GPU execution, sequence state, sampling and saved artifacts.
+Start with `mlp` to see a complete training loop. The examples range from a perceptron to
+GPT-style decoders, diffusion models and reinforcement learning. In the larger models we also show
+how to load data, train on a GPU, keep track of sequence state and sample from a saved model.
 
 ## An example
 
-Most examples use this training lifecycle:
+Most of our training loops look like this.
 
 ```lean
 def run (model : nn.Sequential [2] [1]) (data : Data.Dataset [2] [1]) : IO Unit := do
@@ -20,8 +20,8 @@ def run (model : nn.Sequential [2] [1]) (data : Data.Dataset [2] [1]) : IO Unit 
   IO.println s!"prediction = {reprStr prediction}"
 ```
 
-The shared command helpers parse data and runtime flags around this lifecycle. They do not define a
-second training API. Diffusion and FNO use `trainer.trainStream` for indexed samples and evaluation
+We use the same training API from the command line. The helpers parse the data and runtime
+options. Diffusion and FNO use `trainer.trainStream` for indexed samples and evaluation
 callbacks, the PPO examples use the `RL.PPO` runtime, and CharGPT uses the `Module` API for
 mixed-dtype token inputs and floating-point parameters.
 

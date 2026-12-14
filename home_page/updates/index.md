@@ -23,10 +23,9 @@ title: Updates
 
 ## Training on the Device, ONNX and Safetensors
 
-This release moves training onto the device: a training step keeps its tensors on the GPU and
-works on real minibatches. It also adds safetensors checkpoints, ONNX models
-that train as layers, encoder-decoder Transformers, cached decoding, DeepONets and Boolean outputs
-on the tape. TorchLean now uses FloatLib 4.5.0, still on Lean 4.36.
+We now keep tensors on the GPU throughout a training step and process whole minibatches there.
+We've also added support for safetensors checkpoints, training ONNX models as layers,
+encoder-decoder Transformers, cached decoding, DeepONets and Boolean outputs on the tape. TorchLean now uses FloatLib 4.5.0, still on Lean 4.36.
 
 - **Optimizers on the device.** Every optimizer of `optim.Algorithm` now updates its parameters
   and state on the GPU, including SGD with momentum, AdaGrad, RMSProp and Adadelta, which ran on

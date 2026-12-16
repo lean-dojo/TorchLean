@@ -95,8 +95,9 @@ parity tests give evidence for one build on the inputs they run.
 - `csrc/libtorch/kernels.cpp`
   Generated kernels: the runtime compiler compiles each for the device's architecture, and the GPU
   runtime loads it in torch's context and launches it on torch's current stream, through the one
-  launcher of generated kernels, with the module caches. Also the device count, compute capability,
-  memory and synchronization of the runtime controls. The other sources call it for
+  launcher of generated kernels, with the module caches. Also the device count, identity
+  (`TorchLean.CUDA.LibTorch.DeviceInfo`), compute capability, memory and synchronization of the
+  runtime controls. The other sources call it for
   `TorchLean.CUDA.Kernel.Launch`, `TorchLean.CUDA.LibTorch.Buffer`,
   `TorchLean.CUDA.LibTorch.Controls` and the tree modules.
 

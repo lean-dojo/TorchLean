@@ -32,6 +32,7 @@ public import TorchLeanTest.CUDA.MoE
 public import TorchLeanTest.CUDA.ParameterAliases
 public import TorchLeanTest.CUDA.Scheduler
 public import TorchLeanTest.CUDA.KernelGradient
+public import TorchLeanTest.CUDA.DeviceInfo
 public import TorchLeanTest.CUDA.Selections
 public import TorchLeanTest.CUDA.IndexData
 public import TorchLeanTest.CUDA.TapeData
@@ -212,6 +213,8 @@ def checks : List Check :=
   , { name := "Models.Mamba.run", run := TorchLeanTest.Models.Mamba.run }
   , { name := "Models.Tokens.run", run := TorchLeanTest.Models.Tokens.run }
   , { name := "CUDA.KernelGradient.run", run := CUDA.KernelGradient.run }
+  , { name := "CUDA.DeviceInfo.run", run := do
+      CUDA.DeviceInfo.runHost; pure [CUDA.DeviceInfo.runDevices] }
   , onBoth "CUDA.Selections.run" CUDA.Selections.run
   , .host "CUDA.TapeData.run .cpu" (CUDA.TapeData.run .cpu)
   , onBoth "Verification.BlockRounding.run" TorchLeanTest.Verification.BlockRounding.run

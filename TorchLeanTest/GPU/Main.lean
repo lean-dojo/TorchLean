@@ -8,6 +8,7 @@ module
 import TorchLeanTest.Harness
 import TorchLeanTest.Harness.Runtime
 import TorchLeanTest.CUDA.Suite
+import TorchLeanTest.CUDA.DeviceInfo
 import TorchLeanTest.CUDA.KernelGradient
 import TorchLeanTest.CUDA.MoE
 import TorchLeanTest.CUDA.Scheduler
@@ -21,7 +22,8 @@ and `tree_tests` one at a time, for a GPU node that runs them and nothing else
 (`scripts/amd/lease.sh`).
 `gpu_checks list` prints the names of the checks, and `gpu_checks <name>` runs the check `name`
 alone, so that each check has its own process and log and a failed one ends no other. The checks
-are `runtime`, which prints the GPU runtime, the linked torch and the visible devices, each part
+are `runtime`, which prints the GPU runtime, the linked torch and the visible devices, the identity
+of each visible device (`device-identity`), each part
 of `CUDA.Suite.run` under the name its time is printed under there, the derivative kernels against
 the bits of their CPU runs (`kernel-gradient`), the GPT-2-small block in float32 against the
 proved bound on its rounding (`block-rounding`), the mixtures of experts (`moe`), the scheduler
@@ -49,7 +51,7 @@ def runtime : IO Unit := do
 
 /-- The checks by name, in the order `scripts/amd/lease.sh` runs them. -/
 def checks : List (String × IO Unit) :=
-  [("runtime", runtime)] ++ CUDA.Suite.parts ++
+  [("runtime", runtime), ("device-identity", CUDA.DeviceInfo.runDevices)] ++ CUDA.Suite.parts ++
   [ ("kernel-gradient", do for comparison in ← CUDA.KernelGradient.run do comparison)
   , ("block-rounding", Verification.BlockRounding.run .cuda)
   , ("moe", CUDA.MoE.run .cuda)

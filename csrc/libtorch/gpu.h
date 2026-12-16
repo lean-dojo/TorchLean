@@ -20,9 +20,26 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace torchlean __attribute__((visibility("hidden"))) {
 namespace gpu {
+
+// The identity of a device as its runtime reports it (`identify`): its name, its architecture
+// (`architecture`), its compute capability `10 * major + minor`, its multiprocessor count, its
+// core and memory clocks in kHz, its memory bus width in bits, its total memory in bytes, and the
+// release `1000 * major + 10 * minor` of the CUDA driver or of the HIP runtime (`13000` for 13.0).
+struct identity {
+  std::string name;
+  std::string architecture;
+  std::uint64_t capability = 0;
+  std::uint64_t multiprocessors = 0;
+  std::uint64_t clock_khz = 0;
+  std::uint64_t memory_clock_khz = 0;
+  std::uint64_t memory_bus_bits = 0;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t release = 0;
+};
 
 #if defined(TORCHLEAN_ROCM)
 
@@ -75,6 +92,27 @@ inline status architecture(std::string* result, std::int32_t index) {
   hipDeviceProp_t properties{};
   if (const auto read = hipGetDeviceProperties(&properties, index); read != hipSuccess) return read;
   *result = properties.gcnArchName;
+  return hipSuccess;
+}
+// The identity of device `index`, every field from one read of the device's properties, so a
+// record never combines two devices. The read takes the device by index and selects none. The
+// release is the HIP runtime's, which HIP encodes as `10000000 * major + 100000 * minor + patch`.
+inline status identify(identity* result, std::int32_t index) {
+  if (const auto initialized = hipInit(0); initialized != hipSuccess) return initialized;
+  hipDeviceProp_t properties{};
+  if (const auto read = hipGetDeviceProperties(&properties, index); read != hipSuccess) return read;
+  int release = 0;
+  if (const auto read = hipRuntimeGetVersion(&release); read != hipSuccess) return read;
+  result->name = properties.name;
+  result->architecture = properties.gcnArchName;
+  result->capability = static_cast<std::uint64_t>(10 * properties.major + properties.minor);
+  result->multiprocessors = static_cast<std::uint64_t>(properties.multiProcessorCount);
+  result->clock_khz = static_cast<std::uint64_t>(properties.clockRate);
+  result->memory_clock_khz = static_cast<std::uint64_t>(properties.memoryClockRate);
+  result->memory_bus_bits = static_cast<std::uint64_t>(properties.memoryBusWidth);
+  result->total_bytes = properties.totalGlobalMem;
+  result->release =
+      static_cast<std::uint64_t>(1000 * (release / 10000000) + 10 * (release / 100000 % 100));
   return hipSuccess;
 }
 // The largest grid extent of device `index` along x, in blocks.
@@ -272,6 +310,42 @@ inline status architecture(std::string* result, std::int32_t index) {
   const auto read = capability(&major, &minor, index);
   if (read == CUDA_SUCCESS) *result = "sm_" + std::to_string(major) + std::to_string(minor);
   return read;
+}
+// The identity of device `index`, every field read from the driver by that index, so a record
+// never combines two devices. The read creates no context and does not depend on the current one.
+// The release is the driver's, which CUDA encodes as `1000 * major + 10 * minor`.
+inline status identify(identity* result, std::int32_t index) {
+  CUdevice handle = 0;
+  if (const auto found = device(&handle, index); found != CUDA_SUCCESS) return found;
+  char name[256] = {};
+  if (const auto read = cuDeviceGetName(name, sizeof name - 1, handle); read != CUDA_SUCCESS)
+    return read;
+  if (const auto read = architecture(&result->architecture, index); read != CUDA_SUCCESS)
+    return read;
+  int major = 0, minor = 0, multiprocessors = 0, clock = 0, memory_clock = 0, memory_bus = 0;
+  for (const auto& [value, which] :
+       {std::pair{&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR},
+        std::pair{&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR},
+        std::pair{&multiprocessors, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT},
+        std::pair{&clock, CU_DEVICE_ATTRIBUTE_CLOCK_RATE},
+        std::pair{&memory_clock, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE},
+        std::pair{&memory_bus, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH}}) {
+    if (const auto read = cuDeviceGetAttribute(value, which, handle); read != CUDA_SUCCESS)
+      return read;
+  }
+  std::size_t total_bytes = 0;
+  if (const auto read = cuDeviceTotalMem(&total_bytes, handle); read != CUDA_SUCCESS) return read;
+  int release = 0;
+  if (const auto read = cuDriverGetVersion(&release); read != CUDA_SUCCESS) return read;
+  result->name = name;
+  result->capability = static_cast<std::uint64_t>(10 * major + minor);
+  result->multiprocessors = static_cast<std::uint64_t>(multiprocessors);
+  result->clock_khz = static_cast<std::uint64_t>(clock);
+  result->memory_clock_khz = static_cast<std::uint64_t>(memory_clock);
+  result->memory_bus_bits = static_cast<std::uint64_t>(memory_bus);
+  result->total_bytes = total_bytes;
+  result->release = static_cast<std::uint64_t>(release);
+  return CUDA_SUCCESS;
 }
 // The largest grid extent of device `index` along x, in blocks.
 inline status grid_dimension(std::uint64_t* blocks, std::int32_t index) {

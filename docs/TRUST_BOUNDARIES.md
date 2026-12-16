@@ -1380,7 +1380,7 @@ reads only the shared slots it has written is a theorem about the program
 
 - FloatLib supplies the executable floating-point formats, software arithmetic, rounding theory and
   interval semantics. `lakefile.lean` requires FloatLib's `main` branch, and
-  `lake-manifest.json` locks it at the commit of FloatLib 4.5.0. Lean and mathlib use 4.36.0.
+  `lake-manifest.json` locks it at FloatLib 4.5.0's Lean 4.37 commit. Lean and mathlib use 4.37.0.
   TorchLean's runtime and certificate interfaces use `ExecFloat.Binary 8 23`. The typed
   tensor/model API supports FloatLib's configured binary family, including custom precision with
   valid widths, bias and storage plans. It does not supply tensor `Context` instances for FloatLib's

@@ -291,8 +291,8 @@ require floatlib from git
 -- then `exe doc-gen4 fromDb` with no module roots (scripts/docs/build_site.sh). A
 -- library's `:docs` facet renders only its root modules.
 require «doc-gen4» from git
-  "https://github.com/leanprover/doc-gen4" @ "v4.36.0"
+  "https://github.com/leanprover/doc-gen4" @ "v4.37.0"
 
 -- Keep `mathlib` last so Mathlib’s dependency versions win, which is required for cache tooling.
 require mathlib from git
-  "https://github.com/leanprover-community/mathlib4" @ "v4.36.0"
+  "https://github.com/leanprover-community/mathlib4" @ "v4.37.0"

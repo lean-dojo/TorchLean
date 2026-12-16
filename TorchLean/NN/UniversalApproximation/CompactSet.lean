@@ -121,7 +121,7 @@ theorem add {n : Nat} {K : Set (Tensor ℝ [n])} {f g : C(K, ℝ)}
           (combineOutput (m := m) (n := k) (α := (1 : ℝ)) (β := (1 : ℝ)) (γ := 0) l2f l2g) x.1|
       = |(f x - mlpEval (n := n) (hidDim := m) l1f l2f x.1)
           + (g x - mlpEval (n := n) (hidDim := k) l1g l2g x.1)| := by
-        rw [mlpEval_append_add, ContinuousMap.add_apply]
+        rw [mlpEval_append_add, add_apply]
         congr 1
         ring
     _ ≤ |f x - mlpEval (n := n) (hidDim := m) l1f l2f x.1|
@@ -669,8 +669,8 @@ omit [CompactSpace K] in
 theorem linearForm_apply (w : Fin n → ℝ) (x : K) :
     linearForm K w x = w ⬝ᵥ x.1.getScalar := by
   classical
-  simp only [linearForm, coord, dotProduct, ContinuousMap.sum_apply,
-    ContinuousMap.smul_apply, smul_eq_mul]
+  simp only [linearForm, coord, dotProduct, sum_apply,
+    smul_apply, smul_eq_mul]
   apply Finset.sum_congr rfl
   intro i _
   change w i * Tensor.vectorEquiv n x.1 i = w i * Tensor.getScalar x.1 i
@@ -794,7 +794,7 @@ theorem approx_coordProd_fin {d : Nat} (idx : Fin d → Fin n) :
         intro i _
         exact Tensor.vectorEquiv_apply x.1 (idx i)
       -- Simplify `rhs x`, keeping `C` folded so that `simp` can cancel it with `hCne`.
-      simp [rhs, ContinuousMap.smul_apply, hterm_eval, hprod, hpolC, hCne]
+      simp [rhs, hterm_eval, hprod, hpolC, hCne]
     simpa using this
 
   -- `rhs` is approximable by closure under sum/scalar-mul, and equality transfers it to the

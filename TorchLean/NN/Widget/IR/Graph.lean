@@ -9,7 +9,6 @@ module
 public meta import TorchLean.NN.IR.Pretty
 public meta import TorchLean.NN.IR.Eval
 public import TorchLean.NN.IR.Graph
-public import Mathlib.Data.Finset.Attr
 import Mathlib.Tactic.Finiteness.Attr
 import Mathlib.Tactic.SetLike
 public meta import TorchLean.NN.Widget.UI

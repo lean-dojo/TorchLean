@@ -852,9 +852,7 @@ def instantiateLocalDefinitions (term : Expr) : MetaM Expr :=
   Meta.transform term (pre := fun e => do
     match e with
     | .letE _ _ value body _ => return .visit (body.instantiate1 value)
-    | _ =>
-      if e.isAppOfArity ``letFun 4 then return .visit (e.appArg!.beta #[e.appFn!.appArg!])
-      return .continue)
+    | _ => return .continue)
 
 /-- The classes of the comparisons an arm reads through the scalar's `Context`. -/
 def comparisonClasses : Array Name := #[``BEq, ``LT, ``LE, ``Ord, ``Decidable]

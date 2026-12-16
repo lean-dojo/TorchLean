@@ -276,7 +276,7 @@ their definitions that are not exposed, so this file is not a module.
 The environment linters of Batteries and Mathlib (`#lint`) run over every declaration of the
 modules under `TorchLean/`: missing docstrings, simp lemmas whose left-hand side simp rewrites
 first, unused arguments and `have`s, instances that never apply, and the rest of the default set
-but `structureInType`, which in Lean 4.36 fails on a structure with private fields: it looks up
+but `structureInType`, which in Lean 4.37 fails on a structure with private fields: it looks up
 their projections by public names. A deliberate exception carries `nolint` with its reason.
 
 ## The axiom check

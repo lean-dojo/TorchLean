@@ -21,7 +21,7 @@ PROBE = r"""
 #include <time.h>
 #include <atomic>
 #include <thread>
-// Lean 4.36 bundles its allocation entry point with mimalloc. This standalone
+// Lean 4.37 bundles its allocation entry point with mimalloc. This standalone
 // allocator probe needs only its fatal OOM callback, not the rest of Lean's runtime.
 extern "C" void lean_internal_panic_out_of_memory(void) { abort(); }
 static size_t rss() {

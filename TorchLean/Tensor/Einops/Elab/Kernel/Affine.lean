@@ -10,7 +10,6 @@ public meta import TorchLean.Tensor.Einops.Elab.Einsum.Index
 import Mathlib.Algebra.Order.Field.Basic
 import TorchLean.Tensor.Einops.Elab.Einsum.Index
 public import Mathlib.Algebra.Order.Field.Basic
-public import Mathlib.Data.Finset.Attr
 public import Mathlib.Data.Rat.Cast.Order
 
 /-!

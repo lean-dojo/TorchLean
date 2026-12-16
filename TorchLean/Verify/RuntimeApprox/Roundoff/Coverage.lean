@@ -3025,7 +3025,7 @@ def moduleFunctions (root : Name) : CommandElabM (Array Name) := do
   let env ← getEnv
   let recorded := coverageExtension.getState env
   let mut found := #[]
-  for (name, info) in env.constants.map₁.toList do
+  for (name, info) in env.constants.map₁ do
     unless info matches .defnInfo _ do continue
     let some index := env.getModuleIdxFor? name | continue
     unless root.isPrefixOf env.header.moduleNames[index.toNat]! do continue

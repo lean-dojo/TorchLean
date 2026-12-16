@@ -9,7 +9,6 @@ module
 public meta import TorchLeanExamples.Models.RL.GridWorld.Env
 public import Mathlib.Algebra.Order.AbsoluteValue.Basic
 public import Mathlib.Algebra.Order.Field.Basic
-public import Mathlib.Data.Finset.Attr
 public meta import TorchLeanExamples.Models.RL.GridWorld.Artifacts
 public meta import TorchLean.NN.Widget.UI
 public import TorchLean.NN.Widget.UI

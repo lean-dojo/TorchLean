@@ -14,7 +14,6 @@ import Mathlib.Tactic.Positivity.Finset
 public meta import TorchLean.NN.Widget.UI
 public import TorchLean.NN.Widget.UI
 import ProofWidgets.Component.HtmlDisplay
-public import Mathlib.Data.Finset.Attr
 import Mathlib.Tactic.SetLike
 
 /-!

@@ -9,6 +9,7 @@ module
 public import TorchLeanExamples.Verification.ODE.ArithParse
 public import Batteries.Data.String.Lemmas
 import all Init.Data.String.Slice
+import all Init.Data.String.Slice.Pattern
 import all Init.Data.String.TakeDrop
 
 /-!
@@ -192,7 +193,8 @@ private theorem trimAscii_toString_eq {s : String} (h : ∀ c ∈ s.toList, c.is
     | none => rfl
     | some c => simp [h c (List.mem_of_getLast? hs)]
   show ((s.toSlice.dropWhile Char.isWhitespace).dropEndWhile Char.isWhitespace).toString = s
-  rw [String.Slice.dropWhile_eq_self h1, String.Slice.dropEndWhile_eq_self h2]
+  rw [String.Slice.dropWhile_eq_self h1, String.Slice.dropEndWhile_eq_self h2,
+    String.Slice.toString_eq]
   exact String.copy_toSlice
 
 private theorem takeDigits_go_of_isDigit (acc : List Nat) {cs : List Char}
@@ -643,6 +645,7 @@ private theorem remainingFuel_le_of_ok (g : Grammar E) (fuel : Nat) :
     · intro st e st' h
       rw [primaryFuel.eq_2] at h
       have hs := TextCursor.remainingFuel_skipWs_le st
+      dsimp -proj -iota -beta -eta only at h
       split at h
       · obtain ⟨⟨e₁, st₁⟩, h₁, h⟩ := bind_eq_ok h
         have h₁' := ihE _ _ _ h₁
@@ -704,6 +707,7 @@ private theorem remainingFuel_le_of_ok (g : Grammar E) (fuel : Nat) :
     · intro st e st' h
       rw [unaryFuel.eq_2] at h
       have hs := TextCursor.remainingFuel_skipWs_le st
+      dsimp -proj -iota -beta -eta only at h
       split at h
       · obtain ⟨⟨e₁, st₁⟩, h₁, h⟩ := bind_eq_ok h
         cases h
@@ -714,6 +718,7 @@ private theorem remainingFuel_le_of_ok (g : Grammar E) (fuel : Nat) :
     · intro acc st e st' h
       rw [termFuel.loop.eq_2] at h
       have hs := TextCursor.remainingFuel_skipWs_le st
+      dsimp -proj -iota -beta -eta only at h
       split at h
       · obtain ⟨⟨f₂, st₂⟩, h₁, h⟩ := bind_eq_ok h
         have := ihU _ _ _ h₁
@@ -735,6 +740,7 @@ private theorem remainingFuel_le_of_ok (g : Grammar E) (fuel : Nat) :
     · intro acc st e st' h
       rw [parseExpr.loop.eq_2] at h
       have hs := TextCursor.remainingFuel_skipWs_le st
+      dsimp -proj -iota -beta -eta only at h
       split at h
       · obtain ⟨⟨t₂, st₂⟩, h₁, h⟩ := bind_eq_ok h
         have := ihT _ _ _ h₁
@@ -788,6 +794,7 @@ private theorem eq_of_le_fuel (g : Grammar E) (n : Nat) : ∀ st : TextCursor, r
       obtain ⟨k₂, rfl⟩ : ∃ k, f₂ = k + 1 := ⟨f₂ - 1, by omega⟩
       have hs := TextCursor.remainingFuel_skipWs_le st
       rw [primaryFuel.eq_2, primaryFuel.eq_2]
+      dsimp -proj -iota -beta -eta only
       split
       · have hb := TextCursor.remainingFuel_bump_lt (c := '(') ‹_›
         rw [(ih (bump (skipWs st)) (by omega)).2.2.2.2.2.2 k₁ k₂ (by omega) (by omega)]
@@ -826,6 +833,7 @@ private theorem eq_of_le_fuel (g : Grammar E) (n : Nat) : ∀ st : TextCursor, r
       obtain ⟨k₂, rfl⟩ : ∃ k, f₂ = k + 1 := ⟨f₂ - 1, by omega⟩
       have hs := TextCursor.remainingFuel_skipWs_le st
       rw [unaryFuel.eq_2, unaryFuel.eq_2]
+      dsimp -proj -iota -beta -eta only
       split
       · have hb := TextCursor.remainingFuel_bump_lt (c := '-') ‹_›
         rw [(ih (bump (skipWs st)) (by omega)).2.2.1 k₁ k₂ (by omega) (by omega)]
@@ -839,6 +847,7 @@ private theorem eq_of_le_fuel (g : Grammar E) (n : Nat) : ∀ st : TextCursor, r
       obtain ⟨k₂, rfl⟩ : ∃ k, f₂ = k + 1 := ⟨f₂ - 1, by omega⟩
       have hs := TextCursor.remainingFuel_skipWs_le st
       rw [termFuel.loop.eq_2, termFuel.loop.eq_2]
+      dsimp -proj -iota -beta -eta only
       split
       · have hb := TextCursor.remainingFuel_bump_lt (c := '*') ‹_›
         rw [(ih (bump (skipWs st)) (by omega)).2.2.1 k₁ k₂ (by omega) (by omega)]
@@ -871,6 +880,7 @@ private theorem eq_of_le_fuel (g : Grammar E) (n : Nat) : ∀ st : TextCursor, r
       obtain ⟨k₂, rfl⟩ : ∃ k, f₂ = k + 1 := ⟨f₂ - 1, by omega⟩
       have hs := TextCursor.remainingFuel_skipWs_le st
       rw [parseExpr.loop.eq_2, parseExpr.loop.eq_2]
+      dsimp -proj -iota -beta -eta only
       split
       · have hb := TextCursor.remainingFuel_bump_lt (c := '+') ‹_›
         rw [(ih (bump (skipWs st)) (by omega)).2.2.2.2.1 k₁ k₂ (by omega) (by omega)]
@@ -1648,6 +1658,7 @@ private theorem valued_of_ok (g : Grammar E) (fuel : Nat) :
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro st e st' h
       rw [primaryFuel.eq_2] at h
+      dsimp -proj -iota -beta -eta only at h
       split at h
       · obtain ⟨⟨e₁, st₁⟩, h₁, h⟩ := bind_eq_ok h
         dsimp only at h
@@ -1708,6 +1719,7 @@ private theorem valued_of_ok (g : Grammar E) (fuel : Nat) :
         exact ⟨tb, htb, hvb⟩
     · intro st e st' h
       rw [unaryFuel.eq_2] at h
+      dsimp -proj -iota -beta -eta only at h
       split at h
       · obtain ⟨⟨e₁, st₁⟩, h₁, h⟩ := bind_eq_ok h
         cases h
@@ -1717,6 +1729,7 @@ private theorem valued_of_ok (g : Grammar E) (fuel : Nat) :
     · intro acc st e st' hacc h
       rw [termFuel.loop.eq_2] at h
       obtain ⟨ta, hta, hva⟩ := hacc
+      dsimp -proj -iota -beta -eta only at h
       split at h
       · obtain ⟨⟨f₂, st₂⟩, h₁, h⟩ := bind_eq_ok h
         obtain ⟨tb, htb, hvb⟩ := ihU _ _ _ h₁
@@ -1734,6 +1747,7 @@ private theorem valued_of_ok (g : Grammar E) (fuel : Nat) :
     · intro acc st e st' hacc h
       rw [parseExpr.loop.eq_2] at h
       obtain ⟨ta, hta, hva⟩ := hacc
+      dsimp -proj -iota -beta -eta only at h
       split at h
       · obtain ⟨⟨t₂, st₂⟩, h₁, h⟩ := bind_eq_ok h
         obtain ⟨tb, htb, hvb⟩ := ihT _ _ _ h₁
@@ -2099,6 +2113,7 @@ private theorem resultRelation_fuel (g : Grammar E) (I : Insertion s s' L₁ W L
     · intro c c' h
       rw [primaryFuel.eq_2, primaryFuel.eq_2]
       have ha := skipWs_shifted I h
+      dsimp -proj -iota -beta -eta only
       rw [peek_eq_of_aligned I ha]
       split
       · refine resultRelation_bind (ihE _ _ (bump_shifted I ha ‹_›)) fun e d d' hd => ?_
@@ -2146,6 +2161,7 @@ private theorem resultRelation_fuel (g : Grammar E) (I : Insertion s s' L₁ W L
     · intro c c' h
       rw [unaryFuel.eq_2, unaryFuel.eq_2]
       have ha := skipWs_shifted I h
+      dsimp -proj -iota -beta -eta only
       rw [peek_eq_of_aligned I ha]
       split
       · exact resultRelation_bind (ihU _ _ (bump_shifted I ha ‹_›)) fun e d d' hd =>
@@ -2154,6 +2170,7 @@ private theorem resultRelation_fuel (g : Grammar E) (I : Insertion s s' L₁ W L
     · intro acc c c' h
       rw [termFuel.loop.eq_2, termFuel.loop.eq_2]
       have ha := skipWs_shifted I h
+      dsimp -proj -iota -beta -eta only
       rw [peek_eq_of_aligned I ha]
       split
       · exact resultRelation_bind (ihU _ _ (bump_shifted I ha ‹_›)) fun f d d' hd => ihTL _ _ _ hd
@@ -2165,6 +2182,7 @@ private theorem resultRelation_fuel (g : Grammar E) (I : Insertion s s' L₁ W L
     · intro acc c c' h
       rw [parseExpr.loop.eq_2, parseExpr.loop.eq_2]
       have ha := skipWs_shifted I h
+      dsimp -proj -iota -beta -eta only
       rw [peek_eq_of_aligned I ha]
       split
       · exact resultRelation_bind (ihT _ _ (bump_shifted I ha ‹_›)) fun t d d' hd => ihEL _ _ _ hd

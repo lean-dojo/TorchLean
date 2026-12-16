@@ -78,7 +78,7 @@ theorem Native.fin_foldl_product
         Fin (outer * inner)) =
         Fin.mkDivMod outerIndex innerIndex := by
     apply Fin.ext
-    simp [Nat.mul_comm, Nat.add_comm]
+    simp [Nat.mkDivMod_def, Nat.mul_comm, Nat.add_comm]
   rw [hIndex]
   simp only [id_eq, Fin.divNat_mkDivMod, Fin.modNat_mkDivMod]
 

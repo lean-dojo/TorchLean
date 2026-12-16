@@ -21,7 +21,7 @@ branches of `lerp`. The expected values are IEEE 754-2019's, Python's `%` on CPU
 (`pythonRemainders`), and `jax.lax.sign`'s for `sign`. PyTorch 2.13 returns them too, except
 `torch.sign` at a NaN and at `-0`, the sign of a zero `torch.remainder`, and `torch.relu` at `-0`,
 which is `-0` there and `+0` here. Core `max` and `min` of `Float`, which `relu`, the primals of
-dual-number extrema and `Tensor.maxAbs` use, are checked as Lean 4.36 defines them, IEEE 754-2019
+dual-number extrema and `Tensor.maxAbs` use, are checked as Lean 4.37 defines them, IEEE 754-2019
 `maximum` and `minimum`. GELU at `.tanh` is checked against its scalar formula
 `Activation.geluTanh` and pullback `Activation.geluTanhDeriv`, which take the formula at `±∞` too
 (a NaN value at `-∞`, as PyTorch and onnxruntime give), and at the default against the exact form.

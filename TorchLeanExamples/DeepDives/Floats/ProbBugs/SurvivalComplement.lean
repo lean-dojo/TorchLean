@@ -343,7 +343,7 @@ theorem binary32 :
     decide +kernel
   have h1 : (2.7182818283 : ℝ) < Real.exp 1 := Real.exp_one_gt_d9
   have h2 : Real.exp 1 < 2.7182818286 := Real.exp_one_lt_d9
-  have h32 : Real.exp 32 = Real.exp 1 ^ 32 := by rw [← Real.exp_nat_mul]; norm_num
+  have h32 : Real.exp 32 = Real.exp 1 ^ 32 := by rw [← Real.exp_natCast_mul]; norm_num
   have hlo : (2.7182818283 : ℝ) ^ 32 ≤ Real.exp 32 := by
     rw [h32]; exact pow_le_pow_left₀ (by norm_num) h1.le 32
   have hhi : Real.exp 32 ≤ (2.7182818286 : ℝ) ^ 32 := by

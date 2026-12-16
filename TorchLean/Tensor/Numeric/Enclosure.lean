@@ -719,7 +719,7 @@ def tailExp? (bits : Nat) : CertifiedExp := fun input =>
           (by linarith [Real.add_one_le_exp (1 : ℝ)])
       have hbound : Real.exp y ≤ (1 / 2 : ℝ) ^ bits := calc
         Real.exp y ≤ Real.exp (-(bits : ℝ)) := Real.exp_le_exp.mpr (by linarith)
-        _ = Real.exp (-1) ^ bits := by rw [← Real.exp_nat_mul]; congr 1; ring
+        _ = Real.exp (-1) ^ bits := by rw [← Real.exp_natCast_mul]; congr 1; ring
         _ ≤ (1 / 2 : ℝ) ^ bits := pow_le_pow_left₀ (Real.exp_nonneg _) hhalf bits
       simpa using hbound⟩
   else none

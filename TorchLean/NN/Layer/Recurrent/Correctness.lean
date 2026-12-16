@@ -329,6 +329,7 @@ theorem stackRows_eq_stackLeading {rows : Nat} {tail : Shape}
       rfl
   | count + 2, start, h, hc => by
       rw [stackRows]
+      dsimp only
       have hl := stackRows_eq_stackLeading row ((count + 2) / 2) start (by omega) (by omega)
       have hr := stackRows_eq_stackLeading row (count + 2 - (count + 2) / 2)
           (start + (count + 2) / 2)

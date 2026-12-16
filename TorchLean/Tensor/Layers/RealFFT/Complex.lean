@@ -109,7 +109,7 @@ theorem omega_pow_eq_cos_sub_sin (n j k : ℕ) :
   have hEuler : Complex.exp (-(θ * Complex.I)) = Complex.cos θ - Complex.I * Complex.sin θ := by
     rw [← neg_mul, Complex.exp_mul_I, Complex.cos_neg, Complex.sin_neg]
     ring
-  rw [← Complex.exp_neg, ← Complex.exp_nat_mul, ← hEuler]
+  rw [← Complex.exp_neg, ← Complex.exp_natCast_mul, ← hEuler]
   congr 1
   simp only [θ, Nat.cast_mul]
   ring
@@ -124,7 +124,7 @@ theorem zeta_pow_eq_cos_add_sin (n j k : ℕ) :
   have hEuler : Complex.exp (θ * Complex.I) = Complex.cos θ + Complex.I * Complex.sin θ := by
     rw [Complex.exp_mul_I]
     ring
-  rw [← Complex.exp_nat_mul, ← hEuler]
+  rw [← Complex.exp_natCast_mul, ← hEuler]
   congr 1
   simp only [θ, Nat.cast_mul]
   ring
@@ -132,7 +132,7 @@ theorem zeta_pow_eq_cos_add_sin (n j k : ℕ) :
 /-- The inverse kernel at `m` is $\zeta_n^m$. -/
 private theorem stdAddChar_natCast (n : ℕ) [NeZero n] (m : ℕ) :
     ZMod.stdAddChar (m : ZMod n) = Complex.exp (2 * Real.pi * Complex.I / n) ^ m := by
-  rw [ZMod.stdAddChar_apply, ZMod.toCircle_natCast, ← Complex.exp_nat_mul]
+  rw [ZMod.stdAddChar_apply, ZMod.toCircle_natCast, ← Complex.exp_natCast_mul]
   congr 1
   ring
 

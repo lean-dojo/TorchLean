@@ -220,7 +220,7 @@ theorem clz_eq (x : BitVec w) :
     x.clz = BitVec.ofNat w ((List.range w).reverse.takeWhile fun i => !x.getLsbD i).length := by
   rcases Nat.eq_zero_or_pos w with rfl | hw
   · exact Subsingleton.elim _ _
-  · rw [BitVec.clz, clzAuxRec_eq x (w - 1) (by omega), Nat.sub_add_cancel hw]
+  · rw [BitVec.clz_eq_clzAuxRec, clzAuxRec_eq x (w - 1) (by omega), Nat.sub_add_cancel hw]
     simp
 
 /-- Two's-complement power by repeated squaring, the loop of PyTorch's `powi_impl`. -/

@@ -8,7 +8,7 @@ Keep each change focused. Paths are relative to the repository root.
 
 ## Toolchain and Dependencies
 
-Use the pinned Lean 4.36.0 toolchain and Mathlib. `lakefile.lean` requires FloatLib's `main`
+Use the pinned Lean 4.37.0 toolchain and Mathlib. `lakefile.lean` requires FloatLib's `main`
 branch, and `lake-manifest.json` locks one of its commits. To update it, run
 `scripts/lake.sh update floatlib`, rebuild, test and lint, then commit the manifest with any fixes.
 

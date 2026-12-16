@@ -343,7 +343,7 @@ theorem map_position_range (n : Nat) :
 theorem filterMap_position_range (n : Nat) :
     (List.range n).filterMap (position n) = List.finRange n := by
   rw [← List.map_coe_finRange_eq_range, List.filterMap_map]
-  exact (List.filterMap_congr fun i _ => position_of_lt i.isLt).trans List.filterMap_some
+  exact (List.filterMap_congr rfl fun i _ => position_of_lt i.isLt).trans List.filterMap_some
 
 /-- The leaf at position `j` when the start value and `n` entries are numbered as positions: the
 start value at position `0`, and entry `j` at position `j + 1`. -/
@@ -848,7 +848,7 @@ private theorem covers_ofTree_mono {t : ReductionTree (Option Nat)} {k m : Nat}
   have hkm : t.leaves.filterMap (entry m) =
       (t.leaves.filterMap (entry k)).filterMap (entry m ∘ Option.map Fin.val) := by
     rw [List.filterMap_filterMap]
-    refine List.filterMap_congr fun x _ => ?_
+    refine List.filterMap_congr rfl fun x _ => ?_
     rcases x with _ | i
     · rfl
     · by_cases hik : i < k
@@ -1436,6 +1436,7 @@ theorem foldImpl_eq {β : Type*} : ∀ (order : ReduceOrder) (n : Nat) (step : �
     simp only [scheduleEval_eq]
   | ofTree t, n, step, start, value => by
     rw [foldImpl]
+    dsimp only
     split_ifs with h
     · rw [fold, tree_ofTree_of_perm (isPermRange_map_val_iff.1 h)]
     · rw [fold, tree_ofTree_of_not_perm (mt isPermRange_map_val_iff.2 h)]

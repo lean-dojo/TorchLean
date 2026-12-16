@@ -773,7 +773,7 @@ cites.
   Specs: `TorchLean/Tensor/ComplexFn.lean`, `TorchLean/Tensor/Elementwise.lean`,
   `TorchLean/Tensor/Factorization/Decomposition.lean`, `TorchLean/Tensor/Special/Fn.lean` and
   `TorchLean/Tensor/Special/Gamma.lean`.
-- Lean 4.36.0 source: src/Init/Data/Float/Float.lean, src/Init/Data/Float/Float32.lean,
+- Lean 4.37.0 source: src/Init/Data/Float/Float.lean, src/Init/Data/Float/Float32.lean,
   src/include/lean/lean.h and src/runtime/object.cpp.
   Specs: `TorchLean/Tensor/FromFloat.lean`, `TorchLean/Tensor/Numeric/InverseTrig.lean`,
   `TorchLean/Tensor/Numeric/Quotient.lean` and `TorchLean/Tensor/Numeric/Widening.lean`.

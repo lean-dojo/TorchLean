@@ -98,14 +98,36 @@ step_api() {
 step_guide() {
   echo "==> Building Verso Guide (Blueprint Package)"
   # The pinned Blueprint release uses Lean 4.35's HTML and documentation APIs. Fetch its
-  # dependencies and apply the tracked 4.36 port under the same lock as other guide builds.
+  # dependencies and apply the tracked 4.37 port under the same lock as other guide builds.
   TORCHLEAN_PACKAGE_ROOT="$ROOT/home_page/blueprint" \
     "$LAKE" env bash -c '
-      if ! git -C "$1" apply --reverse --check "$2" >/dev/null 2>&1; then
-        git -C "$1" apply "$2"
+      set -euo pipefail
+      if git -C "$1" apply --reverse --check "$2" >/dev/null 2>&1; then
+        exit 0
       fi
+      if ! git -C "$1" apply --check "$2" >/dev/null 2>&1; then
+        # A checkout that the Lean 4.36 port patched (verso-blueprint-4.36.patch, last in TorchLean
+        # 4f43acc1): reverse that patch first. Edits outside its hunks are kept; any other state
+        # stops the build and leaves the checkout as it is.
+        old="$(mktemp)"
+        trap "rm -f \"$old\"" EXIT
+        if ! git -C "$3" show \
+              4f43acc1bd285397f721579fff52185afc554df2:home_page/blueprint/verso-blueprint-4.36.patch \
+              >"$old" 2>/dev/null ||
+            ! git -C "$1" apply --reverse --check "$old" >/dev/null 2>&1; then
+          echo "error: $1 has changes that are not the Blueprint port; restore it and rerun" >&2
+          exit 1
+        fi
+        git -C "$1" apply --reverse "$old"
+        if ! git -C "$1" apply --check "$2"; then
+          git -C "$1" apply "$old"
+          echo "error: $2 does not apply to $1 once the 4.36 port is removed" >&2
+          exit 1
+        fi
+      fi
+      git -C "$1" apply "$2"
     ' _ "$ROOT/.lake/packages/VersoBlueprint" \
-      "$ROOT/home_page/blueprint/verso-blueprint-4.36.patch"
+      "$ROOT/home_page/blueprint/verso-blueprint-4.37.patch" "$ROOT"
   rm -rf _out/blueprint
   TORCHLEAN_PACKAGE_ROOT="$ROOT/home_page/blueprint" \
     "$LAKE" exe vbp build --output ../../_out/blueprint

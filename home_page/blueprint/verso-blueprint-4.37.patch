@@ -1,4 +1,4 @@
-Lean 4.36 compatibility for VersoBlueprint 5a5bfc7e17ddba0cbce176d0fe3bfe6a257b16ec.
+Lean 4.37 compatibility for VersoBlueprint 5a5bfc7e17ddba0cbce176d0fe3bfe6a257b16ec.
 SPDX-License-Identifier: Apache-2.0
 
 diff --git a/src/VersoBlueprint/Cite.lean b/src/VersoBlueprint/Cite.lean
@@ -1392,7 +1392,7 @@ index 414c33a..0b2509c 100644
        let node := match reference.href with
          | some href => {{<a href={{href}} title={{labelText}}>{{content}}</a>}}
 diff --git a/src/VersoBlueprint/Lean.lean b/src/VersoBlueprint/Lean.lean
-index fad79cc..993a1a7 100644
+index fad79cc..4a5fed4 100644
 --- a/src/VersoBlueprint/Lean.lean
 +++ b/src/VersoBlueprint/Lean.lean
 @@ -26,7 +26,7 @@ open Verso Doc Elab Genre.Manual
@@ -1461,7 +1461,7 @@ index fad79cc..993a1a7 100644
        scopes := origScopes
      }
 -    let mut pstate := {pos := 0, recovering := false}
-+    let mut pstate := {pos := startPos, recovering := false, hasLeading := false}
++    let mut pstate := {pos := startPos, recovering := false, leadingStartPos? := none}
      let mut cmds := #[]
      let mut cmdAnalyses : Array CmdAnalysis := #[]
      let mut cmdIndex := 0
@@ -1719,7 +1719,7 @@ index 0407fd0..4a8ac66 100644
      let part ← mkBlueprintModulePart stx endPos cfg
      if let some level := cfg.level? then
 diff --git a/src/VersoBlueprint/PreviewManifest.lean b/src/VersoBlueprint/PreviewManifest.lean
-index c82e968..e2087d1 100644
+index c82e968..9c3a73b 100644
 --- a/src/VersoBlueprint/PreviewManifest.lean
 +++ b/src/VersoBlueprint/PreviewManifest.lean
 @@ -512,17 +512,17 @@ def readBuildMetadata : IO BuildMetadata := do
@@ -1777,7 +1777,44 @@ index c82e968..e2087d1 100644
  
  /--
  Rendered Lean-code preview keys and bodies, deduplicated by preview identity.
-@@ -2155,7 +2157,7 @@ private def buildTraversalEntries
+@@ -1890,31 +1892,12 @@ private def publicXrefDomains (state : TraverseState) :
+ def buildPublicXrefJson (state : TraverseState) : Json :=
+   Verso.Multi.xrefJson (publicXrefDomains state) state.externalTags
+ 
+-private def replaceFindPageXref (html xrefJson : String) : Option String :=
+-  let marker := "window.xref = "
+-  match html.splitOn marker with
+-  | before :: afterMarkerPart :: afterMarkerParts =>
+-      let afterMarker := String.intercalate marker (afterMarkerPart :: afterMarkerParts)
+-      match afterMarker.splitOn Verso.Genre.Manual.find.js with
+-      | _oldJson :: afterFindJsPart :: afterFindJsParts =>
+-          some <|
+-            before ++ marker ++ xrefJson ++ ";\n" ++
+-            Verso.Genre.Manual.find.js ++
+-            String.intercalate Verso.Genre.Manual.find.js (afterFindJsPart :: afterFindJsParts)
+-      | _ => none
+-  | _ => none
+-
+-def emitPublicXref (mode : Mode) (logError : String → IO Unit) (cfg : Verso.Genre.Manual.Config)
+-    (state : TraverseState) : IO Unit := do
++/-- Writes the public cross-reference database to `xref.json` at the site root, replacing the
++one Verso emitted. Verso's find page loads that file, so it sees only the public domains. -/
++def emitPublicXref (mode : Mode) (_logError : String → IO Unit)
++    (cfg : Verso.Genre.Manual.Config) (state : TraverseState) : IO Unit := do
+   let outDir := outDirForMode cfg mode
+-  let json := (buildPublicXrefJson state).compress
+-  IO.FS.writeFile (outDir / "xref.json") json
+-  let findIndex := outDir / "find" / "index.html"
+-  if ← findIndex.pathExists then
+-    let html ← IO.FS.readFile findIndex
+-    match replaceFindPageXref html json with
+-    | some html => IO.FS.writeFile findIndex html
+-    | none => logError s!"Blueprint xref filter: could not find embedded xref payload in {findIndex}"
++  IO.FS.writeFile (outDir / "xref.json") (buildPublicXrefJson state).compress
+ 
+ private structure BlockHeadingParts where
+   caption : String
+@@ -2155,7 +2138,7 @@ private def buildTraversalEntries
              continue
            pure html
          else
@@ -1786,7 +1823,7 @@ index c82e968..e2087d1 100644
        let manifestEntry := { blockEntryOfFacet state resolved with
          codeOnlyPreview := !entry.hasRenderedBody && externalBody?.isNone }
        entries := entries.push manifestEntry
-@@ -2207,7 +2209,7 @@ private def buildExternalMarkupEntries
+@@ -2207,7 +2190,7 @@ private def buildExternalMarkupEntries
          let heading := manifestEntry.heading
          if let some html := renderExternalMarkupEntryHtml renderConfig manifestEntry.blockData
              heading.caption heading.label markup manifestEntry.externalMarkup manifestEntry.sources then
@@ -1795,7 +1832,7 @@ index c82e968..e2087d1 100644
    pure (entries, htmlEntries)
  
  private def declarationRangeToLspRange (range : Lean.DeclarationRange) : Lean.Lsp.Range := {
-@@ -2475,12 +2477,12 @@ def buildPreviewDataFiles
+@@ -2475,12 +2458,12 @@ def buildPreviewDataFiles
      let html ← match resolve entry.html with
        | .ok html => pure html
        | .error error => throw (IO.userError s!"Blueprint resource {entry.key}: {error}")

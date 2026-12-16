@@ -737,7 +737,7 @@ theorem one_add_pow_le_inv {u : ℝ} (n : ℕ) (hu : 0 ≤ u) (hn : n * u < 1) :
     (1 + u) ^ n ≤ 1 / (1 - n * u) := by
   calc (1 + u) ^ n ≤ Real.exp u ^ n := by
         gcongr; linarith [Real.add_one_le_exp u]
-    _ = Real.exp (n * u) := by rw [← Real.exp_nat_mul]
+    _ = Real.exp (n * u) := by rw [← Real.exp_natCast_mul]
     _ ≤ 1 / (1 - n * u) := Real.exp_bound_div_one_sub_of_interval (by positivity) hn
 
 /-- `closed_form_le_of_bounds` with `exp x ≤ 1 / (1 - x)` at `cl`, `co` and `u` in `[0, 1)`: the

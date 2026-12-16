@@ -859,7 +859,7 @@ theorem run_eq (zero : α) (start : Bool) (h : Representable s g) (size : Nat �
     (fun σ => (output s g w σ).toUInt64) (fun σ _ => eval_valid arithmetic read h hw σ)
     (fun σ _ => eval_output arithmetic read h hw σ)]
   simp only [bind, Except.bind, pure, Except.pure, Except.ok.injEq, masked, List.filterMap_map]
-  apply List.filterMap_congr
+  apply List.filterMap_congr rfl
   intro σ _
   by_cases hv : valid s g w σ
   · obtain ⟨hm, hr, hc⟩ := Problem.matrix_row_col_index (b := tileMatrix s g w) hv.1 hv.2

@@ -789,7 +789,7 @@ theorem run_stage {start : Bool} (h : Representable s) {size : Nat → UInt64}
   rw [evalMasked_ok arithmetic read _ _ _ _ (fun _ => true)
     (fun w => (writeAt s load b ℓ ρ w.val).2.1) (fun _ _ => rfl) (fun w _ => ?_)]
   · simp only [pure, Except.pure, Except.ok.injEq, masked, List.filterMap_map]
-    rw [List.filterMap_congr (g := fun w => some (writeAt s load b ℓ ρ w.val)) fun w _ => ?_,
+    rw [List.filterMap_congr (g := fun w => some (writeAt s load b ℓ ρ w.val)) rfl fun w _ => ?_,
       List.filterMap_eq_map']
     · unfold writesOf
       rw [← List.finRange_map]
@@ -1259,7 +1259,7 @@ theorem eval_stores (h : Representable s) (zero : α) (start : Bool) {b ℓ : Na
     (fun σ _ => eval_outputIndex arithmetic read _ _ h hA _ _)]
   simp only [bind, Except.bind, pure, Except.pure, Except.ok.injEq, masked, List.filterMap_map,
     storesOf]
-  apply List.filterMap_congr
+  apply List.filterMap_congr rfl
   intro σ _
   by_cases hv : valid s b ℓ σ <;> simp [hv]
 
@@ -1345,7 +1345,7 @@ theorem storesOf_sums (zero : α) (start : Bool) (load : Nat → UInt64 → α) 
             entryAt arithmetic zero s start load (outputIndex s b ℓ σ))
         else none := by
   unfold storesOf
-  refine List.filterMap_congr fun σ _ => ?_
+  refine List.filterMap_congr rfl fun σ _ => ?_
   by_cases hv : valid s b ℓ σ
   · simp only [hv, ↓reduceIte, Option.some.injEq, Prod.mk.injEq, true_and]
     obtain ⟨hr, hc⟩ := hv

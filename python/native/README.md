@@ -9,7 +9,7 @@ which the Python captures read. PyTorch or JAX still runs and differentiates the
 
 Use a virtual environment with CPython 3.14 or newer and a shared Python library, and a C
 compiler. [Nerodia](https://github.com/leanprover/nerodia), the Python FFI the binding is
-written with, does not support free-threaded Python. The binding uses Lean 4.36.0 and TorchLean's
+written with, does not support free-threaded Python. The binding uses Lean 4.37.0 and TorchLean's
 CPU runtime from this checkout. From the TorchLean checkout, with that environment activated:
 
 ```bash

@@ -437,7 +437,8 @@ private theorem Syntax.lexChars_all_word_append (policy : IdentifierPolicy)
         cases wordRev with
         | nil => exact (hWordRev rfl).elim
         | cons => rfl
-      simp only [List.cons_append, lexChars, hCharacter, ite_true]
+      rw [List.cons_append, lexChars.eq_def]
+      simp only [hCharacter, ite_true]
       simp only [hWordRevEmpty, Bool.false_eq_true, ite_false]
       rw [induction (offset := offset + 1)
         (wordRev := character :: wordRev) (by simp) hRemaining]
@@ -462,7 +463,7 @@ theorem Syntax.lex_word (policy : IdentifierPolicy)
   cases hText : text.toList with
   | nil => exact (hNonempty hText).elim
   | cons first rest =>
-      rw [lexChars]
+      rw [lexChars.eq_def]
       have hFirst : policy.isWordChar first = true :=
         hCharacters first (by simp [hText])
       simp only [hFirst, List.isEmpty_nil, ↓reduceIte]

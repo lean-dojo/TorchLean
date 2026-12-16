@@ -222,7 +222,7 @@ private instance : CompleteSpace (BoundedMeasurable S) :=
     isClosed_measurable.isComplete.completeSpace_coe
 
 private instance : Nonempty (BoundedMeasurable S) :=
-    ⟨⟨0, by rw [lp.coeFn_zero]; exact measurable_const⟩⟩
+    ⟨⟨0, by rw [FunLike.coe_zero]; exact measurable_const⟩⟩
 
 private theorem dist_eq_valueSupDist (f g : BoundedMeasurable S) :
     dist f g = valueSupDist (f.1 : S → ℝ) g.1 := by

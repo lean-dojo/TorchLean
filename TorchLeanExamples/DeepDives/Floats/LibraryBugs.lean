@@ -148,7 +148,7 @@ private theorem log_one_add_exp_mem {m : ℝ} :
 /-- `exp (-12) ≤ 1 / 256`. -/
 private theorem exp_neg_twelve_le : Real.exp (-12) ≤ 1 / 256 := by
   have h3 : (4 : ℝ) ≤ Real.exp 3 := by linarith [Real.add_one_le_exp (3 : ℝ)]
-  have h12 : Real.exp 12 = Real.exp 3 ^ 4 := by rw [← Real.exp_nat_mul]; norm_num
+  have h12 : Real.exp 12 = Real.exp 3 ^ 4 := by rw [← Real.exp_natCast_mul]; norm_num
   have hbig : (256 : ℝ) ≤ Real.exp 12 := by
     rw [h12]; nlinarith [pow_le_pow_left₀ (by norm_num : (0 : ℝ) ≤ 4) h3 4]
   rw [Real.exp_neg, inv_eq_one_div, div_le_div_iff₀ (Real.exp_pos 12) (by norm_num)]
@@ -759,7 +759,7 @@ theorem binary32 :
   have hl₂ := Real.log_two_lt_d9
   have he : Real.exp (-20) ≤ 1 / 10 ^ 8 := by
     have h1 : (2.7182818283 : ℝ) < Real.exp 1 := Real.exp_one_gt_d9
-    have h20 : Real.exp 20 = Real.exp 1 ^ 20 := by rw [← Real.exp_nat_mul]; norm_num
+    have h20 : Real.exp 20 = Real.exp 1 ^ 20 := by rw [← Real.exp_natCast_mul]; norm_num
     have hbig : (10 : ℝ) ^ 8 ≤ Real.exp 20 := by
       rw [h20]
       nlinarith [pow_le_pow_left₀ (by norm_num : (0 : ℝ) ≤ 2.7182818283) h1.le 20]

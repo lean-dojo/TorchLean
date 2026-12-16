@@ -1915,9 +1915,9 @@ variable {A V : Matrix (Fin n) (Fin n) ℂ} {w : Fin n → ℂ}
 `Module.End.eigenvectors_linearIndependent'`), so `V` is invertible. -/
 theorem IsEig.isUnit_det (h : IsEig A w V) (hw : Function.Injective w) : IsUnit V.det := by
   refine (isUnit_iff_isUnit_det V).mp (linearIndependent_col_iff_isUnit.mp ?_)
-  refine Module.End.eigenvectors_linearIndependent' (toLin' A) w hw V.col fun j =>
+  refine Module.End.eigenvectors_linearIndependent' A.mulVecLin w hw V.col fun j =>
     Module.End.hasEigenvector_iff.mpr ⟨?_, fun h0 => ?_⟩
-  · rw [Module.End.mem_eigenspace_iff, toLin'_apply]
+  · rw [Module.End.mem_eigenspace_iff, mulVecLin_apply]
     funext i
     have := congrFun (congrFun h.2.2.1 i) j
     rw [Matrix.mul_apply, mul_diagonal] at this
@@ -2033,9 +2033,9 @@ theorem exists_isEig (A : Matrix (Fin n) (Fin n) ℂ) : ∃ w V, IsEig A w V := 
     intro j
     have hr : A.charpoly.IsRoot (w j) :=
       (mem_roots (charpoly_monic A).ne_zero).mp (Multiset.mem_toList.mp (List.getElem_mem _))
-    obtain ⟨v, hv, hv0⟩ := ((Module.End.hasEigenvalue_iff_isRoot_charpoly (toLin' A) (w j)).mpr
-      (by rwa [charpoly_toLin'])).exists_hasEigenvector
-    rw [Module.End.mem_eigenspace_iff, toLin'_apply] at hv
+    obtain ⟨v, hv, hv0⟩ := ((Module.End.hasEigenvalue_iff_isRoot_charpoly A.mulVecLin (w j)).mpr
+      (by rwa [charpoly_mulVecLin])).exists_hasEigenvector
+    rw [Module.End.mem_eigenspace_iff, mulVecLin_apply] at hv
     obtain ⟨c, -, hc⟩ := exists_unit_smul hv0
     refine ⟨c • v, hc, ?_⟩
     rw [mulVec_smul, hv]

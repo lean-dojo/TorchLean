@@ -256,7 +256,7 @@ theorem toUSize_mkDivMod
     USize.ofNat (Fin.mkDivMod block lane).val =
       USize.ofNat width * USize.ofNat block.val +
         USize.ofNat lane.val := by
-  simp only [Fin.coe_mkDivMod, USize.ofNat_add, USize.ofNat_mul]
+  simp only [Fin.coe_mkDivMod, Nat.mkDivMod_def, USize.ofNat_add, USize.ofNat_mul]
 
 /--
 Fixed-width blocks followed by a tail enumerate the original finite index
@@ -281,7 +281,7 @@ theorem fin_foldl_tiles
           initial) =
       Fin.foldl (blocks * width + tail) step initial := by
   rw [fin_foldl_product]
-  simpa only [Fin.divNat_mkDivMod_modNat] using
+  simpa only [Fin.mkDivMod_divNat_modNat] using
     (Fin.foldl_add step initial).symm
 
 end TorchLean.Native

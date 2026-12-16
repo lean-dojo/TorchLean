@@ -11,7 +11,7 @@ project:
   license: MIT
 
 toolchain:
-  lean: "leanprover/lean4:v4.36.0"
+  lean: "leanprover/lean4:v4.37.0"
   package_manager: Lake
   primary_package_file: lakefile.lean
   documentation_package: home_page/blueprint/lakefile.toml

@@ -364,7 +364,7 @@ runs it.
 
 ## Versions and coverage
 
-TorchLean uses Lean 4.36.0, Mathlib v4.36.0 and FloatLib 4.5.0. The guide and the optional Python
+TorchLean uses Lean 4.37.0, Mathlib v4.37.0 and FloatLib 4.5.0. The guide and the optional Python
 binding use the same toolchain and the library's pinned dependencies.
 
 We use LibTorch for both CUDA and ROCm. On an AMD Instinct MI355X with ROCm 7.2, 36 of the 37 GPU

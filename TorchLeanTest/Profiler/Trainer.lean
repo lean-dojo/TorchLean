@@ -55,6 +55,8 @@ the CPU with `Session.Samples.runSteps`, under `Profiler.run`.
   `200000` iterations, swept through `Profiler.backwardOf` as the CPU session sweeps, has at least
   that many heartbeats in its backward span, and the span around the sweep less than a tenth of
   them, so the work is inside the span.
+- The update count (`runCount`): `runSteps` returns the updates it took: `steps` without a batch
+  order, and the smaller of `steps` and the file's minibatches with one.
 
 These cover this model, these batch sizes, this tape and the CPU; the CUDA checks cover the
 device.
@@ -72,10 +74,28 @@ def trainer : TorchLean.Trainer [2] [1] :=
   Trainer.create Quickstart.MLP.model { objective := .mse, optimizer := optim.adam { lr := 0.03 } }
 
 /-- Take `steps` steps of `samplesPerStep` samples of the quickstart dataset on `session`, the
-batches cycling from the first sample. -/
-def train (session : Trainer.Session trainer) (steps samplesPerStep : Nat) : IO Unit := do
+batches cycling from the first sample, or those of `batchOrder?`; return the updates taken. -/
+def trainCounted (session : Trainer.Session trainer) (steps samplesPerStep : Nat)
+    (batchOrder? : Option System.FilePath := none) : IO Nat := do
   let samples ← session.bind Quickstart.MLP.dataset
-  samples.runSteps { steps, samplesPerStep } fun _ _ => pure ()
+  samples.runSteps { steps, samplesPerStep, batchOrder? } fun _ _ => pure ()
+
+/-- `trainCounted` without a batch order, for the profiled runs. -/
+def train (session : Trainer.Session trainer) (steps samplesPerStep : Nat) : IO Unit :=
+  discard <| trainCounted session steps samplesPerStep
+
+/-- `runSteps` takes `--steps` updates, or the batch order's groups when there are fewer. -/
+def runCount : IO Unit := do
+  let (handle, path) ← IO.FS.createTempFile
+  -- Two minibatches of five samples: indices 0 to 9 as little-endian `uint32`.
+  handle.write <| ByteArray.mk <| (Array.range 10).flatMap fun i => #[i.toUInt8, 0, 0, 0]
+  handle.flush
+  let plain ← trainCounted (← trainer.open) 6 5
+  let ordered ← trainCounted (← trainer.open) 6 5 (batchOrder? := some path)
+  let shorter ← trainCounted (← trainer.open) 1 5 (batchOrder? := some path)
+  IO.FS.removeFile path
+  expect s!"runSteps counts: {plain}, {ordered}, {shorter}"
+    (plain == 6 && ordered == 2 && shorter == 1)
 
 /-- The one report of a profiled run of `action` under `config`. -/
 def profiled (action : IO Unit) (config : Config := {}) : IO Report := do
@@ -312,6 +332,7 @@ def runDense : IO Unit := do
 
 /-- The checks of the module docstring. -/
 def run : IO Unit := do
+  runCount
   runSweep
   runHeavy
   runDense

@@ -536,7 +536,9 @@ layout.
 `optim.adagrad`, `optim.rmsprop`, `optim.adam`, `optim.adamW`, `optim.adadelta`, `optim.muon` and
 `optim.soap`. Muon orthogonalizes the momentum update of each matrix parameter with Newton–Schulz
 iterations, and SOAP runs Adam in the eigenbasis of Shampoo's preconditioner for each matrix
-parameter. Each optimizer has its own state layout and update law.
+parameter. Each optimizer has its own state layout and update law. L-BFGS, which evaluates the
+loss several times per step, runs on an objective module through `nn.ObjectiveModule.lbfgs`, with
+the defaults and the strong Wolfe line search of `torch.optim.LBFGS`.
 
 # Gradient Accumulation And Minibatches
 
@@ -681,10 +683,10 @@ with the grid runs despite the matching architecture.
 
 # Learning-Rate Schedules
 
-`Trainer.Schedule` provides constant rates, step and exponential decay, linear warm-up, cosine
-decay, cyclic triangles, one-cycle schedules, and warm-up followed by cosine decay. A schedule is
-indexed by the number of completed optimizer updates. The step schedule below halves a rate of
-`0.1` after every three updates:
+`Trainer.Schedule` provides constant rates, step, multi-step and exponential decay, linear
+warm-up, cosine decay, cyclic triangles, one-cycle schedules, and warm-up followed by cosine decay.
+A schedule is indexed by the number of completed optimizer updates. The step schedule below
+halves a rate of `0.1` after every three updates:
 
 ```lean (name := tfDecay)
 -- Index 0 is the rate of the first update, before any
@@ -710,6 +712,12 @@ same ten numbers on the same machine:
 The agreement checks the indexing convention as well as the decay factor: the counter starts at
 zero, so the first decay occurs at index three. A step schedule requires a positive `stepSize`, and
 validation rejects zero before the schedule reaches the optimizer.
+
+`Trainer.Schedule.multiStep 0.1 [5, 12, 30] 0.1` is PyTorch's `MultiStepLR(optimizer,
+milestones=[5, 12, 30], gamma=0.1)`: the rate is multiplied by `0.1` once for every milestone at or
+below the update index. Its rates over forty updates, and those of `warmupCosine` over two
+thousand, are checked against PyTorch's schedulers by the test suite
+(`TorchLeanTest/Interop/Recipe.lean`).
 
 Because the index counts optimizer updates, `samplesPerStep` doesn't change its meaning. The rate
 at index three is used after three updates whether each update consumed one sample, four
@@ -923,6 +931,14 @@ def saveClassifier : Trainer.TrainOptions :=
     logEvery := 25
     saveCheckpoint? := some "artifacts/classifier.state" }
 ```
+
+Three more fields let another framework repeat a run update for update. `saveInitial?` writes the
+same kind of checkpoint before the first update, `batchOrder?` names a file of `uint32` sample
+indices whose `i`-th group of `samplesPerStep` is the minibatch of update `i`
+(`Data.readBatchOrder`), and `stepLog?` names a directory where a `Trainer.StepLog` records the
+loss of every update with its binary64 bits, and the median update time. The training commands
+take them as
+`--save-init`, `--batch-order` and `--metrics-out` (`CLI.Training.ReplayOptions`).
 
 The same file can be written after training with `trained.save` and read back with
 `Trainer.load`. Loading through `loadCheckpoint?` continues training from the stored parameters.

@@ -430,6 +430,15 @@ bool bind_slot(Region& r, uint32_t k, const std::optional<Tensor>& buffer, size_
   return true;
 }
 
+// Whether staging a host array of `kind` into `dtype` copies its words without floating-point
+// arithmetic (`stage`: binary32 boxes into binary32, a `FloatArray` into binary64, naturals into
+// 64-bit integers), so that the staged words do not depend on the host's floating-point controls.
+bool exact_staging(HostKind kind, ScalarType dtype) {
+  return (kind == HostKind::binary32 && dtype == kFloat) ||
+         (kind == HostKind::floats && dtype == kDouble) ||
+         (kind == HostKind::naturals && dtype == kLong);
+}
+
 // Whether `object` agrees with the recorded `form`; outside buffers it binds are noted in `binds`
 // and host arrays in `hosts`, so that a disagreement leaves the region as it was.
 bool match(Region& r, const Form& form, lean_object* object,
@@ -452,9 +461,10 @@ bool match(Region& r, const Form& form, lean_object* object,
     case Form::Host: {
       const auto& upload = rec.uploads[form.index];
       if (lean_is_scalar(object)) return false;
-      if (upload.naturals ? !lean_is_array(object) || lean_array_size(object) != upload.count
-                          : !lean_is_sarray(object) || lean_sarray_elem_size(object) != 8 ||
-                                lean_sarray_size(object) != upload.count)
+      if (upload.kind == HostKind::floats
+              ? !lean_is_sarray(object) || lean_sarray_elem_size(object) != 8 ||
+                    lean_sarray_size(object) != upload.count
+              : !lean_is_array(object) || lean_array_size(object) != upload.count)
         return false;
       hosts.emplace_back(form.index, Owned(object));
       return true;
@@ -564,6 +574,8 @@ std::optional<lean_obj_res> replay(Region& r, void* function, bool io, const uin
   }
   // Staging tensors are filled in place as uploads fill theirs, without a graph of gradients.
   const no_grad grad_mode;
+  // Staging rounds as an export's host arithmetic does, whatever the caller's environment.
+  const HostFloatMode environment;
   for (const auto& [u, object] : hosts) {
     if (rec.launched && !r.waited) {
       wait_done(rec);
@@ -571,7 +583,18 @@ std::optional<lean_obj_res> replay(Region& r, void* function, bool io, const uin
     }
     auto& upload = rec.uploads[u];
     TORCHLEAN_CHECK(upload.staging.has_value(), "replay: an upload without its staging");
-    stage(object.get(), upload.dtype, *upload.staging);
+    // The array whose values the staging holds already (`Upload::staged`): nothing to fill. Only
+    // a staging that copies words is kept so, since a conversion's words could depend on the host's
+    // floating-point controls, which may change between replays.
+    const bool exact = exact_staging(upload.kind, upload.dtype);
+    if (exact && upload.staged.get() == object.get()) continue;
+    upload.staged = Owned();
+    stage(object.get(), upload.dtype, *upload.staging, upload.kind);
+    if (!exact) continue;
+    // A replay shared between threads, or persistent, keeps only objects marked for sharing, as
+    // its log does.
+    if (!lean_is_st(r.owner.get())) lean_mark_mt(object.get());
+    upload.staged = object;
   }
   if (call.island) {
     // A setting changed since the region began would make the segment's graph run other kernels
@@ -668,6 +691,7 @@ void foreach_recording(void* pointer, b_lean_obj_arg visitor) {
   }
   for (const auto& value : rec.values) visit(value.format.get(), visitor);
   for (const auto& slot : rec.slots) visit(slot.format.get(), visitor);
+  for (const auto& upload : rec.uploads) visit(upload.staged.get(), visitor);
 }
 
 lean_external_class* recording_class() {

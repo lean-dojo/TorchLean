@@ -86,9 +86,9 @@ def settings {σ τ : Shape} {target : autograd.Model.Target} {indices : Option 
   let objective := s!"{trainer.objective.description} against {repr target}"
   let view := optim.Config.toView runtime.optimizer
   let optimizerFloats : Array Float := match view with
-    | .adam o => #[o.lr, o.betas.1, o.betas.2, o.eps]
+    | .adam o => #[o.lr, o.betas.1, o.betas.2, o.eps] ++ o.coupledWeightDecay.toArray
     | .adamW o => #[o.lr, o.weightDecay, o.betas.1, o.betas.2, o.eps]
-    | .sgd o => #[o.lr] ++ o.momentum.toArray
+    | .sgd o => #[o.lr] ++ o.momentum.toArray ++ o.weightDecay.toArray
     | .adagrad o => #[o.lr, o.eps]
     | .rmsprop o => #[o.lr, o.alpha, o.eps]
     | .adadelta o => #[o.lr, o.rho, o.eps]
@@ -98,6 +98,7 @@ def settings {σ τ : Shape} {target : autograd.Model.Target} {indices : Option 
     | none => #[]
     | some (.constant lr) => #[lr]
     | some (.step baseLr _ decayFactor) => #[baseLr, decayFactor]
+    | some (.multiStep baseLr _ decayFactor) => #[baseLr, decayFactor]
     | some (.exponential baseLr decayFactor) => #[baseLr, decayFactor]
     | some (.linearWarmup startLr peakLr _) => #[startLr, peakLr]
     | some (.cosine baseLr minLr _ _) => #[baseLr, minLr]

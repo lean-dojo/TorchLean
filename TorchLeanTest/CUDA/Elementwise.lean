@@ -1667,6 +1667,66 @@ private def checkSquare : IO Unit := do
   checkSquareAt "binary128" (x := [wide (1 / 2), wide (2 ^ 16383), wide (-3)])
     (g := [wide (1 / 2 ^ 16494), 0, wide 5])
 
+/-- The little-endian words of `width` bytes each in `bytes`. -/
+private def wordsOf (bytes : ByteArray) (width : Nat) : Array Nat :=
+  (Array.range (bytes.size / width)).map fun i =>
+    (List.range width).foldr
+      (fun k acc => acc * 256 + (bytes[i * width + k]?.getD 0).toNat) 0
+
+/-- Whether the `width`-byte binary word `w` (binary32 or binary64) is a NaN. -/
+private def isNaNWord (width w : Nat) : Bool :=
+  let fraction := if width == 4 then 23 else 52
+  let exponent := (w / 2 ^ fraction) % 2 ^ (8 * width - 1 - fraction)
+  exponent + 1 == 2 ^ (8 * width - 1 - fraction) && w % 2 ^ fraction != 0
+
+/-- `Buffer.mulDiv`, one kernel in binary32 and binary64, against the CPU rule of `Op.mulDiv` at
+the scalar `α`, word for word on every triple of `pool`: both factor orders, quotients and products
+that are subnormal, round to zero or overflow (the entries recomputed exactly), signed zeros,
+infinities and NaNs. Where the CPU's word is a NaN the device's must be one too, of any payload. -/
+@[noinline, nospecialize] private def checkMulDivAt {α : Type} [Storage α] [Context α]
+    [TensorTransfer α] [Op.Capabilities α] (label : String) (width : Nat)
+    (pool : List α) : IO Unit := do
+  let triples := (pool.flatMap fun a => pool.flatMap fun b => pool.map fun c => (a, b, c)).toArray
+  let n := triples.size
+  let column (f : α × α × α → α) : Tensor α [n] :=
+    Tensor.ofFlatFn fun i => f (triples.getD i.val default)
+  let (a, b, c) := (column (·.1), column (·.2.1), column (·.2.2))
+  let some rule := (Op.mulDiv (s := [n])).rule? (α := α)
+    | throw <| IO.userError "mulDiv: no rule"
+  let cpu ← TensorTransfer.toSomeBuffer (rule.forward (a, b, c, ())).1
+  let device := LibTorch.Buffer.mulDiv (← TensorTransfer.toSomeBuffer a).buffer
+    (← TensorTransfer.toSomeBuffer b).buffer (← TensorTransfer.toSomeBuffer c).buffer
+  let want := wordsOf (← LibTorch.Buffer.toBytesIO cpu.buffer) width
+  let got := wordsOf (← LibTorch.Buffer.toBytesIO device) width
+  unless got.size == n && want.size == n do
+    throw <| IO.userError s!"mulDiv in {label}: {got.size} and {want.size} words for {n} triples"
+  let mut nans := 0
+  for i in [0:n] do
+    let (w, g) := (want.getD i 0, got.getD i 0)
+    if isNaNWord width w then
+      nans := nans + 1
+      unless isNaNWord width g do
+        throw <| IO.userError s!"mulDiv in {label}: triple {i} is a NaN on the CPU, {g} on CUDA"
+    else unless g == w do
+      throw <| IO.userError s!"mulDiv in {label}: triple {i}: CPU word {w}, CUDA word {g}"
+  IO.println s!"  mulDiv in {label}: {n} triples word for word ({nans} NaNs) ✓"
+
+/-- `checkMulDivAt` in binary64 and binary32 on pools of seventeen and sixteen values: zeros of
+both signs, `±1`, `3`, `-1/3`, `0.1`, the smallest subnormal of both signs (binary64), the
+smallest normal, a value whose square underflows and one whose square overflows, the largest
+finite value of both signs, both infinities and a NaN. -/
+private def checkMulDiv : IO Unit := do
+  let large := Float.ofBits 0x7fefffffffffffff
+  checkMulDivAt "binary64" 8
+    [0, -0.0, 1, -1, 3, -1 / 3, 0.1, Float.scaleB 1 (-1074), -Float.scaleB 1 (-1074),
+      Float.scaleB 1 (-1022), Float.scaleB 1 (-1000), Float.scaleB 1 1000, large, -large,
+      1 / 0, -1 / 0, 0 / 0]
+  let large32 := Float32.ofBits 0x7f7fffff
+  checkMulDivAt "binary32" 4
+    [0, -0.0, 1, -1, 3, -1 / 3, 0.1, Float32.ofBits 1, Float32.ofBits 0x00800000,
+      Float32.ofBits 0x0d800000, Float32.ofBits 0x71800000, large32, -large32, 1 / 0, -1 / 0,
+      0 / 0]
+
 /-- `Op.sinh` and `Op.cosh` on the CUDA tape in binary64 against the CPU tape: the values and the
 pullbacks `cosh x * g` and `sinh x * g` within relative `1e-14`, with the same bits at the zeros,
 at a signed zero, a tiny, two central and a large input and one whose hyperbolic functions are
@@ -1717,6 +1777,7 @@ AdamW step with its staged computation. -/
   checkDropout
   checkSelect
   checkSquare
+  checkMulDiv
   checkHyperbolic
 
   let s : Shape := [5]

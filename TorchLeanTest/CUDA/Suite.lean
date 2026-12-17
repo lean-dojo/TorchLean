@@ -56,6 +56,7 @@ public import TorchLeanTest.CUDA.Profiler
 public import TorchLeanTest.CUDA.Frozen
 public import TorchLeanTest.CUDA.DataOnly
 public import TorchLeanTest.CUDA.TapeData
+public import TorchLeanTest.Interop.LBFGS
 
 /-!
 # Suite
@@ -109,6 +110,7 @@ def parts : List (String × IO Unit) :=
   , ("BufferRead.run", BufferRead.run)
   , ("HostOptimizer.run", HostOptimizer.run)
   , ("EntrywiseOptimizer.run", EntrywiseOptimizer.run)
+  , ("Interop.LBFGS.runCUDA", Interop.LBFGS.runCUDA)
   , ("Auxiliary.run", Auxiliary.run)
   , ("Operators.run", Operators.run)
   , ("Providers.run", Providers.run)

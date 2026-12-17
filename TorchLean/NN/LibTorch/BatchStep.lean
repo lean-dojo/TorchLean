@@ -66,10 +66,11 @@ region (`LibTorch.Replay`): after the first step of a batch size they run as CUD
   discarded.
 * Resources. A replay holds its graphs and the device memory of their values, about the memory of
   one step, until it is dropped (`Replay.Stats.deviceBytes`). The trainer keeps the replays of the
-  `Replays.capacity` keys used last, a key being a batch size and whether the losses are read, and
-  drops them all once a forward has updated buffers. With `Session.Config.replayBytes?` it also
-  drops, after each step, the replays used longest ago while those it keeps hold more device memory
-  than that, but never the replay of the step just run. `Replays.stats` returns the counts and bytes
+  `Replays.capacity` keys used last, a key being a batch size, whether the losses are read and
+  which samples' value inputs come in binary64 (`ScalarTrainer.Inputs`), and drops them all once a
+  forward has updated buffers. With `Session.Config.replayBytes?` it also drops, after each step,
+  the replays used longest ago while those it keeps hold more device memory than that, but never
+  the replay of the step just run. `Replays.stats` returns the counts and bytes
   of those it keeps.
 
 ## Profiling
@@ -192,9 +193,9 @@ converted gradients divided by it.
 The gradients are keyed by the leaves of the recording, the parameters in order when `record`
 uses them first, and they and the loss are buffers on the device of the session's parameters. -/
 def sampleGradient (session : Session α)
-    (record : TorchLean.TensorPack α inputShapes → TorchLean.TensorPack δ dataInputShapes →
+    (record : ScalarTrainer.Inputs α inputShapes → TorchLean.TensorPack δ dataInputShapes →
       IO (TensorRef α []))
-    (inputs : TorchLean.TensorPack α inputShapes)
+    (inputs : ScalarTrainer.Inputs α inputShapes)
     (dataInputs : TorchLean.TensorPack δ dataInputShapes) (stream : ℕ)
     (readLoss : Bool) : IO BatchMean := do
   session.randomStream.set (some (stream, 0))
@@ -224,9 +225,9 @@ def sampleGradient (session : Session α)
 results (`sampleGradient`) merged in sample order (`Mean.push`). Sample `k` draws from stream
 `Random.streamOf streamBase k`. -/
 def batchGradient (session : Session α)
-    (record : TorchLean.TensorPack α inputShapes → TorchLean.TensorPack δ dataInputShapes →
+    (record : ScalarTrainer.Inputs α inputShapes → TorchLean.TensorPack δ dataInputShapes →
       IO (TensorRef α []))
-    (batch : Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes))
     (streamBase : ℕ) (readLoss : Bool) : IO BatchMean := do
   let mut mean : BatchMean := { gradients := {}, loss := none }
   for h : k in [0:batch.size] do
@@ -244,18 +245,19 @@ def uploadParameters : {ss : List Shape} → ParamList α ss → IO Unit
     discard <| Param.getCUDAValue parameter
     uploadParameters rest
 
-/-- The replays of a trainer's steps (`LibTorch.Replay`), by batch size and whether the samples
-read their losses, since the native calls of a step depend on both; the key used last comes last.
-At most `Replays.capacity` are kept, and with a bound on their device memory, after each step only
-as many as it allows. -/
+/-- The replays of a trainer's steps (`LibTorch.Replay`), by batch size, whether the samples
+read their losses and which samples' value inputs come in binary64 (`ScalarTrainer.Inputs`), since
+the native calls of a step depend on all three (a binary64 input is uploaded by another native
+call); the key used last comes last. At most `Replays.capacity` are kept, and with a bound on their
+device memory, after each step only as many as it allows. -/
 structure Replays where
   private mk ::
-  private cells : IO.Ref (Array ((ℕ × Bool) × LibTorch.Replay))
+  private cells : IO.Ref (Array ((ℕ × Bool × Array Bool) × LibTorch.Replay))
   private bytes? : Option ℕ
 
 /-- The number of replays a trainer keeps: enough for the full and the last batch size of an
-epoch, each with and without the loss read. A replay of another key replaces the one used longest
-ago, whose graphs and device memory are freed. -/
+epoch, each with and without the loss read, for value inputs in one form. A replay of another key
+replaces the one used longest ago, whose graphs and device memory are freed. -/
 def Replays.capacity : ℕ := 4
 
 /-- No replays yet, to be kept within `bytes?` bytes of device memory together after each step
@@ -263,10 +265,12 @@ def Replays.capacity : ℕ := 4
 def Replays.create (bytes? : Option ℕ := none) : IO Replays :=
   return ⟨← IO.mkRef #[], bytes?⟩
 
-/-- The replay of a step on `n` samples that read their losses when `readLoss`, made on first use
-and moved to the end of the list; the first of the list is dropped to make room. -/
-private def Replays.get (replays : Replays) (n : ℕ) (readLoss : Bool) : IO LibTorch.Replay := do
-  let key := (n, readLoss)
+/-- The replay of a step on `n` samples that read their losses when `readLoss` and whose value
+inputs come in binary64 where `binary64` is set, sample by sample, made on first use and moved to
+the end of the list; the first of the list is dropped to make room. -/
+private def Replays.get (replays : Replays) (n : ℕ) (readLoss : Bool) (binary64 : Array Bool) :
+    IO LibTorch.Replay := do
+  let key := (n, readLoss, binary64)
   let kept ← replays.cells.get
   let replay ← match kept.find? (·.1 == key) with
     | some (_, replay) => pure replay
@@ -287,10 +291,12 @@ private def Replays.fit (replays : Replays) : IO Unit := do
     if total > bound then (drop + 1, total - size) else (drop, total)
   replays.cells.set (kept.extract drop kept.size)
 
-/-- The counts of the replays kept (`LibTorch.Replay.stats`), each with its key, the key used last
-coming last. -/
+/-- The counts of the replays kept (`LibTorch.Replay.stats`), each with its batch size and whether
+its samples read their losses, the replay used last coming last. Replays of one batch size and
+loss setting whose samples' value inputs come in other forms are listed under the same pair. -/
 def Replays.stats (replays : Replays) : IO (Array ((ℕ × Bool) × LibTorch.Replay.Stats)) := do
-  (← replays.cells.get).mapM fun (key, replay) => return (key, ← replay.stats)
+  (← replays.cells.get).mapM fun ((n, readLoss, _), replay) =>
+    return ((n, readLoss), ← replay.stats)
 
 /-- The context that the eager CUDA trainer passes to the function that runs one of its batch
 steps (`BatchStep`). -/
@@ -301,11 +307,12 @@ structure StepContext (α δ : Type) [TorchLean.Storage α] [TorchLean.Storage �
   /-- The trainer's parameters. -/
   parameters : ParamList α paramShapes
   /-- Record one sample's loss on a fresh tape of the given session, with the given parameters as
-  its first leaves: the trainer's loss program. The trainer itself records with `session` and
+  its first leaves and the sample's value inputs, in `α` or in binary64 (`ScalarTrainer.Inputs`),
+  after them: the trainer's loss program. The trainer itself records with `session` and
   `parameters`; a step may record on a session of its own with parameters of the same shapes. When
   the step fails, the trainer puts back the buffers of the parameters, and the random counter of
   the session and whether a forward has updated its buffers, as they were before this recording. -/
-  record : Session α → ParamList α paramShapes → TorchLean.TensorPack α inputShapes →
+  record : Session α → ParamList α paramShapes → ScalarTrainer.Inputs α inputShapes →
     TorchLean.TensorPack δ dataInputShapes → IO (TensorRef α [])
   /-- Fail if the update of this step would mix optimizer histories kept on the host and on the
   device. A step runs it before anything else. -/
@@ -321,8 +328,9 @@ structure StepContext (α δ : Type) [TorchLean.Storage α] [TorchLean.Storage �
   leaf of each parameter, so the caller records the leaves in the same order at every step. It is
   the trainer's update when that is a device update (`optim.Native`: an entrywise rule, Adam,
   AdamW, Muon or SOAP), which every library optimizer has; for an optimizer that updates on the
-  host it fails and says so. When the step fails, the trainer puts the session's parameters and
-  the history back as they were before this update. -/
+  host, and for a caller's own device update (`ScalarTrainer.Update.device`), it fails and says
+  so. When the step fails, the trainer puts the session's parameters and the history back as they
+  were before this update. -/
   updateOn : Session α → Session.OptimizerState → LibTorch.Tape.SparseGradMap → IO Unit
   /-- The trainer's own optimizer history: what `update` reads and writes, what a reset of the
   optimizer empties, and what the trainer's optimizer checkpoints and readbacks hold. A step that
@@ -331,9 +339,9 @@ structure StepContext (α δ : Type) [TorchLean.Storage α] [TorchLean.Storage �
   its `BatchStep.checkpoint` puts here or rejects. -/
   history : Session.OptimizerState
   /-- The device update of this step's optimizer, with its settings for this step; `none` for an
-  optimizer that updates on the host. The entrywise rules, Adam and AdamW act entry by entry, so
-  updating the parts of a parameter separately produces the bits of updating it whole; Muon and
-  SOAP act on a parameter as a matrix. -/
+  optimizer that updates on the host and for a caller's own device update. The entrywise rules,
+  Adam and AdamW act entry by entry, so updating the parts of a parameter separately produces the
+  bits of updating it whole; Muon and SOAP act on a parameter as a matrix. -/
   optimizer? : Option (optim.Native α)
   /-- Read a mean loss back to the host. -/
   readLoss : Buffer → IO (Tensor α [])
@@ -379,7 +387,7 @@ goes on unless the region's results did not stand either. The module docstring s
 then run twice and what a replay holds.
 -/
 def step (context : StepContext α δ paramShapes inputShapes dataInputShapes)
-    (batch : Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes))
     (streamBase : ℕ) (wantLoss : Bool) : IO (Option (Tensor α [])) := do
   if batch.isEmpty then
     throw <| IO.userError "torch: native optimizer batch must be nonempty"
@@ -397,7 +405,9 @@ def step (context : StepContext α δ paramShapes inputShapes dataInputShapes)
         | none => pure none
         | some replays =>
           if ← session.bufferUpdated.get then pure none
-          else some <$> replays.get batch.size wantLoss
+          else
+            let binary64 := batch.map fun (inputs, _) => inputs matches .binary64 _
+            some <$> replays.get batch.size wantLoss binary64
       let mean ← Profiler.stage .phase "gradient" true <| match replay? with
         | none => do
           if replays?.isSome then Profiler.annotate .step [(.replay, "eager")]
@@ -468,7 +478,7 @@ structure BatchStep where
     [TensorTransfer α] {paramShapes inputShapes dataInputShapes : List Shape},
     State α δ paramShapes inputShapes dataInputShapes →
     StepContext α δ paramShapes inputShapes dataInputShapes →
-    Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes) →
+    Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes) →
     (streamBase : ℕ) → (wantLoss : Bool) → IO (Option (Tensor α []))
   /-- The settings of this step that the bits of a run depend on, as text. A run checkpoint
   compares it, after the trainer's own settings (`Trainer.RunCheckpoint.settings`), so a run saved
@@ -496,7 +506,7 @@ def BatchStep.stateless
     (run : ∀ {α δ : Type} [TorchLean.Storage α] [TorchLean.Storage δ] [TorchLean.Context α]
       [TensorTransfer α] {paramShapes inputShapes dataInputShapes : List Shape},
       StepContext α δ paramShapes inputShapes dataInputShapes →
-      Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes) →
+      Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes) →
       (streamBase : ℕ) → (wantLoss : Bool) → IO (Option (Tensor α [])))
     (settings : String := "") : BatchStep where
   State := fun α δ [TorchLean.Storage α] [TorchLean.Storage δ] _ _ _ => Unit

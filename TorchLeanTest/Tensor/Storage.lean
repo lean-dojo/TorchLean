@@ -137,6 +137,30 @@ def checkFloat32Array : IO Unit := do
   let native := TorchLean.TensorTransfer.float32OfFloat tensor
   expect "float32OfFloat: the bits of Tensor.map Float.toFloat32"
     ((native.to (Array Float32)).map (·.toBits) == (viaMap.to (Array Float32)).map (·.toBits))
+  -- Repeated values, which the C loop may give one shared box: each case three times over,
+  -- interleaved with a one-hot pattern, signed zeros next to each other and NaNs whose payloads
+  -- survive the rounding (the bits, not the values, decide which entries share).
+  let nans := #[Float.ofBits 0x7FF8000000000001, Float.ofBits 0xFFF8000020000000,
+    Float.ofBits 0x7FF8000040000000]
+  let repeated := (Array.range (3 * values.size)).map (fun i => values[i % values.size]!) ++
+    (Array.range 10000).map (fun i => if i % 70 == i / 70 % 70 then 1.0 else 0.0) ++
+    #[0.0, -0.0, -0.0, 0.0] ++ nans ++ nans.reverse
+  let shared := TorchLean.TensorTransfer.float32Array ⟨repeated⟩
+  expect "float32Array: repeated values keep the bits of Float.toFloat32 at every entry"
+    (shared.size == repeated.size &&
+      (shared.zip repeated).all fun (x, v) => x.toBits == v.toFloat32.toBits)
+  -- `TensorTransfer.float32Values`, which compiled code runs as the C loop
+  -- `torchlean_float_array_of_float32_array`, widens every entry as `Float32.toFloat` does, and it
+  -- is the upload flattening of binary32 tensors.
+  let widened := TorchLean.TensorTransfer.float32Values shared
+  expect "float32Values: the bits of Float32.toFloat at every entry"
+    (widened.size == shared.size &&
+      (widened.data.zip shared).all fun (w, x) => w.toBits == x.toFloat.toBits)
+  let flat := match TorchLean.TensorTransfer.toFloatArray? (α := Float32) with
+    | some flatten => flatten native
+    | none => FloatArray.emptyWithCapacity 0
+  expect "flattenFloat32: the widened entries in order"
+    (flat.data.map (·.toBits) == (native.to (Array Float32)).map (·.toFloat.toBits))
 
 /--
 Check native slice bounds, aliasing, buffer round trips, and mixed-element arithmetic.

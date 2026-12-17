@@ -399,6 +399,9 @@ cites.
 - Lin (1992), "Self-Improving Reactive Agents Based on Reinforcement Learning, Planning and
   Teaching", Machine Learning 8(3-4), 293-321, doi:10.1007/BF00992699.
   Specs: `TorchLean/NN/RL/Replay.lean`.
+- Liu and Nocedal (1989), "On the limited memory BFGS method for large scale optimization",
+  Mathematical Programming 45, 503-528, doi:10.1007/BF01589116.
+  Specs: `TorchLean/NN/Optimizer/LBFGS.lean`.
 - Liu et al. (2025), "KAN: Kolmogorov-Arnold Networks", ICLR 2025, arXiv:2404.19756.
   Specs: `TorchLean/NN/Models/KAN.lean`.
 - Lloyd (1982), "Least squares quantization in PCM", IEEE Transactions on Information Theory 28(2),
@@ -444,6 +447,12 @@ cites.
   Specs: `TorchLean/NN/RL/Bandits/Posterior.lean`.
 - Nair and Hinton (2010), "Rectified Linear Units Improve Restricted Boltzmann Machines", ICML 2010.
   Specs: `TorchLean/Tensor/Layers/Activation.lean`.
+- Nocedal (1980), "Updating quasi-Newton matrices with limited storage", Mathematics of
+  Computation 35(151), 773-782, doi:10.1090/S0025-5718-1980-0572855-7.
+  Specs: `TorchLean/NN/Optimizer/LBFGS.lean`.
+- Nocedal and Wright (2006), Numerical Optimization, 2nd ed., Springer, algorithms 3.5 and 3.6
+  (the strong Wolfe line search with zoom).
+  Specs: `TorchLean/NN/Optimizer/LBFGS.lean`.
 - Aaron van den Oord, Oriol Vinyals and Koray Kavukcuoglu (2017), "Neural Discrete Representation
   Learning", NIPS 2017, arXiv:1711.00937.
   Specs: `TorchLean/NN/Latent.lean`, `TorchLean/NN/Models/VQVAE.lean`,

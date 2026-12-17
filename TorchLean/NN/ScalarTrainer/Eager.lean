@@ -21,7 +21,9 @@ session's options select; on CUDA each batch runs a CUDA batch step
 device (`optim.Native`, run by `ScalarTrainer.nativeUpdate`): the entrywise rules (SGD, momentum
 SGD, AdaGrad, RMSProp, Adadelta, any `optim.Lanes.Rule`), Adam, AdamW, Muon and SOAP. Requested
 losses, state reads and the products SOAP orders its bases by cross back to the host, and so does
-the summed gradient of an optimizer without a device update, which updates there.
+the summed gradient of an optimizer without a device update, which updates there. A caller's own
+device update (`ScalarTrainer.Update.device`, the gradients of L-BFGS) gets the summed gradients as
+device buffers and continues no optimizer history.
 
 Each recording of a sample runs in a profiler phase `forward`, each backward pass of the host
 gradients in `backward`, and the reset after a recording in `finish` (`Profiler.stage`); the CUDA
@@ -97,8 +99,9 @@ def ScalarTrainer.nativeUpdate {α : Type} [Storage α] [Context α] [TensorTran
   match optimizer with
   | .entrywise rule =>
     Session.entrywiseStepCUDA session state.entrywiseRule state.entrywise rule gradients
-  | .adam lr beta1 beta2 eps =>
+  | .adam lr beta1 beta2 eps coupledWeightDecay =>
     Session.adamStepCUDA session state.adamConfig state.adam lr beta1 beta2 eps gradients
+      coupledWeightDecay
   | .adamW lr weightDecay beta1 beta2 eps =>
     Session.adamWStepCUDA session state.adamConfig state.adam lr weightDecay beta1 beta2 eps
       gradients
@@ -157,14 +160,14 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
   let eagerLoss := loss (m := SessionM α)
   -- The loss of one sample on a fresh tape of `session`, with `parameters` as its first leaves.
   let recordOn (session : Session α) (parameters : ParamList α paramShapes)
-      (inputs : TensorPack α inputShapes) (dataInputs : TensorPack δ dataInputShapes) :
+      (inputs : ScalarTrainer.Inputs α inputShapes) (dataInputs : TensorPack δ dataInputShapes) :
       IO (TensorRef α [] × Pack (TensorRef α) paramShapes) := Profiler.stage .phase "forward"
         options.isCUDA do
     validateDataInputsIO dataInputs
     session.resetTape
     (do
       let parameterRefs ← ParamList.use (α := α) (ss := paramShapes) parameters
-      let inputRefs ← Session.inputPack (α := α) (ss := inputShapes) inputs
+      let inputRefs ← Session.inputsPack (α := α) (ss := inputShapes) inputs
       let arguments :=
         Pack.append (ss₁ := paramShapes) (ss₂ := inputShapes) parameterRefs inputRefs
       let lossWithData :=
@@ -258,11 +261,14 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
   let trainStep (stepState : step.State α δ paramShapes inputShapes dataInputShapes)
       (update : Update α paramShapes)
       (batch : Array
-        (TensorPack α inputShapes × TensorPack δ dataInputShapes))
+        (ScalarTrainer.Inputs α inputShapes × TensorPack δ dataInputShapes))
       (readLoss : Bool) : IO (Option (Tensor α [])) := do
-    let path := match update with
-      | .native _ => ScalarTrainer.UpdatePath.native
-      | .host _ => .host
+    -- The update path of the optimizer history the step continues; a caller's own device update
+    -- continues none.
+    let path? : Option ScalarTrainer.UpdatePath := match update with
+      | .native _ => some .native
+      | .host _ => some .host
+      | .device _ => none
     let restore ← saveStep
     tryCatch (do
         let base ← beginStep
@@ -277,7 +283,9 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
               journal.modify ((buffersBack *> session.bufferUpdated.set bufferUpdated *>
                 session.rngCounter.set counter) *> ·)
               pure (← recordOn session parameters inputs dataInputs).1
-            check := checkOptimizerPath path
+            check := match path? with
+              | some path => checkOptimizerPath path
+              | none => pure ()
             update := fun gradients => do
               session.resetTape
               -- The leaves the optimizer reads hold the master values, as the gradients do.
@@ -291,18 +299,24 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
                   RefList.gradsOfMapCUDA (α := α) (ss := paramShapes) gradients refs
                 session.resetTape
                 apply hostGradients
+              | .device apply =>
+                Session.checkOptimizerInputs "a device update" (← session.cudaTape)
+                  (← session.paramsByLeaf.get) gradients
+                let groups ← Session.parameterStorages session
+                Session.withStorageGradients groups gradients fun buffers =>
+                  apply (buffers.map (·.buffer))
             history := optimizerState
             optimizer? := match update with
               | .native optimizer => some optimizer
-              | .host _ => none
+              | .host _ | .device _ => none
             updateOn := fun session state gradients => do
               match update with
               | .native optimizer =>
                 let back ← saveOn session state
                 journal.modify (back *> ·)
                 applyNativeGradient session state optimizer gradients
-              | .host _ => throw <| IO.userError "torch: this step's optimizer updates on the \
-                  host; StepContext.updateOn applies the device optimizers only"
+              | .host _ | .device _ => throw <| IO.userError "torch: this step's update is not a \
+                  device optimizer; StepContext.updateOn applies the device optimizers only"
             readLoss := fun total => TensorTransfer.ofBuffer (α := α) (s := []) total
             finish := finishRecording
             replays? }
@@ -321,7 +335,7 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
         CurriedRef.curry (Ref := (Tensor δ ·)) (ss := dataInputShapes)
           (β := IO (Tensor α [])) (fun dataInputs => do
             try
-              let (lossRef, _) ← recordLoss inputs dataInputs
+              let (lossRef, _) ← recordLoss (.values inputs) dataInputs
               Session.getValue (α := α) session (sh := []) lossRef
             finally
               finishRecording))
@@ -334,7 +348,7 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
         CurriedRef.curry (Ref := (Tensor δ ·)) (ss := dataInputShapes)
           (β := IO (Tensor α [] × TensorPack α paramShapes)) (fun dataInputs => do
             try
-              let (lossRef, parameterRefs) ← recordLoss inputs dataInputs
+              let (lossRef, parameterRefs) ← recordLoss (.values inputs) dataInputs
               let lossValue ←
                 Session.getValue (α := α) session (sh := []) lossRef
               let parameterGradients ← backwardParameterGradients lossRef parameterRefs
@@ -350,7 +364,7 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
         CurriedRef.curry (Ref := (Tensor δ ·)) (ss := dataInputShapes)
           (β := IO (TensorPack α paramShapes)) (fun dataInputs => do
             try
-              let (lossRef, parameterRefs) ← recordLoss inputs dataInputs
+              let (lossRef, parameterRefs) ← recordLoss (.values inputs) dataInputs
               backwardParameterGradients lossRef parameterRefs
             finally
               finishRecording))

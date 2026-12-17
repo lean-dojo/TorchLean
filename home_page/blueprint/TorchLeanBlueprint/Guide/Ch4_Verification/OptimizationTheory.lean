@@ -64,8 +64,9 @@ Training a model means iterating an update map on its parameters. Whether the it
 depends on the objective (its convexity and smoothness), on the update rule and on the step size,
 and a convergence theorem has to state all three. We study the first-order optimizers implemented
 in TorchLean (SGD, momentum, Adam and AdamW, Muon and GaLore-style projected updates), the
-algebraic laws relating them, and the convergence of gradient descent under strong monotonicity
-and Lipschitz continuity of the gradient, with the bridge from strong convexity of the objective.
+algebraic laws relating them, the quasi-Newton method L-BFGS, and the convergence of gradient
+descent under strong monotonicity and Lipschitz continuity of the gradient, with the bridge from
+strong convexity of the objective.
 
 # Overview
 
@@ -121,6 +122,10 @@ def otRun (opt : optim.TensorOptimizer Float) :
 #eval otRun (optim.TensorOptimizer.adamW
   { lr := 0.1, weightDecay := 0.5, betas := (0.9, 0.999),
     eps := 1e-8 })
+
+#eval otRun (optim.TensorOptimizer.adam
+  { lr := 0.1, betas := (0.9, 0.999), eps := 1e-8,
+    coupledWeightDecay := some 0.5 })
 ```
 
 ```leanOutput otRuns (whitespace := lax)
@@ -143,6 +148,10 @@ def otRun (opt : optim.TensorOptimizer Float) :
 [0.572125]
 ```
 
+```leanOutput otRuns (whitespace := lax)
+[0.700382]
+```
+
 Each number can be checked by hand. SGD subtracts $`0.1` three times, giving $`0.7`. Momentum
 accumulates the buffer $`1`, $`1.9`, $`2.71`, and subtracting $`0.1` times each from $`1` gives
 $`0.439`. Adam divides the gradient by the square root of its bias-corrected second moment plus
@@ -150,7 +159,11 @@ epsilon; with a constant gradient each step is close to $`0.1`, and the result r
 six decimals. AdamW at zero weight decay repeats the Adam run. At weight decay $`0.5` it also
 subtracts $`\eta\lambda p` from the parameter, which, ignoring epsilon, gives the recurrence
 $`p_{t+1}=0.95p_t-0.1` with values $`0.85`, $`0.7075`, $`0.572125`. The decay acts on the current
-parameter at each step; it isn't a fixed subtraction of $`0.05`.
+parameter at each step; it isn't a fixed subtraction of $`0.05`. The last run is Adam with
+coupled weight decay $`0.5` (the option `coupledWeightDecay` of `optim.Adam.Options`, which
+`optim.TensorOptimizer.adam` applies with `optim.TensorOptimizer.withWeightDecay`): each step reads
+the gradient $`g+\lambda p` instead of $`g`, so the decay passes through the moment estimates and
+is divided by the adaptive denominator, and the parameter barely moves from the Adam run.
 
 Because of the buffers, the parameter alone isn't enough to resume these runs. At the third
 momentum step the update uses the accumulated $`2.71` although the gradient is still $`1`, and
@@ -172,11 +185,11 @@ AdamW weight_decay=0.5  [0.5721250028525007]
 Adam  weight_decay=0.5  [0.7003815249719783]
 ```
 
-The first five lines agree with Lean at the displayed precision. The sixth uses coupled weight
-decay, which `optim.TensorOptimizer.adam` doesn't expose: PyTorch's `Adam(weight_decay=0.5)` adds
-$`\lambda p` to the gradient before the moment estimates see it, so the adaptive denominator
-divides the decay along with everything else. Three steps of coupled decay leave the parameter at
-$`0.7003815`, against $`0.5721250` for decoupled decay. Adam's adaptive normalization changes how
+All six lines agree with Lean at the displayed precision. The sixth is coupled weight decay:
+PyTorch's `Adam(weight_decay=0.5)` adds $`\lambda p` to the gradient before the moment estimates
+see it, as `withWeightDecay` does, so the adaptive denominator divides the decay along with
+everything else. Three steps of coupled decay leave the parameter at $`0.7003815`, against
+$`0.5721250` for decoupled decay. Adam's adaptive normalization changes how
 an L2 gradient penalty affects the step, which is the reason AdamW exposes decoupled decay as a
 separate parameter {Informal.citep adamw2019}[].
 
@@ -640,6 +653,56 @@ backend from the caller: `optim.Optimizer.muon` with `(orthogonalizer := .custom
 the orthogonalizer and `optim.Optimizer.galoreSGD` the projector, so the backend or projection is
 part of the mathematical object being stated about.
 
+# L-BFGS
+
+L-BFGS (Nocedal 1980; Liu and Nocedal 1989) approximates the inverse Hessian from the last $`m`
+pairs $`s_i=x_{i+1}-x_i` and $`y_i=g_{i+1}-g_i`, and its direction $`d=-H g` comes from the
+two-loop recursion: with $`\rho_i=1/(y_i^\top s_i)`, the first loop runs from the newest pair to
+the oldest,
+
+$$`\alpha_i=\rho_i s_i^\top q,\qquad q\gets q-\alpha_i y_i,\qquad q_0=-g,`
+
+then $`r=\gamma q` with $`\gamma=y^\top s/y^\top y` of the newest pair, and the second loop runs
+from the oldest to the newest,
+
+$$`\beta_i=\rho_i y_i^\top r,\qquad r\gets r+(\alpha_i-\beta_i)s_i,`
+
+so $`d=r`. A pair enters the history only when $`y^\top s>10^{-10}`, which keeps $`H` positive
+definite. The step length is either fixed, or found by the strong Wolfe line search, which accepts
+$`t` when
+
+$$`f(x+td)\le f(x)+c_1t\,g^\top d,\qquad |g(x+td)^\top d|\le c_2|g^\top d|,`
+
+with $`c_1=10^{-4}` and $`c_2=0.9`, first bracketing such a point and then zooming in by cubic
+interpolation.
+
+`optim.LBFGS.step` ({src "TorchLean/NN/Optimizer/LBFGS.lean"}[`NN/Optimizer/LBFGS.lean`]) is one
+call of `torch.optim.LBFGS.step(closure)`, written operation by operation from PyTorch 2.13's code,
+with its options and defaults (`optim.LBFGS.Config`). Since one step evaluates the objective
+several times, it takes the objective as a closure and the parameters as one flat vector of a
+carrier, host tensors (`optim.LBFGS.Space.tensor`) or device buffers (`optim.LBFGS.Space.buffer`),
+and `nn.ObjectiveModule.lbfgs` binds it to the trainable parameters of an objective module:
+
+```
+-- `torch.optim.LBFGS(model.parameters(), line_search_fn="strong_wolfe")`
+let run ← module.lbfgs { lineSearch? := some .torch }
+let loss ← run.step inputs .nil
+```
+
+Nothing about L-BFGS is proved here: the step is an executable function, and the tests compare it
+with PyTorch. On Rosenbrock's function in binary64, with both closures computing the loss and the
+gradient in the same operations, eight steps give PyTorch's losses and parameters word for word,
+with and without the line search. On a small least-squares MLP the forward and backward passes
+round differently from PyTorch's, and L-BFGS amplifies such differences: PyTorch's own run from
+the start with one weight moved by one ulp is a relative $`4\cdot 10^{-6}` from PyTorch's after
+five steps without the line search and $`10^{-4}` with it. The test therefore compares TorchLean
+with PyTorch against four such runs of PyTorch: at every step TorchLean makes PyTorch's
+evaluations and iterations, and its distance from PyTorch is at most 16 times the farthest
+control's, with and without the line search and after ten steps of Adam, as long as the controls
+stay within a relative $`10^{-5}` of PyTorch and make its counts; past that point a one-ulp change
+of the start decides where the line search stops. The largest ratio was 4.4 on the CPU and
+0.85 on CUDA.
+
 # Gradient Descent As A Contraction
 
 The convergence theorem is about the deterministic update `step eta g x = x - eta * g x`, that is,
@@ -937,6 +1000,9 @@ and connect its mutable state to the stated recurrence.
   backend, and the step certificates.
 - {src "TorchLeanExamples/DeepDives/Muon.lean"}[Muon.lean], the consumer
   theorems that combine a certificate with the update equation.
+- {src "TorchLean/NN/Optimizer/LBFGS.lean"}[LBFGS.lean], L-BFGS's step, line search and carriers,
+  and {src "TorchLean/NN/Module/LBFGS.lean"}[Module/LBFGS.lean], its binding to an objective
+  module on the CPU and on CUDA.
 - {src "TorchLean/NN/Optimizer/GD.lean"}[GD.lean],
   `StrongMonotone`, `optim.GD.step`, and the one-step contraction.
 - {src "TorchLean/NN/Optimizer/GD/Convergence.lean"}[Convergence.lean], the
@@ -951,3 +1017,8 @@ and connect its mutable state to the stated recurrence.
 The gradient-descent proof follows the contraction argument in Yurii Nesterov's
 [*Introductory Lectures on Convex
 Optimization*](https://link.springer.com/book/10.1007/978-1-4419-8853-9), Springer 2004.
+L-BFGS is Jorge Nocedal's "Updating quasi-Newton matrices with limited storage", Mathematics of
+Computation 35 (1980), and Dong C. Liu and Jorge Nocedal's "On the limited memory BFGS method for
+large scale optimization", Mathematical Programming 45 (1989); its line search is algorithms 3.5
+and 3.6 of Nocedal and Wright's *Numerical Optimization* (Springer, 2nd edition 2006), as PyTorch
+ports it from Torch7's `lswolfe.lua`.

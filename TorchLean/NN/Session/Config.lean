@@ -97,8 +97,9 @@ structure Session.Config where
   recorded records its samples again, so the Lean code of the forward and the loss can run twice
   in a step. A model whose forward updates buffers, such as BatchNorm's running statistics, trains
   without replays, each update running once. A trainer keeps the graphs and device values of at
-  most `ScalarTrainer.Replays.capacity` replays, one for each batch size and for whether the loss
-  is read, and of fewer when `replayBytes?` bounds their memory.
+  most `ScalarTrainer.Replays.capacity` replays, one for each batch size, for whether the loss is
+  read and for the form of the value inputs (`ScalarTrainer.Inputs`), and of fewer when
+  `replayBytes?` bounds their memory.
   -/
   replay : Bool := false
   /--

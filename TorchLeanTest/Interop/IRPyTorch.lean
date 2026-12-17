@@ -397,17 +397,7 @@ def run.checkCases : IO Unit := do
 `+∞` are NaNs, then run `run.checkCases`. -/
 def run : IO Unit := do
   IO.println "irpytorch_parity: begin"
-  -- PyTorch counts as installed at the release that `scripts/checks/frontends.py` names or a later
-  -- one; the script prints that requirement and exits with status 0 exactly when it is met.
-  let probe ← try
-      some <$> IO.Process.output
-        { cmd := "python3", args := #["-B", "scripts/checks/frontends.py", "torch"] }
-    catch _ => pure none
-  let printed := (probe.map (·.stdout.trimAscii.toString)).getD ""
-  let requirement := if printed.isEmpty then "PyTorch" else printed
-  unless ← Harness.checkInteropDependency requirement (probe.any (·.exitCode == 0)) do
-    IO.println s!"irpytorch_parity: skipped ({requirement} not installed)"
-    return ()
+  unless ← Harness.torchAvailable "irpytorch_parity" do return ()
   let source ← IO.ofExcept <| activationsGraph >>= fun g => emitted g {} (native := true)
   let expected ← match run.reference with
     | .ok [⟨⟨.value, _⟩, y⟩] => pure (Tensor.to y (Array Float))

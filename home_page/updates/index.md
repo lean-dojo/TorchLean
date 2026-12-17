@@ -3,6 +3,7 @@ title: Updates
 ---
 
 <nav class="timeline-nav" aria-label="TorchLean update timeline">
+  <a href="#december-2026-lean-437">Lean 4.37, L-BFGS and training recipes</a>
   <a href="#december-2026-training">Training on the device, ONNX and safetensors</a>
   <a href="#december-2026-release">AMD GPUs and StableHLO</a>
   <a href="#november-2026-lean-436">Lean 4.36 and Python graph import</a>
@@ -17,6 +18,72 @@ title: Updates
 
 <div class="updates-timeline">
 
+<article class="update-card" id="december-2026-lean-437" markdown="1">
+  <div class="update-date">December 2026</div>
+  <div class="update-body" markdown="1">
+
+## Lean 4.37, L-BFGS and Training Recipes
+
+TorchLean moves to Lean 4.37 and Mathlib v4.37.0, with FloatLib on Lean 4.37 as well. No theorem
+statement changed. The update repairs proofs for Mathlib's renames and for how Lean 4.37 shows a
+`let` after unfolding, and the guide and the API documentation are rebuilt on the new toolchain.
+
+We've also added L-BFGS, the quasi-Newton method of `torch.optim.LBFGS`, with the same options,
+defaults and strong Wolfe line search. It takes the objective as a closure, since one step
+evaluates it several times, and it runs on every model and scalar, on the CPU and on CUDA. The
+optimizers, schedules and losses that published training recipes ask for are in the library now,
+and so are the benchmark programs of the TorchLean paper.
+
+- **The step.** `optim.LBFGS.step` is one call of torch's `step(closure)`, written operation by
+  operation from PyTorch 2.13's code: the history of `historySize` pairs, the two-loop recursion,
+  the first step length, the stopping tests and, with `lineSearch? := some .torch`, the bracketing
+  and zoom of `_strong_wolfe`. It works on any carrier of flat parameter vectors
+  (`optim.LBFGS.Space`), host tensors or device buffers. On Rosenbrock's function in binary64, with
+  both closures written in the same operations, eight steps give torch's losses and parameters word
+  for word, with and without the line search.
+- **On objective modules.** `module.lbfgs config` binds L-BFGS to the trainable parameters of any
+  objective module, laid out as torch lays out its flat parameters. On CUDA the parameters and the
+  history stay on the device: each evaluation is one batch step whose gradients the step hands
+  over on the device (`ScalarTrainer.Update.device`), and a step reads back only the losses and the
+  scalars of its dot products and norms, the values torch reads too. Adam and then L-BFGS on one
+  module, the recipe of Raissi et al.'s physics-informed networks, works too. On a least-squares
+  MLP, with and without the line search and after Adam, the steps make torch's evaluation and
+  iteration counts, and the iterates stay within 4.4 times the distance from torch's run of
+  torch's own runs from a start one ulp away, for as long as those stay within a relative 10⁻⁵, on
+  the CPU and on CUDA.
+  [Optimizers](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/NN/Optimizer/README.md)
+- **Weight decay, schedules and label smoothing.** SGD and Adam take torch's coupled
+  `weight_decay` (`optim.SGD.Options.weightDecay`, `optim.Adam.Options.coupledWeightDecay`): each
+  step reads the gradient `g + p λ`, on the host, in the entrywise device rules and in Adam's
+  device step, which forms the sum on the GPU, so a GAT trained with Adam's decay no longer updates
+  on the host. `Trainer.Schedule.multiStep` is `MultiStepLR`, and `Loss.smoothedTarget` is the
+  target of `label_smoothing`. Against torch over 20 steps, SGD, SGD with momentum and Adam with
+  decay stay within 8.5 × 2⁻⁵² (relative); the gap is torch's fused multiply-add in `g + p λ`,
+  which TorchLean rounds twice.
+- **Recipes and replays from the command line.** `CLI.Training.RecipeOptions` builds a recipe's
+  optimizer, schedule (multi-step, or linear warm-up then cosine) and smoothed targets from flags,
+  and `CLI.Training.ReplayOptions` saves the state before the first update, reads the minibatches
+  from a file of sample indices and opens a `Trainer.StepLog`, which writes each update's loss with
+  its binary64 bits (or, for an update without one loss, its time), so another framework can replay
+  a run from the same start and batches.
+- **Off-policy RL from random starts.** `RL.OffPolicy.train` restarts each episode from a reset
+  function and evaluates from given starts, and `OffPolicy.Agent.saveState` saves an agent's
+  parameters. An agent that can't save now raises an error instead of doing nothing.
+- **Faster forward mode on the GPU.** The constants of the forward-mode rules are scalars broadcast
+  to their shape, and the checked `mulDiv` of binary32 and binary64 is one kernel instead of about
+  35. A physics-informed network that differentiates its 8 × 20 tanh layers in forward mode at
+  10,456 points (Raissi et al.'s Burgers equation, binary64, A100) takes 31 ms an Adam step
+  instead of 322 ms, and 100 L-BFGS iterations take 3.8 s instead of 27.1 s, against 2.5 s for
+  PyTorch, with every loss unchanged to the bit.
+- **The paper's benchmarks.** The `bench_*` commands of `TorchLeanExamples` train the 19
+  benchmarks of the TorchLean paper's evaluation and time its training steps; the examples README
+  lists them with their recipes, and `scripts/datasets` downloads their data and writes the
+  minibatch orders the paper's runs used.
+  [Examples](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/README.md#benchmarks)
+
+  </div>
+</article>
+
 <article class="update-card" id="december-2026-training" markdown="1">
   <div class="update-date">December 2026</div>
   <div class="update-body" markdown="1">
@@ -25,7 +92,7 @@ title: Updates
 
 We now keep tensors on the GPU throughout a training step and process whole minibatches there.
 We've also added support for safetensors checkpoints, training ONNX models as layers,
-encoder-decoder Transformers, cached decoding, DeepONets and Boolean outputs on the tape. TorchLean now uses FloatLib 4.5.0, still on Lean 4.36.
+encoder-decoder Transformers, cached decoding, DeepONets and Boolean outputs on the tape. TorchLean now uses FloatLib 4.5.0 on Lean 4.36.
 
 - **Optimizers on the device.** Every optimizer of `optim.Algorithm` now updates its parameters
   and state on the GPU, including SGD with momentum, AdaGrad, RMSProp and Adadelta, which ran on
@@ -403,7 +470,7 @@ Ports also carry indices and Booleans, so `sort`, `topk`, `argmax` and the compa
 and `gather`, `scatter` and `select` take them. Configured formats compute the inverse
 trigonometric functions correctly rounded. Both importers, the `torch.export` capture and the Jaxpr
 importer, map a framework operator to a registered one for the attributes, element types and
-inputs the capture accepts; a configuration the capture refuses fails at capture time. The
+inputs the capture accepts, and unsupported configurations raise an error during capture. The
 [operator table
 chapter]({{ '/blueprint/Mathematical-Semantics-of-ML-Operators/Registered-Operators/' | relative_url }})
 lists the operators by family, with the framework operators the importers refuse, and the

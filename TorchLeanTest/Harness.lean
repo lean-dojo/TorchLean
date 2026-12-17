@@ -35,6 +35,22 @@ def checkInteropDependency (name : String) (available : Bool) : IO Bool := do
       "(scripts/checks/requirements-interop.txt pins numpy, onnx and safetensors)"
   pure available
 
+/-- Whether `python3` has PyTorch at the release `scripts/checks/frontends.py` names or a later one
+(the script prints that requirement and exits with status 0 exactly when it is met). A missing one
+prints that the check `label` is skipped, and throws under `TORCHLEAN_REQUIRE_INTEROP=1`
+(`checkInteropDependency`). -/
+def torchAvailable (label : String) : IO Bool := do
+  let probe ← try
+      some <$> IO.Process.output
+        { cmd := "python3", args := #["-B", "scripts/checks/frontends.py", "torch"] }
+    catch _ => pure none
+  let printed := (probe.map (·.stdout.trimAscii.toString)).getD ""
+  let requirement := if printed.isEmpty then "PyTorch" else printed
+  let available ← checkInteropDependency requirement (probe.any (·.exitCode == 0))
+  unless available do
+    IO.println s!"{label}: skipped ({requirement} not installed)"
+  pure available
+
 /-- Throw `label` unless `ok`. -/
 def expect (label : String) (ok : Bool) : IO Unit := do
   unless ok do

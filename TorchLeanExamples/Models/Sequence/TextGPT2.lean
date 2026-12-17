@@ -484,7 +484,10 @@ def BPE.trainCorpus {tokenCount : Nat} (runtime : Session.Config)
     { steps := totalSteps
       samplesPerStep := trainOpts.training.accumulate
       logEvery := Nat.max 1 (totalSteps / 10)
-      cudaMemorySampleEvery := trainOpts.training.cudaMemorySampleEvery }
+      cudaMemorySampleEvery := trainOpts.training.cudaMemorySampleEvery
+      saveInitial? := trainOpts.training.replay.saveInit?
+      batchOrder? := trainOpts.training.replay.batchOrder?
+      stepLog? := trainOpts.training.replay.metricsOut? }
   trained.printSummary
   let lossBefore := trained.report.loss.before
   let lossAfter := trained.report.loss.after
@@ -496,7 +499,7 @@ def BPE.trainCorpus {tokenCount : Nat} (runtime : Session.Config)
   IO.println s!"  greedy generated={Text.quote generated}"
   Text.writeGenerationLog
     trainOpts.training.logDestination
-      "GPT-2 BPE corpus training" totalSteps lossBefore lossAfter
+      "GPT-2 BPE corpus training" trained.report.steps lossBefore lossAfter
     trainOpts.generation (some generated)
     #[s!"data={trainOpts.corpus.dataFile}", Training.deviceNote runtime,
       s!"localVocab={lv.size}/{BPE.vocabularySize}", s!"tokens={tokenCount}"]

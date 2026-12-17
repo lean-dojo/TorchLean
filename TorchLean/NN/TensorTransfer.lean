@@ -63,11 +63,18 @@ class TensorTransfer (α : Type) [Storage α] where
   default leaves the upload to `toFloatTensor` followed by flattening, which builds an
   intermediate `Float` tensor first. -/
   toFloatArray? : Option ({s : Shape} → Tensor α s → FloatArray) := none
-  /-- Whether a CUDA run may keep a parameter's initial binary64 values unconverted until first
-  used (`Param.Residency.source`): `ofFloatTensor` rounds every entry with the scalar's
+  /-- The binary32 values of a tensor as an `Array Float32` in row-major order, for a scalar whose
+  storage is that array: a native upload then reads the boxed values directly
+  (`LibTorch.Buffer.ofBinary32ArrayIO`), without the `FloatArray` of `toFloatArray?`. Its widened
+  values must be those of `toFloatArray?`. Only the stock binary32 instance sets it. -/
+  binary32Array? : Option ({s : Shape} → Tensor α s → Array Float32) := none
+  /-- Whether a CUDA run may keep binary64 values unconverted until they are uploaded, a
+  parameter's initial values (`Param.Residency.source`) and the value inputs of a step
+  (`TensorTransfer.toSomeBufferOfBinary64`): `ofFloatTensor` rounds every entry with the scalar's
   `FromFloat.ofFloat` to nearest, and uploading binary64 values to `dtype?` stores the words of
-  uploading their conversion. Only the stock binary32 and binary64 instances set it; the second
-  half is tested (`TorchLean.Test.CUDA.Initialization`), not proved. -/
+  uploading their conversion, in the default floating-point environment. Only the stock binary32
+  and binary64 instances set it; the second half is tested (`TorchLeanTest.CUDA.Initialization`,
+  `TorchLeanTest.CUDA.Replay`), not proved. -/
   deferredInitial : Bool := false
 
 /-- The device buffer that holds a tensor of `α`. -/
@@ -163,12 +170,22 @@ theorem TensorTransfer.size_float32Array (values : FloatArray) :
   cases values
   rfl
 
+/-- Every binary32 entry of `values` widened exactly to binary64 with `Float32.toFloat`, in order.
+Compiled code runs the C loop `torchlean_float_array_of_float32_array`
+(`csrc/cpu/torchlean_tensor.c`), which widens each entry with the C conversion that Lean's runtime
+uses for `Float32.toFloat` into a `FloatArray` of the final size, without a push per entry. -/
+@[extern "torchlean_float_array_of_float32_array"]
+def TensorTransfer.float32Values (values : @& Array Float32) : FloatArray :=
+  values.foldl (fun output value => output.push value.toFloat)
+    (FloatArray.emptyWithCapacity values.size)
+
 /--
-`native_transfer τ dtype rnd widen ofName toName flatName deferred` declares, for a scalar `τ`
-that the native dtype `dtype` holds exactly, three conversions and an instance: `ofName` rounds
-every binary64 entry of a tensor once to `τ` with `rnd`, `toName` widens every entry exactly
+`native_transfer τ dtype rnd widen flat boxed ofName toName flatName deferred` declares, for a
+scalar `τ` that the native dtype `dtype` holds exactly, three conversions and an instance: `ofName`
+rounds every binary64 entry of a tensor once to `τ` with `rnd`, `toName` widens every entry exactly
 with `widen`, `flatName` lists the widened entries in row-major order, read once from the
-storage, and `TensorTransfer τ` uses them. `deferred` is `TensorTransfer.deferredInitial`.
+storage by `flat`, and `TensorTransfer τ` uses them. `boxed` is `TensorTransfer.binary32Array?`
+and `deferred` is `TensorTransfer.deferredInitial`.
 
 The conversions are top-level definitions with both scalar types fixed, which the compiler turns
 into one loop over the two storages. The same map written inside an instance, or in code generic
@@ -176,7 +193,8 @@ in the scalar, compiles to calls of the conversion and the storage operations th
 for every entry (read in the generated C; the cost was not measured).
 -/
 local macro "native_transfer " τ:term:max dtype:term:max rnd:term:max widen:term:max
-    ofName:ident toName:ident flatName:ident deferred:term:max : command =>
+    flat:term:max boxed:term:max ofName:ident toName:ident flatName:ident deferred:term:max :
+    command =>
   `(/-- Round every binary64 entry once to this native scalar, ties to even; values downloaded from
     a buffer of its dtype are values of the scalar already, so for them the rounding is exact. -/
     def $ofName {s : Shape} (tensor : Tensor Float s) : Tensor $τ s :=
@@ -186,9 +204,7 @@ local macro "native_transfer " τ:term:max dtype:term:max rnd:term:max widen:ter
       Tensor.map $widen tensor
     /-- The widened entries in row-major order, read once from the storage. -/
     def $flatName {s : Shape} (tensor : Tensor $τ s) : FloatArray :=
-      let values : Array $τ := tensor.buffer
-      values.foldl (fun output value => output.push ($widen value))
-        (FloatArray.emptyWithCapacity values.size)
+      $flat tensor.buffer
     /-- Native transfers of this scalar use ATen buffers of its dtype. Every value that is not a
     NaN crosses with its bits, and a NaN crosses as a NaN. -/
     instance (priority := 1000) : TensorTransfer $τ where
@@ -197,19 +213,28 @@ local macro "native_transfer " τ:term:max dtype:term:max rnd:term:max widen:ter
       ofFloatTensor := fun tensor => pure ($ofName tensor)
       toFloat := fun x => pure ($widen x)
       toFloatArray? := some $flatName
+      binary32Array? := $boxed
       deferredInitial := $deferred)
 
--- Binary32 entries are boxed objects (`Storage Float32` is an `Array`), so the rounding runs as one
--- native loop (`TensorTransfer.float32Array`); the 16-bit scalars are not boxed and keep the map.
+/-- The widened entries of a 16-bit scalar's storage in order, one push per entry. -/
+local macro "widened_values " τ:term:max widen:term:max : term =>
+  `(fun (values : Array $τ) => values.foldl (fun output value => output.push ($widen value))
+      (FloatArray.emptyWithCapacity values.size))
+
+-- Binary32 entries are boxed objects (`Storage Float32` is an `Array`), so the rounding and the
+-- widening run as native loops (`TensorTransfer.float32Array`, `TensorTransfer.float32Values`);
+-- the 16-bit scalars are not boxed and keep the map and the fold.
 native_transfer Float32 .float32
   (fun {s : Shape} (tensor : Tensor Float s) => (⟨TensorTransfer.float32Array tensor.buffer,
     (TensorTransfer.size_float32Array tensor.buffer).trans tensor.size_eq⟩ : Tensor Float32 s))
-  Float32.toFloat
+  Float32.toFloat TensorTransfer.float32Values
+  (some fun {s : Shape} (tensor : Tensor Float32 s) => (tensor.buffer : Array Float32))
   TensorTransfer.float32OfFloat TensorTransfer.floatOfFloat32 TensorTransfer.flattenFloat32 true
 native_transfer Native.Half .float16 (Tensor.map Native.Half.ofFloat) Native.Half.toFloat
+  (widened_values Native.Half Native.Half.toFloat) none
   TensorTransfer.halfOfFloat TensorTransfer.floatOfHalf TensorTransfer.flattenHalf false
 native_transfer Native.BFloat16 .bfloat16 (Tensor.map Native.BFloat16.ofFloat)
-  Native.BFloat16.toFloat
+  Native.BFloat16.toFloat (widened_values Native.BFloat16 Native.BFloat16.toFloat) none
   TensorTransfer.bfloat16OfFloat TensorTransfer.floatOfBFloat16 TensorTransfer.flattenBFloat16 false
 
 /--

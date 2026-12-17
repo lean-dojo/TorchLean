@@ -23,7 +23,10 @@ shared training flags, with the command's help text and banner.
 namespace TorchLean.CLI.Training
 
 /-- Run a training command: after the runtime flags `parseFlags` reads the command's flags, a
-leftover argument is an error, and `print` reports what `train` returns. -/
+leftover argument is an error, and `print` reports what `train` returns. `precision` is the format
+the command computes in, the only value its `--precision` accepts
+(`CLI.Command.Config.precision`), and `requirements` the device it runs on, the default of
+`--device` and the only value it accepts (`CLI.Command.Requirements`). -/
 def runWithParser {φ ρ : Type}
     (exeName : String)
     (args : List String)
@@ -31,10 +34,12 @@ def runWithParser {φ ρ : Type}
     (banner : Session.Config → String)
     (train : Session.Config → φ → IO ρ)
     (print : ρ → IO Unit)
-    (usage? : Option String := none) :
+    (usage? : Option String := none)
+    (precision : Precision := .binary32)
+    (requirements : CLI.Command.Requirements := {}) :
     IO UInt32 :=
   CLI.Command.run
-    (config := { banner? := some banner, usage?, printSuccess := true })
+    (config := { banner? := some banner, usage?, printSuccess := true, precision, requirements })
     exeName args
     (fun runtime rest => do
       let (flags, rest) ← CLI.orThrow exeName <| parseFlags rest
@@ -65,7 +70,8 @@ structure Command (δ : Type) where
   /-- Training body, called once the runtime, data and training flags are parsed. -/
   train : Session.Config → δ → CLI.Training.OptimizerOptions → IO Unit
 
-/-- The training flags `CLI.Training.OptimizerOptions.parse` accepts, with defaults when given. -/
+/-- The training flags `CLI.Training.OptimizerOptions.parse` accepts (with the replay flags of
+`CLI.Training.ReplayOptions`), with defaults when given. -/
 def OptimizerOptions.help (defaultSteps? : Option Nat := none)
     (defaultLr? : Option Float := none) : Array String :=
   let steps := defaultSteps?.elim "" fun steps => s!" (default: {steps})"
@@ -75,7 +81,10 @@ def OptimizerOptions.help (defaultSteps? : Option Nat := none)
    , "  --accumulate N     minibatches averaged into one update (default: 1)"
    , s!"  --lr X             learning rate{rate}"
    , "  --log PATH|false   write a TrainLog JSON, or disable logging"
-   , "  --cuda-mem-watch N sample CUDA allocator state every N updates" ]
+   , "  --cuda-mem-watch N sample CUDA allocator state every N updates"
+   , "  --save-init PATH   write the state before the first update"
+   , "  --batch-order PATH minibatches from a file of uint32 sample indices"
+   , "  --metrics-out DIR  per-update losses in DIR/log.jsonl, median time in DIR/result.json" ]
 
 /--
 Help text for a training command: its usage line, its data flags, the training flags, and the

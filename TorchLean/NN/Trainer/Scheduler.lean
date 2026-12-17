@@ -45,8 +45,9 @@ A learning-rate schedule, stored as data. `schedule.rate stepIndex` is the learn
 
 ### PyTorch mapping
 
-`Schedule.step` and `Schedule.exponential` correspond to the schedule math of:
+`Schedule.step`, `Schedule.multiStep` and `Schedule.exponential` correspond to the schedule math of:
 - `torch.optim.lr_scheduler.StepLR`
+- `torch.optim.lr_scheduler.MultiStepLR`
 - `torch.optim.lr_scheduler.ExponentialLR`
 
 `Schedule.warmupCosine` is the usual Transformer-pretraining schedule: a short linear warm-up, then
@@ -56,6 +57,9 @@ PyTorch's fractional `pct_start * total_steps - 1` boundaries.
 inductive Schedule where
   | constant (lr : Float)
   | step (baseLr : Float) (stepSize : Nat) (decayFactor : Float := 0.1)
+  /-- `baseLr` times `decayFactor` once for every milestone at or below the update index:
+  PyTorch's `MultiStepLR`, with the milestones counted in updates. -/
+  | multiStep (baseLr : Float) (milestones : List Nat) (decayFactor : Float := 0.1)
   | exponential (baseLr : Float) (decayFactor : Float)
   /-- Increase from `startLr` at step zero to `peakLr` at `warmupSteps`, then hold the peak.
   Zero warm-up steps select the peak immediately. -/
@@ -81,7 +85,11 @@ inductive Schedule where
   once, a later warm-up update `k` uses `peakLr * ((k + 1) / warmupSteps)`, and the last one reaches
   `peakLr`. Once `totalSteps` updates have been scheduled, the learning rate remains at `minLr`. A
   warm-up longer than the run is clamped to `totalSteps`. When `totalSteps = 0`, no update belongs
-  to the schedule and `Schedule.rate` returns `minLr`.
+  to the schedule and `Schedule.rate` returns `minLr`. For `1 < warmupSteps < totalSteps` these are
+  the rates of PyTorch's `SequentialLR` of `LinearLR(start_factor=1/warmupSteps,
+  total_iters=warmupSteps - 1)` and, from update `warmupSteps`, `CosineAnnealingLR(T_max=totalSteps
+  - warmupSteps, eta_min=minLr)`, up to the rounding of PyTorch's recursive updates
+  (`TorchLeanTest.Interop.Recipe`).
   -/
   | warmupCosine
       (peakLr minLr : Float) (warmupSteps totalSteps : Nat)
@@ -135,6 +143,9 @@ def Schedule.validateParameters : Schedule → Except String Unit
       unless stepSize > 0 do
         throw "scheduler: step size must be positive"
       Context.requireWithin "scheduler: decay factor" (some 0) (some 1) decayFactor
+  | .multiStep baseLr _ decayFactor => do
+      Context.requireWithin "scheduler: base learning rate" (some 0) none baseLr
+      Context.requireWithin "scheduler: decay factor" (some 0) (some 1) decayFactor
   | .exponential baseLr decayFactor => do
       Context.requireWithin "scheduler: base learning rate" (some 0) none baseLr
       Context.requireWithin "scheduler: decay factor" (some 0) (some 1) decayFactor
@@ -181,6 +192,7 @@ def Schedule.validate (config : Schedule) (round : Float → Float := id) :
   let maximumRate := match config with
     | .constant rate => rate
     | .step rate _ _ => rate
+    | .multiStep rate _ _ => rate
     | .exponential rate _ => rate
     | .linearWarmup _ peak _ => peak
     | .cosine base _ _ _ => base
@@ -199,6 +211,8 @@ def Schedule.rate : Schedule → Nat → Float
       else
         let decayCount := stepIndex / stepSize
         baseLr * (Float.pow decayFactor (Float.ofNat decayCount))
+  | .multiStep baseLr milestones decayFactor, stepIndex =>
+      baseLr * (Float.pow decayFactor (Float.ofNat (milestones.countP (· ≤ stepIndex))))
   | .exponential baseLr decayFactor, stepIndex =>
       baseLr * (Float.pow decayFactor (Float.ofNat stepIndex))
   | .linearWarmup startLr peakLr warmupSteps, stepIndex =>

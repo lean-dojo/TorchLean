@@ -18,6 +18,7 @@ from ``torchlean.jaxpr`` when they run, which avoids an import cycle.
 
 from __future__ import annotations
 
+import collections
 from typing import Any, Callable
 
 import jax
@@ -351,12 +352,86 @@ def references(function: Callable[..., Any], *examples: Any) -> dict[str, Any]:
     The examples and the output leaves are taken as JAX arrays (``canonical``), so a NumPy float64
     leaf is the float32 value the trace computes when 64-bit mode is off. An output whose element
     type or shape differs from its traced output's is rejected with ``Unsupported``.
+
+    JAX's pytrees sort the keys of a dictionary, so ``canonical`` and the trace see a dictionary
+    argument in key order. When an argument holds a dictionary whose insertion order differs, the
+    function is also called on the arguments in their original order, and a function whose result
+    depends on that order is rejected with ``Unsupported``: its trace computes something else than
+    the call it was captured from.
     """
     from .jaxpr import canonical
 
+    arguments = list(examples)
     examples = canonical(examples)
     result = function(*examples)
+    check_dictionary_order(function, arguments, result)
     return reference_outputs(jax.make_jaxpr(function)(*examples), examples, result)
+
+
+def check_dictionary_order(function: Any, arguments: list[Any], result: Any,
+                           leaf: Callable[[Any], Any] | None = None) -> None:
+    """Reject ``function`` with ``Unsupported`` when ``arguments`` hold a dictionary that JAX's
+    pytrees sort (a ``dict`` or a ``defaultdict``, in any pytree container) whose insertion order
+    is not its sorted key order, and ``function`` called on them in their insertion order gives
+    other output words than ``result``, its output on the arguments as the pytrees order them,
+    which is what a trace computes. ``leaf`` maps each leaf for that call (default: ``jnp.asarray``,
+    as ``canonical`` does). ``references`` and the JAX path of ``torchlean.verify`` and
+    ``torchlean.export`` call it before they record a trace."""
+    import jax.numpy as jnp
+    from .jaxpr import Unsupported, canonical, encode
+
+    if not any(_reorders(value) for value in arguments):
+        return
+    convert = leaf or jnp.asarray
+    ordered = [_in_order(value, convert) for value in arguments]
+    original = canonical(jax.tree.leaves(function(*ordered)))
+    if [encode(v) for v in original] != [encode(v) for v in canonical(jax.tree.leaves(result))]:
+        raise Unsupported("the function depends on the insertion order of a dictionary "
+                          "argument, which JAX's pytrees sort, so its trace computes a "
+                          "different result")
+
+
+def _sorted_by_pytrees(value: Any) -> bool:
+    """Whether JAX's pytrees flatten ``value`` in sorted key order: a ``dict`` or a
+    ``defaultdict`` (an ``OrderedDict`` keeps its order)."""
+    return type(value) in (dict, collections.defaultdict)
+
+
+def _children(value: Any) -> tuple[list[Any], Any] | None:
+    """The children of a pytree node and its tree definition, or ``None`` at a leaf."""
+    children, definition = jax.tree_util.tree_flatten(value, is_leaf=lambda x: x is not value)
+    if definition.num_nodes == 1 and definition.num_leaves == 1:
+        return None
+    return children, definition
+
+
+def _in_order(value: Any, leaf: Callable[[Any], Any]) -> Any:
+    """``value`` with ``leaf`` applied to every leaf, each dictionary that the pytrees sort kept in
+    its insertion order, and every other container rebuilt by its pytree definition."""
+    if _sorted_by_pytrees(value):
+        items = {key: _in_order(item, leaf) for key, item in value.items()}
+        if type(value) is dict:
+            return items
+        return collections.defaultdict(value.default_factory, items)
+    node = _children(value)
+    if node is None:
+        return leaf(value)
+    children, definition = node
+    return jax.tree_util.tree_unflatten(definition, [_in_order(c, leaf) for c in children])
+
+
+def _reorders(value: Any) -> bool:
+    """Whether ``value`` holds, in any pytree container, a dictionary that the pytrees sort whose
+    insertion order is not its sorted key order."""
+    if _sorted_by_pytrees(value):
+        keys = list(value)
+        try:
+            unsorted = keys != sorted(keys)
+        except TypeError:
+            unsorted = True
+        return unsorted or any(_reorders(item) for item in value.values())
+    node = _children(value)
+    return node is not None and any(_reorders(child) for child in node[0])
 
 
 def reference_outputs(closed: Any, examples: list[Any], result: Any) -> dict[str, Any]:

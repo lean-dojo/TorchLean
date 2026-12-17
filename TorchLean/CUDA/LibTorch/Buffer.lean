@@ -413,6 +413,20 @@ allocator's retry policy. The host array and existing device buffers remain owne
 opaque ofFloatArrayIO (a : @& FloatArray) (dtype : DType := .float32) : IO Buffer
 
 /--
+Copy the binary32 values of a host `Array Float32` into a fresh device buffer in the requested
+dtype, with the words of `ofFloatArrayIO` of the values widened to binary64 (`Float32.toFloat`),
+read from the array's boxes directly instead of from such a `FloatArray`: a binary32 or binary64
+buffer holds every value exactly, a signaling NaN quieted as the widening quiets it, and another
+dtype rounds each value once (the words are those of the widened upload in the default
+floating-point environment). Inside a replay region the upload is staged at each replay from the
+array the call is given, except that for a binary32 buffer a replay given the same array as the one
+its staging holds reuses the staged words (Lean changes an array in place only while it has one
+reference, and the replay holds one).
+-/
+@[never_extract, extern "torchlean_cuda_buffer_of_binary32_array_io"]
+opaque ofBinary32ArrayIO (a : @& Array Float32) (dtype : DType := .float32) : IO Buffer
+
+/--
 A device buffer with the values of a host constant in the requested dtype, through the device
 cache of constants: the first call with an array uploads it as `ofFloatArrayIO` does, and a later
 call with the same array, or with an array of the same values, returns a new handle on the same
@@ -421,7 +435,8 @@ array (so its address names its values) and drops the least recently used entrie
 beyond 256 MiB of device memory, except that it always keeps its newest entry. A dropped entry is
 uploaded again at its next call.
 Inside a replay region (`LibTorch.Replay`) every call is a plain upload, which each replay fills
-from its own array. No native operation writes into a buffer it is given, so the handles that share
+from its own array (a staging that copies words is filled again only for another array). No native
+operation writes into a buffer it is given, so the handles that share
 a tensor never see another's writes, and releasing one leaves the others valid. For data that does
 not change between calls (`Ops.const`), not for inputs that change every step.
 -/
@@ -433,7 +448,8 @@ A device buffer of a Boolean mask in the requested dtype, `1` for `true` and `0`
 row-major order of `mask` (the storage array of a `Tensor Bool`, `Tensor.toArray`), through the
 device cache of `ofConstantIO`: the same array, or an array of the same entries, reuses its device
 buffer while its entry is cached.
-Inside a replay region every call is a plain upload that each replay fills from its own array.
+Inside a replay region every call is a plain upload that each replay fills from its own array, as
+`ofConstantIO` describes.
 -/
 @[never_extract, extern "torchlean_cuda_buffer_of_mask"]
 opaque ofMask (mask : @& Array Bool) (dtype : DType := .float32) : Buffer

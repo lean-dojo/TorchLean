@@ -665,7 +665,9 @@ def encode(value: Any) -> dict[str, Any]:
 
 def canonical(values: Sequence[Any]) -> list[Any]:
     """The values with every pytree leaf as a JAX array (``jnp.asarray``): the values a traced call
-    computes on. A container keeps its structure.
+    computes on. A container keeps its structure, except that a dictionary comes back in sorted
+    key order, as JAX's pytrees flatten it (``references`` rejects a function that depends on the
+    order).
 
     With 64-bit mode off, JAX converts a float64, int64 or uint64 array to its 32-bit type (an
     integer modulo ``2 ** 32``), and with it on it keeps the array. A capture traces, serializes

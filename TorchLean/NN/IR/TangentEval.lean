@@ -37,10 +37,12 @@ These are the theorems `rule_add`, ... `rule_reciprocal`, `rule_mulDivJet`, `rul
 `rule_mulDivTangent` read their one node, of `3 * 2 ^ (k + 1)` and of twelve inputs, by
 `Node.eval_replicate`. They do not cover the remaining arms of the table. `div` appends up to five
 nodes, `mulDiv` one `mulDivTangent` node and `mulDivTangent` without `State.jets` or checked
-arithmetic up to nine nodes, and none has a theorem. Some build constants (`fill`), which
-`Graph.eval` reads from the extended payload: `div`, `square`, `tanh`, `sigmoid`, `silu`, `relu`,
-`select`, `linear`, and `mulDiv`, `mulDivTangent` and `mulDivJet` for a zero tangent. Others carry
-erased operators (`matmul`, the movement and reduction arms, `scale`, `cat`). At `exp`, `tanh`,
+arithmetic up to nine nodes, and none has a theorem. Some build constants: `div`, `square`,
+`tanh`, `sigmoid`, `silu`, `relu`, `select`, and `mulDiv`, `mulDivTangent` and `mulDivJet` for a
+zero tangent, as a scalar of the extended payload broadcast to the operand's shape (`State.fill`),
+and `linear` and `conv` their zero parameters as constants of the extended payload
+(`State.constant`). Others carry erased operators (`matmul`, the movement and reduction arms,
+`scale`, `cat`). At `exp`, `tanh`,
 `sigmoid` and `silu` the program differs from `jvp?`, as it reads the node's rounded value
 (`y * du` against `Context.expMul u du` at `exp`), and at `mulDivTangent` without the `mulDivJet 2`
 node four rounded terms against one `Context.mulDivTangentJVP`. At `div` with an infinite dividend

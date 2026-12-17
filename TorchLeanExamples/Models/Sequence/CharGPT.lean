@@ -365,6 +365,10 @@ def main (args : List String) : IO UInt32 := do
         exact Fin.elim0 unknownTokenId
       letI : NeZero vocabularySize := ⟨hVocabularySize⟩
       do
+        -- The loop below steps a session itself, one minibatch per update, so it takes no replay
+        -- flags and no accumulation.
+        CLI.Training.RunOptions.requireNoReplay exeName train.training.toRunOptions
+        CLI.Training.RunOptions.requireNoAccumulation exeName train.training.toRunOptions
         let batchSize := train.training.batchSize
         let contextLength := train.contextLength
         let config := modelConfig contextLength vocabularySize modelWidth attentionHeads

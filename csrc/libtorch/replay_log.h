@@ -174,13 +174,18 @@ struct Slot {
 };
 
 // A host array a call uploads: the graph copies `staging`, which each replay fills. The array is a
-// `FloatArray`, or, with `naturals`, a Lean `Array` of small naturals or Booleans (index vectors
-// and masks, `upload_naturals`).
+// `FloatArray`, a Lean `Array` of small naturals or Booleans (index vectors and masks,
+// `upload_naturals`) or a Lean `Array` of boxed binary32 values (`upload_binary32`), as `kind`
+// says. `staged` is the array whose words `staging` holds, for a staging that copies words
+// (`exact_staging`): a replay given that same array again does not fill `staging` again. Lean
+// changes an array in place only while it has one reference, and `staged` is one, so the same
+// array has the same entries.
 struct Upload {
   ScalarType dtype = kFloat;
   size_t count = 0;
   std::optional<Tensor> staging;
-  bool naturals = false;
+  HostKind kind = HostKind::floats;
+  Owned staged;
 };
 
 struct Call {

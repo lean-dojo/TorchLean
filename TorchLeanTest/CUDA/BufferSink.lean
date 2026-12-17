@@ -55,7 +55,7 @@ def apply (update : Session.BufferUpdate α) : IO Unit :=
 the last sample, in order. It fails if a parameter or buffer changed while the sink was set, or if
 no update reached the sink. -/
 def deferredRun (context : StepContext α δ paramShapes inputShapes dataInputShapes)
-    (batch : Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes))
     (streamBase : ℕ) (wantLoss : Bool) : IO (Option (Tensor α [])) := do
   let updates ← IO.mkRef #[]
   BatchStep.stepWith context do

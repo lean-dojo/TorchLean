@@ -45,11 +45,23 @@ jobs:
             _out/blueprint/html-multi
             home_page/importgraph/index.html
             home_page/graphs/dependency-audit.json
-          key: GeneratedDocs-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: GeneratedDocs-v1-${{ runner.os }}-
+          # The key is the Lean sources, toolchain and manifests, so a push that changes any of them
+          # rebuilds the API documentation, the guide and the graphs. Pull requests reuse the latest.
+          key: GeneratedDocs-v2-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.lean', 'lake-manifest.json', 'home_page/blueprint/lakefile.*', 'home_page/blueprint/lake-manifest.json', '**/*.lean') }}
+          restore-keys: GeneratedDocs-v2-${{ runner.os }}-
+
+      - name: Decide whether to rebuild the Lean documentation
+        id: plan
+        run: |
+          if [[ "${{ inputs.rebuild_lean_docs }}" == "true" ]] ||
+             [[ "${{ github.event_name }}" != "pull_request" && "${{ steps.generated_docs.outputs.cache-hit }}" != "true" ]]; then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore published documentation if the cache expired
-        if: ${{ !inputs.rebuild_lean_docs && steps.generated_docs.outputs.cache-matched-key == '' }}
+        if: ${{ steps.plan.outputs.rebuild != 'true' && steps.generated_docs.outputs.cache-matched-key == '' }}
         run: |
           curl --fail --silent --show-error --location --retry 3 \
             https://lean-dojo.github.io/TorchLean/generated-docs.tar.gz \
@@ -59,7 +71,7 @@ jobs:
             home_page/importgraph/index.html home_page/graphs/dependency-audit.json
 
       - name: Free runner disk space
-        if: inputs.rebuild_lean_docs
+        if: steps.plan.outputs.rebuild == 'true'
         run: |
           df -h
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
@@ -80,30 +92,30 @@ jobs:
           free -h
 
       - name: Install elan
-        if: inputs.rebuild_lean_docs
+        if: steps.plan.outputs.rebuild == 'true'
         run: |
           curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Get Mathlib cache
-        if: inputs.rebuild_lean_docs
+        if: steps.plan.outputs.rebuild == 'true'
         run: |
           scripts/lake.sh -Kcuda=false exe cache get || true
           rm -f ~/.cache/mathlib/*.ltar || true
 
       - name: Build project API documentation
-        if: inputs.rebuild_lean_docs
+        if: steps.plan.outputs.rebuild == 'true'
         run: scripts/docs/build_site.sh api
 
       - name: Build Verso guide from `home_page/blueprint`
-        if: inputs.rebuild_lean_docs
+        if: steps.plan.outputs.rebuild == 'true'
         run: |
           TORCHLEAN_PACKAGE_ROOT="$PWD/home_page/blueprint" scripts/lake.sh exe cache get || true
           rm -f ~/.cache/mathlib/*.ltar || true
           scripts/docs/build_site.sh guide
 
       - name: Build dependency graphs
-        if: inputs.rebuild_lean_docs
+        if: steps.plan.outputs.rebuild == 'true'
         run: scripts/docs/build_site.sh graphs
 
       - name: Bundle dependencies
@@ -127,7 +139,7 @@ jobs:
         run: scripts/docs/build_site.sh links
 
       - name: Save regenerated documentation
-        if: inputs.rebuild_lean_docs
+        if: steps.plan.outputs.rebuild == 'true'
         uses: actions/cache/save@v4
         with:
           path: |

@@ -18,10 +18,10 @@ The public `trained.verify` operation, `Trainer.TrainedModel.verify`, and the co
 result's lowered model goes to `Verification.forLowered`, which checks the center and radius,
 encloses the requested ball in a box of the model's scalar type, runs the chosen algorithm, reads
 the output box into binary64 with its lower endpoints rounded down and its upper endpoints up
-(`EndpointRead`), and returns it as a validated `Verification.Report`. `alphaCROWN` runs directed
-CROWN, and the report names `crown`, the algorithm that ran. Directed CROWN's backward sweep
-relaxes ReLU and the products linearly (`CROWN.Op.outputBoxCROWN?`), and it discharges the
-coefficient at a sigmoid or tanh against the activation's interval box.
+(`EndpointRead`), and returns it as a validated `Verification.Report`. A request for `alphaCROWN`
+is rejected with an error, because its forward pass needs an exact context. Directed CROWN's
+backward sweep relaxes ReLU and the products linearly (`CROWN.Op.outputBoxCROWN?`), and it
+discharges the coefficient at a sigmoid or tanh against the activation's interval box.
 
 At host `Float` and binary32, which have no `LawfulBoundOps` instance, no theorem says the bounds
 enclose the recorded verifier graph. Native slices and selections copy source entries unchanged,
@@ -102,9 +102,9 @@ The bounds are computed on the lowered model's graph of registered operators
 (`IR.LoweredGraph`, `CROWN.Op`), so applying them to the source model needs a
 separate correspondence argument. Every input node of the graph must have the shape of `center`: a
 center of another shape is rejected even when it has as many entries, so reading it flat needs an
-explicit reshape. The report names the algorithm that ran: alpha-CROWN reassociates scalar
-arithmetic, which needs the exact algebra `LawfulContext α` this generic entry point does not
-ask for, so `alphaCROWN` runs directed CROWN and the report says `crown`.
+explicit reshape. A request for `alphaCROWN` throws a user error: alpha-CROWN reassociates scalar
+arithmetic, which needs the exact algebra `LawfulContext α` this generic entry point does not ask
+for, and running another algorithm in its place would change the request silently.
 -/
 def forLowered {σ : Shape} {α : Type}
     [TorchLean.Storage α] [Context α]
@@ -132,13 +132,17 @@ def forLowered {σ : Shape} {α : Type}
       | .ibp =>
           IO.ofExcept (CROWN.BoundRun.outputBox imported.graph
             (CROWN.Op.IntervalTable.ibp imported.graph imported.payload inputBox).boxes)
-      | .crown | .alphaCROWN =>
+      | .crown =>
           IO.ofExcept (CROWN.Op.outputBoxCROWN? imported.graph imported.payload inputBox)
+      | .alphaCROWN =>
+          throw <| IO.userError <|
+            "alpha-CROWN needs an exact context (`LawfulContext α`), which `trained.verify` " ++
+            "does not have: use `(algorithm := .crown)`, or call " ++
+            "`CROWN.Op.outputBoxAlphaCROWN?` at an exact scalar"
 
-    let ran : Algorithm := if algorithm == .alphaCROWN then .crown else algorithm
     IO.ofExcept <| Report.fromBounds radius (readBounds outputBox)
       (property := property)
-      (algorithm := ran)
+      (algorithm := algorithm)
 
 end Verification
 

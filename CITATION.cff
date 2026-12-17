@@ -4,7 +4,7 @@ title: "TorchLean"
 abstract: >-
   TorchLean is a Lean 4 library for shape-checked tensor computation, neural-network training,
   graph import and transformation, numerical verification, and proofs about machine-learning
-  programs. It provides CPU execution, CUDA backends, automatic differentiation, configurable
+  programs. It provides CPU execution, GPU backends for CUDA and AMD ROCm, automatic differentiation, configurable
   floating-point semantics, and verification tools within one formal system.
 authors:
   - family-names: "George"
@@ -33,6 +33,7 @@ keywords:
   - "formal verification"
   - "floating-point arithmetic"
   - "CUDA"
+  - "ROCm"
 preferred-citation:
   type: article
   title: "TorchLean: Formalizing Neural Networks in Lean"

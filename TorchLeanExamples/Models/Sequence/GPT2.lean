@@ -339,7 +339,10 @@ def trainAndDecode (runtime : Session.Config) (corpus : String)
       samplesPerStep := options.training.accumulate
       cudaMemorySampleEvery := options.training.cudaMemorySampleEvery
       loadCheckpoint? := options.checkpoint.loadCheckpoint?
-      saveCheckpoint? := options.checkpoint.saveCheckpoint? }
+      saveCheckpoint? := options.checkpoint.saveCheckpoint?
+      saveInitial? := options.training.replay.saveInit?
+      batchOrder? := options.training.replay.batchOrder?
+      stepLog? := options.training.replay.metricsOut? }
   trained.printSummary
   let lossBefore := trained.report.loss.before
   let lossAfter := trained.report.loss.after
@@ -360,7 +363,7 @@ def trainAndDecode (runtime : Session.Config) (corpus : String)
     interactiveLoop (fun input => trained.predict input) options
   Text.writeGenerationLog
     options.training.logDestination
-      "GPT-2 byte prompt training" options.training.steps lossBefore lossAfter
+      "GPT-2 byte prompt training" trained.report.steps lossBefore lossAfter
     options.generation generated
     #[Training.deviceNote runtime,
       s!"windows={options.windows}",

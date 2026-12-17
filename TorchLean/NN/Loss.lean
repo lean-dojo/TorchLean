@@ -373,6 +373,23 @@ def crossEntropy {α : Type} [TorchLean.Storage α] [Context α]
         (.crossEntropy (s := s) ⟨dim, bounds.proof⟩ reduction .logits) (logits, weights, ())
 
 /--
+The target probability of class `k` for a sample of class `label` under label smoothing `ε`, in
+binary64. By default the uniform form of Szegedy et al. ("Rethinking the Inception Architecture
+for Computer Vision", CVPR 2016, Sec. 7), `(1 - ε) * δ + ε / classes` with `δ` the one-hot entry,
+which `ε = 0` leaves the one-hot target exactly; `crossEntropy` against these weights
+(`ClassTarget.weights`) is the loss of `torch.nn.functional.cross_entropy(logits, label,
+label_smoothing=ε)`. With `spreadOverOthers` the target is `1 - ε` at the label and
+`ε / (classes - 1)` at every other class, the form of the `LabelSmoothingCrossEntropyLoss` of the
+ViT-CIFAR recipe (omihub777/ViT-CIFAR, `criterions.py`).
+-/
+def smoothedTarget (classes : Nat) (smoothing : Float) (label k : Nat)
+    (spreadOverOthers : Bool := false) : Float :=
+  if spreadOverOthers then
+    if k == label then 1 - smoothing else smoothing / (classes - 1).toFloat
+  else
+    (1 - smoothing) * (if k == label then 1 else 0) + smoothing / classes.toFloat
+
+/--
 Binary cross-entropy with logits, `torch.nn.functional.binary_cross_entropy_with_logits`: the
 elementwise `Op.binaryCrossEntropyWithLogits`, `y * softplus(-x) + (1-y) * softplus(x)` with a
 term of zero weight dropped, then `reduction`. A correct infinite logit costs zero, at `x = +∞,

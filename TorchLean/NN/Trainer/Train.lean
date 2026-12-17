@@ -7,6 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Trainer.Memory
+public import TorchLean.NN.Trainer.StepLog
+public import TorchLean.NN.Data.Loader
 public import TorchLean.NN.Trainer.Session
 public import TorchLean.NN.Profiler.Run
 
@@ -20,14 +22,18 @@ Prediction, dataset training, checkpoint restoration, stream training and altern
 Each of them opens a `Session`. Training and restoration return a snapshot of its final state, and
 prediction leaves the session's parameters unchanged. A program that needs a different training
 loop opens the session itself with `trainer.open`. Two loops run on an open session:
-`Session.Samples.runSteps` cycles batches of a dataset bound to it (`Session.bind`) and hands the
-logged losses to an observer, and `Session.fullBatch` takes full-batch steps and returns the mean
-loss before and after them.
+`Session.Samples.runSteps` cycles batches of a dataset bound to it (`Session.bind`), or takes them
+from a batch-order file, and hands the logged losses to an observer, and `Session.fullBatch` takes
+full-batch steps and returns the mean loss before and after them.
 
 Every loop here ends each iteration with `Profiler.step`, as a PyTorch loop calls `prof.step()`, so
 a `Profiler.run` around any of them records the steps its schedule selects. Their work outside the
 steps runs in profiler phases: `bind` (materializing the dataset), `eval` (mean losses, probes and
 evaluation callbacks), `checkpoint` and `log`.
+
+`Trainer.train` and `Trainer.trainStream` honour the replay options of `TrainOptions`: the state
+before the first update (`saveInitial?`), the minibatches of a batch-order file (`batchOrder?`) and
+a per-update log (`stepLog?`, a `Trainer.StepLog`).
 -/
 
 @[expose] public section
@@ -92,33 +98,51 @@ Run the requested number of optimizer updates on the samples of a dataset bound 
 (`Session.bind`).
 
 Batches of `samplesPerStep` samples cycle through them from the first, so
-`samplesPerStep := samples.size` steps on all of them every time. A step whose loss is logged
-reads it back and passes it to `observe` with the number of completed steps, which by default
-prints `step k: loss=…`; every other step updates without a host readback. CUDA allocator state is
-sampled at the configured cadence.
+`samplesPerStep := samples.size` steps on all of them every time. With `options.batchOrder?` the
+batch of update `i` is the `i`-th group of the file instead (`Data.readBatchOrder`, an index
+outside the samples is an error) and the run takes `min options.steps groups` updates. A step whose
+loss is logged reads it back and passes it to `observe` with the number of completed steps, which
+by default prints `step k: loss=…`; every other step updates without a host readback, unless
+`around?` is given: then every update reads its loss back and runs as `around step update`, `step`
+counting from zero (a `Trainer.StepLog.update` times and logs it). CUDA allocator state is sampled
+at the configured cadence. The result is the number of updates taken, `0` without samples.
 -/
 def Session.Samples.runSteps {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
     {trainer : TorchLean.Trainer σ τ target indices} {β : Type}
     [ToString β] (samples : Session.Samples trainer β) (options : TrainOptions)
-    (observe : Nat → β → IO Unit := fun step loss => IO.println s!"step {step}: loss={loss}") :
-    IO Unit := do
+    (observe : Nat → β → IO Unit := fun step loss => IO.println s!"step {step}: loss={loss}")
+    (around? : Option (Nat → IO β → IO β) := none) :
+    IO Nat := do
   let runtime := trainer.runtime.toConfig
-  let watchEvery := Memory.cadence runtime options.steps options.cudaMemorySampleEvery
-  let mut memorySample? ← Memory.sample runtime watchEvery options.steps 0 none
+  let order? ← options.batchOrder?.mapM (Data.readBatchOrder · options.samplesPerStep)
+  let steps := order?.elim options.steps (min options.steps ·.size)
+  let watchEvery := Memory.cadence runtime steps options.cudaMemorySampleEvery
+  let mut memorySample? ← Memory.sample runtime watchEvery steps 0 none
   unless samples.size == 0 do
     let cursorRef ← IO.mkRef 0
     let indices : Data.SampleStream (Fin samples.size) := ⟨samples.size, id⟩
-    for stepIndex in [0:options.steps] do
-      let batch ←
-        nextCyclicBatch "Trainer.train" indices cursorRef options.samplesPerStep
+    for stepIndex in [0:steps] do
+      let batch ← match order? with
+        | some order => order[stepIndex]!.mapM fun i =>
+            if h : i < samples.size then pure (⟨i, h⟩ : Fin samples.size) else
+              throw <| IO.userError <|
+                s!"Trainer.train: batch-order index {i} is outside the {samples.size} samples"
+        | none => nextCyclicBatch "Trainer.train" indices cursorRef options.samplesPerStep
       let completedSteps := stepIndex + 1
-      if Trainer.isReportStep options.logEvery completedSteps then
-        observe completedSteps (← samples.step batch (loss := true))
-      else
-        samples.step batch
+      let reportDue := Trainer.isReportStep options.logEvery completedSteps
+      match around? with
+      | some around =>
+          let loss ← around stepIndex (samples.step batch (loss := true))
+          if reportDue then observe completedSteps loss
+      | none =>
+          if reportDue then
+            observe completedSteps (← samples.step batch (loss := true))
+          else
+            samples.step batch
       memorySample? ←
-        Memory.sample runtime watchEvery options.steps completedSteps memorySample?
+        Memory.sample runtime watchEvery steps completedSteps memorySample?
       Profiler.step
+  pure (if samples.size == 0 then 0 else steps)
 
 /--
 Take `steps` optimizer steps on `samples`, each on all of them (`Samples.runSteps` of `samples`
@@ -149,12 +173,12 @@ def Session.fullBatch {σ τ : Shape} {target : autograd.Model.Target} {indices 
   if trainingLoss then
     let first ← IO.mkRef (none : Option Float)
     let last ← IO.mkRef (0 : Float)
-    bound.runSteps { options with logEvery := 1 } fun _ loss => do
+    discard <| bound.runSteps { options with logEvery := 1 } fun _ loss => do
       if (← first.get).isNone then first.set (some loss)
       last.set loss
     return ((← first.get).getD 0, ← last.get)
   let before ← bound.meanLoss
-  bound.runSteps options
+  discard <| bound.runSteps options
   pure (before, ← bound.meanLoss)
 
 /-- A trainer's settings as experiment config entries, each key prefixed with `name`. -/
@@ -274,6 +298,7 @@ def train {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat
     throw <| IO.userError
       "Trainer.train: no training samples; check the dataset and batch size (including drop_last)"
   phase "checkpoint" (Session.loadCheckpoint session trainOptions.loadCheckpoint?)
+  phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveInitial?)
   IO.println s!"dataset size = {samples.size}"
   let measure (label : String) : IO Float := phase "eval" do
     if trainOptions.reportLoss then
@@ -284,13 +309,17 @@ def train {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat
       pure (0.0 / 0.0)
   let before ← measure "before"
   phase "eval" (Session.printProbes session probes "predictions before training")
-  samples.runSteps trainOptions
+  let stepLog? ← trainOptions.stepLog?.mapM (StepLog.open ·)
+  let taken ← samples.runSteps trainOptions (around? := stepLog?.map fun log step update =>
+    log.update step update)
   let after ← measure "after"
+  if let some log := stepLog? then
+    log.finish "Trainer.train" taken [("loss_before", before), ("loss_after", after)]
   phase "eval" (Session.printProbes session probes "predictions after training")
   phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveCheckpoint?)
   let result ← session.finish { before, after }
   phase "log" <| writeExperimentLog (configEntries trainer) trainOptions
-    ((Trainer.MetricHistory.single "loss").push 0 #[before] |>.push trainOptions.steps #[after])
+    ((Trainer.MetricHistory.single "loss").push 0 #[before] |>.push taken #[after])
   pure result
 
 /--
@@ -330,7 +359,9 @@ Generated-data examples use this when there is no fixed `Dataset` to hand to `tr
 `options` replaces the trainer's `Session.Config` fields except the seed, and the trainer keeps its
 optimizer and arithmetic. The evaluation curve is measured on `evalSample` every `curveEvery`
 updates (about 50 points over the run when it is `0`), and `onEval` receives the completed step
-count, a label and a prediction function at every curve point.
+count, a label and a prediction function at every curve point. Update `i` trains on the samples
+`sampleAt (i * samplesPerStep + k)`, or with `batchOrder?` on `sampleAt` of the indices of the
+file's `i`-th group, and the run then takes `min steps groups` updates.
 
 Example:
 ```lean
@@ -369,25 +400,36 @@ def trainStream {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
   let phase {β : Type} (name : String) (action : IO β) : IO β :=
     Profiler.stage .phase name runtime.isCUDA action
   phase "checkpoint" (Session.loadCheckpoint session trainOptions.loadCheckpoint?)
+  phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveInitial?)
+  let order? ← trainOptions.batchOrder?.mapM (Data.readBatchOrder · trainOptions.samplesPerStep)
+  let stepLog? ← trainOptions.stepLog?.mapM (StepLog.open ·)
   let lossBefore ← phase "eval" (session.loss evalSample)
   let mut curve := (Trainer.MetricHistory.single "loss").push 0 #[lossBefore]
   phase "eval" (onEval 0 "before training" session.predict)
   let mut currentLoss := lossBefore
-  let steps := trainOptions.steps
+  let steps := order?.elim trainOptions.steps (min trainOptions.steps ·.size)
   let every : Nat := if curveEvery = 0 then Nat.max 1 (steps / 50) else curveEvery
   let watchEvery := Memory.cadence runtime steps trainOptions.cudaMemorySampleEvery
   let mut memorySample? ← Memory.sample runtime watchEvery steps 0 none
   for stepIndex in [0:steps] do
     let mut batch : Array (target.Sample Float σ indices) := #[]
     for offset in [0:trainOptions.samplesPerStep] do
-      batch := batch.push (sampleAt (stepIndex * trainOptions.samplesPerStep + offset))
+      let index := match order? with
+        | some order => (order[stepIndex]!)[offset]!
+        | none => stepIndex * trainOptions.samplesPerStep + offset
+      batch := batch.push (sampleAt index)
     let completedSteps := stepIndex + 1
     let logDue := Trainer.isReportStep trainOptions.logEvery completedSteps
-    if logDue then
-      let stepLoss ← session.step (batch := true) batch (loss := true)
-      IO.println s!"step {completedSteps}: loss={stepLoss}"
-    else
-      session.step (batch := true) batch
+    match stepLog? with
+    | some log =>
+        let stepLoss ← log.update stepIndex (session.step (batch := true) batch (loss := true))
+        if logDue then IO.println s!"step {completedSteps}: loss={stepLoss}"
+    | none =>
+        if logDue then
+          let stepLoss ← session.step (batch := true) batch (loss := true)
+          IO.println s!"step {completedSteps}: loss={stepLoss}"
+        else
+          session.step (batch := true) batch
     memorySample? ← Memory.sample runtime watchEvery steps completedSteps memorySample?
     if completedSteps < steps && Trainer.isReportStep every completedSteps then
       currentLoss ← phase "eval" (session.loss evalSample)
@@ -398,6 +440,9 @@ def trainStream {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
     currentLoss ← phase "eval" (session.loss evalSample)
     curve := curve.push steps #[currentLoss]
   phase "eval" (onEval steps "after training" session.predict)
+  if let some log := stepLog? then
+    log.finish "Trainer.trainStream" steps
+      [("loss_before", lossBefore), ("loss_after", currentLoss)]
   phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveCheckpoint?)
   let trained ← session.finish { before := lossBefore, after := currentLoss }
   phase "log" (writeExperimentLog (configEntries configured) trainOptions curve)
@@ -409,8 +454,9 @@ Train two supervised models from coupled `Float` streams, alternating their upda
 Step `i` updates the first model on `firstSampleAt i`, then the second once per sample in
 `secondSamplesAt i`. `evalTotal predictFirst predictSecond` computes the recorded curve from the
 two prediction functions alone, and both trained results report that value as their before and
-after losses. `samplesPerStep` must be `1`, checkpoint paths are rejected, and both trainers must
-use the same arithmetic.
+after losses. `samplesPerStep` must be `1`, checkpoint paths and the replay options (an initial
+state, a batch order, a per-update log) are rejected, and both trainers must use the same
+arithmetic.
 
 Each model trains on its own loss, which is never differentiated through the other model, so an
 adversarial generator loss cannot be expressed.
@@ -432,11 +478,17 @@ def trainAlternating {σ₁ τ₁ σ₂ τ₂ : Shape}
     throw <| IO.userError <|
       "Trainer.trainAlternating: samplesPerStep must be 1; " ++
         "each callback already defines one model's update stream"
-  match trainOptions.loadCheckpoint?, trainOptions.saveCheckpoint? with
-  | none, none => pure ()
-  | _, _ =>
+  match trainOptions.loadCheckpoint?, trainOptions.saveCheckpoint?, trainOptions.saveInitial? with
+  | none, none, none => pure ()
+  | _, _, _ =>
       throw <| IO.userError
         "Trainer.trainAlternating: one checkpoint path cannot represent two model states"
+  match trainOptions.batchOrder?, trainOptions.stepLog? with
+  | none, none => pure ()
+  | _, _ =>
+      throw <| IO.userError <|
+        "Trainer.trainAlternating: a batch order and a per-update log describe one model's " ++
+          "updates; each callback defines its model's own stream"
   let firstConfigured : TorchLean.Trainer σ₁ τ₁ :=
     { first with
       runtime := { first.runtime with toConfig := { options with seed := first.runtime.seed } } }

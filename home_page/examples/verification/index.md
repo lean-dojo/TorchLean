@@ -171,8 +171,8 @@ def crownOutput (imported : IR.LoweredGraph α) : IO (FlatBox α) :=
 
 The result is another `FlatBox` for the output node, and it need not improve on IBP. The forward
 α-CROWN pass `TorchLean.CROWN.Op.outputBoxAlphaCROWN?` on `imported.graph` runs at an ordered field
-whose context is exact (`LawfulContext α`), and the verification API's `alphaCROWN` algorithm,
-which does not ask for one, runs `outputBoxCROWN?` at every scalar. When the intermediate objects
+whose context is exact (`LawfulContext α`). The verification API does not ask for one, so it
+rejects a request for `alphaCROWN` with an error. When the intermediate objects
 are needed, `TorchLean.CROWN.Op.crownBoxes` on `imported.graph` returns the box of every node from
 full CROWN, and `TorchLean.CROWN.Op.runCROWN` on `imported.graph` returns nodewise affine bounds,
 not only the output box.

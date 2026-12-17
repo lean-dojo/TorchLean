@@ -135,7 +135,7 @@ def checkLargeBatchMeanAt {α : Type} [Storage α] [Context α]
   let some step := trainer.step?
     | throw <| IO.userError "CUDA trainer omitted its training step"
   let some mean ← step (.native (.entrywise (optim.SGD.rule rate)))
-      (Array.replicate 10 (.nil, .nil)) true
+      (Array.replicate 10 (.values .nil, .nil)) true
     | throw <| IO.userError "CUDA trainer omitted requested batch loss"
   let magnitude ← TensorTransfer.toFloat large
   let actualMean ← TensorTransfer.toFloat mean.item
@@ -157,7 +157,7 @@ def checkUnreachedParameters : IO Unit := do
   let optimizers : Array (optim.Native Float) :=
     #[.entrywise (optim.SGD.rule 0.1), .entrywise (optim.MomentumSGD.rule 0.1 0.9),
       .entrywise (optim.Adagrad.rule 0.1 1e-10), .entrywise (optim.RMSprop.rule 0.1 0.99 1e-8),
-      .entrywise (optim.Adadelta.rule 1 0.9 1e-6), .adam 0.1 0.9 0.999 1e-8,
+      .entrywise (optim.Adadelta.rule 1 0.9 1e-6), .adam 0.1 0.9 0.999 1e-8 none,
       .adamW 0.1 0.5 0.9 0.999 1e-8]
   for optimizer in optimizers do
     for samples in #[1, 3] do
@@ -177,7 +177,7 @@ def checkUnreachedParameters : IO Unit := do
         throw <| IO.userError "CUDA dense gradients of unreached parameters are not +0"
       let some step := trainer.step?
         | throw <| IO.userError "CUDA trainer omitted its own step"
-      let _ ← step (.native optimizer) (Array.replicate samples (.nil, .nil)) false
+      let _ ← step (.native optimizer) (Array.replicate samples (.values .nil, .nil)) false
       let .cons used (.cons unused (.cons detached .nil)) ← trainer.getState
       unless used.item.isFinite && !isClose used.item 2.0 do
         throw <| IO.userError s!"CUDA native step did not move the used parameter: {used.item}"
@@ -215,7 +215,7 @@ def checkRunningMeanBits : IO Unit := do
   let some step := trainer.step?
     | throw <| IO.userError "CUDA trainer omitted its training step"
   let batch := samples.map fun x =>
-    ((.cons (Tensor.scalar x.toFloat32) .nil : TensorPack Float32 [[]]),
+    (.values (.cons (Tensor.scalar x.toFloat32) .nil : TensorPack Float32 [[]]),
       (.nil : TensorPack Float32 []))
   discard <| step (.native (.entrywise (optim.SGD.rule 1))) batch false
   let .cons parameter .nil ← trainer.getState
@@ -599,6 +599,81 @@ def checkAdamSpec : IO Unit := do
     checkAdamSpecAt wordBFloat16 (bfloat 1) (bfloat 0.9) (bfloat 0.95) (bfloat 1e-2)
       (decay.map bfloat) 0 (bfloat 0.5) #[some 0xbf7a, some 0xbffb, some 0xc03c, some 0xc07a]
 
+/-- The parameter words after each of `steps` steps of `optim.TensorOptimizer.adam` with torch's
+coupled weight decay `decay` (`optim.TensorOptimizer.withWeightDecay`) from `start` at a constant
+`gradient`, `none` at a NaN. -/
+def coupledRuleWords {α : Type} [Storage α] [Context α] [DecidableRel ((· > ·) : α → α → Prop)]
+    (word : α → Option UInt64) (lr beta1 beta2 epsilon decay start gradient : α) (steps : Nat) :
+    Array (Option UInt64) :=
+  let optimizer : optim.TensorOptimizer α :=
+    (optim.TensorOptimizer.adam { lr, betas := (beta1, beta2), eps := epsilon }).withWeightDecay
+      (some decay)
+  let parameters : Tensor α [] := Tensor.scalar start
+  Id.run do
+    let mut current : optim.Step α [] (optimizer.State []) :=
+      { state := optimizer.init parameters, parameters }
+    let mut out := #[]
+    for _ in [0:steps] do
+      current := optimizer.step current (Tensor.scalar gradient)
+      out := out.push (word current.parameters.item)
+    return out
+
+/-- Over `torch.size` steps of CUDA Adam with the coupled weight decay `1/2` (`adamStepCUDA` at
+`coupledWeightDecay := some 0.5`), from the parameter `1` at the gradient `1`, learning rate `0.1`,
+betas `(0.9, 0.999)` and epsilon `1e-8`, every parameter word is the host update's
+(`coupledRuleWords`) and within `tolerance` units in the last place of `torch`'s, the words of
+`torch.optim.Adam(weight_decay=0.5)` at the same settings. Every parameter stays positive, so units
+in the last place are differences of words. -/
+def checkCoupledAdamAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
+    [DecidableRel ((· > ·) : α → α → Prop)] (word : α → Option UInt64)
+    (lr beta1 beta2 epsilon decay one : α) (torch : Array UInt64) (tolerance : Nat) :
+    IO Unit := do
+  let rule := coupledRuleWords word lr beta1 beta2 epsilon decay one one torch.size
+  let parameter ← Param.create (Tensor.scalar one)
+  let session ← Session.create (α := α) { backend := .maintained cuda }
+  let config ← IO.mkRef (none : Option CUDAAdamConfig)
+  let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
+  let distance (a b : UInt64) : Nat := if a ≤ b then (b - a).toNat else (a - b).toNat
+  let mut distances : Array Nat := #[]
+  try
+    for index in [0:torch.size] do
+      session.resetTape
+      discard <| session.use parameter
+      let buffer ← TensorTransfer.toSomeBuffer (Tensor.scalar one : Tensor α [])
+      let empty : LibTorch.Tape.SparseGradMap := Std.HashMap.emptyWithCapacity
+      let gradients := empty.insert 0 buffer
+      withSparseGrads gradients fun gradients =>
+        session.adamStepCUDA config state lr beta1 beta2 epsilon gradients
+          (coupledWeightDecay := some decay)
+      syncToHost parameter
+      let some device := word (← Param.getHostValue parameter).item
+        | throw <| IO.userError s!"CUDA coupled Adam step {index + 1}: NaN"
+      let some host := rule[index]!
+        | throw <| IO.userError s!"coupled Adam host step {index + 1}: NaN"
+      distances := distances.push (distance device torch[index]!)
+      unless device == host && distance device torch[index]! ≤ tolerance do
+        throw <| IO.userError
+          s!"CUDA coupled Adam step {index + 1}: device {device}, host {host}, \
+            torch {torch[index]!}"
+    IO.println s!"  CUDA Adam with coupled weight decay: the host update's words, and \
+      {distances.toList} units in the last place from torch.optim.Adam's"
+  finally
+    session.resetTape
+    releaseAdam (← state.get)
+
+/-- CUDA Adam with torch's coupled weight decay follows `torch.optim.Adam(weight_decay=0.5)` and
+the host update (`checkCoupledAdamAt`), with the words of PyTorch 2.13.0 on the CPU
+(`torch.optim.Adam(..., weight_decay=0.5, foreach=False)`): equal to them in binary64, and within
+32 units in the last place in binary32 (measured: 0, 5, 17 and 22), where torch forms the bias
+corrections and the step size in Python's binary64 and TorchLean rounds the powers in the
+parameter's format (`CUDAAdamConfig.nextPower`). Decoupled weight decay at the same `λ` moves the
+binary32 parameter by 838,860 units at the first step (`0.85` against `0.9`). -/
+def checkCoupledAdam : IO Unit := do
+  checkCoupledAdamAt (α := Float32) word32 0.1 0.9 0.999 1e-8 0.5 1
+    #[0x3f666666, 0x3f4cd388, 0x3f334c34, 0x3f19d578] 32
+  checkCoupledAdamAt (α := Float) word64 0.1 0.9 0.999 1e-8 0.5 1
+    #[0x3feccccccd286d0c, 0x3fe99a70fec3a4a2, 0x3fe66986840f45aa, 0x3fe33aaf048bff66] 0
+
 /-- Run every check of this file. -/
 def run : IO Unit := do
   IO.println "=== CUDA trainer coverage ==="
@@ -615,6 +690,7 @@ def run : IO Unit := do
   checkAdamEpsilon
   checkAdamCheckpointEpsilon
   checkAdamSpec
+  checkCoupledAdam
   checkSnapshot
   checkDQNHuber
 

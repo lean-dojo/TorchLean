@@ -77,7 +77,7 @@ def stepWith (context : StepContext α δ paramShapes inputShapes dataInputShape
 
 /-- The trainer's own step, written again from its parts. -/
 def rebuiltRun (context : StepContext α δ paramShapes inputShapes dataInputShapes)
-    (batch : Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes))
     (streamBase : ℕ) (wantLoss : Bool) : IO (Option (Tensor α [])) :=
   stepWith context <| meanOf batch.size fun k => do
     let some (inputs, data) := batch[k]? | throw <| IO.userError "no such sample"
@@ -110,7 +110,7 @@ recorded on that session, and its gradient and loss are copied back before the m
 sample order. `seen` gets the number of steps the state has counted. -/
 def secondRun (device : UInt32) (seen : IO.Ref ℕ) (state : SecondDeviceState α paramShapes)
     (context : StepContext α δ paramShapes inputShapes dataInputShapes)
-    (batch : Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes))
     (streamBase : ℕ) (wantLoss : Bool) : IO (Option (Tensor α [])) := do
   let home ← currentDevice
   stepWith context do
@@ -158,7 +158,7 @@ otherwise runs the trainer's step. `counter` gets the reader of that counter. -/
 def run.checkDrawingRecord.drawing.step (counter : IO.Ref (IO ℕ)) (fail : IO.Ref Bool)
     (state : SecondDeviceState α paramShapes)
     (context : StepContext α δ paramShapes inputShapes dataInputShapes)
-    (batch : Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes))
     (streamBase : ℕ) (wantLoss : Bool) : IO (Option (Tensor α [])) := do
   counter.set state.session.rngCounter.get
   uploadParameters context.parameters
@@ -208,6 +208,40 @@ def run.checkDrawingRecord : IO Unit := do
   unless (← (← counter.get)) == 0 do
     throw <| IO.userError "a step put back by a save around it left the random counter of its own \
       session advanced"
+
+/-- Binary64 samples (`Trainer.Runner.Batch.binary64`) train a binary32 runner on CUDA to the
+words of the same samples cast to binary32 first (`TensorTransfer.float32OfFloat`): every loss and
+the parameters after three steps, with the inputs uploaded from their binary64 values
+(`Session.inputBinary64`), and under bfloat16 mixed precision, where they are converted to binary32
+first. The inputs and targets are `Steps.batch` scaled by `1 + 2^-8 + 2^-30` and the targets moved
+by `0.1`, so that neither binary32 nor bfloat16 holds them and rounding once to bfloat16 differs
+from rounding through binary32 (`1 + 2^-8 + 2^-30` itself: `1` through binary32, `1 + 2^-7`
+directly). -/
+def run.checkBinary64Batch : IO Unit := do
+  let scale : Float := 1 + Float.scaleB 1 (-8) + Float.scaleB 1 (-30)
+  for mixed in [none, some Precision.bfloat16] do
+    -- The reproducible matrix product supports binary32 and binary64 only.
+    let trainer := Trainer.create Steps.mlp
+      { backend := .maintained .cuda, seed := 3, deterministic := true
+        reproducibleMatmul := mixed.isNone, mixed, optimizer := optim.adam { lr := 0.01 } }
+    let readings (binary64 : Bool) : IO (Array UInt32 × Array UInt64) := do
+      let runner ← Trainer.Runner.instantiate trainer.model trainer.objective
+        trainer.runtime.toConfig (α := Float32)
+      let stepper ← runner.stepper trainer.runtime.optimizer
+      let mut losses := #[]
+      for b in [0:3] do
+        let samples := (Steps.batch b).map fun sample =>
+          { input := sample.input.map (· * scale), target := sample.target.map (· * scale + 0.1) }
+        let loss ← stepper.stepBatch (loss := true) <| if binary64 then .binary64 samples
+          else .samples <| samples.map fun sample =>
+            { input := TensorTransfer.float32OfFloat sample.input
+              target := TensorTransfer.float32OfFloat sample.target }
+        losses := losses.push loss.toBits
+      let state ← runner.state
+      pure (losses, TensorPack.bits (state.map TensorTransfer.floatOfFloat32))
+    unless (← readings true) == (← readings false) do
+      throw <| IO.userError s!"binary64 samples train a binary32 runner (mixed {repr mixed}) to \
+        other words than the same samples cast first"
 
 /-- Train two steps of `Steps.mlp` with `step`; the parameter bits and the last loss. -/
 def train (optimizer : optim.Config) (step : BatchStep) : IO (Array UInt64 × UInt64) := do
@@ -261,7 +295,7 @@ which either differs. -/
 private def run.checkSteps.comparedRun (device : UInt32) (found : IO.Ref (Option String))
     (state : SecondDeviceState α paramShapes)
     (context : StepContext α δ paramShapes inputShapes dataInputShapes)
-    (batch : Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes))
     (streamBase : ℕ) (wantLoss : Bool) : IO (Option (Tensor α [])) := do
   let home ← currentDevice
   let update ← state.steps.modifyGet fun n => (n + 1, n + 1)
@@ -427,5 +461,8 @@ def checkCheckpoints : IO Unit := do
   IO.println "  a step's settings in run checkpoints, a step whose checkpoint or reset fails: ok"
   run.checkDrawingRecord
   IO.println "  the random counter of a step's own session, after the step fails or is put back: ok"
+  run.checkBinary64Batch
+  IO.println "  binary64 samples give the losses and parameters of the samples cast to binary32 \
+    first, also under mixed precision: ok"
 
 end TorchLeanTest.CUDA.BatchStep

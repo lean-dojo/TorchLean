@@ -54,6 +54,8 @@ requirement, so the interoperability cases whose packages it lacks and every CUD
 
 ## What each directory checks
 
+- `CLI/`: `Recipe.lean` checks that the recipe flags of `CLI.Training.RecipeOptions` parse into
+  their optimizer, schedule and smoothed targets, and that bad values are refused.
 - `CUDA/`: the LibTorch CUDA kernels and runtime against the CPU tape, the host's scalar
   operations or the bits of a specification: softmax, attention, elementwise operators, gather,
   scatter and embedding, the selective scan, the real FFT, the deterministic sum, convolutions as
@@ -100,7 +102,22 @@ requirement, so the interoperability cases whose packages it lacks and every CUD
   (`Harness/Runtime.lean`).
 - `Init/`: `Seed.lean` checks that concurrent draws from the global seed stream take each seed
   once.
-- `Interop/`: the checked-in MLP, CNN and transformer weights against PyTorch's recorded outputs
+- `Interop/`: L-BFGS against `torch.optim.LBFGS` from the same start (`LBFGS.lean`): Rosenbrock's
+  function word for word over eight steps with and without the line search, and a least-squares
+  MLP through `nn.ObjectiveModule.lbfgs`, also after ten steps of Adam, with PyTorch's evaluation
+  and iteration counts and within 16 times the distance from PyTorch of PyTorch's own runs from
+  the start moved by one ulp, for as long as those stay within a relative `1e-5`, on the CPU and,
+  as a check of `CUDA/Suite.lean`, on CUDA. Training-recipe pieces against PyTorch in binary64
+  (`Recipe.lean`): SGD, momentum SGD and Adam with coupled weight decay against `torch.optim.SGD`
+  and `torch.optim.Adam` at `weight_decay=0.1` over twenty steps of a quadratic, within a
+  relative `32 · 2⁻⁵²` (8.5 · 2⁻⁵² at most, measured), and without it the words of the plain
+  update; `Schedule.multiStep` against
+  `MultiStepLR`; `Loss.smoothedTarget`'s label smoothing, in torch's form and ViT-CIFAR's, against
+  `torch.nn.functional.cross_entropy(label_smoothing=ε)` and ViT-CIFAR's loss; and
+  `Schedule.warmupCosine` against the rates of PyTorch's `SequentialLR` of `LinearLR` and
+  `CosineAnnealingLR`. The numbers of `Trainer.StepLog`'s files, read back by CPython's `json`
+  with their binary64 bits (`StepLog.lean`). The
+  checked-in MLP, CNN and transformer weights against PyTorch's recorded outputs
   (`PyTorchRoundtrip.lean`), the JSON naturals of artifacts, certificates and rollouts
   (`RL.lean`), ONNX models through `torchlean.onnx`, one of them trained as an imported layer
   (`ONNX.lean`), and safetensors files and Hugging Face checkpoints read and written by the
@@ -173,7 +190,9 @@ requirement, so the interoperability cases whose packages it lacks and every CUD
   PPO's loss, with the clip on and off, against the gradient written out on the host, with the
   derivatives in the old log-probabilities zero where the clip binds, and that of AlphaZero's loss
   against central differences of the loss written out on the host; and the CUDA tape against the
-  CPU tape.
+  CPU tape. `OffPolicy.lean` checks that `RL.OffPolicy.train` restarts episodes from its `reset`
+  function, evaluates from its `evaluationStarts` and calls `onStep` after each update, and that
+  agents save their parameters.
 - `Tape/`: `BufferPlan.lean` checks that a configured scalar refuses a native device dtype.
 - `Tensor/`: `Elementary.lean` against 400-digit mpmath, CPython's `cmath` and numpy,
   `Elementwise.lean` against IEEE 754-2019, Python's `%` and `jax.lax.sign`, `EinopsLexer.lean`

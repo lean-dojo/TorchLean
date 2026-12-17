@@ -67,6 +67,23 @@ public import TorchLeanExamples.Interop.PyTorch.Roundtrip
 public import TorchLeanExamples.Interop.JAX
 public import TorchLeanExamples.Interop.Imported
 public import TorchLeanExamples.Interop.Safetensors
+public import TorchLeanExamples.Bench.Classify
+public import TorchLeanExamples.Bench.FrozenLake
+public import TorchLeanExamples.Bench.CharGPT
+public import TorchLeanExamples.Bench.CharCNN
+public import TorchLeanExamples.Bench.BurgersPINN
+public import TorchLeanExamples.Bench.Image
+public import TorchLeanExamples.Bench.Logits
+public import TorchLeanExamples.Bench.Flow
+public import TorchLeanExamples.Bench.FNO
+public import TorchLeanExamples.Bench.ResNet20
+public import TorchLeanExamples.Bench.GAT
+public import TorchLeanExamples.Bench.PPO
+public import TorchLeanExamples.Bench.Pendulum
+public import TorchLeanExamples.Bench.Gemm
+public import TorchLeanExamples.Bench.HeldOut
+public import TorchLeanExamples.Bench.Step.Speed
+public import TorchLeanExamples.Bench.Step.Wide
 
 /-!
 # TorchLean Example Runner
@@ -294,6 +311,55 @@ def commandGroups : List CommandGroup :=
             TorchLeanExamples.Tree.Bench.main (offersDeviceChoice := true)
         , statusCommand "reveal_order" "reveal the order a kernel adds in from its outputs"
             TorchLeanExamples.Reveal.Order.main
+        ] }
+  , { title := "Benchmarks under the paired-training protocol"
+      commands :=
+        [ statusCommand "bench_mlp" "train a 784-256-256-10 MLP on MNIST or Fashion-MNIST"
+            TorchLeanExamples.Bench.Classify.mainMLP (offersDeviceChoice := true)
+        , statusCommand "bench_lenet5" "train LeNet-5 on MNIST or Fashion-MNIST"
+            TorchLeanExamples.Bench.Classify.mainLeNet5 (offersDeviceChoice := true)
+        , statusCommand "bench_frozenlake" "run value iteration on Gymnasium's FrozenLake table"
+            TorchLeanExamples.Bench.FrozenLake.main
+        , statusCommand "bench_gpt" "train Karpathy's character GPT on tiny Shakespeare"
+            TorchLeanExamples.Bench.CharGPT.main (offersDeviceChoice := true)
+        , statusCommand "bench_charcnn" "train Zhang et al.'s character CNN on AG News"
+            TorchLeanExamples.Bench.CharCNN.main (offersDeviceChoice := true)
+        , statusCommand "bench_pinn" "train Raissi et al.'s Burgers PINN (Adam, then L-BFGS)"
+            TorchLeanExamples.Bench.BurgersPINN.main (offersDeviceChoice := true)
+        , statusCommand "bench_vgg11" "train VGG-11 on CIFAR-10"
+            TorchLeanExamples.Bench.Image.mainVGG11 (offersDeviceChoice := true)
+        , statusCommand "bench_vit" "train a ViT of 4 x 4 patches on CIFAR-10"
+            TorchLeanExamples.Bench.Image.mainViT (offersDeviceChoice := true)
+        , statusCommand "bench_cifar_mlp" "train a 3072-1024-1024-10 MLP on CIFAR-10"
+            TorchLeanExamples.Bench.Image.mainCIFARMLP (offersDeviceChoice := true)
+        , statusCommand "bench_cifar_cnn" "train a three-stage CNN on CIFAR-10"
+            TorchLeanExamples.Bench.Image.mainCIFARCNN (offersDeviceChoice := true)
+        , statusCommand "bench_logits" "compare a classifier's logits across minibatch sizes"
+            TorchLeanExamples.Bench.Logits.main (offersDeviceChoice := true)
+        , statusCommand "bench_autoencoder" "train a dense autoencoder on MNIST"
+            TorchLeanExamples.Bench.Image.mainAutoencoder (offersDeviceChoice := true)
+        , statusCommand "bench_realnvp" "fit RealNVP to a two-dimensional density"
+            TorchLeanExamples.Bench.Flow.main (offersDeviceChoice := true)
+        , statusCommand "bench_fno" "train Li et al.'s FNO on Burgers' equation"
+            TorchLeanExamples.Bench.FNO.main (offersDeviceChoice := true)
+        , statusCommand "bench_resnet20" "train He et al.'s ResNet-20 on CIFAR-10"
+            TorchLeanExamples.Bench.ResNet20.main (offersDeviceChoice := true)
+        , statusCommand "bench_gat" "train Velickovic et al.'s GAT on Cora"
+            TorchLeanExamples.Bench.GAT.main (offersDeviceChoice := true)
+        , statusCommand "bench_ppo" "train PPO on Gymnasium's CartPole-v1 under the protocol"
+            TorchLeanExamples.Bench.PPO.main (offersDeviceChoice := true)
+        , statusCommand "bench_sac" "train SAC on Pendulum-v1 at rl-baselines3-zoo's settings"
+            (TorchLeanExamples.Bench.Pendulum.main .sac) (offersDeviceChoice := true)
+        , statusCommand "bench_td3" "train TD3 on Pendulum-v1 at rl-baselines3-zoo's settings"
+            (TorchLeanExamples.Bench.Pendulum.main .td3) (offersDeviceChoice := true)
+        , statusCommand "bench_gemm" "time the reproducible matrix product and compare its bits"
+            TorchLeanExamples.Bench.Gemm.main
+        , statusCommand "bench_step" "time one training step of five architectures on CUDA"
+            TorchLeanExamples.Bench.Step.Speed.main
+        , statusCommand "bench_wide" "time the seven models of the cross-framework comparison"
+            TorchLeanExamples.Bench.Step.Wide.main
+        , statusCommand "bench_heldout" "train twelve architectures written on the public API"
+            TorchLeanExamples.Bench.HeldOut.main
         ] }
   , { title := "Profiling"
       commands :=

@@ -10,6 +10,9 @@ public import TorchLeanTest.Harness
 public import TorchLeanTest.Verification.CertificatePreconditions
 public import TorchLeanTest.Floats.DirectedConversion
 public import TorchLeanTest.Interop.IRPyTorch
+public import TorchLeanTest.Interop.LBFGS
+public import TorchLeanTest.Interop.Recipe
+public import TorchLeanTest.Interop.StepLog
 public import TorchLeanTest.Interop.PyTorchRoundtrip
 public import TorchLeanTest.Interop.RL
 public import TorchLeanTest.CUDA.SessionRefIdentity
@@ -23,8 +26,11 @@ public import TorchLeanTest.Floats.HalfPrecision
 `run` calls the float runtime checks against outside references: the readers of certificate JSON,
 the native binary32 conversion, the modules `PyTorch.emit` writes run in PyTorch, binary16 and
 bfloat16 against FloatLib, the PyTorch state dicts against PyTorch's recorded outputs, the JSON
-naturals of artifacts, certificates and rollouts, session references, the ONNX bridge, and
-safetensors files and Hugging Face models against PyTorch, JAX and transformers. They run on the
+naturals of artifacts, certificates and rollouts, session references, L-BFGS against
+`torch.optim.LBFGS`, coupled weight decay, the multi-step and warm-up cosine schedules and label
+smoothing against PyTorch, the per-update log against CPython's JSON reader, the ONNX bridge, and
+safetensors files and Hugging Face models against
+PyTorch, JAX and transformers. They run on the
 host, and `run` gives the session-reference checks that `CUDA.SessionRefIdentity.run` gives
 as its CUDA checks: those on CUDA, and with LibTorch the host one as well.
 -/
@@ -48,6 +54,9 @@ def run : IO (List (IO Unit)) := do
   timed "PyTorchRoundtrip.run" PyTorchRoundtrip.run
   timed "RL.run" RL.run
   let onCUDA ← timed "CUDA.SessionRefIdentity.run" CUDA.SessionRefIdentity.run
+  timed "LBFGS.run" LBFGS.run
+  timed "Recipe.run" Recipe.run
+  timed "StepLog.run" StepLog.run
   timed "ONNX.run" ONNX.run
   timed "Safetensors.run" Safetensors.run
   pure onCUDA

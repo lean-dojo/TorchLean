@@ -14,7 +14,8 @@ public import TorchLean.NN.Trainer.Scheduler
 
 Probes and per-call options for the trainer API. A `Probe` names an input whose prediction is
 printed before and after training, and `TrainOptions` holds the step count, gradient accumulation,
-schedule, logging, memory-sampling and checkpoint settings of one training call. Command-line
+schedule, logging, memory-sampling, checkpoint and replay settings (the initial state, a batch-order
+file and a per-update log) of one training call. Command-line
 parsing lives in `TorchLean.NN.CLI.Trainer`, which keeps process flags out of these records.
 -/
 
@@ -106,6 +107,20 @@ structure TrainOptions where
   loadCheckpoint? : Option System.FilePath := none
   /-- Optional model-state checkpoint written after training. -/
   saveCheckpoint? : Option System.FilePath := none
+  /-- Optional model-state checkpoint written before the first update (after `loadCheckpoint?`),
+  so that another framework can start from the same parameters. -/
+  saveInitial? : Option System.FilePath := none
+  /--
+  Optional batch-order file (`Data.readBatchOrder`, `samplesPerStep` sample indices per update).
+  Update `i` then trains on the samples of the file's `i`-th group in place of the next cyclic
+  group, and the run takes `min steps groups` updates, so two frameworks that read the file draw
+  the same minibatches.
+  -/
+  batchOrder? : Option System.FilePath := none
+  /-- Optional directory of a per-update log (`Trainer.StepLog`): every update then reads its loss
+  back and appends it, with its binary64 bits, to `log.jsonl`, and `result.json` gets the losses
+  before and after training and the median update time. -/
+  stepLog? : Option System.FilePath := none
   /--
   Measure and print the evaluation-mode mean loss over the whole dataset before and after
   training. Each measurement is a forward pass over every sample, so a large streamed dataset may

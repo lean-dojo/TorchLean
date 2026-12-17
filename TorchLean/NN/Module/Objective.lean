@@ -167,7 +167,7 @@ def tryStep {α β : Type} [Storage α] [Storage β]
     {stateShapes inputShapes dataInputShapes : List Shape}
     (m : nn.ObjectiveModule α β stateShapes inputShapes dataInputShapes)
     (opt : optim.Optimizer α stateShapes) (st : opt.State)
-    (batch : Array (TensorPack α inputShapes × TensorPack β dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TensorPack β dataInputShapes))
     (readLoss : Bool) : IO (Option (opt.State × Option (Tensor α []))) := do
   match m.step?, opt.native? st with
   | none, _ => pure none
@@ -188,7 +188,7 @@ def stepNative {α β : Type} [Storage α] [Storage β]
     {stateShapes inputShapes dataInputShapes : List Shape}
     (m : nn.ObjectiveModule α β stateShapes inputShapes dataInputShapes)
     (kernel : optim.Native α)
-    (batch : Array (TensorPack α inputShapes × TensorPack β dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TensorPack β dataInputShapes))
     (readLoss : Bool) : IO (Option (Option (Tensor α []))) := do
   match m.step? with
   | none => pure none
@@ -224,7 +224,7 @@ def step {α β : Type} [Storage α] [Storage β]
   cases loss with
   | false =>
       exact do
-        match ← tryStep m opt st #[(xs, dataInputs)] false with
+        match ← tryStep m opt st #[(.values xs, dataInputs)] false with
         | some (st', _) => pure st'
         | none =>
           let restore ← m.saveStep
@@ -243,7 +243,7 @@ def step {α β : Type} [Storage α] [Storage β]
   | true =>
       exact do
         let restore ← m.saveStep
-        match ← tryStep m opt st #[(xs, dataInputs)] true with
+        match ← tryStep m opt st #[(.values xs, dataInputs)] true with
         | some (st', some lossValue) => pure (st', lossValue)
         | some (_, none) =>
           restore

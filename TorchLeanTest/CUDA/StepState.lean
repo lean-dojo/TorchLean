@@ -493,7 +493,7 @@ def checkLearningRateKernel : IO Unit := do
     optim.Adam.init lr 0.9 0.999 1e-8 (Tensor.zeros s)
   let adamKernel (a b : Float) : Option Float :=
     match adam.native? (.cons (adamState [2, 3] a) (.cons (adamState [3] b) .nil)) with
-    | some (.adam rate _ _ _) => some rate
+    | some (.adam rate _ _ _ none) => some rate
     | _ => none
   unless adamKernel 0.01 0.01 == some 0.01 && adamKernel 0.5 0.5 == some 0.5 &&
       adamKernel 0.01 0.5 == none do

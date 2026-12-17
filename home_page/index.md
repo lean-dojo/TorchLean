@@ -42,8 +42,8 @@ description: "Tensor programming, machine learning and scientific computing in L
   works on its own, without any neural network.
 - **Machine Learning** We compose layers with `nn.Sequential![...]` and train the resulting model
   with SGD, Adam, AdamW, Muon, SOAP or any of the other optimizers we've implemented as pure
-  functions on tensors. On a GPU, every optimizer's update runs on the device. The library
-  includes MLPs, CNNs, ResNets, transformers such as BERT, T5 and ViT, encoder-decoder
+  functions on tensors, or with L-BFGS. On a GPU, every optimizer's update runs on the device. The
+  library includes MLPs, CNNs, ResNets, transformers such as BERT, T5 and ViT, encoder-decoder
   Transformers, VAEs, GANs, diffusion models, graph networks over edge lists (GCN, GraphSAGE and
   GAT), Fourier neural operators and DeepONets, classical
   models such as decision trees, SVMs and Gaussian mixtures, and
@@ -88,8 +88,9 @@ description: "Tensor programming, machine learning and scientific computing in L
   [importing StableHLO]({{ '/examples/jaxpr/#importing-stablehlo' | relative_url }}) and
   [PyTorch, JAX and StableHLO]({{ '/blueprint/PyTorch-JAX-and-StableHLO/' | relative_url }}).
 - **Numerical Analysis** We use [FloatLib](https://lean-dojo.github.io/FloatLib/) to run computations
-  in any IEEE binary format and prove bounds on rounding errors. For a
-  function written once over any scalar, `roundoff` proves its error bound in every IEEE format,
+  in any IEEE binary format and prove bounds on rounding errors. For a function written once over
+  any scalar from the operations it supports, `roundoff` proves an error bound in every IEEE
+  format for finite inputs and no overflow,
   and `#roundoff_check` puts that bound next to the actual error at chosen inputs. We make the reduction order explicit since floating-point addition isn't associative.
   We support left folds, pairwise trees, blocks, strided lanes and compositions of these.
   For each we prove coverage and depth bounds so we can apply the error bound for ordered sums.

@@ -511,7 +511,10 @@ bool capture(Region& r) {
   std::optional<Take> take;
   try {
     for (auto& slot : rec.slots) slot.tensor = device_tensor(slot.numel, slot.dtype, slot.device);
-    for (auto& upload : rec.uploads) upload.staging = pinned_tensor(upload.count, upload.dtype);
+    for (auto& upload : rec.uploads) {
+      upload.staging = pinned_tensor(upload.count, upload.dtype);
+      upload.staged = Owned();
+    }
     for (auto& constant : rec.constants)
       constant.staging = pinned_tensor(constant.count, constant.dtype);
     if (rec.guarded)
@@ -617,7 +620,10 @@ bool capture(Region& r) {
     const auto last = gpu::take_runtime_error();
     computed.clear();
     for (auto& slot : rec.slots) slot.tensor.reset();
-    for (auto& upload : rec.uploads) upload.staging.reset();
+    for (auto& upload : rec.uploads) {
+      upload.staging.reset();
+      upload.staged = Owned();
+    }
     for (auto& constant : rec.constants) constant.staging.reset();
     // Any other error, or a fault of a device, fails the region rather than the capture.
     gpu::status health = gpu::ok;

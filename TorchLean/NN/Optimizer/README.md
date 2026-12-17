@@ -3,7 +3,8 @@
 We write an optimizer step as a pure function so we can reason about the update independently of
 the training loop. `Update.lean` defines SGD, momentum SGD, AdaGrad, RMSProp, Adam, AdamW,
 Adadelta, GaLore-style projected SGD and Muon as pure functions on `Tensor α s`, and `SOAP.lean`
-defines SOAP. Each update returns the next state and parameters.
+defines SOAP. Each update returns the next state and parameters. `LBFGS.lean` defines L-BFGS,
+which evaluates its objective several times per step and so takes it as a closure.
 
 ## An example
 
@@ -34,6 +35,37 @@ parameter of a model. SGD, momentum SGD, AdaGrad, RMSProp and Adadelta are each 
 step over the entrywise operations of `optim.Lanes`: their `update` is that step on host tensors,
 and on CUDA the trainer runs the same step on device buffers (`optim.Lanes.Rule`), with the state
 on the device. Adam, AdamW, Muon and SOAP have device steps of their own.
+
+SGD and Adam take torch's coupled weight decay (`weightDecay` of `optim.SGD.Options`,
+`coupledWeightDecay` of `optim.Adam.Options`, torch's `weight_decay`): every step reads the gradient
+`g + p * λ` of the parameter `p` (`optim.TensorOptimizer.withWeightDecay` on the host,
+`optim.Lanes.Rule.withWeightDecay` and `Session.adamStepCUDA` on the device). AdamW's decoupled
+decay is its own optimizer. ATen forms `g + p * λ` as one fused multiply-add and TorchLean rounds
+the product and the sum apart, so the words can differ from torch's in the last places (a relative
+`8.5 · 2⁻⁵²` at most over twenty steps of SGD, momentum SGD and Adam, measured against PyTorch 2.13
+by `TorchLeanTest/Interop/Recipe.lean`).
+
+L-BFGS (`LBFGS.lean`) is `torch.optim.LBFGS`: the same options and defaults (`optim.LBFGS.Config`,
+`lr = 1`, `maxIter = 20`, `historySize = 100`, `toleranceGrad = 1e-7`, `toleranceChange = 1e-9`),
+the same two-loop recursion and stopping tests, and with `lineSearch? := some .torch` the same
+strong Wolfe line search. `optim.LBFGS.step` is one call of torch's `step(closure)` for any scalar
+and any carrier of flat parameter vectors (`optim.LBFGS.Space`), with the objective as a closure
+(`optim.LBFGS.Objective`). `nn.ObjectiveModule.lbfgs` (`TorchLean/NN/Module/LBFGS.lean`) runs it on
+the trainable parameters of any objective module, on host tensors on the CPU and on device buffers
+on CUDA. It is not an `optim.Algorithm`, since the trainer's update takes one gradient per step.
+On Rosenbrock's function in binary64, with torch's closure written in the same operations, its
+losses and parameters over eight steps are the words of torch's, with and without the line search.
+On a small MLP, where the forward and backward passes round differently, the steps make torch's
+evaluation and iteration counts, and their distance from torch's iterates is within 16 times that
+of torch's own runs from a start one ulp away (4.4 times at most, measured on the CPU), for as long
+as those stay within a relative `1e-5` of torch's run (`TorchLeanTest/Interop/LBFGS.lean`).
+
+```lean
+-- L-BFGS with torch's strong Wolfe line search on an objective module's parameters.
+let run ← module.lbfgs { lineSearch? := some .torch }
+for _ in [0:100] do
+  let loss ← run.step inputs .nil
+```
 
 The proofs:
 

@@ -170,7 +170,7 @@ the trainer's optimizer updates the blocks, keeping their history in the trainer
 parameters read the new blocks from then on. -/
 def blocksRun (kept : BlocksState α)
     (context : StepContext α δ paramShapes inputShapes dataInputShapes)
-    (batch : Array (TorchLean.TensorPack α inputShapes × TorchLean.TensorPack δ dataInputShapes))
+    (batch : Array (ScalarTrainer.Inputs α inputShapes × TorchLean.TensorPack δ dataInputShapes))
     (streamBase : ℕ) (wantLoss : Bool) : IO (Option (Tensor α [])) :=
   tryFinally
     (do

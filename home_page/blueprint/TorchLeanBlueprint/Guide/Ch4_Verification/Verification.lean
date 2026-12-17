@@ -1164,7 +1164,7 @@ Import `TorchLean.Verify.Trainer` to use the `trained.verify` call of *Example: 
 Classifier*. The default method is `crown`, which runs directed CROWN, rounding coefficients and
 constants outward, and `ibp` runs interval bound propagation for comparison. The α-CROWN forward
 pass reassociates the scalar's own arithmetic, which needs an exact context the trainer doesn't ask
-for, so `alphaCROWN` also runs directed CROWN and its report names `CROWN`. To inspect graph nodes
+for, so a request for `alphaCROWN` raises an error that points to `crown`. To inspect graph nodes
 and intermediate bounds, import `TorchLean.Verify.CROWN.Arithmetic`.
 
 This verifier belongs to the ordinary binary32 training path. A session opened with

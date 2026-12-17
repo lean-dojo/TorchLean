@@ -34,7 +34,9 @@ as the compute dtype of a mixed-precision session, and each value then rounds on
 the scalar cannot honor fails before any data moves. With `constant := true` the native values go
 through the device cache of constants (`Buffer.ofConstantIO`), so a constant that a program makes
 again and again is uploaded once while its entry stays cached; the buffer's values are the same
-either way. -/
+either way in the default floating-point environment. Any other upload of a scalar stored as boxed
+binary32 values (`binary32Array?`) reads those boxes directly (`Buffer.ofBinary32ArrayIO`), without
+an intermediate `FloatArray`. -/
 def toSomeBuffer {α : Type} [Storage α] [TensorTransfer α] {s : Shape}
     (tensor : Tensor α s) (dtype? : Option LibTorch.DType := none) (constant : Bool := false) :
     IO LibTorch.SomeBuffer := do
@@ -42,12 +44,32 @@ def toSomeBuffer {α : Type} [Storage α] [TensorTransfer α] {s : Shape}
     | .encoded scalar format =>
         LibTorch.Buffer.ofEncodedIO (scalar.pack tensor) format scalar.precision.bytes.toUInt64
     | .native dtype =>
-        let values ← match TensorTransfer.toFloatArray? (α := α) with
-          | some flatten => pure (flatten tensor)
-          | none => pure ((← TensorTransfer.toFloatTensor tensor).to FloatArray)
-        if constant then LibTorch.Buffer.ofConstantIO values dtype
-        else LibTorch.Buffer.ofFloatArrayIO values dtype
+        match TensorTransfer.binary32Array? (α := α), constant with
+        | some boxed, false => LibTorch.Buffer.ofBinary32ArrayIO (boxed tensor) dtype
+        | _, _ =>
+          let values ← match TensorTransfer.toFloatArray? (α := α) with
+            | some flatten => pure (flatten tensor)
+            | none => pure ((← TensorTransfer.toFloatTensor tensor).to FloatArray)
+          if constant then LibTorch.Buffer.ofConstantIO values dtype
+          else LibTorch.Buffer.ofFloatArrayIO values dtype
   pure { shape := s, buffer := buffer }
+
+/-- Upload binary64 values as a tensor of `α`: the buffer of `toSomeBuffer` of their conversion
+(`ofFloatTensor`). For a scalar with `deferredInitial` and no dtype requested other than its own,
+the values go to the device as they are (`Buffer.ofFloatArrayIO`), each rounded once to the
+scalar's dtype, which `deferredInitial` states gives the same words in the default floating-point
+environment (the upload rounds under `HostFloatMode`, the conversion in the caller's environment),
+so no host tensor of `α` is made. Any other request, such as a mixed-precision compute dtype,
+converts first. -/
+def toSomeBufferOfBinary64 {α : Type} [Storage α] [TensorTransfer α] {s : Shape}
+    (values : Tensor Float s) (dtype? : Option LibTorch.DType := none) :
+    IO LibTorch.SomeBuffer := do
+  match TensorTransfer.deferredInitial (α := α), ← IO.ofExcept (bufferPlan α dtype?) with
+  | true, .native dtype =>
+      if TensorTransfer.dtype? (α := α) == some dtype then
+        return { shape := s, buffer := ← LibTorch.Buffer.ofFloatArrayIO values.buffer dtype }
+      toSomeBuffer (← TensorTransfer.ofFloatTensor (α := α) values) dtype?
+  | _, _ => toSomeBuffer (← TensorTransfer.ofFloatTensor (α := α) values) dtype?
 
 /-- Download a buffer as a tensor of shape `s`, checking its format or dtype and its length. A
 native buffer may hold a narrower dtype that embeds in the scalar's, as a mixed-precision tape

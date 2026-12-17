@@ -12,8 +12,9 @@ public import TorchLean.NN.Data.Source -- shake: keep
 # Typed Data Loaders
 
 Minibatch collation for manual training loops, with the batch size in the type. `collate` stacks
-an array of samples, `collateStream` batches a stream lazily, and a `Loader` yields one epoch at a
-time. Most applications build a `Data.Dataset` and call `trainer.train`.
+an array of samples, `collateStream` batches a stream lazily, a `Loader` yields one epoch at a
+time, and `readBatchOrder` reads the sample indices of every minibatch from a file. Most
+applications build a `Data.Dataset` and call `trainer.train`.
 -/
 
 @[expose] public section
@@ -157,6 +158,34 @@ def Loader.fromStream {α : Type} [TorchLean.Storage α]
     (batchSize : Nat) (shuffle : Bool := false) (seed : Nat := 0) :
     Loader α batchSize σ τ :=
   { samples, shuffle, seed }
+
+/--
+The minibatches of a batch-order file: `path` holds little-endian `uint32` sample indices,
+`batch` of them per minibatch, and the result is one array of `batch` indices per minibatch, in
+file order. A file whose size is not a whole number of minibatches is an error, and so, with
+`rows? := some n`, is an index of `n` or more, a sample the data do not have. Two frameworks that
+read one such file draw the same minibatches.
+-/
+def readBatchOrder (path : System.FilePath) (batch : Nat) (rows? : Option Nat := none) :
+    IO (Array (Array Nat)) := do
+  if batch = 0 then
+    throw <| IO.userError s!"{path}: a batch order needs a positive minibatch size"
+  let bytes ← IO.FS.readBinFile path
+  unless bytes.size % (4 * batch) == 0 do
+    throw <| IO.userError s!"{path}: {bytes.size} bytes is not a whole number of batches of {batch}"
+  -- Every word lies inside `bytes` (its size is a multiple of `4 * batch`), so `getD` never
+  -- falls back.
+  let byte (i : Nat) : Nat := (bytes[i]?.getD 0).toNat
+  let word (i : Nat) : Nat :=
+    byte (4 * i) + 256 * (byte (4 * i + 1) + 256 * (byte (4 * i + 2) + 256 * byte (4 * i + 3)))
+  let order := (Array.range (bytes.size / (4 * batch))).map fun s =>
+    (Array.range batch).map fun j => word (s * batch + j)
+  if let some rows := rows? then
+    for (indices, s) in order.zipIdx do
+      if let some i := indices.find? (· ≥ rows) then
+        throw <| IO.userError
+          s!"{path}: minibatch {s} holds sample {i}, past the {rows} samples of the data"
+  pure order
 
 end Data
 end TorchLean

@@ -17,6 +17,7 @@ public import TorchLean.NN.Optimizer.Constructor
 public import TorchLean.NN.Optimizer.GD
 public import TorchLean.NN.Optimizer.GD.Convergence
 public import TorchLean.NN.Optimizer.GD.StrongConvexity
+public import TorchLean.NN.Optimizer.LBFGS
 public import TorchLean.NN.Optimizer.Muon
 public import TorchLean.NN.Optimizer.Muon.Certificates
 public import TorchLean.NN.Optimizer.Muon.Equivariance
@@ -76,8 +77,9 @@ public import TorchLean.NN.RL.ValueLearning.Targets
 `#roundoff_coverage` runs `roundoff` on every public function of the modules under
 `TorchLean/NN/RL/` and `TorchLean/NN/Optimizer/` whose value is the scalar or a tensor, as
 `every` lists them (`moduleFunctions`): the losses, objectives, targets and backups of the
-reinforcement-learning algorithms and the steps of gradient descent. Each route is analyzed for the
-configured scalar of an arbitrary format, for native `Float32` and for the rounded reals
+reinforcement-learning algorithms, the steps of gradient descent and the scalar functions of
+L-BFGS's line search (`optim.LBFGS.cubicInterpolate`, `pyMax`, `pyMin`). Each route is analyzed
+for the configured scalar of an arbitrary format, for native `Float32` and for the rounded reals
 `Rounded .binary32`, so each theorem holds at every argument and shape. The functions of
 `TorchLean/NN/Loss/` return a computation on the tape (`m (Ref ...)`), so `every` finds none there.
 This module imports every module under the two roots, so that `every` sees each of their functions,

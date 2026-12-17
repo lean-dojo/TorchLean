@@ -63,6 +63,13 @@ Tensor softmax(const Tensor& ordinary, const Tensor& flags, const Tensor& weight
                const Tensor& gradient, const Tensor& value, const Tensor* multiplier,
                uint64_t batch, uint64_t rows, uint64_t keys, uint64_t width);
 
+// `Numeric.mulDiv a b c` at each entry of three binary32 or binary64 tensors of one size and dtype
+// in one kernel: the product of the two factors that keep the quotient in range, in ATen's
+// arithmetic, and the exact `a b / c` rounded once where an operation of it raised a range flag
+// and `a`, `b`, `c` are finite and `c` is nonzero; the entries equal those of `quotient` applied
+// to the ordinary product and the flags of the composite in `torchlean.cpp`.
+Tensor mul_div(const Tensor& a, const Tensor& b, const Tensor& c);
+
 // For each entry where `flags` (a Boolean tensor of the entries) is set, the exact `a b / c`
 // rounded once, and the entry of `ordinary` elsewhere; an entry keeps its ordinary value where an
 // operand is not finite or `c` is zero, and the zero rule is `contraction`'s.

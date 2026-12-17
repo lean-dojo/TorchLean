@@ -1200,6 +1200,69 @@ class JaxCapture(unittest.TestCase):
             np.testing.assert_allclose(got, np.asarray(want).reshape(-1), rtol=1e-6)
 
 
+@live(HAS_JAX, f"needs {JAX}")
+class JaxReference(unittest.TestCase):
+    """The reference outputs of a JAX capture against the plain Python call."""
+
+    def test_dictionary_order(self) -> None:
+        """JAX's pytrees sort a dictionary's keys, so for `{"z": 9, "a": 2}` the call
+        `next(iter(d.values())) + 1` returns 10 in Python and 3 under `jax.jit`. The reference
+        rejects such a function instead of recording 3 as the function's output, and keeps a
+        function that reads its dictionary by key."""
+        import jax
+        import jax.numpy as jnp
+        from torchlean import _jax_reference, jaxpr
+
+        d = {"z": jnp.array([9.0], jnp.float32), "a": jnp.array([2.0], jnp.float32)}
+
+        def first(d):
+            return next(iter(d.values())) + 1
+
+        self.assertEqual(float(first(d)[0]), 10.0)
+        self.assertEqual(float(jax.jit(first)(d)[0]), 3.0)
+        with self.assertRaises(jaxpr.Unsupported):
+            _jax_reference.references(first, d)
+        record = _jax_reference.references(lambda d: d["z"] * 2 + d["a"], d)
+        want = jaxpr.encode(jnp.array([20.0], jnp.float32))
+        self.assertEqual(record["reference_outputs"], [want])
+        # The public capture flattens the arguments before tracing, so it checks the order itself:
+        # `verify` reports the capture as unsupported instead of comparing the trace with itself.
+        import torchlean
+
+        with self.assertRaises(NotImplementedError):
+            torchlean._capture(first, (d,), "jax", ("compare",))
+        with self.assertRaises(NotImplementedError):
+            torchlean._capture(lambda x, d: x + next(iter(d.values())),
+                               (jnp.array([1.0], jnp.float32),), "jax", ("compare",),
+                               kwargs={"d": d})
+        # A dictionary inside a namedtuple is sorted too; static leaves stay as they are; the
+        # model the caller passed is not called (the check runs on a copy, as the trace does).
+        import collections
+
+        Box = collections.namedtuple("Box", "d")
+        with self.assertRaises(NotImplementedError):
+            torchlean._capture(lambda b: next(iter(b.d.values())) + 1, (Box(d),), "jax",
+                               ("compare",))
+
+        class Counting:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __call__(self, d, mode="sum"):
+                self.calls += 1
+                return d["z"] + d["a"] if mode == "sum" else d["z"]
+
+        model = Counting()
+        document = torchlean._capture(model, (d,), "jax", ("compare",), kwargs={"mode": "sum"})
+        self.assertIn("reference_outputs", document)
+        self.assertEqual(model.calls, 0)
+        if CHECKER.is_file():
+            report = torchlean.verify(first, d, frontend="jax", checks=("compare",),
+                                      checker=str(CHECKER))
+            self.assertFalse(report["ok"])
+            self.assertEqual([c["status"] for c in report["checks"]], ["unsupported"])
+
+
 @live(HAS_JAX and CHECKER.is_file(), f"needs {JAX} and the built verify executable")
 class StableHLOImport(unittest.TestCase):
     """`torchlean.stablehlo` on the modules of `scripts/checks/stablehlo/`, which JAX, PyTorch

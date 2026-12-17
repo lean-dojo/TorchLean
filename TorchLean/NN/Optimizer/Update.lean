@@ -315,6 +315,21 @@ structure optim.Lanes.Rule (α T : Type) where
   its gradient argument. -/
   step : optim.Lanes α T → (Fin slots → T) → T → T → (Fin slots → T) × T
 
+/-- `rule` with torch's coupled weight decay: at `decay = some λ` each step reads the gradient
+`g + p * λ` of the parameter `p` in place of `g`, as `torch.optim.SGD(weight_decay=λ)` does before
+its momentum, under the name `rule.name ++ " with weight decay"`; at `none` it is `rule`. -/
+def optim.Lanes.Rule.withWeightDecay {α T : Type} (decay : Option α)
+    (rule : optim.Lanes.Rule α T) : optim.Lanes.Rule α T :=
+  match decay with
+  | none => rule
+  | some coefficient =>
+    { name := rule.name ++ " with weight decay"
+      lr := rule.lr
+      slots := rule.slots
+      step lanes state parameters gradients :=
+        rule.step lanes state parameters
+          (lanes.add gradients (lanes.scale parameters coefficient)) }
+
 /-! ## SGD -/
 
 /--

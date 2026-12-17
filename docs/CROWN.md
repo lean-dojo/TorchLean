@@ -497,8 +497,7 @@ every verdict and the path it uses.
   ReLU slopes and phases, and bounds such a sum by its 0/1 fiber matrix (`Op.sumMatrix`). It
   reassociates the scalar's own arithmetic, so `Op.runAlphaCROWN` and `Op.outputBoxAlphaCROWN?` ask
   for an ordered field with the evidence `LawfulContext α`, which no rounded scalar has. The
-  verification API's `alphaCROWN` algorithm runs `Op.outputBoxCROWN?`, and its report records the
-  algorithm `crown`, printed `CROWN`.
+  verification API rejects a request for `alphaCROWN` with an error that names `crown`.
 - `Op/Backward.lean`, `Op/BackwardProduct.lean`: the backward pass of `Op/ExecCROWN.lean` at a
   scalar with lawful endpoint operations. The theorems hold at a supplied
   real point of the graph (`CROWN.Op.GraphPoint`) at which every operator node satisfies its real

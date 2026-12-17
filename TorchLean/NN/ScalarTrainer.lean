@@ -46,8 +46,9 @@ inductive optim.Native (α : Type) where
   RMSProp, Adadelta or any other) with its state tensors on the device, run by the step its host
   update runs. -/
   | entrywise (rule : optim.Lanes.Rule α LibTorch.Buffer)
-  /-- Adam with device-resident moments. -/
-  | adam (lr beta1 beta2 eps : α)
+  /-- Adam with device-resident moments; at `coupledWeightDecay = some λ` each step reads the
+  gradient `g + p * λ` of the parameter `p`, torch's coupled `weight_decay`. -/
+  | adam (lr beta1 beta2 eps : α) (coupledWeightDecay : Option α)
   /-- Adam with decoupled weight decay and device-resident moments. -/
   | adamW (lr weightDecay beta1 beta2 eps : α)
   /-- Muon (`optim.Muon.update` with `optim.Muon.NewtonSchulz.orthogonalizer newtonSchulz`) with
@@ -63,6 +64,35 @@ inductive ScalarTrainer.Update (α : Type) [Storage α] (paramShapes : List Shap
   /-- An optimizer without one: the gradient goes to the host, where `apply` updates the
   parameters. -/
   | host (apply : TensorPack α paramShapes → IO Unit)
+  /-- The caller's own use of the gradient on the device: `apply` gets the mean gradient of every
+  trainable parameter storage as a device buffer, in parameter order (one per first slot of a
+  storage, `ParamList.canonicalSlotIndices`, with the gradients of the slots that share it summed).
+  The buffers live only during the call, so `apply` copies what it keeps. It may set parameters
+  (`Param.setCUDAValue`) or leave them; the trainer's optimizer history and update path stay as
+  they are. `nn.ObjectiveModule.lbfgs` reads its gradients this way. -/
+  | device (apply : Array LibTorch.Buffer → IO Unit)
+
+/-- The value inputs of one sample of a trainer's step (`ScalarTrainer.step?`): tensors in the
+trainer's scalar, or binary64 tensors that the step records with the values of their conversion
+(`TensorTransfer.ofFloatTensor`, `Session.inputBinary64`). On CUDA, binary64 inputs of a scalar
+with `TensorTransfer.deferredInitial` go to the device without a host tensor in the scalar, unless
+the session computes in another dtype (mixed precision), where they are converted first. -/
+inductive ScalarTrainer.Inputs (α : Type) [Storage α] (inputShapes : List Shape) where
+  /-- Tensors in the trainer's scalar. -/
+  | values (inputs : TensorPack α inputShapes)
+  /-- Binary64 tensors, converted to the trainer's scalar as they are recorded. -/
+  | binary64 (inputs : TensorPack Float inputShapes)
+
+instance {α : Type} [Storage α] {inputShapes : List Shape} :
+    Coe (TensorPack α inputShapes) (ScalarTrainer.Inputs α inputShapes) :=
+  ⟨.values⟩
+
+/-- The inputs as tensors in the trainer's scalar, binary64 ones converted
+(`TensorTransfer.ofFloatTensor`), for a step that reads them on the host. -/
+def ScalarTrainer.Inputs.toPack {α : Type} [Storage α] [TensorTransfer α]
+    {inputShapes : List Shape} : ScalarTrainer.Inputs α inputShapes → IO (TensorPack α inputShapes)
+  | .values inputs => pure inputs
+  | .binary64 inputs => Pack.mapM TensorTransfer.ofFloatTensor inputs
 
 /-- Where optimizer history is maintained for a trainer's updates. -/
 inductive ScalarTrainer.UpdatePath where
@@ -127,12 +157,14 @@ structure ScalarTrainer (α δ : Type) [Storage α] [Storage δ]
   formed on the device and applied once. `readLoss` requests the mean loss from the same forward
   passes; a false flag returns `none` without reading losses to the host. Batches of one and of
   many share optimizer state. A step that fails restores what `saveStep` saved before it, and
-  rethrows. A step that was asked for the loss and returns `none` is an error: the eager trainer
-  raises it inside the step, and for other trainers the callers (`nn.ObjectiveModule.step`,
-  `Trainer.Runner.step`) raise it after restoring what `saveStep` saved before the step.
+  rethrows. A sample's value inputs come in the trainer's scalar or in binary64
+  (`ScalarTrainer.Inputs`). A step that was asked for the loss and returns `none` is an error: the
+  eager trainer raises it inside the step, and for other trainers the callers
+  (`nn.ObjectiveModule.step`, `Trainer.Runner.step`) raise it after restoring what `saveStep` saved
+  before the step.
   -/
   step? : Option (ScalarTrainer.Update α paramShapes →
-    Array (TensorPack α inputShapes × TensorPack δ dataInputShapes) →
+    Array (ScalarTrainer.Inputs α inputShapes × TensorPack δ dataInputShapes) →
     (readLoss : Bool) → IO (Option (Tensor α []))) := none
   /--
   Start a training step on the host path: advance the random counter once and return the step's

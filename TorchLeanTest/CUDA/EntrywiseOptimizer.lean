@@ -203,7 +203,8 @@ def checkFlatSteps : IO Unit := do
     for k in [0:4] do
       let gradients ← (trainer.gradFn : IO (TensorPack Float flatShapes))
       state ← opt.step state host gradients
-      discard <| step (.native kernel) #[(.nil, .nil)] false
+      -- A tensor pack where the step takes `ScalarTrainer.Inputs`: the coercion applies.
+      discard <| step (.native kernel) #[((.nil : TensorPack Float []), .nil)] false
       unless (← trainer.getState).bits == (← ParamList.values host).bits do
         throw <| IO.userError s!"entrywise optimizer {name}: after step {k + 1} the CUDA \
           trainer's parameters are not the host update's"

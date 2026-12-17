@@ -185,7 +185,7 @@ def _capture(model: Any, examples: tuple[Any, ...], frontend: str, checks: Seque
     if frontend == "jax":
         import jax
         from .jaxpr import Unsupported, canonical, encode, lower
-        from ._jax_reference import reference_outputs
+        from ._jax_reference import check_dictionary_order, reference_outputs
 
         leaves, structure = jax.tree.flatten(_copy((examples, kwargs), "arguments"))
         dynamic = [hasattr(value, "shape") and hasattr(value, "dtype") for value in leaves]
@@ -199,6 +199,16 @@ def _capture(model: Any, examples: tuple[Any, ...], frontend: str, checks: Seque
 
         try:
             with _preserve_random_state():
+                # The trace sees dictionaries in sorted key order; reject a model whose output
+                # depends on their insertion order before recording that trace.
+                # The call in insertion order runs on copies, as the trace does, with each
+                # tensor as the trace sees it and every static leaf as it is.
+                isolated = _copy(model, "model")
+                check_dictionary_order(
+                    lambda positional, named: isolated(*positional, **named),
+                    list(_copy([examples, kwargs], "arguments")), flattened(*tensors),
+                    leaf=lambda value: canonical([value])[0]
+                    if hasattr(value, "shape") and hasattr(value, "dtype") else value)
                 closed = jax.make_jaxpr(flattened)(*tensors)
                 document = lower(closed, checker)
                 if execute:

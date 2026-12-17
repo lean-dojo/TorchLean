@@ -236,9 +236,90 @@ def checkRefusals (dir : System.FilePath) : IO Unit := do
       (← odeRefused .program siren) do
     throw <| IO.userError "an ODE route accepted a two-output network or the TorchLean route sin"
 
+/-- The entries of a value port's tensor, or none. -/
+def entries : ErasedValue Float → Option (Array Float)
+  | ⟨⟨.value, _⟩, y⟩ => some (Tensor.toArray y)
+  | _ => none
+
+/-- `G` with payload `Q`, with every broadcast of a one-entry constant `x` to the shape `t`
+replaced by the constant `Tensor.full t x`, built here from `x` and `t`: the form of the
+forward-mode rules' constants before `Tangent.State.fill` broadcast them. -/
+def materialized (G : IR.Graph) (Q : IR.Payload Float) : IR.Graph × IR.Payload Float :=
+  let full (i : Nat) : Option (ErasedValue Float) :=
+    match (G.nodes[i]? : Option IR.Node) with
+    | some (.op ⟨_, _, @Op.broadcast _ t _ _ .scalar⟩ refs) =>
+        match refs.toList with
+        | [r] => (Q.const? r.node).bind entries |>.bind fun xs =>
+            if xs.size = 1 then some ⟨Port.value t, Tensor.full t (xs.getD 0 0)⟩ else none
+        | _ => none
+    | _ => none
+  ({ G with nodes := G.nodes.mapIdx fun i n =>
+      match full i with
+      | some v => .const v.1
+      | none => n },
+   { Q with const? := fun i => (full i).orElse fun _ => Q.const? i })
+
+/-- The constants of the forward-mode rules: the tangent graph of `tanh (linear x)` at a batch of
+64 rows of 20 features into 5 adds the tanh rule's `1` as one scalar broadcast to `[64, 5]`
+(`Tangent.State.fill`), so no constant of the graph has more entries than the weight, and the
+linear rule's zero bias as a constant of 5 entries (`Tangent.State.constant`), from which interval
+propagation reads it. The one broadcast scalar is `1`. Against the same graph with each broadcast
+materialized as the full constant of its scalar (`materialized`), the graph's outputs and the
+interval boxes of the value and the tangent have the same words. -/
+def checkTangentConstants : IO Unit := do
+  let weight : Tensor Float [5, 20] := Tensor.ofFlatFn fun i => (i.val % 7).toFloat / 8 - 0.3
+  let bias : Tensor Float [5] := Tensor.ofFlatFn fun i => i.val.toFloat / 4
+  let g : IR.Graph :=
+    ⟨#[.input 0 (.value [64, 20]), .const (.value [5, 20]), .const (.value [5]),
+      .op ⟨_, _, Op.linear (lead := [64]) (inDim := 20) (outDim := 5)⟩ #[⟨1, 0⟩, ⟨2, 0⟩, ⟨0, 0⟩],
+      .op ⟨_, _, Op.tanh (s := [64, 5])⟩ #[⟨3, 0⟩], .input 1 (.value [64, 20])], #[⟨4, 0⟩]⟩
+  let P : IR.Payload Float :=
+    { const? := fun i => if i = 1 then some ⟨.value [5, 20], weight⟩
+        else if i = 2 then some ⟨.value [5], bias⟩ else none }
+  let (G, Q, _) ← IO.ofExcept (g.tangent P fun j => if j = 0 then some ⟨5, 0⟩ else none)
+  let sizes := (List.range G.nodes.size).filterMap fun i => (Q.const? i).map (·.1.shape.size)
+  unless sizes.all (· ≤ 100) && sizes.contains 1 && sizes.contains 5 do
+    throw <| IO.userError s!"tangent constants of sizes {sizes}"
+  let x : Tensor Float [64, 20] := Tensor.ofFlatFn fun i => ((i.val * 37) % 101).toFloat / 50 - 1
+  let d : Tensor Float [64, 20] := Tensor.ofFlatFn fun i => ((i.val * 13) % 17).toFloat / 9 - 0.9
+  let inputs : List (ErasedValue Float) := [⟨.value [64, 20], x⟩, ⟨.value [64, 20], d⟩]
+  -- The broadcast scalars are the tanh rule's `1`.
+  let scalars := (List.range G.nodes.size).filterMap fun i =>
+    match (G.nodes[i]? : Option IR.Node) with
+    | some (.op ⟨_, _, .broadcast _ _⟩ refs) =>
+        refs.toList.head?.bind fun r => (Q.const? r.node).bind entries
+    | _ => none
+  unless scalars == [#[1]] do
+    throw <| IO.userError s!"the broadcast constants of the tangent graph are {scalars}"
+  let (G', Q') := materialized G Q
+  unless G'.nodes.size == G.nodes.size && G'.nodes != G.nodes do
+    throw <| IO.userError "the tangent graph has no broadcast constant to materialize"
+  let outputs ← IO.ofExcept (G.eval Q inputs)
+  let outputs' ← IO.ofExcept (G'.eval Q' inputs)
+  unless outputs.length == 2 && outputs.length == outputs'.length &&
+      (outputs.zip outputs').all fun (y, y') => match entries y, entries y' with
+        | some a, some b => Harness.isBitwiseEqual a b
+        | _, _ => false do
+    throw <| IO.userError "the tangent graph's outputs differ from the materialized graph's"
+  let flat (t : Tensor Float [64, 20]) : Tensor Float [1280] :=
+    Tensor.ofFlatFn fun i => t.toArray.getD i.val 0
+  let xBox := CROWN.FlatBox.linfBox (flat x) (Tensor.full [1280] (1 / 64))
+  let direction : CROWN.FlatBox Float := ⟨1280, CROWN.Box.point (flat d)⟩
+  let boxes := CROWN.Op.runIBP G Q (CROWN.Op.inputSeeds G [xBox, direction])
+  let boxes' := CROWN.Op.runIBP G' Q' (CROWN.Op.inputSeeds G' [xBox, direction])
+  for i in [0, 1] do
+    match (CROWN.BoundRun.outputBox G boxes i).toOption,
+        (CROWN.BoundRun.outputBox G' boxes' i).toOption with
+    | some B, some B' =>
+      unless Harness.isBitwiseEqual B.box.lo.toArray B'.box.lo.toArray &&
+          Harness.isBitwiseEqual B.box.hi.toArray B'.box.hi.toArray do
+        throw <| IO.userError s!"the interval box of output {i} differs from the materialized one"
+    | _, _ => throw <| IO.userError s!"output {i} of the tangent graph has no interval box"
+
 /-- Check which tangent seeds `Graph.tangent` accepts, write the tanh and ReLU checkpoints under
 `.lake/build/tmp/builder-import`, build every case of `cases` and print its node count, and fail
-when a case is rejected. -/
+when a case is rejected, and check the constants of the forward-mode rules
+(`checkTangentConstants`). -/
 def run : IO Unit := do
   -- A seed is accepted only from a value output of the seeded input's shape.
   for port in [Port.value [2], Port.value [3], Port.bool [2]] do
@@ -262,5 +343,6 @@ def run : IO Unit := do
     throw <| IO.userError s!"builder graphs refused: {refused}"
   checkRoutes tanhPath reluPath
   checkRefusals dir
+  checkTangentConstants
 
 end TorchLeanTest.Verification.BuilderImport

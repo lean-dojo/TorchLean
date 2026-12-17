@@ -22,6 +22,7 @@ public import TorchLean.CUDA.LibTorch.Broadcast
 public import TorchLean.NN.LibTorch.Tape
 public import TorchLean.CUDA.LibTorch.Trusted
 public import TorchLeanTest.CUDA.Batch
+public import TorchLeanTest.CUDA.Initialization
 
 /-!
 # Replaying native calls as CUDA graphs
@@ -66,14 +67,18 @@ open TorchLean.LibTorch
 /-- Finish computing `x` now, inside the region. -/
 @[noinline] def now {β : Type} (x : β) : IO β := pure x
 
-/-- An upload, a product with a weight, a bias, ReLU, a copy and the release of its source, and a
-fused multiply-add with the upload. -/
-def compute (input : FloatArray) (weight bias : Buffer) : IO Buffer := do
-  let x ← Buffer.ofFloatArrayIO input
+/-- The upload `upload`, a product with a weight, a bias, ReLU, a copy and the release of its
+source, and a fused multiply-add with the upload. -/
+def computeOn (upload : IO Buffer) (weight bias : Buffer) : IO Buffer := do
+  let x ← upload
   let h ← now (Buffer.relu (Buffer.add (Buffer.mul x weight) bias))
   let y ← now (Buffer.copy h)
   Buffer.release h
   now (Buffer.axpy y x 0.5)
+
+/-- `computeOn` the upload of `input`. -/
+def compute (input : FloatArray) (weight bias : Buffer) : IO Buffer :=
+  computeOn (Buffer.ofFloatArrayIO input) weight bias
 
 /-- `compute`, a host read of its result, and more calls on that result: an island between two
 segments. -/
@@ -184,8 +189,8 @@ def trainTiny (replay : Bool) : IO (Array UInt64 × UInt64 × ℕ) := do
   pure ((← session.state).bits, loss.toBits, (← Replay.misses) - before)
 
 /-- The trainer's step (`ScalarTrainer.step`), which also adds to `log`, after each step of a
-trainer that replays, the counts of the replay of the key used last, with that key: the last of
-`ScalarTrainer.Replays.stats`. -/
+trainer that replays, the counts of the replay used last, with its batch size and loss setting:
+the last of `ScalarTrainer.Replays.stats`. -/
 def loggedStep (log : IO.Ref (Array ((ℕ × Bool) × Replay.Stats))) : ScalarTrainer.BatchStep :=
   .stateless fun context batch streamBase wantLoss => do
     let loss ← ScalarTrainer.step context batch streamBase wantLoss
@@ -212,6 +217,71 @@ def train (network : nn.Builder (nn.Sequential [3] [1])) (replay : Bool) (optimi
   for b in [0:5] do
     loss ← session.step (batch := true) (loss := true) (batch b)
   pure ((← session.state).bits, loss.toBits, (← Replay.launches) - before, ← log.get)
+
+/-- Whether the replay of a step, after the third step of its key, recorded and captured once and
+replayed twice, each replay checked once, without a divergence, a miss or a stop. -/
+def replayedTwice (s : Replay.Stats) : Bool :=
+  s.ready && !s.stopped && s.records == 1 && s.captures == 1 && s.replays == 2 &&
+    s.checked == 1 && s.divergences == 0 && s.misses == 0
+
+/-- Steps on a bound dataset (`Session.bind`, its samples in binary32) and direct steps
+(`Session.step`, binary64 samples) of the same seven samples, alternated three times with replays
+on: each form records its own replay once and then replays it (`replayedTwice` after the last
+step of each form), since a replay is kept per form of the value inputs (`ScalarTrainer.Replays`);
+the parameters end with the words of the same steps without replays. Then batches of two samples
+whose forms differ sample by sample, `[binary64, binary32]` and `[binary32, binary64]`, alternated
+three times through the trainer's own step (`ScalarTrainer.step?`): each order has its own replay
+too. -/
+def checkInputForms : IO Unit := do
+  let network : nn.Builder (nn.Sequential [3] [1]) :=
+    nn.Sequential![nn.linear 3 40, nn.op .relu, nn.linear 40 1]
+  let c (i j : ℕ) : Float := ((i * 37 + j * 11) % 17).toFloat / 8 - 1
+  let data := Data.fromTensors (n := 7) (σ := [3]) (τ := [1])
+    (Tensor.ofFlatFn fun index => c (index.val / 3) (index.val % 3))
+    (Tensor.ofFlatFn fun index => c index.val 3 * c index.val 0)
+  let rows : Array (Sample.Supervised Float [3] [1]) := (Array.range 7).map fun i =>
+    { input := Tensor.ofFn fun j => c i j.val, target := Tensor.ofFn fun _ => c i 3 * c i 0 }
+  let run (replay : Bool) : IO (Array UInt64 × Array ((ℕ × Bool) × Replay.Stats)) := do
+    let log ← IO.mkRef #[]
+    let session ← (Trainer.create network
+      { backend := .maintained .cuda, seed := 3, deterministic := true, replay
+        optimizer := optim.adam { lr := 0.01 } }).open (step := loggedStep log)
+    let bound ← session.bind data
+    let positions := (List.finRange bound.size).toArray
+    for _ in [0:3] do
+      bound.step positions
+      session.step (batch := true) rows
+    pure ((← session.state).bits, ← log.get)
+  let (replayed, log) ← run true
+  let (eager, _) ← run false
+  let lastTwo (log : Array ((ℕ × Bool) × Replay.Stats)) : Bool :=
+    log.size == 6 && (log.extract 4 6).all fun (_, s) => replayedTwice s
+  unless replayed == eager && lastTwo log do
+    throw <| IO.userError s!"replay: alternating bound and direct steps diverged or did not \
+      replay: {repr (log.map Prod.snd)}"
+  let log : IO.Ref (Array ((ℕ × Bool) × Replay.Stats)) ← IO.mkRef #[]
+  let trainer := Trainer.create network
+    { backend := .maintained .cuda, seed := 3, deterministic := true, replay := true
+      optimizer := optim.sgd { lr := 0.01 } }
+  let runner ← Trainer.Runner.instantiate trainer.model trainer.objective trainer.runtime.toConfig
+    (α := Float32) (step := loggedStep log)
+  let some step := (Trainer.Runner.objectiveModule runner).step?
+    | throw <| IO.userError "replay: the CUDA trainer has no step of its own"
+  let wide (i : ℕ) : TensorPack Float [[3], [1]] :=
+    .cons (Tensor.ofFn fun j => c i j.val) (.cons (Tensor.ofFn fun _ => c i 3 * c i 0) .nil)
+  let narrow (i : ℕ) : TensorPack Float32 [[3], [1]] := (wide i).map TensorTransfer.float32OfFloat
+  for _ in [0:3] do
+    for first in [true, false] do
+      discard <| step (.native (.entrywise (optim.SGD.rule (0.01 : Float32))))
+        (if first then #[(.binary64 (wide 0), .nil), (.values (narrow 1), .nil)]
+          else #[(.values (narrow 0), .nil), (.binary64 (wide 1), .nil)]) false
+  let entries ← log.get
+  unless lastTwo entries do
+    throw <| IO.userError s!"replay: batches whose samples' forms differ diverged or did not \
+      replay: {repr (entries.map Prod.snd)}"
+  IO.println "replay: bound and direct steps of one batch size, and batches of mixed forms in two \
+    orders, alternated, each replay without a divergence, the parameters those of the steps \
+    without replays: ok"
 
 /-- Train on batches of one to five samples, twice over, with replays on or off: five keys, more
 than the `ScalarTrainer.Replays.capacity` replays a trainer keeps, so replays are dropped and
@@ -395,11 +465,93 @@ def checkSettingWriters (rounds : Nat := 200000) : IO Unit := do
   IO.println s!"replay: two setting writers at once, {rounds} rounds, leave the settings as one \
     write after the other: ok"
 
+/-- A replay given the same host array as the one its staging holds keeps the staged words when the
+staging copies words (`Upload::staged`, `exact_staging`: an `Array Float32` into a binary32 buffer
+here), and fills them again for another array; a `FloatArray` into a binary32 buffer is converted
+and filled at every replay. `computeOn` on the same array three
+steps in a row, then another, and back, in a region of one replay and one by one, agree at every
+step word for word, for `FloatArray` uploads and for `Array Float32` uploads read from their boxes
+(`Buffer.ofBinary32ArrayIO`), whose buffers have the words of the uploads of the widened values in
+every dtype, NaN payloads included. That a replay skips the staging is not observed here; the
+benchmarks measure it. -/
+def checkStagedArrays (weight : Buffer) : IO Unit := do
+  -- Signaling and quiet NaNs with payloads, signed zeros, the smallest subnormal, a value that
+  -- binary16 and bfloat16 round, and the largest finite value, then the step inputs.
+  let special : Array Float32 := (#[0x7F800001, 0xFF800123, 0x7FC00001, 0x80000000, 0x00000000,
+    0x00000001, 0x3F8CCCCD, 0x7F7FFFFF] : Array UInt32).map Float32.ofBits
+  -- The words of uploads of `Array Float32` values and of their binary64 widenings agree in every
+  -- dtype an upload can request.
+  for values in [special, (inputOf 22).data.map Float.toFloat32] do
+    for dtype in [DType.float32, .float64, .float16, .bfloat16] do
+      let direct ← Buffer.toBytesIO (← Buffer.ofBinary32ArrayIO values dtype)
+      let viaWidened ← Buffer.toBytesIO (← Buffer.ofFloatArrayIO ⟨values.map Float32.toFloat⟩ dtype)
+      unless direct.data == viaWidened.data do
+        throw <| IO.userError s!"replay: an Array Float32 upload to {repr dtype} differs from the \
+          upload of its widened values"
+  let a := inputOf 20
+  let b := inputOf 21
+  let a32 : Array Float32 := a.data.map Float.toFloat32
+  let b32 : Array Float32 := b.data.map Float.toFloat32
+  let order := #[true, true, true, false, true, false, false, true]
+  let uploads : List (String × (Bool → IO Buffer)) :=
+    [("FloatArray", fun first => Buffer.ofFloatArrayIO (if first then a else b)),
+     ("Array Float32", fun first => Buffer.ofBinary32ArrayIO (if first then a32 else b32))]
+  for (label, upload) in uploads do
+    let replay ← Replay.new
+    let mut same := true
+    for first in order do
+      let bias ← biasOf 0
+      let expected ← Buffer.toBytesIO (← computeOn (upload first) weight bias)
+      replay.begin
+      let out ← computeOn (upload first) weight bias
+      let stands ← replay.finish
+      same := same && stands && (← Buffer.toBytesIO out).data == expected.data
+    let stats ← replay.stats
+    unless same && stats.replays + 1 == order.size && stats.divergences == 0 do
+      throw <| IO.userError s!"replay: {label} uploads of the same and of another array differ \
+        from the calls run one by one: {repr stats}"
+  IO.println "replay: uploads of the same host array and of another one, of a FloatArray and of an \
+    Array Float32, give the words of the calls run one by one: ok"
+
+/-- Whether the upload of `values` as a tensor of `α` at `dtype?` from binary64
+(`TensorTransfer.toSomeBufferOfBinary64`) has the words of the upload of their conversion. -/
+def checkBinary64Uploads.same (α : Type) [Storage α] [TensorTransfer α] {s : Shape}
+    (values : Tensor Float s) (dtype? : Option DType) : IO Bool := do
+  let direct ← TensorTransfer.toSomeBufferOfBinary64 (α := α) values dtype?
+  let converted ← TensorTransfer.toSomeBuffer (α := α)
+    (← TensorTransfer.ofFloatTensor (α := α) values) dtype?
+  pure ((← Buffer.toBytesIO direct.buffer).data == (← Buffer.toBytesIO converted.buffer).data)
+
+/-- Uploads of binary64 values as tensors of a scalar (`TensorTransfer.toSomeBufferOfBinary64`)
+have the words of the uploads of their conversions (`TensorTransfer.ofFloatTensor`), for binary32,
+binary64, binary16 and bfloat16, with no dtype requested and with each dtype requested, outside a
+replay: the values of `Initialization.hardValues` (signed zeros, the binary32 subnormal, normal and
+overflow boundaries with their ties, infinities, NaNs with payloads that binary32 keeps and drops),
+a binary64 subnormal, a value that bfloat16 rounds differently from binary32 and then bfloat16,
+and step inputs. -/
+def checkBinary64Uploads : IO Unit := do
+  let special := TorchLeanTest.CUDA.Initialization.hardValues ++
+    #[Float.ofBits 1, 1 + Float.scaleB 1 (-8) + Float.scaleB 1 (-30)]
+  for values in [special, (inputOf 22).data] do
+    let tensor := Tensor.from (⟨values⟩ : FloatArray)
+    for dtype? in [none, some DType.float32, some .float64, some .float16, some .bfloat16] do
+      unless (← checkBinary64Uploads.same Float32 tensor dtype?) &&
+          (← checkBinary64Uploads.same Float tensor dtype?) &&
+          (← checkBinary64Uploads.same FloatLib.Floats.Native.Half tensor dtype?) &&
+          (← checkBinary64Uploads.same FloatLib.Floats.Native.BFloat16 tensor dtype?) do
+        throw <| IO.userError s!"replay: a binary64 upload to {repr dtype?} differs from the \
+          upload of its conversion"
+  IO.println "replay: uploads of binary64 values have the words of the uploads of their \
+    conversions: ok"
+
 /-- Run every check of this file. -/
 def run : IO Unit := do
   checkSettingWriters
   checkCheckMemory
   let weight ← Buffer.ofFloatArrayIO (values 1000 fun i => Float.cos (i.toFloat * 0.013))
+  checkStagedArrays weight
+  checkBinary64Uploads
+  checkInputForms
   let replay ← Replay.new
   let mut same := true
   -- Step 0 records and captures; steps 1 to 5 launch the graph.

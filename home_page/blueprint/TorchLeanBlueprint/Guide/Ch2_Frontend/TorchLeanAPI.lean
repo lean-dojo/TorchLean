@@ -719,7 +719,11 @@ The optimizers are `optim.sgd` (with optional heavy-ball momentum {Informal.cite
 {Informal.citep adamw2019}[]), `optim.adadelta`, `optim.muon` and `optim.soap`
 ({src "TorchLean/NN/Optimizer/Config.lean"}[`NN/Optimizer/Config.lean`]). At this level they are
 configuration records. The update rules live in the runtime and are stated as specifications in the
-training chapter.
+training chapter. L-BFGS, `torch.optim.LBFGS` with the same defaults and line search
+({src "TorchLean/NN/Optimizer/LBFGS.lean"}[`NN/Optimizer/LBFGS.lean`]), evaluates the objective
+several times per step, so it takes the objective as a closure rather than one gradient:
+`module.lbfgs config` binds it to an objective module's trainable parameters
+({src "TorchLean/NN/Module/LBFGS.lean"}[`NN/Module/LBFGS.lean`]), on the CPU and on CUDA.
 
 Executable frontends start from parsed common runtime flags with
 `{ runtime with optimizer := ... }`, and command-line applications parse the flags into a training

@@ -296,30 +296,41 @@ heavy-ball momentum at `momentum := some μ`, where the momentum buffer is the o
 lists. On CUDA both run on the device as their entrywise rules (`optim.SGD.rule`,
 `optim.MomentumSGD.rule`), the momentum buffers kept there.
 
-PyTorch analogy: `torch.optim.SGD(lr=lr, momentum=momentum)`, whose `momentum=0` is `none`.
+With `weightDecay := some λ` both updates read the gradient `g + p * λ`
+(`optim.TensorOptimizer.sgd` through `withWeightDecay`, `optim.Lanes.Rule.withWeightDecay` on the
+device).
+
+PyTorch analogy: `torch.optim.SGD(lr=lr, momentum=momentum, weight_decay=λ)`, whose `momentum=0`
+is `none` and whose `weight_decay=0` is `none`.
 -/
 def sgd {α : Type} [Storage α] [Context α]
     (options : optim.SGD.Options α) {paramShapes : List Shape} : optim.Optimizer α paramShapes :=
+  let decay := options.weightDecay
   match options.momentum with
   | none =>
-    { ofTensorOptimizer (optim.TensorOptimizer.sgd { lr := options.lr })
+    { ofTensorOptimizer (optim.TensorOptimizer.sgd { lr := options.lr, weightDecay := decay })
         fun rate state => { state with lr := rate } with
       stateValues? := some (packValues fun _ => {})
       restoreValues? := some (packRestore fun state _ => pure state)
       native? := fun st =>
         (uniformStateValue? options.lr (fun state => state.lr) st).map
-          fun rate => .entrywise (optim.SGD.rule rate)
-      nativeAt? := some (pure fun rate => .entrywise (optim.SGD.rule rate)) }
+          fun rate => .entrywise ((optim.SGD.rule rate).withWeightDecay decay)
+      nativeAt? := some (pure fun rate =>
+        .entrywise ((optim.SGD.rule rate).withWeightDecay decay)) }
   | some momentum =>
-    { ofTensorOptimizer (optim.TensorOptimizer.sgd { lr := options.lr, momentum := some momentum })
+    { ofTensorOptimizer
+        (optim.TensorOptimizer.sgd
+          { lr := options.lr, momentum := some momentum, weightDecay := decay })
         fun rate state => { state with lr := rate } with
       stateValues? := some (packValues fun state => { tensors := [⟨_, state.momentumBuffer⟩] })
       restoreValues? := some (packRestore fun state values => do
         pure { state with momentumBuffer := ← values.tensor 0 _ })
       native? := fun st =>
         (uniformStateValue? (options.lr, momentum) (fun state => (state.lr, state.momentum))
-          st).map fun (rate, coefficient) => .entrywise (optim.MomentumSGD.rule rate coefficient)
-      nativeAt? := some (pure fun rate => .entrywise (optim.MomentumSGD.rule rate momentum)) }
+          st).map fun (rate, coefficient) =>
+            .entrywise ((optim.MomentumSGD.rule rate coefficient).withWeightDecay decay)
+      nativeAt? := some (pure fun rate =>
+        .entrywise ((optim.MomentumSGD.rule rate momentum).withWeightDecay decay)) }
 
 /--
 AdaGrad (`optim.TensorOptimizer.adagrad`): per-parameter learning rate scaling by accumulated
@@ -363,15 +374,18 @@ def rmsprop {α : Type} [Storage α] [Context α]
       .entrywise (optim.RMSprop.rule rate options.alpha options.eps)) }
 
 /--
-Adam (`optim.TensorOptimizer.adam`): first and second moment estimates.
+Adam (`optim.TensorOptimizer.adam`): first and second moment estimates, with torch's coupled
+weight decay `λ` at `coupledWeightDecay := some λ` (`optim.TensorOptimizer.withWeightDecay`: each
+update reads the gradient `g + p * λ`). On CUDA both run on the device (`Session.adamStepCUDA`).
 
-PyTorch analogy: `torch.optim.Adam(lr=lr, betas=betas, eps=eps)`.
+PyTorch analogy: `torch.optim.Adam(lr=lr, betas=betas, eps=eps, weight_decay=λ)`.
 -/
 def adam {α : Type} [Storage α] [Context α]
     (options : optim.Adam.Options α) {paramShapes : List Shape} :
     optim.Optimizer α paramShapes :=
   let beta1 := options.betas.1
   let beta2 := options.betas.2
+  let decay := options.coupledWeightDecay
   { ofTensorOptimizer (optim.TensorOptimizer.adam options)
       fun rate state => { state with lr := rate } with
     stateValues? := some (packValues fun state =>
@@ -385,8 +399,8 @@ def adam {α : Type} [Storage α] [Context α]
     native? := fun st => do
       let (rate, first, second, stabilizer) ← uniformStateValue? (options.lr, beta1, beta2,
         options.eps) (fun state => (state.lr, state.beta1, state.beta2, state.eps)) st
-      some (.adam rate first second stabilizer)
-    nativeAt? := some (pure fun rate => .adam rate beta1 beta2 options.eps) }
+      some (.adam rate first second stabilizer decay)
+    nativeAt? := some (pure fun rate => .adam rate beta1 beta2 options.eps decay) }
 
 /--
 AdamW (`optim.TensorOptimizer.adamW`): Adam with decoupled weight decay.

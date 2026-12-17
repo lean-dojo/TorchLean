@@ -84,15 +84,18 @@ void drop(torchlean_cuda_buffer* buffer);
 void poison(torchlean_cuda_buffer* buffer);
 // A new handle on `value`, encoded with `format` and `width` when `format` is set.
 lean_obj_res box_as(Tensor value, lean_object* format, size_t width);
-// The values of the `FloatArray` `object` in `dtype`, written into the pinned host tensor `into`
-// that an upload copies to the device.
-void stage(b_lean_obj_arg object, ScalarType dtype, Tensor& into);
+// The host arrays an upload reads: a `FloatArray`, a Lean `Array` of naturals below 2^63 or
+// Booleans (boxed scalars), or a Lean `Array` of boxed binary32 values.
+enum class HostKind : uint8_t { floats, naturals, binary32 };
+// The values of the host array `object` of `kind` in `dtype`, written into the pinned host tensor
+// `into` that an upload copies to the device.
+void stage(b_lean_obj_arg object, ScalarType dtype, Tensor& into, HostKind kind);
 // The entries of a Lean `Array` of naturals below 2^63 or Booleans (boxed scalars).
 std::vector<int64_t> naturals(b_lean_obj_arg object);
 // A new device vector of `dtype` on the operation's device with the entries of the Lean `Array`
-// `object` of naturals or Booleans. It is a host upload a replay re-stages at every replay, as an
-// upload of a `FloatArray` is, so a call that uploads index vectors this way reads no index on the
-// host and can be replayable.
+// `object` of naturals or Booleans. It is a host upload a replay stages as it stages an upload of a
+// `FloatArray` (`replay::staging`; again only for another array, `exact_staging`), so a call that
+// uploads index vectors this way reads no index on the host and can be replayable.
 Tensor upload_naturals(b_lean_obj_arg object, ScalarType dtype);
 // `upload_naturals` through the device cache of constants (`Buffer.ofConstantIO`): for an index
 // vector that depends on shapes alone, such as the offsets of a gather's other axes, which the same
@@ -121,7 +124,7 @@ namespace replay {
 // While the region is capturing, the pinned host tensor from which the upload of `count` values of
 // `dtype` from `object` copies; each replay fills it. While the region is recording, the upload is
 // noted on the current call and null is returned, as it is outside a region.
-Tensor* staging(b_lean_obj_arg object, ScalarType dtype, size_t count);
+Tensor* staging(b_lean_obj_arg object, ScalarType dtype, size_t count, HostKind kind);
 
 // While the region is capturing, the recording's pinned host tensor of `count` values of `dtype`
 // that a call stages itself and copies to the device, such as an index vector computed from its

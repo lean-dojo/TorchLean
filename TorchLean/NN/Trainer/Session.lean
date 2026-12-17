@@ -517,6 +517,12 @@ The opening path supplies the conversions and optionally the lowering of the tra
 without requiring bound-arithmetic instances. `bind` reads the dataset materialized in `α`
 through `select`.
 
+Given `binary64?`, `step` hands its samples to the trainer as binary64 samples
+(`Runner.Batch.binary64`): a trainer with its own step records their value inputs with the values
+of their conversion (`TensorTransfer.ofFloatTensor`), which for the stock instances is `castTensor`,
+and on CUDA uploads them without host tensors in `α` where the scalar allows it
+(`Session.inputBinary64`).
+
 `nospecialize` keeps this setup routine from generating a copy of the runner and stepper stack
 for each runtime scalar. A session performs this setup once and reuses the bound optimizer. On
 CUDA, `step` runs each batch step (`ScalarTrainer.BatchStep`); its settings are part of what a
@@ -544,22 +550,29 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
     -- The dataset materialized in `α`, from those `Session.bind` gives.
     (select : Session.Materializations σ target β indices →
       IO (Data.SampleStream (target.Sample α σ indices)))
-    (step : ScalarTrainer.BatchStep := .standard) :
+    (step : ScalarTrainer.BatchStep := .standard)
+    -- The samples given to `step` as binary64 samples (`Runner.Batch.binary64`), whose value
+    -- inputs the trainer converts as it records them, instead of cast with `castTensor` first.
+    (binary64? : Option (target.Sample β σ indices → target.Sample Float σ indices) := none) :
     IO (Session trainer β) := do
   let runner ← Runner.instantiate trainer.model trainer.objective
     trainer.runtime.toConfig (α := α) (initialState? := initialState?) (step := step)
     (accepts := trainer.accepts)
   let stepper ← runner.stepper trainer.runtime.optimizer scheduler
   -- A step whose loss `readScalar` fails to read is undone.
-  let lossStep (samples : Array (target.Sample α σ indices)) : IO β := do
+  let lossStep (samples : Runner.Batch α σ target indices) : IO β := do
     let back ← stepper.save
-    let lossValue ← stepper.step samples (batch := true) (loss := true)
+    let lossValue ← stepper.stepBatch samples (loss := true)
     tryCatch (readScalar lossValue) fun error => do
       back
       throw error
   let cast (sample : target.Sample β σ indices) : target.Sample α σ indices :=
     Sample.Supervised.map (Sample.Entry.mapTensor castTensor indices)
       (Sample.Entry.mapTensor castTensor target.classes) sample
+  let toBatch (batch : Array (target.Sample β σ indices)) : Runner.Batch α σ target indices :=
+    match binary64? with
+    | some toBinary64 => .binary64 (batch.map toBinary64)
+    | none => .samples (batch.map cast)
   let predict (input : Tensor (Sample.Entry β indices) σ) : IO (Tensor β τ) := do
     readTensor (← runner.forward (Sample.Entry.mapTensor castTensor indices input) (mode := .eval))
   -- A dataset materialized in `α` itself, its samples read by index. A step on the indices of the
@@ -580,7 +593,7 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
         last.set (positions, batch)
         pure batch
     pure <| Session.Samples.create samples.size
-      (fun positions => do lossStep (← read positions))
+      (fun positions => do lossStep (.samples (← read positions)))
       (fun positions => do stepper.step (batch := true) (← read positions))
       (fun index => do readScalar (← runner.loss (samples.get index) (mode := .eval)))
   let readState : IO (TensorPack β (Model.stateShapes trainer.model)) := do
@@ -678,8 +691,8 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
     (Stepper.counter stepper).set snapshot.steps
     pure snapshot.steps
   pure <| Session.create trainer
-    (fun batch => lossStep (batch.map cast))
-    (fun batch => stepper.step (batch := true) (batch.map cast))
+    (fun batch => lossStep (toBatch batch))
+    (fun batch => stepper.stepBatch (toBatch batch))
     stepper.steps
     (fun sample => do
       readScalar (← runner.loss (cast sample) (mode := .eval)))
@@ -798,6 +811,9 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
     -- The loss scale is checked with the rest of the runtime settings when the session opens
     -- (`Session.Config.validateForExecution`), for either scalar.
     let cuda := trainer.runtime.toConfig.isCUDA
+    -- On CUDA a native step converts the binary64 samples as it uploads them (`Runner.Batch`).
+    let binary64? : Option (target.Sample Float σ indices → target.Sample Float σ indices) :=
+      if cuda then some id else none
     if let some mixed := trainer.runtime.mixed then
       let mixedError (reason : String) : IO Unit :=
         throw <| IO.userError s!"TorchLean.Trainer: mixed precision {reason}"
@@ -817,7 +833,7 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
       | _ => pure ()
     match trainer.runtime.arithmetic, trainer.runtime.precision with
     | .native, .binary32 =>
-        openSession (step := step) (α := Float32) trainer scheduler
+        openSession (step := step) (binary64? := binary64?) (α := Float32) trainer scheduler
           (ofFloat (α := Float32)) TensorTransfer.readFloatTensor
           TensorTransfer.toFloat
           (initialState?.map fun state => state.map (Tensor.map (ofFloat (α := Float32))))
@@ -825,7 +841,8 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
           (lower? := some fun state => .native (lowerState trainer state))
     -- Only binary32 has a lowering (`LoweredModel`): binary64 and the 16-bit formats carry none.
     | .native, .binary64 =>
-        openSession (step := step) (α := Float) trainer scheduler id (fun tensor => pure tensor)
+        openSession (step := step) (binary64? := binary64?) (α := Float) trainer scheduler id
+          (fun tensor => pure tensor)
           pure initialState? (select := (·.nativeBinary64))
     | .ieee, .binary32 =>
         openSession (step := step)
@@ -843,13 +860,13 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
           (initialState?.map fun state => state.map (Tensor.map ofFloat))
           (select := (·.ieeeBinary64))
     | .native, .binary16 =>
-        openSession (step := step) (α := Half) trainer scheduler
+        openSession (step := step) (binary64? := binary64?) (α := Half) trainer scheduler
           (ofFloat (α := Half)) TensorTransfer.readFloatTensor
           TensorTransfer.toFloat
           (initialState?.map fun state => state.map TensorTransfer.halfOfFloat)
           (castTensor := TensorTransfer.halfOfFloat) (select := (·.nativeBinary16))
     | .native, .bfloat16 =>
-        openSession (step := step) (α := BFloat16) trainer scheduler
+        openSession (step := step) (binary64? := binary64?) (α := BFloat16) trainer scheduler
           (ofFloat (α := BFloat16)) TensorTransfer.readFloatTensor
           TensorTransfer.toFloat
           (initialState?.map fun state => state.map TensorTransfer.bfloat16OfFloat)

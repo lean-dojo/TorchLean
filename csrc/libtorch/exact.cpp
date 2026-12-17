@@ -567,6 +567,31 @@ __noinline__ __device__ Word ratio(bool negative, const unsigned int* n, int cou
 }
 )CUDA";
 
+// The exact recovery of `a b / c` at one entry, shared by the quotient and the fused `mulDiv`
+// kernels: `previous` where an operand is not finite or `c` is zero, the zero rule where `a` or `b`
+// is zero, and otherwise the exact quotient rounded once (by binary64 intervals where they decide
+// it, for the formats narrower than binary64, else in limbs).
+constexpr char quotient_recovery[] = R"CUDA(
+__device__ inline Word recoverQuotient(Word aw, Word bw, Word cw, Word previous) {
+  const Value x = decode(aw), y = decode(bw), z = decode(cw);
+  if (!x.finite || !y.finite || !z.finite || !z.mantissa) return previous;
+  if (!x.mantissa || !y.mantissa) return isZero(previous) ? previous : positiveZero();
+  const bool negative = x.negative != y.negative;
+#if TL_FAST
+  {
+    // The product of two values of a format narrower than binary64 is exact in binary64.
+    const double numerator = toDouble(x) * toDouble(y), denominator = toDouble(z);
+    const Interval q = {__ddiv_rd(numerator, denominator), __ddiv_ru(numerator, denominator)};
+    Word word;
+    if (decided(q, word)) return word;
+  }
+#endif
+  unsigned int m[4];
+  productLimbs(x.mantissa, y.mantissa, 0, false, m);
+  return ratio(negative, m, 4, (long long)x.exponent + y.exponent, &z, 1, previous);
+}
+)CUDA";
+
 // The quotient kernel (`exact::quotient`), one thread per entry.
 constexpr char quotient_kernel[] = R"CUDA(
 extern "C" __global__ void torchlean_kernel(
@@ -575,26 +600,33 @@ extern "C" __global__ void torchlean_kernel(
   const unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= n) return;
   const Word previous = ordinary[index];
-  if (!flags[index]) { out[index] = previous; return; }
-  const Value x = decode(a[index]), y = decode(b[index]), z = decode(c[index]);
-  if (!x.finite || !y.finite || !z.finite || !z.mantissa) { out[index] = previous; return; }
-  if (!x.mantissa || !y.mantissa) {
-    out[index] = isZero(previous) ? previous : positiveZero();
-    return;
-  }
-  const bool negative = x.negative != y.negative;
-#if TL_FAST
-  {
-    // The product of two values of a format narrower than binary64 is exact in binary64.
-    const double numerator = toDouble(x) * toDouble(y), denominator = toDouble(z);
-    const Interval q = {__ddiv_rd(numerator, denominator), __ddiv_ru(numerator, denominator)};
-    Word word;
-    if (decided(q, word)) { out[index] = word; return; }
-  }
-#endif
-  unsigned int m[4];
-  productLimbs(x.mantissa, y.mantissa, 0, false, m);
-  out[index] = ratio(negative, m, 4, (long long)x.exponent + y.exponent, &z, 1, previous);
+  out[index] = flags[index] ? recoverQuotient(a[index], b[index], c[index], previous) : previous;
+}
+)CUDA";
+
+// The fused `mulDiv` kernel (`exact::mul_div`), one thread per entry, binary32 and binary64:
+// `Numeric.mulDiv a b c`, the product `x * y` of the factors `(a / c, b)` where both `|c| > 1` and
+// `|a| > |b|` hold or neither does and `(a, b / c)` elsewhere (a comparison with a NaN false), in
+// ATen's arithmetic (`over`, `times`), and at an entry where `a`, `b` and `c` are finite, `c` is
+// nonzero and the range flag of the quotient or of the product is raised, the exact `a b / c`
+// rounded once (`recoverQuotient`). It is the composite of ATen operations in `torchlean.cpp`'s
+// `mul_div` followed by `quotient_kernel`, in one launch.
+constexpr char mul_div_kernel[] = R"CUDA(
+extern "C" __global__ void torchlean_kernel(
+    const Word* a, const Word* b, const Word* c, Word* out, unsigned long long n) {
+  const unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= n) return;
+  const double va = valueOf(a[index]), vb = valueOf(b[index]), vc = valueOf(c[index]);
+  const bool first = (fabs(vc) > 1.0) == (fabs(va) > fabs(vb));
+  const double numerator = first ? va : vb;
+  const double q = over(numerator, vc);
+  const double fx = first ? q : va, fy = first ? vb : q;
+  const double p = times(fx, fy);
+  const Word previous = wordOf(p);
+  const bool defined = isfinite(va) && isfinite(vb) && isfinite(vc) && vc != 0.0;
+  out[index] = defined && (quotientFlag(numerator, q) || productFlag(fx, fy, p))
+                   ? recoverQuotient(a[index], b[index], c[index], previous)
+                   : previous;
 }
 )CUDA";
 
@@ -1746,18 +1778,21 @@ std::string kernel_source(ScalarType dtype, int kind) {
     text = source(dtype, "#define TL_LIMBS3 " + std::to_string(limbs(3 * s + 32 + 1 + 1 + 2)) +
                              "\n#define TL_LIMBST " + std::to_string(limbs(4 * s + 122)) + "\n",
                   softmax_kernel);
-  } else if (kind == 5 || kind == 8 || kind == 9) {
+  } else if (kind == 5 || kind == 8 || kind == 9 || kind == 22) {
     // Factors of a numerator term and of the divisor; the terms of a numerator, at most four,
     // carry at most one bit of coefficient (`2 g dc a b`).
-    const int factors = kind == 5 ? 2 : kind == 8 ? 3 : 4;
-    const int divisors = kind == 5 ? 1 : kind == 8 ? 2 : 3;
+    const int factors = kind == 5 || kind == 22 ? 2 : kind == 8 ? 3 : 4;
+    const int divisors = kind == 5 || kind == 22 ? 1 : kind == 8 ? 2 : 3;
     const int f = parameters(dtype).f;
     text = source(dtype,
                   "#define TL_LIMBS " + std::to_string(limbs(factors * s + 1 + 2 + 1 + 2)) +
                       "\n#define TL_MLIMBS " + std::to_string(limbs(factors * (f + 1) + 1)) +
                       "\n#define TL_WIDE " + std::to_string(64 * divisors + f + 40) + "\n",
                   std::string(flag_prelude) + ratio_prelude +
-                      (kind == 5 ? quotient_kernel : kind == 8 ? tangent_kernel : divisor_kernel));
+                      (kind == 5    ? std::string(quotient_recovery) + quotient_kernel
+                       : kind == 22 ? std::string(quotient_recovery) + mul_div_kernel
+                       : kind == 8  ? std::string(tangent_kernel)
+                                    : std::string(divisor_kernel)));
   } else if (kind == 10 || kind == 11 || kind == 21) {
     text = source(dtype, "", std::string(flag_prelude) + normalization_prelude +
                                  (kind == 10   ? rescaled_kernel
@@ -1779,7 +1814,7 @@ std::string kernel_source(ScalarType dtype, int kind) {
 
 // The kernel source of each kind for `dtype`, made and hashed once (`kernel_text_of`).
 const KernelText& kernel(ScalarType dtype, int kind) {
-  constexpr size_t kinds = 22, dtypes = 32;
+  constexpr size_t kinds = 23, dtypes = 32;
   const auto code = static_cast<size_t>(dtype);
   TORCHLEAN_CHECK(code < dtypes && kind >= 0 && static_cast<size_t>(kind) < kinds,
                   "exact recovery: no kernel of kind ", kind, " for this dtype");
@@ -1921,6 +1956,13 @@ Tensor quotient(const Tensor& ordinary, const Tensor& flags, const Tensor& a, co
        reinterpret_cast<uint64_t>(out.mutable_data_ptr()), n}}};
   enqueue_rows(kernel(dtype, 5), launches, {x, y, z, marks, previous, out});
   return out;
+}
+
+Tensor mul_div(const Tensor& a, const Tensor& b, const Tensor& c) {
+  const auto dtype = a.scalar_type();
+  TORCHLEAN_CHECK(dtype == kFloat || dtype == kDouble,
+                  "exact recovery: the fused mulDiv takes binary32 or binary64");
+  return pointwise(22, {a, b, c}, "mulDiv");
 }
 
 Tensor tangent(const Tensor& a, const Tensor& b, const Tensor& c, const Tensor& da,

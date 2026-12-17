@@ -9,6 +9,7 @@ module
 public import TorchLean.NN.ScalarTrainer.ParamList
 public import TorchLean.NN.ScalarTrainer.EagerOps
 public import TorchLean.NN.Session.Optimizer
+public import TorchLean.NN.ScalarTrainer
 
 /-!
 # Recording Trainer Inputs
@@ -49,13 +50,27 @@ def ParamList.use {α : Type} [Storage α] [TensorTransfer α] :
       let refs ← use (α := α) (ss := ss) parameters compute session
       pure (.cons ref refs)
 
-/-- Record input tensors as tape leaves in pack order. -/
-def Session.inputPack {α : Type} [Storage α] [TensorTransfer α] :
-    {ss : List Shape} → TensorPack α ss → SessionM α (Pack (TensorRef α) ss)
+/-- Record input tensors as tape leaves in pack order, each with `record`. -/
+def Session.recordPack {α β : Type} [Storage α] [Storage β]
+    (record : {s : Shape} → Session α → Tensor β s → IO (TensorRef α s)) :
+    {ss : List Shape} → TensorPack β ss → SessionM α (Pack (TensorRef α) ss)
   | .nil, .nil => pure .nil
-  | s :: ss, .cons input inputs => fun session => do
-      let ref ← Session.input (α := α) (sh := s) session input
-      let refs ← inputPack (α := α) (ss := ss) inputs session
+  | _ :: ss, .cons input inputs => fun session => do
+      let ref ← record session input
+      let refs ← recordPack record (ss := ss) inputs session
       pure (.cons ref refs)
+
+/-- Record input tensors as tape leaves in pack order (`Session.input`). -/
+def Session.inputPack {α : Type} [Storage α] [TensorTransfer α] {ss : List Shape}
+    (inputs : TensorPack α ss) : SessionM α (Pack (TensorRef α) ss) :=
+  Session.recordPack (fun session input => Session.input session input) inputs
+
+/-- Record the value inputs of a trainer's sample as tape leaves in pack order: tensors in `α` with
+`Session.input`, binary64 tensors with `Session.inputBinary64`. -/
+def Session.inputsPack {α : Type} [Storage α] [TensorTransfer α] {ss : List Shape} :
+    ScalarTrainer.Inputs α ss → SessionM α (Pack (TensorRef α) ss)
+  | .values inputs => Session.inputPack inputs
+  | .binary64 inputs =>
+      Session.recordPack (fun session input => Session.inputBinary64 session input) inputs
 
 end TorchLean

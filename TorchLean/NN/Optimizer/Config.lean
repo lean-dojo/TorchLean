@@ -50,13 +50,16 @@ namespace optim
 SGD's options: plain SGD at `momentum := none`, and heavy-ball momentum with coefficient `μ` at
 `momentum := some μ`, which keeps a momentum buffer. `some 0` is not `none`: its state has the
 buffer, and its first buffer `0 * 0 + g` turns a `-0` gradient entry into `+0`
-(`optim.MomentumSGD.init`).
+(`optim.MomentumSGD.init`). `weightDecay := some λ` adds `p * λ` to the gradient of every
+parameter `p` before the step, torch's coupled `weight_decay`; `none` adds nothing.
 -/
 structure SGD.Options (α : Type) where
   /-- Learning rate. -/
   lr : α
   /-- Momentum coefficient, `none` for plain SGD. -/
   momentum : Option α := none
+  /-- Coupled weight decay (torch's `weight_decay`), `none` for none. -/
+  weightDecay : Option α := none
 deriving Repr
 
 /-- AdaGrad's options. -/
@@ -77,7 +80,8 @@ structure RMSprop.Options (α : Type) where
   eps : α
 deriving Repr
 
-/-- Adam's options. -/
+/-- Adam's options. `coupledWeightDecay := some λ` adds `p * λ` to the gradient of every parameter
+`p` before the step, torch's `Adam(weight_decay=λ)`; AdamW's decoupled decay is its own field. -/
 structure Adam.Options (α : Type) where
   /-- Learning rate. -/
   lr : α
@@ -85,6 +89,8 @@ structure Adam.Options (α : Type) where
   betas : α × α
   /-- Numerical stabilizer. -/
   eps : α
+  /-- Coupled weight decay (torch `Adam`'s `weight_decay`), `none` for none. -/
+  coupledWeightDecay : Option α := none
 deriving Repr
 
 /-- AdamW's options: Adam's, and the decoupled weight decay. -/
@@ -135,7 +141,8 @@ deriving Repr
 
 /-- The options with every scalar converted by `cast`. -/
 def SGD.Options.map {α β : Type} (cast : α → β) (options : SGD.Options α) : SGD.Options β :=
-  { lr := cast options.lr, momentum := options.momentum.map cast }
+  { lr := cast options.lr, momentum := options.momentum.map cast
+    weightDecay := options.weightDecay.map cast }
 
 /-- The options with every scalar converted by `cast`. -/
 def Adagrad.Options.map {α β : Type} (cast : α → β) (options : Adagrad.Options α) :
@@ -150,7 +157,7 @@ def RMSprop.Options.map {α β : Type} (cast : α → β) (options : RMSprop.Opt
 /-- The options with every scalar converted by `cast`. -/
 def Adam.Options.map {α β : Type} (cast : α → β) (options : Adam.Options α) : Adam.Options β :=
   { lr := cast options.lr, betas := (cast options.betas.1, cast options.betas.2)
-    eps := cast options.eps }
+    eps := cast options.eps, coupledWeightDecay := options.coupledWeightDecay.map cast }
 
 /-- The options with every scalar converted by `cast`. -/
 def AdamW.Options.map {α β : Type} (cast : α → β) (options : AdamW.Options α) :
@@ -340,6 +347,10 @@ def plain : optim.Config := optim.sgd { lr := 0.01 }
 
 def withMomentum : optim.Config :=
   optim.sgd { lr := 0.01, momentum := some 0.9 }
+
+-- `torch.optim.SGD(params, lr=0.1, momentum=0.9, weight_decay=5e-4)`.
+def withDecay : optim.Config :=
+  optim.sgd { lr := 0.1, momentum := some 0.9, weightDecay := some 5e-4 }
 ```
 -/
 def sgd (config : SGD.Config) : Config :=
@@ -361,6 +372,9 @@ Example:
 -- `torch.optim.Adam(params, lr=1e-3)`: same default moments, same stabilizer
 -- (Kingma and Ba, "Adam: A Method for Stochastic Optimization", ICLR 2015).
 def optimizer : optim.Config := optim.adam { lr := 1e-3 }
+
+-- `torch.optim.Adam(params, lr=5e-3, weight_decay=5e-4)`: the decay joins the gradient.
+def coupled : optim.Config := optim.adam { lr := 5e-3, coupledWeightDecay := some 5e-4 }
 ```
 -/
 def adam (config : Adam.Config) : Config :=
@@ -418,14 +432,20 @@ def describe (optimizer : Config) : String :=
   let renderBetas (betas : Float × Float) : String := s!"({render betas.1}, {render betas.2})"
   match toView optimizer with
   | .sgd o =>
-      s!"optim.sgd \{ lr := {render o.lr}, momentum := {renderOption o.momentum} }"
+      let decay := match o.weightDecay with
+        | none => ""
+        | some _ => s!", weightDecay := {renderOption o.weightDecay}"
+      s!"optim.sgd \{ lr := {render o.lr}, momentum := {renderOption o.momentum}{decay} }"
   | .adagrad o =>
       s!"optim.adagrad \{ lr := {render o.lr}, eps := {render o.eps} }"
   | .rmsprop o =>
       s!"optim.rmsprop \{ lr := {render o.lr}, alpha := {render o.alpha}, eps := {render o.eps} }"
   | .adam o =>
+      let decay := match o.coupledWeightDecay with
+        | none => ""
+        | some _ => s!", coupledWeightDecay := {renderOption o.coupledWeightDecay}"
       s!"optim.adam \{ lr := {render o.lr}, betas := {renderBetas o.betas}, "
-        ++ s!"eps := {render o.eps} }"
+        ++ s!"eps := {render o.eps}{decay} }"
   | .adamW o =>
       s!"optim.adamW \{ lr := {render o.lr}, weightDecay := {render o.weightDecay}, "
         ++ s!"betas := {renderBetas o.betas}, eps := {render o.eps} }"
@@ -481,6 +501,8 @@ def validate (optimizer : Config) : Except String Unit :=
   | .sgd o => do
       Context.requireWithin "optimizer: learning rate" (some 0) none o.lr
       if let some momentum := o.momentum then requireUnitInterval "momentum" momentum
+      if let some decay := o.weightDecay then
+        Context.requireWithin "optimizer: weight decay" (some 0) none decay
   | .adagrad o => do
       Context.requireWithin "optimizer: learning rate" (some 0) none o.lr
       Context.requireWithin "optimizer: eps" (some 0) none o.eps (closed := false)
@@ -493,6 +515,8 @@ def validate (optimizer : Config) : Except String Unit :=
       requireUnitInterval "betas.1" o.betas.1
       requireUnitInterval "betas.2" o.betas.2
       Context.requireWithin "optimizer: eps" (some 0) none o.eps (closed := false)
+      if let some decay := o.coupledWeightDecay then
+        Context.requireWithin "optimizer: weight decay" (some 0) none decay
   | .adamW o => do
       Context.requireWithin "optimizer: learning rate" (some 0) none o.lr
       Context.requireWithin "optimizer: weight decay" (some 0) none o.weightDecay

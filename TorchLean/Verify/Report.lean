@@ -39,8 +39,8 @@ inductive Algorithm where
   | crown
   /-- Fixed-relaxation alpha-CROWN with the ReLU phases IBP proves, without beta splits or a
   branch-and-bound search. Its forward pass `CROWN.Op.outputBoxAlphaCROWN?` needs the exact algebra
-  `LawfulContext α`, which `trained.verify` does not ask for, so `trained.verify` runs directed
-  CROWN for it at every scalar and the report says `CROWN`. -/
+  `LawfulContext α`, which `trained.verify` does not ask for, so `trained.verify` rejects it with an
+  error that names `crown`. -/
   | alphaCROWN
   deriving DecidableEq, Repr
 

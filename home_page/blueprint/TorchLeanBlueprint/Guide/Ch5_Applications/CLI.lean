@@ -480,6 +480,9 @@ Training:
   --lr X             learning rate
   --log PATH|false   write a TrainLog JSON, or disable logging
   --cuda-mem-watch N sample CUDA allocator state every N updates
+  --save-init PATH   write the state before the first update
+  --batch-order PATH minibatches from a file of uint32 sample indices
+  --metrics-out DIR  per-update losses in DIR/log.jsonl, median time in DIR/result.json
 
 Runtime:
   --device auto|cpu|gpu|cuda

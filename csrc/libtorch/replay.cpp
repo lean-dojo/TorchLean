@@ -420,9 +420,10 @@ std::optional<lean_obj_res> record(Region& r, void* function, bool io, bool isla
       for (const auto& form : made.objects) escape(rec, form);
     // An island's results must be new buffers, because the next segment reads copies of them.
     if (island && !fresh(made.result)) refuse(r, "an island whose result holds an older buffer");
-    // If the replay is already shared between threads, the objects the log now keeps are marked
-    // for sharing too.
-    if (lean_is_mt(r.owner.get())) share(made, rec);
+    // If the replay is already shared between threads, or persistent (a value of an
+    // `initialize`, which any thread may use), the objects the log now keeps are marked for
+    // sharing too.
+    if (!lean_is_st(r.owner.get())) share(made, rec);
   } catch (const std::exception& error) {
     refuse(r, error.what());
   }
@@ -516,7 +517,7 @@ Tensor* pinned(ScalarType dtype, size_t count) {
   return nullptr;
 }
 
-Tensor* staging(b_lean_obj_arg object, ScalarType dtype, size_t count) {
+Tensor* staging(b_lean_obj_arg object, ScalarType dtype, size_t count, HostKind kind) {
   Region* r = region;
   if (!r || !r->current) return nullptr;
   auto& rec = *r->recording;
@@ -533,7 +534,7 @@ Tensor* staging(b_lean_obj_arg object, ScalarType dtype, size_t count) {
     if (form.kind == Form::Object && form.object.get() == object) {
       form.kind = Form::Host;
       form.index = static_cast<uint32_t>(rec.uploads.size());
-      rec.uploads.push_back({dtype, count, {}, lean_is_array(const_cast<lean_object*>(object))});
+      rec.uploads.push_back({dtype, count, {}, kind, {}});
       call.uploads.push_back(form.index);
       return nullptr;
     }

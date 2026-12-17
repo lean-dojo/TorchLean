@@ -229,8 +229,8 @@ The main examples:
   instances needs its own proof of them. The executable output-box APIs seed propagation with the
   requested input region. The forward pass `Op.outputBoxAlphaCROWN?` reassociates affine
   coefficients in the scalar's own arithmetic, so it asks for an ordered field with the evidence
-  `LawfulContext α` and runs at no rounded scalar. The verification API's `alphaCROWN` algorithm
-  runs directed CROWN (`Op.outputBoxCROWN?`) and reports `crown`. An exact-real transfer theorem
+  `LawfulContext α` and runs at no rounded scalar. The verification API rejects a request for
+  `alphaCROWN` with an error. An exact-real transfer theorem
   alone does not justify such reassociation in binary32. The node-certificate verdict
   `TorchLean.Certificate.CROWNNode.check` decides by `FiniteArtifact.isAccepted`, and for
   linear/ReLU chains `TorchLean.Certificate.FiniteArtifact.isAccepted_graph_sound` proves the
@@ -314,10 +314,20 @@ Proofs observe these representations through the ordinary `Storage.toArray` laws
 - rank-two transpose for ordinary `Array α` storage
 - the rounding of every entry of a `FloatArray` to binary32 into a new array of boxed `Float32`
   values (`TensorTransfer.float32Array`, `torchlean_float32_array_of_float_array`), which
-  `TensorTransfer.float32OfFloat` and so every binary32 session's input and dataset conversion
-  runs. Its Lean model is `values.data.map Float.toFloat32`; the C loop rounds with `(float)x`,
-  the conversion Lean's runtime itself uses for `Float.toFloat32`, and boxes each value with
-  `lean_box_float32`
+  `TensorTransfer.float32OfFloat` and so every host conversion of a binary32 session's inputs and
+  datasets runs (a configured CUDA session's step uploads its inputs from binary64 instead, below).
+  Its Lean model is `values.data.map Float.toFloat32`; the C loop rounds with `(float)x`, the
+  conversion Lean's runtime itself uses for `Float.toFloat32`, and boxes each value with
+  `lean_box_float32`. Entries with the same binary32 bits may share one box: a 256-slot table local
+  to the call remembers the latest box of each slot, and an entry equal to its slot's value takes a
+  reference to it. Boxes are immutable, so sharing changes no value a reader sees
+- the widening of every boxed `Float32` entry of an array to binary64 into a new `FloatArray`
+  (`TensorTransfer.float32Values`, `torchlean_float_array_of_float32_array`), which
+  `TensorTransfer.flattenFloat32` runs, and with it the binary32 uploads that go through the
+  device cache of constants and the host optimizer's reads of its state (other binary32 uploads
+  read the boxes directly, below). Its Lean model is the fold that pushes `Float32.toFloat` of each
+  entry; the C loop widens with `(double)x`, the conversion Lean's runtime uses for
+  `Float32.toFloat`
 - a bounded table of the position arrays that the CUDA index entries derive from host index data
   (`Shape.Positions.memo`, `torchlean_positions_memo`). Its Lean model is `compute ()`. The table
   returns a kept array, without running `compute`, only for an equal key, a matching owner and an
@@ -818,24 +828,60 @@ mixing, and inverse FFT call the library's numerical primitives.
   names the entries rests on Lean's runtime: an array with more than one reference is copied, not
   changed, when it is updated, and the cache's reference keeps it from being freed and its address
   reused. Sharing the tensor is sound by the rule above. Inside a replay region the cache is not
-  used, so a replay re-stages each call's array as it does every upload. Bounded at 512 entries
+  used: a replay stages each call's array as it stages every upload (below). Bounded at 512 entries
   and 256 MiB, least recently used first out, except that the newest entry stays even above
   256 MiB; a dropped entry is uploaded again at its next call.
 - Index vectors (`Buffer.gatherOuter`, `Buffer.scatterAddOuter`) and masks reach the device as
   host uploads of a Lean `Array` of small naturals or Booleans (`upload_naturals`), both vectors of
   an outer sum through the device cache of constants above (`cached_naturals`), which a replay
-  stages at every replay as it stages the values of a `FloatArray` (`replay::staging`), so these
+  stages as it stages the values of a `FloatArray` (`replay::staging`), so these
   exports read no index on the host and are replayable. Positions derived from index data that do
   not change are the same array at every call (`Shape.Positions.memo`), which the cache finds by
   its address. The one exception, a binary16 or bfloat16
   scatter-add with deterministic reductions, reads the positions on the host and refuses the
   region.
+- A replay fills an upload's staging tensor from the call's host array at each replay, except
+  when the staging copies words without floating-point arithmetic (binary32 boxes into binary32,
+  a `FloatArray` into binary64, naturals into 64-bit integers; `exact_staging`) and the array is
+  the one whose words the staging holds (`Upload::staged` in `replay_log.h`): the replay keeps a
+  reference to that array, so by the same rule of Lean's runtime the array has not changed. A
+  bound dataset's sample is then copied to the device from the staging tensor at every replay, but
+  read on the host again only when another array has been staged in its place, or after a capture,
+  which drops the reference. The reference is marked for sharing when the replay is shared between
+  threads or persistent, and Lean's traversals of the replay visit it. The wait for the previous
+  replay before the uploads is kept either way.
+  Binary32 tensors that are not constants are uploaded from their boxed values
+  (`Buffer.ofBinary32ArrayIO`, `upload_binary32`, a third kind of host array in the staging), read
+  with `lean_unbox_float32`; a binary32 buffer gets the words an upload of the widened `FloatArray`
+  gets, signaling NaNs quieted as that round trip quiets them, and other dtypes round the widening.
+  The equality holds in the default floating-point environment (round to nearest, no flushing of
+  subnormals, NaNs propagated rather than replaced by the default NaN); a caller that changes the
+  host's controls can see the widened path differ: on x86 a DAZ the caller set applies to the
+  widening that a constant upload does in Lean code before the export's `HostFloatMode` clears it,
+  and on AArch64 `HostFloatMode` does not reset FZ or DN. A replay stages its uploads in the host
+  floating-point environment of an export (`HostFloatMode`), as an eager upload does.
+- A configured CUDA session hands the samples of `Trainer.Session.step` to the trainer's step in
+  binary64 (`Trainer.Runner.Batch.binary64`, `ScalarTrainer.Inputs.binary64`), and the step uploads
+  each value input from its binary64 values (`TensorTransfer.toSomeBufferOfBinary64`,
+  `Session.inputBinary64`): for a scalar with `TensorTransfer.deferredInitial` (binary32, binary64)
+  and no other compute dtype with `Buffer.ofFloatArrayIO`, which rounds each value once to the
+  scalar's dtype, and otherwise through the host conversion (`TensorTransfer.ofFloatTensor`) as
+  before. That this gives the words of uploading the conversion is the trusted claim
+  `deferredInitial` states, the one the initial values of parameters (`Param.Residency.source`)
+  already rest on: tested (`TorchLeanTest/CUDA/Replay.lean` `checkBinary64Uploads`, NaN payloads,
+  signed zeros, subnormals, ties and overflow; `TorchLeanTest/CUDA/BatchStep.lean`
+  `checkBinary64Batch`, the losses and parameters of three steps), not proved, in the default
+  floating-point environment: the upload rounds under `HostFloatMode`, the host conversion in the
+  caller's environment. A bound dataset (`Session.bind`) is converted to the scalar once and its
+  samples are uploaded from that tensor as before, so its uploads keep the staging shortcut of
+  replays above; a replay is kept per form of the value inputs (`ScalarTrainer.Replays`).
 - With `replay := true` in `Session.Config` (off by default), a CUDA training step after the first
   of its batch size replays the native calls of its samples and their mean as CUDA graphs, or HIP
   graphs in a ROCm build (`TorchLean/CUDA/LibTorch/Replay.lean`; `csrc/libtorch/replay.cpp`,
-  `replay_capture.cpp`, `replay_launch.cpp`), one replay per batch size and per whether the loss is
-  read, at most `ScalarTrainer.Replays.capacity` of them kept, and after each step only as many as
-  hold at most `Session.Config.replayBytes?` bytes of device memory together, the step's own replay
+  `replay_capture.cpp`, `replay_launch.cpp`), one replay per batch size, per whether the loss is
+  read and per form of the samples' value inputs, at most `ScalarTrainer.Replays.capacity` of them
+  kept, and after each step only as many as hold at most `Session.Config.replayBytes?` bytes of
+  device memory together, the step's own replay
   excepted (`ScalarTrainer.step`, `Replay.Stats.deviceBytes`). A replayed region is trusted to
   compute what its logged calls compute: each captured kernel must compute, on inputs with the same
   bits, dtypes, sizes and storage, what it computes when launched alone, and each export marked

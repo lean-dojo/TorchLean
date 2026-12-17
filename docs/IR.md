@@ -222,10 +222,12 @@ checked program gives no derivative rule, range rule or export translation, so a
 one must report the custom operation as unsupported.
 
 `custom_op f` declares such an operation: `f.op scalar s` is the operator `Op.custom` named
-`CustomOp.wireName "N.f" scalar s`, for `f` declared in the namespace `N`, and `f.register env
-scalar s kernel` is the registry `env` (`Program.Env`) with the program of the certified kernel
-`kernel` under that name. `Artifact.load` with that registry gives the step its program, while
-`TorchLean.IR.load` still refuses it. A graph recorded from model code holds the operators of `f`'s
+`CustomOp.wireName "N.f#<fingerprint>" scalar s`, for `f` declared in the namespace `N`, where
+the fingerprint hashes the formula's source text, so a saved graph does not run against a changed
+formula of the same name. `f.register env scalar s kernel` is the registry `env`
+(`Program.Env`) with the program of the certified kernel `kernel` under that name.
+`Artifact.load` with that registry gives the step its program, while `TorchLean.IR.load` still
+refuses it. A graph recorded from model code holds the operators of `f`'s
 body instead, with their rules. With declared derivatives it also holds those of the derivatives,
 which give the recorded value its gradient and tangent (`CustomOp.withSlopes`).
 

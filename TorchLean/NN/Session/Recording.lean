@@ -92,6 +92,14 @@ def getData {α : Type} [Storage α] [TensorTransfer α] (s : Session α) (p : P
     IO.ofExcept <| (Tape.requireData (← s.cpuTape) p id).mapError fun e =>
       IO.userError s!"torch: {e}"
 
+/-- Record an uploaded input as a leaf on the CUDA tape (`input`, `inputBinary64`). -/
+private def cudaInputLeaf {α : Type} [Storage α] (s : Session α) {sh : Shape}
+    (buffer : LibTorch.SomeBuffer) (name : Option String) (requiresGrad : Bool) :
+    IO (TensorRef α sh) := do
+  let id ← s.recordCUDAPure fun tape =>
+    Tape.leaf (t := tape) (value := buffer) (name := name) (requiresGrad := requiresGrad)
+  s.makeTensorRef id
+
 /--
 Record an external input tensor as a leaf on the tape.
 
@@ -107,17 +115,28 @@ def input {α : Type} [Storage α] [TensorTransfer α]
   IO (TensorRef α sh) := do
   let requiresGrad := s.gradEnabled && requiresGrad
   if s.options.isCUDA then
-    let buffer ← TensorTransfer.toSomeBuffer (α := α) (s := sh) v
-      (dtype? := s.options.computeDType?) (constant := constant)
-    let id ← s.recordCUDAPure fun tape =>
-      Tape.leaf (t := tape) (value := buffer)
-        (name := name) (requiresGrad := requiresGrad)
-    s.makeTensorRef id
+    s.cudaInputLeaf (sh := sh) (← TensorTransfer.toSomeBuffer (α := α) (s := sh) v
+      (dtype? := s.options.computeDType?) (constant := constant)) name requiresGrad
   else
     let id ← s.recordCPUPure fun tape =>
       Tape.leaf (t := tape) (value := .ofTensor v)
         (name := name) (requiresGrad := requiresGrad)
     s.makeTensorRef id
+
+/-- Record binary64 values as an input leaf of `α`, with the values `input` records for their
+conversion (`TensorTransfer.ofFloatTensor`). On CUDA they are uploaded with
+`TensorTransfer.toSomeBufferOfBinary64` at the session's compute dtype, which makes no host tensor
+of `α` for a scalar with `TensorTransfer.deferredInitial` and no other compute dtype; on the CPU
+they are converted and recorded with `input`. -/
+def inputBinary64 {α : Type} [Storage α] [TensorTransfer α]
+    (s : Session α) {sh : Shape}
+    (v : Tensor Float sh) (name : Option String := none) (requiresGrad : Bool := false) :
+    IO (TensorRef α sh) := do
+  if s.options.isCUDA then
+    s.cudaInputLeaf (sh := sh) (← TensorTransfer.toSomeBufferOfBinary64 (α := α) (s := sh) v
+      (dtype? := s.options.computeDType?)) name (s.gradEnabled && requiresGrad)
+  else
+    s.input (← TensorTransfer.ofFloatTensor v) name requiresGrad
 
 /-- Record a constant leaf that never receives gradients (`Ops.const`). On CUDA its values go
 through the device cache of constants (`TensorTransfer.toSomeBuffer` with `constant := true`,

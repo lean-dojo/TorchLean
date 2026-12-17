@@ -118,7 +118,9 @@ minibatch and reads back the losses it logs.
   once it is written as a rule. Where an update `(m / (σ + ε)) lr` loses range, the device takes
   its exact value rounded once, as the host does, in binary64 too. Adam, AdamW, Muon and SOAP have
   device steps of their own, and `ParamList.update` moves target networks by Polyak averaging
-  (`optim.Polyak.rule`) on the device.
+  (`optim.Polyak.rule`) on the device. L-BFGS (`nn.ObjectiveModule.lbfgs`) keeps its flat
+  parameters, gradients and history on the device and reads back only the loss of each evaluation
+  and the scalar of each dot product and norm, as `torch.optim.LBFGS` does.
 - **Range guards.** The scaled batched product, attention's values pullback and `mul_div` check
   their operands and results on the device (products outside the dtype's range, tiny or zero
   results, intermediates that are not finite), and an entry they flag is recomputed there as its

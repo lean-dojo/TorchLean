@@ -178,11 +178,12 @@ def generate
 
 /--
 Train the model and print its argmax predictions for the prompt before and after training. The
-result holds the losses before and after training and the generated text, for the log.
+result holds the updates taken, the losses before and after training and the generated text, for
+the log.
 -/
 def train (runtime : Session.Config) (corpus : String)
     (options : Options) :
-    IO (Float × Float × String) := do
+    IO (Nat × Float × Float × String) := do
   CLI.Training.RunOptions.requireBatch exeName options.training.toRunOptions 1
   let samples := samples corpus options.windows
   let reportSample := sample <|
@@ -213,7 +214,7 @@ def train (runtime : Session.Config) (corpus : String)
   IO.println s!"  corpus_bytes={corpus.toByteArray.size} windows={samples.size}"
   IO.println s!"  sampling=top_k({options.generation.topK}), temperature={
     options.generation.temperature}, seed={options.generation.seed}"
-  pure (lossBefore, lossAfter, generated)
+  pure (trained.report.steps, lossBefore, lossAfter, generated)
 
 /--
 CLI entrypoint for the Mamba text command. The trainer's own log is disabled, and the command writes
@@ -232,7 +233,7 @@ def main (args : List String) : IO UInt32 := do
         Options.parse rest
       CLI.requireNoArgs exeName rest
       let corpusText ← Corpus.read exeName corpus
-      let (lossBefore, lossAfter, generated) ← train runtime corpusText options
+      let (steps, lossBefore, lossAfter, generated) ← train runtime corpusText options
       let extraNotes :=
         #[s!"data={corpus}", Training.deviceNote runtime,
           s!"windows={options.windows}", s!"lr={options.training.lr}",
@@ -240,7 +241,7 @@ def main (args : List String) : IO UInt32 := do
             options.training.cudaMemorySampleEvery]
       Text.writeGenerationLog
         options.training.logDestination
-          "Mamba text training" options.training.steps lossBefore lossAfter
+          "Mamba text training" steps lossBefore lossAfter
         options.generation (some (Text.quote generated)) extraNotes
     )
 

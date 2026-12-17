@@ -60,7 +60,8 @@ side. These have their own README:
   theorems.
 - [`Data/`](Data/README.md): `Data.Dataset`, its constructors and file sources.
 - [`Autograd/`](Autograd/README.md): the `autograd` transforms and their proofs.
-- [`Optimizer/`](Optimizer/README.md): the `optim` updates and the proofs about them.
+- [`Optimizer/`](Optimizer/README.md): the `optim` updates and the proofs about them, and L-BFGS,
+  whose closure-based step `Module/LBFGS.lean` runs on objective modules.
 - [`Kernel/`](Kernel/README.md): custom scalar calculations on the entries of a tensor, run on the
   CPU or GPU.
 - [`IR/`](IR/README.md): the graph IR, its import, evaluation and lowering.

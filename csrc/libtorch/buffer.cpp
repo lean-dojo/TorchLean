@@ -144,28 +144,39 @@ Tensor bernoulli(uint32_t n, double probability, const Tensor& key, ScalarType d
   return aten<"to.dtype">(aten<"lt.Tensor">(draws, scalar_for(draws, p)), dtype);
 }
 
-// The device tensor of the `n` entries of the host array `object` (a `FloatArray` or an `Array` of
-// naturals, which `stage` reads) in `dtype`. The values are copied into pinned memory before Lean
-// can release or mutate the borrowed host array. The transfer from there does not block the host:
-// ATen's caching host allocator keeps the pinned block until the copy has run on the current
-// stream. A replay being captured copies from its own pinned buffer, which each replay fills.
-Tensor upload_entries(b_lean_obj_arg object, ScalarType dtype, size_t n) {
+// The device tensor of the `n` entries of the host array `object` of `kind` (a `FloatArray`, an
+// `Array` of naturals or an `Array` of boxed binary32 values, which `stage` reads) in `dtype`. The
+// values are copied into pinned memory before Lean can release or mutate the borrowed host array.
+// The transfer from there does not block the host: ATen's caching host allocator keeps the pinned
+// block until the copy has run on the current stream. A replay being captured copies from its own
+// pinned buffer, which each replay fills.
+Tensor upload_entries(b_lean_obj_arg object, ScalarType dtype, size_t n,
+                      torchlean::HostKind kind) {
   TORCHLEAN_CHECK(n <= INT64_MAX, "LibTorch upload: input is too large");
   if (n == 0) return aten<"empty.memory_format">({0}, torchlean::options().dtype(dtype));
   const auto size = static_cast<int64_t>(n);
-  if (auto* staging = torchlean::replay::staging(object, dtype, n)) {
+  if (auto* staging = torchlean::replay::staging(object, dtype, n, kind)) {
     auto out = aten<"empty.memory_format">({size}, torchlean::options().dtype(dtype));
     copy_from_host(out, staging->const_data_ptr());
     return out;
   }
   auto pinned = pinned_host(size, dtype);
-  torchlean::stage(object, dtype, pinned);
+  torchlean::stage(object, dtype, pinned, kind);
   torchlean::profiler::counts.upload_bytes += torchlean::byte_size(pinned);
   return aten<"to.dtype_layout">(pinned, tensor_options{}.device(torchlean::device()), true, true);
 }
 
 Tensor upload(b_lean_obj_arg object, ScalarType dtype) {
-  return upload_entries(object, dtype, lean_sarray_size(object));
+  return upload_entries(object, dtype, lean_sarray_size(object), torchlean::HostKind::floats);
+}
+
+// The device tensor of the Lean `Array` of boxed binary32 values `object` in `dtype`
+// (`Buffer.ofBinary32ArrayIO`): `upload` of the array's values widened to binary64, without that
+// intermediate array.
+Tensor upload_binary32(b_lean_obj_arg object, ScalarType dtype) {
+  TORCHLEAN_CHECK(lean_is_array(const_cast<lean_object*>(object)),
+                  "LibTorch upload: expected an Array of binary32 values");
+  return upload_entries(object, dtype, lean_array_size(object), torchlean::HostKind::binary32);
 }
 
 // The device cache of host constants and masks (`Buffer.ofConstantIO`, `Buffer.ofMask`): data that
@@ -649,9 +660,38 @@ std::vector<int64_t> naturals(b_lean_obj_arg object) {
 // waiting for the next one, taking host cores from every thread of the process (the device threads
 // of a data-parallel step among them) at every upload. The values are those of the ATen copy: a
 // binary64 value cast to binary32 rounds to nearest, ties to even, as ATen's copy kernel casts it.
-void stage(b_lean_obj_arg object, ScalarType dtype, Tensor& into) {
+void stage(b_lean_obj_arg object, ScalarType dtype, Tensor& into, HostKind kind) {
   const bool plain = into.is_contiguous() && !into.is_cuda();
-  if (lean_is_array(const_cast<lean_object*>(object))) {
+  if (kind == HostKind::binary32) {
+    // Each boxed binary32 value read once, with the words an upload of the widened `FloatArray`
+    // stages: a binary32 staging takes the value's word, a NaN with its quiet bit set (the
+    // widening to binary64 and the narrowing back quiet a signaling NaN and keep its payload); a
+    // binary64 staging takes the exact widening, and any other dtype rounds that widening once.
+    const size_t n = lean_array_size(object);
+    lean_object* const* source = lean_array_cptr(const_cast<lean_object*>(object));
+    if (plain && static_cast<size_t>(into.numel()) == n && into.scalar_type() == kFloat) {
+      uint32_t* target = static_cast<uint32_t*>(into.mutable_data_ptr());
+      for (size_t i = 0; i < n; ++i) {
+        const float value = lean_unbox_float32(source[i]);
+        uint32_t word;
+        std::memcpy(&word, &value, sizeof word);
+        if ((word & UINT32_C(0x7fffffff)) > UINT32_C(0x7f800000)) word |= UINT32_C(0x00400000);
+        target[i] = word;
+      }
+      return;
+    }
+    std::vector<double> widened(n);
+    for (size_t i = 0; i < n; ++i) widened[i] = static_cast<double>(lean_unbox_float32(source[i]));
+    if (plain && static_cast<size_t>(into.numel()) == n && into.scalar_type() == kDouble) {
+      if (n != 0) std::memcpy(into.mutable_data_ptr(), widened.data(), n * sizeof(double));
+      return;
+    }
+    const auto host = host_view(widened.data(), static_cast<int64_t>(n), kDouble);
+    if (sixteen_bit(dtype)) aten<"copy_">(into, narrowed(host, dtype));
+    else aten<"copy_">(into, host);
+    return;
+  }
+  if (kind == HostKind::naturals) {
     auto values = naturals(object);
     if (values.empty()) return;
     if (plain && into.scalar_type() == kLong &&
@@ -683,7 +723,7 @@ void stage(b_lean_obj_arg object, ScalarType dtype, Tensor& into) {
 Tensor upload_naturals(b_lean_obj_arg object, ScalarType dtype) {
   TORCHLEAN_CHECK(lean_is_array(const_cast<lean_object*>(object)),
                   "LibTorch upload: expected an Array of naturals");
-  return upload_entries(object, dtype, lean_array_size(object));
+  return upload_entries(object, dtype, lean_array_size(object), HostKind::naturals);
 }
 
 void drop(torchlean_cuda_buffer* buffer) { (void)drop_data(buffer); }
@@ -794,6 +834,13 @@ TORCHLEAN_CONSTRUCTOR(of_float_array, (b_lean_obj_arg object, uint8_t dtype), (o
                      upload(object, scalar_type(dtype)))
 #undef TORCHLEAN_CONSTRUCTOR
 #undef TORCHLEAN_ARGUMENTS
+
+// `Buffer.ofBinary32ArrayIO`: a replayable upload of a Lean `Array Float32`, read from its boxes.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_of_binary32_array_io(
+    b_lean_obj_arg object, uint8_t dtype) {
+  TORCHLEAN_REPLAYABLE_IO(torchlean_cuda_buffer_of_binary32_array_io, object, dtype);
+  return io([&] { return torchlean::box(upload_binary32(object, scalar_type(dtype))); });
+}
 
 // A constant's values and a mask through the device cache (`constant_cache`). Both are replayable
 // uploads: inside a region they are plain staged uploads.

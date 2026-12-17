@@ -66,7 +66,8 @@ structure CUDAAdamConfig where
   beta2 : Float
   /-- Term added to the denominator of the update. -/
   eps : Float
-  /-- Weight-decay coefficient of AdamW, which `validate` requires to be zero for Adam. -/
+  /-- Weight-decay coefficient: AdamW's decoupled one, or Adam's coupled one (the gradient
+  `g + p * weightDecay`, zero for Adam without weight decay). -/
   weightDecay : Float
 
 /-- Human-readable name used in checkpoint diagnostics. -/
@@ -116,9 +117,9 @@ def power (config : CUDAAdamConfig) (beta : Float) (step : Nat) : Float := Id.ru
 Reject invalid Adam-family hyperparameters before updating or restoring device state.
 
 `beta1` and `beta2` must be finite and lie in `[0, 1)`. `eps` must be finite and positive after
-conversion to the parameter dtype, as in the native kernel. Adam needs zero weight decay and AdamW
-a finite nonnegative one. The encoded dtype is rejected, since configured formats need typed
-optimizer state.
+conversion to the parameter dtype, as in the native kernel. The weight decay of Adam (coupled) and
+of AdamW (decoupled) is finite and nonnegative. The encoded dtype is rejected, since configured
+formats need typed optimizer state.
 -/
 def validate (config : CUDAAdamConfig) : Except String Unit := do
   if config.dtype == .encoded then
@@ -133,13 +134,9 @@ def validate (config : CUDAAdamConfig) : Except String Unit := do
   Context.requireWithin
       s!"{CUDAAdamConfig.checkpointName}: `eps` after conversion to {repr config.dtype}"
     (some 0) none effectiveEpsilon (closed := false)
-  match config.kind with
-  | .adam =>
-      unless config.weightDecay == 0.0 do
-        throw s!"{CUDAAdamConfig.checkpointName}: Adam checkpoints must have zero weight decay"
-  | .adamW =>
-      Context.requireWithin s!"{CUDAAdamConfig.checkpointName}: AdamW weight decay" (some 0) none
-        config.weightDecay
+  let name := match config.kind with | .adam => "Adam" | .adamW => "AdamW"
+  Context.requireWithin s!"{CUDAAdamConfig.checkpointName}: {name} weight decay" (some 0) none
+    config.weightDecay
 
 end CUDAAdamConfig
 

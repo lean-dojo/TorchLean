@@ -267,7 +267,10 @@ A parameter without state starts from zero moments at step `0`, with bias-correc
 Each step multiplies each power by its `beta` once, rounded in the parameter dtype, the recurrence
 of `npowRec`. Adam passes `decay = none`, which skips the decay step, and AdamW passes
 `some (-(lr * weightDecay))`, or `none` at a zero weight decay, where
-`optim.Optimizer.decoupledDecay` skips it. State kept for a leaf that is not a session parameter is
+`optim.Optimizer.decoupledDecay` skips it. Adam with torch's coupled weight decay passes
+`coupled = some λ`: every parameter `p` then steps from the gradient `g + p * λ`, the sum and the
+product each rounded in the parameter dtype as `optim.TensorOptimizer.withWeightDecay` rounds them
+on the host, at every `λ`, zero included. State kept for a leaf that is not a session parameter is
 dropped.
 
 All parameters are updated by one `Buffer.adamSteps` call, whose result for each parameter has
@@ -281,7 +284,7 @@ def applyAdamUpdateCUDA {α : Type} [Storage α]
     (s : Session α) (operation : String)
     (configRef : IO.Ref (Option CUDAAdamConfig)) (stateRef : IO.Ref CUDAAdamState)
     (config : CUDAAdamConfig) (lrF : Float) (decay : Option Float)
-    (grads : LibTorch.Tape.SparseGradMap) : IO Unit := do
+    (grads : LibTorch.Tape.SparseGradMap) (coupled : Option Float := none) : IO Unit := do
   let beta1F := config.beta1
   let beta2F := config.beta2
   let epsF := config.eps
@@ -312,10 +315,14 @@ def applyAdamUpdateCUDA {α : Type} [Storage α]
                    secondMoment := ← LibTorch.Buffer.zerosLikeIO pBuf n
                    stepCount := 0, firstPower := 1, secondPower := 1 }
       histories := histories.push st
+    let gradientBuffers := match coupled with
+      | none => gradients.map (·.buffer)
+      | some weightDecay => (currentValues.zip gradients).map fun (value, gradient) =>
+          LibTorch.Buffer.add gradient.buffer (LibTorch.Buffer.scale value.buffer weightDecay)
     let firstPowers := histories.map (config.nextPower beta1F ·.firstPower)
     let secondPowers := histories.map (config.nextPower beta2F ·.secondPower)
     let results := LibTorch.Buffer.adamSteps
-      (currentValues.map (·.buffer)) (gradients.map (·.buffer))
+      (currentValues.map (·.buffer)) gradientBuffers
       (histories.map (·.firstMoment)) (histories.map (·.secondMoment))
       beta1F oneMinusBeta1 beta2F oneMinusBeta2
       ⟨firstPowers.map config.correctionDenominator⟩
@@ -338,24 +345,29 @@ def applyAdamUpdateCUDA {α : Type} [Storage α]
       state := state.erase id
   stateRef.set state
 
-/-- Apply Adam using an already-computed sparse CUDA gradient map. -/
+/-- Apply Adam using an already-computed sparse CUDA gradient map, with torch's coupled weight
+decay `λ` at `coupledWeightDecay = some λ` (`torch.optim.Adam(weight_decay=λ)`): the step reads
+the gradient `g + p * λ` of each parameter `p`, as the host update of `optim.Optimizer.adam`
+does. -/
 def adamStepCUDA {α : Type} [Storage α] [TensorTransfer α]
     (s : Session α)
     (configRef : IO.Ref (Option CUDAAdamConfig)) (stateRef : IO.Ref CUDAAdamState)
     (lr beta1 beta2 eps : α)
-    (grads : LibTorch.Tape.SparseGradMap) : IO Unit := do
+    (grads : LibTorch.Tape.SparseGradMap) (coupledWeightDecay : Option α := none) : IO Unit := do
   if !s.options.isCUDA then
     throw <| IO.userError "torch: adamStepCUDA called on non-CUDA eager session"
   let lrF ← TensorTransfer.toFloat (α := α) lr
   let beta1F ← TensorTransfer.toFloat (α := α) beta1
   let beta2F ← TensorTransfer.toFloat (α := α) beta2
   let epsF ← TensorTransfer.toFloat (α := α) eps
+  let decayF ← coupledWeightDecay.mapM (TensorTransfer.toFloat (α := α))
   checkCUDALr "CUDA Adam" lrF
   let config : CUDAAdamConfig :=
     { dtype := ← TensorTransfer.dtype (α := α)
-      kind := .adam, beta1 := beta1F, beta2 := beta2F, eps := epsF, weightDecay := 0.0 }
+      kind := .adam, beta1 := beta1F, beta2 := beta2F, eps := epsF
+      weightDecay := decayF.getD 0.0 }
   IO.ofExcept config.validate
-  applyAdamUpdateCUDA s "CUDA Adam" configRef stateRef config lrF none grads
+  applyAdamUpdateCUDA s "CUDA Adam" configRef stateRef config lrF none grads decayF
 
 /--
 Apply AdamW from a sparse CUDA gradient map.

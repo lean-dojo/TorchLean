@@ -617,6 +617,9 @@ partial def interactiveLoop (predict : Predictor) :
 /-- Train the minGPT-style adder from scratch and report exact addition accuracy. -/
 def train (runtime : Session.Config) (options : Options) :
     IO Unit := do
+  -- The training set is one sample (the table or the overfit pair), so there is nothing to
+  -- accumulate over.
+  CLI.Training.RunOptions.requireNoAccumulation exeName options.training.toRunOptions
   let curriculum := Curriculum.select options
   let trainer :=
     Trainer.create model <|
@@ -648,7 +651,10 @@ def train (runtime : Session.Config) (options : Options) :
       logEvery := Nat.max 1 (options.training.steps / 10)
       cudaMemorySampleEvery := options.training.cudaMemorySampleEvery
       logTitle := "GPT adder training"
-      logNotes := options.logNotes runtime }
+      logNotes := options.logNotes runtime
+      saveInitial? := options.training.replay.saveInit?
+      batchOrder? := options.training.replay.batchOrder?
+      stepLog? := options.training.replay.metricsOut? }
   trained.printSummary
   let predict : Predictor := fun input => trained.predict input
   match (← Curriculum.finalScoreLine? curriculum predict) with

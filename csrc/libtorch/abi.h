@@ -104,6 +104,7 @@ TORCHLEAN_ABI_IO(torchlean_cuda_buffer_rand_uniform_io,
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_bernoulli_mask_io,
     uint32_t n, double keepProb, b_lean_obj_arg key, uint8_t dtype)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_float_array_io, b_lean_obj_arg AObj, uint8_t dtype)
+TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_binary32_array_io, b_lean_obj_arg AObj, uint8_t dtype)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_constant_io, b_lean_obj_arg AObj, uint8_t dtype)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_encoded_io,
     b_lean_obj_arg bytes, b_lean_obj_arg format, uint64_t width)

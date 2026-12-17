@@ -49,7 +49,8 @@ For `custom_op f (x₁ : α) … (xₙ : α) : α := body` it declares, under th
   no tie in a comparison (`Kernel.Expr.Regular`). Run at a floating-point scalar, the gradient
   kernel is a rounded evaluation of that real program, and the theorem does not bound its error.
 * `f.op scalar s` and `f.register env scalar s kernel`: `f` as the IR operator `Op.custom` named
-  `CustomOp.wireName "N.f" scalar s`, and the environment that runs it by the program of a
+  `CustomOp.wireName "N.f#<fingerprint>" scalar s`, whose fingerprint changes with the formula
+  (`CustomOp.fingerprint`), and the environment that runs it by the program of a
   certified kernel. A recorded graph holds the operators of the body, not `f.op`. These two are
   for graphs written by hand, and for saved graphs loaded by `Artifact.load` or
   `FlowArtifact.load` with the environment of `f.register` (`IR.load` registers no custom program).
@@ -87,7 +88,9 @@ namespace TorchLean.CustomOp
 
 /-- The registry name of the operator `name` at `scalar` on inputs of shape `s`. Entries of one
 operator at different scalars or shapes have different names, so one `IR.Program.Env` holds all
-of them. -/
+of them. `custom_op` passes as `name` the declaration's name followed by `#` and a fingerprint of
+the formula's source text (`CustomOp.fingerprint`), so a saved graph that names an operator does
+not run against a changed formula of the same name. -/
 def wireName (name : String) (scalar : IR.DType) (s : Shape) : String :=
   s!"{name} {scalar} {s}"
 
@@ -143,6 +146,12 @@ public meta section
 namespace TorchLean.CustomOp
 
 open Lean Elab Command
+
+/-- The fingerprint of a formula's source text: the hash of the text with its whitespace removed,
+in decimal. Two formulas with the same text up to whitespace get the same fingerprint, and a
+changed formula almost surely a different one. -/
+def fingerprint (source : String) : String :=
+  toString (hash (source.foldl (fun text c => if c.isWhitespace then text else text.push c) ""))
 
 /-- An option of `custom_op`: the derivative of the formula in one of its arguments, with all of
 them in scope, or the proof that the derivative of a formula of one argument is its derivative
@@ -228,6 +237,9 @@ def elabWith (bound? : Option (Ident → Name → Nat → CommandElabM Unit)) : 
       derivative"
   let name := (← getCurrNamespace) ++ f.getId
   let wire := toString name
+  -- The IR operator's name carries the formula's fingerprint: see `CustomOp.wireName`.
+  let opWire := wire ++ "#" ++
+    TorchLean.CustomOp.fingerprint ((stx[3].reprint.getD "") ++ ":=" ++ (stx[7].reprint.getD ""))
   let sub (suffix : String) : Ident := mkIdentFrom f (f.getId ++ Name.mkSimple suffix)
   -- Binders of the generated signatures: readable names that differ from the user's.
   let used := arguments.map (·.getId) |>.push a.getId
@@ -350,10 +362,10 @@ def elabWith (bound? : Option (Ident → Name → Nat → CommandElabM Unit)) : 
   let ports ← `([$(← arguments.mapM fun _ => `(.value $s)),*])
   let inputs ← `([$(arguments.map fun _ => (s : Term)),*])
   elabCommand (← `($(doc s!"`{f.getId}` at `scalar` on tensors of shape `s` as an IR operator: \
-      the custom operator `CustomOp.wireName \"{wire}\" scalar s`."):docComment
+      the custom operator `CustomOp.wireName \"{opWire}\" scalar s`."):docComment
     def $(sub "op") ($scalar : TorchLean.IR.DType) ($s : TorchLean.Shape) :
         TorchLean.Op $ports [.value $s] :=
-      TorchLean.Op.custom (TorchLean.CustomOp.wireName $(quote wire) $scalar $s) $inputs $s))
+      TorchLean.Op.custom (TorchLean.CustomOp.wireName $(quote opWire) $scalar $s) $inputs $s))
   elabCommand (← `($(doc s!"`env` with the program of `kernel`, which computes `{f.getId}`, \
       registered for `{f.getId}.op scalar s`."):docComment
     def $(sub "register") {$R : TorchLean.IR.Program.Machine} ($env : TorchLean.IR.Program.Env $R)
@@ -364,7 +376,7 @@ def elabWith (bound? : Option (Ident → Name → Nat → CommandElabM Unit)) : 
         TorchLean.IR.Program.Env $R :=
       { $env with
         custom := fun name =>
-          if name = TorchLean.CustomOp.wireName $(quote wire) $scalar $s then
+          if name = TorchLean.CustomOp.wireName $(quote opWire) $scalar $s then
             some { scalar := $scalar, inputs := $inputs, output := $s
                    program := TorchLean.Kernel.Elementwise.program $kernel }
           else TorchLean.IR.Program.Env.custom $env name }))

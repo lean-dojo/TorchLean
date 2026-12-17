@@ -513,14 +513,41 @@ lp_TorchLean_TorchLean_Checkpoint_readLink_x3f___boxed(lean_obj_arg path) {
  * rounds it (`(float)x` in C, which is how Lean's runtime implements that function), into a new
  * array of boxed binary32 values: the Lean definition `TensorTransfer.float32Array` without its
  * per-entry closure calls and array growth.
+ *
+ * Entries with the same binary32 bits may share one boxed object. A direct-mapped table of
+ * `TORCHLEAN_FLOAT32_SHARED` slots, local to the call, remembers the box of the latest value whose
+ * bits hash to each slot; an entry whose bits equal its slot's takes a reference to that box
+ * instead of allocating one. The boxes are immutable and are owned by the result, which holds
+ * every box the table names until the call returns, so the table owns nothing. Data with few
+ * distinct values (one-hot encodings, binary features, padding) then costs about one allocation
+ * per distinct value instead of one per entry, as long as those values' slots do not collide (two
+ * values that alternate in one slot allocate at every entry, as before), and so does freeing the
+ * result; other data allocates as before. The values, and so every bit a reader sees, are the
+ * same either way.
  */
+#define TORCHLEAN_FLOAT32_SHARED 256
 LEAN_EXPORT lean_obj_res torchlean_float32_array_of_float_array(b_lean_obj_arg values) {
   size_t size = lean_sarray_size(values);
   const double *data = lean_float_array_cptr(values);
   lean_object *result = lean_alloc_array(size, size);
   lean_object **out = lean_array_cptr(result);
+  lean_object *shared[TORCHLEAN_FLOAT32_SHARED] = {NULL};
+  uint32_t shared_bits[TORCHLEAN_FLOAT32_SHARED];
   for (size_t i = 0; i < size; ++i) {
-    out[i] = lean_box_float32((float)data[i]);
+    float value = (float)data[i];
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    /* Fibonacci hashing: the top eight bits of the product pick the slot. */
+    uint32_t slot = (uint32_t)(bits * UINT32_C(2654435769)) >> 24;
+    lean_object *box = shared[slot];
+    if (box != NULL && shared_bits[slot] == bits) {
+      lean_inc_ref(box);
+    } else {
+      box = lean_box_float32(value);
+      shared[slot] = box;
+      shared_bits[slot] = bits;
+    }
+    out[i] = box;
   }
   return result;
 }
@@ -528,6 +555,29 @@ LEAN_EXPORT lean_obj_res torchlean_float32_array_of_float_array(b_lean_obj_arg v
 LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
 lp_TorchLean_TorchLean_TensorTransfer_float32Array___boxed(lean_obj_arg values) {
   lean_object *result = torchlean_float32_array_of_float_array(values);
+  lean_dec_ref(values);
+  return result;
+}
+
+/*
+ * Every boxed binary32 entry of `values` widened exactly to binary64 (`(double)x`, as Lean's
+ * runtime implements `Float32.toFloat`), in order, into a new `FloatArray` of the final size: the
+ * Lean definition `TensorTransfer.float32Values` without its per-entry pushes.
+ */
+LEAN_EXPORT lean_obj_res torchlean_float_array_of_float32_array(b_lean_obj_arg values) {
+  size_t size = lean_array_size(values);
+  lean_object *const *in = lean_array_cptr((lean_object *)values);
+  lean_object *result = lean_alloc_sarray(sizeof(double), size, size);
+  double *out = lean_float_array_cptr(result);
+  for (size_t i = 0; i < size; ++i) {
+    out[i] = (double)lean_unbox_float32(in[i]);
+  }
+  return result;
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_TensorTransfer_float32Values___boxed(lean_obj_arg values) {
+  lean_object *result = torchlean_float_array_of_float32_array(values);
   lean_dec_ref(values);
   return result;
 }

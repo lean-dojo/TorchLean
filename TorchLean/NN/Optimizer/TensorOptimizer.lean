@@ -57,16 +57,35 @@ structure optim.TensorOptimizer (α : Type) [Storage α] [Context α] where
 
 namespace optim.TensorOptimizer
 
+/-- The gradient an update with torch's coupled weight decay reads: `g + p * λ` at
+`decay = some λ`, the two roundings of `Tensor.scale` and the sum, and `g` at `none`. -/
+def decayGradient {s : Shape} (decay : Option α) (parameters gradients : Tensor α s) :
+    Tensor α s :=
+  match decay with
+  | none => gradients
+  | some coefficient => gradients + Tensor.scale parameters coefficient
+
+/-- `opt` with torch's coupled weight decay: at `decay = some λ` each update reads the gradient
+`g + p * λ` of the parameters `p` in place of `g`; at `none` it passes `g` on unchanged, so the
+updates are `opt`'s. The state is `opt`'s. -/
+def withWeightDecay (decay : Option α) (opt : optim.TensorOptimizer α) :
+    optim.TensorOptimizer α :=
+  { State := opt.State
+    init := opt.init
+    update := fun state parameters gradients =>
+      opt.update state parameters (decayGradient decay parameters gradients) }
+
 section ConcreteOptimizers
 
 variable [DecidableRel ((· > ·) : α → α → Prop)]
 
 /-- Package SGD as an `optim.TensorOptimizer`: plain SGD (`optim.SGD`) at `momentum := none`,
-and heavy-ball momentum (`optim.MomentumSGD`) with coefficient `μ` at `momentum := some μ`. The
-state is the chosen update's, by a match on `options.momentum`; `some 0` keeps a buffer, and
-torch's `momentum=0` is `none`. -/
+and heavy-ball momentum (`optim.MomentumSGD`) with coefficient `μ` at `momentum := some μ`, with
+torch's coupled weight decay at `weightDecay := some λ` (`withWeightDecay`). The state is the
+chosen update's, by a match on `options.momentum`; `some 0` keeps a buffer, and torch's
+`momentum=0` is `none`. -/
 def sgd (options : optim.SGD.Options α) : optim.TensorOptimizer α :=
-  match options.momentum with
+  withWeightDecay options.weightDecay <| match options.momentum with
   | none =>
     { State := optim.SGD.State α
       init := fun {s} parameters =>
@@ -96,8 +115,10 @@ def rmsprop (options : optim.RMSprop.Options α) : optim.TensorOptimizer α :=
     update := fun {_s} state parameters gradients =>
       optim.RMSprop.update (α := α) state parameters gradients }
 
-/-- Package Adam as an `optim.TensorOptimizer`. -/
+/-- Package Adam as an `optim.TensorOptimizer`, with torch's coupled weight decay at
+`coupledWeightDecay := some λ` (`withWeightDecay`). -/
 def adam (options : optim.Adam.Options α) : optim.TensorOptimizer α :=
+  withWeightDecay options.coupledWeightDecay
   { State := optim.Adam.State α
     init := fun {s} parameters =>
       optim.Adam.init (α := α) (s := s) options.lr options.betas.1 options.betas.2 options.eps
@@ -285,28 +306,32 @@ rate and the momentum stored in the state. Without momentum, a parameter entry `
 entry `g` becomes `p - g * lr` and the state is kept. At `momentum := some μ`, a buffer entry `b`
 becomes `b * μ + g` and the parameter entry becomes `p - (b * μ + g) * lr`. The law matches on the
 options, so at options of a known momentum its fields reduce to these equations (`simp [sgdLaw]`).
+With `weightDecay := some λ` the gradient entry `g` is that of `decayGradient`, `g + p * λ`.
 By `StepLaw.runSteps_eq`, they run over any gradient stream end where `runSteps` of `sgd options`
 ends. -/
 def sgdLaw : (options : optim.SGD.Options α) → (sgd options).StepLaw
-  | { momentum := none, .. } =>
+  | { momentum := none, weightDecay := decay, .. } =>
       { nextState := fun state _ _ => state
         nextParameters := fun (state : optim.SGD.State α _) parameters gradients =>
-          Tensor.ofCoordFn fun i => parameters i - gradients i * state.lr
+          let g := decayGradient decay parameters gradients
+          Tensor.ofCoordFn fun i => parameters i - g i * state.lr
         update_eq := fun state parameters gradients => by
-          simp only [sgd, optim.SGD.update, optim.SGD.step]
+          simp only [sgd, withWeightDecay, optim.SGD.update, optim.SGD.step]
           congr 1
           apply Tensor.ext
           simp [Tensor.scale] }
-  | { momentum := some _, .. } =>
-      { nextState := fun (state : optim.MomentumSGD.State α _) _ gradients =>
+  | { momentum := some _, weightDecay := decay, .. } =>
+      { nextState := fun (state : optim.MomentumSGD.State α _) parameters gradients =>
+          let g := decayGradient decay parameters gradients
           { state with
             momentumBuffer := Tensor.ofCoordFn fun i =>
-              state.momentumBuffer i * state.momentum + gradients i }
+              state.momentumBuffer i * state.momentum + g i }
         nextParameters := fun (state : optim.MomentumSGD.State α _) parameters gradients =>
+          let g := decayGradient decay parameters gradients
           Tensor.ofCoordFn fun i =>
-            parameters i - (state.momentumBuffer i * state.momentum + gradients i) * state.lr
+            parameters i - (state.momentumBuffer i * state.momentum + g i) * state.lr
         update_eq := fun state parameters gradients => by
-          simp only [sgd, optim.MomentumSGD.update, optim.MomentumSGD.step]
+          simp only [sgd, withWeightDecay, optim.MomentumSGD.update, optim.MomentumSGD.step]
           congr 2 <;> apply Tensor.ext <;> simp [Tensor.scale] }
 
 end optim.TensorOptimizer
@@ -332,7 +357,8 @@ theorem update_parameters_eq_sgd {s : Shape}
       ((optim.TensorOptimizer.sgd { lr := state.lr, momentum := some state.momentum }).update
         state.toState parameters gradients).parameters := by
   simp only [updateMomentumBuffer] at happly
-  simp [update, lookahead, hplain, optim.TensorOptimizer.sgd, optim.MomentumSGD.update,
+  simp [update, lookahead, hplain, optim.TensorOptimizer.sgd, optim.TensorOptimizer.withWeightDecay,
+    optim.TensorOptimizer.decayGradient, optim.MomentumSGD.update,
     optim.MomentumSGD.step, updateMomentumBuffer, happly]
 
 /--

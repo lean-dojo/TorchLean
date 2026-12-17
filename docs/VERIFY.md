@@ -134,9 +134,9 @@ makes `trained.verify` throw a user error.
 
 The defaults are the `crown` algorithm, directed CROWN (`CROWN.Op.outputBoxCROWN?`), and the
 `outputBounds` property. `(algorithm := .ibp)` selects interval bound propagation.
-`(algorithm := .alphaCROWN)` runs directed CROWN too, and its report records the algorithm `crown`,
-printed `CROWN`: the α-CROWN forward pass `CROWN.Op.outputBoxAlphaCROWN?` needs the exact algebra
-`LawfulContext α`, which `trained.verify` does not ask for. Call it directly at an exact scalar.
+`(algorithm := .alphaCROWN)` is rejected with an error: the α-CROWN forward pass
+`CROWN.Op.outputBoxAlphaCROWN?` needs the exact algebra `LawfulContext α`, which `trained.verify`
+does not ask for. Call it directly at an exact scalar.
 `(property := .topLabel label)` checks that output `label` stays strictly above every other output:
 
 ```lean

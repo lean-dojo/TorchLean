@@ -46,6 +46,8 @@ public import TorchLeanTest.RL.PolicyKL
 public import TorchLeanTest.RL.CartPole
 public import TorchLeanTest.RL.DQN
 public import TorchLeanTest.RL.Losses
+public import TorchLeanTest.RL.OffPolicy
+public import TorchLeanTest.CLI.Recipe
 public import TorchLeanTest.Init.Seed
 public import TorchLeanTest.Profiler
 public import TorchLeanTest.Profiler.Trainer
@@ -241,6 +243,8 @@ def checks : List Check :=
   , .host "Floats.Float32Semantics.run" TorchLeanTest.Floats.Float32Semantics.run
   , .host "PolicyKL.run" PolicyKL.run
   , onBoth "RL.Losses.run" TorchLeanTest.RL.Losses.run
+  , .host "RL.OffPolicy.run" TorchLeanTest.RL.OffPolicy.run
+  , .host "CLI.Recipe.run" TorchLeanTest.CLI.Recipe.run
   , .host "runRegistered" runRegistered
   , .host "NPY.run" NPY.run
   , .host "Readers.run" Readers.run

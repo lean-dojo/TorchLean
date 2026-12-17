@@ -23,8 +23,8 @@ rules are separate from the op table's forward-mode rules (`Op.Rule.jvp?`).
 `sin`, `cos`, `reciprocal` and `mulDivJet k`, and at `mulDivTangent` with `(jets := true)` and
 checked arithmetic, evaluate to those rules (`Tangent.rule_add`, ...). No theorem relates a whole
 tangent graph to them or to a derivative. A tangent that is zero is not built: its entry is `none`.
-The graph's outputs are `G`'s outputs followed by their tangents (a zero tangent as a constant of
-zeros).
+The graph's outputs are `G`'s outputs followed by their tangents (a zero tangent as zeros,
+`State.fill`).
 
 The rules, `x` the input, `y` the node's value and `dx` the input's tangent:
 
@@ -92,7 +92,7 @@ LibTorch, interval propagation and the PyTorch exporter run. Here the sum of the
 JVP gives `A`. With `(jets := true)` and a scalar with checked arithmetic
 (`Numeric.QuotientArithmetic.supported`) the tangent is instead one `mulDivJet 2` node, the op
 table's JVP `Context.mulDivTangentJVP`, which rounds the exact tangent once where a step loses
-range; the zero tangents among its inputs share one constant of zeros. The tangent of a
+range; the zero tangents among its inputs share one tensor of zeros. The tangent of a
 `mulDivJet k` node is a `mulDivJet (k + 1)` node, its JVP in the op table. LibTorch, interval
 propagation and the PyTorch exporter have no `mulDivJet`, and at the other scalars, where
 `mulDivJet` of order three and more evaluates the tree expression in their own arithmetic, the
@@ -138,16 +138,32 @@ structure State (α : Type) [Storage α] where
   checked arithmetic, not the expansion in `mulDivTangent` and `mulDiv` terms. -/
   jets : Bool := false
 
-/-- Append a constant filled with `x` at value port `s`. -/
-def State.fill (st : State α) (s : Shape) (x : α) : State α × Ref :=
-  let (b, P, r) := st.builder.constValue st.payload ⟨.value s, Tensor.full s x⟩
-  ({ st with builder := b, payload := P }, r)
-
 /-- Append operator `o` on `refs` and return its first output. -/
 def State.op {ins outs : List Port} (st : State α) (o : Op ins outs)
     (refs : List Ref) : State α × Ref :=
   let (b, ys) := st.builder.op o refs
   ({ st with builder := b }, ys.headD ⟨b.nodes.size, 0⟩)
+
+/-- Append the payload constant `Tensor.full s x` at value port `s`. The parameter operands of
+`linear` and `conv` take it (`orZeroConstant`): interval propagation reads those operands from
+constant nodes (`CROWN.Op.intervalRule`, `consts := 2`), and they have the size of the layer's
+parameters, not of its activations. -/
+def State.constant (st : State α) (s : Shape) (x : α) : State α × Ref :=
+  let (b, P, r) := st.builder.constValue st.payload ⟨.value s, Tensor.full s x⟩
+  ({ st with builder := b, payload := P }, r)
+
+/-- Append `x` at value port `s` as the scalar constant `x` broadcast to `s` (`Op.broadcast`), as
+`nn.functional.full` builds it. Its value is `Tensor.full s x`, but only one entry enters the
+payload, so an interpreter that replays the graph on a device fills the tensor there instead of
+building and uploading `s.size` host entries at every application of a rule (`Dual.ruleTangent`).
+Interval propagation gives the broadcast the point box of `x` at every entry, as it gives the
+constant `Tensor.full s x`. -/
+def State.fill (st : State α) (s : Shape) (x : α) : State α × Ref :=
+  let (b, P, r) :=
+    st.builder.constValue st.payload ⟨.value Shape.scalar, Tensor.full Shape.scalar x⟩
+  ({ st with builder := b, payload := P }).op
+    (Op.broadcast (s := Shape.scalar) (t := s) (Shape.scalar_canBroadcastTo s).dims
+      (Shape.scalar_canBroadcastTo s).broadcastDims) [r]
 
 /-- The sum of two tangents, either of which may be zero. -/
 def State.add (st : State α) (s : Shape) : Option Ref → Option Ref → State α × Option Ref
@@ -173,12 +189,18 @@ def State.apply (st : State α) (o : Operator) (refs : List Ref) : State α × R
   let (b, ys) := st.builder.add (.op o refs.toArray)
   ({ st with builder := b }, ys.headD ⟨b.nodes.size, 0⟩)
 
-/-- A tangent, or a constant of zeros at value port `s` for a zero tangent. -/
+/-- A tangent, or zeros at value port `s` (`fill`) for a zero tangent. -/
 def State.orZero (st : State α) (s : Shape) : Option Ref → State α × Ref
   | some d => (st, d)
   | none => st.fill s 0
 
-/-- Tangents at value port `s`, one constant of zeros for all the zero ones. -/
+/-- A tangent, or a payload constant of zeros at value port `s` (`constant`) for a zero tangent:
+`orZero` at a parameter operand of `linear` and `conv`. -/
+def State.orZeroConstant (st : State α) (s : Shape) : Option Ref → State α × Ref
+  | some d => (st, d)
+  | none => st.constant s 0
+
+/-- Tangents at value port `s`, one tensor of zeros (`fill`) for all the zero ones. -/
 def State.orZeros (st : State α) (s : Shape) (ds : List (Option Ref)) : State α × List Ref :=
   if ds.all Option.isSome then (st, ds.filterMap id)
   else
@@ -315,12 +337,12 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
         let (st, t₁) := match dw, dc with
           | none, none => (st, none)
           | _, _ =>
-            let (st, a) := st.orZero [m, n] dw
-            let (st, b) := st.orZero [m] dc
+            let (st, a) := st.orZeroConstant [m, n] dw
+            let (st, b) := st.orZeroConstant [m] dc
             some1 (st.op (Op.linear (lead := lead) (inDim := n) (outDim := m)) [a, b, x])
         let (st, t₂) := match dx with
           | some d =>
-            let (st, zero) := st.fill [m] 0
+            let (st, zero) := st.constant [m] 0
             some1 (st.op (Op.linear (lead := lead) (inDim := n) (outDim := m)) [w, zero, d])
           | none => (st, none)
         pure (st.add (lead ++ [m]) t₁ t₂)
@@ -330,12 +352,12 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
         let (st, t₁) := match dw, dc with
           | none, none => (st, none)
           | _, _ =>
-            let (st, a) := st.orZero (shape 0) dw
-            let (st, b) := st.orZero (shape 1) dc
+            let (st, a) := st.orZeroConstant (shape 0) dw
+            let (st, b) := st.orZeroConstant (shape 1) dc
             some1 (st.apply o [a, b, x])
         let (st, t₂) := match dx with
           | some d =>
-            let (st, zero) := st.fill (shape 1) 0
+            let (st, zero) := st.constant (shape 1) 0
             some1 (st.apply o [w, zero, d])
           | none => (st, none)
         pure (st.add out t₁ t₂)
@@ -425,8 +447,8 @@ end Tangent
 
 /-- The tangent graph of `G` with payload `P` along `seed`: `G`'s nodes, then the nodes of each
 node's tangent (`Tangent.step`), with `G`'s outputs followed by their tangents (a zero tangent as
-a constant of zeros). It also returns the extended payload and the tangent of each node of `G`
-(`none`: zero). It fails where `Tangent.step` does and at a graph output that is not a node's
+zeros, `Tangent.State.fill`). It also returns the extended payload and the tangent of each node of
+`G` (`none`: zero). It fails where `Tangent.step` does and at a graph output that is not a node's
 first output at a value port. With `(jets := true)` the tangent of a `mulDivTangent` node is one
 `mulDivJet 2` node at a scalar with checked arithmetic (`Tangent.State.jets`). -/
 def Graph.tangent {α : Type} [Storage α] [Context α] (G : Graph) (P : Payload α)

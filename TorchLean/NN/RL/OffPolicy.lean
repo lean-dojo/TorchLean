@@ -12,6 +12,7 @@ public import TorchLean.NN.RL.OffPolicy.Autograd
 public import TorchLean.NN.RL.Replay
 public import TorchLean.NN.Module
 public import TorchLean.NN.Module.Evaluator
+public import TorchLean.NN.Checkpoint
 public import TorchLean.NN.Module.Auxiliary
 public import TorchLean.NN.Random
 public import TorchLean.NN.Training
@@ -147,6 +148,11 @@ structure Agent (observationWidth actionWidth : Nat) where
   update : Array (Experience observationWidth actionWidth) → IO Unit
   /-- The current entropy temperature `α`. -/
   temperature : IO Float
+  /-- Write the actor's parameters and then the critics' (`Checkpoint.State.save`), for example
+  before the first update, so that another implementation can start from them. An agent not made
+  by `Agent.create` throws unless it gives its own. -/
+  saveState : System.FilePath → IO Unit := fun _ =>
+    throw <| IO.userError "off-policy: this agent does not save its parameters"
 
 namespace Agent
 
@@ -272,16 +278,20 @@ def create (models : nn.ContinuousControl.Config) (config : Config) (runtime : S
       else
         throw <| IO.userError
           s!"off-policy: a batch of {transitions.size} transitions, expected {batch}"
-    pure { act, update, temperature }
+    let saveState := fun (path : System.FilePath) => do
+      Checkpoint.State.save (Pack.append (← ParamList.values actorParams)
+        (← ParamList.values criticParams)) path
+    pure { act, update, temperature, saveState }
 
 end Agent
 
-/-- The return of the noise-free policy of `agent` from the initial state of `env`, over at most
-`maxSteps` steps or until the episode ends. -/
+/-- The return of the noise-free policy of `agent` from the initial state of `env`, or from
+`start` when given, over at most `maxSteps` steps or until the episode ends. -/
 def evaluationReturn {State : Type} {observationWidth actionWidth : Nat}
     (agent : Agent observationWidth actionWidth)
-    (env : Environment State observationWidth actionWidth) (maxSteps : Nat) : IO Float := do
-  let mut state := env.initialState
+    (env : Environment State observationWidth actionWidth) (maxSteps : Nat)
+    (start : Option State := none) : IO Float := do
+  let mut state := start.getD env.initialState
   let mut total : Float := 0
   for _ in [0:maxSteps] do
     let action ← agent.act (env.observe state) false
@@ -296,23 +306,42 @@ def evaluationReturn {State : Type} {observationWidth actionWidth : Nat}
 uniform random actions for the first `learningStarts` steps and exploring actions of `agent` after
 them, each transition stored in a replay buffer of `bufferCapacity`, and one `agent.update` on
 `batchSize` uniformly sampled transitions per step once more than `learningStarts` have been
-collected. An ended episode restarts from `env.initialState`. The history's one series, `return`,
-holds `evaluationReturn env maxEvaluationSteps` before training and every `evaluationEvery` steps.
+collected. An ended episode restarts from `env.initialState`, or episode `k` (counted from `0`)
+from `reset k` when given, as an environment with random initial states does. The history's one
+series, `return`, holds `evaluationReturn env maxEvaluationSteps` before training and every
+`evaluationEvery` steps, or with `evaluationStarts` the mean return from each of its states.
+`onStep step ms` follows every update with the step's index and the update's wall time in
+milliseconds, from a clock reading before `agent.update` to the return of `synchronize` after it
+(by default nothing, so the time can leave out device work still queued; pass
+`LibTorch.synchronize` to time an update on CUDA to its end).
 -/
 def train {State : Type} {observationWidth actionWidth : Nat}
     (agent : Agent observationWidth actionWidth) (config : Config)
     (env : Environment State observationWidth actionWidth) (steps evaluationEvery : Nat)
-    (maxEvaluationSteps : Nat) (onEvaluation : Nat → Float → IO Unit := fun _ _ => pure ()) :
+    (maxEvaluationSteps : Nat) (onEvaluation : Nat → Float → IO Unit := fun _ _ => pure ())
+    (reset : Option (Nat → State) := none) (evaluationStarts : List State := [])
+    (onStep : Nat → Float → IO Unit := fun _ _ => pure ()) (synchronize : IO Unit := pure ()) :
     IO Trainer.MetricHistory := do
+  let restart (episode : Nat) : State := match reset with
+    | some draw => draw episode
+    | none => env.initialState
+  let evaluate : IO Float := do
+    if evaluationStarts.isEmpty then evaluationReturn agent env maxEvaluationSteps
+    else
+      let mut total := 0.0
+      for start in evaluationStarts do
+        total := total + (← evaluationReturn agent env maxEvaluationSteps (some start))
+      pure (total / evaluationStarts.length.toFloat)
   let seed ← Random.nextSeedGlobal
   let actionSeed := Random.streamOf seed 0
   let replaySeed := Random.streamOf seed 1
-  let initial ← evaluationReturn agent env maxEvaluationSteps
+  let initial ← evaluate
   onEvaluation 0 initial
   let mut curve := (Trainer.MetricHistory.single "return" "#59a14f").push 0 #[initial]
   let mut buffer : Replay.Buffer (Experience observationWidth actionWidth) :=
     .empty config.bufferCapacity
-  let mut state := env.initialState
+  let mut episode := 0
+  let mut state := restart episode
   let mut counter := 0
   for step in [0:steps] do
     let observation := env.observe state
@@ -325,13 +354,21 @@ def train {State : Type} {observationWidth actionWidth : Nat}
     buffer := buffer.push
       { state := observation, action, reward := result.reward,
         nextState := env.observe result.state, toEpisodeBoundary := result.toEpisodeBoundary }
-    state := if result.isDone then env.initialState else result.state
+    if result.isDone then
+      episode := episode + 1
+      state := restart episode
+    else
+      state := result.state
     if step + 1 > config.learningStarts then
       let (next, batch) := buffer.sampleRandom replaySeed counter config.batchSize
       counter := next
+      let t0 ← IO.monoNanosNow
       agent.update batch
+      synchronize
+      let t1 ← IO.monoNanosNow
+      onStep step ((t1 - t0).toFloat / 1e6)
     if evaluationEvery > 0 && (step + 1) % evaluationEvery == 0 then
-      let average ← evaluationReturn agent env maxEvaluationSteps
+      let average ← evaluate
       onEvaluation (step + 1) average
       curve := curve.push (step + 1) #[average]
   return curve

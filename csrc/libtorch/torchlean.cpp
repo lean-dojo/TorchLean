@@ -703,7 +703,9 @@ lean_obj_res call_buffer(Function&& function, Args... args) {
 #undef TORCHLEAN_BUFFER_EXPORT
 
 // `mul_div` of three buffers of one size and dtype, with each flagged entry the exact `a b / c`
-// rounded once, recomputed on the device (`exact::quotient`): no flag is read on the host.
+// rounded once, recomputed on the device (`exact::quotient`): no flag is read on the host. In
+// binary32 and binary64 one kernel computes both (`exact::mul_div`); the sixteen-bit formats take
+// the composite, whose NaN words are ATen's conversions'.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_mul_div(
     b_lean_obj_arg AObj, b_lean_obj_arg BObj, b_lean_obj_arg CObj) {
   TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_mul_div, AObj, BObj, CObj);
@@ -713,6 +715,10 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_mul_div(
     const auto c = flat(CObj);
     same_size(a, b, "torchlean_cuda_buffer_mul_div: size mismatch");
     same_size(a, c, "torchlean_cuda_buffer_mul_div: size mismatch");
+    const auto dtype = a.scalar_type();
+    if ((dtype == kFloat || dtype == kDouble) && b.scalar_type() == dtype &&
+        c.scalar_type() == dtype)
+      return box(exact::mul_div(a, b, c));
     auto [value, flags] = mul_div(a, b, c);
     return box(exact::quotient(value, flags, a, b, c));
   });

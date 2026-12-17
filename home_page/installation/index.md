@@ -80,7 +80,7 @@ You need Git, `curl`, Bash, Python 3.12 or later, and a C/C++ compiler. On Ubunt
 
 ```bash
 sudo apt update
-sudo apt install -y git curl bash python3 build-essential
+sudo apt install -y git curl bash python3 python3-venv build-essential
 ```
 
 Then follow the CPU installation steps above. By default the build uses the portable CPU runtime,

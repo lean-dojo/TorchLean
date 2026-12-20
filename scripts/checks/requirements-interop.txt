@@ -1,4 +1,5 @@
 # Optional CPU interoperability checks: the ONNX bridge and safetensors files.
-numpy==2.2.6
+# NumPy before 2.3.2 has no wheels for Python 3.14, so pip would build it from source there.
+numpy==2.5.5
 onnx==1.19.0
 safetensors==0.8.0

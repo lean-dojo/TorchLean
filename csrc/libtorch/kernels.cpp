@@ -2,7 +2,7 @@
 // CUDA, hipRTC for ROCm) compiles a kernel's source for the device's own architecture, and the
 // runtime loads it in the device's primary context, torch's context, and launches it on torch's
 // current stream, through the one launcher every generated kernel goes through, for buffers
-// (`run_kernel`) and for rows (`launch_rows`, `enqueue_rows`). The device count, compute
+// (`run_kernel`) and for rows (`launch_rows`, `enqueue_rows`). The device count, identity, compute
 // capability, memory and synchronization the bridge reports come from the runtime too, and so do
 // the copies between devices (`copy_between_devices`). No other file of the bridge calls the
 // compiler, and the only other callers of the runtime are the replay files, for streams, graphs
@@ -761,6 +761,35 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_platform() {
                                std::to_string(gpu::release_major) + "." +
                                std::to_string(gpu::release_minor);
   return lean_io_result_mk_ok(lean_mk_string(platform.c_str()));
+}
+
+// The identity of device `index` (`gpu::identify`): its name and architecture and, in this order,
+// its compute capability, multiprocessor count, core clock, memory clock, memory bus width, total
+// memory and the release of the driver or runtime, as `TorchLean.LibTorch.deviceInfo` reads them.
+// It reads the runtime by index and runs no torch operation (`torchlean::state_io`), so it is
+// neutral to a replay region.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_device_identity(uint32_t index) {
+  TORCHLEAN_REPLAY_NEUTRAL;
+  return state_io([&] {
+    const int count = device_count();
+    TORCHLEAN_CHECK(index < static_cast<uint32_t>(count), "LibTorch: CUDA device ", index,
+                    " is outside the visible count ", count);
+    gpu::identity identity;
+    check_driver(gpu::identify(&identity, static_cast<int32_t>(index)));
+    const uint64_t fields[] = {identity.capability,       identity.multiprocessors,
+                               identity.clock_khz,        identity.memory_clock_khz,
+                               identity.memory_bus_bits,  identity.total_bytes,
+                               identity.release};
+    lean_object* numbers = lean_mk_empty_array_with_capacity(lean_box(std::size(fields)));
+    for (const uint64_t field : fields) numbers = lean_array_push(numbers, lean_box_uint64(field));
+    lean_object* described = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(described, 0, lean_mk_string(identity.architecture.c_str()));
+    lean_ctor_set(described, 1, numbers);
+    lean_object* result = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(result, 0, lean_mk_string(identity.name.c_str()));
+    lean_ctor_set(result, 1, described);
+    return result;
+  });
 }
 
 // The source's scalar layout and stride are generated together by Lean. Byte tensors

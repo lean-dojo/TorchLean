@@ -45,6 +45,10 @@ operation.
   selected for the process and for a thread (`setDevice`, `setThreadDevice`, `withDevice`), TF32,
   determinism, the reproducible matrix product (`setReproducibleMatmul`), SDP, cuDNN and
   memory-fraction settings and their reads, `synchronize`, `emptyCache` and `version`.
+- `DeviceInfo.lean`: `deviceInfo`, the identity of a visible device by index (name, architecture,
+  compute capability, multiprocessors, clocks, memory bus, total memory and the release of the
+  CUDA driver or the HIP runtime), `currentDeviceInfo` for the selected device and
+  `DeviceInfo.format`, one line for a benchmark header.
 - `Kernels.lean`: ATen softmax, cross-entropy, grouped convolution, reductions, indexing,
   matmul/BMM, normalization, FFT, scans and broadcast.
 - `ConvPool.lean`: float32 and float64 transposed convolution and pooling.

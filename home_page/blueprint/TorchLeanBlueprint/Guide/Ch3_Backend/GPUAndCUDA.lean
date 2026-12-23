@@ -960,6 +960,14 @@ the source's device. No selection migrates tensors. Without LibTorch, `version` 
 `unavailable`, `deviceCount` returns zero and `currentDevice` returns the stub index zero, but that
 index doesn't indicate availability: the setters fail.
 
+`deviceInfo` in {src "TorchLean/CUDA/LibTorch/DeviceInfo.lean"}[`LibTorch`] names a visible device
+by index: its name, architecture, compute capability, multiprocessor count, clocks, memory bus
+width, total memory and the release of the CUDA driver or, in a bridge built for ROCm, of the HIP
+runtime, read in one native call. `currentDeviceInfo` reads the selected device, and
+`DeviceInfo.format` gives one line for a benchmark header, so that runtime numerical evidence
+records the device it was taken on. An index outside the visible count fails, and without LibTorch
+every query fails.
+
 # Memory Usage
 
 The LibTorch allocator owns device storage and its reuse policy. TorchLean's counters report

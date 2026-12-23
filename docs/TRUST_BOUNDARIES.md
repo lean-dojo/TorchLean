@@ -558,7 +558,8 @@ mixing, and inverse FFT call the library's numerical primitives.
   `csrc/libtorch/kernels.cpp` compiles them with NVRTC, as it compiles the kernels of [Custom
   Tensor Computations](#custom-tensor-computations), and launches them through the CUDA driver API
   on torch's current stream. It also takes the device count, the device's free and total memory,
-  its compute capability and grid limit, and device and stream synchronization from the driver.
+  its compute capability and grid limit, the identity `TorchLean.LibTorch.deviceInfo` reports
+  (`gpu::identify` in `csrc/libtorch/gpu.h`), and device and stream synchronization from the driver.
   Their source, NVRTC, the driver and the device arithmetic are trusted. A bridge built with
   `-K rocm=true` against a ROCm torch uses hipRTC and the HIP runtime in their place, through the
   same calls (`csrc/libtorch/gpu.h`, `csrc/libtorch/compiler.h`), and they are trusted the same way.

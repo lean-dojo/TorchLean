@@ -19,6 +19,13 @@ Indices are `UInt64` values with wraparound arithmetic, so an unbounded natural 
 compiled silently to a machine integer, and the frontend rejects constants outside that range. A
 failed tensor read returns an `Error` instead of inventing a value for the bad address, as the
 reader of arrays `Reader.ofArrays` does at an address past the end of its input.
+
+A scalar becomes an index and an index a scalar only through the conversions of `IndexCast`, which
+the arithmetic fixes like its operations. `Float32` and `Float` use Lean's own `toUInt64` and
+`UInt64.toFloat32`/`UInt64.toFloat`: a scalar is truncated toward zero and saturated to the `UInt64`
+range, with `0` at a NaN, and an index is rounded once to the nearest scalar, ties to even. A
+kernel can then address an input at a position it computes, such as the segment of a table that a
+coordinate falls in.
 -/
 
 @[expose] public section
@@ -150,7 +157,26 @@ inductive Compare where
   | le
   deriving Repr, DecidableEq
 
-/-- An arithmetic implementation fixes scalar operations and comparisons for the whole kernel. -/
+/-- The conversions between a scalar type and `UInt64` indices that `Arithmetic.ofOps` uses. -/
+class IndexCast (α : Type) where
+  /-- The index of a scalar. -/
+  toIndex : α → UInt64
+  /-- The scalar of an index. -/
+  ofIndex : UInt64 → α
+
+/-- `Float32` truncates toward zero and saturates (`Float32.toUInt64`: `0` at a NaN or below zero,
+`2^64 - 1` at or above `2^64`), and rounds an index to nearest even (`UInt64.toFloat32`). -/
+instance instIndexCastFloat32 : IndexCast Float32 where
+  toIndex := Float32.toUInt64
+  ofIndex := UInt64.toFloat32
+
+/-- `Float` converts as `Float32` does, in binary64 (`Float.toUInt64`, `UInt64.toFloat`). -/
+instance instIndexCastFloat : IndexCast Float where
+  toIndex := Float.toUInt64
+  ofIndex := UInt64.toFloat
+
+/-- An arithmetic implementation fixes scalar operations, comparisons and the conversions between
+scalars and indices for the whole kernel. -/
 structure Arithmetic (α : Type) where
   /-- Each binary scalar operation. -/
   binary : ScalarOp → α → α → α
@@ -160,19 +186,27 @@ structure Arithmetic (α : Type) where
   compare : Compare → α → α → Bool
   /-- `fma x y z` is `x * y + z` with one rounding. -/
   fma : α → α → α → α
+  /-- The index of a scalar. -/
+  toIndex : α → UInt64
+  /-- The scalar of an index. -/
+  ofIndex : UInt64 → α
 
 /-- The arithmetic `A` of `β` carried to `α` along `decode` and `encode`: an operation, the fused
-multiply-add included, decodes its operands, computes with `A` and encodes the result, and a
-comparison compares the decoded operands. -/
+multiply-add included, decodes its operands, computes with `A` and encodes the result, a
+comparison compares the decoded operands, and the conversions to and from indices decode their
+scalar operand or encode their scalar result. -/
 def Arithmetic.transfer {α β : Type} (A : Arithmetic β) (decode : α → β) (encode : β → α) :
     Arithmetic α where
   binary op x y := encode (A.binary op (decode x) (decode y))
   neg x := encode (A.neg (decode x))
   compare op x y := A.compare op (decode x) (decode y)
   fma x y z := encode (A.fma (decode x) (decode y) (decode z))
+  toIndex x := A.toIndex (decode x)
+  ofIndex i := encode (A.ofIndex i)
 
 /-- `f` carries the arithmetic `A` to `B`: it commutes with every operation, the fused
-multiply-add included, and every comparison of `A` is the comparison of `B` of the images. -/
+multiply-add included, every comparison of `A` is the comparison of `B` of the images, the index
+of a scalar is the index of its image, and `f` commutes with the scalar of an index. -/
 structure Arithmetic.IsHom {α β : Type} (A : Arithmetic α) (B : Arithmetic β) (f : α → β) :
     Prop where
   /-- `f` commutes with every binary operation. -/
@@ -183,6 +217,10 @@ structure Arithmetic.IsHom {α β : Type} (A : Arithmetic α) (B : Arithmetic β
   compare_eq : ∀ op x y, A.compare op x y = B.compare op (f x) (f y)
   /-- `f` commutes with the fused multiply-add. -/
   map_fma : ∀ x y z, f (A.fma x y z) = B.fma (f x) (f y) (f z)
+  /-- The index of a scalar is the index of its image. -/
+  toIndex_eq : ∀ x, A.toIndex x = B.toIndex (f x)
+  /-- `f` commutes with the scalar of an index. -/
+  map_ofIndex : ∀ i, f (A.ofIndex i) = B.ofIndex i
 
 /-- When `decode` undoes `encode`, `decode` carries `Arithmetic.transfer A decode encode` to `A`. -/
 theorem Arithmetic.isHom_transfer {α β : Type} {A : Arithmetic β} {decode : α → β}
@@ -192,6 +230,8 @@ theorem Arithmetic.isHom_transfer {α β : Type} {A : Arithmetic β} {decode : �
   map_neg _ := h _
   compare_eq _ _ _ := rfl
   map_fma _ _ _ := h _
+  toIndex_eq _ := rfl
+  map_ofIndex _ := h _
 
 /-- Homomorphisms of arithmetic compose. -/
 theorem Arithmetic.IsHom.comp {α β γ : Type} {A : Arithmetic α} {B : Arithmetic β}
@@ -201,6 +241,8 @@ theorem Arithmetic.IsHom.comp {α β γ : Type} {A : Arithmetic α} {B : Arithme
   map_neg x := by simp only [Function.comp, hf.map_neg, hg.map_neg]
   compare_eq op x y := by simp only [Function.comp, hf.compare_eq, hg.compare_eq]
   map_fma x y z := by simp only [Function.comp, hf.map_fma, hg.map_fma]
+  toIndex_eq x := by simp only [Function.comp, hf.toIndex_eq, hg.toIndex_eq]
+  map_ofIndex i := by simp only [Function.comp, hf.map_ofIndex, hg.map_ofIndex]
 
 /-- A function that fixes every value carries every arithmetic to itself. -/
 theorem Arithmetic.isHom_of_eq_id {α : Type} {A : Arithmetic α} {f : α → α}
@@ -209,6 +251,8 @@ theorem Arithmetic.isHom_of_eq_id {α : Type} {A : Arithmetic α} {f : α → α
   map_neg _ := by simp only [h]
   compare_eq _ _ _ := by simp only [h]
   map_fma _ _ _ := by simp only [h]
+  toIndex_eq _ := by simp only [h]
+  map_ofIndex _ := by simp only [h]
 
 /-- Evaluation failures retain the offending input, address, or unsupported output size. -/
 inductive Error where
@@ -298,6 +342,10 @@ inductive Expr (α : Type) : List Ty → Ty → Type where
   | fma {Γ : List Ty} (x y z : Expr α Γ .scalar) : Expr α Γ .scalar
   /-- A binary index operation. -/
   | indexBinary {Γ : List Ty} (op : IndexOp) (x y : Expr α Γ .index) : Expr α Γ .index
+  /-- The index of a scalar, by the arithmetic's `toIndex`. -/
+  | toIndex {Γ : List Ty} (x : Expr α Γ .scalar) : Expr α Γ .index
+  /-- The scalar of an index, by the arithmetic's `ofIndex`. -/
+  | ofIndex {Γ : List Ty} (x : Expr α Γ .index) : Expr α Γ .scalar
   /-- A comparison of two scalars. -/
   | compare {Γ : List Ty} (op : Compare) (x y : Expr α Γ .scalar) : Expr α Γ .predicate
   /-- A comparison of two indices. -/
@@ -410,6 +458,8 @@ def Expr.eval {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
       let x ← x.eval arithmetic read env
       let y ← y.eval arithmetic read env
       return op.eval x y
+  | .toIndex x => do return arithmetic.toIndex (← x.eval arithmetic read env)
+  | .ofIndex x => do return arithmetic.ofIndex (← x.eval arithmetic read env)
   | .compare op x y => do
       let x ← x.eval arithmetic read env
       let y ← y.eval arithmetic read env
@@ -439,6 +489,7 @@ def Expr.usesFma {α : Type} {Γ : List Ty} {t : Ty} : Expr α Γ t → Bool
   | .binary _ x y | .compare _ x y => x.usesFma || y.usesFma
   | .indexBinary _ x y | .indexCompare _ x y => x.usesFma || y.usesFma
   | .neg x => x.usesFma
+  | .toIndex x | .ofIndex x => x.usesFma
   | .fma .. => true
   | .cond p yes no => p.usesFma || yes.usesFma || no.usesFma
   | .letIn value body => value.usesFma || body.usesFma
@@ -452,6 +503,8 @@ def Expr.isWithinInputBound {α : Type} {Γ : List Ty} {t : Ty} (n : Nat) : Expr
   | .neg x => x.isWithinInputBound n
   | .fma x y z => x.isWithinInputBound n && y.isWithinInputBound n && z.isWithinInputBound n
   | .indexBinary _ x y => x.isWithinInputBound n && y.isWithinInputBound n
+  | .toIndex x => x.isWithinInputBound n
+  | .ofIndex x => x.isWithinInputBound n
   | .compare _ x y => x.isWithinInputBound n && y.isWithinInputBound n
   | .indexCompare _ x y => x.isWithinInputBound n && y.isWithinInputBound n
   | .cond p yes no => p.isWithinInputBound n && yes.isWithinInputBound n && no.isWithinInputBound n
@@ -488,6 +541,14 @@ theorem Expr.eval_eq_of_isWithinInputBound {α : Type} {Γ : List Ty} {t : Ty} {
     intro h env
     simp only [isWithinInputBound, Bool.and_eq_true] at h
     simp only [Expr.eval, hx h.1 env, hy h.2 env]
+  | toIndex x hx =>
+    intro h env
+    simp only [isWithinInputBound] at h
+    simp only [Expr.eval, hx h env]
+  | ofIndex x hx =>
+    intro h env
+    simp only [isWithinInputBound] at h
+    simp only [Expr.eval, hx h env]
   | compare op x y hx hy =>
     intro h env
     simp only [isWithinInputBound, Bool.and_eq_true] at h
@@ -530,6 +591,8 @@ def Expr.readsAt {α : Type} {Γ : List Ty} {t : Ty} (k : Nat) : Expr α Γ t �
   | .neg x => x.readsAt k
   | .fma x y z => x.readsAt k && y.readsAt k && z.readsAt k
   | .indexBinary _ x y => x.readsAt k && y.readsAt k
+  | .toIndex x => x.readsAt k
+  | .ofIndex x => x.readsAt k
   | .compare _ x y => x.readsAt k && y.readsAt k
   | .indexCompare _ x y => x.readsAt k && y.readsAt k
   | .cond p yes no => p.readsAt k && yes.readsAt k && no.readsAt k
@@ -580,6 +643,14 @@ theorem Expr.eval_eq_of_readsAt {α : Type} (arithmetic : Arithmetic α) {read R
     intro k h env hEnv
     simp only [readsAt, Bool.and_eq_true] at h
     simp only [Expr.eval, hx h.1 env hEnv, hy h.2 env hEnv]
+  | toIndex x hx =>
+    intro k h env hEnv
+    simp only [readsAt] at h
+    simp only [Expr.eval, hx h env hEnv]
+  | ofIndex x hx =>
+    intro k h env hEnv
+    simp only [readsAt] at h
+    simp only [Expr.eval, hx h env hEnv]
   | compare op x y hx hy =>
     intro k h env hEnv
     simp only [readsAt, Bool.and_eq_true] at h
@@ -644,6 +715,8 @@ def Expr.rename {α : Type} {Γ Δ : List Ty} {t : Ty} (ρ : Renaming Γ Δ) :
   | .neg x => .neg (x.rename ρ)
   | .fma x y z => .fma (x.rename ρ) (y.rename ρ) (z.rename ρ)
   | .indexBinary op x y => .indexBinary op (x.rename ρ) (y.rename ρ)
+  | .toIndex x => .toIndex (x.rename ρ)
+  | .ofIndex x => .ofIndex (x.rename ρ)
   | .compare op x y => .compare op (x.rename ρ) (y.rename ρ)
   | .indexCompare op x y => .indexCompare op (x.rename ρ) (y.rename ρ)
   | .cond p yes no => .cond (p.rename ρ) (yes.rename ρ) (no.rename ρ)
@@ -682,6 +755,8 @@ theorem Expr.eval_rename {α : Type} {Γ : List Ty} {t : Ty} (expr : Expr α Γ 
   | neg x hx => simp only [rename, eval, hx]
   | fma x y z hx hy hz => simp only [rename, eval, hx, hy, hz]
   | indexBinary op x y hx hy => simp only [rename, eval, hx, hy]
+  | toIndex x hx => simp only [rename, eval, hx]
+  | ofIndex x hx => simp only [rename, eval, hx]
   | compare op x y hx hy => simp only [rename, eval, hx, hy]
   | indexCompare op x y hx hy => simp only [rename, eval, hx, hy]
   | cond p yes no hp hy hn => simp only [rename, eval, hp, hy, hn]

@@ -974,7 +974,10 @@ local_model('overloads', [first, second],
             ir_version=10)
 # An If inside a model-local function reads the function's attribute bindings in its branch.
 leaky = node('LeakyRelu', ['a'], 'b')
-leaky.attribute.append(helper.make_attribute_ref('alpha', AttributeProto.FLOAT))
+# The reference is written out: before onnx 1.22 (onnx/onnx#8009) `helper.make_attribute_ref`
+# leaves `ref_attr_name` empty, which makes `alpha` an attribute without a value, read as 0.
+leaky.attribute.append(AttributeProto(name='alpha', ref_attr_name='alpha',
+                                      type=AttributeProto.FLOAT))
 body = [helper.make_node('Constant', [], ['c'], value=numpy_helper.from_array(np.array(True))),
         helper.make_node('If', ['c'], ['r'],
             then_branch=helper.make_graph([leaky], 't', [],

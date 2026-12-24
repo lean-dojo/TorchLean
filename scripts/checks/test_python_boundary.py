@@ -20,8 +20,9 @@ without a bias and of batch, group and instance norms to PyTorch's gradient. Cla
 captured at the tie rule of the running PyTorch version, the piecewise-linear activations
 (hardsigmoid, hardswish, hardshrink, softshrink, threshold, relu6, prelu, rrelu in evaluation)
 must give PyTorch's words at every floating dtype and PyTorch's gradient through their backward
-kernels, MobileNetV3-Small and LR-ASPP must capture, and the exact GELU and `torch.erf` must
-execute at every floating dtype within a few units in the last place of PyTorch's words.
+kernels, with torchvision, MobileNetV3-Small and LR-ASPP must capture, and the exact GELU and
+`torch.erf` must execute at every floating dtype within a few units in the last place of
+PyTorch's words.
 
 With JAX and the built `verify`, TorchLean's reverse mode of the import of
 `lax.linalg.tridiagonal_solve` at the identity system, executed by the checker, must be finite and
@@ -29,7 +30,7 @@ agree with JAX's vjp, and the import of each StableHLO module of `scripts/checks
 give the outputs that its producer recorded.
 
 A frontend counts as installed when it imports at its release in `scripts/checks/frontends.py` or a
-later one. The cases that need a frontend or `verify` skip without them, and
+later one. The cases that need a frontend, torchvision or `verify` skip without them, and
 `TORCHLEAN_REQUIRE_INTEROP=1` makes them fail, the other cases still running.
 Run with `python3 -B scripts/checks/test_python_boundary.py`.
 """
@@ -37,6 +38,8 @@ Run with `python3 -B scripts/checks/test_python_boundary.py`.
 from __future__ import annotations
 
 import copy
+import functools
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -59,19 +62,31 @@ from torchlean import _checker, _table  # noqa: E402
 CHECKER = Path(os.environ.get("TORCHLEAN_VERIFY") or ROOT / ".lake/build/bin/verify")
 HAS_TORCH = frontends.installed("torch")
 HAS_JAX = frontends.installed("jax")
+#: Whether torchvision is installed. It is looked up rather than imported, so that a torchvision
+#: that fails to import (without Pillow, or built for another torch) fails its case instead of
+#: skipping it.
+HAS_TORCHVISION = importlib.util.find_spec("torchvision") is not None
 TORCH = frontends.requirement("torch")
 JAX = frontends.requirement("jax")
 
 
 def live(present: bool, reason: str):
-    """The decorator of a class of live cases: it skips them unless `present`, and under
-    `TORCHLEAN_REQUIRE_INTEROP=1` makes them fail instead, the other classes still running."""
+    """The decorator of a class of live cases or of one case: it skips them unless `present`, and
+    under `TORCHLEAN_REQUIRE_INTEROP=1` makes them fail instead, the other cases still running."""
     if present or os.environ.get("TORCHLEAN_REQUIRE_INTEROP") != "1":
         return unittest.skipUnless(present, reason)
 
-    def failing(case: type) -> type:
+    def failing(case):
+        message = f"TORCHLEAN_REQUIRE_INTEROP=1: {case.__name__} {reason}"
+        if not isinstance(case, type):
+            @functools.wraps(case)
+            def required(self) -> None:
+                raise RuntimeError(message)
+
+            return required
+
         def setUpClass(cls) -> None:
-            raise RuntimeError(f"TORCHLEAN_REQUIRE_INTEROP=1: {case.__name__} {reason}")
+            raise RuntimeError(message)
 
         case.setUpClass = classmethod(setUpClass)
         return case
@@ -840,6 +855,7 @@ class PyTorchCapture(unittest.TestCase):
                                        dtype=torch.float64).reshape(value.shape)
                     torch.testing.assert_close(got, value, rtol=tolerance, atol=1e-12)
 
+    @live(HAS_TORCHVISION, "needs torchvision")
     def test_mobilenet_v3(self) -> None:
         """torchvision's MobileNetV3-Small (hardswish, hardsigmoid in its squeeze-excitation
         blocks) and LR-ASPP on MobileNetV3-Large, a segmentation model, capture and type check at

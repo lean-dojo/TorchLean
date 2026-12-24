@@ -48,7 +48,7 @@ Install the pinned Python dependencies for CPU interoperability checks:
 
 ```bash
 python3 -m pip install -e python -r scripts/checks/requirements-interop.txt torch==2.13.0 \
-  jax==0.12.1 'gymnasium>=1.0' transformers==4.57.6
+  torchvision==0.28.0 jax==0.12.1 'gymnasium>=1.0' transformers==4.57.6
 python3 -c 'import numpy, onnx; print(numpy.__version__, onnx.__version__)'
 scripts/lake.sh -Kcuda=false build TorchLean.Tensor TorchLean.CUDA TorchLean.NN TorchLean.Verify \
   TorchLeanExamples TorchLeanTest verify
@@ -64,9 +64,10 @@ requirements file pins NumPy (which both checks read), ONNX for the ONNX bridge 
 the modules that `PyTorch.emit` writes (`TorchLeanTest/Interop/IRPyTorch.lean`), with the same
 release rule, and otherwise reads recorded captures. Without `TORCHLEAN_REQUIRE_INTEROP=1` a test
 whose package is missing or older than that skips itself, and so does a case without `verify`. With
-it they fail, while the other cases run. The CartPole test needs `gymnasium`, and the safetensors
-test's Hugging Face models `torch` and `transformers`. CI runs `build`,
-`test` and `lint` on this profile without those packages, so the tests that need them skip
+it they fail, while the other cases run. The CartPole test needs `gymnasium`, the safetensors
+test's Hugging Face models `torch` and `transformers`, and the MobileNetV3 capture of
+`checks/test_python_boundary.py` `torchvision` (0.28.0 is its release for torch 2.13.0). CI runs
+`build`, `test` and `lint` on this profile without those packages, so the tests that need them skip
 themselves there.
 
 On Linux, the build links a private allocator object and leaves the installed Lean runtime

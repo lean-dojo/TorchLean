@@ -15,17 +15,26 @@ import all TorchLean.CUDA.LibTorch.MX
 /-!
 # OCP MX tensors on CUDA against FloatLib
 
-The operations of `TorchLean.CUDA.LibTorch.MX` against FloatLib's `OCP.MX.Standard`.
+The operations of `TorchLean.CUDA.LibTorch.MX` against FloatLib's `OCP.MX.Standard`, whose rules
+their native side looks up or implements.
 
 * Decoding: every code of every profile, at the scale codes 0, 1, 126, 127, 128, 254 and 255, in
   tensors whose blocks have different scales. The
   result has the bits of FloatLib's exact value, the sign of a zero included, `±∞` where that value
   is beyond binary32's finite range, and NaN where it is NaN.
+* Conversion: for each profile every finite value, every midpoint between neighbours and a point
+  close to each on either side, values past the largest finite one, blocks of zeros of either sign,
+  of subnormals, whose scale clamps at `2 ^ (-127)`, of the largest binary32 value and with an
+  element that is not finite, and pseudo-random blocks. Codes and scales are those of FloatLib's
+  `quantize` at the scales of §6.3, and those of `Element.quantize` at given scales, NaN among them,
+  under SAT and, for FP8, OVF. A block whose scale exponent passes 127 has no binary32 input: the
+  exponent is at most that of the largest element.
 * Refusals: invalid inputs beside valid ones. The native checks that the Lean
   wrappers make first are reached through the private declarations.
 * An empty tensor, the bytes of an upload after its download, and the ownership counters.
-* The tables stay on the device: a repeated call uploads nothing.
-* Replay: a decoding replayed as a graph gives the bits of the same call run alone.
+* The tables stay on the device: a repeated call at the scales of §6.3 uploads nothing.
+* Replay: a decoding and a conversion replayed as a graph give the bytes of the same calls run one
+  by one.
 -/
 
 @[expose] public section
@@ -38,10 +47,10 @@ namespace MX
 open FloatLib.Floats.Formats
 open FloatLib.Floats.Formats.OCP.MX (E8M0)
 open FloatLib.Floats.Formats.OCP.MX.Standard
-open FloatLib.Numerics (NumericalValue SignedRat)
+open FloatLib.Numerics (NumericalValue OverflowMode SignedRat)
 open LibTorch
 
-/-- The value of an element. -/
+/-- An element before its conversion. -/
 abbrev Input := NumericalValue SignedRat
 
 /-- The six profiles. -/
@@ -109,6 +118,124 @@ def checkDecode (profile : Profile) : IO Unit := do
       unless agree result[i]! wanted do
         fail s!"{repr profile} code {code} at scale {scale} is {result[i]!}, FloatLib's {wanted}"
 
+/-! ## Conversion -/
+
+/-- A finite input. -/
+def finite (q : Rat) : Input := .finite (SignedRat.ofRat q)
+
+/-- The codes and the scale of one block. -/
+structure Stored where
+  /-- The scale code. -/
+  scale : Nat
+  /-- The element codes. -/
+  codes : Array Nat
+
+/-- FloatLib's block for 32 inputs at the scale of §6.3 or at a given one, and the NaN block when
+an input is not finite or the given scale is NaN. -/
+def floatLibBlock (profile : Profile) (overflow : OverflowMode) (inputs : Array Input)
+    (chosen : Option Nat) : Stored :=
+  let nan : Stored := ⟨255, Array.replicate 32 0⟩
+  match inputs.mapM NumericalValue.finite? with
+  | none => nan
+  | some finite =>
+    match chosen with
+    | none =>
+      let group := fun _ : Fin 32 => ()
+      let t := (format group profile overflow).quantize (policy group profile)
+        fun i => finite[i]?.getD .negZero
+      ⟨(Tensor.scaleCode t 0).toNat, Array.ofFn fun i => (t.elements i).toNat⟩
+    | some scale =>
+      match (E8M0.ofNatBits scale).exponent? with
+      | none => nan
+      | some exponent =>
+        ⟨scale, finite.map fun x =>
+          let scaled := x * SignedRat.ofRat (2 ^ (-exponent))
+          (Element.quantize profile (.finite scaled) overflow).toNat⟩
+
+/-- Inputs in blocks of 32 that each begin with `lead`, filled with zeros. -/
+def ledBlocks (lead : Input) (inputs : Array Input) : Array (Array Input) :=
+  (Array.range ((inputs.size + 30) / 31)).map fun b =>
+    (Array.range 32).map fun i =>
+      if i = 0 then lead else inputs[31 * b + i - 1]?.getD (finite 0)
+
+/-- Every finite value of a profile and every midpoint between neighbours, with a binary32 value
+close to each on either side, and values past the largest finite one, both signs of each. -/
+def boundaries (profile : Profile) : Array Input := Id.run do
+  let values := ((Element.candidates profile).map (·.2)).mergeSort (· ≤ ·) |>.eraseReps.toArray
+  let midpoints := (Array.range (values.size - 1)).map fun i => (values[i]! + values[i + 1]!) / 2
+  let top := values.back!
+  let step := top - values[values.size - 2]!
+  let past := #[top + step / 2, top + step, 2 * top]
+  let mut inputs := #[.finite SignedRat.negZero]
+  for q in values ++ midpoints ++ past ++ past.map (-·) do
+    let near : Rat := 2 ^ (if q = 0 then -30 else Int.log 2 |q| - 20)
+    inputs := inputs ++ #[finite q, finite (q + near), finite (q - near)]
+  return inputs
+
+/-- Blocks of zeros, of subnormals, of the largest value, and with an element that is not finite. -/
+def specialBlocks : Array (Array Input) :=
+  let block (f : Nat → Input) := (Array.range 32).map f
+  #[block fun _ => finite 0,
+    block fun i => if i % 2 = 0 then .finite SignedRat.negZero else finite 0,
+    block fun i => finite ((i + 1 : Nat) * 2 ^ (-149 : Int)),
+    block fun i => finite (if i = 3 then 2 ^ (-120 : Int) else -(2 ^ (-128 : Int))),
+    block fun i => finite (if i = 7 then -largestBinary32 else largestBinary32),
+    block fun i => if i = 5 then .infinity false else finite 1,
+    block fun i => if i = 31 then .infinity true else finite (-3),
+    block fun i => if i = 0 then .exceptional .nan else finite (1 / 2)]
+
+/-- `count` blocks of pseudo-random binary32 values from a linear congruential sequence. The
+exponents of block `b` are drawn from 24 binades that move up with `b`. -/
+def randomBlocks (seed count : Nat) : Array (Array Input) := Id.run do
+  let mut state := seed
+  let mut blocks := #[]
+  for b in [0:count] do
+    let mut block := #[]
+    for _ in [0:32] do
+      state := (state * 6364136223846793005 + 1442695040888963407) % 2 ^ 64
+      let bits := state >>> 32
+      let exponent : Nat := b * 37 % 200 + (bits >>> 23) % 24
+      let magnitude : Rat := ((2 ^ 23 + bits % 2 ^ 23 : Nat) : Rat) * 2 ^ ((exponent : Int) - 149)
+      block := block.push (finite (if bits >>> 31 = 1 then -magnitude else magnitude))
+    blocks := blocks.push block
+  return blocks
+
+/-- Convert `input` under one shape and compare the bytes with FloatLib's `blocks`. -/
+def compareConversion (label : String) (shape : LibTorch.MX.Shape) (input : Buffer)
+    (overflow : OverflowMode) (chosen : Option (Array Nat)) (blocks : Array Stored) : IO Unit := do
+  let t ← LibTorch.MX.quantize input shape overflow (chosen.map bytes)
+  let (codes, scales) ← t.download
+  let expectedScales := bytes (blocks.map (·.scale))
+  let expectedCodes := layOut shape.profile (blocks.flatMap (·.codes))
+  for (name, actual, wanted) in
+      [("scale", scales, expectedScales), ("code byte", codes, expectedCodes)] do
+    unless actual.size = wanted.size do
+      fail s!"{label} {repr shape.profile}: {actual.size} {name}s, expected {wanted.size}"
+    for i in [0:actual.size] do
+      unless actual[i]! = wanted[i]! do
+        fail s!"{label} {repr shape.profile}: {name} {i} is {actual[i]!}, FloatLib's {wanted[i]!}"
+
+/-- Compare the conversion of a profile with FloatLib on all the blocks, in rows of one block and of
+two, at the scales of §6.3 and at given ones. The blocks of `boundaries` are given the scale 1, at
+which each input reaches the element conversion as it is. -/
+def checkConversion (profile : Profile) : IO Unit := do
+  let atBoundaries := ledBlocks (finite (2 ^ profile.maxPowerExponent)) (boundaries profile)
+  let listed := atBoundaries ++ specialBlocks ++ randomBlocks (profile.width + 17) 48
+  let blocks := if listed.size % 2 = 0 then listed else listed.push specialBlocks[0]!
+  let input ← Buffer.ofFloatArrayIO ⟨blocks.flatMap (·.map expected)⟩
+  let modes := if (LibTorch.MX.overflowBound profile).isSome then
+    [("SAT", OverflowMode.saturate), ("OVF", .native)] else [("SAT", .saturate)]
+  let chosen : Array Nat := (Array.range blocks.size).map fun b =>
+    if b < atBoundaries.size then 127 else #[127, 120, 135, 0, 1, 254, 255][b % 7]!
+  for (label, overflow) in modes do
+    let selected := blocks.map (floatLibBlock profile overflow · none)
+    compareConversion label (blockRows profile blocks.size) input overflow none selected
+    compareConversion s!"{label}, two blocks a row,"
+      ⟨profile, blocks.size / 2, 64, by decide, by decide⟩ input overflow none selected
+    compareConversion s!"{label} at given scales" (blockRows profile blocks.size) input overflow
+      chosen
+      ((blocks.zip chosen).map fun (block, scale) => floatLibBlock profile overflow block scale)
+
 /-! ## Refusals, empty tensors, ownership and replay -/
 
 /-- Each refusal of the wrappers and of the native side, beside a valid input. -/
@@ -134,8 +261,19 @@ def checkDecode (profile : Profile) : IO Unit := do
   discard <| LibTorch.MX.Shape.count ⟨.e4m3, 2 ^ 27 - 1, 32, by decide, by decide⟩
   Harness.refuses "2^32 elements" "UInt32"
     (LibTorch.MX.Shape.count ⟨.e4m3, 2 ^ 27, 32, by decide, by decide⟩)
+  -- Conversion takes the shape's elements in binary32.
   let ones : FloatArray := ⟨Array.replicate 32 1⟩
   let input ← Buffer.ofFloatArrayIO ones
+  discard <| LibTorch.MX.quantize input e4m3
+  Harness.refuses "a binary64 input" "binary32"
+    (do LibTorch.MX.quantize (← Buffer.ofFloatArrayIO ones .float64) e4m3)
+  Harness.refuses "32 elements for two blocks" "size is 32"
+    (LibTorch.MX.quantize input (blockRows .e4m3 2))
+  let freed ← Buffer.ofFloatArrayIO ones
+  discard <| Buffer.releaseIO freed
+  Harness.refuses "a released input" "size is 0" (LibTorch.MX.quantize freed e4m3)
+  Harness.refuses "two given scales for one block" "2 scale bytes"
+    (LibTorch.MX.quantize input e4m3 .saturate (bytes #[127, 127]))
   -- The native reader of a buffer of bytes.
   let values ← Buffer.ofConstantIO (LibTorch.MX.elementValues .e4m3)
   let powers ← Buffer.ofConstantIO LibTorch.MX.scaleValues
@@ -150,17 +288,25 @@ def checkDecode (profile : Profile) : IO Unit := do
     (LibTorch.MX.decodeRaw t.codes t.scales values short 32 false)
   Harness.refuses "33 elements" "whole blocks"
     (LibTorch.MX.decodeRaw t.codes t.scales values powers 33 false)
+  Harness.refuses "a conversion table of 32 words" "conversion table"
+    (LibTorch.MX.quantizeRaw input short short short powers none LibTorch.MX.byteFormat 32 8 false)
   let released ← upload e4m3 (zeros 32) one
   discard <| Buffer.releaseIO released.codes
   Harness.refuses "released codes" "released" (decode released.codes t.scales)
 
-/-- A tensor of no rows uploads and decodes to no elements. -/
+/-- A tensor of no rows uploads, decodes and converts to no elements. -/
 def checkEmpty : IO Unit := do
   for profile in [Profile.e4m3, .e2m1] do
     let t ← LibTorch.MX.upload (blockRows profile 0) .empty .empty
-    let (codes, scales) ← t.download
-    unless (← Buffer.toFloatArrayIO (← t.decode)).size = 0 && codes.size = 0 && scales.size = 0 do
+    let values ← t.decode
+    let (codes, scales) ← (← LibTorch.MX.quantize values (blockRows profile 0)).download
+    unless (← Buffer.toFloatArrayIO values).size = 0 && codes.size = 0 && scales.size = 0 do
       fail s!"an empty {repr profile} tensor has elements"
+
+/-- Decode, and convert the result back at the scales of §6.3 or at given ones. -/
+def recode (t : LibTorch.MX.Tensor) (scales : Option ByteArray := none) :
+    IO LibTorch.MX.Tensor := do
+  LibTorch.MX.quantize (← t.decode) t.shape .saturate scales
 
 /-- The bytes of an upload come back from its download. -/
 def checkRoundTrip : IO Unit := do
@@ -168,12 +314,13 @@ def checkRoundTrip : IO Unit := do
     let codes := layOut profile (everyCode profile)
     let scales := bytes ((Array.range 8).map (· * 53 % 256))
     let t ← LibTorch.MX.upload (blockRows profile 8) codes scales
-    discard <| t.decode
+    discard <| recode t
     let (codesBack, scalesBack) ← t.download
     unless codesBack = codes && scalesBack = scales do
       fail s!"{repr profile}: the download differs from the upload"
 
-/-- Every buffer that `checkRoundTrip` makes, that of a decoding included, is freed. -/
+/-- Every buffer that `checkRoundTrip` makes, those of a decoding and a conversion included, is
+freed. -/
 def checkOwnership : IO Unit := do
   let before ← MemoryStats.read
   checkRoundTrip
@@ -182,38 +329,37 @@ def checkOwnership : IO Unit := do
     fail s!"{after.wrapperLiveCount} buffers live after the round trips, {before.wrapperLiveCount} \
       before"
 
-/-- Once a process has used a profile, decoding uploads nothing. -/
+/-- Once a process has used a profile, decoding and conversion upload nothing. -/
 def checkTraffic (t : LibTorch.MX.Tensor) : IO Unit := do
-  discard <| t.decode
-  let (_, downloaded, uploaded) ← Harness.CUDA.traffic t.decode
+  discard <| recode t
+  let (_, downloaded, uploaded) ← Harness.CUDA.traffic (recode t)
   unless downloaded = 0 && uploaded = 0 do
     fail s!"a repeated call uploads {uploaded} bytes and downloads {downloaded}"
 
-/-- The bits of a buffer's values. -/
-def bits (b : Buffer) : IO (Array UInt64) := do
-  pure ((← Buffer.toFloatArrayIO b).data.map (·.toBits))
-
-/-- Regions that decode a tensor are replayed as graphs with the bits of the call run alone. A
-region that also uploads a tensor runs call by call with the same bits. -/
+/-- Regions that decode and convert a tensor are replayed as graphs with the bytes of the calls run
+one by one. A region that also uploads a tensor and converts at given scales runs call by call with
+the bytes of its calls. -/
 def checkReplay (t : LibTorch.MX.Tensor) : IO Unit := do
-  let wanted ← bits (← t.decode)
+  let wanted ← (← recode t).download
   let replay ← Replay.new
   let launches ← Replay.launches
   let misses ← Replay.misses
   for step in [0:4] do
     replay.begin
-    let result ← t.decode
+    let result ← recode t
     discard <| replay.finish
-    unless (← bits result) == wanted do fail s!"region {step} differs from its call"
+    unless (← result.download) == wanted do fail s!"region {step} differs from its calls"
   unless launches < (← Replay.launches) && (← Replay.misses) = misses do
     fail "the regions were not replayed"
   let (codes, scales) ← t.download
+  let evenScales := bytes (Array.replicate t.shape.blocks 128)
+  let atGiven ← (← recode t evenScales).download
   let uploading ← Replay.new
   for step in [0:3] do
     uploading.begin
-    let result ← (← LibTorch.MX.upload t.shape codes scales).decode
+    let result ← recode (← LibTorch.MX.upload t.shape codes scales) evenScales
     discard <| uploading.finish
-    unless (← bits result) == wanted do fail s!"uploading region {step} differs"
+    unless (← result.download) == atGiven do fail s!"uploading region {step} differs"
 
 /-- The checks of OCP MX tensors. -/
 def run : IO Unit := do
@@ -221,6 +367,7 @@ def run : IO Unit := do
   checkOwnership
   for profile in profiles do
     checkDecode profile
+    checkConversion profile
   checkRefusals
   checkEmpty
   for profile in [Profile.e4m3, .e2m1] do

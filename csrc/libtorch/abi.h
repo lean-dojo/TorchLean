@@ -385,6 +385,10 @@ TORCHLEAN_ABI_IO(torchlean_host_adam_step,
 TORCHLEAN_ABI_IO(torchlean_mx_decode_io,
     b_lean_obj_arg codes, b_lean_obj_arg scales, b_lean_obj_arg values, b_lean_obj_arg powers,
     uint32_t elements, uint8_t packed)
+TORCHLEAN_ABI_IO(torchlean_mx_quantize_io,
+    b_lean_obj_arg input, b_lean_obj_arg breakpoints, b_lean_obj_arg positive,
+    b_lean_obj_arg negative, b_lean_obj_arg powers, b_lean_obj_arg given, b_lean_obj_arg format,
+    uint32_t elements, uint8_t maxPower, uint8_t packed)
 
 // The elementwise operations of `operations.h`, each a pure function of its buffers.
 #define TORCHLEAN_UNARY_EXPORT(NAME, EXPRESSION) \

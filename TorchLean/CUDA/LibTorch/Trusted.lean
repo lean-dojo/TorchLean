@@ -80,7 +80,8 @@ parity tests give evidence for one build on the inputs they run.
   Lean module: `TorchLean.CUDA.LibTorch.Kernels`.
 
 - `csrc/libtorch/mx.cpp`
-  Decoding of OCP MX tensors to binary32, by tables that Lean computes from FloatLib.
+  Decoding of OCP MX tensors to binary32 and conversion from it, by tables that Lean computes from
+  FloatLib.
   Lean module: `TorchLean.CUDA.LibTorch.MX`.
 
 - `csrc/libtorch/conv_pool.cpp`

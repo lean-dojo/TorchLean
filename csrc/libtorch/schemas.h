@@ -117,6 +117,8 @@ inline constexpr std::string_view table[] = {
     "scatter.src(Tensor self, int dim, Tensor index, Tensor src) -> Tensor",
     "scatter_.src(Tensor(a!) self, int dim, Tensor index, Tensor src) -> Tensor(a!)",
     "scatter_add_(Tensor(a!) self, int dim, Tensor index, Tensor src) -> Tensor(a!)",
+    "searchsorted.Tensor(Tensor sorted_sequence, Tensor self, *, bool out_int32=False, "
+        "bool right=False, str? side=None, Tensor? sorter=None) -> Tensor",
     "select.int(Tensor(a) self, int dim, SymInt index) -> Tensor(a)",
     "signbit(Tensor self) -> Tensor",
     "sin(Tensor self) -> Tensor",

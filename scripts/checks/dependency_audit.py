@@ -567,8 +567,8 @@ TENSOR_NATIVE_FILES = (
 CPU_NATIVE_SOURCES = ("csrc/cpu/torchlean_tensor.c", "csrc/cpu/profiler_thread.c")
 CUDA_STUB_SOURCE = "csrc/libtorch/unavailable.c"
 CUDA_SOURCES = tuple(f"csrc/libtorch/{name}.cpp" for name in (
-    "buffer", "controls", "kernels", "torchlean", "matmul", "losses", "conv_pool", "tree", "replay",
-    "replay_capture", "replay_launch", "exact"))
+    "buffer", "controls", "kernels", "torchlean", "matmul", "losses", "mx", "conv_pool", "tree",
+    "replay", "replay_capture", "replay_launch", "exact"))
 LEAN_PACKAGE = "TorchLean"
 # The library check, a file that is not a module: `scripts/lake.sh lint` runs it with `lean` once
 # the libraries are built. A chain of its imports must reach every module of the six libraries but

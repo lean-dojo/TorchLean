@@ -912,6 +912,12 @@ mixing, and inverse FFT call the library's numerical primitives.
   on them, and that `Buffer.convWindowsBackward` adds the windows' cotangents to the input in the
   order of the kernel offsets, is native code, tested word for word against the host
   (`TorchLeanTest/CUDA/ConvWindows.lean`), not proved. The bias gradient is ATen's sum.
+- OCP MX tensors (`TorchLean.LibTorch.MX`) are decoded and converted by native code that looks up
+  tables Lean computes from FloatLib's `OCP.MX.Standard`: the value of each element code and scale
+  code, and `Element.quantize` at each breakpoint and between each two, for each sign bit. That for
+  one sign bit the conversion is constant between the breakpoints isn't proved. The byte layout, the scale selection of the
+  specification's §6.3 and the NaN block are native code. Both operations are compared with FloatLib
+  on every code and at every breakpoint (`TorchLeanTest/CUDA/MX.lean`).
 - `Trainer.Session.forOptimizerValues` (`TorchLean/NN/Trainer/Session.lean`) reads the state of an
   optimizer that updates on a GPU back from its native buffers (`LibTorch.Buffer.toFloatArrayIO`),
   each value widened to binary64, and the step counts as binary64 values, exact below `2 ^ 53`.
@@ -1038,6 +1044,9 @@ operator headers declare it.
   output_size=None) -> Tensor`: joining buffers along an axis, reversing axes (`Op.flip`'s entry,
   `Buffer.flip`, and the reverse scans of backward passes) and repeating entries by counts (the
   frontier of tree expansion).
+- `searchsorted.Tensor(Tensor sorted_sequence, Tensor self, *, bool out_int32=False, bool
+  right=False, str? side=None, Tensor? sorter=None) -> Tensor`: the place of each scaled element of
+  an OCP MX conversion among the breakpoints of the element format.
 - `index_select(Tensor self, int dim, Tensor index) -> Tensor`, `index_copy_(Tensor(a!) self, int
   dim, Tensor index, Tensor source) -> Tensor(a!)`, `gather(Tensor self, int dim, Tensor index, *,
   bool sparse_grad=False) -> Tensor`, `scatter.src(Tensor self, int dim, Tensor index, Tensor src)

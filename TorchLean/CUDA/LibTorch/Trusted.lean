@@ -79,6 +79,11 @@ parity tests give evidence for one build on the inputs they run.
   Softmax cross-entropy and distillation over a class axis, with their pullbacks.
   Lean module: `TorchLean.CUDA.LibTorch.Kernels`.
 
+- `csrc/libtorch/mx.cpp`
+  Decoding of OCP MX tensors to binary32 and conversion from it, by tables that Lean computes from
+  FloatLib.
+  Lean module: `TorchLean.CUDA.LibTorch.MX`.
+
 - `csrc/libtorch/conv_pool.cpp`
   Grouped and transposed convolutions and max, average and smooth max pools through ATen, each
   with its own backward call, and the windows of a grouped convolution with the sum of their

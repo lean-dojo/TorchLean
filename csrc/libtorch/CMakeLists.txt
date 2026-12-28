@@ -185,6 +185,7 @@ set(torchlean_stable_sources
   matmul.cpp
   exact.cpp
   losses.cpp
+  mx.cpp
   conv_pool.cpp
   tree.cpp
   replay.cpp

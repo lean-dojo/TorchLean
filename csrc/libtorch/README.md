@@ -54,6 +54,7 @@ The backend builds into one shared library, `libtorchlean_libtorch.so`, from the
 | `matmul.cpp` | The reproducible matrix product over batches, ATen's batched product, and the scaled batched product. |
 | `exact.cpp`, `exact.h` | Exact recovery on the device of the entries a guarded operation flags (the scaled batched product, attention's values pullback, `mul_div`, the tangent of `mul_div` and its pullback to the divisor): each flagged entry's exact value rounded once to its format, by kernels of the runtime compiler, selected on the device, so no flag is read on the host; and batch normalization's fallback steps for rows and entries that are not finite, decided on the device the same way. |
 | `losses.cpp` | Softmax cross-entropy and distillation over a class axis, with their pullbacks. |
+| `mx.cpp` | OCP MX tensors: decoding to binary32, by tables that Lean computes from FloatLib. |
 | `conv_pool.cpp` | Grouped and transposed convolutions and the pools, with their backward calls. |
 | `tree.cpp` | Tree arenas in device memory, and the launches of the row kernels of folds, expansions and unfolds, level by level. |
 | `kernels.cpp` | Generated kernels: their compilation by the runtime compiler of `compiler.h` for the device's architecture, their module caches, and the one launcher of generated kernels, which goes through the GPU runtime of `gpu.h`. Also the runtime's name and release, the device count, compute capability, memory and synchronization that the bridge reports. |

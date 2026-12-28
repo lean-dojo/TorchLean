@@ -51,6 +51,8 @@ operation.
 - `ConvWindows.lean`: a grouped convolution as matrix products of its input windows
   (`Buffer.convWindows`, `Buffer.convWindowsBackward`, `ConvWindows.forward`,
   `ConvWindows.inputCotangent`).
+- `MX.lean`: tensors in the OCP Microscaling (MX) formats in their stored size and their decoding to
+  binary32 (`MX.upload`, `MX.Tensor.decode`), by tables computed from FloatLib.
 - `Convert.lean`: row-major conversion of Boolean tensor masks to `FloatArray`.
 - `Broadcast.lean`: the `axisMap` of a broadcast for any placement of its axes
   (`Shape.BroadcastDims`).

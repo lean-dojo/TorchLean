@@ -912,6 +912,10 @@ mixing, and inverse FFT call the library's numerical primitives.
   on them, and that `Buffer.convWindowsBackward` adds the windows' cotangents to the input in the
   order of the kernel offsets, is native code, tested word for word against the host
   (`TorchLeanTest/CUDA/ConvWindows.lean`), not proved. The bias gradient is ATen's sum.
+- OCP MX tensors (`TorchLean.LibTorch.MX`) are decoded by native code that looks up the value of
+  each element code and scale code in tables Lean computes from FloatLib's `OCP.MX.Standard`, and
+  that implements the byte layout itself. It is compared with FloatLib on every element code
+  (`TorchLeanTest/CUDA/MX.lean`).
 - `Trainer.Session.forOptimizerValues` (`TorchLean/NN/Trainer/Session.lean`) reads the state of an
   optimizer that updates on a GPU back from its native buffers (`LibTorch.Buffer.toFloatArrayIO`),
   each value widened to binary64, and the step counts as binary64 values, exact below `2 ^ 53`.

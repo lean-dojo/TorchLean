@@ -30,6 +30,7 @@ public import TorchLeanTest.CUDA.Initialization
 public import TorchLeanTest.CUDA.Steps
 public import TorchLeanTest.CUDA.StepState
 public import TorchLeanTest.CUDA.Matmul
+public import TorchLeanTest.CUDA.MX
 public import TorchLeanTest.CUDA.ConvWindows
 public import TorchLeanTest.CUDA.Replay
 public import TorchLeanTest.CUDA.DeviceData
@@ -97,6 +98,7 @@ def parts : List (String × IO Unit) :=
   , ("Trainer.run", Trainer.run)
   , ("Initialization.run", Initialization.run)
   , ("Matmul.run", Matmul.run)
+  , ("MX.run", MX.run)
   , ("ConvWindows.run", ConvWindows.run)
   , ("Steps.run", Steps.run)
   , ("StepState.run", StepState.run)
